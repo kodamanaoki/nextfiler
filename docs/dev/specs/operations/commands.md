@@ -361,6 +361,7 @@ steps = ["select-all", "clipboard-copy"]
 | `tree-collapse-all` | `collapse-all` `collapse` | ツリーをすべて折りたたむ | ○ |
 | `tree-collapse-others` | `collapse-others` | ツリーを現在のフォルダー以外折りたたむ | ○ |
 | `tree-filter` | `filter-tree` | ツリーを絞り込む | ○ |
+| `toggle-tree-lock` | `tree-lock` `lock-tree` | ツリー選択のロックの切替（#1898） | ○ |
 | `toggle-toolbar` | `toolbar` `command-bar` | ツールバーの表示切替 | ○ |
 | `toggle-status-bar` | `status-bar` | ステータスバーの表示切替 | ○ |
 | `toggle-grid` | `grid` `thumbnails` `gallery` | グリッド/詳細表示の切替 | ○ |
@@ -623,6 +624,7 @@ steps = ["select-all", "clipboard-copy"]
 | ツリーを現在のフォルダーまで展開（`tree-reveal-current`） | ツリー余白メニュー / パレット | ツリーを現在のフォルダーまで開く（#1752） |
 | ツリーをすべて折りたたむ（`tree-collapse-all`） | ツリー余白メニュー / パレット | ツリーのノードをすべて畳む（#1752） |
 | ツリーを現在のフォルダー以外折りたたむ（`tree-collapse-others`） | ツリー余白メニュー / パレット | 現在地へ至る枝だけ残して畳む（#1468） |
+| ツリー選択をロック / 解除（`toggle-tree-lock`） | ツリー余白メニュー / パレット（既定キーなし） | ロック中はツリーの選択を動かしてもペインは移動せず、Enter で選択ノードへ移動する。セッション限り（#1898。詳細は treeview.md の「選択のロック」） |
 | ツリーを絞り込む（`tree-filter`） | `/`（ツリーにフォーカス中） / ツリー余白メニュー / パレット | ツリーのノードを入力語で絞り込む（#1447。詳細は[即時フィルター](#即時フィルター)） |
 | [ツールバー切り替え](#ツールバー切り替え) | メニュー / パレット | ツールバー（コマンドバー）の表示/非表示をトグルする |
 | [ステータスバー切り替え](#ステータスバー切り替え) | メニュー / パレット | ステータスバーの表示/非表示をトグルする |

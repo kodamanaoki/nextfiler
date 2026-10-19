@@ -762,6 +762,7 @@ pub(crate) const TREE_BLANK_MENU_COMMANDS: &[usize] = &[
     menu::IDM_TREE_COLLAPSE_ALL,
     menu::IDM_TREE_COLLAPSE_OTHERS,
     menu::IDM_TREE_FILTER,
+    menu::IDM_TREE_LOCK,
 ];
 
 impl MainWindowActions {
@@ -1670,14 +1671,21 @@ impl MainWindowActions {
                         let builder = MenuBuilder::new_popup()
                             .ok()?
                             .with_style(MenuPopupStyle::from_theme(&state.ui.theme_state.theme));
+                        // チェック付き項目（#1898 のロック）の状態用。ホットパスの文脈で足りる
+                        // （config を読まない）ので 1 回だけ作る。
+                        let ctx = StatusUiController::command_context(state);
                         let builder = TREE_BLANK_MENU_COMMANDS.iter().fold(builder, |b, &cmd| {
                             // ラベルはコマンドレジストリの `menu_key` から引く。ここに文言を
                             // 直書きすると、パレットに出る名前と余白メニューの名前が割れる。
-                            let label = crate::presentation::command_registry::by_id(cmd)
+                            let command = crate::presentation::command_registry::by_id(cmd);
+                            let label = command
                                 .and_then(|c| c.menu_key)
                                 .map(crate::infrastructure::i18n::tr)
                                 .unwrap_or_default();
-                            b.add_item(cmd, &label)
+                            match command.and_then(|c| c.checked) {
+                                Some(pred) => b.add_check_item(cmd, &label, pred(&ctx), true),
+                                None => b.add_item(cmd, &label),
+                            }
                         });
                         // データは `None`。余白には帯を並べないので、**設定を読む必要も無い**
                         // （`UserCommandController::config` は `config.toml` の読み込みと

@@ -344,6 +344,7 @@ menu-tree-reveal-current = Expand to Current Folder(&E)
 menu-tree-collapse-all = Collapse All(&C)
 menu-tree-collapse-others = Collapse All But Current Folder(&O)
 menu-tree-filter = Filter Tree(&F)
+menu-tree-lock = Lock Tree(&L)
 # アクセスキーは表示メニュー内で重複させない（#1666）。T / S / B は既に使われているので
 # 「toolbar」「status Bar」から残っている文字を採る（#1505）。
 menu-view-toolbar = Toolbar(&O)
@@ -444,6 +445,7 @@ status-items = {$count} items
 # Shown only while auto update is paused (#1375): the one persistent hint that the list is frozen.
 status-auto-update-paused = Auto update paused
 status-nav-sync = Synced
+status-tree-locked = Tree locked
 status-items-filtered = {$visible} / {$total} items
 # Shown only while the instant filter is held (#1347): the query stays applied across folders.
 status-held-filter = Held: {$query}
@@ -664,6 +666,7 @@ cmd-tree-reveal-current = Expand Tree to Current Folder
 cmd-tree-collapse-all = Collapse All Tree Nodes
 cmd-tree-collapse-others = Collapse Tree Except Current Folder
 cmd-tree-filter = Filter Tree
+cmd-tree-lock = Lock tree (selecting does not open the folder)
 cmd-view-toolbar = Toggle Toolbar
 cmd-view-status-bar = Toggle Status Bar
 cmd-view-grid = Toggle Grid/Details View

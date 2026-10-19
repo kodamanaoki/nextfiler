@@ -778,6 +778,12 @@ dispatch_commands! {
         OmnibarController::activate_tree_filter(state, window);
     }
 
+    menu::IDM_TREE_LOCK => {
+        // ツリー選択のロックのトグル（#1898）。トーストとステータス更新はコントローラーが持つ。
+        use crate::presentation::windows::window_state::TreeController;
+        TreeController::toggle_lock(state, window);
+    }
+
     // ツールバー / ステータスバーの表示切替（#1505）。状態を反転して
     // `apply_bar_visibility` へ渡すだけにする——帯の高さが変わったことに追随するもの
     // （Mica の延長量・トーストの下端余白・レイアウト）はすべてそこが持つ。

@@ -312,6 +312,7 @@ NextFiler はキーボードだけで操作できるように作られていま�
 | ツリーをいま開いているフォルダーまで展開 | `tree-reveal-current` |
 | ツリーをすべて折りたたむ | `tree-collapse-all` |
 | ツリーを現在のフォルダー以外折りたたむ | `tree-collapse-others` |
+| ツリーの選択をロック / 解除（ロック中は選んでもフォルダーを開かず、Enter で開く） | `toggle-tree-lock` |
 | 選んだフォルダーをもう一方のペインで開く | `open-in-other-pane` |
 | 左のペインへ移る / 右のペインへ移る（`F6` の絶対指定版） | `focus-left-pane` / `focus-right-pane` |
 | 並べ替えの基準を選ぶ（番号キーで選ぶポップアップ） | `sort-menu` |

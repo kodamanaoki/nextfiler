@@ -63,6 +63,8 @@ enum StatusSegment {
     AutoUpdatePaused,
     /// 継続的パス同期（#1432）がオン。オンのときだけ出す。
     NavSync,
+    /// ツリー選択のロック中（#1898）。ロック中だけ出す。
+    TreeLocked,
     /// 即時フィルターの照合語を保持中（#1347）。保持中だけ、件数の直後に出す。
     HeldFilter {
         query: String,
@@ -138,6 +140,14 @@ fn build_status_segments(
 fn push_nav_sync_segment(segments: &mut Vec<StatusSegment>, nav_sync_on: bool) {
     if nav_sync_on {
         segments.push(StatusSegment::NavSync);
+    }
+}
+
+/// ツリー選択のロック（#1898）中だけ、末尾に [`StatusSegment::TreeLocked`] を足す。
+/// 継続的パス同期と同じくウィンドウ全体の状態なので、場所にまつわる区画の列を割らない。
+fn push_tree_lock_segment(segments: &mut Vec<StatusSegment>, on: bool) {
+    if on {
+        segments.push(StatusSegment::TreeLocked);
     }
 }
 
@@ -250,6 +260,7 @@ fn render_segment(segment: &StatusSegment) -> String {
         StatusSegment::Disk { free, total } => format_disk_free_total(free, total),
         StatusSegment::AutoUpdatePaused => crate::fl!("status-auto-update-paused"),
         StatusSegment::NavSync => crate::fl!("status-nav-sync"),
+        StatusSegment::TreeLocked => crate::fl!("status-tree-locked"),
         StatusSegment::HeldFilter { ref query, scoped } => {
             if scoped {
                 crate::fl!("status-held-filter-scoped", query = query.clone())
@@ -605,6 +616,10 @@ impl StatusUiController {
             held,
         );
         push_nav_sync_segment(&mut segments, state.ui.nav_sync.is_some());
+        push_tree_lock_segment(
+            &mut segments,
+            TreeController::is_locked(state) && state.ui.layout_state.show_tree_view,
+        );
         Some(compose_status_text(&segments))
     }
 
@@ -759,6 +774,9 @@ impl StatusUiController {
             // ホットパスへ入れて安全なのは `LayoutState` の bool を 1 つ読むだけだからで、
             // config も FS も触らない。
             tree_visible: state.ui.layout_state.show_tree_view,
+            // ツリー選択のロック（#1898）。余白メニューのチェック表示を `command_context` から
+            // 引くのでここで埋める。bool を 1 つ読むだけで I/O は無い。
+            tree_locked: TreeController::is_locked(state),
             // サイドペインが開いている（#2611）。`tree_visible` と同じく `enabled` の述語
             // （`switch-side-pane-tab`）が見るので、ここで埋めないとパレットに一度も出ない。
             side_pane_open: state.ui.layout_state.preview_visible,
@@ -2296,6 +2314,18 @@ mod tests {
         let mut off = vec![StatusSegment::AutoUpdatePaused];
         push_nav_sync_segment(&mut off, false);
         assert!(!off.contains(&StatusSegment::NavSync));
+    }
+
+    /// ツリー選択のロック（#1898）の区画は、ロック中だけ出る。
+    #[test]
+    fn tree_lock_segment_only_when_locked() {
+        let mut on = vec![StatusSegment::AutoUpdatePaused];
+        push_tree_lock_segment(&mut on, true);
+        assert_eq!(on.last(), Some(&StatusSegment::TreeLocked));
+
+        let mut off = vec![StatusSegment::AutoUpdatePaused];
+        push_tree_lock_segment(&mut off, false);
+        assert!(!off.contains(&StatusSegment::TreeLocked));
     }
 
     /// ディスク容量は取得できたときだけ末尾に付き、None なら出ない（非対応FSで非表示）。

@@ -344,6 +344,7 @@ menu-tree-reveal-current = 現在のフォルダーまで展開(&E)
 menu-tree-collapse-all = すべて折りたたむ(&C)
 menu-tree-collapse-others = 現在のフォルダー以外を折りたたむ(&O)
 menu-tree-filter = ツリーを絞り込む(&F)
+menu-tree-lock = ツリーをロック(&L)
 # アクセスキーは表示メニュー内で重複させない（#1666）。T / S / B は既に使われているので
 # 「toolbar」「status Bar」から残っている文字を採る（#1505）。
 menu-view-toolbar = ツールバー(&O)
@@ -445,6 +446,7 @@ status-items = {$count} 項目
 # 自動更新の一時停止中だけ出す（#1375）。一覧が古いまま止まっていることの唯一の常設表示。
 status-auto-update-paused = 自動更新 停止中
 status-nav-sync = 同期中
+status-tree-locked = ツリー ロック中
 status-items-filtered = {$visible} / {$total} 項目
 # 即時フィルターを保持中だけ出す（#1347）。フォルダーを移っても同じ照合語が効いていることを示す。
 status-held-filter = 保持: {$query}
@@ -663,6 +665,7 @@ cmd-tree-reveal-current = ツリーを現在のフォルダーまで展開
 cmd-tree-collapse-all = ツリーをすべて折りたたむ
 cmd-tree-collapse-others = ツリーを現在のフォルダー以外折りたたむ
 cmd-tree-filter = ツリーを絞り込む
+cmd-tree-lock = ツリーをロック（選択してもフォルダーを開かない）
 cmd-view-toolbar = ツールバーの表示切替
 cmd-view-status-bar = ステータスバーの表示切替
 cmd-view-grid = グリッド/詳細表示の切替
