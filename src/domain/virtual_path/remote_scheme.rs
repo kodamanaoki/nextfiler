@@ -28,7 +28,8 @@ pub struct RemoteScheme {
     pub family: RemoteFamily,
     /// TLS（HTTPS / FTPS / SSH）側か。SFTP は常に真。
     pub secure: bool,
-    /// 接続一覧に出す表示名。
+    /// 接続一覧に出す表示名（#1329 の `protocol_label`）。固有名詞で翻訳しないので、表示用でも
+    /// i18n を通さずドメインの表に置く（綴りと表示名を 1 行で並べて食い違いを防ぐのが目的）。
     pub label: &'static str,
 }
 

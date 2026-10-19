@@ -65,6 +65,18 @@ pub fn accept_text(scheme: &RemoteScheme) -> String {
     format!("{}://", scheme.name)
 }
 
+/// EDIT の文字列 `text` がスキームの行（[`row_label`]）そのものなら、確定で書く文字列を返す。
+///
+/// 矢印で選んだ行は EDIT へ写ったまま残る（`Esc` で候補を閉じても COMBOBOX は EDIT を戻さない）。
+/// 写った `sftp://  —  説明` は開ける場所ではないので、`Enter` はドロップダウンの開閉や控えに
+/// よらず、文字列だけでこれを見分ける。
+pub fn accept_for_row(text: &str) -> Option<String> {
+    REMOTE_SCHEMES
+        .iter()
+        .find(|scheme| row_label(scheme) == text)
+        .map(accept_text)
+}
+
 /// スキームの説明。`fl!` はリテラルのキーしか取れないので種別で引く（網羅 `match` なので、
 /// 種別を足せばここでコンパイルが止まる）。
 fn description(scheme: &RemoteScheme) -> String {
@@ -122,6 +134,19 @@ mod tests {
             "sftp://", "sftp://h", r"C:\", "C:/", "/p", "~", r"\\nas", "s 3", "3s",
         ] {
             assert!(names(input).is_empty(), "{input}");
+        }
+    }
+
+    #[test]
+    fn accept_for_row_recognizes_only_whole_rows() {
+        for scheme in REMOTE_SCHEMES {
+            assert_eq!(
+                accept_for_row(&row_label(scheme)),
+                Some(accept_text(scheme))
+            );
+        }
+        for text in ["", "s", "sftp://", "sftp://  —  ", r"C:\"] {
+            assert_eq!(accept_for_row(text), None, "{text}");
         }
     }
 

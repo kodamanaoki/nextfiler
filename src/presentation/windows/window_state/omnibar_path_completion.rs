@@ -321,37 +321,24 @@ impl OmnibarController {
         true
     }
 
-    /// パス編集の `Enter` で、矢印で選んだ**スキームの行**を確定する（#1493）。確定したら `true`
+    /// パス編集の `Enter` で、EDIT に写った**スキームの行**を確定する（#1493）。確定したら `true`
     /// （呼び出し側はナビゲートしない）。
     ///
-    /// スキームの行は EDIT へ写ると `sftp://  —  説明` で、そのまま開けば必ず失敗する。行と一致
-    /// しない入力（`c` と打っただけ等）は従来どおりナビゲートへ流す——`c` が `C:\` へ行く
-    /// ドライブレター補完を候補が奪わない。フォルダーの行は写った文字列がそのまま開けるパス
-    /// なので、ここでは扱わない（従来どおり Enter で移動する）。
+    /// スキームの行は EDIT へ写ると `sftp://  —  説明` で、そのまま開けば必ず失敗する。判定は
+    /// **EDIT の文字列だけ**で行い、候補が今並んでいるかは見ない——矢印で選んでから `Esc` で
+    /// 候補だけを閉じても、COMBOBOX は写った行を EDIT に残すため。行と一致しない入力（`c` と
+    /// 打っただけ等）は従来どおりナビゲートへ流す——`c` が `C:\` へ行くドライブレター補完を
+    /// 候補が奪わない。フォルダーの行は写った文字列がそのまま開けるパスなので扱わない。
     pub fn accept_scheme_on_enter(state: &mut WindowState) -> bool {
-        if !Self::path_candidates_shown(state) {
+        if state.ui.ui_components.omnibar_mode != OmnibarMode::Edit {
             return false;
         }
-        let Some(completion) = state.ui.ui_components.path_completion.as_ref() else {
-            return false;
-        };
-        if !matches!(completion.listing, PathListing::Schemes) {
-            return false;
-        }
-        let Some(text) = state
+        let Some(next) = state
             .ui
             .ui_components
             .address_bar
             .as_ref()
-            .map(|ab| ab.get_path())
-        else {
-            return false;
-        };
-        let Some(next) = completion
-            .shown
-            .iter()
-            .find(|row| row.row == text)
-            .map(|row| row.accept.clone())
+            .and_then(|ab| scheme_completion::accept_for_row(&ab.get_path()))
         else {
             return false;
         };
@@ -722,6 +709,41 @@ mod tests {
         assert!(ab.dropdown_open());
         assert!(!OmnibarController::accept_scheme_on_enter(&mut state));
         assert_eq!(ab.path(), "f");
+    }
+
+    /// キー経路（`handle_navigation`）を通した `Enter`。矢印で選んだ行は `Esc` で候補を閉じても
+    /// EDIT に写ったまま残る（本物の COMBOBOX は戻さない）ので、その `Enter` でも移動しない。
+    #[test]
+    fn enter_after_esc_on_a_selected_scheme_row_does_not_navigate() {
+        use crate::presentation::keyboard::KeyboardHandler;
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN};
+
+        let in_flight = |state: &WindowState| {
+            state.ui.pane_manager.panes[0]
+                .active_tab()
+                .in_flight_listing
+                .is_some()
+        };
+
+        let (mut state, ab) = edit_state();
+        type_text(&mut state, &ab, "s");
+        ab.select_item(0);
+        KeyboardHandler::handle_navigation(&mut state, HWND::default(), VK_ESCAPE.0, false);
+        assert!(!ab.dropdown_open(), "Esc で候補だけ閉じる");
+        assert!(ab.path().starts_with("sftp://  —  "), "{}", ab.path());
+
+        KeyboardHandler::handle_navigation(&mut state, HWND::default(), VK_RETURN.0, false);
+        assert_eq!(ab.path(), "sftp://");
+        assert!(!in_flight(&state), "写った行へナビゲートしてはいけない");
+        assert_eq!(state.ui.ui_components.omnibar_mode, OmnibarMode::Edit);
+
+        // 対照: スキームの候補が並んでいても、EDIT が行でなければ従来どおり移動する
+        // （上の assert が空振りしていない）。
+        let (mut state, ab) = edit_state();
+        type_text(&mut state, &ab, "f");
+        ab.type_text(r"C:\Windows");
+        KeyboardHandler::handle_navigation(&mut state, HWND::default(), VK_RETURN.0, false);
+        assert!(in_flight(&state));
     }
 
     /// フォルダーの行は写った文字列がそのまま開けるパスなので、`Enter` を横取りしない。

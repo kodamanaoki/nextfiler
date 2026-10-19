@@ -183,7 +183,7 @@ src/
 │   ├── user_command.rs            # ユーザー定義外部コマンドの引数テンプレート（#867）
 │   ├── virtual_path.rs            # 物理/アーカイブ/クラウド統一パス型 本体
 │   ├── virtual_path/              # parser / ops / display / url_normalizer / search_query / wsl /
-│   │                              #   location_key / metadata_condition / unc / tests
+│   │                              #   location_key / metadata_condition / unc / remote_scheme / tests
 │   ├── visibility_filter.rs       # 列挙時の可視性の規則（隠し属性・常時非表示パターン、#835 / #1457）
 │   ├── watcher.rs                 # 変更監視のケイパビリティ抽象（WatchableFileSystem）
 │   ├── wildcard.rs                # ワイルドカードパターン → 正規表現の共通変換
@@ -329,6 +329,7 @@ src/
 │   │   ├── omnibar.rs             # Omnibar（統合入力欄）のモード定義
 │   │   ├── pane.rs                # ペイン管理
 │   │   ├── path_completion.rs / path_completion_session.rs # パス入力のサブフォルダー補完の規則・状態機械（#1377 / #2317）
+│   │   ├── scheme_completion.rs   # パス編集のリモートスキーム入力補助の規則（#1493）
 │   │   ├── popup_menu.rs          # Windows 11 スタイルの自前ポップアップメニュー（+ popup_menu/）
 │   │   ├── preview_host.rs        # プレビュー描画ホスト（+ handler_session: IPreviewHandler のワーカー）
 │   │   ├── specs.rs               # ビュー操作トレイト・DPI 対応サイズ定数
@@ -469,7 +470,7 @@ src/
 | --------------------- | ---------------------------------------------------------------------- |
 | `file_system.rs`      | `FileSystem` トレイトと**ケイパビリティ・トレイト群**（後述）、`FileItem`、`FileType` などのコアデータ型を定義 |
 | `watcher.rs`          | 変更監視のケイパビリティ抽象 `WatchableFileSystem` / `DirectoryWatch`（#693）。詳細: [`architecture/directory_watcher.md`](architecture/directory_watcher.md) |
-| `virtual_path.rs`     | 物理パス・アーカイブ内パス・各クラウド URL を統一的に扱う `VirtualPath` 型（`virtual_path/` に parser/ops/display/url_normalizer/search_query/wsl/location_key/metadata_condition/unc を分割。`location_key` は場所ごとの設定を引く照合キー #2302、`metadata_condition` は検索・即時フィルターのメタデータ条件 #2572、`unc` はサーバーだけの UNC（`\\HOST`）の判別 #1489） |
+| `virtual_path.rs`     | 物理パス・アーカイブ内パス・各クラウド URL を統一的に扱う `VirtualPath` 型（`virtual_path/` に parser/ops/display/url_normalizer/search_query/wsl/location_key/metadata_condition/unc/remote_scheme を分割。`location_key` は場所ごとの設定を引く照合キー #2302、`metadata_condition` は検索・即時フィルターのメタデータ条件 #2572、`unc` はサーバーだけの UNC（`\\HOST`）の判別 #1489、`remote_scheme` は手で打てる接続型スキームの表 #1493） |
 | `archive_provider.rs` | アーカイブ操作のための `ArchiveProvider` トレイトと拡張子判定          |
 | `file_name.rs`        | 「どこからが拡張子か」の単一規則 `split_stem_ext`。一括リネーム（#43）の拡張子保持と、名前列・グリッドのラベルの中間省略（#1470 / #1554）が共有する |
 | `search_backend.rs`   | 検索（`search://`）バックエンドのプロバイダーレジストリ（#886）           |
@@ -904,6 +905,7 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | `home_view.rs`          | ホーム画面（`home://`）のカードビュー（`home_view/` に event_handler/layout/renderer/state を分割）。詳細: [`specs/ui/home_view.md`](specs/ui/home_view.md) |
 | `popup_menu.rs`         | Windows 11 スタイルの自前ポップアップメニュー（#853 / #678） |
 | `path_completion.rs` / `path_completion_session.rs` | パス入力のサブフォルダー補完の純粋な規則（#1377）と、EDIT ベースの入力欄（移動先・宛先ダイアログ）向けの補完状態機械（#2317） |
+| `scheme_completion.rs`  | パス編集の空欄・スキーム名の打ちかけに出すリモートスキームの候補の規則（#1493）。候補は `domain::virtual_path::REMOTE_SCHEMES` から引く |
 | `job_list.rs` / `job_history.rs` | ジョブ一覧の行組み立て（#2019）と、完了ジョブのセッション内履歴（#2020） |
 | `notification_history.rs` / `undo_history.rs` | トースト通知の履歴（#1411）と、取り消し履歴の一覧の行モデル（#1463） |
 | `operation_log.rs` | 永続操作ログ（#1449）の 1 件の組み立て（`entry_from` / `origin_of`）と、一覧の行・検索・エクスポート本文 |

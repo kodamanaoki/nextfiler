@@ -19,6 +19,7 @@ Google Drive / Dropbox / Box）・接続型サーバー（SFTP / FTP / WebDAV / 
 | `location_key.rs` | 場所ごとの設定（タブ装飾 #1437・フォルダー別ビュー #478・カーソル位置の記憶 #1405）を引く照合キー `location_match_key`（#2302）。大小を区別しない FS だけ畳む |
 | `unc.rs` | 共有名を持たない UNC（`\\HOST`、サーバーだけ）の形の判別（#1489）。std の `Path` は UNC と見なさないので、ここが単一ソース |
 | `wsl.rs` | WSL のディストリビューション共有（`\\wsl.localhost\…` / `\\wsl$\…`）の判別（#658） |
+| `remote_scheme.rs` | 手で打てる接続型スキーム（`sftp` / `ftp` / `ftps` / `webdav` / `davs` / `s3` / `s3http` / `seafile` / `seafilehttp`）の表 `REMOTE_SCHEMES`（#1493）。パーサーの分岐・表示の書き出し・接続一覧の表示名・アドレスバーのスキーム補完の単一ソース |
 
 ---
 
