@@ -289,6 +289,17 @@ impl WindowState {
             show_status_bar: config.window.show_status_bar,
             // プレビューペイン（#796）の表示状態/幅を config から復元する。幅が未設定なら既定を使う。
             preview_visible: config.window.preview_visible,
+            // フローティングプレビュー（#1443）。矩形は x/y/width/height から RECT へ戻す。
+            preview_floating: config.window.preview_floating,
+            preview_window_topmost: config.window.preview_window_topmost,
+            preview_window_bounds: config.window.preview_window_bounds.map(|b| {
+                windows::Win32::Foundation::RECT {
+                    left: b.x,
+                    top: b.y,
+                    right: b.x + b.width,
+                    bottom: b.y + b.height,
+                }
+            }),
             preview_width_px: config
                 .window
                 .preview_width

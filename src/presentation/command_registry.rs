@@ -347,6 +347,11 @@ pub struct CommandContext {
     /// 詳細ペインを表示している（`IDM_VIEW_INFO_PANE`、#1507）。ペインが開いていて、かつ
     /// 詳細タブを映しているときだけ真。
     pub info_pane_visible: bool,
+    /// サイドペインを別窓で表示する設定か（`IDM_VIEW_PREVIEW_WINDOW`、#1443）。
+    /// `layout_state.preview_floating`。ペインが閉じていても設定としては保たれる。
+    pub preview_floating: bool,
+    /// 別窓を常に最前面にする設定か（`IDM_VIEW_PREVIEW_WINDOW_TOPMOST`、#1443）。
+    pub preview_window_topmost: bool,
     /// サイドペインが開いている（タブはどちらでもよい、#2611）。チェック表示用の上の 2 つと
     /// 違い**`enabled` の述語**（`switch-side-pane-tab`）が見るので、`tree_visible` と同じく
     /// ホットパスの `command_context` でも埋める（`LayoutState` の bool を読むだけ）。
@@ -713,6 +718,16 @@ fn is_held_filter_scoped(ctx: &CommandContext) -> bool {
 fn is_preview_visible(ctx: &CommandContext) -> bool {
     ctx.preview_visible
 }
+/// サイドペインを別窓で表示する設定（`IDM_VIEW_PREVIEW_WINDOW`、#1443）。
+fn is_preview_floating(ctx: &CommandContext) -> bool {
+    ctx.preview_floating
+}
+
+/// 別窓を常に最前面にする設定（`IDM_VIEW_PREVIEW_WINDOW_TOPMOST`、#1443）。
+fn is_preview_window_topmost(ctx: &CommandContext) -> bool {
+    ctx.preview_window_topmost
+}
+
 /// 詳細ペイン表示中（`IDM_VIEW_INFO_PANE`、#1507）。
 fn is_info_pane_visible(ctx: &CommandContext) -> bool {
     ctx.info_pane_visible
@@ -4369,6 +4384,34 @@ pub const COMMANDS: &[Command] = &[
         enabled: always,
         checked: Some(is_info_pane_visible),
     },
+    // フローティングプレビュー（#1443）。サイドペインを別窓へ付け替える。既定キーは配らない
+    // （空きがあっても配らない方針 #1381）。
+    Command {
+        id: menu::IDM_VIEW_PREVIEW_WINDOW,
+        name: "toggle-preview-window",
+        name_key: "cmd-view-preview-window",
+        menu_key: Some("menu-view-preview-window"),
+        glyph: None,
+        aliases: &["preview-window", "float-preview"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::View,
+        enabled: always,
+        checked: Some(is_preview_floating),
+    },
+    Command {
+        id: menu::IDM_VIEW_PREVIEW_WINDOW_TOPMOST,
+        name: "toggle-preview-window-topmost",
+        name_key: "cmd-view-preview-window-topmost",
+        menu_key: Some("menu-view-preview-window-topmost"),
+        glyph: None,
+        aliases: &["preview-topmost"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::View,
+        enabled: always,
+        checked: Some(is_preview_window_topmost),
+    },
     // サイドペインのタブを［詳細｜プレビュー］で入れ替える（#2611）。F3 と `toggle-info-pane` は
     // 映しているタブで押すと閉じるので、閉じずにタブだけを切り替える入口。既定キーは配らない
     // （#1379 原則 1）。閉じているときは開くものが決まらないので無効。
@@ -5482,6 +5525,8 @@ mod tests {
             flattened: true,
             preview_visible: true,
             info_pane_visible: true,
+            preview_floating: true,
+            preview_window_topmost: true,
             side_pane_open: true,
             auto_update_paused: true,
             nav_sync_on: true,
@@ -6607,6 +6652,10 @@ mod tests {
         (menu::IDM_VIEW_FLATTEN_SUBFOLDERS, |c| c.flattened = true),
         (menu::IDM_VIEW_PREVIEW, |c| c.preview_visible = true),
         (menu::IDM_VIEW_INFO_PANE, |c| c.info_pane_visible = true),
+        (menu::IDM_VIEW_PREVIEW_WINDOW, |c| c.preview_floating = true),
+        (menu::IDM_VIEW_PREVIEW_WINDOW_TOPMOST, |c| {
+            c.preview_window_topmost = true
+        }),
         (menu::IDM_VIEW_AUTO_UPDATE, |c| c.auto_update_paused = true),
         (menu::IDM_VIEW_NAV_SYNC, |c| c.nav_sync_on = true),
         (menu::IDM_VIEW_SUSPEND_GLOBAL_HIDE, |c| {

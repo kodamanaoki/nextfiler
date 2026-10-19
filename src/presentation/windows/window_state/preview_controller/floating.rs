@@ -172,19 +172,6 @@ impl PreviewController {
         }
     }
 
-    /// 別窓が出ていれば、その今の位置を控える（config へ保存する直前に呼ぶ）。
-    pub fn capture_window_bounds(state: &mut WindowState) {
-        if let Some(bounds) = state
-            .ui
-            .ui_components
-            .preview_window
-            .as_ref()
-            .and_then(PreviewWindow::bounds)
-        {
-            state.ui.layout_state.preview_window_bounds = Some(bounds);
-        }
-    }
-
     /// 主窓の窓矩形。最小化中は位置が `(-32000, -32000)` になるので使わない。
     fn owner_rect(window: HWND) -> Option<RECT> {
         use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsIconic};

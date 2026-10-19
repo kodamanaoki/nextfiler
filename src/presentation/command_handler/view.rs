@@ -425,6 +425,20 @@ dispatch_commands! {
         );
     }
 
+    menu::IDM_VIEW_PREVIEW_WINDOW => {
+        // サイドペインを別窓 ⇄ 右ドックで切り替える（#1443）。
+        crate::presentation::windows::window_state::PreviewController::toggle_window(
+            state, window,
+        );
+    }
+
+    menu::IDM_VIEW_PREVIEW_WINDOW_TOPMOST => {
+        // 別窓を常に最前面にするかを切り替える（#1443）。
+        crate::presentation::windows::window_state::PreviewController::toggle_window_topmost(
+            state,
+        );
+    }
+
     menu::IDM_VIEW_SWITCH_SIDE_PANE_TAB => {
         // 開いているサイドペインのタブだけを入れ替える（#2611）。タブ帯のクリックと同じ本体。
         crate::presentation::windows::window_state::PreviewController::switch_tab(state, window);

@@ -540,6 +540,13 @@ mode = "system"
 # [preview]
 # advance_across_folders = true   # 隣のフォルダーへ続けて閲覧する（既定: false）
 # slideshow_interval_secs = 5    # スライドショーの自動送りの間隔（秒。既定: 5、範囲: 1〜3600）
+#
+# フローティングプレビュー（#1443）の状態は [window] にアプリが書き込みます（通常は手で
+# 書く必要はありません。コマンド toggle-preview-window / toggle-preview-window-topmost で切り替え）。
+# [window]
+# preview_floating = false       # サイドペインを別窓で表示する（既定: false）
+# preview_window_topmost = true  # 別窓を常に最前面にする（既定: true）
+# preview_window_bounds = { x = 100, y = 100, width = 640, height = 480 }   # 別窓の位置と大きさ（スクリーン座標・物理px）
 
 # --- 登録フォルダー（ブックマーク） ----------------------------------------
 # 個人データのためこのサンプルには含めていません。アプリ上の「登録フォルダー」
