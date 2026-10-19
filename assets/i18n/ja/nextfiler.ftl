@@ -215,6 +215,7 @@ toast-preview-encoding-unavailable = 文字コードを指定できるのはテ�
 toast-preview-load-full-unavailable = 続きを読み込めるのは、プレビューにテキストを途中まで表示しているときだけです
 toast-preview-load-full-limit = このファイルは大きすぎるため、これ以上はプレビューに表示できません
 toast-preview-load-excluded-unavailable = 読み込めるのは、除外パターンで自動読み込みを止めたファイルを表示しているときだけです
+toast-preview-window-open-failed = プレビューを別窓で開けませんでした
 toast-preview-image-unavailable = 回転・反転・倍率の変更ができるのは画像を表示しているときだけです
 toast-preview-copy-image-failed = 画像をクリップボードにコピーできませんでした
 toast-preview-image-copied = 画像をコピーしました

@@ -36,26 +36,45 @@
 //! 一緒に壊れ（`WM_DESTROY` で状態の Box が解放され）、主窓の後始末から見える
 //! `PreviewHost` が解放済みの状態を指すことになる。そこで `WM_DESTROY` ではホストを主窓へ
 //! 戻して隠す。どの経路で壊れても、ホストの寿命は従来どおり主窓の子として終わる。
+//!
+//! 同じ理由で、主窓の `WM_DESTROY` から保存する時点では**この窓はもう無い**。位置と大きさは
+//! 動くたびに控えておき（`WM_WINDOWPOSCHANGED`）、窓が無くなった後もそれを返す
+//! （[`PreviewWindow::bounds`]）。
+//!
+//! ## 主窓の有効／表示に従う
+//!
+//! オーナー付きの窓は、オーナーの**最小化**には従うが、`EnableWindow(owner, FALSE)`（モーダル）
+//! にも `ShowWindow(owner, SW_HIDE)`（トレイ格納）にも従わない。右ドックのホストは主窓の子
+//! だったのでどちらも自動で効いていた。主窓の `WM_ENABLE` / `WM_SHOWWINDOW` から
+//! [`follow_owner_enabled`] / [`hide_for_owner`] を呼んで同じ状態へ揃える——放っておくと
+//! モーダルの最中に別窓の `×` やタブ帯が主窓へ投函し、モーダルの外側が握っている
+//! `&mut WindowState` に再入する（#1957 と同じ型）。モーダルの間は最前面も外す（最前面の
+//! 別窓が確認ダイアログを覆わないように）。
 
 use crate::presentation::components::preview_host::PreviewHost;
 use crate::presentation::windows::main_window::app_message::{
     AppMessage, PreviewWindowEvent, post_app_message,
 };
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::Once;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromRect};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromRect,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GW_OWNER, GWLP_USERDATA, GetClientRect,
-    GetParent, GetWindow, GetWindowLongPtrW, GetWindowRect, HICON, HWND_NOTOPMOST, HWND_TOPMOST,
-    IDC_ARROW, IsWindow, LoadCursorW, MINMAXINFO, MoveWindow, RegisterClassW, SW_HIDE, SW_SHOWNA,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetParent, SetWindowLongPtrW,
-    SetWindowPos, SetWindowTextW, ShowWindow, WM_CLOSE, WM_DESTROY, WM_DPICHANGED,
-    WM_GETMINMAXINFO, WM_SETFOCUS, WM_SIZE, WNDCLASSW, WS_CAPTION, WS_CLIPCHILDREN,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowExW, GW_OWNER, GWLP_USERDATA,
+    GetClientRect, GetParent, GetWindow, GetWindowLongPtrW, GetWindowRect, HICON, HWND_NOTOPMOST,
+    HWND_TOPMOST, IDC_ARROW, IsIconic, IsWindow, IsWindowVisible, LoadCursorW, MINMAXINFO,
+    MoveWindow, RegisterClassW, SW_HIDE, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SetParent, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, WM_CLOSE,
+    WM_DESTROY, WM_DPICHANGED, WM_GETMINMAXINFO, WM_SETFOCUS, WM_SIZE, WM_WINDOWPOSCHANGED,
+    WNDCLASSW, WS_CAPTION, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_SYSMENU,
+    WS_THICKFRAME,
 };
 use windows::core::{PCWSTR, w};
 
@@ -74,6 +93,9 @@ const MIN_TRACK_HEIGHT: i32 = 150;
 /// 保存位置が「見えている」とみなすために画面内に要るキャプション帯の高さ（論理ピクセル）。
 /// 掴んで動かせる部分が画面に残っていれば、利用者は自分で戻せる。
 const CAPTION_PROBE_HEIGHT: i32 = 24;
+/// 同じく、作業領域に載っているべきキャプション帯の幅（論理ピクセル）。1px の重なりで
+/// 「見えている」と判定すると、掴めない位置に開く。
+const CAPTION_PROBE_MIN_VISIBLE_WIDTH: i32 = 64;
 
 /// ウィンドウが `GWLP_USERDATA` で所有する状態。UI スレッドからのみ触れる。
 struct WindowData {
@@ -85,6 +107,10 @@ struct WindowData {
     /// 閉じる要求を既にオーナーへ送ったか。送るのは冪等な「閉じる」だが、投函を重ねる理由も
     /// 無いので 1 度きりにする。
     close_requested: bool,
+    /// 利用者が選んだ「常に最前面」。モーダルの間は外し、終わったらこれへ戻す。
+    topmost: bool,
+    /// 最後の窓矩形。[`PreviewWindow`] と共有し、窓が壊れた後も読める。
+    bounds: Rc<Cell<Option<RECT>>>,
 }
 
 /// フローティングプレビューウィンドウ。生成でウィンドウが開き、drop で閉じる。
@@ -94,6 +120,8 @@ struct WindowData {
 /// 実態へ揃える（`PreviewController` の 1 か所）。
 pub struct PreviewWindow {
     hwnd: HWND,
+    /// 最後の窓矩形（`WindowData::bounds` と同じもの）。
+    bounds: Rc<Cell<Option<RECT>>>,
 }
 
 impl PreviewWindow {
@@ -134,15 +162,25 @@ impl PreviewWindow {
                 None,
             )?
         };
+        let shared = Rc::new(Cell::new(window_rect(hwnd)));
         let data = Box::new(WindowData {
             owner,
             host: host.hwnd(),
             close_requested: false,
+            topmost,
+            bounds: Rc::clone(&shared),
         });
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(data) as isize);
         }
-        let me = Self { hwnd };
+        let me = Self {
+            hwnd,
+            bounds: shared,
+        };
+        // モーダルの最中に開いたなら、その状態へ揃えてから見せる。
+        if !unsafe { IsWindowEnabled(owner) }.as_bool() {
+            apply_owner_enabled(hwnd, false);
+        }
         me.apply_theme(dark);
         host.set_parent(hwnd, false);
         me.layout_host();
@@ -174,23 +212,27 @@ impl PreviewWindow {
         }
     }
 
-    /// 常に最前面（`WS_EX_TOPMOST`）を付け外しする。フォーカスは動かさない。
+    /// 常に最前面（`WS_EX_TOPMOST`）を付け外しする。フォーカスは動かさない。モーダルの間
+    /// （オーナーが無効）は覚えるだけで、終わったときに効かせる。
     pub fn set_topmost(&self, topmost: bool) {
-        let after = if topmost {
-            HWND_TOPMOST
-        } else {
-            HWND_NOTOPMOST
+        let owner_enabled = match unsafe { data_of(self.hwnd) } {
+            Some(data) => {
+                data.topmost = topmost;
+                unsafe { IsWindowEnabled(data.owner) }.as_bool()
+            }
+            None => true,
         };
+        if owner_enabled {
+            set_z_topmost(self.hwnd, topmost);
+        }
+    }
+
+    /// 出ていなければ（主窓を隠している間に開いた・トレイから戻した）非アクティブで出す。
+    pub fn show(&self) {
         unsafe {
-            let _ = SetWindowPos(
-                self.hwnd,
-                Some(after),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            );
+            if !IsWindowVisible(self.hwnd).as_bool() {
+                let _ = ShowWindow(self.hwnd, SW_SHOWNA);
+            }
         }
     }
 
@@ -209,15 +251,18 @@ impl PreviewWindow {
         }
     }
 
-    /// 現在の窓矩形（スクリーン座標・物理ピクセル）。保存用。
+    /// 最後の窓矩形（スクリーン座標・物理ピクセル）。保存用。
     ///
-    /// 主窓を最小化している間この窓は隠れるが、矩形は保たれる（`WS_POPUP` は自分では
-    /// 最小化しない）ので `GetWindowRect` のままでよい。
+    /// **窓が既に壊れていても返す。** 主窓の `WM_DESTROY`（＝通常終了の保存点）の時点では、
+    /// オーナーの破棄が所有する窓を先に壊しているので `GetWindowRect` は失敗する。動くたびに
+    /// 控えた値（`WM_WINDOWPOSCHANGED`）を返す。
     pub fn bounds(&self) -> Option<RECT> {
-        let mut rect = RECT::default();
-        unsafe { GetWindowRect(self.hwnd, &mut rect) }
-            .is_ok()
-            .then_some(rect)
+        if unsafe { IsWindow(Some(self.hwnd)) }.as_bool()
+            && let Some(rect) = window_rect(self.hwnd)
+        {
+            self.bounds.set(Some(rect));
+        }
+        self.bounds.get()
     }
 
     /// クライアント全域へホストを敷き直す。
@@ -238,6 +283,75 @@ impl PreviewWindow {
             }
         }
     }
+}
+
+/// `hwnd` の窓矩形。主窓の最小化中（この窓は隠れているだけ）でも矩形は保たれる。
+fn window_rect(hwnd: HWND) -> Option<RECT> {
+    let mut rect = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut rect) }
+        .is_ok()
+        .then_some(rect)
+}
+
+/// 最前面を付け外しする（z 順だけ。位置・大きさ・アクティブは動かさない）。
+fn set_z_topmost(hwnd: HWND, topmost: bool) {
+    let after = if topmost {
+        HWND_TOPMOST
+    } else {
+        HWND_NOTOPMOST
+    };
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            Some(after),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+
+/// オーナーの有効／無効へ 1 枚の別窓を揃える。無効の間は最前面も外す。
+fn apply_owner_enabled(hwnd: HWND, enabled: bool) {
+    unsafe {
+        let _ = EnableWindow(hwnd, enabled);
+    }
+    if let Some(data) = unsafe { data_of(hwnd) }
+        && data.topmost
+    {
+        set_z_topmost(hwnd, enabled);
+    }
+}
+
+/// `owner` が所有するこのクラスの窓をすべて訪ねる。`WindowState` を経由しないのは、呼び出し元
+/// （主窓の `WM_ENABLE`）がモーダルの開閉の最中で、状態の借用が外側に居るため。
+fn for_each_owned(owner: HWND, mut f: impl FnMut(HWND)) {
+    let mut after: Option<HWND> = None;
+    while let Ok(hwnd) = unsafe { FindWindowExW(None, after, CLASS_NAME, PCWSTR::null()) } {
+        if hwnd.is_invalid() {
+            break;
+        }
+        if unsafe { GetWindow(hwnd, GW_OWNER) }.is_ok_and(|o| o == owner) {
+            f(hwnd);
+        }
+        after = Some(hwnd);
+    }
+}
+
+/// 主窓の `WM_ENABLE` から呼ぶ。モーダルの間、別窓も入力を受けないようにする（モジュール冒頭
+/// 「主窓の有効／表示に従う」）。
+pub fn follow_owner_enabled(owner: HWND, enabled: bool) {
+    for_each_owned(owner, |hwnd| apply_owner_enabled(hwnd, enabled));
+}
+
+/// 主窓を `ShowWindow(SW_HIDE)` で隠すとき（トレイ格納）に呼ぶ。出し直しは主窓が出たときに
+/// `PreviewController` が行う（[`PreviewWindow::show`]）。
+pub fn hide_for_owner(owner: HWND) {
+    for_each_owned(owner, |hwnd| unsafe {
+        let _ = ShowWindow(hwnd, SW_HIDE);
+    });
 }
 
 impl Drop for PreviewWindow {
@@ -266,9 +380,12 @@ pub fn resolve_bounds(
 ) -> RECT {
     let dpi = dpi.max(96) as i32;
     let scale = |v: i32| v * dpi / 96;
+    // 保存矩形の大きさの下限は**スケールしない値**で見る。保存矩形が載っているモニターの DPI は
+    // ここでは分からず、主窓の DPI でスケールすると、低い DPI のモニターで小さく縮めた窓を
+    // 捨ててしまう。ここで弾きたいのは潰れた（手で壊した）矩形だけ。
     if let Some(r) = saved
-        && r.right - r.left >= scale(MIN_TRACK_WIDTH)
-        && r.bottom - r.top >= scale(MIN_TRACK_HEIGHT)
+        && r.right - r.left >= MIN_TRACK_WIDTH
+        && r.bottom - r.top >= MIN_TRACK_HEIGHT
         && visible(&r)
     {
         return r;
@@ -299,15 +416,40 @@ pub fn resolve_bounds(
     }
 }
 
-/// `rect` のキャプション帯（上端から [`CAPTION_PROBE_HEIGHT`]）がどこかのモニターに載っているか。
+/// `rect` のキャプション帯（上端から [`CAPTION_PROBE_HEIGHT`]）が、どこかのモニターの作業領域に
+/// 掴める幅（[`CAPTION_PROBE_MIN_VISIBLE_WIDTH`]）以上載っているか。
 pub fn caption_on_screen(rect: &RECT, dpi: u32) -> bool {
+    let dpi = dpi.max(96) as i32;
     let probe = RECT {
         left: rect.left,
         top: rect.top,
         right: rect.right,
-        bottom: rect.top + CAPTION_PROBE_HEIGHT * dpi.max(96) as i32 / 96,
+        bottom: rect.top + CAPTION_PROBE_HEIGHT * dpi / 96,
     };
-    !unsafe { MonitorFromRect(&probe, MONITOR_DEFAULTTONULL) }.is_invalid()
+    let monitor = unsafe { MonitorFromRect(&probe, MONITOR_DEFAULTTONULL) };
+    if monitor.is_invalid() {
+        return false;
+    }
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+        return false;
+    }
+    caption_overlaps_enough(
+        &probe,
+        &info.rcWork,
+        CAPTION_PROBE_MIN_VISIBLE_WIDTH * dpi / 96,
+    )
+}
+
+/// キャプション帯 `probe` と作業領域 `work` の重なりが、幅 `min_width` 以上（帯がそれより狭ければ
+/// 帯の幅いっぱい）かつ帯の高さの半分以上か。
+fn caption_overlaps_enough(probe: &RECT, work: &RECT, min_width: i32) -> bool {
+    let w = probe.right.min(work.right) - probe.left.max(work.left);
+    let h = probe.bottom.min(work.bottom) - probe.top.max(work.top);
+    w >= min_width.min(probe.right - probe.left) && h * 2 >= probe.bottom - probe.top
 }
 
 /// キー入力の宛先（`GetAncestor(hwnd, GA_ROOT)`）がこの窓なら、キーフィルターを引く主窓
@@ -371,6 +513,17 @@ unsafe extern "system" fn wnd_proc(
                 }
             }
             LRESULT(0)
+        }
+        // 位置と大きさを控える（窓が壊れた後に保存するため。モジュール冒頭）。最小化中の
+        // 座標（-32000）は控えない。`WM_SIZE` / `WM_MOVE` を生むので既定処理へも流す。
+        WM_WINDOWPOSCHANGED => {
+            if let Some(data) = unsafe { data_of(hwnd) }
+                && !unsafe { IsIconic(hwnd) }.as_bool()
+                && let Some(rect) = window_rect(hwnd)
+            {
+                data.bounds.set(Some(rect));
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         // 利用者が縮められる下限（タブ帯と詳細ストリップが潰れない大きさ）。
         WM_GETMINMAXINFO => {
@@ -548,6 +701,94 @@ mod tests {
 
         drop(window);
         assert_eq!(unsafe { GetParent(host.hwnd()) }.ok(), Some(owner));
+        drop(host);
+        unsafe {
+            let _ = DestroyWindow(owner);
+        }
+    }
+
+    /// 1px かすっただけでは「見えている」にしない（掴めない位置に開く）。
+    #[test]
+    fn a_caption_that_barely_touches_the_work_area_is_not_on_screen() {
+        let work = rect(0, 0, 1920, 1040);
+        let probe = |left: i32, top: i32| rect(left, top, 600, 24);
+        assert!(!caption_overlaps_enough(&probe(1919, 100), &work, 64));
+        assert!(!caption_overlaps_enough(&probe(100, 1035), &work, 64));
+        assert!(caption_overlaps_enough(&probe(1800, 100), &work, 64));
+        assert!(caption_overlaps_enough(&probe(-500, 0), &work, 64));
+    }
+
+    /// 実窓のオーナーと別窓・ホストを作る。後始末は呼び出し側。
+    fn owner_and_window() -> (HWND, PreviewHost, PreviewWindow) {
+        use crate::presentation::components::preview_host::PreviewColors;
+        use windows::Win32::UI::WindowsAndMessaging::{WINDOW_EX_STYLE, WS_OVERLAPPEDWINDOW};
+
+        let owner = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("STATIC"),
+                w!(""),
+                WS_OVERLAPPEDWINDOW,
+                -32000,
+                -32000,
+                400,
+                300,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("owner window");
+        let colors = PreviewColors::from_tokens(
+            crate::presentation::theme::Theme::new(&None).colors(),
+            false,
+        );
+        let mut host = PreviewHost::create(owner, colors).expect("host");
+        let window = PreviewWindow::create(
+            owner,
+            &mut host,
+            rect(-32000, -32000, 400, 300),
+            false,
+            false,
+        )
+        .expect("preview window");
+        (owner, host, window)
+    }
+
+    /// 主窓の破棄は所有する窓を先に壊す。その後（＝主窓の `WM_DESTROY` の保存点）でも、
+    /// 最後の位置を返す。落ちる＝通常終了で別窓の位置が保存されない。
+    #[test]
+    fn the_last_bounds_survive_the_owner_being_destroyed() {
+        let (owner, host, window) = owner_and_window();
+        unsafe {
+            let _ = MoveWindow(window.hwnd(), -31000, -31000, 520, 410, false);
+        }
+        unsafe {
+            let _ = DestroyWindow(owner);
+        }
+        assert!(!unsafe { IsWindow(Some(window.hwnd())) }.as_bool());
+        assert_eq!(window.bounds(), Some(rect(-31000, -31000, 520, 410)));
+        drop(window);
+        drop(host);
+    }
+
+    /// 主窓の無効化（モーダル）と非表示（トレイ格納）に別窓が従う。
+    #[test]
+    fn the_window_follows_the_owner_being_disabled_and_hidden() {
+        let (owner, host, window) = owner_and_window();
+        follow_owner_enabled(owner, false);
+        assert!(!unsafe { IsWindowEnabled(window.hwnd()) }.as_bool());
+        follow_owner_enabled(owner, true);
+        assert!(unsafe { IsWindowEnabled(window.hwnd()) }.as_bool());
+
+        assert!(unsafe { IsWindowVisible(window.hwnd()) }.as_bool());
+        hide_for_owner(owner);
+        assert!(!unsafe { IsWindowVisible(window.hwnd()) }.as_bool());
+        window.show();
+        assert!(unsafe { IsWindowVisible(window.hwnd()) }.as_bool());
+
+        drop(window);
         drop(host);
         unsafe {
             let _ = DestroyWindow(owner);

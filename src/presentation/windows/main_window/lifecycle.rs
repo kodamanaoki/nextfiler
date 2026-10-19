@@ -10,8 +10,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetMenuState, GetWindowLongPtrW, MENU_ITEM_FLAGS, MF_BYCOMMAND, MF_DISABLED, MF_ENABLED,
     MF_GRAYED, MF_STRING, ModifyMenuW, PostQuitMessage, SetWindowLongPtrW, WA_ACTIVE,
     WA_CLICKACTIVE, WA_INACTIVE, WM_ACTIVATE, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DEVICECHANGE,
-    WM_ENDSESSION, WM_INITMENUPOPUP, WM_NCCREATE, WM_NCDESTROY, WM_QUERYENDSESSION, WM_SHOWWINDOW,
-    WM_SYSCOMMAND,
+    WM_ENABLE, WM_ENDSESSION, WM_INITMENUPOPUP, WM_NCCREATE, WM_NCDESTROY, WM_QUERYENDSESSION,
+    WM_SHOWWINDOW, WM_SYSCOMMAND,
 };
 
 /// # Safety
@@ -452,13 +452,36 @@ pub unsafe fn handle(
         // **直前**に届くので、この場で `IsWindowVisible` を見ても偽のままのため。
         // `DefWindowProc` へは流す（`None`）。最小化からの復元は `WS_VISIBLE` が変わらず
         // ここへ来ないので、`layout.rs` の `WM_SIZE` が同じ投函をする（#2206）。
+        //
+        // フローティングプレビュー（#1443）もここで主窓の表示に揃える。オーナー付きの窓は
+        // オーナーの `SW_HIDE`（トレイ格納）に従わないので隠す側は同期で隠し、出す側は
+        // トーストと同じ理由で投函する（`--tray` 起動・起動時の復元では、主窓が初めて出る
+        // ここで別窓を開く。`WM_CREATE` の時点では主窓の配置が復元前で、中央寄せがずれる）。
         WM_SHOWWINDOW => {
+            use crate::presentation::windows::main_window::app_message::{
+                AppMessage, PreviewWindowEvent, post_app_message,
+            };
             if wparam.0 != 0 {
-                use crate::presentation::windows::main_window::app_message::{
-                    AppMessage, post_app_message,
-                };
                 post_app_message(hwnd, AppMessage::ToastsFlushRequested);
+                post_app_message(
+                    hwnd,
+                    AppMessage::PreviewWindow(PreviewWindowEvent::OwnerShown),
+                );
+            } else if lparam.0 == 0 {
+                // `lparam` が 0 なのは `ShowWindow` の呼び出しによるもの（親の最小化などの
+                // `SW_PARENTCLOSING` 系ではない）。
+                crate::presentation::components::preview_window::hide_for_owner(hwnd);
             }
+            None
+        }
+        // モーダル（`EnableWindow(主窓, FALSE)`）の間、フローティングプレビュー（#1443）も
+        // 入力を受けないようにする。オーナー付きの窓はオーナーの無効化に従わない。
+        // `WindowState` には触れない（モーダルの開閉の最中で、借用は外側に居る）。
+        WM_ENABLE => {
+            crate::presentation::components::preview_window::follow_owner_enabled(
+                hwnd,
+                wparam.0 != 0,
+            );
             None
         }
         WM_DESTROY => {

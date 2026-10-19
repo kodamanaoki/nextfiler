@@ -61,6 +61,17 @@ impl PreviewController {
                     host.update_dpi(dpi);
                 }
             }
+            // 主窓が出た（起動・トレイからの復帰）。主窓が見えない間は開くのを待っていたので
+            // ここで開き、トレイ格納で隠した別窓は出し直す。
+            PreviewWindowEvent::OwnerShown => {
+                let had_window = state.ui.ui_components.preview_window.is_some();
+                Self::sync_window(state, window);
+                match state.ui.ui_components.preview_window.as_ref() {
+                    Some(w) if had_window => w.show(),
+                    // 開けなかった（右ドックへ落ちた）か、今開いた。どちらもドックの幅が変わる。
+                    _ => Self::relayout(state, window),
+                }
+            }
         }
     }
 
@@ -99,7 +110,15 @@ impl PreviewController {
 
     /// 別窓を作ってホストを付け替える。作れなければ右ドックへ落とす（器が無いまま
     /// `preview_floating` を残すと、ドックは幅 0・別窓は無しで何も見えなくなる）。
+    ///
+    /// **主窓が見えていない間は開かない**（起動中の `WM_CREATE`・`--tray` 起動・トレイ格納中）。
+    /// オーナー付きの窓はオーナーの非表示に従わないので、ここで開くと別窓だけが画面に出る。
+    /// また `WM_CREATE` の時点の主窓の矩形・DPI は配置の復元前の値で、既定位置（主窓の中央）が
+    /// ずれる。主窓が出たとき（`PreviewWindowEvent::OwnerShown`）に改めてここへ来る。
     fn open_window(state: &mut WindowState, window: HWND) {
+        if !unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(window) }.as_bool() {
+            return;
+        }
         let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(window) }.max(96);
         let owner = Self::owner_rect(window);
         let bounds = resolve_bounds(
@@ -129,8 +148,16 @@ impl PreviewController {
                 }
             }
             Err(e) => {
+                // ログだけだと利用者には「押しても何も変わらない」にしか見えない。
                 log::warn!("フローティングプレビューを開けないので右ドックへ戻す: {e}");
                 state.ui.layout_state.preview_floating = false;
+                if let Some(toast) = &mut state.ui.toast_manager {
+                    toast.show(
+                        crate::presentation::components::toast_notification::ToastOptions::warning(
+                            crate::fl!("toast-preview-window-open-failed"),
+                        ),
+                    );
+                }
             }
         }
     }

@@ -214,6 +214,7 @@ toast-preview-encoding-unavailable = A text encoding can only be picked while te
 toast-preview-load-full-unavailable = There is more to load only while the preview shows text that was cut short
 toast-preview-load-full-limit = This file is too large to show any further in the preview
 toast-preview-load-excluded-unavailable = Loading is only available while the preview shows a file held back by an exclusion pattern
+toast-preview-window-open-failed = Couldn't open the preview in a separate window
 toast-preview-image-unavailable = Rotating, flipping and zooming only work while an image is shown
 toast-preview-copy-image-failed = Could not copy the image to the clipboard
 toast-preview-image-copied = Image copied

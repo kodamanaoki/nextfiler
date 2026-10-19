@@ -1318,6 +1318,100 @@ mod tests {
         }
     }
 
+    /// **フローティングの別窓（#1443）の中のキーは、主窓のプレビューのレーンへ届く。**
+    ///
+    /// 別窓は主窓の子ではないので、フォーカスの関門（`is_child(main, focus)`）だけだと素通しに
+    /// なる。落ちる条件: `in_floating_preview` が抜ける（別窓では `F3`・送り・`/`・`Esc` が
+    /// 一切効かない）か、`floating_window` を詰め忘れる（`→` が右ドックと同じ素通しに戻る）。
+    /// 対照として、別窓を持たない状態では同じフォーカスのキーを処理しない。
+    #[test]
+    fn keys_inside_the_floating_preview_reach_the_preview_lane() {
+        use crate::presentation::components::menu::IDM_PREVIEW_NEXT;
+        use crate::presentation::components::preview_host::{
+            PreviewColors, PreviewContent, PreviewHost,
+        };
+        use crate::presentation::components::preview_window::PreviewWindow;
+        use crate::presentation::theme::{AccentColors, ColorTokens};
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::UI::Input::KeyboardAndMouse::VK_RIGHT;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_OVERLAPPEDWINDOW,
+        };
+        use windows::core::w;
+
+        for floating in [true, false] {
+            let owner = unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE::default(),
+                    w!("STATIC"),
+                    w!(""),
+                    WS_OVERLAPPEDWINDOW,
+                    -32000,
+                    -32000,
+                    400,
+                    300,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            }
+            .expect("オーナー");
+            let colors =
+                PreviewColors::from_tokens(&ColorTokens::new(false, AccentColors::DEFAULT), false);
+            let mut host = PreviewHost::create(owner, colors).expect("プレビューホスト");
+            host.set_content(PreviewContent::Meta {
+                icon_path: None,
+                title: "a.bin".into(),
+                lines: vec![],
+            });
+            let window = PreviewWindow::create(
+                owner,
+                &mut host,
+                RECT {
+                    left: -32000,
+                    top: -32000,
+                    right: -31600,
+                    bottom: -31700,
+                },
+                false,
+                false,
+            )
+            .expect("別窓");
+
+            let main_hwnd = test_hwnd(1);
+            let provider = RecordingProvider::new();
+            provider.set_focus(host.hwnd());
+            if floating {
+                provider.set_parent(host.hwnd(), window.hwnd());
+            }
+            let mut state = create_test_state();
+            let host_hwnd = host.hwnd();
+            state.ui.ui_components.preview_host = Some(host);
+            state.ui.ui_components.preview_window = floating.then_some(window);
+            let state_box = Box::new(state);
+            provider.set_window_long_ptr(
+                main_hwnd,
+                GWLP_USERDATA.0,
+                &*state_box as *const _ as isize,
+            );
+            let filter = KeyEventFilter::new_with_provider(main_hwnd, Box::new(provider.clone()));
+            let consumed = unsafe { filter.process_keydown(&key_msg(host_hwnd, VK_RIGHT.0)) };
+
+            if floating {
+                assert!(consumed, "別窓の → は送りとして消費される");
+                assert_eq!(provider.take_sent(), vec![Sent::Command(IDM_PREVIEW_NEXT)]);
+            } else {
+                assert!(!consumed, "主窓の外のフォーカスは素通し");
+                assert!(provider.take_sent().is_empty());
+            }
+            drop(state_box);
+            unsafe {
+                let _ = DestroyWindow(owner);
+            }
+        }
+    }
+
     // ===== 二段ストロークの 2 打目（#1351）=====
 
     /// 待ち中の打鍵の扱い: 修飾キーは待ちを保ち、一覧 / ツリーへの打鍵は転送、外は解除。

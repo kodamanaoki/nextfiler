@@ -173,8 +173,11 @@ impl PreviewKeyHandler {
         }
         // 別窓（#1443）では、取り消すもの（検索の帯・矩形）が無いときの `Esc` で別窓を閉じる。
         // 閉じる本体は `×` と同じ（別窓の `WM_CLOSE` → 主窓へ「閉じる」を投函）。右ドックでは
-        // `Esc` に別の意味を持たせない（上の 2 分岐のコメント）。
+        // `Esc` に別の意味を持たせない（上の 2 分岐のコメント）。修飾つき（`Shift+Esc` など）は
+        // 別の chord なので閉じない（`←` `→` と同じ扱い）。
         if vkey == VK_ESCAPE.0
+            && !ctrl_pressed
+            && !super::shift_pressed(provider)
             && let Some(window) = state.floating_window
         {
             provider.send_message(window, WM_CLOSE, WPARAM(0), LPARAM(0));

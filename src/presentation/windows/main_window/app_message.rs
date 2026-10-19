@@ -832,6 +832,9 @@ pub enum PreviewWindowEvent {
     Close,
     /// 別窓が別の DPI のモニターへ移った。ホストのフォント・余白を別窓の DPI で組み直す。
     DpiChanged,
+    /// 主窓が表示された（起動・トレイからの復帰）。投函するのは主窓の `WM_SHOWWINDOW`。
+    /// 主窓が見えない間は別窓を開かずに待っているので、ここで開く／出し直す。
+    OwnerShown,
 }
 
 /// [`AppMessage::TabMenuCommand`] が運ぶ操作（#1734）。基準タブは同メッセージが別に運ぶ。
