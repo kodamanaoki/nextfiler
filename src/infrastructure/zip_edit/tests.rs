@@ -2,6 +2,9 @@ use super::*;
 use crate::domain::archive_provider::ArchiveProvider;
 use crate::infrastructure::dos_time::dos_local_to_system_time;
 use crate::infrastructure::local_filesystem::archive_source::testing::Script;
+use crate::infrastructure::replace_file::{
+    ERROR_UNABLE_TO_MOVE_REPLACEMENT, ERROR_UNABLE_TO_MOVE_REPLACEMENT_2,
+};
 use crate::infrastructure::zip_provider::ZipArchiveProvider;
 use crate::tests::zip_fixtures::{
     SJIS_HYOU, SJIS_NIHONGO_TXT, build_legacy_zip, make_zip_with_raw_entry_names,

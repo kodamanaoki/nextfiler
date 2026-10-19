@@ -403,6 +403,8 @@ menu-file-verify = ファイルの検証(&V)...
 menu-create-checksum = チェックサムファイルの作成(&H)...
 menu-verify-checksum = チェックサムファイルで検証(&F)...
 menu-convert-text = 文字コード・改行コードの変換(&P)...
+menu-rotate-image-left = 画像ファイルを左へ回転(&5)
+menu-rotate-image-right = 画像ファイルを右へ回転(&6)
 # 似た名前のフォルダーへの仕分け（#1368）。ツールメニューで空いているニーモニックは Q。
 menu-sort-similar = 似た名前のフォルダーへ仕分け(&1)...
 menu-compare-files = 差分ツールで比較(&C)
@@ -850,6 +852,8 @@ cmd-file-verify = ファイルの検証（ハッシュ計算・照合・デジ�
 cmd-create-checksum = チェックサムファイルの作成（.sha256 / .sha1 / .md5 / .sfv）
 cmd-verify-checksum = チェックサムファイルで一括検証
 cmd-convert-text = テキストファイルの文字コード・改行コードを一括変換（.bak 退避付き）
+cmd-rotate-image-left = 画像ファイルを左へ回転
+cmd-rotate-image-right = 画像ファイルを右へ回転
 cmd-sort-similar = 似た名前のサブフォルダーへ名前の類似度で自動仕分け（コピー / 移動）
 cmd-compare-files = 差分ツールで比較
 cmd-find-duplicates = 重複ファイルを検索（内容の一致で判定）
@@ -1343,6 +1347,8 @@ error-text-file-too-large = {$limit_mib} MiB を超えるファイルは変換�
 error-image-rotate-failed = {$name} を回転できませんでした。ファイルが壊れているか、他のプログラムが使用している可能性があります
 error-text-not-converted = 次のファイルを変換できませんでした: {$names}。原因: {$cause}
 error-text-not-converted-mixed = 次のファイルを変換できませんでした: {$names}。最初に失敗したファイルの原因: {$cause}
+error-image-not-rotated = 次の画像を回転できませんでした: {$names}。原因: {$cause}
+error-image-not-rotated-mixed = 次の画像を回転できませんでした: {$names}。最初に失敗した画像の原因: {$cause}
 # 暗号化の解除がアクセス拒否で失敗（#2668）。ACL の拒否も同じコードで届くので原因を断定しない。
 error-decrypt-key-unavailable = 暗号化を解除できません（圧縮するときも先に暗号化の解除が要ります）。この項目を暗号化したユーザーの証明書（EFS の鍵）がこのアカウントに無いか、書き込みの権限がありません。鍵が無い場合は、管理者として実行しても解除できません。
 # 転送は終わったのにアクセス権の調整だけが失敗した（#1583）。上の「転送できなかった」とは
@@ -2382,6 +2388,7 @@ op-create-checksum-title = チェックサムファイルの作成
 op-verify-checksum-title = チェックサムファイルで検証
 op-analyze-text-title = 文字コードの判定
 op-convert-text-title = 文字コードの変換
+op-rotate-images-title = 画像の回転
 file-verify-col-file = ファイル
 # 一覧にはハッシュ値とデジタル署名が同居するため、列は「項目 / 値」という中立な見出しにする。
 file-verify-col-item = 項目
@@ -2444,6 +2451,7 @@ progress-operation-create-checksum = チェックサムファイルを作成中.
 progress-operation-verify-checksum = チェックサムファイルで検証中...
 progress-operation-analyze-text = 文字コードを判定中...
 progress-operation-convert-text = 文字コードを変換中...
+progress-operation-rotate-images = 画像を回転中...
 checksum-create-title = チェックサムファイルの作成
 checksum-create-targets = {$count} 個のファイル
 checksum-create-format-label = 形式:
@@ -2508,6 +2516,14 @@ text-convert-summary = 変換 {$convert} 件・変更なし {$unchanged} 件・�
 toast-text-convert-unsupported = このフォルダーでは変換できません
 toast-text-convert-no-files = 変換するファイルがありません
 toast-text-converted = {$count} 件を変換しました
+toast-image-rotate-no-images = 回転できる画像がありません
+toast-image-rotate-unsupported = この場所の画像は回転できません
+toast-image-rotate-link = リンクは回転できません: {$name}
+toast-image-rotated = 画像を {$count} 件回転しました
+toast-image-rotated-reencoded = 再エンコードで {$count} 件回転しました
+toast-image-rotate-skipped-format = {$count} 件は対象外の形式です
+confirm-image-reencode-title = 画像の回転
+confirm-image-reencode-message = {$count} 件の JPEG は寸法の都合で無劣化では回転できません。{"\u000A"}再エンコードして回転しますか？ 画質がわずかに落ち、元に戻せません。
 toast-text-convert-nothing = 変換が必要なファイルはありません
 toast-text-convert-backup-kept = 書き込みに失敗: {$name}{ $others ->
     [0] {""}

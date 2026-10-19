@@ -85,11 +85,12 @@ src/
 │   ├── icon_tuning.rs             # アイコン取得の応答性チューニングの解決（#1374）
 │   ├── incremental_matcher.rs     # インクリメンタルサーチの照合規則（#864 / #1469）
 │   ├── item_condition.rs          # 名前＋メタデータ条件の照合（即時フィルター・タグ自動付与ルール共用）
+│   ├── image_rotate.rs            # 画像ファイルそのものの回転の型と規則（無劣化の判定・EXIF の向き、#2016）
 │   ├── item_model.rs              # リストビュー用アイテムモデル（ItemModel）
 │   ├── item_model/                # grouping（グループ表示の見出し・折りたたみ）
 │   ├── job_manager.rs             # ファイル操作ジョブの管理（JobManager）
 │   ├── job_manager/               # jobs（操作ごとの FileJob 実装）/ scheduler（Exclusive のキー予約）/
-│   │                              #   checksum_jobs / text_convert_jobs / diff_fetch / edit_write_back /
+│   │                              #   checksum_jobs / text_convert_jobs / image_rotate_jobs / diff_fetch / edit_write_back /
 │   │                              #   flatten_descend / transfer_timestamps
 │   ├── job_manager_test/          # JobManager の各種テスト（クロスFS・競合解決等）
 │   ├── jump_list.rs               # ジャンプリストに載せる 2 カテゴリの組み立て（#799）
@@ -256,6 +257,8 @@ src/
 │   ├── dos_time.rs                # MS-DOS 形式の日時の変換（ZIP / RAR / CAB / LZH）
 │   ├── preview_resolver.rs        # ネイティブプレビュー解決（WIC / IPreviewHandler）
 │   ├── wic_image.rs               # WIC による画像デコードの共用（プレビュー・サムネイル）
+│   ├── image_rotate.rs            # WIC で画像ファイルを回して書き戻す（#2016）
+│   ├── replace_file.rs            # 一時ファイルの中身で既存ファイルを原子的に置き換える（ReplaceFileW。書庫の編集・画像の回転）
 │   ├── thumbnail.rs               # サムネイル生成（IShellItemImageFactory）
 │   ├── system_icon.rs             # システムイメージリストのアイコン索引解決
 │   ├── item_metadata.rs           # 項目メタデータ（EXIF・音声タグ等）の読み取りと解決バックエンド（#1385）
@@ -593,6 +596,7 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | `file_type_summary.rs`         | ファイルタイプサマリー（#1467）。一覧の項目を拡張子別に数える |
 | `folder_size.rs` / `folder_size_cache.rs` | フォルダーサイズのオンデマンド計算（#39）と、その永続キャッシュ（#1415。永続化は infrastructure の `folder_size_cache_repository`） |
 | `text_convert.rs`              | テキストファイルの文字コード・改行コードの判定と一括変換（#1369）。純関数で、読み書きはジョブが行う |
+| `image_rotate.rs`              | 画像ファイルそのものの回転（#2016）の型（`QuarterTurn` / `RotateMode` / `RotateResult`）と依頼口 `ImageRotator`、JPEG の SOF から MCU を読んで無劣化で回せるかを決める純関数、EXIF の鏡像の向きで回す向きを反転する規則。実装は `infrastructure::image_rotate`（presentation が注入する。`file_signature` と同じ形） |
 | `list_export.rs`               | 一覧の CSV/TSV エクスポート（#1366）の行の組み立てと書式化 |
 | `operation_log.rs`             | 永続操作ログ（#1449）の純粋な型（`SubjectItem` / `OperationSubjects` / `OperationLogEntry` / `LogOrigin` / `LogOutcome`）。ジョブが `FileJob::log_subjects` で対象を宣言し、完了通知が運ぶ。詳細: [`architecture/job_queue_visibility.md`](architecture/job_queue_visibility.md) |
 | `transfer_rate.rs`             | ファイル操作の転送速度と残り時間の推定（#904） |
@@ -752,6 +756,7 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | `elevation_trust.rs` / `authenticode.rs` / `zone_identifier.rs` | 管理者として起動してよいパスかの DACL 判定（#1360）、Authenticode 署名の検証（`WinVerifyTrust`、#1240）、`Zone.Identifier`（Mark of the Web）の読み取り・削除（#1373） |
 | `restart_manager.rs` / `power.rs` / `startup_registration.rs` | ファイルを掴んでいるプロセスの問い合わせ（Restart Manager、#1348）、電源操作（スリープ / 休止 / シャットダウン、#1460）、サインイン時の自動起動（HKCU の `Run`、#1441） |
 | `keyboard_layout.rs` / `wic_image.rs`       | 装着中のキーボード配列の判定（初回起動時の 1 回、#1529）と、WIC による画像デコードの共用（プレビュー原寸 #795・書庫内画像のサムネイル #1445） |
+| `image_rotate.rs` / `replace_file.rs`       | 画像ファイルそのものの回転（#2016。JPEG は `BitmapTransform` で DCT 係数のまま回し、無劣化で回せない寸法は触らずに返す。PNG/BMP は `IWICBitmapFlipRotator`。EXIF は引き継ぎ、埋め込みサムネイルを消し画素寸法を入れ替える）と、一時ファイルの中身で既存ファイルを `ReplaceFileW` で原子的に置き換える共通処理（失敗時はバックアップ名から戻す。`zip_edit` と共用） |
 | `jump_list.rs`                              | タスクバーのジャンプリスト登録（#799、`ICustomDestinationList`）。載せる内容は application の `jump_list` が決める |
 | `github_release_source.rs` / `migemo_dict_loader.rs` | GitHub Releases から最新リリースを取得する `ReleaseSource` 実装（#803）と、利用者が置いた migemo 辞書ファイルの読み込み（#864） |
 | `filetime_utils.rs`                         | ファイル日時のフォーマット・変換ユーティリティ               |
@@ -860,6 +865,7 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | `status_ui_controller.rs`        | ステータスバー等の表示更新           |
 | `applied_view_settings.rs`       | この窓の一覧・ツリーへ反映済みの表示設定（自然順ソート・常時オートフィット、#2384）。プロセスに 1 つの旗と窓ごとのこの値との差分で、設定 OK を受けた各窓が自分のタブへ反映するかを決める |
 | `bulk_create_controller.rs` / `checksum_controller.rs` / `text_convert_controller.rs` / `list_export_controller.rs` | ファイル一括作成（#2678）、チェックサムファイルの作成と一括検証（#1391）、文字コード・改行コード一括変換（#1369）、一覧の CSV/TSV エクスポート（#1366）のコマンド本体 |
+| `image_rotate_controller.rs` | 画像ファイルそのものの回転（#2016）のコマンド本体。対象と場所の確認、無劣化だけの回転ジョブの投入（履歴は `ForwardBulkChange` で回せた分だけ）、完了時の件数と再エンコードの確認 |
 | `file_verify_controller.rs` / `duplicate_finder_controller.rs` / `folder_size_controller.rs` | ファイル検証（#643 / #1240）、重複ファイル検索（#879）、フォルダーサイズのオンデマンド計算（#39）のコマンド本体と結果の反映 |
 | `diff_controller.rs` / `remote_edit_controller.rs` | 差分ツールで比較（#1382）と、リモートファイルの編集（#1458、`E` の非ローカル分岐）のコマンド本体 |
 | `user_command_controller.rs`     | ユーザー定義外部コマンド（ランチャー）の起動（#867、`Shift+X`） |

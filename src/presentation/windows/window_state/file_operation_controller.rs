@@ -333,6 +333,10 @@ impl FileOperationController {
         let text_analyzed = state.ui.pending_analyze_text.remove(&job_id);
         let text_converted = state.ui.pending_convert_text.remove(&job_id);
 
+        // 画像の回転（#2016）。トーストと再エンコードの確認は進捗ダイアログを閉じたあと
+        // （この関数の末尾）。取り出しはどの結末でも行い、エントリを残さない。
+        let images_rotated = state.ui.pending_rotate_images.remove(&job_id);
+
         // 転送で運ばれなかった項目の一覧（#1904）。**取り出しはどの結末でも行い、エントリを
         // 残さない**——失敗・キャンセルで終わった転送にも一覧は要る（むしろそこでこそ要る）。
         // 一覧を出すかどうかは完了通知が `transfer_report` を載せてきたかで決まる。
@@ -651,6 +655,12 @@ impl FileOperationController {
         }
         if let Some(pending) = text_converted {
             super::TextConvertController::on_convert_complete(state, pending, &result);
+        }
+
+        // 画像の回転（#2016）。件数の知らせと、無劣化で回せなかった JPEG の再エンコードの確認
+        // （キャンセル以外の結末で、残っていれば）は `on_rotate_complete` が決める。
+        if let Some(pending) = images_rotated {
+            super::ImageRotateController::on_rotate_complete(state, window, pending, &result);
         }
 
         // 転送で運ばれなかった項目があれば一覧を出す（#1904）。進捗ダイアログを閉じた**後**
@@ -1919,6 +1929,7 @@ mod tests {
             pending_verify_checksum: Default::default(),
             pending_analyze_text: Default::default(),
             pending_convert_text: Default::default(),
+            pending_rotate_images: Default::default(),
             pending_transfer_report: Default::default(),
             archive_prompt: Default::default(),
             folder_size: None,

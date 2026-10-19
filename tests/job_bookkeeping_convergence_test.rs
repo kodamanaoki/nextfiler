@@ -205,6 +205,7 @@ fn every_job_submission_path_sets_an_operation_label() {
     const CHECKSUM: &str = "src/presentation/windows/window_state/checksum_controller.rs";
     const TEXT_CONVERT: &str = "src/presentation/windows/window_state/text_convert_controller.rs";
     const BULK_CREATE: &str = "src/presentation/windows/window_state/bulk_create_controller.rs";
+    const IMAGE_ROTATE: &str = "src/presentation/windows/window_state/image_rotate_controller.rs";
 
     let found = collect_operation_label_assignments();
     let locations: BTreeSet<(String, String)> = found.into_iter().collect();
@@ -282,6 +283,8 @@ fn every_job_submission_path_sets_an_operation_label() {
         (TEXT_CONVERT, "submit_convert"),
         // ファイル一括作成（#2678）。ダイアログを閉じた配送先が `submit` へ合流して投入する。
         (BULK_CREATE, "submit"),
+        // 画像の回転（#2016）。前向き・再エンコードの確認からの頼み直しが `submit` へ合流して投入する。
+        (IMAGE_ROTATE, "submit"),
     ]
     .into_iter()
     .map(|(file, function)| (file.to_string(), function.to_string()))

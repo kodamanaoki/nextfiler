@@ -1552,6 +1552,28 @@ impl MainWindowActions {
                     }
                 }
 
+                // 画像ファイルそのものの回転（#2016）。回せる画像を選んでいて、回せる場所（ローカルの
+                // 実フォルダー）のときだけ出す——このメニューは `apply_menu_enable` を通らないため、
+                // 淡色化ではなく非掲載で揃える（書庫のエンコーディングと同じ扱い）。判定はコマンド
+                // 本体と同じ `ImageRotateController::targets` の 1 か所を共有する。
+                if has_selection
+                    && crate::presentation::windows::window_state::ImageRotateController::targets(
+                        state, idx,
+                    )
+                    .is_ok()
+                {
+                    builder = builder
+                        .add_separator()
+                        .add_item(
+                            menu::IDM_TOOLS_ROTATE_IMAGE_LEFT,
+                            &crate::fl!("menu-rotate-image-left"),
+                        )
+                        .add_item(
+                            menu::IDM_TOOLS_ROTATE_IMAGE_RIGHT,
+                            &crate::fl!("menu-rotate-image-right"),
+                        );
+                }
+
                 // 書庫のファイル名エンコーディング指定（#1502）。Issue が挙げる導線がここ
                 // （書庫の中で右クリック）で、書庫を選んだ状態の右クリックからも同じ項目へ
                 // 届く。対象が決まらない場所（普通のフォルダーで選択なし・クラウド等）や

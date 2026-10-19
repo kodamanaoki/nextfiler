@@ -40,6 +40,7 @@ impl OperationRecord {
             OperationRecord::BatchRename { .. } => file_op::BATCH_RENAME,
             OperationRecord::SetAttributes { .. } => file_op::CHANGE_ATTRIBUTES,
             OperationRecord::UpdateTimestamps { .. } => file_op::UPDATE_TIMESTAMPS,
+            OperationRecord::RotateImages { .. } => file_op::ROTATE_IMAGES,
             OperationRecord::Opaque { op_type } => *op_type,
         }
     }
@@ -87,6 +88,10 @@ impl OperationRecord {
             OperationRecord::UpdateTimestamps { items, .. } => {
                 items.iter().map(|i| i.path.as_path()).collect()
             }
+            // 画像の回転（#2016）は回したファイルの中身を変えた。
+            OperationRecord::RotateImages { items, .. } => {
+                items.iter().map(|p| p.as_path()).collect()
+            }
             OperationRecord::Opaque { .. } => return None,
         };
         Some(paths)
@@ -115,7 +120,8 @@ impl OperationRecord {
             | OperationRecord::Link { fs, .. }
             | OperationRecord::BatchRename { fs, .. }
             | OperationRecord::SetAttributes { fs, .. }
-            | OperationRecord::UpdateTimestamps { fs, .. } => remote(fs),
+            | OperationRecord::UpdateTimestamps { fs, .. }
+            | OperationRecord::RotateImages { fs, .. } => remote(fs),
             // 変えたものが分からない段は、`mutated_paths` が `None` を返して別に塞ぐ。
             OperationRecord::Opaque { .. } => true,
         }

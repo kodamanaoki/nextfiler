@@ -31,10 +31,6 @@ use crate::infrastructure::dos_time::system_time_to_dos_local;
 use crate::infrastructure::local_filesystem::archive_source::{ArchiveSource, SourceFailure};
 use crate::infrastructure::local_filesystem::write_denied::temp_file_denied_or;
 use crate::infrastructure::replace_file::{self, ReplaceOps, Win32ReplaceOps};
-#[cfg(test)]
-use crate::infrastructure::replace_file::{
-    ERROR_UNABLE_TO_MOVE_REPLACEMENT, ERROR_UNABLE_TO_MOVE_REPLACEMENT_2,
-};
 use crate::infrastructure::zip_provider::zip_failure_or_io;
 use crate::infrastructure::zip_utils;
 use std::collections::HashMap;

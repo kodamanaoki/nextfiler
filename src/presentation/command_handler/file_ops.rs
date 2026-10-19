@@ -280,6 +280,19 @@ dispatch_commands! {
         TextConvertController::start(state, active_idx);
     }
 
+    // 画像ファイルそのものの回転（#2016）。対象と場所を確かめて回転ジョブを投げ、完了通知で
+    // 件数と再エンコードの確認へ繋ぐ。
+    menu::IDM_TOOLS_ROTATE_IMAGE_LEFT => {
+        use crate::application::image_rotate::QuarterTurn;
+        use crate::presentation::windows::window_state::ImageRotateController;
+        ImageRotateController::start(state, active_idx, QuarterTurn::CounterClockwise);
+    }
+    menu::IDM_TOOLS_ROTATE_IMAGE_RIGHT => {
+        use crate::application::image_rotate::QuarterTurn;
+        use crate::presentation::windows::window_state::ImageRotateController;
+        ImageRotateController::start(state, active_idx, QuarterTurn::Clockwise);
+    }
+
     // 似た名前のフォルダーへの自動仕分け（#1368）。対象・候補・宛先を押した時点で確定させ、
     // プレビューダイアログ → 通常の転送の合流点へ繋ぐ。
     menu::IDM_TOOLS_SORT_SIMILAR => {

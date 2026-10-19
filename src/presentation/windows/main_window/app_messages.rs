@@ -2443,6 +2443,11 @@ pub(crate) unsafe fn open_modal_dialog(
                     hwnd, *pending,
                 )
             }
+            Kind::ImageReencodeConfirm { fs, items, turn } => {
+                crate::presentation::windows::window_state::ImageRotateController::confirm_reencode(
+                    hwnd, fs, items, turn,
+                )
+            }
             Kind::TextConvert { pending } => {
                 crate::presentation::windows::window_state::TextConvertController::open(
                     hwnd, *pending,
