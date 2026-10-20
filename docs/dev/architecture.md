@@ -838,6 +838,7 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | `tab.rs`                         | タブ状態管理                         |
 | `closed_tabs.rs`                 | 閉じたタブの記録（#1343、セッション内・上限 20 件） |
 | `tab_list.rs`                    | タブ一覧ポップアップ（#1392）の並び・絞り込み・同一性からの引き直し |
+| `goto_list.rs`                   | 場所へ移動（#1425）の候補一覧の組み立て・重複除去・絞り込み（候補源の収集と確定は `omnibar_controller.rs`） |
 | `tab_set_controller.rs`          | タブセット（#1396）の取り出し（`capture`）・適用（置き換え / 追記）・保存と削除のダイアログ |
 | `tab_set_menu.rs`                | 保存したタブセットのポップアップ（開く / 追記 / 削除） |
 | `layout_state.rs` / `layout_controller.rs` | レイアウト状態管理・制御     |
