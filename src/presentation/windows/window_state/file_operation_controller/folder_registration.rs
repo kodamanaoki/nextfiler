@@ -38,6 +38,8 @@ impl FileOperationController {
                 toast.show(ToastOptions::success(crate::fl!("toast-folder-registered")));
             }
         }
+        // フォルダーバー（#1431）を全窓で張り替える。
+        crate::presentation::windows::window_state::FolderBarController::notify_changed();
 
         LayoutController::restore_focus(state);
     }
@@ -76,6 +78,7 @@ impl FileOperationController {
                 toast.show(ToastOptions::success(crate::fl!("toast-folder-registered")));
             }
         }
+        crate::presentation::windows::window_state::FolderBarController::notify_changed();
 
         LayoutController::restore_focus(state);
     }

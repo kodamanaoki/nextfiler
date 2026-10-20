@@ -456,6 +456,29 @@ pub enum AppMessage {
         y: i32,
     },
 
+    /// フォルダーバー（#1431）のボタンが押された。登録 `index` を開く（`new_tab` なら新しい
+    /// タブ）。`generation` は index を数えたときの登録フォルダーの世代で、食い違えば捨てる
+    /// （`FolderBarController::resolve`）。バーの `wnd_proc` の外で動かすため**投函**する。
+    FolderBarActivated {
+        index: usize,
+        generation: u64,
+        new_tab: bool,
+    },
+    /// フォルダーバーのボタンが右クリックされた（#1431）。`(x, y)` は画面座標。投函する
+    /// （`BreadcrumbContextMenuRequested` と同じ理由）。
+    FolderBarContextMenuRequested {
+        index: usize,
+        generation: u64,
+        x: i32,
+        y: i32,
+    },
+    /// フォルダーバーの「»」が押された（#1431）。入りきらなかった登録フォルダーの一覧を
+    /// `(x, y)`（画面座標）から開く。投函する。
+    FolderBarOverflowRequested { generation: u64, x: i32, y: i32 },
+    /// 登録フォルダーの一覧が変わった（#1431）。変更した側が全窓へ broadcast し、各窓は
+    /// フォルダーバーを世代で照合して張り替える（`FolderBarController::sync`）。
+    RegisteredFoldersChanged,
+
     /// 新しいリリースが見つかった（#803）。起動時の更新チェックを行った背景スレッドが
     /// `post_app_message` で載せる。UI 側はクリックでリリースページを開くトーストを出す。
     UpdateAvailable(crate::domain::update_check::ReleaseInfo),
@@ -657,7 +680,9 @@ impl AppMessage {
             | AppMessage::ShowOpenWithMenu { .. }
             | AppMessage::ShowMarkPresetMenu { .. }
             | AppMessage::BreadcrumbFlyoutRequested { .. }
-            | AppMessage::BreadcrumbContextMenuRequested { .. } => true,
+            | AppMessage::BreadcrumbContextMenuRequested { .. }
+            | AppMessage::FolderBarContextMenuRequested { .. }
+            | AppMessage::FolderBarOverflowRequested { .. } => true,
             AppMessage::FileOpComplete { .. }
             | AppMessage::FileOpProgress { .. }
             | AppMessage::FileOpCancel { .. }
@@ -712,6 +737,9 @@ impl AppMessage {
             | AppMessage::TabDroppedToSplit { .. }
             | AppMessage::BreadcrumbSegmentClicked { .. }
             | AppMessage::BreadcrumbEditRequested
+            // フォルダーバー（#1431）の移動と一覧の張り替え。メニューは開かない。
+            | AppMessage::FolderBarActivated { .. }
+            | AppMessage::RegisteredFoldersChanged
             | AppMessage::DialogPathCompletion { .. }
             | AppMessage::CascadeDestListing { .. }
             | AppMessage::UpdateAvailable { .. }

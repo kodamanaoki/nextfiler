@@ -289,6 +289,8 @@ pub mod id {
     /// `home://` を表示している間だけ可視にする。
     pub const HOME_VIEW_1: i32 = 10;
     pub const HOME_VIEW_2: i32 = 11;
+    /// 登録フォルダー常設バー（#1431）。
+    pub const FOLDER_BAR: i32 = 12;
 
     // Dialog Controls (Common)
     pub const ID_OK: i32 = 1;

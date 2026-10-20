@@ -7,7 +7,7 @@ use crate::presentation::panels::PanelHost;
 use crate::presentation::windows::window_state::cascade_dest_menu::{self, CascadeDestController};
 use crate::presentation::windows::window_state::{
     CommandSequenceController, DirWatcherController, DirectoryListingController,
-    FileExecuteController, MetadataSortController, NavigationController, PaneLifecycleController,
+    FileExecuteController, FolderBarController, MetadataSortController, NavigationController, PaneLifecycleController,
     RolesController, StatusUiController,
 };
 use crate::presentation::windows::window_state::{
@@ -967,6 +967,44 @@ pub unsafe fn handle(
                 }
             }
 
+            AppMessage::FolderBarActivated {
+                index,
+                generation,
+                new_tab,
+            } => {
+                if !state_ptr.is_null() {
+                    let state = unsafe { &mut *state_ptr };
+                    FolderBarController::on_activated(state, hwnd, index, generation, new_tab);
+                }
+            }
+
+            AppMessage::FolderBarContextMenuRequested {
+                index,
+                generation,
+                x,
+                y,
+            } => {
+                // ポップアップのモーダルループを回すので `&mut *state_ptr` を渡さない（#1714 /
+                // #1725。借用の区間はハンドラーが `popup_host::with_state` で取り直す）。
+                unsafe {
+                    FolderBarController::on_context_menu_requested(hwnd, index, generation, x, y);
+                }
+            }
+
+            AppMessage::FolderBarOverflowRequested { generation, x, y } => {
+                // 同上（ポップアップを開く）。
+                unsafe {
+                    FolderBarController::on_overflow_requested(hwnd, generation, x, y);
+                }
+            }
+
+            AppMessage::RegisteredFoldersChanged => {
+                if !state_ptr.is_null() {
+                    let state = unsafe { &mut *state_ptr };
+                    FolderBarController::sync(state);
+                }
+            }
+
             AppMessage::UpdateAvailable(release) => {
                 if !state_ptr.is_null() {
                     let state = unsafe { &mut *state_ptr };
@@ -1445,6 +1483,7 @@ pub unsafe fn handle(
                         .add_with_label(url, label_opt);
                     use crate::presentation::windows::window_state::LayoutController;
                     LayoutController::save_config(state, None);
+                    FolderBarController::notify_changed();
                     // SP ルートのダミー経由で再展開
                     use crate::domain::virtual_path::VirtualPath;
                     use crate::presentation::windows::window_state::tree_controller::SHAREPOINT_ROOT_PATH;
@@ -1944,6 +1983,9 @@ pub unsafe fn handle(
         // 下のレイアウト再計算だけでは足りない。
         state.ui.layout_state.show_toolbar = config.window.show_toolbar;
         state.ui.layout_state.show_folder_bar = config.window.show_folder_bar;
+        // 登録フォルダーパネル（設定ダイアログ）は共有の manager を直接書き換える。OK で全窓へ
+        // 届くこの通知で、フォルダーバー（#1431）を世代で照合して張り替える。
+        FolderBarController::sync(state);
         state.ui.layout_state.show_status_bar = config.window.show_status_bar;
         LayoutController::apply_bar_visibility(state, hwnd);
 

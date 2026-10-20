@@ -944,6 +944,10 @@ cmd-tree-timestamp = Change folder timestamps
 # Command bar (#677)
 cmd-overflow = More commands
 
+# Folder bar (registered folders, #1431)
+folder-bar-overflow = More registered folders
+folder-bar-empty-hint = No registered folders. Press Q on a folder to register it.
+
 # Shortcut cheat sheet dialog (#906).
 # The rows themselves are generated from the binding table and the command registry, so what
 # lives here is the "frame" (headings, column names, focus notes) plus the descriptions of the
@@ -2651,6 +2655,7 @@ acc-name-file-list = File list
 acc-name-folder-tree = Folder tree
 acc-name-command-bar = Command bar
 acc-name-drive-bar = Drives
+acc-name-folder-bar = Registered folders
 acc-name-tab-bar = Tabs
 # Names of the tab bar's horizontal scroll chevrons (#1257). They only exist while the tabs do
 # not fit the bar even at their minimum width.

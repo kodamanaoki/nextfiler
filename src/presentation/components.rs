@@ -3,6 +3,7 @@ pub mod breadcrumb_bar;
 pub mod cloud_status_icons;
 pub mod date_time_field;
 pub mod drive_bar;
+pub mod folder_bar;
 pub mod home_view;
 pub mod info_tip;
 pub mod job_history;

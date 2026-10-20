@@ -2464,6 +2464,7 @@ impl TreeController {
             .registered_folder_manager
             .add_with_label(url, label_opt);
         crate::presentation::windows::window_state::LayoutController::save_config(state, None);
+        crate::presentation::windows::window_state::FolderBarController::notify_changed();
         Self::populate_sharepoint_root_children(state, hwnd, h_item);
     }
 

@@ -796,9 +796,12 @@ dispatch_commands! {
         }
         LayoutController::apply_bar_visibility(state, window);
     }
-    // フォルダーバー（#1431）。ツールバーと同じ形。フォーカス退避はバー本体を作る M3 で足す。
+    // フォルダーバー（#1431）。ツールバーと同じ形。
     menu::IDM_VIEW_FOLDER_BAR => {
         state.ui.layout_state.show_folder_bar = !state.ui.layout_state.show_folder_bar;
+        if !state.ui.layout_state.show_folder_bar {
+            Self::rescue_focus_from_hidden_bar(state);
+        }
         LayoutController::apply_bar_visibility(state, window);
     }
     menu::IDM_VIEW_STATUS_BAR => {
@@ -955,7 +958,12 @@ impl ViewHandler {
                 .into_iter()
                 .flatten()
                 .any(|h| h == focus)
-        });
+        }) || state
+            .ui
+            .ui_components
+            .folder_bar
+            .as_ref()
+            .is_some_and(|fb| fb.get_handle() == focus);
         if on_bar {
             LayoutController::restore_active_pane_focus(state);
         }

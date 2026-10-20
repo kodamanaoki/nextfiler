@@ -189,14 +189,14 @@ impl MainWindowLayout {
         let total_header_height = state.header_band_height();
 
         // フォルダーバー行（#1431）のY座標。コマンドバーを出していないときはその行ごと詰める
-        // （`header_band_height` が行間ごと落とすのと同じ）。窓は M3 で作る。
+        // （`header_band_height` が行間ごと落とすのと同じ）。
+        let show_folder_bar = state.ui.layout_state.show_folder_bar;
         let fb_y = if show_toolbar {
             tb_y + tb_height + bridge_gap
         } else {
             tb_y
         };
-        // #1431 M3: フォルダーバーをここへ置く
-        let _ = fb_y;
+        let fb_height = theme.scale(layout::FOLDER_BAR_HEIGHT);
 
         // 1. Address Bar
         if let Some(ab) = &state.ui.ui_components.address_bar {
@@ -238,6 +238,15 @@ impl MainWindowLayout {
             for h in targets.into_iter().flatten() {
                 let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::ShowWindow(h, cmd) };
             }
+        }
+
+        // 3. フォルダーバー（#1431）。ツールバーと同じ作法: 出すときは先に配置してから見せ、
+        // 隠すときは配置しない。
+        if let Some(fb) = &mut state.ui.ui_components.folder_bar {
+            if show_folder_bar {
+                fb.resize(side_margin, fb_y, width - side_margin * 2, fb_height);
+            }
+            fb.set_visible(show_folder_bar);
         }
 
         total_header_height
