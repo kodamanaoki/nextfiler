@@ -8748,8 +8748,8 @@ fn dispatch(setup: &mut TestSetup, id: usize) {
 /// ツリーが隠れている間は、ツリー系コマンドを合流点から実行しても何も起きない（#2742）。
 ///
 /// **落ちる条件**: 門番（`passes_tree_visibility_gate`）が無い——`enabled: is_tree_visible` は
-/// メニューとパレットの表示にしか効かないので、キー割り当てや `steps` から届いた実行が隠れた
-/// ツリーを畳み（`expanded_tree_nodes` に保存されて次の起動まで残る）、見えない絞り込みへ
+/// キー割り当てからの実行には効かない（効くのはメニュー・パレットの表示と `steps` の実行直前の
+/// 検査だけ）ので、キー割り当てで届いた実行が隠れたツリーを畳み（`expanded_tree_nodes` に保存されて次の起動まで残る）、見えない絞り込みへ
 /// 打鍵を吸わせる。`toggle-tree-lock` だけは `TreeController::toggle_lock` も入口で同じ検査を
 /// 持つので、門番を外してもこの検査では落ちない（二重の守り）。
 #[test]
@@ -8827,7 +8827,7 @@ fn tree_commands_act_while_the_tree_is_visible() {
 /// 偽→真へ変わるコマンド。
 ///
 /// **落ちる条件**: `enabled: is_tree_visible` のツリー系コマンドを足して表へ載せ忘れる
-/// （キー割り当てや `steps` から隠れたツリーに作用する穴が再び開く）／表に残った id が
+/// （キー割り当てから隠れたツリーに作用する穴が再び開く）／表に残った id が
 /// レジストリ側で別の条件に変わる。
 #[test]
 fn tree_visible_gate_matches_the_registry() {
