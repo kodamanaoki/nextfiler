@@ -944,6 +944,11 @@ cmd-overflow = その他のコマンド
 
 # フォルダーバー（登録フォルダー常設バー、#1431）
 folder-bar-overflow = その他の登録フォルダー
+# フォルダーバーのボタンの上でファイルをドラッグ中、カーソル脇に出す文言（#1431）。
+# %1 はシェルがフォルダー名に置き換える（Fluent の変数ではない）。
+drop-desc-move = %1 へ移動
+drop-desc-copy = %1 へコピー
+drop-desc-link = %1 にショートカットを作成
 # キー名は書かない（register-folder は [keybindings] で付け替えられる）。
 folder-bar-empty-hint = 登録フォルダーはありません。フォルダーを登録するとここに並びます。
 

@@ -25,6 +25,7 @@ use crate::presentation::components::specs::{
     DropDestination, DropEffectKind, DropMenuItems, PendingDrop,
 };
 use crate::presentation::components::{folder_bar, tab_control};
+use crate::presentation::itemviews::drop_description;
 use crate::presentation::itemviews::item_list_view::{
     send_external_drag_leave, send_external_drag_over,
 };
@@ -149,6 +150,11 @@ pub struct ExternalDropTarget {
     /// #597）か。`CF_HDROP` が無く実体パスを持たないため、内部ペインへのドロップ時はソースを
     /// アクティブペインの選択として `handle_internal_drop`（クロス FS 転送）へ合流させる。
     virtual_drag: std::cell::Cell<bool>,
+    /// ドラッグ中の `IDataObject`（`DragEnter` で控え、`DragLeave` / `Drop` で手放す）。
+    /// `DragOver` は受け取らないので、ドロップ説明（[`drop_description`]）を書き込むために持つ。
+    data: RefCell<Option<IDataObject>>,
+    /// ドロップ説明をこの面が書き込んでいるか。外すときだけ消し、他の面の説明は触らない。
+    described: std::cell::Cell<bool>,
 }
 
 impl ExternalDropTarget {
@@ -177,6 +183,8 @@ impl ExternalDropTarget {
             helper,
             right_drag: std::cell::Cell::new(false),
             virtual_drag: std::cell::Cell::new(false),
+            data: RefCell::new(None),
+            described: std::cell::Cell::new(false),
         }
     }
 
@@ -327,8 +335,66 @@ impl ExternalDropTarget {
             None => (DROPEFFECT_NONE, false),
         };
         self.surface.notify_drag_over(client, droppable);
+        drop(paths);
+        self.update_description(description_target(self.surface, target, effect));
         self.write_effect(pdweffect, dweffect);
         dweffect
+    }
+
+    /// ドロップ説明（#1431）を `target` に合わせて書き込む / 外す。対象が無いときは、この面が
+    /// 書いた説明だけを外す。
+    fn update_description(&self, target: Option<(usize, u64, DropEffectKind)>) {
+        let data = self.data.borrow();
+        let Some(data) = data.as_ref() else {
+            return;
+        };
+        let label = target.and_then(|(index, generation, kind)| {
+            self.with_state(|_p, state| {
+                crate::presentation::windows::window_state::FolderBarController::label(
+                    state, index, generation,
+                )
+            })
+            .flatten()
+            .map(|label| (kind, label))
+        });
+        match label {
+            Some((kind, label)) => {
+                if drop_description::set(data, kind, &label) {
+                    self.described.set(true);
+                }
+            }
+            None => {
+                if self.described.replace(false) {
+                    drop_description::clear(data);
+                }
+            }
+        }
+    }
+
+    /// ドラッグが離れた / 終わった。書いた説明を外し、控えた `IDataObject` を手放す。
+    fn end_description(&self) {
+        if let Some(data) = self.data.borrow_mut().take()
+            && self.described.replace(false)
+        {
+            drop_description::clear(&data);
+        }
+    }
+}
+
+/// ドロップ説明を出す対象（#1431）。**フォルダーバーのボタンを可で指しているときだけ**
+/// `Some((登録の index, 世代, 効果))`。一覧・ツリー・タブバーには出さない（別 Issue）。
+fn description_target(
+    surface: DropSurface,
+    target: Option<DropDestination>,
+    effect: Option<DropEffectKind>,
+) -> Option<(usize, u64, DropEffectKind)> {
+    match (surface, target, effect) {
+        (
+            DropSurface::FolderBar(_),
+            Some(DropDestination::RegisteredFolder { index, generation }),
+            Some(kind),
+        ) => Some((index, generation, kind)),
+        _ => None,
     }
 }
 
@@ -439,6 +505,8 @@ impl IDropTarget_Impl for ExternalDropTarget_Impl {
                 .unwrap_or_default()
         };
         *self.paths.borrow_mut() = paths;
+        *self.data.borrow_mut() = data.cloned();
+        self.described.set(false);
         let effect = self.update_effect(grfkeystate, pt, pdweffect);
         if let (Some(helper), Some(data)) = (&self.helper, data) {
             let p = POINT { x: pt.x, y: pt.y };
@@ -470,6 +538,7 @@ impl IDropTarget_Impl for ExternalDropTarget_Impl {
         self.right_drag.set(false);
         self.virtual_drag.set(false);
         self.surface.notify_drag_leave();
+        self.end_description();
         if let Some(helper) = &self.helper {
             unsafe {
                 let _ = helper.DragLeave();
@@ -495,6 +564,8 @@ impl IDropTarget_Impl for ExternalDropTarget_Impl {
         let virtual_drag = self.virtual_drag.replace(false);
         // 宛先が決まったら、モーダルへ入る前に面のタイマーを畳む（右ドラッグメニューは下）。
         self.surface.cancel_dwell_before_modal();
+        // ドロップ説明（#1431）はドラッグ画像と一緒に役目を終える。右ドラッグのメニューの前に外す。
+        self.end_description();
 
         // ドラッグ画像の描画を先に終了させる（右ドラッグのメニュー表示前にゴーストを消す）。
         if let (Some(helper), Some(data)) = (&self.helper, pdataobj.ok().ok()) {
@@ -690,6 +761,44 @@ mod tests {
                 link: false
             }
         );
+    }
+
+    /// ドロップ説明（#1431）はフォルダーバーのボタンを**可で**指しているときだけ。一覧・ツリー・
+    /// タブバーには出さない（別 Issue）。不可（禁止カーソル）でも出さない——「dstA へ移動」と
+    /// 言いながら落とせないのは嘘になる。
+    #[test]
+    fn drop_description_is_only_for_folder_bar_buttons() {
+        let h = HWND(std::ptr::null_mut());
+        let folder = Some(DropDestination::RegisteredFolder {
+            index: 2,
+            generation: 7,
+        });
+        let mv = Some(DropEffectKind::Move);
+        assert_eq!(
+            description_target(DropSurface::FolderBar(h), folder, mv),
+            Some((2, 7, DropEffectKind::Move))
+        );
+        assert_eq!(
+            description_target(DropSurface::FolderBar(h), folder, None),
+            None,
+            "不可"
+        );
+        assert_eq!(
+            description_target(DropSurface::FolderBar(h), None, mv),
+            None,
+            "ボタン以外"
+        );
+        let tab = Some(DropDestination::Tab {
+            pane_index: 0,
+            tab_index: 0,
+        });
+        assert_eq!(description_target(DropSurface::TabBar(h), tab, mv), None);
+        let view = Some(DropDestination::View {
+            view: h,
+            x: 0,
+            y: 0,
+        });
+        assert_eq!(description_target(DropSurface::View(h), view, mv), None);
     }
 
     /// effect_for のフェイク: 既定=Move・Ctrl=Copy・Shift=Move・Ctrl+Shift=Link。

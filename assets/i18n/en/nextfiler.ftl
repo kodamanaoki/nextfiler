@@ -946,6 +946,11 @@ cmd-overflow = More commands
 
 # Folder bar (registered folders, #1431)
 folder-bar-overflow = More registered folders
+# Text beside the cursor while dragging files over a folder bar button (#1431).
+# %1 is replaced by the folder name by the shell (not a Fluent variable).
+drop-desc-move = Move to %1
+drop-desc-copy = Copy to %1
+drop-desc-link = Create shortcut in %1
 # Do not name a key here: register-folder can be rebound in [keybindings].
 folder-bar-empty-hint = No registered folders. Registered folders appear here.
 

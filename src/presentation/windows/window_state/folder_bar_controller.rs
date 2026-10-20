@@ -72,6 +72,15 @@ impl FolderBarController {
             .map(|f| VirtualPath::from_string(&f.path))
     }
 
+    /// 登録 `index` の表示名（`display_label()`）。世代が食い違えば `None`（同期はしない——
+    /// ドラッグ中に毎回呼ばれるので、張り替えは `resolve` 側の契機に任せる）。
+    pub fn label(state: &WindowState, index: usize, generation: u64) -> Option<String> {
+        let (current, folders) = state.services.registered_folder_manager.snapshot();
+        (current == generation)
+            .then(|| folders.get(index).map(|f| f.display_label()))
+            .flatten()
+    }
+
     /// ボタンが押された。`new_tab` なら新しいタブ、そうでなければアクティブペインで移動する。
     pub fn on_activated(
         state: &mut WindowState,

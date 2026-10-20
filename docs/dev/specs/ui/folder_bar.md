@@ -167,6 +167,7 @@ pub struct FolderBar {
 - 以降の可否（`evaluate_drop`）・修飾キー・右ドラッグメニュー・投入（`submit_transfer`）は既存と共通。
 - **手動内部 D&D（`drop_view_at`）は届かない**（タブバーと同じ）。
 - **スプリング（滞留で移動）は無い。** タブバーのような滞留タイマーを持たない。指しているボタンの強調はメニュー中も残す（`cancel_dwell_before_modal` が何もしない）。
+- **ドロップ説明（カーソル脇の「dstA へ移動」）を出す。** 背の低いバーのボタンは、シェルが描くドラッグ画像（大きなサムネイル）にちょうど覆われ、指しているボタンの強調が見えない（実機で確認）。そこでエクスプローラーと同じ `CFSTR_DROPDESCRIPTION` をドラッグ中の `IDataObject` へ書き、宛先の名前と効果を文字で出す（`itemviews/drop_description.rs`。文言は `drop-desc-move` / `drop-desc-copy` / `drop-desc-link`、`%1` はシェルが `display_label()` に置き換える）。出すのは**ボタンを可で指しているときだけ**（`description_target`）で、外れたら・離れたら・ドロップしたら外す。一覧・ツリー・タブバーには出さない（別 Issue）。`IDataObject` は `DragOver` に渡らないので `DragEnter` で控える。
 
 ---
 
