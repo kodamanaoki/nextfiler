@@ -102,8 +102,55 @@ fn write(data: &IDataObject, image: DROPIMAGETYPE, message: &str, insert: &str) 
         unsafe {
             let _ = GlobalFree(Some(hglobal));
         }
+        return false;
     }
-    ok
+    invalidate_drag_window(data);
+    true
+}
+
+/// ドラッグ画像を描いている窓へ描き直しを知らせる。
+///
+/// 説明を書き換えただけではシェルは描き直さない（実機で確認: 書き込みは成功しているのに文字が
+/// 出なかった）。ドラッグ画像の窓のハンドルはシェルがデータの `DragWindow` 形式（`DWORD`）に
+/// 置いているので、そこへ `DDWM_UPDATEWINDOW`（`WM_USER + 3`）を投函する。窓が無い（画像の無い
+/// ドラッグ）ときは何もしない。
+fn invalidate_drag_window(data: &IDataObject) {
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::System::Ole::ReleaseStgMedium;
+    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_USER};
+
+    /// `DDWM_UPDATEWINDOW`（shlobj の未公開定数。DragDropLib 等と同じ値）。
+    const DDWM_UPDATEWINDOW: u32 = WM_USER + 3;
+
+    let cf = unsafe { RegisterClipboardFormatW(w!("DragWindow")) } as u16;
+    if cf == 0 {
+        return;
+    }
+    let fmt = FORMATETC {
+        cfFormat: cf,
+        ptd: std::ptr::null_mut(),
+        dwAspect: DVASPECT_CONTENT.0,
+        lindex: -1,
+        tymed: TYMED_HGLOBAL.0 as u32,
+    };
+    unsafe {
+        let Ok(mut medium) = data.GetData(&fmt) else {
+            return;
+        };
+        let hglobal = medium.u.hGlobal;
+        let p = GlobalLock(hglobal) as *const u32;
+        let hwnd = if p.is_null() {
+            None
+        } else {
+            let v = p.read_unaligned();
+            let _ = GlobalUnlock(hglobal);
+            Some(HWND(v as usize as *mut _))
+        };
+        ReleaseStgMedium(&mut medium);
+        if let Some(hwnd) = hwnd.filter(|h| !h.is_invalid()) {
+            let _ = PostMessageW(Some(hwnd), DDWM_UPDATEWINDOW, WPARAM(0), LPARAM(0));
+        }
+    }
 }
 
 #[cfg(test)]
