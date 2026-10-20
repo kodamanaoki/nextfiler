@@ -1005,12 +1005,12 @@ fn descended_source_key(
     Some(target.join(&origin.name)?.to_canonical_url())
 }
 
-/// `key` がフラット ID のクラウド（Google Drive / Box）のキーか。キーは項目自身の ID で、
+/// `key` がフラット ID のクラウド（Google Drive / Box / pCloud）のキーか。キーは項目自身の ID で、
 /// 子のキーは親のキーの配下にならない。
 fn is_flat_id_key(key: &str) -> bool {
     matches!(
         VirtualPath::from_string(key),
-        VirtualPath::GoogleDrive { .. } | VirtualPath::Box { .. }
+        VirtualPath::GoogleDrive { .. } | VirtualPath::Box { .. } | VirtualPath::PCloud { .. }
     )
 }
 

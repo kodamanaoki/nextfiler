@@ -3051,6 +3051,8 @@ mod tests {
             ("gdrive://", "Google Drive"),
             ("box://0:Box/98765:資料", "資料"),
             ("box://", "Box"),
+            ("pcloud://d0:pCloud/d98765:資料", "資料"),
+            ("pcloud://", "pCloud"),
         ] {
             let nav = navigator_showing(Arc::new(NamelessFs), VirtualPath::from_string(url));
             assert_eq!(nav.get_display_name(), expected, "url = {url}");

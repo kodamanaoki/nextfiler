@@ -425,6 +425,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ) as Arc<dyn nextfiler::domain::FileSystem>);
     }
 
+    let mut pcloud_fs = None;
+    if let Some(pcloud_auth) = auth_services.get(ServiceType::PCloud)
+        && let Ok(true) = pcloud_auth.try_restore_session()
+    {
+        log::info!("pCloud authentication session restored");
+        pcloud_fs = Some(Arc::new(
+            nextfiler::infrastructure::pcloud_filesystem::PCloudFileSystem::new(pcloud_auth),
+        ) as Arc<dyn nextfiler::domain::FileSystem>);
+    }
+
     // 履歴と登録フォルダーはプロセスで 1 回だけ config から復元する（窓ごとに読み直すと、
     // 2 枚目の窓を建てたときに 1 枚目が積んだ履歴を config の古い値で上書きする）。
     if let Some(history_config) = &config.history {
@@ -456,6 +466,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             google_drive: google_drive_fs,
             dropbox: dropbox_fs,
             box_storage: box_fs,
+            pcloud: pcloud_fs,
         },
     ));
 

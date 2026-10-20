@@ -77,6 +77,7 @@ pub fn child_location_of(current: &VirtualPath, name: &str, path: &Path) -> Opti
     Some(match current {
         VirtualPath::GoogleDrive { .. } => flat_id_child(current, name, path, "gdrive://"),
         VirtualPath::Box { .. } => flat_id_child(current, name, path, "box://"),
+        VirtualPath::PCloud { .. } => flat_id_child(current, name, path, "pcloud://"),
         // Seafile のルート直下は表示名（ライブラリ名）と境界パスの区間（repo_id）が別物
         // （#2537）。名前で join すると同一性キーが表示名で組まれ、同名ライブラリが同じキーに
         // 畳まれる。行の境界パスから組む。
@@ -150,7 +151,7 @@ pub fn scope_witness(current: &VirtualPath, item: &FileItem) -> Option<String> {
     if let VirtualPath::Search { base, .. } = current
         && matches!(
             **base,
-            VirtualPath::GoogleDrive { .. } | VirtualPath::Box { .. }
+            VirtualPath::GoogleDrive { .. } | VirtualPath::Box { .. } | VirtualPath::PCloud { .. }
         )
     {
         let dir = match item.relative_dir.as_ref() {
@@ -200,7 +201,7 @@ pub fn search_hit_parent(current: &VirtualPath, item: &FileItem) -> Option<Virtu
     }
     if matches!(
         **base,
-        VirtualPath::GoogleDrive { .. } | VirtualPath::Box { .. }
+        VirtualPath::GoogleDrive { .. } | VirtualPath::Box { .. } | VirtualPath::PCloud { .. }
     ) {
         return match item.relative_dir.as_ref() {
             None => Some(base.as_ref().clone()),
@@ -295,7 +296,7 @@ pub fn item_identity_key(current: &VirtualPath, item: &FileItem) -> Option<Strin
 pub fn identity_key_of(current: &VirtualPath, name: &str, path: &Path) -> Option<String> {
     if matches!(
         current,
-        VirtualPath::GoogleDrive { .. } | VirtualPath::Box { .. }
+        VirtualPath::GoogleDrive { .. } | VirtualPath::Box { .. } | VirtualPath::PCloud { .. }
     ) {
         // `path` は `gdrive://{id}` / `box://{id}`。表示名セグメントを持たないので、
         // `from_string` → `to_canonical_url` の往復で ID だけの正規形に落ちる。合成一覧
@@ -315,6 +316,7 @@ pub fn location_identity_key(location: &VirtualPath) -> Option<String> {
     let flat_id = match location {
         VirtualPath::GoogleDrive { segments } => Some(("gdrive://", segments)),
         VirtualPath::Box { segments } => Some(("box://", segments)),
+        VirtualPath::PCloud { segments } => Some(("pcloud://", segments)),
         _ => None,
     };
     if let Some((scheme, segments)) = flat_id {
@@ -351,7 +353,7 @@ pub fn transferred_identity_key(
 ) -> Option<String> {
     if matches!(
         dest_dir,
-        VirtualPath::GoogleDrive { .. } | VirtualPath::Box { .. }
+        VirtualPath::GoogleDrive { .. } | VirtualPath::Box { .. } | VirtualPath::PCloud { .. }
     ) {
         return None;
     }
@@ -383,7 +385,7 @@ pub fn renamed_identity_key(old_key: &str, new_name: &str) -> Option<String> {
     let old = VirtualPath::from_string(old_key);
     if matches!(
         old,
-        VirtualPath::GoogleDrive { .. } | VirtualPath::Box { .. }
+        VirtualPath::GoogleDrive { .. } | VirtualPath::Box { .. } | VirtualPath::PCloud { .. }
     ) {
         return None;
     }
@@ -404,6 +406,7 @@ pub fn relanded_flat_id_key(old_key: &str, planned: &Path, actual: &Path) -> Opt
     let scheme = match old {
         VirtualPath::GoogleDrive { .. } => "gdrive://",
         VirtualPath::Box { .. } => "box://",
+        VirtualPath::PCloud { .. } => "pcloud://",
         _ => return None,
     };
     let id_of = |p: &Path| {
@@ -453,6 +456,8 @@ fn flat_id_child(current: &VirtualPath, name: &str, path: &Path, scheme: &str) -
     let file_id = raw.strip_prefix(scheme).unwrap_or(&raw);
     let child = if scheme == "gdrive://" {
         current.google_drive_child(file_id, name)
+    } else if scheme == "pcloud://" {
+        current.pcloud_child(file_id, name)
     } else {
         current.box_child(file_id, name)
     };
@@ -1029,6 +1034,36 @@ mod tests {
         assert!(matches!(row, VirtualPath::GoogleDrive { .. }), "{row:?}");
         // 境界形は末尾の実 ID。表示名を id の位置へ連結してしまうと API が 404 を返す。
         assert_eq!(row.fs_boundary_path(), PathBuf::from("abc123"));
+    }
+
+    /// pCloud も同じ規約（#2534）: 行の `pcloud://{種別接頭辞込みの id}` から子を組み、
+    /// 境界形は末尾の id、同一性キーはその id だけ。
+    #[test]
+    fn a_pcloud_row_keeps_addressing_by_prefixed_id() {
+        let current = VirtualPath::PCloud {
+            segments: vec![("d0".into(), "pCloud".into())],
+        };
+        let row =
+            child_location_of(&current, "報告書", Path::new("pcloud://d123")).expect("導ける");
+        assert!(matches!(row, VirtualPath::PCloud { .. }), "{row:?}");
+        assert_eq!(row.fs_boundary_path(), PathBuf::from("d123"));
+
+        let it = item("a.txt", "pcloud://f456");
+        assert_eq!(
+            item_identity_key(&current, &it).as_deref(),
+            Some("pcloud://f456")
+        );
+        assert_eq!(
+            location_identity_key(&row).as_deref(),
+            Some("pcloud://d123")
+        );
+        // リネームでも ID は変わらないのでキーは動かない。
+        assert_eq!(renamed_identity_key("pcloud://f456", "new.txt"), None);
+        // 作り直して着地した項目は実績の id からキーを組む。
+        assert_eq!(
+            relanded_flat_id_key("pcloud://f11", Path::new("f11"), Path::new("f22")),
+            Some(VirtualPath::from_string("pcloud://f22").to_canonical_url())
+        );
     }
 
     #[test]

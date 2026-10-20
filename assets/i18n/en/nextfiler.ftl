@@ -1311,6 +1311,7 @@ error-google-drive-export-too-large = This item is too large to export. Drive li
 error-google-drive-export-too-large-named = "{$name}" is too large to export. Drive limits exports of Google Docs editor files to 10 MB. Open the item in your browser and download it instead.
 error-dropbox = Dropbox error occurred: {$message}
 error-box = Box error occurred: {$message}
+error-pcloud = pCloud error occurred: {$message}
 error-unknown = Unknown error: {$message}
 error-internal = Internal error: {$message}
 error-invalid-file-name = Invalid file name: {$name}
@@ -2284,6 +2285,7 @@ tree-onedrive = OneDrive
 tree-google-drive = Google Drive
 tree-dropbox = Dropbox
 tree-box = Box
+tree-pcloud = pCloud
 tree-onedrive-personal = OneDrive Personal
 tree-onedrive-business = OneDrive Business
 

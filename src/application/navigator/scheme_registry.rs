@@ -334,7 +334,29 @@ pub fn scheme_descriptors() -> Vec<SchemeDescriptor> {
             id_based: true,
             requires_login: true,
         },
+        SchemeDescriptor {
+            root_path: "pcloud://d0",
+            display_name: || crate::fl!("tree-pcloud"),
+            kind: SchemeKind::Cloud,
+            service_type: Some(ServiceType::PCloud),
+            svg_res_id: Some(118),
+            root_vpath: Some(|| VirtualPath::PCloud {
+                segments: vec![("d0".into(), "pCloud".into())],
+            }),
+            // 仮置き: 設定項目（`AppConfig::pcloud_enabled`）は M4 (#2534) で足して差し替える。
+            enabled: Some(pcloud_enabled_placeholder),
+            make_fs: None,
+            is_cloud: true,
+            is_section: false,
+            id_based: true,
+            requires_login: true,
+        },
     ]
+}
+
+/// pCloud の有効判定（仮置き。M4 (#2534) で `AppConfig::pcloud_enabled` に替える）。
+fn pcloud_enabled_placeholder(_config: &AppConfig) -> bool {
+    true
 }
 
 /// パス文字列に対応する統合記述子を返す（該当なしは `None`）。
@@ -352,8 +374,8 @@ pub fn descriptor_for(path: &str) -> Option<SchemeDescriptor> {
 /// - `to_path_buf()` は**末尾 ID だけ**に潰れる（`root` / `0`）。
 /// - `to_canonical_url()` は**表示名を含む**（`gdrive://root:Google%20Drive`）。
 ///
-/// 登録キーは `gdrive://root` / `box://0` なので、どちらで照合しても ID ベースの 2 サービス
-/// だけ静かに引けない（PR#1684 レビュー指摘）。ここでは記述子側の正規ルート
+/// 登録キーは `gdrive://root` / `box://0` / `pcloud://d0` なので、どちらで照合しても ID ベースの
+/// サービスだけ静かに引けない（PR#1684 レビュー指摘）。ここでは記述子側の正規ルート
 /// （`root_vpath`）と**値で**突き合わせる——ツリーやタブが持つクラウドルートの
 /// `VirtualPath` は同じ `root_vpath` から作られるため、型ごとの文字列表現に依存せず一致する。
 ///
@@ -711,7 +733,7 @@ mod tests {
     // ─── クラウド射影 ───────────────────────────────────────────────────
 
     #[test]
-    fn test_cloud_services_are_five_in_order() {
+    fn test_cloud_services_are_six_in_order() {
         let roots: Vec<_> = cloud_services().iter().map(|s| s.root_path).collect();
         assert_eq!(
             roots,
@@ -721,6 +743,7 @@ mod tests {
                 "gdrive://root",
                 "https://www.dropbox.com/home",
                 "box://0",
+                "pcloud://d0",
             ]
         );
     }
@@ -729,6 +752,7 @@ mod tests {
     fn test_service_svg_id_lookup() {
         assert_eq!(service_svg_id("gdrive://root"), Some(109));
         assert_eq!(service_svg_id("box://0"), Some(112));
+        assert_eq!(service_svg_id("pcloud://d0"), Some(118));
         assert_eq!(service_svg_id("C:\\"), None);
         // セクションルートはクラウドサービスではないため None。
         assert_eq!(service_svg_id("cloud://"), None);
@@ -753,8 +777,10 @@ mod tests {
     }
 
     #[test]
-    fn test_build_cloud_children_no_store_lists_nothing() {
-        assert!(build_cloud_children(&None).is_empty());
+    fn test_build_cloud_children_no_store_lists_only_always_enabled() {
+        // 設定ストア未投入＝既定設定。pCloud は M4 (#2534) まで有効判定が仮置きの常時 true なので
+        // それだけが並ぶ。設定項目が入ったら空の表明（`is_empty`）へ戻す。
+        assert_eq!(paths(&build_cloud_children(&None)), vec!["pcloud://d0"]);
     }
 
     #[test]
@@ -772,14 +798,20 @@ mod tests {
         };
         let store: Option<Arc<dyn ConfigStore>> = Some(Arc::new(FixedConfigStore(config)));
         let items = build_cloud_children(&store);
-        assert_eq!(paths(&items), vec!["sharepoint-root://", "box://0"]);
+        // pCloud は M4 (#2534) まで有効判定が仮置きの常時 true なので、設定に依らず並ぶ。
+        assert_eq!(
+            paths(&items),
+            vec!["sharepoint-root://", "box://0", "pcloud://d0"]
+        );
     }
 
     #[test]
     fn test_build_cloud_children_all_disabled_is_empty() {
         let store: Option<Arc<dyn ConfigStore>> =
             Some(Arc::new(FixedConfigStore(AppConfig::default())));
-        assert!(build_cloud_children(&store).is_empty());
+        // pCloud の有効判定は M4 (#2534) まで仮置きの常時 true。設定で無効にできる設定項目が
+        // 入ったら、ここは空の表明へ戻す。
+        assert_eq!(paths(&build_cloud_children(&store)), vec!["pcloud://d0"]);
     }
 
     /// `ServiceType` 起点の有効判定（#1055）。未設定は無効、非クラウドは常に無効。
@@ -852,7 +884,7 @@ mod tests {
 
     #[test]
     fn test_descriptor_for_service_maps_single_service_clouds() {
-        // service_type を持つ 4 サービスは 1:1 で記述子へ引ける。
+        // service_type を持つ 5 サービスは 1:1 で記述子へ引ける。
         assert_eq!(
             descriptor_for_service(ServiceType::GoogleDrive)
                 .expect("gdrive registered")
@@ -864,6 +896,12 @@ mod tests {
                 .expect("box registered")
                 .root_path,
             "box://0"
+        );
+        assert_eq!(
+            descriptor_for_service(ServiceType::PCloud)
+                .expect("pcloud registered")
+                .root_path,
+            "pcloud://d0"
         );
         assert_eq!(
             descriptor_for_service(ServiceType::Dropbox)
@@ -894,6 +932,7 @@ mod tests {
         for (service, key) in [
             (ServiceType::GoogleDrive, "tree-google-drive"),
             (ServiceType::Box, "tree-box"),
+            (ServiceType::PCloud, "tree-pcloud"),
             (ServiceType::OneDrivePersonal, "tree-onedrive"),
             (ServiceType::OneDriveBusiness, "tree-onedrive"),
         ] {
@@ -916,6 +955,7 @@ mod tests {
             ServiceType::GoogleDrive,
             ServiceType::Dropbox,
             ServiceType::Box,
+            ServiceType::PCloud,
         ];
         for service in all {
             // バリアントを追加するとこの match が非網羅になりコンパイルが落ちる（`all` の
@@ -938,13 +978,13 @@ mod tests {
     }
 
     #[test]
-    fn test_id_based_only_gdrive_and_box() {
+    fn test_id_based_only_gdrive_box_and_pcloud() {
         let id_based: Vec<_> = scheme_descriptors()
             .into_iter()
             .filter(|d| d.id_based)
             .map(|d| d.root_path)
             .collect();
-        assert_eq!(id_based, vec!["gdrive://root", "box://0"]);
+        assert_eq!(id_based, vec!["gdrive://root", "box://0", "pcloud://d0"]);
     }
 
     #[test]
@@ -961,6 +1001,12 @@ mod tests {
             root_vpath_for_service(ServiceType::Box),
             Some(VirtualPath::Box {
                 segments: vec![("0".into(), "Box".into())],
+            })
+        );
+        assert_eq!(
+            root_vpath_for_service(ServiceType::PCloud),
+            Some(VirtualPath::PCloud {
+                segments: vec![("d0".into(), "pCloud".into())],
             })
         );
         // OneDrive Personal/Business は合成 OneDrive ルート（Physical）へ畳み込む。
@@ -980,6 +1026,7 @@ mod tests {
         assert_eq!(svg_res_id_for_service(ServiceType::SharePoint), Some(107));
         assert_eq!(svg_res_id_for_service(ServiceType::GoogleDrive), Some(109));
         assert_eq!(svg_res_id_for_service(ServiceType::Box), Some(112));
+        assert_eq!(svg_res_id_for_service(ServiceType::PCloud), Some(118));
         // OneDrive Personal/Business は合成 OneDrive ルートのアイコン（108）へ畳み込む。
         assert_eq!(
             svg_res_id_for_service(ServiceType::OneDrivePersonal),

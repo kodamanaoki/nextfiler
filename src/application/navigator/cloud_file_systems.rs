@@ -221,6 +221,7 @@ mod tests {
             ServiceType::GoogleDrive,
             ServiceType::Dropbox,
             ServiceType::Box,
+            ServiceType::PCloud,
         ] {
             assert!(cloud.fs_for_service(service).is_none());
         }
@@ -288,20 +289,23 @@ mod tests {
         let gd: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
         let db: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
         let bx: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let pc: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
         cloud.set_sharepoint(Some(sp.clone()));
         cloud.set_onedrive_personal(Some(odp.clone()));
         cloud.set_onedrive_business(Some(odb.clone()));
         cloud.set_google_drive(Some(gd.clone()));
         cloud.set_dropbox(Some(db.clone()));
         cloud.set_box_storage(Some(bx.clone()));
+        cloud.set_pcloud(Some(pc.clone()));
 
-        let cases: [(ServiceType, &Arc<dyn FileSystem>); 6] = [
+        let cases: [(ServiceType, &Arc<dyn FileSystem>); 7] = [
             (ServiceType::SharePoint, &sp),
             (ServiceType::OneDrivePersonal, &odp),
             (ServiceType::OneDriveBusiness, &odb),
             (ServiceType::GoogleDrive, &gd),
             (ServiceType::Dropbox, &db),
             (ServiceType::Box, &bx),
+            (ServiceType::PCloud, &pc),
         ];
         for (service, expected) in cases {
             let got = cloud.fs_for_service(service).expect("slot is set");

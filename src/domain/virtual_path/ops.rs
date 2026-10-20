@@ -8,6 +8,8 @@ use super::url_normalizer::{
 const GOOGLE_DRIVE_ROOT_ID: &str = "root";
 /// Box のルートフォルダー ID。
 const BOX_ROOT_ID: &str = "0";
+/// pCloud のルートフォルダー ID（種別の接頭辞込み）。
+const PCLOUD_ROOT_ID: &str = "d0";
 
 /// https:// URL 形式のクラウド（SharePoint / OneDrive / Dropbox）の**表示名**を返す（#1795）。
 ///
@@ -182,6 +184,18 @@ impl VirtualPathOps for VirtualPath {
                     let mut parent_segments = segments.clone();
                     parent_segments.pop();
                     Some(Self::Box {
+                        segments: parent_segments,
+                    })
+                }
+            }
+            Self::PCloud { segments } => {
+                if segments.len() <= 1 {
+                    // ルートの親は「クラウドドライブ」セクション（#656、ツリー階層と一致）
+                    Some(Self::Physical(std::path::PathBuf::from("cloud://")))
+                } else {
+                    let mut parent_segments = segments.clone();
+                    parent_segments.pop();
+                    Some(Self::PCloud {
                         segments: parent_segments,
                     })
                 }
@@ -452,6 +466,9 @@ impl VirtualPathOps for VirtualPath {
                 .last()
                 .is_none_or(|(id, _)| id == GOOGLE_DRIVE_ROOT_ID),
             Self::Box { segments } => segments.last().is_none_or(|(id, _)| id == BOX_ROOT_ID),
+            Self::PCloud { segments } => segments
+                .last()
+                .is_none_or(|(id, _)| id == PCLOUD_ROOT_ID),
             // 共有リンクは「リンク 1 本で開いた入れ物そのもの」で、親の中の 1 項目ではない
             // （#1806。`parent()` が `None` を返すのと対）。SharePoint / OneDrive の共有リンクが
             // `parent().is_none()` 経由でルートになるのと同じ位置へ揃える。
@@ -543,6 +560,13 @@ impl VirtualPathOps for VirtualPath {
                 let mut new_segments = segments.clone();
                 new_segments.push((child.to_string(), String::new()));
                 Self::Box {
+                    segments: new_segments,
+                }
+            }
+            Self::PCloud { segments } => {
+                let mut new_segments = segments.clone();
+                new_segments.push((child.to_string(), String::new()));
+                Self::PCloud {
                     segments: new_segments,
                 }
             }
@@ -704,6 +728,17 @@ impl VirtualPathOps for VirtualPath {
                     name.clone()
                 }
             }),
+            Self::PCloud { segments } => segments.last().map(|(id, name)| {
+                if name.is_empty() {
+                    if id == PCLOUD_ROOT_ID {
+                        "pCloud".to_string()
+                    } else {
+                        id.clone()
+                    }
+                } else {
+                    name.clone()
+                }
+            }),
             // https:// URL 形式のクラウド 3 種は同じ規則で名前を取る（[`https_url_display_name`]）。
             Self::SharePoint { url } | Self::OneDrive { url } => https_url_display_name(url),
             Self::Dropbox { url } => {
@@ -754,7 +789,10 @@ impl VirtualPathOps for VirtualPath {
                 internal_path: normalize_path_buf(internal_path),
             },
             Self::Shell(s) => Self::Shell(s.clone()),
-            Self::GoogleDrive { .. } | Self::Dropbox { .. } | Self::Box { .. } => self.clone(),
+            Self::GoogleDrive { .. }
+            | Self::Dropbox { .. }
+            | Self::Box { .. }
+            | Self::PCloud { .. } => self.clone(),
             // 共有リンク（`/:f:/s/…`・`/:f:/g/…`・`1drv.ms/…`）は構造を解釈せず素通しする。
             // 下の 2 枝はパスセグメントを割って書き戻すので、通すと `:f:` がライブラリ名／
             // 通常のセグメントと誤解釈されて `%3Af%3A` に壊れ、`?e=…` トークンも消える。

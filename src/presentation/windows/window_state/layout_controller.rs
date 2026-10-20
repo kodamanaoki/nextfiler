@@ -1718,6 +1718,7 @@ mod tests {
             // クラウド（ID ベース）
             "gdrive://root:Google%20Drive",
             "box://0:Box",
+            "pcloud://d0:pCloud",
             // 接続型 FS
             "sftp://user@example.com:22/home/user",
             "ftp://example.com/pub",
@@ -1767,7 +1768,7 @@ mod tests {
         // 疑似ルート（セクション見出し・クラウドのルート）は Physical に載る合成ビューで、
         // 一覧を出すのに認証が要らず from_string で往復できるため残す。
         // 一方 URL / ID ベースのクラウドルートは実サービスの場所そのものなので落とす。
-        let expected: [(&str, bool); 12] = [
+        let expected: [(&str, bool); 13] = [
             (HOME_ROOT_PATH, true),
             (PINNED_ROOT_PATH, true),
             (TAG_ROOT_PATH, true),
@@ -1780,6 +1781,7 @@ mod tests {
             ("gdrive://root", false),
             ("https://www.dropbox.com/home", false),
             ("box://0", false),
+            ("pcloud://d0", false),
         ];
 
         for (root, should_keep) in expected {

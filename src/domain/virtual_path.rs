@@ -226,6 +226,15 @@ pub enum VirtualPath {
     ///     ("12345".into(), "フォルダー1".into()),
     /// ]}
     Box { segments: Vec<(String, String)> },
+    /// pCloud のパス（ルートからの folder_id/file_id + 表示名のチェーン、#2534）。
+    /// Google Drive / Box と同じ ID ベース方式だが、**id は種別の接頭辞込み**
+    /// （フォルダー `d<folderid>`、ファイル `f<fileid>`）。ID だけで種別が判る。
+    /// ルート例: PCloud { segments: vec![("d0".into(), "pCloud".into())] }
+    /// フォルダー例: PCloud { segments: vec![
+    ///     ("d0".into(), "pCloud".into()),
+    ///     ("d12345".into(), "フォルダー1".into()),
+    /// ]}
+    PCloud { segments: Vec<(String, String)> },
     /// SFTP サーバー上のパス（#539）。
     /// host / port / user はサーバー identity、path はサーバー上の絶対パス
     /// （`/` 区切り、ルートは `/`）。正規 URL は `sftp://user@host:port/path`。
@@ -386,6 +395,10 @@ impl PartialEq for VirtualPath {
             (Self::Dropbox { url: a }, Self::Dropbox { url: b }) => a == b,
             // file_id チェーンのみで比較（表示名は無視）
             (Self::Box { segments: a }, Self::Box { segments: b }) => {
+                a.iter().map(|(id, _)| id).eq(b.iter().map(|(id, _)| id))
+            }
+            // file_id チェーンのみで比較（表示名は無視）
+            (Self::PCloud { segments: a }, Self::PCloud { segments: b }) => {
                 a.iter().map(|(id, _)| id).eq(b.iter().map(|(id, _)| id))
             }
             (
@@ -743,6 +756,11 @@ impl VirtualPath {
         matches!(self, Self::Box { .. })
     }
 
+    /// pCloud 関連かどうか
+    pub fn is_pcloud(&self) -> bool {
+        matches!(self, Self::PCloud { .. })
+    }
+
     /// SFTP（`sftp://`）かどうか
     pub fn is_sftp(&self) -> bool {
         matches!(self, Self::Sftp { .. })
@@ -827,6 +845,7 @@ impl VirtualPath {
             | Self::GoogleDrive { .. }
             | Self::Dropbox { .. }
             | Self::Box { .. }
+            | Self::PCloud { .. }
             | Self::Sftp { .. }
             | Self::Ftp { .. }
             | Self::WebDav { .. }
@@ -851,7 +870,7 @@ impl VirtualPath {
     // 食い違いがち）の単一置換先。いずれも全バリアント網羅 match で `_ =>` を避け、
     // 新バリアント追加時にコンパイルエラーで検出漏れを防ぐ。
 
-    /// クラウドストレージ（SharePoint / OneDrive / Google Drive / Dropbox / Box）か。
+    /// クラウドストレージ（SharePoint / OneDrive / Google Drive / Dropbox / Box / pCloud）か。
     /// 「クラウドか」の手書き `matches!` グループの単一定義。
     pub fn is_cloud(&self) -> bool {
         match self {
@@ -859,7 +878,8 @@ impl VirtualPath {
             | Self::OneDrive { .. }
             | Self::GoogleDrive { .. }
             | Self::Dropbox { .. }
-            | Self::Box { .. } => true,
+            | Self::Box { .. }
+            | Self::PCloud { .. } => true,
             Self::Physical(_)
             | Self::Archive { .. }
             | Self::Shell(_)
@@ -897,6 +917,7 @@ impl VirtualPath {
             | Self::GoogleDrive { .. }
             | Self::Dropbox { .. }
             | Self::Box { .. }
+            | Self::PCloud { .. }
             | Self::Search { .. }
             | Self::TagQuery { .. } => false,
         }
@@ -917,6 +938,7 @@ impl VirtualPath {
             Self::GoogleDrive { .. } => Some(ServiceType::GoogleDrive),
             Self::Dropbox { .. } => Some(ServiceType::Dropbox),
             Self::Box { .. } => Some(ServiceType::Box),
+            Self::PCloud { .. } => Some(ServiceType::PCloud),
             // SFTP / FTP / WebDAV / S3 は接続型（ConnectionProfile + Credential）で認証し、
             // OAuth 前提の ServiceType とは別系統のため None。
             Self::Sftp { .. }
@@ -932,11 +954,11 @@ impl VirtualPath {
         }
     }
 
-    /// 不透明 ID ベースのロケーション（Google Drive / Box）か。
+    /// 不透明 ID ベースのロケーション（Google Drive / Box / pCloud）か。
     /// segments 継承や `vpath_to_dir` の ID 特例（最終セグメントの file_id を渡す）判定に使う。
     pub fn is_id_based(&self) -> bool {
         match self {
-            Self::GoogleDrive { .. } | Self::Box { .. } => true,
+            Self::GoogleDrive { .. } | Self::Box { .. } | Self::PCloud { .. } => true,
             Self::Physical(_)
             | Self::Archive { .. }
             | Self::Shell(_)
@@ -974,6 +996,7 @@ impl VirtualPath {
             | Self::S3 { path, .. } => PathBuf::from(path),
             Self::GoogleDrive { .. }
             | Self::Box { .. }
+            | Self::PCloud { .. }
             | Self::OneDrive { .. }
             | Self::Dropbox { .. }
             | Self::Shell(_)
@@ -1010,6 +1033,7 @@ impl VirtualPath {
             | VirtualPath::GoogleDrive { .. }
             | VirtualPath::Dropbox { .. }
             | VirtualPath::Box { .. }
+            | VirtualPath::PCloud { .. }
             | VirtualPath::Sftp { .. }
             | VirtualPath::Ftp { .. }
             | VirtualPath::WebDav { .. }
@@ -1046,8 +1070,21 @@ impl VirtualPath {
         }
     }
 
-    /// ID ベースのクラウド（Google Drive / Box）で、子項目の生パス
-    /// （`gdrive://<id>` / `box://<id>` 断片）と表示名から子 VirtualPath を構築する。
+    /// pCloud 専用: 現在のパスに子（`d<id>` / `f<id>`）を追加した新しい VirtualPath を返す
+    pub fn pcloud_child(&self, id: &str, display_name: &str) -> Option<Self> {
+        if let Self::PCloud { segments } = self {
+            let mut new_segments = segments.clone();
+            new_segments.push((id.to_string(), display_name.to_string()));
+            Some(Self::PCloud {
+                segments: new_segments,
+            })
+        } else {
+            None
+        }
+    }
+
+    /// ID ベースのクラウド（Google Drive / Box / pCloud）で、子項目の生パス
+    /// （`gdrive://<id>` / `box://<id>` / `pcloud://<id>` 断片）と表示名から子 VirtualPath を構築する。
     ///
     /// scheme 接頭辞の除去とバリアント別 child 構築（[`google_drive_child`](Self::google_drive_child)
     /// / [`box_child`](Self::box_child)）を一本化する（#780）。非 ID ベース、または child 構築に
@@ -1065,6 +1102,12 @@ impl VirtualPath {
                     .strip_prefix("box://")
                     .unwrap_or(raw_child_path);
                 self.box_child(file_id, display_name)
+            }
+            Self::PCloud { .. } => {
+                let id = raw_child_path
+                    .strip_prefix("pcloud://")
+                    .unwrap_or(raw_child_path);
+                self.pcloud_child(id, display_name)
             }
             _ => None,
         }
@@ -1160,6 +1203,10 @@ impl VirtualPath {
                 .map(|(id, _)| PathBuf::from(id))
                 .unwrap_or_default(),
             VirtualPath::Box { segments } => segments
+                .last()
+                .map(|(id, _)| PathBuf::from(id))
+                .unwrap_or_default(),
+            VirtualPath::PCloud { segments } => segments
                 .last()
                 .map(|(id, _)| PathBuf::from(id))
                 .unwrap_or_default(),
@@ -1288,6 +1335,7 @@ impl VirtualPath {
             | Self::GoogleDrive { .. }
             | Self::Dropbox { .. }
             | Self::Box { .. }
+            | Self::PCloud { .. }
             // 検索・タグ集約は「同じ FS 上の別の場所」という関係を持たない（基点にならない）。
             | Self::Search { .. }
             | Self::TagQuery { .. } => Self::from_string(&raw),
@@ -1322,6 +1370,10 @@ impl VirtualPath {
                 .last()
                 .map(|(id, _)| PathBuf::from(id))
                 .unwrap_or_else(|| PathBuf::from("0")),
+            VirtualPath::PCloud { segments } => segments
+                .last()
+                .map(|(id, _)| PathBuf::from(id))
+                .unwrap_or_else(|| PathBuf::from("d0")),
             // URL 系クラウドと同じく正規 URL を丸ごと保持する（表示・ログ用）。
             VirtualPath::Sftp { .. }
             | VirtualPath::Ftp { .. }

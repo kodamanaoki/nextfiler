@@ -39,6 +39,7 @@ pub struct CloudSeeds {
     pub google_drive: Option<Arc<dyn FileSystem>>,
     pub dropbox: Option<Arc<dyn FileSystem>>,
     pub box_storage: Option<Arc<dyn FileSystem>>,
+    pub pcloud: Option<Arc<dyn FileSystem>>,
 }
 
 /// プロセス単位の共有サービス群。`main` が 1 つ組み、全窓が同じ `Arc` を持つ。
@@ -111,6 +112,7 @@ impl SharedServices {
         cloud_fs.set_google_drive(seeds.google_drive);
         cloud_fs.set_dropbox(seeds.dropbox);
         cloud_fs.set_box_storage(seeds.box_storage);
+        cloud_fs.set_pcloud(seeds.pcloud);
         // SharePoint トップ／サイトノードの ListView 合成リスティング（#609）で配下の
         // サイト/ライブラリを列挙するため、登録フォルダー管理を共有ホルダーへ投入する。
         cloud_fs.set_registered_folder_manager(registered_folder_manager.clone());

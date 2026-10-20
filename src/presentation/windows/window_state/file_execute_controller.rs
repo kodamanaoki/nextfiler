@@ -599,7 +599,9 @@ impl FileExecuteController {
             return Some(current.clone());
         }
         match VirtualPath::from_string(&item.path.to_string_lossy()) {
-            VirtualPath::GoogleDrive { segments } | VirtualPath::Box { segments }
+            VirtualPath::GoogleDrive { segments }
+            | VirtualPath::Box { segments }
+            | VirtualPath::PCloud { segments }
                 if segments.len() <= 1 =>
             {
                 None

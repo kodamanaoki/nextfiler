@@ -1307,6 +1307,7 @@ error-google-drive-export-too-large = この項目は書き出せる大きさを
 error-google-drive-export-too-large-named = 「{$name}」は書き出せる大きさを超えています。Google ドキュメント等の書き出しは 10 MB までに制限されています。ブラウザーで開いてダウンロードしてください。
 error-dropbox = Dropboxエラーが発生しました: {$message}
 error-box = Boxエラーが発生しました: {$message}
+error-pcloud = pCloudエラーが発生しました: {$message}
 error-unknown = 不明なエラーが発生しました: {$message}
 error-internal = 内部エラーが発生しました: {$message}
 error-invalid-file-name = 無効なファイル名です: {$name}
@@ -2272,6 +2273,7 @@ tree-onedrive = OneDrive
 tree-google-drive = Google Drive
 tree-dropbox = Dropbox
 tree-box = Box
+tree-pcloud = pCloud
 tree-onedrive-personal = OneDrive Personal
 tree-onedrive-business = OneDrive Business
 

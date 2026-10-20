@@ -1592,6 +1592,13 @@ pub unsafe fn handle(
                     .cloud_fs
                     .set_box_storage(Some(Arc::new(BoxFileSystem::new(auth.clone()))));
             }
+            ServiceType::PCloud => {
+                use crate::infrastructure::pcloud_filesystem::PCloudFileSystem;
+                state
+                    .services
+                    .cloud_fs
+                    .set_pcloud(Some(Arc::new(PCloudFileSystem::new(auth.clone()))));
+            }
             other => {
                 log::warn!("on_simple_cloud_login called with unsupported service {other:?}");
                 return;
