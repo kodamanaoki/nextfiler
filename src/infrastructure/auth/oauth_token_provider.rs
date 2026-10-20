@@ -6,6 +6,22 @@ use rand::RngExt;
 use sha2::{Digest, Sha256};
 use std::time::{Duration, SystemTime};
 
+/// pCloud のトークンフローの待ち受け（#2534）。アプリ登録の Redirect URI
+/// `http://localhost:48486` と完全一致させる。
+const PCLOUD_CALLBACK_PORT: u16 = 48486;
+const PCLOUD_CALLBACK_ADDR: &str = "127.0.0.1:48486";
+
+/// トークンフローで届いた接続 1 本の分類（[`OAuthTokenProvider::classify_implicit_request`]）。
+#[derive(Debug, PartialEq, Eq)]
+enum ImplicitRequest {
+    /// リダイレクト直後。中継ページを返して受け付けを続ける。
+    Relay,
+    /// 認可応答ではない（`/favicon.ico` など）。404 を返して受け付けを続ける。
+    Ignore,
+    /// 認可応答。結果が決まった。
+    Done(CallbackOutcome),
+}
+
 #[derive(Default)]
 pub struct OAuthTokenProvider;
 
@@ -101,6 +117,181 @@ impl OAuthTokenProvider {
         Self::outcome_into_result(outcome)
     }
 
+    /// トークン（implicit）フローで届いた接続 1 本を分類する（pCloud、#2534）。
+    ///
+    /// - クエリの無い `/` … リダイレクト直後。トークンはフラグメントにあってまだ届いていない
+    ///   ので、中継ページを返して `/cb` へ読み直させる（[`ImplicitRequest::Relay`]）。
+    /// - `/cb`、またはクエリ付きの `/` … 認可応答。ここで結果が決まる。
+    ///   後者はフラグメントでなくクエリでエラーを返すサービスのための受け口。
+    /// - それ以外（`/favicon.ico` など）… 認可応答ではない。受け付けを続ける。
+    ///
+    /// **`state` が一致しないトークンは失敗にする。** 待ち受け中のポートへ別の誰かが
+    /// トークンを送り込めば、他人のアカウントを自分のものとして保存させられる（RFC 6749 §10.12
+    /// の CSRF）。拒否・エラーの応答は何も保存しないので `state` を問わない。
+    fn classify_implicit_request(request: &str, expected_state: &str) -> ImplicitRequest {
+        let first_line = request.lines().next().unwrap_or("");
+        let path = first_line.split_whitespace().nth(1).unwrap_or("");
+        let url = match url::Url::parse(&format!("http://localhost{}", path)) {
+            Ok(url) => url,
+            Err(e) => return ImplicitRequest::Done(CallbackOutcome::Failed(e.to_string())),
+        };
+        match url.path() {
+            "/" if url.query().is_none() => return ImplicitRequest::Relay,
+            "/" | "/cb" => {}
+            _ => return ImplicitRequest::Ignore,
+        }
+        let param = |name: &str| {
+            url.query_pairs()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.to_string())
+        };
+        if let Some(token) = param("access_token") {
+            if param("state").as_deref() != Some(expected_state) {
+                return ImplicitRequest::Done(CallbackOutcome::Failed(
+                    "state mismatch".to_string(),
+                ));
+            }
+            return ImplicitRequest::Done(CallbackOutcome::Success(token));
+        }
+        if param("error").as_deref() == Some("access_denied") {
+            return ImplicitRequest::Done(CallbackOutcome::Denied);
+        }
+        ImplicitRequest::Done(CallbackOutcome::Failed(
+            param("error_description")
+                .or_else(|| param("error"))
+                .unwrap_or_else(|| "access token not found".to_string()),
+        ))
+    }
+
+    /// トークンフローの接続 1 本を処理する。結果が決まった接続でだけ `Some` を返す。
+    ///
+    /// [`serve_callback`](Self::serve_callback) と同じく、**どの分類でもブラウザーへ応答を
+    /// 書いてから**抜ける（書き込みより前の `?` は無い）。
+    async fn serve_implicit_connection(
+        stream: &mut tokio::net::TcpStream,
+        expected_state: &str,
+    ) -> Option<Result<String, AppError>> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut buf = vec![0u8; 4096];
+        let request = match stream.read(&mut buf).await {
+            Ok(n) => {
+                Self::classify_implicit_request(&String::from_utf8_lossy(&buf[..n]), expected_state)
+            }
+            Err(e) => ImplicitRequest::Done(CallbackOutcome::Failed(e.to_string())),
+        };
+        let (response, result) = match request {
+            ImplicitRequest::Relay => (oauth_callback_page::relay_response(), None),
+            ImplicitRequest::Ignore => (oauth_callback_page::not_found_response(), None),
+            ImplicitRequest::Done(outcome) => (
+                oauth_callback_page::response_for(&outcome),
+                Some(Self::outcome_into_result(outcome)),
+            ),
+        };
+        let _ = stream.write_all(response.as_bytes()).await;
+        let _ = stream.flush().await;
+        result
+    }
+
+    /// 認可応答が来るまで接続を受け続け、トークンを返す（pCloud、#2534）。
+    ///
+    /// 認可コードフローは接続 1 本で終わるが、トークンフローは「リダイレクト（`/`）→ 中継
+    /// ページの読み直し（`/cb`）」の 2 本が要り、その合間にブラウザーが `/favicon.ico` を
+    /// 取りに来ることもある。締切は呼び出し側が外から掛ける。
+    async fn await_implicit_token(
+        listener: &tokio::net::TcpListener,
+        expected_state: &str,
+    ) -> Result<String, AppError> {
+        loop {
+            let (mut stream, _) = listener
+                .accept()
+                .await
+                .map_err(|e| AppError::AuthenticationError(e.to_string().into()))?;
+            if let Some(result) = Self::serve_implicit_connection(&mut stream, expected_state).await
+            {
+                return result;
+            }
+        }
+    }
+
+    /// pCloud のログイン（トークンフロー、#2534）。
+    ///
+    /// 認可コードの交換（`oauth2_token`）は `client_secret` を要し PKCE も無いので使えない。
+    /// トークンフローなら `client_id` だけで完結する。リダイレクト URI はアプリ登録と完全一致
+    /// させる必要があるのでポートは固定（48484 Dropbox / 48485 Box の次）。
+    ///
+    /// 応答の `hostname`（`api` / `eapi`）は**保存しない**。トークンにサービス固有の欄を
+    /// 足さずに済むよう、FS 側が `userinfo` を両ホストへ試してリージョンを決める
+    /// （[`PCLOUD_API_HOSTS`](crate::domain::auth::PCLOUD_API_HOSTS)）。
+    async fn login_pcloud(config: &AuthConfig) -> Result<AuthToken, AppError> {
+        let listener = tokio::net::TcpListener::bind(PCLOUD_CALLBACK_ADDR)
+            .await
+            .map_err(|e| AppError::AuthenticationError(e.to_string().into()))?;
+        let redirect_uri = format!("http://localhost:{}", PCLOUD_CALLBACK_PORT);
+        let state = Self::generate_code_verifier();
+        let auth_url = format!(
+            "{}?client_id={}&response_type=token&redirect_uri={}&state={}",
+            Self::auth_endpoint_url(config),
+            urlencoding::encode(&config.client_id),
+            urlencoding::encode(&redirect_uri),
+            state,
+        );
+        Self::open_browser(&auth_url)?;
+
+        let access_token = tokio::time::timeout(
+            std::time::Duration::from_secs(120),
+            Self::await_implicit_token(&listener, &state),
+        )
+        .await
+        .map_err(|_| {
+            AppError::AuthenticationError(ErrorDetail::key("error-detail-auth-timeout"))
+        })??;
+
+        let mut token = AuthToken {
+            access_token,
+            refresh_token: None,
+            expires_at: Some(SystemTime::now() + crate::domain::auth::PCLOUD_TOKEN_LIFETIME),
+            user_display_name: None,
+            user_email: None,
+            organization_name: None,
+        };
+        if let Ok((name, email, org)) =
+            Self::fetch_user_info(&config.service_type, &token.access_token).await
+        {
+            token.user_display_name = name;
+            token.user_email = email;
+            token.organization_name = org;
+        }
+        Ok(token)
+    }
+
+    /// pCloud `userinfo` からメールアドレスを取得する。
+    ///
+    /// アカウントのリージョンが分からないので両ホストへ順に投げる。他方のホストは
+    /// `result: 2094` を返すので、`result: 0` のほうを採る。どちらも駄目なら空で返す
+    /// （ユーザー情報はトークンの有効性と無関係）。
+    async fn fetch_pcloud_user_info(
+        access_token: &str,
+    ) -> Result<(Option<String>, Option<String>, Option<String>), AppError> {
+        let client = crate::infrastructure::http_client::new_client();
+        for host in crate::domain::auth::PCLOUD_API_HOSTS {
+            let response = client
+                .get(format!("https://{host}/userinfo"))
+                .bearer_auth(access_token)
+                .send()
+                .await
+                .map_err(|e| AppError::AuthenticationError(e.to_string().into()))?;
+            let Ok(json) = response.json::<serde_json::Value>().await else {
+                continue;
+            };
+            if json.get("result").and_then(|v| v.as_u64()) == Some(0) {
+                let email = json.get("email").and_then(|v| v.as_str()).map(String::from);
+                return Ok((None, email, None));
+            }
+        }
+        Ok((None, None, None))
+    }
+
     /// トークンエンドポイント URL を返す
     fn token_endpoint_url(config: &AuthConfig) -> String {
         match config.service_type {
@@ -120,6 +311,7 @@ impl OAuthTokenProvider {
             ServiceType::GoogleDrive => "https://accounts.google.com/o/oauth2/v2/auth".to_string(),
             ServiceType::Dropbox => "https://www.dropbox.com/oauth2/authorize".to_string(),
             ServiceType::Box => "https://account.box.com/api/oauth2/authorize".to_string(),
+            ServiceType::PCloud => "https://my.pcloud.com/oauth2/authorize".to_string(),
             _ => format!(
                 "https://login.microsoftonline.com/{}/oauth2/v2.0/authorize",
                 config.tenant_segment()
@@ -228,6 +420,7 @@ impl OAuthTokenProvider {
             ServiceType::GoogleDrive => Self::fetch_google_user_info(access_token).await,
             ServiceType::Dropbox => Self::fetch_dropbox_user_info(access_token).await,
             ServiceType::Box => Self::fetch_box_user_info(access_token).await,
+            ServiceType::PCloud => Self::fetch_pcloud_user_info(access_token).await,
             _ => {
                 Self::fetch_user_info_with_base("https://graph.microsoft.com/v1.0", access_token)
                     .await
@@ -518,6 +711,10 @@ impl OAuthTokenProvider {
 impl AuthTokenProvider for OAuthTokenProvider {
     fn login(&self, config: &AuthConfig, _parent: Option<isize>) -> Result<AuthToken, AppError> {
         Self::block_on_dedicated(async {
+            // pCloud は認可コードフローを使えない（secret 必須・PKCE 無し）ので別経路。
+            if config.service_type == ServiceType::PCloud {
+                return Self::login_pcloud(config).await;
+            }
             let verifier = Self::generate_code_verifier();
             let challenge = Self::generate_code_challenge(&verifier);
 
@@ -1134,5 +1331,166 @@ mod tests {
                 ),
             }
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // トークン（implicit）フロー（pCloud、#2534）
+    // -----------------------------------------------------------------------
+
+    fn get_path(path: &str) -> String {
+        format!("GET {path} HTTP/1.1\r\nHost: localhost:48486\r\n\r\n")
+    }
+
+    /// リダイレクト直後の `/` には中継ページを返し、受け付けを続けること。
+    ///
+    /// トークンはフラグメントにあってサーバーへ届かない。ここで結果を決めてしまうと
+    /// （認可コードフローと同じ 1 本で終わる形）、トークンを読む前に「失敗」になる。
+    #[test]
+    fn the_redirect_without_a_query_is_relayed() {
+        assert_eq!(
+            OAuthTokenProvider::classify_implicit_request(&get_path("/"), "S"),
+            ImplicitRequest::Relay
+        );
+        let page = oauth_callback_page::relay_response();
+        assert!(
+            page.contains("location.replace('/cb?' + location.hash.slice(1))"),
+            "中継ページがフラグメントを /cb のクエリへ移していない: {page}"
+        );
+    }
+
+    /// 中継後の `/cb` でトークンと `state` を読むこと。
+    #[test]
+    fn the_relayed_request_carries_the_token() {
+        let request = get_path(
+            "/cb?access_token=TOKEN&token_type=bearer&userid=1&state=S&locationid=1&hostname=api.pcloud.com",
+        );
+        assert_eq!(
+            OAuthTokenProvider::classify_implicit_request(&request, "S"),
+            ImplicitRequest::Done(CallbackOutcome::Success("TOKEN".to_string()))
+        );
+    }
+
+    /// `state` が違う（または無い）トークンは受け取らないこと。
+    ///
+    /// 待ち受け中のポートへ第三者のトークンを送り込まれると、他人のアカウントを
+    /// 自分のものとして保存してしまう。
+    #[test]
+    fn a_token_with_a_foreign_state_is_rejected() {
+        for path in [
+            "/cb?access_token=TOKEN&state=OTHER",
+            "/cb?access_token=TOKEN",
+        ] {
+            assert_eq!(
+                OAuthTokenProvider::classify_implicit_request(&get_path(path), "S"),
+                ImplicitRequest::Done(CallbackOutcome::Failed("state mismatch".to_string())),
+                "{path}"
+            );
+        }
+    }
+
+    /// 拒否は拒否として、トークンの無い中継はトークン無しの失敗として決着すること。
+    ///
+    /// 中継ページは**必ず** `/cb` へ読み直すので、フラグメントが空でも受け付けは終わる
+    /// （締切まで待たせない）。
+    #[test]
+    fn the_relayed_request_settles_without_a_token() {
+        assert_eq!(
+            OAuthTokenProvider::classify_implicit_request(
+                &get_path("/cb?error=access_denied"),
+                "S"
+            ),
+            ImplicitRequest::Done(CallbackOutcome::Denied)
+        );
+        assert_eq!(
+            OAuthTokenProvider::classify_implicit_request(&get_path("/cb?"), "S"),
+            ImplicitRequest::Done(CallbackOutcome::Failed(
+                "access token not found".to_string()
+            ))
+        );
+        assert_eq!(
+            OAuthTokenProvider::classify_implicit_request(&get_path("/?error=access_denied"), "S"),
+            ImplicitRequest::Done(CallbackOutcome::Denied),
+            "クエリでエラーを返すサービスも受ける"
+        );
+    }
+
+    /// 認可応答でないリクエストは無視して受け付けを続けること。
+    #[test]
+    fn unrelated_requests_are_ignored() {
+        assert_eq!(
+            OAuthTokenProvider::classify_implicit_request(&get_path("/favicon.ico"), "S"),
+            ImplicitRequest::Ignore
+        );
+    }
+
+    /// **ソケット越しに**、`/favicon.ico` → `/` → `/cb?…` の 3 本を順に受けてトークンを返すこと。
+    ///
+    /// 受け付けを 1 本で打ち切る実装（認可コードフローと同じ形）だと最初の `/favicon.ico` か
+    /// `/` で決着してしまい、ここが赤くなる。各接続に応答が書かれることも見る。
+    #[tokio::test]
+    async fn the_implicit_flow_accepts_until_the_token_arrives() {
+        use crate::tests::wait::ASYNC_RESULT_TIMEOUT;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("ループバックに bind できるはず");
+        let addr = listener.local_addr().expect("アドレスが取れるはず");
+
+        let browser = tokio::spawn(async move {
+            let mut responses = Vec::new();
+            for path in ["/favicon.ico", "/", "/cb?access_token=TOKEN&state=S"] {
+                let mut client = tokio::net::TcpStream::connect(addr)
+                    .await
+                    .expect("接続できるはず");
+                client
+                    .write_all(get_path(path).as_bytes())
+                    .await
+                    .expect("リクエストを送れるはず");
+                let mut received = String::new();
+                client
+                    .read_to_string(&mut received)
+                    .await
+                    .expect("応答を読めるはず");
+                responses.push(received);
+            }
+            responses
+        });
+
+        let result = tokio::time::timeout(
+            ASYNC_RESULT_TIMEOUT,
+            OAuthTokenProvider::await_implicit_token(&listener, "S"),
+        )
+        .await
+        .expect("3 本目で決着するはず");
+        assert_eq!(result.expect("トークンを返すはず"), "TOKEN");
+
+        let responses = tokio::time::timeout(ASYNC_RESULT_TIMEOUT, browser)
+            .await
+            .expect("ブラウザー役が読み終えるはず")
+            .expect("ブラウザー役が panic した");
+        assert!(
+            responses[0].starts_with("HTTP/1.1 404"),
+            "{:?}",
+            responses[0]
+        );
+        assert!(
+            responses[1].contains("location.replace"),
+            "{:?}",
+            responses[1]
+        );
+        assert!(
+            responses[2].starts_with("HTTP/1.1 200 OK\r\n") && responses[2].contains("</html>"),
+            "{:?}",
+            responses[2]
+        );
+    }
+
+    #[test]
+    fn test_auth_endpoint_url_pcloud() {
+        assert_eq!(
+            OAuthTokenProvider::auth_endpoint_url(&AuthConfig::for_pcloud()),
+            "https://my.pcloud.com/oauth2/authorize"
+        );
     }
 }

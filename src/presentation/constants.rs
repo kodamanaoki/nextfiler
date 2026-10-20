@@ -316,6 +316,11 @@ pub mod timer {
     /// プレビューのスライドショー（#2015）の自動送り。主窓へ張り、
     /// `SlideshowController::on_tick` が受ける。
     pub const SLIDESHOW_TIMER_ID: usize = 9;
+    /// pCloud（#2534）。pCloud のトークンにはリフレッシュトークンが無く、期限の手前でも
+    /// 更新は起きない（`try_background_refresh` は `Ok(false)` で抜ける）。他サービスと同じ
+    /// 表に載せておくのは、ログイン成功の共通経路（`on_simple_cloud_login`）が種別ごとの
+    /// タイマー ID を要るから。
+    pub const PCLOUD_TOKEN_REFRESH_TIMER_ID: usize = 10;
 }
 
 pub mod shell {

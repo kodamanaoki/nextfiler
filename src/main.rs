@@ -7,7 +7,7 @@ use nextfiler::domain::config::ConfigStore;
 use nextfiler::infrastructure;
 use nextfiler::infrastructure::auth::dpapi_token_storage::{
     DpapiTokenStorage, STORAGE_KEY_BOX, STORAGE_KEY_DROPBOX, STORAGE_KEY_GOOGLE_DRIVE,
-    STORAGE_KEY_MICROSOFT_BUSINESS, STORAGE_KEY_ONEDRIVE_PERSONAL,
+    STORAGE_KEY_MICROSOFT_BUSINESS, STORAGE_KEY_ONEDRIVE_PERSONAL, STORAGE_KEY_PCLOUD,
 };
 use nextfiler::infrastructure::auth::oauth_token_provider::OAuthTokenProvider;
 use nextfiler::infrastructure::config_repository::ConfigRepository;
@@ -330,6 +330,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         nextfiler::domain::auth::AuthConfig::for_box(box_client_id, box_client_secret);
     let box_auth_service = make_auth_service(STORAGE_KEY_BOX, box_auth_config);
 
+    // pCloud（#2534）。埋め込みの client_id とトークンフローで動くので設定は要らない。
+    let pcloud_auth_service = make_auth_service(
+        STORAGE_KEY_PCLOUD,
+        nextfiler::domain::auth::AuthConfig::for_pcloud(),
+    );
+
     // 全サービスの AuthService を ServiceType レジストリへ束ねる。以降、各層のコンストラクタは
     // このレジストリ 1 つを共有する（旧: 6 個の AuthService 引数を全層でバケツリレー）。
     // SharePoint と OneDrive for Business は同一インスタンスを 2 キーで共有登録する。
@@ -340,6 +346,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     auth_services.insert(ServiceType::GoogleDrive, gd_auth_service);
     auth_services.insert(ServiceType::Dropbox, db_auth_service);
     auth_services.insert(ServiceType::Box, box_auth_service);
+    auth_services.insert(ServiceType::PCloud, pcloud_auth_service);
     let auth_services = Arc::new(auth_services);
 
     // Try to restore sessions

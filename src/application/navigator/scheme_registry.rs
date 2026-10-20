@@ -926,7 +926,8 @@ mod tests {
                 | ServiceType::OneDrivePersonal
                 | ServiceType::GoogleDrive
                 | ServiceType::Dropbox
-                | ServiceType::Box => {}
+                | ServiceType::Box
+                | ServiceType::PCloud => {}
             }
             let label = service_display_label(service);
             assert!(

@@ -66,6 +66,7 @@ struct Slots {
     google_drive: Option<Arc<dyn FileSystem>>,
     dropbox: Option<Arc<dyn FileSystem>>,
     box_storage: Option<Arc<dyn FileSystem>>,
+    pcloud: Option<Arc<dyn FileSystem>>,
 }
 
 macro_rules! cloud_slot_accessors {
@@ -105,6 +106,7 @@ impl CloudFileSystems {
     cloud_slot_accessors!(google_drive, google_drive, set_google_drive);
     cloud_slot_accessors!(dropbox, dropbox, set_dropbox);
     cloud_slot_accessors!(box_storage, box_storage, set_box_storage);
+    cloud_slot_accessors!(pcloud, pcloud, set_pcloud);
 
     /// 認証サービス種別に対応する FS インスタンスを返す（未投入・非クラウドは `None`）。
     ///
@@ -120,6 +122,7 @@ impl CloudFileSystems {
             ServiceType::GoogleDrive => self.google_drive(),
             ServiceType::Dropbox => self.dropbox(),
             ServiceType::Box => self.box_storage(),
+            ServiceType::PCloud => self.pcloud(),
         }
     }
 

@@ -27,6 +27,7 @@ fn service_log_label(service: ServiceType) -> &'static str {
         ServiceType::GoogleDrive => "Google Drive",
         ServiceType::Dropbox => "Dropbox",
         ServiceType::Box => "Box",
+        ServiceType::PCloud => "pCloud",
     }
 }
 
@@ -40,6 +41,7 @@ fn service_refresh_timer_id(service: ServiceType) -> usize {
         ServiceType::GoogleDrive => GOOGLE_DRIVE_TOKEN_REFRESH_TIMER_ID,
         ServiceType::Dropbox => DROPBOX_TOKEN_REFRESH_TIMER_ID,
         ServiceType::Box => BOX_TOKEN_REFRESH_TIMER_ID,
+        ServiceType::PCloud => PCLOUD_TOKEN_REFRESH_TIMER_ID,
     }
 }
 
@@ -80,6 +82,7 @@ fn clear_service_fs(state: &mut WindowState, service: ServiceType) {
         ServiceType::GoogleDrive => cloud_fs.set_google_drive(None),
         ServiceType::Dropbox => cloud_fs.set_dropbox(None),
         ServiceType::Box => cloud_fs.set_box_storage(None),
+        ServiceType::PCloud => cloud_fs.set_pcloud(None),
     }
 }
 
@@ -1245,10 +1248,11 @@ pub unsafe fn handle(
         match service {
             ServiceType::SharePoint => on_sp_login_success(hwnd, state_ptr),
             ServiceType::OneDrivePersonal => on_odp_login_success(hwnd, state_ptr),
-            // GD / Dropbox / Box はサービス非依存の 1 経路へ集約（#779）。
-            ServiceType::GoogleDrive | ServiceType::Dropbox | ServiceType::Box => {
-                on_simple_cloud_login(hwnd, state_ptr, service)
-            }
+            // GD / Dropbox / Box / pCloud はサービス非依存の 1 経路へ集約（#779）。
+            ServiceType::GoogleDrive
+            | ServiceType::Dropbox
+            | ServiceType::Box
+            | ServiceType::PCloud => on_simple_cloud_login(hwnd, state_ptr, service),
             ServiceType::OneDriveBusiness => {
                 log::warn!(
                     "LoginSuccess(OneDriveBusiness) is unexpected; SharePoint login covers Business"
@@ -1274,6 +1278,7 @@ pub unsafe fn handle(
             ServiceType::GoogleDrive => crate::fl!("error-gd-login-title"),
             ServiceType::Dropbox => crate::fl!("error-dropbox-login-title"),
             ServiceType::Box => crate::fl!("error-box-login-title"),
+            ServiceType::PCloud => crate::fl!("error-pcloud-login-title"),
         };
         if state_ptr.is_null() {
             log::error!("{}: {}", title, err);

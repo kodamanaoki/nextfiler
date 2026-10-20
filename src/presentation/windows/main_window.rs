@@ -41,6 +41,7 @@ fn token_refresh_target(
         GOOGLE_DRIVE_TOKEN_REFRESH_TIMER_ID => ServiceType::GoogleDrive,
         DROPBOX_TOKEN_REFRESH_TIMER_ID => ServiceType::Dropbox,
         BOX_TOKEN_REFRESH_TIMER_ID => ServiceType::Box,
+        PCLOUD_TOKEN_REFRESH_TIMER_ID => ServiceType::PCloud,
         _ => return None,
     };
     state

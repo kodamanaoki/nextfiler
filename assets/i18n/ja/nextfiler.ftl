@@ -1768,6 +1768,7 @@ status-dropbox-connected-anonymous = Dropbox: 接続済み
 
 # Box ログインエラーダイアログ
 error-box-login-title = Box ログインエラー
+error-pcloud-login-title = pCloud ログインエラー
 
 # Box ステータスバー
 status-box-connected = Box: {$user}
