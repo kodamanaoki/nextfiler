@@ -136,6 +136,9 @@ enum AddressBarMode {
 - `1`〜`9` キーで直接選択、Enter またはダブルクリックで確定
 - 戻り値は `(Option<RegisteredFolderPick>, bool)` = （選ばれたもの, 変更有無）。
   `RegisteredFolderPick` は `Path(String)`（一覧の登録フォルダー）か `Cascade`（［階層から選ぶ…］）
+- 絞り込みつきの横断ジャンプ（登録フォルダー・ピン留め・ドライブ・定番フォルダー・訪問履歴）は
+  `go-to-place`（[commands.md](commands.md#場所へ移動)）が担う。このダイアログは登録の管理と転送先の
+  選択のために残す
 
 ### 3.3 登録フォルダーへの転送（`Shift+C` / `Shift+M`）とカスケード宛先メニュー（#1359）
 

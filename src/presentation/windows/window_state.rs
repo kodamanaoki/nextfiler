@@ -30,6 +30,7 @@ pub mod folder_size_controller;
 pub mod folder_sync_controller;
 pub mod fs_event_stat;
 pub mod fs_invalidation_controller;
+pub mod goto_list;
 pub mod group_menu;
 pub mod history_popup;
 pub mod home_controller;

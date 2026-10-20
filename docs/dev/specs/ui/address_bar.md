@@ -14,6 +14,7 @@
 | `Search`（検索, #649） | 可視 | `S` | 入力語を `SearchQuery::parse_omnibar_text` で解釈し `VirtualPath::Search` へナビゲート（#482） |
 | `Mark`（パターン一括マーク, #860） | 可視 | `G` | 該当行をまとめてマーク |
 | `Tabs`（タブの一覧, #1392） | 可視 | `Ctrl+↓` / パレット `tab-list` | 選択候補（未選択なら先頭）のタブへ切り替え／閉じたタブを開き直す |
+| `Go`（場所へ移動, #1425） | 可視 | パレット `go-to-place`（既定キーなし） | 選択候補（未選択なら先頭）の場所へアクティブペインを移動（§13） |
 
 どちらを可視にするかは `OmnibarMode::uses_edit_control()` が単独で決め、モード遷移は `OmnibarController::set_mode` の 1 箇所を通ります。モードごとの調停ロジックは [`omnibar_controller.rs`](../../../../src/presentation/windows/window_state/omnibar_controller.rs) 側の責務で、本コンポーネントは「COMBOBOX を操作する手段」だけを提供します。
 
@@ -742,3 +743,35 @@ Omnibar は COMBOBOX のドロップダウンをそのまま使えますが、�
 - 設定ファイルを手で編集した値も、読み込み（`RegisteredFolderManager::load_state`）で同じ規則に通します。
   前後の空白は落とし、使えない綴りと先の行と重複する名前は捨てます（警告をログへ出す）。詳細は
   [registered_folders.md §3.4](../operations/registered_folders.md#34-設定ダイアログのブックマークパネル)。
+
+---
+
+## 13. 場所へ移動（#1425）
+
+コマンド `go-to-place`（別名 `places` / `jump`、Navigation、パレット掲載）で開く `OmnibarMode::Go`。登録フォルダー・ピン留め・ドライブ・定番フォルダー・訪問履歴を 1 つの候補一覧に合流させ、絞り込んで移動する。器はタブの一覧（`Tabs`, #1392）と同じ Omnibar のドロップダウンで、純粋モデルは [`goto_list.rs`](../../../../src/presentation/windows/window_state/goto_list.rs)、候補源の収集と確定は `omnibar_controller.rs` の `activate_go` / `gather_go_sources` / `on_go_query_changed` / `execute_selected_go` / `deactivate_go` が担う。コマンドの説明は [commands.md](../operations/commands.md#場所へ移動)。
+
+### 13.1 候補源と並び
+
+- グループ順は「登録フォルダー → ピン留め → ドライブ → 定番フォルダー → 訪問履歴」。グループ内は各候補源の順（登録・ピンは利用者の並べた順、ドライブは文字順、定番は `BuiltinFolder::ALL`＝home / desktop / documents / downloads / music / pictures / videos の順、履歴は新しい順）。
+- 行は `接頭辞: 名前  —  表示パス`。接頭辞は ja で 登録 / ピン / ドライブ / 定番 / 履歴。
+- 定番フォルダーの表示名は Explorer のローカライズ名。英語名（`/downloads` と同じ綴り）でも引ける。登録フォルダーはエイリアス（§12 / #1461）でも引ける。
+
+### 13.2 重複
+
+同じ場所（正規 URL）の行は先のグループだけを残す（登録済みのフォルダーが履歴にも載っていれば、名前を持つ登録の行が勝つ）。落とした候補の名前とキーワード（定番のローカライズ名・英語名、登録のラベル・エイリアス）は残る行の検索語へ引き継ぐので、ホームをピン留めしても `home` で引ける。ドライブ行は「そのドライブで最後に居た場所へ入る」（#1350、`navigate_to_drive`）別の動作なので、同じルートを指すパスの行と重ねても落とさない。最終訪問先を表示パスとして併記する。
+
+### 13.3 照合
+
+名前・表示パス・キーワード（エイリアス、定番フォルダーの英語名）それぞれへの `fuzzy_score` の最大値の降順で並べる。安定ソートなので同点はグループ順のまま。行は開いたときに 1 度だけ組み、打鍵ごとに再収集しない。UI スレッドで応答待ちを起こす問い合わせ（ボリュームラベル、ピンのシェル表示名）はしない。
+
+### 13.4 確定と畳む条件
+
+- `Enter` / クリックで、モードを畳んでからアクティブペインをその場所へ移動する。`Esc` で畳む。
+- 開き方は既存の入口に揃える。ピン留めの行はホームのピン留め一覧と同じ `open_pinned_listing_item`（サービスルートのログイン確認・ドライブのルートの #1350 入場）。それ以外のパスの行は ID ベースのクラウドで未ログインなら `KeyboardHandler::confirm_id_based_login`（アドレス欄の Enter と共有）でログイン確認を挟む。ドライブ行に併記する場所は確定時と同じ `drive_entry_target` で求める（記憶が無効・今そのドライブに居るときはルートなので併記しない）。
+- ペインを移ると畳む（`ModeBinding::Pane`。`Command` / `Tabs` と同じ）。
+- 打鍵の扱いは `CommandInputKeyHandler` を共用する（`Tabs` と同じ）。
+- `Shift+L` の登録フォルダー一覧は管理 UI と転送先の選択を兼ねるので、置き換えずに残す。
+
+### 13.5 範囲外
+
+自由入力のパス確定とサブフォルダー補完の統合（パス入力は `L` と `Edit` モードが担う）、タブごとの戻る / 進むスタックを候補源にすること、ボリュームラベルの表示。

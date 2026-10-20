@@ -69,6 +69,11 @@ dispatch_commands! {
         let active_idx = state.ui.pane_manager.active_pane_index();
         NavigationController::navigate_go_forward(state, window, active_idx);
     }
+    // 場所へ移動（#1425）。タブ一覧と同じく Omnibar のモード切替で、モーダルループを持たない
+    // ので `&mut WindowState` を握ったままここで開いてよい。
+    menu::IDM_NAV_GO_TO_PLACE => {
+        crate::presentation::windows::window_state::OmnibarController::activate_go(state, window);
+    }
     // 履歴の一覧ポップアップ（#1389）。**開くのは投函してから**（#1725）——ここは
     // `&mut WindowState` を握っている最中で、ポップアップのモーダルループはその借用と重なる。
     menu::IDM_NAV_HISTORY_LIST => {

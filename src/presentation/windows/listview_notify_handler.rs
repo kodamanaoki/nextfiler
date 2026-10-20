@@ -721,7 +721,8 @@ fn handle_onedrive_root_child_activated(
 /// `cloud://` と同じ [`handle_cloud_root_child_activated`] に合流させて未ログイン時のログイン
 /// 確認を経由し、それ以外は `item.path` を実体へ復元してナビゲートする。
 ///
-/// 呼び出し側はカレントが `pinned://`（[`utils::is_pinned_root`]）のときだけ呼ぶ。
+/// 呼び出し側はカレントが `pinned://`（[`utils::is_pinned_root`]）のとき、または場所へ移動
+/// （#1425）のピンの行を確定したときに呼ぶ（どちらも `item_path` はピン留めの値そのもの）。
 pub(crate) fn open_pinned_listing_item(
     state: &mut WindowState,
     window: HWND,

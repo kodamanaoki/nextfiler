@@ -783,6 +783,9 @@ define_menu_ids! {
     /// ナビゲーション履歴の一覧ポップアップ（#1389）。`Alt+↓` とコマンドパレットから開き、
     /// 選んだ地点へ `NavKind::Jump` で移動する。
     IDM_NAV_HISTORY_LIST;
+    /// 場所へ移動（#1425）を Omnibar に開く。登録フォルダー・ピン留め・ドライブ・定番フォルダー・
+    /// 訪問履歴を 1 つの候補一覧に合流させて絞り込み、選んだ場所へ移動する。既定キーは無い。
+    IDM_NAV_GO_TO_PLACE;
 
     /// `Ctrl+←`: 一つ前の有効ドライブのルートへ移動する（#1491、あふw の `Ctrl+←` 相当）。
     /// 対象は [`FileSystem::list_drives`](crate::domain::file_system::FileSystem::list_drives)
