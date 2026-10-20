@@ -177,7 +177,8 @@ pub fn get_tab_icon(path: &VirtualPath) -> HICON {
             | VirtualPath::OneDrive { .. }
             | VirtualPath::GoogleDrive { .. }
             | VirtualPath::Dropbox { .. }
-            | VirtualPath::Box { .. } => {
+            | VirtualPath::Box { .. }
+            | VirtualPath::PCloud { .. } => {
                 match path
                     .service_type()
                     .and_then(crate::application::navigator::svg_res_id_for_service)

@@ -1109,6 +1109,12 @@ fn test_from_string_empty_body_scheme_resolves_to_root() {
             segments: vec![("root".to_string(), "Google Drive".to_string())],
         }
     );
+    assert_eq!(
+        VirtualPath::from_string("pcloud://"),
+        VirtualPath::PCloud {
+            segments: vec![("d0".to_string(), "pCloud".to_string())],
+        }
+    );
     // ルートは各々の canonical URL と round-trip する。
     let box_root = VirtualPath::Box {
         segments: vec![("0".to_string(), "Box".to_string())],
@@ -1999,6 +2005,25 @@ round_trip_table! {
                 ],
             },
             "box://0:Box/12345:%E3%83%95%E3%82%A9%E3%83%AB%E3%83%80%E3%83%BC1",
+        ),
+    ],
+    PCloud: VirtualPath::PCloud { .. } => [
+        rt(
+            "pcloud_id_name_chain",
+            VirtualPath::PCloud {
+                segments: vec![
+                    ("d0".to_string(), "pCloud".to_string()),
+                    ("d12345".to_string(), "フォルダー1".to_string()),
+                ],
+            },
+            "pcloud://d0:pCloud/d12345:%E3%83%95%E3%82%A9%E3%83%AB%E3%83%80%E3%83%BC1",
+        ),
+        rt(
+            "pcloud_file_id",
+            VirtualPath::PCloud {
+                segments: vec![("f456".to_string(), "a.txt".to_string())],
+            },
+            "pcloud://f456:a.txt",
         ),
     ],
     Sftp: VirtualPath::Sftp { .. } => [
@@ -4602,6 +4627,101 @@ fn test_box_to_input_default_keeps_canonical_url() {
     assert_eq!(VirtualPath::from_string(&bx.to_input_default()), bx);
 }
 
+// ─── pCloud（#2534）─────────────────────────────────────────────────────────
+
+#[test]
+fn test_pcloud_id_only_back_compat() {
+    // 後方互換: id のみ（表示名なし）。ルート id "d0" は "pCloud" に補完される。
+    // id は種別の接頭辞込み（フォルダー d / ファイル f）。
+    let parsed = VirtualPath::from_string("pcloud://d0/d12345/f678");
+    match parsed {
+        VirtualPath::PCloud { segments } => {
+            assert_eq!(segments[0], ("d0".to_string(), "pCloud".to_string()));
+            assert_eq!(segments[1].0, "d12345");
+            assert!(segments[1].1.is_empty());
+            assert_eq!(segments[2].0, "f678");
+        }
+        other => panic!("expected PCloud, got {other:?}"),
+    }
+}
+
+#[test]
+fn test_pcloud_address_bar_shows_display_names() {
+    let pc = sample_pcloud();
+    // アドレスバーは人間可読の表示名のみ（id/URL エンコードを出さない）
+    assert_eq!(pc.address_bar_path(), "pCloud/Folder");
+    // 正規 URL は id:名前 の往復形。
+    assert_eq!(pc.to_canonical_url(), "pcloud://d0:pCloud/d123:Folder");
+    assert_eq!(VirtualPath::from_string(&pc.to_canonical_url()), pc);
+}
+
+#[test]
+fn test_pcloud_parent_and_file_name() {
+    let pc = sample_pcloud();
+    assert_eq!(pc.file_name().as_deref(), Some("Folder"));
+    let parent = pc.parent().expect("parent should exist");
+    assert_eq!(
+        parent,
+        VirtualPath::PCloud {
+            segments: vec![("d0".to_string(), "pCloud".to_string())]
+        }
+    );
+    // ルートの親は「クラウドドライブ」セクション（#656、ツリー階層と一致）
+    assert_eq!(
+        parent.parent(),
+        Some(VirtualPath::Physical(PathBuf::from("cloud://")))
+    );
+}
+
+/// 同一性は id チェーンだけで決まり、表示名は無視される（Box / Google Drive と同じ）。
+#[test]
+fn test_pcloud_equality_ignores_display_names() {
+    let a = VirtualPath::PCloud {
+        segments: vec![("d0".into(), "pCloud".into()), ("d1".into(), "Old".into())],
+    };
+    let b = VirtualPath::PCloud {
+        segments: vec![("d0".into(), "pCloud".into()), ("d1".into(), "New".into())],
+    };
+    let other_id = VirtualPath::PCloud {
+        segments: vec![("d0".into(), "pCloud".into()), ("d2".into(), "Old".into())],
+    };
+    assert_eq!(a, b);
+    assert_ne!(a, other_id);
+}
+
+#[test]
+fn test_pcloud_to_input_default_keeps_canonical_url() {
+    let pc = VirtualPath::PCloud {
+        segments: vec![("d0".to_string(), "pCloud".to_string())],
+    };
+    assert_eq!(pc.to_input_default(), pc.to_canonical_url());
+    assert!(pc.to_input_default().starts_with("pcloud://"));
+    assert_eq!(VirtualPath::from_string(&pc.to_input_default()), pc);
+}
+
+/// 子の追加は種別接頭辞込みの id を積む（`join` は表示名なしの id、`id_based_child` は
+/// `pcloud://` を剥がして名前を持つ）。
+#[test]
+fn test_pcloud_child_and_join() {
+    let child = sample_pcloud()
+        .id_based_child("pcloud://f789", "a.txt")
+        .expect("pcloud parent yields child");
+    assert_eq!(
+        child,
+        VirtualPath::PCloud {
+            segments: vec![
+                ("d0".into(), "pCloud".into()),
+                ("d123".into(), "Folder".into()),
+                ("f789".into(), "a.txt".into()),
+            ],
+        }
+    );
+    assert_eq!(child.to_fs_path(), PathBuf::from("f789"));
+    assert_eq!(child.fs_boundary_path(), PathBuf::from("f789"));
+    let joined = sample_pcloud().join("d9").expect("join yields child");
+    assert_eq!(joined.to_fs_path(), PathBuf::from("d9"));
+}
+
 // ─────────────────────────────────────────────────────────────────────
 // Search（`search://`, #482）のテスト
 // ─────────────────────────────────────────────────────────────────────
@@ -4966,6 +5086,14 @@ fn sample_box() -> VirtualPath {
         segments: vec![("0".into(), "Box".into()), ("123".into(), "Folder".into())],
     }
 }
+fn sample_pcloud() -> VirtualPath {
+    VirtualPath::PCloud {
+        segments: vec![
+            ("d0".into(), "pCloud".into()),
+            ("d123".into(), "Folder".into()),
+        ],
+    }
+}
 
 #[test]
 fn test_is_cloud_covers_all_cloud_variants() {
@@ -4975,6 +5103,7 @@ fn test_is_cloud_covers_all_cloud_variants() {
     assert!(sample_google_drive().is_cloud());
     assert!(sample_dropbox().is_cloud());
     assert!(sample_box().is_cloud());
+    assert!(sample_pcloud().is_cloud());
     // 非クラウド
     assert!(!VirtualPath::Physical(PathBuf::from(r"C:\tmp")).is_cloud());
     assert!(!VirtualPath::Shell("::{GUID}".to_string()).is_cloud());
@@ -4991,6 +5120,7 @@ fn is_connection_covers_exactly_connection_variants() {
     assert!(sample_s3("/my-bucket", true).is_connection());
     // 接続型でないもの。クラウドとは別系統で、どちらも真になるバリアントは無い。
     assert!(!sample_dropbox().is_connection());
+    assert!(!sample_pcloud().is_connection());
     assert!(!sample_google_drive().is_connection());
     assert!(!VirtualPath::Physical(PathBuf::from(r"C:\tmp")).is_connection());
     assert!(!VirtualPath::Shell("::{GUID}".to_string()).is_connection());
@@ -5034,6 +5164,7 @@ fn test_service_type_maps_each_variant() {
     );
     assert_eq!(sample_dropbox().service_type(), Some(ServiceType::Dropbox));
     assert_eq!(sample_box().service_type(), Some(ServiceType::Box));
+    assert_eq!(sample_pcloud().service_type(), Some(ServiceType::PCloud));
     // 非クラウドは None
     assert_eq!(
         VirtualPath::Physical(PathBuf::from(r"C:\tmp")).service_type(),
@@ -5054,9 +5185,10 @@ fn test_service_type_onedrive_personal_via_1drv_ms() {
 }
 
 #[test]
-fn test_is_id_based_only_gdrive_and_box() {
+fn test_is_id_based_only_gdrive_box_and_pcloud() {
     assert!(sample_google_drive().is_id_based());
     assert!(sample_box().is_id_based());
+    assert!(sample_pcloud().is_id_based());
     assert!(!sample_sharepoint().is_id_based());
     assert!(!sample_onedrive_personal().is_id_based());
     assert!(!sample_dropbox().is_id_based());
@@ -5136,6 +5268,7 @@ fn test_fs_boundary_path_matches_variant_rules() {
         PathBuf::from("abc")
     );
     assert_eq!(sample_box().fs_boundary_path(), PathBuf::from("123"));
+    assert_eq!(sample_pcloud().fs_boundary_path(), PathBuf::from("d123"));
     // その他（Dropbox）は正規 URL
     assert_eq!(
         sample_dropbox().fs_boundary_path(),
@@ -5177,6 +5310,19 @@ fn test_child_for_listing_item_box_uses_file_id() {
             assert_eq!(segments.last().unwrap().0, "456");
         }
         other => panic!("Box を期待: {other:?}"),
+    }
+}
+
+#[test]
+fn test_child_for_listing_item_pcloud_uses_prefixed_id() {
+    // pCloud も ID ベース。生パス `pcloud://<id>` から種別接頭辞込みの id を取り出す。
+    let parent = sample_pcloud();
+    let child = parent.child_for_listing_item("pcloud://f456", "子");
+    match child {
+        VirtualPath::PCloud { segments } => {
+            assert_eq!(segments.last().unwrap().0, "f456");
+        }
+        other => panic!("PCloud を期待: {other:?}"),
     }
 }
 
@@ -6141,6 +6287,7 @@ fn root_locations_cover_every_scheme() {
             "Google Drive ルート",
         ),
         (VirtualPath::from_string("box://0"), "Box ルート"),
+        (VirtualPath::from_string("pcloud://d0"), "pCloud ルート"),
         (
             VirtualPath::SharePoint {
                 url: "https://contoso.sharepoint.com/sites/team/Shared%20Documents".to_string(),
@@ -6197,6 +6344,10 @@ fn non_root_locations_are_transferable() {
             "Box のフォルダー（親チェーンあり）",
         ),
         (
+            VirtualPath::from_string("pcloud://d0/d12345"),
+            "pCloud のフォルダー（親チェーンあり）",
+        ),
+        (
             VirtualPath::SharePoint {
                 url: "https://contoso.sharepoint.com/sites/team/Shared%20Documents/Reports"
                     .to_string(),
@@ -6251,6 +6402,12 @@ fn id_based_single_segment_is_root_only_for_root_id() {
             false,
             "Box の一覧項目（単段だが子。段数判定だと誤ってルート扱いになる）",
         ),
+        ("pcloud://d0", true, "pCloud のルート ID"),
+        (
+            "pcloud://f456",
+            false,
+            "pCloud の一覧項目（単段だが子。段数判定だと誤ってルート扱いになる）",
+        ),
     ] {
         let vp = VirtualPath::from_string(url);
         assert_eq!(vp.is_root_location(), expected, "{why}: {url}");
@@ -6279,6 +6436,10 @@ fn parent_is_none_is_not_a_root_test() {
         (
             VirtualPath::from_string("box://0"),
             "Box ルートの親は cloud://",
+        ),
+        (
+            VirtualPath::from_string("pcloud://d0"),
+            "pCloud ルートの親は cloud://",
         ),
         (
             VirtualPath::Physical(PathBuf::from("C:\\")),

@@ -38,6 +38,7 @@ use crate::infrastructure::ftp_filesystem::FtpConnections;
 use crate::infrastructure::google_drive_filesystem::google_drive_filesystem;
 use crate::infrastructure::onedrive_filesystem::{OneDriveFileSystem, OneDriveType};
 use crate::infrastructure::onedrive_root_filesystem::{ONEDRIVE_ROOT_PATH, OneDriveRootFileSystem};
+use crate::infrastructure::pcloud_filesystem::PCloudFileSystem;
 use crate::infrastructure::s3_filesystem::S3Connections;
 use crate::infrastructure::seafile_filesystem::SeafileConnections;
 use crate::infrastructure::search_filesystem::build_search_backends;
@@ -1084,6 +1085,17 @@ pub(super) fn build_scheme_providers(
             make_fs: Box::new(|auth| Arc::new(BoxFileSystem::new(auth))),
             not_configured: Box::new(|| {
                 AppError::BoxError("Box is not configured or not logged in".to_string())
+            }),
+        }),
+        Arc::new(CloudSchemeProvider {
+            matches: Box::new(|p| matches!(p, VirtualPath::PCloud { .. })),
+            cloud_fs: cloud_fs.clone(),
+            auth_service: auth_services.get(ServiceType::PCloud),
+            get_slot: Box::new(|c| c.pcloud()),
+            set_slot: Box::new(|c, fs| c.set_pcloud(fs)),
+            make_fs: Box::new(|auth| Arc::new(PCloudFileSystem::new(auth))),
+            not_configured: Box::new(|| {
+                AppError::PCloudError("pCloud is not configured or not logged in".to_string())
             }),
         }),
         // OneDrive Personal / Business は同じ `OneDrive` バリアントを URL で判別する。

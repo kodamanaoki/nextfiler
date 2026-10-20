@@ -16,6 +16,7 @@ pub const ID_CHECK_ONEDRIVE: i32 = 902;
 pub const ID_CHECK_GOOGLE_DRIVE: i32 = 903;
 pub const ID_CHECK_DROPBOX: i32 = 904;
 pub const ID_CHECK_BOX: i32 = 905;
+pub const ID_CHECK_PCLOUD: i32 = 906;
 
 const BS_AUTOCHECKBOX: u32 = 0x0003;
 const BM_SETCHECK: u32 = 0x00F1;
@@ -35,21 +36,23 @@ pub struct CloudPanel {
     google_drive: HWND,
     dropbox: HWND,
     box_storage: HWND,
+    pcloud: HWND,
 }
 
 /// 説明ラベルの矩形（96 DPI 基準）。2 行の説明が見切れないよう高さを確保する。
 const DESC_RECT: (i32, i32, i32, i32) = (16, 12, 460, 56);
 
 /// 各チェックボックスの y 座標（96 DPI 基準）。表示順に対応。説明ラベル下から開始する。
-const ROW_Y: [i32; 5] = [76, 108, 140, 172, 204];
+const ROW_Y: [i32; 6] = [76, 108, 140, 172, 204, 236];
 
-const ALL_IDS: [i32; 6] = [
+const ALL_IDS: [i32; 7] = [
     ID_CLOUD_DESC_LABEL,
     ID_CHECK_SHAREPOINT,
     ID_CHECK_ONEDRIVE,
     ID_CHECK_GOOGLE_DRIVE,
     ID_CHECK_DROPBOX,
     ID_CHECK_BOX,
+    ID_CHECK_PCLOUD,
 ];
 
 /// クラウドパネルのコントロールを生成する。
@@ -107,6 +110,14 @@ pub fn create(
         ROW_Y[4],
         config.box_enabled(),
     )?;
+    let pcloud = make_check(
+        parent,
+        dpi,
+        &crate::fl!("tree-pcloud"),
+        ID_CHECK_PCLOUD,
+        ROW_Y[5],
+        config.pcloud_enabled(),
+    )?;
 
     DialogHelper::apply_font_to_controls(parent, &ALL_IDS, h_font);
 
@@ -117,6 +128,7 @@ pub fn create(
         google_drive,
         dropbox,
         box_storage,
+        pcloud,
     }))
 }
 
@@ -179,6 +191,10 @@ impl SettingsPanel for CloudPanel {
         let mut bx = config.box_storage.clone().unwrap_or_default();
         bx.enabled = Some(Self::is_checked(self.box_storage));
         config.box_storage = Some(bx);
+
+        let mut pc = config.pcloud.clone().unwrap_or_default();
+        pc.enabled = Some(Self::is_checked(self.pcloud));
+        config.pcloud = Some(pc);
     }
 
     fn reposition(&self, dpi: u32) {
@@ -211,6 +227,7 @@ impl SettingsPanel for CloudPanel {
             ID_CHECK_GOOGLE_DRIVE,
             ID_CHECK_DROPBOX,
             ID_CHECK_BOX,
+            ID_CHECK_PCLOUD,
         ];
         for (id, y) in ids.iter().zip(ROW_Y.iter()) {
             place(*id, 16, *y, 300, 24);

@@ -827,6 +827,8 @@ cmd-dropbox-login = Dropbox にログイン
 cmd-dropbox-logout = Dropbox からログアウト
 cmd-box-login = Box にログイン
 cmd-box-logout = Box からログアウト
+cmd-pcloud-login = pCloud にログイン
+cmd-pcloud-logout = pCloud からログアウト
 cmd-cloud-manage = クラウド接続の管理
 cmd-connection-manage = 接続の管理
 cmd-nav-up = 上へ
@@ -1286,6 +1288,8 @@ menu-dropbox-login = Dropbox ログイン(&D)
 menu-dropbox-logout = Dropbox ログアウト(&D)
 menu-box-login = Box ログイン(&B)
 menu-box-logout = Box ログアウト(&B)
+menu-pcloud-login = pCloud ログイン(&L)
+menu-pcloud-logout = pCloud ログアウト(&L)
 error-archive = アーカイブエラーが発生しました: {$message}
 archive-nested-too-large = 内側のアーカイブが大きすぎて開けません（上限 {$limit} MB）: {$name}
 error-archive-entry-too-large = アーカイブ内の項目が読み取りの上限を超えています: {$name}
@@ -1307,6 +1311,7 @@ error-google-drive-export-too-large = この項目は書き出せる大きさを
 error-google-drive-export-too-large-named = 「{$name}」は書き出せる大きさを超えています。Google ドキュメント等の書き出しは 10 MB までに制限されています。ブラウザーで開いてダウンロードしてください。
 error-dropbox = Dropboxエラーが発生しました: {$message}
 error-box = Boxエラーが発生しました: {$message}
+error-pcloud = pCloudエラーが発生しました: {$message}
 error-unknown = 不明なエラーが発生しました: {$message}
 error-internal = 内部エラーが発生しました: {$message}
 error-invalid-file-name = 無効なファイル名です: {$name}
@@ -1768,10 +1773,15 @@ status-dropbox-connected-anonymous = Dropbox: 接続済み
 
 # Box ログインエラーダイアログ
 error-box-login-title = Box ログインエラー
+error-pcloud-login-title = pCloud ログインエラー
 
 # Box ステータスバー
 status-box-connected = Box: {$user}
 status-box-connected-anonymous = Box: 接続済み
+
+# pCloud ステータスバー
+status-pcloud-connected = pCloud: {$user}
+status-pcloud-connected-anonymous = pCloud: 接続済み
 
 # SMB接続ダイアログ
 menu-smb-connect = SMB共有に接続(&S)...
@@ -2271,6 +2281,7 @@ tree-onedrive = OneDrive
 tree-google-drive = Google Drive
 tree-dropbox = Dropbox
 tree-box = Box
+tree-pcloud = pCloud
 tree-onedrive-personal = OneDrive Personal
 tree-onedrive-business = OneDrive Business
 

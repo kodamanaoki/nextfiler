@@ -224,6 +224,34 @@ impl ControlEventHandler {
                         return Some(LRESULT(0));
                     }
 
+                    // pCloud: 未ログイン時はログイン確認ダイアログを表示する
+                    if matches!(
+                        vpath,
+                        crate::domain::virtual_path::VirtualPath::PCloud { .. }
+                    ) && state.services.cloud_fs.pcloud().is_none()
+                        && state
+                            .services
+                            .auth_services
+                            .get(ServiceType::PCloud)
+                            .is_some()
+                    {
+                        use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
+                        use crate::presentation::windows::main_window::app_message::{
+                            CloudLoginRequest, PendingAfterLogin,
+                        };
+                        AuthenticationOrchestrator::post_login_confirm(
+                            window,
+                            CloudLoginRequest {
+                                auth_service: ServiceType::PCloud,
+                                login_service: ServiceType::PCloud,
+                                label: "pCloud".to_string(),
+                                log_name: "pCloud",
+                                pending: PendingAfterLogin::CloudNav(vpath),
+                            },
+                        );
+                        return Some(LRESULT(0));
+                    }
+
                     if state.ui.search_state.is_searching {
                         SearchController::end_search(state, window);
                     }

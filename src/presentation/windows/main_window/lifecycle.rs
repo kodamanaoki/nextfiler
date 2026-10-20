@@ -27,7 +27,8 @@ pub unsafe fn handle(
     use crate::presentation::components::menu::{
         IDM_NET_BOX_LOGIN, IDM_NET_BOX_LOGOUT, IDM_NET_DROPBOX_LOGIN, IDM_NET_DROPBOX_LOGOUT,
         IDM_NET_GD_LOGIN, IDM_NET_GD_LOGOUT, IDM_NET_M365_LOGIN, IDM_NET_M365_LOGOUT,
-        IDM_NET_ODP_LOGIN, IDM_NET_ODP_LOGOUT, IDM_TOGGLE_REGISTERED_FOLDER,
+        IDM_NET_ODP_LOGIN, IDM_NET_ODP_LOGOUT, IDM_NET_PCLOUD_LOGIN, IDM_NET_PCLOUD_LOGOUT,
+        IDM_TOGGLE_REGISTERED_FOLDER,
     };
     use windows::Win32::UI::WindowsAndMessaging::HMENU;
 
@@ -275,6 +276,48 @@ pub unsafe fn handle(
                                 IDM_NET_BOX_LOGOUT as u32,
                                 MF_BYCOMMAND | MF_STRING,
                                 IDM_NET_BOX_LOGIN,
+                                windows::core::PCWSTR(wide_text.as_ptr()),
+                            );
+                        }
+                    }
+                }
+
+                // pCloud
+                if let Some(pcloud_auth) = state.services.auth_services.get(ServiceType::PCloud) {
+                    let is_pcloud_auth = pcloud_auth.is_authenticated().unwrap_or_else(|e| {
+                        log::error!("is_authenticated failed: {e}");
+                        false
+                    });
+                    let pcloud_login_state =
+                        unsafe { GetMenuState(hmenu, IDM_NET_PCLOUD_LOGIN as u32, MF_BYCOMMAND) };
+                    let pcloud_logout_state =
+                        unsafe { GetMenuState(hmenu, IDM_NET_PCLOUD_LOGOUT as u32, MF_BYCOMMAND) };
+
+                    if is_pcloud_auth {
+                        if pcloud_login_state != 0xFFFFFFFF {
+                            let text = crate::fl!("menu-pcloud-logout");
+                            let wide_text: Vec<u16> =
+                                text.encode_utf16().chain(std::iter::once(0)).collect();
+                            unsafe {
+                                let _ = ModifyMenuW(
+                                    hmenu,
+                                    IDM_NET_PCLOUD_LOGIN as u32,
+                                    MF_BYCOMMAND | MF_STRING,
+                                    IDM_NET_PCLOUD_LOGOUT,
+                                    windows::core::PCWSTR(wide_text.as_ptr()),
+                                );
+                            }
+                        }
+                    } else if pcloud_logout_state != 0xFFFFFFFF {
+                        let text = crate::fl!("menu-pcloud-login");
+                        let wide_text: Vec<u16> =
+                            text.encode_utf16().chain(std::iter::once(0)).collect();
+                        unsafe {
+                            let _ = ModifyMenuW(
+                                hmenu,
+                                IDM_NET_PCLOUD_LOGOUT as u32,
+                                MF_BYCOMMAND | MF_STRING,
+                                IDM_NET_PCLOUD_LOGIN,
                                 windows::core::PCWSTR(wide_text.as_ptr()),
                             );
                         }

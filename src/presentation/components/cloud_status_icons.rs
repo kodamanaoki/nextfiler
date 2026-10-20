@@ -19,10 +19,11 @@ const RES_ODP: u16 = 108;
 const RES_GD: u16 = 109;
 const RES_DROPBOX: u16 = 111;
 const RES_BOX: u16 = 112;
+const RES_PCLOUD: u16 = 118;
 
 /// 管理するクラウドサービス数（= ステータスバーに並ぶアイコン数）。
 /// 配列サイズ・描画ループ・必要幅算出の基準とする単一の真実。
-const ICON_COUNT: usize = 5;
+const ICON_COUNT: usize = 6;
 
 const ICON_SIZE_DIP: f32 = 16.0;
 const ICON_GAP: i32 = 4;
@@ -31,7 +32,7 @@ const ICON_MARGIN_RIGHT: i32 = 5;
 const ICON_MARGIN_LEFT: i32 = 10;
 
 /// ステータスバー右端に表示するクラウドサービス接続状態アイコン。
-/// [0]=M365, [1]=OneDrive Personal, [2]=Google Drive, [3]=Dropbox, [4]=Box の順で管理する。
+/// [0]=M365, [1]=OneDrive Personal, [2]=Google Drive, [3]=Dropbox, [4]=Box, [5]=pCloud の順で管理する。
 pub struct CloudStatusIcons {
     status_bar: HWND,
     icons: [Option<HICON>; ICON_COUNT],
@@ -103,6 +104,7 @@ impl CloudStatusIcons {
             ),
             is_connected(services.auth_services.get(ServiceType::Dropbox).as_deref()),
             is_connected(services.auth_services.get(ServiceType::Box).as_deref()),
+            is_connected(services.auth_services.get(ServiceType::PCloud).as_deref()),
         ];
 
         let part_rect = unsafe { get_part_rect(self.status_bar, 1) };
@@ -209,6 +211,11 @@ impl CloudStatusIcons {
                 services.auth_services.get(ServiceType::Box).as_deref(),
                 |user| crate::fl!("status-box-connected", user = user),
                 || crate::fl!("status-box-connected-anonymous"),
+            ),
+            build_tooltip_text(
+                services.auth_services.get(ServiceType::PCloud).as_deref(),
+                |user| crate::fl!("status-pcloud-connected", user = user),
+                || crate::fl!("status-pcloud-connected-anonymous"),
             ),
         ];
 
@@ -320,6 +327,7 @@ fn load_icons(size: u32) -> [Option<HICON>; ICON_COUNT] {
         ImageLoader::load_svg_as_hicon(RES_GD, size, size, None).ok(),
         ImageLoader::load_svg_as_hicon(RES_DROPBOX, size, size, None).ok(),
         ImageLoader::load_svg_as_hicon(RES_BOX, size, size, None).ok(),
+        ImageLoader::load_svg_as_hicon(RES_PCLOUD, size, size, None).ok(),
     ]
 }
 

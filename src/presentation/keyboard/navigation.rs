@@ -1511,10 +1511,10 @@ enum IdCloudResolve {
 /// - 祖先パス: current_path の segments を切り詰めて返す
 /// - 直接子パス: ビューのモデル (#625 単一ソース) から一致する FileItem の ID を使って返す
 /// - 解決不能: None（呼び出し元が gd_root にフォールバック）
-// クラウド（Google Drive / Box）の表示パス文字列（例 "Box/Folder1"）を、ID チェーンを
+// クラウド（Google Drive / Box / pCloud）の表示パス文字列（例 "Box/Folder1"）を、ID チェーンを
 // 保持した VirtualPath へ解決する。current_path を基準に「完全一致・祖先・直下の子
-// （子は list view の名前→id で引く）」を解決する。GoogleDrive / Box 以外、または解決
-// できない場合は None。両者は ID チェーン構造が同一のため共通化している。
+// （子は list view の名前→id で引く）」を解決する。GoogleDrive / Box / PCloud 以外、または解決
+// できない場合は None。3 者は ID チェーン構造が同一のため共通化している。
 fn resolve_cloud_display_path(
     path_str: &str,
     current_path: &VirtualPath,
@@ -1523,10 +1523,12 @@ fn resolve_cloud_display_path(
     let (current_segs, scheme) = match current_path {
         VirtualPath::GoogleDrive { segments } => (segments, "gdrive://"),
         VirtualPath::Box { segments } => (segments, "box://"),
+        VirtualPath::PCloud { segments } => (segments, "pcloud://"),
         _ => return None,
     };
     let rebuild = |segs: Vec<(String, String)>| match current_path {
         VirtualPath::GoogleDrive { .. } => VirtualPath::GoogleDrive { segments: segs },
+        VirtualPath::PCloud { .. } => VirtualPath::PCloud { segments: segs },
         _ => VirtualPath::Box { segments: segs },
     };
 

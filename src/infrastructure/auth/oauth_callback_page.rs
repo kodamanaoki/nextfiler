@@ -97,6 +97,41 @@ pub fn response_for(outcome: &CallbackOutcome) -> String {
     )
 }
 
+/// トークン（implicit）フローの中継ページ（pCloud、#2534）。
+///
+/// トークンフローはトークンを URL の**フラグメント**（`#access_token=…`）で返す。ブラウザーは
+/// フラグメントをサーバーへ送らないので、リダイレクト先（`/`）にはクエリの無いリクエストしか
+/// 届かない。このページの JS がフラグメントをクエリへ移して `/cb` へ読み直させ、2 本目の
+/// リクエストで初めてトークンがこちらへ届く。
+///
+/// **文言を持たない。** 表示される前に次のページへ置き換わるので、訳す対象が無い（結果の
+/// ページは `/cb` の側で [`response_for`] が出す）。`location.replace` にするのは、戻るボタンで
+/// トークン入りの URL へ戻れないようにするため。
+pub fn relay_response() -> String {
+    const BODY: &str = "<!DOCTYPE html>\
+        <html><head><meta charset=\"utf-8\">\
+        <script>location.replace('/cb?' + location.hash.slice(1));</script>\
+        </head><body></body></html>";
+    format!(
+        "HTTP/1.1 200 OK\r\n\
+         Content-Type: text/html; charset=utf-8\r\n\
+         Content-Length: {len}\r\n\
+         Cache-Control: no-store\r\n\
+         Connection: close\r\n\
+         \r\n\
+         {BODY}",
+        len = BODY.len(),
+    )
+}
+
+/// 認可応答でないリクエスト（ブラウザーが勝手に取りに来る `/favicon.ico` など）への応答。
+///
+/// トークンフローの受け付けは**認可応答が来るまで接続を受け続ける**ので、これらにも何か
+/// 返して閉じる（返さずに drop すると、ブラウザーによっては再試行して受け付けを塞ぐ）。
+pub fn not_found_response() -> String {
+    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+}
+
 /// `<html lang>` に載せる既定の言語コード。
 ///
 /// i18n 未初期化のときに出す。`i18n.toml` の `fallback_language` と同じ値だが、あちらは

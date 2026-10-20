@@ -237,9 +237,29 @@ mod tests {
     }
 
     #[test]
+    fn pcloud_chain_is_exactly_cloud_root_then_child() {
+        let root = VirtualPath::from_string("pcloud://d0");
+        let child = root
+            .id_based_child("pcloud://d999", "案件")
+            .expect("pcloud child");
+
+        let chain = ancestor_chain(&child);
+        assert_eq!(chain.len(), 3, "chain={:?}", urls(&child));
+        assert_eq!(chain[0], VirtualPath::from_string("cloud://"));
+        assert_eq!(chain[1], root);
+        assert_eq!(chain[2], child);
+        assert_no_duplicates(&child);
+    }
+
+    #[test]
     fn cloud_roots_are_not_duplicated_for_any_service() {
-        // parent() が cloud:// まで繋がる系（GD/Box/Dropbox）で補完が二重にならないこと
-        for root in ["gdrive://root", "box://0", "https://www.dropbox.com/home"] {
+        // parent() が cloud:// まで繋がる系（GD/Box/pCloud/Dropbox）で補完が二重にならないこと
+        for root in [
+            "gdrive://root",
+            "box://0",
+            "pcloud://d0",
+            "https://www.dropbox.com/home",
+        ] {
             let path = VirtualPath::from_string(root);
             let chain = ancestor_chain(&path);
             assert_eq!(

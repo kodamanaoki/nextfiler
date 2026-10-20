@@ -2,6 +2,7 @@
 
 NextFiler が対応する全クラウドサービス（SharePoint / OneDrive for Business / OneDrive Personal /
 Google Drive / Dropbox / Box）に共通の OAuth 2.0 認可コードフローの実装仕様。
+pCloud だけは認可コードフローを使えないため、トークン（implicit）フローという別経路を持つ（[§1 の pCloud](#pcloud-のトークンフロー)）。
 共通アーキテクチャは [overview.md](overview.md) を参照。
 
 実装: [src/infrastructure/auth/oauth_token_provider.rs](../../../../src/infrastructure/auth/oauth_token_provider.rs)
@@ -105,6 +106,7 @@ redirect_uri は `http://localhost:{port}` の固定形式で、`[3]` で確保�
 | Google Drive | `https://accounts.google.com/o/oauth2/v2/auth` | `https://oauth2.googleapis.com/token` |
 | Dropbox | `https://www.dropbox.com/oauth2/authorize` | `https://api.dropboxapi.com/oauth2/token` |
 | Box | `https://account.box.com/api/oauth2/authorize` | `https://api.box.com/oauth2/token` |
+| pCloud | `https://my.pcloud.com/oauth2/authorize`（`response_type=token`） | **なし**（トークンフロー。認可応答でトークンが直接返る） |
 
 `{tenant}` は `AuthConfig::tenant_segment()` が返す値（後述）。Microsoft 以外は URL にテナントを
 含まないため `tenant_segment()` は空文字を返す。
@@ -115,6 +117,7 @@ redirect_uri は `http://localhost:{port}` の固定形式で、`[3]` で確保�
 | Google Drive | あり | **必須**（BYO）| ランダム（`127.0.0.1:0`）| `access_type=offline` / `prompt=consent` |
 | Dropbox | あり | 送らない | **固定 48484** | `token_access_type=offline` |
 | Box | **なし** | **必須**（BYO）| **固定 48485** | なし |
+| pCloud | **なし**（トークンフロー） | 送らない（持たない） | **固定 48486** | `response_type=token`・`state` |
 
 - **PKCE**: `code_challenge` / `code_verifier` の送信可否。Box のみ非対応（authorize に
   `code_challenge` パラメーターが定義されておらず、confidential client として `client_secret` で
@@ -126,6 +129,9 @@ redirect_uri は `http://localhost:{port}` の固定形式で、`[3]` で確保�
 - **redirect ポート**: Dropbox / Box は redirect_uri をポートを含む完全一致で照合し、localhost の
   「ポート任意」特例が無いため固定ポートを使う。利用者は各 Developer Console に同じ URI
   （`http://localhost:48484` / `http://localhost:48485`）を登録する必要がある。
+- **pCloud**: 認可コードの交換（`oauth2_token`）が `client_secret` 必須で PKCE も無いため認可コードフローは使わない。
+  埋め込みの公開 `client_id` でトークンフローを走らせる（次節）。リダイレクトは Dropbox / Box と同じく完全一致なので
+  固定ポート 48486（アプリ登録の Redirect URI `http://localhost:48486`）。
 - **追加パラメーター**: `refresh_token` を発行させるための指定。Microsoft は `offline_access`
   スコープ、Google / Dropbox はクエリパラメーターで要求する（後述のスコープ表を参照）。
 
@@ -140,8 +146,22 @@ redirect_uri は `http://localhost:{port}` の固定形式で、`[3]` で確保�
 | Google Drive | `GET https://www.googleapis.com/oauth2/v2/userinfo` | `name` | `email` | — |
 | Dropbox | `POST https://api.dropboxapi.com/2/users/get_current_account` | `name.display_name` | `email` | — |
 | Box | `GET https://api.box.com/2.0/users/me?fields=name,login` | `name` | `login` | — |
+| pCloud | `GET https://{api,eapi}.pcloud.com/userinfo`（両ホストへ順に試し、`result: 0` のほうを採る） | — | `email` | — |
 
 `organization_name` を返すのは Microsoft Graph のみ。Box は `login` がプライマリメールアドレス。
+
+### pCloud のトークンフロー
+
+`login_pcloud`（`oauth_token_provider.rs`）。認可コードフローの `serve_callback` とは別の受け口を持つ。
+
+1. `https://my.pcloud.com/oauth2/authorize?client_id=…&response_type=token&redirect_uri=http://localhost:48486&state=…` をブラウザーで開く。
+2. トークンは **URL フラグメント**（`#access_token=…`）で返りサーバーへは届かない。クエリの無い `GET /`（リダイレクト直後）には
+   **中継ページ**を返し、ページのスクリプトがフラグメントを `/cb?…` のクエリへ移して読み直させる。
+3. `/cb`（またはクエリ付きの `/`）で認可応答が決まる。`/favicon.ico` など認可応答でない接続は受け付けを続ける
+   （接続 1 本で終わる認可コードフローと違い、2 本以上を受けるため、`accept` を認可応答が来るまで繰り返す。締切は 120 秒）。
+4. **`state` が一致しないトークンは失敗にする**（待ち受け中のポートへ別の誰かがトークンを送り込む CSRF。RFC 6749 §10.12）。
+   拒否（`access_denied`）・エラー応答は何も保存しないので `state` を問わない。
+5. 応答の `hostname`（`api` / `eapi`）は保存しない。リージョンは FS 側が要求で決める（[pCloud 仕様 §4](../filesystem/pcloud.md#4-リージョンの解決)）。
 
 ### 同期呼び出しからの駆動
 
@@ -182,6 +202,10 @@ PKCE は認可コードフローのみで使うため、リフレッシュでは
 
 `expires_in` が応答に無い場合は 3600 秒を仮定する（認可コードフローも同じ）。
 
+> **pCloud はリフレッシュしない。** トークンフローにリフレッシュトークンは無く（`AuthToken.refresh_token = None`）、
+> 応答に有効期限も無いため、保存時の有効期限は **1 年の仮置き**（`PCLOUD_TOKEN_LIFETIME`）にしてある。実際の失効はサーバーが決め、
+> 失効したトークンは 2094 → `AppError::Unauthorized` になって再ログインを促す。
+
 ---
 
 ## 3. Microsoft 固有の仕様
@@ -195,6 +219,7 @@ ServiceType::OneDrivePersonal  → tenant_segment() = "consumers" (固定)
 ServiceType::GoogleDrive       → tenant_segment() = ""  (エンドポイントに現れない)
 ServiceType::Dropbox           → tenant_segment() = ""  (同上)
 ServiceType::Box               → tenant_segment() = ""  (同上)
+ServiceType::PCloud            → tenant_segment() = ""  (同上)
 ```
 
 Personal (MSA) は設定ファイルの `tenant_id` を無視し、常に `consumers` エンドポイントを使用する。

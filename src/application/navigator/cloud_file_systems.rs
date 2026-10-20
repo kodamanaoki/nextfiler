@@ -66,6 +66,7 @@ struct Slots {
     google_drive: Option<Arc<dyn FileSystem>>,
     dropbox: Option<Arc<dyn FileSystem>>,
     box_storage: Option<Arc<dyn FileSystem>>,
+    pcloud: Option<Arc<dyn FileSystem>>,
 }
 
 macro_rules! cloud_slot_accessors {
@@ -105,6 +106,7 @@ impl CloudFileSystems {
     cloud_slot_accessors!(google_drive, google_drive, set_google_drive);
     cloud_slot_accessors!(dropbox, dropbox, set_dropbox);
     cloud_slot_accessors!(box_storage, box_storage, set_box_storage);
+    cloud_slot_accessors!(pcloud, pcloud, set_pcloud);
 
     /// 認証サービス種別に対応する FS インスタンスを返す（未投入・非クラウドは `None`）。
     ///
@@ -120,6 +122,7 @@ impl CloudFileSystems {
             ServiceType::GoogleDrive => self.google_drive(),
             ServiceType::Dropbox => self.dropbox(),
             ServiceType::Box => self.box_storage(),
+            ServiceType::PCloud => self.pcloud(),
         }
     }
 
@@ -218,6 +221,7 @@ mod tests {
             ServiceType::GoogleDrive,
             ServiceType::Dropbox,
             ServiceType::Box,
+            ServiceType::PCloud,
         ] {
             assert!(cloud.fs_for_service(service).is_none());
         }
@@ -285,20 +289,23 @@ mod tests {
         let gd: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
         let db: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
         let bx: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let pc: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
         cloud.set_sharepoint(Some(sp.clone()));
         cloud.set_onedrive_personal(Some(odp.clone()));
         cloud.set_onedrive_business(Some(odb.clone()));
         cloud.set_google_drive(Some(gd.clone()));
         cloud.set_dropbox(Some(db.clone()));
         cloud.set_box_storage(Some(bx.clone()));
+        cloud.set_pcloud(Some(pc.clone()));
 
-        let cases: [(ServiceType, &Arc<dyn FileSystem>); 6] = [
+        let cases: [(ServiceType, &Arc<dyn FileSystem>); 7] = [
             (ServiceType::SharePoint, &sp),
             (ServiceType::OneDrivePersonal, &odp),
             (ServiceType::OneDriveBusiness, &odb),
             (ServiceType::GoogleDrive, &gd),
             (ServiceType::Dropbox, &db),
             (ServiceType::Box, &bx),
+            (ServiceType::PCloud, &pc),
         ];
         for (service, expected) in cases {
             let got = cloud.fs_for_service(service).expect("slot is set");

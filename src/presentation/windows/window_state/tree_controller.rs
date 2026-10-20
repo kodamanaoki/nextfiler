@@ -3291,6 +3291,15 @@ impl TreeController {
             Self::collapse_to_unloaded(state, h_box);
             state.ui.tree_view_state.ignore_selection_change = false;
         }
+        // pCloud root
+        let pcloud_root = VirtualPath::PCloud {
+            segments: vec![("d0".to_string(), "pCloud".to_string())],
+        };
+        if let Some(h_pcloud) = Self::find_tree_item_by_virtual_path(state, &pcloud_root) {
+            state.ui.tree_view_state.ignore_selection_change = true;
+            Self::collapse_to_unloaded(state, h_pcloud);
+            state.ui.tree_view_state.ignore_selection_change = false;
+        }
     }
 
     pub fn refresh_onedrive_root_children(state: &mut WindowState) {

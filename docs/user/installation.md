@@ -88,7 +88,7 @@ PC 側に残ります**（下記）。持ち運んだ先では接続先の登録
 | --- | --- |
 | 接続先の登録（サーバー名・ユーザー名・ポートなど） | SMB / SFTP / FTP / WebDAV / S3 / Seafile |
 | パスワード・鍵などの資格情報 | 上記のうち保存を選んだもの |
-| ログイン情報（アクセストークン） | SharePoint / OneDrive / Google Drive / Dropbox / Box |
+| ログイン情報（アクセストークン） | SharePoint / OneDrive / Google Drive / Dropbox / Box / pCloud |
 | 初回接続時に受け入れたサーバーの身元の記録 | SFTP のホスト鍵、FTPS / WebDAV (HTTPS) の証明書 |
 
 資格情報とログイン情報は **Windows のログインアカウントに紐づけて暗号化**されるため、
@@ -96,7 +96,7 @@ PC 側に残ります**（下記）。持ち運んだ先では接続先の登録
 
 ## クラウドストレージを使う場合
 
-SharePoint / OneDrive / Google Drive / Dropbox / Box を使うには、サービスごとの準備が必要です。
+SharePoint / OneDrive / Google Drive / Dropbox / Box / pCloud を使うには、サービスごとの準備が必要です。
 [クラウドストレージの設定](cloud-setup.md) を参照してください。
 
 ネットワーク共有（SMB / SFTP / FTP / WebDAV / S3 / Seafile）は事前の準備なしに、アプリ内の接続管理から

@@ -73,6 +73,7 @@ NextFiler の設計・実装・開発手順に関する資料の索引です。
 | [Google Drive](specs/filesystem/google_drive.md)            | Google Drive                     |
 | [Dropbox](specs/filesystem/dropbox.md)                      | Dropbox                          |
 | [Box](specs/filesystem/box.md)                              | Box                              |
+| [pCloud](specs/filesystem/pcloud.md)                        | pCloud（トークンフロー）         |
 | [SMB](specs/filesystem/smb.md)                              | SMB 共有                         |
 | [クラウド FS 追加ガイド](development/cloud_storage_providers.md) | クラウド実装の共通化と追加手順 |
 | [チャンクアップロード](specs/operations/chunk_upload.md)    | 大容量ファイルの分割転送         |

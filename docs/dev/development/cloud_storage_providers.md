@@ -7,7 +7,7 @@
 
 ## アーキテクチャ概要
 
-NextFiler は SharePoint・OneDrive・Google Drive・Dropbox・Box などのクラウドストレージを、
+NextFiler は SharePoint・OneDrive・Google Drive・Dropbox・Box・pCloud などのクラウドストレージを、
 ローカルファイルシステムと同じ操作体系でナビゲートできる。
 
 各サービスは独立した `FileSystem` 実装ではなく、**2 つの汎用ファイルシステム基盤**の
@@ -33,7 +33,7 @@ NextFiler は SharePoint・OneDrive・Google Drive・Dropbox・Box などのク�
 └──────────────────────────────┘          └──────────────────────────────┘
 ```
 
-- **簡易REST クラスタ**（Dropbox / Box / Google Drive）: delete/copy/move が「1 件 1 リクエストの
+- **簡易REST クラスタ**（Dropbox / Box / Google Drive / pCloud）: delete/copy/move が「1 件 1 リクエストの
   件数ベース逐次ループ」で、全ページ収集ループ・件数ベースの進捗構築まで一致する。共通ボディを
   `RestCloudFileSystem<P>` に集約し、provider 固有点だけを `CloudProvider` トレイトへ切り出す。
 - **Graph 双子 クラスタ**（OneDrive / SharePoint）: いずれも Microsoft Graph API
@@ -70,6 +70,8 @@ Infrastructure（簡易REST クラスタ）
     └── box_filesystem/               provider.rs / models.rs / reader.rs / writer.rs
   google_drive_filesystem.rs          type GoogleDriveFileSystem = RestCloudFileSystem<GoogleDriveProvider>
     └── google_drive_filesystem/      provider.rs / models.rs / reader.rs / writer.rs
+  pcloud_filesystem.rs                type PCloudFileSystem = RestCloudFileSystem<PCloudProvider>
+    └── pcloud_filesystem/            provider.rs / models.rs / reader.rs / writer.rs / tests.rs
 
 Infrastructure（Graph 双子 クラスタ）
   graph_filesystem.rs                 GraphFileSystem<P> + trait GraphProvider
@@ -219,6 +221,7 @@ provider 固有点の最小インターフェース。provider は「1 ページ
 |----------|---------|--------|
 | `DropboxProvider` | 階層パス（`https://www.dropbox.com/home/…` → API パスへ変換） | `list_page` は cursor+has_more。`finalize_listing` で `sort_folders_first`。`duplicate_parent` は `src.parent()`。content API 用の追加ベース URL を保持。共有リンク（`/scl/fo/…` 等）を `resolve_sharing_url` で自分の正規パスへ解決する（#1806。`sharing/get_shared_link_metadata` → `files/get_metadata` の 2 往復。`path_lower` が無い＝他人のリンクは `SharingLinkNotInAccount`。要 `sharing.read` スコープ）。`supports_search` は共有リンク基点を降りる。 |
 | `BoxProvider` | フラット id（`box://{id}`、ルート `"0"`） | id 単体で file/folder 判別不可 → `/folders`↔`/files` の 404 フォールバック。`requires_create_before_write` = `true`。`resolve_existing`（子列挙で実 id）/ `resolve_virtual_path`（`path_collection` で祖先チェーン、深さに依らず 1 往復）を override。ページングは offset+total_count。 |
+| `PCloudProvider` | フラット id（`pcloud://d{folderid}` / `pcloud://f{fileid}`、ルート `d0`。**id は種別の接頭辞込み**で、`d`/`f` から file/folder が判る） | エラーは**常に HTTP 200**で本文の `result` が成否（`api_call` / `api_request` が唯一の口で 2094/1000 → `Unauthorized`、2009/2005 → `PathNotFound`、2004 → `AlreadyExists`、他 → `PCloudError`）。**リージョン（`api` / `eapi`）はトークンに持たせず**、未解決なら候補を順に実要求で試し 2094 なら次へ、解決後はトークン単位でキャッシュして以後そのホストだけへ。`list_page` はページング無し（カーソル常に `None`）。`requires_create_before_write` = `true`・`supports_exclusive_create` = `true`（`renameifexists=1` で別名に逃がし、別名になったら片付けて断る）・`copies_folders` = `false`（`copyfolder` は `toname` を無視して中身を混ぜる）。改名・移動・コピーは必ず `noover=1`（無いと黙って上書き）。`timestamp_change_support` = `ModifiedOnly`（自分自身への `copyfile` + `mtime`）。詳細は [pCloud 仕様](../specs/filesystem/pcloud.md)。 |
 | `GoogleDriveProvider` | フラット id（`gdrive://{id}`、ルート `"root"`） | `mimeType == FOLDER_MIME` で判別可 → 取得は単一 `/files/{id}`。ページングは nextPageToken。move は複数親モデル（`addParents`/`removeParents` PATCH）。`copies_folders` = `false`（`files.copy` がフォルダーを 403 `cannotCopyFile` で拒む, #1844）。`size` は JSON 文字列。ネイティブ形式（`application/vnd.google-apps.*`）は本体バイトを持たず `?alt=media` が 403 `fileNotDownloadable` → `check_drive_response` が `AppError::GoogleDriveNotDownloadable` へ落とす（#1868。**種別を確かめる往復は要らない**——Box の `web_link` と違い、サーバーが理由を名乗る。ただし落ちたときだけ `fields=name` を 1 本撃って項目名を添える・PR#1876 レビュー P2）。書き出せる種別（document / spreadsheet / presentation / drawing / script / video）は `open_export`（`GET /files/{id}/export?mimeType=…`）で変換して持ち出せる（#1874。**通るのはコピーと外部への D&D／貼り付けだけ**で、ハッシュ検証・分割・重複走査は `open_read` の診断のまま）。書き出す形式は種別ごとに設定で選べ、選択は `ExportFormatCell` を FS が持つ形で 2 経路へ同時に届く（#1885）。`resolve_virtual_path` は `parents` が直親 id しか返さないため段の数だけ往復し、祖先を 60 秒覚える。 |
 
 #### 祖先チェーンの補完（`resolve_virtual_path`, #1778）
@@ -469,7 +472,7 @@ pub(super) trait SchemeProvider: Send + Sync {
 
 ### クラウドの遅延生成 — `CloudSchemeProvider`
 
-クラウド 6 インスタンス（SharePoint / Google Drive / Dropbox / Box / OneDrive Personal / Business）は
+クラウド 7 インスタンス（SharePoint / Google Drive / Dropbox / Box / pCloud / OneDrive Personal / Business）は
 同型の解決「slot が未投入かつ認証済みなら `make_fs` で生成して set、最後に slot を返す」を、スロット
 get/set・FS 生成・エラー生成を**クロージャで注入**することで 1 実装に集約している。
 
@@ -506,14 +509,14 @@ Business に振り分ける 2 エントリを登録する。各クラウドの `
 
 ```rust
 pub enum ServiceType {
-    SharePoint, OneDriveBusiness, OneDrivePersonal, GoogleDrive, Dropbox, Box,
+    SharePoint, OneDriveBusiness, OneDrivePersonal, GoogleDrive, Dropbox, Box, PCloud,
 }
 ```
 
 `AuthConfig`（`client_id` / `client_secret` / `tenant_id` / `scopes` / `service_type`）は
 サービスごとのファクトリで生成する: `from_sharepoint_config` / `from_onedrive_business_config` /
 `from_microsoft_business_config` / `from_onedrive_personal_config` / `for_google_drive` / `for_box` /
-`from_dropbox_config`。
+`from_dropbox_config` / `for_pcloud`。
 スコープは `*_SCOPES` 定数として定義する。
 
 > [!NOTE]
@@ -526,10 +529,19 @@ pub enum ServiceType {
 > | Dropbox | あり | 不要 | `127.0.0.1:48484`（固定） | PKCE のパブリッククライアント。redirect 完全一致のため固定ポート |
 > | Google Drive | あり | **必須** | `127.0.0.1:0`（任意ポート） | デスクトップアプリ型で PKCE 併用でも secret 必須。BYO credentials |
 > | Box | **なし** | **必須** | `127.0.0.1:48485`（固定） | confidential client。PKCE 非対応で信頼を secret で担保。BYO credentials |
+> | pCloud | **なし**（トークンフロー） | **不要** | `127.0.0.1:48486`（固定） | 埋め込みの公開 `client_id` だけで動く。リフレッシュトークン無し |
 >
 > `is_ready()` は Google Drive / Box のみ `client_id` ＋ `client_secret` の両方を要求する。
 > BYO credentials 方式では公式 `client_secret` を同梱せず、各ユーザーが設定ダイアログから登録し
 > DPAPI で保護する。詳細は [`docs/dev/specs/filesystem/box.md`](../specs/filesystem/box.md) を参照。
+>
+> **pCloud はトークン（implicit）フロー**という第 3 の形を取る。認可コードの交換（`oauth2_token`）が
+> `client_secret` 必須で PKCE も無いため、`response_type=token` で `client_id` だけで完結させる。
+> トークンは URL フラグメントで返るので、`127.0.0.1:48486` の受け口が中継ページでフラグメントを
+> `/cb` のクエリへ移して受け取り、`state` が一致しないトークンは受け取らない。リフレッシュトークンは無く、
+> 保存時の有効期限は 1 年の仮置き（失効は 2094 → `Unauthorized` → 再ログイン）。
+> 詳細は [`docs/dev/specs/filesystem/pcloud.md`](../specs/filesystem/pcloud.md) と
+> [`docs/dev/specs/auth/oauth.md`](../specs/auth/oauth.md)。
 
 ### `AuthServices` レジストリ（#688）— `src/application/auth_services.rs`
 
@@ -551,6 +563,7 @@ auth_services.insert(ServiceType::OneDrivePersonal, odp_auth_service);
 auth_services.insert(ServiceType::GoogleDrive, gd_auth_service);
 auth_services.insert(ServiceType::Dropbox, db_auth_service);
 auth_services.insert(ServiceType::Box, box_auth_service);
+auth_services.insert(ServiceType::PCloud, pcloud_auth_service);
 // 以降 auth_services.get(ServiceType::X).try_restore_session() でセッション復元
 ```
 
@@ -809,11 +822,11 @@ SchemeDescriptor {
    `menu-my-service-logout` / `error-my-service` / `status-my-service-*` を追加する。
 2. **`assets/icons/my_service.svg`** を配置し、**`resources.rc`** に登録する（クラウドロゴは 107〜 の
    連番。現在 107=SharePoint / 108=OneDrive / 109=Google Drive / 110=Microsoft 365 / 111=Dropbox /
-   112=Box / 113=cloud / 114=pin / 115=linux / 116=tag / 117=cloud_sync を使用済み。空き番号は
+   112=Box / 113=cloud / 114=pin / 115=linux / 116=tag / 117=cloud_sync / 118=pCloud を使用済み。空き番号は
    `resources.rc` を読んで確かめること）:
 
 ```rc
-118 RCDATA "assets/icons/my_service.svg"
+119 RCDATA "assets/icons/my_service.svg"
 ```
 
 ---
@@ -865,7 +878,7 @@ SchemeDescriptor {
 | 方式 | 採用サービス | 特徴 |
 |------|------------|------|
 | URL ベース | SharePoint, OneDrive, Dropbox | API の URL がそのままパスになるため直感的。パーセントエンコードの扱いに注意。 |
-| ID チェーン | Google Drive, Box | `(item_id, display_name)` のペアをルートから順に保持。ID ベースなのでリネームに強く、表示名を別途保持できる。 |
+| ID チェーン | Google Drive, Box, pCloud | `(item_id, display_name)` のペアをルートから順に保持。ID ベースなのでリネームに強く、表示名を別途保持できる。pCloud は **id が種別の接頭辞込み**（フォルダー `d<folderid>`・ファイル `f<fileid>`、ルート `d0`）で、id だけで file/folder が判る（[pCloud 仕様](../specs/filesystem/pcloud.md#2-virtualpathpcloud)）。 |
 
 Google Drive は `id:encodedName` の形式でルートからのチェーンを `gdrive://` スキームで表現する:
 
@@ -901,7 +914,7 @@ case を追加すること。
 |------|------|-----------|
 | `RestCloudFileSystem<P>` / `CloudProvider` | `infrastructure/rest_cloud_filesystem.rs` | 簡易REST クラスタの汎用本体と trait |
 | `GraphFileSystem<P>` / `GraphProvider` | `infrastructure/graph_filesystem.rs` | Graph 双子クラスタの汎用本体と trait |
-| `DropboxProvider` / `BoxProvider` / `GoogleDriveProvider` | 各 `*_filesystem/provider.rs` | 階層パス系 / フラット id 系の provider 実装 |
+| `DropboxProvider` / `BoxProvider` / `GoogleDriveProvider` / `PCloudProvider` | 各 `*_filesystem/provider.rs` | 階層パス系 / フラット id 系の provider 実装 |
 | `oauth_token_provider.rs` | `infrastructure/auth/` | PKCE・client_secret・リダイレクトのサービス別分岐 |
 | `chunk_uploader.rs` | `infrastructure/` | 大容量アップロードの `ChunkUploadStrategy` 実装（Graph/GDrive/Box） |
 | `SchemeDescriptor` / `scheme_descriptors()` | `application/navigator/scheme_registry.rs` | セクション見出し＋クラウドの統合単一ソース定義（ツリー/一覧/有効判定/アイコン/ケイパビリティ） |

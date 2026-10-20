@@ -383,7 +383,9 @@ fn folder_name_for_default(current: &VirtualPath) -> Option<String> {
             p.file_name().map(|n| n.to_string_lossy().into_owned())
         }
         // id 区間は名前を伴うときだけ（伴わなければ `file_name` が id か固定のサービス名を返す）。
-        VirtualPath::GoogleDrive { segments } | VirtualPath::Box { segments } => {
+        VirtualPath::GoogleDrive { segments }
+        | VirtualPath::Box { segments }
+        | VirtualPath::PCloud { segments } => {
             if current.is_root_location() {
                 return None;
             }

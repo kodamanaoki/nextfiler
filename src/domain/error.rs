@@ -594,6 +594,11 @@ pub enum AppError {
     DropboxError(String),
     #[error("Box error: {0}")]
     BoxError(String),
+    /// pCloud API のエラー（#2534）。pCloud は失敗でも HTTP 200 を返し、本文の `result` で
+    /// 成否を伝える。ここに載せるのは認証切れ（→ `Unauthorized`）・不在（→ `PathNotFound`）に
+    /// 写像できなかった残りの失敗。
+    #[error("pCloud error: {0}")]
+    PCloudError(String),
     #[error("Unsupported operation")]
     Unsupported,
 
@@ -1053,6 +1058,7 @@ impl AppError {
             },
             AppError::DropboxError(_) => "error-dropbox",
             AppError::BoxError(_) => "error-box",
+            AppError::PCloudError(_) => "error-pcloud",
             AppError::Unsupported => "error-unsupported",
             AppError::SearchUnsupported(_) => "error-search-unsupported",
             AppError::OverwriteUnsupported(_) => "error-overwrite-unsupported",
@@ -1264,6 +1270,7 @@ impl AppError {
             },
             AppError::DropboxError(m) => vec![("message", m.clone().into())],
             AppError::BoxError(m) => vec![("message", m.clone().into())],
+            AppError::PCloudError(m) => vec![("message", m.clone().into())],
             AppError::Unsupported => vec![],
             AppError::SearchUnsupported(reason) => vec![("message", reason.clone())],
             AppError::OverwriteUnsupported(name) => vec![("name", name.clone().into())],

@@ -11,6 +11,7 @@ pub const STORAGE_KEY_MICROSOFT_BUSINESS: &str = "microsoft_business_token";
 pub const STORAGE_KEY_GOOGLE_DRIVE: &str = "google_drive_token";
 pub const STORAGE_KEY_DROPBOX: &str = "dropbox_token";
 pub const STORAGE_KEY_BOX: &str = "box_token";
+pub const STORAGE_KEY_PCLOUD: &str = "pcloud_token";
 
 /// OAuth トークンを [`Credential::Oauth`] として汎用 [`DpapiCredentialStore`] へ保存する
 /// 型付きファサード。

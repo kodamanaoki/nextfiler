@@ -131,6 +131,19 @@ impl VirtualPathDisplay for VirtualPath {
                     .collect();
                 format!("box://{}", parts.join("/"))
             }
+            Self::PCloud { segments } => {
+                let parts: Vec<String> = segments
+                    .iter()
+                    .map(|(id, name)| {
+                        if name.is_empty() {
+                            id.clone()
+                        } else {
+                            format!("{}:{}", id, urlencoding::encode(name))
+                        }
+                    })
+                    .collect();
+                format!("pcloud://{}", parts.join("/"))
+            }
             Self::Sftp {
                 host,
                 port,
@@ -415,6 +428,15 @@ impl VirtualPathDisplay for VirtualPath {
                 let joined = names.join("/");
                 if joined.is_empty() {
                     "Box".to_string()
+                } else {
+                    joined
+                }
+            }
+            Self::PCloud { segments } => {
+                let names: Vec<&str> = segments.iter().map(|(_, name)| name.as_str()).collect();
+                let joined = names.join("/");
+                if joined.is_empty() {
+                    "pCloud".to_string()
                 } else {
                     joined
                 }

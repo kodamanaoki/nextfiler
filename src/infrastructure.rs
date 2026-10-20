@@ -65,6 +65,7 @@ pub mod onedrive_root_filesystem;
 pub mod operation_log_repository;
 pub mod overlay;
 pub mod path_identity;
+pub mod pcloud_filesystem;
 pub mod pinned_root_filesystem;
 pub mod power;
 pub mod preview_resolver;

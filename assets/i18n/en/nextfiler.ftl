@@ -829,6 +829,8 @@ cmd-dropbox-login = Sign in to Dropbox
 cmd-dropbox-logout = Sign out of Dropbox
 cmd-box-login = Sign in to Box
 cmd-box-logout = Sign out of Box
+cmd-pcloud-login = Sign in to pCloud
+cmd-pcloud-logout = Sign out of pCloud
 cmd-cloud-manage = Manage Cloud Connections
 cmd-connection-manage = Manage Connections
 cmd-nav-up = Up
@@ -1290,6 +1292,8 @@ menu-dropbox-login = Dropbox Login(&D)
 menu-dropbox-logout = Dropbox Logout(&D)
 menu-box-login = Box Login(&B)
 menu-box-logout = Box Logout(&B)
+menu-pcloud-login = pCloud Login(&L)
+menu-pcloud-logout = pCloud Logout(&L)
 error-archive = Archive error: {$message}
 archive-nested-too-large = The nested archive is too large to open (limit {$limit} MB): {$name}
 error-archive-entry-too-large = The archive entry exceeds the read limit: {$name}
@@ -1311,6 +1315,7 @@ error-google-drive-export-too-large = This item is too large to export. Drive li
 error-google-drive-export-too-large-named = "{$name}" is too large to export. Drive limits exports of Google Docs editor files to 10 MB. Open the item in your browser and download it instead.
 error-dropbox = Dropbox error occurred: {$message}
 error-box = Box error occurred: {$message}
+error-pcloud = pCloud error occurred: {$message}
 error-unknown = Unknown error: {$message}
 error-internal = Internal error: {$message}
 error-invalid-file-name = Invalid file name: {$name}
@@ -1780,10 +1785,15 @@ status-dropbox-connected-anonymous = Dropbox: Connected
 
 # Box login error dialogs
 error-box-login-title = Box Login Error
+error-pcloud-login-title = pCloud Login Error
 
 # Box status bar
 status-box-connected = Box: {$user}
 status-box-connected-anonymous = Box: Connected
+
+# pCloud status bar
+status-pcloud-connected = pCloud: {$user}
+status-pcloud-connected-anonymous = pCloud: Connected
 
 # SMB Connect Dialog
 menu-smb-connect = Connect to SMB Share(&S)...
@@ -2283,6 +2293,7 @@ tree-onedrive = OneDrive
 tree-google-drive = Google Drive
 tree-dropbox = Dropbox
 tree-box = Box
+tree-pcloud = pCloud
 tree-onedrive-personal = OneDrive Personal
 tree-onedrive-business = OneDrive Business
 

@@ -32,6 +32,7 @@ TOML へ直接シリアライズ／デシリアライズされる。
 | `google_drive` | `Option<GoogleDriveConfig>` | Google Drive の OAuth クライアント情報と、ネイティブ形式の書き出し形式（#1885） |
 | `dropbox` | `Option<DropboxConfig>` | Dropbox の OAuth クライアント情報 |
 | `box` | `Option<BoxConfig>` | Box の OAuth クライアント情報。`box` は Rust の予約語のためフィールド名は `box_storage` とし、`#[serde(rename = "box")]` で TOML セクション名を `[box]` にしている |
+| `pcloud` | `Option<PCloudConfig>` | pCloud の設定（#2534）。`enabled` だけ（資格情報は埋め込みの公開 `client_id` なので持たない） |
 | `registered_folders` | `Option<Vec<RegisteredFolder>>` | 登録フォルダー（ブックマーク）。詳細は [登録フォルダー仕様](registered_folders.md) |
 | `tab_decorations` | `Option<Vec<TabDecorationEntry>>` | タブの色分け・カスタム名（#1437）。`{path, color, label}` の配列で、`path` は `VirtualPath::to_canonical_url()`。詳細は [1.2](#12-サブ構造体) |
 | `pinned_folders` | `Option<Vec<String>>` | 左ペイン「ピン留め」セクションのピン一覧（`VirtualPath` の正規 URL 文字列）。登録フォルダーとは独立した別管理。詳細は [1.2](#12-サブ構造体) |
@@ -147,8 +148,8 @@ TOML へ直接シリアライズ／デシリアライズされる。
 
 #### クラウドストレージ設定
 
-`SharePointConfig` / `OneDriveConfig` / `GoogleDriveConfig` / `DropboxConfig` / `BoxConfig` は、
-各サービスの OAuth クライアント情報を保持する。
+`SharePointConfig` / `OneDriveConfig` / `GoogleDriveConfig` / `DropboxConfig` / `BoxConfig` / `PCloudConfig` は、
+各サービスの OAuth クライアント情報（pCloud は表示の有効/無効のみ）を保持する。
 
 | 構造体 | フィールド | 備考 |
 | --- | --- | --- |
@@ -157,6 +158,7 @@ TOML へ直接シリアライズ／デシリアライズされる。
 | `GoogleDriveConfig` | `client_id` / `client_secret` / `enabled` / `export_document` / `export_spreadsheet` / `export_presentation` / `export_drawing` | Bring-your-own credentials。`client_secret` は移行用の読み取り専用。`export_*` は認証と無関係な書き出し形式（#1885, 下記） |
 | `DropboxConfig` | `client_id` / `enabled` | パブリッククライアント＋PKCE のため secret を持たない |
 | `BoxConfig` | `client_id` / `client_secret` / `enabled` | confidential client（PKCE 非対応）のため Bring-your-own credentials |
+| `PCloudConfig` | `enabled` | 埋め込みの公開 `client_id` とトークンフローで動くため、資格情報を持たない。ログインは［ネットワーク］メニューの「pCloud ログイン」。[pCloud 仕様](../filesystem/pcloud.md) |
 
 Dropbox はパブリッククライアント＋PKCE フローのため `client_id`（app key）のみを持ち、
 `client_secret` は使用しない（過去に書かれた値は読み込み時に無視される）。
@@ -3365,7 +3367,7 @@ OK 押下・DPI 変更・コマンドをすべてこのトレイト越しにイ�
 | フォント (32) | `panel_font.rs` | フォント名エディット + サイズスピン | `theme.font_family` / `theme.font_size` |
 | 登録フォルダー (33) | `panel_bookmark.rs` | リストボックス + 追加 / 削除 / 上 / 下ボタン | `registered_folders` |
 | クラウド (34) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
-| 全般 (35) | `panel_cloud.rs` | チェックボックス 5 種（SharePoint / OneDrive / Google Drive / Dropbox / Box） | 各サービスの `enabled` |
+| 全般 (35) | `panel_cloud.rs` | チェックボックス 6 種（SharePoint / OneDrive / Google Drive / Dropbox / Box / pCloud） | 各サービスの `enabled` |
 | Google Drive (36) | `panel_google_drive.rs` | client_id エディット + client_secret エディット（`ES_PASSWORD`）+ 書き出し形式コンボ 4 種（ドキュメント / スプレッドシート / スライド / 図形描画） | `google_drive.client_id` / DPAPI の client_secret / `google_drive.export_*` |
 | Box (37) | `panel_box.rs` | client_id エディット + client_secret エディット（`ES_PASSWORD`） | `box.client_id` / DPAPI の client_secret |
 | 書き出しと読み込み (38) | `panel_settings_transfer.rs` | 説明ラベル + 「書き出し...」「読み込み...」ボタン + 設定ファイルの場所（読み取り専用エディット） | 設定値ではなく操作（[3.4](#34-設定の書き出しと読み込み)） |
@@ -3577,7 +3579,7 @@ CI は `windows-latest` で動作するが、これらのテストは Win32 API 
 
 ## 6. 認証情報の登録（初期セットアップ）
 
-クラウドストレージ（SharePoint / OneDrive / Google Drive / Dropbox / Box）を使うには、各サービスの
+クラウドストレージ（SharePoint / OneDrive / Google Drive / Dropbox / Box / pCloud）を使うには、各サービスの
 OAuth クライアント情報（`client_id` など）を `config.toml` に設定する。リポジトリには
 プレースホルダのみの **`config.toml.example`** を同梱しており、これをコピーして使う。
 

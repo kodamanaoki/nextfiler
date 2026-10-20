@@ -74,6 +74,36 @@ impl VirtualPath {
                 .collect();
             return Self::Box { segments };
         }
+        if let Some(path_part) = path_str.strip_prefix("pcloud://") {
+            debug!("[VirtualPath::from_string] → PCloud branch");
+            let ids: Vec<&str> = path_part.split('/').filter(|s| !s.is_empty()).collect();
+            if ids.is_empty() {
+                return Self::PCloud {
+                    segments: vec![("d0".into(), "pCloud".into())],
+                };
+            }
+            let segments = ids
+                .iter()
+                .map(|seg| {
+                    if let Some(colon_pos) = seg.find(':') {
+                        let id = seg[..colon_pos].to_string();
+                        let name = urlencoding::decode(&seg[colon_pos + 1..])
+                            .map(|s| s.into_owned())
+                            .unwrap_or_default();
+                        (id, name)
+                    } else {
+                        // 後方互換: id のみ（display_name なし）
+                        let name = if *seg == "d0" {
+                            "pCloud".to_string()
+                        } else {
+                            String::new()
+                        };
+                        (seg.to_string(), name)
+                    }
+                })
+                .collect();
+            return Self::PCloud { segments };
+        }
         // 接続型スキーム（SFTP / FTP / WebDAV / S3 / Seafile）。綴りと系統の対応は
         // `REMOTE_SCHEMES` が単一ソース。`://` まで含めて比較するため、`ftp` と `ftps` のように
         // 一方が他方の接頭になる綴りでも互いに一致せず、表の順序に依存しない。

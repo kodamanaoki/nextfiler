@@ -114,6 +114,8 @@ impl WindowState {
                 google_drive: google_drive_fs,
                 dropbox: dropbox_fs,
                 box_storage: box_fs,
+                // 互換コンストラクタ（テスト専用）は pCloud の復元済み FS を受け取らない。
+                ..CloudSeeds::default()
             },
         ));
         let notifiers = WindowNotifiers {

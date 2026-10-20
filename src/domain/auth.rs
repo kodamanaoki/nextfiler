@@ -70,6 +70,28 @@ pub const DROPBOX_SCOPES: &[&str] = &[
 /// 使われるが、明示的に指定する。
 pub const BOX_SCOPES: &[&str] = &["root_readwrite"];
 
+/// pCloud の Client ID（NextFiler 公式アプリ、#2534）。
+///
+/// pCloud の OAuth は認可コードの交換（`oauth2_token`）に `client_secret` を要求し、PKCE も
+/// 無い。secret は埋め込めないので、**トークン（implicit）フロー**を使う——こちらは
+/// `client_id` だけで完結する（2026-10-20 実測）。`client_id` は公開識別子なので埋め込んでよい。
+/// pCloud の My Apps で「Allow implicit grant」と Redirect URI `http://localhost:48486` を
+/// 有効にしてある前提。
+pub const PCLOUD_CLIENT_ID: &str = "YsSiHAq9JM4";
+
+/// pCloud の API ホスト（米国・EU）。アカウントのデータ所在地ごとに固定で、**他方のホストへ
+/// 投げたトークンは不正なトークンと同じ `result: 2094` で拒まれる**（2026-10-20 実測）。
+/// 呼び出し側はこの順に試し、`2094` 以外が返ったほうを使う。
+pub const PCLOUD_API_HOSTS: [&str; 2] = ["api.pcloud.com", "eapi.pcloud.com"];
+
+/// pCloud のトークンを保存するときの有効期限。
+///
+/// トークンフローの応答には `expires_in` もリフレッシュトークンも無く、OAuth トークンでは
+/// 期限を問い合わせる `listtokens` も `1000 Log in required` で拒まれる（実測）。文書にある
+/// ログイントークンの既定（`authexpire` = 1 年）を仮置きする。これより前にサーバー側で
+/// 失効した場合は API が `2094` を返し、FS は `Unauthorized` として再ログインを促す。
+pub const PCLOUD_TOKEN_LIFETIME: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+
 /// 後方互換エイリアス
 pub const DEFAULT_SCOPES: &[&str] = MICROSOFT_BUSINESS_SCOPES;
 
@@ -83,6 +105,7 @@ pub enum ServiceType {
     GoogleDrive,
     Dropbox,
     Box,
+    PCloud,
 }
 
 impl ServiceType {
@@ -100,6 +123,7 @@ impl ServiceType {
             ServiceType::GoogleDrive => "Google Drive",
             ServiceType::Dropbox => "Dropbox",
             ServiceType::Box => "Box",
+            ServiceType::PCloud => "pCloud",
         }
     }
 }
@@ -145,7 +169,10 @@ impl AuthConfig {
     pub fn tenant_segment(&self) -> &str {
         match self.service_type {
             ServiceType::OneDrivePersonal => "consumers",
-            ServiceType::GoogleDrive | ServiceType::Dropbox | ServiceType::Box => "",
+            ServiceType::GoogleDrive
+            | ServiceType::Dropbox
+            | ServiceType::Box
+            | ServiceType::PCloud => "",
             _ => &self.tenant_id,
         }
     }
@@ -272,6 +299,20 @@ impl AuthConfig {
             tenant_id: String::new(),
             scopes: BOX_SCOPES.iter().map(|s| s.to_string()).collect(),
             service_type: ServiceType::Box,
+        }
+    }
+
+    /// pCloud 用 AuthConfig を生成する（#2534）。
+    ///
+    /// 埋め込みの [`PCLOUD_CLIENT_ID`] だけで動く（secret 無しのトークンフロー）。pCloud の
+    /// 権限はアプリ登録で決まり、authorize にスコープの引数は無いので `scopes` は空。
+    pub fn for_pcloud() -> Self {
+        Self {
+            client_id: PCLOUD_CLIENT_ID.to_string(),
+            client_secret: None,
+            tenant_id: String::new(),
+            scopes: Vec::new(),
+            service_type: ServiceType::PCloud,
         }
     }
 
