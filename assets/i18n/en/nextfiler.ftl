@@ -349,6 +349,8 @@ menu-tree-lock = Lock Tree(&5)
 # 「toolbar」「status Bar」から残っている文字を採る（#1505）。
 menu-view-toolbar = Toolbar(&O)
 menu-view-status-bar = Status Bar(&B)
+# Every letter in the View menu is taken, so this uses the free digit 6 (#1431).
+menu-view-folder-bar = Folder Bar(&6)
 menu-view-grid = Grid View(&G)
 menu-view-icon-size-medium = Medium Icons(&M)
 menu-view-icon-size-large = Large Icons(&L)
@@ -678,6 +680,7 @@ cmd-tree-filter = Filter Tree
 cmd-tree-lock = Lock tree (selecting does not open the folder)
 cmd-view-toolbar = Toggle Toolbar
 cmd-view-status-bar = Toggle Status Bar
+cmd-view-folder-bar = Toggle Folder Bar
 cmd-view-grid = Toggle Grid/Details View
 cmd-view-icon-size-medium = Medium Icons (96px)
 cmd-view-icon-size-large = Large Icons (144px)
@@ -942,6 +945,16 @@ cmd-tree-timestamp = Change folder timestamps
 
 # Command bar (#677)
 cmd-overflow = More commands
+
+# Folder bar (registered folders, #1431)
+folder-bar-overflow = More registered folders
+# Text beside the cursor while dragging files over a folder bar button (#1431).
+# %1 is replaced by the folder name by the shell (not a Fluent variable).
+drop-desc-move = Move to %1
+drop-desc-copy = Copy to %1
+drop-desc-link = Create shortcut in %1
+# Do not name a key here: register-folder can be rebound in [keybindings].
+folder-bar-empty-hint = No registered folders. Registered folders appear here.
 
 # Shortcut cheat sheet dialog (#906).
 # The rows themselves are generated from the binding table and the command registry, so what
@@ -2222,6 +2235,7 @@ settings-bookmarks-alias = Alias:
 settings-bookmarks-alias-title = Alias
 settings-bookmarks-alias-invalid = Spaces and \ / : are not allowed, and an alias cannot start with $ or ~ (up to 64 characters). Type /name in the address bar to open it.
 settings-bookmarks-alias-duplicate = Another registered folder already uses this alias (case is ignored).
+settings-bookmark-show-folder-bar = Show folder bar
 
 # Pattern mark presets (#1487)
 dialog-settings-category-mark-presets = Pattern Marks
@@ -2658,6 +2672,7 @@ acc-name-file-list = File list
 acc-name-folder-tree = Folder tree
 acc-name-command-bar = Command bar
 acc-name-drive-bar = Drives
+acc-name-folder-bar = Registered folders
 acc-name-tab-bar = Tabs
 # Names of the tab bar's horizontal scroll chevrons (#1257). They only exist while the tabs do
 # not fit the bar even at their minimum width.

@@ -27,6 +27,7 @@ NextFiler の主要なコントロールは Win32 の標準コントロールで
 | タブバー | 同上 | `NextFilerTabBar` |
 | パンくず | 同上 | `NextFilerBreadcrumbBar` |
 | ドライブバー | 同上（ドロップダウンは自前ポップアップ） | `NextFilerDriveBar` |
+| フォルダーバー（#1431） | 同上 | `NextFilerFolderBar` |
 | 詳細ペイン（プレビューホストの［詳細］タブ） | 同上（タブ帯・タグのチップを自前描画） | `NextFilerPreviewHost` |
 | ポップアップメニュー（#853） | 自前描画・項目は子ウィンドウを持たない。`WS_EX_NOACTIVATE` | `NextFilerPopupMenu` |
 | ホームビュー（#681） | 自前描画のカード。`WM_GETOBJECT` を持たず、カードは公開していない（ウィンドウ名だけ `set_accessible_name`） | `NextFilerHomeView` |
@@ -43,7 +44,7 @@ NextFiler の主要なコントロールは Win32 の標準コントロールで
 
 MSAA の `IAccessible` は、子を **整数 ID（child id）** だけで表せる。オブジェクトを 1 つも増やさずに
 行を公開できるので、数万件を全件 materialize せずに描く仮想ビューと噛み合う。#802 で先にこちらを
-実装したのはそのためで、バー 4 本（#1222）と詳細ペイン（#2612）は今もこれだけを持つ。
+実装したのはそのためで、バー 5 本（#1222 の 4 本と、フォルダーバー #1431）と詳細ペイン（#2612）は今もこれだけを持つ。
 
 ただし MSAA-UIA ブリッジが運べるのは名前・ロール・状態までで、**選択集合・展開折りたたみ・列と
 いった「パターン」で表される情報は落ちる**。ナレーター / NVDA は UIA クライアントなので、一覧・
@@ -166,7 +167,7 @@ Root (List / Tree)
 
 ### バーの項目の公開（`accessibility/bar.rs` ＋ 各バーの `accessible.rs`）
 
-コマンドバー・タブバー・パンくず・ドライブバー、詳細ペイン、自前ポップアップメニューも、行と同じく
+コマンドバー・タブバー・パンくず・ドライブバー・フォルダーバー、詳細ペイン、自前ポップアップメニューも、行と同じく
 `WM_GETOBJECT` に応答して項目を child id で公開する。技術はどれも同じなので、COM の作法・child id の規約・WinEvent の送出は
 `accessibility/bar.rs` が持ち、各バーの `accessible.rs` は「今どんな項目が、どんな状態で
 並んでいるか」を `BarSnapshot` として数え上げるだけにしてある。
@@ -177,11 +178,13 @@ Root (List / Tree)
 | タブバー | `PAGETABLIST` | `PAGETAB` | 切り替える |
 | パンくず | `TOOLBAR` | セグメントは `PUSHBUTTON`、シェブロンは `BUTTONMENU`（`HASPOPUP`, #825） | 移動する / 展開する |
 | ドライブバー | `COMBOBOX`（`HASPOPUP`） | `LISTITEM` | 移動する |
+| フォルダーバー（#1431） | `TOOLBAR` | 登録フォルダーは `PUSHBUTTON`、末尾の「»」は `BUTTONMENU`（`HASPOPUP`） | 移動する / 展開する |
 | 詳細ペイン（#2612） | `PANE` | タブは `PAGETAB`、タグのチップ・「×」・「＋」は `PUSHBUTTON` | 切り替える / 開く / 押す |
 | ポップアップメニュー（#853） | `MENUPOPUP` | `MENUITEM`（区切りは `SEPARATOR`、サブメニューを持つ項目は `HASPOPUP`、チェック付きは `CHECKED`） | 押す / 展開する（サブメニューを持つ項目） |
 
 実行は既存の経路（`WM_COMMAND(IDM_*)` / `AppMessage::TabSelected` /
 `AppMessage::BreadcrumbSegmentClicked` / `AppMessage::BreadcrumbFlyoutRequested` /
+`AppMessage::FolderBarActivated` /
 `WM_COMMAND(id, CBN_SELCHANGE)`）へ流すだけで、支援技術専用の実行経路は持たない。
 
 行と違ってバーの項目は多くて 20 個程度なので、`ViewState` を直接読む代わりに**呼び出しごとに
@@ -193,6 +196,7 @@ Root (List / Tree)
 - 幅不足で落ちたコマンドバーのボタンは `OFFSCREEN` ＋ `UNAVAILABLE`。「…」のオーバーフロー
   メニューに載るのは `commands::OVERFLOW` の固定リストで、落ちた主ボタンはそこに含まれない
   ＝**どこからも実行できない**ため、アクションも報告しない。
+- 入りきらず「»」へ回ったフォルダーバーの登録フォルダーも `OFFSCREEN`（実行は登録の index で送るので開ける。「»」は溢れがあるときだけ有効）。
 - 溢れて省略されたパンくずの祖先と、閉じたドロップダウンの中のドライブは `OFFSCREEN` のみ。
   移動は絶対インデックスで送るので**画面に出ていなくても実行できる**。ここを落とすと「画面が
   狭いときだけ祖先へ戻れない」という支援技術側の制約になる。
@@ -369,7 +373,7 @@ pwsh -NoProfile -File tools/dump_uia_tree.ps1 -Measure
 
 公開しているのは上表のとおり。
 
-Tab キーによるフォーカス巡回は「アドレスバー → コマンドバー → ツリー → ペイン群 → プレビュー」
+Tab キーによるフォーカス巡回は「アドレスバー → コマンドバー → フォルダーバー（表示中だけ。#1431） → ツリー → ペイン群 → プレビュー」
 （#827 / #1532 / #1362）で、`Shift+Tab` は逆回り。表示されていない要素は並びから抜けるだけで、
 末尾から先頭へ折り返す。メインループに `IsDialogMessageW` が無いため `WS_TABSTOP` は効かず、
 `keyboard/navigation.rs` の `TabCycle` が独自に巡る。**`FOCUSABLE` を立ててよいのはここに載っている要素だけ**で、立てると支援技術は

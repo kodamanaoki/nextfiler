@@ -338,6 +338,11 @@ impl LayoutController {
             tb.apply_theme(bar_colors, drive_colors, menu_style, dpi, ui_font);
             tb.set_mica_active(mica_active);
         }
+        // フォルダーバー（#1431）。コマンドバーと同じ帯に載るので同じ 1 点で追従する。
+        if let Some(fb) = &mut state.ui.ui_components.folder_bar {
+            fb.apply_theme(&state.ui.theme_state.theme, ui_font, dpi);
+            fb.set_mica_active(mica_active);
+        }
 
         // トースト通知（#1108）。自前描画のポップアップなのでここで配色を渡す。表示中の
         // トーストは作成時の色のまま寿命を終え、次に出るものから新しい配色になる。
@@ -402,6 +407,9 @@ impl LayoutController {
         }
         if let Some(tb) = state.ui.ui_components.toolbar.as_mut() {
             tb.set_mica_active(effective);
+        }
+        if let Some(fb) = state.ui.ui_components.folder_bar.as_mut() {
+            fb.set_mica_active(effective);
         }
 
         // 親クライアント領域（子に覆われない帯の隙間・下地）を塗り直す。子は上で個別に無効化済み。
@@ -632,6 +640,7 @@ impl LayoutController {
             config.window.show_tree_view = state.ui.layout_state.show_tree_view;
             // ツールバー / ステータスバーの表示状態（#1505）。
             config.window.show_toolbar = state.ui.layout_state.show_toolbar;
+            config.window.show_folder_bar = state.ui.layout_state.show_folder_bar;
             config.window.show_status_bar = state.ui.layout_state.show_status_bar;
             config.window.splitter_pos = Some(state.ui.layout_state.pane_splitter_pos);
             // ツリー幅（#1420）。ペイン分割比・プレビュー幅と同じ経路で永続化する。
@@ -843,6 +852,7 @@ impl LayoutController {
             .services
             .registered_folder_manager
             .load_state(config.registered_folders.as_deref().unwrap_or(&[]));
+        crate::presentation::windows::window_state::FolderBarController::notify_changed();
 
         // ピン留め。既定セットの seed 条件まで含めて起動時と同じ判断にする（`None` は
         // 「まだ一度も触っていない」で、空配列＝「全部外した」とは違う）。

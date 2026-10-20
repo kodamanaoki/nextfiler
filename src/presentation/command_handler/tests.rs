@@ -353,18 +353,18 @@ fn the_header_band_shrinks_when_the_toolbar_is_hidden() {
 
     assert_eq!(
         setup.state.header_band_height(),
-        layout::header_band_height(dpi, true),
+        layout::header_band_height(dpi, true, false),
         "既定（表示）はコマンドバー行を含む高さ"
     );
 
     setup.state.ui.layout_state.show_toolbar = false;
     assert_eq!(
         setup.state.header_band_height(),
-        layout::header_band_height(dpi, false),
+        layout::header_band_height(dpi, false, false),
         "非表示にしたらコマンドバー行のぶん縮む"
     );
     assert!(
-        setup.state.header_band_height() < layout::header_band_height(dpi, true),
+        setup.state.header_band_height() < layout::header_band_height(dpi, true, false),
         "実際に小さくなっていること（両者が同値だと上の 2 つは無意味に緑になる）"
     );
 }
@@ -8996,4 +8996,59 @@ fn tree_visible_gate_matches_the_registry() {
         .collect();
     let gated: BTreeSet<usize> = super::TREE_VISIBLE_COMMANDS.iter().copied().collect();
     assert_eq!(from_registry, gated);
+}
+
+/// フォルダーバー（#1431）のトグルは `show_folder_bar` を反転し、帯の高さへ追随する。
+/// 既定は OFF。ツールバー・ステータスバーは動かさない。
+#[test]
+fn toggle_folder_bar_flips_and_relayouts() {
+    use crate::presentation::constants::layout;
+
+    let mut setup = TestSetup::new();
+    let window = HWND(std::ptr::null_mut());
+    let dpi = setup.state.ui.theme_state.theme.dpi;
+    let id = menu::IDM_VIEW_FOLDER_BAR as u32;
+
+    assert!(!setup.state.ui.layout_state.show_folder_bar, "既定は非表示");
+    let hidden = setup.state.header_band_height();
+    assert_eq!(hidden, layout::header_band_height(dpi, true, false));
+
+    assert!(ViewHandler::handle(window, &mut setup.state, id).is_some());
+    assert!(setup.state.ui.layout_state.show_folder_bar, "1 回で表示");
+    assert_eq!(
+        setup.state.header_band_height(),
+        layout::header_band_height(dpi, true, true),
+        "表示したらフォルダーバー行のぶん帯が伸びる"
+    );
+    assert!(setup.state.header_band_height() > hidden);
+    assert!(
+        setup.state.ui.layout_state.show_toolbar,
+        "ツールバーは動かない"
+    );
+    assert!(
+        setup.state.ui.layout_state.show_status_bar,
+        "ステータスバーは動かない"
+    );
+
+    // その場で config へ保存する。保存しないと、設定ダイアログ（ディスク上の値でチェックを起こし
+    // OK で書き戻す）を別の用件で OK しただけでバーが消える（#1431 のセルフレビュー）。
+    let saved = |s: &TestSetup| {
+        s.state
+            .services
+            .config_repository
+            .as_ref()
+            .unwrap()
+            .load()
+            .window
+            .show_folder_bar
+    };
+    assert!(saved(&setup), "表示にした状態が保存されている");
+
+    assert!(ViewHandler::handle(window, &mut setup.state, id).is_some());
+    assert!(
+        !setup.state.ui.layout_state.show_folder_bar,
+        "もう 1 回で戻る"
+    );
+    assert_eq!(setup.state.header_band_height(), hidden);
+    assert!(!saved(&setup), "隠した状態も保存されている");
 }

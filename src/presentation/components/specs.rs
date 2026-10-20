@@ -103,6 +103,9 @@ pub enum DropDestination {
     /// ペイン `pane_index` のタブ `tab_index`（#1730）。**そのタブが開いている場所**が
     /// 宛先で、アクティブタブとは限らない（背面タブは別 FS を開いていることがある）。
     Tab { pane_index: usize, tab_index: usize },
+    /// フォルダーバー（#1431）のボタン＝登録フォルダー `index`。`generation` は index を数えた
+    /// ときの登録フォルダーの世代で、ドラッグ中に一覧が変わっていれば宛先にしない。
+    RegisteredFolder { index: usize, generation: u64 },
 }
 
 /// 内部 D&D（#587）のドロップ確定情報。ソースビューが `WM_LBUTTONUP` で確定して保持し、
@@ -935,6 +938,37 @@ pub trait TreeViewOperation {
     /// ため `extend` は無視する。既定 no-op。詳細は
     /// [`ListViewOperation::navigate_to_edge`]。
     fn navigate_to_edge(&self, _to_end: bool, _extend: bool) {}
+}
+
+/// 登録フォルダー常設バー（#1431）に並べる 1 件。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FolderBarItem {
+    /// ボタンのラベル（`RegisteredFolder::display_label()`）。
+    pub label: String,
+    /// 登録パス（ツールチップに出す）。
+    pub path: String,
+}
+
+/// 登録フォルダー常設バー操作の抽象インターフェース（#1431）。
+///
+/// 本番実装は [`FolderBar`](crate::presentation::components::folder_bar::FolderBar)。
+/// 中身は `FolderBarController::sync` が登録フォルダーの世代と照合して張り替える。
+pub trait FolderBarOperation {
+    fn get_handle(&self) -> HWND;
+    /// 並べる登録フォルダーと、その一覧の世代を渡す。世代も中身も同じなら何もしない。
+    fn set_folders(&mut self, generation: u64, folders: Vec<FolderBarItem>);
+    /// いま並べている一覧の世代。まだ受け取っていなければ `None`。
+    fn generation(&self) -> Option<u64>;
+    /// 入りきらず「»」へ回った登録の index（登録順）。
+    fn hidden_indices(&self) -> Vec<usize>;
+    fn resize(&mut self, x: i32, y: i32, width: i32, height: i32);
+    fn set_visible(&self, visible: bool);
+    fn apply_theme(&mut self, theme: &Theme, font: HFONT, dpi: u32);
+    /// ヘッダー帯の Mica 延長可否（#822）。
+    fn set_mica_active(&mut self, active: bool);
+    /// 支援技術向けの名前を現在のロケールで載せ直す（#1667）。既定 no-op。
+    fn apply_accessible_name(&self) {}
+    fn invalidate(&self);
 }
 
 /// パンくずバー操作の抽象インターフェース（#676）。

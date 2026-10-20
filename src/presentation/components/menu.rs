@@ -165,6 +165,9 @@ define_menu_ids! {
     /// ツールバー（コマンドバー #677）の表示・非表示をトグルする（#1505）。隠すのは
     /// ヘッダー帯の下段だけで、アドレスバー行は残る。`window.show_toolbar` へ永続化する。
     IDM_VIEW_TOOLBAR;
+    /// フォルダーバー（登録フォルダー常設バー #1431）の表示・非表示をトグルする。
+    /// ヘッダー帯のコマンドバー行の下に 1 行足す。`window.show_folder_bar` へ永続化する。
+    IDM_VIEW_FOLDER_BAR;
     /// ステータスバーの表示・非表示をトグルする（#1505）。クラウド接続アイコンは
     /// ステータスバーのパートなので一緒に隠れる。`window.show_status_bar` へ永続化する。
     IDM_VIEW_STATUS_BAR;
@@ -1512,6 +1515,7 @@ const MENUBAR: &[MenuSection] = &[
             // 画面部品の表示（#1505）。ツリーと同じ「窓の部品を出す/しまう」なので隣へ置き、
             // この 3 つで 1 かたまりにする（次の帯からは表示モードの話になる）。
             MenuNode::Item(IDM_VIEW_TOOLBAR),
+            MenuNode::Item(IDM_VIEW_FOLDER_BAR),
             MenuNode::Item(IDM_VIEW_STATUS_BAR),
             MenuNode::Item(IDM_VIEW_GRID),
             // アイコンサイズ段（#883）。`MenuNode` はサブメニューを持たないため、グリッド切替の

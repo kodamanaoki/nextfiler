@@ -157,6 +157,9 @@ impl LocaleController {
         if let Some(bc) = &state.ui.ui_components.breadcrumb_bar {
             bc.apply_accessible_name();
         }
+        if let Some(fb) = &state.ui.ui_components.folder_bar {
+            fb.apply_accessible_name();
+        }
         if let Some(ph) = &state.ui.ui_components.preview_host {
             ph.apply_accessible_name();
         }

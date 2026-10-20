@@ -26,6 +26,8 @@ pub mod layout {
     pub const HEADER_ROW_GAP: i32 = 2;
     /// 帯の下端余白。
     pub const HEADER_BOTTOM_GAP: i32 = 2;
+    /// フォルダーバー行（#1431）の高さ（96 DPI 論理px）。`INNER_TRIM` は引かない＝行高そのもの。
+    pub const FOLDER_BAR_HEIGHT: i32 = 28;
 
     /// ヘッダー帯の総高さ（px, DPI 適用済み）。`show_toolbar` が false のときはコマンドバー行
     /// （#1505）を積まない。
@@ -39,7 +41,7 @@ pub mod layout {
     /// 直にここを呼ばず `WindowState::header_band_height` を通すこと——引数を足したのは、
     /// 追加した当人が全部の呼び出し元を数え直さずに済ませられないようにするため（#1645 の
     /// 「同じ材料から 2 度導くと片方を忘れる」と同型）。
-    pub fn header_band_height(dpi: u32, show_toolbar: bool) -> i32 {
+    pub fn header_band_height(dpi: u32, show_toolbar: bool, show_folder_bar: bool) -> i32 {
         let s = |v: i32| (v * dpi as i32) / 96;
         // ツールバーを隠すときは行の高さだけでなく**行間も**落とす。行間を残すと、
         // アドレスバーの下に用途の無い隙間が 1 行ぶん残る。
@@ -48,9 +50,16 @@ pub mod layout {
         } else {
             0
         };
+        // フォルダーバー行（#1431）もツールバーと同じく、隠すときは行間ごと落とす。
+        let folder_bar_row = if show_folder_bar {
+            s(HEADER_ROW_GAP) + s(FOLDER_BAR_HEIGHT)
+        } else {
+            0
+        };
         s(TOP_MARGIN)
             + s(ADDRESS_BAR_HEIGHT - ADDRESS_BAR_INNER_TRIM)
             + toolbar_row
+            + folder_bar_row
             + s(HEADER_BOTTOM_GAP)
     }
 
@@ -183,15 +192,15 @@ pub mod layout {
         #[test]
         fn header_band_height_at_96dpi_sums_components() {
             // 2 + (32-6) + 2 + (40-4) + 2 = 68
-            assert_eq!(header_band_height(96, true), 68);
+            assert_eq!(header_band_height(96, true, false), 68);
         }
 
         #[test]
         fn header_band_height_scales_with_dpi() {
             // 200% は各項が正確に 2 倍になるため総和も 2 倍。
-            assert_eq!(header_band_height(192, true), 136);
+            assert_eq!(header_band_height(192, true, false), 136);
             // 150% は項別スケールの積み上げ: 3 + 39 + 3 + 54 + 3 = 102。
-            assert_eq!(header_band_height(144, true), 102);
+            assert_eq!(header_band_height(144, true, false), 102);
         }
 
         /// ツールバーを隠すと、帯からコマンドバー行**と行間**の 2 項がまとめて落ちる（#1505）。
@@ -204,13 +213,28 @@ pub mod layout {
                 let d = dpi as i32;
                 let row = s(HEADER_ROW_GAP, d) + s(TOOLBAR_HEIGHT - TOOLBAR_INNER_TRIM, d);
                 assert_eq!(
-                    header_band_height(dpi, false),
-                    header_band_height(dpi, true) - row,
+                    header_band_height(dpi, false, false),
+                    header_band_height(dpi, true, false) - row,
                     "{dpi} DPI: ツールバー行と行間のぶんだけ縮むこと"
                 );
             }
             // 96 DPI の実値: 2 + (32-6) + 2 = 30。アドレスバー行と上下余白だけが残る。
-            assert_eq!(header_band_height(96, false), 30);
+            assert_eq!(header_band_height(96, false, false), 30);
+        }
+
+        /// フォルダーバー行（#1431）は行間と行高の 2 項がまとめて足される。
+        #[test]
+        fn header_band_height_adds_folder_bar_row() {
+            // 96 DPI: 両方 98 / ツールバーだけ 68 / フォルダーバーだけ 60 / 両方なし 30。
+            assert_eq!(header_band_height(96, true, true), 98);
+            assert_eq!(header_band_height(96, true, false), 68);
+            assert_eq!(header_band_height(96, false, true), 60);
+            assert_eq!(header_band_height(96, false, false), 30);
+            // 144 DPI（項別スケール）: 3+39+3+54+3+3+42 = 147 / 102 / 3+39+3+42+3 = 90 / 45。
+            assert_eq!(header_band_height(144, true, true), 147);
+            assert_eq!(header_band_height(144, true, false), 102);
+            assert_eq!(header_band_height(144, false, true), 90);
+            assert_eq!(header_band_height(144, false, false), 45);
         }
 
         /// ステータスバー帯は表示のときだけ場所を取る（#1505）。
@@ -265,6 +289,8 @@ pub mod id {
     /// `home://` を表示している間だけ可視にする。
     pub const HOME_VIEW_1: i32 = 10;
     pub const HOME_VIEW_2: i32 = 11;
+    /// 登録フォルダー常設バー（#1431）。
+    pub const FOLDER_BAR: i32 = 12;
 
     // Dialog Controls (Common)
     pub const ID_OK: i32 = 1;

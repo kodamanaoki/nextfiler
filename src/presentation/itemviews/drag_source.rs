@@ -155,6 +155,40 @@ pub fn file_drag_ok_effects(allow_move: bool) -> DROPEFFECT {
     }
 }
 
+/// ドロップ先が書くドロップ説明（カーソル脇の「dstA へ移動」, #1431）をドラッグ画像に出せるようにする。
+///
+/// 説明文はドラッグ元が `IDragSourceHelper2::SetFlags(DSH_ALLOWDROPDESCRIPTIONTEXT)` を立てて
+/// ドラッグ画像を初期化したときだけ描かれる（エクスプローラーはそうしている）。`SHDoDragDrop` に
+/// 画像の準備を任せるとこのフラグが立たないので、`SHDoDragDrop` が内部でするのと同じ
+/// `InitializeFromWindow`（同じ窓・同じデータ）をフラグ付きで先に済ませる。データに画像が
+/// 載っていれば `SHDoDragDrop` は作り直さない。失敗しても従来どおり `SHDoDragDrop` が画像を作る
+/// （説明文が出ないだけ）ので、結果は捨てる。
+///
+/// **外部へのドラッグの見た目も変わる。** このフラグはどのドロップ先にも効くので、NextFiler から
+/// エクスプローラーやデスクトップへドラッグしたときも、相手が書く説明（「移動先: …」など）が
+/// 画像の下に出る（エクスプローラー同士のドラッグと同じ）。仮想ドラッグ（#597）はここを通らない。
+fn allow_drop_description(hwnd: HWND, data: &IDataObject) {
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+    use windows::Win32::UI::Shell::{
+        CLSID_DragDropHelper, DSH_ALLOWDROPDESCRIPTIONTEXT, IDragSourceHelper2,
+    };
+    unsafe {
+        let Ok(helper) = CoCreateInstance::<_, IDragSourceHelper2>(
+            &CLSID_DragDropHelper,
+            None,
+            CLSCTX_INPROC_SERVER,
+        ) else {
+            return;
+        };
+        if helper
+            .SetFlags(DSH_ALLOWDROPDESCRIPTIONTEXT.0 as u32)
+            .is_ok()
+        {
+            let _ = helper.InitializeFromWindow(Some(hwnd), None, data);
+        }
+    }
+}
+
 /// 選択ローカルパス群で `SHDoDragDrop` を起動する（モーダル）。`ok_effects` はドラッグ元として許す
 /// 効果（[`file_drag_ok_effects`]）。
 ///
@@ -175,6 +209,7 @@ pub fn run_file_drag(
     // 右ボタンドラッグなら右ボタン解放でドロップ確定。ドロップ先がメニュー（コピー/移動/ショートカット）
     // を出す（外部は Explorer、NextFiler は ExternalDropTarget が表示, #590）。
     let source = make_drop_source(right);
+    allow_drop_description(hwnd, &data);
 
     // `SHDoDragDrop` の失敗は、ドラッグループの前か後か（＝利用者がもうドロップを終えたか）を
     // 区別できない。後なら手動の内部 D&D を始めると同じジェスチャーで 2 度ドラッグになるので、

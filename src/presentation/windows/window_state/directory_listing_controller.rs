@@ -2369,6 +2369,7 @@ impl DirectoryListingController {
                     let _ = repo.save(&config);
                 }
                 TreeController::add_sharepoint_site_to_tree(state, &url_str);
+                crate::presentation::windows::window_state::FolderBarController::notify_changed();
             }
         }
     }

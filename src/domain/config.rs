@@ -3628,6 +3628,11 @@ pub struct WindowConfig {
     /// フィールド単位の `#[serde(default)]` だと `bool::default()` ＝ `false` になり、
     /// 更新しただけでツールバーが消える（#1289 と同じ罠）。
     pub show_toolbar: bool,
+    /// 登録フォルダー常設バー（フォルダーバー、#1431）の表示状態。既定 OFF。
+    ///
+    /// フィールド単位の `#[serde(default)]` は付けない（コンテナ属性が
+    /// [`WindowConfig::default`] から埋める。`show_toolbar` と同じ規約）。
+    pub show_folder_bar: bool,
     /// ステータスバーの表示状態（#1505）。既定 ON。既定の埋まり方は
     /// [`WindowConfig::show_toolbar`] と同じ。
     pub show_status_bar: bool,
@@ -3857,6 +3862,7 @@ impl Default for WindowConfig {
             is_dual_pane: false,
             show_tree_view: true,
             show_toolbar: true,
+            show_folder_bar: false,
             show_status_bar: true,
             splitter_pos: None,
             tree_splitter_pos: None,
@@ -3923,6 +3929,7 @@ mod tests {
         // #1505: バーは既定で表示。ここが false だと、更新しただけの利用者から
         // ツールバーとステータスバーが黙って消える。
         assert!(config.show_toolbar);
+        assert!(!config.show_folder_bar);
         assert!(config.show_status_bar);
         assert_eq!(config.splitter_pos, None);
         assert_eq!(config.left_pane_path, None);

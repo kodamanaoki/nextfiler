@@ -4,7 +4,9 @@ use crate::presentation::components::cloud_status_icons::CloudStatusIcons;
 use crate::presentation::components::omnibar::OmnibarMode;
 use crate::presentation::components::pane::PaneId;
 use crate::presentation::components::preview_host::PreviewHost;
-use crate::presentation::components::specs::{AddressBarOperation, ToolbarOperation};
+use crate::presentation::components::specs::{
+    AddressBarOperation, FolderBarOperation, ToolbarOperation,
+};
 use crate::presentation::components::status_bar::StatusBar;
 
 #[derive(Default)]
@@ -135,6 +137,9 @@ pub struct UIComponents {
     /// 具象型のままだと、HWND を必要とする本物しか置けず、フォーカス遷移でボタン可否が
     /// 追随することを回帰テストで固定できない。
     pub toolbar: Option<Box<dyn ToolbarOperation>>,
+    /// 登録フォルダー常設バー（#1431）。ヘッダー帯のコマンドバー行の下。`toolbar` と同じ理由で
+    /// trait object（テストでは `MockFolderBar`）。中身は `FolderBarController::sync` が張り替える。
+    pub folder_bar: Option<Box<dyn FolderBarOperation>>,
     pub status_bar: Option<StatusBar>,
     pub cloud_status_icons: Option<CloudStatusIcons>,
     /// フローティングプレビューウィンドウ（#1443）。`preview_host` を中へ付け替えて出す器で、

@@ -52,6 +52,7 @@ NextFiler の設計・実装・開発手順に関する資料の索引です。
 | [アドレスバー](specs/ui/address_bar.md)             | パス入力・Omnibar                    |
 | [コマンドバー](specs/ui/toolbar.md)                 | 上部のコマンドボタン帯               |
 | [ドライブバー](specs/ui/drive_bar.md)               | ドライブ・クラウドの選択             |
+| [フォルダーバー](specs/ui/folder_bar.md)            | 登録フォルダーの常設ボタン列         |
 | [ステータスバー](specs/ui/status_bar.md)            | 選択数・サイズ・メッセージ           |
 | [ファイルタグ](specs/ui/tags.md)                    | 色付きタグの付与・表示・永続化       |
 | [トースト通知](specs/ui/toast_notification.md)      | 一時的な通知表示                     |

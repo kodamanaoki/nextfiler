@@ -640,6 +640,8 @@ impl NetworkHandler {
         if changed {
             LayoutController::save_config(state, None);
             TreeController::refresh_cloud_roots(state);
+            // クラウド接続は登録フォルダーとして持つ（フォルダーバー #1431 にも並ぶ）。
+            crate::presentation::windows::window_state::FolderBarController::notify_changed();
         }
         LayoutController::restore_active_pane_focus(state);
     }

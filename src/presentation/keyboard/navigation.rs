@@ -1130,6 +1130,11 @@ impl KeyboardHandler {
         {
             return Some(TabStop::CommandBar);
         }
+        if let Some(fb) = &state.ui.ui_components.folder_bar
+            && focus_hwnd == fb.get_handle()
+        {
+            return Some(TabStop::FolderBar);
+        }
         if let Some(tv) = &state.ui.tree_view_state.view
             && focus_hwnd == tv.get_handle()
         {
@@ -1187,6 +1192,15 @@ impl KeyboardHandler {
             TabStop::CommandBar => {
                 if let Some(tb) = &state.ui.ui_components.toolbar {
                     tb.set_focus();
+                }
+            }
+            TabStop::FolderBar => {
+                // 着いたら `WM_SETFOCUS` が先頭の項目にフォーカス枠を出す（コマンドバーと同じ）。
+                if let Some(fb) = &state.ui.ui_components.folder_bar {
+                    unsafe {
+                        use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+                        let _ = SetFocus(Some(fb.get_handle()));
+                    }
                 }
             }
             TabStop::Tree => {
@@ -1332,6 +1346,8 @@ enum TabStop {
     AddressBar,
     /// コマンドバー（#677 の自前描画 1 枚窓）。
     CommandBar,
+    /// フォルダーバー（#1431）。表示中だけ並びに入る。画面どおりコマンドバーの次。
+    FolderBar,
     /// フォルダーツリー。
     Tree,
     /// `index` 番目のペインのコンテンツビュー（一覧、`home://` 表示中はホーム）。
@@ -1359,6 +1375,7 @@ impl TabCycle {
         Self::new(
             state.ui.ui_components.address_bar.is_some(),
             state.ui.ui_components.toolbar.is_some() && state.ui.layout_state.show_toolbar,
+            state.ui.ui_components.folder_bar.is_some() && state.ui.layout_state.show_folder_bar,
             state.ui.layout_state.show_tree_view && state.ui.tree_view_state.view.is_some(),
             state.ui.pane_manager.panes.len(),
             state.ui.layout_state.preview_visible && state.ui.ui_components.preview_host.is_some(),
@@ -1368,6 +1385,7 @@ impl TabCycle {
     fn new(
         has_address_bar: bool,
         has_command_bar: bool,
+        has_folder_bar: bool,
         has_tree: bool,
         pane_count: usize,
         has_preview: bool,
@@ -1378,6 +1396,9 @@ impl TabCycle {
         }
         if has_command_bar {
             stops.push(TabStop::CommandBar);
+        }
+        if has_folder_bar {
+            stops.push(TabStop::FolderBar);
         }
         if has_tree {
             stops.push(TabStop::Tree);
@@ -1713,9 +1734,21 @@ mod tests {
     /// どちらも既存挙動の非回帰になっている。
     #[test]
     fn tab_walks_every_stop_in_reading_order_and_wraps_both_ways() {
-        use TabStop::{AddressBar, CommandBar, Pane, Preview, Tree};
+        use TabStop::{AddressBar, CommandBar, FolderBar, Pane, Preview, Tree};
 
         let cases: &[&[TabStop]] = &[
+            // フォルダーバー（#1431）は画面どおりコマンドバーの次・ツリーの前。
+            &[
+                AddressBar,
+                CommandBar,
+                FolderBar,
+                Tree,
+                Pane(0),
+                Pane(1),
+                Preview,
+            ],
+            &[AddressBar, FolderBar, Tree, Pane(0)],
+            &[FolderBar, Pane(0)],
             // プレビュー（#1362）は画面のいちばん右なので並びの末尾。
             &[AddressBar, CommandBar, Tree, Pane(0), Pane(1), Preview],
             &[AddressBar, CommandBar, Tree, Pane(0), Preview],
@@ -1741,6 +1774,7 @@ mod tests {
             let cycle = TabCycle::new(
                 order.contains(&AddressBar),
                 order.contains(&CommandBar),
+                order.contains(&FolderBar),
                 order.contains(&Tree),
                 order.iter().filter(|s| matches!(s, Pane(_))).count(),
                 order.contains(&Preview),
@@ -1773,7 +1807,7 @@ mod tests {
         for ab in [true, false] {
             for (bar, tree) in [(true, true), (true, false), (false, true), (false, false)] {
                 for preview in [true, false] {
-                    let cycle = TabCycle::new(ab, bar, tree, 2, preview);
+                    let cycle = TabCycle::new(ab, bar, bar, tree, 2, preview);
                     let why = format!("ab={ab} bar={bar} tree={tree} preview={preview}");
                     assert_eq!(cycle.next(None), Some(TabStop::Pane(0)), "{why}");
                     assert_eq!(cycle.prev(None), Some(TabStop::Pane(0)), "{why}");
@@ -1781,10 +1815,11 @@ mod tests {
             }
         }
         // 並びに含まれない立ち寄り先（畳んだツリー・閉じたペイン・未生成の帯）も同じ扱い。
-        let cycle = TabCycle::new(false, false, false, 2, false);
+        let cycle = TabCycle::new(false, false, false, false, 2, false);
         for absent in [
             TabStop::AddressBar,
             TabStop::CommandBar,
+            TabStop::FolderBar,
             TabStop::Tree,
             TabStop::Pane(9),
             TabStop::Preview,
@@ -1805,7 +1840,7 @@ mod tests {
     /// 立ち寄り先が 1 つも無ければ行き先も無い。`step` の剰余がゼロ除算で落ちないこと。
     #[test]
     fn an_empty_cycle_has_nowhere_to_go() {
-        let cycle = TabCycle::new(false, false, false, 0, false);
+        let cycle = TabCycle::new(false, false, false, false, 0, false);
         assert_eq!(cycle.next(None), None);
         assert_eq!(cycle.next(Some(TabStop::Tree)), None);
         assert_eq!(cycle.prev(None), None);
@@ -1815,7 +1850,7 @@ mod tests {
     /// ペインが無ければ、帯とツリーだけで巡回が閉じる。
     #[test]
     fn without_panes_the_bars_and_the_tree_still_form_a_ring() {
-        let cycle = TabCycle::new(true, true, true, 0, false);
+        let cycle = TabCycle::new(true, true, false, true, 0, false);
         assert_eq!(
             cycle.next(Some(TabStop::AddressBar)),
             Some(TabStop::CommandBar)
@@ -1916,6 +1951,30 @@ mod tests {
                 "{on_screen:?}"
             );
         }
+    }
+
+    /// フォルダーバー（#1431）は**表示中だけ**巡回に入る。隠した窓へ `Tab` で入れると、見えない
+    /// ところでキー入力を吸われて脱出できなくなる（コマンドバーの #1505 と同じ）。
+    #[test]
+    fn folder_bar_joins_tab_cycle_only_when_visible() {
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state;
+        use crate::tests::mocks::MockTreeView;
+        use crate::tests::mocks::ui_mock::MockFolderBar;
+        use TabStop::{FolderBar, Pane as P, Tree as Tv};
+
+        let mut state = create_test_state();
+        state.ui.ui_components.folder_bar = Some(Box::new(MockFolderBar::default()));
+        state.ui.tree_view_state.view = Some(Box::new(MockTreeView::new(Vec::new())));
+        state.ui.layout_state.show_tree_view = true;
+
+        state.ui.layout_state.show_folder_bar = false;
+        assert_eq!(ring_from(&TabCycle::of(&state), P(0)), &[P(0), Tv]);
+
+        state.ui.layout_state.show_folder_bar = true;
+        assert_eq!(
+            ring_from(&TabCycle::of(&state), P(0)),
+            &[P(0), FolderBar, Tv]
+        );
     }
 
     /// [`the_cycle_is_built_from_what_is_actually_on_screen`] の 1 ケースぶんの画面構成。

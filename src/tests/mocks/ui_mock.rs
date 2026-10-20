@@ -2047,6 +2047,45 @@ impl ToolbarOperation for MockToolbar {
     }
 }
 
+/// [`MockFolderBar::folders`] の中身: 最後に受け取った (世代, 一覧)。
+pub type FolderBarSnapshot = Option<(
+    u64,
+    Vec<crate::presentation::components::specs::FolderBarItem>,
+)>;
+
+/// フォルダーバー（#1431）のモック。張り替えられた一覧を外から観測できるよう `Arc` で持つ。
+#[derive(Default)]
+pub struct MockFolderBar {
+    /// 帯のウィンドウハンドル（`Tab` 巡回の当たり判定用）。
+    pub handle: HWND,
+    /// 最後に `set_folders` で受け取った (世代, 一覧)。
+    pub folders: Arc<Mutex<FolderBarSnapshot>>,
+}
+
+impl crate::presentation::components::specs::FolderBarOperation for MockFolderBar {
+    fn get_handle(&self) -> HWND {
+        self.handle
+    }
+    fn set_folders(
+        &mut self,
+        generation: u64,
+        folders: Vec<crate::presentation::components::specs::FolderBarItem>,
+    ) {
+        *self.folders.lock().unwrap() = Some((generation, folders));
+    }
+    fn generation(&self) -> Option<u64> {
+        self.folders.lock().unwrap().as_ref().map(|(g, _)| *g)
+    }
+    fn hidden_indices(&self) -> Vec<usize> {
+        Vec::new()
+    }
+    fn resize(&mut self, _: i32, _: i32, _: i32, _: i32) {}
+    fn set_visible(&self, _: bool) {}
+    fn apply_theme(&mut self, _: &Theme, _: HFONT, _: u32) {}
+    fn set_mica_active(&mut self, _: bool) {}
+    fn invalidate(&self) {}
+}
+
 pub struct MockViewFactory;
 impl ViewFactory for MockViewFactory {
     fn create_list_view(

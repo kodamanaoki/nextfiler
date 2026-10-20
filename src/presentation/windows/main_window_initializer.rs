@@ -660,6 +660,10 @@ impl MainWindowInitializer {
             id::BREADCRUMB_BAR,
         );
         let toolbar = Toolbar::new(window, id::DRIVE_BAR);
+        // 登録フォルダー常設バー（#1431）。メインウィンドウの直接の子（ドロップの受け口が
+        // `GetParent` から `WindowState` を引くため）。
+        let folder_bar =
+            crate::presentation::components::folder_bar::FolderBar::new(window, id::FOLDER_BAR);
         let status_bar = StatusBar::new(window, id::STATUS_BAR);
         let tree_view = ItemListView::new_tree(window, id::TREE_VIEW, &state.ui.theme_state.theme);
         // 上書き競合ダイアログをワーカースレッドから表示するための UI 委譲先。
@@ -787,6 +791,13 @@ impl MainWindowInitializer {
                 db.set_cur_sel(0);
             }
             state.ui.ui_components.toolbar = Some(Box::new(tb));
+        }
+        match folder_bar {
+            Ok(fb) => {
+                state.ui.ui_components.folder_bar = Some(Box::new(fb));
+                crate::presentation::windows::window_state::FolderBarController::sync(state);
+            }
+            Err(e) => log::warn!("フォルダーバーを作れませんでした: {e}"),
         }
         if let Ok(sb) = status_bar {
             sb.set_parts(&[-1]);

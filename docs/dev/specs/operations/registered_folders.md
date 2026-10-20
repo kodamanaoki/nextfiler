@@ -78,6 +78,7 @@ serde のデシリアライズで両書式を区別なく扱うため、旧来�
 pub struct RegisteredFolderManager {
     folders: Mutex<Vec<RegisteredFolder>>,
     registered_cursor: Mutex<usize>,  // next_registered / prev_registered のカーソル位置（名残。下表）
+    generation: AtomicU64,            // #1431: 一覧の世代。中身が実際に変わった変更でだけ進む
 }
 ```
 
@@ -93,6 +94,8 @@ pub struct RegisteredFolderManager {
 | `set_cascade(index, cascade) -> bool` | 指定インデックスの「階層メニューで展開」フラグ（#1359）を設定する。範囲外なら何もせず `false`、成功で `true` |
 | `load_state(...)` | 設定から状態をロードし、既存内容を置き換え |
 | `to_vec()` | 現在の状態を `Vec<RegisteredFolder>` で返す（設定保存用） |
+| `generation() -> u64` | 一覧の世代（#1431）。`add` / `add_with_label` / `remove` / `rename` / `set_cascade` / `set_alias` / `move_up` / `move_down` / `load_state` のうち**中身が実際に変わったもの**でだけ進む（同一パスの再追加・存在しないパスの削除・同じ値の設定などは進めない。`load_state` だけは差分を取らず必ず進める） |
+| `snapshot() -> (u64, Vec<RegisteredFolder>)` | 世代と一覧を**同じロックの下で**読む。世代は `folders` のロックを握ったまま進めるので「新しい一覧に古い世代」の組は作られない |
 | `next_registered()` / `prev_registered()` | カーソルを進め/戻し、対応するパスを返す（端で循環）。登録 0 件なら `None`。**名残であり現行ビルドは使わない**（参照はこのファイルのテストだけ。アドレスバーの送り（端で止まり循環しない）は [§ 3.1](#31-アドレスバーからの呼び出し) の `AddressBarMode::RegisteredFolder` が自前の `cursor` で行う） |
 
 ---
@@ -187,12 +190,18 @@ CRUD・並べ替えする。
 | 上へ / 下へ | 選択行の並び順を入れ替え |
 | 階層メニューで展開（チェック） | 選択行の `cascade` を切り替える（#1359）。未選択なら無効。展開する行は一覧の末尾に ` ▸` |
 | エイリアス（テキスト欄） | 選択行の `alias` を編集する（#1461）。未選択なら無効。打鍵中は `check_alias` で検証だけしてバルーンで知らせ、フォーカスを外したとき・OK のときに `set_alias` で保存する。拒否された綴りは保存せず欄を保存値へ戻す。設定した行は一覧に ` /alias` を添える（` ▸` の手前） |
+| フォルダーバーを表示する（チェック） | `window.show_folder_bar`（#1431）。表示パネル（`panel_display`）は満杯なので、登録フォルダーの置き場であるこのパネルに置く。他の部品と違い保持源が manager でなく `config`（OK で `config.window.show_folder_bar` へ書く） |
 
 OK 確定時に `config.registered_folders = manager.to_vec()` を設定へ反映し、設定リポジトリ経由で保存する。
+
+### 3.5 フォルダーバー（#1431）
+
+登録フォルダーをヘッダー帯の 3 行目に 1 件 1 ボタンで常時並べる常設バー。クリックでアクティブペインを移動し、ファイルのドロップでそのフォルダーへコピー / 移動する。ボタンの並びと同期（`generation` / `snapshot` を使った世代照合）、`notify_changed` を呼ぶ変更経路、ドロップの宛先 `DropDestination::RegisteredFolder` は [フォルダーバー仕様](../ui/folder_bar.md) を参照。
 
 ---
 
 ## 4. 関連ドキュメント
 
 - [キーボードショートカット](keyboard.md) — アドレスバーのキー操作
+- [フォルダーバー](../ui/folder_bar.md) — 登録フォルダーの常設バー（#1431）
 - [アドレスバー UI 仕様](../ui/address_bar.md) — §12 にフォルダーエイリアス（`/alias`・`/$ラベル`・`~`、#1461）の展開規則

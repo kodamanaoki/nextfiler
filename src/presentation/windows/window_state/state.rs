@@ -818,6 +818,7 @@ impl WindowState {
         crate::presentation::constants::layout::header_band_height(
             self.ui.theme_state.theme.dpi,
             self.ui.layout_state.show_toolbar,
+            self.ui.layout_state.show_folder_bar,
         )
     }
 

@@ -323,6 +323,7 @@ src/
 │   │   ├── cloud_status_icons.rs  # クラウド接続状態アイコン
 │   │   ├── date_time_field.rs     # 日時入力欄（自前描画）
 │   │   ├── drive_bar.rs           # ドライブ選択バー（+ event_handler/layout/renderer/state）
+│   │   ├── folder_bar.rs          # フォルダーバー（登録フォルダー常設バー #1431。+ event_handler/renderer/state/accessible）
 │   │   ├── home_view.rs           # ホーム画面（`home://`）のカードビュー（+ event_handler/layout/renderer/state）
 │   │   ├── info_tip.rs            # 項目 hover のインフォチップ
 │   │   ├── job_history.rs         # 完了ジョブのセッション内履歴（#2020）
@@ -865,6 +866,7 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | `archive_encoding_controller.rs` / `archive_password_controller.rs` | 書庫 1 つ単位の読み方の指定——ファイル名の文字コード（#1502）と鍵の明示入力（#2177）。前者は根の物理書庫へ、後者は最内殻の書庫の同一性へ効く |
 | `view_settings_controller.rs`    | 表示設定（`ViewProperties`）の適用・永続化 |
 | `status_ui_controller.rs`        | ステータスバー等の表示更新           |
+| `folder_bar_controller.rs`       | フォルダーバー（#1431）の一覧の同期（登録フォルダーの世代照合）とバーからの要求（移動・コンテキストメニュー・「»」の一覧）の処理 |
 | `applied_view_settings.rs`       | この窓の一覧・ツリーへ反映済みの表示設定（自然順ソート・常時オートフィット、#2384）。プロセスに 1 つの旗と窓ごとのこの値との差分で、設定 OK を受けた各窓が自分のタブへ反映するかを決める |
 | `bulk_create_controller.rs` / `checksum_controller.rs` / `text_convert_controller.rs` / `list_export_controller.rs` | ファイル一括作成（#2678）、チェックサムファイルの作成と一括検証（#1391）、文字コード・改行コード一括変換（#1369）、一覧の CSV/TSV エクスポート（#1366）のコマンド本体 |
 | `image_rotate_controller.rs` | 画像ファイルそのものの回転（#2016）のコマンド本体。対象と場所の確認、無劣化だけの回転ジョブの投入（履歴は `ForwardBulkChange` で回せた分だけ）、完了時の件数と再エンコードの確認 |
@@ -899,6 +901,7 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | `omnibar.rs`            | Omnibar（統合入力欄）のモード定義。パス入力/フィルター/検索などを 1 つの入力欄で切り替える（#644） |
 | `breadcrumb_bar.rs`     | パンくずバー。アドレスバーと同じ矩形に重ねて配置する（#676。`breadcrumb_bar/` に event_handler/renderer/state を分割） |
 | `drive_bar.rs`          | ドライブ選択バー（自前描画。`drive_bar/` に event_handler/layout/renderer/state を分割） |
+| `folder_bar.rs`         | フォルダーバー（登録フォルダー常設バー、#1431。自前描画。`folder_bar/` に event_handler/renderer/state/accessible を分割）。詳細: [`specs/ui/folder_bar.md`](specs/ui/folder_bar.md) |
 | `toolbar.rs`            | コマンドバー（#677。`toolbar/` に commands/event_handler/renderer/state を分割）。詳細: [`specs/ui/toolbar.md`](specs/ui/toolbar.md) |
 | `menu.rs` / `menu_builder.rs` | メニューバー                                         |
 | `status_bar.rs`         | ステータスバー                                             |

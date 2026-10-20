@@ -59,6 +59,14 @@ pub unsafe fn handle(
                 crate::presentation::windows::window_registry::touch(hwnd);
                 if !state_ptr.is_null() {
                     unsafe { LayoutController::restore_active_pane_focus(&*state_ptr) };
+                    // フォルダーバー（#1431）の取りこぼしを拾う。設定ダイアログを Cancel しても
+                    // 登録フォルダーの変更はメモリ上に残り、通知は飛ばない。ここで同期せず投函に
+                    // するのは、モーダルを閉じた直後の `WM_ACTIVATE` はそのモーダルを開いた
+                    // ハンドラーが `&mut WindowState` を握ったまま届くため。照合は世代の比較だけ。
+                    crate::presentation::windows::main_window::app_message::post_app_message(
+                        hwnd,
+                        crate::presentation::windows::main_window::app_message::AppMessage::RegisteredFoldersChanged,
+                    );
                 }
             }
             Some(LRESULT(0))

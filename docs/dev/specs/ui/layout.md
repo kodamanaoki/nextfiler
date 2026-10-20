@@ -13,12 +13,14 @@ NextFiler のウィンドウ構成・レイアウト・デザインに関する�
 | ツリービュー | **表示** | `3` / 表示メニュー「フォルダーツリー」 | `window.show_tree_view`（既定 `true`）・`window.tree_splitter_pos`・設定ダイアログ「表示」 |
 | プレビューペイン（［詳細｜プレビュー］タブ） | 非表示 | `F3`（プレビュータブ）/ 表示メニュー「プレビュー」「詳細ペイン」/ パレット `toggle-info-pane`（詳細タブ） | `window.preview_visible`（既定 `false`）・`window.preview_width`・`window.side_pane_tab`（既定 `"preview"`） |
 | ツールバー（コマンドバー） | **表示** | 表示メニュー「ツールバー」 / パレット `toggle-toolbar` | `window.show_toolbar`（既定 `true`）・設定ダイアログ「表示」 |
+| フォルダーバー（登録フォルダー常設バー） | 非表示 | 表示メニュー「フォルダーバー」 / パレット `toggle-folder-bar` | `window.show_folder_bar`（既定 `false`）・設定ダイアログ「登録フォルダー」（[フォルダーバー](folder_bar.md)） |
 | ステータスバー | **表示** | 表示メニュー「ステータスバー」 / パレット `toggle-status-bar` | `window.show_status_bar`（既定 `true`）・設定ダイアログ「表示」 |
 
 - ペイン分割・ツリー表示・ツールバー / ステータスバーの表示は設定ダイアログの「表示」
   カテゴリからも切り替えられます（`settings_dialog/category/panel_display.rs`）。
 - ツールバー / ステータスバーには既定キーを配っていません（#1505）。`[keybindings]` へ
-  `toggle-toolbar` / `toggle-status-bar` と書けば任意のキーへ割り当てられます。
+  `toggle-toolbar` / `toggle-status-bar` と書けば任意のキーへ割り当てられます。フォルダーバー（#1431）も
+  既定キーは無く、`toggle-folder-bar` で同じように割り当てられます。
 - ペイン分割は**表示メニューとコマンドパレットからも**切り替えられます（#1496）。表示メニューでは
   「シングルペイン表示 / デュアルペイン表示」が排他のラジオとして並び、今の状態にだけチェックが付きます。
   それまでは `IDM_VIEW_SINGLE_PANE` / `IDM_VIEW_DUAL_PANE` が `menu_key` を持たず
@@ -96,6 +98,7 @@ NextFiler のウィンドウ構成・レイアウト・デザインに関する�
 | ヘッダー帯（Mica）                                           |
 |   Omnibar 行 : パンくず <-> COMBOBOX（同じ矩形に重ね置き）   |
 |   コマンドバー行 : [ドライブ] 戻る 進む 上へ | コピー ... ...|
+|   フォルダーバー行 : [登録フォルダー] [登録フォルダー] ... »  |
 +---------------+------------------------------+---------------+
 |               | タブ                         |               |
 | ツリービュー  +------------------------------+ プレビュー    |
@@ -110,7 +113,7 @@ NextFiler のウィンドウ構成・レイアウト・デザインに関する�
 | --- | --- | --- |
 | 1 | タイトルバー（OS 標準。Mica のためフレームを帯の高さぶん延長） | — |
 | 2 | メニューバー | — |
-| 3 | ヘッダー帯（Omnibar 行 + コマンドバー行） | `header_band_height()` ＝ 68 |
+| 3 | ヘッダー帯（Omnibar 行 + コマンドバー行 + フォルダーバー行） | `header_band_height()` ＝ 68（既定。フォルダーバーも出すと 98、どちらのバーも隠すと 30） |
 | 4 | 本体（ツリービュー ｜ ペイン ｜ プレビューペイン） | 残り |
 | 5 | ステータスバー | `STATUS_BAR_HEIGHT` ＝ 32 |
 
@@ -131,11 +134,11 @@ NextFiler のウィンドウ構成・レイアウト・デザインに関する�
 `command_registry::apply_menu_enable`（#876）が、トグル項目のチェックマークを `apply_menu_check`
 （#1266）が反映します。チェックが付くのは `Command::checked` を持つコマンドで、いずれも表示
 メニューにあります（`checkable_commands_are_listed_in_the_menubar` が掲載を、
-`only_view_toggles_have_check_predicates` が対象の集合を縛ります）。内訳は次のとおりです（2026-10 時点で `checked` を持つコマンドは 54 個。`command_registry.rs` の `checked: Some` を正典とする）:
+`only_view_toggles_have_check_predicates` が対象の集合を縛ります）。内訳は次のとおりです（2026-10 時点で `checked` を持つコマンドは 58 個。`command_registry.rs` の `checked: Some` を正典とする）:
 
 | 種類 | 項目 | 状態の持ち主 |
 | --- | --- | --- |
-| 独立したトグル | `IDM_VIEW_TREE` / `IDM_VIEW_TOOLBAR` / `IDM_VIEW_STATUS_BAR` / `IDM_VIEW_GRID` / `IDM_VIEW_SHOW_HIDDEN` / `IDM_VIEW_FLATTEN_SUBFOLDERS` / `IDM_VIEW_PREVIEW` / `IDM_VIEW_INFO_PANE` / `IDM_VIEW_AUTO_UPDATE` / `IDM_VIEW_NAV_SYNC`（#1432） / `IDM_VIEW_SUSPEND_GLOBAL_HIDE` / `IDM_FILTER_HOLD`（#1347） / `IDM_FILTER_HOLD_SCOPE`（#2229） | ウィンドウ全体（ツリー / バー 2 種 / プレビュー / 自動更新 / パス同期 / 常時非表示パターン）・アクティブペイン（表示モード / 平坦化表示＝カレントパスの形）・カレントフォルダー（隠しファイル）・アクティブタブ（フィルターの保持）・設定値（`[filter] held_scopes_operations`＝保持フィルターを操作にも適用） |
+| 独立したトグル | `IDM_VIEW_TREE` / `IDM_VIEW_TOOLBAR` / `IDM_VIEW_FOLDER_BAR`（#1431） / `IDM_VIEW_STATUS_BAR` / `IDM_VIEW_GRID` / `IDM_VIEW_SHOW_HIDDEN` / `IDM_VIEW_FLATTEN_SUBFOLDERS` / `IDM_VIEW_PREVIEW` / `IDM_VIEW_INFO_PANE` / `IDM_VIEW_AUTO_UPDATE` / `IDM_VIEW_NAV_SYNC`（#1432） / `IDM_VIEW_SUSPEND_GLOBAL_HIDE` / `IDM_FILTER_HOLD`（#1347） / `IDM_FILTER_HOLD_SCOPE`（#2229） | ウィンドウ全体（ツリー / バー 3 種 / プレビュー / 自動更新 / パス同期 / 常時非表示パターン）・アクティブペイン（表示モード / 平坦化表示＝カレントパスの形）・カレントフォルダー（隠しファイル）・アクティブタブ（フィルターの保持）・設定値（`[filter] held_scopes_operations`＝保持フィルターを操作にも適用） |
 | ペイン分割のラジオ（#1496） | `IDM_VIEW_SINGLE_PANE` / `IDM_VIEW_DUAL_PANE` | ウィンドウ全体（`PaneManager` のペイン枚数） |
 | アイコンサイズ段のラジオ（#883） | `IDM_VIEW_ICON_SIZE_MEDIUM` / `_LARGE` / `_EXTRA_LARGE` | アクティブペインのビュー |
 | グループ表示のラジオ（#880 / #1500 / #2570） | `IDM_VIEW_GROUP_NONE` / `_NAME` / `_TYPE` / `_MODIFIED` / `_CREATED` / `_SIZE` と、メタデータ 6 種（`_DATE_TAKEN` / `_DIMENSIONS` / `_TITLE` / `_ARTIST` / `_ALBUM` / `_PAGES`） | アクティブペインのビュー |
@@ -149,11 +152,12 @@ NextFiler のウィンドウ構成・レイアウト・デザインに関する�
 ポップアップに無い id への `EnableMenuItem` / `CheckMenuItem` は no-op なので、開いたサブメニューの
 項目だけが実際に更新されます。
 
-### 2.3 ヘッダー帯（Omnibar 行 + コマンドバー行）
+### 2.3 ヘッダー帯（Omnibar 行 + コマンドバー行 + フォルダーバー行）
 
-2 行をまとめて 1 枚の「帯」として扱い、Windows 11 の Mica を透かします（#822）。総高さは
-`layout::header_band_height(dpi, show_toolbar)`（＝上余白 2 ＋ Omnibar 行 26 ＋ 行間 2 ＋
-コマンドバー行 36 ＋ 下余白 2 = 96dpi で 68）で、`DwmExtendFrameIntoClientArea` によるフレーム
+最大 3 行をまとめて 1 枚の「帯」として扱い、Windows 11 の Mica を透かします（#822）。総高さは
+`layout::header_band_height(dpi, show_toolbar, show_folder_bar)`（＝上余白 2 ＋ Omnibar 行 26 ＋
+〔行間 2 ＋ コマンドバー行 36〕＋〔行間 2 ＋ フォルダーバー行 28〕＋ 下余白 2。〔〕は表示するときだけ足す。
+96dpi で両方表示 98・コマンドバーだけ 68・フォルダーバーだけ 60・どちらも無し 30）で、`DwmExtendFrameIntoClientArea` によるフレーム
 延長量と同じ式を共有します。Mica が有効な間、親ウィンドウの `WM_PAINT` は帯の領域を
 **アルファ 0 へ塗り戻して**グラスを残します（`BackdropPlan`）。
 
@@ -165,9 +169,10 @@ NextFiler のウィンドウ構成・レイアウト・デザインに関する�
 32bpp どうしの `BitBlt`＝ゼロ初期化した `GlassBuffer` の転送だけです（[テーマ](theme.md) 参照）。
 
 コマンドバーを隠すと（#1505）、**行の高さと行間の 2 項がまとめて落ちて** 30（96dpi）になります。
-この式を読むのは 4 か所（レイアウトの帯高さ・親 `WM_PAINT` の帯クリア・Mica の延長量・
+フォルダーバー行（#1431）も同じ作りで、出すときは行間と行の高さ（`FOLDER_BAR_HEIGHT` ＝ 28）の
+2 項がまとめて足されます。この式を読むのは 4 か所（レイアウトの帯高さ・親 `WM_PAINT` の帯クリア・Mica の延長量・
 `apply_header_backdrop` の張り直し）で、**すべて `WindowState::header_band_height()` を通します**。
-1 か所でも `show_toolbar` を渡し忘れると、消えたコマンドバー行のぶんだけグラスの帯が残るか、
+1 か所でも `show_toolbar` / `show_folder_bar` を渡し忘れると、消えたコマンドバー行のぶんだけグラスの帯が残るか、
 逆に帯が不透明で塗り潰されます。表示状態を変える側は `LayoutController::apply_bar_visibility`
 （Mica の延長量・トーストの下端余白・レイアウトの引き直しをまとめた合流点）を必ず通します。
 
@@ -175,13 +180,14 @@ NextFiler のウィンドウ構成・レイアウト・デザインに関する�
 | --- | --- |
 | Omnibar 行 | 既定は**パンくず**（`BreadcrumbBar`、#676）。編集 / フィルター / ツリー絞り込み（#1447）/ コマンド / 検索 / マーク / タブ一覧の各モードでは、同じ矩形に重ねた `COMBOBOX`（`AddressBar`）が可視になる（#644）。COMBOBOX 側はパス履歴＋登録フォルダーのドロップダウンを持つ |
 | コマンドバー行 | 帯そのものが 1 枚の自前描画ウィンドウ（`NextFilerCommandBar`、#677）。左端に `DriveBar`（#832）、その右に主ボタン（戻る / 進む / 上へ ｜ コピー / 移動 / 名前の変更 / 削除）、末尾に「…」オーバーフローメニュー |
+| フォルダーバー行（#1431） | 表示しているときだけの 3 行目。自前描画ウィンドウ（`NextFilerFolderBar`、メインウィンドウの直接の子）に登録フォルダーを 1 件 1 ボタンで並べ、入りきらない末尾は「»」へ回す。コマンドバー行の下に置く（コマンドバーを隠していればアドレスバー行の直下） |
 
 - 「移動ボタン」に相当するコントロールはありません。パスの確定は Omnibar の `Enter` で行います。
 - どちらを可視にするかは `OmnibarMode::uses_edit_control()` が単独で決めます。編集系モード中は
   帯の Mica を実効的に切って不透明化します（システム COMBOBOX がグラス面で退色するため、#833）。
 
 > 詳細仕様: [アドレスバー](address_bar.md) / [ツールバー（コマンドバー）](toolbar.md) /
-> [DriveBar](drive_bar.md) / [テーマ](theme.md)
+> [DriveBar](drive_bar.md) / [フォルダーバー](folder_bar.md) / [テーマ](theme.md)
 
 ### 2.4 本体（ツリービュー ｜ ペイン ｜ プレビューペイン）
 

@@ -349,6 +349,8 @@ menu-tree-lock = ツリーをロック(&5)
 # 「toolbar」「status Bar」から残っている文字を採る（#1505）。
 menu-view-toolbar = ツールバー(&O)
 menu-view-status-bar = ステータスバー(&B)
+# 表示メニューの英字は使い切っているので、空いていた数字の 6 を使う（#1431）。
+menu-view-folder-bar = フォルダーバー(&6)
 menu-view-grid = グリッド表示(&G)
 menu-view-icon-size-medium = 中アイコン(&M)
 menu-view-icon-size-large = 大アイコン(&L)
@@ -677,6 +679,7 @@ cmd-tree-filter = ツリーを絞り込む
 cmd-tree-lock = ツリーをロック（選択してもフォルダーを開かない）
 cmd-view-toolbar = ツールバーの表示切替
 cmd-view-status-bar = ステータスバーの表示切替
+cmd-view-folder-bar = フォルダーバーの表示切替
 cmd-view-grid = グリッド/詳細表示の切替
 cmd-view-icon-size-medium = 中アイコン (96px)
 cmd-view-icon-size-large = 大アイコン (144px)
@@ -940,6 +943,16 @@ cmd-tree-timestamp = フォルダーのタイムスタンプ変更
 
 # コマンドバー（#677）
 cmd-overflow = その他のコマンド
+
+# フォルダーバー（登録フォルダー常設バー、#1431）
+folder-bar-overflow = その他の登録フォルダー
+# フォルダーバーのボタンの上でファイルをドラッグ中、カーソル脇に出す文言（#1431）。
+# %1 はシェルがフォルダー名に置き換える（Fluent の変数ではない）。
+drop-desc-move = %1 へ移動
+drop-desc-copy = %1 へコピー
+drop-desc-link = %1 にショートカットを作成
+# キー名は書かない（register-folder は [keybindings] で付け替えられる）。
+folder-bar-empty-hint = 登録フォルダーはありません。フォルダーを登録するとここに並びます。
 
 # ショートカット一覧ダイアログ（#906）。
 # 一覧の中身は束縛テーブルとコマンドレジストリから組み立てるので、ここにあるのは
@@ -2210,6 +2223,7 @@ settings-bookmarks-alias = エイリアス:
 settings-bookmarks-alias-title = エイリアス
 settings-bookmarks-alias-invalid = 空白と \ / : は使えません。先頭に $ と ~ も使えません（64 文字まで）。アドレス欄で /名前 と打つと開きます。
 settings-bookmarks-alias-duplicate = 同じエイリアスが別の登録フォルダーにあります（大文字と小文字は区別しません）。
+settings-bookmark-show-folder-bar = フォルダーバーを表示する
 
 # パターンマークのプリセット（#1487）
 dialog-settings-category-mark-presets = パターンマーク
@@ -2647,6 +2661,7 @@ acc-name-file-list = ファイル一覧
 acc-name-folder-tree = フォルダーツリー
 acc-name-command-bar = コマンドバー
 acc-name-drive-bar = ドライブ
+acc-name-folder-bar = 登録フォルダー
 acc-name-tab-bar = タブ
 # タブバーの横スクロール用シェブロンの名前（#1257）。最小幅でも帯に収まらない枚数のときだけ
 # 存在する。

@@ -32,6 +32,7 @@ pub const ID_BM_BTN_DOWN: i32 = 704;
 pub const ID_BM_CASCADE: i32 = 705;
 pub const ID_BM_ALIAS_LABEL: i32 = 706;
 pub const ID_BM_ALIAS_EDIT: i32 = 707;
+pub const ID_BM_SHOW_FOLDER_BAR: i32 = 708;
 
 /// EDIT の通知コード（winuser.h。`windows` crate は出していない）。
 const EN_CHANGE: u32 = 0x0300;
@@ -72,8 +73,13 @@ const BM_ALIAS_H: i32 = 24;
 const BM_ALIAS_LABEL_W: i32 = 96;
 const BM_ALIAS_EDIT_X: i32 = BM_BTN_ADD_X + BM_ALIAS_LABEL_W + 8;
 const BM_ALIAS_EDIT_W: i32 = 200;
+/// フォルダーバー（#1431）の表示。表示パネル（`panel_display`）は満杯なので、登録フォルダーの
+/// 置き場であるこのパネルに置く。
+const BM_FOLDER_BAR_Y: i32 = BM_ALIAS_Y + BM_ALIAS_H + 16;
+const BM_FOLDER_BAR_W: i32 = 320;
+const BM_FOLDER_BAR_H: i32 = 24;
 
-const ALL_IDS: [i32; 8] = [
+const ALL_IDS: [i32; 9] = [
     ID_BM_LISTBOX,
     ID_BM_BTN_ADD,
     ID_BM_BTN_DELETE,
@@ -82,6 +88,7 @@ const ALL_IDS: [i32; 8] = [
     ID_BM_CASCADE,
     ID_BM_ALIAS_LABEL,
     ID_BM_ALIAS_EDIT,
+    ID_BM_SHOW_FOLDER_BAR,
 ];
 
 /// 登録フォルダー（ブックマーク）カテゴリのパネル。
@@ -94,6 +101,8 @@ pub struct BookmarkPanel {
     listbox: HWND,
     cascade_check: HWND,
     alias_edit: HWND,
+    /// フォルダーバー（#1431）を表示するか。こちらだけは保持源が `config`（`window.show_folder_bar`）。
+    folder_bar_check: HWND,
     /// エイリアス欄が今どの行を映しているか（#1461）。反映先は**この行**で、リストの
     /// 現在選択ではない——別の行をクリックしたとき、エディットのフォーカス喪失と
     /// リストの選択変更のどちらが先に届くかに依らないようにする。
@@ -111,6 +120,7 @@ pub fn create(
     parent: HWND,
     h_font: HFONT,
     dpi: u32,
+    config: &Config,
     manager: Arc<RegisteredFolderManager>,
 ) -> anyhow::Result<Box<dyn SettingsPanel>> {
     let listbox = ControlBuilder::new(parent, dpi)
@@ -172,6 +182,30 @@ pub fn create(
         .rect(BM_ALIAS_EDIT_X, BM_ALIAS_Y, BM_ALIAS_EDIT_W, BM_ALIAS_H)
         .id(ID_BM_ALIAS_EDIT)
         .build()?;
+    let folder_bar_check = ControlBuilder::new(parent, dpi)
+        .class(windows::core::w!("BUTTON"))
+        .text(&crate::fl!("settings-bookmark-show-folder-bar"))
+        .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTOCHECKBOX))
+        .rect(
+            BM_BTN_ADD_X,
+            BM_FOLDER_BAR_Y,
+            BM_FOLDER_BAR_W,
+            BM_FOLDER_BAR_H,
+        )
+        .id(ID_BM_SHOW_FOLDER_BAR)
+        .build()?;
+    unsafe {
+        SendMessageW(
+            folder_bar_check,
+            BM_SETCHECK,
+            Some(WPARAM(if config.window.show_folder_bar {
+                BST_CHECKED
+            } else {
+                BST_UNCHECKED
+            })),
+            Some(LPARAM(0)),
+        );
+    }
 
     DialogHelper::apply_font_to_controls(parent, &ALL_IDS, h_font);
 
@@ -180,6 +214,7 @@ pub fn create(
         listbox,
         cascade_check,
         alias_edit,
+        folder_bar_check,
         alias_row: Cell::new(None),
         writing_alias: Cell::new(false),
         manager,
@@ -269,6 +304,11 @@ impl SettingsPanel for BookmarkPanel {
         // Enter で OK した場合は欄からフォーカスが外れないので、ここで打った綴りを保存する。
         self.commit_alias();
         config.registered_folders = Some(self.manager.to_vec());
+        // 初期値はディスク上の config。表示メニューの切替（`IDM_VIEW_FOLDER_BAR`）がその場で
+        // config を保存するので、ここで無条件に書いても窓の今の表示状態を古い値へ戻さない。
+        config.window.show_folder_bar = unsafe {
+            SendMessageW(self.folder_bar_check, BM_GETCHECK, None, None).0 as usize == BST_CHECKED
+        };
     }
 
     fn reposition(&self, dpi: u32) {
@@ -327,6 +367,15 @@ impl SettingsPanel for BookmarkPanel {
                 s(BM_ALIAS_Y, dpi),
                 s(BM_ALIAS_EDIT_W, dpi),
                 s(BM_ALIAS_H, dpi),
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            let _ = SetWindowPos(
+                self.folder_bar_check,
+                None,
+                s(BM_BTN_ADD_X, dpi),
+                s(BM_FOLDER_BAR_Y, dpi),
+                s(BM_FOLDER_BAR_W, dpi),
+                s(BM_FOLDER_BAR_H, dpi),
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
         }
@@ -569,6 +618,14 @@ fn handle_move_down(listbox: HWND, manager: &RegisteredFolderManager) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 足したフォルダーバーの行（#1431）がパネル領域の下端余白より上に収まる。
+    #[test]
+    fn the_folder_bar_row_fits_inside_the_panel() {
+        use crate::presentation::dialogs::settings_dialog::layout::BUTTON_AREA_TOP;
+        const { assert!(BM_FOLDER_BAR_Y >= BM_ALIAS_Y + BM_ALIAS_H) };
+        const { assert!(BM_FOLDER_BAR_Y + BM_FOLDER_BAR_H <= BUTTON_AREA_TOP - 12) };
+    }
 
     #[test]
     fn list_label_shows_alias_before_the_cascade_mark() {

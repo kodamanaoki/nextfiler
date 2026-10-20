@@ -784,6 +784,7 @@ impl StatusUiController {
             // 既定のまま残す（上のコメントの理由）。アイコンサイズ段（#883）とグループ表示の
             // 基準（#880）も同じ扱い。
             toolbar_visible: false,
+            folder_bar_visible: false,
             status_bar_visible: false,
             dual_pane: false,
             grid_view: false,
@@ -824,6 +825,7 @@ impl StatusUiController {
             // ツールバー / ステータスバー（#1505）。ツリーと同じウィンドウ全体の状態で、
             // 読み取りに FS も config も触らない。
             toolbar_visible: state.ui.layout_state.show_toolbar,
+            folder_bar_visible: state.ui.layout_state.show_folder_bar,
             status_bar_visible: state.ui.layout_state.show_status_bar,
             // 表示モードはアクティブペインのアクティブタブのビューが持つ（#535）。ビュー未初期化
             // （タブ生成直後）は詳細扱い＝チェック無しにする。
