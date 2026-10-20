@@ -474,7 +474,11 @@ pub enum AppMessage {
     },
     /// フォルダーバーの「»」が押された（#1431）。入りきらなかった登録フォルダーの一覧を
     /// `(x, y)`（画面座標）から開く。投函する。
-    FolderBarOverflowRequested { generation: u64, x: i32, y: i32 },
+    FolderBarOverflowRequested {
+        generation: u64,
+        x: i32,
+        y: i32,
+    },
     /// 登録フォルダーの一覧が変わった（#1431）。変更した側が全窓へ broadcast し、各窓は
     /// フォルダーバーを世代で照合して張り替える（`FolderBarController::sync`）。
     RegisteredFoldersChanged,

@@ -9021,10 +9021,19 @@ fn toggle_folder_bar_flips_and_relayouts() {
         "表示したらフォルダーバー行のぶん帯が伸びる"
     );
     assert!(setup.state.header_band_height() > hidden);
-    assert!(setup.state.ui.layout_state.show_toolbar, "ツールバーは動かない");
-    assert!(setup.state.ui.layout_state.show_status_bar, "ステータスバーは動かない");
+    assert!(
+        setup.state.ui.layout_state.show_toolbar,
+        "ツールバーは動かない"
+    );
+    assert!(
+        setup.state.ui.layout_state.show_status_bar,
+        "ステータスバーは動かない"
+    );
 
     assert!(ViewHandler::handle(window, &mut setup.state, id).is_some());
-    assert!(!setup.state.ui.layout_state.show_folder_bar, "もう 1 回で戻る");
+    assert!(
+        !setup.state.ui.layout_state.show_folder_bar,
+        "もう 1 回で戻る"
+    );
     assert_eq!(setup.state.header_band_height(), hidden);
 }

@@ -2047,13 +2047,19 @@ impl ToolbarOperation for MockToolbar {
     }
 }
 
+/// [`MockFolderBar::folders`] の中身: 最後に受け取った (世代, 一覧)。
+pub type FolderBarSnapshot = Option<(
+    u64,
+    Vec<crate::presentation::components::specs::FolderBarItem>,
+)>;
+
 /// フォルダーバー（#1431）のモック。張り替えられた一覧を外から観測できるよう `Arc` で持つ。
 #[derive(Default)]
 pub struct MockFolderBar {
     /// 帯のウィンドウハンドル（`Tab` 巡回の当たり判定用）。
     pub handle: HWND,
     /// 最後に `set_folders` で受け取った (世代, 一覧)。
-    pub folders: Arc<Mutex<Option<(u64, Vec<crate::presentation::components::specs::FolderBarItem>)>>>,
+    pub folders: Arc<Mutex<FolderBarSnapshot>>,
     /// 入りきらなかったとみなす登録の index（「»」の一覧の検証用）。
     pub hidden: Vec<usize>,
 }

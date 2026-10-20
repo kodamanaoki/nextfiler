@@ -274,9 +274,8 @@ pub(crate) unsafe fn handle_key_down(
     lparam: LPARAM,
 ) -> LRESULT {
     let vkey = wparam.0 as u16;
-    let shift = unsafe {
-        windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(VK_SHIFT.0 as i32) < 0
-    };
+    let shift =
+        unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(VK_SHIFT.0 as i32) < 0 };
     match vkey {
         v if v == VK_LEFT.0 => {
             move_focus(state, window, -1);
@@ -364,7 +363,11 @@ pub(crate) fn handle_kill_focus(state: &mut FolderBarState, window: HWND) -> LRE
 
 /// ファイルのドラッグが `lparam` の点にある（`NFFB_DRAG_OVER`）。指しているボタンを強調し、
 /// 「登録の index + 1」を返す（0 = どこも指していない）。「»」はドロップ先にならない。
-pub(crate) fn handle_drag_over(state: &mut FolderBarState, window: HWND, lparam: LPARAM) -> LRESULT {
+pub(crate) fn handle_drag_over(
+    state: &mut FolderBarState,
+    window: HWND,
+    lparam: LPARAM,
+) -> LRESULT {
     let target = match hit_test(state, lparam_to_point(lparam)) {
         Some(HitZone::Button(index)) => Some(index),
         _ => None,

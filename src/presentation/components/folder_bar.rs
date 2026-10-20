@@ -258,7 +258,9 @@ impl FolderBar {
                 WM_RBUTTONDOWN => event_handler::handle_rbutton_down(state, window, lparam),
                 WM_RBUTTONUP => event_handler::handle_rbutton_up(state, window, lparam),
                 WM_GETDLGCODE => event_handler::handle_getdlgcode(),
-                WM_KEYDOWN => event_handler::handle_key_down(state, window, message, wparam, lparam),
+                WM_KEYDOWN => {
+                    event_handler::handle_key_down(state, window, message, wparam, lparam)
+                }
                 WM_SETFOCUS => event_handler::handle_set_focus(state, window),
                 WM_KILLFOCUS => event_handler::handle_kill_focus(state, window),
                 NFFB_DRAG_OVER => event_handler::handle_drag_over(state, window, lparam),

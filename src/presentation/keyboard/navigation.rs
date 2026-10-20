@@ -1736,7 +1736,15 @@ mod tests {
 
         let cases: &[&[TabStop]] = &[
             // フォルダーバー（#1431）は画面どおりコマンドバーの次・ツリーの前。
-            &[AddressBar, CommandBar, FolderBar, Tree, Pane(0), Pane(1), Preview],
+            &[
+                AddressBar,
+                CommandBar,
+                FolderBar,
+                Tree,
+                Pane(0),
+                Pane(1),
+                Preview,
+            ],
             &[AddressBar, FolderBar, Tree, Pane(0)],
             &[FolderBar, Pane(0)],
             // プレビュー（#1362）は画面のいちばん右なので並びの末尾。

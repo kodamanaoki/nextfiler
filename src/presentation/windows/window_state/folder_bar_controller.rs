@@ -213,7 +213,8 @@ impl FolderBarController {
                     for &i in &hidden {
                         if let Some(f) = folders.get(i) {
                             // id 0 は「何も選ばれなかった」なので index + 1。
-                            builder = builder.add_icon_item(i + 1, &f.display_label(), glyph::FOLDER);
+                            builder =
+                                builder.add_icon_item(i + 1, &f.display_label(), glyph::FOLDER);
                         }
                     }
                     Some(PopupRequest::new(builder, window, (x, y)).with_data(generation))

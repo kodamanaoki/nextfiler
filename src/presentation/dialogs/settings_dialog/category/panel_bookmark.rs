@@ -186,7 +186,12 @@ pub fn create(
         .class(windows::core::w!("BUTTON"))
         .text(&crate::fl!("settings-bookmark-show-folder-bar"))
         .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTOCHECKBOX))
-        .rect(BM_BTN_ADD_X, BM_FOLDER_BAR_Y, BM_FOLDER_BAR_W, BM_FOLDER_BAR_H)
+        .rect(
+            BM_BTN_ADD_X,
+            BM_FOLDER_BAR_Y,
+            BM_FOLDER_BAR_W,
+            BM_FOLDER_BAR_H,
+        )
         .id(ID_BM_SHOW_FOLDER_BAR)
         .build()?;
     unsafe {
@@ -616,8 +621,8 @@ mod tests {
     #[test]
     fn the_folder_bar_row_fits_inside_the_panel() {
         use crate::presentation::dialogs::settings_dialog::layout::BUTTON_AREA_TOP;
-        assert!(BM_FOLDER_BAR_Y >= BM_ALIAS_Y + BM_ALIAS_H);
-        assert!(BM_FOLDER_BAR_Y + BM_FOLDER_BAR_H <= BUTTON_AREA_TOP - 12);
+        const { assert!(BM_FOLDER_BAR_Y >= BM_ALIAS_Y + BM_ALIAS_H) };
+        const { assert!(BM_FOLDER_BAR_Y + BM_FOLDER_BAR_H <= BUTTON_AREA_TOP - 12) };
     }
 
     #[test]

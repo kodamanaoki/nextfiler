@@ -221,11 +221,8 @@ unsafe fn draw_backplate(
                     (alpha * 255.0).round() as u8,
                 ),
                 None => {
-                    let b = CreateSolidBrush(motion::lerp_color(
-                        c.bar_bg,
-                        c.button_hover_bg,
-                        alpha,
-                    ));
+                    let b =
+                        CreateSolidBrush(motion::lerp_color(c.bar_bg, c.button_hover_bg, alpha));
                     let _ = FillRect(hdc, &rect, b);
                     let _ = DeleteObject(b.into());
                 }

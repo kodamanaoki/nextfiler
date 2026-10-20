@@ -7,8 +7,8 @@ use crate::presentation::panels::PanelHost;
 use crate::presentation::windows::window_state::cascade_dest_menu::{self, CascadeDestController};
 use crate::presentation::windows::window_state::{
     CommandSequenceController, DirWatcherController, DirectoryListingController,
-    FileExecuteController, FolderBarController, MetadataSortController, NavigationController, PaneLifecycleController,
-    RolesController, StatusUiController,
+    FileExecuteController, FolderBarController, MetadataSortController, NavigationController,
+    PaneLifecycleController, RolesController, StatusUiController,
 };
 use crate::presentation::windows::window_state::{
     DialogPathCompletionController, OmnibarController, PreviewAdvanceController, WindowOpen,
