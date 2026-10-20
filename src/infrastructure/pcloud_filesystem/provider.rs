@@ -97,6 +97,37 @@ fn item_kind_and_number(path: &Path) -> Result<(IdKind, String), AppError> {
 }
 
 /// クエリ文字列を組む（reqwest の `query` は feature 外）。
+/// 0 バイトのアップロードの本文（`multipart/form-data`、空のファイル部 1 つ）と `Content-Type`。
+///
+/// **`PUT uploadfile` に長さ 0 の本文を送ると、サーバーが約 2 分応答を返さない**（ファイルは
+/// その後で作られる。2026-10-20 実測、実機検証で新規ファイル作成が 2 分固まって発覚）。
+/// 本文の無い `POST` は即 200 だが何も作らない。空のファイル部を持つ multipart の `POST` なら
+/// 0.7 秒以内に作られ、`renameifexists`・同名の上書き（同じ fileid のまま 0 バイト）・UTF-8 の
+/// 名前も PUT と同じに振る舞う（実測）。名前は**ファイル部の `filename`** が使われ、クエリの
+/// `filename` は無視される（実測）。
+///
+/// `filename` の `"` と改行は HTML の multipart 符号化と同じく `%22` / `%0D` / `%0A` にする
+/// （区切りを壊さないため。Windows の名前にはどれも現れない）。
+pub(super) fn empty_upload_form(filename: &str) -> (String, Vec<u8>) {
+    const BOUNDARY: &str = "nextfiler-pcloud-empty-upload";
+    let escaped = filename
+        .replace('"', "%22")
+        .replace('\r', "%0D")
+        .replace('\n', "%0A");
+    let body = format!(
+        "--{BOUNDARY}\r\n\
+         Content-Disposition: form-data; name=\"file\"; filename=\"{escaped}\"\r\n\
+         Content-Type: application/octet-stream\r\n\
+         \r\n\
+         \r\n\
+         --{BOUNDARY}--\r\n"
+    );
+    (
+        format!("multipart/form-data; boundary={BOUNDARY}"),
+        body.into_bytes(),
+    )
+}
+
 pub(super) fn build_url(base: &str, method: &str, params: &[(&str, &str)]) -> String {
     let query = params
         .iter()
@@ -207,6 +238,20 @@ impl PCloudProvider {
         let url = build_url(base, method, params);
         let request = match put_body {
             None => http.client.get(url),
+            // 0 バイトは PUT で送らない（[`empty_upload_form`] 参照）。
+            Some([]) => {
+                let filename = params
+                    .iter()
+                    .find(|(k, _)| *k == "filename")
+                    .map(|(_, v)| *v)
+                    .unwrap_or_default();
+                let (content_type, form) = empty_upload_form(filename);
+                http.client
+                    .post(url)
+                    .header(reqwest::header::CONTENT_TYPE, content_type)
+                    .header(reqwest::header::CONTENT_LENGTH, form.len())
+                    .body(form)
+            }
             Some(bytes) => http
                 .client
                 .put(url)
@@ -226,7 +271,7 @@ impl PCloudProvider {
     /// - そのトークンのホストが解決済みなら**そこだけ**へ投げる。2094 / 1000 は
     ///   [`AppError::Unauthorized`]（再試行しない）。
     /// - 未解決なら候補を順に**実際の要求そのもの**で試し、認証失敗（2094 / 1000）なら次の
-    ///   候補へ進む。それ以外（成功・他のエラー）を返した候補をキャッシュして、その結果を返す。
+    ///   候補へ進む。それ以外を返したらその結果を返し、**成功したときだけ**その候補をキャッシュする。
     ///   全候補が認証失敗なら [`AppError::Unauthorized`]。リージョン違いは認証の段階で弾かれて
     ///   副作用が無いので、作成系の要求でもこの再試行は安全（実測 2026-10-20）。
     ///

@@ -1,5 +1,5 @@
 use super::models::UploadResponse;
-use super::provider::{build_url, check_result, read_json};
+use super::provider::{build_url, check_result, empty_upload_form, read_json};
 use crate::domain::error::AppError;
 use crate::infrastructure::async_utils::block_on_async;
 use std::fs::File;
@@ -157,20 +157,33 @@ async fn upload(
             ("nopartial", "1"),
         ],
     );
-    let stream = SpoolStream {
-        file,
-        remaining: len,
-        sent: 0,
-        progress,
-        cancel,
+    let request = if len == 0 {
+        // 0 バイトは PUT で送らない（長さ 0 の PUT はサーバーが約 2 分応答しない。
+        // `empty_upload_form` 参照）。空のファイル部を持つ multipart の POST で同じ fileid へ上書きする。
+        let (content_type, form) = empty_upload_form(&target.name);
+        target
+            .client
+            .post(url)
+            .header(reqwest::header::CONTENT_TYPE, content_type)
+            .header(reqwest::header::CONTENT_LENGTH, form.len())
+            .body(form)
+    } else {
+        let stream = SpoolStream {
+            file,
+            remaining: len,
+            sent: 0,
+            progress,
+            cancel,
+        };
+        target
+            .client
+            .put(url)
+            // 長さは必須。ストリームには長さが無いので明示する。
+            .header(reqwest::header::CONTENT_LENGTH, len)
+            .body(reqwest::Body::wrap_stream(stream))
     };
-    let resp = target
-        .client
-        .put(url)
+    let resp = request
         .bearer_auth(&target.token)
-        // 長さは必須。ストリームには長さが無いので明示する。
-        .header(reqwest::header::CONTENT_LENGTH, len)
-        .body(reqwest::Body::wrap_stream(stream))
         .send()
         .await
         .map_err(|e| AppError::PCloudError(format!("uploadfile: {e}")))?;

@@ -1265,7 +1265,7 @@ async fn create_file_is_exclusive() {
 
     let created = server
         .mock(
-            "PUT",
+            "POST",
             call(
                 "uploadfile",
                 &[
@@ -1284,7 +1284,7 @@ async fn create_file_is_exclusive() {
     // 既存がある名前: pCloud は `taken (2).txt` として別に作る。
     let renamed = server
         .mock(
-            "PUT",
+            "POST",
             call("uploadfile", &["folderid=3", "filename=taken.txt"]),
         )
         .with_status(200)
@@ -1329,26 +1329,99 @@ async fn create_file_is_exclusive() {
     no_cleanup.assert_async().await;
 }
 
-/// 0 バイトの作成は `Content-Length: 0` を**明示**する（reqwest は長さ 0 の本文に長さヘッダーを
-/// 付けないことがある。#1077 / #1080）。
+/// 0 バイトの作成は **PUT で送らず**、空のファイル部を持つ multipart の POST で送る。
+///
+/// 長さ 0 の `PUT uploadfile` はサーバーが約 2 分応答を返さない（2026-10-20 実測。実機検証で
+/// 新規ファイル作成が 2 分固まり、その間 pCloud の後続ジョブも待たされた）。名前はファイル部の
+/// `filename` が使われる（クエリの `filename` は無視される。実測）ので、そこへ入れること。
+/// 長さは明示する（reqwest は本文の長さヘッダーを付けないことがある。#1077 / #1080）。
 #[tokio::test]
-async fn upload_zero_bytes_sends_content_length_0() {
+async fn upload_zero_bytes_uses_multipart_post_not_put() {
     let (mut server, provider, client) = write_fixture().await;
-    let m = server
-        .mock("PUT", call("uploadfile", &["renameifexists=1"]))
-        .match_header("content-length", "0")
+    let (_, form) = super::provider::empty_upload_form("z.txt");
+    let post = server
+        .mock("POST", call("uploadfile", &["renameifexists=1"]))
+        .match_header(
+            "content-type",
+            Matcher::Regex(r"^multipart/form-data; boundary=".to_string()),
+        )
+        .match_header("content-length", form.len().to_string().as_str())
         .match_header("authorization", "Bearer dummy_token")
-        .match_body(Matcher::Exact(String::new()))
+        .match_body(Matcher::Regex(
+            r#"Content-Disposition: form-data; name="file"; filename="z\.txt"\r\n"#.to_string(),
+        ))
         .with_status(200)
         .with_body(upload_body(1, 0, "z.txt"))
         .expect(1)
+        .create_async()
+        .await;
+    let put = server
+        .mock("PUT", Matcher::Regex(r"^/uploadfile".to_string()))
+        .expect(0)
         .create_async()
         .await;
     provider
         .create_file(&http!(client), Path::new("pcloud://d0"), "z.txt")
         .await
         .expect("create_file");
-    m.assert_async().await;
+    post.assert_async().await;
+    put.assert_async().await;
+}
+
+/// 既存ファイルを 0 バイトへ上書きする書き込みも PUT でなく multipart の POST（同じ fileid への上書き。
+/// `renameifexists` を付けない）。
+#[test]
+fn open_write_of_zero_bytes_uses_multipart_post() {
+    let mut server = Server::new();
+    let _stat = server
+        .mock("GET", stat_pattern(22))
+        .with_status(200)
+        .with_body(file_meta(22, 300, "memo.txt"))
+        .create();
+    let post = server
+        .mock(
+            "POST",
+            Matcher::Regex(
+                r"^/uploadfile\?folderid=300&filename=memo\.txt&nopartial=1$".to_string(),
+            ),
+        )
+        .match_body(Matcher::Regex(r#"filename="memo\.txt""#.to_string()))
+        .with_status(200)
+        .with_body(upload_body(22, 300, "memo.txt"))
+        .expect(1)
+        .create();
+    let put = server
+        .mock("PUT", Matcher::Regex(r"^/uploadfile".to_string()))
+        .expect(0)
+        .create();
+
+    let fs = create_test_fs(&[server.url()]);
+    let mut writer = fs
+        .as_writable()
+        .expect("writable")
+        .open_write(Path::new("pcloud://f22"), Some(0), None, None)
+        .expect("open_write");
+    writer.flush().expect("flush");
+    post.assert();
+    put.assert();
+}
+
+/// 空ファイルの multipart 本文: 区切り・ファイル部・終端の形と、名前の `"` / 改行の符号化。
+#[test]
+fn empty_upload_form_has_one_empty_file_part() {
+    let (content_type, form) = super::provider::empty_upload_form("a\"b\r\nc.txt");
+    let boundary = content_type
+        .strip_prefix("multipart/form-data; boundary=")
+        .expect("boundary");
+    let body = String::from_utf8(form).expect("utf-8");
+    assert_eq!(
+        body,
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; \
+             filename=\"a%22b%0D%0Ac.txt\"\r\nContent-Type: application/octet-stream\r\n\r\n\r\n\
+             --{boundary}--\r\n"
+        )
+    );
 }
 
 /// 既存ファイルへの書き込みは `stat` で親と名前を得て、`PUT uploadfile?folderid=<親>&filename=<名前>`

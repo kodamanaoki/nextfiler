@@ -196,7 +196,7 @@ pCloud は失敗でも **HTTP 200** を返す。判定は本文の `result`（�
 | メタデータ | `get_metadata` | `stat`（ファイル）／`listfolder?nofiles=1`（フォルダー） |
 | ダウンロード | `open_read` | `getfilelink?fileid=` → `https://<hosts[0]><path>` を**認証ヘッダー無し**で GET（`Range` に 206） |
 | フォルダー作成 | `create_dir` | `createfolder?folderid=&name=` → `pcloud://d<folderid>` |
-| ファイル作成 | `create_file` | `PUT uploadfile?folderid=&filename=&nopartial=1&renameifexists=1`（0 バイト・`Content-Length: 0`）。返った名前が要求名と違えば別名ファイルを `deletefile` で消して `AlreadyExists` |
+| ファイル作成 | `create_file` | `POST uploadfile?folderid=&nopartial=1&renameifexists=1`（0 バイトなので空のファイル部 1 つの multipart。§7.3）。返った名前が要求名と違えば別名ファイルを `deletefile` で消して `AlreadyExists` |
 | アップロード（上書き） | `open_write` | `stat` で親と名前を得て `PUT uploadfile?folderid=<親>&filename=<名前>&nopartial=1`（同じ fileid へ上書き） |
 | 改名 | `rename` | `renamefile?fileid=&toname=&noover=1`／`renamefolder?folderid=&toname=&noover=1` |
 | 移動 | `move_one` | `renamefile?fileid=&tofolderid=&noover=1[&toname=]`／`renamefolder?folderid=&tofolderid=&noover=1[&toname=]` |
@@ -221,8 +221,14 @@ pCloud は失敗でも **HTTP 200** を返す。判定は本文の `result`（�
 
 ### 7.3 アップロード
 
-- 本文は**ファイルの生バイト**（multipart でない）。`Content-Length` が必須で、0 バイトも `Content-Length: 0` を明示する
-  （reqwest は長さ 0 の本文に長さヘッダーを付けないことがある。#1077 / #1080）。
+- 本文は**ファイルの生バイト**（multipart でない）。`Content-Length` が必須で明示する
+  （reqwest は本文の長さヘッダーを付けないことがある。#1077 / #1080）。
+- **0 バイトだけは `PUT` で送らない。** 長さ 0 の `PUT uploadfile` はサーバーが**約 2 分応答を返さない**
+  （ファイルはその後で作られる。実機検証で新規ファイル作成が 2 分固まり、その間 pCloud の後続ジョブも待たされて発覚）。
+  本文の無い `POST` は即 200 だが何も作らない。**空のファイル部 1 つを持つ `multipart/form-data` の `POST`** なら
+  0.7 秒以内に作られ、`renameifexists`・同名の上書き（同じ fileid のまま 0 バイト）・UTF-8 の名前も `PUT` と同じに振る舞う。
+  名前は**ファイル部の `filename`** が使われ、クエリの `filename` は無視される（2026-10-20 実測）。
+  `create_file` と、0 バイトへの上書き（`PCloudWriter` の `flush`）の両方がこの形で送る（`empty_upload_form`）。
 - `PCloudWriter` は書き込みを一時ファイル（`tempfile::tempfile()`）へ溜め、**明示的な `flush`** で長さを確定して 1 回の PUT として送る。
   `size_hint` は当てにならず、チャンク転送は使えないため。進捗は送ったバイト数、キャンセルは 64KiB の塊の境界で確認する。
 - **`Drop` では送らない**。書き込み前に中断された経路で空の本文を送ると、上書き対象の既存ファイルが 0 バイトになる。
@@ -264,7 +270,7 @@ HTTP の async は Tokio で同期の `FileSystem` 契約へ橋渡しする。`o
 | `copyfile` | `noover=1` で既存があれば 2004。付けないと上書き。`mtime` 無しのコピーは modified=今 | `noover=1` と、出所の更新日時を `mtime` で載せる |
 | `copyfolder` | **`toname` を無視し、同名フォルダーがあると中身を混ぜる** | 使わない。`copies_folders() == false` で `copy_tree` に任せる |
 | `uploadfile` | **同名があれば同じ fileid のまま上書き**（中身・modified・created が新しくなる）。`renameifexists=1` で上書きせず `a (2).txt` のような別名で作る。`mtime` を付けると modified（と created）がその値になる。応答の `metadata` / `fileids` は**配列** | `create_file` は `renameifexists=1`＋別名なら片付けて断る。`open_write` は同名上書きを利用して同じ fileid を保つ |
-| 本文 | multipart でなく生バイト。`Content-Length` 必須（0 バイトも `Content-Length: 0` で通る） | §7.3 |
+| 本文 | multipart でなく生バイト。`Content-Length` 必須。**長さ 0 の `PUT` は約 2 分応答が無い** → 0 バイトは空のファイル部の multipart `POST` | §7.3 |
 | 名前 | **大文字小文字を区別する**（`a.txt` と `A.TXT`、`dirA` と `DIRA` が同じフォルダーに共存）。UTF-8 はそのまま往復。`/` は 2001、`:` `*` は通る | `NameEquivalence::Exact` |
 | `listfolder` | ページング無し（全件一括）。存在しない folderid は 2005 | カーソルは常に `None` |
 | `getfilelink` | `{hosts, path, expires}`。`https://<hosts[0]><path>` を**認証ヘッダー無し**で GET すると本体。`Range` に 206 | `reader.rs` |
