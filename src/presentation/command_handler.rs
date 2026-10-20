@@ -103,6 +103,26 @@ pub const MARK_CONSUMING_COMMANDS: &[(usize, MarkTarget)] = &[
     (menu::IDM_FILE_UNBLOCK, MarkTarget::ListOnly),
 ];
 
+/// ツリーが出ているときだけ実行するコマンド（#2742）。
+///
+/// どれもレジストリでは `enabled: is_tree_visible` だが、`enabled` が効くのはメニューと
+/// パレットの**表示**だけで、`[keybindings]` や `steps` から届く実行は可否を見ない。隠れた
+/// ツリーに作用すると、絞り込みは見えない入力欄へ打鍵を吸わせ（#1447 の対策が入口側で
+/// 効かない）、折りたたみ・展開は終了時に `expanded_tree_nodes` へ保存されて次の起動まで残る。
+///
+/// 門番は [`MARK_CONSUMING_COMMANDS`] と同じく `WM_COMMAND` の合流点に 1 つだけ置く。
+/// `enabled` を実行時に評価する汎用の関門にはしない——全コマンドの実行可否が変わるうえ、
+/// `command_context` が埋めない欄を読む述語を巻き込む（#1468 の罠）。表とレジストリの
+/// ずれは `tree_visible_gate_matches_the_registry`（`tests.rs`）が見張る。
+pub const TREE_VISIBLE_COMMANDS: &[usize] = &[
+    menu::IDM_TREE_REVEAL_CURRENT,
+    menu::IDM_TREE_COLLAPSE_ALL,
+    menu::IDM_TREE_COLLAPSE_OTHERS,
+    menu::IDM_TREE_FILTER,
+    // `TreeController::toggle_lock` も入口で同じ検査を持つ（テストから直に呼ばれる経路の分）。
+    menu::IDM_TREE_LOCK,
+];
+
 /// [`MARK_CONSUMING_COMMANDS`] の各コマンドが**対象をどこから採るか**（#1484）。
 ///
 /// ツリーにフォーカスがあるときの扱いがこれで変わる。**「フォーカスがツリーなら素通り」を
@@ -239,6 +259,11 @@ macro_rules! command_chain {
                 let id = (wparam.0 as u32) & 0xFFFF;
                 let code = ((wparam.0 >> 16) as u32) & 0xFFFF;
 
+                // 隠れたツリーへ作用するコマンドの門番（#2742）。何もせず返す。
+                if !Self::passes_tree_visibility_gate(state, id as usize) {
+                    return LRESULT(0);
+                }
+
                 // 直前のマークの控え（#1394）。門番と同じ表・同じフォーカス判定で「この操作が
                 // 一覧のマークを消費するか」を決める——別の表を持つと片方だけ直される。門番より
                 // **前**に置くのは、門番がカーソル行をマークへ読み替えた後に控えると、利用者が
@@ -279,6 +304,14 @@ command_chain! {
 }
 
 impl CommandHandler {
+    /// [`TREE_VISIBLE_COMMANDS`] のコマンドは、ツリーが出ていなければ通さない（#2742）。
+    ///
+    /// 見るのは `LayoutState::show_tree_view` の直読みだけ。`command_context` を組んで
+    /// `enabled` を評価する形にすると、述語が読む欄の埋め方に門番が依存する（#1468）。
+    fn passes_tree_visibility_gate(state: &WindowState, id: usize) -> bool {
+        state.ui.layout_state.show_tree_view || !TREE_VISIBLE_COMMANDS.contains(&id)
+    }
+
     /// マークが 1 件も無いまま [`MARK_CONSUMING_COMMANDS`] のコマンドが来たときの門番（#1484）。
     ///
     /// `false` を返したらコマンドは実行されない。**設定を解くのは、チェックが 1 件も無いと
