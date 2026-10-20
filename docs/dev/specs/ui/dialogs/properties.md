@@ -299,7 +299,7 @@ reparse point（ジャンクション / シンボリックリンク）に対し�
 | ローカル | `All`（作成/更新/アクセス） | `CreateFileW` + `SetFileTime`（`local_filesystem/crud.rs`） |
 | Google Drive | `ModifiedOnly`（更新日時のみ） | `PATCH /files/{id}` `{ "modifiedTime": ... }` |
 | Box | `ModifiedOnly`（更新日時のみ） | `PUT /files\|folders/{id}` `{ "content_modified_at": ... }`（#1847。`web_link` だけは `Unsupported`） |
-| pCloud | `ModifiedOnly`（更新日時のみ） | 自分自身への `copyfile`（`fileid` / `tofolderid=<親>` / `toname=<自分の名前>` / `mtime`。`noover` は付けない。fileid は変わらないが created は「今」になるため作成日時は動かせない。#2534、[pCloud 仕様](../../filesystem/pcloud.md)） |
+| pCloud | `ModifiedOnly`（更新日時のみ） | 自分自身への `copyfile`（`fileid` / `tofolderid=<親>` / `toname=<自分の名前>` / `mtime`。`noover` は付けない。`ctime` に `stat` の作成日時を渡し直して作成日時を保つ。fileid は変わらない。#2534、[pCloud 仕様](../../filesystem/pcloud.md)） |
 | SFTP | `ModifiedOnly`（更新日時のみ） | `SSH_FXP_SETSTAT`（#1828） |
 | FTP / FTPS | `ModifiedOnly`（更新日時のみ） | `MFMT`（#1828。**任意拡張**なので後述） |
 | ZIP 書庫の中 | `ModifiedOnly`（更新日時のみ） | 書庫のエントリの更新日時（DOS 日時 / 拡張フィールド）を書き換える（`archive_filesystem/writable.rs`、#1477。書き込み可なのは物理書庫の ZIP だけ） |

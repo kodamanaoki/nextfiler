@@ -204,7 +204,7 @@ pCloud は失敗でも **HTTP 200** を返す。判定は本文の `result`（�
 | コピー（フォルダー） | 共通層の `copy_tree` | `createfolder` で器を作り、配下を `copyfile` で 1 件ずつ（`copyfolder` は使わない） |
 | 削除 | `delete_one` | `deletefile?fileid=`／`deletefolderrecursive?folderid=`（どちらもごみ箱行き） |
 | 空フォルダー削除 | `remove_empty_dir` | `deletefolder?folderid=`（空でなければ 2006） |
-| 更新日時の変更 | `update_modified_time` | 自分自身への `copyfile`（`fileid`, `tofolderid=<親>`, `toname=<自分の名前>`, `mtime`。親と名前は `stat`。**`noover` は付けない**） |
+| 更新日時の変更 | `update_modified_time` | 自分自身への `copyfile`（`fileid`, `tofolderid=<親>`, `toname=<自分の名前>`, `mtime`, `ctime=<元の作成日時>`。親・名前・作成日時は `stat`。**`noover` は付けない**） |
 | 属性変更 | `set_attributes` | ❌ 非サポート（`Unsupported`） |
 
 ### 7.2 衝突の扱い
@@ -243,7 +243,7 @@ pCloud は失敗でも **HTTP 200** を返す。判定は本文の `result`（�
 | `copies_folders` | `false` | `copyfolder` は `toname` を無視し同名フォルダーへ中身を混ぜる。共通層が器の作成＋配下 1 件ずつのコピーに置き換える |
 | `deletes_permanently` | `false` | `deletefile` / `deletefolderrecursive` はごみ箱行き |
 | `trashes_restorably` | `false` | ごみ箱の一覧・復元 API は OAuth トークンでは 1000 で使えない。`trash_one` / `untrash_one` は実装しない |
-| `timestamp_change_support` | `ModifiedOnly` | 更新日時だけ変えられる（自己コピー）。作成日時は動かせない（自己コピーは created を「今」にする） |
+| `timestamp_change_support` | `ModifiedOnly` | 更新日時だけ変えられる（自己コピー）。作成日時を指定の値にする操作は宣言しない（自己コピーでは `stat` の作成日時を `ctime` で渡し直して保つだけ） |
 | `server_side_ops_preserve_modified_time` | `false`（既定） | `copyfile` は `mtime` を載せないと modified がコピー時刻になるので、出所の日時を引いて載せる。改名・移動は日時を使わない（§8） |
 | `set_attributes` | `Err(Unsupported)` | pCloud に属性の概念が無い |
 | `name_equivalence` | `Exact` | 大文字小文字を区別する |
@@ -274,7 +274,7 @@ HTTP の async は Tokio で同期の `FileSystem` 契約へ橋渡しする。`o
 | 名前 | **大文字小文字を区別する**（`a.txt` と `A.TXT`、`dirA` と `DIRA` が同じフォルダーに共存）。UTF-8 はそのまま往復。`/` は 2001、`:` `*` は通る | `NameEquivalence::Exact` |
 | `listfolder` | ページング無し（全件一括）。存在しない folderid は 2005 | カーソルは常に `None` |
 | `getfilelink` | `{hosts, path, expires}`。`https://<hosts[0]><path>` を**認証ヘッダー無し**で GET すると本体。`Range` に 206 | `reader.rs` |
-| 自分自身への `copyfile` | `fileid=X&tofolderid=<親>&toname=<自分の名前>&mtime=T` で **modified を T に変えられる**（fileid は変わらない。ただし created は今になる）。`noover` を付けると自分と衝突して 2004 | `update_modified_time` |
+| 自分自身への `copyfile` | `fileid=X&tofolderid=<親>&toname=<自分の名前>&mtime=T` で **modified を T に変えられる**（fileid は変わらない）。**`ctime` を渡さないと created が今になる** → `stat` で得た作成日時を `ctime` で渡し直すと保たれる（2026-10-21 実測。PR #2747 レビュー P2）。`noover` を付けると自分と衝突して 2004 | `update_modified_time` |
 | 改名での modified | 改名で modified は変わらない | `rename` / `move_one` は `modified` 引数を使わない（`ModifiedOnly` 宣言で出所日時を引かれても無視する） |
 | 削除 | `deletefile` / `deletefolderrecursive` はごみ箱行き（成功は result 0、再削除は 2009）。`deletefolder` は空でなければ 2006 | 削除は `deletes_permanently() == false` |
 | ごみ箱 API | `trash_list` / `listtokens` などは **OAuth トークンでは 1000** で使えない | ごみ箱からの復元は対象外 |

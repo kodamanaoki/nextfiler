@@ -1658,9 +1658,11 @@ async fn update_modified_time_uses_self_copyfile_with_mtime() {
     let copy = server
         .mock(
             "GET",
-            // 完全一致: `noover` を含む綴りは別物として弾く。
+            // 完全一致: `noover` を含む綴りは別物として弾く。`ctime` は `stat` の作成日時
+            // （`file_meta` の 1699174923）——渡さないと自己コピーが作成日時を「今」にして、
+            // 更新日時だけの変更で作成日時まで失う（PR #2747 レビュー P2）。
             Matcher::Regex(
-                r"^/copyfile\?fileid=22&tofolderid=300&toname=memo\.txt&mtime=981173106$"
+                r"^/copyfile\?fileid=22&tofolderid=300&toname=memo\.txt&mtime=981173106&ctime=1699174923$"
                     .to_string(),
             ),
         )

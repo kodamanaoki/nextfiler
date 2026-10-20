@@ -848,19 +848,23 @@ impl CloudProvider for PCloudProvider {
         let parent = meta.parentfolderid.ok_or_else(|| {
             AppError::PCloudError("stat: response has no parentfolderid".to_string())
         })?;
-        self.api_call(
-            http,
-            "copyfile",
-            &[
-                ("fileid", &number),
-                ("tofolderid", &parent.to_string()),
-                ("toname", &meta.name),
-                ("mtime", &secs),
-            ],
-            &subject,
-        )
-        .await
-        .map(|_| ())
+        let parent = parent.to_string();
+        // 自己コピーは `ctime` を渡さないと作成日時を「今」にする。更新日時だけの変更で作成日時まで
+        // 失うと Undo でも戻らない（Undo は変えた種別の旧値しか記録しない）ので、`stat` で得た
+        // 作成日時を `ctime` で渡し直す（`ctime` は `mtime` と併用。2026-10-21 実測で created 不変）。
+        let ctime = meta.created.map(|c| c.max(0).to_string());
+        let mut params: Vec<(&str, &str)> = vec![
+            ("fileid", &number),
+            ("tofolderid", &parent),
+            ("toname", &meta.name),
+            ("mtime", &secs),
+        ];
+        if let Some(ctime) = ctime.as_deref() {
+            params.push(("ctime", ctime));
+        }
+        self.api_call(http, "copyfile", &params, &subject)
+            .await
+            .map(|_| ())
     }
 
     /// pCloud は名前の**大文字小文字を区別する**（`a.txt` と `A.TXT`、`dirA` と `DIRA` が
