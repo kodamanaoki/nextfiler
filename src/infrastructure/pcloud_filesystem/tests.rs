@@ -1550,8 +1550,7 @@ async fn remove_empty_dir_uses_deletefolder() {
     let err = provider
         .remove_empty_dir(&http, Path::new("pcloud://d9"))
         .await
-        .err()
-        .expect("2006");
+        .expect_err("2006");
     assert!(
         matches!(&err, AppError::PCloudError(m) if m.contains("2006")),
         "{err:?}"
@@ -1559,8 +1558,7 @@ async fn remove_empty_dir_uses_deletefolder() {
     let err = provider
         .remove_empty_dir(&http, Path::new("pcloud://f1"))
         .await
-        .err()
-        .expect("file id");
+        .expect_err("file id");
     assert!(matches!(err, AppError::PathNotFound(_)), "{err:?}");
     ok.assert_async().await;
     full.assert_async().await;
