@@ -94,6 +94,13 @@ pub struct MetadataResponse {
     pub metadata: PCloudEntry,
 }
 
+/// `uploadfile` の応答（`result == 0` のとき）。`metadata` は**配列**（実測）。
+#[derive(Deserialize, Debug)]
+pub struct UploadResponse {
+    #[serde(default)]
+    pub metadata: Vec<PCloudEntry>,
+}
+
 /// `getfilelink` の応答。`https://{hosts[0]}{path}` を**認証ヘッダー無しで** GET する。
 #[derive(Deserialize, Debug)]
 pub struct FileLink {

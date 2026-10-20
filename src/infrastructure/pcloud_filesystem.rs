@@ -15,6 +15,7 @@ use crate::infrastructure::rest_cloud_filesystem::RestCloudFileSystem;
 pub mod models;
 pub mod provider;
 pub(crate) mod reader;
+pub(crate) mod writer;
 
 #[cfg(test)]
 #[path = "pcloud_filesystem/tests.rs"]

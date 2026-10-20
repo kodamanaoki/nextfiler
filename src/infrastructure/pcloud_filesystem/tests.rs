@@ -16,15 +16,21 @@
 use super::*;
 use crate::domain::auth::ServiceType;
 use crate::domain::error::AppError;
-use crate::domain::file_system::{FileSystem, FileType, NameEquivalence, collect_directory};
+use crate::domain::file_system::{
+    EmptyDirRemoval, FileSystem, FileType, NameEquivalence, TimestampSupport, WritableFileSystem,
+    collect_directory,
+};
 use crate::domain::virtual_path::VirtualPath;
 use crate::infrastructure::rest_cloud_filesystem::{CloudHttp, CloudProvider};
 use crate::infrastructure::rest_cloud_test_support;
 use crate::tests::mocks::cloud_auth_mock::auth_service_with_token;
 use mockito::{Matcher, Server};
 use models::{IdKind, extract_id, parse_id};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 // ─── 共通ヘルパー ─────────────────────────────────────────────────────────────
@@ -929,57 +935,7 @@ async fn timestamp_declaration_matches_implementation() {
     .await;
 }
 
-/// 書き込み系は M3 (#2534) まで `Unsupported` を返す仮実装で、**要求は 1 本も飛ばさない**。
-/// M3 で実装した時点でこのテストは書き込み系の契約テストへ置き換える。
-#[tokio::test]
-async fn write_operations_are_unsupported_until_m3() {
-    let mut server = Server::new_async().await;
-    let untouched = server
-        .mock("GET", Matcher::Any)
-        .with_status(200)
-        .with_body(r#"{"result":0}"#)
-        .expect(0)
-        .create_async()
-        .await;
-
-    let provider = provider_with_hosts(&[server.url()]);
-    let client = client();
-    let http = http!(client);
-    let dir = Path::new("pcloud://d0");
-    let file = Path::new("pcloud://f1");
-
-    assert!(matches!(
-        provider.create_dir(&http, dir, "x").await,
-        Err(AppError::Unsupported)
-    ));
-    assert!(matches!(
-        provider.create_file(&http, dir, "x").await,
-        Err(AppError::Unsupported)
-    ));
-    assert!(matches!(
-        provider.rename(&http, file, "y", None).await,
-        Err(AppError::Unsupported)
-    ));
-    assert!(matches!(
-        provider.delete_one(&http, file).await,
-        Err(AppError::Unsupported)
-    ));
-    assert!(matches!(
-        provider.copy_one(&http, file, dir, None, None).await,
-        Err(AppError::Unsupported)
-    ));
-    assert!(matches!(
-        provider.move_one(&http, file, dir, None, None).await,
-        Err(AppError::Unsupported)
-    ));
-    assert!(matches!(
-        provider.open_write(&http, file, None, None, None),
-        Err(AppError::Unsupported)
-    ));
-    untouched.assert_async().await;
-}
-
-/// 既定の候補は `PCLOUD_API_HOSTS`（`https://` 付き）で、`base_url()` は先頭を返す。
+/// 既定の候補は `PCLOUD_API_HOSTS`（`https://` 付き）で、`base_url()` は空（固定なし）。
 #[test]
 fn default_hosts_are_the_two_regions_with_https() {
     let provider = PCloudProvider::create();
@@ -990,5 +946,748 @@ fn default_hosts_are_the_two_regions_with_https() {
             "https://eapi.pcloud.com".to_string()
         ]
     );
-    assert_eq!(provider.base_url(), "https://api.pcloud.com");
+    // `base_url()` は空（＝固定なし）。リージョンは `api_call` がトークンごとに決める。
+    assert_eq!(provider.base_url(), "");
+}
+
+// ─── M3: 書き込み系 ───────────────────────────────────────────────────────────
+
+const OK: &str = r#"{"result":0}"#;
+
+/// `/{method}?…` で、クエリに `parts`（`k=v`）が**すべて**含まれる要求にだけ一致する。
+fn call(method: &str, parts: &[&str]) -> Matcher {
+    let mut all = vec![Matcher::Regex(format!(r"^/{method}\?"))];
+    for part in parts {
+        all.push(Matcher::Regex(format!(r"[?&]{}(&|$)", regex::escape(part))));
+    }
+    Matcher::AllOf(all)
+}
+
+fn file_meta(file_id: u64, parent: u64, name: &str) -> String {
+    format!(
+        r#"{{"result":0,"metadata":{{"id":"f{file_id}","name":"{name}","isfolder":false,
+        "fileid":{file_id},"parentfolderid":{parent},"size":5,"modified":1704193445,"created":1699174923}}}}"#
+    )
+}
+
+fn upload_body(file_id: u64, parent: u64, name: &str) -> String {
+    format!(
+        r#"{{"result":0,"fileids":[{file_id}],"metadata":[{{"id":"f{file_id}","name":"{name}",
+        "isfolder":false,"fileid":{file_id},"parentfolderid":{parent},"size":0}}]}}"#
+    )
+}
+
+/// 書き込みの provider レベルテストの下ごしらえ。
+async fn write_fixture() -> (mockito::ServerGuard, PCloudProvider, reqwest::Client) {
+    let server = Server::new_async().await;
+    let provider = provider_with_hosts(&[server.url()]);
+    (server, provider, client())
+}
+
+/// **黙って上書きする退行を捕まえる。** `renamefile` は `noover=1` が無いと同名の既存ファイルを
+/// 黙って上書きする（応答に `deletedfileid`。実測 2026-10-20）。ファイルもフォルダーも付ける。
+#[tokio::test]
+async fn rename_sends_noover() {
+    let (mut server, provider, client) = write_fixture().await;
+    let file = server
+        .mock(
+            "GET",
+            call("renamefile", &["fileid=5", "toname=b.txt", "noover=1"]),
+        )
+        .with_status(200)
+        .with_body(OK)
+        .expect(1)
+        .create_async()
+        .await;
+    let folder = server
+        .mock(
+            "GET",
+            call(
+                "renamefolder",
+                &["folderid=8", "toname=new%20dir", "noover=1"],
+            ),
+        )
+        .with_status(200)
+        .with_body(OK)
+        .expect(1)
+        .create_async()
+        .await;
+
+    let http = http!(client);
+    provider
+        .rename(&http, Path::new("pcloud://f5"), "b.txt", None)
+        .await
+        .expect("file rename");
+    provider
+        .rename(&http, Path::new("pcloud://d8"), "new dir", None)
+        .await
+        .expect("folder rename");
+    file.assert_async().await;
+    folder.assert_async().await;
+}
+
+/// 移動も同じ: `tofolderid` を伴う `renamefile` / `renamefolder` に `noover=1`。
+#[tokio::test]
+async fn move_sends_noover() {
+    let (mut server, provider, client) = write_fixture().await;
+    let file = server
+        .mock(
+            "GET",
+            call(
+                "renamefile",
+                &["fileid=5", "tofolderid=9", "noover=1", "toname=c.txt"],
+            ),
+        )
+        .with_status(200)
+        .with_body(OK)
+        .expect(1)
+        .create_async()
+        .await;
+    let folder = server
+        .mock(
+            "GET",
+            call("renamefolder", &["folderid=8", "tofolderid=9", "noover=1"]),
+        )
+        .with_status(200)
+        .with_body(OK)
+        .expect(1)
+        .create_async()
+        .await;
+
+    let http = http!(client);
+    provider
+        .move_one(
+            &http,
+            Path::new("pcloud://f5"),
+            Path::new("pcloud://d9"),
+            Some("c.txt"),
+            None,
+        )
+        .await
+        .expect("file move");
+    provider
+        .move_one(&http, Path::new("pcloud://d8"), Path::new("d9"), None, None)
+        .await
+        .expect("folder move");
+    file.assert_async().await;
+    folder.assert_async().await;
+}
+
+/// 2004（既存）は、Box の `item_name_in_use` / Dropbox の `path/conflict` と同じ
+/// `AppError::AlreadyExists` になり、載るのは衝突した**名前**。改名・移動・コピー・フォルダー作成
+/// のすべてで。
+#[tokio::test]
+async fn rename_conflict_2004_maps_to_existing_error() {
+    let (mut server, provider, client) = write_fixture().await;
+    let _m = server
+        .mock("GET", Matcher::Any)
+        .with_status(200)
+        .with_body(r#"{"result":2004,"error":"File or folder already exists."}"#)
+        .create_async()
+        .await;
+
+    let http = http!(client);
+    let f = Path::new("pcloud://f5");
+    let d = Path::new("pcloud://d9");
+    let is_existing = |r: Result<(), AppError>, name: &str| {
+        assert!(
+            matches!(&r, Err(AppError::AlreadyExists(n)) if n == name),
+            "AlreadyExists({name}) を期待: {r:?}"
+        );
+    };
+    is_existing(provider.rename(&http, f, "b.txt", None).await, "b.txt");
+    is_existing(provider.rename(&http, d, "dir", None).await, "dir");
+    is_existing(
+        provider.move_one(&http, f, d, Some("m.txt"), None).await,
+        "m.txt",
+    );
+    is_existing(
+        provider.copy_one(&http, f, d, Some("c.txt"), None).await,
+        "c.txt",
+    );
+    let created = provider.create_dir(&http, d, "made").await;
+    assert!(
+        matches!(&created, Err(AppError::AlreadyExists(n)) if n == "made"),
+        "{created:?}"
+    );
+}
+
+/// `copyfile` は `noover=1`（付けないと上書き）。`modified` があれば `mtime=<Unix 秒>`、
+/// `new_name` があれば `toname`。`modified` が無ければ `mtime` は送らない。
+#[tokio::test]
+async fn copy_file_sends_noover_and_mtime() {
+    let (mut server, provider, client) = write_fixture().await;
+    let with_mtime = server
+        .mock(
+            "GET",
+            call(
+                "copyfile",
+                &[
+                    "fileid=5",
+                    "tofolderid=9",
+                    "noover=1",
+                    "toname=c.txt",
+                    "mtime=981173106",
+                ],
+            ),
+        )
+        .with_status(200)
+        .with_body(OK)
+        .expect(1)
+        .create_async()
+        .await;
+    let without_mtime = server
+        .mock(
+            "GET",
+            // `mtime` を含まない完全一致（`modified` が無ければ送らない）。
+            Matcher::Regex(r"^/copyfile\?fileid=6&tofolderid=9&noover=1$".to_string()),
+        )
+        .with_status(200)
+        .with_body(OK)
+        .expect(1)
+        .create_async()
+        .await;
+
+    let http = http!(client);
+    let when = SystemTime::UNIX_EPOCH + Duration::from_secs(981_173_106);
+    provider
+        .copy_one(
+            &http,
+            Path::new("pcloud://f5"),
+            Path::new("pcloud://d9"),
+            Some("c.txt"),
+            Some(when),
+        )
+        .await
+        .expect("copy with mtime");
+    provider
+        .copy_one(&http, Path::new("pcloud://f6"), Path::new("d9"), None, None)
+        .await
+        .expect("copy without mtime");
+    with_mtime.assert_async().await;
+    without_mtime.assert_async().await;
+
+    // フォルダーは受けない（`copies_folders()` が偽で共通層が器の作成＋1 件ずつに置き換える）。
+    let err = provider
+        .copy_one(&http, Path::new("pcloud://d5"), Path::new("d9"), None, None)
+        .await
+        .expect_err("folder copy");
+    assert!(matches!(err, AppError::Unsupported), "{err:?}");
+    assert!(!provider.copies_folders());
+}
+
+/// フォルダーのコピーは `copyfolder`（`toname` を無視し、同名フォルダーがあると中身を混ぜる）を
+/// **使わず**、`createfolder` で器を作って配下を `copyfile` で 1 件ずつ運ぶ。
+#[test]
+fn copy_folder_uses_tree_copy_not_copyfolder() {
+    let mut server = Server::new();
+    // 宛先（d0）の列挙: 衝突なし。
+    let _dest = server
+        .mock("GET", listfolder_pattern(0))
+        .with_status(200)
+        .with_body(r#"{"result":0,"metadata":{"id":"d0","name":"/","isfolder":true,"folderid":0,"contents":[]}}"#)
+        .create();
+    // 出所のメタデータ（フォルダー判別）。
+    let _src_meta = server
+        .mock("GET", listfolder_nofiles_pattern(10))
+        .with_status(200)
+        .with_body(
+            r#"{"result":0,"metadata":{"id":"d10","name":"proj","isfolder":true,"folderid":10,
+            "parentfolderid":0,"modified":1700000100}}"#,
+        )
+        .create();
+    // 出所の配下: ファイル 1 件。
+    let _src_children = server
+        .mock("GET", listfolder_pattern(10))
+        .with_status(200)
+        .with_body(
+            r#"{"result":0,"metadata":{"id":"d10","name":"proj","isfolder":true,"folderid":10,
+            "contents":[{"id":"f20","name":"a.txt","isfolder":false,"fileid":20,"size":3,
+                         "modified":1704193445,"created":1699174923}]}}"#,
+        )
+        .create();
+    let create = server
+        .mock("GET", call("createfolder", &["folderid=0", "name=proj"]))
+        .with_status(200)
+        .with_body(
+            r#"{"result":0,"metadata":{"id":"d50","name":"proj","isfolder":true,"folderid":50,
+            "parentfolderid":0}}"#,
+        )
+        .expect(1)
+        .create();
+    let copy_file = server
+        .mock(
+            "GET",
+            call(
+                "copyfile",
+                &["fileid=20", "tofolderid=50", "noover=1", "mtime=1704193445"],
+            ),
+        )
+        .with_status(200)
+        .with_body(OK)
+        .expect(1)
+        .create();
+    let copyfolder = server
+        .mock("GET", Matcher::Regex(r"^/copyfolder".to_string()))
+        .with_status(200)
+        .with_body(OK)
+        .expect(0)
+        .create();
+
+    let fs = create_test_fs(&[server.url()]);
+    let ui = crate::tests::mocks::FixedChoiceDelegate(crate::domain::job_ui::OverwriteChoice::Skip);
+    let mut conflict = crate::domain::job_ui::ConflictResolver::new(&ui, false);
+    let names = vec!["proj".to_string()];
+    fs.copy_items(
+        &[PathBuf::from("pcloud://d10")],
+        Some(&names),
+        None,
+        Path::new("pcloud://d0"),
+        None,
+        &mut conflict,
+        None,
+        None,
+    )
+    .expect("folder copy");
+
+    create.assert();
+    copy_file.assert();
+    copyfolder.assert();
+}
+
+/// `create_file` は**既存を変えない**。`uploadfile` は同名があると同じ fileid のまま上書きする
+/// ので `renameifexists=1` で別名に逃がし、別名になったら片付けて `AlreadyExists` を返す。
+#[tokio::test]
+async fn create_file_is_exclusive() {
+    let (mut server, provider, client) = write_fixture().await;
+    assert!(provider.supports_exclusive_create());
+    assert!(provider.requires_create_before_write());
+
+    let created = server
+        .mock(
+            "PUT",
+            call(
+                "uploadfile",
+                &[
+                    "folderid=3",
+                    "filename=new.txt",
+                    "nopartial=1",
+                    "renameifexists=1",
+                ],
+            ),
+        )
+        .with_status(200)
+        .with_body(upload_body(77, 3, "new.txt"))
+        .expect(1)
+        .create_async()
+        .await;
+    // 既存がある名前: pCloud は `taken (2).txt` として別に作る。
+    let renamed = server
+        .mock(
+            "PUT",
+            call("uploadfile", &["folderid=3", "filename=taken.txt"]),
+        )
+        .with_status(200)
+        .with_body(upload_body(78, 3, "taken (2).txt"))
+        .expect(1)
+        .create_async()
+        .await;
+    let cleanup = server
+        .mock("GET", call("deletefile", &["fileid=78"]))
+        .with_status(200)
+        .with_body(OK)
+        .expect(1)
+        .create_async()
+        .await;
+    // 成功した名前のほうは片付けない。
+    let no_cleanup = server
+        .mock("GET", call("deletefile", &["fileid=77"]))
+        .with_status(200)
+        .with_body(OK)
+        .expect(0)
+        .create_async()
+        .await;
+
+    let http = http!(client);
+    let path = provider
+        .create_file(&http, Path::new("pcloud://d3"), "new.txt")
+        .await
+        .expect("fresh name");
+    assert_eq!(path, Path::new("pcloud://f77"));
+
+    let err = provider
+        .create_file(&http, Path::new("pcloud://d3"), "taken.txt")
+        .await
+        .expect_err("既存の名前");
+    assert!(
+        matches!(&err, AppError::AlreadyExists(n) if n == "taken.txt"),
+        "{err:?}"
+    );
+    created.assert_async().await;
+    renamed.assert_async().await;
+    cleanup.assert_async().await;
+    no_cleanup.assert_async().await;
+}
+
+/// 0 バイトの作成は `Content-Length: 0` を**明示**する（reqwest は長さ 0 の本文に長さヘッダーを
+/// 付けないことがある。#1077 / #1080）。
+#[tokio::test]
+async fn upload_zero_bytes_sends_content_length_0() {
+    let (mut server, provider, client) = write_fixture().await;
+    let m = server
+        .mock("PUT", call("uploadfile", &["renameifexists=1"]))
+        .match_header("content-length", "0")
+        .match_header("authorization", "Bearer dummy_token")
+        .match_body(Matcher::Exact(String::new()))
+        .with_status(200)
+        .with_body(upload_body(1, 0, "z.txt"))
+        .expect(1)
+        .create_async()
+        .await;
+    provider
+        .create_file(&http!(client), Path::new("pcloud://d0"), "z.txt")
+        .await
+        .expect("create_file");
+    m.assert_async().await;
+}
+
+/// 既存ファイルへの書き込みは `stat` で親と名前を得て、`PUT uploadfile?folderid=<親>&filename=<名前>`
+/// （`renameifexists` を付けない＝同じ fileid へ上書き）で**長さ付き**の生バイトを送る。
+/// 進捗は送ったバイト数。
+#[test]
+fn open_write_overwrites_same_fileid_in_parent() {
+    let mut server = Server::new();
+    let stat = server
+        .mock("GET", stat_pattern(22))
+        .with_status(200)
+        .with_body(file_meta(22, 300, "memo.txt"))
+        .expect(1)
+        .create();
+    let body = b"hello pcloud".to_vec();
+    let upload = server
+        .mock(
+            "PUT",
+            // `renameifexists` を含まない完全一致（同じ fileid への上書き）。
+            Matcher::Regex(
+                r"^/uploadfile\?folderid=300&filename=memo\.txt&nopartial=1$".to_string(),
+            ),
+        )
+        .match_header("content-length", body.len().to_string().as_str())
+        .match_header("authorization", "Bearer dummy_token")
+        .match_body(Matcher::Exact(String::from_utf8(body.clone()).unwrap()))
+        .with_status(200)
+        .with_body(upload_body(22, 300, "memo.txt"))
+        .expect(1)
+        .create();
+
+    let fs = create_test_fs(&[server.url()]);
+    let progress = Arc::new(AtomicU64::new(0));
+    let seen = progress.clone();
+    let callback: Arc<dyn Fn(u64) + Send + Sync> =
+        Arc::new(move |sent| seen.store(sent, Ordering::SeqCst));
+    let mut writer = fs
+        .open_write(
+            Path::new("pcloud://f22"),
+            Some(body.len() as u64),
+            Some(callback),
+            None,
+        )
+        .expect("open_write");
+    // 小分けに書いても 1 回の PUT になる。
+    writer.write_all(&body[..5]).unwrap();
+    writer.write_all(&body[5..]).unwrap();
+    assert_eq!(
+        progress.load(Ordering::SeqCst),
+        0,
+        "送信は flush まで始まらない"
+    );
+    writer.flush().expect("flush uploads");
+
+    assert_eq!(progress.load(Ordering::SeqCst), body.len() as u64);
+    stat.assert();
+    upload.assert();
+}
+
+/// 本文が複数の塊にまたがっても、`Content-Length` は全体の長さ（チャンク転送にならない）。
+#[test]
+fn upload_put_has_content_length() {
+    let mut server = Server::new();
+    let _stat = server
+        .mock("GET", stat_pattern(5))
+        .with_status(200)
+        .with_body(file_meta(5, 1, "big.bin"))
+        .create();
+    let payload = vec![7u8; 200 * 1024 + 3];
+    let upload = server
+        .mock(
+            "PUT",
+            call("uploadfile", &["folderid=1", "filename=big.bin"]),
+        )
+        .match_header("content-length", payload.len().to_string().as_str())
+        .match_header("transfer-encoding", Matcher::Missing)
+        .with_status(200)
+        .with_body(upload_body(5, 1, "big.bin"))
+        .expect(1)
+        .create();
+
+    let fs = create_test_fs(&[server.url()]);
+    let mut writer = fs
+        .open_write(Path::new("f5"), None, None, None)
+        .expect("open_write");
+    writer.write_all(&payload).unwrap();
+    writer.flush().expect("flush");
+    upload.assert();
+}
+
+/// 書き込みの途中でキャンセルされたら、送らずに中断する（`Drop` でも送らない）。
+#[test]
+fn open_write_cancel_never_uploads() {
+    let mut server = Server::new();
+    let _stat = server
+        .mock("GET", stat_pattern(5))
+        .with_status(200)
+        .with_body(file_meta(5, 1, "c.bin"))
+        .create();
+    let upload = server
+        .mock("PUT", Matcher::Any)
+        .with_status(200)
+        .with_body(upload_body(5, 1, "c.bin"))
+        .expect(0)
+        .create();
+
+    let fs = create_test_fs(&[server.url()]);
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut writer = fs
+        .open_write(Path::new("f5"), None, None, Some(cancel.clone()))
+        .expect("open_write");
+    writer.write_all(b"abc").unwrap();
+    cancel.store(true, Ordering::SeqCst);
+    assert!(
+        writer.write_all(b"def").is_err(),
+        "キャンセル後の write は失敗"
+    );
+    let _ = writer.flush();
+    drop(writer);
+    // flush されずに捨てた writer も送らない。
+    let dropped = fs
+        .open_write(Path::new("f5"), None, None, None)
+        .expect("open_write");
+    drop(dropped);
+    upload.assert();
+}
+
+/// 削除はごみ箱行きの API を使う: ファイル `deletefile`、フォルダー `deletefolderrecursive`。
+/// 完全削除ではなく、OAuth では復元できない（`trashes_restorably` を宣言しない）。
+#[tokio::test]
+async fn delete_file_and_folder_use_trash_methods() {
+    let (mut server, provider, client) = write_fixture().await;
+    let file = server
+        .mock("GET", call("deletefile", &["fileid=7"]))
+        .with_status(200)
+        .with_body(OK)
+        .expect(1)
+        .create_async()
+        .await;
+    let folder = server
+        .mock("GET", call("deletefolderrecursive", &["folderid=8"]))
+        .with_status(200)
+        .with_body(OK)
+        .expect(1)
+        .create_async()
+        .await;
+    let http = http!(client);
+    provider
+        .delete_one(&http, Path::new("pcloud://f7"))
+        .await
+        .expect("delete file");
+    provider
+        .delete_one(&http, Path::new("pcloud://d8"))
+        .await
+        .expect("delete folder");
+    file.assert_async().await;
+    folder.assert_async().await;
+    assert!(!provider.deletes_permanently());
+    assert!(!provider.trashes_restorably());
+}
+
+/// 空フォルダーの削除は `deletefolder`（空でなければ 2006 で止まる＝`PCloudError`）。
+/// ファイル id は要求を飛ばさず弾く。
+#[tokio::test]
+async fn remove_empty_dir_uses_deletefolder() {
+    let (mut server, provider, client) = write_fixture().await;
+    let ok = server
+        .mock("GET", call("deletefolder", &["folderid=8"]))
+        .with_status(200)
+        .with_body(OK)
+        .expect(1)
+        .create_async()
+        .await;
+    let full = server
+        .mock("GET", call("deletefolder", &["folderid=9"]))
+        .with_status(200)
+        .with_body(r#"{"result":2006,"error":"Directory not empty."}"#)
+        .expect(1)
+        .create_async()
+        .await;
+    let recursive = server
+        .mock(
+            "GET",
+            Matcher::Regex(r"^/deletefolderrecursive".to_string()),
+        )
+        .with_status(200)
+        .with_body(OK)
+        .expect(0)
+        .create_async()
+        .await;
+
+    let http = http!(client);
+    let removed = provider
+        .remove_empty_dir(&http, Path::new("pcloud://d8"))
+        .await
+        .expect("empty folder");
+    assert!(matches!(removed, EmptyDirRemoval::Removed));
+
+    let err = provider
+        .remove_empty_dir(&http, Path::new("pcloud://d9"))
+        .await
+        .err()
+        .expect("2006");
+    assert!(
+        matches!(&err, AppError::PCloudError(m) if m.contains("2006")),
+        "{err:?}"
+    );
+    let err = provider
+        .remove_empty_dir(&http, Path::new("pcloud://f1"))
+        .await
+        .err()
+        .expect("file id");
+    assert!(matches!(err, AppError::PathNotFound(_)), "{err:?}");
+    ok.assert_async().await;
+    full.assert_async().await;
+    recursive.assert_async().await;
+}
+
+/// 更新日時の変更は**自分自身への `copyfile`**（親と名前は `stat` から）。`noover` を付けると
+/// 自分自身と衝突して 2004 になるので**付けない**。
+#[tokio::test]
+async fn update_modified_time_uses_self_copyfile_with_mtime() {
+    let (mut server, provider, client) = write_fixture().await;
+    assert_eq!(
+        provider.timestamp_change_support(),
+        TimestampSupport::ModifiedOnly
+    );
+    assert!(!provider.server_side_ops_preserve_modified_time());
+    let stat = server
+        .mock("GET", stat_pattern(22))
+        .with_status(200)
+        .with_body(file_meta(22, 300, "memo.txt"))
+        .expect(1)
+        .create_async()
+        .await;
+    let copy = server
+        .mock(
+            "GET",
+            // 完全一致: `noover` を含む綴りは別物として弾く。
+            Matcher::Regex(
+                r"^/copyfile\?fileid=22&tofolderid=300&toname=memo\.txt&mtime=981173106$"
+                    .to_string(),
+            ),
+        )
+        .with_status(200)
+        .with_body(OK)
+        .expect(1)
+        .create_async()
+        .await;
+    let noover = server
+        .mock("GET", call("copyfile", &["noover=1"]))
+        .with_status(200)
+        .with_body(OK)
+        .expect(0)
+        .create_async()
+        .await;
+
+    let when = SystemTime::UNIX_EPOCH + Duration::from_secs(981_173_106);
+    provider
+        .update_modified_time(&http!(client), Path::new("pcloud://f22"), when)
+        .await
+        .expect("update_modified_time");
+    stat.assert_async().await;
+    copy.assert_async().await;
+    noover.assert_async().await;
+
+    // フォルダーには使えない（`copyfile` はファイル専用）。
+    let err = provider
+        .update_modified_time(&http!(client), Path::new("pcloud://d1"), when)
+        .await
+        .expect_err("folder");
+    assert!(matches!(err, AppError::Unsupported), "{err:?}");
+}
+
+/// `createfolder` は新フォルダーの `pcloud://d<folderid>` を返す。名前は URL エンコードされる。
+#[tokio::test]
+async fn create_dir_returns_folder_path() {
+    let (mut server, provider, client) = write_fixture().await;
+    let m = server
+        .mock(
+            "GET",
+            call(
+                "createfolder",
+                &["folderid=4", "name=%E8%B3%87%E6%96%99%20A"],
+            ),
+        )
+        .with_status(200)
+        .with_body(
+            r#"{"result":0,"metadata":{"id":"d77","name":"資料 A","isfolder":true,
+            "folderid":77,"parentfolderid":4}}"#,
+        )
+        .expect(1)
+        .create_async()
+        .await;
+    let path = provider
+        .create_dir(&http!(client), Path::new("pcloud://d4"), "資料 A")
+        .await
+        .expect("create_dir");
+    assert_eq!(path, Path::new("pcloud://d77"));
+    m.assert_async().await;
+
+    // 空名は要求を飛ばさず弾く。
+    let err = provider
+        .create_dir(&http!(client), Path::new("pcloud://d4"), "")
+        .await
+        .expect_err("empty name");
+    assert!(matches!(err, AppError::InvalidPath(_)), "{err:?}");
+}
+
+/// 書き込み系も**読み取りと同じリージョン解決**を通る: 未解決で 1 本目が 2094 なら 2 本目へ進み、
+/// 解決後は 2 本目にしか飛ばない（`createfolder` は 1 回目だけ両方、2 回目以降は片方）。
+#[tokio::test]
+async fn writes_go_through_region_resolution() {
+    let mut first = Server::new_async().await;
+    let mut second = Server::new_async().await;
+    let first_mock = first
+        .mock("GET", Matcher::Regex(r"^/createfolder\?".to_string()))
+        .with_status(200)
+        .with_body(INVALID_TOKEN)
+        .expect(1)
+        .create_async()
+        .await;
+    let second_mock = second
+        .mock("GET", Matcher::Regex(r"^/createfolder\?".to_string()))
+        .match_header("authorization", "Bearer dummy_token")
+        .with_status(200)
+        .with_body(r#"{"result":0,"metadata":{"id":"d9","name":"x","isfolder":true,"folderid":9}}"#)
+        .expect(2)
+        .create_async()
+        .await;
+
+    let provider = provider_with_hosts(&[first.url(), second.url()]);
+    let client = client();
+    for _ in 0..2 {
+        provider
+            .create_dir(&http!(client), Path::new("pcloud://d0"), "x")
+            .await
+            .expect("create_dir");
+    }
+    first_mock.assert_async().await;
+    second_mock.assert_async().await;
 }

@@ -56,6 +56,8 @@ fn modified_time() -> SystemTime {
 /// [`modified_time`] の日付部分。綴り（RFC 3339 / epoch 秒）は provider ごとに違うので、
 /// 本文の照合はここだけを見る。
 const MODIFIED_DATE: &str = "2001-02-03";
+/// [`modified_time`] の Unix 秒。日付を**クエリ**で運ぶ provider（pCloud の `mtime=`）の照合に使う。
+const MODIFIED_EPOCH: &str = "981173106";
 /// `extract_file_id` に渡す裸 id。
 const BARE_ID: &str = "ABC123";
 
@@ -193,10 +195,37 @@ pub async fn assert_timestamp_declaration_matches_implementation<P: CloudProvide
         } else {
             mock.match_body(Matcher::Regex(MODIFIED_DATE.to_string()))
                 .with_status(200)
-                .with_body("{}")
+                .with_body(PERMISSIVE_BODY)
         };
         mocks.push(mock.create_async().await);
+        if !declares_none {
+            // 日付を本文でなく**クエリ**（Unix 秒）で運ぶ provider（pCloud の `mtime=`）の受け皿。
+            // 本文の日付と同じく「渡した日時が要求に載っている」ことだけを見る。
+            mocks.push(
+                server
+                    .mock(method, Matcher::Regex(format!("mtime={MODIFIED_EPOCH}")))
+                    .with_status(200)
+                    .with_body(PERMISSIVE_BODY)
+                    .create_async()
+                    .await,
+            );
+        }
     }
+    // 更新日時を書く前に対象のメタデータを引く provider（pCloud は親と名前を `stat` で得る）の
+    // ための受け皿。**`any_mock_matched` の対象に入れない**——これに当たっただけでは日時を
+    // 載せて送ったことにならない（引くだけで書かない実装を緑にしてしまう）。
+    let _lookup = if declares_none {
+        None
+    } else {
+        Some(
+            server
+                .mock("GET", Matcher::Regex(r"^/stat\?".to_string()))
+                .with_status(200)
+                .with_body(PERMISSIVE_BODY)
+                .create_async()
+                .await,
+        )
+    };
 
     let url = server.url();
     let client = client();
@@ -231,6 +260,11 @@ pub async fn assert_timestamp_declaration_matches_implementation<P: CloudProvide
         );
     }
 }
+
+/// 日時を書く要求の受け皿が返す本文。Box / Google Drive / Dropbox は本文を読まない。pCloud は
+/// `result` を見て、`stat` からは `parentfolderid` と `name` を引く。
+const PERMISSIVE_BODY: &str =
+    r#"{"result":0,"metadata":{"name":"probe.txt","parentfolderid":1,"fileid":10}}"#;
 
 /// [`assert_timestamp_declaration_matches_implementation`] 用。どれか 1 つでも一致したか。
 async fn any_mock_matched(mocks: &[mockito::Mock]) -> bool {
