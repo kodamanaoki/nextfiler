@@ -326,6 +326,8 @@ pub struct CommandContext {
     /// ツールバー（コマンドバー）を表示している（`IDM_VIEW_TOOLBAR`、#1505）。
     /// ウィンドウ全体の状態。
     pub toolbar_visible: bool,
+    /// フォルダーバーを表示している（`IDM_VIEW_FOLDER_BAR`、#1431）。
+    pub folder_bar_visible: bool,
     /// ステータスバーを表示している（`IDM_VIEW_STATUS_BAR`、#1505）。ウィンドウ全体の状態。
     pub status_bar_visible: bool,
     /// アクティブコンテンツペインの表示モードがグリッド（`IDM_VIEW_GRID`、#535）。
@@ -676,6 +678,11 @@ fn needs_history_any(ctx: &CommandContext) -> bool {
 /// ツールバー表示中（`IDM_VIEW_TOOLBAR`、#1505）。
 fn is_toolbar_visible(ctx: &CommandContext) -> bool {
     ctx.toolbar_visible
+}
+
+/// フォルダーバー表示中（`IDM_VIEW_FOLDER_BAR`、#1431）。
+fn is_folder_bar_visible(ctx: &CommandContext) -> bool {
+    ctx.folder_bar_visible
 }
 /// ステータスバー表示中（`IDM_VIEW_STATUS_BAR`、#1505）。
 fn is_status_bar_visible(ctx: &CommandContext) -> bool {
@@ -3723,6 +3730,21 @@ pub const COMMANDS: &[Command] = &[
         checked: Some(is_toolbar_visible),
     },
     Command {
+        id: menu::IDM_VIEW_FOLDER_BAR,
+        name: "toggle-folder-bar",
+        name_key: "cmd-view-folder-bar",
+        menu_key: Some("menu-view-folder-bar"),
+        glyph: None,
+        // 既定キーは配らない。`[keybindings]` で `toggle-folder-bar` と書けば束縛できる。
+        aliases: &["folder-bar", "bookmark-bar"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::View,
+        // ウィンドウ全体の状態なので、選択・表示中の FS に依らず常に切り替えられる。
+        enabled: always,
+        checked: Some(is_folder_bar_visible),
+    },
+    Command {
         id: menu::IDM_VIEW_STATUS_BAR,
         name: "toggle-status-bar",
         name_key: "cmd-view-status-bar",
@@ -5578,6 +5600,7 @@ mod tests {
             can_go_forward: true,
             tree_visible: true,
             toolbar_visible: true,
+            folder_bar_visible: true,
             status_bar_visible: true,
             // ペイン分割（#1496）も排他の 2 択で「全て ON」に相当する状態が無い。2 ペイン側を
             // 置き、単一ペイン側のチェック述語は専用テストで崩す。
@@ -6716,6 +6739,7 @@ mod tests {
     const CHECK_TOGGLES: &[(usize, ToggleSetter)] = &[
         (menu::IDM_VIEW_TREE, |c| c.tree_visible = true),
         (menu::IDM_VIEW_TOOLBAR, |c| c.toolbar_visible = true),
+        (menu::IDM_VIEW_FOLDER_BAR, |c| c.folder_bar_visible = true),
         (menu::IDM_VIEW_STATUS_BAR, |c| c.status_bar_visible = true),
         (menu::IDM_VIEW_GRID, |c| c.grid_view = true),
         (menu::IDM_VIEW_SHOW_HIDDEN, |c| c.show_hidden = true),

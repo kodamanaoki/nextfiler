@@ -14,8 +14,12 @@ pub struct LayoutState {
     /// トグルし、`window.show_toolbar` へ永続化する。
     ///
     /// **アドレスバー行は畳まない。** 隠すのはヘッダー帯の下段（コマンドバー行）だけで、
-    /// 帯の高さは `layout::header_band_height(dpi, show_toolbar)` が一手に決める。
+    /// 帯の高さは `layout::header_band_height(dpi, show_toolbar, show_folder_bar)` が一手に決める。
     pub show_toolbar: bool,
+    /// フォルダーバー（登録フォルダー常設バー #1431）の表示状態。既定 OFF。`IDM_VIEW_FOLDER_BAR`
+    /// でトグルし、`window.show_folder_bar` へ永続化する。帯の高さは
+    /// `layout::header_band_height(dpi, show_toolbar, show_folder_bar)` が決める。
+    pub show_folder_bar: bool,
     /// ステータスバーの表示状態（#1505）。既定 ON。`IDM_VIEW_STATUS_BAR` でトグルし、
     /// `window.show_status_bar` へ永続化する。
     ///
@@ -303,6 +307,7 @@ impl Default for LayoutState {
             // バーは既定で出す（#1505）。`WindowConfig::default` も true で、config から
             // 復元するときの落とし先はそちらに一本化してある。
             show_toolbar: true,
+            show_folder_bar: false,
             show_status_bar: true,
             last_focused_pane: FocusedPane::ListView,
             header_mica_active: false,

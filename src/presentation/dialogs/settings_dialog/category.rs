@@ -421,7 +421,13 @@ pub const CATEGORIES: &[CategorySpec] = &[
         i18n_key: "dialog-settings-category-bookmarks",
         parent: None,
         make_panel: Some(|hwnd, font, dpi, deps| {
-            panel_bookmark::create(hwnd, font, dpi, deps.registered_folder_manager.clone())
+            panel_bookmark::create(
+                hwnd,
+                font,
+                dpi,
+                deps.config,
+                deps.registered_folder_manager.clone(),
+            )
         }),
     },
     // クラウド（親）配下に「全般（有効/無効）」「Google Drive」「Box」の 3 ページを並べる。

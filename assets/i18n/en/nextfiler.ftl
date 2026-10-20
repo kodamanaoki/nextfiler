@@ -349,6 +349,8 @@ menu-tree-lock = Lock Tree(&5)
 # 「toolbar」「status Bar」から残っている文字を採る（#1505）。
 menu-view-toolbar = Toolbar(&O)
 menu-view-status-bar = Status Bar(&B)
+# Every letter in the View menu is taken, so this uses the free digit 6 (#1431).
+menu-view-folder-bar = Folder Bar(&6)
 menu-view-grid = Grid View(&G)
 menu-view-icon-size-medium = Medium Icons(&M)
 menu-view-icon-size-large = Large Icons(&L)
@@ -678,6 +680,7 @@ cmd-tree-filter = Filter Tree
 cmd-tree-lock = Lock tree (selecting does not open the folder)
 cmd-view-toolbar = Toggle Toolbar
 cmd-view-status-bar = Toggle Status Bar
+cmd-view-folder-bar = Toggle Folder Bar
 cmd-view-grid = Toggle Grid/Details View
 cmd-view-icon-size-medium = Medium Icons (96px)
 cmd-view-icon-size-large = Large Icons (144px)
@@ -2212,6 +2215,7 @@ settings-bookmarks-alias = Alias:
 settings-bookmarks-alias-title = Alias
 settings-bookmarks-alias-invalid = Spaces and \ / : are not allowed, and an alias cannot start with $ or ~ (up to 64 characters). Type /name in the address bar to open it.
 settings-bookmarks-alias-duplicate = Another registered folder already uses this alias (case is ignored).
+settings-bookmark-show-folder-bar = Show folder bar
 
 # Pattern mark presets (#1487)
 dialog-settings-category-mark-presets = Pattern Marks

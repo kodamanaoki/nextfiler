@@ -188,6 +188,16 @@ impl MainWindowLayout {
         let show_toolbar = state.ui.layout_state.show_toolbar;
         let total_header_height = state.header_band_height();
 
+        // フォルダーバー行（#1431）のY座標。コマンドバーを出していないときはその行ごと詰める
+        // （`header_band_height` が行間ごと落とすのと同じ）。窓は M3 で作る。
+        let fb_y = if show_toolbar {
+            tb_y + tb_height + bridge_gap
+        } else {
+            tb_y
+        };
+        // #1431 M3: フォルダーバーをここへ置く
+        let _ = fb_y;
+
         // 1. Address Bar
         if let Some(ab) = &state.ui.ui_components.address_bar {
             let dropdown_height = theme.scale(200);

@@ -632,6 +632,7 @@ impl LayoutController {
             config.window.show_tree_view = state.ui.layout_state.show_tree_view;
             // ツールバー / ステータスバーの表示状態（#1505）。
             config.window.show_toolbar = state.ui.layout_state.show_toolbar;
+            config.window.show_folder_bar = state.ui.layout_state.show_folder_bar;
             config.window.show_status_bar = state.ui.layout_state.show_status_bar;
             config.window.splitter_pos = Some(state.ui.layout_state.pane_splitter_pos);
             // ツリー幅（#1420）。ペイン分割比・プレビュー幅と同じ経路で永続化する。

@@ -349,6 +349,8 @@ menu-tree-lock = ツリーをロック(&5)
 # 「toolbar」「status Bar」から残っている文字を採る（#1505）。
 menu-view-toolbar = ツールバー(&O)
 menu-view-status-bar = ステータスバー(&B)
+# 表示メニューの英字は使い切っているので、空いていた数字の 6 を使う（#1431）。
+menu-view-folder-bar = フォルダーバー(&6)
 menu-view-grid = グリッド表示(&G)
 menu-view-icon-size-medium = 中アイコン(&M)
 menu-view-icon-size-large = 大アイコン(&L)
@@ -677,6 +679,7 @@ cmd-tree-filter = ツリーを絞り込む
 cmd-tree-lock = ツリーをロック（選択してもフォルダーを開かない）
 cmd-view-toolbar = ツールバーの表示切替
 cmd-view-status-bar = ステータスバーの表示切替
+cmd-view-folder-bar = フォルダーバーの表示切替
 cmd-view-grid = グリッド/詳細表示の切替
 cmd-view-icon-size-medium = 中アイコン (96px)
 cmd-view-icon-size-large = 大アイコン (144px)
@@ -2200,6 +2203,7 @@ settings-bookmarks-alias = エイリアス:
 settings-bookmarks-alias-title = エイリアス
 settings-bookmarks-alias-invalid = 空白と \ / : は使えません。先頭に $ と ~ も使えません（64 文字まで）。アドレス欄で /名前 と打つと開きます。
 settings-bookmarks-alias-duplicate = 同じエイリアスが別の登録フォルダーにあります（大文字と小文字は区別しません）。
+settings-bookmark-show-folder-bar = フォルダーバーを表示する
 
 # パターンマークのプリセット（#1487）
 dialog-settings-category-mark-presets = パターンマーク

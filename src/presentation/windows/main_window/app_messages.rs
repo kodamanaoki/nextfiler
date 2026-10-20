@@ -1943,6 +1943,7 @@ pub unsafe fn handle(
         // `apply_bar_visibility` を通す——Mica の延長量とトーストの下端余白まで追随させるため、
         // 下のレイアウト再計算だけでは足りない。
         state.ui.layout_state.show_toolbar = config.window.show_toolbar;
+        state.ui.layout_state.show_folder_bar = config.window.show_folder_bar;
         state.ui.layout_state.show_status_bar = config.window.show_status_bar;
         LayoutController::apply_bar_visibility(state, hwnd);
 

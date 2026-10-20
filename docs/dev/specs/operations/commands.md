@@ -366,6 +366,7 @@ steps = ["select-all", "clipboard-copy"]
 | `tree-filter` | `filter-tree` | ツリーを絞り込む | ○ |
 | `toggle-tree-lock` | `tree-lock` `lock-tree` | ツリー選択のロックの切替（#1898） | ○ |
 | `toggle-toolbar` | `toolbar` `command-bar` | ツールバーの表示切替 | ○ |
+| `toggle-folder-bar` | `folder-bar` `bookmark-bar` | フォルダーバー（登録フォルダー常設バー）の表示切替（#1431） | ○ |
 | `toggle-status-bar` | `status-bar` | ステータスバーの表示切替 | ○ |
 | `toggle-grid` | `grid` `thumbnails` `gallery` | グリッド/詳細表示の切替 | ○ |
 | `icon-size-medium` | `medium-icons` | 中アイコン (96px) | ○ |

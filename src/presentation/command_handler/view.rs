@@ -796,6 +796,11 @@ dispatch_commands! {
         }
         LayoutController::apply_bar_visibility(state, window);
     }
+    // フォルダーバー（#1431）。ツールバーと同じ形。フォーカス退避はバー本体を作る M3 で足す。
+    menu::IDM_VIEW_FOLDER_BAR => {
+        state.ui.layout_state.show_folder_bar = !state.ui.layout_state.show_folder_bar;
+        LayoutController::apply_bar_visibility(state, window);
+    }
     menu::IDM_VIEW_STATUS_BAR => {
         state.ui.layout_state.show_status_bar = !state.ui.layout_state.show_status_bar;
         LayoutController::apply_bar_visibility(state, window);
