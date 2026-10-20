@@ -314,6 +314,11 @@ fn navigate_to_selected_node(state: &mut WindowState, window: windows::Win32::Fo
     {
         return;
     }
+    if let VirtualPath::PCloud { .. } = &vpath
+        && confirm_pcloud_login_if_needed(state, window)
+    {
+        return;
+    }
     if let VirtualPath::GoogleDrive { .. } = &vpath
         && confirm_google_drive_login_if_needed(state, window)
     {
@@ -453,6 +458,39 @@ pub(crate) fn confirm_dropbox_login_if_needed(
             login_service: ServiceType::Dropbox,
             label: "Dropbox".to_string(),
             log_name: "Dropbox",
+            pending: PendingAfterLogin::None,
+        },
+    );
+    true
+}
+
+/// pCloud ルートで未ログインならログイン確認を投函し、確認時はログインフローを起動する（#2534）。
+/// 未ログイン（ナビゲートすべきでない）なら `true` を返す。資格情報の登録は要らないので、
+/// Box のような未構成の案内は無く Dropbox と同じ形（認証状態で判定）。
+pub(crate) fn confirm_pcloud_login_if_needed(
+    state: &WindowState,
+    window: windows::Win32::Foundation::HWND,
+) -> bool {
+    use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
+    use crate::presentation::windows::main_window::app_message::PendingAfterLogin;
+
+    let is_authed = state
+        .services
+        .auth_services
+        .get(ServiceType::PCloud)
+        .as_ref()
+        .and_then(|a| a.is_authenticated().ok())
+        .unwrap_or(false);
+    if is_authed {
+        return false;
+    }
+    AuthenticationOrchestrator::post_login_confirm(
+        window,
+        CloudLoginRequest {
+            auth_service: ServiceType::PCloud,
+            login_service: ServiceType::PCloud,
+            label: "pCloud".to_string(),
+            log_name: "pCloud",
             pending: PendingAfterLogin::None,
         },
     );

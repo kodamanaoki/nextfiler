@@ -500,15 +500,9 @@ mod tests {
         let path = VirtualPath::Physical(PathBuf::from("cloud://"));
         let result = router.resolve(&path, &local, &dummy_physical()).unwrap();
         assert!(!Arc::ptr_eq(&result, &local));
-        // ConfigStore 未投入＝既定設定（全サービス無効、#639）は空リスティング。ただし pCloud は
-        // M4 (#2534) まで有効判定が仮置きの常時 true なので、それだけが並ぶ（設定項目が入ったら
-        // 空の表明へ戻す）。
+        // ConfigStore 未投入＝既定設定（全サービス無効、#639）は空リスティング。
         let items = collect_directory(result.as_ref(), Path::new("cloud://")).unwrap();
-        let paths: Vec<String> = items
-            .iter()
-            .map(|i| i.path.to_string_lossy().to_string())
-            .collect();
-        assert_eq!(paths, vec!["pcloud://d0"]);
+        assert!(items.is_empty());
     }
 
     // ─── クラウド疑似ルート（#608 / #609） ────────────────────────────────

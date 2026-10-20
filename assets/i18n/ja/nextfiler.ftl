@@ -827,6 +827,8 @@ cmd-dropbox-login = Dropbox にログイン
 cmd-dropbox-logout = Dropbox からログアウト
 cmd-box-login = Box にログイン
 cmd-box-logout = Box からログアウト
+cmd-pcloud-login = pCloud にログイン
+cmd-pcloud-logout = pCloud からログアウト
 cmd-cloud-manage = クラウド接続の管理
 cmd-connection-manage = 接続の管理
 cmd-nav-up = 上へ
@@ -1286,6 +1288,8 @@ menu-dropbox-login = Dropbox ログイン(&D)
 menu-dropbox-logout = Dropbox ログアウト(&D)
 menu-box-login = Box ログイン(&B)
 menu-box-logout = Box ログアウト(&B)
+menu-pcloud-login = pCloud ログイン(&L)
+menu-pcloud-logout = pCloud ログアウト(&L)
 error-archive = アーカイブエラーが発生しました: {$message}
 archive-nested-too-large = 内側のアーカイブが大きすぎて開けません（上限 {$limit} MB）: {$name}
 error-archive-entry-too-large = アーカイブ内の項目が読み取りの上限を超えています: {$name}
@@ -1774,6 +1778,10 @@ error-pcloud-login-title = pCloud ログインエラー
 # Box ステータスバー
 status-box-connected = Box: {$user}
 status-box-connected-anonymous = Box: 接続済み
+
+# pCloud ステータスバー
+status-pcloud-connected = pCloud: {$user}
+status-pcloud-connected-anonymous = pCloud: 接続済み
 
 # SMB接続ダイアログ
 menu-smb-connect = SMB共有に接続(&S)...

@@ -89,6 +89,8 @@ dispatch_commands! {
     menu::IDM_NET_DROPBOX_LOGOUT => { Self::handle_dropbox_logout(window, state); }
     menu::IDM_NET_BOX_LOGIN => { Self::handle_box_login(window, state); }
     menu::IDM_NET_BOX_LOGOUT => { Self::handle_box_logout(window, state); }
+    menu::IDM_NET_PCLOUD_LOGIN => { Self::handle_pcloud_login(window, state); }
+    menu::IDM_NET_PCLOUD_LOGOUT => { Self::handle_pcloud_logout(window, state); }
 
     menu::IDM_CLOUD_MANAGE => { Self::post_modal(window, ModalDialogKind::CloudManage); }
     menu::IDM_NET_CONNECTIONS => { Self::post_modal(window, ModalDialogKind::ConnectionsManage); }
@@ -761,6 +763,51 @@ impl NetworkHandler {
 
             state.services.cloud_fs.set_box_storage(None);
             FsInvalidationController::invalidate_logged_out(state, window, ServiceType::Box);
+
+            StatusUiController::update_status_bar(state);
+        }
+    }
+
+    /// pCloud のログイン。資格情報の登録は要らない（埋め込みの公開 client_id とトークンフロー）ので、
+    /// Box のような未構成の案内は無く Dropbox と同じ形で始める。
+    fn handle_pcloud_login(window: HWND, state: &mut WindowState) {
+        if let Some(auth) = state.services.auth_services.get(ServiceType::PCloud) {
+            if auth.is_authenticated().unwrap_or_else(|e| {
+                log::error!("is_authenticated failed: {e}");
+                false
+            }) {
+                log::info!("pCloud is already logged in, skipping login flow.");
+                return;
+            }
+
+            use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
+
+            AuthenticationOrchestrator::run_login(
+                window.0 as isize,
+                state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
+                auth,
+                "pCloud",
+                ServiceType::PCloud,
+            );
+        }
+    }
+
+    fn handle_pcloud_logout(window: HWND, state: &mut WindowState) {
+        if let Some(auth) = state.services.auth_services.get(ServiceType::PCloud) {
+            if let Err(e) = auth.logout() {
+                log::error!("pCloud logout failed: {}", e);
+            }
+
+            let _ = unsafe {
+                windows::Win32::UI::WindowsAndMessaging::KillTimer(
+                    Some(window),
+                    crate::presentation::constants::timer::PCLOUD_TOKEN_REFRESH_TIMER_ID,
+                )
+            };
+            log::info!("pCloud token refresh timer stopped on logout");
+
+            state.services.cloud_fs.set_pcloud(None);
+            FsInvalidationController::invalidate_logged_out(state, window, ServiceType::PCloud);
 
             StatusUiController::update_status_bar(state);
         }

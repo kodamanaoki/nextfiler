@@ -391,6 +391,8 @@ define_menu_ids! {
     IDM_NET_DROPBOX_LOGOUT;
     IDM_NET_BOX_LOGIN;
     IDM_NET_BOX_LOGOUT;
+    IDM_NET_PCLOUD_LOGIN;
+    IDM_NET_PCLOUD_LOGOUT;
     IDM_HELP_ABOUT;
     /// キーボードショートカット一覧（チートシート）を開く（#906、`F1`）。一覧は束縛テーブル
     /// [`BINDINGS`](crate::presentation::keyboard::binding::BINDINGS) と
@@ -1431,6 +1433,7 @@ const MENUBAR: &[MenuSection] = &[
             MenuNode::Item(IDM_NET_GD_LOGIN),
             MenuNode::Item(IDM_NET_DROPBOX_LOGIN),
             MenuNode::Item(IDM_NET_BOX_LOGIN),
+            MenuNode::Item(IDM_NET_PCLOUD_LOGIN),
             MenuNode::Separator,
             MenuNode::Item(IDM_CLOUD_MANAGE),
         ],

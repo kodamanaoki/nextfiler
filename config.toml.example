@@ -356,6 +356,12 @@ mode = "system"
 # client_id = "YOUR_DROPBOX_APP_KEY"
 # enabled = true  # 左ペインに Dropbox を表示する（既定は非表示）
 
+# pCloud（トークンフロー）
+# NextFiler に埋め込みの公開 client_id で動くため、資格情報の設定は不要です。
+# ログインは［ネットワーク］メニューの「pCloud ログイン」から行います。
+[pcloud]
+# enabled = true  # 左ペインに pCloud を表示する（既定は非表示）
+
 # Box（Bring-your-own credentials）
 # Box の OAuth 2.0 は confidential client（client_secret 必須）で PKCE 非対応のため、
 # Google Drive と同様に独自の client_id / client_secret を登録する方式です。

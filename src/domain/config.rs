@@ -327,6 +327,8 @@ pub struct AppConfig {
     /// `box_storage` とし、toml セクション名は `[box]` になるよう serde で rename する。
     #[serde(rename = "box")]
     pub box_storage: Option<BoxConfig>,
+    /// pCloud の設定（#2534）。資格情報は持たない（埋め込みの公開 client_id とトークンフロー）。
+    pub pcloud: Option<PCloudConfig>,
     /// 登録フォルダー（ブックマーク）の一覧。
     ///
     /// `path` を欠くエントリは読み込み時に**そのエントリだけ**捨てる
@@ -657,6 +659,14 @@ impl AppConfig {
     /// Box を左ペインのツリールートに表示するか。未設定は無効扱い（既定オフ）。
     pub fn box_enabled(&self) -> bool {
         self.box_storage
+            .as_ref()
+            .and_then(|c| c.enabled)
+            .unwrap_or(false)
+    }
+
+    /// pCloud を左ペインのツリールートに表示するか。未設定は無効扱い（既定オフ）。
+    pub fn pcloud_enabled(&self) -> bool {
+        self.pcloud
             .as_ref()
             .and_then(|c| c.enabled)
             .unwrap_or(false)
@@ -3540,6 +3550,17 @@ pub struct DropboxConfig {
     pub enabled: Option<bool>,
 }
 
+/// pCloud の設定（#2534）。
+///
+/// pCloud は埋め込みの公開 `client_id` とトークン（implicit）フローで動くため、利用者が登録する
+/// 資格情報は無く、保持するのは表示の有効/無効だけ。
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct PCloudConfig {
+    /// 左ペインのツリールートへ表示するか。`None`/未設定は無効（false）扱い（既定オフ）。
+    #[serde(default)]
+    pub enabled: Option<bool>,
+}
+
 /// Box の OAuth クライアント情報（Bring-your-own credentials）。
 ///
 /// Box の OAuth 2.0 は token 交換に `client_secret` が必須（confidential client）で
@@ -6159,6 +6180,13 @@ auto_fit = true
         assert!(!config.google_drive_enabled());
         assert!(!config.dropbox_enabled());
         assert!(!config.box_enabled());
+        assert!(!config.pcloud_enabled());
+        // `[pcloud]` 節があっても `enabled` を書かなければ無効のまま。
+        let section_only = AppConfig {
+            pcloud: Some(PCloudConfig::default()),
+            ..Default::default()
+        };
+        assert!(!section_only.pcloud_enabled());
     }
 
     /// **設定を書いていない利用者の書き出し形式は #1874 の固定値のまま**（#1885）。
@@ -6272,6 +6300,28 @@ auto_fit = true
         };
         let loaded = roundtrip(config);
         assert!(loaded.box_enabled());
+    }
+
+    /// `[pcloud] enabled = true` は toml 往復で残り、`false` / 未設定は無効のまま。
+    #[test]
+    fn test_pcloud_enabled_roundtrip() {
+        let config = AppConfig {
+            pcloud: Some(PCloudConfig {
+                enabled: Some(true),
+            }),
+            ..Default::default()
+        };
+        let toml_str = toml::to_string(&config).expect("serialize");
+        assert!(
+            toml_str.contains("[pcloud]"),
+            "toml セクションは [pcloud] であるべき: {toml_str}"
+        );
+        assert!(roundtrip(config).pcloud_enabled());
+
+        let parsed: AppConfig = toml::from_str("[pcloud]\nenabled = false\n").expect("parse");
+        assert!(!parsed.pcloud_enabled());
+        let parsed: AppConfig = toml::from_str("[pcloud]\nenabled = true\n").expect("parse");
+        assert!(parsed.pcloud_enabled());
     }
 
     #[test]

@@ -829,6 +829,8 @@ cmd-dropbox-login = Sign in to Dropbox
 cmd-dropbox-logout = Sign out of Dropbox
 cmd-box-login = Sign in to Box
 cmd-box-logout = Sign out of Box
+cmd-pcloud-login = Sign in to pCloud
+cmd-pcloud-logout = Sign out of pCloud
 cmd-cloud-manage = Manage Cloud Connections
 cmd-connection-manage = Manage Connections
 cmd-nav-up = Up
@@ -1290,6 +1292,8 @@ menu-dropbox-login = Dropbox Login(&D)
 menu-dropbox-logout = Dropbox Logout(&D)
 menu-box-login = Box Login(&B)
 menu-box-logout = Box Logout(&B)
+menu-pcloud-login = pCloud Login(&L)
+menu-pcloud-logout = pCloud Logout(&L)
 error-archive = Archive error: {$message}
 archive-nested-too-large = The nested archive is too large to open (limit {$limit} MB): {$name}
 error-archive-entry-too-large = The archive entry exceeds the read limit: {$name}
@@ -1786,6 +1790,10 @@ error-pcloud-login-title = pCloud Login Error
 # Box status bar
 status-box-connected = Box: {$user}
 status-box-connected-anonymous = Box: Connected
+
+# pCloud status bar
+status-pcloud-connected = pCloud: {$user}
+status-pcloud-connected-anonymous = pCloud: Connected
 
 # SMB Connect Dialog
 menu-smb-connect = Connect to SMB Share(&S)...

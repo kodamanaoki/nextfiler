@@ -343,8 +343,7 @@ pub fn scheme_descriptors() -> Vec<SchemeDescriptor> {
             root_vpath: Some(|| VirtualPath::PCloud {
                 segments: vec![("d0".into(), "pCloud".into())],
             }),
-            // 仮置き: 設定項目（`AppConfig::pcloud_enabled`）は M4 (#2534) で足して差し替える。
-            enabled: Some(pcloud_enabled_placeholder),
+            enabled: Some(AppConfig::pcloud_enabled),
             make_fs: None,
             is_cloud: true,
             is_section: false,
@@ -352,11 +351,6 @@ pub fn scheme_descriptors() -> Vec<SchemeDescriptor> {
             requires_login: true,
         },
     ]
-}
-
-/// pCloud の有効判定（仮置き。M4 (#2534) で `AppConfig::pcloud_enabled` に替える）。
-fn pcloud_enabled_placeholder(_config: &AppConfig) -> bool {
-    true
 }
 
 /// パス文字列に対応する統合記述子を返す（該当なしは `None`）。
@@ -629,7 +623,7 @@ pub fn build_cloud_children(config_store: &Option<Arc<dyn ConfigStore>>) -> Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::config::{BoxConfig, OneDriveConfig, SharePointConfig};
+    use crate::domain::config::{BoxConfig, OneDriveConfig, PCloudConfig, SharePointConfig};
 
     /// `VirtualPath` からの引き当ては**全サービスで**成立すること（#1675 / PR#1684 レビュー）。
     ///
@@ -777,10 +771,8 @@ mod tests {
     }
 
     #[test]
-    fn test_build_cloud_children_no_store_lists_only_always_enabled() {
-        // 設定ストア未投入＝既定設定。pCloud は M4 (#2534) まで有効判定が仮置きの常時 true なので
-        // それだけが並ぶ。設定項目が入ったら空の表明（`is_empty`）へ戻す。
-        assert_eq!(paths(&build_cloud_children(&None)), vec!["pcloud://d0"]);
+    fn test_build_cloud_children_no_store_lists_nothing() {
+        assert!(build_cloud_children(&None).is_empty());
     }
 
     #[test]
@@ -798,20 +790,44 @@ mod tests {
         };
         let store: Option<Arc<dyn ConfigStore>> = Some(Arc::new(FixedConfigStore(config)));
         let items = build_cloud_children(&store);
-        // pCloud は M4 (#2534) まで有効判定が仮置きの常時 true なので、設定に依らず並ぶ。
+        assert_eq!(paths(&items), vec!["sharepoint-root://", "box://0"]);
+    }
+
+    /// `[pcloud] enabled = true` にすると、クラウドセクションの末尾（定義順）に並ぶ。
+    #[test]
+    fn test_build_cloud_children_lists_pcloud_when_enabled() {
+        let config = AppConfig {
+            box_storage: Some(BoxConfig {
+                enabled: Some(true),
+                ..Default::default()
+            }),
+            pcloud: Some(PCloudConfig {
+                enabled: Some(true),
+            }),
+            ..Default::default()
+        };
+        let store: Option<Arc<dyn ConfigStore>> = Some(Arc::new(FixedConfigStore(config)));
         assert_eq!(
-            paths(&items),
-            vec!["sharepoint-root://", "box://0", "pcloud://d0"]
+            paths(&build_cloud_children(&store)),
+            vec!["box://0", "pcloud://d0"]
         );
+        assert!(service_enabled(
+            ServiceType::PCloud,
+            &AppConfig {
+                pcloud: Some(PCloudConfig {
+                    enabled: Some(true)
+                }),
+                ..Default::default()
+            }
+        ));
+        assert!(!service_enabled(ServiceType::PCloud, &AppConfig::default()));
     }
 
     #[test]
     fn test_build_cloud_children_all_disabled_is_empty() {
         let store: Option<Arc<dyn ConfigStore>> =
             Some(Arc::new(FixedConfigStore(AppConfig::default())));
-        // pCloud の有効判定は M4 (#2534) まで仮置きの常時 true。設定で無効にできる設定項目が
-        // 入ったら、ここは空の表明へ戻す。
-        assert_eq!(paths(&build_cloud_children(&store)), vec!["pcloud://d0"]);
+        assert!(build_cloud_children(&store).is_empty());
     }
 
     /// `ServiceType` 起点の有効判定（#1055）。未設定は無効、非クラウドは常に無効。

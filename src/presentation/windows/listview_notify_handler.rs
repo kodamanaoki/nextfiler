@@ -759,6 +759,7 @@ fn handle_cloud_root_child_activated(
     use crate::presentation::windows::treeview_notify_handler::{
         LoginTarget, confirm_box_login_if_needed, confirm_dropbox_login_if_needed,
         confirm_google_drive_login_if_needed, confirm_login_if_needed,
+        confirm_pcloud_login_if_needed,
     };
 
     // SharePoint 疑似ルートは未認証ならログイン確認、認証済みなら疑似 FS へナビゲート。
@@ -789,6 +790,10 @@ fn handle_cloud_root_child_activated(
         return;
     }
     if matches!(target, VirtualPath::Box { .. }) && confirm_box_login_if_needed(state, window) {
+        return;
+    }
+    if matches!(target, VirtualPath::PCloud { .. }) && confirm_pcloud_login_if_needed(state, window)
+    {
         return;
     }
     NavigationController::navigate_to_path(state, window, pane_index, target, Some(String::new()));

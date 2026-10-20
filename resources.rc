@@ -4,7 +4,7 @@
 // 原本は `assets/icons/nextfiler.svg`、作り直しは `cargo run --bin gen_app_icon`。
 1 ICON "assets/icons/nextfiler.ico"
 
-// 107-117 はクラウドサービスのブランドロゴ／セクション見出し用。ツールバー 6 個
+// 107-118 はクラウドサービスのブランドロゴ／セクション見出し用。ツールバー 6 個
 // （旧 101-106）は Segoe Fluent Icons グリフ描画（glyph_icon.rs）へ移行済み。
 107 RCDATA "assets/icons/sharepoint.svg"
 108 RCDATA "assets/icons/onedrive.svg"
@@ -12,6 +12,7 @@
 110 RCDATA "assets/icons/microsoft365.svg"
 111 RCDATA "assets/icons/dropbox.svg"
 112 RCDATA "assets/icons/box.svg"
+118 RCDATA "assets/icons/pcloud.svg"
 113 RCDATA "assets/icons/cloud.svg"
 114 RCDATA "assets/icons/pin.svg"
 115 RCDATA "assets/icons/linux.svg"

@@ -474,6 +474,8 @@ steps = ["select-all", "clipboard-copy"]
 | `dropbox-logout` | — | Dropbox からログアウト | ○ |
 | `box-login` | — | Box にログイン | ○ |
 | `box-logout` | — | Box からログアウト | ○ |
+| `pcloud-login` | — | pCloud にログイン | ○ |
+| `pcloud-logout` | — | pCloud からログアウト | ○ |
 | `cloud-manage` | `cloud-connections` `cloud-accounts` | クラウド接続の管理 | ○ |
 
 ---
