@@ -1439,19 +1439,41 @@ impl OmnibarController {
     /// ドライブは文字の列挙（`GetLogicalDrives`）、定番フォルダーは既知フォルダーの実パス
     /// （存在は確かめない。`AppAliasSources::builtin` と同じ）と一度だけ組む表引きの表示名だけ。
     fn gather_go_sources(state: &WindowState) -> super::goto_list::GotoSources {
+        use super::NavigationController;
         use super::goto_list::{BuiltinSource, DriveSource, GotoSources};
         use crate::application::location_alias::{AliasSources, BuiltinFolder};
+        use crate::domain::virtual_path::VirtualPath;
 
         let services = &state.services;
         let history = &services.history_manager;
+        // ドライブ行に併記する「入る場所」は、確定時の `navigate_to_drive` と同じ規則
+        // （`drive_entry_target`）で求める。設定の読み込みは開いたときの 1 回だけ。
+        let remember = services
+            .config_repository
+            .as_ref()
+            .map(|repo| repo.load())
+            .unwrap_or_default()
+            .remember_drive_dirs();
+        let current = state.ui.pane_manager.panes[state.ui.pane_manager.active_pane_index()]
+            .active_tab()
+            .navigator
+            .get_current_path()
+            .clone();
         let drives = services
             .file_system
             .list_drives()
             .unwrap_or_default()
             .into_iter()
             .map(|root| {
-                let last_dir = root.chars().next().and_then(|c| history.drive_dir(c));
-                DriveSource { root, last_dir }
+                let root_path = VirtualPath::from_string(&root);
+                let remembered = NavigationController::drive_memory_key(&root_path)
+                    .and_then(|c| history.drive_dir(c))
+                    .map(|dir| VirtualPath::from_string(&dir));
+                let target = NavigationController::drive_entry_target(
+                    &root_path, &current, remembered, remember,
+                );
+                let entry = (target != root_path).then(|| target.to_canonical_url());
+                DriveSource { root, entry }
             })
             .collect();
         let alias_sources =
@@ -1516,13 +1538,30 @@ impl OmnibarController {
         Self::deactivate_go(state, window);
         let pane_index = state.ui.pane_manager.active_pane_index();
         match target {
-            Some(GotoTarget::Path(path)) => NavigationController::navigate_to_path(
-                state,
-                window,
-                pane_index,
-                VirtualPath::from_string(&path),
-                Some(String::new()),
-            ),
+            // 登録フォルダー・定番・履歴。ID ベースのクラウド（GD / Box）で未ログインなら、
+            // アドレス欄の Enter と同じくログイン確認を挟む（ログイン後にそこへ移動する）。
+            Some(GotoTarget::Path(path)) => {
+                let target = VirtualPath::from_string(&path);
+                if crate::presentation::keyboard::KeyboardHandler::confirm_id_based_login(
+                    state, window, &target,
+                ) {
+                    return;
+                }
+                NavigationController::navigate_to_path(
+                    state,
+                    window,
+                    pane_index,
+                    target,
+                    Some(String::new()),
+                );
+            }
+            // ピン留めはホームのピン留め一覧と同じ開き方（サービスルートのログイン確認・
+            // ドライブのルートの #1350 入場）。
+            Some(GotoTarget::Pinned(path)) => {
+                crate::presentation::windows::listview_notify_handler::open_pinned_listing_item(
+                    state, window, pane_index, &path,
+                );
+            }
             Some(GotoTarget::Drive(letter)) => NavigationController::navigate_to_drive(
                 state,
                 window,
@@ -3619,6 +3658,12 @@ mod tests {
     /// 戻り値の `calls` はその一覧への呼び出し記録。
     fn state_for_mode_table() -> (WindowState, MockAddressBar, Arc<Mutex<Vec<String>>>) {
         let (mut state, ab) = state_with_three_tabs();
+        // `Go` の候補列が OS の既知フォルダーの解決に依らず空にならないように（残骸の判定が
+        // 「行がある」なので、空だと畳んだかどうかを何も確かめずに通る）。
+        state
+            .services
+            .registered_folder_manager
+            .add(r"D:\registered".to_string());
         let lv = MockListView::new();
         let calls = lv.calls.clone();
         state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(lv));

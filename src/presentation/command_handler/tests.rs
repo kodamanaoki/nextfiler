@@ -1174,6 +1174,99 @@ fn go_to_place_lists_registered_folders_and_navigates_to_the_chosen_row() {
     );
 }
 
+/// 場所へ移動（#1425）の行を、照合語で 1 行に絞ってから確定する。絞った結果が 1 行であることと、
+/// その行のラベルを返す（確定前に読む）。
+fn open_go_and_execute_only_row(setup: &mut TestSetup, query: &str) -> String {
+    use crate::presentation::components::specs::AddressBarOperation;
+    use crate::presentation::windows::window_state::OmnibarController;
+    use crate::tests::mocks::MockAddressBar;
+
+    let address_bar = MockAddressBar::new();
+    setup.state.ui.ui_components.address_bar = Some(Box::new(address_bar.clone()));
+    let window = HWND(std::ptr::null_mut());
+    NavigationHandler::handle(window, &mut setup.state, menu::IDM_NAV_GO_TO_PLACE as u32);
+    address_bar.set_path(query);
+    OmnibarController::on_go_query_changed(&mut setup.state);
+    let items = address_bar.items();
+    assert_eq!(items.len(), 1, "'{query}' で 1 行に絞られる前提: {items:?}");
+    OmnibarController::execute_selected_go(&mut setup.state, window);
+    items[0].clone()
+}
+
+/// ドライブの行は #1350 の入場規則で入り、行に併記した場所と実際の行き先が一致する：
+/// 別のドライブに居れば記憶先へ、記憶を無効にすればルートへ（どちらも併記がそれに従う）。
+#[test]
+fn go_to_place_drive_row_shows_and_enters_the_same_place() {
+    for (remember, expected) in [(true, r"E:\photos"), (false, r"E:\")] {
+        let mut config = AppConfig::default();
+        config.navigation = Some(crate::domain::config::NavigationConfig {
+            remember_drive_dirs: Some(remember),
+            ..Default::default()
+        });
+        let mut setup = TestSetup::with_config(config.clone());
+        if let Some(repo) = &setup.state.services.config_repository {
+            repo.save(&config).unwrap();
+        }
+        *setup.fs.drives.lock().unwrap() = vec!["C:\\".to_string(), "E:\\".to_string()];
+        setup
+            .state
+            .services
+            .history_manager
+            .record_drive_dir('E', r"E:\photos".to_string())
+            .unwrap();
+        let requested_paths = setup.attach_job_manager();
+
+        let label = open_go_and_execute_only_row(&mut setup, "E:");
+
+        assert_eq!(
+            label.contains("photos"),
+            remember,
+            "remember={remember}: 併記は行き先に従うべき: {label}"
+        );
+        let requested = requested_paths
+            .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
+            .expect("ドライブへの列挙要求が投入されるべき");
+        assert_eq!(
+            requested,
+            VirtualPath::from_string(expected),
+            "remember={remember}"
+        );
+    }
+}
+
+/// ピン留めしたドライブのルートは、ホームのピン留めから開くのと同じく記憶先へ入る（#1350）。
+#[test]
+fn go_to_place_pinned_drive_root_enters_the_remembered_folder() {
+    crate::tests::i18n::init_i18n();
+    let mut setup = TestSetup::new();
+    let pinned =
+        std::sync::Arc::new(crate::application::pinned_folder_manager::PinnedFolderManager::new());
+    pinned.load_state(&[r"E:\".to_string()]);
+    setup
+        .state
+        .services
+        .cloud_fs
+        .set_pinned_folder_manager(pinned);
+    setup
+        .state
+        .services
+        .history_manager
+        .record_drive_dir('E', r"E:\photos".to_string())
+        .unwrap();
+    let requested_paths = setup.attach_job_manager();
+
+    let label = open_go_and_execute_only_row(&mut setup, "E:");
+
+    assert!(
+        label.starts_with(&crate::fl!("omnibar-go-group-pinned")),
+        "ピンの行が当たる前提（モックのドライブは C: だけ）: {label}"
+    );
+    let requested = requested_paths
+        .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
+        .expect("列挙要求が投入されるべき");
+    assert_eq!(requested, VirtualPath::from_string(r"E:\photos"));
+}
+
 /// [`menu::IDM_PANE_FOCUS_LEFT`] / [`menu::IDM_PANE_FOCUS_RIGHT`] は絶対指定（#1404）。
 /// 右は単一ペイン表示では警告トーストで何もしないが、**左はペイン 0 が常に在るので単一ペインでも
 /// 実行される**——トーストで止まらず `set_focus` まで届くことを見る。

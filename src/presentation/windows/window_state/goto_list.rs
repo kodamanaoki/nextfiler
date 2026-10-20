@@ -1,6 +1,6 @@
 //! 場所へ移動（GoTo 統合ナビゲーション、#1425）の純粋モデル。
 //!
-//! 登録フォルダー・ピン留め・ドライブ・定番フォルダー・入力履歴を 1 つの候補一覧に合流させ、
+//! 登録フォルダー・ピン留め・ドライブ・定番フォルダー・訪問履歴を 1 つの候補一覧に合流させ、
 //! 打鍵で絞り込む。器はタブ一覧（#1392、[`super::tab_list`]）と同じ Omnibar のドロップダウンで、
 //! Win32 に依存しない部分（行の組み立て・重複の除去・絞り込み）だけをここへ置く。候補源を
 //! 集める（I/O を伴う）側と確定する側は `OmnibarController::activate_go` /
@@ -52,8 +52,11 @@ impl GotoGroup {
 /// 一覧の 1 行が確定されたときの行き先。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GotoTarget {
-    /// 場所（`VirtualPath::from_string` へ渡せる文字列）へ移動する。
+    /// 場所（`VirtualPath::from_string` へ渡せる文字列）へ移動する（登録フォルダー・定番・履歴）。
     Path(String),
+    /// ピン留め。ホームのピン留め一覧から開くのと同じ経路（`open_pinned_listing_item`：
+    /// クラウドのサービスルートはログイン確認、ドライブのルートは #1350 の入場）で開く。
+    Pinned(String),
     /// ドライブへ入る。記憶した最終訪問先（#1350）の解決は `navigate_to_drive` に任せる。
     Drive(char),
 }
@@ -63,8 +66,11 @@ pub enum GotoTarget {
 pub struct DriveSource {
     /// ルート（`"C:\\"` 形式）。
     pub root: String,
-    /// そのドライブで最後に居た場所（#1350）。行に併記するだけで、行き先の決定には使わない。
-    pub last_dir: Option<String>,
+    /// 確定したときに入る場所がルートでなければその場所（#1350 の記憶先）。行に併記する。
+    /// 集める側が `NavigationController::drive_entry_target`（確定時の行き先を決める同じ規則）で
+    /// 求めた値を渡す——記録をそのまま載せると、記憶が無効のときや今そのドライブに居るとき
+    /// （どちらもルートへ入る）に、行の表示と実際の行き先が食い違う。
+    pub entry: Option<String>,
 }
 
 /// 定番フォルダー 1 件。
@@ -85,7 +91,7 @@ pub struct GotoSources {
     pub pinned: Vec<String>,
     pub drives: Vec<DriveSource>,
     pub builtin: Vec<BuiltinSource>,
-    /// 入力履歴（新しい順、正規 URL）。
+    /// 訪問履歴（新しい順、正規 URL）。
     pub history: Vec<String>,
 }
 
@@ -136,7 +142,7 @@ pub fn collect_rows(sources: &GotoSources) -> Vec<GotoRow> {
         let letter = letter.to_ascii_uppercase();
         let name = format!("{letter}:");
         let path_display = drive
-            .last_dir
+            .entry
             .as_deref()
             .map(|dir| display_path(&VirtualPath::from_string(dir)))
             .unwrap_or_else(|| drive.root.clone());
@@ -189,9 +195,13 @@ fn push_path_row(
     }
     let path_display = display_path(&vpath);
     let name = name.unwrap_or_else(|| last_segment(&path_display));
+    let target = match group {
+        GotoGroup::Pinned => GotoTarget::Pinned(path.to_string()),
+        _ => GotoTarget::Path(path.to_string()),
+    };
     rows.push(GotoRow {
         group,
-        target: GotoTarget::Path(path.to_string()),
+        target,
         label: row_label(group, &name, &path_display),
         name,
         path_display,
@@ -251,7 +261,7 @@ mod tests {
             pinned: vec![r"D:\pinned".to_string()],
             drives: vec![DriveSource {
                 root: r"E:\".to_string(),
-                last_dir: None,
+                entry: None,
             }],
             builtin: vec![BuiltinSource {
                 folder: BuiltinFolder::Downloads,
@@ -307,7 +317,7 @@ mod tests {
             registered: vec![registered(r"E:\", None, None)],
             drives: vec![DriveSource {
                 root: r"e:\".to_string(),
-                last_dir: Some(r"E:\photos".to_string()),
+                entry: Some(r"E:\photos".to_string()),
             }],
             ..Default::default()
         };
@@ -319,7 +329,7 @@ mod tests {
         assert_eq!(rows[1].name, "E:");
         assert!(
             rows[1].path_display.contains("photos"),
-            "記憶した最終訪問先が併記されるべき: {:?}",
+            "確定時に入る場所（記憶先）が併記されるべき: {:?}",
             rows[1]
         );
     }
@@ -358,6 +368,11 @@ mod tests {
         let rows = collect_rows(&sources);
 
         assert_eq!(rows[0].name, "folder");
+        assert_eq!(
+            rows[0].target,
+            GotoTarget::Pinned(sources.pinned[0].clone()),
+            "ピンの行はピン留めの開き方で開く"
+        );
     }
 
     /// 同点の行はグループ順を保つ（安定ソート）。どちらも名前の前方一致で同じ長さ。

@@ -225,27 +225,8 @@ impl KeyboardHandler {
             );
 
             // ID ベースのクラウド（Google Drive / Box）を実 VirtualPath（gdrive://... 等）で
-            // 直接開いた場合、未ログインならログイン確認ダイアログを表示する。旧・サービス別
-            // 2 コピーを is_id_based + fs_for_service + brand_name の単一経路へ集約する（#780）。
-            if virtual_path.is_id_based()
-                && let Some(service) = virtual_path.service_type()
-                && state.services.cloud_fs.fs_for_service(service).is_none()
-                && state.services.auth_services.get(service).is_some()
-            {
-                use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
-                use crate::presentation::windows::main_window::app_message::{
-                    CloudLoginRequest, PendingAfterLogin,
-                };
-                AuthenticationOrchestrator::post_login_confirm(
-                    window,
-                    CloudLoginRequest {
-                        auth_service: service,
-                        login_service: service,
-                        label: service.brand_name().to_string(),
-                        log_name: service.brand_name(),
-                        pending: PendingAfterLogin::CloudNav(virtual_path),
-                    },
-                );
+            // 直接開いた場合、未ログインならログイン確認ダイアログを表示する（#780）。
+            if Self::confirm_id_based_login(state, window, &virtual_path) {
                 return Some(LRESULT(0));
             }
 
@@ -630,6 +611,40 @@ impl KeyboardHandler {
             Self::normalize_address_input(raw),
             Self::normalize_address_input(Self::trim_location_input(raw)),
         )
+    }
+
+    /// ID ベースのクラウド（Google Drive / Box）の場所 `target` を開こうとしていて、そのサービスに
+    /// 未ログインなら、ログイン確認を投函して `true` を返す（ログイン後に `target` へ移動する）。
+    /// 旧・サービス別 2 コピーを is_id_based + fs_for_service + brand_name の単一経路へ集約した
+    /// もの（#780）。アドレス欄の Enter と場所へ移動（#1425）の確定が共有する。
+    pub(crate) fn confirm_id_based_login(
+        state: &WindowState,
+        window: HWND,
+        target: &VirtualPath,
+    ) -> bool {
+        let Some(service) = target.service_type().filter(|_| target.is_id_based()) else {
+            return false;
+        };
+        if state.services.cloud_fs.fs_for_service(service).is_some()
+            || state.services.auth_services.get(service).is_none()
+        {
+            return false;
+        }
+        use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
+        use crate::presentation::windows::main_window::app_message::{
+            CloudLoginRequest, PendingAfterLogin,
+        };
+        AuthenticationOrchestrator::post_login_confirm(
+            window,
+            CloudLoginRequest {
+                auth_service: service,
+                login_service: service,
+                label: service.brand_name().to_string(),
+                log_name: service.brand_name(),
+                pending: PendingAfterLogin::CloudNav(target.clone()),
+            },
+        );
+        true
     }
 
     /// 移動先（Goto）ダイアログの入力を、解決へ渡す前に正規化する。

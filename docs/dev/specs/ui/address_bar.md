@@ -748,11 +748,11 @@ Omnibar は COMBOBOX のドロップダウンをそのまま使えますが、�
 
 ## 13. 場所へ移動（#1425）
 
-コマンド `go-to-place`（別名 `places` / `jump`、Navigation、パレット掲載）で開く `OmnibarMode::Go`。登録フォルダー・ピン留め・ドライブ・定番フォルダー・入力履歴を 1 つの候補一覧に合流させ、絞り込んで移動する。器はタブの一覧（`Tabs`, #1392）と同じ Omnibar のドロップダウンで、純粋モデルは [`goto_list.rs`](../../../../src/presentation/windows/window_state/goto_list.rs)、候補源の収集と確定は `omnibar_controller.rs` の `activate_go` / `gather_go_sources` / `on_go_query_changed` / `execute_selected_go` / `deactivate_go` が担う。コマンドの説明は [commands.md](../operations/commands.md#場所へ移動)。
+コマンド `go-to-place`（別名 `places` / `jump`、Navigation、パレット掲載）で開く `OmnibarMode::Go`。登録フォルダー・ピン留め・ドライブ・定番フォルダー・訪問履歴を 1 つの候補一覧に合流させ、絞り込んで移動する。器はタブの一覧（`Tabs`, #1392）と同じ Omnibar のドロップダウンで、純粋モデルは [`goto_list.rs`](../../../../src/presentation/windows/window_state/goto_list.rs)、候補源の収集と確定は `omnibar_controller.rs` の `activate_go` / `gather_go_sources` / `on_go_query_changed` / `execute_selected_go` / `deactivate_go` が担う。コマンドの説明は [commands.md](../operations/commands.md#場所へ移動)。
 
 ### 13.1 候補源と並び
 
-- グループ順は「登録フォルダー → ピン留め → ドライブ → 定番フォルダー → 入力履歴」。グループ内は各候補源の順（登録・ピンは利用者の並べた順、ドライブは文字順、定番は `BuiltinFolder::ALL`＝home / desktop / documents / downloads / music / pictures / videos の順、履歴は新しい順）。
+- グループ順は「登録フォルダー → ピン留め → ドライブ → 定番フォルダー → 訪問履歴」。グループ内は各候補源の順（登録・ピンは利用者の並べた順、ドライブは文字順、定番は `BuiltinFolder::ALL`＝home / desktop / documents / downloads / music / pictures / videos の順、履歴は新しい順）。
 - 行は `接頭辞: 名前  —  表示パス`。接頭辞は ja で 登録 / ピン / ドライブ / 定番 / 履歴。
 - 定番フォルダーの表示名は Explorer のローカライズ名。英語名（`/downloads` と同じ綴り）でも引ける。登録フォルダーはエイリアス（§12 / #1461）でも引ける。
 
