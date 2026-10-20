@@ -29,9 +29,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow,
     GWLP_USERDATA, GetWindowLongPtrW, HMENU, IDC_ARROW, LoadCursorW, RegisterClassExW, SW_HIDE,
     SW_SHOW, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_ERASEBKGND, WM_GETDLGCODE, WM_GETOBJECT, WM_KEYDOWN, WM_KILLFOCUS,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_PAINT,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETFOCUS, WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPSIBLINGS,
+    WINDOW_STYLE, WM_CONTEXTMENU, WM_ERASEBKGND, WM_GETDLGCODE, WM_GETOBJECT, WM_KEYDOWN,
+    WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE,
+    WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETFOCUS, WM_TIMER, WNDCLASSEXW, WS_CHILD,
+    WS_CLIPSIBLINGS,
 };
 use windows::core::w;
 
@@ -261,6 +262,7 @@ impl FolderBar {
                 WM_KEYDOWN => {
                     event_handler::handle_key_down(state, window, message, wparam, lparam)
                 }
+                WM_CONTEXTMENU => event_handler::handle_context_menu(state, window, lparam),
                 WM_SETFOCUS => event_handler::handle_set_focus(state, window),
                 WM_KILLFOCUS => event_handler::handle_kill_focus(state, window),
                 NFFB_DRAG_OVER => event_handler::handle_drag_over(state, window, lparam),

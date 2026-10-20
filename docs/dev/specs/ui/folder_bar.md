@@ -226,7 +226,8 @@ pub struct FolderBar {
 | `WM_LBUTTONDOWN` / `WM_LBUTTONUP` | 左クリック（移動 / 「»」のポップアップ） |
 | `WM_MBUTTONDOWN` / `WM_MBUTTONUP` | 中クリック（新しいタブ） |
 | `WM_RBUTTONDOWN` / `WM_RBUTTONUP` | 右クリック（コンテキストメニュー） |
-| `WM_GETDLGCODE` / `WM_KEYDOWN` | `←` `→` `Space` `Enter` `Shift+F10` アプリケーションキー |
+| `WM_GETDLGCODE` / `WM_KEYDOWN` | `←` `→` `Space` `Enter` |
+| `WM_CONTEXTMENU` | キーボード由来（`lparam` が `(-1, -1)`）のときだけ、フォーカス中のボタンのコンテキストメニュー。`Shift+F10` は `WM_SYSKEYDOWN` で届くので `WM_KEYDOWN` では拾えず、`DefWindowProc` が `Shift+F10` とアプリケーションキーの両方をこれに変えて送ってくる（ドライブバーと同じ受け方）。マウスの右クリックは `WM_RBUTTONUP` が扱い `DefWindowProc` へ渡さないので、ここには来ない |
 | `WM_SETFOCUS` / `WM_KILLFOCUS` | フォーカス枠の表示 / 消去 |
 | `WM_GETOBJECT` | 支援技術（MSAA）への公開。`OBJID_CLIENT` のときだけ `accessible::on_get_object` が答える |
 | `NFFB_DRAG_OVER`（`WM_USER + 0x31`） | ファイルのドラッグ位置の問い合わせ。`lparam` はクライアント座標（`MAKELPARAM(x, y)`）。戻り値は「指している登録の index + 1」（0 = どこも指していない）。hover の表示も兼ねる（タブバーの `NFTB_DRAG_OVER` と同じ形） |

@@ -11,8 +11,8 @@ use crate::presentation::windows::main_window::app_message::{AppMessage, post_ap
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{ClientToScreen, InvalidateRect};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_APPS,
-    VK_F10, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE,
+    ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_LEFT,
+    VK_RETURN, VK_RIGHT, VK_SPACE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DLGC_WANTARROWS, DLGC_WANTCHARS, DefWindowProcW, GetParent, MSG, PM_REMOVE, PeekMessageW,
@@ -264,8 +264,12 @@ pub(crate) fn handle_getdlgcode() -> LRESULT {
     LRESULT((DLGC_WANTARROWS | DLGC_WANTCHARS) as isize)
 }
 
-/// ←→ でフォーカス移動（端で止まる）、Space / Enter で開く、`Shift+F10` / アプリケーション
-/// キーでコンテキストメニュー。
+/// ←→ でフォーカス移動（端で止まる）、Space / Enter で開く。
+///
+/// コンテキストメニューのキー（`Shift+F10` / アプリケーションキー）はここで拾わない。`F10` は
+/// `WM_SYSKEYDOWN` で届くので `WM_KEYDOWN` の分岐には来ない（PR#2748 レビュー P2）。どちらのキーも
+/// `DefWindowProc` がキーボード由来の `WM_CONTEXTMENU` に変えて送ってくるので、そちら
+/// （[`handle_context_menu`]）の 1 か所で受ける——ここでも拾うと、アプリケーションキーで 2 回開く。
 pub(crate) unsafe fn handle_key_down(
     state: &mut FolderBarState,
     window: HWND,
@@ -274,8 +278,6 @@ pub(crate) unsafe fn handle_key_down(
     lparam: LPARAM,
 ) -> LRESULT {
     let vkey = wparam.0 as u16;
-    let shift =
-        unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(VK_SHIFT.0 as i32) < 0 };
     match vkey {
         v if v == VK_LEFT.0 => {
             move_focus(state, window, -1);
@@ -292,22 +294,40 @@ pub(crate) unsafe fn handle_key_down(
             }
             LRESULT(0)
         }
-        v if v == VK_APPS.0 || (v == VK_F10.0 && shift) => {
-            if let Some(HitZone::Button(index)) = state.focused
-                && let Some(layout) = state.layout_of(index)
-            {
-                let mut anchor = POINT {
-                    x: layout.rect.left,
-                    y: layout.rect.bottom,
-                };
-                unsafe {
-                    let _ = ClientToScreen(window, &mut anchor);
-                }
-                request_context_menu(state, window, index, anchor);
-            }
-            LRESULT(0)
-        }
         _ => unsafe { DefWindowProcW(window, message, wparam, lparam) },
+    }
+}
+
+/// `WM_CONTEXTMENU`。**キーボード由来（`Shift+F10` / アプリケーションキー。`lparam` が
+/// `(-1, -1)`）のときだけ**、フォーカス中のボタンのメニューをそのボタンの左下から開く。
+///
+/// マウスの右クリックは `WM_RBUTTONUP` が押下と離上の照合つきで扱い、`DefWindowProc` へ渡さない
+/// ので、ここへはマウス由来の `WM_CONTEXTMENU` は来ない（来ても開かない——開くと右クリック
+/// 1 回でメニューが 2 回出る）。
+pub(crate) fn handle_context_menu(state: &FolderBarState, window: HWND, lparam: LPARAM) -> LRESULT {
+    if let Some(index) = keyboard_menu_target(state.focused, lparam)
+        && let Some(layout) = state.layout_of(index)
+    {
+        let mut anchor = POINT {
+            x: layout.rect.left,
+            y: layout.rect.bottom,
+        };
+        unsafe {
+            let _ = ClientToScreen(window, &mut anchor);
+        }
+        request_context_menu(state, window, index, anchor);
+    }
+    LRESULT(0)
+}
+
+/// キーボード由来の `WM_CONTEXTMENU` が対象にするボタン（登録の index）。キーボード由来でない・
+/// フォーカスがボタンに無い（「»」・未フォーカス）なら `None`。
+fn keyboard_menu_target(focused: Option<HitZone>, lparam: LPARAM) -> Option<usize> {
+    // `GET_X_LPARAM` / `GET_Y_LPARAM` が両方 -1 ＝キーボード由来（WM_CONTEXTMENU の規約）。
+    let from_keyboard = lparam.0 as u32 == u32::MAX;
+    match focused {
+        Some(HitZone::Button(index)) if from_keyboard => Some(index),
+        _ => None,
     }
 }
 
@@ -397,6 +417,26 @@ mod tests {
         assert_eq!(same_zone(b(0), b(1)), None);
         assert_eq!(same_zone(None, b(1)), None);
         assert_eq!(same_zone(b(1), None), None);
+    }
+
+    /// キーボード由来（`lparam` が -1）の `WM_CONTEXTMENU` だけが、フォーカス中のボタンを対象にする
+    /// （PR#2748 レビュー P2: `Shift+F10` は `WM_SYSKEYDOWN` で届くので `WM_KEYDOWN` では拾えない）。
+    /// マウス由来・「»」・未フォーカスでは開かない。
+    #[test]
+    fn keyboard_context_menu_targets_the_focused_button() {
+        let keyboard = LPARAM(-1);
+        let mouse = LPARAM(((40isize) << 16) | 120);
+        assert_eq!(
+            keyboard_menu_target(Some(HitZone::Button(3)), keyboard),
+            Some(3)
+        );
+        assert_eq!(
+            keyboard_menu_target(Some(HitZone::Button(3)), mouse),
+            None,
+            "マウス由来は WM_RBUTTONUP 側が扱う（2 回開かない）"
+        );
+        assert_eq!(keyboard_menu_target(Some(HitZone::Chevron), keyboard), None);
+        assert_eq!(keyboard_menu_target(None, keyboard), None);
     }
 
     #[test]
