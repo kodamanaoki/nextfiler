@@ -14,7 +14,7 @@ NextFiler の機能要件・実行モデルに関する仕様です。
 | **ローカル**             | Windows ファイルシステム（UNC パスを含む）                |
 | **シェルネームスペース** | PC・ごみ箱などのシェルネームスペースのブラウズ            |
 | **圧縮ファイル**         | 圧縮ファイルのブラウズ（ZIP / RAR / 7z / tar 系 / gz / bz2 / xz / zst / lz4 / CAB / ISO / LZH）。**物理書庫の ZIP だけは書き込み可**（追加・削除・名前の変更など、#1477）で、ネストした書庫と ZIP 以外は読み取り専用。アーカイブ内のアーカイブも多段で開ける |
-| **クラウド**             | SharePoint / OneDrive（Business・Personal）/ Google Drive / Dropbox / Box。サービスごとに有効／無効を設定でき、既定はすべて無効。iCloud Drive は公開 API が無いため対象外（iCloud for Windows の同期フォルダーをローカルとして扱う）。デスクトップクライアントの同期フォルダー（OneDrive / iCloud Drive / Nutstore / SeaDrive ほか Cloud Files API に乗るもの、Dropbox、Google Drive for desktop のミラーフォルダー、Box Drive、pCloud の同期フォルダー）は自動検出してツリーの「同期フォルダー」セクションに並べる（#1508 / #2467 / #2468 / #2470 / #2472 / #2473） |
+| **クラウド**             | SharePoint / OneDrive（Business・Personal）/ Google Drive / Dropbox / Box / pCloud。サービスごとに有効／無効を設定でき、既定はすべて無効。iCloud Drive は公開 API が無いため対象外（iCloud for Windows の同期フォルダーをローカルとして扱う）。デスクトップクライアントの同期フォルダー（OneDrive / iCloud Drive / Nutstore / SeaDrive ほか Cloud Files API に乗るもの、Dropbox、Google Drive for desktop のミラーフォルダー、Box Drive、pCloud の同期フォルダー）は自動検出してツリーの「同期フォルダー」セクションに並べる（#1508 / #2467 / #2468 / #2470 / #2472 / #2473） |
 | **ネットワーク**         | SMB（UNC パスとして扱う。ツリーの「ネットワーク」→ サーバー（`\\HOST`）→ 共有と辿れ、サーバーの共有一覧は WNet で列挙する #1489）/ SFTP（`sftp://`）/ FTP・FTPS（`ftp://` / `ftps://`）/ WebDAV（`webdav://` / `davs://`）/ S3・S3 互換（`s3://` / `s3http://`）/ Seafile（`seafile://` / `seafilehttp://`、Web API） |
 | **疑似フォルダー**       | ツリーのセクション見出し（`pinned://` / `tag://` / `drives://` / `cloud://` / `sync://` / `wsl://`）、ホーム画面（`home://`、[ホーム画面](ui/home_view.md)）、クラウドの合成ルート（`onedrive-root://` / `sharepoint-root://`）、検索結果（`search://`）、タグの横断集約（`tag://{id}`） |
 
@@ -23,7 +23,7 @@ NextFiler の機能要件・実行モデルに関する仕様です。
   「プロバイダー 1 つ + レジストリ登録 1 行」で完結します（[アーキテクチャ](../architecture.md)）。
 - FTPS / `davs://` のサーバー証明書は指紋 TOFU で検証するため、自己署名証明書のサーバーにも接続できます。
 
-各ストレージの詳細仕様: [SharePoint](filesystem/sharepoint.md) / [OneDrive](filesystem/onedrive.md) / [Google Drive](filesystem/google_drive.md) / [Dropbox](filesystem/dropbox.md) / [Box](filesystem/box.md) / [SMB](filesystem/smb.md) / [パスの扱い](filesystem/path_handling.md) / [圧縮形式プロバイダー](../development/archive_providers.md) / [認証](auth/overview.md)
+各ストレージの詳細仕様: [SharePoint](filesystem/sharepoint.md) / [OneDrive](filesystem/onedrive.md) / [Google Drive](filesystem/google_drive.md) / [Dropbox](filesystem/dropbox.md) / [Box](filesystem/box.md) / [pCloud](filesystem/pcloud.md) / [SMB](filesystem/smb.md) / [パスの扱い](filesystem/path_handling.md) / [圧縮形式プロバイダー](../development/archive_providers.md) / [認証](auth/overview.md)
 
 なお、アーカイブの**ブラウズ**は上記の全形式に対応しますが、作成・展開はその一部だけです。
 [圧縮](operations/commands.md#圧縮) コマンドが作れるのも [展開](operations/commands.md#展開)

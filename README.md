@@ -17,7 +17,7 @@ NextFiler は、キーボードによる効率的な操作とモダンなユー�
 - **非同期ファイル操作**: コピー・移動・削除などの時間のかかる操作はバックグラウンドで実行され、
   操作中に UI がフリーズしません。
 - **多様なストレージ**: ローカルに加え、圧縮ファイルの中身、クラウドストレージ
-  （SharePoint / OneDrive / Google Drive / Dropbox / Box）、ネットワーク
+  （SharePoint / OneDrive / Google Drive / Dropbox / Box / pCloud）、ネットワーク
   （SMB / SFTP / FTP / WebDAV / S3 / Seafile）を同じ操作でブラウズできます。
 - **検索と絞り込み**: 一覧をその場で絞り込む即時フィルター、結果をフォルダーのように開ける検索、
   コマンド名で実行するコマンドパレットを備えます。

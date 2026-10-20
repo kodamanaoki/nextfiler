@@ -217,6 +217,7 @@ src/
 │   ├── google_drive_filesystem.rs # Google Drive 固有点（+ models/provider/reader/writer）
 │   ├── dropbox_filesystem.rs      # Dropbox 固有点（+ models/provider/reader/writer）
 │   ├── box_filesystem.rs          # Box 固有点（+ models/provider/reader/writer）
+│   ├── pcloud_filesystem.rs       # pCloud 固有点（+ models/provider/reader/writer）
 │   ├── connection_filesystem.rs   # 接続型（非HTTP）FS の共通基盤（+ pool / mock）
 │   ├── sftp_filesystem.rs         # SFTP FS（+ session/transfer/host_key/repository 等）
 │   ├── ftp_filesystem.rs          # FTP/FTPS FS（+ session/transfer/repository 等）
@@ -656,7 +657,7 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | 9  | `WebDavSchemeProvider`        | `VirtualPath::WebDav`（`webdav://` / `davs://`）          |
 | 10 | `S3SchemeProvider`            | `VirtualPath::S3`（`s3://`＝HTTPS / `s3http://`、#407）   |
 | 11 | `SeafileSchemeProvider`       | `VirtualPath::Seafile`（`seafile://`＝HTTPS / `seafilehttp://`、#2537） |
-| 12 | `CloudSchemeProvider` × 6     | クラウド各サービス。SharePoint / Google Drive / Dropbox / Box / OneDrive Personal / OneDrive Business の**汎用実装 6 インスタンス**（OneDrive の 2 つは同じ `OneDrive` バリアントを URL で判別する） |
+| 12 | `CloudSchemeProvider` × 7     | クラウド各サービス。SharePoint / Google Drive / Dropbox / Box / pCloud / OneDrive Personal / OneDrive Business の**汎用実装 7 インスタンス**（OneDrive の 2 つは同じ `OneDrive` バリアントを URL で判別する） |
 | 13 | `UnsupportedSchemeProvider`   | 上のどれにも先取りされなかった `scheme://`（未対応スキーム）を、ローカル FS へ落ちる前に専用のエラーで止める（#1302）。**必ず `LocalSchemeProvider` の直前** |
 | 14 | `LocalSchemeProvider`         | 任意の `VirtualPath::Physical`（**`Physical` を受けるものの中で必ず末尾**） |
 | —  | `SearchSchemeProvider`         | `VirtualPath::Search`（`search://`）。`Local` の後ろに積まれ、**解決器の一覧（`LocationFileSystemResolver`）には入らない** |
@@ -703,8 +704,8 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | `archive_filesystem.rs`                     | `FileSystem` トレイトのアーカイブファイルシステム実装（物理書庫の ZIP のみ書き込み可。それ以外は読み取り専用） |
 | `zip_edit.rs`                               | ZIP 書庫の編集合成器（#1477）。既存エントリを元のバイト範囲のまま新しい書庫へ写し、追加・削除・改名分だけを合成する。`ArchiveFileSystem` の書き込み側（`archive_filesystem/writable.rs`）が `ArchiveEditor` 経由で使う: [`development/archive_providers.md`](development/archive_providers.md#書き込み1477) |
 | `zip_provider.rs` 他 `*_provider.rs`        | `ArchiveProvider` 実装。ZIP / RAR / 7z / tar 系 / gz / bz2 / xz / zst / lz4 / CAB / ISO / LZH に対応。provider の保持と拡張子による選択は `ArchiveSchemeProvider`（#691）が担う。詳細: [`development/archive_providers.md`](development/archive_providers.md) |
-| `rest_cloud_filesystem.rs` / `graph_filesystem.rs` / `cloud_primitives.rs` | クラウド FS の共通基盤（#689）。クラウドは **2 クラスタ**に分かれ、簡易REST三種（Dropbox / Box / Google Drive）は `RestCloudFileSystem<P>` + `CloudProvider`、Graph 双子（OneDrive / SharePoint）は `GraphFileSystem<P>` + `GraphProvider` を土台とする。両者に共通するのは `cloud_primitives` のプリミティブ（ストリーミングダウンロード・レスポンス検証・進捗表示名）のみ |
-| `sharepoint_filesystem.rs` / `onedrive_filesystem.rs` / `google_drive_filesystem.rs` / `dropbox_filesystem.rs` / `box_filesystem.rs` | 上記基盤に差し込む各サービスの固有点（URL 構造・モデル・認証・エラー整形）。実装ガイド: [`development/cloud_storage_providers.md`](development/cloud_storage_providers.md)／個別仕様: [SharePoint](specs/filesystem/sharepoint.md) / [OneDrive](specs/filesystem/onedrive.md) / [Google Drive](specs/filesystem/google_drive.md) / [Dropbox](specs/filesystem/dropbox.md) / [Box](specs/filesystem/box.md) |
+| `rest_cloud_filesystem.rs` / `graph_filesystem.rs` / `cloud_primitives.rs` | クラウド FS の共通基盤（#689）。クラウドは **2 クラスタ**に分かれ、簡易REST四種（Dropbox / Box / Google Drive / pCloud）は `RestCloudFileSystem<P>` + `CloudProvider`、Graph 双子（OneDrive / SharePoint）は `GraphFileSystem<P>` + `GraphProvider` を土台とする。両者に共通するのは `cloud_primitives` のプリミティブ（ストリーミングダウンロード・レスポンス検証・進捗表示名）のみ |
+| `sharepoint_filesystem.rs` / `onedrive_filesystem.rs` / `google_drive_filesystem.rs` / `dropbox_filesystem.rs` / `box_filesystem.rs` / `pcloud_filesystem.rs` | 上記基盤に差し込む各サービスの固有点（URL 構造・モデル・認証・エラー整形）。実装ガイド: [`development/cloud_storage_providers.md`](development/cloud_storage_providers.md)／個別仕様: [SharePoint](specs/filesystem/sharepoint.md) / [OneDrive](specs/filesystem/onedrive.md) / [Google Drive](specs/filesystem/google_drive.md) / [Dropbox](specs/filesystem/dropbox.md) / [Box](specs/filesystem/box.md) / [pCloud](specs/filesystem/pcloud.md) |
 | `connection_filesystem.rs` (`connection_filesystem/`) | 接続型（非HTTP）プロトコル FS の共通基盤（`ConnectionFileSystem<P>` + `ConnectionPool<P>`）。SFTP/FTP のセッション/接続プール/再接続を集約。新 FS の基盤選択と最低要件: [`development/filesystem_requirements.md`](development/filesystem_requirements.md) |
 | `sftp_filesystem.rs` / `ftp_filesystem.rs`  | 上記基盤に差し込む SFTP（#539）/ FTP・FTPS（#871）のプロトコル実装 |
 | `s3_filesystem.rs` (`s3_filesystem/`)       | Amazon S3 / S3 互換ストレージ（`s3://` が HTTPS・`s3http://` が平文 HTTP、#407）。リクエストごとに SigV4 で署名する HTTP 実装で、接続型基盤にも REST 基盤にも乗らないため WebDAV と同じく **`FileSystem` を直接実装**する |

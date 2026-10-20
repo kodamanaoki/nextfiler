@@ -14,8 +14,9 @@ AuthServices（ServiceType → Arc<AuthService> のレジストリ）
 
 `OAuthTokenProvider` / `DpapiTokenStorage` はいずれも全サービス共通の単一実装で、サービス差は
 `AuthConfig`（`service_type` / `scopes` / `client_id` / `client_secret` / `tenant_id`）と、
-`AuthService` へ与えるストレージキーだけで表現する。対応サービスは `ServiceType` の 6 値
-（SharePoint / OneDrive for Business / OneDrive Personal / Google Drive / Dropbox / Box）。
+`AuthService` へ与えるストレージキーだけで表現する。対応サービスは `ServiceType` の 7 値
+（SharePoint / OneDrive for Business / OneDrive Personal / Google Drive / Dropbox / Box / pCloud）。
+pCloud だけは認可コードフローでなくトークン（implicit）フローで、リフレッシュトークンを持たない（[oauth.md](oauth.md)）。
 
 ### 関連ファイル
 
@@ -188,6 +189,7 @@ storage.load()
 | Google Drive | `STORAGE_KEY_GOOGLE_DRIVE` | `google_drive_token.dat` |
 | Dropbox | `STORAGE_KEY_DROPBOX` | `dropbox_token.dat` |
 | Box | `STORAGE_KEY_BOX` | `box_token.dat` |
+| pCloud | `STORAGE_KEY_PCLOUD` | `pcloud_token.dat` |
 
 SharePoint と OneDrive for Business は同一 Azure AD テナントで認証できるため、単一の `AuthService`
 （＝単一のトークンファイル）を `AuthServices` レジストリの 2 キーへ共有登録する。したがって両者の
