@@ -163,6 +163,10 @@ pub fn file_drag_ok_effects(allow_move: bool) -> DROPEFFECT {
 /// `InitializeFromWindow`（同じ窓・同じデータ）をフラグ付きで先に済ませる。データに画像が
 /// 載っていれば `SHDoDragDrop` は作り直さない。失敗しても従来どおり `SHDoDragDrop` が画像を作る
 /// （説明文が出ないだけ）ので、結果は捨てる。
+///
+/// **外部へのドラッグの見た目も変わる。** このフラグはどのドロップ先にも効くので、NextFiler から
+/// エクスプローラーやデスクトップへドラッグしたときも、相手が書く説明（「移動先: …」など）が
+/// 画像の下に出る（エクスプローラー同士のドラッグと同じ）。仮想ドラッグ（#597）はここを通らない。
 fn allow_drop_description(hwnd: HWND, data: &IDataObject) {
     use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
     use windows::Win32::UI::Shell::{

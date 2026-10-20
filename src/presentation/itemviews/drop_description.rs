@@ -4,9 +4,21 @@
 //! ドラッグ中の `IDataObject` へ `DROPDESCRIPTION` を `SetData` すると、ドラッグ画像を描く
 //! シェル（`IDropTargetHelper`）がカーソルの横に文言を出す。
 //!
-//! いま使うのはフォルダーバー（[`DropSurface::FolderBar`]）だけ。背の低いバーのボタンは
+//! いま書くのはフォルダーバー（[`DropSurface::FolderBar`]）だけ。背の低いバーのボタンは
 //! シェルのドラッグ画像に覆われて、指しているボタンの強調が見えないため（実機で確認）。
-//! 他の面（一覧・ツリー・タブバー）への展開は別 Issue。
+//! 他の面（一覧・ツリー・タブバー）への展開は #2745。
+//!
+//! # 出るための条件（実機で確認）
+//!
+//! - 書き換えのたびにドラッグ画像の窓へ描き直しを知らせる（[`invalidate_drag_window`]）。
+//!   書き込むだけでは出ない。
+//! - ドラッグ元が説明文を許している（`DSH_ALLOWDROPDESCRIPTIONTEXT`）。エクスプローラーは
+//!   立てている。NextFiler 自身のドラッグは `drag_source::run_file_drag` が立てる——その結果、
+//!   NextFiler から**外部**（エクスプローラー・デスクトップ）へドラッグしたときも、相手が書く
+//!   説明（「移動先: …」など）が出るようになった（エクスプローラー同士のドラッグと同じ見た目）。
+//! - **クラウド・書庫が元の仮想ドラッグ（#597、`run_virtual_file_drag`）では出ない。** 自前の
+//!   データオブジェクトは説明を保持せず（`SetData` を受けて捨てる）、ドラッグ画像の初期化も
+//!   通らない。展開は #2745 で扱う。
 //!
 //! [`DropSurface::FolderBar`]: super::external_drop_target
 
@@ -48,9 +60,15 @@ pub(crate) fn clear(data: &IDataObject) -> bool {
     write(data, DROPIMAGE_INVALID, "", "")
 }
 
-/// UTF-16 で `dst`（終端 NUL 込みで収まる長さ）へ詰める。溢れる分は切る。
+/// UTF-16 で `dst`（終端 NUL 込みで収まる長さ）へ詰める。溢れる分は切る。サロゲートペアの
+/// 途中では切らない（末尾に上位サロゲートだけが残ると不正な文字が出る）。
 fn copy_wide(dst: &mut [u16; 260], text: &str) {
-    let wide: Vec<u16> = text.encode_utf16().take(dst.len() - 1).collect();
+    let mut wide: Vec<u16> = text.encode_utf16().take(dst.len() - 1).collect();
+    if text.encode_utf16().count() > wide.len()
+        && wide.last().is_some_and(|&u| (0xD800..0xDC00).contains(&u))
+    {
+        wide.pop();
+    }
     dst[..wide.len()].copy_from_slice(&wide);
     dst[wide.len()] = 0;
 }
@@ -159,6 +177,7 @@ mod tests {
 
     #[test]
     fn each_effect_has_its_own_image_and_names_the_destination() {
+        crate::tests::i18n::init_i18n();
         for (kind, image) in [
             (DropEffectKind::Move, DROPIMAGE_MOVE),
             (DropEffectKind::Copy, DROPIMAGE_COPY),
@@ -179,5 +198,63 @@ mod tests {
         copy_wide(&mut buf, &"あ".repeat(400));
         assert_eq!(buf[259], 0, "終端 NUL が収まる");
         assert_eq!(buf[258], "あ".encode_utf16().next().unwrap());
+    }
+
+    #[test]
+    fn truncation_does_not_split_a_surrogate_pair() {
+        // 258 単位の「あ」の後ろに絵文字（2 単位）。259 単位で切ると上位サロゲートだけが残る。
+        let text = format!("{}😀", "あ".repeat(258));
+        let mut buf = [0xFFFFu16; 260];
+        copy_wide(&mut buf, &text);
+        assert_eq!(buf[258], 0, "絵文字は丸ごと落とし、ペアの片割れを残さない");
+        assert_eq!(buf[257], "あ".encode_utf16().next().unwrap());
+    }
+
+    /// シェル製のデータオブジェクトへ書いて読み戻す。packed な `DROPDESCRIPTION` の詰め方
+    /// （種類・文言・差し込み）と、`clear` が `DROPIMAGE_INVALID` を書くことを確かめる。
+    /// ドラッグ画像の窓（`DragWindow`）が無いデータでも書き込みは成功する（描き直しは何もしない）。
+    #[test]
+    fn written_description_reads_back() {
+        crate::tests::i18n::init_i18n();
+        use windows::Win32::System::Ole::ReleaseStgMedium;
+        use windows::Win32::UI::Shell::SHCreateDataObject;
+
+        let _com = crate::infrastructure::com_scope::ComScope::new();
+        let data: IDataObject = unsafe { SHCreateDataObject(None, None, None::<&IDataObject>) }
+            .expect("データオブジェクト");
+        let read = |data: &IDataObject| -> (DROPIMAGETYPE, String, String) {
+            let cf = unsafe { RegisterClipboardFormatW(w!("DropDescription")) } as u16;
+            let fmt = FORMATETC {
+                cfFormat: cf,
+                ptd: std::ptr::null_mut(),
+                dwAspect: DVASPECT_CONTENT.0,
+                lindex: -1,
+                tymed: TYMED_HGLOBAL.0 as u32,
+            };
+            unsafe {
+                let mut medium = data.GetData(&fmt).expect("書いた形式が読める");
+                let p = GlobalLock(medium.u.hGlobal) as *const DROPDESCRIPTION;
+                let d = p.read_unaligned();
+                let _ = GlobalUnlock(medium.u.hGlobal);
+                ReleaseStgMedium(&mut medium);
+                let text = |w: [u16; 260]| {
+                    let end = w.iter().position(|&c| c == 0).unwrap_or(w.len());
+                    String::from_utf16_lossy(&w[..end])
+                };
+                let (ty, msg, ins) = (d.r#type, d.szMessage, d.szInsert);
+                (ty, text(msg), text(ins))
+            }
+        };
+
+        assert!(set(&data, DropEffectKind::Move, "宛先B"));
+        let (ty, message, insert) = read(&data);
+        assert_eq!(ty, DROPIMAGE_MOVE);
+        assert_eq!(message, description_for(DropEffectKind::Move).1);
+        assert_eq!(insert, "宛先B");
+
+        assert!(clear(&data));
+        let (ty, message, insert) = read(&data);
+        assert_eq!(ty, DROPIMAGE_INVALID, "clear はシェル既定の表示へ戻す");
+        assert_eq!((message.as_str(), insert.as_str()), ("", ""));
     }
 }

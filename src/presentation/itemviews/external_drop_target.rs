@@ -153,8 +153,11 @@ pub struct ExternalDropTarget {
     /// ドラッグ中の `IDataObject`（`DragEnter` で控え、`DragLeave` / `Drop` で手放す）。
     /// `DragOver` は受け取らないので、ドロップ説明（[`drop_description`]）を書き込むために持つ。
     data: RefCell<Option<IDataObject>>,
-    /// ドロップ説明をこの面が書き込んでいるか。外すときだけ消し、他の面の説明は触らない。
-    described: std::cell::Cell<bool>,
+    /// この面が最後に書き込んだドロップ説明の宛先と効果。`None` は書いていない。同じなら
+    /// 書き直さず（`DragOver` はマウスが止まっていても繰り返し来るうえ、エクスプローラーからの
+    /// ドラッグではデータがプロセス越しのプロキシ）、外すのは自分が書いたときだけ（他の面や
+    /// ドラッグ元の説明は触らない）。
+    described: std::cell::Cell<Option<DescribedTarget>>,
 }
 
 impl ExternalDropTarget {
@@ -184,7 +187,7 @@ impl ExternalDropTarget {
             right_drag: std::cell::Cell::new(false),
             virtual_drag: std::cell::Cell::new(false),
             data: RefCell::new(None),
-            described: std::cell::Cell::new(false),
+            described: std::cell::Cell::new(None),
         }
     }
 
@@ -336,37 +339,50 @@ impl ExternalDropTarget {
         };
         self.surface.notify_drag_over(client, droppable);
         drop(paths);
-        self.update_description(description_target(self.surface, target, effect));
+        self.update_description(description_target(
+            self.surface,
+            target,
+            effect,
+            self.right_drag.get(),
+        ));
         self.write_effect(pdweffect, dweffect);
         dweffect
     }
 
     /// ドロップ説明（#1431）を `target` に合わせて書き込む / 外す。対象が無いときは、この面が
     /// 書いた説明だけを外す。
-    fn update_description(&self, target: Option<(usize, u64, DropEffectKind)>) {
+    fn update_description(&self, target: Option<DescribedTarget>) {
         let data = self.data.borrow();
         let Some(data) = data.as_ref() else {
             return;
         };
-        let label = target.and_then(|(index, generation, kind)| {
-            self.with_state(|_p, state| {
-                crate::presentation::windows::window_state::FolderBarController::label(
-                    state, index, generation,
-                )
-            })
-            .flatten()
-            .map(|label| (kind, label))
-        });
-        match label {
-            Some((kind, label)) => {
-                if drop_description::set(data, kind, &label) {
-                    self.described.set(true);
+        match description_step(self.described.get(), target) {
+            DescriptionStep::Keep => {}
+            DescriptionStep::Set(want) => {
+                let label = self
+                    .with_state(|_p, state| {
+                        crate::presentation::windows::window_state::FolderBarController::label(
+                            state,
+                            want.index,
+                            want.generation,
+                        )
+                    })
+                    .flatten();
+                match label {
+                    Some(label) if drop_description::set(data, want.kind, &label) => {
+                        self.described.set(Some(want));
+                    }
+                    // 名前が引けない（一覧が変わった）・書けない: 前に書いたものは外す。
+                    _ => {
+                        if self.described.take().is_some() {
+                            drop_description::clear(data);
+                        }
+                    }
                 }
             }
-            None => {
-                if self.described.replace(false) {
-                    drop_description::clear(data);
-                }
+            DescriptionStep::Clear => {
+                self.described.set(None);
+                drop_description::clear(data);
             }
         }
     }
@@ -374,27 +390,65 @@ impl ExternalDropTarget {
     /// ドラッグが離れた / 終わった。書いた説明を外し、控えた `IDataObject` を手放す。
     fn end_description(&self) {
         if let Some(data) = self.data.borrow_mut().take()
-            && self.described.replace(false)
+            && self.described.take().is_some()
         {
             drop_description::clear(&data);
         }
     }
 }
 
-/// ドロップ説明を出す対象（#1431）。**フォルダーバーのボタンを可で指しているときだけ**
-/// `Some((登録の index, 世代, 効果))`。一覧・ツリー・タブバーには出さない（別 Issue）。
+/// ドロップ説明（#1431）の宛先と効果。この 3 つが同じなら文言も同じ（名前は世代で固定される）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DescribedTarget {
+    index: usize,
+    generation: u64,
+    kind: DropEffectKind,
+}
+
+/// ドロップ説明を出す対象（#1431）。**フォルダーバーのボタンを可で指しているときだけ**。
+/// 一覧・ツリー・タブバーには出さない（#2745）。右ドラッグの間も出さない——離すとメニューで
+/// 効果を選ぶので、修飾キーから求めた「移動」「コピー」はまだ決まっていない。
 fn description_target(
     surface: DropSurface,
     target: Option<DropDestination>,
     effect: Option<DropEffectKind>,
-) -> Option<(usize, u64, DropEffectKind)> {
+    right_drag: bool,
+) -> Option<DescribedTarget> {
     match (surface, target, effect) {
         (
             DropSurface::FolderBar(_),
             Some(DropDestination::RegisteredFolder { index, generation }),
             Some(kind),
-        ) => Some((index, generation, kind)),
+        ) if !right_drag => Some(DescribedTarget {
+            index,
+            generation,
+            kind,
+        }),
         _ => None,
+    }
+}
+
+/// ドロップ説明をどう動かすか。
+#[derive(Debug, PartialEq, Eq)]
+enum DescriptionStep {
+    /// 今のままでよい（同じ宛先・同じ効果を書いてある／書いておらず書く対象も無い）。
+    Keep,
+    /// 書く（宛先か効果が変わった）。
+    Set(DescribedTarget),
+    /// 自分が書いたものを外す。
+    Clear,
+}
+
+/// 最後に書いた `last` と今の `want` から、ドロップ説明の動かし方を決める。
+fn description_step(
+    last: Option<DescribedTarget>,
+    want: Option<DescribedTarget>,
+) -> DescriptionStep {
+    match (last, want) {
+        (Some(l), Some(w)) if l == w => DescriptionStep::Keep,
+        (_, Some(w)) => DescriptionStep::Set(w),
+        (Some(_), None) => DescriptionStep::Clear,
+        (None, None) => DescriptionStep::Keep,
     }
 }
 
@@ -506,7 +560,7 @@ impl IDropTarget_Impl for ExternalDropTarget_Impl {
         };
         *self.paths.borrow_mut() = paths;
         *self.data.borrow_mut() = data.cloned();
-        self.described.set(false);
+        self.described.set(None);
         let effect = self.update_effect(grfkeystate, pt, pdweffect);
         if let (Some(helper), Some(data)) = (&self.helper, data) {
             let p = POINT { x: pt.x, y: pt.y };
@@ -775,30 +829,90 @@ mod tests {
         });
         let mv = Some(DropEffectKind::Move);
         assert_eq!(
-            description_target(DropSurface::FolderBar(h), folder, mv),
-            Some((2, 7, DropEffectKind::Move))
+            description_target(DropSurface::FolderBar(h), folder, mv, false),
+            Some(DescribedTarget {
+                index: 2,
+                generation: 7,
+                kind: DropEffectKind::Move
+            })
         );
         assert_eq!(
-            description_target(DropSurface::FolderBar(h), folder, None),
+            description_target(DropSurface::FolderBar(h), folder, None, false),
             None,
             "不可"
         );
         assert_eq!(
-            description_target(DropSurface::FolderBar(h), None, mv),
+            description_target(DropSurface::FolderBar(h), None, mv, false),
             None,
             "ボタン以外"
+        );
+        assert_eq!(
+            description_target(DropSurface::FolderBar(h), folder, mv, true),
+            None,
+            "右ドラッグは離してからメニューで効果を選ぶので出さない"
         );
         let tab = Some(DropDestination::Tab {
             pane_index: 0,
             tab_index: 0,
         });
-        assert_eq!(description_target(DropSurface::TabBar(h), tab, mv), None);
+        assert_eq!(
+            description_target(DropSurface::TabBar(h), tab, mv, false),
+            None
+        );
         let view = Some(DropDestination::View {
             view: h,
             x: 0,
             y: 0,
         });
-        assert_eq!(description_target(DropSurface::View(h), view, mv), None);
+        assert_eq!(
+            description_target(DropSurface::View(h), view, mv, false),
+            None
+        );
+    }
+
+    /// ドロップ説明は変わったときだけ書き、外すのは自分が書いたときだけ。
+    /// 同じものを `DragOver` ごとに書き直す・書いていないのに外す（＝他の面やドラッグ元の説明を
+    /// 消す）・ボタンから外れても残す、のどれでも落ちる。
+    #[test]
+    fn drop_description_is_written_only_on_change() {
+        let at = |index, kind| {
+            Some(DescribedTarget {
+                index,
+                generation: 1,
+                kind,
+            })
+        };
+        let mv = DropEffectKind::Move;
+        let cp = DropEffectKind::Copy;
+        assert_eq!(
+            description_step(None, at(0, mv)),
+            DescriptionStep::Set(at(0, mv).unwrap())
+        );
+        assert_eq!(
+            description_step(at(0, mv), at(0, mv)),
+            DescriptionStep::Keep,
+            "同じなら書き直さない"
+        );
+        assert_eq!(
+            description_step(at(0, mv), at(0, cp)),
+            DescriptionStep::Set(at(0, cp).unwrap()),
+            "Ctrl で効果が変わった"
+        );
+        assert_eq!(
+            description_step(at(0, mv), at(1, mv)),
+            DescriptionStep::Set(at(1, mv).unwrap()),
+            "別のボタンへ移った"
+        );
+        assert_eq!(
+            description_step(at(0, mv), None),
+            DescriptionStep::Clear,
+            "ボタンから外れたら外す"
+        );
+        assert_eq!(
+            description_step(None, None),
+            DescriptionStep::Keep,
+            "書いていないものは外さない（他者の説明を消さない）"
+        );
     }
 
     /// effect_for のフェイク: 既定=Move・Ctrl=Copy・Shift=Move・Ctrl+Shift=Link。
