@@ -2060,8 +2060,6 @@ pub struct MockFolderBar {
     pub handle: HWND,
     /// 最後に `set_folders` で受け取った (世代, 一覧)。
     pub folders: Arc<Mutex<FolderBarSnapshot>>,
-    /// 入りきらなかったとみなす登録の index（「»」の一覧の検証用）。
-    pub hidden: Vec<usize>,
 }
 
 impl crate::presentation::components::specs::FolderBarOperation for MockFolderBar {
@@ -2079,7 +2077,7 @@ impl crate::presentation::components::specs::FolderBarOperation for MockFolderBa
         self.folders.lock().unwrap().as_ref().map(|(g, _)| *g)
     }
     fn hidden_indices(&self) -> Vec<usize> {
-        self.hidden.clone()
+        Vec::new()
     }
     fn resize(&mut self, _: i32, _: i32, _: i32, _: i32) {}
     fn set_visible(&self, _: bool) {}

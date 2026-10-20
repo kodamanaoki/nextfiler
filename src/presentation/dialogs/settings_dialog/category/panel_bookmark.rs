@@ -304,6 +304,8 @@ impl SettingsPanel for BookmarkPanel {
         // Enter で OK した場合は欄からフォーカスが外れないので、ここで打った綴りを保存する。
         self.commit_alias();
         config.registered_folders = Some(self.manager.to_vec());
+        // 初期値はディスク上の config。表示メニューの切替（`IDM_VIEW_FOLDER_BAR`）がその場で
+        // config を保存するので、ここで無条件に書いても窓の今の表示状態を古い値へ戻さない。
         config.window.show_folder_bar = unsafe {
             SendMessageW(self.folder_bar_check, BM_GETCHECK, None, None).0 as usize == BST_CHECKED
         };

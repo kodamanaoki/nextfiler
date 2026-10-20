@@ -792,15 +792,29 @@ dispatch_commands! {
         if !state.ui.layout_state.show_toolbar {
             // 隠す前にフォーカスが帯に乗っていたら、見えない窓へ残さずコンテンツへ戻す。
             // `TabCycle` からも抜けるので、そのままだと Tab で脱出できなくなる。
-            Self::rescue_focus_from_hidden_bar(state);
+            Self::rescue_focus_from_hidden_bar(state, HiddenBar::Toolbar);
         }
         LayoutController::apply_bar_visibility(state, window);
     }
     // フォルダーバー（#1431）。ツールバーと同じ形。
     menu::IDM_VIEW_FOLDER_BAR => {
-        state.ui.layout_state.show_folder_bar = !state.ui.layout_state.show_folder_bar;
-        if !state.ui.layout_state.show_folder_bar {
-            Self::rescue_focus_from_hidden_bar(state);
+        let show = !state.ui.layout_state.show_folder_bar;
+        state.ui.layout_state.show_folder_bar = show;
+        if !show {
+            Self::rescue_focus_from_hidden_bar(state, HiddenBar::FolderBar);
+        }
+        // この 1 キーだけをその場で保存する。設定ダイアログの「登録フォルダー」パネルは
+        // ディスク上の値でチェックを起こし、OK で無条件に書き戻す（`on_settings_changed` が全窓へ
+        // 流す）。保存しないと、メニューで出した後に別のパネルだけ変えて OK したとき、開いた
+        // 時点の古い値でバーが消える（#1431 のセルフレビュー）。
+        if let Some(repo) = &state.services.config_repository {
+            let mut config = repo.load();
+            if config.window.show_folder_bar != show {
+                config.window.show_folder_bar = show;
+                if let Err(e) = repo.save(&config) {
+                    log::warn!("フォルダーバーの表示状態を保存できませんでした: {e:?}");
+                }
+            }
         }
         LayoutController::apply_bar_visibility(state, window);
     }
@@ -933,19 +947,22 @@ impl ViewHandler {
         }
     }
 
-    /// ツールバーを隠すときに、帯へ乗っていたフォーカスをコンテンツへ戻す（#1505）。
+    /// ツールバー（またはフォルダーバー）を隠すときに、帯へ乗っていたフォーカスをコンテンツへ
+    /// 戻す（#1505 / #1431）。
     ///
     /// コマンドバーは自前描画の 1 枚窓で `WS_TABSTOP` を持つ。`ShowWindow(SW_HIDE)` しても
     /// フォーカスは自動では移らず、見えない窓がキー入力を受け取り続ける（`TabCycle` からは
     /// 抜けているので `Tab` でも出られない）。パレットや `[keybindings]` から隠したときは
     /// フォーカスが帯に無いのが普通なので、**乗っているときだけ**戻す。
     ///
-    /// **見る窓は隠す窓と同じ集合**（[`MainWindowLayout::band_windows`]）。DriveBar は帯の
+    /// **見る窓は隠す窓と同じ集合**（[`hidden_bar_windows`]）。DriveBar は帯の
     /// 兄弟で、クリックすると自分へ `SetFocus` する（`drive_bar/event_handler.rs`）ので、
     /// 帯本体だけを照合すると「DriveBar を触ってから隠した」ときに救出が漏れる（レビュー指摘）。
     /// 2 つの集合を別々に書かないことで、片方だけ増える事故を消してある。
-    fn rescue_focus_from_hidden_bar(state: &WindowState) {
-        use crate::presentation::windows::main_window_layout::MainWindowLayout;
+    ///
+    /// フォルダーバー（#1431）も同じ理由で同じ救出が要る。ただし**照合するのは隠すほうのバーの
+    /// 窓だけ**（`hidden`）——表示されたまま残るほうのバーにフォーカスがあるときに奪わない。
+    fn rescue_focus_from_hidden_bar(state: &WindowState, hidden: HiddenBar) {
         use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
 
         let focus = unsafe { GetFocus() };
@@ -953,19 +970,41 @@ impl ViewHandler {
             // このスレッドにフォーカスが無い（別アプリが前面）。戻す先も無い。
             return;
         }
-        let on_bar = state.ui.ui_components.toolbar.as_ref().is_some_and(|tb| {
-            MainWindowLayout::band_windows(tb.as_ref())
-                .into_iter()
-                .flatten()
-                .any(|h| h == focus)
-        }) || state
-            .ui
-            .ui_components
-            .folder_bar
-            .as_ref()
-            .is_some_and(|fb| fb.get_handle() == focus);
-        if on_bar {
+        if hidden_bar_windows(state, hidden).contains(&Some(focus)) {
             LayoutController::restore_active_pane_focus(state);
         }
+    }
+}
+
+/// 表示を切り替えて隠すバー（[`ViewHandler::rescue_focus_from_hidden_bar`] の照合対象）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HiddenBar {
+    /// コマンドバー（と、その兄弟の DriveBar）。
+    Toolbar,
+    /// フォルダーバー（#1431）。
+    FolderBar,
+}
+
+/// 隠すバーの窓。ツールバーは [`MainWindowLayout::band_windows`]（隠す窓と同じ集合）。
+///
+/// [`MainWindowLayout::band_windows`]: crate::presentation::windows::main_window_layout::MainWindowLayout::band_windows
+fn hidden_bar_windows(state: &WindowState, hidden: HiddenBar) -> Vec<Option<HWND>> {
+    use crate::presentation::windows::main_window_layout::MainWindowLayout;
+    match hidden {
+        HiddenBar::Toolbar => state
+            .ui
+            .ui_components
+            .toolbar
+            .as_ref()
+            .map(|tb| MainWindowLayout::band_windows(tb.as_ref()).to_vec())
+            .unwrap_or_default(),
+        HiddenBar::FolderBar => vec![
+            state
+                .ui
+                .ui_components
+                .folder_bar
+                .as_ref()
+                .map(|fb| fb.get_handle()),
+        ],
     }
 }

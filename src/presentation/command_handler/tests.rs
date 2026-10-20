@@ -9030,10 +9030,25 @@ fn toggle_folder_bar_flips_and_relayouts() {
         "ステータスバーは動かない"
     );
 
+    // その場で config へ保存する。保存しないと、設定ダイアログ（ディスク上の値でチェックを起こし
+    // OK で書き戻す）を別の用件で OK しただけでバーが消える（#1431 のセルフレビュー）。
+    let saved = |s: &TestSetup| {
+        s.state
+            .services
+            .config_repository
+            .as_ref()
+            .unwrap()
+            .load()
+            .window
+            .show_folder_bar
+    };
+    assert!(saved(&setup), "表示にした状態が保存されている");
+
     assert!(ViewHandler::handle(window, &mut setup.state, id).is_some());
     assert!(
         !setup.state.ui.layout_state.show_folder_bar,
         "もう 1 回で戻る"
     );
     assert_eq!(setup.state.header_band_height(), hidden);
+    assert!(!saved(&setup), "隠した状態も保存されている");
 }

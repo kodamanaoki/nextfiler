@@ -262,6 +262,66 @@ mod tests {
         assert_eq!(items.len(), 1);
     }
 
+    /// ボタンを押すとアクティブペインがそのフォルダーへ移る。世代が食い違えば移らない
+    /// （削除で詰まった同じ index が別のフォルダーを指しているかもしれない）。
+    #[test]
+    fn activation_navigates_only_with_the_current_generation() {
+        let mut state = create_test_state();
+        let manager = state.services.registered_folder_manager.clone();
+        manager.add(r"D:\first".to_string());
+        manager.add(r"D:\second".to_string());
+        let window = HWND(std::ptr::null_mut());
+        // 通常の移動は列挙の完了で現在地が変わる（非同期）。行き先を同期で観測するため、
+        // タブをロックして `navigate_to_path` の迂回（#1395。移動先を新規タブへ開く）を使う。
+        state.ui.pane_manager.panes[0].active_tab_mut().attrs.locked = true;
+
+        let stale = manager.generation();
+        manager.remove(r"D:\first");
+        FolderBarController::on_activated(&mut state, window, 0, stale, false);
+        assert_eq!(
+            state.ui.pane_manager.panes[0].tabs.len(),
+            1,
+            "古い世代の要求では移動しない"
+        );
+
+        FolderBarController::on_activated(&mut state, window, 0, manager.generation(), false);
+        let pane = &state.ui.pane_manager.panes[0];
+        assert_eq!(
+            pane.tabs.len(),
+            2,
+            "移動した（ロック中なので新規タブへ迂回）"
+        );
+        assert_eq!(
+            pane.active_tab().navigator.get_current_path(),
+            &VirtualPath::from_string(r"D:\second"),
+            "今の世代の index 0 は D:\\second"
+        );
+    }
+
+    /// `new_tab`（中クリック・右クリックの「新しいタブで開く」）はタブを増やし、元のタブは動かさない。
+    #[test]
+    fn activation_with_new_tab_opens_a_tab() {
+        let mut state = create_test_state();
+        let manager = state.services.registered_folder_manager.clone();
+        manager.add(r"D:\first".to_string());
+        let before = state.ui.pane_manager.panes[0].get_current_path().clone();
+
+        FolderBarController::on_activated(
+            &mut state,
+            HWND(std::ptr::null_mut()),
+            0,
+            manager.generation(),
+            true,
+        );
+        let pane = &state.ui.pane_manager.panes[0];
+        assert_eq!(pane.tabs.len(), 2, "新しいタブが増える");
+        assert_eq!(pane.tabs[0].navigator.get_current_path(), &before);
+        assert_eq!(
+            pane.tabs[1].navigator.get_current_path(),
+            &VirtualPath::from_string(r"D:\first")
+        );
+    }
+
     /// 投函から処理までの間に一覧が変わったら（世代の食い違い）、index は使わない。
     /// 同じ index が別のフォルダーを指しうるため。
     #[test]

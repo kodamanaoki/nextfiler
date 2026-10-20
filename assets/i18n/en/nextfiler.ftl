@@ -946,7 +946,8 @@ cmd-overflow = More commands
 
 # Folder bar (registered folders, #1431)
 folder-bar-overflow = More registered folders
-folder-bar-empty-hint = No registered folders. Press Q on a folder to register it.
+# Do not name a key here: register-folder can be rebound in [keybindings].
+folder-bar-empty-hint = No registered folders. Registered folders appear here.
 
 # Shortcut cheat sheet dialog (#906).
 # The rows themselves are generated from the binding table and the command registry, so what

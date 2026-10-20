@@ -7704,19 +7704,6 @@ impl FileOperationController {
         Self::reorder_pin(state, &reorder.source_url, reorder.slot);
     }
 
-    /// タブへの直接ドロップ（#1730）の宛先。**そのタブの** navigator から現在地と FS を引く。
-    ///
-    /// アクティブタブの FS（`Pane::get_current_fs`）では代用できない——背面タブは別の FS を
-    /// 開いていることがあり、パスだけ背面タブ・FS はアクティブタブ、という組で転送すると
-    /// まったく別の場所へ書く。
-    ///
-    /// 弾くのは検索結果（#482）だけで足りる。読み取り専用の宛先（ネストした書庫・ZIP 以外の書庫）と疑似ルートの
-    /// 合成リスティング（`drives://` / `cloud://` / `pinned://` / `onedrive-root://` /
-    /// `home://` …）は、いずれも FS が `as_writable()` を持たないので `evaluate_drop` が
-    /// `DestReadOnly` で弾く＝既存の門番に委ねられる。検索結果だけは
-    /// [`SearchFileSystem`](crate::infrastructure::search_filesystem) が `as_writable()` を
-    /// **基底 FS へ委譲する**ので「書き込み可」と答えてしまい、宛先パスは実体を持たない
-    /// `search://…` になる（一覧の余白ドロップを拒否しているのと同じ理由）。
     /// フォルダーバーのボタン（[`DropDestination::RegisteredFolder`], #1431）の宛先。
     ///
     /// 登録の index は数えたときの世代と組で届き、ドラッグ中に一覧が変わっていれば
@@ -7743,6 +7730,19 @@ impl FileOperationController {
         Some((path, fs))
     }
 
+    /// タブへの直接ドロップ（#1730）の宛先。**そのタブの** navigator から現在地と FS を引く。
+    ///
+    /// アクティブタブの FS（`Pane::get_current_fs`）では代用できない——背面タブは別の FS を
+    /// 開いていることがあり、パスだけ背面タブ・FS はアクティブタブ、という組で転送すると
+    /// まったく別の場所へ書く。
+    ///
+    /// 弾くのは検索結果（#482）だけで足りる。読み取り専用の宛先（ネストした書庫・ZIP 以外の書庫）と疑似ルートの
+    /// 合成リスティング（`drives://` / `cloud://` / `pinned://` / `onedrive-root://` /
+    /// `home://` …）は、いずれも FS が `as_writable()` を持たないので `evaluate_drop` が
+    /// `DestReadOnly` で弾く＝既存の門番に委ねられる。検索結果だけは
+    /// [`SearchFileSystem`](crate::infrastructure::search_filesystem) が `as_writable()` を
+    /// **基底 FS へ委譲する**ので「書き込み可」と答えてしまい、宛先パスは実体を持たない
+    /// `search://…` になる（一覧の余白ドロップを拒否しているのと同じ理由）。
     fn resolve_tab_drop_target(
         state: &WindowState,
         pane_index: usize,
