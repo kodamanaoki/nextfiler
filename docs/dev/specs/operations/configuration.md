@@ -97,6 +97,7 @@ TOML へ直接シリアライズ／デシリアライズされる。
 | `is_dual_pane` | `bool` | `false` | 2 画面分割の有無 |
 | `show_tree_view` | `bool` | `true` | ツリービュー（サイドバー）の表示 |
 | `show_toolbar` | `bool` | `true` | ツールバー（コマンドバー）の表示（#1505）。隠すのはヘッダー帯の下段だけで、アドレスバー行は残る |
+| `show_folder_bar` | `bool` | `false` | フォルダーバー（登録フォルダー常設バー、#1431）の表示。ヘッダー帯のコマンドバー行の下に 1 行足す。[フォルダーバー仕様](../ui/folder_bar.md) |
 | `show_status_bar` | `bool` | `true` | ステータスバーの表示（#1505）。クラウド接続アイコンとインクリメンタルサーチのクエリ表示も一緒に隠れる |
 | `splitter_pos` | `Option<f32>` | `None` | 左右ペインのスプリッター位置（比率）。`None` は 0.5。読み出し時に 0.1〜0.9 へクランプ |
 | `tree_splitter_pos` | `Option<f32>` | `None` | ツリービューの幅（作業幅に対する比率）。`None` は 0.25。読み出し時に 0.1〜0.5 へクランプ（非有限値は既定へ） |
@@ -2964,6 +2965,7 @@ is_maximized = false
 is_dual_pane = true
 show_tree_view = true
 show_toolbar = true
+show_folder_bar = false
 show_status_bar = true
 splitter_pos = 0.5
 tree_splitter_pos = 0.25
@@ -3363,7 +3365,7 @@ OK 押下・DPI 変更・コマンドをすべてこのトレイト越しにイ�
 | 外観 (30) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
 | テーマ (31) | `panel_theme.rs` | ラジオボタン 3 種（System / Light / Dark）＋ チェックボックス 2 種（半透明の背景 / アニメーション）＋ 説明ラベル | `theme.mode` / `theme.backdrop` / `theme.animations` |
 | フォント (32) | `panel_font.rs` | フォント名エディット + サイズスピン | `theme.font_family` / `theme.font_size` |
-| 登録フォルダー (33) | `panel_bookmark.rs` | リストボックス + 追加 / 削除 / 上 / 下ボタン | `registered_folders` |
+| 登録フォルダー (33) | `panel_bookmark.rs` | リストボックス + 追加 / 削除 / 上 / 下ボタン + チェックボックス（フォルダーバーを表示する） | `registered_folders` / `window.show_folder_bar`（#1431） |
 | クラウド (34) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
 | 全般 (35) | `panel_cloud.rs` | チェックボックス 5 種（SharePoint / OneDrive / Google Drive / Dropbox / Box） | 各サービスの `enabled` |
 | Google Drive (36) | `panel_google_drive.rs` | client_id エディット + client_secret エディット（`ES_PASSWORD`）+ 書き出し形式コンボ 4 種（ドキュメント / スプレッドシート / スライド / 図形描画） | `google_drive.client_id` / DPAPI の client_secret / `google_drive.export_*` |
@@ -3521,7 +3523,7 @@ zip ツールで開いて保存し直すだけで変わるので、そこで弾�
 | アイコン設定（`[icons]`） | `RolesController::apply_icon_tuning` が変化を返したときだけツリーのルートを再構築し、全ペインのロールを引き直す（#1374） |
 | migemo 辞書 | `migemo.apply_config`。辞書が変わっていなければ読み直さない（#864） |
 | インクリメンタルサーチの一致方式（`match_mode`） | `search_state.set_match_mode` で照合器を組み直し、検索中ならハイライトも新しい照合器へ差し替える（`SearchController::sync_highlight`。#1469） |
-| ツールバー / ステータスバーの表示 | `show_toolbar` / `show_status_bar` を写して `LayoutController::apply_bar_visibility`（Mica の延長量とトーストの下端余白まで追随させる。#1505）。続けてレイアウトを再計算する |
+| ツールバー / フォルダーバー / ステータスバーの表示 | `show_toolbar` / `show_folder_bar` / `show_status_bar` を写して `LayoutController::apply_bar_visibility`（Mica の延長量とトーストの下端余白まで追随させる。#1505）。続けてレイアウトを再計算する |
 | Google Drive / Box の BYO 資格情報 | `apply_byo_credentials` が `config.toml` の `client_id` と DPAPI ストアの `client_secret` を読み直し、実行中の `AuthService` を差し替える。資格情報が実際に変わったときだけ、旧 client に紐づくセッション・タイマー・トークンを破棄して再ログインを促す（#792） |
 | ジャンプリストの「最近」 | `config.jump_list_recent_enabled()` を写して `JumpListController::refresh`（#799） |
 | 全パネルへの通知 | 最後に `PanelHost::refresh_settings` を呼ぶ |

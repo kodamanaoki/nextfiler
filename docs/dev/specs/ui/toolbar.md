@@ -23,7 +23,7 @@
 | | 内容 |
 | --- | --- |
 | 窓 | `MainWindowLayout::layout_header` が帯と `DriveBar` の**両方**へ `ShowWindow(SW_HIDE)`。非表示のあいだは `resize` も呼ばない |
-| 帯の高さ | `header_band_height(dpi, false)` ＝ コマンドバー行**と行間**が落ちる（[レイアウト仕様 2.3](layout.md#23-ヘッダー帯omnibar-行--コマンドバー行)） |
+| 帯の高さ | `header_band_height(dpi, false, show_folder_bar)`（#1431 で 3 引数）＝ コマンドバー行**と行間**が落ちる（[レイアウト仕様 2.3](layout.md#23-ヘッダー帯omnibar-行--コマンドバー行--フォルダーバー行)） |
 | Mica | フレーム延長量を新しい帯高さで張り直す（`apply_header_backdrop`） |
 | `Tab` 巡回 | `TabCycle` の立ち寄り先から外れる（#827）。隠す時点で帯にフォーカスがあればアクティブペインへ戻す |
 
@@ -212,7 +212,7 @@ hover のバックプレートは即時に現れず、短いフェードで出�
 
 帯のどこを押してもフォーカスを取ります。ボタン上でしかフォーカスしないと、キーボード操作へ入る唯一の手段が「まずコマンドを 1 個実行すること」になるためです。
 
-Tab 巡回にはアプリ独自の順序として入っています（#827）。メインウィンドウは `IsDialogMessage` を通さないため `WS_TABSTOP` は効かず、巡回は `keyboard/navigation.rs` の `TabCycle` が唯一の定義元です。順序は画面の並びどおり **コマンドバー → ツリー → 各ペイン →（先頭へ折り返し）** で、`Tab` で入ると `WM_SETFOCUS` が先頭の有効ボタンから始めます。詳細は [commands.md § ペイン切り替え](../operations/commands.md#ペイン切り替え) を参照してください。
+Tab 巡回にはアプリ独自の順序として入っています（#827）。メインウィンドウは `IsDialogMessage` を通さないため `WS_TABSTOP` は効かず、巡回は `keyboard/navigation.rs` の `TabCycle` が唯一の定義元です。順序は画面の並びどおり **コマンドバー → フォルダーバー（表示中だけ。#1431） → ツリー → 各ペイン →（先頭へ折り返し）** で、`Tab` で入ると `WM_SETFOCUS` が先頭の有効ボタンから始めます。詳細は [commands.md § ペイン切り替え](../operations/commands.md#ペイン切り替え) を参照してください。
 
 #### `WM_CHAR` の破棄
 
