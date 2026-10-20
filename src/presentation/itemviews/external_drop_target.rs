@@ -24,7 +24,7 @@ use crate::presentation::components::popup_menu::MenuPopupStyle;
 use crate::presentation::components::specs::{
     DropDestination, DropEffectKind, DropMenuItems, PendingDrop,
 };
-use crate::presentation::components::tab_control;
+use crate::presentation::components::{folder_bar, tab_control};
 use crate::presentation::itemviews::item_list_view::{
     send_external_drag_leave, send_external_drag_over,
 };
@@ -52,13 +52,15 @@ pub enum DropSurface {
     View(HWND),
     /// タブバー（#1730）。宛先は帯が当たり判定したタブで、**矩形も並び順も帯だけが知っている**。
     TabBar(HWND),
+    /// フォルダーバー（#1431）。宛先はバーが当たり判定した登録フォルダーのボタン。
+    FolderBar(HWND),
 }
 
 impl DropSurface {
     /// `RegisterDragDrop` の登録先＝座標変換とドラッグ画像の基準になる窓。
     fn hwnd(self) -> HWND {
         match self {
-            Self::View(h) | Self::TabBar(h) => h,
+            Self::View(h) | Self::TabBar(h) | Self::FolderBar(h) => h,
         }
     }
 
@@ -78,6 +80,10 @@ impl DropSurface {
             Self::TabBar(bar) => armed
                 .then(|| tab_control::drop_destination_at(bar, client))
                 .flatten(),
+            // バーも帯と同じく、ファイルのドラッグでないときは問い合わせない（hover を出さない）。
+            Self::FolderBar(bar) => armed
+                .then(|| folder_bar::drop_destination_at(bar, client))
+                .flatten(),
         }
     }
 
@@ -89,7 +95,7 @@ impl DropSurface {
     fn notify_drag_over(self, client: POINT, droppable: bool) {
         match self {
             Self::View(view) => send_external_drag_over(view, client.x, client.y, droppable),
-            Self::TabBar(_) => {}
+            Self::TabBar(_) | Self::FolderBar(_) => {}
         }
     }
 
@@ -98,6 +104,7 @@ impl DropSurface {
         match self {
             Self::View(view) => send_external_drag_leave(view),
             Self::TabBar(bar) => tab_control::send_drag_leave(bar),
+            Self::FolderBar(bar) => folder_bar::send_drag_leave(bar),
         }
     }
 
@@ -112,7 +119,9 @@ impl DropSurface {
     /// 出ている間こそ「どこへ落ちるか」を見せるもの。消すのは従来どおりドロップの最後。
     fn cancel_dwell_before_modal(self) {
         match self {
-            Self::View(_) => {}
+            // フォルダーバーはタイマーを持たない。指しているボタンの強調はビューのハイライトと
+            // 同じく「どこへ落ちるか」を見せるものなので、メニュー中も残す。
+            Self::View(_) | Self::FolderBar(_) => {}
             Self::TabBar(bar) => tab_control::send_drag_leave(bar),
         }
     }
@@ -151,6 +160,11 @@ impl ExternalDropTarget {
     /// タブバー（#1730）に登録する受け口。
     pub fn for_tab_bar(bar: HWND) -> Self {
         Self::for_surface(DropSurface::TabBar(bar))
+    }
+
+    /// フォルダーバー（#1431）に登録する受け口。
+    pub fn for_folder_bar(bar: HWND) -> Self {
+        Self::for_surface(DropSurface::FolderBar(bar))
     }
 
     fn for_surface(surface: DropSurface) -> Self {

@@ -70,6 +70,43 @@ const CORNER_RADIUS: i32 = 4;
 /// ツールチップの最小の確保数。登録がこれを超えたら作り直す。
 const TOOLTIP_MIN_CAPACITY: usize = 16;
 
+/// ファイルのドラッグがバーのクライアント座標 `pt` にあるときの宛先（#1431）。問い合わせは
+/// 指しているボタンの強調も兼ねる（[`NFFB_DRAG_OVER`]）。ボタン以外・一覧未受領なら `None`。
+pub(crate) fn drop_destination_at(
+    bar: HWND,
+    pt: windows::Win32::Foundation::POINT,
+) -> Option<crate::presentation::components::specs::DropDestination> {
+    let packed = ((pt.y as u16 as u32) << 16) | (pt.x as u16 as u32);
+    let hit = unsafe {
+        windows::Win32::UI::WindowsAndMessaging::SendMessageW(
+            bar,
+            NFFB_DRAG_OVER,
+            Some(WPARAM(0)),
+            Some(LPARAM(packed as i32 as isize)),
+        )
+    };
+    let index = usize::try_from(hit.0).ok()?.checked_sub(1)?;
+    // 世代は index と同じ状態から読む（UI スレッドで、`wnd_proc` の外から短く読むだけ）。
+    let generation = unsafe {
+        (GetWindowLongPtrW(bar, GWLP_USERDATA) as *const FolderBarState)
+            .as_ref()?
+            .generation?
+    };
+    Some(
+        crate::presentation::components::specs::DropDestination::RegisteredFolder {
+            index,
+            generation,
+        },
+    )
+}
+
+/// ファイルのドラッグがバーから外れた / 終わった（[`NFFB_DRAG_LEAVE`]）。
+pub(crate) fn send_drag_leave(bar: HWND) {
+    unsafe {
+        windows::Win32::UI::WindowsAndMessaging::SendMessageW(bar, NFFB_DRAG_LEAVE, None, None);
+    }
+}
+
 fn scale(px: i32, dpi: u32) -> i32 {
     px * dpi as i32 / 96
 }
@@ -146,6 +183,18 @@ impl FolderBar {
                 state.as_mut() as *mut FolderBarState as isize,
             );
             Self::apply_accessible_name_to(handle);
+
+            // ボタンへのファイルのドロップ（コピー / 移動）を受ける。一覧・ツリー・タブバーと同じ
+            // COM 実装に面を 1 つ渡すだけで、可否カーソル・修飾キー・右ドラッグメニュー・
+            // 仮想ドラッグ・move の二重削除抑止を共有する。解放は `Drop` の `RevokeDragDrop`。
+            let target: windows::Win32::System::Ole::IDropTarget =
+                crate::presentation::itemviews::external_drop_target::ExternalDropTarget::for_folder_bar(
+                    handle,
+                )
+                .into();
+            if let Err(e) = windows::Win32::System::Ole::RegisterDragDrop(handle, &target) {
+                log::warn!("RegisterDragDrop failed for folder bar: {:?}", e);
+            }
 
             let mut slf = Self {
                 handle,
@@ -492,6 +541,7 @@ impl Drop for FolderBar {
     fn drop(&mut self) {
         self.state.hover.stop(self.handle);
         unsafe {
+            let _ = windows::Win32::System::Ole::RevokeDragDrop(self.handle);
             SetWindowLongPtrW(self.handle, GWLP_USERDATA, 0);
             let _ = DestroyWindow(self.handle);
             if let Some(icon) = self.state.folder_icon.take() {

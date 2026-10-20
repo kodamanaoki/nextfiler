@@ -103,6 +103,9 @@ pub enum DropDestination {
     /// ペイン `pane_index` のタブ `tab_index`（#1730）。**そのタブが開いている場所**が
     /// 宛先で、アクティブタブとは限らない（背面タブは別 FS を開いていることがある）。
     Tab { pane_index: usize, tab_index: usize },
+    /// フォルダーバー（#1431）のボタン＝登録フォルダー `index`。`generation` は index を数えた
+    /// ときの登録フォルダーの世代で、ドラッグ中に一覧が変わっていれば宛先にしない。
+    RegisteredFolder { index: usize, generation: u64 },
 }
 
 /// 内部 D&D（#587）のドロップ確定情報。ソースビューが `WM_LBUTTONUP` で確定して保持し、

@@ -7454,6 +7454,10 @@ impl FileOperationController {
                 return Self::resolve_tab_drop_target(state, pane_index, tab_index)
                     .map(|(dest, fs)| ResolvedDrop::Transfer(dest, fs));
             }
+            DropDestination::RegisteredFolder { index, generation } => {
+                return Self::resolve_registered_folder_drop_target(state, index, generation)
+                    .map(|(dest, fs)| ResolvedDrop::Transfer(dest, fs));
+            }
         };
 
         // ツリーが対象か。
@@ -7713,6 +7717,32 @@ impl FileOperationController {
     /// [`SearchFileSystem`](crate::infrastructure::search_filesystem) が `as_writable()` を
     /// **基底 FS へ委譲する**ので「書き込み可」と答えてしまい、宛先パスは実体を持たない
     /// `search://…` になる（一覧の余白ドロップを拒否しているのと同じ理由）。
+    /// フォルダーバーのボタン（[`DropDestination::RegisteredFolder`], #1431）の宛先。
+    ///
+    /// 登録の index は数えたときの世代と組で届き、ドラッグ中に一覧が変わっていれば
+    /// （同じ index が別のフォルダーを指しうるので）拒否する。FS は登録フォルダーへの転送
+    /// （`finish_registered_transfer`）・ツリーのノードと同じく、アクティブペインの
+    /// ナビゲーターで解決する。合成ビュー（検索結果・タグの一覧）を登録していても宛先にしない。
+    fn resolve_registered_folder_drop_target(
+        state: &mut WindowState,
+        index: usize,
+        generation: u64,
+    ) -> Option<(VirtualPath, std::sync::Arc<dyn crate::domain::FileSystem>)> {
+        let path = crate::presentation::windows::window_state::FolderBarController::resolve(
+            state, index, generation,
+        )?;
+        if path.is_synthetic_view() {
+            return None;
+        }
+        let active_idx = state.ui.pane_manager.active_pane_index();
+        let fs = state.ui.pane_manager.panes[active_idx]
+            .active_tab_mut()
+            .navigator
+            .resolve_fs(&path)
+            .ok()?;
+        Some((path, fs))
+    }
+
     fn resolve_tab_drop_target(
         state: &WindowState,
         pane_index: usize,
@@ -17621,6 +17651,70 @@ mod tests {
                 None,
             );
         }
+    }
+
+    // ===== フォルダーバーのボタンへのドロップ（#1431） =====
+
+    /// 登録フォルダー `index` を宛先にしたドロップは、そのフォルダーへの転送として解決される
+    /// （可否カーソルが出る）。選択の親（`C:\src`）そのものを登録した行は冗長で不可になり、
+    /// どの行を読んだかが一意に決まる。
+    #[test]
+    fn registered_folder_drop_resolves_to_transfer() {
+        let (mut state, _) = state_with_background_tab_on_same_fs(r"C:\other");
+        let manager = state.services.registered_folder_manager.clone();
+        manager.add(r"C:\src".to_string());
+        manager.add(r"C:\dst".to_string());
+        let generation = manager.generation();
+
+        let to = |index| DropDestination::RegisteredFolder { index, generation };
+        assert!(
+            FileOperationController::drop_effect_at(&mut state, to(1), false, false).is_some(),
+            "登録フォルダー `C:\\dst` へは落とせる"
+        );
+        assert_eq!(
+            FileOperationController::drop_effect_at(&mut state, to(0), false, false),
+            None,
+            "選択の親そのもの（`C:\\src`）は Redundant＝不可（宛先が行ごとに違う証拠）"
+        );
+    }
+
+    /// ドラッグ中に一覧が変わった（世代の食い違い）・範囲外の行は宛先にならない。
+    /// 世代を見ないと、削除で詰まった同じ index が**別のフォルダー**を指したまま投入される。
+    #[test]
+    fn stale_registered_folder_drop_is_rejected() {
+        let (mut state, _) = state_with_background_tab_on_same_fs(r"C:\other");
+        let manager = state.services.registered_folder_manager.clone();
+        manager.add(r"C:\dst".to_string());
+        manager.add(r"C:\dst2".to_string());
+        let generation = manager.generation();
+        assert_eq!(
+            FileOperationController::drop_effect_at(
+                &mut state,
+                DropDestination::RegisteredFolder {
+                    index: 9,
+                    generation
+                },
+                false,
+                false
+            ),
+            None,
+            "範囲外"
+        );
+
+        manager.remove(r"C:\dst");
+        assert_eq!(
+            FileOperationController::drop_effect_at(
+                &mut state,
+                DropDestination::RegisteredFolder {
+                    index: 0,
+                    generation
+                },
+                false,
+                false
+            ),
+            None,
+            "世代が変わった後の index 0（今は `C:\\dst2`）へは落とさない"
+        );
     }
 
     // ===== 移動・リネームへのタグ追従（#1319） =====
