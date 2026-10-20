@@ -10,8 +10,8 @@
 //!
 //! # 出るための条件（実機で確認）
 //!
-//! - 書き換えのたびにドラッグ画像の窓へ描き直しを知らせる（[`invalidate_drag_window`]）。
-//!   書き込むだけでは出ない。
+//! - 説明を出している間は `DragOver` のたびにドラッグ画像の窓へ描き直しを知らせる
+//!   （[`post_update`]）。書き込むだけ・書き換えた直後に 1 回知らせるだけでは出ない。
 //! - ドラッグ元が説明文を許している（`DSH_ALLOWDROPDESCRIPTIONTEXT`）。エクスプローラーは
 //!   立てている。NextFiler 自身のドラッグは `drag_source::run_file_drag` が立てる——その結果、
 //!   NextFiler から**外部**（エクスプローラー・デスクトップ）へドラッグしたときも、相手が書く
@@ -24,7 +24,7 @@
 
 use std::mem::ManuallyDrop;
 
-use windows::Win32::Foundation::GlobalFree;
+use windows::Win32::Foundation::{GlobalFree, HWND};
 use windows::Win32::System::Com::{
     DVASPECT_CONTENT, FORMATETC, IDataObject, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL,
 };
@@ -122,27 +122,18 @@ fn write(data: &IDataObject, image: DROPIMAGETYPE, message: &str, insert: &str) 
         }
         return false;
     }
-    invalidate_drag_window(data);
     true
 }
 
-/// ドラッグ画像を描いている窓へ描き直しを知らせる。
-///
-/// 説明を書き換えただけではシェルは描き直さない（実機で確認: 書き込みは成功しているのに文字が
-/// 出なかった）。ドラッグ画像の窓のハンドルはシェルがデータの `DragWindow` 形式（`DWORD`）に
-/// 置いているので、そこへ `DDWM_UPDATEWINDOW`（`WM_USER + 3`）を投函する。窓が無い（画像の無い
-/// ドラッグ）ときは何もしない。
-fn invalidate_drag_window(data: &IDataObject) {
-    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+/// ドラッグ画像を描いている窓（シェルがデータの `DragWindow` 形式に `DWORD` で置く）。
+/// 画像の無いドラッグでは `None`。データがプロセス越しのプロキシのこともあるので、呼び出し側は
+/// ドラッグごとに 1 回だけ引いて控える。
+pub(crate) fn drag_window(data: &IDataObject) -> Option<HWND> {
     use windows::Win32::System::Ole::ReleaseStgMedium;
-    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_USER};
-
-    /// `DDWM_UPDATEWINDOW`（shlobj の未公開定数。DragDropLib 等と同じ値）。
-    const DDWM_UPDATEWINDOW: u32 = WM_USER + 3;
 
     let cf = unsafe { RegisterClipboardFormatW(w!("DragWindow")) } as u16;
     if cf == 0 {
-        return;
+        return None;
     }
     let fmt = FORMATETC {
         cfFormat: cf,
@@ -152,9 +143,7 @@ fn invalidate_drag_window(data: &IDataObject) {
         tymed: TYMED_HGLOBAL.0 as u32,
     };
     unsafe {
-        let Ok(mut medium) = data.GetData(&fmt) else {
-            return;
-        };
+        let mut medium = data.GetData(&fmt).ok()?;
         let hglobal = medium.u.hGlobal;
         let p = GlobalLock(hglobal) as *const u32;
         let hwnd = if p.is_null() {
@@ -165,9 +154,23 @@ fn invalidate_drag_window(data: &IDataObject) {
             Some(HWND(v as usize as *mut _))
         };
         ReleaseStgMedium(&mut medium);
-        if let Some(hwnd) = hwnd.filter(|h| !h.is_invalid()) {
-            let _ = PostMessageW(Some(hwnd), DDWM_UPDATEWINDOW, WPARAM(0), LPARAM(0));
-        }
+        hwnd.filter(|h| !h.is_invalid())
+    }
+}
+
+/// ドラッグ画像の窓 `window` に描き直しを知らせる（`DDWM_UPDATEWINDOW` = `WM_USER + 3`。
+/// shlobj の未公開定数で、DragDropLib 等と同じ値）。
+///
+/// **説明を出している間は `DragOver` のたびに送る**（実機で確認）。書き換えた直後に 1 回送る
+/// だけでは、シェルがそのあとの `IDropTargetHelper::DragOver` で表示を作り直して説明を落とし、
+/// 次に書き換えるまで出ないままになる。投函 1 回なので毎回でも軽い（重い `SetData` は説明が
+/// 変わったときだけ）。
+pub(crate) fn post_update(window: HWND) {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_USER};
+    const DDWM_UPDATEWINDOW: u32 = WM_USER + 3;
+    unsafe {
+        let _ = PostMessageW(Some(window), DDWM_UPDATEWINDOW, WPARAM(0), LPARAM(0));
     }
 }
 

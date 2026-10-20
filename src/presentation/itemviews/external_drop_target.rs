@@ -158,6 +158,9 @@ pub struct ExternalDropTarget {
     /// ドラッグではデータがプロセス越しのプロキシ）、外すのは自分が書いたときだけ（他の面や
     /// ドラッグ元の説明は触らない）。
     described: std::cell::Cell<Option<DescribedTarget>>,
+    /// ドラッグ画像の窓（[`drop_description::drag_window`]）。ドラッグごとに 1 回だけ引く
+    /// （`None` = まだ引いていない、`Some(None)` = 画像の無いドラッグ）。
+    drag_window: std::cell::Cell<Option<Option<HWND>>>,
 }
 
 impl ExternalDropTarget {
@@ -188,6 +191,7 @@ impl ExternalDropTarget {
             virtual_drag: std::cell::Cell::new(false),
             data: RefCell::new(None),
             described: std::cell::Cell::new(None),
+            drag_window: std::cell::Cell::new(None),
         }
     }
 
@@ -298,7 +302,7 @@ impl ExternalDropTarget {
         key_state: MODIFIERKEYS_FLAGS,
         pt: &POINTL,
         pdweffect: *mut DROPEFFECT,
-    ) -> DROPEFFECT {
+    ) -> (DROPEFFECT, Option<DescribedTarget>) {
         let ctrl = key_state.0 & MK_CONTROL.0 != 0;
         let shift = key_state.0 & MK_SHIFT.0 != 0;
         // 右ボタンドラッグはドラッグ中ずっと MK_RBUTTON が立つ。一度見たら Drop まで保持する。
@@ -339,14 +343,9 @@ impl ExternalDropTarget {
         };
         self.surface.notify_drag_over(client, droppable);
         drop(paths);
-        self.update_description(description_target(
-            self.surface,
-            target,
-            effect,
-            self.right_drag.get(),
-        ));
         self.write_effect(pdweffect, dweffect);
-        dweffect
+        let described = description_target(self.surface, target, effect, self.right_drag.get());
+        (dweffect, described)
     }
 
     /// ドロップ説明（#1431）を `target` に合わせて書き込む / 外す。対象が無いときは、この面が
@@ -357,7 +356,11 @@ impl ExternalDropTarget {
             return;
         };
         match description_step(self.described.get(), target) {
-            DescriptionStep::Keep => {}
+            DescriptionStep::Keep => {
+                if self.described.get().is_some() {
+                    self.refresh_drag_image(data);
+                }
+            }
             DescriptionStep::Set(want) => {
                 let label = self
                     .with_state(|_p, state| {
@@ -371,11 +374,13 @@ impl ExternalDropTarget {
                 match label {
                     Some(label) if drop_description::set(data, want.kind, &label) => {
                         self.described.set(Some(want));
+                        self.refresh_drag_image(data);
                     }
                     // 名前が引けない（一覧が変わった）・書けない: 前に書いたものは外す。
                     _ => {
                         if self.described.take().is_some() {
                             drop_description::clear(data);
+                            self.refresh_drag_image(data);
                         }
                     }
                 }
@@ -383,7 +388,23 @@ impl ExternalDropTarget {
             DescriptionStep::Clear => {
                 self.described.set(None);
                 drop_description::clear(data);
+                self.refresh_drag_image(data);
             }
+        }
+    }
+
+    /// ドラッグ画像の窓へ描き直しを知らせる。窓はドラッグごとに 1 回だけ引いて控える。
+    fn refresh_drag_image(&self, data: &IDataObject) {
+        let window = match self.drag_window.get() {
+            Some(cached) => cached,
+            None => {
+                let found = drop_description::drag_window(data);
+                self.drag_window.set(Some(found));
+                found
+            }
+        };
+        if let Some(window) = window {
+            drop_description::post_update(window);
         }
     }
 
@@ -393,7 +414,9 @@ impl ExternalDropTarget {
             && self.described.take().is_some()
         {
             drop_description::clear(&data);
+            self.refresh_drag_image(&data);
         }
+        self.drag_window.set(None);
     }
 }
 
@@ -561,13 +584,18 @@ impl IDropTarget_Impl for ExternalDropTarget_Impl {
         *self.paths.borrow_mut() = paths;
         *self.data.borrow_mut() = data.cloned();
         self.described.set(None);
-        let effect = self.update_effect(grfkeystate, pt, pdweffect);
+        self.drag_window.set(None);
+        let (effect, described) = self.update_effect(grfkeystate, pt, pdweffect);
         if let (Some(helper), Some(data)) = (&self.helper, data) {
             let p = POINT { x: pt.x, y: pt.y };
             unsafe {
                 let _ = helper.DragEnter(self.surface.hwnd(), data, &p, effect);
             }
         }
+        // ドロップ説明はヘルパーへ位置と効果を渡した**後**に書く。先に書くと、続くヘルパーの
+        // 呼び出しが表示を作り直して説明を拾わない（変わったときだけ書くので、取りこぼすと
+        // 次に変わるまで出ないまま。実機で確認）。
+        self.update_description(described);
         Ok(())
     }
 
@@ -577,13 +605,15 @@ impl IDropTarget_Impl for ExternalDropTarget_Impl {
         pt: &POINTL,
         pdweffect: *mut DROPEFFECT,
     ) -> windows::core::Result<()> {
-        let effect = self.update_effect(grfkeystate, pt, pdweffect);
+        let (effect, described) = self.update_effect(grfkeystate, pt, pdweffect);
         if let Some(helper) = &self.helper {
             let p = POINT { x: pt.x, y: pt.y };
             unsafe {
                 let _ = helper.DragOver(&p, effect);
             }
         }
+        // `DragEnter` と同じく、ヘルパーの後に書く。
+        self.update_description(described);
         Ok(())
     }
 
