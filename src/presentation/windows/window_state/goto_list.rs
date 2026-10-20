@@ -13,6 +13,7 @@
 //!    定番は [`BuiltinFolder::ALL`] の順、履歴は新しい順）。
 //! 2. 同じ場所（正規 URL が一致）を指すパスの行は、**先に現れた行だけを残す**——登録した
 //!    フォルダーが履歴にも載っていれば、名前（ラベル・エイリアス）を持つ登録の行が勝つ。
+//!    落とした候補の名前とキーワードは残る行の検索語へ引き継ぐ（表示と行き先は残る行のまま）。
 //!    ドライブの行は「そのドライブで最後に居た場所へ入る」（#1350）という別の動作なので、
 //!    同じルートを指すパスの行と重ねても落とさない。
 //! 3. 絞り込みは名前・表示パス・キーワード（エイリアス、定番フォルダーの英語名）それぞれに
@@ -24,7 +25,7 @@ use crate::domain::config::RegisteredFolder;
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::command_registry::fuzzy_score;
 use crate::presentation::utils::display_path;
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 /// 行の出どころ。並び規則 1 の順に宣言する。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,7 +113,7 @@ pub struct GotoRow {
 /// 候補源から一覧の行を並び規則どおりに組み立てる（モジュール doc の 1〜2）。
 pub fn collect_rows(sources: &GotoSources) -> Vec<GotoRow> {
     let mut rows = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
+    let mut seen: HashMap<String, usize> = HashMap::new();
 
     for folder in &sources.registered {
         let keywords = folder.alias.iter().cloned().collect();
@@ -181,18 +182,31 @@ pub fn collect_rows(sources: &GotoSources) -> Vec<GotoRow> {
 
 /// パスを指す行を 1 本足す。同じ場所（正規 URL）の行が既にあれば足さない（並び規則 2）。
 /// `name` が `None` なら表示パスの末尾を名前にする。
+///
+/// 足さなかった候補の**検索語は残る行へ引き継ぐ**——名前（定番フォルダーのローカライズ名・
+/// 登録のラベル）とキーワード（定番の英語名・エイリアス）を、残る行のキーワードへ足す。
+/// 捨てると、ホームをピン留めしただけで `home` で引けなくなる（残るピンの行は名前が
+/// ユーザー名でキーワードを持たない）。表示と行き先は先の行のまま。
 fn push_path_row(
     rows: &mut Vec<GotoRow>,
-    seen: &mut HashSet<String>,
+    seen: &mut HashMap<String, usize>,
     group: GotoGroup,
     path: &str,
     name: Option<String>,
     keywords: Vec<String>,
 ) {
     let vpath = VirtualPath::from_string(path);
-    if !seen.insert(vpath.to_canonical_url()) {
+    let key = vpath.to_canonical_url();
+    if let Some(&index) = seen.get(&key) {
+        let kept = &mut rows[index];
+        for word in name.into_iter().chain(keywords) {
+            if word != kept.name && !kept.keywords.contains(&word) {
+                kept.keywords.push(word);
+            }
+        }
         return;
     }
+    seen.insert(key, rows.len());
     let path_display = display_path(&vpath);
     let name = name.unwrap_or_else(|| last_segment(&path_display));
     let target = match group {
@@ -341,6 +355,42 @@ mod tests {
 
         assert_eq!(groups(&rows), vec![GotoGroup::Builtin]);
         assert_eq!(rows[0].name, "ダウンロード");
+    }
+
+    /// 重複で落ちた候補の検索語は残る行へ引き継がれる。ホームをピン留めすると定番の Home 行は
+    /// 落ちるが、英語名（`home`）でもローカライズ名でもピンの行が当たる。
+    #[test]
+    fn dropped_duplicate_hands_its_search_words_to_the_kept_row() {
+        let sources = GotoSources {
+            pinned: vec![
+                r"C:\Users\alice".to_string(),
+                r"C:\Users\alice\Documents".to_string(),
+            ],
+            builtin: vec![
+                BuiltinSource {
+                    folder: BuiltinFolder::Home,
+                    path: r"C:\Users\alice".to_string(),
+                    name: None,
+                },
+                BuiltinSource {
+                    folder: BuiltinFolder::Documents,
+                    path: r"C:\Users\alice\Documents".to_string(),
+                    name: Some("ドキュメント".to_string()),
+                },
+            ],
+            ..Default::default()
+        };
+        let rows = collect_rows(&sources);
+        assert_eq!(groups(&rows), vec![GotoGroup::Pinned, GotoGroup::Pinned]);
+
+        for (query, expected_name) in [("home", "alice"), ("ドキュメント", "Documents")] {
+            let hits = filter_rows(query, &rows);
+            assert_eq!(
+                hits.first().map(|r| r.name.as_str()),
+                Some(expected_name),
+                "'{query}' で残ったピンの行が当たるべき: {hits:?}"
+            );
+        }
     }
 
     /// 登録フォルダーはエイリアス（#1461）でも引ける。
