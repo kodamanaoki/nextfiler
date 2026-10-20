@@ -57,7 +57,7 @@ pub struct OmnibarController;
 enum ModeBinding {
     /// 何にも結びつかない（Breadcrumb / Edit）。そもそも畳む対象でない（`is_transient`）。
     Unbound,
-    /// アクティブペインに結びつく候補ドロップダウン（Command / Tabs）。ペインが移れば畳み、
+    /// アクティブペインに結びつく候補ドロップダウン（Command / Tabs / Go）。ペインが移れば畳み、
     /// 起点の再列挙では畳まない。
     Pane,
     /// 起点の一覧（[`OmnibarOrigin`]）に結びつく（Filter / Search / Mark）。ペインが移っても
@@ -934,12 +934,12 @@ impl OmnibarController {
         Self::restore_path_display(state);
     }
 
-    /// アクティブペインに結びつく一時モード（Command / Tabs）を畳む。
+    /// アクティブペインに結びつく一時モード（Command / Tabs / Go）を畳む。
     ///
     /// **アクティブペインを移す入口**（対ペインへのフォーカス切替 #1404）が移る前に呼ぶ。
     /// Filter / Search / Mark は起点の一覧に結びついている（[`OmnibarOrigin`]）ので、ペインを
     /// 移っても畳まない——絞り込んだ一覧を見ながら反対側を操作できる（#2216）。TreeFilter は
-    /// 窓に 1 本の共有ツリーに作用するのでペインに関係なく畳まない（#1447）。Command / Tabs は
+    /// 窓に 1 本の共有ツリーに作用するのでペインに関係なく畳まない（#1447）。Command / Tabs / Go は
     /// 候補のドロップダウンで、アクティブペインだけ移すと帯に候補が残ったままになるため畳む。
     /// 分類は [`mode_binding`](Self::mode_binding) の網羅 `match` なので、モードを足すと
     /// 「何に結びつくか」をそこで決めるまで通らない。
@@ -996,7 +996,8 @@ impl OmnibarController {
             | OmnibarMode::Command
             | OmnibarMode::Search
             | OmnibarMode::Mark
-            | OmnibarMode::Tabs => true,
+            | OmnibarMode::Tabs
+            | OmnibarMode::Go => true,
         }
     }
 
@@ -1006,7 +1007,7 @@ impl OmnibarController {
     ///   **アクティブペインが移っても畳まない**（絞り込んだ一覧を見ながら反対側を操作できる,
     ///   #2216）代わりに、**起点の一覧が消えた・別の場所へ移ったら畳む**（`on_model_rebuilt` /
     ///   `dismiss_if_origin_gone`）。
-    /// - [`Pane`](ModeBinding::Pane)（Command / Tabs）: 候補のドロップダウンで一覧に作用しないため
+    /// - [`Pane`](ModeBinding::Pane)（Command / Tabs / Go）: 候補のドロップダウンで一覧に作用しないため
     ///   逆——ペインが移れば畳み、起点の再列挙では畳まない。
     /// - [`Tree`](ModeBinding::Tree)（TreeFilter, #1447）: 作用先は窓に 1 本の共有ツリー。
     ///   ペイン切替でも起点の再構築・消失でも畳まない。
@@ -1018,7 +1019,7 @@ impl OmnibarController {
     fn mode_binding(mode: OmnibarMode) -> ModeBinding {
         match mode {
             OmnibarMode::Breadcrumb | OmnibarMode::Edit => ModeBinding::Unbound,
-            OmnibarMode::Command | OmnibarMode::Tabs => ModeBinding::Pane,
+            OmnibarMode::Command | OmnibarMode::Tabs | OmnibarMode::Go => ModeBinding::Pane,
             OmnibarMode::Filter | OmnibarMode::Search | OmnibarMode::Mark => ModeBinding::Origin,
             OmnibarMode::TreeFilter => ModeBinding::Tree,
         }
@@ -1046,6 +1047,7 @@ impl OmnibarController {
             OmnibarMode::Search => Self::deactivate_search(state, window),
             OmnibarMode::Mark => Self::deactivate_mark(state, window),
             OmnibarMode::Tabs => Self::deactivate_tabs(state, window),
+            OmnibarMode::Go => Self::deactivate_go(state, window),
         }
         true
     }
@@ -1401,6 +1403,150 @@ impl OmnibarController {
         let rows = filter_rows(query, &state.ui.ui_components.omnibar_tab_rows);
         state.ui.ui_components.omnibar_tab_results =
             rows.iter().map(|r| r.target.clone()).collect();
+        if let Some(ab) = state.ui.ui_components.address_bar.as_ref() {
+            ab.clear_items();
+            for row in &rows {
+                ab.add_plain_item(&row.label);
+            }
+        }
+    }
+
+    // ===== 場所へ移動（#1425 / OmnibarMode::Go）=====
+
+    /// 場所へ移動モード（#1425）へ入る。器と流れはタブ一覧（[`activate_tabs`](Self::activate_tabs)）
+    /// と同じで、候補は [`goto_list`](super::goto_list) が組む。
+    pub fn activate_go(state: &mut WindowState, window: HWND) {
+        Self::dismiss_transient_modes_except(state, window, OmnibarMode::Go);
+        Self::set_mode(state, window, OmnibarMode::Go);
+        if let Some(ab) = state.ui.ui_components.address_bar.as_ref() {
+            ab.set_path("");
+            ab.set_cue_banner(Some(&crate::fl!("omnibar-go-placeholder")));
+            ab.set_focus();
+            ab.select_all();
+        }
+        // 行は開いたときに 1 度だけ組む（`omnibar_go_rows` の doc）。
+        let sources = Self::gather_go_sources(state);
+        state.ui.ui_components.omnibar_go_rows = super::goto_list::collect_rows(&sources);
+        Self::populate_go_candidates(state, "");
+        if let Some(ab) = state.ui.ui_components.address_bar.as_ref() {
+            ab.show_dropdown();
+        }
+    }
+
+    /// 候補源を集める。**応答待ちを起こしうる問い合わせはしない**——UI スレッドで開くたびに
+    /// 走るので、ボリュームラベル（`GetVolumeInformationW`）やピンのシェル表示名
+    /// （`pinned_display_name`）は引かない（ネットワークドライブ・NAS で数十秒止まる）。
+    /// ドライブは文字の列挙（`GetLogicalDrives`）、定番フォルダーは既知フォルダーの実パス
+    /// （存在は確かめない。`AppAliasSources::builtin` と同じ）と一度だけ組む表引きの表示名だけ。
+    fn gather_go_sources(state: &WindowState) -> super::goto_list::GotoSources {
+        use super::goto_list::{BuiltinSource, DriveSource, GotoSources};
+        use crate::application::location_alias::{AliasSources, BuiltinFolder};
+
+        let services = &state.services;
+        let history = &services.history_manager;
+        let drives = services
+            .file_system
+            .list_drives()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|root| {
+                let last_dir = root.chars().next().and_then(|c| history.drive_dir(c));
+                DriveSource { root, last_dir }
+            })
+            .collect();
+        let alias_sources =
+            crate::presentation::location_alias_sources::AppAliasSources::new(Vec::new());
+        let builtin = BuiltinFolder::ALL
+            .into_iter()
+            .filter_map(|folder| {
+                let path = alias_sources.builtin(folder)?;
+                let name = crate::infrastructure::known_folder_names::localized_name(
+                    std::path::Path::new(&path),
+                );
+                Some(BuiltinSource { folder, path, name })
+            })
+            .collect();
+        GotoSources {
+            registered: services.registered_folder_manager.get(),
+            pinned: services
+                .cloud_fs
+                .pinned_folder_manager()
+                .map(|m| m.get())
+                .unwrap_or_default(),
+            drives,
+            builtin,
+            history: history.get_history().unwrap_or_default(),
+        }
+    }
+
+    /// 場所へ移動モードで入力が変わったとき（`CBN_EDITCHANGE`）に呼ぶ。
+    pub fn on_go_query_changed(state: &mut WindowState) {
+        let query = state
+            .ui
+            .ui_components
+            .address_bar
+            .as_ref()
+            .map(|ab| ab.get_path())
+            .unwrap_or_default();
+        Self::populate_go_candidates(state, query.trim());
+        if let Some(ab) = state.ui.ui_components.address_bar.as_ref() {
+            ab.show_dropdown();
+        }
+    }
+
+    /// 現在選択中（未選択なら先頭）の行の場所へ移動する。モードを畳んでから移動するのは
+    /// [`execute_selected_tab`](Self::execute_selected_tab) と同じ理由。移動先はその時点の
+    /// アクティブペイン。候補が無ければ畳むだけ。
+    ///
+    /// 行の指す先は文字列（パス）かドライブ文字で、開いている間に候補源が変わっても別の場所へは
+    /// 跳ばない。消えた場所なら通常のナビゲーションが「見つかりません」を返す。
+    pub fn execute_selected_go(state: &mut WindowState, window: HWND) {
+        use super::NavigationController;
+        use super::goto_list::GotoTarget;
+        use crate::domain::virtual_path::VirtualPath;
+
+        let sel = state
+            .ui
+            .ui_components
+            .address_bar
+            .as_ref()
+            .and_then(|ab| ab.get_cur_sel())
+            .unwrap_or(0);
+        let target = state.ui.ui_components.omnibar_go_results.get(sel).cloned();
+        Self::deactivate_go(state, window);
+        let pane_index = state.ui.pane_manager.active_pane_index();
+        match target {
+            Some(GotoTarget::Path(path)) => NavigationController::navigate_to_path(
+                state,
+                window,
+                pane_index,
+                VirtualPath::from_string(&path),
+                Some(String::new()),
+            ),
+            Some(GotoTarget::Drive(letter)) => NavigationController::navigate_to_drive(
+                state,
+                window,
+                pane_index,
+                VirtualPath::from_string(&format!("{letter}:\\")),
+            ),
+            None => {}
+        }
+    }
+
+    /// 場所へ移動モードを抜けてパンくずへ戻す（`deactivate_tabs` と同型）。
+    pub fn deactivate_go(state: &mut WindowState, window: HWND) {
+        Self::set_mode(state, window, OmnibarMode::Breadcrumb);
+        state.ui.ui_components.omnibar_go_results.clear();
+        state.ui.ui_components.omnibar_go_rows.clear();
+        Self::rebuild_history_items(state);
+        Self::restore_path_mode(state);
+    }
+
+    /// 開いたときの行（`omnibar_go_rows`）を絞り込んで COMBOBOX の候補リストを差し替え、
+    /// `omnibar_go_results` を表示順で同期する。
+    fn populate_go_candidates(state: &mut WindowState, query: &str) {
+        let rows = super::goto_list::filter_rows(query, &state.ui.ui_components.omnibar_go_rows);
+        state.ui.ui_components.omnibar_go_results = rows.iter().map(|r| r.target.clone()).collect();
         if let Some(ab) = state.ui.ui_components.address_bar.as_ref() {
             ab.clear_items();
             for row in &rows {
@@ -2105,7 +2251,8 @@ impl OmnibarController {
             | OmnibarMode::Edit
             | OmnibarMode::TreeFilter
             | OmnibarMode::Command
-            | OmnibarMode::Tabs => {}
+            | OmnibarMode::Tabs
+            | OmnibarMode::Go => {}
         }
     }
 
@@ -3458,13 +3605,14 @@ mod tests {
 
     // ===== activate_* が畳む相手の表（#2219）=====
 
-    /// 一時モード（Filter / Command / Search / Mark / Tabs）。表テストの行と列の元。
-    const TRANSIENT_MODES: [OmnibarMode; 5] = [
+    /// 一時モード（Filter / Command / Search / Mark / Tabs / Go）。表テストの行と列の元。
+    const TRANSIENT_MODES: [OmnibarMode; 6] = [
         OmnibarMode::Filter,
         OmnibarMode::Command,
         OmnibarMode::Search,
         OmnibarMode::Mark,
         OmnibarMode::Tabs,
+        OmnibarMode::Go,
     ];
 
     /// 3 枚のタブ（`Tabs` の候補列が空にならない）と、アクティブなタブに観測用の一覧を据えた状態。
@@ -3485,6 +3633,7 @@ mod tests {
             OmnibarMode::Search => OmnibarController::activate_search(state, HWND::default()),
             OmnibarMode::Mark => OmnibarController::activate_mark(state, HWND::default()),
             OmnibarMode::Tabs => OmnibarController::activate_tabs(state, HWND::default()),
+            OmnibarMode::Go => OmnibarController::activate_go(state, HWND::default()),
             OmnibarMode::Breadcrumb | OmnibarMode::Edit => unreachable!("一時モードではない"),
             OmnibarMode::TreeFilter => unreachable!("一覧の表の外。ツリー側の表で固定する"),
         }
@@ -3507,6 +3656,7 @@ mod tests {
             OmnibarMode::Command => !ui.omnibar_command_results.is_empty(),
             OmnibarMode::Search | OmnibarMode::Mark => ui.omnibar_origin.is_some(),
             OmnibarMode::Tabs => !ui.omnibar_tab_rows.is_empty(),
+            OmnibarMode::Go => !ui.omnibar_go_rows.is_empty(),
             OmnibarMode::Breadcrumb | OmnibarMode::Edit => unreachable!("一時モードではない"),
             OmnibarMode::TreeFilter => unreachable!("一覧の表の外。ツリー側の表で固定する"),
         }
@@ -3521,6 +3671,7 @@ mod tests {
             OmnibarMode::Search => OmnibarController::activate_search(state, window),
             OmnibarMode::Mark => OmnibarController::activate_mark(state, window),
             OmnibarMode::Tabs => OmnibarController::activate_tabs(state, window),
+            OmnibarMode::Go => OmnibarController::activate_go(state, window),
             OmnibarMode::Edit => OmnibarController::activate_edit(state, window),
             OmnibarMode::TreeFilter => OmnibarController::activate_tree_filter(state, window),
             OmnibarMode::Breadcrumb => unreachable!("activate を持たない"),
@@ -3529,14 +3680,14 @@ mod tests {
 
     /// どの `activate_*` がどのモードを畳むかの表（#2219）。
     ///
-    /// 起点の一時モード 5 つ × 入口 6 つ（Filter / Command / Search / Mark / Tabs / Edit）の全組で、
+    /// 起点の一時モード 6 つ × 入口 7 つ（Filter / Command / Search / Mark / Tabs / Go / Edit）の全組で、
     /// 入った後のモードが対象で、起点を畳んだことと起点の残骸が消えたことを固定する。
     ///
     /// 「畳んだ」は、どの `deactivate_*` も通る `restore_path_mode` が一覧へ `set_focus` する
     /// ことで測る（対象の `activate_*` 自身は一覧へフォーカスを移さない）。残骸のほうは起点ごと
     /// （Filter: 一覧の絞り込み / Command: 候補列 / Tabs: 行 / Search・Mark: `omnibar_origin`）。
     /// 残骸が残ってよいのは 2 種類だけ：
-    /// - 同じモードへの再入。Filter / Search / Mark は `already` で入力を保持し、Command / Tabs は
+    /// - 同じモードへの再入。Filter / Search / Mark は `already` で入力を保持し、Command / Tabs / Go は
     ///   候補を組み直すので、どちらも空にならない。
     /// - Search / Mark から Filter / Search / Mark へ移る組。対象が同じ起点を捕り直すので
     ///   `omnibar_origin` は Some のまま——畳んだかどうかは `set_focus` の記録だけが見せる。
@@ -3552,6 +3703,7 @@ mod tests {
             OmnibarMode::Search,
             OmnibarMode::Mark,
             OmnibarMode::Tabs,
+            OmnibarMode::Go,
             OmnibarMode::Edit,
         ];
         let mut failures = Vec::new();
@@ -3589,7 +3741,7 @@ mod tests {
         assert!(failures.is_empty(), "畳み漏れ:\n{}", failures.join("\n"));
     }
 
-    /// ペインを移る前に畳むのは「ペインに結びつかない」Command / Tabs だけ（#1404 / #2216）。
+    /// ペインを移る前に畳むのは「ペインに結びつかない」Command / Tabs / Go だけ（#1404 / #2216）。
     /// 起点に結びつく Filter / Search / Mark は持ち越す。モードを 1 つ足して分類を忘れると
     /// ここが赤くなる。
     #[test]
@@ -3601,7 +3753,9 @@ mod tests {
             OmnibarController::dismiss_pane_unbound_modes(&mut state, HWND::default());
 
             let expected = match from {
-                OmnibarMode::Command | OmnibarMode::Tabs => OmnibarMode::Breadcrumb,
+                OmnibarMode::Command | OmnibarMode::Tabs | OmnibarMode::Go => {
+                    OmnibarMode::Breadcrumb
+                }
                 other => other,
             };
             assert_eq!(
@@ -3611,7 +3765,7 @@ mod tests {
         }
     }
 
-    /// `Esc` が通る表（#2225）: 一時モード 5 つと Edit のどれからでも `fold_current_mode` 1 回で
+    /// `Esc` が通る表（#2225）: 一時モード 6 つと Edit のどれからでも `fold_current_mode` 1 回で
     /// パンくずへ戻り（`true`）、そのモードの後始末（残骸の除去・一覧へのフォーカス戻し）が走る。
     /// Breadcrumb は畳む相手が無く `false`（終了確認へ進む側）。
     ///
@@ -3677,6 +3831,7 @@ mod tests {
             OmnibarMode::Search,
             OmnibarMode::Mark,
             OmnibarMode::Tabs,
+            OmnibarMode::Go,
             OmnibarMode::Edit,
         ];
         for to in targets {

@@ -835,6 +835,7 @@ cmd-nav-up = Up
 cmd-nav-back = Back
 cmd-nav-forward = Forward
 cmd-nav-history-list = History list
+cmd-nav-go-to-place = Go to place
 cmd-nav-prev-drive = Previous Drive
 cmd-nav-next-drive = Next Drive
 cmd-edit-select-all = Select All

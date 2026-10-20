@@ -1117,6 +1117,63 @@ fn focus_other_pane_dismisses_the_tab_list_mode_first() {
     assert_eq!(setup.state.ui.pane_manager.active_pane_index(), 1);
 }
 
+/// 場所へ移動（#1425）: [`menu::IDM_NAV_GO_TO_PLACE`] で `Go` モードが開き、候補の先頭に
+/// 登録フォルダーが並ぶ。照合語でその行に絞って確定すると、モードを畳んでからアクティブペインが
+/// その場所へ移動する。候補の列と COMBOBOX の行は同じ件数で揃っている。
+#[test]
+fn go_to_place_lists_registered_folders_and_navigates_to_the_chosen_row() {
+    use crate::presentation::components::omnibar::OmnibarMode;
+    use crate::presentation::components::specs::AddressBarOperation;
+    use crate::presentation::windows::window_state::OmnibarController;
+    use crate::tests::mocks::MockAddressBar;
+
+    let mut setup = TestSetup::new();
+    let requested_paths = setup.attach_job_manager();
+    let address_bar = MockAddressBar::new();
+    setup.state.ui.ui_components.address_bar = Some(Box::new(address_bar.clone()));
+    setup
+        .state
+        .services
+        .registered_folder_manager
+        .add_with_label(r"C:\go_target".to_string(), Some("GoTarget".to_string()));
+    let window = HWND(std::ptr::null_mut());
+
+    let res = NavigationHandler::handle(window, &mut setup.state, menu::IDM_NAV_GO_TO_PLACE as u32);
+    assert_eq!(res, Some(LRESULT(0)));
+    assert_eq!(setup.state.ui.ui_components.omnibar_mode, OmnibarMode::Go);
+    let items = address_bar.items();
+    assert_eq!(
+        items.len(),
+        setup.state.ui.ui_components.omnibar_go_results.len(),
+        "実行対象の列と COMBOBOX の行数が揃っているべき"
+    );
+    assert!(
+        items.first().is_some_and(|i| i.contains("GoTarget")),
+        "先頭は登録フォルダーの行: {items:?}"
+    );
+
+    address_bar.set_path("gotarget");
+    OmnibarController::on_go_query_changed(&mut setup.state);
+    assert_eq!(address_bar.items().len(), 1, "照合語で 1 行に絞られる");
+
+    OmnibarController::execute_selected_go(&mut setup.state, window);
+
+    assert_eq!(
+        setup.state.ui.ui_components.omnibar_mode,
+        OmnibarMode::Breadcrumb,
+        "確定したら畳む"
+    );
+    assert!(setup.state.ui.ui_components.omnibar_go_rows.is_empty());
+    let requested = requested_paths
+        .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
+        .expect("選んだ場所への列挙要求が投入されるべき");
+    assert_eq!(
+        requested,
+        VirtualPath::from_string(r"C:\go_target"),
+        "登録フォルダーの場所へ移動すべき"
+    );
+}
+
 /// [`menu::IDM_PANE_FOCUS_LEFT`] / [`menu::IDM_PANE_FOCUS_RIGHT`] は絶対指定（#1404）。
 /// 右は単一ペイン表示では警告トーストで何もしないが、**左はペイン 0 が常に在るので単一ペインでも
 /// 実行される**——トーストで止まらず `set_focus` まで届くことを見る。

@@ -122,6 +122,14 @@ pub struct UIComponents {
     /// 開いたときに 1 度だけ解決する（`omnibar_user_commands`）のと同じ作法。行は同一性で
     /// 持ち確定時に引き直すので、開いている間にタブが増減しても別のタブへは跳ばない。
     pub omnibar_tab_rows: Vec<crate::presentation::windows::window_state::tab_list::TabRow>,
+    /// 場所へ移動モード（#1425）で現在ドロップダウンに並んでいる行の指す先（表示順）。
+    /// `omnibar_tab_results` と同じく COMBOBOX のリスト位置から引く並列 Vec。
+    pub omnibar_go_results: Vec<crate::presentation::windows::window_state::goto_list::GotoTarget>,
+    /// 場所へ移動モード（#1425）を**開いた時点**の全行。打鍵ごとの絞り込みはこの列に掛ける。
+    ///
+    /// 打鍵ごとに組み立て直さないのは、候補源の収集が既知フォルダーの解決やドライブの列挙を
+    /// 伴うため（`omnibar_tab_rows` と同じ作法）。
+    pub omnibar_go_rows: Vec<crate::presentation::windows::window_state::goto_list::GotoRow>,
     /// コマンドバー（#677）。ツリー/リストと同じく trait object で持つ。実装は
     /// [`Toolbar`](crate::presentation::components::toolbar::Toolbar)、テストでは `MockToolbar`。
     /// 具象型のままだと、HWND を必要とする本物しか置けず、フォーカス遷移でボタン可否が

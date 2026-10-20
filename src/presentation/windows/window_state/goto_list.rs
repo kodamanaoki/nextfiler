@@ -120,7 +120,14 @@ pub fn collect_rows(sources: &GotoSources) -> Vec<GotoRow> {
         );
     }
     for path in &sources.pinned {
-        push_path_row(&mut rows, &mut seen, GotoGroup::Pinned, path, None, Vec::new());
+        push_path_row(
+            &mut rows,
+            &mut seen,
+            GotoGroup::Pinned,
+            path,
+            None,
+            Vec::new(),
+        );
     }
     for drive in &sources.drives {
         let Some(letter) = drive.root.chars().next().filter(char::is_ascii_alphabetic) else {
@@ -153,7 +160,14 @@ pub fn collect_rows(sources: &GotoSources) -> Vec<GotoRow> {
         );
     }
     for path in &sources.history {
-        push_path_row(&mut rows, &mut seen, GotoGroup::History, path, None, Vec::new());
+        push_path_row(
+            &mut rows,
+            &mut seen,
+            GotoGroup::History,
+            path,
+            None,
+            Vec::new(),
+        );
     }
 
     rows
@@ -277,7 +291,10 @@ mod tests {
 
         let rows = collect_rows(&sources);
 
-        assert_eq!(groups(&rows), vec![GotoGroup::Registered, GotoGroup::History]);
+        assert_eq!(
+            groups(&rows),
+            vec![GotoGroup::Registered, GotoGroup::History]
+        );
         assert_eq!(rows[0].name, "Work");
         assert_eq!(rows[1].target, GotoTarget::Path(r"D:\other".to_string()));
     }

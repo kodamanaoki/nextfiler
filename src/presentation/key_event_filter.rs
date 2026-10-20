@@ -264,8 +264,9 @@ impl KeyEventFilter {
                     | OmnibarMode::Mark => {
                         return ActiveControl::FilterInput;
                     }
-                    // タブ一覧（#1392）も同じ器・同じ打鍵（↑/↓ で候補選択、Enter/Esc だけ横取り）。
-                    OmnibarMode::Command | OmnibarMode::Tabs => {
+                    // タブ一覧（#1392）・場所へ移動（#1425）も同じ器・同じ打鍵
+                    // （↑/↓ で候補選択、Enter/Esc だけ横取り）。
+                    OmnibarMode::Command | OmnibarMode::Tabs | OmnibarMode::Go => {
                         return ActiveControl::CommandInput;
                     }
                     // パンくずモードでは COMBOBOX が隠れておりフォーカスも持たないが、
@@ -698,6 +699,7 @@ mod tests {
             (OmnibarMode::Mark, "FilterInput"),
             (OmnibarMode::Command, "CommandInput"),
             (OmnibarMode::Tabs, "CommandInput"),
+            (OmnibarMode::Go, "CommandInput"),
             (OmnibarMode::Edit, "AddressBar"),
             (OmnibarMode::Breadcrumb, "AddressBar"),
         ];

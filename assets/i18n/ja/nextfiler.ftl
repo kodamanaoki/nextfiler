@@ -833,6 +833,7 @@ cmd-nav-up = 上へ
 cmd-nav-back = 戻る
 cmd-nav-forward = 進む
 cmd-nav-history-list = 履歴の一覧
+cmd-nav-go-to-place = 場所へ移動
 cmd-nav-prev-drive = 前のドライブへ
 cmd-nav-next-drive = 次のドライブへ
 cmd-edit-select-all = すべて選択

@@ -73,6 +73,11 @@ impl KeyboardHandler {
                     OmnibarController::execute_selected_tab(state, window);
                     return Some(LRESULT(0));
                 }
+                // 場所へ移動（#1425）: 選択中の行の場所へ移動する。
+                OmnibarMode::Go => {
+                    OmnibarController::execute_selected_go(state, window);
+                    return Some(LRESULT(0));
+                }
                 // 検索モード（#649）: 入力語で検索を実行する（search:// へナビゲート）。
                 OmnibarMode::Search => {
                     OmnibarController::execute_search(state, window);
@@ -2484,6 +2489,7 @@ mod tests {
             OmnibarMode::Search,
             OmnibarMode::Mark,
             OmnibarMode::Tabs,
+            OmnibarMode::Go,
         ];
         let mut failures = Vec::new();
         for from in modes {
@@ -2502,6 +2508,7 @@ mod tests {
                 OmnibarMode::Search => OmnibarController::activate_search(&mut state, window),
                 OmnibarMode::Mark => OmnibarController::activate_mark(&mut state, window),
                 OmnibarMode::Tabs => OmnibarController::activate_tabs(&mut state, window),
+                OmnibarMode::Go => OmnibarController::activate_go(&mut state, window),
                 OmnibarMode::Breadcrumb => unreachable!("表に載せない"),
             }
             assert_eq!(

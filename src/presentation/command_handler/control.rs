@@ -46,6 +46,8 @@ impl ControlEventHandler {
             let search_mode = state.ui.ui_components.omnibar_mode == OmnibarMode::Search;
             // タブ一覧（#1392）中は COMBOBOX の意味が「タブの照合語入力」になる。
             let tabs_mode = state.ui.ui_components.omnibar_mode == OmnibarMode::Tabs;
+            // 場所へ移動（#1425）中は COMBOBOX の意味が「場所の照合語入力」になる。
+            let go_mode = state.ui.ui_components.omnibar_mode == OmnibarMode::Go;
 
             // コマンドモード: 入力でコマンド候補を絞り込み、リスト確定（クリック/Enter-in-list）で実行。
             if command_mode {
@@ -75,6 +77,22 @@ impl ControlEventHandler {
                     }
                     CBN_SELENDOK => {
                         OmnibarController::execute_selected_tab(state, window);
+                        return Some(LRESULT(0));
+                    }
+                    CBN_SELCHANGE | CBN_SETFOCUS => return Some(LRESULT(0)),
+                    _ => {}
+                }
+            }
+
+            // 場所へ移動（#1425）: タブ一覧と同じ通知の割り当て。
+            if go_mode {
+                match code {
+                    CBN_EDITCHANGE => {
+                        OmnibarController::on_go_query_changed(state);
+                        return Some(LRESULT(0));
+                    }
+                    CBN_SELENDOK => {
+                        OmnibarController::execute_selected_go(state, window);
                         return Some(LRESULT(0));
                     }
                     CBN_SELCHANGE | CBN_SETFOCUS => return Some(LRESULT(0)),

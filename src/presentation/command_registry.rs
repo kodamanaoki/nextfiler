@@ -1082,6 +1082,23 @@ pub const COMMANDS: &[Command] = &[
         enabled: needs_history_any,
         checked: None,
     },
+    // 場所へ移動（#1425）。Omnibar の `Go` モードを開く。**既定キーは無い**——#1379 の原則 1
+    // （空きがあっても配らない）に従い、パレットと `[keybindings]` から呼ぶ。登録フォルダーの
+    // 一覧（`Shift+L`）は管理 UI と転送先の選択を兼ねるので置き換えない。ドライブは必ず 1 台は
+    // あるので `always`。メニューバーには載せない。
+    Command {
+        id: menu::IDM_NAV_GO_TO_PLACE,
+        name: "go-to-place",
+        name_key: "cmd-nav-go-to-place",
+        menu_key: None,
+        glyph: None,
+        aliases: &["places", "jump"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::Navigation,
+        enabled: always,
+        checked: None,
+    },
     // 前後の有効ドライブへの巡回（#1491）。メニューバーには載せない（履歴の戻る / 進むと同じく
     // キーボード / パレット専用）。ドライブが 1 台でも行き先はあるので `always`。
     // 既定キーは `Ctrl+←` / `Ctrl+→`（あふw と同じ）。矢印は素通し集合なので**完全一致レーン**
