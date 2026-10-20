@@ -483,6 +483,13 @@ omnibar-tabs-placeholder = Tab
 omnibar-tabs-pane-left = Left
 omnibar-tabs-pane-right = Right
 omnibar-tabs-closed = Closed
+# Go to place (#1425): placeholder and the prefixes that tell where a row came from.
+omnibar-go-placeholder = Go to place (registered, pinned, drives, standard folders, history)
+omnibar-go-group-registered = Registered
+omnibar-go-group-pinned = Pinned
+omnibar-go-group-drive = Drive
+omnibar-go-group-builtin = Folder
+omnibar-go-group-history = History
 # Scheme assist in path editing (#1493): description shown as `sftp://  —  description` in the dropdown.
 address-scheme-sftp = SSH file transfer
 address-scheme-ftp = FTP (plain)

@@ -69,6 +69,7 @@ pub mod startup_tabs;
 mod state;
 pub mod status_ui_controller;
 pub mod tab;
+pub mod goto_list;
 pub mod tab_list;
 pub mod tab_set_controller;
 pub mod tab_set_menu;

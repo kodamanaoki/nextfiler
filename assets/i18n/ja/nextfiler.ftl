@@ -483,6 +483,13 @@ omnibar-tabs-placeholder = タブ
 omnibar-tabs-pane-left = 左
 omnibar-tabs-pane-right = 右
 omnibar-tabs-closed = 閉じたタブ
+# 場所へ移動（#1425）: プレースホルダーと、行の出どころを示す接頭辞。
+omnibar-go-placeholder = 場所へ移動（登録フォルダー・ピン・ドライブ・定番フォルダー・履歴）
+omnibar-go-group-registered = 登録
+omnibar-go-group-pinned = ピン
+omnibar-go-group-drive = ドライブ
+omnibar-go-group-builtin = 定番
+omnibar-go-group-history = 履歴
 # パス編集のスキーム入力補助（#1493）: ドロップダウンの行に `sftp://  —  説明` の形で出す説明。
 address-scheme-sftp = SSH ファイル転送
 address-scheme-ftp = FTP（平文）
