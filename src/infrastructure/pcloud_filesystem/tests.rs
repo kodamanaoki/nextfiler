@@ -1689,3 +1689,130 @@ async fn writes_go_through_region_resolution() {
     first_mock.assert_async().await;
     second_mock.assert_async().await;
 }
+
+// ─── 既存同名の解決（セルフレビュー high）──────────────────────────────────
+
+/// `resolve_existing` が子を列挙して**実 id** を返し、`name_exists` が真になること。
+///
+/// 既定の `Ok(None)` のままだと、`requires_create_before_write() == true` の組で共通層が
+/// 「既存なし」と決め打ちする（`unique_name::name_exists`）——新規作成の採番が効かず 2004 で
+/// 落ち、別 FS からのコピーで衝突ダイアログが出ず、既存フォルダーへの階層コピーが止まる。
+#[test]
+fn resolve_existing_finds_the_same_name_by_listing() {
+    let mut server = Server::new();
+    let _list = server
+        .mock("GET", listfolder_pattern(0))
+        .with_status(200)
+        .with_body(
+            r#"{"result":0,"metadata":{"id":"d0","name":"/","isfolder":true,"folderid":0,"contents":[
+                {"id":"f20","name":"New File","isfolder":false,"fileid":20,"size":0},
+                {"id":"d30","name":"proj","isfolder":true,"folderid":30}]}}"#,
+        )
+        .create();
+    let fs = create_test_fs(&[server.url()]);
+    let w = fs.as_writable().expect("pCloud は書き込める");
+
+    assert_eq!(
+        w.resolve_existing(Path::new("pcloud://d0"), "New File")
+            .expect("列挙できるはず"),
+        Some(PathBuf::from("f20"))
+    );
+    assert_eq!(
+        w.resolve_existing(Path::new("pcloud://d0"), "proj")
+            .expect("列挙できるはず"),
+        Some(PathBuf::from("d30"))
+    );
+    assert_eq!(
+        w.resolve_existing(Path::new("pcloud://d0"), "new file")
+            .expect("列挙できるはず"),
+        None,
+        "大文字小文字を区別する"
+    );
+    assert!(crate::application::unique_name::name_exists(
+        &fs,
+        Path::new("pcloud://d0"),
+        "New File"
+    ));
+    assert!(!crate::application::unique_name::name_exists(
+        &fs,
+        Path::new("pcloud://d0"),
+        "Other"
+    ));
+}
+
+/// 未解決のリージョンで、認証以外の**失敗**応答はキャッシュしないこと（セルフレビュー low）。
+///
+/// 失敗でホストを固定すると、もしそれが別リージョンだった場合に以後は 2094 が続き、
+/// 再ログインまで直らない。成功したときだけ固定する。
+#[tokio::test]
+async fn region_is_cached_only_on_success() {
+    let mut first = Server::new_async().await;
+    let mut second = Server::new_async().await;
+    // 1 本目: 候補 1 が 2009（失敗）を返す → キャッシュしない。
+    // 2 本目: 候補 1 が 2094、候補 2 が成功 → 候補 1 に固定されていなければ候補 2 で通る。
+    let stat_fail = first
+        .mock("GET", Matcher::Regex(r"^/stat\?".to_string()))
+        .with_status(200)
+        .with_body(r#"{"result":2009,"error":"File not found."}"#)
+        .expect(1)
+        .create_async()
+        .await;
+    let list_first = first
+        .mock("GET", listfolder_pattern(0))
+        .with_status(200)
+        .with_body(INVALID_TOKEN)
+        .expect(1)
+        .create_async()
+        .await;
+    let list_second = second
+        .mock("GET", listfolder_pattern(0))
+        .with_status(200)
+        .with_body(LIST_BODY)
+        .expect(1)
+        .create_async()
+        .await;
+
+    let provider = provider_with_hosts(&[first.url(), second.url()]);
+    let client = client();
+    let err = provider
+        .get_metadata(&http!(client), Path::new("pcloud://f9"))
+        .await
+        .expect_err("2009 は失敗");
+    assert!(matches!(err, AppError::PathNotFound(_)), "{err:?}");
+    provider
+        .list_page(&http!(client), Path::new("pcloud://d0"), None)
+        .await
+        .expect("候補 2 で成功するはず（候補 1 に固定されていない）");
+
+    stat_fail.assert_async().await;
+    list_first.assert_async().await;
+    list_second.assert_async().await;
+}
+
+/// 名前を変えない移動の衝突で、`AlreadyExists("")`（空の名前）にならないこと（セルフレビュー low）。
+#[tokio::test]
+async fn move_conflict_without_new_name_keeps_a_name() {
+    let mut server = Server::new_async().await;
+    let _m = server
+        .mock("GET", Matcher::Regex(r"^/renamefile\?".to_string()))
+        .with_status(200)
+        .with_body(r#"{"result":2004,"error":"File or folder already exists."}"#)
+        .create_async()
+        .await;
+    let provider = provider_with_hosts(&[server.url()]);
+    let client = client();
+    let err = provider
+        .move_one(
+            &http!(client),
+            Path::new("pcloud://f5"),
+            Path::new("pcloud://d6"),
+            None,
+            None,
+        )
+        .await
+        .expect_err("2004 は衝突");
+    match err {
+        AppError::AlreadyExists(name) => assert!(!name.is_empty(), "名前が空"),
+        other => panic!("AlreadyExists のはず: {other:?}"),
+    }
+}

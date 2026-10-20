@@ -10,6 +10,8 @@ use std::time::{Duration, SystemTime};
 /// `http://localhost:48486` と完全一致させる。
 const PCLOUD_CALLBACK_PORT: u16 = 48486;
 const PCLOUD_CALLBACK_ADDR: &str = "127.0.0.1:48486";
+/// トークンフローの受け口で、接続 1 本の読み取りを待つ上限（[`OAuthTokenProvider::serve_implicit_connection`]）。
+const IMPLICIT_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// トークンフローで届いた接続 1 本の分類（[`OAuthTokenProvider::classify_implicit_request`]）。
 #[derive(Debug, PartialEq, Eq)]
@@ -174,11 +176,17 @@ impl OAuthTokenProvider {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let mut buf = vec![0u8; 4096];
-        let request = match stream.read(&mut buf).await {
-            Ok(n) => {
+        // 接続ごとに読み取りの締切を掛ける。ブラウザーは事前接続（preconnect）で空のソケットを
+        // 開いたまま持つことがあり、接続を 1 本ずつ順に処理するこの受け口では、その読み取りで
+        // 止まると後ろの `/cb` が全体の締切まで待たされる。締切切れは「認可応答でない」扱いで
+        // 次の接続へ進む。
+        let request = match tokio::time::timeout(IMPLICIT_READ_TIMEOUT, stream.read(&mut buf)).await
+        {
+            Ok(Ok(n)) => {
                 Self::classify_implicit_request(&String::from_utf8_lossy(&buf[..n]), expected_state)
             }
-            Err(e) => ImplicitRequest::Done(CallbackOutcome::Failed(e.to_string())),
+            Ok(Err(e)) => ImplicitRequest::Done(CallbackOutcome::Failed(e.to_string())),
+            Err(_) => return None,
         };
         let (response, result) = match request {
             ImplicitRequest::Relay => (oauth_callback_page::relay_response(), None),

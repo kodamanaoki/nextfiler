@@ -210,8 +210,14 @@ pCloud は失敗でも **HTTP 200** を返す。判定は本文の `result`（�
 ### 7.2 衝突の扱い
 
 衝突は**サーバーに任せず、必ず `noover=1` を付けて 2004 で止める**（`renamefile` / `copyfile` は付けないと黙って上書きする。§8）。
-同一アカウント内の copy/move の衝突解決（上書き・両方残す・スキップ）は共通基盤側の責務で、`find_existing`
-（子を列挙して**大文字小文字を区別して**名前一致）が唯一の判定点になる。
+衝突解決（上書き・両方残す・スキップ）は共通基盤側の責務で、既存同名の判定は 2 つの口から入る:
+
+- 同一アカウント内の copy/move — 非同期の `find_existing`（子を列挙して**大文字小文字を区別して**名前一致）。
+- 別 FS からのコピー・新規作成の一意名の採番（`unique_name::name_exists`）・既存フォルダーへの降下（`ensure_dest_subdir`）—
+  同期の `resolve_existing`。中身は `find_existing` の同期ラッパーで、見つかった項目の**実 id**（`d…` / `f…`）を返す。
+
+`resolve_existing` は **override 必須**。既定の `Ok(None)` は `requires_create_before_write() == true` と組むと
+「既存なし」と決め打ちされ、採番が効かず `createfolder` / `uploadfile` が 2004 で落ちる。
 
 ### 7.3 アップロード
 

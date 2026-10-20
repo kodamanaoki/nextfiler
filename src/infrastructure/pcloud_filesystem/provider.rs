@@ -268,7 +268,13 @@ impl PCloudProvider {
             if result_code(&value).is_some_and(is_auth_error) {
                 continue; // リージョン違い（または本当に不正なトークン）→ 次の候補
             }
-            self.remember_base(http.token, base);
+            // **キャッシュするのは成功したときだけ。** 「リージョン違いは必ず認証の段階で 2094」は
+            // 実測 1 アカウント分の事実で、引数の検査（2001 など）が認証より先に返るメソッドが
+            // あれば、失敗応答で別リージョンへ固定してしまい、以後は再ログインまで 2094 が続く。
+            // 失敗はキャッシュせずに返し、次の呼び出しでまた候補を順に試す。
+            if result_code(&value) == Some(0) {
+                self.remember_base(http.token, base);
+            }
             return check_result(method, value, subject);
         }
         Err(AppError::Unauthorized)
@@ -606,7 +612,12 @@ impl CloudProvider for PCloudProvider {
         self.api_call(http, "copyfile", &params, &subject)
             .await
             .map(|_| ())
-            .map_err(|e| conflict_named(e, new_name.unwrap_or_default()))
+            .map_err(|e| match new_name {
+                // 名前を変えない転送の衝突は、出所の名前をここでは知らないので `subject` のまま返す
+                // （空の名前で `AlreadyExists("")` にしない）。
+                Some(name) => conflict_named(e, name),
+                None => e,
+            })
     }
 
     /// 移動（`new_name` があれば同時に改名）。ファイルは `renamefile`、フォルダーは
@@ -636,7 +647,12 @@ impl CloudProvider for PCloudProvider {
         self.api_call(http, method, &params, &subject)
             .await
             .map(|_| ())
-            .map_err(|e| conflict_named(e, new_name.unwrap_or_default()))
+            .map_err(|e| match new_name {
+                // 名前を変えない転送の衝突は、出所の名前をここでは知らないので `subject` のまま返す
+                // （空の名前で `AlreadyExists("")` にしない）。
+                Some(name) => conflict_named(e, name),
+                None => e,
+            })
     }
 
     /// 衝突検出。子を列挙して**大文字小文字を区別して**名前一致を引く（pCloud は
@@ -829,6 +845,29 @@ impl CloudProvider for PCloudProvider {
     ///
     /// ルートまで揃わなかった（取得失敗・循環など）ときは**組まずに入力のまま返す**
     /// （途中から始まる絶対パスは自己整合してしまい、受け取り側で気付けない）。
+    /// 書き込み先の既存同名を解決する（衝突検出・一意名の採番・既存フォルダーへの降下）。
+    ///
+    /// **override 必須。** 既定の `Ok(None)` と `requires_create_before_write() == true` の組は
+    /// 共通層に「既存なし」と決め打ちさせる（`unique_name::name_exists`）——新規作成の採番が
+    /// 効かず 2004 で落ち、別 FS からのコピーで衝突ダイアログが出ず、既存フォルダーへの階層
+    /// コピーが `createfolder` の 2004 で止まる。判定手段を 1 つに保つため探索は
+    /// [`find_existing`](CloudProvider::find_existing) に任せ、ここはその同期ラッパー（Box と同型）。
+    fn resolve_existing(
+        &self,
+        fs: &RestCloudFileSystem<Self>,
+        dir: &Path,
+        name: &str,
+    ) -> Result<Option<PathBuf>, AppError> {
+        block_on_async(async {
+            let token = fs.get_token()?;
+            let http = fs.http(&token);
+            Ok(self
+                .find_existing(&http, dir, name)
+                .await?
+                .map(|i| PathBuf::from(extract_id(&i.path))))
+        })?
+    }
+
     fn resolve_virtual_path(
         &self,
         fs: &RestCloudFileSystem<Self>,
