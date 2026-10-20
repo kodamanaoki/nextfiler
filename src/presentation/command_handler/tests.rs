@@ -8687,3 +8687,163 @@ fn sort_similar_opposite_target_uses_opposite_dest() {
     );
     assert_eq!(reports[0].sources[0].rel_dir, vec!["ガイド".to_string()]);
 }
+
+/// 展開済みのフォルダーを 1 つ持つツリーと、絞り込みの入口になるアドレスバーを据える（#2742）。
+///
+/// ノードはアクティブペインの現在地（`C:\test_dir`）そのものにし、選択は空にしておく。
+/// こうしないと `tree-reveal-current` が揃え直す先を見つけられず、隠れたツリーへ作用しても
+/// 観測できない（門番を外しても検査が通る）。
+fn setup_with_expanded_tree() -> TestSetup {
+    use crate::tests::mocks::{MockAddressBar, MockTreeView};
+
+    let mut setup = TestSetup::new();
+    let current = setup.state.ui.pane_manager.panes[0]
+        .get_current_path()
+        .clone();
+    let VirtualPath::Physical(current_path) = current.clone() else {
+        panic!("前提: 現在地は物理パス: {current:?}");
+    };
+    let root = FileItem::new(
+        "test_dir".to_string(),
+        current_path,
+        FileType::Directory,
+        0,
+        None,
+        0,
+    );
+    let tv = MockTreeView::new(vec![root]);
+    tv.model.borrow_mut().set_node_expanded(0, true);
+    assert!(tv.model.borrow().is_node_expanded(0), "前提: 展開済み");
+    setup.state.ui.tree_view_state.view = Some(Box::new(tv));
+    setup.state.ui.tree_view_state.item_map.insert(0, current);
+    setup.state.ui.ui_components.address_bar = Some(Box::new(MockAddressBar::new()));
+    setup
+}
+
+fn tree_root_expanded(setup: &TestSetup) -> bool {
+    setup
+        .state
+        .ui
+        .tree_view_state
+        .view
+        .as_ref()
+        .expect("ツリーが据わっている")
+        .is_node_expanded(0)
+}
+
+/// `WM_COMMAND` の合流点（キー割り当て・`steps`・メニュー・パレットが全部通る）から実行する。
+fn dispatch(setup: &mut TestSetup, id: usize) {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    // SAFETY: 実ウィンドウを持たないテスト状態に対する同期呼び出し。ポインタは渡さない。
+    unsafe {
+        super::CommandHandler::handle(
+            HWND(std::ptr::null_mut()),
+            &mut setup.state,
+            WPARAM(id),
+            LPARAM(0),
+        );
+    }
+}
+
+/// ツリーが隠れている間は、ツリー系コマンドを合流点から実行しても何も起きない（#2742）。
+///
+/// **落ちる条件**: 門番（`passes_tree_visibility_gate`）が無い——`enabled: is_tree_visible` は
+/// キー割り当てからの実行には効かない（効くのはメニュー・パレットの表示と `steps` の実行直前の
+/// 検査だけ）ので、キー割り当てで届いた実行が隠れたツリーを畳み（`expanded_tree_nodes` に保存されて次の起動まで残る）、見えない絞り込みへ
+/// 打鍵を吸わせる。`toggle-tree-lock` だけは `TreeController::toggle_lock` も入口で同じ検査を
+/// 持つので、門番を外してもこの検査では落ちない（二重の守り）。
+#[test]
+fn tree_commands_do_nothing_while_the_tree_is_hidden() {
+    let mut failures = Vec::new();
+    for (id, name) in [
+        (menu::IDM_TREE_COLLAPSE_ALL, "tree-collapse-all"),
+        (menu::IDM_TREE_COLLAPSE_OTHERS, "tree-collapse-others"),
+        (menu::IDM_TREE_REVEAL_CURRENT, "tree-reveal-current"),
+        (menu::IDM_TREE_FILTER, "tree-filter"),
+        (menu::IDM_TREE_LOCK, "toggle-tree-lock"),
+    ] {
+        let mut setup = setup_with_expanded_tree();
+        setup.state.ui.layout_state.show_tree_view = false;
+        let mode_before = setup.state.ui.ui_components.omnibar_mode;
+        let selected_before = setup
+            .state
+            .ui
+            .tree_view_state
+            .view
+            .as_ref()
+            .and_then(|tv| tv.selected_node());
+
+        dispatch(&mut setup, id);
+
+        if !tree_root_expanded(&setup) {
+            failures.push(format!("{name}: 隠れたツリーを畳んだ"));
+        }
+        if setup.state.ui.ui_components.omnibar_mode != mode_before {
+            failures.push(format!("{name}: 見えないツリーの絞り込みへ入った"));
+        }
+        let selected_after = setup
+            .state
+            .ui
+            .tree_view_state
+            .view
+            .as_ref()
+            .and_then(|tv| tv.selected_node());
+        if selected_after != selected_before {
+            failures.push(format!("{name}: 隠れたツリーの選択を動かした"));
+        }
+        if setup.state.ui.tree_view_state.locked {
+            failures.push(format!("{name}: 隠れたツリーへロックを立てた"));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// 対照: ツリーが出ていれば同じ合流点から実行して効く（#2742）。
+///
+/// **落ちる条件**: 門番が塞ぎすぎる（表示中まで弾く／表に無い id まで弾く）。
+#[test]
+fn tree_commands_act_while_the_tree_is_visible() {
+    use crate::presentation::components::omnibar::OmnibarMode;
+
+    let mut setup = setup_with_expanded_tree();
+    setup.state.ui.layout_state.show_tree_view = true;
+    dispatch(&mut setup, menu::IDM_TREE_COLLAPSE_ALL);
+    assert!(!tree_root_expanded(&setup), "表示中のツリーは畳む");
+
+    let mut setup = setup_with_expanded_tree();
+    setup.state.ui.layout_state.show_tree_view = true;
+    dispatch(&mut setup, menu::IDM_TREE_FILTER);
+    assert_eq!(
+        setup.state.ui.ui_components.omnibar_mode,
+        OmnibarMode::TreeFilter,
+        "表示中のツリーなら絞り込みへ入る"
+    );
+}
+
+/// 門番の表（`TREE_VISIBLE_COMMANDS`）が、レジストリで「ツリー表示中だけ有効」なコマンドの
+/// 集合と一致する（#2742）。
+///
+/// 集合はレジストリから導く: 既定の文脈で `tree_visible` だけを立てたときに `enabled` が
+/// 偽→真へ変わるコマンド。
+///
+/// **落ちる条件**: `enabled: is_tree_visible` のツリー系コマンドを足して表へ載せ忘れる
+/// （キー割り当てから隠れたツリーに作用する穴が再び開く）／表に残った id が
+/// レジストリ側で別の条件に変わる。
+#[test]
+fn tree_visible_gate_matches_the_registry() {
+    use crate::presentation::command_registry::{COMMANDS, CommandContext};
+    use std::collections::BTreeSet;
+
+    let hidden = CommandContext::default();
+    let shown = CommandContext {
+        tree_visible: true,
+        ..CommandContext::default()
+    };
+    let from_registry: BTreeSet<usize> = COMMANDS
+        .iter()
+        .filter(|c| !(c.enabled)(&hidden) && (c.enabled)(&shown))
+        .map(|c| c.id)
+        .collect();
+    let gated: BTreeSet<usize> = super::TREE_VISIBLE_COMMANDS.iter().copied().collect();
+    assert_eq!(from_registry, gated);
+}
