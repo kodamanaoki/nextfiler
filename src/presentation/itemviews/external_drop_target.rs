@@ -363,8 +363,13 @@ impl ExternalDropTarget {
         };
         let step = description_step(self.described.borrow().as_ref(), target);
         match step {
+            // **外した後も描き直しを知らせ続ける**（このドラッグで一度でも書いた＝ドラッグ画像の
+            // 窓を引いた後なら）。外した直後に 1 回知らせるだけでは、続く
+            // `IDropTargetHelper::DragOver` がシェルの控えた表示（前の文言）で作り直し、効果が
+            // 可のままだと前の文言が残る（実機で確認：右ドラッグでタグノードから通常のフォルダーへ
+            // 移ると「タグ「仕事」を付ける」が残った。禁止へ変わる外し方は印ごと消えるので出ない）。
             DescriptionStep::Keep => {
-                if self.described.borrow().is_some() {
+                if self.described.borrow().is_some() || self.drag_window.get().is_some() {
                     self.refresh_drag_image(data);
                 }
             }

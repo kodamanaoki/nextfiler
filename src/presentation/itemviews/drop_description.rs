@@ -182,7 +182,8 @@ pub(crate) fn drag_window(data: &IDataObject) -> Option<HWND> {
 ///
 /// **説明を出している間は `DragOver` のたびに送る**（実機で確認）。書き換えた直後に 1 回送る
 /// だけでは、シェルがそのあとの `IDropTargetHelper::DragOver` で表示を作り直して説明を落とし、
-/// 次に書き換えるまで出ないままになる。投函 1 回なので毎回でも軽い（重い `SetData` は説明が
+/// 次に書き換えるまで出ないままになる。外した後も同じで、呼び出し側はそのドラッグで一度でも
+/// 書いたなら送り続ける（#2745）。投函 1 回なので毎回でも軽い（重い `SetData` は説明が
 /// 変わったときだけ）。
 pub(crate) fn post_update(window: HWND) {
     use windows::Win32::Foundation::{LPARAM, WPARAM};
