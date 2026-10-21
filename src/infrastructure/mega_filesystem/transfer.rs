@@ -384,8 +384,9 @@ impl ChunkPipeline {
 enum Mode {
     /// サイズが分かっている: そのまま流す。
     Streaming(ChunkPipeline),
-    /// サイズが分からない: 一時ファイルへ溜め、`flush` で流す。
-    Spooling(tempfile::NamedTempFile),
+    /// サイズが分からない: 一時ファイルへ溜め、`flush` で流す。名前を持たない一時ファイル
+    /// （閉じると OS が消す）なので、異常終了しても `%TEMP%` に残骸を残さない。
+    Spooling(std::fs::File),
     /// 確定または中断済み。
     Done,
 }
@@ -445,7 +446,7 @@ impl MegaWriter {
                 nonce,
                 cancel.clone(),
             )?),
-            None => Mode::Spooling(tempfile::NamedTempFile::new()?),
+            None => Mode::Spooling(tempfile::tempfile()?),
         };
         Ok(Self {
             client,
@@ -478,7 +479,7 @@ impl MegaWriter {
             Mode::Done => return Ok(()),
             Mode::Streaming(pipeline) => pipeline,
             Mode::Spooling(mut file) => {
-                let size = file.as_file().metadata()?.len();
+                let size = file.metadata()?.len();
                 let mut pipeline = ChunkPipeline::start(
                     self.client.clone(),
                     size,
@@ -487,7 +488,7 @@ impl MegaWriter {
                     self.cancel.clone(),
                 )
                 .map_err(|e| io::Error::other(e.to_string()))?;
-                let reader = file.as_file_mut();
+                let reader = &mut file;
                 reader.seek(SeekFrom::Start(0))?;
                 let mut buf = vec![0u8; 1 << 20];
                 loop {

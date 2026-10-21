@@ -76,7 +76,7 @@ async fn reqwest_connect_error_keeps_kind_and_drops_the_url() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     drop(listener);
-    let client = reqwest::Client::new();
+    let client = crate::infrastructure::http_client::new_client();
     let err = client
         .get(format!("http://127.0.0.1:{port}/secret-token"))
         .send()
