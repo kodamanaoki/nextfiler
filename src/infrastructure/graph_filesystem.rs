@@ -1499,26 +1499,39 @@ fn is_name_already_exists_body(body: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// 復元の鍵の区切り。鍵は `{item id}|{削除時に解決した item_path}`（#2713）。
+/// 復元の鍵の区切り。鍵は `{item id}|{元の親の item id}|{削除時に解決した item_path}`（#2713）。
 ///
 /// 元パスが `items/{id}` 形式だと、消えた後は元の親と名前を解決できず、衝突の事前確認も
 /// 親の有無の確認もできない。だから解決できている削除の時点で正規の item_path を鍵へ残す。
-/// `|` は OneDrive / SharePoint の名前に使えない文字なので、区切りとして曖昧にならない。
+/// 元の親の id は、restore の 404 が「親がまだ戻っていない」のか「ごみ箱からも消えた」のかを
+/// 分けるのに使う——親のパスに**同名の別フォルダー**が居ても、元の親が戻ったことにはならない。
+/// `|` は OneDrive / SharePoint の名前にも item id にも現れないので、区切りとして曖昧にならない。
 const TRASH_KEY_SEP: char = '|';
 
-/// 鍵を `(item id, 削除時の item_path)` に分ける。区切りの無い鍵は id だけ。
-fn split_trash_key(key: &Path) -> (String, Option<String>) {
+/// 復元の鍵を分けたもの（[`TRASH_KEY_SEP`]）。区切りの無い鍵は id だけ。
+struct TrashKey {
+    id: String,
+    parent_id: Option<String>,
+    item_path: Option<String>,
+}
+
+fn split_trash_key(key: &Path) -> TrashKey {
     let key = key.to_string_lossy();
-    match key.split_once(TRASH_KEY_SEP) {
-        Some((id, item_path)) => (id.to_string(), Some(item_path.to_string())),
-        None => (key.into_owned(), None),
+    let mut parts = key.splitn(3, TRASH_KEY_SEP);
+    let id = parts.next().unwrap_or_default().to_string();
+    let parent_id = parts.next().filter(|p| !p.is_empty()).map(str::to_string);
+    let item_path = parts.next().map(str::to_string);
+    TrashKey {
+        id,
+        parent_id,
+        item_path,
     }
 }
 
 impl<P: GraphProvider> GraphFileSystem<P> {
-    /// 1 件を `DELETE` する。`keyed`（復元を宣言する provider）なら消す前に `GET ?$select=id` で
-    /// item id を取り、解決済みの item_path と合わせて鍵として返す（[`TRASH_KEY_SEP`]。消す前の
-    /// 失敗なので実害は無い）。
+    /// 1 件を `DELETE` する。`keyed`（復元を宣言する provider）なら消す前に
+    /// `GET ?$select=id,parentReference` で item id と元の親の id を取り、解決済みの item_path と
+    /// 合わせて鍵として返す（[`TRASH_KEY_SEP`]。消す前の失敗なので実害は無い）。
     async fn delete_one_item(
         &self,
         token: &str,
@@ -1532,14 +1545,19 @@ impl<P: GraphProvider> GraphFileSystem<P> {
         let key = if keyed {
             let response = self
                 .client
-                .get(format!("{url}?$select=id"))
+                .get(format!("{url}?$select=id,parentReference"))
                 .bearer_auth(token)
                 .send()
                 .await
                 .map_err(|e| P::make_error(e.to_string()))?;
-            let id = Self::id_from_response(response, path, "Failed to resolve item ID").await?;
+            let json =
+                Self::json_from_response(response, path, "Failed to resolve item ID").await?;
+            let id = json["id"]
+                .as_str()
+                .ok_or_else(|| P::make_error("Item ID not found in response".to_string()))?;
+            let parent_id = json["parentReference"]["id"].as_str().unwrap_or_default();
             Some(PathBuf::from(format!(
-                "{id}{TRASH_KEY_SEP}{}",
+                "{id}{TRASH_KEY_SEP}{parent_id}{TRASH_KEY_SEP}{}",
                 P::item_path(&ctx)
             )))
         } else {
@@ -1567,22 +1585,30 @@ impl<P: GraphProvider> GraphFileSystem<P> {
         Ok(key)
     }
 
+    /// `GET` の応答を JSON で読む。404 は `PathNotFound`。
+    async fn json_from_response(
+        response: reqwest::Response,
+        path: &Path,
+        context: &str,
+    ) -> Result<serde_json::Value, AppError> {
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Err(AppError::PathNotFound(path.to_string_lossy().into_owned()));
+        }
+        let response =
+            graph_api_utils::check_graph_response(response, context, P::make_error).await?;
+        response
+            .json()
+            .await
+            .map_err(|e| P::make_error(e.to_string()))
+    }
+
     /// `GET ...?$select=id` の応答から id を取る。404 は `PathNotFound`。
     async fn id_from_response(
         response: reqwest::Response,
         path: &Path,
         context: &str,
     ) -> Result<String, AppError> {
-        if response.status() == reqwest::StatusCode::NOT_FOUND {
-            return Err(AppError::PathNotFound(path.to_string_lossy().into_owned()));
-        }
-        let response =
-            graph_api_utils::check_graph_response(response, context, P::make_error).await?;
-        let json: serde_json::Value = response
-            .json()
-            .await
-            .map_err(|e| P::make_error(e.to_string()))?;
-        json["id"]
+        Self::json_from_response(response, path, context).await?["id"]
             .as_str()
             .map(str::to_string)
             .ok_or_else(|| P::make_error("Item ID not found in response".to_string()))
@@ -1597,7 +1623,11 @@ impl<P: GraphProvider> GraphFileSystem<P> {
     /// 確認には鍵に残した削除時の item_path を使う（[`TRASH_KEY_SEP`]）。元パスが `items/{id}`
     /// 形式でも元の親と名前が分かり、確認を省かずに済む。
     async fn untrash_item(&self, token: &str, src: &Path, key: &Path) -> Result<(), AppError> {
-        let (id, deleted_item_path) = split_trash_key(key);
+        let TrashKey {
+            id,
+            parent_id,
+            item_path: deleted_item_path,
+        } = split_trash_key(key);
         let name = deleted_item_path
             .as_deref()
             .and_then(|p| p.rsplit('/').next())
@@ -1627,7 +1657,25 @@ impl<P: GraphProvider> GraphFileSystem<P> {
             None => {}
         }
 
-        // 2. 復元。
+        // 2. 元の親（の id）が生きているか。生きていなければ restore を呼ばず、記録に残す。
+        //
+        // 親もごみ箱に居る子の restore は、元の親の**パスに同名の別フォルダーが居ると 200 で
+        // そこへ戻る**（実測 2026-10-21: 元の親 `sub` の復元が別の `sub` との衝突で止まった回、
+        // 子 `a.txt` は別の `sub` の中に戻った）。別フォルダーが居なければ 404 になる。どちらも
+        // 元の親を戻した後の `Z` で正しく戻せるので、呼ばずに待つ。見るのは親の**パス**でなく
+        // **id**——パスに居るのが元の親とは限らない。元の親がごみ箱からも消えていた場合もここで
+        // 止まり、記録は残り続ける（v1.0 では親の側で「ごみ箱に居る」と「消えた」を区別できない）。
+        if let Some(parent_id) = &parent_id
+            && !self
+                .item_is_live(token, &content_root, parent_id, src)
+                .await?
+        {
+            return Err(P::make_error(format!(
+                "Cannot restore {name}: its parent folder is not restored"
+            )));
+        }
+
+        // 3. 復元。
         let response = self
             .client
             .post(format!("{content_root}/items/{id}/restore"))
@@ -1638,23 +1686,9 @@ impl<P: GraphProvider> GraphFileSystem<P> {
             .map_err(|e| P::make_error(e.to_string()))?;
         match response.status() {
             s if s.is_success() => Ok(()),
-            // 404 は「ごみ箱からも消えた」とは限らない。親もごみ箱に居る子も 404 になる（実測）。
-            // 親が戻っていないだけなら、親を戻した後の `Z` で戻せるので記録から捨てない。
+            // 元の親が生きていることは 2 で確かめた。それでも 404 なら、ごみ箱からも消えている。
             reqwest::StatusCode::NOT_FOUND => {
-                let parent = item_path.rsplit_once('/').map(|(p, _)| p);
-                match parent {
-                    Some(parent)
-                        if self
-                            .live_item_id(token, &content_root, parent, src)
-                            .await?
-                            .is_none() =>
-                    {
-                        Err(P::make_error(format!(
-                            "Cannot restore {name}: its parent folder is not restored"
-                        )))
-                    }
-                    _ => Err(AppError::PathNotFound(src.to_string_lossy().into_owned())),
-                }
+                Err(AppError::PathNotFound(src.to_string_lossy().into_owned()))
             }
             reqwest::StatusCode::CONFLICT => Err(AppError::AlreadyExists(name)),
             _ => {
@@ -1662,6 +1696,28 @@ impl<P: GraphProvider> GraphFileSystem<P> {
                     .await
                     .map(|_| ())
             }
+        }
+    }
+
+    /// item id の項目が生きている（ごみ箱の外にある）か。
+    async fn item_is_live(
+        &self,
+        token: &str,
+        content_root: &str,
+        id: &str,
+        src: &Path,
+    ) -> Result<bool, AppError> {
+        let response = self
+            .client
+            .get(format!("{content_root}/items/{id}?$select=id"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|e| P::make_error(e.to_string()))?;
+        match Self::id_from_response(response, src, "Failed to check parent").await {
+            Ok(_) => Ok(true),
+            Err(AppError::PathNotFound(_)) => Ok(false),
+            Err(e) => Err(e),
         }
     }
 
