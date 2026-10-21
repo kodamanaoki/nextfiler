@@ -1333,6 +1333,7 @@ error-google-drive-export-too-large-named = "{$name}" is too large to export. Dr
 error-dropbox = Dropbox error occurred: {$message}
 error-box = Box error occurred: {$message}
 error-pcloud = pCloud error occurred: {$message}
+error-mega = MEGA error occurred: {$message}
 error-unknown = Unknown error: {$message}
 error-internal = Internal error: {$message}
 error-invalid-file-name = Invalid file name: {$name}

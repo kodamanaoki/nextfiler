@@ -13,8 +13,17 @@
 //!   ファイル鍵・属性・MAC・チャンク境界・base64url）。**仕様の一次資料は MEGA SDK の
 //!   C++ ソース**で、期待値は SDK の公式単体テストから取る。
 //! - [`hashcash`] — ログイン時の PoW（`X-Hashcash`）の解決。
+//! - [`client`] — reqwest 上の API クライアント（`cs` の送受信とリトライ・ログイン・セッションの
+//!   保存と再開・ノード操作・転送用の生 HTTP）。
+//! - [`error`] — API の負数コード・HTTP ステータス・reqwest エラーの `AppError` への写像。
+//! - [`tree`] — `f` の応答を復号したノードツリー（HTTP を持たない純粋なデータ構造）。
+//! - [`path`] — 境界パス（`/` と `/<ハンドル>/<ハンドル>/…`）とノードツリーの対応。
 //!
-//! 後続のマイルストーンで、API クライアント・転送・`FileSystem` 実装などのモジュールが増える。
+//! 後続のマイルストーンで、転送・`FileSystem` 実装などのモジュールが増える。
 
+pub mod client;
 pub mod crypto;
+pub mod error;
 pub mod hashcash;
+pub mod path;
+pub mod tree;

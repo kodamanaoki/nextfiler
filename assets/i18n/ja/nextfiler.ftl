@@ -1329,6 +1329,7 @@ error-google-drive-export-too-large-named = 「{$name}」は書き出せる大�
 error-dropbox = Dropboxエラーが発生しました: {$message}
 error-box = Boxエラーが発生しました: {$message}
 error-pcloud = pCloudエラーが発生しました: {$message}
+error-mega = MEGAエラーが発生しました: {$message}
 error-unknown = 不明なエラーが発生しました: {$message}
 error-internal = 内部エラーが発生しました: {$message}
 error-invalid-file-name = 無効なファイル名です: {$name}
