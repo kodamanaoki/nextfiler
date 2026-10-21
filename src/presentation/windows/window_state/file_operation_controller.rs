@@ -195,11 +195,16 @@ impl FileOperationController {
         else {
             return;
         };
-        let Some(actual) = transfer_undo
-            .and_then(|i| i.items.first())
-            .and_then(|(_, new)| new.file_name())
-            .map(|n| n.to_string_lossy().into_owned())
-        else {
+        let Some((old, new)) = transfer_undo.and_then(|i| i.items.first()) else {
+            return;
+        };
+        // 改名しても境界パスが変わらない FS（MEGA のハンドル連鎖・Google Drive の ID, #2536）では、
+        // 着地パスの末尾は名前でなく ID。それを追従先の名前にすると、改名した行ではなく「ID という
+        // 名前の行」を探してカーソルが外れる。名前はパスに現れないので計画の名前のままにする。
+        if old == new {
+            return;
+        }
+        let Some(actual) = new.file_name().map(|n| n.to_string_lossy().into_owned()) else {
             return;
         };
         if actual == *planned {
@@ -7507,6 +7512,65 @@ mod tests {
             Some(&info("C:\\d\\b (2).txt")),
         );
         assert_eq!(after(&state).as_deref(), Some("z.txt"));
+    }
+
+    /// 改名しても境界パスが変わらない FS（MEGA のハンドル連鎖, #2536）では、実績の新パスは旧パスと
+    /// 同じで末尾はハンドル。追従先をハンドルへ差し替えると、改名した行にカーソルが乗らない。
+    #[test]
+    fn rename_cursor_keeps_the_name_when_the_path_is_an_identity() {
+        use crate::application::job_manager::{JobId, TransferUndoInfo};
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state;
+        use crate::presentation::windows::window_state::undo_controller::{
+            JobHistoryContext, OperationRecord,
+        };
+
+        let fs: Arc<dyn crate::domain::FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let handle_path = PathBuf::from("/AbCd1234/EfGh5678");
+        let id = JobId::from_raw(1);
+        let mut state = create_test_state();
+        state.ui.undo.pending.insert(
+            id,
+            JobHistoryContext::Forward(OperationRecord::Rename {
+                fs,
+                old_path: handle_path.clone(),
+                old_name: "a.txt".to_string(),
+                new_path: PathBuf::from("/AbCd1234/b.txt"),
+                new_name: "b.txt".to_string(),
+            }),
+        );
+        let tab = state.ui.pane_manager.panes[0].active_tab_mut();
+        tab.navigator
+            .set_current_path_for_test(VirtualPath::from_string(
+                "mega://alice@example.com/AbCd1234",
+            ));
+        tab.select_after_op = Some("b.txt".to_string());
+        let info = TransferUndoInfo {
+            virtual_trash_fs: None,
+            trash_gone: Vec::new(),
+            virtual_trashed: Vec::new(),
+            links: Default::default(),
+            items: vec![(handle_path.clone(), handle_path)],
+            clean: true,
+            overwrote: false,
+            overwritten: Vec::new(),
+            move_source_retained: false,
+            changed_any: false,
+            deleted_paths: Vec::new(),
+            deleted_src_fs: Vec::new(),
+            acl_snapshots: Vec::new(),
+            descended_placements: std::collections::HashMap::new(),
+            descendant_items: Default::default(),
+            retained_sources: Default::default(),
+            item_src_fs: Vec::new(),
+        };
+        FileOperationController::retarget_rename_cursor(&mut state, id, Some(&info));
+        assert_eq!(
+            state.ui.pane_manager.panes[0]
+                .active_tab()
+                .select_after_op
+                .as_deref(),
+            Some("b.txt")
+        );
     }
 
     /// 永続操作ログ（#1449）の記録点は、対象を宣言したジョブの完了を 1 件だけ記録し、その

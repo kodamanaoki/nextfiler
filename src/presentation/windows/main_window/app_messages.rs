@@ -2379,6 +2379,7 @@ pub(crate) unsafe fn open_modal_dialog(
                 user.as_deref(),
                 secure,
             ),
+            Kind::MegaConnect { user } => NetworkHandler::open_mega_connect(hwnd, user.as_deref()),
             Kind::ConnectionsManage => NetworkHandler::open_connections_manage(hwnd),
             Kind::CloudManage => NetworkHandler::open_cloud_manage(hwnd),
             Kind::SharepointSite => TreeController::open_sharepoint_site(hwnd),
