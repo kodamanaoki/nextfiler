@@ -159,9 +159,10 @@ pub trait GraphProvider: Send + Sync + Sized + 'static {
         false
     }
 
-    /// 復元の鍵（item id）から `items/{id}/restore` の基底を組むための `content_root`。
-    /// 元パスから ctx を作れなかった（`items/{id}` 形式の元パスは消えた後に解決できない）ときに使う。ctx を使わない
-    /// `content_root` の provider だけが `Some` を返す。既定は `None`。
+    /// 復元の鍵（`{item id}|{item_path}`）だけで元の場所と `items/{id}/restore` を組むための
+    /// `content_root`。元パスを解決し直さずに済むので、`items/{id}` 形式の元パス（消えた後は
+    /// 解決できない）でも事前確認ができる。ctx を使わない `content_root` の provider だけが
+    /// `Some` を返す。既定は `None`。
     fn key_content_root(_fs: &GraphFileSystem<Self>) -> Option<String> {
         None
     }
@@ -1498,9 +1499,26 @@ fn is_name_already_exists_body(body: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// 復元の鍵の区切り。鍵は `{item id}|{削除時に解決した item_path}`（#2713）。
+///
+/// 元パスが `items/{id}` 形式だと、消えた後は元の親と名前を解決できず、衝突の事前確認も
+/// 親の有無の確認もできない。だから解決できている削除の時点で正規の item_path を鍵へ残す。
+/// `|` は OneDrive / SharePoint の名前に使えない文字なので、区切りとして曖昧にならない。
+const TRASH_KEY_SEP: char = '|';
+
+/// 鍵を `(item id, 削除時の item_path)` に分ける。区切りの無い鍵は id だけ。
+fn split_trash_key(key: &Path) -> (String, Option<String>) {
+    let key = key.to_string_lossy();
+    match key.split_once(TRASH_KEY_SEP) {
+        Some((id, item_path)) => (id.to_string(), Some(item_path.to_string())),
+        None => (key.into_owned(), None),
+    }
+}
+
 impl<P: GraphProvider> GraphFileSystem<P> {
     /// 1 件を `DELETE` する。`keyed`（復元を宣言する provider）なら消す前に `GET ?$select=id` で
-    /// item id を取り、それを鍵として返す（消す前の失敗なので実害は無い）。
+    /// item id を取り、解決済みの item_path と合わせて鍵として返す（[`TRASH_KEY_SEP`]。消す前の
+    /// 失敗なので実害は無い）。
     async fn delete_one_item(
         &self,
         token: &str,
@@ -1519,9 +1537,11 @@ impl<P: GraphProvider> GraphFileSystem<P> {
                 .send()
                 .await
                 .map_err(|e| P::make_error(e.to_string()))?;
-            Some(PathBuf::from(
-                Self::id_from_response(response, path, "Failed to resolve item ID").await?,
-            ))
+            let id = Self::id_from_response(response, path, "Failed to resolve item ID").await?;
+            Some(PathBuf::from(format!(
+                "{id}{TRASH_KEY_SEP}{}",
+                P::item_path(&ctx)
+            )))
         } else {
             None
         };
@@ -1573,42 +1593,39 @@ impl<P: GraphProvider> GraphFileSystem<P> {
     /// 個人用 OneDrive は、元の場所に同名の項目があっても restore が 200 で通り、**既存の方を
     /// `a(1).txt` に改名する**（実測 2026-10-21）。だから先に元のパスを確かめ、別の項目がいれば
     /// restore を呼ばない。確認から restore までの間に作られる競争は残る。
+    ///
+    /// 確認には鍵に残した削除時の item_path を使う（[`TRASH_KEY_SEP`]）。元パスが `items/{id}`
+    /// 形式でも元の親と名前が分かり、確認を省かずに済む。
     async fn untrash_item(&self, token: &str, src: &Path, key: &Path) -> Result<(), AppError> {
-        let id = key.to_string_lossy().into_owned();
-        let name = src
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
+        let (id, deleted_item_path) = split_trash_key(key);
+        let name = deleted_item_path
+            .as_deref()
+            .and_then(|p| p.rsplit('/').next())
+            .filter(|n| !n.is_empty())
+            .map(str::to_string)
+            .or_else(|| src.file_name().map(|n| n.to_string_lossy().into_owned()))
             .unwrap_or_else(|| src.to_string_lossy().into_owned());
 
-        // 1. 元の場所に生きている項目があるか。ctx が作れなければ確認を飛ばす（下の `Err` の腕）。
-        let content_root = match self.provider.resolve_context(self, src).await {
-            Ok(ctx) => {
-                let content_root = P::content_root(self, &ctx);
-                let url = item_url(&content_root, P::item_path(&ctx));
-                let response = self
-                    .client
-                    .get(format!("{url}?$select=id"))
-                    .bearer_auth(token)
-                    .send()
-                    .await
-                    .map_err(|e| P::make_error(e.to_string()))?;
-                match Self::id_from_response(response, src, "Failed to check origin").await {
-                    Ok(live) if live == id => return Ok(()), // 既に戻っている
-                    Ok(_) => return Err(AppError::AlreadyExists(name)),
-                    Err(AppError::PathNotFound(_)) => {}
-                    Err(e) => return Err(e),
-                }
-                content_root
+        // 元の場所を指す (content_root, item_path)。鍵に item_path があればそれを、無ければ
+        // 元パスを解決して使う。どちらも作れなければ確認できないので、復元へ進まず止める
+        // （確認を省くと既存の同名を改名させうる）。
+        let (content_root, item_path) = match (P::key_content_root(self), deleted_item_path) {
+            (Some(root), Some(item_path)) => (root, item_path),
+            _ => {
+                let ctx = self.provider.resolve_context(self, src).await?;
+                (P::content_root(self, &ctx), P::item_path(&ctx).to_string())
             }
-            // 種別は問わない。`items/{id}` 形式の元パスは鍵と同じ項目を指すので、消えた後は
-            // 解決が必ず失敗し、しかも 404 が `PathNotFound` でなく provider のエラーで返る。
-            // ここで止めると記録が Undo の先頭に居座り、`Z` が毎回同じエラーになる。
-            // この形の元パスでは元の親と名前が分からないので、事前確認はできない。
-            Err(e) => match P::key_content_root(self) {
-                Some(root) => root,
-                None => return Err(e),
-            },
         };
+
+        // 1. 元の場所に生きている項目があるか。
+        match self
+            .live_item_id(token, &content_root, &item_path, src)
+            .await?
+        {
+            Some(live) if live == id => return Ok(()), // 既に戻っている
+            Some(_) => return Err(AppError::AlreadyExists(name)),
+            None => {}
+        }
 
         // 2. 復元。
         let response = self
@@ -1621,8 +1638,23 @@ impl<P: GraphProvider> GraphFileSystem<P> {
             .map_err(|e| P::make_error(e.to_string()))?;
         match response.status() {
             s if s.is_success() => Ok(()),
+            // 404 は「ごみ箱からも消えた」とは限らない。親もごみ箱に居る子も 404 になる（実測）。
+            // 親が戻っていないだけなら、親を戻した後の `Z` で戻せるので記録から捨てない。
             reqwest::StatusCode::NOT_FOUND => {
-                Err(AppError::PathNotFound(src.to_string_lossy().into_owned()))
+                let parent = item_path.rsplit_once('/').map(|(p, _)| p);
+                match parent {
+                    Some(parent)
+                        if self
+                            .live_item_id(token, &content_root, parent, src)
+                            .await?
+                            .is_none() =>
+                    {
+                        Err(P::make_error(format!(
+                            "Cannot restore {name}: its parent folder is not restored"
+                        )))
+                    }
+                    _ => Err(AppError::PathNotFound(src.to_string_lossy().into_owned())),
+                }
             }
             reqwest::StatusCode::CONFLICT => Err(AppError::AlreadyExists(name)),
             _ => {
@@ -1630,6 +1662,29 @@ impl<P: GraphProvider> GraphFileSystem<P> {
                     .await
                     .map(|_| ())
             }
+        }
+    }
+
+    /// `item_path` に生きている項目の id（無ければ `None`）。
+    async fn live_item_id(
+        &self,
+        token: &str,
+        content_root: &str,
+        item_path: &str,
+        src: &Path,
+    ) -> Result<Option<String>, AppError> {
+        let url = item_url(content_root, item_path);
+        let response = self
+            .client
+            .get(format!("{url}?$select=id"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|e| P::make_error(e.to_string()))?;
+        match Self::id_from_response(response, src, "Failed to check origin").await {
+            Ok(id) => Ok(Some(id)),
+            Err(AppError::PathNotFound(_)) => Ok(None),
+            Err(e) => Err(e),
         }
     }
 }
