@@ -2307,6 +2307,7 @@ tree-section-drives = Drives
 tree-section-cloud = Cloud Drives
 tree-section-synced = Synced folders
 tree-section-wsl = WSL
+tree-section-devices = Devices
 tree-sharepoint = SharePoint
 tree-onedrive = OneDrive
 tree-google-drive = Google Drive

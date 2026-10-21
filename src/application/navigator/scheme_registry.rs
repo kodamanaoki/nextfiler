@@ -23,6 +23,7 @@ use crate::domain::config::{AppConfig, ConfigStore};
 use crate::domain::file_system::{FileItem, FileType};
 use crate::domain::virtual_path::VirtualPath;
 use crate::infrastructure::cloud_root_filesystem::CLOUD_ROOT_PATH;
+use crate::infrastructure::devices_root_filesystem::{DEVICES_ROOT_PATH, build_devices_children};
 use crate::infrastructure::drives_root_filesystem::{DRIVES_ROOT_PATH, build_drives_children};
 use crate::infrastructure::home_root_filesystem::{HOME_ROOT_PATH, build_home_children};
 use crate::infrastructure::pinned_root_filesystem::{PINNED_ROOT_PATH, build_pinned_children};
@@ -82,7 +83,7 @@ pub struct SchemeDescriptor {
     pub requires_login: bool,
 }
 
-/// セクション見出し（表示順: ピン留め→タグ→ドライブ→クラウドドライブ→WSL）＋クラウドサービス
+/// セクション見出し（表示順: ピン留め→タグ→ドライブ→クラウドドライブ→WSL→デバイス）＋クラウドサービス
 /// （SharePoint→OneDrive→Google Drive→Dropbox→Box）の統合定義列。**唯一の記述子ソース**。
 ///
 /// スキーム／サービスの追加・変更はここ 1 箇所で完結する（ルート解決・ツリー展開・見出し名・
@@ -240,6 +241,29 @@ pub fn scheme_descriptors() -> Vec<SchemeDescriptor> {
                     WSL_ROOT_PATH,
                     || crate::fl!("tree-section-wsl"),
                     Box::new(build_wsl_children),
+                ))
+            }),
+            is_cloud: false,
+            is_section: true,
+            id_based: false,
+            requires_login: false,
+        },
+        // デバイス（#1401）。つながっている WPD（MTP/PTP）デバイスの一覧で、行き先は
+        // `wpd://<名前>/`。WSL と違い 0 台でも見出しは出す（デバイスは起動後に抜き差しされ、
+        // 見出しが入口になる）。子の列挙は OS の PnP 一覧を読むだけでデバイスとは通信しない。
+        SchemeDescriptor {
+            root_path: DEVICES_ROOT_PATH,
+            display_name: || crate::fl!("tree-section-devices"),
+            kind: SchemeKind::Section,
+            service_type: None,
+            svg_res_id: None,
+            root_vpath: None,
+            enabled: None,
+            make_fs: Some(|_local_fs, _cloud_fs| {
+                Arc::new(SectionRootFileSystem::new(
+                    DEVICES_ROOT_PATH,
+                    || crate::fl!("tree-section-devices"),
+                    Box::new(build_devices_children),
                 ))
             }),
             is_cloud: false,
@@ -690,6 +714,7 @@ mod tests {
         assert!(is_section_root("drives://"));
         assert!(is_section_root("cloud://"));
         assert!(is_section_root("wsl://"));
+        assert!(is_section_root("devices://"));
         assert!(is_section_root("sync://"));
         assert!(!is_section_root("C:\\"));
         assert!(!is_section_root("gdrive://root"));
@@ -705,7 +730,7 @@ mod tests {
         assert!(section_spec_for("C:\\").is_none());
     }
 
-    /// セクション見出しは表示順（ピン留め→タグ→ドライブ→クラウドドライブ→同期フォルダー→WSL）で射影される。
+    /// セクション見出しは表示順（ピン留め→タグ→ドライブ→クラウドドライブ→同期フォルダー→WSL→デバイス）で射影される。
     /// 件数だけを見ていると、追加したセクションが末尾以外へ紛れ込んでも気づけない。
     #[test]
     fn test_section_specs_are_in_display_order() {
@@ -719,7 +744,8 @@ mod tests {
                 "drives://",
                 "cloud://",
                 "sync://",
-                "wsl://"
+                "wsl://",
+                "devices://"
             ]
         );
     }
@@ -1094,7 +1120,7 @@ mod tests {
             .into_iter()
             .filter(|d| d.kind == SchemeKind::Section)
             .collect();
-        assert_eq!(sections.len(), 7, "セクションの増減時はガード対象も見直す");
+        assert_eq!(sections.len(), 8, "セクションの増減時はガード対象も見直す");
 
         for d in &sections {
             let make_fs = d.make_fs.expect("セクションは make_fs を持つ");
@@ -1115,6 +1141,8 @@ mod tests {
                 "C:\\".to_string(),
                 r"\\wsl.localhost\Ubuntu".to_string(),
                 "gdrive://root".to_string(),
+                // 「デバイス」見出しの配下は `wpd://` という別の接続型 FS（#1401）。
+                "wpd://dev/".to_string(),
                 format!("{root}sub"),
             ];
             // 「タグ」見出しの配下は `tag://{id}` という**別の合成ビュー**（#1318）。見出しの

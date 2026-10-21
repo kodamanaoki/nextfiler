@@ -59,7 +59,7 @@ const USER_DOC_ANCHORS: [(&str, bool); 2] = [
 /// 1 つの型が複数の名前で呼ばれる（`FTP` / `FTPS`、開発者向けの `Google Drive` と
 /// 利用者向けの `Google ドライブ`、`S3` と `Amazon S3`）。OneDrive と SharePoint は
 /// どちらも `GraphFileSystem` の宣言で決まる——Graph 双子は provider 側にフックを持たない。
-const NAMES: [(&str, &str); 17] = [
+const NAMES: [(&str, &str); 18] = [
     ("ローカル", "LocalFileSystem"),
     ("パソコンの中", "LocalFileSystem"),
     ("Google Drive", "GoogleDriveProvider"),
@@ -76,6 +76,7 @@ const NAMES: [(&str, &str); 17] = [
     ("S3", "S3FileSystem"),
     ("Amazon S3", "S3FileSystem"),
     ("Seafile", "SeafileFileSystem"),
+    ("WPD", "WpdProvider"),
     ("ZIP 書庫の中", "ArchiveFileSystem"),
 ];
 

@@ -11,6 +11,7 @@ use crate::infrastructure::s3_filesystem::S3Connections;
 use crate::infrastructure::seafile_filesystem::SeafileConnections;
 use crate::infrastructure::sftp_filesystem::SftpConnections;
 use crate::infrastructure::webdav_filesystem::WebDavConnections;
+use crate::infrastructure::wpd_filesystem::WpdDevices;
 use std::sync::Arc;
 
 /// パスの種別に応じて適切な `FileSystem` 実装を選択する。
@@ -39,6 +40,7 @@ impl FileSystemRouter {
         webdav_connections: Arc<WebDavConnections>,
         s3_connections: Arc<S3Connections>,
         seafile_connections: Arc<SeafileConnections>,
+        wpd_devices: Arc<WpdDevices>,
         archive_fs_factory: Box<dyn ArchiveFileSystemFactory>,
         providers: Vec<Arc<dyn ArchiveProvider>>,
     ) -> Self {
@@ -54,6 +56,7 @@ impl FileSystemRouter {
             webdav_connections,
             s3_connections,
             seafile_connections,
+            wpd_devices,
             archive_fs_factory,
             providers,
         );
@@ -311,6 +314,7 @@ mod tests {
             WebDavConnections::for_test(),
             S3Connections::for_test(),
             crate::infrastructure::seafile_filesystem::SeafileConnections::for_test(),
+            crate::infrastructure::wpd_filesystem::WpdDevices::for_test(),
             Box::new(MockFactory),
             vec![Arc::new(MockArchiveProvider)],
         )
@@ -558,6 +562,7 @@ mod tests {
             WebDavConnections::for_test(),
             S3Connections::for_test(),
             crate::infrastructure::seafile_filesystem::SeafileConnections::for_test(),
+            crate::infrastructure::wpd_filesystem::WpdDevices::for_test(),
             Box::new(MockFactory),
             vec![Arc::new(MockArchiveProvider)],
         );
@@ -597,6 +602,7 @@ mod tests {
             WebDavConnections::for_test(),
             S3Connections::for_test(),
             crate::infrastructure::seafile_filesystem::SeafileConnections::for_test(),
+            crate::infrastructure::wpd_filesystem::WpdDevices::for_test(),
             Box::new(TrackingFactory {
                 create_count: create_count.clone(),
             }),
@@ -661,6 +667,7 @@ mod tests {
             WebDavConnections::for_test(),
             S3Connections::for_test(),
             crate::infrastructure::seafile_filesystem::SeafileConnections::for_test(),
+            crate::infrastructure::wpd_filesystem::WpdDevices::for_test(),
             Box::new(TrackingFactory {
                 create_count: create_count.clone(),
             }),
@@ -714,6 +721,7 @@ mod tests {
             WebDavConnections::for_test(),
             S3Connections::for_test(),
             crate::infrastructure::seafile_filesystem::SeafileConnections::for_test(),
+            crate::infrastructure::wpd_filesystem::WpdDevices::for_test(),
             Box::new(TrackingFactory {
                 create_count: create_count.clone(),
             }),
@@ -756,6 +764,7 @@ mod tests {
             WebDavConnections::for_test(),
             S3Connections::for_test(),
             crate::infrastructure::seafile_filesystem::SeafileConnections::for_test(),
+            crate::infrastructure::wpd_filesystem::WpdDevices::for_test(),
             Box::new(FixedFsFactory(inner_fs)),
             vec![Arc::new(MockArchiveProvider)],
         );
@@ -797,6 +806,7 @@ mod tests {
             WebDavConnections::for_test(),
             S3Connections::for_test(),
             crate::infrastructure::seafile_filesystem::SeafileConnections::for_test(),
+            crate::infrastructure::wpd_filesystem::WpdDevices::for_test(),
             Box::new(MockFactory),
             vec![Arc::new(MockArchiveProvider)],
         );
@@ -870,6 +880,7 @@ mod tests {
             WebDavConnections::for_test(),
             S3Connections::for_test(),
             crate::infrastructure::seafile_filesystem::SeafileConnections::for_test(),
+            crate::infrastructure::wpd_filesystem::WpdDevices::for_test(),
             Box::new(MockFactory),
             vec![],
         );
@@ -991,6 +1002,7 @@ mod tests {
                 WebDavConnections::for_test(),
                 S3Connections::for_test(),
                 crate::infrastructure::seafile_filesystem::SeafileConnections::for_test(),
+                crate::infrastructure::wpd_filesystem::WpdDevices::for_test(),
                 Box::new(MockFactory),
                 vec![Arc::new(MockArchiveProvider)],
             )
@@ -1269,6 +1281,48 @@ mod tests {
         assert!(
             result.is_err(),
             "Seafile パスが LocalSchemeProvider に取られている"
+        );
+    }
+
+    // ─── WPD（#1401）────────────────────────────────────────────────────
+
+    /// `wpd://` が WPD プロバイダーへ振り分けられ、つながっていないデバイスは
+    /// [`AppError::DeviceNotConnected`] になること。`UnsupportedScheme`（どこにも一致しない）や
+    /// `ConnectionNotRegistered`（接続ダイアログへ誘導される）ではない。名前は実在しない
+    /// `.invalid`。デバイス名の大文字小文字は区別されないので、綴りを変えても同じ。
+    #[test]
+    fn wpd_dispatches_to_wpd_provider() {
+        let router = make_router(None);
+        let local = router.local_fs();
+        for device in ["wpd-router-test.invalid", "WPD-Router-Test.INVALID"] {
+            let path = VirtualPath::Wpd {
+                device: device.to_string(),
+                path: "/内部共有ストレージ/DCIM".to_string(),
+            };
+            let err = router
+                .resolve(&path, &local, &dummy_physical())
+                .err()
+                .expect("つながっていないデバイスは解決できない");
+            assert!(
+                matches!(&err, AppError::DeviceNotConnected(name) if name == device),
+                "WPD プロバイダーへ到達しているべき（{device}）。got {err:?}"
+            );
+        }
+    }
+
+    /// 「デバイス」見出し（`devices://`）はセクションとして解決され、WPD プロバイダーにも
+    /// ローカルにも取られないこと。
+    #[test]
+    fn devices_section_resolves_as_a_section_not_a_device() {
+        let router = make_router(None);
+        let local = router.local_fs();
+        let path = VirtualPath::Physical(std::path::PathBuf::from("devices://"));
+        let fs = router
+            .resolve(&path, &local, &dummy_physical())
+            .expect("セクション見出しは解決できる");
+        assert!(
+            !Arc::ptr_eq(&fs, &local),
+            "devices:// が LocalSchemeProvider に取られている"
         );
     }
 

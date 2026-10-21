@@ -303,7 +303,7 @@ reparse point（ジャンクション / シンボリックリンク）に対し�
 | SFTP | `ModifiedOnly`（更新日時のみ） | `SSH_FXP_SETSTAT`（#1828） |
 | FTP / FTPS | `ModifiedOnly`（更新日時のみ） | `MFMT`（#1828。**任意拡張**なので後述） |
 | ZIP 書庫の中 | `ModifiedOnly`（更新日時のみ） | 書庫のエントリの更新日時（DOS 日時 / 拡張フィールド）を書き換える（`archive_filesystem/writable.rs`、#1477。書き込み可なのは物理書庫の ZIP だけ） |
-| OneDrive / SharePoint / Dropbox / WebDAV / S3 / Seafile | `None`（非対応） | ダイアログの日時フィールドを全無効化 |
+| OneDrive / SharePoint / Dropbox / WebDAV / S3 / Seafile / WPD | `None`（非対応） | ダイアログの日時フィールドを全無効化 |
 
 **FS 名と宣言の対応を並べた一覧は、文書側ではこの表だけにする**（#1862）。ほかの節・ほかの
 文書は名前を並べ直さずここへリンクする。#1828（SFTP / FTP）と #1847（Box）で 2 回続けて、

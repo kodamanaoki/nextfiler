@@ -183,10 +183,34 @@ mod tests {
         assert_no_duplicates(&path);
     }
 
+    /// WPD デバイス内のパスは `parent()` を辿るだけで「デバイス」セクション `devices://` まで
+    /// 繋がる（実体が `Physical` の WSL と違い専用の補完は要らない）。#1401。
+    #[test]
+    fn wpd_path_chains_up_to_devices_section() {
+        let path = VirtualPath::from_string("wpd://dev/a");
+        assert_eq!(
+            urls(&path),
+            vec![
+                "devices://".to_string(),
+                "wpd://dev/".to_string(),
+                "wpd://dev/a".to_string(),
+            ]
+        );
+        assert_eq!(ancestor_chain(&path).last(), Some(&path));
+        assert_no_duplicates(&path);
+    }
+
     #[test]
     fn section_root_is_its_own_chain() {
         // セクション見出し自身は親を持たない（ops.rs で None）
-        for root in ["drives://", "cloud://", "pinned://", "sync://", "wsl://"] {
+        for root in [
+            "drives://",
+            "cloud://",
+            "pinned://",
+            "sync://",
+            "wsl://",
+            "devices://",
+        ] {
             let path = VirtualPath::from_string(root);
             assert_eq!(urls(&path), vec![root.to_string()], "root={root}");
         }

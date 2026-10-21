@@ -107,6 +107,12 @@ impl WpdDevices {
         }
     }
 
+    /// テスト用の空のホルダー（共有ホルダーを配る引数リレーのテストが使う）。
+    #[cfg(test)]
+    pub fn for_test() -> Arc<Self> {
+        Arc::new(Self::new())
+    }
+
     /// `wpd://<name>/` の [`FileSystem`] を返す。つながっていなければ
     /// [`AppError::DeviceNotConnected`]。
     ///

@@ -20,6 +20,7 @@ pub mod config_repository;
 pub mod connection_filesystem;
 pub mod credential;
 pub mod device_eject;
+pub mod devices_root_filesystem;
 pub mod diff_temp;
 pub mod diff_tool;
 pub mod directory_watcher;

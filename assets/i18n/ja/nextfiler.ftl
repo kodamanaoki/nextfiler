@@ -2295,6 +2295,7 @@ tree-section-drives = ドライブ
 tree-section-cloud = クラウドドライブ
 tree-section-synced = 同期フォルダー
 tree-section-wsl = WSL
+tree-section-devices = デバイス
 tree-sharepoint = SharePoint
 tree-onedrive = OneDrive
 tree-google-drive = Google Drive
