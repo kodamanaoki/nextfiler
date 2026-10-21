@@ -160,7 +160,7 @@ pub trait GraphProvider: Send + Sync + Sized + 'static {
     }
 
     /// 復元の鍵（item id）から `items/{id}/restore` の基底を組むための `content_root`。
-    /// 元パスから ctx を作れなかった（元の場所が無い）ときに使う。ctx を使わない
+    /// 元パスから ctx を作れなかった（`items/{id}` 形式の元パスは消えた後に解決できない）ときに使う。ctx を使わない
     /// `content_root` の provider だけが `Some` を返す。既定は `None`。
     fn key_content_root(_fs: &GraphFileSystem<Self>) -> Option<String> {
         None
@@ -1580,7 +1580,7 @@ impl<P: GraphProvider> GraphFileSystem<P> {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| src.to_string_lossy().into_owned());
 
-        // 1. 元の場所に生きている項目があるか。ctx が作れなければ（元の場所が無い）確認を飛ばす。
+        // 1. 元の場所に生きている項目があるか。ctx が作れなければ確認を飛ばす（下の `Err` の腕）。
         let content_root = match self.provider.resolve_context(self, src).await {
             Ok(ctx) => {
                 let content_root = P::content_root(self, &ctx);
@@ -1600,9 +1600,14 @@ impl<P: GraphProvider> GraphFileSystem<P> {
                 }
                 content_root
             }
-            Err(AppError::PathNotFound(_)) => P::key_content_root(self)
-                .ok_or_else(|| AppError::PathNotFound(src.to_string_lossy().into_owned()))?,
-            Err(e) => return Err(e),
+            // 種別は問わない。`items/{id}` 形式の元パスは鍵と同じ項目を指すので、消えた後は
+            // 解決が必ず失敗し、しかも 404 が `PathNotFound` でなく provider のエラーで返る。
+            // ここで止めると記録が Undo の先頭に居座り、`Z` が毎回同じエラーになる。
+            // この形の元パスでは元の親と名前が分からないので、事前確認はできない。
+            Err(e) => match P::key_content_root(self) {
+                Some(root) => root,
+                None => return Err(e),
+            },
         };
 
         // 2. 復元。
@@ -1794,13 +1799,14 @@ impl<P: GraphProvider> WritableFileSystem for GraphFileSystem<P> {
     fn delete_items_partial(
         &self,
         paths: &[PathBuf],
-        // paths から file_name() で実名を導けるため names は使わない（#467）
-        _names: Option<&[String]>,
+        // 進捗の表示名。`items/{id}` 形式のパスは file_name() が id になるので、渡されていれば優先する。
+        names: Option<&[String]>,
         _owner: Option<isize>,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&AtomicBool>,
     ) -> (DeleteOutcome, Result<(), AppError>) {
         let keyed = self.provider.trashes_restorably();
+        let names = names.filter(|n| n.len() == paths.len());
         let run = async {
             let mut deleted: Vec<PathBuf> = Vec::new();
             let mut keys: Vec<Option<PathBuf>> = Vec::new();
@@ -1820,9 +1826,11 @@ impl<P: GraphProvider> WritableFileSystem for GraphFileSystem<P> {
                         i + 1,
                         0,
                         0,
-                        path.file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_default(),
+                        names.map(|n| n[i].clone()).unwrap_or_else(|| {
+                            path.file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_default()
+                        }),
                         ByteProgressScope::Ratio,
                     );
                 }

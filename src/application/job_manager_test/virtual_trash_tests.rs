@@ -922,10 +922,13 @@ fn restore_items_job_uses_trash_restore_without_shell() {
         hwnd: None,
     });
     res.expect("trash restore should succeed");
+    // 削除の逆順に渡す（#2713）。表示名も同じ順に並べ替わっていること。
+    let rev_paths: Vec<PathBuf> = paths.iter().rev().cloned().collect();
+    let rev_names: Vec<String> = names.iter().rev().cloned().collect();
     let info = info.expect("実績を載せる");
     assert_eq!(
         info.items,
-        paths
+        rev_paths
             .iter()
             .map(|p| (p.clone(), p.clone()))
             .collect::<Vec<_>>()
@@ -940,7 +943,7 @@ fn restore_items_job_uses_trash_restore_without_shell() {
     assert_eq!(calls.len(), 1, "restore_trashed は 1 回");
     assert!(matches!(
         &calls[0],
-        CallLog::RestoreTrashed(p, n) if p == &paths && n.as_ref() == Some(&names)
+        CallLog::RestoreTrashed(p, n) if p == &rev_paths && n.as_ref() == Some(&rev_names)
     ));
 }
 
@@ -1003,16 +1006,18 @@ fn restore_job_passes_origins_to_restore_trashed() {
     });
     res.expect("trash restore should succeed");
     let batches = mock.restored_items.lock().unwrap().clone();
+    // 削除の逆順に渡す（#2713。親子を同じ削除に入れたとき、親を先に戻さないと子が 404 で
+    // 「もう戻せない」に落ちる）。落ちる条件: 記録の順のまま渡す実装。
     assert_eq!(
         batches,
         vec![vec![
             TrashedItem {
-                src: PathBuf::from("/orig/a.txt"),
-                trash: PathBuf::from("key://1"),
-            },
-            TrashedItem {
                 src: PathBuf::from("/orig/b.txt"),
                 trash: PathBuf::from("key://2"),
+            },
+            TrashedItem {
+                src: PathBuf::from("/orig/a.txt"),
+                trash: PathBuf::from("key://1"),
             },
         ]]
     );
@@ -1021,8 +1026,8 @@ fn restore_job_passes_origins_to_restore_trashed() {
     assert_eq!(
         info.items,
         vec![
-            (PathBuf::from("key://1"), PathBuf::from("key://1")),
             (PathBuf::from("key://2"), PathBuf::from("key://2")),
+            (PathBuf::from("key://1"), PathBuf::from("key://1")),
         ]
     );
 

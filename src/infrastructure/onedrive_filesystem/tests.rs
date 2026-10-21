@@ -1296,6 +1296,38 @@ fn restore_404_is_gone() {
     assert_eq!(outcome.gone, vec![PathBuf::from("ID1")]);
 }
 
+/// `items/{id}` 形式の元パス（viewid 経由で開いた項目）は、消えた後は解決が 404 で失敗する。
+/// それでも restore まで届くこと。落ちる条件: 解決の失敗で止める実装（`OneDriveError` は gone に
+/// ならないので記録が Undo の先頭に居座り、`Z` が毎回同じエラーになる）。
+#[test]
+fn restore_with_item_id_origin_reaches_restore() {
+    let mut server = Server::new();
+    let _resolve = server
+        .mock("GET", "/me/drive/items/ID1")
+        .with_status(404)
+        .with_body(r#"{"error":{"code":"itemNotFound"}}"#)
+        .create();
+    let r = server
+        .mock("POST", "/me/drive/items/ID1/restore")
+        .with_status(200)
+        .with_body(r#"{"id":"ID1"}"#)
+        .expect(1)
+        .create();
+    let fs = create_test_fs(&server.url(), OneDriveType::Personal);
+    let (outcome, result) = fs.restore_trashed(
+        &[crate::domain::file_system::TrashedItem {
+            src: PathBuf::from("https://onedrive.live.com/items/ID1"),
+            trash: PathBuf::from("ID1"),
+        }],
+        None,
+        None,
+        None,
+    );
+    result.expect("restore");
+    r.assert();
+    assert_eq!(outcome.restored, vec![PathBuf::from("ID1")]);
+}
+
 #[test]
 fn supports_trash_restore_only_for_personal() {
     let url = "http://localhost";

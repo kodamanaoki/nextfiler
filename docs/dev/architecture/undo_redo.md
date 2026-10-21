@@ -460,7 +460,8 @@ Redo（再削除）も**単一 FS へ投げる**形なので、代表 1 つを�
 1 件でも `None` があれば、その削除全体が取り消せない記録になる。`restore_trashed(items: &[TrashedItem], ..)`
 の実績（`TrashRestoreOutcome`）は**鍵で**返す。
 
-Undo は `RestoreItemsJob` が `restore_trashed` で戻し、Redo は再びごみ箱へ送る。完全削除（`Shift+Delete`）は `DELETE` のままで
+Undo は `RestoreItemsJob` が `restore_trashed` で**削除の逆順に**戻し（親と子を同じ削除に入れると、同じ順では
+親がまだごみ箱に居て子の復元が 404 になり「もう戻せない」へ落ちる。#2713）、Redo は再びごみ箱へ送る。完全削除（`Shift+Delete`）は `DELETE` のままで
 従来どおり `Opaque`。取り消しの前にサービスのごみ箱から消された項目は戻せずエラーになるが、
 **履歴は塞がない**——`restore_trashed` は項目別の実績（`TrashRestoreOutcome`）を返し、戻せた分は
 Redo へ移し、確かに無い分（untrash の 404 等＝`PathNotFound`）は記録から外す（`split_trash_restore_undo`、

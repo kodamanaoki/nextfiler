@@ -2851,10 +2851,18 @@ impl FileJob for RestoreItemsJob {
         }
         match self.fs.as_writable() {
             Some(w) if w.supports_trash_restore() => {
+                // **削除の逆順に戻す**（#2713）。親と子を同じ削除に入れると子が先に消えるので、
+                // 同じ順で戻すと親がまだごみ箱に居て子の復元が 404 になり（OneDrive 個人用）、
+                // 「もう戻せない」として記録から落ちる。実績は鍵で照合するので順は結果に影響しない。
+                //
+                // `origins` の長さが合わないとき（`subset` が揃えるので通常は来ない）は `src` に鍵を
+                // 入れる。これで戻せるのは鍵が元パスそのものの FS（Google Drive / Box）だけで、
+                // 他は事前確認か復元で失敗して記録に残る。
                 let items: Vec<TrashedItem> = self
                     .paths
                     .iter()
                     .enumerate()
+                    .rev()
                     .map(|(i, trash)| TrashedItem {
                         src: if self.origins.len() == self.paths.len() {
                             self.origins[i].clone()
@@ -2864,9 +2872,13 @@ impl FileJob for RestoreItemsJob {
                         trash: trash.clone(),
                     })
                     .collect();
+                let names: Option<Vec<String>> = self
+                    .names
+                    .as_ref()
+                    .map(|n| n.iter().rev().cloned().collect());
                 let (outcome, result) = w.restore_trashed(
                     &items,
-                    self.names.as_deref(),
+                    names.as_deref(),
                     Some(ctx.progress),
                     Some(ctx.cancellation_token),
                 );
