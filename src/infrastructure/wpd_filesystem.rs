@@ -24,5 +24,5 @@ mod object_tree;
 mod provider;
 mod transfer;
 
-pub use devices::{WpdDeviceEntry, WpdDevices};
+pub use devices::{WpdDeviceEntry, WpdDevices, connected_devices};
 pub use provider::WPD_SCHEME;

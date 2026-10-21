@@ -70,6 +70,24 @@ pub(crate) fn assign_names(mut devices: Vec<DeviceInfo>) -> Vec<(DeviceInfo, Str
     out
 }
 
+/// 接続中のデバイスを名前付きで返す（`devices://` の子）。デバイスとは通信しない。
+///
+/// ホルダーの状態を使わないので自由関数にしてある（セクションの記述子は関数ポインターで
+/// 子を作り、ホルダーを捕まえられない。`wsl_distributions` と同じ形）。列挙に失敗したら
+/// ログに残して空を返す——セクションを開けなくするほどの失敗ではない。
+pub fn connected_devices() -> Vec<WpdDeviceEntry> {
+    match enumerate_devices() {
+        Ok(devices) => assign_names(devices)
+            .into_iter()
+            .map(|(_, name)| WpdDeviceEntry { name })
+            .collect(),
+        Err(e) => {
+            log::warn!("WPD: cannot enumerate devices: {e}");
+            Vec::new()
+        }
+    }
+}
+
 /// 接続中の WPD デバイスの共有ホルダー。
 pub struct WpdDevices {
     /// PnP ID → 生成済み [`FileSystem`]。同じデバイスへはセッションのプールを使い回す。
@@ -87,14 +105,6 @@ impl WpdDevices {
         Self {
             cache: RwLock::new(HashMap::new()),
         }
-    }
-
-    /// 接続中のデバイスを名前付きで返す（`devices://` の子）。デバイスとは通信しない。
-    pub fn list(&self) -> Result<Vec<WpdDeviceEntry>, AppError> {
-        Ok(assign_names(enumerate_devices()?)
-            .into_iter()
-            .map(|(_, name)| WpdDeviceEntry { name })
-            .collect())
     }
 
     /// `wpd://<name>/` の [`FileSystem`] を返す。つながっていなければ
