@@ -792,7 +792,7 @@ OLE で届くドロップ（`external_drop_target.rs`）は、上で決めた効
 
 #### 宛先の指し方（`DropDestination`, #1730）
 
-宛先は「ビュー上の点」「ペインのタブ」「フォルダーバーの登録フォルダー」のいずれかで、`FileOperationController::resolve_drop_target` がそれを `ResolvedDrop`（転送 `Transfer(target_dir, dest_fs)` ／ ピン留めセクション内の並べ替え `PinnedReorder`、#1899 ／ ツリーのタグノードへの付与 `TagAssign`、#1770）へ解決します。これを引くのは `drop_effect_at` / `handle_internal_drop` / `external_drop_effect_at` / `handle_external_drop` の 4 か所で、**可否カーソルも投入も必ずここを通ります**（別々に宛先を導くと、禁止カーソルのまま転送が走る／許可を出した後に無反応、のどちらかになります）。
+宛先は「ビュー上の点」「ペインのタブ」「フォルダーバーの登録フォルダー」のいずれかで、`FileOperationController::resolve_drop_target` がそれを `ResolvedDrop`（転送 `Transfer(target_dir, dest_fs)` ／ ピン留めセクション内の並べ替え `PinnedReorder`、#1899 ／ ツリーのタグノードへの付与 `TagAssign`、#1770）へ解決します。これを引くのは `drop_effect_at` / `handle_internal_drop` / `external_drop_effect_at` / `handle_external_drop` の 4 か所で、**可否カーソルも投入も必ずここを通ります**（別々に宛先を導くと、禁止カーソルのまま転送が走る／許可を出した後に無反応、のどちらかになります）。ドラッグ中のカーソル脇の説明（「dstA へ移動」・「タグ「X」を付ける」・「ここへ並べ替え」、#2745）も、文言の種類を `drop_label_at` がここから引きます（宛先名の引き方と出る条件は [folder_bar.md](folder_bar.md#7-ドロップ1431) のドロップ説明の項）。
 
 - **ビュー上の点** … `folder_index_at(x, y)`（リスト）／`node_at(x, y)`（ツリー）。ファイル行と余白はどちらも「現在ディレクトリへのドロップ」＝ `None` です
 - **タブ** … そのタブが開いている場所。タブは HWND も座標も持たない（帯の中の矩形にすぎない）ので、宛先の指し方そのものを広げてあります。FS も**そのタブの** `navigator` から引きます——背面タブは別の FS を開いていることがあり、アクティブタブの FS（`Pane::get_current_fs`）で代用すると別の場所へ書きます

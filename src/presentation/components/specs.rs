@@ -108,6 +108,20 @@ pub enum DropDestination {
     RegisteredFolder { index: usize, generation: u64 },
 }
 
+/// ドラッグ中にカーソル脇へ出すドロップ説明（`CFSTR_DROPDESCRIPTION`, #2745）の宛先ラベル。
+///
+/// 宛先の**種類**と、文面に埋める**名前**だけを運ぶ。文面そのもの（「〜へ移動」など）は
+/// 表示側が修飾キーの効果と組み合わせて作る。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DropLabel {
+    /// 転送先フォルダーの表示名。
+    Into(String),
+    /// タグノードへのドロップ（#1770）。タグ名。
+    AssignTag(String),
+    /// ピン留めセクション内の並べ替え（#1899）。転送ではないので名前を持たない。
+    Reorder,
+}
+
 /// 内部 D&D（#587）のドロップ確定情報。ソースビューが `WM_LBUTTONUP` で確定して保持し、
 /// 親は `ILVN_DROP` 受信時に `take_pending_drop()` で引き取って転送を投入する。
 pub struct PendingDrop {
@@ -704,6 +718,9 @@ pub trait TabControlOperation {
     /// と同じ規約）。選択中タブは index ではなく同一性で追随する。
     fn move_tab(&mut self, from: usize, to: usize);
     fn set_item_text(&mut self, index: usize, text: &str);
+    /// 表示順 `index` のタブが帯に今表示している見出し。範囲外なら `None`。
+    /// FS に問い合わせない＝ドラッグ中に毎回引いてよい。
+    fn caption(&self, index: usize) -> Option<String>;
     /// タブのアイコンを更新する。将来のフォルダー固有アイコン表示向け拡張ポイント。
     /// `icon` の所有権はこのメソッドに移り、内部で `DestroyIcon` が呼ばれる。
     fn set_tab_icon(&mut self, tab_index: usize, icon: HICON);

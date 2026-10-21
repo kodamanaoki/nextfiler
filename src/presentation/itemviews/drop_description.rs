@@ -4,9 +4,10 @@
 //! ドラッグ中の `IDataObject` へ `DROPDESCRIPTION` を `SetData` すると、ドラッグ画像を描く
 //! シェル（`IDropTargetHelper`）がカーソルの横に文言を出す。
 //!
-//! いま書くのはフォルダーバー（[`DropSurface::FolderBar`]）だけ。背の低いバーのボタンは
-//! シェルのドラッグ画像に覆われて、指しているボタンの強調が見えないため（実機で確認）。
-//! 他の面（一覧・ツリー・タブバー）への展開は #2745。
+//! 最初はフォルダーバーだけに出した（背の低いバーのボタンはシェルのドラッグ画像に覆われて、
+//! 指しているボタンの強調が見えないため。実機で確認）。#2745 でタブバー・一覧・ツリーへ広げた。
+//! どの面も同じ受け口（[`ExternalDropTarget`]）を通り、宛先名と文言の種類は
+//! [`DropLabel`]（`FileOperationController::drop_label_at`）が決める。
 //!
 //! # 出るための条件（実機で確認）
 //!
@@ -16,11 +17,11 @@
 //!   立てている。NextFiler 自身のドラッグは `drag_source::run_file_drag` が立てる——その結果、
 //!   NextFiler から**外部**（エクスプローラー・デスクトップ）へドラッグしたときも、相手が書く
 //!   説明（「移動先: …」など）が出るようになった（エクスプローラー同士のドラッグと同じ見た目）。
-//! - **クラウド・書庫が元の仮想ドラッグ（#597、`run_virtual_file_drag`）では出ない。** 自前の
-//!   データオブジェクトは説明を保持せず（`SetData` を受けて捨てる）、ドラッグ画像の初期化も
-//!   通らない。展開は #2745 で扱う。
+//! - **クラウド・書庫が元の仮想ドラッグ（#597、`run_virtual_file_drag`）では出ない。**
+//!   ドラッグ画像そのものを作らず（`DoDragDrop` を画像なしで呼ぶ）、自前のデータオブジェクトは
+//!   `SetData` を受けて捨てる。説明はドラッグ画像の窓が描くので、画像の無いドラッグには出せない。
 //!
-//! [`DropSurface::FolderBar`]: super::external_drop_target
+//! [`ExternalDropTarget`]: super::external_drop_target::ExternalDropTarget
 
 use std::mem::ManuallyDrop;
 
@@ -36,23 +37,41 @@ use windows::Win32::UI::Shell::{
 };
 use windows::core::w;
 
-use crate::presentation::components::specs::DropEffectKind;
+use crate::presentation::components::specs::{DropEffectKind, DropLabel};
 
-/// 効果ごとの画像の種類と文言（`%1` に宛先の名前が入る）。
-pub(crate) fn description_for(kind: DropEffectKind) -> (DROPIMAGETYPE, String) {
-    match kind {
-        DropEffectKind::Move => (DROPIMAGE_MOVE, crate::fl!("drop-desc-move")),
-        DropEffectKind::Link => (DROPIMAGE_LINK, crate::fl!("drop-desc-link")),
-        DropEffectKind::Copy | DropEffectKind::Default => {
-            (DROPIMAGE_COPY, crate::fl!("drop-desc-copy"))
+/// 宛先 `label` へ効果 `kind` で落とすときの画像の種類・文言・差し込み（`%1` に入る名前）。
+///
+/// 転送（[`DropLabel::Into`]）は効果ごとに「移動 / コピー / ショートカットを作成」。
+/// タグの付与（#1770）と並べ替え（#1899）は転送ではないので、効果の文言を使わない——
+/// 並べ替えのカーソルは移動だが「〜へ移動」と書くと、ピンの参照先を動かすように読める。
+pub(crate) fn description_for(
+    label: &DropLabel,
+    kind: DropEffectKind,
+) -> (DROPIMAGETYPE, String, String) {
+    match label {
+        DropLabel::Into(name) => {
+            let (image, message) = match kind {
+                DropEffectKind::Move => (DROPIMAGE_MOVE, crate::fl!("drop-desc-move")),
+                DropEffectKind::Link => (DROPIMAGE_LINK, crate::fl!("drop-desc-link")),
+                DropEffectKind::Copy | DropEffectKind::Default => {
+                    (DROPIMAGE_COPY, crate::fl!("drop-desc-copy"))
+                }
+            };
+            (image, message, name.clone())
         }
+        DropLabel::AssignTag(name) => (DROPIMAGE_LINK, crate::fl!("drop-desc-tag"), name.clone()),
+        DropLabel::Reorder => (
+            DROPIMAGE_MOVE,
+            crate::fl!("drop-desc-reorder"),
+            String::new(),
+        ),
     }
 }
 
-/// `kind` のドロップを `insert`（宛先の名前）へ行う、という説明を載せる。
-pub(crate) fn set(data: &IDataObject, kind: DropEffectKind, insert: &str) -> bool {
-    let (image, message) = description_for(kind);
-    write(data, image, &message, insert)
+/// 宛先 `label` へ効果 `kind` で落とす、という説明を載せる。
+pub(crate) fn set(data: &IDataObject, label: &DropLabel, kind: DropEffectKind) -> bool {
+    let (image, message, insert) = description_for(label, kind);
+    write(data, image, &message, &insert)
 }
 
 /// 説明を外す（シェル既定の表示へ戻す）。ボタンから外れた・ドラッグが離れた／終わったとき。
@@ -163,7 +182,8 @@ pub(crate) fn drag_window(data: &IDataObject) -> Option<HWND> {
 ///
 /// **説明を出している間は `DragOver` のたびに送る**（実機で確認）。書き換えた直後に 1 回送る
 /// だけでは、シェルがそのあとの `IDropTargetHelper::DragOver` で表示を作り直して説明を落とし、
-/// 次に書き換えるまで出ないままになる。投函 1 回なので毎回でも軽い（重い `SetData` は説明が
+/// 次に書き換えるまで出ないままになる。外した後も同じで、呼び出し側はそのドラッグで一度でも
+/// 書いたなら送り続ける（#2745）。投函 1 回なので毎回でも軽い（重い `SetData` は説明が
 /// 変わったときだけ）。
 pub(crate) fn post_update(window: HWND) {
     use windows::Win32::Foundation::{LPARAM, WPARAM};
@@ -181,18 +201,44 @@ mod tests {
     #[test]
     fn each_effect_has_its_own_image_and_names_the_destination() {
         crate::tests::i18n::init_i18n();
+        let into = DropLabel::Into("dstA".into());
         for (kind, image) in [
             (DropEffectKind::Move, DROPIMAGE_MOVE),
             (DropEffectKind::Copy, DROPIMAGE_COPY),
             (DropEffectKind::Link, DROPIMAGE_LINK),
         ] {
-            let (got, message) = description_for(kind);
+            let (got, message, insert) = description_for(&into, kind);
             assert_eq!(got, image, "{kind:?}");
             assert!(
                 message.contains("%1"),
                 "{kind:?}: 宛先の差し込み口が無い: {message}"
             );
+            assert_eq!(insert, "dstA");
         }
+    }
+
+    /// タグの付与（#1770）と並べ替え（#1899）は転送ではない。効果（付与は Link、並べ替えは
+    /// Move）の文言を流用せず、それぞれ専用の文言になる。
+    ///
+    /// **落ちる条件**: 並べ替えに「〜へ移動」、タグノードに「〜にショートカットを作成」を出す実装。
+    #[test]
+    fn tag_assignment_and_reorder_do_not_read_as_transfers() {
+        crate::tests::i18n::init_i18n();
+        let (image, message, insert) =
+            description_for(&DropLabel::AssignTag("仕事".into()), DropEffectKind::Link);
+        assert_eq!(image, DROPIMAGE_LINK);
+        assert_eq!(message, crate::fl!("drop-desc-tag"));
+        assert!(
+            message.contains("%1"),
+            "タグ名の差し込み口が無い: {message}"
+        );
+        assert_eq!(insert, "仕事");
+
+        let (image, message, insert) = description_for(&DropLabel::Reorder, DropEffectKind::Move);
+        assert_eq!(image, DROPIMAGE_MOVE);
+        assert_eq!(message, crate::fl!("drop-desc-reorder"));
+        assert_ne!(message, crate::fl!("drop-desc-move"));
+        assert_eq!(insert, "");
     }
 
     #[test]
@@ -249,10 +295,11 @@ mod tests {
             }
         };
 
-        assert!(set(&data, DropEffectKind::Move, "宛先B"));
+        let label = DropLabel::Into("宛先B".into());
+        assert!(set(&data, &label, DropEffectKind::Move));
         let (ty, message, insert) = read(&data);
         assert_eq!(ty, DROPIMAGE_MOVE);
-        assert_eq!(message, description_for(DropEffectKind::Move).1);
+        assert_eq!(message, description_for(&label, DropEffectKind::Move).1);
         assert_eq!(insert, "宛先B");
 
         assert!(clear(&data));

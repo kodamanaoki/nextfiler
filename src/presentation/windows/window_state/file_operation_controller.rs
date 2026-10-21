@@ -6615,6 +6615,308 @@ mod tests {
         );
     }
 
+    // ================================================================
+    // ドロップ説明の宛先ラベル（#2745）
+    // ================================================================
+
+    /// ペイン 0 の帯を `MockTabControl` にして、タブを 2 枚（`C:\a` = "前面タブ" を表示中、
+    /// `C:\b` = "背面タブ"）にする。
+    fn pane0_with_two_captioned_tabs(state: &mut WindowState) {
+        use crate::presentation::components::specs::TabControlOperation;
+        let mut tc = crate::tests::mocks::ui_mock::MockTabControl::new();
+        tc.insert_tab(0, "前面タブ", None);
+        let pane = &mut state.ui.pane_manager.panes[0];
+        pane.active_tab_mut()
+            .navigator
+            .set_current_path_for_test(VirtualPath::from_physical(PathBuf::from(r"C:\a")));
+        pane.tab_control = Some(Box::new(tc));
+        pane.add_tab(VirtualPath::from_physical(PathBuf::from(r"C:\b")));
+        pane.tab_control
+            .as_mut()
+            .unwrap()
+            .set_item_text(1, "背面タブ");
+    }
+
+    fn null_view_at(x: i32, y: i32) -> crate::presentation::components::specs::DropDestination {
+        crate::presentation::components::specs::DropDestination::View {
+            view: HWND(std::ptr::null_mut()),
+            x,
+            y,
+        }
+    }
+
+    /// タブへのドロップは**そのタブの**見出しを出す。
+    ///
+    /// **落ちる条件**: アクティブタブの名前（"前面タブ"）や現在地を出す実装。
+    #[test]
+    fn drop_label_for_a_tab_is_that_tabs_caption() {
+        use crate::presentation::components::specs::{DropDestination, DropLabel};
+        let (mut state, _dialog, _fs) = setup_test_state();
+        pane0_with_two_captioned_tabs(&mut state);
+
+        let label = FileOperationController::drop_label_at(
+            &mut state,
+            DropDestination::Tab {
+                pane_index: 0,
+                tab_index: 1,
+            },
+        );
+
+        assert_eq!(label, Some(DropLabel::Into("背面タブ".to_string())));
+    }
+
+    /// 一覧の余白はそのペインのアクティブタブの見出し。
+    ///
+    /// フォルダー行の名前を返す枝は、`MockListView` が `folder_index_at` を実装しておらず
+    /// （常に `None`）、ここでは組み立てられない。
+    ///
+    /// **落ちる条件**: 余白で背面タブの名前やパスを出す実装。
+    #[test]
+    fn drop_label_for_list_blank_is_the_current_folder() {
+        use crate::presentation::components::specs::DropLabel;
+        let (mut state, _dialog, _fs) = setup_test_state();
+        pane0_with_two_captioned_tabs(&mut state);
+        state.ui.pane_manager.panes[0].active_tab_mut().list_view =
+            Some(Box::new(crate::tests::mocks::ui_mock::MockListView::new()));
+
+        let label = FileOperationController::drop_label_at(&mut state, null_view_at(0, 0));
+
+        assert_eq!(label, Some(DropLabel::Into("前面タブ".to_string())));
+    }
+
+    /// タブバーが無いときは、パスだけから作った末尾名になる（FS の表示名は引かない）。
+    ///
+    /// **落ちる条件**: 見出しが取れないときに空文字やフルパスを返す実装。
+    #[test]
+    fn drop_label_falls_back_to_the_path_without_a_tab_bar() {
+        use crate::presentation::components::specs::DropLabel;
+        let (mut state, _dialog, _fs) = setup_test_state();
+        set_pane0(
+            &mut state,
+            r"C:\work\project",
+            "a.txt",
+            r"C:\work\project\a.txt",
+        );
+        assert!(state.ui.pane_manager.panes[0].tab_control.is_none());
+
+        let label = FileOperationController::drop_label_at(&mut state, null_view_at(0, 0));
+
+        assert_eq!(label, Some(DropLabel::Into("project".to_string())));
+    }
+
+    /// 列挙中のタブは、更新前の帯の見出しではなく現在地（＝宛先）から名前を作る。
+    ///
+    /// 見出しは列挙完了まで古いまま、現在地は最初のバッチで進む。
+    ///
+    /// **落ちる条件**: 列挙中でも `caption`（"前面タブ"）を返す実装。
+    #[test]
+    fn drop_label_ignores_a_stale_caption_while_listing() {
+        use crate::application::job_manager::JobId;
+        use crate::presentation::components::specs::{DropDestination, DropLabel};
+        let (mut state, _dialog, _fs) = setup_test_state();
+        pane0_with_two_captioned_tabs(&mut state);
+        state.ui.pane_manager.panes[0].active_tab_mut().list_view =
+            Some(Box::new(crate::tests::mocks::ui_mock::MockListView::new()));
+        let pane = &mut state.ui.pane_manager.panes[0];
+        pane.active_tab_mut()
+            .navigator
+            .set_current_path_for_test(VirtualPath::from_physical(PathBuf::from(r"C:\new")));
+        pane.active_tab_mut().in_flight_listing = Some(JobId::from_raw(1));
+
+        assert_eq!(
+            FileOperationController::drop_label_at(&mut state, null_view_at(0, 0)),
+            Some(DropLabel::Into("new".to_string())),
+            "一覧の余白"
+        );
+
+        // 背面タブ（Tab 宛先）にも同じ規則が効く。
+        let back = &mut state.ui.pane_manager.panes[0].tabs[1];
+        back.in_flight_listing = Some(JobId::from_raw(2));
+        assert_eq!(
+            FileOperationController::drop_label_at(
+                &mut state,
+                DropDestination::Tab {
+                    pane_index: 0,
+                    tab_index: 1,
+                },
+            ),
+            Some(DropLabel::Into("b".to_string())),
+            "背面タブ"
+        );
+    }
+
+    /// 一覧のフォルダー行へのドロップは、その行の名前。
+    ///
+    /// **落ちる条件**: 行に当たっていてもタブの見出しを返す実装。
+    #[test]
+    fn drop_label_for_a_folder_row_is_the_row_name() {
+        use crate::domain::file_system::{FileItem, FileType};
+        use crate::presentation::components::specs::DropLabel;
+        let (mut state, _dialog, _fs) = setup_test_state();
+        pane0_with_two_captioned_tabs(&mut state);
+        let lv = crate::tests::mocks::ui_mock::MockListView::new();
+        lv.model_items.lock().unwrap().push(FileItem::new(
+            "dstA".to_string(),
+            PathBuf::from(r"C:\a\dstA"),
+            FileType::Directory,
+            0,
+            None,
+            0,
+        ));
+        *lv.folder_hit.lock().unwrap() = Some(0);
+        state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(lv));
+
+        let label = FileOperationController::drop_label_at(&mut state, null_view_at(0, 0));
+
+        assert_eq!(label, Some(DropLabel::Into("dstA".to_string())));
+    }
+
+    /// フォルダーバーのボタンは登録フォルダーの表示名。世代が違えば宛先なし。
+    ///
+    /// **落ちる条件**: 表示名でなくパス末尾名を返す実装、古い世代を通す実装。
+    #[test]
+    fn drop_label_for_a_registered_folder_is_its_label() {
+        use crate::presentation::components::specs::{DropDestination, DropLabel};
+        let (mut state, _dialog, _fs) = setup_test_state();
+        state
+            .services
+            .registered_folder_manager
+            .add_with_label(r"C:\dst".to_string(), Some("お気に入り".to_string()));
+        let (generation, _) = state.services.registered_folder_manager.snapshot();
+
+        assert_eq!(
+            FileOperationController::drop_label_at(
+                &mut state,
+                DropDestination::RegisteredFolder {
+                    index: 0,
+                    generation,
+                },
+            ),
+            Some(DropLabel::Into("お気に入り".to_string()))
+        );
+        assert_eq!(
+            FileOperationController::drop_label_at(
+                &mut state,
+                DropDestination::RegisteredFolder {
+                    index: 0,
+                    generation: generation + 1,
+                },
+            ),
+            None,
+            "世代違いは宛先にしない"
+        );
+    }
+
+    /// 実体を持たない合成ビュー（検索結果）の余白には宛先が無い。
+    ///
+    /// **落ちる条件**: `resolve_drop_target` を通さず現在地から名前を作る実装。
+    #[test]
+    fn drop_label_without_a_destination_is_none() {
+        use crate::domain::virtual_path::SearchQuery;
+        let (mut state, _dialog, _fs) = setup_test_state();
+        set_pane0(&mut state, r"C:\src", "a.txt", r"C:\src\a.txt");
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .set_current_path_for_test(VirtualPath::Search {
+                base: Box::new(VirtualPath::from_physical(PathBuf::from(r"C:\src"))),
+                query: Box::new(SearchQuery::new("x")),
+            });
+
+        assert_eq!(
+            FileOperationController::drop_label_at(&mut state, null_view_at(0, 0)),
+            None
+        );
+    }
+
+    /// ツリーのタグノードへのドロップは、タグ名つきの付与。
+    ///
+    /// **落ちる条件**: `Into(..)`（転送先として名前を出す）になる実装。
+    #[test]
+    fn drop_label_for_a_tag_node_assigns_that_tag() {
+        use crate::domain::file_system::{FileItem, FileType};
+        use crate::presentation::components::specs::{DropLabel, TreeViewOperation};
+        use crate::tests::mocks::MockTreeView;
+
+        let (mut state, _dialog, _fs) = setup_test_state();
+        let tv = MockTreeView::new(vec![FileItem::new(
+            "仕事".to_string(),
+            PathBuf::from("tag://work"),
+            FileType::Directory,
+            0,
+            None,
+            0,
+        )]);
+        let node = tv.root_nodes()[0];
+        state.ui.tree_view_state.view = Some(Box::new(tv));
+        state
+            .ui
+            .tree_view_state
+            .item_map
+            .insert(node, VirtualPath::TagQuery { id: "work".into() });
+
+        // モックのツリーは 1 行 = 2 単位で、y = 0 が先頭行。
+        let label = FileOperationController::drop_label_at(&mut state, null_view_at(0, 0));
+
+        assert_eq!(label, Some(DropLabel::AssignTag("仕事".to_string())));
+    }
+
+    /// 武装したピンを同じセクションの別のピン行へ運ぶと、名前を持たない並べ替え。
+    ///
+    /// **落ちる条件**: `Into(..)` になる実装（並べ替えのつもりが実フォルダーの移動に見える）。
+    #[test]
+    fn drop_label_for_a_pinned_row_is_reorder() {
+        use crate::application::pinned_folder_manager::PinnedFolderManager;
+        use crate::domain::file_system::{FileItem, FileType};
+        use crate::presentation::components::specs::{DropLabel, TreeViewOperation};
+        use crate::presentation::windows::window_state::state::PinnedDragSource;
+        use crate::tests::mocks::MockTreeView;
+
+        let dir = |path: &str, name: &str| {
+            FileItem::new(
+                name.to_string(),
+                PathBuf::from(path),
+                FileType::Directory,
+                0,
+                None,
+                0,
+            )
+        };
+        let (mut state, _dialog, _fs) = setup_test_state();
+        let pinned_root = crate::infrastructure::pinned_root_filesystem::PINNED_ROOT_PATH;
+        let tv = MockTreeView::new(vec![dir(pinned_root, "ピン留め")]);
+        let section = tv.root_nodes()[0];
+        tv.expand_node(section);
+        let kids = TreeViewOperation::set_children(
+            &tv,
+            section,
+            vec![dir(r"C:\p1", "p1"), dir(r"C:\p2", "p2")],
+        );
+        let view = tv.get_handle();
+        state.ui.tree_view_state.view = Some(Box::new(tv));
+        let item_map = &mut state.ui.tree_view_state.item_map;
+        item_map.insert(section, VirtualPath::Physical(PathBuf::from(pinned_root)));
+        item_map.insert(kids[0], VirtualPath::from_physical(PathBuf::from(r"C:\p1")));
+        item_map.insert(kids[1], VirtualPath::from_physical(PathBuf::from(r"C:\p2")));
+
+        let mgr = Arc::new(PinnedFolderManager::new());
+        let urls: Vec<String> = [r"C:\p1", r"C:\p2"]
+            .iter()
+            .map(|p| VirtualPath::from_physical(PathBuf::from(p)).to_canonical_url())
+            .collect();
+        mgr.load_state(&urls);
+        state.services.cloud_fs.set_pinned_folder_manager(mgr);
+        state.ui.pinned_drag_source = Some(PinnedDragSource {
+            view,
+            url: urls[0].clone(),
+        });
+
+        // 行: 0 = セクション見出し, 1 = p1, 2 = p2（1 行 = 2 単位）。p2 の行へ運ぶ。
+        let label = FileOperationController::drop_label_at(&mut state, null_view_at(0, 4));
+
+        assert_eq!(label, Some(DropLabel::Reorder));
+    }
+
     /// 進捗ダイアログの操作ラベルは動詞だけ（#2018）。対象の要約（`target`）は
     /// 高さ 20px の単一行 STATIC に収まらないため、`build_operation_label` は
     /// `pending_op_labels` から `operation` だけを取り出す。

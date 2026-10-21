@@ -142,6 +142,8 @@ pub struct MockListView {
         Arc<Mutex<Option<Arc<crate::application::incremental_matcher::IncrementalMatcher>>>>,
     /// `set_search_highlight` で配られた `marked_only`（#2293 M2）。既定 `false`。
     pub search_highlight_marked_only: Arc<Mutex<bool>>,
+    /// `folder_index_at` が返す表示 index（#2745）。座標は見ない。既定 `None`（余白・ファイル行）。
+    pub folder_hit: Arc<Mutex<Option<usize>>>,
 }
 
 impl MockListView {
@@ -150,6 +152,7 @@ impl MockListView {
             handle: HWND(null_mut()),
             items: Arc::new(Mutex::new(Vec::new())),
             model_items: Arc::new(Mutex::new(Vec::new())),
+            folder_hit: Arc::new(Mutex::new(None)),
             unfiltered_items: Arc::new(Mutex::new(Vec::new())),
             calls: Arc::new(Mutex::new(Vec::new())),
             item_count: Arc::new(Mutex::new(0)),
@@ -374,6 +377,9 @@ impl ListViewOperation for MockListView {
     }
     fn item_at(&self, index: usize) -> Option<FileItem> {
         self.model_items.lock().unwrap().get(index).cloned()
+    }
+    fn folder_index_at(&self, _x: i32, _y: i32) -> Option<usize> {
+        *self.folder_hit.lock().unwrap()
     }
     fn metadata_at(&self, index: usize) -> Option<crate::application::item_model::MetadataKey> {
         // 値は実モデル（表示順）から、項目は `model_items`（`set_model` 時点の順）から引くので、
@@ -1361,6 +1367,9 @@ impl TabControlOperation for MockTabControl {
         if index < tabs.len() {
             tabs[index] = text.to_string();
         }
+    }
+    fn caption(&self, index: usize) -> Option<String> {
+        self.tabs.lock().unwrap().get(index).cloned()
     }
     fn get_current_sel(&self) -> Option<usize> {
         Some(*self.current_sel.lock().unwrap())

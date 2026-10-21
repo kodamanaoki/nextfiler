@@ -634,6 +634,10 @@ impl TabControlOperation for TabControl {
         }
     }
 
+    fn caption(&self, index: usize) -> Option<String> {
+        self.state.items.get(index).map(|i| i.caption.clone())
+    }
+
     fn set_tab_icon(&mut self, tab_index: usize, icon: HICON) {
         if let Some(item) = self.state.items.get_mut(tab_index) {
             if let Some(old) = item.icon.take() {
@@ -823,6 +827,23 @@ mod tests {
             handle: HWND(std::ptr::null_mut()),
             state,
         }
+    }
+
+    /// `caption` は帯が今表示している見出しを返し、`set_item_text` で更新され、範囲外は `None`。
+    ///
+    /// **落ちる条件**: 挿入時の文字列を保持し続ける実装、範囲外で panic する実装。
+    #[test]
+    fn caption_returns_the_current_heading() {
+        let mut tc = make_tab_control();
+        tc.insert_tab(0, "first", None);
+        tc.insert_tab(1, "second", None);
+        assert_eq!(tc.caption(1).as_deref(), Some("second"));
+
+        tc.set_item_text(1, "renamed");
+
+        assert_eq!(tc.caption(1).as_deref(), Some("renamed"));
+        assert_eq!(tc.caption(0).as_deref(), Some("first"));
+        assert_eq!(tc.caption(2), None);
     }
 
     #[test]

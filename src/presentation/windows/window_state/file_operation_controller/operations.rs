@@ -7551,6 +7551,121 @@ impl FileOperationController {
         None
     }
 
+    /// ドロップ説明（カーソル脇の「dstA へ移動」, #2745）に出す宛先ラベル。宛先が無ければ `None`。
+    ///
+    /// 種類分けは可否カーソル・投入と同じ [`resolve_drop_target`](Self::resolve_drop_target)
+    /// を通す。別々に導くと「移動」と出したのにタグ付与になる、のような食い違いが起きる。
+    /// 名前の取り出しだけを宛先の形（ツリー / 一覧 / タブ / フォルダーバー）で分ける。
+    ///
+    /// **FS には問い合わせない。** DragOver のたびに呼ばれるので、`Tab::get_name` /
+    /// `navigator.get_display_name` のような表示名の問い合わせを挟むと、NAS で UI が固まる。
+    /// タブは帯が今表示している見出し、見出しが取れないときはパスだけから作る。
+    pub fn drop_label_at(
+        state: &mut WindowState,
+        target: DropDestination,
+    ) -> Option<crate::presentation::components::specs::DropLabel> {
+        use crate::presentation::components::specs::DropLabel;
+
+        let safe = |s: String| crate::domain::suspicious_name::display_safe(&s).into_owned();
+        // ツリー上の点が指すノードの表示テキスト。
+        let tree_node_name = |state: &WindowState, x: i32, y: i32| -> Option<String> {
+            let tv = state.ui.tree_view_state.view.as_ref()?;
+            tv.node_text(tv.node_at(x, y)?)
+        };
+
+        match Self::resolve_drop_target(state, target)? {
+            ResolvedDrop::PinnedReorder(_) => Some(DropLabel::Reorder),
+            ResolvedDrop::TagAssign(_) => {
+                let DropDestination::View { x, y, .. } = target else {
+                    return None;
+                };
+                tree_node_name(state, x, y).map(|n| DropLabel::AssignTag(safe(n)))
+            }
+            ResolvedDrop::Transfer(dest, _) => {
+                let name = match target {
+                    DropDestination::View { view, x, y } => {
+                        if state
+                            .ui
+                            .tree_view_state
+                            .view
+                            .as_ref()
+                            .is_some_and(|tv| tv.get_handle() == view)
+                        {
+                            tree_node_name(state, x, y)?
+                        } else {
+                            let pane_index = state.ui.pane_manager.panes.iter().position(|p| {
+                                p.active_tab()
+                                    .list_view
+                                    .as_ref()
+                                    .is_some_and(|lv| lv.get_handle() == view)
+                            })?;
+                            let pane = &state.ui.pane_manager.panes[pane_index];
+                            let row = pane.active_tab().list_view.as_ref().and_then(|lv| {
+                                lv.folder_index_at(x, y).and_then(|i| lv.item_at(i))
+                            });
+                            match row {
+                                Some(item) => item.name,
+                                None => Self::tab_caption_or_path(
+                                    state,
+                                    pane_index,
+                                    pane.active_tab_index(),
+                                    &dest,
+                                ),
+                            }
+                        }
+                    }
+                    DropDestination::Tab {
+                        pane_index,
+                        tab_index,
+                    } => Self::tab_caption_or_path(state, pane_index, tab_index, &dest),
+                    DropDestination::RegisteredFolder { index, generation } => {
+                        crate::presentation::windows::window_state::FolderBarController::label(
+                            state, index, generation,
+                        )
+                        .unwrap_or_else(|| Self::path_label(&dest))
+                    }
+                };
+                Some(DropLabel::Into(safe(name)))
+            }
+        }
+    }
+
+    /// ペイン `pane_index` のタブ `tab_index` の帯の見出し。取れなければ `path` だけから作る。
+    ///
+    /// **列挙中のタブは帯の見出しを使わない。** 見出しは列挙完了まで更新されないのに、現在地
+    /// （＝宛先）は最初のバッチで新しいフォルダーへ進むため、旧フォルダー名を出すと転送先と
+    /// 食い違う。列挙中はカスタム名（#1437）→ パス由来の名前の順で引く。
+    fn tab_caption_or_path(
+        state: &WindowState,
+        pane_index: usize,
+        tab_index: usize,
+        path: &VirtualPath,
+    ) -> String {
+        let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
+            return Self::path_label(path);
+        };
+        let listing = pane
+            .tabs
+            .get(tab_index)
+            .is_some_and(|t| t.in_flight_listing.is_some());
+        if listing {
+            return pane
+                .custom_caption(path)
+                .unwrap_or_else(|| Self::path_label(path));
+        }
+        pane.tab_control
+            .as_ref()
+            .and_then(|tc| tc.caption(tab_index))
+            .unwrap_or_else(|| Self::path_label(path))
+    }
+
+    /// パスだけから作る表示名（FS に問い合わせない）。セクション見出し → 末尾名 → アドレスバー表記。
+    fn path_label(path: &VirtualPath) -> String {
+        crate::presentation::utils::section_display_name(path)
+            .or_else(|| path.file_name().filter(|n| !n.is_empty()))
+            .unwrap_or_else(|| path.address_bar_path())
+    }
+
     /// 内部 D&D（選択由来のソース）でタグを付ける先の**同一性キー**（#1770）。
     ///
     /// 凍結ソース（#902）があればそこに保持したキー、無ければフォーカス中の選択から
