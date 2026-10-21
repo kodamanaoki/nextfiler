@@ -6,7 +6,7 @@ use crate::infrastructure::graph_api_utils;
 use crate::tests::mocks::cloud_auth_mock::{
     auth_service_refreshing, auth_service_with_provider, auth_service_with_token,
 };
-use mockito::Server;
+use mockito::{Matcher, Server};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -1108,4 +1108,197 @@ fn the_fs_sharing_url_predicate_agrees_with_the_domain_one() {
             "ドメインの判定（FS と一致すること）: {url}"
         );
     }
+}
+
+// ─── 削除の失敗とごみ箱からの復元（#2713）────────────────────────────────
+
+fn od_path(rel: &str) -> PathBuf {
+    PathBuf::from(format!("https://onedrive.live.com/{rel}"))
+}
+
+fn mock_id_get(server: &mut Server, item: &str, id: Option<&str>, expect: usize) -> mockito::Mock {
+    let m = server
+        .mock("GET", format!("/me/drive/root:/{item}").as_str())
+        .match_query(Matcher::Any)
+        .expect(expect);
+    match id {
+        Some(id) => m
+            .with_status(200)
+            .with_body(format!(r#"{{"id":"{id}"}}"#))
+            .create(),
+        None => m
+            .with_status(404)
+            .with_body(r#"{"error":{"code":"itemNotFound"}}"#)
+            .create(),
+    }
+}
+
+fn restore_item(
+    fs: &OneDriveFileSystem,
+) -> (
+    crate::domain::file_system::TrashRestoreOutcome,
+    Result<(), AppError>,
+) {
+    fs.restore_trashed(
+        &[crate::domain::file_system::TrashedItem {
+            src: od_path("a.txt"),
+            trash: PathBuf::from("ID1"),
+        }],
+        None,
+        None,
+        None,
+    )
+}
+
+/// DELETE の非成功は成功扱いにしない。落ちる条件: 失敗をログに出すだけで `Ok` を返す旧実装。
+#[test]
+fn delete_failure_is_reported() {
+    let mut server = Server::new();
+    let _d = server
+        .mock("DELETE", "/me/drive/root:/a.txt")
+        .with_status(403)
+        .with_body(r#"{"error":{"code":"accessDenied"}}"#)
+        .create();
+    let fs = create_test_fs(&server.url(), OneDriveType::Business);
+    assert!(
+        fs.delete_items(&[od_path("a.txt")], None, None, None, None)
+            .is_err()
+    );
+    let (outcome, result) = fs.delete_items_partial(&[od_path("a.txt")], None, None, None, None);
+    assert!(result.is_err());
+    assert!(outcome.deleted.is_empty());
+}
+
+#[test]
+fn delete_stops_at_first_failure_keeps_progress() {
+    let mut server = Server::new();
+    let _a = server
+        .mock("DELETE", "/me/drive/root:/a.txt")
+        .with_status(204)
+        .create();
+    let _b = server
+        .mock("DELETE", "/me/drive/root:/b.txt")
+        .with_status(500)
+        .create();
+    let c = server
+        .mock("DELETE", "/me/drive/root:/c.txt")
+        .with_status(204)
+        .expect(0)
+        .create();
+    let fs = create_test_fs(&server.url(), OneDriveType::Business);
+    let paths = [od_path("a.txt"), od_path("b.txt"), od_path("c.txt")];
+    let (outcome, result) = fs.delete_items_partial(&paths, None, None, None, None);
+    assert!(result.is_err());
+    assert_eq!(outcome.deleted, vec![od_path("a.txt")]);
+    c.assert();
+}
+
+#[test]
+fn personal_delete_returns_id_keys() {
+    let mut server = Server::new();
+    let _g = mock_id_get(&mut server, "a.txt", Some("ID1"), 1);
+    let d = server
+        .mock("DELETE", "/me/drive/root:/a.txt")
+        .with_status(204)
+        .expect(1)
+        .create();
+    let fs = create_test_fs(&server.url(), OneDriveType::Personal);
+    let trashed = fs
+        .delete_items(&[od_path("a.txt")], None, None, None, None)
+        .expect("delete");
+    d.assert();
+    assert_eq!(
+        trashed,
+        vec![crate::domain::file_system::TrashedItem {
+            src: od_path("a.txt"),
+            trash: PathBuf::from("ID1"),
+        }]
+    );
+}
+
+#[test]
+fn business_delete_has_no_material_and_no_id_get() {
+    let mut server = Server::new();
+    let g = mock_id_get(&mut server, "a.txt", Some("ID1"), 0);
+    let _d = server
+        .mock("DELETE", "/me/drive/root:/a.txt")
+        .with_status(204)
+        .create();
+    let fs = create_test_fs(&server.url(), OneDriveType::Business);
+    let (outcome, result) = fs.delete_items_partial(&[od_path("a.txt")], None, None, None, None);
+    result.expect("delete");
+    g.assert();
+    assert!(outcome.trashed.is_empty());
+    assert_eq!(outcome.deleted, vec![od_path("a.txt")]);
+}
+
+/// 元の場所に別の項目がいれば restore を呼ばない（呼ぶと既存の方が `a(1).txt` に改名される）。
+#[test]
+fn restore_conflict_other_item_does_not_call_restore() {
+    let mut server = Server::new();
+    let _g = mock_id_get(&mut server, "a.txt", Some("OTHER"), 1);
+    let r = server
+        .mock("POST", "/me/drive/items/ID1/restore")
+        .with_status(200)
+        .expect(0)
+        .create();
+    let fs = create_test_fs(&server.url(), OneDriveType::Personal);
+    let (outcome, result) = restore_item(&fs);
+    r.assert();
+    assert!(matches!(result, Err(AppError::AlreadyExists(n)) if n == "a.txt"));
+    assert!(outcome.restored.is_empty() && outcome.gone.is_empty());
+}
+
+#[test]
+fn restore_same_id_already_live_is_ok_without_restore() {
+    let mut server = Server::new();
+    let _g = mock_id_get(&mut server, "a.txt", Some("ID1"), 1);
+    let r = server
+        .mock("POST", "/me/drive/items/ID1/restore")
+        .with_status(200)
+        .expect(0)
+        .create();
+    let fs = create_test_fs(&server.url(), OneDriveType::Personal);
+    let (outcome, result) = restore_item(&fs);
+    result.expect("already restored");
+    r.assert();
+    assert_eq!(outcome.restored, vec![PathBuf::from("ID1")]);
+}
+
+#[test]
+fn restore_calls_restore_when_origin_missing() {
+    let mut server = Server::new();
+    let _g = mock_id_get(&mut server, "a.txt", None, 1);
+    let r = server
+        .mock("POST", "/me/drive/items/ID1/restore")
+        .with_status(200)
+        .with_body(r#"{"id":"ID1"}"#)
+        .expect(1)
+        .create();
+    let fs = create_test_fs(&server.url(), OneDriveType::Personal);
+    let (outcome, result) = restore_item(&fs);
+    result.expect("restore");
+    r.assert();
+    assert_eq!(outcome.restored, vec![PathBuf::from("ID1")]);
+}
+
+#[test]
+fn restore_404_is_gone() {
+    let mut server = Server::new();
+    let _g = mock_id_get(&mut server, "a.txt", None, 1);
+    let _r = server
+        .mock("POST", "/me/drive/items/ID1/restore")
+        .with_status(404)
+        .create();
+    let fs = create_test_fs(&server.url(), OneDriveType::Personal);
+    let (outcome, result) = restore_item(&fs);
+    assert!(matches!(result, Err(AppError::PathNotFound(_))));
+    assert_eq!(outcome.gone, vec![PathBuf::from("ID1")]);
+}
+
+#[test]
+fn supports_trash_restore_only_for_personal() {
+    let url = "http://localhost";
+    assert!(create_test_fs(url, OneDriveType::Personal).supports_trash_restore());
+    assert!(!create_test_fs(url, OneDriveType::Business).supports_trash_restore());
 }
