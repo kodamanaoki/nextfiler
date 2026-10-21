@@ -241,4 +241,58 @@ mod tests {
             .expect("no such device");
         assert!(matches!(err, AppError::DeviceNotConnected(_)), "{err:?}");
     }
+
+    /// 実機（`#[ignore]`）: アプリと同じ経路（`WpdDevices::resolve` → `ConnectionFileSystem`）で
+    /// 既存ファイルを上書きする。8192 バイトずつ書き、`flush` で確定する（job_manager と同じ形）。
+    /// 他の実機テストと並行させると端末が `ERROR_BUSY` を返すので `--test-threads=1` で回す。
+    #[test]
+    #[ignore]
+    fn live_overwrite_through_filesystem() {
+        use crate::domain::file_system::collect_directory;
+        use std::io::Write;
+        use std::path::Path;
+
+        let Some(entry) = connected_devices().into_iter().next() else {
+            eprintln!("WPD device not connected; skipped");
+            return;
+        };
+        let devices = WpdDevices::new();
+        let fs = devices.resolve(&entry.name).unwrap();
+        let w = fs.as_writable().unwrap();
+        let storages = collect_directory(fs.as_ref(), Path::new("/")).unwrap();
+        let storage = format!("/{}", storages[0].name);
+        let dir = format!("{storage}/nextfiler-live-fs-test");
+        // 前の回が落ちて残したものは消してから作り直す。
+        if fs.try_exists(Path::new(&dir)).unwrap() {
+            w.delete_items_permanently(&[std::path::PathBuf::from(&dir)], None, None, None, None)
+                .unwrap();
+        }
+        w.create_dir(Path::new(&storage), "nextfiler-live-fs-test", None)
+            .unwrap();
+        let file = format!("{dir}/small.bin");
+        let body: Vec<u8> = (0..307_200u32).map(|i| (i % 251) as u8).collect();
+        for round in 0..2 {
+            let t = std::time::Instant::now();
+            eprintln!("round {round}: open_write");
+            let mut writer = w
+                .open_write(Path::new(&file), Some(body.len() as u64), None, None)
+                .unwrap();
+            eprintln!("round {round}: writing ({:?})", t.elapsed());
+            for chunk in body.chunks(8192) {
+                writer.write_all(chunk).unwrap();
+            }
+            eprintln!("round {round}: flush ({:?})", t.elapsed());
+            writer.flush().unwrap();
+            drop(writer);
+            eprintln!("round {round}: done ({:?})", t.elapsed());
+            let listed = collect_directory(fs.as_ref(), Path::new(&dir)).unwrap();
+            // 同名を作らせない端末でも、上書きのたびに 1 件のまま中身が入れ替わる。
+            assert_eq!(listed.len(), 1, "{listed:?}");
+            assert_eq!(listed[0].name, "small.bin");
+            assert_eq!(listed[0].size, body.len() as u64);
+        }
+        w.delete_items_permanently(&[std::path::PathBuf::from(&dir)], None, None, None, None)
+            .unwrap();
+        assert!(!fs.try_exists(Path::new(&dir)).unwrap());
+    }
 }

@@ -86,6 +86,43 @@ fn mta_scope() -> ComScope {
     ComScope::new_mta()
 }
 
+/// WPD 呼び出し 1 回の開始と終了を debug ログへ出す（`RUST_LOG=debug`）。
+///
+/// MTP は 1 デバイスへの要求を直列に処理し、終わっていない転送が 1 本あると他の要求が全部
+/// 待たされる。止まったときにどの呼び出しが戻っていないかは、外からはこのログでしか分からない。
+struct Trace {
+    op: &'static str,
+    detail: String,
+    started: std::time::Instant,
+}
+
+impl Trace {
+    fn new(op: &'static str, detail: impl Into<String>) -> Self {
+        let detail = detail.into();
+        log::debug!(
+            "WPD {op} start {detail} [{:?}]",
+            std::thread::current().id()
+        );
+        Self {
+            op,
+            detail,
+            started: std::time::Instant::now(),
+        }
+    }
+}
+
+impl Drop for Trace {
+    fn drop(&mut self) {
+        log::debug!(
+            "WPD {} end {} in {:?} [{:?}]",
+            self.op,
+            self.detail,
+            self.started.elapsed(),
+            std::thread::current().id()
+        );
+    }
+}
+
 /// 接続中のデバイス 1 台（列挙結果）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DeviceInfo {
@@ -190,6 +227,7 @@ impl WpdSession {
     /// MTA スレッドで生成して返す（モジュール doc）。STA で生成すると、そのジョブスレッドが
     /// 終わった後にプールから貸し出されたセッションが使えなくなる。
     pub(crate) fn open(pnp_id: &str) -> Result<Self, AppError> {
+        let _trace = Trace::new("open", pnp_id);
         let pnp_id = pnp_id.to_string();
         std::thread::spawn(move || {
             let _com = mta_scope();
@@ -234,6 +272,7 @@ impl WpdSession {
 
     /// `object_id` の 1 オブジェクトのメタデータを引く。
     pub(crate) fn object(&self, object_id: &str) -> Result<WpdObject, AppError> {
+        let _trace = Trace::new("object", object_id);
         let _com = mta_scope();
         // SAFETY: COM 呼び出し。
         unsafe {
@@ -251,6 +290,7 @@ impl WpdSession {
 
     /// `parent_id` 直下の子オブジェクトの ID を列挙する。
     fn child_ids(&self, parent_id: &str) -> Result<Vec<String>, AppError> {
+        let _trace = Trace::new("child_ids", parent_id);
         // SAFETY: COM 呼び出し。`Next` が返した PWSTR は CoTaskMemAlloc 由来で、ここで解放する。
         unsafe {
             let ids: IEnumPortableDeviceObjectIDs = self
@@ -283,6 +323,7 @@ impl WpdSession {
 
     /// `parent_id` 配下にフォルダーを作り、新しいオブジェクト ID を返す。
     pub(crate) fn create_folder(&self, parent_id: &str, name: &str) -> Result<String, AppError> {
+        let _trace = Trace::new("create_folder", format!("{parent_id}/{name}"));
         let _com = mta_scope();
         // SAFETY: COM 呼び出し。返された ID は CoTaskMemAlloc 由来で、ここで解放する。
         unsafe {
@@ -313,6 +354,7 @@ impl WpdSession {
         name: &str,
         size: u64,
     ) -> Result<WpdUpload, AppError> {
+        let _trace = Trace::new("begin_upload", format!("{parent_id}/{name} ({size} bytes)"));
         let _com = mta_scope();
         // SAFETY: COM 呼び出し。
         unsafe {
@@ -346,6 +388,7 @@ impl WpdSession {
 
     /// `object_id` の既定リソース（ファイルの中身）を読むストリームを開く。
     pub(crate) fn open_download(&self, object_id: &str) -> Result<WpdDownload, AppError> {
+        let _trace = Trace::new("open_download", object_id);
         let _com = mta_scope();
         // SAFETY: COM 呼び出し。
         unsafe {
@@ -371,6 +414,7 @@ impl WpdSession {
     /// `object_id` を（配下ごと）削除する。再帰削除を受け付けないデバイスでは、配下を先に
     /// 1 件ずつ消してから自身を消す。
     pub(crate) fn delete(&self, object_id: &str) -> Result<(), AppError> {
+        let _trace = Trace::new("delete", object_id);
         let _com = mta_scope();
         match self.delete_with(object_id, true) {
             Err(e) if is_not_supported(&e) => self.delete_bottom_up(object_id),
@@ -418,6 +462,7 @@ impl WpdSession {
     /// `object_id` の名前を変える。名前の書き換えを受け付けないデバイスは
     /// [`AppError::Unsupported`]。
     pub(crate) fn rename(&self, object_id: &str, new_name: &str) -> Result<(), AppError> {
+        let _trace = Trace::new("rename", format!("{object_id} -> {new_name}"));
         let _com = mta_scope();
         // SAFETY: COM 呼び出し。
         unsafe {
@@ -527,6 +572,7 @@ impl WpdUpload {
 
     /// 書き込みを確定し、作られたオブジェクトの ID を返す。
     pub(crate) fn commit(self) -> Result<String, AppError> {
+        let _trace = Trace::new("commit", String::new());
         let _com = mta_scope();
         // SAFETY: COM 呼び出し。
         unsafe {
@@ -539,6 +585,7 @@ impl WpdUpload {
 
     /// 書きかけを捨てる（デバイスに半端なオブジェクトを残さない）。
     pub(crate) fn cancel(self) {
+        let _trace = Trace::new("cancel", String::new());
         let _com = mta_scope();
         // SAFETY: COM 呼び出し。失敗しても Commit していないのでオブジェクトは確定しない。
         unsafe {
@@ -556,6 +603,12 @@ pub(crate) struct WpdDownload {
 
 // SAFETY: [`WpdSession`] と同じ（FTM のデバイスから得たストリーム）。
 unsafe impl Send for WpdDownload {}
+
+impl Drop for WpdDownload {
+    fn drop(&mut self) {
+        log::debug!("WPD download released [{:?}]", std::thread::current().id());
+    }
+}
 
 impl WpdDownload {
     pub(crate) fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
@@ -822,6 +875,7 @@ mod tests {
     /// 呼び出しごとに STA を取って外していた版は、この条件のルートの列挙で `E_INVALIDARG` に
     /// なり、テストプロセスは解放時に ACCESS_VIOLATION で落ちた（実機 A208SH で実測）。
     /// 端末のストレージ直下に `nextfiler-live-test-<時刻>` を作り、最後に消す。
+    /// 他の実機テストと並行させると端末が `ERROR_BUSY` を返すので `--test-threads=1` で回す。
     #[test]
     #[ignore]
     fn live_device_round_trip_across_threads() {
