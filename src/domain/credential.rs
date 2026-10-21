@@ -20,6 +20,8 @@ pub enum CredentialKind {
     AccessKey,
     /// ログイン名 + API トークン（Seafile、#2537）。
     ApiToken,
+    /// ログイン名 + 保存したセッション（MEGA、#2536）。
+    MegaSession,
     /// OAuth 2.0 トークン（クラウドストレージ）。
     Oauth,
 }
@@ -78,6 +80,17 @@ pub enum Credential {
     /// 返るので、トークンだけを持てば再接続できる。`username` は非秘匿のログイン名
     /// （メールアドレス）で、`token` が秘匿部。
     ApiToken { username: String, token: String },
+    /// ログイン名 + 保存したセッション（MEGA、#2536）。
+    ///
+    /// `session` は MEGA のセッションの保存用バイト列（SDK `dumpsession` 形式。`0x01 ||
+    /// ECB(セッション鍵, マスター鍵) || sid`）の base64url。**マスター鍵は平文では入らず**、
+    /// サーバーだけが持つセッション鍵で包まれた形でしか入らない（それでも `sid` と合わせれば
+    /// セッションを再開できる秘密なので、保存は DPAPI で暗号化する）。
+    ///
+    /// **パスワードは保存しない。** 2FA が有効なアカウントではパスワードを保存しても再利用できず
+    /// （毎回ワンタイムコードが要る）、セッションだけで再開できる。`username` は非秘匿のログイン名
+    /// （メールアドレス）で、`session` が秘匿部。
+    MegaSession { username: String, session: String },
     /// OAuth 2.0 トークン。既存の [`AuthToken`] をそのまま保持する。
     Oauth(AuthToken),
 }
@@ -91,6 +104,7 @@ impl Credential {
             Credential::SshAgent { .. } => CredentialKind::SshAgent,
             Credential::AccessKey { .. } => CredentialKind::AccessKey,
             Credential::ApiToken { .. } => CredentialKind::ApiToken,
+            Credential::MegaSession { .. } => CredentialKind::MegaSession,
             Credential::Oauth(_) => CredentialKind::Oauth,
         }
     }
@@ -105,7 +119,8 @@ impl Credential {
             Credential::UsernamePassword { username, .. }
             | Credential::PrivateKey { username, .. }
             | Credential::SshAgent { username }
-            | Credential::ApiToken { username, .. } => Some(username.as_str()),
+            | Credential::ApiToken { username, .. }
+            | Credential::MegaSession { username, .. } => Some(username.as_str()),
             Credential::AccessKey { access_key_id, .. } => Some(access_key_id.as_str()),
             Credential::Oauth(_) => None,
         }
@@ -304,6 +319,23 @@ mod tests {
         assert_eq!(restored, cred);
         let value: serde_json::Value = serde_json::to_value(&cred).unwrap();
         assert_eq!(value["type"], "ApiToken");
+        // パスワードは保存しない（2FA ではパスワードを再利用できない）。
+        assert!(value["data"].get("password").is_none());
+    }
+
+    #[test]
+    fn test_mega_session_roundtrip() {
+        let cred = Credential::MegaSession {
+            username: "tester@example.com".to_string(),
+            session: "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSYnKCkqKywtLi8w".to_string(),
+        };
+        assert_eq!(cred.kind(), CredentialKind::MegaSession);
+        assert_eq!(cred.username(), Some("tester@example.com"));
+        let json = serde_json::to_string(&cred).unwrap();
+        let restored: Credential = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored, cred);
+        let value: serde_json::Value = serde_json::to_value(&cred).unwrap();
+        assert_eq!(value["type"], "MegaSession");
         // パスワードは保存しない（2FA ではパスワードを再利用できない）。
         assert!(value["data"].get("password").is_none());
     }

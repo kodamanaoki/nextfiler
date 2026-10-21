@@ -20,13 +20,33 @@
 //! - [`path`] — 境界パス（`/` と `/<ハンドル>/<ハンドル>/…`）とノードツリーの対応。
 //! - [`transfer`] — 同期 `Read` / `Write` と暗号化した内容の HTTP 転送の橋渡し（復号と MAC 照合・
 //!   チャンク送信と `flush` でのノード化）。
+//! - [`filesystem`] — `FileSystem` / `WritableFileSystem` の実装（ツリーの取得と TTL・自分の操作の
+//!   ツリーへの反映・衝突の事前確認）。
+//! - `repository` — 接続プロファイル（JSON）とセッション（DPAPI）の永続化。
+//! - `connections` — 接続の共有ホルダー（ログイン・登録・セッション再開・`ConnectionRegistry`）。
 //!
-//! 後続のマイルストーンで、`FileSystem` 実装などのモジュールが増える。
+//! # 資格情報はセッションだけ
+//!
+//! 保存するのは [`Credential::MegaSession`](crate::domain::credential::Credential::MegaSession) だけで、
+//! **パスワードは保存しない**。2FA が有効なアカウントではパスワードを再利用できず、セッションなら
+//! 再ログインなしで再開できる。セッションはログインごとに別物（Seafile のトークンと違い、
+//! 他クライアントと共有されない）なので、接続の削除ではサーバー側のセッションも `sml` で閉じる。
 
 pub mod client;
 pub mod crypto;
 pub mod error;
+pub mod filesystem;
 pub mod hashcash;
 pub mod path;
 pub mod transfer;
 pub mod tree;
+
+mod connections;
+mod repository;
+
+pub use connections::{LoginOutcome, MegaConnections, endpoint_profile};
+pub use filesystem::MegaFileSystem;
+pub use repository::MegaConnectionRepository;
+
+#[cfg(test)]
+mod test_support;

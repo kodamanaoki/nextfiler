@@ -1,0 +1,1263 @@
+//! `FileSystem` / [`WritableFileSystem`] の MEGA 実装（#2536）。
+//!
+//! 非同期 reqwest（[`MegaClient`]）を [`block_on_async`] で同期契約へ橋渡しする（Seafile / S3 /
+//! WebDAV と同じ async→sync 方式）。
+//!
+//! # ノードツリーを丸ごと持つ
+//!
+//! MEGA には「フォルダーの中身を引く」API が無く、アカウントの全ノードを `f` で一度に取る。
+//! 初回アクセスで取得して [`MegaTree`] にし、以後は**取得から [`DEFAULT_TREE_TTL`] を過ぎていたら**
+//! 取り直す。自分の操作（作成・改名・移動・削除・アップロード）は応答でツリーへ直接反映するので、
+//! 取り直しを待たずに一覧へ出る。ツリーのロックは参照と差し替えのときだけ持ち、通信の間は
+//! 持たない（取得が競合して二重になるのは許容する）。
+//!
+//! # 境界パスはハンドルの連鎖
+//!
+//! 同じ親に**同名のノードが並びうる**（実測: サーバーは拒まない）ので、名前でノードを指せない。
+//! 境界パスは `/`（Cloud Drive のルート）と `/<h>/<h>/…`（[`path`]）。表示名とパスの区間が一致しない
+//! FS なので、名前でパスを組む経路は使わず、一覧の行の境界パスから組むこと（Seafile #2537 と同じ罠）。
+//!
+//! # 衝突の扱い
+//!
+//! サーバーは同名の作成・改名・移動・コピーを拒まないので、**事前に宛先の同名を確かめる**。
+//! 作成・改名・複製は同名があれば `AlreadyExists`。コピー・移動は競合ダイアログ
+//! （[`ConflictResolver`]）に委ねる: 上書きは「**先に着地させ、そのあと古い宛先をごみ箱へ移す**」の
+//! 順で、どこで失敗しても内容を失わない。フォルダーが絡む上書きは未対応（`OverwriteUnsupported`）。
+//!
+//! # 削除
+//!
+//! 通常の削除は**ごみ箱（Rubbish Bin）への移動**で、ごみ箱内のパスは名指しできない（ごみ箱の配下は
+//! Cloud Drive の境界パスに載らない）ので `TrashedItem` は返さず Undo 対象外にする。復元は未対応。
+//! 恒久削除（`d`）はごみ箱を経由しない。
+//!
+//! # 上書きは新ノードができる
+//!
+//! 既存ファイルへの書き込みは `p` の `ov` で新しいノードを作る（旧ノードは一覧から消える。実測）。
+//! 上書き後は**ハンドルが変わる**ので、呼び出し側が掴んだ旧ハンドルの境界パスは無効になる。
+
+use crate::application::unique_name::resolve_duplicate_name;
+use crate::domain::error::AppError;
+use crate::domain::file_system::{
+    ByteProgressScope, DeleteOutcome, FileItem, FileSystem, FileType, ListingSink, NameEquivalence,
+    NativeCopyOutcome, ProgressInfo, TransferDest, TrashedItem, WritableFileSystem, dest_name_at,
+};
+use crate::domain::job_ui::{ConflictInfo, ConflictResolution, ConflictResolver, ConflictSide};
+use crate::infrastructure::async_utils::block_on_async;
+use crate::infrastructure::mega_filesystem::client::{MegaClient, MegaSession, RawNode};
+use crate::infrastructure::mega_filesystem::crypto::{
+    FileKey, aes_ecb_encrypt, b64_encode, encrypt_attributes,
+};
+use crate::infrastructure::mega_filesystem::path::{
+    self, WriteTarget, boundary_from_chain, child_boundary, parse_boundary,
+};
+use crate::infrastructure::mega_filesystem::transfer::{
+    MegaWriter, OnCreated, UploadTarget, open_reader,
+};
+use crate::infrastructure::mega_filesystem::tree::{
+    MegaNode, MegaTree, NodeKey, NodeKind, display_name,
+};
+use serde_json::{Value, json};
+use std::future::Future;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// ツリーを取り直すまでの時間（取得時刻からの経過）。他クライアントの変更はこの間隔で見える。
+pub const DEFAULT_TREE_TTL: Duration = Duration::from_secs(30);
+
+/// 新しいフォルダーを `p` で作るときのクライアント側の仮ハンドル（SDK の `makeDirectory` と同じ
+/// ゼロハンドル）。サーバーが実ハンドルを振り直す。
+const NEW_NODE_PLACEHOLDER: &str = "AAAAAAAA";
+
+/// 共有されるツリー。`None` は未取得。
+type TreeState = Option<MegaTree>;
+type SharedTree = Arc<Mutex<TreeState>>;
+
+fn lock(tree: &SharedTree) -> MutexGuard<'_, TreeState> {
+    tree.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// 自分の操作の結果をツリーへ反映する。ツリー未取得（次のアクセスで取得し直す）やセッションが
+/// 無いときは何もしない。
+fn update_tree(
+    tree: &SharedTree,
+    client: &MegaClient,
+    apply: impl FnOnce(&mut MegaTree, &MegaSession),
+) {
+    let Some(session) = client.session() else {
+        return;
+    };
+    if let Some(tree) = lock(tree).as_mut() {
+        apply(tree, &session);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Verb {
+    Copy,
+    Move,
+}
+
+/// MEGA アカウント 1 つ（＋ログインセッション 1 つ）を表すファイルシステム。
+pub struct MegaFileSystem {
+    client: Arc<MegaClient>,
+    /// ログイン名（メールアドレス）。ルートの表示名にする。
+    login: String,
+    tree: SharedTree,
+    ttl: Duration,
+    retired: AtomicBool,
+}
+
+impl MegaFileSystem {
+    pub fn new(client: Arc<MegaClient>, login: String) -> Self {
+        Self {
+            client,
+            login,
+            tree: Arc::new(Mutex::new(None)),
+            ttl: DEFAULT_TREE_TTL,
+            retired: AtomicBool::new(false),
+        }
+    }
+
+    /// ツリーを取り直すまでの時間を差し替える（テストで TTL を縮める・伸ばす）。
+    pub fn with_tree_ttl(mut self, ttl: Duration) -> Self {
+        self.ttl = ttl;
+        self
+    }
+
+    pub fn client(&self) -> &Arc<MegaClient> {
+        &self.client
+    }
+
+    pub fn login(&self) -> &str {
+        &self.login
+    }
+
+    // ─── 基盤 ────────────────────────────────────────────────────────
+
+    fn ensure_active(&self) -> Result<(), AppError> {
+        if self.retired.load(Ordering::Acquire) {
+            return Err(AppError::FileSystemRetired(format!(
+                "mega://{}",
+                self.login
+            )));
+        }
+        Ok(())
+    }
+
+    fn session(&self) -> Result<MegaSession, AppError> {
+        self.client.session().ok_or(AppError::Unauthorized)
+    }
+
+    /// 非同期の呼び出しを同期で待つ。無効化済みなら通信しない。
+    fn run<T: Send>(
+        &self,
+        future: impl Future<Output = Result<T, AppError>> + Send,
+    ) -> Result<T, AppError> {
+        self.ensure_active()?;
+        block_on_async(future).and_then(|r| r)
+    }
+
+    /// ツリーが未取得か古ければ取り直す。通信の間ロックは持たない。
+    fn ensure_fresh(&self) -> Result<(), AppError> {
+        self.ensure_active()?;
+        let fresh = lock(&self.tree)
+            .as_ref()
+            .is_some_and(|tree| tree.fetched_at.elapsed() < self.ttl);
+        if fresh {
+            return Ok(());
+        }
+        let raw = self.run(self.client.fetch_nodes(None))?;
+        let session = self.session()?;
+        *lock(&self.tree) = Some(MegaTree::from_fetch(raw, &session));
+        Ok(())
+    }
+
+    /// 最新のツリーに対して読み取りを行う。`f` の中で通信しないこと（ロックを持っている）。
+    fn with_tree<R>(
+        &self,
+        f: impl FnOnce(&MegaTree) -> Result<R, AppError>,
+    ) -> Result<R, AppError> {
+        self.ensure_fresh()?;
+        let guard = lock(&self.tree);
+        let tree = guard.as_ref().ok_or_else(|| {
+            AppError::InternalError("the MEGA node tree is not loaded".to_string().into())
+        })?;
+        f(tree)
+    }
+
+    fn apply_to_tree(&self, apply: impl FnOnce(&mut MegaTree, &MegaSession)) {
+        update_tree(&self.tree, &self.client, apply);
+    }
+
+    // ─── 照会 ────────────────────────────────────────────────────────
+
+    fn stat(&self, path: &Path) -> Result<FileItem, AppError> {
+        let normalized = normalized(path)?;
+        self.with_tree(|tree| {
+            let node = path::resolve(tree, path)?;
+            Ok(self.item_of(node, normalized))
+        })
+    }
+
+    /// ノードの一覧用の項目。ルートノードだけはログイン名を名前にする。
+    fn item_of(&self, node: &MegaNode, path: PathBuf) -> FileItem {
+        let mut item = node_item(node, path);
+        if node.kind == NodeKind::Root {
+            item.name = self.login.clone();
+        }
+        item
+    }
+
+    /// 読み取れるファイルノード（ファイルで、鍵が復号できているもの）。
+    fn file_for_read(&self, path: &Path) -> Result<(MegaNode, FileKey), AppError> {
+        let node = self.with_tree(|tree| path::resolve(tree, path).cloned())?;
+        if node.kind != NodeKind::File {
+            return Err(invalid_path(format!(
+                "{}: not a file",
+                path.to_string_lossy()
+            )));
+        }
+        match &node.key {
+            Some(NodeKey::File { key, .. }) => {
+                let key = *key;
+                Ok((node, key))
+            }
+            _ => Err(key_unavailable(&node)),
+        }
+    }
+
+    // ─── 書き込みの共通部 ────────────────────────────────────────────
+
+    /// アップロードを始める。`on_created` で新ノードをツリーへ反映し（上書きなら旧ノードを外し）、
+    /// `captured` があれば新ノードのハンドルを入れる。
+    fn start_writer(
+        &self,
+        target: UploadTarget,
+        size_hint: Option<u64>,
+        progress: Option<Arc<dyn Fn(u64) + Send + Sync>>,
+        cancel: Option<Arc<AtomicBool>>,
+        captured: Option<Arc<Mutex<Option<String>>>>,
+    ) -> Result<MegaWriter, AppError> {
+        self.ensure_active()?;
+        let tree = self.tree.clone();
+        let client = self.client.clone();
+        let replaced = target.overwrite.clone();
+        let on_created: OnCreated = Box::new(move |nodes: &[RawNode]| {
+            update_tree(&tree, &client, |tree, session| {
+                tree.insert_raw_nodes(nodes, session);
+                if let Some(old) = &replaced {
+                    tree.remove_subtree(old);
+                }
+            });
+            if let Some(slot) = &captured {
+                *slot.lock().unwrap_or_else(|e| e.into_inner()) =
+                    nodes.first().map(|n| n.h.clone());
+            }
+        });
+        MegaWriter::start(
+            self.client.clone(),
+            target,
+            size_hint,
+            progress,
+            cancel,
+            on_created,
+        )
+    }
+
+    /// 属性の `n` だけを差し替えて書き戻す（`a`）。ほかの属性（`c` など）は保つ。ハンドルは変わらない。
+    fn set_name(&self, node: &MegaNode, name: &str) -> Result<(), AppError> {
+        let key = node
+            .key
+            .as_ref()
+            .ok_or_else(|| key_unavailable(node))?
+            .attribute_key();
+        let mut attributes = match &node.attributes {
+            Some(value) if value.is_object() => value.clone(),
+            _ => json!({}),
+        };
+        attributes["n"] = Value::String(name.to_string());
+        let encrypted = b64_encode(&encrypt_attributes(&key, &attributes));
+        self.run(
+            self.client
+                .set_node_attributes(&node.handle, &encrypted, None),
+        )?;
+        self.apply_to_tree(|tree, _| {
+            tree.apply_attributes(&node.handle, attributes);
+        });
+        Ok(())
+    }
+
+    /// ノードをごみ箱へ移す（`m`）。
+    fn trash_node(&self, node: &MegaNode, rubbish: &str) -> Result<(), AppError> {
+        self.run(self.client.move_node(&node.handle, rubbish, None))?;
+        self.apply_to_tree(|tree, _| {
+            tree.apply_move(&node.handle, rubbish);
+        });
+        Ok(())
+    }
+
+    /// サーバー側コピー。`source` の配下ごと 1 回の `p` で `dest` の直下に作り、新しいトップを返す。
+    fn server_copy(&self, source: &str, dest: &str, name: &str) -> Result<RawNode, AppError> {
+        let master = self.session()?.master_key;
+        let nodes = self.with_tree(|tree| build_copy(tree, source, name, &master))?;
+        let created = self.run(self.client.put_nodes(dest, nodes, None))?;
+        self.apply_to_tree(|tree, session| tree.insert_raw_nodes(&created, session));
+        created
+            .iter()
+            .find(|n| n.p == dest)
+            .or_else(|| created.first())
+            .cloned()
+            .ok_or_else(|| {
+                AppError::MegaError("p: the server did not return the copied node".to_string())
+            })
+    }
+
+    /// 1 項目を転送する。`Ok(false)` は Skip。着地のあとの段階が失敗したときは、着地物が残って
+    /// いることを伝える。
+    fn transfer_one(
+        &self,
+        conflict: &mut ConflictResolver,
+        verb: Verb,
+        src: &Path,
+        dest: &Path,
+        name: &str,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<bool, AppError> {
+        let dest_norm = normalized(dest)?;
+        // **自分自身・自分の配下への転送を弾く。衝突確認より前で、API を送る前に。** 自分自身への
+        // 移動を上書きと読むと出所を消し、配下へのコピーは自分の中へ増殖する。
+        let analysis = self.with_tree(|tree| {
+            let source = path::resolve(tree, src)?.clone();
+            ensure_item(&source, src)?;
+            let target = container(tree, dest)?.clone();
+            if source.kind == NodeKind::Folder
+                && (target.handle == source.handle
+                    || tree.is_ancestor(&source.handle, &target.handle))
+            {
+                return Err(invalid_path(format!(
+                    "cannot copy or move {} into itself",
+                    src.to_string_lossy()
+                )));
+            }
+            let same_parent = source.parent.as_deref() == Some(target.handle.as_str());
+            if same_parent && source.name.as_deref() == Some(name) {
+                return Err(invalid_path(format!(
+                    "cannot copy or move {} onto itself",
+                    src.to_string_lossy()
+                )));
+            }
+            let existing = tree
+                .children_named(&target.handle, name, |a, b| a == b)
+                .into_iter()
+                .find(|n| n.handle != source.handle)
+                .cloned();
+            Ok((source, target, same_parent, existing))
+        })?;
+        let (source, target, same_parent, existing) = analysis;
+
+        let mut final_name = name.to_string();
+        let mut overwriting: Option<MegaNode> = None;
+        if let Some(existing) = existing {
+            let info = if conflict.needs_conflict_info() {
+                let source_item = node_item(&source, src.to_path_buf());
+                let existing_item =
+                    node_item(&existing, child_boundary(&dest_norm, &existing.handle));
+                ConflictInfo::new(
+                    name,
+                    ConflictSide::of(&source_item),
+                    ConflictSide::of(&existing_item),
+                )
+                .with_dest_name(display_name(&existing))
+            } else {
+                ConflictInfo::named(name)
+            };
+            match conflict.resolve(&info) {
+                ConflictResolution::Skip => return Ok(false),
+                ConflictResolution::Cancel => return Err(AppError::OperationCancelled),
+                ConflictResolution::Overwrite => {
+                    // フォルダーが絡む上書きは、既存の中身ごと消すことになり Explorer の
+                    // 「マージして 1 件ずつ尋ねる」と結果が別物になる（Seafile / S3 と同じ判断）。
+                    if source.kind == NodeKind::Folder || existing.kind == NodeKind::Folder {
+                        return Err(AppError::OverwriteUnsupported(name.to_string()));
+                    }
+                    overwriting = Some(existing);
+                }
+                ConflictResolution::KeepBoth => {
+                    final_name = self.with_tree(|tree| {
+                        Ok(resolve_duplicate_name(name, |candidate| {
+                            name_taken(tree, &target.handle, candidate, None)
+                        }))
+                    })?;
+                }
+            }
+        }
+        if is_cancelled(cancel) {
+            return Err(AppError::OperationCancelled);
+        }
+
+        // 着地。宛先に同名があってもサーバーは拒まない（実測）ので、上書きでも既存はまだ無傷。
+        match verb {
+            Verb::Copy => {
+                self.server_copy(&source.handle, &target.handle, &final_name)?;
+            }
+            Verb::Move => {
+                // 同じ親の中の移動は改名だけで足りる（`m` を送っても親は変わらない）。
+                if !same_parent {
+                    self.run(self.client.move_node(&source.handle, &target.handle, None))?;
+                    self.apply_to_tree(|tree, _| {
+                        tree.apply_move(&source.handle, &target.handle);
+                    });
+                }
+                if source.name.as_deref() != Some(final_name.as_str()) {
+                    self.set_name(&source, &final_name).map_err(|e| {
+                        landed_remains(&source.handle, "renaming it to the target name", &e)
+                    })?;
+                }
+            }
+        }
+
+        // 着地物が無事に在る**今**初めて古い宛先をごみ箱へ移す。
+        if let Some(old) = overwriting {
+            let rubbish = self.with_tree(rubbish_of)?;
+            self.trash_node(&old, &rubbish).map_err(|e| {
+                landed_remains(
+                    &old.handle,
+                    "moving the existing file to the rubbish bin to overwrite it",
+                    &e,
+                )
+            })?;
+        }
+        Ok(true)
+    }
+
+    /// copy / move の共通ボディ。実宛先は捕捉しない（呼び出し側は空の実績を返す）。
+    #[allow(clippy::too_many_arguments)]
+    fn transfer_items(
+        &self,
+        srcs: &[PathBuf],
+        dest_names: Option<&[Option<String>]>,
+        dest: &Path,
+        conflict: &mut ConflictResolver,
+        verb: Verb,
+        progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        cancellation_token: Option<&AtomicBool>,
+        sent: &mut Vec<PathBuf>,
+    ) -> Result<(), AppError> {
+        // 宛先がフォルダーであることを先に確かめる（1 件目の前に失敗させる）。
+        self.with_tree(|tree| container(tree, dest).map(|_| ()))?;
+        let total = srcs.len();
+        for (i, src) in srcs.iter().enumerate() {
+            if is_cancelled(cancellation_token) {
+                return Err(AppError::OperationCancelled);
+            }
+            // 宛先で名乗る名前（#1479）。衝突検出・「両方残す」・自己転送のガードがすべてこれで決まる。
+            let source_name = self.with_tree(|tree| {
+                let node = path::resolve(tree, src)?;
+                ensure_item(node, src)?;
+                Ok(display_name(node))
+            })?;
+            let name = dest_name_at(dest_names, i, &source_name);
+            if self.transfer_one(conflict, verb, src, dest, &name, cancellation_token)? {
+                // 実際に送った項目だけ控える（スキップは入らない。#1387）。
+                sent.push(src.clone());
+                emit_progress(progress_callback, &name, i, total);
+            }
+        }
+        Ok(())
+    }
+
+    /// 1 項目を削除する。`permanent` ならごみ箱を経由せず `d`、そうでなければごみ箱へ `m`。
+    fn delete_one(&self, path: &Path, permanent: bool) -> Result<(), AppError> {
+        let (node, rubbish) = self.with_tree(|tree| {
+            let node = path::resolve(tree, path)?.clone();
+            ensure_item(&node, path)?;
+            let rubbish = if permanent {
+                String::new()
+            } else {
+                rubbish_of(tree)?
+            };
+            Ok((node, rubbish))
+        })?;
+        if permanent {
+            self.run(self.client.delete_node(&node.handle, None))?;
+            self.apply_to_tree(|tree, _| {
+                tree.remove_subtree(&node.handle);
+            });
+            Ok(())
+        } else {
+            self.trash_node(&node, &rubbish)
+        }
+    }
+
+    /// 失敗しても消せた分の実績を返す削除のループ（#1764）。
+    fn delete_loop(
+        &self,
+        paths: &[PathBuf],
+        permanent: bool,
+        progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        cancellation_token: Option<&AtomicBool>,
+    ) -> (DeleteOutcome, Result<(), AppError>) {
+        let mut deleted: Vec<PathBuf> = Vec::new();
+        let result = (|| -> Result<(), AppError> {
+            let total = paths.len();
+            for (i, path) in paths.iter().enumerate() {
+                if is_cancelled(cancellation_token) {
+                    return Err(AppError::OperationCancelled);
+                }
+                // 名前は消す前に引く（消したあとは境界パスが解けない）。
+                let name = self.get_display_name(path).unwrap_or_default();
+                self.delete_one(path, permanent)?;
+                deleted.push(path.clone());
+                emit_progress(progress_callback, &name, i, total);
+            }
+            Ok(())
+        })();
+        (
+            DeleteOutcome::without_material(paths, deleted, false, &result),
+            result,
+        )
+    }
+}
+
+// ─── 部品 ────────────────────────────────────────────────────────────────
+
+fn is_cancelled(token: Option<&AtomicBool>) -> bool {
+    token.is_some_and(|t| t.load(Ordering::Relaxed))
+}
+
+fn invalid_path(message: String) -> AppError {
+    AppError::InvalidPath(message.into())
+}
+
+fn unsupported(message: &str) -> AppError {
+    AppError::Io(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        message.to_string(),
+    ))
+}
+
+/// 鍵が復号できていないノード（共有ノードなど）。
+fn key_unavailable(node: &MegaNode) -> AppError {
+    AppError::MegaError(format!(
+        "the key of node {} could not be decrypted",
+        node.handle
+    ))
+}
+
+/// 着地後の段階が失敗したときの報告。着地物がサーバー上に残っていることを伝える。
+fn landed_remains(handle: &str, step: &str, cause: &AppError) -> AppError {
+    AppError::Io(std::io::Error::other(format!(
+        "{step} failed: {cause}; the transferred item remains on the server (node {handle})"
+    )))
+}
+
+/// 境界パスを正規の形（`/` 区切り・先頭 `/`）にする。ハンドルの形でない区間は `InvalidPath`。
+fn normalized(path: &Path) -> Result<PathBuf, AppError> {
+    Ok(boundary_from_chain(&parse_boundary(path)?))
+}
+
+/// ファイルかフォルダー（ルート・Vault・ごみ箱ではない）か。
+fn ensure_item(node: &MegaNode, path: &Path) -> Result<(), AppError> {
+    match node.kind {
+        NodeKind::File | NodeKind::Folder => Ok(()),
+        _ => Err(invalid_path(format!(
+            "{}: not a file or a folder",
+            path.to_string_lossy()
+        ))),
+    }
+}
+
+/// 子を持てるノード（フォルダー・ルート）。
+fn container<'a>(tree: &'a MegaTree, path: &Path) -> Result<&'a MegaNode, AppError> {
+    let node = path::resolve(tree, path)?;
+    if !node.kind.is_container() {
+        return Err(invalid_path(format!(
+            "{}: not a folder",
+            path.to_string_lossy()
+        )));
+    }
+    Ok(node)
+}
+
+fn rubbish_of(tree: &MegaTree) -> Result<String, AppError> {
+    tree.rubbish_handle()
+        .map(str::to_string)
+        .ok_or_else(|| AppError::MegaError("the account has no rubbish bin node".to_string()))
+}
+
+/// `parent` の直下に `name`（大小を区別する完全一致）が既にあるか。`except` は数えないノード。
+fn name_taken(tree: &MegaTree, parent: &str, name: &str, except: Option<&str>) -> bool {
+    tree.children_named(parent, name, |a, b| a == b)
+        .iter()
+        .any(|n| Some(n.handle.as_str()) != except)
+}
+
+fn node_time(node: &MegaNode) -> Option<SystemTime> {
+    let secs = node.mtime.unwrap_or(node.created);
+    u64::try_from(secs)
+        .ok()
+        .filter(|s| *s > 0)
+        .map(|s| UNIX_EPOCH + Duration::from_secs(s))
+}
+
+/// ノードの一覧用の項目。更新日時は `mtime`（属性 `c`）が無ければ作成時刻。
+fn node_item(node: &MegaNode, path: PathBuf) -> FileItem {
+    let (file_type, size) = if node.kind == NodeKind::File {
+        (FileType::File, node.size)
+    } else {
+        (FileType::Directory, 0)
+    };
+    let mut item = FileItem::new(
+        display_name(node),
+        path,
+        file_type,
+        size,
+        node_time(node),
+        0,
+    );
+    item.created = u64::try_from(node.created)
+        .ok()
+        .filter(|s| *s > 0)
+        .map(|s| UNIX_EPOCH + Duration::from_secs(s));
+    item
+}
+
+/// 新しいフォルダーの `p` のノード（乱数の鍵・属性 `{"n": 名前}`・マスター鍵で包んだ鍵）。
+fn new_folder_node(master: &[u8; 16], name: &str) -> Result<Value, AppError> {
+    let key: [u8; 16] = rand::random();
+    let mut wrapped = key;
+    aes_ecb_encrypt(master, &mut wrapped)?;
+    Ok(json!({
+        "h": NEW_NODE_PLACEHOLDER,
+        "t": 1,
+        "a": b64_encode(&encrypt_attributes(&key, &json!({ "n": name }))),
+        "k": b64_encode(&wrapped),
+    }))
+}
+
+/// サーバー側コピーの `p` のノード列を組む（SDK `TreeProcCopy` / `putnodes_prepareCopy`）。
+///
+/// - 先頭がトップ（`p` 無し）で、親は子より前。配下の要素は `p` に**元の親のハンドル**を付ける
+///   （`h` は元のハンドルで、サーバーが新ノードへ振り直す。階層の対応づけに使われる）。
+/// - ファイルは**同じノード鍵**（32 バイト）をマスター鍵で包み直し、属性を同じ鍵で暗号化し直す。
+/// - フォルダーは**新しい乱数の鍵**。属性は新しい鍵で暗号化し直す。
+/// - トップの名前は `name` に差し替える。属性 `rr`（共有の復元用）は SDK と同じく落とす。
+/// - 鍵が復号できていないノードが 1 つでもあれば全体を失敗にする（SDK も `API_EKEY` で中止する）。
+fn build_copy(
+    tree: &MegaTree,
+    root: &str,
+    name: &str,
+    master: &[u8; 16],
+) -> Result<Vec<Value>, AppError> {
+    let mut out = Vec::new();
+    let mut stack = vec![(root.to_string(), true)];
+    while let Some((handle, top)) = stack.pop() {
+        let node = tree.get(&handle).ok_or_else(|| {
+            AppError::PathNotFound(format!("MEGA node {handle} is no longer in the tree"))
+        })?;
+        let (secret, attribute_key, t): (Vec<u8>, [u8; 16], i64) = match (&node.kind, &node.key) {
+            (NodeKind::File, Some(NodeKey::File { packed, key })) => {
+                (packed.to_vec(), key.aes_key, 0)
+            }
+            (NodeKind::Folder, Some(NodeKey::Folder(_))) => {
+                let key: [u8; 16] = rand::random();
+                (key.to_vec(), key, 1)
+            }
+            _ => return Err(key_unavailable(node)),
+        };
+        let mut attributes = match &node.attributes {
+            Some(value) if value.is_object() => value.clone(),
+            _ => json!({}),
+        };
+        if let Some(map) = attributes.as_object_mut() {
+            map.remove("rr");
+        }
+        if top {
+            attributes["n"] = Value::String(name.to_string());
+        }
+        let mut wrapped = secret;
+        aes_ecb_encrypt(master, &mut wrapped)?;
+        let mut entry = json!({
+            "h": node.handle,
+            "t": t,
+            "a": b64_encode(&encrypt_attributes(&attribute_key, &attributes)),
+            "k": b64_encode(&wrapped),
+        });
+        if !top && let Some(parent) = &node.parent {
+            entry["p"] = Value::String(parent.clone());
+        }
+        out.push(entry);
+        if node.kind == NodeKind::Folder {
+            // スタックなので逆順に積み、取り出しで元の兄弟の並びになるようにする。
+            for child in tree.children(&handle).into_iter().rev() {
+                if matches!(child.kind, NodeKind::File | NodeKind::Folder) {
+                    stack.push((child.handle.clone(), false));
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// 件数ベースの進捗を通知する（サーバー内の操作はバイト進捗を持たないため 0 を入れる）。
+fn emit_progress(
+    callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+    name: &str,
+    index: usize,
+    total: usize,
+) {
+    if let Some(cb) = callback {
+        cb(ProgressInfo {
+            total_items: total,
+            processed_items: index + 1,
+            total_bytes: 0,
+            processed_bytes: 0,
+            current_item_name: name.to_string(),
+            byte_scope: ByteProgressScope::Item,
+        });
+    }
+}
+
+// ─── FileSystem トレイト実装 ───────────────────────────────────────────────
+
+impl FileSystem for MegaFileSystem {
+    fn list_directory(
+        &self,
+        path: &Path,
+        sink: &mut dyn ListingSink,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(), AppError> {
+        if is_cancelled(cancel) {
+            return Err(AppError::OperationCancelled);
+        }
+        let base = normalized(path)?;
+        let items = self.with_tree(|tree| {
+            let node = container(tree, path)?;
+            Ok(tree
+                .children(&node.handle)
+                .into_iter()
+                .filter(|child| matches!(child.kind, NodeKind::File | NodeKind::Folder))
+                .map(|child| node_item(child, child_boundary(&base, &child.handle)))
+                .collect::<Vec<_>>())
+        })?;
+        if is_cancelled(cancel) {
+            return Err(AppError::OperationCancelled);
+        }
+        sink.push_batch(items);
+        Ok(())
+    }
+
+    fn exists(&self, path: &Path) -> bool {
+        self.try_exists(path).unwrap_or(false)
+    }
+
+    /// 「確認できなかった」を「存在しない」に潰さない（#2139）。`PathNotFound` と、ハンドルの形でない
+    /// 区間（`InvalidPath`。ジョブ層が新規ファイルの宛先を `親の連鎖/名前` で合成して尋ねる）だけが
+    /// `Ok(false)`。通信失敗・認証切れは `Err` のまま上げる。
+    fn try_exists(&self, path: &Path) -> Result<bool, AppError> {
+        match self.stat(path) {
+            Ok(_) => Ok(true),
+            Err(AppError::PathNotFound(_) | AppError::InvalidPath(_)) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// MEGA は大小を区別する（`a.txt` と `A.txt` は別名。同名も共存する）。
+    fn name_equivalence(&self) -> NameEquivalence {
+        NameEquivalence::Exact
+    }
+
+    fn list_drives(&self) -> Result<Vec<String>, AppError> {
+        Ok(Vec::new())
+    }
+
+    fn get_item(&self, path: &Path) -> Result<FileItem, AppError> {
+        self.stat(path)
+    }
+
+    /// ノードの名前（ルートはログイン名）。表示のたびに通信しないよう**取得済みのツリーだけ**を引く
+    /// （未取得なら既定の表示＝ハンドルへ落とす）。
+    fn get_display_name(&self, path: &Path) -> Option<String> {
+        let guard = lock(&self.tree);
+        let tree = guard.as_ref()?;
+        let node = path::resolve(tree, path).ok()?;
+        Some(if node.kind == NodeKind::Root {
+            self.login.clone()
+        } else {
+            display_name(node)
+        })
+    }
+
+    fn open_read(&self, path: &Path) -> Result<Box<dyn Read + Send>, AppError> {
+        let (node, key) = self.file_for_read(path)?;
+        open_reader(&self.client, &node.handle, key, node.size, None)
+    }
+
+    /// 先頭 `limit` バイトの範囲だけを取る（MAC は照合できないので照合しない）。
+    fn open_read_bounded(
+        &self,
+        path: &Path,
+        limit: u64,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Box<dyn Read + Send>, AppError> {
+        if is_cancelled(cancel) {
+            return Err(AppError::OperationCancelled);
+        }
+        let (node, key) = self.file_for_read(path)?;
+        open_reader(&self.client, &node.handle, key, node.size, Some(limit))
+    }
+
+    fn as_writable(&self) -> Option<&dyn WritableFileSystem> {
+        Some(self)
+    }
+
+    /// 無効化する（#1593）。セッション（マスター鍵）をクライアントが保持しているので、キャッシュから
+    /// 外したあともタブや実行中ジョブが掴んだ `Arc` で操作を続けられてしまうのを塞ぐ。取得済みの
+    /// ツリー（復号済みの名前・鍵）も捨てる。
+    fn retire(&self) {
+        self.retired.store(true, Ordering::Release);
+        *lock(&self.tree) = None;
+    }
+}
+
+// ─── WritableFileSystem トレイト実装 ──────────────────────────────────────
+
+impl WritableFileSystem for MegaFileSystem {
+    /// `parent_path` の直下に `name` のフォルダーを作る。
+    ///
+    /// サーバーは同名のフォルダーを拒まない（実測）ので、同名があれば `p` を送らず `AlreadyExists`。
+    fn create_dir_impl(
+        &self,
+        parent_path: &Path,
+        name: &str,
+        _owner: Option<isize>,
+    ) -> Result<PathBuf, AppError> {
+        let parent_norm = normalized(parent_path)?;
+        let parent = self.with_tree(|tree| {
+            let parent = container(tree, parent_path)?;
+            if name_taken(tree, &parent.handle, name, None) {
+                return Err(AppError::AlreadyExists(
+                    child_boundary(&parent_norm, name)
+                        .to_string_lossy()
+                        .into_owned(),
+                ));
+            }
+            Ok(parent.handle.clone())
+        })?;
+        let master = self.session()?.master_key;
+        let created = self.run(self.client.put_nodes(
+            &parent,
+            vec![new_folder_node(&master, name)?],
+            None,
+        ))?;
+        self.apply_to_tree(|tree, session| tree.insert_raw_nodes(&created, session));
+        let folder = created
+            .iter()
+            .find(|n| n.p == parent)
+            .or_else(|| created.first())
+            .ok_or_else(|| {
+                AppError::MegaError("p: the server did not return the new folder".to_string())
+            })?;
+        Ok(child_boundary(&parent_norm, &folder.h))
+    }
+
+    /// 空のノードを作ってから中身を書くことはできない（アップロード完了トークンが要る）。ジョブ層は
+    /// 新規ファイルを `親の連鎖/名前` で合成して [`open_write`](Self::open_write) に渡す。
+    fn requires_create_before_write(&self) -> bool {
+        false
+    }
+
+    fn supports_native_transfer(&self) -> bool {
+        // 同じアカウント内ならサーバー側のコピー（`p`）・移動（`m`）で済む。
+        true
+    }
+
+    /// 事前確認で同名を避け、作るのは常に**新しい別ノード**（`ov` を使わない）。競争で同名が
+    /// 現れても既存は変わらない（同名が並ぶ点は検証側が `Ambiguous` で扱う）。
+    fn supports_exclusive_create(&self) -> bool {
+        true
+    }
+
+    /// `p` の `ov` を使わない 0 バイトのアップロードで作る。戻り値は新ノードの境界パス。
+    fn create_file(
+        &self,
+        parent_path: &Path,
+        base_name: &str,
+        _owner: Option<isize>,
+    ) -> Result<PathBuf, AppError> {
+        let parent_norm = normalized(parent_path)?;
+        let parent = self.with_tree(|tree| {
+            let parent = container(tree, parent_path)?;
+            if name_taken(tree, &parent.handle, base_name, None) {
+                return Err(AppError::AlreadyExists(
+                    child_boundary(&parent_norm, base_name)
+                        .to_string_lossy()
+                        .into_owned(),
+                ));
+            }
+            Ok(parent.handle.clone())
+        })?;
+        let target = UploadTarget {
+            parent,
+            name: base_name.to_string(),
+            overwrite: None,
+            master_key: self.session()?.master_key,
+        };
+        let captured: Arc<Mutex<Option<String>>> = Arc::default();
+        let mut writer = self.start_writer(target, Some(0), None, None, Some(captured.clone()))?;
+        writer.flush().map_err(AppError::Io)?;
+        let handle = captured
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .ok_or_else(|| {
+                AppError::MegaError("p: the server did not return the new file".to_string())
+            })?;
+        Ok(child_boundary(&parent_norm, &handle))
+    }
+
+    /// 改名。属性の JSON は保ったまま `n` だけを差し替えて `a` で書き戻す。**ハンドルは変わらない**
+    /// ので、戻りのパスも同じ。
+    ///
+    /// サーバーは兄弟との同名を拒まない（実測）ので、自分以外の兄弟に同名があれば `AlreadyExists`。
+    /// 大小だけの改名（`a.txt` → `A.txt`）は完全一致の比較で別名。現名と同じ名前への改名は何もしない。
+    fn rename(&self, target: &Path, new_name: &str, _owner: Option<isize>) -> Result<(), AppError> {
+        let node = self.with_tree(|tree| {
+            let node = path::resolve(tree, target)?.clone();
+            ensure_item(&node, target)?;
+            if node.name.as_deref() == Some(new_name) {
+                return Ok(None);
+            }
+            let parent = node.parent.as_deref().ok_or_else(|| {
+                invalid_path(format!("{}: has no parent", target.to_string_lossy()))
+            })?;
+            if name_taken(tree, parent, new_name, Some(&node.handle)) {
+                return Err(AppError::AlreadyExists(new_name.to_string()));
+            }
+            Ok(Some(node))
+        })?;
+        match node {
+            Some(node) => self.set_name(&node, new_name),
+            None => Ok(()),
+        }
+    }
+
+    /// 削除物は**ごみ箱へ移す**。ごみ箱内のパスは名指しできない（Cloud Drive の境界パスに載らない）
+    /// ので空 `Vec` を返し、非可逆（Undo 対象外）にする。
+    fn delete_items(
+        &self,
+        paths: &[PathBuf],
+        names: Option<&[String]>,
+        owner: Option<isize>,
+        progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        cancellation_token: Option<&AtomicBool>,
+    ) -> Result<Vec<TrashedItem>, AppError> {
+        self.delete_items_partial(paths, names, owner, progress_callback, cancellation_token)
+            .1
+            .map(|()| Vec::new())
+    }
+
+    /// 失敗しても消せた分の実績を返す（#1764）。1 件ずつ移すので途中で落ちてもそこまでは移っている。
+    fn delete_items_partial(
+        &self,
+        paths: &[PathBuf],
+        _names: Option<&[String]>,
+        _owner: Option<isize>,
+        progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        cancellation_token: Option<&AtomicBool>,
+    ) -> (DeleteOutcome, Result<(), AppError>) {
+        self.delete_loop(paths, false, progress_callback, cancellation_token)
+    }
+
+    /// `d` はごみ箱を経由せず復元できない。
+    fn supports_permanent_delete(&self) -> bool {
+        true
+    }
+
+    fn delete_items_permanently(
+        &self,
+        paths: &[PathBuf],
+        names: Option<&[String]>,
+        owner: Option<isize>,
+        progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        cancellation_token: Option<&AtomicBool>,
+    ) -> Result<(), AppError> {
+        self.delete_items_permanently_partial(
+            paths,
+            names,
+            owner,
+            progress_callback,
+            cancellation_token,
+        )
+        .1
+    }
+
+    /// `delete_items_partial` と対で override する（#1764 の対の規約）。既定の委譲先は
+    /// `delete_items_permanently` で、ごみ箱送りに化けない。
+    fn delete_items_permanently_partial(
+        &self,
+        paths: &[PathBuf],
+        _names: Option<&[String]>,
+        _owner: Option<isize>,
+        progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        cancellation_token: Option<&AtomicBool>,
+    ) -> (DeleteOutcome, Result<(), AppError>) {
+        self.delete_loop(paths, true, progress_callback, cancellation_token)
+    }
+
+    /// 宛先の直下で `name` に一致する子のうち**先頭**の境界パス（同名が複数あるときは先頭。MEGA は
+    /// 同名を許す）。無ければ `None`。宛先フォルダーが無いときも `None`。
+    fn resolve_existing(&self, dir: &Path, name: &str) -> Result<Option<PathBuf>, AppError> {
+        let base = normalized(dir)?;
+        let found = self.with_tree(|tree| {
+            let node = path::resolve(tree, dir)?;
+            Ok(tree
+                .children_named(&node.handle, name, |a, b| a == b)
+                .first()
+                .map(|n| n.handle.clone()))
+        });
+        match found {
+            Ok(handle) => Ok(handle.map(|h| child_boundary(&base, &h))),
+            Err(AppError::PathNotFound(_)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn copy_items(
+        &self,
+        srcs: &[PathBuf],
+        _names: Option<&[String]>,
+        dest_names: Option<&[Option<String>]>,
+        dest: &Path,
+        _owner: Option<isize>,
+        conflict: &mut ConflictResolver,
+        progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        cancellation_token: Option<&AtomicBool>,
+    ) -> Result<Vec<TransferDest>, AppError> {
+        self.transfer_items(
+            srcs,
+            dest_names,
+            dest,
+            conflict,
+            Verb::Copy,
+            progress_callback,
+            cancellation_token,
+            &mut Vec::new(),
+        )
+        .map(|()| Vec::new())
+    }
+
+    fn move_items(
+        &self,
+        srcs: &[PathBuf],
+        _names: Option<&[String]>,
+        dest_names: Option<&[Option<String>]>,
+        dest: &Path,
+        _owner: Option<isize>,
+        conflict: &mut ConflictResolver,
+        progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        cancellation_token: Option<&AtomicBool>,
+    ) -> Result<Vec<TransferDest>, AppError> {
+        self.transfer_items(
+            srcs,
+            dest_names,
+            dest,
+            conflict,
+            Verb::Move,
+            progress_callback,
+            cancellation_token,
+            &mut Vec::new(),
+        )
+        .map(|()| Vec::new())
+    }
+
+    fn copy_items_partial(
+        &self,
+        srcs: &[PathBuf],
+        _names: Option<&[String]>,
+        dest_names: Option<&[Option<String>]>,
+        dest: &Path,
+        _owner: Option<isize>,
+        conflict: &mut ConflictResolver,
+        progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        cancellation_token: Option<&AtomicBool>,
+        _collect_verify_pairs: bool,
+    ) -> (NativeCopyOutcome, Result<(), AppError>) {
+        let mut server_copied = Vec::new();
+        let result = self.transfer_items(
+            srcs,
+            dest_names,
+            dest,
+            conflict,
+            Verb::Copy,
+            progress_callback,
+            cancellation_token,
+            &mut server_copied,
+        );
+        // サーバー内コピーなので着地は名指さない。実際に送った項目だけを報せる（#1387）。
+        (
+            NativeCopyOutcome {
+                server_copied: Some(server_copied),
+                ..NativeCopyOutcome::default()
+            },
+            result,
+        )
+    }
+
+    fn move_items_partial(
+        &self,
+        srcs: &[PathBuf],
+        _names: Option<&[String]>,
+        dest_names: Option<&[Option<String>]>,
+        dest: &Path,
+        _owner: Option<isize>,
+        conflict: &mut ConflictResolver,
+        progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        cancellation_token: Option<&AtomicBool>,
+    ) -> (NativeCopyOutcome, Result<(), AppError>) {
+        let result = self.transfer_items(
+            srcs,
+            dest_names,
+            dest,
+            conflict,
+            Verb::Move,
+            progress_callback,
+            cancellation_token,
+            &mut Vec::new(),
+        );
+        (NativeCopyOutcome::default(), result)
+    }
+
+    /// `dest_dir` の直下に `new_name` で複製する（サーバー側コピー）。宛先に同名があれば
+    /// `AlreadyExists`。戻りは新ノードの境界パス。
+    fn duplicate_item(
+        &self,
+        src: &Path,
+        dest_dir: &Path,
+        new_name: &str,
+        _owner: Option<isize>,
+        cancellation_token: Option<&AtomicBool>,
+    ) -> (Option<PathBuf>, Result<(), AppError>) {
+        let prepared = (|| -> Result<(MegaNode, MegaNode, PathBuf), AppError> {
+            let dest_norm = normalized(dest_dir)?;
+            self.with_tree(|tree| {
+                let source = path::resolve(tree, src)?.clone();
+                ensure_item(&source, src)?;
+                let target = container(tree, dest_dir)?.clone();
+                if source.kind == NodeKind::Folder
+                    && (target.handle == source.handle
+                        || tree.is_ancestor(&source.handle, &target.handle))
+                {
+                    return Err(invalid_path(format!(
+                        "cannot duplicate {} into itself",
+                        src.to_string_lossy()
+                    )));
+                }
+                if name_taken(tree, &target.handle, new_name, None) {
+                    return Err(AppError::AlreadyExists(
+                        child_boundary(&dest_norm, new_name)
+                            .to_string_lossy()
+                            .into_owned(),
+                    ));
+                }
+                Ok((source, target, dest_norm))
+            })
+        })();
+        let (source, target, dest_norm) = match prepared {
+            Ok(p) => p,
+            Err(e) => return (None, Err(e)),
+        };
+        if is_cancelled(cancellation_token) {
+            return (None, Err(AppError::OperationCancelled));
+        }
+        match self.server_copy(&source.handle, &target.handle, new_name) {
+            Ok(top) => (Some(child_boundary(&dest_norm, &top.h)), Ok(())),
+            Err(e) => (None, Err(e)),
+        }
+    }
+
+    /// MEGA は項目の更新日時を API で設定できない（`mtime` は内容のフィンガープリントに入る）。
+    fn update_timestamps(
+        &self,
+        _path: &Path,
+        _created: Option<SystemTime>,
+        _modified: Option<SystemTime>,
+        _accessed: Option<SystemTime>,
+        _owner: Option<isize>,
+    ) -> Result<(), AppError> {
+        Err(unsupported(
+            "MEGA does not allow the modification time of an item to be set",
+        ))
+    }
+
+    fn set_attributes(&self, _path: &Path, _attributes: u32) -> Result<(), AppError> {
+        Err(unsupported(
+            "MEGA does not support changing file attributes",
+        ))
+    }
+
+    /// 書き込み先の境界パスを [`path::resolve_for_write`] で解く。
+    ///
+    /// - 既存のファイル（ハンドルの区間）なら**上書き**: `p` の `ov` に旧ハンドルを載せ、親と名前は
+    ///   旧ノードのものを引き継ぐ。完了後は旧ノードがツリーから消え、新ノードが現れる。
+    /// - 親の連鎖 + 新しい名前なら新規。**同名の既存があっても上書きしない**（ジョブ層は
+    ///   [`resolve_existing`](Self::resolve_existing) で既存のハンドルを引いてから渡す）。
+    /// - フォルダーを指していれば `InvalidPath`。
+    ///
+    /// `flush` で初めてノードになる（[`MegaWriter`] の doc）。
+    fn open_write(
+        &self,
+        path: &Path,
+        size_hint: Option<u64>,
+        progress_callback: Option<Arc<dyn Fn(u64) + Send + Sync>>,
+        cancellation_token: Option<Arc<AtomicBool>>,
+    ) -> Result<Box<dyn Write + Send>, AppError> {
+        let master_key = self.session()?.master_key;
+        let target = self.with_tree(|tree| match path::resolve_for_write(tree, path)? {
+            WriteTarget::Existing(node) => {
+                if node.kind != NodeKind::File {
+                    return Err(invalid_path(format!(
+                        "{}: not a file",
+                        path.to_string_lossy()
+                    )));
+                }
+                let parent = node.parent.clone().ok_or_else(|| {
+                    invalid_path(format!("{}: has no parent", path.to_string_lossy()))
+                })?;
+                let name = node.name.clone().ok_or_else(|| {
+                    AppError::MegaError(format!(
+                        "the name of node {} could not be decrypted",
+                        node.handle
+                    ))
+                })?;
+                Ok(UploadTarget {
+                    parent,
+                    name,
+                    overwrite: Some(node.handle.clone()),
+                    master_key,
+                })
+            }
+            WriteTarget::New { parent, name } => Ok(UploadTarget {
+                parent: parent.handle.clone(),
+                name,
+                overwrite: None,
+                master_key,
+            }),
+        })?;
+        let writer = self.start_writer(
+            target,
+            size_hint,
+            progress_callback,
+            cancellation_token,
+            None,
+        )?;
+        Ok(Box::new(writer))
+    }
+}
+
+#[cfg(test)]
+#[path = "filesystem_tests.rs"]
+mod tests;
