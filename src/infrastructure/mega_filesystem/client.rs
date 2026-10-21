@@ -835,10 +835,11 @@ impl MegaClient {
 
     // ─── ノード ──────────────────────────────────────────────────────
 
-    /// ノードツリー全体を取得する（`f`: `c` = 1, `r` = 1, `ca` = 1）。
+    /// ノードツリー全体を取得する（`f`: `c` = 1, `r` = 1）。`ca` = 1 は付けない: サーバー側の
+    /// キャッシュを許す引数で、直前に作ったノードが載らない古いツリーが返る（実測）。
     pub async fn fetch_nodes(&self, cancel: Option<&AtomicBool>) -> Result<RawFetch> {
         let response = self
-            .api_one(json!({"a": "f", "c": 1, "r": 1, "ca": 1}), "f", cancel)
+            .api_one(json!({"a": "f", "c": 1, "r": 1}), "f", cancel)
             .await?;
         let nodes = response
             .get("f")
@@ -898,7 +899,8 @@ impl MegaClient {
             .ok_or_else(|| invalid("u: no upload URL"))
     }
 
-    /// ノードを作る（`p`: `t`, `n`, `sm` = 1, `v` = 4）。`nodes` は SDK の `n` 配列の要素
+    /// ノードを作る（`p`: `t`, `n`, `sm` = 1）。`v` = 4 は付けない: 応答が `{"e":[],"fh":[]}` の形に
+    /// なり新ノードが返らない（実測）。`nodes` は SDK の `n` 配列の要素
     /// （`h` = アップロードトークン / `t` / `a` / `k` …）で、組み立ては呼び出し側。応答 `f` の
     /// 新ノードを返す。`e`（ノードごとの失敗。配列 `[-9]` または疎なオブジェクト `{"1":-9}`）に
     /// 負数があれば、最初のものをエラーにする。
@@ -908,7 +910,7 @@ impl MegaClient {
         nodes: Vec<Value>,
         cancel: Option<&AtomicBool>,
     ) -> Result<Vec<RawNode>> {
-        let command = json!({"a": "p", "t": parent, "n": nodes, "sm": 1, "v": 4});
+        let command = json!({"a": "p", "t": parent, "n": nodes, "sm": 1});
         let response = self.api_one(command, "p", cancel).await?;
         if let Some(errors) = response.get("e") {
             let first = match errors {

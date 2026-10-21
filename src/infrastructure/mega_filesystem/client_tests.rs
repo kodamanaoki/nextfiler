@@ -867,7 +867,7 @@ async fn fetch_nodes_sends_f_and_parses_the_node_list() {
     let mut server = Server::new_async().await;
     let m = server
         .mock("POST", Matcher::Regex(r"^/cs\?id=[a-z]{10}&sid=SIDXXXXX$".to_string()))
-        .match_body(Matcher::Exact(r#"[{"a":"f","c":1,"ca":1,"r":1}]"#.to_string()))
+        .match_body(Matcher::Exact(r#"[{"a":"f","c":1,"r":1}]"#.to_string()))
         .with_body(
             json!([{
                 "f": [
@@ -910,7 +910,7 @@ async fn node_commands_send_the_sdk_shapes() {
             r#"[{"g":"https://dl.example/dl/TOK","s":55}]"#,
         ),
         (
-            r#"[{"a":"p","n":[{"a":"A","h":"TOKEN","k":"K","t":0}],"sm":1,"t":"BBBBBBBB","v":4}]"#,
+            r#"[{"a":"p","n":[{"a":"A","h":"TOKEN","k":"K","t":0}],"sm":1,"t":"BBBBBBBB"}]"#,
             r#"[{"f":[{"h":"NEWNODE1","p":"BBBBBBBB","t":0,"s":9}]}]"#,
         ),
     ];
