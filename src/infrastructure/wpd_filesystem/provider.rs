@@ -13,7 +13,7 @@
 
 use super::com::WpdSession;
 use super::object_tree::{ObjectIdCache, ObjectSource, Resolved, WpdObject, segments};
-use super::transfer::{UploadTarget, WpdReader, WpdWriter};
+use super::transfer::{UploadTarget, WpdReader, WpdWriter, staging_name};
 use crate::domain::connection_profile::ConnectionProfile;
 use crate::domain::connection_provider::{ConnectionProvider, SessionLease};
 use crate::domain::credential::Credential;
@@ -231,11 +231,23 @@ impl ConnectionProvider for WpdProvider {
         segs.push(base_name.to_string());
         let path = PathBuf::from(device_path(&segs));
         let replaces = self.existing_file(session, &path)?;
+        // 同名を作らせない端末があるので、置き換えは一時名で作ってから入れ替える
+        // （`transfer` のモジュール doc。`open_write` の上書きと同じ順序）。
+        let create_as = match replaces {
+            Some(_) => staging_name(base_name),
+            None => base_name.to_string(),
+        };
         let new_id = self.with_object(session, parent, |pid| {
-            session.begin_upload(pid, base_name, 0)?.commit()
+            session.begin_upload(pid, &create_as, 0)?.commit()
         })?;
         if let Some(old) = replaces {
-            session.delete(&old)?;
+            if let Err(e) = session.delete(&old) {
+                if let Err(cleanup) = session.delete(&new_id) {
+                    log::warn!("WPD: could not remove staging object {new_id}: {cleanup}");
+                }
+                return Err(e);
+            }
+            session.rename(&new_id, base_name)?;
         }
         self.cache().insert(&path, new_id);
         Ok(path)

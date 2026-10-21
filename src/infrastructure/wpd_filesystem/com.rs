@@ -846,6 +846,7 @@ mod tests {
             eprintln!("WPD device not connected; skipped");
             return;
         };
+        let pnp_id = device.pnp_id.clone();
         let session = std::thread::spawn(move || WpdSession::open(&device.pnp_id).unwrap())
             .join()
             .unwrap();
@@ -924,6 +925,36 @@ mod tests {
                 Ok(()) => assert_eq!(session.object(&file).unwrap().name, "データ 2.bin"),
                 Err(e) => eprintln!("rename not supported by this device: {e}"),
             }
+            let name = session.object(&file).unwrap().name;
+            // 上書き: 本物の書き込み経路（`WpdWriter`）で、同名の既存ファイルを置き換える。
+            // 同名を作らせない端末（Android）でも、一時名で書いて入れ替えるので通る。
+            {
+                use super::super::object_tree::ObjectIdCache;
+                use super::super::transfer::{UploadTarget, WpdWriter};
+                use crate::domain::connection_provider::SessionLease;
+                use std::io::Write;
+                let writer_session = WpdSession::open(&pnp_id).unwrap();
+                let mut writer = WpdWriter::new(
+                    SessionLease::detached(writer_session),
+                    UploadTarget {
+                        path: std::path::PathBuf::from(format!("/x/{name}")),
+                        parent_id: folder.clone(),
+                        name: name.clone(),
+                        replaces: Some(file.clone()),
+                    },
+                    Some(4),
+                    std::sync::Arc::new(std::sync::Mutex::new(ObjectIdCache::default())),
+                    None,
+                    None,
+                )
+                .unwrap();
+                writer.write_all(b"wxyz").unwrap();
+                writer.flush().unwrap();
+            }
+            let after = session.children(&folder).unwrap();
+            assert_eq!(after.len(), 1, "{after:?}");
+            assert_eq!(after[0].name, name);
+            assert_eq!(after[0].size, 4);
             session.delete(&folder).unwrap();
             // 削除がデバイスで効いたこと（呼び出しの成功だけでなく、一覧から消えていること）。
             let remaining = session.children(&storage).unwrap();

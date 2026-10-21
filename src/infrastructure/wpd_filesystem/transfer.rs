@@ -11,11 +11,19 @@
 //! サイズが分からない書き込み（`size_hint = None`、エクスポート経路）は、いったん一時ファイルに
 //! 溜めて `flush` の時点で長さを確定させてから送る。
 //!
-//! # 上書きは書き終えてから消す
+//! # 上書きは一時名で書き終えてから入れ替える
 //!
-//! MTP に「既存オブジェクトの中身を差し替える」操作は無く、同じ名前のオブジェクトを並べて
-//! 作れてしまう。上書きは**新しいオブジェクトを確定してから古いものを消す**（転送が失敗しても
-//! 元のファイルは残る。クラウドの上書きと同じ順序）。
+//! MTP に「既存オブジェクトの中身を差し替える」操作は無い。しかも端末によっては**同じフォルダーに
+//! 同名のオブジェクトを作らせない**（実機 A208SH = Android の MTP で実測: 同名で作り始めると
+//! データの書き込みが `E_FAIL` で拒まれ、元のファイルだけが残る）。そこで上書きは
+//!
+//! 1. 一時名（[`staging_name`]）で書いて確定する
+//! 2. 古いオブジェクトを消す
+//! 3. 一時名を本来の名前へ改名する
+//!
+//! の順にする。転送が失敗しても元のファイルは残る（クラウドの上書きと同じ「書き終えてから消す」）。
+//! 2 で古いほうを消せなければ、書いた一時オブジェクトを消して失敗を返す（元のファイルはそのまま）。
+//! 3 の改名を端末が受け付けなければ失敗を返し、中身は一時名のまま残る（元のファイルは既に無い）。
 
 use super::com::{WpdDownload, WpdSession, WpdUpload};
 use super::object_tree::ObjectIdCache;
@@ -60,6 +68,13 @@ pub(crate) trait UploadDevice: Send + 'static {
         size: u64,
     ) -> Result<Self::Upload, AppError>;
     fn delete(&self, object_id: &str) -> Result<(), AppError>;
+    fn rename(&self, object_id: &str, new_name: &str) -> Result<(), AppError>;
+}
+
+/// 上書きのとき、いったん書き込む一時名。同じフォルダーの他の名前と重ならないよう、本来の名前に
+/// プロセス ID を足す。
+pub(crate) fn staging_name(name: &str) -> String {
+    format!("{name}.nextfiler-{}.tmp", std::process::id())
 }
 
 /// 書きかけのアップロード（実装は [`WpdUpload`]）。
@@ -77,6 +92,9 @@ impl UploadDevice for WpdSession {
     }
     fn delete(&self, object_id: &str) -> Result<(), AppError> {
         WpdSession::delete(self, object_id)
+    }
+    fn rename(&self, object_id: &str, new_name: &str) -> Result<(), AppError> {
+        WpdSession::rename(self, object_id, new_name)
     }
 }
 
@@ -103,6 +121,16 @@ pub(crate) struct UploadTarget {
     pub name: String,
     /// 上書きなら、確定後に消す既存オブジェクトの ID。
     pub replaces: Option<String>,
+}
+
+impl UploadTarget {
+    /// 実際に作るときの名前（上書きなら一時名、モジュール doc）。
+    fn upload_name(&self) -> String {
+        match self.replaces {
+            Some(_) => staging_name(&self.name),
+            None => self.name.clone(),
+        }
+    }
 }
 
 enum Body<U> {
@@ -139,7 +167,7 @@ impl<S: UploadDevice> WpdWriter<S> {
             Some(size) => Body::Direct {
                 upload: lease
                     .get()
-                    .begin_upload(&target.parent_id, &target.name, size)?,
+                    .begin_upload(&target.parent_id, &target.upload_name(), size)?,
                 remaining: size,
             },
             None => Body::Spool(tempfile::tempfile().map_err(AppError::Io)?),
@@ -168,7 +196,7 @@ impl<S: UploadDevice> WpdWriter<S> {
         }
     }
 
-    /// 確定する（溜めていたなら送ってから）。上書きなら古いオブジェクトを消す。
+    /// 確定する（溜めていたなら送ってから）。上書きなら古いオブジェクトと入れ替える。
     fn finish(&mut self) -> io::Result<()> {
         let upload = match std::mem::replace(&mut self.body, Body::Done) {
             Body::Done => return Ok(()),
@@ -185,15 +213,22 @@ impl<S: UploadDevice> WpdWriter<S> {
             Body::Spool(mut file) => self.send_spooled(&mut file)?,
         };
         let new_id = upload.commit().map_err(to_io)?;
-        let session = self.lease.get();
-        if let Some(old) = self.target.replaces.take()
-            && let Err(e) = session.delete(&old)
-        {
-            // 新しい中身は確定している。古いほうを消せなかったことだけを伝える（同名が 2 つ残る）。
-            log::warn!(
-                "WPD: replaced {:?} but could not delete the old object: {e}",
-                self.target.path
-            );
+        if let Some(old) = self.target.replaces.take() {
+            let session = self.lease.get();
+            if let Err(e) = session.delete(&old) {
+                // 元のファイルを残し、書いた一時オブジェクトを片付けて失敗を返す。
+                if let Err(cleanup) = session.delete(&new_id) {
+                    log::warn!("WPD: could not remove staging object {new_id}: {cleanup}");
+                }
+                return Err(to_io(e));
+            }
+            if let Err(e) = session.rename(&new_id, &self.target.name) {
+                return Err(io::Error::other(format!(
+                    "WPD: wrote the new content as {:?} but could not rename it to {:?}: {e}",
+                    staging_name(&self.target.name),
+                    self.target.name
+                )));
+            }
         }
         if let Ok(mut cache) = self.cache.lock() {
             cache.insert(&self.target.path, new_id);
@@ -207,7 +242,7 @@ impl<S: UploadDevice> WpdWriter<S> {
         let mut upload = self
             .lease
             .get()
-            .begin_upload(&self.target.parent_id, &self.target.name, size)
+            .begin_upload(&self.target.parent_id, &self.target.upload_name(), size)
             .map_err(to_io)?;
         let mut buf = vec![0u8; upload.buffer_size()];
         loop {
@@ -313,14 +348,22 @@ mod tests {
         }
     }
 
+    /// 失敗させる段。
+    #[derive(Clone, Copy, Default)]
+    struct Faults {
+        commit: bool,
+        delete_old: bool,
+        rename: bool,
+    }
+
     struct FakeDevice {
         log: Arc<Log>,
-        fail_commit: bool,
+        faults: Faults,
     }
 
     struct FakeUpload {
         log: Arc<Log>,
-        fail_commit: bool,
+        faults: Faults,
     }
 
     impl UploadDevice for FakeDevice {
@@ -329,11 +372,21 @@ mod tests {
             self.log.push(format!("begin {name} {size}"));
             Ok(FakeUpload {
                 log: self.log.clone(),
-                fail_commit: self.fail_commit,
+                faults: self.faults,
             })
         }
         fn delete(&self, object_id: &str) -> Result<(), AppError> {
             self.log.push(format!("delete {object_id}"));
+            if self.faults.delete_old && object_id == "old-id" {
+                return Err(AppError::PermissionDenied("old".into()));
+            }
+            Ok(())
+        }
+        fn rename(&self, object_id: &str, new_name: &str) -> Result<(), AppError> {
+            self.log.push(format!("rename {object_id} {new_name}"));
+            if self.faults.rename {
+                return Err(AppError::Unsupported);
+            }
             Ok(())
         }
     }
@@ -347,7 +400,7 @@ mod tests {
             Ok(())
         }
         fn commit(self) -> Result<String, AppError> {
-            if self.fail_commit {
+            if self.faults.commit {
                 self.log.push("commit failed");
                 return Err(AppError::Io(io::Error::other("device refused")));
             }
@@ -370,18 +423,18 @@ mod tests {
 
     type Fixture = (WpdWriter<FakeDevice>, Arc<Log>, Arc<Mutex<ObjectIdCache>>);
 
-    fn writer(fail_commit: bool, size_hint: Option<u64>) -> Fixture {
+    fn writer(faults: Faults, size_hint: Option<u64>, replaces: Option<&str>) -> Fixture {
         let log = Arc::new(Log::default());
         let device = FakeDevice {
             log: log.clone(),
-            fail_commit,
+            faults,
         };
         let cache = Arc::new(Mutex::new(ObjectIdCache::default()));
         let target = UploadTarget {
             path: PathBuf::from("/S/a.jpg"),
             parent_id: "parent".into(),
             name: "a.jpg".into(),
-            replaces: Some("old-id".into()),
+            replaces: replaces.map(String::from),
         };
         let w = WpdWriter::new(
             SessionLease::detached(device),
@@ -395,22 +448,46 @@ mod tests {
         (w, log, cache)
     }
 
-    /// 上書きは新しいオブジェクトを確定してから古いものを消す。
+    fn staged() -> String {
+        staging_name("a.jpg")
+    }
+
+    /// 新規は本来の名前で作るだけ（一時名も改名も使わない）。
     #[test]
-    fn overwrite_deletes_old_only_after_commit() {
-        let (mut w, log, _) = writer(false, Some(3));
+    fn new_file_is_written_under_its_name() {
+        let (mut w, log, _) = writer(Faults::default(), Some(3), None);
+        w.write_all(b"abc").unwrap();
+        w.flush().unwrap();
+        assert_eq!(log.events(), vec!["begin a.jpg 3", "write 3", "commit"]);
+    }
+
+    /// 上書きは一時名で書いて確定し、古いものを消してから本来の名前へ改名する。同名で作り始めると
+    /// 端末が拒む（実機 A208SH）ので、本来の名前で作り始めてはいけない。
+    #[test]
+    fn overwrite_stages_then_swaps() {
+        let (mut w, log, _) = writer(Faults::default(), Some(3), Some("old-id"));
         w.write_all(b"abc").unwrap();
         w.flush().unwrap();
         assert_eq!(
             log.events(),
-            vec!["begin a.jpg 3", "write 3", "commit", "delete old-id"]
+            vec![
+                format!("begin {} 3", staged()),
+                "write 3".into(),
+                "commit".into(),
+                "delete old-id".into(),
+                "rename new-id a.jpg".into(),
+            ]
         );
     }
 
     /// 確定に失敗したら古いオブジェクトは消さない（元のファイルが残る）。
     #[test]
     fn failed_commit_keeps_old_object() {
-        let (mut w, log, _) = writer(true, Some(3));
+        let faults = Faults {
+            commit: true,
+            ..Faults::default()
+        };
+        let (mut w, log, _) = writer(faults, Some(3), Some("old-id"));
         w.write_all(b"abc").unwrap();
         assert!(w.flush().is_err());
         drop(w);
@@ -421,19 +498,60 @@ mod tests {
         );
     }
 
+    /// 古いものを消せなければ、書いた一時オブジェクトを片付けて失敗を返す（元のファイルはそのまま）。
+    #[test]
+    fn undeletable_old_object_rolls_back_staging() {
+        let faults = Faults {
+            delete_old: true,
+            ..Faults::default()
+        };
+        let (mut w, log, _) = writer(faults, Some(3), Some("old-id"));
+        w.write_all(b"abc").unwrap();
+        assert!(w.flush().is_err());
+        let events = log.events();
+        assert_eq!(
+            events[events.len() - 2..],
+            ["delete old-id", "delete new-id"]
+        );
+        assert!(
+            !events.iter().any(|e| e.starts_with("rename")),
+            "{events:?}"
+        );
+    }
+
+    /// 改名を拒む端末では失敗を返す（中身は一時名で残る）。成功と取り違えさせない。
+    #[test]
+    fn refused_rename_is_reported() {
+        let faults = Faults {
+            rename: true,
+            ..Faults::default()
+        };
+        let (mut w, _, _) = writer(faults, Some(3), Some("old-id"));
+        w.write_all(b"abc").unwrap();
+        let err = w.flush().unwrap_err();
+        assert!(err.to_string().contains(&staged()), "{err}");
+    }
+
     /// flush されずに落ちた（キャンセル・途中失敗）書き込みは確定せず破棄し、古いものも消さない。
     #[test]
     fn drop_without_flush_cancels() {
-        let (mut w, log, _) = writer(false, Some(3));
+        let (mut w, log, _) = writer(Faults::default(), Some(3), Some("old-id"));
         w.write_all(b"ab").unwrap();
         drop(w);
-        assert_eq!(log.events(), vec!["begin a.jpg 3", "write 2", "cancel"]);
+        assert_eq!(
+            log.events(),
+            vec![
+                format!("begin {} 3", staged()),
+                "write 2".into(),
+                "cancel".into()
+            ]
+        );
     }
 
     /// 申告より短いまま flush したら確定しない（半端なオブジェクトを作らない）。
     #[test]
     fn short_upload_is_not_committed() {
-        let (mut w, log, _) = writer(false, Some(5));
+        let (mut w, log, _) = writer(Faults::default(), Some(5), None);
         w.write_all(b"abc").unwrap();
         assert!(w.flush().is_err());
         let events = log.events();
@@ -444,13 +562,13 @@ mod tests {
     /// キャッシュに記録し、次の解決で列挙し直さない。
     #[test]
     fn unknown_size_is_spooled_then_sent() {
-        let (mut w, log, cache) = writer(false, None);
+        let (mut w, log, cache) = writer(Faults::default(), None, Some("old-id"));
         w.write_all(b"hello").unwrap();
         assert!(log.events().is_empty());
         w.flush().unwrap();
         let events = log.events();
-        assert_eq!(events[0], "begin a.jpg 5");
-        assert_eq!(events.last().unwrap(), "delete old-id");
+        assert_eq!(events[0], format!("begin {} 5", staged()));
+        assert_eq!(events.last().unwrap(), "rename new-id a.jpg");
         drop(w);
         let got = cache
             .lock()
