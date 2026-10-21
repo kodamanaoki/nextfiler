@@ -312,6 +312,103 @@ fn is_item_name_in_use_body(body: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// ごみ箱の項目を元の親へ戻す（`POST /{kind}/{id}`、#2713）。
+///
+/// 実測 2026-10-21: 成功は 201（id 不変・フォルダーは中身ごと）。元の親に同名があれば 409
+/// `item_name_in_use`、親もごみ箱にあれば 400、すでに生きている項目へは 403。
+/// [`try_item_kinds`] は 404 以外を [`check_box_response`] へ通して 409 / 403 を区別できないので、
+/// 「404 なら次の族、全族 404 なら [`item_not_found`]」の規則だけを守る専用ループにしている。
+async fn restore_trashed_item(http: &CloudHttp<'_>, id: &str) -> Result<(), AppError> {
+    let mut rest = KINDS_FILE_FIRST.iter();
+    while let Some(&kind) = rest.next() {
+        let resp = http
+            .client
+            .post(format!("{}/{}/{}", http.base_url, kind.segment(), id))
+            .bearer_auth(http.token)
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .map_err(|e: reqwest::Error| AppError::BoxError(e.to_string()))?;
+        let status = resp.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            if !rest.as_slice().is_empty() {
+                continue; // その族には無い → 次の族で試す
+            }
+            return Err(item_not_found(id));
+        }
+        if status.is_success() {
+            return Ok(());
+        }
+        if status == reqwest::StatusCode::CONFLICT {
+            let body = resp.text().await.unwrap_or_default();
+            if is_item_name_in_use_body(&body) {
+                // 元の親に同名がある。ごみ箱側の名前を添える（取れなければ id）。
+                let name = trashed_item_name(http, kind, id)
+                    .await
+                    .unwrap_or_else(|| format!("box://{id}"));
+                return Err(AppError::AlreadyExists(name));
+            }
+            return Err(AppError::BoxError(format!(
+                "restore: HTTP {status} - {body}"
+            )));
+        }
+        if status == reqwest::StatusCode::FORBIDDEN {
+            // 外で戻された項目へ POST すると 403。いま生きているなら目的は達している。
+            if item_is_active(http, kind, id).await {
+                return Ok(());
+            }
+        }
+        return check_box_response(resp, "restore").await.map(|_| ());
+    }
+    Err(item_not_found(id))
+}
+
+/// `GET /{kind}/{id}/trash?fields=name` でごみ箱内の項目名を取る。
+async fn trashed_item_name(http: &CloudHttp<'_>, kind: ItemKind, id: &str) -> Option<String> {
+    let resp = http
+        .client
+        .get(format!(
+            "{}/{}/{}/trash?fields=name",
+            http.base_url,
+            kind.segment(),
+            id
+        ))
+        .bearer_auth(http.token)
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let v: serde_json::Value = resp.json().await.ok()?;
+    v["name"].as_str().map(str::to_string)
+}
+
+/// `GET /{kind}/{id}?fields=item_status` が 200 で `active`（ごみ箱の外で生きている）か。
+async fn item_is_active(http: &CloudHttp<'_>, kind: ItemKind, id: &str) -> bool {
+    let Ok(resp) = http
+        .client
+        .get(format!(
+            "{}/{}/{}?fields=item_status",
+            http.base_url,
+            kind.segment(),
+            id
+        ))
+        .bearer_auth(http.token)
+        .send()
+        .await
+    else {
+        return false;
+    };
+    if !resp.status().is_success() {
+        return false;
+    }
+    resp.json::<serde_json::Value>()
+        .await
+        .ok()
+        .is_some_and(|v| v["item_status"].as_str() == Some("active"))
+}
+
 /// マルチパート simple upload を実行し、作成・更新されたファイルのレスポンスを返す。
 /// `attributes` を渡すと multipart の `attributes` パートとして先に送る（新規作成用）。
 ///
@@ -743,6 +840,31 @@ impl CloudProvider for BoxProvider {
         })
         .await
         .map(|_| ())
+    }
+
+    /// `DELETE` はごみ箱行きで、復元は id 不変の `POST /{kind}/{id}`（実測 2026-10-21）。
+    /// 復元の鍵は入力パスそのもの。
+    fn trashes_restorably(&self) -> bool {
+        true
+    }
+
+    /// `delete_one` と同じ DELETE（ごみ箱行き）。id が変わらないので入力パスが鍵になる。
+    async fn trash_one<'a>(
+        &'a self,
+        http: &'a CloudHttp<'a>,
+        path: &'a Path,
+    ) -> Result<Option<PathBuf>, AppError> {
+        self.delete_one(http, path).await?;
+        Ok(Some(path.to_path_buf()))
+    }
+
+    async fn untrash_one<'a>(
+        &'a self,
+        http: &'a CloudHttp<'a>,
+        _src: &'a Path,
+        trash: &'a Path,
+    ) -> Result<(), AppError> {
+        restore_trashed_item(http, &extract_file_id(trash)).await
     }
 
     /// `recursive=true` を付けない `DELETE /folders/{id}` は空でないと 409 `folder_not_empty`
