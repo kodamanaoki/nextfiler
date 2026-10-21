@@ -11,7 +11,12 @@
 //! URL のホスト部は利用者向けの名前（フレンドリ名）にする——アドレスバーで読めて手で打て、
 //! 履歴にもそのまま残る。同じ名前の端末が 2 台つながっていたら、PnP ID の順で 2 台目以降に
 //! ` (2)`, ` (3)` … を付ける（[`assign_names`]）。PnP ID は端末のシリアル番号を含むので、
-//! 同じ 2 台なら抜き差ししても同じ側に同じ名前が付く。
+//! 同じ 2 台がつながっている限り、抜き差ししても同じ側に同じ名前が付く。
+//!
+//! ただし名前は**そのときつながっている顔ぶれ**で決まる。同名の端末が後から加わる・外れると、
+//! 既存の端末の名前が ` (2)` 付きへ（あるいはその逆へ）変わり、開いていたタブや履歴の
+//! `wpd://名前/…` は別の端末を指しうる。名前が変わった端末の FS は作り直す（[`WpdDevices::resolve`]）
+//! ——古い名前を持ったままの FS を使い回すと、一覧の各行が古い名前（＝別の端末）の場所を名乗る。
 
 use super::com::{DeviceInfo, enumerate_devices};
 use super::provider::{WPD_SCHEME, WpdProvider};
@@ -23,7 +28,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-/// デバイス操作 1 回の上限。MTP は端末が画面ロック中だと応答を止めることがある。
+/// プールの接続確立へ渡す値。WPD の `Open` にはタイムアウトを指定する口が無く、`connect` は
+/// これを使わない——**WPD の操作に上限は掛かっていない**（応答しない端末を待つのはドライバー任せ）。
+/// プールの構築に値が要るので、他の接続型と同じ値を置いてある。
 const TIMEOUT: Duration = Duration::from_secs(30);
 /// プールに残すセッション数。MTP は 1 デバイスへの要求を直列に処理するので多くは要らない。
 const MAX_IDLE: usize = 2;
@@ -60,11 +67,12 @@ pub(crate) fn assign_names(mut devices: Vec<DeviceInfo>) -> Vec<(DeviceInfo, Str
     for (device, base) in devices.into_iter().zip(bases) {
         let mut name = base.clone();
         let mut n = 2;
-        while taken.contains(&name.to_lowercase()) {
+        // 照合（`resolve` と `VirtualPath` の等価）と同じく ASCII の大文字小文字だけを畳む。
+        while taken.contains(&name.to_ascii_lowercase()) {
             name = format!("{base} ({n})");
             n += 1;
         }
-        taken.insert(name.to_lowercase());
+        taken.insert(name.to_ascii_lowercase());
         out.push((device, name));
     }
     out
@@ -88,10 +96,14 @@ pub fn connected_devices() -> Vec<WpdDeviceEntry> {
     }
 }
 
+/// PnP ID → （作ったときの名前, 生成済み [`FileSystem`]）。
+type BuiltByDevice = HashMap<String, (String, Arc<dyn FileSystem>)>;
+
 /// 接続中の WPD デバイスの共有ホルダー。
 pub struct WpdDevices {
-    /// PnP ID → 生成済み [`FileSystem`]。同じデバイスへはセッションのプールを使い回す。
-    cache: RwLock<HashMap<String, Arc<dyn FileSystem>>>,
+    /// PnP ID → （作ったときの名前, 生成済み [`FileSystem`]）。同じデバイスへはセッションの
+    /// プールを使い回す。名前が変わったら作り直す（モジュール doc）。
+    cache: RwLock<BuiltByDevice>,
 }
 
 impl Default for WpdDevices {
@@ -125,19 +137,24 @@ impl WpdDevices {
         else {
             return Err(AppError::DeviceNotConnected(name.to_string()));
         };
-        if let Some(fs) = self
-            .cache
-            .read()
-            .ok()
-            .and_then(|c| c.get(&device.pnp_id).cloned())
-        {
+        let cached = |cache: &BuiltByDevice| {
+            cache
+                .get(&device.pnp_id)
+                .filter(|(built_as, _)| *built_as == name)
+                .map(|(_, fs)| fs.clone())
+        };
+        if let Some(fs) = self.cache.read().ok().and_then(|c| cached(&c)) {
+            return Ok(fs);
+        }
+        let Ok(mut cache) = self.cache.write() else {
+            return Ok(Self::build(&device, &name));
+        };
+        // 競争で先に（同じ名前で）作られていたらそちらを使う（プールを 2 つ作らない）。
+        if let Some(fs) = cached(&cache) {
             return Ok(fs);
         }
         let fs = Self::build(&device, &name);
-        if let Ok(mut cache) = self.cache.write() {
-            // 競争で先に作られていたらそちらを使う（プールを 2 つ作らない）。
-            return Ok(cache.entry(device.pnp_id).or_insert(fs).clone());
-        }
+        cache.insert(device.pnp_id, (name, fs.clone()));
         Ok(fs)
     }
 

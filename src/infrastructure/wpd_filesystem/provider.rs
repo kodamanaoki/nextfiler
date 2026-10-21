@@ -100,6 +100,27 @@ impl WpdProvider {
             Err(e) => Err(e),
         }
     }
+
+    /// ファイルで置き換えてよい既存オブジェクトの ID（無ければ `None`）。
+    ///
+    /// 置き換えは「新しいファイルを確定してから古いものを消す」で、消すのは再帰削除。同名が
+    /// フォルダーなら、ファイルを書いた後に**フォルダーを中身ごと**消してしまう（SFTP・ローカルは
+    /// ディレクトリを書き込みで開く時点で失敗して止まる）。書く前に種別を見て止める。
+    fn existing_file(&self, session: &WpdSession, path: &Path) -> Result<Option<String>, AppError> {
+        let Some(id) = self.existing(session, path)? else {
+            return Ok(None);
+        };
+        ensure_replaceable(&session.object(&id)?, path)?;
+        Ok(Some(id))
+    }
+}
+
+/// ファイルの書き込みで置き換えてよいオブジェクトか（フォルダー・ストレージは不可）。
+fn ensure_replaceable(existing: &WpdObject, path: &Path) -> Result<(), AppError> {
+    if existing.kind.is_container() {
+        return Err(AppError::AlreadyExists(path.to_string_lossy().into_owned()));
+    }
+    Ok(())
 }
 
 /// 名前の列から `/a/b` 形式のデバイス内パスを作る（一覧の `FileItem::path` と同じ表記）。
@@ -140,19 +161,26 @@ impl ConnectionProvider for WpdProvider {
     ///
     /// 開けないとき、不在系（抜かれた後の PnP ID）は [`AppError::DeviceNotConnected`] へ寄せる
     /// ——`PathNotFound` のまま返すと、`try_exists` が「その場所は無い」と表明してしまう。
+    ///
+    /// 開けたらパス → ID の記録を捨てる。MTP のオブジェクトハンドルはセッションをまたいで保たれる
+    /// 保証が無く（Android は接続ごとに振り直す）、抜き差し前の ID が**実在する別のオブジェクト**を
+    /// 指しうる。その場合は操作が成功してしまい、`PathNotFound` による引き直しの合図が出ない。
+    /// 抜き差しで古いセッションは切断エラーになり、プールが新しく開き直すのでここを必ず通る。
     fn connect(
         &self,
         _profile: &ConnectionProfile,
         _credential: Option<&Credential>,
         _timeout: Duration,
     ) -> Result<Self::Session, AppError> {
-        WpdSession::open(&self.pnp_id).map_err(|e| match e {
+        let session = WpdSession::open(&self.pnp_id).map_err(|e| match e {
             AppError::PathNotFound(_) | AppError::Io(_) => {
                 log::warn!("WPD: cannot open {}: {e}", self.pnp_id);
                 AppError::DeviceNotConnected(self.display_name.clone())
             }
             other => other,
-        })
+        })?;
+        self.cache().clear();
+        Ok(session)
     }
 
     fn list_dir(&self, session: &Self::Session, path: &Path) -> Result<Vec<FileItem>, AppError> {
@@ -202,7 +230,7 @@ impl ConnectionProvider for WpdProvider {
         let mut segs = segments(parent);
         segs.push(base_name.to_string());
         let path = PathBuf::from(device_path(&segs));
-        let replaces = self.existing(session, &path)?;
+        let replaces = self.existing_file(session, &path)?;
         let new_id = self.with_object(session, parent, |pid| {
             session.begin_upload(pid, base_name, 0)?.commit()
         })?;
@@ -223,6 +251,13 @@ impl ConnectionProvider for WpdProvider {
         let mut segs = segments(&parent);
         segs.push(new_name.to_string());
         let renamed = PathBuf::from(device_path(&segs));
+        // MTP は同名のオブジェクトを並べて作れるので、デバイスに任せると同名が 2 つでき、
+        // パスで引けるのは片方だけになる。`create_dir` と同じく先に止める。
+        if renamed != target && self.existing(session, &renamed)?.is_some() {
+            return Err(AppError::AlreadyExists(
+                renamed.to_string_lossy().into_owned(),
+            ));
+        }
         let id = self.with_object(session, target, |id| {
             session.rename(id, new_name).map(|()| id.to_string())
         })?;
@@ -289,7 +324,7 @@ impl ConnectionProvider for WpdProvider {
         let (parent_id, replaces) = {
             let session = lease.get();
             let parent_id = self.with_object(session, &parent, |id| Ok(id.to_string()))?;
-            (parent_id, self.existing(session, path)?)
+            (parent_id, self.existing_file(session, path)?)
         };
         let target = UploadTarget {
             path: path.to_path_buf(),
@@ -315,5 +350,36 @@ impl ConnectionProvider for WpdProvider {
                 .cmp(&a.is_dir())
                 .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::infrastructure::wpd_filesystem::object_tree::WpdObjectKind;
+
+    fn object(kind: WpdObjectKind) -> WpdObject {
+        WpdObject {
+            id: "o1".into(),
+            name: "Camera".into(),
+            kind,
+            size: 0,
+            modified: None,
+        }
+    }
+
+    /// 同名がフォルダー（・ストレージ）ならファイルで置き換えない。置き換えは確定後に古い側を
+    /// 再帰削除するので、通すとフォルダーの中身ごと恒久に消える。
+    #[test]
+    fn folder_is_not_replaceable_by_file() {
+        let path = Path::new("/S/DCIM/Camera");
+        for kind in [WpdObjectKind::Folder, WpdObjectKind::Storage] {
+            let err = ensure_replaceable(&object(kind), path).unwrap_err();
+            assert!(
+                matches!(err, AppError::AlreadyExists(_)),
+                "{kind:?}: {err:?}"
+            );
+        }
+        assert!(ensure_replaceable(&object(WpdObjectKind::File), path).is_ok());
     }
 }

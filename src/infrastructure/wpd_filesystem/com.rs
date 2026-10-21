@@ -135,6 +135,8 @@ unsafe impl Send for WpdSession {}
 
 impl Drop for WpdSession {
     fn drop(&mut self) {
+        // プールの破棄やジョブの後始末で、COM 未初期化のスレッドで落ちることもある。
+        let _com = ComScope::new();
         // SAFETY: COM 呼び出し。閉じ損ねても参照解放で閉じるので結果は見ない。
         unsafe {
             let _ = self.device.Close();

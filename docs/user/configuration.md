@@ -569,7 +569,7 @@ virtual_trash_days = 7       # 既定は 7。0 で使わない（最大 3650）
 virtual_trash_max_mb = 1024  # 既定は 1024（1〜1048576）
 ```
 
-ネットワーク共有・USB メモリなどのリムーバブルドライブ・SFTP / FTP・WebDAV・S3 のように、
+ネットワーク共有・USB メモリなどのリムーバブルドライブ・SFTP / FTP・WebDAV・S3・USB でつないだスマホやカメラのように、
 Windows のごみ箱が使えない場所で削除（`Delete`）した項目を、NextFiler の隣の `virtual-trash`
 フォルダーへいったん退避します。退避した削除は取り消し（`Z`）で元に戻せます。
 

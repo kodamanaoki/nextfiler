@@ -122,6 +122,12 @@ impl ObjectIdCache {
         }
     }
 
+    /// 記録をすべて捨てる（デバイスを開き直したとき。ID はセッションをまたいで保たれない）。
+    pub(crate) fn clear(&mut self) {
+        self.map.clear();
+        self.listed.clear();
+    }
+
     /// 1 件を記録する（作成・改名の直後）。
     pub(crate) fn insert(&mut self, path: &Path, id: String) {
         self.map.insert(key_of(&segments(path)), id);
