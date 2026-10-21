@@ -8,6 +8,7 @@ use crate::domain::config::NewTabPosition;
 use crate::domain::tag::TagColor;
 use crate::domain::virtual_path::{VirtualPath, same_location};
 use crate::infrastructure::ftp_filesystem::FtpConnections;
+use crate::infrastructure::mega_filesystem::MegaConnections;
 use crate::infrastructure::s3_filesystem::S3Connections;
 use crate::infrastructure::seafile_filesystem::SeafileConnections;
 use crate::infrastructure::sftp_filesystem::SftpConnections;
@@ -126,6 +127,7 @@ pub struct Pane {
     pub webdav_connections: Arc<WebDavConnections>,
     pub s3_connections: Arc<S3Connections>,
     pub seafile_connections: Arc<SeafileConnections>,
+    pub mega_connections: Arc<MegaConnections>,
     pub archive_factory: Arc<dyn ArchiveFileSystemFactory>,
     pub archive_providers: Vec<Arc<dyn ArchiveProvider>>,
     /// タブの色分け・カスタム名（#1437）。キーはタブが開いているパスの正規 URL
@@ -147,6 +149,7 @@ impl Pane {
         webdav_connections: Arc<WebDavConnections>,
         s3_connections: Arc<S3Connections>,
         seafile_connections: Arc<SeafileConnections>,
+        mega_connections: Arc<MegaConnections>,
         factory: Box<dyn ArchiveFileSystemFactory>,
         providers: Vec<Arc<dyn ArchiveProvider>>,
         tab_decorations: Arc<TabDecorationManager>,
@@ -162,6 +165,7 @@ impl Pane {
             webdav_connections.clone(),
             s3_connections.clone(),
             seafile_connections.clone(),
+            mega_connections.clone(),
             factory.clone_box(),
             providers.clone(),
         );
@@ -183,6 +187,7 @@ impl Pane {
             webdav_connections,
             s3_connections,
             seafile_connections,
+            mega_connections,
             archive_factory: Arc::from(factory),
             archive_providers: providers,
             tab_decorations,
@@ -675,6 +680,7 @@ impl Pane {
             self.webdav_connections.clone(),
             self.s3_connections.clone(),
             self.seafile_connections.clone(),
+            self.mega_connections.clone(),
             self.archive_factory.clone_box(),
             self.archive_providers.clone(),
         );
@@ -879,6 +885,7 @@ mod tests {
             WebDavConnections::for_test(),
             S3Connections::for_test(),
             crate::infrastructure::seafile_filesystem::SeafileConnections::for_test(),
+            crate::infrastructure::mega_filesystem::MegaConnections::for_test(),
             factory,
             providers,
             Arc::new(TabDecorationManager::new()),

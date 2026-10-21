@@ -407,6 +407,9 @@ fn folder_name_for_default(current: &VirtualPath) -> Option<String> {
                 None => None,
             }
         }
+        // MEGA の区間はノードハンドルで名前ではない（全階層、#2536）。表示名は FS に問い合わせる
+        // ことになり UI スレッドがネットワークを待つので、既定名は `checksums` に落とす。
+        VirtualPath::Mega { .. } => None,
         VirtualPath::OneDrive { .. }
         | VirtualPath::SharePoint { .. }
         | VirtualPath::Dropbox { .. } => {

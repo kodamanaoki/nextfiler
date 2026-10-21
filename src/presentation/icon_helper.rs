@@ -194,7 +194,8 @@ pub fn get_tab_icon(path: &VirtualPath) -> HICON {
             | VirtualPath::Ftp { .. }
             | VirtualPath::WebDav { .. }
             | VirtualPath::S3 { .. }
-            | VirtualPath::Seafile { .. } => load_stock_icon_copy(SIID_MYNETWORK),
+            | VirtualPath::Seafile { .. }
+            | VirtualPath::Mega { .. } => load_stock_icon_copy(SIID_MYNETWORK),
             // 検索結果タブは検索のストックアイコン（虫めがね）
             VirtualPath::Search { .. } => load_stock_icon_copy(SIID_FIND),
             // タグ集約タブは「タグ」セクション見出しと同じ値札 SVG（#1318）。見出しと同じ絵に

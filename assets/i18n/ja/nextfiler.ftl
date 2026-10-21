@@ -502,6 +502,7 @@ address-scheme-s3 = Amazon S3 / S3 互換（HTTPS）
 address-scheme-s3http = S3 互換（平文 HTTP）
 address-scheme-seafile = Seafile（HTTPS）
 address-scheme-seafilehttp = Seafile（平文 HTTP）
+address-scheme-mega = MEGA
 # パターンマークの書式エラー（#1487）
 toast-mark-pattern-missing = マークするパターンが指定されていません
 toast-mark-preset-none = プリセットが登録されていません

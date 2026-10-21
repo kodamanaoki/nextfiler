@@ -1197,6 +1197,7 @@ mod tests {
                 VirtualPath::WebDav { .. } => "WebDav",
                 VirtualPath::S3 { .. } => "S3",
                 VirtualPath::Seafile { .. } => "Seafile",
+                VirtualPath::Mega { .. } => "Mega",
                 VirtualPath::Search { .. } => "Search",
                 VirtualPath::TagQuery { .. } => "TagQuery",
             }

@@ -7,6 +7,7 @@ use crate::domain::error::AppError;
 use crate::domain::fs_resolver::LocationFileSystemResolver;
 use crate::domain::virtual_path::VirtualPath;
 use crate::infrastructure::ftp_filesystem::FtpConnections;
+use crate::infrastructure::mega_filesystem::MegaConnections;
 use crate::infrastructure::s3_filesystem::S3Connections;
 use crate::infrastructure::seafile_filesystem::SeafileConnections;
 use crate::infrastructure::sftp_filesystem::SftpConnections;
@@ -39,6 +40,7 @@ impl FileSystemRouter {
         webdav_connections: Arc<WebDavConnections>,
         s3_connections: Arc<S3Connections>,
         seafile_connections: Arc<SeafileConnections>,
+        mega_connections: Arc<MegaConnections>,
         archive_fs_factory: Box<dyn ArchiveFileSystemFactory>,
         providers: Vec<Arc<dyn ArchiveProvider>>,
     ) -> Self {
@@ -54,6 +56,7 @@ impl FileSystemRouter {
             webdav_connections,
             s3_connections,
             seafile_connections,
+            mega_connections,
             archive_fs_factory,
             providers,
         );
@@ -311,6 +314,7 @@ mod tests {
             WebDavConnections::for_test(),
             S3Connections::for_test(),
             crate::infrastructure::seafile_filesystem::SeafileConnections::for_test(),
+            crate::infrastructure::mega_filesystem::MegaConnections::for_test(),
             Box::new(MockFactory),
             vec![Arc::new(MockArchiveProvider)],
         )
@@ -558,6 +562,7 @@ mod tests {
             WebDavConnections::for_test(),
             S3Connections::for_test(),
             crate::infrastructure::seafile_filesystem::SeafileConnections::for_test(),
+            crate::infrastructure::mega_filesystem::MegaConnections::for_test(),
             Box::new(MockFactory),
             vec![Arc::new(MockArchiveProvider)],
         );
@@ -597,6 +602,7 @@ mod tests {
             WebDavConnections::for_test(),
             S3Connections::for_test(),
             crate::infrastructure::seafile_filesystem::SeafileConnections::for_test(),
+            crate::infrastructure::mega_filesystem::MegaConnections::for_test(),
             Box::new(TrackingFactory {
                 create_count: create_count.clone(),
             }),
@@ -661,6 +667,7 @@ mod tests {
             WebDavConnections::for_test(),
             S3Connections::for_test(),
             crate::infrastructure::seafile_filesystem::SeafileConnections::for_test(),
+            crate::infrastructure::mega_filesystem::MegaConnections::for_test(),
             Box::new(TrackingFactory {
                 create_count: create_count.clone(),
             }),
@@ -714,6 +721,7 @@ mod tests {
             WebDavConnections::for_test(),
             S3Connections::for_test(),
             crate::infrastructure::seafile_filesystem::SeafileConnections::for_test(),
+            crate::infrastructure::mega_filesystem::MegaConnections::for_test(),
             Box::new(TrackingFactory {
                 create_count: create_count.clone(),
             }),
@@ -756,6 +764,7 @@ mod tests {
             WebDavConnections::for_test(),
             S3Connections::for_test(),
             crate::infrastructure::seafile_filesystem::SeafileConnections::for_test(),
+            crate::infrastructure::mega_filesystem::MegaConnections::for_test(),
             Box::new(FixedFsFactory(inner_fs)),
             vec![Arc::new(MockArchiveProvider)],
         );
@@ -797,6 +806,7 @@ mod tests {
             WebDavConnections::for_test(),
             S3Connections::for_test(),
             crate::infrastructure::seafile_filesystem::SeafileConnections::for_test(),
+            crate::infrastructure::mega_filesystem::MegaConnections::for_test(),
             Box::new(MockFactory),
             vec![Arc::new(MockArchiveProvider)],
         );
@@ -870,6 +880,7 @@ mod tests {
             WebDavConnections::for_test(),
             S3Connections::for_test(),
             crate::infrastructure::seafile_filesystem::SeafileConnections::for_test(),
+            crate::infrastructure::mega_filesystem::MegaConnections::for_test(),
             Box::new(MockFactory),
             vec![],
         );
@@ -991,6 +1002,7 @@ mod tests {
                 WebDavConnections::for_test(),
                 S3Connections::for_test(),
                 crate::infrastructure::seafile_filesystem::SeafileConnections::for_test(),
+                crate::infrastructure::mega_filesystem::MegaConnections::for_test(),
                 Box::new(MockFactory),
                 vec![Arc::new(MockArchiveProvider)],
             )
@@ -1251,6 +1263,44 @@ mod tests {
                 "Seafile プロバイダーへ到達しているべき（secure={secure}）。got {err:?}"
             );
         }
+    }
+
+    // ─── MEGA（#2536）───────────────────────────────────────────────────
+
+    /// `mega://` が MEGA プロバイダーへ振り分けられること。
+    ///
+    /// 届いていれば [`AppError::ConnectionNotRegistered`]、どこにも一致しなければ
+    /// [`AppError::InvalidPath`] になる。ログイン名は実データの保存接続と衝突しない `.invalid`。
+    #[test]
+    fn mega_dispatches_to_mega_provider() {
+        let router = make_router(None);
+        let local = router.local_fs();
+        let path = VirtualPath::from_string("mega://router-test@example.invalid/AbCd1234/EfGh5678");
+        assert!(path.is_mega());
+        let err = router
+            .resolve(&path, &local, &dummy_physical())
+            .err()
+            .expect("未接続のアカウントは解決できない");
+        assert!(
+            matches!(err, AppError::ConnectionNotRegistered(_)),
+            "MEGA プロバイダーへ到達しているべき。got {err:?}"
+        );
+    }
+
+    /// MEGA は他スキームのプロバイダー（Local など）に横取りされないこと。
+    #[test]
+    fn mega_is_not_captured_by_local_provider() {
+        let router = make_router(None);
+        let local = router.local_fs();
+        let path = VirtualPath::Mega {
+            user: "router-test@example.invalid".to_string(),
+            path: "/".to_string(),
+        };
+        let result = router.resolve(&path, &local, &dummy_physical());
+        assert!(
+            result.is_err(),
+            "MEGA パスが LocalSchemeProvider に取られている"
+        );
     }
 
     /// Seafile は他スキームのプロバイダー（Local など）に横取りされないこと。

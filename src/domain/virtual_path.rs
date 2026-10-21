@@ -336,6 +336,23 @@ pub enum VirtualPath {
         path: String,
         secure: bool,
     },
+    /// MEGA（mega.nz）上のパス（#2536）。
+    ///
+    /// ホストは固定（`mega.nz`）なので持たない。`user` は**ログイン名（メールアドレス。
+    /// `MegaConnections::endpoint_profile` と同じ trim + 小文字の正規形）**で、同じ端末で
+    /// 複数アカウントを使い分けられるよう identity に含める。
+    ///
+    /// `path` は**境界パス**で、`/`（Cloud Drive のルート）か `/<h>/<h>/…`（ルート直下から
+    /// 順のノードハンドルの連鎖。ハンドルは base64url 8 文字）。MEGA は同じ親に同名のノードが
+    /// 並びうるので名前では指せず、**全階層で表示名と区間が別物**（Seafile はルート直下だけ）。
+    /// 表示名は FS の `get_display_name` が担う。
+    ///
+    /// 正規 URL は `mega://<ログイン名>/<h>/<h>`（authority 全体がログイン名で、`@` を含む
+    /// メールアドレスをそのまま書く。host:port は無い）。セッションは URL に含めず、接続
+    /// リポジトリ（DPAPI 暗号化）が保持する。
+    ///
+    /// 例: Mega { user: "alice@example.com".into(), path: "/AbCd1234/EfGh5678".into() }
+    Mega { user: String, path: String },
     /// 検索結果のロケーション（#482）。
     /// base: 検索対象のルート（検索を開始したフォルダー）
     /// query: 検索条件
@@ -479,6 +496,16 @@ impl PartialEq for VirtualPath {
                     secure: s2,
                 },
             ) => h1 == h2 && p1 == p2 && u1 == u2 && pa1 == pa2 && s1 == s2,
+            (
+                Self::Mega {
+                    user: u1,
+                    path: pa1,
+                },
+                Self::Mega {
+                    user: u2,
+                    path: pa2,
+                },
+            ) => u1 == u2 && pa1 == pa2,
             (
                 Self::Search {
                     base: b1,
@@ -786,6 +813,11 @@ impl VirtualPath {
         matches!(self, Self::Seafile { .. })
     }
 
+    /// MEGA（`mega://`、#2536）かどうか
+    pub fn is_mega(&self) -> bool {
+        matches!(self, Self::Mega { .. })
+    }
+
     /// 書庫ルート（圧縮ファイル自身）か。`internal_path` が文字列として空か `"."`（`./` は含まない。
     /// `parent()` の Archive 枝が元から見ていた集合と同じ）。
     ///
@@ -850,7 +882,8 @@ impl VirtualPath {
             | Self::Ftp { .. }
             | Self::WebDav { .. }
             | Self::S3 { .. }
-            | Self::Seafile { .. } => false,
+            | Self::Seafile { .. }
+            | Self::Mega { .. } => false,
         }
     }
 
@@ -888,6 +921,7 @@ impl VirtualPath {
             | Self::WebDav { .. }
             | Self::S3 { .. }
             | Self::Seafile { .. }
+            | Self::Mega { .. }
             | Self::Search { .. }
             // タグ集約はクラウドではない。**中身にクラウド項目が並ぶこと**とは別の話で、
             // ここが真になると「このロケーションはクラウド上にある」を前提にした分岐
@@ -908,7 +942,8 @@ impl VirtualPath {
             | Self::Ftp { .. }
             | Self::WebDav { .. }
             | Self::S3 { .. }
-            | Self::Seafile { .. } => true,
+            | Self::Seafile { .. }
+            | Self::Mega { .. } => true,
             Self::Physical(_)
             | Self::Archive { .. }
             | Self::Shell(_)
@@ -946,6 +981,7 @@ impl VirtualPath {
             | Self::WebDav { .. }
             | Self::S3 { .. }
             | Self::Seafile { .. }
+            | Self::Mega { .. }
             | Self::Physical(_)
             | Self::Archive { .. }
             | Self::Shell(_)
@@ -970,6 +1006,7 @@ impl VirtualPath {
             | Self::WebDav { .. }
             | Self::S3 { .. }
             | Self::Seafile { .. }
+            | Self::Mega { .. }
             | Self::Search { .. }
             // タグの**付与キー**はフラット ID を採る（#1317）が、それは項目側の話。
             // ロケーションとしての `tag://{id}` は ID チェーンを持たない。
@@ -993,6 +1030,7 @@ impl VirtualPath {
             | Self::Ftp { path, .. }
             | Self::WebDav { path, .. }
             | Self::Seafile { path, .. }
+            | Self::Mega { path, .. }
             | Self::S3 { path, .. } => PathBuf::from(path),
             Self::GoogleDrive { .. }
             | Self::Box { .. }
@@ -1039,6 +1077,7 @@ impl VirtualPath {
             | VirtualPath::WebDav { .. }
             | VirtualPath::S3 { .. }
             | VirtualPath::Seafile { .. }
+            | VirtualPath::Mega { .. }
             | VirtualPath::Search { .. }
             | VirtualPath::TagQuery { .. } => None,
         }
@@ -1165,7 +1204,10 @@ impl VirtualPath {
         // repo_id（同名ライブラリが並ぶため ID で識別する、#2537）。名前で join すると表示名を
         // repo_id として組んでしまうので、**行の境界パス**から組む。ライブラリ内の行は名前と
         // 区間が一致するので、どの階層でも同じ規則でよい。
-        if let Self::Seafile { .. } = self {
+        //
+        // MEGA（#2536）は**全階層で**表示名≠区間（区間は常にノードハンドル）なので、同じく
+        // 行の境界パスから組む。
+        if let Self::Seafile { .. } | Self::Mega { .. } = self {
             return self.sibling_from_fs_path(Path::new(raw_child_path));
         }
         // `\\HOST`（シェルの「ネットワーク」一覧の行、#1489）は std では相対扱いだが、それ自体が
@@ -1216,6 +1258,7 @@ impl VirtualPath {
             | VirtualPath::Ftp { path, .. }
             | VirtualPath::WebDav { path, .. }
             | VirtualPath::Seafile { path, .. }
+            | VirtualPath::Mega { path, .. }
             | VirtualPath::S3 { path, .. } => PathBuf::from(path),
             // FS 側で base とクエリを復元できるよう正規 URL を丸ごと渡す
             VirtualPath::Search { .. } => PathBuf::from(self.to_canonical_url()),
@@ -1325,6 +1368,10 @@ impl VirtualPath {
                 path: raw.into_owned(),
                 secure: *secure,
             },
+            Self::Mega { user, .. } => Self::Mega {
+                user: user.clone(),
+                path: raw.into_owned(),
+            },
             // 以下は境界形がそのまま正規 URL へ戻る（あるいは戻せない）。**ワイルドカードに
             // しない**——バリアントが増えたときに黙ってここへ落ちると、まさに「入口の数だけ
             // 取りこぼす」形になる。名指しにしておけば追加した側がコンパイルエラーで気付く。
@@ -1379,6 +1426,7 @@ impl VirtualPath {
             | VirtualPath::Ftp { .. }
             | VirtualPath::WebDav { .. }
             | VirtualPath::Seafile { .. }
+            | VirtualPath::Mega { .. }
             | VirtualPath::S3 { .. } => PathBuf::from(self.to_canonical_url()),
             VirtualPath::Search { .. } | VirtualPath::TagQuery { .. } => {
                 PathBuf::from(self.to_canonical_url())

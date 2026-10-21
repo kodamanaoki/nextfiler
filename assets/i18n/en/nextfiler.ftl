@@ -502,6 +502,7 @@ address-scheme-s3 = Amazon S3 / S3-compatible (HTTPS)
 address-scheme-s3http = S3-compatible (plain HTTP)
 address-scheme-seafile = Seafile (HTTPS)
 address-scheme-seafilehttp = Seafile (plain HTTP)
+address-scheme-mega = MEGA
 # Pattern mark syntax errors (#1487)
 toast-mark-pattern-missing = No pattern was given to mark with
 toast-mark-preset-none = No presets are registered

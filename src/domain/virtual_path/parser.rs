@@ -104,7 +104,7 @@ impl VirtualPath {
                 .collect();
             return Self::PCloud { segments };
         }
-        // 接続型スキーム（SFTP / FTP / WebDAV / S3 / Seafile）。綴りと系統の対応は
+        // 接続型スキーム（SFTP / FTP / WebDAV / S3 / Seafile / MEGA）。綴りと系統の対応は
         // `REMOTE_SCHEMES` が単一ソース。`://` まで含めて比較するため、`ftp` と `ftps` のように
         // 一方が他方の接頭になる綴りでも互いに一致せず、表の順序に依存しない。
         for s in REMOTE_SCHEMES {
@@ -124,6 +124,7 @@ impl VirtualPath {
                 RemoteFamily::WebDav => parse_webdav(rest, s.secure),
                 RemoteFamily::S3 => parse_s3(rest, s.secure),
                 RemoteFamily::Seafile => parse_seafile(rest, s.secure),
+                RemoteFamily::Mega => parse_mega(rest),
             };
         }
         if let Some(body) = path_str.strip_prefix("file://") {
@@ -773,6 +774,32 @@ fn parse_seafile(rest: &str, secure: bool) -> VirtualPath {
         user,
         path: decoded_path,
         secure,
+    }
+}
+
+/// `mega://` を除いた本体 `<ログイン名>[/<h>[/<h>…]]` を `VirtualPath::Mega` へ解析する（#2536）。
+///
+/// - **authority 全体がログイン名**（`@` を含むメールアドレスをそのまま書く。host:port は無い）。
+///   前後の空白を除いて小文字にする（`MegaConnections::endpoint_profile` と同じ正規形。MEGA は
+///   ログイン名の大小を区別しない）。パーセントデコードはしない（Seafile / S3 の user と同じ）
+/// - ログイン名が空（`mega://` / `mega:///…`）なら user は空（登録が 1 つならそれ、複数なら曖昧
+///   として扱う。Seafile の「user 空」と同じ）
+/// - `/path` は省略可（省略時と末尾 `/` のみはルート `/`）。区間はノードハンドル（base64url
+///   8 文字）なので符号化は不要だが、他の接続型と揃えて各区間をデコードする。空の区間
+///   （`//`・末尾 `/`）は落として、往復で正規形に揃える
+fn parse_mega(rest: &str) -> VirtualPath {
+    let (authority, path) = match rest.find('/') {
+        Some(pos) => (&rest[..pos], &rest[pos..]),
+        None => (rest, "/"),
+    };
+    let segments: Vec<String> = path
+        .split('/')
+        .filter(|seg| !seg.is_empty())
+        .map(decode_segment)
+        .collect();
+    VirtualPath::Mega {
+        user: authority.trim().to_lowercase(),
+        path: format!("/{}", segments.join("/")),
     }
 }
 

@@ -90,6 +90,7 @@ fn description(scheme: &RemoteScheme) -> String {
         (RemoteFamily::S3, false) => fl!("address-scheme-s3http"),
         (RemoteFamily::Seafile, true) => fl!("address-scheme-seafile"),
         (RemoteFamily::Seafile, false) => fl!("address-scheme-seafilehttp"),
+        (RemoteFamily::Mega, _) => fl!("address-scheme-mega"),
     }
 }
 

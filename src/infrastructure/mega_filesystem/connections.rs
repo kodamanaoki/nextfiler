@@ -123,6 +123,12 @@ impl MegaConnections {
         }
     }
 
+    /// テスト用: 既定パスのホルダーを `Arc` で返す（配線テストのダミー用）。
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Arc<Self> {
+        Arc::new(Self::new())
+    }
+
     /// テスト用: 一時パスのリポジトリと API のエンドポイントを注入して構築する（実データ・実サーバーに
     /// 触れない）。
     #[cfg(test)]

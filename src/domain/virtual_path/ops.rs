@@ -426,6 +426,23 @@ impl VirtualPathOps for VirtualPath {
                     })
                 }
             }
+            Self::Mega { user, path } => {
+                // `/<h>/<h>` の親は末尾区間を落とした文字列。ルート `/`（Cloud Drive）に親は無い。
+                // 区間は名前でなくノードハンドルなので、文字列の操作だけで親になる。
+                if path == "/" || path.is_empty() {
+                    None
+                } else {
+                    let trimmed = path.trim_end_matches('/');
+                    let parent_path = match trimmed.rfind('/') {
+                        Some(0) | None => "/".to_string(),
+                        Some(pos) => trimmed[..pos].to_string(),
+                    };
+                    Some(Self::Mega {
+                        user: user.clone(),
+                        path: parent_path,
+                    })
+                }
+            }
             // 検索結果の親は検索を開始したフォルダー（base）
             Self::Search { base, .. } => Some((**base).clone()),
             // タグ集約の親は「タグ」セクション見出し（#1318）。ツリーの階層
@@ -488,7 +505,9 @@ impl VirtualPathOps for VirtualPath {
             | Self::S3 { .. }
             // Seafile も S3 と同型: ルートは `/`（ライブラリ一覧）だけで、ライブラリ（`/repo_id`）は
             // 一覧の中の 1 項目（ライブラリ自体の作成・削除・改名は FS 側が明示エラーで止める）。
-            | Self::Seafile { .. } => self.parent().is_none(),
+            // MEGA も同型（ルートは Cloud Drive の `/` だけ。直下のノードは一覧の中の 1 項目）。
+            | Self::Seafile { .. }
+            | Self::Mega { .. } => self.parent().is_none(),
             // アーカイブのルートは「圧縮ファイルそのもの」＝親フォルダーの中の 1 項目なので
             // 転送できる。シェル名前空間・検索結果も入れ物ではない。
             //
@@ -651,6 +670,17 @@ impl VirtualPathOps for VirtualPath {
                     secure: *secure,
                 }
             }
+            // 名前でなく**ハンドルを置く**契約（境界パスの区間はノードハンドル）。名前から子の
+            // ハンドルは決まらないので、行からは `child_for_listing_item` / `child_location_of`
+            // （行の境界パスを使う）で組むこと。ここは新規ファイルの宛先（最後の区間がこれから作る
+            // 名前）を合成するジョブ層の `join_child` 用（`resolve_for_write` が読む）。
+            Self::Mega { user, path } => {
+                let base = path.trim_end_matches('/');
+                Self::Mega {
+                    user: user.clone(),
+                    path: format!("{}/{}", base, child),
+                }
+            }
             // **名前を基点の直下に置く**（`parent()` が基点を返すのと対）。検索ビューを
             // 「基点に居る」とみなす入口（#2249 時点では、移動先ダイアログへの相対名の直打ちと
             // 新規フォルダーの予定パス `plan_move_into_new_dir`）が頼る契約。
@@ -759,6 +789,20 @@ impl VirtualPathOps for VirtualPath {
                 if trimmed.is_empty() {
                     // サーバールート `/` の表示名はホスト名（タブ名等に使う）。
                     Some(host.clone())
+                } else {
+                    trimmed.rsplit('/').next().map(|s| s.to_string())
+                }
+            }
+            // MEGA の区間はノードハンドルで名前ではない（表示名は FS の get_display_name が担う）。
+            // ルート `/` はログイン名（空ならサービス名）。
+            Self::Mega { user, path } => {
+                let trimmed = path.trim_end_matches('/');
+                if trimmed.is_empty() {
+                    Some(if user.is_empty() {
+                        "mega.nz".to_string()
+                    } else {
+                        user.clone()
+                    })
                 } else {
                     trimmed.rsplit('/').next().map(|s| s.to_string())
                 }
@@ -948,6 +992,10 @@ impl VirtualPathOps for VirtualPath {
                     secure: *secure,
                 }
             }
+            Self::Mega { user, path } => Self::Mega {
+                user: user.clone(),
+                path: format!("/{}", normalize_url_path(path)),
+            },
             Self::Search { base, query } => Self::Search {
                 base: Box::new(base.normalize()),
                 query: query.clone(),

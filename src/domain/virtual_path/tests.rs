@@ -2221,6 +2221,29 @@ round_trip_table! {
             "seafilehttp://localhost:8000/",
         ),
     ],
+    Mega: VirtualPath::Mega { .. } => [
+        // ホストを持たず、authority 全体がログイン名（`@` を含む）。ルートは `/`。
+        rt(
+            "mega_root",
+            sample_mega("/"),
+            "mega://alice@example.com/",
+        ),
+        // 区間はノードハンドル（base64url 8 文字）。名前ではない。
+        rt(
+            "mega_handle_chain",
+            sample_mega("/AbCd1234/EfGh5678"),
+            "mega://alice@example.com/AbCd1234/EfGh5678",
+        ),
+        // user 省略（登録が 1 つならそれを使う入口）。
+        rt(
+            "mega_empty_user",
+            VirtualPath::Mega {
+                user: String::new(),
+                path: "/".to_string(),
+            },
+            "mega:///",
+        ),
+    ],
     Search: VirtualPath::Search { .. } => [
         rt(
             "search_local_base_term",
@@ -5926,6 +5949,118 @@ fn test_seafile_address_bar_path_is_human_readable() {
     assert_eq!(
         vp.address_bar_path(),
         "seafile://tester@example.com@seafile.example.com:443/REPO/My Docs"
+    );
+}
+
+// ─── MEGA（#2536）────────────────────────────────────────────────────
+
+/// 往復表用の MEGA サンプル。`user` はログイン名（メールアドレス＝`@` を含む、小文字の正規形）。
+fn sample_mega(path: &str) -> VirtualPath {
+    VirtualPath::Mega {
+        user: "alice@example.com".to_string(),
+        path: path.to_string(),
+    }
+}
+
+/// `mega://<ログイン名>/<h>/<h>` ⇄ バリアント。ログイン名は `@` を含み、大文字は小文字に揃う。
+/// ログイン名だけ・末尾 `/` はルート。
+#[test]
+fn mega_url_roundtrip() {
+    let vp = VirtualPath::from_string("mega://alice@example.com/AbCd1234/EfGh5678");
+    assert_eq!(vp, sample_mega("/AbCd1234/EfGh5678"));
+    assert_eq!(
+        vp.to_canonical_url(),
+        "mega://alice@example.com/AbCd1234/EfGh5678"
+    );
+    assert_eq!(
+        vp.address_bar_path(),
+        "mega://alice@example.com/AbCd1234/EfGh5678"
+    );
+
+    // ログイン名は MegaConnections::endpoint_profile と同じ正規形（trim + 小文字）。
+    // ハンドルは大小を区別するので、パスは小文字にしない。
+    assert_eq!(
+        VirtualPath::from_string("mega://Alice@Example.COM/AbCd1234"),
+        sample_mega("/AbCd1234")
+    );
+
+    // ログイン名だけ・末尾 `/` はルート。
+    assert_eq!(
+        VirtualPath::from_string("mega://alice@example.com"),
+        sample_mega("/")
+    );
+    assert_eq!(
+        VirtualPath::from_string("mega://alice@example.com/"),
+        sample_mega("/")
+    );
+    // 末尾 `/` は落ちて、同じ場所は同じ値になる。
+    assert_eq!(
+        VirtualPath::from_string("mega://alice@example.com/AbCd1234/"),
+        sample_mega("/AbCd1234")
+    );
+
+    // ログイン名が空なら user は空（登録が 1 つならそれ、複数なら曖昧として扱う）。
+    for url in ["mega://", "mega:///", "mega:///AbCd1234"] {
+        let VirtualPath::Mega { user, .. } = VirtualPath::from_string(url) else {
+            panic!("{url} は Mega に解析されるべき");
+        };
+        assert_eq!(user, "", "{url}");
+    }
+}
+
+#[test]
+fn mega_parent_and_is_root() {
+    assert_eq!(
+        sample_mega("/AbCd1234/EfGh5678").parent(),
+        Some(sample_mega("/AbCd1234"))
+    );
+    assert_eq!(sample_mega("/AbCd1234").parent(), Some(sample_mega("/")));
+    assert_eq!(sample_mega("/").parent(), None);
+    assert!(sample_mega("/").is_root_location());
+    assert!(!sample_mega("/AbCd1234").is_root_location());
+    assert!(!sample_mega("/AbCd1234/EfGh5678").is_root_location());
+}
+
+/// 表示名 "report.txt" の行が持つのは `/<h>` の境界パス。組まれるのが `/<h>` であって、
+/// 名前を join した `/report.txt` ではない（MEGA は全階層で表示名≠区間）。
+#[test]
+fn mega_child_for_listing_item_uses_the_row_path_not_the_name() {
+    let root = sample_mega("/");
+    assert_eq!(
+        root.child_for_listing_item("/AbCd1234", "report.txt"),
+        sample_mega("/AbCd1234")
+    );
+    // 深い階層でも同じ（Seafile はルート直下だけだった）。
+    let dir = sample_mega("/AbCd1234");
+    assert_eq!(
+        dir.child_for_listing_item("/AbCd1234/EfGh5678", "report.txt"),
+        sample_mega("/AbCd1234/EfGh5678")
+    );
+    // 同名の行が並んでも、行ごとに別の場所になる。
+    assert_ne!(
+        dir.child_for_listing_item("/AbCd1234/EfGh5678", "dup"),
+        dir.child_for_listing_item("/AbCd1234/IjKl9012", "dup")
+    );
+}
+
+#[test]
+fn mega_is_connection() {
+    let vp = sample_mega("/AbCd1234");
+    assert!(vp.is_mega());
+    assert!(vp.is_connection());
+    assert!(!vp.is_cloud());
+    assert!(!vp.is_id_based());
+    assert!(vp.service_type().is_none());
+    assert_eq!(vp.fs_boundary_path(), PathBuf::from("/AbCd1234"));
+    assert_eq!(vp.to_fs_path(), PathBuf::from("/AbCd1234"));
+    assert!(!sample_seafile("/", true).is_mega());
+}
+
+#[test]
+fn mega_sibling_from_fs_path_keeps_the_login() {
+    assert_eq!(
+        sample_mega("/AbCd1234").sibling_from_fs_path(Path::new("/EfGh5678/IjKl9012")),
+        sample_mega("/EfGh5678/IjKl9012")
     );
 }
 

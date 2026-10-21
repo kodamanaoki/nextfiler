@@ -36,6 +36,7 @@ use crate::infrastructure::box_filesystem::BoxFileSystem;
 use crate::infrastructure::dropbox_filesystem::DropboxFileSystem;
 use crate::infrastructure::ftp_filesystem::FtpConnections;
 use crate::infrastructure::google_drive_filesystem::google_drive_filesystem;
+use crate::infrastructure::mega_filesystem::MegaConnections;
 use crate::infrastructure::onedrive_filesystem::{OneDriveFileSystem, OneDriveType};
 use crate::infrastructure::onedrive_root_filesystem::{ONEDRIVE_ROOT_PATH, OneDriveRootFileSystem};
 use crate::infrastructure::pcloud_filesystem::PCloudFileSystem;
@@ -953,6 +954,34 @@ impl SchemeProvider for SeafileSchemeProvider {
     }
 }
 
+/// MEGA（`mega://`）を接続ホルダー（[`MegaConnections`]）経由で解決する（#2536）。
+///
+/// ホストは固定なので、ログイン名（`user`）の [`FileSystem`] をホルダーから引く。ログイン名が空なら
+/// 登録が 1 つのときはそれ、複数なら曖昧（[`AppError::ConnectionAmbiguous`]）。未接続なら
+/// [`AppError::ConnectionNotRegistered`] を返し、UI 層が接続ダイアログへ誘導する。
+struct MegaSchemeProvider {
+    connections: Arc<MegaConnections>,
+}
+
+impl SchemeProvider for MegaSchemeProvider {
+    fn supports(&self, path: &VirtualPath) -> bool {
+        path.is_mega()
+    }
+
+    fn resolve(
+        &self,
+        path: &VirtualPath,
+        _ctx: &ResolveContext,
+    ) -> Result<Arc<dyn FileSystem>, AppError> {
+        match path {
+            VirtualPath::Mega { user, .. } => Ok(self.connections.resolve(user)?),
+            other => Err(AppError::InvalidPath(
+                format!("not a mega path: {}", other.to_string_lossy()).into(),
+            )),
+        }
+    }
+}
+
 /// スキーム解決プロバイダーの登録済みベクタを構築する。
 ///
 /// 評価は **先頭一致**。疑似ルート（`Physical` の特殊文字列）を先に、任意の `Physical` を
@@ -982,6 +1011,7 @@ pub(super) fn build_scheme_providers(
     webdav_connections: Arc<WebDavConnections>,
     s3_connections: Arc<S3Connections>,
     seafile_connections: Arc<SeafileConnections>,
+    mega_connections: Arc<MegaConnections>,
     archive_fs_factory: Box<dyn ArchiveFileSystemFactory>,
     archive_providers: Vec<Arc<dyn ArchiveProvider>>,
 ) -> (
@@ -1030,6 +1060,9 @@ pub(super) fn build_scheme_providers(
         }),
         Arc::new(SeafileSchemeProvider {
             connections: seafile_connections,
+        }),
+        Arc::new(MegaSchemeProvider {
+            connections: mega_connections,
         }),
         // ── クラウド（遅延生成、汎用実装の 6 インスタンス）──
         Arc::new(CloudSchemeProvider {

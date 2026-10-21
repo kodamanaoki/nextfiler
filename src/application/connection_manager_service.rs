@@ -225,6 +225,7 @@ mod tests {
         assert_eq!(protocol_label("seafile"), "Seafile");
         assert_eq!(protocol_label("seafilehttp"), "Seafile (HTTP)");
         assert_ne!(protocol_label("seafile"), protocol_label("seafilehttp"));
+        assert_eq!(protocol_label("mega"), "MEGA");
         assert_eq!(protocol_label("sftp"), "SFTP");
         assert_eq!(protocol_label("ftps"), "FTPS");
         // 大小は問わない。未知のスキームも消えずに出る。
