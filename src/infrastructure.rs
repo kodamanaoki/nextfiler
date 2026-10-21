@@ -56,6 +56,7 @@ pub mod known_network_hosts;
 pub mod local_filesystem;
 pub mod lz4_provider;
 pub mod lzh_provider;
+pub mod mega_filesystem;
 pub mod migemo_dict_loader;
 pub mod network_drive;
 pub mod network_path;
