@@ -18,12 +18,15 @@
 //! - [`error`] — API の負数コード・HTTP ステータス・reqwest エラーの `AppError` への写像。
 //! - [`tree`] — `f` の応答を復号したノードツリー（HTTP を持たない純粋なデータ構造）。
 //! - [`path`] — 境界パス（`/` と `/<ハンドル>/<ハンドル>/…`）とノードツリーの対応。
+//! - [`transfer`] — 同期 `Read` / `Write` と暗号化した内容の HTTP 転送の橋渡し（復号と MAC 照合・
+//!   チャンク送信と `flush` でのノード化）。
 //!
-//! 後続のマイルストーンで、転送・`FileSystem` 実装などのモジュールが増える。
+//! 後続のマイルストーンで、`FileSystem` 実装などのモジュールが増える。
 
 pub mod client;
 pub mod crypto;
 pub mod error;
 pub mod hashcash;
 pub mod path;
+pub mod transfer;
 pub mod tree;

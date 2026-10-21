@@ -1003,6 +1003,20 @@ impl MegaClient {
         }
     }
 
+    /// ダウンロード URL の範囲取得を組み立てる（送らない）。共通のストリーミング部品
+    /// （`spawn_streaming_download`）へ渡すための形で、検査（509 など）は受け取った側が行う。
+    pub fn download_request(
+        &self,
+        url: &str,
+        start: u64,
+        end_inclusive: u64,
+    ) -> reqwest::RequestBuilder {
+        self.http.get(format!(
+            "{}/{start}-{end_inclusive}",
+            url.trim_end_matches('/')
+        ))
+    }
+
     /// アップロード URL へチャンクを送る（`POST <url>/<offset>`。`?d=` は付けない）。
     ///
     /// 応答本文: 空または `0` → [`UploadChunkResponse::Continue`]、base64url のトークン（SDK では 36
