@@ -1857,6 +1857,23 @@ impl<P: GraphProvider> WritableFileSystem for GraphFileSystem<P> {
         }
     }
 
+    /// 恒久削除は宣言していない（`DELETE driveItem` は recycle bin 行き。#862）ので、既定と同じく
+    /// 何も消さずに未対応エラーを返す。`delete_items_partial` と対で override しておくのは、
+    /// 将来 `permanentDelete` を足したときに部分実績を落とす既定へ黙って戻らないため（#1764）。
+    fn delete_items_permanently_partial(
+        &self,
+        _paths: &[PathBuf],
+        _names: Option<&[String]>,
+        _owner: Option<isize>,
+        _progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        _cancellation_token: Option<&AtomicBool>,
+    ) -> (DeleteOutcome, Result<(), AppError>) {
+        (
+            DeleteOutcome::none(),
+            Err(crate::domain::file_system::unsupported_permanent_delete_err()),
+        )
+    }
+
     fn supports_trash_restore(&self) -> bool {
         self.provider.trashes_restorably()
     }
