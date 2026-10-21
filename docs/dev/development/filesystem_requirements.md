@@ -34,7 +34,8 @@ NextFiler に**新しい種類のファイルシステム**（クラウド・接
 │   │           サーバーが黙って改名するため事前確認を FS が持つ → 直接実装（§4）。
 │   └─ No ── ステートフルな接続型プロトコル（セッション確立・接続維持・再接続が要る）か？
 │            └─ Yes → ③ ConnectionFileSystem<P> + trait ConnectionProvider
-│                      （例: SFTP / FTP・FTPS）
+│                      （例: SFTP / FTP・FTPS。ネットワークでなくても、セッションを開いて
+│                        使うデバイス API は乗る——WPD（MTP/PTP）、§4）
 │
 └─ いずれの汎用基盤にも当てはまらない
    （合成/疑似ルート・アーカイブ・OS 委譲など）
@@ -50,7 +51,7 @@ NextFiler に**新しい種類のファイルシステム**（クラウド・接
 |------|-------|------|------------------|------|
 | ① `RestCloudFileSystem<P>` | `CloudProvider` | `infrastructure/rest_cloud_filesystem.rs` | Dropbox / Box / Google Drive | OAuth + ステートレス HTTP。async(reqwest) を `block_on_async` で同期橋渡し。cursor ページング。 |
 | ② `GraphFileSystem<P>` | `GraphProvider` | `infrastructure/graph_filesystem.rs` | OneDrive / SharePoint | Microsoft Graph 双子。202+monitor ポーリング。 |
-| ③ `ConnectionFileSystem<P>` | `ConnectionProvider` | `infrastructure/connection_filesystem.rs` | SFTP / FTP・FTPS | ステートフル接続。セッション/プール/再接続/タイムアウトを共通化。**同期実装**（tokio 不要）。 |
+| ③ `ConnectionFileSystem<P>` | `ConnectionProvider` | `infrastructure/connection_filesystem.rs` | SFTP / FTP・FTPS / WPD | ステートフル接続。セッション/プール/再接続/タイムアウトを共通化。**同期実装**（tokio 不要）。 |
 
 > **SMB は基盤に乗らない例外**: SMB はファイル操作を Windows の UNC マウント
 > （`WNetAddConnection2W`）経由で `LocalFileSystem` に委譲するため、ユーザー空間で
@@ -728,6 +729,34 @@ HTTP は乗らない。新規クレートは無い（reqwest の `json` / `multi
 日時の変更（アップロードの `last_modify` はあるが `open_write` が元の日時を受け取らない）・暗号化
 ライブラリの解錠・サブパス配下に置いた Seafile（`SITE_ROOT`）・サーバー検索・名前に `\` を含む項目は
 初回スコープ外。
+
+### WPD（MTP/PTP、#1401）の写像
+
+実装済み（`infrastructure/wpd_filesystem/`）。USB でつないだスマホ・デジタルカメラを `wpd://<デバイス名>/<ストレージ>/…` として扱う。
+**③ `ConnectionFileSystem<WpdProvider>` に載せた**——セッション（デバイスを開いたもの）を持ち、プール・切断検出・
+1 回再接続・`SessionLease` をそのまま使える。ネットワークではないが「開いて使う」点が接続型と同じ。
+シェル名前空間経由にしなかったのは、シェル項目から中身を読み書きする経路が `ShellFileSystem` に無く、MTP の解析名（`\\?\usb#…`）が `\` を含んで親の計算も崩れるため。
+詳細: [`specs/filesystem/wpd.md`](../specs/filesystem/wpd.md)。
+
+| 要素 | 実装 |
+|------|----------|
+| スキーム・パス | `wpd://<デバイス名>/<ストレージ>/…`（`VirtualPath::Wpd { device, path }`）。ポートも認証も無いので **`REMOTE_SCHEMES` には入れない**（`parse_wpd` が独自の接頭辞として解析）。`ConnectionFileSystem::item_location` は `"wpd"` を `Wpd` へ写す |
+| 接続単位 | 1 プロバイダー（`WpdProvider`）＝ 1 デバイス（PnP ID）。資格情報・保存接続は無い（`connect` は `profile` / `credential` を使わない）。共有ホルダー `WpdDevices` が解決のたびにデバイスを列挙して名前で引き、PnP ID ごとに `ConnectionFileSystem` を使い回す。`connect` で開けない（抜かれた後の PnP ID）ときは `AppError::DeviceNotConnected` へ寄せる（`PathNotFound` のままだと `try_exists` が「その場所は無い」と表明してしまう） |
+| ID 解決 | WPD のオブジェクトは**パスでなく ID で指す**。ルート（`DEVICE`）から 1 段ずつ子を列挙して名前で照合し、結果を `ObjectIdCache`（パス→ID）に溜める。列挙済みフォルダーに無い名前は列挙し直さず `PathNotFound`。`list_dir` は**常に列挙し直して記録を差し替える**。古い ID（`PathNotFound`）は 1 回だけ引き直す（`with_object`） |
+| 階層 | ルート直下は機能オブジェクト（ストレージ）だけを見せる。ストレージ直下（デバイスのルート）には作成できない（`Unsupported`）。ストレージそのものは削除できない |
+| `open_read` | `IPortableDeviceResources::GetStream`（既定リソース `WPD_RESOURCE_DEFAULT`）のストリームを `WpdReader`（`Read`）で包み `SessionLease` で 1 本占有。切断（`NotConnected`）なら `lease.poison()` |
+| `open_write` | `WpdWriter`。`size_hint` があればその長さで作成を始めて直接書く。無ければ（エクスポート経路）一時ファイルへ溜め、`flush` の時点で長さを確定させてから送る。**`flush` で確定し、`flush` 無しの drop は破棄する**（作りかけを残さない。FTP の `FtpWriter` とは逆） |
+| 上書き | MTP に「中身の差し替え」は無く同名オブジェクトが並べて作れてしまう。**新オブジェクトを確定してから旧オブジェクトを削除**（転送が失敗しても元が残る）。旧を消せなかったときは警告ログのみで成功を返す |
+| `create_dir` / `create_file` / `rename` | 既存の同名は `AlreadyExists`（`create_file` は空ファイルに置き換える）。改名は `WPD_OBJECT_ORIGINAL_FILE_NAME` の書き換えで、デバイスが拒めば `Unsupported` |
+| `delete_one` | 恒久削除（デバイスにごみ箱が無い）。フォルダーは再帰削除。`ConnectionFileSystem` の既定どおり仮想ごみ箱へ退避できる。`remove_empty_dir` は子があれば消さない |
+| `copy_one` / native | **opt-in しない**（`supports_native_transfer` は既定 `false`）。`IPortableDeviceContent::Copy` / `Move` に対応するデバイスは少なく Android の MTP は受け付けないため、同一デバイス内も共通層のクロス FS ストリーミング（copy=download+upload、move=copy+delete）に任せる |
+| 日時変更 | 非対応（`timestamp_change_support` は既定の `None`） |
+| `is_fatal_disconnect` | 既定（`NotConnected` は `io_error_of` が切断 HRESULT から付ける。`is_disconnect_io_error` に乗る） |
+| COM | デバイスは **`PortableDeviceFTM`**（free-threaded marshaler 集約）で生成する。`WpdSession` を別スレッドへ貸し出してよい（`PortableDevice` だと作ったアパートメント以外から `RPC_E_WRONG_THREAD`）。公開関数は入口で `ComScope` を取る |
+| タイムアウト・プール | 操作 30 秒（端末が画面ロック中だと応答を止めることがある）。プールに残すセッションは 2 本（MTP は 1 デバイスへの要求を直列に処理する） |
+| テスト | COM に触らない層を fake で回す: `ObjectSource`（偽のツリーで ID 解決・キャッシュ・不在・古い ID の引き直し）と `UploadDevice` / `UploadStream`（偽のデバイスで確定・破棄・上書き・キャンセル）。HRESULT の写像は純関数で検査する。**実機（実際のスマホ・カメラ）の動作は手動検証** |
+
+抜き差しの自動反映・接続管理ダイアログ・サムネイル・ネイティブ Copy/Move・日時変更は初回スコープ外。
 
 ---
 

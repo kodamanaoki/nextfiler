@@ -16,14 +16,15 @@ NextFiler の機能要件・実行モデルに関する仕様です。
 | **圧縮ファイル**         | 圧縮ファイルのブラウズ（ZIP / RAR / 7z / tar 系 / gz / bz2 / xz / zst / lz4 / CAB / ISO / LZH）。**物理書庫の ZIP だけは書き込み可**（追加・削除・名前の変更など、#1477）で、ネストした書庫と ZIP 以外は読み取り専用。アーカイブ内のアーカイブも多段で開ける |
 | **クラウド**             | SharePoint / OneDrive（Business・Personal）/ Google Drive / Dropbox / Box / pCloud。サービスごとに有効／無効を設定でき、既定はすべて無効。iCloud Drive は公開 API が無いため対象外（iCloud for Windows の同期フォルダーをローカルとして扱う）。デスクトップクライアントの同期フォルダー（OneDrive / iCloud Drive / Nutstore / SeaDrive ほか Cloud Files API に乗るもの、Dropbox、Google Drive for desktop のミラーフォルダー、Box Drive、pCloud の同期フォルダー）は自動検出してツリーの「同期フォルダー」セクションに並べる（#1508 / #2467 / #2468 / #2470 / #2472 / #2473） |
 | **ネットワーク**         | SMB（UNC パスとして扱う。ツリーの「ネットワーク」→ サーバー（`\\HOST`）→ 共有と辿れ、サーバーの共有一覧は WNet で列挙する #1489）/ SFTP（`sftp://`）/ FTP・FTPS（`ftp://` / `ftps://`）/ WebDAV（`webdav://` / `davs://`）/ S3・S3 互換（`s3://` / `s3http://`）/ Seafile（`seafile://` / `seafilehttp://`、Web API） |
-| **疑似フォルダー**       | ツリーのセクション見出し（`pinned://` / `tag://` / `drives://` / `cloud://` / `sync://` / `wsl://`）、ホーム画面（`home://`、[ホーム画面](ui/home_view.md)）、クラウドの合成ルート（`onedrive-root://` / `sharepoint-root://`）、検索結果（`search://`）、タグの横断集約（`tag://{id}`） |
+| **ポータブルデバイス**   | USB でつないだスマホ・デジタルカメラ（MTP/PTP）を `wpd://<デバイス名>/<ストレージ>/…` としてブラウズ・コピー・フォルダー作成・改名・削除（恒久削除。日時変更は非対応）。ツリーの「デバイス」セクションに並び、抜き差しは自動では反映されない（一覧は F5、ツリーは再起動まで）。保存する接続も認証も無い（[WPD](filesystem/wpd.md)） |
+| **疑似フォルダー**       | ツリーのセクション見出し（`pinned://` / `tag://` / `drives://` / `cloud://` / `sync://` / `wsl://` / `devices://`）、ホーム画面（`home://`、[ホーム画面](ui/home_view.md)）、クラウドの合成ルート（`onedrive-root://` / `sharepoint-root://`）、検索結果（`search://`）、タグの横断集約（`tag://{id}`） |
 
 - ローカル・リモート・仮想を問わず、パスは [`VirtualPath`](../architecture/virtual_path.md) で統一して表現します。
 - パスからファイルシステム実装への解決は `SchemeProvider` レジストリが担い、スキームの追加は
   「プロバイダー 1 つ + レジストリ登録 1 行」で完結します（[アーキテクチャ](../architecture.md)）。
 - FTPS / `davs://` のサーバー証明書は指紋 TOFU で検証するため、自己署名証明書のサーバーにも接続できます。
 
-各ストレージの詳細仕様: [SharePoint](filesystem/sharepoint.md) / [OneDrive](filesystem/onedrive.md) / [Google Drive](filesystem/google_drive.md) / [Dropbox](filesystem/dropbox.md) / [Box](filesystem/box.md) / [pCloud](filesystem/pcloud.md) / [SMB](filesystem/smb.md) / [パスの扱い](filesystem/path_handling.md) / [圧縮形式プロバイダー](../development/archive_providers.md) / [認証](auth/overview.md)
+各ストレージの詳細仕様: [WPD](filesystem/wpd.md) / [SharePoint](filesystem/sharepoint.md) / [OneDrive](filesystem/onedrive.md) / [Google Drive](filesystem/google_drive.md) / [Dropbox](filesystem/dropbox.md) / [Box](filesystem/box.md) / [pCloud](filesystem/pcloud.md) / [SMB](filesystem/smb.md) / [パスの扱い](filesystem/path_handling.md) / [圧縮形式プロバイダー](../development/archive_providers.md) / [認証](auth/overview.md)
 
 なお、アーカイブの**ブラウズ**は上記の全形式に対応しますが、作成・展開はその一部だけです。
 [圧縮](operations/commands.md#圧縮) コマンドが作れるのも [展開](operations/commands.md#展開)
@@ -418,7 +419,7 @@ NextFiler の機能要件・実行モデルに関する仕様です。
   それぞれの置き場所が出ます。名前パターンや条件（`*.bak` / `type:image` / `after:` / 特定
   フォルダー配下）で**自動的にタグを付けるルール**も定義できます。
 - **ウィンドウ構成**: 1 画面 / 2 画面分割、タブ、フォルダーツリーを切り替えられます。ツリーは
-  「ピン留め」「タグ」「ドライブ」「クラウドドライブ」「同期フォルダー」「WSL」のセクションを持ちます（同期フォルダーと WSL は該当が無ければ出ません。クラウドドライブも全サービスが無効なら見出しごと出ません。既定は全サービス無効で、タグも設定 `[tags] enabled = false` で出なくなります）。`Ctrl+↓` で
+  「ピン留め」「タグ」「ドライブ」「クラウドドライブ」「同期フォルダー」「WSL」「デバイス」のセクションを持ちます（同期フォルダーと WSL は該当が無ければ出ません。「デバイス」は USB 接続のスマホ・カメラ（WPD）の入口で、0 台でも見出しを出します。クラウドドライブも全サービスが無効なら見出しごと出ません。既定は全サービス無効で、タグも設定 `[tags] enabled = false` で出なくなります）。`Ctrl+↓` で
   開いているタブ（と最近閉じたタブ）の一覧を開き、絞り込んで切り替えられます。
 - **タブセット**: 両ペインのタブ構成（ロックを含む）に名前を付けて保存し、後から置き換え / 追記で
   開けます（`tab-set-save` / `tab-set-open` / `tab-set-append` / `tab-set-delete`、#1396）。

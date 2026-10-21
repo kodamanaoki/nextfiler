@@ -1,0 +1,175 @@
+# WPD（MTP/PTP デバイス）アクセス機能 詳細仕様
+
+NextFiler における、USB でつないだスマートフォン・デジタルカメラ（MTP/PTP）へのアクセス機能の詳細仕様（#1401）。
+実装は `src/infrastructure/wpd_filesystem.rs` と `wpd_filesystem/`、「デバイス」セクションは
+`src/infrastructure/devices_root_filesystem.rs`。
+
+> [!IMPORTANT]
+> WPD は他の接続型（SFTP / FTP）と次の点が違う。
+>
+> 1. **保存する接続も資格情報も無い。** デバイスはつながっていれば OS が列挙するので、解決のたびに列挙して名前で引く。
+> 2. **オブジェクトはパスでなく ID で指す。** 名前からの解決は 1 段ずつの列挙になり、デバイスとの往復が高くつくのでキャッシュする（[§4](#4-パス--オブジェクト-id-の解決)）。
+> 3. **「既存オブジェクトの中身を差し替える」操作が無い。** 上書きは「新しく作って確定してから古いものを消す」（[§5](#5-書き込みと上書き)）。
+
+実機（実際の端末）の動作は自動テストの対象外で、手動で確かめる（[§9](#9-テスト)）。
+
+---
+
+## 1. 位置づけ
+
+シェル名前空間（エクスプローラーの「PC」配下に出る端末）を経由しない。シェル項目から中身を読み書きする経路が
+`ShellFileSystem` に無く、MTP の解析名（`\\?\usb#…`）が `\` を含んで親の計算も崩れるため、WPD COM API を直接呼ぶ。
+
+接続型 FS 基盤③（`ConnectionFileSystem<P>` + `ConnectionProvider`、[基盤の要約](../../development/filesystem_requirements.md)）に載せる。
+
+| 型 | 所在 | 用途 |
+| --- | --- | --- |
+| `WpdProvider` | `wpd_filesystem/provider.rs` | `ConnectionProvider` 実装。1 プロバイダー＝1 デバイス（PnP ID）。パス→ID のキャッシュ（`ObjectIdCache`）を持つ |
+| `WpdSession` | `wpd_filesystem/com.rs` | 開いたデバイス 1 本ぶんの COM 操作。COM の型はこのファイルの外へ出さない |
+| `ObjectIdCache` / `ObjectSource` | `wpd_filesystem/object_tree.rs` | デバイス内パス→オブジェクト ID の解決とキャッシュ。COM に触らず、列挙は `ObjectSource` 越し |
+| `WpdReader` / `WpdWriter` | `wpd_filesystem/transfer.rs` | 転送ストリームの `Read` / `Write` 橋渡し |
+| `WpdDevices` / `connected_devices` / `assign_names` | `wpd_filesystem/devices.rs` | 接続中デバイスの列挙・名前付け・`wpd://` の解決 |
+| `build_devices_children` | `devices_root_filesystem.rs` | 「デバイス」セクション（`devices://`）の子 |
+
+---
+
+## 2. URL とデバイス名
+
+```
+wpd://<デバイス名>/<ストレージ>/<フォルダー>/…
+```
+
+`VirtualPath::Wpd { device, path }`。`device` は URL のホスト部、`path` はデバイス内パス（必ず `/` 始まり・`/` 区切り、ルートは `/`）。
+
+- ポートも認証も無いので、接続型の `RemoteFamily` には入れず **`REMOTE_SCHEMES` に載せない**。パーサー（`parse_wpd`）が独自の接頭辞として扱う。
+  スキーム名の綴りは大文字小文字を区別しない。
+- `wpd://dev` と `wpd://dev/` はどちらもデバイスのルート。デバイス名が空の `wpd://` は不正な URL として他の分岐に任せる。
+- デバイス名・パスの各セグメントはパーセント符号化して書き出し、解析でデコードする（空白・日本語・括弧を含みうる）。
+- デバイス名の照合は**大文字小文字を無視**する（`VirtualPath` の等値比較も `WpdDevices::resolve` も ASCII の大文字小文字を区別しない）。
+- ルート（`/`）の親は `devices://`（「デバイス」セクション見出し）。ルート `/` の表示名はデバイス名、それ以外は末尾の区間。
+
+### 2.1 デバイス名の付け方
+
+URL のホスト部には利用者向けの名前（OS が返す**フレンドリ名**）を使う——アドレスバーで読めて手で打て、履歴にもそのまま残るため。
+`assign_names` が列挙結果に名前を付ける。
+
+- 並びは **PnP ID 順**。PnP ID は端末のシリアル番号を含むので、同じ 2 台なら抜き差ししても同じ側に同じ名前が付く。
+- 名前の中の `/` と `\` は `_` にする（パスの区切りと読まれるため）。前後の空白は落とす。空になったら `Device`。
+- 同じ名前（大文字小文字を区別しない）が続いたら、2 台目以降に ` (2)`, ` (3)` … を付ける。番号付きの名前が別の端末の実名と重なる場合は次の番号へ進む。
+
+---
+
+## 3. 「デバイス」セクション（`devices://`）
+
+ツリーの見出し「デバイス」（表示順は WSL の直後）。実装はセクション記述子（`scheme_registry`）の 1 件で、`SectionRootFileSystem` が `build_devices_children` を子の供給元として使う。
+
+- 子は接続中の各デバイスで、行き先は `wpd://<デバイス名>/` の正規 URL（`FileItem::path` がそのまま完全なロケーション）。
+- **0 台でも見出しを出す**（WSL・同期フォルダーは該当が無いと出ないのと違う）。デバイスは起動後に抜き差しされ、見出しが入口になるため。
+- 列挙（`connected_devices`）は OS の PnP 一覧を読むだけでデバイスとは通信しないので UI スレッドから呼べる。失敗はログに残して空を返す。
+- **ツリーの子は起動時の列挙**（`build_tree_roots`）。**一覧（`devices://` を開く）はその都度列挙する。**
+  抜き差しの自動反映は無い（一覧は F5、ツリーは再起動まで）。
+- 祖先チェーンは `parent()` を辿るだけで `devices://` → `wpd://dev/` → … とつながる。
+
+---
+
+## 4. パス → オブジェクト ID の解決
+
+WPD のオブジェクトは MTP のオブジェクトハンドル由来の不透明な ID で指す。`/内部共有ストレージ/DCIM` を ID へ引くには、ルート（ID `DEVICE`）から
+1 段ずつ子を列挙して名前で照合する。この規則は `ObjectIdCache`（`object_tree.rs`）が持つ。
+
+| 規則 | 内容 |
+| --- | --- |
+| ルート直下 | 機能オブジェクト（ストレージ）だけを見せる。ストレージはフォルダーとして降りられる |
+| 最長接頭辞 | キャッシュにある最長の接頭辞から先だけを列挙で引く |
+| 列挙済みフォルダーの不在 | 子を全件列挙して記録したフォルダーに無い名前は、列挙し直さず `PathNotFound`。コピーで新しい名前を書くたびに宛先（DCIM なら数千件）を引き直さないため |
+| `list_dir` | **常に列挙し直し**、記録を差し替える（前回あって今回無い子は配下ごと捨てる）。端末側の変化は一覧の再読み込みで見える |
+| 古い ID | 解決の途中でキャッシュ由来の ID の子を引けなかったら、その接頭辞以下を捨ててルートから 1 回だけ引き直す。解決し終えた ID が古かった場合は `with_object` が `PathNotFound` を見て 1 回だけ引き直す。不在で失敗した操作は何も起こしていないので書き込みでも繰り返してよい |
+| 作成・改名・削除 | 作成・改名の直後は 1 件を記録し、削除・改名元はその配下ごと捨てる |
+| 区切り | `/` と `\` を区切りとして受け、空要素は捨てる |
+
+名前はオブジェクトの `WPD_OBJECT_ORIGINAL_FILE_NAME`（実名）。ストレージ（機能オブジェクト）は `WPD_OBJECT_NAME` しか持たないのでそちらへ落ち、
+どちらも無ければ ID を名前にする。サイズはファイルだけ、日時は `WPD_OBJECT_DATE_MODIFIED`（端末のローカル時刻を UTC へ直す。0 は「値なし」）。
+
+デバイスのルート `/` の `stat` はデバイスと通信せずディレクトリを返す。
+
+---
+
+## 5. 書き込みと上書き
+
+`open_write` は `WpdWriter` を返す。
+
+- `size_hint` があればその長さで作成を始め、デバイスへ直接書く。申告より多く書くと `InvalidInput`、少ないまま確定しようとすると `UnexpectedEof`（確定しない）。
+- `size_hint` が無い（エクスポート経路）ときは**一時ファイルに溜め**、`flush` の時点で長さを確定させてから送る。
+- **`flush` で確定する**（`Commit`）。共通層は転送後に必ず `flush` を呼ぶので、デバイス側のエラーはそこで返る。
+  **`flush` されずに drop されたら確定せず破棄する**（キャンセル・途中失敗。作りかけを残さない。FTP の `FtpWriter` が drop でも確定を試みるのと逆）。
+- キャンセル（`cancellation_token`）は `ErrorKind::Other` で中断する（`write_all` が再試行する `Interrupted` は使わない）。
+- 上書きは**新しいオブジェクトを確定してから古いものを削除**する（転送が失敗しても元は残る）。確定後に旧を消せなかったときは警告ログだけで成功を返す（同名が 2 つ残る）。
+- `create_file` は空ファイルを作る。既存なら新しい空のオブジェクトを確定してから旧を消す（置き換え）。`create_dir` は既存の同名があれば `AlreadyExists`。
+- ストレージ直下（デバイスのルート。ストレージの並び）には作成できない（`Unsupported`）。
+
+---
+
+## 6. 操作ごとの扱い
+
+| 操作 | 扱い |
+| --- | --- |
+| 読み取り | `IPortableDeviceResources::GetStream`（`WPD_RESOURCE_DEFAULT`）のストリームを `WpdReader` で包み、`SessionLease` で 1 本占有する。切断（`NotConnected`）ならセッションをプールへ戻さない |
+| 改名 | `WPD_OBJECT_ORIGINAL_FILE_NAME` の書き換え。続けて表示名（`WPD_OBJECT_NAME`）も揃える（拒まれても無視）。デバイスが実名の書き換えを拒めば `Unsupported`。プロパティ単位の失敗も `VT_ERROR` から拾う |
+| 削除 | **恒久**（デバイスにごみ箱が無い）。フォルダーは配下ごと削除し、再帰削除を受け付けないデバイスでは配下を先に 1 件ずつ消す。ストレージそのものは `Unsupported`。仮想ごみ箱は `ConnectionFileSystem` の既定どおり |
+| 空フォルダーの削除（`remove_empty_dir`） | 子が 1 つでもあれば消さない（`DirectoryNotEmpty`）。ストレージは `Unsupported` |
+| コピー・移動 | **ネイティブ転送を opt-in しない**（`supports_native_transfer` は `false`）。`IPortableDeviceContent::Copy` / `Move` に対応するデバイスは少なく Android の MTP は受け付けないため、同一デバイス内も共通層のクロス FS ストリーミング（copy=download+upload、move=copy+delete）に任せる |
+| 日時変更 | 非対応（`timestamp_change_support` は既定の `None`）。プロパティダイアログの日時フィールドは無効になる（[プロパティ](../ui/dialogs/properties.md)の対応表） |
+| 一覧の並び | フォルダー優先＋名前昇順（大文字小文字無視）。他の接続型と同じ |
+
+---
+
+## 7. エラー写像
+
+`map_hresult`（`com.rs`）が WPD の HRESULT を `AppError` へ写す。
+
+| HRESULT | `AppError` |
+| --- | --- |
+| `ERROR_NOT_FOUND` / `ERROR_FILE_NOT_FOUND` / `ERROR_PATH_NOT_FOUND` | `PathNotFound`（キャッシュの ID が古かったときもこれになり、引き直しの合図になる） |
+| `E_NOTIMPL` / `ERROR_NOT_SUPPORTED` | `Unsupported` |
+| `ERROR_ALREADY_EXISTS` / `ERROR_FILE_EXISTS` | `AlreadyExists` |
+| `E_ACCESSDENIED` / `ERROR_ACCESS_DENIED` | `PermissionDenied` |
+| 切断（`E_WPD_DEVICE_NOT_OPEN` / `E_WPD_DEVICE_IS_HUNG` / `ERROR_DEVICE_NOT_CONNECTED` / `ERROR_DEV_NOT_EXIST` / `ERROR_GEN_FAILURE` / `ERROR_NOT_READY` / `ERROR_SEM_TIMEOUT` / `ERROR_BUSY`） | `Io(ErrorKind::NotConnected)`——接続プールの「1 回だけ再接続」と、検索・ジョブの「残りを打ち切る」判定（`is_connection_lost`）に乗る |
+| 上記以外 | `Io` |
+
+デバイスが**つながっていない**（名前で引けない、または PnP ID を開けない）ときは `AppError::DeviceNotConnected`（`error-device-not-connected`）。
+「デバイス {name} が接続されていません。USB ケーブルでつなぎ、端末側で「ファイル転送」を選んでください。」を**トースト**（`Recoverable`）で出す。
+`ConnectionNotRegistered`（接続ダイアログへ誘導）と分けるのは、利用者の次の一手が違うため——WPD に保存する接続は無く、ケーブルをつなぎ直すしかない。
+`connect` で開けないとき `PathNotFound` / `Io` を `DeviceNotConnected` へ寄せるのは、`PathNotFound` のままだと `try_exists` が「その場所は無い」と表明してしまうため。
+
+---
+
+## 8. スレッドと COM
+
+ジョブスレッド・UI スレッドとも STA で、接続プールのセッションはスレッドをまたいで貸し出される。デバイスは **`PortableDeviceFTM`**（free-threaded marshaler を集約した実装）で生成する。
+FTM のオブジェクトはどのアパートメントからでもプロキシ無しで直接呼べるので、`WpdSession` を別スレッドへ渡してよい（`unsafe impl Send`）。
+`PortableDevice`（アパートメント・スレッドの既定の実装）で生成すると、作ったアパートメント以外からの呼び出しが `RPC_E_WRONG_THREAD` になる。
+
+- 呼び出し側スレッドが COM 未初期化のこともある（テストスレッド・tokio のワーカー）ので、公開関数は入口で `ComScope` を取る。
+- デバイスは読み書きで開き、アクセス拒否なら読み取り専用で開き直す（PTP のカメラ等、書き込みアクセスを拒むデバイスがある）。クライアントの `SECURITY_QUALITY_OF_SERVICE` は `SECURITY_IMPERSONATION`
+  （既定の匿名レベルだとドライバーが呼び出し元を識別できず、一部の操作を拒む）。
+- 操作 1 回の上限は 30 秒（MTP は端末が画面ロック中だと応答を止めることがある）。プールに残すセッションは 2 本（MTP は 1 デバイスへの要求を直列に処理する）。
+- `WpdDevices::resolve` はこの時点でデバイスを開かない（プールの遅延接続）。PnP ID ごとに `ConnectionFileSystem` を使い回す。
+
+---
+
+## 9. テスト
+
+- COM に触らない層を fake で回す: `ObjectSource`（偽のツリーで ID 解決・キャッシュ・不在・古い ID の引き直し、`object_tree.rs`）と
+  `UploadDevice` / `UploadStream`（偽のデバイスで確定・破棄・上書き・サイズ不足、`transfer.rs`）。
+- 名前付け（`assign_names`）、`wpd://` の解析・書き出し・親子（`virtual_path/tests.rs`）、`devices://` の子（`devices_root_filesystem.rs`）、HRESULT の写像（`com.rs`）は純粋な単体テスト。
+- **実機（実際のスマホ・カメラ）の動作は手動検証**。自動テストは端末の有無に依存しない（`connected_devices` の件数は環境依存なので主張しない）。
+
+---
+
+## 10. 既知の制約とスコープ外
+
+- **抜き差しの自動反映は無い。** 一覧は F5、ツリーの「デバイス」の子は再起動まで（監視を持たない他の接続型 FS と同じ見え方）。
+  端末側で増えた項目も、一覧の再読み込みまで見えない。
+- 接続管理ダイアログ（保存接続が無いので不要）・サムネイル・ネイティブ Copy/Move・日時変更は対象外。
+- 削除は元に戻せない（デバイスにごみ箱が無い）。
+- 登録フォルダー（エイリアス）はデバイス内のパスを URL に継げる（`location_alias`）。
