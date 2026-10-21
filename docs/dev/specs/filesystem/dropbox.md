@@ -333,7 +333,7 @@ POST /files/list_folder
 | ダウンロード | `open_read` | ✅ 実装済 | `POST /files/download`（実体は `dropbox_filesystem/reader.rs`） |
 | アップロード | `open_write` | ✅ 実装済 | `POST /files/upload`（< 4 MB）/ `upload_session/*`（≥ 4 MB） |
 | リネーム | `rename` | ✅ 実装済 | `POST /files/move_v2` |
-| 削除 | `delete_items` | ✅ 実装済 | `POST /files/delete_v2` |
+| 削除 | `delete_items` | ✅ 実装済 | `POST /files/delete_v2`（ごみ箱行き）。`trashes_restorably`（#2713）: **ファイルだけ**戻せる。応答の `metadata.id`（`id:...`）を鍵にし、`Z` は `untrash_one` が `files/get_metadata`（`include_deleted`）で元のパスを確かめ → `files/list_revisions {path: id, mode: "id", limit: 1}` の最新 rev で `files/restore {path, rev}`。フォルダーは鍵 `None`（`files/restore` は rev 必須でフォルダーに無い）で、1 件でも含む削除はその全体が取り消せない記録になる |
 | コピー | `copy_items` | ✅ 実装済 | `POST /files/copy_v2` |
 | 移動 | `move_items` | ✅ 実装済 | `POST /files/move_v2` |
 | 複製 | `duplicate_item` | ✅ 実装済 | `POST /files/copy_v2`（ラッパー） |
@@ -457,6 +457,23 @@ POST /files/move_v2   { "from_path": "...", "to_path": "...", "autorename": fals
 
 `open_read` / `open_write` を通じてクロス FS コピーが可能（`job_manager::cross_fs_copy_items`）。
 
+### 5.6 ごみ箱からの復元（`restore_trashed`, #2713）
+
+実測（2026-10-21、実アカウント）に基づく。
+
+- `files/delete_v2` の応答は `{"metadata":{".tag":"file"|"folder","id":"id:...","rev":...}}`（フォルダーに `rev` は無い）。
+  ファイルの `id` を復元の鍵にする。
+- ファイルの `files/restore {path, rev}` は 200 で **id 不変**。`path` に `id:...` は使えない（400）ので実パスが要る。
+- **同じパスに生きているファイルがあると restore は黙って上書きする**（既存の中身が消える）。そのため `untrash_one`
+  は先に `files/get_metadata {path, include_deleted: true}` で確かめる: 生きていて id が鍵と同じなら既に戻って
+  いる（成功扱い）、別の id なら restore を呼ばず `AlreadyExists`、`.tag == "deleted"` または 409 `path/not_found`
+  なら復元へ進む。確認から restore までの間に別の項目が作られる競争は残る（API に「無ければ」条件が無い）。
+- 削除後でも `files/list_revisions {path: "id:...", mode: "id"}` は最新 rev を返す。409 `path/not_found`・entries 空、
+  `files/restore` の 409 `path/not_found` / `invalid_revision` は `PathNotFound`（もう戻せない）。
+- 親フォルダーが消えていても restore は親を作り直して成功する。
+- **フォルダーは戻せない**: `files/restore` は rev 必須でフォルダーに無く、削除済みフォルダーへの `list_folder` は
+  409 `path/not_found`。フォルダーは鍵 `None`（別 Issue）。
+
 ---
 
 ## 6. 非同期とスレッドの設計
@@ -497,6 +514,9 @@ Reader / Writer はそれぞれ専用スレッド・ランタイムでブロッ�
 | リネーム / 移動 | POST | `/files/move_v2` | API |
 | コピー | POST | `/files/copy_v2` | API |
 | 削除 | POST | `/files/delete_v2` | API |
+| ごみ箱からの復元（ファイルのみ。#2713） | POST | `/files/restore` | API。body `{path, rev}`。`path` は実パス（`id:...` は不可） |
+| 削除済みの最新 rev（#2713） | POST | `/files/list_revisions` | API。body `{path: "id:...", mode: "id", limit: 1}` |
+| 復元前の確認（#2713） | POST | `/files/get_metadata` | API。body に `include_deleted: true` |
 | 検索 | POST | `/files/search_v2` ／ `/files/search/continue_v2` | API |
 | ダウンロード | POST | `/files/download` | CONTENT |
 | アップロード（小）／ファイル作成 | POST | `/files/upload`（`create_file` は `mode:add` / `autorename:false` / `strict_conflict:true`） | CONTENT |

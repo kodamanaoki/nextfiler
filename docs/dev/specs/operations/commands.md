@@ -1627,9 +1627,26 @@ tar 系 / 単体圧縮 / CAB / ISO / LZH は従来どおり読み取り専用。
       取り消しの前に Drive のごみ箱から完全に消された項目（Web で空にした等）は戻せず、その旨の
       エラーが出る。その項目は記録から外れ（戻せた項目は `Y` でやり直せる）、次の `Z` は前の操作へ
       進む。Drive 側のごみ箱は 30 日で自動的に空になる。
-    - **対象外**（従来どおり）:
-      - OneDrive / SharePoint / Box / Dropbox / Seafile: サーバー側のごみ箱へ入る。復元は各サービスの
-        Web UI 等から行う。NextFiler の Undo では戻せない。
+    - **OneDrive 個人用・Box・Dropbox のファイルも同様にサービスのごみ箱へ送り、`Z` で戻せる**（#2713）。
+      - OneDrive 個人用: 削除前に `GET ?$select=id` で item id を控え、`POST /me/drive/items/{id}/restore`
+        で戻す（id 不変・元の親へ。フォルダーは中身ごと）。
+      - Box: `POST /{files|folders|web_links}/{id}` で戻す（id 不変。フォルダーは中身ごと）。
+      - Dropbox のファイル: file id を控え、`files/list_revisions` の最新 rev で `files/restore` する。
+      - やり直し（`Y`）は再びごみ箱へ送る。
+      - **同名の項目が元の場所にあるときは戻さず止まる**（「既に存在します」）。OneDrive 個人用の restore は
+        既存の方を `a(1).txt` に改名し、Dropbox の restore は既存ファイルを黙って上書きするため、戻す前に
+        元のパスを確かめ、別の項目がいれば restore を呼ばない（同じ項目ならもう戻っているので成功扱い）。
+        Box は 409 `item_name_in_use` で止まる。止まった項目は記録に残り、名前を変えて再び `Z` できる。
+        確認から復元までの間に別の項目が作られる競争は Dropbox・OneDrive で残る（API に条件指定が無い）。
+      - サービスのごみ箱からも消えた項目（OneDrive 404・Box 全族 404・Dropbox の rev / パスが無い）は
+        「もう戻せない」として記録から外れ、戻せた分は `Y` でやり直せる。
+    - **対象外**（従来どおり `Z` では取り消せない。復元は各サービスの Web UI 等から行う）:
+      - OneDrive for Business / SharePoint（Graph v1.0 の restore が 400 `notSupported`。beta のサイト
+        recycleBin なら戻せるが採っていない）。
+      - Dropbox のフォルダー（`files/restore` は rev 必須でフォルダーに無く、削除済みフォルダーの中身も
+        列挙できない）。**フォルダーを 1 件でも含む Dropbox の削除は、その削除全体が取り消せない記録になる**
+        （一部だけ記録すると戻せないフォルダーが履歴から黙って消えるため）。
+      - Nextcloud / ownCloud・Seafile・pCloud。
       - 書庫（ZIP 等）の中の項目。
     - 退避フォルダーの配下の項目の削除は、退避せず従来どおり消す（自分自身へ入れ子に退避しないため）。
     - ファイルシステムごとの削除の性質は [キーバインド](keyboard.md#ファイル操作) の表も参照すること。

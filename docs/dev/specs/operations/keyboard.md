@@ -172,10 +172,11 @@ FD / あふ系のマーク操作体系を芯として残す判断（#1379）に�
 × の FS で `Shift+Delete` を押すと、**通常削除**として実行します（確認ダイアログも通常削除の
 文言）。サーバー側のごみ箱から復元できるものを「元に戻せません」と案内しないためです。
 
-ただし、この通常削除（OneDrive / SharePoint / Box / Dropbox）は **NextFiler の Undo（`Z`）では戻せません**。
-これらの FS の `delete_items` はごみ箱内パス（`TrashedItem`）を捕捉できず空を返すため、履歴に
-積まれる `Delete` レコードの `trash_paths` が空になり、[undo_redo.md](../../architecture/undo_redo.md)
-の「可逆性の判定」で定めた条件を満たさないからです。復元は各サービスの Web UI 等でサーバー側の
+この通常削除のうち、**OneDrive 個人用・Box・Dropbox のファイル**は NextFiler の Undo（`Z`）で戻せます
+（#2713。復元の鍵を捕捉して `restore_trashed` で戻す。下の表）。**OneDrive for Business / SharePoint /
+Dropbox のフォルダー**は戻せません。これらの `delete_items` は鍵を捕捉できず空を返すため、履歴に積まれる
+`Delete` レコードの `trash_paths` が空になり、[undo_redo.md](../../architecture/undo_redo.md) の
+「可逆性の判定」で定めた条件を満たさないからです。復元は各サービスの Web UI 等でサーバー側の
 ごみ箱から行ってください。
 
 通常削除（`D` / `Delete`）のほうは、ごみ箱の無い保存先を**仮想ごみ箱**で受けます（#1434）。
@@ -186,8 +187,14 @@ FD / あふ系のマーク操作体系を芯として残す判断（#1379）に�
 | ローカルの共有（UNC）・ネットワークドライブ・リムーバブル | 仮想ごみ箱（exe の隣の `virtual-trash\`）へ退避 | ○ |
 | WebDAV（Nextcloud / ownCloud を除く）/ SFTP / FTP / S3 | 仮想ごみ箱へ退避 | ○ |
 | Nextcloud / ownCloud（WebDAV） | サーバー側のごみ箱 | × |
-| OneDrive / SharePoint / Box / Dropbox / Seafile | サーバー側のごみ箱 | × |
+| OneDrive for Business / SharePoint / Seafile | サーバー側のごみ箱 | × |
+| Dropbox のフォルダー（1 件でも含む削除） | サーバー側のごみ箱（`files/delete_v2`） | ×（`files/restore` は rev 必須でフォルダーに無い） |
+| OneDrive 個人用 | recycle bin（`DELETE`。削除前に item id を控える） | ○（`POST items/{id}/restore`。仮想ごみ箱は使わない） |
+| Box | Box のごみ箱（`DELETE`） | ○（`POST /{files\|folders\|web_links}/{id}`。仮想ごみ箱は使わない） |
+| Dropbox のファイル | Dropbox のごみ箱（`files/delete_v2`） | ○（`files/restore`。仮想ごみ箱は使わない） |
 | Google Drive | Drive のごみ箱（`PATCH /files/{id}` `{"trashed": true}`。#2712） | ○（`{"trashed": false}` で戻す。仮想ごみ箱は使わない） |
+
+○ の三つのサービスは、元の場所に同名の項目があると戻さず「既に存在します」で止まる（OneDrive 個人用は既存を改名し、Dropbox は既存を黙って上書きするため、事前に確かめる）。
 
 完全削除（`Shift+Delete`）は仮想ごみ箱を通らず、常に恒久削除です。退避には合計サイズの上限
 （`virtual_trash_max_mb`、既定 1024 MiB）があり、超えると何も消さずに `Shift+Delete` を案内します。

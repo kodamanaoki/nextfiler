@@ -270,7 +270,7 @@ Box の ID は種別を持たず、エンドポイントは **`files` / `folders
 | ダウンロード | `open_read` | ✅ 実装済 | `GET /files/{id}/content`（302 追従）。実体は `box_filesystem/reader.rs`。`web_link` は本体バイトを持たないので `AppError::Unsupported`（#1864） |
 | アップロード | `open_write` | ✅ 実装済 | `POST /files/{id}/content`（simple） / upload session（chunked） |
 | リネーム | `rename` | ✅ 実装済 | `PUT /files\|folders\|web_links/{id}` `{ "name": ... }` |
-| 削除 | `delete_items` | ✅ 実装済 | `DELETE /files\|web_links/{id}` ／ `DELETE /folders/{id}?recursive=true`（`recursive` はフォルダーの腕にだけ付く） |
+| 削除 | `delete_items` | ✅ 実装済 | `DELETE /files\|web_links/{id}` ／ `DELETE /folders/{id}?recursive=true`（`recursive` はフォルダーの腕にだけ付く）。ごみ箱行きで、`Z` は `POST /{files\|folders\|web_links}/{id}` で戻す（`trashes_restorably`、#2713） |
 | コピー | `copy_items` | ✅ 実装済 | `POST /files\|folders\|web_links/{id}/copy` |
 | 移動 | `move_items` | ✅ 実装済 | `PUT /files\|folders\|web_links/{id}` `{ "parent": { "id": ... } }` |
 | 複製 | `duplicate_item` | ✅ 実装済 | `POST /files\|folders\|web_links/{id}/copy`（ラッパー） |
@@ -369,8 +369,17 @@ Box の Web URL は id だけで決まる純関数（`domain/cloud_web_url.rs` �
 - **リネーム**: `PUT /files\|folders\|web_links/{id}` `{ "name": ... }`。
 - **移動**: `PUT /files\|folders\|web_links/{id}` `{ "parent": { "id": dest } }`（親 ID の付け替え。Box は単一親）。
 - **コピー**: `POST /files\|folders\|web_links/{id}/copy` `{ "parent": { "id": dest }, "name"? }`。
-- **削除**: `DELETE /files\|web_links/{id}`、フォルダーだけ `DELETE /folders/{id}?recursive=true`。
+- **削除**: `DELETE /files\|web_links/{id}`、フォルダーだけ `DELETE /folders/{id}?recursive=true`（ごみ箱行き）。
+  `trashes_restorably` は `true`（#2713）。`trash_one` は同じ DELETE で、id が変わらないので入力パスを鍵として返す。
   **`recursive=true` はフォルダーの腕にだけ付ける**——配下を持たない種別へ引きずらない。
+- **復元**（`untrash_one`, #2713）: `POST /files|folders|web_links/{id}`（body `{}`）。`files` → `folders` →
+  `web_links` の順に試し、404 なら次の族、全族 404 なら `PathNotFound`（もう戻せない）。実測（2026-10-21）:
+  成功は 201（id 不変・元の親へ・フォルダーは中身ごと）。元の親に同名がある → 409 `item_name_in_use`
+  （既存は変わらない）→ `GET /{kind}/{id}/trash?fields=name` の名前で `AlreadyExists`。親もごみ箱にある → 400
+  `invalid_request_parameters`（親を戻せば子も戻る）。すでに生きている項目へ POST → 403
+  `access_denied_insufficient_permissions` → `GET /{kind}/{id}?fields=item_status` が `active` なら外で戻された
+  のでこちらも成功扱い。汎用の `try_item_kinds` は 404 以外を `check_box_response` へ通して 409 / 403 を区別
+  できないので、専用のループを持つ。
 
 `web_link`（ブックマーク）にもこの 4 つはすべて届く（実測 2026-08-24・#1858）。届かないのは
 ダウンロードとタイムスタンプ変更だけ。削除の行き先も files / folders と同じくごみ箱で
@@ -459,6 +468,7 @@ chunked upload のバックグラウンドタスクは既存の Tokio ランタ�
 | コピー | POST | `/files\|folders\|web_links/{id}/copy` | body: `{ parent: { id }, name? }` |
 | 削除（ファイル / ブックマーク） | DELETE | `/files\|web_links/{id}` | — |
 | 削除（フォルダー） | DELETE | `/folders/{id}` | `recursive=true` |
+| ごみ箱からの復元（#2713） | POST | `/files\|folders\|web_links/{id}` | body: `{}`。404 は次の族、409 `item_name_in_use` は `GET /{kind}/{id}/trash?fields=name`、403 は `GET /{kind}/{id}?fields=item_status` で確認 |
 
 OAuth 2.0 エンドポイント:
 
