@@ -36,6 +36,10 @@ pub(crate) enum WpdObjectKind {
     Storage,
     Folder,
     File,
+    /// 列挙には載るのに名前が読めないオブジェクト（端末が画面ロック中など）。本当に消えた
+    /// ハンドルか、一時的に読めないだけの実在物かは区別できない。一覧には出さず、これを含む
+    /// 列挙は「全件分かった」証拠に使わない（[`ObjectIdCache::record_children`]）。
+    Unreadable,
 }
 
 impl WpdObjectKind {
@@ -95,6 +99,10 @@ pub(crate) struct ObjectIdCache {
 impl ObjectIdCache {
     /// `parent` 直下の列挙結果を記録する（列挙のついでに子の ID を溜める）。前回の列挙に
     /// あって今回無い子は、その配下ごと捨てる。
+    ///
+    /// 名前の読めない子（[`WpdObjectKind::Unreadable`]）が混じっていたら、その親を「列挙済み」に
+    /// しない——読めなかった子が実在していたら、「列挙済みフォルダーに無い名前＝不在」の判定が
+    /// 実在物を「無い」と答え、上書きの確認を飛ばして同名の作成へ進んでしまう。
     pub(crate) fn record_children(&mut self, parent: &Path, children: &[WpdObject]) {
         let mut segs = segments(parent);
         let parent_key = key_of(&segs);
@@ -103,7 +111,11 @@ impl ObjectIdCache {
         } else {
             format!("{parent_key}/")
         };
-        let present: HashSet<&str> = children.iter().map(|c| c.name.as_str()).collect();
+        let readable: Vec<&WpdObject> = children
+            .iter()
+            .filter(|c| c.kind != WpdObjectKind::Unreadable)
+            .collect();
+        let present: HashSet<&str> = readable.iter().map(|c| c.name.as_str()).collect();
         let vanished: Vec<String> = self
             .map
             .keys()
@@ -114,8 +126,12 @@ impl ObjectIdCache {
         for key in vanished {
             self.invalidate(Path::new(&key));
         }
-        self.listed.insert(parent_key);
-        for child in children {
+        if readable.len() == children.len() {
+            self.listed.insert(parent_key);
+        } else {
+            self.listed.remove(&parent_key);
+        }
+        for child in readable {
             segs.push(child.name.clone());
             self.map.insert(key_of(&segs), child.id.clone());
             segs.pop();
@@ -217,7 +233,10 @@ impl ObjectIdCache {
             };
             let parent_key = key_of(&segs[..depth]);
             self.record_children(Path::new(&parent_key), &children);
-            let Some(next) = children.iter().find(|c| c.name == segs[depth]) else {
+            let Some(next) = children
+                .iter()
+                .find(|c| c.kind != WpdObjectKind::Unreadable && c.name == segs[depth])
+            else {
                 return Err(WalkError::App(AppError::PathNotFound(key_of(segs))));
             };
             if depth + 1 < segs.len() && !next.kind.is_container() {
@@ -460,6 +479,29 @@ mod tests {
         );
         assert!(!cache.listed.contains("/内部共有ストレージ/DCIM/Camera"));
         assert!(cache.map.contains_key("/内部共有ストレージ/memo.txt"));
+    }
+
+    /// 名前の読めない子が混じった列挙では、その親を「列挙済み」にしない（読めなかった子が
+    /// 実在するかもしれないので、無い名前を「不在」と断定しない）。
+    #[test]
+    fn unreadable_child_keeps_parent_unlisted() {
+        let tree = FakeTree::sample();
+        let mut cache = ObjectIdCache::default();
+        let dcim = Path::new("/内部共有ストレージ/DCIM");
+        cache.resolve(&tree, dcim).unwrap();
+        cache.record_children(
+            dcim,
+            &[
+                obj("f2", "Camera", WpdObjectKind::Folder),
+                obj("oB44", "oB44", WpdObjectKind::Unreadable),
+            ],
+        );
+        assert!(!cache.listed.contains("/内部共有ストレージ/DCIM"));
+        assert!(!cache.map.contains_key("/内部共有ストレージ/DCIM/oB44"));
+        tree.calls.borrow_mut().clear();
+        // 列挙済みでないので、無い名前は列挙し直して確かめる。
+        let _ = cache.resolve(&tree, Path::new("/内部共有ストレージ/DCIM/new.jpg"));
+        assert!(!tree.calls.borrow().is_empty());
     }
 
     /// `/` と `\` のどちらの表記でも同じキーに当たる。

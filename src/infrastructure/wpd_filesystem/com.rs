@@ -47,9 +47,9 @@ use windows::Win32::Devices::PortableDevices::{
 };
 use windows::Win32::Foundation::{
     E_ACCESSDENIED, E_NOTIMPL, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_DEV_NOT_EXIST,
-    ERROR_DEVICE_NOT_CONNECTED, ERROR_FILE_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_GEN_FAILURE,
-    ERROR_NOT_FOUND, ERROR_NOT_READY, ERROR_NOT_SUPPORTED, ERROR_PATH_NOT_FOUND, ERROR_SEM_TIMEOUT,
-    FILETIME, GENERIC_READ, GENERIC_WRITE, PROPERTYKEY, WIN32_ERROR,
+    ERROR_DEVICE_NOT_CONNECTED, ERROR_DEVICE_UNREACHABLE, ERROR_FILE_EXISTS, ERROR_FILE_NOT_FOUND,
+    ERROR_GEN_FAILURE, ERROR_NOT_FOUND, ERROR_NOT_READY, ERROR_NOT_SUPPORTED, ERROR_PATH_NOT_FOUND,
+    ERROR_SEM_TIMEOUT, FILETIME, GENERIC_READ, GENERIC_WRITE, PROPERTYKEY, WIN32_ERROR,
 };
 use windows::Win32::Storage::FileSystem::SECURITY_IMPERSONATION;
 use windows::Win32::System::Com::StructuredStorage::{PROPVARIANT, PropVariantToFileTime};
@@ -281,8 +281,12 @@ impl WpdSession {
                 .properties
                 .GetValues(&HSTRING::from(object_id), &keys)
                 .map_err(map_hresult)?;
-            if is_vanished(&values) {
-                return Err(AppError::PathNotFound(object_id.to_string()));
+            // 名前の読めないオブジェクトを「無い」とは言わない（実在物かもしれない。
+            // `WpdObjectKind::Unreadable`）。読めない＝入出力の失敗として返す。
+            if is_unreadable(&values) {
+                return Err(AppError::Io(io::Error::other(format!(
+                    "WPD: the properties of {object_id} cannot be read (is the device locked?)"
+                ))));
             }
             Ok(to_object(object_id, &values))
         }
@@ -424,6 +428,7 @@ impl WpdSession {
 
     /// `object_id` 1 つだけを消す（子があればデバイスが拒む）。空フォルダーの削除用。
     pub(crate) fn delete_single(&self, object_id: &str) -> Result<(), AppError> {
+        let _trace = Trace::new("delete_single", object_id);
         let _com = mta_scope();
         self.delete_with(object_id, false)
     }
@@ -512,10 +517,6 @@ impl ObjectSource for WpdSession {
                 self.properties
                     .GetValues(&HSTRING::from(id.as_str()), &keys)
             } {
-                // 実体の無い項目は飛ばす（[`is_vanished`]）。
-                Ok(values) if unsafe { is_vanished(&values) } => {
-                    log::debug!("WPD: skipping vanished object {id} under {parent_id}");
-                }
                 Ok(values) => out.push(unsafe { to_object(&id, &values) }),
                 // 列挙と取得の間に消えた項目は飛ばす（端末側の操作と競合しうる）。
                 Err(e) if matches!(map_hresult(e.clone()), AppError::PathNotFound(_)) => {}
@@ -604,6 +605,8 @@ pub(crate) struct WpdDownload {
 // SAFETY: [`WpdSession`] と同じ（FTM のデバイスから得たストリーム）。
 unsafe impl Send for WpdDownload {}
 
+// 読み取りの終わりを debug ログに残すためだけの Drop。開いたままのダウンロードがあると端末は
+// 他の要求を `ERROR_BUSY` で拒むので、止まったときに「読み終えて手放したか」を追えるようにする。
 impl Drop for WpdDownload {
     fn drop(&mut self) {
         log::debug!("WPD download released [{:?}]", std::thread::current().id());
@@ -646,15 +649,16 @@ unsafe fn metadata_keys() -> windows::core::Result<IPortableDeviceKeyCollection>
     }
 }
 
-/// 列挙には載るのに実体の無いオブジェクトか。
+/// 列挙には載るのに名前が読めないオブジェクトか（[`WpdObjectKind::Unreadable`]）。
 ///
-/// 端末は消えたオブジェクトのハンドルを列挙に返し続けることがある（実機 A208SH の DCIM で実測:
-/// 子 5 件すべてが、`GetValues` は成功するのに名前・元のファイル名・大きさ・更新日時が
-/// プロパティ単位で `ERROR_NOT_FOUND`、ID と種別だけが返る）。そのまま並べると名前の代わりに
-/// ID（`oB44`）が出て、開くと端末が応答せず `ERROR_DEVICE_UNREACHABLE` まで待たされる——
-/// 親フォルダーを開くだけで子の有無を調べる経路がこれを踏み、一覧が極端に遅くなる。
-/// 名前の 2 つが揃って `ERROR_NOT_FOUND` のときだけ「無い」とみなす（どちらかが取れるなら実在）。
-unsafe fn is_vanished(values: &IPortableDeviceValues) -> bool {
+/// 実機 A208SH の画面ロック中に DCIM で実測: 子 5 件すべてが、`GetValues` は成功するのに名前・
+/// 元のファイル名・大きさ・更新日時がプロパティ単位で `ERROR_NOT_FOUND` になり、ID と種別だけが
+/// 返った（ロックを解除して抜き差しした後は、同じ DCIM の 5 件が名前付きで返った）。そのまま
+/// 並べると名前の代わりに ID（`oB44`）が出て、開くと端末が応答せず `ERROR_DEVICE_UNREACHABLE`
+/// まで待たされる。本当に消えたハンドルか、ロック中で読めないだけかは区別できないので、
+/// 一覧には出さず、不在の根拠にも使わない。
+/// 名前の 2 つが揃って `ERROR_NOT_FOUND` のときだけ該当する（どちらかが取れるなら読める）。
+unsafe fn is_unreadable(values: &IPortableDeviceValues) -> bool {
     let not_found = win32(ERROR_NOT_FOUND);
     // SAFETY: COM 呼び出し。値が VT_ERROR でなければ Err になり「消えていない」側へ倒れる。
     unsafe {
@@ -671,6 +675,7 @@ unsafe fn to_object(id: &str, values: &IPortableDeviceValues) -> WpdObject {
     unsafe {
         let content_type = values.GetGuidValue(&WPD_OBJECT_CONTENT_TYPE).ok();
         let kind = match content_type {
+            _ if is_unreadable(values) => WpdObjectKind::Unreadable,
             Some(t) if t == WPD_CONTENT_TYPE_FUNCTIONAL_OBJECT => WpdObjectKind::Storage,
             Some(t) if t == WPD_CONTENT_TYPE_FOLDER => WpdObjectKind::Folder,
             _ => WpdObjectKind::File,
@@ -782,6 +787,9 @@ fn is_disconnect(code: HRESULT) -> bool {
             ERROR_GEN_FAILURE,
             ERROR_NOT_READY,
             ERROR_SEM_TIMEOUT,
+            // 画面ロック中や MTP が詰まったとき（実機 A208SH で実測）。抜き差しまで戻らないので、
+            // 検索・ジョブの残りを打ち切る側（`is_connection_lost`）に乗せる。
+            ERROR_DEVICE_UNREACHABLE,
         ]
         .into_iter()
         .any(|w| code == win32(w))
@@ -841,6 +849,7 @@ mod tests {
         for code in [
             win32(ERROR_DEVICE_NOT_CONNECTED),
             win32(ERROR_GEN_FAILURE),
+            win32(ERROR_DEVICE_UNREACHABLE),
             E_WPD_DEVICE_NOT_OPEN,
         ] {
             let err = map_hresult(windows::core::Error::from_hresult(code));
@@ -906,12 +915,11 @@ mod tests {
                     listed.len(),
                     started.elapsed()
                 );
-                for item in &listed {
-                    assert_ne!(
-                        item.name, item.id,
-                        "vanished object listed under {}",
-                        folder.name
-                    );
+                for item in listed
+                    .iter()
+                    .filter(|o| o.kind != WpdObjectKind::Unreadable)
+                {
+                    assert_ne!(item.name, item.id, "unnamed object under {}", folder.name);
                 }
             }
             // 前の回が途中で落ちて残した作業フォルダーを片付ける。
@@ -1010,7 +1018,7 @@ mod tests {
     /// 名前の 2 つが揃って `ERROR_NOT_FOUND` の項目だけが「実体なし」。片方でも取れれば実在
     /// （ストレージは `ORIGINAL_FILE_NAME` を持たず `NAME` だけ）。
     #[test]
-    fn vanished_needs_both_names_not_found() {
+    fn unreadable_needs_both_names_not_found() {
         let _com = mta_scope();
         // SAFETY: COM 呼び出し（デバイスに依存しない値の集合）。
         unsafe {
@@ -1027,7 +1035,8 @@ mod tests {
             ghost
                 .SetGuidValue(&WPD_OBJECT_CONTENT_TYPE, &WPD_CONTENT_TYPE_FOLDER)
                 .unwrap();
-            assert!(is_vanished(&ghost));
+            assert!(is_unreadable(&ghost));
+            assert_eq!(to_object("oB44", &ghost).kind, WpdObjectKind::Unreadable);
 
             let storage = make();
             storage
@@ -1036,7 +1045,7 @@ mod tests {
             storage
                 .SetErrorValue(&WPD_OBJECT_ORIGINAL_FILE_NAME, not_found)
                 .unwrap();
-            assert!(!is_vanished(&storage));
+            assert!(!is_unreadable(&storage));
 
             let other_error = make();
             other_error
@@ -1045,7 +1054,7 @@ mod tests {
             other_error
                 .SetErrorValue(&WPD_OBJECT_ORIGINAL_FILE_NAME, not_found)
                 .unwrap();
-            assert!(!is_vanished(&other_error));
+            assert!(!is_unreadable(&other_error));
         }
     }
 }

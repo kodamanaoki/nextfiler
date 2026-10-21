@@ -746,7 +746,7 @@ HTTP は乗らない。新規クレートは無い（reqwest の `json` / `multi
 | 階層 | ルート直下は機能オブジェクト（ストレージ）だけを見せる。ストレージ直下（デバイスのルート）には作成できない（`Unsupported`）。ストレージそのものは削除できない |
 | `open_read` | `IPortableDeviceResources::GetStream`（既定リソース `WPD_RESOURCE_DEFAULT`）のストリームを `WpdReader`（`Read`）で包み `SessionLease` で 1 本占有。切断（`NotConnected`）なら `lease.poison()` |
 | `open_write` | `WpdWriter`。`size_hint` があればその長さで作成を始めて直接書く。無ければ（エクスポート経路）一時ファイルへ溜め、`flush` の時点で長さを確定させてから送る。**`flush` で確定し、`flush` 無しの drop は破棄する**（作りかけを残さない。FTP の `FtpWriter` とは逆） |
-| 上書き | MTP に「中身の差し替え」は無く、端末によっては同名のオブジェクトを作らせない（Android で実測）。**一時名で書いて確定 → 旧オブジェクトを削除 → 本来の名前へ改名**（転送が失敗しても元が残る）。旧を消せなければ一時オブジェクトを片付けて失敗、改名を拒まれれば失敗（中身は一時名で残る）。**同名がフォルダー・ストレージなら書く前に `AlreadyExists`**（旧の削除は再帰削除なので、通すとフォルダーの中身ごと消える） |
+| 上書き | MTP に「中身の差し替え」は無く、端末によっては同名のオブジェクトを作らせない（Android で実測）。**旧オブジェクトを退避名へ改名 → 本来の名前で書いて確定 → 退避を削除**（失敗・キャンセルなら退避を元の名前へ戻す）。改名を拒む端末では「同名で作って確定してから旧を削除」に降りる。どちらの道でも新しい中身の確定前に元を消さない。**同名がフォルダー・ストレージなら書く前に `AlreadyExists`**（旧の削除は再帰削除なので、通すとフォルダーの中身ごと消える） |
 | `create_dir` / `create_file` / `rename` | `create_dir` と `rename` は既存の同名で `AlreadyExists`（MTP は同名を並べて作れるので先に止める）。`create_file` は既存のファイルを空ファイルに置き換え、同名がフォルダーなら `AlreadyExists`。改名は `WPD_OBJECT_ORIGINAL_FILE_NAME` の書き換えで、デバイスが拒めば `Unsupported` |
 | `delete_one` | デバイスにごみ箱は無い（`supports_permanent_delete` は真）。フォルダーは再帰削除。`ConnectionFileSystem` の既定どおり通常の削除は仮想ごみ箱へ退避される。`remove_empty_dir` は子があれば消さない |
 | `copy_one` / native | **opt-in しない**（`supports_native_transfer` は既定 `false`）。`IPortableDeviceContent::Copy` / `Move` に対応するデバイスは少なく Android の MTP は受け付けないため、同一デバイス内も共通層のクロス FS ストリーミング（copy=download+upload、move=copy+delete）に任せる |

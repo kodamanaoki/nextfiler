@@ -12,8 +12,12 @@
 //! クロス FS ストリーミング（copy=download+upload、move=copy+delete）へ任せる。
 
 use super::com::WpdSession;
-use super::object_tree::{ObjectIdCache, ObjectSource, Resolved, WpdObject, segments};
-use super::transfer::{UploadTarget, WpdReader, WpdWriter, staging_name};
+use super::object_tree::{
+    ObjectIdCache, ObjectSource, Resolved, WpdObject, WpdObjectKind, segments,
+};
+use super::transfer::{
+    UploadTarget, WpdReader, WpdWriter, finish_replacement, set_aside, undo_replacement,
+};
 use crate::domain::connection_profile::ConnectionProfile;
 use crate::domain::connection_provider::{ConnectionProvider, SessionLease};
 use crate::domain::credential::Credential;
@@ -188,7 +192,12 @@ impl ConnectionProvider for WpdProvider {
         let fetch = |id: &str| session.children(id);
         let children = self.with_object(session, path, fetch)?;
         self.cache().record_children(path, &children);
-        Ok(children.iter().map(|c| to_file_item(path, c)).collect())
+        // 名前の読めない項目は並べない（`WpdObjectKind::Unreadable`。名前の代わりに ID が出る）。
+        Ok(children
+            .iter()
+            .filter(|c| c.kind != WpdObjectKind::Unreadable)
+            .map(|c| to_file_item(path, c))
+            .collect())
     }
 
     fn stat(&self, session: &Self::Session, path: &Path) -> Result<FileItem, AppError> {
@@ -231,24 +240,33 @@ impl ConnectionProvider for WpdProvider {
         segs.push(base_name.to_string());
         let path = PathBuf::from(device_path(&segs));
         let replaces = self.existing_file(session, &path)?;
-        // 同名を作らせない端末があるので、置き換えは一時名で作ってから入れ替える
-        // （`transfer` のモジュール doc。`open_write` の上書きと同じ順序）。
-        let create_as = match replaces {
-            Some(_) => staging_name(base_name),
-            None => base_name.to_string(),
+        // 置き換えは上書きと同じ順序（`transfer` のモジュール doc）: 古いほうを退避してから作り、
+        // 確定したら退避を消す。失敗したら退避を元の名前へ戻す。
+        let replacement = match &replaces {
+            Some(old) => {
+                let r = set_aside(session, old, base_name)?;
+                self.cache().invalidate(&path);
+                Some(r)
+            }
+            None => None,
         };
-        let new_id = self.with_object(session, parent, |pid| {
-            session.begin_upload(pid, &create_as, 0)?.commit()
-        })?;
-        if let Some(old) = replaces {
-            if let Err(e) = session.delete(&old) {
-                if let Err(cleanup) = session.delete(&new_id) {
-                    log::warn!("WPD: could not remove staging object {new_id}: {cleanup}");
+        let created = self.with_object(session, parent, |pid| {
+            session.begin_upload(pid, base_name, 0)?.commit()
+        });
+        let new_id = match created {
+            Ok(id) => {
+                if let Some(r) = replacement {
+                    finish_replacement(session, r);
+                }
+                id
+            }
+            Err(e) => {
+                if let Some(r) = replacement {
+                    undo_replacement(session, r, base_name);
                 }
                 return Err(e);
             }
-            session.rename(&new_id, base_name)?;
-        }
+        };
         self.cache().insert(&path, new_id);
         Ok(path)
     }
