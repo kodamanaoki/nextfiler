@@ -22,7 +22,7 @@
 
 use crate::presentation::components::popup_menu::MenuPopupStyle;
 use crate::presentation::components::specs::{
-    DropDestination, DropEffectKind, DropMenuItems, PendingDrop,
+    DropDestination, DropEffectKind, DropLabel, DropMenuItems, PendingDrop,
 };
 use crate::presentation::components::{folder_bar, tab_control};
 use crate::presentation::itemviews::drop_description;
@@ -157,7 +157,7 @@ pub struct ExternalDropTarget {
     /// 書き直さず（`DragOver` はマウスが止まっていても繰り返し来るうえ、エクスプローラーからの
     /// ドラッグではデータがプロセス越しのプロキシ）、外すのは自分が書いたときだけ（他の面や
     /// ドラッグ元の説明は触らない）。
-    described: std::cell::Cell<Option<DescribedTarget>>,
+    described: RefCell<Option<DescribedTarget>>,
     /// ドラッグ画像の窓（[`drop_description::drag_window`]）。ドラッグごとに 1 回だけ引く
     /// （`None` = まだ引いていない、`Some(None)` = 画像の無いドラッグ）。
     drag_window: std::cell::Cell<Option<Option<HWND>>>,
@@ -190,7 +190,7 @@ impl ExternalDropTarget {
             right_drag: std::cell::Cell::new(false),
             virtual_drag: std::cell::Cell::new(false),
             data: RefCell::new(None),
-            described: std::cell::Cell::new(None),
+            described: RefCell::new(None),
             drag_window: std::cell::Cell::new(None),
         }
     }
@@ -344,49 +344,42 @@ impl ExternalDropTarget {
         self.surface.notify_drag_over(client, droppable);
         drop(paths);
         self.write_effect(pdweffect, dweffect);
-        let described = description_target(self.surface, target, effect, self.right_drag.get());
+        // 宛先名は可のときだけ引く（禁止なら説明は出さないので、引くだけ無駄）。種類分けは
+        // 上の可否と同じ `resolve_drop_target` を通る（#2745）。
+        let label = effect.and(target).and_then(|target| {
+            self.with_state(|_p, state| FileOperationController::drop_label_at(state, target))
+                .flatten()
+        });
+        let described = description_target(label, effect, self.right_drag.get());
         (dweffect, described)
     }
 
-    /// ドロップ説明（#1431）を `target` に合わせて書き込む / 外す。対象が無いときは、この面が
-    /// 書いた説明だけを外す。
+    /// ドロップ説明（#1431 / #2745）を `target` に合わせて書き込む / 外す。対象が無いときは、
+    /// この面が書いた説明だけを外す。
     fn update_description(&self, target: Option<DescribedTarget>) {
         let data = self.data.borrow();
         let Some(data) = data.as_ref() else {
             return;
         };
-        match description_step(self.described.get(), target) {
+        let step = description_step(self.described.borrow().as_ref(), target);
+        match step {
             DescriptionStep::Keep => {
-                if self.described.get().is_some() {
+                if self.described.borrow().is_some() {
                     self.refresh_drag_image(data);
                 }
             }
             DescriptionStep::Set(want) => {
-                let label = self
-                    .with_state(|_p, state| {
-                        crate::presentation::windows::window_state::FolderBarController::label(
-                            state,
-                            want.index,
-                            want.generation,
-                        )
-                    })
-                    .flatten();
-                match label {
-                    Some(label) if drop_description::set(data, want.kind, &label) => {
-                        self.described.set(Some(want));
-                        self.refresh_drag_image(data);
-                    }
-                    // 名前が引けない（一覧が変わった）・書けない: 前に書いたものは外す。
-                    _ => {
-                        if self.described.take().is_some() {
-                            drop_description::clear(data);
-                            self.refresh_drag_image(data);
-                        }
-                    }
+                if drop_description::set(data, &want.label, want.kind) {
+                    *self.described.borrow_mut() = Some(want);
+                    self.refresh_drag_image(data);
+                } else if self.described.borrow_mut().take().is_some() {
+                    // 書けない: 前に書いたもの（別の宛先の説明）を残さない。
+                    drop_description::clear(data);
+                    self.refresh_drag_image(data);
                 }
             }
             DescriptionStep::Clear => {
-                self.described.set(None);
+                *self.described.borrow_mut() = None;
                 drop_description::clear(data);
                 self.refresh_drag_image(data);
             }
@@ -411,7 +404,7 @@ impl ExternalDropTarget {
     /// ドラッグが離れた / 終わった。書いた説明を外し、控えた `IDataObject` を手放す。
     fn end_description(&self) {
         if let Some(data) = self.data.borrow_mut().take()
-            && self.described.take().is_some()
+            && self.described.borrow_mut().take().is_some()
         {
             drop_description::clear(&data);
             self.refresh_drag_image(&data);
@@ -420,35 +413,29 @@ impl ExternalDropTarget {
     }
 }
 
-/// ドロップ説明（#1431）の宛先と効果。この 3 つが同じなら文言も同じ（名前は世代で固定される）。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// ドロップ説明（#1431 / #2745）の宛先と効果。この 2 つが同じなら文言も同じ。
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct DescribedTarget {
-    index: usize,
-    generation: u64,
+    label: DropLabel,
     kind: DropEffectKind,
 }
 
-/// ドロップ説明を出す対象（#1431）。**フォルダーバーのボタンを可で指しているときだけ**。
-/// 一覧・ツリー・タブバーには出さない（#2745）。右ドラッグの間も出さない——離すとメニューで
-/// 効果を選ぶので、修飾キーから求めた「移動」「コピー」はまだ決まっていない。
+/// ドロップ説明を出す対象。**面を問わず、宛先を可で指しているとき**（#2745。最初は
+/// フォルダーバーだけだった #1431）。`label` は宛先ラベル（引けなければ `None`）、`effect` は
+/// 可否（`None` = 禁止）。禁止で出さないのは、「dstA へ移動」と言いながら落とせないのは嘘に
+/// なるため。
+///
+/// 右ドラッグの間も出さない——離すとメニューで効果を選ぶので、修飾キーから求めた「移動」
+/// 「コピー」はまだ決まっていない。**タグノードだけは出す**：右ドラッグでもメニューを出さず
+/// そのまま付与する（`Drop` の `drop_assigns_tag`, #1770）ので、出す文言はもう決まっている。
 fn description_target(
-    surface: DropSurface,
-    target: Option<DropDestination>,
+    label: Option<DropLabel>,
     effect: Option<DropEffectKind>,
     right_drag: bool,
 ) -> Option<DescribedTarget> {
-    match (surface, target, effect) {
-        (
-            DropSurface::FolderBar(_),
-            Some(DropDestination::RegisteredFolder { index, generation }),
-            Some(kind),
-        ) if !right_drag => Some(DescribedTarget {
-            index,
-            generation,
-            kind,
-        }),
-        _ => None,
-    }
+    let (label, kind) = (label?, effect?);
+    (!right_drag || matches!(label, DropLabel::AssignTag(_)))
+        .then_some(DescribedTarget { label, kind })
 }
 
 /// ドロップ説明をどう動かすか。
@@ -464,11 +451,11 @@ enum DescriptionStep {
 
 /// 最後に書いた `last` と今の `want` から、ドロップ説明の動かし方を決める。
 fn description_step(
-    last: Option<DescribedTarget>,
+    last: Option<&DescribedTarget>,
     want: Option<DescribedTarget>,
 ) -> DescriptionStep {
     match (last, want) {
-        (Some(l), Some(w)) if l == w => DescriptionStep::Keep,
+        (Some(l), Some(w)) if *l == w => DescriptionStep::Keep,
         (_, Some(w)) => DescriptionStep::Set(w),
         (Some(_), None) => DescriptionStep::Clear,
         (None, None) => DescriptionStep::Keep,
@@ -583,7 +570,7 @@ impl IDropTarget_Impl for ExternalDropTarget_Impl {
         };
         *self.paths.borrow_mut() = paths;
         *self.data.borrow_mut() = data.cloned();
-        self.described.set(None);
+        *self.described.borrow_mut() = None;
         self.drag_window.set(None);
         let (effect, described) = self.update_effect(grfkeystate, pt, pdweffect);
         if let (Some(helper), Some(data)) = (&self.helper, data) {
@@ -847,96 +834,96 @@ mod tests {
         );
     }
 
-    /// ドロップ説明（#1431）はフォルダーバーのボタンを**可で**指しているときだけ。一覧・ツリー・
-    /// タブバーには出さない（別 Issue）。不可（禁止カーソル）でも出さない——「dstA へ移動」と
-    /// 言いながら落とせないのは嘘になる。
+    /// ドロップ説明は面を問わず、宛先を**可で**指しているときに出す（#2745）。不可（禁止
+    /// カーソル）・宛先名が引けないときは出さない。右ドラッグの間はタグノードだけ出す。
+    ///
+    /// **落ちる条件**: 禁止でも出す／右ドラッグ中に「移動」と出す／右ドラッグのタグノードで
+    /// 出さない実装。
     #[test]
-    fn drop_description_is_only_for_folder_bar_buttons() {
-        let h = HWND(std::ptr::null_mut());
-        let folder = Some(DropDestination::RegisteredFolder {
-            index: 2,
-            generation: 7,
-        });
+    fn drop_description_follows_the_destination_while_droppable() {
+        let into = || Some(DropLabel::Into("dstA".into()));
+        let tag = || Some(DropLabel::AssignTag("仕事".into()));
         let mv = Some(DropEffectKind::Move);
+        let link = Some(DropEffectKind::Link);
         assert_eq!(
-            description_target(DropSurface::FolderBar(h), folder, mv, false),
+            description_target(into(), mv, false),
             Some(DescribedTarget {
-                index: 2,
-                generation: 7,
+                label: DropLabel::Into("dstA".into()),
                 kind: DropEffectKind::Move
             })
         );
+        assert_eq!(description_target(into(), None, false), None, "不可");
+        assert_eq!(description_target(None, mv, false), None, "宛先名が無い");
         assert_eq!(
-            description_target(DropSurface::FolderBar(h), folder, None, false),
-            None,
-            "不可"
-        );
-        assert_eq!(
-            description_target(DropSurface::FolderBar(h), None, mv, false),
-            None,
-            "ボタン以外"
-        );
-        assert_eq!(
-            description_target(DropSurface::FolderBar(h), folder, mv, true),
+            description_target(into(), mv, true),
             None,
             "右ドラッグは離してからメニューで効果を選ぶので出さない"
         );
-        let tab = Some(DropDestination::Tab {
-            pane_index: 0,
-            tab_index: 0,
-        });
         assert_eq!(
-            description_target(DropSurface::TabBar(h), tab, mv, false),
-            None
+            description_target(Some(DropLabel::Reorder), mv, true),
+            None,
+            "並べ替えも右ドラッグでは出さない"
         );
-        let view = Some(DropDestination::View {
-            view: h,
-            x: 0,
-            y: 0,
-        });
         assert_eq!(
-            description_target(DropSurface::View(h), view, mv, false),
-            None
+            description_target(tag(), link, true),
+            Some(DescribedTarget {
+                label: DropLabel::AssignTag("仕事".into()),
+                kind: DropEffectKind::Link
+            }),
+            "タグノードは右ドラッグでもメニューを出さず付与するので出す"
+        );
+        assert_eq!(
+            description_target(tag(), None, true),
+            None,
+            "不可なら出さない"
         );
     }
 
     /// ドロップ説明は変わったときだけ書き、外すのは自分が書いたときだけ。
     /// 同じものを `DragOver` ごとに書き直す・書いていないのに外す（＝他の面やドラッグ元の説明を
-    /// 消す）・ボタンから外れても残す、のどれでも落ちる。
+    /// 消す）・宛先から外れても残す、のどれでも落ちる。
     #[test]
     fn drop_description_is_written_only_on_change() {
-        let at = |index, kind| {
+        let at = |name: &str, kind| {
             Some(DescribedTarget {
-                index,
-                generation: 1,
+                label: DropLabel::Into(name.into()),
                 kind,
             })
         };
         let mv = DropEffectKind::Move;
         let cp = DropEffectKind::Copy;
         assert_eq!(
-            description_step(None, at(0, mv)),
-            DescriptionStep::Set(at(0, mv).unwrap())
+            description_step(None, at("a", mv)),
+            DescriptionStep::Set(at("a", mv).unwrap())
         );
         assert_eq!(
-            description_step(at(0, mv), at(0, mv)),
+            description_step(at("a", mv).as_ref(), at("a", mv)),
             DescriptionStep::Keep,
             "同じなら書き直さない"
         );
         assert_eq!(
-            description_step(at(0, mv), at(0, cp)),
-            DescriptionStep::Set(at(0, cp).unwrap()),
+            description_step(at("a", mv).as_ref(), at("a", cp)),
+            DescriptionStep::Set(at("a", cp).unwrap()),
             "Ctrl で効果が変わった"
         );
         assert_eq!(
-            description_step(at(0, mv), at(1, mv)),
-            DescriptionStep::Set(at(1, mv).unwrap()),
-            "別のボタンへ移った"
+            description_step(at("a", mv).as_ref(), at("b", mv)),
+            DescriptionStep::Set(at("b", mv).unwrap()),
+            "別の宛先へ移った"
+        );
+        let reorder = DescribedTarget {
+            label: DropLabel::Reorder,
+            kind: mv,
+        };
+        assert_eq!(
+            description_step(at("a", mv).as_ref(), Some(reorder.clone())),
+            DescriptionStep::Set(reorder),
+            "効果が同じでも種類が変われば書き直す"
         );
         assert_eq!(
-            description_step(at(0, mv), None),
+            description_step(at("a", mv).as_ref(), None),
             DescriptionStep::Clear,
-            "ボタンから外れたら外す"
+            "宛先から外れたら外す"
         );
         assert_eq!(
             description_step(None, None),
