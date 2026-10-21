@@ -6,20 +6,28 @@
 //!
 //! # アパートメントと `Send`
 //!
-//! ジョブスレッド・UI スレッドとも STA（`ComScope` / `OleInitialize`）で、接続プールの
-//! セッションはスレッドをまたいで貸し出される。デバイスは **`PortableDeviceFTM`**
-//! （free-threaded marshaler を集約した実装）で生成する。FTM のオブジェクトはどのアパートメント
-//! からでもプロキシ無しで直接呼べ、そこから得た `IPortableDeviceContent` 等も同じ
-//! 自由スレッドの実体なので、[`WpdSession`] を別スレッドへ渡してよい（`unsafe impl Send`）。
+//! 接続プールのセッションはスレッドをまたいで貸し出される（列挙の作業スレッド、STA のジョブ
+//! スレッド、UI スレッド）。デバイスは **`PortableDeviceFTM`**（free-threaded marshaler を
+//! 集約した実装）で生成する。FTM のオブジェクトはどのアパートメントからでもプロキシ無しで直接
+//! 呼べるので、[`WpdSession`] を別スレッドへ渡してよい（`unsafe impl Send`）。
 //! `PortableDevice`（アパートメント・スレッドの既定の実装）で生成すると、作ったアパートメント
 //! 以外からの呼び出しが `RPC_E_WRONG_THREAD` になる。
 //!
-//! 呼び出し側スレッドが COM 未初期化のこともある（テストスレッド・tokio のワーカー）ので、
-//! 公開関数は入口で [`ComScope`] を取る（既に初期化済みなら参照カウントを積むだけ）。
+//! **FTM でも、生成したアパートメントが消えると使えなくなる**（実機 A208SH で実測）。当初は
+//! 呼び出しごとに `ComScope`（STA）を取って外していたため、COM 未初期化のスレッドでは
+//! 開いた直後にそのスレッドの STA が畳まれ、以後の呼び出しが `E_INVALIDARG`（0x80070057）に
+//! なった。プロセスに COM の利用者が他にいなければ（テスト）、解放時に ACCESS_VIOLATION で落ちる。
+//! 同じ呼び出し列でも、初期化を通しで保ったスレッドからは全部成功する。
+//!
+//! そこで次の 2 点で、WPD のオブジェクトが**消えないアパートメント（プロセスの MTA）**に住むようにする。
+//!
+//! - プロセスの MTA を `CoIncrementMTAUsage` で生かし続ける（[`keep_process_mta`]。一度だけ・解放しない）。
+//! - デバイスは MTA のスレッドで開く（[`WpdSession::open`] は使い捨ての MTA スレッドで生成して返す）。
+//!   各呼び出しの入口は [`MtaScope`]——未初期化のスレッドだけを MTA に入れ、STA のスレッド
+//!   （ジョブ・UI）はそのまま使う（FTM なので STA からも直接呼べる）。
 
 use super::object_tree::{ObjectSource, ROOT_ID, WpdObject, WpdObjectKind};
 use crate::domain::error::AppError;
-use crate::infrastructure::com_scope::ComScope;
 use std::io::{self, ErrorKind};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use windows::Win32::Devices::PortableDevices::{
@@ -37,18 +45,62 @@ use windows::Win32::Devices::PortableDevices::{
     WPD_OBJECT_PARENT_ID, WPD_OBJECT_SIZE, WPD_RESOURCE_DEFAULT,
 };
 use windows::Win32::Foundation::{
-    E_ACCESSDENIED, E_NOTIMPL, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_BUSY,
-    ERROR_DEV_NOT_EXIST, ERROR_DEVICE_NOT_CONNECTED, ERROR_FILE_EXISTS, ERROR_FILE_NOT_FOUND,
-    ERROR_GEN_FAILURE, ERROR_NOT_FOUND, ERROR_NOT_READY, ERROR_NOT_SUPPORTED, ERROR_PATH_NOT_FOUND,
-    ERROR_SEM_TIMEOUT, FILETIME, GENERIC_READ, GENERIC_WRITE, PROPERTYKEY, WIN32_ERROR,
+    E_ACCESSDENIED, E_NOTIMPL, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_DEV_NOT_EXIST,
+    ERROR_DEVICE_NOT_CONNECTED, ERROR_FILE_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_GEN_FAILURE,
+    ERROR_NOT_FOUND, ERROR_NOT_READY, ERROR_NOT_SUPPORTED, ERROR_PATH_NOT_FOUND, ERROR_SEM_TIMEOUT,
+    FILETIME, GENERIC_READ, GENERIC_WRITE, PROPERTYKEY, WIN32_ERROR,
 };
 use windows::Win32::Storage::FileSystem::SECURITY_IMPERSONATION;
 use windows::Win32::System::Com::StructuredStorage::{PROPVARIANT, PropVariantToFileTime};
 use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree, IStream, STGC_DEFAULT, STGM_READ,
+    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoIncrementMTAUsage,
+    CoInitializeEx, CoTaskMemFree, CoUninitialize, IStream, STGC_DEFAULT, STGM_READ,
 };
 use windows::Win32::System::Variant::{PSTF_LOCAL, VT_LPWSTR};
 use windows::core::{GUID, HRESULT, HSTRING, Interface, PWSTR};
+
+/// プロセスの MTA を、以後ずっと生かしておく（モジュール doc）。
+///
+/// MTA は、入っているスレッドが 1 本も無くなると畳まれ、そこに住む WPD のオブジェクトが
+/// 使えなくなる。`CoIncrementMTAUsage` はスレッドを持たずに MTA を保持する（Windows 8 以降）。
+/// クッキーは解放しない——WPD のオブジェクトはプールやキャッシュに残り、いつ最後の 1 つが
+/// 消えるかを数えられないため。
+fn keep_process_mta() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        // SAFETY: 引数なしの COM 呼び出し。失敗しても以後の呼び出しが COM のエラーを返すだけ。
+        if let Err(e) = unsafe { CoIncrementMTAUsage() } {
+            log::warn!("WPD: CoIncrementMTAUsage failed: {e}");
+        }
+    });
+}
+
+/// WPD を呼ぶ間の COM 初期化。未初期化のスレッドだけを MTA に入れ、抜けるときに外す。
+///
+/// 既に STA のスレッド（ジョブ・UI）では `CoInitializeEx` が `RPC_E_CHANGED_MODE` で失敗し、
+/// 何もしない（FTM のオブジェクトは STA からも直接呼べる）。MTA は [`keep_process_mta`] が
+/// 生かしているので、外してもオブジェクトは消えない。
+struct MtaScope {
+    initialized: bool,
+}
+
+impl MtaScope {
+    fn new() -> Self {
+        keep_process_mta();
+        // SAFETY: 対になる `CoUninitialize` は成功したときだけ Drop で呼ぶ。
+        let initialized = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
+        Self { initialized }
+    }
+}
+
+impl Drop for MtaScope {
+    fn drop(&mut self) {
+        if self.initialized {
+            // SAFETY: `new` で成功した `CoInitializeEx` と対。
+            unsafe { CoUninitialize() };
+        }
+    }
+}
 
 /// 接続中のデバイス 1 台（列挙結果）。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -65,7 +117,7 @@ pub(crate) struct DeviceInfo {
 /// 呼ばないと抜き差しが反映されない。列挙は OS 内のデバイス一覧を引くだけで、デバイスとは
 /// 通信しない（UI スレッドから呼んでも端末の応答を待たない）。
 pub(crate) fn enumerate_devices() -> Result<Vec<DeviceInfo>, AppError> {
-    let _com = ComScope::new();
+    let _com = MtaScope::new();
     // SAFETY: COM 呼び出し。返された PWSTR は CoTaskMemAlloc 由来で、ここで解放する。
     unsafe {
         let manager: IPortableDeviceManager =
@@ -135,8 +187,10 @@ unsafe impl Send for WpdSession {}
 
 impl Drop for WpdSession {
     fn drop(&mut self) {
-        // プールの破棄やジョブの後始末で、COM 未初期化のスレッドで落ちることもある。
-        let _com = ComScope::new();
+        // ここで COM を初期化しない。初期化して Drop の末尾で外すと、フィールド（インター
+        // フェース）の解放はその後に走るので、未初期化のスレッドでは外した後の解放になる。
+        // オブジェクトは MTA に住み、MTA は生かしてあるので（モジュール doc）どのスレッドから
+        // 解放してよい。
         // SAFETY: COM 呼び出し。閉じ損ねても参照解放で閉じるので結果は見ない。
         unsafe {
             let _ = self.device.Close();
@@ -147,14 +201,23 @@ impl Drop for WpdSession {
 impl WpdSession {
     /// `pnp_id` のデバイスを開く。読み書きで開けなければ読み取り専用で開き直す
     /// （PTP のカメラ等、書き込みアクセスを拒むデバイスがある）。
+    ///
+    /// 呼び出し側のスレッドが STA（ジョブ・UI）でもオブジェクトが MTA に住むよう、使い捨ての
+    /// MTA スレッドで生成して返す（モジュール doc）。STA で生成すると、そのジョブスレッドが
+    /// 終わった後にプールから貸し出されたセッションが使えなくなる。
     pub(crate) fn open(pnp_id: &str) -> Result<Self, AppError> {
-        let _com = ComScope::new();
-        let id = HSTRING::from(pnp_id);
-        match Self::open_with(&id, GENERIC_READ.0 | GENERIC_WRITE.0) {
-            Err(e) if is_access_denied(&e) => Self::open_with(&id, GENERIC_READ.0),
-            other => other,
-        }
-        .map_err(map_hresult)
+        let pnp_id = pnp_id.to_string();
+        std::thread::spawn(move || {
+            let _com = MtaScope::new();
+            let id = HSTRING::from(pnp_id.as_str());
+            match Self::open_with(&id, GENERIC_READ.0 | GENERIC_WRITE.0) {
+                Err(e) if is_access_denied(&e) => Self::open_with(&id, GENERIC_READ.0),
+                other => other,
+            }
+            .map_err(map_hresult)
+        })
+        .join()
+        .unwrap_or_else(|_| Err(AppError::Io(io::Error::other("WPD: open thread panicked"))))
     }
 
     fn open_with(id: &HSTRING, access: u32) -> windows::core::Result<Self> {
@@ -187,7 +250,7 @@ impl WpdSession {
 
     /// `object_id` の 1 オブジェクトのメタデータを引く。
     pub(crate) fn object(&self, object_id: &str) -> Result<WpdObject, AppError> {
-        let _com = ComScope::new();
+        let _com = MtaScope::new();
         // SAFETY: COM 呼び出し。
         unsafe {
             let keys = metadata_keys().map_err(map_hresult)?;
@@ -233,7 +296,7 @@ impl WpdSession {
 
     /// `parent_id` 配下にフォルダーを作り、新しいオブジェクト ID を返す。
     pub(crate) fn create_folder(&self, parent_id: &str, name: &str) -> Result<String, AppError> {
-        let _com = ComScope::new();
+        let _com = MtaScope::new();
         // SAFETY: COM 呼び出し。返された ID は CoTaskMemAlloc 由来で、ここで解放する。
         unsafe {
             let values = new_object_values(
@@ -263,7 +326,7 @@ impl WpdSession {
         name: &str,
         size: u64,
     ) -> Result<WpdUpload, AppError> {
-        let _com = ComScope::new();
+        let _com = MtaScope::new();
         // SAFETY: COM 呼び出し。
         unsafe {
             let values = new_object_values(
@@ -296,7 +359,7 @@ impl WpdSession {
 
     /// `object_id` の既定リソース（ファイルの中身）を読むストリームを開く。
     pub(crate) fn open_download(&self, object_id: &str) -> Result<WpdDownload, AppError> {
-        let _com = ComScope::new();
+        let _com = MtaScope::new();
         // SAFETY: COM 呼び出し。
         unsafe {
             let resources = self.content.Transfer().map_err(map_hresult)?;
@@ -321,7 +384,7 @@ impl WpdSession {
     /// `object_id` を（配下ごと）削除する。再帰削除を受け付けないデバイスでは、配下を先に
     /// 1 件ずつ消してから自身を消す。
     pub(crate) fn delete(&self, object_id: &str) -> Result<(), AppError> {
-        let _com = ComScope::new();
+        let _com = MtaScope::new();
         match self.delete_with(object_id, true) {
             Err(e) if is_not_supported(&e) => self.delete_bottom_up(object_id),
             other => other,
@@ -330,7 +393,7 @@ impl WpdSession {
 
     /// `object_id` 1 つだけを消す（子があればデバイスが拒む）。空フォルダーの削除用。
     pub(crate) fn delete_single(&self, object_id: &str) -> Result<(), AppError> {
-        let _com = ComScope::new();
+        let _com = MtaScope::new();
         self.delete_with(object_id, false)
     }
 
@@ -368,7 +431,7 @@ impl WpdSession {
     /// `object_id` の名前を変える。名前の書き換えを受け付けないデバイスは
     /// [`AppError::Unsupported`]。
     pub(crate) fn rename(&self, object_id: &str, new_name: &str) -> Result<(), AppError> {
-        let _com = ComScope::new();
+        let _com = MtaScope::new();
         // SAFETY: COM 呼び出し。
         unsafe {
             let values: IPortableDeviceValues =
@@ -406,7 +469,7 @@ impl WpdSession {
 
 impl ObjectSource for WpdSession {
     fn children(&self, parent_id: &str) -> Result<Vec<WpdObject>, AppError> {
-        let _com = ComScope::new();
+        let _com = MtaScope::new();
         let ids = self.child_ids(parent_id)?;
         // SAFETY: COM 呼び出し。
         let keys = unsafe { metadata_keys() }.map_err(map_hresult)?;
@@ -448,7 +511,7 @@ impl WpdUpload {
 
     /// `buf` を書き切る。
     pub(crate) fn write_all(&mut self, mut buf: &[u8]) -> io::Result<()> {
-        let _com = ComScope::new();
+        let _com = MtaScope::new();
         while !buf.is_empty() {
             let mut written = 0u32;
             let chunk = buf.len().min(u32::MAX as usize) as u32;
@@ -473,7 +536,7 @@ impl WpdUpload {
 
     /// 書き込みを確定し、作られたオブジェクトの ID を返す。
     pub(crate) fn commit(self) -> Result<String, AppError> {
-        let _com = ComScope::new();
+        let _com = MtaScope::new();
         // SAFETY: COM 呼び出し。
         unsafe {
             self.stream.Commit(STGC_DEFAULT).map_err(map_hresult)?;
@@ -485,7 +548,7 @@ impl WpdUpload {
 
     /// 書きかけを捨てる（デバイスに半端なオブジェクトを残さない）。
     pub(crate) fn cancel(self) {
-        let _com = ComScope::new();
+        let _com = MtaScope::new();
         // SAFETY: COM 呼び出し。失敗しても Commit していないのでオブジェクトは確定しない。
         unsafe {
             if let Ok(data) = self.stream.cast::<IPortableDeviceDataStream>() {
@@ -505,7 +568,7 @@ unsafe impl Send for WpdDownload {}
 
 impl WpdDownload {
     pub(crate) fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let _com = ComScope::new();
+        let _com = MtaScope::new();
         let mut read = 0u32;
         let len = buf.len().min(u32::MAX as usize) as u32;
         // SAFETY: COM 呼び出し。`buf` は呼び出しの間生きている。
@@ -657,7 +720,6 @@ fn is_disconnect(code: HRESULT) -> bool {
             ERROR_GEN_FAILURE,
             ERROR_NOT_READY,
             ERROR_SEM_TIMEOUT,
-            ERROR_BUSY,
         ]
         .into_iter()
         .any(|w| code == win32(w))
@@ -742,5 +804,77 @@ mod tests {
     #[test]
     fn enumerate_succeeds_without_devices() {
         assert!(enumerate_devices().is_ok());
+    }
+
+    /// 実機（`#[ignore]`。端末をつないで手で回す）: 開くスレッドと使うスレッドが別で、
+    /// どちらも COM を保持しない——一覧の作業スレッドがプールのセッションを借りるのと同じ条件で、
+    /// 一覧・作成・書き込み・読み戻し・改名・削除が通る。
+    ///
+    /// 呼び出しごとに STA を取って外していた版は、この条件のルートの列挙で `E_INVALIDARG` に
+    /// なり、テストプロセスは解放時に ACCESS_VIOLATION で落ちた（実機 A208SH で実測）。
+    /// 端末のストレージ直下に `nextfiler-live-test-<時刻>` を作り、最後に消す。
+    #[test]
+    #[ignore]
+    fn live_device_round_trip_across_threads() {
+        let devices = enumerate_devices().unwrap();
+        let Some(device) = devices.first().cloned() else {
+            eprintln!("WPD device not connected; skipped");
+            return;
+        };
+        let session = std::thread::spawn(move || WpdSession::open(&device.pnp_id).unwrap())
+            .join()
+            .unwrap();
+        let session = std::thread::spawn(move || {
+            let storages = session.children(ROOT_ID).unwrap();
+            assert!(!storages.is_empty(), "no storage under the device root");
+            let storage = storages[0].id.clone();
+            let stamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            let folder = session
+                .create_folder(&storage, &format!("nextfiler-live-test-{stamp}"))
+                .unwrap();
+            (session, folder)
+        })
+        .join()
+        .unwrap();
+        let (session, folder) = session;
+        let body: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+        let session = std::thread::spawn(move || {
+            let mut upload = session
+                .begin_upload(&folder, "データ 1.bin", body.len() as u64)
+                .unwrap();
+            for chunk in body.chunks(upload.buffer_size()) {
+                upload.write_all(chunk).unwrap();
+            }
+            let file = upload.commit().unwrap();
+            let listed = session.children(&folder).unwrap();
+            assert_eq!(listed.len(), 1, "{listed:?}");
+            assert_eq!(listed[0].name, "データ 1.bin");
+            assert_eq!(listed[0].size, body.len() as u64);
+            let mut download = session.open_download(&file).unwrap();
+            let mut back = Vec::new();
+            let mut buf = vec![0u8; 65536];
+            loop {
+                let n = download.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                back.extend_from_slice(&buf[..n]);
+            }
+            assert!(back == body, "read back {} bytes", back.len());
+            // 読み取りストリームを開いたままだと改名は `ERROR_BUSY` で拒まれる。
+            drop(download);
+            match session.rename(&file, "データ 2.bin") {
+                Ok(()) => assert_eq!(session.object(&file).unwrap().name, "データ 2.bin"),
+                Err(e) => eprintln!("rename not supported by this device: {e}"),
+            }
+            session.delete(&folder).unwrap();
+            session
+        })
+        .join()
+        .unwrap();
+        drop(session);
     }
 }
