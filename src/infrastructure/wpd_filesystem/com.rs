@@ -23,11 +23,12 @@
 //!
 //! - プロセスの MTA を `CoIncrementMTAUsage` で生かし続ける（[`keep_process_mta`]。一度だけ・解放しない）。
 //! - デバイスは MTA のスレッドで開く（[`WpdSession::open`] は使い捨ての MTA スレッドで生成して返す）。
-//!   各呼び出しの入口は [`MtaScope`]——未初期化のスレッドだけを MTA に入れ、STA のスレッド
+//!   各呼び出しの入口は [`mta_scope`]——未初期化のスレッドだけを MTA に入れ、STA のスレッド
 //!   （ジョブ・UI）はそのまま使う（FTM なので STA からも直接呼べる）。
 
 use super::object_tree::{ObjectSource, ROOT_ID, WpdObject, WpdObjectKind};
 use crate::domain::error::AppError;
+use crate::infrastructure::com_scope::ComScope;
 use std::io::{self, ErrorKind};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use windows::Win32::Devices::PortableDevices::{
@@ -53,8 +54,8 @@ use windows::Win32::Foundation::{
 use windows::Win32::Storage::FileSystem::SECURITY_IMPERSONATION;
 use windows::Win32::System::Com::StructuredStorage::{PROPVARIANT, PropVariantToFileTime};
 use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoIncrementMTAUsage,
-    CoInitializeEx, CoTaskMemFree, CoUninitialize, IStream, STGC_DEFAULT, STGM_READ,
+    CLSCTX_INPROC_SERVER, CoCreateInstance, CoIncrementMTAUsage, CoTaskMemFree, IStream,
+    STGC_DEFAULT, STGM_READ,
 };
 use windows::Win32::System::Variant::{PSTF_LOCAL, VT_LPWSTR};
 use windows::core::{GUID, HRESULT, HSTRING, Interface, PWSTR};
@@ -75,31 +76,14 @@ fn keep_process_mta() {
     });
 }
 
-/// WPD を呼ぶ間の COM 初期化。未初期化のスレッドだけを MTA に入れ、抜けるときに外す。
+/// WPD を呼ぶ間の COM 初期化。未初期化のスレッドだけを MTA に入れ、抜けるときに外す
+/// （[`ComScope::new_mta`]）。
 ///
-/// 既に STA のスレッド（ジョブ・UI）では `CoInitializeEx` が `RPC_E_CHANGED_MODE` で失敗し、
-/// 何もしない（FTM のオブジェクトは STA からも直接呼べる）。MTA は [`keep_process_mta`] が
-/// 生かしているので、外してもオブジェクトは消えない。
-struct MtaScope {
-    initialized: bool,
-}
-
-impl MtaScope {
-    fn new() -> Self {
-        keep_process_mta();
-        // SAFETY: 対になる `CoUninitialize` は成功したときだけ Drop で呼ぶ。
-        let initialized = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
-        Self { initialized }
-    }
-}
-
-impl Drop for MtaScope {
-    fn drop(&mut self) {
-        if self.initialized {
-            // SAFETY: `new` で成功した `CoInitializeEx` と対。
-            unsafe { CoUninitialize() };
-        }
-    }
+/// 既に STA のスレッド（ジョブ・UI）では何もしない（FTM のオブジェクトは STA からも直接呼べる）。
+/// MTA は [`keep_process_mta`] が生かしているので、外してもオブジェクトは消えない。
+fn mta_scope() -> ComScope {
+    keep_process_mta();
+    ComScope::new_mta()
 }
 
 /// 接続中のデバイス 1 台（列挙結果）。
@@ -117,7 +101,7 @@ pub(crate) struct DeviceInfo {
 /// 呼ばないと抜き差しが反映されない。列挙は OS 内のデバイス一覧を引くだけで、デバイスとは
 /// 通信しない（UI スレッドから呼んでも端末の応答を待たない）。
 pub(crate) fn enumerate_devices() -> Result<Vec<DeviceInfo>, AppError> {
-    let _com = MtaScope::new();
+    let _com = mta_scope();
     // SAFETY: COM 呼び出し。返された PWSTR は CoTaskMemAlloc 由来で、ここで解放する。
     unsafe {
         let manager: IPortableDeviceManager =
@@ -208,7 +192,7 @@ impl WpdSession {
     pub(crate) fn open(pnp_id: &str) -> Result<Self, AppError> {
         let pnp_id = pnp_id.to_string();
         std::thread::spawn(move || {
-            let _com = MtaScope::new();
+            let _com = mta_scope();
             let id = HSTRING::from(pnp_id.as_str());
             match Self::open_with(&id, GENERIC_READ.0 | GENERIC_WRITE.0) {
                 Err(e) if is_access_denied(&e) => Self::open_with(&id, GENERIC_READ.0),
@@ -250,7 +234,7 @@ impl WpdSession {
 
     /// `object_id` の 1 オブジェクトのメタデータを引く。
     pub(crate) fn object(&self, object_id: &str) -> Result<WpdObject, AppError> {
-        let _com = MtaScope::new();
+        let _com = mta_scope();
         // SAFETY: COM 呼び出し。
         unsafe {
             let keys = metadata_keys().map_err(map_hresult)?;
@@ -299,7 +283,7 @@ impl WpdSession {
 
     /// `parent_id` 配下にフォルダーを作り、新しいオブジェクト ID を返す。
     pub(crate) fn create_folder(&self, parent_id: &str, name: &str) -> Result<String, AppError> {
-        let _com = MtaScope::new();
+        let _com = mta_scope();
         // SAFETY: COM 呼び出し。返された ID は CoTaskMemAlloc 由来で、ここで解放する。
         unsafe {
             let values = new_object_values(
@@ -329,7 +313,7 @@ impl WpdSession {
         name: &str,
         size: u64,
     ) -> Result<WpdUpload, AppError> {
-        let _com = MtaScope::new();
+        let _com = mta_scope();
         // SAFETY: COM 呼び出し。
         unsafe {
             let values = new_object_values(
@@ -362,7 +346,7 @@ impl WpdSession {
 
     /// `object_id` の既定リソース（ファイルの中身）を読むストリームを開く。
     pub(crate) fn open_download(&self, object_id: &str) -> Result<WpdDownload, AppError> {
-        let _com = MtaScope::new();
+        let _com = mta_scope();
         // SAFETY: COM 呼び出し。
         unsafe {
             let resources = self.content.Transfer().map_err(map_hresult)?;
@@ -387,7 +371,7 @@ impl WpdSession {
     /// `object_id` を（配下ごと）削除する。再帰削除を受け付けないデバイスでは、配下を先に
     /// 1 件ずつ消してから自身を消す。
     pub(crate) fn delete(&self, object_id: &str) -> Result<(), AppError> {
-        let _com = MtaScope::new();
+        let _com = mta_scope();
         match self.delete_with(object_id, true) {
             Err(e) if is_not_supported(&e) => self.delete_bottom_up(object_id),
             other => other,
@@ -396,7 +380,7 @@ impl WpdSession {
 
     /// `object_id` 1 つだけを消す（子があればデバイスが拒む）。空フォルダーの削除用。
     pub(crate) fn delete_single(&self, object_id: &str) -> Result<(), AppError> {
-        let _com = MtaScope::new();
+        let _com = mta_scope();
         self.delete_with(object_id, false)
     }
 
@@ -434,7 +418,7 @@ impl WpdSession {
     /// `object_id` の名前を変える。名前の書き換えを受け付けないデバイスは
     /// [`AppError::Unsupported`]。
     pub(crate) fn rename(&self, object_id: &str, new_name: &str) -> Result<(), AppError> {
-        let _com = MtaScope::new();
+        let _com = mta_scope();
         // SAFETY: COM 呼び出し。
         unsafe {
             let values: IPortableDeviceValues =
@@ -472,7 +456,7 @@ impl WpdSession {
 
 impl ObjectSource for WpdSession {
     fn children(&self, parent_id: &str) -> Result<Vec<WpdObject>, AppError> {
-        let _com = MtaScope::new();
+        let _com = mta_scope();
         let ids = self.child_ids(parent_id)?;
         // SAFETY: COM 呼び出し。
         let keys = unsafe { metadata_keys() }.map_err(map_hresult)?;
@@ -518,7 +502,7 @@ impl WpdUpload {
 
     /// `buf` を書き切る。
     pub(crate) fn write_all(&mut self, mut buf: &[u8]) -> io::Result<()> {
-        let _com = MtaScope::new();
+        let _com = mta_scope();
         while !buf.is_empty() {
             let mut written = 0u32;
             let chunk = buf.len().min(u32::MAX as usize) as u32;
@@ -543,7 +527,7 @@ impl WpdUpload {
 
     /// 書き込みを確定し、作られたオブジェクトの ID を返す。
     pub(crate) fn commit(self) -> Result<String, AppError> {
-        let _com = MtaScope::new();
+        let _com = mta_scope();
         // SAFETY: COM 呼び出し。
         unsafe {
             self.stream.Commit(STGC_DEFAULT).map_err(map_hresult)?;
@@ -555,7 +539,7 @@ impl WpdUpload {
 
     /// 書きかけを捨てる（デバイスに半端なオブジェクトを残さない）。
     pub(crate) fn cancel(self) {
-        let _com = MtaScope::new();
+        let _com = mta_scope();
         // SAFETY: COM 呼び出し。失敗しても Commit していないのでオブジェクトは確定しない。
         unsafe {
             if let Ok(data) = self.stream.cast::<IPortableDeviceDataStream>() {
@@ -575,7 +559,7 @@ unsafe impl Send for WpdDownload {}
 
 impl WpdDownload {
     pub(crate) fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let _com = MtaScope::new();
+        let _com = mta_scope();
         let mut read = 0u32;
         let len = buf.len().min(u32::MAX as usize) as u32;
         // SAFETY: COM 呼び出し。`buf` は呼び出しの間生きている。
@@ -973,7 +957,7 @@ mod tests {
     /// （ストレージは `ORIGINAL_FILE_NAME` を持たず `NAME` だけ）。
     #[test]
     fn vanished_needs_both_names_not_found() {
-        let _com = MtaScope::new();
+        let _com = mta_scope();
         // SAFETY: COM 呼び出し（デバイスに依存しない値の集合）。
         unsafe {
             let make = || -> IPortableDeviceValues {
