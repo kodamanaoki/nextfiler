@@ -18,14 +18,21 @@
 //! **Seafile と違い、接続の削除でサーバー側のセッションを閉じる（`sml`）。** Seafile のトークンは
 //! 利用者ごとに 1 本で何度ログインしても同じ値になるため、失効させると他クライアントまで
 //! ログアウトされる。MEGA のセッションはログインごとに別物なので、閉じても他に影響しない。
-//! 失敗しても削除は続ける（ベストエフォート）。
+//! 閉じる通信は**バックグラウンドのスレッドで行い、結果を待たない**（接続の管理ダイアログ＝UI
+//! スレッドから呼ばれるため。オフラインでも削除は即座に終わる）。失敗しても削除は続ける
+//! （ベストエフォート）。
+//!
+//! # 解決では通信しない
+//!
+//! [`resolve`](MegaConnections::resolve) はスキームの解決（UI スレッド）から呼ばれるので、保存済み
+//! セッションを**再開せずに**持つ FS を返す（[`MegaFileSystem::with_pending_session`]）。再開は
+//! 最初の操作（ワーカースレッド）で行う。SFTP / Seafile の解決もクライアントを組むだけで通信しない。
 //!
 //! # 失効したセッション
 //!
-//! [`resolve`](MegaConnections::resolve) の再開（`resume_session`）が `Unauthorized` で失敗しても、
-//! 保存済みの資格情報は**消さない**（Seafile も失効したトークンを自動では消さない）。一時的な失敗で
-//! 資格情報を失わないためで、利用者が再ログインして [`register`](MegaConnections::register) すれば
-//! 上書きされる。
+//! 再開が `Unauthorized` で失敗しても、保存済みの資格情報は**消さない**（Seafile も失効したトークンを
+//! 自動では消さない）。一時的な失敗で資格情報を失わないためで、利用者が再ログインして
+//! [`register`](MegaConnections::register) すれば上書きされる。
 
 use crate::domain::connection_profile::ConnectionProfile;
 use crate::domain::connection_registry::ConnectionRegistry;
@@ -34,7 +41,7 @@ use crate::domain::error::AppError;
 use crate::domain::file_system::FileSystem;
 use crate::infrastructure::async_utils::block_on_async;
 use crate::infrastructure::mega_filesystem::client::{
-    LoginOutcome as ClientLoginOutcome, MEGA_API_BASE, MegaClient, MegaSession,
+    LoginOutcome as ClientLoginOutcome, MEGA_API_BASE, MegaClient, MegaSession, RetryPolicy,
 };
 use crate::infrastructure::mega_filesystem::crypto::{b64_decode, b64_encode};
 use crate::infrastructure::mega_filesystem::filesystem::MegaFileSystem;
@@ -105,6 +112,9 @@ pub struct MegaConnections {
     cache: RwLock<HashMap<String, Arc<MegaFileSystem>>>,
     /// API のエンドポイント（本番は [`MEGA_API_BASE`]。テストは mockito の URL）。
     api_base: String,
+    /// 直近の `forget` が起こしたセッションを閉じるスレッド（テストが完了を待つため）。
+    #[cfg(test)]
+    last_close: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl Default for MegaConnections {
@@ -120,6 +130,8 @@ impl MegaConnections {
             repository: MegaConnectionRepository::new(),
             cache: RwLock::new(HashMap::new()),
             api_base: MEGA_API_BASE.to_string(),
+            #[cfg(test)]
+            last_close: std::sync::Mutex::new(None),
         }
     }
 
@@ -137,6 +149,7 @@ impl MegaConnections {
             repository,
             cache: RwLock::new(HashMap::new()),
             api_base,
+            last_close: std::sync::Mutex::new(None),
         }
     }
 
@@ -154,7 +167,10 @@ impl MegaConnections {
         password: &str,
         mfa: Option<&str>,
     ) -> Result<LoginOutcome, AppError> {
-        let client = self.new_client()?;
+        // 接続ダイアログ（UI スレッド）から同期で呼ばれるので、待ちの上限を締めた方針で送る。
+        let client = self
+            .new_client()?
+            .with_retry_policy(RetryPolicy::interactive());
         match block_on_async(client.login(email, password, mfa, None))?? {
             ClientLoginOutcome::LoggedIn(session) => {
                 Ok(LoginOutcome::LoggedIn(session_credential(email, &session)))
@@ -168,21 +184,34 @@ impl MegaConnections {
         }
     }
 
-    /// 保存したセッションを再開して [`MegaFileSystem`] を組み立てる（`us` を 1 往復する）。
+    /// 保存したセッションから [`MegaFileSystem`] を組み立てる。
     ///
-    /// `MegaSession` 以外の資格情報は未設定扱い。失効していれば [`AppError::Unauthorized`]。
+    /// `validate` が真なら**ここで再開して確かめる**（`us` を 1 往復。失効していれば
+    /// [`AppError::Unauthorized`]）。偽なら再開せずに持ち、最初の操作で再開させる（モジュール doc の
+    /// 「解決では通信しない」）。`MegaSession` 以外の資格情報は未設定扱い。
     fn build_fs(
         &self,
         profile: &ConnectionProfile,
         credential: Option<&Credential>,
+        validate: bool,
     ) -> Result<Arc<MegaFileSystem>, AppError> {
         let Some(Credential::MegaSession { username, session }) = credential else {
             return Err(AppError::ConnectionNotRegistered(profile.endpoint_url()));
         };
         let blob = b64_decode(session)?;
-        let client = self.new_client()?;
-        block_on_async(client.resume_session(&blob, None))??;
         let login = profile.username.clone().unwrap_or_else(|| username.clone());
+        if !validate {
+            let client = self.new_client()?;
+            return Ok(Arc::new(MegaFileSystem::with_pending_session(
+                Arc::new(client),
+                login,
+                blob,
+            )));
+        }
+        let client = self
+            .new_client()?
+            .with_retry_policy(RetryPolicy::interactive());
+        block_on_async(client.resume_session(&blob, None))??;
         Ok(Arc::new(MegaFileSystem::new(Arc::new(client), login)))
     }
 
@@ -200,8 +229,9 @@ impl MegaConnections {
         credential: Credential,
         save: bool,
     ) -> Result<Arc<MegaFileSystem>, AppError> {
-        // 先に FS を組み立てて種別と有効性を検査し、不正なら何も永続化しない。
-        let fs = self.build_fs(profile, Some(&credential))?;
+        // 先に FS を組み立てて種別と有効性を検査し、不正なら何も永続化しない。接続ダイアログの
+        // 直後（利用者がログインを待っている）なので、ここでは再開して確かめる。
+        let fs = self.build_fs(profile, Some(&credential), true)?;
         let mut profile = profile.clone();
         profile.credential_kind = Some(credential.kind());
         self.repository.upsert_profile(&profile)?;
@@ -264,7 +294,7 @@ impl MegaConnections {
             return Err(AppError::ConnectionNotRegistered(profile.endpoint_url()));
         };
 
-        let fs = self.build_fs(&profile, Some(&credential))?;
+        let fs = self.build_fs(&profile, Some(&credential), false)?;
         let mut cache = self.cache.write().unwrap_or_else(|e| e.into_inner());
         // 再開している間に別のスレッドが先に登録していたら、そちらを採る（二重に持たない）。
         if let Some(existing) = cache.get(&key) {
@@ -276,39 +306,45 @@ impl MegaConnections {
 
     /// サーバー側のセッションを閉じる（`sml`）。**ベストエフォート**: 失敗は記録して無視する。
     ///
-    /// 接続中ならその FS のクライアントで閉じる。未接続なら保存済みのセッションを再開してから閉じる
-    /// （保存が無い・再開できない＝既に失効していれば、閉じる物が無いので何もしない）。
-    fn close_server_session(&self, profile: &ConnectionProfile, mounted: Option<&MegaFileSystem>) {
-        let client = match mounted {
-            Some(fs) => fs.client().clone(),
-            None => {
-                let Some(Credential::MegaSession { session, .. }) =
-                    self.repository.load_credential(profile)
-                else {
-                    return;
-                };
-                let Ok(blob) = b64_decode(&session) else {
-                    return;
-                };
-                let Ok(client) = self.new_client() else {
-                    return;
-                };
-                match block_on_async(client.resume_session(&blob, None)) {
-                    Ok(Ok(_)) => Arc::new(client),
-                    other => {
-                        log::debug!(
-                            "MEGA: the stored session could not be resumed to close it: {:?}",
-                            other.err()
-                        );
-                        return;
-                    }
-                }
-            }
+    /// 通信は**バックグラウンドのスレッドで行い、待たない**（呼び出し元は UI スレッド）。閉じる材料
+    /// （接続中ならその FS のクライアント、未接続なら保存済みのセッション）はここで同期に取り出す
+    /// ——呼び出し側はこの直後に資格情報を消すので、スレッドの中で読むと間に合わない。保存が無い・
+    /// 壊れているなら閉じる物が無いので何もしない。戻り値はテストが完了を待つためのもの。
+    fn close_server_session(
+        &self,
+        profile: &ConnectionProfile,
+        mounted: Option<&MegaFileSystem>,
+    ) -> Option<std::thread::JoinHandle<()>> {
+        let stored = || match self.repository.load_credential(profile) {
+            Some(Credential::MegaSession { session, .. }) => b64_decode(&session).ok(),
+            _ => None,
         };
-        match block_on_async(client.logout(None)) {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) | Err(e) => {
-                log::warn!("MEGA: failed to close the session on the server (ignored): {e}");
+        // 接続中でセッションが再開済みならそのクライアントで閉じる。未再開・未接続なら保存済みの
+        // セッションを再開してから閉じる。
+        let (client, blob) = match mounted {
+            Some(fs) if fs.client().session().is_some() => (fs.client().clone(), None),
+            Some(fs) => (fs.client().clone(), Some(stored()?)),
+            None => (Arc::new(self.new_client().ok()?), Some(stored()?)),
+        };
+        let spawned = std::thread::Builder::new()
+            .name("mega-close-session".to_string())
+            .spawn(move || {
+                if let Some(blob) = blob
+                    && let Err(e) =
+                        block_on_async(client.resume_session(&blob, None)).and_then(|r| r)
+                {
+                    log::debug!("MEGA: the stored session could not be resumed to close it: {e}");
+                    return;
+                }
+                if let Err(e) = block_on_async(client.logout(None)).and_then(|r| r) {
+                    log::warn!("MEGA: failed to close the session on the server (ignored): {e}");
+                }
+            });
+        match spawned {
+            Ok(handle) => Some(handle),
+            Err(e) => {
+                log::warn!("MEGA: could not start closing the session (ignored): {e}");
+                None
             }
         }
     }
@@ -374,8 +410,14 @@ impl ConnectionRegistry for MegaConnections {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&profile.credential_key());
-        // 無効化する前に閉じる（無効化後は FS 越しの操作が通らなくなるため）。
-        self.close_server_session(profile, removed.as_deref());
+        // 閉じる材料は消す前に取り出す（通信はバックグラウンドで、待たない）。
+        let closing = self.close_server_session(profile, removed.as_deref());
+        #[cfg(test)]
+        {
+            *self.last_close.lock().unwrap_or_else(|e| e.into_inner()) = closing;
+        }
+        #[cfg(not(test))]
+        drop(closing);
         if let Some(fs) = removed {
             fs.retire();
         }

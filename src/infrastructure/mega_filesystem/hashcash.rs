@@ -26,6 +26,8 @@ const PREFIX_BYTES: usize = 4;
 const REPEAT: usize = 262_144;
 /// 探索の 1 回分のメッセージ長。
 const BUF_SIZE: usize = PREFIX_BYTES + REPEAT * TOKEN_BYTES;
+/// 探索スレッドの上限（各スレッドが [`BUF_SIZE`] のバッファを 1 つ持つ）。
+const MAX_WORKERS: usize = 8;
 
 /// サーバーから渡された挑戦。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,7 +91,10 @@ pub fn solve(
     }
 
     let threshold = threshold_from_easiness(challenge.easiness);
-    let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
+    // ワーカーごとに 12 MiB のバッファを持つので数を抑える（64 コア機で 768 MiB を載せない）。
+    let workers = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(MAX_WORKERS);
     let stride = workers as u64;
     // 勝者の nonce。`u64::MAX` は未発見。
     let found = AtomicU64::new(u64::MAX);

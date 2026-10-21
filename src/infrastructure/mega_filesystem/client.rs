@@ -88,6 +88,10 @@ pub struct RetryPolicy {
     pub max_delay: Duration,
     /// `-4`（ERATELIMIT）のときの最低待ち時間。
     pub ratelimit_min: Duration,
+    /// PoW（`X-Hashcash`）1 回の探索の期限。
+    pub hashcash_deadline: Duration,
+    /// 1 要求で PoW を解き直してよい回数。
+    pub max_hashcash_rounds: u32,
 }
 
 impl Default for RetryPolicy {
@@ -97,6 +101,22 @@ impl Default for RetryPolicy {
             base_delay: Duration::from_millis(250),
             max_delay: Duration::from_secs(8),
             ratelimit_min: Duration::from_millis(900),
+            hashcash_deadline: HASHCASH_DEADLINE,
+            max_hashcash_rounds: MAX_HASHCASH_ROUNDS,
+        }
+    }
+}
+
+impl RetryPolicy {
+    /// 利用者が結果を待っている同期の要求（接続ダイアログのログイン）用。待ちの上限を締める:
+    /// 接続失敗の再送は 3 回まで、PoW は 1 ラウンド・30 秒まで。既定（ワーカー向け）のままだと、
+    /// オフラインや重い PoW で数分応答しない窓を、取り消す手段なしに見せることになる。
+    pub fn interactive() -> Self {
+        Self {
+            max_attempts: 3,
+            hashcash_deadline: Duration::from_secs(30),
+            max_hashcash_rounds: 1,
+            ..Self::default()
         }
     }
 }
@@ -486,13 +506,14 @@ impl MegaClient {
                     AppError::MegaError("HTTP 402 without an X-Hashcash challenge".to_string())
                 })?;
                 hashcash_rounds += 1;
-                if hashcash_rounds > MAX_HASHCASH_ROUNDS {
+                if hashcash_rounds > self.policy.max_hashcash_rounds {
                     return Err(AppError::MegaError(
                         "MEGA keeps requesting proof of work".to_string(),
                     ));
                 }
                 let challenge = hashcash::parse_challenge(&header)?;
-                let nonce = Self::solve_hashcash(&challenge, cancel).await?;
+                let nonce =
+                    Self::solve_hashcash(&challenge, self.policy.hashcash_deadline, cancel).await?;
                 hashcash_header = Some(hashcash::response_header(&challenge.token, &nonce));
                 continue;
             }
@@ -559,13 +580,14 @@ impl MegaClient {
     /// PoW を別スレッドで解く。外側のキャンセル旗は 50ms ごとに探索側の旗へ写す。
     async fn solve_hashcash(
         challenge: &hashcash::Challenge,
+        deadline: Duration,
         cancel: Option<&AtomicBool>,
     ) -> Result<[u8; 4]> {
         let flag = std::sync::Arc::new(AtomicBool::new(false));
         let worker_flag = flag.clone();
         let challenge = challenge.clone();
         let handle = tokio::task::spawn_blocking(move || {
-            hashcash::solve(&challenge, HASHCASH_DEADLINE, Some(worker_flag.as_ref()))
+            hashcash::solve(&challenge, deadline, Some(worker_flag.as_ref()))
         });
         let mut handle = std::pin::pin!(handle);
         loop {
@@ -966,45 +988,10 @@ impl MegaClient {
 
     // ─── 転送用の生 HTTP（M3 の transfer.rs が使う） ──────────────────
 
-    /// ダウンロード URL の範囲を取得する（`GET <url>/<start>-<end>`、`end` を含む）。
-    ///
-    /// HTTP 509 は転送クォータ超過（`X-MEGA-Time-Left` を文言に載せる）。429 は 0.5 秒待って
-    /// 再送する（上限は [`RetryPolicy::max_attempts`]）。**URL にトークンが載るのでログに出さない**。
-    pub async fn download_range(
-        &self,
-        url: &str,
-        start: u64,
-        end_inclusive: u64,
-    ) -> Result<reqwest::Response> {
-        let target = format!("{}/{start}-{end_inclusive}", url.trim_end_matches('/'));
-        let mut throttled = 0u32;
-        loop {
-            let response = self
-                .http
-                .get(&target)
-                .send()
-                .await
-                .map_err(|e| map_reqwest_error(e, "MEGA download"))?;
-            let status = response.status();
-            if status.as_u16() == 429 && throttled + 1 < self.policy.max_attempts {
-                throttled += 1;
-                tokio::time::sleep(Duration::from_millis(500)).await;
-                continue;
-            }
-            if status.is_success() {
-                return Ok(response);
-            }
-            let time_left = response
-                .headers()
-                .get("x-mega-time-left")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.trim().parse::<u64>().ok());
-            return Err(map_http_status(status, time_left, "MEGA download"));
-        }
-    }
-
-    /// ダウンロード URL の範囲取得を組み立てる（送らない）。共通のストリーミング部品
-    /// （`spawn_streaming_download`）へ渡すための形で、検査（509 など）は受け取った側が行う。
+    /// ダウンロード URL の範囲取得（`GET <url>/<start>-<end>`、`end` を含む）を組み立てる（送らない）。
+    /// 共通のストリーミング部品（`spawn_streaming_download`）へ渡すための形で、検査（509 の転送
+    /// クォータ・429 の再送）は受け取った側（`transfer::open_reader`）が行う。**URL にトークンが
+    /// 載るのでログに出さない**。
     pub fn download_request(
         &self,
         url: &str,

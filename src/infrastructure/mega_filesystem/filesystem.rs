@@ -108,9 +108,13 @@ pub struct MegaFileSystem {
     tree: SharedTree,
     ttl: Duration,
     retired: AtomicBool,
+    /// まだ再開していない保存済みセッション（[`MegaSession::to_blob`] のバイト列）。初回の操作で
+    /// 再開して `None` にする（[`with_pending_session`](Self::with_pending_session)）。
+    pending_session: Mutex<Option<Vec<u8>>>,
 }
 
 impl MegaFileSystem {
+    /// セッションを設定済みのクライアントから作る（ログイン直後・再開済み）。
     pub fn new(client: Arc<MegaClient>, login: String) -> Self {
         Self {
             client,
@@ -118,7 +122,20 @@ impl MegaFileSystem {
             tree: Arc::new(Mutex::new(None)),
             ttl: DEFAULT_TREE_TTL,
             retired: AtomicBool::new(false),
+            pending_session: Mutex::new(None),
         }
+    }
+
+    /// 保存済みセッションを**まだ再開せずに**持つ FS を作る。
+    ///
+    /// 再開（`us` 1 往復）は FS の解決（スキームの解決＝UI スレッド）では行わず、最初の操作
+    /// （一覧・転送など。ワーカースレッド）で行う。解決の段で通信すると、オフライン時に UI が
+    /// 再送の待ちのぶん固まり、失敗はキャッシュされないので戻る・進むのたびに繰り返す。
+    /// 失効していれば最初の操作が [`AppError::Unauthorized`] で失敗する。
+    pub fn with_pending_session(client: Arc<MegaClient>, login: String, blob: Vec<u8>) -> Self {
+        let fs = Self::new(client, login);
+        *fs.pending_session.lock().unwrap_or_else(|e| e.into_inner()) = Some(blob);
+        fs
     }
 
     /// ツリーを取り直すまでの時間を差し替える（テストで TTL を縮める・伸ばす）。
@@ -137,6 +154,7 @@ impl MegaFileSystem {
 
     // ─── 基盤 ────────────────────────────────────────────────────────
 
+    /// 無効化されていないことを確かめ、保存済みセッションが未再開なら再開する。
     fn ensure_active(&self) -> Result<(), AppError> {
         if self.retired.load(Ordering::Acquire) {
             return Err(AppError::FileSystemRetired(format!(
@@ -144,6 +162,21 @@ impl MegaFileSystem {
                 self.login
             )));
         }
+        self.ensure_session()
+    }
+
+    /// 保存済みセッションを（まだなら）再開する。ロックを持ったまま通信するので、同時に来た
+    /// 操作は 1 回の再開を待つ（二重に再開しない）。失敗したら持ったまま返し、次の操作でまた試す。
+    fn ensure_session(&self) -> Result<(), AppError> {
+        let mut pending = self
+            .pending_session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(blob) = pending.as_ref() else {
+            return Ok(());
+        };
+        block_on_async(self.client.resume_session(blob, None))??;
+        *pending = None;
         Ok(())
     }
 

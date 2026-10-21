@@ -45,6 +45,7 @@ pub fn client_for(server: &ServerGuard) -> Arc<MegaClient> {
             base_delay: std::time::Duration::from_millis(1),
             max_delay: std::time::Duration::from_millis(1),
             ratelimit_min: std::time::Duration::from_millis(1),
+            ..RetryPolicy::default()
         });
     client.set_session(session());
     Arc::new(client)

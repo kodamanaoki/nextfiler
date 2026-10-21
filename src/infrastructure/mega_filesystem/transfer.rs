@@ -44,6 +44,10 @@ use std::sync::mpsc;
 const UPLOAD_CHANNEL_CAPACITY: usize = 4;
 /// 1 チャンクの送信を再試行する回数（同じオフセットへの再送は MEGA が受け付ける）。
 const CHUNK_ATTEMPTS: u32 = 3;
+/// ダウンロードが 429（ストレージサーバーの絞り込み）だったときの待ち（SDK と同じ 0.5 秒）。
+const THROTTLE_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+/// 429 で取り直す回数の上限（最初の 1 回を含む）。
+const THROTTLE_ATTEMPTS: u32 = 4;
 
 // ─── ダウンロード ────────────────────────────────────────────────────
 
@@ -63,20 +67,37 @@ pub fn open_reader(
         return Ok(Box::new(io::empty()));
     }
     let ticket = block_on_async(client.download_url(handle, None))??;
-    let request = client.download_request(&ticket.url, 0, end - 1);
-    let inner = spawn_streaming_download(request, |response| async move {
-        let status = response.status();
-        if status.is_success() {
-            Ok(response)
-        } else {
+    let mut attempt = 0;
+    let inner = loop {
+        attempt += 1;
+        let request = client.download_request(&ticket.url, 0, end - 1);
+        // 429 だったかを検査の外へ運ぶ印（エラーの文言で判別しない）。
+        let throttled = Arc::new(AtomicBool::new(false));
+        let mark = throttled.clone();
+        let opened = spawn_streaming_download(request, move |response| async move {
+            let status = response.status();
+            if status.is_success() {
+                return Ok(response);
+            }
+            if status.as_u16() == 429 {
+                mark.store(true, Ordering::Relaxed);
+            }
             let time_left = response
                 .headers()
                 .get("x-mega-time-left")
                 .and_then(|v| v.to_str().ok())
                 .and_then(|v| v.trim().parse::<u64>().ok());
             Err(map_http_status(status, time_left, "MEGA download"))
+        });
+        match opened {
+            Ok(reader) => break reader,
+            // ストレージサーバーの一時的な絞り込み。SDK と同じく 0.5 秒待って同じ範囲を取り直す。
+            Err(_) if throttled.load(Ordering::Relaxed) && attempt < THROTTLE_ATTEMPTS => {
+                std::thread::sleep(THROTTLE_WAIT);
+            }
+            Err(e) => return Err(e),
         }
-    })?;
+    };
     Ok(Box::new(DecryptingReader::new(
         inner,
         key,
@@ -275,8 +296,12 @@ impl ChunkPipeline {
                             .await
                         {
                             Ok(r) => break r,
-                            // 通信の失敗だけ同じオフセットへ再送する（応答が負数のエラーは再送しない）。
-                            Err(AppError::Io(e)) if attempt < CHUNK_ATTEMPTS => {
+                            // 通信の失敗だけ同じオフセットへ再送する。応答が負数のエラーや、解釈
+                            // できない応答（`InvalidData`）は再送しても変わらないので送り直さない。
+                            Err(AppError::Io(e))
+                                if attempt < CHUNK_ATTEMPTS
+                                    && e.kind() != io::ErrorKind::InvalidData =>
+                            {
                                 log::debug!("MEGA upload chunk retry after: {e}");
                                 continue;
                             }

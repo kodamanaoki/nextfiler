@@ -22,6 +22,7 @@ fn fast_policy() -> RetryPolicy {
         base_delay: Duration::from_millis(5),
         max_delay: Duration::from_millis(20),
         ratelimit_min: Duration::from_millis(60),
+        ..RetryPolicy::default()
     }
 }
 
@@ -277,6 +278,34 @@ async fn api_solves_hashcash_on_402() {
     let digest = Sha256::digest(&message);
     let head = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]);
     assert!(head <= hashcash::threshold_from_easiness(255));
+}
+
+/// 対話用の方針（接続ダイアログのログイン）は PoW を 1 ラウンドまでしか解かない。解いた後にも
+/// 402 が続けば、待ち続けずにエラーで返す（UI スレッドを取り消し不能のまま止めない）。
+#[tokio::test]
+async fn interactive_policy_solves_hashcash_only_once() {
+    const TOKEN: &str = "wFqIT_wY3tYKcrm5zqwaUoWym3ZCz32cCsrJOgYBgihtpaWUhGyWJ--EY-zfwI-i";
+    let mut server = Server::new_async().await;
+    let challenges = server
+        .mock("POST", Matcher::Regex(CS_PATH.to_string()))
+        .with_status(402)
+        .with_header("X-Hashcash", &format!("1:255:1731410499:{TOKEN}"))
+        .expect(2)
+        .create_async()
+        .await;
+    let client = MegaClient::new(server.url())
+        .unwrap()
+        .with_retry_policy(RetryPolicy::interactive());
+    let result = client.api(vec![json!({"a": "us0"})], None).await;
+    assert!(
+        matches!(&result, Err(AppError::MegaError(m)) if m.contains("proof of work")),
+        "{result:?}"
+    );
+    challenges.assert_async().await;
+    let policy = RetryPolicy::interactive();
+    assert_eq!(policy.max_hashcash_rounds, 1);
+    assert!(policy.hashcash_deadline <= Duration::from_secs(30));
+    assert!(policy.max_attempts <= 3);
 }
 
 #[tokio::test]
@@ -1032,67 +1061,6 @@ async fn download_url_without_url_or_with_block_is_an_error() {
         client.download_url("AAAAAAAA", None).await,
         Err(AppError::MegaError(m)) if m.contains("API_EBLOCKED")
     ));
-}
-
-#[tokio::test]
-async fn download_range_gets_the_inclusive_range() {
-    let mut server = Server::new_async().await;
-    let m = server
-        .mock("GET", "/dl/TOK/10-19")
-        .with_status(200)
-        .with_body("0123456789")
-        .create_async()
-        .await;
-    let client = client_for(&server);
-    let url = format!("{}/dl/TOK", server.url());
-    let response = client.download_range(&url, 10, 19).await.unwrap();
-    assert_eq!(response.bytes().await.unwrap().as_ref(), b"0123456789");
-    m.assert_async().await;
-}
-
-#[tokio::test]
-async fn download_range_509_reports_time_left() {
-    let mut server = Server::new_async().await;
-    let _m = server
-        .mock("GET", "/dl/TOK/0-99")
-        .with_status(509)
-        .with_header("X-MEGA-Time-Left", "77")
-        .create_async()
-        .await;
-    let client = client_for(&server);
-    let url = format!("{}/dl/TOK", server.url());
-    let err = client.download_range(&url, 0, 99).await.unwrap_err();
-    assert!(
-        matches!(&err, AppError::MegaError(m) if m.contains("77 seconds")),
-        "{err:?}"
-    );
-    // URL のトークン部はエラー文に出さない。
-    assert!(!err.to_string().contains("TOK"), "{err}");
-}
-
-#[tokio::test]
-async fn download_range_retries_429_after_half_a_second() {
-    let mut server = Server::new_async().await;
-    let first = server
-        .mock("GET", "/dl/TOK/0-3")
-        .with_status(429)
-        .expect(1)
-        .create_async()
-        .await;
-    let second = server
-        .mock("GET", "/dl/TOK/0-3")
-        .with_body("abcd")
-        .expect(1)
-        .create_async()
-        .await;
-    let client = client_for(&server);
-    let url = format!("{}/dl/TOK", server.url());
-    let started = Instant::now();
-    let response = client.download_range(&url, 0, 3).await.unwrap();
-    assert!(started.elapsed() >= Duration::from_millis(500));
-    assert_eq!(response.bytes().await.unwrap().as_ref(), b"abcd");
-    first.assert_async().await;
-    second.assert_async().await;
 }
 
 #[tokio::test]

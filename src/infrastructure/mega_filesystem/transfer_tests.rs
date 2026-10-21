@@ -379,6 +379,47 @@ fn reader_of_empty_file_does_not_touch_the_network() {
     assert!(read_all(&mut reader).unwrap().is_empty());
 }
 
+/// ストレージサーバーの 429 は 0.5 秒待って同じ範囲を取り直す（本番の読み出し経路で）。
+#[test]
+fn reader_retries_429_after_half_a_second() {
+    let data = content(4);
+    let (_, meta) = expected_chunks(&data);
+    let mut server = Server::new();
+    mock_download_url(&mut server, 4);
+    let first = server
+        .mock("GET", "/dl/0-3")
+        .with_status(429)
+        .expect(1)
+        .create();
+    let second = server
+        .mock("GET", "/dl/0-3")
+        .with_body(encrypted(&data))
+        .expect(1)
+        .create();
+    let client = MegaClient::new(server.url()).unwrap();
+    let started = std::time::Instant::now();
+    let mut reader = open_reader(&client, "HANDLE01", file_key(meta), 4, None).unwrap();
+    assert!(started.elapsed() >= std::time::Duration::from_millis(500));
+    assert_eq!(read_all(&mut reader).unwrap(), data);
+    first.assert();
+    second.assert();
+}
+
+/// 429 が続けば上限で諦め、エラーを返す（無限に待たない）。
+#[test]
+fn reader_gives_up_on_persistent_429() {
+    let mut server = Server::new();
+    mock_download_url(&mut server, 4);
+    let throttled = server
+        .mock("GET", "/dl/0-3")
+        .with_status(429)
+        .expect(THROTTLE_ATTEMPTS as usize)
+        .create();
+    let client = MegaClient::new(server.url()).unwrap();
+    assert!(open_reader(&client, "HANDLE01", file_key([0; 8]), 4, None).is_err());
+    throttled.assert();
+}
+
 /// 転送クォータ超過（509）は `open_reader` の時点で残り時間付きのエラーになる。
 #[test]
 fn reader_reports_transfer_quota() {

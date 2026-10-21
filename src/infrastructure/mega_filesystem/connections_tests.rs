@@ -120,11 +120,19 @@ fn register_saves_and_forget_deletes() {
     assert!(conns.is_mounted(&profile));
 
     conns.forget(&profile).unwrap();
-    logout.assert();
     assert_eq!(conns.repository.load_credential(&profile), None);
     assert!(conns.list().is_empty());
     assert!(!conns.is_mounted(&profile));
+    wait_close(&conns);
+    logout.assert();
     cleanup(&conns, login);
+}
+
+/// 直近の `forget` が起こした「サーバー側のセッションを閉じる」スレッドの完了を待つ。
+fn wait_close(conns: &MegaConnections) {
+    if let Some(handle) = conns.last_close.lock().unwrap().take() {
+        handle.join().unwrap();
+    }
 }
 
 /// `sml` が失敗しても削除は続ける（ベストエフォート）。
@@ -141,9 +149,11 @@ fn forget_sends_sml_best_effort() {
     conns.register(&profile, credential(login), true).unwrap();
 
     conns.forget(&profile).unwrap();
-    logout.assert();
+    // 削除は閉じる通信を待たずに終わっている。
     assert_eq!(conns.repository.load_credential(&profile), None);
     assert!(conns.list().is_empty());
+    wait_close(&conns);
+    logout.assert();
     cleanup(&conns, login);
 }
 
@@ -166,13 +176,15 @@ fn forget_of_unmounted_connection_resumes_then_closes_the_session() {
     assert!(!conns.is_mounted(&profile));
 
     conns.forget(&profile).unwrap();
-    resume.assert();
-    logout.assert();
     assert_eq!(conns.repository.load_credential(&profile), None);
     assert!(conns.list().is_empty());
+    wait_close(&conns);
+    resume.assert();
+    logout.assert();
 
-    // 保存が無い接続の forget は何も送らない（冪等）。
+    // 保存が無い接続の forget は何も送らない（冪等）。閉じるスレッドも起こさない。
     conns.forget(&profile).unwrap();
+    assert!(conns.last_close.lock().unwrap().is_none());
     cleanup(&conns, login);
 }
 
@@ -273,8 +285,13 @@ fn resolve_resumes_the_stored_session_once() {
     assert_eq!(fs.login(), login);
     assert!(Arc::ptr_eq(&fs, &conns.resolve(login).unwrap()));
     assert!(Arc::ptr_eq(&fs, &conns.resolve("").unwrap()));
-    resume.assert();
+    // 解決（UI スレッド）では通信しない。再開は最初の操作で 1 回だけ。
+    assert!(!resume.matched(), "resolve がセッションを再開した");
     assert!(conns.is_mounted(&profile));
+    // `f` のモックは無いので一覧の取得は失敗するが、その前に再開は済む。
+    let _ = fs.try_exists(Path::new("/"));
+    let _ = fs.try_exists(Path::new("/"));
+    resume.assert();
 
     // 切断するとキャッシュから外れ、掴んでいた FS は無効化される。保存は残る。
     conns.disconnect(&profile);
@@ -303,9 +320,13 @@ fn resolve_keeps_the_credential_when_the_session_expired() {
         .save_credential(&profile, &credential(login))
         .unwrap();
 
-    assert!(matches!(conns.resolve(login), Err(AppError::Unauthorized)));
+    // 解決は通信しないので成功し、失効は最初の操作で分かる。
+    let fs = conns.resolve(login).unwrap();
+    assert!(matches!(
+        fs.try_exists(Path::new("/")),
+        Err(AppError::Unauthorized)
+    ));
     assert!(conns.repository.load_credential(&profile).is_some());
-    assert!(!conns.is_mounted(&profile));
     cleanup(&conns, login);
 }
 

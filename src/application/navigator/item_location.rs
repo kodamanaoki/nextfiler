@@ -354,9 +354,14 @@ pub fn transferred_identity_key(
     rel_dir: &[String],
     dest_boundary: &Path,
 ) -> Option<String> {
+    // MEGA（#2536）も組めない: 境界パスの区間はノードハンドルで、`rel_dir` と名前は表示名。
+    // writer は新ハンドルを報告しないので、合成すると `/<h>/report.txt` という実在しないキーになる。
     if matches!(
         dest_dir,
-        VirtualPath::GoogleDrive { .. } | VirtualPath::Box { .. } | VirtualPath::PCloud { .. }
+        VirtualPath::GoogleDrive { .. }
+            | VirtualPath::Box { .. }
+            | VirtualPath::PCloud { .. }
+            | VirtualPath::Mega { .. }
     ) {
         return None;
     }
@@ -1309,6 +1314,25 @@ mod tests {
             "seafilehttp://tester@example.com@127.0.0.1:8000/92d6b725-ac7d-4183-ab14-715cd3f882cd"
         );
         assert_ne!(a.to_canonical_url(), b.to_canonical_url());
+    }
+
+    /// MEGA へ転送した項目の追従キーは組めない（宛先の区間はハンドルで、名前から合成すると
+    /// 実在しないキーへタグが流れる, #2536）。
+    #[test]
+    fn transferred_identity_key_into_mega_is_not_derived() {
+        let dest = VirtualPath::from_string("mega://alice@example.com/AbCd1234");
+        assert_eq!(
+            transferred_identity_key(&dest, &[], Path::new("/AbCd1234/report.txt")),
+            None
+        );
+        assert_eq!(
+            transferred_identity_key(
+                &dest,
+                &["sub".to_string()],
+                Path::new("/AbCd1234/sub/report.txt")
+            ),
+            None
+        );
     }
 
     /// MEGA は**全階層で**表示名が境界パスの区間（ノードハンドル）と違う。名前で join すると
