@@ -6704,6 +6704,109 @@ mod tests {
         assert_eq!(label, Some(DropLabel::Into("project".to_string())));
     }
 
+    /// 列挙中のタブは、更新前の帯の見出しではなく現在地（＝宛先）から名前を作る。
+    ///
+    /// 見出しは列挙完了まで古いまま、現在地は最初のバッチで進む。
+    ///
+    /// **落ちる条件**: 列挙中でも `caption`（"前面タブ"）を返す実装。
+    #[test]
+    fn drop_label_ignores_a_stale_caption_while_listing() {
+        use crate::application::job_manager::JobId;
+        use crate::presentation::components::specs::{DropDestination, DropLabel};
+        let (mut state, _dialog, _fs) = setup_test_state();
+        pane0_with_two_captioned_tabs(&mut state);
+        state.ui.pane_manager.panes[0].active_tab_mut().list_view =
+            Some(Box::new(crate::tests::mocks::ui_mock::MockListView::new()));
+        let pane = &mut state.ui.pane_manager.panes[0];
+        pane.active_tab_mut()
+            .navigator
+            .set_current_path_for_test(VirtualPath::from_physical(PathBuf::from(r"C:\new")));
+        pane.active_tab_mut().in_flight_listing = Some(JobId::from_raw(1));
+
+        assert_eq!(
+            FileOperationController::drop_label_at(&mut state, null_view_at(0, 0)),
+            Some(DropLabel::Into("new".to_string())),
+            "一覧の余白"
+        );
+
+        // 背面タブ（Tab 宛先）にも同じ規則が効く。
+        let back = &mut state.ui.pane_manager.panes[0].tabs[1];
+        back.in_flight_listing = Some(JobId::from_raw(2));
+        assert_eq!(
+            FileOperationController::drop_label_at(
+                &mut state,
+                DropDestination::Tab {
+                    pane_index: 0,
+                    tab_index: 1,
+                },
+            ),
+            Some(DropLabel::Into("b".to_string())),
+            "背面タブ"
+        );
+    }
+
+    /// 一覧のフォルダー行へのドロップは、その行の名前。
+    ///
+    /// **落ちる条件**: 行に当たっていてもタブの見出しを返す実装。
+    #[test]
+    fn drop_label_for_a_folder_row_is_the_row_name() {
+        use crate::domain::file_system::{FileItem, FileType};
+        use crate::presentation::components::specs::DropLabel;
+        let (mut state, _dialog, _fs) = setup_test_state();
+        pane0_with_two_captioned_tabs(&mut state);
+        let lv = crate::tests::mocks::ui_mock::MockListView::new();
+        lv.model_items.lock().unwrap().push(FileItem::new(
+            "dstA".to_string(),
+            PathBuf::from(r"C:\a\dstA"),
+            FileType::Directory,
+            0,
+            None,
+            0,
+        ));
+        *lv.folder_hit.lock().unwrap() = Some(0);
+        state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(lv));
+
+        let label = FileOperationController::drop_label_at(&mut state, null_view_at(0, 0));
+
+        assert_eq!(label, Some(DropLabel::Into("dstA".to_string())));
+    }
+
+    /// フォルダーバーのボタンは登録フォルダーの表示名。世代が違えば宛先なし。
+    ///
+    /// **落ちる条件**: 表示名でなくパス末尾名を返す実装、古い世代を通す実装。
+    #[test]
+    fn drop_label_for_a_registered_folder_is_its_label() {
+        use crate::presentation::components::specs::{DropDestination, DropLabel};
+        let (mut state, _dialog, _fs) = setup_test_state();
+        state
+            .services
+            .registered_folder_manager
+            .add_with_label(r"C:\dst".to_string(), Some("お気に入り".to_string()));
+        let (generation, _) = state.services.registered_folder_manager.snapshot();
+
+        assert_eq!(
+            FileOperationController::drop_label_at(
+                &mut state,
+                DropDestination::RegisteredFolder {
+                    index: 0,
+                    generation,
+                },
+            ),
+            Some(DropLabel::Into("お気に入り".to_string()))
+        );
+        assert_eq!(
+            FileOperationController::drop_label_at(
+                &mut state,
+                DropDestination::RegisteredFolder {
+                    index: 0,
+                    generation: generation + 1,
+                },
+            ),
+            None,
+            "世代違いは宛先にしない"
+        );
+    }
+
     /// 実体を持たない合成ビュー（検索結果）の余白には宛先が無い。
     ///
     /// **落ちる条件**: `resolve_drop_target` を通さず現在地から名前を作る実装。

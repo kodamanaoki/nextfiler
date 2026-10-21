@@ -954,7 +954,7 @@ drop-desc-move = Move to %1
 drop-desc-copy = Copy to %1
 drop-desc-link = Create shortcut in %1
 # Dropping onto a tag node in the tree (#1770): assigns the tag, not a transfer.
-drop-desc-tag = Add tag %1
+drop-desc-tag = Add tag "%1"
 # Reordering a pin inside the pinned section (#1899): not a transfer, so never say "Move".
 drop-desc-reorder = Reorder here
 # Do not name a key here: register-folder can be rebound in [keybindings].

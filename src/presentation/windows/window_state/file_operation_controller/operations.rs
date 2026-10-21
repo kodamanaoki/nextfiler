@@ -7631,18 +7631,30 @@ impl FileOperationController {
     }
 
     /// ペイン `pane_index` のタブ `tab_index` の帯の見出し。取れなければ `path` だけから作る。
+    ///
+    /// **列挙中のタブは帯の見出しを使わない。** 見出しは列挙完了まで更新されないのに、現在地
+    /// （＝宛先）は最初のバッチで新しいフォルダーへ進むため、旧フォルダー名を出すと転送先と
+    /// 食い違う。列挙中はカスタム名（#1437）→ パス由来の名前の順で引く。
     fn tab_caption_or_path(
         state: &WindowState,
         pane_index: usize,
         tab_index: usize,
         path: &VirtualPath,
     ) -> String {
-        state
-            .ui
-            .pane_manager
-            .panes
-            .get(pane_index)
-            .and_then(|p| p.tab_control.as_ref())
+        let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
+            return Self::path_label(path);
+        };
+        let listing = pane
+            .tabs
+            .get(tab_index)
+            .is_some_and(|t| t.in_flight_listing.is_some());
+        if listing {
+            return pane
+                .custom_caption(path)
+                .unwrap_or_else(|| Self::path_label(path));
+        }
+        pane.tab_control
+            .as_ref()
             .and_then(|tc| tc.caption(tab_index))
             .unwrap_or_else(|| Self::path_label(path))
     }
