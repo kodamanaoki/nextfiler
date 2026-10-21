@@ -3017,15 +3017,20 @@ pub trait WritableFileSystem: Send + Sync {
     /// `delete_items` がサーバー側ごみ箱へ送り、返した [`TrashedItem::trash`] を
     /// [`restore_trashed`](Self::restore_trashed) で元へ戻せるか（#2712）。**既定は `false`**。
     ///
-    /// 真を宣言してよいのは、ごみ箱送りで項目の識別子（パス）が変わらず、`trash == src` の
-    /// まま復元できる FS だけ。Google Drive は trash してもファイル ID が変わらないので該当する。
-    /// Box / Dropbox は trash 行きだが識別子が変わる（または復元 API を持たない）ので偽のまま。
+    /// 真を宣言してよいのは、ごみ箱送りの結果から復元の鍵（[`TrashedItem::trash`]）を得られる FS
+    /// だけ。Google Drive は trash してもファイル ID が変わらないので鍵が元パスと同じになる。
+    /// 復元 API を持たない FS や、鍵を得られない FS は偽のままにする。
     /// 嘘をつくと、Undo が復元できない項目を「戻せる」と履歴に積む。
     fn supports_trash_restore(&self) -> bool {
         false
     }
 
-    /// サーバー側ごみ箱の項目を元へ戻す（#2712）。`paths` は [`TrashedItem::trash`]。
+    /// サーバー側ごみ箱の項目を元へ戻す（#2712）。`items` は [`delete_items`](Self::delete_items) が
+    /// 返した [`TrashedItem`]。`src` は削除前の元パス（復元前に元の場所の衝突を確かめるため）、
+    /// `trash` は復元の鍵（FS が項目を指すのに使う）。Google Drive のように `trash == src` の FS
+    /// もあれば、鍵が元パスと別物になる FS もある。
+    ///
+    /// 戻り値の [`TrashRestoreOutcome`] は**鍵（`trash`）で**返す（履歴の照合が鍵で行われるため）。
     ///
     /// **途中で失敗しても残りを続ける**。項目別の実績を [`TrashRestoreOutcome`] で返し、
     /// 失敗があれば**最初の失敗**を `Err` で返す（実績は `Result` と別に返す。#1784）。
@@ -3038,7 +3043,7 @@ pub trait WritableFileSystem: Send + Sync {
     /// FS だけが override する）。
     fn restore_trashed(
         &self,
-        _paths: &[PathBuf],
+        _items: &[TrashedItem],
         _names: Option<&[String]>,
         _progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         _cancellation_token: Option<&std::sync::atomic::AtomicBool>,

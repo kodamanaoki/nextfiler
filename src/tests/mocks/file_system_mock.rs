@@ -46,6 +46,8 @@ pub struct MockFileSystem {
     pub trash_restore_supported: Arc<Mutex<bool>>,
     /// `restore_trashed` が「ごみ箱にも無い」(`PathNotFound`) と返すパス(#2712)。既定は空＝全件戻る。
     pub trash_restore_gone: Arc<Mutex<Vec<PathBuf>>>,
+    /// `restore_trashed` が受け取った `TrashedItem` 列の記録（呼び出し 1 回につき 1 要素。#2713）。
+    pub restored_items: Arc<Mutex<Vec<Vec<TrashedItem>>>>,
     /// `item_location`（#2714）の基準。`Some(base)` なら `base.sibling_from_fs_path(path)` を返す。
     /// 既定は `None`（既定実装と同じ）。
     pub item_location_base: Arc<Mutex<Option<crate::domain::virtual_path::VirtualPath>>>,
@@ -461,6 +463,7 @@ impl MockFileSystem {
             virtual_trash_supported: Arc::new(Mutex::new(false)),
             trash_restore_supported: Arc::new(Mutex::new(false)),
             trash_restore_gone: Arc::new(Mutex::new(Vec::new())),
+            restored_items: Arc::new(Mutex::new(Vec::new())),
             item_location_base: Arc::new(Mutex::new(None)),
             exclusive_create_supported: Arc::new(Mutex::new(true)),
             untrashable_paths: Arc::new(Mutex::new(Vec::new())),
@@ -1807,11 +1810,14 @@ impl WritableFileSystem for MockFileSystem {
 
     fn restore_trashed(
         &self,
-        paths: &[PathBuf],
+        items: &[TrashedItem],
         names: Option<&[String]>,
         _progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         _cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> (TrashRestoreOutcome, Result<(), AppError>) {
+        self.restored_items.lock().unwrap().push(items.to_vec());
+        // 実績と記録は鍵（`trash`）で扱う。
+        let paths: Vec<PathBuf> = items.iter().map(|i| i.trash.clone()).collect();
         self.calls.lock().unwrap().push(CallLog::RestoreTrashed(
             paths.to_vec(),
             names.map(<[String]>::to_vec),

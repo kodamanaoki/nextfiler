@@ -1807,6 +1807,7 @@ impl JobManager {
     pub fn request_restore_items(
         &self,
         paths: Vec<PathBuf>,
+        origins: Vec<PathBuf>,
         names: Option<Vec<String>>,
         fs: Arc<dyn FileSystem>,
         hwnd: Option<WindowHandle>,
@@ -1816,6 +1817,7 @@ impl JobManager {
         }
         Some(self.submit(Box::new(RestoreItemsJob {
             paths,
+            origins,
             names,
             fs,
             hwnd: hwnd.map(|h| h.0),

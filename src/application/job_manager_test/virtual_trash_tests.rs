@@ -916,6 +916,7 @@ fn restore_items_job_uses_trash_restore_without_shell() {
     let names = vec!["a.txt".to_string(), "b.txt".to_string()];
     let (res, info) = run(RestoreItemsJob {
         paths: paths.clone(),
+        origins: paths.clone(),
         names: Some(names.clone()),
         fs: mock.clone(),
         hwnd: None,
@@ -949,6 +950,7 @@ fn restore_items_job_rejects_fs_without_any_restore() {
     let mock = Arc::new(MockFileSystem::new(vec![]));
     let (res, _info) = run(RestoreItemsJob {
         paths: vec![PathBuf::from("/r/a.txt")],
+        origins: vec![],
         names: None,
         fs: mock.clone(),
         hwnd: None,
@@ -971,6 +973,7 @@ fn restore_items_job_reports_gone_items() {
     mock.set_trash_restore_gone(vec![PathBuf::from("gdrive://B")]);
     let (res, info) = run(RestoreItemsJob {
         paths: vec![PathBuf::from("gdrive://A"), PathBuf::from("gdrive://B")],
+        origins: vec![],
         names: None,
         fs: mock.clone(),
         hwnd: None,
@@ -982,4 +985,58 @@ fn restore_items_job_reports_gone_items() {
         vec![(PathBuf::from("gdrive://A"), PathBuf::from("gdrive://A"))]
     );
     assert_eq!(info.trash_gone, vec![PathBuf::from("gdrive://B")]);
+}
+
+/// `origins` は `restore_trashed` の `TrashedItem::src`、`paths` は `trash`（鍵）として渡る（#2713）。
+/// 入れ違えたり `origins` を捨てたりすると落ちる。長さが合わない記録では `src` に鍵を入れる。
+#[test]
+fn restore_job_passes_origins_to_restore_trashed() {
+    use crate::domain::file_system::TrashedItem;
+    let mock = Arc::new(MockFileSystem::new(vec![]));
+    mock.set_trash_restore_support(true);
+    let (res, info) = run(RestoreItemsJob {
+        paths: vec![PathBuf::from("key://1"), PathBuf::from("key://2")],
+        origins: vec![PathBuf::from("/orig/a.txt"), PathBuf::from("/orig/b.txt")],
+        names: None,
+        fs: mock.clone(),
+        hwnd: None,
+    });
+    res.expect("trash restore should succeed");
+    let batches = mock.restored_items.lock().unwrap().clone();
+    assert_eq!(
+        batches,
+        vec![vec![
+            TrashedItem {
+                src: PathBuf::from("/orig/a.txt"),
+                trash: PathBuf::from("key://1"),
+            },
+            TrashedItem {
+                src: PathBuf::from("/orig/b.txt"),
+                trash: PathBuf::from("key://2"),
+            },
+        ]]
+    );
+    // 履歴の照合は鍵で行うので、実績も鍵。
+    let info = info.expect("実績を載せる");
+    assert_eq!(
+        info.items,
+        vec![
+            (PathBuf::from("key://1"), PathBuf::from("key://1")),
+            (PathBuf::from("key://2"), PathBuf::from("key://2")),
+        ]
+    );
+
+    // 長さの合わない origins は無視し、`src` に鍵を入れる。
+    let mock = Arc::new(MockFileSystem::new(vec![]));
+    mock.set_trash_restore_support(true);
+    let (res, _info) = run(RestoreItemsJob {
+        paths: vec![PathBuf::from("key://1")],
+        origins: vec![],
+        names: None,
+        fs: mock.clone(),
+        hwnd: None,
+    });
+    res.expect("trash restore should succeed");
+    let batches = mock.restored_items.lock().unwrap().clone();
+    assert_eq!(batches[0][0].src, PathBuf::from("key://1"));
 }

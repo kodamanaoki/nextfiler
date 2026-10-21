@@ -179,29 +179,36 @@ pub trait CloudProvider: Send + Sync + Sized + 'static {
     /// [`untrash_one`](Self::untrash_one) で元へ戻せるか（#2712）。既定は `false`。
     ///
     /// 真なら `trash_one` / `untrash_one` を実装すること。通常削除は `trash_one`、完全削除は
-    /// [`delete_one`](Self::delete_one) を使う。ごみ箱送りで ID が変わらない provider
-    /// （Google Drive）だけが宣言できる。
+    /// [`delete_one`](Self::delete_one) を使う。
     fn trashes_restorably(&self) -> bool {
         false
     }
 
     /// 単一アイテムをサーバー側ごみ箱へ送る（#2712）。[`trashes_restorably`](Self::trashes_restorably)
     /// が真の provider だけが実装する。
+    ///
+    /// 戻り値の `Some(key)` は「ごみ箱へ送った。この鍵で [`untrash_one`](Self::untrash_one) へ戻せる」、
+    /// `None` は「ごみ箱へ送ったが戻す鍵が無い」（例: Dropbox のフォルダー）。Google Drive は
+    /// ID が変わらないので入力のパスをそのまま鍵として返す。
     fn trash_one<'a>(
         &'a self,
         _http: &'a CloudHttp<'a>,
         _path: &'a Path,
-    ) -> impl Future<Output = Result<(), AppError>> + Send + 'a {
+    ) -> impl Future<Output = Result<Option<PathBuf>, AppError>> + Send + 'a {
         std::future::ready(Err(
             crate::domain::file_system::unsupported_trash_restore_err(),
         ))
     }
 
     /// 単一アイテムをサーバー側ごみ箱から元へ戻す（#2712）。
+    ///
+    /// `src` は削除前の元パス（復元前に元の場所の衝突を確かめる用）、`trash` は
+    /// [`trash_one`](Self::trash_one) が返した鍵。
     fn untrash_one<'a>(
         &'a self,
         _http: &'a CloudHttp<'a>,
-        _path: &'a Path,
+        _src: &'a Path,
+        _trash: &'a Path,
     ) -> impl Future<Output = Result<(), AppError>> + Send + 'a {
         std::future::ready(Err(
             crate::domain::file_system::unsupported_trash_restore_err(),
@@ -693,6 +700,9 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
     ///
     /// `permanent` が偽で provider が [`CloudProvider::trashes_restorably`] なら
     /// `trash_one`（ごみ箱送り）、それ以外は `delete_one`（#2712）。
+    ///
+    /// 戻り値の第 2 要素は `deleted` と同順の復元の鍵（`trash_one` が返したもの）。`delete_one`
+    /// 経路（`permanent` または `trashes_restorably` でない provider）では常に `None`。
     async fn delete_all(
         &self,
         paths: &[PathBuf],
@@ -700,8 +710,9 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
         permanent: bool,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&AtomicBool>,
-    ) -> (Vec<PathBuf>, Result<(), AppError>) {
+    ) -> (Vec<PathBuf>, Vec<Option<PathBuf>>, Result<(), AppError>) {
         let mut deleted: Vec<PathBuf> = Vec::new();
+        let mut keys: Vec<Option<PathBuf>> = Vec::new();
         let result = async {
             let token = self.get_token()?;
             let http = self.http(&token);
@@ -710,19 +721,21 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
                 if Self::is_cancelled(cancellation_token) {
                     return Err(AppError::OperationCancelled);
                 }
-                if !permanent && self.provider.trashes_restorably() {
-                    self.provider.trash_one(&http, path).await?;
+                let key = if !permanent && self.provider.trashes_restorably() {
+                    self.provider.trash_one(&http, path).await?
                 } else {
                     self.provider.delete_one(&http, path).await?;
-                }
+                    None
+                };
                 deleted.push(path.clone());
+                keys.push(key);
                 let name = self.provider.item_name(path, names, i);
                 emit_progress(progress_callback, &name, i + 1, total);
             }
             Ok(())
         }
         .await;
-        (deleted, result)
+        (deleted, keys, result)
     }
 
     /// 戻り値は**再現した器の日時**（#1854）と結果の対。
@@ -1770,15 +1783,15 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&AtomicBool>,
     ) -> Result<Vec<TrashedItem>, AppError> {
-        // ごみ箱内パスを返せるのは `trashes_restorably` の provider だけ（Google Drive は
-        // `trash == src`）。それ以外は空 Vec を返す（Undo 対象外）。
+        // 復元の鍵を返せるのは `trashes_restorably` の provider だけ（鍵は元パスと別物になりうる）。
+        // それ以外は空 Vec を返す（Undo 対象外）。
         let (outcome, result) =
             self.delete_items_partial(paths, names, owner, progress_callback, cancellation_token);
         result.map(|()| outcome.trashed)
     }
 
     /// 失敗しても消せた分の実績を返す（#1764）。復元の材料（ごみ箱内パス）を持てるのは
-    /// `trashes_restorably` の provider だけ（#2712。ID が変わらないので `trash == src`）。
+    /// `trashes_restorably` の provider だけ（#2712。鍵は元パスと別物になりうる）。
     /// それ以外は「消えたか」の印だけ——それでも要るのは、サーバー側ごみ箱へ移った実体が
     /// 履歴から落ちると直後の `Z` が一つ前の無関係な操作を取り消すから。
     fn delete_items_partial(
@@ -1798,13 +1811,22 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
         )) {
             // ランタイムを起こせなかった＝1 件も消していない。
             Err(e) => (DeleteOutcome::none(), Err(e)),
-            Ok((deleted, result)) => {
-                let outcome = if self.provider.trashes_restorably() {
+            Ok((deleted, keys, result)) => {
+                // 消せた全項目が鍵を持つときだけ材料を載せる。1 件でも鍵が無ければ、その削除全体を
+                // 戻せない記録にする——一部だけ材料を載せると `undo_controller::build_delete_record`
+                // が鍵の無い項目を記録から落とし、戻せない項目が履歴から黙って消えるため。
+                let all_keyed = self.provider.trashes_restorably()
+                    && keys.len() == deleted.len()
+                    && keys.iter().all(Option::is_some);
+                let outcome = if all_keyed {
                     let trashed = deleted
                         .iter()
-                        .map(|p| TrashedItem {
-                            src: p.clone(),
-                            trash: p.clone(),
+                        .zip(keys)
+                        .filter_map(|(p, key)| {
+                            key.map(|trash| TrashedItem {
+                                src: p.clone(),
+                                trash,
+                            })
                         })
                         .collect();
                     DeleteOutcome::from_progress(paths, deleted, false, trashed, &result)
@@ -1844,7 +1866,7 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
             cancellation_token,
         )) {
             Err(e) => (DeleteOutcome::none(), Err(e)),
-            Ok((deleted, result)) => (
+            Ok((deleted, _keys, result)) => (
                 DeleteOutcome::without_material(paths, deleted, false, &result),
                 result,
             ),
@@ -1878,7 +1900,7 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
     /// 各項目を `untrash_one` で戻す。失敗しても残りを続け、最初の失敗を返す（#2712）。
     fn restore_trashed(
         &self,
-        paths: &[PathBuf],
+        items: &[TrashedItem],
         names: Option<&[String]>,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&AtomicBool>,
@@ -1886,26 +1908,32 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
         let run = async {
             let token = self.get_token()?;
             let http = self.http(&token);
-            let total = paths.len();
+            let total = items.len();
             let mut outcome = TrashRestoreOutcome::default();
             let mut first_err: Option<AppError> = None;
-            for (i, path) in paths.iter().enumerate() {
+            for (i, item) in items.iter().enumerate() {
                 if Self::is_cancelled(cancellation_token) {
                     first_err.get_or_insert(AppError::OperationCancelled);
                     break;
                 }
-                match self.provider.untrash_one(&http, path).await {
-                    Ok(()) => outcome.restored.push(path.clone()),
+                // 実績は鍵（`trash`）で返す。履歴の照合が鍵で行われるため。
+                match self
+                    .provider
+                    .untrash_one(&http, &item.src, &item.trash)
+                    .await
+                {
+                    Ok(()) => outcome.restored.push(item.trash.clone()),
                     // ごみ箱からも無い項目は「もう戻せない」と確定する（履歴を塞がない。#2712）。
                     Err(e @ AppError::PathNotFound(_)) => {
-                        outcome.gone.push(path.clone());
+                        outcome.gone.push(item.trash.clone());
                         first_err.get_or_insert(e);
                     }
                     Err(e) => {
                         first_err.get_or_insert(e);
                     }
                 }
-                let name = self.provider.item_name(path, names, i);
+                // 表示名の既定は元パスから引く（鍵は ID 形式のことがある）。
+                let name = self.provider.item_name(&item.src, names, i);
                 emit_progress(progress_callback, &name, i + 1, total);
             }
             Ok::<_, AppError>((outcome, first_err))
@@ -2147,3 +2175,6 @@ pub fn sort_folders_first(items: &mut [FileItem]) {
         b_dir.cmp(&a_dir).then_with(|| a.name.cmp(&b.name))
     });
 }
+
+#[cfg(test)]
+mod trash_key_tests;
