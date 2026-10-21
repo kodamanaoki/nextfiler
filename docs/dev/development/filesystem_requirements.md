@@ -32,6 +32,8 @@ NextFiler に**新しい種類のファイルシステム**（クラウド・接
 │   │           「1 操作 1 トークン」に乗らない → FileSystem を直接実装（§4）。
 │   │        ※ Seafile（Web API + 固定トークン）も同様。OAuth ではなく、衝突時に
 │   │           サーバーが黙って改名するため事前確認を FS が持つ → 直接実装（§4）。
+│   │        ※ MEGA（独自 API + エンドツーエンド暗号）も同様。名前も内容もクライアントで復号し、
+│   │           ツリーを丸ごと持つ必要があるため ①② に乗らない → 直接実装（§4）。
 │   └─ No ── ステートフルな接続型プロトコル（セッション確立・接続維持・再接続が要る）か？
 │            └─ Yes → ③ ConnectionFileSystem<P> + trait ConnectionProvider
 │                      （例: SFTP / FTP・FTPS）
@@ -109,6 +111,7 @@ API 呼び出しを新たに増やしてまで載せてはならない**——�
 | WebDAV | ✅ | `DAV:creationdate`（RFC 4918 の**任意**プロパティ。未対応サーバーは 404 propstat で返すので `None`。**値に Unix エポックを詰めてくるサーバーがある**——Nextcloud 33 はコレクションがそれで、番兵として捨てないと全フォルダーが「1970/01/01」と表示される） |
 | S3 | ❌ | オブジェクトに作成日時の概念が無い（`LastModified` のみ） |
 | Seafile | ❌ | Web API の一覧・詳細が返すのは `mtime` だけ |
+| MEGA | ✅ | `f` のノードの `ts`（ノードが作られた時刻）。更新日時は属性 `c` があればそれ、無ければ `ts` |
 | SFTP / FTP | ❌ | POSIX に作成日時が無い |
 | 書庫 | ❌ | 大半の形式が格納していない（`ArchiveEntry` にも無い） |
 | Dropbox | ❌ | メタデータに相当する項目が無い（`client_modified` は**クライアント側の更新日時**であって作成日時ではない） |
@@ -186,7 +189,8 @@ FS は 0 を入れる。**FS 固有のフラグを生で載せてはならない
   よい。上書きが要るのは 2 種類:
   - **パスを見ても分からない名前を持つ FS** — シェル（COM 由来の `ごみ箱`）・検索
     （`検索: report type:image`）・タグ集約（定義表が持つタグ名）・Seafile（ライブラリ `/<repo_id>` は
-    ライブラリ名。控え済みのときだけ答え、それ以外は `None`）。
+    ライブラリ名。控え済みのときだけ答え、それ以外は `None`）・MEGA（区間が常にノードハンドルなので、
+    取得済みのツリーから名前を引く。ルートはログイン名。未取得ならハンドルのまま）。
     疑似ルート（OneDrive / SharePoint / セクション見出し / サーバー共有のホスト名）やローカル
     （既知フォルダーのローカライズ名、#2320）も上書きする。書庫も上書きするが、返すのは既定と同じ
     最終セグメント。上書きする FS の網羅は `fn get_display_name` の grep を正典とする。
@@ -218,7 +222,7 @@ FS は 0 を入れる。**FS 固有のフラグを生で載せてはならない
 - `retire()`（#1593、既定 no-op）— **このインスタンスを以後使わせない**。ホルダーがキャッシュから外すのと
   同じ場所で呼ぶ。`Arc<dyn FileSystem>` は既にタブ・実行中ジョブへ配られており、外しても配った先には届かない
   ので、これが配った先ごと無効化する唯一の手段（以後の操作は `AppError::FileSystemRetired` で失敗させる）。
-  **資格情報やセッションを自分で保持している FS は実装が必須**（接続型 FS・WebDAV・S3・Seafile）。クラウド FS
+  **資格情報やセッションを自分で保持している FS は実装が必須**（接続型 FS・WebDAV・S3・Seafile・MEGA）。クラウド FS
   は資格情報が共有の `AuthService` 側にあり、ログアウトでトークンが消えるので実装しない。retire したインスタンスは
   復活せず、開き直すとホルダーが保存済みプロファイルから新しいインスタンスを作る。
 - `resource_key(path)`（#1475）— 並列実行の可否を決める資源キー。`None` は「FS インスタンスそのものが
@@ -268,7 +272,7 @@ FS（クラウド）は `as_web_openable()` を実装すること。
 | 置き場所の FS | 入口 | 読み方 |
 | --- | --- | --- |
 | シェル能力あり（ローカル / シェル名前空間 / 検索） | `ShortcutResolver::resolve` | パスをそのままシェル API へ渡す |
-| シェル能力なし（クラウド / WebDAV / S3 / Seafile / FTP / SFTP / アーカイブ） | `ShortcutResolver::resolve_remote` | `open_read()` → 一時ファイル → 同じ解釈 |
+| シェル能力なし（クラウド / WebDAV / S3 / Seafile / MEGA / FTP / SFTP / アーカイブ） | `ShortcutResolver::resolve_remote` | `open_read()` → 一時ファイル → 同じ解釈 |
 
 そのため**リンクファイルを載せうる FS は `get_item()` と `open_read()` を実装していること**
 （読めない・上限超過なら `Unresolved` として上表の従来経路へフォールバックし、無反応にはしない）。
@@ -326,7 +330,7 @@ UI スレッドを待たせないこと。
 
 - `supports_exclusive_create()`（#1391 / #2627、既定 `false`）— `create_file` が**既存の実体を変えない**
   ことの宣言。既存に触らず `AlreadyExists` を返すか、既存とは別の新しい実体を作って返せるときだけ `true`。
-  宣言するのは Local / SFTP / WebDAV / S3 / Seafile / Graph（OneDrive / SharePoint）/ Box / Dropbox /
+  宣言するのは Local / SFTP / WebDAV / S3 / Seafile / MEGA / Graph（OneDrive / SharePoint）/ Box / Dropbox /
   Google Drive で、FTP と書庫は既定の `false`（2026-10 時点で実装を grep して全数確認）。偽の FS では
   チェックサムファイルのように「作ったものだけを自分の物として後始末する」処理が成り立たない。
 - `supports_permanent_delete()`（#862、既定 `false`）— ごみ箱を経由しない恒久削除を保証できるか。
@@ -729,6 +733,37 @@ HTTP は乗らない。新規クレートは無い（reqwest の `json` / `multi
 ライブラリの解錠・サブパス配下に置いた Seafile（`SITE_ROOT`）・サーバー検索・名前に `\` を含む項目は
 初回スコープ外。
 
+### MEGA（#2536）の写像
+
+実装済み（`infrastructure/mega_filesystem/`）。Seafile・S3・WebDAV と同じく**3 基盤のいずれにも乗せず
+`FileSystem` / `WritableFileSystem` を直接実装**した。MEGA はエンドツーエンド暗号で、サーバーは名前・
+属性・内容のどれも平文で持たない。一覧も転送もクライアントが鍵を解く必要があり、① の `CloudProvider`
+（OAuth + REST-JSON + cursor ページング）の形に乗らない。直接依存に足したのは暗号部品（`aes` / `ctr` / `cbc` / `pbkdf2` / `num-bigint`）だけで、いずれも既存の依存が同じ版を引いており `Cargo.lock` に新しいクレートは増えていない。
+仕様の一次資料は MEGA SDK（C++）で、期待値は SDK の公式単体テストから取った。
+
+挙動は実アカウントで測った（2026-10-21。下表の「実測」）。
+
+| 要素 | 実装 |
+|------|----------|
+| スキーム | **`mega://` のみ**（HTTPS 固定。接続先は `g.api.mega.co.nz` 固定なので host / port を持たない）。**authority 全体がログイン名**（大文字小文字を区別しない正規形＝trim + 小文字） |
+| 接続単位 | `MegaClient`（セッション）+ ノードツリー。エンドポイント同一性は**ログイン名**。`ConnectionProfile.path` にもログイン名を入れる（`credential_key` が path からしか作られないため） |
+| 認証 | `us` でログイン（v1 / v2。RSA 秘密鍵の生復号で `sid` を得る。2 段階認証は `mfa`）。**保存するのは `Credential::MegaSession`（`0x01 \|\| ECB(sek, master) \|\| sid`）だけ**でパスワードは保存しない。保存したセッションは再開しても `sek` は回らない（実測: 8 回再開しても通る）。**セッションはログインごとに別物**なので、接続の削除で `sml` してサーバー側も閉じる。ログイン・通常操作のいずれでも 402 / `X-Hashcash` は出なかった（実測。実装は PoW に対応済み） |
+| TLS | 通常の証明書検証（TOFU は持たない） |
+| 階層の見せ方 | ルート `/` は Cloud Drive のルート。境界パスは **`/<ハンドル>/<ハンドル>/…`**——**同じ親に同名のフォルダー・ファイルを作れる**（サーバーは拒まない、実測）ので名前では識別できない。表示名と区間が**全階層で**食い違う（Seafile はルート直下だけ）ので、名前で子の場所を組む合流点（`child_for_listing_item` / `child_location_of` / 補完 / エイリアスの継ぎ足し）は行の境界パスから組む。ごみ箱・Vault の配下は境界パスに載らない |
+| ノードツリー | `f` で全ノードを一度に取って `MegaTree` にする（フォルダー単位の取得 API が無い）。取得から TTL（30 秒）を過ぎたら取り直す。自分の操作は応答でツリーへ直接反映するので、取り直しを待たずに一覧へ出る。**`f` に `ca:1` を付けない**（直前に作ったノードが載らない古いツリーが返る、実測） |
+| `get_item` / `resolve_existing` | ツリーだけを引く（通信は取得時のみ）。`resolve_existing` は名前一致の**先頭**（同名が複数ありうる）。`name_equivalence` は `Exact` |
+| `open_read` | `g`（`v` 無しで URL 1 本）→ 範囲 GET `0-(size-1)` を `spawn_streaming_download` し、AES-128-CTR で復号。**読み切ったときだけ condensed MAC をノード鍵と照合**し、不一致は読み出しエラー（実測: 一致）。範囲読みは照合しない。0 バイトは通信しない |
+| `open_write` | `u`（総サイズを先に要求。不明なら一時ファイルへ溜める）→ チャンク（最大 1 MiB。境界は SDK の規則）ごとに MAC + CTR 暗号化して `POST <url>/<offset>`。最後のチャンクの応答（36 文字）が完了トークンで、`flush` が `p` でノード化する。チャンク途中の応答は空・`?d=` 無しで通る（実測）。0 バイトは `u`(s=0) → 空 POST `<url>/0` → `p`。**`p` に `v:4` を付けない**（応答が `{"e":[],"fh":[]}` になり新ノードが返らない、実測）。**`Drop` では確定しない**（完了トークンは `p` でノード化するまで何も現れない） |
+| 上書き | `p` の `ov` で**新ノード**ができ、旧ノードは `f` の一覧から消える（実測）。**上書き後はハンドルが変わる**ので、呼び出し側が掴んだ旧ハンドルの境界パスは無効になる |
+| 作成・改名 | **サーバーは同名を拒まない**ので、宛先の同名を先にツリーで確かめ、あれば `AlreadyExists`。`requires_create_before_write = false`（空ノードを作ってから書けない。ジョブ層が新規ファイルを `親の連鎖/名前` で合成して `open_write` に渡す）。`create_file` は `ov` を使わない 0 バイトのアップロードなので `supports_exclusive_create = true` |
+| `copy_items` / native | `supports_native_transfer = true`。同一アカウント内は**サーバー側のコピー**（`p` に既存 `h` + 付け直した `a` / `k`）・移動（`m`）・改名（`a`）で済む（実測: すべて成功）。衝突は競合ダイアログ（#1153）に委ねる。ファイルの上書きは**先に着地させてから古い宛先をごみ箱へ**移す順（どこで失敗しても内容を失わない）。フォルダーが絡む上書きは `OverwriteUnsupported`。実宛先は返さない（Undo 対象外） |
+| 削除 | 通常は**ごみ箱（Rubbish Bin）への `m`**（実測: 成功）。ごみ箱内は名指しできないので `TrashedItem` は返さず Undo 対象外、復元は未対応。`supports_permanent_delete = true`（`d`。ごみ箱を経由しない）。`delete_items_partial` と `delete_items_permanently_partial` を対で override（#1764） |
+| ケイパビリティ | 日時の変更は**非対応**（`timestamp_change_support` は既定の `None`）。`as_web_openable()` は持たない（共有リンクの発行は対象外）。`as_searchable()` も持たない（検索は `ConnectionSearchBackend` の再帰走査） |
+| エラー写像 | API の負数コード・HTTP ステータス・reqwest エラーを `AppError` へ（`mega_filesystem/error.rs` の表が正典）。`-3`（EAGAIN）は指数バックオフ、`-4`（ERATELIMIT）は待って再送。リトライでは同じ `id`・同じ本文を再送する（サーバーが `id` で冪等性を保つ） |
+
+初回スコープ外: ごみ箱・Vault の閲覧と復元、共有（フォルダーの共有・リンク）、日時の変更、サーバー検索、
+フォルダーの上書き、他アカウントのノードへの転送。
+
 ---
 
 ## 5. 前例（参照するとよい既存コード）
@@ -742,6 +777,8 @@ HTTP は乗らない。新規クレートは無い（reqwest の `json` / `multi
 | `Credential` / `ConnectionProfile` | `domain/credential.rs`, `domain/connection_profile.rs` | 資格情報・接続プロファイルの共通抽象（#885） |
 | `DpapiCredentialStore` / `JsonConnectionProfileStore` | `infrastructure/credential/` | 資格情報の DPAPI 保護保存・プロファイル JSON 永続化 |
 | `SchemeProvider` / `build_scheme_providers()` | `application/navigator/scheme_provider.rs` | スキーム→FS 解決の登録制ディスパッチ |
+| `SeafileFileSystem` | `infrastructure/seafile_filesystem/` | 3 基盤に乗せない Web API 型 FS（衝突を事前確認・表示名≠境界パス区間）。ライブ検証 `live_server_test.rs` の雛形 |
+| `MegaFileSystem` | `infrastructure/mega_filesystem/` | エンドツーエンド暗号の FS（ツリー丸ごと取得・TTL・全階層で区間がハンドル・セッションだけの保存）。ライブ検証は保存済みセッションを再開する |
 
 ---
 

@@ -4,7 +4,7 @@
 一般化し、パスワード・秘密鍵・接続プロファイルを統一的に扱う（#885）。
 
 SMB がこの抽象の最初の利用者であり、SFTP（#539）・WebDAV（#870）・FTP/FTPS（#871）・
-S3（#407）・Seafile（#2537）の各接続型 FS も同じ抽象を使っている
+S3（#407）・Seafile（#2537）・MEGA（#2536）の各接続型 FS も同じ抽象を使っている
 （接続プロファイルは `*_filesystem/repository.rs` が `JsonConnectionProfileStore::for_scheme(..)` で保存する）。
 
 ---
@@ -19,6 +19,7 @@ Domain
     ├─ SshAgent                    SSH エージェントへ署名委譲（SFTP、#949。秘匿部を持たない）
     ├─ AccessKey                   アクセスキー ID + シークレットアクセスキー + リージョン（S3、#407）
     ├─ ApiToken                    ログイン名 + API トークン（Seafile、#2537。パスワードは保存しない）
+    ├─ MegaSession                 ログイン名 + セッション（MEGA、#2536。`0x01 || ECB(sek, master) || sid` の base64url。パスワードは保存しない。接続の削除で `sml` してサーバー側も閉じる）
     └─ Oauth(AuthToken)            OAuth 2.0 トークン（クラウド）
   CredentialKind (enum)            種別のみ（接続プロファイルへ記録）
   CredentialStore (trait)          秘匿部の save/load/delete
@@ -55,7 +56,7 @@ Infrastructure
 
 ## 3. 新しいプロトコル FS への組み込み手順
 
-1. `Credential` の適切な variant を選ぶ（新方式が必要なら variant を追加。例: S3 のアクセスキー、Seafile の API トークン）。
+1. `Credential` の適切な variant を選ぶ（新方式が必要なら variant を追加。例: S3 のアクセスキー、Seafile の API トークン、MEGA のセッション）。
 2. 接続入力を集めて `ConnectionProfile { scheme: "<scheme>", host, port, path, .. }` を組み立てる。
 3. `JsonConnectionProfileStore::for_scheme("<scheme>")` でプロファイルを永続化する。
 4. `DpapiCredentialStore::with_key(&profile.credential_key())` で `Credential` を保存・復元する。

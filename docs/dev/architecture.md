@@ -40,7 +40,7 @@ graph TB
         LocalFileSystem["local_filesystem.rs"]
         ArchiveFileSystem["archive_filesystem.rs + *_provider.rs"]
         CloudFileSystem["rest_cloud_filesystem / graph_filesystem (クラウド5サービス)"]
-        ConnectionFileSystem["connection_filesystem.rs (SFTP / FTP) / webdav_filesystem.rs / s3_filesystem/ / seafile_filesystem/"]
+        ConnectionFileSystem["connection_filesystem.rs (SFTP / FTP) / webdav_filesystem.rs / s3_filesystem/ / seafile_filesystem/ / mega_filesystem/"]
         ShellFileSystem["shell_filesystem.rs (+ smb_filesystem.rs は接続管理のみ)"]
         PseudoFileSystem["*_root_filesystem.rs / search_filesystem.rs (疑似FS)"]
         Auth["auth.rs (DPAPI / OAuth)"]
@@ -224,6 +224,7 @@ src/
 │   ├── webdav_filesystem.rs       # WebDAV FS 独立実装（+ client/propfind/digest/transfer 等）
 │   ├── s3_filesystem.rs           # S3 / S3 互換 FS 独立実装（#407。+ client/sigv4/xml/transfer/connections/repository 等）
 │   ├── seafile_filesystem.rs      # Seafile FS 独立実装（#2537。+ client/transfer/connections/repository 等）
+│   ├── mega_filesystem.rs         # MEGA FS 独立実装（#2536。+ crypto/hashcash/client/tree/path/transfer/connections/repository 等）
 │   ├── smb_filesystem.rs          # SMB 共有の接続管理（+ connection.rs）。FS 実装ではない
 │   ├── server_share_filesystem.rs # サーバーだけの UNC（`\\HOST`）の共有一覧を供給する疑似 FS（#1489）
 │   ├── shell_filesystem.rs        # シェルネームスペース（ごみ箱等）
@@ -374,7 +375,7 @@ src/
 │   │   ├── sharepoint_site_dialog.rs # SharePoint サイト入力
 │   │   ├── smb_connect_dialog.rs / smb_connections_dialog.rs # SMB 接続
 │   │   ├── sftp_connect_dialog.rs / ftp_connect_dialog.rs / webdav_connect_dialog.rs # 接続型FS
-│   │   ├── s3_connect_dialog.rs / seafile_connect_dialog.rs # S3 / Seafile の接続入力
+│   │   ├── s3_connect_dialog.rs / seafile_connect_dialog.rs / mega_connect_dialog.rs # S3 / Seafile / MEGA の接続入力
 │   │   ├── connections_dialog.rs / connect_flow.rs # 接続型FS の接続管理（#1329）と接続確立フロー
 │   │   ├── archive_password_dialog.rs # 暗号化書庫のパスワード入力
 │   │   ├── bulk_create_dialog.rs / text_convert_dialog.rs # ファイル一括作成・文字コード/改行コード一括変換
@@ -533,7 +534,7 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 
 | ケイパビリティ            | アクセサ                | 実装する FS                             | `None` のときの扱い                       |
 | ------------------------- | ----------------------- | --------------------------------------- | ----------------------------------------- |
-| `WritableFileSystem`      | `as_writable()`         | ローカル / `GraphFileSystem` / `RestCloudFileSystem` / WebDAV / S3 / Seafile / `ConnectionFileSystem`（SFTP・FTP） / アーカイブ FS（物理書庫の ZIP のみ。#1477） | 読み取り専用（ネストした書庫・ZIP 以外の書庫・疑似ルート FS） |
+| `WritableFileSystem`      | `as_writable()`         | ローカル / `GraphFileSystem` / `RestCloudFileSystem` / WebDAV / S3 / Seafile / MEGA / `ConnectionFileSystem`（SFTP・FTP） / アーカイブ FS（物理書庫の ZIP のみ。#1477） | 読み取り専用（ネストした書庫・ZIP 以外の書庫・疑似ルート FS） |
 | `CompressibleFileSystem`  | `as_compressible()`     | ローカルのみ                            | 圧縮/展開コマンドの入口ガードが弾く       |
 | `ShellActionFileSystem`   | `as_shell_actionable()` | ローカル / シェルネームスペース          | `as_web_openable()` へフォールバック      |
 | `WebOpenableFileSystem`   | `as_web_openable()`     | `GraphFileSystem` / `RestCloudFileSystem` / WebDAV / Seafile（#857 / #858） | 外部で開く手段が無い                      |
@@ -658,9 +659,10 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | 9  | `WebDavSchemeProvider`        | `VirtualPath::WebDav`（`webdav://` / `davs://`）          |
 | 10 | `S3SchemeProvider`            | `VirtualPath::S3`（`s3://`＝HTTPS / `s3http://`、#407）   |
 | 11 | `SeafileSchemeProvider`       | `VirtualPath::Seafile`（`seafile://`＝HTTPS / `seafilehttp://`、#2537） |
-| 12 | `CloudSchemeProvider` × 7     | クラウド各サービス。SharePoint / Google Drive / Dropbox / Box / pCloud / OneDrive Personal / OneDrive Business の**汎用実装 7 インスタンス**（OneDrive の 2 つは同じ `OneDrive` バリアントを URL で判別する） |
-| 13 | `UnsupportedSchemeProvider`   | 上のどれにも先取りされなかった `scheme://`（未対応スキーム）を、ローカル FS へ落ちる前に専用のエラーで止める（#1302）。**必ず `LocalSchemeProvider` の直前** |
-| 14 | `LocalSchemeProvider`         | 任意の `VirtualPath::Physical`（**`Physical` を受けるものの中で必ず末尾**） |
+| 12 | `MegaSchemeProvider`          | `VirtualPath::Mega`（`mega://`、#2536。authority 全体がログイン名） |
+| 13 | `CloudSchemeProvider` × 7     | クラウド各サービス。SharePoint / Google Drive / Dropbox / Box / pCloud / OneDrive Personal / OneDrive Business の**汎用実装 7 インスタンス**（OneDrive の 2 つは同じ `OneDrive` バリアントを URL で判別する） |
+| 14 | `UnsupportedSchemeProvider`   | 上のどれにも先取りされなかった `scheme://`（未対応スキーム）を、ローカル FS へ落ちる前に専用のエラーで止める（#1302）。**必ず `LocalSchemeProvider` の直前** |
+| 15 | `LocalSchemeProvider`         | 任意の `VirtualPath::Physical`（**`Physical` を受けるものの中で必ず末尾**） |
 | —  | `SearchSchemeProvider`         | `VirtualPath::Search`（`search://`）。`Local` の後ろに積まれ、**解決器の一覧（`LocationFileSystemResolver`）には入らない** |
 | —  | `TagQuerySchemeProvider`       | `VirtualPath::TagQuery`（`tag://{id}`）。同上 |
 
@@ -968,8 +970,8 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | `smb_connect_dialog.rs` / `smb_connections_dialog.rs` | SMB 接続入力・一覧ダイアログ                       |
 | `sftp_connect_dialog.rs` / `ftp_connect_dialog.rs` / `webdav_connect_dialog.rs` | SFTP / FTP / WebDAV の接続入力ダイアログ |
 | `registered_folder_dialog.rs`                         | 登録フォルダー（ブックマーク）編集ダイアログ       |
-| `s3_connect_dialog.rs` / `seafile_connect_dialog.rs` | S3（#407）/ Seafile（#2537）の接続入力ダイアログ |
-| `connections_dialog.rs` / `connect_flow.rs`          | 接続型 FS の保存済み接続の管理ダイアログ（#1329）と、接続確立フロー（SFTP / FTP / WebDAV / S3 / Seafile 共通） |
+| `s3_connect_dialog.rs` / `seafile_connect_dialog.rs` / `mega_connect_dialog.rs` | S3（#407）/ Seafile（#2537）/ MEGA（#2536）の接続入力ダイアログ |
+| `connections_dialog.rs` / `connect_flow.rs`          | 接続型 FS の保存済み接続の管理ダイアログ（#1329）と、接続確立フロー（SFTP / FTP / WebDAV / S3 / Seafile / MEGA 共通） |
 | `archive_password_dialog.rs`                          | 暗号化書庫のパスワード入力ダイアログ（#1397）      |
 | `bulk_create_dialog.rs` / `text_convert_dialog.rs`    | ファイル一括作成（#2678）と、文字コード・改行コード一括変換（#1369）のダイアログ |
 | `checksum_create_dialog.rs` / `checksum_verify_dialog.rs` / `file_verify_dialog.rs` | チェックサムファイルの作成オプションと検証結果（#1391）、ファイル検証の結果（#643 / #1240） |
@@ -1081,7 +1083,7 @@ Application 層のうち、**FS の生成・配線や OS 機能の実行その�
 | 依存元                                     | 依存先と理由                                                        |
 | ------------------------------------------ | ------------------------------------------------------------------- |
 | `navigator/scheme_provider.rs` / `navigator/scheme_registry.rs` | 各スキームの `FileSystem` を**構築する**のが仕事のため、具象 FS 型と疑似ルートのパス定数を参照する |
-| `navigator/filesystem_router.rs` / `navigator.rs` | SFTP/FTP/WebDAV/S3/Seafile の接続ホルダー型（`SftpConnections` 等）を受け取る。`navigator.rs` は加えて、タブが何も掴んでいない状態の埋め草 FS（`unresolved_filesystem::UnresolvedFileSystem`、#1802）を使い、列挙の前にネットワーク共有の到達性を `network_reachability::unreachable_host` へ問う（#1376。DNS・TCP・MPR の I/O を伴うのでワーカー上の `list_for_request` からだけ呼ぶ。テストは thread_local の差し替えで判定を固定する） |
+| `navigator/filesystem_router.rs` / `navigator.rs` | SFTP/FTP/WebDAV/S3/Seafile/MEGA の接続ホルダー型（`SftpConnections` 等）を受け取る。`navigator.rs` は加えて、タブが何も掴んでいない状態の埋め草 FS（`unresolved_filesystem::UnresolvedFileSystem`、#1802）を使い、列挙の前にネットワーク共有の到達性を `network_reachability::unreachable_host` へ問う（#1376。DNS・TCP・MPR の I/O を伴うのでワーカー上の `list_for_request` からだけ呼ぶ。テストは thread_local の差し替えで判定を固定する） |
 | `navigator/ancestry.rs`                    | 疑似ルートのパス定数（`CLOUD_ROOT_PATH` 等）で祖先チェーンの断絶を埋める |
 | `navigator/item_location.rs`               | 疑似ルートのパス定数（`PINNED_ROOT_PATH` / `synced_folders_filesystem::SYNCED_ROOT_PATH`）で合成一覧かを判定する |
 | `job_manager.rs`                           | ワーカースレッドの COM 初期化（`ComScope`）                          |

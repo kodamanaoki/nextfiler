@@ -49,4 +49,6 @@ pub use filesystem::MegaFileSystem;
 pub use repository::MegaConnectionRepository;
 
 #[cfg(test)]
+mod live_server_test;
+#[cfg(test)]
 mod test_support;
