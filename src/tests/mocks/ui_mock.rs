@@ -1362,6 +1362,9 @@ impl TabControlOperation for MockTabControl {
             tabs[index] = text.to_string();
         }
     }
+    fn caption(&self, index: usize) -> Option<String> {
+        self.tabs.lock().unwrap().get(index).cloned()
+    }
     fn get_current_sel(&self) -> Option<usize> {
         Some(*self.current_sel.lock().unwrap())
     }
