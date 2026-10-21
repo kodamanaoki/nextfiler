@@ -752,7 +752,7 @@ HTTP は乗らない。新規クレートは無い（reqwest の `json` / `multi
 | `copy_one` / native | **opt-in しない**（`supports_native_transfer` は既定 `false`）。`IPortableDeviceContent::Copy` / `Move` に対応するデバイスは少なく Android の MTP は受け付けないため、同一デバイス内も共通層のクロス FS ストリーミング（copy=download+upload、move=copy+delete）に任せる |
 | 日時変更 | 非対応（`timestamp_change_support` は既定の `None`） |
 | `is_fatal_disconnect` | 既定（`NotConnected` は `io_error_of` が切断 HRESULT から付ける。`is_disconnect_io_error` に乗る） |
-| COM | デバイスは **`PortableDeviceFTM`**（free-threaded marshaler 集約）で生成する。`WpdSession` を別スレッドへ貸し出してよい（`PortableDevice` だと作ったアパートメント以外から `RPC_E_WRONG_THREAD`）。公開関数は入口で `ComScope` を取る |
+| COM | デバイスは **`PortableDeviceFTM`**（free-threaded marshaler 集約）で生成する。`WpdSession` を別スレッドへ貸し出してよい（`PortableDevice` だと作ったアパートメント以外から `RPC_E_WRONG_THREAD`）。オブジェクトは**プロセスの MTA** に住まわせる（`CoIncrementMTAUsage` で保持し、デバイスは MTA のスレッドで開く。入口は `MtaScope`）。呼び出しごとに STA を取って外す形は、作業スレッドで開いた直後にアパートメントが畳まれ、実機で `E_INVALIDARG` になった |
 | タイムアウト・プール | **WPD の操作に上限は掛かっていない**（`Open` にタイムアウトを渡す口が無く、`connect` はプールの `timeout` を使わない。応答しない端末を待つのはドライバー任せ）。プールに残すセッションは 2 本（MTP は 1 デバイスへの要求を直列に処理する） |
 | テスト | COM に触らない層を fake で回す: `ObjectSource`（偽のツリーで ID 解決・キャッシュ・不在・古い ID の引き直し）と `UploadDevice` / `UploadStream`（偽のデバイスで確定・破棄・上書き・キャンセル）。HRESULT の写像は純関数で検査する。**実機（実際のスマホ・カメラ）の動作は手動検証** |
 

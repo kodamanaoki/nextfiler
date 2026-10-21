@@ -258,6 +258,9 @@ impl WpdSession {
                 .properties
                 .GetValues(&HSTRING::from(object_id), &keys)
                 .map_err(map_hresult)?;
+            if is_vanished(&values) {
+                return Err(AppError::PathNotFound(object_id.to_string()));
+            }
             Ok(to_object(object_id, &values))
         }
     }
@@ -480,6 +483,10 @@ impl ObjectSource for WpdSession {
                 self.properties
                     .GetValues(&HSTRING::from(id.as_str()), &keys)
             } {
+                // 実体の無い項目は飛ばす（[`is_vanished`]）。
+                Ok(values) if unsafe { is_vanished(&values) } => {
+                    log::debug!("WPD: skipping vanished object {id} under {parent_id}");
+                }
                 Ok(values) => out.push(unsafe { to_object(&id, &values) }),
                 // 列挙と取得の間に消えた項目は飛ばす（端末側の操作と競合しうる）。
                 Err(e) if matches!(map_hresult(e.clone()), AppError::PathNotFound(_)) => {}
@@ -599,6 +606,24 @@ unsafe fn metadata_keys() -> windows::core::Result<IPortableDeviceKeyCollection>
             keys.Add(key)?;
         }
         Ok(keys)
+    }
+}
+
+/// 列挙には載るのに実体の無いオブジェクトか。
+///
+/// 端末は消えたオブジェクトのハンドルを列挙に返し続けることがある（実機 A208SH の DCIM で実測:
+/// 子 5 件すべてが、`GetValues` は成功するのに名前・元のファイル名・大きさ・更新日時が
+/// プロパティ単位で `ERROR_NOT_FOUND`、ID と種別だけが返る）。そのまま並べると名前の代わりに
+/// ID（`oB44`）が出て、開くと端末が応答せず `ERROR_DEVICE_UNREACHABLE` まで待たされる——
+/// 親フォルダーを開くだけで子の有無を調べる経路がこれを踏み、一覧が極端に遅くなる。
+/// 名前の 2 つが揃って `ERROR_NOT_FOUND` のときだけ「無い」とみなす（どちらかが取れるなら実在）。
+unsafe fn is_vanished(values: &IPortableDeviceValues) -> bool {
+    let not_found = win32(ERROR_NOT_FOUND);
+    // SAFETY: COM 呼び出し。値が VT_ERROR でなければ Err になり「消えていない」側へ倒れる。
+    unsafe {
+        [&WPD_OBJECT_NAME, &WPD_OBJECT_ORIGINAL_FILE_NAME]
+            .into_iter()
+            .all(|key| values.GetErrorValue(key).is_ok_and(|hr| hr == not_found))
     }
 }
 
@@ -828,6 +853,35 @@ mod tests {
             let storages = session.children(ROOT_ID).unwrap();
             assert!(!storages.is_empty(), "no storage under the device root");
             let storage = storages[0].id.clone();
+            // ストレージ直下の各フォルダーを 1 段ずつ一覧する。実体の無い項目（名前が ID の
+            // まま）は出さず、どのフォルダーも端末の応答待ちで止まらない。
+            for folder in session.children(&storage).unwrap() {
+                let started = std::time::Instant::now();
+                let listed = match session.children(&folder.id) {
+                    Ok(listed) => listed,
+                    Err(e) => panic!("{} ({}): {e}", folder.name, folder.id),
+                };
+                eprintln!(
+                    "{}: {} items in {:?}",
+                    folder.name,
+                    listed.len(),
+                    started.elapsed()
+                );
+                for item in &listed {
+                    assert_ne!(
+                        item.name, item.id,
+                        "vanished object listed under {}",
+                        folder.name
+                    );
+                }
+            }
+            // 前の回が途中で落ちて残した作業フォルダーを片付ける。
+            for leftover in session.children(&storage).unwrap() {
+                if leftover.name.starts_with("nextfiler-live-test-") {
+                    eprintln!("removing leftover {}", leftover.name);
+                    session.delete(&leftover.id).unwrap();
+                }
+            }
             let stamp = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
@@ -835,11 +889,11 @@ mod tests {
             let folder = session
                 .create_folder(&storage, &format!("nextfiler-live-test-{stamp}"))
                 .unwrap();
-            (session, folder)
+            (session, storage, folder)
         })
         .join()
         .unwrap();
-        let (session, folder) = session;
+        let (session, storage, folder) = session;
         let body: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
         let session = std::thread::spawn(move || {
             let mut upload = session
@@ -871,10 +925,58 @@ mod tests {
                 Err(e) => eprintln!("rename not supported by this device: {e}"),
             }
             session.delete(&folder).unwrap();
+            // 削除がデバイスで効いたこと（呼び出しの成功だけでなく、一覧から消えていること）。
+            let remaining = session.children(&storage).unwrap();
+            assert!(
+                remaining.iter().all(|o| o.id != folder),
+                "deleted folder still listed: {remaining:?}"
+            );
             session
         })
         .join()
         .unwrap();
         drop(session);
+    }
+
+    /// 名前の 2 つが揃って `ERROR_NOT_FOUND` の項目だけが「実体なし」。片方でも取れれば実在
+    /// （ストレージは `ORIGINAL_FILE_NAME` を持たず `NAME` だけ）。
+    #[test]
+    fn vanished_needs_both_names_not_found() {
+        let _com = MtaScope::new();
+        // SAFETY: COM 呼び出し（デバイスに依存しない値の集合）。
+        unsafe {
+            let make = || -> IPortableDeviceValues {
+                CoCreateInstance(&PortableDeviceValues, None, CLSCTX_INPROC_SERVER).unwrap()
+            };
+            let not_found = win32(ERROR_NOT_FOUND);
+
+            let ghost = make();
+            ghost.SetErrorValue(&WPD_OBJECT_NAME, not_found).unwrap();
+            ghost
+                .SetErrorValue(&WPD_OBJECT_ORIGINAL_FILE_NAME, not_found)
+                .unwrap();
+            ghost
+                .SetGuidValue(&WPD_OBJECT_CONTENT_TYPE, &WPD_CONTENT_TYPE_FOLDER)
+                .unwrap();
+            assert!(is_vanished(&ghost));
+
+            let storage = make();
+            storage
+                .SetStringValue(&WPD_OBJECT_NAME, &HSTRING::from("内部共有ストレージ"))
+                .unwrap();
+            storage
+                .SetErrorValue(&WPD_OBJECT_ORIGINAL_FILE_NAME, not_found)
+                .unwrap();
+            assert!(!is_vanished(&storage));
+
+            let other_error = make();
+            other_error
+                .SetErrorValue(&WPD_OBJECT_NAME, E_ACCESSDENIED)
+                .unwrap();
+            other_error
+                .SetErrorValue(&WPD_OBJECT_ORIGINAL_FILE_NAME, not_found)
+                .unwrap();
+            assert!(!is_vanished(&other_error));
+        }
     }
 }

@@ -133,6 +133,7 @@ WPD のオブジェクトは MTP のオブジェクトハンドル由来の不�
 | HRESULT | `AppError` |
 | --- | --- |
 | `ERROR_NOT_FOUND` / `ERROR_FILE_NOT_FOUND` / `ERROR_PATH_NOT_FOUND` | `PathNotFound`（キャッシュの ID が古かったときもこれになり、引き直しの合図になる） |
+| プロパティ単位の `ERROR_NOT_FOUND`（名前の 2 つが揃って） | **実体の無いオブジェクト**として列挙から外す（`is_vanished`）。`object()` は `PathNotFound`。端末は列挙にこうしたハンドルを返すことがあり（実機 A208SH の画面ロック中に DCIM の子 5 件で実測。ID と種別だけが返る）、並べると名前の代わりに ID が出て、開くと `ERROR_DEVICE_UNREACHABLE` まで待たされる |
 | `E_NOTIMPL` / `ERROR_NOT_SUPPORTED` | `Unsupported` |
 | `ERROR_ALREADY_EXISTS` / `ERROR_FILE_EXISTS` | `AlreadyExists` |
 | `E_ACCESSDENIED` / `ERROR_ACCESS_DENIED` | `PermissionDenied` |
@@ -152,7 +153,9 @@ WPD のオブジェクトは MTP のオブジェクトハンドル由来の不�
 FTM のオブジェクトはどのアパートメントからでもプロキシ無しで直接呼べるので、`WpdSession` を別スレッドへ渡してよい（`unsafe impl Send`）。
 `PortableDevice`（アパートメント・スレッドの既定の実装）で生成すると、作ったアパートメント以外からの呼び出しが `RPC_E_WRONG_THREAD` になる。
 
-- 呼び出し側スレッドが COM 未初期化のこともある（テストスレッド・tokio のワーカー）ので、公開関数は入口で `ComScope` を取る。
+- **FTM でも、生成したアパートメントが消えると使えなくなる**（実機 A208SH で実測）。当初は呼び出しごとに `ComScope`（STA）を取って外していたため、COM 未初期化の作業スレッド（一覧の取得）では開いた直後にその STA が畳まれ、以後の呼び出しが `E_INVALIDARG`（0x80070057）になった。COM の利用者が他にいないプロセス（テスト）では解放時に ACCESS_VIOLATION で落ちた。
+- そこで WPD のオブジェクトは**プロセスの MTA** に住まわせる。MTA は `CoIncrementMTAUsage` で一度だけ保持して解放しない（`keep_process_mta`）。デバイスは使い捨ての MTA スレッドで開いて返す（`WpdSession::open`。STA のジョブスレッドで開くと、そのスレッドが終わった後にプールから貸し出されたセッションが使えない）。各呼び出しの入口は `MtaScope`——未初期化のスレッドだけを MTA に入れ、STA のスレッド（ジョブ・UI）はそのまま使う（FTM なので STA からも直接呼べる）。
+- `WpdSession` の Drop では COM を初期化しない。初期化して Drop の末尾で外すと、フィールドの解放がその後に走り、未初期化のスレッドでは外した後の解放になる。
 - デバイスは読み書きで開き、アクセス拒否なら読み取り専用で開き直す（PTP のカメラ等、書き込みアクセスを拒むデバイスがある）。クライアントの `SECURITY_QUALITY_OF_SERVICE` は `SECURITY_IMPERSONATION`
   （既定の匿名レベルだとドライバーが呼び出し元を識別できず、一部の操作を拒む）。
 - **WPD の操作に上限は掛かっていない。** `IPortableDevice::Open` にタイムアウトを渡す口が無く、`connect` はプールの `timeout` を使わない。端末が画面ロック中などで応答を止めたときに待つのはドライバー任せ。プールに残すセッションは 2 本（MTP は 1 デバイスへの要求を直列に処理する）。
@@ -171,6 +174,7 @@ FTM のオブジェクトはどのアパートメントからでもプロキシ�
 
 ## 10. 既知の制約とスコープ外
 
+- **端末の画面ロック中は応答が絞られる**（実機 A208SH）。実体の無いオブジェクトが列挙に混じり、実在のフォルダーも `ERROR_DEVICE_UNREACHABLE`（0x80070141）で一覧できなくなった。エクスプローラーでも同じで、ロックを解除して抜き差しするまで戻らなかった。
 - **抜き差しの自動反映は無い。** 一覧は F5、ツリーの「デバイス」の子は再起動まで（監視を持たない他の接続型 FS と同じ見え方）。
   端末側で増えた項目も、一覧の再読み込みまで見えない。
 - 接続管理ダイアログ（保存接続が無いので不要）・サムネイル・ネイティブ Copy/Move・日時変更は対象外。

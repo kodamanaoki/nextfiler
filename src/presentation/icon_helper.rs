@@ -5,7 +5,7 @@ use windows::Win32::UI::Shell::{
     Common::ITEMIDLIST, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_PIDL, SHGFI_SMALLICON,
     SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES, SHGSI_ICON, SHGSI_SMALLICON, SHGSI_SYSICONINDEX,
     SHGetFileInfoW, SHGetStockIconInfo, SHParseDisplayName, SHSTOCKICONID, SHSTOCKICONINFO,
-    SIID_DESKTOPPC, SIID_DRIVENET, SIID_FIND, SIID_FOLDER, SIID_MOBILEPC, SIID_MYNETWORK,
+    SIID_DESKTOPPC, SIID_DEVICECELLPHONE, SIID_DRIVENET, SIID_FIND, SIID_FOLDER, SIID_MYNETWORK,
 };
 use windows::Win32::UI::WindowsAndMessaging::HICON;
 use windows::core::PCWSTR;
@@ -303,7 +303,10 @@ pub fn section_header_icon(path_str: &str) -> Option<SectionHeaderIcon> {
 }
 
 /// WPD デバイス（`devices://` 見出し・各デバイス・`wpd://` のタブ）に使うストックアイコン。
-pub const DEVICE_STOCK_ICON: SHSTOCKICONID = SIID_MOBILEPC;
+///
+/// `SIID_MOBILEPC` は Windows 11 で中身の無いアイコン（不透明な画素 0。ツリーとタブで黒い四角に
+/// なった）を返すので使わない。`SIID_DEVICECELLPHONE`（imageres.dll,-47）は描画される（#1401 で実測）。
+pub const DEVICE_STOCK_ICON: SHSTOCKICONID = SIID_DEVICECELLPHONE;
 
 /// ストックアイコンの**システムイメージリスト上の索引**を返す（取得できなければ `None`）。
 ///
