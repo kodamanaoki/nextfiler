@@ -1,4 +1,4 @@
-//! `unsafe impl Send` / `unsafe impl Sync` が許可リストの 4 本だけであることを検証する（#2044）。
+//! `unsafe impl Send` / `unsafe impl Sync` が許可リストの 7 本だけであることを検証する（#2044）。
 //!
 //! # なぜ機械で押さえるか
 //!
@@ -60,13 +60,15 @@ struct Allowed {
 }
 
 /// 許可リスト。3 本は `*mut c_void` を包む Win32 ハンドルを持つ型、1 本（`CancelRef`）は借用を
-/// 写した `NonNull` で、どれも自動導出では `Send` にならない。**`Sync` は 1 本も要らない**
-/// （ハンドルの 3 本は共有せず move するだけ、`CancelRef` は `Mutex` の中身として `Send` だけが要る）。
+/// 写した `NonNull`、3 本（`Wpd*`）は `PortableDeviceFTM` から得た COM インターフェースを持つ型で、
+/// どれも自動導出では `Send` にならない（windows-rs の COM 型は `!Send`）。**`Sync` は 1 本も
+/// 要らない**（ハンドルと COM の 6 本は共有せず move するだけ、`CancelRef` は `Mutex` の中身として
+/// `Send` だけが要る）。
 ///
 /// 足すときは「要求元」を必ず書く。「外して通るなら外す」で棚卸しできるのは、要求元が
 /// 表に残っているときだけ——#2044 では要求元を分けずに測っていて、`PipeServer` の `Send` を
 /// 「不要」と誤記した（`main.rs` の `thread::spawn` が要求している）。
-const ALLOWED: [Allowed; 4] = [
+const ALLOWED: [Allowed; 7] = [
     Allowed {
         file: "src/infrastructure/wic_image.rs",
         ty: "WicDib",
@@ -90,6 +92,24 @@ const ALLOWED: [Allowed; 4] = [
         ty: "CancelRef",
         trait_name: "Send",
         required_by: "`static ARCHIVE_READS` の `Mutex<CoordinatorState>: Sync`（src/infrastructure/thumbnail.rs）",
+    },
+    Allowed {
+        file: "src/infrastructure/wpd_filesystem/com.rs",
+        ty: "WpdSession",
+        trait_name: "Send",
+        required_by: "`ConnectionProvider::Session: Send`（src/domain/connection_provider.rs。接続プールが別スレッドのジョブへ貸す）",
+    },
+    Allowed {
+        file: "src/infrastructure/wpd_filesystem/com.rs",
+        ty: "WpdUpload",
+        trait_name: "Send",
+        required_by: "`open_write` の戻り値 `Box<dyn Write + Send>`（`WpdWriter` が保持。src/infrastructure/wpd_filesystem/transfer.rs）",
+    },
+    Allowed {
+        file: "src/infrastructure/wpd_filesystem/com.rs",
+        ty: "WpdDownload",
+        trait_name: "Send",
+        required_by: "`open_read` の戻り値 `Box<dyn Read + Send>`（`WpdReader` が保持。src/infrastructure/wpd_filesystem/transfer.rs）",
     },
 ];
 
@@ -399,7 +419,7 @@ fn allowed_table() -> String {
         .join("\n")
 }
 
-/// `unsafe impl Send/Sync` は [`ALLOWED`] の 4 本だけ。
+/// `unsafe impl Send/Sync` は [`ALLOWED`] の 7 本だけ。
 ///
 /// 増えていたら、まずフィールドが全部 `Send`（`Sync`）で自動導出で足りないかを見る。足りるなら
 /// `unsafe impl` は要らない（書くと検査だけが黙る）。足りないなら、どの境界が要求しているかを
