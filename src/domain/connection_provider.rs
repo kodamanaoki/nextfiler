@@ -69,6 +69,7 @@ pub fn is_connection_lost(error: &AppError) -> bool {
                 | AppError::CredentialsNotConfigured(_)
                 | AppError::ConnectionNotRegistered(_)
                 | AppError::ConnectionAmbiguous { .. }
+                | AppError::DeviceNotConnected(_)
         )
         || matches!(
             error,
@@ -416,6 +417,7 @@ mod tests {
             },
             AppError::CredentialsNotConfigured("Google Drive".into()),
             AppError::FileSystemRetired("sftp://nas.local:22".into()),
+            AppError::DeviceNotConnected("Pixel 8".into()),
             AppError::AuthenticationError("a".into()),
             AppError::Io(std::io::Error::from(ErrorKind::ConnectionReset)),
             AppError::Io(std::io::Error::from(ErrorKind::ConnectionRefused)),

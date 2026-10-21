@@ -1,0 +1,319 @@
+//! WPD（MTP/PTP）プロバイダー（#1401）。接続型 FS 基盤（#890）の [`ConnectionProvider`] を
+//! WPD COM API で実装する。
+//!
+//! 1 プロバイダー＝1 デバイス。セッションは `IPortableDevice` を開いたもの（[`WpdSession`]）で、
+//! 資格情報は使わない。デバイス内のパスはオブジェクト ID へ [`ObjectIdCache`] で引く
+//! （ID の引き方と古い ID の扱いは [`super::object_tree`]）。
+//!
+//! # ネイティブ転送を opt-in しない理由
+//!
+//! WPD の `Copy` / `Move`（`IPortableDeviceContent::Copy`/`Move`）は対応するデバイスが少なく、
+//! Android の MTP は受け付けない。既定（`false`）のまま、同一デバイス内の copy/move も共通層の
+//! クロス FS ストリーミング（copy=download+upload、move=copy+delete）へ任せる。
+
+use super::com::WpdSession;
+use super::object_tree::{ObjectIdCache, ObjectSource, Resolved, WpdObject, segments};
+use super::transfer::{UploadTarget, WpdReader, WpdWriter};
+use crate::domain::connection_profile::ConnectionProfile;
+use crate::domain::connection_provider::{ConnectionProvider, SessionLease};
+use crate::domain::credential::Credential;
+use crate::domain::error::AppError;
+use crate::domain::file_system::{EmptyDirRemoval, FileItem, FileType};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// `wpd://` のスキーム名。
+pub const WPD_SCHEME: &str = "wpd";
+
+/// [`ConnectionProvider`] の WPD 実装（1 デバイスぶん）。
+pub(crate) struct WpdProvider {
+    /// 開くデバイスの PnP ID。
+    pnp_id: String,
+    /// 利用者向けのデバイス名（エラー文言用）。
+    display_name: String,
+    /// パス → オブジェクト ID。セッション（同じデバイスを開いた複数本）で共有する。
+    cache: Arc<Mutex<ObjectIdCache>>,
+}
+
+impl WpdProvider {
+    pub(crate) fn new(pnp_id: String, display_name: String) -> Self {
+        Self {
+            pnp_id,
+            display_name,
+            cache: Arc::new(Mutex::new(ObjectIdCache::default())),
+        }
+    }
+
+    fn cache(&self) -> std::sync::MutexGuard<'_, ObjectIdCache> {
+        // 毒化は「解決の途中で panic した」だけで、記録は ID の対応表なので続けて使ってよい。
+        self.cache.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn resolve(&self, session: &WpdSession, path: &Path) -> Result<Resolved, AppError> {
+        self.cache().resolve(session, path)
+    }
+
+    /// `path` の ID で `op` を実行する。キャッシュの ID が古くて `PathNotFound` になったら、
+    /// 引き直して 1 回だけやり直す（不在で失敗した操作は何も起こしていないので、書き込みでも
+    /// 繰り返してよい）。
+    fn with_object<T>(
+        &self,
+        session: &WpdSession,
+        path: &Path,
+        op: impl Fn(&str) -> Result<T, AppError>,
+    ) -> Result<T, AppError> {
+        let resolved = self.resolve(session, path)?;
+        match op(&resolved.id) {
+            Err(AppError::PathNotFound(_)) if resolved.from_cache => {
+                let fresh = self.cache().resolve_fresh(session, path)?;
+                op(&fresh.id)
+            }
+            other => other,
+        }
+    }
+
+    /// 親のパスと末尾の名前に分ける。ルートは分けられない（ストレージは作れない）。
+    fn split(path: &Path) -> Result<(PathBuf, String), AppError> {
+        let mut segs = segments(path);
+        let name = segs
+            .pop()
+            .ok_or_else(|| AppError::InvalidPath(path.to_string_lossy().into_owned().into()))?;
+        Ok((PathBuf::from(device_path(&segs)), name))
+    }
+
+    /// ルート直下（ストレージの並び）には作れない。
+    fn ensure_inside_storage(parent: &Path) -> Result<(), AppError> {
+        if segments(parent).is_empty() {
+            return Err(AppError::Unsupported);
+        }
+        Ok(())
+    }
+
+    /// 既存の同名オブジェクトの ID（無ければ `None`）。
+    fn existing(&self, session: &WpdSession, path: &Path) -> Result<Option<String>, AppError> {
+        match self.resolve(session, path) {
+            Ok(r) => Ok(Some(r.id)),
+            Err(AppError::PathNotFound(_)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// 名前の列から `/a/b` 形式のデバイス内パスを作る（一覧の `FileItem::path` と同じ表記）。
+fn device_path(segs: &[String]) -> String {
+    format!("/{}", segs.join("/"))
+}
+
+fn to_file_item(parent: &Path, object: &WpdObject) -> FileItem {
+    let mut segs = segments(parent);
+    segs.push(object.name.clone());
+    let file_type = if object.kind.is_container() {
+        FileType::Directory
+    } else {
+        FileType::File
+    };
+    FileItem::new(
+        object.name.clone(),
+        PathBuf::from(device_path(&segs)),
+        file_type,
+        object.size,
+        object.modified,
+        0,
+    )
+}
+
+impl ConnectionProvider for WpdProvider {
+    type Session = WpdSession;
+
+    fn scheme(&self) -> &str {
+        WPD_SCHEME
+    }
+
+    fn default_port(&self) -> u16 {
+        0
+    }
+
+    /// デバイスを開く。プロファイル・資格情報は使わない（デバイスは PnP ID で決まる）。
+    ///
+    /// 開けないとき、不在系（抜かれた後の PnP ID）は [`AppError::DeviceNotConnected`] へ寄せる
+    /// ——`PathNotFound` のまま返すと、`try_exists` が「その場所は無い」と表明してしまう。
+    fn connect(
+        &self,
+        _profile: &ConnectionProfile,
+        _credential: Option<&Credential>,
+        _timeout: Duration,
+    ) -> Result<Self::Session, AppError> {
+        WpdSession::open(&self.pnp_id).map_err(|e| match e {
+            AppError::PathNotFound(_) | AppError::Io(_) => {
+                log::warn!("WPD: cannot open {}: {e}", self.pnp_id);
+                AppError::DeviceNotConnected(self.display_name.clone())
+            }
+            other => other,
+        })
+    }
+
+    fn list_dir(&self, session: &Self::Session, path: &Path) -> Result<Vec<FileItem>, AppError> {
+        // 一覧は常に列挙し直し、記録を差し替える（端末側の変化を F5 で拾う）。
+        let fetch = |id: &str| session.children(id);
+        let children = self.with_object(session, path, fetch)?;
+        self.cache().record_children(path, &children);
+        Ok(children.iter().map(|c| to_file_item(path, c)).collect())
+    }
+
+    fn stat(&self, session: &Self::Session, path: &Path) -> Result<FileItem, AppError> {
+        let segs = segments(path);
+        if segs.is_empty() {
+            return Ok(FileItem::new(
+                "/".to_string(),
+                PathBuf::from("/"),
+                FileType::Directory,
+                0,
+                None,
+                0,
+            ));
+        }
+        let object = self.with_object(session, path, |id| session.object(id))?;
+        let (parent, _) = Self::split(path)?;
+        Ok(to_file_item(&parent, &object))
+    }
+
+    fn create_dir(&self, session: &Self::Session, path: &Path) -> Result<PathBuf, AppError> {
+        let (parent, name) = Self::split(path)?;
+        Self::ensure_inside_storage(&parent)?;
+        if self.existing(session, path)?.is_some() {
+            return Err(AppError::AlreadyExists(path.to_string_lossy().into_owned()));
+        }
+        let id = self.with_object(session, &parent, |pid| session.create_folder(pid, &name))?;
+        self.cache().insert(path, id);
+        Ok(path.to_path_buf())
+    }
+
+    /// 空ファイルを作る。既存なら空のものに置き換える（他の接続型の `create_file` と同じ）。
+    fn create_file(
+        &self,
+        session: &Self::Session,
+        parent: &Path,
+        base_name: &str,
+    ) -> Result<PathBuf, AppError> {
+        Self::ensure_inside_storage(parent)?;
+        let mut segs = segments(parent);
+        segs.push(base_name.to_string());
+        let path = PathBuf::from(device_path(&segs));
+        let replaces = self.existing(session, &path)?;
+        let new_id = self.with_object(session, parent, |pid| {
+            session.begin_upload(pid, base_name, 0)?.commit()
+        })?;
+        if let Some(old) = replaces {
+            session.delete(&old)?;
+        }
+        self.cache().insert(&path, new_id);
+        Ok(path)
+    }
+
+    fn rename(
+        &self,
+        session: &Self::Session,
+        target: &Path,
+        new_name: &str,
+    ) -> Result<(), AppError> {
+        let (parent, _) = Self::split(target)?;
+        let mut segs = segments(&parent);
+        segs.push(new_name.to_string());
+        let renamed = PathBuf::from(device_path(&segs));
+        let id = self.with_object(session, target, |id| {
+            session.rename(id, new_name).map(|()| id.to_string())
+        })?;
+        let mut cache = self.cache();
+        cache.invalidate(target);
+        cache.insert(&renamed, id);
+        Ok(())
+    }
+
+    fn delete_one(&self, session: &Self::Session, path: &Path) -> Result<(), AppError> {
+        if segments(path).len() <= 1 {
+            // ストレージそのものは消せない。
+            return Err(AppError::Unsupported);
+        }
+        self.with_object(session, path, |id| session.delete(id))?;
+        self.cache().invalidate(path);
+        Ok(())
+    }
+
+    /// 子が 1 つでもあれば消さない（`WritableFileSystem::remove_empty_dir` の契約）。
+    fn remove_empty_dir(
+        &self,
+        session: &Self::Session,
+        path: &Path,
+    ) -> Result<EmptyDirRemoval, AppError> {
+        if segments(path).len() <= 1 {
+            return Err(AppError::Unsupported);
+        }
+        self.with_object(session, path, |id| {
+            if !session.children(id)?.is_empty() {
+                return Err(AppError::Io(io::Error::new(
+                    io::ErrorKind::DirectoryNotEmpty,
+                    "WPD folder is not empty",
+                )));
+            }
+            session.delete_single(id)
+        })?;
+        self.cache().invalidate(path);
+        Ok(EmptyDirRemoval::Removed)
+    }
+
+    fn open_read(
+        &self,
+        lease: SessionLease<Self::Session>,
+        path: &Path,
+    ) -> Result<Box<dyn Read + Send>, AppError> {
+        let download = {
+            let session = lease.get();
+            self.with_object(session, path, |id| session.open_download(id))?
+        };
+        Ok(Box::new(WpdReader::new(download, lease)))
+    }
+
+    fn open_write(
+        &self,
+        lease: SessionLease<Self::Session>,
+        path: &Path,
+        size_hint: Option<u64>,
+        progress_callback: Option<Arc<dyn Fn(u64) + Send + Sync>>,
+        cancellation_token: Option<Arc<AtomicBool>>,
+    ) -> Result<Box<dyn Write + Send>, AppError> {
+        let (parent, name) = Self::split(path)?;
+        Self::ensure_inside_storage(&parent)?;
+        let (parent_id, replaces) = {
+            let session = lease.get();
+            let parent_id = self.with_object(session, &parent, |id| Ok(id.to_string()))?;
+            (parent_id, self.existing(session, path)?)
+        };
+        let target = UploadTarget {
+            path: path.to_path_buf(),
+            parent_id,
+            name,
+            replaces,
+        };
+        let writer = WpdWriter::new(
+            lease,
+            target,
+            size_hint,
+            self.cache.clone(),
+            progress_callback,
+            cancellation_token,
+        )?;
+        Ok(Box::new(writer))
+    }
+
+    fn finalize_listing(&self, items: &mut Vec<FileItem>) {
+        // フォルダー優先＋名前昇順（大文字小文字無視）。他の接続型と同じ。
+        items.sort_by(|a, b| {
+            b.is_dir()
+                .cmp(&a.is_dir())
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+    }
+}

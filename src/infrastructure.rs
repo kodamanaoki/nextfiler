@@ -119,6 +119,7 @@ pub mod volume_labels;
 pub mod webdav_filesystem;
 pub mod wic_image;
 pub mod win32_path;
+pub mod wpd_filesystem;
 pub mod wsl_root_filesystem;
 pub mod xz_provider;
 pub(crate) mod zip_edit;
