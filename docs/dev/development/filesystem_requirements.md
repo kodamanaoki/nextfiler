@@ -776,7 +776,7 @@ HTTP は乗らない。新規クレートは無い（reqwest の `json` / `multi
 | 要素 | 実装 |
 |------|----------|
 | スキーム・パス | `wpd://<デバイス名>/<ストレージ>/…`（`VirtualPath::Wpd { device, path }`）。ポートも認証も無いので **`REMOTE_SCHEMES` には入れない**（`parse_wpd` が独自の接頭辞として解析）。`ConnectionFileSystem::item_location` は `"wpd"` を `Wpd` へ写す |
-| 接続単位 | 1 プロバイダー（`WpdProvider`）＝ 1 デバイス（PnP ID）。資格情報・保存接続は無い（`connect` は `profile` / `credential` を使わない）。共有ホルダー `WpdDevices` が解決のたびにデバイスを列挙して名前で引き、PnP ID ごとに `ConnectionFileSystem` を使い回す。`connect` で開けない（抜かれた後の PnP ID）ときは `AppError::DeviceNotConnected` へ寄せる（`PathNotFound` のままだと `try_exists` が「その場所は無い」と表明してしまう） |
+| 接続単位 | 1 プロバイダー（`WpdProvider`）＝ 1 デバイス（PnP ID）。資格情報・保存接続は無い（`connect` は `profile` / `credential` を使わない）。共有ホルダー `WpdDevices` が解決のたびにデバイスを列挙して名前で引き、PnP ID ごとに `ConnectionFileSystem` を使い回す。`connect` で開けない（抜かれた後の PnP ID）ときは `AppError::DeviceNotConnected` へ寄せる（`PathNotFound` のままだと `try_exists` が「その場所は無い」と表明してしまう）。占有中・応答なし（`ERROR_BUSY` / `ERROR_DEVICE_UNREACHABLE` / `E_WPD_DEVICE_IS_HUNG` / `ERROR_SEM_TIMEOUT`）は `AppError::DeviceUnresponsive`（#2760） |
 | ID 解決 | WPD のオブジェクトは**パスでなく ID で指す**。ルート（`DEVICE`）から 1 段ずつ子を列挙して名前で照合し、結果を `ObjectIdCache`（パス→ID）に溜める。列挙済みフォルダーに無い名前は列挙し直さず `PathNotFound`。`list_dir` は**常に列挙し直して記録を差し替える**。古い ID（`PathNotFound`）は 1 回だけ引き直す（`with_object`）。**`connect`（デバイスを開き直したとき）に記録をすべて捨てる**——MTP のハンドルはセッションをまたいで保たれる保証が無く、古い ID が実在する別のオブジェクトを指しうる（その場合は操作が成功して引き直しの合図が出ない） |
 | 階層 | ルート直下は機能オブジェクト（ストレージ）だけを見せる。ストレージ直下（デバイスのルート）には作成できない（`Unsupported`）。ストレージそのものは削除できない |
 | `open_read` | `IPortableDeviceResources::GetStream`（既定リソース `WPD_RESOURCE_DEFAULT`）のストリームを `WpdReader`（`Read`）で包み `SessionLease` で 1 本占有。切断（`NotConnected`）なら `lease.poison()` |

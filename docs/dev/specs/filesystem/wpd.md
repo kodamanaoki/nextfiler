@@ -149,6 +149,12 @@ WPD のオブジェクトは MTP のオブジェクトハンドル由来の不�
 `ConnectionNotRegistered`（接続ダイアログへ誘導）と分けるのは、利用者の次の一手が違うため——WPD に保存する接続は無く、ケーブルをつなぎ直すしかない。
 `connect` で開けないとき `PathNotFound` / `Io` を `DeviceNotConnected` へ寄せるのは、`PathNotFound` のままだと `try_exists` が「その場所は無い」と表明してしまうため。
 
+ただし `connect` で開けない理由が**占有中・応答なし**（`ERROR_BUSY` / `ERROR_DEVICE_UNREACHABLE` / `E_WPD_DEVICE_IS_HUNG` / `ERROR_SEM_TIMEOUT`）なら `AppError::DeviceUnresponsive`（`error-device-unresponsive`、#2760）。
+ケーブルはつながっているので「つないでください」とは案内せず、「デバイス {name} が応答しません。端末の画面ロックを解除し、他のアプリで開いていれば閉じてから、もう一度試してください。それでも開けないときは USB ケーブルを抜き差ししてください。」を**トースト**（`Recoverable`）で出す（ロック後は抜き差しまで戻らないことがある、§10）。
+未接続と同じく検索・ジョブの「残りを打ち切る」判定（`is_connection_lost`）に乗る。
+写像は `WpdSession::open`（`open_error`）で行う——`map_hresult` を通した後では、未接続と応答なしがどちらも `Io(NotConnected)` になって区別できない。
+開いた後の操作が画面ロックで `ERROR_DEVICE_UNREACHABLE` になったときは従来どおり `Io(NotConnected)` のまま（入出力エラーとして出る）。読み取りなら接続プールが 1 回だけ開き直し、その開き直しが失敗したときだけこの文言になる。
+
 ---
 
 ## 8. スレッドと COM
