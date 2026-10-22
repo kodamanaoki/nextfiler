@@ -1275,6 +1275,7 @@ error-scope-insufficient = {$service} の権限（スコープ）が不足して
 error-filesystem-retired = {$endpoint} は切断または削除されました。操作を続けるには接続し直してください。
 error-credentials-not-configured = {$service} の認証情報（client_id / client_secret）が登録されていません。設定ダイアログの「{$service}」で登録してください。
 error-device-not-connected = デバイス {$name} が接続されていません。USB ケーブルでつなぎ、端末側で「ファイル転送」を選んでください。
+error-device-unresponsive = デバイス {$name} が応答しません。端末の画面ロックを解除し、他のアプリで開いていれば閉じてから、もう一度試してください。それでも開けないときは USB ケーブルを抜き差ししてください。
 error-connection-not-registered = {$endpoint} にはまだ接続していません（接続先や資格情報が保存されていない場合を含みます）。［ネットワーク］メニューから接続してください。
 error-connection-ambiguous = {$endpoint} には接続が {$count} 件保存されています。アドレスにユーザー名（S3 ではアクセスキー ID）を含めて、どの接続を使うか指定してください。
 cloud-google-drive-credentials-title = Google Drive 認証情報
