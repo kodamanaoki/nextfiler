@@ -40,7 +40,7 @@ graph TB
         LocalFileSystem["local_filesystem.rs"]
         ArchiveFileSystem["archive_filesystem.rs + *_provider.rs"]
         CloudFileSystem["rest_cloud_filesystem / graph_filesystem (クラウド5サービス)"]
-        ConnectionFileSystem["connection_filesystem.rs (SFTP / FTP) / webdav_filesystem.rs / s3_filesystem/ / seafile_filesystem/"]
+        ConnectionFileSystem["connection_filesystem.rs (SFTP / FTP) / webdav_filesystem.rs / s3_filesystem/ / seafile_filesystem/ / wpd_filesystem/"]
         ShellFileSystem["shell_filesystem.rs (+ smb_filesystem.rs は接続管理のみ)"]
         PseudoFileSystem["*_root_filesystem.rs / search_filesystem.rs (疑似FS)"]
         Auth["auth.rs (DPAPI / OAuth)"]
@@ -224,6 +224,8 @@ src/
 │   ├── webdav_filesystem.rs       # WebDAV FS 独立実装（+ client/propfind/digest/transfer 等）
 │   ├── s3_filesystem.rs           # S3 / S3 互換 FS 独立実装（#407。+ client/sigv4/xml/transfer/connections/repository 等）
 │   ├── seafile_filesystem.rs      # Seafile FS 独立実装（#2537。+ client/transfer/connections/repository 等）
+│   ├── wpd_filesystem.rs          # WPD（MTP/PTP）デバイス FS（#1401。③ ConnectionFileSystem に載る。+ com/object_tree/provider/transfer/devices）
+│   ├── devices_root_filesystem.rs # 「デバイス」セクション（`devices://`）の子（接続中の WPD デバイス）を供給する疑似 FS
 │   ├── smb_filesystem.rs          # SMB 共有の接続管理（+ connection.rs）。FS 実装ではない
 │   ├── server_share_filesystem.rs # サーバーだけの UNC（`\\HOST`）の共有一覧を供給する疑似 FS（#1489）
 │   ├── shell_filesystem.rs        # シェルネームスペース（ごみ箱等）
@@ -639,9 +641,9 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | `sharing_url_resolver.rs`| SharePoint / OneDrive / Dropbox の共有リンク URL を、FS 経由で正規 URL へ解決する（共有リンクでなければ素通し。判定はドメインの `is_opaque_sharing_location()` 1 本） |
 | `item_location.rs`       | 一覧の 1 項目を、保存・照合に使える正規 URL へ直す（#657 / #1317）。項目ごとに出所 FS が違う合成一覧（`pinned://` / `sync://` / `tag://{id}`）かの判定 `is_cross_fs_listing` もここ |
 
-`build_scheme_providers()` が構築するベクタは **先頭一致**で評価される。実装は以下の 16 種
-（2026-10 時点で、解決器の一覧に入るインスタンスは 19 個——クラウドは汎用実装 6 インスタンス——で、
-その後ろに `Search` と `TagQuery` の 2 個が積まれて計 21 個）で、**登録順がそのまま優先順**になる。
+`build_scheme_providers()` が構築するベクタは **先頭一致**で評価される。実装は以下の 17 種
+（2026-10 時点で、解決器の一覧に入るインスタンスは 20 個——クラウドは汎用実装 6 インスタンス——で、
+その後ろに `Search` と `TagQuery` の 2 個が積まれて計 22 個）で、**登録順がそのまま優先順**になる。
 `Physical` を受けるものの中で `LocalSchemeProvider` は必ず末尾に置き、疑似ルート（`onedrive-root://` 等、
 `://` を含む `Physical`）や未対応スキームの止め役がそれより前で先取りされるようにする。
 
@@ -649,7 +651,7 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | -- | ----------------------------- | -------------------------------------------------------- |
 | 1  | `OneDriveRootSchemeProvider`  | `onedrive-root://`（Personal / Business を束ねる合成ビュー） |
 | 2  | `SharePointRootSchemeProvider`| `sharepoint-root://` / `sharepoint-site://{url}`          |
-| 3  | `SectionSchemeProvider`       | セクション疑似ルート（`home://` / `drives://` / `cloud://` / `pinned://` / `sync://` / `wsl://` / `tag://`） |
+| 3  | `SectionSchemeProvider`       | セクション疑似ルート（`home://` / `drives://` / `cloud://` / `pinned://` / `sync://` / `wsl://` / `devices://` / `tag://`） |
 | 4  | `ServerSharesSchemeProvider`  | サーバーだけの UNC（`\\HOST`）。共有一覧を供給する（#1489） |
 | 5  | `ArchiveSchemeProvider`       | `VirtualPath::Archive`（拡張子で `ArchiveProvider` を選択） |
 | 6  | `ShellSchemeProvider`         | `VirtualPath::Shell`（シェルネームスペース）              |
@@ -658,13 +660,14 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | 9  | `WebDavSchemeProvider`        | `VirtualPath::WebDav`（`webdav://` / `davs://`）          |
 | 10 | `S3SchemeProvider`            | `VirtualPath::S3`（`s3://`＝HTTPS / `s3http://`、#407）   |
 | 11 | `SeafileSchemeProvider`       | `VirtualPath::Seafile`（`seafile://`＝HTTPS / `seafilehttp://`、#2537） |
-| 12 | `CloudSchemeProvider` × 7     | クラウド各サービス。SharePoint / Google Drive / Dropbox / Box / pCloud / OneDrive Personal / OneDrive Business の**汎用実装 7 インスタンス**（OneDrive の 2 つは同じ `OneDrive` バリアントを URL で判別する） |
-| 13 | `UnsupportedSchemeProvider`   | 上のどれにも先取りされなかった `scheme://`（未対応スキーム）を、ローカル FS へ落ちる前に専用のエラーで止める（#1302）。**必ず `LocalSchemeProvider` の直前** |
-| 14 | `LocalSchemeProvider`         | 任意の `VirtualPath::Physical`（**`Physical` を受けるものの中で必ず末尾**） |
+| 12 | `WpdSchemeProvider`           | `VirtualPath::Wpd`（`wpd://<デバイス名>/…`、#1401）。`WpdDevices::resolve` が接続中のデバイスを名前で引く |
+| 13 | `CloudSchemeProvider` × 7     | クラウド各サービス。SharePoint / Google Drive / Dropbox / Box / pCloud / OneDrive Personal / OneDrive Business の**汎用実装 7 インスタンス**（OneDrive の 2 つは同じ `OneDrive` バリアントを URL で判別する） |
+| 14 | `UnsupportedSchemeProvider`   | 上のどれにも先取りされなかった `scheme://`（未対応スキーム）を、ローカル FS へ落ちる前に専用のエラーで止める（#1302）。**必ず `LocalSchemeProvider` の直前** |
+| 15 | `LocalSchemeProvider`         | 任意の `VirtualPath::Physical`（**`Physical` を受けるものの中で必ず末尾**） |
 | —  | `SearchSchemeProvider`         | `VirtualPath::Search`（`search://`）。`Local` の後ろに積まれ、**解決器の一覧（`LocationFileSystemResolver`）には入らない** |
 | —  | `TagQuerySchemeProvider`       | `VirtualPath::TagQuery`（`tag://{id}`）。同上 |
 
-検索とタグ集約は、合成ビューの起点・項目を解くために上の 14 行（19 インスタンス）の一覧を使う。
+検索とタグ集約は、合成ビューの起点・項目を解くために上の 15 行（20 インスタンス）の一覧を使う。
 この 2 つ自身を一覧へ入れると合成ビューが自分自身へ解決を戻してしまうため、`Local` の後ろへ別に積む。
 `Search` / `TagQuery` は `Physical` を受けないので、キャッチオールの規約とは干渉しない。
 
@@ -711,13 +714,14 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | `sftp_filesystem.rs` / `ftp_filesystem.rs`  | 上記基盤に差し込む SFTP（#539）/ FTP・FTPS（#871）のプロトコル実装 |
 | `s3_filesystem.rs` (`s3_filesystem/`)       | Amazon S3 / S3 互換ストレージ（`s3://` が HTTPS・`s3http://` が平文 HTTP、#407）。リクエストごとに SigV4 で署名する HTTP 実装で、接続型基盤にも REST 基盤にも乗らないため WebDAV と同じく **`FileSystem` を直接実装**する |
 | `seafile_filesystem.rs` (`seafile_filesystem/`) | Seafile Web API（`seafile://` が HTTPS・`seafilehttp://` が平文 HTTP、#2537）。OAuth 前提の REST 基盤にも非 HTTP の接続型基盤にも乗らないため **`FileSystem` を直接実装**する。境界パスは `/<repo_id>/<ライブラリ内パス>` |
+| `wpd_filesystem.rs` (`wpd_filesystem/`)     | WPD（Windows Portable Devices）＝ MTP/PTP デバイス（`wpd://<デバイス名>/<ストレージ>/…`、#1401）。USB のスマホ・カメラを ③ `ConnectionFileSystem<WpdProvider>` に載せる（1 プロバイダー＝1 デバイス、資格情報・保存接続なし）。`com`（WPD COM の薄い層）/ `object_tree`（パス→オブジェクト ID の解決とキャッシュ）/ `provider` / `transfer` / `devices`（列挙・名前付け・`WpdDevices`）。詳細: [`specs/filesystem/wpd.md`](specs/filesystem/wpd.md) |
 | `webdav_filesystem.rs` (`webdav_filesystem/`) | WebDAV（`webdav://` / `davs://`、#870）。HTTP を話すため接続型基盤に乗らず、REST 基盤とも構造が異なるため **`FileSystem` を直接実装**する |
 | `smb_filesystem.rs`                         | SMB（ネットワーク共有）への**接続ライフサイクル管理**（`SmbConnectionManager`）。UNC パスのファイル操作自体は `LocalFileSystem` が扱うため、これ自体は `FileSystem` 実装ではない |
 | `server_share_filesystem.rs`                | サーバーだけの UNC（`\\HOST`）の共有一覧を `WNetOpenEnumW` で供給する読み取り専用の疑似 FS（#1489）。共有以下は `LocalFileSystem` が扱う。詳細: [`specs/filesystem/smb.md`](specs/filesystem/smb.md) §9 |
 | `shell_filesystem.rs`                       | シェルネームスペース（ごみ箱等）の `FileSystem` 実装     |
 | `search_filesystem.rs`                      | 検索結果（`search://`）を供給する疑似 FS（#482 / #650）      |
 | `tag_aggregate_filesystem.rs`               | タグの横断集約（`tag://{id}`）を供給する読み取り専用の疑似 FS と、「タグ」見出し（`tag://`）の子供給（#1318）。付与されたアイテムは場所を選ばないため、**項目ごとに**出所 FS を解決する（`LocationFileSystemResolver`）。詳細: [`specs/ui/tags.md`](specs/ui/tags.md) |
-| `section_root_filesystem.rs` / `drives_root_filesystem.rs` / `cloud_root_filesystem.rs` / `pinned_root_filesystem.rs` / `synced_folders_filesystem.rs` / `wsl_root_filesystem.rs` / `home_root_filesystem.rs` | ツリーのセクション見出し（`drives://` / `cloud://` / `pinned://` / `sync://` / `wsl://` / `tag://`）を ListView で開いたときの中身を供給する読み取り専用の疑似 FS（#656 / #657 / #658 / #1318 / #1508 / #2467 / #2468 / #2470）。`sync://` の検出源は SyncRootManager・Dropbox の `info.json`・Google Drive for desktop の `root_preference_sqlite.db`（OS 同梱の `winsqlite3.dll` で読む）・Box Drive の `HKCU\Software\Box\Box\preferences`（Cloud Files に乗らない旧来の作りの版）・pCloud の `%LOCALAPPDATA%\pCloud\data.db` の `syncfolder`（「同期」機能の組のローカル側。pCloud が稼働中ずっと排他ロックで握るので、開けなければ `immutable=1` で開き直して読む）。共通の実装を `SectionRootFileSystem` に集約し、各ファイルは子項目の供給だけを担う。`home://`（#681）も同じ形で載るが**子を持たない**——中身は列挙ではなくカードビューが描く（[`specs/ui/home_view.md`](specs/ui/home_view.md)） |
+| `section_root_filesystem.rs` / `drives_root_filesystem.rs` / `cloud_root_filesystem.rs` / `pinned_root_filesystem.rs` / `synced_folders_filesystem.rs` / `wsl_root_filesystem.rs` / `devices_root_filesystem.rs` / `home_root_filesystem.rs` | ツリーのセクション見出し（`drives://` / `cloud://` / `pinned://` / `sync://` / `wsl://` / `devices://` / `tag://`）を ListView で開いたときの中身を供給する読み取り専用の疑似 FS（#656 / #657 / #658 / #1318 / #1508 / #2467 / #2468 / #2470）。`sync://` の検出源は SyncRootManager・Dropbox の `info.json`・Google Drive for desktop の `root_preference_sqlite.db`（OS 同梱の `winsqlite3.dll` で読む）・Box Drive の `HKCU\Software\Box\Box\preferences`（Cloud Files に乗らない旧来の作りの版）・pCloud の `%LOCALAPPDATA%\pCloud\data.db` の `syncfolder`（「同期」機能の組のローカル側。pCloud が稼働中ずっと排他ロックで握るので、開けなければ `immutable=1` で開き直して読む）。共通の実装を `SectionRootFileSystem` に集約し、各ファイルは子項目の供給だけを担う。`devices://`（#1401）の子は接続中の WPD デバイス（行き先は `wpd://<名前>/`）で、WSL と違い 0 台でも見出しを出す。`home://`（#681）も同じ形で載るが**子を持たない**——中身は列挙ではなくカードビューが描く（[`specs/ui/home_view.md`](specs/ui/home_view.md)） |
 | `recent_files.rs`                           | ホーム画面の「最近のファイル」（#681）。シェルの Recent フォルダー（`FOLDERID_Recent`）の `.lnk` を新しい順に解決する |
 | `onedrive_root_filesystem.rs` / `sharepoint_root_filesystem.rs` | OneDrive トップ（`onedrive-root://`、#608）と SharePoint トップ／サイト（`sharepoint-root://` / `sharepoint-site://`、#609）の合成ビューを供給する疑似 FS |
 | `auth.rs` (`auth/`)                         | DPAPI トークン保存（`dpapi_token_storage`）と OAuth トークン提供（`oauth_token_provider`）、コールバックでブラウザーへ返すページ（`oauth_callback_page`）。詳細: [`specs/auth/overview.md`](specs/auth/overview.md) |

@@ -155,6 +155,7 @@ impl WindowState {
         let webdav_connections = shared.webdav_connections.clone();
         let s3_connections = shared.s3_connections.clone();
         let seafile_connections = shared.seafile_connections.clone();
+        let wpd_devices = shared.wpd_devices.clone();
         let factory = shared.archive_factory.clone_box();
         let providers = shared.archive_providers.clone();
         // 「タグ」セクションと同じ付与表を見る表示側（`TagState`）。別の実体を持たせると、
@@ -181,6 +182,7 @@ impl WindowState {
                 webdav_connections.clone(),
                 s3_connections.clone(),
                 seafile_connections.clone(),
+                wpd_devices.clone(),
                 factory.clone_box(),
                 providers.clone(),
                 shared.tab_decoration_manager.clone(),
@@ -456,6 +458,7 @@ impl WindowState {
             webdav_connections,
             s3_connections,
             seafile_connections,
+            wpd_devices,
             file_operation_notifier: notifiers.file_operation,
             list_directory_notifier: notifiers.list_directory,
             tree_expansion_notifier: notifiers.tree_expansion,

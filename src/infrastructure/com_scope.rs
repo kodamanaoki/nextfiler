@@ -4,7 +4,9 @@
 //! スレッド終了時に確実に解放するために使う。COM 初期化は OS ランタイムへの接続で
 //! あり UI の関心事ではないため infrastructure に置く。
 
-use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+use windows::Win32::System::Com::{
+    COINIT, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize,
+};
 
 /// COM の初期化とクリーンアップを RAII で管理する。
 ///
@@ -18,7 +20,17 @@ pub struct ComScope {
 
 impl ComScope {
     pub fn new() -> Self {
-        let initialized = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
+        Self::with_model(COINIT_APARTMENTTHREADED)
+    }
+
+    /// MTA で初期化する（WPD、#1401）。STA で初期化済みのスレッドでは `RPC_E_CHANGED_MODE` で
+    /// 失敗し、何もしない（解放もしない）——契約は [`new`](Self::new) と同じ。
+    pub fn new_mta() -> Self {
+        Self::with_model(COINIT_MULTITHREADED)
+    }
+
+    fn with_model(model: COINIT) -> Self {
+        let initialized = unsafe { CoInitializeEx(None, model).is_ok() };
         Self { initialized }
     }
 }
@@ -143,6 +155,22 @@ mod tests {
                 !is_initialized(),
                 "ComScope が S_FALSE の初期化を解放していない"
             );
+        });
+    }
+
+    /// MTA 版も同じ収支: 未初期化のスレッドでは初期化して Drop で戻し、STA のスレッドでは
+    /// 何もしない（STA の初期化を削らない）。
+    #[test]
+    fn mta_scope_balances_and_leaves_sta_alone() {
+        on_fresh_thread(|| unsafe {
+            drop(ComScope::new_mta());
+            assert!(!is_initialized(), "new_mta が初期化を解放し損ねている");
+
+            let outer = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            assert_eq!(outer, S_OK);
+            drop(ComScope::new_mta());
+            assert!(is_initialized(), "new_mta が STA の初期化を削っている");
+            CoUninitialize();
         });
     }
 

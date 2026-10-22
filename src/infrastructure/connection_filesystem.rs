@@ -105,6 +105,15 @@ impl<P: ConnectionProvider> FileSystem for ConnectionFileSystem<P> {
                 path,
                 secure: scheme == "ftps",
             }),
+            // WPD デバイス（#1401）。ホストはデバイス名、パスはデバイス内パス（`/` 始まり）。
+            "wpd" => Some(VirtualPath::Wpd {
+                device: profile.host.clone(),
+                path: if path.starts_with('/') {
+                    path
+                } else {
+                    format!("/{path}")
+                },
+            }),
             _ => None,
         }
     }
@@ -545,6 +554,18 @@ mod tests {
                 ..
             })
         ));
+
+        // WPD（#1401）はホストがデバイス名、パスがデバイス内パス。
+        let mut wpd = sftp.clone();
+        wpd.scheme = "wpd".to_string();
+        wpd.host = "Pixel 8 (2)".to_string();
+        assert_eq!(
+            fs_of(wpd).item_location(Path::new("/内部共有ストレージ/DCIM")),
+            Some(VirtualPath::Wpd {
+                device: "Pixel 8 (2)".to_string(),
+                path: "/内部共有ストレージ/DCIM".to_string(),
+            })
+        );
 
         // 未対応 scheme（テスト用の "mock"）は場所を表さない。
         assert_eq!(

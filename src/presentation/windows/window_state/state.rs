@@ -24,6 +24,7 @@ use crate::infrastructure::s3_filesystem::S3Connections;
 use crate::infrastructure::seafile_filesystem::SeafileConnections;
 use crate::infrastructure::sftp_filesystem::SftpConnections;
 use crate::infrastructure::webdav_filesystem::WebDavConnections;
+use crate::infrastructure::wpd_filesystem::WpdDevices;
 use crate::presentation::dialogs::service::{DialogService, ProgressDialog};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -215,6 +216,7 @@ pub struct WindowServices {
     pub webdav_connections: Arc<WebDavConnections>,
     pub s3_connections: Arc<S3Connections>,
     pub seafile_connections: Arc<SeafileConnections>,
+    pub wpd_devices: Arc<WpdDevices>,
     pub file_operation_notifier: Arc<dyn FileOperationNotifier>,
     /// list view のディレクトリ列挙ジョブ専用の通知先。`file_operation_notifier` と
     /// 同一の `FileOperationWindowsNotifier` インスタンスを別 trait object として保持する。

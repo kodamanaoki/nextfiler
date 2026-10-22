@@ -10,6 +10,7 @@ use crate::infrastructure::s3_filesystem::S3Connections;
 use crate::infrastructure::seafile_filesystem::SeafileConnections;
 use crate::infrastructure::sftp_filesystem::SftpConnections;
 use crate::infrastructure::webdav_filesystem::WebDavConnections;
+use crate::infrastructure::wpd_filesystem::WpdDevices;
 use crate::presentation::components::specs::ListViewOperation;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -479,6 +480,7 @@ impl Tab {
         webdav_connections: Arc<WebDavConnections>,
         s3_connections: Arc<S3Connections>,
         seafile_connections: Arc<SeafileConnections>,
+        wpd_devices: Arc<WpdDevices>,
         factory: Box<dyn ArchiveFileSystemFactory>,
         providers: Vec<Arc<dyn ArchiveProvider>>,
     ) -> Self {
@@ -492,6 +494,7 @@ impl Tab {
             webdav_connections,
             s3_connections,
             seafile_connections,
+            wpd_devices,
             factory,
             providers,
             start_path,

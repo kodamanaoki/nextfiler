@@ -117,6 +117,14 @@ pub enum AppError {
     /// （S3 / Seafile。#2720）。
     #[error("Ambiguous connection: {endpoint} has {count} saved connections")]
     ConnectionAmbiguous { endpoint: String, count: usize },
+    /// `wpd://` のデバイス（スマホ・カメラ）が今つながっていない（#1401）。`0` はデバイス名。
+    ///
+    /// [`AppError::ConnectionNotRegistered`] と分けるのは、**利用者の次の一手が違う**から。
+    /// あちらは接続ダイアログへ誘導するが、WPD に保存する接続は無く、ケーブルをつなぎ直す
+    /// （端末側で「ファイル転送」を選び直す）しかない。つなげば再試行で通るので
+    /// トースト（`Recoverable`）。
+    #[error("Device not connected: {0}")]
+    DeviceNotConnected(String),
     #[error("Unauthorized: token is invalid or expired")]
     Unauthorized,
     /// このファイルシステムは切断／削除で無効化済み（#1593）。`0` は対象エンドポイント
@@ -983,6 +991,7 @@ impl AppError {
             AppError::CredentialsNotConfigured(_) => "error-credentials-not-configured",
             AppError::ConnectionNotRegistered(_) => "error-connection-not-registered",
             AppError::ConnectionAmbiguous { .. } => "error-connection-ambiguous",
+            AppError::DeviceNotConnected(_) => "error-device-not-connected",
             AppError::Unauthorized => "error-unauthorized",
             AppError::FileSystemRetired(_) => "error-filesystem-retired",
             AppError::AuthorizationScopeInsufficient(_) => "error-scope-insufficient",
@@ -1161,6 +1170,7 @@ impl AppError {
                 ("endpoint", endpoint.clone().into()),
                 ("count", count.to_string().into()),
             ],
+            AppError::DeviceNotConnected(name) => vec![("name", name.clone().into())],
             // 専用キー `error-unauthorized` を持つので差し込む引数は無い（#1652）。以前は
             // `error-authentication` に固定文言 "Unauthorized" を差し込んでおり、ja でも
             // 「認証エラー: Unauthorized」と英語が漏れていた。
@@ -1356,6 +1366,8 @@ impl AppError {
             | AppError::FileSystemRetired(_)
             // 応答の無いサーバーは利用者が電源やケーブルを直せば再試行で通る。モーダルで止めない。
             | AppError::NetworkUnreachable { .. }
+            // デバイスはケーブルをつなぎ直せば再試行で通る（#1401）。
+            | AppError::DeviceNotConnected(_)
             | AppError::SplitPartsAmbiguous(_) => ErrorSeverity::Recoverable,
             _ => ErrorSeverity::Blocking,
         }
@@ -1974,6 +1986,22 @@ mod tests {
         ("ja", include_str!("../../assets/i18n/ja/nextfiler.ftl")),
         ("en", include_str!("../../assets/i18n/en/nextfiler.ftl")),
     ];
+
+    /// 未接続のデバイスは接続ダイアログへ誘導しない専用の文言で、名前を差し込んでトーストで出す。
+    #[test]
+    fn device_not_connected_has_its_own_key_and_name_arg() {
+        let err = AppError::DeviceNotConnected("Pixel 8".into());
+        assert_eq!(err.message_key(), "error-device-not-connected");
+        assert_eq!(
+            err.message_args(),
+            vec![("name", ErrorDetail::Raw("Pixel 8".to_string()))]
+        );
+        assert_eq!(err.severity(), ErrorSeverity::Recoverable);
+        for (locale, ftl) in LOCALES {
+            let line = ftl_line(ftl, "error-device-not-connected");
+            assert!(line.contains("{$name}"), "{locale}: {line}");
+        }
+    }
 
     #[test]
     fn connection_not_registered_has_its_own_key_and_endpoint_arg() {

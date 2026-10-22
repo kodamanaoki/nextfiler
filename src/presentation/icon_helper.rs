@@ -3,9 +3,9 @@ use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_FLAGS_A
 use windows::Win32::UI::Controls::HIMAGELIST;
 use windows::Win32::UI::Shell::{
     Common::ITEMIDLIST, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_PIDL, SHGFI_SMALLICON,
-    SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES, SHGSI_ICON, SHGSI_SMALLICON, SHGetFileInfoW,
-    SHGetStockIconInfo, SHParseDisplayName, SHSTOCKICONID, SHSTOCKICONINFO, SIID_DESKTOPPC,
-    SIID_DRIVENET, SIID_FIND, SIID_FOLDER, SIID_MYNETWORK,
+    SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES, SHGSI_ICON, SHGSI_SMALLICON, SHGSI_SYSICONINDEX,
+    SHGetFileInfoW, SHGetStockIconInfo, SHParseDisplayName, SHSTOCKICONID, SHSTOCKICONINFO,
+    SIID_DESKTOPPC, SIID_DEVICECELLPHONE, SIID_DRIVENET, SIID_FIND, SIID_FOLDER, SIID_MYNETWORK,
 };
 use windows::Win32::UI::WindowsAndMessaging::HICON;
 use windows::core::PCWSTR;
@@ -82,6 +82,7 @@ pub fn get_tab_icon(path: &VirtualPath) -> HICON {
                         SectionHeaderIcon::Svg { res_id, stock } => {
                             load_svg_icon_or_stock(res_id, stock)
                         }
+                        SectionHeaderIcon::Stock(stock) => load_stock_icon_copy(stock),
                         // 「ドライブ」は PC シェルフォルダーのアイコンを流用（ツリーと同一）。
                         SectionHeaderIcon::ShellFolder(parsing_name) => {
                             get_tab_icon(&VirtualPath::Shell(parsing_name.to_string()))
@@ -195,6 +196,8 @@ pub fn get_tab_icon(path: &VirtualPath) -> HICON {
             | VirtualPath::WebDav { .. }
             | VirtualPath::S3 { .. }
             | VirtualPath::Seafile { .. } => load_stock_icon_copy(SIID_MYNETWORK),
+            // WPD デバイス（スマホ・カメラ、#1401）は携帯 PC のストックアイコン。
+            VirtualPath::Wpd { .. } => load_stock_icon_copy(DEVICE_STOCK_ICON),
             // 検索結果タブは検索のストックアイコン（虫めがね）
             VirtualPath::Search { .. } => load_stock_icon_copy(SIID_FIND),
             // タグ集約タブは「タグ」セクション見出しと同じ値札 SVG（#1318）。見出しと同じ絵に
@@ -234,6 +237,8 @@ pub const SYNCED_SECTION_SVG_RES_ID: u16 = 117;
 pub enum SectionHeaderIcon {
     /// カスタム SVG リソース（`res_id`）。取得不能時は `stock` ストックアイコンへ。
     Svg { res_id: u16, stock: SHSTOCKICONID },
+    /// ストックアイコンそのもの（専用 SVG を持たない見出し。「デバイス」, #1401）。
+    Stock(SHSTOCKICONID),
     /// PC シェルフォルダー（parsing name）のシステムアイコンを流用する（ドライブ見出し）。
     ShellFolder(&'static str),
 }
@@ -242,6 +247,7 @@ pub enum SectionHeaderIcon {
 /// 表示名/ルート解決の単一ソース（`section_spec`）と対を成す、アイコンの単一ソース。
 pub fn section_header_icon(path_str: &str) -> Option<SectionHeaderIcon> {
     use crate::infrastructure::cloud_root_filesystem::CLOUD_ROOT_PATH;
+    use crate::infrastructure::devices_root_filesystem::DEVICES_ROOT_PATH;
     use crate::infrastructure::drives_root_filesystem::DRIVES_ROOT_PATH;
     use crate::infrastructure::home_root_filesystem::HOME_ROOT_PATH;
     use crate::infrastructure::pinned_root_filesystem::PINNED_ROOT_PATH;
@@ -288,8 +294,30 @@ pub fn section_header_icon(path_str: &str) -> Option<SectionHeaderIcon> {
             res_id: 115,
             stock: SIID_FOLDER,
         })
+    } else if path_str == DEVICES_ROOT_PATH {
+        // 「デバイス」は携帯 PC のストックアイコン（#1401）。専用 SVG は持たない。
+        Some(SectionHeaderIcon::Stock(DEVICE_STOCK_ICON))
     } else {
         None
+    }
+}
+
+/// WPD デバイス（`devices://` 見出し・各デバイス・`wpd://` のタブ）に使うストックアイコン。
+///
+/// `SIID_MOBILEPC` は Windows 11 で中身の無いアイコン（不透明な画素 0。ツリーとタブで黒い四角に
+/// なった）を返すので使わない。`SIID_DEVICECELLPHONE`（imageres.dll,-47）は描画される（#1401 で実測）。
+pub const DEVICE_STOCK_ICON: SHSTOCKICONID = SIID_DEVICECELLPHONE;
+
+/// ストックアイコンの**システムイメージリスト上の索引**を返す（取得できなければ `None`）。
+///
+/// ツリーのノードアイコンはシステムイメージリストの索引で持つので、`HICON` を
+/// カスタムリストへ積み増さずに済む（ツリー再構築のたびにリストが育たない）。
+pub fn stock_icon_system_index(siid: SHSTOCKICONID) -> Option<i32> {
+    unsafe {
+        let mut info: SHSTOCKICONINFO = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<SHSTOCKICONINFO>() as u32;
+        SHGetStockIconInfo(siid, SHGSI_SYSICONINDEX | SHGSI_SMALLICON, &mut info).ok()?;
+        (info.iSysImageIndex >= 0).then_some(info.iSysImageIndex)
     }
 }
 

@@ -426,6 +426,25 @@ impl VirtualPathOps for VirtualPath {
                     })
                 }
             }
+            Self::Wpd { device, path } => {
+                // デバイスのルート `/` の親は「デバイス」セクション見出し（#1401）。ツリーの階層
+                // （見出し → 各デバイス）と一致させる。それ以外は末尾 1 段を落とす。
+                let trimmed = path.trim_end_matches('/');
+                if trimmed.is_empty() {
+                    Some(Self::Physical(std::path::PathBuf::from(
+                        super::DEVICES_URL_PREFIX,
+                    )))
+                } else {
+                    let parent_path = match trimmed.rfind('/') {
+                        Some(0) | None => "/".to_string(),
+                        Some(pos) => trimmed[..pos].to_string(),
+                    };
+                    Some(Self::Wpd {
+                        device: device.clone(),
+                        path: parent_path,
+                    })
+                }
+            }
             // 検索結果の親は検索を開始したフォルダー（base）
             Self::Search { base, .. } => Some((**base).clone()),
             // タグ集約の親は「タグ」セクション見出し（#1318）。ツリーの階層
@@ -489,6 +508,10 @@ impl VirtualPathOps for VirtualPath {
             // Seafile も S3 と同型: ルートは `/`（ライブラリ一覧）だけで、ライブラリ（`/repo_id`）は
             // 一覧の中の 1 項目（ライブラリ自体の作成・削除・改名は FS 側が明示エラーで止める）。
             | Self::Seafile { .. } => self.parent().is_none(),
+            // WPD は `parent()` が常にある（ルートの親は `devices://` 見出し）ので、
+            // 「ルート」はデバイスのルート `/` で見る。ストレージ（`/内部共有ストレージ`）は
+            // 一覧の中の 1 項目で、ここでは弾かない（Seafile のライブラリと同型）。
+            Self::Wpd { path, .. } => path.trim_end_matches('/').is_empty(),
             // アーカイブのルートは「圧縮ファイルそのもの」＝親フォルダーの中の 1 項目なので
             // 転送できる。シェル名前空間・検索結果も入れ物ではない。
             //
@@ -651,6 +674,13 @@ impl VirtualPathOps for VirtualPath {
                     secure: *secure,
                 }
             }
+            Self::Wpd { device, path } => {
+                let base = path.trim_end_matches('/');
+                Self::Wpd {
+                    device: device.clone(),
+                    path: format!("{}/{}", base, child),
+                }
+            }
             // **名前を基点の直下に置く**（`parent()` が基点を返すのと対）。検索ビューを
             // 「基点に居る」とみなす入口（#2249 時点では、移動先ダイアログへの相対名の直打ちと
             // 新規フォルダーの予定パス `plan_move_into_new_dir`）が頼る契約。
@@ -759,6 +789,15 @@ impl VirtualPathOps for VirtualPath {
                 if trimmed.is_empty() {
                     // サーバールート `/` の表示名はホスト名（タブ名等に使う）。
                     Some(host.clone())
+                } else {
+                    trimmed.rsplit('/').next().map(|s| s.to_string())
+                }
+            }
+            // WPD のルート `/` の表示名はデバイス名、それ以外は末尾の区間。
+            Self::Wpd { device, path } => {
+                let trimmed = path.trim_end_matches('/');
+                if trimmed.is_empty() {
+                    Some(device.clone())
                 } else {
                     trimmed.rsplit('/').next().map(|s| s.to_string())
                 }
@@ -948,6 +987,10 @@ impl VirtualPathOps for VirtualPath {
                     secure: *secure,
                 }
             }
+            Self::Wpd { device, path } => Self::Wpd {
+                device: device.clone(),
+                path: format!("/{}", normalize_url_path(path)),
+            },
             Self::Search { base, query } => Self::Search {
                 base: Box::new(base.normalize()),
                 query: query.clone(),

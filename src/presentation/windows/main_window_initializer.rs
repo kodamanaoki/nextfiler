@@ -27,12 +27,14 @@ impl MainWindowInitializer {
     fn build_tree_roots(state: &mut WindowState, tv: &dyn TreeViewOperation) {
         use crate::application::item_model::IconRef;
         use crate::infrastructure::cloud_root_filesystem::CLOUD_ROOT_PATH;
+        use crate::infrastructure::devices_root_filesystem::{DEVICES_ROOT_PATH, device_root_url};
         use crate::infrastructure::drives_root_filesystem::DRIVES_ROOT_PATH;
         use crate::infrastructure::home_root_filesystem::HOME_ROOT_PATH;
         use crate::infrastructure::pinned_root_filesystem::PINNED_ROOT_PATH;
         use crate::infrastructure::synced_folders_filesystem::{SYNCED_ROOT_PATH, synced_folders};
         use crate::infrastructure::system_icon::resolve_icon;
         use crate::infrastructure::tag_aggregate_filesystem::TAG_ROOT_PATH;
+        use crate::infrastructure::wpd_filesystem::connected_devices;
         use crate::infrastructure::wsl_root_filesystem::{WSL_ROOT_PATH, wsl_distributions};
 
         // アイコン取得のチューニング（#1374）。ここはツリー構築＝**UI スレッド**なので、
@@ -94,6 +96,19 @@ impl MainWindowInitializer {
                 }
                 Some(SectionHeaderIcon::ShellFolder(parsing_name)) => {
                     dir_icon(std::path::Path::new(parsing_name))
+                }
+                // 専用 SVG を持たない見出し（デバイス）。システムイメージリストの索引で持つので
+                // ツリーを作り直してもカスタムリストが育たない。
+                Some(SectionHeaderIcon::Stock(siid)) => {
+                    match crate::presentation::icon_helper::stock_icon_system_index(siid) {
+                        Some(index) => IconRef::plain(index),
+                        None => IconRef::plain(
+                            crate::infrastructure::system_icon::get_file_icon_index_virtual(
+                                &FileType::Directory,
+                                "",
+                            ),
+                        ),
+                    }
                 }
                 None => IconRef::plain(
                     crate::infrastructure::system_icon::get_file_icon_index_virtual(
@@ -437,6 +452,56 @@ impl MainWindowInitializer {
             Some(idx)
         };
 
+        // 4.5) デバイス — セクション見出し（devices:// 疑似 FS, #1401）。子は起動時につながっている
+        //    WPD（MTP/PTP）デバイスで、行き先は `wpd://<名前>/`。WSL と違い **0 台でも見出しは出す**
+        //    （デバイスは起動後に抜き差しされ、見出しが入口になる）。列挙は OS の PnP 一覧を読むだけで
+        //    デバイスとは通信しない。子は resolved=true ＋ストックアイコンにする（`wpd://` は
+        //    ロール解決に回しても実パスを持たない）。
+        let device_icon = IconRef::plain(
+            crate::presentation::icon_helper::stock_icon_system_index(
+                crate::presentation::icon_helper::DEVICE_STOCK_ICON,
+            )
+            .unwrap_or_else(|| {
+                crate::infrastructure::system_icon::get_file_icon_index_virtual(
+                    &FileType::Directory,
+                    "",
+                )
+            }),
+        );
+        let device_children: Vec<RootSpec> = connected_devices()
+            .into_iter()
+            .map(|d| RootSpec {
+                item: FileItem::new(
+                    d.name.clone(),
+                    std::path::PathBuf::from(device_root_url(&d.name)),
+                    FileType::Directory,
+                    0,
+                    None,
+                    0,
+                ),
+                vpath: VirtualPath::Wpd {
+                    device: d.name,
+                    path: "/".to_string(),
+                },
+                icon: device_icon,
+                resolved: true,
+            })
+            .collect();
+        let devices_idx = specs.len();
+        specs.push(RootSpec {
+            item: FileItem::new(
+                crate::fl!("tree-section-devices"),
+                std::path::PathBuf::from(DEVICES_ROOT_PATH),
+                FileType::Directory,
+                0,
+                None,
+                0,
+            ),
+            vpath: VirtualPath::Physical(std::path::PathBuf::from(DEVICES_ROOT_PATH)),
+            icon: header_icon(DEVICES_ROOT_PATH),
+            resolved: true,
+        });
+
         // 5) ネットワーク / 6) ごみ箱 — 単独シェルノードのまま末尾配置。
         let shell_tail_roots: [(&str, String); 2] = [
             (
@@ -594,6 +659,17 @@ impl MainWindowInitializer {
                 register(state, *node, spec);
             }
             expand_section(WSL_ROOT_PATH, wsl_node);
+        }
+
+        // デバイスセクション直下に、つながっている WPD デバイスを展開済みで追加する（#1401）。
+        // 並び（PnP ID 順）は connected_devices() 側で決まっているため名前ソートしない。
+        if let Some(&devices_node) = root_handles.get(devices_idx) {
+            let items: Vec<FileItem> = device_children.iter().map(|s| s.item.clone()).collect();
+            let handles = tv.set_children_ordered(devices_node, items);
+            for (node, spec) in handles.iter().zip(device_children.iter()) {
+                register(state, *node, spec);
+            }
+            expand_section(DEVICES_ROOT_PATH, devices_node);
         }
     }
 

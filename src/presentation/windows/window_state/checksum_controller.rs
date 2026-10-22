@@ -394,6 +394,7 @@ fn folder_name_for_default(current: &VirtualPath) -> Option<String> {
         VirtualPath::Sftp { path, .. }
         | VirtualPath::Ftp { path, .. }
         | VirtualPath::WebDav { path, .. }
+        | VirtualPath::Wpd { path, .. }
         | VirtualPath::S3 { path, .. } => path
             .trim_end_matches('/')
             .rsplit('/')

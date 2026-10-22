@@ -41,6 +41,7 @@ use crate::infrastructure::seafile_filesystem::SeafileConnections;
 use crate::infrastructure::sftp_filesystem::SftpConnections;
 use crate::infrastructure::unresolved_filesystem::UnresolvedFileSystem;
 use crate::infrastructure::webdav_filesystem::WebDavConnections;
+use crate::infrastructure::wpd_filesystem::WpdDevices;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -224,6 +225,7 @@ impl Navigator {
         webdav_connections: Arc<WebDavConnections>,
         s3_connections: Arc<S3Connections>,
         seafile_connections: Arc<SeafileConnections>,
+        wpd_devices: Arc<WpdDevices>,
         archive_fs_factory: Box<dyn ArchiveFileSystemFactory>,
         providers: Vec<Arc<dyn ArchiveProvider>>,
         start_path: VirtualPath,
@@ -239,6 +241,7 @@ impl Navigator {
             webdav_connections,
             s3_connections,
             seafile_connections,
+            wpd_devices,
             archive_fs_factory,
             providers,
         );
@@ -920,6 +923,7 @@ mod tests {
             WebDavConnections::for_test(),
             S3Connections::for_test(),
             crate::infrastructure::seafile_filesystem::SeafileConnections::for_test(),
+            crate::infrastructure::wpd_filesystem::WpdDevices::for_test(),
             Box::new(MockFactory),
             providers,
             VirtualPath::from_physical(PathBuf::from(start_path)),
@@ -2471,6 +2475,7 @@ mod tests {
             WebDavConnections::for_test(),
             S3Connections::for_test(),
             crate::infrastructure::seafile_filesystem::SeafileConnections::for_test(),
+            crate::infrastructure::wpd_filesystem::WpdDevices::for_test(),
             Box::new(MockFactory),
             vec![Arc::new(MockArchiveProvider) as Arc<dyn ArchiveProvider>],
             start_path.clone(),
@@ -2604,6 +2609,7 @@ mod tests {
             WebDavConnections::for_test(),
             S3Connections::for_test(),
             crate::infrastructure::seafile_filesystem::SeafileConnections::for_test(),
+            crate::infrastructure::wpd_filesystem::WpdDevices::for_test(),
             Box::new(MockFactory),
             vec![],
             VirtualPath::from_physical(PathBuf::from("C:\\")),
@@ -2629,6 +2635,7 @@ mod tests {
             WebDavConnections::for_test(),
             S3Connections::for_test(),
             crate::infrastructure::seafile_filesystem::SeafileConnections::for_test(),
+            crate::infrastructure::wpd_filesystem::WpdDevices::for_test(),
             Box::new(MockFactory),
             vec![],
             VirtualPath::from_physical(PathBuf::from("C:\\")),
@@ -3165,6 +3172,7 @@ mod tests {
             WebDavConnections::for_test(),
             S3Connections::for_test(),
             crate::infrastructure::seafile_filesystem::SeafileConnections::for_test(),
+            crate::infrastructure::wpd_filesystem::WpdDevices::for_test(),
             Box::new(MockFactory),
             providers,
             start,

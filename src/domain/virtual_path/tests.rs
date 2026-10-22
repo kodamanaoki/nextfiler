@@ -2221,6 +2221,20 @@ round_trip_table! {
             "seafilehttp://localhost:8000/",
         ),
     ],
+    Wpd: VirtualPath::Wpd { .. } => [
+        // ルートは `/`。デバイス名の空白はセグメントとして符号化される。
+        rt(
+            "wpd_device_root",
+            sample_wpd("Pixel 8", "/"),
+            "wpd://Pixel%208/",
+        ),
+        // 空白・括弧（連番付きの名前）・日本語を含む名前とパス。
+        rt(
+            "wpd_space_paren_and_multibyte",
+            sample_wpd("Pixel 8 (2)", "/内部共有ストレージ/DCIM/写真 1.jpg"),
+            "wpd://Pixel%208%20%282%29/%E5%86%85%E9%83%A8%E5%85%B1%E6%9C%89%E3%82%B9%E3%83%88%E3%83%AC%E3%83%BC%E3%82%B8/DCIM/%E5%86%99%E7%9C%9F%201.jpg",
+        ),
+    ],
     Search: VirtualPath::Search { .. } => [
         rt(
             "search_local_base_term",
@@ -5735,6 +5749,13 @@ fn sample_seafile(path: &str, secure: bool) -> VirtualPath {
     }
 }
 
+fn sample_wpd(device: &str, path: &str) -> VirtualPath {
+    VirtualPath::Wpd {
+        device: device.to_string(),
+        path: path.to_string(),
+    }
+}
+
 // ─── Seafile（#2537）─────────────────────────────────────────────────
 
 /// ルート（ライブラリ一覧）の行を開くと、**表示名でなく行の境界パス（repo_id）**へ入る。
@@ -6832,5 +6853,121 @@ fn archive_root_url_round_trips_only_with_the_boundary_slash() {
     assert_eq!(
         VirtualPath::from_string("archive:///C:/work/src.zip!"),
         VirtualPath::Physical(PathBuf::from(r"C:\work\src.zip!"))
+    );
+}
+
+// ─── WPD（#1401）─────────────────────────────────────────────────────
+
+/// 空白・括弧・日本語を含むデバイス名とパスが、正規 URL を経由して元に戻る。
+/// ルートは末尾の `/` があってもなくても同じ場所。
+#[test]
+fn test_wpd_roundtrip() {
+    for (device, path) in [
+        ("Pixel 8 (2)", "/内部共有ストレージ/DCIM/写真 1.jpg"),
+        ("私のスマホ", "/"),
+        ("Canon EOS", "/SD card/DCIM/100CANON"),
+    ] {
+        let original = sample_wpd(device, path);
+        let url = original.to_canonical_url();
+        assert!(url.starts_with("wpd://"), "{url}");
+        assert!(!url.contains(' '), "空白は符号化される: {url}");
+        assert_eq!(VirtualPath::from_string(&url), original, "{url}");
+    }
+    // 生の空白・日本語を手で打った入力もそのまま読める。
+    assert_eq!(
+        VirtualPath::from_string("wpd://Pixel 8 (2)/内部共有ストレージ/DCIM/写真 1.jpg"),
+        sample_wpd("Pixel 8 (2)", "/内部共有ストレージ/DCIM/写真 1.jpg"),
+    );
+    // ルートの綴りゆれ。
+    assert_eq!(
+        VirtualPath::from_string("wpd://Pixel/"),
+        VirtualPath::from_string("wpd://Pixel")
+    );
+    assert_eq!(
+        VirtualPath::from_string("wpd://Pixel"),
+        sample_wpd("Pixel", "/")
+    );
+    // 区切りは `\` でもよく、空の区間は畳まれる。スキームの綴りは大文字小文字を区別しない。
+    assert_eq!(
+        VirtualPath::from_string(r"WPD://Pixel\a\\b/"),
+        sample_wpd("Pixel", "/a/b")
+    );
+    // デバイス名が空の `wpd://` は Wpd にならない。
+    assert!(!VirtualPath::from_string("wpd://").is_wpd());
+    assert!(!VirtualPath::from_string("wpd:///a").is_wpd());
+}
+
+/// アドレスバーには符号化しない表記が出て、手で打ち直しても同じ場所に戻る。
+#[test]
+fn test_wpd_address_bar_path() {
+    let p = sample_wpd("Pixel 8", "/内部共有ストレージ/DCIM");
+    assert_eq!(
+        p.address_bar_path(),
+        "wpd://Pixel 8/内部共有ストレージ/DCIM"
+    );
+    assert_eq!(VirtualPath::from_string(&p.address_bar_path()), p);
+}
+
+/// 親の鎖は `wpd://dev/a/b` → `wpd://dev/a` → `wpd://dev/` → `devices://` → なし。
+#[test]
+fn test_wpd_parent_chain() {
+    let mut chain = Vec::new();
+    let mut cur = Some(VirtualPath::from_string("wpd://dev/a/b"));
+    while let Some(p) = cur {
+        cur = p.parent();
+        chain.push(p);
+    }
+    assert_eq!(
+        chain,
+        vec![
+            VirtualPath::from_string("wpd://dev/a/b"),
+            VirtualPath::from_string("wpd://dev/a"),
+            VirtualPath::from_string("wpd://dev/"),
+            VirtualPath::Physical(PathBuf::from("devices://")),
+        ]
+    );
+    // ルートだけが「ルート」で、ストレージ直下は一覧の中の 1 項目。
+    assert!(VirtualPath::from_string("wpd://dev/").is_root_location());
+    assert!(!VirtualPath::from_string("wpd://dev/storage").is_root_location());
+}
+
+/// デバイス名は大文字小文字を区別しない（`WpdDevices::resolve` の照合と同じ）。パスは区別する。
+#[test]
+fn test_wpd_device_case_insensitive_eq() {
+    assert_eq!(
+        VirtualPath::from_string("wpd://Pixel/a"),
+        VirtualPath::from_string("wpd://pixel/a")
+    );
+    assert_ne!(
+        VirtualPath::from_string("wpd://Pixel/A"),
+        VirtualPath::from_string("wpd://Pixel/a")
+    );
+    assert_ne!(
+        VirtualPath::from_string("wpd://Pixel/a"),
+        VirtualPath::from_string("wpd://Pixel2/a")
+    );
+}
+
+/// 子の結合は `/` 区切り。ルートでも二重の `/` にならない。表示名はルートがデバイス名。
+#[test]
+fn test_wpd_join_child() {
+    let root = VirtualPath::from_string("wpd://Pixel 8/");
+    let storage = root.join("内部共有ストレージ").unwrap();
+    assert_eq!(storage, sample_wpd("Pixel 8", "/内部共有ストレージ"));
+    let leaf = storage.join("DCIM").unwrap();
+    assert_eq!(leaf, sample_wpd("Pixel 8", "/内部共有ストレージ/DCIM"));
+    assert_eq!(root.file_name().as_deref(), Some("Pixel 8"));
+    assert_eq!(leaf.file_name().as_deref(), Some("DCIM"));
+    // 一覧の行（`devices://` の子）は行の値がそのままロケーションになる。
+    let section = VirtualPath::Physical(PathBuf::from("devices://"));
+    assert_eq!(
+        section.child_for_listing_item("wpd://Pixel%208/", "Pixel 8"),
+        root
+    );
+    // FS 境界のパスはデバイス内パス。
+    assert_eq!(leaf.to_fs_path(), PathBuf::from("/内部共有ストレージ/DCIM"));
+    assert_eq!(
+        leaf.sibling_from_fs_path(Path::new("/内部共有ストレージ/DCIM/a.jpg")),
+        sample_wpd("Pixel 8", "/内部共有ストレージ/DCIM/a.jpg")
     );
 }

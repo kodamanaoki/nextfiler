@@ -76,6 +76,7 @@ NextFiler の設計・実装・開発手順に関する資料の索引です。
 | [Box](specs/filesystem/box.md)                              | Box                              |
 | [pCloud](specs/filesystem/pcloud.md)                        | pCloud（トークンフロー）         |
 | [SMB](specs/filesystem/smb.md)                              | SMB 共有                         |
+| [WPD](specs/filesystem/wpd.md)                              | スマホ・カメラ（MTP/PTP、`wpd://`） |
 | [クラウド FS 追加ガイド](development/cloud_storage_providers.md) | クラウド実装の共通化と追加手順 |
 | [チャンクアップロード](specs/operations/chunk_upload.md)    | 大容量ファイルの分割転送         |
 | [圧縮形式プロバイダー](development/archive_providers.md)    | アーカイブ対応と形式の追加手順   |

@@ -35,6 +35,8 @@ windows = { version = "0.62.2", features = [
     "Win32_Storage_FileSystem",
     # リムーバブルドライブの安全な取り外し（#1495）。`SetupDi*` と `CM_*`（cfgmgr32）。
     "Win32_Devices_DeviceAndDriverInstallation",
+    # スマホ・カメラ等の MTP/PTP デバイス（`wpd://`、#1401）。`IPortableDevice*`。
+    "Win32_Devices_PortableDevices",
     "Win32_UI_Accessibility",
     "Win32_UI_Controls",
     "Win32_UI_Shell",
