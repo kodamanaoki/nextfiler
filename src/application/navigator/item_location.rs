@@ -356,6 +356,8 @@ pub fn transferred_identity_key(
 ) -> Option<String> {
     // MEGA（#2536）も組めない: 境界パスの区間はノードハンドルで、`rel_dir` と名前は表示名。
     // writer は新ハンドルを報告しないので、合成すると `/<h>/report.txt` という実在しないキーになる。
+    // **フラット ID と違い、MEGA 内の移動ではキー（親の連鎖）が変わる**のでタグは追従しない
+    // （旧キーに残る）。ネイティブ移動が実宛先を報告するようになるまでの既知の制限。
     if matches!(
         dest_dir,
         VirtualPath::GoogleDrive { .. }

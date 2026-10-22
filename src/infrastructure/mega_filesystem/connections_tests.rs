@@ -326,7 +326,106 @@ fn resolve_keeps_the_credential_when_the_session_expired() {
         fs.try_exists(Path::new("/")),
         Err(AppError::Unauthorized)
     ));
+    assert!(fs.is_session_expired());
+    // 次の解決は（通信せずに）失効を返す＝アドレスバーは接続ダイアログへ案内する。失効した FS は
+    // キャッシュから外れて無効化される。資格情報は消さない。
+    assert!(matches!(conns.resolve(login), Err(AppError::Unauthorized)));
+    assert!(!conns.is_mounted(&profile));
+    assert!(matches!(
+        fs.try_exists(Path::new("/")),
+        Err(AppError::FileSystemRetired(_))
+    ));
     assert!(conns.repository.load_credential(&profile).is_some());
+    // その次の解決は保存済みセッションから作り直す（再ログインで上書きされるまでの間も詰まらない）。
+    assert!(conns.resolve(login).is_ok());
+    cleanup(&conns, login);
+}
+
+/// 接続ダイアログの直後（`register`）の確かめは対話用の方針で行うが、FS が持ち続けるクライアントは
+/// **既定の方針**（ワーカーの転送で早めに諦めない）。
+#[test]
+fn register_hands_the_fs_a_client_with_the_default_policy() {
+    let login = "register-policy@nextfiler.invalid";
+    let mut server = Server::new();
+    let _resume = resume_ok(&mut server, 1);
+    let dir = tempfile::tempdir().unwrap();
+    let conns = connections(dir.path(), &server);
+    let profile = endpoint_profile(login);
+    let fs = conns.register(&profile, credential(login), false).unwrap();
+    assert_eq!(fs.client().retry_policy(), RetryPolicy::default());
+    assert!(
+        fs.client().session().is_some(),
+        "再開済みのセッションを持つ"
+    );
+    cleanup(&conns, login);
+}
+
+/// 解決しただけ（セッション未再開）の接続を削除すると、保存済みセッションを再開してから閉じる。
+#[test]
+fn forget_right_after_resolve_resumes_then_closes_the_session() {
+    let login = "forget-pending@nextfiler.invalid";
+    let mut server = Server::new();
+    let resume = resume_ok(&mut server, 1);
+    let logout = command_mock(&mut server, "sml", "[0]".to_string(), 1);
+    let dir = tempfile::tempdir().unwrap();
+    let conns = connections(dir.path(), &server);
+    let mut profile = endpoint_profile(login);
+    profile.credential_kind = Some(CredentialKind::MegaSession);
+    conns.repository.upsert_profile(&profile).unwrap();
+    conns
+        .repository
+        .save_credential(&profile, &credential(login))
+        .unwrap();
+    let fs = conns.resolve(login).unwrap();
+    assert!(fs.client().session().is_none(), "前提: 解決では再開しない");
+
+    conns.forget(&profile).unwrap();
+    wait_close(&conns);
+    resume.assert();
+    logout.assert();
+    assert_eq!(conns.repository.load_credential(&profile), None);
+    cleanup(&conns, login);
+}
+
+/// 再開が（失効以外の理由で）失敗しても保留を残し、次の操作で再開し直す。
+#[test]
+fn a_failed_resume_is_retried_by_the_next_operation() {
+    let login = "resume-retry@nextfiler.invalid";
+    let mut server = Server::new();
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = calls.clone();
+    let ok_body = json!([{ "u": ME, "sek": b64_encode(&SEK) }]).to_string();
+    let _us = server
+        .mock("POST", Matcher::Regex(CS_PATH.into()))
+        .match_body(Matcher::Regex(r#""a":"us""#.into()))
+        .with_body_from_request(move |_| {
+            // 1 回目は一時的な失敗（-18 ETEMPUNAVAIL）、2 回目から成功。
+            if counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                b"[-18]".to_vec()
+            } else {
+                ok_body.clone().into_bytes()
+            }
+        })
+        .expect(2)
+        .create();
+    let dir = tempfile::tempdir().unwrap();
+    let conns = connections(dir.path(), &server);
+    let mut profile = endpoint_profile(login);
+    profile.credential_kind = Some(CredentialKind::MegaSession);
+    conns.repository.upsert_profile(&profile).unwrap();
+    conns
+        .repository
+        .save_credential(&profile, &credential(login))
+        .unwrap();
+    let fs = conns.resolve(login).unwrap();
+
+    assert!(fs.try_exists(Path::new("/")).is_err(), "1 回目の再開は失敗");
+    assert!(fs.client().session().is_none());
+    assert!(!fs.is_session_expired(), "一時的な失敗は失効と読まない");
+    // 2 回目の操作で再開し直す（`f` のモックは無いので一覧の取得は失敗してよい）。
+    let _ = fs.try_exists(Path::new("/"));
+    assert!(fs.client().session().is_some());
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
     cleanup(&conns, login);
 }
 

@@ -232,6 +232,28 @@ fn writer_zero_bytes_posts_one_empty_chunk() {
     p.assert();
 }
 
+/// チャンクの応答が解釈できない（`InvalidData`）なら再送しない（送り直しても変わらない）。
+#[test]
+fn writer_does_not_resend_a_chunk_after_an_unrecognized_response() {
+    let data = content(10);
+    let (chunks, _) = expected_chunks(&data);
+    let mut server = Server::new();
+    let _u = mock_upload_url(&mut server, 10);
+    let chunk = server
+        .mock("POST", "/ul/0")
+        .match_body(Matcher::from(chunks[0].1.clone()))
+        .with_body("<html>not a token</html>")
+        .expect(1)
+        .create();
+    let p = mock_put(&mut server, r#""a":"p""#.into(), 0);
+    let (_, on_created) = recorder();
+    let mut w = writer(&server, Some(10), None, None, on_created);
+    let _ = w.write_all(&data);
+    assert!(w.flush().is_err());
+    chunk.assert();
+    p.assert();
+}
+
 /// 上書きは `p` の `ov` に既存ノードを載せる。
 #[test]
 fn writer_overwrite_sends_ov() {

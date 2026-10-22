@@ -108,9 +108,10 @@ impl Default for RetryPolicy {
 }
 
 impl RetryPolicy {
-    /// 利用者が結果を待っている同期の要求（接続ダイアログのログイン）用。待ちの上限を締める:
-    /// 接続失敗の再送は 3 回まで、PoW は 1 ラウンド・30 秒まで。既定（ワーカー向け）のままだと、
-    /// オフラインや重い PoW で数分応答しない窓を、取り消す手段なしに見せることになる。
+    /// 利用者が結果を待っている同期の要求（接続ダイアログのログインと、その直後の確かめ）用。
+    /// 待ちの上限を締める: 接続失敗の再送は 3 回まで、PoW は 1 ラウンド・30 秒まで（それでも最悪で
+    /// 1〜2 分は待たせうる）。既定（ワーカー向け）のままだと、オフラインや重い PoW で数分応答しない
+    /// 窓を、取り消す手段なしに見せることになる。**FS が持ち続けるクライアントには使わない**。
     pub fn interactive() -> Self {
         Self {
             max_attempts: 3,
@@ -387,6 +388,11 @@ impl MegaClient {
     pub fn with_retry_policy(mut self, policy: RetryPolicy) -> Self {
         self.policy = policy;
         self
+    }
+
+    /// 今の再送の方針。
+    pub fn retry_policy(&self) -> RetryPolicy {
+        self.policy
     }
 
     /// セッションを設定する（資格情報ストアから復元した直後など）。

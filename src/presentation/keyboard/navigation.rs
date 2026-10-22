@@ -863,8 +863,8 @@ impl KeyboardHandler {
                 .seafile_connections
                 .resolve(host, *port, user, *secure)
                 .is_ok(),
-            // 初回は保存済みセッションの再開（`us` 1 往復）を伴う。成功すればキャッシュされ、
-            // 続くナビゲーションの解決は通信しない。
+            // 解決は通信しない（再開は最初の操作）。最初の操作で失効と分かった接続は、ここで
+            // `Unauthorized` になって接続ダイアログへ案内される。
             VirtualPath::Mega { user, .. } => services.mega_connections.resolve(user).is_ok(),
             _ => true,
         }

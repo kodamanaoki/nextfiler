@@ -172,6 +172,7 @@ command = '"C:\Program Files\Notepad++\notepad++.exe" -multiInst'
 | OneDrive（個人用）/ Box | サービス側のごみ箱へ入ります | 取り消せます（通常の削除のとき） |
 | Dropbox | サービス側のごみ箱へ入ります | ファイルは取り消せます。**フォルダーは取り消せません** |
 | OneDrive（職場・学校用）/ SharePoint / pCloud | サービス側のごみ箱へ入ります | **取り消せません** |
+| MEGA | **完全に削除されます**（通常の削除は MEGA のごみ箱へ入ります） | **取り消せません**（ごみ箱からは MEGA の Web 版で戻せます） |
 
 - OneDrive・SharePoint・Dropbox・Box・pCloud では `Shift+Delete` を押しても、通常の削除として実行されます。
   サービス側のごみ箱から戻せるものを「元に戻せません」と案内しないためです。

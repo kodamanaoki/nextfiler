@@ -208,10 +208,14 @@ impl MegaConnections {
                 blob,
             )));
         }
-        let client = self
+        // 確かめは待ちの上限を締めた使い捨てのクライアントで行い、FS には**既定の方針**の
+        // クライアントへセッションを渡す（対話用の方針がワーカーの転送にまで残らないように）。
+        let probe = self
             .new_client()?
             .with_retry_policy(RetryPolicy::interactive());
-        block_on_async(client.resume_session(&blob, None))??;
+        let session = block_on_async(probe.resume_session(&blob, None))??;
+        let client = self.new_client()?;
+        client.set_session(session);
         Ok(Arc::new(MegaFileSystem::new(Arc::new(client), login)))
     }
 
@@ -267,19 +271,24 @@ impl MegaConnections {
 
     /// ログイン名の [`MegaFileSystem`] を解決する。
     ///
-    /// キャッシュヒットならそれを返す。未キャッシュなら保存済みプロファイル／セッションを再開して
-    /// 遅延生成する。プロファイルが未保存、またはセッションが無い（保存しない選択・復号失敗・
-    /// `MegaSession` 以外）なら [`AppError::ConnectionNotRegistered`]。失効していれば
-    /// [`AppError::Unauthorized`]（資格情報は消さない。モジュール doc 参照）。
+    /// キャッシュヒットならそれを返す。未キャッシュなら保存済みプロファイル／セッションから、
+    /// **再開せずに**持つ FS を作る（通信しない。再開は最初の操作）。プロファイルが未保存、または
+    /// セッションが無い（保存しない選択・復号失敗・`MegaSession` 以外）なら
+    /// [`AppError::ConnectionNotRegistered`]。
+    ///
+    /// キャッシュの FS が**最初の操作で失効と分かっていた**（[`MegaFileSystem::is_session_expired`]）
+    /// なら、キャッシュから外して無効化し [`AppError::Unauthorized`] を返す（通信しない）。アドレスバー
+    /// はこれを「未接続」と読んで接続ダイアログへ案内する。資格情報は消さない（モジュール doc 参照）。
     ///
     /// `login` が空のときは、登録済みの接続が**ちょうど 1 つ**ならそれを使う。複数あるときは黙って
     /// 先頭を選ばず曖昧として扱う。
     pub fn resolve(&self, login: &str) -> Result<Arc<MegaFileSystem>, AppError> {
         let login = normalize_login(login);
-        if !login.is_empty()
-            && let Some(fs) = self.cached(&endpoint_profile(&login).credential_key())
-        {
-            return Ok(fs);
+        if !login.is_empty() {
+            let key = endpoint_profile(&login).credential_key();
+            if let Some(fs) = self.cached(&key) {
+                return self.unless_expired(&key, fs);
+            }
         }
 
         let profile = select_profile(self.repository.load_all(), &login)?;
@@ -287,7 +296,7 @@ impl MegaConnections {
         // login 空で 1 件に絞れた場合も、そのプロファイルのキャッシュを見る。
         let key = profile.credential_key();
         if let Some(fs) = self.cached(&key) {
-            return Ok(fs);
+            return self.unless_expired(&key, fs);
         }
 
         let Some(credential) = self.repository.load_credential(&profile) else {
@@ -296,12 +305,32 @@ impl MegaConnections {
 
         let fs = self.build_fs(&profile, Some(&credential), false)?;
         let mut cache = self.cache.write().unwrap_or_else(|e| e.into_inner());
-        // 再開している間に別のスレッドが先に登録していたら、そちらを採る（二重に持たない）。
+        // 作っている間に別のスレッドが先に登録していたら、そちらを採る（二重に持たない）。
         if let Some(existing) = cache.get(&key) {
             return Ok(existing.clone());
         }
         cache.insert(key, fs.clone());
         Ok(fs)
+    }
+
+    /// キャッシュの FS が失効と分かっていれば外して無効化し、`Unauthorized` を返す。
+    fn unless_expired(
+        &self,
+        key: &str,
+        fs: Arc<MegaFileSystem>,
+    ) -> Result<Arc<MegaFileSystem>, AppError> {
+        if !fs.is_session_expired() {
+            return Ok(fs);
+        }
+        let mut cache = self.cache.write().unwrap_or_else(|e| e.into_inner());
+        if cache
+            .get(key)
+            .is_some_and(|cached| Arc::ptr_eq(cached, &fs))
+        {
+            cache.remove(key);
+        }
+        fs.retire();
+        Err(AppError::Unauthorized)
     }
 
     /// サーバー側のセッションを閉じる（`sml`）。**ベストエフォート**: 失敗は記録して無視する。

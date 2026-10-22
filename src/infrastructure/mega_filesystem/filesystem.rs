@@ -111,6 +111,9 @@ pub struct MegaFileSystem {
     /// まだ再開していない保存済みセッション（[`MegaSession::to_blob`] のバイト列）。初回の操作で
     /// 再開して `None` にする（[`with_pending_session`](Self::with_pending_session)）。
     pending_session: Mutex<Option<Vec<u8>>>,
+    /// 保存済みセッションの再開がサーバーに拒否された（失効していた）印。接続ホルダーは次の解決で
+    /// この FS をキャッシュから外し、再ログインへ案内する（[`is_session_expired`](Self::is_session_expired)）。
+    session_expired: AtomicBool,
 }
 
 impl MegaFileSystem {
@@ -123,7 +126,14 @@ impl MegaFileSystem {
             ttl: DEFAULT_TREE_TTL,
             retired: AtomicBool::new(false),
             pending_session: Mutex::new(None),
+            session_expired: AtomicBool::new(false),
         }
+    }
+
+    /// 保存済みセッションの再開が失効で拒否されたか。真なら、この FS は以後の操作も
+    /// [`AppError::Unauthorized`] で失敗する（再ログインして作り直すまで）。
+    pub fn is_session_expired(&self) -> bool {
+        self.session_expired.load(Ordering::Acquire)
     }
 
     /// 保存済みセッションを**まだ再開せずに**持つ FS を作る。
@@ -166,7 +176,9 @@ impl MegaFileSystem {
     }
 
     /// 保存済みセッションを（まだなら）再開する。ロックを持ったまま通信するので、同時に来た
-    /// 操作は 1 回の再開を待つ（二重に再開しない）。失敗したら持ったまま返し、次の操作でまた試す。
+    /// 操作は 1 回の再開を待つ（二重に再開しない）。この待ちは取り消せない（オフラインなら既定の
+    /// 再送方針のぶん並ぶ）。失敗したら持ったまま返し、次の操作でまた試す。失効（`Unauthorized`）
+    /// なら印を付ける（接続ホルダーが次の解決で再ログインへ案内する）。
     fn ensure_session(&self) -> Result<(), AppError> {
         let mut pending = self
             .pending_session
@@ -175,9 +187,17 @@ impl MegaFileSystem {
         let Some(blob) = pending.as_ref() else {
             return Ok(());
         };
-        block_on_async(self.client.resume_session(blob, None))??;
-        *pending = None;
-        Ok(())
+        match block_on_async(self.client.resume_session(blob, None)).and_then(|r| r) {
+            Ok(_) => {
+                *pending = None;
+                Ok(())
+            }
+            Err(AppError::Unauthorized) => {
+                self.session_expired.store(true, Ordering::Release);
+                Err(AppError::Unauthorized)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     fn session(&self) -> Result<MegaSession, AppError> {

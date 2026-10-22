@@ -61,11 +61,11 @@ macro_rules! live_or_skip {
     };
 }
 
-/// 保存済みセッションを再開して FS を得る。
+/// 保存済みの接続を解決して FS を得る（セッションの再開は最初の操作で行われる）。
 fn open_fs(login: &str) -> Arc<MegaFileSystem> {
     MegaConnections::new()
         .resolve(login)
-        .unwrap_or_else(|e| panic!("保存済みセッションの再開に失敗（アプリで接続してから）: {e}"))
+        .unwrap_or_else(|e| panic!("保存済みの接続を解決できない（アプリで接続してから）: {e}"))
 }
 
 /// 常に指定の選択を返す競合 UI。
