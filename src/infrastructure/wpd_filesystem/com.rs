@@ -243,17 +243,7 @@ impl WpdSession {
             }
         })
         .join();
-        match opened {
-            Ok(Ok(session)) => Ok(session),
-            Ok(Err(e)) => {
-                log::warn!("WPD: cannot open {pnp_id}: {e}");
-                Err(open_error(e, name))
-            }
-            Err(_) => {
-                log::warn!("WPD: open thread panicked: {pnp_id}");
-                Err(AppError::DeviceNotConnected(name.to_string()))
-            }
-        }
+        finish_open(opened, pnp_id, name)
     }
 
     fn open_with(id: &HSTRING, access: u32) -> windows::core::Result<Self> {
@@ -893,6 +883,26 @@ pub(crate) fn map_hresult(e: windows::core::Error) -> AppError {
     AppError::Io(io_error_of(e))
 }
 
+/// [`WpdSession::open`] の開くスレッドの結末を返り値へ（開けなければ [`open_error`]、
+/// スレッドが panic したら未接続）。`name` はデバイス名。
+fn finish_open<T>(
+    joined: std::thread::Result<windows::core::Result<T>>,
+    pnp_id: &str,
+    name: &str,
+) -> Result<T, AppError> {
+    match joined {
+        Ok(Ok(session)) => Ok(session),
+        Ok(Err(e)) => {
+            log::warn!("WPD: cannot open {pnp_id}: {e}");
+            Err(open_error(e, name))
+        }
+        Err(_) => {
+            log::warn!("WPD: open thread panicked: {pnp_id}");
+            Err(AppError::DeviceNotConnected(name.to_string()))
+        }
+    }
+}
+
 /// [`WpdSession::open`] で開けなかったときの写像（#2760）。`name` はデバイス名。
 ///
 /// - 占有中・応答なし（`ERROR_BUSY` / `ERROR_DEVICE_UNREACHABLE` / `E_WPD_DEVICE_IS_HUNG` /
@@ -976,6 +986,29 @@ mod tests {
         }
         let err = open(E_ACCESSDENIED);
         assert!(matches!(err, AppError::PermissionDenied(_)), "{err:?}");
+    }
+
+    /// `open` の結末は `open_error` を通り（`map_hresult` のままだと未接続も応答なしも
+    /// `Io(NotConnected)` で出て、`try_exists` が不在と答える）、panic は未接続になる。
+    #[test]
+    fn open_thread_outcome_goes_through_open_error() {
+        let failed = |code| {
+            finish_open::<()>(
+                Ok(Err(windows::core::Error::from_hresult(code))),
+                "pnp",
+                "Pixel 8",
+            )
+        };
+        let err = failed(win32(ERROR_BUSY)).unwrap_err();
+        assert!(matches!(err, AppError::DeviceUnresponsive(_)), "{err:?}");
+        let err = failed(win32(ERROR_FILE_NOT_FOUND)).unwrap_err();
+        assert!(matches!(err, AppError::DeviceNotConnected(_)), "{err:?}");
+        let err = finish_open::<()>(Err(Box::new("boom")), "pnp", "Pixel 8").unwrap_err();
+        assert!(
+            matches!(&err, AppError::DeviceNotConnected(n) if n == "Pixel 8"),
+            "{err:?}"
+        );
+        assert_eq!(finish_open(Ok(Ok(7)), "pnp", "Pixel 8").unwrap(), 7);
     }
 
     /// `Delete` が項目単位で拒んだ削除（`VT_ERROR` の失敗コード）を成功にしない。`S_OK` の
