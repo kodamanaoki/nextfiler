@@ -230,3 +230,129 @@ fn resolve_for_write_rejects_dot_names() {
         );
     }
 }
+
+// ─── 最後の区間: 名前・旧ハンドル（PR#2754 レビュー P2） ─────────────────
+
+/// 名前つきのツリー。`docs`(DIR00001) に `a.txt` が 2 つ（FILE0001・FILE0002）と `IMG_0001`
+/// （ハンドルの形をした名前）、`other`(DIR00002) に `moved.txt`。
+fn named_tree() -> MegaTree {
+    use crate::infrastructure::mega_filesystem::test_support as ts;
+    let mut nodes = ts::base_nodes();
+    nodes.extend([
+        ts::folder("DIR00001", "ROOT0000", "docs"),
+        ts::folder("DIR00002", "ROOT0000", "other"),
+        ts::file("FILE0001", "DIR00001", "a.txt", 1),
+        ts::file("FILE0002", "DIR00001", "a.txt", 2),
+        ts::file("FILE0003", "DIR00001", "IMG_0001", 3),
+        ts::file("NEWOTHER", "DIR00002", "moved.txt", 4),
+        ts::file("NEWHERE1", "DIR00001", "new.txt", 5),
+    ]);
+    MegaTree::from_fetch(
+        RawFetch {
+            nodes: nodes.iter().filter_map(RawNode::from_value).collect(),
+            sn: String::new(),
+        },
+        &ts::session(),
+    )
+}
+
+#[test]
+fn resolve_last_segment_by_name() {
+    let tree = named_tree();
+    // 名前の完全一致。同名が複数なら先頭（取得順）。
+    assert_eq!(
+        resolve(&tree, &p("/DIR00001/a.txt")).unwrap().handle,
+        "FILE0001"
+    );
+    // ハンドルの形をした名前も、ハンドルとして無ければ名前で引く。
+    assert_eq!(
+        resolve(&tree, &p("/DIR00001/IMG_0001")).unwrap().handle,
+        "FILE0003"
+    );
+    // 無い名前・大小違いは PathNotFound。
+    for bad in ["/DIR00001/none.txt", "/DIR00001/A.TXT", "/DIR00002/a.txt"] {
+        assert!(
+            matches!(resolve(&tree, &p(bad)), Err(AppError::PathNotFound(_))),
+            "{bad:?}"
+        );
+    }
+    // 前の区間が名前なら従来どおり InvalidPath。
+    assert!(matches!(
+        resolve(&tree, &p("/docs/a.txt")),
+        Err(AppError::InvalidPath(_))
+    ));
+}
+
+#[test]
+fn resolve_follows_successor_of_overwritten_handle() {
+    let mut tree = named_tree();
+    // FILE0001 → NEWHERE1（同じ親）。
+    tree.record_successor("FILE0001", "NEWHERE1");
+    assert_eq!(
+        resolve(&tree, &p("/DIR00001/FILE0001")).unwrap().handle,
+        "FILE0001",
+        "自身が親の子に居るなら後継より優先"
+    );
+    tree.remove_subtree("FILE0001");
+    assert_eq!(
+        resolve(&tree, &p("/DIR00001/FILE0001")).unwrap().handle,
+        "NEWHERE1"
+    );
+
+    // 連鎖 2 段: FILE0002 → MIDDLE00（もう無い）→ NEWHERE1。
+    tree.record_successor("FILE0002", "MIDDLE00");
+    tree.record_successor("MIDDLE00", "NEWHERE1");
+    tree.remove_subtree("FILE0002");
+    assert_eq!(tree.successor_of("FILE0002"), Some("NEWHERE1"));
+    assert_eq!(
+        resolve(&tree, &p("/DIR00001/FILE0002")).unwrap().handle,
+        "NEWHERE1"
+    );
+
+    // 後継が別の親の子なら解かない（名前としても無いので PathNotFound）。
+    tree.record_successor("GONE0001", "NEWOTHER");
+    assert!(matches!(
+        resolve(&tree, &p("/DIR00001/GONE0001")),
+        Err(AppError::PathNotFound(_))
+    ));
+    assert_eq!(
+        resolve(&tree, &p("/DIR00002/GONE0001")).unwrap().handle,
+        "NEWOTHER"
+    );
+
+    // 循環しても止まる。
+    tree.record_successor("LOOP0001", "LOOP0002");
+    tree.record_successor("LOOP0002", "LOOP0001");
+    assert!(tree.successor_of("LOOP0001").is_some());
+    assert!(resolve(&tree, &p("/DIR00001/LOOP0001")).is_err());
+}
+
+#[test]
+fn resolve_for_write_existing_name_is_existing() {
+    let mut tree = named_tree();
+    assert!(matches!(
+        resolve_for_write(&tree, &p("/DIR00001/a.txt")).unwrap(),
+        WriteTarget::Existing(n) if n.handle == "FILE0001"
+    ));
+    // 旧ハンドルも後継の既存に解ける。
+    tree.record_successor("OLDHANDL", "NEWHERE1");
+    assert!(matches!(
+        resolve_for_write(&tree, &p("/DIR00001/OLDHANDL")).unwrap(),
+        WriteTarget::Existing(n) if n.handle == "NEWHERE1"
+    ));
+}
+
+#[test]
+fn resolve_for_write_unknown_handle_shaped_name_is_new() {
+    let tree = named_tree();
+    // 8 文字の英数字でも、後継の表に無ければ名前として新規。
+    assert!(matches!(
+        resolve_for_write(&tree, &p("/DIR00001/IMG_0002")).unwrap(),
+        WriteTarget::New { name, .. } if name == "IMG_0002"
+    ));
+    // 既存の名前（ハンドルの形）は既存。
+    assert!(matches!(
+        resolve_for_write(&tree, &p("/DIR00001/IMG_0001")).unwrap(),
+        WriteTarget::Existing(n) if n.handle == "FILE0003"
+    ));
+}

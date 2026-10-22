@@ -57,6 +57,7 @@ use crate::infrastructure::mega_filesystem::tree::{
     MegaNode, MegaTree, NodeKey, NodeKind, display_name,
 };
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::future::Future;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -106,6 +107,10 @@ pub struct MegaFileSystem {
     /// ログイン名（メールアドレス）。ルートの表示名にする。
     login: String,
     tree: SharedTree,
+    /// 上書きで置き換わったノードの後継（旧ハンドル → 新ハンドル）。ツリーを取り直すと消える
+    /// ので FS 側にも持ち、取り直し後の新しいツリーへ引き継ぐ（リモート編集は取得時のパスへ何度も
+    /// 書き戻す。PR#2754 レビュー P2）。
+    successors: Arc<Mutex<HashMap<String, String>>>,
     ttl: Duration,
     retired: AtomicBool,
     /// まだ再開していない保存済みセッション（[`MegaSession::to_blob`] のバイト列）。初回の操作で
@@ -123,6 +128,7 @@ impl MegaFileSystem {
             client,
             login,
             tree: Arc::new(Mutex::new(None)),
+            successors: Arc::new(Mutex::new(HashMap::new())),
             ttl: DEFAULT_TREE_TTL,
             retired: AtomicBool::new(false),
             pending_session: Mutex::new(None),
@@ -224,7 +230,14 @@ impl MegaFileSystem {
         }
         let raw = self.run(self.client.fetch_nodes(None))?;
         let session = self.session()?;
-        *lock(&self.tree) = Some(MegaTree::from_fetch(raw, &session));
+        let mut fresh = MegaTree::from_fetch(raw, &session);
+        fresh.set_successors(
+            self.successors
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+        );
+        *lock(&self.tree) = Some(fresh);
         Ok(())
     }
 
@@ -248,10 +261,14 @@ impl MegaFileSystem {
     // ─── 照会 ────────────────────────────────────────────────────────
 
     fn stat(&self, path: &Path) -> Result<FileItem, AppError> {
-        let normalized = normalized(path)?;
         self.with_tree(|tree| {
             let node = path::resolve(tree, path)?;
-            Ok(self.item_of(node, normalized))
+            // 最後の区間は名前・旧ハンドルでもよい（`path::resolve`）ので、項目のパスは入力でなく
+            // 解けたノードの実際のハンドル連鎖から組む。
+            let chain = tree
+                .handle_chain(&node.handle)
+                .ok_or_else(|| AppError::PathNotFound(path.to_string_lossy().into_owned()))?;
+            Ok(self.item_of(node, boundary_from_chain(&chain)))
         })
     }
 
@@ -298,9 +315,27 @@ impl MegaFileSystem {
         let tree = self.tree.clone();
         let client = self.client.clone();
         let replaced = target.overwrite.clone();
+        let successors = self.successors.clone();
         let on_created: OnCreated = Box::new(move |nodes: &[RawNode]| {
+            // 上書きは新ハンドルになり旧ノードは消えるので、旧ハンドルのパスが新ノードを指すよう
+            // 後継を覚える（ツリーと、取り直しでも残る FS 側の両方）。
+            let successor = replaced
+                .as_ref()
+                .zip(nodes.first())
+                .map(|(old, new)| (old.clone(), new.h.clone()));
+            if let Some((old, new)) = &successor
+                && old != new
+            {
+                successors
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(old.clone(), new.clone());
+            }
             update_tree(&tree, &client, |tree, session| {
                 tree.insert_raw_nodes(nodes, session);
+                if let Some((old, new)) = &successor {
+                    tree.record_successor(old, new);
+                }
                 if let Some(old) = &replaced {
                     tree.remove_subtree(old);
                 }
@@ -1256,8 +1291,10 @@ impl WritableFileSystem for MegaFileSystem {
     ///
     /// - 既存のファイル（ハンドルの区間）なら**上書き**: `p` の `ov` に旧ハンドルを載せ、親と名前は
     ///   旧ノードのものを引き継ぐ。完了後は旧ノードがツリーから消え、新ノードが現れる。
-    /// - 親の連鎖 + 新しい名前なら新規。**同名の既存があっても上書きしない**（ジョブ層は
-    ///   [`resolve_existing`](Self::resolve_existing) で既存のハンドルを引いてから渡す）。
+    /// - 最後の区間が旧ハンドル（上書き済み）・名前でも、親の子に実体があれば既存として上書き
+    ///   （[`path::resolve_for_write`] の解き方。ジョブ層が書き込み前に組んだパスを書き込み後も使うため）。
+    /// - 親の連鎖 + 実体の無い名前なら新規。ジョブ層は同名の既存があるとき
+    ///   [`resolve_existing`](Self::resolve_existing) で既存のハンドルを引いてから渡す。
     /// - フォルダーを指していれば `InvalidPath`。
     ///
     /// `flush` で初めてノードになる（[`MegaWriter`] の doc）。

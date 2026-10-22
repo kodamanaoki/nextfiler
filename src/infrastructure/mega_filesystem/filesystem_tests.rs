@@ -981,7 +981,11 @@ fn open_write_existing_handle_overwrites_with_ov() {
         "a.txt"
     );
 
-    assert!(!fs.exists(Path::new("/FILE0001")), "旧ノードは消える");
+    // 旧ノードは一覧から消えるが、旧ハンドルのパスは後継（新ノード）を指す。
+    assert_eq!(
+        fs.get_item(Path::new("/FILE0001")).unwrap().path,
+        PathBuf::from(format!("/{NEW0}"))
+    );
     let items = list(&fs, "/");
     assert_eq!(names(&items), ["docs", "docs", "a.txt"]);
     assert_eq!(items[2].path, PathBuf::from(format!("/{NEW0}")));
@@ -991,6 +995,110 @@ fn open_write_existing_handle_overwrites_with_ov() {
         writable(&fs).open_write(Path::new("/DIRA0001"), Some(1), None, None),
         Err(AppError::InvalidPath(_))
     ));
+}
+
+/// ジョブ層は新規ファイルの宛先を `親の連鎖/名前` で合成し、書き込み後も同じパスを検証・Undo に
+/// 使う（PR#2754 レビュー P2）。`flush` の後、そのパスが新ノードを指す。
+#[test]
+fn copy_target_path_resolves_after_upload() {
+    let mut m = Mega::with_fetch_count(&tree_nodes(), Some(1), standard);
+    let chunk = mock_chunk(&mut m, 0);
+    let fs = fs_of(&m);
+    list(&fs, "/DIRA0001");
+
+    let target = Path::new("/DIRA0001/a.txt");
+    assert!(!fs.exists(target), "書き込み前は無い");
+    let mut writer = writable(&fs)
+        .open_write(target, Some(5), None, None)
+        .unwrap();
+    writer.write_all(b"hello").unwrap();
+    writer.flush().unwrap();
+    chunk.assert();
+
+    let item = fs.get_item(target).unwrap();
+    assert_eq!(item.name, "a.txt");
+    assert_eq!(item.path, PathBuf::from(format!("/DIRA0001/{NEW0}")));
+    assert!(fs.exists(target));
+    m.assert_fetches();
+}
+
+/// 上書き（`ov`）で旧ハンドルは消えるが、書き込み前のパスは新ノードを指し続ける。同じ旧パスへ
+/// もう一度書くと、別名の新規作成でなく新ノードへの上書き（`ov` が新ハンドル）になる
+/// （リモート編集の 2 回目以降の書き戻し）。
+#[test]
+fn overwrite_then_old_path_points_to_the_new_node() {
+    // 実サーバーは上書きのたびに新しいハンドルを振る（2 回目は NEW00001）。
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    let mut m = Mega::with_fetch_count(&tree_nodes(), Some(1), move |command, url| {
+        let body = standard(command, url)?;
+        if command["a"] == "p" && calls.fetch_add(1, Ordering::SeqCst) == 1 {
+            return Some(body.replace(NEW0, "NEW00001"));
+        }
+        Some(body)
+    });
+    let chunk = m
+        .server
+        .mock("POST", "/ul/0")
+        .with_body(TOKEN)
+        .expect(2)
+        .create();
+    let fs = fs_of(&m);
+    list(&fs, "/");
+
+    let old = Path::new("/FILE0001");
+    for _ in 0..2 {
+        let mut writer = writable(&fs).open_write(old, Some(5), None, None).unwrap();
+        writer.write_all(b"hello").unwrap();
+        writer.flush().unwrap();
+    }
+    chunk.assert();
+
+    let item = fs.get_item(old).unwrap();
+    assert_eq!(item.name, "a.txt");
+    assert_eq!(item.path, PathBuf::from("/NEW00001"), "連鎖を辿って最新");
+
+    let puts = m.sent("p");
+    assert_eq!(puts.len(), 2);
+    assert_eq!(puts[0]["n"][0]["ov"], FILE_A);
+    assert_eq!(
+        puts[1]["n"][0]["ov"], NEW0,
+        "2 回目は新ハンドルへの上書き（新規作成ではない）"
+    );
+}
+
+/// 後継の表は TTL 切れのツリー取り直しで失われない。
+#[test]
+fn successors_survive_tree_refetch() {
+    // サーバーの `f` は上書き後の状態（旧ノードが無く、新ノードがある）を返す。
+    let mut after = tree_nodes();
+    after.retain(|n| n["h"] != FILE_A);
+    after.push(file(NEW0, ROOT, "a.txt", 1));
+    let mut m = Mega::new(&after, standard);
+    let chunk = mock_chunk(&mut m, 0);
+    let mut fs = fs_of(&m);
+    list(&fs, "/");
+    // 上書き前の状態に戻す（旧ノードを手で足す）。
+    let before = file(FILE_A, ROOT, "a.txt", 5);
+    let session = fs.session().unwrap();
+    lock(&fs.tree)
+        .as_mut()
+        .unwrap()
+        .insert_raw_nodes(&[RawNode::from_value(&before).unwrap()], &session);
+
+    let old = Path::new("/FILE0001");
+    let mut writer = writable(&fs).open_write(old, Some(5), None, None).unwrap();
+    writer.write_all(b"hello").unwrap();
+    writer.flush().unwrap();
+    chunk.assert();
+    assert_eq!(m.sent("p")[0]["n"][0]["ov"], FILE_A);
+
+    // TTL 切れ: 次のアクセスで `f` を取り直す（新しいツリーは後継を知らない）。
+    fs.ttl = Duration::ZERO;
+    let fetches_before = m.sent("f").len();
+    let item = fs.get_item(old).unwrap();
+    assert!(m.sent("f").len() > fetches_before, "取り直しが起きた");
+    assert_eq!(item.name, "a.txt");
+    assert_eq!(item.path, PathBuf::from(format!("/{NEW0}")));
 }
 
 // ─── 読み取り ────────────────────────────────────────────────────────

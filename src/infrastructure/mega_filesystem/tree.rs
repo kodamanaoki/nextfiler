@@ -212,6 +212,10 @@ pub struct MegaTree {
     root: Option<String>,
     vault: Option<String>,
     rubbish: Option<String>,
+    /// 上書きで置き換わったノードの後継（旧ハンドル → 新ハンドル）。MEGA は上書きでハンドルが変わり、
+    /// 旧ノードは一覧から消えるが、書き込み前に組んだ境界パスは旧ハンドルのまま使われ続ける
+    /// （PR#2754 レビュー P2）。ツリーを取り直しても失われないよう FS 側が引き継ぐ。
+    successors: HashMap<String, String>,
     /// 取得時のサーバー状態の通し番号。
     pub sn: String,
     /// 取得した時刻（キャッシュの鮮度判断用）。
@@ -228,6 +232,7 @@ impl MegaTree {
             root: None,
             vault: None,
             rubbish: None,
+            successors: HashMap::new(),
             sn: raw.sn,
             fetched_at: Instant::now(),
         };
@@ -355,6 +360,37 @@ impl MegaTree {
             current = node.parent.as_deref()?;
         }
         None
+    }
+
+    // ─── 後継（上書きでのハンドル変更） ──────────────────────────────
+
+    /// 上書きで `old` が `new` に置き換わったことを覚える。
+    pub fn record_successor(&mut self, old: &str, new: &str) {
+        if old != new {
+            self.successors.insert(old.to_string(), new.to_string());
+        }
+    }
+
+    /// `handle` の最新の後継（連鎖を辿る）。後継が無ければ `None`。循環しても段数で止まる。
+    pub fn successor_of(&self, handle: &str) -> Option<&str> {
+        let mut current = self.successors.get(handle)?.as_str();
+        for _ in 0..self.successors.len() {
+            match self.successors.get(current) {
+                Some(next) if next != handle => current = next.as_str(),
+                _ => break,
+            }
+        }
+        Some(current)
+    }
+
+    /// 後継の表全体（取り直しで次のツリーへ引き継ぐ用）。
+    pub fn successors(&self) -> &HashMap<String, String> {
+        &self.successors
+    }
+
+    /// 後継の表を差し替える。
+    pub fn set_successors(&mut self, successors: HashMap<String, String>) {
+        self.successors = successors;
     }
 
     // ─── 差分適用 ────────────────────────────────────────────────────

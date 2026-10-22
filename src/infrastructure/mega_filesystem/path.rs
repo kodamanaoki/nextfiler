@@ -5,7 +5,8 @@
 //! 各ノードの 8 文字のハンドル）。表示名とパスの区間が一致しない FS なので、名前で子のパスを組む
 //! 経路（`child_for_listing_item` 等）を使わず、行の境界パスから組むこと（Seafile #2537 と同じ罠）。
 //!
-//! 例外として、新規ファイルの宛先（`requires_create_before_write() == false` の FS では、ジョブ層が
+//! 最後の区間だけは名前や旧ハンドルでもよい（[`resolve`]。ジョブ層が書き込み前に組んだパスを
+//! 書き込み後も使うため）。例外として、新規ファイルの宛先（`requires_create_before_write() == false` の FS では、ジョブ層が
 //! `join_child(親の境界パス, 名前)` で合成する）は最後の 1 区間だけが**これから作る名前**になる。
 //! それを読むのが [`resolve_for_write`]。
 //!
@@ -86,10 +87,51 @@ fn walk<'a>(tree: &'a MegaTree, chain: &[String], path: &Path) -> Result<&'a Meg
     Ok(current)
 }
 
+/// 最後の区間を、親の子から (1) そのハンドルを持つノード (2) ハンドルの形なら、上書きで置き換わった
+/// 後継（同じ親の子であるもの） (3) 名前の完全一致（大小区別。同名が複数なら先頭＝`resolve_existing` と
+/// 同じ規則）の順で探す。
+fn find_last<'a>(tree: &'a MegaTree, parent: &MegaNode, last: &str) -> Option<&'a MegaNode> {
+    let in_parent = |node: &&MegaNode| node.parent.as_deref() == Some(parent.handle.as_str());
+    if is_handle(last) {
+        if let Some(node) = tree.get(last).filter(in_parent) {
+            return Some(node);
+        }
+        if let Some(node) = tree
+            .successor_of(last)
+            .and_then(|new| tree.get(new))
+            .filter(in_parent)
+        {
+            return Some(node);
+        }
+    }
+    tree.children_named(&parent.handle, last, |a, b| a == b)
+        .into_iter()
+        .next()
+}
+
 /// 境界パスのノードを引く。空の連鎖はルートノード。
+///
+/// 最後の区間より前はハンドルの連鎖として厳密に検証する。**最後の区間**はハンドル・旧ハンドル
+/// （後継へ読み替え）・名前のいずれでもよい（[`find_last`] の順）。ジョブ層は書き込み先を
+/// `親の連鎖/名前` で合成し、上書き前のハンドルのまま記録して後で引くため（PR#2754 レビュー P2）。
+/// 未知のハンドル形の文字列は名前として引く（`IMG_0001` のような 8 文字の名前が実在する）。
 pub fn resolve<'a>(tree: &'a MegaTree, path: &Path) -> Result<&'a MegaNode> {
-    let chain = parse_boundary(path)?;
-    walk(tree, &chain, path)
+    let mut chain = segments(path);
+    let Some(last) = chain.pop() else {
+        return walk(tree, &[], path);
+    };
+    if let Some(bad) = chain.iter().find(|s| !is_handle(s)) {
+        return Err(invalid_path(
+            path,
+            &format!("`{bad}` is not a MEGA node handle"),
+        ));
+    }
+    if last == "." || last == ".." {
+        return Err(invalid_path(path, "`.` and `..` are not valid names"));
+    }
+    let parent = walk(tree, &chain, path)?;
+    find_last(tree, parent, &last)
+        .ok_or_else(|| AppError::PathNotFound(path.to_string_lossy().into_owned()))
 }
 
 /// 書き込み先の解決結果。
@@ -104,10 +146,13 @@ pub enum WriteTarget<'a> {
 /// 書き込み先の境界パスを解く。最後の区間より前は [`resolve`] と同じくハンドルの連鎖として
 /// 厳密に検証する（ずれは `PathNotFound`、親がフォルダー／ルート系でなければ `InvalidPath`）。
 ///
-/// 最後の区間は、親の子にそのハンドルを持つノードがあれば [`WriteTarget::Existing`]、無ければ
-/// **その文字列を名前として** [`WriteTarget::New`]（ハンドルの形をした文字列でも、親の子に該当
-/// ハンドルが無ければ名前扱い）。空・`.`・`..` の名前は `InvalidPath`。`/` だけなら
-/// ルートノードの `Existing`。
+/// 最後の区間は [`resolve`] と同じ順（ハンドル → 後継 → 名前の完全一致）で既存ノードに解け、
+/// 見つかれば [`WriteTarget::Existing`]（名前一致も既存＝**上書き**。パスベース FS の「既存パスへの
+/// `open_write` は上書き」と同じ意味。リモート編集が同じパスへ繰り返し書き戻すと、1 回目の上書きで
+/// 旧ハンドルが消えても後継で同じ実体に当たる）。どれも無いときだけ、その文字列を名前として
+/// [`WriteTarget::New`]。**ハンドルの形をした未知の文字列は名前として扱う**ので、後継の表に無い消えた
+/// ハンドルは名前として新規作成されうる。空・`.`・`..` の名前は `InvalidPath`。`/` だけならルートノードの
+/// `Existing`。
 pub fn resolve_for_write<'a>(tree: &'a MegaTree, path: &Path) -> Result<WriteTarget<'a>> {
     let mut chain = segments(path);
     let Some(last) = chain.pop() else {
@@ -123,14 +168,11 @@ pub fn resolve_for_write<'a>(tree: &'a MegaTree, path: &Path) -> Result<WriteTar
     if !parent.kind.is_container() {
         return Err(invalid_path(path, "the parent is not a folder"));
     }
-    if is_handle(&last)
-        && let Some(existing) = tree.get(&last)
-        && existing.parent.as_deref() == Some(parent.handle.as_str())
-    {
-        return Ok(WriteTarget::Existing(existing));
-    }
     if last == "." || last == ".." {
         return Err(invalid_path(path, "`.` and `..` are not valid names"));
+    }
+    if let Some(existing) = find_last(tree, parent, &last) {
+        return Ok(WriteTarget::Existing(existing));
     }
     Ok(WriteTarget::New { parent, name: last })
 }
