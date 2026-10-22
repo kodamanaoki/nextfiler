@@ -52,12 +52,14 @@ use windows::Win32::Foundation::{
     ERROR_SEM_TIMEOUT, FILETIME, GENERIC_READ, GENERIC_WRITE, PROPERTYKEY, WIN32_ERROR,
 };
 use windows::Win32::Storage::FileSystem::SECURITY_IMPERSONATION;
-use windows::Win32::System::Com::StructuredStorage::{PROPVARIANT, PropVariantToFileTime};
+use windows::Win32::System::Com::StructuredStorage::{
+    PROPVARIANT, PropVariantClear, PropVariantToFileTime,
+};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, CoCreateInstance, CoIncrementMTAUsage, CoTaskMemFree, IStream,
     STGC_DEFAULT, STGM_READ,
 };
-use windows::Win32::System::Variant::{PSTF_LOCAL, VT_LPWSTR};
+use windows::Win32::System::Variant::{PSTF_LOCAL, VT_ERROR, VT_LPWSTR};
 use windows::core::{GUID, HRESULT, HSTRING, Interface, PWSTR};
 
 /// プロセスの MTA を、以後ずっと生かしておく（モジュール doc）。
@@ -458,9 +460,21 @@ impl WpdSession {
             } else {
                 PORTABLE_DEVICE_DELETE_NO_RECURSION
             };
+            // 項目単位で削除を拒まれても呼び出しは `S_FALSE` で返り（windows-rs では `Ok`）、
+            // 失敗は結果の集合に `VT_ERROR` で載る。見ないと拒まれた削除が成功に化け、
+            // キャッシュから消えたうえに削除済みとして記録される（PR #2753 のレビュー）。
+            let mut results: Option<IPortableDevicePropVariantCollection> = None;
             self.content
-                .Delete(options.0 as u32, &ids, std::ptr::null_mut())
-                .map_err(map_hresult)
+                .Delete(options.0 as u32, &ids, &mut results)
+                .map_err(map_hresult)?;
+            let codes = match &results {
+                Some(results) => item_codes(results).map_err(map_hresult)?,
+                None => Vec::new(),
+            };
+            match first_item_error(&codes) {
+                Some(code) => Err(map_hresult(windows::core::Error::from_hresult(code))),
+                None => Ok(()),
+            }
         }
     }
 
@@ -647,6 +661,35 @@ unsafe fn metadata_keys() -> windows::core::Result<IPortableDeviceKeyCollection>
         }
         Ok(keys)
     }
+}
+
+/// 項目単位の結果の集合から、`VT_ERROR` の値（HRESULT）を並び順で取り出す。`VT_ERROR` で
+/// ない要素（成功を表す実装もある）は `None`。
+unsafe fn item_codes(
+    results: &IPortableDevicePropVariantCollection,
+) -> windows::core::Result<Vec<Option<HRESULT>>> {
+    // SAFETY: COM 呼び出し。`GetAt` は値を書き込み先へ複製するので、ここで解放してよい。
+    unsafe {
+        let mut count = 0u32;
+        // windows-rs のメタデータは出力引数を `*const` で宣言しているが、実際は書き込まれる。
+        // 共有参照から書かせないよう、可変の場所から生ポインターを作って渡す。
+        results.GetCount(std::ptr::addr_of_mut!(count))?;
+        let mut out = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            let mut value = PROPVARIANT::default();
+            results.GetAt(i, std::ptr::addr_of_mut!(value))?;
+            let code = (value.vt() == VT_ERROR)
+                .then(|| HRESULT(value.Anonymous.Anonymous.Anonymous.scode));
+            let _ = PropVariantClear(&mut value);
+            out.push(code);
+        }
+        Ok(out)
+    }
+}
+
+/// 項目単位の結果のうち、最初の失敗（`VT_ERROR` の失敗コード）。全部成功なら `None`。
+fn first_item_error(codes: &[Option<HRESULT>]) -> Option<HRESULT> {
+    codes.iter().flatten().copied().find(|hr| hr.is_err())
 }
 
 /// 列挙には載るのに名前が読めないオブジェクトか（[`WpdObjectKind::Unreadable`]）。
@@ -862,6 +905,18 @@ mod tests {
     fn not_found_maps_to_path_not_found() {
         let err = map_hresult(windows::core::Error::from_hresult(win32(ERROR_NOT_FOUND)));
         assert!(matches!(err, AppError::PathNotFound(_)), "{err:?}");
+    }
+
+    /// `Delete` が項目単位で拒んだ削除（`VT_ERROR` の失敗コード）を成功にしない。`S_OK` の
+    /// `VT_ERROR` や `VT_ERROR` でない要素は成功扱い。
+    #[test]
+    fn delete_item_errors_are_not_success() {
+        assert_eq!(first_item_error(&[]), None);
+        assert_eq!(first_item_error(&[None, Some(HRESULT(0))]), None);
+        assert_eq!(
+            first_item_error(&[Some(HRESULT(0)), Some(E_ACCESSDENIED)]),
+            Some(E_ACCESSDENIED)
+        );
     }
 
     /// `win32` は `HRESULT_FROM_WIN32` と同じ値を作る。

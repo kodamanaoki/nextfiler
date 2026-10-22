@@ -149,6 +149,14 @@ impl ObjectIdCache {
         self.map.insert(key_of(&segments(path)), id);
     }
 
+    /// `path` の親を「列挙済み」でなくする（次の解決で親を列挙し直させる）。`path` について
+    /// 確かなことが言えなくなったとき（退避を元へ戻せなかった等）に使う。
+    pub(crate) fn forget_listing_of_parent(&mut self, path: &Path) {
+        let mut segs = segments(path);
+        segs.pop();
+        self.listed.remove(&key_of(&segs));
+    }
+
     /// `path` とその配下の記録を捨てる（削除・改名・古い ID を踏んだとき）。
     pub(crate) fn invalidate(&mut self, path: &Path) {
         let key = key_of(&segments(path));
@@ -237,6 +245,18 @@ impl ObjectIdCache {
                 .iter()
                 .find(|c| c.kind != WpdObjectKind::Unreadable && c.name == segs[depth])
             else {
+                // 名前の読めない子が残っていたら、それが探している名前かもしれない。「無い」と
+                // 断定すると `try_exists` が実在物を不在と答え、上書きの確認を飛ばして新規作成へ
+                // 進む（PR #2753 のレビュー）。判定不能の入出力エラーにする。
+                if children.iter().any(|c| c.kind == WpdObjectKind::Unreadable) {
+                    return Err(WalkError::App(AppError::Io(std::io::Error::other(
+                        format!(
+                            "WPD: cannot confirm whether {} exists; some items under {} cannot be read",
+                            key_of(segs),
+                            key_of(&segs[..depth])
+                        ),
+                    ))));
+                }
                 return Err(WalkError::App(AppError::PathNotFound(key_of(segs))));
             };
             if depth + 1 < segs.len() && !next.kind.is_container() {
@@ -502,6 +522,33 @@ mod tests {
         // 列挙済みでないので、無い名前は列挙し直して確かめる。
         let _ = cache.resolve(&tree, Path::new("/内部共有ストレージ/DCIM/new.jpg"));
         assert!(!tree.calls.borrow().is_empty());
+    }
+
+    /// 名前が見つからなくても、読めない子が残る列挙では「無い」と断定しない（判定不能の
+    /// 入出力エラー）。`PathNotFound` を返すと `try_exists` が実在物を不在と答える。
+    #[test]
+    fn unreadable_sibling_makes_absence_undecidable() {
+        let tree = FakeTree::sample();
+        tree.nodes.borrow_mut().insert(
+            "f1".into(),
+            vec![
+                obj("f2", "Camera", WpdObjectKind::Folder),
+                obj("oB44", "oB44", WpdObjectKind::Unreadable),
+            ],
+        );
+        let mut cache = ObjectIdCache::default();
+        let err = cache
+            .resolve(&tree, Path::new("/内部共有ストレージ/DCIM/a.jpg"))
+            .unwrap_err();
+        assert!(matches!(err, AppError::Io(_)), "{err:?}");
+        // 読める名前はそのまま解決できる。
+        assert_eq!(
+            cache
+                .resolve(&tree, Path::new("/内部共有ストレージ/DCIM/Camera"))
+                .unwrap()
+                .id,
+            "f2"
+        );
     }
 
     /// `/` と `\` のどちらの表記でも同じキーに当たる。

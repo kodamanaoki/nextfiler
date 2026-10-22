@@ -106,7 +106,7 @@ WPD のオブジェクトは MTP のオブジェクトハンドル由来の不�
   **`flush` されずに drop されたら確定せず破棄する**（キャンセル・途中失敗。作りかけを残さない。FTP の `FtpWriter` が drop でも確定を試みるのと逆）。
 - キャンセル（`cancellation_token`）は `ErrorKind::Other` で中断する（`write_all` が再試行する `Interrupted` は使わない）。
 - 上書きは**古いものを退避名（`aside_name`: `<名前>.nextfiler-<PID>.bak`）へ改名してから本来の名前で書き、確定したら退避を消す**（`Replacement::Aside`）。端末によっては同じフォルダーに同名のオブジェクトを作らせない（実機 A208SH = Android の MTP で実測: 同名で作り始めると書き込みが `E_FAIL` で拒まれ、元のファイルだけが残った）ため、古いものが同じ名前で居るうちに作り始めてはいけない。
-  - 書き込みが失敗・キャンセルされたら（`flush` 無しの drop を含む）退避名を元の名前へ戻す。退避を消せなかったときは警告ログだけで成功を返す（新しい中身は正しい名前で確定している。`.bak` が残る）。
+  - 書き込みが失敗・キャンセルされたら（`flush` 無しの drop を含む）退避名を元の名前へ戻し、パス → ID の記録も元のオブジェクトへ戻す（戻さないと、親が列挙済みのまま名前だけ消えていて、元のファイルを不在と答える）。戻せなければ親の「列挙済み」を外す。退避を消せなかったときは警告ログだけで成功を返す（新しい中身は正しい名前で確定している。`.bak` が残る）。
   - 改名を受け付けない端末（`Unsupported`）では、同名を許す端末とみなして「同名で作って確定してから古いものを消す」に降りる（`Replacement::Alongside`）。
   - **どちらの道でも、新しい中身が確定する前に元のファイルを消さない。** 一時名で書いて「旧を消してから改名」する形は、改名を拒む端末で元を消してから失敗するので採らない（セルフレビューで指摘）。
   - アプリが退避の途中で落ちると `.bak` が残る（名前から元が分かる）。
@@ -122,7 +122,7 @@ WPD のオブジェクトは MTP のオブジェクトハンドル由来の不�
 | --- | --- |
 | 読み取り | `IPortableDeviceResources::GetStream`（`WPD_RESOURCE_DEFAULT`）のストリームを `WpdReader` で包み、`SessionLease` で 1 本占有する。切断（`NotConnected`）ならセッションをプールへ戻さない |
 | 改名 | `WPD_OBJECT_ORIGINAL_FILE_NAME` の書き換え。続けて表示名（`WPD_OBJECT_NAME`）も揃える（拒まれても無視）。デバイスが実名の書き換えを拒めば `Unsupported`。プロパティ単位の失敗も `VT_ERROR` から拾う |
-| 削除 | デバイスにごみ箱は無い。通常の削除は `ConnectionFileSystem` の既定どおり仮想ごみ箱へ退避される（取り消し可）。デバイス上の削除そのものはフォルダーなら配下ごとで、再帰削除を受け付けないデバイスでは配下を先に 1 件ずつ消す。ストレージそのものは `Unsupported` |
+| 削除 | `IPortableDeviceContent::Delete` は項目単位で拒んでも呼び出し全体は `S_FALSE`（windows-rs では `Ok`）で返るので、結果の集合の `VT_ERROR` を読んで失敗を返す（`item_codes` / `first_item_error`）。デバイスにごみ箱は無い。通常の削除は `ConnectionFileSystem` の既定どおり仮想ごみ箱へ退避される（取り消し可）。デバイス上の削除そのものはフォルダーなら配下ごとで、再帰削除を受け付けないデバイスでは配下を先に 1 件ずつ消す。ストレージそのものは `Unsupported` |
 | 空フォルダーの削除（`remove_empty_dir`） | 子が 1 つでもあれば消さない（`DirectoryNotEmpty`）。ストレージは `Unsupported` |
 | コピー・移動 | **ネイティブ転送を opt-in しない**（`supports_native_transfer` は `false`）。`IPortableDeviceContent::Copy` / `Move` に対応するデバイスは少なく Android の MTP は受け付けないため、同一デバイス内も共通層のクロス FS ストリーミング（copy=download+upload、move=copy+delete）に任せる |
 | 日時変更 | 非対応（`timestamp_change_support` は既定の `None`）。プロパティダイアログの日時フィールドは無効になる（[プロパティ](../ui/dialogs/properties.md)の対応表） |
@@ -137,7 +137,7 @@ WPD のオブジェクトは MTP のオブジェクトハンドル由来の不�
 | HRESULT | `AppError` |
 | --- | --- |
 | `ERROR_NOT_FOUND` / `ERROR_FILE_NOT_FOUND` / `ERROR_PATH_NOT_FOUND` | `PathNotFound`（キャッシュの ID が古かったときもこれになり、引き直しの合図になる） |
-| プロパティ単位の `ERROR_NOT_FOUND`（名前の 2 つが揃って） | **名前の読めないオブジェクト**（`WpdObjectKind::Unreadable`、`is_unreadable`）。一覧には出さない。本当に消えたハンドルか、画面ロック中で読めないだけの実在物かは区別できないので、**不在の根拠にしない**——これを含む列挙ではその親を「列挙済み」にせず、`object()` は `PathNotFound` でなく `Io` を返す。実機 A208SH の画面ロック中に DCIM の子 5 件で実測（ID と種別だけが返り、並べると名前の代わりに ID が出て、開くと `ERROR_DEVICE_UNREACHABLE` まで待たされた。ロック解除と抜き差しの後は同じ 5 件が名前付きで返った） |
+| プロパティ単位の `ERROR_NOT_FOUND`（名前の 2 つが揃って） | **名前の読めないオブジェクト**（`WpdObjectKind::Unreadable`、`is_unreadable`）。一覧には出さない。本当に消えたハンドルか、画面ロック中で読めないだけの実在物かは区別できないので、**不在の根拠にしない**——これを含む列挙ではその親を「列挙済み」にせず、名前が見つからなくても読めない子が残っていれば `PathNotFound` でなく判定不能の `Io` を返し（`try_exists` が実在物を不在と答えない）、`object()` も `Io` を返す。実機 A208SH の画面ロック中に DCIM の子 5 件で実測（ID と種別だけが返り、並べると名前の代わりに ID が出て、開くと `ERROR_DEVICE_UNREACHABLE` まで待たされた。ロック解除と抜き差しの後は同じ 5 件が名前付きで返った） |
 | `E_NOTIMPL` / `ERROR_NOT_SUPPORTED` | `Unsupported` |
 | `ERROR_ALREADY_EXISTS` / `ERROR_FILE_EXISTS` | `AlreadyExists` |
 | `E_ACCESSDENIED` / `ERROR_ACCESS_DENIED` | `PermissionDenied` |

@@ -262,7 +262,7 @@ impl ConnectionProvider for WpdProvider {
             }
             Err(e) => {
                 if let Some(r) = replacement {
-                    undo_replacement(session, r, base_name);
+                    undo_replacement(session, r, base_name, &self.cache, &path);
                 }
                 return Err(e);
             }

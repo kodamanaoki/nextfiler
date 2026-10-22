@@ -35,7 +35,7 @@ use crate::domain::connection_provider::SessionLease;
 use crate::domain::error::AppError;
 use std::fs::File;
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -113,19 +113,39 @@ pub(crate) fn finish_replacement<S: UploadDevice + ?Sized>(device: &S, replaceme
     }
 }
 
-/// 上書きを取りやめたとき: 退避していたら元の名前へ戻す。
+/// 上書きを取りやめたとき: 退避していたら元の名前へ戻し、`path` の記録を元のオブジェクトへ
+/// 戻す。
+///
+/// 退避の時点で `path` の記録は消してあるが、親は「列挙済み」のまま残る。記録を戻さないと、
+/// 次の解決が「列挙済みの親に名前が無い」で `PathNotFound` を返し、元の名前へ戻した実在の
+/// ファイルを不在と答える（PR #2753 のレビュー）。戻せなかったら親の「列挙済み」も外して、
+/// 次の解決で列挙し直させる。
 pub(crate) fn undo_replacement<S: UploadDevice + ?Sized>(
     device: &S,
     replacement: Replacement,
     name: &str,
+    cache: &Mutex<ObjectIdCache>,
+    path: &Path,
 ) {
-    if let Replacement::Aside(old) = replacement
-        && let Err(e) = device.rename(&old, name)
-    {
-        log::warn!(
-            "WPD: could not restore {old} from {:?} to {name:?}: {e}",
-            aside_name(name)
-        );
+    let old = match replacement {
+        Replacement::Aside(old) => match device.rename(&old, name) {
+            Ok(()) => old,
+            Err(e) => {
+                log::warn!(
+                    "WPD: could not restore {old} from {:?} to {name:?}: {e}",
+                    aside_name(name)
+                );
+                if let Ok(mut cache) = cache.lock() {
+                    cache.forget_listing_of_parent(path);
+                }
+                return;
+            }
+        },
+        // 改名していないので、古いほうは元の名前のまま居る。
+        Replacement::Alongside(old) => old,
+    };
+    if let Ok(mut cache) = cache.lock() {
+        cache.insert(path, old);
     }
 }
 
@@ -228,7 +248,7 @@ impl<S: UploadDevice> WpdWriter<S> {
                 },
                 Err(e) => {
                     if let Some(r) = replacement {
-                        undo_replacement(lease.get(), r, &target.name);
+                        undo_replacement(lease.get(), r, &target.name, &cache, &target.path);
                     }
                     return Err(e);
                 }
@@ -264,7 +284,13 @@ impl<S: UploadDevice> WpdWriter<S> {
     /// 上書きを取りやめる（退避していれば元の名前へ戻す）。
     fn restore(&mut self) {
         if let Some(r) = self.replacement.take() {
-            undo_replacement(self.lease.get(), r, &self.target.name);
+            undo_replacement(
+                self.lease.get(),
+                r,
+                &self.target.name,
+                &self.cache,
+                &self.target.path,
+            );
         }
     }
 
@@ -400,7 +426,6 @@ fn to_io(e: AppError) -> io::Error {
 mod tests {
     use super::super::object_tree::{ObjectSource, WpdObject};
     use super::*;
-    use std::path::Path;
 
     /// デバイスで起きたことの記録。
     #[derive(Default)]
@@ -549,6 +574,21 @@ mod tests {
                 "delete old-id".into(),
             ]
         );
+    }
+
+    /// 取りやめて元の名前へ戻したら、記録も元のオブジェクトへ戻す（親が列挙済みのままでも
+    /// 元のファイルを「無い」と答えない）。
+    #[test]
+    fn restored_object_is_recorded_again() {
+        let (mut w, _, cache) = writer(Faults::default(), Some(3), Some("old-id"));
+        w.write_all(b"ab").unwrap();
+        drop(w);
+        let got = cache
+            .lock()
+            .unwrap()
+            .resolve(&NoSource, Path::new("/S/a.jpg"))
+            .unwrap();
+        assert_eq!(got.id, "old-id");
     }
 
     /// 確定に失敗したら古いほうを消さず、元の名前へ戻す（元のファイルが元の名前で残る）。
