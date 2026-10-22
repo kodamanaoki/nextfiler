@@ -355,9 +355,10 @@ pub fn transferred_identity_key(
     dest_boundary: &Path,
 ) -> Option<String> {
     // MEGA（#2536）も組めない: 境界パスの区間はノードハンドルで、`rel_dir` と名前は表示名。
-    // writer は新ハンドルを報告しないので、合成すると `/<h>/report.txt` という実在しないキーになる。
-    // **フラット ID と違い、MEGA 内の移動ではキー（親の連鎖）が変わる**のでタグは追従しない
-    // （旧キーに残る）。ネイティブ移動が実宛先を報告するようになるまでの既知の制限。
+    // ストリーミング転送の実績は `/<連鎖>/<名前>` という合成パスなので、ここで組むと
+    // `/<h>/report.txt` という実在しないキーになる。同一 FS 内のネイティブ移動（実宛先が
+    // ハンドルで返る）は [`natively_moved_identity_key`] が扱う。ここ（ストリーミング・コピー）は
+    // 従来どおり組めない。
     if matches!(
         dest_dir,
         VirtualPath::GoogleDrive { .. }
@@ -384,6 +385,49 @@ pub fn transferred_identity_key(
         target = target.join(seg)?;
     }
     Some(target.join(&name)?.to_canonical_url())
+}
+
+/// 同一 FS 内の**ネイティブ移動**で宛先に着いた実体の同一性キー（#2755）。導けないなら `None`。
+///
+/// MEGA の移動（`m`）はノードのハンドルを変えない。ジョブが報告する実宛先は
+/// `/<宛先の連鎖>/<元のハンドル>` で、そのまま一覧の行が導くキー（`identity_key_of`）になる。
+/// `rel_dir` は実宛先が連鎖ごと持っているので使わない。
+///
+/// ストリーミング転送（別 FS インスタンスから）の実績も `/<連鎖>/<名前>` の形で、`Document` の
+/// ような 8 文字英数字の名前はハンドルと形で区別できない。**ネイティブ着地かどうかは呼び出し側が
+/// 出所 FS と宛先 FS の同一性で決める**こと。ここでは最後の区間がハンドルの形かだけを見る。
+///
+/// MEGA 以外は [`transferred_identity_key`] に委譲する（挙動不変）。
+pub fn natively_moved_identity_key(
+    dest_dir: &VirtualPath,
+    rel_dir: &[String],
+    dest_boundary: &Path,
+) -> Option<String> {
+    if !matches!(dest_dir, VirtualPath::Mega { .. }) {
+        return transferred_identity_key(dest_dir, rel_dir, dest_boundary);
+    }
+    let tail = dest_boundary
+        .to_string_lossy()
+        .rsplit(['/', '\\'])
+        .find(|seg| !seg.is_empty())?
+        .to_string();
+    if !looks_like_mega_handle(&tail) {
+        return None;
+    }
+    Some(
+        dest_dir
+            .sibling_from_fs_path(dest_boundary)
+            .to_canonical_url(),
+    )
+}
+
+/// MEGA のノードハンドルの形（8 文字、ASCII 英数字・`-`・`_`）。
+/// `infrastructure/mega_filesystem/path.rs` の `is_handle` と同じ規則（層方向のため複製）。
+fn looks_like_mega_handle(text: &str) -> bool {
+    text.len() == 8
+        && text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
 /// リネーム後の同一性キー（#1319）。導けないなら `None`。
@@ -1334,6 +1378,52 @@ mod tests {
                 Path::new("/AbCd1234/sub/report.txt")
             ),
             None
+        );
+    }
+
+    /// ネイティブ移動の実宛先（`/<連鎖>/<元のハンドル>`）は、一覧の行が導くキーと一致する（#2755）。
+    #[test]
+    fn natively_moved_identity_key_into_mega_uses_the_landed_chain() {
+        let dest = VirtualPath::from_string("mega://alice@example.com/DIRB0002");
+        let expected = identity_key_of(&dest, "a.txt", Path::new("/DIRB0002/FILE0001"))
+            .expect("行のキーは導ける");
+        let key = natively_moved_identity_key(&dest, &[], Path::new("/DIRB0002/FILE0001"));
+        assert_eq!(key.as_deref(), Some(expected.as_str()));
+        assert_eq!(
+            natively_moved_identity_key(
+                &dest,
+                &["sub".to_string()],
+                Path::new("/DIRB0002/FILE0001")
+            ),
+            Some(expected)
+        );
+    }
+
+    /// 最後の区間が名前の形（ストリーミングの合成パス）なら組まない（#2755）。
+    #[test]
+    fn natively_moved_identity_key_rejects_a_name_shaped_tail() {
+        let dest = VirtualPath::from_string("mega://alice@example.com/DIRB0002");
+        assert_eq!(
+            natively_moved_identity_key(&dest, &[], Path::new("/DIRB0002/report.txt")),
+            None
+        );
+    }
+
+    /// MEGA 以外は [`transferred_identity_key`] と同じ（#2755）。
+    #[test]
+    fn natively_moved_identity_key_defers_to_the_transfer_rule_outside_mega() {
+        let dest = physical(r"C:\dst");
+        let boundary = Path::new(r"C:\dst\a.txt");
+        assert!(transferred_identity_key(&dest, &[], boundary).is_some());
+        assert_eq!(
+            natively_moved_identity_key(&dest, &[], boundary),
+            transferred_identity_key(&dest, &[], boundary)
+        );
+        let rel = ["sub".to_string()];
+        let nested = Path::new(r"C:\dst\sub\a.txt");
+        assert_eq!(
+            natively_moved_identity_key(&dest, &rel, nested),
+            transferred_identity_key(&dest, &rel, nested)
         );
     }
 

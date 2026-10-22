@@ -764,10 +764,12 @@ fn move_into_the_same_parent_reports_an_unchanged_chain() {
 /// タグが移動前のキーに取り残される。
 #[test]
 fn move_reports_the_landing_even_if_the_rename_after_it_fails() {
-    let m = Mega::new(&tree_nodes(), |command, url| match command["a"].as_str()? {
-        // EACCESS。再試行の対象にならない失敗。
-        "a" => Some("[-11]".to_string()),
-        _ => standard(command, url),
+    let m = Mega::new(&tree_nodes(), |command, url| {
+        match command["a"].as_str()? {
+            // EACCESS。再試行の対象にならない失敗。
+            "a" => Some("[-11]".to_string()),
+            _ => standard(command, url),
+        }
     });
     let fs = fs_of(&m);
     let (outcome, result) = move_with(

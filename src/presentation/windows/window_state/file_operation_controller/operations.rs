@@ -1164,7 +1164,7 @@ impl FileOperationController {
         // タグ追従（#1319）も同じ項目列から。出所のキーは境界形へ落とす前に確定した表
         // （`tag_keys`）から（完了通知が返すのは FS 境界パスで、そこから正規 URL は
         // 復元できない, #2069）。
-        let follow = Self::transfer_tag_follow(state, is_move, &sources, &dest, tag_keys);
+        let follow = Self::transfer_tag_follow(state, is_move, &sources, &dest, &dest_fs, tag_keys);
         // 転送の振る舞い（アクセス権 #1583 / フォルダーの更新日時 #1486 / 無人モード #1448）は
         // 投入の直前に設定から解く。**借用を閉じてから**渡す——`with_job_manager_history` の
         // クロージャの中で config を読み直すと、同じ操作の途中で設定を読む場所が 2 つになる。
@@ -1377,6 +1377,7 @@ impl FileOperationController {
         is_move: bool,
         sources: &[TransferSource],
         dest: &VirtualPath,
+        dest_fs: &std::sync::Arc<dyn crate::domain::FileSystem>,
         tag_keys: TagSourceKeys,
     ) -> Option<crate::application::tag_follow::TagFollowPlan> {
         let store = state.ui.tags.store()?;
@@ -1389,6 +1390,7 @@ impl FileOperationController {
                 is_move,
                 sources,
                 dest.clone(),
+                Some(dest_fs.clone()),
                 tag_keys,
             ),
         )
