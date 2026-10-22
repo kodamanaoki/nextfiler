@@ -15,6 +15,9 @@
 //! cargo test --lib mega_filesystem::live_server_test -- --ignored --nocapture --test-threads=1
 //! ```
 //!
+//! `*` を渡すと**登録済みの MEGA 接続がちょうど 1 つならそれ**を使う（`resolve("")` と同じ規則。
+//! 複数あれば曖昧として失敗する）。ログイン名をコマンド行に書かずに済む。
+//!
 //! 環境変数が未設定なら**テストは何も検証せずに成功で抜ける**。
 //!
 //! # 触るのは自分で作ったフォルダーの中だけ
@@ -36,11 +39,13 @@ use std::time::Duration;
 /// 境界を何本も越える）。端数を付けて最後のチャンクが半端になるようにする。
 const MULTI_CHUNK_LEN: usize = 5 * 1024 * 1024 + 123;
 
-/// 環境変数からログイン名を読む。無ければ `None`（テストはスキップ）。
+/// 環境変数からログイン名を読む。無ければ `None`（テストはスキップ）。`*` は空のログイン名
+/// （登録済みの唯一の接続）に読み替える。
 fn login_from_env() -> Option<String> {
     std::env::var("NEXTFILER_MEGA_LOGIN")
         .ok()
         .filter(|s| !s.trim().is_empty())
+        .map(|s| if s.trim() == "*" { String::new() } else { s })
 }
 
 /// 環境変数が無ければ呼び出し側がスキップする。
