@@ -613,7 +613,10 @@ pub enum TagFollowPlan {
         /// パスが FS を跨いで重なることが無い。
         rel_dirs: HashMap<PathBuf, Vec<String>>,
         /// 宛先の FS。ネイティブ着地（出所 FS と同一インスタンス、#2755）の判定用。`None` は
-        /// ネイティブ着地を追わない。`Arc<dyn FileSystem>` は `Debug` を持たないので `SourceFs` で持つ。
+        /// ネイティブ着地を追わない——本番の入口（[`TagFollowPlan::from_transfer_sources`]）は
+        /// 必ず `Some` を入れる（引数を `Option` にしないのは、そこで `None` を渡すと MEGA 内の
+        /// 移動の追従だけが黙って止まり、テストでは見えないため）。`None` はテストが直に組む計画だけ。
+        /// `Arc<dyn FileSystem>` は `Debug` を持たないので、FS を番地で表示する既存の `SourceFs` で持つ。
         dest_fs: Option<crate::application::job_manager::SourceFs>,
     },
     /// 単一リネーム。成功が条件で、実績があればその実名を使う（#2353）。ローカルは衝突回避で
@@ -661,7 +664,7 @@ impl TagFollowPlan {
         is_move: bool,
         sources: &[crate::domain::file_system::TransferSource],
         dest_dir: VirtualPath,
-        dest_fs: Option<Arc<dyn FileSystem>>,
+        dest_fs: Arc<dyn FileSystem>,
         tag_keys: TagSourceKeys,
     ) -> Self {
         Self::Transfer {
@@ -673,7 +676,7 @@ impl TagFollowPlan {
                 .filter(|s| !s.rel_dir.is_empty())
                 .map(|s| (s.path.clone(), s.rel_dir.clone()))
                 .collect(),
-            dest_fs: dest_fs.map(crate::application::job_manager::SourceFs),
+            dest_fs: Some(crate::application::job_manager::SourceFs(dest_fs)),
         }
     }
 
@@ -910,8 +913,11 @@ fn batch_rename_changes(
 /// `None` を返した項目は宛先を導けないので対象外（複製で `dest_dirs` に無い項目など）。
 ///
 /// `landed_natively` は出所 FS から見て、その項目の実績の宛先がネイティブ移動の着地かを返す
-/// （#2755。出所 FS と宛先 FS が同一インスタンスのとき真）。真かつ移動なら宛先キーを
-/// [`natively_moved_identity_key`] で組む。
+/// （#2755）。判定しているのは**出所 FS と宛先 FS が同一インスタンスか**だけで、ジョブの経路選択
+/// （`use_native_transfer`）にある `supports_native_transfer` は見ない。両者が一致するのは、
+/// 宛先が MEGA（常に `supports_native_transfer = true`）のときに限ってこの述語が効くから——MEGA
+/// 以外の宛先は [`natively_moved_identity_key`] が従来の規則へ委譲するので、述語の真偽で結果が
+/// 変わらない。真かつ移動なら宛先キーを `natively_moved_identity_key` で組む。
 ///
 /// 第 2 要素は項目ごとの変更件数 `(出所, 件数)`（#2496）。規約は [`batch_rename_changes`] と
 /// 同じ——実績と同順・同数で、対象外の項目は 0。実績の列が壊れていて追従しないときは空。

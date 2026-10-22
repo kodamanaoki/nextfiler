@@ -1390,7 +1390,7 @@ impl FileOperationController {
                 is_move,
                 sources,
                 dest.clone(),
-                Some(dest_fs.clone()),
+                dest_fs.clone(),
                 tag_keys,
             ),
         )
@@ -19019,9 +19019,19 @@ mod tests {
             .get(job)
             .cloned()
             .expect("タグを付けた項目を運ぶので追従の計画が登録される");
-        let crate::application::tag_follow::TagFollowPlan::Transfer { sources, .. } = plan else {
+        let crate::application::tag_follow::TagFollowPlan::Transfer {
+            sources, dest_fs, ..
+        } = plan
+        else {
             panic!("転送の追従計画は Transfer");
         };
+        // 計画の宛先 FS はジョブへ渡す宛先 FS そのもの（#2755）。ここが `None` や別の FS だと、
+        // MEGA 内の移動のタグ追従だけが黙って止まる（追従側のテストは計画を直に組むので見えない）。
+        let dest_fs = dest_fs.expect("投入した転送の追従計画は宛先 FS を持つ（#2755）");
+        assert!(
+            is_same_filesystem(dest_fs.0.as_ref(), pt.dest_fs.as_ref()),
+            "追従計画の宛先 FS は Undo 文脈（＝ジョブ）の宛先 FS と同じインスタンス"
+        );
         (pt.src_fs.clone(), sources)
     }
 

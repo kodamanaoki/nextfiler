@@ -696,6 +696,30 @@ fn move_reports_the_landing_as_the_destination_chain_with_the_same_handle() {
     );
 }
 
+/// 宛先の最後の区間が**名前で**解けた場合も、実宛先はツリー上のハンドルの連鎖で返す。8 文字の
+/// 名前（`Document`）はハンドルと形が同じなので、呼び出し側の綴りを写すと実在しない連鎖
+/// （`/DIRB0002/Document/FILE0001`）をタグの追従が本物と取り違える。
+#[test]
+fn move_reports_the_tree_chain_even_if_the_destination_was_named() {
+    let mut nodes = tree_nodes();
+    nodes.push(folder("DOCU0004", DOCS_B, "Document"));
+    let m = Mega::new(&nodes, standard);
+    let fs = fs_of(&m);
+    let (outcome, result) = move_with(
+        &fs,
+        OverwriteChoice::Cancel,
+        "/FILE0001",
+        "/DIRB0002/Document",
+        None,
+    );
+    result.unwrap();
+    assert_eq!(outcome.dests.len(), 1);
+    assert_eq!(
+        outcome.dests[0].dest,
+        PathBuf::from("/DIRB0002/DOCU0004/FILE0001")
+    );
+}
+
 /// 非 partial 版（`move_items`）も同じ実宛先を返す。片方だけ空だと、呼ぶ経路で追従が割れる。
 #[test]
 fn move_items_returns_the_same_landing_as_the_partial_version() {

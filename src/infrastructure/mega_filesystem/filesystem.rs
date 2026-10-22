@@ -507,9 +507,19 @@ impl MegaFileSystem {
                         tree.apply_move(&source.handle, &target.handle);
                     });
                 }
+                // 実宛先は**ツリー上の祖先から**組む。呼び出し側の `dest` を写すと、最後の区間が
+                // 名前や後継（上書きで置き換わった旧ハンドル）で解けた宛先では、実在しない連鎖
+                // （`/<親>/Document/<h>`）を報告してしまう——8 文字の名前はハンドルと形が同じで、
+                // タグの追従が見分けられない。`with_tree` は通さない（TTL 切れの取り直しに失敗すると、
+                // もう動いた項目の実績を落とす）——手元のツリーは直前の `apply_move` で更新済み。
+                let at = lock(&self.tree)
+                    .as_ref()
+                    .and_then(|tree| tree.handle_chain(&source.handle))
+                    .map(|chain| boundary_from_chain(&chain))
+                    .unwrap_or_else(|| child_boundary(&dest_norm, &source.handle));
                 landed.push(TransferDest {
                     src: src.to_path_buf(),
-                    dest: child_boundary(&dest_norm, &source.handle),
+                    dest: at,
                     overwrote: overwriting.is_some(),
                 });
                 if source.name.as_deref() != Some(final_name.as_str()) {
