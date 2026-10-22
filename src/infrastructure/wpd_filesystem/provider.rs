@@ -165,6 +165,8 @@ impl ConnectionProvider for WpdProvider {
     ///
     /// 開けないとき、不在系（抜かれた後の PnP ID）は [`AppError::DeviceNotConnected`] へ寄せる
     /// ——`PathNotFound` のまま返すと、`try_exists` が「その場所は無い」と表明してしまう。
+    /// 占有中・応答なし（他のアプリが開いている・画面ロック中）は
+    /// [`AppError::DeviceUnresponsive`]（#2760。写像は `WpdSession::open`）。
     ///
     /// 開けたらパス → ID の記録を捨てる。MTP のオブジェクトハンドルはセッションをまたいで保たれる
     /// 保証が無く（Android は接続ごとに振り直す）、抜き差し前の ID が**実在する別のオブジェクト**を
@@ -176,13 +178,7 @@ impl ConnectionProvider for WpdProvider {
         _credential: Option<&Credential>,
         _timeout: Duration,
     ) -> Result<Self::Session, AppError> {
-        let session = WpdSession::open(&self.pnp_id).map_err(|e| match e {
-            AppError::PathNotFound(_) | AppError::Io(_) => {
-                log::warn!("WPD: cannot open {}: {e}", self.pnp_id);
-                AppError::DeviceNotConnected(self.display_name.clone())
-            }
-            other => other,
-        })?;
+        let session = WpdSession::open(&self.pnp_id, &self.display_name)?;
         self.cache().clear();
         Ok(session)
     }

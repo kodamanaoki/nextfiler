@@ -46,10 +46,11 @@ use windows::Win32::Devices::PortableDevices::{
     WPD_OBJECT_PARENT_ID, WPD_OBJECT_SIZE, WPD_RESOURCE_DEFAULT,
 };
 use windows::Win32::Foundation::{
-    E_ACCESSDENIED, E_NOTIMPL, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_DEV_NOT_EXIST,
-    ERROR_DEVICE_NOT_CONNECTED, ERROR_DEVICE_UNREACHABLE, ERROR_FILE_EXISTS, ERROR_FILE_NOT_FOUND,
-    ERROR_GEN_FAILURE, ERROR_NOT_FOUND, ERROR_NOT_READY, ERROR_NOT_SUPPORTED, ERROR_PATH_NOT_FOUND,
-    ERROR_SEM_TIMEOUT, FILETIME, GENERIC_READ, GENERIC_WRITE, PROPERTYKEY, WIN32_ERROR,
+    E_ACCESSDENIED, E_NOTIMPL, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_BUSY,
+    ERROR_DEV_NOT_EXIST, ERROR_DEVICE_NOT_CONNECTED, ERROR_DEVICE_UNREACHABLE, ERROR_FILE_EXISTS,
+    ERROR_FILE_NOT_FOUND, ERROR_GEN_FAILURE, ERROR_NOT_FOUND, ERROR_NOT_READY, ERROR_NOT_SUPPORTED,
+    ERROR_PATH_NOT_FOUND, ERROR_SEM_TIMEOUT, FILETIME, GENERIC_READ, GENERIC_WRITE, PROPERTYKEY,
+    WIN32_ERROR,
 };
 use windows::Win32::Storage::FileSystem::SECURITY_IMPERSONATION;
 use windows::Win32::System::Com::StructuredStorage::{
@@ -228,20 +229,31 @@ impl WpdSession {
     /// 呼び出し側のスレッドが STA（ジョブ・UI）でもオブジェクトが MTA に住むよう、使い捨ての
     /// MTA スレッドで生成して返す（モジュール doc）。STA で生成すると、そのジョブスレッドが
     /// 終わった後にプールから貸し出されたセッションが使えなくなる。
-    pub(crate) fn open(pnp_id: &str) -> Result<Self, AppError> {
+    ///
+    /// 開けないときは [`open_error`] で写す（`name` はその文言に差し込むデバイス名）。
+    pub(crate) fn open(pnp_id: &str, name: &str) -> Result<Self, AppError> {
         let _trace = Trace::new("open", pnp_id);
-        let pnp_id = pnp_id.to_string();
-        std::thread::spawn(move || {
+        let id = pnp_id.to_string();
+        let opened = std::thread::spawn(move || {
             let _com = mta_scope();
-            let id = HSTRING::from(pnp_id.as_str());
+            let id = HSTRING::from(id.as_str());
             match Self::open_with(&id, GENERIC_READ.0 | GENERIC_WRITE.0) {
                 Err(e) if is_access_denied(&e) => Self::open_with(&id, GENERIC_READ.0),
                 other => other,
             }
-            .map_err(map_hresult)
         })
-        .join()
-        .unwrap_or_else(|_| Err(AppError::Io(io::Error::other("WPD: open thread panicked"))))
+        .join();
+        match opened {
+            Ok(Ok(session)) => Ok(session),
+            Ok(Err(e)) => {
+                log::warn!("WPD: cannot open {pnp_id}: {e}");
+                Err(open_error(e, name))
+            }
+            Err(_) => {
+                log::warn!("WPD: open thread panicked: {pnp_id}");
+                Err(AppError::DeviceNotConnected(name.to_string()))
+            }
+        }
     }
 
     fn open_with(id: &HSTRING, access: u32) -> windows::core::Result<Self> {
@@ -881,6 +893,31 @@ pub(crate) fn map_hresult(e: windows::core::Error) -> AppError {
     AppError::Io(io_error_of(e))
 }
 
+/// [`WpdSession::open`] で開けなかったときの写像（#2760）。`name` はデバイス名。
+///
+/// - 占有中・応答なし（`ERROR_BUSY` / `ERROR_DEVICE_UNREACHABLE` / `E_WPD_DEVICE_IS_HUNG` /
+///   `ERROR_SEM_TIMEOUT`）→ `DeviceUnresponsive`。ケーブルはつながっているので、
+///   「つないでください」と案内しない（他のアプリが端末を開いている・画面ロック中）。
+/// - 不在・切断・その他の入出力エラー → `DeviceNotConnected`。`PathNotFound` のまま返すと
+///   `try_exists` が「その場所は無い」と表明してしまう。
+/// - 拒否などそれ以外は [`map_hresult`] のまま。
+fn open_error(e: windows::core::Error, name: &str) -> AppError {
+    let code = e.code();
+    if code == E_WPD_DEVICE_IS_HUNG
+        || [ERROR_BUSY, ERROR_DEVICE_UNREACHABLE, ERROR_SEM_TIMEOUT]
+            .into_iter()
+            .any(|w| code == win32(w))
+    {
+        return AppError::DeviceUnresponsive(name.to_string());
+    }
+    match map_hresult(e) {
+        AppError::PathNotFound(_) | AppError::Io(_) => {
+            AppError::DeviceNotConnected(name.to_string())
+        }
+        other => other,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -905,6 +942,40 @@ mod tests {
     fn not_found_maps_to_path_not_found() {
         let err = map_hresult(windows::core::Error::from_hresult(win32(ERROR_NOT_FOUND)));
         assert!(matches!(err, AppError::PathNotFound(_)), "{err:?}");
+    }
+
+    /// 開けなかった理由で文言を分ける（#2760）。占有中・応答なしは「応答しません」、
+    /// 不在・切断は「接続されていません」、拒否はそのまま。
+    #[test]
+    fn open_failure_splits_unresponsive_from_not_connected() {
+        let open = |code| open_error(windows::core::Error::from_hresult(code), "Pixel 8");
+        for code in [
+            win32(ERROR_BUSY),
+            win32(ERROR_DEVICE_UNREACHABLE),
+            win32(ERROR_SEM_TIMEOUT),
+            E_WPD_DEVICE_IS_HUNG,
+        ] {
+            let err = open(code);
+            assert!(
+                matches!(&err, AppError::DeviceUnresponsive(n) if n == "Pixel 8"),
+                "{code:?} -> {err:?}"
+            );
+        }
+        for code in [
+            win32(ERROR_DEVICE_NOT_CONNECTED),
+            win32(ERROR_DEV_NOT_EXIST),
+            win32(ERROR_FILE_NOT_FOUND),
+            win32(ERROR_GEN_FAILURE),
+            E_WPD_DEVICE_NOT_OPEN,
+        ] {
+            let err = open(code);
+            assert!(
+                matches!(&err, AppError::DeviceNotConnected(n) if n == "Pixel 8"),
+                "{code:?} -> {err:?}"
+            );
+        }
+        let err = open(E_ACCESSDENIED);
+        assert!(matches!(err, AppError::PermissionDenied(_)), "{err:?}");
     }
 
     /// `Delete` が項目単位で拒んだ削除（`VT_ERROR` の失敗コード）を成功にしない。`S_OK` の
@@ -949,7 +1020,7 @@ mod tests {
             return;
         };
         let pnp_id = device.pnp_id.clone();
-        let session = std::thread::spawn(move || WpdSession::open(&device.pnp_id).unwrap())
+        let session = std::thread::spawn(move || WpdSession::open(&device.pnp_id, "live").unwrap())
             .join()
             .unwrap();
         let session = std::thread::spawn(move || {
@@ -1034,7 +1105,7 @@ mod tests {
                 use super::super::transfer::{UploadTarget, WpdWriter};
                 use crate::domain::connection_provider::SessionLease;
                 use std::io::Write;
-                let writer_session = WpdSession::open(&pnp_id).unwrap();
+                let writer_session = WpdSession::open(&pnp_id, "live").unwrap();
                 let mut writer = WpdWriter::new(
                     SessionLease::detached(writer_session),
                     UploadTarget {
