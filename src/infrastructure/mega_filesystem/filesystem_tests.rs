@@ -667,6 +667,128 @@ fn move_with_a_different_destination_name_renames() {
     assert_eq!(m.sent("a").len(), 2);
 }
 
+/// 移動は実宛先を `/<宛先の連鎖>/<元のハンドル>` で返す（#2755）。`m` はハンドルを変えないので、
+/// タグの追従はこの連鎖で宛先キーを組む。空を返すと宛先キーが決まらず、タグが旧キーに残る。
+#[test]
+fn move_reports_the_landing_as_the_destination_chain_with_the_same_handle() {
+    let m = mega();
+    let fs = fs_of(&m);
+    let (outcome, result) = move_with(
+        &fs,
+        OverwriteChoice::Cancel,
+        "/DIRA0001/SUBC0003",
+        "/DIRB0002",
+        None,
+    );
+    result.unwrap();
+    assert_eq!(
+        outcome.dests,
+        vec![TransferDest {
+            src: PathBuf::from("/DIRA0001/SUBC0003"),
+            dest: PathBuf::from("/DIRB0002/SUBC0003"),
+            overwrote: false,
+        }]
+    );
+    // 報告した実宛先がそのまま引ける（合成した名前のパスではない）。
+    assert_eq!(
+        fs.get_item(Path::new("/DIRB0002/SUBC0003")).unwrap().name,
+        "sub"
+    );
+}
+
+/// 非 partial 版（`move_items`）も同じ実宛先を返す。片方だけ空だと、呼ぶ経路で追従が割れる。
+#[test]
+fn move_items_returns_the_same_landing_as_the_partial_version() {
+    let m = mega();
+    let fs = fs_of(&m);
+    let ui = FixedChoice(OverwriteChoice::Cancel);
+    let mut conflict = ConflictResolver::new(&ui, false);
+    let dests = writable(&fs)
+        .move_items(
+            &[PathBuf::from("/FILE0001")],
+            None,
+            None,
+            Path::new("/DIRA0001"),
+            None,
+            &mut conflict,
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        dests,
+        vec![TransferDest {
+            src: PathBuf::from("/FILE0001"),
+            dest: PathBuf::from("/DIRA0001/FILE0001"),
+            overwrote: false,
+        }]
+    );
+}
+
+/// 上書きした移動は `overwrote` を立てる（ジョブ層が上書きとして扱い、記録を可逆にしない）。
+#[test]
+fn move_overwrite_reports_overwrote() {
+    let m = mega();
+    let fs = fs_of(&m);
+    let (outcome, result) = move_with(
+        &fs,
+        OverwriteChoice::Overwrite,
+        "/DIRA0001/FILE0002",
+        "/DIRB0002",
+        None,
+    );
+    result.unwrap();
+    assert_eq!(outcome.dests.len(), 1);
+    assert_eq!(outcome.dests[0].dest, PathBuf::from("/DIRB0002/FILE0002"));
+    assert!(outcome.dests[0].overwrote);
+}
+
+/// 同じ親の中の移動（改名だけ）は連鎖が変わらない。実宛先は出所と同じパスになる。
+#[test]
+fn move_into_the_same_parent_reports_an_unchanged_chain() {
+    let m = mega();
+    let fs = fs_of(&m);
+    let (outcome, result) = move_with(
+        &fs,
+        OverwriteChoice::Cancel,
+        "/DIRA0001/FILE0002",
+        "/DIRA0001",
+        Some(&[Some("z.txt".to_string())]),
+    );
+    result.unwrap();
+    assert_eq!(outcome.dests.len(), 1);
+    assert_eq!(outcome.dests[0].dest, PathBuf::from("/DIRA0001/FILE0002"));
+}
+
+/// 着地のあとの改名が失敗しても、着地した項目は実績に載る。項目はもう宛先に在り、落とすと
+/// タグが移動前のキーに取り残される。
+#[test]
+fn move_reports_the_landing_even_if_the_rename_after_it_fails() {
+    let m = Mega::new(&tree_nodes(), |command, url| match command["a"].as_str()? {
+        // EACCESS。再試行の対象にならない失敗。
+        "a" => Some("[-11]".to_string()),
+        _ => standard(command, url),
+    });
+    let fs = fs_of(&m);
+    let (outcome, result) = move_with(
+        &fs,
+        OverwriteChoice::Cancel,
+        "/FILE0001",
+        "/DIRA0001",
+        Some(&[Some("moved.txt".to_string())]),
+    );
+    assert!(result.is_err(), "改名の失敗は報せる");
+    assert_eq!(m.sent("m").len(), 1);
+    assert_eq!(
+        outcome.dests,
+        vec![TransferDest {
+            src: PathBuf::from("/FILE0001"),
+            dest: PathBuf::from("/DIRA0001/FILE0001"),
+            overwrote: false,
+        }]
+    );
+}
+
 // ─── コピー ──────────────────────────────────────────────────────────
 
 /// ファイルのサーバー側コピーは、**同じノード鍵**をマスター鍵で包み直し、属性を同じ鍵で暗号化し直す。
