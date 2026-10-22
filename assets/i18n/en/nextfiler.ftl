@@ -2766,6 +2766,7 @@ menu-mega-connect = Connect to MEGA(&K)...
 mega-connect-error-title = MEGA Connection Error
 mega-connect-error-failed = Failed to connect: { $message }
 mega-connect-error-otp-required = This account uses two-factor authentication. Enter the 2FA code and connect again.
+mega-connect-error-rejected = The email address, the password, or the two-factor code is incorrect.
 seafile-error-encrypted-library = The encrypted library "{ $name }" cannot be opened (unlocking is not supported)
 # List of items a transfer did not deliver (#1904). Copy and move get separate titles
 # because for a move "not delivered" also implies the item is still at the source.

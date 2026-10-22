@@ -837,7 +837,16 @@ impl ConnectFlow {
                     );
                     inputs.password = Some(result.password);
                 }
-                Err(e @ AppError::AuthenticationError(_)) => show_error(&e),
+                // `MegaConnections::login` が `AuthenticationError` を返すのはサーバーがログインを
+                // 拒否したときだけ。中身は英語の固定文なので、翻訳した文言で知らせる（実機検証で
+                // 日本語の画面に英文がそのまま出ていた）。
+                Err(AppError::AuthenticationError(_)) => {
+                    DialogHelper::show_error_message(
+                        parent,
+                        &crate::fl!("mega-connect-error-title"),
+                        &crate::fl!("mega-connect-error-rejected"),
+                    );
+                }
                 Err(e) => {
                     show_error(&e);
                     return None;

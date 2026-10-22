@@ -2755,6 +2755,7 @@ menu-mega-connect = MEGA に接続(&K)...
 mega-connect-error-title = MEGA 接続エラー
 mega-connect-error-failed = 接続に失敗しました: { $message }
 mega-connect-error-otp-required = このアカウントは 2 段階認証を使っています。2 段階認証コードを入力して、もう一度接続してください。
+mega-connect-error-rejected = メールアドレス、パスワード、または 2 段階認証コードが正しくありません。
 seafile-error-encrypted-library = 暗号化ライブラリ「{ $name }」は開けません (解錠には未対応です)
 # 転送で運ばれなかった項目の一覧（#1904）。コピーと移動で見出しを分けるのは、
 # 移動では「運ばれなかった＝出所に残っている」という含みが増えるため。
