@@ -28,6 +28,7 @@ use crate::infrastructure::sftp_filesystem::SftpConnections;
 use crate::infrastructure::tab_set_repository::TabSetRepository;
 use crate::infrastructure::tag_repository::TagRepository;
 use crate::infrastructure::webdav_filesystem::WebDavConnections;
+use crate::infrastructure::wpd_filesystem::WpdDevices;
 use std::sync::Arc;
 
 /// 起動時にセッションを復元できたクラウド FS。復元できなかったサービスは `None` のまま
@@ -64,6 +65,7 @@ pub struct SharedServices {
     pub s3_connections: Arc<S3Connections>,
     pub seafile_connections: Arc<SeafileConnections>,
     pub mega_connections: Arc<MegaConnections>,
+    pub wpd_devices: Arc<WpdDevices>,
     pub auth_services: Arc<AuthServices>,
     pub history_manager: Arc<HistoryManager>,
     pub registered_folder_manager: Arc<RegisteredFolderManager>,
@@ -175,6 +177,7 @@ impl SharedServices {
         let s3_connections = Arc::new(S3Connections::new());
         let seafile_connections = Arc::new(SeafileConnections::new());
         let mega_connections = Arc::new(MegaConnections::new());
+        let wpd_devices = Arc::new(WpdDevices::new());
 
         // タブの色分け・カスタム名（#1437）。`config.toml` とは別ファイルを持たず、
         // `AppConfig::tab_decorations` から復元する（`folder_views` と同じキー空間）。
@@ -195,6 +198,7 @@ impl SharedServices {
             s3_connections,
             seafile_connections,
             mega_connections,
+            wpd_devices,
             auth_services,
             history_manager,
             registered_folder_manager,

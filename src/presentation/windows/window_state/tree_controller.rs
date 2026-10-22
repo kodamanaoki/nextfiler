@@ -3539,6 +3539,7 @@ mod tests {
         let seafile_connections =
             crate::infrastructure::seafile_filesystem::SeafileConnections::for_test();
         let mega_connections = crate::infrastructure::mega_filesystem::MegaConnections::for_test();
+        let wpd_devices = crate::infrastructure::wpd_filesystem::WpdDevices::for_test();
         let tab_decoration_manager =
             Arc::new(crate::application::tab_decoration_manager::TabDecorationManager::new());
 
@@ -3554,6 +3555,7 @@ mod tests {
             s3_connections.clone(),
             seafile_connections.clone(),
             mega_connections.clone(),
+            wpd_devices.clone(),
             archive_factory.clone_box(),
             Vec::new(),
             tab_decoration_manager.clone(),
@@ -3654,6 +3656,7 @@ mod tests {
                 s3_connections,
                 seafile_connections,
                 mega_connections,
+                wpd_devices,
                 file_operation_notifier: notifier,
                 list_directory_notifier: Arc::new(
                     crate::application::job_manager::NoopListDirectoryNotifier,

@@ -1801,6 +1801,7 @@ mod tests {
         let seafile_connections =
             crate::infrastructure::seafile_filesystem::SeafileConnections::for_test();
         let mega_connections = crate::infrastructure::mega_filesystem::MegaConnections::for_test();
+        let wpd_devices = crate::infrastructure::wpd_filesystem::WpdDevices::for_test();
         let services = WindowServices {
             shared: None,
             job_manager: None,
@@ -1826,6 +1827,7 @@ mod tests {
             s3_connections: s3_connections.clone(),
             seafile_connections: seafile_connections.clone(),
             mega_connections: mega_connections.clone(),
+            wpd_devices: wpd_devices.clone(),
             file_operation_notifier: Arc::new(
                 crate::tests::mocks::service_mock::CapturingFileOperationNotifier::new(),
             ),
@@ -1897,6 +1899,7 @@ mod tests {
             s3_connections.clone(),
             seafile_connections.clone(),
             mega_connections.clone(),
+            wpd_devices.clone(),
             Box::new(
                 crate::infrastructure::archive_filesystem::ArchiveFileSystemFactoryImpl::for_tests(
                 ),
@@ -3568,6 +3571,7 @@ mod tests {
             state.services.s3_connections.clone(),
             state.services.seafile_connections.clone(),
             state.services.mega_connections.clone(),
+            state.services.wpd_devices.clone(),
             Box::new(
                 crate::infrastructure::archive_filesystem::ArchiveFileSystemFactoryImpl::for_tests(
                 ),

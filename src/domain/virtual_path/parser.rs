@@ -104,6 +104,14 @@ impl VirtualPath {
                 .collect();
             return Self::PCloud { segments };
         }
+        // WPD（MTP/PTP デバイス、#1401）。ポートも認証も無く `RemoteFamily` の形に合わないため、
+        // `REMOTE_SCHEMES` には入れず独自の接頭辞として扱う。綴りは大文字小文字を区別しない。
+        if let Some(rest) = strip_prefix_ignore_ascii_case(path_str, "wpd://")
+            && let Some(vp) = parse_wpd(rest)
+        {
+            debug!("[VirtualPath::from_string] → Wpd branch");
+            return vp;
+        }
         // 接続型スキーム（SFTP / FTP / WebDAV / S3 / Seafile / MEGA）。綴りと系統の対応は
         // `REMOTE_SCHEMES` が単一ソース。`://` まで含めて比較するため、`ftp` と `ftps` のように
         // 一方が他方の接頭になる綴りでも互いに一致せず、表の順序に依存しない。
@@ -801,6 +809,41 @@ fn parse_mega(rest: &str) -> VirtualPath {
         user: authority.trim().to_lowercase(),
         path: format!("/{}", segments.join("/")),
     }
+}
+
+/// 先頭が `prefix`（ASCII。大文字小文字を区別しない）なら、その後ろを返す。
+fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = s.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix)
+        .then(|| &s[prefix.len()..])
+}
+
+/// `wpd://` を除いた本体 `<デバイス名>[/パス]` を `VirtualPath::Wpd` へ解析する（#1401）。
+///
+/// - デバイス名は最初の `/` か `\` まで。パーセントデコードする（空白は生でも `%20` でもよい）。
+///   空なら `None`（`wpd://` だけの入力は不正な URL として他の分岐に任せる）
+/// - パスは `\` を `/` に直し、空の区間を捨てて `/` を前置する。`wpd://dev` と `wpd://dev/` は
+///   どちらもルート `/`
+fn parse_wpd(rest: &str) -> Option<VirtualPath> {
+    let (device_raw, path_raw) = match rest.find(['/', '\\']) {
+        Some(pos) => (&rest[..pos], &rest[pos..]),
+        None => (rest, ""),
+    };
+    let device = decode_segment(device_raw);
+    if device.is_empty() {
+        return None;
+    }
+    let segments: Vec<String> = path_raw
+        .split(['/', '\\'])
+        .filter(|seg| !seg.is_empty())
+        .map(decode_segment)
+        .collect();
+    let path = if segments.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}", segments.join("/"))
+    };
+    Some(VirtualPath::Wpd { device, path })
 }
 
 /// URL パスセグメントをパーセントデコードする。`%21`→`!`、`%20`→スペース等。

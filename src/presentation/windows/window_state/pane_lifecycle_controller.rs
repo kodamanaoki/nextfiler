@@ -27,6 +27,7 @@ impl PaneLifecycleController {
                 let s3_connections = state.services.s3_connections.clone();
                 let seafile_connections = state.services.seafile_connections.clone();
                 let mega_connections = state.services.mega_connections.clone();
+                let wpd_devices = state.services.wpd_devices.clone();
                 let factory = state.services.archive_factory.clone_box();
                 let providers = state.services.archive_providers.clone();
                 let mut pane = crate::presentation::components::pane::Pane::new(
@@ -41,6 +42,7 @@ impl PaneLifecycleController {
                     s3_connections,
                     seafile_connections,
                     mega_connections,
+                    wpd_devices,
                     factory,
                     providers,
                     state.services.tab_decoration_manager.clone(),

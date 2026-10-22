@@ -1198,6 +1198,7 @@ mod tests {
                 VirtualPath::S3 { .. } => "S3",
                 VirtualPath::Seafile { .. } => "Seafile",
                 VirtualPath::Mega { .. } => "Mega",
+                VirtualPath::Wpd { .. } => "Wpd",
                 VirtualPath::Search { .. } => "Search",
                 VirtualPath::TagQuery { .. } => "TagQuery",
             }

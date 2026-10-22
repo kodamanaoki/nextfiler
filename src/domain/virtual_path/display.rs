@@ -299,6 +299,22 @@ impl VirtualPathDisplay for VirtualPath {
                 let scheme = remote_scheme_name(RemoteFamily::Mega, true);
                 format!("{}://{}{}", scheme, user, encoded_path)
             }
+            Self::Wpd { device, path } => {
+                // デバイス名もセグメントとして符号化する（空白・日本語・括弧を含みうる）。
+                // パスは WebDAV / Seafile と同じくセグメントごとにエンコードする。
+                let encoded_path = path
+                    .split('/')
+                    .map(|seg| {
+                        if seg.is_empty() {
+                            String::new()
+                        } else {
+                            encode_segment(seg)
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("/");
+                format!("wpd://{}{}", encode_segment(device), encoded_path)
+            }
             Self::Search { base, query } => {
                 // base 自身がクエリを持つ（`?e=xxxx` を保持する SharePoint / OneDrive の
                 // 共有リンク、クエリ付き Dropbox URL、入れ子の search://）と、生の `?` が
@@ -406,6 +422,7 @@ impl VirtualPathDisplay for VirtualPath {
                     "cloud://" => Some("Cloud Drives"),
                     "sync://" => Some("Synced folders"),
                     "wsl://" => Some("WSL"),
+                    "devices://" => Some("Devices"),
                     "tag://" => Some("Tags"),
                     _ => None,
                 };
@@ -585,6 +602,8 @@ impl VirtualPathDisplay for VirtualPath {
                 let scheme = remote_scheme_name(RemoteFamily::Mega, true);
                 format!("{}://{}{}", scheme, user, path)
             }
+            // WPD も path はデコード済みのためそのまま表示する（デバイス名も生のまま）。
+            Self::Wpd { device, path } => format!("wpd://{}{}", device, path),
             // 検索ロケーションは正規 URL をそのまま表示する。アドレスバーで Enter
             // したとき from_string で復元して同じ検索を再実行できる（round-trip 保証）。
             Self::Search { .. } => self.to_canonical_url(),

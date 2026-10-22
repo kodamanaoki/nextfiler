@@ -54,6 +54,11 @@ const ARCHIVE_URL_PREFIX: &str = "archive://";
 /// 判定・生成・ドキュメントのすべてで 2 つの綴りの対応表を持つことになる。
 pub const TAG_URL_PREFIX: &str = "tag://";
 
+/// 「デバイス」セクション見出し（`devices://`, #1401）の疑似パス。`Physical` の疑似ルートで、
+/// 子は WPD デバイス（[`VirtualPath::Wpd`]）。[`VirtualPath::Wpd`] のルートの親でもあるので
+/// domain に置く（infrastructure の `DEVICES_ROOT_PATH` がこの定数をそのまま使う）。
+pub const DEVICES_URL_PREFIX: &str = "devices://";
+
 /// Dropbox Web のホスト部。[`DROPBOX_HOME_URL`] の前半で、両者の関係は
 /// `dropbox_home_url_is_the_host_plus_home` が縛る（片方だけを書き換えると、ホストのみの URL を
 /// ルートへ潰す判定が別のホストを見る）。
@@ -353,6 +358,14 @@ pub enum VirtualPath {
     ///
     /// 例: Mega { user: "alice@example.com".into(), path: "/AbCd1234/EfGh5678".into() }
     Mega { user: String, path: String },
+    /// WPD（MTP/PTP）デバイス上のパス（#1401）。`wpd://<デバイス名>/<ストレージ>/…`。
+    ///
+    /// `device` は URL のホスト部＝利用者向けのデバイス名（空白・日本語・` (2)` を含みうる）。
+    /// 照合は大文字小文字を無視する。`path` はデバイス内パスで、必ず `/` 始まり・`/` 区切り
+    /// （ルートは `/`）。ポートも認証も無いので接続型の `RemoteFamily` には入れない。
+    ///
+    /// 例: Wpd { device: "Pixel 8".into(), path: "/内部共有ストレージ/DCIM".into() }
+    Wpd { device: String, path: String },
     /// 検索結果のロケーション（#482）。
     /// base: 検索対象のルート（検索を開始したフォルダー）
     /// query: 検索条件
@@ -496,6 +509,17 @@ impl PartialEq for VirtualPath {
                     secure: s2,
                 },
             ) => h1 == h2 && p1 == p2 && u1 == u2 && pa1 == pa2 && s1 == s2,
+            // デバイス名は大文字小文字を区別しない（`WpdDevices::resolve` の照合と同じ）。
+            (
+                Self::Wpd {
+                    device: d1,
+                    path: p1,
+                },
+                Self::Wpd {
+                    device: d2,
+                    path: p2,
+                },
+            ) => d1.eq_ignore_ascii_case(d2) && p1 == p2,
             (
                 Self::Mega {
                     user: u1,
@@ -818,6 +842,11 @@ impl VirtualPath {
         matches!(self, Self::Mega { .. })
     }
 
+    /// WPD デバイス（`wpd://`、#1401）かどうか
+    pub fn is_wpd(&self) -> bool {
+        matches!(self, Self::Wpd { .. })
+    }
+
     /// 書庫ルート（圧縮ファイル自身）か。`internal_path` が文字列として空か `"."`（`./` は含まない。
     /// `parent()` の Archive 枝が元から見ていた集合と同じ）。
     ///
@@ -883,7 +912,8 @@ impl VirtualPath {
             | Self::WebDav { .. }
             | Self::S3 { .. }
             | Self::Seafile { .. }
-            | Self::Mega { .. } => false,
+            | Self::Mega { .. }
+            | Self::Wpd { .. } => false,
         }
     }
 
@@ -922,6 +952,7 @@ impl VirtualPath {
             | Self::S3 { .. }
             | Self::Seafile { .. }
             | Self::Mega { .. }
+            | Self::Wpd { .. }
             | Self::Search { .. }
             // タグ集約はクラウドではない。**中身にクラウド項目が並ぶこと**とは別の話で、
             // ここが真になると「このロケーションはクラウド上にある」を前提にした分岐
@@ -943,7 +974,8 @@ impl VirtualPath {
             | Self::WebDav { .. }
             | Self::S3 { .. }
             | Self::Seafile { .. }
-            | Self::Mega { .. } => true,
+            | Self::Mega { .. }
+            | Self::Wpd { .. } => true,
             Self::Physical(_)
             | Self::Archive { .. }
             | Self::Shell(_)
@@ -982,6 +1014,7 @@ impl VirtualPath {
             | Self::S3 { .. }
             | Self::Seafile { .. }
             | Self::Mega { .. }
+            | Self::Wpd { .. }
             | Self::Physical(_)
             | Self::Archive { .. }
             | Self::Shell(_)
@@ -1007,6 +1040,7 @@ impl VirtualPath {
             | Self::S3 { .. }
             | Self::Seafile { .. }
             | Self::Mega { .. }
+            | Self::Wpd { .. }
             | Self::Search { .. }
             // タグの**付与キー**はフラット ID を採る（#1317）が、それは項目側の話。
             // ロケーションとしての `tag://{id}` は ID チェーンを持たない。
@@ -1031,6 +1065,7 @@ impl VirtualPath {
             | Self::WebDav { path, .. }
             | Self::Seafile { path, .. }
             | Self::Mega { path, .. }
+            | Self::Wpd { path, .. }
             | Self::S3 { path, .. } => PathBuf::from(path),
             Self::GoogleDrive { .. }
             | Self::Box { .. }
@@ -1078,6 +1113,7 @@ impl VirtualPath {
             | VirtualPath::S3 { .. }
             | VirtualPath::Seafile { .. }
             | VirtualPath::Mega { .. }
+            | VirtualPath::Wpd { .. }
             | VirtualPath::Search { .. }
             | VirtualPath::TagQuery { .. } => None,
         }
@@ -1210,6 +1246,14 @@ impl VirtualPath {
         if let Self::Seafile { .. } | Self::Mega { .. } = self {
             return self.sibling_from_fs_path(Path::new(raw_child_path));
         }
+        // 「デバイス」見出し（`devices://`, #1401）の行は `wpd://<名前>/` の正規 URL で、
+        // それ自体が完全なロケーション。Windows の `Path::is_absolute()` は `wpd://…` に偽を返す
+        // ので、素通しすると名前で join した `devices://\名前` のゴミパスになる。
+        if let Self::Physical(p) = self
+            && p.to_string_lossy() == DEVICES_URL_PREFIX
+        {
+            return Self::from_string(raw_child_path);
+        }
         // `\\HOST`（シェルの「ネットワーク」一覧の行、#1489）は std では相対扱いだが、それ自体が
         // 完全なロケーション。名前で join するとネットワークノードの下のシェルパスに化ける。
         if raw_child_path.starts_with("::{")
@@ -1259,6 +1303,7 @@ impl VirtualPath {
             | VirtualPath::WebDav { path, .. }
             | VirtualPath::Seafile { path, .. }
             | VirtualPath::Mega { path, .. }
+            | VirtualPath::Wpd { path, .. }
             | VirtualPath::S3 { path, .. } => PathBuf::from(path),
             // FS 側で base とクエリを復元できるよう正規 URL を丸ごと渡す
             VirtualPath::Search { .. } => PathBuf::from(self.to_canonical_url()),
@@ -1372,6 +1417,10 @@ impl VirtualPath {
                 user: user.clone(),
                 path: raw.into_owned(),
             },
+            Self::Wpd { device, .. } => Self::Wpd {
+                device: device.clone(),
+                path: raw.into_owned(),
+            },
             // 以下は境界形がそのまま正規 URL へ戻る（あるいは戻せない）。**ワイルドカードに
             // しない**——バリアントが増えたときに黙ってここへ落ちると、まさに「入口の数だけ
             // 取りこぼす」形になる。名指しにしておけば追加した側がコンパイルエラーで気付く。
@@ -1427,6 +1476,7 @@ impl VirtualPath {
             | VirtualPath::WebDav { .. }
             | VirtualPath::Seafile { .. }
             | VirtualPath::Mega { .. }
+            | VirtualPath::Wpd { .. }
             | VirtualPath::S3 { .. } => PathBuf::from(self.to_canonical_url()),
             VirtualPath::Search { .. } | VirtualPath::TagQuery { .. } => {
                 PathBuf::from(self.to_canonical_url())

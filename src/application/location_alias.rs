@@ -188,7 +188,9 @@ fn join_rest(base: &str, rest: &str, alias_name: &str) -> Result<String, AppErro
         VirtualPath::Sftp { .. }
         | VirtualPath::Ftp { .. }
         | VirtualPath::WebDav { .. }
-        | VirtualPath::S3 { .. } => true,
+        | VirtualPath::S3 { .. }
+        // WPD（#1401）もデバイス内のパスを URL に継げる。
+        | VirtualPath::Wpd { .. } => true,
         // Seafile はライブラリの**中**だけ。サーバールート（ライブラリ一覧）の直下の区間は
         // ライブラリ名ではなく repo_id（#2537）で、名前を継ぐと `Documents` を ID として
         // 問い合わせて失敗する。補完の `parent_location` と同じ線引き。
@@ -472,6 +474,19 @@ mod tests {
         assert_eq!(
             ex(&s, "/dir"),
             expanded("mega://alice@example.com/AbCd1234")
+        );
+    }
+
+    /// WPD デバイスの登録フォルダーは、デバイス内のパスを継げる（#1401）。
+    #[test]
+    fn wpd_joins_device_paths() {
+        let s = Fake {
+            registered: vec![reg("wpd://Pixel%208/", "phone")],
+            ..Fake::default()
+        };
+        assert_eq!(
+            ex(&s, "/phone\\DCIM\\a b"),
+            expanded("wpd://Pixel%208/DCIM/a%20b")
         );
     }
 

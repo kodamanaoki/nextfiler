@@ -14010,6 +14010,7 @@ mod tests {
             p0.s3_connections.clone(),
             p0.seafile_connections.clone(),
             p0.mega_connections.clone(),
+            p0.wpd_devices.clone(),
             p0.archive_factory.clone_box(),
             p0.archive_providers.clone(),
             p0.tab_decorations.clone(),

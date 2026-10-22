@@ -51,6 +51,7 @@ use crate::infrastructure::sharepoint_root_filesystem::{
 };
 use crate::infrastructure::tag_aggregate_filesystem::TagAggregateFileSystem;
 use crate::infrastructure::webdav_filesystem::WebDavConnections;
+use crate::infrastructure::wpd_filesystem::WpdDevices;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -982,6 +983,34 @@ impl SchemeProvider for MegaSchemeProvider {
     }
 }
 
+/// WPD（`wpd://`、MTP/PTP デバイス）をデバイスホルダー（[`WpdDevices`]）経由で解決する（#1401）。
+///
+/// デバイス名（大文字小文字を区別しない）でつながっているデバイスを引く。デバイスの列挙は
+/// OS の PnP 一覧を読むだけでデバイスとは通信しない。つながっていなければ
+/// [`AppError::DeviceNotConnected`]（接続ダイアログへは誘導しない）。
+struct WpdSchemeProvider {
+    devices: Arc<WpdDevices>,
+}
+
+impl SchemeProvider for WpdSchemeProvider {
+    fn supports(&self, path: &VirtualPath) -> bool {
+        path.is_wpd()
+    }
+
+    fn resolve(
+        &self,
+        path: &VirtualPath,
+        _ctx: &ResolveContext,
+    ) -> Result<Arc<dyn FileSystem>, AppError> {
+        match path {
+            VirtualPath::Wpd { device, .. } => self.devices.resolve(device),
+            other => Err(AppError::InvalidPath(
+                format!("not a wpd path: {}", other.to_string_lossy()).into(),
+            )),
+        }
+    }
+}
+
 /// スキーム解決プロバイダーの登録済みベクタを構築する。
 ///
 /// 評価は **先頭一致**。疑似ルート（`Physical` の特殊文字列）を先に、任意の `Physical` を
@@ -1012,6 +1041,7 @@ pub(super) fn build_scheme_providers(
     s3_connections: Arc<S3Connections>,
     seafile_connections: Arc<SeafileConnections>,
     mega_connections: Arc<MegaConnections>,
+    wpd_devices: Arc<WpdDevices>,
     archive_fs_factory: Box<dyn ArchiveFileSystemFactory>,
     archive_providers: Vec<Arc<dyn ArchiveProvider>>,
 ) -> (
@@ -1063,6 +1093,10 @@ pub(super) fn build_scheme_providers(
         }),
         Arc::new(MegaSchemeProvider {
             connections: mega_connections,
+        }),
+        // ── WPD（MTP/PTP デバイス。保存する接続を持たず、解決のたびに列挙して名前で引く）──
+        Arc::new(WpdSchemeProvider {
+            devices: wpd_devices,
         }),
         // ── クラウド（遅延生成、汎用実装の 6 インスタンス）──
         Arc::new(CloudSchemeProvider {
