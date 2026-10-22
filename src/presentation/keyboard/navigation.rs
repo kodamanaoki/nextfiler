@@ -205,7 +205,7 @@ impl KeyboardHandler {
                 }
             }
 
-            // 接続型スキーム（sftp / ftp / webdav / s3 / seafile）で未接続（プロファイル／資格情報が
+            // 接続型スキーム（sftp / ftp / webdav / s3 / seafile / mega）で未接続（プロファイル／資格情報が
             // 未保存）なら接続ダイアログへ誘導する（SMB の UNC 自動接続と同じ位置づけ）。解決できる
             // 場合はそのままナビゲートする。
             if let Some(kind) = Self::connect_dialog_for(&path_str, |path| {
@@ -725,7 +725,7 @@ impl KeyboardHandler {
         post_app_message(window, AppMessage::ShowModalDialog(kind));
     }
 
-    /// 接続型スキーム（sftp / ftp(s) / webdav・davs / s3(http) / seafile(http)）の入力が
+    /// 接続型スキーム（sftp / ftp(s) / webdav・davs / s3(http) / seafile(http) / mega）の入力が
     /// 未接続なら、開くべき接続ダイアログを入力の値で埋めて返す（#2720）。
     ///
     /// アドレス欄の Enter と移動先ダイアログの 2 入口が共有する。未接続かどうかは
@@ -735,7 +735,7 @@ impl KeyboardHandler {
         input: &str,
         is_connected: impl Fn(&VirtualPath) -> bool,
     ) -> Option<ModalDialogKind> {
-        const PREFIXES: [&str; 9] = [
+        const PREFIXES: [&str; 10] = [
             "sftp://",
             "ftp://",
             "ftps://",
@@ -745,6 +745,7 @@ impl KeyboardHandler {
             "s3http://",
             "seafile://",
             "seafilehttp://",
+            "mega://",
         ];
         if !PREFIXES.iter().any(|p| input.starts_with(p)) {
             return None;
@@ -812,6 +813,9 @@ impl KeyboardHandler {
                 user: user_opt(user),
                 secure: Some(secure),
             }),
+            VirtualPath::Mega { user, .. } => Some(ModalDialogKind::MegaConnect {
+                user: user_opt(user),
+            }),
             _ => None,
         }
     }
@@ -859,6 +863,9 @@ impl KeyboardHandler {
                 .seafile_connections
                 .resolve(host, *port, user, *secure)
                 .is_ok(),
+            // 解決は通信しない（再開は最初の操作）。最初の操作で失効と分かった接続は、ここで
+            // `Unauthorized` になって接続ダイアログへ案内される。
+            VirtualPath::Mega { user, .. } => services.mega_connections.resolve(user).is_ok(),
             _ => true,
         }
     }
@@ -1704,6 +1711,15 @@ mod tests {
                 secure: Some(false),
                 ..
             })
+        ));
+        // MEGA は authority 全体がログイン名（#2536）。
+        assert!(matches!(
+            dialog("mega://Alice@Example.com/AbCd1234"),
+            Some(ModalDialogKind::MegaConnect { user: Some(u) }) if u == "alice@example.com"
+        ));
+        assert!(matches!(
+            dialog("mega://"),
+            Some(ModalDialogKind::MegaConnect { user: None })
         ));
     }
 

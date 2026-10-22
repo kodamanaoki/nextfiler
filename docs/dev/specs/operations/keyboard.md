@@ -188,6 +188,7 @@ Dropbox のフォルダー**は戻せません。これらの `delete_items` は
 | WebDAV（Nextcloud / ownCloud を除く）/ SFTP / FTP / S3 | 仮想ごみ箱へ退避 | ○ |
 | Nextcloud / ownCloud（WebDAV） | サーバー側のごみ箱 | × |
 | OneDrive for Business / SharePoint / Seafile | サーバー側のごみ箱 | × |
+| MEGA | MEGA のごみ箱（Rubbish Bin へ `m`。#2536） | ×（ごみ箱内の項目は境界パスで名指しできない） |
 | Dropbox のフォルダー（1 件でも含む削除） | サーバー側のごみ箱（`files/delete_v2`） | ×（`files/restore` は rev 必須でフォルダーに無い） |
 | OneDrive 個人用 | recycle bin（`DELETE`。削除前に item id を控える） | ○（`POST items/{id}/restore`。仮想ごみ箱は使わない） |
 | Box | Box のごみ箱（`DELETE`） | ○（`POST /{files\|folders\|web_links}/{id}`。仮想ごみ箱は使わない） |

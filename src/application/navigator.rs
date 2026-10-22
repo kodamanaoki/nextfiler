@@ -36,6 +36,7 @@ use crate::domain::fs_resolver::LocationFileSystemResolver;
 use crate::domain::virtual_path::VirtualPath;
 use crate::domain::{FileItem, FileSystem};
 use crate::infrastructure::ftp_filesystem::FtpConnections;
+use crate::infrastructure::mega_filesystem::MegaConnections;
 use crate::infrastructure::s3_filesystem::S3Connections;
 use crate::infrastructure::seafile_filesystem::SeafileConnections;
 use crate::infrastructure::sftp_filesystem::SftpConnections;
@@ -225,6 +226,7 @@ impl Navigator {
         webdav_connections: Arc<WebDavConnections>,
         s3_connections: Arc<S3Connections>,
         seafile_connections: Arc<SeafileConnections>,
+        mega_connections: Arc<MegaConnections>,
         wpd_devices: Arc<WpdDevices>,
         archive_fs_factory: Box<dyn ArchiveFileSystemFactory>,
         providers: Vec<Arc<dyn ArchiveProvider>>,
@@ -241,6 +243,7 @@ impl Navigator {
             webdav_connections,
             s3_connections,
             seafile_connections,
+            mega_connections,
             wpd_devices,
             archive_fs_factory,
             providers,
@@ -923,6 +926,7 @@ mod tests {
             WebDavConnections::for_test(),
             S3Connections::for_test(),
             crate::infrastructure::seafile_filesystem::SeafileConnections::for_test(),
+            crate::infrastructure::mega_filesystem::MegaConnections::for_test(),
             crate::infrastructure::wpd_filesystem::WpdDevices::for_test(),
             Box::new(MockFactory),
             providers,
@@ -2475,6 +2479,7 @@ mod tests {
             WebDavConnections::for_test(),
             S3Connections::for_test(),
             crate::infrastructure::seafile_filesystem::SeafileConnections::for_test(),
+            crate::infrastructure::mega_filesystem::MegaConnections::for_test(),
             crate::infrastructure::wpd_filesystem::WpdDevices::for_test(),
             Box::new(MockFactory),
             vec![Arc::new(MockArchiveProvider) as Arc<dyn ArchiveProvider>],
@@ -2609,6 +2614,7 @@ mod tests {
             WebDavConnections::for_test(),
             S3Connections::for_test(),
             crate::infrastructure::seafile_filesystem::SeafileConnections::for_test(),
+            crate::infrastructure::mega_filesystem::MegaConnections::for_test(),
             crate::infrastructure::wpd_filesystem::WpdDevices::for_test(),
             Box::new(MockFactory),
             vec![],
@@ -2635,6 +2641,7 @@ mod tests {
             WebDavConnections::for_test(),
             S3Connections::for_test(),
             crate::infrastructure::seafile_filesystem::SeafileConnections::for_test(),
+            crate::infrastructure::mega_filesystem::MegaConnections::for_test(),
             crate::infrastructure::wpd_filesystem::WpdDevices::for_test(),
             Box::new(MockFactory),
             vec![],
@@ -3172,6 +3179,7 @@ mod tests {
             WebDavConnections::for_test(),
             S3Connections::for_test(),
             crate::infrastructure::seafile_filesystem::SeafileConnections::for_test(),
+            crate::infrastructure::mega_filesystem::MegaConnections::for_test(),
             crate::infrastructure::wpd_filesystem::WpdDevices::for_test(),
             Box::new(MockFactory),
             providers,

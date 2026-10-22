@@ -280,6 +280,25 @@ impl VirtualPathDisplay for VirtualPath {
                     format!("{}://{}@{}:{}{}", scheme, user, host, port, encoded_path)
                 }
             }
+            Self::Mega { user, path } => {
+                // 正規 URL は `mega://<ログイン名>/<h>/<h>`。ホスト・ポートは無く、authority
+                // 全体がログイン名（`@` は生のまま書く。parser が authority を丸ごとログイン名に
+                // するので往復する）。区間はノードハンドル（base64url）なので符号化しても
+                // 変わらないが、他の接続型と揃えて区間エンコードを通す。
+                let encoded_path = path
+                    .split('/')
+                    .map(|seg| {
+                        if seg.is_empty() {
+                            String::new()
+                        } else {
+                            encode_segment(seg)
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("/");
+                let scheme = remote_scheme_name(RemoteFamily::Mega, true);
+                format!("{}://{}{}", scheme, user, encoded_path)
+            }
             Self::Wpd { device, path } => {
                 // デバイス名もセグメントとして符号化する（空白・日本語・括弧を含みうる）。
                 // パスは WebDAV / Seafile と同じくセグメントごとにエンコードする。
@@ -577,6 +596,11 @@ impl VirtualPathDisplay for VirtualPath {
                 } else {
                     format!("{}://{}@{}:{}{}", scheme, user, host, port, path)
                 }
+            }
+            // MEGA も path（`/<h>/<h>`）はデコード済みのためそのまま表示する。
+            Self::Mega { user, path } => {
+                let scheme = remote_scheme_name(RemoteFamily::Mega, true);
+                format!("{}://{}{}", scheme, user, path)
             }
             // WPD も path はデコード済みのためそのまま表示する（デバイス名も生のまま）。
             Self::Wpd { device, path } => format!("wpd://{}{}", device, path),

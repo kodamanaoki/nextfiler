@@ -5,7 +5,7 @@
 アーカイブの [`ArchiveProvider`](archive_providers.md) と同型で、新バックエンドの追加は
 「provider 実装 1 つ + レジストリ登録 1 行」で完結する。基底はローカルフォルダーに限らず、
 クラウドフォルダー（Google Drive / OneDrive / SharePoint / Dropbox / Box）も受け（#652）、
-接続型（SFTP / FTP / WebDAV / S3 / Seafile）のフォルダーも受け（#1388）、ごみ箱（シェル名前空間）も
+接続型（SFTP / FTP / WebDAV / S3 / Seafile / MEGA）のフォルダーも受け（#1388）、ごみ箱（シェル名前空間）も
 受ける（#1586）。
 
 ## アーキテクチャ概要
@@ -438,12 +438,12 @@ FS は、列挙で返した `FileItem.path` を**そのまま `list_directory` �
 ### ConnectionSearchBackend（#1388）
 
 - **対応する基底**: `VirtualPath::is_connection()` が真のもの（SFTP / FTP・FTPS / WebDAV /
-  S3 / Seafile）。`is_cloud()` とは別の述語で、両方が真になるバリアントは無い。
+  S3 / Seafile / MEGA）。`is_cloud()` とは別の述語で、両方が真になるバリアントは無い。
 - **対応するクエリ条件**: `supports` では全種別。`in:`（複数起点）だけは `create` で
   `search-unsupported-in-location` を返す（`local_search_roots` がローカルの親子関係を前提に
   しているため。クラウド基底と同じ理由）。
 - **実装**: `LocationFileSystemResolver` で基底 FS（SFTP / FTP は接続プール付きの
-  `ConnectionFileSystem`、WebDAV は `WebDavFileSystem`、S3 は `S3FileSystem`、Seafile は `SeafileFileSystem`）を引き、`SearchFileSystem::new` で**再帰走査だけ**を行う。接続型 FS はどれも
+  `ConnectionFileSystem`、WebDAV は `WebDavFileSystem`、S3 は `S3FileSystem`、Seafile は `SeafileFileSystem`、MEGA は `MegaFileSystem`）を引き、`SearchFileSystem::new` で**再帰走査だけ**を行う。接続型 FS はどれも
   `as_searchable()` を持たない（SFTP / FTP にはサーバー側の検索 API が無く、WebDAV の
   `SEARCH`（RFC 5323）は実装するサーバーがほとんど無い）。
 

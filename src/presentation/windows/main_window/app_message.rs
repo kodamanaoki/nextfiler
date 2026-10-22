@@ -1135,6 +1135,8 @@ pub enum ModalDialogKind {
         user: Option<String>,
         secure: Option<bool>,
     },
+    /// MEGA 接続（#2536）。接続先は固定なのでログイン名だけを持つ。
+    MegaConnect { user: Option<String> },
     /// 未認証のクラウドサービスへのログイン確認（#1957）。
     ///
     /// `MessageBoxW` 1 枚だが、承諾されたら**印を立ててから**認証を起こすところまでが 1 組

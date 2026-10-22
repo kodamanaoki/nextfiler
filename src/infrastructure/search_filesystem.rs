@@ -4374,6 +4374,10 @@ mod tests {
                 path: "/0f3c2b1a-0000-4000-8000-000000000000/docs".to_string(),
                 secure: true,
             },
+            VirtualPath::Mega {
+                user: "alice@example.com".to_string(),
+                path: "/AbCd1234/EfGh5678".to_string(),
+            },
         ];
         for base in &connection_bases {
             assert!(

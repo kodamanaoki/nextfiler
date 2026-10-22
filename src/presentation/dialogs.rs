@@ -29,6 +29,7 @@ pub mod job_list_dialog;
 pub mod keybinding_edit_dialog;
 pub mod launch_rule_edit_dialog;
 pub mod layout_constants;
+pub mod mega_connect_dialog;
 pub mod modal_parent;
 pub mod notification_history_dialog;
 pub mod operation_log_dialog;

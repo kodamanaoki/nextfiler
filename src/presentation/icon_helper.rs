@@ -195,7 +195,8 @@ pub fn get_tab_icon(path: &VirtualPath) -> HICON {
             | VirtualPath::Ftp { .. }
             | VirtualPath::WebDav { .. }
             | VirtualPath::S3 { .. }
-            | VirtualPath::Seafile { .. } => load_stock_icon_copy(SIID_MYNETWORK),
+            | VirtualPath::Seafile { .. }
+            | VirtualPath::Mega { .. } => load_stock_icon_copy(SIID_MYNETWORK),
             // WPD デバイス（スマホ・カメラ、#1401）は携帯 PC のストックアイコン。
             VirtualPath::Wpd { .. } => load_stock_icon_copy(DEVICE_STOCK_ICON),
             // 検索結果タブは検索のストックアイコン（虫めがね）

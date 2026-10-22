@@ -1,4 +1,4 @@
-//! 接続型 FS（SFTP / FTP / WebDAV / S3 / Seafile）の接続確立フロー。
+//! 接続型 FS（SFTP / FTP / WebDAV / S3 / Seafile / MEGA）の接続確立フロー。
 //!
 //! 「接続ダイアログを出す → TOFU を確認する → 資格情報を事前検証する → 永続化して FS を
 //! 生成する」までを担い、**ナビゲーションはしない**。接続先は [`ConnectOutcome`] として返し、
@@ -22,12 +22,14 @@ use crate::domain::error::AppError;
 use crate::domain::virtual_path::VirtualPath;
 use crate::infrastructure::cert_tofu::CertStatus;
 use crate::infrastructure::ftp_filesystem::FtpConnections;
+use crate::infrastructure::mega_filesystem::{LoginOutcome as MegaLoginOutcome, MegaConnections};
 use crate::infrastructure::s3_filesystem::S3Connections;
 use crate::infrastructure::seafile_filesystem::{LoginOutcome, SeafileConnections};
 use crate::infrastructure::sftp_filesystem::{HostKeyStatus, SftpConnections};
 use crate::infrastructure::webdav_filesystem::WebDavConnections;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 use crate::presentation::dialogs::ftp_connect_dialog::FtpConnectDialog;
+use crate::presentation::dialogs::mega_connect_dialog::{MegaConnectDialog, MegaConnectResult};
 use crate::presentation::dialogs::s3_connect_dialog::S3ConnectDialog;
 use crate::presentation::dialogs::seafile_connect_dialog::{
     SeafileConnectDialog, SeafileConnectResult,
@@ -50,6 +52,8 @@ pub enum ConnectionKind {
     S3,
     /// `seafile://` と `seafilehttp://` の両方。
     Seafile,
+    /// `mega://`。
+    Mega,
 }
 
 impl ConnectionKind {
@@ -62,6 +66,7 @@ impl ConnectionKind {
             "webdav" | "davs" => Some(Self::WebDav),
             "s3" | "s3http" => Some(Self::S3),
             "seafile" | "seafilehttp" => Some(Self::Seafile),
+            "mega" => Some(Self::Mega),
             _ => None,
         }
     }
@@ -127,6 +132,9 @@ pub fn endpoint_profile_of(vpath: &VirtualPath) -> Option<ConnectionProfile> {
         } => Some(crate::infrastructure::seafile_filesystem::endpoint_profile(
             host, *port, user, *secure,
         )),
+        VirtualPath::Mega { user, .. } => Some(
+            crate::infrastructure::mega_filesystem::endpoint_profile(user),
+        ),
         _ => None,
     }
 }
@@ -140,6 +148,7 @@ pub struct ConnectionHolders {
     pub webdav: Arc<WebDavConnections>,
     pub s3: Arc<S3Connections>,
     pub seafile: Arc<SeafileConnections>,
+    pub mega: Arc<MegaConnections>,
 }
 
 /// 保存済みプロファイルから接続ダイアログの初期値を取り出す。
@@ -244,6 +253,7 @@ impl ConnectFlow {
                 prefill.user,
                 prefill.secure,
             ),
+            ConnectionKind::Mega => Self::connect_mega(parent, h_font, &holders.mega, prefill.user),
         }
     }
 
@@ -778,6 +788,105 @@ impl ConnectFlow {
             },
         })
     }
+
+    /// MEGA: 接続ダイアログ → パスワードをセッションへ引き換え → 永続化＋FS 生成。
+    ///
+    /// Seafile と同じ形（パスワードは `login` に渡すだけで保存しない・拒否と 2 段階認証コードの
+    /// 要求ではダイアログを開き直す・それ以外の失敗はメッセージを出して `None`）。接続先は
+    /// `mega.nz` 固定なのでサーバーの入力は無く、開く場所は常に Cloud Drive のルート（`/`）。
+    pub fn connect_mega(
+        parent: HWND,
+        h_font: HFONT,
+        connections: &MegaConnections,
+        initial_user: Option<&str>,
+    ) -> Option<ConnectOutcome> {
+        let show_error = |e: &AppError| {
+            DialogHelper::show_error_message(
+                parent,
+                &crate::fl!("mega-connect-error-title"),
+                &crate::fl!(
+                    "mega-connect-error-failed",
+                    message = crate::presentation::error_notification::ErrorPresenter::localize(e)
+                ),
+            );
+        };
+
+        let mut inputs = MegaReopenInputs {
+            user: initial_user.map(str::to_string),
+            password: None,
+            save: true,
+        };
+
+        let (result, credential) = loop {
+            let result = MegaConnectDialog::show(
+                parent,
+                h_font,
+                inputs.user.as_deref(),
+                inputs.password.as_deref(),
+                inputs.save,
+            )?;
+            inputs.carry_over(&result);
+
+            match connections.login(&result.user, &result.password, result.otp.as_deref()) {
+                Ok(MegaLoginOutcome::LoggedIn(credential)) => break (result, credential),
+                Ok(MegaLoginOutcome::MfaRequired) => {
+                    DialogHelper::show_error_message(
+                        parent,
+                        &crate::fl!("mega-connect-error-title"),
+                        &crate::fl!("mega-connect-error-otp-required"),
+                    );
+                    inputs.password = Some(result.password);
+                }
+                // `MegaConnections::login` が `AuthenticationError` を返すのはサーバーがログインを
+                // 拒否したときだけ。中身は英語の固定文なので、翻訳した文言で知らせる（実機検証で
+                // 日本語の画面に英文がそのまま出ていた）。
+                Err(AppError::AuthenticationError(_)) => {
+                    DialogHelper::show_error_message(
+                        parent,
+                        &crate::fl!("mega-connect-error-title"),
+                        &crate::fl!("mega-connect-error-rejected"),
+                    );
+                }
+                Err(e) => {
+                    show_error(&e);
+                    return None;
+                }
+            }
+        };
+
+        // 識別子は `endpoint_profile` が単一ソース。パスワードはここから先へ持ち込まない。
+        let profile = crate::infrastructure::mega_filesystem::endpoint_profile(&result.user);
+        if let Err(e) = connections.register(&profile, credential, result.save_credentials) {
+            show_error(&e);
+            return None;
+        }
+        let user = profile.username.clone().unwrap_or_default();
+        Some(ConnectOutcome {
+            profile,
+            vpath: VirtualPath::Mega {
+                user,
+                path: "/".to_string(),
+            },
+        })
+    }
+}
+
+/// MEGA 接続ダイアログを開き直すときに引き継ぐ入力値（[`SeafileReopenInputs`] と同じ規則）。
+struct MegaReopenInputs {
+    user: Option<String>,
+    /// 2 段階認証コードの要求後だけ `Some`（呼び出し側が代入する）。
+    password: Option<String>,
+    /// 「資格情報を保存する」。前回の選択を保つ。
+    save: bool,
+}
+
+impl MegaReopenInputs {
+    /// ダイアログの結果を次の表示へ引き継ぐ。パスワードは既定で空へ戻す。
+    fn carry_over(&mut self, result: &MegaConnectResult) {
+        self.user = Some(result.user.clone());
+        self.save = result.save_credentials;
+        self.password = None;
+    }
 }
 
 /// Seafile 接続ダイアログを開き直すときに引き継ぐ入力値。
@@ -850,6 +959,42 @@ mod tests {
         assert_eq!(inputs.port, Some(8000));
         assert_eq!(inputs.user.as_deref(), Some("a@example.com"));
         assert_eq!(inputs.secure, Some(false));
+    }
+
+    /// MEGA も同じ規則（#2536）: 外した保存チェックを保ち、パスワードは空へ戻す。
+    #[test]
+    fn test_mega_reopen_keeps_save_choice_and_clears_password() {
+        let mut inputs = MegaReopenInputs {
+            user: None,
+            password: Some("old".to_string()),
+            save: true,
+        };
+        inputs.carry_over(&MegaConnectResult {
+            user: "a@example.com".to_string(),
+            password: "pw".to_string(),
+            otp: Some("123456".to_string()),
+            save_credentials: false,
+        });
+        assert!(!inputs.save, "外した保存チェックが既定のオンへ戻らない");
+        assert_eq!(inputs.password, None);
+        assert_eq!(inputs.user.as_deref(), Some("a@example.com"));
+    }
+
+    /// 保存済みの MEGA プロファイルは MEGA の接続ダイアログで編集する。表示中の `mega://` から
+    /// 引くプロファイルは `endpoint_profile` と同じ identity になる。
+    #[test]
+    fn test_mega_kind_and_endpoint_profile() {
+        assert_eq!(
+            ConnectionKind::from_scheme("mega"),
+            Some(ConnectionKind::Mega)
+        );
+        let vpath = VirtualPath::from_string("mega://Alice@Example.com/AbCd1234");
+        assert_eq!(
+            endpoint_profile_of(&vpath),
+            Some(crate::infrastructure::mega_filesystem::endpoint_profile(
+                "alice@example.com"
+            ))
+        );
     }
 
     fn profile(scheme: &str, host: &str, port: u16, user: Option<&str>) -> ConnectionProfile {

@@ -341,6 +341,23 @@ pub enum VirtualPath {
         path: String,
         secure: bool,
     },
+    /// MEGA（mega.nz）上のパス（#2536）。
+    ///
+    /// ホストは固定（`mega.nz`）なので持たない。`user` は**ログイン名（メールアドレス。
+    /// `MegaConnections::endpoint_profile` と同じ trim + 小文字の正規形）**で、同じ端末で
+    /// 複数アカウントを使い分けられるよう identity に含める。
+    ///
+    /// `path` は**境界パス**で、`/`（Cloud Drive のルート）か `/<h>/<h>/…`（ルート直下から
+    /// 順のノードハンドルの連鎖。ハンドルは base64url 8 文字）。MEGA は同じ親に同名のノードが
+    /// 並びうるので名前では指せず、**全階層で表示名と区間が別物**（Seafile はルート直下だけ）。
+    /// 表示名は FS の `get_display_name` が担う。
+    ///
+    /// 正規 URL は `mega://<ログイン名>/<h>/<h>`（authority 全体がログイン名で、`@` を含む
+    /// メールアドレスをそのまま書く。host:port は無い）。セッションは URL に含めず、接続
+    /// リポジトリ（DPAPI 暗号化）が保持する。
+    ///
+    /// 例: Mega { user: "alice@example.com".into(), path: "/AbCd1234/EfGh5678".into() }
+    Mega { user: String, path: String },
     /// WPD（MTP/PTP）デバイス上のパス（#1401）。`wpd://<デバイス名>/<ストレージ>/…`。
     ///
     /// `device` は URL のホスト部＝利用者向けのデバイス名（空白・日本語・` (2)` を含みうる）。
@@ -503,6 +520,16 @@ impl PartialEq for VirtualPath {
                     path: p2,
                 },
             ) => d1.eq_ignore_ascii_case(d2) && p1 == p2,
+            (
+                Self::Mega {
+                    user: u1,
+                    path: pa1,
+                },
+                Self::Mega {
+                    user: u2,
+                    path: pa2,
+                },
+            ) => u1 == u2 && pa1 == pa2,
             (
                 Self::Search {
                     base: b1,
@@ -810,6 +837,11 @@ impl VirtualPath {
         matches!(self, Self::Seafile { .. })
     }
 
+    /// MEGA（`mega://`、#2536）かどうか
+    pub fn is_mega(&self) -> bool {
+        matches!(self, Self::Mega { .. })
+    }
+
     /// WPD デバイス（`wpd://`、#1401）かどうか
     pub fn is_wpd(&self) -> bool {
         matches!(self, Self::Wpd { .. })
@@ -880,6 +912,7 @@ impl VirtualPath {
             | Self::WebDav { .. }
             | Self::S3 { .. }
             | Self::Seafile { .. }
+            | Self::Mega { .. }
             | Self::Wpd { .. } => false,
         }
     }
@@ -918,6 +951,7 @@ impl VirtualPath {
             | Self::WebDav { .. }
             | Self::S3 { .. }
             | Self::Seafile { .. }
+            | Self::Mega { .. }
             | Self::Wpd { .. }
             | Self::Search { .. }
             // タグ集約はクラウドではない。**中身にクラウド項目が並ぶこと**とは別の話で、
@@ -940,6 +974,7 @@ impl VirtualPath {
             | Self::WebDav { .. }
             | Self::S3 { .. }
             | Self::Seafile { .. }
+            | Self::Mega { .. }
             | Self::Wpd { .. } => true,
             Self::Physical(_)
             | Self::Archive { .. }
@@ -978,6 +1013,7 @@ impl VirtualPath {
             | Self::WebDav { .. }
             | Self::S3 { .. }
             | Self::Seafile { .. }
+            | Self::Mega { .. }
             | Self::Wpd { .. }
             | Self::Physical(_)
             | Self::Archive { .. }
@@ -1003,6 +1039,7 @@ impl VirtualPath {
             | Self::WebDav { .. }
             | Self::S3 { .. }
             | Self::Seafile { .. }
+            | Self::Mega { .. }
             | Self::Wpd { .. }
             | Self::Search { .. }
             // タグの**付与キー**はフラット ID を採る（#1317）が、それは項目側の話。
@@ -1027,6 +1064,7 @@ impl VirtualPath {
             | Self::Ftp { path, .. }
             | Self::WebDav { path, .. }
             | Self::Seafile { path, .. }
+            | Self::Mega { path, .. }
             | Self::Wpd { path, .. }
             | Self::S3 { path, .. } => PathBuf::from(path),
             Self::GoogleDrive { .. }
@@ -1074,6 +1112,7 @@ impl VirtualPath {
             | VirtualPath::WebDav { .. }
             | VirtualPath::S3 { .. }
             | VirtualPath::Seafile { .. }
+            | VirtualPath::Mega { .. }
             | VirtualPath::Wpd { .. }
             | VirtualPath::Search { .. }
             | VirtualPath::TagQuery { .. } => None,
@@ -1201,7 +1240,10 @@ impl VirtualPath {
         // repo_id（同名ライブラリが並ぶため ID で識別する、#2537）。名前で join すると表示名を
         // repo_id として組んでしまうので、**行の境界パス**から組む。ライブラリ内の行は名前と
         // 区間が一致するので、どの階層でも同じ規則でよい。
-        if let Self::Seafile { .. } = self {
+        //
+        // MEGA（#2536）は**全階層で**表示名≠区間（区間は常にノードハンドル）なので、同じく
+        // 行の境界パスから組む。
+        if let Self::Seafile { .. } | Self::Mega { .. } = self {
             return self.sibling_from_fs_path(Path::new(raw_child_path));
         }
         // 「デバイス」見出し（`devices://`, #1401）の行は `wpd://<名前>/` の正規 URL で、
@@ -1260,6 +1302,7 @@ impl VirtualPath {
             | VirtualPath::Ftp { path, .. }
             | VirtualPath::WebDav { path, .. }
             | VirtualPath::Seafile { path, .. }
+            | VirtualPath::Mega { path, .. }
             | VirtualPath::Wpd { path, .. }
             | VirtualPath::S3 { path, .. } => PathBuf::from(path),
             // FS 側で base とクエリを復元できるよう正規 URL を丸ごと渡す
@@ -1370,6 +1413,10 @@ impl VirtualPath {
                 path: raw.into_owned(),
                 secure: *secure,
             },
+            Self::Mega { user, .. } => Self::Mega {
+                user: user.clone(),
+                path: raw.into_owned(),
+            },
             Self::Wpd { device, .. } => Self::Wpd {
                 device: device.clone(),
                 path: raw.into_owned(),
@@ -1428,6 +1475,7 @@ impl VirtualPath {
             | VirtualPath::Ftp { .. }
             | VirtualPath::WebDav { .. }
             | VirtualPath::Seafile { .. }
+            | VirtualPath::Mega { .. }
             | VirtualPath::Wpd { .. }
             | VirtualPath::S3 { .. } => PathBuf::from(self.to_canonical_url()),
             VirtualPath::Search { .. } | VirtualPath::TagQuery { .. } => {

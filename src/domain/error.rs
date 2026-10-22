@@ -607,6 +607,12 @@ pub enum AppError {
     /// 写像できなかった残りの失敗。
     #[error("pCloud error: {0}")]
     PCloudError(String),
+    /// MEGA API のエラー（#2536）。MEGA の API は失敗でも HTTP 200 を返し、本文の負数コードで
+    /// 成否を伝える。ここに載せるのは不在（→ `PathNotFound`）・権限（→ `PermissionDenied`）・
+    /// 既存（→ `AlreadyExists`）・セッション切れ（→ `Unauthorized`）に写像できなかった残りの失敗
+    /// （容量・転送クォータ、整合性、アカウント凍結など）。
+    #[error("MEGA error: {0}")]
+    MegaError(String),
     #[error("Unsupported operation")]
     Unsupported,
 
@@ -1068,6 +1074,7 @@ impl AppError {
             AppError::DropboxError(_) => "error-dropbox",
             AppError::BoxError(_) => "error-box",
             AppError::PCloudError(_) => "error-pcloud",
+            AppError::MegaError(_) => "error-mega",
             AppError::Unsupported => "error-unsupported",
             AppError::SearchUnsupported(_) => "error-search-unsupported",
             AppError::OverwriteUnsupported(_) => "error-overwrite-unsupported",
@@ -1281,6 +1288,7 @@ impl AppError {
             AppError::DropboxError(m) => vec![("message", m.clone().into())],
             AppError::BoxError(m) => vec![("message", m.clone().into())],
             AppError::PCloudError(m) => vec![("message", m.clone().into())],
+            AppError::MegaError(m) => vec![("message", m.clone().into())],
             AppError::Unsupported => vec![],
             AppError::SearchUnsupported(reason) => vec![("message", reason.clone())],
             AppError::OverwriteUnsupported(name) => vec![("name", name.clone().into())],

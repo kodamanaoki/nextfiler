@@ -26,6 +26,7 @@ impl PaneLifecycleController {
                 let webdav_connections = state.services.webdav_connections.clone();
                 let s3_connections = state.services.s3_connections.clone();
                 let seafile_connections = state.services.seafile_connections.clone();
+                let mega_connections = state.services.mega_connections.clone();
                 let wpd_devices = state.services.wpd_devices.clone();
                 let factory = state.services.archive_factory.clone_box();
                 let providers = state.services.archive_providers.clone();
@@ -40,6 +41,7 @@ impl PaneLifecycleController {
                     webdav_connections,
                     s3_connections,
                     seafile_connections,
+                    mega_connections,
                     wpd_devices,
                     factory,
                     providers,

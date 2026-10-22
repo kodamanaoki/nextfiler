@@ -9,6 +9,10 @@
 //! TLS（HTTPS）側**にある。`s3://` は AWS のツール群で実サービスを指す綴りとして定着して
 //! いるため。長い綴り（`s3http://` / `seafilehttp://`）は短い綴りを接頭に持たない
 //! （`s3h…` / `seafileh…`）ので、`://` まで含めて比較する限り判定順に依存しない。
+//!
+//! MEGA（`mega://`、#2536）は **host / port を持たない**（authority 全体がログイン名）うえ
+//! secure の区別も無い（常に TLS）。表では `secure = true` の 1 行だけを持ち、`secure` 列は
+//! 意味を持たない——SFTP と同じく書き出し（[`remote_scheme_name`]）は `secure` を無視する。
 
 /// 接続型スキームの系統（`VirtualPath` のバリアントに対応する）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,6 +22,8 @@ pub enum RemoteFamily {
     WebDav,
     S3,
     Seafile,
+    /// host / port を持たない（authority 全体がログイン名）。secure の区別も無い。
+    Mega,
 }
 
 /// 手で打てるリモートスキーム 1 件。
@@ -63,18 +69,25 @@ pub const REMOTE_SCHEMES: &[RemoteScheme] = &[
         false,
         "Seafile (HTTP)",
     ),
+    scheme("mega", RemoteFamily::Mega, true, "MEGA"),
 ];
 
-/// 系統と secure から書き出すスキーム名を表から引く。SFTP は `secure` を無視して `sftp`。
+/// 系統と secure から書き出すスキーム名を表から引く。SFTP・MEGA は `secure` を無視して
+/// `sftp` / `mega`（1 種類しか無い）。
 ///
 /// 綴りをここで別に持たない（持つと表と書き出しが食い違いうる）。表に無い組は
 /// `remote_scheme_name_covers_every_family` が落とすので、実行時に `expect` へ届くことはない。
 pub fn remote_scheme_name(family: RemoteFamily, secure: bool) -> &'static str {
     REMOTE_SCHEMES
         .iter()
-        .find(|s| s.family == family && (family == RemoteFamily::Sftp || s.secure == secure))
+        .find(|s| s.family == family && (single_spelling(family) || s.secure == secure))
         .map(|s| s.name)
         .expect("REMOTE_SCHEMES は全系統 × secure を持つ")
+}
+
+/// secure の区別が無く、綴りが 1 種類しかない系統か。
+fn single_spelling(family: RemoteFamily) -> bool {
+    matches!(family, RemoteFamily::Sftp | RemoteFamily::Mega)
 }
 
 /// スキーム名（大文字小文字を区別しない）から表の行を引く。
@@ -98,13 +111,15 @@ mod tests {
             RemoteFamily::WebDav,
             RemoteFamily::S3,
             RemoteFamily::Seafile,
+            RemoteFamily::Mega,
         ] {
             match f {
                 RemoteFamily::Sftp
                 | RemoteFamily::Ftp
                 | RemoteFamily::WebDav
                 | RemoteFamily::S3
-                | RemoteFamily::Seafile => v.push(f),
+                | RemoteFamily::Seafile
+                | RemoteFamily::Mega => v.push(f),
             }
         }
         v
@@ -116,6 +131,8 @@ mod tests {
             let vp = VirtualPath::from_string(&format!("{}://host/dir", s.name));
             let ok = match (&vp, s.family) {
                 (VirtualPath::Sftp { host, .. }, RemoteFamily::Sftp) => host == "host",
+                // MEGA は host を持たず、authority 全体がログイン名。
+                (VirtualPath::Mega { user, .. }, RemoteFamily::Mega) => user == "host",
                 (VirtualPath::Ftp { host, secure, .. }, RemoteFamily::Ftp)
                 | (VirtualPath::WebDav { host, secure, .. }, RemoteFamily::WebDav)
                 | (VirtualPath::S3 { host, secure, .. }, RemoteFamily::S3)
@@ -135,7 +152,7 @@ mod tests {
                 let name = remote_scheme_name(family, secure);
                 let row = find_remote_scheme(name).unwrap_or_else(|| panic!("{name} が表に無い"));
                 assert_eq!(row.family, family);
-                if family != RemoteFamily::Sftp {
+                if !single_spelling(family) {
                     assert_eq!(row.secure, secure, "{name}");
                 }
                 let vp = VirtualPath::from_string(&format!("{name}://host/dir"));

@@ -680,6 +680,7 @@ fn test_close_last_tab_dual_pane_left() {
         std::sync::Arc::new(
             nextfiler::infrastructure::seafile_filesystem::SeafileConnections::new(),
         ),
+        std::sync::Arc::new(nextfiler::infrastructure::mega_filesystem::MegaConnections::new()),
         std::sync::Arc::new(nextfiler::infrastructure::wpd_filesystem::WpdDevices::new()),
         factory.clone_box(),
         providers.clone(),
@@ -729,6 +730,7 @@ fn test_close_last_tab_dual_pane_right() {
         std::sync::Arc::new(
             nextfiler::infrastructure::seafile_filesystem::SeafileConnections::new(),
         ),
+        std::sync::Arc::new(nextfiler::infrastructure::mega_filesystem::MegaConnections::new()),
         std::sync::Arc::new(nextfiler::infrastructure::wpd_filesystem::WpdDevices::new()),
         factory.clone_box(),
         providers.clone(),

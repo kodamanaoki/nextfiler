@@ -437,7 +437,7 @@ Redo（再削除）も**単一 FS へ投げる**形なので、代表 1 つを�
 利用者が答える確認は 1 つなので、項目ごとに分けると「元に戻せません」と答えたのに一部だけ戻せる
 （あるいはその逆）ことになる。
 なお登録はされるが、復元の鍵を持てない FS（OneDrive for Business / SharePoint / Seafile / Nextcloud 系
-/ pCloud、および Dropbox のフォルダーを含む削除）の `delete_items` は鍵を捕捉できず空 `Vec` を返すため、
+/ pCloud / MEGA、および Dropbox のフォルダーを含む削除）の `delete_items` は鍵を捕捉できず空 `Vec` を返すため、
 確定する `Delete` レコードは `trash_paths` が空＝**Undo 不可**（記録のみ）になる。サーバー側の
 ごみ箱から復元できることと、NextFiler の `Z` で戻せることは別物なので混同しないこと。
 

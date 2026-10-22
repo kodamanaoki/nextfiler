@@ -20,6 +20,7 @@ use crate::application::transfer_rate::TransferRateEstimator;
 use crate::domain::FileSystem;
 use crate::domain::config::{ConfigStore, ViewProperties};
 use crate::infrastructure::ftp_filesystem::FtpConnections;
+use crate::infrastructure::mega_filesystem::MegaConnections;
 use crate::infrastructure::s3_filesystem::S3Connections;
 use crate::infrastructure::seafile_filesystem::SeafileConnections;
 use crate::infrastructure::sftp_filesystem::SftpConnections;
@@ -216,6 +217,7 @@ pub struct WindowServices {
     pub webdav_connections: Arc<WebDavConnections>,
     pub s3_connections: Arc<S3Connections>,
     pub seafile_connections: Arc<SeafileConnections>,
+    pub mega_connections: Arc<MegaConnections>,
     pub wpd_devices: Arc<WpdDevices>,
     pub file_operation_notifier: Arc<dyn FileOperationNotifier>,
     /// list view のディレクトリ列挙ジョブ専用の通知先。`file_operation_notifier` と

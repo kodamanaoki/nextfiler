@@ -237,6 +237,7 @@ async fn authenticate(
         }
         Some(Credential::AccessKey { .. })
         | Some(Credential::ApiToken { .. })
+        | Some(Credential::MegaSession { .. })
         | Some(Credential::Oauth(_))
         | None => {
             return Err(AppError::AuthenticationError(

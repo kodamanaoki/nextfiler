@@ -411,6 +411,7 @@ Files v4.1.5 のパンくず右クリックに倣ったもので、現在地へ�
 | 絶対の物理パス | ドライブのルート以下（`C:\`）、または共有名まで揃った UNC（`\\nas\share\`）。相対パスと `\\server\` 止まり（共有の列挙）は対象外 |
 | SFTP / FTP / WebDAV / S3 | ホストが埋まっていること（`sftp://host/`）。ホストの入力途中は対象外 |
 | Seafile | ホストが埋まっており、かつ**ライブラリの中**（path が空でない）のときだけ。ルート（ライブラリ一覧）の子は表示名がライブラリ名で、境界パスの区間は repo_id なので、名前を継ぐと repo_id でない区間を組んで 404 になる（#2537）。ライブラリ内は名前と区間が一致する |
+| MEGA | **全階層で対象外**。`mega://<ログイン名>/<ノードハンドル>/…` は authority 全体がログイン名で、区間は常にノードハンドル（表示名ではない。同じフォルダーに同名が並びうるため）。名前を継ぐとハンドルでない区間を組んでしまう（#2536） |
 | WPD（`wpd://`） | 補完の対象外（デバイス名はフレンドリ名で `devices://` の一覧から開く。デバイス内のパスは `wpd://<デバイス名>/<ストレージ>/…`、ルートの親は `devices://` 見出し。#1401） |
 | 対象外 | ID ベースのクラウド（Google Drive / Box。名前を継いでもどこも指さない、#1366 と同じ理由）、URL 型クラウド、シェル、検索結果、書庫（`archive://`） |
 
@@ -510,7 +511,7 @@ Omnibar は COMBOBOX のドロップダウンをそのまま使えますが、�
 
 - **規則**は §11.1〜11.3 と同じ
   [`components/path_completion.rs`](../../../../src/presentation/components/path_completion.rs)
-  を共用します。補完する親の判定（絶対の物理パス・共有名つき UNC・SFTP/FTP/WebDAV/S3、ライブラリ内の Seafile。
+  を共用します。補完する親の判定（絶対の物理パス・共有名つき UNC・SFTP/FTP/WebDAV/S3、ライブラリ内の Seafile。MEGA は全階層で対象外。
   Google Drive/Box・書庫・シェル等は対象外）も変わりません。
 - **状態機械**は Win32 を持たない新規
   [`components/path_completion_session.rs`](../../../../src/presentation/components/path_completion_session.rs)
@@ -571,7 +572,7 @@ Omnibar は COMBOBOX のドロップダウンをそのまま使えますが、�
 
 `Edit` モードで空欄やスキーム名の打ちかけを入力すると、手で打てる接続型スキーム
 （`sftp://` / `ftp://` / `ftps://` / `webdav://` / `davs://` / `s3://` / `s3http://` / `seafile://` /
-`seafilehttp://`）を説明付きで同じドロップダウンへ並べます。規則は
+`seafilehttp://` / `mega://`）を説明付きで同じドロップダウンへ並べます。規則は
 [`components/scheme_completion.rs`](../../../../src/presentation/components/scheme_completion.rs)
 が持ちます。
 
@@ -678,7 +679,7 @@ Omnibar は COMBOBOX のドロップダウンをそのまま使えますが、�
 | --- | --- |
 | 物理パス・UNC | `\` で連結（残りの `/` は `\` に直す）。ドライブルート `E:\` でも `E:\sub` になる |
 | SFTP / FTP / WebDAV / S3 / Seafile（ライブラリ内のみ） | セグメントを `encode_segment` で符号化して `/` で連結（解析がパーセントデコードするため。§11.2 と同じ）。Seafile のサーバールート（ライブラリ一覧）は直下の区間がライブラリ名でなく repo_id（#2537）なので、§11.1 の補完と同じく「それ以外」に入る |
-| それ以外 | `AppError::AliasSubpathUnsupported`（`error-alias-subpath-unsupported`） |
+| それ以外（MEGA を含む。区間がノードハンドルのため名前を継げない） | `AppError::AliasSubpathUnsupported`（`error-alias-subpath-unsupported`） |
 
 「それ以外」は Google Drive / Box / https などの ID ベース・URL 型クラウド（名前から子を指せない、#1366 と
 同じ理由）、疑似ルート（`home://` 等。`\` で継ぐと `home:\sub` という別物になる）、`shell:` の解析名です。

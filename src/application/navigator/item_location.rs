@@ -82,6 +82,9 @@ pub fn child_location_of(current: &VirtualPath, name: &str, path: &Path) -> Opti
         // （#2537）。名前で join すると同一性キーが表示名で組まれ、同名ライブラリが同じキーに
         // 畳まれる。行の境界パスから組む。
         VirtualPath::Seafile { .. } => current.sibling_from_fs_path(path),
+        // MEGA（#2536）は**全階層で**表示名≠区間（区間は常にノードハンドルで、同じ親に同名の
+        // ノードが並びうる）。名前で join するとハンドルでない区間を組んでしまう。
+        VirtualPath::Mega { .. } => current.sibling_from_fs_path(path),
         // 配下を持たない場所（不透明な共有リンク、#1808）は名前で子を組めない。共有リンク
         // 経由の一覧の行は Graph の `webUrl` を持つ＝**行の値がそれ自体で完全なロケーション**
         // なのでそちらを使う（`VirtualPath::child_for_listing_item` と同じ吸収の仕方）。
@@ -351,9 +354,16 @@ pub fn transferred_identity_key(
     rel_dir: &[String],
     dest_boundary: &Path,
 ) -> Option<String> {
+    // MEGA（#2536）も組めない: 境界パスの区間はノードハンドルで、`rel_dir` と名前は表示名。
+    // writer は新ハンドルを報告しないので、合成すると `/<h>/report.txt` という実在しないキーになる。
+    // **フラット ID と違い、MEGA 内の移動ではキー（親の連鎖）が変わる**のでタグは追従しない
+    // （旧キーに残る）。ネイティブ移動が実宛先を報告するようになるまでの既知の制限。
     if matches!(
         dest_dir,
-        VirtualPath::GoogleDrive { .. } | VirtualPath::Box { .. } | VirtualPath::PCloud { .. }
+        VirtualPath::GoogleDrive { .. }
+            | VirtualPath::Box { .. }
+            | VirtualPath::PCloud { .. }
+            | VirtualPath::Mega { .. }
     ) {
         return None;
     }
@@ -383,9 +393,14 @@ pub fn transferred_identity_key(
 /// どちらでも付け替えないのが正しい。
 pub fn renamed_identity_key(old_key: &str, new_name: &str) -> Option<String> {
     let old = VirtualPath::from_string(old_key);
+    // MEGA（#2536）も同じ: キーは**ハンドルの連鎖**で、改名してもノードのハンドルは変わらない。
+    // 名前で組むと `/<親>/<新しい名前>` という、どこも指さないキーになる。
     if matches!(
         old,
-        VirtualPath::GoogleDrive { .. } | VirtualPath::Box { .. } | VirtualPath::PCloud { .. }
+        VirtualPath::GoogleDrive { .. }
+            | VirtualPath::Box { .. }
+            | VirtualPath::PCloud { .. }
+            | VirtualPath::Mega { .. }
     ) {
         return None;
     }
@@ -1084,6 +1099,11 @@ mod tests {
             None
         );
         assert_eq!(renamed_identity_key("box://99887", "new.docx"), None);
+        // MEGA はハンドルの連鎖がキー。改名してもハンドルは変わらない（#2536）。
+        assert_eq!(
+            renamed_identity_key("mega://alice@example.com/AbCd1234/EfGh5678", "new.docx"),
+            None
+        );
     }
 
     /// #2508: フラット ID のクラウドへ作り直して着地した項目は、実績の ID からキーを組む。
@@ -1296,6 +1316,47 @@ mod tests {
             "seafilehttp://tester@example.com@127.0.0.1:8000/92d6b725-ac7d-4183-ab14-715cd3f882cd"
         );
         assert_ne!(a.to_canonical_url(), b.to_canonical_url());
+    }
+
+    /// MEGA へ転送した項目の追従キーは組めない（宛先の区間はハンドルで、名前から合成すると
+    /// 実在しないキーへタグが流れる, #2536）。
+    #[test]
+    fn transferred_identity_key_into_mega_is_not_derived() {
+        let dest = VirtualPath::from_string("mega://alice@example.com/AbCd1234");
+        assert_eq!(
+            transferred_identity_key(&dest, &[], Path::new("/AbCd1234/report.txt")),
+            None
+        );
+        assert_eq!(
+            transferred_identity_key(
+                &dest,
+                &["sub".to_string()],
+                Path::new("/AbCd1234/sub/report.txt")
+            ),
+            None
+        );
+    }
+
+    /// MEGA は**全階層で**表示名が境界パスの区間（ノードハンドル）と違う。名前で join すると
+    /// 同名のノードが同じ同一性キーに畳まれ、ハンドルでない区間も組んでしまう（#2536）。
+    #[test]
+    fn child_location_of_mega_uses_the_row_path_not_the_name() {
+        let root = VirtualPath::from_string("mega://alice@example.com/");
+        let a = child_location_of(&root, "report.txt", Path::new("/AbCd1234"))
+            .expect("MEGA の行は所在を持つ");
+        let b = child_location_of(&root, "report.txt", Path::new("/EfGh5678"))
+            .expect("MEGA の行は所在を持つ");
+        assert_eq!(a.to_canonical_url(), "mega://alice@example.com/AbCd1234");
+        assert_ne!(a.to_canonical_url(), b.to_canonical_url());
+
+        // 深い階層でも同じ（Seafile はルート直下だけだった）。
+        let dir = VirtualPath::from_string("mega://alice@example.com/AbCd1234");
+        let c = child_location_of(&dir, "report.txt", Path::new("/AbCd1234/IjKl9012"))
+            .expect("MEGA の行は所在を持つ");
+        assert_eq!(
+            c.to_canonical_url(),
+            "mega://alice@example.com/AbCd1234/IjKl9012"
+        );
     }
 
     #[test]

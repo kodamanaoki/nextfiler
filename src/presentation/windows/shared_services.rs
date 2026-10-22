@@ -21,6 +21,7 @@ use crate::domain::FileSystem;
 use crate::domain::config::{AppConfig, ConfigStore};
 use crate::infrastructure::folder_size_cache_repository::FolderSizeCacheRepository;
 use crate::infrastructure::ftp_filesystem::FtpConnections;
+use crate::infrastructure::mega_filesystem::MegaConnections;
 use crate::infrastructure::s3_filesystem::S3Connections;
 use crate::infrastructure::seafile_filesystem::SeafileConnections;
 use crate::infrastructure::sftp_filesystem::SftpConnections;
@@ -63,6 +64,7 @@ pub struct SharedServices {
     pub webdav_connections: Arc<WebDavConnections>,
     pub s3_connections: Arc<S3Connections>,
     pub seafile_connections: Arc<SeafileConnections>,
+    pub mega_connections: Arc<MegaConnections>,
     pub wpd_devices: Arc<WpdDevices>,
     pub auth_services: Arc<AuthServices>,
     pub history_manager: Arc<HistoryManager>,
@@ -174,6 +176,7 @@ impl SharedServices {
         let webdav_connections = Arc::new(WebDavConnections::new());
         let s3_connections = Arc::new(S3Connections::new());
         let seafile_connections = Arc::new(SeafileConnections::new());
+        let mega_connections = Arc::new(MegaConnections::new());
         let wpd_devices = Arc::new(WpdDevices::new());
 
         // タブの色分け・カスタム名（#1437）。`config.toml` とは別ファイルを持たず、
@@ -194,6 +197,7 @@ impl SharedServices {
             webdav_connections,
             s3_connections,
             seafile_connections,
+            mega_connections,
             wpd_devices,
             auth_services,
             history_manager,

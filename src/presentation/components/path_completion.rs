@@ -36,7 +36,7 @@ pub fn split_input(text: &str) -> Option<(&str, &str)> {
 /// 親の綴りを、子を列挙してよい場所へ解決する。補完しない親なら `None`。
 ///
 /// 補完するのは**名前を継ぎ足せば辿れる場所**だけ——絶対の物理パス（ドライブか共有名つきの
-/// UNC）と、パス型の接続先（SFTP / FTP / WebDAV / S3 / Seafile のライブラリ内）。ID ベースのクラウド
+/// UNC）と、パス型の接続先（SFTP / FTP / WebDAV / S3 / Seafile のライブラリ内）。MEGA は全階層で補完しない。ID ベースのクラウド
 /// （Google Drive / Box）や URL 型のクラウド・シェル・検索結果は、名前を継いでもどこも指さない
 /// ので対象外にする。
 ///
@@ -67,6 +67,9 @@ pub fn parent_location(parent_text: &str) -> Option<VirtualPath> {
             VirtualPath::Seafile {
                 ref host, ref path, ..
             } if !host.is_empty() && !path.trim_matches('/').is_empty() => Some(location),
+            // MEGA は**全階層で**補完しない。子の表示名を継ぐと、区間がノードハンドルの境界パスに
+            // ハンドルでない区間を組んでしまう（#2536。Seafile はルート直下だけ）。
+            VirtualPath::Mega { .. } => None,
             _ => None,
         };
     }
@@ -280,6 +283,15 @@ mod tests {
             ),
             Some(VirtualPath::Seafile { .. })
         ));
+    }
+
+    /// MEGA は**全階層で**補完しない。子の表示名を継ぐと、区間がノードハンドルの境界パスに
+    /// ハンドルでない区間を組んでしまう（#2536。Seafile はルート直下だけ）。
+    #[test]
+    fn mega_never_completes() {
+        assert!(parent_location("mega://alice@example.com/").is_none());
+        assert!(parent_location("mega://alice@example.com/AbCd1234/").is_none());
+        assert!(parent_location("mega://alice@example.com/AbCd1234/EfGh5678/").is_none());
     }
 
     /// ID ベースのクラウドは名前を継いでもどこも指さない（#1366 と同じ理由）。

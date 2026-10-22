@@ -79,6 +79,10 @@ dispatch_commands! {
         });
     }
 
+    menu::IDM_NET_MEGA_CONNECT => {
+        Self::post_modal(window, ModalDialogKind::MegaConnect { user: None });
+    }
+
     menu::IDM_NET_M365_LOGIN => { Self::handle_m365_login(window, state); }
     menu::IDM_NET_M365_LOGOUT => { Self::handle_m365_logout(window, state); }
     menu::IDM_NET_ODP_LOGIN => { Self::handle_odp_login(window, state); }
@@ -501,6 +505,21 @@ impl NetworkHandler {
         unsafe { Self::navigate_after_connect(window, outcome) };
     }
 
+    /// MEGA 接続フロー（[`ConnectFlow::connect_mega`]）を実行し、成功したら接続先へ移動する
+    /// （#2536）。
+    ///
+    /// `initial_user` はアドレスバーで `mega://` を開こうとして未接続だった場合のフォールバック
+    /// 起動でダイアログの初期値に使う（メニュー起動時は `None`）。
+    pub(crate) unsafe fn open_mega_connect(window: HWND, initial_user: Option<&str>) {
+        let Some((h_font, connections)) =
+            (unsafe { Self::font_and(window, |s| s.services.mega_connections.clone()) })
+        else {
+            return;
+        };
+        let outcome = ConnectFlow::connect_mega(window, h_font, &connections, initial_user);
+        unsafe { Self::navigate_after_connect(window, outcome) };
+    }
+
     /// 接続管理ダイアログ（#1329）を開き、手放した接続を開いているタブを退避させたうえで、
     /// 新規接続した場合はその接続先へ移動する。
     pub(crate) unsafe fn open_connections_manage(window: HWND) {
@@ -512,6 +531,7 @@ impl NetworkHandler {
                 webdav: s.services.webdav_connections.clone(),
                 s3: s.services.s3_connections.clone(),
                 seafile: s.services.seafile_connections.clone(),
+                mega: s.services.mega_connections.clone(),
             })
         }) else {
             return;

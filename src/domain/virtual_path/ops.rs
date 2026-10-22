@@ -426,6 +426,23 @@ impl VirtualPathOps for VirtualPath {
                     })
                 }
             }
+            Self::Mega { user, path } => {
+                // `/<h>/<h>` の親は末尾区間を落とした文字列。ルート `/`（Cloud Drive）に親は無い。
+                // 区間は名前でなくノードハンドルなので、文字列の操作だけで親になる。
+                if path == "/" || path.is_empty() {
+                    None
+                } else {
+                    let trimmed = path.trim_end_matches('/');
+                    let parent_path = match trimmed.rfind('/') {
+                        Some(0) | None => "/".to_string(),
+                        Some(pos) => trimmed[..pos].to_string(),
+                    };
+                    Some(Self::Mega {
+                        user: user.clone(),
+                        path: parent_path,
+                    })
+                }
+            }
             Self::Wpd { device, path } => {
                 // デバイスのルート `/` の親は「デバイス」セクション見出し（#1401）。ツリーの階層
                 // （見出し → 各デバイス）と一致させる。それ以外は末尾 1 段を落とす。
@@ -507,7 +524,9 @@ impl VirtualPathOps for VirtualPath {
             | Self::S3 { .. }
             // Seafile も S3 と同型: ルートは `/`（ライブラリ一覧）だけで、ライブラリ（`/repo_id`）は
             // 一覧の中の 1 項目（ライブラリ自体の作成・削除・改名は FS 側が明示エラーで止める）。
-            | Self::Seafile { .. } => self.parent().is_none(),
+            // MEGA も同型（ルートは Cloud Drive の `/` だけ。直下のノードは一覧の中の 1 項目）。
+            | Self::Seafile { .. }
+            | Self::Mega { .. } => self.parent().is_none(),
             // WPD は `parent()` が常にある（ルートの親は `devices://` 見出し）ので、
             // 「ルート」はデバイスのルート `/` で見る。ストレージ（`/内部共有ストレージ`）は
             // 一覧の中の 1 項目で、ここでは弾かない（Seafile のライブラリと同型）。
@@ -674,6 +693,17 @@ impl VirtualPathOps for VirtualPath {
                     secure: *secure,
                 }
             }
+            // 名前でなく**ハンドルを置く**契約（境界パスの区間はノードハンドル）。名前から子の
+            // ハンドルは決まらないので、行からは `child_for_listing_item` / `child_location_of`
+            // （行の境界パスを使う）で組むこと。ここは新規ファイルの宛先（最後の区間がこれから作る
+            // 名前）を合成するジョブ層の `join_child` 用（`resolve_for_write` が読む）。
+            Self::Mega { user, path } => {
+                let base = path.trim_end_matches('/');
+                Self::Mega {
+                    user: user.clone(),
+                    path: format!("{}/{}", base, child),
+                }
+            }
             Self::Wpd { device, path } => {
                 let base = path.trim_end_matches('/');
                 Self::Wpd {
@@ -789,6 +819,20 @@ impl VirtualPathOps for VirtualPath {
                 if trimmed.is_empty() {
                     // サーバールート `/` の表示名はホスト名（タブ名等に使う）。
                     Some(host.clone())
+                } else {
+                    trimmed.rsplit('/').next().map(|s| s.to_string())
+                }
+            }
+            // MEGA の区間はノードハンドルで名前ではない（表示名は FS の get_display_name が担う）。
+            // ルート `/` はログイン名（空ならサービス名）。
+            Self::Mega { user, path } => {
+                let trimmed = path.trim_end_matches('/');
+                if trimmed.is_empty() {
+                    Some(if user.is_empty() {
+                        "mega.nz".to_string()
+                    } else {
+                        user.clone()
+                    })
                 } else {
                     trimmed.rsplit('/').next().map(|s| s.to_string())
                 }
@@ -987,6 +1031,10 @@ impl VirtualPathOps for VirtualPath {
                     secure: *secure,
                 }
             }
+            Self::Mega { user, path } => Self::Mega {
+                user: user.clone(),
+                path: format!("/{}", normalize_url_path(path)),
+            },
             Self::Wpd { device, path } => Self::Wpd {
                 device: device.clone(),
                 path: format!("/{}", normalize_url_path(path)),

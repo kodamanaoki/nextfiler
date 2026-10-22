@@ -2084,14 +2084,17 @@ dependencies = [
 name = "nextfiler"
 version = "0.1.0"
 dependencies = [
+ "aes",
  "anyhow",
  "base64 0.23.0",
  "bytemuck",
  "bzip2",
  "cab",
+ "cbc",
  "chrono",
  "crc32fast",
  "crossbeam-channel",
+ "ctr",
  "delharc",
  "dirs",
  "embed-resource",
@@ -2110,6 +2113,8 @@ dependencies = [
  "lz4_flex",
  "md5",
  "mockito",
+ "num-bigint",
+ "pbkdf2",
  "proc-macro2",
  "quick-xml",
  "rand 0.10.2",

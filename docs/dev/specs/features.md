@@ -15,7 +15,7 @@ NextFiler の機能要件・実行モデルに関する仕様です。
 | **シェルネームスペース** | PC・ごみ箱などのシェルネームスペースのブラウズ            |
 | **圧縮ファイル**         | 圧縮ファイルのブラウズ（ZIP / RAR / 7z / tar 系 / gz / bz2 / xz / zst / lz4 / CAB / ISO / LZH）。**物理書庫の ZIP だけは書き込み可**（追加・削除・名前の変更など、#1477）で、ネストした書庫と ZIP 以外は読み取り専用。アーカイブ内のアーカイブも多段で開ける |
 | **クラウド**             | SharePoint / OneDrive（Business・Personal）/ Google Drive / Dropbox / Box / pCloud。サービスごとに有効／無効を設定でき、既定はすべて無効。iCloud Drive は公開 API が無いため対象外（iCloud for Windows の同期フォルダーをローカルとして扱う）。デスクトップクライアントの同期フォルダー（OneDrive / iCloud Drive / Nutstore / SeaDrive ほか Cloud Files API に乗るもの、Dropbox、Google Drive for desktop のミラーフォルダー、Box Drive、pCloud の同期フォルダー）は自動検出してツリーの「同期フォルダー」セクションに並べる（#1508 / #2467 / #2468 / #2470 / #2472 / #2473） |
-| **ネットワーク**         | SMB（UNC パスとして扱う。ツリーの「ネットワーク」→ サーバー（`\\HOST`）→ 共有と辿れ、サーバーの共有一覧は WNet で列挙する #1489）/ SFTP（`sftp://`）/ FTP・FTPS（`ftp://` / `ftps://`）/ WebDAV（`webdav://` / `davs://`）/ S3・S3 互換（`s3://` / `s3http://`）/ Seafile（`seafile://` / `seafilehttp://`、Web API） |
+| **ネットワーク**         | SMB（UNC パスとして扱う。ツリーの「ネットワーク」→ サーバー（`\\HOST`）→ 共有と辿れ、サーバーの共有一覧は WNet で列挙する #1489）/ SFTP（`sftp://`）/ FTP・FTPS（`ftp://` / `ftps://`）/ WebDAV（`webdav://` / `davs://`）/ S3・S3 互換（`s3://` / `s3http://`）/ Seafile（`seafile://` / `seafilehttp://`、Web API）/ MEGA（`mega://`、API 直結・エンドツーエンド暗号を端末で復号） |
 | **ポータブルデバイス**   | USB でつないだスマホ・デジタルカメラ（MTP/PTP）を `wpd://<デバイス名>/<ストレージ>/…` としてブラウズ・コピー・フォルダー作成・改名・削除（デバイスにごみ箱は無く、削除は仮想ごみ箱へ退避。日時変更は非対応）。ツリーの「デバイス」セクションに並び、抜き差しは自動では反映されない（一覧は F5、ツリーは再起動まで）。保存する接続も認証も無い（[WPD](filesystem/wpd.md)） |
 | **疑似フォルダー**       | ツリーのセクション見出し（`pinned://` / `tag://` / `drives://` / `cloud://` / `sync://` / `wsl://` / `devices://`）、ホーム画面（`home://`、[ホーム画面](ui/home_view.md)）、クラウドの合成ルート（`onedrive-root://` / `sharepoint-root://`）、検索結果（`search://`）、タグの横断集約（`tag://{id}`） |
 
@@ -585,7 +585,7 @@ NextFiler の機能要件・実行モデルに関する仕様です。
   上書き判定とフォルダー比較で秒未満の誤差を吸収するタイムスタンプ許容誤差（`timestamp_tolerance_secs`。#1485）。
 - **使用中のアプリの表示**: 削除・上書きが失敗したとき、そのファイルを使っているアプリを Restart Manager で
   引いて示します（#1348）。
-- **リモートファイルの編集**: ローカル実体でない FS（SFTP / FTP / WebDAV / S3 / Seafile / クラウド）の 1 件に
+- **リモートファイルの編集**: ローカル実体でない FS（SFTP / FTP / WebDAV / S3 / Seafile / MEGA / クラウド）の 1 件に
   `E` を押すと、一時コピーで編集し、保存を確認したうえで書き戻します（#1458。
   [コマンド仕様](operations/commands.md#リモートファイルの編集)）。
 - **属性とタイムスタンプ**: 属性変更に圧縮・暗号化・非インデックスを加え、NTFS の圧縮と EFS に実際に反映します

@@ -464,7 +464,8 @@ steps = ["select-all", "clipboard-copy"]
 | `webdav-connect` | `davs` `nextcloud` `owncloud` `nas` | WebDAV 接続 | ○ |
 | `s3-connect` | `aws` `amazon` `minio` `wasabi` `r2` `bucket` | S3 接続 | ○ |
 | `seafile-connect` | `seafile` `seahub` | Seafile 接続 | ○ |
-| `connection-manage` | `connections` `disconnect` | 接続の管理（SFTP / FTP / WebDAV / S3 / Seafile） | ○ |
+| `mega-connect` | `mega` | MEGA 接続 | ○ |
+| `connection-manage` | `connections` `disconnect` | 接続の管理（SFTP / FTP / WebDAV / S3 / Seafile / MEGA） | ○ |
 | `m365-login` | `microsoft-login` `office-login` | Microsoft 365 にログイン | ○ |
 | `m365-logout` | `microsoft-logout` `office-logout` | Microsoft 365 からログアウト | ○ |
 | `onedrive-login` | — | OneDrive にログイン | ○ |
@@ -5860,9 +5861,29 @@ tar 系 / 単体圧縮 / CAB / ISO / LZH は従来どおり読み取り専用。
   - 接続を削除しても**サーバー側のトークンは失効させない**（同じアカウントの他のクライアントまで
     ログアウトさせてしまうため）。
 
+#### MEGA 接続
+
+- **動作**: MEGA（mega.nz）へ API で接続し、`mega://` としてブラウズできるようにする（#2536）。同期
+  クライアント（MEGAsync）は要らない。
+- **トリガー**: ネットワークメニューの「MEGA に接続…」、コマンドパレット（`mega-connect`）、
+  接続の管理の「新規」、アドレスバーへの `mega://` 入力（未接続ならダイアログへフォールバック）。
+- **詳細**:
+  - メールアドレス / パスワード / 2 段階認証コード（任意）/ ログイン状態を保存するかを入力する。接続先は
+    `mega.nz` 固定なのでサーバーの入力は無い。
+  - パスワードでログインしてセッションを得て、**保存するのはセッションだけ**（DPAPI 暗号化）。パスワードは
+    保存しない。MEGA はエンドツーエンド暗号で、セッションには名前と内容の復号に要るマスター鍵が入るが、
+    サーバーが保持する鍵で包んだ形でしか保存しない。
+  - 2 段階認証が有効でコードが空なら、サーバーが要求してきた時点でダイアログを入力値を保ったまま
+    開き直す（Seafile と同じ）。
+  - 接続の identity は**ログイン名**（大文字小文字を区別しない）。アドレスバーは
+    `mega://<メールアドレス>/<ノードハンドル>/…` の形で、フォルダーは**名前でなくノードハンドルで識別する**
+    （同じフォルダーに同名の項目が並びうるため）。
+  - 接続を削除すると**サーバー側のセッションも閉じる**（MEGA のセッションはログインごとに別物で、他の
+    クライアントを巻き込まない）。
+
 #### 接続の管理
 
-- **動作**: SFTP / FTP / WebDAV / S3 / Seafile の**保存済み接続**を一覧し、新規・編集・切断・削除を行う。
+- **動作**: SFTP / FTP / WebDAV / S3 / Seafile / MEGA の**保存済み接続**を一覧し、新規・編集・切断・削除を行う。
 - **トリガー**: ネットワークメニューの「接続の管理…」、コマンドパレット（`connection-manage`）。
 - **対象外**: SMB は[接続済み SMB 共有の管理](#smb-接続)、クラウドは[クラウド接続の管理](#クラウド接続の管理)が
   担当する（SMB は OS の接続を張り、クラウドは登録フォルダーを編集するため、データモデルが異なる）。

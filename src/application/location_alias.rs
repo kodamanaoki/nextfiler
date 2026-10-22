@@ -195,6 +195,9 @@ fn join_rest(base: &str, rest: &str, alias_name: &str) -> Result<String, AppErro
         // ライブラリ名ではなく repo_id（#2537）で、名前を継ぐと `Documents` を ID として
         // 問い合わせて失敗する。補完の `parent_location` と同じ線引き。
         VirtualPath::Seafile { path, .. } => !path.trim_matches('/').is_empty(),
+        // MEGA は**全階層で**区間がノードハンドル（表示名ではない、#2536）。名前を継ぐと
+        // ハンドルでない区間になるので、エイリアスの継ぎ足しは常に拒否する。
+        VirtualPath::Mega { .. } => false,
         _ => false,
     };
     match location {
@@ -448,6 +451,29 @@ mod tests {
         assert_eq!(
             ex(&s, "/lib\\a b"),
             expanded("seafile://u@host/repo1/a%20b")
+        );
+    }
+
+    /// MEGA は全階層で区間がノードハンドル（#2536）。名前を継ぐエイリアスは常に拒否する。
+    #[test]
+    fn mega_never_joins_a_name() {
+        let s = Fake {
+            registered: vec![
+                reg("mega://alice@example.com/", "root"),
+                reg("mega://alice@example.com/AbCd1234", "dir"),
+            ],
+            ..Fake::default()
+        };
+        for alias in ["/root\\Documents", "/dir\\a b"] {
+            assert!(
+                matches!(expand(alias, &s), Err(AppError::AliasSubpathUnsupported(_))),
+                "{alias}"
+            );
+        }
+        assert_eq!(ex(&s, "/root"), expanded("mega://alice@example.com/"));
+        assert_eq!(
+            ex(&s, "/dir"),
+            expanded("mega://alice@example.com/AbCd1234")
         );
     }
 
