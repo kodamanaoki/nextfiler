@@ -660,16 +660,20 @@ impl CloudProvider for GoogleDriveProvider {
         &'a self,
         http: &'a CloudHttp<'a>,
         path: &'a Path,
-    ) -> Result<(), AppError> {
-        set_trashed(http, path, true).await
+    ) -> Result<Option<PathBuf>, AppError> {
+        // ID が変わらないので入力のパスがそのまま鍵になる。
+        set_trashed(http, path, true)
+            .await
+            .map(|()| Some(path.to_path_buf()))
     }
 
     async fn untrash_one<'a>(
         &'a self,
         http: &'a CloudHttp<'a>,
-        path: &'a Path,
+        _src: &'a Path,
+        trash: &'a Path,
     ) -> Result<(), AppError> {
-        set_trashed(http, path, false).await
+        set_trashed(http, trash, false).await
     }
 
     // `remove_empty_dir`（#2029）は実装しない。この API の削除は配下ごと消すので

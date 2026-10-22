@@ -838,10 +838,187 @@ fn test_does_not_declare_permanent_delete() {
     assert!(!BoxProvider::create().deletes_permanently());
 }
 
-/// Box は trash 行きだが `trash == src` で戻せる保証が無いので、復元可能なごみ箱送りは宣言しない（#2712）。
+/// Box の `DELETE` はごみ箱行きで、`POST /{kind}/{id}` が id 不変で戻す（実測 2026-10-21）ので、
+/// 復元可能なごみ箱送りを宣言する（#2713）。
 #[test]
-fn test_does_not_declare_restorable_trash() {
-    assert!(!BoxProvider::create().trashes_restorably());
+fn test_declares_restorable_trash() {
+    assert!(BoxProvider::create().trashes_restorably());
+}
+
+// ─── ごみ箱からの復元（#2713）────────────────────────────────────────────────
+
+/// `untrash_one` を `box://{id}` に対して呼ぶ。
+async fn untrash(url: &str, id: &str) -> Result<(), AppError> {
+    let client = client();
+    let provider = BoxProvider::create();
+    let p = PathBuf::from(format!("box://{id}"));
+    provider.untrash_one(&http!(client, url), &p, &p).await
+}
+
+#[tokio::test]
+async fn untrash_restores_file() {
+    let mut server = Server::new_async().await;
+    let m = server
+        .mock("POST", "/files/9")
+        .with_status(201)
+        .with_body(r#"{"type":"file","id":"9"}"#)
+        .expect(1)
+        .create_async()
+        .await;
+    untrash(&server.url(), "9").await.expect("restore");
+    m.assert_async().await;
+}
+
+/// 落ちる条件: 404 で即 gone にする実装。
+#[tokio::test]
+async fn untrash_falls_through_to_folder_kind() {
+    let mut server = Server::new_async().await;
+    let _file = server
+        .mock("POST", "/files/9")
+        .with_status(404)
+        .create_async()
+        .await;
+    let folder = server
+        .mock("POST", "/folders/9")
+        .with_status(201)
+        .with_body(r#"{"type":"folder","id":"9"}"#)
+        .expect(1)
+        .create_async()
+        .await;
+    untrash(&server.url(), "9").await.expect("restore folder");
+    folder.assert_async().await;
+}
+
+#[tokio::test]
+async fn untrash_all_kinds_404_is_path_not_found() {
+    let mut server = Server::new_async().await;
+    for kind in ["files", "folders", "web_links"] {
+        server
+            .mock("POST", format!("/{kind}/9").as_str())
+            .with_status(404)
+            .create_async()
+            .await;
+    }
+    let err = untrash(&server.url(), "9").await.unwrap_err();
+    assert!(matches!(err, AppError::PathNotFound(_)), "{err:?}");
+}
+
+/// 落ちる条件: `BoxError` のまま返す実装、`PathNotFound` にする実装（Undo 記録から捨てられ、
+/// 戻せる項目を失う）。
+#[tokio::test]
+async fn untrash_name_in_use_is_already_exists_with_name() {
+    let mut server = Server::new_async().await;
+    let _post = server
+        .mock("POST", "/files/9")
+        .with_status(409)
+        .with_body(r#"{"type":"error","status":409,"code":"item_name_in_use","message":"x"}"#)
+        .create_async()
+        .await;
+    let _name = server
+        .mock("GET", "/files/9/trash")
+        .match_query(Matcher::Any)
+        .with_status(200)
+        .with_body(r#"{"type":"file","id":"9","name":"a.txt"}"#)
+        .create_async()
+        .await;
+    let err = untrash(&server.url(), "9").await.unwrap_err();
+    assert!(
+        matches!(&err, AppError::AlreadyExists(n) if n == "a.txt"),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
+async fn untrash_forbidden_but_active_is_ok() {
+    let mut server = Server::new_async().await;
+    let _post = server
+        .mock("POST", "/files/9")
+        .with_status(403)
+        .with_body(r#"{"code":"access_denied_insufficient_permissions"}"#)
+        .create_async()
+        .await;
+    let _get = server
+        .mock("GET", "/files/9")
+        .match_query(Matcher::Any)
+        .with_status(200)
+        .with_body(r#"{"type":"file","id":"9","item_status":"active"}"#)
+        .create_async()
+        .await;
+    untrash(&server.url(), "9").await.expect("already restored");
+}
+
+#[tokio::test]
+async fn untrash_forbidden_and_not_active_is_error() {
+    let mut server = Server::new_async().await;
+    let _post = server
+        .mock("POST", "/files/9")
+        .with_status(403)
+        .with_body(r#"{"code":"access_denied_insufficient_permissions"}"#)
+        .create_async()
+        .await;
+    let _get = server
+        .mock("GET", "/files/9")
+        .match_query(Matcher::Any)
+        .with_status(200)
+        .with_body(r#"{"type":"file","id":"9","item_status":"trashed"}"#)
+        .create_async()
+        .await;
+    let err = untrash(&server.url(), "9").await.unwrap_err();
+    assert!(matches!(err, AppError::BoxError(_)), "{err:?}");
+}
+
+/// FS 経由の通常削除は DELETE（ごみ箱行き）で、`trash == src` の材料を返す。
+#[test]
+fn delete_items_returns_trash_keys_for_box() {
+    let mut server = Server::new();
+    let m = server
+        .mock("DELETE", "/files/33")
+        .with_status(204)
+        .expect(1)
+        .create();
+    let fs = create_test_fs(&server.url());
+    let items = fs
+        .delete_items(&[PathBuf::from("box://33")], None, None, None, None)
+        .expect("delete");
+    m.assert();
+    assert_eq!(
+        items,
+        vec![crate::domain::file_system::TrashedItem {
+            src: PathBuf::from("box://33"),
+            trash: PathBuf::from("box://33"),
+        }]
+    );
+}
+
+/// 409 の 1 件は `restored` にも `gone` にも入らず（Undo 記録に残る）、もう 1 件は戻る。
+#[test]
+fn restore_trashed_keeps_name_conflict_out_of_restored_and_gone() {
+    let mut server = Server::new();
+    let _a = server
+        .mock("POST", "/files/1")
+        .with_status(409)
+        .with_body(r#"{"code":"item_name_in_use"}"#)
+        .create();
+    let _a_name = server
+        .mock("GET", "/files/1/trash")
+        .match_query(Matcher::Any)
+        .with_status(200)
+        .with_body(r#"{"name":"a.txt"}"#)
+        .create();
+    let _b = server
+        .mock("POST", "/files/2")
+        .with_status(201)
+        .with_body(r#"{"id":"2"}"#)
+        .create();
+    let fs = create_test_fs(&server.url());
+    let item = |id: &str| crate::domain::file_system::TrashedItem {
+        src: PathBuf::from(format!("box://{id}")),
+        trash: PathBuf::from(format!("box://{id}")),
+    };
+    let (outcome, result) = fs.restore_trashed(&[item("1"), item("2")], None, None, None);
+    assert_eq!(outcome.restored, vec![PathBuf::from("box://2")]);
+    assert!(outcome.gone.is_empty());
+    assert!(matches!(result, Err(AppError::AlreadyExists(n)) if n == "a.txt"));
 }
 
 // ─── 同一アカウント内 copy/move の衝突解決（#1153）──────────────────────────

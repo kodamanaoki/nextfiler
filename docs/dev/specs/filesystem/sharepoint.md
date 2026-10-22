@@ -262,7 +262,7 @@ parentReference の組み立てだけを差し込む。
 | ダウンロード | `open_read` | ✅ 実装済 | `GET /drives/{id}/root:/{path}:/content` |
 | アップロード | `open_write` | ✅ 実装済 | `PUT` (≤4 MB) / Upload Session (>4 MB) |
 | リネーム | `rename` | ✅ 実装済 | `PATCH /drives/{id}/root:/{path}` |
-| 削除 | `delete_items` | ✅ 実装済 | `DELETE /drives/{id}/root:/{path}` |
+| 削除 | `delete_items` / `delete_items_partial` | ✅ 実装済 | `DELETE /drives/{id}/root:/{path}`（recycle bin 行き）。`trashes_restorably` は宣言しない（Graph v1.0 の `restore` は 400 `notSupported`。#2713）ので `Z` では戻せない |
 | コピー | `copy_items` | ✅ 実装済 | `POST /drives/{id}/root:/{path}:/copy` |
 | 移動 | `move_items` | ✅ 実装済 | `PATCH /drives/{id}/root:/{path}` |
 | 複製 | `duplicate_item` | ✅ 実装済 | `POST /drives/{id}/root:/{path}:/copy` |
@@ -450,7 +450,8 @@ DELETE /drives/{driveId}/root:/{itemPath}
 ```
 
 - 複数アイテムの一括削除: ループで逐次実行
-- 個別アイテムの削除失敗時は `log::error!` を出力して次のアイテムに進む（処理は継続）
+- 個別アイテムの削除に失敗したらそこで止めてエラーを返す（消せた分は `delete_items_partial` の実績）。以前は失敗をログに出すだけで成功を返していた（#2713）
+- `GraphProvider::trashes_restorably` は既定の `false` のまま（restore が 400 `notSupported`。beta のサイト recycleBin なら戻せるが採っていない）
 
 ### 5.8 リネーム操作（`rename`）
 

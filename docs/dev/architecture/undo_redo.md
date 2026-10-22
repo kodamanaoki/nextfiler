@@ -53,7 +53,7 @@ Application   JobManager (job_manager.rs)
 | `Duplicate` | `fs` / `items: Vec<DuplicateRecordItem>`（`item` = 複製元・表示名・生成名・複製先フォルダー `dest_dir`、`created` = 生成物）。複製先は項目ごとに持つ（#2261）ので記録全体の `dest_dir` は無い | 生成物を全件ごみ箱送り | `items` を同じ名前で作り直す |
 | `CreateDirs` | `fs` / `parent` / `entries`（親からのセグメント列）/ `created_roots`（新規に作った根）/ `entry_roots`（`entries` と同順の所属する根。#2492）（#1365） | `created_roots`（各項目で最初に新規になった段）だけをごみ箱送り。既存だった中間・葉は消さない | `entries` を同じ `parent` へ `request_create_dirs` で投げ直す（既存の段はスキップ） |
 | `CreateFiles` | `fs` / `parent` / `template` / `created`（実際に作ったファイル） | 生成物を全件ごみ箱送り | `created` の名前で同じ `template` から作り直す（採番し直さない。#2678） |
-| `Delete` | `fs` / `paths` / `names` / `trash_paths` / `virtual_trash` | `trash_paths`（ごみ箱内パス）へ `restore_items`（undelete）で復元。シェルを持たず `supports_trash_restore` を宣言する FS（Google Drive）は `RestoreItemsJob` が `restore_trashed`（`PATCH {trashed: false}`）へ分岐し、`trash_paths` は元の `paths` と同じ ID（#2712）。`virtual_trash` があれば退避先からコピーで戻す（[仮想ごみ箱](#仮想ごみ箱1434)） | 元 `paths` を再度ごみ箱送り（仮想ごみ箱の対象は再退避） |
+| `Delete` | `fs` / `paths` / `names` / `trash_paths` / `virtual_trash` | `trash_paths`（ごみ箱内パス）へ `restore_items`（undelete）で復元。シェルを持たず `supports_trash_restore` を宣言する FS（Google Drive・OneDrive 個人用・Box・Dropbox のファイル）は `RestoreItemsJob` が `restore_trashed` へ分岐する。`trash_paths` は復元の**鍵**（Google Drive / Box は元の `paths` と同じ ID、OneDrive 個人用は item id、Dropbox は file id）で、元パスは `RestoreItemsJob.origins`（`paths` と同順）が運ぶ（#2712 / #2713）。`virtual_trash` があれば退避先からコピーで戻す（[仮想ごみ箱](#仮想ごみ箱1434)） | 元 `paths` を再度ごみ箱送り（仮想ごみ箱の対象は再退避） |
 | `Shortcut` | `fs` / `items`（`(リンク先, 生成した .lnk)` の対, #590） | 生成した `.lnk` 群をごみ箱送り | `items` から再生成（ローカル宛先限定） |
 | `Link` | `fs` / `dest_dir` / `mode` / `items: Vec<LinkRecordItem>`（`target` / `link` / 作成直後に控えた同一性 `identity`）/ `overwritten`（上書きして作ったリンクの名前）（#1342 / #2369 / #2380） | 生成したリンクを、控えと照合してからごみ箱送り。照合できなかった項目は消さずに記録へ残す。上書きして作ったリンク（`overwritten`）は元に戻せないので消さず、件数を Undo 時にトーストで知らせる | `items` の名前で同じ `dest_dir` へ作り直す（`dest_name` に記録した名前を載せる）。`overwritten` は新しい記録へ引き継ぐ（ローカル宛先限定） |
 | `Copy` | `src_fs` / `dest_fs` / `dest_dir` / `items`（`(src, dest)` 対）/ `placements`（項目ごとの前向きの配置, #1645 / #1479） | 生成した `dest` 群をごみ箱送り | `src` 群を `dest_dir` へ同じ配置で再コピー |
@@ -135,7 +135,7 @@ Application   JobManager (job_manager.rs)
 ＝ローカル FS のときのみ可逆**とする。これにより Undo 由来の削除が常にごみ箱送りになり、
 クラウド FS の永続削除を Undo 経由で引き起こさない。ただし**逆操作が「復元」である `Delete` だけは**、
 シェルのごみ箱に加えて `WritableFileSystem::supports_trash_restore` を宣言した FS
-（Google Drive のみ。#2712）も可逆とする（判定は `undo_controller` の `restores_deleted_items`）。
+（Google Drive・OneDrive 個人用・Box・Dropbox のファイル。#2712 / #2713）も可逆とする（判定は `undo_controller` の `restores_deleted_items`）。
 
 | 種別 | 可逆条件 |
 | --- | --- |
@@ -146,7 +146,7 @@ Application   JobManager (job_manager.rs)
 | `CreateDirs` | `created_roots` が非空（新規に作った根がある）かつ `fs` がごみ箱能力を持つ（#1365） |
 | `Shortcut` / `Link` | `fs` がごみ箱能力を持つ（ローカル。`Create` と同じ条件。#590 / #1342） |
 | `CreateFiles` | `created` が非空かつ `fs` がごみ箱能力を持つ（#2678） |
-| `Delete` | `trash_paths` が非空（消えた分を捕捉できた）かつ `fs` がごみ箱能力を持つ（シェルのごみ箱、または `supports_trash_restore`＝Google Drive。#2712）。**または `virtual_trash` がある**（退避先から戻すのでシェルの能力は要らない。#1434） |
+| `Delete` | `trash_paths` が非空（消えた分を捕捉できた）かつ `fs` がごみ箱能力を持つ（シェルのごみ箱、または `supports_trash_restore`＝Google Drive・OneDrive 個人用・Box・Dropbox のファイル。#2712 / #2713）。**または `virtual_trash` がある**（退避先から戻すのでシェルの能力は要らない。#1434） |
 | `Copy` / `Move` | 常に `true`（可逆条件を満たしたときだけ構築されるため） |
 | `SetAttributes` | `items` が非空。逆適用は変えたビットの書き戻しで削除を伴わないため、ごみ箱能力は不要（#939） |
 | `UpdateTimestamps` | `items` が非空**かつ全項目が「変更した種別の旧値」を持つ**（#1621） |
@@ -436,18 +436,36 @@ Redo（再削除）も**単一 FS へ投げる**形なので、代表 1 つを�
 判定は**選択全体で 1 つ**——1 件でも宣言していない FS が混ざれば全体を通常削除にする（#1757）。
 利用者が答える確認は 1 つなので、項目ごとに分けると「元に戻せません」と答えたのに一部だけ戻せる
 （あるいはその逆）ことになる。
-なお登録はされるが、これらの FS の `delete_items` はごみ箱内パスを捕捉できず空 `Vec` を返すため、
+なお登録はされるが、復元の鍵を持てない FS（OneDrive for Business / SharePoint / Seafile / Nextcloud 系
+/ pCloud、および Dropbox のフォルダーを含む削除）の `delete_items` は鍵を捕捉できず空 `Vec` を返すため、
 確定する `Delete` レコードは `trash_paths` が空＝**Undo 不可**（記録のみ）になる。サーバー側の
 ごみ箱から復元できることと、NextFiler の `Z` で戻せることは別物なので混同しないこと。
 
-**Google Drive は例外で、通常削除が `Z` で戻せる**（#2712）。ごみ箱送り（`PATCH {trashed: true}`）で
-ID が変わらないため、`delete_items` は `trash == src` の `TrashedItem` を返せて `trash_paths` が埋まり、
-`supports_trash_restore` を宣言していれば可逆になる。Undo は `RestoreItemsJob` が `restore_trashed`
-（`{trashed: false}`）で戻し、Redo は再びごみ箱へ送る。完全削除（`Shift+Delete`）は `DELETE` のままで
-従来どおり `Opaque`。取り消しの前に Drive のごみ箱から消された項目は戻せずエラーになるが、
+**Google Drive（#2712）・OneDrive 個人用・Box・Dropbox のファイル（#2713）は例外で、通常削除が `Z` で
+戻せる**。ごみ箱送りで**復元の鍵**（`TrashedItem::trash`）が得られるため、`delete_items` は
+`TrashedItem{src: 元パス, trash: 鍵}` を返せて `trash_paths` が埋まり、`supports_trash_restore` を
+宣言していれば可逆になる。鍵は provider ごとに不透明な値で、履歴の照合（等値比較）と `untrash_one` でしか
+使わない。
+
+| サービス | 通常削除 | 鍵 | Undo（`restore_trashed`） |
+| --- | --- | --- | --- |
+| Google Drive | `PATCH /files/{id}` `{trashed: true}` | 入力パス（ID 不変） | `{trashed: false}` |
+| OneDrive 個人用 | `DELETE`（削除前に `GET ?$select=id` で item id を控える） | item id | `POST /me/drive/items/{id}/restore`。元の場所に別の項目がいれば呼ばない |
+| Box | `DELETE`（ごみ箱行き） | 入力パス（ID 不変） | `POST /{files\|folders\|web_links}/{id}` |
+| Dropbox（ファイル） | `files/delete_v2`（応答の file id を控える） | `id:...` | `list_revisions` の最新 rev で `files/restore`。元のパスに別の項目がいれば呼ばない |
+
+`CloudProvider::trash_one` は `Result<Option<PathBuf>>` を返し、`None` は「消せたが戻す鍵が無い」
+（Dropbox のフォルダー）。**消せた全項目が鍵を持つときだけ**材料を載せる——一部だけ載せると
+`undo_controller::build_delete_record` が鍵の無い項目を記録から落とし、戻せない項目が履歴から黙って消える。
+1 件でも `None` があれば、その削除全体が取り消せない記録になる。`restore_trashed(items: &[TrashedItem], ..)`
+の実績（`TrashRestoreOutcome`）は**鍵で**返す。
+
+Undo は `RestoreItemsJob` が `restore_trashed` で**削除の逆順に**戻し（親と子を同じ削除に入れると、同じ順では
+親がまだごみ箱に居て子の復元が 404 になり「もう戻せない」へ落ちる。#2713）、Redo は再びごみ箱へ送る。完全削除（`Shift+Delete`）は `DELETE` のままで
+従来どおり `Opaque`。取り消しの前にサービスのごみ箱から消された項目は戻せずエラーになるが、
 **履歴は塞がない**——`restore_trashed` は項目別の実績（`TrashRestoreOutcome`）を返し、戻せた分は
-Redo へ移し、確かに無い分（untrash の 404＝`PathNotFound`）は記録から外す（`split_trash_restore_undo`、
-`HistoryOutcome::Reduced`）。一時的な失敗・キャンセルで未処理の項目は Undo 側に残して再試行できる。
+Redo へ移し、確かに無い分（untrash の 404 等＝`PathNotFound`）は記録から外す（`split_trash_restore_undo`、
+`HistoryOutcome::Reduced`）。一時的な失敗・キャンセルで未処理の項目は Undo 側に残して再試行できる。元の場所に同名の項目があって止まった項目（`AlreadyExists`）も同じく Undo 側に残る（名前を変えて再び `Z` できる）。
 Redo（再びごみ箱へ）も同じく分ける——送れた項目は Undo 側へ、送れなかった項目は Redo 側に残す
 （`split_trash_delete_redo`。全体を Redo へ戻すと、ごみ箱にある項目がどの記録にも載らず、直後の `Z` が
 一つ前の無関係な操作を取り消す）。

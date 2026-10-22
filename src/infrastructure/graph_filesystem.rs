@@ -14,9 +14,9 @@ use crate::application::auth_service::AuthService;
 use crate::domain::error::AppError;
 use crate::domain::file_system::RelativeLocation;
 use crate::domain::file_system::{
-    ByteProgressScope, FileItem, FileSystem, FileType, ListingSink, NativeCopyOutcome,
-    ProgressInfo, SearchableFileSystem, TransferDest, TrashedItem, WebOpenableFileSystem,
-    WritableFileSystem, split_transfer_result,
+    ByteProgressScope, DeleteOutcome, FileItem, FileSystem, FileType, ListingSink,
+    NativeCopyOutcome, ProgressInfo, SearchableFileSystem, TransferDest, TrashRestoreOutcome,
+    TrashedItem, WebOpenableFileSystem, WritableFileSystem, split_transfer_result,
 };
 use crate::domain::fs_boundary_path::join_child;
 use crate::domain::virtual_path::SearchQuery;
@@ -151,6 +151,21 @@ pub trait GraphProvider: Send + Sync + Sized + 'static {
     /// 「サーバーがその名前を返せないから」ではない。後者だけを根拠にすると、利用者が手で
     /// 打った `…/a%2Fb` が実在する `a/b` 階層の**別名**になってしまう。
     fn item_path(ctx: &Self::Ctx) -> &str;
+
+    /// 通常削除が recycle bin 行きで、`POST items/{id}/restore` により項目単位で戻せるか（#2713）。
+    /// 既定は `false`。業務用 OneDrive・SharePoint の restore は 400 `notSupported`
+    /// （実測 2026-10-21）。個人用 OneDrive は id 不変で元の親へ戻る。
+    fn trashes_restorably(&self) -> bool {
+        false
+    }
+
+    /// 復元の鍵（`{item id}|{item_path}`）だけで元の場所と `items/{id}/restore` を組むための
+    /// `content_root`。元パスを解決し直さずに済むので、`items/{id}` 形式の元パス（消えた後は
+    /// 解決できない）でも事前確認ができる。ctx を使わない `content_root` の provider だけが
+    /// `Some` を返す。既定は `None`。
+    fn key_content_root(_fs: &GraphFileSystem<Self>) -> Option<String> {
+        None
+    }
 
     /// Graph API URL のルート（`{base}/me/drive` / `{base}/drives/{drive_id}`）。
     /// 以降の item/children/content/copy URL はすべて `{root}/root:/{path}…` 派生。
@@ -1484,6 +1499,252 @@ fn is_name_already_exists_body(body: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// 復元の鍵の区切り。鍵は `{item id}|{元の親の item id}|{削除時に解決した item_path}`（#2713）。
+///
+/// 元パスが `items/{id}` 形式だと、消えた後は元の親と名前を解決できず、衝突の事前確認も
+/// 親の有無の確認もできない。だから解決できている削除の時点で正規の item_path を鍵へ残す。
+/// 元の親の id は、restore の 404 が「親がまだ戻っていない」のか「ごみ箱からも消えた」のかを
+/// 分けるのに使う——親のパスに**同名の別フォルダー**が居ても、元の親が戻ったことにはならない。
+/// `|` は OneDrive / SharePoint の名前にも item id にも現れないので、区切りとして曖昧にならない。
+const TRASH_KEY_SEP: char = '|';
+
+/// 復元の鍵を分けたもの（[`TRASH_KEY_SEP`]）。区切りの無い鍵は id だけ。
+struct TrashKey {
+    id: String,
+    parent_id: Option<String>,
+    item_path: Option<String>,
+}
+
+fn split_trash_key(key: &Path) -> TrashKey {
+    let key = key.to_string_lossy();
+    let mut parts = key.splitn(3, TRASH_KEY_SEP);
+    let id = parts.next().unwrap_or_default().to_string();
+    let parent_id = parts.next().filter(|p| !p.is_empty()).map(str::to_string);
+    let item_path = parts.next().map(str::to_string);
+    TrashKey {
+        id,
+        parent_id,
+        item_path,
+    }
+}
+
+impl<P: GraphProvider> GraphFileSystem<P> {
+    /// 1 件を `DELETE` する。`keyed`（復元を宣言する provider）なら消す前に
+    /// `GET ?$select=id,parentReference` で item id と元の親の id を取り、解決済みの item_path と
+    /// 合わせて鍵として返す（[`TRASH_KEY_SEP`]。消す前の失敗なので実害は無い）。
+    async fn delete_one_item(
+        &self,
+        token: &str,
+        path: &Path,
+        keyed: bool,
+    ) -> Result<Option<PathBuf>, AppError> {
+        let ctx = self.provider.resolve_context(self, path).await?;
+        let content_root = P::content_root(self, &ctx);
+        let url = item_url(&content_root, P::item_path(&ctx));
+
+        let key = if keyed {
+            let response = self
+                .client
+                .get(format!("{url}?$select=id,parentReference"))
+                .bearer_auth(token)
+                .send()
+                .await
+                .map_err(|e| P::make_error(e.to_string()))?;
+            let json =
+                Self::json_from_response(response, path, "Failed to resolve item ID").await?;
+            let id = json["id"]
+                .as_str()
+                .ok_or_else(|| P::make_error("Item ID not found in response".to_string()))?;
+            let parent_id = json["parentReference"]["id"].as_str().unwrap_or_default();
+            Some(PathBuf::from(format!(
+                "{id}{TRASH_KEY_SEP}{parent_id}{TRASH_KEY_SEP}{}",
+                P::item_path(&ctx)
+            )))
+        } else {
+            None
+        };
+
+        let response = self
+            .client
+            .delete(&url)
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|e| P::make_error(e.to_string()))?;
+        if !response.status().is_success() {
+            if response.status() == reqwest::StatusCode::NOT_FOUND {
+                return Err(AppError::PathNotFound(path.to_string_lossy().into_owned()));
+            }
+            let body = response.text().await.unwrap_or_default();
+            return Err(P::make_error(format!(
+                "Failed to delete {}: {}",
+                path.display(),
+                body
+            )));
+        }
+        Ok(key)
+    }
+
+    /// `GET` の応答を JSON で読む。404 は `PathNotFound`。
+    async fn json_from_response(
+        response: reqwest::Response,
+        path: &Path,
+        context: &str,
+    ) -> Result<serde_json::Value, AppError> {
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Err(AppError::PathNotFound(path.to_string_lossy().into_owned()));
+        }
+        let response =
+            graph_api_utils::check_graph_response(response, context, P::make_error).await?;
+        response
+            .json()
+            .await
+            .map_err(|e| P::make_error(e.to_string()))
+    }
+
+    /// `GET ...?$select=id` の応答から id を取る。404 は `PathNotFound`。
+    async fn id_from_response(
+        response: reqwest::Response,
+        path: &Path,
+        context: &str,
+    ) -> Result<String, AppError> {
+        Self::json_from_response(response, path, context).await?["id"]
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| P::make_error("Item ID not found in response".to_string()))
+    }
+
+    /// ごみ箱の項目（鍵 = item id）を元の場所へ戻す（#2713）。
+    ///
+    /// 個人用 OneDrive は、元の場所に同名の項目があっても restore が 200 で通り、**既存の方を
+    /// `a(1).txt` に改名する**（実測 2026-10-21）。だから先に元のパスを確かめ、別の項目がいれば
+    /// restore を呼ばない。確認から restore までの間に作られる競争は残る。
+    ///
+    /// 確認には鍵に残した削除時の item_path を使う（[`TRASH_KEY_SEP`]）。元パスが `items/{id}`
+    /// 形式でも元の親と名前が分かり、確認を省かずに済む。
+    async fn untrash_item(&self, token: &str, src: &Path, key: &Path) -> Result<(), AppError> {
+        let TrashKey {
+            id,
+            parent_id,
+            item_path: deleted_item_path,
+        } = split_trash_key(key);
+        let name = deleted_item_path
+            .as_deref()
+            .and_then(|p| p.rsplit('/').next())
+            .filter(|n| !n.is_empty())
+            .map(str::to_string)
+            .or_else(|| src.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .unwrap_or_else(|| src.to_string_lossy().into_owned());
+
+        // 元の場所を指す (content_root, item_path)。鍵に item_path があればそれを、無ければ
+        // 元パスを解決して使う。どちらも作れなければ確認できないので、復元へ進まず止める
+        // （確認を省くと既存の同名を改名させうる）。
+        let (content_root, item_path) = match (P::key_content_root(self), deleted_item_path) {
+            (Some(root), Some(item_path)) => (root, item_path),
+            _ => {
+                let ctx = self.provider.resolve_context(self, src).await?;
+                (P::content_root(self, &ctx), P::item_path(&ctx).to_string())
+            }
+        };
+
+        // 1. 元の場所に生きている項目があるか。
+        match self
+            .live_item_id(token, &content_root, &item_path, src)
+            .await?
+        {
+            Some(live) if live == id => return Ok(()), // 既に戻っている
+            Some(_) => return Err(AppError::AlreadyExists(name)),
+            None => {}
+        }
+
+        // 2. 元の親（の id）が生きているか。生きていなければ restore を呼ばず、記録に残す。
+        //
+        // 親もごみ箱に居る子の restore は、元の親の**パスに同名の別フォルダーが居ると 200 で
+        // そこへ戻る**（実測 2026-10-21: 元の親 `sub` の復元が別の `sub` との衝突で止まった回、
+        // 子 `a.txt` は別の `sub` の中に戻った）。別フォルダーが居なければ 404 になる。どちらも
+        // 元の親を戻した後の `Z` で正しく戻せるので、呼ばずに待つ。見るのは親の**パス**でなく
+        // **id**——パスに居るのが元の親とは限らない。元の親がごみ箱からも消えていた場合もここで
+        // 止まり、記録は残り続ける（v1.0 では親の側で「ごみ箱に居る」と「消えた」を区別できない）。
+        if let Some(parent_id) = &parent_id
+            && !self
+                .item_is_live(token, &content_root, parent_id, src)
+                .await?
+        {
+            return Err(P::make_error(format!(
+                "Cannot restore {name}: its parent folder is not restored"
+            )));
+        }
+
+        // 3. 復元。
+        let response = self
+            .client
+            .post(format!("{content_root}/items/{id}/restore"))
+            .bearer_auth(token)
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .map_err(|e| P::make_error(e.to_string()))?;
+        match response.status() {
+            s if s.is_success() => Ok(()),
+            // 元の親が生きていることは 2 で確かめた。それでも 404 なら、ごみ箱からも消えている。
+            reqwest::StatusCode::NOT_FOUND => {
+                Err(AppError::PathNotFound(src.to_string_lossy().into_owned()))
+            }
+            reqwest::StatusCode::CONFLICT => Err(AppError::AlreadyExists(name)),
+            _ => {
+                graph_api_utils::check_graph_response(response, "Failed to restore", P::make_error)
+                    .await
+                    .map(|_| ())
+            }
+        }
+    }
+
+    /// item id の項目が生きている（ごみ箱の外にある）か。
+    async fn item_is_live(
+        &self,
+        token: &str,
+        content_root: &str,
+        id: &str,
+        src: &Path,
+    ) -> Result<bool, AppError> {
+        let response = self
+            .client
+            .get(format!("{content_root}/items/{id}?$select=id"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|e| P::make_error(e.to_string()))?;
+        match Self::id_from_response(response, src, "Failed to check parent").await {
+            Ok(_) => Ok(true),
+            Err(AppError::PathNotFound(_)) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// `item_path` に生きている項目の id（無ければ `None`）。
+    async fn live_item_id(
+        &self,
+        token: &str,
+        content_root: &str,
+        item_path: &str,
+        src: &Path,
+    ) -> Result<Option<String>, AppError> {
+        let url = item_url(content_root, item_path);
+        let response = self
+            .client
+            .get(format!("{url}?$select=id"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|e| P::make_error(e.to_string()))?;
+        match Self::id_from_response(response, src, "Failed to check origin").await {
+            Ok(id) => Ok(Some(id)),
+            Err(AppError::PathNotFound(_)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+}
+
 impl<P: GraphProvider> WritableFileSystem for GraphFileSystem<P> {
     /// 親と名前は**分かれたまま届く**ので、割り戻しは要らない（#1855）。以前はここが
     /// [`join_child`] で組んだ 1 本を受けて [`split_child`] で割り戻していた——連結と分解を対で
@@ -1629,37 +1890,161 @@ impl<P: GraphProvider> WritableFileSystem for GraphFileSystem<P> {
     fn delete_items(
         &self,
         paths: &[PathBuf],
-        // paths から file_name() で実名を導けるため names は使わない（#467）
+        names: Option<&[String]>,
+        owner: Option<isize>,
+        progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        cancellation_token: Option<&AtomicBool>,
+    ) -> Result<Vec<TrashedItem>, AppError> {
+        // 復元の材料（item id）を返せるのは `trashes_restorably` の provider だけ。
+        // それ以外は空 Vec（Undo 対象外）。
+        let (outcome, result) =
+            self.delete_items_partial(paths, names, owner, progress_callback, cancellation_token);
+        result.map(|()| outcome.trashed)
+    }
+
+    /// 1 件ずつ消し、**失敗したらそこで止める**（消せた分の実績は返す。#1764）。以前は DELETE の
+    /// 非成功をログに出すだけで `Ok` を返しており、失敗した削除が履歴に「消えた」と載っていた。
+    ///
+    /// 材料は全項目が鍵を持つときだけ載せる（一部だけ載せると `build_delete_record` が鍵の無い
+    /// 項目を記録から落とし、戻せない項目が履歴から黙って消える）。
+    fn delete_items_partial(
+        &self,
+        paths: &[PathBuf],
+        // 進捗の表示名。`items/{id}` 形式のパスは file_name() が id になるので、渡されていれば優先する。
+        names: Option<&[String]>,
+        _owner: Option<isize>,
+        progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        cancellation_token: Option<&AtomicBool>,
+    ) -> (DeleteOutcome, Result<(), AppError>) {
+        let keyed = self.provider.trashes_restorably();
+        let names = names.filter(|n| n.len() == paths.len());
+        let run = async {
+            let mut deleted: Vec<PathBuf> = Vec::new();
+            let mut keys: Vec<Option<PathBuf>> = Vec::new();
+            let result = async {
+                let token = self.get_token()?;
+                let total = paths.len();
+                for (i, path) in paths.iter().enumerate() {
+                    if cancellation_token.is_some_and(|t| t.load(Ordering::Relaxed)) {
+                        return Err(AppError::OperationCancelled);
+                    }
+                    let key = self.delete_one_item(&token, path, keyed).await?;
+                    deleted.push(path.clone());
+                    keys.push(key);
+                    notify_progress(
+                        progress_callback,
+                        total,
+                        i + 1,
+                        0,
+                        0,
+                        names.map(|n| n[i].clone()).unwrap_or_else(|| {
+                            path.file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_default()
+                        }),
+                        ByteProgressScope::Ratio,
+                    );
+                }
+                Ok(())
+            }
+            .await;
+            (deleted, keys, result)
+        };
+        match block_on_async(run) {
+            // ランタイムを起こせなかった＝1 件も消していない。
+            Err(e) => (DeleteOutcome::none(), Err(e)),
+            Ok((deleted, keys, result)) => {
+                let all_keyed =
+                    keyed && keys.len() == deleted.len() && keys.iter().all(Option::is_some);
+                let outcome = if all_keyed {
+                    let trashed = deleted
+                        .iter()
+                        .zip(keys)
+                        .filter_map(|(p, key)| {
+                            key.map(|trash| TrashedItem {
+                                src: p.clone(),
+                                trash,
+                            })
+                        })
+                        .collect();
+                    DeleteOutcome::from_progress(paths, deleted, false, trashed, &result)
+                } else {
+                    DeleteOutcome::without_material(paths, deleted, false, &result)
+                };
+                (outcome, result)
+            }
+        }
+    }
+
+    /// 恒久削除は宣言していない（`DELETE driveItem` は recycle bin 行き。#862）ので、既定と同じく
+    /// 何も消さずに未対応エラーを返す。`delete_items_partial` と対で override しておくのは、
+    /// 将来 `permanentDelete` を足したときに部分実績を落とす既定へ黙って戻らないため（#1764）。
+    fn delete_items_permanently_partial(
+        &self,
+        _paths: &[PathBuf],
         _names: Option<&[String]>,
         _owner: Option<isize>,
         _progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         _cancellation_token: Option<&AtomicBool>,
-    ) -> Result<Vec<TrashedItem>, AppError> {
-        // クラウドはごみ箱内パスを捕捉できないため空 Vec を返す（Undo 対象外）。
-        block_on_async(async {
+    ) -> (DeleteOutcome, Result<(), AppError>) {
+        (
+            DeleteOutcome::none(),
+            Err(crate::domain::file_system::unsupported_permanent_delete_err()),
+        )
+    }
+
+    fn supports_trash_restore(&self) -> bool {
+        self.provider.trashes_restorably()
+    }
+
+    /// 各項目を [`untrash_item`](GraphFileSystem::untrash_item) で戻す。失敗しても残りを続け、
+    /// 最初の失敗を返す。実績は鍵で積み、`PathNotFound`（ごみ箱にも無い）は `gone`（#2713）。
+    fn restore_trashed(
+        &self,
+        items: &[TrashedItem],
+        _names: Option<&[String]>,
+        progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        cancellation_token: Option<&AtomicBool>,
+    ) -> (TrashRestoreOutcome, Result<(), AppError>) {
+        let run = async {
             let token = self.get_token()?;
-
-            for path in paths {
-                let ctx = self.provider.resolve_context(self, path).await?;
-                let content_root = P::content_root(self, &ctx);
-                let url = item_url(&content_root, P::item_path(&ctx));
-
-                let response = self
-                    .client
-                    .delete(&url)
-                    .bearer_auth(token.clone())
-                    .send()
-                    .await
-                    .map_err(|e| P::make_error(e.to_string()))?;
-
-                if !response.status().is_success() {
-                    let err_body = response.text().await.unwrap_or_default();
-                    log::error!("Failed to delete {}: {}", path.display(), err_body);
+            let total = items.len();
+            let mut outcome = TrashRestoreOutcome::default();
+            let mut first_err: Option<AppError> = None;
+            for (i, item) in items.iter().enumerate() {
+                if cancellation_token.is_some_and(|t| t.load(Ordering::Relaxed)) {
+                    first_err.get_or_insert(AppError::OperationCancelled);
+                    break;
                 }
+                match self.untrash_item(&token, &item.src, &item.trash).await {
+                    Ok(()) => outcome.restored.push(item.trash.clone()),
+                    Err(e @ AppError::PathNotFound(_)) => {
+                        outcome.gone.push(item.trash.clone());
+                        first_err.get_or_insert(e);
+                    }
+                    Err(e) => {
+                        first_err.get_or_insert(e);
+                    }
+                }
+                notify_progress(
+                    progress_callback,
+                    total,
+                    i + 1,
+                    0,
+                    0,
+                    item.src
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    ByteProgressScope::Ratio,
+                );
             }
-            Ok(())
-        })?
-        .map(|()| Vec::new())
+            Ok::<_, AppError>((outcome, first_err))
+        };
+        match block_on_async(run) {
+            Err(e) | Ok(Err(e)) => (TrashRestoreOutcome::default(), Err(e)),
+            Ok(Ok((outcome, first_err))) => (outcome, first_err.map_or(Ok(()), Err)),
+        }
     }
 
     fn copy_items(

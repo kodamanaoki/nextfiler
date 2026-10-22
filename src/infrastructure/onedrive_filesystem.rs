@@ -619,6 +619,17 @@ impl GraphProvider for OneDriveProvider {
         &ctx.item_path
     }
 
+    /// 個人用だけ `POST items/{id}/restore` で戻せる（id 不変・元の親へ。実測 2026-10-21）。
+    /// 業務用は 400 `notSupported`（#2713）。
+    fn trashes_restorably(&self) -> bool {
+        self.drive_type == OneDriveType::Personal
+    }
+
+    /// OneDrive の `content_root` は ctx を使わない。
+    fn key_content_root(fs: &GraphFileSystem<Self>) -> Option<String> {
+        Some(format!("{}/me/drive", fs.base_url))
+    }
+
     fn content_root(fs: &GraphFileSystem<Self>, _ctx: &Self::Ctx) -> String {
         format!("{}/me/drive", fs.base_url)
     }

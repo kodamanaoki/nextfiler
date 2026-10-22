@@ -6,7 +6,7 @@ use crate::infrastructure::graph_api_utils;
 use crate::tests::mocks::cloud_auth_mock::{
     auth_service_refreshing, auth_service_with_provider, auth_service_with_token,
 };
-use mockito::Server;
+use mockito::{Matcher, Server};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -1108,4 +1108,366 @@ fn the_fs_sharing_url_predicate_agrees_with_the_domain_one() {
             "ドメインの判定（FS と一致すること）: {url}"
         );
     }
+}
+
+// ─── 削除の失敗とごみ箱からの復元（#2713）────────────────────────────────
+
+fn od_path(rel: &str) -> PathBuf {
+    PathBuf::from(format!("https://onedrive.live.com/{rel}"))
+}
+
+fn mock_id_get(server: &mut Server, item: &str, id: Option<&str>, expect: usize) -> mockito::Mock {
+    let m = server
+        .mock("GET", format!("/me/drive/root:/{item}").as_str())
+        .match_query(Matcher::Any)
+        .expect(expect);
+    match id {
+        Some(id) => m
+            .with_status(200)
+            .with_body(format!(r#"{{"id":"{id}"}}"#))
+            .create(),
+        None => m
+            .with_status(404)
+            .with_body(r#"{"error":{"code":"itemNotFound"}}"#)
+            .create(),
+    }
+}
+
+/// 個人用の削除が返す鍵（`{id}|{元の親の id}|{削除時の item_path}`）。
+const KEY_A: &str = "ID1|ROOT|a.txt";
+
+/// 元の親（ドライブのルート `ROOT`）が生きている。
+fn mock_root_live(server: &mut Server) -> mockito::Mock {
+    server
+        .mock("GET", "/me/drive/items/ROOT")
+        .match_query(Matcher::Any)
+        .with_status(200)
+        .with_body(r#"{"id":"ROOT"}"#)
+        .create()
+}
+
+fn restore_item(
+    fs: &OneDriveFileSystem,
+) -> (
+    crate::domain::file_system::TrashRestoreOutcome,
+    Result<(), AppError>,
+) {
+    fs.restore_trashed(
+        &[crate::domain::file_system::TrashedItem {
+            src: od_path("a.txt"),
+            trash: PathBuf::from(KEY_A),
+        }],
+        None,
+        None,
+        None,
+    )
+}
+
+/// DELETE の非成功は成功扱いにしない。落ちる条件: 失敗をログに出すだけで `Ok` を返す旧実装。
+#[test]
+fn delete_failure_is_reported() {
+    let mut server = Server::new();
+    let _d = server
+        .mock("DELETE", "/me/drive/root:/a.txt")
+        .with_status(403)
+        .with_body(r#"{"error":{"code":"accessDenied"}}"#)
+        .create();
+    let fs = create_test_fs(&server.url(), OneDriveType::Business);
+    assert!(
+        fs.delete_items(&[od_path("a.txt")], None, None, None, None)
+            .is_err()
+    );
+    let (outcome, result) = fs.delete_items_partial(&[od_path("a.txt")], None, None, None, None);
+    assert!(result.is_err());
+    assert!(outcome.deleted.is_empty());
+}
+
+#[test]
+fn delete_stops_at_first_failure_keeps_progress() {
+    let mut server = Server::new();
+    let _a = server
+        .mock("DELETE", "/me/drive/root:/a.txt")
+        .with_status(204)
+        .create();
+    let _b = server
+        .mock("DELETE", "/me/drive/root:/b.txt")
+        .with_status(500)
+        .create();
+    let c = server
+        .mock("DELETE", "/me/drive/root:/c.txt")
+        .with_status(204)
+        .expect(0)
+        .create();
+    let fs = create_test_fs(&server.url(), OneDriveType::Business);
+    let paths = [od_path("a.txt"), od_path("b.txt"), od_path("c.txt")];
+    let (outcome, result) = fs.delete_items_partial(&paths, None, None, None, None);
+    assert!(result.is_err());
+    assert_eq!(outcome.deleted, vec![od_path("a.txt")]);
+    c.assert();
+}
+
+#[test]
+fn personal_delete_returns_id_keys() {
+    let mut server = Server::new();
+    // 鍵には元の親の id も載る（親が未復元の子を、親のパスでなく id で見分けるため）。
+    let _g = server
+        .mock("GET", "/me/drive/root:/a.txt")
+        .match_query(Matcher::Any)
+        .with_status(200)
+        .with_body(r#"{"id":"ID1","parentReference":{"id":"ROOT"}}"#)
+        .expect(1)
+        .create();
+    let d = server
+        .mock("DELETE", "/me/drive/root:/a.txt")
+        .with_status(204)
+        .expect(1)
+        .create();
+    let fs = create_test_fs(&server.url(), OneDriveType::Personal);
+    let trashed = fs
+        .delete_items(&[od_path("a.txt")], None, None, None, None)
+        .expect("delete");
+    d.assert();
+    assert_eq!(
+        trashed,
+        vec![crate::domain::file_system::TrashedItem {
+            src: od_path("a.txt"),
+            trash: PathBuf::from(KEY_A),
+        }]
+    );
+}
+
+#[test]
+fn business_delete_has_no_material_and_no_id_get() {
+    let mut server = Server::new();
+    let g = mock_id_get(&mut server, "a.txt", Some("ID1"), 0);
+    let _d = server
+        .mock("DELETE", "/me/drive/root:/a.txt")
+        .with_status(204)
+        .create();
+    let fs = create_test_fs(&server.url(), OneDriveType::Business);
+    let (outcome, result) = fs.delete_items_partial(&[od_path("a.txt")], None, None, None, None);
+    result.expect("delete");
+    g.assert();
+    assert!(outcome.trashed.is_empty());
+    assert_eq!(outcome.deleted, vec![od_path("a.txt")]);
+}
+
+/// 元の場所に別の項目がいれば restore を呼ばない（呼ぶと既存の方が `a(1).txt` に改名される）。
+#[test]
+fn restore_conflict_other_item_does_not_call_restore() {
+    let mut server = Server::new();
+    let _g = mock_id_get(&mut server, "a.txt", Some("OTHER"), 1);
+    let r = server
+        .mock("POST", "/me/drive/items/ID1/restore")
+        .with_status(200)
+        .expect(0)
+        .create();
+    let fs = create_test_fs(&server.url(), OneDriveType::Personal);
+    let (outcome, result) = restore_item(&fs);
+    r.assert();
+    assert!(matches!(result, Err(AppError::AlreadyExists(n)) if n == "a.txt"));
+    assert!(outcome.restored.is_empty() && outcome.gone.is_empty());
+}
+
+#[test]
+fn restore_same_id_already_live_is_ok_without_restore() {
+    let mut server = Server::new();
+    let _g = mock_id_get(&mut server, "a.txt", Some("ID1"), 1);
+    let r = server
+        .mock("POST", "/me/drive/items/ID1/restore")
+        .with_status(200)
+        .expect(0)
+        .create();
+    let fs = create_test_fs(&server.url(), OneDriveType::Personal);
+    let (outcome, result) = restore_item(&fs);
+    result.expect("already restored");
+    r.assert();
+    assert_eq!(outcome.restored, vec![PathBuf::from(KEY_A)]);
+}
+
+#[test]
+fn restore_calls_restore_when_origin_missing() {
+    let mut server = Server::new();
+    let _root = mock_root_live(&mut server);
+    let _g = mock_id_get(&mut server, "a.txt", None, 1);
+    let r = server
+        .mock("POST", "/me/drive/items/ID1/restore")
+        .with_status(200)
+        .with_body(r#"{"id":"ID1"}"#)
+        .expect(1)
+        .create();
+    let fs = create_test_fs(&server.url(), OneDriveType::Personal);
+    let (outcome, result) = restore_item(&fs);
+    result.expect("restore");
+    r.assert();
+    assert_eq!(outcome.restored, vec![PathBuf::from(KEY_A)]);
+}
+
+/// 元の親（ドライブのルート）が生きているのに 404 なら、ごみ箱からも消えている（gone）。
+#[test]
+fn restore_404_is_gone() {
+    let mut server = Server::new();
+    let _g = mock_id_get(&mut server, "a.txt", None, 1);
+    let _r = server
+        .mock("POST", "/me/drive/items/ID1/restore")
+        .with_status(404)
+        .create();
+    let _root = server
+        .mock("GET", "/me/drive/items/ROOT")
+        .match_query(Matcher::Any)
+        .with_status(200)
+        .with_body(r#"{"id":"ROOT"}"#)
+        .create();
+    let fs = create_test_fs(&server.url(), OneDriveType::Personal);
+    let (outcome, result) = restore_item(&fs);
+    assert!(matches!(result, Err(AppError::PathNotFound(_))));
+    assert_eq!(outcome.gone, vec![PathBuf::from(KEY_A)]);
+}
+
+fn restore_with_origin(
+    fs: &OneDriveFileSystem,
+    src: &str,
+    key: &str,
+) -> (
+    crate::domain::file_system::TrashRestoreOutcome,
+    Result<(), AppError>,
+) {
+    fs.restore_trashed(
+        &[crate::domain::file_system::TrashedItem {
+            src: PathBuf::from(src),
+            trash: PathBuf::from(key),
+        }],
+        None,
+        None,
+        None,
+    )
+}
+
+/// `items/{id}` 形式の元パス（viewid 経由で開いた項目）は消えた後に解決できないが、鍵に残した
+/// 削除時の item_path で元の場所を確かめてから restore へ届く。`items/ID1` の解決は呼ばない。
+/// 落ちる条件: 元パスの解決で止める実装（`Z` が毎回同じエラーで詰まる）。
+#[test]
+fn restore_with_item_id_origin_checks_via_key_path() {
+    let mut server = Server::new();
+    let _root = mock_root_live(&mut server);
+    let resolve = server
+        .mock("GET", "/me/drive/items/ID1")
+        .with_status(404)
+        .expect(0)
+        .create();
+    let g = mock_id_get(&mut server, "a.txt", None, 1);
+    let r = server
+        .mock("POST", "/me/drive/items/ID1/restore")
+        .with_status(200)
+        .with_body(r#"{"id":"ID1"}"#)
+        .expect(1)
+        .create();
+    let fs = create_test_fs(&server.url(), OneDriveType::Personal);
+    let (outcome, result) = restore_with_origin(&fs, "https://onedrive.live.com/items/ID1", KEY_A);
+    result.expect("restore");
+    resolve.assert();
+    g.assert();
+    r.assert();
+    assert_eq!(outcome.restored, vec![PathBuf::from(KEY_A)]);
+}
+
+/// `items/{id}` 形式の元パスでも衝突確認を省かない（PR#2752 の P2）。元の場所に別の項目が
+/// いれば restore を呼ばない。落ちる条件: この形の元パスで確認を飛ばす実装（既存が改名される）。
+#[test]
+fn restore_with_item_id_origin_still_detects_conflict() {
+    let mut server = Server::new();
+    let _g = mock_id_get(&mut server, "a.txt", Some("OTHER"), 1);
+    let r = server
+        .mock("POST", "/me/drive/items/ID1/restore")
+        .with_status(200)
+        .expect(0)
+        .create();
+    let fs = create_test_fs(&server.url(), OneDriveType::Personal);
+    let (outcome, result) = restore_with_origin(&fs, "https://onedrive.live.com/items/ID1", KEY_A);
+    r.assert();
+    assert!(matches!(result, Err(AppError::AlreadyExists(n)) if n == "a.txt"));
+    assert!(outcome.restored.is_empty() && outcome.gone.is_empty());
+}
+
+const KEY_SUB_A: &str = "ID1|SUB|sub/a.txt";
+
+/// 元の親 `SUB` の下の子 `sub/a.txt` を戻す。元の親の生死は `parent_live` で決める。
+///
+/// 元の親が生きていなければ **restore を呼ばない**（`expect(0)`）。呼ぶと、親のパスに同名の別
+/// フォルダーが居れば子がそこへ 200 で戻ってしまう（実測）。生きていれば restore を呼び、ここでは
+/// 404（ごみ箱からも消えた）を返させる。親の**パス**（`root:/sub`）は判定に使わないので、そこへの
+/// GET も `expect(0)`。
+fn restore_child_after_404(
+    parent_live: bool,
+    path_occupied_by: &str,
+) -> (
+    crate::domain::file_system::TrashRestoreOutcome,
+    Result<(), AppError>,
+) {
+    let mut server = Server::new();
+    let _g = mock_id_get(&mut server, "sub/a.txt", None, 1);
+    let restore = server
+        .mock("POST", "/me/drive/items/ID1/restore")
+        .with_status(if parent_live { 404 } else { 200 })
+        .expect(usize::from(parent_live))
+        .create();
+    let parent = server
+        .mock("GET", "/me/drive/items/SUB")
+        .match_query(Matcher::Any)
+        .expect(1);
+    let parent = if parent_live {
+        parent
+            .with_status(200)
+            .with_body(r#"{"id":"SUB"}"#)
+            .create()
+    } else {
+        parent
+            .with_status(404)
+            .with_body(r#"{"error":{"code":"itemNotFound"}}"#)
+            .create()
+    };
+    let by_path = mock_id_get(&mut server, "sub", Some(path_occupied_by), 0);
+    let fs = create_test_fs(&server.url(), OneDriveType::Personal);
+    let out = restore_with_origin(&fs, "https://onedrive.live.com/sub/a.txt", KEY_SUB_A);
+    parent.assert();
+    by_path.assert();
+    restore.assert();
+    out
+}
+
+/// 元の親がまだ戻っていない子は、restore を呼ばずに記録へ残す（PR#2752 の P2）。落ちる条件:
+/// restore を呼んで 404 を `PathNotFound`（gone）にする実装、または呼んでしまう実装。
+#[test]
+fn restore_404_with_parent_missing_is_not_gone() {
+    let (outcome, result) = restore_child_after_404(false, "UNUSED");
+    assert!(result.is_err());
+    assert!(!matches!(result, Err(AppError::PathNotFound(_))));
+    assert!(outcome.gone.is_empty() && outcome.restored.is_empty());
+}
+
+/// 元の親の復元が同名の別フォルダーとの衝突で止まった回（親のパスには別フォルダー `OTHER` が
+/// 居るが、元の親 `SUB` はまだごみ箱）でも、子を捨てず、別フォルダーの中へも戻さない（PR#2752 の
+/// P2 の再指摘。実測では restore を呼ぶと子は別の `sub` の中へ 200 で戻った）。落ちる条件: 親の
+/// **パス**に何かが在ることで「親は戻った」と読む実装、または restore を呼んでしまう実装。
+#[test]
+fn restore_404_with_same_named_other_parent_is_not_gone() {
+    let (outcome, result) = restore_child_after_404(false, "OTHER");
+    assert!(result.is_err());
+    assert!(!matches!(result, Err(AppError::PathNotFound(_))));
+    assert!(outcome.gone.is_empty() && outcome.restored.is_empty());
+}
+
+/// 元の親が生きているのに 404 なら、ごみ箱からも消えている（gone）。
+#[test]
+fn restore_404_with_parent_live_is_gone() {
+    let (outcome, result) = restore_child_after_404(true, "SUB");
+    assert!(matches!(result, Err(AppError::PathNotFound(_))));
+    assert_eq!(outcome.gone, vec![PathBuf::from(KEY_SUB_A)]);
+}
+
+#[test]
+fn supports_trash_restore_only_for_personal() {
+    let url = "http://localhost";
+    assert!(create_test_fs(url, OneDriveType::Personal).supports_trash_restore());
+    assert!(!create_test_fs(url, OneDriveType::Business).supports_trash_restore());
 }

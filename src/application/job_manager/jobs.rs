@@ -11,7 +11,7 @@ use crate::domain::archive_format::CompressOptions;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
     ByteProgressScope, DeleteOutcome, EmptyDirRemoval, FileTimestamps, ProgressInfo, ResourceKey,
-    TransferSource, is_same_filesystem, resource_key_of,
+    TransferSource, TrashedItem, is_same_filesystem, resource_key_of,
 };
 use crate::domain::job_ui::{
     ConflictInfo, ConflictResolution, ConflictResolver, ConflictSide, JobUiDelegate,
@@ -2824,7 +2824,11 @@ fn item_file_name(path: &std::path::Path) -> String {
 /// （`supports_trash_restore`。Google Drive, #2712）の `restore_trashed` で行う。
 /// どちらの能力も無い FS では未対応エラーを返す。
 pub struct RestoreItemsJob {
+    /// 復元の鍵（`restore_trashed` では [`TrashedItem::trash`]、シェル経路ではごみ箱内パス）。
     pub paths: Vec<PathBuf>,
+    /// `paths` と同順の削除前の元パス（`restore_trashed` の [`TrashedItem::src`]）。長さが
+    /// 合わない記録では `src` に鍵をそのまま入れる（`trash == src` 相当）。シェル経路は使わない。
+    pub origins: Vec<PathBuf>,
     /// `paths` と同順の表示名（`restore_trashed` の進捗用。#467）。長さが合わない記録では `None`。
     pub names: Option<Vec<String>>,
     pub fs: Arc<dyn FileSystem>,
@@ -2847,14 +2851,39 @@ impl FileJob for RestoreItemsJob {
         }
         match self.fs.as_writable() {
             Some(w) if w.supports_trash_restore() => {
+                // **削除の逆順に戻す**（#2713）。親と子を同じ削除に入れると子が先に消えるので、
+                // 同じ順で戻すと親がまだごみ箱に居て子の復元が 404 になり（OneDrive 個人用）、
+                // 「もう戻せない」として記録から落ちる。実績は鍵で照合するので順は結果に影響しない。
+                //
+                // `origins` の長さが合わないとき（`subset` が揃えるので通常は来ない）は `src` に鍵を
+                // 入れる。これで戻せるのは鍵が元パスそのものの FS（Google Drive / Box）だけで、
+                // 他は事前確認か復元で失敗して記録に残る。
+                let items: Vec<TrashedItem> = self
+                    .paths
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .map(|(i, trash)| TrashedItem {
+                        src: if self.origins.len() == self.paths.len() {
+                            self.origins[i].clone()
+                        } else {
+                            trash.clone()
+                        },
+                        trash: trash.clone(),
+                    })
+                    .collect();
+                let names: Option<Vec<String>> = self
+                    .names
+                    .as_ref()
+                    .map(|n| n.iter().rev().cloned().collect());
                 let (outcome, result) = w.restore_trashed(
-                    &self.paths,
-                    self.names.as_deref(),
+                    &items,
+                    names.as_deref(),
                     Some(ctx.progress),
                     Some(ctx.cancellation_token),
                 );
                 *ctx.transfer_undo.borrow_mut() = Some(TransferUndoInfo {
-                    // `trash == src` の FS だけが宣言できるので `(p, p)`（削除の `items` と同じ形）。
+                    // 履歴の照合（`split_trash_restore_undo`）は鍵で行うので `(鍵, 鍵)`。
                     items: outcome
                         .restored
                         .iter()

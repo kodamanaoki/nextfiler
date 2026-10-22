@@ -2,7 +2,7 @@ use super::*;
 use crate::domain::auth::ServiceType;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
-    FileSystem, FileType, ItemSubkind, SearchableFileSystem, WebOpenableFileSystem,
+    FileSystem, FileType, ItemSubkind, SearchableFileSystem, TrashedItem, WebOpenableFileSystem,
     WritableFileSystem,
 };
 use crate::domain::google_export::{GoogleExportFormats, GoogleNativeKind};
@@ -1431,12 +1431,8 @@ fn restore_trashed_untrashes_each_item() {
         .create();
 
     let fs = create_test_fs(&server.url());
-    let (outcome, result) = fs.restore_trashed(
-        &[PathBuf::from("gdrive://A"), PathBuf::from("gdrive://B")],
-        None,
-        None,
-        None,
-    );
+    let (outcome, result) =
+        fs.restore_trashed(&ti(&["gdrive://A", "gdrive://B"]), None, None, None);
 
     result.expect("restore should succeed");
     a.assert();
@@ -1447,6 +1443,16 @@ fn restore_trashed_untrashes_each_item() {
 
 fn ps(v: &[&str]) -> Vec<PathBuf> {
     v.iter().map(PathBuf::from).collect()
+}
+
+/// `trash == src` の `TrashedItem` 列（Google Drive の形）。
+fn ti(v: &[&str]) -> Vec<TrashedItem> {
+    v.iter()
+        .map(|p| TrashedItem {
+            src: PathBuf::from(p),
+            trash: PathBuf::from(p),
+        })
+        .collect()
 }
 
 /// 1 件目が（404 以外で）失敗しても 2 件目を続け、戻せた分だけ `restored`、失敗した項目は
@@ -1470,7 +1476,7 @@ fn restore_trashed_continues_past_a_failure() {
 
     let fs = create_test_fs(&server.url());
     let (outcome, result) =
-        fs.restore_trashed(&ps(&["gdrive://A", "gdrive://B"]), None, None, None);
+        fs.restore_trashed(&ti(&["gdrive://A", "gdrive://B"]), None, None, None);
 
     a.assert();
     b.assert();
@@ -1501,13 +1507,52 @@ fn restore_trashed_reports_404_as_gone() {
 
     let fs = create_test_fs(&server.url());
     let (outcome, result) =
-        fs.restore_trashed(&ps(&["gdrive://A", "gdrive://B"]), None, None, None);
+        fs.restore_trashed(&ti(&["gdrive://A", "gdrive://B"]), None, None, None);
 
     a.assert();
     b.assert();
     assert_eq!(outcome.gone, ps(&["gdrive://A"]));
     assert_eq!(outcome.restored, ps(&["gdrive://B"]));
     assert!(matches!(result, Err(AppError::PathNotFound(_))));
+}
+
+/// `src` と `trash` が違う項目では、復元の PATCH は鍵（`trash`）だけを叩き、実績も鍵で返す（#2713）。
+/// 落ちる条件: `src` を叩く・`restored` に `src` を積む実装。
+/// （GD は `untrash_one` が `src` を使わないので、`src` だけ別の ID を渡して区別する。`src` が
+/// 届くこと自体は `rest_cloud_filesystem::trash_key_tests` の stub provider が確かめる。）
+#[test]
+fn restore_trashed_passes_origin_and_reports_by_key() {
+    let mut server = Server::new();
+    let key = server
+        .mock("PATCH", "/files/KEY")
+        .match_body(Matcher::Json(serde_json::json!({ "trashed": false })))
+        .with_status(200)
+        .with_body(r#"{"id":"KEY"}"#)
+        .expect(1)
+        .create();
+    let origin = server
+        .mock("PATCH", "/files/ORIGIN")
+        .with_status(200)
+        .with_body(r#"{"id":"ORIGIN"}"#)
+        .expect(0)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let (outcome, result) = fs.restore_trashed(
+        &[TrashedItem {
+            src: PathBuf::from("gdrive://ORIGIN"),
+            trash: PathBuf::from("gdrive://KEY"),
+        }],
+        None,
+        None,
+        None,
+    );
+
+    result.expect("restore should succeed");
+    key.assert();
+    origin.assert();
+    assert_eq!(outcome.restored, ps(&["gdrive://KEY"]));
+    assert!(outcome.gone.is_empty());
 }
 
 /// キャンセルが立っていれば 1 件も PATCH せず、実績は空で `OperationCancelled`（#2712）。
@@ -1524,7 +1569,7 @@ fn restore_trashed_stops_on_cancel() {
     let fs = create_test_fs(&server.url());
     let cancel = std::sync::atomic::AtomicBool::new(true);
     let (outcome, result) = fs.restore_trashed(
-        &ps(&["gdrive://A", "gdrive://B"]),
+        &ti(&["gdrive://A", "gdrive://B"]),
         None,
         None,
         Some(&cancel),

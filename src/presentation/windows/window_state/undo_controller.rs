@@ -4979,6 +4979,7 @@ impl UndoController {
             ),
             OperationRecord::Delete {
                 fs,
+                paths,
                 names,
                 trash_paths,
                 ..
@@ -4987,7 +4988,13 @@ impl UndoController {
                 // `paths` / `names` / `trash_paths` を同数で作るので通常は一致し、長さの確認は
                 // 保険（ずれた名前を実名として出さないため）。
                 let trash_names = (names.len() == trash_paths.len()).then(|| names.clone());
-                jm.request_restore_items(trash_paths.clone(), trash_names, fs.clone(), hwnd)
+                jm.request_restore_items(
+                    trash_paths.clone(),
+                    paths.clone(),
+                    trash_names,
+                    fs.clone(),
+                    hwnd,
+                )
             }
             // Copy の Undo: 生成した dest 群をごみ箱送り（#560）。
             OperationRecord::Copy { dest_fs, items, .. } => {

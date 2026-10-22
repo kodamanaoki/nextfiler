@@ -940,10 +940,10 @@ fn test_list_directory_401_with_refresh() {
 }
 
 // -----------------------------------------------------------------------
-// delete_items: 非成功レスポンス (403) はサイレントに無視され Ok が返る
+// delete_items: 非成功レスポンス (403) は Err で返る（#2713。以前はサイレントに Ok だった）
 // -----------------------------------------------------------------------
 #[test]
-fn test_delete_items_async_non_success_is_silent() {
+fn test_delete_items_async_non_success_is_reported() {
     let mut server = Server::new();
     let path = PathBuf::from("testsite|testdrive|folder/file.txt");
 
@@ -964,16 +964,12 @@ fn test_delete_items_async_non_success_is_silent() {
         .create();
 
     let fs = create_test_fs(&server.url());
-    // delete_items は HTTP 非成功をログに記録するだけで Ok を返す（現在の仕様）
+    // delete_items は HTTP 非成功を Err で返す（成功扱いにすると履歴に「消えた」と載る。#2713）
     let res = fs
         .as_writable()
         .unwrap()
         .delete_items(&[path], None, None, None, None);
-
-    assert!(
-        res.is_ok(),
-        "delete_items should silently swallow HTTP errors and return Ok"
-    );
+    assert!(res.is_err(), "HTTP 403 must not be reported as success");
 }
 
 /// SharePoint / OneDrive の `DELETE driveItem` は recycle bin 行きのため、恒久削除は

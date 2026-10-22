@@ -11,8 +11,8 @@ use super::{DropboxFileSystem, DropboxProvider, header_safe_json};
 use crate::domain::auth::ServiceType;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
-    FileSystem, FileType, SearchableFileSystem, VecSink, WebOpenableFileSystem, WritableFileSystem,
-    collect_directory,
+    FileSystem, FileType, SearchableFileSystem, TrashedItem, VecSink, WebOpenableFileSystem,
+    WritableFileSystem, collect_directory,
 };
 use crate::domain::job_ui::{ConflictResolver, NoopJobUiDelegate, OverwriteChoice};
 use crate::domain::virtual_path::SearchQuery;
@@ -1915,10 +1915,231 @@ fn test_does_not_declare_permanent_delete() {
     assert!(!DropboxProvider::create().deletes_permanently());
 }
 
-/// Dropbox は trash 行きだが `trash == src` で戻せる保証が無いので、復元可能なごみ箱送りは宣言しない（#2712）。
+/// Dropbox の `delete_v2` はごみ箱行きで、ファイルは ID を鍵に `files/restore` で戻せる
+/// （フォルダーは鍵 `None`）ので、復元可能なごみ箱送りを宣言する（#2713）。
 #[test]
-fn test_does_not_declare_restorable_trash() {
-    assert!(!DropboxProvider::create().trashes_restorably());
+fn test_declares_restorable_trash() {
+    assert!(DropboxProvider::create().trashes_restorably());
+}
+
+// ─── ごみ箱からの復元（#2713）────────────────────────────────────────────────
+
+fn mock_delete(server: &mut Server, path: &str, body: &str) -> mockito::Mock {
+    server
+        .mock("POST", "/files/delete_v2")
+        .match_body(Matcher::Json(serde_json::json!({ "path": path })))
+        .with_status(200)
+        .with_body(body)
+        .create()
+}
+
+/// ファイルの削除は応答の `id` を鍵（`trash`）にし、元の URL を `src` に残す。
+#[test]
+fn trash_one_file_returns_id_key() {
+    let mut server = Server::new();
+    let _d = mock_delete(
+        &mut server,
+        "/a.txt",
+        r#"{"metadata":{".tag":"file","id":"id:AXa","rev":"015","name":"a.txt"}}"#,
+    );
+    let fs = create_test_fs(&server.url());
+    let trashed = fs
+        .delete_items(&[home_url("a.txt")], None, None, None, None)
+        .expect("delete");
+    assert_eq!(
+        trashed,
+        vec![TrashedItem {
+            src: home_url("a.txt"),
+            trash: PathBuf::from("id:AXa"),
+        }]
+    );
+}
+
+/// フォルダーは戻す鍵が無い（`files/restore` は rev を要する）ので材料なし。
+#[test]
+fn trash_one_folder_returns_none() {
+    let mut server = Server::new();
+    let _d = mock_delete(
+        &mut server,
+        "/d",
+        r#"{"metadata":{".tag":"folder","id":"id:FOLD","name":"d"}}"#,
+    );
+    let fs = create_test_fs(&server.url());
+    let (outcome, result) = fs.delete_items_partial(&[home_url("d")], None, None, None, None);
+    result.expect("delete");
+    assert!(outcome.trashed.is_empty());
+    assert_eq!(outcome.deleted, vec![home_url("d")]);
+}
+
+/// ファイル 1 件＋フォルダー 1 件を消すと材料は空（その削除全体が取り消せない）で、消えた印は 2 件。
+/// 落ちる条件: ファイルだけ材料に載せる実装（Undo 記録からフォルダーが黙って落ちる）。
+#[test]
+fn delete_items_with_folder_has_no_material() {
+    let mut server = Server::new();
+    let _f = mock_delete(
+        &mut server,
+        "/a.txt",
+        r#"{"metadata":{".tag":"file","id":"id:AXa","name":"a.txt"}}"#,
+    );
+    let _d = mock_delete(
+        &mut server,
+        "/d",
+        r#"{"metadata":{".tag":"folder","id":"id:FOLD","name":"d"}}"#,
+    );
+    let fs = create_test_fs(&server.url());
+    let paths = [home_url("a.txt"), home_url("d")];
+    let (outcome, result) = fs.delete_items_partial(&paths, None, None, None, None);
+    result.expect("delete");
+    assert!(outcome.trashed.is_empty());
+    assert_eq!(outcome.deleted, paths.to_vec());
+    let trashed = fs
+        .delete_items(&paths, None, None, None, None)
+        .expect("delete");
+    assert!(trashed.is_empty());
+}
+
+fn restore_item(
+    fs: &DropboxFileSystem,
+) -> (
+    crate::domain::file_system::TrashRestoreOutcome,
+    Result<(), AppError>,
+) {
+    fs.restore_trashed(
+        &[TrashedItem {
+            src: home_url("a.txt"),
+            trash: PathBuf::from("id:AXa"),
+        }],
+        None,
+        None,
+        None,
+    )
+}
+
+fn mock_post(
+    server: &mut Server,
+    endpoint: &str,
+    status: usize,
+    body: &str,
+    expect: usize,
+) -> mockito::Mock {
+    server
+        .mock("POST", endpoint)
+        .with_status(status)
+        .with_body(body)
+        .expect(expect)
+        .create()
+}
+
+const NOT_FOUND_409: &str = r#"{"error_summary":"path/not_found/..","error":{".tag":"path"}}"#;
+
+#[test]
+fn untrash_restores_deleted_file() {
+    let mut server = Server::new();
+    let _meta = server
+        .mock("POST", "/files/get_metadata")
+        .match_body(Matcher::Json(
+            serde_json::json!({ "path": "/a.txt", "include_deleted": true }),
+        ))
+        .with_status(200)
+        .with_body(r#"{".tag":"deleted","name":"a.txt"}"#)
+        .create();
+    let _revs = server
+        .mock("POST", "/files/list_revisions")
+        .match_body(Matcher::PartialJson(
+            serde_json::json!({ "path": "id:AXa", "mode": "id" }),
+        ))
+        .with_status(200)
+        .with_body(r#"{"entries":[{"rev":"015abc"}]}"#)
+        .create();
+    let restore = server
+        .mock("POST", "/files/restore")
+        .match_body(Matcher::Json(
+            serde_json::json!({ "path": "/a.txt", "rev": "015abc" }),
+        ))
+        .with_status(200)
+        .with_body(r#"{".tag":"file","id":"id:AXa"}"#)
+        .expect(1)
+        .create();
+    let fs = create_test_fs(&server.url());
+    let (outcome, result) = restore_item(&fs);
+    result.expect("restore");
+    restore.assert();
+    assert_eq!(outcome.restored, vec![PathBuf::from("id:AXa")]);
+}
+
+/// 元のパスに別の項目が生きているなら `files/restore` を呼ばない（呼ぶと黙って上書きする）。
+/// 落ちる条件: 上書きしてしまう実装。
+#[test]
+fn untrash_live_other_item_is_conflict_without_restore() {
+    let mut server = Server::new();
+    let _meta = mock_post(
+        &mut server,
+        "/files/get_metadata",
+        200,
+        r#"{".tag":"file","id":"id:OTHER","name":"a.txt"}"#,
+        1,
+    );
+    let restore = mock_post(&mut server, "/files/restore", 200, "{}", 0);
+    let fs = create_test_fs(&server.url());
+    let (outcome, result) = restore_item(&fs);
+    restore.assert();
+    assert!(matches!(result, Err(AppError::AlreadyExists(n)) if n == "a.txt"));
+    assert!(outcome.restored.is_empty() && outcome.gone.is_empty());
+}
+
+#[test]
+fn untrash_live_same_id_is_ok_without_restore() {
+    let mut server = Server::new();
+    let _meta = mock_post(
+        &mut server,
+        "/files/get_metadata",
+        200,
+        r#"{".tag":"file","id":"id:AXa","name":"a.txt"}"#,
+        1,
+    );
+    let restore = mock_post(&mut server, "/files/restore", 200, "{}", 0);
+    let fs = create_test_fs(&server.url());
+    let (outcome, result) = restore_item(&fs);
+    result.expect("already restored");
+    restore.assert();
+    assert_eq!(outcome.restored, vec![PathBuf::from("id:AXa")]);
+}
+
+#[test]
+fn untrash_revisions_not_found_is_path_not_found() {
+    let mut server = Server::new();
+    let _meta = mock_post(&mut server, "/files/get_metadata", 409, NOT_FOUND_409, 1);
+    let _revs = mock_post(&mut server, "/files/list_revisions", 409, NOT_FOUND_409, 1);
+    let restore = mock_post(&mut server, "/files/restore", 200, "{}", 0);
+    let fs = create_test_fs(&server.url());
+    let (outcome, result) = restore_item(&fs);
+    restore.assert();
+    assert!(matches!(result, Err(AppError::PathNotFound(_))));
+    assert_eq!(outcome.gone, vec![PathBuf::from("id:AXa")]);
+}
+
+#[test]
+fn untrash_restore_invalid_revision_is_path_not_found() {
+    let mut server = Server::new();
+    let _meta = mock_post(&mut server, "/files/get_metadata", 409, NOT_FOUND_409, 1);
+    let _revs = mock_post(
+        &mut server,
+        "/files/list_revisions",
+        200,
+        r#"{"entries":[{"rev":"015abc"}]}"#,
+        1,
+    );
+    let _restore = mock_post(
+        &mut server,
+        "/files/restore",
+        409,
+        r#"{"error_summary":"invalid_revision/..","error":{}}"#,
+        1,
+    );
+    let fs = create_test_fs(&server.url());
+    let (outcome, result) = restore_item(&fs);
+    assert!(matches!(result, Err(AppError::PathNotFound(_))));
+    assert_eq!(outcome.gone, vec![PathBuf::from("id:AXa")]);
 }
 
 // ─── 外部オープン（#858）─────────────────────────────────────────────────────

@@ -38,6 +38,33 @@ pub(crate) async fn check_dropbox_response(
     .await
 }
 
+/// `{base}/{endpoint}` へ JSON を POST する（状態の判定は呼び出し側）。
+async fn post_json(
+    http: &CloudHttp<'_>,
+    endpoint: &str,
+    body: serde_json::Value,
+) -> Result<reqwest::Response, AppError> {
+    http.client
+        .post(format!("{}/{}", http.base_url, endpoint))
+        .bearer_auth(http.token)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| AppError::DropboxError(e.to_string()))
+}
+
+/// `files/delete_v2`（ごみ箱行き）。成功した応答をそのまま返す（`trash_one` が `metadata` を読む）。
+async fn delete_v2(http: &CloudHttp<'_>, path: &Path) -> Result<reqwest::Response, AppError> {
+    let api_path = url_to_api_path(&path.to_string_lossy())?;
+    let resp = post_json(
+        http,
+        "files/delete_v2",
+        serde_json::json!({ "path": api_path }),
+    )
+    .await?;
+    check_dropbox_response(resp, "delete_v2").await
+}
+
 /// 409 の本文が「パスが無い」（`error_summary` が `path/not_found` で始まる）か（#2139）。
 ///
 /// Dropbox のエラー本文は `{"error_summary":"path/not_found/...","error":{...}}` の形で、
@@ -547,17 +574,132 @@ impl CloudProvider for DropboxProvider {
         http: &'a CloudHttp<'a>,
         path: &'a Path,
     ) -> Result<(), AppError> {
-        let api_path = url_to_api_path(&path.to_string_lossy())?;
-        let body = serde_json::json!({ "path": api_path });
-        let resp = http
-            .client
-            .post(format!("{}/files/delete_v2", http.base_url))
-            .bearer_auth(http.token)
-            .json(&body)
-            .send()
+        delete_v2(http, path).await?;
+        Ok(())
+    }
+
+    /// ファイルだけ戻せる（`files/restore` は rev を要し、フォルダーには無い。実測 2026-10-21）。
+    /// フォルダーは鍵 `None` を返し、その削除全体が取り消せない記録になる。
+    fn trashes_restorably(&self) -> bool {
+        true
+    }
+
+    /// `delete_one` と同じ `files/delete_v2`。ファイルなら Dropbox の ID（`id:...`）を鍵として返す
+    /// （path 方式なので鍵は元パスと別物。`untrash_one` と履歴の照合でしか使わない不透明な値）。
+    /// フォルダー・本文が読めない場合は消えたことは確かだが戻す鍵が無いので `None`。
+    async fn trash_one<'a>(
+        &'a self,
+        http: &'a CloudHttp<'a>,
+        path: &'a Path,
+    ) -> Result<Option<PathBuf>, AppError> {
+        let resp = delete_v2(http, path).await?;
+        let Ok(v) = resp.json::<serde_json::Value>().await else {
+            return Ok(None);
+        };
+        let meta = &v["metadata"];
+        let key = (meta[".tag"].as_str() == Some("file"))
+            .then(|| meta["id"].as_str())
+            .flatten()
+            .map(PathBuf::from);
+        Ok(key)
+    }
+
+    /// ID の最新 rev を引いて `files/restore` で元のパスへ戻す。
+    ///
+    /// `files/restore` は同じパスに生きているファイルがあると**黙って上書きする**（実測
+    /// 2026-10-21）ので、先に `get_metadata` で元のパスを確かめ、別の項目がいれば呼ばない。
+    /// この確認から restore までの間に別の項目が作られる競争は残る（API に「無ければ」条件が無い）。
+    async fn untrash_one<'a>(
+        &'a self,
+        http: &'a CloudHttp<'a>,
+        src: &'a Path,
+        trash: &'a Path,
+    ) -> Result<(), AppError> {
+        let id = trash.to_string_lossy().into_owned();
+        if !id.starts_with("id:") {
+            return Err(AppError::DropboxError(format!("restore: invalid key {id}")));
+        }
+        let api_path = url_to_api_path(&src.to_string_lossy())?;
+
+        // 1. 元のパスに生きている項目があるか。
+        let resp = post_json(
+            http,
+            "files/get_metadata",
+            serde_json::json!({ "path": api_path, "include_deleted": true }),
+        )
+        .await?;
+        if resp.status().as_u16() == 409 {
+            let body = resp.text().await.unwrap_or_default();
+            if !is_path_not_found_summary(&body) {
+                return Err(AppError::DropboxError(format!(
+                    "get_metadata: HTTP 409 — {body}"
+                )));
+            }
+        } else {
+            let v: serde_json::Value = check_dropbox_response(resp, "get_metadata")
+                .await?
+                .json()
+                .await
+                .map_err(|e| AppError::DropboxError(e.to_string()))?;
+            if v[".tag"].as_str() != Some("deleted") {
+                // 生きている。同じ ID なら既に戻っている。別の項目なら上書きを避けて止める。
+                if v["id"].as_str() == Some(id.as_str()) {
+                    return Ok(());
+                }
+                let name = api_path.rsplit('/').next().unwrap_or(&api_path).to_string();
+                return Err(AppError::AlreadyExists(name));
+            }
+        }
+
+        // 2. ID から最新 rev。
+        let resp = post_json(
+            http,
+            "files/list_revisions",
+            serde_json::json!({ "path": id, "mode": "id", "limit": 1 }),
+        )
+        .await?;
+        let gone = || AppError::PathNotFound(src.to_string_lossy().into_owned());
+        if resp.status().as_u16() == 409 {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(if is_path_not_found_summary(&body) {
+                gone()
+            } else {
+                AppError::DropboxError(format!("list_revisions: HTTP 409 — {body}"))
+            });
+        }
+        let v: serde_json::Value = check_dropbox_response(resp, "list_revisions")
+            .await?
+            .json()
             .await
             .map_err(|e| AppError::DropboxError(e.to_string()))?;
-        check_dropbox_response(resp, "delete_v2").await?;
+        let Some(rev) = v["entries"][0]["rev"].as_str() else {
+            return Err(gone());
+        };
+
+        // 3. 復元。
+        let resp = post_json(
+            http,
+            "files/restore",
+            serde_json::json!({ "path": api_path, "rev": rev }),
+        )
+        .await?;
+        if resp.status().as_u16() == 409 {
+            let body = resp.text().await.unwrap_or_default();
+            let summary_starts = |p: &str| {
+                serde_json::from_str::<serde_json::Value>(&body)
+                    .ok()
+                    .and_then(|v| v["error_summary"].as_str().map(|s| s.starts_with(p)))
+                    .unwrap_or(false)
+            };
+            return Err(
+                if summary_starts("path/not_found") || summary_starts("invalid_revision") {
+                    gone()
+                } else {
+                    AppError::DropboxError(format!("restore: HTTP 409 — {body}"))
+                },
+            );
+        }
+        check_dropbox_response(resp, "restore").await?;
         Ok(())
     }
 

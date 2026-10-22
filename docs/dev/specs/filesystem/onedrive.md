@@ -284,7 +284,7 @@ Graph API の `@odata.nextLink` による追加ページ取得に対応してい
 | ダウンロード | `open_read` | ✅ 実装済 | `GET /me/drive/root:/{path}:/content` |
 | アップロード | `open_write` | ✅ 実装済 | `PUT` (≤4 MB) / Upload Session (>4 MB) |
 | リネーム | `rename` | ✅ 実装済 | `PATCH /me/drive/root:/{path}` |
-| 削除 | `delete_items` | ✅ 実装済 | `DELETE /me/drive/root:/{path}` |
+| 削除 | `delete_items` / `delete_items_partial` | ✅ 実装済 | `DELETE /me/drive/root:/{path}`（recycle bin 行き）。**個人用だけ** `trashes_restorably`（#2713）: 削除前に `GET ?$select=id,parentReference` で item id と元の親の id を控え、解決済みの item_path と合わせて `{id}|{親 id}|{item_path}` を鍵にし（`|` は名前にも id にも現れない。`items/{id}` 形式の元パスは消えた後に解決できないので、元の場所はこの item_path で確かめる）、`Z` は `restore_trashed` が `POST /me/drive/items/{id}/restore`（body `{}`）で戻す（実測 2026-10-21: id 不変・元の親へ・フォルダーは中身ごと）。**元の場所に同名があっても restore は 200 で通り既存の方を `a(1).txt` に改名する**ので、先に元のパスを `GET` し、別の id がいれば restore を呼ばず `AlreadyExists`、同じ id なら成功扱い。restore の**前に**元の親の id が生きているか（`GET items/{親 id}`）を確かめ、生きていなければ restore を呼ばず通常のエラーで記録に残す（親を戻した後の `Z` で戻せる）。親もごみ箱に居る子の restore は、元の親のパスに**同名の別フォルダーが居ると 200 でその中へ戻ってしまう**（実測 2026-10-21）、居なければ 404 になるため。親の**パス**は見ない（パスに居るのが元の親とは限らない）。元の親が生きているのに restore が 404 なら、ごみ箱から消えたとして `PathNotFound`（もう戻せない）。元の親がごみ箱からも消えていた場合も「戻っていない」に入り記録は残る（v1.0 では区別できない）。業務用は restore が 400 `notSupported` なので宣言しない |
 | コピー | `copy_items` | ✅ 実装済 | `POST /me/drive/root:/{path}:/copy` |
 | 移動 | `move_items` | ✅ 実装済 | `PATCH /me/drive/root:/{path}` |
 | 複製 | `duplicate_item` | ✅ 実装済 | `POST /me/drive/root:/{path}:/copy` |
@@ -432,7 +432,8 @@ DELETE /me/drive/root:/{itemPath}
 ```
 
 - 複数アイテムの一括削除: ループで逐次実行
-- 個別アイテムの削除失敗時は `log::error!` を出力して次のアイテムに進む（処理は継続）
+- 個別アイテムの削除に失敗したらそこで止めてエラーを返す。消せた分は `delete_items_partial` の実績として返す（以前は失敗をログに出すだけで成功を返していた。#2713）
+- 個人用（`trashes_restorably`）は各項目の削除前に `GET {item}?$select=id` で item id を取り、全項目で取れたときだけ `TrashedItem{src: 元パス, trash: item id}` を返す
 
 ### 5.8 リネーム操作（`rename`）
 
@@ -541,6 +542,8 @@ Simple PUT / Upload Session のいずれも Tokio ランタイムの有無に応
 | アイテム取得（ID 指定） | GET | `/v1.0/me/drive/items/{id}` |
 | アイテム更新 | PATCH | `/v1.0/me/drive/root:/{path}` |
 | アイテム削除 | DELETE | `/v1.0/me/drive/root:/{path}` |
+| アイテムの id 取得（削除前・復元前の確認） | GET | `/v1.0/me/drive/root:/{path}?$select=id`（個人用のみ） |
+| ごみ箱からの復元（#2713） | POST | `/v1.0/me/drive/items/{id}/restore`（個人用のみ。body `{}`） |
 | アイテムコピー | POST | `/v1.0/me/drive/root:/{path}:/copy` |
 | コンテンツ取得 | GET | `/v1.0/me/drive/root:/{path}:/content` |
 | ファイルアップロード (PUT) | PUT | `/v1.0/me/drive/root:/{path}:/content` |
