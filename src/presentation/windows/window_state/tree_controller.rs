@@ -984,9 +984,7 @@ impl TreeController {
     pub(crate) fn device_root_item(name: &str) -> FileItem {
         FileItem::new(
             name.to_string(),
-            PathBuf::from(crate::infrastructure::devices_root_filesystem::device_root_url(
-                name,
-            )),
+            PathBuf::from(crate::infrastructure::devices_root_filesystem::device_root_url(name)),
             FileType::Directory,
             0,
             None,
