@@ -405,6 +405,13 @@ impl MegaFileSystem {
 
     /// 1 項目を転送する。`Ok(false)` は Skip。着地のあとの段階が失敗したときは、着地物が残って
     /// いることを伝える。
+    ///
+    /// 移動は着地した時点で実宛先を `landed` へ積む（#2755）。`m` はノードのハンドルを変えない
+    /// ので、実宛先は `/<宛先の連鎖>/<元のハンドル>` と確定する——タグの追従はこれで宛先キーを
+    /// 組む。**後段（改名・古い宛先のごみ箱送り）より前に積む**: そこで失敗しても項目はもう
+    /// 宛先に在り、実績から落とすとタグが移動前のキーに取り残される。コピーは積まない（配下の
+    /// ノードまで新しいハンドルになり、頂点の連鎖だけでは子を指せない）。
+    #[allow(clippy::too_many_arguments)]
     fn transfer_one(
         &self,
         conflict: &mut ConflictResolver,
@@ -413,6 +420,7 @@ impl MegaFileSystem {
         dest: &Path,
         name: &str,
         cancel: Option<&AtomicBool>,
+        landed: &mut Vec<TransferDest>,
     ) -> Result<bool, AppError> {
         let dest_norm = normalized(dest)?;
         // **自分自身・自分の配下への転送を弾く。衝突確認より前で、API を送る前に。** 自分自身への
@@ -499,6 +507,21 @@ impl MegaFileSystem {
                         tree.apply_move(&source.handle, &target.handle);
                     });
                 }
+                // 実宛先は**ツリー上の祖先から**組む。呼び出し側の `dest` を写すと、最後の区間が
+                // 名前や後継（上書きで置き換わった旧ハンドル）で解けた宛先では、実在しない連鎖
+                // （`/<親>/Document/<h>`）を報告してしまう——8 文字の名前はハンドルと形が同じで、
+                // タグの追従が見分けられない。`with_tree` は通さない（TTL 切れの取り直しに失敗すると、
+                // もう動いた項目の実績を落とす）——手元のツリーは直前の `apply_move` で更新済み。
+                let at = lock(&self.tree)
+                    .as_ref()
+                    .and_then(|tree| tree.handle_chain(&source.handle))
+                    .map(|chain| boundary_from_chain(&chain))
+                    .unwrap_or_else(|| child_boundary(&dest_norm, &source.handle));
+                landed.push(TransferDest {
+                    src: src.to_path_buf(),
+                    dest: at,
+                    overwrote: overwriting.is_some(),
+                });
                 if source.name.as_deref() != Some(final_name.as_str()) {
                     self.set_name(&source, &final_name).map_err(|e| {
                         landed_remains(&source.handle, "renaming it to the target name", &e)
@@ -521,7 +544,8 @@ impl MegaFileSystem {
         Ok(true)
     }
 
-    /// copy / move の共通ボディ。実宛先は捕捉しない（呼び出し側は空の実績を返す）。
+    /// copy / move の共通ボディ。移動の実宛先は `landed` へ積む（[`Self::transfer_one`]）。
+    /// コピーの実宛先は捕捉しない（呼び出し側は空の実績を返す）。
     #[allow(clippy::too_many_arguments)]
     fn transfer_items(
         &self,
@@ -533,6 +557,7 @@ impl MegaFileSystem {
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&AtomicBool>,
         sent: &mut Vec<PathBuf>,
+        landed: &mut Vec<TransferDest>,
     ) -> Result<(), AppError> {
         // 宛先がフォルダーであることを先に確かめる（1 件目の前に失敗させる）。
         self.with_tree(|tree| container(tree, dest).map(|_| ()))?;
@@ -548,7 +573,7 @@ impl MegaFileSystem {
                 Ok(display_name(node))
             })?;
             let name = dest_name_at(dest_names, i, &source_name);
-            if self.transfer_one(conflict, verb, src, dest, &name, cancellation_token)? {
+            if self.transfer_one(conflict, verb, src, dest, &name, cancellation_token, landed)? {
                 // 実際に送った項目だけ控える（スキップは入らない。#1387）。
                 sent.push(src.clone());
                 emit_progress(progress_callback, &name, i, total);
@@ -1134,6 +1159,7 @@ impl WritableFileSystem for MegaFileSystem {
             progress_callback,
             cancellation_token,
             &mut Vec::new(),
+            &mut Vec::new(),
         )
         .map(|()| Vec::new())
     }
@@ -1149,6 +1175,7 @@ impl WritableFileSystem for MegaFileSystem {
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&AtomicBool>,
     ) -> Result<Vec<TransferDest>, AppError> {
+        let mut landed = Vec::new();
         self.transfer_items(
             srcs,
             dest_names,
@@ -1158,8 +1185,9 @@ impl WritableFileSystem for MegaFileSystem {
             progress_callback,
             cancellation_token,
             &mut Vec::new(),
+            &mut landed,
         )
-        .map(|()| Vec::new())
+        .map(|()| landed)
     }
 
     fn copy_items_partial(
@@ -1184,6 +1212,7 @@ impl WritableFileSystem for MegaFileSystem {
             progress_callback,
             cancellation_token,
             &mut server_copied,
+            &mut Vec::new(),
         );
         // サーバー内コピーなので着地は名指さない。実際に送った項目だけを報せる（#1387）。
         (
@@ -1206,6 +1235,7 @@ impl WritableFileSystem for MegaFileSystem {
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&AtomicBool>,
     ) -> (NativeCopyOutcome, Result<(), AppError>) {
+        let mut landed = Vec::new();
         let result = self.transfer_items(
             srcs,
             dest_names,
@@ -1215,8 +1245,11 @@ impl WritableFileSystem for MegaFileSystem {
             progress_callback,
             cancellation_token,
             &mut Vec::new(),
+            &mut landed,
         );
-        (NativeCopyOutcome::default(), result)
+        // 実宛先は着地したぶんだけ（失敗しても着地済みの項目は載る。#2755）。同一 FS のクラウドの
+        // 移動なので、実宛先を返しても記録は Undo 対象外のまま（`build_transfer_record`）。
+        (NativeCopyOutcome::from_dests(landed), result)
     }
 
     /// `dest_dir` の直下に `new_name` で複製する（サーバー側コピー）。宛先に同名があれば

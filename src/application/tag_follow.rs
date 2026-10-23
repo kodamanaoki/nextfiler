@@ -56,8 +56,8 @@
 //! 剥がす）。
 
 use crate::application::navigator::{
-    is_key_at_or_under, rebase_identity_key, relanded_flat_id_key, renamed_identity_key,
-    transferred_identity_key,
+    is_key_at_or_under, natively_moved_identity_key, rebase_identity_key, relanded_flat_id_key,
+    renamed_identity_key, transferred_identity_key,
 };
 use crate::application::tag_manager::TagManager;
 use crate::domain::file_system::{DescendedPlacement, FileSystem, is_same_filesystem};
@@ -612,6 +612,12 @@ pub enum TagFollowPlan {
         /// しか起きず、横断集約一覧は必ず `Flat` へ倒す（`selection_sources_inner`）ので、境界
         /// パスが FS を跨いで重なることが無い。
         rel_dirs: HashMap<PathBuf, Vec<String>>,
+        /// 宛先の FS。ネイティブ着地（出所 FS と同一インスタンス、#2755）の判定用。`None` は
+        /// ネイティブ着地を追わない——本番の入口（[`TagFollowPlan::from_transfer_sources`]）は
+        /// 必ず `Some` を入れる（引数を `Option` にしないのは、そこで `None` を渡すと MEGA 内の
+        /// 移動の追従だけが黙って止まり、テストでは見えないため）。`None` はテストが直に組む計画だけ。
+        /// `Arc<dyn FileSystem>` は `Debug` を持たないので、FS を番地で表示する既存の `SourceFs` で持つ。
+        dest_fs: Option<crate::application::job_manager::SourceFs>,
     },
     /// 単一リネーム。成功が条件で、実績があればその実名を使う（#2353）。ローカルは衝突回避で
     /// シェルが付けた実際の宛先（`b (2).txt`）を実績として返すので、投入時の `new_name` より
@@ -658,6 +664,7 @@ impl TagFollowPlan {
         is_move: bool,
         sources: &[crate::domain::file_system::TransferSource],
         dest_dir: VirtualPath,
+        dest_fs: Arc<dyn FileSystem>,
         tag_keys: TagSourceKeys,
     ) -> Self {
         Self::Transfer {
@@ -669,6 +676,7 @@ impl TagFollowPlan {
                 .filter(|s| !s.rel_dir.is_empty())
                 .map(|s| (s.path.clone(), s.rel_dir.clone()))
                 .collect(),
+            dest_fs: Some(crate::application::job_manager::SourceFs(dest_fs)),
         }
     }
 
@@ -763,6 +771,7 @@ impl TagFollowPlan {
                 dest_dir,
                 sources,
                 rel_dirs,
+                dest_fs,
             },
             Some(info),
         ) = (self, info)
@@ -771,10 +780,22 @@ impl TagFollowPlan {
         };
         // 付与表の走査は 1 操作につき 1 回。項目ごとに引き直すと項目数 × 付与数になる。
         let keys = store.assigned_keys();
-        resolve_transfer_like(store, &keys, info, sources, *is_move, |src| {
-            let rel = rel_dirs.get(src).map(Vec::as_slice).unwrap_or(&[]);
-            Some((dest_dir, rel))
-        })
+        resolve_transfer_like(
+            store,
+            &keys,
+            info,
+            sources,
+            *is_move,
+            |fs| {
+                dest_fs
+                    .as_ref()
+                    .is_some_and(|d| is_same_filesystem(fs, d.0.as_ref()))
+            },
+            |src| {
+                let rel = rel_dirs.get(src).map(Vec::as_slice).unwrap_or(&[]);
+                Some((dest_dir, rel))
+            },
+        )
     }
 
     fn resolve_changes(
@@ -796,9 +817,15 @@ impl TagFollowPlan {
                 };
                 // 複製はコピー（`is_move: false`）で、階層再現（`rel_dir`）を持たない。宛先は
                 // 項目ごと（`dest_dirs`）——検索結果からの複製は項目ごとに親が違いうる（#2261）。
-                resolve_transfer_like(store, &keys, info, sources, false, |src| {
-                    dest_dirs.get(src).map(|dest_dir| (dest_dir, &[][..]))
-                })
+                resolve_transfer_like(
+                    store,
+                    &keys,
+                    info,
+                    sources,
+                    false,
+                    |_| false,
+                    |src| dest_dirs.get(src).map(|dest_dir| (dest_dir, &[][..])),
+                )
                 .0
             }
             Self::Rename { key, new_name } => {
@@ -885,6 +912,13 @@ fn batch_rename_changes(
 /// `dest_dir_for` は出所の境界パスから `(宛先ロケーション, rel_dir セグメント列)` を返す。
 /// `None` を返した項目は宛先を導けないので対象外（複製で `dest_dirs` に無い項目など）。
 ///
+/// `landed_natively` は出所 FS から見て、その項目の実績の宛先がネイティブ移動の着地かを返す
+/// （#2755）。判定しているのは**出所 FS と宛先 FS が同一インスタンスか**だけで、ジョブの経路選択
+/// （`use_native_transfer`）にある `supports_native_transfer` は見ない。両者が一致するのは、
+/// 宛先が MEGA（常に `supports_native_transfer = true`）のときに限ってこの述語が効くから——MEGA
+/// 以外の宛先は [`natively_moved_identity_key`] が従来の規則へ委譲するので、述語の真偽で結果が
+/// 変わらない。真かつ移動なら宛先キーを `natively_moved_identity_key` で組む。
+///
 /// 第 2 要素は項目ごとの変更件数 `(出所, 件数)`（#2496）。規約は [`batch_rename_changes`] と
 /// 同じ——実績と同順・同数で、対象外の項目は 0。実績の列が壊れていて追従しないときは空。
 fn resolve_transfer_like<'a>(
@@ -893,6 +927,7 @@ fn resolve_transfer_like<'a>(
     info: &crate::application::job_manager::TransferUndoInfo,
     sources: &TagSourceKeys,
     is_move: bool,
+    landed_natively: impl Fn(&dyn FileSystem) -> bool,
     dest_dir_for: impl Fn(&Path) -> Option<(&'a VirtualPath, &'a [String])>,
 ) -> (Vec<TagKeyChange>, Vec<(PathBuf, usize)>) {
     if info.item_src_fs.len() != info.items.len() {
@@ -912,8 +947,6 @@ fn resolve_transfer_like<'a>(
         };
         // 宛先を導けない項目（複製で `dest_dirs` に無い等）は対象外。
         let (dest_dir, rel) = dest_dir_for(src)?;
-        // 宛先の同一性キーを導けない（フラット ID のクラウド）。
-        let to = transferred_identity_key(dest_dir, rel, dest)?;
         // 出所が残る移動（このトップレベル項目が `retained_sources` に在る：変換した項目・出所の
         // 削除で消えなかった）では、頂点も配下も移さず写す（#2543）。実体はまだ出所に在るので、
         // 移すと残っている実体からタグが剥がれる。ジョブ全体のフラグでは決めない——同じ移動で
@@ -921,6 +954,13 @@ fn resolve_transfer_like<'a>(
         // 照合は `(出所 FS, 境界パス)` の対——横断集約一覧で別の接続先の同じパスを同時に移すと、
         // パスだけでは消えた側まで残存になる（PR#2547 レビュー）。
         let item_is_move = is_move && !info.is_source_retained(fs, src);
+        // 宛先の同一性キーを導けない（フラット ID のクラウド）。同一 FS 内のネイティブ移動は
+        // 実宛先がハンドルで返る（#2755）ので専用の規則で組む。
+        let to = if item_is_move && landed_natively(fs) {
+            natively_moved_identity_key(dest_dir, rel, dest)?
+        } else {
+            transferred_identity_key(dest_dir, rel, dest)?
+        };
         let mut changes = subtree_changes(store, keys, &from, &to, item_is_move);
         // フラット ID の出所では子のキーが `from` の配下に無く、上の接頭辞では拾えない（#2531）。
         // ジョブが降りながら控えた配下の着地から、子ごとにキーを組む。パス型の出所の子は既に
@@ -1156,6 +1196,7 @@ mod tests {
         srcs: &[(&str, &str)],
     ) -> TagFollowPlan {
         TagFollowPlan::Transfer {
+            dest_fs: None,
             is_move,
             dest_dir: physical(dest),
             sources: TagSourceKeys::single_fs(
@@ -1221,6 +1262,87 @@ mod tests {
             Vec::new(),
             HashMap::new(),
         )
+    }
+
+    /// MEGA 宛ての転送計画。`dest_fs` を渡すとネイティブ着地を追う（#2755）。
+    fn mega_transfer(
+        src_fs: &Arc<dyn FileSystem>,
+        dest_fs: Option<&Arc<dyn FileSystem>>,
+        is_move: bool,
+        src_key: &str,
+    ) -> TagFollowPlan {
+        TagFollowPlan::Transfer {
+            is_move,
+            dest_dir: VirtualPath::from_string("mega://me@example.com/DIRB0002"),
+            sources: TagSourceKeys::single_fs(
+                src_fs.clone(),
+                [(PathBuf::from("/DIRA0001/SUBC0003"), src_key.to_string())].into(),
+            ),
+            rel_dirs: HashMap::new(),
+            dest_fs: dest_fs.map(|d| SourceFs(d.clone())),
+        }
+    }
+
+    const MEGA_SUB: &str = "mega://me@example.com/DIRA0001/SUBC0003";
+
+    /// 同一 FS 内の MEGA 移動は、ハンドルが変わらない実宛先へ頂点と配下のタグを移す（#2755）。
+    #[test]
+    fn a_native_mega_move_moves_the_tag_and_its_descendants() {
+        let child = format!("{MEGA_SUB}/FILE0002");
+        let (store, red, _) = store_with(&[MEGA_SUB, &child]);
+        let fs = mock_fs();
+        let plan = mega_transfer(&fs, Some(&fs), true, MEGA_SUB);
+        let info = transfer_info(&fs, "/DIRA0001/SUBC0003", "/DIRB0002/SUBC0003");
+
+        let changes = plan.resolve(&store, true, Some(&info));
+
+        let new_sub = "mega://me@example.com/DIRB0002/SUBC0003";
+        assert_eq!(changes.len(), 2, "{changes:?}");
+        assert!(changes.contains(&TagKeyChange::Moved {
+            from: MEGA_SUB.to_string(),
+            to: new_sub.to_string(),
+            tags: vec![red.clone()],
+        }));
+        assert!(changes.contains(&TagKeyChange::Moved {
+            from: child,
+            to: format!("{new_sub}/FILE0002"),
+            tags: vec![red],
+        }));
+    }
+
+    /// 別 FS インスタンスからのストリーミング着地の実績は合成パス。名前がハンドルの形でも
+    /// 追わない（#2755）。
+    #[test]
+    fn a_mega_move_from_another_fs_instance_is_not_followed() {
+        let (store, _, _) = store_with(&[MEGA_SUB]);
+        let src_fs = mock_fs();
+        let dest_fs = mock_fs();
+        let plan = mega_transfer(&src_fs, Some(&dest_fs), true, MEGA_SUB);
+        let info = transfer_info(&src_fs, "/DIRA0001/SUBC0003", "/DIRB0002/Document");
+
+        assert!(plan.resolve(&store, true, Some(&info)).is_empty());
+    }
+
+    /// コピーは配下が新ハンドルになるので追わない（#2755）。
+    #[test]
+    fn a_native_mega_copy_is_not_followed() {
+        let (store, _, _) = store_with(&[MEGA_SUB]);
+        let fs = mock_fs();
+        let plan = mega_transfer(&fs, Some(&fs), false, MEGA_SUB);
+        let info = transfer_info(&fs, "/DIRA0001/SUBC0003", "/DIRB0002/SUBC0003");
+
+        assert!(plan.resolve(&store, true, Some(&info)).is_empty());
+    }
+
+    /// `dest_fs` が無い計画はネイティブ着地を判定できないので追わない（#2755）。
+    #[test]
+    fn a_plan_without_dest_fs_does_not_follow_into_mega() {
+        let (store, _, _) = store_with(&[MEGA_SUB]);
+        let fs = mock_fs();
+        let plan = mega_transfer(&fs, None, true, MEGA_SUB);
+        let info = transfer_info(&fs, "/DIRA0001/SUBC0003", "/DIRB0002/SUBC0003");
+
+        assert!(plan.resolve(&store, true, Some(&info)).is_empty());
     }
 
     #[test]
@@ -1423,6 +1545,7 @@ mod tests {
         let (store, red, _) = store_with(&[&url(r"C:\src\2024\a.txt")]);
         let fs = mock_fs();
         let plan = TagFollowPlan::Transfer {
+            dest_fs: None,
             is_move: true,
             dest_dir: physical(r"D:\dst"),
             sources: TagSourceKeys::single_fs(
@@ -2508,6 +2631,7 @@ mod tests {
         sources.insert(&fs_a, PathBuf::from("/home/a.txt"), key_a.clone());
         sources.insert(&fs_b, PathBuf::from("/home/a.txt"), key_b.clone());
         let plan = TagFollowPlan::Transfer {
+            dest_fs: None,
             is_move: true,
             dest_dir: physical(r"C:\d"),
             sources,
@@ -2561,6 +2685,7 @@ mod tests {
         sources.insert(&fs_a, PathBuf::from("/home/a.txt"), key_a.clone());
         sources.insert(&fs_b, PathBuf::from("/home/a.txt"), key_b.clone());
         let plan = TagFollowPlan::Transfer {
+            dest_fs: None,
             is_move: true,
             dest_dir: physical(r"C:\d"),
             sources,
@@ -2722,6 +2847,7 @@ mod tests {
         sources.insert(&fs_a, PathBuf::from("/A"), top_a);
         sources.insert(&fs_b, PathBuf::from("/A"), top_b);
         let plan = TagFollowPlan::Transfer {
+            dest_fs: None,
             is_move: true,
             dest_dir: physical(r"D:\d"),
             sources,

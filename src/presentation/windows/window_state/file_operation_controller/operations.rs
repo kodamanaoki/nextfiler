@@ -1164,7 +1164,7 @@ impl FileOperationController {
         // タグ追従（#1319）も同じ項目列から。出所のキーは境界形へ落とす前に確定した表
         // （`tag_keys`）から（完了通知が返すのは FS 境界パスで、そこから正規 URL は
         // 復元できない, #2069）。
-        let follow = Self::transfer_tag_follow(state, is_move, &sources, &dest, tag_keys);
+        let follow = Self::transfer_tag_follow(state, is_move, &sources, &dest, &dest_fs, tag_keys);
         // 転送の振る舞い（アクセス権 #1583 / フォルダーの更新日時 #1486 / 無人モード #1448）は
         // 投入の直前に設定から解く。**借用を閉じてから**渡す——`with_job_manager_history` の
         // クロージャの中で config を読み直すと、同じ操作の途中で設定を読む場所が 2 つになる。
@@ -1377,6 +1377,7 @@ impl FileOperationController {
         is_move: bool,
         sources: &[TransferSource],
         dest: &VirtualPath,
+        dest_fs: &std::sync::Arc<dyn crate::domain::FileSystem>,
         tag_keys: TagSourceKeys,
     ) -> Option<crate::application::tag_follow::TagFollowPlan> {
         let store = state.ui.tags.store()?;
@@ -1389,6 +1390,7 @@ impl FileOperationController {
                 is_move,
                 sources,
                 dest.clone(),
+                dest_fs.clone(),
                 tag_keys,
             ),
         )
@@ -19017,9 +19019,19 @@ mod tests {
             .get(job)
             .cloned()
             .expect("タグを付けた項目を運ぶので追従の計画が登録される");
-        let crate::application::tag_follow::TagFollowPlan::Transfer { sources, .. } = plan else {
+        let crate::application::tag_follow::TagFollowPlan::Transfer {
+            sources, dest_fs, ..
+        } = plan
+        else {
             panic!("転送の追従計画は Transfer");
         };
+        // 計画の宛先 FS はジョブへ渡す宛先 FS そのもの（#2755）。ここが `None` や別の FS だと、
+        // MEGA 内の移動のタグ追従だけが黙って止まる（追従側のテストは計画を直に組むので見えない）。
+        let dest_fs = dest_fs.expect("投入した転送の追従計画は宛先 FS を持つ（#2755）");
+        assert!(
+            is_same_filesystem(dest_fs.0.as_ref(), pt.dest_fs.as_ref()),
+            "追従計画の宛先 FS は Undo 文脈（＝ジョブ）の宛先 FS と同じインスタンス"
+        );
         (pt.src_fs.clone(), sources)
     }
 
