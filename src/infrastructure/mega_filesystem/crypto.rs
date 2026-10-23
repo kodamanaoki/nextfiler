@@ -56,8 +56,8 @@ fn check_block_multiple(len: usize) -> Result<()> {
 pub fn aes_ecb_encrypt(key: &[u8; 16], data: &mut [u8]) -> Result<()> {
     check_block_multiple(data.len())?;
     let cipher = Aes128::new(key.into());
-    for block in data.chunks_exact_mut(BLOCK) {
-        cipher.encrypt_block(block.try_into().map_err(|_| invalid("block"))?);
+    for block in data.as_chunks_mut::<BLOCK>().0 {
+        cipher.encrypt_block(block.into());
     }
     Ok(())
 }
@@ -66,8 +66,8 @@ pub fn aes_ecb_encrypt(key: &[u8; 16], data: &mut [u8]) -> Result<()> {
 pub fn aes_ecb_decrypt(key: &[u8; 16], data: &mut [u8]) -> Result<()> {
     check_block_multiple(data.len())?;
     let cipher = Aes128::new(key.into());
-    for block in data.chunks_exact_mut(BLOCK) {
-        cipher.decrypt_block(block.try_into().map_err(|_| invalid("block"))?);
+    for block in data.as_chunks_mut::<BLOCK>().0 {
+        cipher.decrypt_block(block.into());
     }
     Ok(())
 }

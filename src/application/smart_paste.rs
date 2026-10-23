@@ -247,7 +247,7 @@ pub fn dib_to_rgba(dib: &[u8]) -> Result<RgbaImage, DibError> {
         }
     }
     if bpp == 4 && !any_alpha && !alpha_declared {
-        for px in pixels.chunks_exact_mut(4) {
+        for px in pixels.as_chunks_mut::<4>().0 {
             px[3] = 255;
         }
     }

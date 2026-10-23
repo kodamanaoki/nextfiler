@@ -345,7 +345,9 @@ fn request_layout_matches_the_query2_header() {
     assert_eq!(dword(5), REQUEST_FLAGS);
     assert_eq!(dword(6), ipc::SORT_PATH_ASCENDING);
     let text: Vec<u16> = bytes[28..]
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|c| u16::from_le_bytes([c[0], c[1]]))
         .collect();
     assert_eq!(

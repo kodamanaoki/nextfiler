@@ -313,7 +313,7 @@ fn combo_index(window: HWND, ctrl_id: i32) -> Option<usize> {
 /// コンボの選択を置く。`None` は未選択（空欄）。
 fn set_combo_index(window: HWND, ctrl_id: i32, index: Option<usize>) {
     if let Some(combo) = control(window, ctrl_id) {
-        let value = index.map_or(usize::MAX, |i| i); // usize::MAX = (WPARAM)-1 で未選択
+        let value = index.unwrap_or(usize::MAX); // usize::MAX = (WPARAM)-1 で未選択
         unsafe {
             let _ = SendMessageW(combo, CB_SETCURSEL, Some(WPARAM(value)), None);
         }

@@ -104,8 +104,8 @@ pub fn solve(
             let (found, cancelled, expired) = (&found, &cancelled, &expired);
             scope.spawn(move || {
                 let mut buf = vec![0u8; BUF_SIZE];
-                for chunk in buf[PREFIX_BYTES..].chunks_exact_mut(TOKEN_BYTES) {
-                    chunk.copy_from_slice(&challenge.token);
+                for chunk in buf[PREFIX_BYTES..].as_chunks_mut::<TOKEN_BYTES>().0 {
+                    *chunk = challenge.token;
                 }
                 let mut nonce = worker as u64;
                 while nonce <= u64::from(u32::MAX) {

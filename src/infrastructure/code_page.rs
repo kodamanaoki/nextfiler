@@ -163,7 +163,9 @@ fn lead_byte_ranges(code_page: u32) -> Vec<(u8, u8)> {
     }
 
     info.LeadByte
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .take_while(|pair| pair[0] != 0 || pair[1] != 0)
         .map(|pair| (pair[0], pair[1]))
         .collect()
