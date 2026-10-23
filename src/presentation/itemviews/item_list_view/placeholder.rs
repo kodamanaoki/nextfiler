@@ -38,6 +38,10 @@ pub enum ViewPlaceholder {
     /// （Public プロファイル等）だと Explorer でも空になるので、「空です」でなく理由の候補と
     /// `\\サーバー名` を直接開く道を案内する。
     NoNetworkHosts,
+    /// `wpd://` のデバイスのルートの列挙が 0 件で完了した。画面ロック中に挿した Android 端末は
+    /// ストレージを見せない（#2766、実測）。カード無しの PTP カメラなど正当に空もあるので、
+    /// 「空です」でも断定でもなく、候補と次の一手（ロック解除・「ファイル転送」・F5）を案内する。
+    NoDeviceStorage,
     /// 列挙が失敗した。要因は `AppError` の**メッセージキーと引数**で持つ（#1652）。
     ///
     /// 解決済みの文字列を持たないのは、**この値が再描画のたびに読まれる**から。文字列で
@@ -56,6 +60,7 @@ pub(super) enum PlaceholderVisual {
     EmptyFolder,
     NoSearchResults,
     NoNetworkHosts,
+    NoDeviceStorage,
     /// 即時フィルター（#642）が有効で該当 0 件。ビュー側で導出する唯一の種別。
     NoFilterMatch,
     /// 即時フィルターがメタデータを読むのに走査が済んでいない（#2572）。「該当なし」と言い切らない。
@@ -101,6 +106,7 @@ pub(super) fn resolve(
         ViewPlaceholder::EmptyFolder => Some(PlaceholderVisual::EmptyFolder),
         ViewPlaceholder::NoSearchResults => Some(PlaceholderVisual::NoSearchResults),
         ViewPlaceholder::NoNetworkHosts => Some(PlaceholderVisual::NoNetworkHosts),
+        ViewPlaceholder::NoDeviceStorage => Some(PlaceholderVisual::NoDeviceStorage),
         // None（未設定）は「まだ何も要求されていない」なので沈黙する。Loading/Error は上で処理済み。
         _ => None,
     }
@@ -154,7 +160,8 @@ fn glyph_for(visual: PlaceholderVisual) -> u16 {
         // 検索・絞り込みのどちらも「探したが無い」なので同じ虫めがね。
         PlaceholderVisual::NoSearchResults
         | PlaceholderVisual::NoFilterMatch
-        | PlaceholderVisual::NoNetworkHosts => glyph::SEARCH,
+        | PlaceholderVisual::NoNetworkHosts
+        | PlaceholderVisual::NoDeviceStorage => glyph::SEARCH,
         PlaceholderVisual::Error => glyph::ERROR,
     }
 }
@@ -170,6 +177,7 @@ fn text_for(visual: PlaceholderVisual, requested: &ViewPlaceholder) -> String {
             crate::fl!("placeholder-filter-awaiting-metadata")
         }
         PlaceholderVisual::NoNetworkHosts => crate::fl!("placeholder-no-network-hosts"),
+        PlaceholderVisual::NoDeviceStorage => crate::fl!("placeholder-no-device-storage"),
         PlaceholderVisual::Error => {
             // 要因は**ここで**解決する（#1652）。設定で言語を切り替えると再描画が走るので、
             // 解決済みの文字列を持ち回らないかぎり外側と一緒に追随する。
@@ -352,6 +360,23 @@ mod tests {
                 "{requested:?}（フィルター中）"
             );
         }
+    }
+
+    /// デバイスのルートの 0 件は案内になり、フィルター中は「該当なし」が勝つ。1 件あれば沈黙（#2766）。
+    #[test]
+    fn resolve_no_device_storage_yields_to_filter_and_items() {
+        assert_eq!(
+            resolve(0, false, false, &ViewPlaceholder::NoDeviceStorage),
+            Some(PlaceholderVisual::NoDeviceStorage)
+        );
+        assert_eq!(
+            resolve(0, true, false, &ViewPlaceholder::NoDeviceStorage),
+            Some(PlaceholderVisual::NoFilterMatch)
+        );
+        assert_eq!(
+            resolve(1, false, false, &ViewPlaceholder::NoDeviceStorage),
+            None
+        );
     }
 
     /// 未設定（`None`）のまま 0 件になっても沈黙する。列挙前の初期状態で

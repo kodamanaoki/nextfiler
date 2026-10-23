@@ -762,6 +762,7 @@ placeholder-empty-folder = このフォルダーは空です
 placeholder-no-filter-match = フィルターに一致する項目はありません
 placeholder-filter-awaiting-metadata = メタデータを読み込み中…
 placeholder-no-search-results = 検索条件に一致する項目はありません
+placeholder-no-device-storage = 端末のストレージが見つかりません。端末がロックされていれば解除し、USB の用途を聞かれたら「ファイル転送」を選んでから、F5 で読み込み直してください
 placeholder-no-network-hosts = ネットワーク上のコンピューターが見つかりません。ネットワーク探索が無効になっている可能性があります。アドレスバーに \\サーバー名 と入力すると直接開けます
 placeholder-listing-error = 一覧を取得できませんでした: { $reason }
 # プレビューペイン（#795）

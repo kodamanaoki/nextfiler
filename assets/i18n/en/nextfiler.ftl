@@ -763,6 +763,7 @@ placeholder-empty-folder = This folder is empty
 placeholder-no-filter-match = No items match the filter
 placeholder-filter-awaiting-metadata = Reading metadata…
 placeholder-no-search-results = No items match your search
+placeholder-no-device-storage = No storage found on the device. If the device is locked, unlock it; if it asks what to use USB for, choose "File transfer". Then press F5 to reload
 placeholder-no-network-hosts = No computers found on the network. Network discovery may be turned off. Type \\servername in the address bar to open a server directly
 placeholder-listing-error = Couldn't list this folder: { $reason }
 # プレビューペイン（#795）
