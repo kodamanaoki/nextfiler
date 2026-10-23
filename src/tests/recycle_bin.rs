@@ -897,7 +897,9 @@ fn decode_notes(bytes: &[u8]) -> Vec<Noted> {
     use std::os::windows::ffi::OsStringExt;
 
     let units: Vec<u16> = bytes
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
         .collect();
     let end = units
@@ -906,7 +908,9 @@ fn decode_notes(bytes: &[u8]) -> Vec<Noted> {
         .map_or(0, |i| i + 1);
     let fields: Vec<&[u16]> = units[..end].split(|unit| *unit == 0).collect();
     fields
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .filter_map(|pair| {
             let path = PathBuf::from(std::ffi::OsString::from_wide(pair[0]));
             if path.as_os_str().is_empty() {

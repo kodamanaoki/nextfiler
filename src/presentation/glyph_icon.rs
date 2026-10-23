@@ -316,7 +316,7 @@ unsafe fn render_hicon_inner(
             ((color.0 >> 8) & 0xFF) as u8,
             ((color.0 >> 16) & 0xFF) as u8,
         );
-        for chunk in px.chunks_exact_mut(4) {
+        for chunk in px.as_chunks_mut::<4>().0 {
             // グレースケールのため全チャネル等値。いずれかを被覆率として採る。
             let coverage = chunk[0];
             chunk[0] = b;
@@ -382,7 +382,7 @@ pub fn render_menu_bitmap(codepoint: u16, canvas_px: i32, color: COLORREF) -> Op
             ((color.0 >> 8) & 0xFF) as u16,
             ((color.0 >> 16) & 0xFF) as u16,
         );
-        for chunk in px.chunks_exact_mut(4) {
+        for chunk in px.as_chunks_mut::<4>().0 {
             // グレースケールのため全チャネル等値。いずれかを被覆率として採る。
             let coverage = chunk[0] as u16;
             chunk[0] = (b * coverage / 255) as u8;
@@ -452,7 +452,7 @@ mod tests {
         );
 
         let mut any_opaque = false;
-        for px in buf.chunks_exact(4) {
+        for px in buf.as_chunks::<4>().0 {
             let (b, g, r, a) = (px[0], px[1], px[2], px[3]);
             // 乗算済み不変条件: どの色チャネルも α を超えない。
             assert!(

@@ -560,7 +560,9 @@ fn decode_cs0(data: &[u8]) -> String {
         8 => content.iter().map(|byte| char::from(*byte)).collect(),
         16 => {
             let units: Vec<u16> = content
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
                 .collect();
             String::from_utf16_lossy(&units)

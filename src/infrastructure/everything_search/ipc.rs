@@ -368,7 +368,9 @@ impl Cursor<'_> {
         let len = self.u32(what)? as usize;
         let bytes = self.take(len * 2, what)?;
         let units: Vec<u16> = bytes
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
         let _nul = self.take(2, what)?;

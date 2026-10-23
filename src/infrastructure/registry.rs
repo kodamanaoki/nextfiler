@@ -137,7 +137,9 @@ impl RegKey {
         let mut buf = vec![0u8; size as usize + 2];
         let (_, read) = self.query(name, Some(&mut buf))?;
         let units: Vec<u16> = buf[..read as usize]
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
         let end = units.iter().position(|&c| c == 0).unwrap_or(units.len());

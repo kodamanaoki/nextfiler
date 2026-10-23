@@ -125,7 +125,7 @@ impl CandidatePopup {
 
     fn select_row(&self, index: Option<usize>) {
         // `LB_SETCURSEL` は通知を出さない（`LBN_SELCHANGE` は利用者の操作だけ）。
-        let wparam = index.map_or(usize::MAX, |i| i);
+        let wparam = index.unwrap_or(usize::MAX);
         unsafe {
             let _ = SendMessageW(self.list, LB_SETCURSEL, Some(WPARAM(wparam)), None);
         }
