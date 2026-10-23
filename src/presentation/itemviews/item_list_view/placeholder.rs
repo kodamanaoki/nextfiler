@@ -351,6 +351,8 @@ mod tests {
             ViewPlaceholder::Loading,
             ViewPlaceholder::EmptyFolder,
             ViewPlaceholder::NoSearchResults,
+            ViewPlaceholder::NoNetworkHosts,
+            ViewPlaceholder::NoDeviceStorage,
             error_placeholder(),
         ] {
             assert_eq!(resolve(1, false, false, &requested), None, "{requested:?}");
