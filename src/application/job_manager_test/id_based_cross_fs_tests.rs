@@ -1001,3 +1001,254 @@ fn mark_sources_retained_flags_only_the_given_tops() {
     assert!(set.is_empty());
     assert!(!flag);
 }
+
+// ─── 境界パスの区間が同一性の宛先（MEGA 相当、#2763）──────────────────
+
+/// MEGA 相当の宛先: 書き込み前に実体を作らず（`requires_create_before_write = false`）、
+/// `create_dir` はハンドル（`H::{name}`）を返し、書いたファイルの着地は `landed_identity` で
+/// `{書き込み先}#landed` へ引き直す。`fail_dir` の名前のフォルダーは作れない。
+struct HandleMockFs {
+    inner: Arc<MockFileSystem>,
+    fail_dir: Option<&'static str>,
+}
+
+impl FileSystem for HandleMockFs {
+    fn list_directory(
+        &self,
+        path: &Path,
+        sink: &mut dyn crate::domain::file_system::ListingSink,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<(), AppError> {
+        self.inner.list_directory(path, sink, cancel)
+    }
+    fn exists(&self, path: &Path) -> bool {
+        self.inner.exists(path)
+    }
+    fn list_drives(&self) -> Result<Vec<String>, AppError> {
+        self.inner.list_drives()
+    }
+    fn get_item(&self, path: &Path) -> Result<FileItem, AppError> {
+        self.inner.get_item(path)
+    }
+    fn open_read(&self, path: &Path) -> Result<Box<dyn std::io::Read + Send>, AppError> {
+        self.inner.open_read(path)
+    }
+    fn as_writable(&self) -> Option<&dyn WritableFileSystem> {
+        Some(self)
+    }
+}
+
+impl WritableFileSystem for HandleMockFs {
+    fn create_dir_impl(
+        &self,
+        path: &Path,
+        name: &str,
+        owner: Option<isize>,
+    ) -> Result<PathBuf, AppError> {
+        if self.fail_dir == Some(name) {
+            return Err(AppError::Unsupported);
+        }
+        let _ = self.inner.create_dir(path, name, owner);
+        Ok(PathBuf::from(format!("H::{name}")))
+    }
+    fn reports_landed_identity(&self) -> bool {
+        true
+    }
+    fn landed_identity(&self, written: &Path) -> Option<PathBuf> {
+        Some(PathBuf::from(format!("{}#landed", written.display())))
+    }
+    fn open_write(
+        &self,
+        path: &Path,
+        size_hint: Option<u64>,
+        progress_callback: Option<Arc<dyn Fn(u64) + Send + Sync>>,
+        cancellation_token: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Result<Box<dyn std::io::Write + Send>, AppError> {
+        self.inner
+            .open_write(path, size_hint, progress_callback, cancellation_token)
+    }
+
+    // ─── 以降はテストで未使用。内部モックへ委譲する ───
+    fn create_file(
+        &self,
+        dir: &Path,
+        name: &str,
+        owner: Option<isize>,
+    ) -> Result<PathBuf, AppError> {
+        self.inner.create_file(dir, name, owner)
+    }
+    fn set_attributes(&self, path: &Path, attributes: u32) -> Result<(), AppError> {
+        self.inner.set_attributes(path, attributes)
+    }
+    fn rename(&self, target: &Path, new_name: &str, owner: Option<isize>) -> Result<(), AppError> {
+        self.inner.rename(target, new_name, owner)
+    }
+    fn delete_items(
+        &self,
+        paths: &[PathBuf],
+        names: Option<&[String]>,
+        owner: Option<isize>,
+        progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<Vec<TrashedItem>, AppError> {
+        self.inner
+            .delete_items(paths, names, owner, progress, cancel)
+    }
+    fn copy_items(
+        &self,
+        srcs: &[PathBuf],
+        names: Option<&[String]>,
+        dest_names: Option<&[Option<String>]>,
+        dest: &Path,
+        owner: Option<isize>,
+        conflict: &mut crate::domain::job_ui::ConflictResolver,
+        progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<Vec<TransferDest>, AppError> {
+        self.inner.copy_items(
+            srcs, names, dest_names, dest, owner, conflict, progress, cancel,
+        )
+    }
+    fn move_items(
+        &self,
+        srcs: &[PathBuf],
+        names: Option<&[String]>,
+        dest_names: Option<&[Option<String>]>,
+        dest: &Path,
+        owner: Option<isize>,
+        conflict: &mut crate::domain::job_ui::ConflictResolver,
+        progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<Vec<TransferDest>, AppError> {
+        self.inner.move_items(
+            srcs, names, dest_names, dest, owner, conflict, progress, cancel,
+        )
+    }
+    fn duplicate_item(
+        &self,
+        src: &Path,
+        dest_dir: &Path,
+        new_name: &str,
+        owner: Option<isize>,
+        cancellation_token: Option<&std::sync::atomic::AtomicBool>,
+    ) -> (Option<PathBuf>, Result<(), AppError>) {
+        self.inner
+            .duplicate_item(src, dest_dir, new_name, owner, cancellation_token)
+    }
+    fn update_timestamps(
+        &self,
+        path: &Path,
+        created: Option<std::time::SystemTime>,
+        modified: Option<std::time::SystemTime>,
+        accessed: Option<std::time::SystemTime>,
+        owner: Option<isize>,
+    ) -> Result<(), AppError> {
+        self.inner
+            .update_timestamps(path, created, modified, accessed, owner)
+    }
+}
+
+fn handle_dest(fail_dir: Option<&'static str>) -> Arc<dyn FileSystem> {
+    Arc::new(HandleMockFs {
+        inner: Arc::new(MockFileSystem::new(vec![])),
+        fail_dir,
+    })
+}
+
+/// 書いたファイルの着地を `landed_identity` で引き直す。
+fn landed(dir: &str, name: &str) -> String {
+    let written = crate::domain::fs_boundary_path::join_child(Path::new(dir), name);
+    format!("{}#landed", written.display())
+}
+
+/// 同一性の宛先へフォルダーを運ぶと、頂点は `create_dir` の戻り値、配下はフォルダーなら
+/// `create_dir` の戻り値・ファイルなら `landed_identity` で引き直した着地で実績に載る（#2763）。
+/// 落ちる条件: 配下を記録しない（パス型と同じ扱い）／ファイルの着地に合成パスを入れる。
+#[test]
+fn cross_fs_copy_into_a_handle_fs_records_landed_identities() {
+    let src_fs: Arc<dyn FileSystem> = Arc::new(descendants_source_tree());
+
+    let outcomes = copy_descendants_tree(src_fs, handle_dest(None));
+    assert_eq!(outcomes.len(), 1);
+    assert!(
+        matches!(
+            &outcomes[0].kind,
+            super::super::ItemOutcomeKind::Copied { dest } if dest == Path::new("H::Top")
+        ),
+        "{:?}",
+        outcomes[0].kind
+    );
+    assert_eq!(
+        sorted_by_src(outcomes[0].descendants.clone()),
+        sorted_by_src(vec![
+            landing("C:\\src\\Top\\S", "H::S", &["Top"]),
+            landing("C:\\src\\Top\\a.txt", &landed("H::Top", "a.txt"), &["Top"]),
+            landing("C:\\src\\Top\\S\\b.txt", &landed("H::S", "b.txt"), &["Top", "S"]),
+        ])
+    );
+}
+
+/// トップレベルのファイルも着地を引き直す（#2763）。落ちる条件: 実績が合成パスのまま。
+#[test]
+fn cross_fs_copy_of_a_file_into_a_handle_fs_reports_the_landed_identity() {
+    let src_fs: Arc<dyn FileSystem> = Arc::new(descendants_source_tree());
+    let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
+    let mut conflict = ConflictResolver::new(&ui, false);
+    let (outcomes, _unfinished, result) = cross_fs_copy_items(
+        vec![PathBuf::from("C:\\src\\Top\\a.txt")],
+        None,
+        None,
+        src_fs,
+        PathBuf::from("ROOT"),
+        handle_dest(None),
+        &no_op_progress,
+        None,
+        &mut conflict,
+        false,
+        None,
+        None,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert!(
+        matches!(
+            &outcomes[0].kind,
+            super::super::ItemOutcomeKind::Copied { dest }
+                if *dest == PathBuf::from(landed("ROOT", "a.txt"))
+        ),
+        "{:?}",
+        outcomes[0].kind
+    );
+}
+
+/// 同一性の宛先では `create_dir` の失敗を伝播する（#2763）。合成パスの親は子の書き込みで解けず、
+/// 中身の無いフォルダーなら作れていないのに `Copied` になる。
+/// 落ちる条件: パス型と同じく失敗を無視して合成パスで続ける。
+#[test]
+fn cross_fs_copy_into_a_handle_fs_propagates_a_create_dir_failure() {
+    let src_fs: Arc<dyn FileSystem> = Arc::new(descendants_source_tree());
+    let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
+    let mut conflict = ConflictResolver::new(&ui, false);
+    let (outcomes, _unfinished, result) = cross_fs_copy_items(
+        vec![PathBuf::from("C:\\src\\Top")],
+        None,
+        None,
+        src_fs,
+        PathBuf::from("ROOT"),
+        handle_dest(Some("S")),
+        &no_op_progress,
+        None,
+        &mut conflict,
+        false,
+        None,
+        None,
+    );
+    assert!(matches!(result, Err(AppError::Unsupported)), "{result:?}");
+    assert!(
+        !matches!(
+            outcomes[0].kind,
+            super::super::ItemOutcomeKind::Copied { .. }
+        ),
+        "{:?}",
+        outcomes[0].kind
+    );
+}
