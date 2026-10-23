@@ -437,11 +437,11 @@ Redo（再削除）も**単一 FS へ投げる**形なので、代表 1 つを�
 利用者が答える確認は 1 つなので、項目ごとに分けると「元に戻せません」と答えたのに一部だけ戻せる
 （あるいはその逆）ことになる。
 なお登録はされるが、復元の鍵を持てない FS（OneDrive for Business / SharePoint / Seafile / Nextcloud 系
-/ pCloud / MEGA、および Dropbox のフォルダーを含む削除）の `delete_items` は鍵を捕捉できず空 `Vec` を返すため、
+/ pCloud、および Dropbox のフォルダーを含む削除）の `delete_items` は鍵を捕捉できず空 `Vec` を返すため、
 確定する `Delete` レコードは `trash_paths` が空＝**Undo 不可**（記録のみ）になる。サーバー側の
 ごみ箱から復元できることと、NextFiler の `Z` で戻せることは別物なので混同しないこと。
 
-**Google Drive（#2712）・OneDrive 個人用・Box・Dropbox のファイル（#2713）は例外で、通常削除が `Z` で
+**Google Drive（#2712）・OneDrive 個人用・Box・Dropbox のファイル（#2713）・MEGA（#2756）は例外で、通常削除が `Z` で
 戻せる**。ごみ箱送りで**復元の鍵**（`TrashedItem::trash`）が得られるため、`delete_items` は
 `TrashedItem{src: 元パス, trash: 鍵}` を返せて `trash_paths` が埋まり、`supports_trash_restore` を
 宣言していれば可逆になる。鍵は provider ごとに不透明な値で、履歴の照合（等値比較）と `untrash_one` でしか
@@ -453,6 +453,7 @@ Redo（再削除）も**単一 FS へ投げる**形なので、代表 1 つを�
 | OneDrive 個人用 | `DELETE`（削除前に `GET ?$select=id` で item id を控える） | item id | `POST /me/drive/items/{id}/restore`。元の場所に別の項目がいれば呼ばない |
 | Box | `DELETE`（ごみ箱行き） | 入力パス（ID 不変） | `POST /{files\|folders\|web_links}/{id}` |
 | Dropbox（ファイル） | `files/delete_v2`（応答の file id を控える） | `id:...` | `list_revisions` の最新 rev で `files/restore`。元のパスに別の項目がいれば呼ばない |
+| MEGA | `m`（ごみ箱ノードへ） | 削除時の正規の連鎖 `/<連鎖>/<ハンドル>`（ハンドル不変。手前が元の親） | 元の親へ `m`。ツリーを取り直し、元の親の同名・親がごみ箱に居るかを確かめてから |
 
 `CloudProvider::trash_one` は `Result<Option<PathBuf>>` を返し、`None` は「消せたが戻す鍵が無い」
 （Dropbox のフォルダー）。**消せた全項目が鍵を持つときだけ**材料を載せる——一部だけ載せると

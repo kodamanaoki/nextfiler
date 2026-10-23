@@ -188,14 +188,14 @@ Dropbox のフォルダー**は戻せません。これらの `delete_items` は
 | WebDAV（Nextcloud / ownCloud を除く）/ SFTP / FTP / S3 | 仮想ごみ箱へ退避 | ○ |
 | Nextcloud / ownCloud（WebDAV） | サーバー側のごみ箱 | × |
 | OneDrive for Business / SharePoint / Seafile | サーバー側のごみ箱 | × |
-| MEGA | MEGA のごみ箱（Rubbish Bin へ `m`。#2536） | ×（ごみ箱内の項目は境界パスで名指しできない） |
 | Dropbox のフォルダー（1 件でも含む削除） | サーバー側のごみ箱（`files/delete_v2`） | ×（`files/restore` は rev 必須でフォルダーに無い） |
 | OneDrive 個人用 | recycle bin（`DELETE`。削除前に item id を控える） | ○（`POST items/{id}/restore`。仮想ごみ箱は使わない） |
 | Box | Box のごみ箱（`DELETE`） | ○（`POST /{files\|folders\|web_links}/{id}`。仮想ごみ箱は使わない） |
 | Dropbox のファイル | Dropbox のごみ箱（`files/delete_v2`） | ○（`files/restore`。仮想ごみ箱は使わない） |
+| MEGA | MEGA のごみ箱（Rubbish Bin へ `m`。#2536） | ○（元の親へ `m`。#2756。仮想ごみ箱は使わない） |
 | Google Drive | Drive のごみ箱（`PATCH /files/{id}` `{"trashed": true}`。#2712） | ○（`{"trashed": false}` で戻す。仮想ごみ箱は使わない） |
 
-○ の三つのサービスは、元の場所に同名の項目があると戻さず「既に存在します」で止まる（OneDrive 個人用は既存を改名し、Dropbox は既存を黙って上書きするため、事前に確かめる）。
+OneDrive 個人用・Box・Dropbox のファイル・MEGA は、元の場所に同名の項目があると戻さず「既に存在します」で止まる（OneDrive 個人用は既存を改名し、Dropbox は既存を黙って上書きし、MEGA は同名を並べるため、事前に確かめる）。MEGA は元の親がまだごみ箱に居る間も戻さない（親を先に戻す）。
 
 完全削除（`Shift+Delete`）は仮想ごみ箱を通らず、常に恒久削除です。退避には合計サイズの上限
 （`virtual_trash_max_mb`、既定 1024 MiB）があり、超えると何も消さずに `Shift+Delete` を案内します。

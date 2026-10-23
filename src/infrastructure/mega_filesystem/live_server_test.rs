@@ -29,6 +29,7 @@
 use crate::domain::error::AppError;
 use crate::domain::file_system::{FileItem, FileSystem, WritableFileSystem, collect_directory};
 use crate::domain::job_ui::{ConflictInfo, ConflictResolver, JobUiDelegate, OverwriteChoice};
+use crate::infrastructure::mega_filesystem::tree::MegaTree;
 use crate::infrastructure::mega_filesystem::{MegaConnections, MegaFileSystem};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -368,11 +369,27 @@ fn live_overwrite_with_open_write() {
 
 // ─── 削除 ────────────────────────────────────────────────────────────
 
-/// 通常の削除（ごみ箱へ）と恒久削除のどちらでも、一覧から消える。ごみ箱の中は名指しできない
-/// ので Undo 用の `TrashedItem` は返らない。
+/// ごみ箱の中のノードの属性（`rr` の有無を見る。#2756）。ツリーを直に取って引く。
+fn raw_attributes(fs: &MegaFileSystem, handle: &str) -> Option<serde_json::Value> {
+    let raw = crate::infrastructure::async_utils::block_on_async(fs.client().fetch_nodes(None))
+        .expect("block_on_async")
+        .expect("f");
+    let session = fs.client().session().expect("session");
+    MegaTree::from_fetch(raw, &session)
+        .get(handle)
+        .and_then(|n| n.attributes.clone())
+}
+
+fn last_segment(path: &Path) -> String {
+    path.file_name().unwrap().to_string_lossy().into_owned()
+}
+
+/// 通常の削除（ごみ箱へ）は復元の鍵（正規の連鎖）を返し、`restore_trashed` で元の場所へ戻る
+/// （#2756）。親子を別々に消したときは、親がごみ箱に居る間は子を戻さず、親→子の順なら戻る。
+/// 恒久削除は一覧から消える。
 #[test]
 #[ignore]
-fn live_delete_to_trash_and_permanently() {
+fn live_delete_to_trash_restore_and_permanently() {
     let fs = live_or_skip!();
     let work = WorkDir::create(&fs, "del");
     write_file(&fs, &work.path.join("t.bin"), b"trash", true);
@@ -380,12 +397,46 @@ fn live_delete_to_trash_and_permanently() {
     let folder = work.mkdir("folder");
     write_file(&fs, &folder.join("inner.bin"), b"inner", true);
     assert!(writable(&fs).supports_permanent_delete());
+    assert!(writable(&fs).supports_trash_restore());
 
+    let t = work.item("t.bin").path;
     let trashed = writable(&fs)
-        .delete_items(&[work.item("t.bin").path], None, None, None, None)
+        .delete_items(std::slice::from_ref(&t), None, None, None, None)
         .expect("delete_items");
-    assert!(trashed.is_empty(), "ごみ箱内は名指しできない: {trashed:?}");
+    assert_eq!(trashed.len(), 1);
+    assert_eq!(trashed[0].trash, t, "鍵は削除時の正規の連鎖");
     assert_eq!(names(&fs, &work.path), vec!["folder", "p.bin"]);
+    eprintln!(
+        "ごみ箱送り後の属性（rr の有無）: {:?}",
+        raw_attributes(&fs, &last_segment(&t))
+    );
+
+    let (outcome, result) = writable(&fs).restore_trashed(&trashed, None, None, None);
+    result.expect("restore_trashed");
+    assert_eq!(outcome.restored, [t.clone()]);
+    assert_eq!(names(&fs, &work.path), vec!["folder", "p.bin", "t.bin"]);
+    assert_eq!(work.item("t.bin").path, t, "同じハンドルで戻る");
+    assert_eq!(read_file(&fs, &t), b"trash");
+
+    // 子→親の順に別々に消す。
+    let inner = find(&fs, &folder, "inner.bin").path;
+    let inner_key = writable(&fs)
+        .delete_items(std::slice::from_ref(&inner), None, None, None, None)
+        .expect("delete inner");
+    let folder_key = writable(&fs)
+        .delete_items(std::slice::from_ref(&folder), None, None, None, None)
+        .expect("delete folder");
+    let (outcome, result) = writable(&fs).restore_trashed(&inner_key, None, None, None);
+    assert!(
+        matches!(result, Err(AppError::MegaError(_))),
+        "親がごみ箱に居る間は戻さない: {result:?}"
+    );
+    assert!(outcome.restored.is_empty() && outcome.gone.is_empty());
+    let both: Vec<_> = folder_key.iter().chain(&inner_key).cloned().collect();
+    let (outcome, result) = writable(&fs).restore_trashed(&both, None, None, None);
+    result.expect("親→子の順で戻る");
+    assert_eq!(outcome.restored.len(), 2);
+    assert_eq!(names(&fs, &folder), vec!["inner.bin"]);
 
     writable(&fs)
         .delete_items_permanently(&[work.item("p.bin").path], None, None, None, None)
@@ -393,7 +444,45 @@ fn live_delete_to_trash_and_permanently() {
     writable(&fs)
         .delete_items_permanently(&[work.item("folder").path], None, None, None, None)
         .expect("フォルダーの恒久削除（配下ごと）");
-    assert!(list(&fs, &work.path).is_empty());
+    assert_eq!(
+        names(&fs, &work.path),
+        vec!["t.bin"],
+        "戻した t.bin だけが残る"
+    );
+}
+
+/// 元の場所に同名があれば戻さず `AlreadyExists`（サーバーは同名を拒まないので、送ると並ぶ）。
+/// 同名を退けた後なら戻る。
+#[test]
+#[ignore]
+fn live_restore_refuses_name_conflict() {
+    let fs = live_or_skip!();
+    let work = WorkDir::create(&fs, "restore-conflict");
+    write_file(&fs, &work.path.join("c.bin"), b"old", true);
+    let trashed = writable(&fs)
+        .delete_items(&[work.item("c.bin").path], None, None, None, None)
+        .expect("delete_items");
+    write_file(&fs, &work.path.join("c.bin"), b"new", true);
+
+    let (outcome, result) = writable(&fs).restore_trashed(&trashed, None, None, None);
+    assert!(
+        matches!(&result, Err(AppError::AlreadyExists(n)) if n == "c.bin"),
+        "{result:?}"
+    );
+    assert!(outcome.restored.is_empty() && outcome.gone.is_empty());
+    assert_eq!(names(&fs, &work.path), vec!["c.bin"], "並ばない");
+    assert_eq!(read_file(&fs, &work.item("c.bin").path), b"new");
+
+    // 同名を退けると戻る（ごみ箱に残さない後始末も兼ねる）。
+    writable(&fs)
+        .rename(&work.item("c.bin").path, "c-new.bin", None)
+        .expect("rename");
+    writable(&fs)
+        .restore_trashed(&trashed, None, None, None)
+        .1
+        .expect("restore after rename");
+    assert_eq!(names(&fs, &work.path), vec!["c-new.bin", "c.bin"]);
+    assert_eq!(read_file(&fs, &work.item("c.bin").path), b"old");
 }
 
 // ─── ツリーの取り直し ────────────────────────────────────────────────
