@@ -3651,6 +3651,11 @@ fn copy_one_item(
             // （`finish(false)`。#1080）。落とす前に日時を書くと、まだ在らない / これから
             // 置き換わる実体を相手にすることになる。
             drop(writer);
+            // 実績に載せる着地。境界パスの区間が同一性の FS（MEGA、#2763）では、書き込み前に組んだ
+            // `親/名前` の合成パスは一覧の行のキーにならない（新規も上書きも新しいハンドルになる）。
+            // 書いたノードの境界パスへ引き直し、タグ追従がそこから宛先キーを組めるようにする。
+            // **次の書き込みより前に**引く（FS はスレッドごとに直前の書き込みしか控えない）。
+            let landed_at = landed_dest(ctx.w_dest_fs, &write_target);
             // 出所の更新日時を宛先へ戻す（#1827）。値は運ぶ前の `get_item` が返したもので、
             // 出所側の往復は増えない。
             //
@@ -3686,19 +3691,15 @@ fn copy_one_item(
                 cell.borrow_mut()
                     .push(crate::application::copy_verify::VerifyPair {
                         src: src_path.clone(),
-                        dest: write_target.clone(),
+                        // 書いたノードそのもの（#2763）。MEGA は同名が並びうるので、合成パスの名前で
+                        // 引くと別のノードを検証しうる。他の FS では `write_target` と同じ。
+                        dest: landed_at.clone(),
                         name: item.name.clone(),
                         dest_name: landed_name.clone(),
                         top_src: top_src.to_path_buf(),
                         rel_dir: rel_dir.clone(),
                     });
             }
-
-            // 実績に載せる着地。境界パスの区間が同一性の FS（MEGA、#2763）では、書き込み前に組んだ
-            // `親/名前` の合成パスは一覧の行のキーにならない（新規も上書きも新しいハンドルになる）。
-            // 書いたノードの境界パスへ引き直し、タグ追従がそこから宛先キーを組めるようにする。
-            // コピー後の検証（上の `VerifyPair`）は合成パスのまま——FS がどちらでも解く。
-            let landed_at = landed_dest(ctx.w_dest_fs, &write_target);
 
             if is_root {
                 root_dest = Some(landed_at);
@@ -3751,8 +3752,12 @@ fn copy_one_item(
 /// 書き込みを終えた `written` の、実績に載せる着地（#2763）。
 ///
 /// 境界パスの区間が同一性の FS（[`reports_landed_identity`]）は、書いたノードの境界パスを
-/// [`landed_identity`] で引き直す。引けなければ（書き込みは成功しているので起きないはず）合成パスの
-/// まま——タグ追従は末尾が名前の形の実績を追わない。他の FS は `written` そのまま（挙動不変）。
+/// [`landed_identity`] で引き直す。他の FS は `written` そのまま（挙動不変）。
+///
+/// 引けなければ合成パスのまま記録する（Undo はこの形でも FS が名前で解く）。書き込みが成功して
+/// いれば受け皿にハンドルが入り、引き取りは同じスレッドの次の書き込みより前なので、起きない想定。
+/// 起きるとタグ追従は末尾が名前の形の実績を追わない——ただし 8 文字の英数字の名前（`Makefile`）は
+/// ハンドルと形で区別できず、実在しないキーへ追従しうる。そのため `log::error!` で残す。
 ///
 /// [`reports_landed_identity`]: crate::domain::file_system::WritableFileSystem::reports_landed_identity
 /// [`landed_identity`]: crate::domain::file_system::WritableFileSystem::landed_identity

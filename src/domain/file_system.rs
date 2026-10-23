@@ -2815,9 +2815,11 @@ pub trait WritableFileSystem: Send + Sync {
         false
     }
 
-    /// `written`（`open_write` に渡したパス、または `create_dir` の戻り値）に着いた項目の、同一性の
-    /// 形の境界パス（#2763）。導けなければ `None`。[`reports_landed_identity`](Self::reports_landed_identity)
-    /// が真の FS だけが実装する。**通信しない**（書き込みの直後に手元の状態から引く）。
+    /// `written`（`open_write` に渡したパス）へ書いて着いた項目の、同一性の形の境界パス（#2763）。
+    /// 導けなければ `None`。[`reports_landed_identity`](Self::reports_landed_identity) が真の FS だけが
+    /// 実装する。**書き込みを終えた同じスレッドで、次の書き込みの前に**呼ぶ（その書き込みを指す）。
+    /// **通信しない**（書き込みの直後に手元の状態から引く）。フォルダーは `create_dir` の戻り値が
+    /// 既に同一性の形なので呼ばない。
     fn landed_identity(&self, _written: &Path) -> Option<PathBuf> {
         None
     }
