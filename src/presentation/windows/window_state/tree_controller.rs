@@ -970,6 +970,9 @@ impl TreeController {
                 tv.move_child(devices_node, node, slot);
             }
         }
+        // 端末の増減で下の行（ネットワーク・ごみ箱など）が繰り上がり/繰り下がりする
+        // （`refresh_drives_section` と同じ理由、#1104）。
+        Self::submit_role_resolves_for_visible_tree_nodes(state);
     }
 
     /// 「デバイス」セクションの子 1 台の行き先（`wpd://<名前>/`）。

@@ -14,14 +14,19 @@
 //!
 //! - ツリーの「デバイス」の子: 差分で付け外す（[`TreeController::refresh_devices_section`]）。
 //! - タブ: [`tab_action`] の表のとおり。**名前がずれた端末を開いているタブは端末に追従する**
-//!   ——URL を新しい名前へ書き換え、同じ端末を映し続ける。
+//!   ——URL を新しい名前へ書き換え、同じ端末を映し続ける。タブがどの端末を映しているかも名前
+//!   ではなく、掴んでいる FS の PnP ID で決める（`WpdDevices::device_id_of`）。抜いた端末の
+//!   タブは URL を変えずに残り、その間に同じ名前を別の端末が引き継ぎうるため。
+//!
+//! 履歴（戻る／進む）の URL は書き換えない。名前がずれた後に履歴で戻ると、その名前を今
+//! 持っている端末へ行く（URL は名前で解決される）。
 //!
 //! [`TreeController::refresh_devices_section`]: super::TreeController::refresh_devices_section
 
 use super::{FsInvalidationController, NavigationController, TreeController, WindowState};
 use crate::domain::virtual_path::{DEVICES_URL_PREFIX, VirtualPath};
 use crate::infrastructure::wpd_filesystem::{
-    DeviceChanges, WpdDeviceEntry, connected_devices, diff_device_snapshots,
+    DeviceChanges, WpdDeviceEntry, diff_device_snapshots, try_connected_devices,
 };
 use windows::Win32::Devices::PortableDevices::GUID_DEVINTERFACE_WPD;
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM};
@@ -52,21 +57,36 @@ pub(crate) enum TabAction {
     Relocate(VirtualPath),
 }
 
-/// タブの現在地 `path` に、抜き差しの差 `changes` をどう当てるか（#2758）。
+/// 抜き差しの前後の列挙（[`tab_action`] の材料）。
+pub(crate) struct DeviceSnapshots<'a> {
+    pub before: &'a [WpdDeviceEntry],
+    pub now: &'a [WpdDeviceEntry],
+    pub changes: &'a DeviceChanges,
+}
+
+/// タブの現在地 `path` に、抜き差しをどう当てるか（#2758）。
+///
+/// `held` はタブが掴んでいる FS の端末（PnP ID、`WpdDevices::device_id_of`）。分からない
+/// （起動時の復元で解決できなかった埋め草など）ときは、前回の列挙でその名前を持っていた端末と
+/// みなす。
 ///
 /// | 現在地 | 処置 |
 /// | --- | --- |
-/// | `devices://` | 読み直す（顔ぶれが変わった） |
-/// | 名前がずれた端末（前回の名前） | 新しい名前の同じ場所へ移る（端末に追従） |
-/// | 抜けた端末 | 読み直す（未接続のエラーになる） |
-/// | 前回は無く今回つながった名前 | 読み直す（抜いた端末が戻った・起動時に無かった端末が来た） |
+/// | `devices://` | 顔ぶれが変わったら読み直す |
+/// | 端末が残り、名前がずれた | 新しい名前の同じ場所へ移る（端末に追従） |
+/// | 端末が今回抜けた | 読み直す（未接続のエラーになる） |
+/// | 端末が今回戻った（前回は居なかった） | 読み直す（戻った端末の中身が出る） |
+/// | 端末が前回も今回も居ない | 何もしない（同じ名前の別の端末が来ても、それはこのタブの端末ではない） |
+/// | 端末が分からず、その名前の端末が今回つながった | 読み直す |
 /// | それ以外 | 何もしない |
 ///
 /// 名前の照合は `WpdDevices::resolve` と同じく ASCII の大文字小文字を畳む。
-/// 名前がずれた判定を先に見るのは、同名の端末が加わったとき、前回の名前を新しい端末が
-/// 引き継ぐ（`arrived` にも同じ名前が載る）から——タブは前の端末を映していたので追従させる。
-pub(crate) fn tab_action(path: &VirtualPath, changes: &DeviceChanges) -> TabAction {
-    if changes.is_empty() {
+pub(crate) fn tab_action(
+    path: &VirtualPath,
+    held: Option<&str>,
+    snapshots: &DeviceSnapshots<'_>,
+) -> TabAction {
+    if snapshots.changes.is_empty() {
         return TabAction::Keep;
     }
     let (device, inner) = match path {
@@ -76,17 +96,36 @@ pub(crate) fn tab_action(path: &VirtualPath, changes: &DeviceChanges) -> TabActi
         VirtualPath::Wpd { device, path } => (device, path),
         _ => return TabAction::Keep,
     };
-    let same = |name: &String| name.eq_ignore_ascii_case(device);
-    if let Some((_, new)) = changes.renamed.iter().find(|(old, _)| same(old)) {
-        return TabAction::Relocate(VirtualPath::Wpd {
-            device: new.clone(),
+    let id = held.map(str::to_string).or_else(|| {
+        snapshots
+            .before
+            .iter()
+            .find(|d| d.name.eq_ignore_ascii_case(device))
+            .map(|d| d.pnp_id.clone())
+    });
+    let Some(id) = id else {
+        return if snapshots
+            .changes
+            .arrived
+            .iter()
+            .any(|n| n.eq_ignore_ascii_case(device))
+        {
+            TabAction::Refresh
+        } else {
+            TabAction::Keep
+        };
+    };
+    let was_there = snapshots.before.iter().any(|d| d.pnp_id == id);
+    match snapshots.now.iter().find(|d| d.pnp_id == id) {
+        None if was_there => TabAction::Refresh,
+        None => TabAction::Keep,
+        Some(d) if !d.name.eq_ignore_ascii_case(device) => TabAction::Relocate(VirtualPath::Wpd {
+            device: d.name.clone(),
             path: inner.clone(),
-        });
+        }),
+        Some(_) if was_there => TabAction::Keep,
+        Some(_) => TabAction::Refresh,
     }
-    if changes.gone.iter().any(same) || changes.arrived.iter().any(same) {
-        return TabAction::Refresh;
-    }
-    TabAction::Keep
 }
 
 /// `WM_DEVICECHANGE` の `lparam` が WPD のデバイスインターフェースの通知か。
@@ -156,11 +195,18 @@ impl WpdDeviceController {
     /// WPD の到着・取り外しを受けて、列挙し直した結果をツリーとタブへ当てる。
     ///
     /// 列挙は OS の PnP 一覧を読むだけで端末とは通信しない（UI スレッドで呼んでよい）。
+    ///
+    /// **列挙に失敗したら何もしない**（前回の列挙も据え置く）。失敗を 0 台と読むと全台を
+    /// 「抜けた」と扱い、ツリーの子を畳み、次の通知で名前のずれを追えなくなる。
     pub fn refresh(state: &mut WindowState, hwnd: HWND) {
-        Self::apply(state, hwnd, connected_devices());
+        match try_connected_devices() {
+            Ok(devices) => Self::apply(state, hwnd, devices),
+            Err(e) => log::warn!("WPD: cannot enumerate devices on device change: {e}"),
+        }
     }
 
-    /// [`refresh`](Self::refresh) の本体（列挙結果を受け取る）。
+    /// [`refresh`](Self::refresh) の本体。列挙を外から渡せるようにしてあるのは、端末を
+    /// つながずにタブとツリーへの当て方を確かめるため。
     pub(crate) fn apply(state: &mut WindowState, hwnd: HWND, devices: Vec<WpdDeviceEntry>) {
         let changes = diff_device_snapshots(&state.ui.wpd_device_watch.seen, &devices);
         if changes.is_empty() {
@@ -168,8 +214,16 @@ impl WpdDeviceController {
         }
         log::info!("WPD devices changed: {changes:?}");
         TreeController::refresh_devices_section(state, &changes, &devices);
-        state.ui.wpd_device_watch.seen = devices;
-        Self::apply_to_tabs(state, hwnd, &changes);
+        let before = std::mem::replace(&mut state.ui.wpd_device_watch.seen, devices.clone());
+        Self::apply_to_tabs(
+            state,
+            hwnd,
+            &DeviceSnapshots {
+                before: &before,
+                now: &devices,
+                changes: &changes,
+            },
+        );
     }
 
     /// 全ペイン × 全タブへ [`tab_action`] を当てる。
@@ -178,15 +232,23 @@ impl WpdDeviceController {
     /// 要らない——背面タブは切り替えたときに必ず列挙し直される（`activate_tab`）。
     /// 背面タブを先に、アクティブタブを後に動かすのは `FsInvalidationController::invalidate` と
     /// 同じ理由。
-    fn apply_to_tabs(state: &mut WindowState, hwnd: HWND, changes: &DeviceChanges) {
+    fn apply_to_tabs(state: &mut WindowState, hwnd: HWND, snapshots: &DeviceSnapshots<'_>) {
         for pane_index in 0..state.ui.pane_manager.panes.len() {
             let pane = &state.ui.pane_manager.panes[pane_index];
             let active_index = pane.active_tab_index();
+            let devices = &state.services.wpd_devices;
             let actions: Vec<(usize, TabAction)> = pane
                 .tabs
                 .iter()
                 .enumerate()
-                .map(|(i, tab)| (i, tab_action(tab.navigator.get_current_path(), changes)))
+                .map(|(i, tab)| {
+                    let path = tab.navigator.get_current_path();
+                    let held = path
+                        .is_wpd()
+                        .then(|| devices.device_id_of(&tab.navigator.get_current_fs()))
+                        .flatten();
+                    (i, tab_action(path, held.as_deref(), snapshots))
+                })
                 .filter(|(_, action)| *action != TabAction::Keep)
                 .collect();
             let mut active_action = TabAction::Keep;
@@ -234,15 +296,30 @@ mod tests {
         }
     }
 
-    fn changes(gone: &[&str], renamed: &[(&str, &str)], arrived: &[&str]) -> DeviceChanges {
-        DeviceChanges {
-            gone: gone.iter().map(|s| s.to_string()).collect(),
-            renamed: renamed
-                .iter()
-                .map(|(a, b)| (a.to_string(), b.to_string()))
-                .collect(),
-            arrived: arrived.iter().map(|s| s.to_string()).collect(),
+    fn dev(id: &str, name: &str) -> WpdDeviceEntry {
+        WpdDeviceEntry {
+            name: name.to_string(),
+            pnp_id: id.to_string(),
         }
+    }
+
+    /// `before` → `now` の抜き差しで、`held`（タブが掴む端末）付きのタブ `path` への処置。
+    fn act(
+        path: &VirtualPath,
+        held: Option<&str>,
+        before: &[WpdDeviceEntry],
+        now: &[WpdDeviceEntry],
+    ) -> TabAction {
+        let changes = diff_device_snapshots(before, now);
+        tab_action(
+            path,
+            held,
+            &DeviceSnapshots {
+                before,
+                now,
+                changes: &changes,
+            },
+        )
     }
 
     /// 顔ぶれが変われば `devices://` の一覧は読み直す。変わらなければ何もしない。
@@ -250,42 +327,80 @@ mod tests {
     fn devices_section_is_refreshed_on_any_change() {
         let section = VirtualPath::Physical(PathBuf::from(DEVICES_URL_PREFIX));
         assert_eq!(
-            tab_action(&section, &changes(&[], &[], &["Cam"])),
+            act(&section, None, &[], &[dev("c", "Cam")]),
             TabAction::Refresh
         );
-        assert_eq!(
-            tab_action(&section, &DeviceChanges::default()),
-            TabAction::Keep
-        );
+        let same = [dev("c", "Cam")];
+        assert_eq!(act(&section, None, &same, &same), TabAction::Keep);
     }
 
-    /// 抜いた端末のタブは読み直す（未接続のエラーになる）。
+    /// 抜いた端末のタブは読み直す（未接続のエラーになる）。名前の大文字小文字は畳む。
     #[test]
     fn tab_on_gone_device_is_refreshed() {
         assert_eq!(
-            tab_action(&wpd("Pixel", "/DCIM"), &changes(&["pixel"], &[], &[])),
+            act(&wpd("pixel", "/DCIM"), None, &[dev("a", "Pixel")], &[]),
             TabAction::Refresh
         );
     }
 
     /// 名前がずれた端末のタブは、同じ場所のまま新しい名前へ移る。同名の新しい端末が前回の名前を
-    /// 引き継いでいても（`arrived` に同じ名前）、タブは前の端末に追従する。
+    /// 引き継いでも、タブは前の端末に追従する。
     #[test]
     fn tab_follows_its_device_when_the_name_shifts() {
         assert_eq!(
-            tab_action(
+            act(
                 &wpd("Pixel", "/内部共有ストレージ/DCIM"),
-                &changes(&[], &[("Pixel", "Pixel (2)")], &["Pixel"])
+                Some("usb#2"),
+                &[dev("usb#2", "Pixel")],
+                &[dev("usb#1", "Pixel"), dev("usb#2", "Pixel (2)")]
             ),
             TabAction::Relocate(wpd("Pixel (2)", "/内部共有ストレージ/DCIM"))
         );
     }
 
-    /// 前回は無かった名前の端末がつながったら、その名前のタブは読み直す（戻った端末を映す）。
+    /// 抜いた端末が戻ったら、そのタブは読み直す（戻った端末の中身が出る）。
     #[test]
-    fn tab_on_arrived_name_is_refreshed() {
+    fn tab_on_returned_device_is_refreshed() {
         assert_eq!(
-            tab_action(&wpd("Pixel", "/"), &changes(&[], &[], &["Pixel"])),
+            act(&wpd("Pixel", "/"), Some("a"), &[], &[dev("a", "Pixel")]),
+            TabAction::Refresh
+        );
+    }
+
+    /// タブの端末は URL の名前でなく掴んでいる FS で決まる（セルフレビュー指摘）。
+    ///
+    /// usb#1「Pixel」を開いたまま抜き、別の usb#2 が「Pixel」としてつながった後で usb#1 が
+    /// 戻ると、usb#2 は「Pixel (2)」へずれる。名前で追うとタブは usb#2 の「Pixel (2)」へ移るが、
+    /// タブが映していたのは usb#1 で、それは今「Pixel」——移らずに読み直す。
+    #[test]
+    fn tab_is_matched_by_the_device_it_holds_not_by_its_name() {
+        assert_eq!(
+            act(
+                &wpd("Pixel", "/"),
+                Some("usb#1"),
+                &[dev("usb#2", "Pixel")],
+                &[dev("usb#1", "Pixel"), dev("usb#2", "Pixel (2)")]
+            ),
+            TabAction::Refresh
+        );
+        // 抜けている間に別の端末が同じ名前でつながっても、このタブの端末ではないので触らない。
+        assert_eq!(
+            act(
+                &wpd("Pixel", "/"),
+                Some("usb#1"),
+                &[],
+                &[dev("usb#2", "Pixel")]
+            ),
+            TabAction::Keep
+        );
+    }
+
+    /// 掴んでいる端末が分からない（起動時に解決できなかった）タブは、その名前の端末が
+    /// つながったら読み直す。
+    #[test]
+    fn unknown_tab_is_refreshed_when_its_name_arrives() {
+        assert_eq!(
+            act(&wpd("Pixel", "/"), None, &[], &[dev("a", "Pixel")]),
             TabAction::Refresh
         );
     }
@@ -293,11 +408,80 @@ mod tests {
     /// 関係しない端末・通常のパスは触らない。
     #[test]
     fn unrelated_tabs_are_kept() {
-        let c = changes(&["Cam"], &[("A", "A (2)")], &["B"]);
-        assert_eq!(tab_action(&wpd("Pixel", "/"), &c), TabAction::Keep);
+        let before = [dev("c", "Cam"), dev("a", "A"), dev("p", "Pixel")];
+        let now = [
+            dev("a", "A (2)"),
+            dev("a0", "A"),
+            dev("b", "B"),
+            dev("p", "Pixel"),
+        ];
         assert_eq!(
-            tab_action(&VirtualPath::Physical(PathBuf::from("C:\\")), &c),
+            act(&wpd("Pixel", "/"), Some("p"), &before, &now),
             TabAction::Keep
+        );
+        assert_eq!(
+            act(
+                &VirtualPath::Physical(PathBuf::from("C:\\")),
+                None,
+                &before,
+                &now
+            ),
+            TabAction::Keep
+        );
+    }
+
+    /// 全ペイン × 全タブへの当て方（セルフレビュー指摘）: 名前がずれた端末を開いている背面タブは
+    /// 列挙せずに新しい名前へ据え直され、関係しないアクティブタブは動かない。背面タブの端末は
+    /// URL の名前でなく掴んでいる FS から引く。
+    #[test]
+    fn apply_relocates_background_tab_holding_the_shifted_device() {
+        use crate::domain::FileSystem;
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state;
+        use crate::tests::mocks::MockFileSystem;
+        use std::sync::Arc;
+
+        let mut state = create_test_state();
+        let active_before = state.ui.pane_manager.panes[0]
+            .active_tab()
+            .navigator
+            .get_current_path()
+            .clone();
+        let held: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        state
+            .services
+            .wpd_devices
+            .insert_for_test("usb#2", "Pixel", held.clone());
+        let background = state.ui.pane_manager.panes[0].add_tab(wpd("Pixel", "/DCIM"));
+        {
+            let nav = &mut state.ui.pane_manager.panes[0].tabs[background].navigator;
+            nav.set_current_path_for_test(wpd("Pixel", "/DCIM"));
+            nav.set_current_fs_for_test(held);
+        }
+        assert_ne!(
+            state.ui.pane_manager.panes[0].active_tab_index(),
+            background
+        );
+        // 前回の列挙ではタブの名前「Pixel」は usb#2。掴んでいる FS からも usb#2 と引ける。
+        WpdDeviceController::remember(&mut state, vec![dev("usb#2", "Pixel")]);
+
+        WpdDeviceController::apply(
+            &mut state,
+            HWND::default(),
+            vec![dev("usb#1", "Pixel"), dev("usb#2", "Pixel (2)")],
+        );
+
+        let pane = &state.ui.pane_manager.panes[0];
+        assert_eq!(
+            pane.tabs[background].navigator.get_current_path(),
+            &wpd("Pixel (2)", "/DCIM")
+        );
+        assert_eq!(
+            pane.active_tab().navigator.get_current_path(),
+            &active_before
+        );
+        assert_eq!(
+            state.ui.wpd_device_watch.seen,
+            vec![dev("usb#1", "Pixel"), dev("usb#2", "Pixel (2)")]
         );
     }
 

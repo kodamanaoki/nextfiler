@@ -132,19 +132,22 @@ pub(crate) fn assign_names(mut devices: Vec<DeviceInfo>) -> Vec<(DeviceInfo, Str
 /// 子を作り、ホルダーを捕まえられない。`wsl_distributions` と同じ形）。列挙に失敗したら
 /// ログに残して空を返す——セクションを開けなくするほどの失敗ではない。
 pub fn connected_devices() -> Vec<WpdDeviceEntry> {
-    match enumerate_devices() {
-        Ok(devices) => assign_names(devices)
-            .into_iter()
-            .map(|(device, name)| WpdDeviceEntry {
-                name,
-                pnp_id: device.pnp_id,
-            })
-            .collect(),
-        Err(e) => {
-            log::warn!("WPD: cannot enumerate devices: {e}");
-            Vec::new()
-        }
-    }
+    try_connected_devices().unwrap_or_else(|e| {
+        log::warn!("WPD: cannot enumerate devices: {e}");
+        Vec::new()
+    })
+}
+
+/// [`connected_devices`] の失敗を返す版（#2758）。抜き差しの差分は、列挙の失敗を「0 台」と
+/// 読むと全台を「抜けた」と扱ってしまうので、こちらを使って失敗なら差分を当てない。
+pub fn try_connected_devices() -> Result<Vec<WpdDeviceEntry>, AppError> {
+    Ok(assign_names(enumerate_devices()?)
+        .into_iter()
+        .map(|(device, name)| WpdDeviceEntry {
+            name,
+            pnp_id: device.pnp_id,
+        })
+        .collect())
 }
 
 /// PnP ID → （作ったときの名前, 生成済み [`FileSystem`]）。
@@ -168,6 +171,26 @@ impl WpdDevices {
         Self {
             cache: RwLock::new(HashMap::new()),
         }
+    }
+
+    /// `fs` がこのホルダーの作ったどの端末の FS か（PnP ID）。作っていない FS なら `None`（#2758）。
+    ///
+    /// タブが映している端末は URL の名前ではなく、掴んでいる FS で決まる——抜いた端末のタブは
+    /// URL を変えずに残り、その間に同じ名前を別の端末が引き継ぎうる。
+    pub fn device_id_of(&self, fs: &Arc<dyn FileSystem>) -> Option<String> {
+        let target = Arc::as_ptr(fs) as *const ();
+        self.cache.read().ok()?.iter().find_map(|(id, (_, built))| {
+            (Arc::as_ptr(built) as *const () == target).then(|| id.clone())
+        })
+    }
+
+    /// テスト用: 端末 `pnp_id` の FS を `name` で作った状態にする。
+    #[cfg(test)]
+    pub fn insert_for_test(&self, pnp_id: &str, name: &str, fs: Arc<dyn FileSystem>) {
+        self.cache
+            .write()
+            .unwrap()
+            .insert(pnp_id.to_string(), (name.to_string(), fs));
     }
 
     /// テスト用の空のホルダー（共有ホルダーを配る引数リレーのテストが使う）。

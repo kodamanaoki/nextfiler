@@ -26,5 +26,6 @@ mod transfer;
 
 pub use devices::{
     DeviceChanges, WpdDeviceEntry, WpdDevices, connected_devices, diff_device_snapshots,
+    try_connected_devices,
 };
 pub use provider::WPD_SCHEME;
