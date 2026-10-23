@@ -286,7 +286,7 @@ fn declared_capabilities() {
     assert!(!w.requires_create_before_write());
     assert!(w.supports_native_transfer());
     assert!(w.supports_permanent_delete());
-    assert!(!w.supports_trash_restore());
+    assert!(w.supports_trash_restore());
     assert!(matches!(
         w.update_timestamps(Path::new("/FILE0001"), None, None, None, None),
         Err(AppError::Io(_))
@@ -437,7 +437,7 @@ fn rename_keeps_other_attributes() {
 
 // ─── 削除 ────────────────────────────────────────────────────────────
 
-/// 通常の削除はごみ箱ハンドルへの `m`。一覧から消え、`TrashedItem` は空（Undo 対象外）。`d` は送らない。
+/// 通常の削除はごみ箱ハンドルへの `m`。一覧から消え、復元の鍵（正規の連鎖）を返す。`d` は送らない。
 #[test]
 fn delete_moves_to_rubbish() {
     let m = Mega::with_fetch_count(&tree_nodes(), Some(1), standard);
@@ -447,7 +447,7 @@ fn delete_moves_to_rubbish() {
     let trashed = writable(&fs)
         .delete_items(&[PathBuf::from("/FILE0001")], None, None, None, None)
         .unwrap();
-    assert!(trashed.is_empty());
+    assert_eq!(trashed, [trashed_item("/FILE0001")]);
     let moves = m.sent("m");
     assert_eq!(moves.len(), 1);
     assert_eq!(moves[0]["n"], FILE_A);
@@ -471,6 +471,27 @@ fn delete_partial_reports_what_was_deleted_before_a_failure() {
     );
     assert!(matches!(result, Err(AppError::PathNotFound(_))));
     assert_eq!(outcome.deleted, [PathBuf::from("/FILE0001")]);
+    // 鍵も移せた分だけ（失敗した項目の鍵が混ざると、Undo が在りもしない項目を戻しに行く）。
+    assert_eq!(outcome.trashed, [trashed_item("/FILE0001")]);
+}
+
+/// 鍵は入力のパスでなく正規の連鎖（#2756）。最後の区間が名前でも、鍵の末尾はハンドルで、手前が元の親。
+/// 入力を写すと、復元時に元の親とノードを取り出せない。
+#[test]
+fn delete_returns_canonical_key_for_a_name_path() {
+    let m = mega();
+    let fs = fs_of(&m);
+    let trashed = writable(&fs)
+        .delete_items(&[PathBuf::from("/DIRA0001/b.txt")], None, None, None, None)
+        .unwrap();
+    assert_eq!(
+        trashed,
+        [TrashedItem {
+            src: PathBuf::from("/DIRA0001/b.txt"),
+            trash: PathBuf::from("/DIRA0001/FILE0002"),
+        }]
+    );
+    assert_eq!(m.sent("m")[0]["n"], FILE_B);
 }
 
 #[test]
@@ -500,9 +521,167 @@ fn delete_permanently_sends_d() {
     );
     result.unwrap();
     assert_eq!(outcome.deleted, [PathBuf::from("/FILE0001")]);
+    assert!(outcome.trashed.is_empty(), "恒久削除は鍵を返さない");
     assert_eq!(m.sent("d").len(), 2);
     assert!(m.sent("m").is_empty());
     m.assert_fetches();
+}
+
+// ─── ごみ箱からの復元（#2756） ─────────────────────────────────────────
+//
+// `f` のモックは固定の応答なので、「削除→復元」を 1 本のモックでは書けない（復元はツリーを取り直す
+// ので、削除前の配置に戻ってしまう）。最初からごみ箱に居るツリーを返し、削除が返すはずの鍵を直に渡す。
+
+/// `docs`(A) の中に `sub`、ごみ箱に `a.txt`（元はルート直下）と `b.txt`（元は `docs`(A)）。
+fn rubbish_nodes() -> Vec<Value> {
+    vec![
+        folder(DOCS_A, ROOT, "docs"),
+        folder(SUB, DOCS_A, "sub"),
+        file(FILE_A, RUBBISH, "a.txt", 5),
+        file(FILE_B, RUBBISH, "b.txt", 3),
+    ]
+}
+
+fn trashed_item(key: &str) -> TrashedItem {
+    TrashedItem {
+        src: PathBuf::from(key),
+        trash: PathBuf::from(key),
+    }
+}
+
+fn restore(
+    fs: &MegaFileSystem,
+    keys: &[&str],
+    cancel: Option<&AtomicBool>,
+) -> (TrashRestoreOutcome, Result<(), AppError>) {
+    let items: Vec<TrashedItem> = keys.iter().map(|k| trashed_item(k)).collect();
+    writable(fs).restore_trashed(&items, None, None, cancel)
+}
+
+/// 鍵の手前（無ければルート）へ `m` で戻し、ツリーにも反映する（取り直さずに一覧に出る）。
+#[test]
+fn restore_moves_back_to_original_parent() {
+    let m = Mega::with_fetch_count(&rubbish_nodes(), Some(1), standard);
+    let fs = fs_of(&m);
+    let (outcome, result) = restore(&fs, &["/FILE0001", "/DIRA0001/FILE0002"], None);
+    result.unwrap();
+    assert_eq!(
+        outcome.restored,
+        [
+            PathBuf::from("/FILE0001"),
+            PathBuf::from("/DIRA0001/FILE0002")
+        ]
+    );
+    assert!(outcome.gone.is_empty());
+    let moves = m.sent("m");
+    assert_eq!(moves.len(), 2);
+    assert_eq!(
+        (&moves[0]["n"], &moves[0]["t"]),
+        (&json!(FILE_A), &json!(ROOT))
+    );
+    assert_eq!(
+        (&moves[1]["n"], &moves[1]["t"]),
+        (&json!(FILE_B), &json!(DOCS_A))
+    );
+    assert_eq!(names(&list(&fs, "/")), ["docs", "a.txt"]);
+    assert_eq!(names(&list(&fs, "/DIRA0001")), ["sub", "b.txt"]);
+    m.assert_fetches();
+}
+
+/// 復元は TTL 内でもツリーを取り直してから確かめる。手元の古いツリーでは、他のクライアントが元の
+/// 場所に作った同名を見落とす（サーバーは拒まないので並ぶ）。
+#[test]
+fn restore_refetches_tree_first() {
+    let m = Mega::with_fetch_count(&rubbish_nodes(), Some(2), standard);
+    let fs = fs_of(&m);
+    list(&fs, "/");
+    restore(&fs, &["/FILE0001"], None).1.unwrap();
+    m.assert_fetches();
+}
+
+/// 元の親に同名の別ノードがあれば `m` を送らず `AlreadyExists`。記録は残す（gone にしない）。
+#[test]
+fn restore_refuses_name_conflict() {
+    let mut nodes = rubbish_nodes();
+    nodes.push(file(FILE_B2, ROOT, "a.txt", 9));
+    let m = Mega::new(&nodes, standard);
+    let fs = fs_of(&m);
+    let (outcome, result) = restore(&fs, &["/FILE0001"], None);
+    assert!(matches!(result, Err(AppError::AlreadyExists(n)) if n == "a.txt"));
+    assert_eq!(outcome, TrashRestoreOutcome::default());
+    assert!(m.sent("m").is_empty());
+}
+
+/// 元の親がまだごみ箱に居る間は戻さず、記録も残す（親を戻した後の `Z` で戻せる）。
+#[test]
+fn restore_waits_for_trashed_parent() {
+    let nodes = vec![
+        folder(DOCS_A, RUBBISH, "docs"),
+        file(FILE_B, RUBBISH, "b.txt", 3),
+    ];
+    let m = Mega::new(&nodes, standard);
+    let fs = fs_of(&m);
+    let (outcome, result) = restore(&fs, &["/DIRA0001/FILE0002"], None);
+    assert!(matches!(result, Err(AppError::MegaError(_))), "{result:?}");
+    assert_eq!(outcome, TrashRestoreOutcome::default());
+    assert!(m.sent("m").is_empty());
+}
+
+/// もう戻せないもの（ノードがごみ箱からも消えた・元の親が消えた・ごみ箱の外の別の場所に在る）は
+/// `gone`。記録から外さないと、同じ記録が Undo の先頭に居座って古い履歴へ届かない。
+#[test]
+fn restore_reports_unrestorable_as_gone() {
+    let nodes = vec![
+        folder(SUB, ROOT, "sub"),
+        file(FILE_A, RUBBISH, "a.txt", 5),
+        file(FILE_B, SUB, "b.txt", 3),
+    ];
+    let m = Mega::new(&nodes, standard);
+    let fs = fs_of(&m);
+    let keys = [
+        "/ZZZZZZZZ",          // ノードが無い
+        "/DIRA0001/FILE0001", // 元の親（DIRA0001）が無い
+        "/DIRA0001/FILE0002", // ごみ箱の外の別の場所（sub）に在る
+    ];
+    let (outcome, result) = restore(&fs, &keys, None);
+    assert!(matches!(result, Err(AppError::PathNotFound(_))));
+    assert!(outcome.restored.is_empty());
+    assert_eq!(
+        outcome.gone,
+        keys.iter().map(PathBuf::from).collect::<Vec<_>>()
+    );
+    assert!(m.sent("m").is_empty());
+}
+
+/// 既に元の親の直下に在る（外で戻された）なら成功扱いで、`m` は送らない。
+#[test]
+fn restore_treats_already_back_as_success() {
+    let m = Mega::new(&tree_nodes(), standard);
+    let fs = fs_of(&m);
+    let (outcome, result) = restore(&fs, &["/FILE0001"], None);
+    result.unwrap();
+    assert_eq!(outcome.restored, [PathBuf::from("/FILE0001")]);
+    assert!(m.sent("m").is_empty());
+}
+
+/// 失敗しても残りを続けて最初の失敗を返す。キャンセルなら以降を処理しない。
+#[test]
+fn restore_continues_past_failure_and_stops_on_cancel() {
+    let mut nodes = rubbish_nodes();
+    nodes.push(file(FILE_B2, ROOT, "a.txt", 9));
+    let m = Mega::new(&nodes, standard);
+    let fs = fs_of(&m);
+    let (outcome, result) = restore(&fs, &["/FILE0001", "/DIRA0001/FILE0002"], None);
+    assert!(matches!(result, Err(AppError::AlreadyExists(_))));
+    assert_eq!(outcome.restored, [PathBuf::from("/DIRA0001/FILE0002")]);
+
+    let m = Mega::new(&rubbish_nodes(), standard);
+    let fs = fs_of(&m);
+    let cancel = AtomicBool::new(true);
+    let (outcome, result) = restore(&fs, &["/FILE0001"], Some(&cancel));
+    assert!(matches!(result, Err(AppError::OperationCancelled)));
+    assert_eq!(outcome, TrashRestoreOutcome::default());
+    assert!(m.sent("m").is_empty());
 }
 
 // ─── 移動 ────────────────────────────────────────────────────────────
