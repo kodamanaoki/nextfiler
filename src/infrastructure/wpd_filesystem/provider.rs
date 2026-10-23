@@ -165,7 +165,7 @@ impl ConnectionProvider for WpdProvider {
     ///
     /// 開けないとき、不在系（抜かれた後の PnP ID）は [`AppError::DeviceNotConnected`] へ寄せる
     /// ——`PathNotFound` のまま返すと、`try_exists` が「その場所は無い」と表明してしまう。
-    /// 占有中・応答なし（他のアプリが開いている・画面ロック中）は
+    /// 占有中・応答なし（`ERROR_BUSY` など）は
     /// [`AppError::DeviceUnresponsive`]（#2760。写像は `WpdSession::open`）。
     ///
     /// 開けたらパス → ID の記録を捨てる。MTP のオブジェクトハンドルはセッションをまたいで保たれる

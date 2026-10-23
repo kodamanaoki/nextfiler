@@ -125,12 +125,12 @@ pub enum AppError {
     /// トースト（`Recoverable`）。
     #[error("Device not connected: {0}")]
     DeviceNotConnected(String),
-    /// `wpd://` のデバイスがつながってはいるが開けない（#2760）。他のアプリが占有中
-    /// （`ERROR_BUSY`）か、画面ロック等で応答しない（`ERROR_DEVICE_UNREACHABLE`・
-    /// `E_WPD_DEVICE_IS_HUNG`・`ERROR_SEM_TIMEOUT`）。`0` はデバイス名。
+    /// `wpd://` のデバイスがつながってはいるが開けない（#2760）。占有中（`ERROR_BUSY`）か
+    /// 応答しない（`ERROR_DEVICE_UNREACHABLE`・`E_WPD_DEVICE_IS_HUNG`・`ERROR_SEM_TIMEOUT`）。
+    /// `0` はデバイス名。画面ロックではこれにならない（開く処理は成功する。実機で実測）。
     ///
     /// [`AppError::DeviceNotConnected`] と分けるのは、**利用者の次の一手が違う**から。
-    /// ケーブルはつながっている。ロック解除・他アプリを閉じる・それでもだめなら抜き差し。
+    /// ケーブルはつながっている。他アプリを閉じる・それでもだめならロック解除と抜き差し。
     /// 再試行で通りうるのでトースト（`Recoverable`）。
     #[error("Device not responding: {0}")]
     DeviceUnresponsive(String),

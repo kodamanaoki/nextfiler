@@ -907,7 +907,8 @@ fn finish_open<T>(
 ///
 /// - 占有中・応答なし（`ERROR_BUSY` / `ERROR_DEVICE_UNREACHABLE` / `E_WPD_DEVICE_IS_HUNG` /
 ///   `ERROR_SEM_TIMEOUT`）→ `DeviceUnresponsive`。ケーブルはつながっているので、
-///   「つないでください」と案内しない（他のアプリが端末を開いている・画面ロック中）。
+///   「つないでください」と案内しない。画面ロックではここへ来ない（`Open` は成功する、
+///   wpd.md §7）。
 /// - 不在・切断・その他の入出力エラー → `DeviceNotConnected`。`PathNotFound` のまま返すと
 ///   `try_exists` が「その場所は無い」と表明してしまう。
 /// - 拒否などそれ以外は [`map_hresult`] のまま。
