@@ -1277,6 +1277,7 @@ error-scope-insufficient = Insufficient permissions (scopes) for {$service}. Ple
 error-filesystem-retired = {$endpoint} has been disconnected or removed. Reconnect to continue.
 error-credentials-not-configured = {$service} credentials (client_id / client_secret) are not registered. Please register them under "{$service}" in the Settings dialog.
 error-device-not-connected = The device {$name} is not connected. Connect it with a USB cable and choose "File transfer" on the device.
+error-device-unresponsive = The device {$name} is not responding. If another app has it open, close that app and try again. If it still cannot be opened, unlock the device and reconnect the USB cable.
 error-connection-not-registered = You are not connected to {$endpoint} yet (the connection or its credentials may not be saved). Connect to it from the Network menu.
 error-connection-ambiguous = {$count} connections are saved for {$endpoint}. Include the user name (the access key ID for S3) in the address to choose one.
 cloud-google-drive-credentials-title = Google Drive Credentials

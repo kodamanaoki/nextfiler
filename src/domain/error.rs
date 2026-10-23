@@ -125,6 +125,15 @@ pub enum AppError {
     /// トースト（`Recoverable`）。
     #[error("Device not connected: {0}")]
     DeviceNotConnected(String),
+    /// `wpd://` のデバイスがつながってはいるが開けない（#2760）。占有中（`ERROR_BUSY`）か
+    /// 応答しない（`ERROR_DEVICE_UNREACHABLE`・`E_WPD_DEVICE_IS_HUNG`・`ERROR_SEM_TIMEOUT`）。
+    /// `0` はデバイス名。画面ロックではこれにならない（開く処理は成功する。実機で実測）。
+    ///
+    /// [`AppError::DeviceNotConnected`] と分けるのは、**利用者の次の一手が違う**から。
+    /// ケーブルはつながっている。他アプリを閉じる・それでもだめならロック解除と抜き差し。
+    /// 再試行で通りうるのでトースト（`Recoverable`）。
+    #[error("Device not responding: {0}")]
+    DeviceUnresponsive(String),
     #[error("Unauthorized: token is invalid or expired")]
     Unauthorized,
     /// このファイルシステムは切断／削除で無効化済み（#1593）。`0` は対象エンドポイント
@@ -998,6 +1007,7 @@ impl AppError {
             AppError::ConnectionNotRegistered(_) => "error-connection-not-registered",
             AppError::ConnectionAmbiguous { .. } => "error-connection-ambiguous",
             AppError::DeviceNotConnected(_) => "error-device-not-connected",
+            AppError::DeviceUnresponsive(_) => "error-device-unresponsive",
             AppError::Unauthorized => "error-unauthorized",
             AppError::FileSystemRetired(_) => "error-filesystem-retired",
             AppError::AuthorizationScopeInsufficient(_) => "error-scope-insufficient",
@@ -1178,6 +1188,7 @@ impl AppError {
                 ("count", count.to_string().into()),
             ],
             AppError::DeviceNotConnected(name) => vec![("name", name.clone().into())],
+            AppError::DeviceUnresponsive(name) => vec![("name", name.clone().into())],
             // 専用キー `error-unauthorized` を持つので差し込む引数は無い（#1652）。以前は
             // `error-authentication` に固定文言 "Unauthorized" を差し込んでおり、ja でも
             // 「認証エラー: Unauthorized」と英語が漏れていた。
@@ -1376,6 +1387,8 @@ impl AppError {
             | AppError::NetworkUnreachable { .. }
             // デバイスはケーブルをつなぎ直せば再試行で通る（#1401）。
             | AppError::DeviceNotConnected(_)
+            // 占有中・応答なしのデバイスも、ロック解除や他アプリを閉じれば再試行で通る（#2760）。
+            | AppError::DeviceUnresponsive(_)
             | AppError::SplitPartsAmbiguous(_) => ErrorSeverity::Recoverable,
             _ => ErrorSeverity::Blocking,
         }
@@ -2007,6 +2020,22 @@ mod tests {
         assert_eq!(err.severity(), ErrorSeverity::Recoverable);
         for (locale, ftl) in LOCALES {
             let line = ftl_line(ftl, "error-device-not-connected");
+            assert!(line.contains("{$name}"), "{locale}: {line}");
+        }
+    }
+
+    /// 占有中・応答なしのデバイスは未接続とは別の文言で、名前を差し込んでトーストで出す。
+    #[test]
+    fn device_unresponsive_has_its_own_key_and_name_arg() {
+        let err = AppError::DeviceUnresponsive("Pixel 8".into());
+        assert_eq!(err.message_key(), "error-device-unresponsive");
+        assert_eq!(
+            err.message_args(),
+            vec![("name", ErrorDetail::Raw("Pixel 8".to_string()))]
+        );
+        assert_eq!(err.severity(), ErrorSeverity::Recoverable);
+        for (locale, ftl) in LOCALES {
+            let line = ftl_line(ftl, "error-device-unresponsive");
             assert!(line.contains("{$name}"), "{locale}: {line}");
         }
     }
