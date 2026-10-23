@@ -656,6 +656,60 @@ fn restore_reports_unrestorable_as_gone() {
     assert!(m.sent("m").is_empty());
 }
 
+/// ノードがごみ箱の直下でなく、ごみ箱内のフォルダーの配下に在っても（Web 版で動かされた等）元の親へ戻す。
+#[test]
+fn restore_from_a_folder_inside_the_rubbish_bin() {
+    let nodes = vec![
+        folder(DOCS_A, ROOT, "docs"),
+        folder(DOCS_B, RUBBISH, "other"),
+        file(FILE_B, DOCS_B, "b.txt", 3),
+    ];
+    let m = Mega::new(&nodes, standard);
+    let fs = fs_of(&m);
+    let (outcome, result) = restore(&fs, &["/DIRA0001/FILE0002"], None);
+    result.unwrap();
+    assert_eq!(outcome.restored, [PathBuf::from("/DIRA0001/FILE0002")]);
+    let moves = m.sent("m");
+    assert_eq!(
+        (&moves[0]["n"], &moves[0]["t"]),
+        (&json!(FILE_B), &json!(DOCS_A))
+    );
+}
+
+/// 親ごとごみ箱に居る子（親の直下に在る）は「既に戻っている」ではなく親待ち。判定の順（ごみ箱の配下かを
+/// 先に見る）が入れ替わると、戻っていないものを成功と報告して記録を Redo へ移してしまう。
+#[test]
+fn restore_child_still_under_its_trashed_parent_waits() {
+    let nodes = vec![
+        folder(DOCS_A, RUBBISH, "docs"),
+        file(FILE_B, DOCS_A, "b.txt", 3),
+    ];
+    let m = Mega::new(&nodes, standard);
+    let fs = fs_of(&m);
+    let (outcome, result) = restore(&fs, &["/DIRA0001/FILE0002"], None);
+    assert!(matches!(result, Err(AppError::MegaError(_))), "{result:?}");
+    assert_eq!(outcome, TrashRestoreOutcome::default());
+    assert!(m.sent("m").is_empty());
+}
+
+/// 外で元の親へ戻された後、親ごと Vault へ移されていたら成功と報告しない（一覧にも出ず `Y` も解けない）。
+#[test]
+fn restore_back_under_a_parent_moved_out_of_cloud_drive_is_gone() {
+    let nodes = vec![
+        folder(DOCS_A, VAULT, "docs"),
+        file(FILE_B, DOCS_A, "b.txt", 3),
+    ];
+    let m = Mega::new(&nodes, standard);
+    let fs = fs_of(&m);
+    let (outcome, result) = restore(&fs, &["/DIRA0001/FILE0002"], None);
+    assert!(
+        matches!(result, Err(AppError::PathNotFound(_))),
+        "{result:?}"
+    );
+    assert_eq!(outcome.gone, [PathBuf::from("/DIRA0001/FILE0002")]);
+    assert!(outcome.restored.is_empty());
+}
+
 /// 鍵の形が壊れている（ハンドルでない区間・空）なら `InvalidPath` で、`gone` にはしない（「もう
 /// 戻せない」と確定できたわけではない）。
 #[test]
