@@ -42,6 +42,54 @@ const FALLBACK_NAME: &str = "Device";
 pub struct WpdDeviceEntry {
     /// URL のホスト部に使う名前（重複時は連番付き）。
     pub name: String,
+    /// 端末の同一性（#2758）。名前は顔ぶれでずれるので、抜き差しの前後の突き合わせはこちらで行う。
+    pub pnp_id: String,
+}
+
+/// 抜き差しの前後の列挙の差（#2758、[`diff_device_snapshots`]）。名前はどれも URL のホスト部。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DeviceChanges {
+    /// 抜かれた端末の（前回の）名前。
+    pub gone: Vec<String>,
+    /// つながったままで名前がずれた端末の（前回の名前, 今回の名前）。同名の端末が加わる・外れると
+    /// 連番（` (2)`）が付け替わる（[`assign_names`]）。
+    pub renamed: Vec<(String, String)>,
+    /// 新しくつながった端末の（今回の）名前。
+    pub arrived: Vec<String>,
+}
+
+impl DeviceChanges {
+    pub fn is_empty(&self) -> bool {
+        self.gone.is_empty() && self.renamed.is_empty() && self.arrived.is_empty()
+    }
+}
+
+/// 前回と今回の列挙を **PnP ID で**突き合わせる（#2758）。
+///
+/// 名前で突き合わせない理由はモジュール doc のとおり: 同名の端末が加わると既存の端末の名前が
+/// ` (2)` へずれ、名前が同じでも別の端末を指しうる。
+pub fn diff_device_snapshots(old: &[WpdDeviceEntry], new: &[WpdDeviceEntry]) -> DeviceChanges {
+    let new_by_id: HashMap<&str, &str> = new
+        .iter()
+        .map(|d| (d.pnp_id.as_str(), d.name.as_str()))
+        .collect();
+    let old_ids: HashSet<&str> = old.iter().map(|d| d.pnp_id.as_str()).collect();
+    let mut changes = DeviceChanges::default();
+    for d in old {
+        match new_by_id.get(d.pnp_id.as_str()) {
+            None => changes.gone.push(d.name.clone()),
+            Some(name) if *name != d.name => {
+                changes.renamed.push((d.name.clone(), (*name).to_string()))
+            }
+            Some(_) => {}
+        }
+    }
+    changes.arrived = new
+        .iter()
+        .filter(|d| !old_ids.contains(d.pnp_id.as_str()))
+        .map(|d| d.name.clone())
+        .collect();
+    changes
 }
 
 /// 列挙結果に URL 用の名前を付ける。順序は PnP ID 順。
@@ -87,7 +135,10 @@ pub fn connected_devices() -> Vec<WpdDeviceEntry> {
     match enumerate_devices() {
         Ok(devices) => assign_names(devices)
             .into_iter()
-            .map(|(_, name)| WpdDeviceEntry { name })
+            .map(|(device, name)| WpdDeviceEntry {
+                name,
+                pnp_id: device.pnp_id,
+            })
             .collect(),
         Err(e) => {
             log::warn!("WPD: cannot enumerate devices: {e}");
@@ -228,6 +279,80 @@ mod tests {
         assert_eq!(
             names(vec![dev("a", "A/B\\C"), dev("b", "  ")]),
             vec!["A_B_C", FALLBACK_NAME]
+        );
+    }
+
+    fn entry(id: &str, name: &str) -> WpdDeviceEntry {
+        WpdDeviceEntry {
+            name: name.to_string(),
+            pnp_id: id.to_string(),
+        }
+    }
+
+    /// 抜かれた端末は前回の名前で、加わった端末は今回の名前で返る。
+    #[test]
+    fn diff_reports_gone_and_arrived() {
+        let changes = diff_device_snapshots(
+            &[entry("a", "Pixel"), entry("b", "Cam")],
+            &[entry("b", "Cam"), entry("c", "Phone")],
+        );
+        assert_eq!(
+            changes,
+            DeviceChanges {
+                gone: vec!["Pixel".into()],
+                renamed: vec![],
+                arrived: vec!["Phone".into()],
+            }
+        );
+    }
+
+    /// 同名の端末が加わって既存の端末の名前がずれたら、名前でなく PnP ID で追う: 既存の端末は
+    /// 改名、加わった端末が旧名を引き継ぐ。名前で突き合わせると「Pixel は変化なし」になる。
+    #[test]
+    fn diff_tracks_name_shift_by_pnp_id() {
+        let old = [entry("usb#2", "Pixel")];
+        let new = assign_names(vec![dev("usb#2", "Pixel"), dev("usb#1", "Pixel")])
+            .into_iter()
+            .map(|(d, name)| WpdDeviceEntry {
+                name,
+                pnp_id: d.pnp_id,
+            })
+            .collect::<Vec<_>>();
+        let changes = diff_device_snapshots(&old, &new);
+        assert_eq!(
+            changes,
+            DeviceChanges {
+                gone: vec![],
+                renamed: vec![("Pixel".into(), "Pixel (2)".into())],
+                arrived: vec!["Pixel".into()],
+            }
+        );
+    }
+
+    /// 顔ぶれが同じなら空（並びが違っても）。
+    #[test]
+    fn diff_of_same_devices_is_empty() {
+        let changes = diff_device_snapshots(
+            &[entry("a", "A"), entry("b", "B")],
+            &[entry("b", "B"), entry("a", "A")],
+        );
+        assert!(changes.is_empty(), "{changes:?}");
+    }
+
+    /// 1 台が外れて同名のもう 1 台の連番が外れる（`Pixel (2)` → `Pixel`）。
+    #[test]
+    fn diff_tracks_number_removed_when_twin_leaves() {
+        let changes = diff_device_snapshots(
+            &[entry("usb#1", "Pixel"), entry("usb#2", "Pixel (2)")],
+            &[entry("usb#2", "Pixel")],
+        );
+        assert_eq!(
+            changes,
+            DeviceChanges {
+                gone: vec!["Pixel".into()],
+                renamed: vec![("Pixel (2)".into(), "Pixel".into())],
+                arrived: vec![],
+            }
         );
     }
 

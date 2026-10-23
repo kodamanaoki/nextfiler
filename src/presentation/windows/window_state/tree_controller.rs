@@ -915,6 +915,122 @@ impl TreeController {
         }
     }
 
+    /// 「デバイス」セクション（`devices://`, #1401）の子を抜き差しに合わせて差分更新する（#2758）。
+    ///
+    /// `changes` は前回の列挙からの差（PnP ID で突き合わせ済み）、`devices` は今回の列挙
+    /// （PnP ID 順）。**名前で突き合わせない**: 同名の端末が加わると既存の端末の名前が ` (2)` へ
+    /// ずれ、名前の同じノードが別の端末を指すようになる。そこで抜けた端末と名前がずれた端末の
+    /// ノードを外し、加わった端末と名前がずれた端末を新しい名前で足す。変わらなかった端末の
+    /// ノードは触らない（展開中の中身を畳まない、`refresh_drives_section` と同じ方針）。
+    /// 最後に今回の列挙の順へ並べ直す（`build_tree_roots` と同じく名前ソートしない）。
+    pub fn refresh_devices_section(
+        state: &mut WindowState,
+        changes: &crate::infrastructure::wpd_filesystem::DeviceChanges,
+        devices: &[crate::infrastructure::wpd_filesystem::WpdDeviceEntry],
+    ) {
+        if changes.is_empty() {
+            return;
+        }
+        let section = VirtualPath::Physical(PathBuf::from(
+            crate::infrastructure::devices_root_filesystem::DEVICES_ROOT_PATH,
+        ));
+        let Some(devices_node) = Self::find_tree_item_by_virtual_path(state, &section) else {
+            return;
+        };
+        let child_of = |state: &WindowState, name: &str| {
+            let tv = state.ui.tree_view_state.view.as_ref()?;
+            let vpath = Self::device_root_vpath(name);
+            tv.node_children(devices_node)
+                .into_iter()
+                .find(|c| state.ui.tree_view_state.item_map.get(c) == Some(&vpath))
+        };
+
+        // 先に外す: 名前がずれた端末の新しい名前は、外す側（抜けた端末か、ずれる前の別の端末）の
+        // 旧名と重なりうる。
+        let stale = changes
+            .gone
+            .iter()
+            .chain(changes.renamed.iter().map(|(old, _)| old));
+        for name in stale {
+            if let Some(node) = child_of(state, name) {
+                Self::remove_tree_child(state, devices_node, node);
+            }
+        }
+        let fresh = changes
+            .arrived
+            .iter()
+            .chain(changes.renamed.iter().map(|(_, new)| new));
+        for name in fresh {
+            Self::insert_device_child(state, devices_node, name);
+        }
+        for (slot, device) in devices.iter().enumerate() {
+            if let Some(node) = child_of(state, &device.name)
+                && let Some(tv) = &state.ui.tree_view_state.view
+            {
+                tv.move_child(devices_node, node, slot);
+            }
+        }
+    }
+
+    /// 「デバイス」セクションの子 1 台の行き先（`wpd://<名前>/`）。
+    pub(crate) fn device_root_vpath(name: &str) -> VirtualPath {
+        VirtualPath::Wpd {
+            device: name.to_string(),
+            path: "/".to_string(),
+        }
+    }
+
+    /// 「デバイス」セクションの子 1 台の項目（表示名と正規 URL）。
+    pub(crate) fn device_root_item(name: &str) -> FileItem {
+        FileItem::new(
+            name.to_string(),
+            PathBuf::from(crate::infrastructure::devices_root_filesystem::device_root_url(
+                name,
+            )),
+            FileType::Directory,
+            0,
+            None,
+            0,
+        )
+    }
+
+    /// 「デバイス」セクションの子に使うアイコン（`wpd://` はロール解決に回しても実パスを
+    /// 持たないので、ストックアイコンを直接当てる）。
+    pub(crate) fn device_icon() -> crate::application::item_model::IconRef {
+        crate::application::item_model::IconRef::plain(
+            crate::presentation::icon_helper::stock_icon_system_index(
+                crate::presentation::icon_helper::DEVICE_STOCK_ICON,
+            )
+            .unwrap_or_else(|| {
+                crate::infrastructure::system_icon::get_file_icon_index_virtual(
+                    &FileType::Directory,
+                    "",
+                )
+            }),
+        )
+    }
+
+    /// 端末 `name` を「デバイス」セクション直下の末尾へ足す（並べ直しは呼び出し側）。
+    /// `build_tree_roots` の投入と同じく解決済み扱い（ロール解決に回さない）にする。
+    fn insert_device_child(state: &mut WindowState, devices_node: NodeHandle, name: &str) {
+        let Some(tv) = &state.ui.tree_view_state.view else {
+            return;
+        };
+        let Some(node) = tv.append_child(devices_node, Self::device_root_item(name)) else {
+            return;
+        };
+        let icon = Self::device_icon();
+        if icon.index >= 0 {
+            tv.apply_resolved_icon_for_node(node, icon);
+        }
+        state
+            .ui
+            .tree_view_state
+            .item_map
+            .insert(node, Self::device_root_vpath(name));
+        state.ui.tree_view_state.resolved_role_handles.insert(node);
+    }
+
     /// ドライブ `drive`（"C:\\" 形式）を「ドライブ」セクション直下へ追加する。`build_tree_roots`
     /// のドライブ投入と同じく、ドライブアイコンを同期解決して直接適用する（#661）。
     fn insert_drive_child(state: &mut WindowState, drives_node: NodeHandle, drive: &str) {
@@ -3575,6 +3691,7 @@ mod tests {
                 home_load: Default::default(),
                 folder_existence: Default::default(),
                 fs_event_stat: Default::default(),
+                wpd_device_watch: Default::default(),
                 main_window: None,
                 processing_tasks_count: 0,
                 progress_dialogs: Default::default(),
@@ -8556,6 +8673,94 @@ mod tests {
         assert_eq!(
             TreeController::find_tree_item_by_virtual_path(&state, &vpath),
             Some(real)
+        );
+    }
+
+    /// 「デバイス」見出しの下に `devices` を `build_tree_roots` と同じ形で並べた状態（#2758）。
+    fn devices_section_state(
+        devices: &[crate::infrastructure::wpd_filesystem::WpdDeviceEntry],
+    ) -> (WindowState, NodeHandle) {
+        use crate::infrastructure::devices_root_filesystem::DEVICES_ROOT_PATH;
+        let (mut state, _fs) = create_test_state();
+        let view = Box::new(MockTreeView::new(vec![dir_item(DEVICES_ROOT_PATH)]));
+        let section = view.root_nodes()[0];
+        let items = devices
+            .iter()
+            .map(|d| TreeController::device_root_item(&d.name))
+            .collect();
+        let handles = view.set_children_ordered(section, items);
+        let map = &mut state.ui.tree_view_state.item_map;
+        map.insert(
+            section,
+            VirtualPath::Physical(PathBuf::from(DEVICES_ROOT_PATH)),
+        );
+        for (node, d) in handles.iter().zip(devices) {
+            map.insert(*node, TreeController::device_root_vpath(&d.name));
+        }
+        state.ui.tree_view_state.view = Some(view);
+        (state, section)
+    }
+
+    fn device(id: &str, name: &str) -> crate::infrastructure::wpd_filesystem::WpdDeviceEntry {
+        crate::infrastructure::wpd_filesystem::WpdDeviceEntry {
+            name: name.to_string(),
+            pnp_id: id.to_string(),
+        }
+    }
+
+    fn device_children(state: &WindowState, section: NodeHandle) -> Vec<(NodeHandle, String)> {
+        let tv = state.ui.tree_view_state.view.as_ref().unwrap();
+        tv.node_children(section)
+            .into_iter()
+            .map(|c| (c, tv.node_text(c).unwrap_or_default()))
+            .collect()
+    }
+
+    /// 同名の端末が加わって既存の端末の名前がずれたら、旧名のノードは外れ、今回の列挙の順
+    /// （PnP ID 順）で 2 台が並ぶ。行き先も新しい名前を指す。名前で突き合わせると旧ノード
+    /// 「Pixel」が残り、新しい端末の行として別の端末の展開内容を見せる。
+    #[test]
+    fn devices_section_follows_name_shift_by_pnp_id() {
+        use crate::infrastructure::wpd_filesystem::diff_device_snapshots;
+        let old = vec![device("usb#2", "Pixel")];
+        let (mut state, section) = devices_section_state(&old);
+        let before = device_children(&state, section)[0].0;
+
+        let new = vec![device("usb#1", "Pixel"), device("usb#2", "Pixel (2)")];
+        let changes = diff_device_snapshots(&old, &new);
+        TreeController::refresh_devices_section(&mut state, &changes, &new);
+
+        let after = device_children(&state, section);
+        let names: Vec<&str> = after.iter().map(|(_, n)| n.as_str()).collect();
+        assert_eq!(names, vec!["Pixel", "Pixel (2)"]);
+        assert!(
+            after.iter().all(|(node, _)| *node != before),
+            "旧名のノードが残っている: {after:?}"
+        );
+        assert!(!state.ui.tree_view_state.item_map.contains_key(&before));
+        for (node, name) in &after {
+            assert_eq!(
+                state.ui.tree_view_state.item_map.get(node),
+                Some(&TreeController::device_root_vpath(name))
+            );
+        }
+    }
+
+    /// 変わらなかった端末のノードは作り直さない（展開中の中身を畳まない）。抜けた端末だけ外れる。
+    #[test]
+    fn devices_section_keeps_unchanged_nodes() {
+        use crate::infrastructure::wpd_filesystem::diff_device_snapshots;
+        let old = vec![device("a", "Cam"), device("b", "Phone")];
+        let (mut state, section) = devices_section_state(&old);
+        let phone = device_children(&state, section)[1].0;
+
+        let new = vec![device("b", "Phone")];
+        let changes = diff_device_snapshots(&old, &new);
+        TreeController::refresh_devices_section(&mut state, &changes, &new);
+
+        assert_eq!(
+            device_children(&state, section),
+            vec![(phone, "Phone".to_string())]
         );
     }
 }

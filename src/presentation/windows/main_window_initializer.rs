@@ -27,7 +27,7 @@ impl MainWindowInitializer {
     fn build_tree_roots(state: &mut WindowState, tv: &dyn TreeViewOperation) {
         use crate::application::item_model::IconRef;
         use crate::infrastructure::cloud_root_filesystem::CLOUD_ROOT_PATH;
-        use crate::infrastructure::devices_root_filesystem::{DEVICES_ROOT_PATH, device_root_url};
+        use crate::infrastructure::devices_root_filesystem::DEVICES_ROOT_PATH;
         use crate::infrastructure::drives_root_filesystem::DRIVES_ROOT_PATH;
         use crate::infrastructure::home_root_filesystem::HOME_ROOT_PATH;
         use crate::infrastructure::pinned_root_filesystem::PINNED_ROOT_PATH;
@@ -457,36 +457,19 @@ impl MainWindowInitializer {
         //    （デバイスは起動後に抜き差しされ、見出しが入口になる）。列挙は OS の PnP 一覧を読むだけで
         //    デバイスとは通信しない。子は resolved=true ＋ストックアイコンにする（`wpd://` は
         //    ロール解決に回しても実パスを持たない）。
-        let device_icon = IconRef::plain(
-            crate::presentation::icon_helper::stock_icon_system_index(
-                crate::presentation::icon_helper::DEVICE_STOCK_ICON,
-            )
-            .unwrap_or_else(|| {
-                crate::infrastructure::system_icon::get_file_icon_index_virtual(
-                    &FileType::Directory,
-                    "",
-                )
-            }),
-        );
-        let device_children: Vec<RootSpec> = connected_devices()
-            .into_iter()
+        let devices = connected_devices();
+        let device_children: Vec<RootSpec> = devices
+            .iter()
             .map(|d| RootSpec {
-                item: FileItem::new(
-                    d.name.clone(),
-                    std::path::PathBuf::from(device_root_url(&d.name)),
-                    FileType::Directory,
-                    0,
-                    None,
-                    0,
-                ),
-                vpath: VirtualPath::Wpd {
-                    device: d.name,
-                    path: "/".to_string(),
-                },
-                icon: device_icon,
+                item: TreeController::device_root_item(&d.name),
+                vpath: TreeController::device_root_vpath(&d.name),
+                icon: TreeController::device_icon(),
                 resolved: true,
             })
             .collect();
+        // 抜き差しの差分（#2758）の起点にする。ツリーを組み直すたびに置き直すので、ツリーの子と
+        // 突き合わせの基準が食い違わない。
+        crate::presentation::windows::window_state::WpdDeviceController::remember(state, devices);
         let devices_idx = specs.len();
         specs.push(RootSpec {
             item: FileItem::new(
