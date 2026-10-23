@@ -659,6 +659,12 @@ impl MegaFileSystem {
             tree.get(parent).ok_or_else(gone)?;
             let name = display_name(node);
             if tree.handle_chain(parent).is_none() {
+                // 親がごみ箱に居るなら、親を戻した後の `Z` で戻せる（記録を残す）。Vault・共有など
+                // ごみ箱以外へ移されていたら待っても戻らないので、もう戻せない扱いにする（記録が
+                // Undo の先頭に居座らないように）。
+                if !tree.is_ancestor(&rubbish, parent) {
+                    return Err(gone());
+                }
                 return Err(AppError::MegaError(format!(
                     "Cannot restore {name}: its parent folder is not restored"
                 )));

@@ -172,8 +172,8 @@ FD / あふ系のマーク操作体系を芯として残す判断（#1379）に�
 × の FS で `Shift+Delete` を押すと、**通常削除**として実行します（確認ダイアログも通常削除の
 文言）。サーバー側のごみ箱から復元できるものを「元に戻せません」と案内しないためです。
 
-この通常削除のうち、**OneDrive 個人用・Box・Dropbox のファイル**は NextFiler の Undo（`Z`）で戻せます
-（#2713。復元の鍵を捕捉して `restore_trashed` で戻す。下の表）。**OneDrive for Business / SharePoint /
+この通常削除のうち、**OneDrive 個人用・Box・Dropbox のファイル・MEGA**は NextFiler の Undo（`Z`）で戻せます
+（#2713・#2756。復元の鍵を捕捉して `restore_trashed` で戻す。下の表）。**OneDrive for Business / SharePoint /
 Dropbox のフォルダー**は戻せません。これらの `delete_items` は鍵を捕捉できず空を返すため、履歴に積まれる
 `Delete` レコードの `trash_paths` が空になり、[undo_redo.md](../../architecture/undo_redo.md) の
 「可逆性の判定」で定めた条件を満たさないからです。復元は各サービスの Web UI 等でサーバー側の

@@ -336,10 +336,10 @@ UI スレッドを待たせないこと。
   チェックサムファイルのように「作ったものだけを自分の物として後始末する」処理が成り立たない。
 - `supports_permanent_delete()`（#862、既定 `false`）— ごみ箱を経由しない恒久削除を保証できるか。
   通常の削除がサーバー側のごみ箱送りになる FS は `false` のままにする。
-- `supports_trash_restore()` / `restore_trashed(items: &[TrashedItem], names, ..)`（#2712 / #2713、既定
+- `supports_trash_restore()` / `restore_trashed(items: &[TrashedItem], names, ..)`（#2712 / #2713 / #2756、既定
   `false` / 未対応エラー）— 通常削除でサーバー側ごみ箱へ送った項目を Undo で元へ戻せるか。宣言してよい
   のは、ごみ箱送りの結果から**戻す鍵（`TrashedItem::trash`）を得られる** FS だけ（Google Drive・Box・
-  OneDrive 個人用・Dropbox のファイル。業務用 OneDrive / SharePoint は restore が 400 `notSupported`、
+  OneDrive 個人用・Dropbox のファイル・MEGA。業務用 OneDrive / SharePoint は restore が 400 `notSupported`、
   Dropbox のフォルダーは `files/restore` が rev 必須で鍵が無いので、その分は宣言しない／鍵なし）。
   宣言した FS は `delete_items` が `TrashedItem{src: 元パス, trash: 鍵}` を返す（鍵が元パスと同じとは限らない。
   **消せた全項目が鍵を持つときだけ**返し、1 件でも鍵が無ければ材料なし）。`restore_trashed` の `src` は

@@ -406,14 +406,14 @@ fn live_delete_to_trash_restore_and_permanently() {
     assert_eq!(trashed.len(), 1);
     assert_eq!(trashed[0].trash, t, "鍵は削除時の正規の連鎖");
     assert_eq!(names(&fs, &work.path), vec!["folder", "p.bin"]);
-    eprintln!(
-        "ごみ箱送り後の属性（rr の有無）: {:?}",
-        raw_attributes(&fs, &last_segment(&t))
-    );
+    // 実測（docs の根拠）: 素の `m` では属性 `rr`（元の親）は付かない。付くようになったら、実装が
+    // 鍵から元の親を取る設計を見直す価値がある。
+    let attributes = raw_attributes(&fs, &last_segment(&t)).expect("ごみ箱のノードの属性");
+    assert!(attributes.get("rr").is_none(), "{attributes:?}");
 
     let (outcome, result) = writable(&fs).restore_trashed(&trashed, None, None, None);
     result.expect("restore_trashed");
-    assert_eq!(outcome.restored, [t.clone()]);
+    assert_eq!(outcome.restored, std::slice::from_ref(&t));
     assert_eq!(names(&fs, &work.path), vec!["folder", "p.bin", "t.bin"]);
     assert_eq!(work.item("t.bin").path, t, "同じハンドルで戻る");
     assert_eq!(read_file(&fs, &t), b"trash");

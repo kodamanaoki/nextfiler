@@ -633,8 +633,10 @@ fn restore_waits_for_trashed_parent() {
 fn restore_reports_unrestorable_as_gone() {
     let nodes = vec![
         folder(SUB, ROOT, "sub"),
+        folder(DOCS_B, VAULT, "docs"),
         file(FILE_A, RUBBISH, "a.txt", 5),
         file(FILE_B, SUB, "b.txt", 3),
+        file(FILE_B2, RUBBISH, "b.txt", 4),
     ];
     let m = Mega::new(&nodes, standard);
     let fs = fs_of(&m);
@@ -642,6 +644,7 @@ fn restore_reports_unrestorable_as_gone() {
         "/ZZZZZZZZ",          // ノードが無い
         "/DIRA0001/FILE0001", // 元の親（DIRA0001）が無い
         "/DIRA0001/FILE0002", // ごみ箱の外の別の場所（sub）に在る
+        "/DIRB0002/FILE0003", // 元の親がごみ箱でなく Vault へ移された（待っても戻らない）
     ];
     let (outcome, result) = restore(&fs, &keys, None);
     assert!(matches!(result, Err(AppError::PathNotFound(_))));
@@ -650,6 +653,23 @@ fn restore_reports_unrestorable_as_gone() {
         outcome.gone,
         keys.iter().map(PathBuf::from).collect::<Vec<_>>()
     );
+    assert!(m.sent("m").is_empty());
+}
+
+/// 鍵の形が壊れている（ハンドルでない区間・空）なら `InvalidPath` で、`gone` にはしない（「もう
+/// 戻せない」と確定できたわけではない）。
+#[test]
+fn restore_rejects_malformed_key_without_gone() {
+    let m = Mega::new(&rubbish_nodes(), standard);
+    let fs = fs_of(&m);
+    for key in ["/", "/not a handle"] {
+        let (outcome, result) = restore(&fs, &[key], None);
+        assert!(
+            matches!(result, Err(AppError::InvalidPath(_))),
+            "{key}: {result:?}"
+        );
+        assert_eq!(outcome, TrashRestoreOutcome::default());
+    }
     assert!(m.sent("m").is_empty());
 }
 
