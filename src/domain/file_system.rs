@@ -2805,6 +2805,23 @@ pub trait WritableFileSystem: Send + Sync {
         false
     }
 
+    /// 境界パスの区間が表示名でなく項目の同一性（MEGA のノードハンドル）で、書き込みで着いた項目の
+    /// 境界パスを [`landed_identity`](Self::landed_identity) で引き直せる FS か（#2763）。
+    ///
+    /// 真なら、跨 FS のストリーミング転送（`copy_one_item`）は実績（頂点と配下の着地）を必ず同一性の
+    /// 形で記録し、配下の着地も控える。タグ追従はその実績から宛先キーを組む——ジョブ層が書き込み前に
+    /// 組む `親/名前` の合成パスは、この FS では一覧の行のキーにならない。
+    fn reports_landed_identity(&self) -> bool {
+        false
+    }
+
+    /// `written`（`open_write` に渡したパス、または `create_dir` の戻り値）に着いた項目の、同一性の
+    /// 形の境界パス（#2763）。導けなければ `None`。[`reports_landed_identity`](Self::reports_landed_identity)
+    /// が真の FS だけが実装する。**通信しない**（書き込みの直後に手元の状態から引く）。
+    fn landed_identity(&self, _written: &Path) -> Option<PathBuf> {
+        None
+    }
+
     /// Whether this filesystem can perform a native, same-instance transfer
     /// (server-side / OS-level [`copy_items`](Self::copy_items) /
     /// [`move_items`](Self::move_items)) instead of streaming bytes through

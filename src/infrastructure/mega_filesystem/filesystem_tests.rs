@@ -1301,3 +1301,78 @@ fn open_read_returns_plaintext() {
         Err(AppError::InvalidPath(_))
     ));
 }
+
+// ─── 着地の同一性（#2763）──────────────────────────────────────────
+
+/// 新規の書き込みは、渡した合成パス（`親の連鎖/名前`）から新ノードの連鎖を返す。引き取ったら外す。
+/// 落ちる条件: 書き込みが作ったハンドルを返さない（合成パスや `None` を返す）／2 度目も返す。
+#[test]
+fn landed_identity_of_a_new_write_is_the_new_handle_chain() {
+    let mut m = Mega::with_fetch_count(&tree_nodes(), Some(1), standard);
+    let chunk = mock_chunk(&mut m, 0);
+    let fs = fs_of(&m);
+    list(&fs, "/DIRA0001");
+    let written = Path::new("/DIRA0001/new.bin");
+
+    let mut writer = writable(&fs)
+        .open_write(written, Some(5), None, None)
+        .unwrap();
+    writer.write_all(b"hello").unwrap();
+    writer.flush().unwrap();
+    drop(writer);
+    chunk.assert();
+
+    assert!(writable(&fs).reports_landed_identity());
+    assert_eq!(
+        writable(&fs).landed_identity(written),
+        Some(PathBuf::from(format!("/{DOCS_A}/{NEW0}")))
+    );
+    assert_eq!(writable(&fs).landed_identity(written), None);
+    m.assert_fetches();
+}
+
+/// 上書き（`ov`）は新ハンドルになるので、旧ハンドルのパスから新ノードの連鎖を返す。
+/// 落ちる条件: 上書き前のハンドルのまま返す。
+#[test]
+fn landed_identity_of_an_overwrite_is_the_successor() {
+    let mut m = Mega::with_fetch_count(&tree_nodes(), Some(1), standard);
+    let chunk = mock_chunk(&mut m, 0);
+    let fs = fs_of(&m);
+    list(&fs, "/");
+    let written = PathBuf::from(format!("/{FILE_A}"));
+
+    let mut writer = writable(&fs)
+        .open_write(&written, Some(5), None, None)
+        .unwrap();
+    writer.write_all(b"hello").unwrap();
+    writer.flush().unwrap();
+    drop(writer);
+    chunk.assert();
+
+    assert_eq!(
+        writable(&fs).landed_identity(&written),
+        Some(PathBuf::from(format!("/{NEW0}")))
+    );
+}
+
+/// 書き込みの記録が無いパスは、手元のツリーで親子が合うハンドルの連鎖だけをそのまま返す
+/// （`create_dir` の戻り値）。名前では引かない。
+/// 落ちる条件: 名前（`b.txt`・ハンドル形の名前）で既存ノードへ解く／親子の合わない連鎖を返す。
+#[test]
+fn landed_identity_without_a_write_accepts_only_an_existing_chain() {
+    let m = Mega::with_fetch_count(&tree_nodes(), Some(1), standard);
+    let fs = fs_of(&m);
+    list(&fs, "/");
+    let w = writable(&fs);
+
+    let sub = PathBuf::from(format!("/{DOCS_A}/{SUB}"));
+    assert_eq!(w.landed_identity(&sub), Some(sub.clone()));
+    assert_eq!(w.landed_identity(Path::new("/DIRA0001/b.txt")), None);
+    assert_eq!(w.landed_identity(Path::new("/DIRA0001/Document")), None);
+    // 実在するハンドルでも親が違えば着地ではない。
+    assert_eq!(
+        w.landed_identity(&PathBuf::from(format!("/{DOCS_B}/{SUB}"))),
+        None
+    );
+    m.assert_fetches();
+}
