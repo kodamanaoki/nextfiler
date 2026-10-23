@@ -56,8 +56,8 @@
 //! 剥がす）。
 
 use crate::application::navigator::{
-    is_key_at_or_under, natively_moved_identity_key, rebase_identity_key, relanded_flat_id_key,
-    renamed_identity_key, transferred_identity_key,
+    is_key_at_or_under, names_by_identity, natively_moved_identity_key, rebase_identity_key,
+    relanded_flat_id_key, renamed_identity_key, transferred_identity_key,
 };
 use crate::application::tag_manager::TagManager;
 use crate::domain::file_system::{DescendedPlacement, FileSystem, is_same_filesystem};
@@ -612,10 +612,11 @@ pub enum TagFollowPlan {
         /// しか起きず、横断集約一覧は必ず `Flat` へ倒す（`selection_sources_inner`）ので、境界
         /// パスが FS を跨いで重なることが無い。
         rel_dirs: HashMap<PathBuf, Vec<String>>,
-        /// 宛先の FS。ネイティブ着地（出所 FS と同一インスタンス、#2755）の判定用。`None` は
-        /// ネイティブ着地を追わない——本番の入口（[`TagFollowPlan::from_transfer_sources`]）は
-        /// 必ず `Some` を入れる（引数を `Option` にしないのは、そこで `None` を渡すと MEGA 内の
-        /// 移動の追従だけが黙って止まり、テストでは見えないため）。`None` はテストが直に組む計画だけ。
+        /// 宛先の FS。ネイティブ着地（出所 FS と同一インスタンス、#2755）とストリーミング着地
+        /// （別インスタンス、#2763）の判別用。`None` はどちらも判別できないので MEGA へは追わない
+        /// ——本番の入口（[`TagFollowPlan::from_transfer_sources`]）は必ず `Some` を入れる（引数を
+        /// `Option` にしないのは、そこで `None` を渡すと MEGA への追従だけが黙って止まり、テストでは
+        /// 見えないため）。`None` はテストが直に組む計画だけ。
         /// `Arc<dyn FileSystem>` は `Debug` を持たないので、FS を番地で表示する既存の `SourceFs` で持つ。
         dest_fs: Option<crate::application::job_manager::SourceFs>,
     },
@@ -789,7 +790,7 @@ impl TagFollowPlan {
             |fs| {
                 dest_fs
                     .as_ref()
-                    .is_some_and(|d| is_same_filesystem(fs, d.0.as_ref()))
+                    .map(|d| is_same_filesystem(fs, d.0.as_ref()))
             },
             |src| {
                 let rel = rel_dirs.get(src).map(Vec::as_slice).unwrap_or(&[]);
@@ -823,7 +824,7 @@ impl TagFollowPlan {
                     info,
                     sources,
                     false,
-                    |_| false,
+                    |_| None,
                     |src| dest_dirs.get(src).map(|dest_dir| (dest_dir, &[][..])),
                 )
                 .0
@@ -912,12 +913,17 @@ fn batch_rename_changes(
 /// `dest_dir_for` は出所の境界パスから `(宛先ロケーション, rel_dir セグメント列)` を返す。
 /// `None` を返した項目は宛先を導けないので対象外（複製で `dest_dirs` に無い項目など）。
 ///
-/// `landed_natively` は出所 FS から見て、その項目の実績の宛先がネイティブ移動の着地かを返す
-/// （#2755）。判定しているのは**出所 FS と宛先 FS が同一インスタンスか**だけで、ジョブの経路選択
-/// （`use_native_transfer`）にある `supports_native_transfer` は見ない。両者が一致するのは、
-/// 宛先が MEGA（常に `supports_native_transfer = true`）のときに限ってこの述語が効くから——MEGA
-/// 以外の宛先は [`natively_moved_identity_key`] が従来の規則へ委譲するので、述語の真偽で結果が
-/// 変わらない。真かつ移動なら宛先キーを `natively_moved_identity_key` で組む。
+/// `landed_natively` は出所 FS から見て、その項目の実績の宛先がネイティブ転送の着地か
+/// （`Some(true)`）、ストリーミング転送の着地か（`Some(false)`）を返す。判別できない（宛先 FS を
+/// 持たない計画・複製）なら `None`。判定しているのは**出所 FS と宛先 FS が同一インスタンスか**だけで、
+/// ジョブの経路選択（`use_native_transfer`）にある `supports_native_transfer` は見ない。両者が一致
+/// するのは、宛先が MEGA（常に `supports_native_transfer = true`）のときに限ってこの述語が効くから
+/// ——MEGA 以外の宛先は従来の規則で組むので、述語の値で結果が変わらない。
+///
+/// - ネイティブかつ移動（#2755）: 宛先キーを [`natively_moved_identity_key`] で組み、配下は接頭辞で
+///   移す（`m` はハンドルを変えない）。
+/// - ストリーミング（#2763）: ジョブは実績を書いたノードのハンドルで記録する（`landed_identity`）。
+///   頂点も配下も新しいハンドルなので、接頭辞では組めない——[`streamed_into_handles_changes`]。
 ///
 /// 第 2 要素は項目ごとの変更件数 `(出所, 件数)`（#2496）。規約は [`batch_rename_changes`] と
 /// 同じ——実績と同順・同数で、対象外の項目は 0。実績の列が壊れていて追従しないときは空。
@@ -927,7 +933,7 @@ fn resolve_transfer_like<'a>(
     info: &crate::application::job_manager::TransferUndoInfo,
     sources: &TagSourceKeys,
     is_move: bool,
-    landed_natively: impl Fn(&dyn FileSystem) -> bool,
+    landed_natively: impl Fn(&dyn FileSystem) -> Option<bool>,
     dest_dir_for: impl Fn(&Path) -> Option<(&'a VirtualPath, &'a [String])>,
 ) -> (Vec<TagKeyChange>, Vec<(PathBuf, usize)>) {
     if info.item_src_fs.len() != info.items.len() {
@@ -954,9 +960,21 @@ fn resolve_transfer_like<'a>(
         // 照合は `(出所 FS, 境界パス)` の対——横断集約一覧で別の接続先の同じパスを同時に移すと、
         // パスだけでは消えた側まで残存になる（PR#2547 レビュー）。
         let item_is_move = is_move && !info.is_source_retained(fs, src);
+        let native = landed_natively(fs);
+        if names_by_identity(dest_dir) && native == Some(false) {
+            return Some(streamed_into_handles_changes(
+                store,
+                &from,
+                src,
+                dest,
+                dest_dir,
+                info.descendant_items.get(src).map(Vec::as_slice),
+                item_is_move,
+            ));
+        }
         // 宛先の同一性キーを導けない（フラット ID のクラウド）。同一 FS 内のネイティブ移動は
         // 実宛先がハンドルで返る（#2755）ので専用の規則で組む。
-        let to = if item_is_move && landed_natively(fs) {
+        let to = if item_is_move && native == Some(true) {
             natively_moved_identity_key(dest_dir, rel, dest)?
         } else {
             transferred_identity_key(dest_dir, rel, dest)?
@@ -1005,6 +1023,87 @@ fn resolve_transfer_like<'a>(
         spans.push((src.clone(), changes.len() - before));
     }
     (changes, spans)
+}
+
+/// 境界パスの区間が同一性の宛先（MEGA）へ、別の FS からストリーミングで運んだ 1 項目の変更列
+/// （#2763）。
+///
+/// ジョブは頂点と配下の着地を書いたノードの境界パス（`/<連鎖>/<新ハンドル>`）で記録する
+/// （`landed_identity`）。頂点も配下も新しいハンドルなので、[`subtree_changes`] の接頭辞の差し替え
+/// （`…/<頂点のハンドル>/x.txt`）は実在しないキーになる。頂点は実績の着地から、配下は控えた着地
+/// （`descendants`）から 1 件ずつ組む。
+///
+/// 配下の出所キーは、フラット ID の出所なら子の境界パスそのもの（#2531）、それ以外は頂点のキーに
+/// 子の境界パスの相対区間を連ねる（[`descendant_source_key`]）。着地の末尾がハンドルの形でない
+/// （引き直せなかった）項目は追わない。
+fn streamed_into_handles_changes(
+    store: &TagManager,
+    from: &str,
+    src: &Path,
+    dest: &Path,
+    dest_dir: &VirtualPath,
+    descendants: Option<&[crate::application::job_manager::DescendantLanding]>,
+    is_move: bool,
+) -> Vec<TagKeyChange> {
+    let mut changes = Vec::new();
+    let mut push = |from_key: String, landed: &Path| {
+        let Some(to) = natively_moved_identity_key(dest_dir, &[], landed) else {
+            return;
+        };
+        let tags = store.assigned_ids(&from_key);
+        if tags.is_empty() {
+            return;
+        }
+        changes.push(if is_move {
+            TagKeyChange::Moved {
+                from: from_key,
+                to,
+                tags,
+            }
+        } else {
+            TagKeyChange::Copied { to, tags }
+        });
+    };
+    push(from.to_string(), dest);
+    let flat = is_flat_id_key(from);
+    for child in descendants.into_iter().flatten() {
+        let child_from = if flat {
+            VirtualPath::from_string(&child.src.to_string_lossy()).to_canonical_url()
+        } else {
+            match descendant_source_key(from, src, &child.src) {
+                Some(key) => key,
+                None => continue,
+            }
+        };
+        push(child_from, &child.dest);
+    }
+    changes
+}
+
+/// 頂点のキー `top_key` に、子の境界パス `child` の `top` からの相対区間を連ねた子のキー（#2763）。
+/// `child` が `top` の配下でなければ `None`。
+///
+/// パス型の FS と MEGA の出所は、境界パスの区間がそのままキーの区間になる（名前・ハンドル）。
+/// 符号化はキーの組み立て（[`VirtualPath::join`]）に任せる。
+fn descendant_source_key(top_key: &str, top: &Path, child: &Path) -> Option<String> {
+    let segments = |p: &Path| -> Vec<String> {
+        p.to_string_lossy()
+            .split(['/', '\\'])
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect()
+    };
+    let top = segments(top);
+    let child = segments(child);
+    let rest = child.strip_prefix(top.as_slice())?;
+    if rest.is_empty() {
+        return None;
+    }
+    let mut key = VirtualPath::from_string(top_key);
+    for seg in rest {
+        key = key.join(seg)?;
+    }
+    Some(key.to_canonical_url())
 }
 
 /// 展開（`Descend::Flatten` / `Descend::Lift`）で子へ分かれた項目の出所キーを、投入時の表
@@ -1310,15 +1409,191 @@ mod tests {
         }));
     }
 
-    /// 別 FS インスタンスからのストリーミング着地の実績は合成パス。名前がハンドルの形でも
-    /// 追わない（#2755）。
+    /// ストリーミング着地の実績は書いたノードのハンドル（#2763）。引き直せず末尾が名前の形のまま
+    /// 残った実績は追わない——`/<連鎖>/report.txt` は実在しないキーになる。
     #[test]
-    fn a_mega_move_from_another_fs_instance_is_not_followed() {
+    fn a_streamed_landing_left_as_a_name_is_not_followed() {
         let (store, _, _) = store_with(&[MEGA_SUB]);
         let src_fs = mock_fs();
         let dest_fs = mock_fs();
         let plan = mega_transfer(&src_fs, Some(&dest_fs), true, MEGA_SUB);
-        let info = transfer_info(&src_fs, "/DIRA0001/SUBC0003", "/DIRB0002/Document");
+        let info = transfer_info(&src_fs, "/DIRA0001/SUBC0003", "/DIRB0002/report.txt");
+
+        assert!(plan.resolve(&store, true, Some(&info)).is_empty());
+    }
+
+    const MEGA_DEST: &str = "mega://me@example.com/DIRB0002";
+
+    /// 任意の出所（`src_path` → `src_key`）から MEGA の `DIRB0002` への転送計画（#2763）。
+    fn into_mega(
+        src_fs: &Arc<dyn FileSystem>,
+        dest_fs: &Arc<dyn FileSystem>,
+        is_move: bool,
+        src_path: &str,
+        src_key: &str,
+    ) -> TagFollowPlan {
+        TagFollowPlan::Transfer {
+            is_move,
+            dest_dir: VirtualPath::from_string(MEGA_DEST),
+            sources: TagSourceKeys::single_fs(
+                src_fs.clone(),
+                [(PathBuf::from(src_path), src_key.to_string())].into(),
+            ),
+            rel_dirs: HashMap::new(),
+            dest_fs: Some(SourceFs(dest_fs.clone())),
+        }
+    }
+
+    /// 別の FS インスタンスの MEGA から運んだ項目は、ジョブが記録した着地（新しいハンドル）へ頂点も
+    /// 配下も移る（#2763）。配下は接頭辞の差し替えでなく、控えた着地から組む。
+    /// 落ちる条件: 頂点を追わない／配下を `<新頂点>/<旧ハンドル>` の実在しないキーへ移す。
+    #[test]
+    fn a_mega_move_from_another_fs_instance_follows_the_landed_handles() {
+        let child = format!("{MEGA_SUB}/FILE0002");
+        let (store, red, _) = store_with(&[MEGA_SUB, &child]);
+        let src_fs = mock_fs();
+        let dest_fs = mock_fs();
+        let plan = mega_transfer(&src_fs, Some(&dest_fs), true, MEGA_SUB);
+        let mut info = transfer_info(&src_fs, "/DIRA0001/SUBC0003", "/DIRB0002/NEWTOP01");
+        info.descendant_items = HashMap::from([(
+            PathBuf::from("/DIRA0001/SUBC0003"),
+            vec![descendant(
+                "/DIRA0001/SUBC0003/FILE0002",
+                "/DIRB0002/NEWTOP01/NEWFIL01",
+                &["sub"],
+            )],
+        )]);
+
+        let changes = plan.resolve(&store, true, Some(&info));
+
+        assert_eq!(
+            changes,
+            vec![
+                TagKeyChange::Moved {
+                    from: MEGA_SUB.to_string(),
+                    to: format!("{MEGA_DEST}/NEWTOP01"),
+                    tags: vec![red.clone()],
+                },
+                TagKeyChange::Moved {
+                    from: child,
+                    to: format!("{MEGA_DEST}/NEWTOP01/NEWFIL01"),
+                    tags: vec![red],
+                },
+            ]
+        );
+    }
+
+    /// ローカルのフォルダーを MEGA へ移すと、頂点と配下のタグが新しいハンドルのキーへ移る（#2763）。
+    /// 配下の出所キーは頂点のキーに子の相対区間を連ねて組む。
+    /// 落ちる条件: 配下のタグが出所に残る（残骸）／`<新頂点>/a.txt` のような名前のキーへ移す。
+    #[test]
+    fn a_local_folder_moved_into_mega_carries_tags_to_the_new_handles() {
+        let top = url(r"C:\work\dir");
+        let child = url(r"C:\work\dir\sub\a.txt");
+        let (store, red, _) = store_with(&[&top, &child]);
+        let src_fs = mock_fs();
+        let dest_fs = mock_fs();
+        let plan = into_mega(&src_fs, &dest_fs, true, r"C:\work\dir", &top);
+        let mut info = transfer_info(&src_fs, r"C:\work\dir", "/DIRB0002/NEWDIR01");
+        info.descendant_items = HashMap::from([(
+            PathBuf::from(r"C:\work\dir"),
+            vec![
+                descendant(r"C:\work\dir\sub", "/DIRB0002/NEWDIR01/NEWSUB01", &["dir"]),
+                descendant(
+                    r"C:\work\dir\sub\a.txt",
+                    "/DIRB0002/NEWDIR01/NEWSUB01/NEWFIL01",
+                    &["dir", "sub"],
+                ),
+            ],
+        )]);
+
+        let changes = plan.resolve(&store, true, Some(&info));
+        assert!(apply_all(&store, &changes));
+
+        assert!(store.assigned_ids(&top).is_empty());
+        assert!(store.assigned_ids(&child).is_empty());
+        assert_eq!(
+            store.assigned_ids(&format!("{MEGA_DEST}/NEWDIR01")),
+            vec![red.clone()]
+        );
+        assert_eq!(
+            store.assigned_ids(&format!("{MEGA_DEST}/NEWDIR01/NEWSUB01/NEWFIL01")),
+            vec![red]
+        );
+        assert_eq!(changes.len(), 2, "{changes:?}");
+    }
+
+    /// ローカルのファイルを MEGA へコピーすると、出所のタグを残したまま新しいハンドルのキーにも付く
+    /// （#2763）。落ちる条件: 追わない／出所から剥がす。
+    #[test]
+    fn a_local_file_copied_into_mega_tags_the_new_handle() {
+        let src = url(r"C:\work\a.txt");
+        let (store, red, _) = store_with(&[&src]);
+        let src_fs = mock_fs();
+        let dest_fs = mock_fs();
+        let plan = into_mega(&src_fs, &dest_fs, false, r"C:\work\a.txt", &src);
+        let info = transfer_info(&src_fs, r"C:\work\a.txt", "/DIRB0002/NEWFIL01");
+
+        let changes = plan.resolve(&store, true, Some(&info));
+        assert!(apply_all(&store, &changes));
+
+        assert_eq!(store.assigned_ids(&src), vec![red.clone()]);
+        assert_eq!(
+            store.assigned_ids(&format!("{MEGA_DEST}/NEWFIL01")),
+            vec![red]
+        );
+    }
+
+    /// フラット ID（Google Drive）のフォルダーを MEGA へ移すと、配下は子の境界パス（ID）のキーから
+    /// 新しいハンドルのキーへ移る（#2763）。落ちる条件: フラット ID の配下を追わない。
+    #[test]
+    fn a_flat_id_folder_moved_into_mega_carries_descendant_tags() {
+        let top = VirtualPath::from_string("gdrive://top").to_canonical_url();
+        let child = VirtualPath::from_string("gdrive://a").to_canonical_url();
+        let (store, red, _) = store_with(&[&child]);
+        let src_fs = mock_fs();
+        let dest_fs = mock_fs();
+        let plan = into_mega(&src_fs, &dest_fs, true, "gdrive://top", &top);
+        let mut info = transfer_info(&src_fs, "gdrive://top", "/DIRB0002/NEWDIR01");
+        info.descendant_items = HashMap::from([(
+            PathBuf::from("gdrive://top"),
+            vec![descendant(
+                "gdrive://a",
+                "/DIRB0002/NEWDIR01/NEWFIL01",
+                &["Top"],
+            )],
+        )]);
+
+        let changes = plan.resolve(&store, true, Some(&info));
+
+        assert_eq!(
+            changes,
+            vec![TagKeyChange::Moved {
+                from: child,
+                to: format!("{MEGA_DEST}/NEWDIR01/NEWFIL01"),
+                tags: vec![red],
+            }]
+        );
+    }
+
+    /// 宛先 FS を持たない複製・計画は着地の種類を判別できないので、MEGA へは従来どおり追わない
+    /// （#2763）。落ちる条件: 判別できないのにストリーミングとして追う。
+    #[test]
+    fn a_duplicate_into_mega_is_not_followed() {
+        let (store, _, _) = store_with(&[MEGA_SUB]);
+        let fs = mock_fs();
+        let plan = TagFollowPlan::Duplicate {
+            sources: TagSourceKeys::single_fs(
+                fs.clone(),
+                [(PathBuf::from("/DIRA0001/SUBC0003"), MEGA_SUB.to_string())].into(),
+            ),
+            dest_dirs: [(
+                PathBuf::from("/DIRA0001/SUBC0003"),
+                VirtualPath::from_string("mega://me@example.com/DIRA0001"),
+            )]
+            .into(),
+        };
+        let info = transfer_info(&fs, "/DIRA0001/SUBC0003", "/DIRA0001/NEWDUP01");
 
         assert!(plan.resolve(&store, true, Some(&info)).is_empty());
     }

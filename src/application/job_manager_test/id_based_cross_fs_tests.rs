@@ -1183,7 +1183,11 @@ fn cross_fs_copy_into_a_handle_fs_records_landed_identities() {
         sorted_by_src(vec![
             landing("C:\\src\\Top\\S", "H::S", &["Top"]),
             landing("C:\\src\\Top\\a.txt", &landed("H::Top", "a.txt"), &["Top"]),
-            landing("C:\\src\\Top\\S\\b.txt", &landed("H::S", "b.txt"), &["Top", "S"]),
+            landing(
+                "C:\\src\\Top\\S\\b.txt",
+                &landed("H::S", "b.txt"),
+                &["Top", "S"]
+            ),
         ])
     );
 }
