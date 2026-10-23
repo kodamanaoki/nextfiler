@@ -1217,7 +1217,7 @@ fn cross_fs_copy_of_a_file_into_a_handle_fs_reports_the_landed_identity() {
         matches!(
             &outcomes[0].kind,
             super::super::ItemOutcomeKind::Copied { dest }
-                if *dest == PathBuf::from(landed("ROOT", "a.txt"))
+                if dest.as_path() == Path::new(&landed("ROOT", "a.txt"))
         ),
         "{:?}",
         outcomes[0].kind
