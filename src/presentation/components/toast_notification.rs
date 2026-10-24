@@ -12,8 +12,9 @@ use std::sync::Once;
 
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BACKGROUND_MODE, BeginPaint, CreateSolidBrush, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
-    DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW, EndPaint, FillRect, FrameRect,
+    BACKGROUND_MODE, BeginPaint, CreateCompatibleDC, CreateSolidBrush, DRAW_TEXT_FORMAT,
+    DT_CALCRECT, DT_CENTER, DT_EDITCONTROL, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE,
+    DT_VCENTER, DT_WORDBREAK, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, FrameRect,
     PAINTSTRUCT, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -36,7 +37,25 @@ const CLASS_NAME: PCWSTR = w!("NextFilerToast");
 
 // ---- レイアウト定数 (96 DPI 基準の論理ピクセル値) ----
 const TOAST_WIDTH: i32 = 320;
+/// トーストの最小の高さ。2 行までの文言はこの高さに収まり、3 行目から伸びる（#2772）。
 const TOAST_HEIGHT: i32 = 56;
+/// 折り返した文言の上下の余白。2 行（Caption 12px で 32px）+ 上下 12px が最小の高さ 56px に一致する。
+const TOAST_TEXT_VERTICAL_PADDING: i32 = 12;
+/// トーストが伸びる上限の行数（#2772）。超えた分は最終行の末尾が `…` になる——全文は
+/// 通知履歴（#1411）で読める。窓の左下から積み上がるので、際限なく伸ばすと上の窓を覆う。
+const TOAST_MAX_TEXT_LINES: i32 = 8;
+/// メッセージを測る・描く書式（#2772）。
+///
+/// - `DT_WORDBREAK`: 幅で折り返す。日本語は空白が無くても文字単位で折れる（実測）。
+/// - `DT_EDITCONTROL`: 空白の無い長い語（パス・URL）を幅の中で折る。`DT_WORDBREAK` だけだと
+///   語は折れず、矩形の右へはみ出して切られる（実測: 幅 276px に対し 574px）。上限の行数で
+///   止めたときに、最終行が途中で縦に切れた姿を出さないのもこのフラグ。
+/// - `DT_NOPREFIX`: 名前の `&` を下線の指示として食わない。
+///
+/// `DT_END_ELLIPSIS` は描く側だけで足す——測る側に付けると、`DT_CALCRECT` が折り返す代わりに
+/// 省略した形の矩形を返しうる。
+const TOAST_TEXT_FORMAT: DRAW_TEXT_FORMAT =
+    DRAW_TEXT_FORMAT(DT_LEFT.0 | DT_WORDBREAK.0 | DT_EDITCONTROL.0 | DT_NOPREFIX.0);
 /// ウィンドウ左端からの余白
 const TOAST_MARGIN: i32 = 16;
 /// トーストが重なるときの間隔
@@ -309,7 +328,12 @@ impl ToastManager {
         self.active_toasts
             .retain(|&hwnd| unsafe { IsWindow(Some(hwnd)).as_bool() });
 
-        let (x, y) = self.next_position();
+        // 高さは文言を折り返して測った結果から決める（#2772）。測る幅・フォントは `paint_toast`
+        // が描くものと同じ（`text_width_px` / Caption / `TOAST_TEXT_FORMAT`）。
+        let measured = measure_message(&options.message, self.dpi, self.colors.high_contrast);
+        let text_height = capped_text_height(measured);
+        let height = toast_height(self.dpi, text_height);
+        let (x, y) = self.next_position(height);
         let duration_ms = options.duration_ms.unwrap_or(TOAST_DEFAULT_DURATION_MS);
 
         // UTF-16 エンコード（null 終端あり）
@@ -324,6 +348,7 @@ impl ToastManager {
             kind: options.kind,
             dpi: self.dpi,
             colors: self.colors,
+            text_height,
             click_uri: options.click_uri,
         });
 
@@ -336,7 +361,7 @@ impl ToastManager {
                 x,
                 y,
                 self.scale(TOAST_WIDTH),
-                self.scale(TOAST_HEIGHT),
+                height,
                 Some(self.parent),
                 None,
                 None,
@@ -353,20 +378,30 @@ impl ToastManager {
         }
     }
 
-    /// 次のトーストを表示するスクリーン座標を計算する（左下からスタック）
-    fn next_position(&self) -> (i32, i32) {
+    /// 高さ `toast_h`（物理 px）の次のトーストを表示するスクリーン座標を計算する（左下からスタック）
+    ///
+    /// 表示中のトーストは高さがまちまちなので（#2772）、件数 × 固定高ではなく各窓の実際の
+    /// 高さを積む。DPI が変わる前に建てた窓も、その窓の実寸で数えられる。
+    fn next_position(&self, toast_h: i32) -> (i32, i32) {
         unsafe {
             // GetWindowRect はスクリーン座標を物理ピクセルで返す
             let mut rect = RECT::default();
             let _ = GetWindowRect(self.parent, &mut rect);
 
             // 全定数を物理ピクセルに変換してから計算する
-            let toast_h = self.scale(TOAST_HEIGHT);
             let margin = self.scale(TOAST_MARGIN);
             let spacing = self.scale(TOAST_SPACING);
             let bottom_off = self.scale(self.bottom_offset);
 
-            let stack_offset = self.active_toasts.len() as i32 * (toast_h + spacing);
+            let stack_offset: i32 = self
+                .active_toasts
+                .iter()
+                .map(|&hwnd| {
+                    let mut toast = RECT::default();
+                    let _ = GetWindowRect(hwnd, &mut toast);
+                    toast.bottom - toast.top + spacing
+                })
+                .sum();
             let x = rect.left + margin;
             let y = rect.bottom - bottom_off - toast_h - margin - stack_offset;
             (x, y)
@@ -400,6 +435,9 @@ struct ToastState {
     dpi: u32,
     /// 作成時に凍結した配色（#1108）
     colors: ToastColors,
+    /// 折り返した文言の高さ（物理 px、上限の行数で頭打ち, #2772）。`present` が測った値で、
+    /// 描画はこの高さの帯を窓の縦中央に置く（複数行には `DT_VCENTER` が効かない）。
+    text_height: i32,
     /// クリックで開く URI（#803）。`None` ならクリックは閉じるだけ。
     click_uri: Option<String>,
 }
@@ -541,6 +579,72 @@ fn scale_px(dpi: u32, px: i32) -> i32 {
     px * dpi as i32 / 96
 }
 
+/// メッセージを描く幅（物理 px）。`paint_toast` の文字矩形の幅と同じ式。
+fn text_width_px(dpi: u32, high_contrast: bool) -> i32 {
+    scale_px(dpi, TOAST_WIDTH)
+        - scale_px(dpi, text_left_padding(high_contrast))
+        - scale_px(dpi, TOAST_TEXT_RIGHT_PADDING)
+}
+
+/// 折り返して測った文言の寸法。
+#[derive(Clone, Copy, Debug)]
+struct MeasuredText {
+    /// 全文を折り返した高さ（物理 px）。空文字列は 0。
+    height: i32,
+    /// 1 行の高さ（物理 px）。折り返した高さはこの整数倍になる（`text_draw::line_height`）。
+    line_height: i32,
+}
+
+/// `message` を `paint_toast` と同じフォント・幅・書式で折り返したときの寸法（#2772）。
+///
+/// 描く窓はまだ無いので、画面互換のメモリ DC で測る。フォントの大きさは `dpi` で決まり DC の
+/// 解像度には依存しない（`create_font` が DPI から高さを組む）。
+fn measure_message(message: &str, dpi: u32, high_contrast: bool) -> MeasuredText {
+    unsafe {
+        let hdc = CreateCompatibleDC(None);
+        let font = crate::presentation::theme::typography::create_font(
+            crate::presentation::theme::TextStyle::Caption,
+            dpi,
+            None,
+            None,
+        );
+        let old = SelectObject(hdc, font.into());
+        let line_height = crate::presentation::text_draw::line_height(hdc);
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: text_width_px(dpi, high_contrast),
+            bottom: 0,
+        };
+        crate::presentation::text_draw::draw_text(
+            hdc,
+            message,
+            &mut rect,
+            TOAST_TEXT_FORMAT | DT_CALCRECT,
+        );
+        SelectObject(hdc, old);
+        let _ = DeleteObject(font.into());
+        let _ = DeleteDC(hdc);
+        MeasuredText {
+            height: rect.bottom - rect.top,
+            line_height,
+        }
+    }
+}
+
+/// 窓に載せる文言の高さ。上限の行数（[`TOAST_MAX_TEXT_LINES`]）で頭打ちにする。行高の整数倍で
+/// 止めるので、`DT_EDITCONTROL` が最終行を半端に切って描くことはない。
+fn capped_text_height(measured: MeasuredText) -> i32 {
+    measured
+        .height
+        .min(measured.line_height * TOAST_MAX_TEXT_LINES)
+}
+
+/// 文言の高さ `text_height`（物理 px）を載せるトーストの窓の高さ。最小は [`TOAST_HEIGHT`]。
+fn toast_height(dpi: u32, text_height: i32) -> i32 {
+    (text_height + 2 * scale_px(dpi, TOAST_TEXT_VERTICAL_PADDING)).max(scale_px(dpi, TOAST_HEIGHT))
+}
+
 fn paint_toast(hwnd: HWND, state: &ToastState) {
     unsafe {
         let mut ps = PAINTSTRUCT::default();
@@ -598,12 +702,14 @@ fn paint_toast(hwnd: HWND, state: &ToastState) {
         FrameRect(hdc, &rect, border_brush);
         let _ = DeleteObject(border_brush.into());
 
-        // テキスト描画
+        // テキスト描画。折り返した文言の帯（`present` が測った高さ）を窓の縦中央に置く——
+        // 複数行には `DT_VCENTER` が効かない（#2772）。幅は `text_width_px` と同じ式。
+        let text_top = (rect.bottom - state.text_height) / 2;
         let mut text_rect = RECT {
             left: scale_px(state.dpi, text_left_padding(state.colors.high_contrast)),
-            top: 0,
+            top: text_top,
             right: rect.right - scale_px(state.dpi, TOAST_TEXT_RIGHT_PADDING),
-            bottom: rect.bottom,
+            bottom: text_top + state.text_height,
         };
 
         // 補助情報トーストはタイプランプの Caption（Segoe UI Variable Small 12px）。
@@ -626,7 +732,8 @@ fn paint_toast(hwnd: HWND, state: &ToastState) {
             hdc,
             &mut text_buf,
             &mut text_rect,
-            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+            // 上限の行数で止めた文言だけ、最終行の末尾が `…` になる。
+            TOAST_TEXT_FORMAT | DT_END_ELLIPSIS,
         );
 
         SelectObject(hdc, old_obj);
@@ -1110,81 +1217,272 @@ mod tests {
         assert!(text_left_padding(true) + TOAST_TEXT_RIGHT_PADDING < TOAST_WIDTH);
     }
 
-    /// パターンマーク（#1487）のトーストが、**1 行に収まる**こと。
-    ///
-    /// トーストは固定幅・`DT_SINGLELINE | DT_END_ELLIPSIS` で描くので、長すぎる文言は
-    /// **末尾が黙って `…` に化ける**。実機検証で ja の「正規表現が閉じていません（m/…/ の形で
-    /// 書いてください）」が「…書いてくださ…」になり、**書き方の案内である括弧の中が消えて
-    /// いた**——設定パネルのラベルが枠の下で切れるのと同じ壊れ方（#1384）で、こちらは
-    /// エラーにも警告にもならない。
-    ///
-    /// 幅はハイコントラスト（グリフのぶんテキスト領域が狭い）で測る。両方の姿で収まる。
-    ///
-    /// **対象を列挙した本数に絞っている**のは、既存のトーストにこの検査を一斉に掛けると
-    /// 無関係な文言まで巻き込むため。次に足す人がここへ 1 行足せる形にしてある。
-    /// #2190 の「名前が特殊な書庫」のトーストは実機で「…パスワードを預けられ…」と
-    /// **否定が切れて**見つかったので足した（同じコマンドの `toast-archive-password-no-target`
-    /// は実画面では 1 行に収まるが、半角 7px の保守的な見積もりでは 2 行になるので載せていない）。
+    /// #2758 の実機検証で右端が切れて見つかった WPD の案内（#2772）。置換は実機の端末名で埋める。
+    fn device_not_connected(locale: &str) -> String {
+        crate::presentation::dialogs::layout_constants::ftl_message(
+            locale,
+            "error-device-not-connected",
+        )
+        .replace("{$name}", "A208SH")
+    }
+
+    /// 3 行以上に折り返す長さの WPD の案内。窓が伸びることを見るのに使う。
+    fn device_unresponsive(locale: &str) -> String {
+        crate::presentation::dialogs::layout_constants::ftl_message(
+            locale,
+            "error-device-unresponsive",
+        )
+        .replace("{$name}", "A208SH")
+    }
+
+    /// 窓は 2 行まで最小の高さのまま、3 行目から 1 行ずつ伸び、上限の行数で止まる（#2772）。
     #[test]
-    fn the_pattern_mark_toasts_fit_on_one_line() {
-        use crate::presentation::dialogs::layout_constants::{estimated_label_rows, ftl_message};
+    fn toast_height_grows_with_lines_and_stops_at_the_cap() {
+        // 96 DPI の Caption 12px は 1 行 16px（`text_draw::line_height` の実測値と同じ桁）。
+        let line = 16;
+        let measured = |lines: i32| MeasuredText {
+            height: line * lines,
+            line_height: line,
+        };
+        let height = |lines| toast_height(96, capped_text_height(measured(lines)));
+        assert_eq!(height(0), TOAST_HEIGHT, "空文字列でも最小の高さ");
+        assert_eq!(height(1), TOAST_HEIGHT);
+        assert_eq!(height(2), TOAST_HEIGHT, "2 行は従来の高さに収まる");
+        assert_eq!(height(3), TOAST_HEIGHT + line);
+        assert_eq!(
+            height(TOAST_MAX_TEXT_LINES),
+            line * TOAST_MAX_TEXT_LINES + 2 * TOAST_TEXT_VERTICAL_PADDING
+        );
+        assert_eq!(
+            height(TOAST_MAX_TEXT_LINES + 5),
+            height(TOAST_MAX_TEXT_LINES),
+            "上限の行数を超えても伸び続けている"
+        );
+        // 頭打ちは行高の整数倍——`DT_EDITCONTROL` が最終行を半端に描かない。
+        assert_eq!(capped_text_height(measured(20)) % line, 0);
+    }
 
-        // 置換の入る文言は**前置きだけ**を測る（差し込む値の長さは決められない）。
-        let keys = [
-            ("toast-mark-pattern-missing", false),
-            ("toast-mark-preset-none", false),
-            ("toast-mark-restore-none", false),
-            ("toast-mark-range-no-anchor", false),
-            ("toast-mark-similar-no-cursor", false),
-            // #2293: インクリメンタルサーチの検索専用操作（全マーク・マークサーチトグル）。
-            ("toast-isearch-mark-none", false),
-            ("toast-isearch-no-marks", false),
-            ("toast-mark-copy-needs-dual", false),
-            ("toast-mark-copy-synthetic-view", false),
-            ("toast-mark-copy-none", false),
-            ("toast-mark-copy-marked", true),
-            ("toast-mark-pattern-unreadable-token", true),
-            ("toast-mark-pattern-unsupported-token", true),
-            ("toast-mark-pattern-awaiting-metadata", false),
-            ("toast-name-pattern-unterminated-regex", false),
-            ("toast-name-pattern-empty-regex", false),
-            ("toast-name-pattern-invalid-regex", true),
-            ("toast-archive-password-not-keyable", false),
-            // #2289 で対象を広げて文言を足した際、比較の側が「…フォルダー比較で…」と
-            // **否定が切れて**実機で見つかった。
-            ("toast-sync-synthetic-view", false),
-            // #2297: Shell 名前空間はどちら側にも据えられない
-            ("toast-sync-shell-location", false),
-            ("toast-compare-synthetic-view", false),
-            // #1382: 差分ツールで比較。実機で「…両ペインで 1 件ずつ選…」と案内が切れて見つかった。
-            ("toast-diff-not-configured", false),
-            ("toast-diff-too-many", false),
-            ("toast-diff-other-too-many", false),
-            ("toast-diff-needs-two", false),
-            ("toast-diff-kind-mismatch", false),
-            ("toast-diff-remote-folder", false),
-            ("toast-diff-too-long", false),
-            ("toast-diff-not-fetchable", false),
-        ];
-        let width = TOAST_WIDTH - text_left_padding(true) - TOAST_TEXT_RIGHT_PADDING;
-
+    /// **長いエラー文言は折り返して全文が窓に入る**（#2772）。
+    ///
+    /// 実フォントで測る。旧実装（1 行・末尾省略）では ja の文言が「…「ファイル転送」を選ん…」
+    /// で切れていた。単一行の幅が文字の幅を超えること（＝1 行には入らない文言であること）を
+    /// 先に確かめ、そのうえで折り返した全文が上限に掛からず窓の高さに収まることを見る。
+    #[test]
+    fn a_long_error_toast_holds_the_whole_text() {
         for locale in ["ja", "en"] {
-            for (key, has_placeholder) in keys {
-                let text = ftl_message(locale, key);
-                let measured = match has_placeholder {
-                    true => text
-                        .split_once('{')
-                        .unwrap_or_else(|| panic!("{key} に置換が無い（表の側を直す）"))
-                        .0
-                        .to_string(),
-                    false => text,
-                };
-                assert_eq!(
-                    estimated_label_rows(&measured, width),
-                    1,
-                    "{locale} の {key} が 1 行に収まらない（末尾が `…` に化ける）: {measured}"
-                );
+            for text in [device_not_connected(locale), device_unresponsive(locale)] {
+                for high_contrast in [false, true] {
+                    let width = text_width_px(96, high_contrast);
+                    let single_line = unsafe {
+                        let hdc = CreateCompatibleDC(None);
+                        let font = crate::presentation::theme::typography::create_font(
+                            crate::presentation::theme::TextStyle::Caption,
+                            96,
+                            None,
+                            None,
+                        );
+                        let old = SelectObject(hdc, font.into());
+                        let w = crate::presentation::text_draw::measure_width(hdc, &text);
+                        SelectObject(hdc, old);
+                        let _ = DeleteObject(font.into());
+                        let _ = DeleteDC(hdc);
+                        w
+                    };
+                    assert!(
+                        single_line > width,
+                        "前提: {locale} の文言が 1 行に収まってしまう（検査が空振りする）: {text}"
+                    );
+
+                    let measured = measure_message(&text, 96, high_contrast);
+                    assert!(
+                        measured.height > measured.line_height,
+                        "{locale} の文言が折り返されていない: {measured:?}"
+                    );
+                    assert_eq!(
+                        capped_text_height(measured),
+                        measured.height,
+                        "{locale} の文言が上限の行数に掛かって末尾が切れる"
+                    );
+                    let height = toast_height(96, capped_text_height(measured));
+                    assert!(
+                        height - 2 * TOAST_TEXT_VERTICAL_PADDING >= measured.height,
+                        "{locale} の文言が窓の高さ {height} に入らない: {measured:?}"
+                    );
+                }
             }
+        }
+        // 3 行以上に折れる文言では窓そのものが伸びる（2 行までは最小の高さに収まる）。
+        for locale in ["ja", "en"] {
+            let measured = measure_message(&device_unresponsive(locale), 96, false);
+            assert!(
+                measured.height > 2 * measured.line_height,
+                "前提: {locale} の error-device-unresponsive が 2 行以内に収まる: {measured:?}"
+            );
+            assert!(
+                toast_height(96, capped_text_height(measured)) > TOAST_HEIGHT,
+                "{locale} の 3 行以上の文言なのに窓が伸びていない"
+            );
+        }
+    }
+
+    /// **空白の無い長い語（パス）も幅の中で折れる**（#2772）。
+    ///
+    /// `DT_WORDBREAK` だけだと語は折れず、矩形の右へはみ出して切られる（実測: 幅 276px に
+    /// 対し 574px）。`TOAST_TEXT_FORMAT` から `DT_EDITCONTROL` を外すとここが落ちる。
+    #[test]
+    fn a_long_word_wraps_within_the_text_width() {
+        let path = format!(r"C:\very\long\{}.txt を開けません", "a".repeat(120));
+        let width = text_width_px(96, true);
+        let rect = unsafe {
+            let hdc = CreateCompatibleDC(None);
+            let font = crate::presentation::theme::typography::create_font(
+                crate::presentation::theme::TextStyle::Caption,
+                96,
+                None,
+                None,
+            );
+            let old = SelectObject(hdc, font.into());
+            let mut rect = RECT {
+                left: 0,
+                top: 0,
+                right: width,
+                bottom: 0,
+            };
+            crate::presentation::text_draw::draw_text(
+                hdc,
+                &path,
+                &mut rect,
+                TOAST_TEXT_FORMAT | DT_CALCRECT,
+            );
+            SelectObject(hdc, old);
+            let _ = DeleteObject(font.into());
+            let _ = DeleteDC(hdc);
+            rect
+        };
+        assert!(
+            rect.right <= width,
+            "長い語が幅 {width} を超えて {} まで伸びた（右端で切られる）",
+            rect.right
+        );
+        assert!(rect.bottom > 0);
+    }
+
+    /// **測る側と描く側は同じ書式を使う**（#2772）。
+    ///
+    /// 窓の高さは `measure_message` の折り返しで決まり、描画は `paint_toast` の折り返しで
+    /// 決まる。片方だけ書式が変わると、測った行数と描いた行数がずれて末尾が窓の外へ落ちる
+    /// ——測った側のテストは緑のまま。
+    #[test]
+    fn measuring_and_painting_share_the_text_format() {
+        let production = production();
+        let measure = fn_body(
+            &production,
+            "fn measure_message(message: &str, dpi: u32, high_contrast: bool) -> MeasuredText {",
+        );
+        assert!(measure.contains("TOAST_TEXT_FORMAT | DT_CALCRECT"));
+        let paint = fn_body(
+            &production,
+            "fn paint_toast(hwnd: HWND, state: &ToastState) {",
+        );
+        assert!(
+            paint.contains("TOAST_TEXT_FORMAT | DT_END_ELLIPSIS"),
+            "`paint_toast` が `TOAST_TEXT_FORMAT` で描いていない"
+        );
+        assert!(
+            !paint.contains("DT_LEFT | DT_SINGLELINE"),
+            "`paint_toast` が文言を単一行で描いている（長い文言の末尾が `…` に化ける）"
+        );
+    }
+
+    /// **背の高いトーストの上に次のトーストが重ならない**（#2772）。
+    ///
+    /// 積み上げを「件数 × 固定高」で数えていると、伸びた窓の上半分に次の窓が被る。
+    #[test]
+    fn a_taller_toast_pushes_the_next_one_up_by_its_height() {
+        let parent = OffscreenParent::hidden();
+        parent.show();
+        let mut manager = manager_for(&parent);
+        manager.show(ToastOptions::error(device_unresponsive("ja")));
+        manager.show(ToastOptions::info("short"));
+        assert_eq!(manager.active_toasts.len(), 2);
+        let rects: Vec<RECT> = manager
+            .active_toasts
+            .iter()
+            .map(|&hwnd| {
+                let mut rect = RECT::default();
+                unsafe {
+                    let _ = GetWindowRect(hwnd, &mut rect);
+                }
+                rect
+            })
+            .collect();
+        let (tall, short) = (rects[0], rects[1]);
+        assert!(
+            tall.bottom - tall.top > manager.scale(TOAST_HEIGHT),
+            "前提: 長い文言の窓が伸びていない: {tall:?}"
+        );
+        assert_eq!(
+            short.bottom - short.top,
+            manager.scale(TOAST_HEIGHT),
+            "短い文言の窓の高さが変わった"
+        );
+        assert_eq!(
+            tall.top - short.bottom,
+            manager.scale(TOAST_SPACING),
+            "2 枚目が 1 枚目の実寸の上に積まれていない: tall={tall:?} short={short:?}"
+        );
+    }
+
+    /// `toast-*` の文言は、**固定の部分だけで上限の行数に掛からない**こと（#2772）。
+    ///
+    /// トーストは折り返して伸びるので 1 行に収める必要は無くなった（旧
+    /// `the_pattern_mark_toasts_fit_on_one_line` は列挙したキーを 1 行で検査していた）。残る
+    /// 切れ方は上限の行数だけで、そこに掛かるのは差し込む値（名前・パス）が長いときに限る
+    /// ——文言そのものが上限を食い潰していないことを、列挙せずカタログ全体で見る。
+    ///
+    /// 置換（`{…}`）は取り除いて測る。幅はハイコントラスト（グリフのぶん狭い）で、半角 7px の
+    /// 保守的な見積もり（`estimated_label_rows`）を使う。
+    #[test]
+    fn every_toast_message_stays_within_the_line_cap() {
+        use crate::presentation::dialogs::layout_constants::estimated_label_rows;
+
+        let width = TOAST_WIDTH - text_left_padding(true) - TOAST_TEXT_RIGHT_PADDING;
+        for locale in ["ja", "en"] {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("assets/i18n")
+                .join(locale)
+                .join("nextfiler.ftl");
+            let catalog = std::fs::read_to_string(&path).expect("カタログを読めない");
+            let mut checked = 0;
+            for line in catalog.lines() {
+                let Some((key, value)) = line.split_once(" = ") else {
+                    continue;
+                };
+                if !key.starts_with("toast-") {
+                    continue;
+                }
+                let mut fixed = String::new();
+                let mut depth = 0;
+                for c in value.chars() {
+                    match c {
+                        '{' => depth += 1,
+                        '}' => depth -= 1,
+                        _ if depth == 0 => fixed.push(c),
+                        _ => {}
+                    }
+                }
+                let rows = estimated_label_rows(&fixed, width);
+                assert!(
+                    rows <= TOAST_MAX_TEXT_LINES,
+                    "{locale} の {key} が固定の部分だけで {rows} 行ある（上限 {TOAST_MAX_TEXT_LINES} \
+                     行で末尾が `…` に化ける）: {value}"
+                );
+                checked += 1;
+            }
+            assert!(
+                checked > 100,
+                "{locale} の `toast-*` を拾えていない（{checked} 件）"
+            );
         }
     }
 
