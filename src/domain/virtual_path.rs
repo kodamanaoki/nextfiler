@@ -210,6 +210,7 @@ pub enum VirtualPath {
     SharePoint { url: String },
     /// OneDrive のパス（Consumer / Business 共通、デコード済み）
     /// Consumer 例: "https://onedrive.live.com/Documents/folder"
+    /// （ドライブルートは "https://onedrive.live.com"。`Documents` は直下の普通のフォルダー, #2790）
     /// Business 例: "https://contoso-my.sharepoint.com/personal/user_contoso_com/Documents/folder"
     OneDrive { url: String },
     /// Google Drive のパス（ルートからの file_id + 表示名のチェーン）

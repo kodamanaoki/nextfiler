@@ -316,6 +316,24 @@ mod tests {
         assert_no_duplicates(&path);
     }
 
+    /// 個人用 OneDrive のルート直下は、ドライブルート `https://onedrive.live.com` を挟んで
+    /// 疑似ルートへ繋がる（#2790）。`parent()` が直下を親なしと返していた間は、ドライブルートが
+    /// 抜けて `cloud:// > onedrive-root:// > 子` になっていた。
+    #[test]
+    fn onedrive_consumer_root_child_chains_through_drive_root() {
+        let path = VirtualPath::from_string("https://onedrive.live.com/nf-verify-2781");
+        assert_eq!(
+            urls(&path),
+            vec![
+                "cloud://".to_string(),
+                ONEDRIVE_ROOT_PATH.to_string(),
+                "https://onedrive.live.com".to_string(),
+                "https://onedrive.live.com/nf-verify-2781".to_string(),
+            ]
+        );
+        assert_no_duplicates(&path);
+    }
+
     #[test]
     fn cloud_section_is_topmost_for_pseudo_cloud_roots() {
         // Physical 表現の疑似ルートは is_cloud() が false なので、専用判定が効いていること
