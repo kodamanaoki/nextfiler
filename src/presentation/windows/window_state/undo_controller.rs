@@ -566,6 +566,8 @@ pub struct PendingTransfer {
     /// Undo / Redo の進捗と取り消し履歴の対象に出す名前の材料。境界パスの末尾が ID になる FS
     /// （Google Drive / Box のフラット ID、MEGA のハンドル）では、記録した `(出所, 宛先)` から
     /// 名前を導けない。[`Delete`](OperationRecord::Delete) の `names` と同じく投入時の名前を残す。
+    /// ローカルの項目も載るが、表示はパスの末尾を優先する（[`path_name`]）ので使われない——FS で
+    /// 分けずに一律に写している。
     pub src_names: HashMap<PathBuf, String>,
 }
 
@@ -3719,8 +3721,8 @@ struct TransferStepSide {
     tag_spans: Vec<usize>,
     /// 配下の着地（#2781）。コピーだけが使う。
     descendant_landings: HashMap<PathBuf, Vec<crate::application::job_manager::DescendantLanding>>,
-    /// 出所での表示名（#2789。出所キー）。展開した子は載せない（展開は両側がローカル FS の
-    /// ときだけで、表示はパスから名前を取る）。
+    /// 出所での表示名（#2789。出所キー）。展開した子は載せない（衝突したフォルダーへの降下は
+    /// ローカル同士のシェル転送でしか起きず——各分割関数の説明——表示はパスから名前を取る）。
     src_names: HashMap<PathBuf, String>,
 }
 
@@ -3764,6 +3766,10 @@ fn dests_of(items: &[(PathBuf, PathBuf)]) -> Vec<PathBuf> {
 /// パスが実名を語る宛先（ローカル, [`path_name`]）ではパスの末尾——衝突回避の別名（`a (2).txt`）は
 /// それにしか現れない。それ以外（境界パスの末尾が ID の Google Drive / Box / MEGA など）は前向きで
 /// 名乗った名前（`placements.dest_names`）、無ければ出所での表示名、それも無ければパスの末尾。
+///
+/// **既知の制限**: ローカル以外の宛先で衝突回避の別名（［両方残す］の `a (2).txt`）に着地した項目は、
+/// 別名でなく元の名前で出る。着地の名前はストリーミング転送（`copy_one_item`）しか知らず、実績
+/// （`TransferUndoInfo::items`）は宛先の境界パスしか運ばない。ID を出すよりは読める側へ倒している。
 fn names_at_dest(
     dest_fs: &Arc<dyn FileSystem>,
     items: &[(PathBuf, PathBuf)],
@@ -5263,9 +5269,9 @@ impl UndoController {
                 acl_snapshots,
                 ..
             } => {
-                // **項目ごとの戻し先を載せる**（#2030。`undo_transfer_sources`）。降下集約（#1984）で階層に散っていた
-                // ものを集めた move は、これが無いと n 件を `src_parent` の直下へ畳んだ名前の
-                // まま吐き出す。`rel_dir` は転送側の `ensure_dest_subdir` が中間フォルダーへ
+                // **項目ごとの戻し先を載せる**（#2030。`undo_transfer_sources`）。降下集約（#1984）で
+                // 階層に散っていたものを集めた move は、これが無いと n 件を `src_parent` の直下へ
+                // 畳んだ名前のまま吐き出す。`rel_dir` は転送側の `ensure_dest_subdir` が中間フォルダーへ
                 // 起こすので、戻し転送の仕組みそのものは 1 行も変えなくてよい。降下を含まない
                 // move では空＝従来どおり。
                 //
@@ -9367,6 +9373,26 @@ mod tests {
                 Some(vec!["photo (2).jpg".into()])
             );
         }
+    }
+
+    /// **既知の制限の固定**（`names_at_dest`）: ローカル以外の宛先で衝突回避の別名に着地した項目は、
+    /// 元の名前で出る。パス型のクラウド（URL の末尾はパーセントエンコード済み）でも末尾を名前に
+    /// しない——エンコードされた綴りや ID を出すより読める側へ倒す。着地の名前をジョブから運ぶ
+    /// 形にしたら、このテストを別名が出る形へ書き換える。
+    ///
+    /// 落ちる条件: ローカル以外でもパスの末尾を名前にする（`a%20(2).txt` が出る）。
+    #[test]
+    fn an_alias_landing_on_a_non_local_destination_shows_the_original_name() {
+        let (pt, info) = named_transfer(
+            false,
+            local_fs(),
+            r"C:\src\a b.txt",
+            "a b.txt",
+            trash_restorable_cloud_fs(),
+            "https://cloud.example/root/a%20b%20(2).txt",
+        );
+        let rec = build_transfer_record(pt, Some(info));
+        assert_eq!(rec.transfer_dest_names(), Some(vec!["a b.txt".into()]));
     }
 
     /// 降下集約（#1984）で展開された項目は、投入時の名前（キーが展開前のフォルダー）では引けない
