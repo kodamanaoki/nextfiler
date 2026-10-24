@@ -496,7 +496,10 @@ mod tests {
         // 空でないことだけを見ると、`regex parse error:` の 1 行目でも通ってしまう
         // ——トーストに載せたいのは理由の 1 行で、先頭の `regex parse error:` では理由が届かない。
         assert_eq!(message, "error: unclosed character class");
-        assert!(!message.contains('\n'), "トーストの文面に改行を含めない（折り返しと別に行が割れる）");
+        assert!(
+            !message.contains('\n'),
+            "トーストの文面に改行を含めない（折り返しと別に行が割れる）"
+        );
     }
 
     #[test]
