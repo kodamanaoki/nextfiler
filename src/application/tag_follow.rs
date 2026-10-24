@@ -1165,6 +1165,9 @@ fn descendant_source_key(top_key: &str, top: &Path, child: &Path) -> Option<Stri
 ///
 /// `src` は実績（`outcome`）の出所——投入した項目そのものではなく、展開後の子の FS 境界パス。
 /// `descended` からその配置を引き、[`DescendedPlacement::top_src`] で投入時のキーへ結び付ける。
+/// パス型の出所は頂点のキーに `origin` の実名を連ねる。フラット ID の出所は子の境界パスそのもの、
+/// MEGA の出所は頂点のキーに子の境界パスの相対区間（ハンドル）を連ねる（#2780）——この 2 つは
+/// `origin` を見ない。
 ///
 /// `descended` の鍵は子の境界パスで、別の接続先の同じパスの子は 1 件に上書きされる。それでも
 /// 導く鍵は正しい——`DescendedPlacement` の内容（`origin` の実名列・`dest_name` / `dest_rel_dir`・
@@ -3489,6 +3492,42 @@ mod tests {
             store.assigned_ids("mega://me@example.com/DIRA0001/DIRS0004/FILE0005"),
             vec![red]
         );
+    }
+
+    /// 展開した MEGA の孫を別の MEGA（別の FS インスタンス）へ運ぶと、ジョブが記録した新しい
+    /// ハンドルへタグが移る（ストリーミング、#2763 の経路）。コピーなら出所にも残る。
+    /// 落ちる条件: 子の出所キーを実名で組む／ストリーミング経路へ正しい出所キーを渡さない。
+    #[test]
+    fn a_flattened_mega_descendant_streamed_into_another_mega_follows_the_new_handle() {
+        let b = format!("{MEGA_SUB}/DIRS0004/FILE0005");
+        for is_move in [true, false] {
+            let (store, red, _) = store_with(&[&b]);
+            let src_fs = mock_fs();
+            let dest_fs = mock_fs();
+            let plan = into_mega(&src_fs, &dest_fs, is_move, "/DIRA0001/SUBC0003", MEGA_SUB);
+            let info = descended_mega_info(
+                &src_fs,
+                MEGA_GRANDCHILD_SRC,
+                "/DIRB0002/NEWFIL01",
+                descended_placement("/DIRA0001/SUBC0003", &["Sub", "S"], "b.txt"),
+            );
+
+            let changes = plan.resolve(&store, true, Some(&info));
+            assert!(apply_all(&store, &changes), "is_move={is_move}");
+
+            let to = format!("{MEGA_DEST}/NEWFIL01");
+            assert_eq!(
+                store.assigned_ids(&to),
+                vec![red.clone()],
+                "is_move={is_move}"
+            );
+            let left = store.assigned_ids(&b);
+            if is_move {
+                assert!(left.is_empty(), "移動は出所の付与を外す");
+            } else {
+                assert_eq!(left, vec![red], "コピーは出所に残す");
+            }
+        }
     }
 
     /// MEGA の子は `origin` が無くても追従する——キーはハンドルの連鎖で、名前と無関係に確定する。
