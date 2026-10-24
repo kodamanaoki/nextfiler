@@ -14,9 +14,10 @@
 //! プールへ返さない（転送が途中で切れたかどうかを応答だけでは区別しきれないため）。
 //!
 //! suppaftp 12 から `TransferStream` は **drop でも自分で完了処理をする**（データ接続を閉じ、
-//! 制御接続で応答を待つ。失敗はログだけ）。中断（キャンセル・I/O 失敗）で data を drop すると、
-//! その場で応答待ちが入る。待ちの上限は制御ソケットに設けた `op_timeout`
-//! （`session::open_control_socket`）で、無応答のサーバーでも無限には止まらない。
+//! 制御接続で応答を待つ。失敗はログだけ）。中断（キャンセル・I/O 失敗）でそのまま drop すると、
+//! どうせ捨てるセッションの応答を `op_timeout`（既定 30 秒）まで待ってしまう。そこで中断の経路は
+//! [`discard`] を通し、**先に制御とデータの両ソケットを `shutdown` してから drop する**——応答の
+//! 読み取りは即座に失敗し、待ちは入らない（suppaftp 10 の「データ接続を閉じるだけ」と同じ速さ）。
 //!
 //! ストリーム型パラメーター `T`（実体は crate 非公開の `RustlsStream`）は名指しできないため、
 //! [`TlsStream`] 境界のジェネリックにして型推論に委ねる（`RustlsFtpStream` 由来の 1 種のみ）。
@@ -24,9 +25,26 @@
 use crate::domain::connection_provider::SessionLease;
 use crate::infrastructure::ftp_filesystem::session::FtpSession;
 use std::io::{self, Read, Write};
+use std::net::Shutdown;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use suppaftp::{TlsStream, TransferStream};
+
+/// 中途の転送を、完了応答を待たずに捨てる（キャンセル・I/O 失敗・途中 drop）。
+///
+/// `TransferStream` の drop は制御接続で完了応答を読むので、そのまま落とすと応答の遅い
+/// （または返さない）サーバーで `op_timeout` まで止まる。セッションは poison して捨てるので
+/// 応答は要らない——両ソケットを先に閉じ、読み取りを即座に失敗させてから drop する。
+fn discard<T: TlsStream>(data: Option<TransferStream<T>>, lease: &mut SessionLease<FtpSession>) {
+    if let Some(data) = data {
+        let _ = data.get_ref().get_ref().shutdown(Shutdown::Both);
+        lease.get().with(|ftp| {
+            let _ = ftp.get_ref().shutdown(Shutdown::Both);
+        });
+        drop(data);
+    }
+    lease.poison();
+}
 
 /// FTP ファイルのダウンロード用リーダー。
 ///
@@ -85,8 +103,7 @@ impl<T: TlsStream> Read for FtpReader<T> {
             Err(e) => {
                 // I/O 失敗はセッションを壊す。プールへ返さない（次の転送で再接続させる）。
                 self.finalized = true;
-                self.data.take();
-                self.lease.poison();
+                discard(self.data.take(), &mut self.lease);
                 Err(e)
             }
         }
@@ -98,8 +115,7 @@ impl<T: TlsStream> Drop for FtpReader<T> {
         if !self.finalized {
             // 途中で drop された（部分読み・キャンセル等）。データ接続を閉じ、制御チャネルの
             // 同期ずれを避けるため poison して中途セッションをプールへ返さない。
-            self.data.take();
-            self.lease.poison();
+            discard(self.data.take(), &mut self.lease);
         }
     }
 }
@@ -173,8 +189,7 @@ impl<T: TlsStream> FtpWriter<T> {
     /// 中途アップロードを破棄する（キャンセル・I/O 失敗時）。セッションを再利用させない。
     fn abort(&mut self) {
         self.finalized = true;
-        self.data.take();
-        self.lease.poison();
+        discard(self.data.take(), &mut self.lease);
     }
 }
 
@@ -221,5 +236,159 @@ impl<T: TlsStream> Drop for FtpWriter<T> {
                 log::warn!("FTP upload finalize on drop failed: {e}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::credential::Credential;
+    use crate::infrastructure::cert_tofu::{CertMode, TrustedCertsStore};
+    use crate::infrastructure::ftp_filesystem::session::establish;
+    use std::io::{BufRead, BufReader};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    /// 制御ソケットの読み取り上限。これより十分短く終われば「応答を待っていない」。
+    const OP_TIMEOUT: Duration = Duration::from_secs(20);
+    /// 中断がこれ以上かかったら、捨てるセッションの完了応答を待っている。
+    const ABORT_BUDGET: Duration = Duration::from_secs(5);
+
+    /// 転送を始めたきり**完了応答（226）を返さない** FTP サーバー。
+    ///
+    /// ログインと EPSV・`RETR` / `STOR` の 150 までは普通に答え、ダウンロードなら本文の一部を
+    /// 送ってデータ接続を開けたままにする。`stop` が送られるまで両ソケットを持ち続けるので、
+    /// クライアントが応答を待てば `OP_TIMEOUT` まで止まる。
+    fn silent_server() -> (u16, mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+        let control = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = control.local_addr().unwrap().port();
+        let (stop_tx, stop_rx) = mpsc::channel::<()>();
+        let handle = std::thread::spawn(move || {
+            let (socket, _) = control.accept().unwrap();
+            let mut writer = socket.try_clone().unwrap();
+            let mut reader = BufReader::new(socket);
+            let mut data_listener: Option<TcpListener> = None;
+            let mut held: Vec<TcpStream> = Vec::new();
+            writer.write_all(b"220 ready\r\n").unwrap();
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let verb = line
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_uppercase();
+                let reply = match verb.as_str() {
+                    "USER" => "331 password\r\n".to_string(),
+                    "PASS" => "230 logged in\r\n".to_string(),
+                    "EPSV" => {
+                        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                        let dport = listener.local_addr().unwrap().port();
+                        data_listener = Some(listener);
+                        format!("229 Entering Extended Passive Mode (|||{dport}|)\r\n")
+                    }
+                    "RETR" | "STOR" => {
+                        writer
+                            .write_all(b"150 opening data connection\r\n")
+                            .unwrap();
+                        let (mut data, _) = data_listener.take().unwrap().accept().unwrap();
+                        if verb == "RETR" {
+                            data.write_all(b"partial").unwrap();
+                        }
+                        held.push(data);
+                        // 完了応答は返さない。止めの合図まで黙って待つ。
+                        let _ = stop_rx.recv();
+                        break;
+                    }
+                    _ => "200 ok\r\n".to_string(),
+                };
+                writer.write_all(reply.as_bytes()).unwrap();
+            }
+            drop(held);
+        });
+        (port, stop_tx, handle)
+    }
+
+    fn connect(port: u16) -> SessionLease<FtpSession> {
+        let dir = tempfile::tempdir().unwrap();
+        let trusted = Arc::new(TrustedCertsStore::with_path(dir.path().join("certs.json")));
+        let credential = Credential::UsernamePassword {
+            username: "tester".to_string(),
+            domain: None,
+            password: "secret".to_string(),
+        };
+        let (session, _) = establish(
+            "127.0.0.1",
+            port,
+            "tester",
+            Some(&credential),
+            false,
+            trusted,
+            Duration::from_secs(5),
+            OP_TIMEOUT,
+            CertMode::Strict,
+            true,
+        )
+        .expect("フェイクサーバーへ接続できる");
+        SessionLease::detached(session)
+    }
+
+    /// 途中まで読んだダウンロードを drop しても、完了応答を待たない（#2767）。
+    ///
+    /// suppaftp 12 の `TransferStream` は drop で応答を読むので、[`discard`] を通さずに
+    /// 落とすと `OP_TIMEOUT`（20 秒）止まってこのテストが落ちる。
+    #[test]
+    fn dropping_a_partial_download_does_not_wait_for_the_reply() {
+        let (port, stop, server) = silent_server();
+        let lease = connect(port);
+        let data = lease
+            .get()
+            .with(|ftp| ftp.retr_as_stream("file.bin"))
+            .expect("RETR が 150 で始まる");
+        let mut reader = FtpReader::new(data, lease);
+        let mut buf = [0u8; 7];
+        reader.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"partial", "前提: 本文の一部を受け取ってから中断する");
+
+        let started = Instant::now();
+        drop(reader);
+        let elapsed = started.elapsed();
+        let _ = stop.send(());
+        server.join().unwrap();
+        assert!(
+            elapsed < ABORT_BUDGET,
+            "ダウンロードの中断に {elapsed:?} かかった（完了応答を待っている）"
+        );
+    }
+
+    /// キャンセルしたアップロードも、完了応答を待たずに中断エラーを返す（#2767）。
+    #[test]
+    fn cancelling_an_upload_does_not_wait_for_the_reply() {
+        let (port, stop, server) = silent_server();
+        let lease = connect(port);
+        let data = lease
+            .get()
+            .with(|ftp| ftp.put_with_stream("file.bin"))
+            .expect("STOR が 150 で始まる");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut writer = FtpWriter::new(data, lease, None, Some(cancel.clone()));
+        writer.write_all(b"partial").unwrap();
+        cancel.store(true, Ordering::Relaxed);
+
+        let started = Instant::now();
+        let result = writer.write(b"more");
+        drop(writer);
+        let elapsed = started.elapsed();
+        let _ = stop.send(());
+        server.join().unwrap();
+        assert!(result.is_err(), "キャンセル後の write は中断エラーになる");
+        assert!(
+            elapsed < ABORT_BUDGET,
+            "アップロードの中断に {elapsed:?} かかった（完了応答を待っている）"
+        );
     }
 }
