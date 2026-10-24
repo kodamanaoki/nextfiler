@@ -34,14 +34,6 @@
 //!    下の「同名の区別」で `SeaDrive (admin)` のようにアカウント別フォルダー名が添えられる（複数アカウントは
 //!    未実測）。
 //!
-//! ## 同名の区別（#2553）
-//!
-//! 表示名が同じ行（大小無視）が複数あると、ツリーでも一覧でも見分けがつかない。区別はクライアントの
-//! 責務で Explorer も同名を並べるが、ここでは同名グループの中だけ、区別がつく最短のパス片を ` (…)` で
-//! 添える（[`disambiguate_duplicate_names`]）。グループ全員に共通する末尾の要素は外す
-//! （`pCloud - Photos` の `C:\a\Photos` / `D:\b\Photos` は `(a)` / `(b)`）。衝突しない行の名前は変えない。
-//! 表示名は同一性に使われない（ツリーは `VirtualPath`、一覧の再読込はパス優先で復元する）ので、
-//! 名前が変わっても展開・選択の状態は飛ばない。
 //! 2. **Dropbox の `info.json`**（補助）: Dropbox は Cloud Files に乗らない版があるため、
 //!    `info.json` の `personal` / `business` を読む。保存先は公式に `%LOCALAPPDATA%\Dropbox\` と
 //!    `%APPDATA%\Dropbox\` の 2 通りあるので両方を読む（同じパスは併合で 1 件になる）。
@@ -87,6 +79,15 @@
 //!    設定でナビゲーションペインへの表示を切ると登録ごと消え、出せない。暗号化された同期設定
 //!    （`megaclient_syncconfig_*`）と難読化された `MEGAsync.cfg` は読まない。
 //!
+//! ## 同名の区別（#2553）
+//!
+//! 表示名が同じ行（大小無視）が複数あると、ツリーでも一覧でも見分けがつかない。区別はクライアントの
+//! 責務で Explorer も同名を並べるが、ここでは同名グループの中だけ、区別がつく最短のパス片を ` (…)` で
+//! 添える（[`disambiguate_duplicate_names`]）。グループ全員に共通する末尾の要素は外す
+//! （`pCloud - Photos` の `C:\a\Photos` / `D:\b\Photos` は `(a)` / `(b)`）。衝突しない行の名前は変えない。
+//! 表示名は同一性に使われない（ツリーは `VirtualPath`、一覧の再読込はパス優先で復元する）ので、
+//! 名前が変わっても展開・選択の状態は飛ばない。
+//!
 //! ## UI スレッドを止めない
 //!
 //! ネットワーク越し（UNC・マップされたネットワークドライブ）の同期ルートは存在確認をせず除外する
@@ -99,6 +100,7 @@ use crate::domain::file_system::{FileItem, FileType};
 use crate::infrastructure::drives_root_filesystem::with_fail_critical_errors;
 use crate::infrastructure::network_path::is_network_path;
 use crate::infrastructure::registry::{RegKey, enum_subkeys};
+use crate::infrastructure::shell_new::expand_env;
 use crate::infrastructure::user_sid::current_user_sid;
 use std::path::{Path, PathBuf};
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
@@ -768,7 +770,7 @@ pub(crate) fn mega_folders(
             if e.ns_default.as_deref() != Some(MEGA_NAMESPACE_TAG) {
                 return None;
             }
-            let icon = PathBuf::from(e.icon?);
+            let icon = icon_file_path(&e.icon?);
             let is_mega_exe = icon
                 .file_name()
                 .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(MEGA_EXE_NAME));
@@ -795,6 +797,17 @@ pub(crate) fn mega_folders(
         .collect()
 }
 
+/// `DefaultIcon` の値（`"C:\…\a.exe",0` のような引用符・アイコン番号付きの形も）からファイルの
+/// パスを取り出す（純関数）。実測 6.7.0 は素のパスだが、書き方は版で変わりうる。
+fn icon_file_path(raw: &str) -> PathBuf {
+    let s = raw.trim();
+    let s = match s.rsplit_once(',') {
+        Some((head, index)) if index.trim().trim_start_matches('-').parse::<u32>().is_ok() => head,
+        _ => s,
+    };
+    PathBuf::from(s.trim().trim_matches('"'))
+}
+
 /// MEGA がサインイン中（または、サインインしたまま終了した）か（純関数）。`names` はデータフォルダー
 /// （`%LOCALAPPDATA%\Mega Limited\MEGAsync`）のファイル名。
 ///
@@ -802,14 +815,16 @@ pub(crate) fn mega_folders(
 /// サインイン中と、サインインしたまま終了した後にあり、サインアウトで消える（サインインし直すと別の
 /// セッション名で戻る）。`megaclient_statecache16_prefs.db` はどの状態でも残る。そこで、`status_` が
 /// あれば真、無くて `prefs` があれば偽、どちらも無ければ（未起動・形式の変更で見分けられない）真に
-/// 倒す。`16` は DB の形式の番号なので固定しない。
+/// 倒す。`16` は DB の形式の番号なので固定しない（番号の直後の区切りで位置を固定して見る）。
 pub(crate) fn mega_signed_in<S: AsRef<str>>(names: &[S]) -> bool {
     let cache = |n: &str| {
         let n = n.to_ascii_lowercase();
         let rest = n
             .strip_prefix("megaclient_statecache")?
-            .strip_suffix(".db")?;
-        Some((rest.contains("_status_"), rest.ends_with("_prefs")))
+            .strip_suffix(".db")?
+            .trim_start_matches(|c: char| c.is_ascii_digit())
+            .strip_prefix('_')?;
+        Some((rest.starts_with("status_"), rest == "prefs"))
     };
     let flags: Vec<(bool, bool)> = names.iter().filter_map(|n| cache(n.as_ref())).collect();
     flags.iter().any(|&(status, _)| status) || !flags.iter().any(|&(_, prefs)| prefs)
@@ -821,6 +836,32 @@ pub(crate) fn mega_signed_in<S: AsRef<str>>(names: &[S]) -> bool {
 /// 同期の削除で消す（ペインへの表示を設定で切っていると登録が無く、出せない）。一時停止・終了・
 /// サインアウトでは消えないので、サインアウト中は [`mega_signed_in`] で落とす。
 fn mega_roots() -> Vec<SyncedFolder> {
+    let read = |sub: &str, name: &str| {
+        RegKey::open(HKEY_CURRENT_USER, sub).and_then(|k| k.read_string(name))
+    };
+    // NameSpace には他アプリの登録も並ぶので、目印が `MEGA` の登録だけ CLSID 側を開く。
+    // `DefaultIcon` / `TargetFolderPath` は REG_EXPAND_SZ でありうるので展開してから渡す。
+    let entries: Vec<MegaPaneEntry> = enum_subkeys(HKEY_CURRENT_USER, NAV_PANE_NAMESPACE_KEY)
+        .into_iter()
+        .filter_map(|clsid| {
+            let ns_default = read(&format!(r"{NAV_PANE_NAMESPACE_KEY}\{clsid}"), "")
+                .filter(|v| v == MEGA_NAMESPACE_TAG)?;
+            let class = format!(r"Software\Classes\CLSID\{clsid}");
+            Some(MegaPaneEntry {
+                ns_default: Some(ns_default),
+                sync_name: read(&class, ""),
+                icon: read(&format!(r"{class}\DefaultIcon"), "").map(|v| expand_env(&v)),
+                target: read(
+                    &format!(r"{class}\Instance\InitPropertyBag"),
+                    "TargetFolderPath",
+                )
+                .map(|v| expand_env(&v)),
+            })
+        })
+        .collect();
+    if entries.is_empty() {
+        return Vec::new();
+    }
     let data_names: Vec<String> = std::env::var_os("LOCALAPPDATA")
         .map(|d| PathBuf::from(d).join("Mega Limited").join("MEGAsync"))
         .and_then(|d| std::fs::read_dir(d).ok())
@@ -833,24 +874,6 @@ fn mega_roots() -> Vec<SyncedFolder> {
     if !mega_signed_in(&data_names) {
         return Vec::new();
     }
-    let entries = enum_subkeys(HKEY_CURRENT_USER, NAV_PANE_NAMESPACE_KEY)
-        .into_iter()
-        .map(|clsid| {
-            let read = |sub: &str, name: &str| {
-                RegKey::open(HKEY_CURRENT_USER, sub).and_then(|k| k.read_string(name))
-            };
-            let class = format!(r"Software\Classes\CLSID\{clsid}");
-            MegaPaneEntry {
-                ns_default: read(&format!(r"{NAV_PANE_NAMESPACE_KEY}\{clsid}"), ""),
-                sync_name: read(&class, ""),
-                icon: read(&format!(r"{class}\DefaultIcon"), ""),
-                target: read(
-                    &format!(r"{class}\Instance\InitPropertyBag"),
-                    "TargetFolderPath",
-                ),
-            }
-        })
-        .collect();
     mega_folders(entries, Path::is_file)
 }
 
@@ -1772,6 +1795,30 @@ mod tests {
         );
     }
 
+    /// `DefaultIcon` が引用符・アイコン番号付きで書かれても本体を見つける（版で書き方が変わりうる）。
+    #[test]
+    fn mega_folders_accepts_quoted_icon_with_index() {
+        for icon in [
+            format!("\"{MEGA_EXE}\",0"),
+            format!("{MEGA_EXE},-101"),
+            format!(" \"{MEGA_EXE}\" "),
+        ] {
+            let mut seen = Vec::new();
+            let got = mega_folders(
+                vec![MegaPaneEntry {
+                    icon: Some(icon.clone()),
+                    ..mega_entry(Some("MEGA"), r"C:\Users\a\Documents\MEGA")
+                }],
+                |p| {
+                    seen.push(p.to_path_buf());
+                    true
+                },
+            );
+            assert_eq!(got.len(), 1, "{icon}");
+            assert_eq!(seen, vec![PathBuf::from(MEGA_EXE)], "{icon}");
+        }
+    }
+
     /// 実測（6.7.0）のサインイン中・サインインしたまま終了の形。
     #[test]
     fn mega_signed_in_when_session_status_cache_exists() {
@@ -1809,6 +1856,14 @@ mod tests {
                 "megaclient_statecache16_status_x.db-wal"
             ]),
             "WAL だけでは数えない"
+        );
+        assert!(
+            !mega_signed_in(&[
+                "megaclient_statecache16_prefs.db",
+                "megaclient_statecache16_ab_status_cd.db",
+                "megaclient_statecache16_x_prefs.db",
+            ]),
+            "セッション名の中の `_status_` / `_prefs` は数えない（位置は番号の直後で固定）"
         );
     }
 
