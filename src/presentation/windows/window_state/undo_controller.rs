@@ -1921,8 +1921,8 @@ fn history_tag_changes(
                 })
             })
             .collect();
-        // フラット ID のクラウドへ戻した配下は、作り直されて ID が変わる（#2531）。頂点の
-        // 付け替えでは動かないので、ジョブが控えた配下の着地を足す。
+        // フラット ID のクラウド（#2531）・MEGA（#2764）へ戻した配下は、作り直されて ID・ハンドルが
+        // 変わる。頂点の付け替えでは直らないので、ジョブが控えた配下の着地を足す。
         landings.extend(tag_follow::descendant_flat_landings(
             &entry.tag_changes,
             info.descendant_items.values().flatten(),

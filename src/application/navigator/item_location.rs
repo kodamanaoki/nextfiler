@@ -500,7 +500,9 @@ pub fn relanded_flat_id_key(old_key: &str, planned: &Path, actual: &Path) -> Opt
 ///
 /// `planned` は記録上の着地（`/<連鎖>/<旧ハンドル>`）で、`old_key` の境界パスと一致したときだけ
 /// その項目の旧キーとみなす。`actual` の最後の区間がハンドルの形でない（名前の形の合成パス
-/// `/<連鎖>/report.txt`＝引き直せなかった着地）なら `None`。
+/// `/<連鎖>/report.txt`＝引き直せなかった着地）なら `None`。ただし `Makefile` のような 8 文字
+/// 英数字の名前はハンドルと形で区別できない——実績がハンドルで返る経路（ジョブが `landed_identity`
+/// で引き直す。引けなければ `log::error!` を出す）であることは呼び出し側が前提にしている。
 pub fn relanded_handle_key(old_key: &str, planned: &Path, actual: &Path) -> Option<String> {
     let old = VirtualPath::from_string(old_key);
     if !matches!(old, VirtualPath::Mega { .. }) || old.fs_boundary_path() != planned {

@@ -451,6 +451,9 @@ fn landing_tops(
             }
             // MEGA へ作り直した着地（#2764）。キーはハンドルの連鎖で、頂点が未タグでも配下の
             // キーの祖先から旧ハンドルのキーを見つけて、実績の新しいハンドルのキーへ付け替える。
+            // 配下は自分の着地（`descendant_flat_landings`）が最長一致で勝つ。自分の着地の無い
+            // 配下は頂点の接頭辞差し替えになり、子も作り直されているので実在しないキーのまま
+            // （旧キーに残しても同じく残骸で、直す材料が無い）。
             // 名前の改名分岐へは進めない（MEGA の改名ではキーが変わらない）。
             let mega = changes.iter().filter_map(|c| side.key(c)).find_map(|key| {
                 key_and_ancestors(key).find_map(|a| {
@@ -2142,6 +2145,24 @@ mod tests {
         );
     }
 
+    /// 入れ子の頂点が両方当たるときは、着地の並び順によらず計画上の頂点が長い方で付け替える
+    /// （#2764 で先着から最長一致へ変えた）。落ちる条件: 先に並んだ頂点が勝つ。
+    #[test]
+    fn retarget_move_landings_prefers_the_longest_top_regardless_of_order() {
+        let changes = vec![moved(r"C:\s\a\b\f.txt", r"C:\d\a\b\f.txt")];
+        let outer = move_landing(r"C:\s\a", r"C:\s\a (2)");
+        let inner = move_landing(r"C:\s\a\b", r"C:\s\a\b (2)");
+        let expected = vec![moved(r"C:\s\a\b (2)\f.txt", r"C:\d\a\b\f.txt")];
+        assert_eq!(
+            retarget_move_landings(&changes, &[outer.clone(), inner.clone()], false),
+            expected
+        );
+        assert_eq!(
+            retarget_move_landings(&changes, &[inner, outer], false),
+            expected
+        );
+    }
+
     /// #2499: 親が変わった着地・記録に頂点の見つからない着地は直さない（記録どおり）。フラット ID の
     /// クラウドの着地は実績の ID で直る（下のテスト。#2508）。
     #[test]
@@ -3660,22 +3681,28 @@ mod tests {
         );
     }
 
-    /// 頂点が未タグで配下だけにタグがあるときは、配下のキーの祖先から旧ハンドルの頂点を見つけて
-    /// 付け替える（配下の着地が無いときの次善）。
-    /// 落ちる条件: 頂点を祖先から探さない（変更に頂点自身のキーが無いと見つからない）。
+    /// 頂点が未タグで配下だけにタグがあっても、配下は自分の着地で新しいハンドルのキーへ付け替わる。
+    /// 頂点の着地は配下のキーの祖先として見つかるが、最長一致で配下自身の着地が勝つ。
+    /// 落ちる条件: 頂点の接頭辞差し替えが勝って `…/NEWTOP01/FILE0002`（実在しないキー）になる。
     #[test]
-    fn undo_relands_an_untagged_mega_top_through_a_descendant_key() {
+    fn undo_relands_a_descendant_of_an_untagged_mega_top_on_its_own_handle() {
         let changes = vec![TagKeyChange::Moved {
             from: format!("{MEGA_SUB}/FILE0002"),
             to: url(r"D:\out\Sub\a.txt"),
             tags: Vec::new(),
         }];
-        let landings = [move_landing("/DIRA0001/SUBC0003", "/DIRA0001/NEWTOP01")];
+        let reverse = [descendant(
+            r"D:\out\Sub\a.txt",
+            "/DIRA0001/NEWTOP01/NEWFIL01",
+            &["Sub"],
+        )];
+        let mut landings = vec![move_landing("/DIRA0001/SUBC0003", "/DIRA0001/NEWTOP01")];
+        landings.extend(descendant_flat_landings(&changes, &reverse, false));
 
         assert_eq!(
             retarget_move_landings(&changes, &landings, false),
             vec![TagKeyChange::Moved {
-                from: flat_key("mega://me@example.com/DIRA0001/NEWTOP01/FILE0002"),
+                from: flat_key("mega://me@example.com/DIRA0001/NEWTOP01/NEWFIL01"),
                 to: url(r"D:\out\Sub\a.txt"),
                 tags: Vec::new(),
             }]
