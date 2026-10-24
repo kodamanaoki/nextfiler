@@ -376,6 +376,10 @@ mod tests {
             Some(PlaceholderVisual::NoFilterMatch)
         );
         assert_eq!(
+            resolve(0, true, true, &ViewPlaceholder::NoDeviceStorage),
+            Some(PlaceholderVisual::FilterAwaitingMetadata)
+        );
+        assert_eq!(
             resolve(1, false, false, &ViewPlaceholder::NoDeviceStorage),
             None
         );
