@@ -362,6 +362,45 @@ mod tests {
         assert_eq!(rows[0].location, r"D:\dest");
     }
 
+    /// ID 型の宛先（Google Drive / Box / MEGA。境界パスの末尾が ID）へのコピー・移動の対象列は、
+    /// 記録した出所での名前（#2789）。
+    ///
+    /// 落ちる条件: 対象列を宛先パスの末尾から作る（`abc123` が出る）。
+    #[test]
+    fn target_text_of_a_transfer_into_an_id_based_cloud_uses_the_recorded_name() {
+        let cloud: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let items = vec![(
+            PathBuf::from(r"C:\w\report.pdf"),
+            PathBuf::from("gdrive://abc123"),
+        )];
+        let src_names: std::collections::HashMap<PathBuf, String> =
+            [(PathBuf::from(r"C:\w\report.pdf"), "report.pdf".to_string())].into();
+        let copy = OperationRecord::Copy {
+            src_fs: fs(),
+            dest_fs: cloud.clone(),
+            dest_dir: PathBuf::from("gdrive://root"),
+            items: items.clone(),
+            placements: Default::default(),
+            descendant_landings: Default::default(),
+            src_names: src_names.clone(),
+        };
+        let moved = OperationRecord::Move {
+            src_fs: fs(),
+            dest_fs: cloud,
+            dest_dir: PathBuf::from("gdrive://root"),
+            items,
+            src_parent: PathBuf::from(r"C:\w"),
+            placements: Default::default(),
+            undo_placements: Default::default(),
+            acl_snapshots: Vec::new(),
+            verify: false,
+            src_names,
+        };
+        let rows = history_rows(&[entry(1, 0, copy), entry(2, 0, moved)], &labels());
+        assert_eq!(rows[0].target, "report.pdf");
+        assert_eq!(rows[1].target, "report.pdf");
+    }
+
     #[test]
     fn selection_verdict_requires_blockers() {
         // 古い順: 0 = a→b、1 = 無関係、2 = b の移動（0 を塞ぐ）、3 = Opaque。

@@ -3798,6 +3798,68 @@ fn names_at_src(
         .collect()
 }
 
+/// Copy / Move の Undo が投入する項目列（#2789）。Copy は生成した宛先群（ごみ箱送り）、Move は
+/// 宛先群を記録した戻し先の配置つき（戻し転送, #2030）。どちらも進捗の名前は [`names_at_dest`]。
+/// 転送以外の記録は空。
+fn undo_transfer_sources(record: &OperationRecord) -> Vec<TransferSource> {
+    match record {
+        OperationRecord::Copy {
+            dest_fs,
+            items,
+            placements,
+            src_names,
+            ..
+        } => TransferSource::all_from(
+            dests_of(items),
+            names_at_dest(dest_fs, items, placements, src_names),
+            dest_fs,
+        ),
+        // 戻し転送の出所は「生成物のある宛先 FS」で 1 つ（レコードが可逆＝単一 FS の
+        // 転送であることは `build_transfer_record` が保証している, #1644）。
+        OperationRecord::Move {
+            dest_fs,
+            items,
+            placements,
+            undo_placements,
+            src_names,
+            ..
+        } => placed_sources(
+            dests_of(items),
+            names_at_dest(dest_fs, items, placements, src_names),
+            dest_fs,
+            undo_placements,
+        ),
+        _ => Vec::new(),
+    }
+}
+
+/// Copy / Move の Redo が投入する項目列（#2789）。出所群を前向きの配置つきで（#1645）、進捗の名前は
+/// [`names_at_src`]。転送以外の記録は空。
+fn redo_transfer_sources(record: &OperationRecord) -> Vec<TransferSource> {
+    match record {
+        OperationRecord::Copy {
+            src_fs,
+            items,
+            placements,
+            src_names,
+            ..
+        }
+        | OperationRecord::Move {
+            src_fs,
+            items,
+            placements,
+            src_names,
+            ..
+        } => placed_sources(
+            srcs_of(items),
+            names_at_src(src_fs, items, src_names),
+            src_fs,
+            placements,
+        ),
+        _ => Vec::new(),
+    }
+}
+
 impl OperationRecord {
     /// Copy / Move の項目ごとの宛先での表示名（#2789。[`names_at_dest`]）。取り消し履歴の対象列が
     /// 使う。転送以外の記録は `None`。
@@ -5191,39 +5253,17 @@ impl UndoController {
             }
             // Copy の Undo: 生成した dest 群を宛先 FS のごみ箱へ送る（#560）。クラウドの宛先は
             // サーバー側のごみ箱（#2781。記録は戻せるごみ箱の FS にしか作られない）。
-            OperationRecord::Copy {
-                dest_fs,
-                items,
-                placements,
-                src_names,
-                ..
-            } => {
-                // 進捗の名前は記録から（#2789）。クラウドの宛先はパスの末尾が ID。
-                let names = names_at_dest(dest_fs, items, placements, src_names);
-                jm.request_delete_items(
-                    TransferSource::all_from(dests_of(items), names, dest_fs),
-                    hwnd,
-                )
+            record @ OperationRecord::Copy { .. } => {
+                jm.request_delete_items(undo_transfer_sources(record), hwnd)
             }
             // Move の Undo: dest 群を出所の親（src_parent）へ戻す（#560/#542）。
-            OperationRecord::Move {
+            record @ OperationRecord::Move {
                 src_fs,
-                dest_fs,
-                items,
                 src_parent,
-                placements,
-                undo_placements,
                 acl_snapshots,
-                src_names,
                 ..
             } => {
-                let dests = dests_of(items);
-                // 進捗の名前は記録から（#2789）。クラウドの宛先はパスの末尾が ID。
-                let names = names_at_dest(dest_fs, items, placements, src_names);
-                // 戻し転送の出所は「生成物のある宛先 FS」で 1 つ（レコードが可逆＝単一 FS の
-                // 転送であることは `build_transfer_record` が保証している, #1644）。
-                //
-                // **項目ごとの戻し先を載せる**（#2030）。降下集約（#1984）で階層に散っていた
+                // **項目ごとの戻し先を載せる**（#2030。`undo_transfer_sources`）。降下集約（#1984）で階層に散っていた
                 // ものを集めた move は、これが無いと n 件を `src_parent` の直下へ畳んだ名前の
                 // まま吐き出す。`rel_dir` は転送側の `ensure_dest_subdir` が中間フォルダーへ
                 // 起こすので、戻し転送の仕組みそのものは 1 行も変えなくてよい。降下を含まない
@@ -5233,7 +5273,7 @@ impl UndoController {
                 // 前向きの転送のあとに設定を変えた利用者の Undo が、戻したついでに権限を
                 // 別の状態へ書き換えることになる。
                 jm.request_move_items(
-                    placed_sources(dests, names, dest_fs, undo_placements),
+                    undo_transfer_sources(record),
                     src_parent.clone(),
                     src_fs.clone(),
                     hwnd,
@@ -5438,21 +5478,10 @@ impl UndoController {
                 hwnd,
             ),
             // Copy の Redo: src 群を dest_dir へ**同じ配置で**再コピー（#1645）。
-            OperationRecord::Copy {
-                src_fs,
-                dest_fs,
-                dest_dir,
-                items,
-                placements,
-                src_names,
-                ..
+            record @ OperationRecord::Copy {
+                dest_fs, dest_dir, ..
             } => jm.request_copy_items(
-                placed_sources(
-                    srcs_of(items),
-                    names_at_src(src_fs, items, src_names),
-                    src_fs,
-                    placements,
-                ),
+                redo_transfer_sources(record),
                 dest_dir.clone(),
                 dest_fs.clone(),
                 hwnd,
@@ -5460,22 +5489,13 @@ impl UndoController {
                 policy.behavior(copy_acl, false),
             ),
             // Move の Redo: src 群を dest_dir へ同じ配置で再移動。
-            OperationRecord::Move {
-                src_fs,
+            record @ OperationRecord::Move {
                 dest_fs,
                 dest_dir,
-                items,
-                placements,
                 verify,
-                src_names,
                 ..
             } => jm.request_move_items(
-                placed_sources(
-                    srcs_of(items),
-                    names_at_src(src_fs, items, src_names),
-                    src_fs,
-                    placements,
-                ),
+                redo_transfer_sources(record),
                 dest_dir.clone(),
                 dest_fs.clone(),
                 hwnd,
@@ -9235,6 +9255,260 @@ mod tests {
             Some(clean_info()),
         );
         assert!(matches!(rec, OperationRecord::Opaque { .. }));
+    }
+
+    // ─── #2789 転送の Undo / Redo の進捗と履歴の対象に出す名前 ──────────────
+
+    /// 出所 1 件（表示名つき）を `dest_path` へ運んだ転送の文脈と実績。ID 型の FS なら境界パスの
+    /// 末尾は ID。
+    fn named_transfer(
+        is_move: bool,
+        src_fs: Arc<dyn FileSystem>,
+        src: &str,
+        name: &str,
+        dest_fs: Arc<dyn FileSystem>,
+        dest_path: &str,
+    ) -> (PendingTransfer, TransferUndoInfo) {
+        let source = TransferSource::all_from(vec![PathBuf::from(src)], vec![name.into()], &src_fs)
+            .remove(0);
+        let pt = PendingTransfer::from_sources(
+            is_move,
+            &[source],
+            dest_fs,
+            PathBuf::from("dest-root"),
+            Some(PathBuf::from("src-root")),
+        );
+        let info = TransferUndoInfo {
+            items: vec![(PathBuf::from(src), PathBuf::from(dest_path))],
+            clean: true,
+            ..Default::default()
+        };
+        (pt, info)
+    }
+
+    fn source_names(sources: &[TransferSource]) -> Vec<&str> {
+        sources.iter().map(|s| s.name.as_str()).collect()
+    }
+
+    /// ID 型の宛先（Google Drive / Box / MEGA 相当。境界パスの末尾が ID）へのコピーの Undo は、
+    /// 進捗にも取り消し履歴の対象にも出所での名前を出す。成功・途中失敗の両方の記録で。
+    ///
+    /// 落ちる条件: 名前を宛先パスの末尾から作る（`abc123` が出る）、または投入時の名前を記録へ
+    /// 写さない。
+    #[test]
+    fn copy_into_an_id_based_cloud_names_the_item_by_its_source_name() {
+        let transfer = || {
+            named_transfer(
+                false,
+                local_fs(),
+                r"C:\src\report.pdf",
+                "report.pdf",
+                trash_restorable_cloud_fs(),
+                "gdrive://abc123",
+            )
+        };
+        let (pt, info) = transfer();
+        let whole = build_transfer_record(pt, Some(info));
+        let (pt, info) = transfer();
+        let partial = build_partial_transfer_record(pt, Some(info))
+            .expect("途中失敗でも完了済みの分は記録される");
+        for rec in [whole, partial] {
+            assert!(matches!(rec, OperationRecord::Copy { .. }));
+            assert_eq!(source_names(&undo_transfer_sources(&rec)), ["report.pdf"]);
+            assert_eq!(rec.transfer_dest_names(), Some(vec!["report.pdf".into()]));
+        }
+    }
+
+    /// ID 型の宛先への移動の Undo（戻し転送）も、進捗に出所での名前を出す。
+    ///
+    /// 落ちる条件: 戻し転送の項目列を宛先パスの末尾から名付ける（`placed_sources` が
+    /// `file_names(&dests)` を使っていた形）。
+    #[test]
+    fn undo_of_a_move_into_an_id_based_cloud_names_the_item_by_its_source_name() {
+        let (pt, info) = named_transfer(
+            true,
+            local_fs(),
+            r"C:\src\report.pdf",
+            "report.pdf",
+            trash_restorable_cloud_fs(),
+            "gdrive://abc123",
+        );
+        let rec = build_transfer_record(pt, Some(info));
+        assert!(matches!(rec, OperationRecord::Move { .. }));
+        assert_eq!(source_names(&undo_transfer_sources(&rec)), ["report.pdf"]);
+        assert_eq!(rec.transfer_dest_names(), Some(vec!["report.pdf".into()]));
+    }
+
+    /// 出所が ID 型（クラウド→ローカル）の転送の Redo は出所での名前を出す。宛先がローカルなら
+    /// Undo と履歴は宛先パスの末尾——衝突回避の別名（`photo (2).jpg`）はそこにしか現れない。
+    ///
+    /// 落ちる条件: Redo の項目列を出所パスの末尾から名付ける（`srcid` が出る）、または宛先が
+    /// ローカルでも記録の名前を優先する（別名が元の名前に化ける）。
+    #[test]
+    fn redo_from_an_id_based_cloud_names_the_item_by_its_source_name() {
+        for is_move in [false, true] {
+            let (pt, info) = named_transfer(
+                is_move,
+                trash_restorable_cloud_fs(),
+                "gdrive://srcid",
+                "photo.jpg",
+                local_fs(),
+                r"C:\dst\photo (2).jpg",
+            );
+            let rec = build_transfer_record(pt, Some(info));
+            assert!(!matches!(rec, OperationRecord::Opaque { .. }));
+            assert_eq!(source_names(&redo_transfer_sources(&rec)), ["photo.jpg"]);
+            assert_eq!(
+                source_names(&undo_transfer_sources(&rec)),
+                ["photo (2).jpg"]
+            );
+            assert_eq!(
+                rec.transfer_dest_names(),
+                Some(vec!["photo (2).jpg".into()])
+            );
+        }
+    }
+
+    /// 降下集約（#1984）で展開された項目は、投入時の名前（キーが展開前のフォルダー）では引けない
+    /// ので、展開時に FS が返した実名（`DescendOrigin::name`）を使う。
+    ///
+    /// 落ちる条件: 記録の名前を投入時の表だけから引く（展開した子が ID で出る）。
+    #[test]
+    fn a_descended_item_is_named_by_its_origin_name() {
+        let (mut pt, mut info) = named_transfer(
+            false,
+            trash_restorable_cloud_fs(),
+            "gdrive://folder",
+            "folder",
+            trash_restorable_cloud_fs(),
+            "gdrive://landed",
+        );
+        pt.descended = true;
+        info.items = vec![(
+            PathBuf::from("gdrive://child"),
+            PathBuf::from("gdrive://landed"),
+        )];
+        info.descended_placements.insert(
+            PathBuf::from("gdrive://child"),
+            DescendedPlacement {
+                dest_name: None,
+                dest_rel_dir: Vec::new(),
+                origin: Some(crate::domain::file_system::DescendOrigin {
+                    rel_dir: vec!["folder".into()],
+                    name: "child.txt".into(),
+                }),
+                top_src: PathBuf::from("gdrive://folder"),
+            },
+        );
+        let rec = build_transfer_record(pt, Some(info));
+        assert_eq!(rec.transfer_dest_names(), Some(vec!["child.txt".into()]));
+        assert_eq!(source_names(&redo_transfer_sources(&rec)), ["child.txt"]);
+    }
+
+    /// ローカルの 2 件を ID 型の宛先へ運んだコピー / 移動の記録。
+    fn two_items_into_cloud(is_move: bool) -> OperationRecord {
+        let src_fs = local_fs();
+        let sources = TransferSource::all_from(
+            vec![
+                PathBuf::from(r"C:\src\a.txt"),
+                PathBuf::from(r"C:\src\b.txt"),
+            ],
+            vec!["a.txt".into(), "b.txt".into()],
+            &src_fs,
+        );
+        let pt = PendingTransfer::from_sources(
+            is_move,
+            &sources,
+            trash_restorable_cloud_fs(),
+            PathBuf::from("dest-root"),
+            Some(PathBuf::from(r"C:\src")),
+        );
+        let info = TransferUndoInfo {
+            items: vec![
+                (
+                    PathBuf::from(r"C:\src\a.txt"),
+                    PathBuf::from("gdrive://ida"),
+                ),
+                (
+                    PathBuf::from(r"C:\src\b.txt"),
+                    PathBuf::from("gdrive://idb"),
+                ),
+            ],
+            clean: true,
+            ..Default::default()
+        };
+        build_transfer_record(pt, Some(info))
+    }
+
+    /// 分けた記録（済んだ側, 残る側）の対象の名前。
+    fn partial_names(outcome: HistoryOutcome) -> (Option<Vec<String>>, Option<Vec<String>>) {
+        let HistoryOutcome::Partial { done, rest } = outcome else {
+            panic!("分かれるべき");
+        };
+        (
+            done.record.transfer_dest_names(),
+            rest.record.transfer_dest_names(),
+        )
+    }
+
+    /// 途中で止まった Undo で記録を分けても、名前は項目と一緒に両側へ動く（コピー / 移動）。
+    ///
+    /// 落ちる条件: 分割で `src_names` を写さない（分けた側の名前が ID へ落ちる）、または取り違える。
+    #[test]
+    fn splitting_a_transfer_record_keeps_each_items_name() {
+        let entry = HistoryEntry::from(two_items_into_cloud(false));
+        let info = TransferUndoInfo {
+            deleted_paths: vec![PathBuf::from("gdrive://ida")],
+            ..Default::default()
+        };
+        assert_eq!(
+            partial_names(split_copy(&entry, true, &info)),
+            (Some(vec!["a.txt".into()]), Some(vec!["b.txt".into()]))
+        );
+
+        let entry = HistoryEntry::from(two_items_into_cloud(true));
+        let info = TransferUndoInfo {
+            items: vec![(
+                PathBuf::from("gdrive://idb"),
+                PathBuf::from(r"C:\src\b.txt"),
+            )],
+            ..Default::default()
+        };
+        assert_eq!(
+            partial_names(split_move(&entry, true, false, &info)),
+            (Some(vec!["b.txt".into()]), Some(vec!["a.txt".into()]))
+        );
+    }
+
+    /// クラウドへ戻した移動の Undo で出所の ID が変わったら、名前のキーも新しい ID へ付け替える
+    /// ——次の Redo の進捗が名前を引けるように。
+    ///
+    /// 落ちる条件: 戻しの着地で `src_names` を付け替えない（Redo の進捗に新しい ID が出る）。
+    #[test]
+    fn undoing_a_move_back_to_a_new_cloud_id_keeps_the_name() {
+        let (pt, info) = named_transfer(
+            true,
+            trash_restorable_cloud_fs(),
+            "gdrive://old",
+            "a.txt",
+            local_fs(),
+            r"C:\dst\a.txt",
+        );
+        let rec = build_transfer_record(pt, Some(info));
+        let undone = TransferUndoInfo {
+            items: vec![(
+                PathBuf::from(r"C:\dst\a.txt"),
+                PathBuf::from("gdrive://new"),
+            )],
+            clean: true,
+            ..Default::default()
+        };
+        let rec = rebuild_undone_record(rec, Some(&undone));
+        let OperationRecord::Move { items, .. } = &rec else {
+            panic!("Move のまま");
+        };
+        assert_eq!(items[0].0, PathBuf::from("gdrive://new"));
+        assert_eq!(source_names(&redo_transfer_sources(&rec)), ["a.txt"]);
     }
 
     #[test]
