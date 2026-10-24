@@ -55,7 +55,7 @@ fn read_all(path: &Path) -> Vec<(String, Vec<u8>)> {
             let mut f = archive.by_index(i).unwrap();
             let mut data = Vec::new();
             f.read_to_end(&mut data).unwrap();
-            (f.name().to_string(), data)
+            (f.name().unwrap().to_string(), data)
         })
         .collect()
 }
@@ -327,7 +327,7 @@ fn rename_rewrites_only_the_header_and_keeps_the_data() {
         let mut options = FileOptions::<ExtendedFileOptions>::default()
             .compression_method(CompressionMethod::Deflated);
         options
-            .add_extra_data(PLACEHOLDER_ID, unicode_path_field("file.txt"), false)
+            .add_extra_field(PLACEHOLDER_ID, unicode_path_field("file.txt"), false)
             .unwrap();
         writer.start_file("file.txt", options).unwrap();
         writer.write_all(b"file body file body file body").unwrap();
@@ -435,7 +435,7 @@ fn retime_changes_only_the_dos_time() {
         let mut options = FileOptions::<ExtendedFileOptions>::default()
             .compression_method(CompressionMethod::Deflated);
         options
-            .add_extra_data(EXTRA_EXTENDED_TIMESTAMP, [1u8, 0, 0, 0, 0], false)
+            .add_extra_field(EXTRA_EXTENDED_TIMESTAMP, [1u8, 0, 0, 0, 0], false)
             .unwrap();
         writer.start_file("t.txt", options).unwrap();
         writer.write_all(b"timed timed timed").unwrap();
@@ -613,6 +613,24 @@ fn a_cancelled_apply_leaves_the_original_untouched() {
         .map(|e| e.unwrap().file_name())
         .collect();
     assert_eq!(names, vec![std::ffi::OsString::from("a.zip")]);
+}
+
+/// 編集経路の索引も、フラグ OFF で生バイト列が偶発的に妥当な UTF-8 の名前を
+/// 設定コードページで復号する（zip 9 の `name()` はフラグを見ない）。
+#[test]
+fn read_index_decodes_flag_off_accidental_utf8_name_with_the_code_page() {
+    let dir = tmp();
+    let path = dir.path().join("a.zip");
+    let raw: &[u8] = b"\xc2\xa9.txt";
+    assert!(
+        std::str::from_utf8(raw).is_ok(),
+        "前提: 偶発的に妥当な UTF-8"
+    );
+    make_zip_with_raw_entry_names(&path, &[(raw, b"body")]);
+
+    let index = read_index(&path, 437).unwrap();
+    let paths: Vec<&str> = index.iter().map(|e| e.path.as_str()).collect();
+    assert_eq!(paths, vec!["┬⌐.txt"]);
 }
 
 #[test]

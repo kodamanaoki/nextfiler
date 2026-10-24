@@ -68,9 +68,8 @@ impl PendingProps {
 }
 
 /// 要素のローカル名（接頭辞を除いた名前）を小文字で返す。
-fn local_name_lower(raw: &[u8]) -> String {
-    let name = String::from_utf8_lossy(raw);
-    let local = name.rsplit(':').next().unwrap_or(&name);
+fn local_name_lower(name: &str) -> String {
+    let local = name.rsplit(':').next().unwrap_or(name);
     local.to_ascii_lowercase()
 }
 
@@ -181,11 +180,12 @@ pub fn parse_multistatus(xml: &str) -> Result<Vec<DavEntry>, AppError> {
             }
             Event::Text(e) => {
                 let Some(current) = field else { continue };
-                // 文字コードのデコードと XML 実体参照の復元は別段階（quick-xml 0.38）。
-                let Ok(decoded) = e.decode() else { continue };
-                let text = quick_xml::escape::unescape(&decoded)
+                // quick-xml 0.42 からイベントの中身は復号済みの `str`（入力が `&str` なので
+                // 文字コードの失敗は起きない）。XML 実体参照の復元はここで別に行う。
+                let raw: &str = &e;
+                let text = quick_xml::escape::unescape(raw)
                     .map(|unescaped| unescaped.into_owned())
-                    .unwrap_or_else(|_| decoded.to_string());
+                    .unwrap_or_else(|_| raw.to_string());
                 match current {
                     // href は <response> 直下（propstat の外）。
                     Field::Href => {

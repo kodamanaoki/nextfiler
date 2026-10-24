@@ -216,6 +216,20 @@ fn normalize_path(path: &str) -> String {
     path.replace('\\', "/").trim_end_matches('/').to_string()
 }
 
+/// エントリがディレクトリか。**圧縮法 `-lhd-` だけで決める**（delharc 0.7 までの
+/// `LhaHeader::is_directory` と同じ）。
+///
+/// delharc 0.8 の `is_directory` は、無圧縮 `-lh0-` でサイズ 0 のエントリについて level 0/1 の
+/// 名前の**生バイト末尾**が区切り文字（`\` = 0x5C）ならディレクトリと見なす。CP932 では「表」
+/// （`0x95 0x5C`）や「ソ」（`0x83 0x5C`）の 2 バイト目が 0x5C なので、それで終わる空ファイルが
+/// フォルダーに化ける（ZIP の #1283 と同じ型）。名前の復号はコードページを知る
+/// [`decode_lzh_path`] の領分で、生バイトを見る判定には寄せない。
+fn is_directory_entry(header: &delharc::LhaHeader) -> bool {
+    header
+        .compression_method()
+        .is_ok_and(|method| method.is_directory())
+}
+
 /// `TimestampResult` を `Option<SystemTime>` に変換する。
 ///
 /// level 0/1 の MS-DOS 時刻は `Naive`（タイムゾーン情報を持たない現地時刻）として返るため、
@@ -481,7 +495,7 @@ fn entries_in<R: Read>(
         let path_str = normalize_path(&decode_lzh_path(reader.header(), decoder));
 
         if !path_str.is_empty() {
-            let is_dir = reader.header().is_directory();
+            let is_dir = is_directory_entry(reader.header());
             let size = reader.header().original_size;
             let compressed_size = reader.header().compressed_size;
             let last_modified = ts_to_system_time(reader.header().parse_last_modified());
@@ -1219,6 +1233,31 @@ mod tests {
             .into_iter()
             .map(|e| e.path)
             .collect()
+    }
+
+    /// **CP932 の「表」で終わる空ファイルはファイルのまま**（delharc 0.8、#2767）。
+    ///
+    /// level 0・`-lh0-`・サイズ 0 で名前の生バイト末尾が 0x5C（「表」の 2 バイト目）。
+    /// delharc 0.8 の `LhaHeader::is_directory` はこれをディレクトリと答える
+    /// （前提として表明する）ので、判定をそちらへ戻すとこのテストが落ちる。
+    #[test]
+    fn an_empty_file_ending_in_a_0x5c_trail_byte_stays_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("hyou.lzh");
+        std::fs::write(&archive, build_lzh_with_raw_name(SJIS_HYOU, b"")).unwrap();
+
+        let reader = delharc::parse_file(&archive).expect("parse archive");
+        assert!(
+            reader.header().is_directory(),
+            "前提: delharc はこのエントリをディレクトリと判定する"
+        );
+
+        let provider =
+            LzhArchiveProvider::new(Arc::new(ArchiveEncoding::new(LZH_DEFAULT_CODE_PAGE)));
+        let entries = provider.list_entries(&archive, None).expect("list_entries");
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].path, "表");
+        assert!(!entries[0].is_dir, "空ファイルがディレクトリに化けた");
     }
 
     /// **LZH の既定は設定 `zip_filename_encoding` ではなく CP932**（#1633 / 案 A）。

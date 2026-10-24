@@ -58,9 +58,8 @@ pub struct S3ErrorBody {
 
 /// 要素のローカル名（接頭辞を除いた名前）を返す。大小はそのまま
 /// （S3 の要素名は `PascalCase` で固定されており、畳むと `Key` と `key` の区別が消える）。
-fn local_name(raw: &[u8]) -> String {
-    let name = String::from_utf8_lossy(raw);
-    name.rsplit(':').next().unwrap_or(&name).to_string()
+fn local_name(name: &str) -> String {
+    name.rsplit(':').next().unwrap_or(name).to_string()
 }
 
 /// ISO 8601 / RFC 3339（`2009-10-12T17:50:30.000Z`）を [`SystemTime`] へ変換する。
@@ -162,23 +161,20 @@ where
                 path.pop();
             }
             Event::Text(t) => {
-                let text = t.decode().map_err(|e| invalid(&e))?;
                 if let Some(top) = texts.last_mut() {
-                    top.text.push_str(text.as_ref());
+                    top.text.push_str(&t);
                 }
             }
             // CDATA はそのまま本文として扱う。
             Event::CData(t) => {
-                let text = t.decode().map_err(|e| invalid(&e))?;
                 if let Some(top) = texts.last_mut() {
-                    top.text.push_str(text.as_ref());
+                    top.text.push_str(&t);
                 }
             }
             // 実体参照・文字参照。`&name;` の形へ戻してから解決する
             // （数値文字参照 `&#x41;` も同じ経路で扱える）。
             Event::GeneralRef(r) => {
-                let name = r.decode().map_err(|e| invalid(&e))?;
-                let resolved = quick_xml::escape::unescape(&format!("&{};", name))
+                let resolved = quick_xml::escape::unescape(&format!("&{};", &*r))
                     .map_err(|e| invalid(&e))?
                     .into_owned();
                 if let Some(top) = texts.last_mut() {

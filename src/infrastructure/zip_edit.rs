@@ -303,13 +303,13 @@ impl<'a> Src<'a> {
 
         let mut entries = Vec::with_capacity(archive.len());
         for i in 0..archive.len() {
-            let (name_raw, decoded, header_start, central_start) = {
+            let (name_raw, utf8_flag, header_start, central_start) = {
                 let f = archive
                     .by_index_raw(i)
                     .map_err(|e| zip_failure_or_io(&failure, e, zip_error))?;
                 (
                     f.name_raw().to_vec(),
-                    f.name().to_string(),
+                    zip_utils::has_utf8_flag(f.flags().as_u16()),
                     f.header_start(),
                     f.central_header_start(),
                 )
@@ -347,7 +347,7 @@ impl<'a> Src<'a> {
                 + u16_at(&local, 26) as u64
                 + u16_at(&local, 28) as u64;
 
-            let decoded = zip_utils::decode_entry_name(&name_raw, &decoded, code_page);
+            let decoded = zip_utils::decode_entry_name(&name_raw, utf8_flag, code_page);
             let is_dir = zip_utils::is_dir_entry_name(&decoded);
             let path = zip_utils::normalize_path(&decoded)
                 .trim_matches('/')

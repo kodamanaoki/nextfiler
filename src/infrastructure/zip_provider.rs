@@ -96,7 +96,11 @@ fn entries_of<R: Read + Seek>(
             .map_err(|e| zip_failure_or_io(failure, e, archive_error))?;
         // UTF-8 フラグの有無に応じて、フラグありなら zip クレートの復号結果を採用、
         // なしなら設定済みコードページで再復号する (詳細は decode_entry_name の doc 参照)。
-        let name = zip_utils::decode_entry_name(file.name_raw(), file.name(), code_page);
+        let name = zip_utils::decode_entry_name(
+            file.name_raw(),
+            zip_utils::has_utf8_flag(file.flags().as_u16()),
+            code_page,
+        );
 
         // Ignore macOS metadata
         if zip_utils::is_macosx_metadata(&name) {
@@ -149,7 +153,11 @@ fn exists_in<R: Read + Seek>(
         // 「存在しない」と答えてしまう。
         match archive.by_index_raw(i) {
             Ok(file) => {
-                let name = zip_utils::decode_entry_name(file.name_raw(), file.name(), code_page);
+                let name = zip_utils::decode_entry_name(
+                    file.name_raw(),
+                    zip_utils::has_utf8_flag(file.flags().as_u16()),
+                    code_page,
+                );
                 if name == path_str || name == dir_path || name.starts_with(&dir_path) {
                     return Ok(true);
                 }
@@ -230,8 +238,11 @@ impl ZipArchiveProvider {
         for i in 0..archive.len() {
             match archive.by_index_raw(i) {
                 Ok(file) => {
-                    let name =
-                        zip_utils::decode_entry_name(file.name_raw(), file.name(), code_page);
+                    let name = zip_utils::decode_entry_name(
+                        file.name_raw(),
+                        zip_utils::has_utf8_flag(file.flags().as_u16()),
+                        code_page,
+                    );
                     if name == path_str {
                         found_index = Some(i);
                         break;
@@ -412,7 +423,11 @@ impl ArchiveProvider for ZipArchiveProvider {
                 }
             };
             {
-                let name = zip_utils::decode_entry_name(file.name_raw(), file.name(), code_page);
+                let name = zip_utils::decode_entry_name(
+                    file.name_raw(),
+                    zip_utils::has_utf8_flag(file.flags().as_u16()),
+                    code_page,
+                );
                 if !zip_utils::is_macosx_metadata(&name) && name.starts_with(&target_prefix) {
                     let last_modified = file
                         .last_modified()
@@ -1108,6 +1123,27 @@ mod tests {
         );
     }
 
+    /// UTF-8 フラグ OFF の書庫は、生バイト列が偶発的に妥当な UTF-8 でも設定コードページで復号する。
+    /// zip 9 の `name()` はフラグを見ず UTF-8 を先に試すので、`name()` を使う移植だと
+    /// 「©.txt」になって設定コードページが無視される。
+    #[test]
+    fn test_zip_provider_flag_off_accidental_utf8_name_uses_code_page() {
+        let raw: &[u8] = b"\xc2\xa9.txt";
+        assert!(
+            std::str::from_utf8(raw).is_ok(),
+            "前提: 偶発的に妥当な UTF-8"
+        );
+        let temp_dir = tempfile::tempdir().unwrap();
+        let zip_path = temp_dir.path().join("accidental.zip");
+        make_zip_with_raw_entry_names(&zip_path, &[(raw, b"hi")]);
+
+        let entries = ZipArchiveProvider::with_code_page(437)
+            .list_entries(&zip_path, None)
+            .expect("list_entries failed");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "┬⌐.txt");
+    }
+
     /// ディレクトリ判定は**復号後の名前**で行う（PR#1284 レビュー P2）。
     ///
     /// CP932 の「表」は `0x95 0x5C` で 2 バイト目が `\`。`ZipFile::is_dir()` はクレートが
@@ -1558,7 +1594,10 @@ mod tests {
         let (mut archive, _failure) =
             open_archive_with(source).expect("一過性の失敗は再開して開けるべき");
         assert_eq!(archive.len(), 1);
-        assert_eq!(archive.by_index_raw(0).unwrap().name(), "hello.txt");
+        assert_eq!(
+            archive.by_index_raw(0).unwrap().name().unwrap(),
+            "hello.txt"
+        );
         assert_eq!(opens.get(), 2, "初回 + 再開 1 回のはず");
     }
 

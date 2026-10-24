@@ -84,8 +84,8 @@ pub fn build_legacy_zip(entries: &[(&[u8], &[u8])]) -> Vec<u8> {
 /// [`build_legacy_zip`] の書庫を `archive_path` へ書き、**狙った形になっているか**を確かめる。
 ///
 /// UTF-8 フラグが立ってしまうと読み手はコードページ復号を行わないので、この fixture を使う
-/// テストは「何も試していないのに緑」になる。生バイト列がそのまま入っていることと、クレートの
-/// 復号結果が生バイト列と一致しない（＝フラグ OFF の経路に入る）ことを毎回確かめる。
+/// テストは「何も試していないのに緑」になる。生バイト列がそのまま入っていることと、
+/// UTF-8 フラグが立っていない（＝フラグ OFF の経路に入る）ことを毎回確かめる。
 pub fn make_zip_with_raw_entry_names(archive_path: &Path, entries: &[(&[u8], &[u8])]) {
     std::fs::write(archive_path, build_legacy_zip(entries)).expect("書庫を書けない");
 
@@ -99,10 +99,9 @@ pub fn make_zip_with_raw_entry_names(archive_path: &Path, entries: &[(&[u8], &[u
             *raw,
             "エントリ {i}: 名前の生バイト列が入っていない"
         );
-        assert_ne!(
-            file.name().as_bytes(),
-            *raw,
-            "エントリ {i}: UTF-8 フラグが立っている（クレートの復号結果 == 生バイト列）。\
+        assert!(
+            !crate::infrastructure::zip_utils::has_utf8_flag(file.flags().as_u16()),
+            "エントリ {i}: UTF-8 フラグが立っている。\
              この状態ではコードページ復号の経路に入らない"
         );
     }

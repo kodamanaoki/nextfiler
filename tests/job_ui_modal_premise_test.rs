@@ -175,7 +175,7 @@ impl<'ast> Visit<'ast> for Visitor<'_> {
         let trait_name = node
             .trait_
             .as_ref()
-            .and_then(|(_, path, _)| path.segments.last().map(|s| s.ident.to_string()));
+            .and_then(|(path, _)| path.segments.last().map(|s| s.ident.to_string()));
         let self_ty = type_name(&node.self_ty);
         if trait_name.as_deref() == Some(JOB_TRAIT) {
             self.out.job_impls.push(JobImpl {

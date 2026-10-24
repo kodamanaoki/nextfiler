@@ -351,7 +351,10 @@ fn read_validated_from<O: SourceOpener>(
         let entry = archive
             .by_index(i)
             .map_err(|e| zip_or_io(archive_path, &failure, e))?;
-        let name = entry.name().to_string();
+        let name = entry
+            .name()
+            .map_err(|e| zip_or_io(archive_path, &failure, e))?
+            .to_string();
         // 受理するのはマニフェストと `ARCHIVED_FILES` の**完全一致**だけ。ディレクトリ・
         // `../` 付き・無関係なファイルはすべてここで落ちる。
         let is_known = name == MANIFEST_NAME || ARCHIVED_FILES.contains(&name.as_str());
@@ -869,7 +872,7 @@ mod tests {
             let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
             for i in 0..input.len() {
                 let mut e = input.by_index(i).unwrap();
-                let name = e.name().to_string();
+                let name = e.name().unwrap().to_string();
                 let mut bytes = Vec::new();
                 e.read_to_end(&mut bytes).unwrap();
                 entries.push((name, bytes));
@@ -1042,7 +1045,7 @@ mod tests {
         let options = zip::write::SimpleFileOptions::default();
         for i in 0..archive.len() {
             let mut entry = archive.by_index(i).unwrap();
-            let entry_name = entry.name().to_string();
+            let entry_name = entry.name().unwrap().to_string();
             let mut bytes = Vec::new();
             entry.read_to_end(&mut bytes).unwrap();
             out.start_file(&entry_name, options).unwrap();

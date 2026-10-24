@@ -691,7 +691,7 @@ impl<'ast> Visit<'ast> for ImplVisitor {
         // ネストした `mod` / 関数内の `impl` も辿るので、先に既定の巡回を回す。
         syn::visit::visit_item_impl(self, node);
 
-        let Some((None, path, _)) = &node.trait_ else {
+        let (Some((path, _)), None) = (&node.trait_, &node.modifiers.polarity) else {
             return;
         };
         let Some(trait_name) = path

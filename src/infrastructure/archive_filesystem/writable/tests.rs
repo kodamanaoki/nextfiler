@@ -32,7 +32,7 @@ fn read_all(path: &Path) -> Vec<(String, Vec<u8>)> {
             let mut f = archive.by_index(i).unwrap();
             let mut data = Vec::new();
             f.read_to_end(&mut data).unwrap();
-            (f.name().to_string(), data)
+            (f.name().unwrap().to_string(), data)
         })
         .collect();
     all.sort();
