@@ -24,6 +24,7 @@
 //! [`TreeController::refresh_devices_section`]: super::TreeController::refresh_devices_section
 
 use super::{FsInvalidationController, NavigationController, TreeController, WindowState};
+use crate::application::roles_updater::ViewId;
 use crate::domain::virtual_path::{DEVICES_URL_PREFIX, VirtualPath};
 use crate::infrastructure::wpd_filesystem::{
     DeviceChanges, WpdDeviceEntry, diff_device_snapshots, try_connected_devices,
@@ -42,6 +43,9 @@ pub struct WpdDeviceWatch {
     /// 前回の列挙（PnP ID 順）。ツリーの「デバイス」の子はこれと一致している
     /// （`build_tree_roots` が置き、[`WpdDeviceController::refresh`] が置き換える）。
     pub seen: Vec<WpdDeviceEntry>,
+    /// 列挙の最中に抜き差しが届き、読み直しを控えたタブ（`Tab::view_id`）。
+    /// [`WpdDeviceController::resume_deferred`] が列挙の完了ごとに流す。
+    pub deferred_refresh: Vec<ViewId>,
     /// 登録した通知のハンドル（`HDEVNOTIFY` の値）。未登録は 0。
     notify: isize,
 }
@@ -226,6 +230,62 @@ impl WpdDeviceController {
         );
     }
 
+    /// アクティブタブを読み直す。列挙の最中なら控えて、完了後に読み直す
+    /// （[`resume_deferred`](Self::resume_deferred)）。
+    ///
+    /// `navigate_refresh` は列挙の最中なら要求を捨てる。抜いた通知で始めた列挙が終わる前に
+    /// 挿し直すと、戻ったことによる読み直しが捨てられ、先の列挙が切断エラーで終わった後も
+    /// `seen` は既に「接続済み」なので以後の通知は差分なしになり、タブは F5 まで戻らない
+    /// （PR#2771 レビュー P2）。進行中の列挙を差し替えないのは、それが利用者の移動のことも
+    /// あるため。
+    fn refresh_active_tab(state: &mut WindowState, pane_index: usize) {
+        let tab = state.ui.pane_manager.panes[pane_index].active_tab();
+        if tab.in_flight_listing.is_none() {
+            NavigationController::navigate_refresh(state, pane_index, None);
+            return;
+        }
+        let view = tab.view_id;
+        let deferred = &mut state.ui.wpd_device_watch.deferred_refresh;
+        if !deferred.contains(&view) {
+            deferred.push(view);
+        }
+    }
+
+    /// 控えた読み直し（[`refresh_active_tab`](Self::refresh_active_tab)）を流す。
+    /// 一覧の列挙が終わるたびに呼ぶ（`AppMessage::ListDirComplete`、成否を問わない）。
+    ///
+    /// - タブがまだ列挙中なら控えたまま（次の完了を待つ）。
+    /// - アクティブなら読み直す。
+    /// - 背面へ回った・閉じたなら捨てる（背面タブは切り替えたときに列挙し直される）。
+    pub fn resume_deferred(state: &mut WindowState) {
+        let deferred = std::mem::take(&mut state.ui.wpd_device_watch.deferred_refresh);
+        for view in deferred {
+            let place = state
+                .ui
+                .pane_manager
+                .panes
+                .iter()
+                .enumerate()
+                .find_map(|(pi, pane)| {
+                    pane.tabs
+                        .iter()
+                        .position(|t| t.view_id == view)
+                        .map(|ti| (pi, ti, ti == pane.active_tab_index()))
+                });
+            let Some((pane_index, tab_index, active)) = place else {
+                continue;
+            };
+            if state.ui.pane_manager.panes[pane_index].tabs[tab_index]
+                .in_flight_listing
+                .is_some()
+            {
+                state.ui.wpd_device_watch.deferred_refresh.push(view);
+            } else if active {
+                NavigationController::navigate_refresh(state, pane_index, None);
+            }
+        }
+    }
+
     /// 全ペイン × 全タブへ [`tab_action`] を当てる。
     ///
     /// 背面タブは移すときだけ触る（列挙せずに据え直す、`relocate_background_tab`）。読み直しは
@@ -267,9 +327,7 @@ impl WpdDeviceController {
             }
             match active_action {
                 TabAction::Keep => {}
-                TabAction::Refresh => {
-                    NavigationController::navigate_refresh(state, pane_index, None);
-                }
+                TabAction::Refresh => Self::refresh_active_tab(state, pane_index),
                 TabAction::Relocate(dest) => {
                     log::info!(
                         "pane {pane_index} follows its WPD device to {}",
@@ -482,6 +540,68 @@ mod tests {
         assert_eq!(
             state.ui.wpd_device_watch.seen,
             vec![dev("usb#1", "Pixel"), dev("usb#2", "Pixel (2)")]
+        );
+    }
+
+    /// 列挙の最中に届いた読み直しは捨てずに控え、その列挙が終わってから流す（PR#2771 レビュー
+    /// P2）。進行中の列挙は差し替えない。
+    #[test]
+    fn refresh_during_listing_is_deferred_until_it_completes() {
+        use crate::application::job_manager::{JobId, JobManager};
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state;
+        use crate::tests::mocks::CapturingFileOperationNotifier;
+        use std::sync::Arc;
+
+        let mut state = create_test_state();
+        state.services.job_manager = Some(JobManager::new_with_ui_delegate(
+            Arc::new(CapturingFileOperationNotifier::new()),
+            Arc::new(crate::domain::job_ui::NoopJobUiDelegate),
+            Arc::new(crate::application::job_manager::NoopListDirectoryNotifier),
+            Arc::new(crate::application::job_manager::NoopTreeExpansionNotifier),
+            Arc::new(crate::application::job_manager::NoopRoleResolvedNotifier),
+            Arc::new(crate::application::job_manager::NoopSortDoneNotifier),
+            Arc::new(crate::application::job_manager::NoopPreviewReadyNotifier),
+            Arc::new(crate::application::job_manager::NoopShortcutResolvedNotifier),
+            Arc::new(crate::application::job_manager::NoopDuplicateNameResolvedNotifier),
+            Arc::new(crate::application::job_manager::NoopFolderSizeNotifier),
+            state.services.archive_password.clone(),
+        ));
+        // 新しい JobManager の採番（1 から）と重ならない値。
+        let busy = JobId::from_raw(9_999);
+        let view = {
+            let tab = state.ui.pane_manager.panes[0].active_tab_mut();
+            tab.navigator
+                .set_current_path_for_test(VirtualPath::Physical(PathBuf::from(
+                    DEVICES_URL_PREFIX,
+                )));
+            tab.in_flight_listing = Some(busy);
+            tab.view_id
+        };
+        let in_flight = |state: &WindowState| {
+            state.ui.pane_manager.panes[0]
+                .active_tab()
+                .in_flight_listing
+        };
+
+        WpdDeviceController::apply(&mut state, HWND::default(), vec![dev("a", "Pixel")]);
+        assert_eq!(state.ui.wpd_device_watch.deferred_refresh, vec![view]);
+        assert_eq!(in_flight(&state), Some(busy), "進行中の列挙は差し替えない");
+
+        // 別の列挙の完了で呼ばれても、このタブがまだ列挙中なら控えたまま。
+        WpdDeviceController::resume_deferred(&mut state);
+        assert_eq!(state.ui.wpd_device_watch.deferred_refresh, vec![view]);
+        assert_eq!(in_flight(&state), Some(busy));
+
+        // 先の列挙が（成否を問わず）終わったら読み直す。
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .in_flight_listing = None;
+        WpdDeviceController::resume_deferred(&mut state);
+        assert!(state.ui.wpd_device_watch.deferred_refresh.is_empty());
+        assert!(
+            matches!(in_flight(&state), Some(job) if job != busy),
+            "控えた読み直しが投入される: {:?}",
+            in_flight(&state)
         );
     }
 
