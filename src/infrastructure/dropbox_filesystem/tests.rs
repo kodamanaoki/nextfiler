@@ -1915,8 +1915,8 @@ fn test_does_not_declare_permanent_delete() {
     assert!(!DropboxProvider::create().deletes_permanently());
 }
 
-/// Dropbox の `delete_v2` はごみ箱行きで、ファイルは ID を鍵に `files/restore` で戻せる
-/// （フォルダーは鍵 `None`）ので、復元可能なごみ箱送りを宣言する（#2713）。
+/// Dropbox の `delete_v2` はごみ箱行きで、ファイルは ID、フォルダーは削除前に控えた配下を鍵に戻せる
+/// （#2751）ので、復元可能なごみ箱送りを宣言する（#2713）。
 #[test]
 fn test_declares_restorable_trash() {
     assert!(DropboxProvider::create().trashes_restorably());

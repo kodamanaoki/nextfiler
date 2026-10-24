@@ -188,7 +188,7 @@ pub trait CloudProvider: Send + Sync + Sized + 'static {
     /// が真の provider だけが実装する。
     ///
     /// 戻り値の `Some(key)` は「ごみ箱へ送った。この鍵で [`untrash_one`](Self::untrash_one) へ戻せる」、
-    /// `None` は「ごみ箱へ送ったが戻す鍵が無い」（例: Dropbox のフォルダー）。Google Drive は
+    /// `None` は「ごみ箱へ送ったが戻す鍵が無い」（例: 控えの取れない Dropbox のフォルダー。#2751）。Google Drive は
     /// ID が変わらないので入力のパスをそのまま鍵として返す。
     fn trash_one<'a>(
         &'a self,
