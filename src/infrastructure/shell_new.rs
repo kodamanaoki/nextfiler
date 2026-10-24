@@ -336,7 +336,7 @@ fn resolve_template_path(raw: &str) -> Option<PathBuf> {
 }
 
 /// `%VAR%` を展開する。未定義の変数は `%VAR%` のまま残す（`ExpandEnvironmentStringsW` と同じ規則）。
-fn expand_env(s: &str) -> String {
+pub(crate) fn expand_env(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
     while let Some(open) = rest.find('%') {
