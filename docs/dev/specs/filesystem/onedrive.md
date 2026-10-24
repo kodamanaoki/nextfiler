@@ -149,7 +149,7 @@ SharePoint (`VirtualPath::SharePoint`) と同じく、OneDrive もパーセン�
 | --- | --- |
 | `to_canonical_url()` | `url` フィールドをそのまま返す（`https://` が正規 URL） |
 | `address_bar_path()` | URL のパスセグメントをデコードして人が読みやすい形式にする |
-| `parent()` | URL の末尾セグメントを除去。`url_prefix` と一致したらドライブルートの親として `None` を返す。**共有リンクは `None`**（不透明な locator に上位階層は無い、#1796） |
+| `parent()` | URL の末尾セグメントを除去。`url_prefix` と一致したらドライブルートの親として `None` を返す（個人用は `https://onedrive.live.com` が 0 段のルートで、`/personal/{cid}/…` 形は `personal/{cid}` までがルート。#2790）。**共有リンクは `None`**（不透明な locator に上位階層は無い、#1796） |
 | `join(child)` | `child` をパーセントエンコードして URL 末尾に `/{encoded_child}` を追加。**共有リンクは `None`**（不透明な locator に配下は無い、#1808） |
 | `file_name()` | URL の最後のパスセグメント（デコード済み）を返す |
 

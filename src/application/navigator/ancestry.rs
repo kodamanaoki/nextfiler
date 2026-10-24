@@ -299,10 +299,10 @@ mod tests {
 
     #[test]
     fn onedrive_root_gets_service_root_supplemented() {
-        // OneDrive ルートは parent() が None で途切れるため、補完が効かないと
+        // OneDrive のドライブルートは parent() が None で途切れるため、補完が効かないと
         // チェーンが自分 1 件だけになり、パンくずが上位階層を失う
         let path = VirtualPath::OneDrive {
-            url: "https://graph.microsoft.com/v1.0/me/drive/root".to_string(),
+            url: "https://onedrive.live.com".to_string(),
         };
         let chain = ancestor_chain(&path);
 

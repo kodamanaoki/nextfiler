@@ -288,7 +288,10 @@ impl VirtualPathOps for VirtualPath {
                     // 仮定していたため、直下の項目が親なし＝ルート扱いになり削除・転送を
                     // 拒否していた）。ブラウザーの `?id=` を展開した `/personal/{cid}/…` は
                     // `personal/{cid}` までがドライブの入れ物——FS 側の `url_prefix` 解決
-                    // （`onedrive_filesystem.rs`）と同じ境界に揃える。
+                    // （`onedrive_filesystem.rs`）と同じ境界に揃える。ドライブ直下に
+                    // `personal` という名前の実フォルダーがあると、その配下も入れ物に読む
+                    // （綴りから区別できない既知の曖昧さ。FS 側も同じくドライブルートへ解く
+                    // ので、ここだけ 1 項目として扱うと操作がドライブルートへ飛ぶ）。
                     let root_len = if segments.first().map(String::as_str) == Some("personal")
                         && segments.len() >= 2
                     {

@@ -132,7 +132,7 @@ https://contoso-my.sharepoint.com/personal/{username}/Documents
 ```
 
 このパスより上への `parent()` は `None`。  
-OneDrive Consumer のナビゲーション可能ルートは 1 セグメント（例: `Documents`）まで。
+OneDrive Consumer のドライブルートは `https://onedrive.live.com`（0 セグメント）で、`Documents` はその直下の普通のフォルダー（#2790）。ブラウザーの `?id=` を展開した `https://onedrive.live.com/personal/{cid}/…` 形は `personal/{cid}`（2 セグメント）までがドライブルート（FS 側の `url_prefix` 解決と同じ境界）。
 
 ### `GoogleDrive { segments }`
 
@@ -426,7 +426,7 @@ SharePoint URL として誤解釈される。これを防ぐため共有リン�
 | `Shell(...)`（区切りなし） | `None` — ナビゲーション最上位 |
 | `SharePoint` / `OneDrive` / `Dropbox`（共有リンク） | `None` — 不透明な locator に上位階層は無い（#1796 / #1806） |
 | `SharePoint { ライブラリルート }` | `None` |
-| `OneDrive { Consumer の 1 セグメント以下 }` | `None` |
+| `OneDrive { Consumer の 0 セグメント（`/personal/{cid}` 形は 2 セグメント）以下 }` | `None`。ルート直下の親は `https://onedrive.live.com`（末尾 `/` なし, #2790） |
 | `OneDrive { Business の 3 セグメント以下 }` | `None` |
 | `GoogleDrive` / `Box`（2 セグメント以上） | 末尾セグメントを 1 つ落とした同バリアント |
 | `GoogleDrive` / `Box`（ルート = 1 セグメント以下） | `Some(Physical("cloud://"))` — 「クラウドドライブ」セクションへ (#656) |
