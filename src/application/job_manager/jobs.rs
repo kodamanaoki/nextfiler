@@ -203,8 +203,9 @@ impl TransferUndoAccumulator {
                 ItemOutcomeKind::CopiedPartial { .. } | ItemOutcomeKind::Skipped => {
                     self.clean = false;
                 }
-                // 途中まで運んで失敗した項目（#2633）は取り消せる記録に載せない——コピーは FS
-                // 跨ぎの取り消しを持たず、移動は出所が残るので戻すと衝突する。ただし宛先に残した
+                // 途中まで運んで失敗した項目（#2633）は取り消せる記録に載せない——コピーは宛先に
+                // 残した物の着地を実績に持たず（指せないものは消せない）、移動は出所が残るので
+                // 戻すと衝突する。ただし宛先に残した
                 // 物は実変更なので印だけ立て、Redo の系列を捨てさせる。
                 ItemOutcomeKind::Failed { wrote } => {
                     self.clean = false;
@@ -7899,7 +7900,7 @@ mod transfer_undo_accumulator_tests {
     /// #2633: 途中で失敗した項目が宛先に何かを残した（`Failed { wrote: true }`）ときは、取り消せる記録
     /// （`items`）には載せず、実変更の旗 `changed_any` だけを立てる。何も書いていなければ立てない。
     /// 落ちる条件: `Failed` を無視する（Redo が捨てられず、残した物があるのに古い Redo が生き残る）／
-    /// `items` に載せる（コピーは FS 跨ぎの取り消しを持たず、移動は出所が残るので戻すと衝突する）／
+    /// `items` に載せる（コピーは残した物の着地を持たず、移動は出所が残るので戻すと衝突する）／
     /// `wrote` を見ずに常に立てる（何も書いていない失敗でも Redo を捨てる）。
     #[test]
     fn add_streaming_failed_with_writes_marks_changed_any() {

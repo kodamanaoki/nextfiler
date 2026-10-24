@@ -3437,7 +3437,8 @@ enum TransferStepFate {
 ///
 /// 展開した子の配置は、次の `Y` が同じ場所へ運ぶよう `dest_dir` からのセグメント列で持つ:
 /// フォルダーの配置 ＋ フォルダーの宛先の名前 ＋ 出所側の中間セグメント。出所側で割ってよいのは、
-/// コピーの記録がローカルの同一 FS に限られるから（`build_transfer_record`）。
+/// 衝突したフォルダーへの降下がローカル同士のシェル転送（`expand_colliding_folders`）でしか
+/// 起きないから。FS 跨ぎのコピー（#2781）は既存のフォルダーへ結合して `overwritten` に載る。
 ///
 /// タグの写しは項目ごとの区切り `tag_spans` で項目へ割り当て、展開した項目のぶんは運んだ子の
 /// 配下のものだけを子ごとに振り分ける（[`tag_follow::partition_copies_under`]）。降りたフォルダー
@@ -4031,7 +4032,8 @@ fn transfer_placements(
 ///
 /// 可逆条件を満たさない場合は記録のみの `Opaque` を返す。move は同一 FS（ごみ箱能力あり,
 /// #560）と FS 跨ぎ（戻し転送で取り消し, #542）の双方が可逆で、戻し先には投入時に捕捉した
-/// `src_dir` を使う。copy は同一 FS かつごみ箱能力ありのみ可逆。WindowState を介さない純粋ロジック。
+/// `src_dir` を使う。copy は宛先が生成物を戻せるごみ箱へ送れる FS（[`restores_deleted_items`]）
+/// なら出所の FS を問わず可逆（#2781）。WindowState を介さない純粋ロジック。
 fn build_transfer_record(
     pt: PendingTransfer,
     undo_info: Option<TransferUndoInfo>,
@@ -4102,9 +4104,13 @@ fn build_transfer_record(
             verify: pt.verify,
         }
     } else {
-        // copy の Undo は生成した dest をごみ箱送りするため、同一 FS かつごみ箱能力
-        // （ローカル）が必須。FS跨ぎ copy の Undo（クラウドからの恒久削除）はスコープ外。
-        if !same_fs || pt.dest_fs.as_shell_actionable().is_none() {
+        // copy の Undo は生成した dest を宛先 FS のごみ箱へ送るだけで、出所を要さない（#2781）。
+        // 要件は宛先の削除がごみ箱送りであること——シェルのごみ箱（ローカル）か、戻せるサーバー
+        // 側ごみ箱（Google Drive・OneDrive 個人用・Box・Dropbox・MEGA）。削除が恒久になる宛先
+        // （SFTP / FTP / WebDAV / S3 / WPD）は非可逆のまま。`supports_permanent_delete` では
+        // 判定しない——既定の `false` は「保証できない」で、恒久削除の WPD も `false` を返す。
+        // 仮想ごみ箱（#1434）も使わない（`request_delete_items` が Undo の削除を退避しない理由）。
+        if !restores_deleted_items(&pt.dest_fs) {
             return opaque;
         }
         let placements =
@@ -4127,7 +4133,7 @@ fn build_transfer_record(
 ///
 /// Explorer 準拠で部分結果は保持し、取り消したいユーザーが `Z`（Undo）で消せるようにするのが目的。
 /// 安全のため上書きを伴った操作（`overwrote`）は対象外とする（上書きで消えた旧ファイルの復元は
-/// Phase 2）。可逆条件（copy=同一 FS＋ごみ箱能力／move=同一 FS はごみ箱能力／FS 跨ぎは戻し転送で
+/// Phase 2）。可逆条件（copy=宛先の削除がごみ箱送り／move=同一 FS はごみ箱能力／FS 跨ぎは戻し転送で
 /// 可）を満たさない、または完了済み項目が無いときは `None`（記録せず古い Undo を塞がない）。
 /// WindowState を介さない純粋ロジック。
 fn build_partial_transfer_record(
@@ -4176,8 +4182,8 @@ fn build_partial_transfer_record(
             verify: pt.verify,
         })
     } else {
-        // copy の Undo は生成 dest をごみ箱送りするため同一 FS かつごみ箱能力が必須。
-        if !same_fs || pt.dest_fs.as_shell_actionable().is_none() {
+        // copy の可逆条件は `build_transfer_record` と同じ（宛先の削除がごみ箱送り, #2781）。
+        if !restores_deleted_items(&pt.dest_fs) {
             return None;
         }
         let placements =
@@ -4996,7 +5002,8 @@ impl UndoController {
                     hwnd,
                 )
             }
-            // Copy の Undo: 生成した dest 群をごみ箱送り（#560）。
+            // Copy の Undo: 生成した dest 群を宛先 FS のごみ箱へ送る（#560）。クラウドの宛先は
+            // サーバー側のごみ箱（#2781。記録は戻せるごみ箱の FS にしか作られない）。
             OperationRecord::Copy { dest_fs, items, .. } => {
                 let dests = dests_of(items);
                 let names = file_names(&dests);
@@ -8963,22 +8970,56 @@ mod tests {
         assert!(matches!(rec, OperationRecord::Opaque { .. }));
     }
 
-    #[test]
-    fn cross_fs_copy_is_not_reversible() {
-        // src と dest が別インスタンス（ptr_eq=false）なら同一 FS 条件を満たさない。
-        let src: Arc<dyn FileSystem> = local_fs();
-        let dest: Arc<dyn FileSystem> = local_fs();
-        let pt = PendingTransfer {
-            is_move: false,
+    /// 出所と宛先の FS が別インスタンスの copy（`pending_copy` の形で FS だけ分けたもの）。
+    fn pending_cross_fs_copy(
+        src: Arc<dyn FileSystem>,
+        dest: Arc<dyn FileSystem>,
+    ) -> PendingTransfer {
+        PendingTransfer {
             src_fs: Some(src),
             dest_fs: dest,
-            dest_dir: PathBuf::from("C:\\dst"),
-            src_dir: Some(PathBuf::from("C:\\src")),
-            placements: ItemPlacements::default(),
-            descended: false,
-            verify: false,
-        };
-        let rec = build_transfer_record(pt, Some(clean_info()));
+            ..pending_copy(&local_fs(), false)
+        }
+    }
+
+    /// サーバー側ごみ箱から戻せるクラウド相当（シェル不可・`supports_trash_restore`）のモック。
+    fn trash_restorable_cloud_fs() -> Arc<dyn FileSystem> {
+        let fs = MockFileSystem::new(vec![]);
+        fs.set_trash_restore_support(true);
+        Arc::new(fs)
+    }
+
+    /// #2781: 宛先がローカルなら出所が別 FS（クラウド→ローカル）でも copy は可逆。Undo は宛先を
+    /// シェルのごみ箱へ送るだけで出所を要さない。同一 FS を要件に残すと落ちる。
+    #[test]
+    fn cross_fs_copy_into_local_is_reversible() {
+        let src: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let rec = build_transfer_record(pending_cross_fs_copy(src, local_fs()), Some(clean_info()));
+        assert!(matches!(rec, OperationRecord::Copy { .. }));
+    }
+
+    /// #2781: 宛先の削除が戻せるサーバー側ごみ箱へ入る FS（Google Drive・MEGA など）へのコピーは
+    /// 可逆。宛先のシェル能力を要件に残すと落ちる。
+    #[test]
+    fn copy_into_trash_restorable_cloud_is_reversible() {
+        let rec = build_transfer_record(
+            pending_cross_fs_copy(local_fs(), trash_restorable_cloud_fs()),
+            Some(clean_info()),
+        );
+        assert!(matches!(rec, OperationRecord::Copy { .. }));
+    }
+
+    /// #2781: 削除が恒久になる宛先（SFTP / WebDAV / WPD 相当。ごみ箱から戻せない）へのコピーは
+    /// 非可逆のまま——Undo が恒久削除になる。`supports_permanent_delete` で判定する（既定の `false`
+    /// を「ごみ箱送り」と読む）と、恒久削除の宛先まで取り消しの対象になって落ちる。
+    #[test]
+    fn copy_into_permanent_delete_fs_stays_opaque() {
+        let dest = MockFileSystem::new(vec![]);
+        dest.set_permanent_delete_support(false);
+        let rec = build_transfer_record(
+            pending_cross_fs_copy(local_fs(), Arc::new(dest)),
+            Some(clean_info()),
+        );
         assert!(matches!(rec, OperationRecord::Opaque { .. }));
     }
 
@@ -9238,21 +9279,21 @@ mod tests {
         }
     }
 
+    /// #2781: 途中失敗した FS 跨ぎ copy も、宛先が戻せるごみ箱を持てば完了済みの分を記録する
+    /// （規則は `build_transfer_record` と同じ）。
     #[test]
-    fn partial_record_cross_fs_copy_is_none() {
-        // FS 跨ぎ copy の完了済み項目は dest をごみ箱送りできない（クラウド永続削除）ため対象外。
-        let src: Arc<dyn FileSystem> = local_fs();
-        let dest: Arc<dyn FileSystem> = local_fs();
-        let pt = PendingTransfer {
-            is_move: false,
-            src_fs: Some(src),
-            dest_fs: dest,
-            dest_dir: PathBuf::from("C:\\dst"),
-            src_dir: Some(PathBuf::from("C:\\src")),
-            placements: ItemPlacements::default(),
-            descended: false,
-            verify: false,
-        };
+    fn partial_record_copy_into_trash_restorable_cloud_is_built() {
+        let pt = pending_cross_fs_copy(local_fs(), trash_restorable_cloud_fs());
+        assert!(matches!(
+            build_partial_transfer_record(pt, Some(clean_info())),
+            Some(OperationRecord::Copy { .. })
+        ));
+    }
+
+    /// #2781: 削除が恒久になる宛先への途中失敗した copy は記録しない（Undo が恒久削除になる）。
+    #[test]
+    fn partial_record_copy_into_permanent_delete_fs_is_none() {
+        let pt = pending_cross_fs_copy(local_fs(), Arc::new(MockFileSystem::new(vec![])));
         assert!(build_partial_transfer_record(pt, Some(clean_info())).is_none());
     }
 
@@ -9351,12 +9392,13 @@ mod tests {
 
     #[test]
     fn forward_transfer_failure_with_partial_changes_clears_redo() {
-        // 可逆レコードを作れない失敗（cross-FS copy = dest をごみ箱送りできない）でも、完了済み
-        // 項目が残るなら新たな前向き変更として redo を無効化する（履歴の分岐破壊を防ぐ）。
+        // 可逆レコードを作れない失敗（削除が恒久の宛先への copy = dest をごみ箱送りできない,
+        // #2781）でも、完了済み項目が残るなら新たな前向き変更として redo を無効化する（履歴の
+        // 分岐破壊を防ぐ）。
         let mut s = UndoState::default();
         s.redo_stack.push(opaque().into());
         let src: Arc<dyn FileSystem> = local_fs();
-        let dest: Arc<dyn FileSystem> = local_fs(); // 別インスタンス → cross-FS copy
+        let dest: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![])); // ごみ箱なし
         let id = JobId::from_raw(15);
         s.pending.insert(
             id,
@@ -9376,7 +9418,7 @@ mod tests {
 
         assert!(
             s.undo_stack.is_empty(),
-            "cross-FS copy は可逆レコードを積まない"
+            "削除が恒久の宛先への copy は可逆レコードを積まない"
         );
         assert!(
             s.redo_stack.is_empty(),
