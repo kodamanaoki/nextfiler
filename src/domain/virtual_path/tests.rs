@@ -6602,7 +6602,10 @@ fn root_children_are_not_roots_across_services() {
         "https://contoso-my.sharepoint.com/personal/u/Documents/nf-verify-2781",
     ] {
         let vp = VirtualPath::from_string(url);
-        assert!(!vp.is_root_location(), "ルート直下は 1 項目: {url} → {vp:?}");
+        assert!(
+            !vp.is_root_location(),
+            "ルート直下は 1 項目: {url} → {vp:?}"
+        );
         let parent = vp.parent().unwrap_or_else(|| panic!("親がある: {url}"));
         assert!(parent.is_root_location(), "親はルート: {url} → {parent:?}");
     }

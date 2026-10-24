@@ -289,14 +289,13 @@ impl VirtualPathOps for VirtualPath {
                     // 拒否していた）。ブラウザーの `?id=` を展開した `/personal/{cid}/…` は
                     // `personal/{cid}` までがドライブの入れ物——FS 側の `url_prefix` 解決
                     // （`onedrive_filesystem.rs`）と同じ境界に揃える。
-                    let root_len =
-                        if segments.first().map(String::as_str) == Some("personal")
-                            && segments.len() >= 2
-                        {
-                            2
-                        } else {
-                            0
-                        };
+                    let root_len = if segments.first().map(String::as_str) == Some("personal")
+                        && segments.len() >= 2
+                    {
+                        2
+                    } else {
+                        0
+                    };
                     if segments.len() <= root_len {
                         None
                     } else {
