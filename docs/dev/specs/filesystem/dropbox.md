@@ -333,7 +333,7 @@ POST /files/list_folder
 | ダウンロード | `open_read` | ✅ 実装済 | `POST /files/download`（実体は `dropbox_filesystem/reader.rs`） |
 | アップロード | `open_write` | ✅ 実装済 | `POST /files/upload`（< 4 MB）/ `upload_session/*`（≥ 4 MB） |
 | リネーム | `rename` | ✅ 実装済 | `POST /files/move_v2` |
-| 削除 | `delete_items` | ✅ 実装済 | `POST /files/delete_v2`（ごみ箱行き）。`trashes_restorably`（#2713）: **ファイルだけ**戻せる。応答の `metadata.id`（`id:...`）を鍵にし、`Z` は `untrash_one` が `files/get_metadata`（`include_deleted`）で元のパスを確かめ → `files/list_revisions {path: id, mode: "id", limit: 1}` の最新 rev で `files/restore {path, rev}`。フォルダーは鍵 `None`（`files/restore` は rev 必須でフォルダーに無い）で、1 件でも含む削除はその全体が取り消せない記録になる |
+| 削除 | `delete_items` | ✅ 実装済 | `POST /files/delete_v2`（ごみ箱行き）。`trashes_restorably`（#2713・#2751）: ファイルと、往復 100 以内のフォルダーを戻せる。ファイルは応答の `metadata.id`（`id:...`）を鍵にし、`Z` は `untrash_one` が `files/get_metadata`（`include_deleted`）で元のパスを確かめ → `files/list_revisions {path: id, mode: "id", limit: 1}` の最新 rev で `files/restore {path, rev}`。フォルダーは削除の前に `files/list_folder {recursive}` で配下のファイル（相対パス・id・rev）と空のフォルダー（葉）を控え、その控えを鍵 `dbxtree:{JSON}` にしてから削除する（`folder_trash.rs`。ファイル 1 件の削除でも列挙の往復が 1 回増え、409 `not_folder` で種別を判定する。列挙から削除までの間に足された項目は控えに載らない）。往復の数（ファイル＋空のフォルダー）が 100 を超える・列挙に失敗したフォルダーは鍵 `None` で、1 件でも含む削除はその全体が取り消せない記録になる。詳細は 5.6 |
 | コピー | `copy_items` | ✅ 実装済 | `POST /files/copy_v2` |
 | 移動 | `move_items` | ✅ 実装済 | `POST /files/move_v2` |
 | 複製 | `duplicate_item` | ✅ 実装済 | `POST /files/copy_v2`（ラッパー） |
@@ -471,8 +471,27 @@ POST /files/move_v2   { "from_path": "...", "to_path": "...", "autorename": fals
 - 削除後でも `files/list_revisions {path: "id:...", mode: "id"}` は最新 rev を返す。409 `path/not_found`・entries 空、
   `files/restore` の 409 `path/not_found` / `invalid_revision` は `PathNotFound`（もう戻せない）。
 - 親フォルダーが消えていても restore は親を作り直して成功する。
-- **フォルダーは戻せない**: `files/restore` は rev 必須でフォルダーに無く、削除済みフォルダーへの `list_folder` は
-  409 `path/not_found`。フォルダーは鍵 `None`（別 Issue）。
+- **フォルダーは削除前に控える**（#2751）: `files/restore` は rev 必須でフォルダーに無く、削除済みフォルダーへの
+  `list_folder` は 409 `path/not_found` なので、後から中身を列挙できない。そこで `delete_items` は削除の前に
+  `files/list_folder {recursive}` で配下のファイル（相対パス・id・rev）と空のフォルダー（葉）を控え、
+  `dbxtree:{JSON}` を鍵にする。往復の数（ファイル＋空のフォルダー）が 100 を超える・列挙に失敗したフォルダーは
+  控えず鍵 `None`（その削除全体が取り消せない記録）。
+- `Z`（フォルダー）: 元の場所に生きているフォルダーがあれば中身を見て、控えに無い id のファイルが 1 つでもあれば
+  `AlreadyExists` で何もしない。控えの id だけ／ファイルが無いなら合流して足りない分だけ戻す。足りない
+  ファイルを控えた rev で `files/restore` し、その後に空のフォルダーを `create_folder_v2` で作り直す。409
+  `in_progress` は呼び直さず、同じ id で生きるまで最大 60 秒待つ（待ちきれなければエラーで止め、記録は残す。前回の
+  `in_progress` が未完了のまま次の `Z` をすると複製 `f (1).txt` ができうる競争は残る）。全ファイルがもう戻せなければ
+  gone（記録を捨てる）。一部だけ戻せないファイルがあっても残りを戻して成功扱い（失ったものはログに警告）。1 件約
+  3.5 秒なので 100 ファイルで最悪約 6 分。取消は往復の合間で効く。
+- 実測（2026-10-24、実アカウント）:
+  - 子の `files/restore` は消えた親フォルダーを作り直すが、**作り直したフォルダーの id は新しい**（元の id は
+    戻らない）。
+  - 控えた rev はそのまま `files/restore` に渡せ（`list_revisions` を経なくてよい）、戻ったファイルは元の id のまま。
+  - `files/restore` は同じパスの別 id のファイルを黙って上書きし、利用者が作り直した同名フォルダーへはその中へ
+    200 で戻る。
+  - `files/restore` は 1 件約 3.5 秒かかり、時に 409 `in_progress`（受け付けたが未完了。後で完了し、その間に
+    呼び直すと `f (1).txt` のような複製ができる）。
+  - `files/create_folder_v2` は途中の親もまとめて作る。
 
 ---
 

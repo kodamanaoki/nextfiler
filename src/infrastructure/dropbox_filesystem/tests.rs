@@ -2296,6 +2296,156 @@ fn untrash_folder_all_gone_is_path_not_found() {
     assert_eq!(outcome.gone, vec![d_key()]);
 }
 
+fn restore_key(
+    fs: &DropboxFileSystem,
+    key: PathBuf,
+) -> (
+    crate::domain::file_system::TrashRestoreOutcome,
+    Result<(), AppError>,
+) {
+    fs.restore_trashed(
+        &[TrashedItem {
+            src: home_url("d"),
+            trash: key,
+        }],
+        None,
+        None,
+        None,
+    )
+}
+
+/// 元の場所にファイルが居座っていれば何も呼ばない。落ちる条件: ファイルの下へ戻そうとする。
+#[test]
+fn untrash_folder_over_a_file_is_conflict() {
+    let mut server = Server::new();
+    let _live = mock_post(&mut server, "/files/list_folder", 409, NOT_FOLDER_409, 1);
+    let restore = mock_post(&mut server, "/files/restore", 200, "{}", 0);
+    let fs = create_test_fs(&server.url());
+    let (_, result) = restore_folder(&fs);
+    restore.assert();
+    assert!(matches!(result, Err(AppError::AlreadyExists(n)) if n == "d"));
+}
+
+/// 中身の無いフォルダーの控えは空で、戻すときは起点自身を作り直す。
+/// 落ちる条件: 何も作らずに成功を返す（空のフォルダーが戻らない）。
+#[test]
+fn untrash_empty_folder_recreates_the_folder_itself() {
+    let mut server = Server::new();
+    let _live = mock_post(&mut server, "/files/list_folder", 409, NOT_FOUND_409, 1);
+    let mkdir = mock_mkdir(&mut server, "/d", 1);
+    let fs = create_test_fs(&server.url());
+    let key = super::folder_trash::FolderManifest {
+        files: vec![],
+        empty_dirs: vec![],
+    }
+    .encode();
+    let (outcome, result) = restore_key(&fs, key.clone());
+    result.expect("restore");
+    mkdir.assert();
+    assert_eq!(outcome.restored, vec![key]);
+}
+
+/// 空のフォルダーの位置にファイルが居座っていれば `AlreadyExists`。
+/// 落ちる条件: `path/conflict/file` をフォルダーの既存と同じく成功扱いにする。
+#[test]
+fn untrash_folder_empty_dir_blocked_by_a_file_is_conflict() {
+    let mut server = Server::new();
+    let _live = mock_post(&mut server, "/files/list_folder", 409, NOT_FOUND_409, 1);
+    let _restore = mock_restore(&mut server, "/d/a.txt", 200, r#"{"id":"id:A"}"#, 1);
+    let _mkdir = mock_post(
+        &mut server,
+        "/files/create_folder_v2",
+        409,
+        r#"{"error_summary":"path/conflict/file/..","error":{".tag":"path"}}"#,
+        1,
+    );
+    let fs = create_test_fs(&server.url());
+    let (outcome, result) = restore_folder(&fs);
+    assert!(matches!(result, Err(AppError::AlreadyExists(n)) if n == "E"));
+    assert!(outcome.restored.is_empty());
+}
+
+/// 一部のファイルだけもう戻せないときは、残りを戻して成功（失った分は Dropbox のごみ箱にも無い）。
+/// 落ちる条件: 1 件の欠けで全体を gone にして、戻せた分の記録まで捨てる／途中で止める。
+#[test]
+fn untrash_folder_partly_gone_restores_the_rest() {
+    let mut server = Server::new();
+    let _live = mock_post(&mut server, "/files/list_folder", 409, NOT_FOUND_409, 1);
+    let restored = mock_restore(&mut server, "/d/a.txt", 200, r#"{"id":"id:A"}"#, 1);
+    let _gone = server
+        .mock("POST", "/files/restore")
+        .match_body(Matcher::Json(
+            serde_json::json!({ "path": "/d/b.txt", "rev": "2" }),
+        ))
+        .with_status(409)
+        .with_body(r#"{"error_summary":"invalid_revision/..","error":{}}"#)
+        .expect(1)
+        .create();
+    let fs = create_test_fs(&server.url());
+    let key = super::folder_trash::FolderManifest {
+        files: vec![
+            super::folder_trash::ManifestFile {
+                rel: "a.txt".into(),
+                id: "id:A".into(),
+                rev: "1".into(),
+            },
+            super::folder_trash::ManifestFile {
+                rel: "b.txt".into(),
+                id: "id:B".into(),
+                rev: "2".into(),
+            },
+        ],
+        empty_dirs: vec![],
+    }
+    .encode();
+    let (outcome, result) = restore_key(&fs, key.clone());
+    result.expect("partly restored");
+    restored.assert();
+    assert_eq!(outcome.restored, vec![key]);
+}
+
+/// 控えを取る列挙は `has_more` なら続きを読む。落ちる条件: 1 ページ目だけで控える（配下が欠ける）。
+#[test]
+fn trash_one_folder_reads_every_page() {
+    let mut server = Server::new();
+    let _p1 = server
+        .mock("POST", "/files/list_folder")
+        .with_status(200)
+        .with_body(
+            serde_json::json!({
+                "entries": [
+                    tree_entry("folder", "/d", "d", "id:D", ""),
+                    tree_entry("file", "/d/a.txt", "a.txt", "id:A", "1"),
+                ],
+                "cursor": "c1",
+                "has_more": true,
+            })
+            .to_string(),
+        )
+        .create();
+    let p2 = server
+        .mock("POST", "/files/list_folder/continue")
+        .match_body(Matcher::Json(serde_json::json!({ "cursor": "c1" })))
+        .with_status(200)
+        .with_body(
+            serde_json::json!({
+                "entries": [tree_entry("folder", "/d/e", "E", "id:E", "")],
+                "cursor": "c2",
+                "has_more": false,
+            })
+            .to_string(),
+        )
+        .expect(1)
+        .create();
+    let _d = mock_delete(&mut server, "/d", FOLDER_DELETED);
+    let fs = create_test_fs(&server.url());
+    let trashed = fs
+        .delete_items(&[home_url("d")], None, None, None, None)
+        .expect("delete");
+    p2.assert();
+    assert_eq!(trashed[0].trash, d_key());
+}
+
 /// フォルダーの中の往復の合間で取消を見る（1 項目に何分もかかりうるため）。
 /// 落ちる条件: 取消を見ずに restore を呼び続ける。
 #[tokio::test]

@@ -77,13 +77,21 @@ impl FolderManifest {
     /// `list_folder {recursive}` の項目（削除するフォルダー自身を含む）から控えを組む。
     ///
     /// 往復の数が [`MAX_RESTORE_UNITS`] を超える・項目の形が読めないときは `None`。
-    /// 削除するフォルダー自身は `path_lower` が最も短いフォルダー（再帰列挙には起点自身が載る）。
-    pub(super) fn from_entries(entries: &[serde_json::Value]) -> Option<Self> {
+    ///
+    /// 起点は `path_lower` が `api_path`（列挙した起点の API パス）と大小無視で一致するフォルダー。
+    /// 見つからなければ `None`——「最も浅いフォルダー」で推定すると、起点の載らない応答で
+    /// 配下のフォルダーを起点と取り違え、別の場所へ黙って戻す控えができる（PR セルフレビュー）。
+    pub(super) fn from_entries(api_path: &str, entries: &[serde_json::Value]) -> Option<Self> {
+        // 起点自身が 1 件載るので、往復の上限＋1 件を超えれば組むまでもなく超過。
+        if entries.len() > MAX_RESTORE_UNITS + 1 {
+            return None;
+        }
+        let want = api_path.to_lowercase();
         let top = entries
             .iter()
             .filter(|e| e[".tag"] == "folder")
             .filter_map(|e| e["path_lower"].as_str())
-            .min_by_key(|p| p.len())?
+            .find(|p| *p == want)?
             .to_string();
         let prefix = format!("{top}/");
         // 相対の小文字パス → 名前。大小を保った相対パスを区間ごとに引き直すため。
@@ -176,16 +184,19 @@ pub(super) enum Tree {
     NotFound,
 }
 
-/// `api_path` を再帰列挙する。項目が `limit` を超えたところで打ち切る（ページ単位）。
+/// `api_path` を再帰列挙する。項目が `limit` を超えたところで打ち切る（ページ単位。数えるのは
+/// フォルダーも含む項目の数なので、往復の数より先に打ち切りに届くことがある——安全側の不一致）。
 pub(super) async fn list_tree(
     http: &CloudHttp<'_>,
     api_path: &str,
     limit: usize,
 ) -> Result<Tree, AppError> {
+    // 1 ページの件数も上限に合わせる（上限 101 件の控えのために 2000 件を受け取らない）。
+    let page = limit.saturating_add(1).clamp(1, 2000);
     let resp = post_json(
         http,
         "files/list_folder",
-        serde_json::json!({ "path": api_path, "recursive": true, "limit": 2000 }),
+        serde_json::json!({ "path": api_path, "recursive": true, "limit": page }),
     )
     .await?;
     if resp.status().as_u16() == 409 {
@@ -236,7 +247,7 @@ pub(super) async fn capture(http: &CloudHttp<'_>, api_path: &str) -> Option<Fold
         Ok(Tree::Folder {
             entries,
             truncated: false,
-        }) => FolderManifest::from_entries(&entries),
+        }) => FolderManifest::from_entries(api_path, &entries),
         Ok(_) => None,
         Err(e) => {
             log::warn!("Dropbox: 削除前の列挙に失敗したので取り消せない削除にします: {e}");
@@ -249,12 +260,19 @@ pub(super) async fn capture(http: &CloudHttp<'_>, api_path: &str) -> Option<Fold
 ///
 /// 1. 元の場所に生きているフォルダーがあれば中身を見る。控えに無い id のファイルが 1 つでも
 ///    あれば利用者の物なので `AlreadyExists`（`files/restore` は上書き・合流してしまう）。
-///    控えの id だけ（＝途中まで戻した続き・外で戻された）か空なら、足りない分だけ戻す。
+///    控えの id だけ（＝途中まで戻した続き・外で戻された）かファイルが無いなら、足りない分だけ
+///    戻す（利用者が作り直したファイルの無い同名フォルダーへは合流する。何も上書きしないため）。
 ///    ファイルが居座っていれば `AlreadyExists`。
 /// 2. まだ生きていないファイルを控えた rev で `files/restore`。
 /// 3. 全ファイルがもう戻せない（`not_found` / `invalid_revision`）なら `PathNotFound`（gone）。
-///    フォルダーを作る前に判定する（戻せないのに空の器だけ作らない）。
+///    フォルダーを作る前に判定する（戻せないのに空の器だけ作らない）。**一部だけ戻せない**
+///    ときは残りを戻して成功とし、失った件数を警告ログに残す——その分はもう Dropbox の
+///    ごみ箱にも無く、記録を残しても `Z` は二度と戻せない（残すと Undo の先頭に居座る）。
 /// 4. 空のフォルダーを `create_folder_v2` で作る（既にあれば良し）。
+///
+/// **残る競争**: `in_progress` の待ちが打ち切られた後、その復元が終わる前に次の `Z` をすると、
+/// 1 の列挙にまだ現れないので同じファイルへ `files/restore` を呼び直し、複製（`f (1).txt`）が
+/// できうる。受け付け済みの復元を問い合わせる API が無いため、待ちの上限で薄めるだけにしている。
 pub(super) async fn untrash_folder(
     http: &CloudHttp<'_>,
     src: &Path,
@@ -296,6 +314,12 @@ pub(super) async fn untrash_folder(
     // 3. 全部もう戻せない。
     if !manifest.files.is_empty() && live.is_empty() && gone == manifest.files.len() {
         return Err(AppError::PathNotFound(src.to_string_lossy().into_owned()));
+    }
+    if gone > 0 {
+        log::warn!(
+            "Dropbox: {api_path} の {gone}/{} 件はもう戻せないため、残りだけ戻します",
+            manifest.files.len()
+        );
     }
 
     // 4. 空のフォルダー。控えが空なら起点自身が空のフォルダーだった。
@@ -451,7 +475,7 @@ mod tests {
             entry("file", "/w/a/sub/deep/f.txt", "F.txt"),
             entry("file", "/w/a/g.txt", "g.txt"),
         ];
-        let m = FolderManifest::from_entries(&entries).expect("manifest");
+        let m = FolderManifest::from_entries("/w/A", &entries).expect("manifest");
         assert_eq!(
             m.files,
             vec![
@@ -477,9 +501,20 @@ mod tests {
         for i in 0..=MAX_RESTORE_UNITS {
             entries.push(entry("file", &format!("/a/f{i}"), &format!("f{i}")));
         }
-        assert!(FolderManifest::from_entries(&entries).is_none());
+        assert!(FolderManifest::from_entries("/a", &entries).is_none());
         entries.pop();
-        assert!(FolderManifest::from_entries(&entries).is_some());
+        assert!(FolderManifest::from_entries("/a", &entries).is_some());
+    }
+
+    /// 起点自身が応答に載らなければ控えない（配下のフォルダーを起点と取り違えない）。
+    /// 落ちる条件: 最も浅いフォルダーを起点と推定し、`b/f.txt` を `f.txt` として控える。
+    #[test]
+    fn manifest_without_top_entry_is_none() {
+        let entries = vec![
+            entry("folder", "/w/a/b", "b"),
+            entry("file", "/w/a/b/f.txt", "f.txt"),
+        ];
+        assert!(FolderManifest::from_entries("/w/a", &entries).is_none());
     }
 
     /// 鍵は往復でき、ファイルの鍵（`id:`）はフォルダーの鍵と取り違えない。

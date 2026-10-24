@@ -172,9 +172,9 @@ FD / あふ系のマーク操作体系を芯として残す判断（#1379）に�
 × の FS で `Shift+Delete` を押すと、**通常削除**として実行します（確認ダイアログも通常削除の
 文言）。サーバー側のごみ箱から復元できるものを「元に戻せません」と案内しないためです。
 
-この通常削除のうち、**OneDrive 個人用・Box・Dropbox のファイル・MEGA**は NextFiler の Undo（`Z`）で戻せます
-（#2713・#2756。復元の鍵を捕捉して `restore_trashed` で戻す。下の表）。**OneDrive for Business / SharePoint /
-Dropbox のフォルダー**は戻せません。これらの `delete_items` は鍵を捕捉できず空を返すため、履歴に積まれる
+この通常削除のうち、**OneDrive 個人用・Box・Dropbox のファイルとフォルダー・MEGA**は NextFiler の Undo（`Z`）で戻せます
+（#2713・#2756・#2751。復元の鍵を捕捉して `restore_trashed` で戻す。下の表）。**OneDrive for Business / SharePoint /
+往復の数が 100 を超える（または配下の列挙に失敗した）Dropbox のフォルダー**は戻せません。これらの `delete_items` は鍵を捕捉できず空を返すため、履歴に積まれる
 `Delete` レコードの `trash_paths` が空になり、[undo_redo.md](../../architecture/undo_redo.md) の
 「可逆性の判定」で定めた条件を満たさないからです。復元は各サービスの Web UI 等でサーバー側の
 ごみ箱から行ってください。
@@ -188,14 +188,15 @@ Dropbox のフォルダー**は戻せません。これらの `delete_items` は
 | WebDAV（Nextcloud / ownCloud を除く）/ SFTP / FTP / S3 | 仮想ごみ箱へ退避 | ○ |
 | Nextcloud / ownCloud（WebDAV） | サーバー側のごみ箱 | × |
 | OneDrive for Business / SharePoint / Seafile | サーバー側のごみ箱 | × |
-| Dropbox のフォルダー（1 件でも含む削除） | サーバー側のごみ箱（`files/delete_v2`） | ×（`files/restore` は rev 必須でフォルダーに無い） |
+| Dropbox の、往復の数（ファイル＋空のフォルダー）が 100 を超える／列挙に失敗したフォルダー（1 件でも含む削除） | サーバー側のごみ箱（`files/delete_v2`） | ×（削除前に配下を控えられない） |
 | OneDrive 個人用 | recycle bin（`DELETE`。削除前に item id を控える） | ○（`POST items/{id}/restore`。仮想ごみ箱は使わない） |
 | Box | Box のごみ箱（`DELETE`） | ○（`POST /{files\|folders\|web_links}/{id}`。仮想ごみ箱は使わない） |
 | Dropbox のファイル | Dropbox のごみ箱（`files/delete_v2`） | ○（`files/restore`。仮想ごみ箱は使わない） |
+| Dropbox のフォルダー（往復 100 以内） | Dropbox のごみ箱（削除前に配下を控えて `files/delete_v2`。#2751） | ○（控えたファイルを 1 件ずつ `files/restore`、空のフォルダーを `create_folder_v2`。1 件約 3.5 秒。仮想ごみ箱は使わない） |
 | MEGA | MEGA のごみ箱（Rubbish Bin へ `m`。#2536） | ○（元の親へ `m`。#2756。仮想ごみ箱は使わない） |
 | Google Drive | Drive のごみ箱（`PATCH /files/{id}` `{"trashed": true}`。#2712） | ○（`{"trashed": false}` で戻す。仮想ごみ箱は使わない） |
 
-OneDrive 個人用・Box・Dropbox のファイル・MEGA は、元の場所に同名の項目があると戻さず「既に存在します」で止まる（OneDrive 個人用は既存を改名し、Dropbox は既存を黙って上書きし、MEGA は同名を並べるため、事前に確かめる）。OneDrive 個人用と MEGA は、元の親がまだごみ箱に居る間や、削除後に元の親が移動されたときも戻さない（親を先に戻す・元の場所へ戻す）。
+OneDrive 個人用・Box・Dropbox のファイル・MEGA は、元の場所に同名の項目があると戻さず「既に存在します」で止まる（OneDrive 個人用は既存を改名し、Dropbox は既存を黙って上書きし、MEGA は同名を並べるため、事前に確かめる）。Dropbox のフォルダーは、元の場所に生きている同名フォルダーに控えに無い id のファイルが 1 つでもあれば止まり、控えの id のファイルだけ（またはファイル無し）なら合流して足りない分だけ戻す。OneDrive 個人用と MEGA は、元の親がまだごみ箱に居る間や、削除後に元の親が移動されたときも戻さない（親を先に戻す・元の場所へ戻す）。
 
 完全削除（`Shift+Delete`）は仮想ごみ箱を通らず、常に恒久削除です。退避には合計サイズの上限
 （`virtual_trash_max_mb`、既定 1024 MiB）があり、超えると何も消さずに `Shift+Delete` を案内します。
