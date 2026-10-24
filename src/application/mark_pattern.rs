@@ -494,7 +494,7 @@ mod tests {
             panic!("正規表現の誤りとして報告されるべき");
         };
         // 空でないことだけを見ると、`regex parse error:` の 1 行目でも通ってしまう
-        // ——トーストは 1 行・末尾省略で描くので、それでは理由が届かない。
+        // ——トーストに載せたいのは理由の 1 行で、先頭の `regex parse error:` では理由が届かない。
         assert_eq!(message, "error: unclosed character class");
         assert!(!message.contains('\n'), "トーストは 1 行しか描かない");
     }

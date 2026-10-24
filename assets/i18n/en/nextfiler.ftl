@@ -1344,7 +1344,8 @@ error-internal = Internal error: {$message}
 error-invalid-file-name = Invalid file name: {$name}
 # Abnormal names (trailing dot/space, bare reserved device names) cannot go to the recycle
 # bin (#1706). Permanent delete still works, so point at the next move. Shown as a modal —
-# the toast is a single 320-logical-px line and cut the hint off mid-word on real hardware.
+# the toast was then a single 320-logical-px line and cut the hint off mid-word on real hardware
+# (toasts wrap since #2772).
 error-untrashable-name = These items cannot be moved to the recycle bin: {$names}
     Use Shift+Delete to delete them permanently (this cannot be undone).
 # Deleting would exceed the virtual trash size limit (#1434). Nothing was deleted.
@@ -2659,7 +2660,7 @@ duplicate-options-error-unreadable-tokens = A condition has a value that cannot 
 toast-update-available = Update available: {$version} (click to open)
 
 # Config load failure (#1290)
-# Keep this short: toasts are fixed-width, single-line, and overflow is ellipsized.
+# Keep this short: toasts are fixed-width and wrap, and past 8 lines the end is ellipsized.
 # The failure details (missing field ... etc.) stay in the warn log.
 toast-config-load-failed = Config unreadable; using defaults (click to open)
 
@@ -2671,7 +2672,7 @@ jump-list-recent = Recent
 tray-menu-open = Open
 tray-menu-new-window = New Window
 tray-menu-exit = Exit
-# Keep toasts short (fixed width, single line). Details stay in the warn log.
+# Keep toasts short (fixed width, wrapped). Details stay in the warn log.
 toast-hotkey-register-failed = Cannot register hotkey {$chord} (in use by another app)
 toast-hotkey-invalid = Hotkey "{$value}" in settings cannot be used
 toast-tray-icon-failed = Tray icon could not be shown (minimize-to-tray stays off)

@@ -437,9 +437,10 @@ impl SchemeProvider for SearchSchemeProvider {
         // [`AppError::SearchUnsupported`] を返す。判定点を 1 つに保つための分担で、ここで
         // 理由を推測し直すと、実装の宣言と二重管理になってドリフトする。
         //
-        // **場所を文面に含めない。** この通知はトースト（`Recoverable`）で出るが、トーストは
+        // **場所を文面に含めない。** この通知はトースト（`Recoverable`）で出るが、当時のトーストは
         // 幅 320 論理 px の単一行・末尾省略（`DT_SINGLELINE | DT_END_ELLIPSIS`）で、クラウドの
-        // 共有リンクのような長い URL を差し込むと肝心の理由まで省略で消える（実機で確認）。
+        // 共有リンクのような長い URL を差し込むと肝心の理由まで省略で消えた（実機で確認。
+        // #2772 でトーストは折り返すようになったが、長い URL は行数を食うので判断は変えない）。
         // 利用者は今その場所に立っているので、場所を繰り返す価値も薄い。
         Err(AppError::SearchUnsupported(ErrorDetail::key(
             "search-unsupported-base",

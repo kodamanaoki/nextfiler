@@ -684,7 +684,7 @@ impl FileOperationController {
             if report.unfinished.is_empty() && report.nothing_matched {
                 if let Some(toast) = &mut state.ui.toast_manager {
                     use crate::presentation::components::toast_notification::ToastOptions;
-                    // トーストは 1 行で幅が限られる（480px で末尾が省略される）ので、動詞を載せず短く言う。
+                    // トーストは幅が限られ折り返す（最大 8 行）ので、動詞を載せず読み切れる長さで短く言う。
                     toast.show(ToastOptions::info(crate::fl!(
                         "toast-transfer-nothing-matched"
                     )));
