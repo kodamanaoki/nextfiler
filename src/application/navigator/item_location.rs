@@ -355,10 +355,10 @@ pub fn transferred_identity_key(
     dest_boundary: &Path,
 ) -> Option<String> {
     // MEGA（#2536）も組めない: 境界パスの区間はノードハンドルで、`rel_dir` と名前は表示名。
-    // ストリーミング転送の実績は `/<連鎖>/<名前>` という合成パスなので、ここで組むと
-    // `/<h>/report.txt` という実在しないキーになる。同一 FS 内のネイティブ移動（実宛先が
-    // ハンドルで返る）は [`natively_moved_identity_key`] が扱う。ここ（ストリーミング・コピー）は
-    // 従来どおり組めない。
+    // 宛先ディレクトリと名前から組むと `/<h>/report.txt` という実在しないキーになる。実績が
+    // ハンドルで返る経路——同一 FS 内のネイティブ移動（#2755）と、別の FS からのストリーミング
+    // 転送（ジョブが `landed_identity` で引き直す、#2763）——は、タグ追従が
+    // [`natively_moved_identity_key`] で組む。
     if matches!(
         dest_dir,
         VirtualPath::GoogleDrive { .. }
@@ -393,9 +393,11 @@ pub fn transferred_identity_key(
 /// `/<宛先の連鎖>/<元のハンドル>` で、そのまま一覧の行が導くキー（`identity_key_of`）になる。
 /// `rel_dir` は実宛先が連鎖ごと持っているので使わない。
 ///
-/// ストリーミング転送（別 FS インスタンスから）の実績も `/<連鎖>/<名前>` の形で、`Document` の
-/// ような 8 文字英数字の名前はハンドルと形で区別できない。**ネイティブ着地かどうかは呼び出し側が
-/// 出所 FS と宛先 FS の同一性で決める**こと。ここでは最後の区間がハンドルの形かだけを見る。
+/// 別の FS からのストリーミング転送でも、ジョブは実績を書いたノードの `/<連鎖>/<新ハンドル>` で
+/// 記録する（`landed_identity`、#2763）ので同じ規則で組める（配下は控えた着地から 1 件ずつ）。
+/// `Document` のような 8 文字英数字の名前はハンドルと形で区別できないので、**実績がハンドルで返る
+/// 経路かどうかは呼び出し側が決める**こと（出所 FS と宛先 FS の同一性・ジョブの契約）。ここでは
+/// 最後の区間がハンドルの形かだけを見る。
 ///
 /// MEGA 以外は [`transferred_identity_key`] に委譲する（挙動不変）。
 pub fn natively_moved_identity_key(
@@ -419,6 +421,13 @@ pub fn natively_moved_identity_key(
             .sibling_from_fs_path(dest_boundary)
             .to_canonical_url(),
     )
+}
+
+/// 境界パスの区間が表示名でなく項目の同一性（ノードハンドル）のロケーションか（MEGA、#2763）。
+/// その宛先へ別の FS から運んだ項目は、頂点も配下も新しいハンドルになるので、出所のキーの接頭辞を
+/// 差し替えても宛先キーにならない。
+pub fn names_by_identity(location: &VirtualPath) -> bool {
+    matches!(location, VirtualPath::Mega { .. })
 }
 
 /// MEGA のノードハンドルの形（8 文字、ASCII 英数字・`-`・`_`）。

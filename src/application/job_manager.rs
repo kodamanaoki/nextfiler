@@ -2983,12 +2983,14 @@ pub struct ItemOutcome {
 ///
 /// - `src`: 出所の境界パス（`src_fs` が列挙で返したもの）
 /// - `dest`: 実際の着地。`create_dir` / `create_file` の戻り値で、ID ベース FS では実 ID、
-///   パス型では合成パス
+///   パス型では合成パス。境界パスの区間が同一性の FS（MEGA、#2763）ではファイルも書いたノードの
+///   境界パス（`landed_identity`）
 /// - `rel_dir`: 走査のキュー（`CopyStop::queue`）の `rel_dir`。ジョブの宛先ディレクトリの下に切ったセグメント列で、
 ///   先頭はトップレベル項目が宛先で名乗る名前
 ///
 /// 読み手はタグ追従。フラット ID（Google Drive / Box）では子の境界パスが親の配下にならない
-/// ので、パスから導けず、降りながら控えるしかない。
+/// ので、パスから導けず、降りながら控えるしかない。MEGA へ運んだ子も新しいハンドルになるので
+/// 同じ（#2763）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DescendantLanding {
     pub src: PathBuf,
@@ -3342,8 +3344,15 @@ fn copy_one_item(
                     stop.wrote |= !confirmed_existing;
                     p
                 }
-                // ID ベース FS は親 id が無いと先へ進めないため失敗を伝播する。
-                Err(e) if ctx.w_dest_fs.requires_create_before_write() => return Err(e),
+                // ID ベース FS は親 id が無いと先へ進めないため失敗を伝播する。境界パスの区間が
+                // 同一性の FS（MEGA、#2763）も同じ——`親/名前` の合成パスは子の親として解けず、
+                // 中身の無いフォルダーなら作れていないのに `Copied` になる。
+                Err(e)
+                    if ctx.w_dest_fs.requires_create_before_write()
+                        || ctx.w_dest_fs.reports_landed_identity() =>
+                {
+                    return Err(e);
+                }
                 // パスベース FS は従来どおりエラーを無視し、合成パスを親として続行する。
                 Err(_) => target_path.clone(),
             };
@@ -3642,6 +3651,11 @@ fn copy_one_item(
             // （`finish(false)`。#1080）。落とす前に日時を書くと、まだ在らない / これから
             // 置き換わる実体を相手にすることになる。
             drop(writer);
+            // 実績に載せる着地。境界パスの区間が同一性の FS（MEGA、#2763）では、書き込み前に組んだ
+            // `親/名前` の合成パスは一覧の行のキーにならない（新規も上書きも新しいハンドルになる）。
+            // 書いたノードの境界パスへ引き直し、タグ追従がそこから宛先キーを組めるようにする。
+            // **次の書き込みより前に**引く（FS はスレッドごとに直前の書き込みしか控えない）。
+            let landed_at = landed_dest(ctx.w_dest_fs, &write_target);
             // 出所の更新日時を宛先へ戻す（#1827）。値は運ぶ前の `get_item` が返したもので、
             // 出所側の往復は増えない。
             //
@@ -3677,7 +3691,9 @@ fn copy_one_item(
                 cell.borrow_mut()
                     .push(crate::application::copy_verify::VerifyPair {
                         src: src_path.clone(),
-                        dest: write_target.clone(),
+                        // 書いたノードそのもの（#2763）。MEGA は同名が並びうるので、合成パスの名前で
+                        // 引くと別のノードを検証しうる。他の FS では `write_target` と同じ。
+                        dest: landed_at.clone(),
                         name: item.name.clone(),
                         dest_name: landed_name.clone(),
                         top_src: top_src.to_path_buf(),
@@ -3686,11 +3702,11 @@ fn copy_one_item(
             }
 
             if is_root {
-                root_dest = Some(write_target.clone());
+                root_dest = Some(landed_at);
             } else if ctx.record_descendants {
                 descendants.push(DescendantLanding {
                     src: src_path.clone(),
-                    dest: write_target.clone(),
+                    dest: landed_at,
                     rel_dir: rel_dir.clone(),
                 });
             }
@@ -3731,6 +3747,34 @@ fn copy_one_item(
         ItemOutcomeKind::Copied { dest }
     };
     Ok((kind, descendants))
+}
+
+/// 書き込みを終えた `written` の、実績に載せる着地（#2763）。
+///
+/// 境界パスの区間が同一性の FS（[`reports_landed_identity`]）は、書いたノードの境界パスを
+/// [`landed_identity`] で引き直す。他の FS は `written` そのまま（挙動不変）。
+///
+/// 引けなければ合成パスのまま記録する（Undo はこの形でも FS が名前で解く）。書き込みが成功して
+/// いれば受け皿にハンドルが入り、引き取りは同じスレッドの次の書き込みより前なので、起きない想定。
+/// 起きるとタグ追従は末尾が名前の形の実績を追わない——ただし 8 文字の英数字の名前（`Makefile`）は
+/// ハンドルと形で区別できず、実在しないキーへ追従しうる。そのため `log::error!` で残す。
+///
+/// [`reports_landed_identity`]: crate::domain::file_system::WritableFileSystem::reports_landed_identity
+/// [`landed_identity`]: crate::domain::file_system::WritableFileSystem::landed_identity
+fn landed_dest(
+    w_dest_fs: &dyn crate::domain::file_system::WritableFileSystem,
+    written: &std::path::Path,
+) -> PathBuf {
+    if !w_dest_fs.reports_landed_identity() {
+        return written.to_path_buf();
+    }
+    w_dest_fs.landed_identity(written).unwrap_or_else(|| {
+        log::error!(
+            "書き込んだ項目の着地を引けない（実績は合成パスのまま）: {}",
+            written.display()
+        );
+        written.to_path_buf()
+    })
 }
 
 /// 異なる FS 間（またはネイティブ転送非対応）のストリーミングコピー。
@@ -3895,7 +3939,10 @@ fn cross_fs_copy_items_in_batch(
         preserve_dir_timestamps,
         password_source,
         unfinished: std::cell::RefCell::new(Vec::new()),
+        // 境界パスの区間が同一性の宛先（MEGA、#2763）も控える。子のキーは頂点のキーに名前を
+        // 連ねても組めない（子も新しいハンドルになる）。
         record_descendants: w_dest_fs.requires_create_before_write()
+            || w_dest_fs.reports_landed_identity()
             || src_fs
                 .as_writable()
                 .is_some_and(|w| w.requires_create_before_write()),

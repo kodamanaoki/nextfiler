@@ -663,8 +663,14 @@ pub(super) fn ensure_dest_subdir(
             Some(existing) => existing,
             None => match w_dest_fs.create_dir(&current, segment, None) {
                 Ok(created) => created,
-                // ID ベース FS は親 id が無いと先へ進めないため失敗を伝播する。
-                Err(e) if w_dest_fs.requires_create_before_write() => return Err(e),
+                // ID ベース FS は親 id が無いと先へ進めないため失敗を伝播する。境界パスの区間が
+                // 同一性の FS（MEGA、#2763）も、合成パスを親にできないので同じ。
+                Err(e)
+                    if w_dest_fs.requires_create_before_write()
+                        || w_dest_fs.reports_landed_identity() =>
+                {
+                    return Err(e);
+                }
                 // パスベース FS は「既にある」が最頻の失敗理由なので合成パスで続行する。
                 Err(_) => target,
             },
