@@ -619,7 +619,8 @@ impl GraphProvider for OneDriveProvider {
         &ctx.item_path
     }
 
-    /// 個人用だけ `POST items/{id}/restore` で戻せる（id 不変・元の親へ。実測 2026-10-21）。
+    /// 個人用だけ `POST items/{id}/restore` で戻せる（id 不変・削除時のパスへ。元の親が移動された
+    /// 後は 404。実測 2026-10-21 / 2026-10-24、#2775）。
     /// 業務用は 400 `notSupported`（#2713）。
     fn trashes_restorably(&self) -> bool {
         self.drive_type == OneDriveType::Personal

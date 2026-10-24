@@ -154,7 +154,8 @@ pub trait GraphProvider: Send + Sync + Sized + 'static {
 
     /// 通常削除が recycle bin 行きで、`POST items/{id}/restore` により項目単位で戻せるか（#2713）。
     /// 既定は `false`。業務用 OneDrive・SharePoint の restore は 400 `notSupported`
-    /// （実測 2026-10-21）。個人用 OneDrive は id 不変で元の親へ戻る。
+    /// （実測 2026-10-21）。個人用 OneDrive は id 不変で削除時のパスへ戻る（元の親が移動された後は
+    /// 404。実測 2026-10-24、#2775）。
     fn trashes_restorably(&self) -> bool {
         false
     }
@@ -1504,7 +1505,8 @@ fn is_name_already_exists_body(body: &str) -> bool {
 /// 元パスが `items/{id}` 形式だと、消えた後は元の親と名前を解決できず、衝突の事前確認も
 /// 親の有無の確認もできない。だから解決できている削除の時点で正規の item_path を鍵へ残す。
 /// 元の親の id は、restore の 404 が「親がまだ戻っていない」のか「ごみ箱からも消えた」のかを
-/// 分けるのに使う——親のパスに**同名の別フォルダー**が居ても、元の親が戻ったことにはならない。
+/// 分けるのと、親の旧パスに居るのが元の親かの照合（削除後の移動の検出、#2775）に使う——親のパスに
+/// **同名の別フォルダー**が居ても、元の親が戻ったことにはならない。
 /// `|` は OneDrive / SharePoint の名前にも item id にも現れないので、区切りとして曖昧にならない。
 const TRASH_KEY_SEP: char = '|';
 
@@ -1657,22 +1659,33 @@ impl<P: GraphProvider> GraphFileSystem<P> {
             None => {}
         }
 
-        // 2. 元の親（の id）が生きているか。生きていなければ restore を呼ばず、記録に残す。
+        // 2. 元の親（の id）が、元の親のパスに居るか。居なければ restore を呼ばず、記録に残す。
         //
-        // 親もごみ箱に居る子の restore は、元の親の**パスに同名の別フォルダーが居ると 200 で
-        // そこへ戻る**（実測 2026-10-21: 元の親 `sub` の復元が別の `sub` との衝突で止まった回、
-        // 子 `a.txt` は別の `sub` の中に戻った）。別フォルダーが居なければ 404 になる。どちらも
-        // 元の親を戻した後の `Z` で正しく戻せるので、呼ばずに待つ。見るのは親の**パス**でなく
-        // **id**——パスに居るのが元の親とは限らない。元の親がごみ箱からも消えていた場合もここで
-        // 止まり、記録は残り続ける（v1.0 では親の側で「ごみ箱に居る」と「消えた」を区別できない）。
-        if let Some(parent_id) = &parent_id
-            && !self
-                .item_is_live(token, &content_root, parent_id, src)
-                .await?
-        {
-            return Err(P::make_error(format!(
-                "Cannot restore {name}: its parent folder is not restored"
-            )));
+        // restore は元の親の id でなく**削除時のパス**へ戻す（実測 2026-10-21 / 2026-10-24）:
+        // - 親のパスに同名の**別フォルダー**が居ると 200 でその中へ戻る（元の親がごみ箱に居る回も、
+        //   元の親が移動されて旧パスに別フォルダーが作られた回も）。
+        // - 親のパスに何も居なければ 404。元の親がごみ箱に居る回だけでなく、元の親（または祖先）が
+        //   **移動・改名された**回も 404 で、親を元の場所へ戻せば 200 で戻る（#2775）。
+        // どちらも呼ぶと壊れる（誤配置か、404 を gone と読んで記録を捨てる）。だから親のパスに居る
+        // 項目の id を見て、元の親でなければ止める。止めた理由は元の親の生死で分ける（文言だけ）:
+        // 元の親がごみ箱からも消えていた場合も「戻っていない」に入り、記録は残り続ける（v1.0 では
+        // 親の側で「ごみ箱に居る」と「消えた」を区別できない）。
+        if let Some(parent_id) = &parent_id {
+            let parent_path = item_path.rsplit_once('/').map_or("", |(p, _)| p);
+            let at_parent_path = self
+                .live_item_id(token, &content_root, parent_path, src)
+                .await?;
+            if at_parent_path.as_deref() != Some(parent_id.as_str()) {
+                let why = if self
+                    .item_is_live(token, &content_root, parent_id, src)
+                    .await?
+                {
+                    "its original folder has been moved"
+                } else {
+                    "its parent folder is not restored"
+                };
+                return Err(P::make_error(format!("Cannot restore {name}: {why}")));
+            }
         }
 
         // 3. 復元。
@@ -1686,7 +1699,7 @@ impl<P: GraphProvider> GraphFileSystem<P> {
             .map_err(|e| P::make_error(e.to_string()))?;
         match response.status() {
             s if s.is_success() => Ok(()),
-            // 元の親が生きていることは 2 で確かめた。それでも 404 なら、ごみ箱からも消えている。
+            // 元の親が元のパスに居ることは 2 で確かめた。それでも 404 なら、ごみ箱からも消えている。
             reqwest::StatusCode::NOT_FOUND => {
                 Err(AppError::PathNotFound(src.to_string_lossy().into_owned()))
             }
