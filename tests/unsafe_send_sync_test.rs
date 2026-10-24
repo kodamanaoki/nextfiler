@@ -157,7 +157,7 @@ impl<'ast> Visit<'ast> for ImplVisitor<'_> {
         let Some(unsafe_token) = node.unsafety else {
             return;
         };
-        let Some((None, path, _)) = &node.trait_ else {
+        let (Some((path, _)), None) = (&node.trait_, &node.modifiers.polarity) else {
             return;
         };
         let Some(trait_name) = path.segments.last().map(|s| s.ident.to_string()) else {
@@ -518,7 +518,7 @@ fn every_unsafe_send_sync_impl_carries_a_safety_comment() {
 /// - 関数本体の中の impl も拾う。
 /// - コメント・文字列リテラルの中は拾わない。
 /// - `Send` / `Sync` 以外の `unsafe impl` は拾わない。負の impl（`impl !Send`）は unstable
-///   なので対象外（`syn` は解析できるが `trait_` の bang で弾く）。
+///   なので対象外（`syn` は解析できるが `modifiers.polarity` の bang で弾く）。
 /// - `unsafe` と `impl` の間が改行・タブ・複数空白でも拾う（1 回目: 半角空白 1 個に固定
 ///   されていると `unsafe` の直後で改行すれば素通りできた）。
 /// - `unsafe_impl` のような識別子は拾わない。

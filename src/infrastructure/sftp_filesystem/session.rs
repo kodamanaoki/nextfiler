@@ -15,7 +15,7 @@ use crate::infrastructure::sftp_filesystem::host_key::{
 };
 use russh::client::{self, Handle};
 use russh::keys::agent::AgentIdentity;
-use russh::keys::{HashAlg, PrivateKeyWithHashAlg, PublicKey, load_secret_key};
+use russh::keys::{HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate, load_secret_key};
 use russh_sftp::client::SftpSession as RusshSftpSession;
 use std::io::ErrorKind;
 use std::sync::{Arc, Mutex};
@@ -45,8 +45,15 @@ impl client::Handler for ClientHandler {
 
     async fn check_server_key(
         &mut self,
-        server_public_key: &PublicKey,
+        server_key: &PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
+        // ホスト証明書は、クライアントが `Preferred::host_key_certificates` で証明書アルゴリズムを
+        // 提示したときにしか来ない（russh 0.64 の既定は空で、本体も設定しない）。信頼する CA の
+        // 仕組みを持たないので、届いても受理しない（TOFU は素の鍵の指紋で行う）。
+        let server_public_key = match server_key {
+            PublicKeyOrCertificate::PublicKey { key, .. } => key,
+            PublicKeyOrCertificate::Certificate(_) => return Ok(false),
+        };
         let fingerprint = server_public_key.fingerprint(HashAlg::Sha256).to_string();
         let status = self
             .known_hosts

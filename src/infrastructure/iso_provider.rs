@@ -406,11 +406,12 @@ impl IsoNamespace {
 
 /// Joliet の SVD をボリューム記述子から自前で探し、そのルートディレクトリを返す。
 ///
-/// `hadris-iso` の検出は `JolietLevel::escape_sequence()`——32 バイトを**スペース埋め**で
-/// 返す——と生の 32 バイトを丸ごと比較する。ところが実際の ISO は同じ欄を **NUL 埋め**で
+/// `hadris-iso` 2.1 の検出は `JolietLevel::escape_sequence()`——32 バイトを**スペース埋め**で
+/// 返していた——と生の 32 バイトを丸ごと比較した。ところが実際の ISO は同じ欄を **NUL 埋め**で
 /// 書く（Windows の IMAPI2FS 製で実測: `25 2f 45 00 00 …`）。よって一致せず、Joliet は
-/// 常に見落とされる（#1842）。同じクレートの `JolietLevel::from_escape_sequence()` は
-/// 先頭 3 バイトだけを見るので正しく、ここではそちらを使う。
+/// 常に見落とされた（#1842）。2.5 で書き出しは NUL 埋めに、検出は先頭 3 バイトの比較に
+/// 直ったが、埋め方に依らない判定をクレートの版に預けないよう、ここでは引き続き
+/// 先頭 3 バイトだけを見る `JolietLevel::from_escape_sequence()` で自前に探す。
 ///
 /// 複数の SVD があれば水準の高いほうを採る。
 fn find_joliet_root(image: &IsoImage<SharedSource<'_>>) -> Option<DirectoryRef> {
@@ -1147,11 +1148,12 @@ mod tests {
     /// （ヘッダー 7 + flags 1 + system_id 32 + volume_id 32 + unused 8 + volume_space_size 8）。
     const ESCAPE_SEQUENCES_OFFSET: usize = 88;
 
-    /// SVD のエスケープシーケンス欄の埋めをスペースから NUL へ書き換え、書き換えた数を返す。
+    /// SVD のエスケープシーケンス欄の埋めを `from` から `to` へ書き換え、書き換えた数を返す。
     ///
-    /// `hadris-iso` の書き出しはスペース埋めなので、**実 ISO と同じ形にするのはここだけ**。
-    /// Windows の IMAPI2FS 製の ISO を生バイトで測ると `25 2f 45 00 00 …` になっている。
-    fn nul_pad_escape_sequences(image: &mut [u8]) -> usize {
+    /// `hadris-iso` 2.5 の書き出しは実 ISO（Windows の IMAPI2FS 製を生バイトで測ると
+    /// `25 2f 45 00 00 …`）と同じ NUL 埋め（2.1 まではスペース埋めだった、#2767）。
+    /// スペース埋めの対照を作るのはここだけ。`from == to` なら書き換えずに埋めを確かめる。
+    fn repad_escape_sequences(image: &mut [u8], from: u8, to: u8) -> usize {
         let mut patched = 0usize;
         let mut sector = FIRST_DESCRIPTOR_SECTOR;
         loop {
@@ -1170,15 +1172,15 @@ mod tests {
                 0xFF => break,
                 0x02 if image[base + 6] == 1 => {
                     let field = base + ESCAPE_SEQUENCES_OFFSET;
-                    // 埋めが既にスペースでなければ、この書き換えは対照を作れていない
+                    // 埋めが想定と違えば、この書き換えは対照を作れていない
                     // ——上流が書き出しを変えたら 2 つの ISO が同じ物になり、
-                    // 「検出できる側」の検査が黙って消える。
+                    // 片方の埋め方の検査が黙って消える（2.1→2.5 で実際に変わった）。
                     assert!(
-                        image[field + 3..field + 32].iter().all(|b| *b == b' '),
-                        "エスケープシーケンス欄がスペース埋めで書かれていない"
+                        image[field + 3..field + 32].iter().all(|b| *b == from),
+                        "エスケープシーケンス欄が {from:#04x} 埋めで書かれていない"
                     );
-                    // 先頭 3 バイト（`%/E` など）はそのまま、残りの埋めだけを潰す。
-                    image[field + 3..field + 32].fill(0);
+                    // 先頭 3 バイト（`%/E` など）はそのまま、残りの埋めだけを替える。
+                    image[field + 3..field + 32].fill(to);
                     patched += 1;
                 }
                 _ => {}
@@ -1289,30 +1291,35 @@ mod tests {
 
     /// 実 ISO の形——エスケープシーケンス欄が NUL 埋め——でも Joliet を使う（#1842）。
     ///
-    /// `hadris-iso` の検出は 32 バイトを丸ごと比較するので、ここは常に見落とされる。
+    /// `hadris-iso` 2.1 の検出は 32 バイトを丸ごと比較したので、ここは常に見落とされた。
     /// 自前で SVD を拾わないと、名前は 8.3 に化けて非 ASCII は復元不能になる。
     #[test]
     fn joliet_is_used_when_the_escape_field_is_nul_padded() {
         let dir = tempfile::tempdir().unwrap();
         let mut bytes = build_iso(joliet_input_files(), false);
         assert_eq!(
-            nul_pad_escape_sequences(&mut bytes),
+            repad_escape_sequences(&mut bytes, 0, 0),
             1,
-            "書き換える SVD がちょうど 1 つ無いと、この検査は元の（スペース埋めの）ISO を見ている"
+            "NUL 埋めの SVD がちょうど 1 つ無いと、この検査は実 ISO の形を見ていない"
         );
         let iso_path = write_iso(&dir, "nul_padded.iso", &bytes);
 
         assert_joliet_view(&iso_path);
     }
 
-    /// エスケープシーケンス欄がスペース埋めなら `hadris-iso` は Joliet を検出できるが、
+    /// エスケープシーケンス欄がスペース埋めなら `hadris-iso` 2.1 でも Joliet を検出できたが、
     /// 名前は UCS-2BE なので `from_utf8_lossy` では読めない（#1842 の 2 層目）。
     ///
     /// 埋め方が違うだけで見える姿は同じでなければならない。
     #[test]
     fn joliet_names_are_decoded_when_the_crate_detects_the_namespace() {
         let dir = tempfile::tempdir().unwrap();
-        let bytes = build_iso(joliet_input_files(), false);
+        let mut bytes = build_iso(joliet_input_files(), false);
+        assert_eq!(
+            repad_escape_sequences(&mut bytes, 0, b' '),
+            1,
+            "書き換える SVD がちょうど 1 つ無いと、この検査は NUL 埋めの ISO を見ている"
+        );
         let iso_path = write_iso(&dir, "space_padded.iso", &bytes);
 
         assert_joliet_view(&iso_path);

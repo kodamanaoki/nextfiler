@@ -14,11 +14,36 @@ use std::path::Path;
 
 /// エントリ名の生バイト列と内容から、UTF-8 フラグ**無し**・Stored 圧縮の ZIP を組み立てる。
 pub fn build_legacy_zip(entries: &[(&[u8], &[u8])]) -> Vec<u8> {
-    let mut data = Vec::new();
-    // (lfh_offset, crc, size, name)
-    let mut cd_records: Vec<(u32, u32, u32, &[u8])> = Vec::new();
+    let with_extra: Vec<(&[u8], &[u8], &[u8])> = entries
+        .iter()
+        .map(|&(name, content)| (name, content, &[][..]))
+        .collect();
+    build_legacy_zip_with_extra(&with_extra)
+}
 
-    for &(name, content) in entries {
+/// Info-ZIP Unicode Path 拡張フィールド（0x7075）。`raw_name` はヘッダーの生の名前で、
+/// その CRC32 が一致したときだけ読み手は `utf8_name` を採る。
+pub fn unicode_path_extra(raw_name: &[u8], utf8_name: &str) -> Vec<u8> {
+    let mut body = vec![1u8]; // version
+    body.extend_from_slice(&crc32(raw_name).to_le_bytes());
+    body.extend_from_slice(utf8_name.as_bytes());
+    let mut field = Vec::new();
+    field.extend_from_slice(&0x7075u16.to_le_bytes());
+    field.extend_from_slice(&(body.len() as u16).to_le_bytes());
+    field.extend_from_slice(&body);
+    field
+}
+
+/// セントラルディレクトリへ書く 1 件: (lfh_offset, crc, size, name, extra)。
+type CdRecord<'a> = (u32, u32, u32, &'a [u8], &'a [u8]);
+
+/// [`build_legacy_zip`] の、エントリごとに拡張フィールド（ローカルヘッダーとセントラル
+/// ディレクトリの両方へ同じものを入れる）を持てる版。
+pub fn build_legacy_zip_with_extra(entries: &[(&[u8], &[u8], &[u8])]) -> Vec<u8> {
+    let mut data = Vec::new();
+    let mut cd_records: Vec<CdRecord<'_>> = Vec::new();
+
+    for &(name, content, extra) in entries {
         let lfh_offset = data.len() as u32;
         let crc = crc32(content);
         let size = content.len() as u32;
@@ -34,16 +59,17 @@ pub fn build_legacy_zip(entries: &[(&[u8], &[u8])]) -> Vec<u8> {
         data.extend_from_slice(&size.to_le_bytes()); // compressed size
         data.extend_from_slice(&size.to_le_bytes()); // uncompressed size
         data.extend_from_slice(&(name.len() as u16).to_le_bytes());
-        data.extend_from_slice(&0u16.to_le_bytes()); // extra length
+        data.extend_from_slice(&(extra.len() as u16).to_le_bytes());
         data.extend_from_slice(name);
+        data.extend_from_slice(extra);
         data.extend_from_slice(content);
 
-        cd_records.push((lfh_offset, crc, size, name));
+        cd_records.push((lfh_offset, crc, size, name, extra));
     }
 
     let cd_offset = data.len() as u32;
 
-    for &(lfh_offset, crc, size, name) in &cd_records {
+    for &(lfh_offset, crc, size, name, extra) in &cd_records {
         // Central Directory File Header
         data.extend_from_slice(&0x02014b50u32.to_le_bytes()); // signature
         data.extend_from_slice(&0x0014u16.to_le_bytes()); // version made by
@@ -56,13 +82,14 @@ pub fn build_legacy_zip(entries: &[(&[u8], &[u8])]) -> Vec<u8> {
         data.extend_from_slice(&size.to_le_bytes());
         data.extend_from_slice(&size.to_le_bytes());
         data.extend_from_slice(&(name.len() as u16).to_le_bytes());
-        data.extend_from_slice(&0u16.to_le_bytes()); // extra length
+        data.extend_from_slice(&(extra.len() as u16).to_le_bytes());
         data.extend_from_slice(&0u16.to_le_bytes()); // comment length
         data.extend_from_slice(&0u16.to_le_bytes()); // disk number
         data.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
         data.extend_from_slice(&0u32.to_le_bytes()); // external attrs
         data.extend_from_slice(&lfh_offset.to_le_bytes());
         data.extend_from_slice(name);
+        data.extend_from_slice(extra);
     }
 
     let cd_size = data.len() as u32 - cd_offset;
@@ -84,8 +111,8 @@ pub fn build_legacy_zip(entries: &[(&[u8], &[u8])]) -> Vec<u8> {
 /// [`build_legacy_zip`] の書庫を `archive_path` へ書き、**狙った形になっているか**を確かめる。
 ///
 /// UTF-8 フラグが立ってしまうと読み手はコードページ復号を行わないので、この fixture を使う
-/// テストは「何も試していないのに緑」になる。生バイト列がそのまま入っていることと、クレートの
-/// 復号結果が生バイト列と一致しない（＝フラグ OFF の経路に入る）ことを毎回確かめる。
+/// テストは「何も試していないのに緑」になる。生バイト列がそのまま入っていることと、
+/// UTF-8 フラグが立っていない（＝フラグ OFF の経路に入る）ことを毎回確かめる。
 pub fn make_zip_with_raw_entry_names(archive_path: &Path, entries: &[(&[u8], &[u8])]) {
     std::fs::write(archive_path, build_legacy_zip(entries)).expect("書庫を書けない");
 
@@ -99,10 +126,9 @@ pub fn make_zip_with_raw_entry_names(archive_path: &Path, entries: &[(&[u8], &[u
             *raw,
             "エントリ {i}: 名前の生バイト列が入っていない"
         );
-        assert_ne!(
-            file.name().as_bytes(),
-            *raw,
-            "エントリ {i}: UTF-8 フラグが立っている（クレートの復号結果 == 生バイト列）。\
+        assert!(
+            !crate::infrastructure::zip_utils::has_utf8_flag(file.flags().as_u16()),
+            "エントリ {i}: UTF-8 フラグが立っている。\
              この状態ではコードページ復号の経路に入らない"
         );
     }

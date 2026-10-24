@@ -20,7 +20,7 @@ cargo build --release     # リリースビルド（target\release\nextfiler.exe
 
 | 項目 | 内容 |
 | --- | --- |
-| 言語 | Rust（edition 2024、`rust-version = "1.93"`。`Cargo.toml`） |
+| 言語 | Rust（edition 2024、`rust-version = "1.95"`。`Cargo.toml`） |
 | UI フレームワーク | Win32 API（`windows` クレート。外部 UI フレームワークは使わない） |
 | アーキテクチャ | クリーンアーキテクチャ（4 層） |
 | 並行処理 | 専用ジョブスレッド（`JobManager`）。クラウド API の async は Tokio で同期橋渡し |

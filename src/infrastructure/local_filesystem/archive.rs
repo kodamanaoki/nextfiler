@@ -1544,7 +1544,11 @@ fn extract_zip(req: &ExtractRequest<'_>, password: Option<&str>) -> Result<(), A
                 .by_index_raw(i)
                 .map_err(|e| zip_failure_or_io(&failure, e, archive_error))?;
             (
-                zip_utils::decode_entry_name(entry.name_raw(), entry.name(), req.zip_code_page),
+                zip_utils::decode_entry_name(
+                    entry.name_raw(),
+                    zip_utils::has_utf8_flag(entry.flags().as_u16()),
+                    req.zip_code_page,
+                ),
                 entry.encrypted(),
             )
         };
@@ -1570,7 +1574,11 @@ fn extract_zip(req: &ExtractRequest<'_>, password: Option<&str>) -> Result<(), A
             None => archive.by_index(i),
         }
         .map_err(|e| zip_failure_or_io(&failure, e, |e| zip_utils::password_error(e, req.src)))?;
-        let name = zip_utils::decode_entry_name(entry.name_raw(), entry.name(), req.zip_code_page);
+        let name = zip_utils::decode_entry_name(
+            entry.name_raw(),
+            zip_utils::has_utf8_flag(entry.flags().as_u16()),
+            req.zip_code_page,
+        );
         let size = entry.size();
         // ディレクトリ判定も**復号後の名前**で行う（`ZipFile::is_dir()` を使わない理由は
         // [`zip_utils::is_dir_entry_name`] の doc を参照）。閲覧側と同じ helper を通すことで、
@@ -3157,7 +3165,7 @@ mod tests {
         // 「書庫に `..` を含む名前が実在する」ことを先に確かめてから展開する。
         let mut archive = zip::ZipArchive::new(File::open(&archive_path).unwrap()).unwrap();
         let names: Vec<String> = (0..archive.len())
-            .map(|i| archive.by_index(i).unwrap().name().to_string())
+            .map(|i| archive.by_index(i).unwrap().name().unwrap().to_string())
             .collect();
         assert!(
             names.iter().any(|n| n.contains("..")),
@@ -3217,7 +3225,7 @@ mod tests {
         // クレートが名前を正規化していたら、この書庫は狙った形をしていない。
         let mut archive = zip::ZipArchive::new(File::open(archive_path).unwrap()).unwrap();
         let actual: Vec<String> = (0..archive.len())
-            .map(|i| archive.by_index(i).unwrap().name().to_string())
+            .map(|i| archive.by_index(i).unwrap().name().unwrap().to_string())
             .collect();
         for name in names {
             assert!(
@@ -3621,6 +3629,30 @@ mod tests {
         );
     }
 
+    /// UTF-8 フラグ OFF の書庫は、生バイト列が偶発的に妥当な UTF-8 でも設定コードページで展開する。
+    /// zip 9 の `name()` はフラグを見ないので、`name()` を使う移植だと「©.txt」になる。
+    #[test]
+    fn extract_flag_off_accidental_utf8_name_uses_code_page() {
+        let raw: &[u8] = b"\xc2\xa9.txt";
+        assert!(
+            std::str::from_utf8(raw).is_ok(),
+            "前提: 偶発的に妥当な UTF-8"
+        );
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("accidental.zip");
+        make_zip_with_raw_entry_names(&archive_path, &[(raw, b"body")]);
+
+        let dest = temp_dir.path().join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        extract_with_defaults(&archive_path, &dest, None, CP437, None, None, None)
+            .expect("展開に失敗");
+        assert_eq!(
+            extracted_relative_paths(&dest),
+            vec!["┬⌐.txt".to_string()],
+            "設定コードページ (CP437) で復号されていない"
+        );
+    }
+
     /// UTF-8 フラグ付きの ZIP は、どのコードページ設定でも名前が劣化しない（#1283）。
     #[test]
     fn extract_keeps_utf8_flagged_names_regardless_of_the_code_page() {
@@ -3635,14 +3667,13 @@ mod tests {
             writer.write_all(b"utf8").unwrap();
             writer.finish().unwrap();
         }
-        // 前提: UTF-8 フラグが立っている（生バイト列 == クレートの復号結果）。立っていなければ
+        // 前提: UTF-8 フラグが立っている（汎用ビットフラグ 11 が ON）。立っていなければ
         // この検査はコードページ復号の経路を通ってしまい、狙いと違うものを見ている。
         {
             let mut archive = zip::ZipArchive::new(File::open(&archive_path).unwrap()).unwrap();
             let entry = archive.by_index(0).unwrap();
-            assert_eq!(
-                entry.name_raw(),
-                entry.name().as_bytes(),
+            assert!(
+                crate::infrastructure::zip_utils::has_utf8_flag(entry.flags().as_u16()),
                 "UTF-8 フラグが立っていない"
             );
         }
@@ -6473,7 +6504,7 @@ mod tests {
         let mut dirs = 0;
         for i in 0..archive.len() {
             let entry = archive.by_index_raw(i).unwrap();
-            let name = entry.name().to_string();
+            let name = entry.name().unwrap().to_string();
             if name.ends_with('/') {
                 dirs += 1;
                 assert!(!entry.encrypted(), "{name}: ディレクトリに鍵が掛かっている");
