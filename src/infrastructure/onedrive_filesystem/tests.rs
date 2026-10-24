@@ -1400,12 +1400,26 @@ fn restore_child(
     crate::domain::file_system::TrashRestoreOutcome,
     Result<(), AppError>,
 ) {
+    restore_child_answering(at_parent_path, parent_live, 404)
+}
+
+/// [`restore_child`] の restore の応答を `restore_status` にしたもの（呼ばれるのは旧パスに元の
+/// 親が居るときだけ）。
+fn restore_child_answering(
+    at_parent_path: Option<&str>,
+    parent_live: bool,
+    restore_status: usize,
+) -> (
+    crate::domain::file_system::TrashRestoreOutcome,
+    Result<(), AppError>,
+) {
     let mut server = Server::new();
     let in_place = at_parent_path == Some("SUB");
     let _g = mock_id_get(&mut server, "sub/a.txt", None, 1);
     let restore = server
         .mock("POST", "/me/drive/items/ID1/restore")
-        .with_status(if in_place { 404 } else { 200 })
+        .with_status(restore_status)
+        .with_body(r#"{"id":"ID1"}"#)
         .expect(usize::from(in_place))
         .create();
     let by_path = mock_id_get(&mut server, "sub", at_parent_path, 1);
@@ -1459,6 +1473,15 @@ fn restore_404_with_parent_missing_is_not_gone() {
 #[test]
 fn restore_404_with_same_named_other_parent_is_not_gone() {
     assert_kept(restore_child(Some("OTHER"), false));
+}
+
+/// 元の親が旧パスに居れば、子を restore で戻す（`items/SUB` は引かない）。落ちる条件: 旧パスとの
+/// 照合を反転させるなど、親が元の場所に居る子まで止めてしまう実装（Z が一切効かない）。
+#[test]
+fn restore_with_parent_in_place_restores_child() {
+    let (outcome, result) = restore_child_answering(Some("SUB"), true, 200);
+    result.expect("restore");
+    assert_eq!(outcome.restored, vec![PathBuf::from(KEY_SUB_A)]);
 }
 
 /// 元の親が生きていて旧パスに居るのに 404 なら、ごみ箱からも消えている（gone）。

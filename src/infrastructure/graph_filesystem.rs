@@ -154,7 +154,8 @@ pub trait GraphProvider: Send + Sync + Sized + 'static {
 
     /// 通常削除が recycle bin 行きで、`POST items/{id}/restore` により項目単位で戻せるか（#2713）。
     /// 既定は `false`。業務用 OneDrive・SharePoint の restore は 400 `notSupported`
-    /// （実測 2026-10-21）。個人用 OneDrive は id 不変で元の親へ戻る。
+    /// （実測 2026-10-21）。個人用 OneDrive は id 不変で削除時のパスへ戻る（元の親が移動された後は
+    /// 404。実測 2026-10-24、#2775）。
     fn trashes_restorably(&self) -> bool {
         false
     }
@@ -1504,7 +1505,8 @@ fn is_name_already_exists_body(body: &str) -> bool {
 /// 元パスが `items/{id}` 形式だと、消えた後は元の親と名前を解決できず、衝突の事前確認も
 /// 親の有無の確認もできない。だから解決できている削除の時点で正規の item_path を鍵へ残す。
 /// 元の親の id は、restore の 404 が「親がまだ戻っていない」のか「ごみ箱からも消えた」のかを
-/// 分けるのに使う——親のパスに**同名の別フォルダー**が居ても、元の親が戻ったことにはならない。
+/// 分けるのと、親の旧パスに居るのが元の親かの照合（削除後の移動の検出、#2775）に使う——親のパスに
+/// **同名の別フォルダー**が居ても、元の親が戻ったことにはならない。
 /// `|` は OneDrive / SharePoint の名前にも item id にも現れないので、区切りとして曖昧にならない。
 const TRASH_KEY_SEP: char = '|';
 
