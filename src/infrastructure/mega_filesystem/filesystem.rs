@@ -633,8 +633,11 @@ impl MegaFileSystem {
     ///
     /// - ノードがツリーに無い（ごみ箱から消えた）・ごみ箱の外の別の場所に在る・元の親が無い・元の親が
     ///   ごみ箱以外（Vault・共有など）へ移された → `PathNotFound`（もう戻せない。記録から外させる）。
-    /// - 既に元の親の直下に在り、親が Cloud Drive の配下 → 成功（外で戻された）。`m` は送らない。
+    /// - 既に元の場所（鍵と同じ連鎖）に在る → 成功（外で戻された）。`m` は送らない。
     /// - 元の親がごみ箱の配下に居る → 失敗。記録は残り、親を戻した後の `Z` で戻せる。
+    /// - 元の親（またはその祖先）が Cloud Drive の中で別の場所へ移された → 失敗。記録は残り、親を元の
+    ///   場所へ戻せば次の `Z` で戻せる（PR#2770 レビュー P2）。`m` は親のハンドル宛てなので戻せはするが、
+    ///   履歴は鍵（旧い連鎖）しか持たず、続く `Y` が旧パスを解けずに失敗する。
     /// - 元の親の直下に同名の別ノード → `AlreadyExists`。サーバーは同名を拒まないので、送ると並ぶ。
     fn untrash_one(&self, key: &Path) -> Result<(), AppError> {
         let gone = || AppError::PathNotFound(key.to_string_lossy().into_owned());
@@ -650,10 +653,10 @@ impl MegaFileSystem {
             let node = tree.get(&handle).ok_or_else(gone)?;
             let rubbish = rubbish_of(tree)?;
             if !tree.is_ancestor(&rubbish, &handle) {
-                // 外で戻されていても、親ごと Cloud Drive の外（Vault 等）へ移っていれば一覧に出ず、
-                // `Y` も元パスを解けない。成功と報告せず、もう戻せない扱いにする。
+                // 外で戻されていても、鍵と同じ連鎖（元の場所）に在るときだけ成功と報告する。親ごと
+                // Cloud Drive の外（Vault 等）や別の階層へ移っていれば、`Y` が鍵の元パスを解けない。
                 return if node.parent.as_deref() == Some(parent)
-                    && tree.handle_chain(parent).is_some()
+                    && tree.handle_chain(parent).as_deref() == Some(chain.as_slice())
                 {
                     Ok(None)
                 } else {
@@ -662,7 +665,7 @@ impl MegaFileSystem {
             }
             tree.get(parent).ok_or_else(gone)?;
             let name = display_name(node);
-            if tree.handle_chain(parent).is_none() {
+            let Some(parent_chain) = tree.handle_chain(parent) else {
                 // 親がごみ箱に居るなら、親を戻した後の `Z` で戻せる（記録を残す）。Vault・共有など
                 // ごみ箱以外へ移されていたら待っても戻らないので、もう戻せない扱いにする（記録が
                 // Undo の先頭に居座らないように）。
@@ -671,6 +674,11 @@ impl MegaFileSystem {
                 }
                 return Err(AppError::MegaError(format!(
                     "Cannot restore {name}: its parent folder is not restored"
+                )));
+            };
+            if parent_chain != chain {
+                return Err(AppError::MegaError(format!(
+                    "Cannot restore {name}: its original folder has been moved"
                 )));
             }
             if name_taken(tree, parent, &name, Some(&handle)) {

@@ -710,6 +710,42 @@ fn restore_back_under_a_parent_moved_out_of_cloud_drive_is_gone() {
     assert!(outcome.restored.is_empty());
 }
 
+/// 元の親（の祖先）が Cloud Drive の中で別の階層へ移されていたら戻さず、記録を残す（PR#2770 レビュー P2）。
+/// `m` は親のハンドル宛てなので戻せはするが、履歴は鍵の旧い連鎖しか持たず、続く `Y` が解けない。
+#[test]
+fn restore_refuses_when_the_original_parent_has_moved() {
+    let nodes = vec![
+        folder(DOCS_B, ROOT, "other"),
+        folder(DOCS_A, DOCS_B, "docs"),
+        file(FILE_B, RUBBISH, "b.txt", 3),
+    ];
+    let m = Mega::new(&nodes, standard);
+    let fs = fs_of(&m);
+    let (outcome, result) = restore(&fs, &["/DIRA0001/FILE0002"], None);
+    assert!(matches!(result, Err(AppError::MegaError(_))), "{result:?}");
+    assert_eq!(outcome, TrashRestoreOutcome::default());
+    assert!(m.sent("m").is_empty());
+}
+
+/// 外で戻された後に親ごと別の階層へ移されていたら、成功と報告しない（`Y` が鍵の元パスを解けない）。
+#[test]
+fn restore_back_under_a_moved_parent_is_gone() {
+    let nodes = vec![
+        folder(DOCS_B, ROOT, "other"),
+        folder(DOCS_A, DOCS_B, "docs"),
+        file(FILE_B, DOCS_A, "b.txt", 3),
+    ];
+    let m = Mega::new(&nodes, standard);
+    let fs = fs_of(&m);
+    let (outcome, result) = restore(&fs, &["/DIRA0001/FILE0002"], None);
+    assert!(
+        matches!(result, Err(AppError::PathNotFound(_))),
+        "{result:?}"
+    );
+    assert_eq!(outcome.gone, [PathBuf::from("/DIRA0001/FILE0002")]);
+    assert!(m.sent("m").is_empty());
+}
+
 /// 鍵の形が壊れている（ハンドルでない区間・空）なら `InvalidPath` で、`gone` にはしない（「もう
 /// 戻せない」と確定できたわけではない）。
 #[test]
