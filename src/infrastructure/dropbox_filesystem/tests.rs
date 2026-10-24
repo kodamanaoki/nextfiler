@@ -2314,7 +2314,7 @@ async fn untrash_folder_stops_on_cancel() {
         .expect(0)
         .create_async()
         .await;
-    let client = reqwest::Client::new();
+    let client = crate::infrastructure::http_client::new_client();
     let url = server.url();
     let http = CloudHttp {
         client: &client,
