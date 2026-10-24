@@ -366,6 +366,10 @@ pub struct UIState {
     /// [`fs_event_stat`]: super::fs_event_stat
     pub fs_event_stat: super::fs_event_stat::FsEventStatState,
 
+    /// WPD デバイスの抜き差しの監視（#2758）。前回の列挙と通知の登録。詳細は
+    /// [`wpd_device_controller`](super::wpd_device_controller)。
+    pub wpd_device_watch: super::wpd_device_controller::WpdDeviceWatch,
+
     /// メインウィンドウのハンドル（`WM_CREATE` で確定）。背景スレッドから `AppMessage` を
     /// 投函する宛先。ウィンドウ生成前に作られる `WindowState` では `None`。
     pub main_window: Option<windows::Win32::Foundation::HWND>,

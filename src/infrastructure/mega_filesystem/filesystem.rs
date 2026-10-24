@@ -104,6 +104,9 @@ enum Verb {
     Move,
 }
 
+/// スレッドの直前の `open_write`: 渡されたパスと、書き込みが作ったノードのハンドルの受け皿（#2763）。
+type PendingLanding = (PathBuf, Arc<Mutex<Option<String>>>);
+
 /// MEGA アカウント 1 つ（＋ログインセッション 1 つ）を表すファイルシステム。
 pub struct MegaFileSystem {
     client: Arc<MegaClient>,
@@ -114,6 +117,15 @@ pub struct MegaFileSystem {
     /// ので FS 側にも持ち、取り直し後の新しいツリーへ引き継ぐ（リモート編集は取得時のパスへ何度も
     /// 書き戻す。PR#2754 レビュー P2）。
     successors: Arc<Mutex<HashMap<String, String>>>,
+    /// スレッドごとの**直前の** `open_write`（渡されたパスと、書き込みが作ったノードのハンドルの
+    /// 受け皿。#2763）。ジョブ層は書き込みを終えた同じワーカースレッドで、次の書き込みの前に
+    /// [`landed_identity`](WritableFileSystem::landed_identity) で引き取る。
+    ///
+    /// 鍵をパスでなくスレッドにするのは、同じパスへの書き込みが別のスレッド（別レーンのジョブ・
+    /// リモート編集の書き戻し）で並ぶと、パスの鍵では受け皿を取り違えるため。1 スレッドの書き込みは
+    /// 逐次なので、そのスレッドの直前の 1 件だけ持てば足りる——引き取られない書き込み（展開・
+    /// 分割など）もスレッドの数しか溜まらない。
+    landings: Mutex<HashMap<std::thread::ThreadId, PendingLanding>>,
     ttl: Duration,
     retired: AtomicBool,
     /// まだ再開していない保存済みセッション（[`MegaSession::to_blob`] のバイト列）。初回の操作で
@@ -132,6 +144,7 @@ impl MegaFileSystem {
             login,
             tree: Arc::new(Mutex::new(None)),
             successors: Arc::new(Mutex::new(HashMap::new())),
+            landings: Mutex::new(HashMap::new()),
             ttl: DEFAULT_TREE_TTL,
             retired: AtomicBool::new(false),
             pending_session: Mutex::new(None),
@@ -1514,14 +1527,53 @@ impl WritableFileSystem for MegaFileSystem {
                 master_key,
             }),
         })?;
+        // 作ったノードのハンドルを `landed_identity` へ渡す受け皿（#2763）。書き込みは `flush` で
+        // ノードになるので、ここではまだ空。
+        let captured: Arc<Mutex<Option<String>>> = Arc::default();
         let writer = self.start_writer(
             target,
             size_hint,
             progress_callback,
             cancellation_token,
-            None,
+            Some(captured.clone()),
         )?;
+        self.landings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(std::thread::current().id(), (path.to_path_buf(), captured));
         Ok(Box::new(writer))
+    }
+
+    fn reports_landed_identity(&self) -> bool {
+        true
+    }
+
+    /// 書き込みで着いたノードの境界パス（#2763）。
+    ///
+    /// このスレッドの直前の `open_write` が `written` へのものなら、その書き込みが作ったノード
+    /// （上書きでも新ハンドル）。受け皿は引き取ったら外す。それ以外（別のパス・書き込みがまだ
+    /// ノードになっていない）は `None`。**名前では引かない**——同じ親に同名が並びうる。
+    ///
+    /// ツリーは取り直さない（TTL 切れでも通信しない。着いた直後なら手元に在る）。
+    fn landed_identity(&self, written: &Path) -> Option<PathBuf> {
+        let slot = {
+            let mut landings = self.landings.lock().unwrap_or_else(|e| e.into_inner());
+            let thread = std::thread::current().id();
+            match landings.get(&thread) {
+                Some((path, _)) if path == written => landings.remove(&thread).map(|(_, s)| s),
+                _ => None,
+            }
+        }?;
+        let handle = slot.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
+        if let Some(chain) = lock(&self.tree)
+            .as_ref()
+            .and_then(|t| t.handle_chain(&handle))
+        {
+            return Some(boundary_from_chain(&chain));
+        }
+        // ツリーに無い（取り直しの競争）なら、書き込み先の親の連鎖に新ハンドルを連ねる。親の
+        // 連鎖は `open_write` が検証済み。
+        Some(child_boundary(written.parent()?, &handle))
     }
 }
 

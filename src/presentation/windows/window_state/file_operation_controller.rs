@@ -1921,6 +1921,7 @@ mod tests {
             home_load: Default::default(),
             folder_existence: Default::default(),
             fs_event_stat: Default::default(),
+            wpd_device_watch: Default::default(),
             main_window: None,
             processing_tasks_count: 0,
             progress_dialogs: Default::default(),

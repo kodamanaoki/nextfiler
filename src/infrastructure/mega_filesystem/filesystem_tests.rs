@@ -1590,3 +1590,138 @@ fn open_read_returns_plaintext() {
         Err(AppError::InvalidPath(_))
     ));
 }
+
+// ─── 着地の同一性（#2763）──────────────────────────────────────────
+
+/// 新規の書き込みは、渡した合成パス（`親の連鎖/名前`）から新ノードの連鎖を返す。引き取ったら外す。
+/// 落ちる条件: 書き込みが作ったハンドルを返さない（合成パスや `None` を返す）／2 度目も返す。
+#[test]
+fn landed_identity_of_a_new_write_is_the_new_handle_chain() {
+    let mut m = Mega::with_fetch_count(&tree_nodes(), Some(1), standard);
+    let chunk = mock_chunk(&mut m, 0);
+    let fs = fs_of(&m);
+    list(&fs, "/DIRA0001");
+    let written = Path::new("/DIRA0001/new.bin");
+
+    let mut writer = writable(&fs)
+        .open_write(written, Some(5), None, None)
+        .unwrap();
+    writer.write_all(b"hello").unwrap();
+    writer.flush().unwrap();
+    drop(writer);
+    chunk.assert();
+
+    assert!(writable(&fs).reports_landed_identity());
+    assert_eq!(
+        writable(&fs).landed_identity(written),
+        Some(PathBuf::from(format!("/{DOCS_A}/{NEW0}")))
+    );
+    assert_eq!(writable(&fs).landed_identity(written), None);
+    m.assert_fetches();
+}
+
+/// 上書き（`ov`）は新ハンドルになるので、旧ハンドルのパスから新ノードの連鎖を返す。
+/// 落ちる条件: 上書き前のハンドルのまま返す。
+#[test]
+fn landed_identity_of_an_overwrite_is_the_successor() {
+    let mut m = Mega::with_fetch_count(&tree_nodes(), Some(1), standard);
+    let chunk = mock_chunk(&mut m, 0);
+    let fs = fs_of(&m);
+    list(&fs, "/");
+    let written = PathBuf::from(format!("/{FILE_A}"));
+
+    let mut writer = writable(&fs)
+        .open_write(&written, Some(5), None, None)
+        .unwrap();
+    writer.write_all(b"hello").unwrap();
+    writer.flush().unwrap();
+    drop(writer);
+    chunk.assert();
+
+    assert_eq!(
+        writable(&fs).landed_identity(&written),
+        Some(PathBuf::from(format!("/{NEW0}")))
+    );
+}
+
+/// このスレッドで書いていないパスは引かない。名前（既存の `b.txt`・ハンドル形の名前）でも、
+/// 実在するハンドルの連鎖でも `None`。
+/// 落ちる条件: 書き込みの記録が無いのに名前やツリーで既存ノードへ解く。
+#[test]
+fn landed_identity_without_a_write_is_none() {
+    let m = Mega::with_fetch_count(&tree_nodes(), Some(1), standard);
+    let fs = fs_of(&m);
+    list(&fs, "/");
+    let w = writable(&fs);
+
+    assert_eq!(w.landed_identity(Path::new("/DIRA0001/b.txt")), None);
+    assert_eq!(w.landed_identity(Path::new("/DIRA0001/Document")), None);
+    assert_eq!(
+        w.landed_identity(&PathBuf::from(format!("/{DOCS_A}/{SUB}"))),
+        None
+    );
+    m.assert_fetches();
+}
+
+/// 別のスレッドが同じパスへ書き始めても、このスレッドの書き込みの着地は取り違えない
+/// （セルフレビュー medium）。別レーンのジョブ・リモート編集の書き戻しが同じパスへ並ぶ。
+/// 落ちる条件: 受け皿をパスだけで持ち、後から始まった書き込みが先の書き込みの受け皿を差し替える。
+#[test]
+fn landed_identity_is_not_taken_over_by_a_write_on_another_thread() {
+    let mut m = Mega::with_fetch_count(&tree_nodes(), Some(1), standard);
+    let chunk = mock_chunk(&mut m, 0);
+    let fs = fs_of(&m);
+    list(&fs, "/DIRA0001");
+    let written = Path::new("/DIRA0001/new.bin");
+
+    let mut writer = writable(&fs)
+        .open_write(written, Some(5), None, None)
+        .unwrap();
+    writer.write_all(b"hello").unwrap();
+    writer.flush().unwrap();
+    drop(writer);
+    chunk.assert();
+
+    // 別のスレッドが同じパスへの書き込みを開く（書き終えない）。
+    let other = std::thread::scope(|s| {
+        s.spawn(|| {
+            writable(&fs)
+                .open_write(written, Some(5), None, None)
+                .unwrap()
+        })
+        .join()
+        .unwrap()
+    });
+
+    assert_eq!(
+        writable(&fs).landed_identity(written),
+        Some(PathBuf::from(format!("/{DOCS_A}/{NEW0}")))
+    );
+    // 書き終えていない書き込みを落とすと送信を試みるので、送らずに捨てる。
+    std::mem::forget(other);
+}
+
+/// このスレッドの直前の書き込みが別のパスなら、前の書き込みの着地は引かない（1 スレッド 1 件）。
+/// 落ちる条件: 古い書き込みの受け皿が残り、パスだけで引ける。
+#[test]
+fn landed_identity_keeps_only_the_latest_write_of_the_thread() {
+    let mut m = Mega::with_fetch_count(&tree_nodes(), Some(1), standard);
+    let chunk = mock_chunk(&mut m, 0);
+    let fs = fs_of(&m);
+    list(&fs, "/DIRA0001");
+    let first = Path::new("/DIRA0001/new.bin");
+
+    let mut writer = writable(&fs)
+        .open_write(first, Some(5), None, None)
+        .unwrap();
+    writer.write_all(b"hello").unwrap();
+    writer.flush().unwrap();
+    drop(writer);
+    chunk.assert();
+    let next = writable(&fs)
+        .open_write(Path::new("/DIRA0001/next.bin"), Some(5), None, None)
+        .unwrap();
+
+    assert_eq!(writable(&fs).landed_identity(first), None);
+    std::mem::forget(next);
+}

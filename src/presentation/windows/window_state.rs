@@ -80,6 +80,7 @@ pub mod tree_controller;
 pub mod undo_controller;
 pub mod user_command_controller;
 pub mod view_settings_controller;
+pub mod wpd_device_controller;
 
 pub mod applied_view_settings;
 pub mod global_hide_state;
@@ -158,3 +159,4 @@ pub use undo_controller::{OperationRecord, UndoController};
 pub use user_command_controller::{MacroTarget, MenuEntries, MenuTarget, UserCommandController};
 pub use view_settings_controller::ViewSettingsController;
 pub use watch_state::WatchState;
+pub use wpd_device_controller::WpdDeviceController;
