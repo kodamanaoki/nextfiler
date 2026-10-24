@@ -1986,6 +1986,7 @@ fn d_tree() -> serde_json::Value {
 
 fn d_key() -> PathBuf {
     super::folder_trash::FolderManifest {
+        origin: "id:D".into(),
         files: vec![super::folder_trash::ManifestFile {
             rel: "a.txt".into(),
             id: "id:A".into(),
@@ -2335,6 +2336,7 @@ fn untrash_empty_folder_recreates_the_folder_itself() {
     let mkdir = mock_mkdir(&mut server, "/d", 1);
     let fs = create_test_fs(&server.url());
     let key = super::folder_trash::FolderManifest {
+        origin: "id:D".into(),
         files: vec![],
         empty_dirs: vec![],
     }
@@ -2383,6 +2385,7 @@ fn untrash_folder_partly_gone_restores_the_rest() {
         .create();
     let fs = create_test_fs(&server.url());
     let key = super::folder_trash::FolderManifest {
+        origin: "id:D".into(),
         files: vec![
             super::folder_trash::ManifestFile {
                 rel: "a.txt".into(),
@@ -2444,6 +2447,97 @@ fn trash_one_folder_reads_every_page() {
         .expect("delete");
     p2.assert();
     assert_eq!(trashed[0].trash, d_key());
+}
+
+/// 控えの id でも、控えと別の場所に居れば（利用者が改名した）戻さない。
+/// 落ちる条件: id だけで「戻し済み」と読み、改名された利用者の `b.txt` を id:B の restore で上書きする
+/// （PR#2786 P2）。
+#[test]
+fn untrash_folder_with_manifest_id_at_another_place_is_conflict() {
+    let mut server = Server::new();
+    let _live = mock_tree(
+        &mut server,
+        "/d",
+        serde_json::json!([
+            tree_entry("folder", "/d", "d", "id:NEWD", ""),
+            tree_entry("file", "/d/b.txt", "b.txt", "id:A", "1"),
+        ]),
+    );
+    let restore = mock_post(&mut server, "/files/restore", 200, "{}", 0);
+    let fs = create_test_fs(&server.url());
+    let key = super::folder_trash::FolderManifest {
+        origin: "id:D".into(),
+        files: vec![
+            super::folder_trash::ManifestFile {
+                rel: "a.txt".into(),
+                id: "id:A".into(),
+                rev: "1".into(),
+            },
+            super::folder_trash::ManifestFile {
+                rel: "b.txt".into(),
+                id: "id:B".into(),
+                rev: "2".into(),
+            },
+        ],
+        empty_dirs: vec![],
+    }
+    .encode();
+    let (outcome, result) = restore_key(&fs, key);
+    restore.assert();
+    assert!(matches!(result, Err(AppError::AlreadyExists(n)) if n == "d"));
+    assert!(outcome.restored.is_empty());
+}
+
+/// 空のフォルダー 2 件をまとめて戻し、片方だけ衝突したとき、実績は戻せた方の鍵だけ。
+/// 落ちる条件: 両者が同じ鍵になり、衝突した方まで「戻した」と報告される
+/// （履歴が丸ごと Redo 側へ移り、`Y` が利用者の項目を消す。PR#2786 P1）。
+#[test]
+fn restoring_two_empty_folders_reports_only_the_one_restored() {
+    let mut server = Server::new();
+    let _d = server
+        .mock("POST", "/files/list_folder")
+        .match_body(Matcher::PartialJson(serde_json::json!({ "path": "/d" })))
+        .with_status(409)
+        .with_body(NOT_FOUND_409)
+        .create();
+    let _e = mock_tree(
+        &mut server,
+        "/e",
+        serde_json::json!([
+            tree_entry("folder", "/e", "e", "id:NEWE", ""),
+            tree_entry("file", "/e/user.txt", "user.txt", "id:USER", "9"),
+        ]),
+    );
+    let mkdir = mock_mkdir(&mut server, "/d", 1);
+    let empty = |origin: &str| {
+        super::folder_trash::FolderManifest {
+            origin: origin.into(),
+            files: vec![],
+            empty_dirs: vec![],
+        }
+        .encode()
+    };
+    let (kd, ke) = (empty("id:D"), empty("id:E"));
+    assert_ne!(kd, ke);
+    let fs = create_test_fs(&server.url());
+    let (outcome, result) = fs.restore_trashed(
+        &[
+            TrashedItem {
+                src: home_url("d"),
+                trash: kd.clone(),
+            },
+            TrashedItem {
+                src: home_url("e"),
+                trash: ke,
+            },
+        ],
+        None,
+        None,
+        None,
+    );
+    mkdir.assert();
+    assert!(matches!(result, Err(AppError::AlreadyExists(n)) if n == "e"));
+    assert_eq!(outcome.restored, vec![kd]);
 }
 
 /// フォルダーの中の往復の合間で取消を見る（1 項目に何分もかかりうるため）。

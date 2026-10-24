@@ -453,7 +453,7 @@ Redo（再削除）も**単一 FS へ投げる**形なので、代表 1 つを�
 | OneDrive 個人用 | `DELETE`（削除前に `GET ?$select=id` で item id を控える） | item id | `POST /me/drive/items/{id}/restore`。元の場所に別の項目がいれば呼ばない |
 | Box | `DELETE`（ごみ箱行き） | 入力パス（ID 不変） | `POST /{files\|folders\|web_links}/{id}` |
 | Dropbox（ファイル） | `files/delete_v2`（応答の file id を控える） | `id:...` | `list_revisions` の最新 rev で `files/restore`。元のパスに別の項目がいれば呼ばない |
-| Dropbox（フォルダー） | 削除の**前に** `list_folder {recursive}` で配下のファイル（相対パス・id・rev）と空のフォルダーを控えてから `files/delete_v2`（削除後は中身を列挙できない）。往復の数が 100 を超えるなら控えない | `dbxtree:{控えの JSON}` | 元の場所に控えに無い id のファイルを含むフォルダーがあれば呼ばない。足りないファイルを控えた rev で `files/restore`（409 `in_progress` は呼び直さず戻るまで待つ）し、空のフォルダーを `create_folder_v2` で作る |
+| Dropbox（フォルダー） | 削除の**前に** `list_folder {recursive}` で配下のファイル（相対パス・id・rev）と空のフォルダーを控えてから `files/delete_v2`（削除後は中身を列挙できない）。往復の数が 100 を超えるなら控えない | `dbxtree:{控えの JSON}` | 元の場所に控えに無い id のファイル、または控えと別の相対パスに居る控えの id のファイルを含むフォルダーがあれば呼ばない（PR#2786 P2）。足りないファイルを控えた rev で `files/restore`（409 `in_progress` は呼び直さず戻るまで待つ）し、空のフォルダーを `create_folder_v2` で作る |
 | MEGA | `m`（ごみ箱ノードへ） | 削除時の正規の連鎖 `/<連鎖>/<ハンドル>`（ハンドル不変。手前が元の親） | 元の親へ `m`。ツリーを取り直し、元の親の同名・親がごみ箱に居るかを確かめてから |
 
 `CloudProvider::trash_one` は `Result<Option<PathBuf>>` を返し、`None` は「消せたが戻す鍵が無い」

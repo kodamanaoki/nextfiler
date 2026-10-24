@@ -54,6 +54,12 @@ const IN_PROGRESS_POLL: Duration = if cfg!(test) {
 /// 大文字小文字は各項目の `name` から組む（`path_display` は末尾以外の大小を保証しない）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct FolderManifest {
+    /// 削除したフォルダー自身の id（`id:...`）。復元には使わない（作り直したフォルダーの id は
+    /// 新しい）が、**鍵を削除対象ごとに一意にする**ために載せる——中身だけの鍵だと空のフォルダー
+    /// 同士が同じ鍵になり、鍵で照合する復元実績（`TrashRestoreOutcome`）が片方の成功をもう片方の
+    /// 成功と取り違える（戻していない方まで Redo 側へ移り、`Y` が利用者の項目を消す。PR#2786 P1）。
+    #[serde(rename = "o")]
+    pub origin: String,
     /// 配下のファイル。
     #[serde(rename = "f")]
     pub files: Vec<ManifestFile>,
@@ -87,12 +93,12 @@ impl FolderManifest {
             return None;
         }
         let want = api_path.to_lowercase();
-        let top = entries
+        let top_entry = entries
             .iter()
             .filter(|e| e[".tag"] == "folder")
-            .filter_map(|e| e["path_lower"].as_str())
-            .find(|p| *p == want)?
-            .to_string();
+            .find(|e| e["path_lower"].as_str() == Some(want.as_str()))?;
+        let top = want.clone();
+        let origin = top_entry["id"].as_str()?.to_string();
         let prefix = format!("{top}/");
         // 相対の小文字パス → 名前。大小を保った相対パスを区間ごとに引き直すため。
         let mut names: HashMap<String, String> = HashMap::new();
@@ -151,7 +157,11 @@ impl FolderManifest {
             })
             .collect::<Option<_>>()?;
         files.sort_by(|a, b| a.rel.cmp(&b.rel));
-        (files.len() + empty_dirs.len() <= MAX_RESTORE_UNITS).then_some(Self { files, empty_dirs })
+        (files.len() + empty_dirs.len() <= MAX_RESTORE_UNITS).then_some(Self {
+            origin,
+            files,
+            empty_dirs,
+        })
     }
 
     pub(super) fn encode(&self) -> PathBuf {
@@ -258,11 +268,14 @@ pub(super) async fn capture(http: &CloudHttp<'_>, api_path: &str) -> Option<Fold
 
 /// 控えからフォルダーを戻す。`src` は削除したフォルダーの元の URL。
 ///
-/// 1. 元の場所に生きているフォルダーがあれば中身を見る。控えに無い id のファイルが 1 つでも
-///    あれば利用者の物なので `AlreadyExists`（`files/restore` は上書き・合流してしまう）。
-///    控えの id だけ（＝途中まで戻した続き・外で戻された）かファイルが無いなら、足りない分だけ
-///    戻す（利用者が作り直したファイルの無い同名フォルダーへは合流する。何も上書きしないため）。
-///    ファイルが居座っていれば `AlreadyExists`。
+/// 1. 元の場所に生きているフォルダーがあれば中身を見る。生きているファイルは**どれも控えの
+///    相対パスに控えと同じ id で**居なければならない——控えに無い id（利用者の物）、控えの id でも
+///    別の場所（利用者が改名・移動した）に居るものが 1 つでもあれば `AlreadyExists`。
+///    `files/restore` は同じパスの別 id を黙って上書きするので、id だけで「戻し済み」と読むと、
+///    `a.txt`(id:A) を `b.txt` へ改名された状態で id:B を `b.txt` へ戻して利用者のファイルを
+///    潰す（PR#2786 P2）。すべて元の位置に居る（＝途中まで戻した続き・外で戻された）か
+///    ファイルが無いなら、足りない分だけ戻す（利用者が作り直したファイルの無い同名フォルダーへは
+///    合流する。何も上書きしないため）。ファイルが居座っていれば `AlreadyExists`。
 /// 2. まだ生きていないファイルを控えた rev で `files/restore`。
 /// 3. 全ファイルがもう戻せない（`not_found` / `invalid_revision`）なら `PathNotFound`（gone）。
 ///    フォルダーを作る前に判定する（戻せないのに空の器だけ作らない）。**一部だけ戻せない**
@@ -281,7 +294,13 @@ pub(super) async fn untrash_folder(
 ) -> Result<(), AppError> {
     let api_path = url_to_api_path(&src.to_string_lossy())?;
     let name = api_path.rsplit('/').next().unwrap_or(&api_path).to_string();
-    let ours: HashSet<&str> = manifest.files.iter().map(|f| f.id.as_str()).collect();
+    // 控えの小文字の相対パス → id。Dropbox のパスは大小を区別しないので `path_lower` と突き合わせる。
+    let ours: HashMap<String, &str> = manifest
+        .files
+        .iter()
+        .map(|f| (f.rel.to_lowercase(), f.id.as_str()))
+        .collect();
+    let prefix = format!("{}/", api_path.to_lowercase());
 
     // 1. 元の場所。
     let live: HashSet<String> = match list_tree(http, &api_path, usize::MAX).await? {
@@ -291,7 +310,12 @@ pub(super) async fn untrash_folder(
             let mut live = HashSet::new();
             for e in entries.iter().filter(|e| e[".tag"] == "file") {
                 let id = e["id"].as_str().unwrap_or_default();
-                if !ours.contains(id) {
+                let at_its_place = e["path_lower"]
+                    .as_str()
+                    .and_then(|p| p.strip_prefix(&prefix))
+                    .and_then(|rel| ours.get(rel))
+                    .is_some_and(|want| *want == id);
+                if !at_its_place {
                     return Err(AppError::AlreadyExists(name));
                 }
                 live.insert(id.to_string());
@@ -492,6 +516,16 @@ mod tests {
             ]
         );
         assert_eq!(m.empty_dirs, vec!["Empty".to_string()]);
+        assert_eq!(m.origin, "id:A");
+    }
+
+    /// 中身が同じ（空の）フォルダー同士でも鍵は別物。落ちる条件: 中身だけで鍵を組む
+    /// （鍵で照合する復元実績が片方の成功をもう片方と取り違える。PR#2786 P1）。
+    #[test]
+    fn empty_folders_get_distinct_keys() {
+        let a = FolderManifest::from_entries("/w/a", &[entry("folder", "/w/a", "a")]).unwrap();
+        let b = FolderManifest::from_entries("/w/b", &[entry("folder", "/w/b", "b")]).unwrap();
+        assert_ne!(a.encode(), b.encode());
     }
 
     /// 往復の数が上限を超えたら控えない。落ちる条件: 上限を見ない。
@@ -521,6 +555,7 @@ mod tests {
     #[test]
     fn manifest_key_round_trips_and_file_key_is_not_a_folder() {
         let m = FolderManifest {
+            origin: "id:X".into(),
             files: vec![ManifestFile {
                 rel: "日本語/a.txt".into(),
                 id: "id:x".into(),
