@@ -351,6 +351,11 @@ fn placeholder_for_content(has_content: bool, path: &VirtualPath) -> ViewPlaceho
     {
         // シェルの「ネットワーク」の 0 件は「空フォルダー」ではなく「見つからない」（#1489）。
         ViewPlaceholder::NoNetworkHosts
+    } else if path.is_wpd() && path.is_root_location() {
+        // WPD のデバイスのルートの 0 件は、画面ロック中に挿した端末がストレージを見せない
+        // 状態かもしれない（#2766）。「空です」と言わず、解除と F5 を案内する。
+        // ストレージ配下（`/内部共有ストレージ/…`）は `is_root_location` が偽なので従来どおり。
+        ViewPlaceholder::NoDeviceStorage
     } else {
         ViewPlaceholder::EmptyFolder
     }
@@ -3044,6 +3049,31 @@ mod tests {
             VirtualPath::Shell(crate::domain::virtual_path::RECYCLE_BIN_PARSING_NAME.to_string());
         assert_eq!(
             placeholder_for_listing(&[], &recycle),
+            ViewPlaceholder::EmptyFolder
+        );
+    }
+
+    /// WPD のデバイスのルートの 0 件は案内になり、ストレージ配下の空フォルダーは「空です」のまま（#2766）。
+    #[test]
+    fn placeholder_for_listing_of_empty_device_root_explains_lock() {
+        let root = VirtualPath::Wpd {
+            device: "A208SH".to_string(),
+            path: "/".to_string(),
+        };
+        assert_eq!(
+            placeholder_for_listing(&[], &root),
+            ViewPlaceholder::NoDeviceStorage
+        );
+        assert_eq!(
+            placeholder_for_listing(&[folder_item("内部共有ストレージ")], &root),
+            ViewPlaceholder::None
+        );
+        let nested = VirtualPath::Wpd {
+            device: "A208SH".to_string(),
+            path: "/内部共有ストレージ/DCIM".to_string(),
+        };
+        assert_eq!(
+            placeholder_for_listing(&[], &nested),
             ViewPlaceholder::EmptyFolder
         );
     }
