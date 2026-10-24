@@ -852,7 +852,9 @@ async fn untrash(url: &str, id: &str) -> Result<(), AppError> {
     let client = client();
     let provider = BoxProvider::create();
     let p = PathBuf::from(format!("box://{id}"));
-    provider.untrash_one(&http!(client, url), &p, &p, None).await
+    provider
+        .untrash_one(&http!(client, url), &p, &p, None)
+        .await
 }
 
 #[tokio::test]
