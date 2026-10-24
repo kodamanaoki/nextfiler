@@ -1256,3 +1256,26 @@ fn cross_fs_copy_into_a_handle_fs_propagates_a_create_dir_failure() {
         outcomes[0].kind
     );
 }
+
+/// 出所が同一性の FS（MEGA 相当）でも配下を記録する（#2764）。出所の子のキーの区間はハンドルで、
+/// 宛先の名前の区間へ接頭辞では差し替えられない——タグ追従は控えた着地から子ごとに組む。
+/// 落ちる条件: 出所側は `requires_create_before_write` だけを見て配下を記録しない。
+#[test]
+fn cross_fs_copy_from_a_handle_fs_records_descendants() {
+    let src_fs: Arc<dyn FileSystem> = Arc::new(HandleMockFs {
+        inner: Arc::new(descendants_source_tree()),
+        fail_dir: None,
+    });
+    let dest_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+
+    let outcomes = copy_descendants_tree(src_fs, dest_fs);
+    assert_eq!(outcomes.len(), 1);
+    assert_eq!(
+        sorted_by_src(outcomes[0].descendants.clone()),
+        sorted_by_src(vec![
+            landing(r"C:\src\Top\S", r"ROOT\Top\S", &["Top"]),
+            landing(r"C:\src\Top\a.txt", r"ROOT\Top\a.txt", &["Top"]),
+            landing(r"C:\src\Top\S\b.txt", r"ROOT\Top\S\b.txt", &["Top", "S"]),
+        ])
+    );
+}

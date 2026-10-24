@@ -979,18 +979,34 @@ fn resolve_transfer_like<'a>(
         } else {
             transferred_identity_key(dest_dir, rel, dest)?
         };
-        let mut changes = subtree_changes(store, keys, &from, &to, item_is_move);
+        // MEGA の出所（#2764）では子のキーの区間がハンドルで、宛先の名前の区間へ接頭辞では
+        // 差し替えられない（`…/Top/<ハンドル>` という実在しないキーになる）。頂点のキーだけを
+        // 動かし、子は下の控えた着地から組む。宛先が MEGA の経路は上（ストリーミング）と
+        // ネイティブ移動（ハンドル不変なので接頭辞で正しい）が受け持つ。
+        let from_by_identity =
+            names_by_identity(&VirtualPath::from_string(&from)) && !names_by_identity(dest_dir);
+        let mut changes = if from_by_identity {
+            subtree_changes(store, std::slice::from_ref(&from), &from, &to, item_is_move)
+        } else {
+            subtree_changes(store, keys, &from, &to, item_is_move)
+        };
         // フラット ID の出所では子のキーが `from` の配下に無く、上の接頭辞では拾えない（#2531）。
         // ジョブが降りながら控えた配下の着地から、子ごとにキーを組む。パス型の出所の子は既に
         // 上で拾われているので、ここで足すと二重になる。
         //
         // フラット ID のキーは配下を持たないので、子は自分のキーの付与だけを見る。付与表の全キーを
         // 子ごとに走査すると、配下の件数 × 付与数になる。
-        if is_flat_id_key(&from) {
+        if is_flat_id_key(&from) || from_by_identity {
             let items = info.descendant_items.get(src);
             for child in items.into_iter().flatten() {
-                let child_from =
-                    VirtualPath::from_string(&child.src.to_string_lossy()).to_canonical_url();
+                let child_from = if from_by_identity {
+                    match descendant_source_key(&from, src, &child.src) {
+                        Some(key) => key,
+                        None => continue,
+                    }
+                } else {
+                    VirtualPath::from_string(&child.src.to_string_lossy()).to_canonical_url()
+                };
                 let tags = store.assigned_ids(&child_from);
                 if tags.is_empty() {
                     continue;
@@ -3235,6 +3251,70 @@ mod tests {
             vec![red.clone()]
         );
         assert_eq!(store.assigned_ids(&url(r"D:\out\Top\S\b.txt")), vec![red]);
+    }
+
+    // ─── #2764: MEGA のフォルダーを他の FS へ運んだときの配下 ────────────
+
+    /// MEGA の `SUBC0003`（表示名 `Sub`）を `D:\out\Sub` へ運んだ実績。配下は `FILE0002`
+    /// （`a.txt`）・`DIRS0004`（`S`）・`DIRS0004/FILE0005`（`S\b.txt`）。
+    fn mega_folder_info(fs: &Arc<dyn FileSystem>) -> TransferUndoInfo {
+        let mut info = transfer_info(fs, "/DIRA0001/SUBC0003", r"D:\out\Sub");
+        info.descendant_items = HashMap::from([(
+            PathBuf::from("/DIRA0001/SUBC0003"),
+            vec![
+                descendant("/DIRA0001/SUBC0003/FILE0002", r"D:\out\Sub\a.txt", &["Sub"]),
+                descendant("/DIRA0001/SUBC0003/DIRS0004", r"D:\out\Sub\S", &["Sub"]),
+                descendant(
+                    "/DIRA0001/SUBC0003/DIRS0004/FILE0005",
+                    r"D:\out\Sub\S\b.txt",
+                    &["Sub", "S"],
+                ),
+            ],
+        )]);
+        info
+    }
+
+    /// MEGA のフォルダーをローカルへ移すと、頂点と配下のタグが宛先の名前のキーへ移る。配下の
+    /// キーの区間はハンドルなので、接頭辞の差し替えでは `D:\out\Sub\FILE0002` という実在しない
+    /// キーになる。落ちる条件: 配下を接頭辞で移す／控えた配下の着地を読まない。
+    #[test]
+    fn moving_a_mega_folder_to_a_local_dir_moves_descendant_tags_by_name() {
+        let a = format!("{MEGA_SUB}/FILE0002");
+        let b = format!("{MEGA_SUB}/DIRS0004/FILE0005");
+        let (store, red, _) = store_with(&[MEGA_SUB, &a, &b]);
+        let fs = mock_fs();
+        let plan = transfer(&fs, true, r"D:\out", &[("/DIRA0001/SUBC0003", MEGA_SUB)]);
+
+        let changes = plan.resolve(&store, true, Some(&mega_folder_info(&fs)));
+        assert!(apply_all(&store, &changes));
+
+        for gone in [MEGA_SUB, &a, &b] {
+            assert!(store.assigned_ids(gone).is_empty(), "{gone}");
+        }
+        assert!(store.assigned_ids(&url(r"D:\out\Sub\FILE0002")).is_empty());
+        assert_eq!(store.assigned_ids(&url(r"D:\out\Sub")), vec![red.clone()]);
+        assert_eq!(
+            store.assigned_ids(&url(r"D:\out\Sub\a.txt")),
+            vec![red.clone()]
+        );
+        assert_eq!(store.assigned_ids(&url(r"D:\out\Sub\S\b.txt")), vec![red]);
+    }
+
+    /// コピーなら配下のタグは名前のキーへ写す（出所にも残る）。
+    /// 落ちる条件: コピーでも配下を接頭辞で写す。
+    #[test]
+    fn copying_a_mega_folder_copies_descendant_tags_by_name() {
+        let b = format!("{MEGA_SUB}/DIRS0004/FILE0005");
+        let (store, red, _) = store_with(&[&b]);
+        let fs = mock_fs();
+        let plan = transfer(&fs, false, r"D:\out", &[("/DIRA0001/SUBC0003", MEGA_SUB)]);
+
+        let changes = plan.resolve(&store, true, Some(&mega_folder_info(&fs)));
+        assert!(apply_all(&store, &changes));
+
+        assert_eq!(store.assigned_ids(&b), vec![red.clone()]);
+        assert!(store.assigned_ids(&url(r"D:\out\Sub\DIRS0004\FILE0005")).is_empty());
+        assert_eq!(store.assigned_ids(&url(r"D:\out\Sub\S\b.txt")), vec![red]);
     }
 
     /// 出所が残る移動（変換した項目を含む・出所の削除に失敗した）では、配下のタグを移さず写す。

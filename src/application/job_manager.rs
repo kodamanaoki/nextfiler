@@ -3940,12 +3940,13 @@ fn cross_fs_copy_items_in_batch(
         password_source,
         unfinished: std::cell::RefCell::new(Vec::new()),
         // 境界パスの区間が同一性の宛先（MEGA、#2763）も控える。子のキーは頂点のキーに名前を
-        // 連ねても組めない（子も新しいハンドルになる）。
+        // 連ねても組めない（子も新しいハンドルになる）。出所がそうした FS でも控える（#2764）——
+        // 出所の子のキーの区間はハンドルで、宛先の名前の区間へ接頭辞では差し替えられない。
         record_descendants: w_dest_fs.requires_create_before_write()
             || w_dest_fs.reports_landed_identity()
-            || src_fs
-                .as_writable()
-                .is_some_and(|w| w.requires_create_before_write()),
+            || src_fs.as_writable().is_some_and(|w| {
+                w.requires_create_before_write() || w.reports_landed_identity()
+            }),
         verify_pairs,
     };
 
