@@ -1136,10 +1136,10 @@ fn mock_id_get(server: &mut Server, item: &str, id: Option<&str>, expect: usize)
 /// 個人用の削除が返す鍵（`{id}|{元の親の id}|{削除時の item_path}`）。
 const KEY_A: &str = "ID1|ROOT|a.txt";
 
-/// 元の親（ドライブのルート `ROOT`）が生きている。
+/// 元の親（ドライブのルート `ROOT`）が元の場所（ルート）に居る。
 fn mock_root_live(server: &mut Server) -> mockito::Mock {
     server
-        .mock("GET", "/me/drive/items/ROOT")
+        .mock("GET", "/me/drive/root")
         .match_query(Matcher::Any)
         .with_status(200)
         .with_body(r#"{"id":"ROOT"}"#)
@@ -1303,7 +1303,7 @@ fn restore_calls_restore_when_origin_missing() {
     assert_eq!(outcome.restored, vec![PathBuf::from(KEY_A)]);
 }
 
-/// 元の親（ドライブのルート）が生きているのに 404 なら、ごみ箱からも消えている（gone）。
+/// 元の親（ドライブのルート）が元の場所に居るのに 404 なら、ごみ箱からも消えている（gone）。
 #[test]
 fn restore_404_is_gone() {
     let mut server = Server::new();
@@ -1312,12 +1312,7 @@ fn restore_404_is_gone() {
         .mock("POST", "/me/drive/items/ID1/restore")
         .with_status(404)
         .create();
-    let _root = server
-        .mock("GET", "/me/drive/items/ROOT")
-        .match_query(Matcher::Any)
-        .with_status(200)
-        .with_body(r#"{"id":"ROOT"}"#)
-        .create();
+    let _root = mock_root_live(&mut server);
     let fs = create_test_fs(&server.url(), OneDriveType::Personal);
     let (outcome, result) = restore_item(&fs);
     assert!(matches!(result, Err(AppError::PathNotFound(_))));
@@ -1391,30 +1386,33 @@ fn restore_with_item_id_origin_still_detects_conflict() {
 
 const KEY_SUB_A: &str = "ID1|SUB|sub/a.txt";
 
-/// 元の親 `SUB` の下の子 `sub/a.txt` を戻す。元の親の生死は `parent_live` で決める。
+/// 元の親 `SUB` の下の子 `sub/a.txt` を戻す。親の**旧パス**（`root:/sub`）に居る項目の id を
+/// `at_parent_path`、元の親 `SUB` の生死を `parent_live` で決める。
 ///
-/// 元の親が生きていなければ **restore を呼ばない**（`expect(0)`）。呼ぶと、親のパスに同名の別
-/// フォルダーが居れば子がそこへ 200 で戻ってしまう（実測）。生きていれば restore を呼び、ここでは
-/// 404（ごみ箱からも消えた）を返させる。親の**パス**（`root:/sub`）は判定に使わないので、そこへの
-/// GET も `expect(0)`。
-fn restore_child_after_404(
+/// restore はパス宛てで、元の親が動いた後は 404、旧パスに同名の別フォルダーが居ればその中へ
+/// 200 で戻る（実測 2026-10-24、#2775）。だから restore を呼ぶのは旧パスに元の親が居るとき
+/// だけで、ここでは 404（ごみ箱からも消えた）を返させる。それ以外は `items/SUB` で「まだ戻って
+/// いない」と「動いた」を分け、どちらも restore を呼ばない（`expect(0)`）。
+fn restore_child(
+    at_parent_path: Option<&str>,
     parent_live: bool,
-    path_occupied_by: &str,
 ) -> (
     crate::domain::file_system::TrashRestoreOutcome,
     Result<(), AppError>,
 ) {
     let mut server = Server::new();
+    let in_place = at_parent_path == Some("SUB");
     let _g = mock_id_get(&mut server, "sub/a.txt", None, 1);
     let restore = server
         .mock("POST", "/me/drive/items/ID1/restore")
-        .with_status(if parent_live { 404 } else { 200 })
-        .expect(usize::from(parent_live))
+        .with_status(if in_place { 404 } else { 200 })
+        .expect(usize::from(in_place))
         .create();
+    let by_path = mock_id_get(&mut server, "sub", at_parent_path, 1);
     let parent = server
         .mock("GET", "/me/drive/items/SUB")
         .match_query(Matcher::Any)
-        .expect(1);
+        .expect(usize::from(!in_place));
     let parent = if parent_live {
         parent
             .with_status(200)
@@ -1426,7 +1424,6 @@ fn restore_child_after_404(
             .with_body(r#"{"error":{"code":"itemNotFound"}}"#)
             .create()
     };
-    let by_path = mock_id_get(&mut server, "sub", Some(path_occupied_by), 0);
     let fs = create_test_fs(&server.url(), OneDriveType::Personal);
     let out = restore_with_origin(&fs, "https://onedrive.live.com/sub/a.txt", KEY_SUB_A);
     parent.assert();
@@ -1435,14 +1432,24 @@ fn restore_child_after_404(
     out
 }
 
+/// restore を呼ばずに記録へ残したか（`gone` にも `restored` にも載らない）。残した理由のエラーを返す。
+fn assert_kept(
+    (outcome, result): (
+        crate::domain::file_system::TrashRestoreOutcome,
+        Result<(), AppError>,
+    ),
+) -> AppError {
+    assert!(outcome.gone.is_empty() && outcome.restored.is_empty());
+    let err = result.expect_err("must not restore");
+    assert!(!matches!(err, AppError::PathNotFound(_)), "{err:?}");
+    err
+}
+
 /// 元の親がまだ戻っていない子は、restore を呼ばずに記録へ残す（PR#2752 の P2）。落ちる条件:
 /// restore を呼んで 404 を `PathNotFound`（gone）にする実装、または呼んでしまう実装。
 #[test]
 fn restore_404_with_parent_missing_is_not_gone() {
-    let (outcome, result) = restore_child_after_404(false, "UNUSED");
-    assert!(result.is_err());
-    assert!(!matches!(result, Err(AppError::PathNotFound(_))));
-    assert!(outcome.gone.is_empty() && outcome.restored.is_empty());
+    assert_kept(restore_child(None, false));
 }
 
 /// 元の親の復元が同名の別フォルダーとの衝突で止まった回（親のパスには別フォルダー `OTHER` が
@@ -1451,18 +1458,33 @@ fn restore_404_with_parent_missing_is_not_gone() {
 /// **パス**に何かが在ることで「親は戻った」と読む実装、または restore を呼んでしまう実装。
 #[test]
 fn restore_404_with_same_named_other_parent_is_not_gone() {
-    let (outcome, result) = restore_child_after_404(false, "OTHER");
-    assert!(result.is_err());
-    assert!(!matches!(result, Err(AppError::PathNotFound(_))));
-    assert!(outcome.gone.is_empty() && outcome.restored.is_empty());
+    assert_kept(restore_child(Some("OTHER"), false));
 }
 
-/// 元の親が生きているのに 404 なら、ごみ箱からも消えている（gone）。
+/// 元の親が生きていて旧パスに居るのに 404 なら、ごみ箱からも消えている（gone）。
 #[test]
 fn restore_404_with_parent_live_is_gone() {
-    let (outcome, result) = restore_child_after_404(true, "SUB");
+    let (outcome, result) = restore_child(Some("SUB"), true);
     assert!(matches!(result, Err(AppError::PathNotFound(_))));
     assert_eq!(outcome.gone, vec![PathBuf::from(KEY_SUB_A)]);
+}
+
+/// 元の親が削除の後に移動・改名された（生きているが旧パスに居ない）なら、restore を呼ばずに記録へ
+/// 残す（#2775）。restore はパス宛てで 404 になり、親を元へ戻せば 200 で戻る（実測）。落ちる条件:
+/// 親の id の生死だけを見て restore を呼び、404 を gone にして記録を捨てる実装（Z が二度と効かない）。
+#[test]
+fn restore_with_parent_moved_keeps_record() {
+    let err = assert_kept(restore_child(None, true));
+    assert!(matches!(&err, AppError::OneDriveError(m) if m.contains("moved")), "{err:?}");
+}
+
+/// 元の親が移動され、旧パスに同名の別フォルダー `OTHER` が居るなら、その中へ戻さない（#2775）。
+/// 実測では restore は別フォルダーの中へ 200 で戻った。落ちる条件: 親の id の生死だけを見て
+/// restore を呼ぶ実装。
+#[test]
+fn restore_with_other_folder_at_parent_path_keeps_record() {
+    let err = assert_kept(restore_child(Some("OTHER"), true));
+    assert!(matches!(&err, AppError::OneDriveError(m) if m.contains("moved")), "{err:?}");
 }
 
 #[test]
