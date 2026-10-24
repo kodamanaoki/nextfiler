@@ -288,6 +288,10 @@ pub unsafe fn handle(
                     );
                     // 列（#1536）は再列挙の完了も待つ（次のステップが古い一覧へ効かないように）。
                     CommandSequenceController::schedule_check(unsafe { &mut *state_ptr }, hwnd);
+                    // 列挙の最中に届いた WPD の抜き差しで控えた読み直し（#2758）。
+                    crate::presentation::windows::window_state::WpdDeviceController::resume_deferred(
+                        unsafe { &mut *state_ptr },
+                    );
                 }
             }
             AppMessage::ListDirPartial(partial) => {

@@ -415,6 +415,12 @@ pub unsafe fn handle(
                     log::error!("Initialization failed: {:?}", e);
                     return Some(LRESULT(-1));
                 }
+                // WPD（MTP/PTP）の抜き差しはボリュームと違って自動では配られないので、
+                // 窓ごとに登録する（#2758）。ツリーの「デバイス」の子（差分の起点）は上の初期化で
+                // 組み終わっている。
+                crate::presentation::windows::window_state::WpdDeviceController::register(
+                    state, hwnd,
+                );
 
                 // プレビュー/詳細情報ペイン（#796）の復元: config で ON だった場合、ホストを生成し
                 // レイアウトし直して現在の選択で初回内容を投入する。
@@ -573,7 +579,18 @@ pub unsafe fn handle(
             if (event == DBT_DEVICEARRIVAL || event == DBT_DEVICEREMOVECOMPLETE)
                 && !state_ptr.is_null()
             {
-                refresh_drive_views(unsafe { &mut *state_ptr }, hwnd);
+                let state = unsafe { &mut *state_ptr };
+                // WPD のインターフェース通知（#2758、登録した窓にだけ届く）は端末の顔ぶれへ当てる。
+                // ドライブの再同期は従来どおり種別を問わず回す（冪等、`refresh_drive_views` の doc）。
+                // SAFETY: 到着・取り外し完了の lparam は `DEV_BROADCAST_HDR` で始まる構造体。
+                if unsafe {
+                    crate::presentation::windows::window_state::wpd_device_controller::is_wpd_interface_event(lparam)
+                } {
+                    crate::presentation::windows::window_state::WpdDeviceController::refresh(
+                        state, hwnd,
+                    );
+                }
+                refresh_drive_views(state, hwnd);
                 Some(LRESULT(1))
             } else {
                 None
@@ -674,6 +691,7 @@ unsafe fn handle_wm_destroy(window: HWND, state_ptr: *mut WindowState) {
         if let Some(_config_repo) = &state.services.config_repository {
             LayoutController::save_config(state, Some(window));
         }
+        crate::presentation::windows::window_state::WpdDeviceController::unregister(state);
 
         // 自前で載せたクリップボードデータを実体化してから状態を捨てる（#872）。`OleSetClipboard`
         // は参照しか残さないため、flush しないとコピー／カット後に NextFiler を閉じた時点で
