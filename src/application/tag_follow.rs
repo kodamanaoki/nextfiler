@@ -308,6 +308,42 @@ pub fn descendant_flat_landings<'a>(
         .collect()
 }
 
+/// MEGA へ作り直したコピーの**配下の項目**の着地を、前回の着地と今回の着地の対で返す（#2781）。
+/// [`retarget_copy_landings`] へ記録の項目の着地と一緒に渡す。
+///
+/// 移動の [`descendant_flat_landings`] は `Moved { from, to }` の `from`（出発側のキー）で子を
+/// 引くが、コピーの `Copied` は出発側のキーを持たず、付け替え元の旧ハンドルを特定できない。
+/// そこで記録が控えた前回の着地（`previous`）と、今回のやり直しでジョブが控えた着地（`current`）を、
+/// 同じトップレベル項目のキーの下で子の出所（`DescendantLanding::src`）で突き合わせる。
+/// 着地（`dest`）が違う子だけ `(前回の dest, 今回の dest)` の対にする——あとは [`landing_tops`] の
+/// MEGA の分岐が、前回のキーを今回のハンドルのキーへ付け替える。どちらかにしか無い子と、同じ着地の
+/// 子は含めない（直す材料が無い・直す必要が無い）。
+pub fn relanded_copy_descendants(
+    previous: &HashMap<PathBuf, Vec<crate::application::job_manager::DescendantLanding>>,
+    current: &HashMap<PathBuf, Vec<crate::application::job_manager::DescendantLanding>>,
+) -> Vec<MoveLanding> {
+    let mut out = Vec::new();
+    for (top, now) in current {
+        let Some(before) = previous.get(top) else {
+            continue;
+        };
+        // 子の出所で 1 回だけ引けるようにする（件数の 2 乗の比較にしない）。
+        let by_src: HashMap<&Path, &PathBuf> =
+            before.iter().map(|c| (c.src.as_path(), &c.dest)).collect();
+        for child in now {
+            if let Some(old) = by_src.get(child.src.as_path())
+                && **old != child.dest
+            {
+                out.push(MoveLanding {
+                    planned: (*old).clone(),
+                    actual: child.dest.clone(),
+                });
+            }
+        }
+    }
+    out
+}
+
 /// コピーのやり直しが写したタグを、**着地が計画と違った項目だけ**実際の着地へ直す（#2514）。
 /// [`retarget_move_landings`] のコピー版で、頂点の特定も直す条件も同じ。
 ///
@@ -3752,6 +3788,33 @@ mod tests {
                 to: sftp.to_canonical_url(),
                 tags: Vec::new(),
             }]
+        );
+    }
+
+    /// #2781: コピーの Redo の配下は、前回の着地と今回の着地を子の出所で突き合わせる。着地が変わった
+    /// 子だけが `(前回, 今回)` の対になる。
+    /// 落ちる条件: 出所での突き合わせを取り違える／同じ着地の子を除かない／片側にしか無い子を含める。
+    #[test]
+    fn relanded_copy_descendants_pairs_children_by_source() {
+        let top = PathBuf::from("/SRC/Top");
+        let previous = HashMap::from([(
+            top.clone(),
+            vec![
+                descendant("/SRC/Top/c1", "/P/OLD1", &["Top"]),
+                descendant("/SRC/Top/c2", "/P/SAME", &["Top"]),
+            ],
+        )]);
+        let current = HashMap::from([(
+            top,
+            vec![
+                descendant("/SRC/Top/c1", "/P/NEW1", &["Top"]),
+                descendant("/SRC/Top/c2", "/P/SAME", &["Top"]),
+                descendant("/SRC/Top/c3", "/P/NEW3", &["Top"]),
+            ],
+        )]);
+        assert_eq!(
+            relanded_copy_descendants(&previous, &current),
+            vec![move_landing("/P/OLD1", "/P/NEW1")]
         );
     }
 }

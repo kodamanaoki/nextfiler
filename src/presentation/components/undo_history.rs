@@ -352,6 +352,7 @@ mod tests {
             dest_dir: PathBuf::from(r"D:\dest"),
             items: vec![(PathBuf::from(r"C:\w\one"), PathBuf::from(r"D:\dest\one"))],
             placements: Default::default(),
+            descendant_landings: Default::default(),
         };
         let rows = history_rows(&[entry(3, 0, copy)], &labels());
         assert_eq!(rows[0].target, "one");

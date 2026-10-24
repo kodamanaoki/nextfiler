@@ -206,6 +206,11 @@ pub enum OperationRecord {
         /// 項目ごとの配置（#1645 / #1479）。規約は [`PendingTransfer::placements`] と同じ
         /// （キーは出所パス）。
         placements: ItemPlacements,
+        /// 前回の前向き／やり直しで配下が着地した場所（#2781 / 旧 #2779）。キーはトップレベル
+        /// 項目の出所 `src`（`TransferUndoInfo::descendant_items` と同じ規約）。MEGA へ作り直した
+        /// 配下のタグを Redo で付け替える材料。ストリーミング転送でしか埋まらない。
+        descendant_landings:
+            HashMap<PathBuf, Vec<crate::application::job_manager::DescendantLanding>>,
     },
     /// 上書きなしの移動。`src_parent` は出所ディレクトリ（投入時に捕捉した Undo の戻し先）。
     /// Undo = `dest` 群を `src_parent` へ move（元の場所へ戻す）。Redo = `src` 群を `dest_dir` へ。
@@ -1641,6 +1646,7 @@ fn rebuild_copy_landings(record: OperationRecord, info: &TransferUndoInfo) -> Op
         dest_dir,
         mut items,
         mut placements,
+        mut descendant_landings,
     } = record
     else {
         return record;
@@ -1650,6 +1656,16 @@ fn rebuild_copy_landings(record: OperationRecord, info: &TransferUndoInfo) -> Op
         let Some(at) = actual.get(src.as_path()) else {
             continue;
         };
+        // 配下の着地も今回のものへ置き換える（#2781）。同じ着地の項目でも置き換える——次の Redo が
+        // 古い着地から付け替えようとしないように。
+        match info.descendant_items.get(src) {
+            Some(landed) => {
+                descendant_landings.insert(src.clone(), landed.clone());
+            }
+            None => {
+                descendant_landings.remove(src);
+            }
+        }
         if crate::infrastructure::path_identity::same_path(at, dest) {
             continue;
         }
@@ -1664,6 +1680,7 @@ fn rebuild_copy_landings(record: OperationRecord, info: &TransferUndoInfo) -> Op
         dest_dir,
         items,
         placements,
+        descendant_landings,
     }
 }
 
@@ -1933,8 +1950,14 @@ fn history_tag_changes(
     // コピーのやり直しも衝突回避で別名に着地する（#2514）。写したタグは実際の着地へ当てる
     // ——記録どおりだと、計画上の宛先に居る利用者の同名ファイルにタグが付く。やり直しは `src` を
     // 送って `dest` へ着く。戻し（宛先のごみ箱送り）は着地を作らない。
-    if !undo && let OperationRecord::Copy { items, .. } = &entry.record {
-        let landings: Vec<tag_follow::MoveLanding> = items
+    if !undo
+        && let OperationRecord::Copy {
+            items,
+            descendant_landings,
+            ..
+        } = &entry.record
+    {
+        let mut landings: Vec<tag_follow::MoveLanding> = items
             .iter()
             .filter_map(|(src, dest)| {
                 let at = actual.get(src.as_path())?;
@@ -1947,6 +1970,12 @@ fn history_tag_changes(
                 })
             })
             .collect();
+        // MEGA へ作り直した配下（#2781）。`Copied` は出発側のキーを持たないので、記録が控えた
+        // 前回の着地と今回の着地を子の出所で突き合わせて、子ごとの着地にする。
+        landings.extend(tag_follow::relanded_copy_descendants(
+            descendant_landings,
+            &info.descendant_items,
+        ));
         return tag_follow::retarget_copy_landings(&entry.tag_changes, &landings);
     }
     let landing = |from: &Path, depart_name: &str, planned: &str| {
@@ -3363,6 +3392,7 @@ fn split_copy(entry: &HistoryEntry, undo: bool, info: &TransferUndoInfo) -> Hist
         dest_dir,
         items,
         placements,
+        descendant_landings,
     } = &entry.record
     else {
         return HistoryOutcome::Unchanged;
@@ -3390,6 +3420,11 @@ fn split_copy(entry: &HistoryEntry, undo: bool, info: &TransferUndoInfo) -> Hist
                 dest_fs: dest_fs.clone(),
                 dest_dir: dest_dir.clone(),
                 placements: placements.only(&srcs),
+                descendant_landings: descendant_landings
+                    .iter()
+                    .filter(|(src, _)| srcs.contains(src.as_path()))
+                    .map(|(src, landed)| (src.clone(), landed.clone()))
+                    .collect(),
                 items,
             },
             tag_changes,
@@ -3450,6 +3485,7 @@ fn split_copy_redo(entry: &HistoryEntry, info: &TransferUndoInfo) -> HistoryOutc
         dest_dir,
         items,
         placements,
+        descendant_landings,
     } = &entry.record
     else {
         return HistoryOutcome::Unchanged;
@@ -3526,6 +3562,9 @@ fn split_copy_redo(entry: &HistoryEntry, info: &TransferUndoInfo) -> HistoryOutc
                 };
                 side.items.push((src.clone(), dest.clone()));
                 copy_placement(&mut side.placements, src);
+                if let Some(landed) = descendant_landings.get(src) {
+                    side.descendant_landings.insert(src.clone(), landed.clone());
+                }
                 side.tag_changes.extend_from_slice(slice);
                 side.tag_spans.push(slice.len());
             }
@@ -3558,6 +3597,7 @@ fn split_copy_redo(entry: &HistoryEntry, info: &TransferUndoInfo) -> HistoryOutc
             dest_dir: dest_dir.clone(),
             items: side.items,
             placements: side.placements,
+            descendant_landings: side.descendant_landings,
         },
         tag_changes: side.tag_changes,
         tag_spans: Some(side.tag_spans),
@@ -3638,6 +3678,8 @@ struct TransferStepSide {
     acl_snapshots: Vec<crate::domain::acl::AclSnapshot>,
     tag_changes: Vec<TagKeyChange>,
     tag_spans: Vec<usize>,
+    /// 配下の着地（#2781）。コピーだけが使う。
+    descendant_landings: HashMap<PathBuf, Vec<crate::application::job_manager::DescendantLanding>>,
 }
 
 /// [`split_copy_redo`] / [`split_move`] の残る側が空（項目が 1 件も無い）か。
@@ -4058,6 +4100,8 @@ fn build_transfer_record(
     let items = info.items;
     // 調整前のアクセス権（#1583）。移動でしか埋まらず、設定が既定なら空。
     let acl_snapshots = info.acl_snapshots;
+    // 配下の着地（#2781）。コピーの Redo が MEGA の配下のタグを付け替える材料。
+    let descendant_landings = info.descendant_items;
     // 降下集約（#1984）で展開された項目ごとの配置（#2033）。降下を含まない転送では空。
     let descended_placements = info.descended_placements;
     // 出所が複数 FS にまたがる転送（合成一覧, #1644）は逆操作の出所 FS が定まらないので非可逆。
@@ -4121,6 +4165,7 @@ fn build_transfer_record(
             dest_dir: pt.dest_dir,
             items,
             placements,
+            descendant_landings,
         }
     }
 }
@@ -4148,6 +4193,8 @@ fn build_partial_transfer_record(
     // 途中失敗した転送でも、**そこまでに書き換えたぶんの**アクセス権は持ち帰る（#1583）。
     // 落とすと、部分 Undo が「移動は戻したのに権限は調整されたまま」を残す。
     let acl_snapshots = info.acl_snapshots;
+    // 配下の着地（#2781）。規約は `build_transfer_record` と同じ。
+    let descendant_landings = info.descendant_items;
     // 降下集約（#1984）で展開された項目ごとの配置（#2033）。規約は `build_transfer_record` と同じ。
     let descended_placements = info.descended_placements;
     // 出所が複数 FS にまたがる転送（合成一覧, #1644）は逆操作の出所 FS が定まらないので記録しない。
@@ -4194,6 +4241,7 @@ fn build_partial_transfer_record(
             dest_dir: pt.dest_dir,
             items,
             placements,
+            descendant_landings,
         })
     }
 }
@@ -5244,6 +5292,7 @@ impl UndoController {
                 dest_dir,
                 items,
                 placements,
+                ..
             } => jm.request_copy_items(
                 placed_sources(srcs_of(items), src_fs, placements),
                 dest_dir.clone(),
@@ -11772,6 +11821,7 @@ mod tests {
             dest_dir: PathBuf::from("C:\\dst"),
             items: items.clone(),
             placements: ItemPlacements::default(),
+            descendant_landings: Default::default(),
         };
         assert!(targets_present(&undo_present, HistoryDirection::Undo));
         let undo_missing = OperationRecord::Copy {
@@ -11780,6 +11830,7 @@ mod tests {
             dest_dir: PathBuf::from("C:\\dst"),
             items: items.clone(),
             placements: ItemPlacements::default(),
+            descendant_landings: Default::default(),
         };
         assert!(!targets_present(&undo_missing, HistoryDirection::Undo));
         // Redo は src を再コピーするため src の存在が必要。
@@ -11789,6 +11840,7 @@ mod tests {
             dest_dir: PathBuf::from("C:\\dst"),
             items,
             placements: ItemPlacements::default(),
+            descendant_landings: Default::default(),
         };
         assert!(targets_present(&redo_present, HistoryDirection::Redo));
     }
@@ -12477,6 +12529,7 @@ mod tests {
                     rel_dirs: HashMap::from([(src_of(0), vec!["s1".to_string()])]),
                     dest_names: HashMap::from([(src_of(2), "n3.txt".to_string())]),
                 },
+                descendant_landings: Default::default(),
             },
             tag_changes,
             tag_spans,
@@ -13098,6 +13151,177 @@ mod tests {
             s.undo_stack.last().expect("Undo へ積まれる").tag_changes,
             expected
         );
+    }
+
+    // ─── #2781 MEGA へコピーしたフォルダーの Redo と配下のタグ ──────────────
+
+    fn dl(src: &str, dest: &str) -> crate::application::job_manager::DescendantLanding {
+        crate::application::job_manager::DescendantLanding {
+            src: PathBuf::from(src),
+            dest: PathBuf::from(dest),
+            rel_dir: vec!["Sub".to_string()],
+        }
+    }
+
+    fn descendant_landings_of(
+        entry: &HistoryEntry,
+    ) -> HashMap<PathBuf, Vec<crate::application::job_manager::DescendantLanding>> {
+        match &entry.record {
+            OperationRecord::Copy {
+                descendant_landings,
+                ..
+            } => descendant_landings.clone(),
+            _ => panic!("Copy が返るべき"),
+        }
+    }
+
+    /// `copy3` の記録に配下の着地を持たせる。
+    fn with_descendant_landings(
+        mut entry: HistoryEntry,
+        landings: HashMap<PathBuf, Vec<crate::application::job_manager::DescendantLanding>>,
+    ) -> HistoryEntry {
+        match &mut entry.record {
+            OperationRecord::Copy {
+                descendant_landings,
+                ..
+            } => *descendant_landings = landings,
+            _ => panic!("Copy が返るべき"),
+        }
+        entry
+    }
+
+    /// MEGA へコピーした `Sub`（頂点 `OLDTOP01`・子 `OLDFIL01`）の前向きの記録。
+    fn mega_copy_entry() -> HistoryEntry {
+        let mega_key = |tail: &str| {
+            crate::domain::virtual_path::VirtualPath::from_string(&format!(
+                "mega://me@example.com/DIRA0001/{tail}"
+            ))
+            .to_canonical_url()
+        };
+        HistoryEntry {
+            meta: EntryMeta::default(),
+            record: OperationRecord::Copy {
+                src_fs: local_fs(),
+                dest_fs: local_fs(),
+                dest_dir: PathBuf::from("/DIRA0001"),
+                items: vec![(
+                    PathBuf::from("C:\\src\\Sub"),
+                    PathBuf::from("/DIRA0001/OLDTOP01"),
+                )],
+                placements: ItemPlacements::default(),
+                descendant_landings: HashMap::from([(
+                    PathBuf::from("C:\\src\\Sub"),
+                    vec![dl("C:\\src\\Sub\\a.txt", "/DIRA0001/OLDTOP01/OLDFIL01")],
+                )]),
+            },
+            tag_changes: vec![
+                TagKeyChange::Copied {
+                    to: mega_key("OLDTOP01"),
+                    tags: Vec::new(),
+                },
+                TagKeyChange::Copied {
+                    to: mega_key("OLDTOP01/OLDFIL01"),
+                    tags: Vec::new(),
+                },
+            ],
+            tag_spans: Some(vec![2]),
+        }
+    }
+
+    fn mega_copy_redo_info() -> TransferUndoInfo {
+        let mut info = renamed_info(0, true);
+        info.items = vec![(
+            PathBuf::from("C:\\src\\Sub"),
+            PathBuf::from("/DIRA0001/NEWTOP01"),
+        )];
+        info.descendant_items = HashMap::from([(
+            PathBuf::from("C:\\src\\Sub"),
+            vec![dl("C:\\src\\Sub\\a.txt", "/DIRA0001/NEWTOP01/NEWFIL01")],
+        )]);
+        info
+    }
+
+    /// #2781: MEGA へコピーしたフォルダーの Redo は作り直すのでハンドルが変わる。頂点は実績の着地、
+    /// 配下は記録が控えた前回の着地と今回の着地の対から、新しいハンドルのキーへ付け替える。
+    /// 落ちる条件: 記録の `descendant_landings` を読まない（配下が旧キーのまま残骸になる、または
+    /// 頂点の接頭辞差し替えで実在しない `…/NEWTOP01/OLDFIL01` になる）。
+    #[test]
+    fn copy_redo_into_mega_retargets_descendant_tags() {
+        let mega_key = |tail: &str| {
+            crate::domain::virtual_path::VirtualPath::from_string(&format!(
+                "mega://me@example.com/DIRA0001/{tail}"
+            ))
+            .to_canonical_url()
+        };
+        let entry = mega_copy_entry();
+        let info = mega_copy_redo_info();
+        assert_eq!(
+            history_tag_changes(&entry, false, Some(&info)),
+            vec![
+                TagKeyChange::Copied {
+                    to: mega_key("NEWTOP01"),
+                    tags: Vec::new(),
+                },
+                TagKeyChange::Copied {
+                    to: mega_key("NEWTOP01/NEWFIL01"),
+                    tags: Vec::new(),
+                },
+            ]
+        );
+    }
+
+    /// #2781: Redo の完了で、記録の配下の着地は今回の着地へ作り直される。
+    /// 落ちる条件: 作り直しを忘れる（2 回目の Redo が古い着地から付け替えようとする）。
+    #[test]
+    fn copy_redo_rebuilds_descendant_landings() {
+        let entry = mega_copy_entry();
+        let info = mega_copy_redo_info();
+        let rebuilt = rebuild_copy_landings(entry.record.clone(), &info);
+        let rebuilt = HistoryEntry::from(rebuilt);
+        assert_eq!(
+            descendant_landings_of(&rebuilt),
+            info.descendant_items,
+            "記録の配下の着地が今回の着地になる"
+        );
+        // 実績に現れない項目のエントリはそのまま残る。
+        let untouched = rebuild_copy_landings(entry.record.clone(), &renamed_info(0, true));
+        assert_eq!(
+            descendant_landings_of(&HistoryEntry::from(untouched)),
+            descendant_landings_of(&entry)
+        );
+    }
+
+    /// #2781: 部分分割では、配下の着地は自分の項目の側へ付いていく（Undo の分割・Redo の分割とも）。
+    /// 落ちる条件: 分割で `descendant_landings` を落とす／両側に同じものを持たせる。
+    #[test]
+    fn split_copy_partitions_descendant_landings() {
+        let landings = HashMap::from([
+            (src_of(0), vec![dl("C:\\src\\a1\\x", "/P/X0")]),
+            (src_of(1), vec![dl("C:\\src\\a2\\x", "/P/X1")]),
+        ]);
+        let only = |i: usize| HashMap::from([(src_of(i), landings[&src_of(i)].clone())]);
+        let entry = with_descendant_landings(copy3(Vec::new(), None), landings.clone());
+
+        // Undo: 0 番だけがごみ箱へ送れた。
+        let HistoryOutcome::Partial { done, rest } =
+            split_history_outcome(&entry, true, false, Some(&copy_undo_progress(&[0])))
+        else {
+            panic!("Partial が返るべき");
+        };
+        assert_eq!(descendant_landings_of(&done), only(0));
+        assert_eq!(
+            descendant_landings_of(&rest),
+            HashMap::from([(src_of(1), landings[&src_of(1)].clone())])
+        );
+
+        // Redo: 1 番だけが作り直せた。
+        let HistoryOutcome::Partial { done, rest } =
+            split_history_outcome(&entry, false, false, Some(&copy_redo_progress(&[1])))
+        else {
+            panic!("Partial が返るべき");
+        };
+        assert_eq!(descendant_landings_of(&done), only(1));
+        assert_eq!(descendant_landings_of(&rest), only(0));
     }
 
     // ─── #2499 移動の Undo / Redo が別名に着地したときのタグ ─────────────────
