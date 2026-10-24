@@ -81,8 +81,9 @@ fn target_text(record: &OperationRecord, labels: &UndoHistoryLabels<'_>) -> Stri
             .collect(),
         OperationRecord::Create { name, .. } => vec![name.clone()],
         OperationRecord::Delete { names, .. } => names.clone(),
-        OperationRecord::Copy { items, .. } | OperationRecord::Move { items, .. } => {
-            items.iter().map(|(_, dest)| file_name_of(dest)).collect()
+        // 宛先の境界パスの末尾は ID になりうる（Google Drive / Box / MEGA）ので記録の名前から（#2789）。
+        record @ (OperationRecord::Copy { .. } | OperationRecord::Move { .. }) => {
+            record.transfer_dest_names().unwrap_or_default()
         }
         OperationRecord::Duplicate { items, .. } => {
             items.iter().map(|i| i.item.new_name.clone()).collect()
@@ -289,6 +290,7 @@ mod tests {
             undo_placements: Default::default(),
             acl_snapshots: Vec::new(),
             verify: false,
+            src_names: Default::default(),
         }
     }
 
@@ -353,6 +355,7 @@ mod tests {
             items: vec![(PathBuf::from(r"C:\w\one"), PathBuf::from(r"D:\dest\one"))],
             placements: Default::default(),
             descendant_landings: Default::default(),
+            src_names: Default::default(),
         };
         let rows = history_rows(&[entry(3, 0, copy)], &labels());
         assert_eq!(rows[0].target, "one");
