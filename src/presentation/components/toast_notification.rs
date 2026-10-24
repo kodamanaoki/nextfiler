@@ -1303,10 +1303,10 @@ mod tests {
                         measured.height,
                         "{locale} の文言が上限の行数に掛かって末尾が切れる"
                     );
-                    let height = toast_height(96, capped_text_height(measured));
-                    assert!(
-                        height - 2 * TOAST_TEXT_VERTICAL_PADDING >= measured.height,
-                        "{locale} の文言が窓の高さ {height} に入らない: {measured:?}"
+                    assert_eq!(
+                        painted_text(&text, capped_text_height(measured), high_contrast),
+                        text,
+                        "{locale} の文言を描く側の書式で描くと、測った高さの中で省略される"
                     );
                 }
             }
@@ -1321,6 +1321,97 @@ mod tests {
             assert!(
                 toast_height(96, capped_text_height(measured)) > TOAST_HEIGHT,
                 "{locale} の 3 行以上の文言なのに窓が伸びていない"
+            );
+        }
+    }
+
+    /// `text` を描く側の書式（`TOAST_TEXT_FORMAT | DT_END_ELLIPSIS`）で、幅 `text_width_px`・
+    /// 高さ `height` の矩形へ実際に描いたときの文字列（96 DPI）。`DT_MODIFYSTRING` で省略後の
+    /// 姿を取り出す——省略されなければ `text` のまま返る。
+    ///
+    /// 窓の高さは `DT_END_ELLIPSIS` 無しで測るので、描く側でそのフラグが行の割れ方を変えて
+    /// いないこと（測った高さの中で `…` が出ないこと）はここでしか確かめられない。
+    fn painted_text(text: &str, height: i32, high_contrast: bool) -> String {
+        use windows::Win32::Graphics::Gdi::{DT_MODIFYSTRING, HDC};
+        // windows-rs の `DrawTextW` は長さをスライスから採るので、`DT_MODIFYSTRING` が書き足す
+        // 最大 4 文字の余白を渡せない。NUL 終端（長さ -1）で直に呼ぶ。
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            #[link_name = "DrawTextW"]
+            fn draw_text_w(hdc: HDC, text: *mut u16, len: i32, rect: *mut RECT, format: u32)
+            -> i32;
+        }
+        let mut buf: Vec<u16> = text
+            .encode_utf16()
+            .chain(std::iter::repeat_n(0, 5))
+            .collect();
+        unsafe {
+            let hdc = CreateCompatibleDC(None);
+            let font = crate::presentation::theme::typography::create_font(
+                crate::presentation::theme::TextStyle::Caption,
+                96,
+                None,
+                None,
+            );
+            let old = SelectObject(hdc, font.into());
+            let mut rect = RECT {
+                left: 0,
+                top: 0,
+                right: text_width_px(96, high_contrast),
+                bottom: height,
+            };
+            draw_text_w(
+                hdc,
+                buf.as_mut_ptr(),
+                -1,
+                &mut rect,
+                (TOAST_TEXT_FORMAT | DT_END_ELLIPSIS | DT_MODIFYSTRING).0,
+            );
+            SelectObject(hdc, old);
+            let _ = DeleteObject(font.into());
+            let _ = DeleteDC(hdc);
+        }
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        String::from_utf16_lossy(&buf[..end])
+    }
+
+    /// **上限の行数に届かない文言は、描く側で省略されない。届けば最終行の末尾が `…` になる**
+    /// （#2772）。
+    ///
+    /// 空白の無い長い語は、`DT_END_ELLIPSIS` が「末尾でない語のはみ出し」として扱って行を
+    /// 切りうる——測る側（`DT_EDITCONTROL` で折る）と行の割れ方がずれれば、窓は伸びたのに
+    /// 後半が消える。
+    #[test]
+    fn painting_keeps_the_text_unless_it_reaches_the_line_cap() {
+        let path = format!(
+            r"C:\nf2772-missing\{}\{}\target.txt を開けません",
+            "とても長いフォルダー名_".repeat(4),
+            "very_long_segment_without_spaces_".repeat(3)
+        );
+        for high_contrast in [false, true] {
+            let measured = measure_message(&path, 96, high_contrast);
+            assert!(
+                measured.height > 2 * measured.line_height,
+                "前提: パスが 3 行以上に折れない: {measured:?}"
+            );
+            assert_eq!(capped_text_height(measured), measured.height);
+            assert_eq!(
+                painted_text(&path, capped_text_height(measured), high_contrast),
+                path,
+                "空白の無い長い語を含む文言が、測った高さの中で省略された"
+            );
+
+            let overflowing = path.repeat(4);
+            let measured = measure_message(&overflowing, 96, high_contrast);
+            assert!(
+                capped_text_height(measured) < measured.height,
+                "前提: 上限の行数に届かない"
+            );
+            let painted = painted_text(&overflowing, capped_text_height(measured), high_contrast);
+            // `DT_MODIFYSTRING` が書き戻す省略記号は ASCII の `...`（画面には `…` で出る。実測）。
+            assert!(
+                painted != overflowing && painted.ends_with("..."),
+                "上限を超えた文言の最終行が `…` で終わっていない: {painted}"
             );
         }
     }
@@ -1438,7 +1529,11 @@ mod tests {
     /// トーストは折り返して伸びるので 1 行に収める必要は無くなった（旧
     /// `the_pattern_mark_toasts_fit_on_one_line` は列挙したキーを 1 行で検査していた）。残る
     /// 切れ方は上限の行数だけで、そこに掛かるのは差し込む値（名前・パス）が長いときに限る
-    /// ——文言そのものが上限を食い潰していないことを、列挙せずカタログ全体で見る。
+    /// ——文言そのものが上限を食い潰していないことを、キーを列挙せず `toast-*` の全キーで見る。
+    ///
+    /// 範囲は **`toast-*` の 1 行で書かれた値**だけ。字下げした継続行の値と、トーストに出る
+    /// `error-*`（`Recoverable` のエラー）は対象外——`error-*` はどれがトーストに出るかを
+    /// カタログからは決められない（重要度は `AppError::severity` が決める）。
     ///
     /// 置換（`{…}`）は取り除いて測る。幅はハイコントラスト（グリフのぶん狭い）で、半角 7px の
     /// 保守的な見積もり（`estimated_label_rows`）を使う。
