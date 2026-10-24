@@ -26,9 +26,11 @@
 //!
 //! # 削除
 //!
-//! 通常の削除は**ごみ箱（Rubbish Bin）への移動**で、ごみ箱内のパスは名指しできない（ごみ箱の配下は
-//! Cloud Drive の境界パスに載らない）ので `TrashedItem` は返さず Undo 対象外にする。復元は未対応。
-//! 恒久削除（`d`）はごみ箱を経由しない。
+//! 通常の削除は**ごみ箱（Rubbish Bin）への移動**（`m`）。`m` はノードのハンドルを変えないので、
+//! 削除時の正規の境界パス `/<連鎖>/<ハンドル>` を復元の鍵（[`TrashedItem::trash`]）にする（#2756）——
+//! 末尾がノード、その手前（無ければルート）が元の親。`Z` は元の親へ `m` で戻す
+//! （[`restore_trashed`](WritableFileSystem::restore_trashed)）。サーバーは同名を拒まないので、戻す前に
+//! ツリーを取り直して元の親の同名を確かめる。恒久削除（`d`）はごみ箱を経由しない。
 //!
 //! # 上書きは新ノードができる
 //!
@@ -39,7 +41,8 @@ use crate::application::unique_name::resolve_duplicate_name;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
     ByteProgressScope, DeleteOutcome, FileItem, FileSystem, FileType, ListingSink, NameEquivalence,
-    NativeCopyOutcome, ProgressInfo, TransferDest, TrashedItem, WritableFileSystem, dest_name_at,
+    NativeCopyOutcome, ProgressInfo, TransferDest, TrashRestoreOutcome, TrashedItem,
+    WritableFileSystem, dest_name_at,
 };
 use crate::domain::job_ui::{ConflictInfo, ConflictResolution, ConflictResolver, ConflictSide};
 use crate::infrastructure::async_utils::block_on_async;
@@ -241,6 +244,17 @@ impl MegaFileSystem {
         if fresh {
             return Ok(());
         }
+        self.fetch_tree()
+    }
+
+    /// TTL を問わずツリーを取り直す。他クライアントの変更を見落とせない確認（ごみ箱からの復元で
+    /// 元の親の同名を確かめる。#2756）の直前に使う。
+    fn reload_tree(&self) -> Result<(), AppError> {
+        self.ensure_active()?;
+        self.fetch_tree()
+    }
+
+    fn fetch_tree(&self) -> Result<(), AppError> {
         let raw = self.run(self.client.fetch_nodes(None))?;
         let session = self.session()?;
         let mut fresh = MegaTree::from_fetch(raw, &session);
@@ -596,26 +610,103 @@ impl MegaFileSystem {
     }
 
     /// 1 項目を削除する。`permanent` ならごみ箱を経由せず `d`、そうでなければごみ箱へ `m`。
-    fn delete_one(&self, path: &Path, permanent: bool) -> Result<(), AppError> {
-        let (node, rubbish) = self.with_tree(|tree| {
+    ///
+    /// ごみ箱へ送ったときは復元の鍵を返す（#2756）。鍵は**入力のパスでなく**、解けたノードの正規の
+    /// 連鎖 `/<連鎖>/<ハンドル>`——入力の最後の区間は名前・旧ハンドルでもよい（`path::resolve`）ので、
+    /// 写すと復元時に元の親とノードを取り出せない。連鎖はごみ箱へ移す**前**に組む（移した後は
+    /// Cloud Drive の配下でなくなり組めない）。
+    fn delete_one(&self, path: &Path, permanent: bool) -> Result<Option<TrashedItem>, AppError> {
+        let (node, rubbish, key) = self.with_tree(|tree| {
             let node = path::resolve(tree, path)?.clone();
             ensure_item(&node, path)?;
-            let rubbish = if permanent {
-                String::new()
-            } else {
-                rubbish_of(tree)?
-            };
-            Ok((node, rubbish))
+            if permanent {
+                return Ok((node, String::new(), None));
+            }
+            let chain = tree
+                .handle_chain(&node.handle)
+                .ok_or_else(|| AppError::PathNotFound(path.to_string_lossy().into_owned()))?;
+            Ok((node, rubbish_of(tree)?, Some(boundary_from_chain(&chain))))
         })?;
         if permanent {
             self.run(self.client.delete_node(&node.handle, None))?;
             self.apply_to_tree(|tree, _| {
                 tree.remove_subtree(&node.handle);
             });
-            Ok(())
-        } else {
-            self.trash_node(&node, &rubbish)
+            return Ok(None);
         }
+        self.trash_node(&node, &rubbish)?;
+        Ok(key.map(|trash| TrashedItem {
+            src: path.to_path_buf(),
+            trash,
+        }))
+    }
+
+    /// ごみ箱の項目 1 件を元の親へ戻す（#2756）。`key` は [`delete_one`](Self::delete_one) が返した
+    /// 正規の連鎖。呼び出し側が先にツリーを取り直しておくこと（[`reload_tree`](Self::reload_tree)）。
+    ///
+    /// - ノードがツリーに無い（ごみ箱から消えた）・ごみ箱の外の別の場所に在る・元の親が無い・元の親が
+    ///   ごみ箱以外（Vault・共有など）へ移された → `PathNotFound`（もう戻せない。記録から外させる）。
+    /// - 既に元の場所（鍵と同じ連鎖）に在る → 成功（外で戻された）。`m` は送らない。
+    /// - 元の親がごみ箱の配下に居る → 失敗。記録は残り、親を戻した後の `Z` で戻せる。
+    /// - 元の親（またはその祖先）が Cloud Drive の中で別の場所へ移された → 失敗。記録は残り、親を元の
+    ///   場所へ戻せば次の `Z` で戻せる（PR#2770 レビュー P2）。`m` は親のハンドル宛てなので戻せはするが、
+    ///   履歴は鍵（旧い連鎖）しか持たず、続く `Y` が旧パスを解けずに失敗する。
+    /// - 元の親の直下に同名の別ノード → `AlreadyExists`。サーバーは同名を拒まないので、送ると並ぶ。
+    fn untrash_one(&self, key: &Path) -> Result<(), AppError> {
+        let gone = || AppError::PathNotFound(key.to_string_lossy().into_owned());
+        let mut chain = parse_boundary(key)?;
+        let handle = chain.pop().ok_or_else(|| {
+            invalid_path(format!("{}: not a trashed item key", key.to_string_lossy()))
+        })?;
+        let node = self.with_tree(|tree| {
+            let parent = match chain.last() {
+                Some(parent) => parent.as_str(),
+                None => tree.root_handle().ok_or_else(gone)?,
+            };
+            let node = tree.get(&handle).ok_or_else(gone)?;
+            let rubbish = rubbish_of(tree)?;
+            if !tree.is_ancestor(&rubbish, &handle) {
+                // 外で戻されていても、鍵と同じ連鎖（元の場所）に在るときだけ成功と報告する。親ごと
+                // Cloud Drive の外（Vault 等）や別の階層へ移っていれば、`Y` が鍵の元パスを解けない。
+                return if node.parent.as_deref() == Some(parent)
+                    && tree.handle_chain(parent).as_deref() == Some(chain.as_slice())
+                {
+                    Ok(None)
+                } else {
+                    Err(gone())
+                };
+            }
+            tree.get(parent).ok_or_else(gone)?;
+            let name = display_name(node);
+            let Some(parent_chain) = tree.handle_chain(parent) else {
+                // 親がごみ箱に居るなら、親を戻した後の `Z` で戻せる（記録を残す）。Vault・共有など
+                // ごみ箱以外へ移されていたら待っても戻らないので、もう戻せない扱いにする（記録が
+                // Undo の先頭に居座らないように）。
+                if !tree.is_ancestor(&rubbish, parent) {
+                    return Err(gone());
+                }
+                return Err(AppError::MegaError(format!(
+                    "Cannot restore {name}: its parent folder is not restored"
+                )));
+            };
+            if parent_chain != chain {
+                return Err(AppError::MegaError(format!(
+                    "Cannot restore {name}: its original folder has been moved"
+                )));
+            }
+            if name_taken(tree, parent, &name, Some(&handle)) {
+                return Err(AppError::AlreadyExists(name));
+            }
+            Ok(Some((node.clone(), parent.to_string())))
+        })?;
+        let Some((node, parent)) = node else {
+            return Ok(());
+        };
+        self.run(self.client.move_node(&node.handle, &parent, None))?;
+        self.apply_to_tree(|tree, _| {
+            tree.apply_move(&node.handle, &parent);
+        });
+        Ok(())
     }
 
     /// 失敗しても消せた分の実績を返す削除のループ（#1764）。
@@ -627,6 +718,7 @@ impl MegaFileSystem {
         cancellation_token: Option<&AtomicBool>,
     ) -> (DeleteOutcome, Result<(), AppError>) {
         let mut deleted: Vec<PathBuf> = Vec::new();
+        let mut trashed: Vec<TrashedItem> = Vec::new();
         let result = (|| -> Result<(), AppError> {
             let total = paths.len();
             for (i, path) in paths.iter().enumerate() {
@@ -635,14 +727,14 @@ impl MegaFileSystem {
                 }
                 // 名前は消す前に引く（消したあとは境界パスが解けない）。
                 let name = self.get_display_name(path).unwrap_or_default();
-                self.delete_one(path, permanent)?;
+                trashed.extend(self.delete_one(path, permanent)?);
                 deleted.push(path.clone());
                 emit_progress(progress_callback, &name, i, total);
             }
             Ok(())
         })();
         (
-            DeleteOutcome::without_material(paths, deleted, false, &result),
+            DeleteOutcome::from_progress(paths, deleted, false, trashed, &result),
             result,
         )
     }
@@ -1071,8 +1163,7 @@ impl WritableFileSystem for MegaFileSystem {
         }
     }
 
-    /// 削除物は**ごみ箱へ移す**。ごみ箱内のパスは名指しできない（Cloud Drive の境界パスに載らない）
-    /// ので空 `Vec` を返し、非可逆（Undo 対象外）にする。
+    /// 削除物は**ごみ箱へ移す**。項目ごとに復元の鍵（削除時の正規の連鎖。#2756）を返す。
     fn delete_items(
         &self,
         paths: &[PathBuf],
@@ -1081,9 +1172,9 @@ impl WritableFileSystem for MegaFileSystem {
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&AtomicBool>,
     ) -> Result<Vec<TrashedItem>, AppError> {
-        self.delete_items_partial(paths, names, owner, progress_callback, cancellation_token)
-            .1
-            .map(|()| Vec::new())
+        let (outcome, result) =
+            self.delete_items_partial(paths, names, owner, progress_callback, cancellation_token);
+        result.map(|()| outcome.trashed)
     }
 
     /// 失敗しても消せた分の実績を返す（#1764）。1 件ずつ移すので途中で落ちてもそこまでは移っている。
@@ -1101,6 +1192,59 @@ impl WritableFileSystem for MegaFileSystem {
     /// `d` はごみ箱を経由せず復元できない。
     fn supports_permanent_delete(&self) -> bool {
         true
+    }
+
+    /// ごみ箱送り（`m`）はハンドルを変えないので、元の親へ `m` で戻せる（#2756）。
+    fn supports_trash_restore(&self) -> bool {
+        true
+    }
+
+    /// 各項目を [`untrash_one`](MegaFileSystem::untrash_one) で元の親へ戻す。失敗しても残りを続け、
+    /// 最初の失敗を返す。実績は鍵で積み、`PathNotFound`（もう戻せない）は `gone`（#2756）。
+    ///
+    /// 確認の前に**ツリーを必ず取り直す**。TTL 内の手元のツリーでは、他のクライアントが元の場所に
+    /// 作った同名を見落とし、同名を並べてしまう（サーバーは拒まない）。
+    fn restore_trashed(
+        &self,
+        items: &[TrashedItem],
+        names: Option<&[String]>,
+        progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        cancellation_token: Option<&AtomicBool>,
+    ) -> (TrashRestoreOutcome, Result<(), AppError>) {
+        if let Err(e) = self.reload_tree() {
+            return (TrashRestoreOutcome::default(), Err(e));
+        }
+        let total = items.len();
+        let mut outcome = TrashRestoreOutcome::default();
+        let mut first_err: Option<AppError> = None;
+        for (i, item) in items.iter().enumerate() {
+            if is_cancelled(cancellation_token) {
+                first_err.get_or_insert(AppError::OperationCancelled);
+                break;
+            }
+            let name = names
+                .and_then(|n| n.get(i))
+                .cloned()
+                .or_else(|| {
+                    let handle = parse_boundary(&item.trash).ok()?.pop()?;
+                    self.with_tree(|tree| Ok(tree.get(&handle).map(display_name)))
+                        .ok()
+                        .flatten()
+                })
+                .unwrap_or_default();
+            match self.untrash_one(&item.trash) {
+                Ok(()) => outcome.restored.push(item.trash.clone()),
+                Err(e @ AppError::PathNotFound(_)) => {
+                    outcome.gone.push(item.trash.clone());
+                    first_err.get_or_insert(e);
+                }
+                Err(e) => {
+                    first_err.get_or_insert(e);
+                }
+            }
+            emit_progress(progress_callback, &name, i, total);
+        }
+        (outcome, first_err.map_or(Ok(()), Err))
     }
 
     fn delete_items_permanently(
