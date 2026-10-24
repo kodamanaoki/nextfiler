@@ -12,7 +12,7 @@ menu-tags-rules = Auto-Tagging Rules(&R)...
 menu-tags-sweep = Sweep Missing Assignments(&W)...
 menu-tags-empty = No tags
 tags-menu-truncated = { $count } more not shown
-# Toasts are single-line with end ellipsis; keep this short or the point gets cut off (#652).
+# Keep toasts short enough to read through (at #652 they were single-line with end ellipsis and the point got cut off; they wrap since #2772).
 toast-tags-disabled = File tags are turned off (Settings > View > File tags)
 toast-tags-recycle-bin = Items in the Recycle Bin cannot be tagged
 toast-tags-no-target = Nothing to tag
@@ -177,7 +177,7 @@ toast-user-command-missing-value = No target available for { $macro_name }
 toast-user-command-failed = Failed to start the external command
 toast-user-command-multi-valued-workdir = { $macro_name } in the working directory points to more than one item
 toast-user-command-unknown-alias = The user command bound to this key no longer exists
-# Built-in command sequences (#1536). Toasts are truncated, so keep these short
+# Built-in command sequences (#1536). Toasts wrap (up to 8 lines), but keep these short enough to read through
 toast-command-sequence-stopped = Stopped the running steps
 toast-command-sequence-failed = Stopped: { $step } failed
 toast-command-sequence-cancelled = Stopped: { $step } was cancelled
@@ -1414,7 +1414,7 @@ error-title-default = Error
 error-unsupported = Unsupported operation.
 # Why a search:// location cannot run (#652). The presentation layer picks the reason and the
 # chosen sentence is substituted as-is (an AppError variant can only carry one key).
-# Toasts are a single 320-logical-px line with end ellipsis; keep these short.
+# Toasts wrap at 320 logical px (up to 8 lines); keep these short enough to read through.
 error-search-unsupported = {$message}
 search-unsupported-cloud-content = Content search is unavailable here
 # The Recycle Bin is listed one level deep through the shell, which reports neither file
@@ -1429,8 +1429,8 @@ search-unsupported-in-not-local = Only local folders can be specified as search 
 # Exclude (`exclude:`) combined with content search in the cloud (#1400).
 search-unsupported-cloud-exclude-content = Exclude patterns (exclude:) cannot be combined with content search in the cloud
 error-overwrite-unsupported = Cannot overwrite { $name } because the destination does not support overwriting. Copy or move it under a different name, or delete the destination item first.
-# A shell namespace item that does not support enumeration (#1572). Toasts end-ellipsize, so the
-# item name goes last — the reason must stay readable when the text is truncated.
+# A shell namespace item that does not support enumeration (#1572). Toasts wrap and end-ellipsize past
+# 8 lines, so the item name goes last — the reason must stay readable when the text is truncated.
 error-shell-enum-unsupported = Cannot display the contents of: {$name}
 # Tried to open an item in the Recycle Bin (#1672). No item name: what arrives here is the
 # internal `$R02NTE6` form, and not showing that is the point.
