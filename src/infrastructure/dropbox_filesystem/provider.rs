@@ -39,7 +39,7 @@ pub(crate) async fn check_dropbox_response(
 }
 
 /// `{base}/{endpoint}` へ JSON を POST する（状態の判定は呼び出し側）。
-async fn post_json(
+pub(super) async fn post_json(
     http: &CloudHttp<'_>,
     endpoint: &str,
     body: serde_json::Value,
@@ -70,7 +70,7 @@ async fn delete_v2(http: &CloudHttp<'_>, path: &Path) -> Result<reqwest::Respons
 /// Dropbox のエラー本文は `{"error_summary":"path/not_found/...","error":{...}}` の形で、
 /// `error_summary` は `.tag` を `/` で連ねた文字列。本文が JSON でない・`error_summary` が
 /// 無い場合は「無い」とは言えないので偽。
-fn is_path_not_found_summary(body: &str) -> bool {
+pub(super) fn is_path_not_found_summary(body: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(body)
         .ok()
         .and_then(|v| {
@@ -83,7 +83,7 @@ fn is_path_not_found_summary(body: &str) -> bool {
 
 /// 409 の `error_summary` が `path/conflict`（同名が既にある）か（#2627）。
 /// `is_path_not_found_summary` と同じ流儀で、`.tag` を連ねた先頭で判定する。
-fn is_path_conflict_summary(body: &str) -> bool {
+pub(super) fn is_path_conflict_summary(body: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(body)
         .ok()
         .and_then(|v| {
@@ -578,29 +578,38 @@ impl CloudProvider for DropboxProvider {
         Ok(())
     }
 
-    /// ファイルだけ戻せる（`files/restore` は rev を要し、フォルダーには無い。実測 2026-10-21）。
-    /// フォルダーは鍵 `None` を返し、その削除全体が取り消せない記録になる。
+    /// ファイルは id、フォルダーは削除前に控えた配下（#2751）で戻せる。`files/restore` は rev を
+    /// 要し、フォルダーには rev が無いため（実測 2026-10-21）。控えが取れないフォルダー（大きすぎる・
+    /// 列挙に失敗した）は鍵 `None` を返し、その削除全体が取り消せない記録になる。
     fn trashes_restorably(&self) -> bool {
         true
     }
 
     /// `delete_one` と同じ `files/delete_v2`。ファイルなら Dropbox の ID（`id:...`）を鍵として返す
     /// （path 方式なので鍵は元パスと別物。`untrash_one` と履歴の照合でしか使わない不透明な値）。
-    /// フォルダー・本文が読めない場合は消えたことは確かだが戻す鍵が無いので `None`。
+    ///
+    /// フォルダーは削除後に中身を列挙できないので、**削除の前に** `list_folder {recursive}` で配下を
+    /// 控え、その控えを鍵にする（[`folder_trash`](super::folder_trash)）。この列挙は種別の判定も
+    /// 兼ね、ファイルなら 409 `not_folder` が返るだけ（ファイル 1 件の削除に往復が 1 回増える）。
+    /// 列挙から削除までの間に足された項目は控えに載らない（Dropbox のごみ箱には残る）。
+    /// 控えが取れない・本文が読めない場合は消えたことは確かだが戻す鍵が無いので `None`。
     async fn trash_one<'a>(
         &'a self,
         http: &'a CloudHttp<'a>,
         path: &'a Path,
     ) -> Result<Option<PathBuf>, AppError> {
+        let api_path = url_to_api_path(&path.to_string_lossy())?;
+        let manifest = super::folder_trash::capture(http, &api_path).await;
         let resp = delete_v2(http, path).await?;
         let Ok(v) = resp.json::<serde_json::Value>().await else {
             return Ok(None);
         };
         let meta = &v["metadata"];
-        let key = (meta[".tag"].as_str() == Some("file"))
-            .then(|| meta["id"].as_str())
-            .flatten()
-            .map(PathBuf::from);
+        let key = match meta[".tag"].as_str() {
+            Some("file") => meta["id"].as_str().map(PathBuf::from),
+            Some("folder") => manifest.map(|m| m.encode()),
+            _ => None,
+        };
         Ok(key)
     }
 
@@ -609,12 +618,19 @@ impl CloudProvider for DropboxProvider {
     /// `files/restore` は同じパスに生きているファイルがあると**黙って上書きする**（実測
     /// 2026-10-21）ので、先に `get_metadata` で元のパスを確かめ、別の項目がいれば呼ばない。
     /// この確認から restore までの間に別の項目が作られる競争は残る（API に「無ければ」条件が無い）。
+    ///
+    /// フォルダーの鍵（控え）なら [`folder_trash::untrash_folder`](super::folder_trash::untrash_folder)
+    /// へ回す（#2751）。
     async fn untrash_one<'a>(
         &'a self,
         http: &'a CloudHttp<'a>,
         src: &'a Path,
         trash: &'a Path,
+        cancel: Option<&'a AtomicBool>,
     ) -> Result<(), AppError> {
+        if let Some(manifest) = super::folder_trash::FolderManifest::decode(trash)? {
+            return super::folder_trash::untrash_folder(http, src, &manifest, cancel).await;
+        }
         let id = trash.to_string_lossy().into_owned();
         if !id.starts_with("id:") {
             return Err(AppError::DropboxError(format!("restore: invalid key {id}")));

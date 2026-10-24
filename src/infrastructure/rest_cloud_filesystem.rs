@@ -188,7 +188,7 @@ pub trait CloudProvider: Send + Sync + Sized + 'static {
     /// が真の provider だけが実装する。
     ///
     /// 戻り値の `Some(key)` は「ごみ箱へ送った。この鍵で [`untrash_one`](Self::untrash_one) へ戻せる」、
-    /// `None` は「ごみ箱へ送ったが戻す鍵が無い」（例: Dropbox のフォルダー）。Google Drive は
+    /// `None` は「ごみ箱へ送ったが戻す鍵が無い」（例: 控えの取れない Dropbox のフォルダー。#2751）。Google Drive は
     /// ID が変わらないので入力のパスをそのまま鍵として返す。
     fn trash_one<'a>(
         &'a self,
@@ -204,11 +204,14 @@ pub trait CloudProvider: Send + Sync + Sized + 'static {
     ///
     /// `src` は削除前の元パス（復元前に元の場所の衝突を確かめる用）、`trash` は
     /// [`trash_one`](Self::trash_one) が返した鍵。
+    ///
+    /// `cancel` は 1 項目の中で複数の往復をする provider（Dropbox のフォルダー。#2751）が往復の合間に見る取消。
     fn untrash_one<'a>(
         &'a self,
         _http: &'a CloudHttp<'a>,
         _src: &'a Path,
         _trash: &'a Path,
+        _cancel: Option<&'a AtomicBool>,
     ) -> impl Future<Output = Result<(), AppError>> + Send + 'a {
         std::future::ready(Err(
             crate::domain::file_system::unsupported_trash_restore_err(),
@@ -1919,7 +1922,7 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
                 // 実績は鍵（`trash`）で返す。履歴の照合が鍵で行われるため。
                 match self
                     .provider
-                    .untrash_one(&http, &item.src, &item.trash)
+                    .untrash_one(&http, &item.src, &item.trash, cancellation_token)
                     .await
                 {
                     Ok(()) => outcome.restored.push(item.trash.clone()),

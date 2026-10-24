@@ -9,6 +9,7 @@
 
 use crate::infrastructure::rest_cloud_filesystem::RestCloudFileSystem;
 
+mod folder_trash;
 pub mod models;
 pub mod provider;
 pub(crate) mod reader;
