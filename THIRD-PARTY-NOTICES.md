@@ -16,8 +16,8 @@ MIT または Apache-2.0 を選択します。
 
 ## 依存の全体像
 
-2026-08-24 時点、ビルドに入るランタイム依存（`dev-dependencies` と
-`build-dependencies` を除いた通常依存）は 438 クレートです。次のコマンドで数え直せます。
+2026-10-24 時点、ビルドに入るランタイム依存（`dev-dependencies` と
+`build-dependencies` を除いた通常依存）は 439 クレートです。次のコマンドで数え直せます。
 
 ```bash
 cargo metadata --format-version 1
@@ -30,9 +30,9 @@ cargo metadata --format-version 1
 
 | ライセンス | クレート数 | この文書での扱い |
 | --- | ---: | --- |
-| **MIT または Apache-2.0 を選べるもの**（単独および `OR` 組み合わせ） | 404 | 一覧は `THIRD-PARTY-LICENSES.md` へ |
+| **MIT または Apache-2.0 を選べるもの**（単独および `OR` 組み合わせ） | 401 | 一覧は `THIRD-PARTY-LICENSES.md` へ |
 | `Unicode-3.0` | 18 | [全文を掲載](#unicode-30icu4x) |
-| `BSD-3-Clause` 単独 | 5 | [下記](#bsd-3-clause--bsd-2-clause) |
+| `BSD-3-Clause` 単独 | 8 | [下記](#bsd-3-clause--bsd-2-clause) |
 | `ISC` 単独 | 2 | `rustls-webpki` / `untrusted`。著作権表示のみ（`THIRD-PARTY-LICENSES.md` に載る） |
 | `(Apache-2.0 OR MIT) AND BSD-3-Clause` | 1 | [encoding_rs](#bsd-3-clause-encoding_rs-の-whatwg-データ) |
 | `(MIT OR Apache-2.0) AND Unicode-3.0` | 1 | `unicode-ident`。[Unicode-3.0](#unicode-30icu4x) の告知も要る |
@@ -41,11 +41,11 @@ cargo metadata --format-version 1
 | `CC0-1.0 OR MIT-0` | 1 | `ppmd-rust`。MIT-0 を選択（告知不要） |
 | `CDLA-Permissive-2.0` | 1 | [全文を掲載](#cdla-permissive-20-webpki-root-certs) |
 | `MPL-2.0` | 1 | [下記](#mpl-20-option-ext) |
-| `Zlib` 単独 | 1 | `slotmap`。著作権表示のみ（`THIRD-PARTY-LICENSES.md` に載る） |
+| `Zlib` 単独 | 2 | `slotmap` / `zlib-rs`。著作権表示のみ（`THIRD-PARTY-LICENSES.md` に載る） |
 | `bzip2-1.0.6` | 1 | [全文を掲載](#bzip2-106-libbz2-rs-sys) |
-| **合計** | **438** | |
+| **合計** | **439** | |
 
-1 行目に畳んだ 404 クレートには、`OR` の選択肢に**コピーレフトを含むもの**が混ざって
+1 行目に畳んだ 401 クレートには、`OR` の選択肢に**コピーレフトを含むもの**が混ざって
 います——`self_cell`（`Apache-2.0 OR GPL-2.0-only`）と `r-efi`
 （`MIT OR Apache-2.0 OR LGPL-2.1-or-later`）で、いずれも許容的なほうを選ぶため義務は
 生じません。**選択肢が無いコピーレフトは 1 件もありません**。
@@ -342,6 +342,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ## BSD-3-Clause / BSD-2-Clause
 
 上記のほか、`curve25519-dalek` / `ed25519-dalek` / `subtle` / `tiny-skia` /
-`tiny-skia-path`（BSD-3-Clause）と `arrayref`（BSD-2-Clause）が入ります。いずれも
+`tiny-skia-path` / `zstd` / `zstd-safe` / `zstd-sys`（BSD-3-Clause。`zstd` 系は 0.14 で
+MIT / Apache-2.0 から、同梱する C 版 zstd と同じ条項へ移った——#2767）と `arrayref`（BSD-2-Clause）が入ります。いずれも
 著作権表示と条項の複製を求める同型の告知で足りるため、著作権者ごとの表示は
 `THIRD-PARTY-LICENSES.md` に載ります。
