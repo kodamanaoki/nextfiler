@@ -46,6 +46,10 @@
 //! （[`descended_source_key`]）。`origin` が `None`（一覧が所在を載せていた場合など、
 //! #2033 の「導けない」）の項目はここでも対象外のまま。
 //!
+//! 出所が MEGA なら実名は連ねない（#2780）。キーの区間はハンドルで、子の境界パスが既に
+//! ハンドルの連鎖なので、頂点からの相対区間を頂点のキーへ連ねる（フラット ID と同じく
+//! `origin` を見ない）。
+//!
 //! # 出所キーの鍵は `(出所 FS, 境界パス)`（#2073）
 //!
 //! 境界パスだけを鍵にすると、横断集約一覧（`tag://{id}` / `pinned://`）で**別の接続先の同じ
@@ -1183,6 +1187,12 @@ fn descended_source_key(
         //
         // [`identity_key_of`]: crate::application::navigator::identity_key_of
         return Some(VirtualPath::from_string(&src.to_string_lossy()).to_canonical_url());
+    }
+    if names_by_identity(&VirtualPath::from_string(top_key)) {
+        // MEGA（#2780）はキーの区間がハンドルで、`origin` の実名を連ねると実在しないキー
+        // （`…/<頂点>/S/b.txt`）になる。子の境界パスが既にハンドルの連鎖なので、頂点からの
+        // 相対区間を頂点のキーへ連ねる。名前と無関係に確定するので `origin` は見ない。
+        return descendant_source_key(top_key, &placement.top_src, src);
     }
     let origin = placement.origin.as_ref()?;
     // `origin.rel_dir` の先頭はトップレベル項目自身の実名——`top_key` が既にその項目を
@@ -3371,6 +3381,141 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(store.assigned_ids(&url(r"D:\out\Sub\S\b.txt")), vec![red]);
+    }
+
+    // ─── #2780: 出所が MEGA の展開（Flatten / Lift） ────────────
+
+    /// MEGA の孫 `DIRS0004/FILE0005`（`S\b.txt`）の境界パス。
+    const MEGA_GRANDCHILD_SRC: &str = "/DIRA0001/SUBC0003/DIRS0004/FILE0005";
+
+    /// 展開した子 1 件を運んだ実績（出所は MEGA の `SUBC0003`）。
+    fn descended_mega_info(
+        fs: &Arc<dyn FileSystem>,
+        src: &str,
+        dest: &str,
+        placement: DescendedPlacement,
+    ) -> TransferUndoInfo {
+        info(
+            vec![(PathBuf::from(src), PathBuf::from(dest))],
+            vec![SourceFs(fs.clone())],
+            Vec::new(),
+            Vec::new(),
+            HashMap::from([(PathBuf::from(src), placement)]),
+        )
+    }
+
+    /// MEGA のフォルダーをローカルへ降下集約すると、畳んだ孫のタグが宛先の名前のキーへ移る。
+    /// 落ちる条件: 子の出所キーを `origin` の実名で組む（`…/SUBC0003/S/b.txt` は実在しない
+    /// キーで、付与が見つからず追従しない）。
+    #[test]
+    fn a_flattened_mega_descendant_carries_its_tag_by_name() {
+        let b = format!("{MEGA_SUB}/DIRS0004/FILE0005");
+        let (store, red, _) = store_with(&[&b]);
+        let fs = mock_fs();
+        let plan = transfer(&fs, true, r"D:\out", &[("/DIRA0001/SUBC0003", MEGA_SUB)]);
+        let info = descended_mega_info(
+            &fs,
+            MEGA_GRANDCHILD_SRC,
+            r"D:\out\Sub_S_b.txt",
+            descended_placement("/DIRA0001/SUBC0003", &["Sub", "S"], "b.txt"),
+        );
+
+        let changes = plan.resolve(&store, true, Some(&info));
+        assert!(apply_all(&store, &changes));
+
+        assert!(store.assigned_ids(&b).is_empty());
+        assert_eq!(store.assigned_ids(&url(r"D:\out\Sub_S_b.txt")), vec![red]);
+    }
+
+    /// MEGA の子フォルダーをローカルへ引き上げると、子と配下（控えた着地）のタグが名前のキーへ
+    /// 移る。落ちる条件: 子の出所キーを実名で組む（子の付与も配下の出所キーも見つからない）。
+    #[test]
+    fn a_lifted_mega_subfolder_carries_its_descendants_by_name() {
+        let s = format!("{MEGA_SUB}/DIRS0004");
+        let b = format!("{MEGA_SUB}/DIRS0004/FILE0005");
+        let (store, red, _) = store_with(&[&s, &b]);
+        let fs = mock_fs();
+        let plan = transfer(&fs, true, r"D:\out", &[("/DIRA0001/SUBC0003", MEGA_SUB)]);
+        let child_src = "/DIRA0001/SUBC0003/DIRS0004";
+        let mut info = descended_mega_info(
+            &fs,
+            child_src,
+            r"D:\out\S",
+            descended_placement("/DIRA0001/SUBC0003", &["Sub"], "S"),
+        );
+        info.descendant_items = HashMap::from([(
+            PathBuf::from(child_src),
+            vec![descendant(MEGA_GRANDCHILD_SRC, r"D:\out\S\b.txt", &["S"])],
+        )]);
+
+        let changes = plan.resolve(&store, true, Some(&info));
+        assert!(apply_all(&store, &changes));
+
+        assert!(store.assigned_ids(&s).is_empty());
+        assert!(store.assigned_ids(&b).is_empty());
+        assert_eq!(store.assigned_ids(&url(r"D:\out\S")), vec![red.clone()]);
+        assert_eq!(store.assigned_ids(&url(r"D:\out\S\b.txt")), vec![red]);
+    }
+
+    /// 同じ MEGA の中での引き上げ（ネイティブ移動、ハンドル不変）では、子の配下のタグが
+    /// 親の連鎖の下へ移る。落ちる条件: 子の出所キーを実名で組む（接頭辞が付与に当たらない）。
+    #[test]
+    fn a_mega_descendant_lifted_natively_keeps_its_handle_chain() {
+        let b = format!("{MEGA_SUB}/DIRS0004/FILE0005");
+        let (store, red, _) = store_with(&[&b]);
+        let fs = mock_fs();
+        let plan = TagFollowPlan::Transfer {
+            is_move: true,
+            dest_dir: VirtualPath::from_string("mega://me@example.com/DIRA0001"),
+            sources: TagSourceKeys::single_fs(
+                fs.clone(),
+                [(PathBuf::from("/DIRA0001/SUBC0003"), MEGA_SUB.to_string())].into(),
+            ),
+            rel_dirs: HashMap::new(),
+            dest_fs: Some(SourceFs(fs.clone())),
+        };
+        let info = descended_mega_info(
+            &fs,
+            "/DIRA0001/SUBC0003/DIRS0004",
+            "/DIRA0001/DIRS0004",
+            descended_placement("/DIRA0001/SUBC0003", &["Sub"], "S"),
+        );
+
+        let changes = plan.resolve(&store, true, Some(&info));
+        assert!(apply_all(&store, &changes));
+
+        assert!(store.assigned_ids(&b).is_empty());
+        assert_eq!(
+            store.assigned_ids("mega://me@example.com/DIRA0001/DIRS0004/FILE0005"),
+            vec![red]
+        );
+    }
+
+    /// MEGA の子は `origin` が無くても追従する——キーはハンドルの連鎖で、名前と無関係に確定する。
+    /// 落ちる条件: `origin` の有無を MEGA の判定より先に見る。
+    #[test]
+    fn a_mega_descendant_follows_even_without_an_origin() {
+        let b = format!("{MEGA_SUB}/DIRS0004/FILE0005");
+        let (store, red, _) = store_with(&[&b]);
+        let fs = mock_fs();
+        let plan = transfer(&fs, true, r"D:\out", &[("/DIRA0001/SUBC0003", MEGA_SUB)]);
+        let info = descended_mega_info(
+            &fs,
+            MEGA_GRANDCHILD_SRC,
+            r"D:\out\Sub_S_b.txt",
+            DescendedPlacement {
+                dest_name: Some("Sub_S_b.txt".to_string()),
+                dest_rel_dir: Vec::new(),
+                origin: None,
+                top_src: PathBuf::from("/DIRA0001/SUBC0003"),
+            },
+        );
+
+        let changes = plan.resolve(&store, true, Some(&info));
+        assert!(apply_all(&store, &changes));
+
+        assert!(store.assigned_ids(&b).is_empty());
+        assert_eq!(store.assigned_ids(&url(r"D:\out\Sub_S_b.txt")), vec![red]);
     }
 
     /// 出所が残る移動（変換した項目を含む・出所の削除に失敗した）では、配下のタグを移さず写す。
