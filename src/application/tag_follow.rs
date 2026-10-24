@@ -57,7 +57,7 @@
 
 use crate::application::navigator::{
     is_key_at_or_under, names_by_identity, natively_moved_identity_key, rebase_identity_key,
-    relanded_flat_id_key, renamed_identity_key, transferred_identity_key,
+    relanded_flat_id_key, relanded_handle_key, renamed_identity_key, transferred_identity_key,
 };
 use crate::application::tag_manager::TagManager;
 use crate::domain::file_system::{DescendedPlacement, FileSystem, is_same_filesystem};
@@ -229,6 +229,12 @@ pub struct MoveLanding {
 /// 頂点の配下に無い。展開（降下集約・引き上げ）した移動では子がそれぞれ記録の項目で、自分の着地を
 /// 持つので、子ごとに付け替わる。展開していないフォルダーの配下は、ジョブが控えた配下の着地を
 /// [`descendant_flat_landings`] で `landings` へ足すと子ごとに付け替わる（#2531）。
+///
+/// MEGA へ作り直した項目も同じ（#2764）。キーはハンドルの連鎖なので、実績の新しいハンドルの
+/// キーへ付け替える（[`relanded_handle_key`]）。頂点が未タグでも配下のキーの祖先から見つける。
+/// 配下は頂点のキーの配下にあるが、接頭辞の差し替えでは実在しないキーになるので、配下自身の着地
+/// （[`descendant_flat_landings`]）を足す。付け替えは計画上の頂点キーが最も長い着地を選ぶので、
+/// 配下の着地が頂点の接頭辞差し替えに負けない。
 pub fn retarget_move_landings(
     changes: &[TagKeyChange],
     landings: &[MoveLanding],
@@ -250,6 +256,10 @@ pub fn retarget_move_landings(
 /// ながら控えた配下の着地（`TransferUndoInfo::descendant_items`）から、出発側のキーの境界が子の
 /// 出所と一致し、着地側のキーがフラット ID の `Moved` を探して、`(旧 ID, 新 ID)` の着地にする。
 /// あとは [`landing_tops`] のフラット ID の分岐が新しい ID のキーへ付け替える。
+///
+/// MEGA（#2764）も同じ: 戻し・やり直しで作り直すとハンドルが変わり、配下のキーは頂点のキーの
+/// 配下にあっても頂点の接頭辞差し替えでは実在しないキーになる。着地側が MEGA のキーの変更も
+/// 拾い、子ごとの着地にして [`landing_tops`] の MEGA の分岐が新しいハンドルのキーへ付け替える。
 pub fn descendant_flat_landings<'a>(
     changes: &[TagKeyChange],
     descendants: impl IntoIterator<Item = &'a crate::application::job_manager::DescendantLanding>,
@@ -271,7 +281,7 @@ pub fn descendant_flat_landings<'a>(
     let mut by_match_key: HashMap<String, &String> = HashMap::new();
     for c in changes {
         if let (Some(from), Some(to)) = (depart.key(c), land.key(c))
-            && is_flat_id_key(to)
+            && (is_flat_id_key(to) || names_by_identity(&VirtualPath::from_string(to)))
         {
             by_boundary
                 .entry(VirtualPath::from_string(from).fs_boundary_path())
@@ -439,6 +449,18 @@ fn landing_tops(
             if flat.is_some() {
                 return flat;
             }
+            // MEGA へ作り直した着地（#2764）。キーはハンドルの連鎖で、頂点が未タグでも配下の
+            // キーの祖先から旧ハンドルのキーを見つけて、実績の新しいハンドルのキーへ付け替える。
+            // 名前の改名分岐へは進めない（MEGA の改名ではキーが変わらない）。
+            let mega = changes.iter().filter_map(|c| side.key(c)).find_map(|key| {
+                key_and_ancestors(key).find_map(|a| {
+                    let actual = relanded_handle_key(a, &l.planned, &l.actual)?;
+                    Some((a.to_string(), actual))
+                })
+            });
+            if mega.is_some() {
+                return mega;
+            }
             if !same_parent(&l.planned, &l.actual) {
                 return None;
             }
@@ -486,10 +508,19 @@ fn rebase_landing_side(
     if tops.is_empty() {
         return changes.to_vec();
     }
+    // 当たったもののうち計画上の頂点キーが最も長いものを選ぶ（同じ長さなら先に並んだもの）。
+    // MEGA（#2764）は配下のキーが頂点のキーの配下にあるので、配下自身の着地（`…/<新頂点>/<旧子>` で
+    // なく自分の新ハンドル）が頂点の接頭辞差し替えに負けてはいけない。
     let retarget = |key: &String| {
-        tops.iter()
-            .find_map(|(planned, actual)| rebase_identity_key(key, planned, actual))
-            .unwrap_or_else(|| key.clone())
+        let mut best: Option<(usize, String)> = None;
+        for (planned, actual) in tops {
+            if let Some(new_key) = rebase_identity_key(key, planned, actual)
+                && best.as_ref().is_none_or(|(len, _)| planned.len() > *len)
+            {
+                best = Some((planned.len(), new_key));
+            }
+        }
+        best.map(|(_, k)| k).unwrap_or_else(|| key.clone())
     };
     changes.iter().map(|c| side.rebase(c, retarget)).collect()
 }
@@ -3313,7 +3344,11 @@ mod tests {
         assert!(apply_all(&store, &changes));
 
         assert_eq!(store.assigned_ids(&b), vec![red.clone()]);
-        assert!(store.assigned_ids(&url(r"D:\out\Sub\DIRS0004\FILE0005")).is_empty());
+        assert!(
+            store
+                .assigned_ids(&url(r"D:\out\Sub\DIRS0004\FILE0005"))
+                .is_empty()
+        );
         assert_eq!(store.assigned_ids(&url(r"D:\out\Sub\S\b.txt")), vec![red]);
     }
 
@@ -3554,6 +3589,117 @@ mod tests {
                     tags: Vec::new(),
                 },
             ]
+        );
+    }
+
+    /// MEGA から運び出した項目の戻しは実体を作り直すので、頂点のハンドルが変わる。実績の新しい
+    /// ハンドルのキーへ付け替える（#2764）。
+    /// 落ちる条件: MEGA の着地を付け替えない（旧ハンドルのキーへ戻って残骸になる）。
+    #[test]
+    fn undo_relands_a_mega_top_on_the_new_handle() {
+        let changes = vec![TagKeyChange::Moved {
+            from: MEGA_SUB.to_string(),
+            to: url(r"D:\out\Sub"),
+            tags: Vec::new(),
+        }];
+        let landings = [move_landing("/DIRA0001/SUBC0003", "/DIRA0001/NEWTOP01")];
+
+        assert_eq!(
+            retarget_move_landings(&changes, &landings, false),
+            vec![TagKeyChange::Moved {
+                from: flat_key("mega://me@example.com/DIRA0001/NEWTOP01"),
+                to: url(r"D:\out\Sub"),
+                tags: Vec::new(),
+            }]
+        );
+    }
+
+    /// 配下は自分の着地で 1 件ずつ新しいハンドルのキーへ付け替わり、頂点の接頭辞差し替えに負けない。
+    /// 落ちる条件: 配下の着地を拾わない／頂点の接頭辞差し替えが勝って
+    /// `…/NEWTOP01/DIRS0004/FILE0005` になる（最長一致を外す）。
+    #[test]
+    fn undo_relands_mega_descendants_on_new_handles() {
+        let child = format!("{MEGA_SUB}/DIRS0004/FILE0005");
+        let changes = vec![
+            TagKeyChange::Moved {
+                from: MEGA_SUB.to_string(),
+                to: url(r"D:\out\Sub"),
+                tags: Vec::new(),
+            },
+            TagKeyChange::Moved {
+                from: child,
+                to: url(r"D:\out\Sub\S\b.txt"),
+                tags: Vec::new(),
+            },
+        ];
+        let reverse = [
+            descendant(r"D:\out\Sub\S", "/DIRA0001/NEWTOP01/NEWDIR01", &["Sub"]),
+            descendant(
+                r"D:\out\Sub\S\b.txt",
+                "/DIRA0001/NEWTOP01/NEWDIR01/NEWFIL01",
+                &["Sub", "S"],
+            ),
+        ];
+        let mut landings = vec![move_landing("/DIRA0001/SUBC0003", "/DIRA0001/NEWTOP01")];
+        landings.extend(descendant_flat_landings(&changes, &reverse, false));
+
+        assert_eq!(
+            retarget_move_landings(&changes, &landings, false),
+            vec![
+                TagKeyChange::Moved {
+                    from: flat_key("mega://me@example.com/DIRA0001/NEWTOP01"),
+                    to: url(r"D:\out\Sub"),
+                    tags: Vec::new(),
+                },
+                TagKeyChange::Moved {
+                    from: flat_key("mega://me@example.com/DIRA0001/NEWTOP01/NEWDIR01/NEWFIL01"),
+                    to: url(r"D:\out\Sub\S\b.txt"),
+                    tags: Vec::new(),
+                },
+            ]
+        );
+    }
+
+    /// 頂点が未タグで配下だけにタグがあるときは、配下のキーの祖先から旧ハンドルの頂点を見つけて
+    /// 付け替える（配下の着地が無いときの次善）。
+    /// 落ちる条件: 頂点を祖先から探さない（変更に頂点自身のキーが無いと見つからない）。
+    #[test]
+    fn undo_relands_an_untagged_mega_top_through_a_descendant_key() {
+        let changes = vec![TagKeyChange::Moved {
+            from: format!("{MEGA_SUB}/FILE0002"),
+            to: url(r"D:\out\Sub\a.txt"),
+            tags: Vec::new(),
+        }];
+        let landings = [move_landing("/DIRA0001/SUBC0003", "/DIRA0001/NEWTOP01")];
+
+        assert_eq!(
+            retarget_move_landings(&changes, &landings, false),
+            vec![TagKeyChange::Moved {
+                from: flat_key("mega://me@example.com/DIRA0001/NEWTOP01/FILE0002"),
+                to: url(r"D:\out\Sub\a.txt"),
+                tags: Vec::new(),
+            }]
+        );
+    }
+
+    /// ローカル → MEGA の移動のやり直しは MEGA へ作り直すので、着地側の `to` を実績のハンドルへ直す。
+    /// 落ちる条件: やり直しの向き（`landing_is_to`）で MEGA の着地を付け替えない。
+    #[test]
+    fn redo_into_mega_relands_on_new_handles() {
+        let changes = vec![TagKeyChange::Moved {
+            from: url(r"C:\work\dir"),
+            to: format!("{MEGA_DEST}/OLDTOP01"),
+            tags: Vec::new(),
+        }];
+        let landings = [move_landing("/DIRB0002/OLDTOP01", "/DIRB0002/NEWTOP02")];
+
+        assert_eq!(
+            retarget_move_landings(&changes, &landings, true),
+            vec![TagKeyChange::Moved {
+                from: url(r"C:\work\dir"),
+                to: format!("{MEGA_DEST}/NEWTOP02"),
+                tags: Vec::new(),
+            }]
         );
     }
 

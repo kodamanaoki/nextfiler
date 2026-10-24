@@ -3944,9 +3944,9 @@ fn cross_fs_copy_items_in_batch(
         // 出所の子のキーの区間はハンドルで、宛先の名前の区間へ接頭辞では差し替えられない。
         record_descendants: w_dest_fs.requires_create_before_write()
             || w_dest_fs.reports_landed_identity()
-            || src_fs.as_writable().is_some_and(|w| {
-                w.requires_create_before_write() || w.reports_landed_identity()
-            }),
+            || src_fs
+                .as_writable()
+                .is_some_and(|w| w.requires_create_before_write() || w.reports_landed_identity()),
         verify_pairs,
     };
 

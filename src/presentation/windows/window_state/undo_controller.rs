@@ -13212,6 +13212,74 @@ mod tests {
         );
     }
 
+    /// #2764: MEGA からローカルへ移したフォルダーの Undo は、戻し転送が MEGA へ作り直すので頂点も
+    /// 配下もハンドルが変わる。頂点は実績の着地、配下は控えた着地から、新しいハンドルのキーへ向ける。
+    /// 落ちる条件: 頂点を旧ハンドルのまま／配下を頂点の接頭辞差し替え（`…/NEWTOP01/FILE0002`）で
+    /// 済ませる（実在しないキーになる）。
+    #[test]
+    fn move_undo_retargets_mega_tags_to_new_handles() {
+        let mega_key = |tail: &str| {
+            crate::domain::virtual_path::VirtualPath::from_string(&format!(
+                "mega://me@example.com/DIRA0001/{tail}"
+            ))
+            .to_canonical_url()
+        };
+        let landed = PathBuf::from("C:\\dst\\Sub");
+        let child = PathBuf::from("C:\\dst\\Sub\\a.txt");
+        let entry = HistoryEntry {
+            meta: EntryMeta::default(),
+            record: OperationRecord::Move {
+                src_fs: Arc::new(MockFileSystem::new(vec![])),
+                dest_fs: local_fs(),
+                dest_dir: PathBuf::from("C:\\dst"),
+                items: vec![(PathBuf::from("/DIRA0001/SUBC0003"), landed.clone())],
+                src_parent: PathBuf::from("/DIRA0001"),
+                placements: ItemPlacements::default(),
+                undo_placements: ItemPlacements::default(),
+                acl_snapshots: Vec::new(),
+                verify: false,
+            },
+            tag_changes: vec![
+                TagKeyChange::Moved {
+                    from: mega_key("SUBC0003"),
+                    to: path_key(&landed),
+                    tags: Vec::new(),
+                },
+                TagKeyChange::Moved {
+                    from: mega_key("SUBC0003/FILE0002"),
+                    to: path_key(&child),
+                    tags: Vec::new(),
+                },
+            ],
+            tag_spans: Some(vec![2]),
+        };
+        let mut info = renamed_info(0, false);
+        info.items = vec![(landed.clone(), PathBuf::from("/DIRA0001/NEWTOP01"))];
+        info.descendant_items = HashMap::from([(
+            landed.clone(),
+            vec![crate::application::job_manager::DescendantLanding {
+                src: child.clone(),
+                dest: PathBuf::from("/DIRA0001/NEWTOP01/NEWFIL01"),
+                rel_dir: vec!["Sub".to_string()],
+            }],
+        )]);
+        assert_eq!(
+            history_tag_changes(&entry, true, Some(&info)),
+            vec![
+                TagKeyChange::Moved {
+                    from: mega_key("NEWTOP01"),
+                    to: path_key(&landed),
+                    tags: Vec::new(),
+                },
+                TagKeyChange::Moved {
+                    from: mega_key("NEWTOP01/NEWFIL01"),
+                    to: path_key(&child),
+                    tags: Vec::new(),
+                },
+            ]
+        );
+    }
+
     /// #2499: やり直しが `C:\dst\a2 (2).txt` に着地したら、`to` 側を着地へ直して Undo へ積む。
     #[test]
     fn move_redo_retargets_tags_to_the_actual_landing() {

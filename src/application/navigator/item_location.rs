@@ -491,6 +491,32 @@ pub fn relanded_flat_id_key(old_key: &str, planned: &Path, actual: &Path) -> Opt
     location_identity_key(&VirtualPath::from_string(&format!("{scheme}{new_id}")))
 }
 
+/// MEGA へ**作り直して**着地した項目の同一性キー（#2764）。`old_key` がその項目の旧キーでないなら
+/// `None`。[`relanded_flat_id_key`] の MEGA 版。
+///
+/// MEGA から運び出した項目の戻し（Undo）や、ローカルから MEGA への Redo は、実体を書き直すので
+/// ノードのハンドルが変わる。キーはハンドルの連鎖なので、旧ハンドルのキーへ戻すと新しい実体には
+/// 付かず旧キーが残骸になる。ジョブが報告した実績（`actual`、`/<連鎖>/<新ハンドル>`）から組む。
+///
+/// `planned` は記録上の着地（`/<連鎖>/<旧ハンドル>`）で、`old_key` の境界パスと一致したときだけ
+/// その項目の旧キーとみなす。`actual` の最後の区間がハンドルの形でない（名前の形の合成パス
+/// `/<連鎖>/report.txt`＝引き直せなかった着地）なら `None`。
+pub fn relanded_handle_key(old_key: &str, planned: &Path, actual: &Path) -> Option<String> {
+    let old = VirtualPath::from_string(old_key);
+    if !matches!(old, VirtualPath::Mega { .. }) || old.fs_boundary_path() != planned {
+        return None;
+    }
+    let tail = actual
+        .to_string_lossy()
+        .rsplit(['/', '\\'])
+        .find(|seg| !seg.is_empty())?
+        .to_string();
+    if !looks_like_mega_handle(&tail) {
+        return None;
+    }
+    Some(old.sibling_from_fs_path(actual).to_canonical_url())
+}
+
 /// `key` が `ancestor` 自身か、その配下か（#1319）。
 ///
 /// フォルダーを動かすと**配下の付与ぜんぶ**が付け替えの対象になる。「整理したらタグが全部
@@ -1185,6 +1211,59 @@ mod tests {
             relanded_flat_id_key("box://11", Path::new("11"), Path::new("22")),
             Some(VirtualPath::from_string("box://22").to_canonical_url())
         );
+    }
+
+    /// #2764: MEGA へ作り直して着地した項目は、実績の新しいハンドルからキーを組む。
+    /// 落ちる条件: 新しいハンドルで組まない。
+    #[test]
+    fn a_relanded_handle_key_is_built_from_the_actual_handle() {
+        assert_eq!(
+            relanded_handle_key(
+                "mega://me@example.com/DIRA0001/SUBC0003",
+                Path::new("/DIRA0001/SUBC0003"),
+                Path::new("/DIRA0001/NEWTOP01"),
+            ),
+            Some(
+                VirtualPath::from_string("mega://me@example.com/DIRA0001/NEWTOP01")
+                    .to_canonical_url()
+            )
+        );
+    }
+
+    /// #2764: 別の項目・名前の形の着地・MEGA でない旧キーは対象外。
+    #[test]
+    fn a_relanded_handle_key_needs_the_same_item_and_a_handle_landing() {
+        let old = "mega://me@example.com/DIRA0001/SUBC0003";
+        assert_eq!(
+            relanded_handle_key(
+                old,
+                Path::new("/DIRA0001/OTHER001"),
+                Path::new("/DIRA0001/NEWTOP01")
+            ),
+            None
+        );
+        assert_eq!(
+            relanded_handle_key(
+                old,
+                Path::new("/DIRA0001/SUBC0003"),
+                Path::new("/DIRA0001/report.txt")
+            ),
+            None
+        );
+        for not_mega in [
+            "gdrive://old1",
+            &VirtualPath::from_string(r"C:\work\a").to_canonical_url(),
+        ] {
+            assert_eq!(
+                relanded_handle_key(
+                    not_mega,
+                    Path::new("/DIRA0001/SUBC0003"),
+                    Path::new("/DIRA0001/NEWTOP01")
+                ),
+                None,
+                "{not_mega}"
+            );
+        }
     }
 
     /// #2508: 別の項目（ID が違う）・ID でない着地・パスで組めるキーは対象外。
