@@ -56,7 +56,7 @@ Application   JobManager (job_manager.rs)
 | `Delete` | `fs` / `paths` / `names` / `trash_paths` / `virtual_trash` | `trash_paths`（ごみ箱内パス）へ `restore_items`（undelete）で復元。シェルを持たず `supports_trash_restore` を宣言する FS（Google Drive・OneDrive 個人用・Box・Dropbox・MEGA）は `RestoreItemsJob` が `restore_trashed` へ分岐する。`trash_paths` は復元の**鍵**（Google Drive / Box は元の `paths` と同じ ID、OneDrive 個人用は item id、Dropbox はファイルなら file id・フォルダーなら削除前に控えた配下 `dbxtree:...`、MEGA は削除時の正規の連鎖 `/<連鎖>/<ハンドル>`）で、元パスは `RestoreItemsJob.origins`（`paths` と同順）が運ぶ（#2712 / #2713 / #2751 / #2756）。`virtual_trash` があれば退避先からコピーで戻す（[仮想ごみ箱](#仮想ごみ箱1434)） | 元 `paths` を再度ごみ箱送り（仮想ごみ箱の対象は再退避） |
 | `Shortcut` | `fs` / `items`（`(リンク先, 生成した .lnk)` の対, #590） | 生成した `.lnk` 群をごみ箱送り | `items` から再生成（ローカル宛先限定） |
 | `Link` | `fs` / `dest_dir` / `mode` / `items: Vec<LinkRecordItem>`（`target` / `link` / 作成直後に控えた同一性 `identity`）/ `overwritten`（上書きして作ったリンクの名前）（#1342 / #2369 / #2380） | 生成したリンクを、控えと照合してからごみ箱送り。照合できなかった項目は消さずに記録へ残す。上書きして作ったリンク（`overwritten`）は元に戻せないので消さず、件数を Undo 時にトーストで知らせる | `items` の名前で同じ `dest_dir` へ作り直す（`dest_name` に記録した名前を載せる）。`overwritten` は新しい記録へ引き継ぐ（ローカル宛先限定） |
-| `Copy` | `src_fs` / `dest_fs` / `dest_dir` / `items`（`(src, dest)` 対）/ `placements`（項目ごとの前向きの配置, #1645 / #1479） | 生成した `dest` 群をごみ箱送り | `src` 群を `dest_dir` へ同じ配置で再コピー |
+| `Copy` | `src_fs` / `dest_fs` / `dest_dir` / `items`（`(src, dest)` 対）/ `placements`（項目ごとの前向きの配置, #1645 / #1479） | 生成した `dest` 群を宛先 FS のごみ箱へ送る（クラウドはサーバー側のごみ箱, #2781） | `src` 群を `dest_dir` へ同じ配置で再コピー |
 | `Move` | 上記に加え `src_parent`（戻し先）・`undo_placements`（降下集約の戻し先階層, #2030 / #2033）・`acl_snapshots`（転送時に調整した項目の調整前のアクセス権, #1476 / #1583）・`verify`（元の移動が出所を消す前に照合したか, #2621） | `dest` 群を `src_parent` へ、降下していれば `undo_placements` の相対階層へ move。`acl_snapshots` があれば戻し転送で着地した項目へ書き戻す（移動は同じオブジェクトの付け替えなので、戻し転送だけでは権限が戻らない） | `src` 群を `dest_dir` へ同じ配置で再 move（照合は元の移動の `verify` に従う。下記） |
 | `BatchRename` | `fs` / `undo`（`BatchRenameUndo` = 実行した全リネームの列） | 各項目を `new_path → old_name` へ**逆順**で戻す | `old_path → new_name` を前向き順で再適用 |
 | `SetAttributes` | `fs` / `items`（`(path, 旧属性, 新属性)` の列） | 各項目を旧属性へ戻す（mask = 旧 ^ 新、#1464） | 各項目を新属性へ付け直す（同じ mask） |
@@ -147,7 +147,7 @@ Application   JobManager (job_manager.rs)
 | `Shortcut` / `Link` | `fs` がごみ箱能力を持つ（ローカル。`Create` と同じ条件。#590 / #1342） |
 | `CreateFiles` | `created` が非空かつ `fs` がごみ箱能力を持つ（#2678） |
 | `Delete` | `trash_paths` が非空（消えた分を捕捉できた）かつ `fs` がごみ箱能力を持つ（シェルのごみ箱、または `supports_trash_restore`＝Google Drive・OneDrive 個人用・Box・Dropbox・MEGA。#2712 / #2713 / #2751 / #2756）。**または `virtual_trash` がある**（退避先から戻すのでシェルの能力は要らない。#1434） |
-| `Copy` / `Move` | 常に `true`（可逆条件を満たしたときだけ構築されるため） |
+| `Copy` / `Move` | 常に `true`（可逆条件を満たしたときだけ構築されるため。`Copy` の条件は宛先の削除が戻せるごみ箱へ入ること＝`restores_deleted_items`、#2781） |
 | `SetAttributes` | `items` が非空。逆適用は変えたビットの書き戻しで削除を伴わないため、ごみ箱能力は不要（#939） |
 | `UpdateTimestamps` | `items` が非空**かつ全項目が「変更した種別の旧値」を持つ**（#1621） |
 | `Opaque` | 常に `false` |
@@ -183,11 +183,14 @@ Application   JobManager (job_manager.rs)
 持たせない**という別の役目を持つ。同じ理由で、合成一覧（`pinned://` / `search://`）からの move は戻し先ディレクトリも `None`
 （`selection_src_parent`）——項目ごとに親が違うので 1 つに定まらない。
 
-`clean == true` でも可逆になるとは限らない。`clean` の判定は FS 同一性やごみ箱能力を見ない
-ため、**FS 跨ぎ copy は `clean` が true のまま**ワーカーから返り、その先の `build_transfer_record`
-が `!same_fs`（または dest にごみ箱能力なし）の copy を `Opaque` に倒す（戻し操作がクラウドからの
-永続削除になりスコープ外のため）。つまり「FS 跨ぎ copy が非可逆」なのは `clean` の責務ではなく
-`build_transfer_record` の可逆性判定による（ワーカー側で `clean` を落とすわけではない）。
+`clean == true` でも可逆になるとは限らない。`clean` の判定はごみ箱能力を見ないため、宛先の削除が
+恒久になる copy（SFTP / FTP / WebDAV / S3 / WPD 宛て）も `clean` が true のままワーカーから返り、その先の
+`build_transfer_record` が `Opaque` に倒す。copy の可逆条件は**宛先の削除が戻せるごみ箱へ入ること**
+（`restores_deleted_items`：シェルのごみ箱か `supports_trash_restore`）だけで、出所の FS は問わない
+（#2781。Undo は宛先を消すだけで出所を要さない）。`supports_permanent_delete` では判定しない——既定の
+`false` は「保証できない」で、恒久削除の WPD も `false` を返す。仮想ごみ箱（#1434）にも送らない
+（[仮想ごみ箱](#仮想ごみ箱1434)の「Undo の生成物の削除」と同じ理由）。同じアカウントの中のサーバーサイド
+コピー（REST / Graph / MEGA の `copy_items_partial`）は実宛先を返さず `items` が空なので、これも `Opaque`。
 
 同じく `clean == true` のまま返る move に、**出所が残った move**（`move_source_retained`。変換して
 書き出した項目を含む #1874、または出所の削除で消えなかった）がある。変換は運び残しではないので
@@ -495,7 +498,8 @@ Redo（再びごみ箱へ）も同じく分ける——送れた項目は Undo �
   `Copy`/`Move` を積んで手動 Undo を可能にし（#544・Explorer 準拠で部分結果は保持）、可逆レコードを
   作れない場合でも実変更が残るなら `redo_stack` だけクリアする。途中で失敗した項目（FS 跨ぎの
   `Failed { wrote: true }`）は取り消せる記録（`items`）には載せず、`changed_any` で Redo を捨てるだけに
-  する——コピーは FS 跨ぎの取り消しを持たず、移動は出所が残るので宛先の物を戻すと衝突するため。
+  する——コピーは宛先に残した物の着地を実績に持たず（`Failed` は `dest` を運ばない）、移動は出所が残るので
+  宛先の物を戻すと衝突するため。
 
 ### TransferUndoInfo の生成（ワーカー側）
 
@@ -542,8 +546,8 @@ GD で親を導けず壊れるため、**実ディレクトリを保持する**�
 
 FS 跨ぎ move の逆操作は「戻し転送 → 戻せた項目のみ削除」の cross_fs 経路を通り、ごみ箱能力に
 依存せず双方向（local⇔cloud）で安全に取り消せる。別アカウント間も `is_same_filesystem == false` で
-同じ経路を通る。一方 FS 跨ぎ **copy** の Undo はクラウドからの永続削除になるためスコープ外で、
-`Opaque` に倒す。
+同じ経路を通る。FS 跨ぎ **copy** の Undo は宛先 FS のごみ箱送りで、宛先が戻せるごみ箱を持つとき
+だけ可逆（#2781。上の「`clean` フラグの意味」）。
 
 **降下集約（#1984）を含む move も可逆になった（#2030 / #2033）。** `src_parent` 単独では、階層に
 散っていた n 件を戻すと 1 つのフォルダーへ吐き出す誤復元になる。`OperationRecord::Move` はこれとは

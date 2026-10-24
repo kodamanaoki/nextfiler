@@ -206,6 +206,11 @@ pub enum OperationRecord {
         /// 項目ごとの配置（#1645 / #1479）。規約は [`PendingTransfer::placements`] と同じ
         /// （キーは出所パス）。
         placements: ItemPlacements,
+        /// 前回の前向き／やり直しで配下が着地した場所（#2781 / 旧 #2779）。キーはトップレベル
+        /// 項目の出所 `src`（`TransferUndoInfo::descendant_items` と同じ規約）。MEGA へ作り直した
+        /// 配下のタグを Redo で付け替える材料。ストリーミング転送でしか埋まらない。
+        descendant_landings:
+            HashMap<PathBuf, Vec<crate::application::job_manager::DescendantLanding>>,
     },
     /// 上書きなしの移動。`src_parent` は出所ディレクトリ（投入時に捕捉した Undo の戻し先）。
     /// Undo = `dest` 群を `src_parent` へ move（元の場所へ戻す）。Redo = `src` 群を `dest_dir` へ。
@@ -1641,6 +1646,7 @@ fn rebuild_copy_landings(record: OperationRecord, info: &TransferUndoInfo) -> Op
         dest_dir,
         mut items,
         mut placements,
+        mut descendant_landings,
     } = record
     else {
         return record;
@@ -1650,6 +1656,16 @@ fn rebuild_copy_landings(record: OperationRecord, info: &TransferUndoInfo) -> Op
         let Some(at) = actual.get(src.as_path()) else {
             continue;
         };
+        // 配下の着地も今回のものへ置き換える（#2781）。同じ着地の項目でも置き換える——次の Redo が
+        // 古い着地から付け替えようとしないように。
+        match info.descendant_items.get(src) {
+            Some(landed) => {
+                descendant_landings.insert(src.clone(), landed.clone());
+            }
+            None => {
+                descendant_landings.remove(src);
+            }
+        }
         if crate::infrastructure::path_identity::same_path(at, dest) {
             continue;
         }
@@ -1664,6 +1680,7 @@ fn rebuild_copy_landings(record: OperationRecord, info: &TransferUndoInfo) -> Op
         dest_dir,
         items,
         placements,
+        descendant_landings,
     }
 }
 
@@ -1933,8 +1950,14 @@ fn history_tag_changes(
     // コピーのやり直しも衝突回避で別名に着地する（#2514）。写したタグは実際の着地へ当てる
     // ——記録どおりだと、計画上の宛先に居る利用者の同名ファイルにタグが付く。やり直しは `src` を
     // 送って `dest` へ着く。戻し（宛先のごみ箱送り）は着地を作らない。
-    if !undo && let OperationRecord::Copy { items, .. } = &entry.record {
-        let landings: Vec<tag_follow::MoveLanding> = items
+    if !undo
+        && let OperationRecord::Copy {
+            items,
+            descendant_landings,
+            ..
+        } = &entry.record
+    {
+        let mut landings: Vec<tag_follow::MoveLanding> = items
             .iter()
             .filter_map(|(src, dest)| {
                 let at = actual.get(src.as_path())?;
@@ -1947,6 +1970,12 @@ fn history_tag_changes(
                 })
             })
             .collect();
+        // MEGA へ作り直した配下（#2781）。`Copied` は出発側のキーを持たないので、記録が控えた
+        // 前回の着地と今回の着地を子の出所で突き合わせて、子ごとの着地にする。
+        landings.extend(tag_follow::relanded_copy_descendants(
+            descendant_landings,
+            &info.descendant_items,
+        ));
         return tag_follow::retarget_copy_landings(&entry.tag_changes, &landings);
     }
     let landing = |from: &Path, depart_name: &str, planned: &str| {
@@ -3363,6 +3392,7 @@ fn split_copy(entry: &HistoryEntry, undo: bool, info: &TransferUndoInfo) -> Hist
         dest_dir,
         items,
         placements,
+        descendant_landings,
     } = &entry.record
     else {
         return HistoryOutcome::Unchanged;
@@ -3390,6 +3420,11 @@ fn split_copy(entry: &HistoryEntry, undo: bool, info: &TransferUndoInfo) -> Hist
                 dest_fs: dest_fs.clone(),
                 dest_dir: dest_dir.clone(),
                 placements: placements.only(&srcs),
+                descendant_landings: descendant_landings
+                    .iter()
+                    .filter(|(src, _)| srcs.contains(src.as_path()))
+                    .map(|(src, landed)| (src.clone(), landed.clone()))
+                    .collect(),
                 items,
             },
             tag_changes,
@@ -3437,7 +3472,8 @@ enum TransferStepFate {
 ///
 /// 展開した子の配置は、次の `Y` が同じ場所へ運ぶよう `dest_dir` からのセグメント列で持つ:
 /// フォルダーの配置 ＋ フォルダーの宛先の名前 ＋ 出所側の中間セグメント。出所側で割ってよいのは、
-/// コピーの記録がローカルの同一 FS に限られるから（`build_transfer_record`）。
+/// 衝突したフォルダーへの降下がローカル同士のシェル転送（`expand_colliding_folders`）でしか
+/// 起きないから。FS 跨ぎのコピー（#2781）は既存のフォルダーへ結合して `overwritten` に載る。
 ///
 /// タグの写しは項目ごとの区切り `tag_spans` で項目へ割り当て、展開した項目のぶんは運んだ子の
 /// 配下のものだけを子ごとに振り分ける（[`tag_follow::partition_copies_under`]）。降りたフォルダー
@@ -3449,6 +3485,7 @@ fn split_copy_redo(entry: &HistoryEntry, info: &TransferUndoInfo) -> HistoryOutc
         dest_dir,
         items,
         placements,
+        descendant_landings,
     } = &entry.record
     else {
         return HistoryOutcome::Unchanged;
@@ -3525,6 +3562,9 @@ fn split_copy_redo(entry: &HistoryEntry, info: &TransferUndoInfo) -> HistoryOutc
                 };
                 side.items.push((src.clone(), dest.clone()));
                 copy_placement(&mut side.placements, src);
+                if let Some(landed) = descendant_landings.get(src) {
+                    side.descendant_landings.insert(src.clone(), landed.clone());
+                }
                 side.tag_changes.extend_from_slice(slice);
                 side.tag_spans.push(slice.len());
             }
@@ -3557,6 +3597,7 @@ fn split_copy_redo(entry: &HistoryEntry, info: &TransferUndoInfo) -> HistoryOutc
             dest_dir: dest_dir.clone(),
             items: side.items,
             placements: side.placements,
+            descendant_landings: side.descendant_landings,
         },
         tag_changes: side.tag_changes,
         tag_spans: Some(side.tag_spans),
@@ -3637,6 +3678,8 @@ struct TransferStepSide {
     acl_snapshots: Vec<crate::domain::acl::AclSnapshot>,
     tag_changes: Vec<TagKeyChange>,
     tag_spans: Vec<usize>,
+    /// 配下の着地（#2781）。コピーだけが使う。
+    descendant_landings: HashMap<PathBuf, Vec<crate::application::job_manager::DescendantLanding>>,
 }
 
 /// [`split_copy_redo`] / [`split_move`] の残る側が空（項目が 1 件も無い）か。
@@ -4031,7 +4074,8 @@ fn transfer_placements(
 ///
 /// 可逆条件を満たさない場合は記録のみの `Opaque` を返す。move は同一 FS（ごみ箱能力あり,
 /// #560）と FS 跨ぎ（戻し転送で取り消し, #542）の双方が可逆で、戻し先には投入時に捕捉した
-/// `src_dir` を使う。copy は同一 FS かつごみ箱能力ありのみ可逆。WindowState を介さない純粋ロジック。
+/// `src_dir` を使う。copy は宛先が生成物を戻せるごみ箱へ送れる FS（[`restores_deleted_items`]）
+/// なら出所の FS を問わず可逆（#2781）。WindowState を介さない純粋ロジック。
 fn build_transfer_record(
     pt: PendingTransfer,
     undo_info: Option<TransferUndoInfo>,
@@ -4056,6 +4100,8 @@ fn build_transfer_record(
     let items = info.items;
     // 調整前のアクセス権（#1583）。移動でしか埋まらず、設定が既定なら空。
     let acl_snapshots = info.acl_snapshots;
+    // 配下の着地（#2781）。コピーの Redo が MEGA の配下のタグを付け替える材料。
+    let descendant_landings = info.descendant_items;
     // 降下集約（#1984）で展開された項目ごとの配置（#2033）。降下を含まない転送では空。
     let descended_placements = info.descended_placements;
     // 出所が複数 FS にまたがる転送（合成一覧, #1644）は逆操作の出所 FS が定まらないので非可逆。
@@ -4102,9 +4148,13 @@ fn build_transfer_record(
             verify: pt.verify,
         }
     } else {
-        // copy の Undo は生成した dest をごみ箱送りするため、同一 FS かつごみ箱能力
-        // （ローカル）が必須。FS跨ぎ copy の Undo（クラウドからの恒久削除）はスコープ外。
-        if !same_fs || pt.dest_fs.as_shell_actionable().is_none() {
+        // copy の Undo は生成した dest を宛先 FS のごみ箱へ送るだけで、出所を要さない（#2781）。
+        // 要件は宛先の削除がごみ箱送りであること——シェルのごみ箱（ローカル）か、戻せるサーバー
+        // 側ごみ箱（Google Drive・OneDrive 個人用・Box・Dropbox・MEGA）。削除が恒久になる宛先
+        // （SFTP / FTP / WebDAV / S3 / WPD）は非可逆のまま。`supports_permanent_delete` では
+        // 判定しない——既定の `false` は「保証できない」で、恒久削除の WPD も `false` を返す。
+        // 仮想ごみ箱（#1434）も使わない（`request_delete_items` が Undo の削除を退避しない理由）。
+        if !restores_deleted_items(&pt.dest_fs) {
             return opaque;
         }
         let placements =
@@ -4115,6 +4165,7 @@ fn build_transfer_record(
             dest_dir: pt.dest_dir,
             items,
             placements,
+            descendant_landings,
         }
     }
 }
@@ -4127,7 +4178,7 @@ fn build_transfer_record(
 ///
 /// Explorer 準拠で部分結果は保持し、取り消したいユーザーが `Z`（Undo）で消せるようにするのが目的。
 /// 安全のため上書きを伴った操作（`overwrote`）は対象外とする（上書きで消えた旧ファイルの復元は
-/// Phase 2）。可逆条件（copy=同一 FS＋ごみ箱能力／move=同一 FS はごみ箱能力／FS 跨ぎは戻し転送で
+/// Phase 2）。可逆条件（copy=宛先の削除がごみ箱送り／move=同一 FS はごみ箱能力／FS 跨ぎは戻し転送で
 /// 可）を満たさない、または完了済み項目が無いときは `None`（記録せず古い Undo を塞がない）。
 /// WindowState を介さない純粋ロジック。
 fn build_partial_transfer_record(
@@ -4142,6 +4193,8 @@ fn build_partial_transfer_record(
     // 途中失敗した転送でも、**そこまでに書き換えたぶんの**アクセス権は持ち帰る（#1583）。
     // 落とすと、部分 Undo が「移動は戻したのに権限は調整されたまま」を残す。
     let acl_snapshots = info.acl_snapshots;
+    // 配下の着地（#2781）。規約は `build_transfer_record` と同じ。
+    let descendant_landings = info.descendant_items;
     // 降下集約（#1984）で展開された項目ごとの配置（#2033）。規約は `build_transfer_record` と同じ。
     let descended_placements = info.descended_placements;
     // 出所が複数 FS にまたがる転送（合成一覧, #1644）は逆操作の出所 FS が定まらないので記録しない。
@@ -4176,8 +4229,8 @@ fn build_partial_transfer_record(
             verify: pt.verify,
         })
     } else {
-        // copy の Undo は生成 dest をごみ箱送りするため同一 FS かつごみ箱能力が必須。
-        if !same_fs || pt.dest_fs.as_shell_actionable().is_none() {
+        // copy の可逆条件は `build_transfer_record` と同じ（宛先の削除がごみ箱送り, #2781）。
+        if !restores_deleted_items(&pt.dest_fs) {
             return None;
         }
         let placements =
@@ -4188,6 +4241,7 @@ fn build_partial_transfer_record(
             dest_dir: pt.dest_dir,
             items,
             placements,
+            descendant_landings,
         })
     }
 }
@@ -4996,7 +5050,8 @@ impl UndoController {
                     hwnd,
                 )
             }
-            // Copy の Undo: 生成した dest 群をごみ箱送り（#560）。
+            // Copy の Undo: 生成した dest 群を宛先 FS のごみ箱へ送る（#560）。クラウドの宛先は
+            // サーバー側のごみ箱（#2781。記録は戻せるごみ箱の FS にしか作られない）。
             OperationRecord::Copy { dest_fs, items, .. } => {
                 let dests = dests_of(items);
                 let names = file_names(&dests);
@@ -5237,6 +5292,7 @@ impl UndoController {
                 dest_dir,
                 items,
                 placements,
+                ..
             } => jm.request_copy_items(
                 placed_sources(srcs_of(items), src_fs, placements),
                 dest_dir.clone(),
@@ -8963,22 +9019,56 @@ mod tests {
         assert!(matches!(rec, OperationRecord::Opaque { .. }));
     }
 
-    #[test]
-    fn cross_fs_copy_is_not_reversible() {
-        // src と dest が別インスタンス（ptr_eq=false）なら同一 FS 条件を満たさない。
-        let src: Arc<dyn FileSystem> = local_fs();
-        let dest: Arc<dyn FileSystem> = local_fs();
-        let pt = PendingTransfer {
-            is_move: false,
+    /// 出所と宛先の FS が別インスタンスの copy（`pending_copy` の形で FS だけ分けたもの）。
+    fn pending_cross_fs_copy(
+        src: Arc<dyn FileSystem>,
+        dest: Arc<dyn FileSystem>,
+    ) -> PendingTransfer {
+        PendingTransfer {
             src_fs: Some(src),
             dest_fs: dest,
-            dest_dir: PathBuf::from("C:\\dst"),
-            src_dir: Some(PathBuf::from("C:\\src")),
-            placements: ItemPlacements::default(),
-            descended: false,
-            verify: false,
-        };
-        let rec = build_transfer_record(pt, Some(clean_info()));
+            ..pending_copy(&local_fs(), false)
+        }
+    }
+
+    /// サーバー側ごみ箱から戻せるクラウド相当（シェル不可・`supports_trash_restore`）のモック。
+    fn trash_restorable_cloud_fs() -> Arc<dyn FileSystem> {
+        let fs = MockFileSystem::new(vec![]);
+        fs.set_trash_restore_support(true);
+        Arc::new(fs)
+    }
+
+    /// #2781: 宛先がローカルなら出所が別 FS（クラウド→ローカル）でも copy は可逆。Undo は宛先を
+    /// シェルのごみ箱へ送るだけで出所を要さない。同一 FS を要件に残すと落ちる。
+    #[test]
+    fn cross_fs_copy_into_local_is_reversible() {
+        let src: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let rec = build_transfer_record(pending_cross_fs_copy(src, local_fs()), Some(clean_info()));
+        assert!(matches!(rec, OperationRecord::Copy { .. }));
+    }
+
+    /// #2781: 宛先の削除が戻せるサーバー側ごみ箱へ入る FS（Google Drive・MEGA など）へのコピーは
+    /// 可逆。宛先のシェル能力を要件に残すと落ちる。
+    #[test]
+    fn copy_into_trash_restorable_cloud_is_reversible() {
+        let rec = build_transfer_record(
+            pending_cross_fs_copy(local_fs(), trash_restorable_cloud_fs()),
+            Some(clean_info()),
+        );
+        assert!(matches!(rec, OperationRecord::Copy { .. }));
+    }
+
+    /// #2781: 削除が恒久になる宛先（SFTP / WebDAV / WPD 相当。ごみ箱から戻せない）へのコピーは
+    /// 非可逆のまま——Undo が恒久削除になる。`supports_permanent_delete` で判定する（既定の `false`
+    /// を「ごみ箱送り」と読む）と、恒久削除の宛先まで取り消しの対象になって落ちる。
+    #[test]
+    fn copy_into_permanent_delete_fs_stays_opaque() {
+        let dest = MockFileSystem::new(vec![]);
+        dest.set_permanent_delete_support(false);
+        let rec = build_transfer_record(
+            pending_cross_fs_copy(local_fs(), Arc::new(dest)),
+            Some(clean_info()),
+        );
         assert!(matches!(rec, OperationRecord::Opaque { .. }));
     }
 
@@ -9238,21 +9328,54 @@ mod tests {
         }
     }
 
+    /// #2781: 途中失敗した FS 跨ぎ copy も、宛先が戻せるごみ箱を持てば完了済みの分を記録する
+    /// （規則は `build_transfer_record` と同じ）。
     #[test]
-    fn partial_record_cross_fs_copy_is_none() {
-        // FS 跨ぎ copy の完了済み項目は dest をごみ箱送りできない（クラウド永続削除）ため対象外。
-        let src: Arc<dyn FileSystem> = local_fs();
-        let dest: Arc<dyn FileSystem> = local_fs();
-        let pt = PendingTransfer {
-            is_move: false,
-            src_fs: Some(src),
-            dest_fs: dest,
-            dest_dir: PathBuf::from("C:\\dst"),
-            src_dir: Some(PathBuf::from("C:\\src")),
-            placements: ItemPlacements::default(),
-            descended: false,
-            verify: false,
+    fn partial_record_copy_into_trash_restorable_cloud_is_built() {
+        let pt = pending_cross_fs_copy(local_fs(), trash_restorable_cloud_fs());
+        assert!(matches!(
+            build_partial_transfer_record(pt, Some(clean_info())),
+            Some(OperationRecord::Copy { .. })
+        ));
+    }
+
+    /// #2781: 前向きのコピーの実績が控えた配下の着地（`descendant_items`）が、成功・途中失敗の
+    /// どちらの記録の `descendant_landings` にも載る。
+    /// 落ちる条件: 記録へ写さない（MEGA へコピー → `Z` → 初回の `Y` で前回の着地が空になり、配下の
+    /// タグが頂点の接頭辞を差し替えただけの実在しないキーへ付く）。
+    #[test]
+    fn copy_record_keeps_forward_descendant_landings() {
+        let landed = HashMap::from([(
+            PathBuf::from("C:\\src\\a.txt"),
+            vec![crate::application::job_manager::DescendantLanding {
+                src: PathBuf::from("C:\\src\\a.txt\\x"),
+                dest: PathBuf::from("/DIRA0001/TOP00001/FIL00001"),
+                rel_dir: vec!["a.txt".to_string()],
+            }],
+        )]);
+        let info = || TransferUndoInfo {
+            descendant_items: landed.clone(),
+            ..clean_info()
         };
+        let pt = || pending_cross_fs_copy(local_fs(), trash_restorable_cloud_fs());
+        let whole = build_transfer_record(pt(), Some(info()));
+        let partial = build_partial_transfer_record(pt(), Some(info()));
+        for (label, rec) in [("成功", Some(whole)), ("途中失敗", partial)] {
+            let Some(OperationRecord::Copy {
+                descendant_landings,
+                ..
+            }) = rec
+            else {
+                panic!("{label}: Copy が返るべき");
+            };
+            assert_eq!(descendant_landings, landed, "{label}");
+        }
+    }
+
+    /// #2781: 削除が恒久になる宛先への途中失敗した copy は記録しない（Undo が恒久削除になる）。
+    #[test]
+    fn partial_record_copy_into_permanent_delete_fs_is_none() {
+        let pt = pending_cross_fs_copy(local_fs(), Arc::new(MockFileSystem::new(vec![])));
         assert!(build_partial_transfer_record(pt, Some(clean_info())).is_none());
     }
 
@@ -9351,12 +9474,13 @@ mod tests {
 
     #[test]
     fn forward_transfer_failure_with_partial_changes_clears_redo() {
-        // 可逆レコードを作れない失敗（cross-FS copy = dest をごみ箱送りできない）でも、完了済み
-        // 項目が残るなら新たな前向き変更として redo を無効化する（履歴の分岐破壊を防ぐ）。
+        // 可逆レコードを作れない失敗（削除が恒久の宛先への copy = dest をごみ箱送りできない,
+        // #2781）でも、完了済み項目が残るなら新たな前向き変更として redo を無効化する（履歴の
+        // 分岐破壊を防ぐ）。
         let mut s = UndoState::default();
         s.redo_stack.push(opaque().into());
         let src: Arc<dyn FileSystem> = local_fs();
-        let dest: Arc<dyn FileSystem> = local_fs(); // 別インスタンス → cross-FS copy
+        let dest: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![])); // ごみ箱なし
         let id = JobId::from_raw(15);
         s.pending.insert(
             id,
@@ -9376,7 +9500,7 @@ mod tests {
 
         assert!(
             s.undo_stack.is_empty(),
-            "cross-FS copy は可逆レコードを積まない"
+            "削除が恒久の宛先への copy は可逆レコードを積まない"
         );
         assert!(
             s.redo_stack.is_empty(),
@@ -11730,6 +11854,7 @@ mod tests {
             dest_dir: PathBuf::from("C:\\dst"),
             items: items.clone(),
             placements: ItemPlacements::default(),
+            descendant_landings: Default::default(),
         };
         assert!(targets_present(&undo_present, HistoryDirection::Undo));
         let undo_missing = OperationRecord::Copy {
@@ -11738,6 +11863,7 @@ mod tests {
             dest_dir: PathBuf::from("C:\\dst"),
             items: items.clone(),
             placements: ItemPlacements::default(),
+            descendant_landings: Default::default(),
         };
         assert!(!targets_present(&undo_missing, HistoryDirection::Undo));
         // Redo は src を再コピーするため src の存在が必要。
@@ -11747,6 +11873,7 @@ mod tests {
             dest_dir: PathBuf::from("C:\\dst"),
             items,
             placements: ItemPlacements::default(),
+            descendant_landings: Default::default(),
         };
         assert!(targets_present(&redo_present, HistoryDirection::Redo));
     }
@@ -12435,6 +12562,7 @@ mod tests {
                     rel_dirs: HashMap::from([(src_of(0), vec!["s1".to_string()])]),
                     dest_names: HashMap::from([(src_of(2), "n3.txt".to_string())]),
                 },
+                descendant_landings: Default::default(),
             },
             tag_changes,
             tag_spans,
@@ -13056,6 +13184,177 @@ mod tests {
             s.undo_stack.last().expect("Undo へ積まれる").tag_changes,
             expected
         );
+    }
+
+    // ─── #2781 MEGA へコピーしたフォルダーの Redo と配下のタグ ──────────────
+
+    fn dl(src: &str, dest: &str) -> crate::application::job_manager::DescendantLanding {
+        crate::application::job_manager::DescendantLanding {
+            src: PathBuf::from(src),
+            dest: PathBuf::from(dest),
+            rel_dir: vec!["Sub".to_string()],
+        }
+    }
+
+    fn descendant_landings_of(
+        entry: &HistoryEntry,
+    ) -> HashMap<PathBuf, Vec<crate::application::job_manager::DescendantLanding>> {
+        match &entry.record {
+            OperationRecord::Copy {
+                descendant_landings,
+                ..
+            } => descendant_landings.clone(),
+            _ => panic!("Copy が返るべき"),
+        }
+    }
+
+    /// `copy3` の記録に配下の着地を持たせる。
+    fn with_descendant_landings(
+        mut entry: HistoryEntry,
+        landings: HashMap<PathBuf, Vec<crate::application::job_manager::DescendantLanding>>,
+    ) -> HistoryEntry {
+        match &mut entry.record {
+            OperationRecord::Copy {
+                descendant_landings,
+                ..
+            } => *descendant_landings = landings,
+            _ => panic!("Copy が返るべき"),
+        }
+        entry
+    }
+
+    /// MEGA へコピーした `Sub`（頂点 `OLDTOP01`・子 `OLDFIL01`）の前向きの記録。
+    fn mega_copy_entry() -> HistoryEntry {
+        let mega_key = |tail: &str| {
+            crate::domain::virtual_path::VirtualPath::from_string(&format!(
+                "mega://me@example.com/DIRA0001/{tail}"
+            ))
+            .to_canonical_url()
+        };
+        HistoryEntry {
+            meta: EntryMeta::default(),
+            record: OperationRecord::Copy {
+                src_fs: local_fs(),
+                dest_fs: local_fs(),
+                dest_dir: PathBuf::from("/DIRA0001"),
+                items: vec![(
+                    PathBuf::from("C:\\src\\Sub"),
+                    PathBuf::from("/DIRA0001/OLDTOP01"),
+                )],
+                placements: ItemPlacements::default(),
+                descendant_landings: HashMap::from([(
+                    PathBuf::from("C:\\src\\Sub"),
+                    vec![dl("C:\\src\\Sub\\a.txt", "/DIRA0001/OLDTOP01/OLDFIL01")],
+                )]),
+            },
+            tag_changes: vec![
+                TagKeyChange::Copied {
+                    to: mega_key("OLDTOP01"),
+                    tags: Vec::new(),
+                },
+                TagKeyChange::Copied {
+                    to: mega_key("OLDTOP01/OLDFIL01"),
+                    tags: Vec::new(),
+                },
+            ],
+            tag_spans: Some(vec![2]),
+        }
+    }
+
+    fn mega_copy_redo_info() -> TransferUndoInfo {
+        let mut info = renamed_info(0, true);
+        info.items = vec![(
+            PathBuf::from("C:\\src\\Sub"),
+            PathBuf::from("/DIRA0001/NEWTOP01"),
+        )];
+        info.descendant_items = HashMap::from([(
+            PathBuf::from("C:\\src\\Sub"),
+            vec![dl("C:\\src\\Sub\\a.txt", "/DIRA0001/NEWTOP01/NEWFIL01")],
+        )]);
+        info
+    }
+
+    /// #2781: MEGA へコピーしたフォルダーの Redo は作り直すのでハンドルが変わる。頂点は実績の着地、
+    /// 配下は記録が控えた前回の着地と今回の着地の対から、新しいハンドルのキーへ付け替える。
+    /// 落ちる条件: 記録の `descendant_landings` を読まない（配下が旧キーのまま残骸になる、または
+    /// 頂点の接頭辞差し替えで実在しない `…/NEWTOP01/OLDFIL01` になる）。
+    #[test]
+    fn copy_redo_into_mega_retargets_descendant_tags() {
+        let mega_key = |tail: &str| {
+            crate::domain::virtual_path::VirtualPath::from_string(&format!(
+                "mega://me@example.com/DIRA0001/{tail}"
+            ))
+            .to_canonical_url()
+        };
+        let entry = mega_copy_entry();
+        let info = mega_copy_redo_info();
+        assert_eq!(
+            history_tag_changes(&entry, false, Some(&info)),
+            vec![
+                TagKeyChange::Copied {
+                    to: mega_key("NEWTOP01"),
+                    tags: Vec::new(),
+                },
+                TagKeyChange::Copied {
+                    to: mega_key("NEWTOP01/NEWFIL01"),
+                    tags: Vec::new(),
+                },
+            ]
+        );
+    }
+
+    /// #2781: Redo の完了で、記録の配下の着地は今回の着地へ作り直される。
+    /// 落ちる条件: 作り直しを忘れる（2 回目の Redo が古い着地から付け替えようとする）。
+    #[test]
+    fn copy_redo_rebuilds_descendant_landings() {
+        let entry = mega_copy_entry();
+        let info = mega_copy_redo_info();
+        let rebuilt = rebuild_copy_landings(entry.record.clone(), &info);
+        let rebuilt = HistoryEntry::from(rebuilt);
+        assert_eq!(
+            descendant_landings_of(&rebuilt),
+            info.descendant_items,
+            "記録の配下の着地が今回の着地になる"
+        );
+        // 実績に現れない項目のエントリはそのまま残る。
+        let untouched = rebuild_copy_landings(entry.record.clone(), &renamed_info(0, true));
+        assert_eq!(
+            descendant_landings_of(&HistoryEntry::from(untouched)),
+            descendant_landings_of(&entry)
+        );
+    }
+
+    /// #2781: 部分分割では、配下の着地は自分の項目の側へ付いていく（Undo の分割・Redo の分割とも）。
+    /// 落ちる条件: 分割で `descendant_landings` を落とす／両側に同じものを持たせる。
+    #[test]
+    fn split_copy_partitions_descendant_landings() {
+        let landings = HashMap::from([
+            (src_of(0), vec![dl("C:\\src\\a1\\x", "/P/X0")]),
+            (src_of(1), vec![dl("C:\\src\\a2\\x", "/P/X1")]),
+        ]);
+        let only = |i: usize| HashMap::from([(src_of(i), landings[&src_of(i)].clone())]);
+        let entry = with_descendant_landings(copy3(Vec::new(), None), landings.clone());
+
+        // Undo: 0 番だけがごみ箱へ送れた。
+        let HistoryOutcome::Partial { done, rest } =
+            split_history_outcome(&entry, true, false, Some(&copy_undo_progress(&[0])))
+        else {
+            panic!("Partial が返るべき");
+        };
+        assert_eq!(descendant_landings_of(&done), only(0));
+        assert_eq!(
+            descendant_landings_of(&rest),
+            HashMap::from([(src_of(1), landings[&src_of(1)].clone())])
+        );
+
+        // Redo: 1 番だけが作り直せた。
+        let HistoryOutcome::Partial { done, rest } =
+            split_history_outcome(&entry, false, false, Some(&copy_redo_progress(&[1])))
+        else {
+            panic!("Partial が返るべき");
+        };
+        assert_eq!(descendant_landings_of(&done), only(1));
+        assert_eq!(descendant_landings_of(&rest), only(0));
     }
 
     // ─── #2499 移動の Undo / Redo が別名に着地したときのタグ ─────────────────
