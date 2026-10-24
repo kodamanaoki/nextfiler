@@ -93,6 +93,7 @@ impl CloudProvider for KeyStub {
         _http: &'a CloudHttp<'a>,
         src: &'a Path,
         trash: &'a Path,
+        _cancel: Option<&'a AtomicBool>,
     ) -> impl Future<Output = Result<(), AppError>> + Send + 'a {
         self.untrashed
             .lock()

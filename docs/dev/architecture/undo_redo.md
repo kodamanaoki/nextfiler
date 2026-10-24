@@ -53,7 +53,7 @@ Application   JobManager (job_manager.rs)
 | `Duplicate` | `fs` / `items: Vec<DuplicateRecordItem>`（`item` = 複製元・表示名・生成名・複製先フォルダー `dest_dir`、`created` = 生成物）。複製先は項目ごとに持つ（#2261）ので記録全体の `dest_dir` は無い | 生成物を全件ごみ箱送り | `items` を同じ名前で作り直す |
 | `CreateDirs` | `fs` / `parent` / `entries`（親からのセグメント列）/ `created_roots`（新規に作った根）/ `entry_roots`（`entries` と同順の所属する根。#2492）（#1365） | `created_roots`（各項目で最初に新規になった段）だけをごみ箱送り。既存だった中間・葉は消さない | `entries` を同じ `parent` へ `request_create_dirs` で投げ直す（既存の段はスキップ） |
 | `CreateFiles` | `fs` / `parent` / `template` / `created`（実際に作ったファイル） | 生成物を全件ごみ箱送り | `created` の名前で同じ `template` から作り直す（採番し直さない。#2678） |
-| `Delete` | `fs` / `paths` / `names` / `trash_paths` / `virtual_trash` | `trash_paths`（ごみ箱内パス）へ `restore_items`（undelete）で復元。シェルを持たず `supports_trash_restore` を宣言する FS（Google Drive・OneDrive 個人用・Box・Dropbox のファイル・MEGA）は `RestoreItemsJob` が `restore_trashed` へ分岐する。`trash_paths` は復元の**鍵**（Google Drive / Box は元の `paths` と同じ ID、OneDrive 個人用は item id、Dropbox は file id、MEGA は削除時の正規の連鎖 `/<連鎖>/<ハンドル>`）で、元パスは `RestoreItemsJob.origins`（`paths` と同順）が運ぶ（#2712 / #2713 / #2756）。`virtual_trash` があれば退避先からコピーで戻す（[仮想ごみ箱](#仮想ごみ箱1434)） | 元 `paths` を再度ごみ箱送り（仮想ごみ箱の対象は再退避） |
+| `Delete` | `fs` / `paths` / `names` / `trash_paths` / `virtual_trash` | `trash_paths`（ごみ箱内パス）へ `restore_items`（undelete）で復元。シェルを持たず `supports_trash_restore` を宣言する FS（Google Drive・OneDrive 個人用・Box・Dropbox・MEGA）は `RestoreItemsJob` が `restore_trashed` へ分岐する。`trash_paths` は復元の**鍵**（Google Drive / Box は元の `paths` と同じ ID、OneDrive 個人用は item id、Dropbox はファイルなら file id・フォルダーなら削除前に控えた配下 `dbxtree:...`、MEGA は削除時の正規の連鎖 `/<連鎖>/<ハンドル>`）で、元パスは `RestoreItemsJob.origins`（`paths` と同順）が運ぶ（#2712 / #2713 / #2751 / #2756）。`virtual_trash` があれば退避先からコピーで戻す（[仮想ごみ箱](#仮想ごみ箱1434)） | 元 `paths` を再度ごみ箱送り（仮想ごみ箱の対象は再退避） |
 | `Shortcut` | `fs` / `items`（`(リンク先, 生成した .lnk)` の対, #590） | 生成した `.lnk` 群をごみ箱送り | `items` から再生成（ローカル宛先限定） |
 | `Link` | `fs` / `dest_dir` / `mode` / `items: Vec<LinkRecordItem>`（`target` / `link` / 作成直後に控えた同一性 `identity`）/ `overwritten`（上書きして作ったリンクの名前）（#1342 / #2369 / #2380） | 生成したリンクを、控えと照合してからごみ箱送り。照合できなかった項目は消さずに記録へ残す。上書きして作ったリンク（`overwritten`）は元に戻せないので消さず、件数を Undo 時にトーストで知らせる | `items` の名前で同じ `dest_dir` へ作り直す（`dest_name` に記録した名前を載せる）。`overwritten` は新しい記録へ引き継ぐ（ローカル宛先限定） |
 | `Copy` | `src_fs` / `dest_fs` / `dest_dir` / `items`（`(src, dest)` 対）/ `placements`（項目ごとの前向きの配置, #1645 / #1479） | 生成した `dest` 群を宛先 FS のごみ箱へ送る（クラウドはサーバー側のごみ箱, #2781） | `src` 群を `dest_dir` へ同じ配置で再コピー |
@@ -135,7 +135,7 @@ Application   JobManager (job_manager.rs)
 ＝ローカル FS のときのみ可逆**とする。これにより Undo 由来の削除が常にごみ箱送りになり、
 クラウド FS の永続削除を Undo 経由で引き起こさない。ただし**逆操作が「復元」である `Delete` だけは**、
 シェルのごみ箱に加えて `WritableFileSystem::supports_trash_restore` を宣言した FS
-（Google Drive・OneDrive 個人用・Box・Dropbox のファイル・MEGA。#2712 / #2713 / #2756）も可逆とする（判定は `undo_controller` の `restores_deleted_items`）。
+（Google Drive・OneDrive 個人用・Box・Dropbox・MEGA。#2712 / #2713 / #2751 / #2756）も可逆とする（判定は `undo_controller` の `restores_deleted_items`）。
 
 | 種別 | 可逆条件 |
 | --- | --- |
@@ -146,7 +146,7 @@ Application   JobManager (job_manager.rs)
 | `CreateDirs` | `created_roots` が非空（新規に作った根がある）かつ `fs` がごみ箱能力を持つ（#1365） |
 | `Shortcut` / `Link` | `fs` がごみ箱能力を持つ（ローカル。`Create` と同じ条件。#590 / #1342） |
 | `CreateFiles` | `created` が非空かつ `fs` がごみ箱能力を持つ（#2678） |
-| `Delete` | `trash_paths` が非空（消えた分を捕捉できた）かつ `fs` がごみ箱能力を持つ（シェルのごみ箱、または `supports_trash_restore`＝Google Drive・OneDrive 個人用・Box・Dropbox のファイル・MEGA。#2712 / #2713 / #2756）。**または `virtual_trash` がある**（退避先から戻すのでシェルの能力は要らない。#1434） |
+| `Delete` | `trash_paths` が非空（消えた分を捕捉できた）かつ `fs` がごみ箱能力を持つ（シェルのごみ箱、または `supports_trash_restore`＝Google Drive・OneDrive 個人用・Box・Dropbox・MEGA。#2712 / #2713 / #2751 / #2756）。**または `virtual_trash` がある**（退避先から戻すのでシェルの能力は要らない。#1434） |
 | `Copy` / `Move` | 常に `true`（可逆条件を満たしたときだけ構築されるため。`Copy` の条件は宛先の削除が戻せるごみ箱へ入ること＝`restores_deleted_items`、#2781） |
 | `SetAttributes` | `items` が非空。逆適用は変えたビットの書き戻しで削除を伴わないため、ごみ箱能力は不要（#939） |
 | `UpdateTimestamps` | `items` が非空**かつ全項目が「変更した種別の旧値」を持つ**（#1621） |
@@ -440,11 +440,11 @@ Redo（再削除）も**単一 FS へ投げる**形なので、代表 1 つを�
 利用者が答える確認は 1 つなので、項目ごとに分けると「元に戻せません」と答えたのに一部だけ戻せる
 （あるいはその逆）ことになる。
 なお登録はされるが、復元の鍵を持てない FS（OneDrive for Business / SharePoint / Seafile / Nextcloud 系
-/ pCloud、および Dropbox のフォルダーを含む削除）の `delete_items` は鍵を捕捉できず空 `Vec` を返すため、
+/ pCloud、および控えの取れない Dropbox のフォルダーを含む削除）の `delete_items` は鍵を捕捉できず空 `Vec` を返すため、
 確定する `Delete` レコードは `trash_paths` が空＝**Undo 不可**（記録のみ）になる。サーバー側の
 ごみ箱から復元できることと、NextFiler の `Z` で戻せることは別物なので混同しないこと。
 
-**Google Drive（#2712）・OneDrive 個人用・Box・Dropbox のファイル（#2713）・MEGA（#2756）は例外で、通常削除が `Z` で
+**Google Drive（#2712）・OneDrive 個人用・Box・Dropbox（ファイル #2713 / フォルダー #2751）・MEGA（#2756）は例外で、通常削除が `Z` で
 戻せる**。ごみ箱送りで**復元の鍵**（`TrashedItem::trash`）が得られるため、`delete_items` は
 `TrashedItem{src: 元パス, trash: 鍵}` を返せて `trash_paths` が埋まり、`supports_trash_restore` を
 宣言していれば可逆になる。鍵は provider ごとに不透明な値で、履歴の照合（等値比較）と `untrash_one` でしか
@@ -456,10 +456,11 @@ Redo（再削除）も**単一 FS へ投げる**形なので、代表 1 つを�
 | OneDrive 個人用 | `DELETE`（削除前に `GET ?$select=id` で item id を控える） | item id | `POST /me/drive/items/{id}/restore`。元の場所に別の項目がいれば呼ばない |
 | Box | `DELETE`（ごみ箱行き） | 入力パス（ID 不変） | `POST /{files\|folders\|web_links}/{id}` |
 | Dropbox（ファイル） | `files/delete_v2`（応答の file id を控える） | `id:...` | `list_revisions` の最新 rev で `files/restore`。元のパスに別の項目がいれば呼ばない |
+| Dropbox（フォルダー） | 削除の**前に** `list_folder {recursive}` で配下のファイル（相対パス・id・rev）と空のフォルダーを控えてから `files/delete_v2`（削除後は中身を列挙できない）。往復の数が 100 を超えるなら控えない | `dbxtree:{控えの JSON}` | 元の場所に控えに無い id のファイル、または控えと別の相対パスに居る控えの id のファイルを含むフォルダーがあれば呼ばない（PR#2786 P2）。足りないファイルを控えた rev で `files/restore`（409 `in_progress` は呼び直さず戻るまで待つ）し、空のフォルダーを `create_folder_v2` で作る |
 | MEGA | `m`（ごみ箱ノードへ） | 削除時の正規の連鎖 `/<連鎖>/<ハンドル>`（ハンドル不変。手前が元の親） | 元の親へ `m`。ツリーを取り直し、元の親の同名・親がごみ箱に居るかを確かめてから |
 
 `CloudProvider::trash_one` は `Result<Option<PathBuf>>` を返し、`None` は「消せたが戻す鍵が無い」
-（Dropbox のフォルダー）。**消せた全項目が鍵を持つときだけ**材料を載せる——一部だけ載せると
+（控えの取れない Dropbox のフォルダー）。**消せた全項目が鍵を持つときだけ**材料を載せる——一部だけ載せると
 `undo_controller::build_delete_record` が鍵の無い項目を記録から落とし、戻せない項目が履歴から黙って消える。
 1 件でも `None` があれば、その削除全体が取り消せない記録になる。`restore_trashed(items: &[TrashedItem], ..)`
 の実績（`TrashRestoreOutcome`）は**鍵で**返す。

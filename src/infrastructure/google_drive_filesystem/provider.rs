@@ -672,6 +672,7 @@ impl CloudProvider for GoogleDriveProvider {
         http: &'a CloudHttp<'a>,
         _src: &'a Path,
         trash: &'a Path,
+        _cancel: Option<&'a AtomicBool>,
     ) -> Result<(), AppError> {
         set_trashed(http, trash, false).await
     }
