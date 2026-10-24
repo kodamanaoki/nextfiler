@@ -614,6 +614,7 @@ impl CloudProvider for DropboxProvider {
         http: &'a CloudHttp<'a>,
         src: &'a Path,
         trash: &'a Path,
+        _cancel: Option<&'a AtomicBool>,
     ) -> Result<(), AppError> {
         let id = trash.to_string_lossy().into_owned();
         if !id.starts_with("id:") {
