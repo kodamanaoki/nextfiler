@@ -1475,7 +1475,10 @@ fn restore_404_with_parent_live_is_gone() {
 #[test]
 fn restore_with_parent_moved_keeps_record() {
     let err = assert_kept(restore_child(None, true));
-    assert!(matches!(&err, AppError::OneDriveError(m) if m.contains("moved")), "{err:?}");
+    assert!(
+        matches!(&err, AppError::OneDriveError(m) if m.contains("moved")),
+        "{err:?}"
+    );
 }
 
 /// 元の親が移動され、旧パスに同名の別フォルダー `OTHER` が居るなら、その中へ戻さない（#2775）。
@@ -1484,7 +1487,10 @@ fn restore_with_parent_moved_keeps_record() {
 #[test]
 fn restore_with_other_folder_at_parent_path_keeps_record() {
     let err = assert_kept(restore_child(Some("OTHER"), true));
-    assert!(matches!(&err, AppError::OneDriveError(m) if m.contains("moved")), "{err:?}");
+    assert!(
+        matches!(&err, AppError::OneDriveError(m) if m.contains("moved")),
+        "{err:?}"
+    );
 }
 
 #[test]
