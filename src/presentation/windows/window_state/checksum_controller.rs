@@ -343,8 +343,8 @@ impl ChecksumController {
     }
 }
 
-/// 書けない理由ごとのトースト。どの形が書けないかを名指しする（トーストは約 27 文字で
-/// 切れるので、ほかの形式の案内は仕様書に置く）。
+/// 書けない理由ごとのトースト。どの形が書けないかを名指しする（トーストは折り返すが読み切れる
+/// 長さに保つので、ほかの形式の案内は仕様書に置く。#2772 より前は約 27 文字で切れた）。
 fn unrepresentable_toast(reason: crate::application::checksum_file::Unrepresentable) -> String {
     use crate::application::checksum_file::Unrepresentable;
     match reason {
@@ -357,7 +357,7 @@ fn unrepresentable_toast(reason: crate::application::checksum_file::Unrepresenta
     }
 }
 
-/// 出力名が置けない理由ごとのトースト（#2664）。名前そのものは載せない（約 27 文字で切れる）。
+/// 出力名が置けない理由ごとのトースト（#2664）。名前そのものは載せない（#2772 より前は約 27 文字で切れた。今は折り返すが、読み切れる長さに保つ）。
 /// ファイルごとのときに「まとめれば作れる」ことは仕様書に置く。
 fn unplaceable_toast(reason: crate::application::checksum_file::UnplaceableOutput) -> String {
     use crate::application::checksum_file::UnplaceableOutput;

@@ -418,7 +418,7 @@ pub fn per_file_output_name(format: ChecksumFormat, file_name: &str) -> String {
 }
 
 /// 出力名が出力先直下の 1 セグメント（[`is_plain_child_name`]）にならない理由（#2664）。
-/// 名前そのものは持たない——トーストは約 27 文字で切れて名前を載せられない。
+/// 名前そのものは持たない——当時のトーストは約 27 文字で切れて名前を載せられなかった（#2772 で折り返すようになったが、判断は変えない）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UnplaceableOutput {
     /// ファイルごとに作るとき、この入力の名前から作る `<名前>.<拡張子>` が名前にならない

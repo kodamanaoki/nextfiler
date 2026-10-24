@@ -3077,7 +3077,7 @@ load 時、ファイル読み込み・TOML パース・デシリアライズの�
 - 失敗を受け取るのは `ConfigRepository::load_reporting`（`(AppConfig, Option<ConfigLoadFailure>)`）
   で、**起動時の 1 回だけ**が使う。`ConfigStore::load` はこれへ委譲しつつ失敗を捨てる——
   読み直しは選択が動くたびにも走るため、都度通知する類のものではない。
-- トーストは幅固定・単一行で、溢れると省略記号に落ちる（[ToastNotification 仕様](../ui/toast_notification.md)）。
+- トーストは幅固定で折り返し、8 行を超えると省略記号に落ちる（[ToastNotification 仕様](../ui/toast_notification.md)）。
   文面は `toast-config-load-failed` の短文に留め、失敗の詳細（`missing field ...` など）は
   warn ログに残す。クリックすると退避先のフォルダーを開く。
 

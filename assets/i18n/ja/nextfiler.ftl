@@ -12,7 +12,7 @@ menu-tags-rules = 自動付与ルール(&R)...
 menu-tags-sweep = 見つからない付与を掃除(&W)...
 menu-tags-empty = タグがありません
 tags-menu-truncated = ほか { $count } 件は表示していません
-# トーストは単一行・末尾省略なので短く保つ（長いと肝心の結論が省略で消える, #652）。
+# トーストは読み切れる長さに保つ（#652 の当時は単一行・末尾省略で、長いと肝心の結論が省略で消えた。今は折り返す, #2772）。
 toast-tags-disabled = タグ機能が無効です（設定 > 表示 > ファイルタグ）
 toast-tags-recycle-bin = ごみ箱の中の項目にはタグを付けられません
 toast-tags-no-target = タグを付ける対象がありません
@@ -177,7 +177,7 @@ toast-user-command-missing-value = { $macro_name } に渡せる対象があり�
 toast-user-command-failed = 外部コマンドを起動できませんでした
 toast-user-command-multi-valued-workdir = 作業ディレクトリの { $macro_name } が複数の項目を指しています
 toast-user-command-unknown-alias = 割り当て先のユーザーコマンドが見つかりません
-# 内蔵コマンドの列（#1536）。トーストは約 27 文字で切れるので短く
+# 内蔵コマンドの列（#1536）。トーストは折り返す（最大 8 行）が、読み切れる長さに短く
 toast-command-sequence-stopped = 手順の実行を止めました
 toast-command-sequence-failed = { $step } が失敗したため中止しました
 toast-command-sequence-cancelled = { $step } が取り消されたため中止しました
@@ -1339,8 +1339,8 @@ error-unknown = 不明なエラーが発生しました: {$message}
 error-internal = 内部エラーが発生しました: {$message}
 error-invalid-file-name = 無効なファイル名です: {$name}
 # 異常名（末尾ピリオド／スペース・裸の予約デバイス名）はごみ箱へ送れない（#1706）。
-# 恒久削除なら消せるので、次の一手をそのまま示す。**モーダルで出す**（トーストは幅 320 論理 px の
-# 単一行で、実機では「Shift+Delete」の途中で切れて次の一手が読めなかった）。
+# 恒久削除なら消せるので、次の一手をそのまま示す。**モーダルで出す**（当時のトーストは幅 320 論理 px の
+# 単一行で、実機では「Shift+Delete」の途中で切れて次の一手が読めなかった。#2772 で折り返すようになった）。
 error-untrashable-name = 次の項目はごみ箱へ送れません: {$names}
     Shift+Delete で完全に削除できます（元に戻せません）。
 # 仮想ごみ箱の上限を超える削除（#1434）。何も削除していない。
@@ -1406,7 +1406,7 @@ error-title-default = エラー
 error-unsupported = サポートされていない操作です。
 # 検索（search://）を実行できない理由（#652）。理由の選択は presentation 側で行い、選んだ文を
 # そのまま差し込む（AppError はキーを 1 つしか持てないため）。
-# トーストは幅 320 論理 px の単一行・末尾省略なので、いずれも全角 18 文字程度に収めること。
+# トーストは幅 320 論理 px に折り返す（最大 8 行）ので、いずれも読み切れる短さ（全角 18 文字程度）に収めること。
 error-search-unsupported = {$message}
 search-unsupported-cloud-content = クラウドでは内容検索を使えません
 # ごみ箱はシェル越しに 1 段だけ列挙する（#1586）。中身も更新日時も取れないため、内容・
@@ -1421,7 +1421,7 @@ search-unsupported-in-not-local = 検索フォルダー（in:）にはローカ�
 # クラウドで除外（`exclude:`）と内容検索を同時に指定した（#1400）。
 search-unsupported-cloud-exclude-content = クラウドでは除外パターン（exclude:）と内容検索を同時に使えません
 error-overwrite-unsupported = 保存先が上書きに対応していないため、{$name} を上書きできません。別名でコピー／移動するか、宛先の項目を先に削除してください。
-# 列挙に対応しないシェル名前空間の項目（#1572）。トーストは末尾省略なので、省略で消えてよい
+# 列挙に対応しないシェル名前空間の項目（#1572）。トーストは折り返して読ませる（8 行を超えた分は省略される）ので、省略で消えてよい
 # 項目名を後ろに置く（理由が先に読めるようにする）。
 error-shell-enum-unsupported = 内容を表示できません: {$name}
 # ごみ箱の項目を開こうとした（#1672）。項目名は載せない——渡ってくるのは `$R02NTE6` という
@@ -2515,7 +2515,7 @@ toast-checksum-create-unsupported = このフォルダーにはチェックサ�
 toast-checksum-create-link = リンクは対象にできません: {$name}
 toast-checksum-verify-unsupported = この場所ではチェックサムファイルで検証できません
 toast-checksum-created = {$count} 個のチェックサムファイルを作成しました
-# SFV は「;」で始まる行をコメントとして読み飛ばす（#1391）。トーストは約 27 文字で切れるので短く。
+# SFV は「;」で始まる行をコメントとして読み飛ばす（#1391）。トーストは折り返す（最大 8 行）が、読み切れる長さに短く。
 toast-checksum-sfv-unrepresentable = 「;」で始まる名前は SFV で書けません
 # SFV にはエスケープが無く、「\」は区切り・改行は行の切れ目・末尾の空白は削れて読まれる（#2628）。
 toast-checksum-sfv-backslash-newline = 「\」か改行を含む名前は SFV で書けません
@@ -2648,7 +2648,7 @@ duplicate-options-error-unreadable-tokens = 値を読めない条件がありま
 toast-update-available = 新しいバージョン {$version} があります（クリックで開く）
 
 # 設定ファイルの読み込み失敗（#1290）
-# トーストは幅固定・単一行で溢れると省略記号になるため短く保つこと。
+# トーストは幅固定で折り返し、8 行を超えると省略記号になるため、読み切れる長さに短く保つこと。
 # 失敗の詳細（missing field ... など）は warn ログ側にある。
 toast-config-load-failed = 設定を読み込めず既定で起動（クリックで開く）
 
@@ -2660,7 +2660,7 @@ jump-list-recent = 最近使った場所
 tray-menu-open = 開く
 tray-menu-new-window = 新しいウィンドウ
 tray-menu-exit = 終了
-# トーストは幅固定・単一行なので短く。理由の詳細は warn ログに残る。
+# トーストは幅固定で折り返すので、読み切れる長さに短く。理由の詳細は warn ログに残る。
 toast-hotkey-register-failed = ホットキー {$chord} を登録できません（他のアプリが使用中）
 toast-hotkey-invalid = 設定のホットキー「{$value}」は使えません
 toast-tray-icon-failed = トレイアイコンを表示できません（トレイへの格納は無効のまま）

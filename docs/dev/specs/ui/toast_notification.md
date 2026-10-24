@@ -65,10 +65,12 @@ pub struct ToastColors {
 | 定数 | 値 | 説明 |
 | --- | --- | --- |
 | `TOAST_WIDTH` | 320px | トースト幅 |
-| `TOAST_HEIGHT` | 56px | トースト高さ |
+| `TOAST_HEIGHT` | 56px | トーストの最小の高さ（文言が 2 行までならこの高さ。3 行目から伸びる） |
 | `TOAST_MARGIN` | 16px | 左端からの余白 |
 | `TOAST_SPACING` | 8px | トースト間の間隔 |
 | `TOAST_ACCENT_WIDTH` | 6px | 左端アクセントバー幅 |
+| `TOAST_TEXT_VERTICAL_PADDING` | 12px | 折り返した文言の上下の余白（2 行 32px + 上下 12px = 最小の高さ 56px） |
+| `TOAST_MAX_TEXT_LINES` | 8 行 | 窓が伸びる上限の行数 |
 | `TOAST_TEXT_LEFT_PADDING` | 16px | 左端〜テキスト左端（= `TOAST_ACCENT_WIDTH` 6px + 余白 10px）。ハイコントラストでは 34px（グリフ左余白 10px + グリフ 16px + 間隔 8px） |
 | `TOAST_TEXT_RIGHT_PADDING` | 10px | テキスト右端の余白 |
 | `TOAST_GLYPH_SIZE` | 16px | ハイコントラストの種別グリフの一辺 |
@@ -78,7 +80,15 @@ pub struct ToastColors {
 
 テキスト左余白は `text_left_padding(high_contrast)` が返します（ハイコントラストではアクセントバーを描かず、その位置にグリフを置くため右へ寄ります）。
 
-メッセージはタイプランプの Caption（Segoe UI Variable Small 12px, #673）で **1 行**に描きます。左右の余白を引いた幅に収まらない場合は折り返さず、`DT_END_ELLIPSIS` で末尾を省略します。トーストは高さ固定（56px）なので、長い文言は途中で切れる前提で組み立てます。
+メッセージはタイプランプの Caption（Segoe UI Variable Small 12px, #673）で、左右の余白を引いた幅の中に折り返して描きます（#2772）。書式は `TOAST_TEXT_FORMAT` で、測る側（`measure_message`）と描く側（`paint_toast`）が同じものを使います。
+
+- `DT_WORDBREAK`: 幅で折り返す。日本語は空白が無くても文字単位で折れる。
+- `DT_EDITCONTROL`: 空白の無い長い語（パス・URL）を幅の中で折る。`DT_WORDBREAK` だけだと語は折れず矩形の右へはみ出す。
+- `DT_NOPREFIX`: 名前の `&` を下線の指示として食わない。
+
+`DT_END_ELLIPSIS` は描く側だけで足します。測る側に付けると、`DT_CALCRECT` が折り返す代わりに省略した形の矩形を返しうるためです。
+
+窓の高さは折り返した文言から決めます。2 行までは最小の高さ（`TOAST_HEIGHT` 56px）、3 行目から 1 行ずつ伸び、`TOAST_MAX_TEXT_LINES`（8 行）で頭打ちです。上下に `TOAST_TEXT_VERTICAL_PADDING` を取り、文字の帯は窓の縦中央に置きます。8 行を超えた分は最終行の末尾が `…` になります。全文は通知履歴（#1411、§10）で読めます。
 
 ---
 
@@ -149,7 +159,7 @@ pub struct ToastColors {
 
 ## 7. スタック表示の仕様
 
-複数のトーストは左下から上へ積み上がります。`show()` 呼び出し時に `active_toasts` 内の破棄済みウィンドウを `IsWindow` で検出して除去し、残存トーストの数に応じて新しいトーストの Y 座標を計算します。
+複数のトーストは左下から上へ積み上がります。`show()` 呼び出し時に `active_toasts` 内の破棄済みウィンドウを `IsWindow` で検出して除去し、残存トーストそれぞれの実際の高さ（`GetWindowRect`）+ 間隔の合計で新しいトーストの Y 座標を計算します（トーストの高さは文言で変わるため、件数 × 固定高では求まりません）。
 
 ```text
 ┌────────────────┐  ← 3枚目（最新）

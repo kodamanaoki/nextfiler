@@ -65,8 +65,9 @@ pub enum NamePatternError {
 /// error: unclosed character class
 /// ```
 ///
-/// これをそのままトーストへ渡すと、固定幅 1 行・末尾省略で描かれるので
-/// `regex parse error:…` で切れ、**理由だけが確実に消える**。行そのものを選び直す。
+/// これをそのままトーストへ渡すと、見出し（`regex parse error:`）・パターン・キャレット行が
+/// 理由の前に並び、肝心の理由が埋もれる（#2772 より前のトーストは固定幅 1 行・末尾省略で、
+/// `regex parse error:…` で切れて**理由だけが消えた**）。理由の行そのものを選び直す。
 fn reason_of(message: &str) -> String {
     message
         .lines()
