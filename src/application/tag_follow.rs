@@ -323,7 +323,11 @@ pub fn relanded_copy_descendants(
     current: &HashMap<PathBuf, Vec<crate::application::job_manager::DescendantLanding>>,
 ) -> Vec<MoveLanding> {
     let mut out = Vec::new();
-    for (top, now) in current {
+    // 頂点のキー順に並べる。`rebase_landing_side` は同じ長さの計画キーなら先に並んだ着地を選ぶので、
+    // `HashMap` の走査順のままだと結果が実行ごとに変わりうる。
+    let mut tops: Vec<(&PathBuf, &Vec<_>)> = current.iter().collect();
+    tops.sort_by(|a, b| a.0.cmp(b.0));
+    for (top, now) in tops {
         let Some(before) = previous.get(top) else {
             continue;
         };

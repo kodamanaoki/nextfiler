@@ -9339,6 +9339,39 @@ mod tests {
         ));
     }
 
+    /// #2781: 前向きのコピーの実績が控えた配下の着地（`descendant_items`）が、成功・途中失敗の
+    /// どちらの記録の `descendant_landings` にも載る。
+    /// 落ちる条件: 記録へ写さない（MEGA へコピー → `Z` → 初回の `Y` で前回の着地が空になり、配下の
+    /// タグが頂点の接頭辞を差し替えただけの実在しないキーへ付く）。
+    #[test]
+    fn copy_record_keeps_forward_descendant_landings() {
+        let landed = HashMap::from([(
+            PathBuf::from("C:\\src\\a.txt"),
+            vec![crate::application::job_manager::DescendantLanding {
+                src: PathBuf::from("C:\\src\\a.txt\\x"),
+                dest: PathBuf::from("/DIRA0001/TOP00001/FIL00001"),
+                rel_dir: vec!["a.txt".to_string()],
+            }],
+        )]);
+        let info = || TransferUndoInfo {
+            descendant_items: landed.clone(),
+            ..clean_info()
+        };
+        let pt = || pending_cross_fs_copy(local_fs(), trash_restorable_cloud_fs());
+        let whole = build_transfer_record(pt(), Some(info()));
+        let partial = build_partial_transfer_record(pt(), Some(info()));
+        for (label, rec) in [("成功", Some(whole)), ("途中失敗", partial)] {
+            let Some(OperationRecord::Copy {
+                descendant_landings,
+                ..
+            }) = rec
+            else {
+                panic!("{label}: Copy が返るべき");
+            };
+            assert_eq!(descendant_landings, landed, "{label}");
+        }
+    }
+
     /// #2781: 削除が恒久になる宛先への途中失敗した copy は記録しない（Undo が恒久削除になる）。
     #[test]
     fn partial_record_copy_into_permanent_delete_fs_is_none() {

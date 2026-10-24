@@ -205,8 +205,8 @@ impl TransferUndoAccumulator {
                 }
                 // 途中まで運んで失敗した項目（#2633）は取り消せる記録に載せない——コピーは宛先に
                 // 残した物の着地を実績に持たず（指せないものは消せない）、移動は出所が残るので
-                // 戻すと衝突する。ただし宛先に残した
-                // 物は実変更なので印だけ立て、Redo の系列を捨てさせる。
+                // 戻すと衝突する。ただし宛先に残した物は実変更なので印だけ立て、Redo の系列を
+                // 捨てさせる。
                 ItemOutcomeKind::Failed { wrote } => {
                     self.clean = false;
                     self.changed_any |= wrote;
