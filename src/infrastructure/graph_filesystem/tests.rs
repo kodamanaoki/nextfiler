@@ -1186,3 +1186,70 @@ fn declares_exclusive_create() {
     let server = Server::new();
     assert!(test_fs(&server.url()).supports_exclusive_create());
 }
+
+// ─── recycleBin の鍵と照合の純関数（#2750）──────────────────────────────────
+
+/// 3 欄（個人用・永続履歴に残る旧形式）と 5 欄の鍵を読み分ける。落ちる条件: 5 欄目を読まない、
+/// または 3 欄の鍵に bin を捏造する実装。
+#[test]
+fn split_trash_key_reads_three_and_five_fields() {
+    let three = split_trash_key(Path::new("ID1|ROOT|a/b.txt"));
+    assert_eq!(three.id, "ID1");
+    assert_eq!(three.parent_id.as_deref(), Some("ROOT"));
+    assert_eq!(three.item_path.as_deref(), Some("a/b.txt"));
+    assert_eq!(three.bin, None);
+
+    let five = split_trash_key(Path::new("ID1|ROOT|a/b.txt|h.sharepoint.com,S,W|R1"));
+    assert_eq!(five.id, "ID1");
+    assert_eq!(five.item_path.as_deref(), Some("a/b.txt"));
+    assert_eq!(
+        five.bin,
+        Some(SiteBinItem {
+            site: "h.sharepoint.com,S,W".to_string(),
+            id: "R1".to_string(),
+        })
+    );
+}
+
+/// drive の webUrl と item_path から `deletedFromLocation` と同じ形（復号済み・先頭 `/` なし）の
+/// 元の親を組む。落ちる条件: `%20` を復号しない、先頭に `/` を残す、項目名を含める、ルート直下で
+/// ライブラリ名の後ろに `/` を足す実装。
+#[test]
+fn deleted_from_location_joins_library_and_parent() {
+    let lib = "https://h/sites/S/Shared%20Documents";
+    assert_eq!(
+        deleted_from_location(lib, "a.txt").as_deref(),
+        Some("sites/S/Shared Documents")
+    );
+    assert_eq!(
+        deleted_from_location(lib, "d/a.txt").as_deref(),
+        Some("sites/S/Shared Documents/d")
+    );
+    assert_eq!(deleted_from_location("https://h/", "a.txt"), None);
+}
+
+/// 削除前に無く、かつ元の親の場所の行だけを返す。落ちる条件: 場所を見ずに新しい行を返す、
+/// 前からある行を場所が一致するだけで返す実装。
+#[test]
+fn new_bin_items_at_requires_matching_location() {
+    let probe = SiteBinProbe {
+        site: "s".to_string(),
+        name: "a.txt".to_string(),
+        location: "p".to_string(),
+        before: ["X".to_string()].into_iter().collect(),
+    };
+    let row = |id: &str, loc: &str| (id.to_string(), Some(loc.to_string()));
+    // 前からある行は場所が一致しても除く。
+    assert!(new_bin_items_at(&probe, &[row("X", "p")]).is_empty());
+    // 新しい行でも場所が違う（または無い）なら除く。
+    assert!(new_bin_items_at(&probe, &[row("R1", "q")]).is_empty());
+    assert!(new_bin_items_at(&probe, &[("R1".to_string(), None)]).is_empty());
+    assert_eq!(
+        new_bin_items_at(&probe, &[row("X", "p"), row("R1", "q"), row("R2", "p")]),
+        vec!["R2".to_string()]
+    );
+    assert_eq!(
+        new_bin_items_at(&probe, &[row("R1", "p"), row("R2", "p")]),
+        vec!["R1".to_string(), "R2".to_string()]
+    );
+}

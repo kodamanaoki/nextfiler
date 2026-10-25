@@ -619,11 +619,16 @@ impl GraphProvider for OneDriveProvider {
         &ctx.item_path
     }
 
-    /// 個人用だけ `POST items/{id}/restore` で戻せる（id 不変・削除時のパスへ。元の親が移動された
-    /// 後は 404。実測 2026-10-21 / 2026-10-24、#2775）。
-    /// 業務用は 400 `notSupported`（#2713）。
+    /// 個人用も業務用も戻せる。個人用は `POST items/{id}/restore`（id 不変・削除時のパスへ。元の親が
+    /// 移動された後は 404。実測 2026-10-21 / 2026-10-24、#2775）。
     fn trashes_restorably(&self) -> bool {
-        self.drive_type == OneDriveType::Personal
+        true
+    }
+
+    /// 業務用は `items/{id}/restore` が 400 `notSupported`（#2713）なので、自分の OneDrive サイトの
+    /// recycleBin（beta）で戻す（#2750）。
+    fn restores_via_site_recycle_bin(&self) -> bool {
+        self.drive_type == OneDriveType::Business
     }
 
     /// OneDrive の `content_root` は ctx を使わない。

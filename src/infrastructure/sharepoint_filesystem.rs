@@ -103,6 +103,15 @@ impl GraphProvider for SharePointProvider {
         &ctx.item_path
     }
 
+    /// サイトの recycleBin（beta）で戻す（#2750。`items/{id}/restore` は 400 `notSupported`）。
+    fn trashes_restorably(&self) -> bool {
+        true
+    }
+
+    fn restores_via_site_recycle_bin(&self) -> bool {
+        true
+    }
+
     fn content_root(fs: &GraphFileSystem<Self>, ctx: &Self::Ctx) -> String {
         format!("{}/drives/{}", fs.base_url, ctx.drive_id)
     }

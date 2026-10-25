@@ -4440,7 +4440,8 @@ fn build_transfer_record(
     } else {
         // copy の Undo は生成した dest を宛先 FS のごみ箱へ送るだけで、出所を要さない（#2781）。
         // 要件は宛先の削除がごみ箱送りであること——シェルのごみ箱（ローカル）か、戻せるサーバー
-        // 側ごみ箱（Google Drive・OneDrive 個人用・Box・Dropbox・MEGA）。削除が恒久になる宛先
+        // 側ごみ箱（Google Drive・OneDrive 個人用・業務用・SharePoint（#2750）・Box・Dropbox・MEGA）。
+        // 削除が恒久になる宛先
         // （SFTP / FTP / WebDAV / S3 / WPD）は非可逆のまま。`supports_permanent_delete` では
         // 判定しない——既定の `false` は「保証できない」で、恒久削除の WPD も `false` を返す。
         // 仮想ごみ箱（#1434）も使わない（`request_delete_items` が Undo の削除を退避しない理由）。
