@@ -346,8 +346,9 @@ UI スレッドを待たせないこと。
 - `supports_trash_restore()` / `restore_trashed(items: &[TrashedItem], names, ..)`（#2712 / #2713 / #2756、既定
   `false` / 未対応エラー）— 通常削除でサーバー側ごみ箱へ送った項目を Undo で元へ戻せるか。宣言してよい
   のは、ごみ箱送りの結果から**戻す鍵（`TrashedItem::trash`）を得られる** FS だけ（Google Drive・Box・
-  OneDrive 個人用・Dropbox・MEGA。業務用 OneDrive / SharePoint は restore が 400 `notSupported` なので
-  宣言しない。Dropbox のフォルダーは `files/restore` が rev 必須で削除後は中身を列挙できないため、削除前に
+  OneDrive 個人用・Dropbox・MEGA。業務用 OneDrive / SharePoint は `items/{id}/restore` が 400 `notSupported` なので、
+  サイトの recycleBin（Graph beta）で戻す。削除の前後の一覧の差から鍵を取れた削除だけが Undo でき、取れなければ
+  その削除は鍵なし＝Undo 不可。#2750。Dropbox のフォルダーは `files/restore` が rev 必須で削除後は中身を列挙できないため、削除前に
   控えた配下を鍵にする（#2751）。控えが取れない（大きすぎる・列挙に失敗した）フォルダーは鍵なし）。
   宣言した FS は `delete_items` が `TrashedItem{src: 元パス, trash: 鍵}` を返す（鍵が元パスと同じとは限らない。
   **消せた全項目が鍵を持つときだけ**返し、1 件でも鍵が無ければ材料なし）。`restore_trashed` の `src` は
