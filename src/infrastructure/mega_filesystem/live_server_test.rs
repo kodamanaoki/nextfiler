@@ -516,3 +516,118 @@ fn live_tree_refetch_after_ttl_sees_other_changes() {
         "TTL 後の取り直しで変更が見える"
     );
 }
+
+// ─── sc（アクションパケット。#2757）の実測プローブ ──────────────────
+
+/// パケットの要約（暗号文・鍵は出さない）。
+fn summarize_packet(packet: &serde_json::Value) -> String {
+    let kind = packet["a"].as_str().unwrap_or("?");
+    let mut keys: Vec<&str> = packet
+        .as_object()
+        .map(|o| o.keys().map(String::as_str).collect())
+        .unwrap_or_default();
+    keys.sort();
+    let mut out = format!("{kind} keys={keys:?}");
+    if let Some(n) = packet["n"].as_str() {
+        out.push_str(&format!(" n={n}"));
+    }
+    if let Some(m) = packet.get("m") {
+        out.push_str(&format!(" m={m}"));
+    }
+    for list in ["f", "f2"] {
+        if let Some(nodes) = packet["t"][list].as_array() {
+            let shown: Vec<String> = nodes
+                .iter()
+                .map(|n| {
+                    format!(
+                        "{}<-{} t{}",
+                        n["h"].as_str().unwrap_or("?"),
+                        n["p"].as_str().unwrap_or(""),
+                        n["t"]
+                    )
+                })
+                .collect();
+            out.push_str(&format!(" t.{list}={shown:?}"));
+        }
+    }
+    out
+}
+
+/// `sn` から追いつくまで sc を引き、各応答の所要時間と中身の要約を出す。最後の `sn` を返す。
+fn drain_sc(fs: &MegaFileSystem, mut sn: String, label: &str) -> String {
+    use crate::infrastructure::async_utils::block_on_async;
+    use crate::infrastructure::mega_filesystem::client::ActionFetch;
+    for round in 0..10 {
+        let started = std::time::Instant::now();
+        let fetched = block_on_async(fs.client().fetch_actions(&sn, None))
+            .and_then(|r| r)
+            .unwrap_or_else(|e| panic!("sc ({label}): {e}"));
+        let elapsed = started.elapsed();
+        let ActionFetch::Batch(batch) = fetched else {
+            panic!("sc ({label}): resync requested");
+        };
+        eprintln!(
+            "[sc {label} #{round}] {elapsed:?} packets={} ir={} w={} sn={:?}",
+            batch.packets.len(),
+            batch.incomplete,
+            batch.wait_url.is_some(),
+            batch.sn
+        );
+        for packet in &batch.packets {
+            eprintln!("    {}", summarize_packet(packet));
+        }
+        if let Some(next) = batch.sn {
+            sn = next;
+        }
+        if batch.wait_url.is_some() || (!batch.incomplete && batch.packets.is_empty()) {
+            break;
+        }
+    }
+    sn
+}
+
+/// sc の応答の形と時間を実測する（自分の操作のエコーを含む）。値は `--nocapture` で読む。
+#[test]
+#[ignore]
+fn live_sc_probe_packet_shapes() {
+    use crate::infrastructure::async_utils::block_on_async;
+    let fs = live_or_skip!();
+    let work = WorkDir::create(&fs, "scprobe");
+    let started = std::time::Instant::now();
+    let raw = block_on_async(fs.client().fetch_nodes(None))
+        .and_then(|r| r)
+        .expect("f");
+    eprintln!("[f] {:?} nodes={}", started.elapsed(), raw.nodes.len());
+    let mut sn = drain_sc(&fs, raw.sn, "caught-up");
+    sn = drain_sc(&fs, sn, "caught-up-again");
+
+    let a = mkdir(&fs, &work.path, "a");
+    let b = mkdir(&fs, &work.path, "b");
+    mkdir(&fs, &a, "child");
+    sn = drain_sc(&fs, sn, "mkdir a, b, a/child");
+
+    writable(&fs).rename(&b, "b2", None).expect("rename");
+    sn = drain_sc(&fs, sn, "rename b -> b2");
+
+    let b2 = work.item("b2").path;
+    mv(&fs, std::slice::from_ref(&a), &b2, OverwriteChoice::Overwrite).expect("move");
+    sn = drain_sc(&fs, sn, "move a (with child) into b2");
+
+    let file = work.path.join("f.bin");
+    write_file(&fs, &file, b"v1", true);
+    sn = drain_sc(&fs, sn, "upload f.bin");
+    let file = work.item("f.bin").path;
+    write_file(&fs, &file, b"v2", true);
+    sn = drain_sc(&fs, sn, "overwrite f.bin");
+
+    let file = work.item("f.bin").path;
+    writable(&fs)
+        .delete_items(std::slice::from_ref(&file), None, None, None, None)
+        .expect("trash");
+    sn = drain_sc(&fs, sn, "trash f.bin");
+
+    writable(&fs)
+        .delete_items_permanently(std::slice::from_ref(&b2), None, None, None, None)
+        .expect("permanent delete");
+    drain_sc(&fs, sn, "permanently delete b2");
+}

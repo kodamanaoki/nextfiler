@@ -28,6 +28,7 @@ pub const API_EINTERNAL: i64 = -1;
 pub const API_EARGS: i64 = -2;
 pub const API_EAGAIN: i64 = -3;
 pub const API_ERATELIMIT: i64 = -4;
+pub const API_ETOOMANY: i64 = -6;
 pub const API_ENOENT: i64 = -9;
 pub const API_EACCESS: i64 = -11;
 pub const API_EEXIST: i64 = -12;

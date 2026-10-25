@@ -923,6 +923,121 @@ async fn fetch_nodes_sends_f_and_parses_the_node_list() {
     assert_eq!(fetch.nodes[1].ts, 7);
 }
 
+// ─── sc（アクションパケット。#2757） ─────────────────────────────────
+
+const SC_PATH: &str = r"^/sc\?sn=SN123&sid=SIDXXXXX$";
+
+#[tokio::test]
+async fn fetch_actions_reads_packets_sn_and_ir() {
+    let mut server = Server::new_async().await;
+    let m = server
+        .mock("POST", Matcher::Regex(SC_PATH.to_string()))
+        // 本文は空（SDK の sc は本文を送らない）。
+        .match_body(Matcher::Exact(String::new()))
+        .with_body(r#"{"a":[{"a":"d","n":"AAAAAAAA"},{"a":"u","n":"BBBBBBBB"}],"ir":1,"sn":"SN124"}"#)
+        .expect(1)
+        .create_async()
+        .await;
+    let client = client_for(&server);
+    client.set_session(session_with_sid());
+    let ActionFetch::Batch(batch) = client.fetch_actions("SN123", None).await.unwrap() else {
+        panic!("a batch is expected");
+    };
+    m.assert_async().await;
+    assert_eq!(batch.packets.len(), 2);
+    assert_eq!(batch.packets[0]["a"], "d");
+    assert_eq!(batch.sn.as_deref(), Some("SN124"));
+    assert!(batch.incomplete, "ir:1 は続きがある印");
+    assert_eq!(batch.wait_url, None);
+}
+
+#[tokio::test]
+async fn fetch_actions_reads_the_caught_up_shape() {
+    let mut server = Server::new_async().await;
+    let _m = server
+        .mock("POST", Matcher::Regex(SC_PATH.to_string()))
+        .with_body(r#"{"w":"https://w.example/wsc/XYZ","sn":"SN123"}"#)
+        .create_async()
+        .await;
+    let client = client_for(&server);
+    client.set_session(session_with_sid());
+    let ActionFetch::Batch(batch) = client.fetch_actions("SN123", None).await.unwrap() else {
+        panic!("a batch is expected");
+    };
+    assert!(batch.packets.is_empty());
+    assert_eq!(batch.wait_url.as_deref(), Some("https://w.example/wsc/XYZ"));
+    assert!(!batch.incomplete);
+}
+
+#[tokio::test]
+async fn fetch_actions_etoomany_requests_resync() {
+    let mut server = Server::new_async().await;
+    let _m = server
+        .mock("POST", Matcher::Regex(SC_PATH.to_string()))
+        .with_body("-6")
+        .expect(1)
+        .create_async()
+        .await;
+    let client = client_for(&server);
+    client.set_session(session_with_sid());
+    assert_eq!(
+        client.fetch_actions("SN123", None).await.unwrap(),
+        ActionFetch::Resync
+    );
+}
+
+#[tokio::test]
+async fn fetch_actions_esid_is_unauthorized() {
+    let mut server = Server::new_async().await;
+    let _m = server
+        .mock("POST", Matcher::Regex(SC_PATH.to_string()))
+        .with_body("-15")
+        .expect(1)
+        .create_async()
+        .await;
+    let client = client_for(&server);
+    client.set_session(session_with_sid());
+    assert!(matches!(
+        client.fetch_actions("SN123", None).await,
+        Err(AppError::Unauthorized)
+    ));
+}
+
+#[tokio::test]
+async fn fetch_actions_retries_eagain_then_reads_the_batch() {
+    let mut server = Server::new_async().await;
+    let first = server
+        .mock("POST", Matcher::Regex(SC_PATH.to_string()))
+        .with_body("-3")
+        .expect(1)
+        .create_async()
+        .await;
+    let second = server
+        .mock("POST", Matcher::Regex(SC_PATH.to_string()))
+        .with_body(r#"{"a":[],"sn":"SN125"}"#)
+        .expect(1)
+        .create_async()
+        .await;
+    let client = client_for(&server);
+    client.set_session(session_with_sid());
+    let ActionFetch::Batch(batch) = client.fetch_actions("SN123", None).await.unwrap() else {
+        panic!("a batch is expected");
+    };
+    first.assert_async().await;
+    second.assert_async().await;
+    assert_eq!(batch.sn.as_deref(), Some("SN125"));
+}
+
+#[tokio::test]
+async fn fetch_actions_without_a_session_does_not_send() {
+    let server = Server::new_async().await;
+    let client = client_for(&server);
+    assert!(matches!(
+        client.fetch_actions("SN123", None).await,
+        Err(AppError::Unauthorized)
+    ));
+}
+
 #[tokio::test]
 async fn node_commands_send_the_sdk_shapes() {
     let mut server = Server::new_async().await;

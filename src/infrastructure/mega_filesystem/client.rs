@@ -39,7 +39,8 @@ use super::crypto::{
     utf8_to_a32_for_js,
 };
 use super::error::{
-    API_EMFAREQUIRED, API_ENOENT, API_EOVERQUOTA, MegaApiError, map_api_error, map_http_status,
+    API_EAGAIN, API_EMFAREQUIRED, API_ENOENT, API_EOVERQUOTA, API_ERATELIMIT, API_ETOOMANY,
+    MegaApiError, map_api_error, map_http_status,
     map_reqwest_error, transfer_quota_error,
 };
 use super::hashcash;
@@ -253,6 +254,29 @@ pub struct RawFetch {
     pub nodes: Vec<RawNode>,
     /// サーバー側の状態の通し番号（`sn`）。
     pub sn: String,
+}
+
+/// `sc`（アクションパケット）の応答 1 本（#2757）。解釈（ツリーへの適用）は `tree.rs`。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RawActions {
+    /// アクションパケット（`a`）。配列の順に適用する。
+    pub packets: Vec<Value>,
+    /// この応答を適用し終えた後の通し番号（`sn`）。無ければ据え置き。
+    pub sn: Option<String>,
+    /// 待ち URL（`w`）。サーバーに溜まったパケットを出し切った（追いついた）印。
+    pub wait_url: Option<String>,
+    /// 小分けの配信中で、まだ続きがある（`ir: 1`）。
+    pub incomplete: bool,
+}
+
+/// [`MegaClient::fetch_actions`] の結果。
+#[derive(Debug, Clone, PartialEq)]
+pub enum ActionFetch {
+    /// パケットの一束。
+    Batch(RawActions),
+    /// `sn` が古すぎて差分を出せない（`-6` ETOOMANY）。`f` から取り直す必要がある
+    /// （SDK `handleScErrorInSuccessState`）。
+    Resync,
 }
 
 /// ダウンロードの取得結果。
@@ -878,6 +902,99 @@ impl MegaClient {
             .collect();
         let sn = str_field(&response, "sn").unwrap_or_default().to_string();
         Ok(RawFetch { nodes, sn })
+    }
+
+    /// `sn` より後のアクションパケットを取る（`POST {base}/sc?sn=<sn>&sid=<sid>`、本文は空。#2757）。
+    ///
+    /// SDK（`MegaClient::exec` の sc 送出・`procsc`）と同じく、応答は `{"a": [...], "sn": ..,
+    /// "w": .., "ir": 1}` の形のオブジェクト。負数 1 つの応答は: `-6`（ETOOMANY＝`sn` が古すぎる）は
+    /// [`ActionFetch::Resync`]、`-3` / `-4`・HTTP 500・接続失敗は `cs` と同じ方針で再送、
+    /// それ以外は [`map_api_error`]（`-15` は `Unauthorized`）。PoW（402）は sc では求められない
+    /// （SDK の sc 経路に処理が無い）ので、来たら失敗にする。
+    pub async fn fetch_actions(
+        &self,
+        sn: &str,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<ActionFetch> {
+        let sid = self.current_sid().ok_or(AppError::Unauthorized)?;
+        let url = format!("{}/sc?sn={sn}&sid={sid}", self.api_base);
+        let mut failures = 0u32;
+        loop {
+            check_cancel(cancel)?;
+            let request = self
+                .http
+                .post(&url)
+                .header(CONTENT_TYPE, "application/json");
+            let exchange = async {
+                let response = request.send().await?;
+                let status = response.status();
+                let text = response.text().await?;
+                Ok::<_, reqwest::Error>((status, text))
+            };
+            let (status, text) = match with_cancel(exchange, cancel).await? {
+                Ok(done) => done,
+                Err(error) => {
+                    failures += 1;
+                    if failures >= self.policy.max_attempts {
+                        return Err(map_reqwest_error(error, "MEGA sc"));
+                    }
+                    sleep_cancellable(self.policy.backoff(failures), cancel).await?;
+                    continue;
+                }
+            };
+            if status.as_u16() == 500 {
+                failures += 1;
+                if failures >= self.policy.max_attempts {
+                    return Err(AppError::MegaError(format!(
+                        "MEGA sc: HTTP {status} (gave up after {failures} attempts)"
+                    )));
+                }
+                sleep_cancellable(self.policy.backoff(failures), cancel).await?;
+                continue;
+            }
+            if !status.is_success() {
+                return Err(map_http_status(status, None, "MEGA sc"));
+            }
+            let value: Value =
+                serde_json::from_str(text.trim()).map_err(|_| invalid("sc: response is not JSON"))?;
+            match value {
+                Value::Number(number) => {
+                    let code = number
+                        .as_i64()
+                        .ok_or_else(|| invalid("sc: response is not an integer"))?;
+                    match code {
+                        API_ETOOMANY => return Ok(ActionFetch::Resync),
+                        API_EAGAIN | API_ERATELIMIT => {
+                            failures += 1;
+                            if failures >= self.policy.max_attempts {
+                                return Err(map_api_error(code, "sc"));
+                            }
+                            let mut wait = self.policy.backoff(failures);
+                            if code == API_ERATELIMIT {
+                                wait = wait.max(self.policy.ratelimit_min);
+                            }
+                            sleep_cancellable(wait, cancel).await?;
+                        }
+                        c if c < 0 => return Err(map_api_error(c, "sc")),
+                        _ => return Err(invalid("sc: response is a non-negative integer")),
+                    }
+                }
+                Value::Object(_) => {
+                    let packets = match value.get("a") {
+                        None | Some(Value::Null) => Vec::new(),
+                        Some(Value::Array(items)) => items.clone(),
+                        Some(_) => return Err(invalid("sc: `a` is not an array")),
+                    };
+                    return Ok(ActionFetch::Batch(RawActions {
+                        packets,
+                        sn: str_field(&value, "sn").map(str::to_string),
+                        wait_url: str_field(&value, "w").map(str::to_string),
+                        incomplete: value.get("ir").and_then(Value::as_i64) == Some(1),
+                    }));
+                }
+                _ => return Err(invalid("sc: response is neither an object nor an integer")),
+            }
+        }
     }
 
     /// ダウンロード URL を得る（`g`: `g` = 1, `n`, `ssl` = 2。`v` は付けない＝URL 1 本）。
