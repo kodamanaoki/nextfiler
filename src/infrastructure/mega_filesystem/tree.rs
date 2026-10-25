@@ -216,16 +216,20 @@ pub struct MegaTree {
     /// 旧ノードは一覧から消えるが、書き込み前に組んだ境界パスは旧ハンドルのまま使われ続ける
     /// （PR#2754 レビュー P2）。ツリーを取り直しても失われないよう FS 側が引き継ぐ。
     successors: HashMap<String, String>,
-    /// 取得時のサーバー状態の通し番号。
+    /// ツリーが反映しているサーバー状態の通し番号（`f` の応答で始まり、`sc` の適用で進む。#2757）。
     pub sn: String,
-    /// 取得した時刻（キャッシュの鮮度判断用）。
-    pub fetched_at: Instant,
+    /// サーバーに最後に追いついた時刻（`f` の取得、または `sc` で出し切った時刻）。退避路の TTL の起点。
+    pub synced_at: Instant,
+    /// 最後に追いつこうとした時刻（成否を問わない）。`sc` を引く間隔の起点で、失敗が続いても
+    /// アクセスのたびに再送の待ちを重ねないためにある。
+    pub checked_at: Instant,
 }
 
 impl MegaTree {
     /// `f` の応答からツリーを作る。自分のユーザーハンドルの鍵だけを使い、共有ノードの鍵は対象外
     /// （`key` が `None` になる）。44 文字超の鍵は `session.rsa` があれば RSA で復号する。
     pub fn from_fetch(raw: RawFetch, session: &MegaSession) -> MegaTree {
+        let now = Instant::now();
         let mut tree = MegaTree {
             nodes: HashMap::with_capacity(raw.nodes.len()),
             children: HashMap::new(),
@@ -234,7 +238,8 @@ impl MegaTree {
             rubbish: None,
             successors: HashMap::new(),
             sn: raw.sn,
-            fetched_at: Instant::now(),
+            synced_at: now,
+            checked_at: now,
         };
         tree.insert_raw_nodes(&raw.nodes, session);
         tree

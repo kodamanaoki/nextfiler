@@ -934,7 +934,9 @@ async fn fetch_actions_reads_packets_sn_and_ir() {
         .mock("POST", Matcher::Regex(SC_PATH.to_string()))
         // 本文は空（SDK の sc は本文を送らない）。
         .match_body(Matcher::Exact(String::new()))
-        .with_body(r#"{"a":[{"a":"d","n":"AAAAAAAA"},{"a":"u","n":"BBBBBBBB"}],"ir":1,"sn":"SN124"}"#)
+        .with_body(
+            r#"{"a":[{"a":"d","n":"AAAAAAAA"},{"a":"u","n":"BBBBBBBB"}],"ir":1,"sn":"SN124"}"#,
+        )
         .expect(1)
         .create_async()
         .await;

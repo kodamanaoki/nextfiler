@@ -156,6 +156,22 @@ pub fn decrypt_at(at: &str, key: &[u8; 16]) -> Value {
 /// 送られたコマンド（`cs` の本文の配列の先頭）の記録。
 pub type Log = Arc<Mutex<Vec<Value>>>;
 
+/// `sc` のパス（#2757）。
+pub const SC_PATH: &str = r"^/sc\?sn=[^&]*&sid=.*$";
+
+/// 追いついた状態の `sc` の応答（実測の形: `w` だけで `sn` は無い）。
+pub const SC_CAUGHT_UP: &str = r#"{"w":"https://w.example/wsc/0"}"#;
+
+/// `sc` のモックの台本。`responses` を先頭から返し、尽きたら [`SC_CAUGHT_UP`]。
+#[derive(Default)]
+pub struct ScScript {
+    pub responses: std::collections::VecDeque<String>,
+    /// 受けた要求の `sn`（順に）。
+    pub queries: Vec<String>,
+    /// 応答を返す直前に呼ぶ（応答待ちの間に起きたことを模す）。
+    pub before_respond: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
 fn command_of(request: &mockito::Request) -> Option<Value> {
     let body = request.body().ok()?;
     serde_json::from_slice::<Value>(body)
@@ -174,6 +190,8 @@ fn is_command(request: &mockito::Request, name: &str) -> bool {
 pub struct Mega {
     pub server: ServerGuard,
     pub log: Log,
+    /// `sc` の台本と記録。
+    pub sc: Arc<Mutex<ScScript>>,
     /// 生かしておくモック（`f` 以外）。
     _keep: Vec<Mock>,
     fetch: Mock,
@@ -224,12 +242,51 @@ impl Mega {
                     .into_bytes()
             })
             .create();
+        let sc: Arc<Mutex<ScScript>> = Arc::default();
+        let sc_state = sc.clone();
+        let sc_mock = server
+            .mock("POST", Matcher::Regex(SC_PATH.into()))
+            .with_body_from_request(move |r| {
+                let sn = r
+                    .path_and_query()
+                    .split_once("sn=")
+                    .and_then(|(_, rest)| rest.split('&').next())
+                    .unwrap_or_default()
+                    .to_string();
+                let hook = {
+                    let mut script = sc_state.lock().unwrap();
+                    script.queries.push(sn);
+                    script.before_respond.clone()
+                };
+                if let Some(hook) = hook {
+                    hook();
+                }
+                sc_state
+                    .lock()
+                    .unwrap()
+                    .responses
+                    .pop_front()
+                    .unwrap_or_else(|| SC_CAUGHT_UP.to_string())
+                    .into_bytes()
+            })
+            .create();
         Self {
             server,
             log,
-            _keep: vec![other],
+            sc,
+            _keep: vec![other, sc_mock],
             fetch,
         }
+    }
+
+    /// `sc` の応答を台本の末尾に足す。
+    pub fn push_sc(&self, body: impl Into<String>) {
+        self.sc.lock().unwrap().responses.push_back(body.into());
+    }
+
+    /// これまでに受けた `sc` の要求の `sn`。
+    pub fn sc_queries(&self) -> Vec<String> {
+        self.sc.lock().unwrap().queries.clone()
     }
 
     pub fn client(&self) -> Arc<MegaClient> {

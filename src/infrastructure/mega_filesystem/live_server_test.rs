@@ -610,7 +610,13 @@ fn live_sc_probe_packet_shapes() {
     sn = drain_sc(&fs, sn, "rename b -> b2");
 
     let b2 = work.item("b2").path;
-    mv(&fs, std::slice::from_ref(&a), &b2, OverwriteChoice::Overwrite).expect("move");
+    mv(
+        &fs,
+        std::slice::from_ref(&a),
+        &b2,
+        OverwriteChoice::Overwrite,
+    )
+    .expect("move");
     sn = drain_sc(&fs, sn, "move a (with child) into b2");
 
     let file = work.path.join("f.bin");

@@ -40,8 +40,7 @@ use super::crypto::{
 };
 use super::error::{
     API_EAGAIN, API_EMFAREQUIRED, API_ENOENT, API_EOVERQUOTA, API_ERATELIMIT, API_ETOOMANY,
-    MegaApiError, map_api_error, map_http_status,
-    map_reqwest_error, transfer_quota_error,
+    MegaApiError, map_api_error, map_http_status, map_reqwest_error, transfer_quota_error,
 };
 use super::hashcash;
 use crate::domain::error::AppError;
@@ -955,8 +954,8 @@ impl MegaClient {
             if !status.is_success() {
                 return Err(map_http_status(status, None, "MEGA sc"));
             }
-            let value: Value =
-                serde_json::from_str(text.trim()).map_err(|_| invalid("sc: response is not JSON"))?;
+            let value: Value = serde_json::from_str(text.trim())
+                .map_err(|_| invalid("sc: response is not JSON"))?;
             match value {
                 Value::Number(number) => {
                     let code = number
