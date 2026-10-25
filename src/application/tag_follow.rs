@@ -1163,8 +1163,11 @@ struct RemovedSourceForgets {
 /// として既に動いている（`Moved`）か、残っていれば後始末が失敗してここへ来ない。
 ///
 /// 区間（`tag_spans`、#2496）は実績の項目と 1 対 1 で、合計が変更列の長さに一致しなければ記録が
-/// 区切りを失う。そこで、**そのフォルダーの配下にあった最初の項目**の区間へ足す——部分的な Undo で
-/// その項目が戻れば、戻し転送がフォルダーを作り直す（`ensure_dest_subdir`）。配下を通る項目が
+/// 区切りを失う。そこで、**そのフォルダーの配下にあった項目すべて**の区間へ同じ変更を 1 件ずつ
+/// 足す——部分的な Undo で配下の**どれか 1 つ**が戻れば、戻し転送がフォルダーを作り直す
+/// （`ensure_dest_subdir`）ので、その項目の区間の打ち消しがタグを戻す（1 つの項目にだけ足すと、
+/// その項目を［スキップ］して別の子だけ戻したときに作り直した親へタグが戻らない。PR#2793
+/// レビュー P2）。重ねて当てても結果は同じ（落とす・戻すはどちらも冪等）。配下を通る項目が
 /// 無いフォルダー（元から空だった・一覧が所在を載せていて居場所を導けない）は Undo で作り直され
 /// ないので、記録に積むと打ち消し（`Copied`）が実体の無いキーへタグを戻して残骸を再生する。
 /// それらは `unanchored` へ分け、前向きでだけ当てる（[`TagFollowPlan::unrecorded_changes`]）。
@@ -1189,20 +1192,26 @@ fn removed_source_forgets(
             continue;
         }
         let change = TagKeyChange::Forgotten { key, tags };
-        let anchor = info
+        let under: Vec<usize> = info
             .items
             .iter()
             .zip(&info.item_src_fs)
-            .position(|((src, _), fs)| {
+            .enumerate()
+            .filter(|(_, ((src, _), fs))| {
                 is_same_filesystem(fs.0.as_ref(), removed.fs.0.as_ref())
                     && info
                         .descended_placements
                         .get(src)
                         .is_some_and(|p| placed_under(p, removed))
-            });
-        match anchor {
-            Some(i) => out.anchored.entry(i).or_default().push(change),
-            None => out.unanchored.push(change),
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if under.is_empty() {
+            out.unanchored.push(change);
+            continue;
+        }
+        for i in under {
+            out.anchored.entry(i).or_default().push(change.clone());
         }
     }
     out
@@ -3160,12 +3169,13 @@ mod tests {
         }
     }
 
-    /// #2784: 消えたフォルダーの変更は、同じトップレベル項目から展開した最初の項目の区間へ数える
-    /// ——区間の合計が変更列の長さと一致しないと、記録が項目ごとの区切り（#2496）を失う。
+    /// #2784: 消えたフォルダーの変更は、その配下にあった項目すべての区間へ数える——区間の合計が
+    /// 変更列の長さと一致しないと記録が項目ごとの区切り（#2496）を失い、1 つの項目にだけ数えると
+    /// その項目を［スキップ］した部分的な Undo で作り直した親へタグが戻らない（PR#2793 レビュー P2）。
     ///
-    /// 落ちる条件: フォルダーの変更をどの区間にも数えない／別の項目の区間へ数える。
+    /// 落ちる条件: フォルダーの変更をどの区間にも数えない／配下でない項目へ数える／配下の一部にしか数えない。
     #[test]
-    fn removed_folder_forgets_are_counted_in_the_span_of_an_item_under_it() {
+    fn removed_folder_forgets_are_counted_in_the_spans_of_every_item_under_it() {
         let (store, red, _) = store_with(&[
             &url(r"C:\p\Sub"),
             &url(r"C:\p\Sub\S"),
@@ -3191,14 +3201,15 @@ mod tests {
                     tags: vec![red.clone()],
                 },
                 forgotten(r"C:\p\Sub\S"),
+                forgotten(r"C:\p\Sub"),
             ],
-            "起点 Sub は先頭の a.txt の区間、S は配下の b.txt の区間"
+            "起点 Sub は配下の a.txt・b.txt 両方の区間、S は配下の b.txt の区間"
         );
         assert_eq!(
             spans,
             vec![
                 (PathBuf::from(r"C:\p\Sub\a.txt"), 1),
-                (PathBuf::from(r"C:\p\Sub\S\b.txt"), 2),
+                (PathBuf::from(r"C:\p\Sub\S\b.txt"), 3),
             ]
         );
         assert!(plan.unrecorded_changes(&store, Some(&info)).is_empty());
