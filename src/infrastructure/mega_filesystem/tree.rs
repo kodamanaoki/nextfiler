@@ -439,6 +439,135 @@ impl MegaTree {
         node.attributes = Some(attributes);
         true
     }
+
+    // ─── アクションパケット（sc。#2757） ─────────────────────────────
+
+    /// `sc` のアクションパケットの一束を配列の順に適用し、`new_sn` があれば通し番号を進める
+    /// （SDK `procsc` → `sc_newnodes` / `sc_updatenode` / `sc_deltree`）。
+    ///
+    /// - `t`（`t.f` と版の `t.f2`）: 未知のハンドルは加える。既知のハンドルは**親の付け替えだけ**で、
+    ///   属性は上書きしない（鍵が無いノードに限り作り直す）。自分の操作もエコーとして届くので、
+    ///   作成の直後に改名したノードの `t` が名前を巻き戻さないようにするため。
+    /// - `u`: 属性 `at` を復号して名前・更新時刻を、`ts` を作成時刻へ反映する。手元に無いノードは無視。
+    /// - `d`: 削除の**予定**に入れるだけで、実際に外すのは一束の終わり。移動は `d`（`m: 1`）の直後に
+    ///   移動した部分木全体の `t` が来る形で届く（実測）ので、その `t` で予定から外れれば消えない。
+    /// - それ以外（`ua` / `fa` / `ph` / `s` / `s2` / `k` …）はツリーの形に関わらないので読み飛ばす。
+    ///
+    /// 同じ束を二度適用しても結果は変わらない（取り直しと差分が重なっても壊れない）。
+    pub fn apply_actions(
+        &mut self,
+        packets: &[Value],
+        new_sn: Option<String>,
+        session: &MegaSession,
+    ) -> ApplySummary {
+        let mut summary = ApplySummary::default();
+        let mut doomed: Vec<String> = Vec::new();
+        for packet in packets {
+            match packet.get("a").and_then(Value::as_str) {
+                Some("t") => {
+                    for list in ["f", "f2"] {
+                        let Some(items) = packet["t"].get(list).and_then(Value::as_array) else {
+                            continue;
+                        };
+                        for raw in items.iter().filter_map(RawNode::from_value) {
+                            doomed.retain(|h| *h != raw.h);
+                            self.apply_new_node(&raw, session, &mut summary);
+                        }
+                    }
+                }
+                Some("u") => {
+                    if self.apply_update(packet, session) {
+                        summary.updated += 1;
+                    }
+                }
+                Some("d") => {
+                    if let Some(handle) = packet.get("n").and_then(Value::as_str)
+                        && self.nodes.contains_key(handle)
+                        && !doomed.iter().any(|h| h == handle)
+                    {
+                        doomed.push(handle.to_string());
+                    }
+                }
+                _ => summary.ignored += 1,
+            }
+        }
+        for handle in doomed {
+            summary.removed += self.remove_subtree(&handle);
+        }
+        if let Some(sn) = new_sn {
+            self.sn = sn;
+        }
+        summary
+    }
+
+    /// `t` のノード 1 つ。
+    fn apply_new_node(&mut self, raw: &RawNode, session: &MegaSession, summary: &mut ApplySummary) {
+        let Some(existing) = self.nodes.get(&raw.h) else {
+            if let Some(node) = build_node(raw, session) {
+                self.insert(node);
+                summary.added += 1;
+            }
+            return;
+        };
+        if existing.key.is_none()
+            && let Some(node) = build_node(raw, session)
+            && node.key.is_some()
+        {
+            // 鍵が無かったノードだけは作り直す（SDK: NO_KEY のときだけ `a` / `k` を更新する）。
+            self.insert(node);
+            summary.updated += 1;
+            return;
+        }
+        if !raw.p.is_empty() && existing.parent.as_deref() != Some(raw.p.as_str()) {
+            self.apply_move(&raw.h, &raw.p);
+            summary.moved += 1;
+        }
+    }
+
+    /// `u` 1 つ。反映したら `true`。
+    fn apply_update(&mut self, packet: &Value, session: &MegaSession) -> bool {
+        let Some(handle) = packet.get("n").and_then(Value::as_str) else {
+            return false;
+        };
+        let Some(node) = self.nodes.get_mut(handle) else {
+            return false;
+        };
+        if node.key.is_none()
+            && matches!(node.kind, NodeKind::File | NodeKind::Folder)
+            && let Some(k) = packet.get("k").and_then(Value::as_str)
+        {
+            node.key = select_key_text(k, &session.user_handle)
+                .and_then(|text| decrypt_node_key(text, node.kind, session));
+        }
+        if let Some(ts) = packet.get("ts").and_then(Value::as_i64) {
+            node.created = ts;
+        }
+        if let Some(key) = &node.key
+            && let Some(at) = packet.get("at").and_then(Value::as_str)
+            && let Some(attributes) = b64_decode(at)
+                .ok()
+                .and_then(|cipher| decrypt_attributes(&key.attribute_key(), &cipher).ok())
+        {
+            apply_attribute_fields(node, &attributes);
+            node.attributes = Some(attributes);
+        }
+        true
+    }
+}
+
+/// [`MegaTree::apply_actions`] の結果（ログと計測用）。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ApplySummary {
+    /// 新しく加えたノード。
+    pub added: usize,
+    /// 親を付け替えたノード。
+    pub moved: usize,
+    /// 属性（または鍵）を更新したノード。
+    pub updated: usize,
+    /// 取り除いたノード（配下を含む）。
+    pub removed: usize,
+    /// ツリーに関わらないので読み飛ばしたパケット。
+    pub ignored: usize,
 }
 
 #[cfg(test)]

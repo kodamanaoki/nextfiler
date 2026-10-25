@@ -412,3 +412,198 @@ fn apply_move_remove_rename_insert() {
     );
     assert_eq!(tree.remove_subtree("DIR00001"), 0);
 }
+
+// ─── アクションパケット（sc。#2757） ─────────────────────────────────
+
+/// 素のノードを `t` パケットの `f` 要素の JSON にする。
+fn node_json(raw: &RawNode) -> Value {
+    json!({
+        "h": raw.h, "p": raw.p, "u": raw.u, "t": raw.t,
+        "a": raw.a, "k": raw.k, "s": raw.s, "ts": raw.ts,
+    })
+}
+
+fn t_packet(nodes: &[RawNode]) -> Value {
+    json!({"a": "t", "t": {"f": nodes.iter().map(node_json).collect::<Vec<_>>()}, "ou": ME})
+}
+
+fn names_under(tree: &MegaTree, parent: &str) -> Vec<String> {
+    let mut names: Vec<String> = tree
+        .children(parent)
+        .iter()
+        .map(|n| display_name(n))
+        .collect();
+    names.sort();
+    names
+}
+
+/// フォルダー `h` の鍵で暗号化した属性 `{"n": name}`（`u` パケットの `at`）。
+fn folder_at(h: &str, name: &str) -> String {
+    let key = [h.as_bytes()[0]; 16];
+    b64_encode(&encrypt_attributes(&key, &json!({"n": name})))
+}
+
+#[test]
+fn apply_t_adds_and_decrypts_new_nodes() {
+    let mut tree = tree_of(vec![]);
+    let summary = tree.apply_actions(
+        &[t_packet(&[
+            folder("DIR00001", "ROOT0000", "docs"),
+            file("FILE0001", "DIR00001", "a.txt", 3, Some(1_600_000_000)),
+        ])],
+        Some("sn-2".to_string()),
+        &session(),
+    );
+    assert_eq!(summary.added, 2);
+    assert_eq!(names_under(&tree, "ROOT0000"), vec!["docs"]);
+    let file = tree.get("FILE0001").expect("added");
+    assert_eq!(file.name.as_deref(), Some("a.txt"));
+    assert_eq!(file.mtime, Some(1_600_000_000));
+    assert!(file.key.is_some(), "鍵も復号されている");
+    assert_eq!(tree.sn, "sn-2");
+}
+
+#[test]
+fn apply_t_existing_handle_reparents_without_reverting_name() {
+    // 自分で作って直後に改名したフォルダー。作成のエコー（古い名前の属性を持つ `t`）が後から届く。
+    let mut tree = tree_of(vec![
+        folder("DIR00001", "ROOT0000", "renamed"),
+        folder("DIR00002", "ROOT0000", "other"),
+    ]);
+    let echo = folder("DIR00001", "ROOT0000", "original");
+    let summary = tree.apply_actions(&[t_packet(&[echo])], None, &session());
+    assert_eq!(summary.added, 0);
+    assert_eq!(
+        tree.get("DIR00001").unwrap().name.as_deref(),
+        Some("renamed"),
+        "既知のノードの `t` は属性を上書きしない"
+    );
+
+    // 既知のノードで親が違えば付け替える。
+    let moved = folder("DIR00001", "DIR00002", "renamed");
+    let summary = tree.apply_actions(&[t_packet(&[moved])], None, &session());
+    assert_eq!(summary.moved, 1);
+    assert_eq!(names_under(&tree, "DIR00002"), vec!["renamed"]);
+    assert_eq!(names_under(&tree, "ROOT0000"), vec!["other"]);
+}
+
+#[test]
+fn apply_move_as_d_then_t_keeps_subtree() {
+    let mut tree = tree_of(vec![
+        folder("DIR00001", "ROOT0000", "a"),
+        folder("DIR00002", "ROOT0000", "b"),
+        folder("CHILD001", "DIR00001", "child"),
+        file("FILE0001", "CHILD001", "deep.txt", 1, None),
+    ]);
+    // 実測の形: `d`（m:1）の直後に、移動した部分木全体の `t`。
+    let packets = [
+        json!({"a": "d", "n": "DIR00001", "m": 1, "ou": ME}),
+        t_packet(&[
+            folder("DIR00001", "DIR00002", "a"),
+            folder("CHILD001", "DIR00001", "child"),
+        ]),
+    ];
+    let summary = tree.apply_actions(&packets, None, &session());
+    assert_eq!(summary.removed, 0, "移動は消さない");
+    assert_eq!(
+        tree.handle_chain("FILE0001").unwrap(),
+        vec!["DIR00002", "DIR00001", "CHILD001", "FILE0001"]
+    );
+    assert_eq!(names_under(&tree, "ROOT0000"), vec!["b"]);
+}
+
+#[test]
+fn apply_d_removes_subtree_after_batch() {
+    let mut tree = tree_of(vec![
+        folder("DIR00001", "ROOT0000", "a"),
+        file("FILE0001", "DIR00001", "x", 1, None),
+        folder("DIR00002", "ROOT0000", "b"),
+    ]);
+    let summary = tree.apply_actions(
+        &[
+            json!({"a": "d", "n": "DIR00001", "ou": ME}),
+            // 二重の削除・手元に無いノードの削除は何もしない。
+            json!({"a": "d", "n": "DIR00001"}),
+            json!({"a": "d", "n": "GONE0000"}),
+        ],
+        None,
+        &session(),
+    );
+    assert_eq!(summary.removed, 2, "配下を含めて取り除く");
+    assert!(tree.get("FILE0001").is_none());
+    assert_eq!(names_under(&tree, "ROOT0000"), vec!["b"]);
+}
+
+#[test]
+fn apply_u_updates_name_and_ts_and_ignores_unknown() {
+    let mut tree = tree_of(vec![folder("DIR00001", "ROOT0000", "old")]);
+    let summary = tree.apply_actions(
+        &[
+            json!({"a": "u", "n": "DIR00001", "u": ME, "at": folder_at("DIR00001", "new"), "ts": 42}),
+            json!({"a": "u", "n": "GONE0000", "at": folder_at("GONE0000", "x")}),
+        ],
+        None,
+        &session(),
+    );
+    assert_eq!(summary.updated, 1);
+    let node = tree.get("DIR00001").unwrap();
+    assert_eq!(node.name.as_deref(), Some("new"));
+    assert_eq!(node.created, 42);
+    assert_eq!(node.attributes, Some(json!({"n": "new"})));
+}
+
+#[test]
+fn apply_overwrite_keeps_the_old_version_out_of_the_listing() {
+    // 実測の形: 旧ファイルの `d`（m:1）と、新ファイル（`f`）＋旧ファイルを新ファイルの子にした版（`f2`）。
+    let mut tree = tree_of(vec![file("FILE0001", "ROOT0000", "f.bin", 2, None)]);
+    let new = file("FILE0002", "ROOT0000", "f.bin", 2, None);
+    let version = file("FILE0001", "FILE0002", "f.bin", 2, None);
+    let packets = [
+        json!({"a": "d", "n": "FILE0001", "m": 1, "v": 1}),
+        json!({"a": "t", "t": {"f": [node_json(&new)], "f2": [node_json(&version)]}}),
+    ];
+    tree.apply_actions(&packets, None, &session());
+    let listed: Vec<&str> = tree
+        .children("ROOT0000")
+        .iter()
+        .map(|n| n.handle.as_str())
+        .collect();
+    assert_eq!(listed, vec!["FILE0002"], "版は親の一覧に並ばない");
+    assert_eq!(
+        tree.get("FILE0001").unwrap().parent.as_deref(),
+        Some("FILE0002")
+    );
+}
+
+#[test]
+fn apply_ignores_non_tree_packets_and_keeps_sn_without_one() {
+    let mut tree = tree_of(vec![folder("DIR00001", "ROOT0000", "a")]);
+    let summary = tree.apply_actions(
+        &[
+            json!({"a": "ua", "u": ME, "ua": ["^!x"], "v": ["y"], "st": "z"}),
+            json!({"a": "fa", "n": "DIR00001", "fa": "x"}),
+            json!({"a": "s2", "n": "DIR00001"}),
+            json!({"a": "k"}),
+            json!({"x": 1}),
+        ],
+        None,
+        &session(),
+    );
+    assert_eq!(summary.ignored, 5);
+    assert_eq!(tree.len(), 4);
+    assert_eq!(tree.sn, "sn-1", "`sn` の無い応答（追いついた）は据え置き");
+}
+
+#[test]
+fn apply_same_batch_twice_is_idempotent() {
+    let mut tree = tree_of(vec![folder("DIR00001", "ROOT0000", "a")]);
+    let packets = [
+        t_packet(&[folder("DIR00002", "DIR00001", "b")]),
+        json!({"a": "u", "n": "DIR00002", "at": folder_at("DIR00002", "b2")}),
+    ];
+    tree.apply_actions(&packets, None, &session());
+    let summary = tree.apply_actions(&packets, None, &session());
+    assert_eq!(summary.added, 0);
+    assert_eq!(names_under(&tree, "DIR00001"), vec!["b2"]);
+    assert_eq!(tree.len(), 5);
+}
