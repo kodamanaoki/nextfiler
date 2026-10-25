@@ -308,11 +308,22 @@ fn run_move_job(src_fs: Arc<dyn FileSystem>, dest_fs: Arc<dyn FileSystem>) -> Re
 
 /// 同じ FS の中で `SRC` を `dest` へコピー（`is_move` なら移動）するジョブを流す。
 fn run_job_into(fs: Arc<dyn FileSystem>, dest: &str, is_move: bool) -> Result<(), AppError> {
+    run_job_from(fs, SRC, dest, is_move)
+}
+
+/// 同じ FS の中で `src` を `dest` へコピー（`is_move` なら移動）するジョブを流す。衝突には
+/// 常に［上書き］で答える。
+fn run_job_from(
+    fs: Arc<dyn FileSystem>,
+    src: &str,
+    dest: &str,
+    is_move: bool,
+) -> Result<(), AppError> {
     let progress = |_: ProgressInfo| {};
     let cancel = AtomicBool::new(false);
     let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
     let ctx = job_ctx(&progress, &cancel, &ui);
-    let items = TransferSource::all_from(vec![PathBuf::from(SRC)], Vec::new(), &fs);
+    let items = TransferSource::all_from(vec![PathBuf::from(src)], Vec::new(), &fs);
     if is_move {
         MoveJob {
             items,
@@ -535,40 +546,122 @@ fn spooled_write_declares_the_read_length() {
     assert_eq!(*hints.lock().unwrap(), vec![Some(payload().len() as u64)]);
 }
 
+/// 削除の呼び出しがあったか。
+fn deleted_anything(calls: &Arc<Mutex<Vec<CallLog>>>) -> bool {
+    calls.lock().unwrap().iter().any(|c| {
+        matches!(
+            c,
+            CallLog::DeleteItems(..)
+                | CallLog::DeleteItemsPermanently(..)
+                | CallLog::DeletePermanentlyWithoutElevation(..)
+        )
+    })
+}
+
+/// 同一インスタンスで読みながら書く FS（SFTP / FTP の形。#2801）。読み取り中の書き込みを拒まない。
+fn streaming_fs(inner: MockFileSystem) -> SpoolFs {
+    let mut fs = SpoolFs::new(inner, false, Arc::new(AtomicUsize::new(0)));
+    fs.busy_while_reading = false;
+    fs
+}
+
 /// 既存が出所そのもの（同じフォルダーへ戻す）なら、上書きを選んでいても書かず、移動も出所を
-/// 消さない。
-/// 落ちる条件: 読み切ったあと自分自身へ上書きする（`open_write` が呼ばれる）／移動がその後に
-/// 出所を消して唯一の実体を失う。
+/// 消さない。読み切る FS（WPD。#2796）だけでなく、読みながら書く FS（SFTP / FTP。#2801）でも。
+/// 落ちる条件: 自分自身へ上書きする（`open_write` が呼ばれる。SFTP ではここで出所が切り詰まる）／
+/// 移動がその後に出所を消して唯一の実体を失う。
 #[test]
 fn same_instance_skips_overwriting_the_source_itself() {
+    for needs_closed in [true, false] {
+        for is_move in [false, true] {
+            let inner = MockFileSystem::new(vec![SRC]);
+            inner.set_read_data(PathBuf::from(SRC), payload());
+            let calls = inner.calls.clone();
+            let fs = if needs_closed {
+                Arc::new(SpoolFs::new(inner, true, Arc::new(AtomicUsize::new(0))))
+            } else {
+                Arc::new(streaming_fs(inner))
+            };
+            let at_open = fs.alive_at_open_write.clone();
+            let dyn_fs: Arc<dyn FileSystem> = fs;
+
+            let res = run_job_into(dyn_fs.clone(), SRC_DIR, is_move);
+            let case = format!("needs_closed={needs_closed} is_move={is_move}");
+            assert!(res.is_ok(), "{case}: {res:?}");
+            assert!(
+                at_open.lock().unwrap().is_empty(),
+                "自分自身へ書かない ({case})"
+            );
+            assert!(dyn_fs.exists(Path::new(SRC)), "出所が残る ({case})");
+            assert!(!deleted_anything(&calls), "出所を消さない ({case})");
+        }
+    }
+}
+
+/// 読みながら書く FS でも、衝突の相手が出所と**別の実体**なら従来どおり上書きし、移動は出所を消す。
+/// 落ちる条件: 出所自身かの判定が広すぎて（同じインスタンスというだけで）別の実体への上書きまで
+/// 飛ばす。
+#[test]
+fn same_instance_streaming_still_overwrites_a_different_file() {
     for is_move in [false, true] {
-        let inner = MockFileSystem::new(vec![SRC]);
-        inner.set_read_data(PathBuf::from(SRC), payload());
+        let inner = inner_with_source(true);
+        let written = inner.write_data.clone();
         let calls = inner.calls.clone();
-        let alive = Arc::new(AtomicUsize::new(0));
-        let fs = Arc::new(SpoolFs::new(inner, true, alive));
+        let fs: Arc<dyn FileSystem> = Arc::new(streaming_fs(inner));
+
+        let res = run_job_from(fs, SRC, DEST_DIR, is_move);
+        assert!(res.is_ok(), "is_move={is_move}: {res:?}");
+        assert_eq!(
+            written.lock().unwrap().get(Path::new(DEST_FILE)),
+            Some(&payload()),
+            "宛先の既存を出所の中身で上書きする (is_move={is_move})"
+        );
+        assert_eq!(
+            deleted_anything(&calls),
+            is_move,
+            "移動だけが出所を消す (is_move={is_move})"
+        );
+    }
+}
+
+/// フォルダーを自分の親へ運ぶ（宛先の同名フォルダーが自分自身。結合の中で子が自分自身と衝突する）
+/// とき、子を自分自身へ上書きせず、移動もフォルダーを消さない。
+/// 落ちる条件: 結合の中の子を自分自身へ上書きする（SFTP では中身が空になる）／子を飛ばしたのに
+/// フォルダーを運びきった扱いにして、移動が出所フォルダーごと消す。
+#[test]
+fn same_instance_folder_into_its_own_parent_keeps_children() {
+    for is_move in [false, true] {
+        let inner = MockFileSystem::new(vec![SRC_DIR, SRC]);
+        inner.mark_as_dir(PathBuf::from(SRC_DIR));
+        inner.set_read_data(PathBuf::from(SRC), payload());
+        inner.set_directory_listing(
+            PathBuf::from(SRC_DIR),
+            vec![FileItem::new(
+                "hello.txt".to_string(),
+                PathBuf::from(SRC),
+                crate::domain::file_system::FileType::File,
+                payload().len() as u64,
+                None,
+                0x20,
+            )],
+        );
+        let calls = inner.calls.clone();
+        let fs = Arc::new(streaming_fs(inner));
         let at_open = fs.alive_at_open_write.clone();
         let dyn_fs: Arc<dyn FileSystem> = fs;
 
-        let res = run_job_into(dyn_fs.clone(), SRC_DIR, is_move);
+        let res = run_job_from(dyn_fs.clone(), SRC_DIR, "C:\\", is_move);
         assert!(res.is_ok(), "is_move={is_move}: {res:?}");
         assert!(
             at_open.lock().unwrap().is_empty(),
-            "自分自身へ書かない (is_move={is_move})"
+            "子を自分自身へ書かない (is_move={is_move})"
         );
         assert!(
             dyn_fs.exists(Path::new(SRC)),
-            "出所が残る (is_move={is_move})"
+            "子が残る (is_move={is_move})"
         );
-        let calls = calls.lock().unwrap();
         assert!(
-            !calls.iter().any(|c| matches!(
-                c,
-                CallLog::DeleteItems(..)
-                    | CallLog::DeleteItemsPermanently(..)
-                    | CallLog::DeletePermanentlyWithoutElevation(..)
-            )),
-            "出所を消さない (is_move={is_move}): {calls:?}"
+            !deleted_anything(&calls),
+            "出所フォルダーを消さない (is_move={is_move})"
         );
     }
 }

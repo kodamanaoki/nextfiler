@@ -3111,6 +3111,13 @@ impl CrossFsCtx<'_> {
             && self.w_dest_fs.needs_source_closed_before_write()
     }
 
+    /// 出所と宛先が同じ保存先か（#2801）。衝突の相手が出所自身かを比べてよい組。同じ物理書庫を
+    /// 背負う別インスタンスも含む（`is_same_store`）。読み切るかどうか（`spools_source`）は
+    /// インスタンス同一性のままで、これとは別の問い。
+    fn same_store(&self) -> bool {
+        crate::domain::file_system::is_same_store(self.src_fs.as_ref(), self.dest_fs)
+    }
+
     /// 運ばなかった項目を控える（#1904）。トップレベル・配下のどちらも同じ口を通す。
     ///
     /// **表示名は呼び出し側が渡す。** `src` から `file_name()` で導くと、フラット id 系
@@ -3519,11 +3526,14 @@ fn copy_one_item(
             let planned_target = if let Some(existing_handle) = existing {
                 // 比較材料は**尋ねるときだけ**集める。「すべて〜」が確定した後も集めると、
                 // 宛先の `get_item`（クラウドでは 1 往復）を項目数ぶん無駄に払う。
-                // 既存が出所そのもの（同じフォルダーへ戻す、配下を畳む移動で一部が既に宛先に居る
-                // など）なら尋ねずに飛ばす（#2796）。出所を読み切る FS では上書きが通ってしまい、
-                // 移動はその後に同じパスを出所として消す——唯一の実体が消える。読み切る前の WPD は
-                // `ERROR_BUSY` で必ず失敗していた（安全側）ので、ここで同じ結果を Skip で保つ。
-                let is_source_itself = ctx.spools_source()
+                // 既存が出所そのもの（同じフォルダーへ戻す、配下を畳む移動で一部が既に宛先に居る、
+                // 一部だけ宛先に居る項目を混ぜた選択など）なら尋ねずに飛ばす（#2796 / #2801）。
+                // 上書きは宛先を開いた時点で出所を切り詰め（SFTP の CREATE|TRUNCATE・FTP の
+                // STOR）、読み切る FS（WPD）でも中身を書き戻すだけで、移動はその後に同じパスを
+                // 出所として消す——唯一の実体が消える。UI のガード（`is_redundant_transfer`）は
+                // 全項目がその場のときしか弾かないので、ここが最後の砦。保存先が別なら同一性は
+                // 無いので見ない。
+                let is_source_itself = ctx.same_store()
                     && ctx.dest_fs.canonicalize_path(&existing_handle)
                         == ctx.src_fs.canonicalize_path(&src_path);
                 let resolution = if is_source_itself {
