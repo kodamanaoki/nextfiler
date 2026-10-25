@@ -10,6 +10,7 @@
 //! 4. **自己・自己配下への転送を API の前に弾く**こと。
 
 use super::*;
+use crate::domain::EmptyDirRemoval;
 use crate::domain::file_system::VecSink;
 use crate::domain::job_ui::{JobUiDelegate, OverwriteChoice};
 use crate::infrastructure::mega_filesystem::crypto::{
@@ -581,6 +582,24 @@ fn delete_moves_to_rubbish() {
     assert_eq!(names(&list(&fs, "/")), ["docs", "docs"]);
     assert!(!fs.exists(Path::new("/FILE0001")));
     m.assert_fetches();
+}
+
+/// `remove_empty_dir`（#2029）は持たない（#2785）。空のフォルダーにも `Unsupported` を返し、`d` も
+/// `m` も送らない——どちらも配下ごと動くので、これを使って実装すると中身のあるフォルダーまで消える。
+#[test]
+fn remove_empty_dir_is_unsupported_and_sends_nothing() {
+    let m = mega();
+    let fs = fs_of(&m);
+    let empty = Path::new("/DIRA0001/SUBC0003");
+    assert!(list(&fs, "/DIRA0001/SUBC0003").is_empty());
+
+    assert_eq!(
+        writable(&fs).remove_empty_dir(empty).unwrap(),
+        EmptyDirRemoval::Unsupported
+    );
+    assert!(m.sent("d").is_empty());
+    assert!(m.sent("m").is_empty());
+    assert!(fs.exists(empty));
 }
 
 #[test]
