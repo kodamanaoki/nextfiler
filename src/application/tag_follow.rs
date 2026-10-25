@@ -1583,6 +1583,7 @@ mod tests {
             virtual_trash_fs: None,
             trash_gone: Vec::new(),
             removed_sources: Default::default(),
+            ensured_dirs: Default::default(),
             virtual_trashed: Vec::new(),
             links: Default::default(),
             items,
@@ -3085,6 +3086,10 @@ mod tests {
             fs: SourceFs(fs.clone()),
             path: PathBuf::from(path),
             top_src: PathBuf::from(top_src),
+            top_name: PathBuf::from(top_src)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
             sub_dirs: sub_dirs.iter().map(|s| s.to_string()).collect(),
         }
     }

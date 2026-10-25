@@ -158,6 +158,16 @@ pub struct VirtualTrashRecord {
     pub items: Vec<(PathBuf, PathBuf)>,
 }
 
+/// 前向きの移動の後始末（#2029）で消えた出所フォルダー。`path` は消える前の境界パス、
+/// `rel_dir` は `src_parent` からの階層 `[top_name] + sub_dirs`——Undo の戻し転送が
+/// `ensure_dest_subdir` で作り直すときの相対セグメント列と同じ形。読み手は移動の Undo の
+/// タグ付け替え（#2784）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemovedDir {
+    pub path: PathBuf,
+    pub rel_dir: Vec<String>,
+}
+
 /// すべてのファイル操作を記録する統一履歴レコード。
 ///
 /// `undo_action`/`redo_action` 相当の逆操作・再適用は [`UndoController`] が種別ごとに
@@ -252,6 +262,10 @@ pub enum OperationRecord {
         verify: bool,
         /// 出所での表示名（#2789）。規約は [`PendingTransfer::src_names`] と同じ（キーは出所パス）。
         src_names: HashMap<PathBuf, String>,
+        /// 前向きの移動の後始末（#2029）で消えた出所フォルダー（#2784）。前向きの記録だけが
+        /// 埋め、Undo/Redo で作り直す記録・分割はそのまま引き継ぐ。読み手は移動の Undo の
+        /// タグ付け替え。
+        removed_dirs: Vec<RemovedDir>,
     },
     /// 複製（#1087 / #1427）。**1 回の複製操作 = 1 レコード**で、複数選択なら実際に作れた
     /// 全件を持つ。Undo = 生成物群をごみ箱送り。Redo = `items` を同じ名前で作り直す。
@@ -1798,6 +1812,7 @@ fn rebuild_move_landings(
         mut acl_snapshots,
         verify,
         mut src_names,
+        removed_dirs,
     } = record
     else {
         return record;
@@ -1883,6 +1898,7 @@ fn rebuild_move_landings(
         acl_snapshots,
         verify,
         src_names,
+        removed_dirs,
     }
 }
 
@@ -2995,6 +3011,7 @@ fn split_move(
         acl_snapshots,
         verify,
         src_names,
+        removed_dirs,
     } = &entry.record
     else {
         return HistoryOutcome::Unchanged;
@@ -3168,6 +3185,8 @@ fn split_move(
             // 分けた両側とも、元の移動の照合の有無を引き継ぐ（#2621）。
             verify: *verify,
             src_names: side.src_names,
+            // 消えた出所フォルダーは分けず、両側へ同じものを持たせる（#2784）。
+            removed_dirs: removed_dirs.clone(),
         },
         tag_changes: side.tag_changes,
         tag_spans: Some(side.tag_spans),
@@ -4299,6 +4318,20 @@ fn record_src_names(
         .collect()
 }
 
+/// 移動の後始末（#2029）が消した出所フォルダーを、記録の [`RemovedDir`] へ写す（#2784）。
+/// `rel_dir` は `src_parent` からの階層 `[top_name] + sub_dirs`。
+fn removed_dirs_of(sources: &[crate::application::job_manager::RemovedSource]) -> Vec<RemovedDir> {
+    sources
+        .iter()
+        .map(|r| RemovedDir {
+            path: r.path.clone(),
+            rel_dir: std::iter::once(r.top_name.clone())
+                .chain(r.sub_dirs.iter().cloned())
+                .collect(),
+        })
+        .collect()
+}
+
 /// `PendingTransfer` と完了時の `TransferUndoInfo` から Copy/Move レコードを確定する（#560）。
 ///
 /// 可逆条件を満たさない場合は記録のみの `Opaque` を返す。move は同一 FS（ごみ箱能力あり,
@@ -4327,6 +4360,8 @@ fn build_transfer_record(
     }
 
     let items = info.items;
+    // 後始末で消えた出所フォルダー（#2784）。移動でしか埋まらない。
+    let removed_dirs = removed_dirs_of(&info.removed_sources);
     // 調整前のアクセス権（#1583）。移動でしか埋まらず、設定が既定なら空。
     let acl_snapshots = info.acl_snapshots;
     // 配下の着地（#2781）。コピーの Redo が MEGA の配下のタグを付け替える材料。
@@ -4378,6 +4413,7 @@ fn build_transfer_record(
             acl_snapshots,
             verify: pt.verify,
             src_names,
+            removed_dirs,
         }
     } else {
         // copy の Undo は生成した dest を宛先 FS のごみ箱へ送るだけで、出所を要さない（#2781）。
@@ -4423,6 +4459,8 @@ fn build_partial_transfer_record(
         return None;
     }
     let items = info.items;
+    // 後始末で消えた出所フォルダー（#2784）。規約は `build_transfer_record` と同じ。
+    let removed_dirs = removed_dirs_of(&info.removed_sources);
     // 途中失敗した転送でも、**そこまでに書き換えたぶんの**アクセス権は持ち帰る（#1583）。
     // 落とすと、部分 Undo が「移動は戻したのに権限は調整されたまま」を残す。
     let acl_snapshots = info.acl_snapshots;
@@ -4463,6 +4501,7 @@ fn build_partial_transfer_record(
             acl_snapshots,
             verify: pt.verify,
             src_names,
+            removed_dirs,
         })
     } else {
         // copy の可逆条件は `build_transfer_record` と同じ（宛先の削除がごみ箱送り, #2781）。
@@ -6164,6 +6203,7 @@ mod tests {
             virtual_trash_fs: None,
             trash_gone: Vec::new(),
             removed_sources: Default::default(),
+            ensured_dirs: Default::default(),
             virtual_trashed: Vec::new(),
             links: Default::default(),
             items: (1..=n)
@@ -7042,6 +7082,7 @@ mod tests {
             virtual_trash_fs: None,
             trash_gone: Vec::new(),
             removed_sources: Default::default(),
+            ensured_dirs: Default::default(),
             virtual_trashed: Vec::new(),
             links: Default::default(),
             items: captured
@@ -7071,6 +7112,7 @@ mod tests {
             virtual_trash_fs: None,
             trash_gone: Vec::new(),
             removed_sources: Default::default(),
+            ensured_dirs: Default::default(),
             virtual_trashed: Vec::new(),
             links: Default::default(),
             items: Vec::new(),
@@ -7329,6 +7371,7 @@ mod tests {
             virtual_trash_fs: None,
             trash_gone: Vec::new(),
             removed_sources: Default::default(),
+            ensured_dirs: Default::default(),
             virtual_trashed: Vec::new(),
             links: Default::default(),
             items: vec![(
@@ -7390,6 +7433,7 @@ mod tests {
             virtual_trash_fs: None,
             trash_gone: Vec::new(),
             removed_sources: Default::default(),
+            ensured_dirs: Default::default(),
             virtual_trashed: Vec::new(),
             links: Default::default(),
             items: Vec::new(),
@@ -7488,6 +7532,7 @@ mod tests {
             virtual_trash_fs: None,
             trash_gone: Vec::new(),
             removed_sources: Default::default(),
+            ensured_dirs: Default::default(),
             virtual_trashed: Vec::new(),
             links: Default::default(),
             items: Vec::new(),
@@ -7555,6 +7600,7 @@ mod tests {
             virtual_trash_fs: None,
             trash_gone: Vec::new(),
             removed_sources: Default::default(),
+            ensured_dirs: Default::default(),
             virtual_trashed: Vec::new(),
             links: Default::default(),
             items: vec![(
@@ -7609,6 +7655,7 @@ mod tests {
             virtual_trash_fs: None,
             trash_gone: Vec::new(),
             removed_sources: Default::default(),
+            ensured_dirs: Default::default(),
             virtual_trashed: Vec::new(),
             links: Default::default(),
             items: vec![(
@@ -7752,6 +7799,7 @@ mod tests {
             virtual_trash_fs: None,
             trash_gone: Vec::new(),
             removed_sources: Default::default(),
+            ensured_dirs: Default::default(),
             virtual_trashed: Vec::new(),
             links: Default::default(),
             items: Vec::new(),
@@ -7832,6 +7880,7 @@ mod tests {
                 virtual_trash_fs: None,
                 trash_gone: Vec::new(),
                 removed_sources: Default::default(),
+                ensured_dirs: Default::default(),
                 virtual_trashed: Vec::new(),
                 links: Default::default(),
                 items: vec![(
@@ -7920,6 +7969,7 @@ mod tests {
             virtual_trash_fs: None,
             trash_gone: Vec::new(),
             removed_sources: Default::default(),
+            ensured_dirs: Default::default(),
             virtual_trashed: Vec::new(),
             links: Default::default(),
             items: Vec::new(),
@@ -8106,6 +8156,7 @@ mod tests {
             virtual_trash_fs: None,
             trash_gone: Vec::new(),
             removed_sources: Default::default(),
+            ensured_dirs: Default::default(),
             virtual_trashed: Vec::new(),
             links: Default::default(),
             items: vec![(
@@ -8577,6 +8628,54 @@ mod tests {
             Some(&"x.png".to_string()),
             "名前は畳む前のもの"
         );
+    }
+
+    /// 降下した move が消した出所フォルダーの実績を、`src_parent` からの階層
+    /// `[top_name] + sub_dirs` で記録へ載せる（#2784）。完了・部分失敗のどちらの組み立てでも。
+    ///
+    /// 落ちる条件: 載せない／`top_name` を落として `sub_dirs` だけにする（Undo の戻し転送が
+    /// 作り直すフォルダーの相対セグメント列と食い違い、作り直した ID への付け替えが外れる）。
+    #[test]
+    fn a_descending_move_records_the_removed_source_dirs() {
+        let fs = local_fs();
+        let removed =
+            |path: &str, sub_dirs: &[&str]| crate::application::job_manager::RemovedSource {
+                fs: crate::application::job_manager::SourceFs(fs.clone()),
+                path: PathBuf::from(path),
+                top_src: PathBuf::from("C:\\proj\\img"),
+                top_name: "img".to_string(),
+                sub_dirs: sub_dirs.iter().map(|s| s.to_string()).collect(),
+            };
+        let info = || TransferUndoInfo {
+            removed_sources: vec![
+                removed("C:\\proj\\img\\a", &["a"]),
+                removed("C:\\proj\\img", &[]),
+            ],
+            ..descended_info()
+        };
+        let expected = vec![
+            RemovedDir {
+                path: PathBuf::from("C:\\proj\\img\\a"),
+                rel_dir: vec!["img".to_string(), "a".to_string()],
+            },
+            RemovedDir {
+                path: PathBuf::from("C:\\proj\\img"),
+                rel_dir: vec!["img".to_string()],
+            },
+        ];
+
+        let rec = build_transfer_record(descending_move(&fs), Some(info()));
+        let OperationRecord::Move { removed_dirs, .. } = &rec else {
+            panic!("降下集約の move は Move で記録されるべき");
+        };
+        assert_eq!(removed_dirs, &expected, "完了した move の記録");
+
+        let rec = build_partial_transfer_record(descending_move(&fs), Some(info()))
+            .expect("部分失敗でも完了分は記録される");
+        let OperationRecord::Move { removed_dirs, .. } = &rec else {
+            panic!("部分失敗の記録も Move であるべき");
+        };
+        assert_eq!(removed_dirs, &expected, "部分失敗の move の記録");
     }
 
     /// 降下集約の move は、**前向きの配置も実績から導き直す**（#2030 / #1645）。
@@ -9225,6 +9324,7 @@ mod tests {
             virtual_trash_fs: None,
             trash_gone: Vec::new(),
             removed_sources: Default::default(),
+            ensured_dirs: Default::default(),
             virtual_trashed: Vec::new(),
             links: Default::default(),
             items: vec![(
@@ -9670,6 +9770,7 @@ mod tests {
             virtual_trash_fs: None,
             trash_gone: Vec::new(),
             removed_sources: Default::default(),
+            ensured_dirs: Default::default(),
             virtual_trashed: Vec::new(),
             links: Default::default(),
             items: vec![(
@@ -10549,6 +10650,7 @@ mod tests {
             virtual_trash_fs: None,
             trash_gone: Vec::new(),
             removed_sources: Default::default(),
+            ensured_dirs: Default::default(),
             virtual_trashed: Vec::new(),
             links: Default::default(),
             // 先頭の根は項目 `a\x` に属し、残りは根自身をキーにする（`(項目のキー, 根)`）。
@@ -10752,6 +10854,7 @@ mod tests {
             virtual_trash_fs: None,
             trash_gone: Vec::new(),
             removed_sources: Default::default(),
+            ensured_dirs: Default::default(),
             virtual_trashed: Vec::new(),
             links: Default::default(),
             items: vec![(
@@ -11804,6 +11907,7 @@ mod tests {
             virtual_trash_fs: None,
             trash_gone: Vec::new(),
             removed_sources: Default::default(),
+            ensured_dirs: Default::default(),
             virtual_trashed: Vec::new(),
             links: Default::default(),
             items: items
@@ -12426,6 +12530,7 @@ mod tests {
             acl_snapshots: Vec::new(),
             verify: false,
             src_names: Default::default(),
+            removed_dirs: Vec::new(),
         };
         assert!(targets_present(&rec, HistoryDirection::Undo));
     }
@@ -12478,6 +12583,7 @@ mod tests {
                 ],
                 verify: false,
                 src_names: Default::default(),
+                removed_dirs: Vec::new(),
             },
             tag_changes,
             tag_spans,
@@ -12930,6 +13036,7 @@ mod tests {
             acl_snapshots: Vec::new(),
             verify: false,
             src_names: Default::default(),
+            removed_dirs: Vec::new(),
         });
         let mut info = renamed_info(0, false);
         info.items = vec![
@@ -13004,6 +13111,7 @@ mod tests {
             acl_snapshots: Vec::new(),
             verify: false,
             src_names: Default::default(),
+            removed_dirs: Vec::new(),
         });
         let mut info = renamed_info(0, false);
         info.items = vec![(p("C:\\src\\a.txt"), p("gdrive://new_id"))];
@@ -13032,6 +13140,7 @@ mod tests {
             acl_snapshots: Vec::new(),
             verify: false,
             src_names: Default::default(),
+            removed_dirs: Vec::new(),
         });
         let mut info = renamed_info(0, false);
         info.items = vec![(p("C:\\dst\\a.txt"), p("gdrive://new_id"))];
@@ -14033,6 +14142,7 @@ mod tests {
                 acl_snapshots: Vec::new(),
                 verify: false,
                 src_names: Default::default(),
+                removed_dirs: Vec::new(),
             },
             tag_changes: vec![TagKeyChange::Moved {
                 from: gd_key("old_a"),
@@ -14089,6 +14199,7 @@ mod tests {
                 acl_snapshots: Vec::new(),
                 verify: false,
                 src_names: Default::default(),
+                removed_dirs: Vec::new(),
             },
             tag_changes: vec![TagKeyChange::Moved {
                 from: gd_key("old_b"),
@@ -14144,6 +14255,7 @@ mod tests {
                 acl_snapshots: Vec::new(),
                 verify: false,
                 src_names: Default::default(),
+                removed_dirs: Vec::new(),
             },
             tag_changes: vec![
                 TagKeyChange::Moved {
@@ -14255,6 +14367,7 @@ mod tests {
                 acl_snapshots: Vec::new(),
                 verify: false,
                 src_names: Default::default(),
+                removed_dirs: Vec::new(),
             },
             tag_changes: vec![moved_keys("c:\\work\\a.txt", "C:\\dst\\a.txt")],
             tag_spans: Some(vec![1]),
@@ -14419,6 +14532,7 @@ mod tests {
             acl_snapshots: Vec::new(),
             verify: false,
             src_names: Default::default(),
+            removed_dirs: Vec::new(),
         }
         .into()
     }
@@ -14504,6 +14618,7 @@ mod tests {
             acl_snapshots: Vec::new(),
             verify: false,
             src_names: Default::default(),
+            removed_dirs: Vec::new(),
         }
         .into()
     }
@@ -15390,6 +15505,7 @@ mod tests {
             virtual_trash_fs: None,
             trash_gone: Vec::new(),
             removed_sources: Default::default(),
+            ensured_dirs: Default::default(),
             virtual_trashed: Vec::new(),
             links: Default::default(),
             items: paths
@@ -15784,6 +15900,7 @@ mod tests {
             virtual_trash_fs: None,
             trash_gone: Vec::new(),
             removed_sources: Default::default(),
+            ensured_dirs: Default::default(),
             virtual_trashed: Vec::new(),
             links: Default::default(),
             items: vec![(PathBuf::from("C:\\dir"), PathBuf::from(created))],
@@ -15843,6 +15960,7 @@ mod tests {
                 virtual_trash_fs: None,
                 trash_gone: Vec::new(),
                 removed_sources: Default::default(),
+                ensured_dirs: Default::default(),
                 virtual_trashed: Vec::new(),
                 links: Default::default(),
                 items: vec![(PathBuf::from("box://0"), PathBuf::from("box://12345"))],

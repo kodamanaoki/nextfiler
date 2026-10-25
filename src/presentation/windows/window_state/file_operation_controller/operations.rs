@@ -17406,6 +17406,7 @@ mod tests {
             virtual_trash_fs: None,
             trash_gone: Vec::new(),
             removed_sources: Default::default(),
+            ensured_dirs: Default::default(),
             virtual_trashed: Vec::new(),
             links: Default::default(),
             items: (0..moved)
@@ -17871,6 +17872,7 @@ mod tests {
             virtual_trash_fs: None,
             trash_gone: Vec::new(),
             removed_sources: Default::default(),
+            ensured_dirs: Default::default(),
             virtual_trashed: Vec::new(),
             links: Default::default(),
             items: vec![(PathBuf::from(src), PathBuf::from(dest))],

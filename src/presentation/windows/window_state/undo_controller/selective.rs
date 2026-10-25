@@ -475,6 +475,7 @@ mod tests {
             acl_snapshots: Vec::new(),
             verify: false,
             src_names: Default::default(),
+            removed_dirs: Vec::new(),
         }
     }
 
@@ -538,6 +539,7 @@ mod tests {
             acl_snapshots: Vec::new(),
             verify: false,
             src_names: Default::default(),
+            removed_dirs: Vec::new(),
         };
         // 1: ローカルの無関係な改名。2: 移動したフォルダーの中にファイルを作る（子は別 ID）。
         let create_in_cloud = OperationRecord::Create {

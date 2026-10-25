@@ -1374,6 +1374,14 @@ fn removed_sources_of(
         .collect()
 }
 
+/// 実績の `removed_sources` の `top_name` の列（#2784）。
+fn removed_top_names_of(info: &crate::application::job_manager::TransferUndoInfo) -> Vec<String> {
+    info.removed_sources
+        .iter()
+        .map(|r| r.top_name.clone())
+        .collect()
+}
+
 /// 階層を畳む move が実際に消した出所フォルダーを、トップレベル項目と起点からの実名列つきで
 /// 実績へ載せる（読み手はタグ追従, #2784）。
 ///
@@ -1405,6 +1413,11 @@ fn flatten_move_reports_removed_source_folders() {
             ),
         ],
         "深い順に、消したフォルダーだけが載ること"
+    );
+    assert_eq!(
+        removed_top_names_of(&info),
+        vec!["sub".to_string(), "sub".to_string()],
+        "どの深さのフォルダーにも起点の実名が載ること（Undo の戻し先の階層を組む材料）"
     );
 }
 
@@ -1482,6 +1495,11 @@ fn lift_reports_the_removed_container() {
             Vec::new(),
         )],
         "器が載ること"
+    );
+    assert_eq!(
+        removed_top_names_of(&info),
+        vec!["sub".to_string()],
+        "引き上げの経路でも起点の実名が載ること"
     );
 }
 

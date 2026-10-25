@@ -147,6 +147,9 @@ pub(super) struct OpenedSource {
     pub fs: Arc<dyn crate::domain::FileSystem>,
     pub path: PathBuf,
     pub top_src: PathBuf,
+    /// 起点フォルダーの FS が返した実名（#2784）。Undo の戻し先 `src_parent` からの階層は
+    /// `[top_name] + sub_dirs`。
+    pub top_name: String,
     pub sub_dirs: Vec<String>,
 }
 
@@ -520,6 +523,7 @@ pub(super) fn expand_descended(
                         fs: item.fs.clone(),
                         path: dir,
                         top_src: item.path.clone(),
+                        top_name: top_name.clone(),
                         sub_dirs: sub_dirs.clone(),
                     });
                 }
@@ -608,6 +612,7 @@ pub(super) fn expand_descended(
                     fs: item.fs.clone(),
                     path,
                     top_src: item.path.clone(),
+                    top_name: top_name.clone(),
                     sub_dirs,
                 });
             }
@@ -746,6 +751,7 @@ fn expand_lifted(
             fs: item.fs.clone(),
             path: item.path.clone(),
             top_src: item.path.clone(),
+            top_name: entry.name.clone(),
             sub_dirs: Vec::new(),
         });
     }
@@ -961,6 +967,7 @@ fn expand_masked(
                 fs: item.fs.clone(),
                 path,
                 top_src: item.path.clone(),
+                top_name: top_name.clone(),
                 sub_dirs,
             });
         }
@@ -1240,6 +1247,7 @@ pub(super) fn remove_emptied_sources(
                     fs: super::SourceFs(o.fs.clone()),
                     path: o.path,
                     top_src: o.top_src,
+                    top_name: o.top_name,
                     sub_dirs: o.sub_dirs,
                 });
             }
