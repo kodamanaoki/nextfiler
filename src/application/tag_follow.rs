@@ -1107,16 +1107,94 @@ fn resolve_transfer_like<'a>(
         }
         Some(changes)
     };
+    let mut removed = removed_source_forgets(store, info, sources);
     let mut changes = Vec::new();
     let mut spans = Vec::with_capacity(info.items.len());
-    for ((src, dest), fs) in info.items.iter().zip(&info.item_src_fs) {
+    for (i, ((src, dest), fs)) in info.items.iter().zip(&info.item_src_fs).enumerate() {
         let before = changes.len();
         if let Some(c) = item_changes(src, dest, fs.0.as_ref()) {
             changes.extend(c);
         }
+        if let Some(forgets) = removed.remove(&i) {
+            changes.extend(forgets);
+        }
         spans.push((src.clone(), changes.len() - before));
     }
+    // 項目が 1 件も無い実績（区間を持たない）。件数の整合は取れないが、消えたことは確か。
+    let mut rest: Vec<(usize, Vec<TagKeyChange>)> = removed.into_iter().collect();
+    rest.sort_by_key(|(i, _)| *i);
+    changes.extend(rest.into_iter().flat_map(|(_, forgets)| forgets));
     (changes, spans)
+}
+
+/// 移動の後始末（#2029）で消えた出所フォルダーの付与を落とす変更を、**どの項目の区間へ足すか**
+/// ごとに組む（#2784）。
+///
+/// フォルダーは記録の項目ではない（降下集約・引き上げが運ぶのは配下）ので、ここで落とさないと
+/// 実体の無いキーが残骸として残る。落とすのは**そのフォルダーのキーちょうど**だけ——配下は項目
+/// として既に動いている（`Moved`）か、残っていれば後始末が失敗してここへ来ない。
+///
+/// 区間（`tag_spans`、#2496）は実績の項目と 1 対 1 で、合計が変更列の長さに一致しなければ記録が
+/// 区切りを失う。そこで、同じ投入時トップレベル項目（`top_src`）から展開された最初の項目の区間へ
+/// 足す（部分的な Undo でその項目が戻れば、器も作り直される）。該当が無ければ最後の項目へ。
+fn removed_source_forgets(
+    store: &TagManager,
+    info: &crate::application::job_manager::TransferUndoInfo,
+    sources: &TagSourceKeys,
+) -> HashMap<usize, Vec<TagKeyChange>> {
+    let mut out: HashMap<usize, Vec<TagKeyChange>> = HashMap::new();
+    for removed in &info.removed_sources {
+        let Some(key) = removed_source_key(sources, removed) else {
+            continue;
+        };
+        let tags = store.assigned_ids(&key);
+        if tags.is_empty() {
+            continue;
+        }
+        let anchor = info
+            .items
+            .iter()
+            .zip(&info.item_src_fs)
+            .position(|((src, _), fs)| {
+                is_same_filesystem(fs.0.as_ref(), removed.fs.0.as_ref())
+                    && info
+                        .descended_placements
+                        .get(src)
+                        .is_some_and(|p| p.top_src == removed.top_src)
+            })
+            .or_else(|| info.items.len().checked_sub(1))
+            .unwrap_or(0);
+        out.entry(anchor)
+            .or_default()
+            .push(TagKeyChange::Forgotten { key, tags });
+    }
+    out
+}
+
+/// 消えた出所フォルダーの同一性キー（#2784）。導けなければ `None`。
+///
+/// 頂点（`top_src`）のキーは投入時の表から引く。子の組み方は [`descended_source_key`] と同じ
+/// 分け方——フラット ID はそのフォルダー自身の境界パス、MEGA は頂点からの相対区間（ハンドル）、
+/// パス型は頂点のキーへ実名（`sub_dirs`）を連ねる。
+fn removed_source_key(
+    sources: &TagSourceKeys,
+    removed: &crate::application::job_manager::RemovedSource,
+) -> Option<String> {
+    let top_key = sources.get(removed.fs.0.as_ref(), &removed.top_src)?;
+    if removed.sub_dirs.is_empty() {
+        return Some(top_key.clone());
+    }
+    if is_flat_id_key(top_key) {
+        return Some(VirtualPath::from_string(&removed.path.to_string_lossy()).to_canonical_url());
+    }
+    if names_by_identity(&VirtualPath::from_string(top_key)) {
+        return descendant_source_key(top_key, &removed.top_src, &removed.path);
+    }
+    let mut target = VirtualPath::from_string(top_key);
+    for seg in &removed.sub_dirs {
+        target = target.join(seg)?;
+    }
+    Some(target.to_canonical_url())
 }
 
 /// 境界パスの区間が同一性の宛先（MEGA）へ、別の FS からストリーミングで運んだ 1 項目の変更列
@@ -2927,6 +3005,202 @@ mod tests {
 
         assert!(store.assigned_ids(&url(r"C:\proj\img\a\x.png")).is_empty());
         assert_eq!(store.assigned_ids(&url(r"D:\out\img_a_x.png")), vec![red]);
+    }
+
+    /// 移動の後始末（#2029）が消した出所フォルダー 1 件。
+    fn removed_source(
+        fs: &Arc<dyn FileSystem>,
+        path: &str,
+        top_src: &str,
+        sub_dirs: &[&str],
+    ) -> crate::application::job_manager::RemovedSource {
+        crate::application::job_manager::RemovedSource {
+            fs: SourceFs(fs.clone()),
+            path: PathBuf::from(path),
+            top_src: PathBuf::from(top_src),
+            sub_dirs: sub_dirs.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    /// `C:\p\Sub`（`a.txt`・`S\b.txt`）を畳んで `D:\out` へ移動し、`S` と `Sub` が消えた実績。
+    fn flattened_sub_info(fs: &Arc<dyn FileSystem>) -> TransferUndoInfo {
+        let mut i = info(
+            vec![
+                (
+                    PathBuf::from(r"C:\p\Sub\a.txt"),
+                    PathBuf::from(r"D:\out\Sub_a.txt"),
+                ),
+                (
+                    PathBuf::from(r"C:\p\Sub\S\b.txt"),
+                    PathBuf::from(r"D:\out\Sub_S_b.txt"),
+                ),
+            ],
+            vec![SourceFs(fs.clone()), SourceFs(fs.clone())],
+            Vec::new(),
+            Vec::new(),
+            HashMap::from([
+                (
+                    PathBuf::from(r"C:\p\Sub\a.txt"),
+                    descended_placement(r"C:\p\Sub", &["Sub"], "a.txt"),
+                ),
+                (
+                    PathBuf::from(r"C:\p\Sub\S\b.txt"),
+                    descended_placement(r"C:\p\Sub", &["Sub", "S"], "b.txt"),
+                ),
+            ]),
+        );
+        i.removed_sources = vec![
+            removed_source(fs, r"C:\p\Sub\S", r"C:\p\Sub", &["S"]),
+            removed_source(fs, r"C:\p\Sub", r"C:\p\Sub", &[]),
+        ];
+        i
+    }
+
+    /// #2784: 階層を畳んで移動で空になって消えた出所フォルダー（起点 `Sub` とサブフォルダー `S`）の
+    /// 付与を落とし、Undo（`revert_all`）で戻す。運んだファイルのタグは畳んだ名前の着地へ移る。
+    ///
+    /// 落ちる条件: 消えたフォルダーのキーが残骸として残る／Undo で戻らない。
+    #[test]
+    fn a_flattened_move_forgets_the_removed_source_folders() {
+        let (store, red, _) = store_with(&[
+            &url(r"C:\p\Sub"),
+            &url(r"C:\p\Sub\S"),
+            &url(r"C:\p\Sub\a.txt"),
+            &url(r"C:\p\Sub\S\b.txt"),
+        ]);
+        let fs = mock_fs();
+        let plan = transfer(&fs, true, r"D:\out", &[(r"C:\p\Sub", &url(r"C:\p\Sub"))]);
+
+        let changes = plan.resolve(&store, true, Some(&flattened_sub_info(&fs)));
+        assert!(apply_all(&store, &changes));
+
+        for gone in [
+            r"C:\p\Sub",
+            r"C:\p\Sub\S",
+            r"C:\p\Sub\a.txt",
+            r"C:\p\Sub\S\b.txt",
+        ] {
+            assert!(store.assigned_ids(&url(gone)).is_empty(), "{gone}");
+        }
+        assert_eq!(store.assigned_ids(&url(r"D:\out\Sub_a.txt")), vec![red.clone()]);
+        assert_eq!(store.assigned_ids(&url(r"D:\out\Sub_S_b.txt")), vec![red.clone()]);
+
+        assert!(revert_all(&store, &changes));
+        for back in [
+            r"C:\p\Sub",
+            r"C:\p\Sub\S",
+            r"C:\p\Sub\a.txt",
+            r"C:\p\Sub\S\b.txt",
+        ] {
+            assert_eq!(store.assigned_ids(&url(back)), vec![red.clone()], "{back}");
+        }
+    }
+
+    /// #2784: 消えたフォルダーの変更は、同じトップレベル項目から展開した最初の項目の区間へ数える
+    /// ——区間の合計が変更列の長さと一致しないと、記録が項目ごとの区切り（#2496）を失う。
+    ///
+    /// 落ちる条件: フォルダーの変更をどの区間にも数えない／別の項目の区間へ数える。
+    #[test]
+    fn removed_folder_forgets_are_counted_in_the_first_items_span() {
+        let (store, _, _) = store_with(&[
+            &url(r"C:\p\Sub"),
+            &url(r"C:\p\Sub\S"),
+            &url(r"C:\p\Sub\S\b.txt"),
+        ]);
+        let fs = mock_fs();
+        let plan = transfer(&fs, true, r"D:\out", &[(r"C:\p\Sub", &url(r"C:\p\Sub"))]);
+
+        let (changes, spans) =
+            plan.resolve_with_spans(&store, true, Some(&flattened_sub_info(&fs)));
+        let spans = spans.expect("移動は区切りを返す");
+        assert_eq!(
+            spans,
+            vec![
+                (PathBuf::from(r"C:\p\Sub\a.txt"), 2),
+                (PathBuf::from(r"C:\p\Sub\S\b.txt"), 1),
+            ],
+            "a.txt 自身は未タグで、器 2 件の Forgotten だけが先頭の区間に入る"
+        );
+        assert_eq!(spans.iter().map(|(_, n)| n).sum::<usize>(), changes.len());
+        assert!(
+            changes[..2]
+                .iter()
+                .all(|c| matches!(c, TagKeyChange::Forgotten { .. }))
+        );
+    }
+
+    /// #2784: 付与の無いフォルダーは変更を作らない（空の `Forgotten` を積まない）。
+    #[test]
+    fn an_untagged_removed_folder_makes_no_change() {
+        let (store, red, _) = store_with(&[&url(r"C:\p\Sub\a.txt")]);
+        let fs = mock_fs();
+        let plan = transfer(&fs, true, r"D:\out", &[(r"C:\p\Sub", &url(r"C:\p\Sub"))]);
+
+        let changes = plan.resolve(&store, true, Some(&flattened_sub_info(&fs)));
+        assert_eq!(
+            changes,
+            vec![TagKeyChange::Moved {
+                from: url(r"C:\p\Sub\a.txt"),
+                to: url(r"D:\out\Sub_a.txt"),
+                tags: vec![red],
+            }]
+        );
+    }
+
+    /// #2784: フラット ID のクラウド（Google Drive）のサブフォルダーのキーは、そのフォルダー自身の
+    /// 境界パス（`gdrive://{id}`）。頂点のキーへ名前を連ねると実在しないキーになる。
+    ///
+    /// 落ちる条件: フラット ID でも実名を連ねる。
+    #[test]
+    fn a_removed_flat_id_folder_is_forgotten_by_its_own_id() {
+        let sub_key = VirtualPath::from_string("gdrive://sub1").to_canonical_url();
+        let (store, _, _) = store_with(&[&sub_key]);
+        let fs = mock_fs();
+        let top_key = VirtualPath::from_string("gdrive://top1").to_canonical_url();
+        let plan = transfer(&fs, true, r"D:\out", &[("gdrive://top1", &top_key)]);
+        let mut i = info(
+            vec![(
+                PathBuf::from("gdrive://child1"),
+                PathBuf::from(r"D:\out\Top_S_b.txt"),
+            )],
+            vec![SourceFs(fs.clone())],
+            Vec::new(),
+            Vec::new(),
+            HashMap::from([(
+                PathBuf::from("gdrive://child1"),
+                descended_placement("gdrive://top1", &["Top", "S"], "b.txt"),
+            )]),
+        );
+        i.removed_sources = vec![removed_source(
+            &fs,
+            "gdrive://sub1",
+            "gdrive://top1",
+            &["S"],
+        )];
+
+        let changes = plan.resolve(&store, true, Some(&i));
+        assert!(apply_all(&store, &changes));
+        assert!(store.assigned_ids(&sub_key).is_empty());
+    }
+
+    /// #2784: 別の出所 FS で消えた同じ境界パスのフォルダーは、その FS の頂点のキーで引く（#2073）。
+    /// 投入時の表に無い FS のフォルダーには触らない。
+    #[test]
+    fn a_removed_folder_of_an_unknown_fs_is_left_alone() {
+        let (store, _, _) = store_with(&[&url(r"C:\p\Sub")]);
+        let fs = mock_fs();
+        let other = mock_fs();
+        let plan = transfer(&fs, true, r"D:\out", &[(r"C:\p\Sub", &url(r"C:\p\Sub"))]);
+        let mut i = flattened_sub_info(&fs);
+        i.removed_sources = vec![removed_source(&other, r"C:\p\Sub", r"C:\p\Sub", &[])];
+
+        let changes = plan.resolve(&store, true, Some(&i));
+        assert!(
+            !changes
+                .iter()
+                .any(|c| matches!(c, TagKeyChange::Forgotten { .. })),
+            "{changes:?}"
+        );
     }
 
     /// `origin` が `None`（一覧が所在を載せていた等、#2033 の「導けない」）の展開項目は、
