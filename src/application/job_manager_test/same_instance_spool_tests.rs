@@ -51,6 +51,10 @@ struct SpoolFs {
     /// `open_write` の時点の reader 生存数。
     alive_at_open_write: Arc<Mutex<Vec<usize>>>,
     cancel_on_read: Option<Arc<AtomicBool>>,
+    /// `open_write` に渡されたサイズヒント。
+    size_hints: Arc<Mutex<Vec<Option<u64>>>>,
+    /// 真なら `get_item` の大きさを 0 と答える（`WPD_OBJECT_SIZE` を返さない端末）。
+    lists_zero_size: bool,
 }
 
 impl SpoolFs {
@@ -62,6 +66,8 @@ impl SpoolFs {
             busy_while_reading: true,
             alive_at_open_write: Arc::new(Mutex::new(Vec::new())),
             cancel_on_read: None,
+            size_hints: Arc::new(Mutex::new(Vec::new())),
+            lists_zero_size: false,
         }
     }
 
@@ -86,7 +92,11 @@ impl FileSystem for SpoolFs {
         self.inner.list_drives()
     }
     fn get_item(&self, path: &Path) -> Result<FileItem, AppError> {
-        self.inner.get_item(path)
+        let mut item = self.inner.get_item(path)?;
+        if self.lists_zero_size {
+            item.size = 0;
+        }
+        Ok(item)
     }
     fn open_read(&self, path: &Path) -> Result<Box<dyn Read + Send>, AppError> {
         let mut raw = self.inner.open_read(path)?;
@@ -211,6 +221,7 @@ impl WritableFileSystem for SpoolFs {
     ) -> Result<Box<dyn std::io::Write + Send>, AppError> {
         let alive = self.alive.load(Ordering::SeqCst);
         self.alive_at_open_write.lock().unwrap().push(alive);
+        self.size_hints.lock().unwrap().push(size_hint);
         if self.busy_while_reading && alive > 0 {
             return Err(Self::busy_error());
         }
@@ -220,6 +231,7 @@ impl WritableFileSystem for SpoolFs {
 }
 
 const SRC: &str = "C:\\src\\hello.txt";
+const SRC_DIR: &str = "C:\\src";
 const DEST_DIR: &str = "C:\\dest";
 const DEST_FILE: &str = "C:\\dest\\hello.txt";
 
@@ -294,6 +306,42 @@ fn run_move_job(src_fs: Arc<dyn FileSystem>, dest_fs: Arc<dyn FileSystem>) -> Re
     .execute(&ctx)
 }
 
+/// 同じ FS の中で `SRC` を `dest` へコピー（`is_move` なら移動）するジョブを流す。
+fn run_job_into(fs: Arc<dyn FileSystem>, dest: &str, is_move: bool) -> Result<(), AppError> {
+    let progress = |_: ProgressInfo| {};
+    let cancel = AtomicBool::new(false);
+    let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
+    let ctx = job_ctx(&progress, &cancel, &ui);
+    let items = TransferSource::all_from(vec![PathBuf::from(SRC)], Vec::new(), &fs);
+    if is_move {
+        MoveJob {
+            items,
+            dest: PathBuf::from(dest),
+            dest_fs: fs,
+            hwnd: None,
+            acl: Default::default(),
+            preserve_dir_timestamps: false,
+            unattended: None,
+            timestamp_tolerance: Default::default(),
+            verify: false,
+        }
+        .execute(&ctx)
+    } else {
+        CopyJob {
+            acl: Default::default(),
+            preserve_dir_timestamps: false,
+            unattended: None,
+            timestamp_tolerance: Default::default(),
+            items,
+            dest: PathBuf::from(dest),
+            dest_fs: fs,
+            hwnd: None,
+            verify: false,
+        }
+        .execute(&ctx)
+    }
+}
+
 /// `cross_fs_copy_items` を直接呼ぶ（進捗・キャンセルを観測したいテスト用）。
 fn run_cross(
     src_fs: Arc<dyn FileSystem>,
@@ -348,8 +396,8 @@ fn same_instance_closes_source_before_write() {
 }
 
 /// 宛先に同名が在る上書きでも成功する。
-/// 落ちる条件: 上書きの経路（退避改名・`create_file`・`open_write`）のどれかが reader の生きている
-/// 間に走る。
+/// 落ちる条件: 上書きの衝突解決を通った後の `open_write` が reader の生きている間に走る
+/// （WPD の退避改名は `open_write` の中なので、ここで順序を守れば読み切った後になる）。
 #[test]
 fn same_instance_overwrite_closes_source_first() {
     let inner = inner_with_source(true);
@@ -469,4 +517,58 @@ fn spool_progress_is_monotonic() {
         log.iter().any(|i| i.processed_bytes == size),
         "読み切り完了の境目（len）を通る"
     );
+}
+
+/// 読み切った項目は、一覧の大きさでなく読み切った実長をサイズヒントに申告する。
+/// 落ちる条件: ヒントを `item.size`（ここでは 0）や進捗の分母（実長の 2 倍）に戻す——WPD は
+/// 申告長と食い違う書き込みを確定しない。
+#[test]
+fn spooled_write_declares_the_read_length() {
+    let alive = Arc::new(AtomicUsize::new(0));
+    let mut fs = SpoolFs::new(inner_with_source(false), true, alive);
+    fs.lists_zero_size = true;
+    let hints = fs.size_hints.clone();
+    let dyn_fs: Arc<dyn FileSystem> = Arc::new(fs);
+
+    let res = run_copy_job(dyn_fs.clone(), dyn_fs);
+    assert!(res.is_ok(), "{res:?}");
+    assert_eq!(*hints.lock().unwrap(), vec![Some(payload().len() as u64)]);
+}
+
+/// 既存が出所そのもの（同じフォルダーへ戻す）なら、上書きを選んでいても書かず、移動も出所を
+/// 消さない。
+/// 落ちる条件: 読み切ったあと自分自身へ上書きする（`open_write` が呼ばれる）／移動がその後に
+/// 出所を消して唯一の実体を失う。
+#[test]
+fn same_instance_skips_overwriting_the_source_itself() {
+    for is_move in [false, true] {
+        let inner = MockFileSystem::new(vec![SRC]);
+        inner.set_read_data(PathBuf::from(SRC), payload());
+        let calls = inner.calls.clone();
+        let alive = Arc::new(AtomicUsize::new(0));
+        let fs = Arc::new(SpoolFs::new(inner, true, alive));
+        let at_open = fs.alive_at_open_write.clone();
+        let dyn_fs: Arc<dyn FileSystem> = fs;
+
+        let res = run_job_into(dyn_fs.clone(), SRC_DIR, is_move);
+        assert!(res.is_ok(), "is_move={is_move}: {res:?}");
+        assert!(
+            at_open.lock().unwrap().is_empty(),
+            "自分自身へ書かない (is_move={is_move})"
+        );
+        assert!(
+            dyn_fs.exists(Path::new(SRC)),
+            "出所が残る (is_move={is_move})"
+        );
+        let calls = calls.lock().unwrap();
+        assert!(
+            !calls.iter().any(|c| matches!(
+                c,
+                CallLog::DeleteItems(..)
+                    | CallLog::DeleteItemsPermanently(..)
+                    | CallLog::DeletePermanentlyWithoutElevation(..)
+            )),
+            "出所を消さない (is_move={is_move}): {calls:?}"
+        );
+    }
 }

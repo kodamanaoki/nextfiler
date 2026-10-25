@@ -3104,6 +3104,13 @@ impl CrossFsCtx<'_> {
             .is_some_and(|token| token.load(std::sync::atomic::Ordering::Relaxed))
     }
 
+    /// 出所を一時ファイルへ読み切ってから宛先を開く転送か（#2796）。同一インスタンスで、宛先が
+    /// 読み取りを閉じないと書けない FS（WPD）のとき。
+    fn spools_source(&self) -> bool {
+        crate::domain::file_system::is_same_filesystem(self.src_fs.as_ref(), self.dest_fs)
+            && self.w_dest_fs.needs_source_closed_before_write()
+    }
+
     /// 運ばなかった項目を控える（#1904）。トップレベル・配下のどちらも同じ口を通す。
     ///
     /// **表示名は呼び出し側が渡す。** `src` から `file_name()` で導くと、フラット id 系
@@ -3512,12 +3519,24 @@ fn copy_one_item(
             let planned_target = if let Some(existing_handle) = existing {
                 // 比較材料は**尋ねるときだけ**集める。「すべて〜」が確定した後も集めると、
                 // 宛先の `get_item`（クラウドでは 1 往復）を項目数ぶん無駄に払う。
-                let info = if conflict.needs_conflict_info() {
-                    conflict_info(ctx, dest_name, source_side, &existing_handle)
+                // 既存が出所そのもの（同じフォルダーへ戻す、配下を畳む移動で一部が既に宛先に居る
+                // など）なら尋ねずに飛ばす（#2796）。出所を読み切る FS では上書きが通ってしまい、
+                // 移動はその後に同じパスを出所として消す——唯一の実体が消える。読み切る前の WPD は
+                // `ERROR_BUSY` で必ず失敗していた（安全側）ので、ここで同じ結果を Skip で保つ。
+                let is_source_itself = ctx.spools_source()
+                    && ctx.dest_fs.canonicalize_path(&existing_handle)
+                        == ctx.src_fs.canonicalize_path(&src_path);
+                let resolution = if is_source_itself {
+                    ConflictResolution::Skip
                 } else {
-                    ConflictInfo::named(dest_name)
+                    let info = if conflict.needs_conflict_info() {
+                        conflict_info(ctx, dest_name, source_side, &existing_handle)
+                    } else {
+                        ConflictInfo::named(dest_name)
+                    };
+                    conflict.resolve(&info)
                 };
-                match conflict.resolve(&info) {
+                match resolution {
                     // 既存ハンドル（実 id）へ上書きする。新規 id を作らないため重複が生じない。
                     // トップレベルなら項目単位の着地として控える（#2532）——ジョブ全体の
                     // `ConflictResolver::overwrote` だけでは、Undo / Redo の分割がどの項目を
@@ -3620,9 +3639,7 @@ fn copy_one_item(
             // `item.size * 2`（変換する項目で総量不明なら 0 のまま＝バイト進捗なし）で出す。
             let mut spooled_len: Option<u64> = None;
             let mut progress_offset: u64 = 0;
-            if crate::domain::file_system::is_same_filesystem(ctx.src_fs.as_ref(), ctx.dest_fs)
-                && ctx.w_dest_fs.needs_source_closed_before_write()
-            {
+            if ctx.spools_source() {
                 let spool_total = file_total_bytes.saturating_mul(2);
                 let (file, len) = source_spool::spool_source(
                     &mut *reader,
