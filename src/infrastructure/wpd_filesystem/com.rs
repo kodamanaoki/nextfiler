@@ -1175,6 +1175,194 @@ mod tests {
         drop(session);
     }
 
+    /// 実機（`#[ignore]`）: 同じ端末へ 2 本のセッションから要求を重ねたとき、どの組み合わせが
+    /// `ERROR_BUSY` になり、拒まれる状態がどれだけ続くかを測って表示する（#2759）。
+    /// `--test-threads=1 --nocapture` で回す。
+    #[test]
+    #[ignore]
+    fn live_busy_probe() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Instant;
+
+        let devices = enumerate_devices().unwrap();
+        let Some(device) = devices.first().cloned() else {
+            eprintln!("WPD device not connected; skipped");
+            return;
+        };
+        let pnp_id = device.pnp_id.clone();
+        // 各セッションは同時に 1 スレッドからしか使わない（スコープ付きスレッドへ借用で渡すため）。
+        struct Probe(WpdSession);
+        // SAFETY: FTM のデバイス（モジュール doc）。同じセッションを並行には呼ばない。
+        unsafe impl Sync for Probe {}
+        impl std::ops::Deref for Probe {
+            type Target = WpdSession;
+            fn deref(&self) -> &WpdSession {
+                &self.0
+            }
+        }
+        let open = || Probe(WpdSession::open(&pnp_id, "live").unwrap());
+        let s1 = open();
+        let s2 = open();
+        let storage = s1.children(ROOT_ID).unwrap()[0].id.clone();
+        for leftover in s1.children(&storage).unwrap() {
+            if leftover.name.starts_with("nextfiler-busy-probe-") {
+                s1.delete(&leftover.id).unwrap();
+            }
+        }
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let folder = s1
+            .create_folder(&storage, &format!("nextfiler-busy-probe-{stamp}"))
+            .unwrap();
+        let body: Vec<u8> = (0..16_000_000u32).map(|i| (i % 251) as u8).collect();
+        let started = Instant::now();
+        let mut up = s1.begin_upload(&folder, "big.bin", body.len() as u64).unwrap();
+        for chunk in body.chunks(up.buffer_size()) {
+            up.write_all(chunk).unwrap();
+        }
+        let file = up.commit().unwrap();
+        eprintln!("upload 16MB: {:?}", started.elapsed());
+        let short = |r: Result<String, AppError>| match r {
+            Ok(s) => format!("ok {s}"),
+            Err(e) => format!("ERR {e:?}"),
+        };
+
+        // a: s1 でダウンロードを開いて 1 チャンク読んだまま止め、s2 から読む・開く。
+        {
+            let mut download = s1.open_download(&file).unwrap();
+            let mut buf = vec![0u8; 65536];
+            download.read(&mut buf).unwrap();
+            let t = Instant::now();
+            let listed = s2.children(&folder).map(|c| format!("{} items", c.len()));
+            eprintln!("a children: {} in {:?}", short(listed), t.elapsed());
+            let t = Instant::now();
+            let stat = s2.object(&file).map(|o| o.name);
+            eprintln!("a object: {} in {:?}", short(stat), t.elapsed());
+            let t = Instant::now();
+            let second = s2.open_download(&file).map(|_| "opened".to_string());
+            eprintln!("a open_download: {} in {:?}", short(second), t.elapsed());
+            let t = Instant::now();
+            let third = WpdSession::open(&pnp_id, "live").map(|_| "opened".to_string());
+            eprintln!("a open session: {} in {:?}", short(third), t.elapsed());
+            let t = Instant::now();
+            let same = s1.children(&folder).map(|c| format!("{} items", c.len()));
+            eprintln!("a same-session children: {} in {:?}", short(same), t.elapsed());
+            // 開いたまま止めたストリームを読み切れるか。
+            let mut total = 65536usize;
+            loop {
+                match download.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => total += n,
+                    Err(e) => {
+                        eprintln!("a resume read failed after {total}: {e}");
+                        break;
+                    }
+                }
+            }
+            eprintln!("a resumed read total {total}");
+        }
+
+        // 一覧を回し続けて、成功・失敗の数と、失敗が続いた最長の時間を測る。
+        fn hammer(
+            session: &WpdSession,
+            parent: &str,
+            stop: &AtomicBool,
+        ) -> (usize, usize, Duration, Vec<String>) {
+            let (mut ok, mut err) = (0, 0);
+            let mut streak_start: Option<Instant> = None;
+            let mut longest = Duration::ZERO;
+            let mut kinds = Vec::new();
+            while !stop.load(Ordering::Relaxed) {
+                match session.children(parent) {
+                    Ok(_) => {
+                        ok += 1;
+                        if let Some(s) = streak_start.take() {
+                            longest = longest.max(s.elapsed());
+                        }
+                    }
+                    Err(e) => {
+                        err += 1;
+                        streak_start.get_or_insert_with(Instant::now);
+                        let k = format!("{e:?}");
+                        if !kinds.contains(&k) {
+                            kinds.push(k);
+                        }
+                    }
+                }
+            }
+            if let Some(s) = streak_start {
+                longest = longest.max(s.elapsed());
+            }
+            (ok, err, longest, kinds)
+        }
+
+        // b: s1 がダウンロードを読み続ける間、s2 が一覧を回す。
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let lister = scope.spawn(|| hammer(&s2, &folder, &stop));
+            let t = Instant::now();
+            let mut download = s1.open_download(&file).unwrap();
+            let mut buf = vec![0u8; 65536];
+            let mut total = 0usize;
+            let mut read_errors = Vec::new();
+            loop {
+                match download.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => total += n,
+                    Err(e) => {
+                        read_errors.push(e.to_string());
+                        break;
+                    }
+                }
+            }
+            drop(download);
+            stop.store(true, Ordering::Relaxed);
+            let (ok, err, longest, kinds) = lister.join().unwrap();
+            eprintln!(
+                "b download {total} bytes in {:?} (errors {read_errors:?}); \
+                 lister ok {ok} err {err} longest-busy {longest:?} kinds {kinds:?}",
+                t.elapsed()
+            );
+        });
+
+        // c: s1 でダウンロードを開いたまま、s2 へアップロードする（端末内コピーの形）。
+        {
+            let t = Instant::now();
+            let result = (|| -> Result<String, AppError> {
+                let mut download = s1.open_download(&file)?;
+                let mut up = s2.begin_upload(&folder, "copy.bin", body.len() as u64)?;
+                let mut buf = vec![0u8; up.buffer_size()];
+                loop {
+                    let n = download.read(&mut buf).map_err(AppError::Io)?;
+                    if n == 0 {
+                        break;
+                    }
+                    up.write_all(&buf[..n]).map_err(AppError::Io)?;
+                }
+                drop(download);
+                up.commit()
+            })();
+            eprintln!("c same-device copy: {} in {:?}", short(result), t.elapsed());
+        }
+
+        // d: 2 本のセッションで同じフォルダーの一覧を同時に回す。
+        stop.store(false, Ordering::Relaxed);
+        std::thread::scope(|scope| {
+            let a = scope.spawn(|| hammer(&s1, &storage, &stop));
+            let b = scope.spawn(|| hammer(&s2, &storage, &stop));
+            std::thread::sleep(Duration::from_secs(5));
+            stop.store(true, Ordering::Relaxed);
+            for h in [a, b] {
+                let (ok, err, longest, kinds) = h.join().unwrap();
+                eprintln!("d lister ok {ok} err {err} longest-busy {longest:?} kinds {kinds:?}");
+            }
+        });
+
+        s1.delete(&folder).unwrap();
+    }
+
     /// 名前の 2 つが揃って `ERROR_NOT_FOUND` の項目だけが「実体なし」。片方でも取れれば実在
     /// （ストレージは `ORIGINAL_FILE_NAME` を持たず `NAME` だけ）。
     #[test]
