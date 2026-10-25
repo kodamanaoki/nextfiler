@@ -512,6 +512,36 @@ fn apply_move_as_d_then_t_keeps_subtree() {
     assert_eq!(names_under(&tree, "ROOT0000"), vec!["b"]);
 }
 
+/// 移動の `d`（m:1）と `t` が `ir` で別々の束に分かれても、`t` が部分木全体を運ぶ（実測）ので
+/// 次の束で元どおりに戻る。
+#[test]
+fn apply_move_split_across_batches_recreates_subtree() {
+    let mut tree = tree_of(vec![
+        folder("DIR00001", "ROOT0000", "a"),
+        folder("DIR00002", "ROOT0000", "b"),
+        folder("CHILD001", "DIR00001", "child"),
+    ]);
+    tree.apply_actions(
+        &[json!({"a": "d", "n": "DIR00001", "m": 1})],
+        Some("sn-2".to_string()),
+        &session(),
+    );
+    assert!(tree.get("CHILD001").is_none(), "束の終わりで一度外れる");
+    tree.apply_actions(
+        &[t_packet(&[
+            folder("DIR00001", "DIR00002", "a"),
+            folder("CHILD001", "DIR00001", "child"),
+        ])],
+        Some("sn-3".to_string()),
+        &session(),
+    );
+    assert_eq!(
+        tree.handle_chain("CHILD001").unwrap(),
+        vec!["DIR00002", "DIR00001", "CHILD001"]
+    );
+    assert_eq!(tree.get("CHILD001").unwrap().name.as_deref(), Some("child"));
+}
+
 #[test]
 fn apply_d_removes_subtree_after_batch() {
     let mut tree = tree_of(vec![

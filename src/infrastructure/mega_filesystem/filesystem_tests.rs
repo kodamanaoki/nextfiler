@@ -728,7 +728,55 @@ fn restore_catches_up_before_checking() {
     assert!(matches!(result, Err(AppError::AlreadyExists(n)) if n == "a.txt"));
     assert_eq!(outcome, TrashRestoreOutcome::default());
     assert!(m.sent("m").is_empty());
-    assert_eq!(m.sc_queries(), ["sn-1"]);
+    // 厳格な確認は `w`（追いついた印）を受け取るまで引く。
+    assert_eq!(m.sc_queries(), ["sn-1", "sn-2"]);
+    m.assert_fetches();
+}
+
+/// 通常のアクセスは `ir: 1` の続きを引き切り、`ir` の無い応答で出し切ったとみなす（`w` を待たない）。
+#[test]
+fn sc_continues_while_incomplete() {
+    let m = Mega::with_fetch_count(&tree_nodes(), Some(1), standard);
+    let fs = fs_of(&m).with_poll_interval(Duration::ZERO);
+    list(&fs, "/");
+    m.push_sc(
+        json!({"a": [{"a": "t", "t": {"f": [folder("ELSE0001", ROOT, "first")]}}], "ir": 1, "sn": "sn-2"})
+            .to_string(),
+    );
+    m.push_sc(sc_batch(
+        json!([{"a": "t", "t": {"f": [folder("ELSE0002", ROOT, "second")]}}]),
+        "sn-3",
+    ));
+    assert_eq!(
+        names(&list(&fs, "/")),
+        ["docs", "docs", "a.txt", "first", "second"]
+    );
+    assert_eq!(m.sc_queries(), ["sn-1", "sn-2"]);
+    m.assert_fetches();
+}
+
+/// 上限まで引いても出し切れないとき、通常のアクセスは適用した分で進み（`f` を送らない）、厳格な
+/// 確認（復元の直前）は `f` で取り直す。
+#[test]
+fn unsettled_sc_falls_back_to_full_fetch_only_when_strict() {
+    let endless = |m: &Mega| {
+        for i in 0..MAX_SC_ROUNDS {
+            m.push_sc(json!({"a": [], "ir": 1, "sn": format!("sn-x{i}")}).to_string());
+        }
+    };
+    let m = Mega::with_fetch_count(&rubbish_nodes(), Some(1), standard);
+    let fs = fs_of(&m).with_poll_interval(Duration::ZERO);
+    list(&fs, "/");
+    endless(&m);
+    list(&fs, "/");
+    assert_eq!(m.sc_queries().len(), MAX_SC_ROUNDS as usize);
+    m.assert_fetches();
+
+    let m = Mega::with_fetch_count(&rubbish_nodes(), Some(2), standard);
+    let fs = fs_of(&m);
+    list(&fs, "/");
+    endless(&m);
+    restore(&fs, &["/FILE0001"], None).1.unwrap();
     m.assert_fetches();
 }
 

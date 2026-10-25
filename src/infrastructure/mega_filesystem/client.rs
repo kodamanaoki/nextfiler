@@ -262,7 +262,8 @@ pub struct RawActions {
     pub packets: Vec<Value>,
     /// この応答を適用し終えた後の通し番号（`sn`）。無ければ据え置き。
     pub sn: Option<String>,
-    /// 待ち URL（`w`）。サーバーに溜まったパケットを出し切った（追いついた）印。
+    /// 待ち URL（`w`）。サーバーに溜まったパケットが無い印（実測: パケットのある応答の後、次の要求に
+    /// `w` だけが返る。`sn` は付かない）。待ち URL そのものへは行かない。
     pub wait_url: Option<String>,
     /// 小分けの配信中で、まだ続きがある（`ir: 1`）。
     pub incomplete: bool,

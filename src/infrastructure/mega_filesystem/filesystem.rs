@@ -92,6 +92,8 @@ enum CatchUp {
     Done,
     /// `sn` が古すぎる。`f` から取り直す。
     Resync,
+    /// 上限（[`MAX_SC_ROUNDS`]）まで引いても出し切れなかった（適用した分はツリーに入っている）。
+    Unsettled,
 }
 
 /// 新しいフォルダーを `p` で作るときのクライアント側の仮ハンドル（SDK の `makeDirectory` と同じ
@@ -298,9 +300,18 @@ impl MegaFileSystem {
             Some(_) => {
                 // 別のスレッドが追いついている最中なら、その完了を待たずに手元のツリーで進む
                 // （転送のワーカーが 1 往復ずつ並ばない）。
-                let Ok(_sync) = self.sync_lock.try_lock() else {
-                    return Ok(());
+                let _sync = match self.sync_lock.try_lock() {
+                    Ok(guard) => guard,
+                    Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                    Err(std::sync::TryLockError::WouldBlock) => return Ok(()),
                 };
+                // ロックを取るまでの間に別のスレッドが追いついていれば、もう 1 往復は要らない。
+                let still_stale = lock(&self.tree)
+                    .as_ref()
+                    .is_some_and(|tree| tree.checked_at.elapsed() >= self.poll_interval);
+                if !still_stale {
+                    return Ok(());
+                }
                 self.catch_up(false)
             }
         }
@@ -320,11 +331,18 @@ impl MegaFileSystem {
 
     /// `sc` で追いつく（呼び出し側が `sync_lock` を持つ）。退避路: `sn` が古すぎる（`-6`）なら `f` で
     /// 取り直す。通信の失敗は、最後に追いついてから [`DEFAULT_TREE_TTL`]（`ttl`）以内で `strict` で
-    /// なければ手元のツリーのまま進み、それを過ぎていれば `f` で取り直す。`-15`（セッション失効）は
-    /// 印を付けて `Unauthorized`。
+    /// なければ手元のツリーのまま進み、それを過ぎていれば `f` で取り直す。上限まで引いても出し切れ
+    /// なかったときも、`strict` なら `f` で取り直す。`-15`（セッション失効）は印を付けて `Unauthorized`。
     fn catch_up(&self, strict: bool) -> Result<(), AppError> {
-        match self.sync_actions() {
+        match self.sync_actions(strict) {
             Ok(CatchUp::Done) => Ok(()),
+            Ok(CatchUp::Unsettled) if !strict => Ok(()),
+            Ok(CatchUp::Unsettled) => {
+                log::debug!(
+                    "MEGA: sc did not settle before a strict check; fetching the whole tree"
+                );
+                self.fetch_tree()
+            }
             Ok(CatchUp::Resync) => {
                 log::debug!("MEGA: sc asked for a resync (-6); fetching the whole tree");
                 self.fetch_tree()
@@ -360,7 +378,12 @@ impl MegaFileSystem {
     ///
     /// 応答を待つ間に `f` の取り直しでツリーが差し替わっていたら（`sn` が違えば）、古い差分なので
     /// 捨てる。
-    fn sync_actions(&self) -> Result<CatchUp, AppError> {
+    ///
+    /// 出し切りの判定は SDK と同じく「`ir: 1` の無い応答を適用し終えた」こと（`sc_procEoo`）。実測では
+    /// パケットのある応答の後、**次の要求**に `w` だけの応答が返る。`strict` のとき（復元の直前の確認）は
+    /// 1 往復（約 0.9 秒）を足してでも、その `w` を受け取るまで引く——`ir` を付けずに分けて返された
+    /// 残りを見落とすと、他のクライアントが作った同名を見落とす（#2756 が防ぎたい事象）。
+    fn sync_actions(&self, strict: bool) -> Result<CatchUp, AppError> {
         let started = Instant::now();
         let mut total = ApplySummary::default();
         let mut reran_for_race = false;
@@ -390,7 +413,8 @@ impl MegaFileSystem {
             // 競合での引き直しは 1 回まで（転送が続いて書き込みが止まないと、いつまでも返れない）。
             let rerun = !reran_for_race && self.generation.load(Ordering::Acquire) != generation;
             reran_for_race |= rerun;
-            if !batch.incomplete && !rerun {
+            let settled = !batch.incomplete && (!strict || batch.wait_url.is_some());
+            if settled && !rerun {
                 let now = Instant::now();
                 tree.synced_at = now;
                 tree.checked_at = now;
@@ -402,7 +426,7 @@ impl MegaFileSystem {
             }
         }
         log::debug!("MEGA: sc did not settle in {MAX_SC_ROUNDS} responses: {total:?}");
-        Ok(CatchUp::Done)
+        Ok(CatchUp::Unsettled)
     }
 
     fn fetch_tree(&self) -> Result<(), AppError> {
