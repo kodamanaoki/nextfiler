@@ -1994,7 +1994,12 @@ fn retargeted_history_tag_changes(
     // 移動の戻し・やり直しも OS の衝突確認で［両方残す］を選ぶと別名に着地する（#2499）。親が
     // 変わるので改名用の付け替えは使えない。戻しは `dest` を送って `src` へ、やり直しは `src` を
     // 送って `dest` へ着く（`submit_reverse` / `submit_forward`）。
-    if let OperationRecord::Move { items, .. } = &entry.record {
+    if let OperationRecord::Move {
+        items,
+        removed_dirs,
+        ..
+    } = &entry.record
+    {
         let mut landings: Vec<tag_follow::MoveLanding> = items
             .iter()
             .filter_map(|(src, dest)| {
@@ -2016,7 +2021,24 @@ fn retargeted_history_tag_changes(
             info.descendant_items.values().flatten(),
             !undo,
         ));
-        return tag_follow::retarget_move_landings(&entry.tag_changes, &landings, !undo);
+        let changes = tag_follow::retarget_move_landings(&entry.tag_changes, &landings, !undo);
+        if !undo {
+            return changes;
+        }
+        // 前向きの後始末で消えたフォルダー（#2784）。戻し転送が `src_parent` の下へ同じ階層で
+        // 作り直した先（`ensured_dirs`）へ、落としたタグの戻し先を付け替える——ID 型 FS では
+        // 作り直すと ID が変わる（PR#2793 レビュー P2）。
+        let folders: Vec<tag_follow::MoveLanding> = removed_dirs
+            .iter()
+            .filter_map(|d| {
+                let actual = info.ensured_dirs.get(&d.rel_dir)?;
+                (actual != &d.path).then(|| tag_follow::MoveLanding {
+                    planned: d.path.clone(),
+                    actual: actual.clone(),
+                })
+            })
+            .collect();
+        return tag_follow::retarget_removed_folders(&changes, &folders);
     }
     // コピーのやり直しも衝突回避で別名に着地する（#2514）。写したタグは実際の着地へ当てる
     // ——記録どおりだと、計画上の宛先に居る利用者の同名ファイルにタグが付く。やり直しは `src` を
@@ -14064,6 +14086,74 @@ mod tests {
             Some(vec![2, 1, 1]),
         );
         let info = move_progress(true, &[0, 1, 2], &[]);
+        assert_eq!(
+            history_tag_changes(&entry, true, Some(&info)),
+            entry.tag_changes
+        );
+    }
+
+    /// #2784（PR#2793 レビュー P2）: Box など ID 型 FS の出所で消えたフォルダーは、Undo の戻し転送が
+    /// 作り直すと新しい ID になる。落としたタグの戻し先（`Forgotten::key`）を、戻し転送が `src_parent`
+    /// の下へ同じ階層で作り直した先（`ensured_dirs`）へ付け替える。パス型の消えたフォルダーと、
+    /// 作り直した先の分からないフォルダーは記録どおり。
+    ///
+    /// 落ちる条件: 旧 ID のキーへ戻す（作り直したフォルダーが未タグのまま旧キーが残骸として蘇る）／
+    /// やり直しでも付け替える。
+    #[test]
+    fn move_undo_rekeys_a_removed_flat_id_folder_to_the_recreated_id() {
+        let key = |s: &str| VirtualPath::from_string(s).to_canonical_url();
+        let red = vec![crate::domain::tag::TagId::new("red")];
+        let forgotten = |k: String| TagKeyChange::Forgotten {
+            key: k,
+            tags: red.clone(),
+        };
+        let mut entry = move3(
+            vec![
+                moved_item(0),
+                forgotten(key("box://old_sub")),
+                forgotten(key("box://old_s")),
+                forgotten(path_key(Path::new("C:\\src\\Local"))),
+                moved_item(1),
+                moved_item(2),
+            ],
+            Some(vec![4, 1, 1]),
+        );
+        let OperationRecord::Move { removed_dirs, .. } = &mut entry.record else {
+            unreachable!()
+        };
+        let dir = |path: &str, rel: &[&str]| RemovedDir {
+            path: PathBuf::from(path),
+            rel_dir: rel.iter().map(|s| s.to_string()).collect(),
+        };
+        *removed_dirs = vec![
+            dir("box://old_sub", &["Sub"]),
+            dir("box://old_s", &["Sub", "S"]),
+            dir("C:\\src\\Local", &["Local"]),
+        ];
+        let mut info = move_progress(true, &[0, 1, 2], &[]);
+        info.ensured_dirs = HashMap::from([
+            (vec!["Sub".to_string()], PathBuf::from("box://new_sub")),
+            // 作り直した ID が裸で返る形（#2508 の 2 回目以降の戻しと同じ）。
+            (
+                vec!["Sub".to_string(), "S".to_string()],
+                PathBuf::from("new_s"),
+            ),
+            (vec!["Local".to_string()], PathBuf::from("C:\\src\\Local")),
+        ]);
+
+        assert_eq!(
+            history_tag_changes(&entry, true, Some(&info)),
+            vec![
+                moved_item(0),
+                forgotten(key("box://new_sub")),
+                forgotten(key("box://new_s")),
+                forgotten(path_key(Path::new("C:\\src\\Local"))),
+                moved_item(1),
+                moved_item(2),
+            ]
+        );
+        // 作り直した先が実績に無ければ記録どおり。
+        info.ensured_dirs.clear();
         assert_eq!(
             history_tag_changes(&entry, true, Some(&info)),
             entry.tag_changes

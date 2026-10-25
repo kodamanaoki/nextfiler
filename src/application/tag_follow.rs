@@ -252,6 +252,39 @@ pub fn retarget_move_landings(
     rebase_landing_side(changes, &landing_tops(changes, landings, side), side)
 }
 
+/// 移動の後始末（#2029）で消えたフォルダーを落とした変更（`Forgotten`）の戻し先を、Undo の戻し転送が
+/// 作り直したフォルダーへ付け替える（#2784）。`landings` は消えたフォルダーごとの
+/// `(消える前の境界パス, 作り直した境界パス)`。
+///
+/// フラット ID（Box など）・MEGA では作り直すと ID・ハンドルが変わるので、記録どおりの旧キーへ
+/// 打ち消し（`Copied`）を当てると、作り直したフォルダーは未タグのまま、旧キーが残骸として蘇る
+/// （PR#2793 レビュー P2）。パス型では作り直しても同じパスなので、どの着地にも当たらず変わらない。
+/// `Forgotten` 以外には触らない。
+pub fn retarget_removed_folders(
+    changes: &[TagKeyChange],
+    landings: &[MoveLanding],
+) -> Vec<TagKeyChange> {
+    changes
+        .iter()
+        .map(|change| {
+            let TagKeyChange::Forgotten { key, tags } = change else {
+                return change.clone();
+            };
+            let relanded = landings.iter().find_map(|l| {
+                relanded_flat_id_key(key, &l.planned, &l.actual)
+                    .or_else(|| relanded_handle_key(key, &l.planned, &l.actual))
+            });
+            match relanded {
+                Some(key) => TagKeyChange::Forgotten {
+                    key,
+                    tags: tags.clone(),
+                },
+                None => change.clone(),
+            }
+        })
+        .collect()
+}
+
 /// フラット ID のクラウドへ戻した**配下の項目**の着地（#2531）。[`retarget_move_landings`] へ
 /// 記録の項目の着地と一緒に渡す。
 ///
