@@ -466,8 +466,9 @@ UI スレッドを待たせないこと。
   - Box: `recursive=true` を**付けない** `DELETE /folders/{id}`（空でないと 409
     `folder_not_empty`）。`CloudProvider::remove_empty_dir` の既定は「持たない」
   - pCloud: `deletefolder`（`deletefolderrecursive` でない方。空でないと 2006）
-  - WPD（MTP/PTP）: 再帰の旗を付けない `IPortableDeviceContent::Delete`（子があればデバイスが
-    拒む）
+  - WPD（MTP/PTP）: 子を列挙して 1 つでもあれば拒み、そのうえで再帰の旗を付けない
+    `IPortableDeviceContent::Delete`。列挙のあとに子が増えても削除自体が非再帰なので巻き込まない
+    （先に列挙して再帰削除する禁止形とはここが違う）
   - S3: フォルダーはマーカーキー + `CommonPrefixes` で、マーカーの `DeleteObject` は子に触れない。
     契約の「空でなければ失敗する」は配下の列挙 1 往復で満たす（競争があっても失うものが無い
     構造だから許される例外）
