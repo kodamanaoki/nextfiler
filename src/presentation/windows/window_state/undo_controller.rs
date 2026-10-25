@@ -1937,6 +1937,8 @@ fn rekey_all<V>(map: &mut HashMap<PathBuf, V>, renames: &[(PathBuf, PathBuf)]) {
 /// ファイル列を運び直すだけで後始末をしないので、戻しが作り直したフォルダーはやり直しの後も
 /// 残る——落とすと実体は在るのにタグだけ消える。件数と順序は保つ（区切り `tag_spans` が変更列の
 /// 連続区間を指す）ので、取り除かずに付与の空な（当てても何も変えない）変更へ置き換える。
+/// 判定は種別だけで出どころを見ない——移動の記録へ別の理由で `Forgotten` を積むようにするなら、
+/// ここも見直すこと。
 fn history_tag_changes(
     entry: &HistoryEntry,
     undo: bool,
@@ -5042,9 +5044,17 @@ impl UndoController {
             }
             None => {
                 let (changes, spans) = plan
+                    .as_ref()
                     .map(|p| p.resolve_with_spans(&store, success, undo_info))
                     .unwrap_or_default();
+                // 当てるが記録に積まない変更（#2784。Undo で作り直されないフォルダーのぶん）。
+                // 記録へ積む変更と同じ、適用前のストアで組む。
+                let unrecorded = plan
+                    .as_ref()
+                    .map(|p| p.unrecorded_changes(&store, undo_info))
+                    .unwrap_or_default();
                 let changed = tag_follow::apply_all(&store, &changes);
+                let changed = tag_follow::apply_all(&store, &unrecorded) || changed;
                 (changes, spans, changed)
             }
         };

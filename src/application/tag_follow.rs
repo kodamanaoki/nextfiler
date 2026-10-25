@@ -838,6 +838,30 @@ impl TagFollowPlan {
         }
     }
 
+    /// 当てるが**記録には積まない**変更（#2784）。移動の後始末で消えたフォルダーのうち、配下を
+    /// 通る項目が無い（Undo で作り直されない）もの。記録に積むと、Undo の打ち消しが実体の無い
+    /// キーへタグを戻す。`Transfer` の移動以外は空。
+    ///
+    /// [`resolve_with_spans`](Self::resolve_with_spans) と同じ（適用前の）ストアで組むこと。
+    pub fn unrecorded_changes(
+        &self,
+        store: &TagManager,
+        info: Option<&crate::application::job_manager::TransferUndoInfo>,
+    ) -> Vec<TagKeyChange> {
+        let (
+            Self::Transfer {
+                is_move: true,
+                sources,
+                ..
+            },
+            Some(info),
+        ) = (self, info)
+        else {
+            return Vec::new();
+        };
+        removed_source_forgets(store, info, sources).unanchored
+    }
+
     /// [`Transfer`](Self::Transfer) の変更列と項目ごとの件数。実績が無ければ両方空。
     fn resolve_transfer(
         &self,
@@ -1107,7 +1131,7 @@ fn resolve_transfer_like<'a>(
         }
         Some(changes)
     };
-    let mut removed = removed_source_forgets(store, info, sources);
+    let mut removed = removed_source_forgets(store, info, sources).anchored;
     let mut changes = Vec::new();
     let mut spans = Vec::with_capacity(info.items.len());
     for (i, ((src, dest), fs)) in info.items.iter().zip(&info.item_src_fs).enumerate() {
@@ -1120,11 +1144,15 @@ fn resolve_transfer_like<'a>(
         }
         spans.push((src.clone(), changes.len() - before));
     }
-    // 項目が 1 件も無い実績（区間を持たない）。件数の整合は取れないが、消えたことは確か。
-    let mut rest: Vec<(usize, Vec<TagKeyChange>)> = removed.into_iter().collect();
-    rest.sort_by_key(|(i, _)| *i);
-    changes.extend(rest.into_iter().flat_map(|(_, forgets)| forgets));
     (changes, spans)
+}
+
+/// [`removed_source_forgets`] の結果。
+struct RemovedSourceForgets {
+    /// 実績の項目の番号 → その項目の区間へ足す変更。
+    anchored: HashMap<usize, Vec<TagKeyChange>>,
+    /// 配下を通る項目が 1 件も無いフォルダーの変更。記録には積まない。
+    unanchored: Vec<TagKeyChange>,
 }
 
 /// 移動の後始末（#2029）で消えた出所フォルダーの付与を落とす変更を、**どの項目の区間へ足すか**
@@ -1135,14 +1163,23 @@ fn resolve_transfer_like<'a>(
 /// として既に動いている（`Moved`）か、残っていれば後始末が失敗してここへ来ない。
 ///
 /// 区間（`tag_spans`、#2496）は実績の項目と 1 対 1 で、合計が変更列の長さに一致しなければ記録が
-/// 区切りを失う。そこで、同じ投入時トップレベル項目（`top_src`）から展開された最初の項目の区間へ
-/// 足す（部分的な Undo でその項目が戻れば、器も作り直される）。該当が無ければ最後の項目へ。
+/// 区切りを失う。そこで、**そのフォルダーの配下にあった最初の項目**の区間へ足す——部分的な Undo で
+/// その項目が戻れば、戻し転送がフォルダーを作り直す（`ensure_dest_subdir`）。配下を通る項目が
+/// 無いフォルダー（元から空だった・一覧が所在を載せていて居場所を導けない）は Undo で作り直され
+/// ないので、記録に積むと打ち消し（`Copied`）が実体の無いキーへタグを戻して残骸を再生する。
+/// それらは `unanchored` へ分け、前向きでだけ当てる（[`TagFollowPlan::unrecorded_changes`]）。
 fn removed_source_forgets(
     store: &TagManager,
     info: &crate::application::job_manager::TransferUndoInfo,
     sources: &TagSourceKeys,
-) -> HashMap<usize, Vec<TagKeyChange>> {
-    let mut out: HashMap<usize, Vec<TagKeyChange>> = HashMap::new();
+) -> RemovedSourceForgets {
+    let mut out = RemovedSourceForgets {
+        anchored: HashMap::new(),
+        unanchored: Vec::new(),
+    };
+    if info.item_src_fs.len() != info.items.len() {
+        return out; // 実績の列が壊れている（`resolve_transfer_like` が追従しない）。
+    }
     for removed in &info.removed_sources {
         let Some(key) = removed_source_key(sources, removed) else {
             continue;
@@ -1151,6 +1188,7 @@ fn removed_source_forgets(
         if tags.is_empty() {
             continue;
         }
+        let change = TagKeyChange::Forgotten { key, tags };
         let anchor = info
             .items
             .iter()
@@ -1160,15 +1198,35 @@ fn removed_source_forgets(
                     && info
                         .descended_placements
                         .get(src)
-                        .is_some_and(|p| p.top_src == removed.top_src)
-            })
-            .or_else(|| info.items.len().checked_sub(1))
-            .unwrap_or(0);
-        out.entry(anchor)
-            .or_default()
-            .push(TagKeyChange::Forgotten { key, tags });
+                        .is_some_and(|p| placed_under(p, removed))
+            });
+        match anchor {
+            Some(i) => out.anchored.entry(i).or_default().push(change),
+            None => out.unanchored.push(change),
+        }
     }
     out
+}
+
+/// 展開した項目の配置 `p` が、消えたフォルダー `removed` の配下にあったか（#2784）。
+///
+/// 起点（`sub_dirs` が空）なら同じトップレベル項目から展開しただけで配下。サブフォルダーなら
+/// 出所での居場所（`origin.rel_dir` の 2 番目以降。先頭は起点自身の実名）が `sub_dirs` で始まる
+/// こと——`origin` を導けない項目（一覧が所在を載せていた等）は配下と言えない。
+fn placed_under(
+    p: &DescendedPlacement,
+    removed: &crate::application::job_manager::RemovedSource,
+) -> bool {
+    if p.top_src != removed.top_src {
+        return false;
+    }
+    if removed.sub_dirs.is_empty() {
+        return true;
+    }
+    p.origin
+        .as_ref()
+        .and_then(|o| o.rel_dir.get(1..))
+        .is_some_and(|rel| rel.starts_with(&removed.sub_dirs))
 }
 
 /// 消えた出所フォルダーの同一性キー（#2784）。導けなければ `None`。
@@ -3107,32 +3165,98 @@ mod tests {
     ///
     /// 落ちる条件: フォルダーの変更をどの区間にも数えない／別の項目の区間へ数える。
     #[test]
-    fn removed_folder_forgets_are_counted_in_the_first_items_span() {
-        let (store, _, _) = store_with(&[
+    fn removed_folder_forgets_are_counted_in_the_span_of_an_item_under_it() {
+        let (store, red, _) = store_with(&[
             &url(r"C:\p\Sub"),
             &url(r"C:\p\Sub\S"),
             &url(r"C:\p\Sub\S\b.txt"),
         ]);
         let fs = mock_fs();
         let plan = transfer(&fs, true, r"D:\out", &[(r"C:\p\Sub", &url(r"C:\p\Sub"))]);
+        let info = flattened_sub_info(&fs);
 
-        let (changes, spans) =
-            plan.resolve_with_spans(&store, true, Some(&flattened_sub_info(&fs)));
+        let (changes, spans) = plan.resolve_with_spans(&store, true, Some(&info));
         let spans = spans.expect("移動は区切りを返す");
+        let forgotten = |p: &str| TagKeyChange::Forgotten {
+            key: url(p),
+            tags: vec![red.clone()],
+        };
+        assert_eq!(
+            changes,
+            vec![
+                forgotten(r"C:\p\Sub"),
+                TagKeyChange::Moved {
+                    from: url(r"C:\p\Sub\S\b.txt"),
+                    to: url(r"D:\out\Sub_S_b.txt"),
+                    tags: vec![red.clone()],
+                },
+                forgotten(r"C:\p\Sub\S"),
+            ],
+            "起点 Sub は先頭の a.txt の区間、S は配下の b.txt の区間"
+        );
         assert_eq!(
             spans,
             vec![
-                (PathBuf::from(r"C:\p\Sub\a.txt"), 2),
-                (PathBuf::from(r"C:\p\Sub\S\b.txt"), 1),
-            ],
-            "a.txt 自身は未タグで、器 2 件の Forgotten だけが先頭の区間に入る"
+                (PathBuf::from(r"C:\p\Sub\a.txt"), 1),
+                (PathBuf::from(r"C:\p\Sub\S\b.txt"), 2),
+            ]
         );
-        assert_eq!(spans.iter().map(|(_, n)| n).sum::<usize>(), changes.len());
-        assert!(
-            changes[..2]
-                .iter()
-                .all(|c| matches!(c, TagKeyChange::Forgotten { .. }))
+        assert!(plan.unrecorded_changes(&store, Some(&info)).is_empty());
+    }
+
+    /// #2784: 配下を通る項目が無いフォルダー（元から空だった `E`）は Undo で作り直されないので、
+    /// 記録には積まず、前向きでだけ当てる（`unrecorded_changes`）。
+    ///
+    /// 落ちる条件: 記録に積む（Undo の打ち消しが実体の無い `E` へタグを戻し、残骸を再生する）／
+    /// 当てない（`E` のキーが残骸のまま残る）。
+    #[test]
+    fn a_removed_folder_without_items_under_it_is_forgotten_unrecorded() {
+        let (store, red, _) = store_with(&[&url(r"C:\p\Sub\E")]);
+        let fs = mock_fs();
+        let plan = transfer(&fs, true, r"D:\out", &[(r"C:\p\Sub", &url(r"C:\p\Sub"))]);
+        let mut info = flattened_sub_info(&fs);
+        info.removed_sources
+            .insert(0, removed_source(&fs, r"C:\p\Sub\E", r"C:\p\Sub", &["E"]));
+
+        let (changes, _) = plan.resolve_with_spans(&store, true, Some(&info));
+        assert!(changes.is_empty(), "{changes:?}");
+        assert_eq!(
+            plan.unrecorded_changes(&store, Some(&info)),
+            vec![TagKeyChange::Forgotten {
+                key: url(r"C:\p\Sub\E"),
+                tags: vec![red],
+            }]
         );
+        // コピーには後始末が無い。
+        let copy = transfer(&fs, false, r"D:\out", &[(r"C:\p\Sub", &url(r"C:\p\Sub"))]);
+        assert!(copy.unrecorded_changes(&store, Some(&info)).is_empty());
+    }
+
+    /// #2784: MEGA の出所のサブフォルダーのキーは、頂点のキーへ境界パスの相対区間（ハンドル）を
+    /// 連ねたもの。実名を連ねると実在しないキー（`…/SUBC0003/S`）になる。
+    ///
+    /// 落ちる条件: MEGA でも `sub_dirs` の実名を連ねる。
+    #[test]
+    fn a_removed_mega_folder_is_forgotten_by_its_handle_chain() {
+        let sub = format!("{MEGA_SUB}/DIRS0004");
+        let (store, _, _) = store_with(&[&sub]);
+        let fs = mock_fs();
+        let plan = transfer(&fs, true, r"D:\out", &[("/DIRA0001/SUBC0003", MEGA_SUB)]);
+        let mut info = transfer_info(&fs, "/DIRA0001/SUBC0003/DIRS0004/FILE0005", r"D:\out\b.txt");
+        info.descended_placements = HashMap::from([(
+            PathBuf::from("/DIRA0001/SUBC0003/DIRS0004/FILE0005"),
+            descended_placement("/DIRA0001/SUBC0003", &["Sub", "S"], "b.txt"),
+        )]);
+        info.removed_sources = vec![removed_source(
+            &fs,
+            "/DIRA0001/SUBC0003/DIRS0004",
+            "/DIRA0001/SUBC0003",
+            &["S"],
+        )];
+
+        let changes = plan.resolve(&store, true, Some(&info));
+        assert!(apply_all(&store, &changes));
+        assert!(store.assigned_ids(&sub).is_empty(), "{changes:?}");
     }
 
     /// #2784: 付与の無いフォルダーは変更を作らない（空の `Forgotten` を積まない）。
