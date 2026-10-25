@@ -3533,6 +3533,11 @@ fn copy_one_item(
                 // 出所として消す——唯一の実体が消える。UI のガード（`is_redundant_transfer`）は
                 // 全項目がその場のときしか弾かないので、ここが最後の砦。保存先が別なら同一性は
                 // 無いので見ない。
+                //
+                // **［両方残す］の答えも尋ねる前に Skip にする。** 出所を切り詰めはしないが、それは
+                // 「その場への複製」で利用者が頼んだ転送ではない——全項目がその場なら UI が転送ごと
+                // 捨てる（`is_redundant_transfer`）ので、一部だけその場の選択でも同じ結果に揃える
+                // （REST の `is_same_item` も答えを問わず Skip）。
                 let is_source_itself = ctx.same_store()
                     && ctx.dest_fs.canonicalize_path(&existing_handle)
                         == ctx.src_fs.canonicalize_path(&src_path);

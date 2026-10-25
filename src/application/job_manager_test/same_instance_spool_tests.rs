@@ -597,6 +597,58 @@ fn same_instance_skips_overwriting_the_source_itself() {
     }
 }
 
+/// 同じ物理書庫を**別インスタンス**で開いた組（2 つのペインで同じ書庫を開いた形）でも、衝突の相手が
+/// 出所自身なら上書きしない。インスタンスは別なのでネイティブ転送には乗らず、ストリーミングへ来る。
+/// 落ちる条件: 出所自身の判定がインスタンス同一性（`is_same_filesystem`）だけを見て、同じ保存先
+/// （`is_same_store`）を見ない（宛先の `open_write` が呼ばれる）。
+#[test]
+fn same_backing_store_in_another_instance_skips_the_source_itself() {
+    use crate::tests::mocks::MockBackedFs;
+    const ARCHIVE: &str = "C:\\work\\a.zip";
+    let src_base = MockFileSystem::new(vec![SRC]);
+    src_base.set_read_data(PathBuf::from(SRC), payload());
+    // 宛先のインスタンスからも同じエントリが見える。
+    let dest_base = MockFileSystem::new(vec![SRC]);
+    let dest_calls = dest_base.calls.clone();
+    let src_fs: Arc<dyn FileSystem> = Arc::new(MockBackedFs::with_base(ARCHIVE, src_base));
+    let dest_fs: Arc<dyn FileSystem> = Arc::new(MockBackedFs::with_base(ARCHIVE, dest_base));
+
+    let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
+    let mut conflict = ConflictResolver::new(&ui, false);
+    let progress = |_: ProgressInfo| {};
+    let (outcomes, _unfinished, result) = cross_fs_copy_items(
+        vec![PathBuf::from(SRC)],
+        None,
+        None,
+        src_fs,
+        PathBuf::from(SRC_DIR),
+        dest_fs,
+        &progress,
+        None,
+        &mut conflict,
+        false,
+        None,
+        None,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert!(
+        matches!(
+            outcomes[0].kind,
+            crate::application::job_manager::ItemOutcomeKind::Skipped
+        ),
+        "{:?}",
+        outcomes[0].kind
+    );
+    assert!(
+        !dest_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| matches!(c, CallLog::OpenWrite(..))),
+        "同じ書庫のエントリ自身へ書かない"
+    );
+}
+
 /// 読みながら書く FS でも、衝突の相手が出所と**別の実体**なら従来どおり上書きし、移動は出所を消す。
 /// 落ちる条件: 出所自身かの判定が広すぎて（同じインスタンスというだけで）別の実体への上書きまで
 /// 飛ばす。

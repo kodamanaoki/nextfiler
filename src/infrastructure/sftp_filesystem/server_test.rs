@@ -1328,12 +1328,13 @@ fn test_cross_fs_copy_local_to_sftp() {
     );
 }
 
-/// 認証事前検証（[`SftpProvider::validate_connection`]）が、正しい資格情報では `Ok`、誤った
-/// パスワードでは `Err(AuthenticationError)` を返すことを実プロトコルで確認する。接続ダイアログの
-/// フローはこの結果で誤資格情報の保存・キャッシュを回避する。
 /// 同じ SFTP の中で、衝突の相手が出所自身になるファイルを［上書き］で運んでも、出所を切り詰めず
 /// 飛ばす（#2801）。SFTP の `open_write` は CREATE|TRUNCATE なので、上書きに進むと読む前に出所が
-/// 0 バイトになり、移動ではその後に出所が消される。
+/// 0 バイトになる。
+///
+/// 測るのはコピー（`cross_fs_copy_items`）の結果まで。移動が出所を消すのは `Copied` 系の項目だけ
+/// なので、ここで `Skipped` に返れば移動も出所を消さない——移動のジョブそのものはモックの
+/// `same_instance_skips_overwriting_the_source_itself` が回す。
 ///
 /// 落ちる条件: 同一インスタンスの「出所自身」判定が読み切る FS（WPD）に限られていて、上書きに
 /// 進む（中身が 0 バイトになる／結果が `Skipped` にならない）。
@@ -1373,7 +1374,7 @@ fn test_cross_fs_copy_within_sftp_skips_the_source_itself() {
     assert_eq!(outcomes.len(), 1);
     assert!(
         matches!(outcomes[0].kind, ItemOutcomeKind::Skipped),
-        "移動が出所を消さない結果で返る: {:?}",
+        "Skipped で返る（移動はこれで出所を消さない）: {:?}",
         outcomes[0].kind
     );
     assert_eq!(unfinished.len(), 1, "スキップとして一覧に載る");
@@ -1383,6 +1384,9 @@ fn test_cross_fs_copy_within_sftp_skips_the_source_itself() {
     }
 }
 
+/// 認証事前検証（[`SftpProvider::validate_connection`]）が、正しい資格情報では `Ok`、誤った
+/// パスワードでは `Err(AuthenticationError)` を返すことを実プロトコルで確認する。接続ダイアログの
+/// フローはこの結果で誤資格情報の保存・キャッシュを回避する。
 #[test]
 fn test_validate_connection_accepts_correct_rejects_wrong() {
     use crate::domain::error::AppError;
