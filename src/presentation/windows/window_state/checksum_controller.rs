@@ -529,8 +529,13 @@ mod tests {
             name("https://onedrive.live.com/Documents/folder"),
             Some("folder".into())
         );
-        // ドライブルート（`parent()` が無い）は名前にしない。
-        assert_eq!(name("https://onedrive.live.com/Documents"), None);
+        // ドライブルート（`parent()` が無い）は名前にしない。個人用のドライブルートは 0 段で、
+        // `Documents` はその直下のフォルダー（#2790）。
+        assert_eq!(name("https://onedrive.live.com"), None);
+        assert_eq!(
+            name("https://onedrive.live.com/Documents"),
+            Some("Documents".into())
+        );
         assert_eq!(
             name("gdrive://root:Google%20Drive/abc123:dist"),
             Some("dist".into())

@@ -299,10 +299,10 @@ mod tests {
 
     #[test]
     fn onedrive_root_gets_service_root_supplemented() {
-        // OneDrive ルートは parent() が None で途切れるため、補完が効かないと
+        // OneDrive のドライブルートは parent() が None で途切れるため、補完が効かないと
         // チェーンが自分 1 件だけになり、パンくずが上位階層を失う
         let path = VirtualPath::OneDrive {
-            url: "https://graph.microsoft.com/v1.0/me/drive/root".to_string(),
+            url: "https://onedrive.live.com".to_string(),
         };
         let chain = ancestor_chain(&path);
 
@@ -313,6 +313,24 @@ mod tests {
         );
         assert_eq!(chain[0], VirtualPath::from_string("cloud://"));
         assert_eq!(chain.last(), Some(&path));
+        assert_no_duplicates(&path);
+    }
+
+    /// 個人用 OneDrive のルート直下は、ドライブルート `https://onedrive.live.com` を挟んで
+    /// 疑似ルートへ繋がる（#2790）。`parent()` が直下を親なしと返していた間は、ドライブルートが
+    /// 抜けて `cloud:// > onedrive-root:// > 子` になっていた。
+    #[test]
+    fn onedrive_consumer_root_child_chains_through_drive_root() {
+        let path = VirtualPath::from_string("https://onedrive.live.com/nf-verify-2781");
+        assert_eq!(
+            urls(&path),
+            vec![
+                "cloud://".to_string(),
+                ONEDRIVE_ROOT_PATH.to_string(),
+                "https://onedrive.live.com".to_string(),
+                "https://onedrive.live.com/nf-verify-2781".to_string(),
+            ]
+        );
         assert_no_duplicates(&path);
     }
 

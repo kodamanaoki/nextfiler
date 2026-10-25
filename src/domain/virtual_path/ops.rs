@@ -283,9 +283,23 @@ impl VirtualPathOps for VirtualPath {
                         })
                     }
                 } else {
-                    // Consumer: /Documents/folder/...
-                    // ルートは segments.len() <= 1
-                    if segments.len() <= 1 {
+                    // Consumer: ドライブルートは `https://onedrive.live.com`（0 段）で、
+                    // `/Documents` はルート直下の普通のフォルダー（#2790。1 段をルートと
+                    // 仮定していたため、直下の項目が親なし＝ルート扱いになり削除・転送を
+                    // 拒否していた）。ブラウザーの `?id=` を展開した `/personal/{cid}/…` は
+                    // `personal/{cid}` までがドライブの入れ物——FS 側の `url_prefix` 解決
+                    // （`onedrive_filesystem.rs`）と同じ境界に揃える。ドライブ直下に
+                    // `personal` という名前の実フォルダーがあると、その配下も入れ物に読む
+                    // （綴りから区別できない既知の曖昧さ。FS 側も同じくドライブルートへ解く
+                    // ので、ここだけ 1 項目として扱うと操作がドライブルートへ飛ぶ）。
+                    let root_len = if segments.first().map(String::as_str) == Some("personal")
+                        && segments.len() >= 2
+                    {
+                        2
+                    } else {
+                        0
+                    };
+                    if segments.len() <= root_len {
                         None
                     } else {
                         // デコード済みセグメントを再エンコードして URL を構築する。
@@ -294,9 +308,14 @@ impl VirtualPathOps for VirtualPath {
                             .map(|s| urlencoding::encode(s).into_owned())
                             .collect::<Vec<_>>()
                             .join("/");
-                        Some(Self::OneDrive {
-                            url: format!("https://{}/{}", host, parent_path),
-                        })
+                        // ルート直下の親はドライブルートそのもの。末尾 `/` を付けずに
+                        // ツリー・一覧が載せる綴り（`https://onedrive.live.com`）へ揃える。
+                        let url = if parent_path.is_empty() {
+                            format!("https://{host}")
+                        } else {
+                            format!("https://{host}/{parent_path}")
+                        };
+                        Some(Self::OneDrive { url })
                     }
                 }
             }

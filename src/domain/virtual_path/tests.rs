@@ -1378,13 +1378,19 @@ fn test_onedrive_parent_consumer() {
             url: "https://onedrive.live.com/Documents".to_string(),
         }
     );
-    // ルート（1セグメント）からは上に行けない
+    // `Documents` はルート直下の普通のフォルダーで、親はドライブルート（0 段, #2790）。
+    // ドライブルートからは上に行けない。
+    let drive_root = od
+        .expect_parent("onedrive consumer folder")
+        .expect_parent("onedrive consumer documents")
+        .expect_parent("onedrive consumer drive root");
     assert_eq!(
-        od.expect_parent("onedrive consumer folder")
-            .expect_parent("onedrive consumer documents")
-            .parent(),
-        None
+        drive_root,
+        VirtualPath::OneDrive {
+            url: "https://onedrive.live.com".to_string(),
+        }
     );
+    assert_eq!(drive_root.parent(), None);
 }
 
 #[test]
@@ -1650,14 +1656,15 @@ fn test_onedrive_personal_vs_business() {
         "Business URL must contain /personal/"
     );
 
-    // Consumer のルート（1セグメント）は parent() が None を返す
+    // Consumer のドライブルート（0 セグメント）は parent() が None を返す（#2790。
+    // 1 セグメントはルート直下の項目）
     let consumer_root = VirtualPath::OneDrive {
-        url: "https://onedrive.live.com/root".to_string(),
+        url: "https://onedrive.live.com".to_string(),
     };
     assert_eq!(
         consumer_root.parent(),
         None,
-        "Consumer single-segment path has no parent"
+        "Consumer zero-segment path has no parent"
     );
 
     // Business のルート（/personal/username/Documents まで）は parent() が None を返す
@@ -6459,9 +6466,9 @@ fn root_locations_cover_every_scheme() {
         ),
         (
             VirtualPath::OneDrive {
-                url: "https://onedrive.live.com/Documents".to_string(),
+                url: "https://onedrive.live.com".to_string(),
             },
-            "OneDrive Consumer ドライブルート",
+            "OneDrive Consumer ドライブルート（0 段。`/Documents` は直下の 1 項目, #2790）",
         ),
         // 接続型 FS のサーバールート。
         (sample_sftp("/"), "SFTP のサーバールート"),
@@ -6517,6 +6524,12 @@ fn non_root_locations_are_transferable() {
             },
             "OneDrive のフォルダー",
         ),
+        (
+            VirtualPath::OneDrive {
+                url: "https://onedrive.live.com/Documents".to_string(),
+            },
+            "OneDrive Consumer のルート直下のフォルダー（#2790）",
+        ),
         (sample_sftp("/home/alice"), "SFTP のフォルダー"),
         (sample_ftp("/pub", false), "FTP のフォルダー"),
         (sample_webdav("/dav/docs", true), "WebDAV のフォルダー"),
@@ -6535,6 +6548,66 @@ fn non_root_locations_are_transferable() {
 
     for (vp, why) in non_roots {
         assert!(!vp.is_root_location(), "{why}: {vp:?}");
+    }
+}
+
+/// 個人用 OneDrive のドライブルートは `https://onedrive.live.com`（**0 段**）で、ルート直下は
+/// 親の中の 1 項目（#2790）。`parent()` が Consumer のルートを 1 段と仮定していたため、
+/// ルート直下の項目が親なし＝ルート扱いになり、削除・コピー・移動が「ルートは削除できません」で
+/// 止まっていた。綴りは一覧の行と同じく `from_string` で組む（`selection_contains_root` の経路）。
+#[test]
+fn onedrive_consumer_root_children_are_not_roots() {
+    let root = VirtualPath::from_string("https://onedrive.live.com");
+    assert!(root.is_root_location(), "ドライブルートはルート: {root:?}");
+    assert_eq!(root.parent(), None, "ドライブルートに親は無い");
+    assert!(VirtualPath::from_string("https://onedrive.live.com/").is_root_location());
+
+    for url in [
+        "https://onedrive.live.com/nf-verify-2781",
+        "https://onedrive.live.com/Documents",
+        "https://onedrive.live.com/photo.jpg",
+    ] {
+        let vp = VirtualPath::from_string(url);
+        assert!(!vp.is_root_location(), "ルート直下は 1 項目: {url}");
+        assert_eq!(
+            vp.parent(),
+            Some(VirtualPath::OneDrive {
+                url: "https://onedrive.live.com".to_string(),
+            }),
+            "ルート直下の親はドライブルート: {url}"
+        );
+    }
+
+    // ブラウザーの `?id=` を展開した形は `personal/{cid}` がドライブの入れ物（FS 側の
+    // `url_prefix` 解決と同じ境界）。
+    let personal_root =
+        VirtualPath::from_string("https://onedrive.live.com/personal/351b05e83ae50a44");
+    assert!(personal_root.is_root_location(), "{personal_root:?}");
+    let personal_child =
+        VirtualPath::from_string("https://onedrive.live.com/personal/351b05e83ae50a44/Documents");
+    assert!(!personal_child.is_root_location(), "{personal_child:?}");
+    assert_eq!(personal_child.parent(), Some(personal_root));
+}
+
+/// ルート直下の 1 項目はどのサービスでもルートではない（#2790 の対照）。#2787 の実機検証で
+/// 片付けに使った `nf-verify-2781` の綴りそのもので、OneDrive 個人用以外は元から正しいことを
+/// 固定する。
+#[test]
+fn root_children_are_not_roots_across_services() {
+    for url in [
+        "https://onedrive.live.com/nf-verify-2781",
+        "https://www.dropbox.com/home/nf-verify-2781",
+        "mega://alice@example.com/AbCd1234",
+        "sftp://alice@example.com:22/nf-verify-2781",
+        "https://contoso-my.sharepoint.com/personal/u/Documents/nf-verify-2781",
+    ] {
+        let vp = VirtualPath::from_string(url);
+        assert!(
+            !vp.is_root_location(),
+            "ルート直下は 1 項目: {url} → {vp:?}"
+        );
+        let parent = vp.parent().unwrap_or_else(|| panic!("親がある: {url}"));
+        assert!(parent.is_root_location(), "親はルート: {url} → {parent:?}");
     }
 }
 
