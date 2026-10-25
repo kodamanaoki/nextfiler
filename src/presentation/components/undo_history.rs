@@ -291,6 +291,7 @@ mod tests {
             acl_snapshots: Vec::new(),
             verify: false,
             src_names: Default::default(),
+            removed_dirs: Vec::new(),
         }
     }
 
@@ -395,6 +396,7 @@ mod tests {
             acl_snapshots: Vec::new(),
             verify: false,
             src_names,
+            removed_dirs: Vec::new(),
         };
         let rows = history_rows(&[entry(1, 0, copy), entry(2, 0, moved)], &labels());
         assert_eq!(rows[0].target, "report.pdf");

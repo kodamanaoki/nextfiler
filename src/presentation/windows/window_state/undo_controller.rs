@@ -158,6 +158,16 @@ pub struct VirtualTrashRecord {
     pub items: Vec<(PathBuf, PathBuf)>,
 }
 
+/// 前向きの移動の後始末（#2029）で消えた出所フォルダー。`path` は消える前の境界パス、
+/// `rel_dir` は `src_parent` からの階層 `[top_name] + sub_dirs`——Undo の戻し転送が
+/// `ensure_dest_subdir` で作り直すときの相対セグメント列と同じ形。読み手は移動の Undo の
+/// タグ付け替え（#2784）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemovedDir {
+    pub path: PathBuf,
+    pub rel_dir: Vec<String>,
+}
+
 /// すべてのファイル操作を記録する統一履歴レコード。
 ///
 /// `undo_action`/`redo_action` 相当の逆操作・再適用は [`UndoController`] が種別ごとに
@@ -252,6 +262,10 @@ pub enum OperationRecord {
         verify: bool,
         /// 出所での表示名（#2789）。規約は [`PendingTransfer::src_names`] と同じ（キーは出所パス）。
         src_names: HashMap<PathBuf, String>,
+        /// 前向きの移動の後始末（#2029）で消えた出所フォルダー（#2784）。前向きの記録だけが
+        /// 埋め、Undo/Redo で作り直す記録・分割はそのまま引き継ぐ。読み手は移動の Undo の
+        /// タグ付け替え。
+        removed_dirs: Vec<RemovedDir>,
     },
     /// 複製（#1087 / #1427）。**1 回の複製操作 = 1 レコード**で、複数選択なら実際に作れた
     /// 全件を持つ。Undo = 生成物群をごみ箱送り。Redo = `items` を同じ名前で作り直す。
@@ -1798,6 +1812,7 @@ fn rebuild_move_landings(
         mut acl_snapshots,
         verify,
         mut src_names,
+        removed_dirs,
     } = record
     else {
         return record;
@@ -1883,6 +1898,7 @@ fn rebuild_move_landings(
         acl_snapshots,
         verify,
         src_names,
+        removed_dirs,
     }
 }
 
@@ -1931,7 +1947,37 @@ fn rekey_all<V>(map: &mut HashMap<PathBuf, V>, renames: &[(PathBuf, PathBuf)]) {
 /// [`tag_follow::retarget_copy_landings`]、#2514）。当てる
 /// 変更（`follow_tags`）と積み直す変更（`apply_completion`）の両方がここを通る——片方だけ直すと、
 /// 次の Undo / Redo が直していない側のキーを動かす。
+///
+/// **移動のやり直しは、消えた出所フォルダーの付与を落とさない**（#2784）。移動の記録に載る
+/// `Forgotten` は、前向きの後始末（#2029）が消したフォルダーのぶんだけ。やり直しは展開済みの
+/// ファイル列を運び直すだけで後始末をしないので、戻しが作り直したフォルダーはやり直しの後も
+/// 残る——落とすと実体は在るのにタグだけ消える。件数と順序は保つ（区切り `tag_spans` が変更列の
+/// 連続区間を指す）ので、取り除かずに付与の空な（当てても何も変えない）変更へ置き換える。
+/// 判定は種別だけで出どころを見ない——移動の記録へ別の理由で `Forgotten` を積むようにするなら、
+/// ここも見直すこと。
 fn history_tag_changes(
+    entry: &HistoryEntry,
+    undo: bool,
+    undo_info: Option<&TransferUndoInfo>,
+) -> Vec<TagKeyChange> {
+    let changes = retargeted_history_tag_changes(entry, undo, undo_info);
+    if undo || !matches!(entry.record, OperationRecord::Move { .. }) {
+        return changes;
+    }
+    changes
+        .into_iter()
+        .map(|c| match c {
+            TagKeyChange::Forgotten { key, .. } => TagKeyChange::Forgotten {
+                key,
+                tags: Vec::new(),
+            },
+            other => other,
+        })
+        .collect()
+}
+
+/// [`history_tag_changes`] の着地の付け替え。
+fn retargeted_history_tag_changes(
     entry: &HistoryEntry,
     undo: bool,
     undo_info: Option<&TransferUndoInfo>,
@@ -1948,7 +1994,12 @@ fn history_tag_changes(
     // 移動の戻し・やり直しも OS の衝突確認で［両方残す］を選ぶと別名に着地する（#2499）。親が
     // 変わるので改名用の付け替えは使えない。戻しは `dest` を送って `src` へ、やり直しは `src` を
     // 送って `dest` へ着く（`submit_reverse` / `submit_forward`）。
-    if let OperationRecord::Move { items, .. } = &entry.record {
+    if let OperationRecord::Move {
+        items,
+        removed_dirs,
+        ..
+    } = &entry.record
+    {
         let mut landings: Vec<tag_follow::MoveLanding> = items
             .iter()
             .filter_map(|(src, dest)| {
@@ -1970,7 +2021,24 @@ fn history_tag_changes(
             info.descendant_items.values().flatten(),
             !undo,
         ));
-        return tag_follow::retarget_move_landings(&entry.tag_changes, &landings, !undo);
+        let changes = tag_follow::retarget_move_landings(&entry.tag_changes, &landings, !undo);
+        if !undo {
+            return changes;
+        }
+        // 前向きの後始末で消えたフォルダー（#2784）。戻し転送が `src_parent` の下へ同じ階層で
+        // 作り直した先（`ensured_dirs`）へ、落としたタグの戻し先を付け替える——ID 型 FS では
+        // 作り直すと ID が変わる（PR#2793 レビュー P2）。
+        let folders: Vec<tag_follow::MoveLanding> = removed_dirs
+            .iter()
+            .filter_map(|d| {
+                let actual = info.ensured_dirs.get(&d.rel_dir)?;
+                (actual != &d.path).then(|| tag_follow::MoveLanding {
+                    planned: d.path.clone(),
+                    actual: actual.clone(),
+                })
+            })
+            .collect();
+        return tag_follow::retarget_removed_folders(&changes, &folders);
     }
     // コピーのやり直しも衝突回避で別名に着地する（#2514）。写したタグは実際の着地へ当てる
     // ——記録どおりだと、計画上の宛先に居る利用者の同名ファイルにタグが付く。やり直しは `src` を
@@ -2965,6 +3033,7 @@ fn split_move(
         acl_snapshots,
         verify,
         src_names,
+        removed_dirs,
     } = &entry.record
     else {
         return HistoryOutcome::Unchanged;
@@ -3138,6 +3207,8 @@ fn split_move(
             // 分けた両側とも、元の移動の照合の有無を引き継ぐ（#2621）。
             verify: *verify,
             src_names: side.src_names,
+            // 消えた出所フォルダーは分けず、両側へ同じものを持たせる（#2784）。
+            removed_dirs: removed_dirs.clone(),
         },
         tag_changes: side.tag_changes,
         tag_spans: Some(side.tag_spans),
@@ -4269,6 +4340,20 @@ fn record_src_names(
         .collect()
 }
 
+/// 移動の後始末（#2029）が消した出所フォルダーを、記録の [`RemovedDir`] へ写す（#2784）。
+/// `rel_dir` は `src_parent` からの階層 `[top_name] + sub_dirs`。
+fn removed_dirs_of(sources: &[crate::application::job_manager::RemovedSource]) -> Vec<RemovedDir> {
+    sources
+        .iter()
+        .map(|r| RemovedDir {
+            path: r.path.clone(),
+            rel_dir: std::iter::once(r.top_name.clone())
+                .chain(r.sub_dirs.iter().cloned())
+                .collect(),
+        })
+        .collect()
+}
+
 /// `PendingTransfer` と完了時の `TransferUndoInfo` から Copy/Move レコードを確定する（#560）。
 ///
 /// 可逆条件を満たさない場合は記録のみの `Opaque` を返す。move は同一 FS（ごみ箱能力あり,
@@ -4297,6 +4382,8 @@ fn build_transfer_record(
     }
 
     let items = info.items;
+    // 後始末で消えた出所フォルダー（#2784）。移動でしか埋まらない。
+    let removed_dirs = removed_dirs_of(&info.removed_sources);
     // 調整前のアクセス権（#1583）。移動でしか埋まらず、設定が既定なら空。
     let acl_snapshots = info.acl_snapshots;
     // 配下の着地（#2781）。コピーの Redo が MEGA の配下のタグを付け替える材料。
@@ -4348,6 +4435,7 @@ fn build_transfer_record(
             acl_snapshots,
             verify: pt.verify,
             src_names,
+            removed_dirs,
         }
     } else {
         // copy の Undo は生成した dest を宛先 FS のごみ箱へ送るだけで、出所を要さない（#2781）。
@@ -4393,6 +4481,8 @@ fn build_partial_transfer_record(
         return None;
     }
     let items = info.items;
+    // 後始末で消えた出所フォルダー（#2784）。規約は `build_transfer_record` と同じ。
+    let removed_dirs = removed_dirs_of(&info.removed_sources);
     // 途中失敗した転送でも、**そこまでに書き換えたぶんの**アクセス権は持ち帰る（#1583）。
     // 落とすと、部分 Undo が「移動は戻したのに権限は調整されたまま」を残す。
     let acl_snapshots = info.acl_snapshots;
@@ -4433,6 +4523,7 @@ fn build_partial_transfer_record(
             acl_snapshots,
             verify: pt.verify,
             src_names,
+            removed_dirs,
         })
     } else {
         // copy の可逆条件は `build_transfer_record` と同じ（宛先の削除がごみ箱送り, #2781）。
@@ -5014,9 +5105,17 @@ impl UndoController {
             }
             None => {
                 let (changes, spans) = plan
+                    .as_ref()
                     .map(|p| p.resolve_with_spans(&store, success, undo_info))
                     .unwrap_or_default();
+                // 当てるが記録に積まない変更（#2784。Undo で作り直されないフォルダーのぶん）。
+                // 記録へ積む変更と同じ、適用前のストアで組む。
+                let unrecorded = plan
+                    .as_ref()
+                    .map(|p| p.unrecorded_changes(&store, undo_info))
+                    .unwrap_or_default();
                 let changed = tag_follow::apply_all(&store, &changes);
+                let changed = tag_follow::apply_all(&store, &unrecorded) || changed;
                 (changes, spans, changed)
             }
         };
@@ -6125,6 +6224,8 @@ mod tests {
         TransferUndoInfo {
             virtual_trash_fs: None,
             trash_gone: Vec::new(),
+            removed_sources: Default::default(),
+            ensured_dirs: Default::default(),
             virtual_trashed: Vec::new(),
             links: Default::default(),
             items: (1..=n)
@@ -7002,6 +7103,8 @@ mod tests {
         TransferUndoInfo {
             virtual_trash_fs: None,
             trash_gone: Vec::new(),
+            removed_sources: Default::default(),
+            ensured_dirs: Default::default(),
             virtual_trashed: Vec::new(),
             links: Default::default(),
             items: captured
@@ -7030,6 +7133,8 @@ mod tests {
         TransferUndoInfo {
             virtual_trash_fs: None,
             trash_gone: Vec::new(),
+            removed_sources: Default::default(),
+            ensured_dirs: Default::default(),
             virtual_trashed: Vec::new(),
             links: Default::default(),
             items: Vec::new(),
@@ -7287,6 +7392,8 @@ mod tests {
         let info = TransferUndoInfo {
             virtual_trash_fs: None,
             trash_gone: Vec::new(),
+            removed_sources: Default::default(),
+            ensured_dirs: Default::default(),
             virtual_trashed: Vec::new(),
             links: Default::default(),
             items: vec![(
@@ -7347,6 +7454,8 @@ mod tests {
         let info = TransferUndoInfo {
             virtual_trash_fs: None,
             trash_gone: Vec::new(),
+            removed_sources: Default::default(),
+            ensured_dirs: Default::default(),
             virtual_trashed: Vec::new(),
             links: Default::default(),
             items: Vec::new(),
@@ -7444,6 +7553,8 @@ mod tests {
         let info = TransferUndoInfo {
             virtual_trash_fs: None,
             trash_gone: Vec::new(),
+            removed_sources: Default::default(),
+            ensured_dirs: Default::default(),
             virtual_trashed: Vec::new(),
             links: Default::default(),
             items: Vec::new(),
@@ -7510,6 +7621,8 @@ mod tests {
         let fresh = TransferUndoInfo {
             virtual_trash_fs: None,
             trash_gone: Vec::new(),
+            removed_sources: Default::default(),
+            ensured_dirs: Default::default(),
             virtual_trashed: Vec::new(),
             links: Default::default(),
             items: vec![(
@@ -7563,6 +7676,8 @@ mod tests {
         let info = TransferUndoInfo {
             virtual_trash_fs: None,
             trash_gone: Vec::new(),
+            removed_sources: Default::default(),
+            ensured_dirs: Default::default(),
             virtual_trashed: Vec::new(),
             links: Default::default(),
             items: vec![(
@@ -7705,6 +7820,8 @@ mod tests {
         let changed_any = |changed_any: bool| TransferUndoInfo {
             virtual_trash_fs: None,
             trash_gone: Vec::new(),
+            removed_sources: Default::default(),
+            ensured_dirs: Default::default(),
             virtual_trashed: Vec::new(),
             links: Default::default(),
             items: Vec::new(),
@@ -7784,6 +7901,8 @@ mod tests {
             Some(TransferUndoInfo {
                 virtual_trash_fs: None,
                 trash_gone: Vec::new(),
+                removed_sources: Default::default(),
+                ensured_dirs: Default::default(),
                 virtual_trashed: Vec::new(),
                 links: Default::default(),
                 items: vec![(
@@ -7871,6 +7990,8 @@ mod tests {
         TransferUndoInfo {
             virtual_trash_fs: None,
             trash_gone: Vec::new(),
+            removed_sources: Default::default(),
+            ensured_dirs: Default::default(),
             virtual_trashed: Vec::new(),
             links: Default::default(),
             items: Vec::new(),
@@ -8056,6 +8177,8 @@ mod tests {
         TransferUndoInfo {
             virtual_trash_fs: None,
             trash_gone: Vec::new(),
+            removed_sources: Default::default(),
+            ensured_dirs: Default::default(),
             virtual_trashed: Vec::new(),
             links: Default::default(),
             items: vec![(
@@ -8527,6 +8650,54 @@ mod tests {
             Some(&"x.png".to_string()),
             "名前は畳む前のもの"
         );
+    }
+
+    /// 降下した move が消した出所フォルダーの実績を、`src_parent` からの階層
+    /// `[top_name] + sub_dirs` で記録へ載せる（#2784）。完了・部分失敗のどちらの組み立てでも。
+    ///
+    /// 落ちる条件: 載せない／`top_name` を落として `sub_dirs` だけにする（Undo の戻し転送が
+    /// 作り直すフォルダーの相対セグメント列と食い違い、作り直した ID への付け替えが外れる）。
+    #[test]
+    fn a_descending_move_records_the_removed_source_dirs() {
+        let fs = local_fs();
+        let removed =
+            |path: &str, sub_dirs: &[&str]| crate::application::job_manager::RemovedSource {
+                fs: crate::application::job_manager::SourceFs(fs.clone()),
+                path: PathBuf::from(path),
+                top_src: PathBuf::from("C:\\proj\\img"),
+                top_name: "img".to_string(),
+                sub_dirs: sub_dirs.iter().map(|s| s.to_string()).collect(),
+            };
+        let info = || TransferUndoInfo {
+            removed_sources: vec![
+                removed("C:\\proj\\img\\a", &["a"]),
+                removed("C:\\proj\\img", &[]),
+            ],
+            ..descended_info()
+        };
+        let expected = vec![
+            RemovedDir {
+                path: PathBuf::from("C:\\proj\\img\\a"),
+                rel_dir: vec!["img".to_string(), "a".to_string()],
+            },
+            RemovedDir {
+                path: PathBuf::from("C:\\proj\\img"),
+                rel_dir: vec!["img".to_string()],
+            },
+        ];
+
+        let rec = build_transfer_record(descending_move(&fs), Some(info()));
+        let OperationRecord::Move { removed_dirs, .. } = &rec else {
+            panic!("降下集約の move は Move で記録されるべき");
+        };
+        assert_eq!(removed_dirs, &expected, "完了した move の記録");
+
+        let rec = build_partial_transfer_record(descending_move(&fs), Some(info()))
+            .expect("部分失敗でも完了分は記録される");
+        let OperationRecord::Move { removed_dirs, .. } = &rec else {
+            panic!("部分失敗の記録も Move であるべき");
+        };
+        assert_eq!(removed_dirs, &expected, "部分失敗の move の記録");
     }
 
     /// 降下集約の move は、**前向きの配置も実績から導き直す**（#2030 / #1645）。
@@ -9174,6 +9345,8 @@ mod tests {
         TransferUndoInfo {
             virtual_trash_fs: None,
             trash_gone: Vec::new(),
+            removed_sources: Default::default(),
+            ensured_dirs: Default::default(),
             virtual_trashed: Vec::new(),
             links: Default::default(),
             items: vec![(
@@ -9618,6 +9791,8 @@ mod tests {
         let info = TransferUndoInfo {
             virtual_trash_fs: None,
             trash_gone: Vec::new(),
+            removed_sources: Default::default(),
+            ensured_dirs: Default::default(),
             virtual_trashed: Vec::new(),
             links: Default::default(),
             items: vec![(
@@ -10496,6 +10671,8 @@ mod tests {
         TransferUndoInfo {
             virtual_trash_fs: None,
             trash_gone: Vec::new(),
+            removed_sources: Default::default(),
+            ensured_dirs: Default::default(),
             virtual_trashed: Vec::new(),
             links: Default::default(),
             // 先頭の根は項目 `a\x` に属し、残りは根自身をキーにする（`(項目のキー, 根)`）。
@@ -10698,6 +10875,8 @@ mod tests {
         let undo_info = TransferUndoInfo {
             virtual_trash_fs: None,
             trash_gone: Vec::new(),
+            removed_sources: Default::default(),
+            ensured_dirs: Default::default(),
             virtual_trashed: Vec::new(),
             links: Default::default(),
             items: vec![(
@@ -11749,6 +11928,8 @@ mod tests {
         TransferUndoInfo {
             virtual_trash_fs: None,
             trash_gone: Vec::new(),
+            removed_sources: Default::default(),
+            ensured_dirs: Default::default(),
             virtual_trashed: Vec::new(),
             links: Default::default(),
             items: items
@@ -12371,6 +12552,7 @@ mod tests {
             acl_snapshots: Vec::new(),
             verify: false,
             src_names: Default::default(),
+            removed_dirs: Vec::new(),
         };
         assert!(targets_present(&rec, HistoryDirection::Undo));
     }
@@ -12423,6 +12605,7 @@ mod tests {
                 ],
                 verify: false,
                 src_names: Default::default(),
+                removed_dirs: Vec::new(),
             },
             tag_changes,
             tag_spans,
@@ -12875,6 +13058,7 @@ mod tests {
             acl_snapshots: Vec::new(),
             verify: false,
             src_names: Default::default(),
+            removed_dirs: Vec::new(),
         });
         let mut info = renamed_info(0, false);
         info.items = vec![
@@ -12949,6 +13133,7 @@ mod tests {
             acl_snapshots: Vec::new(),
             verify: false,
             src_names: Default::default(),
+            removed_dirs: Vec::new(),
         });
         let mut info = renamed_info(0, false);
         info.items = vec![(p("C:\\src\\a.txt"), p("gdrive://new_id"))];
@@ -12977,6 +13162,7 @@ mod tests {
             acl_snapshots: Vec::new(),
             verify: false,
             src_names: Default::default(),
+            removed_dirs: Vec::new(),
         });
         let mut info = renamed_info(0, false);
         info.items = vec![(p("C:\\dst\\a.txt"), p("gdrive://new_id"))];
@@ -13839,6 +14025,141 @@ mod tests {
         assert_eq!(descendant_landings_of(&rest), only(0));
     }
 
+    // ─── #2784 移動の後始末で消えた出所フォルダーのタグ ─────────────────────
+
+    /// 前向きの後始末（#2029）が消したフォルダー `C:\src\Sub` の付与を落とす変更。
+    fn forgotten_folder(tags: Vec<crate::domain::tag::TagId>) -> TagKeyChange {
+        TagKeyChange::Forgotten {
+            key: path_key(Path::new("C:\\src\\Sub")),
+            tags,
+        }
+    }
+
+    /// #2784: 移動のやり直しは、消えた出所フォルダーの付与を落とさない（戻しが作り直したフォルダーは
+    /// やり直しの後も残る）。件数と順序は保ち、付与を空にした変更へ置き換える。当てる変更と、Undo へ
+    /// 積み直す変更の両方。
+    ///
+    /// 落ちる条件: やり直しで `Forgotten` をそのまま当てる（実在するフォルダーのタグが消える）／
+    /// 取り除いて区切り `tag_spans` と件数がずれる。
+    #[test]
+    fn move_redo_keeps_the_tag_of_a_folder_the_undo_recreated() {
+        let red = vec![crate::domain::tag::TagId::new("red")];
+        let entry = move3(
+            vec![
+                moved_item(0),
+                forgotten_folder(red.clone()),
+                moved_item(1),
+                moved_item(2),
+            ],
+            Some(vec![2, 1, 1]),
+        );
+        let info = move_progress(false, &[0, 1, 2], &[]);
+        let expected = vec![
+            moved_item(0),
+            forgotten_folder(Vec::new()),
+            moved_item(1),
+            moved_item(2),
+        ];
+        assert_eq!(history_tag_changes(&entry, false, Some(&info)), expected);
+
+        let mut s = UndoState::default();
+        complete_history(&mut s, JobHistoryContext::Redo(entry), true, Some(info));
+        let pushed = s.undo_stack.last().expect("Undo へ積まれる");
+        assert_eq!(pushed.tag_changes, expected);
+        assert_eq!(pushed.tag_spans, Some(vec![2, 1, 1]));
+    }
+
+    /// #2784: 移動の戻しは消えたフォルダーの付与を記録どおり打ち消す（`revert` で `Copied` に
+    /// なり、作り直されたフォルダーへタグが戻る）。
+    ///
+    /// 落ちる条件: 戻しでも付与を空にする（フォルダーのタグが戻らない）。
+    #[test]
+    fn move_undo_restores_the_tag_of_a_removed_folder() {
+        let red = vec![crate::domain::tag::TagId::new("red")];
+        let entry = move3(
+            vec![
+                moved_item(0),
+                forgotten_folder(red),
+                moved_item(1),
+                moved_item(2),
+            ],
+            Some(vec![2, 1, 1]),
+        );
+        let info = move_progress(true, &[0, 1, 2], &[]);
+        assert_eq!(
+            history_tag_changes(&entry, true, Some(&info)),
+            entry.tag_changes
+        );
+    }
+
+    /// #2784（PR#2793 レビュー P2）: Box など ID 型 FS の出所で消えたフォルダーは、Undo の戻し転送が
+    /// 作り直すと新しい ID になる。落としたタグの戻し先（`Forgotten::key`）を、戻し転送が `src_parent`
+    /// の下へ同じ階層で作り直した先（`ensured_dirs`）へ付け替える。パス型の消えたフォルダーと、
+    /// 作り直した先の分からないフォルダーは記録どおり。
+    ///
+    /// 落ちる条件: 旧 ID のキーへ戻す（作り直したフォルダーが未タグのまま旧キーが残骸として蘇る）／
+    /// やり直しでも付け替える。
+    #[test]
+    fn move_undo_rekeys_a_removed_flat_id_folder_to_the_recreated_id() {
+        let key = |s: &str| VirtualPath::from_string(s).to_canonical_url();
+        let red = vec![crate::domain::tag::TagId::new("red")];
+        let forgotten = |k: String| TagKeyChange::Forgotten {
+            key: k,
+            tags: red.clone(),
+        };
+        let mut entry = move3(
+            vec![
+                moved_item(0),
+                forgotten(key("box://old_sub")),
+                forgotten(key("box://old_s")),
+                forgotten(path_key(Path::new("C:\\src\\Local"))),
+                moved_item(1),
+                moved_item(2),
+            ],
+            Some(vec![4, 1, 1]),
+        );
+        let OperationRecord::Move { removed_dirs, .. } = &mut entry.record else {
+            unreachable!()
+        };
+        let dir = |path: &str, rel: &[&str]| RemovedDir {
+            path: PathBuf::from(path),
+            rel_dir: rel.iter().map(|s| s.to_string()).collect(),
+        };
+        *removed_dirs = vec![
+            dir("box://old_sub", &["Sub"]),
+            dir("box://old_s", &["Sub", "S"]),
+            dir("C:\\src\\Local", &["Local"]),
+        ];
+        let mut info = move_progress(true, &[0, 1, 2], &[]);
+        info.ensured_dirs = HashMap::from([
+            (vec!["Sub".to_string()], PathBuf::from("box://new_sub")),
+            // 作り直した ID が裸で返る形（#2508 の 2 回目以降の戻しと同じ）。
+            (
+                vec!["Sub".to_string(), "S".to_string()],
+                PathBuf::from("new_s"),
+            ),
+            (vec!["Local".to_string()], PathBuf::from("C:\\src\\Local")),
+        ]);
+
+        assert_eq!(
+            history_tag_changes(&entry, true, Some(&info)),
+            vec![
+                moved_item(0),
+                forgotten(key("box://new_sub")),
+                forgotten(key("box://new_s")),
+                forgotten(path_key(Path::new("C:\\src\\Local"))),
+                moved_item(1),
+                moved_item(2),
+            ]
+        );
+        // 作り直した先が実績に無ければ記録どおり。
+        info.ensured_dirs.clear();
+        assert_eq!(
+            history_tag_changes(&entry, true, Some(&info)),
+            entry.tag_changes
+        );
+    }
+
     // ─── #2499 移動の Undo / Redo が別名に着地したときのタグ ─────────────────
 
     fn path_key(p: &Path) -> String {
@@ -13911,6 +14232,7 @@ mod tests {
                 acl_snapshots: Vec::new(),
                 verify: false,
                 src_names: Default::default(),
+                removed_dirs: Vec::new(),
             },
             tag_changes: vec![TagKeyChange::Moved {
                 from: gd_key("old_a"),
@@ -13967,6 +14289,7 @@ mod tests {
                 acl_snapshots: Vec::new(),
                 verify: false,
                 src_names: Default::default(),
+                removed_dirs: Vec::new(),
             },
             tag_changes: vec![TagKeyChange::Moved {
                 from: gd_key("old_b"),
@@ -14022,6 +14345,7 @@ mod tests {
                 acl_snapshots: Vec::new(),
                 verify: false,
                 src_names: Default::default(),
+                removed_dirs: Vec::new(),
             },
             tag_changes: vec![
                 TagKeyChange::Moved {
@@ -14133,6 +14457,7 @@ mod tests {
                 acl_snapshots: Vec::new(),
                 verify: false,
                 src_names: Default::default(),
+                removed_dirs: Vec::new(),
             },
             tag_changes: vec![moved_keys("c:\\work\\a.txt", "C:\\dst\\a.txt")],
             tag_spans: Some(vec![1]),
@@ -14297,6 +14622,7 @@ mod tests {
             acl_snapshots: Vec::new(),
             verify: false,
             src_names: Default::default(),
+            removed_dirs: Vec::new(),
         }
         .into()
     }
@@ -14382,6 +14708,7 @@ mod tests {
             acl_snapshots: Vec::new(),
             verify: false,
             src_names: Default::default(),
+            removed_dirs: Vec::new(),
         }
         .into()
     }
@@ -15267,6 +15594,8 @@ mod tests {
         TransferUndoInfo {
             virtual_trash_fs: None,
             trash_gone: Vec::new(),
+            removed_sources: Default::default(),
+            ensured_dirs: Default::default(),
             virtual_trashed: Vec::new(),
             links: Default::default(),
             items: paths
@@ -15660,6 +15989,8 @@ mod tests {
         TransferUndoInfo {
             virtual_trash_fs: None,
             trash_gone: Vec::new(),
+            removed_sources: Default::default(),
+            ensured_dirs: Default::default(),
             virtual_trashed: Vec::new(),
             links: Default::default(),
             items: vec![(PathBuf::from("C:\\dir"), PathBuf::from(created))],
@@ -15718,6 +16049,8 @@ mod tests {
             Some(TransferUndoInfo {
                 virtual_trash_fs: None,
                 trash_gone: Vec::new(),
+                removed_sources: Default::default(),
+                ensured_dirs: Default::default(),
                 virtual_trashed: Vec::new(),
                 links: Default::default(),
                 items: vec![(PathBuf::from("box://0"), PathBuf::from("box://12345"))],

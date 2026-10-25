@@ -422,6 +422,20 @@ pub struct LinkUndoFacts {
     pub overwritten: Vec<PathBuf>,
 }
 
+/// 移動の後始末（#2029）が実際に消した出所フォルダー（[`TransferUndoInfo::removed_sources`]）。
+///
+/// `top_src` は投入時トップレベル項目（`TagSourceKeys` の鍵と同じ境界パス）、`sub_dirs` は
+/// 起点からの実名列（起点自身は空）。読み手はタグ追従（#2784）。
+#[derive(Debug, Clone)]
+pub struct RemovedSource {
+    pub fs: SourceFs,
+    pub path: PathBuf,
+    pub top_src: PathBuf,
+    /// 起点の実名。戻し先 `src_parent` からのフォルダーの階層は `[top_name] + sub_dirs`。
+    pub top_name: String,
+    pub sub_dirs: Vec<String>,
+}
+
 /// copy/move 完了時に UI（Undo 基盤 #560）へ運ぶ「実際に作られた宛先」情報。
 ///
 /// `items` はトップレベル項目の `(src, dest)` 対。`clean` は全項目が完全コピーされ、かつ
@@ -587,6 +601,13 @@ pub struct TransferUndoInfo {
     /// 戻せないので記録から外す（外さないと同じ記録が Undo スタックに居座り、`Z` が古い履歴へ
     /// 届かなくなる）。
     pub trash_gone: Vec<PathBuf>,
+    /// 移動の後始末（#2029）が実際に消した出所フォルダー。移動ジョブだけが埋める（降下集約・
+    /// 引き上げの後始末で消えたフォルダー）。それ以外の操作は空。読み手はタグ追従（#2784）。
+    pub removed_sources: Vec<RemovedSource>,
+    /// 移動ジョブが `ensure_dest_subdir` で宛先の下に確かめた／作った中間フォルダー。キーは宛先
+    /// `dest` からの相対セグメント列（各接頭辞）、値は実際のフォルダーの境界パス（ID 型 FS では
+    /// 作り直した新しい ID）。読み手は移動の Undo のタグ付け替え（#2784）。移動ジョブ以外は空。
+    pub ensured_dirs: std::collections::HashMap<Vec<String>, PathBuf>,
 }
 
 impl TransferUndoInfo {

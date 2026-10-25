@@ -137,14 +137,20 @@ pub(super) struct DescendExpansion {
 
 /// 降下で開いた出所フォルダー（#2029）。
 ///
-/// `depth` は起点＝0、サブフォルダーは `sub_dirs.len()`（そのフォルダーへ辿り着くまでに
-/// 通過したサブフォルダーの数）。深さを持つのは
-/// [`remove_emptied_sources`] が深い順に消すため——`path.components().count()` で比べられるのは
-/// パス型 FS だけで、フラット id の FS（Google Drive / Box）では 1 セグメントしか無い。
+/// `top_src` はそのフォルダーを開いた投入時トップレベル項目の境界パス（`item.path`）、
+/// `sub_dirs` は起点から辿ったサブフォルダーの実名列（起点自身は空）。深さは `sub_dirs.len()`
+/// （起点＝0）で、[`remove_emptied_sources`] が深い順に消すために使う——
+/// `path.components().count()` で比べられるのはパス型 FS だけで、フラット id の FS
+/// （Google Drive / Box）では 1 セグメントしか無い。`top_src` と `sub_dirs` は消した結果を
+/// タグ追従（#2784）へ返すときにも使う。
 pub(super) struct OpenedSource {
     pub fs: Arc<dyn crate::domain::FileSystem>,
     pub path: PathBuf,
-    pub depth: usize,
+    pub top_src: PathBuf,
+    /// 起点フォルダーの FS が返した実名（#2784）。Undo の戻し先 `src_parent` からの階層は
+    /// `[top_name] + sub_dirs`。
+    pub top_name: String,
+    pub sub_dirs: Vec<String>,
 }
 
 /// 出所での居場所を組む（#2033）。**導けないときは `None`** で、記録側はそれを見て転送ごと
@@ -470,7 +476,7 @@ pub(super) fn expand_descended(
             .map(SubtreeMask::is_empty)
             .unwrap_or(true);
         // opened の絞り込み（マスクがある場合だけ。無ければ従来どおり無条件で積む）。
-        let mut masked_opened_candidates: Vec<(Vec<String>, PathBuf, usize)> = Vec::new();
+        let mut masked_opened_candidates: Vec<(Vec<String>, PathBuf)> = Vec::new();
         let mut masked_carried: HashSet<Vec<String>> = HashSet::new();
 
         // 幅優先（`pop_front`）。列挙が返した順のまま、浅い側から並ぶ。3 つめは**そのフォルダー
@@ -511,12 +517,14 @@ pub(super) fn expand_descended(
                 if item.include_mask().is_some() {
                     // マスクありは「運び出した」フォルダーだけに絞るので、いったん候補として
                     // 控えるだけにする（下の for ループ末で確定させる）。
-                    masked_opened_candidates.push((sub_dirs.clone(), dir, sub_dirs.len()));
+                    masked_opened_candidates.push((sub_dirs.clone(), dir));
                 } else {
                     opened.push(OpenedSource {
                         fs: item.fs.clone(),
                         path: dir,
-                        depth: sub_dirs.len(),
+                        top_src: item.path.clone(),
+                        top_name: top_name.clone(),
+                        sub_dirs: sub_dirs.clone(),
                     });
                 }
             }
@@ -598,12 +606,14 @@ pub(super) fn expand_descended(
             }
         }
 
-        for (sub_dirs, path, depth) in masked_opened_candidates {
+        for (sub_dirs, path) in masked_opened_candidates {
             if masked_carried.contains(&sub_dirs) {
                 opened.push(OpenedSource {
                     fs: item.fs.clone(),
                     path,
-                    depth,
+                    top_src: item.path.clone(),
+                    top_name: top_name.clone(),
+                    sub_dirs,
                 });
             }
         }
@@ -740,7 +750,9 @@ fn expand_lifted(
         opened.push(OpenedSource {
             fs: item.fs.clone(),
             path: item.path.clone(),
-            depth: 0,
+            top_src: item.path.clone(),
+            top_name: entry.name.clone(),
+            sub_dirs: Vec::new(),
         });
     }
 
@@ -806,7 +818,7 @@ fn expand_lifted(
 /// [`OpenedSource`] は move の後始末（#2029）が空フォルダーを消す材料。マスクなしの展開と違い、
 /// **一致ゼロで終わった枝のフォルダーを積んではいけない**——元から空だった、または一致する
 /// ファイルが 1 件も無かった枝は、利用者がマスクで意図的に除いた場所であって、運び終えて
-/// 空になったわけではない。開いた候補は `(sub_dirs, path, depth)` で控えておき、一致ファイルを
+/// 空になったわけではない。開いた候補は `(sub_dirs, path)` で控えておき、一致ファイルを
 /// 1 件項目化するたびにその祖先（`sub_dirs` の全接頭辞、空列＝起点を含む）を「運び出した」
 /// 集合へ入れ、最後にその集合に含まれる候補だけ [`OpenedSource`] として積む。
 #[allow(clippy::too_many_arguments)]
@@ -842,7 +854,7 @@ fn expand_masked(
     queue.push_back((item.path.clone(), Vec::new(), top_name.clone()));
 
     // 開いた候補と、実際にファイルを運び出した接頭辞の集合（空列 ＝ 起点自身を含む）。
-    let mut opened_candidates: Vec<(Vec<String>, PathBuf, usize)> = Vec::new();
+    let mut opened_candidates: Vec<(Vec<String>, PathBuf)> = Vec::new();
     let mut carried: HashSet<Vec<String>> = HashSet::new();
 
     while let Some((dir, sub_dirs, dir_name)) = queue.pop_front() {
@@ -869,7 +881,7 @@ fn expand_masked(
             }
         };
         if !(sub_dirs.is_empty() && origin_is_reparse) {
-            opened_candidates.push((sub_dirs.clone(), dir, sub_dirs.len()));
+            opened_candidates.push((sub_dirs.clone(), dir));
         }
         for child in children {
             if cancellation_token.load(Ordering::Relaxed) {
@@ -949,12 +961,14 @@ fn expand_masked(
         }
     }
 
-    for (sub_dirs, path, depth) in opened_candidates {
+    for (sub_dirs, path) in opened_candidates {
         if carried.contains(&sub_dirs) {
             opened.push(OpenedSource {
                 fs: item.fs.clone(),
                 path,
-                depth,
+                top_src: item.path.clone(),
+                top_name: top_name.clone(),
+                sub_dirs,
             });
         }
     }
@@ -1206,14 +1220,18 @@ fn expand_excluded(
 /// そのものが失敗する原語に乗る。
 ///
 /// **`Err` で止めない**。空でないための失敗は正しい振る舞いで、警告にはしない（`log::debug!`）。
+///
+/// 戻り値は**実際に消えたフォルダーだけ**（`Unsupported`・`Err`・書き込み能力なし・中断で
+/// 試さなかった残りは載せない）。読み手はタグ追従（#2784）。
 pub(super) fn remove_emptied_sources(
     mut opened: Vec<OpenedSource>,
     cancellation_token: &AtomicBool,
-) {
-    opened.sort_by_key(|o| Reverse(o.depth));
+) -> Vec<super::RemovedSource> {
+    opened.sort_by_key(|o| Reverse(o.sub_dirs.len()));
+    let mut removed = Vec::new();
     for o in opened {
         if cancellation_token.load(Ordering::Relaxed) {
-            return;
+            return removed;
         }
         let Some(w) = o.fs.as_writable() else {
             log::debug!(
@@ -1225,6 +1243,13 @@ pub(super) fn remove_emptied_sources(
         match w.remove_empty_dir(&o.path) {
             Ok(EmptyDirRemoval::Removed) => {
                 log::info!("空になった出所フォルダーを削除: {:?}", o.path);
+                removed.push(super::RemovedSource {
+                    fs: super::SourceFs(o.fs.clone()),
+                    path: o.path,
+                    top_src: o.top_src,
+                    top_name: o.top_name,
+                    sub_dirs: o.sub_dirs,
+                });
             }
             Ok(EmptyDirRemoval::Unsupported) => {
                 log::debug!("この FS は空フォルダー削除の原語を持たない: {:?}", o.path);
@@ -1234,6 +1259,7 @@ pub(super) fn remove_emptied_sources(
             }
         }
     }
+    removed
 }
 
 /// 降りなかった項目の [`UnfinishedItem::rel_dir`] に入れる**畳み済み接頭辞の列**（#1984）。

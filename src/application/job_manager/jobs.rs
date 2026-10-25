@@ -61,6 +61,10 @@ struct TransferUndoAccumulator {
     /// `items` に載らない実変更があったか（#2633）。途中で失敗・中断した項目が宛先に作った・
     /// 書いた物を残したとき（`ItemOutcomeKind::Failed { wrote: true }`）に立つ。
     changed_any: bool,
+    /// 移動の後始末（#2029）が実際に消した出所フォルダー（#2784）。
+    removed_sources: Vec<super::RemovedSource>,
+    /// 移動ジョブが `ensure_dest_subdir` で確かめた／作った宛先の中間フォルダー（#2784）。
+    ensured_dirs: std::collections::HashMap<Vec<String>, PathBuf>,
 }
 
 impl TransferUndoAccumulator {
@@ -77,7 +81,19 @@ impl TransferUndoAccumulator {
             descendant_items: Default::default(),
             retained_sources: Default::default(),
             changed_any: false,
+            removed_sources: Vec::new(),
+            ensured_dirs: Default::default(),
         }
+    }
+
+    /// 宛先の下に確かめた／作った中間フォルダーを取り込む（#2784）。
+    fn note_ensured_dirs(&mut self, dirs: std::collections::HashMap<Vec<String>, PathBuf>) {
+        self.ensured_dirs = dirs;
+    }
+
+    /// 移動の後始末が実際に消した出所フォルダーを取り込む（#2784）。
+    fn note_removed_sources(&mut self, removed: Vec<super::RemovedSource>) {
+        self.removed_sources = removed;
     }
 
     /// 展開が持ち帰った項目ごとの配置を取り込む（#2033）。降下の指示が無ければ空で、
@@ -241,6 +257,8 @@ impl TransferUndoAccumulator {
             retained_sources: self.retained_sources,
             item_src_fs: self.item_src_fs,
             deleted_src_fs: Vec::new(),
+            removed_sources: self.removed_sources,
+            ensured_dirs: self.ensured_dirs,
         });
     }
 }
@@ -947,6 +965,8 @@ fn write_applied_subset(ctx: &JobContext, applied: Vec<PathBuf>, clean: bool) {
     *ctx.transfer_undo.borrow_mut() = Some(TransferUndoInfo {
         virtual_trash_fs: None,
         trash_gone: Vec::new(),
+        removed_sources: Default::default(),
+        ensured_dirs: Default::default(),
         virtual_trashed: Vec::new(),
         links: Default::default(),
         items: applied.into_iter().map(|p| (p.clone(), p)).collect(),
@@ -976,6 +996,8 @@ fn write_created_item(ctx: &JobContext, parent: &std::path::Path, created: PathB
     *ctx.transfer_undo.borrow_mut() = Some(TransferUndoInfo {
         virtual_trash_fs: None,
         trash_gone: Vec::new(),
+        removed_sources: Default::default(),
+        ensured_dirs: Default::default(),
         virtual_trashed: Vec::new(),
         links: Default::default(),
         items: vec![(parent.to_path_buf(), created)],
@@ -1002,6 +1024,8 @@ fn write_created_items(ctx: &JobContext, items: Vec<(PathBuf, PathBuf)>, clean: 
     *ctx.transfer_undo.borrow_mut() = Some(TransferUndoInfo {
         virtual_trash_fs: None,
         trash_gone: Vec::new(),
+        removed_sources: Default::default(),
+        ensured_dirs: Default::default(),
         virtual_trashed: Vec::new(),
         links: Default::default(),
         items,
@@ -2038,6 +2062,8 @@ impl FileJob for CreateLinksJob {
         *ctx.transfer_undo.borrow_mut() = Some(TransferUndoInfo {
             virtual_trash_fs: None,
             trash_gone: Vec::new(),
+            removed_sources: Default::default(),
+            ensured_dirs: Default::default(),
             virtual_trashed: Vec::new(),
             links: super::LinkUndoFacts {
                 identities,
@@ -2105,6 +2131,8 @@ impl FileJob for RenameJob {
             *ctx.transfer_undo.borrow_mut() = Some(TransferUndoInfo {
                 virtual_trash_fs: None,
                 trash_gone: Vec::new(),
+                removed_sources: Default::default(),
+                ensured_dirs: Default::default(),
                 virtual_trashed: Vec::new(),
                 links: Default::default(),
                 items: vec![(self.target.clone(), actual.clone())],
@@ -2190,6 +2218,8 @@ impl FileJob for BatchRenameJob {
         *ctx.transfer_undo.borrow_mut() = Some(TransferUndoInfo {
             virtual_trash_fs: None,
             trash_gone: Vec::new(),
+            removed_sources: Default::default(),
+            ensured_dirs: Default::default(),
             virtual_trashed: Vec::new(),
             links: Default::default(),
             items: outcome
@@ -2661,6 +2691,8 @@ impl FileJob for DeleteJob {
             retained_sources: Default::default(),
             virtual_trash_fs: virtual_trash_fs.filter(|_| !virtual_trashed.is_empty()),
             trash_gone: Vec::new(),
+            removed_sources: Default::default(),
+            ensured_dirs: Default::default(),
             virtual_trashed,
         });
         result
@@ -2770,6 +2802,8 @@ impl FileJob for UndoLinksJob {
         *ctx.transfer_undo.borrow_mut() = Some(TransferUndoInfo {
             virtual_trash_fs: None,
             trash_gone: Vec::new(),
+            removed_sources: Default::default(),
+            ensured_dirs: Default::default(),
             virtual_trashed: Vec::new(),
             links: super::LinkUndoFacts {
                 identities: std::collections::HashMap::new(),
@@ -2947,6 +2981,8 @@ impl FileJob for RestoreAllItemsJob {
         *ctx.transfer_undo.borrow_mut() = Some(TransferUndoInfo {
             virtual_trash_fs: None,
             trash_gone: Vec::new(),
+            removed_sources: Default::default(),
+            ensured_dirs: Default::default(),
             virtual_trashed: Vec::new(),
             links: Default::default(),
             // 逆操作を持たない（`Opaque`）ので材料は要らない。運ぶのは実変更の印だけ。
@@ -3891,8 +3927,13 @@ impl FileJob for MoveJob {
         // 「移動したのにコピーされただけ」の殻が積み上がる）。中断だけは別——利用者が止めたのだから
         // クラウドへ往復を足さない。
         if !matches!(result, Err(AppError::OperationCancelled)) {
-            super::flatten_descend::remove_emptied_sources(opened, ctx.cancellation_token);
+            let removed =
+                super::flatten_descend::remove_emptied_sources(opened, ctx.cancellation_token);
+            undo.note_removed_sources(removed);
         }
+        // 宛先の下に確かめた／作った中間フォルダー（#2784）。Undo の戻し転送が作り直した
+        // フォルダーの新しい ID をタグの付け替えに使う。
+        undo.note_ensured_dirs(dir_cache);
 
         undo.finish(&conflict, ctx);
         // 一覧は Undo の記録とは**別の枠**へ書く（#1904）。`undo.finish` は上書きが 1 件でも
@@ -4079,6 +4120,8 @@ impl FileJob for DuplicateJob {
         *ctx.transfer_undo.borrow_mut() = Some(TransferUndoInfo {
             virtual_trash_fs: None,
             trash_gone: Vec::new(),
+            removed_sources: Default::default(),
+            ensured_dirs: Default::default(),
             virtual_trashed: Vec::new(),
             links: Default::default(),
             item_src_fs: vec![super::SourceFs(self.fs.clone()); created.len()],

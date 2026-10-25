@@ -388,6 +388,49 @@ fn move_places_items_under_their_own_location() {
     );
 }
 
+/// 移動は宛先の下に確かめた／作った中間フォルダーを、各接頭辞のキーで実績へ載せる（#2784）。
+/// 読み手は移動の Undo のタグ付け替え（ID 型 FS で作り直したフォルダーの新しい ID を引く）。
+///
+/// 落ちる条件: 実績に載せない／葉だけで中間の接頭辞（`["src"]`）を載せない／値が実際に作った
+/// フォルダーのパスでない。
+#[test]
+fn move_reports_ensured_dirs() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let fs_dyn: Arc<dyn FileSystem> = fs.clone();
+    let job = MoveJob {
+        verify: false,
+        acl: Default::default(),
+        preserve_dir_timestamps: false,
+        unattended: None,
+        timestamp_tolerance: Default::default(),
+        items: srcs(
+            &[
+                ("C:\\proj\\src\\a\\x.rs", "src\\a"),
+                ("C:\\proj\\src\\b\\x.rs", "src\\b"),
+            ],
+            &fs_dyn,
+        ),
+        dest: PathBuf::from("D:\\out"),
+        dest_fs: fs_dyn.clone(),
+        hwnd: None,
+    };
+    let (res, undo) = run_job_capture(job);
+    res.expect("移動は成功するべき");
+
+    let undo = undo.expect("転送は Undo 情報を残すべき");
+    let seg = |parts: &[&str]| parts.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let expected: HashMap<Vec<String>, PathBuf> = [
+        (seg(&["src"]), PathBuf::from("D:\\out\\src")),
+        (seg(&["src", "a"]), PathBuf::from("D:\\out\\src\\a")),
+        (seg(&["src", "b"]), PathBuf::from("D:\\out\\src\\b")),
+    ]
+    .into();
+    assert_eq!(
+        undo.ensured_dirs, expected,
+        "接頭辞ごとに、作ったフォルダーのパスが載ること"
+    );
+}
+
 /// 相対階層で割ってもグループは同一 FS で完結しているので、**転送は可逆のまま**（#1645）。
 ///
 /// グループ数で「複数 FS にまたがったか」を数える実装だと、階層再現のコピーが常に非可逆に
