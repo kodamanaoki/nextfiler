@@ -1364,6 +1364,127 @@ fn lift_removes_the_emptied_container_after_the_move() {
     );
 }
 
+/// 実績の `removed_sources` を `(path, top_src, sub_dirs)` の列で引く（#2784）。
+fn removed_sources_of(
+    info: &crate::application::job_manager::TransferUndoInfo,
+) -> Vec<(PathBuf, PathBuf, Vec<String>)> {
+    info.removed_sources
+        .iter()
+        .map(|r| (r.path.clone(), r.top_src.clone(), r.sub_dirs.clone()))
+        .collect()
+}
+
+/// 階層を畳む move が実際に消した出所フォルダーを、トップレベル項目と起点からの実名列つきで
+/// 実績へ載せる（読み手はタグ追従, #2784）。
+///
+/// 落ちる条件: 消したフォルダーが実績に載らない／`top_src`・`sub_dirs` が違う。
+#[test]
+fn flatten_move_reports_removed_source_folders() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let fs_dyn: Arc<dyn FileSystem> = fs.clone();
+    put_dir(&fs, "C:\\p\\sub", &[("a.txt", false), ("S", true)]);
+    put_dir(&fs, "C:\\p\\sub\\S", &[("b.txt", false)]);
+
+    let info = run_job_undo(move_job(
+        vec![marked_dir("C:\\p\\sub", "", &fs_dyn)],
+        &fs_dyn,
+    ));
+
+    assert_eq!(
+        removed_sources_of(&info),
+        vec![
+            (
+                PathBuf::from("C:\\p\\sub\\S"),
+                PathBuf::from("C:\\p\\sub"),
+                vec!["S".to_string()],
+            ),
+            (
+                PathBuf::from("C:\\p\\sub"),
+                PathBuf::from("C:\\p\\sub"),
+                Vec::new(),
+            ),
+        ],
+        "深い順に、消したフォルダーだけが載ること"
+    );
+}
+
+/// 消せなかった（空でない）フォルダーは実績に載らない。
+///
+/// 落ちる条件: 試しただけで消えていないフォルダーまで載せる。
+#[test]
+fn removed_sources_omits_folders_that_were_not_removed() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let fs_dyn: Arc<dyn FileSystem> = fs.clone();
+    put_dir(&fs, "C:\\p\\sub", &[("S", true)]);
+    put_dir(&fs, "C:\\p\\sub\\S", &[("b.txt", false)]);
+    fs.set_nonempty_dir(PathBuf::from("C:\\p\\sub\\S"));
+
+    let info = run_job_undo(move_job(
+        vec![marked_dir("C:\\p\\sub", "", &fs_dyn)],
+        &fs_dyn,
+    ));
+
+    assert_eq!(
+        removed(&fs),
+        vec![PathBuf::from("C:\\p\\sub\\S"), PathBuf::from("C:\\p\\sub")],
+        "両方とも試すこと（前提）"
+    );
+    assert_eq!(
+        removed_sources_of(&info),
+        vec![(
+            PathBuf::from("C:\\p\\sub"),
+            PathBuf::from("C:\\p\\sub"),
+            Vec::new(),
+        )],
+        "拒まれた `S` は載らない"
+    );
+}
+
+/// copy では出所を消さないので、消したフォルダーの実績は空。
+///
+/// 落ちる条件: copy でも `removed_sources` を埋める。
+#[test]
+fn flatten_copy_reports_no_removed_sources() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let fs_dyn: Arc<dyn FileSystem> = fs.clone();
+    put_dir(&fs, "C:\\p\\sub", &[("a.txt", false), ("S", true)]);
+    put_dir(&fs, "C:\\p\\sub\\S", &[("b.txt", false)]);
+
+    let info = run_job_undo(copy_job(
+        vec![marked_dir("C:\\p\\sub", "", &fs_dyn)],
+        &fs_dyn,
+    ));
+
+    assert!(
+        info.removed_sources.is_empty(),
+        "copy は出所を消さない: {:?}",
+        info.removed_sources
+    );
+}
+
+/// 引き上げの move が消した器（起点）が実績に載る。`sub_dirs` は空。
+///
+/// 落ちる条件: 引き上げの経路で `OpenedSource` の `top_src` / `sub_dirs` を組み損ねる／
+/// 器を実績に載せない。
+#[test]
+fn lift_reports_the_removed_container() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let fs_dyn: Arc<dyn FileSystem> = fs.clone();
+    put_dir(&fs, "C:\\p\\sub", &[("a.txt", false)]);
+
+    let info = run_job_undo(move_job(vec![lifted_dir("C:\\p\\sub", &fs_dyn)], &fs_dyn));
+
+    assert_eq!(
+        removed_sources_of(&info),
+        vec![(
+            PathBuf::from("C:\\p\\sub"),
+            PathBuf::from("C:\\p\\sub"),
+            Vec::new(),
+        )],
+        "器が載ること"
+    );
+}
+
 /// copy では出所が残るのが正しいので、引き上げで開いた器の始末を一切呼ばない。
 ///
 /// 落ちる条件: `CopyJob::execute` からも `remove_emptied_sources` を呼んでしまう。

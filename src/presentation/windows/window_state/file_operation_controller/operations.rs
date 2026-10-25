@@ -17405,6 +17405,7 @@ mod tests {
         crate::application::job_manager::TransferUndoInfo {
             virtual_trash_fs: None,
             trash_gone: Vec::new(),
+            removed_sources: Default::default(),
             virtual_trashed: Vec::new(),
             links: Default::default(),
             items: (0..moved)
@@ -17869,6 +17870,7 @@ mod tests {
         crate::application::job_manager::TransferUndoInfo {
             virtual_trash_fs: None,
             trash_gone: Vec::new(),
+            removed_sources: Default::default(),
             virtual_trashed: Vec::new(),
             links: Default::default(),
             items: vec![(PathBuf::from(src), PathBuf::from(dest))],

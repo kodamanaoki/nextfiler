@@ -422,6 +422,18 @@ pub struct LinkUndoFacts {
     pub overwritten: Vec<PathBuf>,
 }
 
+/// 移動の後始末（#2029）が実際に消した出所フォルダー（[`TransferUndoInfo::removed_sources`]）。
+///
+/// `top_src` は投入時トップレベル項目（`TagSourceKeys` の鍵と同じ境界パス）、`sub_dirs` は
+/// 起点からの実名列（起点自身は空）。読み手はタグ追従（#2784）。
+#[derive(Debug, Clone)]
+pub struct RemovedSource {
+    pub fs: SourceFs,
+    pub path: PathBuf,
+    pub top_src: PathBuf,
+    pub sub_dirs: Vec<String>,
+}
+
 /// copy/move 完了時に UI（Undo 基盤 #560）へ運ぶ「実際に作られた宛先」情報。
 ///
 /// `items` はトップレベル項目の `(src, dest)` 対。`clean` は全項目が完全コピーされ、かつ
@@ -587,6 +599,9 @@ pub struct TransferUndoInfo {
     /// 戻せないので記録から外す（外さないと同じ記録が Undo スタックに居座り、`Z` が古い履歴へ
     /// 届かなくなる）。
     pub trash_gone: Vec<PathBuf>,
+    /// 移動の後始末（#2029）が実際に消した出所フォルダー。移動ジョブだけが埋める（降下集約・
+    /// 引き上げの後始末で消えたフォルダー）。それ以外の操作は空。読み手はタグ追従（#2784）。
+    pub removed_sources: Vec<RemovedSource>,
 }
 
 impl TransferUndoInfo {

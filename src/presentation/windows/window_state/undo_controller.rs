@@ -6125,6 +6125,7 @@ mod tests {
         TransferUndoInfo {
             virtual_trash_fs: None,
             trash_gone: Vec::new(),
+            removed_sources: Default::default(),
             virtual_trashed: Vec::new(),
             links: Default::default(),
             items: (1..=n)
@@ -7002,6 +7003,7 @@ mod tests {
         TransferUndoInfo {
             virtual_trash_fs: None,
             trash_gone: Vec::new(),
+            removed_sources: Default::default(),
             virtual_trashed: Vec::new(),
             links: Default::default(),
             items: captured
@@ -7030,6 +7032,7 @@ mod tests {
         TransferUndoInfo {
             virtual_trash_fs: None,
             trash_gone: Vec::new(),
+            removed_sources: Default::default(),
             virtual_trashed: Vec::new(),
             links: Default::default(),
             items: Vec::new(),
@@ -7287,6 +7290,7 @@ mod tests {
         let info = TransferUndoInfo {
             virtual_trash_fs: None,
             trash_gone: Vec::new(),
+            removed_sources: Default::default(),
             virtual_trashed: Vec::new(),
             links: Default::default(),
             items: vec![(
@@ -7347,6 +7351,7 @@ mod tests {
         let info = TransferUndoInfo {
             virtual_trash_fs: None,
             trash_gone: Vec::new(),
+            removed_sources: Default::default(),
             virtual_trashed: Vec::new(),
             links: Default::default(),
             items: Vec::new(),
@@ -7444,6 +7449,7 @@ mod tests {
         let info = TransferUndoInfo {
             virtual_trash_fs: None,
             trash_gone: Vec::new(),
+            removed_sources: Default::default(),
             virtual_trashed: Vec::new(),
             links: Default::default(),
             items: Vec::new(),
@@ -7510,6 +7516,7 @@ mod tests {
         let fresh = TransferUndoInfo {
             virtual_trash_fs: None,
             trash_gone: Vec::new(),
+            removed_sources: Default::default(),
             virtual_trashed: Vec::new(),
             links: Default::default(),
             items: vec![(
@@ -7563,6 +7570,7 @@ mod tests {
         let info = TransferUndoInfo {
             virtual_trash_fs: None,
             trash_gone: Vec::new(),
+            removed_sources: Default::default(),
             virtual_trashed: Vec::new(),
             links: Default::default(),
             items: vec![(
@@ -7705,6 +7713,7 @@ mod tests {
         let changed_any = |changed_any: bool| TransferUndoInfo {
             virtual_trash_fs: None,
             trash_gone: Vec::new(),
+            removed_sources: Default::default(),
             virtual_trashed: Vec::new(),
             links: Default::default(),
             items: Vec::new(),
@@ -7784,6 +7793,7 @@ mod tests {
             Some(TransferUndoInfo {
                 virtual_trash_fs: None,
                 trash_gone: Vec::new(),
+                removed_sources: Default::default(),
                 virtual_trashed: Vec::new(),
                 links: Default::default(),
                 items: vec![(
@@ -7871,6 +7881,7 @@ mod tests {
         TransferUndoInfo {
             virtual_trash_fs: None,
             trash_gone: Vec::new(),
+            removed_sources: Default::default(),
             virtual_trashed: Vec::new(),
             links: Default::default(),
             items: Vec::new(),
@@ -8056,6 +8067,7 @@ mod tests {
         TransferUndoInfo {
             virtual_trash_fs: None,
             trash_gone: Vec::new(),
+            removed_sources: Default::default(),
             virtual_trashed: Vec::new(),
             links: Default::default(),
             items: vec![(
@@ -9174,6 +9186,7 @@ mod tests {
         TransferUndoInfo {
             virtual_trash_fs: None,
             trash_gone: Vec::new(),
+            removed_sources: Default::default(),
             virtual_trashed: Vec::new(),
             links: Default::default(),
             items: vec![(
@@ -9618,6 +9631,7 @@ mod tests {
         let info = TransferUndoInfo {
             virtual_trash_fs: None,
             trash_gone: Vec::new(),
+            removed_sources: Default::default(),
             virtual_trashed: Vec::new(),
             links: Default::default(),
             items: vec![(
@@ -10496,6 +10510,7 @@ mod tests {
         TransferUndoInfo {
             virtual_trash_fs: None,
             trash_gone: Vec::new(),
+            removed_sources: Default::default(),
             virtual_trashed: Vec::new(),
             links: Default::default(),
             // 先頭の根は項目 `a\x` に属し、残りは根自身をキーにする（`(項目のキー, 根)`）。
@@ -10698,6 +10713,7 @@ mod tests {
         let undo_info = TransferUndoInfo {
             virtual_trash_fs: None,
             trash_gone: Vec::new(),
+            removed_sources: Default::default(),
             virtual_trashed: Vec::new(),
             links: Default::default(),
             items: vec![(
@@ -11749,6 +11765,7 @@ mod tests {
         TransferUndoInfo {
             virtual_trash_fs: None,
             trash_gone: Vec::new(),
+            removed_sources: Default::default(),
             virtual_trashed: Vec::new(),
             links: Default::default(),
             items: items
@@ -15267,6 +15284,7 @@ mod tests {
         TransferUndoInfo {
             virtual_trash_fs: None,
             trash_gone: Vec::new(),
+            removed_sources: Default::default(),
             virtual_trashed: Vec::new(),
             links: Default::default(),
             items: paths
@@ -15660,6 +15678,7 @@ mod tests {
         TransferUndoInfo {
             virtual_trash_fs: None,
             trash_gone: Vec::new(),
+            removed_sources: Default::default(),
             virtual_trashed: Vec::new(),
             links: Default::default(),
             items: vec![(PathBuf::from("C:\\dir"), PathBuf::from(created))],
@@ -15718,6 +15737,7 @@ mod tests {
             Some(TransferUndoInfo {
                 virtual_trash_fs: None,
                 trash_gone: Vec::new(),
+                removed_sources: Default::default(),
                 virtual_trashed: Vec::new(),
                 links: Default::default(),
                 items: vec![(PathBuf::from("box://0"), PathBuf::from("box://12345"))],

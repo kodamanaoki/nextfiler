@@ -1437,6 +1437,7 @@ mod tests {
         TransferUndoInfo {
             virtual_trash_fs: None,
             trash_gone: Vec::new(),
+            removed_sources: Default::default(),
             virtual_trashed: Vec::new(),
             links: Default::default(),
             items,
