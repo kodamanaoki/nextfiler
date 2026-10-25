@@ -33,7 +33,8 @@
 //! 削除時の正規の境界パス `/<連鎖>/<ハンドル>` を復元の鍵（[`TrashedItem::trash`]）にする（#2756）——
 //! 末尾がノード、その手前（無ければルート）が元の親。`Z` は元の親へ `m` で戻す
 //! （[`restore_trashed`](WritableFileSystem::restore_trashed)）。サーバーは同名を拒まないので、戻す前に
-//! ツリーを取り直して元の親の同名を確かめる。恒久削除（`d`）はごみ箱を経由しない。
+//! サーバーに追いついて（`sc`。追いつけなければ `f`）元の親の同名を確かめる。恒久削除（`d`）は
+//! ごみ箱を経由しない。
 //!
 //! # 上書きは新ノードができる
 //!
@@ -166,6 +167,8 @@ pub struct MegaFileSystem {
     /// 保存済みセッションの再開がサーバーに拒否された（失効していた）印。接続ホルダーは次の解決で
     /// この FS をキャッシュから外し、再ログインへ案内する（[`is_session_expired`](Self::is_session_expired)）。
     session_expired: AtomicBool,
+    /// `f` で全体を取得した回数（ログと、ライブ検証で「差分で追いついた」ことの確認に使う）。
+    full_fetches: AtomicU64,
 }
 
 impl MegaFileSystem {
@@ -184,6 +187,7 @@ impl MegaFileSystem {
             retired: AtomicBool::new(false),
             pending_session: Mutex::new(None),
             session_expired: AtomicBool::new(false),
+            full_fetches: AtomicU64::new(0),
         }
     }
 
@@ -215,6 +219,11 @@ impl MegaFileSystem {
     pub fn with_poll_interval(mut self, interval: Duration) -> Self {
         self.poll_interval = interval;
         self
+    }
+
+    /// `f` で全体を取得した回数。
+    pub fn full_fetch_count(&self) -> u64 {
+        self.full_fetches.load(Ordering::Acquire)
     }
 
     pub fn client(&self) -> &Arc<MegaClient> {
@@ -408,8 +417,9 @@ impl MegaFileSystem {
                 .unwrap_or_else(|e| e.into_inner())
                 .clone(),
         );
+        let count = self.full_fetches.fetch_add(1, Ordering::AcqRel) + 1;
         log::debug!(
-            "MEGA: fetched the whole tree ({} nodes): f {fetched:?}, total {:?}",
+            "MEGA: fetched the whole tree #{count} ({} nodes): f {fetched:?}, total {:?}",
             fresh.len(),
             started.elapsed()
         );
@@ -687,7 +697,7 @@ impl MegaFileSystem {
                 // 実宛先は**ツリー上の祖先から**組む。呼び出し側の `dest` を写すと、最後の区間が
                 // 名前や後継（上書きで置き換わった旧ハンドル）で解けた宛先では、実在しない連鎖
                 // （`/<親>/Document/<h>`）を報告してしまう——8 文字の名前はハンドルと形が同じで、
-                // タグの追従が見分けられない。`with_tree` は通さない（TTL 切れの取り直しに失敗すると、
+                // タグの追従が見分けられない。`with_tree` は通さない（追いつき・取り直しの通信に失敗すると、
                 // もう動いた項目の実績を落とす）——手元のツリーは直前の `apply_move` で更新済み。
                 let at = lock(&self.tree)
                     .as_ref()
@@ -792,7 +802,7 @@ impl MegaFileSystem {
     }
 
     /// ごみ箱の項目 1 件を元の親へ戻す（#2756）。`key` は [`delete_one`](Self::delete_one) が返した
-    /// 正規の連鎖。呼び出し側が先にツリーを取り直しておくこと（[`reload_tree`](Self::reload_tree)）。
+    /// 正規の連鎖。呼び出し側が先にサーバーへ追いついておくこと（[`reload_tree`](Self::reload_tree)）。
     ///
     /// - ノードがツリーに無い（ごみ箱から消えた）・ごみ箱の外の別の場所に在る・元の親が無い・元の親が
     ///   ごみ箱以外（Vault・共有など）へ移された → `PathNotFound`（もう戻せない。記録から外させる）。
@@ -994,7 +1004,7 @@ fn node_item(node: &MegaNode, path: PathBuf) -> FileItem {
 }
 
 /// 新しいフォルダーの `p` のノード（乱数の鍵・属性 `{"n": 名前}`・マスター鍵で包んだ鍵）。
-fn new_folder_node(master: &[u8; 16], name: &str) -> Result<Value, AppError> {
+pub(super) fn new_folder_node(master: &[u8; 16], name: &str) -> Result<Value, AppError> {
     let key: [u8; 16] = rand::random();
     let mut wrapped = key;
     aes_ecb_encrypt(master, &mut wrapped)?;
@@ -1352,8 +1362,9 @@ impl WritableFileSystem for MegaFileSystem {
     /// 各項目を [`untrash_one`](MegaFileSystem::untrash_one) で元の親へ戻す。失敗しても残りを続け、
     /// 最初の失敗を返す。実績は鍵で積み、`PathNotFound`（もう戻せない）は `gone`（#2756）。
     ///
-    /// 確認の前に**ツリーを必ず取り直す**。TTL 内の手元のツリーでは、他のクライアントが元の場所に
-    /// 作った同名を見落とし、同名を並べてしまう（サーバーは拒まない）。
+    /// 確認の前に**間隔を問わずサーバーへ必ず追いつく**（[`reload_tree`](Self::reload_tree)）。間隔内の
+    /// 手元のツリーでは、他のクライアントが元の場所に作った同名を見落とし、同名を並べてしまう
+    /// （サーバーは拒まない）。
     fn restore_trashed(
         &self,
         items: &[TrashedItem],
@@ -1704,7 +1715,7 @@ impl WritableFileSystem for MegaFileSystem {
     /// （上書きでも新ハンドル）。受け皿は引き取ったら外す。それ以外（別のパス・書き込みがまだ
     /// ノードになっていない）は `None`。**名前では引かない**——同じ親に同名が並びうる。
     ///
-    /// ツリーは取り直さない（TTL 切れでも通信しない。着いた直後なら手元に在る）。
+    /// ツリーは更新しない（間隔を過ぎていても通信しない。着いた直後なら手元に在る）。
     fn landed_identity(&self, written: &Path) -> Option<PathBuf> {
         let slot = {
             let mut landings = self.landings.lock().unwrap_or_else(|e| e.into_inner());
