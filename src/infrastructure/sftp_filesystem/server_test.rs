@@ -1331,6 +1331,58 @@ fn test_cross_fs_copy_local_to_sftp() {
 /// 認証事前検証（[`SftpProvider::validate_connection`]）が、正しい資格情報では `Ok`、誤った
 /// パスワードでは `Err(AuthenticationError)` を返すことを実プロトコルで確認する。接続ダイアログの
 /// フローはこの結果で誤資格情報の保存・キャッシュを回避する。
+/// 同じ SFTP の中で、衝突の相手が出所自身になるファイルを［上書き］で運んでも、出所を切り詰めず
+/// 飛ばす（#2801）。SFTP の `open_write` は CREATE|TRUNCATE なので、上書きに進むと読む前に出所が
+/// 0 バイトになり、移動ではその後に出所が消される。
+///
+/// 落ちる条件: 同一インスタンスの「出所自身」判定が読み切る FS（WPD）に限られていて、上書きに
+/// 進む（中身が 0 バイトになる／結果が `Skipped` にならない）。
+#[test]
+fn test_cross_fs_copy_within_sftp_skips_the_source_itself() {
+    use crate::application::job_manager::{ItemOutcomeKind, cross_fs_copy_items};
+    use crate::domain::file_system::ProgressInfo;
+    use crate::domain::job_ui::{ConflictResolver, OverwriteChoice};
+    use crate::tests::mocks::FixedChoiceDelegate;
+
+    let payload: Vec<u8> = (0u8..=255).cycle().take(1000).collect();
+    let tree = writable_tree();
+    tree.blocking_lock()
+        .insert("/upload/self.txt".to_string(), Node::File(payload.clone()));
+    let (port, _server_rt) = start_server(tree.clone());
+    let (fs, _known_hosts_dir) = connect_fs(port);
+    let fs: Arc<dyn FileSystem> = Arc::new(fs);
+
+    let delegate = FixedChoiceDelegate(OverwriteChoice::Overwrite);
+    let mut conflict = ConflictResolver::new(&delegate, false);
+    let progress = |_p: ProgressInfo| {};
+    let (outcomes, unfinished, result) = cross_fs_copy_items(
+        vec![PathBuf::from("/upload/self.txt")],
+        None,
+        None,
+        fs.clone(),
+        PathBuf::from("/upload"),
+        fs,
+        &progress,
+        None,
+        &mut conflict,
+        false,
+        None,
+        None,
+    );
+    result.expect("skipping the source itself is not a failure");
+    assert_eq!(outcomes.len(), 1);
+    assert!(
+        matches!(outcomes[0].kind, ItemOutcomeKind::Skipped),
+        "移動が出所を消さない結果で返る: {:?}",
+        outcomes[0].kind
+    );
+    assert_eq!(unfinished.len(), 1, "スキップとして一覧に載る");
+    match tree.blocking_lock().get("/upload/self.txt") {
+        Some(Node::File(bytes)) => assert_eq!(bytes, &payload, "出所の中身が保たれる"),
+        _ => panic!("出所が残っていない"),
+    }
+}
+
 #[test]
 fn test_validate_connection_accepts_correct_rejects_wrong() {
     use crate::domain::error::AppError;
