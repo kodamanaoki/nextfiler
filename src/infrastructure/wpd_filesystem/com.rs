@@ -236,27 +236,26 @@ impl WpdSession {
     pub(crate) fn open(pnp_id: &str, name: &str) -> Result<Self, AppError> {
         let _trace = Trace::new("open", pnp_id);
         let id = pnp_id.to_string();
+        let device_name = name.to_string();
         let opened = std::thread::spawn(move || {
             let _com = mta_scope();
             let id = HSTRING::from(id.as_str());
             // 開き直しは何も変えないので、占有中なら待ってやり直す（2 本目のセッションを開く
             // ときに 1 本目が転送中、など）。
             match retry_busy("open", || {
-                Self::open_with(&id, GENERIC_READ.0 | GENERIC_WRITE.0)
+                Self::open_with(&id, &device_name, GENERIC_READ.0 | GENERIC_WRITE.0)
             }) {
-                Err(e) if is_access_denied(&e) => {
-                    retry_busy("open", || Self::open_with(&id, GENERIC_READ.0))
-                }
+                Err(e) if is_access_denied(&e) => retry_busy("open", || {
+                    Self::open_with(&id, &device_name, GENERIC_READ.0)
+                }),
                 other => other,
             }
         })
         .join();
-        let mut session = finish_open(opened, pnp_id, name)?;
-        session.name = name.to_string();
-        Ok(session)
+        finish_open(opened, pnp_id, name)
     }
 
-    fn open_with(id: &HSTRING, access: u32) -> windows::core::Result<Self> {
+    fn open_with(id: &HSTRING, name: &str, access: u32) -> windows::core::Result<Self> {
         // SAFETY: COM 呼び出し。
         unsafe {
             let info: IPortableDeviceValues =
@@ -280,7 +279,7 @@ impl WpdSession {
                 device,
                 content,
                 properties,
-                name: String::new(),
+                name: name.to_string(),
             })
         }
     }
@@ -348,8 +347,8 @@ impl WpdSession {
     }
 
     /// 読み取り系の失敗を [`AppError`] へ。[`retry_busy`] で待っても `ERROR_BUSY` のままなら
-    /// [`AppError::DeviceBusy`]——ダウンロードのストリームが開いているあいだ、端末は一覧と
-    /// ダウンロード開始を拒み続ける（wpd.md §10。実機 A208SH で実測）ので、短い待ちでは通らない。
+    /// [`AppError::DeviceBusy`]（転送中の案内）。実機 A208SH では、読むのを止めたダウンロードの
+    /// ストリームがあると、別セッションのダウンロード開始が 1 秒待っても拒まれた（wpd.md §7.1）。
     fn read_error(&self, e: windows::core::Error) -> AppError {
         read_error_of(e, &self.name)
     }
@@ -863,6 +862,12 @@ fn is_busy(e: &windows::core::Error) -> bool {
 /// **読み取り系（やり直しても何も変えない呼び出し）だけ**を、`ERROR_BUSY` のあいだ
 /// [`BUSY_RETRY_DELAYS`] で待ってやり直す。書き込み（作成・書き込み・確定・改名・削除）には
 /// 使わない——接続型 FS の契約どおり、書き込みの再試行は呼び出し側が明示する。
+///
+/// 呼び出し点は 5 か所で、どれも失敗を [`WpdSession::read_error`] で写す（`open` だけは
+/// [`open_error`]）: `WpdSession::open`（`Open`）・`object`（`GetValues`）・`child_ids`
+/// （`EnumObjects`〜`Next`）・`children`（項目ごとの `GetValues`）・`open_download`
+/// （`Transfer`〜`GetStream`）。**配線は COM に触れるので単体テストでは検出できない**
+/// （外すと案内が生の `Io` に戻る）。実機テスト `live_busy_is_retried_or_reported` で確かめる。
 fn retry_busy<T>(
     what: &str,
     op: impl FnMut() -> windows::core::Result<T>,
