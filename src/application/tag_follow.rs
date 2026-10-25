@@ -3082,8 +3082,14 @@ mod tests {
         ] {
             assert!(store.assigned_ids(&url(gone)).is_empty(), "{gone}");
         }
-        assert_eq!(store.assigned_ids(&url(r"D:\out\Sub_a.txt")), vec![red.clone()]);
-        assert_eq!(store.assigned_ids(&url(r"D:\out\Sub_S_b.txt")), vec![red.clone()]);
+        assert_eq!(
+            store.assigned_ids(&url(r"D:\out\Sub_a.txt")),
+            vec![red.clone()]
+        );
+        assert_eq!(
+            store.assigned_ids(&url(r"D:\out\Sub_S_b.txt")),
+            vec![red.clone()]
+        );
 
         assert!(revert_all(&store, &changes));
         for back in [

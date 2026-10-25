@@ -1931,7 +1931,35 @@ fn rekey_all<V>(map: &mut HashMap<PathBuf, V>, renames: &[(PathBuf, PathBuf)]) {
 /// [`tag_follow::retarget_copy_landings`]、#2514）。当てる
 /// 変更（`follow_tags`）と積み直す変更（`apply_completion`）の両方がここを通る——片方だけ直すと、
 /// 次の Undo / Redo が直していない側のキーを動かす。
+///
+/// **移動のやり直しは、消えた出所フォルダーの付与を落とさない**（#2784）。移動の記録に載る
+/// `Forgotten` は、前向きの後始末（#2029）が消したフォルダーのぶんだけ。やり直しは展開済みの
+/// ファイル列を運び直すだけで後始末をしないので、戻しが作り直したフォルダーはやり直しの後も
+/// 残る——落とすと実体は在るのにタグだけ消える。件数と順序は保つ（区切り `tag_spans` が変更列の
+/// 連続区間を指す）ので、取り除かずに付与の空な（当てても何も変えない）変更へ置き換える。
 fn history_tag_changes(
+    entry: &HistoryEntry,
+    undo: bool,
+    undo_info: Option<&TransferUndoInfo>,
+) -> Vec<TagKeyChange> {
+    let changes = retargeted_history_tag_changes(entry, undo, undo_info);
+    if undo || !matches!(entry.record, OperationRecord::Move { .. }) {
+        return changes;
+    }
+    changes
+        .into_iter()
+        .map(|c| match c {
+            TagKeyChange::Forgotten { key, .. } => TagKeyChange::Forgotten {
+                key,
+                tags: Vec::new(),
+            },
+            other => other,
+        })
+        .collect()
+}
+
+/// [`history_tag_changes`] の着地の付け替え。
+fn retargeted_history_tag_changes(
     entry: &HistoryEntry,
     undo: bool,
     undo_info: Option<&TransferUndoInfo>,
@@ -13854,6 +13882,73 @@ mod tests {
         };
         assert_eq!(descendant_landings_of(&done), only(1));
         assert_eq!(descendant_landings_of(&rest), only(0));
+    }
+
+    // ─── #2784 移動の後始末で消えた出所フォルダーのタグ ─────────────────────
+
+    /// 前向きの後始末（#2029）が消したフォルダー `C:\src\Sub` の付与を落とす変更。
+    fn forgotten_folder(tags: Vec<crate::domain::tag::TagId>) -> TagKeyChange {
+        TagKeyChange::Forgotten {
+            key: path_key(Path::new("C:\\src\\Sub")),
+            tags,
+        }
+    }
+
+    /// #2784: 移動のやり直しは、消えた出所フォルダーの付与を落とさない（戻しが作り直したフォルダーは
+    /// やり直しの後も残る）。件数と順序は保ち、付与を空にした変更へ置き換える。当てる変更と、Undo へ
+    /// 積み直す変更の両方。
+    ///
+    /// 落ちる条件: やり直しで `Forgotten` をそのまま当てる（実在するフォルダーのタグが消える）／
+    /// 取り除いて区切り `tag_spans` と件数がずれる。
+    #[test]
+    fn move_redo_keeps_the_tag_of_a_folder_the_undo_recreated() {
+        let red = vec![crate::domain::tag::TagId::new("red")];
+        let entry = move3(
+            vec![
+                moved_item(0),
+                forgotten_folder(red.clone()),
+                moved_item(1),
+                moved_item(2),
+            ],
+            Some(vec![2, 1, 1]),
+        );
+        let info = move_progress(false, &[0, 1, 2], &[]);
+        let expected = vec![
+            moved_item(0),
+            forgotten_folder(Vec::new()),
+            moved_item(1),
+            moved_item(2),
+        ];
+        assert_eq!(history_tag_changes(&entry, false, Some(&info)), expected);
+
+        let mut s = UndoState::default();
+        complete_history(&mut s, JobHistoryContext::Redo(entry), true, Some(info));
+        let pushed = s.undo_stack.last().expect("Undo へ積まれる");
+        assert_eq!(pushed.tag_changes, expected);
+        assert_eq!(pushed.tag_spans, Some(vec![2, 1, 1]));
+    }
+
+    /// #2784: 移動の戻しは消えたフォルダーの付与を記録どおり打ち消す（`revert` で `Copied` に
+    /// なり、作り直されたフォルダーへタグが戻る）。
+    ///
+    /// 落ちる条件: 戻しでも付与を空にする（フォルダーのタグが戻らない）。
+    #[test]
+    fn move_undo_restores_the_tag_of_a_removed_folder() {
+        let red = vec![crate::domain::tag::TagId::new("red")];
+        let entry = move3(
+            vec![
+                moved_item(0),
+                forgotten_folder(red),
+                moved_item(1),
+                moved_item(2),
+            ],
+            Some(vec![2, 1, 1]),
+        );
+        let info = move_progress(true, &[0, 1, 2], &[]);
+        assert_eq!(
+            history_tag_changes(&entry, true, Some(&info)),
+            entry.tag_changes
+        );
     }
 
     // ─── #2499 移動の Undo / Redo が別名に着地したときのタグ ─────────────────
