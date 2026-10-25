@@ -699,6 +699,133 @@ fn test_delete_items_async_success() {
 }
 
 // -----------------------------------------------------------------------
+// recycleBin（beta）での Z（#2750）
+// -----------------------------------------------------------------------
+const BIN_LIST_PATH: &str = "/beta/sites/host.sharepoint.com,SID,WID/recycleBin/items";
+const BIN_RESTORE_PATH: &str = "/beta/sites/host.sharepoint.com,SID,WID/recycleBin/items/restore";
+const SP_KEY: &str = "I1|P1|folder/file.txt|host.sharepoint.com,SID,WID|R1";
+
+fn mock_sp_site_and_drive(server: &mut Server) -> (mockito::Mock, mockito::Mock) {
+    let m1 = server
+        .mock("GET", "/sites/testsite")
+        .with_status(200)
+        .with_body(r#"{"id": "site1"}"#)
+        .create();
+    let m2 = server
+        .mock("GET", "/sites/site1/drives")
+        .with_status(200)
+        .with_body(r#"{"value": [{"id": "drive1", "name": "testdrive"}]}"#)
+        .create();
+    (m1, m2)
+}
+
+/// SharePoint の削除も recycleBin の差分から鍵を作る（content_root は `/drives/drive1`）。
+/// 落ちる条件: 業務用 OneDrive だけが鍵を作る実装、鍵の item_path が `site|drive|path` のまま
+/// の実装（復元で元の場所を引けない）。
+#[test]
+fn sharepoint_delete_records_recycle_bin_key() {
+    let mut server = Server::new();
+    let _resolve = mock_sp_site_and_drive(&mut server);
+    let _get = server
+        .mock("GET", "/drives/drive1/root:/folder/file.txt")
+        .match_query(mockito::Matcher::Any)
+        .with_status(200)
+        .with_body(
+            r#"{"id":"I1","name":"file.txt","parentReference":{"id":"P1"},
+"sharepointIds":{"siteUrl":"https://host.sharepoint.com/sites/S","siteId":"SID","webId":"WID"},
+"webUrl":"https://host.sharepoint.com/sites/S/Shared%20Documents/folder/file.txt"}"#,
+        )
+        .create();
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = std::sync::Arc::clone(&calls);
+    let _list = server
+        .mock("GET", BIN_LIST_PATH)
+        .match_query(mockito::Matcher::Any)
+        .with_status(200)
+        .with_body_from_request(move |_| {
+            let n = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 {
+                br#"{"value":[{"id":"X"}]}"#.to_vec()
+            } else {
+                br#"{"value":[{"id":"X"},{"id":"R1"}]}"#.to_vec()
+            }
+        })
+        .create();
+    let del = server
+        .mock("DELETE", "/drives/drive1/root:/folder/file.txt")
+        .with_status(204)
+        .expect(1)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let (outcome, result) = fs.delete_items_partial(
+        &[PathBuf::from("testsite|testdrive|folder/file.txt")],
+        None,
+        None,
+        None,
+        None,
+    );
+    result.expect("delete");
+    del.assert();
+    assert_eq!(outcome.trashed.len(), 1);
+    assert_eq!(outcome.trashed[0].trash, PathBuf::from(SP_KEY));
+}
+
+/// SharePoint の復元は beta の restore を bin の id で呼ぶ（`items/{id}/restore` は 400）。
+/// 落ちる条件: 従来の `items/{id}/restore` を呼ぶ実装、親の照合を `/drives/drive1` で引かない実装。
+#[test]
+fn sharepoint_restore_posts_beta_restore() {
+    let mut server = Server::new();
+    let _resolve = mock_sp_site_and_drive(&mut server);
+    let _origin = server
+        .mock("GET", "/drives/drive1/root:/folder/file.txt")
+        .match_query(mockito::Matcher::Any)
+        .with_status(404)
+        .with_body(r#"{"error":{"code":"itemNotFound"}}"#)
+        .create();
+    let _parent = server
+        .mock("GET", "/drives/drive1/root:/folder")
+        .match_query(mockito::Matcher::Any)
+        .with_status(200)
+        .with_body(r#"{"id":"P1"}"#)
+        .create();
+    let _has = server
+        .mock("GET", BIN_LIST_PATH)
+        .match_query(mockito::Matcher::Any)
+        .with_status(200)
+        .with_body(r#"{"value":[{"id":"R1"}]}"#)
+        .expect(1)
+        .create();
+    let legacy = server
+        .mock("POST", "/drives/drive1/items/I1/restore")
+        .with_status(200)
+        .expect(0)
+        .create();
+    let restore = server
+        .mock("POST", BIN_RESTORE_PATH)
+        .match_body(mockito::Matcher::Json(serde_json::json!({"ids": ["R1"]})))
+        .with_status(207)
+        .with_body(r#"{"value":[{"id":"R1"}]}"#)
+        .expect(1)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let (outcome, result) = fs.restore_trashed(
+        &[crate::domain::file_system::TrashedItem {
+            src: PathBuf::from("testsite|testdrive|folder/file.txt"),
+            trash: PathBuf::from(SP_KEY),
+        }],
+        None,
+        None,
+        None,
+    );
+    result.expect("restore");
+    restore.assert();
+    legacy.assert();
+    assert_eq!(outcome.restored, vec![PathBuf::from(SP_KEY)]);
+}
+
+// -----------------------------------------------------------------------
 // list_directory: @odata.nextLink による2ページ分のページネーション
 // -----------------------------------------------------------------------
 #[tokio::test]

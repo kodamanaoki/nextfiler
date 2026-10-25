@@ -1543,3 +1543,376 @@ fn supports_trash_restore_for_personal_and_business() {
     assert!(create_test_fs(url, OneDriveType::Personal).supports_trash_restore());
     assert!(create_test_fs(url, OneDriveType::Business).supports_trash_restore());
 }
+
+// ─── 業務用 OneDrive の recycleBin（beta）での Z（#2750）─────────────────────
+
+const BIN_LIST_PATH: &str = "/beta/sites/host.sharepoint.com,SID,WID/recycleBin/items";
+const BIN_RESTORE_PATH: &str = "/beta/sites/host.sharepoint.com,SID,WID/recycleBin/items/restore";
+/// 業務用の削除が返す鍵（`{id}|{親 id}|{item_path}|{site}|{recycleBin id}`）。
+const KEY_BIN: &str = "ID1|ROOT|a.txt|host.sharepoint.com,SID,WID|R1";
+const ITEM_LOCATION: &str = "personal/u/Documents";
+
+fn bin_list(entries: &[(&str, &str)]) -> String {
+    let values: Vec<String> = entries
+        .iter()
+        .map(|(id, loc)| format!(r#"{{"id":"{id}","deletedFromLocation":"{loc}"}}"#))
+        .collect();
+    format!(r#"{{"value":[{}]}}"#, values.join(","))
+}
+
+/// recycleBin の一覧を、n 回目（0 始まり）の要求には `body(n)` で答える mock と、要求回数の
+/// カウンタ。前後の一覧を 1 本の mock で区別するために回数で出し分ける。
+fn mock_bin_list_by_call(
+    server: &mut Server,
+    body: impl Fn(usize) -> String + Send + Sync + 'static,
+) -> (mockito::Mock, Arc<std::sync::atomic::AtomicUsize>) {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = Arc::clone(&calls);
+    let m = server
+        .mock("GET", BIN_LIST_PATH)
+        .match_query(Matcher::Any)
+        .with_status(200)
+        .with_body_from_request(move |_| {
+            let n = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            body(n).into_bytes()
+        })
+        .create();
+    (m, calls)
+}
+
+/// 削除前の GET（`sharepointIds` と `webUrl` つき）。
+fn mock_business_item_get(server: &mut Server) -> mockito::Mock {
+    server
+        .mock("GET", "/me/drive/root:/a.txt")
+        .match_query(Matcher::Any)
+        .with_status(200)
+        .with_body(
+            r#"{"id":"ID1","name":"a.txt","parentReference":{"id":"ROOT"},
+"sharepointIds":{"siteUrl":"https://host.sharepoint.com/personal/u","siteId":"SID","webId":"WID"},
+"webUrl":"https://host.sharepoint.com/personal/u/Documents/a.txt"}"#,
+        )
+        .create()
+}
+
+fn mock_business_delete(server: &mut Server) -> mockito::Mock {
+    server
+        .mock("DELETE", "/me/drive/root:/a.txt")
+        .with_status(204)
+        .expect(1)
+        .create()
+}
+
+fn delete_a(
+    server: &Server,
+) -> (
+    crate::domain::file_system::DeleteOutcome,
+    Result<(), AppError>,
+) {
+    let fs = create_test_fs(&server.url(), OneDriveType::Business);
+    fs.delete_items_partial(&[od_path("a.txt")], None, None, None, None)
+}
+
+/// 削除の前後の一覧の差が recycleBin の id になる。落ちる条件: 前後の差を取らず後の一覧の
+/// 先頭（削除前からある X）を拾う実装、鍵の欄順・site の組み方が違う実装。
+#[test]
+fn business_delete_records_recycle_bin_key() {
+    let mut server = Server::new();
+    let _g = mock_business_item_get(&mut server);
+    let d = mock_business_delete(&mut server);
+    let (_l, calls) = mock_bin_list_by_call(&mut server, |n| {
+        if n == 0 {
+            bin_list(&[("X", ITEM_LOCATION)])
+        } else {
+            bin_list(&[("X", ITEM_LOCATION), ("R1", ITEM_LOCATION)])
+        }
+    });
+    let (outcome, result) = delete_a(&server);
+    result.expect("delete");
+    d.assert();
+    assert_eq!(outcome.trashed.len(), 1);
+    assert_eq!(outcome.trashed[0].trash, PathBuf::from(KEY_BIN));
+    assert_eq!(outcome.deleted, vec![od_path("a.txt")]);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+/// 後の一覧に新しい行が無ければ材料なし（前 1 回 + 後 4 回の計 5 回引く）。落ちる条件:
+/// 新しい行が無いのに鍵を作る実装、引き直しをしない実装（実測では載るまで遅れうる）。
+#[test]
+fn business_delete_without_new_bin_entry_has_no_material() {
+    let mut server = Server::new();
+    let _g = mock_business_item_get(&mut server);
+    let d = mock_business_delete(&mut server);
+    let (_l, calls) = mock_bin_list_by_call(&mut server, |_| bin_list(&[("X", ITEM_LOCATION)]));
+    let (outcome, result) = delete_a(&server);
+    result.expect("delete");
+    d.assert();
+    assert!(outcome.trashed.is_empty());
+    assert_eq!(outcome.deleted, vec![od_path("a.txt")]);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 5);
+}
+
+/// 新しい行が 2 件なら、webUrl から組んだ元の親の場所と `deletedFromLocation` が一致する方を
+/// 取る。落ちる条件: 先頭を取る実装、絞り込まず材料なしにする実装。
+#[test]
+fn business_delete_two_new_entries_narrow_by_location() {
+    let mut server = Server::new();
+    let _g = mock_business_item_get(&mut server);
+    let d = mock_business_delete(&mut server);
+    let (_l, _calls) = mock_bin_list_by_call(&mut server, |n| {
+        if n == 0 {
+            bin_list(&[])
+        } else {
+            bin_list(&[("R0", "personal/u/Other"), ("R1", ITEM_LOCATION)])
+        }
+    });
+    let (outcome, result) = delete_a(&server);
+    result.expect("delete");
+    d.assert();
+    assert_eq!(outcome.trashed.len(), 1);
+    assert_eq!(outcome.trashed[0].trash, PathBuf::from(KEY_BIN));
+}
+
+/// 新しい 2 件が同じ場所なら 1 件に定まらないので材料なし（削除は成功）。落ちる条件: 曖昧なのに
+/// どちらかを選ぶ実装（別の項目を戻してしまう）。
+#[test]
+fn business_delete_two_new_entries_same_location_has_no_material() {
+    let mut server = Server::new();
+    let _g = mock_business_item_get(&mut server);
+    let d = mock_business_delete(&mut server);
+    let (_l, _calls) = mock_bin_list_by_call(&mut server, |n| {
+        if n == 0 {
+            bin_list(&[])
+        } else {
+            bin_list(&[("R1", ITEM_LOCATION), ("R2", ITEM_LOCATION)])
+        }
+    });
+    let (outcome, result) = delete_a(&server);
+    result.expect("delete");
+    d.assert();
+    assert!(outcome.trashed.is_empty());
+    assert_eq!(outcome.deleted, vec![od_path("a.txt")]);
+}
+
+/// 前の一覧が失敗しても削除は行い、成功・材料なし。落ちる条件: beta の失敗で削除を止める、
+/// または失敗を握りつぶして鍵を作る実装。
+#[test]
+fn business_delete_bin_list_failure_still_deletes() {
+    let mut server = Server::new();
+    let _g = mock_business_item_get(&mut server);
+    let d = mock_business_delete(&mut server);
+    let list = server
+        .mock("GET", BIN_LIST_PATH)
+        .match_query(Matcher::Any)
+        .with_status(500)
+        .with_body(r#"{"error":{"code":"generalException"}}"#)
+        .expect(1)
+        .create();
+    let (outcome, result) = delete_a(&server);
+    result.expect("delete");
+    d.assert();
+    list.assert();
+    assert!(outcome.trashed.is_empty());
+    assert_eq!(outcome.deleted, vec![od_path("a.txt")]);
+}
+
+/// 一覧の nextLink を辿る。1 ページ目は空で 2 ページ目に X があり、削除後も同じ。落ちる条件:
+/// ページを辿らない実装（前に X を控えそこね、後の一覧で X を新しい行と取り違える）。
+#[test]
+fn business_delete_follows_bin_next_link() {
+    let mut server = Server::new();
+    let next = format!("{}{BIN_LIST_PATH}?page=2", server.url());
+    let _g = mock_business_item_get(&mut server);
+    let d = mock_business_delete(&mut server);
+    let (_l, _calls) = mock_bin_list_by_call(&mut server, move |n| {
+        if n % 2 == 0 {
+            format!(r#"{{"value":[],"@odata.nextLink":"{next}"}}"#)
+        } else {
+            bin_list(&[("X", ITEM_LOCATION)])
+        }
+    });
+    let (outcome, result) = delete_a(&server);
+    result.expect("delete");
+    d.assert();
+    assert!(outcome.trashed.is_empty());
+    assert_eq!(outcome.deleted, vec![od_path("a.txt")]);
+}
+
+/// bin の項目が `bin_has` のとき（`None` なら空）の一覧 mock。
+fn mock_bin_filter(server: &mut Server, bin_has: Option<&str>) -> mockito::Mock {
+    let body = match bin_has {
+        Some(id) => bin_list(&[(id, ITEM_LOCATION)]),
+        None => bin_list(&[]),
+    };
+    server
+        .mock("GET", BIN_LIST_PATH)
+        .match_query(Matcher::Any)
+        .with_status(200)
+        .with_body(body)
+        .expect(1)
+        .create()
+}
+
+fn mock_bin_restore(
+    server: &mut Server,
+    status: usize,
+    body: &str,
+    expect: usize,
+) -> mockito::Mock {
+    server
+        .mock("POST", BIN_RESTORE_PATH)
+        .match_body(Matcher::Json(serde_json::json!({"ids": ["R1"]})))
+        .with_status(status)
+        .with_body(body)
+        .expect(expect)
+        .create()
+}
+
+fn restore_bin(
+    server: &Server,
+) -> (
+    crate::domain::file_system::TrashRestoreOutcome,
+    Result<(), AppError>,
+) {
+    let fs = create_test_fs(&server.url(), OneDriveType::Business);
+    restore_with_origin(&fs, "https://onedrive.live.com/a.txt", KEY_BIN)
+}
+
+/// 元の場所が空き、bin に居て、親も元の場所なら beta の restore を bin の id で 1 回呼ぶ。落ちる
+/// 条件: `items/{id}/restore`（業務用は 400）を呼ぶ実装、driveItem の id を送る実装。
+#[test]
+fn business_restore_posts_beta_restore_with_bin_id() {
+    let mut server = Server::new();
+    let _root = mock_root_live(&mut server);
+    let _g = mock_id_get(&mut server, "a.txt", None, 1);
+    let has = mock_bin_filter(&mut server, Some("R1"));
+    let r = mock_bin_restore(&mut server, 207, r#"{"value":[{"id":"R1"}]}"#, 1);
+    let (outcome, result) = restore_bin(&server);
+    result.expect("restore");
+    has.assert();
+    r.assert();
+    assert_eq!(outcome.restored, vec![PathBuf::from(KEY_BIN)]);
+    assert!(outcome.gone.is_empty());
+}
+
+/// 元の場所に別の項目がいれば restore を呼ばない。落ちる条件: 衝突確認を省く実装（既存が
+/// 改名される）。
+#[test]
+fn business_restore_conflict_does_not_call_restore() {
+    let mut server = Server::new();
+    let _g = mock_id_get(&mut server, "a.txt", Some("OTHER"), 1);
+    let r = mock_bin_restore(&mut server, 207, r#"{"value":[{"id":"R1"}]}"#, 0);
+    let (outcome, result) = restore_bin(&server);
+    r.assert();
+    assert!(matches!(result, Err(AppError::AlreadyExists(n)) if n == "a.txt"));
+    assert!(outcome.restored.is_empty() && outcome.gone.is_empty());
+}
+
+/// bin の filter が空ならごみ箱から消えている（gone）。restore は呼ばない（無い id は要求全体の
+/// 400 になる）。落ちる条件: 確認せず restore を呼ぶ実装、空を gone でなくエラーにする実装。
+#[test]
+fn business_restore_absent_from_bin_is_gone() {
+    let mut server = Server::new();
+    let _root = mock_root_live(&mut server);
+    let _g = mock_id_get(&mut server, "a.txt", None, 1);
+    let has = mock_bin_filter(&mut server, None);
+    let r = mock_bin_restore(&mut server, 207, r#"{"value":[{"id":"R1"}]}"#, 0);
+    let (outcome, result) = restore_bin(&server);
+    has.assert();
+    r.assert();
+    assert!(matches!(result, Err(AppError::PathNotFound(_))));
+    assert_eq!(outcome.gone, vec![PathBuf::from(KEY_BIN)]);
+    assert!(outcome.restored.is_empty());
+}
+
+/// 親のパスに別の項目が居れば restore を呼ばず記録に残す（restore は削除時のパス宛て）。落ちる
+/// 条件: 親の照合を省く実装（別フォルダーの中へ戻る）、gone にして記録を捨てる実装。
+#[test]
+fn business_restore_parent_moved_keeps_record() {
+    let mut server = Server::new();
+    let _root = server
+        .mock("GET", "/me/drive/root")
+        .match_query(Matcher::Any)
+        .with_status(200)
+        .with_body(r#"{"id":"OTHER"}"#)
+        .create();
+    let _parent = server
+        .mock("GET", "/me/drive/items/ROOT")
+        .match_query(Matcher::Any)
+        .with_status(200)
+        .with_body(r#"{"id":"ROOT"}"#)
+        .create();
+    let _g = mock_id_get(&mut server, "a.txt", None, 1);
+    let _has = mock_bin_filter(&mut server, Some("R1"));
+    let r = mock_bin_restore(&mut server, 207, r#"{"value":[{"id":"R1"}]}"#, 0);
+    let err = assert_kept(restore_bin(&server));
+    r.assert();
+    assert!(
+        matches!(&err, AppError::OneDriveError(m) if m.contains("moved")),
+        "{err:?}"
+    );
+}
+
+/// 207 の `value[0].error` は項目別の失敗で、エラーにする（gone にも restored にもしない）。落ちる
+/// 条件: 207 を成功と読む実装（戻っていないのに記録が消える）、gone に倒す実装。
+#[test]
+fn business_restore_item_error_in_207_is_error_not_gone() {
+    let mut server = Server::new();
+    let _root = mock_root_live(&mut server);
+    let _g = mock_id_get(&mut server, "a.txt", None, 1);
+    let _has = mock_bin_filter(&mut server, Some("R1"));
+    let r = mock_bin_restore(
+        &mut server,
+        207,
+        r#"{"value":[{"error":{"message":"Unsupported extension property type from backend."}}]}"#,
+        1,
+    );
+    let err = assert_kept(restore_bin(&server));
+    r.assert();
+    assert!(
+        matches!(&err, AppError::OneDriveError(m) if m.contains("Unsupported extension")),
+        "{err:?}"
+    );
+}
+
+/// 400 はエラー（gone でも成功でもない）。落ちる条件: 400 を成功・gone に読む実装。
+#[test]
+fn business_restore_400_is_error() {
+    let mut server = Server::new();
+    let _root = mock_root_live(&mut server);
+    let _g = mock_id_get(&mut server, "a.txt", None, 1);
+    let _has = mock_bin_filter(&mut server, Some("R1"));
+    let r = mock_bin_restore(
+        &mut server,
+        400,
+        r#"{"error":{"code":"badArgument","message":"bad"}}"#,
+        1,
+    );
+    assert_kept(restore_bin(&server));
+    r.assert();
+}
+
+/// 個人用の restore は beta でなく `items/{id}/restore` のまま（#2750 の経路は業務用だけ）。落ちる
+/// 条件: 個人用まで recycleBin の経路へ振る実装。
+#[test]
+fn personal_restore_still_uses_items_restore() {
+    let mut server = Server::new();
+    let _root = mock_root_live(&mut server);
+    let _g = mock_id_get(&mut server, "a.txt", None, 1);
+    let beta = server
+        .mock("POST", BIN_RESTORE_PATH)
+        .with_status(207)
+        .expect(0)
+        .create();
+    let r = server
+        .mock("POST", "/me/drive/items/ID1/restore")
+        .with_status(200)
+        .with_body(r#"{"id":"ID1"}"#)
+        .expect(1)
+        .create();
+    let fs = create_test_fs(&server.url(), OneDriveType::Personal);
+    let (outcome, result) = restore_item(&fs);
+    result.expect("restore");
+    r.assert();
+    beta.assert();
+    assert_eq!(outcome.restored, vec![PathBuf::from(KEY_A)]);
+}

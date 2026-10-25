@@ -1186,3 +1186,67 @@ fn declares_exclusive_create() {
     let server = Server::new();
     assert!(test_fs(&server.url()).supports_exclusive_create());
 }
+
+// ─── recycleBin の鍵と照合の純関数（#2750）──────────────────────────────────
+
+/// 3 欄（個人用・永続履歴に残る旧形式）と 5 欄の鍵を読み分ける。落ちる条件: 5 欄目を読まない、
+/// または 3 欄の鍵に bin を捏造する実装。
+#[test]
+fn split_trash_key_reads_three_and_five_fields() {
+    let three = split_trash_key(Path::new("ID1|ROOT|a/b.txt"));
+    assert_eq!(three.id, "ID1");
+    assert_eq!(three.parent_id.as_deref(), Some("ROOT"));
+    assert_eq!(three.item_path.as_deref(), Some("a/b.txt"));
+    assert_eq!(three.bin, None);
+
+    let five = split_trash_key(Path::new("ID1|ROOT|a/b.txt|h.sharepoint.com,S,W|R1"));
+    assert_eq!(five.id, "ID1");
+    assert_eq!(five.item_path.as_deref(), Some("a/b.txt"));
+    assert_eq!(
+        five.bin,
+        Some(SiteBinItem {
+            site: "h.sharepoint.com,S,W".to_string(),
+            id: "R1".to_string(),
+        })
+    );
+}
+
+/// webUrl から recycleBin の `deletedFromLocation` と同じ形（復号済み・先頭 `/` なし）の親を組む。
+/// 落ちる条件: `%20` を復号しない、先頭に `/` を残す、項目名を含める実装。
+#[test]
+fn deleted_from_location_decodes_and_drops_the_name() {
+    assert_eq!(
+        deleted_from_location("https://h/sites/S/Shared%20Documents/d/a.txt").as_deref(),
+        Some("sites/S/Shared Documents/d")
+    );
+}
+
+/// 増えた行が 1 件ならそれ、2 件以上は場所で絞って 1 件に定まるときだけ、0 件は `None`。
+/// 落ちる条件: 前の行を新しい扱いにする、曖昧なのに先頭を返す実装。
+#[test]
+fn pick_new_bin_item_requires_a_single_candidate() {
+    let probe = SiteBinProbe {
+        site: "s".to_string(),
+        name: "a.txt".to_string(),
+        location: Some("p".to_string()),
+        before: ["X".to_string()].into_iter().collect(),
+    };
+    let row = |id: &str, loc: &str| (id.to_string(), Some(loc.to_string()));
+    assert_eq!(pick_new_bin_item(&probe, &[row("X", "p")]), None);
+    assert_eq!(
+        pick_new_bin_item(&probe, &[row("X", "p"), row("R1", "q")]).as_deref(),
+        Some("R1")
+    );
+    assert_eq!(
+        pick_new_bin_item(&probe, &[row("R1", "q"), row("R2", "p")]).as_deref(),
+        Some("R2")
+    );
+    assert_eq!(
+        pick_new_bin_item(&probe, &[row("R1", "p"), row("R2", "p")]),
+        None
+    );
+    assert_eq!(
+        pick_new_bin_item(&probe, &[row("R1", "q"), row("R2", "r")]),
+        None
+    );
+}
