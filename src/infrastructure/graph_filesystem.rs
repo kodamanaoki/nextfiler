@@ -1580,8 +1580,7 @@ struct SiteBinProbe {
     site: String,
     name: String,
     /// `deletedFromLocation` の形（サーバー相対・復号済み・先頭 `/` なし）にした元の親のパス。
-    /// 差分が 2 件以上のときの絞り込みにだけ使う。
-    location: Option<String>,
+    location: String,
     before: std::collections::HashSet<String>,
 }
 
@@ -1597,36 +1596,33 @@ fn site_id_from_item(json: &serde_json::Value) -> Option<String> {
     Some(format!("{host},{site_id},{web_id}"))
 }
 
-/// driveItem の `webUrl` から、recycleBin の `deletedFromLocation` と同じ形の親のパスを組む
-/// （`https://h/sites/S/Shared%20Documents/d/a.txt` → `sites/S/Shared Documents/d`）。
-fn deleted_from_location(web_url: &str) -> Option<String> {
-    let url = url::Url::parse(web_url).ok()?;
-    let path = urlencoding::decode(url.path()).ok()?;
-    let (parent, _) = path.trim_start_matches('/').rsplit_once('/')?;
-    Some(parent.to_string())
+/// drive の `webUrl` と元の item_path から、recycleBin の `deletedFromLocation` と同じ形の元の親の
+/// パスを組む（`https://h/sites/S/Shared%20Documents` と `d/a.txt` → `sites/S/Shared Documents/d`）。
+///
+/// driveItem 自身の `webUrl` は使えない。Office 文書（.docx / .xlsx 等）では
+/// `https://h/sites/S/_layouts/15/Doc.aspx?sourcedoc=…` になり、パスを表さない（実測 2026-10-25）。
+fn deleted_from_location(drive_web_url: &str, item_path: &str) -> Option<String> {
+    let url = url::Url::parse(drive_web_url).ok()?;
+    let library = urlencoding::decode(url.path()).ok()?;
+    let library = library.trim_matches('/');
+    if library.is_empty() {
+        return None;
+    }
+    Some(match item_path.rsplit_once('/') {
+        Some((parent, _)) => format!("{library}/{parent}"),
+        None => library.to_string(),
+    })
 }
 
-/// 削除の前後の一覧から、この削除が作った recycleBin の項目 id を 1 つに決める（#2750）。
-/// 増えた項目が 2 件以上なら元の親の場所で絞る。1 件に定まらなければ `None`（鍵にしない）。
-fn pick_new_bin_item(probe: &SiteBinProbe, after: &[(String, Option<String>)]) -> Option<String> {
-    let fresh: Vec<&(String, Option<String>)> = after
+/// 削除後の一覧のうち、削除前に無く、元の親の場所から消えた項目の id（#2750）。
+fn new_bin_items_at(probe: &SiteBinProbe, after: &[(String, Option<String>)]) -> Vec<String> {
+    after
         .iter()
-        .filter(|(id, _)| !probe.before.contains(id))
-        .collect();
-    let pick = |c: Vec<&(String, Option<String>)>| match c.as_slice() {
-        [(id, _)] => Some(id.clone()),
-        _ => None,
-    };
-    if fresh.len() <= 1 {
-        return pick(fresh);
-    }
-    let location = probe.location.as_deref()?;
-    pick(
-        fresh
-            .into_iter()
-            .filter(|(_, loc)| loc.as_deref() == Some(location))
-            .collect(),
-    )
+        .filter(|(id, loc)| {
+            !probe.before.contains(id) && loc.as_deref() == Some(probe.location.as_str())
+        })
+        .map(|(id, _)| id.clone())
+        .collect()
 }
 
 impl<P: GraphProvider> GraphFileSystem<P> {
@@ -1650,7 +1646,7 @@ impl<P: GraphProvider> GraphFileSystem<P> {
 
         let (key, probe) = if keyed {
             let select = if site_bin {
-                "id,name,parentReference,sharepointIds,webUrl"
+                "id,name,parentReference,sharepointIds"
             } else {
                 "id,parentReference"
             };
@@ -1672,7 +1668,8 @@ impl<P: GraphProvider> GraphFileSystem<P> {
                 P::item_path(&ctx)
             );
             let probe = if site_bin {
-                self.probe_site_bin(token, &json).await
+                self.probe_site_bin(token, &json, &content_root, P::item_path(&ctx))
+                    .await
             } else {
                 None
             };
@@ -1716,22 +1713,37 @@ impl<P: GraphProvider> GraphFileSystem<P> {
             }))
     }
 
-    /// 削除の直前に、同名の recycleBin 項目を控える（#2750）。site を組めない・一覧が失敗した
-    /// ときは `None`（その削除は鍵なしになる）。
-    async fn probe_site_bin(&self, token: &str, item: &serde_json::Value) -> Option<SiteBinProbe> {
+    /// 削除の直前に、同名の recycleBin 項目を控える（#2750）。site や元の親の場所を組めない・
+    /// 一覧が失敗したときは `None`（その削除は鍵なしになる）。
+    async fn probe_site_bin(
+        &self,
+        token: &str,
+        item: &serde_json::Value,
+        content_root: &str,
+        item_path: &str,
+    ) -> Option<SiteBinProbe> {
         let site = site_id_from_item(item)?;
         let name = item["name"].as_str()?.to_string();
-        let location = item["webUrl"].as_str().and_then(deleted_from_location);
-        match self.list_site_bin_named(token, &site, &name).await {
-            Ok(items) => Some(SiteBinProbe {
-                before: items.into_iter().map(|(id, _)| id).collect(),
+        let probed = async {
+            let location = self
+                .drive_web_url(token, content_root)
+                .await?
+                .as_deref()
+                .and_then(|web_url| deleted_from_location(web_url, item_path))
+                .ok_or_else(|| P::make_error("Drive webUrl not usable".to_string()))?;
+            let before = self.list_site_bin_named(token, &site, &name).await?;
+            Ok::<_, AppError>((location, before))
+        };
+        match probed.await {
+            Ok((location, before)) => Some(SiteBinProbe {
+                before: before.into_iter().map(|(id, _)| id).collect(),
                 site,
                 name,
                 location,
             }),
             Err(e) => {
                 log::warn!(
-                    "[{}::delete] recycle bin listing failed; delete stays not undoable: {e}",
+                    "[{}::delete] recycle bin probe failed; delete stays not undoable: {e}",
                     P::SERVICE_NAME
                 );
                 None
@@ -1739,8 +1751,35 @@ impl<P: GraphProvider> GraphFileSystem<P> {
         }
     }
 
+    /// drive の `webUrl`（`{content_root}?$select=webUrl`）。driveItem の `webUrl` と違い、
+    /// ライブラリのパスそのもの（`https://h/sites/S/Shared%20Documents`）が返る。
+    async fn drive_web_url(
+        &self,
+        token: &str,
+        content_root: &str,
+    ) -> Result<Option<String>, AppError> {
+        let response = self
+            .client
+            .get(format!("{content_root}?$select=webUrl"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|e| P::make_error(e.to_string()))?;
+        let json: serde_json::Value =
+            graph_api_utils::check_graph_response(response, "Failed to get drive", P::make_error)
+                .await?
+                .json()
+                .await
+                .map_err(|e| P::make_error(e.to_string()))?;
+        Ok(json["webUrl"].as_str().map(str::to_string))
+    }
+
     /// 削除の直後に recycleBin を引き直し、この削除が作った項目の id を返す（#2750）。
-    /// 実測では DELETE の約 0.2 秒後には載っていたが、載っていなければ少し待って引き直す。
+    ///
+    /// 採るのは、削除前に無く、かつ元の親の場所から消えた行だけ。新しい行が 1 件でも場所が違えば
+    /// 採らない——共有サイトでは別の人が別のフォルダーで同名を消していることがあり、その行を鍵に
+    /// すると `Z` が他人の項目を戻す。実測では DELETE の約 0.2 秒後には載っていたが、該当する行が
+    /// 無ければ少し待って引き直す。
     async fn find_new_site_bin_item(&self, token: &str, probe: &SiteBinProbe) -> Option<String> {
         const ATTEMPTS: u32 = 4;
         for attempt in 0..ATTEMPTS {
@@ -1760,36 +1799,57 @@ impl<P: GraphProvider> GraphFileSystem<P> {
                     return None;
                 }
             };
-            if after.iter().any(|(id, _)| !probe.before.contains(id)) {
-                let picked = pick_new_bin_item(probe, &after);
-                if picked.is_none() {
+            match new_bin_items_at(probe, &after).as_slice() {
+                [] => {}
+                [id] => return Some(id.clone()),
+                _ => {
                     log::warn!(
                         "[{}::delete] ambiguous recycle bin entry for {}; delete stays not undoable",
                         P::SERVICE_NAME,
                         probe.name
                     );
+                    return None;
                 }
-                return picked;
             }
         }
+        log::warn!(
+            "[{}::delete] no recycle bin entry found for {}; delete stays not undoable",
+            P::SERVICE_NAME,
+            probe.name
+        );
         None
     }
 
-    /// サイトの recycleBin（beta）から名前が `name` の項目を全ページ引き、`(id, deletedFromLocation)`
-    /// を返す（#2750）。`$top` より少ない件数でも nextLink が付くので、ページは必ず辿る。
+    /// サイトの recycleBin（beta）から名前が `name` の項目を引く（#2750）。
     async fn list_site_bin_named(
         &self,
         token: &str,
         site: &str,
         name: &str,
     ) -> Result<Vec<(String, Option<String>)>, AppError> {
-        // 途中で終わらないページ送りへの歯止め。同名の項目がこれを超えて溜まることは想定しない。
+        self.list_site_bin(
+            token,
+            site,
+            &format!("name eq '{}'", name.replace('\'', "''")),
+        )
+        .await
+    }
+
+    /// サイトの recycleBin（beta）を `$filter` 付きで全ページ引き、`(id, deletedFromLocation)` を
+    /// 返す（#2750）。`$filter` 付きでも 1 ページ目が空・`$top` より少ない件数で nextLink が付くことが
+    /// あるので、ページは必ず辿る（1 ページ目だけ見ると、在る項目を「無い」と読む）。
+    async fn list_site_bin(
+        &self,
+        token: &str,
+        site: &str,
+        filter: &str,
+    ) -> Result<Vec<(String, Option<String>)>, AppError> {
+        // 途中で終わらないページ送りへの歯止め。絞り込んだ一覧がこれを超えることは想定しない。
         const MAX_PAGES: usize = 50;
-        let filter = format!("name eq '{}'", name.replace('\'', "''"));
         let mut next = Some(format!(
             "{}/sites/{site}/recycleBin/items?$filter={}",
             self.beta_root(),
-            urlencoding::encode(&filter)
+            urlencoding::encode(filter)
         ));
         let mut items = Vec::new();
         for _ in 0..MAX_PAGES {
@@ -1830,31 +1890,11 @@ impl<P: GraphProvider> GraphFileSystem<P> {
     /// recycleBin の項目がまだ在るか（#2750）。単体の `GET recycleBin/items/{id}` は在る項目でも
     /// 404 を返すので使えない（実測 2026-10-25）。`$filter=id eq` なら在れば 1 件、無ければ空。
     async fn site_bin_has(&self, token: &str, bin: &SiteBinItem) -> Result<bool, AppError> {
-        let filter = format!("id eq '{}'", bin.id);
-        let response = self
-            .client
-            .get(format!(
-                "{}/sites/{}/recycleBin/items?$filter={}",
-                self.beta_root(),
-                bin.site,
-                urlencoding::encode(&filter)
-            ))
-            .bearer_auth(token)
-            .send()
-            .await
-            .map_err(|e| P::make_error(e.to_string()))?;
-        let json: serde_json::Value = graph_api_utils::check_graph_response(
-            response,
-            "Failed to check recycle bin",
-            P::make_error,
-        )
-        .await?
-        .json()
-        .await
-        .map_err(|e| P::make_error(e.to_string()))?;
-        Ok(json["value"]
-            .as_array()
-            .is_some_and(|items| items.iter().any(|v| v["id"].as_str() == Some(&bin.id))))
+        Ok(self
+            .list_site_bin(token, &bin.site, &format!("id eq '{}'", bin.id))
+            .await?
+            .iter()
+            .any(|(id, _)| *id == bin.id))
     }
 
     /// サイトの recycleBin（beta）から 1 件戻す（#2750）。ids は 1 件ずつ送る——1 件でもごみ箱に
