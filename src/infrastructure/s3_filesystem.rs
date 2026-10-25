@@ -1,4 +1,4 @@
-//! Amazon S3 / S3 互換ストレージのファイルシステム（#407）。`s3://` / `s3s://`。
+//! Amazon S3 / S3 互換ストレージのファイルシステム（#407）。`s3://`（HTTPS）/ `s3http://`（平文 HTTP）。
 //!
 //! 1 実装で AWS S3・Wasabi・Cloudflare R2・MinIO など、S3 API を話す多数のサービスを
 //! カバーする。

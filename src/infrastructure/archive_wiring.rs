@@ -18,8 +18,9 @@ use std::sync::Arc;
 
 /// 対応する全形式の provider と、書庫 FS の生成器を**同じ預かり所から**組む。
 ///
-/// 並びは `FileSystemRouter` が先頭一致で評価する順序で、複合拡張子（`.tar.gz`）を持つ
-/// `TarArchiveProvider` が単体圧縮（`.gz`）より前に来る必要がある。
+/// 並びは `FileSystemRouter` が先頭一致で評価する順序だが、各 provider の `supports()` は
+/// 互いに排他（単体圧縮の側が `.tar.gz` などの複合拡張子を除外する）なので、結果は順序に
+/// 依存しない。
 pub fn archive_wiring(
     encoding: Arc<ArchiveEncoding>,
     password: Arc<ArchivePassword>,

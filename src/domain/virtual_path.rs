@@ -962,12 +962,14 @@ impl VirtualPath {
         }
     }
 
-    /// 接続型プロトコル（SFTP / FTP・FTPS / WebDAV / S3）か。
+    /// 接続型（SFTP / FTP・FTPS / WebDAV / S3 / Seafile / MEGA / WPD）か。
     ///
     /// [`is_cloud`](Self::is_cloud) と別の述語にしてあるのは、両者が**認証・列挙の作法の違う
-    /// 別系統**だから（接続型は OAuth を持たず、接続プロファイルと資格情報で繋ぐ）。
-    /// どちらも真になるバリアントは無い。アドレスはサーバー上の絶対パス（`/home/...`）を
-    /// 持ち、FS 境界の表記は [`to_fs_path`](Self::to_fs_path) が返すその 1 本。
+    /// 別系統**だから（接続型は OAuth を持たず、接続プロファイルと資格情報で繋ぐ。WPD は
+    /// プロファイルも資格情報も持たず、解決のたびに接続中のデバイスを名前で引く）。
+    /// どちらも真になるバリアントは無い。アドレスは `/` 始まりの境界パスを持つ——SFTP / FTP /
+    /// WebDAV / WPD は名前のパス（`/home/...`）、S3 は `/バケット/キー`、Seafile はルート直下が
+    /// リポジトリ ID、MEGA は全階層がノードハンドルの連鎖で、名前のパスとは限らない。FS 境界の表記は [`to_fs_path`](Self::to_fs_path) が返すその 1 本。
     pub fn is_connection(&self) -> bool {
         match self {
             Self::Sftp { .. }
@@ -1007,8 +1009,8 @@ impl VirtualPath {
             Self::Dropbox { .. } => Some(ServiceType::Dropbox),
             Self::Box { .. } => Some(ServiceType::Box),
             Self::PCloud { .. } => Some(ServiceType::PCloud),
-            // SFTP / FTP / WebDAV / S3 は接続型（ConnectionProfile + Credential）で認証し、
-            // OAuth 前提の ServiceType とは別系統のため None。
+            // SFTP / FTP / WebDAV / S3 / Seafile / MEGA は接続型（ConnectionProfile + Credential）
+            // で認証し、WPD は認証を持たない。どちらも OAuth 前提の ServiceType とは別系統のため None。
             Self::Sftp { .. }
             | Self::Ftp { .. }
             | Self::WebDav { .. }
@@ -1059,8 +1061,9 @@ impl VirtualPath {
             Self::Physical(p) => p.clone(),
             Self::SharePoint { url } => PathBuf::from(url),
             Self::Archive { internal_path, .. } => internal_path.clone(),
-            // SFTP / FTP / WebDAV はサーバー上の絶対パス（`/home/...`）、S3 は
-            // `/バケット/キー` を FS 操作へ渡す。いずれも `/` 区切りの絶対パス。
+            // 接続型は境界パスをそのまま FS 操作へ渡す。SFTP / FTP / WebDAV / WPD は名前の
+            // パス（`/home/...`）、S3 は `/バケット/キー`、Seafile はルート直下がリポジトリ ID、
+            // MEGA はノードハンドルの連鎖。いずれも `/` 区切りの絶対パス。
             Self::Sftp { path, .. }
             | Self::Ftp { path, .. }
             | Self::WebDav { path, .. }
@@ -1297,8 +1300,9 @@ impl VirtualPath {
                 .last()
                 .map(|(id, _)| PathBuf::from(id))
                 .unwrap_or_default(),
-            // SFTP / FTP / WebDAV はサーバー上の絶対パス（`/home/...`）、S3 は
-            // `/バケット/キー` を FS 操作へ渡す。
+            // 接続型は境界パスをそのまま FS 操作へ渡す。SFTP / FTP / WebDAV / WPD は名前の
+            // パス（`/home/...`）、S3 は `/バケット/キー`、Seafile はルート直下がリポジトリ ID、
+            // MEGA はノードハンドルの連鎖。
             VirtualPath::Sftp { path, .. }
             | VirtualPath::Ftp { path, .. }
             | VirtualPath::WebDav { path, .. }

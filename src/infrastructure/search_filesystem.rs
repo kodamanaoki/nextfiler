@@ -107,7 +107,9 @@ enum SearchStrategy {
     /// 基底 FS の `list_directory` を深さ優先で再帰する（既定）。
     Walk,
     /// 基底 FS の [`SearchableFileSystem`](crate::domain::file_system::SearchableFileSystem)
-    /// にサーバーサイド検索を任せ、返った項目をメタデータ条件で再照合する。
+    /// にサーバーサイド検索を任せ、返った項目をメタデータ条件で再照合する。クラウド
+    /// （[`CloudSearchBackend`]）のほか、ごみ箱（[`RecycleBinSearchBackend`]、シェル越しの
+    /// 1 段列挙で、サーバーは介さない）もこの戦略で集める。
     Server,
     /// 外部索引に任せ、索引が基点を答えられなければ走査へ落ちる（#651）。
     ///
@@ -1220,8 +1222,8 @@ impl FileSystem for SearchFileSystem {
         )
         .with_cancel(cancel);
         match &self.strategy {
-            // 複数起点（`in:`、#1400）はサーバーサイド検索の経路には来ない——
-            // `CloudSearchBackend::create` が `!query.roots.is_empty()` を事前に拒否するため、
+            // 複数起点（`in:`、#1400）はこの経路には来ない——`CloudSearchBackend::create` と
+            // `RecycleBinSearchBackend::create` が `!query.roots.is_empty()` を事前に拒否するため、
             // `self.roots` は常に `base` 自身の 1 要素のまま。
             SearchStrategy::Server => {
                 debug_assert_eq!(
@@ -1562,7 +1564,8 @@ impl crate::domain::live_search::LiveSearchFileSystem for SearchFileSystem {
 // ─── 検索バックエンドレジストリ（#886）────────────────────────────────────────
 
 /// 既定の検索バックエンド。基底フォルダー配下を深さ優先で再帰走査し、[`SearchQuery`] の
-/// 全条件（名前の部分一致・種類・更新日時）で照合する現行実装（[`SearchFileSystem`]）を供給する。
+/// 全条件（照合の正典は `ItemFilter`。`in:` の複数起点は `local_search_roots` が起点へ解く）で
+/// 照合する現行実装（[`SearchFileSystem`]）を供給する。
 ///
 /// 能力: 基底は**絶対ローカルフォルダー**（`VirtualPath::Physical` かつ `is_absolute()`）のみ。
 /// `is_absolute()` は疑似ルート（`onedrive-root://` 等の `://` 入り `Physical`）と相対パス
@@ -1607,7 +1610,7 @@ impl SearchBackendProvider for RecursiveWalkSearchBackend {
     }
 }
 
-/// クラウド（Google Drive / OneDrive / SharePoint / Dropbox / Box）フォルダーを基底とする
+/// クラウド（Google Drive / OneDrive / SharePoint / Dropbox / Box / pCloud）フォルダーを基底とする
 /// 検索バックエンド（#652 / #1301）。
 ///
 /// 集め方は 2 通りあり、**基底 FS 自身の宣言だけで決まる**:
@@ -1716,12 +1719,12 @@ impl SearchBackendProvider for CloudSearchBackend {
     }
 }
 
-/// 接続型プロトコル（SFTP / FTP・FTPS / WebDAV / S3）フォルダーを基底とする検索バックエンド
+/// 接続型（SFTP / FTP・FTPS / WebDAV / S3 / Seafile / MEGA / WPD）フォルダーを基底とする検索バックエンド
 /// （#1388）。
 ///
 /// **再帰走査だけ**で集める（[`SearchFileSystem::new`]）。接続型 FS はサーバーサイド検索 API を
 /// 持たない（`as_searchable` が無い）ので、選択肢が走査一択になる。起点は基底 FS の境界表記
-/// （`to_fs_path()`＝サーバー上のパス）で、子は列挙が返した `FileItem.path` をそのまま辿る。
+/// （`to_fs_path()`＝FS へ渡す境界パス。名前のパスとは限らない——MEGA はハンドルの連鎖）で、子は列挙が返した `FileItem.path` をそのまま辿る。
 ///
 /// 能力:
 /// - **基底**: [`VirtualPath::is_cloud`] ではなく [`VirtualPath::is_connection`] が真のもの。
@@ -1839,7 +1842,8 @@ fn is_recycle_bin_shell_base(base: &VirtualPath) -> bool {
 }
 
 impl SearchBackendProvider for RecycleBinSearchBackend {
-    /// 基底がごみ箱（またはその配下）なら引き受ける。**クエリ条件はここで見ない**——
+    /// 基底がごみ箱そのもの（ルート）なら引き受ける。配下は受けない（理由は
+    /// `is_recycle_bin_shell_base`）。**クエリ条件はここで見ない**——
     /// 可否は基底 FS の能力宣言が決めるので、条件で外すと同じ判断が 2 箇所に載る。
     fn supports(&self, base: &VirtualPath, _query: &SearchQuery) -> bool {
         is_recycle_bin_shell_base(base)

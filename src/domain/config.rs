@@ -382,8 +382,10 @@ pub struct AppConfig {
     /// / `[keybindings.tree]` のサブテーブル（[`KeybindingEntry::Section`]）を使う。節の chord は
     /// **その文脈だけ**を置き換え、平らな値の後に重ねる（同じ chord を両方が触れば節が勝つ）。
     /// 不正なコマンド名・パース不能な chord・
-    /// 予約キー（`/` `:` `S` 単独・`Ctrl`+英字・`Enter`/`Esc`/`Tab`/`Backspace`・
-    /// `Shift+Q`・`Alt+F4`/`Alt+Space`）への割当は起動時に
+    /// 予約キー（`Ctrl` を伴わない `/` `:` `S`（`Shift` / `Alt` 併用も含む）・インクリメンタル
+    /// サーチの起動修飾＋英字（既定は `Ctrl`+英字 / `Ctrl+Shift`+英字）・`Ctrl+Alt`+英字・
+    /// 修飾に依らない `Enter`/`Esc`/`Tab`/`Backspace`・`Ctrl` を伴わない `Shift+Q`（`Alt` 併用も
+    /// 含む）・`Alt+F4`/`Alt+Space`）への割当は起動時に
     /// `log::warn!` してスキップし、既定へフォールバックする。正典は
     /// [`parse::is_reserved`](crate::presentation::keyboard::binding::parse::is_reserved)
     /// （`F5` は #1044 で、`F11` は #1531 で、`PageUp`/`PageDown` 単独は #1575 で予約から外れた）。
@@ -3689,7 +3691,8 @@ pub struct WindowConfig {
     /// `serde(default)` で `None`＝全展開。
     #[serde(default)]
     pub collapsed_tree_sections: Option<Vec<String>>,
-    /// ツリーで**展開中**のフォルダーノードの正規 URL 一覧（#1456）。再起動後に開き直す。
+    /// ツリーで**展開中**のフォルダーノードの物理パス文字列（`C:\Users\foo` の形）の一覧
+    /// （#1456）。再起動後に開き直す。
     ///
     /// [`collapsed_tree_sections`](Self::collapsed_tree_sections) と逆に「展開側」を持つ。
     /// セクション見出しは向こうが持っているので**ここには載せない**——同じ状態を 2 か所で

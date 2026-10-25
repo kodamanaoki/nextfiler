@@ -47,7 +47,8 @@ const CANCEL_BUTTON_ID: i32 = 2; // IDCANCEL
 const CASCADE_STEP: i32 = 24;
 /// 速度・残り時間の行のコントロール id（100/101/102/103 は既存のラベル・バー）。
 const RATE_TEXT_ID: i32 = 104;
-/// 「完了時:」のラベルとコンボ（#1460）。ボタン行の左に置く。
+/// 「完了時:」のラベルとコンボ（#1460）。ボタン帯の外の独立した行に置く（下の
+/// レイアウト定数の注記を参照）。
 const FINISH_LABEL_ID: i32 = 105;
 const FINISH_COMBO_ID: i32 = 106;
 const FINISH_LABEL_W: i32 = 72;
