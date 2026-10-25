@@ -1198,6 +1198,16 @@ fn delete_stops_at_first_failure_keeps_progress() {
         .with_status(204)
         .expect(0)
         .create();
+    // 業務用も鍵を取りに GET する（#2750）。sharepointIds が無いので recycleBin は引かない。
+    let _g = server
+        .mock(
+            "GET",
+            Matcher::Regex(r"^/me/drive/root:/[abc]\.txt$".to_string()),
+        )
+        .match_query(Matcher::Any)
+        .with_status(200)
+        .with_body(r#"{"id":"ID1","parentReference":{"id":"ROOT"}}"#)
+        .create();
     let fs = create_test_fs(&server.url(), OneDriveType::Business);
     let paths = [od_path("a.txt"), od_path("b.txt"), od_path("c.txt")];
     let (outcome, result) = fs.delete_items_partial(&paths, None, None, None, None);
@@ -1236,18 +1246,29 @@ fn personal_delete_returns_id_keys() {
     );
 }
 
+/// 業務用で site を組めない（`sharepointIds` が無い）ときは recycleBin を引かず、削除は成功・
+/// 材料なし（#2750）。落ちる条件: 鍵を組めないのに削除を失敗させる、または 3 欄の鍵を返して
+/// `items/{id}/restore`（業務用は 400）で戻せるかのように記録する実装。
 #[test]
-fn business_delete_has_no_material_and_no_id_get() {
+fn business_delete_without_site_ids_has_no_material() {
     let mut server = Server::new();
-    let g = mock_id_get(&mut server, "a.txt", Some("ID1"), 0);
-    let _d = server
+    let g = server
+        .mock("GET", "/me/drive/root:/a.txt")
+        .match_query(Matcher::Any)
+        .with_status(200)
+        .with_body(r#"{"id":"ID1","parentReference":{"id":"ROOT"}}"#)
+        .expect(1)
+        .create();
+    let d = server
         .mock("DELETE", "/me/drive/root:/a.txt")
         .with_status(204)
+        .expect(1)
         .create();
     let fs = create_test_fs(&server.url(), OneDriveType::Business);
     let (outcome, result) = fs.delete_items_partial(&[od_path("a.txt")], None, None, None, None);
     result.expect("delete");
     g.assert();
+    d.assert();
     assert!(outcome.trashed.is_empty());
     assert_eq!(outcome.deleted, vec![od_path("a.txt")]);
 }
@@ -1517,8 +1538,8 @@ fn restore_with_other_folder_at_parent_path_keeps_record() {
 }
 
 #[test]
-fn supports_trash_restore_only_for_personal() {
+fn supports_trash_restore_for_personal_and_business() {
     let url = "http://localhost";
     assert!(create_test_fs(url, OneDriveType::Personal).supports_trash_restore());
-    assert!(!create_test_fs(url, OneDriveType::Business).supports_trash_restore());
+    assert!(create_test_fs(url, OneDriveType::Business).supports_trash_restore());
 }

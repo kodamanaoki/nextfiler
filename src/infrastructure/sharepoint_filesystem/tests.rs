@@ -676,6 +676,13 @@ fn test_delete_items_async_success() {
         .with_status(200)
         .with_body(r#"{"value": [{"id": "drive1", "name": "testdrive"}]}"#)
         .create();
+    // 鍵を取りに GET する（#2750）。sharepointIds が無いので recycleBin は引かない。
+    let _mock_get = server
+        .mock("GET", "/drives/drive1/root:/folder/file.txt")
+        .match_query(mockito::Matcher::Any)
+        .with_status(200)
+        .with_body(r#"{"id":"I1","parentReference":{"id":"P1"}}"#)
+        .create();
     let _mock_delete = server
         .mock("DELETE", "/drives/drive1/root:/folder/file.txt")
         .with_status(204)

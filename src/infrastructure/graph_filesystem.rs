@@ -152,11 +152,22 @@ pub trait GraphProvider: Send + Sync + Sized + 'static {
     /// 打った `…/a%2Fb` が実在する `a/b` 階層の**別名**になってしまう。
     fn item_path(ctx: &Self::Ctx) -> &str;
 
-    /// 通常削除が recycle bin 行きで、`POST items/{id}/restore` により項目単位で戻せるか（#2713）。
-    /// 既定は `false`。業務用 OneDrive・SharePoint の restore は 400 `notSupported`
-    /// （実測 2026-10-21）。個人用 OneDrive は id 不変で削除時のパスへ戻る（元の親が移動された後は
-    /// 404。実測 2026-10-24、#2775）。
+    /// 通常削除が recycle bin 行きで、項目単位で戻せるか（#2713 / #2750）。既定は `false`。
+    /// 戻し方は [`Self::restores_via_site_recycle_bin`] で分かれる。個人用 OneDrive は
+    /// `POST items/{id}/restore`（id 不変で削除時のパスへ戻る。元の親が移動された後は 404。
+    /// 実測 2026-10-24、#2775）。
     fn trashes_restorably(&self) -> bool {
+        false
+    }
+
+    /// 復元を `items/{id}/restore` でなく**サイトの recycleBin**（Graph **beta**）で行うか（#2750）。
+    /// 既定は `false`。業務用 OneDrive・SharePoint は `items/{id}/restore` が 400 `notSupported` で、
+    /// v1.0 には `recycleBin` の経路が無い（実測 2026-10-25）。
+    ///
+    /// recycleBin の項目は driveItem の id を持たないので、削除の前後に同名の一覧を引いて差を取り、
+    /// 増えた 1 件の id を鍵に残す（[`TRASH_KEY_SEP`]）。beta の失敗・照合の曖昧さはどれも
+    /// 「鍵なし＝その削除は `Z` で戻せない」へ倒し、削除そのもの（v1.0）は失敗させない。
+    fn restores_via_site_recycle_bin(&self) -> bool {
         false
     }
 
@@ -325,6 +336,15 @@ impl<P: GraphProvider> GraphFileSystem<P> {
     pub fn with_base_url(mut self, url: &str) -> Self {
         self.base_url = url.to_string();
         self
+    }
+
+    /// Graph **beta** の URL ルート（サイトの recycleBin 用、#2750）。`base_url` 末尾の `/v1.0` を
+    /// `/beta` に替える。テストの mock（末尾が `/v1.0` でない）では `{base_url}/beta`。
+    pub(crate) fn beta_root(&self) -> String {
+        match self.base_url.strip_suffix("/v1.0") {
+            Some(root) => format!("{root}/beta"),
+            None => format!("{}/beta", self.base_url),
+        }
     }
 
     pub(crate) fn get_token(&self) -> Result<String, AppError> {
@@ -1508,6 +1528,12 @@ fn is_name_already_exists_body(body: &str) -> bool {
 /// 分けるのと、親の旧パスに居るのが元の親かの照合（削除後の移動の検出、#2775）に使う——親のパスに
 /// **同名の別フォルダー**が居ても、元の親が戻ったことにはならない。
 /// `|` は OneDrive / SharePoint の名前にも item id にも現れないので、区切りとして曖昧にならない。
+///
+/// サイトの recycleBin で戻す provider（[`GraphProvider::restores_via_site_recycle_bin`]、#2750）は
+/// 後ろへ `|{site}|{recycleBin の項目 id}` を足す（site は `{host},{siteId},{webId}`。`,` は含むが
+/// `|` は含まない）。先頭の id は driveItem の id のまま——restore は id を保つので（実測
+/// 2026-10-25）、元の場所に居る項目が「外で戻された当人」かの照合に使える。3 欄の鍵（個人用、
+/// 永続履歴に残っているもの）はそのまま読める。
 const TRASH_KEY_SEP: char = '|';
 
 /// 復元の鍵を分けたもの（[`TRASH_KEY_SEP`]）。区切りの無い鍵は id だけ。
@@ -1515,25 +1541,102 @@ struct TrashKey {
     id: String,
     parent_id: Option<String>,
     item_path: Option<String>,
+    bin: Option<SiteBinItem>,
+}
+
+/// サイトの recycleBin の 1 項目（#2750）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SiteBinItem {
+    /// `{host},{siteId},{webId}`（Graph の site id）。
+    site: String,
+    /// recycleBinItem の id。同じ項目でも削除のたびに新しい id になる。
+    id: String,
 }
 
 fn split_trash_key(key: &Path) -> TrashKey {
     let key = key.to_string_lossy();
-    let mut parts = key.splitn(3, TRASH_KEY_SEP);
+    let mut parts = key.splitn(5, TRASH_KEY_SEP);
     let id = parts.next().unwrap_or_default().to_string();
     let parent_id = parts.next().filter(|p| !p.is_empty()).map(str::to_string);
     let item_path = parts.next().map(str::to_string);
+    let bin = match (parts.next(), parts.next()) {
+        (Some(site), Some(bin_id)) if !site.is_empty() && !bin_id.is_empty() => Some(SiteBinItem {
+            site: site.to_string(),
+            id: bin_id.to_string(),
+        }),
+        _ => None,
+    };
     TrashKey {
         id,
         parent_id,
         item_path,
+        bin,
     }
+}
+
+/// 削除の直前に控えた、サイトの recycleBin の同名項目（#2750）。削除後の一覧との差で、
+/// この削除が作った 1 件を特定する。
+struct SiteBinProbe {
+    site: String,
+    name: String,
+    /// `deletedFromLocation` の形（サーバー相対・復号済み・先頭 `/` なし）にした元の親のパス。
+    /// 差分が 2 件以上のときの絞り込みにだけ使う。
+    location: Option<String>,
+    before: std::collections::HashSet<String>,
+}
+
+/// driveItem の `sharepointIds` から Graph の site id（`{host},{siteId},{webId}`）を組む。
+fn site_id_from_item(json: &serde_json::Value) -> Option<String> {
+    let ids = &json["sharepointIds"];
+    let host = url::Url::parse(ids["siteUrl"].as_str()?)
+        .ok()?
+        .host_str()?
+        .to_string();
+    let site_id = ids["siteId"].as_str().filter(|s| !s.is_empty())?;
+    let web_id = ids["webId"].as_str().filter(|s| !s.is_empty())?;
+    Some(format!("{host},{site_id},{web_id}"))
+}
+
+/// driveItem の `webUrl` から、recycleBin の `deletedFromLocation` と同じ形の親のパスを組む
+/// （`https://h/sites/S/Shared%20Documents/d/a.txt` → `sites/S/Shared Documents/d`）。
+fn deleted_from_location(web_url: &str) -> Option<String> {
+    let url = url::Url::parse(web_url).ok()?;
+    let path = urlencoding::decode(url.path()).ok()?;
+    let (parent, _) = path.trim_start_matches('/').rsplit_once('/')?;
+    Some(parent.to_string())
+}
+
+/// 削除の前後の一覧から、この削除が作った recycleBin の項目 id を 1 つに決める（#2750）。
+/// 増えた項目が 2 件以上なら元の親の場所で絞る。1 件に定まらなければ `None`（鍵にしない）。
+fn pick_new_bin_item(probe: &SiteBinProbe, after: &[(String, Option<String>)]) -> Option<String> {
+    let fresh: Vec<&(String, Option<String>)> = after
+        .iter()
+        .filter(|(id, _)| !probe.before.contains(id))
+        .collect();
+    let pick = |c: Vec<&(String, Option<String>)>| match c.as_slice() {
+        [(id, _)] => Some(id.clone()),
+        _ => None,
+    };
+    if fresh.len() <= 1 {
+        return pick(fresh);
+    }
+    let location = probe.location.as_deref()?;
+    pick(
+        fresh
+            .into_iter()
+            .filter(|(_, loc)| loc.as_deref() == Some(location))
+            .collect(),
+    )
 }
 
 impl<P: GraphProvider> GraphFileSystem<P> {
     /// 1 件を `DELETE` する。`keyed`（復元を宣言する provider）なら消す前に
     /// `GET ?$select=id,parentReference` で item id と元の親の id を取り、解決済みの item_path と
     /// 合わせて鍵として返す（[`TRASH_KEY_SEP`]。消す前の失敗なので実害は無い）。
+    ///
+    /// サイトの recycleBin で戻す provider（#2750）は、さらに削除の前後で同名の recycleBin 項目を
+    /// 引き、増えた 1 件の id を鍵へ足す。recycleBin（beta）の失敗や照合の曖昧さは鍵なし
+    /// （`Ok(None)`）に倒し、削除の成否には混ぜない。
     async fn delete_one_item(
         &self,
         token: &str,
@@ -1543,11 +1646,17 @@ impl<P: GraphProvider> GraphFileSystem<P> {
         let ctx = self.provider.resolve_context(self, path).await?;
         let content_root = P::content_root(self, &ctx);
         let url = item_url(&content_root, P::item_path(&ctx));
+        let site_bin = keyed && self.provider.restores_via_site_recycle_bin();
 
-        let key = if keyed {
+        let (key, probe) = if keyed {
+            let select = if site_bin {
+                "id,name,parentReference,sharepointIds,webUrl"
+            } else {
+                "id,parentReference"
+            };
             let response = self
                 .client
-                .get(format!("{url}?$select=id,parentReference"))
+                .get(format!("{url}?$select={select}"))
                 .bearer_auth(token)
                 .send()
                 .await
@@ -1558,12 +1667,18 @@ impl<P: GraphProvider> GraphFileSystem<P> {
                 .as_str()
                 .ok_or_else(|| P::make_error("Item ID not found in response".to_string()))?;
             let parent_id = json["parentReference"]["id"].as_str().unwrap_or_default();
-            Some(PathBuf::from(format!(
+            let key = format!(
                 "{id}{TRASH_KEY_SEP}{parent_id}{TRASH_KEY_SEP}{}",
                 P::item_path(&ctx)
-            )))
+            );
+            let probe = if site_bin {
+                self.probe_site_bin(token, &json).await
+            } else {
+                None
+            };
+            (Some(key), probe)
         } else {
-            None
+            (None, None)
         };
 
         let response = self
@@ -1584,7 +1699,202 @@ impl<P: GraphProvider> GraphFileSystem<P> {
                 body
             )));
         }
-        Ok(key)
+        if !site_bin {
+            return Ok(key.map(PathBuf::from));
+        }
+        let Some((key, probe)) = key.zip(probe) else {
+            return Ok(None);
+        };
+        Ok(self
+            .find_new_site_bin_item(token, &probe)
+            .await
+            .map(|bin_id| {
+                PathBuf::from(format!(
+                    "{key}{TRASH_KEY_SEP}{}{TRASH_KEY_SEP}{bin_id}",
+                    probe.site
+                ))
+            }))
+    }
+
+    /// 削除の直前に、同名の recycleBin 項目を控える（#2750）。site を組めない・一覧が失敗した
+    /// ときは `None`（その削除は鍵なしになる）。
+    async fn probe_site_bin(&self, token: &str, item: &serde_json::Value) -> Option<SiteBinProbe> {
+        let site = site_id_from_item(item)?;
+        let name = item["name"].as_str()?.to_string();
+        let location = item["webUrl"].as_str().and_then(deleted_from_location);
+        match self.list_site_bin_named(token, &site, &name).await {
+            Ok(items) => Some(SiteBinProbe {
+                before: items.into_iter().map(|(id, _)| id).collect(),
+                site,
+                name,
+                location,
+            }),
+            Err(e) => {
+                log::warn!(
+                    "[{}::delete] recycle bin listing failed; delete stays not undoable: {e}",
+                    P::SERVICE_NAME
+                );
+                None
+            }
+        }
+    }
+
+    /// 削除の直後に recycleBin を引き直し、この削除が作った項目の id を返す（#2750）。
+    /// 実測では DELETE の約 0.2 秒後には載っていたが、載っていなければ少し待って引き直す。
+    async fn find_new_site_bin_item(&self, token: &str, probe: &SiteBinProbe) -> Option<String> {
+        const ATTEMPTS: u32 = 4;
+        for attempt in 0..ATTEMPTS {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+            let after = match self
+                .list_site_bin_named(token, &probe.site, &probe.name)
+                .await
+            {
+                Ok(after) => after,
+                Err(e) => {
+                    log::warn!(
+                        "[{}::delete] recycle bin listing failed; delete stays not undoable: {e}",
+                        P::SERVICE_NAME
+                    );
+                    return None;
+                }
+            };
+            if after.iter().any(|(id, _)| !probe.before.contains(id)) {
+                let picked = pick_new_bin_item(probe, &after);
+                if picked.is_none() {
+                    log::warn!(
+                        "[{}::delete] ambiguous recycle bin entry for {}; delete stays not undoable",
+                        P::SERVICE_NAME,
+                        probe.name
+                    );
+                }
+                return picked;
+            }
+        }
+        None
+    }
+
+    /// サイトの recycleBin（beta）から名前が `name` の項目を全ページ引き、`(id, deletedFromLocation)`
+    /// を返す（#2750）。`$top` より少ない件数でも nextLink が付くので、ページは必ず辿る。
+    async fn list_site_bin_named(
+        &self,
+        token: &str,
+        site: &str,
+        name: &str,
+    ) -> Result<Vec<(String, Option<String>)>, AppError> {
+        // 途中で終わらないページ送りへの歯止め。同名の項目がこれを超えて溜まることは想定しない。
+        const MAX_PAGES: usize = 50;
+        let filter = format!("name eq '{}'", name.replace('\'', "''"));
+        let mut next = Some(format!(
+            "{}/sites/{site}/recycleBin/items?$filter={}",
+            self.beta_root(),
+            urlencoding::encode(&filter)
+        ));
+        let mut items = Vec::new();
+        for _ in 0..MAX_PAGES {
+            let Some(url) = next.take() else {
+                return Ok(items);
+            };
+            let response = self
+                .client
+                .get(&url)
+                .bearer_auth(token)
+                .send()
+                .await
+                .map_err(|e| P::make_error(e.to_string()))?;
+            let json: serde_json::Value = graph_api_utils::check_graph_response(
+                response,
+                "Failed to list recycle bin",
+                P::make_error,
+            )
+            .await?
+            .json()
+            .await
+            .map_err(|e| P::make_error(e.to_string()))?;
+            for v in json["value"].as_array().into_iter().flatten() {
+                if let Some(id) = v["id"].as_str() {
+                    items.push((
+                        id.to_string(),
+                        v["deletedFromLocation"].as_str().map(str::to_string),
+                    ));
+                }
+            }
+            next = json["@odata.nextLink"].as_str().map(str::to_string);
+        }
+        Err(P::make_error(
+            "Recycle bin listing did not finish".to_string(),
+        ))
+    }
+
+    /// recycleBin の項目がまだ在るか（#2750）。単体の `GET recycleBin/items/{id}` は在る項目でも
+    /// 404 を返すので使えない（実測 2026-10-25）。`$filter=id eq` なら在れば 1 件、無ければ空。
+    async fn site_bin_has(&self, token: &str, bin: &SiteBinItem) -> Result<bool, AppError> {
+        let filter = format!("id eq '{}'", bin.id);
+        let response = self
+            .client
+            .get(format!(
+                "{}/sites/{}/recycleBin/items?$filter={}",
+                self.beta_root(),
+                bin.site,
+                urlencoding::encode(&filter)
+            ))
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|e| P::make_error(e.to_string()))?;
+        let json: serde_json::Value = graph_api_utils::check_graph_response(
+            response,
+            "Failed to check recycle bin",
+            P::make_error,
+        )
+        .await?
+        .json()
+        .await
+        .map_err(|e| P::make_error(e.to_string()))?;
+        Ok(json["value"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|v| v["id"].as_str() == Some(&bin.id))))
+    }
+
+    /// サイトの recycleBin（beta）から 1 件戻す（#2750）。ids は 1 件ずつ送る——1 件でもごみ箱に
+    /// 無い id が混ざると要求全体が 400 `badArgument` になる。成功は 207 で、項目別の失敗
+    /// （元の親が無い・移動された等）は `value[0].error` に載る（実測 2026-10-25）。
+    async fn restore_from_site_bin(
+        &self,
+        token: &str,
+        bin: &SiteBinItem,
+        name: &str,
+    ) -> Result<(), AppError> {
+        let response = self
+            .client
+            .post(format!(
+                "{}/sites/{}/recycleBin/items/restore",
+                self.beta_root(),
+                bin.site
+            ))
+            .bearer_auth(token)
+            .json(&serde_json::json!({ "ids": [bin.id] }))
+            .send()
+            .await
+            .map_err(|e| P::make_error(e.to_string()))?;
+        let json: serde_json::Value =
+            graph_api_utils::check_graph_response(response, "Failed to restore", P::make_error)
+                .await?
+                .json()
+                .await
+                .map_err(|e| P::make_error(e.to_string()))?;
+        let entry = json["value"]
+            .as_array()
+            .and_then(|items| items.first())
+            .ok_or_else(|| P::make_error(format!("Cannot restore {name}: empty response")))?;
+        match entry.get("error") {
+            Some(err) => Err(P::make_error(format!(
+                "Cannot restore {name}: {}",
+                err["message"].as_str().unwrap_or("unknown error")
+            ))),
+            None => Ok(()),
+        }
     }
 
     /// `GET` の応答を JSON で読む。404 は `PathNotFound`。
@@ -1629,6 +1939,7 @@ impl<P: GraphProvider> GraphFileSystem<P> {
             id,
             parent_id,
             item_path: deleted_item_path,
+            bin,
         } = split_trash_key(key);
         let name = deleted_item_path
             .as_deref()
@@ -1657,6 +1968,14 @@ impl<P: GraphProvider> GraphFileSystem<P> {
             Some(live) if live == id => return Ok(()), // 既に戻っている
             Some(_) => return Err(AppError::AlreadyExists(name)),
             None => {}
+        }
+
+        // 1'. サイトの recycleBin で戻す鍵なら、項目がまだごみ箱に在るか（#2750）。restore は
+        // 無い id に要求全体の 400 を返し「もう無い」と区別できないので、先に確かめて `gone` にする。
+        if let Some(bin) = &bin
+            && !self.site_bin_has(token, bin).await?
+        {
+            return Err(AppError::PathNotFound(src.to_string_lossy().into_owned()));
         }
 
         // 2. 元の親（の id）が、元の親のパスに居るか。居なければ restore を呼ばず、記録に残す。
@@ -1688,7 +2007,11 @@ impl<P: GraphProvider> GraphFileSystem<P> {
             }
         }
 
-        // 3. 復元。
+        // 3. 復元。業務用 OneDrive・SharePoint の restore も削除時のパス宛てで、2 の確認が要るのは
+        // 個人用と同じ（親のパスに同名の別フォルダーが居るとその中へ戻る。実測 2026-10-25）。
+        if let Some(bin) = &bin {
+            return self.restore_from_site_bin(token, bin, &name).await;
+        }
         let response = self
             .client
             .post(format!("{content_root}/items/{id}/restore"))
