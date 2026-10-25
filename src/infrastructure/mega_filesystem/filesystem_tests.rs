@@ -240,22 +240,147 @@ fn try_exists_surfaces_communication_failure() {
     );
 }
 
+// ─── 差分（sc）での追いつき（#2757） ───────────────────────────────────
+
+/// `sc` の応答（パケットと、適用後の `sn`）。
+fn sc_batch(packets: Value, sn: &str) -> String {
+    json!({"a": packets, "sn": sn}).to_string()
+}
+
+/// 間隔内（既定 10 秒）は通信しない: 2 回の一覧と照会で `f` は 1 回だけ、`sc` は 0 回。
 #[test]
-fn tree_is_refetched_only_after_ttl() {
-    // TTL 内（既定の 30 秒）: 2 回の一覧と照会で `f` は 1 回だけ。
+fn tree_is_fetched_once_and_not_polled_within_the_interval() {
     let m = Mega::with_fetch_count(&tree_nodes(), Some(1), standard);
     let fs = fs_of(&m);
     list(&fs, "/");
     list(&fs, "/DIRA0001");
     assert!(fs.exists(Path::new("/FILE0001")));
     m.assert_fetches();
+    assert!(m.sc_queries().is_empty());
+}
 
-    // TTL を過ぎている（0）: アクセスのたびに取り直す。
-    let m = Mega::with_fetch_count(&tree_nodes(), Some(2), standard);
-    let fs = fs_of(&m).with_tree_ttl(Duration::ZERO);
+/// 間隔を過ぎたら `f` を取り直さずに `sc` で追いつき、他のクライアントの変更（作成・改名・削除）が
+/// 見える。次の `sc` は進んだ `sn` から引く。
+#[test]
+fn stale_tree_catches_up_with_sc_without_refetch() {
+    let m = Mega::with_fetch_count(&tree_nodes(), Some(1), standard);
+    let fs = fs_of(&m).with_poll_interval(Duration::ZERO);
     list(&fs, "/");
+    m.push_sc(sc_batch(
+        json!([
+            {"a": "t", "t": {"f": [folder("ELSE0001", ROOT, "elsewhere")]}},
+            {"a": "d", "n": FILE_A},
+        ]),
+        "sn-2",
+    ));
+    assert_eq!(names(&list(&fs, "/")), ["docs", "docs", "elsewhere"]);
     list(&fs, "/");
     m.assert_fetches();
+    assert_eq!(m.sc_queries(), ["sn-1", "sn-2"]);
+}
+
+/// `sn` が古すぎる（`-6`）なら `f` で取り直す。
+#[test]
+fn sc_etoomany_falls_back_to_full_fetch() {
+    let m = Mega::with_fetch_count(&tree_nodes(), Some(2), standard);
+    let fs = fs_of(&m).with_poll_interval(Duration::ZERO);
+    list(&fs, "/");
+    m.push_sc("-6");
+    list(&fs, "/");
+    m.assert_fetches();
+}
+
+/// `sc` の失敗は、最後に追いついてから TTL 以内なら手元のツリーで進み（`f` を送らない）、TTL を
+/// 過ぎていれば `f` で取り直す。
+#[test]
+fn sc_failure_keeps_the_tree_within_ttl_then_refetches() {
+    let m = Mega::with_fetch_count(&tree_nodes(), Some(1), standard);
+    let fs = fs_of(&m).with_poll_interval(Duration::ZERO);
+    list(&fs, "/");
+    m.push_sc("-1");
+    assert_eq!(names(&list(&fs, "/")), ["docs", "docs", "a.txt"]);
+    m.assert_fetches();
+
+    let m = Mega::with_fetch_count(&tree_nodes(), Some(2), standard);
+    let fs = fs_of(&m)
+        .with_poll_interval(Duration::ZERO)
+        .with_tree_ttl(Duration::ZERO);
+    list(&fs, "/");
+    m.push_sc("-1");
+    list(&fs, "/");
+    m.assert_fetches();
+}
+
+/// `sc` が `-15`（セッション失効）なら `Unauthorized` で、接続ホルダーが再ログインへ案内できるよう
+/// 印を付ける。
+#[test]
+fn sc_esid_marks_the_session_expired() {
+    let m = mega();
+    let fs = fs_of(&m).with_poll_interval(Duration::ZERO);
+    list(&fs, "/");
+    m.push_sc("-15");
+    let mut sink = VecSink::default();
+    assert!(matches!(
+        fs.list_directory(Path::new("/"), &mut sink, None),
+        Err(AppError::Unauthorized)
+    ));
+    assert!(fs.is_session_expired());
+}
+
+/// `sc` の応答を待つ間に自分の操作がツリーへ書き込まれたら、続けてもう 1 回引く。待っていた応答は
+/// 操作より前の状態（ここでは他クライアントの古い移動が `docs`(B) をルートへ戻す）なので、そのまま
+/// 返すと操作が巻き戻って見える。操作のエコーが載る次の応答まで取り込む。
+#[test]
+fn own_change_during_poll_is_not_lost() {
+    let m = Mega::with_fetch_count(&tree_nodes(), Some(1), standard);
+    let fs = fs_of(&m).with_poll_interval(Duration::ZERO);
+    list(&fs, "/");
+    // 応答待ちの間に、こちらが `docs`(B) を `docs`(A) の中へ移した（`m` の成功後の反映）。
+    let (tree, client, generation) = (fs.tree.clone(), fs.client.clone(), fs.generation.clone());
+    m.sc.lock().unwrap().before_respond = Some(Arc::new(move || {
+        update_tree(&tree, &client, &generation, |tree, _| {
+            tree.apply_move(DOCS_B, DOCS_A);
+        });
+    }));
+    m.push_sc(sc_batch(
+        json!([
+            {"a": "d", "n": DOCS_B, "m": 1},
+            {"a": "t", "t": {"f": [folder(DOCS_B, ROOT, "docs")]}},
+        ]),
+        "sn-2",
+    ));
+    m.push_sc(sc_batch(
+        json!([
+            {"a": "d", "n": DOCS_B, "m": 1},
+            {"a": "t", "t": {"f": [folder(DOCS_B, DOCS_A, "docs")]}},
+        ]),
+        "sn-3",
+    ));
+    let items = list(&fs, "/DIRA0001");
+    assert!(
+        items
+            .iter()
+            .any(|i| i.path == Path::new("/DIRA0001/DIRB0002")),
+        "自分の移動が残る: {:?}",
+        names(&items)
+    );
+    assert_eq!(m.sc_queries(), ["sn-1", "sn-2"]);
+    m.assert_fetches();
+}
+
+/// 応答を待つ間に `f` の取り直しでツリーが差し替わっていたら、古い差分は捨てる。
+#[test]
+fn sc_batch_for_a_replaced_tree_is_discarded() {
+    let m = Mega::with_fetch_count(&tree_nodes(), None, standard);
+    let fs = fs_of(&m).with_poll_interval(Duration::ZERO);
+    list(&fs, "/");
+    let tree = fs.tree.clone();
+    m.sc.lock().unwrap().before_respond = Some(Arc::new(move || {
+        lock(&tree).as_mut().unwrap().sn = "sn-new".to_string();
+    }));
+    m.push_sc(sc_batch(json!([{"a": "d", "n": FILE_A}]), "sn-2"));
+    assert_eq!(names(&list(&fs, "/")), ["docs", "docs", "a.txt"]);
+    assert_eq!(lock(&fs.tree).as_ref().unwrap().sn, "sn-new");
 }
 
 #[test]
@@ -588,13 +713,80 @@ fn restore_moves_back_to_original_parent() {
     m.assert_fetches();
 }
 
-/// 復元は TTL 内でもツリーを取り直してから確かめる。手元の古いツリーでは、他のクライアントが元の
-/// 場所に作った同名を見落とす（サーバーは拒まないので並ぶ）。
+/// 復元は間隔内でも `sc` で追いついてから確かめる。手元の古いツリーでは、他のクライアントが元の
+/// 場所に作った同名を見落とす（サーバーは拒まないので並ぶ）。`f` は取り直さない。
 #[test]
-fn restore_refetches_tree_first() {
+fn restore_catches_up_before_checking() {
+    let m = Mega::with_fetch_count(&rubbish_nodes(), Some(1), standard);
+    let fs = fs_of(&m);
+    list(&fs, "/");
+    m.push_sc(sc_batch(
+        json!([{"a": "t", "t": {"f": [file(FILE_B2, ROOT, "a.txt", 9)]}}]),
+        "sn-2",
+    ));
+    let (outcome, result) = restore(&fs, &["/FILE0001"], None);
+    assert!(matches!(result, Err(AppError::AlreadyExists(n)) if n == "a.txt"));
+    assert_eq!(outcome, TrashRestoreOutcome::default());
+    assert!(m.sent("m").is_empty());
+    // 厳格な確認は `w`（追いついた印）を受け取るまで引く。
+    assert_eq!(m.sc_queries(), ["sn-1", "sn-2"]);
+    m.assert_fetches();
+}
+
+/// 通常のアクセスは `ir: 1` の続きを引き切り、`ir` の無い応答で出し切ったとみなす（`w` を待たない）。
+#[test]
+fn sc_continues_while_incomplete() {
+    let m = Mega::with_fetch_count(&tree_nodes(), Some(1), standard);
+    let fs = fs_of(&m).with_poll_interval(Duration::ZERO);
+    list(&fs, "/");
+    m.push_sc(
+        json!({"a": [{"a": "t", "t": {"f": [folder("ELSE0001", ROOT, "first")]}}], "ir": 1, "sn": "sn-2"})
+            .to_string(),
+    );
+    m.push_sc(sc_batch(
+        json!([{"a": "t", "t": {"f": [folder("ELSE0002", ROOT, "second")]}}]),
+        "sn-3",
+    ));
+    assert_eq!(
+        names(&list(&fs, "/")),
+        ["docs", "docs", "a.txt", "first", "second"]
+    );
+    assert_eq!(m.sc_queries(), ["sn-1", "sn-2"]);
+    m.assert_fetches();
+}
+
+/// 上限まで引いても出し切れないとき、通常のアクセスは適用した分で進み（`f` を送らない）、厳格な
+/// 確認（復元の直前）は `f` で取り直す。
+#[test]
+fn unsettled_sc_falls_back_to_full_fetch_only_when_strict() {
+    let endless = |m: &Mega| {
+        for i in 0..MAX_SC_ROUNDS {
+            m.push_sc(json!({"a": [], "ir": 1, "sn": format!("sn-x{i}")}).to_string());
+        }
+    };
+    let m = Mega::with_fetch_count(&rubbish_nodes(), Some(1), standard);
+    let fs = fs_of(&m).with_poll_interval(Duration::ZERO);
+    list(&fs, "/");
+    endless(&m);
+    list(&fs, "/");
+    assert_eq!(m.sc_queries().len(), MAX_SC_ROUNDS as usize);
+    m.assert_fetches();
+
     let m = Mega::with_fetch_count(&rubbish_nodes(), Some(2), standard);
     let fs = fs_of(&m);
     list(&fs, "/");
+    endless(&m);
+    restore(&fs, &["/FILE0001"], None).1.unwrap();
+    m.assert_fetches();
+}
+
+/// 復元の前の追いつきで `sc` が失敗したら、TTL 内でも `f` で取り直す（手元のツリーで確かめない）。
+#[test]
+fn restore_refetches_when_sc_fails() {
+    let m = Mega::with_fetch_count(&rubbish_nodes(), Some(2), standard);
+    let fs = fs_of(&m);
+    list(&fs, "/");
+    m.push_sc("-1");
     restore(&fs, &["/FILE0001"], None).1.unwrap();
     m.assert_fetches();
 }
@@ -1503,7 +1695,45 @@ fn overwrite_then_old_path_points_to_the_new_node() {
     );
 }
 
-/// 後継の表は TTL 切れのツリー取り直しで失われない。
+/// 上書きのエコー（実測の形: 旧ノードの `d`（m:1）と、新ノード＋旧ノードを新ノードの子にした版
+/// `f2` の `t`）を `sc` で取り込んでも、書き込み前のパス（旧ハンドル）は新ノードを指し続ける。
+/// 版の旧ノードは親が新ファイルなので、旧ハンドルの直接一致（親の子であること）に当たらない。
+#[test]
+fn overwrite_echo_keeps_the_old_path_resolvable() {
+    let mut m = Mega::with_fetch_count(&tree_nodes(), Some(1), standard);
+    let chunk = mock_chunk(&mut m, 0);
+    let fs = fs_of(&m).with_poll_interval(Duration::ZERO);
+    list(&fs, "/");
+    let old = Path::new("/FILE0001");
+    let mut writer = writable(&fs).open_write(old, Some(5), None, None).unwrap();
+    writer.write_all(b"hello").unwrap();
+    writer.flush().unwrap();
+    chunk.assert();
+
+    m.push_sc(sc_batch(
+        json!([
+            {"a": "d", "n": FILE_A, "m": 1, "v": 1},
+            {"a": "t", "t": {
+                "f": [file(NEW0, ROOT, "a.txt", 5)],
+                "f2": [file(FILE_A, NEW0, "a.txt", 5)],
+            }},
+        ]),
+        "sn-2",
+    ));
+    let item = fs.get_item(old).unwrap();
+    assert_eq!(item.path, PathBuf::from(format!("/{NEW0}")));
+    assert_eq!(
+        names(&list(&fs, "/")),
+        ["docs", "docs", "a.txt"],
+        "版は並ばない"
+    );
+    // 書き込みの途中のアクセスも間隔 0 で引くので、エコーを取り込んだ後の 2 回だけを見る。
+    let queries = m.sc_queries();
+    assert_eq!(queries[queries.len() - 2..], ["sn-1", "sn-2"]);
+    m.assert_fetches();
+}
+
+/// 後継の表は退避路（`sc` の `-6`）のツリー取り直しで失われない。
 #[test]
 fn successors_survive_tree_refetch() {
     // サーバーの `f` は上書き後の状態（旧ノードが無く、新ノードがある）を返す。
@@ -1529,8 +1759,9 @@ fn successors_survive_tree_refetch() {
     chunk.assert();
     assert_eq!(m.sent("p")[0]["n"][0]["ov"], FILE_A);
 
-    // TTL 切れ: 次のアクセスで `f` を取り直す（新しいツリーは後継を知らない）。
-    fs.ttl = Duration::ZERO;
+    // `sn` が古すぎる: 次のアクセスで `f` を取り直す（新しいツリーは後継を知らない）。
+    fs.poll_interval = Duration::ZERO;
+    m.push_sc("-6");
     let fetches_before = m.sent("f").len();
     let item = fs.get_item(old).unwrap();
     assert!(m.sent("f").len() > fetches_before, "取り直しが起きた");

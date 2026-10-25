@@ -6,10 +6,13 @@
 //! # ノードツリーを丸ごと持つ
 //!
 //! MEGA には「フォルダーの中身を引く」API が無く、アカウントの全ノードを `f` で一度に取る。
-//! 初回アクセスで取得して [`MegaTree`] にし、以後は**取得から [`DEFAULT_TREE_TTL`] を過ぎていたら**
-//! 取り直す。自分の操作（作成・改名・移動・削除・アップロード）は応答でツリーへ直接反映するので、
-//! 取り直しを待たずに一覧へ出る。ツリーのロックは参照と差し替えのときだけ持ち、通信の間は
-//! 持たない（取得が競合して二重になるのは許容する）。
+//! 初回アクセスで取得して [`MegaTree`] にし、以後は**最後に追いつこうとしてから
+//! [`DEFAULT_SC_POLL_INTERVAL`] を過ぎていたら**、`f` の応答の `sn` を起点に `sc`（アクション
+//! パケット）を引いて差分だけ反映する（#2757）。全量の取り直しは退避路: `sc` が `-6`（`sn` が古すぎる）
+//! を返したとき、または通信の失敗が続いて最後に追いついてから [`DEFAULT_TREE_TTL`] を過ぎたとき。
+//! 自分の操作（作成・改名・移動・削除・アップロード）は応答でツリーへ直接反映するので、`sc` を
+//! 待たずに一覧へ出る（同じ操作のエコーも `sc` で届くが、適用は冪等）。ツリーのロックは参照と
+//! 差し替えのときだけ持ち、通信の間は持たない（`f` の取得が競合して二重になるのは許容する）。
 //!
 //! # 境界パスはハンドルの連鎖
 //!
@@ -30,7 +33,8 @@
 //! 削除時の正規の境界パス `/<連鎖>/<ハンドル>` を復元の鍵（[`TrashedItem::trash`]）にする（#2756）——
 //! 末尾がノード、その手前（無ければルート）が元の親。`Z` は元の親へ `m` で戻す
 //! （[`restore_trashed`](WritableFileSystem::restore_trashed)）。サーバーは同名を拒まないので、戻す前に
-//! ツリーを取り直して元の親の同名を確かめる。恒久削除（`d`）はごみ箱を経由しない。
+//! サーバーに追いついて（`sc`。追いつけなければ `f`）元の親の同名を確かめる。恒久削除（`d`）は
+//! ごみ箱を経由しない。
 //!
 //! # 上書きは新ノードができる
 //!
@@ -46,7 +50,9 @@ use crate::domain::file_system::{
 };
 use crate::domain::job_ui::{ConflictInfo, ConflictResolution, ConflictResolver, ConflictSide};
 use crate::infrastructure::async_utils::block_on_async;
-use crate::infrastructure::mega_filesystem::client::{MegaClient, MegaSession, RawNode};
+use crate::infrastructure::mega_filesystem::client::{
+    ActionFetch, MegaClient, MegaSession, RawNode,
+};
 use crate::infrastructure::mega_filesystem::crypto::{
     FileKey, aes_ecb_encrypt, b64_encode, encrypt_attributes,
 };
@@ -57,19 +63,38 @@ use crate::infrastructure::mega_filesystem::transfer::{
     MegaWriter, OnCreated, UploadTarget, open_reader,
 };
 use crate::infrastructure::mega_filesystem::tree::{
-    MegaNode, MegaTree, NodeKey, NodeKind, display_name,
+    ApplySummary, MegaNode, MegaTree, NodeKey, NodeKind, display_name,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::future::Future;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// ツリーを取り直すまでの時間（取得時刻からの経過）。他クライアントの変更はこの間隔で見える。
+/// 退避路の TTL: `sc` で追いつけない（通信の失敗が続く）とき、最後に追いついてからこれを過ぎたら
+/// `f` で全体を取り直す。それまでは手元のツリーで進む。
 pub const DEFAULT_TREE_TTL: Duration = Duration::from_secs(30);
+
+/// `sc` を引く間隔（最後に追いつこうとしてからの経過）。他クライアントの変更はこの間隔で見える。
+/// `sc` は追いついていても 1 往復（実測で約 0.9 秒）かかり、その間アクセスした操作が待つので、
+/// 転送が続く間に毎回は引かない。
+pub const DEFAULT_SC_POLL_INTERVAL: Duration = Duration::from_secs(10);
+
+/// 1 回の追いつきで `sc` を引く上限（`ir: 1` の続きと、競合での引き直しを合わせて）。
+const MAX_SC_ROUNDS: u32 = 8;
+
+/// [`MegaFileSystem::sync_actions`] の結果。
+enum CatchUp {
+    /// 追いついた（またはツリーが差し替わって差分が要らなくなった）。
+    Done,
+    /// `sn` が古すぎる。`f` から取り直す。
+    Resync,
+    /// 上限（[`MAX_SC_ROUNDS`]）まで引いても出し切れなかった（適用した分はツリーに入っている）。
+    Unsettled,
+}
 
 /// 新しいフォルダーを `p` で作るときのクライアント側の仮ハンドル（SDK の `makeDirectory` と同じ
 /// ゼロハンドル）。サーバーが実ハンドルを振り直す。
@@ -83,11 +108,13 @@ fn lock(tree: &SharedTree) -> MutexGuard<'_, TreeState> {
     tree.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// 自分の操作の結果をツリーへ反映する。ツリー未取得（次のアクセスで取得し直す）やセッションが
-/// 無いときは何もしない。
+/// 自分の操作の結果をツリーへ反映し、`generation` を進める（`sc` の応答待ちと競合したことを
+/// [`MegaFileSystem::sync_actions`] が知るため。#2757）。ツリー未取得（次のアクセスで取得し直す）や
+/// セッションが無いときは何もしない。
 fn update_tree(
     tree: &SharedTree,
     client: &MegaClient,
+    generation: &AtomicU64,
     apply: impl FnOnce(&mut MegaTree, &MegaSession),
 ) {
     let Some(session) = client.session() else {
@@ -95,6 +122,7 @@ fn update_tree(
     };
     if let Some(tree) = lock(tree).as_mut() {
         apply(tree, &session);
+        generation.fetch_add(1, Ordering::AcqRel);
     }
 }
 
@@ -126,7 +154,14 @@ pub struct MegaFileSystem {
     /// 逐次なので、そのスレッドの直前の 1 件だけ持てば足りる——引き取られない書き込み（展開・
     /// 分割など）もスレッドの数しか溜まらない。
     landings: Mutex<HashMap<std::thread::ThreadId, PendingLanding>>,
+    /// 自分の操作でツリーへ書き込んだ回数（[`update_tree`]）。`sc` の応答待ちとの競合の検出用。
+    generation: Arc<AtomicU64>,
+    /// `sc` で追いつく処理を 1 本に絞る（同時に引くと同じ差分を二重に待つだけ）。
+    sync_lock: Mutex<()>,
+    /// 退避路の TTL（[`DEFAULT_TREE_TTL`]）。
     ttl: Duration,
+    /// `sc` を引く間隔（[`DEFAULT_SC_POLL_INTERVAL`]）。
+    poll_interval: Duration,
     retired: AtomicBool,
     /// まだ再開していない保存済みセッション（[`MegaSession::to_blob`] のバイト列）。初回の操作で
     /// 再開して `None` にする（[`with_pending_session`](Self::with_pending_session)）。
@@ -134,6 +169,8 @@ pub struct MegaFileSystem {
     /// 保存済みセッションの再開がサーバーに拒否された（失効していた）印。接続ホルダーは次の解決で
     /// この FS をキャッシュから外し、再ログインへ案内する（[`is_session_expired`](Self::is_session_expired)）。
     session_expired: AtomicBool,
+    /// `f` で全体を取得した回数（ログと、ライブ検証で「差分で追いついた」ことの確認に使う）。
+    full_fetches: AtomicU64,
 }
 
 impl MegaFileSystem {
@@ -145,10 +182,14 @@ impl MegaFileSystem {
             tree: Arc::new(Mutex::new(None)),
             successors: Arc::new(Mutex::new(HashMap::new())),
             landings: Mutex::new(HashMap::new()),
+            generation: Arc::new(AtomicU64::new(0)),
+            sync_lock: Mutex::new(()),
             ttl: DEFAULT_TREE_TTL,
+            poll_interval: DEFAULT_SC_POLL_INTERVAL,
             retired: AtomicBool::new(false),
             pending_session: Mutex::new(None),
             session_expired: AtomicBool::new(false),
+            full_fetches: AtomicU64::new(0),
         }
     }
 
@@ -170,10 +211,21 @@ impl MegaFileSystem {
         fs
     }
 
-    /// ツリーを取り直すまでの時間を差し替える（テストで TTL を縮める・伸ばす）。
+    /// 退避路の TTL を差し替える（テストで縮める・伸ばす）。
     pub fn with_tree_ttl(mut self, ttl: Duration) -> Self {
         self.ttl = ttl;
         self
+    }
+
+    /// `sc` を引く間隔を差し替える（テストで縮める・伸ばす）。
+    pub fn with_poll_interval(mut self, interval: Duration) -> Self {
+        self.poll_interval = interval;
+        self
+    }
+
+    /// `f` で全体を取得した回数。
+    pub fn full_fetch_count(&self) -> u64 {
+        self.full_fetches.load(Ordering::Acquire)
     }
 
     pub fn client(&self) -> &Arc<MegaClient> {
@@ -235,27 +287,152 @@ impl MegaFileSystem {
         block_on_async(future).and_then(|r| r)
     }
 
-    /// ツリーが未取得か古ければ取り直す。通信の間ロックは持たない。
+    /// ツリーが未取得なら `f` で取り、[`poll_interval`](Self::poll_interval) を過ぎていれば `sc` で
+    /// 追いつく（[`catch_up`](Self::catch_up)）。通信の間ツリーのロックは持たない。
     fn ensure_fresh(&self) -> Result<(), AppError> {
         self.ensure_active()?;
-        let fresh = lock(&self.tree)
+        let checked = lock(&self.tree)
             .as_ref()
-            .is_some_and(|tree| tree.fetched_at.elapsed() < self.ttl);
-        if fresh {
-            return Ok(());
+            .map(|tree| tree.checked_at.elapsed());
+        match checked {
+            None => self.fetch_tree(),
+            Some(age) if age < self.poll_interval => Ok(()),
+            Some(_) => {
+                // 別のスレッドが追いついている最中なら、その完了を待たずに手元のツリーで進む
+                // （転送のワーカーが 1 往復ずつ並ばない）。
+                let _sync = match self.sync_lock.try_lock() {
+                    Ok(guard) => guard,
+                    Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                    Err(std::sync::TryLockError::WouldBlock) => return Ok(()),
+                };
+                // ロックを取るまでの間に別のスレッドが追いついていれば、もう 1 往復は要らない。
+                let still_stale = lock(&self.tree)
+                    .as_ref()
+                    .is_some_and(|tree| tree.checked_at.elapsed() >= self.poll_interval);
+                if !still_stale {
+                    return Ok(());
+                }
+                self.catch_up(false)
+            }
         }
-        self.fetch_tree()
     }
 
-    /// TTL を問わずツリーを取り直す。他クライアントの変更を見落とせない確認（ごみ箱からの復元で
-    /// 元の親の同名を確かめる。#2756）の直前に使う。
+    /// 間隔を問わずサーバーに追いつく。他クライアントの変更を見落とせない確認（ごみ箱からの復元で
+    /// 元の親の同名を確かめる。#2756）の直前に使う。同期中の別スレッドがあればその完了を待ち、
+    /// `sc` で追いつけなければ `f` で取り直す（手元のツリーのままでは進まない）。
     fn reload_tree(&self) -> Result<(), AppError> {
         self.ensure_active()?;
-        self.fetch_tree()
+        let _sync = self.sync_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if lock(&self.tree).is_none() {
+            return self.fetch_tree();
+        }
+        self.catch_up(true)
+    }
+
+    /// `sc` で追いつく（呼び出し側が `sync_lock` を持つ）。退避路: `sn` が古すぎる（`-6`）なら `f` で
+    /// 取り直す。通信の失敗は、最後に追いついてから [`DEFAULT_TREE_TTL`]（`ttl`）以内で `strict` で
+    /// なければ手元のツリーのまま進み、それを過ぎていれば `f` で取り直す。上限まで引いても出し切れ
+    /// なかったときも、`strict` なら `f` で取り直す。`-15`（セッション失効）は印を付けて `Unauthorized`。
+    fn catch_up(&self, strict: bool) -> Result<(), AppError> {
+        match self.sync_actions(strict) {
+            Ok(CatchUp::Done) => Ok(()),
+            Ok(CatchUp::Unsettled) if !strict => Ok(()),
+            Ok(CatchUp::Unsettled) => {
+                log::debug!(
+                    "MEGA: sc did not settle before a strict check; fetching the whole tree"
+                );
+                self.fetch_tree()
+            }
+            Ok(CatchUp::Resync) => {
+                log::debug!("MEGA: sc asked for a resync (-6); fetching the whole tree");
+                self.fetch_tree()
+            }
+            Err(AppError::Unauthorized) => {
+                self.session_expired.store(true, Ordering::Release);
+                Err(AppError::Unauthorized)
+            }
+            Err(e) => {
+                let synced = lock(&self.tree)
+                    .as_ref()
+                    .map(|tree| tree.synced_at.elapsed());
+                match synced {
+                    Some(age) if !strict && age < self.ttl => {
+                        log::debug!("MEGA: sc failed; keeping the tree synced {age:?} ago: {e}");
+                        Ok(())
+                    }
+                    _ => {
+                        log::debug!("MEGA: sc failed; fetching the whole tree: {e}");
+                        self.fetch_tree()
+                    }
+                }
+            }
+        }
+    }
+
+    /// `sc` を出し切るまで引いてツリーへ適用する（#2757）。
+    ///
+    /// 応答を待つ間に**自分の操作**がツリーへ書き込まれていたら（`generation` が進んだら）、続けて
+    /// もう 1 回引く。待っている応答はその操作より前の状態なので、適用すると操作を一時的に巻き戻し
+    /// うる（例: 他クライアントの古い移動の `t` が、こちらで移したノードを元の親へ戻す）。操作の
+    /// エコーは次の応答に必ず載るので、それまで取り込んでから返す。
+    ///
+    /// 応答を待つ間に `f` の取り直しでツリーが差し替わっていたら（`sn` が違えば）、古い差分なので
+    /// 捨てる。
+    ///
+    /// 出し切りの判定は SDK と同じく「`ir: 1` の無い応答を適用し終えた」こと（`sc_procEoo`）。実測では
+    /// パケットのある応答の後、**次の要求**に `w` だけの応答が返る。`strict` のとき（復元の直前の確認）は
+    /// 1 往復（約 0.9 秒）を足してでも、その `w` を受け取るまで引く——`ir` を付けずに分けて返された
+    /// 残りを見落とすと、他のクライアントが作った同名を見落とす（#2756 が防ぎたい事象）。
+    fn sync_actions(&self, strict: bool) -> Result<CatchUp, AppError> {
+        let started = Instant::now();
+        let mut total = ApplySummary::default();
+        let mut reran_for_race = false;
+        for round in 1..=MAX_SC_ROUNDS {
+            let Some(sn) = lock(&self.tree).as_mut().map(|tree| {
+                tree.checked_at = Instant::now();
+                tree.sn.clone()
+            }) else {
+                return Ok(CatchUp::Done);
+            };
+            let generation = self.generation.load(Ordering::Acquire);
+            let batch = match self.run(self.client.fetch_actions(&sn, None))? {
+                ActionFetch::Resync => return Ok(CatchUp::Resync),
+                ActionFetch::Batch(batch) => batch,
+            };
+            let session = self.session()?;
+            let mut guard = lock(&self.tree);
+            let Some(tree) = guard.as_mut().filter(|tree| tree.sn == sn) else {
+                return Ok(CatchUp::Done);
+            };
+            let summary = tree.apply_actions(&batch.packets, batch.sn, &session);
+            total.added += summary.added;
+            total.moved += summary.moved;
+            total.updated += summary.updated;
+            total.removed += summary.removed;
+            total.ignored += summary.ignored;
+            // 競合での引き直しは 1 回まで（転送が続いて書き込みが止まないと、いつまでも返れない）。
+            let rerun = !reran_for_race && self.generation.load(Ordering::Acquire) != generation;
+            reran_for_race |= rerun;
+            let settled = !batch.incomplete && (!strict || batch.wait_url.is_some());
+            if settled && !rerun {
+                let now = Instant::now();
+                tree.synced_at = now;
+                tree.checked_at = now;
+                log::debug!(
+                    "MEGA: caught up via sc in {:?} ({round} response(s)): {total:?}",
+                    started.elapsed()
+                );
+                return Ok(CatchUp::Done);
+            }
+        }
+        log::debug!("MEGA: sc did not settle in {MAX_SC_ROUNDS} responses: {total:?}");
+        Ok(CatchUp::Unsettled)
     }
 
     fn fetch_tree(&self) -> Result<(), AppError> {
+        let started = Instant::now();
         let raw = self.run(self.client.fetch_nodes(None))?;
+        let fetched = started.elapsed();
         let session = self.session()?;
         let mut fresh = MegaTree::from_fetch(raw, &session);
         fresh.set_successors(
@@ -263,6 +440,12 @@ impl MegaFileSystem {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone(),
+        );
+        let count = self.full_fetches.fetch_add(1, Ordering::AcqRel) + 1;
+        log::debug!(
+            "MEGA: fetched the whole tree #{count} ({} nodes): f {fetched:?}, total {:?}",
+            fresh.len(),
+            started.elapsed()
         );
         *lock(&self.tree) = Some(fresh);
         Ok(())
@@ -282,7 +465,7 @@ impl MegaFileSystem {
     }
 
     fn apply_to_tree(&self, apply: impl FnOnce(&mut MegaTree, &MegaSession)) {
-        update_tree(&self.tree, &self.client, apply);
+        update_tree(&self.tree, &self.client, &self.generation, apply);
     }
 
     // ─── 照会 ────────────────────────────────────────────────────────
@@ -341,6 +524,7 @@ impl MegaFileSystem {
         self.ensure_active()?;
         let tree = self.tree.clone();
         let client = self.client.clone();
+        let generation = self.generation.clone();
         let replaced = target.overwrite.clone();
         let successors = self.successors.clone();
         let on_created: OnCreated = Box::new(move |nodes: &[RawNode]| {
@@ -358,7 +542,7 @@ impl MegaFileSystem {
                     .unwrap_or_else(|e| e.into_inner())
                     .insert(old.clone(), new.clone());
             }
-            update_tree(&tree, &client, |tree, session| {
+            update_tree(&tree, &client, &generation, |tree, session| {
                 tree.insert_raw_nodes(nodes, session);
                 if let Some((old, new)) = &successor {
                     tree.record_successor(old, new);
@@ -537,7 +721,7 @@ impl MegaFileSystem {
                 // 実宛先は**ツリー上の祖先から**組む。呼び出し側の `dest` を写すと、最後の区間が
                 // 名前や後継（上書きで置き換わった旧ハンドル）で解けた宛先では、実在しない連鎖
                 // （`/<親>/Document/<h>`）を報告してしまう——8 文字の名前はハンドルと形が同じで、
-                // タグの追従が見分けられない。`with_tree` は通さない（TTL 切れの取り直しに失敗すると、
+                // タグの追従が見分けられない。`with_tree` は通さない（追いつき・取り直しの通信に失敗すると、
                 // もう動いた項目の実績を落とす）——手元のツリーは直前の `apply_move` で更新済み。
                 let at = lock(&self.tree)
                     .as_ref()
@@ -642,7 +826,7 @@ impl MegaFileSystem {
     }
 
     /// ごみ箱の項目 1 件を元の親へ戻す（#2756）。`key` は [`delete_one`](Self::delete_one) が返した
-    /// 正規の連鎖。呼び出し側が先にツリーを取り直しておくこと（[`reload_tree`](Self::reload_tree)）。
+    /// 正規の連鎖。呼び出し側が先にサーバーへ追いついておくこと（[`reload_tree`](Self::reload_tree)）。
     ///
     /// - ノードがツリーに無い（ごみ箱から消えた）・ごみ箱の外の別の場所に在る・元の親が無い・元の親が
     ///   ごみ箱以外（Vault・共有など）へ移された → `PathNotFound`（もう戻せない。記録から外させる）。
@@ -844,7 +1028,7 @@ fn node_item(node: &MegaNode, path: PathBuf) -> FileItem {
 }
 
 /// 新しいフォルダーの `p` のノード（乱数の鍵・属性 `{"n": 名前}`・マスター鍵で包んだ鍵）。
-fn new_folder_node(master: &[u8; 16], name: &str) -> Result<Value, AppError> {
+pub(super) fn new_folder_node(master: &[u8; 16], name: &str) -> Result<Value, AppError> {
     let key: [u8; 16] = rand::random();
     let mut wrapped = key;
     aes_ecb_encrypt(master, &mut wrapped)?;
@@ -1202,8 +1386,9 @@ impl WritableFileSystem for MegaFileSystem {
     /// 各項目を [`untrash_one`](MegaFileSystem::untrash_one) で元の親へ戻す。失敗しても残りを続け、
     /// 最初の失敗を返す。実績は鍵で積み、`PathNotFound`（もう戻せない）は `gone`（#2756）。
     ///
-    /// 確認の前に**ツリーを必ず取り直す**。TTL 内の手元のツリーでは、他のクライアントが元の場所に
-    /// 作った同名を見落とし、同名を並べてしまう（サーバーは拒まない）。
+    /// 確認の前に**間隔を問わずサーバーへ必ず追いつく**（[`reload_tree`](Self::reload_tree)）。間隔内の
+    /// 手元のツリーでは、他のクライアントが元の場所に作った同名を見落とし、同名を並べてしまう
+    /// （サーバーは拒まない）。
     fn restore_trashed(
         &self,
         items: &[TrashedItem],
@@ -1554,7 +1739,7 @@ impl WritableFileSystem for MegaFileSystem {
     /// （上書きでも新ハンドル）。受け皿は引き取ったら外す。それ以外（別のパス・書き込みがまだ
     /// ノードになっていない）は `None`。**名前では引かない**——同じ親に同名が並びうる。
     ///
-    /// ツリーは取り直さない（TTL 切れでも通信しない。着いた直後なら手元に在る）。
+    /// ツリーは更新しない（間隔を過ぎていても通信しない。着いた直後なら手元に在る）。
     fn landed_identity(&self, written: &Path) -> Option<PathBuf> {
         let slot = {
             let mut landings = self.landings.lock().unwrap_or_else(|e| e.into_inner());

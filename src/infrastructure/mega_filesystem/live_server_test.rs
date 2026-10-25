@@ -485,34 +485,314 @@ fn live_restore_refuses_name_conflict() {
     assert_eq!(read_file(&fs, &work.item("c.bin").path), b"old");
 }
 
-// ─── ツリーの取り直し ────────────────────────────────────────────────
+// ─── 他のクライアントの変更の反映（sc。#2757） ───────────────────────
 
-/// 別の FS（別のツリー）での変更が、TTL を過ぎた取り直しで見える。
+/// 別の FS（別のツリー）での作成・改名・移動・アップロード・上書き・ごみ箱送り・恒久削除が、
+/// 間隔を過ぎた `sc` の差分で見える。観測側は `f` を最初の 1 回しか送らない。
 #[test]
 #[ignore]
-fn live_tree_refetch_after_ttl_sees_other_changes() {
+fn live_sc_reflects_other_changes() {
     let Some(login) = login_from_env() else {
         eprintln!("NEXTFILER_MEGA_LOGIN が未設定のためスキップします");
         return;
     };
     let base = open_fs(&login);
-    let work = WorkDir::create(&base, "ttl");
+    let work = WorkDir::create(&base, "sc");
 
-    // 同じセッションで、TTL を縮めた観測側と、変更を入れる側の 2 つのツリーを持つ。
+    // 同じセッションで、間隔を縮めた観測側と、変更を入れる側の 2 つのツリーを持つ。
     let observer = MegaFileSystem::new(base.client().clone(), login.clone())
-        .with_tree_ttl(Duration::from_secs(1));
+        .with_poll_interval(Duration::from_secs(1));
+    let settle = || std::thread::sleep(Duration::from_millis(1200));
     assert!(list(&observer, &work.path).is_empty());
 
-    mkdir(&base, &work.path, "added-elsewhere");
-    assert!(
-        list(&observer, &work.path).is_empty(),
-        "TTL 内は取得済みのツリーを使う"
-    );
+    let x = mkdir(&base, &work.path, "x");
+    let y = mkdir(&base, &work.path, "y");
+    mkdir(&base, &y, "inner");
+    // 間隔内に手元のツリーを使うことは単体テストが見る（ここでは作成の往復だけで間隔を越える）。
+    settle();
+    assert_eq!(names(&observer, &work.path), vec!["x", "y"], "作成");
 
-    std::thread::sleep(Duration::from_millis(1500));
+    writable(&base).rename(&x, "x2", None).expect("rename");
+    mv(
+        &base,
+        std::slice::from_ref(&y),
+        &x,
+        OverwriteChoice::Overwrite,
+    )
+    .expect("move");
+    let file = work.path.join("f.bin");
+    write_file(&base, &file, b"v1", true);
+    let file = work.item("f.bin").path;
+    write_file(&base, &file, b"v2", true);
+    settle();
     assert_eq!(
         names(&observer, &work.path),
-        vec!["added-elsewhere"],
-        "TTL 後の取り直しで変更が見える"
+        vec!["f.bin", "x2"],
+        "改名・移動・上書き"
     );
+    let x2 = find(&observer, &work.path, "x2").path;
+    assert_eq!(names(&observer, &x2), vec!["y"], "移動先");
+    let moved_y = find(&observer, &x2, "y").path;
+    assert_eq!(
+        names(&observer, &moved_y),
+        vec!["inner"],
+        "移動した配下も残る"
+    );
+    let observed_file = find(&observer, &work.path, "f.bin").path;
+    assert_eq!(
+        read_file(&observer, &observed_file),
+        b"v2",
+        "上書き後の内容"
+    );
+
+    let current = work.item("f.bin").path;
+    writable(&base)
+        .delete_items(std::slice::from_ref(&current), None, None, None, None)
+        .expect("trash");
+    let x2_base = work.item("x2").path;
+    writable(&base)
+        .delete_items_permanently(std::slice::from_ref(&x2_base), None, None, None, None)
+        .expect("permanent delete");
+    settle();
+    assert!(
+        names(&observer, &work.path).is_empty(),
+        "ごみ箱送り・恒久削除"
+    );
+
+    assert_eq!(
+        observer.full_fetch_count(),
+        1,
+        "差分で追いつき、取り直さない"
+    );
+}
+
+// ─── sc（アクションパケット。#2757）の実測プローブ ──────────────────
+
+/// パケットの要約（暗号文・鍵は出さない）。
+fn summarize_packet(packet: &serde_json::Value) -> String {
+    let kind = packet["a"].as_str().unwrap_or("?");
+    let mut keys: Vec<&str> = packet
+        .as_object()
+        .map(|o| o.keys().map(String::as_str).collect())
+        .unwrap_or_default();
+    keys.sort();
+    let mut out = format!("{kind} keys={keys:?}");
+    if let Some(n) = packet["n"].as_str() {
+        out.push_str(&format!(" n={n}"));
+    }
+    if let Some(m) = packet.get("m") {
+        out.push_str(&format!(" m={m}"));
+    }
+    for list in ["f", "f2"] {
+        if let Some(nodes) = packet["t"][list].as_array() {
+            let shown: Vec<String> = nodes
+                .iter()
+                .map(|n| {
+                    format!(
+                        "{}<-{} t{}",
+                        n["h"].as_str().unwrap_or("?"),
+                        n["p"].as_str().unwrap_or(""),
+                        n["t"]
+                    )
+                })
+                .collect();
+            out.push_str(&format!(" t.{list}={shown:?}"));
+        }
+    }
+    out
+}
+
+/// `sn` から追いつくまで sc を引き、各応答の所要時間と中身の要約を出す。最後の `sn` を返す。
+fn drain_sc(fs: &MegaFileSystem, mut sn: String, label: &str) -> String {
+    use crate::infrastructure::async_utils::block_on_async;
+    use crate::infrastructure::mega_filesystem::client::ActionFetch;
+    for round in 0..10 {
+        let started = std::time::Instant::now();
+        let fetched = block_on_async(fs.client().fetch_actions(&sn, None))
+            .and_then(|r| r)
+            .unwrap_or_else(|e| panic!("sc ({label}): {e}"));
+        let elapsed = started.elapsed();
+        let ActionFetch::Batch(batch) = fetched else {
+            panic!("sc ({label}): resync requested");
+        };
+        eprintln!(
+            "[sc {label} #{round}] {elapsed:?} packets={} ir={} w={} sn={:?}",
+            batch.packets.len(),
+            batch.incomplete,
+            batch.wait_url.is_some(),
+            batch.sn
+        );
+        for packet in &batch.packets {
+            eprintln!("    {}", summarize_packet(packet));
+        }
+        if let Some(next) = batch.sn {
+            sn = next;
+        }
+        if batch.wait_url.is_some() || (!batch.incomplete && batch.packets.is_empty()) {
+            break;
+        }
+    }
+    sn
+}
+
+/// sc の応答の形と時間を実測する（自分の操作のエコーを含む）。値は `--nocapture` で読む。
+#[test]
+#[ignore]
+fn live_sc_probe_packet_shapes() {
+    use crate::infrastructure::async_utils::block_on_async;
+    let fs = live_or_skip!();
+    let work = WorkDir::create(&fs, "scprobe");
+    let started = std::time::Instant::now();
+    let raw = block_on_async(fs.client().fetch_nodes(None))
+        .and_then(|r| r)
+        .expect("f");
+    eprintln!("[f] {:?} nodes={}", started.elapsed(), raw.nodes.len());
+    let mut sn = drain_sc(&fs, raw.sn, "caught-up");
+    sn = drain_sc(&fs, sn, "caught-up-again");
+
+    let a = mkdir(&fs, &work.path, "a");
+    let b = mkdir(&fs, &work.path, "b");
+    mkdir(&fs, &a, "child");
+    sn = drain_sc(&fs, sn, "mkdir a, b, a/child");
+
+    writable(&fs).rename(&b, "b2", None).expect("rename");
+    sn = drain_sc(&fs, sn, "rename b -> b2");
+
+    let b2 = work.item("b2").path;
+    mv(
+        &fs,
+        std::slice::from_ref(&a),
+        &b2,
+        OverwriteChoice::Overwrite,
+    )
+    .expect("move");
+    sn = drain_sc(&fs, sn, "move a (with child) into b2");
+
+    let file = work.path.join("f.bin");
+    write_file(&fs, &file, b"v1", true);
+    sn = drain_sc(&fs, sn, "upload f.bin");
+    let file = work.item("f.bin").path;
+    write_file(&fs, &file, b"v2", true);
+    sn = drain_sc(&fs, sn, "overwrite f.bin");
+
+    let file = work.item("f.bin").path;
+    writable(&fs)
+        .delete_items(std::slice::from_ref(&file), None, None, None, None)
+        .expect("trash");
+    sn = drain_sc(&fs, sn, "trash f.bin");
+
+    writable(&fs)
+        .delete_items_permanently(std::slice::from_ref(&b2), None, None, None, None)
+        .expect("permanent delete");
+    drain_sc(&fs, sn, "permanently delete b2");
+}
+
+// ─── 大規模アカウントの実測（#2757） ────────────────────────────────
+
+/// `f` で全体を取って復号し、所要時間（通信＋JSON 解釈 / 復号）を出す。
+fn measure_full_fetch(fs: &MegaFileSystem, label: &str) -> MegaTree {
+    use crate::infrastructure::async_utils::block_on_async;
+    let session = fs.client().session().expect("session");
+    let started = std::time::Instant::now();
+    let raw = block_on_async(fs.client().fetch_nodes(None))
+        .and_then(|r| r)
+        .expect("f");
+    let fetched = started.elapsed();
+    let nodes = raw.nodes.len();
+    let decrypt_started = std::time::Instant::now();
+    let tree = MegaTree::from_fetch(raw, &session);
+    eprintln!(
+        "[f {label}] nodes={nodes} f+parse={fetched:?} decrypt={:?}",
+        decrypt_started.elapsed()
+    );
+    tree
+}
+
+/// `tree.sn` から追いつくまで sc を引いて `tree` へ適用し、所要時間（通信 / 適用）を出す。
+fn measure_catch_up(fs: &MegaFileSystem, tree: &mut MegaTree, label: &str) {
+    use crate::infrastructure::async_utils::block_on_async;
+    use crate::infrastructure::mega_filesystem::client::ActionFetch;
+    let session = fs.client().session().expect("session");
+    let (mut network, mut apply) = (Duration::ZERO, Duration::ZERO);
+    let (mut responses, mut packets) = (0, 0);
+    let mut total = crate::infrastructure::mega_filesystem::tree::ApplySummary::default();
+    loop {
+        let started = std::time::Instant::now();
+        let fetched = block_on_async(fs.client().fetch_actions(&tree.sn, None))
+            .and_then(|r| r)
+            .expect("sc");
+        network += started.elapsed();
+        let ActionFetch::Batch(batch) = fetched else {
+            panic!("sc ({label}): resync requested");
+        };
+        responses += 1;
+        packets += batch.packets.len();
+        let started = std::time::Instant::now();
+        let summary = tree.apply_actions(&batch.packets, batch.sn, &session);
+        apply += started.elapsed();
+        total.added += summary.added;
+        total.moved += summary.moved;
+        total.removed += summary.removed;
+        total.updated += summary.updated;
+        if !batch.incomplete || responses >= 50 {
+            break;
+        }
+    }
+    eprintln!(
+        "[sc {label}] responses={responses} packets={packets} network={network:?} apply={apply:?} {total:?} tree_nodes={}",
+        tree.len()
+    );
+}
+
+/// 作業フォルダーに `NEXTFILER_MEGA_BULK`（既定 10000）個のフォルダーを作り、`f`（全量）と `sc`
+/// （差分）の所要時間を比べる。値は `--release --nocapture` で読む。作ったものは恒久削除で消す。
+#[test]
+#[ignore]
+fn live_measure_large_tree() {
+    use crate::infrastructure::async_utils::block_on_async;
+    use crate::infrastructure::mega_filesystem::filesystem::new_folder_node;
+    use serde_json::json;
+    const BATCH: usize = 1000;
+    let fs = live_or_skip!();
+    let count: usize = std::env::var("NEXTFILER_MEGA_BULK")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(10_000);
+    let work = WorkDir::create(&fs, "bulk");
+    let parent = last_segment(&work.path);
+    let master = fs.client().session().expect("session").master_key;
+
+    let mut tree = measure_full_fetch(&fs, "before");
+    let started = std::time::Instant::now();
+    for start in (0..count).step_by(BATCH) {
+        let nodes: Vec<serde_json::Value> = (start..(start + BATCH).min(count))
+            .map(|i| {
+                let mut node = new_folder_node(&master, &format!("bulk-{i:05}")).expect("node");
+                // 1 回の `p` の中でノードを区別する仮ハンドル（サーバーが振り直す）。
+                node["h"] = json!(format!("{i:08}"));
+                node
+            })
+            .collect();
+        block_on_async(fs.client().put_nodes(&parent, nodes, None))
+            .and_then(|r| r)
+            .expect("p");
+    }
+    eprintln!("[create] {count} folders in {:?}", started.elapsed());
+
+    measure_catch_up(&fs, &mut tree, &format!("after creating {count}"));
+    let full = measure_full_fetch(&fs, "after");
+    assert_eq!(
+        tree.len(),
+        full.len(),
+        "差分で追いついたツリーと全量が同じ大きさ"
+    );
+    assert_eq!(tree.children(&parent).len(), count);
+
+    let started = std::time::Instant::now();
+    block_on_async(fs.client().delete_node(&parent, None))
+        .and_then(|r| r)
+        .expect("d");
+    eprintln!("[delete] work folder in {:?}", started.elapsed());
+    measure_catch_up(&fs, &mut tree, &format!("after deleting {count}"));
+    assert!(tree.get(&parent).is_none());
 }
