@@ -241,7 +241,9 @@ impl WpdSession {
             let id = HSTRING::from(id.as_str());
             // 開き直しは何も変えないので、占有中なら待ってやり直す（2 本目のセッションを開く
             // ときに 1 本目が転送中、など）。
-            match retry_busy("open", || Self::open_with(&id, GENERIC_READ.0 | GENERIC_WRITE.0)) {
+            match retry_busy("open", || {
+                Self::open_with(&id, GENERIC_READ.0 | GENERIC_WRITE.0)
+            }) {
                 Err(e) if is_access_denied(&e) => {
                     retry_busy("open", || Self::open_with(&id, GENERIC_READ.0))
                 }
@@ -1078,7 +1080,10 @@ mod tests {
     fn busy_read_maps_to_device_busy() {
         let read = |code| read_error_of(windows::core::Error::from_hresult(code), "Pixel 8");
         let err = read(win32(ERROR_BUSY));
-        assert!(matches!(&err, AppError::DeviceBusy(n) if n == "Pixel 8"), "{err:?}");
+        assert!(
+            matches!(&err, AppError::DeviceBusy(n) if n == "Pixel 8"),
+            "{err:?}"
+        );
         let err = read(win32(ERROR_NOT_FOUND));
         assert!(matches!(err, AppError::PathNotFound(_)), "{err:?}");
         let err = read(win32(ERROR_DEVICE_UNREACHABLE));
@@ -1346,23 +1351,12 @@ mod tests {
     fn live_busy_is_retried_or_reported() {
         use std::time::Instant;
 
-        // 各セッションは同時に 1 スレッドからしか使わない（スコープ付きスレッドへ借用で渡すため）。
-        struct Probe(WpdSession);
-        // SAFETY: FTM のデバイス（モジュール doc）。同じセッションを並行には呼ばない。
-        unsafe impl Sync for Probe {}
-        impl std::ops::Deref for Probe {
-            type Target = WpdSession;
-            fn deref(&self) -> &WpdSession {
-                &self.0
-            }
-        }
-
         let devices = enumerate_devices().unwrap();
         let Some(device) = devices.first().cloned() else {
             eprintln!("WPD device not connected; skipped");
             return;
         };
-        let open = || Probe(WpdSession::open(&device.pnp_id, "live").unwrap());
+        let open = || WpdSession::open(&device.pnp_id, "live").unwrap();
         let s1 = open();
         let s2 = open();
         let storage = s1.children(ROOT_ID).unwrap()[0].id.clone();
@@ -1379,32 +1373,38 @@ mod tests {
             .create_folder(&storage, &format!("nextfiler-busy-test-{stamp}"))
             .unwrap();
         let body: Vec<u8> = (0..5_000_000u32).map(|i| (i % 251) as u8).collect();
-        let mut up = s1.begin_upload(&folder, "data.bin", body.len() as u64).unwrap();
+        let mut up = s1
+            .begin_upload(&folder, "data.bin", body.len() as u64)
+            .unwrap();
         for chunk in body.chunks(up.buffer_size()) {
             up.write_all(chunk).unwrap();
         }
         let file = up.commit().unwrap();
 
         // 読み始めの直後に出した一覧は、拒まれても待ってやり直して通る。
+        // セッションは Sync でないので、別スレッドへは move して返してもらう。
         let (opened_tx, opened_rx) = std::sync::mpsc::channel();
-        std::thread::scope(|scope| {
-            let reader = scope.spawn(|| {
+        let reader = {
+            let file = file.clone();
+            std::thread::spawn(move || {
                 let mut download = s1.open_download(&file).unwrap();
                 let mut buf = vec![0u8; 65536];
                 download.read(&mut buf).unwrap();
                 opened_tx.send(()).unwrap();
                 while download.read(&mut buf).unwrap() > 0 {}
-            });
-            opened_rx.recv().unwrap();
-            let t = Instant::now();
-            let listed = s2.children(&folder);
-            let waited = t.elapsed();
-            reader.join().unwrap();
-            eprintln!("children right after a download started: {waited:?}");
-            assert_eq!(listed.unwrap().len(), 1);
-            // 重なりを作れていたこと（即答なら、やり直しの経路を通っていない）。
-            assert!(waited >= BUSY_RETRY_DELAYS[0], "{waited:?}");
-        });
+                drop(download);
+                s1
+            })
+        };
+        opened_rx.recv().unwrap();
+        let t = Instant::now();
+        let listed = s2.children(&folder);
+        let waited = t.elapsed();
+        let s1 = reader.join().unwrap();
+        eprintln!("children right after a download started: {waited:?}");
+        assert_eq!(listed.unwrap().len(), 1);
+        // 重なりを作れていたこと（即答なら、やり直しの経路を通っていない）。
+        assert!(waited >= BUSY_RETRY_DELAYS[0], "{waited:?}");
 
         // 読むのを止めたストリームがあると、2 本目のダウンロード開始は拒まれ続けて DeviceBusy。
         {
@@ -1415,24 +1415,28 @@ mod tests {
             let err = s2.open_download(&file).map(|_| ()).unwrap_err();
             let waited = t.elapsed();
             eprintln!("second download with a paused one: {err:?} after {waited:?}");
-            assert!(matches!(&err, AppError::DeviceBusy(n) if n == "live"), "{err:?}");
+            assert!(
+                matches!(&err, AppError::DeviceBusy(n) if n == "live"),
+                "{err:?}"
+            );
             let total: Duration = BUSY_RETRY_DELAYS.iter().sum();
             assert!(waited >= total, "{waited:?}");
             assert_eq!(s2.object(&file).unwrap().name, "data.bin");
         }
 
         // 一覧どうしは並べても失敗しない。
-        let list = |s: &Probe| {
-            for _ in 0..200 {
-                s.children(&storage).unwrap();
-            }
+        let lister = {
+            let storage = storage.clone();
+            std::thread::spawn(move || {
+                for _ in 0..200 {
+                    s2.children(&storage).unwrap();
+                }
+            })
         };
-        std::thread::scope(|scope| {
-            let a = scope.spawn(|| list(&s1));
-            let b = scope.spawn(|| list(&s2));
-            a.join().unwrap();
-            b.join().unwrap();
-        });
+        for _ in 0..200 {
+            s1.children(&storage).unwrap();
+        }
+        lister.join().unwrap();
 
         s1.delete(&folder).unwrap();
     }
