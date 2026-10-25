@@ -7,12 +7,13 @@
 //! いる。そのうちの 1 点「ジョブ由来のモーダルが 2 枚同時に出ることは無い」は、この型の門
 //! （`modal_gate`）が `JobUiDelegate` の 2 メソッドを直列にすることで成り立つ。門が全経路を
 //! 覆うのは、`JobContext::ui` を叩く型がどれも `Arc<dyn JobUiDelegate>` 越しに同じ
-//! 1 インスタンスへ届くからで、doc はその型を名指しで 4 つ挙げている。ここではその集合を
-//! 固定し、5 つ目が生えたら doc の一覧を揃えさせる。
+//! 1 インスタンスへ届くからで、doc はその型を名指しで 6 つ挙げている。ここではその集合を
+//! 固定し、7 つ目が生えたら doc の一覧を揃えさせる。
 //!
 //! # 経緯（#1475 より前の前提）
 //!
-//! 起票時点の根拠は別だった——**この 4 型がどれも `lane()` を実装しない＝既定の
+//! 起票時点の根拠は別だった——**当時の 4 型（`CopyJob` / `MoveJob` / `ExtractJob` /
+//! `SyncApplyJob`）がどれも `lane()` を実装しない＝既定の
 //! `JobLane::Exclusive`（当時は単一ワーカーの直列実行）である**こと。この検査はまずその前提を
 //! 固定する形で入り（`documented_ctx_ui_users_do_not_implement_lane`）、Exclusive レーンが
 //! キーの交わらないジョブを並走させるようになった時点で、排他の根拠が門へ移ったので
@@ -49,7 +50,7 @@ use std::fs;
 use syn::visit::Visit;
 
 /// `JobContext::ui` を叩くと文書化されているジョブ型。`Win32JobUiDelegate` の module doc と
-/// `docs/dev/architecture/job_queue_visibility.md`（前提 3）が同じ 5 つを挙げている
+/// `docs/dev/architecture/job_queue_visibility.md`（前提 3）が同じ 6 つを挙げている
 /// （5 つ目の `CreateLinksJob` は #1342。宛先の同名衝突をコピーと同じ `ConflictResolver` で捌く。
 /// 6 つ目の `DiffFetchJob` は #1382。差分ツールへ渡す取得で暗号化書庫の鍵を尋ねる）。
 const DOCUMENTED_USERS: [&str; 6] = [
@@ -61,7 +62,7 @@ const DOCUMENTED_USERS: [&str; 6] = [
     "DiffFetchJob",
 ];
 
-/// ジョブのトレイト。陽性対照で「4 型の impl が見えている」ことを数えるのに使う。
+/// ジョブのトレイト。陽性対照で「文書化された全型の impl が見えている」ことを数えるのに使う。
 const JOB_TRAIT: &str = "FileJob";
 
 /// 製品コードにある `ctx.ui` の参照の**件数**（陽性対照, #1411）。型の集合とは別に固定する。
@@ -295,7 +296,7 @@ fn scan_repo() -> Scan {
 }
 
 #[test]
-fn ctx_ui_users_are_exactly_the_documented_four() {
+fn ctx_ui_users_are_exactly_the_documented_ones() {
     let scan = scan_repo();
     let found: BTreeSet<String> = scan.ui_uses.iter().map(|u| u.owner.clone()).collect();
     let documented: BTreeSet<String> = DOCUMENTED_USERS.iter().map(|s| s.to_string()).collect();
@@ -363,7 +364,7 @@ fn the_scan_finds_the_known_uses() {
         sync.inherent,
         "SyncApplyJob の `ctx.ui` は inherent impl の中にある"
     );
-    // 4 型の `impl FileJob` が見えていることも固定する（集合の一致は `ctx.ui` の側だけで
+    // 文書化された全型の `impl FileJob` が見えていることも固定する（集合の一致は `ctx.ui` の側だけで
     // 決まるので、impl の走査が空振りしても気付けない）。
     for ty in DOCUMENTED_USERS {
         assert!(

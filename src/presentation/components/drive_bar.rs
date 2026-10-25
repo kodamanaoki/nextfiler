@@ -7,7 +7,8 @@
 //!
 //! そこでコマンドバー（#677）／パンくず（#676）と同じ流儀の**自前描画ウィンドウ**にし、
 //! 島（角丸フィールド）を [`AaCanvas`](crate::presentation::gdiplus::AaCanvas) で不透明に
-//! 塗って「Mica 帯上の不透明の島」として見せる。ドロップダウンは `TrackPopupMenu`。
+//! 塗って「Mica 帯上の不透明の島」として見せる。ドロップダウンは自前ポップアップ
+//! （`popup_menu`、#853）で、`popup_host` を通して開く。
 //!
 //! トレイト [`DriveBarOperation`](crate::presentation::components::specs::DriveBarOperation) の
 //! 契約（`add_drive` / `get_selected_drive` / `select_drive_from_path` 等）と、選択時に親へ

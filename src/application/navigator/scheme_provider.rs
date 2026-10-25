@@ -1076,7 +1076,7 @@ pub(super) fn build_scheme_providers(
             archive_fs_factory,
         }),
         Arc::new(ShellSchemeProvider { shell_fs }),
-        // ── SFTP / FTP / WebDAV / S3（リモート接続、エンドポイント単位で遅延生成）──
+        // ── SFTP / FTP / WebDAV / S3 / Seafile / MEGA（リモート接続、エンドポイント単位で遅延生成）──
         Arc::new(SftpSchemeProvider {
             connections: sftp_connections,
         }),
@@ -1099,7 +1099,7 @@ pub(super) fn build_scheme_providers(
         Arc::new(WpdSchemeProvider {
             devices: wpd_devices,
         }),
-        // ── クラウド（遅延生成、汎用実装の 6 インスタンス）──
+        // ── クラウド（遅延生成、汎用実装の 7 インスタンス）──
         Arc::new(CloudSchemeProvider {
             matches: Box::new(|p| matches!(p, VirtualPath::SharePoint { .. })),
             cloud_fs: cloud_fs.clone(),

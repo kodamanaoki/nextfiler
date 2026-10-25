@@ -172,7 +172,9 @@ pub struct Binding {
     pub chord: Chord,
     pub scope: Scope,
     pub command: usize,
-    /// 横取り 4 レーン（`intercept_*_in_view`）が `scope` を見るか（#1351）。
+    /// 横取りの 5 レーン（`intercept_*_in_view`）のうち vkey 単位の 4 本（無修飾・`Shift`・
+    /// `Ctrl`・`Alt`）が `scope` を見るか（#1351）。残る完全一致レーン（`intercept_exact_in_view`）
+    /// はこの値に依らず、常に chord と `scope` の完全一致で引く。
     ///
     /// 既定表と平らな `[keybindings]` は `false`（レーンは vkey 単位で scope を見ない——ツリーで
     /// `List` 専用の `Space` / `Home` を握り潰す現行挙動）。`[keybindings.list]` /

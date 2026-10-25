@@ -382,9 +382,11 @@ impl LayoutController {
 
     /// Omnibar 編集モードの出入りで帯の Mica を実効切り替えする（#833）。
     ///
-    /// OS が Mica 対応でも、編集系モード（Edit/Filter/Command/Search）中はシステム COMBOBOX が
-    /// 延長フレームのグラス上で退色する。そこで編集中はフレーム延長を 0 へ畳んで帯を不透明化し、
-    /// 抜けたら帯高さぶんへ戻す。子（パンくず／コマンドバー／ドライブバー）の glass 描画も実効値へ
+    /// OS が Mica 対応でも、編集系モード（Breadcrumb 以外の全モード＝
+    /// [`OmnibarMode::uses_edit_control`](crate::presentation::components::omnibar::OmnibarMode::uses_edit_control)
+    /// が真のもの）中はシステム COMBOBOX が延長フレームのグラス上で退色する。そこで編集中は
+    /// フレーム延長を 0 へ畳んで帯を不透明化し、抜けたら帯高さぶんへ戻す。子（パンくず／
+    /// コマンドバーとその上のドライブバー／フォルダーバー）の glass 描画も実効値へ
     /// 合わせ、親の帯塗りを再描画する。ダーク／バックドロップ属性は変えないため、テーマ変更ほど
     /// 重くなく、編集の出入りごとに呼べる。非対応 OS（`header_mica_active == false`）では実効値が
     /// 常に false のため延長 0・不透明のまま変化せず、従来表示を保つ。

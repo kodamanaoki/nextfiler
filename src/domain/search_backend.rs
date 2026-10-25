@@ -106,8 +106,9 @@ pub trait SearchIndex: Send + Sync {
 /// 外部索引（Everything）を使うかどうかの共有スイッチ（#651）。
 ///
 /// [`ExportFormatCell`](crate::domain::google_export::ExportFormatCell) と同じ作り: 起動時と
-/// 設定適用時に [`set`](Self::set) で書き、`EverythingSearchBackend::supports` が
-/// [`is_enabled`](Self::is_enabled) で読む。検索バックエンドのレジストリはタブごとに組まれる
+/// 設定適用時に [`set`](Self::set) で書き、検索 FS が列挙のたびに（`SearchStrategy::Index`）
+/// [`is_enabled`](Self::is_enabled) で読む——`EverythingSearchBackend::supports` では読まない
+/// （開いたままのタブにもオフ→オンの両方向で効かせるため）。検索バックエンドのレジストリはタブごとに組まれる
 /// ので、値でなく**このハンドル**を渡し、設定変更が組み直しなしで全タブに届くようにする。
 ///
 /// [`Clone`] は同じスイッチを指すハンドルの複製で、値の複製ではない。既定は**有効**。

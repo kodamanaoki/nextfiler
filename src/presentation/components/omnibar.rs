@@ -23,7 +23,9 @@ pub enum OmnibarMode {
     #[default]
     Breadcrumb,
     /// パス編集モード。COMBOBOX が可視になり現在パスを表示、確定でナビゲートする。
-    /// パンくずの空白部クリックか `4` キーで入り、Escape / フォーカス喪失で
+    /// パンくずの空白部クリック、`Tab` / `Shift+Tab` の巡回での立ち寄り（#1532）、コマンド
+    /// `focus-address-bar`（既定キー無し、コマンドパレットから起動できる。#1526）で入り、
+    /// Escape / フォーカス喪失で
     /// [`Breadcrumb`](OmnibarMode::Breadcrumb) へ戻る。
     Edit,
     /// 即時フィルターモード（#642）。入力で表示中リストを絞り込む。背景 refresh はパスを

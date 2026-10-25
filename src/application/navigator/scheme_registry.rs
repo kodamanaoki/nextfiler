@@ -1,7 +1,8 @@
 //! 統合スキームレジストリ（#777, 親 #743 P1）。
 //!
-//! セクション疑似ルート（`drives://` / `cloud://` / `pinned://` / `wsl://`）とクラウドサービス
-//! （SharePoint / OneDrive / Google Drive / Dropbox / Box）の記述子を **単一のテーブル**
+//! セクション疑似ルート（`home://` / `pinned://` / `tag://` / `drives://` / `cloud://` /
+//! `sync://` / `wsl://` / `devices://`）とクラウドサービス
+//! （SharePoint / OneDrive / Google Drive / Dropbox / Box / pCloud）の記述子を **単一のテーブル**
 //! [`scheme_descriptors`] に集約する。以前は `SectionSpec`（application）と
 //! `CloudServiceSpec`（infrastructure）に二重管理され、「クラウドか」「セクションか」の
 //! 判定や表示名・アイコン・有効判定・ルート VirtualPath がこの 2 定義と各所の手書き
@@ -42,9 +43,10 @@ pub type MakeSectionFs = fn(&Arc<dyn FileSystem>, &Arc<CloudFileSystems>) -> Arc
 /// スキーム記述子の種別。セクション見出し（疑似ルート）かクラウドサービスか。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SchemeKind {
-    /// セクション見出し（`drives://` / `cloud://` / `pinned://`）。実 FS を持たない合成ビュー。
+    /// セクション見出し（`drives://` / `cloud://` / `pinned://` 等、全 8 種は
+    /// [`scheme_descriptors`]）。実 FS を持たない合成ビュー。
     Section,
-    /// クラウドサービスのルート（SharePoint / OneDrive / Google Drive / Dropbox / Box）。
+    /// クラウドサービスのルート（SharePoint / OneDrive / Google Drive / Dropbox / Box / pCloud）。
     Cloud,
 }
 
@@ -77,14 +79,14 @@ pub struct SchemeDescriptor {
     pub is_cloud: bool,
     /// セクション見出し（疑似ルート）か。
     pub is_section: bool,
-    /// 不透明 ID ベース（Google Drive / Box。`VirtualPath::is_id_based()` と対応）。
+    /// 不透明 ID ベース（Google Drive / Box / pCloud。`VirtualPath::is_id_based()` と対応）。
     pub id_based: bool,
     /// 表示に対話的ログインを要するか（クラウドは全て要ログイン）。
     pub requires_login: bool,
 }
 
-/// セクション見出し（表示順: ピン留め→タグ→ドライブ→クラウドドライブ→WSL→デバイス）＋クラウドサービス
-/// （SharePoint→OneDrive→Google Drive→Dropbox→Box）の統合定義列。**唯一の記述子ソース**。
+/// セクション見出し（表示順: ホーム→ピン留め→タグ→ドライブ→クラウドドライブ→同期フォルダー→WSL→
+/// デバイス）＋クラウドサービス（SharePoint→OneDrive→Google Drive→Dropbox→Box→pCloud）の統合定義列。**唯一の記述子ソース**。
 ///
 /// スキーム／サービスの追加・変更はここ 1 箇所で完結する（ルート解決・ツリー展開・見出し名・
 /// アイコン・有効判定・ルート VirtualPath・ケイパビリティが揃う）。
@@ -540,7 +542,7 @@ pub fn is_section_root(path: &str) -> bool {
 
 /// 見出しやシェル名前空間ではない「実体のある場所」か。
 ///
-/// ツリーの**セクション見出し**（`pinned://` / `drives://` / `cloud://` / `wsl://`）は、それ自体が
+/// ツリーの**セクション見出し**（`pinned://` / `drives://` / `cloud://` / `wsl://` 等）は、それ自体が
 /// 表示のための合成ノードで、覚えておく価値のある置き場所ではない。シェル名前空間
 /// （ごみ箱等）はパスとして持ち回れない。この 2 種を除いた場所かを判定する。
 ///

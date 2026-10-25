@@ -332,8 +332,10 @@ impl DirWatcherController {
     ///
     /// **いったん全部落としてから張り直す。** 張り替えは「同一パスなら何もしない」ガードを
     /// 持つため、パスが変わらない変更（デバウンス窓・除外の追加・閾値の変更）は落とさないと
-    /// 反映されない。ここを通るのは一時停止のトグルと設定変更の 2 経路だけで、どちらも
-    /// 利用者の明示的な操作なので、張り直しのコストは問題にならない。
+    /// 反映されない。ここを通るのは一時停止のトグル・設定変更・ドライブの取り外し
+    /// （#1495）・ネットワークドライブの切断（#1378）の 4 経路（後の 2 本は
+    /// `EjectController::reapply_everywhere` と `AppMessage::ReapplyWatchPolicy` 経由）で、
+    /// どれも利用者の明示的な操作なので、張り直しのコストは問題にならない。
     pub fn reapply_watch_policy(state: &mut WindowState, window: HWND) {
         state.ui.dir_watchers.clear();
         state.ui.search_watchers.clear();

@@ -288,7 +288,8 @@ impl Toolbar {
     /// 配色・DPI・フォントを反映する。DPI 変更とテーマ切替の双方から呼ばれる。
     ///
     /// `drive_colors` は DriveBar（#832）用の別配色。DriveBar は Mica 帯上の不透明な島として
-    /// 描くため、コマンドバー本体（背景と一体）とは配色の導出が異なる。
+    /// 描くため、コマンドバー本体（背景と一体）とは配色の導出が異なる。`menu_style` は
+    /// DriveBar のドロップダウン（自前ポップアップ、#853）の見た目で、DriveBar へそのまま渡す。
     pub fn apply_theme(
         &mut self,
         colors: CommandBarColors,
@@ -358,8 +359,8 @@ impl Toolbar {
         }
 
         // DriveBar（#832）だけは子ウィンドウのまま。バーの外（親の座標系）に置く。
-        // 島の高さはボタンと揃え、帯の中で縦中央に置く。ドロップダウンは別窓（TrackPopupMenu）
-        // のため、ウィンドウ自体はフィールド高で足りる。
+        // 島の高さはボタンと揃え、帯の中で縦中央に置く。ドロップダウンは別窓（自前ポップアップ、
+        // #853）のため、ウィンドウ自体はフィールド高で足りる。
         if let Some(db) = &self.drive_bar {
             db.resize(x, y + (height - btn) / 2, drive_width, btn);
         }

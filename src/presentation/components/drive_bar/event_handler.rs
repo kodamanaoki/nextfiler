@@ -249,8 +249,9 @@ pub(crate) unsafe fn handle_kill_focus(state: &DriveBarState, window: HWND) -> L
 
 /// ドライブ一覧のポップアップメニューを島の直下へ出し、選択を反映して親へ通知する。
 ///
-/// `TrackPopupMenu(TPM_RETURNCMD)` は選択 ID を同期で返し `WM_COMMAND` を自動送出しない
-/// （`menu_builder` 参照）。ここで自前に `CBN_SELCHANGE` を組み立てて親へ送り、システム
+/// ポップアップ（自前の `popup_menu`、#853。作れなければ `TrackPopupMenu(TPM_RETURNCMD)` へ
+/// 落ちる）はどちらの経路でも選択 ID を同期で返し `WM_COMMAND` を自動送出しない
+/// （`MenuBuilder::show_popup` 参照）。ここで自前に `CBN_SELCHANGE` を組み立てて親へ送り、システム
 /// COMBOBOX と同じ経路でナビゲートさせる。
 unsafe fn open_dropdown(state: &DriveBarState, window: HWND) {
     unsafe {
