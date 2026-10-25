@@ -1594,6 +1594,17 @@ fn mock_business_item_get(server: &mut Server) -> mockito::Mock {
         .create()
 }
 
+/// 元の親の場所を組む drive の webUrl（`status` が 200 以外なら取得失敗）。a.txt はルート直下
+/// なので場所は `personal/u/Documents`（[`ITEM_LOCATION`]）。
+fn mock_business_drive(server: &mut Server, status: usize) -> mockito::Mock {
+    server
+        .mock("GET", "/me/drive")
+        .match_query(Matcher::Any)
+        .with_status(status)
+        .with_body(r#"{"webUrl":"https://host.sharepoint.com/personal/u/Documents"}"#)
+        .create()
+}
+
 fn mock_business_delete(server: &mut Server) -> mockito::Mock {
     server
         .mock("DELETE", "/me/drive/root:/a.txt")
@@ -1618,6 +1629,7 @@ fn delete_a(
 fn business_delete_records_recycle_bin_key() {
     let mut server = Server::new();
     let _g = mock_business_item_get(&mut server);
+    let _drive = mock_business_drive(&mut server, 200);
     let d = mock_business_delete(&mut server);
     let (_l, calls) = mock_bin_list_by_call(&mut server, |n| {
         if n == 0 {
@@ -1641,6 +1653,7 @@ fn business_delete_records_recycle_bin_key() {
 fn business_delete_without_new_bin_entry_has_no_material() {
     let mut server = Server::new();
     let _g = mock_business_item_get(&mut server);
+    let _drive = mock_business_drive(&mut server, 200);
     let d = mock_business_delete(&mut server);
     let (_l, calls) = mock_bin_list_by_call(&mut server, |_| bin_list(&[("X", ITEM_LOCATION)]));
     let (outcome, result) = delete_a(&server);
@@ -1657,6 +1670,7 @@ fn business_delete_without_new_bin_entry_has_no_material() {
 fn business_delete_two_new_entries_narrow_by_location() {
     let mut server = Server::new();
     let _g = mock_business_item_get(&mut server);
+    let _drive = mock_business_drive(&mut server, 200);
     let d = mock_business_delete(&mut server);
     let (_l, _calls) = mock_bin_list_by_call(&mut server, |n| {
         if n == 0 {
@@ -1678,6 +1692,7 @@ fn business_delete_two_new_entries_narrow_by_location() {
 fn business_delete_two_new_entries_same_location_has_no_material() {
     let mut server = Server::new();
     let _g = mock_business_item_get(&mut server);
+    let _drive = mock_business_drive(&mut server, 200);
     let d = mock_business_delete(&mut server);
     let (_l, _calls) = mock_bin_list_by_call(&mut server, |n| {
         if n == 0 {
@@ -1699,6 +1714,7 @@ fn business_delete_two_new_entries_same_location_has_no_material() {
 fn business_delete_bin_list_failure_still_deletes() {
     let mut server = Server::new();
     let _g = mock_business_item_get(&mut server);
+    let _drive = mock_business_drive(&mut server, 200);
     let d = mock_business_delete(&mut server);
     let list = server
         .mock("GET", BIN_LIST_PATH)
@@ -1722,6 +1738,7 @@ fn business_delete_follows_bin_next_link() {
     let mut server = Server::new();
     let next = format!("{}{BIN_LIST_PATH}?page=2", server.url());
     let _g = mock_business_item_get(&mut server);
+    let _drive = mock_business_drive(&mut server, 200);
     let d = mock_business_delete(&mut server);
     let (_l, _calls) = mock_bin_list_by_call(&mut server, move |n| {
         if n % 2 == 0 {
@@ -1735,6 +1752,68 @@ fn business_delete_follows_bin_next_link() {
     d.assert();
     assert!(outcome.trashed.is_empty());
     assert_eq!(outcome.deleted, vec![od_path("a.txt")]);
+}
+
+/// 新しい行が 1 件でも場所が違えば採らない（共有サイトで他人の同名を鍵にしない）。引き直しても
+/// 現れないので材料なし・一覧は計 5 回。落ちる条件: 場所を見ずに 1 件を採る旧実装。
+#[test]
+fn business_delete_single_new_entry_at_other_location_has_no_material() {
+    let mut server = Server::new();
+    let _g = mock_business_item_get(&mut server);
+    let _drive = mock_business_drive(&mut server, 200);
+    let d = mock_business_delete(&mut server);
+    let (_l, calls) = mock_bin_list_by_call(&mut server, |n| {
+        if n == 0 {
+            bin_list(&[])
+        } else {
+            bin_list(&[("R9", "personal/u/Other")])
+        }
+    });
+    let (outcome, result) = delete_a(&server);
+    result.expect("delete");
+    d.assert();
+    assert!(outcome.trashed.is_empty());
+    assert_eq!(outcome.deleted, vec![od_path("a.txt")]);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 5);
+}
+
+/// drive の webUrl を取れなければ場所を組めず、材料なし（削除は成功・DELETE は 1 回）。落ちる
+/// 条件: 場所なしで差分だけから鍵を作る実装、drive の失敗で削除を止める実装。
+#[test]
+fn business_delete_drive_web_url_failure_has_no_material() {
+    let mut server = Server::new();
+    let _g = mock_business_item_get(&mut server);
+    let _drive = mock_business_drive(&mut server, 500);
+    let d = mock_business_delete(&mut server);
+    let (_l, _calls) = mock_bin_list_by_call(&mut server, |_| bin_list(&[("R1", ITEM_LOCATION)]));
+    let (outcome, result) = delete_a(&server);
+    result.expect("delete");
+    d.assert();
+    assert!(outcome.trashed.is_empty());
+    assert_eq!(outcome.deleted, vec![od_path("a.txt")]);
+}
+
+/// 在否確認は nextLink を辿る。1 ページ目が空で 2 ページ目に R1 があっても在る扱いで restore へ
+/// 進む。落ちる条件: 1 ページ目しか見ず、在る項目を「無い」（gone）と読む実装。
+#[test]
+fn business_restore_finds_bin_item_on_second_page() {
+    let mut server = Server::new();
+    let next = format!("{}{BIN_LIST_PATH}?page=2", server.url());
+    let _root = mock_root_live(&mut server);
+    let _g = mock_id_get(&mut server, "a.txt", None, 1);
+    let (_l, _calls) = mock_bin_list_by_call(&mut server, move |n| {
+        if n == 0 {
+            format!(r#"{{"value":[],"@odata.nextLink":"{next}"}}"#)
+        } else {
+            bin_list(&[("R1", ITEM_LOCATION)])
+        }
+    });
+    let r = mock_bin_restore(&mut server, 207, r#"{"value":[{"id":"R1"}]}"#, 1);
+    let (outcome, result) = restore_bin(&server);
+    result.expect("restore");
+    r.assert();
+    assert_eq!(outcome.restored, vec![PathBuf::from(KEY_BIN)]);
+    assert!(outcome.gone.is_empty());
 }
 
 /// bin の項目が `bin_has` のとき（`None` なら空）の一覧 mock。

@@ -1211,42 +1211,45 @@ fn split_trash_key_reads_three_and_five_fields() {
     );
 }
 
-/// webUrl から recycleBin の `deletedFromLocation` と同じ形（復号済み・先頭 `/` なし）の親を組む。
-/// 落ちる条件: `%20` を復号しない、先頭に `/` を残す、項目名を含める実装。
+/// drive の webUrl と item_path から `deletedFromLocation` と同じ形（復号済み・先頭 `/` なし）の
+/// 元の親を組む。落ちる条件: `%20` を復号しない、先頭に `/` を残す、項目名を含める、ルート直下で
+/// ライブラリ名の後ろに `/` を足す実装。
 #[test]
-fn deleted_from_location_decodes_and_drops_the_name() {
+fn deleted_from_location_joins_library_and_parent() {
+    let lib = "https://h/sites/S/Shared%20Documents";
     assert_eq!(
-        deleted_from_location("https://h/sites/S/Shared%20Documents/d/a.txt").as_deref(),
+        deleted_from_location(lib, "a.txt").as_deref(),
+        Some("sites/S/Shared Documents")
+    );
+    assert_eq!(
+        deleted_from_location(lib, "d/a.txt").as_deref(),
         Some("sites/S/Shared Documents/d")
     );
+    assert_eq!(deleted_from_location("https://h/", "a.txt"), None);
 }
 
-/// 増えた行が 1 件ならそれ、2 件以上は場所で絞って 1 件に定まるときだけ、0 件は `None`。
-/// 落ちる条件: 前の行を新しい扱いにする、曖昧なのに先頭を返す実装。
+/// 削除前に無く、かつ元の親の場所の行だけを返す。落ちる条件: 場所を見ずに新しい行を返す、
+/// 前からある行を場所が一致するだけで返す実装。
 #[test]
-fn pick_new_bin_item_requires_a_single_candidate() {
+fn new_bin_items_at_requires_matching_location() {
     let probe = SiteBinProbe {
         site: "s".to_string(),
         name: "a.txt".to_string(),
-        location: Some("p".to_string()),
+        location: "p".to_string(),
         before: ["X".to_string()].into_iter().collect(),
     };
     let row = |id: &str, loc: &str| (id.to_string(), Some(loc.to_string()));
-    assert_eq!(pick_new_bin_item(&probe, &[row("X", "p")]), None);
+    // 前からある行は場所が一致しても除く。
+    assert!(new_bin_items_at(&probe, &[row("X", "p")]).is_empty());
+    // 新しい行でも場所が違う（または無い）なら除く。
+    assert!(new_bin_items_at(&probe, &[row("R1", "q")]).is_empty());
+    assert!(new_bin_items_at(&probe, &[("R1".to_string(), None)]).is_empty());
     assert_eq!(
-        pick_new_bin_item(&probe, &[row("X", "p"), row("R1", "q")]).as_deref(),
-        Some("R1")
+        new_bin_items_at(&probe, &[row("X", "p"), row("R1", "q"), row("R2", "p")]),
+        vec!["R2".to_string()]
     );
     assert_eq!(
-        pick_new_bin_item(&probe, &[row("R1", "q"), row("R2", "p")]).as_deref(),
-        Some("R2")
-    );
-    assert_eq!(
-        pick_new_bin_item(&probe, &[row("R1", "p"), row("R2", "p")]),
-        None
-    );
-    assert_eq!(
-        pick_new_bin_item(&probe, &[row("R1", "q"), row("R2", "r")]),
-        None
+        new_bin_items_at(&probe, &[row("R1", "p"), row("R2", "p")]),
+        vec!["R1".to_string(), "R2".to_string()]
     );
 }

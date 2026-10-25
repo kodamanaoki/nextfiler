@@ -736,6 +736,13 @@ fn sharepoint_delete_records_recycle_bin_key() {
 "webUrl":"https://host.sharepoint.com/sites/S/Shared%20Documents/folder/file.txt"}"#,
         )
         .create();
+    // 元の親の場所は drive の webUrl と item_path（folder/file.txt）から組む。
+    let _drive = server
+        .mock("GET", "/drives/drive1")
+        .match_query(mockito::Matcher::Any)
+        .with_status(200)
+        .with_body(r#"{"webUrl":"https://host.sharepoint.com/sites/S/Shared%20Documents"}"#)
+        .create();
     let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let counter = std::sync::Arc::clone(&calls);
     let _list = server
@@ -745,9 +752,11 @@ fn sharepoint_delete_records_recycle_bin_key() {
         .with_body_from_request(move |_| {
             let n = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if n == 0 {
-                br#"{"value":[{"id":"X"}]}"#.to_vec()
+                br#"{"value":[{"id":"X","deletedFromLocation":"sites/S/Shared Documents/folder"}]}"#
+                    .to_vec()
             } else {
-                br#"{"value":[{"id":"X"},{"id":"R1"}]}"#.to_vec()
+                br#"{"value":[{"id":"X","deletedFromLocation":"sites/S/Shared Documents/folder"},{"id":"R1","deletedFromLocation":"sites/S/Shared Documents/folder"}]}"#
+                    .to_vec()
             }
         })
         .create();
