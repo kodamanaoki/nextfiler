@@ -1,0 +1,84 @@
+//! 出所を一時ファイルへ読み切る（#2796）。
+//!
+//! 同一インスタンスの中で運ぶとき、出所の読み取りを開いたままでは書き込みを始められない FS
+//! （[`WritableFileSystem::needs_source_closed_before_write`]。WPD）のために、ストリーミング転送が
+//! 出所を先に読み切って reader を閉じられるようにする。
+//!
+//! [`WritableFileSystem::needs_source_closed_before_write`]: crate::domain::file_system::WritableFileSystem::needs_source_closed_before_write
+
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom, Write};
+
+use crate::domain::error::AppError;
+
+/// `reader` を最後まで一時ファイルへ写し、先頭へ巻き戻した `(ファイル, 長さ)` を返す。
+///
+/// チャンクごとに `is_cancelled` を確かめ、立っていれば [`AppError::OperationCancelled`] を返す
+/// （一時ファイルは drop で消える）。`progress` には**ここまでに読んだ累計バイト数**を渡す。
+/// I/O の失敗は [`AppError::Io`]。
+pub(super) fn spool_source(
+    reader: &mut dyn Read,
+    is_cancelled: &dyn Fn() -> bool,
+    progress: &mut dyn FnMut(u64),
+) -> Result<(File, u64), AppError> {
+    let mut file = tempfile::tempfile().map_err(AppError::Io)?;
+    let mut chunk = [0u8; 8192];
+    let mut total: u64 = 0;
+    loop {
+        if is_cancelled() {
+            return Err(AppError::OperationCancelled);
+        }
+        let n = reader.read(&mut chunk).map_err(AppError::Io)?;
+        if n == 0 {
+            break;
+        }
+        file.write_all(&chunk[..n]).map_err(AppError::Io)?;
+        total += n as u64;
+        progress(total);
+    }
+    file.seek(SeekFrom::Start(0)).map_err(AppError::Io)?;
+    Ok((file, total))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::io::Cursor;
+
+    /// 中身がそのまま先頭から読め、長さと進捗の最終値が一致する。
+    /// 落ちる条件: 巻き戻しを忘れる（先頭から読めない）／長さ・累計がずれる。
+    #[test]
+    fn spools_everything_and_rewinds() {
+        let data: Vec<u8> = (0..20_000u32).map(|i| (i % 251) as u8).collect();
+        let mut reader = Cursor::new(data.clone());
+        let mut seen = Vec::new();
+        let (mut file, len) =
+            spool_source(&mut reader, &|| false, &mut |n| seen.push(n)).expect("spool");
+        assert_eq!(len, data.len() as u64);
+        assert_eq!(seen.last().copied(), Some(len));
+        assert!(seen.windows(2).all(|w| w[0] < w[1]), "進捗は単調増加");
+        let mut back = Vec::new();
+        file.read_to_end(&mut back).unwrap();
+        assert_eq!(back, data);
+    }
+
+    /// 途中でキャンセルが立つと `OperationCancelled` で止まり、以降は読まない。
+    /// 落ちる条件: キャンセルを見ずに最後まで読む／別のエラーに化ける。
+    #[test]
+    fn cancel_while_spooling_writes_nothing() {
+        let mut reader = Cursor::new(vec![7u8; 100_000]);
+        let calls = Cell::new(0u32);
+        let cancel = || {
+            calls.set(calls.get() + 1);
+            calls.get() > 2
+        };
+        let res = spool_source(&mut reader, &cancel, &mut |_| {});
+        assert!(matches!(res, Err(AppError::OperationCancelled)));
+        assert!(
+            reader.position() < 100_000,
+            "キャンセル後に読み続けていない: {}",
+            reader.position()
+        );
+    }
+}

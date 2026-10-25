@@ -10,6 +10,11 @@
 //! WPD の `Copy` / `Move`（`IPortableDeviceContent::Copy`/`Move`）は対応するデバイスが少なく、
 //! Android の MTP は受け付けない。既定（`false`）のまま、同一デバイス内の copy/move も共通層の
 //! クロス FS ストリーミング（copy=download+upload、move=copy+delete）へ任せる。
+//!
+//! 同一デバイス内のストリーミングは、出所のダウンロードを開いたまま `begin_upload` や上書きの
+//! 退避改名をすると `ERROR_BUSY` で拒まれる。そのため
+//! [`needs_source_closed_before_write`](ConnectionProvider::needs_source_closed_before_write) を
+//! `true` にし、共通層に出所を一時ファイルへ読み切って閉じさせてから書かせる（#2796）。
 
 use super::com::WpdSession;
 use super::object_tree::{
@@ -152,6 +157,12 @@ fn to_file_item(parent: &Path, object: &WpdObject) -> FileItem {
 
 impl ConnectionProvider for WpdProvider {
     type Session = WpdSession;
+
+    /// 端末は 1 本ずつしか要求を受けず、ダウンロードを開いたままの書き込み開始・改名を
+    /// `ERROR_BUSY` で拒む（#2796）。
+    fn needs_source_closed_before_write(&self) -> bool {
+        true
+    }
 
     fn scheme(&self) -> &str {
         WPD_SCHEME

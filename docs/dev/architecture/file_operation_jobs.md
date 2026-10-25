@@ -466,6 +466,15 @@ pub struct JobContext<'a> {
     - FS 側の遅延をやめる（#1864）だけでは閉じない。あれは `open_read` の**戻り値**で失敗を
       表面化させたもので、`create_file` がその手前にある限り器はできる。**FS の契約とジョブの
       順序は対で初めて成立する。**
+  - **同じインスタンスの中で運ぶとき、出所を読み切ってから宛先を開く FS がある**（#2796）。
+    `WritableFileSystem::needs_source_closed_before_write()`（既定 `false`）が真で、出所と宛先が
+    同一インスタンス（`is_same_filesystem`）なら、`copy_one_item` は `open_read` の直後に出所を
+    一時ファイル（`source_spool::spool_source`）へ読み切って読み取りを閉じ、それから
+    `create_file` / `open_write` へ進む。サイズヒントは読み切った実長。WPD は 1 台への要求を
+    1 本ずつしか受けず、ダウンロードを開いたままの書き込み開始・改名（上書きの退避）を
+    `ERROR_BUSY` で拒むため（[WPD 仕様](../specs/filesystem/wpd.md) §10）。進捗は 1 本のバーで、
+    分母を実長の 2 倍にして前半を読み切り・後半を書き込みに充てる。別インスタンスへの転送は
+    従来どおり読みながら書く。
 
 ### 共有 ConflictResolver と項目単位の結果記録（#457）
 

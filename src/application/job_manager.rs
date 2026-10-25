@@ -24,6 +24,7 @@ mod image_rotate_jobs;
 mod jobs;
 pub(crate) use jobs::create_dirs_entry_key;
 mod scheduler;
+mod source_spool;
 mod text_convert_jobs;
 mod transfer_timestamps;
 mod virtual_trash_jobs;
@@ -3609,6 +3610,40 @@ fn copy_one_item(
                     .src_fs
                     .open_read_with_password(&src_path, ctx.password_source)?,
             };
+            // **同一インスタンスで、出所の読み取りを閉じないと書き込めない FS**（WPD。#2796）は、
+            // 出所を一時ファイルへ読み切って reader を落としてから宛先を触る。上書きの退避改名・
+            // `create_file`・`open_write` はすべてこの後ろで走るので、どれも `ERROR_BUSY` で
+            // 拒まれる「ダウンロードを開いたまま」の状態を踏まない。
+            //
+            // 進捗は 1 本のバーで単調にする: 分母を「読み切った長さ×2」とし、読み切り中は
+            // 0..len、書き込みは len..2len（`progress_offset`）。読み切る前は長さが分からないので
+            // `item.size * 2`（変換する項目で総量不明なら 0 のまま＝バイト進捗なし）で出す。
+            let mut spooled_len: Option<u64> = None;
+            let mut progress_offset: u64 = 0;
+            if crate::domain::file_system::is_same_filesystem(ctx.src_fs.as_ref(), ctx.dest_fs)
+                && ctx.w_dest_fs.needs_source_closed_before_write()
+            {
+                let spool_total = file_total_bytes.saturating_mul(2);
+                let (file, len) = source_spool::spool_source(
+                    &mut *reader,
+                    &|| ctx.is_cancelled(),
+                    &mut |read| {
+                        (ctx.progress_callback)(crate::domain::file_system::ProgressInfo {
+                            total_items: ctx.total_items,
+                            processed_items: *processed_items,
+                            total_bytes: spool_total,
+                            processed_bytes: read,
+                            current_item_name: item.name.clone(),
+                            byte_scope: crate::domain::file_system::ByteProgressScope::Item,
+                        });
+                    },
+                )?;
+                drop(reader);
+                reader = Box::new(file);
+                spooled_len = Some(len);
+                progress_offset = len;
+                file_total_bytes = len.saturating_mul(2);
+            }
             // **宛先の実体を作るのは `open_read` に成功してから**（#1878）。フラット id 系は
             // 書き込み先を指すのに実 id が要るので `open_write` より前に作る必要があるが、
             // それを `open_read` より前に置くと、出所が読めなかったときに**名前まで正しい
@@ -3633,9 +3668,13 @@ fn copy_one_item(
             // 宛先がクラウドなら誤った総量で `Content-Range` を組むことになる（#1874）。
             // `Content-Length` を採れなかったときは `None`＝「不明」で、再開可能セッションが
             // 終端を `is_last` で確定する既定の経路へ落ちる。
-            let write_size_hint = match export {
-                Some(_) => (file_total_bytes > 0).then_some(file_total_bytes),
-                None => Some(item.size),
+            //
+            // 出所を読み切った項目（#2796）は実長が確定しているので、それを渡す。分母
+            // `file_total_bytes` は長さの 2 倍になっているため、ヒントには使わない。
+            let write_size_hint = match (spooled_len, &export) {
+                (Some(len), _) => Some(len),
+                (None, Some(_)) => (file_total_bytes > 0).then_some(file_total_bytes),
+                (None, None) => Some(item.size),
             };
             let mut writer =
                 ctx.w_dest_fs
@@ -3661,7 +3700,7 @@ fn copy_one_item(
                     total_items: ctx.total_items,
                     processed_items: *processed_items,
                     total_bytes: file_total_bytes,
-                    processed_bytes: file_processed_bytes,
+                    processed_bytes: progress_offset + file_processed_bytes,
                     current_item_name: item.name.clone(),
                     byte_scope: crate::domain::file_system::ByteProgressScope::Item,
                 });
@@ -3698,7 +3737,7 @@ fn copy_one_item(
                 total_items: ctx.total_items,
                 processed_items: *processed_items,
                 total_bytes: file_total_bytes,
-                processed_bytes: file_processed_bytes,
+                processed_bytes: progress_offset + file_processed_bytes,
                 current_item_name: item.name.clone(),
                 byte_scope: crate::domain::file_system::ByteProgressScope::Item,
             });
