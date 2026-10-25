@@ -202,6 +202,8 @@ pub(crate) struct WpdSession {
     device: IPortableDevice,
     content: IPortableDeviceContent,
     properties: IPortableDeviceProperties,
+    /// 利用者向けのデバイス名（[`AppError::DeviceBusy`] の文言に差し込む）。
+    name: String,
 }
 
 // SAFETY: デバイスは `PortableDeviceFTM` で生成しており、そこから得たインターフェースは
@@ -237,13 +239,19 @@ impl WpdSession {
         let opened = std::thread::spawn(move || {
             let _com = mta_scope();
             let id = HSTRING::from(id.as_str());
-            match Self::open_with(&id, GENERIC_READ.0 | GENERIC_WRITE.0) {
-                Err(e) if is_access_denied(&e) => Self::open_with(&id, GENERIC_READ.0),
+            // 開き直しは何も変えないので、占有中なら待ってやり直す（2 本目のセッションを開く
+            // ときに 1 本目が転送中、など）。
+            match retry_busy("open", || Self::open_with(&id, GENERIC_READ.0 | GENERIC_WRITE.0)) {
+                Err(e) if is_access_denied(&e) => {
+                    retry_busy("open", || Self::open_with(&id, GENERIC_READ.0))
+                }
                 other => other,
             }
         })
         .join();
-        finish_open(opened, pnp_id, name)
+        let mut session = finish_open(opened, pnp_id, name)?;
+        session.name = name.to_string();
+        Ok(session)
     }
 
     fn open_with(id: &HSTRING, access: u32) -> windows::core::Result<Self> {
@@ -270,6 +278,7 @@ impl WpdSession {
                 device,
                 content,
                 properties,
+                name: String::new(),
             })
         }
     }
@@ -281,10 +290,10 @@ impl WpdSession {
         // SAFETY: COM 呼び出し。
         unsafe {
             let keys = metadata_keys().map_err(map_hresult)?;
-            let values = self
-                .properties
-                .GetValues(&HSTRING::from(object_id), &keys)
-                .map_err(map_hresult)?;
+            let values = retry_busy("object", || {
+                self.properties.GetValues(&HSTRING::from(object_id), &keys)
+            })
+            .map_err(|e| self.read_error(e))?;
             // 名前の読めないオブジェクトを「無い」とは言わない（実在物かもしれない。
             // `WpdObjectKind::Unreadable`）。読めない＝入出力の失敗として返す。
             if is_unreadable(&values) {
@@ -297,14 +306,21 @@ impl WpdSession {
     }
 
     /// `parent_id` 直下の子オブジェクトの ID を列挙する。
+    ///
+    /// 占有中なら列挙を最初からやり直す（途中の `Next` だけをやり直すと、列挙子がどこまで
+    /// 進んだかの保証が無い）。
     fn child_ids(&self, parent_id: &str) -> Result<Vec<String>, AppError> {
         let _trace = Trace::new("child_ids", parent_id);
+        retry_busy("child_ids", || self.enumerate_child_ids(parent_id))
+            .map_err(|e| self.read_error(e))
+    }
+
+    fn enumerate_child_ids(&self, parent_id: &str) -> windows::core::Result<Vec<String>> {
         // SAFETY: COM 呼び出し。`Next` が返した PWSTR は CoTaskMemAlloc 由来で、ここで解放する。
         unsafe {
-            let ids: IEnumPortableDeviceObjectIDs = self
-                .content
-                .EnumObjects(0, &HSTRING::from(parent_id), None)
-                .map_err(map_hresult)?;
+            let ids: IEnumPortableDeviceObjectIDs =
+                self.content
+                    .EnumObjects(0, &HSTRING::from(parent_id), None)?;
             let mut out = Vec::new();
             let mut batch = [PWSTR::null(); 64];
             loop {
@@ -318,7 +334,7 @@ impl WpdSession {
                     }
                 }
                 if hr.is_err() {
-                    return Err(map_hresult(hr.into()));
+                    return Err(hr.into());
                 }
                 // S_FALSE（要求より少ない）か 0 件で終わり。
                 if hr != HRESULT(0) || fetched == 0 {
@@ -327,6 +343,13 @@ impl WpdSession {
             }
             Ok(out)
         }
+    }
+
+    /// 読み取り系の失敗を [`AppError`] へ。[`retry_busy`] で待っても `ERROR_BUSY` のままなら
+    /// [`AppError::DeviceBusy`]——ダウンロードのストリームが開いているあいだ、端末は一覧と
+    /// ダウンロード開始を拒み続ける（wpd.md §10。実機 A208SH で実測）ので、短い待ちでは通らない。
+    fn read_error(&self, e: windows::core::Error) -> AppError {
+        read_error_of(e, &self.name)
     }
 
     /// `parent_id` 配下にフォルダーを作り、新しいオブジェクト ID を返す。
@@ -400,18 +423,20 @@ impl WpdSession {
         let _com = mta_scope();
         // SAFETY: COM 呼び出し。
         unsafe {
-            let resources = self.content.Transfer().map_err(map_hresult)?;
-            let mut stream: Option<IStream> = None;
-            let mut optimal = 0u32;
-            resources
-                .GetStream(
+            let stream = retry_busy("open_download", || {
+                let resources = self.content.Transfer()?;
+                let mut stream: Option<IStream> = None;
+                let mut optimal = 0u32;
+                resources.GetStream(
                     &HSTRING::from(object_id),
                     &WPD_RESOURCE_DEFAULT,
                     STGM_READ.0,
                     &mut optimal,
                     &mut stream,
-                )
-                .map_err(map_hresult)?;
+                )?;
+                Ok(stream)
+            })
+            .map_err(|e| self.read_error(e))?;
             let stream = stream.ok_or_else(|| {
                 AppError::Io(io::Error::other("WPD did not return a download stream"))
             })?;
@@ -529,14 +554,14 @@ impl ObjectSource for WpdSession {
         let mut out = Vec::with_capacity(ids.len());
         for id in ids {
             // SAFETY: COM 呼び出し。
-            match unsafe {
+            match retry_busy("children", || unsafe {
                 self.properties
                     .GetValues(&HSTRING::from(id.as_str()), &keys)
-            } {
+            }) {
                 Ok(values) => out.push(unsafe { to_object(&id, &values) }),
                 // 列挙と取得の間に消えた項目は飛ばす（端末側の操作と競合しうる）。
                 Err(e) if matches!(map_hresult(e.clone()), AppError::PathNotFound(_)) => {}
-                Err(e) => return Err(map_hresult(e)),
+                Err(e) => return Err(self.read_error(e)),
             }
         }
         // ルート直下は機能オブジェクト（ストレージ）だけを見せる。
@@ -822,6 +847,60 @@ fn is_not_supported(e: &AppError) -> bool {
     matches!(e, AppError::Unsupported)
 }
 
+/// 端末が要求を `ERROR_BUSY` で拒んだとき、読み取り系がやり直す前に待つ間隔（#2759）。
+///
+/// MTP は 1 台への要求を同時に 1 本しか処理せず、重なると端末が `ERROR_BUSY` を返す
+/// （プールのセッションが 2 本あれば、一覧と転送は並びうる）。重なりは短いので、待ってやり直せば通る。
+/// 待ちの合計に上限を置く——拒まれ続けるならそのまま返す。
+const BUSY_RETRY_DELAYS: [Duration; 5] = [Duration::from_millis(200); 5];
+
+fn is_busy(e: &windows::core::Error) -> bool {
+    e.code() == win32(ERROR_BUSY)
+}
+
+/// **読み取り系（やり直しても何も変えない呼び出し）だけ**を、`ERROR_BUSY` のあいだ
+/// [`BUSY_RETRY_DELAYS`] で待ってやり直す。書き込み（作成・書き込み・確定・改名・削除）には
+/// 使わない——接続型 FS の契約どおり、書き込みの再試行は呼び出し側が明示する。
+fn retry_busy<T>(
+    what: &str,
+    op: impl FnMut() -> windows::core::Result<T>,
+) -> windows::core::Result<T> {
+    retry_busy_with(what, &BUSY_RETRY_DELAYS, std::thread::sleep, op)
+}
+
+/// [`retry_busy`] の本体（待ち方をテストで差し替える）。
+fn retry_busy_with<T>(
+    what: &str,
+    delays: &[Duration],
+    mut sleep: impl FnMut(Duration),
+    mut op: impl FnMut() -> windows::core::Result<T>,
+) -> windows::core::Result<T> {
+    let mut delays = delays.iter();
+    loop {
+        match op() {
+            Err(e) if is_busy(&e) => match delays.next() {
+                Some(&delay) => {
+                    log::debug!("WPD {what}: device busy, retrying in {delay:?}");
+                    sleep(delay);
+                }
+                None => {
+                    log::warn!("WPD {what}: device still busy after retries");
+                    return Err(e);
+                }
+            },
+            other => return other,
+        }
+    }
+}
+
+/// [`WpdSession::read_error`] の本体。`name` はデバイス名。
+fn read_error_of(e: windows::core::Error, name: &str) -> AppError {
+    if is_busy(&e) {
+        return AppError::DeviceBusy(name.to_string());
+    }
+    map_hresult(e)
+}
+
 /// 切断を示す HRESULT か（ケーブルを抜いた・端末がロックで応答を止めた）。
 fn is_disconnect(code: HRESULT) -> bool {
     code == E_WPD_DEVICE_NOT_OPEN
@@ -933,6 +1012,81 @@ fn open_error(e: windows::core::Error, name: &str) -> AppError {
 mod tests {
     use super::*;
     use crate::domain::connection_provider::is_disconnect_io_error;
+
+    /// `codes` を順に返す呼び出しを `retry_busy_with` に通し、結果・呼ばれた回数・待った間隔を返す。
+    fn run_retry(codes: &[HRESULT]) -> (windows::core::Result<u32>, usize, Vec<Duration>) {
+        let mut calls = 0usize;
+        let mut slept = Vec::new();
+        let result = retry_busy_with(
+            "test",
+            &BUSY_RETRY_DELAYS,
+            |d| slept.push(d),
+            || {
+                let code = codes.get(calls).copied().unwrap_or(HRESULT(0));
+                calls += 1;
+                if code.is_err() {
+                    Err(windows::core::Error::from_hresult(code))
+                } else {
+                    Ok(7)
+                }
+            },
+        );
+        (result, calls, slept)
+    }
+
+    /// 占有中で拒まれても、待ってやり直せば通る（#2759）。
+    #[test]
+    fn busy_is_retried_then_succeeds() {
+        let busy = win32(ERROR_BUSY);
+        let (result, calls, slept) = run_retry(&[busy, busy]);
+        assert_eq!(result.unwrap(), 7);
+        assert_eq!(calls, 3);
+        assert_eq!(slept, BUSY_RETRY_DELAYS[..2].to_vec());
+    }
+
+    /// 拒まれ続けたら、待ちの上限で `ERROR_BUSY` のまま返す（いつまでも待たない）。
+    #[test]
+    fn busy_gives_up_after_limit() {
+        let busy = win32(ERROR_BUSY);
+        let (result, calls, slept) = run_retry(&[busy; 20]);
+        assert_eq!(result.unwrap_err().code(), busy);
+        assert_eq!(calls, BUSY_RETRY_DELAYS.len() + 1);
+        assert_eq!(slept, BUSY_RETRY_DELAYS.to_vec());
+        let total: Duration = slept.iter().sum();
+        assert!(total <= Duration::from_secs(1), "{total:?}");
+    }
+
+    /// 占有中以外のエラーはやり直さず、待たずに返す（不在・切断はそのまま上の層の判定へ）。
+    #[test]
+    fn other_errors_are_not_retried() {
+        for code in [
+            win32(ERROR_NOT_FOUND),
+            win32(ERROR_DEVICE_UNREACHABLE),
+            E_WPD_DEVICE_NOT_OPEN,
+            E_ACCESSDENIED,
+        ] {
+            let (result, calls, slept) = run_retry(&[code]);
+            assert_eq!(result.unwrap_err().code(), code);
+            assert_eq!(calls, 1, "{code:?}");
+            assert!(slept.is_empty(), "{code:?}");
+        }
+    }
+
+    /// 待っても占有中のままの読み取りは `DeviceBusy`（転送中の案内）。それ以外は従来の写像のまま
+    /// （#2759）。
+    #[test]
+    fn busy_read_maps_to_device_busy() {
+        let read = |code| read_error_of(windows::core::Error::from_hresult(code), "Pixel 8");
+        let err = read(win32(ERROR_BUSY));
+        assert!(matches!(&err, AppError::DeviceBusy(n) if n == "Pixel 8"), "{err:?}");
+        let err = read(win32(ERROR_NOT_FOUND));
+        assert!(matches!(err, AppError::PathNotFound(_)), "{err:?}");
+        let err = read(win32(ERROR_DEVICE_UNREACHABLE));
+        assert!(
+            crate::domain::connection_provider::is_disconnect_io_error(&err),
+            "{err:?}"
+        );
+    }
 
     /// ケーブル抜去で返る HRESULT は再接続判定（`is_disconnect_io_error`）に乗る。
     #[test]
@@ -1175,21 +1329,23 @@ mod tests {
         drop(session);
     }
 
-    /// 実機（`#[ignore]`）: 同じ端末へ 2 本のセッションから要求を重ねたとき、どの組み合わせが
-    /// `ERROR_BUSY` になり、拒まれる状態がどれだけ続くかを測って表示する（#2759）。
-    /// `--test-threads=1 --nocapture` で回す。
+    /// 実機（`#[ignore]`）: 同じ端末へ 2 本のセッションから要求を重ねる（#2759）。
+    ///
+    /// 実機 A208SH での実測（wpd.md §10）:
+    ///
+    /// - ダウンロードの読み始めの直後に出した一覧は `ERROR_BUSY` で拒まれ、200ms 待つと通る
+    ///   → やり直しで通る。
+    /// - ダウンロードのストリームを開いたまま読むのを止めていると、別セッションのダウンロード開始は
+    ///   拒まれ続ける → 待ちの上限の後に `DeviceBusy`。メタデータ（`GetValues`）は通る。
+    /// - 一覧どうしを並べても拒まれない。
+    ///
+    /// 端末のストレージ直下に `nextfiler-busy-test-<時刻>` を作り、最後に消す。
+    /// `--test-threads=1` で回す。
     #[test]
     #[ignore]
-    fn live_busy_probe() {
-        use std::sync::atomic::{AtomicBool, Ordering};
+    fn live_busy_is_retried_or_reported() {
         use std::time::Instant;
 
-        let devices = enumerate_devices().unwrap();
-        let Some(device) = devices.first().cloned() else {
-            eprintln!("WPD device not connected; skipped");
-            return;
-        };
-        let pnp_id = device.pnp_id.clone();
         // 各セッションは同時に 1 スレッドからしか使わない（スコープ付きスレッドへ借用で渡すため）。
         struct Probe(WpdSession);
         // SAFETY: FTM のデバイス（モジュール doc）。同じセッションを並行には呼ばない。
@@ -1200,12 +1356,18 @@ mod tests {
                 &self.0
             }
         }
-        let open = || Probe(WpdSession::open(&pnp_id, "live").unwrap());
+
+        let devices = enumerate_devices().unwrap();
+        let Some(device) = devices.first().cloned() else {
+            eprintln!("WPD device not connected; skipped");
+            return;
+        };
+        let open = || Probe(WpdSession::open(&device.pnp_id, "live").unwrap());
         let s1 = open();
         let s2 = open();
         let storage = s1.children(ROOT_ID).unwrap()[0].id.clone();
         for leftover in s1.children(&storage).unwrap() {
-            if leftover.name.starts_with("nextfiler-busy-probe-") {
+            if leftover.name.starts_with("nextfiler-busy-test-") {
                 s1.delete(&leftover.id).unwrap();
             }
         }
@@ -1214,150 +1376,62 @@ mod tests {
             .unwrap()
             .as_secs();
         let folder = s1
-            .create_folder(&storage, &format!("nextfiler-busy-probe-{stamp}"))
+            .create_folder(&storage, &format!("nextfiler-busy-test-{stamp}"))
             .unwrap();
-        let body: Vec<u8> = (0..16_000_000u32).map(|i| (i % 251) as u8).collect();
-        let started = Instant::now();
-        let mut up = s1.begin_upload(&folder, "big.bin", body.len() as u64).unwrap();
+        let body: Vec<u8> = (0..5_000_000u32).map(|i| (i % 251) as u8).collect();
+        let mut up = s1.begin_upload(&folder, "data.bin", body.len() as u64).unwrap();
         for chunk in body.chunks(up.buffer_size()) {
             up.write_all(chunk).unwrap();
         }
         let file = up.commit().unwrap();
-        eprintln!("upload 16MB: {:?}", started.elapsed());
-        let short = |r: Result<String, AppError>| match r {
-            Ok(s) => format!("ok {s}"),
-            Err(e) => format!("ERR {e:?}"),
-        };
 
-        // a: s1 でダウンロードを開いて 1 チャンク読んだまま止め、s2 から読む・開く。
+        // 読み始めの直後に出した一覧は、拒まれても待ってやり直して通る。
+        let (opened_tx, opened_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let reader = scope.spawn(|| {
+                let mut download = s1.open_download(&file).unwrap();
+                let mut buf = vec![0u8; 65536];
+                download.read(&mut buf).unwrap();
+                opened_tx.send(()).unwrap();
+                while download.read(&mut buf).unwrap() > 0 {}
+            });
+            opened_rx.recv().unwrap();
+            let t = Instant::now();
+            let listed = s2.children(&folder);
+            let waited = t.elapsed();
+            reader.join().unwrap();
+            eprintln!("children right after a download started: {waited:?}");
+            assert_eq!(listed.unwrap().len(), 1);
+            // 重なりを作れていたこと（即答なら、やり直しの経路を通っていない）。
+            assert!(waited >= BUSY_RETRY_DELAYS[0], "{waited:?}");
+        });
+
+        // 読むのを止めたストリームがあると、2 本目のダウンロード開始は拒まれ続けて DeviceBusy。
         {
             let mut download = s1.open_download(&file).unwrap();
             let mut buf = vec![0u8; 65536];
             download.read(&mut buf).unwrap();
             let t = Instant::now();
-            let listed = s2.children(&folder).map(|c| format!("{} items", c.len()));
-            eprintln!("a children: {} in {:?}", short(listed), t.elapsed());
-            let t = Instant::now();
-            let stat = s2.object(&file).map(|o| o.name);
-            eprintln!("a object: {} in {:?}", short(stat), t.elapsed());
-            let t = Instant::now();
-            let second = s2.open_download(&file).map(|_| "opened".to_string());
-            eprintln!("a open_download: {} in {:?}", short(second), t.elapsed());
-            let t = Instant::now();
-            let third = WpdSession::open(&pnp_id, "live").map(|_| "opened".to_string());
-            eprintln!("a open session: {} in {:?}", short(third), t.elapsed());
-            let t = Instant::now();
-            let same = s1.children(&folder).map(|c| format!("{} items", c.len()));
-            eprintln!("a same-session children: {} in {:?}", short(same), t.elapsed());
-            // 開いたまま止めたストリームを読み切れるか。
-            let mut total = 65536usize;
-            loop {
-                match download.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => total += n,
-                    Err(e) => {
-                        eprintln!("a resume read failed after {total}: {e}");
-                        break;
-                    }
-                }
-            }
-            eprintln!("a resumed read total {total}");
+            let err = s2.open_download(&file).map(|_| ()).unwrap_err();
+            let waited = t.elapsed();
+            eprintln!("second download with a paused one: {err:?} after {waited:?}");
+            assert!(matches!(&err, AppError::DeviceBusy(n) if n == "live"), "{err:?}");
+            let total: Duration = BUSY_RETRY_DELAYS.iter().sum();
+            assert!(waited >= total, "{waited:?}");
+            assert_eq!(s2.object(&file).unwrap().name, "data.bin");
         }
 
-        // 一覧を回し続けて、成功・失敗の数と、失敗が続いた最長の時間を測る。
-        fn hammer(
-            session: &WpdSession,
-            parent: &str,
-            stop: &AtomicBool,
-        ) -> (usize, usize, Duration, Vec<String>) {
-            let (mut ok, mut err) = (0, 0);
-            let mut streak_start: Option<Instant> = None;
-            let mut longest = Duration::ZERO;
-            let mut kinds = Vec::new();
-            while !stop.load(Ordering::Relaxed) {
-                match session.children(parent) {
-                    Ok(_) => {
-                        ok += 1;
-                        if let Some(s) = streak_start.take() {
-                            longest = longest.max(s.elapsed());
-                        }
-                    }
-                    Err(e) => {
-                        err += 1;
-                        streak_start.get_or_insert_with(Instant::now);
-                        let k = format!("{e:?}");
-                        if !kinds.contains(&k) {
-                            kinds.push(k);
-                        }
-                    }
-                }
+        // 一覧どうしは並べても失敗しない。
+        let list = |s: &Probe| {
+            for _ in 0..200 {
+                s.children(&storage).unwrap();
             }
-            if let Some(s) = streak_start {
-                longest = longest.max(s.elapsed());
-            }
-            (ok, err, longest, kinds)
-        }
-
-        // b: s1 がダウンロードを読み続ける間、s2 が一覧を回す。
-        let stop = AtomicBool::new(false);
+        };
         std::thread::scope(|scope| {
-            let lister = scope.spawn(|| hammer(&s2, &folder, &stop));
-            let t = Instant::now();
-            let mut download = s1.open_download(&file).unwrap();
-            let mut buf = vec![0u8; 65536];
-            let mut total = 0usize;
-            let mut read_errors = Vec::new();
-            loop {
-                match download.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => total += n,
-                    Err(e) => {
-                        read_errors.push(e.to_string());
-                        break;
-                    }
-                }
-            }
-            drop(download);
-            stop.store(true, Ordering::Relaxed);
-            let (ok, err, longest, kinds) = lister.join().unwrap();
-            eprintln!(
-                "b download {total} bytes in {:?} (errors {read_errors:?}); \
-                 lister ok {ok} err {err} longest-busy {longest:?} kinds {kinds:?}",
-                t.elapsed()
-            );
-        });
-
-        // c: s1 でダウンロードを開いたまま、s2 へアップロードする（端末内コピーの形）。
-        {
-            let t = Instant::now();
-            let result = (|| -> Result<String, AppError> {
-                let mut download = s1.open_download(&file)?;
-                let mut up = s2.begin_upload(&folder, "copy.bin", body.len() as u64)?;
-                let mut buf = vec![0u8; up.buffer_size()];
-                loop {
-                    let n = download.read(&mut buf).map_err(AppError::Io)?;
-                    if n == 0 {
-                        break;
-                    }
-                    up.write_all(&buf[..n]).map_err(AppError::Io)?;
-                }
-                drop(download);
-                up.commit()
-            })();
-            eprintln!("c same-device copy: {} in {:?}", short(result), t.elapsed());
-        }
-
-        // d: 2 本のセッションで同じフォルダーの一覧を同時に回す。
-        stop.store(false, Ordering::Relaxed);
-        std::thread::scope(|scope| {
-            let a = scope.spawn(|| hammer(&s1, &storage, &stop));
-            let b = scope.spawn(|| hammer(&s2, &storage, &stop));
-            std::thread::sleep(Duration::from_secs(5));
-            stop.store(true, Ordering::Relaxed);
-            for h in [a, b] {
-                let (ok, err, longest, kinds) = h.join().unwrap();
-                eprintln!("d lister ok {ok} err {err} longest-busy {longest:?} kinds {kinds:?}");
-            }
+            let a = scope.spawn(|| list(&s1));
+            let b = scope.spawn(|| list(&s2));
+            a.join().unwrap();
+            b.join().unwrap();
         });
 
         s1.delete(&folder).unwrap();
