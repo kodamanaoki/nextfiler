@@ -428,13 +428,15 @@ mod tests {
         }
     }
 
-    /// 権限不足・不在はそのフォルダー固有なので打ち切らない。
+    /// 権限不足・不在はそのフォルダー固有なので打ち切らない。転送中で読めないデバイス
+    /// （#2759）も、接続は生きていて転送が終われば通るので打ち切らない。
     #[test]
     fn folder_specific_errors_do_not_stop_the_rest() {
         for err in [
             AppError::PermissionDenied("/home/a".into()),
             AppError::PathNotFound("/home/a".into()),
             AppError::Io(std::io::Error::from(ErrorKind::NotFound)),
+            AppError::DeviceBusy("Pixel 8".into()),
         ] {
             assert!(!is_connection_lost(&err), "{err:?}");
         }

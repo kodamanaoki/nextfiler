@@ -134,6 +134,17 @@ pub enum AppError {
     /// 再試行で通りうるのでトースト（`Recoverable`）。
     #[error("Device not responding: {0}")]
     DeviceUnresponsive(String),
+    /// `wpd://` のデバイスが別の転送の途中で、読み取り（一覧・メタデータ・ダウンロード開始）を
+    /// `ERROR_BUSY` で拒み、短い待ちのやり直しでも通らなかった（#2759）。`0` はデバイス名。
+    /// 実機で拒まれ続けたのは、読むのを止めたダウンロードのストリームがあるときの、別セッションの
+    /// ダウンロード開始（wpd.md §7.1）。
+    ///
+    /// [`AppError::DeviceUnresponsive`] と分けるのは、**利用者の次の一手が違う**から。
+    /// 端末は正常で、転送が終われば通る（抜き差しは要らない）。トースト（`Recoverable`）。
+    /// 切断ではないので [`is_connection_lost`](crate::domain::connection_provider::is_connection_lost)
+    /// には乗せない。
+    #[error("Device busy: {0}")]
+    DeviceBusy(String),
     #[error("Unauthorized: token is invalid or expired")]
     Unauthorized,
     /// このファイルシステムは切断／削除で無効化済み（#1593）。`0` は対象エンドポイント
@@ -1008,6 +1019,7 @@ impl AppError {
             AppError::ConnectionAmbiguous { .. } => "error-connection-ambiguous",
             AppError::DeviceNotConnected(_) => "error-device-not-connected",
             AppError::DeviceUnresponsive(_) => "error-device-unresponsive",
+            AppError::DeviceBusy(_) => "error-device-busy",
             AppError::Unauthorized => "error-unauthorized",
             AppError::FileSystemRetired(_) => "error-filesystem-retired",
             AppError::AuthorizationScopeInsufficient(_) => "error-scope-insufficient",
@@ -1189,6 +1201,7 @@ impl AppError {
             ],
             AppError::DeviceNotConnected(name) => vec![("name", name.clone().into())],
             AppError::DeviceUnresponsive(name) => vec![("name", name.clone().into())],
+            AppError::DeviceBusy(name) => vec![("name", name.clone().into())],
             // 専用キー `error-unauthorized` を持つので差し込む引数は無い（#1652）。以前は
             // `error-authentication` に固定文言 "Unauthorized" を差し込んでおり、ja でも
             // 「認証エラー: Unauthorized」と英語が漏れていた。
@@ -1389,6 +1402,8 @@ impl AppError {
             | AppError::DeviceNotConnected(_)
             // 占有中・応答なしのデバイスも、ロック解除や他アプリを閉じれば再試行で通る（#2760）。
             | AppError::DeviceUnresponsive(_)
+            // 別の転送の途中のデバイスは、転送が終われば再試行で通る（#2759）。
+            | AppError::DeviceBusy(_)
             | AppError::SplitPartsAmbiguous(_) => ErrorSeverity::Recoverable,
             _ => ErrorSeverity::Blocking,
         }
@@ -2037,6 +2052,22 @@ mod tests {
         assert_eq!(err.severity(), ErrorSeverity::Recoverable);
         for (locale, ftl) in LOCALES {
             let line = ftl_line(ftl, "error-device-unresponsive");
+            assert!(line.contains("{$name}"), "{locale}: {line}");
+        }
+    }
+
+    /// 転送中で読めないデバイスは応答なしとも別の文言で、名前を差し込んでトーストで出す（#2759）。
+    #[test]
+    fn device_busy_has_its_own_key_and_name_arg() {
+        let err = AppError::DeviceBusy("Pixel 8".into());
+        assert_eq!(err.message_key(), "error-device-busy");
+        assert_eq!(
+            err.message_args(),
+            vec![("name", ErrorDetail::Raw("Pixel 8".to_string()))]
+        );
+        assert_eq!(err.severity(), ErrorSeverity::Recoverable);
+        for (locale, ftl) in LOCALES {
+            let line = ftl_line(ftl, "error-device-busy");
             assert!(line.contains("{$name}"), "{locale}: {line}");
         }
     }
