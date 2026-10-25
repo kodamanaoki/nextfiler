@@ -563,7 +563,7 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 
 `WritableFileSystem` は書き込み系（作成・リネーム・削除・コピー/移動）に加え、FS ごとの差異を
 表す判定メソッドも持つ（`requires_create_before_write()` / `supports_native_transfer()` /
-`resolve_existing()` など）。ID ベースのクラウドとパスベースの FS の違いを、呼び出し側の
+`needs_source_closed_before_write()` / `resolve_existing()` など）。ID ベースのクラウドとパスベースの FS の違いを、呼び出し側の
 `matches!` ではなくこの既定値つきメソッドで吸収する。
 
 ---

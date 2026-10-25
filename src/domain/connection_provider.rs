@@ -399,6 +399,16 @@ pub trait ConnectionProvider: Send + Sync + 'static {
     fn supports_native_transfer(&self) -> bool {
         false
     }
+
+    /// 同一インスタンスの中で運ぶとき、出所の読み取りを閉じてからでないと書き込みを
+    /// 始められないか（#2796）。
+    ///
+    /// **既定 `false`**。真を返すと、共通層のストリーミング転送は出所を一時ファイルへ読み切り、
+    /// 読み取りを閉じてから宛先を開く。1 台への要求を 1 本ずつしか受けない端末（WPD）が、
+    /// ダウンロードを開いたままの書き込み開始・改名（上書きの退避）を `ERROR_BUSY` で拒むため。
+    fn needs_source_closed_before_write(&self) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]

@@ -2836,6 +2836,19 @@ pub trait WritableFileSystem: Send + Sync {
         true
     }
 
+    /// Whether, when carrying a file within the same instance
+    /// ([`is_same_filesystem`]), the source read must be closed before the write
+    /// can start (#2796).
+    ///
+    /// Default `false`. When `true`, the streaming transfer first reads the whole
+    /// source into a temporary file and drops the reader before opening the
+    /// destination. WPD accepts only one request per device at a time and rejects
+    /// `begin_upload` / renames (the set-aside rename of an overwrite) with
+    /// `ERROR_BUSY` while a download stream is still open.
+    fn needs_source_closed_before_write(&self) -> bool {
+        false
+    }
+
     /// Whether a native [`move_items`](Self::move_items) of `srcs` into `dest`
     /// rewrites the data (copy then delete) instead of relinking it in place
     /// (#2621).

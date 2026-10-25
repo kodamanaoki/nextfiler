@@ -443,4 +443,79 @@ mod tests {
             .unwrap();
         assert!(!fs.try_exists(Path::new(&dir)).unwrap());
     }
+
+    /// 実機（`#[ignore]`）: 同じ端末の中のコピー（#2796）を、ジョブと同じストリーミング経路
+    /// （`cross_fs_copy_items`）で新規・上書きの 2 回流す。出所を読み切らずに流すと、
+    /// ダウンロードを開いたままの `begin_upload`（上書きは退避の改名）が `ERROR_BUSY` で拒まれる。
+    #[test]
+    #[ignore]
+    fn live_copy_within_device_through_streaming() {
+        use crate::application::job_manager::cross_fs_copy_items;
+        use crate::domain::file_system::collect_directory;
+        use crate::domain::job_ui::{ConflictResolver, OverwriteChoice};
+        use crate::tests::mocks::FixedChoiceDelegate;
+        use std::io::{Read, Write};
+        use std::path::{Path, PathBuf};
+
+        let Some(entry) = connected_devices().into_iter().next() else {
+            eprintln!("WPD device not connected; skipped");
+            return;
+        };
+        let devices = WpdDevices::new();
+        let fs = devices.resolve(&entry.name).unwrap();
+        let w = fs.as_writable().unwrap();
+        let storages = collect_directory(fs.as_ref(), Path::new("/")).unwrap();
+        let storage = format!("/{}", storages[0].name);
+        let dir = format!("{storage}/nextfiler-live-copy-test");
+        if fs.try_exists(Path::new(&dir)).unwrap() {
+            w.delete_items_permanently(&[PathBuf::from(&dir)], None, None, None, None)
+                .unwrap();
+        }
+        w.create_dir(Path::new(&storage), "nextfiler-live-copy-test", None)
+            .unwrap();
+        w.create_dir(Path::new(&dir), "dest", None).unwrap();
+        let src = PathBuf::from(format!("{dir}/data.bin"));
+        let body: Vec<u8> = (0..1_048_576u32).map(|i| (i % 251) as u8).collect();
+        let mut writer = w
+            .open_write(&src, Some(body.len() as u64), None, None)
+            .unwrap();
+        writer.write_all(&body).unwrap();
+        writer.flush().unwrap();
+        drop(writer);
+
+        let dest_dir = PathBuf::from(format!("{dir}/dest"));
+        let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
+        for round in ["new", "overwrite"] {
+            let t = std::time::Instant::now();
+            let mut conflict = ConflictResolver::new(&ui, false);
+            let (_, _, result) = cross_fs_copy_items(
+                vec![src.clone()],
+                None,
+                None,
+                fs.clone(),
+                dest_dir.clone(),
+                fs.clone(),
+                &|_| {},
+                None,
+                &mut conflict,
+                false,
+                None,
+                None,
+            );
+            eprintln!("{round}: {result:?} ({:?})", t.elapsed());
+            result.unwrap();
+            let listed = collect_directory(fs.as_ref(), &dest_dir).unwrap();
+            assert_eq!(listed.len(), 1, "{round}: {listed:?}");
+            assert_eq!(listed[0].name, "data.bin");
+            assert_eq!(listed[0].size, body.len() as u64);
+        }
+        let mut copied = Vec::new();
+        fs.open_read(Path::new(&format!("{dir}/dest/data.bin")))
+            .unwrap()
+            .read_to_end(&mut copied)
+            .unwrap();
+        assert_eq!(copied, body);
+        w.delete_items_permanently(&[PathBuf::from(&dir)], None, None, None, None)
+            .unwrap();
+    }
 }

@@ -137,6 +137,8 @@ pub struct MockConnectionProvider {
     remote: MockRemote,
     /// 排他的作成を宣言するか（既定 false）。true のとき `create_file` も既存を拒否する。
     exclusive_create: bool,
+    /// 同一インスタンス内の転送で出所を先に閉じることを宣言するか（既定 false。#2796）。
+    needs_source_closed: bool,
 }
 
 impl MockConnectionProvider {
@@ -144,7 +146,14 @@ impl MockConnectionProvider {
         Self {
             remote,
             exclusive_create: false,
+            needs_source_closed: false,
         }
+    }
+
+    /// `needs_source_closed_before_write` を宣言する provider にする（WPD 相当。#2796）。
+    pub fn with_needs_source_closed_before_write(mut self) -> Self {
+        self.needs_source_closed = true;
+        self
     }
 
     /// 排他的作成を宣言し、`create_file` も既存を拒否する provider にする（宣言と実装を一致させる）。
@@ -279,6 +288,10 @@ impl ConnectionProvider for MockConnectionProvider {
 
     fn supports_exclusive_create(&self) -> bool {
         self.exclusive_create
+    }
+
+    fn needs_source_closed_before_write(&self) -> bool {
+        self.needs_source_closed
     }
 
     fn rename(

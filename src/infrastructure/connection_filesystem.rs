@@ -215,6 +215,10 @@ impl<P: ConnectionProvider> WritableFileSystem for ConnectionFileSystem<P> {
         self.pool.provider().supports_native_transfer()
     }
 
+    fn needs_source_closed_before_write(&self) -> bool {
+        self.pool.provider().needs_source_closed_before_write()
+    }
+
     fn create_file(
         &self,
         parent_path: &Path,
@@ -782,6 +786,22 @@ mod tests {
         let err = fs.create_file(Path::new("/"), "a.txt", None).unwrap_err();
         assert!(matches!(err, AppError::AlreadyExists(_)), "got {err:?}");
         assert_eq!(remote.read_file("/a.txt").unwrap(), b"keep");
+    }
+
+    /// `needs_source_closed_before_write` は provider へ委譲される（#2796）。既定の mock は false、
+    /// 宣言した mock は true。委譲の override を消す（trait 既定の false に戻る）か、固定値を返すと落ちる。
+    #[test]
+    fn needs_source_closed_before_write_is_delegated_to_the_provider() {
+        let fs = fs_with(MockRemote::with_dirs(&["/"]));
+        assert!(!fs.needs_source_closed_before_write());
+
+        let fs = ConnectionFileSystem::new(ConnectionPool::new(
+            MockConnectionProvider::new(MockRemote::with_dirs(&["/"]))
+                .with_needs_source_closed_before_write(),
+            profile(),
+            None,
+        ));
+        assert!(fs.needs_source_closed_before_write());
     }
 
     #[test]
