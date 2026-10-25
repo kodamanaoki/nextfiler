@@ -174,7 +174,8 @@ pub struct Binding {
     pub command: usize,
     /// 横取りの 5 レーン（`intercept_*_in_view`）のうち vkey 単位の 4 本（無修飾・`Shift`・
     /// `Ctrl`・`Alt`）が `scope` を見るか（#1351）。残る完全一致レーン（`intercept_exact_in_view`）
-    /// はこの値に依らず、常に chord と `scope` の完全一致で引く。
+    /// はこの値に依らず、常に chord の完全一致を `scope` 専用 → `Any` の順で引く
+    /// （`lookup_exact`）。
     ///
     /// 既定表と平らな `[keybindings]` は `false`（レーンは vkey 単位で scope を見ない——ツリーで
     /// `List` 専用の `Space` / `Home` を握り潰す現行挙動）。`[keybindings.list]` /

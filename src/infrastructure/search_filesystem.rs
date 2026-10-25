@@ -1564,8 +1564,8 @@ impl crate::domain::live_search::LiveSearchFileSystem for SearchFileSystem {
 // ─── 検索バックエンドレジストリ（#886）────────────────────────────────────────
 
 /// 既定の検索バックエンド。基底フォルダー配下を深さ優先で再帰走査し、[`SearchQuery`] の
-/// 全条件（名前・種類・更新日時・サイズ・属性・内容・空フォルダー・タグ・除外。`in:` の複数起点は
-/// `local_search_roots` が起点へ解く）で照合する現行実装（[`SearchFileSystem`]）を供給する。
+/// 全条件（照合の正典は `ItemFilter`。`in:` の複数起点は `local_search_roots` が起点へ解く）で
+/// 照合する現行実装（[`SearchFileSystem`]）を供給する。
 ///
 /// 能力: 基底は**絶対ローカルフォルダー**（`VirtualPath::Physical` かつ `is_absolute()`）のみ。
 /// `is_absolute()` は疑似ルート（`onedrive-root://` 等の `://` 入り `Physical`）と相対パス
@@ -1724,7 +1724,7 @@ impl SearchBackendProvider for CloudSearchBackend {
 ///
 /// **再帰走査だけ**で集める（[`SearchFileSystem::new`]）。接続型 FS はサーバーサイド検索 API を
 /// 持たない（`as_searchable` が無い）ので、選択肢が走査一択になる。起点は基底 FS の境界表記
-/// （`to_fs_path()`＝サーバー上のパス）で、子は列挙が返した `FileItem.path` をそのまま辿る。
+/// （`to_fs_path()`＝FS へ渡す境界パス。名前のパスとは限らない——MEGA はハンドルの連鎖）で、子は列挙が返した `FileItem.path` をそのまま辿る。
 ///
 /// 能力:
 /// - **基底**: [`VirtualPath::is_cloud`] ではなく [`VirtualPath::is_connection`] が真のもの。
@@ -1843,7 +1843,7 @@ fn is_recycle_bin_shell_base(base: &VirtualPath) -> bool {
 
 impl SearchBackendProvider for RecycleBinSearchBackend {
     /// 基底がごみ箱そのもの（ルート）なら引き受ける。配下は受けない（理由は
-    /// [`is_recycle_bin_shell_base`]）。**クエリ条件はここで見ない**——
+    /// `is_recycle_bin_shell_base`）。**クエリ条件はここで見ない**——
     /// 可否は基底 FS の能力宣言が決めるので、条件で外すと同じ判断が 2 箇所に載る。
     fn supports(&self, base: &VirtualPath, _query: &SearchQuery) -> bool {
         is_recycle_bin_shell_base(base)

@@ -133,8 +133,8 @@ impl FilePropertiesController {
     }
 
     /// 属性変更ダイアログ（A キー, #939）。複数選択したローカル項目の属性（読み取り専用/隠し/
-    /// システム/アーカイブ/インデックス対象外/圧縮/暗号化、#1464）を 3 状態で一括変更する。属性を持たない FS（クラウド/アーカイブ）では
-    /// toast で通知して開かない。
+    /// システム/アーカイブ/インデックス対象外/圧縮/暗号化、#1464）を 3 状態で一括変更する。
+    /// 属性を持たない FS（クラウド/アーカイブ）では toast で通知して開かない。
     pub fn handle_show_properties(state: &mut WindowState, pane_index: usize, window: HWND) {
         let Some((active_fs, items)) = Self::collect_targets(state, pane_index) else {
             LayoutController::restore_focus(state);
