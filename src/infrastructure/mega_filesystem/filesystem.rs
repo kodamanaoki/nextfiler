@@ -1347,6 +1347,10 @@ impl WritableFileSystem for MegaFileSystem {
         }
     }
 
+    // `remove_empty_dir`（#2029）は実装しない（#2785）。`d` も、ごみ箱への `m` も配下ごと動くので
+    // 「空でなければ失敗する」を満たせない。階層を畳んで移動の後始末は既定の `Unsupported` で何も
+    // せず、空になった出所フォルダーは残る（Google Drive・Dropbox・Graph と同じ扱い）。
+
     /// 削除物は**ごみ箱へ移す**。項目ごとに復元の鍵（削除時の正規の連鎖。#2756）を返す。
     fn delete_items(
         &self,
