@@ -469,12 +469,13 @@ pub struct JobContext<'a> {
   - **同じインスタンスの中で運ぶとき、出所を読み切ってから宛先を開く FS がある**（#2796）。
     `WritableFileSystem::needs_source_closed_before_write()`（既定 `false`）が真で、出所と宛先が
     同一インスタンス（`is_same_filesystem`）なら、`copy_one_item` は `open_read` の直後に出所を
-    一時ファイル（`source_spool::spool_source`）へ読み切って読み取りを閉じ、それから
+    一時ファイル（`application/source_spool.rs` の `spool_source`）へ読み切って読み取りを閉じ、それから
     `create_file` / `open_write` へ進む。サイズヒントは読み切った実長。WPD は 1 台への要求を
     1 本ずつしか受けず、ダウンロードを開いたままの書き込み開始・改名（上書きの退避）を
     `ERROR_BUSY` で拒むため（[WPD 仕様](../specs/filesystem/wpd.md) §10）。進捗は 1 本のバーで、
     分母を実長の 2 倍にして前半を読み切り・後半を書き込みに充てる。別インスタンスへの転送は
-    従来どおり読みながら書く。
+    従来どおり読みながら書く。分割・結合（`file_split.rs`）も同じ判定で、分割は出所を、結合は全パートを
+    1 本の一時ファイルへ読み切ってから書き込みを開き、実際に書く長さを申告する（#2800）。
   - **同じ保存先の中で、衝突の相手が出所そのものなら尋ねずに Skip にする**（#2796 / #2801）。
     `copy_one_item` は、出所と宛先が同じ保存先（`is_same_store`）で、既存の `canonicalize_path` が
     出所と一致する項目を、競合を尋ねる前に（［上書き］／［両方残す］の答えや無人モードの方針より先に）

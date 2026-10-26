@@ -45,6 +45,7 @@ pub mod rename_tokens;
 pub mod roles_updater;
 pub mod smart_paste;
 pub mod smb_connection_service;
+pub(crate) mod source_spool;
 pub mod subtree_mask;
 pub mod tab_decoration_manager;
 pub mod tag_follow;

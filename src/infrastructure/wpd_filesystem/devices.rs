@@ -518,4 +518,79 @@ mod tests {
         w.delete_items_permanently(&[PathBuf::from(&dir)], None, None, None, None)
             .unwrap();
     }
+
+    /// 実機（`#[ignore]`）: 同じ端末の中の分割・結合（#2800）を、ジョブと同じ
+    /// `file_split::split_file` / `join_files` で流す。出所を読みながらパートを書く（分割）・
+    /// 出力を開いたままパートを読む（結合）と `ERROR_BUSY` で拒まれる。300 KiB ずつに分けるので
+    /// 最後のパートは端数（申告した長さより短く書くと確定しない）。
+    #[test]
+    #[ignore]
+    fn live_split_join_within_device() {
+        use crate::application::file_split::{join_files, split_file};
+        use crate::domain::file_system::collect_directory;
+        use std::io::{Read, Write};
+        use std::path::{Path, PathBuf};
+
+        let Some(entry) = connected_devices().into_iter().next() else {
+            eprintln!("WPD device not connected; skipped");
+            return;
+        };
+        let devices = WpdDevices::new();
+        let fs = devices.resolve(&entry.name).unwrap();
+        let w = fs.as_writable().unwrap();
+        let storages = collect_directory(fs.as_ref(), Path::new("/")).unwrap();
+        let storage = format!("/{}", storages[0].name);
+        let dir = format!("{storage}/nextfiler-live-split-test");
+        if fs.try_exists(Path::new(&dir)).unwrap() {
+            w.delete_items_permanently(&[PathBuf::from(&dir)], None, None, None, None)
+                .unwrap();
+        }
+        w.create_dir(Path::new(&storage), "nextfiler-live-split-test", None)
+            .unwrap();
+        let src = PathBuf::from(format!("{dir}/data.bin"));
+        let body: Vec<u8> = (0..1_048_576u32).map(|i| (i % 251) as u8).collect();
+        let mut writer = w
+            .open_write(&src, Some(body.len() as u64), None, None)
+            .unwrap();
+        writer.write_all(&body).unwrap();
+        writer.flush().unwrap();
+        drop(writer);
+
+        let t = std::time::Instant::now();
+        let parts = split_file(
+            fs.as_ref(),
+            &src,
+            "data.bin",
+            Path::new(&dir),
+            body.len() as u64,
+            300 * 1024,
+            "300 KiB",
+            None,
+            None,
+        );
+        eprintln!("split: {parts:?} ({:?})", t.elapsed());
+        assert_eq!(parts.unwrap().len(), 4);
+
+        // 元のファイルを退けてから、同じフォルダーで結合する（出力名の衝突を避ける）。
+        w.rename(&src, "original.bin", None).unwrap();
+        let t = std::time::Instant::now();
+        let joined = join_files(
+            fs.as_ref(),
+            "data.bin.001",
+            Path::new(&dir),
+            "data.bin",
+            None,
+            None,
+        );
+        eprintln!("join: {joined:?} ({:?})", t.elapsed());
+        let joined = joined.unwrap();
+        let mut back = Vec::new();
+        fs.open_read(&joined)
+            .unwrap()
+            .read_to_end(&mut back)
+            .unwrap();
+        assert_eq!(back, body);
+        w.delete_items_permanently(&[PathBuf::from(&dir)], None, None, None, None)
+            .unwrap();
+    }
 }
