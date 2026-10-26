@@ -121,7 +121,13 @@ pub mod glyph {
     // **Segoe MDL2 Assets にも在るコードポイントだけを使う。** Windows 10 では
     // [`icon_face`](super::icon_face) が MDL2 へ落ちるため、Fluent にしか無いグリフ
     // （`PageAdd` U+EA1A・`FolderSearch` U+EE1A など）は空白になる。
-    // `registry_glyphs_exist_in_both_icon_fonts` が両フォントで見張る。
+    // `registry_glyphs_exist_in_both_icon_fonts` が両フォントで見張るが、測れるのは**テストを
+    // 流した機に入っている MDL2**（開発機は Windows 11 同梱版）までで、Windows 10 同梱の旧版に
+    // 同じグリフが在ることは実測していない。
+    //
+    // 右クリックメニューが同じコマンドへ既に絵を当てているもの（属性の変更＝[`PROPERTIES`]、
+    // エクスプローラーで開く＝[`FOLDER`]、ごみ箱を空にする＝[`DELETE`]）は、それに合わせて
+    // 新しい定数を作らない。メニューとバーで同じコマンドの絵が食い違わないようにするため。
 
     /// 元に戻す（`Undo`）。[`RESTORE`] と同じ絵柄——ごみ箱からの復元も「元に戻す」の一種で、
     /// 右クリックメニュー（#678）が既にこの絵を使っている。
@@ -182,16 +188,10 @@ pub mod glyph {
     pub const MAP_DRIVE: u16 = 0xE8CE;
     /// ネットワークドライブの切断（`DisconnectDrive`）。[`MAP_DRIVE`] と対。
     pub const DISCONNECT_DRIVE: u16 = 0xE8CD;
-    /// エクスプローラーで開く（`FileExplorer`）。
-    pub const EXPLORER: u16 = 0xEC50;
     /// ユーザーコマンド（`LightningBolt`）。
     pub const USER_COMMANDS: u16 = 0xE945;
     /// タグを付ける（`Tag`）。
     pub const TAG: u16 = 0xE8EC;
-    /// ごみ箱を空にする（`Broom`）。
-    ///
-    /// [`DELETE`]（ごみ箱の絵）を使い回さないのは、同じバーに「削除」が並ぶため。
-    pub const EMPTY_TRASH: u16 = 0xEA99;
     /// 登録フォルダーの一覧（`FavoriteList`）。[`FAVORITE_FOLDER`] と対。
     pub const FAVORITE_LIST: u16 = 0xE728;
     /// タブの一覧（`TaskView`）。

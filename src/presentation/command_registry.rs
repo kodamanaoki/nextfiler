@@ -1027,7 +1027,7 @@ pub const COMMANDS: &[Command] = &[
         name: "attributes",
         name_key: "cmd-file-properties",
         menu_key: None,
-        glyph: None,
+        glyph: Some(glyph::PROPERTIES),
         aliases: &["attr"],
         in_palette: true,
         scope: Scope::List,
@@ -2081,7 +2081,6 @@ pub const COMMANDS: &[Command] = &[
         name: "verify-file",
         name_key: "cmd-file-verify",
         menu_key: Some("menu-file-verify"),
-        // コマンドバーには載せない（「ツール」系の扱いを #940 / #941 / #877 と揃える）。
         glyph: Some(glyph::VERIFY),
         aliases: &["hash", "checksum", "sha256", "md5", "digest", "signature"],
         in_palette: true,
@@ -2203,7 +2202,6 @@ pub const COMMANDS: &[Command] = &[
         name: "folder-size",
         name_key: "cmd-folder-size",
         menu_key: Some("menu-folder-size"),
-        // コマンドバーには載せない（「ツール」系の扱いを #643 / #940 / #941 / #877 と揃える）。
         glyph: Some(glyph::SIZE),
         aliases: &["du", "calc-size"],
         in_palette: true,
@@ -2238,7 +2236,6 @@ pub const COMMANDS: &[Command] = &[
         name: "file-type-summary",
         name_key: "cmd-file-type-summary",
         menu_key: Some("menu-file-type-summary"),
-        // コマンドバーには載せない（「ツール」系の扱いを #39 / #643 / #879 と揃える）。
         glyph: Some(glyph::SUMMARY),
         aliases: &["types", "extensions", "ext", "breakdown"],
         in_palette: true,
@@ -2272,7 +2269,6 @@ pub const COMMANDS: &[Command] = &[
         name: "find-duplicates",
         name_key: "cmd-find-duplicates",
         menu_key: Some("menu-find-duplicates"),
-        // コマンドバーには載せない（「ツール」系の扱いを #940 / #941 / #643 / #877 と揃える）。
         glyph: None,
         aliases: &["duplicates", "dupes", "dedupe", "identical"],
         in_palette: true,
@@ -2288,8 +2284,6 @@ pub const COMMANDS: &[Command] = &[
         name: "open-terminal",
         name_key: "cmd-open-terminal",
         menu_key: Some("menu-open-terminal"),
-        // コマンドバーには載せない（#940 / #941 と同じ「ツール」系の扱い）ため glyph は持たない。
-        // コンテキストメニューのアイコンは掲載側が明示する。
         glyph: Some(glyph::TERMINAL),
         aliases: &["terminal", "console", "shell", "powershell", "wt", "cmd"],
         in_palette: true,
@@ -2305,7 +2299,6 @@ pub const COMMANDS: &[Command] = &[
         name: "open-terminal-admin",
         name_key: "cmd-open-terminal-admin",
         menu_key: Some("menu-open-terminal-admin"),
-        // 「ツール」系（#877 / #940 / #941）と同じくコマンドバーには載せない。
         glyph: None,
         aliases: &["admin-terminal", "elevated", "runas", "sudo"],
         in_palette: true,
@@ -2322,7 +2315,6 @@ pub const COMMANDS: &[Command] = &[
         name: "eject-drive",
         name_key: "cmd-eject-drive",
         menu_key: Some("menu-eject-drive"),
-        // 「ツール」系（#877 / #940 / #941）と同じくコマンドバーには載せない。
         glyph: Some(glyph::EJECT),
         aliases: &["eject", "safely-remove"],
         in_palette: true,
@@ -2338,7 +2330,6 @@ pub const COMMANDS: &[Command] = &[
         name: "mount-as-drive",
         name_key: "cmd-mount-as-drive",
         menu_key: Some("menu-mount-as-drive"),
-        // 「ツール」系（#877 / #940 / #941）と同じくコマンドバーには載せない。
         glyph: None,
         aliases: &["subst", "mount", "map-drive-letter"],
         in_palette: true,
@@ -2398,9 +2389,7 @@ pub const COMMANDS: &[Command] = &[
         name: "open-in-explorer",
         name_key: "cmd-open-in-explorer",
         menu_key: Some("menu-open-in-explorer"),
-        // 「ツール」系（#877 / #940 / #941）と同じくコマンドバーには載せない。
-        // コンテキストメニューのアイコンは掲載側が明示する。
-        glyph: Some(glyph::EXPLORER),
+        glyph: Some(glyph::FOLDER),
         aliases: &["explorer", "file-explorer", "reveal", "open-folder"],
         in_palette: true,
         scope: Scope::Any,
@@ -2417,7 +2406,6 @@ pub const COMMANDS: &[Command] = &[
         name: "user-commands",
         name_key: "cmd-user-commands",
         menu_key: Some("menu-user-commands"),
-        // 「ツール」系（#877 / #940 / #941）と同じくコマンドバーには載せない。
         glyph: Some(glyph::USER_COMMANDS),
         aliases: &["launcher", "external", "tools"],
         in_palette: true,
@@ -2440,7 +2428,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-tag-items",
         // メニューバーには載せない（入口は右クリックの「タグ」サブメニューとパレット）。
         menu_key: None,
-        // 「ツール」系と同じくコマンドバーには載せない。
         glyph: Some(glyph::TAG),
         aliases: &["quick-tag"],
         in_palette: true,
@@ -2516,7 +2503,7 @@ pub const COMMANDS: &[Command] = &[
         name: "empty-recycle-bin",
         name_key: "cmd-edit-empty-recycle-bin",
         menu_key: Some("menu-edit-empty-recycle-bin"),
-        glyph: Some(glyph::EMPTY_TRASH),
+        glyph: Some(glyph::DELETE),
         aliases: &["empty-trash", "empty-bin"],
         in_palette: true,
         scope: Scope::Any,
@@ -2686,7 +2673,7 @@ pub const COMMANDS: &[Command] = &[
         name: "information",
         name_key: "cmd-file-info",
         menu_key: None,
-        glyph: Some(glyph::PROPERTIES),
+        glyph: None,
         // `properties` 系はここが持つ（#1528）——エクスプローラーの「プロパティ」と同じものを
         // 出すのはこちらだからである。`shell-properties` は #1528 以前のコマンド名で、既存の
         // `[keybindings]` をそのまま動かすために残す（`by_name` がエイリアスまで見る）。
@@ -3070,7 +3057,7 @@ pub const COMMANDS: &[Command] = &[
         name: "dual-pane",
         name_key: "cmd-view-dual-pane",
         menu_key: Some("menu-view-dual-pane"),
-        glyph: Some(glyph::DUAL_PANE),
+        glyph: None,
         // `split` は単独ではファイルの分割（`cmd-file-split`）が持っている。
         aliases: &["two-pane", "split-pane"],
         in_palette: true,
@@ -8172,7 +8159,7 @@ mod tests {
     /// #2607 がアイコンを付けたら、ここから消す（`command_bar_glyph_inventory_is_complete` が
     /// 消し忘れを落とす）。それぞれ何を表したいかは #2607 のコメントにある。
     const AWAITING_CUSTOM_ICON: &[&str] = &[
-        "attributes",
+        "information",
         "sync-to-other",
         "sync-from-other",
         "mark-invert",
@@ -8199,6 +8186,7 @@ mod tests {
         "split",
         "join",
         "single-pane",
+        "dual-pane",
         "open-in-new-tab",
         "reopen-closed-tab",
         "toggle-nav-sync",
