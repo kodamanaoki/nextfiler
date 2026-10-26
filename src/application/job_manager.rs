@@ -24,7 +24,6 @@ mod image_rotate_jobs;
 mod jobs;
 pub(crate) use jobs::create_dirs_entry_key;
 mod scheduler;
-mod source_spool;
 mod text_convert_jobs;
 mod transfer_timestamps;
 mod virtual_trash_jobs;
@@ -3667,7 +3666,7 @@ fn copy_one_item(
             let mut progress_offset: u64 = 0;
             if ctx.spools_source() {
                 let spool_total = file_total_bytes.saturating_mul(2);
-                let (file, len) = source_spool::spool_source(
+                let (file, len) = crate::application::source_spool::spool_source(
                     &mut *reader,
                     &|| ctx.is_cancelled(),
                     &mut |read| {
