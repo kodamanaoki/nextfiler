@@ -491,7 +491,8 @@ pub struct JobContext<'a> {
     保証するのは `.`/`..` の正規化だけ）。
     `/link` → `/upload` のとき、`/upload/a.txt` を `/link` へ運ぶと既存 `/link/a.txt` は出所自身だが、
     パスの文字列は違う。`ConnectionFileSystem::canonicalize_path` が provider の `canonicalize`
-    （SFTP は `SSH_FXP_REALPATH`）で両側を解決するので、上の比較がそのまま同一と分かる。往復は
+    （SFTP は `SSH_FXP_REALPATH`）で両側を解決するので、上の比較がそのまま同一と分かる。検索結果を
+    出所にしたとき（出所 FS が `SearchFileSystem`）も、正規化は基底 FS へ委譲される。往復は
     衝突した項目のうち生パスが違うものだけ、1 項目 2 往復で払う（生パスが一致すれば往復なしで
     同一と確定する。`canonicalize_path` を呼ぶのは競合が見つかった後）。解決できないとき
     （サーバーが応答しない・接続できない）は入力のパスのまま比べる＝従来どおり。FTP には解決手段が

@@ -1483,6 +1483,71 @@ fn test_cross_fs_copy_within_sftp_skips_the_source_through_a_symlink() {
     }
 }
 
+/// #2805（PR#2807 レビュー P1）: **検索結果**を出所にしても、リンク越しの出所自身を飛ばす。
+/// `/link`（-> `/upload`）を起点に検索した `/link/self.txt` を `/upload` へ［上書き］で運ぶ。
+/// 出所 FS は検索のラッパー（`SearchFileSystem`）なので、正規化が基底へ委譲されていないと
+/// 宛先側だけが解決され、出所自身と分からない。
+///
+/// 落ちる条件: `SearchFileSystem::canonicalize_path` が既定の恒等に落ちて上書きへ進む
+/// （`Skipped` にならない）。
+#[test]
+fn test_cross_fs_copy_from_search_results_skips_the_source_through_a_symlink() {
+    use crate::application::job_manager::{ItemOutcomeKind, cross_fs_copy_items};
+    use crate::domain::file_system::ProgressInfo;
+    use crate::domain::job_ui::{ConflictResolver, OverwriteChoice};
+    use crate::domain::virtual_path::{SearchQuery, VirtualPath};
+    use crate::infrastructure::search_filesystem::SearchFileSystem;
+    use crate::tests::mocks::FixedChoiceDelegate;
+
+    let payload: Vec<u8> = (0u8..=255).cycle().take(1000).collect();
+    let tree = writable_tree();
+    {
+        let mut t = tree.blocking_lock();
+        t.insert("/upload/self.txt".to_string(), Node::File(payload.clone()));
+        t.insert("/link".to_string(), Node::Dir);
+        t.insert("/link/self.txt".to_string(), Node::File(payload.clone()));
+    }
+    let (port, _server_rt) = start_server_with_aliases(tree.clone(), &[("/link", "/upload")]);
+    let (fs, _known_hosts_dir) = connect_fs(port);
+    let fs: Arc<dyn FileSystem> = Arc::new(fs);
+    let search_fs: Arc<dyn FileSystem> = Arc::new(SearchFileSystem::new(
+        fs.clone(),
+        VirtualPath::Physical(PathBuf::from("/link")),
+        SearchQuery::new("self"),
+    ));
+
+    let delegate = FixedChoiceDelegate(OverwriteChoice::Overwrite);
+    let mut conflict = ConflictResolver::new(&delegate, false);
+    let progress = |_p: ProgressInfo| {};
+    let (outcomes, _unfinished, result) = cross_fs_copy_items(
+        vec![PathBuf::from("/link/self.txt")],
+        None,
+        None,
+        search_fs,
+        PathBuf::from("/upload"),
+        fs,
+        &progress,
+        None,
+        &mut conflict,
+        false,
+        None,
+        None,
+    );
+    result.expect("skipping the source itself is not a failure");
+    assert_eq!(outcomes.len(), 1);
+    assert!(
+        matches!(outcomes[0].kind, ItemOutcomeKind::Skipped),
+        "検索結果からでもリンク越しの出所自身は Skipped: {:?}",
+        outcomes[0].kind
+    );
+    for path in ["/upload/self.txt", "/link/self.txt"] {
+        match tree.blocking_lock().get(path) {
+            Some(Node::File(bytes)) => assert_eq!(bytes, &payload, "{path} の中身が保たれる"),
+            _ => panic!("{path} が残っていない"),
+        }
+    }
+}
+
 /// #2805: リンク越しでも実体が**別のファイル**（`/link` -> `/other`）なら従来どおり上書きする。
 ///
 /// 落ちる条件: リンク越しなら何でも飛ばす広すぎる判定（`/link/self.txt` が出所の payload に
