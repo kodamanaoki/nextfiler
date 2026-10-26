@@ -157,6 +157,60 @@ impl<P: ConnectionProvider> FileSystem for ConnectionFileSystem<P> {
         self.pool.provider().name_equivalence()
     }
 
+    /// 大小だけ違う綴りが同じ項目を指すかを、親の列挙が返す実表記で確かめる（#2804）。
+    ///
+    /// 宣言は区別あり（[`NameEquivalence::Exact`]）でも、Windows ホストの SFTP / FTP サーバーは
+    /// 大小だけ違う綴りを同じ項目へ解決する。`realpath` は入力どおりの綴りを返すので使えない
+    /// （OpenSSH + drvfs で実測）。食い違う段ごとに親を列挙し、**両方の綴りが別々の項目として
+    /// 並ぶ**ときだけ別物とする。どちらかが並ばないのに両方が解決されているなら、サーバーが
+    /// 大小を畳んでいる。
+    ///
+    /// 大小を無視しても違う段があれば列挙せずに `false`。列挙の失敗はそのまま上げる——黙って
+    /// `false` に倒すと、出所自身への上書きへ進む。
+    ///
+    /// 列挙が読めなかった行を黙って捨てる provider（FTP の `LIST`）では、実在の綴りが「並ばない」に
+    /// 数えられうる。その誤りは「同じ項目」側（＝上書きせず Skip）に倒れ、出所を失う側には倒れない。
+    ///
+    /// 列挙は衝突した項目ごとに払い、覚えておかない（大小だけ違う綴りの衝突は稀で、覚えると
+    /// 他のクライアントの変更で古くなる）。大小を区別しないサーバーで大きなフォルダーを大小違いの
+    /// 宛先へ畳むと、配下の衝突の数だけ親を列挙する。
+    fn aliases_same_entry(&self, a: &Path, b: &Path) -> Result<bool, AppError> {
+        let (a, b) = (NameEquivalence::Exact.key(a), NameEquivalence::Exact.key(b));
+        let split = |s: &str| -> Vec<String> {
+            s.split('/')
+                .filter(|c| !c.is_empty())
+                .map(str::to_string)
+                .collect()
+        };
+        let (ca, cb) = (split(&a), split(&b));
+        if ca.len() != cb.len() {
+            return Ok(false);
+        }
+        let fold = NameEquivalence::IgnoreCase;
+        if ca
+            .iter()
+            .zip(&cb)
+            .any(|(x, y)| fold.name_key(x) != fold.name_key(y))
+        {
+            return Ok(false);
+        }
+        for (i, (x, y)) in ca.iter().zip(&cb).enumerate() {
+            if x == y {
+                continue;
+            }
+            // 親は `a` の綴りで引く（サーバーはそれを解決できる——`a` は実在する）。
+            let parent = PathBuf::from(format!("/{}", ca[..i].join("/")));
+            let names = self
+                .pool
+                .with_session_read(|s| self.pool.provider().list_dir(s, &parent))?;
+            let listed = |n: &str| names.iter().any(|item| item.name == n);
+            if listed(x) && listed(y) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     fn list_drives(&self) -> Result<Vec<String>, AppError> {
         Ok(Vec::new())
     }
@@ -972,5 +1026,145 @@ mod tests {
         let result = fs.remove_empty_dir(Path::new("/sub"));
         assert!(result.is_err(), "空でないディレクトリを消せてはならない");
         assert!(fs.exists(Path::new("/sub/a.txt")), "子が消えてしまった");
+    }
+
+    /// 大小を区別しないサーバーでは、大小だけ違う綴りを同じ項目と判定する（#2804）。
+    /// 落ちる条件: 判定がパスの文字列比較のまま（`realpath` 相当の入力どおりの綴りでは揃わない）。
+    #[test]
+    fn aliases_same_entry_folds_case_on_insensitive_remote() {
+        let remote = MockRemote::with_dirs(&["/", "/upload", "/upload/sub"]);
+        remote.put_file("/upload/sub/a.txt", b"self");
+        remote.make_case_insensitive();
+        let fs = fs_with(remote);
+
+        assert!(
+            fs.exists(Path::new("/upload/SUB/a.txt")),
+            "前提: 大小違いでも解決される"
+        );
+        assert!(
+            fs.aliases_same_entry(
+                Path::new("/upload/SUB/a.txt"),
+                Path::new("/upload/sub/a.txt")
+            )
+            .unwrap()
+        );
+        // 実在しない綴りどうし（どちらも列挙に並ばない）でも、解決されている以上は同じ項目。
+        assert!(
+            fs.aliases_same_entry(
+                Path::new("/upload/SUB/A.TXT"),
+                Path::new("/upload/Sub/a.txt")
+            )
+            .unwrap()
+        );
+    }
+
+    /// 大小を区別するサーバーで大小違いの 2 項目が実在するなら、別物と判定する（#2804）。
+    /// 落ちる条件: 判定が単に大小を無視した比較で、実在する別ファイルを出所自身と取り違える
+    /// （利用者が頼んだ上書きを黙って飛ばす）。
+    #[test]
+    fn aliases_same_entry_keeps_case_variants_apart_on_sensitive_remote() {
+        let remote = MockRemote::with_dirs(&["/", "/upload", "/upload/sub", "/upload/SUB"]);
+        remote.put_file("/upload/sub/a.txt", b"lower");
+        remote.put_file("/upload/SUB/a.txt", b"upper");
+        let fs = fs_with(remote);
+
+        assert!(
+            !fs.aliases_same_entry(
+                Path::new("/upload/SUB/a.txt"),
+                Path::new("/upload/sub/a.txt")
+            )
+            .unwrap()
+        );
+        // 大小を無視しても違う名前は、列挙するまでもなく別物。
+        assert!(
+            !fs.aliases_same_entry(
+                Path::new("/upload/sub/a.txt"),
+                Path::new("/upload/sub/b.txt")
+            )
+            .unwrap()
+        );
+    }
+
+    /// `src` を `dest_dir` へ［上書き］で運び、結果の種別を返す（同じインスタンスの中の転送）。
+    fn copy_overwriting(
+        fs: ConnectionFileSystem<MockConnectionProvider>,
+        src: &str,
+        dest_dir: &str,
+    ) -> crate::application::job_manager::ItemOutcomeKind {
+        use crate::application::job_manager::cross_fs_copy_items;
+        use crate::domain::job_ui::{ConflictResolver, OverwriteChoice};
+        use crate::tests::mocks::FixedChoiceDelegate;
+
+        let fs: Arc<dyn FileSystem> = Arc::new(fs);
+        let delegate = FixedChoiceDelegate(OverwriteChoice::Overwrite);
+        let mut conflict = ConflictResolver::new(&delegate, false);
+        let progress = |_p: ProgressInfo| {};
+        let (mut outcomes, _unfinished, result) = cross_fs_copy_items(
+            vec![PathBuf::from(src)],
+            None,
+            None,
+            fs.clone(),
+            PathBuf::from(dest_dir),
+            fs,
+            &progress,
+            None,
+            &mut conflict,
+            false,
+            None,
+            None,
+        );
+        result.expect("the transfer itself must not fail");
+        assert_eq!(outcomes.len(), 1);
+        outcomes.remove(0).kind
+    }
+
+    /// 大小を区別しないサーバーで、宛先を大小だけ違う綴りで開いて［上書き］で運んでも、衝突の
+    /// 相手は出所自身なので飛ばす（#2804）。実サーバーの `open_write` は CREATE|TRUNCATE なので、
+    /// 上書きへ進むと読む前に出所が 0 バイトになり、移動はその後に出所を消す。
+    /// 落ちる条件: `copy_one_item` の「出所自身」判定が `aliases_same_entry` を問わない。
+    #[test]
+    fn copy_within_case_insensitive_remote_skips_the_source_itself() {
+        let remote = MockRemote::with_dirs(&["/", "/upload", "/upload/sub"]);
+        remote.put_file("/upload/sub/a.txt", b"self");
+        remote.make_case_insensitive();
+        let kind = copy_overwriting(fs_with(remote.clone()), "/upload/sub/a.txt", "/upload/SUB");
+
+        assert!(
+            matches!(
+                kind,
+                crate::application::job_manager::ItemOutcomeKind::Skipped
+            ),
+            "Skipped で返る（移動はこれで出所を消さない）: {kind:?}"
+        );
+        assert_eq!(
+            remote.read_file("/upload/sub/a.txt").as_deref(),
+            Some(&b"self"[..])
+        );
+    }
+
+    /// 大小を区別するサーバーで、大小だけ違う別ファイルへの［上書き］は従来どおり上書きする（#2804）。
+    /// 落ちる条件: 出所自身の判定が大小を無視して広がり、別ファイルへの上書きを飛ばす。
+    #[test]
+    fn copy_within_case_sensitive_remote_overwrites_a_case_variant() {
+        let remote = MockRemote::with_dirs(&["/", "/upload", "/upload/sub", "/upload/SUB"]);
+        remote.put_file("/upload/sub/a.txt", b"lower");
+        remote.put_file("/upload/SUB/a.txt", b"upper");
+        let kind = copy_overwriting(fs_with(remote.clone()), "/upload/sub/a.txt", "/upload/SUB");
+
+        assert!(
+            !matches!(
+                kind,
+                crate::application::job_manager::ItemOutcomeKind::Skipped
+            ),
+            "別ファイルなので上書きする: {kind:?}"
+        );
+        assert_eq!(
+            remote.read_file("/upload/SUB/a.txt").as_deref(),
+            Some(&b"lower"[..])
+        );
+        assert_eq!(
+            remote.read_file("/upload/sub/a.txt").as_deref(),
+            Some(&b"lower"[..])
+        );
     }
 }
