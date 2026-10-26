@@ -2316,8 +2316,13 @@ pub struct MockBackedFs {
 
 impl MockBackedFs {
     pub fn new(backing: &str) -> Self {
+        Self::with_base(backing, MockFileSystem::new(vec![]))
+    }
+
+    /// 中身（項目・読み取りデータ）と呼び出し記録を持たせた基底の上に載せる。
+    pub fn with_base(backing: &str, base: MockFileSystem) -> Self {
         Self {
-            base: MockFileSystem::new(vec![]),
+            base,
             backing: PathBuf::from(backing),
         }
     }
