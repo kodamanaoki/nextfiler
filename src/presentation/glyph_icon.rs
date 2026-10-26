@@ -281,29 +281,66 @@ unsafe fn create_font(face: &str, height: i32) -> HFONT {
 /// 利用可能なアイコンフォント面を判定する。`"Segoe Fluent Icons"` が GDI により
 /// 別フォントへ差し替えられた場合は `"Segoe MDL2 Assets"` を採用する。
 fn detect_icon_face() -> &'static str {
-    const FLUENT: &str = "Segoe Fluent Icons";
-    const MDL2: &str = "Segoe MDL2 Assets";
-
     unsafe {
         let hdc = GetDC(None);
         if hdc.is_invalid() {
-            return MDL2;
+            return MDL2_FACE;
         }
-        let font = create_font(FLUENT, -16);
+        let font = create_font(FLUENT_FACE, -16);
         let old = SelectObject(hdc, HGDIOBJ(font.0));
-        let mut name = [0u16; 64];
-        let n = GetTextFaceW(hdc, Some(&mut name)) as usize;
+        let installed = selected_face_is(hdc, FLUENT_FACE);
         SelectObject(hdc, old);
         let _ = DeleteObject(HGDIOBJ(font.0));
         ReleaseDC(None, hdc);
 
-        // n は終端 NUL を含む文字数。要求フォントがそのまま返れば搭載済み。
-        let end = n.saturating_sub(1).min(name.len());
-        if String::from_utf16_lossy(&name[..end]) == FLUENT {
-            FLUENT
-        } else {
-            MDL2
+        if installed { FLUENT_FACE } else { MDL2_FACE }
+    }
+}
+
+/// Windows 11 標準のアイコンフォント面名。
+pub(crate) const FLUENT_FACE: &str = "Segoe Fluent Icons";
+/// Windows 10 でのフォールバック先（コードポイント互換）。
+pub(crate) const MDL2_FACE: &str = "Segoe MDL2 Assets";
+
+/// `hdc` に選択中のフォントが `face` そのものか（GDI が別フォントへ差し替えていないか）。
+unsafe fn selected_face_is(hdc: windows::Win32::Graphics::Gdi::HDC, face: &str) -> bool {
+    let mut name = [0u16; 64];
+    let n = unsafe { GetTextFaceW(hdc, Some(&mut name)) } as usize;
+    // n は終端 NUL を含む文字数。要求フォントがそのまま返れば搭載済み。
+    let end = n.saturating_sub(1).min(name.len());
+    String::from_utf16_lossy(&name[..end]) == face
+}
+
+/// `face` 面に `glyph` のグリフが在るか。`face` が搭載されていなければ `None`（測れない）。
+#[cfg(test)]
+pub(crate) fn face_has_glyph(face: &str, glyph: u16) -> Option<bool> {
+    use windows::Win32::Graphics::Gdi::{GGI_MARK_NONEXISTING_GLYPHS, GetGlyphIndicesW};
+
+    unsafe {
+        let hdc = GetDC(None);
+        if hdc.is_invalid() {
+            return None;
         }
+        let font = create_font(face, -16);
+        let old = SelectObject(hdc, HGDIOBJ(font.0));
+        let result = if selected_face_is(hdc, face) {
+            let mut index = [0u16; 1];
+            let n = GetGlyphIndicesW(
+                hdc,
+                PCWSTR([glyph, 0].as_ptr()),
+                1,
+                index.as_mut_ptr(),
+                GGI_MARK_NONEXISTING_GLYPHS,
+            );
+            // 失敗（GDI_ERROR）は測れなかった扱い。無いグリフは 0xFFFF で返る。
+            (n == 1).then_some(index[0] != 0xFFFF)
+        } else {
+            None
+        };
+        SelectObject(hdc, old);
+        let _ = DeleteObject(HGDIOBJ(font.0));
+        ReleaseDC(None, hdc);
+        result
     }
 }
 

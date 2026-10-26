@@ -8166,4 +8166,236 @@ mod tests {
             );
         }
     }
+
+    /// 既存の Fluent グリフで表せず、独自アイコン（#2607）を待っているコマンド（#2606）。
+    ///
+    /// #2607 がアイコンを付けたら、ここから消す（`command_bar_glyph_inventory_is_complete` が
+    /// 消し忘れを落とす）。それぞれ何を表したいかは #2607 のコメントにある。
+    const AWAITING_CUSTOM_ICON: &[&str] = &[
+        "attributes",
+        "sync-to-other",
+        "sync-from-other",
+        "mark-invert",
+        "mark-restore",
+        "mark-same-extension",
+        "mark-same-basename",
+        "mark-copy-to-other",
+        "mark-copy-from-other",
+        "compare-mark",
+        "find-empty-folders",
+        "rotate-image-left",
+        "rotate-image-right",
+        "sort-similar",
+        "compare-files",
+        "find-duplicates",
+        "open-terminal-admin",
+        "mount-as-drive",
+        "unmount-drive",
+        "clear-tags",
+        "new-temporary-tag",
+        "recycle-bin",
+        "open-virtual-trash",
+        "undo-history",
+        "split",
+        "join",
+        "single-pane",
+        "open-in-new-tab",
+        "reopen-closed-tab",
+        "toggle-nav-sync",
+        "toggle-tree",
+        "toggle-subfolders",
+        "toggle-global-hide",
+        "toggle-held-filter",
+        "toggle-info-pane",
+        "toggle-preview-window",
+    ];
+
+    /// コマンドバーに置く意味が薄いため glyph を持たせないコマンド（#2606）。
+    ///
+    /// `in_palette = false`（`WM_COMMAND` 未配線＝バーから押しても動かない）のコマンドは
+    /// ここに書かなくても対象外として扱う。
+    const NOT_FOR_COMMAND_BAR: &[&str] = &[
+        // カーソル・フォーカス・キー操作の文脈に依存する。
+        "prev-drive",
+        "next-drive",
+        "focus-other-pane",
+        "focus-left-pane",
+        "focus-right-pane",
+        "mark-to-end",
+        "mark-to-start",
+        "mark-range-from-last",
+        "cursor-first",
+        "cursor-last",
+        "extend-to-first",
+        "extend-to-last",
+        "focus-address-bar",
+        "move-tab-left",
+        "move-tab-right",
+        "switch-side-pane-tab",
+        // バー自身の表示切替・設定の入出力など、稀な操作。
+        "exit",
+        "tab-set-append",
+        "tab-set-delete",
+        "toggle-toolbar",
+        "toggle-folder-bar",
+        "toggle-status-bar",
+        "toggle-held-filter-scope",
+        "reset-view-props",
+        "settings-export",
+        "settings-import",
+        "center-window",
+        // タブ・プレビュー・書庫の右クリックメニュー専用。
+        "duplicate-tab",
+        "move-tab-to-other-pane",
+        "copy-tab-to-other-pane",
+        "close-other-tabs",
+        "close-left-tabs",
+        "close-right-tabs",
+        "tab-rename",
+        "toggle-preview-window-topmost",
+        "preview-encoding",
+        "preview-load-full",
+        "preview-load-excluded",
+        "preview-rotate-left",
+        "preview-rotate-right",
+        "preview-flip-horizontal",
+        "preview-flip-vertical",
+        "preview-actual-size",
+        "preview-fit",
+        "preview-copy-image",
+        "preview-copy-text",
+        "preview-next",
+        "preview-prev",
+        "preview-slideshow",
+        "archive-encoding",
+        "archive-password",
+        // 族の個別項目。入口のメニューコマンド（sort-menu / group-menu / toggle-grid）で足りる。
+        "icon-size-medium",
+        "icon-size-large",
+        "icon-size-extra-large",
+        "sort-by-name",
+        "sort-by-size",
+        "sort-by-modified",
+        "sort-by-created",
+        "sort-by-type",
+        "sort-by-date-taken",
+        "sort-by-dimensions",
+        "sort-by-title",
+        "sort-by-artist",
+        "sort-by-album",
+        "sort-by-pages",
+        "sort-ascending",
+        "sort-descending",
+        "sort-next-role",
+        "sort-prev-role",
+        "sort-then-by-name",
+        "sort-then-by-size",
+        "sort-then-by-modified",
+        "sort-then-by-created",
+        "sort-then-by-type",
+        "sort-then-by-date-taken",
+        "sort-then-by-dimensions",
+        "sort-then-by-title",
+        "sort-then-by-artist",
+        "sort-then-by-album",
+        "sort-then-by-pages",
+        "sort-clear-secondary",
+        "group-none",
+        "group-by-name",
+        "group-by-type",
+        "group-by-modified",
+        "group-by-created",
+        "group-by-size",
+        "group-by-date-taken",
+        "group-by-dimensions",
+        "group-by-title",
+        "group-by-artist",
+        "group-by-album",
+        "group-by-pages",
+        // アカウント操作と接続先別の新規接続（接続の管理から辿れる）。
+        "smb-connect",
+        "sftp-connect",
+        "ftp-connect",
+        "webdav-connect",
+        "s3-connect",
+        "seafile-connect",
+        "mega-connect",
+        "m365-login",
+        "m365-logout",
+        "onedrive-login",
+        "onedrive-logout",
+        "google-drive-login",
+        "google-drive-logout",
+        "dropbox-login",
+        "dropbox-logout",
+        "box-login",
+        "box-logout",
+        "pcloud-login",
+        "pcloud-logout",
+    ];
+
+    /// 配線済みのコマンドは「glyph 有り」「独自アイコン待ち」「対象外」のちょうど 1 つに入る
+    /// こと（#2606）。
+    ///
+    /// コマンドを足したのにどれにも分類していないと落ちる（バーに置くと黙って「…」の絵になる）。
+    /// #2607 で glyph を付けたのにリストから消し忘れた場合、名前を変えてリストが空振りした
+    /// 場合も落ちる。
+    #[test]
+    fn command_bar_glyph_inventory_is_complete() {
+        for list in [AWAITING_CUSTOM_ICON, NOT_FOR_COMMAND_BAR] {
+            for name in list {
+                assert!(
+                    COMMANDS.iter().any(|c| c.name == *name),
+                    "分類リストの {name} がレジストリに無い"
+                );
+            }
+        }
+        for c in COMMANDS {
+            let awaiting = AWAITING_CUSTOM_ICON.contains(&c.name);
+            let excluded = NOT_FOR_COMMAND_BAR.contains(&c.name) || !c.in_palette;
+            let classes = [c.glyph.is_some(), awaiting, excluded]
+                .iter()
+                .filter(|&&b| b)
+                .count();
+            assert_eq!(
+                classes, 1,
+                "{} は glyph 有り / 独自アイコン待ち / 対象外のちょうど 1 つに入る \
+                 (glyph={:?}, awaiting={awaiting}, excluded={excluded})",
+                c.name, c.glyph
+            );
+        }
+    }
+
+    /// 「…」（オーバーフロー）のグリフを glyph として持つコマンドが無いこと（#2606）。
+    ///
+    /// `MORE` は glyph の無いボタンのフォールバックと「…」ボタン自身の絵。コマンドに仮置きすると
+    /// 「…」ボタンと見分けが付かない（select-all / attributes がそうなっていた）。
+    #[test]
+    fn no_command_uses_the_overflow_glyph() {
+        for c in COMMANDS {
+            assert_ne!(
+                c.glyph,
+                Some(glyph::MORE),
+                "{} が「…」のグリフを持っている",
+                c.name
+            );
+        }
+    }
+
+    /// レジストリの glyph が、搭載されているアイコンフォントの両方に在ること（#2606）。
+    ///
+    /// Windows 10 では Segoe MDL2 Assets へフォールバックするため、Fluent にしか無いグリフは
+    /// そこで空白になる。搭載されていないフォントは測れないので飛ばす（どちらも無ければ空振り）。
+    #[test]
+    fn registry_glyphs_exist_in_both_icon_fonts() {
+        use crate::presentation::glyph_icon::{FLUENT_FACE, MDL2_FACE, face_has_glyph};
+        for face in [FLUENT_FACE, MDL2_FACE] {
+            for c in COMMANDS {
+                let Some(g) = c.glyph else { continue };
+                if let Some(present) = face_has_glyph(face, g) {
+                    assert!(present, "{} の glyph U+{g:04X} が {face} に無い", c.name);
+                }
+            }
+        }
+    }
 }
