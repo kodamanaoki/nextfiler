@@ -563,6 +563,10 @@ pub struct AppConfig {
     /// 行の上は右ドラッグ優先）として扱う。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mouse_gestures: Option<MouseGestureConfig>,
+    /// コマンドバーの構成（#2604）。セクションごと無い旧 config は既定（#677/#1038 の現行構成）
+    /// として扱う。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_bar: Option<CommandBarConfig>,
     /// プレビューのファイル送り（#1408）。セクションごと無い旧 config は既定
     /// （フォルダーの端で止まる＝**現行挙動**）として扱う。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3130,6 +3134,22 @@ pub enum KeybindingEntry {
     Command(String),
     /// 文脈別の節（chord → コマンド名）。節名の解釈は presentation 層の `merge` が持つ。
     Section(BTreeMap<String, String>),
+}
+
+/// コマンドバーの構成（#2604）。`[command_bar]` セクション。
+///
+/// 各要素はコマンド名（`command_registry` の `name` / エイリアス、`[[user_commands]]` の alias も可）か
+/// `"separator"`（区切り線）。**書かれた文字列のまま保持し、正規化した結果を書き戻さない**——
+/// 不明名を捨てた並びを保存すると、利用者が書いた設定が保存で消えるため。
+/// 片方の列が無ければ、その列は既定構成になる（空配列 `[]` は「空」）。
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+pub struct CommandBarConfig {
+    /// 帯へ直接置くボタンの並び。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary: Option<Vec<String>>,
+    /// 「…」オーバーフローメニューへ収める並び。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overflow: Option<Vec<String>>,
 }
 
 /// マウスジェスチャ（#1436）。`[mouse_gestures]` セクション。
@@ -8726,6 +8746,32 @@ parallel_transfers = true
     }
 
     // ===== マウスジェスチャ（#1436）=====
+
+    /// `[command_bar]` は書いた文字列をそのまま保持する（不明名・表記ゆれも正規化して書き戻さない）。
+    /// セクションが無ければ出力にも出ない。
+    #[test]
+    fn command_bar_roundtrips_names_verbatim() {
+        let toml_str = r#"
+[command_bar]
+primary = ["copy", "no-such", "Separator"]
+"#;
+        let loaded: AppConfig = toml::from_str(toml_str).expect("parse");
+        let cb = loaded.command_bar.clone().expect("command_bar");
+        assert_eq!(
+            cb.primary,
+            Some(vec![
+                "copy".to_string(),
+                "no-such".to_string(),
+                "Separator".to_string()
+            ])
+        );
+        assert_eq!(cb.overflow, None);
+        let again = roundtrip(loaded);
+        assert_eq!(again.command_bar, Some(cb));
+
+        let out = toml::to_string(&AppConfig::default()).expect("serialize");
+        assert!(!out.contains("command_bar"), "{out}");
+    }
 
     #[test]
     fn mouse_gestures_roundtrip() {

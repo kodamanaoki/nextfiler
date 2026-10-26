@@ -69,6 +69,7 @@ TOML へ直接シリアライズ／デシリアライズされる。
 | `columns` | `Option<ColumnsConfig>` | 詳細表示の列の共通設定（常時オートフィット・列の自動非表示）。詳細は [1.26](#126-詳細表示の列columns) |
 | `navigation` | `Option<NavigationConfig>` | マウス・カーソルによる移動の既定動作（余白のダブルクリックで「上へ」）。詳細は [1.17](#117-移動の既定動作navigation) |
 | `mouse_gestures` | `Option<MouseGestureConfig>` | 一覧・ツリーの右ドラッグによるマウスジェスチャ（有効/無効・行の上での既定動作・方向列とコマンドの割当）。詳細は [1.34](#134-マウスジェスチャmouse_gestures) |
+| `command_bar` | `Option<CommandBarConfig>` | コマンドバーに並べるコマンド（帯へ直接置く列と「…」へ収める列）。詳細は [1.38](#138-コマンドバーcommand_bar) |
 | `preview` | `Option<PreviewConfig>` | プレビューのファイル送りで、フォルダーの端まで送ったとき隣のフォルダーへ続けて閲覧するか（オプトイン）と、スライドショーの間隔、自動読み込みの除外パターン。詳細は [1.30](#130-プレビューpreview) |
 | `file_operations` | `Option<FileOperationsConfig>` | コピー / 移動の振る舞い（アクセス権・フォルダーの更新日時・無人モード）。詳細は [1.18](#118-コピー--移動の振る舞いfile_operations) |
 | `confirmations` | `Option<ConfirmationsConfig>` | 操作前に確認を出すか（種別ごと）と、コピー / 移動の宛先を確認するか、マークが無いまま操作を起こしたときの既定動作。詳細は [1.19](#119-操作確認ポリシーconfirmations) |
@@ -2929,6 +2930,44 @@ enabled = true
 
 実装: `src/domain/config.rs`（`TagConfig` / `AppConfig::tags_enabled`）・
 `src/presentation/itemviews/tag_badges.rs`（`TagState`）。
+
+### 1.38 コマンドバー（command_bar）
+
+ヘッダー帯のコマンドバー（[toolbar.md](../ui/toolbar.md)）に並べるコマンドを決めます（#2604）。
+セクションごと無い設定ファイルは既定構成として扱います。
+
+| フィールド | 型 | 意味 |
+| --- | --- | --- |
+| `primary` | `Option<Vec<String>>` | 帯へ直接並べる並び。未設定は既定、`[]` は空 |
+| `overflow` | `Option<Vec<String>>` | 「…」メニューへ収める並び。未設定は既定、`[]` は空 |
+
+```toml
+[command_bar]
+primary = ["go-back", "go-forward", "go-up", "separator", "copy", "move", "rename", "delete"]
+overflow = ["new-folder", "toggle-grid", "toggle-hidden", "select-all", "attributes"]
+```
+
+上の例が既定構成そのものです。
+
+- 各要素は**コマンド名**（コマンドパレット・[`[keybindings]`](keyboard.md) と同じ名前・エイリアス。
+  区切り `-` / `_` と大小は無視）、`[[user_commands]]` の alias、または `"separator"`（区切り線。
+  大小・ハイフンは無視）です。
+- 列ごとに独立して既定へ落ちます（片方だけ書けばもう片方は既定）。`[]` は空で、主ボタンが 0 個でも
+  「…」だけは帯の先頭に出ます（罫線は引きません）。`overflow` にコマンドが 1 つも無ければ「…」は
+  無効（グレーアウト・読み上げでも利用不可）になります——空のメニューが即座に閉じるだけになるため。
+- **不明名・コマンドパレットに載らない（`WM_COMMAND` に配線されていない）コマンド・重複**
+  （primary → overflow の順で先勝ち、両列をまたぐ）は、そのエントリだけ `log::warn!` して無視します。
+  区切り線は連続を 1 本に、先頭・末尾を除去します。
+- **設定は書かれた文字列のまま保持し、保存で正規化して書き戻しません**（不明名も消えません）。
+- glyph の無いコマンドは仮グリフ（稲妻）、ユーザー定義コマンドはターミナルのグリフで描きます。
+  表示名（ツールチップ・読み上げ・「…」）はユーザー定義コマンドならエイリアスです。
+- ユーザー定義コマンドの id は `[keybindings]` / マウスジェスチャと同じ名指し帯を共有します。
+- 設定ダイアログの OK（`SettingsChanged`）で即時に反映されます（再起動不要）。
+  支援技術の child id は実効構成の主ボタン列の宣言順 + 「…」です。
+- 設定ダイアログに編集 UI は無い（`config.toml` のみ。#2605 で予定）。
+
+実装: `src/domain/config.rs`（`CommandBarConfig`）・
+`src/presentation/components/toolbar/commands.rs`（`default_layout` / `resolve_layout`）。
 
 ## 2. 永続化フォーマット
 

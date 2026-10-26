@@ -902,22 +902,55 @@ impl StatusUiController {
                 window,
                 |state| {
                     let items = state.ui.ui_components.toolbar.as_ref()?.overflow_items();
+                    // ユーザー定義コマンド（名指し帯、#2604）は**開いた時点の表で**エイリアスへ
+                    // 解決して持ち越す。メニューのモーダルループは別窓のメッセージも回すので、
+                    // 開いている間に別窓の設定変更が実効表を作り直すと、同じ slot が別の
+                    // エイリアスを指しうる（ジェスチャの `posted_form` と同じ理由、#1409）。
+                    let aliases: Vec<(usize, String)> = items
+                        .iter()
+                        .filter_map(|item| match *item {
+                            commands::OverflowItem::Command { id, .. } => {
+                                crate::presentation::keyboard::binding::user_command_alias(id)
+                                    .map(|alias| (id, alias))
+                            }
+                            commands::OverflowItem::Separator => None,
+                        })
+                        .collect();
                     let mut menu = MenuBuilder::new_popup().ok()?.with_style(
                         crate::presentation::components::popup_menu::MenuPopupStyle::from_theme(
                             &state.ui.theme_state.theme,
                         ),
                     );
-                    for (id, enabled) in items {
-                        let text = commands::display_name(id);
-                        menu = if enabled {
-                            menu.add_item(id, &text)
-                        } else {
-                            menu.add_disabled_item(id, &text)
+                    for item in items {
+                        menu = match item {
+                            commands::OverflowItem::Separator => menu.add_separator(),
+                            commands::OverflowItem::Command { id, enabled } => {
+                                let text = commands::display_name(id);
+                                if enabled {
+                                    menu.add_item(id, &text)
+                                } else {
+                                    menu.add_disabled_item(id, &text)
+                                }
+                            }
                         };
                     }
-                    Some(PopupRequest::new(menu, window, (x, y)))
+                    Some(PopupRequest::new(menu, window, (x, y)).with_data(aliases))
                 },
-                |_state, cmd, ()| move || popup_host::forward_as_command(window, cmd),
+                |_state, cmd, aliases| {
+                    let alias = aliases
+                        .into_iter()
+                        .find(|(id, _)| *id == cmd)
+                        .map(|(_, alias)| alias);
+                    move || match alias {
+                        Some(alias) => {
+                            use crate::presentation::windows::main_window::app_message::{
+                                AppMessage, post_app_message,
+                            };
+                            post_app_message(window, AppMessage::RunUserCommandAlias { alias });
+                        }
+                        None => popup_host::forward_as_command(window, cmd),
+                    }
+                },
             );
         }
     }

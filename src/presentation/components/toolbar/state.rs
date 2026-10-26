@@ -32,17 +32,20 @@ pub(crate) struct ButtonLayout {
 
 /// ウィンドウプロシージャが `GWLP_USERDATA` 経由で触る可変状態。
 pub(crate) struct CommandBarState {
-    /// 主ボタン（[`commands::PRIMARY`](super::commands::PRIMARY) と同順）。
+    /// 主ボタン（実効構成 `CommandBarLayout::primary` のコマンドを同順に、#2604）。
     pub(crate) buttons: Vec<ButtonItem>,
-    /// 「…」オーバーフローボタン。常に 1 個で、常に有効。
+    /// `buttons` のうち、**直前に区切り線を入れる**位置（[`split_primary`](super::commands::split_primary)
+    /// が実効構成の区切り線から作る）。性質の違う群の境目を分ける（#1038）。
+    pub(crate) group_breaks: Vec<usize>,
+    /// 「…」オーバーフローボタン。常に 1 個。載せるコマンドが無い構成（#2604）でだけ無効。
     pub(crate) overflow: ButtonItem,
     /// 実際に帯へ並べた配置。先頭から `primary_shown` 個が `buttons` に対応し、その次
     /// （＝末尾）が `overflow` の配置。幅が足りないときは `primary_shown < buttons.len()` になる。
     pub(crate) layouts: Vec<ButtonLayout>,
     /// `layouts` の先頭のうち、`buttons` へ対応づく個数。`overflow` の位置でもある。
     pub(crate) primary_shown: usize,
-    /// 区切り線。群の境目（[`PRIMARY_GROUP_BREAKS`](super::commands::PRIMARY_GROUP_BREAKS)、
-    /// #1038）と「主ボタン群と「…」の間」の 1 本を左から順に持つ。幅が足りず 1 個も
+    /// 区切り線。群の境目（`group_breaks`、#1038）と「主ボタン群と「…」の間」の 1 本を
+    /// 左から順に持つ。幅が足りず 1 個も
     /// 並べられないときは空。
     pub(crate) separators: Vec<RECT>,
     /// hover 中のボタン（`layouts` のインデックス）と、そこへ出入りするフェード（#682）。
@@ -86,5 +89,25 @@ impl CommandBarState {
     /// 有効なボタンだけを対象にしたヒットテスト。無効ボタンは hover も押下もしない。
     pub(crate) fn enabled_at(&self, index: usize) -> bool {
         self.button_at(index).is_some_and(|b| b.enabled)
+    }
+
+    /// 主ボタンを差し替え（#2604 の構成変更）、外した古いボタンを返す（アイコンの破棄は呼び出し側）。
+    ///
+    /// 押下とフォーカスは**配置の添字**で持っているので、並びが変わると同じ添字が別のボタンを
+    /// 指す。押したままのボタンが別コマンドとして `WM_LBUTTONUP` で発火しないよう捨てる。
+    /// 配置（`layouts`）も古い並びのものなので空にし、次の `recompute_layout` まで何も当たらない
+    /// ようにする。hover はウィンドウのタイマーを握るので呼び出し側で止める。
+    pub(crate) fn replace_buttons(
+        &mut self,
+        buttons: Vec<ButtonItem>,
+        group_breaks: Vec<usize>,
+    ) -> Vec<ButtonItem> {
+        self.pressed = None;
+        self.focused = None;
+        self.layouts.clear();
+        self.separators.clear();
+        self.primary_shown = 0;
+        self.group_breaks = group_breaks;
+        std::mem::replace(&mut self.buttons, buttons)
     }
 }

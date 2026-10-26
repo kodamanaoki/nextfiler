@@ -2051,8 +2051,15 @@ impl ToolbarOperation for MockToolbar {
     fn set_command_context(&mut self, context: CommandContext) {
         self.contexts.lock().unwrap().push(context);
     }
-    fn overflow_items(&self) -> Vec<(usize, bool)> {
+    fn overflow_items(
+        &self,
+    ) -> Vec<crate::presentation::components::toolbar::commands::OverflowItem> {
         Vec::new()
+    }
+    fn set_layout(
+        &mut self,
+        _: crate::presentation::components::toolbar::commands::CommandBarLayout,
+    ) {
     }
 }
 

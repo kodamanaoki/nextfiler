@@ -8,7 +8,8 @@
 //!
 //! 帯の幅が足りないと後ろのボタンから落ちるため、実際に並べた配置（`layouts`）の添字は幅で
 //! 動く。これを child id にすると、ウィンドウ幅を変えただけで支援技術のキャッシュが別のボタンを
-//! 指す。そこで child id は [`commands::PRIMARY`] の**宣言順 + 「…」**で固定し、配置との
+//! 指す。そこで child id は実効構成の主ボタン列（`state.buttons`、#2604）の**宣言順 + 「…」**で
+//! 固定し、配置との
 //! 対応は [`layout_index_of`] / [`item_index_of`] が写す。両者は幅が足りているときしか
 //! 一致しない（`overflow_index` が `buttons.len()` とずれるのと同じ理由）。
 
@@ -78,16 +79,17 @@ fn item_index_of(layout: usize, primary_count: usize, primary_shown: usize) -> O
 
 /// 宣言順 `index` の項目の読み上げ名。
 ///
-/// ツールチップ（`tooltip_text`）と同じくコマンドレジストリから引くが、ショートカットは
-/// 併記しない（読み上げでは `accKeyboardShortcut` が別に扱う領分）。
-fn item_name(index: usize) -> String {
-    if index == commands::PRIMARY.len() {
+/// ツールチップ（`tooltip_text`）と同じく [`commands::label`] から引くが、ショートカットは
+/// 併記しない（読み上げでは `accKeyboardShortcut` が別に扱う領分）。並びは帯が実際に持つ
+/// ボタン列（`[command_bar]` を反映した実効構成、#2604）。
+fn item_name(state: &CommandBarState, index: usize) -> String {
+    if index == state.buttons.len() {
         return crate::fl!("cmd-overflow");
     }
-    commands::PRIMARY
+    state
+        .buttons
         .get(index)
-        .and_then(|&id| crate::presentation::command_registry::by_id(id))
-        .map(|c| crate::infrastructure::i18n::tr(c.name_key))
+        .map(|b| commands::label(b.id))
         .unwrap_or_default()
 }
 
@@ -109,11 +111,11 @@ fn snapshot(hwnd: HWND) -> Option<BarSnapshot> {
                 state.buttons[index].enabled
             };
             // 配置を持たない（幅で落ちた）ボタンは、どこからも実行できない。「…」の
-            // オーバーフローメニューに載るのは `commands::OVERFLOW` の固定リストで、
+            // オーバーフローメニューに載るのは実効構成の `overflow` 列で、
             // 落ちた主ボタンはそこに含まれない。「押せます」と言わないほうが害が小さい。
             let available = enabled && layout.is_some();
             BarItem {
-                name: item_name(index),
+                name: item_name(state, index),
                 role: if index == primary_count {
                     ROLE_SYSTEM_BUTTONDROPDOWN
                 } else {

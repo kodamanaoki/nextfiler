@@ -1821,6 +1821,12 @@ pub unsafe fn handle(
             crate::infrastructure::keyboard_layout::fill_if_missing(&mut config);
             crate::presentation::keyboard::binding::reload_from_config(&config);
         }
+        // コマンドバーの構成（`[command_bar]`、#2604）。表を作り直した**直後に**同じ版から引く
+        // ——ユーザー定義コマンドのボタンは表の slot を id に持つので、版がずれると押したボタンが
+        // 別のエイリアスへ解ける。同じ構成なら帯は何もしない。
+        if let Some(tb) = state.ui.ui_components.toolbar.as_mut() {
+            tb.set_layout(crate::presentation::keyboard::binding::command_bar());
+        }
 
         // クラウドの有効/無効が変わったときだけツリールートを再構築する（#639）。
         // テーマ/フォント/言語のみの変更で毎回ツリーを畳まないよう、差分があるときに限る。

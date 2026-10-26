@@ -765,3 +765,17 @@ mode = "system"
 # コマンド名は [keybindings] と同じ解決です（内蔵コマンド名・エイリアス・旧名。無ければ
 # [[user_commands]] のエイリアス）。不正な方向列表記や不明なコマンド名はそのエントリだけ
 # 無視して起動時にログ警告します。
+
+# --- コマンドバーの構成（#2604） ---
+#
+# ヘッダー帯のコマンドバーに並べるコマンドを決めます。primary は帯へ直接並べるボタン、
+# overflow は右端の「…」メニューへ収めるコマンドです。下の例が既定構成そのものです。
+# 各要素はコマンド名（コマンドパレットと [keybindings] と同じ名前・エイリアス。- / _ と大小は無視）、
+# [[user_commands]] のエイリアス、または "separator"（区切り線）。
+# 片方の列を書かなければその列は既定、[] は空（主ボタンが 0 個でも「…」は帯の先頭に出ます）。
+# 不明な名前・コマンドパレットに載らないコマンド・重複（primary が先勝ち）は、そのエントリだけ
+# 無視して起動時にログ警告します。設定ダイアログの OK で即時反映されます。
+#
+# [command_bar]
+# primary = ["go-back", "go-forward", "go-up", "separator", "copy", "move", "rename", "delete"]
+# overflow = ["new-folder", "toggle-grid", "toggle-hidden", "select-all", "attributes"]
