@@ -110,8 +110,126 @@ pub mod glyph {
     /// 標準メニューの `MF_CHECKED` が描いていた印を、アイコン列の同じ位置へ自前で置く。
     pub const CHECK: u16 = 0xE73E;
     /// 施錠（`Lock`）。タブロック（#1395）中のタブで × ボタンの位置に描く（閉じられないことの
-    /// 印）。
+    /// 印）。タブロックとツリーのロック（#1898）のコマンドグリフも兼ねる。
     pub const LOCK: u16 = 0xE72E;
+
+    // ---- コマンドのグリフ（#2606） ----------------------------------------------------------
+    //
+    // 任意のコマンドをコマンドバーへ置けるようにする（#2604）ための割り当て。どのコマンドへ
+    // どれを当てたかは `command_registry` の `glyph` が単一ソース。名前は絵柄ではなく意味で付ける。
+    //
+    // **Segoe MDL2 Assets にも在るコードポイントだけを使う。** Windows 10 では
+    // [`icon_face`](super::icon_face) が MDL2 へ落ちるため、Fluent にしか無いグリフ
+    // （`PageAdd` U+EA1A・`FolderSearch` U+EE1A など）は空白になる。
+    // `registry_glyphs_exist_in_both_icon_fonts` が両フォントで見張るが、測れるのは**テストを
+    // 流した機に入っている MDL2**（開発機は Windows 11 同梱版）までで、Windows 10 同梱の旧版に
+    // 同じグリフが在ることは実測していない。
+    //
+    // 右クリックメニューが同じコマンドへ既に絵を当てているもの（属性の変更＝[`PROPERTIES`]、
+    // エクスプローラーで開く＝[`FOLDER`]、ごみ箱を空にする＝[`DELETE`]）は、それに合わせて
+    // 新しい定数を作らない。メニューとバーで同じコマンドの絵が食い違わないようにするため。
+
+    /// 元に戻す（`Undo`）。[`RESTORE`] と同じ絵柄——ごみ箱からの復元も「元に戻す」の一種で、
+    /// 右クリックメニュー（#678）が既にこの絵を使っている。
+    pub const UNDO: u16 = 0xE7A7;
+    /// やり直し（`Redo`）。[`UNDO`] と対。
+    pub const REDO: u16 = 0xE7A6;
+    /// すべて選択（`SelectAll`）。
+    pub const SELECT_ALL: u16 = 0xE8B3;
+    /// パターン・プリセットでマーク（`MultiSelect`）。
+    pub const MARK: u16 = 0xE762;
+    /// 移動先を指定して開く（`Go`＝斜め上の矢印）。「場所へ移動」。
+    pub const GO_TO: u16 = 0xE8AD;
+    /// 左右ペインの入れ替え（`Switch`＝逆向きの 2 本の矢印）。
+    pub const SWAP: u16 = 0xE8AB;
+    /// 新しいウィンドウ（`OpenInNewWindow`）。
+    pub const NEW_WINDOW: u16 = 0xE8A7;
+    /// 新しいファイル（`Document`）。ファイル一括作成も同じ絵（同じ動詞の変種）。
+    ///
+    /// 「＋」付きの `PageAdd`（U+EA1A）は MDL2 に無いため使わない。
+    pub const NEW_FILE: u16 = 0xE8A5;
+    /// 編集（`Edit`＝ペン）。
+    pub const EDIT: u16 = 0xE70F;
+    /// 実行（`Play`）。
+    pub const EXECUTE: u16 = 0xE768;
+    /// ビューアーで開く（`ReadingMode`＝開いた本）。
+    ///
+    /// 隠しファイル表示の [`SHOW_HIDDEN`]（`View`＝目）とは別の絵にしてある。
+    pub const VIEWER: u16 = 0xE736;
+    /// 複製（`SaveCopy`）。
+    pub const DUPLICATE: u16 = 0xEA35;
+    /// 圧縮（`ZipFolder`）。
+    pub const COMPRESS: u16 = 0xF012;
+    /// タイムスタンプの変更（`DateTime`）。
+    pub const TIMESTAMP: u16 = 0xEC92;
+    /// ブロックの解除（`Unlock`）。インターネットから来たファイルの印を外す。
+    pub const UNBLOCK: u16 = 0xE785;
+    /// フォルダーの同期（`SyncFolder`）。
+    pub const SYNC_FOLDER: u16 = 0xE8F7;
+    /// 絞り込み（`Filter`＝漏斗）。プリセット・保存したフィルター・ツリーの絞り込みで共用。
+    pub const FILTER: u16 = 0xE71C;
+    /// ファイルの検証（`CheckList`）。
+    pub const VERIFY: u16 = 0xE9D5;
+    /// チェックサムファイルの作成（`Certificate`）。
+    pub const CHECKSUM: u16 = 0xEB95;
+    /// チェックサムファイルで一括検証（`DocumentApproval`）。
+    pub const VERIFY_CHECKSUM: u16 = 0xF28B;
+    /// テキストの文字コード・改行の変換（`Font`＝「AA」）。
+    pub const TEXT_ENCODING: u16 = 0xE8D2;
+    /// フォルダーサイズの計算（`PieSingle`）。占有サイズ版も同じ絵。
+    pub const SIZE: u16 = 0xEB05;
+    /// ファイルタイプサマリー（`AreaChart`）。
+    pub const SUMMARY: u16 = 0xE9D2;
+    /// 一覧のエクスポート（`Export`）。
+    pub const EXPORT: u16 = 0xEDE1;
+    /// ドライブの取り外し（`Eject`）。
+    pub const EJECT: u16 = 0xF847;
+    /// ネットワークドライブの割り当て（`MapDrive`）。
+    pub const MAP_DRIVE: u16 = 0xE8CE;
+    /// ネットワークドライブの切断（`DisconnectDrive`）。[`MAP_DRIVE`] と対。
+    pub const DISCONNECT_DRIVE: u16 = 0xE8CD;
+    /// ユーザーコマンド（`LightningBolt`）。
+    pub const USER_COMMANDS: u16 = 0xE945;
+    /// タグを付ける（`Tag`）。
+    pub const TAG: u16 = 0xE8EC;
+    /// 登録フォルダーの一覧（`FavoriteList`）。[`FAVORITE_FOLDER`] と対。
+    pub const FAVORITE_LIST: u16 = 0xE728;
+    /// タブの一覧（`TaskView`）。
+    pub const TAB_LIST: u16 = 0xE7C4;
+    /// 保存（`Save`）。タブセットの保存。
+    pub const SAVE: u16 = 0xE74E;
+    /// タブセットを開く（`Set`＝重なった角丸の枠）。
+    pub const TAB_SET: u16 = 0xF5ED;
+    /// 自動更新の一時停止（`Pause`）。
+    pub const PAUSE: u16 = 0xE769;
+    /// ツリーを現在のフォルダーまで展開（`Location`）。
+    pub const REVEAL: u16 = 0xE81D;
+    /// ツリーをすべて折りたたむ（`CollapseContent`）。
+    pub const COLLAPSE_ALL: u16 = 0xF165;
+    /// ツリーを現在のフォルダー以外折りたたむ（`CollapseContentSingle`）。
+    pub const COLLAPSE_OTHERS: u16 = 0xF166;
+    /// 並べ替えの基準を選ぶ（`Sort`）。
+    pub const SORT: u16 = 0xE8CB;
+    /// グループ化の基準を選ぶ（`GroupList`）。
+    pub const GROUP: u16 = 0xF168;
+    /// プレビューの表示切替（`Preview`）。
+    pub const PREVIEW: u16 = 0xE8FF;
+    /// 設定（`Settings`＝歯車）。
+    pub const SETTINGS: u16 = 0xE713;
+    /// キーボードショートカット一覧（`KeyboardShortcut`）。
+    pub const SHORTCUTS: u16 = 0xEDA7;
+    /// 通知履歴（`Ringer`＝ベル）。
+    pub const NOTIFICATIONS: u16 = 0xEA8F;
+    /// 操作ログ（`ReportDocument`）。
+    pub const LOG: u16 = 0xE9F9;
+    /// ジョブ一覧（`Processing`＝歯車 2 つ）。
+    pub const JOBS: u16 = 0xE9F5;
+    /// SMB 接続の一覧（`Network`）。
+    pub const NETWORK: u16 = 0xE968;
+    /// 接続の管理（`Connect`）。
+    pub const CONNECTIONS: u16 = 0xE703;
+    /// クラウド接続の管理（`Cloud`）。
+    pub const CLOUD: u16 = 0xE753;
 }
 
 /// フォントが最も鮮明に描画される推奨ピクセルサイズ。これ以外は滲む。
@@ -163,29 +281,66 @@ unsafe fn create_font(face: &str, height: i32) -> HFONT {
 /// 利用可能なアイコンフォント面を判定する。`"Segoe Fluent Icons"` が GDI により
 /// 別フォントへ差し替えられた場合は `"Segoe MDL2 Assets"` を採用する。
 fn detect_icon_face() -> &'static str {
-    const FLUENT: &str = "Segoe Fluent Icons";
-    const MDL2: &str = "Segoe MDL2 Assets";
-
     unsafe {
         let hdc = GetDC(None);
         if hdc.is_invalid() {
-            return MDL2;
+            return MDL2_FACE;
         }
-        let font = create_font(FLUENT, -16);
+        let font = create_font(FLUENT_FACE, -16);
         let old = SelectObject(hdc, HGDIOBJ(font.0));
-        let mut name = [0u16; 64];
-        let n = GetTextFaceW(hdc, Some(&mut name)) as usize;
+        let installed = selected_face_is(hdc, FLUENT_FACE);
         SelectObject(hdc, old);
         let _ = DeleteObject(HGDIOBJ(font.0));
         ReleaseDC(None, hdc);
 
-        // n は終端 NUL を含む文字数。要求フォントがそのまま返れば搭載済み。
-        let end = n.saturating_sub(1).min(name.len());
-        if String::from_utf16_lossy(&name[..end]) == FLUENT {
-            FLUENT
-        } else {
-            MDL2
+        if installed { FLUENT_FACE } else { MDL2_FACE }
+    }
+}
+
+/// Windows 11 標準のアイコンフォント面名。
+pub(crate) const FLUENT_FACE: &str = "Segoe Fluent Icons";
+/// Windows 10 でのフォールバック先（コードポイント互換）。
+pub(crate) const MDL2_FACE: &str = "Segoe MDL2 Assets";
+
+/// `hdc` に選択中のフォントが `face` そのものか（GDI が別フォントへ差し替えていないか）。
+unsafe fn selected_face_is(hdc: windows::Win32::Graphics::Gdi::HDC, face: &str) -> bool {
+    let mut name = [0u16; 64];
+    let n = unsafe { GetTextFaceW(hdc, Some(&mut name)) } as usize;
+    // n は終端 NUL を含む文字数。要求フォントがそのまま返れば搭載済み。
+    let end = n.saturating_sub(1).min(name.len());
+    String::from_utf16_lossy(&name[..end]) == face
+}
+
+/// `face` 面に `glyph` のグリフが在るか。`face` が搭載されていなければ `None`（測れない）。
+#[cfg(test)]
+pub(crate) fn face_has_glyph(face: &str, glyph: u16) -> Option<bool> {
+    use windows::Win32::Graphics::Gdi::{GGI_MARK_NONEXISTING_GLYPHS, GetGlyphIndicesW};
+
+    unsafe {
+        let hdc = GetDC(None);
+        if hdc.is_invalid() {
+            return None;
         }
+        let font = create_font(face, -16);
+        let old = SelectObject(hdc, HGDIOBJ(font.0));
+        let result = if selected_face_is(hdc, face) {
+            let mut index = [0u16; 1];
+            let n = GetGlyphIndicesW(
+                hdc,
+                PCWSTR([glyph, 0].as_ptr()),
+                1,
+                index.as_mut_ptr(),
+                GGI_MARK_NONEXISTING_GLYPHS,
+            );
+            // 失敗（GDI_ERROR）は測れなかった扱い。無いグリフは 0xFFFF で返る。
+            (n == 1).then_some(index[0] != 0xFFFF)
+        } else {
+            None
+        };
+        SelectObject(hdc, old);
+        let _ = DeleteObject(HGDIOBJ(font.0));
+        ReleaseDC(None, hdc);
+        result
     }
 }
 
