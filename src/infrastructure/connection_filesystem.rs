@@ -167,6 +167,13 @@ impl<P: ConnectionProvider> FileSystem for ConnectionFileSystem<P> {
     ///
     /// 大小を無視しても違う段があれば列挙せずに `false`。列挙の失敗はそのまま上げる——黙って
     /// `false` に倒すと、出所自身への上書きへ進む。
+    ///
+    /// 列挙が読めなかった行を黙って捨てる provider（FTP の `LIST`）では、実在の綴りが「並ばない」に
+    /// 数えられうる。その誤りは「同じ項目」側（＝上書きせず Skip）に倒れ、出所を失う側には倒れない。
+    ///
+    /// 列挙は衝突した項目ごとに払い、覚えておかない（大小だけ違う綴りの衝突は稀で、覚えると
+    /// 他のクライアントの変更で古くなる）。大小を区別しないサーバーで大きなフォルダーを大小違いの
+    /// 宛先へ畳むと、配下の衝突の数だけ親を列挙する。
     fn aliases_same_entry(&self, a: &Path, b: &Path) -> Result<bool, AppError> {
         let (a, b) = (NameEquivalence::Exact.key(a), NameEquivalence::Exact.key(b));
         let split = |s: &str| -> Vec<String> {

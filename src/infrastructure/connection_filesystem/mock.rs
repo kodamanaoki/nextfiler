@@ -347,7 +347,9 @@ impl ConnectionProvider for MockConnectionProvider {
         Self::check_alive(session)?;
         let tk = self.remote.key_of(target);
         let parent = parent_key(&tk).unwrap_or_else(|| "/".to_string());
-        let nk = self.remote.fold(join_key(&parent, new_name));
+        // 新しい名前は寄せない。大小を区別しないサーバーでも、大小だけ違う名前への改名は綴りを
+        // 変える（Windows の改名と同じ）。親は `tk` が既に実在の綴りへ寄せてある。
+        let nk = join_key(&parent, new_name);
         let mut tree = self.remote.tree.lock().unwrap();
         let entry = tree.remove(&tk).ok_or(AppError::PathNotFound(tk))?;
         tree.insert(nk, entry);
