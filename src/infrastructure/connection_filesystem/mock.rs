@@ -31,6 +31,9 @@ pub struct MockRemote {
     connects: Arc<AtomicUsize>,
     /// 立っていると `connect` が接続拒否（`ConnectionRefused`）で失敗する（#2139）。
     refuse_connections: Arc<AtomicBool>,
+    /// 立っていると、パスの各段を大小を無視して実在の綴りへ寄せる（Windows ホストの SFTP /
+    /// FTP サーバーの代役、#2804）。
+    case_insensitive: Arc<AtomicBool>,
     tree: Arc<Mutex<BTreeMap<String, Entry>>>,
 }
 
@@ -82,6 +85,7 @@ impl MockRemote {
         Self {
             connects: Arc::new(AtomicUsize::new(0)),
             refuse_connections: Arc::new(AtomicBool::new(false)),
+            case_insensitive: Arc::new(AtomicBool::new(false)),
             tree: Arc::new(Mutex::new(tree)),
         }
     }
@@ -90,6 +94,43 @@ impl MockRemote {
     /// `kill_session` と違い再接続でも回復しないので、「読み口の失敗」を FS の外から作れる。
     pub fn refuse_connections(&self) {
         self.refuse_connections.store(true, Ordering::SeqCst);
+    }
+
+    /// 大小を区別しないサーバーにする（#2804）。以後の操作は、各段を実在の綴りへ寄せてから
+    /// 引く（無い段は書かれたまま）。列挙は実在の綴りを返す——`realpath` が入力どおりの綴りを
+    /// 返す実サーバー（OpenSSH + drvfs）と同じく、実表記を知る手段は列挙だけ。
+    pub fn make_case_insensitive(&self) {
+        self.case_insensitive.store(true, Ordering::SeqCst);
+    }
+
+    /// `path` を木のキーへ変換する。大小を区別しないなら各段を実在の綴りへ寄せる。
+    fn key_of(&self, path: &Path) -> String {
+        self.fold(key(path))
+    }
+
+    /// キー `k` の各段を、大小を無視して実在の綴りへ寄せる（区別するサーバーではそのまま）。
+    /// 同じ綴りがあればそれを優先し、無ければ大小だけ違う実在の項目、それも無ければ書かれたまま。
+    fn fold(&self, k: String) -> String {
+        if !self.case_insensitive.load(Ordering::SeqCst) {
+            return k;
+        }
+        let tree = self.tree.lock().unwrap();
+        let mut resolved = "/".to_string();
+        for seg in k.split('/').filter(|s| !s.is_empty()) {
+            let exact = join_key(&resolved, seg);
+            resolved = if tree.contains_key(&exact) {
+                exact
+            } else {
+                tree.keys()
+                    .find(|real| {
+                        parent_key(real).as_deref() == Some(resolved.as_str())
+                            && base_name(real).to_lowercase() == seg.to_lowercase()
+                    })
+                    .cloned()
+                    .unwrap_or(exact)
+            };
+        }
+        resolved
     }
 
     /// 接続確立回数のカウンタ（テストが `.load()` で観測する）。
@@ -115,7 +156,8 @@ impl MockRemote {
 
     /// ファイル本体を読む（存在しない／ディレクトリなら `None`）。
     pub fn read_file(&self, path: &str) -> Option<Vec<u8>> {
-        match self.tree.lock().unwrap().get(&key(Path::new(path))) {
+        let k = self.key_of(Path::new(path));
+        match self.tree.lock().unwrap().get(&k) {
             Some(Entry::File(b)) => Some(b.clone()),
             _ => None,
         }
@@ -222,7 +264,7 @@ impl ConnectionProvider for MockConnectionProvider {
 
     fn list_dir(&self, session: &Self::Session, path: &Path) -> Result<Vec<FileItem>, AppError> {
         Self::check_alive(session)?;
-        let dk = key(path);
+        let dk = self.remote.key_of(path);
         let tree = self.remote.tree.lock().unwrap();
         if dk != "/" && !matches!(tree.get(&dk), Some(Entry::Dir)) {
             return Err(AppError::PathNotFound(dk));
@@ -249,7 +291,7 @@ impl ConnectionProvider for MockConnectionProvider {
 
     fn stat(&self, session: &Self::Session, path: &Path) -> Result<FileItem, AppError> {
         Self::check_alive(session)?;
-        let k = key(path);
+        let k = self.remote.key_of(path);
         if k == "/" {
             return Ok(FileItem::new(
                 "/".to_string(),
@@ -265,7 +307,7 @@ impl ConnectionProvider for MockConnectionProvider {
 
     fn create_dir(&self, session: &Self::Session, path: &Path) -> Result<PathBuf, AppError> {
         Self::check_alive(session)?;
-        let k = key(path);
+        let k = self.remote.key_of(path);
         self.remote.tree.lock().unwrap().insert(k, Entry::Dir);
         Ok(path.to_path_buf())
     }
@@ -277,7 +319,9 @@ impl ConnectionProvider for MockConnectionProvider {
         base: &str,
     ) -> Result<PathBuf, AppError> {
         Self::check_alive(session)?;
-        let k = join_key(&key(parent), base);
+        let k = self
+            .remote
+            .fold(join_key(&self.remote.key_of(parent), base));
         let mut tree = self.remote.tree.lock().unwrap();
         if self.exclusive_create && tree.contains_key(&k) {
             return Err(AppError::AlreadyExists(k));
@@ -301,9 +345,9 @@ impl ConnectionProvider for MockConnectionProvider {
         new_name: &str,
     ) -> Result<(), AppError> {
         Self::check_alive(session)?;
-        let tk = key(target);
+        let tk = self.remote.key_of(target);
         let parent = parent_key(&tk).unwrap_or_else(|| "/".to_string());
-        let nk = join_key(&parent, new_name);
+        let nk = self.remote.fold(join_key(&parent, new_name));
         let mut tree = self.remote.tree.lock().unwrap();
         let entry = tree.remove(&tk).ok_or(AppError::PathNotFound(tk))?;
         tree.insert(nk, entry);
@@ -312,7 +356,7 @@ impl ConnectionProvider for MockConnectionProvider {
 
     fn delete_one(&self, session: &Self::Session, path: &Path) -> Result<(), AppError> {
         Self::check_alive(session)?;
-        let k = key(path);
+        let k = self.remote.key_of(path);
         let mut tree = self.remote.tree.lock().unwrap();
         // サブツリーごと削除する（ディレクトリ配下も消す）。
         let prefix = format!("{k}/");
@@ -326,7 +370,7 @@ impl ConnectionProvider for MockConnectionProvider {
         path: &Path,
     ) -> Result<EmptyDirRemoval, AppError> {
         Self::check_alive(session)?;
-        let k = key(path);
+        let k = self.remote.key_of(path);
         let mut tree = self.remote.tree.lock().unwrap();
         if !matches!(tree.get(&k), Some(Entry::Dir)) {
             return Err(AppError::PathNotFound(k));
@@ -347,11 +391,13 @@ impl ConnectionProvider for MockConnectionProvider {
         new_name: Option<&str>,
     ) -> Result<(), AppError> {
         Self::check_alive(session)?;
-        let sk = key(src);
+        let sk = self.remote.key_of(src);
         let name = new_name
             .map(str::to_string)
             .unwrap_or_else(|| base_name(&sk));
-        let dk = join_key(&key(dest_parent), &name);
+        let dk = self
+            .remote
+            .fold(join_key(&self.remote.key_of(dest_parent), &name));
         let mut tree = self.remote.tree.lock().unwrap();
         let bytes = match tree.get(&sk) {
             Some(Entry::File(b)) => b.clone(),
@@ -369,11 +415,13 @@ impl ConnectionProvider for MockConnectionProvider {
         new_name: Option<&str>,
     ) -> Result<(), AppError> {
         Self::check_alive(session)?;
-        let sk = key(src);
+        let sk = self.remote.key_of(src);
         let name = new_name
             .map(str::to_string)
             .unwrap_or_else(|| base_name(&sk));
-        let dk = join_key(&key(dest_parent), &name);
+        let dk = self
+            .remote
+            .fold(join_key(&self.remote.key_of(dest_parent), &name));
         let mut tree = self.remote.tree.lock().unwrap();
         let entry = tree.remove(&sk).ok_or(AppError::PathNotFound(sk))?;
         tree.insert(dk, entry);
@@ -389,7 +437,7 @@ impl ConnectionProvider for MockConnectionProvider {
         let bytes = self
             .remote
             .read_file(&path.to_string_lossy().replace('\\', "/"))
-            .ok_or(AppError::PathNotFound(key(path)))?;
+            .ok_or(AppError::PathNotFound(self.remote.key_of(path)))?;
         Ok(Box::new(MockReader {
             _lease: lease,
             cursor: Cursor::new(bytes),
@@ -408,7 +456,7 @@ impl ConnectionProvider for MockConnectionProvider {
         Ok(Box::new(MockWriter {
             lease,
             remote: self.remote.clone(),
-            key: key(path),
+            key: self.remote.key_of(path),
             buf: Vec::new(),
             committed: false,
             progress: progress_callback,

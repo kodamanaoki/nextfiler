@@ -1067,6 +1067,20 @@ pub trait FileSystem: Send + Sync {
         path.to_path_buf()
     }
 
+    /// 綴りの違う 2 つのパス `a` / `b` が、この FS 上の**同じ項目**を指すかを確かめる（#2804）。
+    /// [`canonicalize_path`](Self::canonicalize_path) どうしの比較が外れたときだけ呼ぶ追加の判定で、
+    /// 呼び出し側は「衝突の相手が出所自身か」（`copy_one_item`）。両方とも実在する前提で呼ぶ。
+    ///
+    /// 大小を区別しないサーバー（Windows ホストの SFTP 等）は大小だけ違う綴りを同じ項目へ解決するが、
+    /// 宣言（[`name_equivalence`](Self::name_equivalence)）は接続前に決まり、`realpath` も
+    /// 入力どおりの綴りを返す（実測）。実表記を返すのは列挙だけなので、通信して確かめる FS が
+    /// override する。**往復を払うのは衝突した項目だけ**——UI スレッドから呼ばない。
+    ///
+    /// 既定は `Ok(false)`（判定できない＝従来どおり別物として扱う）。
+    fn aliases_same_entry(&self, _a: &Path, _b: &Path) -> Result<bool, AppError> {
+        Ok(false)
+    }
+
     /// `path` の場所がファイルシステム上の実フォルダーに対応するなら、その絶対パスを返す
     /// （#2299）。対応しない場所は `None`。Shell では名前空間のルート（デスクトップ。
     /// `SFGAO_FILESYSTEM` は立つが親を持たず、一覧に PC・ごみ箱等が並ぶ）も `None`。
