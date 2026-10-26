@@ -3,7 +3,8 @@
 //!
 //! WPD は同じ端末でダウンロードのストリームが開いていると `begin_upload`・上書きの退避改名を
 //! `ERROR_BUSY` で拒む。`BusyDeviceFs` は「出所の reader が生きている間は `open_write` / `rename` を
-//! 拒む」端末を再現する（生存数は reader の `Drop` で減る）。
+//! 拒む」端末を再現する（生存数は reader の `Drop` で減る）。`busy_while_writing` を立てると、
+//! writer が生きている間の `open_read` も拒む。
 
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
@@ -39,6 +40,27 @@ impl Drop for CountedReader {
     }
 }
 
+/// 生存数を数える writer。
+pub struct CountedWriter {
+    pub inner: Box<dyn std::io::Write + Send>,
+    pub alive: Arc<AtomicUsize>,
+}
+
+impl std::io::Write for CountedWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.inner.write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+impl Drop for CountedWriter {
+    fn drop(&mut self) {
+        self.alive.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// `MockFileSystem` に委譲し、端末の「読み取りが開いている間は書けない」制約を足す FS。
 pub struct BusyDeviceFs {
     pub inner: MockFileSystem,
@@ -54,6 +76,11 @@ pub struct BusyDeviceFs {
     pub size_hints: Arc<Mutex<Vec<Option<u64>>>>,
     /// 真なら `get_item` の大きさを 0 と答える（`WPD_OBJECT_SIZE` を返さない端末）。
     pub lists_zero_size: bool,
+    /// 生きている writer の数（`open_write` が返した writer の `Drop` で減る）。
+    pub writers_alive: Arc<AtomicUsize>,
+    /// 真なら、writer が生きている間の `open_read` を BUSY 相当で拒む（アップロードを開いたままの
+    /// ダウンロード開始。結合が出力を開いたままパートを読む形、#2800）。既定は偽。
+    pub busy_while_writing: bool,
 }
 
 impl BusyDeviceFs {
@@ -67,6 +94,8 @@ impl BusyDeviceFs {
             cancel_on_read: None,
             size_hints: Arc::new(Mutex::new(Vec::new())),
             lists_zero_size: false,
+            writers_alive: Arc::new(AtomicUsize::new(0)),
+            busy_while_writing: false,
         }
     }
 
@@ -98,6 +127,9 @@ impl FileSystem for BusyDeviceFs {
         Ok(item)
     }
     fn open_read(&self, path: &Path) -> Result<Box<dyn Read + Send>, AppError> {
+        if self.busy_while_writing && self.writers_alive.load(Ordering::SeqCst) > 0 {
+            return Err(Self::busy_error());
+        }
         let mut raw = self.inner.open_read(path)?;
         let mut data = Vec::new();
         raw.read_to_end(&mut data).map_err(AppError::Io)?;
@@ -224,7 +256,13 @@ impl WritableFileSystem for BusyDeviceFs {
         if self.busy_while_reading && alive > 0 {
             return Err(Self::busy_error());
         }
-        self.inner
-            .open_write(path, size_hint, progress_callback, cancellation_token)
+        let inner =
+            self.inner
+                .open_write(path, size_hint, progress_callback, cancellation_token)?;
+        self.writers_alive.fetch_add(1, Ordering::SeqCst);
+        Ok(Box::new(CountedWriter {
+            inner,
+            alive: self.writers_alive.clone(),
+        }))
     }
 }

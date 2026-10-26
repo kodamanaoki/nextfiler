@@ -21,6 +21,7 @@
 //! [`WritableFileSystem::open_write`]: crate::domain::file_system::WritableFileSystem::open_write
 //! [`split_size`]: crate::domain::split_size
 
+use crate::application::source_spool::{spool_into, spool_source};
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
     ByteProgressScope, FileSystem, FileType, ProgressInfo, WritableFileSystem, collect_directory,
@@ -28,7 +29,7 @@ use crate::domain::file_system::{
 use crate::domain::fs_boundary_path::{is_plain_child_name, join_child};
 use crate::domain::split_size::{MAX_PARTS, parse_part_name, part_name};
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -211,22 +212,72 @@ pub fn split_file(
         }
     }
 
+    // **出所の読み取りを閉じないと書き込めない FS**（WPD。#2800）は、パートを 1 個も作る前に
+    // 出所を一時ファイルへ読み切って読み取りを閉じる。分割は常に同じ FS の中で読み書きするので、
+    // 宛先がどこかを問う必要は無い（#2796 の転送は同一インスタンスかも見る）。
     let mut created: Vec<PathBuf> = Vec::new();
-    let result = split_stream(
-        fs,
-        w_fs,
-        src,
-        base_name,
-        dest_dir,
-        total_bytes,
-        part_size,
-        expected_parts,
-        size_display,
-        &taken,
-        progress,
-        cancel,
-        &mut created,
-    );
+    let result = if w_fs.needs_source_closed_before_write() {
+        let (mut file, len) = spool_split_source(
+            fs,
+            src,
+            base_name,
+            total_bytes,
+            expected_parts,
+            progress,
+            cancel,
+        )?;
+        // 一覧の大きさは古い・0（`WPD_OBJECT_SIZE` を返さない端末）でありうる。実長で
+        // パート数を数え直し、増えたぶんの名前もまとめて確かめる（書き始める前に。上と同じ理由）。
+        let expected_parts = len.div_ceil(part_size).max(1);
+        if expected_parts > MAX_PARTS {
+            return Err(AppError::SplitTooManyParts(size_display.to_string()));
+        }
+        for index in 1..=expected_parts {
+            let name = part_name(base_name, index);
+            if taken(&name) {
+                return Err(AppError::AlreadyExists(name));
+            }
+        }
+        split_stream(
+            &mut file,
+            w_fs,
+            base_name,
+            dest_dir,
+            SplitBytes {
+                progress_total: len.saturating_mul(2),
+                progress_offset: len,
+                exact_len: Some(len),
+            },
+            part_size,
+            expected_parts,
+            size_display,
+            &taken,
+            progress,
+            cancel,
+            &mut created,
+        )
+    } else {
+        // reader はこのブロックで落とす。後始末（`cleanup`）は読み取りを閉じてから走らせる。
+        let mut reader = fs.open_read(src)?;
+        split_stream(
+            &mut *reader,
+            w_fs,
+            base_name,
+            dest_dir,
+            SplitBytes {
+                progress_total: total_bytes,
+                progress_offset: 0,
+                exact_len: None,
+            },
+            part_size,
+            expected_parts,
+            size_display,
+            &taken,
+            progress,
+            cancel,
+            &mut created,
+        )
+    };
 
     match result {
         Ok(()) => Ok(created),
@@ -237,16 +288,56 @@ pub fn split_file(
     }
 }
 
+/// 分割の出所を一時ファイルへ読み切り、先頭へ巻き戻した `(ファイル, 実長)` を返す（#2800）。
+///
+/// 進捗は 1 本のバーで単調にする（#2796 の転送と同じ形）: 分母を「長さ×2」とし、読み切りが
+/// 前半、パートの書き込みが後半（[`SplitBytes::progress_offset`]）。読み切る前は実長が
+/// 分からないので一覧の大きさ（`total_bytes`）の 2 倍で出す。
+fn spool_split_source(
+    fs: &dyn FileSystem,
+    src: &Path,
+    base_name: &str,
+    total_bytes: u64,
+    expected_parts: u64,
+    progress: ProgressFn<'_>,
+    cancel: Option<&AtomicBool>,
+) -> Result<(std::fs::File, u64), AppError> {
+    let mut reader = fs.open_read(src)?;
+    spool_source(&mut *reader, &|| is_cancelled(cancel), &mut |read| {
+        if let Some(progress) = progress {
+            progress(ProgressInfo {
+                total_items: expected_parts as usize,
+                processed_items: 0,
+                total_bytes: total_bytes.saturating_mul(2),
+                processed_bytes: read,
+                current_item_name: base_name.to_string(),
+                byte_scope: ByteProgressScope::Job,
+            });
+        }
+    })
+}
+
+/// [`split_stream`] のバイト勘定。
+struct SplitBytes {
+    /// 進捗の分母。
+    progress_total: u64,
+    /// 書き込んだバイト数へ足して進捗に出す量（読み切ったぶん）。
+    progress_offset: u64,
+    /// 出所の実長が分かっているなら（読み切った）その値。各パートの `open_write` へ**実際に
+    /// 書く長さ**を申告するのに使う。WPD は申告より短く書くと確定しない（最後の端数のパート）。
+    /// 分からないなら `part_size` を申告する。
+    exact_len: Option<u64>,
+}
+
 /// [`split_file`] の本体（読み書きのループ）。作成したパートは `created` へ積み、失敗しても
 /// 呼び出し側が後始末できるようにする。
 #[allow(clippy::too_many_arguments)]
 fn split_stream(
-    fs: &dyn FileSystem,
+    reader: &mut dyn Read,
     w_fs: &dyn WritableFileSystem,
-    src: &Path,
     base_name: &str,
     dest_dir: &Path,
-    total_bytes: u64,
+    bytes: SplitBytes,
     part_size: u64,
     expected_parts: u64,
     size_display: &str,
@@ -260,15 +351,14 @@ fn split_stream(
             progress(ProgressInfo {
                 total_items: expected_parts as usize,
                 processed_items: done,
-                total_bytes,
-                processed_bytes: written,
+                total_bytes: bytes.progress_total,
+                processed_bytes: bytes.progress_offset + written,
                 current_item_name: name.to_string(),
                 byte_scope: ByteProgressScope::Job,
             });
         }
     };
 
-    let mut reader = fs.open_read(src)?;
     let mut buffer = vec![0u8; CHUNK_SIZE];
     // `buffer[carry..filled]` が「読み終えたがまだ書いていない」ぶん。パートの境界は読み出し
     // 単位と揃わないので、あふれたぶんを次のパートの先頭へ持ち越す。
@@ -309,7 +399,11 @@ fn split_stream(
         created.push(target.clone());
         report(created.len() - 1, written_total, &name);
 
-        let mut writer = w_fs.open_write(&target, Some(part_size), None, None)?;
+        let hint = match bytes.exact_len {
+            Some(len) => part_size.min(len.saturating_sub(written_total)),
+            None => part_size,
+        };
+        let mut writer = w_fs.open_write(&target, Some(hint), None, None)?;
         let mut part_written: u64 = 0;
         while part_written < part_size {
             if is_cancelled(cancel) {
@@ -442,6 +536,10 @@ pub fn join_files(
 }
 
 /// [`join_files`] の本体（読み書きのループ）。
+///
+/// **出所の読み取りを閉じないと書き込めない FS**（WPD。#2800）では、出力の書き込みを開く前に
+/// 全パートを 1 本の一時ファイルへ順に読み切る（[`join_spooled`]）。それ以外はパートを読みながら
+/// 出力へ流す。
 #[allow(clippy::too_many_arguments)]
 fn join_stream(
     fs: &dyn FileSystem,
@@ -453,18 +551,22 @@ fn join_stream(
     progress: ProgressFn<'_>,
     cancel: Option<&AtomicBool>,
 ) -> Result<(), AppError> {
-    let report = |done: usize, written: u64| {
+    let report = |done: usize, processed: u64, total: u64| {
         if let Some(progress) = progress {
             progress(ProgressInfo {
                 total_items: parts.len(),
                 processed_items: done,
-                total_bytes,
-                processed_bytes: written,
+                total_bytes: total,
+                processed_bytes: processed,
                 current_item_name: out_name.to_string(),
                 byte_scope: ByteProgressScope::Job,
             });
         }
     };
+
+    if w_fs.needs_source_closed_before_write() {
+        return join_spooled(fs, w_fs, parts, target, total_bytes, &report, cancel);
+    }
 
     let mut writer = w_fs.open_write(target, Some(total_bytes), None, None)?;
     let mut buffer = vec![0u8; CHUNK_SIZE];
@@ -474,7 +576,7 @@ fn join_stream(
         if is_cancelled(cancel) {
             return Err(AppError::OperationCancelled);
         }
-        report(done, written);
+        report(done, written, total_bytes);
 
         let mut reader = fs.open_read(path)?;
         loop {
@@ -487,15 +589,86 @@ fn join_stream(
             }
             writer.write_all(&buffer[..filled]).map_err(AppError::Io)?;
             written += filled as u64;
-            report(done, written);
+            report(done, written, total_bytes);
         }
     }
 
     // クラウド FS ではここでアップロードが完了する。完了の進捗はその後に送る。
     writer.flush().map_err(AppError::from_io)?;
-    report(parts.len(), written);
+    report(parts.len(), written, total_bytes);
     Ok(())
 }
+
+/// 全パートを一時ファイルへ読み切ってから出力を書く結合（#2800）。
+///
+/// パートは 1 個ずつ開いて読み切り、閉じてから次を開く（端末への要求は 1 本ずつ）。一時ファイルは
+/// パートごとに分けず 1 本へ足す——パートは最大 [`MAX_PARTS`] 個ありうる。出力へ申告する大きさは
+/// 読み切った実長（一覧の大きさは古い・0 でありうる。WPD は申告と書いた長さが違うと確定しない）。
+///
+/// 進捗は 1 本のバーで単調にする（#2796 の転送と同じ形）: 分母を「長さ×2」とし、読み切りが前半、
+/// 書き込みが後半。済んだパートの数は書き込みの側だけで数え（読み切り中は 0。分割の読み切りと
+/// 同じ）、書いたバイトがどのパートの終わりまで届いたかで出す。読み切りでも数えると、書き込みに
+/// 入ったところで件数が 0 へ戻る。
+fn join_spooled(
+    fs: &dyn FileSystem,
+    w_fs: &dyn WritableFileSystem,
+    parts: &[(PathBuf, u64)],
+    target: &Path,
+    total_bytes: u64,
+    report: &dyn Fn(usize, u64, u64),
+    cancel: Option<&AtomicBool>,
+) -> Result<(), AppError> {
+    let mut spool = tempfile::tempfile().map_err(AppError::Io)?;
+    let spool_total = total_bytes.saturating_mul(2);
+    // 各パートの終わりが一時ファイルのどこか（累計）。
+    let mut part_ends: Vec<u64> = Vec::new();
+    let mut read: u64 = 0;
+    for (path, _) in parts {
+        if is_cancelled(cancel) {
+            return Err(AppError::OperationCancelled);
+        }
+        report(0, read, spool_total);
+        let mut reader = fs.open_read(path)?;
+        read += spool_into(
+            &mut *reader,
+            &mut spool,
+            &|| is_cancelled(cancel),
+            &mut |n| report(0, read + n, spool_total),
+        )?;
+        part_ends.push(read);
+    }
+    spool.seek(SeekFrom::Start(0)).map_err(AppError::Io)?;
+
+    let len = read;
+    let total = len.saturating_mul(2);
+    let finished_parts = |written: u64| part_ends.iter().take_while(|&&end| end <= written).count();
+    let mut writer = w_fs.open_write(target, Some(len), None, None)?;
+    let mut buffer = vec![0u8; CHUNK_SIZE];
+    let mut written: u64 = 0;
+    report(0, len, total);
+    loop {
+        if is_cancelled(cancel) {
+            return Err(AppError::OperationCancelled);
+        }
+        let filled = spool.read(&mut buffer).map_err(AppError::Io)?;
+        if filled == 0 {
+            break;
+        }
+        writer.write_all(&buffer[..filled]).map_err(AppError::Io)?;
+        written += filled as u64;
+        report(
+            finished_parts(written).min(parts.len().saturating_sub(1)),
+            len + written,
+            total,
+        );
+    }
+    writer.flush().map_err(AppError::from_io)?;
+    report(parts.len(), total, total);
+    Ok(())
+}
+
+#[cfg(test)]
+mod spool_tests;
 
 #[cfg(test)]
 mod tests {
