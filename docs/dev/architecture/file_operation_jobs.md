@@ -485,7 +485,15 @@ pub struct JobContext<'a> {
     一部だけ宛先に居る項目を混ぜた選択や配下を畳む転送（#1984）は素通りする。ここに来るのは
     ネイティブ転送を使わない同一保存先の組（SFTP / FTP / WPD / 書き込み可能な書庫）だけで、REST
     系のクラウドは自前の `is_same_item` で同じことをしている。大文字小文字だけが違う名前（大小を
-    区別しない SFTP サーバー）やシンボリックリンク越しの別名は、パスの比較では同一と分からず対象外。
+    区別しない SFTP サーバー）は、パスの比較では同一と分からず対象外。
+  - **シンボリックリンク越しの別名は、SFTP ではサーバーの `realpath` で解決してから比べる**（#2805）。
+    `/link` → `/upload` のとき、`/upload/a.txt` を `/link` へ運ぶと既存 `/link/a.txt` は出所自身だが、
+    パスの文字列は違う。`ConnectionFileSystem::canonicalize_path` が provider の `canonicalize`
+    （SFTP は `SSH_FXP_REALPATH`）で両側を解決するので、上の比較がそのまま同一と分かる。往復は
+    衝突した項目だけで払う（`canonicalize_path` を呼ぶのは競合が見つかった後）。解決できないとき
+    （サーバーが応答しない・接続できない）は入力のパスのまま比べる＝従来どおり。FTP には解決手段が
+    無いので、FTP 上のリンク越しの別名は見逃す。UI の `is_redundant_transfer` は UI スレッドで往復
+    できないのでパスの比較のまま。
 
 ### 共有 ConflictResolver と項目単位の結果記録（#457）
 

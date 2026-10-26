@@ -11,7 +11,7 @@ use crate::domain::connection_provider::{ConnectionProvider, SessionLease};
 use crate::domain::credential::Credential;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{EmptyDirRemoval, FileItem, FileType};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Cursor, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -139,6 +139,8 @@ pub struct MockConnectionProvider {
     exclusive_create: bool,
     /// 同一インスタンス内の転送で出所を先に閉じることを宣言するか（既定 false。#2796）。
     needs_source_closed: bool,
+    /// `canonicalize` の結果の差し込み口（パス文字列 -> 結果。未登録は `None`。#2805）。
+    canonical: Arc<Mutex<HashMap<String, Option<PathBuf>>>>,
 }
 
 impl MockConnectionProvider {
@@ -147,7 +149,17 @@ impl MockConnectionProvider {
             remote,
             exclusive_create: false,
             needs_source_closed: false,
+            canonical: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// `canonicalize(path)` が `result` を返すようにする（#2805。未登録は `None`）。
+    pub fn with_canonical(self, path: &str, result: Option<PathBuf>) -> Self {
+        self.canonical
+            .lock()
+            .unwrap()
+            .insert(path.to_string(), result);
+        self
     }
 
     /// `needs_source_closed_before_write` を宣言する provider にする（WPD 相当。#2796）。
@@ -245,6 +257,16 @@ impl ConnectionProvider for MockConnectionProvider {
             }
         }
         Ok(items)
+    }
+
+    fn canonicalize(&self, session: &Self::Session, path: &Path) -> Option<PathBuf> {
+        Self::check_alive(session).ok()?;
+        self.canonical
+            .lock()
+            .unwrap()
+            .get(path.to_string_lossy().as_ref())
+            .cloned()
+            .flatten()
     }
 
     fn stat(&self, session: &Self::Session, path: &Path) -> Result<FileItem, AppError> {

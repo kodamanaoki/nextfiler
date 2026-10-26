@@ -179,6 +179,8 @@ struct TestServer {
     authorized_key: Option<PublicKey>,
     /// 署名検証まで到達した公開鍵認証の試行回数（#949。「鍵を順に試す」の観測点）。
     publickey_attempts: Arc<AtomicUsize>,
+    /// `realpath` が解決する別名の表（リンク接頭辞 → 実接頭辞。#2805）。空なら解決しない。
+    aliases: Arc<Vec<(String, String)>>,
 }
 
 impl russh::server::Server for TestServer {
@@ -189,6 +191,7 @@ impl russh::server::Server for TestServer {
             attrs: self.attrs.clone(),
             authorized_key: self.authorized_key.clone(),
             publickey_attempts: self.publickey_attempts.clone(),
+            aliases: self.aliases.clone(),
             channels: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -199,6 +202,7 @@ struct SshHandler {
     attrs: SharedAttrs,
     authorized_key: Option<PublicKey>,
     publickey_attempts: Arc<AtomicUsize>,
+    aliases: Arc<Vec<(String, String)>>,
     channels: Arc<Mutex<HashMap<ChannelId, Channel<Msg>>>>,
 }
 
@@ -265,6 +269,7 @@ impl russh::server::Handler for SshHandler {
                 tree: self.tree.clone(),
                 attrs: self.attrs.clone(),
                 dir_read: HashSet::new(),
+                aliases: self.aliases.clone(),
             };
             russh_sftp::server::run(channel.into_stream(), handler).await;
         } else {
@@ -281,6 +286,8 @@ struct SftpHandler {
     attrs: SharedAttrs,
     /// 既に一覧を返した opendir ハンドル（次回 readdir で Eof を返す）。
     dir_read: HashSet<String>,
+    /// `realpath` が解決する別名の表（リンク接頭辞 → 実接頭辞。#2805）。
+    aliases: Arc<Vec<(String, String)>>,
 }
 
 fn ok_status(id: u32) -> Status {
@@ -308,8 +315,23 @@ impl russh_sftp::server::Handler for SftpHandler {
     }
 
     async fn realpath(&mut self, id: u32, path: String) -> Result<Name, Self::Error> {
-        // "." → "/"。それ以外はそのまま返す。
-        let resolved = if path == "." { "/".to_string() } else { path };
+        // "." → "/"。別名表に一致する接頭辞（成分境界で）は実接頭辞へ置き換える（#2805。
+        // 実 OpenSSH の realpath はリンクを解決して返す）。それ以外はそのまま返す。
+        let resolved = if path == "." {
+            "/".to_string()
+        } else {
+            self.aliases
+                .iter()
+                .find_map(|(link, real)| {
+                    if path == *link {
+                        Some(real.clone())
+                    } else {
+                        path.strip_prefix(&format!("{link}/"))
+                            .map(|rest| format!("{real}/{rest}"))
+                    }
+                })
+                .unwrap_or(path)
+        };
         Ok(Name {
             id,
             files: vec![SftpFile::dummy(resolved)],
@@ -537,6 +559,21 @@ fn start_server_with_authorized_key(
     tree: SharedTree,
     authorized_key: Option<PublicKey>,
 ) -> (u16, Runtime, SharedAttrs, Arc<AtomicUsize>) {
+    start_server_full(tree, authorized_key, &[])
+}
+
+/// [`start_server`] の別名つき版。`aliases` は `(リンク接頭辞, 実接頭辞)` で、`realpath` だけが
+/// 解決する（#2805。他のハンドラーは変えないので、別名側にも同じ中身の Node を置いて見せる）。
+fn start_server_with_aliases(tree: SharedTree, aliases: &[(&str, &str)]) -> (u16, Runtime) {
+    let (port, rt, _attrs, _attempts) = start_server_full(tree, None, aliases);
+    (port, rt)
+}
+
+fn start_server_full(
+    tree: SharedTree,
+    authorized_key: Option<PublicKey>,
+    aliases: &[(&str, &str)],
+) -> (u16, Runtime, SharedAttrs, Arc<AtomicUsize>) {
     let rt = Builder::new_multi_thread()
         .worker_threads(1)
         .enable_all()
@@ -558,6 +595,12 @@ fn start_server_with_authorized_key(
         attrs: attrs.clone(),
         authorized_key,
         publickey_attempts: publickey_attempts.clone(),
+        aliases: Arc::new(
+            aliases
+                .iter()
+                .map(|(l, r)| (l.to_string(), r.to_string()))
+                .collect(),
+        ),
     };
     rt.spawn(async move {
         let _ = server.run_on_socket(config, &listener).await;
@@ -1381,6 +1424,118 @@ fn test_cross_fs_copy_within_sftp_skips_the_source_itself() {
     match tree.blocking_lock().get("/upload/self.txt") {
         Some(Node::File(bytes)) => assert_eq!(bytes, &payload, "出所の中身が保たれる"),
         _ => panic!("出所が残っていない"),
+    }
+}
+
+/// #2805: 出所と同じ実体へ**シンボリックリンク越し**に着く保存先（`/link` -> `/upload`）へ
+/// ［上書き］で複写しても、`realpath` で解決した実パスが出所と一致するので飛ばして出所を守る。
+///
+/// 落ちる条件: `realpath` を引かず別物と判定して上書きに進む（SFTP の CREATE|TRUNCATE で出所が
+/// 切り詰まり、結果が `Skipped` にならない）。
+#[test]
+fn test_cross_fs_copy_within_sftp_skips_the_source_through_a_symlink() {
+    use crate::application::job_manager::{ItemOutcomeKind, cross_fs_copy_items};
+    use crate::domain::file_system::ProgressInfo;
+    use crate::domain::job_ui::{ConflictResolver, OverwriteChoice};
+    use crate::tests::mocks::FixedChoiceDelegate;
+
+    let payload: Vec<u8> = (0u8..=255).cycle().take(1000).collect();
+    let tree = writable_tree();
+    {
+        let mut t = tree.blocking_lock();
+        t.insert("/upload/self.txt".to_string(), Node::File(payload.clone()));
+        t.insert("/link".to_string(), Node::Dir);
+        t.insert("/link/self.txt".to_string(), Node::File(payload.clone()));
+    }
+    let (port, _server_rt) = start_server_with_aliases(tree.clone(), &[("/link", "/upload")]);
+    let (fs, _known_hosts_dir) = connect_fs(port);
+    let fs: Arc<dyn FileSystem> = Arc::new(fs);
+
+    let delegate = FixedChoiceDelegate(OverwriteChoice::Overwrite);
+    let mut conflict = ConflictResolver::new(&delegate, false);
+    let progress = |_p: ProgressInfo| {};
+    let (outcomes, _unfinished, result) = cross_fs_copy_items(
+        vec![PathBuf::from("/upload/self.txt")],
+        None,
+        None,
+        fs.clone(),
+        PathBuf::from("/link"),
+        fs,
+        &progress,
+        None,
+        &mut conflict,
+        false,
+        None,
+        None,
+    );
+    result.expect("skipping the source itself is not a failure");
+    assert_eq!(outcomes.len(), 1);
+    assert!(
+        matches!(outcomes[0].kind, ItemOutcomeKind::Skipped),
+        "リンク越しの出所自身も Skipped: {:?}",
+        outcomes[0].kind
+    );
+    for path in ["/upload/self.txt", "/link/self.txt"] {
+        match tree.blocking_lock().get(path) {
+            Some(Node::File(bytes)) => assert_eq!(bytes, &payload, "{path} の中身が保たれる"),
+            _ => panic!("{path} が残っていない"),
+        }
+    }
+}
+
+/// #2805: リンク越しでも実体が**別のファイル**（`/link` -> `/other`）なら従来どおり上書きする。
+///
+/// 落ちる条件: リンク越しなら何でも飛ばす広すぎる判定（`/link/self.txt` が出所の payload に
+/// ならない／`Skipped` になる）。
+#[test]
+fn test_cross_fs_copy_within_sftp_still_overwrites_a_different_file_behind_a_symlink() {
+    use crate::application::job_manager::{ItemOutcomeKind, cross_fs_copy_items};
+    use crate::domain::file_system::ProgressInfo;
+    use crate::domain::job_ui::{ConflictResolver, OverwriteChoice};
+    use crate::tests::mocks::FixedChoiceDelegate;
+
+    let payload: Vec<u8> = (0u8..=255).cycle().take(1000).collect();
+    let other: Vec<u8> = vec![7u8; 300];
+    let tree = writable_tree();
+    {
+        let mut t = tree.blocking_lock();
+        t.insert("/upload/self.txt".to_string(), Node::File(payload.clone()));
+        t.insert("/other".to_string(), Node::Dir);
+        t.insert("/other/self.txt".to_string(), Node::File(other.clone()));
+        t.insert("/link".to_string(), Node::Dir);
+        t.insert("/link/self.txt".to_string(), Node::File(other.clone()));
+    }
+    let (port, _server_rt) = start_server_with_aliases(tree.clone(), &[("/link", "/other")]);
+    let (fs, _known_hosts_dir) = connect_fs(port);
+    let fs: Arc<dyn FileSystem> = Arc::new(fs);
+
+    let delegate = FixedChoiceDelegate(OverwriteChoice::Overwrite);
+    let mut conflict = ConflictResolver::new(&delegate, false);
+    let progress = |_p: ProgressInfo| {};
+    let (outcomes, _unfinished, result) = cross_fs_copy_items(
+        vec![PathBuf::from("/upload/self.txt")],
+        None,
+        None,
+        fs.clone(),
+        PathBuf::from("/link"),
+        fs,
+        &progress,
+        None,
+        &mut conflict,
+        false,
+        None,
+        None,
+    );
+    result.expect("overwrite succeeds");
+    assert_eq!(outcomes.len(), 1);
+    assert!(
+        !matches!(outcomes[0].kind, ItemOutcomeKind::Skipped),
+        "別の実体なら飛ばさない: {:?}",
+        outcomes[0].kind
+    );
+    match tree.blocking_lock().get("/link/self.txt") {
+        Some(Node::File(bytes)) => assert_eq!(bytes, &payload, "出所の payload で上書きされる"),
+        _ => panic!("/link/self.txt が無い"),
     }
 }
 

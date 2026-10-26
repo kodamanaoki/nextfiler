@@ -166,6 +166,17 @@ impl<P: ConnectionProvider> FileSystem for ConnectionFileSystem<P> {
             .with_session_read(|s| self.pool.provider().stat(s, path))
     }
 
+    /// provider が実パス（シンボリックリンク解決後）を返せるならそれを、返せない・接続できない
+    /// ときは入力のまま返す（#2805: シンボリックリンク越しの別名を出所自身と判定するため）。
+    /// 呼ぶのは衝突した項目だけ（`copy_one_item`）。1 往復かかるので UI スレッドから呼ばない。
+    fn canonicalize_path(&self, path: &Path) -> PathBuf {
+        self.pool
+            .with_session_read(|s| Ok(self.pool.provider().canonicalize(s, path)))
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| path.to_path_buf())
+    }
+
     fn open_read(&self, path: &Path) -> Result<Box<dyn Read + Send>, AppError> {
         // 転送は 1 本の接続を占有する。健全終了時はリースがセッションをプールへ返す。
         let lease = self.pool.acquire_lease()?;
@@ -486,6 +497,45 @@ mod tests {
             profile(),
             None,
         ))
+    }
+
+    /// `canonicalize_path` は provider の実パスを使い、解決できない（`None`）・接続できない
+    /// ときは入力のまま返す。
+    ///
+    /// 落ちる条件: provider の結果を使わない、または失敗が空パス等に化けて別物どうしが同一視される。
+    #[test]
+    fn canonicalize_path_uses_the_provider_and_falls_back_to_the_input() {
+        let remote = MockRemote::with_dirs(&["/"]);
+        let provider = MockConnectionProvider::new(remote.clone())
+            .with_canonical("/link/a.txt", Some(PathBuf::from("/real/a.txt")))
+            .with_canonical("/failed/a.txt", None);
+        let fs = ConnectionFileSystem::new(ConnectionPool::new(provider, profile(), None));
+
+        assert_eq!(
+            fs.canonicalize_path(Path::new("/link/a.txt")),
+            PathBuf::from("/real/a.txt"),
+            "provider が返した実パスを使う"
+        );
+        assert_eq!(
+            fs.canonicalize_path(Path::new("/failed/a.txt")),
+            PathBuf::from("/failed/a.txt"),
+            "解決できない（None）なら入力のまま"
+        );
+        assert_eq!(
+            fs.canonicalize_path(Path::new("/unregistered/a.txt")),
+            PathBuf::from("/unregistered/a.txt"),
+            "未登録も入力のまま"
+        );
+
+        remote.refuse_connections();
+        let provider = MockConnectionProvider::new(remote)
+            .with_canonical("/link/a.txt", Some(PathBuf::from("/real/a.txt")));
+        let fs = ConnectionFileSystem::new(ConnectionPool::new(provider, profile(), None));
+        assert_eq!(
+            fs.canonicalize_path(Path::new("/link/a.txt")),
+            PathBuf::from("/link/a.txt"),
+            "接続できないときも入力のまま（空パスにならない）"
+        );
     }
 
     /// SFTP / FTP / FTPS の `item_location` は、各ホルダーの `endpoint_profile` に通すと FS 構築に

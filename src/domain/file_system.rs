@@ -1063,6 +1063,10 @@ pub trait FileSystem: Send + Sync {
 
     /// パスをファイルシステム上の実際の表記（大文字小文字含む）に正規化して返す。
     /// 対応していないファイルシステムでは入力をそのまま返す。
+    ///
+    /// 接続型 FS（SFTP）はサーバーの `realpath` で**シンボリックリンクも解決する**（#2805）。
+    /// その FS では 1 往復かかるので、接続型 FS に対しては UI スレッドから呼ばないこと。解決
+    /// できないときは入力をそのまま返す。
     fn canonicalize_path(&self, path: &Path) -> PathBuf {
         path.to_path_buf()
     }
