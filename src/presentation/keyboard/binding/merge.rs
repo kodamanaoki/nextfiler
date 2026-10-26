@@ -67,6 +67,12 @@
 //! コマンド名の解決は [`resolve_target`] を共有する——ユーザー定義コマンドのエイリアス表
 //! （[`Effective::user_aliases`]）は `[keybindings]` と同じ slot を使う。`mouse_gestures.enabled`
 //! が偽なら [`Effective::gestures`] は空になる。
+//!
+//! ## コマンドバー（#2604）
+//!
+//! `[command_bar]` の名前解決も同じ [`resolve_target`] を通す（[`Effective::command_bar`]）。
+//! ユーザー定義コマンドの slot は `[keybindings]` / ジェスチャと同じ `user_aliases` を共有する。
+//! 既存の slot 番号を変えないよう、解決は最後（ジェスチャ・ダブルクリックの後）に行う。
 
 use super::parse;
 use super::{Binding, Chord, IncrementalSearchKeys, Modifiers, Scope};
@@ -74,6 +80,7 @@ use crate::domain::config::{AppConfig, KeybindingEntry, KeyboardLayout};
 use crate::domain::mouse_gesture::{DEFAULT_GESTURE_BINDINGS, Gesture};
 use crate::presentation::command_registry::user_entries;
 use crate::presentation::components::menu;
+use crate::presentation::components::toolbar::commands::{self, CommandBarLayout};
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 
 /// 実効束縛表と、それが名指ししたユーザー定義コマンドのエイリアス（#1344）。
@@ -88,6 +95,10 @@ pub struct Effective {
     /// ダブルクリック時の修飾キー → コマンド id の実効表（#1737）。同一修飾は 1 件に保つ（別表記で
     /// 重なったときは表記の辞書順で後ろのものが残る。書いた順ではない——警告を出す）。
     pub double_clicks: Vec<(Modifiers, usize)>,
+    /// コマンドバーの実効構成（#2604）。ユーザー定義コマンドの slot は `[keybindings]` / ジェスチャと
+    /// 同じ `user_aliases` を共有する——ボタンのクリックは `WM_COMMAND` を同期 `SendMessageW` で
+    /// 送るので、押した時点の版で slot が解ける。
+    pub command_bar: CommandBarLayout,
 }
 
 /// 既定表を `config.toml` の `[keybindings]` で上書きした実効束縛表を作る。
@@ -213,12 +224,17 @@ pub fn build_effective(config: &AppConfig) -> Effective {
 
     let gestures = resolve_gestures(config, &mut user_aliases);
     let double_clicks = resolve_double_clicks(config, &mut user_aliases);
+    // 既存の slot 番号を変えないよう最後に解決する。
+    let command_bar = commands::resolve_layout(config.command_bar.as_ref(), |name| {
+        resolve_target(config, name, &mut user_aliases).map(|(_, id)| id)
+    });
 
     Effective {
         table,
         user_aliases,
         gestures,
         double_clicks,
+        command_bar,
     }
 }
 
@@ -1883,5 +1899,64 @@ mod tests {
         assert_eq!(seq(&table, x, k, Scope::List), Some(menu::IDM_DIR_NEW));
         let table = build_effective(&config_with(&[("X K", "new-folder"), ("X K", "")]));
         assert!(table.iter().all(|b| b.then.is_none()));
+    }
+
+    // ===== コマンドバー（#2604）=====
+
+    /// セクションが無ければ既定構成。
+    #[test]
+    fn command_bar_defaults_without_section() {
+        assert_eq!(
+            super::build_effective(&AppConfig::default()).command_bar,
+            super::commands::default_layout()
+        );
+    }
+
+    /// 名指し帯の slot は `[keybindings]` と共有され、同じ alias は 1 件だけ積まれる。
+    #[test]
+    fn command_bar_user_alias_shares_the_keybinding_slot() {
+        let mut config = config_with_user_commands(&[("B", "winmerge")], &[("差分", "winmerge")]);
+        config.command_bar = Some(crate::domain::config::CommandBarConfig {
+            primary: Some(vec!["winmerge".to_string()]),
+            overflow: None,
+        });
+        let effective = super::build_effective(&config);
+        let key_id = command_for_in(&effective.table, Chord::plain(KEY_B), Scope::List)
+            .expect("B は winmerge");
+        assert_eq!(
+            effective.command_bar.primary,
+            vec![super::commands::CommandBarEntry::Command(key_id)]
+        );
+        assert_eq!(
+            menu::user_alias_cmd_slot(key_id),
+            Some(0),
+            "slot は keybinding と同じ"
+        );
+        assert_eq!(effective.user_aliases, vec!["winmerge".to_string()]);
+    }
+
+    /// 内蔵コマンド名（エイリアス含む）と区切り語が解決される。
+    #[test]
+    fn command_bar_resolves_builtin_names() {
+        use super::commands::CommandBarEntry::{Command, Separator};
+        let config = AppConfig {
+            command_bar: Some(crate::domain::config::CommandBarConfig {
+                primary: Some(vec![
+                    "copy".to_string(),
+                    "separator".to_string(),
+                    "go-up".to_string(),
+                ]),
+                overflow: None,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            super::build_effective(&config).command_bar.primary,
+            vec![
+                Command(menu::IDM_EDIT_COPY),
+                Separator,
+                Command(menu::IDM_NAV_UP)
+            ]
+        );
     }
 }

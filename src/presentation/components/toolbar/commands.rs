@@ -5,13 +5,20 @@
 //! [`command_registry`](crate::presentation::command_registry) が単一ソースとして持つ（#876）。
 //! ここは id の並びだけを宣言し、実体はレジストリを引く。
 //!
+//! 並びは既定（[`default_layout`]、#677/#1038 の現行構成）に、`config.toml` の `[command_bar]`
+//! （#2604）を重ねて決まる。名前の解決（内蔵コマンド名・エイリアス・ユーザー定義コマンドの alias）は
+//! 実効表（[`binding`](crate::presentation::keyboard::binding)）の構築時に [`resolve_layout`] で行い、
+//! 帯は `binding::command_bar()` から [`CommandBarLayout`] を得る。
+//!
 //! 各コマンドは [`menu`](crate::presentation::components::menu) の `IDM_*` をそのまま持ち、
 //! クリック時は `WM_COMMAND(IDM_*)` を親へ送るだけで既存の
 //! [`CommandHandler`](crate::presentation::command_handler::CommandHandler) へ合流する。
 //! メニュー・コマンドパレット（#42）と同じ経路のため、コマンドバー専用のディスパッチは無い。
 
+use crate::domain::config::CommandBarConfig;
 use crate::presentation::command_registry;
 use crate::presentation::components::menu;
+use crate::presentation::glyph_icon::glyph;
 
 pub use crate::presentation::command_registry::CommandContext;
 
@@ -55,17 +62,156 @@ pub fn display_name(id: usize) -> String {
     command_registry::display_name(id)
 }
 
+/// コマンドバーの並びの 1 要素（#2604）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandBarEntry {
+    /// コマンド（`IDM_*`、またはユーザー定義コマンドの名指し帯 id）。
+    Command(usize),
+    /// 区切り線。
+    Separator,
+}
+
+/// コマンドバーの実効構成（#2604）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandBarLayout {
+    /// 帯へ直接置く並び。
+    pub primary: Vec<CommandBarEntry>,
+    /// 「…」オーバーフローへ収める並び。
+    pub overflow: Vec<CommandBarEntry>,
+}
+
+impl Default for CommandBarLayout {
+    /// 空ではなく既定構成（`Effective::default()` でコマンドバーが空にならないように）。
+    fn default() -> Self {
+        default_layout()
+    }
+}
+
+/// `[command_bar]` で区切り線を表す語（コマンド名と同じ正規化で比べる）。
+pub const SEPARATOR_TOKEN: &str = "separator";
+
+/// 既定の構成（[`PRIMARY`] / [`PRIMARY_GROUP_BREAKS`] / [`OVERFLOW`] と同一）。
+pub fn default_layout() -> CommandBarLayout {
+    let mut primary = Vec::new();
+    for (i, &id) in PRIMARY.iter().enumerate() {
+        if PRIMARY_GROUP_BREAKS.contains(&i) {
+            primary.push(CommandBarEntry::Separator);
+        }
+        primary.push(CommandBarEntry::Command(id));
+    }
+    CommandBarLayout {
+        primary,
+        overflow: OVERFLOW
+            .iter()
+            .map(|&id| CommandBarEntry::Command(id))
+            .collect(),
+    }
+}
+
+/// `[command_bar]` を既定へ重ねた実効構成を作る純関数（#2604）。
+///
+/// `resolve` は名前 → コマンド id（内蔵コマンド名・エイリアス、ユーザー定義コマンドの alias）。
+/// 列が無ければ既定の該当列、`Some(vec![])` は空のまま。不明名・`WM_COMMAND` に配線されていない
+/// コマンド（`in_palette == false`）・重複（primary → overflow の順で先勝ち、両列をまたぐ）は
+/// 警告して捨てる。区切り線は採否の決まった後で、連続を 1 つに・先頭末尾を除去する。
+pub fn resolve_layout(
+    config: Option<&CommandBarConfig>,
+    mut resolve: impl FnMut(&str) -> Option<usize>,
+) -> CommandBarLayout {
+    let default = default_layout();
+    let separator = command_registry::normalize_word(SEPARATOR_TOKEN);
+    let mut seen: Vec<usize> = Vec::new();
+    let mut resolve_list = |list: Option<&Vec<String>>,
+                            fallback: Vec<CommandBarEntry>,
+                            which: &str|
+     -> Vec<CommandBarEntry> {
+        let Some(list) = list else {
+            return fallback;
+        };
+        let mut out = Vec::new();
+        for s in list {
+            if command_registry::normalize_word(s) == separator {
+                out.push(CommandBarEntry::Separator);
+                continue;
+            }
+            let Some(id) = resolve(s) else {
+                log::warn!("command_bar.{which}: 不明なコマンド名 '{s}'。無視します。");
+                continue;
+            };
+            if let Some(c) = command_registry::by_id(id)
+                && !c.in_palette
+            {
+                log::warn!(
+                    "command_bar.{which}: '{s}' はコマンドバーから実行できないコマンドです。無視します。"
+                );
+                continue;
+            }
+            if seen.contains(&id) {
+                log::warn!("command_bar.{which}: '{s}' は既に配置済みです。後の指定を無視します。");
+                continue;
+            }
+            seen.push(id);
+            out.push(CommandBarEntry::Command(id));
+        }
+        normalize_separators(out)
+    };
+    let primary = resolve_list(
+        config.and_then(|c| c.primary.as_ref()),
+        default.primary,
+        "primary",
+    );
+    let overflow = resolve_list(
+        config.and_then(|c| c.overflow.as_ref()),
+        default.overflow,
+        "overflow",
+    );
+    CommandBarLayout { primary, overflow }
+}
+
+/// 連続する区切り線を 1 つにし、先頭・末尾の区切り線を除く。
+fn normalize_separators(entries: Vec<CommandBarEntry>) -> Vec<CommandBarEntry> {
+    let mut out: Vec<CommandBarEntry> = Vec::with_capacity(entries.len());
+    for e in entries {
+        if e == CommandBarEntry::Separator
+            && matches!(out.last(), None | Some(CommandBarEntry::Separator))
+        {
+            continue;
+        }
+        out.push(e);
+    }
+    if out.last() == Some(&CommandBarEntry::Separator) {
+        out.pop();
+    }
+    out
+}
+
+/// 帯のボタンに描くグリフ。レジストリに glyph があればそれ、ユーザー定義コマンド（名指し帯）は
+/// ターミナル、どちらも無ければ仮グリフ（稲妻）。
+pub fn glyph_for(id: usize) -> u16 {
+    if let Some(g) = command_registry::by_id(id).and_then(|c| c.glyph) {
+        return g;
+    }
+    if menu::user_alias_cmd_slot(id).is_some() {
+        glyph::TERMINAL
+    } else {
+        glyph::LIGHTNING_BOLT
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// 帯へ並ぶコマンドはレジストリに glyph を持つこと。
+    /// 既定構成の主ボタンはレジストリに glyph を持つこと。
     ///
     /// 欠けても `rebuild_icons` が「…」グリフへ黙ってフォールバックするため、実行しないと
     /// 気付けない（全ボタンが同じ「…」の絵になる）。宣言時点で落とす。
     #[test]
-    fn every_primary_command_has_a_glyph() {
-        for &id in PRIMARY {
+    fn every_default_primary_command_has_a_glyph() {
+        for e in default_layout().primary {
+            let CommandBarEntry::Command(id) = e else {
+                continue;
+            };
             let c = command_registry::by_id(id)
                 .unwrap_or_else(|| panic!("主ボタン id={id} がレジストリに無い"));
             assert!(c.glyph.is_some(), "主ボタン {} は glyph を持つ", c.name_key);
@@ -133,5 +279,184 @@ mod tests {
             PRIMARY_GROUP_BREAKS.contains(&3),
             "ナビ群とファイル操作群の間に区切り線を入れる"
         );
+    }
+
+    fn by_name_id(n: &str) -> Option<usize> {
+        command_registry::by_name(n).map(|c| c.id)
+    }
+
+    fn cmd(name: &str) -> CommandBarEntry {
+        CommandBarEntry::Command(by_name_id(name).unwrap_or_else(|| panic!("{name}")))
+    }
+
+    fn cfg(primary: Option<&[&str]>, overflow: Option<&[&str]>) -> CommandBarConfig {
+        let v = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        CommandBarConfig {
+            primary: primary.map(v),
+            overflow: overflow.map(v),
+        }
+    }
+
+    /// 既定構成が旧定数（PRIMARY / PRIMARY_GROUP_BREAKS / OVERFLOW）と同一であること。
+    #[test]
+    fn default_layout_matches_the_previous_constants() {
+        use CommandBarEntry::{Command, Separator};
+        let l = default_layout();
+        assert_eq!(
+            l.primary,
+            vec![
+                Command(menu::IDM_NAV_BACK),
+                Command(menu::IDM_NAV_FORWARD),
+                Command(menu::IDM_NAV_UP),
+                Separator,
+                Command(menu::IDM_EDIT_COPY),
+                Command(menu::IDM_EDIT_MOVE),
+                Command(menu::IDM_EDIT_RENAME),
+                Command(menu::IDM_EDIT_DELETE),
+            ]
+        );
+        assert_eq!(l.overflow.len(), 5);
+        assert_eq!(
+            l.overflow,
+            OVERFLOW.iter().map(|&i| Command(i)).collect::<Vec<_>>()
+        );
+        assert_eq!(CommandBarLayout::default(), l);
+    }
+
+    /// 既定構成の全コマンドが WM_COMMAND に配線されている（in_palette）こと。
+    #[test]
+    fn default_commands_are_wired_to_wm_command() {
+        let l = default_layout();
+        for e in l.primary.iter().chain(&l.overflow) {
+            if let CommandBarEntry::Command(id) = e {
+                let c = command_registry::by_id(*id).expect("registry");
+                assert!(c.in_palette, "{} は in_palette", c.name_key);
+            }
+        }
+    }
+
+    /// 列ごとに独立して既定へ落ちること。
+    #[test]
+    fn missing_lists_fall_back_to_default_per_list() {
+        let d = default_layout();
+        assert_eq!(resolve_layout(None, by_name_id), d);
+        let c = cfg(Some(&["copy"]), None);
+        let l = resolve_layout(Some(&c), by_name_id);
+        assert_eq!(l.primary, vec![cmd("copy")]);
+        assert_eq!(l.overflow, d.overflow);
+    }
+
+    /// `Some(vec![])` は既定へ落ちず空のまま。
+    #[test]
+    fn empty_list_stays_empty() {
+        let c = cfg(Some(&[]), None);
+        let l = resolve_layout(Some(&c), by_name_id);
+        assert!(l.primary.is_empty());
+        assert_eq!(l.overflow, default_layout().overflow);
+    }
+
+    /// 不明名と未配線（in_palette=false）のコマンドが落ちること。
+    #[test]
+    fn unknown_and_unwired_names_are_skipped() {
+        let unwired = command_registry::COMMANDS
+            .iter()
+            .find(|c| !c.in_palette)
+            .expect("in_palette=false のコマンドが 1 件ある");
+        let unwired_id = unwired.id;
+        let c = cfg(Some(&["copy", "no-such", "unwired", "move"]), Some(&[]));
+        let l = resolve_layout(Some(&c), |n| {
+            if n == "unwired" {
+                Some(unwired_id)
+            } else {
+                by_name_id(n)
+            }
+        });
+        assert_eq!(l.primary, vec![cmd("copy"), cmd("move")]);
+    }
+
+    /// 重複は先勝ち（列内・列をまたぐ）。
+    #[test]
+    fn duplicates_keep_the_first_across_both_lists() {
+        let c = cfg(Some(&["copy", "move", "copy"]), Some(&["copy", "rename"]));
+        let l = resolve_layout(Some(&c), by_name_id);
+        assert_eq!(l.primary, vec![cmd("copy"), cmd("move")]);
+        assert_eq!(l.overflow, vec![cmd("rename")]);
+    }
+
+    /// 区切り線の連続・先頭・末尾の詰め。捨てたコマンドで隣り合った区切りも詰める。
+    #[test]
+    fn separators_are_collapsed_and_trimmed() {
+        use CommandBarEntry::Separator;
+        let c = cfg(
+            Some(&[
+                "separator",
+                "copy",
+                "separator",
+                "separator",
+                "move",
+                "separator",
+            ]),
+            Some(&[]),
+        );
+        let l = resolve_layout(Some(&c), by_name_id);
+        assert_eq!(l.primary, vec![cmd("copy"), Separator, cmd("move")]);
+
+        let c = cfg(
+            Some(&["copy", "separator", "no-such", "separator", "move"]),
+            Some(&[]),
+        );
+        let l = resolve_layout(Some(&c), by_name_id);
+        assert_eq!(l.primary, vec![cmd("copy"), Separator, cmd("move")]);
+    }
+
+    /// 区切り語は大小・ハイフンを無視する（コマンド名と同じ正規化）。
+    #[test]
+    fn separator_token_is_case_and_hyphen_insensitive() {
+        use CommandBarEntry::Separator;
+        let c = cfg(
+            Some(&["copy", "Separator", "move", "SEPARATOR", "rename"]),
+            Some(&[]),
+        );
+        let l = resolve_layout(Some(&c), by_name_id);
+        assert_eq!(
+            l.primary,
+            vec![
+                cmd("copy"),
+                Separator,
+                cmd("move"),
+                Separator,
+                cmd("rename")
+            ]
+        );
+    }
+
+    /// 区切り語はコマンド解決より先に見るので、同名のコマンド語があると区切りが奪われる。
+    /// そうなっていないこと。
+    #[test]
+    fn separator_token_is_not_a_command_word() {
+        let sep = command_registry::normalize_word(SEPARATOR_TOKEN);
+        for c in command_registry::COMMANDS {
+            assert_ne!(command_registry::normalize_word(c.name), sep, "{}", c.name);
+            for a in c.aliases {
+                assert_ne!(command_registry::normalize_word(a), sep, "{a}");
+            }
+        }
+        assert!(command_registry::by_name(SEPARATOR_TOKEN).is_none());
+    }
+
+    /// glyph 有りはそのグリフ、無い内蔵は稲妻、ユーザー定義の名指し帯はターミナル。
+    #[test]
+    fn glyph_for_falls_back() {
+        let with = command_registry::COMMANDS
+            .iter()
+            .find(|c| c.glyph.is_some())
+            .expect("glyph 有り");
+        assert_eq!(Some(glyph_for(with.id)), with.glyph);
+        let without = command_registry::COMMANDS
+            .iter()
+            .find(|c| c.glyph.is_none())
+            .expect("glyph 無しの内蔵コマンドが 1 件ある");
+        assert_eq!(glyph_for(without.id), glyph::LIGHTNING_BOLT);
+        assert_eq!(glyph_for(menu::USER_ALIAS_CMD_FIRST), glyph::TERMINAL);
     }
 }

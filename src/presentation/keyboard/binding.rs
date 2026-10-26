@@ -78,6 +78,7 @@ use super::constants::*;
 use crate::domain::config::{AppConfig, KeyboardLayout};
 use crate::presentation::command_registry;
 use crate::presentation::components::menu;
+use crate::presentation::components::toolbar::commands::{self, CommandBarLayout};
 use std::sync::{Arc, RwLock};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_DELETE, VK_DOWN, VK_END, VK_F1, VK_F2, VK_F3, VK_F4, VK_F5, VK_F6, VK_HOME, VK_INSERT,
@@ -553,6 +554,8 @@ struct Runtime {
     gestures: Vec<(crate::domain::mouse_gesture::Gesture, usize)>,
     gesture_on_items: crate::domain::config::GestureOnItems,
     double_clicks: Vec<(Modifiers, usize)>,
+    /// コマンドバーの実効構成（#2604）。
+    command_bar: CommandBarLayout,
 }
 
 /// 実効値。[`reload_from_config`] が起動時と設定ダイアログの OK（`SettingsChanged`）で差し替える。
@@ -603,6 +606,7 @@ pub fn reload_from_config(config: &AppConfig) {
         user_aliases,
         gestures,
         double_clicks,
+        command_bar,
     } = merge::build_effective(config);
     let next = Arc::new(Runtime {
         table,
@@ -611,9 +615,22 @@ pub fn reload_from_config(config: &AppConfig) {
         gestures,
         gesture_on_items: config.gesture_on_items(),
         double_clicks,
+        command_bar,
     });
     if let Ok(mut slot) = RUNTIME.write() {
         *slot = Some(next);
+    }
+}
+
+/// コマンドバーの実効構成（#2604）。未初期化なら既定構成。
+///
+/// 帯は設定変更（`SettingsChanged`）で [`reload_from_config`] の**後に**これを引き直す。
+/// ユーザー定義コマンドの slot は表の版ごとの番号なので、帯は必ずこの関数から並びを得ること
+/// （自分で config を解決しない）。
+pub fn command_bar() -> CommandBarLayout {
+    match runtime() {
+        Some(r) => r.command_bar.clone(),
+        None => commands::default_layout(),
     }
 }
 
@@ -1270,6 +1287,7 @@ mod tests {
             gestures: eff.gestures,
             gesture_on_items: config.gesture_on_items(),
             double_clicks: eff.double_clicks,
+            command_bar: eff.command_bar,
         })
     }
 

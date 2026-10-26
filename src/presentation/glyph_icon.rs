@@ -102,6 +102,9 @@ pub mod glyph {
     pub const SUCCESS: u16 = 0xEC61;
     /// 注意（`Warning`）。Warning トーストの種別グリフ（#1108）。
     pub const WARNING: u16 = 0xE7BA;
+    /// 稲妻（`LightningBolt`）。glyph を持たないコマンドをコマンドバーへ置いたときの仮グリフ
+    /// （#2604。F3/F4 で個別グリフが揃うまでの代用）。
+    pub const LIGHTNING_BOLT: u16 = 0xE945;
     /// ターミナル（`CommandPrompt`）。「ターミナルをここで開く」（#877）。
     pub const TERMINAL: u16 = 0xE756;
     /// 追加（`Add`＝＋）。タブバー右端の新規タブボタン（#679）。
