@@ -793,8 +793,15 @@ mod tests {
                 _: crate::presentation::command_registry::CommandContext,
             ) {
             }
-            fn overflow_items(&self) -> Vec<(usize, bool)> {
+            fn overflow_items(
+                &self,
+            ) -> Vec<crate::presentation::components::toolbar::commands::OverflowItem> {
                 Vec::new()
+            }
+            fn set_layout(
+                &mut self,
+                _: crate::presentation::components::toolbar::commands::CommandBarLayout,
+            ) {
             }
         }
 

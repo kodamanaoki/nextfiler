@@ -22,9 +22,12 @@ use crate::presentation::glyph_icon::glyph;
 
 pub use crate::presentation::command_registry::CommandContext;
 
-/// 帯へ直接並べるボタン。Explorer のコマンドバーに倣い、先頭にナビゲーション群
+/// 既定構成で帯へ直接並べるボタン。Explorer のコマンドバーに倣い、先頭にナビゲーション群
 /// （戻る / 進む / 上へ、#1038）を置き、続けて選択に対する頻出操作を並べる。
-pub const PRIMARY: &[usize] = &[
+///
+/// **既定構成（[`default_layout`]）の材料でしかない。** 帯が実際に並べるのは
+/// `[command_bar]`（#2604）を重ねた実効構成なので、モジュールの外へは出さない。
+const PRIMARY: &[usize] = &[
     menu::IDM_NAV_BACK,
     menu::IDM_NAV_FORWARD,
     menu::IDM_NAV_UP,
@@ -39,10 +42,10 @@ pub const PRIMARY: &[usize] = &[
 ///
 /// ここに書けるのは「主ボタン群の内側」の区切りだけで、主ボタン群と「…」の間の 1 本は
 /// レイアウト上必ず引かれる（[`Toolbar::recompute_layout`](super::Toolbar::recompute_layout)）。
-pub const PRIMARY_GROUP_BREAKS: &[usize] = &[3];
+const PRIMARY_GROUP_BREAKS: &[usize] = &[3];
 
-/// 「…」オーバーフローメニューへ収める低頻度コマンド。
-pub const OVERFLOW: &[usize] = &[
+/// 既定構成で「…」オーバーフローメニューへ収める低頻度コマンド。
+const OVERFLOW: &[usize] = &[
     menu::IDM_DIR_NEW,
     menu::IDM_VIEW_GRID,
     menu::IDM_VIEW_SHOW_HIDDEN,
@@ -56,10 +59,66 @@ pub fn is_enabled(id: usize, ctx: &CommandContext) -> bool {
     command_registry::enabled(id, ctx)
 }
 
+/// `id` のコマンドの平文の表示名（ツールチップ・読み上げ用。ショートカットは付けない）。
+///
+/// 内蔵コマンドはレジストリの `name_key`。ユーザー定義コマンドの名指し帯（#1344）はレジストリに
+/// 無いので、マウスジェスチャの表示（`gesture::command_label`）と同じくエイリアスをそのまま出す
+/// ——表示名を引くには設定の読み直し（ファイル I/O）が要り、ツールチップの張り替えのたびに
+/// それを走らせたくない。
+pub fn label(id: usize) -> String {
+    if let Some(c) = command_registry::by_id(id) {
+        return crate::infrastructure::i18n::tr(c.name_key);
+    }
+    crate::presentation::keyboard::binding::user_command_alias(id).unwrap_or_default()
+}
+
 /// `id` のコマンドの表示名（メニュー用にショートカットをタブ区切りで併記）。
-/// [`command_registry::display_name`](crate::presentation::command_registry::display_name) に委譲する。
+///
+/// 内蔵コマンドは [`command_registry::display_name`] に委譲する。名指し帯は [`label`] に、
+/// 同じ実効表から導いたショートカット表記を添える（`[keybindings]` で同じエイリアスを
+/// 割り当てていれば、帯の id と束縛の id は同じ slot を指す）。
 pub fn display_name(id: usize) -> String {
-    command_registry::display_name(id)
+    if command_registry::by_id(id).is_some() {
+        return command_registry::display_name(id);
+    }
+    let name = label(id);
+    match command_registry::shortcut_label(id) {
+        Some(keys) => format!("{name}\t{keys}"),
+        None => name,
+    }
+}
+
+/// 「…」オーバーフローメニューの 1 行（#2604）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverflowItem {
+    /// コマンド。`enabled` は現在の文脈で実行できるか。
+    Command { id: usize, enabled: bool },
+    /// 区切り線。
+    Separator,
+}
+
+/// 主ボタン列を「ボタンの id 列」と「直前に区切り線を入れるボタンの位置」へ分ける。
+///
+/// 帯のレイアウト（`recompute_layout`）はボタン単位で幅を詰めるので、区切り線は要素ではなく
+/// 「i 番目のボタンの手前」として持つ。先頭の区切り線（左に群が無い）と連続した区切り線は
+/// 位置が重なるだけで 1 本にしかならない。
+pub fn split_primary(entries: &[CommandBarEntry]) -> (Vec<usize>, Vec<usize>) {
+    let mut ids = Vec::new();
+    let mut breaks = Vec::new();
+    let mut pending = false;
+    for e in entries {
+        match *e {
+            CommandBarEntry::Separator => pending = true,
+            CommandBarEntry::Command(id) => {
+                if pending && !ids.is_empty() && breaks.last() != Some(&ids.len()) {
+                    breaks.push(ids.len());
+                }
+                pending = false;
+                ids.push(id);
+            }
+        }
+    }
+    (ids, breaks)
 }
 
 /// コマンドバーの並びの 1 要素（#2604）。
@@ -458,5 +517,43 @@ mod tests {
             .expect("glyph 無しの内蔵コマンドが 1 件ある");
         assert_eq!(glyph_for(without.id), glyph::LIGHTNING_BOLT);
         assert_eq!(glyph_for(menu::USER_ALIAS_CMD_FIRST), glyph::TERMINAL);
+    }
+
+    /// 既定構成を分けると、旧定数（`PRIMARY` / `PRIMARY_GROUP_BREAKS`）そのものになること。
+    /// 帯の区切り位置はここから取るので、ずれると #1038 の群の境目が動く。
+    #[test]
+    fn splitting_the_default_primary_yields_the_previous_breaks() {
+        let (ids, breaks) = split_primary(&default_layout().primary);
+        assert_eq!(ids, PRIMARY);
+        assert_eq!(breaks, PRIMARY_GROUP_BREAKS);
+    }
+
+    /// 区切り線は「次のボタンの手前」になる。先頭・連続・末尾は位置を作らない
+    /// （`resolve_layout` を通らない並びが来ても、帯に宙に浮いた罫線や重なった罫線を作らない）。
+    #[test]
+    fn split_primary_ignores_leading_repeated_and_trailing_separators() {
+        use CommandBarEntry::{Command, Separator};
+        let (ids, breaks) = split_primary(&[
+            Separator,
+            Command(1),
+            Separator,
+            Separator,
+            Command(2),
+            Command(3),
+            Separator,
+        ]);
+        assert_eq!(ids, vec![1, 2, 3]);
+        assert_eq!(breaks, vec![1]);
+        assert_eq!(split_primary(&[]), (vec![], vec![]));
+    }
+
+    /// 内蔵コマンドの表示名はレジストリの `name_key` そのもの。
+    #[test]
+    fn label_uses_the_registry_for_builtin_commands() {
+        let c = command_registry::by_id(menu::IDM_EDIT_COPY).expect("copy");
+        assert_eq!(
+            label(menu::IDM_EDIT_COPY),
+            crate::infrastructure::i18n::tr(c.name_key)
+        );
     }
 }

@@ -1176,8 +1176,16 @@ pub trait ToolbarOperation {
     );
     /// コマンドの実行可否を更新する。
     fn set_command_context(&mut self, context: CommandContext);
-    /// 「…」オーバーフローに載せるコマンドを `(IDM_*, 有効)` の並びで返す。
-    fn overflow_items(&self) -> Vec<(usize, bool)>;
+    /// 「…」オーバーフローに載せる行を、可否と区切り線を含めて順に返す（#2604）。
+    fn overflow_items(
+        &self,
+    ) -> Vec<crate::presentation::components::toolbar::commands::OverflowItem>;
+    /// 実効構成（`[command_bar]`、#2604）を差し替える。設定の変更で
+    /// `binding::reload_from_config` の後に呼ぶ（ユーザー定義コマンドの slot を表と同じ版に揃える）。
+    fn set_layout(
+        &mut self,
+        layout: crate::presentation::components::toolbar::commands::CommandBarLayout,
+    );
     /// ヘッダー帯の Mica 延長可否（#822）を反映する。true のとき帯背景をグラスにし、
     /// アイコン・DriveBar 裏当てをアルファ付きで描く。既定は何もしない（テストモック用）。
     fn set_mica_active(&mut self, _active: bool) {}

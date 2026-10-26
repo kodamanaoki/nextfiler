@@ -43,6 +43,7 @@ mod renderer;
 mod state;
 
 pub use commands::CommandContext;
+use commands::{CommandBarEntry, CommandBarLayout, OverflowItem};
 use state::{ButtonItem, ButtonLayout, CommandBarState};
 
 /// ウィンドウクラス名。登録・生成・[`accessible`] のクラス照合の単一の定義元。
@@ -65,9 +66,38 @@ fn centered(rect: RECT, size: i32) -> RECT {
 
 pub struct Toolbar {
     handle: HWND,
+    /// メインウィンドウ。構成が変わったときにツールチップを作り直す（[`Self::set_layout`]）のに使う。
+    parent: HWND,
     state: Box<CommandBarState>,
+    /// 現在の実効構成（#2604）。主ボタンは `state.buttons` / `state.group_breaks` へ展開済みで、
+    /// 「…」の中身（`overflow`）はメニューを開くたびにここから組む。
+    layout: CommandBarLayout,
+    /// 最後に [`Self::resize`] で受け取った位置と大きさ。構成の差し替えで並べ直すのに使う。
+    bounds: Option<(i32, i32, i32, i32)>,
     drive_bar: Option<DriveBar>,
     tooltip: Option<Tooltip>,
+}
+
+/// 実効構成の主ボタン列から、帯のボタン実体と区切り位置を作る。
+///
+/// 可否は `context` から引く。生成直後は既定の文脈（何も選んでいない）で、構成の差し替え
+/// （[`Toolbar::set_layout`]）では最後に受け取った文脈で決まる——差し替えた瞬間に全ボタンが
+/// 押せる／押せない状態へ化けないようにする。
+fn buttons_for(
+    layout: &CommandBarLayout,
+    context: &CommandContext,
+) -> (Vec<ButtonItem>, Vec<usize>) {
+    let (ids, breaks) = commands::split_primary(&layout.primary);
+    let buttons = ids
+        .into_iter()
+        .map(|id| ButtonItem {
+            id,
+            enabled: commands::is_enabled(id, context),
+            icon: None,
+            icon_disabled: None,
+        })
+        .collect();
+    (buttons, breaks)
 }
 
 impl Toolbar {
@@ -75,18 +105,18 @@ impl Toolbar {
         let handle = unsafe { Self::create_window(parent)? };
         Self::apply_accessible_name_to(handle);
 
+        // 起動時は `main` が `binding::init_from_config` を済ませてからウィンドウを作るので、
+        // ここで引くのは `[command_bar]` を反映した実効構成。
+        let layout = crate::presentation::keyboard::binding::command_bar();
+        let (mut buttons, group_breaks) = buttons_for(&layout, &CommandContext::default());
+        // 可否が届くまでは無効。押せてしまうより、押せないほうが害が小さい。
+        for b in &mut buttons {
+            b.enabled = false;
+        }
         let colors = CommandBarColors::default();
         let mut state = Box::new(CommandBarState {
-            buttons: commands::PRIMARY
-                .iter()
-                .map(|&id| ButtonItem {
-                    id,
-                    // 可否が届くまでは無効。押せてしまうより、押せないほうが害が小さい。
-                    enabled: false,
-                    icon: None,
-                    icon_disabled: None,
-                })
-                .collect(),
+            buttons,
+            group_breaks,
             overflow: ButtonItem {
                 id: 0,
                 enabled: true,
@@ -117,11 +147,14 @@ impl Toolbar {
 
         let drive_bar = DriveBar::new(parent, drive_bar_id).ok();
         // ツールは主ボタン + 「…」の 1 個。
-        let tooltip = Tooltip::new(parent, handle, commands::PRIMARY.len() + 1);
+        let tooltip = Tooltip::new(parent, handle, state.buttons.len() + 1);
 
         let mut slf = Self {
             handle,
+            parent,
             state,
+            layout,
+            bounds: None,
             drive_bar,
             tooltip,
         };
@@ -269,10 +302,10 @@ impl Toolbar {
         let (normal, disabled) = (self.state.colors.icon, self.state.colors.icon_disabled);
 
         for item in self.state.buttons.iter_mut() {
-            // グリフはレジストリから引く（コマンドバー掲載コマンドは必ず glyph を持つ）。
-            let g = crate::presentation::command_registry::by_id(item.id)
-                .and_then(|c| c.glyph)
-                .unwrap_or(glyph::MORE);
+            // グリフはレジストリから引く。`[command_bar]`（#2604）で glyph を持たないコマンドも
+            // 置けるので、無ければ仮グリフ（ユーザー定義コマンドはターミナル）。「…」へ
+            // フォールバックすると、そのボタンが「…」と見分けられなくなる。
+            let g = commands::glyph_for(item.id);
             replace_icon(&mut item.icon, g, icon_px, normal);
             replace_icon(&mut item.icon_disabled, g, icon_px, disabled);
         }
@@ -338,16 +371,59 @@ impl Toolbar {
         self.invalidate();
     }
 
-    /// 「…」に載せるコマンドのうち、現在の文脈で実行可能なものを返す（`(id, 有効)` の順序付き）。
-    /// メニューの構築（i18n 文言・可否）は親側が行うため、可否だけを渡す。
-    pub fn overflow_items(&self) -> Vec<(usize, bool)> {
-        commands::OVERFLOW
+    /// 「…」に載せる行を、現在の文脈での可否付きで順に返す（区切り線を含む、#2604）。
+    /// メニューの構築（i18n 文言）は親側が行うため、id と可否だけを渡す。
+    pub fn overflow_items(&self) -> Vec<OverflowItem> {
+        self.layout
+            .overflow
             .iter()
-            .map(|&id| (id, commands::is_enabled(id, &self.state.context)))
+            .map(|e| match *e {
+                CommandBarEntry::Command(id) => OverflowItem::Command {
+                    id,
+                    enabled: commands::is_enabled(id, &self.state.context),
+                },
+                CommandBarEntry::Separator => OverflowItem::Separator,
+            })
             .collect()
     }
 
+    /// 実効構成（#2604）を差し替える。同じ構成なら何もしない。
+    ///
+    /// 設定の変更（`SettingsChanged`）で `binding::reload_from_config` の**後に**呼ぶこと。
+    /// ユーザー定義コマンドの id は実効表の版ごとの slot なので、表と同じ版の構成でなければ
+    /// 押したボタンが別のコマンドへ解ける。
+    ///
+    /// 主ボタンの添字はすべて新しい並びでは別物を指すので、hover・押下・フォーカスは捨てる。
+    /// ツールチップはツールの数を生成時に決める作り（[`Tooltip::new`]）なので作り直す。
+    pub fn set_layout(&mut self, layout: CommandBarLayout) {
+        if self.layout == layout {
+            return;
+        }
+        let (buttons, group_breaks) = buttons_for(&layout, &self.state.context);
+        self.layout = layout;
+        self.state
+            .hover
+            .set_target(self.handle, None, self.state.colors.high_contrast);
+        for mut old in self.state.replace_buttons(buttons, group_breaks) {
+            replace_icon_none(&mut old.icon);
+            replace_icon_none(&mut old.icon_disabled);
+        }
+
+        self.tooltip = None;
+        self.tooltip = Tooltip::new(self.parent, self.handle, self.state.buttons.len() + 1);
+        self.rebuild_icons();
+        match self.bounds {
+            // 位置が決まっていれば並べ直す（`resize` がツールチップの矩形も張り直す）。
+            Some((x, y, width, height)) => self.resize(x, y, width, height),
+            None => {
+                self.refresh_tooltips();
+                self.invalidate();
+            }
+        }
+    }
+
     pub fn resize(&mut self, x: i32, y: i32, width: i32, height: i32) {
+        self.bounds = Some((x, y, width, height));
         let btn = self.scale(COMMAND_BAR_BUTTON_SIZE).min(height);
         let gap = self.scale(COMMAND_BAR_BUTTON_GAP);
         let icon_px = self.scale(COMMAND_BAR_ICON_SIZE);
@@ -372,8 +448,8 @@ impl Toolbar {
 
     /// ボタン・区切り線の配置を計算する。バーのクライアント座標で組み立てる。
     ///
-    /// 並びは `[ドライブコンボの右] ナビ群 | ファイル操作群… | 「…」`。群の境目は
-    /// [`commands::PRIMARY_GROUP_BREAKS`] が宣言する（#1038）。区切り線と「…」を置く幅が
+    /// 並びは既定で `[ドライブコンボの右] ナビ群 | ファイル操作群… | 「…」`。群の境目は
+    /// 実効構成の区切り線（`state.group_breaks`、#1038 / #2604）。区切り線と「…」を置く幅が
     /// 無ければ、入るところまでのボタンだけを配置する（はみ出して描くよりは落とす）。
     fn recompute_layout(
         &mut self,
@@ -418,7 +494,7 @@ impl Toolbar {
 
         for i in 0..self.state.buttons.len() {
             // 群の境目（#1038）では、ボタン間の間隔を「余白 + 罫線 + 余白」へ置き換える。
-            let group_break = i > 0 && commands::PRIMARY_GROUP_BREAKS.contains(&i);
+            let group_break = i > 0 && self.state.group_breaks.contains(&i);
             let (sep_x, left) = if group_break {
                 let x = cursor - gap + sep_margin;
                 (Some(x), x + 1 + sep_margin)
@@ -436,6 +512,15 @@ impl Toolbar {
             cursor = left + btn + gap;
         }
         self.state.primary_shown = self.state.layouts.len();
+
+        // 主ボタンを 1 個も置かない構成（`[command_bar] primary = []`、#2604）では、罫線を引かず
+        // 「…」だけを先頭へ置く。左に群が無いので罫線は宙に浮く。
+        if self.state.buttons.is_empty() {
+            if start_x + btn <= width {
+                push(&mut self.state, start_x);
+            }
+            return;
+        }
 
         // 主ボタンが 1 個も入らないほど狭ければ「…」も置かない（罫線もこの時点で空）。
         if self.state.layouts.is_empty() {
@@ -460,10 +545,11 @@ impl Toolbar {
             return;
         };
         let shown = self.state.primary_shown;
+        let primary_count = self.state.buttons.len();
         // ツールは「主ボタン全部 + 「…」」ぶん登録済み。表示中のものへ順に割り当てる。
-        for i in 0..commands::PRIMARY.len() + 1 {
+        for i in 0..primary_count + 1 {
             // 「…」のツールは登録順の末尾に固定し、配置は現在の末尾から取る。
-            let (layout_index, is_overflow) = if i == commands::PRIMARY.len() {
+            let (layout_index, is_overflow) = if i == primary_count {
                 (shown, true)
             } else {
                 (i, false)
@@ -475,32 +561,39 @@ impl Toolbar {
                 .filter(|_| is_overflow || i < shown)
                 .map(|l| l.rect)
                 .unwrap_or_default();
-            let text = tooltip_text(i, commands::PRIMARY.len());
+            let text = tooltip_text(&self.state.buttons, i);
             tooltip.set_tool(i, rect, &text);
         }
     }
 }
 
-/// ボタン `index` のツールチップ文言。ショートカットがあるコマンドは併記する。
+/// ボタン `index`（`buttons.len()` なら「…」）のツールチップ文言。ショートカットがあるコマンドは
+/// 併記する。
 ///
-/// キーは実行時に決まるため、リテラルを要求する `fl!` ではなく [`tr`](crate::infrastructure::i18n::tr)
-/// で解決する（コマンドパレットの表示名と同じ経路）。
-fn tooltip_text(index: usize, primary_count: usize) -> String {
-    use crate::infrastructure::i18n::tr;
-
-    if index == primary_count {
+/// 表示名は [`commands::label`]（内蔵はレジストリ、ユーザー定義コマンドはエイリアス）。
+fn tooltip_text(buttons: &[ButtonItem], index: usize) -> String {
+    if index == buttons.len() {
         return crate::fl!("cmd-overflow");
     }
-    let Some(&id) = commands::PRIMARY.get(index) else {
+    let Some(id) = buttons.get(index).map(|b| b.id) else {
         return String::new();
     };
-    let Some(c) = crate::presentation::command_registry::by_id(id) else {
-        return String::new();
-    };
-    let name = tr(c.name_key);
+    let name = commands::label(id);
+    if name.is_empty() {
+        return name;
+    }
     match crate::presentation::command_registry::shortcut_label(id) {
         Some(keys) => format!("{name} ({keys})"),
         None => name,
+    }
+}
+
+/// `slot` のアイコンを破棄して空にする。
+fn replace_icon_none(slot: &mut Option<HICON>) {
+    if let Some(old) = slot.take() {
+        unsafe {
+            let _ = DestroyIcon(old);
+        }
     }
 }
 
@@ -511,11 +604,7 @@ fn replace_icon(
     size: i32,
     color: windows::Win32::Foundation::COLORREF,
 ) {
-    if let Some(old) = slot.take() {
-        unsafe {
-            let _ = DestroyIcon(old);
-        }
-    }
+    replace_icon_none(slot);
     *slot = glyph_icon::render_hicon(codepoint, size, color);
 }
 
@@ -559,8 +648,12 @@ impl super::specs::ToolbarOperation for Toolbar {
         self.set_command_context(context);
     }
 
-    fn overflow_items(&self) -> Vec<(usize, bool)> {
+    fn overflow_items(&self) -> Vec<OverflowItem> {
         self.overflow_items()
+    }
+
+    fn set_layout(&mut self, layout: CommandBarLayout) {
+        self.set_layout(layout);
     }
 
     fn set_mica_active(&mut self, active: bool) {
@@ -611,22 +704,39 @@ impl Drop for Toolbar {
 mod tests {
     use super::*;
 
+    /// 既定構成の主ボタン数。
+    fn primary_len() -> usize {
+        commands::split_primary(&commands::default_layout().primary)
+            .0
+            .len()
+    }
+
+    /// 既定構成の区切り位置（#1038 の群の境目）。
+    fn default_breaks() -> Vec<usize> {
+        commands::split_primary(&commands::default_layout().primary).1
+    }
+
     /// HWND を必要としないダミーの Toolbar を組み立てる。レイアウト計算だけを検証する。
     fn make_toolbar(dpi: u32) -> Toolbar {
+        make_toolbar_with(dpi, commands::default_layout())
+    }
+
+    /// `layout` を構成に持つダミーの Toolbar。全ボタン有効。
+    fn make_toolbar_with(dpi: u32, layout: CommandBarLayout) -> Toolbar {
+        let (mut buttons, group_breaks) = buttons_for(&layout, &CommandContext::default());
+        for b in &mut buttons {
+            b.enabled = true;
+        }
         Toolbar {
             handle: HWND(std::ptr::null_mut()),
+            parent: HWND(std::ptr::null_mut()),
+            layout,
+            bounds: None,
             drive_bar: None,
             tooltip: None,
             state: Box::new(CommandBarState {
-                buttons: commands::PRIMARY
-                    .iter()
-                    .map(|&id| ButtonItem {
-                        id,
-                        enabled: true,
-                        icon: None,
-                        icon_disabled: None,
-                    })
-                    .collect(),
+                buttons,
+                group_breaks,
                 overflow: ButtonItem {
                     id: 0,
                     enabled: true,
@@ -664,13 +774,10 @@ mod tests {
         layout(&mut tb, 800, 36);
 
         // 主ボタン全部 + 「…」
-        assert_eq!(tb.state.layouts.len(), commands::PRIMARY.len() + 1);
+        assert_eq!(tb.state.layouts.len(), primary_len() + 1);
         // 群の境目（#1038）ぶん + 「…」の手前の 1 本。
-        assert_eq!(
-            tb.state.separators.len(),
-            commands::PRIMARY_GROUP_BREAKS.len() + 1
-        );
-        assert_eq!(tb.state.overflow_index(), commands::PRIMARY.len());
+        assert_eq!(tb.state.separators.len(), default_breaks().len() + 1);
+        assert_eq!(tb.state.overflow_index(), primary_len());
     }
 
     #[test]
@@ -691,11 +798,11 @@ mod tests {
             .state
             .layouts
             .windows(2)
-            .take(commands::PRIMARY.len() - 1)
+            .take(primary_len() - 1)
             .enumerate()
         {
             // 群の境目（#1038）だけは、間隔が「余白 + 罫線 + 余白」へ広がる。
-            let expected = if commands::PRIMARY_GROUP_BREAKS.contains(&(i + 1)) {
+            let expected = if default_breaks().contains(&(i + 1)) {
                 COMMAND_BAR_BUTTON_SIZE + COMMAND_BAR_SEPARATOR_MARGIN * 2 + 1
             } else {
                 COMMAND_BAR_BUTTON_SIZE + COMMAND_BAR_BUTTON_GAP
@@ -714,7 +821,7 @@ mod tests {
         layout(&mut tb, 800, 36);
         // 「…」の手前の 1 本は常に最後（群の境目より右）。
         let sep = *tb.state.separators.last().expect("separator");
-        let last_primary = tb.state.layouts[commands::PRIMARY.len() - 1].rect;
+        let last_primary = tb.state.layouts[primary_len() - 1].rect;
         let overflow = tb.state.layouts[tb.state.overflow_index()].rect;
 
         assert!(
@@ -735,7 +842,7 @@ mod tests {
         let mut tb = make_toolbar(96);
         layout(&mut tb, 800, 36);
 
-        for (n, &brk) in commands::PRIMARY_GROUP_BREAKS.iter().enumerate() {
+        for (n, &brk) in default_breaks().iter().enumerate() {
             let sep = tb.state.separators[n];
             let left_of = tb.state.layouts[brk - 1].rect;
             let right_of = tb.state.layouts[brk].rect;
@@ -750,7 +857,7 @@ mod tests {
     /// 罫線だけが宙に浮くと「ここにボタンがあるはず」という誤読になる。
     #[test]
     fn dropped_group_break_does_not_leave_a_dangling_separator() {
-        let brk = commands::PRIMARY_GROUP_BREAKS[0];
+        let brk = default_breaks()[0];
         // 境目の直前まで（brk 個）はちょうど入り、境目のボタンは入らない幅。
         let start = COMMAND_BAR_DRIVE_WIDTH + COMMAND_BAR_BUTTON_GAP;
         let stride = COMMAND_BAR_BUTTON_SIZE + COMMAND_BAR_BUTTON_GAP;
@@ -831,7 +938,7 @@ mod tests {
 
         let count = tb.state.layouts.len();
         assert!(count >= 2, "at least one button and the overflow fit");
-        assert!(count < commands::PRIMARY.len() + 1, "not everything fits");
+        assert!(count < primary_len() + 1, "not everything fits");
         // 「…」は必ず最後に残り、バーの外へはみ出さない。
         assert!(!tb.state.separators.is_empty());
         assert!(tb.state.layouts[count - 1].rect.right <= COMMAND_BAR_DRIVE_WIDTH + 130);
@@ -852,7 +959,7 @@ mod tests {
             "the overflow is the last laid-out slot"
         );
         assert!(
-            overflow_index < commands::PRIMARY.len(),
+            overflow_index < primary_len(),
             "this width must actually drop a button, or the test proves nothing"
         );
         // 「…」の配置に対応する実体が overflow であること（主ボタンではない）。
@@ -864,7 +971,7 @@ mod tests {
     fn overflow_index_matches_the_last_slot_when_everything_fits() {
         let mut tb = make_toolbar(96);
         layout(&mut tb, 800, 36);
-        assert_eq!(tb.state.overflow_index(), commands::PRIMARY.len());
+        assert_eq!(tb.state.overflow_index(), primary_len());
         assert_eq!(tb.state.overflow_index(), tb.state.layouts.len() - 1);
     }
 
@@ -887,5 +994,107 @@ mod tests {
             "button is capped by the bar height"
         );
         assert_eq!(l.rect.top, 0);
+    }
+
+    /// `[command_bar]`（#2604）の区切り線が、そのまま帯の群の境目になること。
+    /// 区切り位置を既定の定数から取っていると、構成を変えても罫線が 3 番目の手前に残る。
+    #[test]
+    fn configured_separators_become_group_breaks() {
+        use CommandBarEntry::{Command, Separator};
+        let cfg = CommandBarLayout {
+            primary: vec![
+                Command(crate::presentation::components::menu::IDM_EDIT_COPY),
+                Separator,
+                Command(crate::presentation::components::menu::IDM_EDIT_MOVE),
+                Command(crate::presentation::components::menu::IDM_EDIT_RENAME),
+                Separator,
+                Command(crate::presentation::components::menu::IDM_EDIT_DELETE),
+            ],
+            overflow: vec![],
+        };
+        let mut tb = make_toolbar_with(96, cfg);
+        layout(&mut tb, 800, 36);
+
+        assert_eq!(tb.state.buttons.len(), 4);
+        assert_eq!(tb.state.layouts.len(), 4 + 1);
+        // 群の境目 2 本 + 「…」の手前の 1 本。
+        assert_eq!(tb.state.separators.len(), 3);
+        for (n, brk) in [1usize, 3].into_iter().enumerate() {
+            let sep = tb.state.separators[n];
+            assert!(sep.left >= tb.state.layouts[brk - 1].rect.right);
+            assert!(sep.right <= tb.state.layouts[brk].rect.left);
+        }
+    }
+
+    /// 主ボタンを 1 個も置かない構成でも「…」だけは並ぶこと。
+    #[test]
+    fn empty_primary_still_lays_out_the_overflow() {
+        let cfg = CommandBarLayout {
+            primary: vec![],
+            overflow: commands::default_layout().overflow,
+        };
+        let mut tb = make_toolbar_with(96, cfg);
+        layout(&mut tb, 800, 36);
+        // 「主ボタンが 1 個も入らない幅なら「…」も置かない」規則を、空の構成へ当てはめない。
+        assert_eq!(tb.state.layouts.len(), 1, "「…」だけ");
+        assert_eq!(tb.state.overflow_index(), 0);
+        assert!(
+            tb.state.separators.is_empty(),
+            "左に群が無いので罫線は引かない"
+        );
+        assert_eq!(
+            tb.state.layouts[0].rect.left,
+            COMMAND_BAR_DRIVE_WIDTH + COMMAND_BAR_BUTTON_GAP
+        );
+    }
+
+    /// 構成の差し替えで、古い並びの添字に付いた押下・フォーカス・配置を持ち越さないこと。
+    /// 持ち越すと、押したまま差し替わったボタンが離した瞬間に別のコマンドとして発火する。
+    #[test]
+    fn replacing_buttons_drops_index_based_state() {
+        let mut tb = make_toolbar(96);
+        layout(&mut tb, 800, 36);
+        tb.state.pressed = Some(2);
+        tb.state.focused = Some(4);
+
+        let (buttons, breaks) = buttons_for(
+            &CommandBarLayout {
+                primary: vec![CommandBarEntry::Command(
+                    crate::presentation::components::menu::IDM_EDIT_COPY,
+                )],
+                overflow: vec![],
+            },
+            &CommandContext::default(),
+        );
+        let old = tb.state.replace_buttons(buttons, breaks);
+
+        assert_eq!(old.len(), primary_len(), "外した古いボタンが返る");
+        assert_eq!(tb.state.pressed, None);
+        assert_eq!(tb.state.focused, None);
+        assert!(tb.state.layouts.is_empty());
+        assert!(tb.state.group_breaks.is_empty());
+        assert_eq!(tb.state.buttons.len(), 1);
+    }
+
+    /// ツールチップの文言は実際のボタン列から引くこと（宣言順の定数ではない）。
+    #[test]
+    fn tooltip_text_follows_the_configured_buttons() {
+        let tb = make_toolbar_with(
+            96,
+            CommandBarLayout {
+                primary: vec![CommandBarEntry::Command(
+                    crate::presentation::components::menu::IDM_EDIT_DELETE,
+                )],
+                overflow: vec![],
+            },
+        );
+        let name = commands::label(crate::presentation::components::menu::IDM_EDIT_DELETE);
+        assert!(!name.is_empty());
+        assert!(tooltip_text(&tb.state.buttons, 0).starts_with(&name));
+        assert_eq!(
+            tooltip_text(&tb.state.buttons, 1),
+            crate::fl!("cmd-overflow")
+        );
+        assert_eq!(tooltip_text(&tb.state.buttons, 2), "");
     }
 }

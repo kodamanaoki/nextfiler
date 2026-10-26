@@ -337,6 +337,7 @@ mod tests {
             })
             .collect();
         CommandBarState {
+            group_breaks: Vec::new(),
             buttons: enabled
                 .iter()
                 .map(|&e| ButtonItem {

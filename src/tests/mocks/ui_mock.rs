@@ -2009,6 +2009,9 @@ pub struct MockToolbar {
     /// `apply_accessible_name` が呼ばれた回数（#1667）。ロケール切替で名前を載せ直しているか
     /// （＝スクリーンリーダーが旧言語を読み続けないか）を外から観測するためのハンドル。
     pub accessible_name_calls: Arc<Mutex<usize>>,
+    /// `set_layout` に渡された構成を受け取った順に保持する（#2604）。
+    pub layouts:
+        Arc<Mutex<Vec<crate::presentation::components::toolbar::commands::CommandBarLayout>>>,
 }
 
 impl MockToolbar {
@@ -2051,8 +2054,16 @@ impl ToolbarOperation for MockToolbar {
     fn set_command_context(&mut self, context: CommandContext) {
         self.contexts.lock().unwrap().push(context);
     }
-    fn overflow_items(&self) -> Vec<(usize, bool)> {
+    fn overflow_items(
+        &self,
+    ) -> Vec<crate::presentation::components::toolbar::commands::OverflowItem> {
         Vec::new()
+    }
+    fn set_layout(
+        &mut self,
+        layout: crate::presentation::components::toolbar::commands::CommandBarLayout,
+    ) {
+        self.layouts.lock().unwrap().push(layout);
     }
 }
 
