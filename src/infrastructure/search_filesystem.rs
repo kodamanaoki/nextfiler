@@ -1379,6 +1379,13 @@ impl FileSystem for SearchFileSystem {
         self.base_fs.file_identity(path)
     }
 
+    /// 実パスへの正規化も基底 FS で行う（#2805）。既定の恒等のままだと、検索結果を出所にした
+    /// 同一保存先の転送で出所側だけがリンクを解決されず、`/link` 起点で検索した `/link/a.txt` を
+    /// `/upload`（`/link` → `/upload`）へ運ぶとき出所自身と分からず上書きに進む。
+    fn canonicalize_path(&self, path: &Path) -> PathBuf {
+        self.base_fs.canonicalize_path(path)
+    }
+
     /// 同一性判定でも基底 FS で答える（#1763）。
     ///
     /// 下の `as_*` を委譲している以上、読み書きも OS シェル操作も実際に行うのは基底 FS で、
@@ -3122,6 +3129,51 @@ mod tests {
             fs.name_equivalence(),
             NameEquivalence::Exact,
             "検索結果の FS は基底の名前規則をそのまま返すべき"
+        );
+    }
+
+    /// 実パスへの正規化は基底 FS のもの（#2805）。
+    /// 落ちる条件: 既定の恒等に落ちて、検索結果を出所にした転送で出所側だけリンクが解決されない。
+    #[test]
+    fn canonicalize_path_follows_the_base_fs() {
+        /// `/link` を `/upload` へ解決する基底（SFTP の realpath の代役）。
+        struct LinkResolvingFs(Arc<MockFileSystem>);
+
+        impl FileSystem for LinkResolvingFs {
+            fn list_directory(
+                &self,
+                path: &Path,
+                sink: &mut dyn ListingSink,
+                cancel: Option<&AtomicBool>,
+            ) -> Result<(), AppError> {
+                self.0.list_directory(path, sink, cancel)
+            }
+            fn exists(&self, path: &Path) -> bool {
+                self.0.exists(path)
+            }
+            fn list_drives(&self) -> Result<Vec<String>, AppError> {
+                self.0.list_drives()
+            }
+            fn get_item(&self, path: &Path) -> Result<FileItem, AppError> {
+                self.0.get_item(path)
+            }
+            fn canonicalize_path(&self, path: &Path) -> PathBuf {
+                match path.strip_prefix("/link") {
+                    Ok(rest) => Path::new("/upload").join(rest),
+                    Err(_) => path.to_path_buf(),
+                }
+            }
+        }
+
+        let fs = SearchFileSystem::new(
+            Arc::new(LinkResolvingFs(Arc::new(MockFileSystem::new(vec![])))),
+            VirtualPath::Physical(PathBuf::from("/link")),
+            SearchQuery::new("a"),
+        );
+        assert_eq!(
+            fs.canonicalize_path(Path::new("/link/a.txt")),
+            PathBuf::from("/upload/a.txt"),
+            "検索結果の FS は基底の正規化をそのまま返すべき"
         );
     }
 

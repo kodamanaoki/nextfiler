@@ -3532,7 +3532,11 @@ fn copy_one_item(
                 // STOR）、読み切る FS（WPD）でも中身を書き戻すだけで、移動はその後に同じパスを
                 // 出所として消す——唯一の実体が消える。UI のガード（`is_redundant_transfer`）は
                 // 全項目がその場のときしか弾かないので、ここが最後の砦。保存先が別なら同一性は
-                // 無いので見ない。
+                // 無いので見ない。シンボリックリンク越しの別名も同じ実体として扱う（realpath が
+                // リンクを解決するサーバー（OpenSSH 等。SFTP v3 の仕様が保証するのは `.`/`..` の
+                // 正規化だけ）では `canonicalize_path` が解決する。#2805）。FTP は解決手段が無く、
+                // 別名経由の自分自身は見逃す。生のパスが一致すれば往復なしで確定する（片側だけ
+                // 解決に失敗しても同じパスは同じと分かる。往復は文字列が違うときだけ）。
                 //
                 // **［両方残す］の答えも尋ねる前に Skip にする。** 出所を切り詰めはしないが、それは
                 // 「その場への複製」で利用者が頼んだ転送ではない——全項目がその場なら UI が転送ごと
@@ -3544,8 +3548,9 @@ fn copy_one_item(
                 // 確かめさせる——往復は衝突した項目だけで払う。同じインスタンスに限るのは、
                 // 2 つのパスを 1 つの FS へ問うため。
                 let is_source_itself = ctx.same_store()
-                    && (ctx.dest_fs.canonicalize_path(&existing_handle)
-                        == ctx.src_fs.canonicalize_path(&src_path)
+                    && (existing_handle == src_path
+                        || ctx.dest_fs.canonicalize_path(&existing_handle)
+                            == ctx.src_fs.canonicalize_path(&src_path)
                         || (crate::domain::file_system::is_same_filesystem(
                             ctx.src_fs.as_ref(),
                             ctx.dest_fs,

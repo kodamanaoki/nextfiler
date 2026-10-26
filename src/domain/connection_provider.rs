@@ -28,7 +28,7 @@ use crate::domain::credential::Credential;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{EmptyDirRemoval, FileItem, NameEquivalence};
 use std::io::{ErrorKind, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
@@ -232,6 +232,19 @@ pub trait ConnectionProvider: Send + Sync + 'static {
 
     /// 単一項目のメタデータを取得する。
     fn stat(&self, session: &Self::Session, path: &Path) -> Result<FileItem, AppError>;
+
+    /// `path` のシンボリックリンク・`.` / `..` を解決した、サーバー上の実パスを返す（#2805）。
+    ///
+    /// `Ok(None)` は解決する手段が無い（FTP）こと。`Err` は通信の失敗（切断はプールが分類して
+    /// 再接続する）。呼び出し側は解決できなければ入力のまま比べる。
+    /// 1 往復かかるので、要る項目（衝突した項目）だけに使う。
+    fn canonicalize(
+        &self,
+        _session: &Self::Session,
+        _path: &Path,
+    ) -> Result<Option<PathBuf>, AppError> {
+        Ok(None)
+    }
 
     /// ディレクトリを `path` に作成し、実パスを返す。
     fn create_dir(

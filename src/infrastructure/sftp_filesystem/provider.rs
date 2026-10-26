@@ -208,6 +208,20 @@ impl ConnectionProvider for SftpProvider {
         Ok(items)
     }
 
+    /// サーバーの `realpath` で最後の成分のリンクまで解決する（#2805。実 OpenSSH は存在しない
+    /// 末尾も解決して返す）。失敗は `Err` で返し、呼び出し側（`canonicalize_path`）が入力へ
+    /// 畳む。切断はプールが再接続して再試行する。
+    fn canonicalize(
+        &self,
+        session: &Self::Session,
+        path: &Path,
+    ) -> Result<Option<PathBuf>, AppError> {
+        let resolved = self
+            .block_on(session.sftp.canonicalize(to_remote_path(path)))
+            .map_err(map_sftp_error)?;
+        Ok(Some(PathBuf::from(resolved)))
+    }
+
     fn stat(&self, session: &Self::Session, path: &Path) -> Result<FileItem, AppError> {
         let remote = to_remote_path(path);
         let metadata = self
