@@ -165,6 +165,10 @@ pub(crate) fn writable(fs: &dyn FileSystem) -> Result<&dyn WritableFileSystem, A
 /// 行う。分母が実サイズとずれていても中身が欠けることはない。`size_display` はユーザーが
 /// 指定したサイズの綴りで、パート数が多すぎるときのエラー文へそのまま差し込む。
 ///
+/// 出所の読み取りを閉じないと書けない FS（WPD。#2800）では出所を先に一時ファイルへ読み切り、
+/// パート数と名前の確認は**読み切った実長**でやり直す（一覧の大きさは古い・0 でありうる）。
+/// そのときの進捗の分母は「長さ×2」（読み切り中は `total_bytes`×2、書き込み中は実長×2）。
+///
 /// 戻り値は作成したパートのパス（連番順）。
 ///
 /// 既存のパートがあれば **1 バイトも書かずに** [`AppError::AlreadyExists`] を返す。上書きすると
@@ -292,7 +296,9 @@ pub fn split_file(
 ///
 /// 進捗は 1 本のバーで単調にする（#2796 の転送と同じ形）: 分母を「長さ×2」とし、読み切りが
 /// 前半、パートの書き込みが後半（[`SplitBytes::progress_offset`]）。読み切る前は実長が
-/// 分からないので一覧の大きさ（`total_bytes`）の 2 倍で出す。
+/// 分からないので一覧の大きさ（`total_bytes`）の 2 倍で出す。一覧が 0 と答える端末では読み切りの
+/// 間バーが動かず、書き込みに入ると半分へ進む——読む前に実長を知る手段が無いので受け入れる
+/// （同じ端末の中の転送 #2796 と同じ）。
 fn spool_split_source(
     fs: &dyn FileSystem,
     src: &Path,
@@ -396,14 +402,21 @@ fn split_stream(
             return Err(AppError::AlreadyExists(name));
         }
         let target = prepare_target(w_fs, dest_dir, &name)?;
-        created.push(target.clone());
-        report(created.len() - 1, written_total, &name);
-
+        // 後始末の対象に積むのは**自分が実体を作った名前だけ**: 先に作る FS なら作った時点、
+        // それ以外は `open_write` が通った時点。書いていない名前を積むと、列挙の後に別の誰かが
+        // 置いた同名を `cleanup` が消す（#2800 セルフレビュー）。
+        if w_fs.requires_create_before_write() {
+            created.push(target.clone());
+        }
         let hint = match bytes.exact_len {
             Some(len) => part_size.min(len.saturating_sub(written_total)),
             None => part_size,
         };
         let mut writer = w_fs.open_write(&target, Some(hint), None, None)?;
+        if !w_fs.requires_create_before_write() {
+            created.push(target.clone());
+        }
+        report(created.len() - 1, written_total, &name);
         let mut part_written: u64 = 0;
         while part_written < part_size {
             if is_cancelled(cancel) {
@@ -515,6 +528,11 @@ pub fn join_files(
     let total_bytes: u64 = parts.iter().map(|(_, size)| *size).sum();
     let target = prepare_target(w_fs, dest_dir, out_name)?;
 
+    // 失敗したときに出力を消すのは**自分が実体を作ったときだけ**（先に作る FS か、`open_write` が
+    // 通った後）。読み切る経路は全パートを読み終えるまで出力を開かないので、その間（端末の速さと
+    // 大きさしだいで数分）に別の誰かが同名を置くと、無条件の後始末はそれを恒久削除する
+    // （#2800 セルフレビュー）。
+    let mut touched = w_fs.requires_create_before_write();
     let result = join_stream(
         fs,
         w_fs,
@@ -524,12 +542,15 @@ pub fn join_files(
         total_bytes,
         progress,
         cancel,
+        &mut touched,
     );
 
     match result {
         Ok(()) => Ok(target),
         Err(e) => {
-            cleanup(w_fs, std::slice::from_ref(&target));
+            if touched {
+                cleanup(w_fs, std::slice::from_ref(&target));
+            }
             Err(e)
         }
     }
@@ -550,6 +571,7 @@ fn join_stream(
     total_bytes: u64,
     progress: ProgressFn<'_>,
     cancel: Option<&AtomicBool>,
+    touched: &mut bool,
 ) -> Result<(), AppError> {
     let report = |done: usize, processed: u64, total: u64| {
         if let Some(progress) = progress {
@@ -565,10 +587,20 @@ fn join_stream(
     };
 
     if w_fs.needs_source_closed_before_write() {
-        return join_spooled(fs, w_fs, parts, target, total_bytes, &report, cancel);
+        return join_spooled(
+            fs,
+            w_fs,
+            parts,
+            target,
+            total_bytes,
+            &report,
+            cancel,
+            touched,
+        );
     }
 
     let mut writer = w_fs.open_write(target, Some(total_bytes), None, None)?;
+    *touched = true;
     let mut buffer = vec![0u8; CHUNK_SIZE];
     let mut written: u64 = 0;
 
@@ -609,6 +641,7 @@ fn join_stream(
 /// 書き込みが後半。済んだパートの数は書き込みの側だけで数え（読み切り中は 0。分割の読み切りと
 /// 同じ）、書いたバイトがどのパートの終わりまで届いたかで出す。読み切りでも数えると、書き込みに
 /// 入ったところで件数が 0 へ戻る。
+#[allow(clippy::too_many_arguments)]
 fn join_spooled(
     fs: &dyn FileSystem,
     w_fs: &dyn WritableFileSystem,
@@ -617,6 +650,7 @@ fn join_spooled(
     total_bytes: u64,
     report: &dyn Fn(usize, u64, u64),
     cancel: Option<&AtomicBool>,
+    touched: &mut bool,
 ) -> Result<(), AppError> {
     let mut spool = tempfile::tempfile().map_err(AppError::Io)?;
     let spool_total = total_bytes.saturating_mul(2);
@@ -643,6 +677,7 @@ fn join_spooled(
     let total = len.saturating_mul(2);
     let finished_parts = |written: u64| part_ends.iter().take_while(|&&end| end <= written).count();
     let mut writer = w_fs.open_write(target, Some(len), None, None)?;
+    *touched = true;
     let mut buffer = vec![0u8; CHUNK_SIZE];
     let mut written: u64 = 0;
     report(0, len, total);

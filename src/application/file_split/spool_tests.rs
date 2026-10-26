@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::domain::file_system::FileItem;
-use crate::tests::mocks::{BusyDeviceFs, MockFileSystem};
+use crate::tests::mocks::{BusyDeviceFs, CallLog, MockFileSystem};
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 
@@ -39,6 +39,18 @@ fn busy_fs(files: &[(&str, Vec<u8>, u64)], needs_closed: bool) -> BusyDeviceFs {
     // 結合は出力を開いてからパートを読むので、その向きの BUSY も再現する。
     fs.busy_while_writing = true;
     fs
+}
+
+/// 内側のモックに届いた削除（ごみ箱・恒久とも）の対象。
+fn deletions(fs: &BusyDeviceFs) -> Vec<Vec<PathBuf>> {
+    fs.inner
+        .get_calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            CallLog::DeleteItems(paths) | CallLog::DeleteItemsPermanently(paths) => Some(paths),
+            _ => None,
+        })
+        .collect()
 }
 
 fn split(fs: &BusyDeviceFs, listed: u64, part_size: u64) -> Result<Vec<PathBuf>, AppError> {
@@ -183,8 +195,9 @@ fn fs_without_flag_still_streams() {
     assert_eq!(*fs.size_hints.lock().unwrap(), vec![Some(2500)]);
 }
 
-/// 読み切りの途中でキャンセルすると `OperationCancelled` で止まり、何も書き始めない。
-/// 落ちる条件: キャンセルを見ずに読み切って書く／別のエラーに化ける。
+/// 読み切りの途中でキャンセルすると `OperationCancelled` で止まり、何も書き始めず、何も消さない。
+/// 落ちる条件: キャンセルを見ずに読み切って書く／別のエラーに化ける／まだ作っていない出力名を
+/// 後始末が消す（列挙の後に別の誰かが置いた同名を恒久削除する。#2800 セルフレビュー）。
 #[test]
 fn cancel_while_spooling_leaves_nothing() {
     let cancel = Arc::new(AtomicBool::new(false));
@@ -204,6 +217,11 @@ fn cancel_while_spooling_leaves_nothing() {
     .expect_err("キャンセルされる");
     assert!(matches!(err, AppError::OperationCancelled));
     assert!(fs.alive_at_open_write.lock().unwrap().is_empty());
+    assert!(
+        deletions(&fs).is_empty(),
+        "作っていないものを消した: {:?}",
+        deletions(&fs)
+    );
 
     let cancel = Arc::new(AtomicBool::new(false));
     let mut fs = busy_fs(&parts_of(&payload(2500)), true);
@@ -219,6 +237,11 @@ fn cancel_while_spooling_leaves_nothing() {
     .expect_err("キャンセルされる");
     assert!(matches!(err, AppError::OperationCancelled));
     assert!(fs.alive_at_open_write.lock().unwrap().is_empty());
+    assert!(
+        deletions(&fs).is_empty(),
+        "作っていないものを消した: {:?}",
+        deletions(&fs)
+    );
 }
 
 /// 進捗は読み切り（前半）から書き込み（後半）まで単調に増え、最後は分母に届く。
@@ -278,4 +301,20 @@ fn spooled_progress_is_monotonic_and_reaches_the_totals() {
     )
     .expect("結合できる");
     check(&log.lock().unwrap());
+}
+
+/// 出力・パートの `open_write` が拒まれたら、その名前は消さない（自分は実体を作っていない）。
+/// 落ちる条件: 書けなかった名前を後始末へ回す。
+#[test]
+fn rejected_open_write_deletes_nothing() {
+    // 読み取りが開いていなくても書き込みを拒む端末（`alive` を外から 1 にしておく）。
+    let fs = busy_fs(&parts_of(&payload(2500)), false);
+    fs.alive.store(1, Ordering::SeqCst);
+    join(&fs).expect_err("出力の書き込みが拒まれる");
+    assert!(deletions(&fs).is_empty(), "{:?}", deletions(&fs));
+
+    let fs = busy_fs(&[("data.bin", payload(2500), 2500)], true);
+    fs.alive.store(1, Ordering::SeqCst);
+    split(&fs, 2500, 1000).expect_err("パートの書き込みが拒まれる");
+    assert!(deletions(&fs).is_empty(), "{:?}", deletions(&fs));
 }
