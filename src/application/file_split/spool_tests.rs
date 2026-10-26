@@ -43,8 +43,11 @@ fn busy_fs(files: &[(&str, Vec<u8>, u64)], needs_closed: bool) -> BusyDeviceFs {
 
 /// 内側のモックに届いた削除（ごみ箱・恒久とも）の対象。
 fn deletions(fs: &BusyDeviceFs) -> Vec<Vec<PathBuf>> {
-    fs.inner
-        .get_calls()
+    deletions_of(&fs.inner)
+}
+
+fn deletions_of(fs: &MockFileSystem) -> Vec<Vec<PathBuf>> {
+    fs.get_calls()
         .into_iter()
         .filter_map(|c| match c {
             CallLog::DeleteItems(paths) | CallLog::DeleteItemsPermanently(paths) => Some(paths),
@@ -317,4 +320,52 @@ fn rejected_open_write_deletes_nothing() {
     fs.alive.store(1, Ordering::SeqCst);
     split(&fs, 2500, 1000).expect_err("パートの書き込みが拒まれる");
     assert!(deletions(&fs).is_empty(), "{:?}", deletions(&fs));
+}
+
+/// 先に実体を作る FS（Google Drive / Box）では、`open_write` が拒まれても `create_file` が作った
+/// 器は自分の作ったものなので後始末で消す。
+/// 落ちる条件: 後始末の対象を「`open_write` が通った後」だけに絞り、空の器が残る（次の分割・結合が
+/// 同じ名前で `AlreadyExists` になる）。
+#[test]
+fn rejected_open_write_still_deletes_what_create_file_made() {
+    let data = payload(2500);
+    let fs = MockFileSystem::new(vec![DIR]).with_flat_id_children(DIR, vec!["data.bin"]);
+    fs.set_read_data(PathBuf::from("C:/work/data.bin"), data.clone());
+    fs.set_directory_listing(PathBuf::from(DIR), vec![file_item("data.bin", 2500)]);
+    *fs.open_write_fail.lock().unwrap() = true;
+    split_file(
+        &fs,
+        Path::new("C:/work/data.bin"),
+        "data.bin",
+        Path::new(DIR),
+        2500,
+        1000,
+        "1000",
+        None,
+        None,
+    )
+    .expect_err("パートの書き込みが拒まれる");
+    assert_eq!(
+        deletions_of(&fs),
+        vec![vec![PathBuf::from("C:/work/data.bin.001")]],
+        "作った器を片付ける"
+    );
+
+    let parts = parts_of(&data);
+    let fs = MockFileSystem::new(vec![DIR])
+        .with_flat_id_children(DIR, parts.iter().map(|(name, _, _)| *name).collect());
+    let mut listing = Vec::new();
+    for (name, bytes, size) in &parts {
+        fs.set_read_data(PathBuf::from(format!("{DIR}/{name}")), bytes.clone());
+        listing.push(file_item(name, *size));
+    }
+    fs.set_directory_listing(PathBuf::from(DIR), listing);
+    *fs.open_write_fail.lock().unwrap() = true;
+    join_files(&fs, "data.bin.001", Path::new(DIR), "data.bin", None, None)
+        .expect_err("出力の書き込みが拒まれる");
+    assert_eq!(
+        deletions_of(&fs),
+        vec![vec![PathBuf::from("C:/work/data.bin")]],
+        "作った器を片付ける"
+    );
 }
