@@ -1079,6 +1079,7 @@ mod tests {
     /// ツールチップの文言は実際のボタン列から引くこと（宣言順の定数ではない）。
     #[test]
     fn tooltip_text_follows_the_configured_buttons() {
+        crate::tests::i18n::init_i18n();
         let tb = make_toolbar_with(
             96,
             CommandBarLayout {

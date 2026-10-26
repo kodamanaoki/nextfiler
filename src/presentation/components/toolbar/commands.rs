@@ -550,6 +550,7 @@ mod tests {
     /// 内蔵コマンドの表示名はレジストリの `name_key` そのもの。
     #[test]
     fn label_uses_the_registry_for_builtin_commands() {
+        crate::tests::i18n::init_i18n();
         let c = command_registry::by_id(menu::IDM_EDIT_COPY).expect("copy");
         assert_eq!(
             label(menu::IDM_EDIT_COPY),
