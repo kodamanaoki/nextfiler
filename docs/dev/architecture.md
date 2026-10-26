@@ -118,6 +118,7 @@ src/
 │   ├── roles_updater.rs           # 可視範囲のロール（アイコン等）解決の更新
 │   ├── smart_paste.rs             # スマートペーストの純粋ロジック（作成名の組み立て・テキストのバイト列化・CF_DIB の解釈と PNG 化、#1367）
 │   ├── smb_connection_service.rs  # SMB 接続のユースケース
+│   ├── source_spool.rs            # 出所を一時ファイルへ読み切る（読み取りを閉じないと書けない FS。#2796 / #2800）
 │   ├── subtree_mask.rs            # ジョブ側のマスク照合（保持スコープ・条件付きコピー / 移動 / 削除、#2577）
 │   ├── tab_decoration_manager.rs  # タブの装飾（色・名前）のメモリ上の保持（#1437）
 │   ├── tag_follow.rs              # ファイル操作へのタグ追従（#1319）
@@ -597,7 +598,8 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | `file_signature.rs`            | デジタル署名（Authenticode）の検証結果の型と依頼口（#1240）。実装は `infrastructure::authenticode` |
 | `copy_verify.rs`               | コピー後の検証（#1387）。ジョブが転送で実際に書いたファイルの `(出所, 着地)` を集めて照合する |
 | `duplicate_finder.rs`          | 重複ファイル検索の段階比較（#879）。サイズ → 先頭ブロック → 全体の順に絞る |
-| `file_split.rs`                | ファイルの分割と結合（#868）。`open_read` / `open_write` だけを相手にするのでどの FS からでも動く |
+| `file_split.rs`                | ファイルの分割と結合（#868）。`open_read` / `open_write` だけを相手にするのでどの FS からでも動く。読み取りを閉じないと書けない FS（WPD）では `source_spool.rs` で読み切ってから書く（#2800） |
+| `source_spool.rs`              | 出所を一時ファイルへ読み切る（#2796）。同じ端末の中の転送（`job_manager`）と分割・結合（`file_split.rs`）が共用する |
 | `file_type_summary.rs`         | ファイルタイプサマリー（#1467）。一覧の項目を拡張子別に数える |
 | `folder_size.rs` / `folder_size_cache.rs` | フォルダーサイズのオンデマンド計算（#39）と、その永続キャッシュ（#1415。永続化は infrastructure の `folder_size_cache_repository`） |
 | `text_convert.rs`              | テキストファイルの文字コード・改行コードの判定と一括変換（#1369）。純関数で、読み書きはジョブが行う |

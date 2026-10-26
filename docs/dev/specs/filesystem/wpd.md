@@ -230,7 +230,7 @@ FTM のオブジェクトはどのアパートメントからでもプロキシ�
 - 名前付け（`assign_names`）、`wpd://` の解析・書き出し・親子（`virtual_path/tests.rs`）、`devices://` の子（`devices_root_filesystem.rs`）、HRESULT の写像（`com.rs`）は純粋な単体テスト。
 - 占有中のやり直し（`retry_busy_with`。待ち方を差し替えて回数・間隔・上限を確かめる）と、やり直しの後の写像（`read_error_of`）も `com.rs` の単体テスト。
 - `retry_busy` と `read_error` を各 COM 呼び出し点（§7.1 の 5 か所）へ通す**配線は、単体テストでは検出できない**（COM に触れる）。外す退行は CI を緑のまま通り、案内が生の `Io` に戻る。`live_busy_is_retried_or_reported` で確かめる。
-- 実機テスト（`#[ignore]`。端末をつないで `--test-threads=1` で手で回す）: `com::tests::live_device_round_trip_across_threads` / `com::tests::live_busy_is_retried_or_reported` / `devices::tests::live_overwrite_through_filesystem`。
+- 実機テスト（`#[ignore]`。端末をつないで `--test-threads=1` で手で回す）: `com::tests::live_device_round_trip_across_threads` / `com::tests::live_busy_is_retried_or_reported` / `devices::tests::live_overwrite_through_filesystem` / `devices::tests::live_copy_within_device_through_streaming` / `devices::tests::live_split_join_within_device`。
 - **実機（実際のスマホ・カメラ）の動作は手動検証**。自動テストは端末の有無に依存しない（`connected_devices` の件数は環境依存なので主張しない）。
 
 ---
@@ -243,7 +243,7 @@ FTM のオブジェクトはどのアパートメントからでもプロキシ�
   - **同じ端末の中でのコピー・移動（WPD→WPD）は、出所を読み切ってから書く**（#2796）: ダウンロードを開いたまま書き込み（`begin_upload`）や上書きの退避（改名）を始めると `ERROR_BUSY` で拒まれる（実機 A208SH、#2759 で実測）。そこで `WpdProvider` は `needs_source_closed_before_write` を `true` で答え、共通層が出所を `%TEMP%` の一時ファイルへ読み切って読み取りを閉じてから宛先を開く（[ジョブ設計](../../architecture/file_operation_jobs.md)のストリーミング）。一時ファイルぶん（ファイル 1 件の大きさ）のディスクを使う。進捗は前半が読み切り、後半が書き込み。
     - 衝突の相手が出所そのもの（同じフォルダーへ戻す・配下を畳む移動で一部が既に宛先に居る）なら、上書きを選んでいても書かずに飛ばす（読み切ると自分自身への上書きが通り、移動はその後に同じパスを消すため）。
     - 「同じ端末」の判定は FS インスタンスの同一性（`is_same_filesystem`）。同名の端末の抜き差しで連番がずれ、同じ物理端末に別のインスタンスができると（古いタブと新しいタブの間など）、読み切らずに流して `ERROR_BUSY` になりうる。実機テストは `devices::tests::live_copy_within_device_through_streaming`。
-  - 同じ端末の中での**分割・結合**（`file_split.rs`）は、出所を読みながら書くので今も `ERROR_BUSY` で失敗しうる（未対応）。別の端末・ローカルとの間は対象外。
+  - **同じ端末の中での分割・結合も、読み取りを閉じてから書く**（#2800）: 分割は出所を、結合は全パートを（1 個ずつ開いて閉じながら）`%TEMP%` の一時ファイル 1 本へ読み切ってから書き込みを開く（`file_split.rs`。判定は同じ `needs_source_closed_before_write`）。読み切った実長でパート数と名前を確かめ直し、各書き込みには実際に書く長さを申告する（最後の端数のパートに分割サイズを申告すると、短く書いた書き込みが確定しない）。一時ファイルぶん（分割は元ファイル、結合は出力 1 本の大きさ）のディスクを使う。進捗は前半が読み切り、後半が書き込み。実機テストは `devices::tests::live_split_join_within_device`。
 - **抜き差しはツリーと `devices://` へ自動で反映される**（§3.1）。ただし、つないだままの端末側で増えた項目は、一覧の再読み込みまで見えない（端末の変更は監視しない）。
   `wpd://` を基点にした検索結果のタブも、抜き差しでは追従しない。
 - 接続管理ダイアログ（保存接続が無いので不要）・サムネイル・ネイティブ Copy/Move・日時変更は対象外。
