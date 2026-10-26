@@ -55,6 +55,9 @@ struct SpoolFs {
     size_hints: Arc<Mutex<Vec<Option<u64>>>>,
     /// 真なら `get_item` の大きさを 0 と答える（`WPD_OBJECT_SIZE` を返さない端末）。
     lists_zero_size: bool,
+    /// 真なら `canonicalize_path` の 1 回目だけ別の場所へ解決する（片側だけ別の値になる FS）。
+    first_canonicalize_elsewhere: bool,
+    canonicalize_calls: AtomicUsize,
 }
 
 impl SpoolFs {
@@ -68,6 +71,8 @@ impl SpoolFs {
             cancel_on_read: None,
             size_hints: Arc::new(Mutex::new(Vec::new())),
             lists_zero_size: false,
+            first_canonicalize_elsewhere: false,
+            canonicalize_calls: AtomicUsize::new(0),
         }
     }
 
@@ -97,6 +102,13 @@ impl FileSystem for SpoolFs {
             item.size = 0;
         }
         Ok(item)
+    }
+    fn canonicalize_path(&self, path: &Path) -> PathBuf {
+        let n = self.canonicalize_calls.fetch_add(1, Ordering::SeqCst);
+        if self.first_canonicalize_elsewhere && n == 0 {
+            return PathBuf::from("/elsewhere").join(path.file_name().unwrap_or_default());
+        }
+        path.to_path_buf()
     }
     fn open_read(&self, path: &Path) -> Result<Box<dyn Read + Send>, AppError> {
         let mut raw = self.inner.open_read(path)?;
@@ -716,4 +728,24 @@ fn same_instance_folder_into_its_own_parent_keeps_children() {
             "出所フォルダーを消さない (is_move={is_move})"
         );
     }
+}
+
+/// 生のパスが一致する衝突は、`canonicalize_path` が片側だけ別の値に解決しても（通信の失敗で片側だけ
+/// 入力のままに畳まれた形）出所自身として飛ばす。
+/// 落ちる条件: 生パスの短絡が無く、片側だけの解決で不一致になって上書きに進む（`open_write` が呼ばれる）。
+#[test]
+fn same_path_skips_even_when_only_one_side_resolves() {
+    let inner = MockFileSystem::new(vec![SRC]);
+    inner.set_read_data(PathBuf::from(SRC), payload());
+    let calls = inner.calls.clone();
+    let mut fs = streaming_fs(inner);
+    fs.first_canonicalize_elsewhere = true;
+    let at_open = fs.alive_at_open_write.clone();
+    let dyn_fs: Arc<dyn FileSystem> = Arc::new(fs);
+
+    let res = run_job_into(dyn_fs.clone(), SRC_DIR, false);
+    assert!(res.is_ok(), "{res:?}");
+    assert!(at_open.lock().unwrap().is_empty(), "自分自身へ書かない");
+    assert!(dyn_fs.exists(Path::new(SRC)), "出所が残る");
+    assert!(!deleted_anything(&calls), "出所を消さない");
 }

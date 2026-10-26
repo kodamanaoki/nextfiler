@@ -171,7 +171,7 @@ impl<P: ConnectionProvider> FileSystem for ConnectionFileSystem<P> {
     /// 呼ぶのは衝突した項目だけ（`copy_one_item`）。1 往復かかるので UI スレッドから呼ばない。
     fn canonicalize_path(&self, path: &Path) -> PathBuf {
         self.pool
-            .with_session_read(|s| Ok(self.pool.provider().canonicalize(s, path)))
+            .with_session_read(|s| self.pool.provider().canonicalize(s, path))
             .ok()
             .flatten()
             .unwrap_or_else(|| path.to_path_buf())
@@ -535,6 +535,30 @@ mod tests {
             fs.canonicalize_path(Path::new("/link/a.txt")),
             PathBuf::from("/link/a.txt"),
             "接続できないときも入力のまま（空パスにならない）"
+        );
+    }
+
+    /// プールに入ったセッションが切れていても、`canonicalize_path` は再接続して provider の
+    /// 実パスを返す（切断を `Ok(None)` に畳むと再接続されず入力のまま返る）。
+    ///
+    /// 落ちる条件: provider の通信失敗が `with_session_read` に `Err` として届かず、再接続・再試行しない。
+    #[test]
+    fn canonicalize_path_reconnects_after_a_dropped_session() {
+        let remote = MockRemote::with_dirs(&["/"]);
+        let provider = MockConnectionProvider::new(remote.clone())
+            .with_canonical("/link/a.txt", Some(PathBuf::from("/real/a.txt")));
+        let fs = ConnectionFileSystem::new(ConnectionPool::new(provider, profile(), None));
+        fs.pool()
+            .with_session_read(|s| {
+                remote.kill_session(s);
+                Ok(())
+            })
+            .unwrap();
+
+        assert_eq!(
+            fs.canonicalize_path(Path::new("/link/a.txt")),
+            PathBuf::from("/real/a.txt"),
+            "切れたセッションは再接続して実パスを引く"
         );
     }
 

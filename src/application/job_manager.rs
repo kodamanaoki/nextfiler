@@ -3532,17 +3532,20 @@ fn copy_one_item(
                 // STOR）、読み切る FS（WPD）でも中身を書き戻すだけで、移動はその後に同じパスを
                 // 出所として消す——唯一の実体が消える。UI のガード（`is_redundant_transfer`）は
                 // 全項目がその場のときしか弾かないので、ここが最後の砦。保存先が別なら同一性は
-                // 無いので見ない。シンボリックリンク越しの別名も同じ実体として扱う（SFTP は
-                // `canonicalize_path` が realpath で解決する。#2805）。FTP は解決手段が無く、
-                // 別名経由の自分自身は見逃す。
+                // 無いので見ない。シンボリックリンク越しの別名も同じ実体として扱う（realpath が
+                // リンクを解決するサーバー（OpenSSH 等。SFTP v3 の仕様が保証するのは `.`/`..` の
+                // 正規化だけ）では `canonicalize_path` が解決する。#2805）。FTP は解決手段が無く、
+                // 別名経由の自分自身は見逃す。生のパスが一致すれば往復なしで確定する（片側だけ
+                // 解決に失敗しても同じパスは同じと分かる。往復は文字列が違うときだけ）。
                 //
                 // **［両方残す］の答えも尋ねる前に Skip にする。** 出所を切り詰めはしないが、それは
                 // 「その場への複製」で利用者が頼んだ転送ではない——全項目がその場なら UI が転送ごと
                 // 捨てる（`is_redundant_transfer`）ので、一部だけその場の選択でも同じ結果に揃える
                 // （REST の `is_same_item` も答えを問わず Skip）。
                 let is_source_itself = ctx.same_store()
-                    && ctx.dest_fs.canonicalize_path(&existing_handle)
-                        == ctx.src_fs.canonicalize_path(&src_path);
+                    && (existing_handle == src_path
+                        || ctx.dest_fs.canonicalize_path(&existing_handle)
+                            == ctx.src_fs.canonicalize_path(&src_path));
                 let resolution = if is_source_itself {
                     ConflictResolution::Skip
                 } else {

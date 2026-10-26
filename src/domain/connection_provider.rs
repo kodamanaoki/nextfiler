@@ -235,10 +235,15 @@ pub trait ConnectionProvider: Send + Sync + 'static {
 
     /// `path` のシンボリックリンク・`.` / `..` を解決した、サーバー上の実パスを返す（#2805）。
     ///
-    /// 解決する手段が無い（FTP）・失敗した場合は `None`。呼び出し側は入力のまま比べる。
+    /// `Ok(None)` は解決する手段が無い（FTP）こと。`Err` は通信の失敗（切断はプールが分類して
+    /// 再接続する）。呼び出し側は解決できなければ入力のまま比べる。
     /// 1 往復かかるので、要る項目（衝突した項目）だけに使う。
-    fn canonicalize(&self, _session: &Self::Session, _path: &Path) -> Option<PathBuf> {
-        None
+    fn canonicalize(
+        &self,
+        _session: &Self::Session,
+        _path: &Path,
+    ) -> Result<Option<PathBuf>, AppError> {
+        Ok(None)
     }
 
     /// ディレクトリを `path` に作成し、実パスを返す。

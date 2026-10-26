@@ -259,14 +259,19 @@ impl ConnectionProvider for MockConnectionProvider {
         Ok(items)
     }
 
-    fn canonicalize(&self, session: &Self::Session, path: &Path) -> Option<PathBuf> {
-        Self::check_alive(session).ok()?;
-        self.canonical
+    fn canonicalize(
+        &self,
+        session: &Self::Session,
+        path: &Path,
+    ) -> Result<Option<PathBuf>, AppError> {
+        Self::check_alive(session)?;
+        Ok(self
+            .canonical
             .lock()
             .unwrap()
             .get(path.to_string_lossy().as_ref())
             .cloned()
-            .flatten()
+            .flatten())
     }
 
     fn stat(&self, session: &Self::Session, path: &Path) -> Result<FileItem, AppError> {
