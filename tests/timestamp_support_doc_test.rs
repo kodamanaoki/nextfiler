@@ -92,6 +92,7 @@ const DELEGATING: [&str; 2] = ["ConnectionFileSystem", "RestCloudFileSystem"];
 /// 実 FS なら文書と表の更新を迫られる。
 const TEST_DOUBLES: [&str; 16] = [
     "ActualDestFs",
+    "BusyDeviceFs",
     "FaultyLocalFs",
     "GdMockFs",
     "HandleMockFs",
@@ -106,7 +107,6 @@ const TEST_DOUBLES: [&str; 16] = [
     "ReproducingFs",
     "ServerCopyFs",
     "SpMockFs",
-    "SpoolFs",
 ];
 
 /// `TimestampSupport` のバリアント。
