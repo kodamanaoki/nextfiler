@@ -503,3 +503,23 @@ fn same_instance_folder_into_its_own_parent_keeps_children() {
         );
     }
 }
+
+/// 生のパスが一致する衝突は、`canonicalize_path` が片側だけ別の値に解決しても（通信の失敗で片側だけ
+/// 入力のままに畳まれた形）出所自身として飛ばす。
+/// 落ちる条件: 生パスの短絡が無く、片側だけの解決で不一致になって上書きに進む（`open_write` が呼ばれる）。
+#[test]
+fn same_path_skips_even_when_only_one_side_resolves() {
+    let inner = MockFileSystem::new(vec![SRC]);
+    inner.set_read_data(PathBuf::from(SRC), payload());
+    let calls = inner.calls.clone();
+    let mut fs = streaming_fs(inner);
+    fs.first_canonicalize_elsewhere = true;
+    let at_open = fs.alive_at_open_write.clone();
+    let dyn_fs: Arc<dyn FileSystem> = Arc::new(fs);
+
+    let res = run_job_into(dyn_fs.clone(), SRC_DIR, false);
+    assert!(res.is_ok(), "{res:?}");
+    assert!(at_open.lock().unwrap().is_empty(), "自分自身へ書かない");
+    assert!(dyn_fs.exists(Path::new(SRC)), "出所が残る");
+    assert!(!deleted_anything(&calls), "出所を消さない");
+}

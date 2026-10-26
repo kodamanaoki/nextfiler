@@ -81,6 +81,9 @@ pub struct BusyDeviceFs {
     /// 真なら、writer が生きている間の `open_read` を BUSY 相当で拒む（アップロードを開いたままの
     /// ダウンロード開始。結合が出力を開いたままパートを読む形、#2800）。既定は偽。
     pub busy_while_writing: bool,
+    /// 真なら `canonicalize_path` の 1 回目だけ別の場所へ解決する（片側だけ別の値になる FS。#2805）。
+    pub first_canonicalize_elsewhere: bool,
+    pub canonicalize_calls: AtomicUsize,
 }
 
 impl BusyDeviceFs {
@@ -96,6 +99,8 @@ impl BusyDeviceFs {
             lists_zero_size: false,
             writers_alive: Arc::new(AtomicUsize::new(0)),
             busy_while_writing: false,
+            first_canonicalize_elsewhere: false,
+            canonicalize_calls: AtomicUsize::new(0),
         }
     }
 
@@ -125,6 +130,13 @@ impl FileSystem for BusyDeviceFs {
             item.size = 0;
         }
         Ok(item)
+    }
+    fn canonicalize_path(&self, path: &Path) -> PathBuf {
+        let n = self.canonicalize_calls.fetch_add(1, Ordering::SeqCst);
+        if self.first_canonicalize_elsewhere && n == 0 {
+            return PathBuf::from("/elsewhere").join(path.file_name().unwrap_or_default());
+        }
+        path.to_path_buf()
     }
     fn open_read(&self, path: &Path) -> Result<Box<dyn Read + Send>, AppError> {
         if self.busy_while_writing && self.writers_alive.load(Ordering::SeqCst) > 0 {

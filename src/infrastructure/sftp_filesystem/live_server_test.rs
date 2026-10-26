@@ -312,3 +312,83 @@ fn live_exclusive_create_keeps_existing_content() {
     assert_eq!(content, b"original", "existing content must be untouched");
     assert!(created.is_ok(), "a new name must be created: {created:?}");
 }
+
+/// #2805: 本物の OpenSSH で、シンボリックリンク越しの別名へ［上書き］で運んでも出所を切り詰めず
+/// 飛ばす。宛先 `/upload/2805link`（→ `2805real`）の既存 `self.txt` は出所自身だが、パスの文字列は
+/// 違う——`canonicalize_path` が `realpath` で解決して初めて同一と分かる。
+///
+/// **リンクはこのテストでは作れない**（SFTP クライアントに symlink の口が無い）。事前にサーバー側で
+/// 作っておくこと:
+///
+/// ```text
+/// docker exec nextfiler-sftp sh -c 'cd /home/tester/upload && mkdir -p 2805real && ln -sfn 2805real 2805link && chown -R tester:users 2805real'
+/// ```
+///
+/// 落ちる条件: `realpath` を引かずに上書きへ進み、出所が 0 バイトに切り詰まる（結果が `Skipped`
+/// にならない）。
+#[test]
+#[ignore = "requires local SFTP dev server at 127.0.0.1:2222 with /upload/2805link -> 2805real"]
+fn live_copy_through_a_symlink_skips_the_source_itself() {
+    use crate::application::job_manager::{ItemOutcomeKind, cross_fs_copy_items};
+    use crate::domain::file_system::ProgressInfo;
+    use crate::domain::job_ui::{ConflictResolver, OverwriteChoice};
+    use crate::tests::mocks::FixedChoiceDelegate;
+    use std::io::Write;
+
+    let fs = connect();
+    assert!(
+        fs.get_item(Path::new("/upload/2805link"))
+            .is_ok_and(|i| i.is_dir()),
+        "/upload/2805link -> 2805real must exist on the server (see the doc comment)"
+    );
+    let name = format!("nf2805-{}.txt", std::process::id());
+    let src = PathBuf::from(format!("/upload/2805real/{name}"));
+    let payload = b"source-through-symlink".to_vec();
+    {
+        let mut writer = fs
+            .open_write(&src, Some(payload.len() as u64), None, None)
+            .unwrap();
+        writer.write_all(&payload).unwrap();
+        writer.flush().unwrap();
+    }
+    assert!(
+        fs.exists(Path::new(&format!("/upload/2805link/{name}"))),
+        "the alias must show the same file"
+    );
+
+    let fs: Arc<dyn FileSystem> = Arc::new(fs);
+    let delegate = FixedChoiceDelegate(OverwriteChoice::Overwrite);
+    let mut conflict = ConflictResolver::new(&delegate, false);
+    let progress = |_p: ProgressInfo| {};
+    let (outcomes, _unfinished, result) = cross_fs_copy_items(
+        vec![src.clone()],
+        None,
+        None,
+        fs.clone(),
+        PathBuf::from("/upload/2805link"),
+        fs.clone(),
+        &progress,
+        None,
+        &mut conflict,
+        false,
+        None,
+        None,
+    );
+    let content = {
+        let mut buf = Vec::new();
+        std::io::Read::read_to_end(&mut fs.open_read(&src).unwrap(), &mut buf).unwrap();
+        buf
+    };
+    let _ = fs
+        .as_writable()
+        .unwrap()
+        .delete_items(&[src], None, None, None, None);
+
+    result.expect("skipping the source itself is not a failure");
+    assert!(
+        matches!(outcomes[0].kind, ItemOutcomeKind::Skipped),
+        "{:?}",
+        outcomes[0].kind
+    );
+    assert_eq!(content, payload, "the source must not be truncated");
+}
