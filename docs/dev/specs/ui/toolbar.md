@@ -69,11 +69,22 @@ pub struct Toolbar {
 
 ## 3. 掲載コマンド
 
-id・表示名・グリフ・ショートカット表記・有効条件は [`command_registry`](../../../../src/presentation/command_registry.rs)（#876）が単一ソースとして持ちます。`toolbar/commands.rs` は**どのコマンドをどこにどの順で並べるか**（レイアウト）だけを宣言します。
+id・表示名・グリフ・ショートカット表記・有効条件は [`command_registry`](../../../../src/presentation/command_registry.rs)（#876）が単一ソースとして持ちます。`toolbar/commands.rs` は**どのコマンドをどこにどの順で並べるか**（レイアウト）だけを持ち、その実効構成は**既定構成に `config.toml` の `[command_bar]`（#2604、[configuration.md §1.38](../operations/configuration.md#138-コマンドバーcommand_bar)）を重ねたもの**です。
 
-### 主ボタン（`commands::PRIMARY`）
+### 実効構成
 
-帯へ直接並ぶ 7 個。Explorer のコマンドバーに倣い、先頭にナビゲーション群（#1038）を置き、続けて選択に対する頻出操作を並べます。
+`commands::resolve_layout(config, resolve)` が `[command_bar]` を既定へ重ねた `CommandBarLayout { primary, overflow }`（各列は `CommandBarEntry::Command(id)` / `Separator` の並び）を作る純関数です。旧 `PRIMARY` / `PRIMARY_GROUP_BREAKS` / `OVERFLOW` 定数は**非公開の既定構成の材料**で（`default_layout()` が組みます）、帯・「…」はこれを直接見ません。
+
+- 列（`primary` / `overflow`）ごとに独立して、書かれていなければ既定の列、`[]` なら空になります。
+- 各要素はコマンド名（パレット・`[keybindings]` と同じ名前・エイリアス。区切り `-` / `_` と大小は無視）、`[[user_commands]]` の alias、または `"separator"`（区切り線）です。
+- 不明名・コマンドパレットに載らない（`WM_COMMAND` に配線されていない＝`in_palette == false`）コマンド・重複（primary → overflow の順で先勝ち、両列をまたぐ）は警告ログを出して無視します。区切り線は採否が決まった後で、連続を 1 本に、先頭・末尾を除去します。
+- 設定は書かれた文字列のまま保持され、保存で正規化して書き戻しません（不明名も消えません）。
+
+主ボタン列は `split_primary` が「ボタンの id 列（`state.buttons`）」と「直前に区切り線を入れるボタンの位置（`state.group_breaks`）」へ分けます。群の境目は設定の区切り線から導かれます。
+
+### 既定構成
+
+主ボタン（帯へ直接並ぶ 7 個）は、Explorer のコマンドバーに倣い、先頭にナビゲーション群（#1038）を置き、続けて選択に対する頻出操作を並べます。`[command_bar]` で表すと `primary = ["go-back", "go-forward", "go-up", "separator", "copy", "move", "rename", "delete"]` です。
 
 | 群 | 定数 | グリフ |
 | --- | --- | --- |
@@ -87,11 +98,13 @@ id・表示名・グリフ・ショートカット表記・有効条件は [`com
 
 戻る / 進むの実体は #900 で新設した履歴移動コマンドで、マウスのサイドボタン・`Alt+←` / `Alt+→`（#1037）と同じ `IDM_*` です。グレーアウトは `CommandContext` の `can_go_back` / `can_go_forward` で決まるため、ボタン側に専用の判定はありません。新規タブ（`Ctrl+Insert` / タブバーの + / IPC）を開いた直後は履歴が 1 件だけなので、戻る・進むはどちらもグレーアウトです（#2013。初回列挙は `NavKind::Settle` で、`Tab::new` が仮置きした 1 件を正規化済みのパスで置き換え、積みません）。
 
-群の境目は `commands::PRIMARY_GROUP_BREAKS`（`PRIMARY` のインデックス）が宣言し、その位置の直前に区切り線が入ります。主ボタンはレジストリに `glyph` を持つことが前提です（欠けると `rebuild_icons` が「…」グリフへ黙ってフォールバックするため、`commands.rs` のテストで宣言時点で落とします）。
+「…」メニューの既定は `overflow = ["new-folder", "toggle-grid", "toggle-hidden", "select-all", "attributes"]`（`IDM_DIR_NEW` / `IDM_VIEW_GRID` / `IDM_VIEW_SHOW_HIDDEN` / `IDM_EDIT_SELECT_ALL` / `IDM_FILE_PROPERTIES`）です。
 
-### オーバーフロー（`commands::OVERFLOW`）
+### グリフと表示名
 
-「…」メニューへ収める低頻度コマンド。`IDM_DIR_NEW` / `IDM_VIEW_GRID` / `IDM_VIEW_SHOW_HIDDEN` / `IDM_EDIT_SELECT_ALL` / `IDM_FILE_PROPERTIES`。
+グリフは `commands::glyph_for(id)` が決めます。レジストリに `glyph` があればそれ、無い内蔵コマンドは**仮グリフ**（稲妻 `LightningBolt`、0xE945）、ユーザー定義コマンド（名指し帯）はターミナル（`glyph::TERMINAL`）です。表示名（ツールチップ・読み上げ・「…」メニュー）は `commands::label` / `display_name` が返し、内蔵コマンドはレジストリの `name_key`、ユーザー定義コマンドはエイリアスです。
+
+ユーザー定義コマンドの id は `[keybindings]` / マウスジェスチャと同じ名指し帯（`USER_ALIAS_CMD_FIRST` からの slot）を共有します。帯のクリックは同期 `SendMessageW`、「…」メニューは開いた時点でエイリアスへ解決して `RunUserCommandAlias` で投函します（§8）。
 
 アイコンは SVG リソースではなく **Fluent グリフフォント**（`glyph_icon::render_hicon`）で描きます。テキスト色をそのまま適用できるため、テーマ切替と DPI スケールに追従します（`"Segoe Fluent Icons"` 優先、Windows 10 では `"Segoe MDL2 Assets"` へフォールバック）。有効時・無効時で色が違うため、各ボタンは `HICON` を 2 枚持ちます。
 
@@ -111,7 +124,8 @@ id・表示名・グリフ・ショートカット表記・有効条件は [`com
 | `set_focus()` | 帯そのものへフォーカスを移す（#827 の `Tab` 巡回の入口。移す先はボタンではなく常に帯で、どのボタンを指すかは帯自身が持つ） |
 | `apply_theme(colors, drive_colors, menu_style, dpi, font)` | 配色・DPI・フォントを反映する（テーマ切替と DPI 変更の双方から呼ばれる）。`menu_style` は `DriveBar` のドロップダウン（自前ポップアップ、#853）用 |
 | `set_command_context(context)` | コマンドの実行可否を更新する |
-| `overflow_items()` | 「…」に載せるコマンドを `(IDM_*, 有効)` の並びで返す |
+| `set_layout(layout)` | 実効構成（`CommandBarLayout`）を差し替える。構成が同じなら何もしない。差し替え時は hover / 押下 / フォーカスを捨て、ツールチップを作り直す。設定ダイアログの OK（`SettingsChanged`）で `reload_from_config` の直後に `binding::command_bar()` を渡して呼ばれる（再起動不要） |
+| `overflow_items()` | 「…」に載せる行を `OverflowItem`（`Command { id, enabled }` / `Separator`）の並びで返す |
 | `set_mica_active(active)` | ヘッダー帯の Mica 延長可否（#822）を反映する。既定は no-op（モック用） |
 | `apply_accessible_name()` | 支援技術向けの名前を現在のロケールで載せ直す（#1667）。既定は no-op。帯自身の名前だけを載せ、内側の `DriveBar` は呼び出し側が `get_drive_bar()` 越しに載せ直す |
 
@@ -124,10 +138,11 @@ id・表示名・グリフ・ショートカット表記・有効条件は [`com
 並びは `[DriveBar] ナビ群 │ ファイル操作群… │ 「…」` です。すべてバーのクライアント座標で組み立てます（`recompute_layout`）。
 
 - `DriveBar` は**バーの外**（親の座標系）へ置き、島の高さはボタンと揃えて帯の縦中央に配置します。主ボタンの開始 X は `COMMAND_BAR_DRIVE_WIDTH + COMMAND_BAR_BUTTON_GAP`。
-- 群の境目（`PRIMARY_GROUP_BREAKS`）では、ボタン間の間隔 `COMMAND_BAR_BUTTON_GAP` を「余白 + 罫線 + 余白」へ置き換えます。区切り線は左から順に `CommandBarState::separators` へ積み、末尾が常に「…」の手前の 1 本です。
-- 主ボタンの右には「区切り線 +「…」」の幅を**先に確保**します。幅が足りなければ入るところまでのボタンだけを配置し、残りは落とします（はみ出して描くよりは落とす）。**落としたボタンのコマンドは「…」からは実行できません**（`overflow_items()` は `OVERFLOW` 固定）。キーボード・メニュー・パレットからは従来どおり実行できます。
+- 群の境目（`state.group_breaks`）では、ボタン間の間隔 `COMMAND_BAR_BUTTON_GAP` を「余白 + 罫線 + 余白」へ置き換えます。区切り線は左から順に `CommandBarState::separators` へ積み、末尾が常に「…」の手前の 1 本です。
+- 主ボタンの右には「区切り線 +「…」」の幅を**先に確保**します。幅が足りなければ入るところまでのボタンだけを配置し、残りは落とします（はみ出して描くよりは落とす）。**落としたボタンのコマンドは「…」からは実行できません**（`overflow_items()` は実効構成の `overflow` 列で、落ちた主ボタンは含まれません）。キーボード・メニュー・パレットからは従来どおり実行できます。
 - 群の境目のボタンを落とすときは、その区切り線も出しません（ボタンの無い罫線が宙に浮くのを防ぐ）。
 - 主ボタンが 1 個も入らないほど狭ければ「…」も置きません。
+- 実効構成の主ボタンが **0 個**（`primary = []`）のときは、罫線を引かず「…」だけを帯の先頭（`DriveBar` の右）へ置きます。
 - 「…」の配置インデックスは `primary_shown`（＝**実際に並べた個数**）であって `buttons.len()` ではありません。ボタンを落としたとき両者はずれ、`buttons.len()` を使うと「…」のクリックが別コマンドへずれます（`CommandBarState::overflow_index`）。
 
 ### 寸法定数（`constants::layout`、96dpi 基準）
@@ -179,7 +194,7 @@ id・表示名・グリフ・ショートカット表記・有効条件は [`com
 
 「…」を押すと、`AppMessage::ShowCommandOverflow { x, y }`（「…」の左下の画面座標）を親へ送ります。メニューの構築には i18n 文言とコマンド可否が要り、それらは `WindowState` 側の責務のため、バーは座標を渡すだけです。
 
-親側（`StatusUiController::show_command_overflow`）は `popup_host::with_state`（#1725）の中で `overflow_items()` の並びから `MenuBuilder::with_style` の自前ポップアップ（#853）を組み、選択されたコマンドを `popup_host::forward_as_command` で `WM_COMMAND` としてメインウィンドウへ送り直します。これでメニューバー・コマンドパレットと同じディスパッチへ合流します。開閉と借用の区間割りは [popup_menu.md §1.1](popup_menu.md#11-開くのは-popup_host-だけ1725) を参照してください。
+親側（`StatusUiController::show_command_overflow`）は `popup_host::with_state`（#1725）の中で `overflow_items()` の並びから `MenuBuilder::with_style` の自前ポップアップ（#853）を組み、選択されたコマンドを `popup_host::forward_as_command` で `WM_COMMAND` としてメインウィンドウへ送り直します（区切り線の行は `add_separator`）。ユーザー定義コマンドの行は、開いた時点の実効表でエイリアスへ解決して持ち越し、選択時は `RunUserCommandAlias` で投函します。これでメニューバー・コマンドパレットと同じディスパッチへ合流します。開閉と借用の区間割りは [popup_menu.md §1.1](popup_menu.md#11-開くのは-popup_host-だけ1725) を参照してください。
 
 ---
 
