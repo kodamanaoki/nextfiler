@@ -3542,10 +3542,21 @@ fn copy_one_item(
                 // 「その場への複製」で利用者が頼んだ転送ではない——全項目がその場なら UI が転送ごと
                 // 捨てる（`is_redundant_transfer`）ので、一部だけその場の選択でも同じ結果に揃える
                 // （REST の `is_same_item` も答えを問わず Skip）。
+                //
+                // 綴りが違っても同じ項目のことがある（大小を区別しない SFTP / FTP サーバーで、
+                // 宛先を大小だけ違う綴りで開いた場合。#2804）。パスの比較が外れたときだけ FS に
+                // 確かめさせる——往復は衝突した項目だけで払う。同じインスタンスに限るのは、
+                // 2 つのパスを 1 つの FS へ問うため。
                 let is_source_itself = ctx.same_store()
                     && (existing_handle == src_path
                         || ctx.dest_fs.canonicalize_path(&existing_handle)
-                            == ctx.src_fs.canonicalize_path(&src_path));
+                            == ctx.src_fs.canonicalize_path(&src_path)
+                        || (crate::domain::file_system::is_same_filesystem(
+                            ctx.src_fs.as_ref(),
+                            ctx.dest_fs,
+                        ) && ctx
+                            .dest_fs
+                            .aliases_same_entry(&existing_handle, &src_path)?));
                 let resolution = if is_source_itself {
                     ConflictResolution::Skip
                 } else {
