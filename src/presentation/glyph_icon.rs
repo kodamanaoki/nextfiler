@@ -110,8 +110,126 @@ pub mod glyph {
     /// 標準メニューの `MF_CHECKED` が描いていた印を、アイコン列の同じ位置へ自前で置く。
     pub const CHECK: u16 = 0xE73E;
     /// 施錠（`Lock`）。タブロック（#1395）中のタブで × ボタンの位置に描く（閉じられないことの
-    /// 印）。
+    /// 印）。タブロックとツリーのロック（#1898）のコマンドグリフも兼ねる。
     pub const LOCK: u16 = 0xE72E;
+
+    // ---- コマンドのグリフ（#2606） ----------------------------------------------------------
+    //
+    // 任意のコマンドをコマンドバーへ置けるようにする（#2604）ための割り当て。どのコマンドへ
+    // どれを当てたかは `command_registry` の `glyph` が単一ソース。名前は絵柄ではなく意味で付ける。
+    //
+    // **Segoe MDL2 Assets にも在るコードポイントだけを使う。** Windows 10 では
+    // [`icon_face`](super::icon_face) が MDL2 へ落ちるため、Fluent にしか無いグリフ
+    // （`PageAdd` U+EA1A・`FolderSearch` U+EE1A など）は空白になる。
+    // `registry_glyphs_exist_in_both_icon_fonts` が両フォントで見張る。
+
+    /// 元に戻す（`Undo`）。[`RESTORE`] と同じ絵柄——ごみ箱からの復元も「元に戻す」の一種で、
+    /// 右クリックメニュー（#678）が既にこの絵を使っている。
+    pub const UNDO: u16 = 0xE7A7;
+    /// やり直し（`Redo`）。[`UNDO`] と対。
+    pub const REDO: u16 = 0xE7A6;
+    /// すべて選択（`SelectAll`）。
+    pub const SELECT_ALL: u16 = 0xE8B3;
+    /// パターン・プリセットでマーク（`MultiSelect`）。
+    pub const MARK: u16 = 0xE762;
+    /// 移動先を指定して開く（`Go`＝斜め上の矢印）。「場所へ移動」。
+    pub const GO_TO: u16 = 0xE8AD;
+    /// 左右ペインの入れ替え（`Switch`＝逆向きの 2 本の矢印）。
+    pub const SWAP: u16 = 0xE8AB;
+    /// 新しいウィンドウ（`OpenInNewWindow`）。
+    pub const NEW_WINDOW: u16 = 0xE8A7;
+    /// 新しいファイル（`Document`）。ファイル一括作成も同じ絵（同じ動詞の変種）。
+    ///
+    /// 「＋」付きの `PageAdd`（U+EA1A）は MDL2 に無いため使わない。
+    pub const NEW_FILE: u16 = 0xE8A5;
+    /// 編集（`Edit`＝ペン）。
+    pub const EDIT: u16 = 0xE70F;
+    /// 実行（`Play`）。
+    pub const EXECUTE: u16 = 0xE768;
+    /// ビューアーで開く（`ReadingMode`＝開いた本）。
+    ///
+    /// 隠しファイル表示の [`SHOW_HIDDEN`]（`View`＝目）とは別の絵にしてある。
+    pub const VIEWER: u16 = 0xE736;
+    /// 複製（`SaveCopy`）。
+    pub const DUPLICATE: u16 = 0xEA35;
+    /// 圧縮（`ZipFolder`）。
+    pub const COMPRESS: u16 = 0xF012;
+    /// タイムスタンプの変更（`DateTime`）。
+    pub const TIMESTAMP: u16 = 0xEC92;
+    /// ブロックの解除（`Unlock`）。インターネットから来たファイルの印を外す。
+    pub const UNBLOCK: u16 = 0xE785;
+    /// フォルダーの同期（`SyncFolder`）。
+    pub const SYNC_FOLDER: u16 = 0xE8F7;
+    /// 絞り込み（`Filter`＝漏斗）。プリセット・保存したフィルター・ツリーの絞り込みで共用。
+    pub const FILTER: u16 = 0xE71C;
+    /// ファイルの検証（`CheckList`）。
+    pub const VERIFY: u16 = 0xE9D5;
+    /// チェックサムファイルの作成（`Certificate`）。
+    pub const CHECKSUM: u16 = 0xEB95;
+    /// チェックサムファイルで一括検証（`DocumentApproval`）。
+    pub const VERIFY_CHECKSUM: u16 = 0xF28B;
+    /// テキストの文字コード・改行の変換（`Font`＝「AA」）。
+    pub const TEXT_ENCODING: u16 = 0xE8D2;
+    /// フォルダーサイズの計算（`PieSingle`）。占有サイズ版も同じ絵。
+    pub const SIZE: u16 = 0xEB05;
+    /// ファイルタイプサマリー（`AreaChart`）。
+    pub const SUMMARY: u16 = 0xE9D2;
+    /// 一覧のエクスポート（`Export`）。
+    pub const EXPORT: u16 = 0xEDE1;
+    /// ドライブの取り外し（`Eject`）。
+    pub const EJECT: u16 = 0xF847;
+    /// ネットワークドライブの割り当て（`MapDrive`）。
+    pub const MAP_DRIVE: u16 = 0xE8CE;
+    /// ネットワークドライブの切断（`DisconnectDrive`）。[`MAP_DRIVE`] と対。
+    pub const DISCONNECT_DRIVE: u16 = 0xE8CD;
+    /// エクスプローラーで開く（`FileExplorer`）。
+    pub const EXPLORER: u16 = 0xEC50;
+    /// ユーザーコマンド（`LightningBolt`）。
+    pub const USER_COMMANDS: u16 = 0xE945;
+    /// タグを付ける（`Tag`）。
+    pub const TAG: u16 = 0xE8EC;
+    /// ごみ箱を空にする（`Broom`）。
+    ///
+    /// [`DELETE`]（ごみ箱の絵）を使い回さないのは、同じバーに「削除」が並ぶため。
+    pub const EMPTY_TRASH: u16 = 0xEA99;
+    /// 登録フォルダーの一覧（`FavoriteList`）。[`FAVORITE_FOLDER`] と対。
+    pub const FAVORITE_LIST: u16 = 0xE728;
+    /// タブの一覧（`TaskView`）。
+    pub const TAB_LIST: u16 = 0xE7C4;
+    /// 保存（`Save`）。タブセットの保存。
+    pub const SAVE: u16 = 0xE74E;
+    /// タブセットを開く（`Set`＝重なった角丸の枠）。
+    pub const TAB_SET: u16 = 0xF5ED;
+    /// 自動更新の一時停止（`Pause`）。
+    pub const PAUSE: u16 = 0xE769;
+    /// ツリーを現在のフォルダーまで展開（`Location`）。
+    pub const REVEAL: u16 = 0xE81D;
+    /// ツリーをすべて折りたたむ（`CollapseContent`）。
+    pub const COLLAPSE_ALL: u16 = 0xF165;
+    /// ツリーを現在のフォルダー以外折りたたむ（`CollapseContentSingle`）。
+    pub const COLLAPSE_OTHERS: u16 = 0xF166;
+    /// 並べ替えの基準を選ぶ（`Sort`）。
+    pub const SORT: u16 = 0xE8CB;
+    /// グループ化の基準を選ぶ（`GroupList`）。
+    pub const GROUP: u16 = 0xF168;
+    /// プレビューの表示切替（`Preview`）。
+    pub const PREVIEW: u16 = 0xE8FF;
+    /// 設定（`Settings`＝歯車）。
+    pub const SETTINGS: u16 = 0xE713;
+    /// キーボードショートカット一覧（`KeyboardShortcut`）。
+    pub const SHORTCUTS: u16 = 0xEDA7;
+    /// 通知履歴（`Ringer`＝ベル）。
+    pub const NOTIFICATIONS: u16 = 0xEA8F;
+    /// 操作ログ（`ReportDocument`）。
+    pub const LOG: u16 = 0xE9F9;
+    /// ジョブ一覧（`Processing`＝歯車 2 つ）。
+    pub const JOBS: u16 = 0xE9F5;
+    /// SMB 接続の一覧（`Network`）。
+    pub const NETWORK: u16 = 0xE968;
+    /// 接続の管理（`Connect`）。
+    pub const CONNECTIONS: u16 = 0xE703;
+    /// クラウド接続の管理（`Cloud`）。
+    pub const CLOUD: u16 = 0xE753;
 }
 
 /// フォントが最も鮮明に描画される推奨ピクセルサイズ。これ以外は滲む。
