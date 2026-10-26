@@ -184,10 +184,27 @@ pub fn resolve_layout(
                             fallback: Vec<CommandBarEntry>,
                             which: &str|
      -> Vec<CommandBarEntry> {
-        let Some(list) = list else {
-            return fallback;
-        };
         let mut out = Vec::new();
+        let Some(list) = list else {
+            // 既定へ落ちた列も重複除去を通す。早期に返すと、その列の id が `seen` へ入らず
+            // （もう片方の列が既定の `copy` を重ねて置ける）、既定の列の側も相手の列との重複を
+            // 検査されない（`primary` に `new-folder` を書くと「…」の既定にも残る）。
+            for e in fallback {
+                match e {
+                    CommandBarEntry::Command(id) if seen.contains(&id) => {
+                        log::info!(
+                            "command_bar.{which}: 既定の列の id={id} はもう片方の列に配置済みのため外します。"
+                        );
+                    }
+                    CommandBarEntry::Command(id) => {
+                        seen.push(id);
+                        out.push(e);
+                    }
+                    CommandBarEntry::Separator => out.push(e),
+                }
+            }
+            return normalize_separators(out);
+        };
         for s in list {
             if command_registry::normalize_word(s) == separator {
                 out.push(CommandBarEntry::Separator);
@@ -440,6 +457,24 @@ mod tests {
         let l = resolve_layout(Some(&c), by_name_id);
         assert_eq!(l.primary, vec![cmd("copy"), cmd("move")]);
         assert_eq!(l.overflow, vec![cmd("rename")]);
+    }
+
+    /// 片方の列だけ書いたとき、既定へ落ちた列とも重複を除くこと（primary 先勝ち）。
+    /// 既定へ落ちた列を素通しすると、同じコマンドが帯と「…」の両方に出る。
+    #[test]
+    fn duplicates_are_removed_against_a_defaulted_list() {
+        // primary だけ書く: 既定の overflow から new-folder が外れる。
+        let c = cfg(Some(&["go-back", "new-folder"]), None);
+        let l = resolve_layout(Some(&c), by_name_id);
+        assert_eq!(l.primary, vec![cmd("go-back"), cmd("new-folder")]);
+        assert!(!l.overflow.contains(&cmd("new-folder")));
+        assert_eq!(l.overflow.len(), default_layout().overflow.len() - 1);
+
+        // overflow だけ書く: 既定の primary にある copy は帯に残り、「…」側が落ちる。
+        let c = cfg(None, Some(&["copy", "toggle-tree"]));
+        let l = resolve_layout(Some(&c), by_name_id);
+        assert_eq!(l.primary, default_layout().primary);
+        assert_eq!(l.overflow, vec![cmd("toggle-tree")]);
     }
 
     /// 区切り線の連続・先頭・末尾の詰め。捨てたコマンドで隣り合った区切りも詰める。

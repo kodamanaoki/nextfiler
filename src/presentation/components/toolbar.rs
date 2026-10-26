@@ -100,6 +100,16 @@ fn buttons_for(
     (buttons, breaks)
 }
 
+/// 「…」を押せるか。載せるコマンドが 1 つも無い構成（`[command_bar] overflow = []`、#2604）では
+/// 押しても空のメニューが即座に閉じるだけなので、無効（グレーアウト・読み上げでも利用不可）にする。
+/// 置き場所自体は残す——帯の配置は「主ボタン + 「…」」を前提に組まれている（`overflow_index`）。
+fn overflow_enabled(layout: &CommandBarLayout) -> bool {
+    layout
+        .overflow
+        .iter()
+        .any(|e| matches!(e, CommandBarEntry::Command(_)))
+}
+
 impl Toolbar {
     pub fn new(parent: HWND, drive_bar_id: i32) -> Result<Self, windows::core::Error> {
         let handle = unsafe { Self::create_window(parent)? };
@@ -119,7 +129,7 @@ impl Toolbar {
             group_breaks,
             overflow: ButtonItem {
                 id: 0,
-                enabled: true,
+                enabled: overflow_enabled(&layout),
                 icon: None,
                 icon_disabled: None,
             },
@@ -400,6 +410,7 @@ impl Toolbar {
             return;
         }
         let (buttons, group_breaks) = buttons_for(&layout, &self.state.context);
+        self.state.overflow.enabled = overflow_enabled(&layout);
         self.layout = layout;
         self.state
             .hover
@@ -1074,6 +1085,19 @@ mod tests {
         assert!(tb.state.layouts.is_empty());
         assert!(tb.state.group_breaks.is_empty());
         assert_eq!(tb.state.buttons.len(), 1);
+    }
+
+    /// 「…」に載せるコマンドが無い構成では「…」を押せないこと（区切り線だけでも同じ）。
+    /// 押せるままだと、空のメニューが即座に閉じて何も起きない。
+    #[test]
+    fn overflow_is_disabled_when_nothing_would_be_listed() {
+        let with = |overflow| CommandBarLayout {
+            primary: vec![],
+            overflow,
+        };
+        assert!(!overflow_enabled(&with(vec![])));
+        assert!(!overflow_enabled(&with(vec![CommandBarEntry::Separator])));
+        assert!(overflow_enabled(&commands::default_layout()));
     }
 
     /// ツールチップの文言は実際のボタン列から引くこと（宣言順の定数ではない）。

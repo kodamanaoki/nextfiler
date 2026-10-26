@@ -37,7 +37,7 @@ pub(crate) struct CommandBarState {
     /// `buttons` のうち、**直前に区切り線を入れる**位置（[`split_primary`](super::commands::split_primary)
     /// が実効構成の区切り線から作る）。性質の違う群の境目を分ける（#1038）。
     pub(crate) group_breaks: Vec<usize>,
-    /// 「…」オーバーフローボタン。常に 1 個で、常に有効。
+    /// 「…」オーバーフローボタン。常に 1 個。載せるコマンドが無い構成（#2604）でだけ無効。
     pub(crate) overflow: ButtonItem,
     /// 実際に帯へ並べた配置。先頭から `primary_shown` 個が `buttons` に対応し、その次
     /// （＝末尾）が `overflow` の配置。幅が足りないときは `primary_shown < buttons.len()` になる。

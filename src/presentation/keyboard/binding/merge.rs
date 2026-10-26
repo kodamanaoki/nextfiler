@@ -566,7 +566,7 @@ fn resolve_target(
     }
     if aliases.len() >= menu::USER_ALIAS_CMD_CAPACITY {
         log::warn!(
-            "keybindings / mouse_gestures: ユーザー定義コマンドへの割当が上限（{}）を超えました。'{name}' は無視します。",
+            "keybindings / mouse_gestures / command_bar: ユーザー定義コマンドへの割当が上限（{}）を超えました。'{name}' は無視します。",
             menu::USER_ALIAS_CMD_CAPACITY
         );
         return None;
