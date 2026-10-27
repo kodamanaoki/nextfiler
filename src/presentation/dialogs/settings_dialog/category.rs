@@ -34,6 +34,7 @@ use crate::domain::config::AppConfig;
 
 use super::panel::SettingsPanel;
 
+pub mod config_catalog;
 pub(crate) mod executable_prefix;
 pub mod panel_attention;
 pub mod panel_bookmark;
