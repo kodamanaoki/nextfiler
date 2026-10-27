@@ -270,7 +270,8 @@ pub fn create(
         shown_rows: RefCell::new(Vec::new()),
         repopulating: Cell::new(false),
     };
-    panel.populate(None, None);
+    panel.populate_candidates(None);
+    panel.populate_layout(None);
     Ok(Box::new(panel))
 }
 
@@ -374,16 +375,30 @@ impl CommandBarPanel {
         }
     }
 
-    /// 両方の一覧を組み直す。`keep_candidate` は左の一覧で選び直す行（範囲外は末尾へ寄せる）、
-    /// `keep_row` は右の一覧で選び直す位置。
-    fn populate(&self, keep_candidate: Option<usize>, keep_row: Option<(Column, usize)>) {
+    /// 左の一覧（候補）を組み直す。`keep` は選び直す行（範囲外は末尾へ寄せる）。
+    fn populate_candidates(&self, keep: Option<usize>) {
         let candidates = self.draft.borrow().candidates(&self.filter_text());
-        let rows = self.draft.borrow().rows();
-        let candidate_rows: Vec<(String, i32)> = candidates
+        let rows: Vec<(String, i32)> = candidates
             .iter()
             .map(|c| (c.label.clone(), self.image_of(&c.item)))
             .collect();
-        let layout_rows: Vec<(String, i32)> = rows
+        *self.shown_candidates.borrow_mut() = candidates.into_iter().map(|c| c.item).collect();
+
+        self.repopulating.set(true);
+        fill(self.candidates, &rows);
+        if let Some(i) = keep
+            && !rows.is_empty()
+        {
+            select_index(self.candidates, i.min(rows.len() - 1));
+        }
+        self.repopulating.set(false);
+        self.update_buttons();
+    }
+
+    /// 右の一覧（並び）を組み直す。`keep` は選び直す位置。
+    fn populate_layout(&self, keep: Option<(Column, usize)>) {
+        let rows = self.draft.borrow().rows();
+        let texts: Vec<(String, i32)> = rows
             .iter()
             .map(|r| {
                 let image = match r {
@@ -393,18 +408,11 @@ impl CommandBarPanel {
                 (Self::row_text(r), image)
             })
             .collect();
-        *self.shown_candidates.borrow_mut() = candidates.into_iter().map(|c| c.item).collect();
         *self.shown_rows.borrow_mut() = rows.clone();
 
         self.repopulating.set(true);
-        fill(self.candidates, &candidate_rows);
-        fill(self.layout, &layout_rows);
-        if let Some(i) = keep_candidate
-            && !candidate_rows.is_empty()
-        {
-            select_index(self.candidates, i.min(candidate_rows.len() - 1));
-        }
-        if let Some((column, index)) = keep_row
+        fill(self.layout, &texts);
+        if let Some((column, index)) = keep
             && let Some(pos) = rows.iter().position(|r| {
                 matches!(r, Row::Item { column: c, index: i, .. } if *c == column && *i == index)
             })
@@ -413,6 +421,13 @@ impl CommandBarPanel {
         }
         self.repopulating.set(false);
         self.update_buttons();
+    }
+
+    /// 並びを変えたあとに両方の一覧を組み直す（配置済みかどうかで候補も変わる）。左の選択は
+    /// 同じ位置に残す——足した直後なら次の候補になり、続けて足せる。
+    fn populate(&self, keep_row: Option<(Column, usize)>) {
+        self.populate_candidates(selected_index(self.candidates));
+        self.populate_layout(keep_row);
     }
 
     fn selected_candidate(&self) -> Option<(usize, DraftItem)> {
@@ -426,14 +441,27 @@ impl CommandBarPanel {
         self.shown_rows.borrow().get(index).cloned()
     }
 
-    /// 選んだ行の直後へ足すときの位置。選んだ行が `column` に無ければ末尾。
+    /// `column` へ足すときの挿入位置。選んだ行が同じ列にあればその直後、境界を選んでいて
+    /// 「…」へ足すなら「…」の先頭（境界の直下）、それ以外は列の末尾（`None`）。
     fn insertion_point(&self, column: Column) -> Option<usize> {
         match self.selected_row() {
             Some(Row::Item {
                 column: c, index, ..
-            }) if c == column => Some(index),
+            }) if c == column => Some(index + 1),
+            Some(Row::Boundary) if column == Column::Overflow => Some(0),
             _ => None,
         }
+    }
+
+    /// 区切り線を足す位置（選んだ行の直後）。整えると消える位置なら `None`。
+    fn separator_point(&self) -> Option<(Column, usize)> {
+        let Some(Row::Item { column, index, .. }) = self.selected_row() else {
+            return None;
+        };
+        self.draft
+            .borrow()
+            .can_insert_separator(column, index + 1)
+            .then_some((column, index + 1))
     }
 
     fn update_buttons(&self) {
@@ -454,7 +482,7 @@ impl CommandBarPanel {
             (ID_CB_BTN_UP, can_up),
             (ID_CB_BTN_DOWN, can_down),
             (ID_CB_BTN_REMOVE, can_remove),
-            (ID_CB_BTN_SEPARATOR, row.is_some()),
+            (ID_CB_BTN_SEPARATOR, self.separator_point().is_some()),
         ] {
             unsafe {
                 if let Ok(ctrl) = GetDlgItem(Some(self.container), ctrl_id) {
@@ -465,24 +493,20 @@ impl CommandBarPanel {
     }
 
     fn handle_add(&self, column: Column) {
-        let Some((candidate_index, item)) = self.selected_candidate() else {
+        let Some((_, item)) = self.selected_candidate() else {
             return;
         };
-        let after = self.insertion_point(column);
-        let added = self.draft.borrow_mut().add(column, after, item);
-        // 候補は同じ位置（＝次の候補）を選び直し、続けて足せるようにする。
-        self.populate(Some(candidate_index), added.map(|at| (column, at)));
+        let at = self.insertion_point(column);
+        let added = self.draft.borrow_mut().add(column, at, item);
+        self.populate(added.map(|at| (column, at)));
     }
 
     fn handle_separator(&self) {
-        let (column, after) = match self.selected_row() {
-            Some(Row::Item { column, index, .. }) => (column, Some(index)),
-            // 境界を選んでいるときは帯の末尾（境界の直前）へ足す。
-            Some(Row::Boundary) => (Column::Primary, None),
-            None => return,
+        let Some((column, at)) = self.separator_point() else {
+            return;
         };
-        let added = self.draft.borrow_mut().insert_separator(column, after);
-        self.populate(None, added.map(|at| (column, at)));
+        let added = self.draft.borrow_mut().insert_separator(column, at);
+        self.populate(added.map(|at| (column, at)));
     }
 
     fn handle_remove(&self) {
@@ -495,7 +519,7 @@ impl CommandBarPanel {
             Column::Overflow => self.draft.borrow().overflow().len(),
         };
         let keep = (len > 0).then(|| (column, index.min(len - 1)));
-        self.populate(selected_index(self.candidates), keep);
+        self.populate(keep);
     }
 
     fn handle_move(&self, up: bool) {
@@ -508,13 +532,13 @@ impl CommandBarPanel {
             self.draft.borrow_mut().move_down(column, index)
         };
         if let Some(to) = moved {
-            self.populate(selected_index(self.candidates), Some(to));
+            self.populate(Some(to));
         }
     }
 
     fn handle_reset(&self) {
         self.draft.borrow_mut().reset_to_default();
-        self.populate(None, None);
+        self.populate(None);
     }
 }
 
@@ -577,8 +601,10 @@ impl SettingsPanel for CommandBarPanel {
     fn on_command(&self, _window: HWND, id: i32, code: u32) -> bool {
         match id {
             ID_CB_FILTER => {
+                // 検索は候補だけを組み直す。並びまで組み直すと右の選択が消え、「選んだ行の直後へ
+                // 追加」の基準を失う。
                 if code == EN_CHANGE {
-                    self.populate(Some(0), None);
+                    self.populate_candidates(Some(0));
                 }
             }
             ID_CB_BTN_ADD_PRIMARY if code == BN_CLICKED => self.handle_add(Column::Primary),
@@ -671,6 +697,19 @@ mod tests {
         panel.write_to_config(&mut config);
         let written = config.command_bar.clone().expect("編集したら書く");
         assert_eq!(written.primary.unwrap().len(), 9, "既定の 8 要素 + 1");
+
+        // 検索欄を打っても並びの選択は残る（選んだ行の直後へ足す基準を失わない）。
+        let layout = host.control(ID_CB_LAYOUT);
+        select_index(layout, 2);
+        let text = wide("refresh");
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowTextW(
+                host.control(ID_CB_FILTER),
+                windows::core::PCWSTR(text.as_ptr()),
+            );
+        }
+        assert!(panel.on_command(host.container(), ID_CB_FILTER, EN_CHANGE));
+        assert_eq!(selected_index(layout), Some(2), "検索で並びの選択が消えた");
 
         // 既定に戻すと、開いた時点（既定）と同じなので書かない。OK はダイアログを開いた時点の
         // config の複製へ書くので、ここでも元の config へ書かせる。

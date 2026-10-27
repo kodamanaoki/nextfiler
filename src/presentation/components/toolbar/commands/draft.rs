@@ -45,22 +45,18 @@ impl DraftItem {
     /// 一覧に出す表示名。区切り線は空（呼び出し側が罫線の表記を当てる）。
     pub fn label(&self) -> String {
         match self {
-            Self::Builtin(id) => command_registry::by_id(*id)
-                .map(|c| crate::infrastructure::i18n::tr(c.name_key))
-                .unwrap_or_default(),
+            Self::Builtin(id) => super::label(*id),
             Self::User(alias) => alias.clone(),
             Self::Separator => String::new(),
         }
     }
 
-    /// 帯で描くのと同じグリフ（[`glyph_for`](super::glyph_for) と同じ規則）。区切り線は `None`。
+    /// 帯で描くのと同じグリフ。区切り線は `None`。ユーザー定義コマンドの名指し帯 id は
+    /// ダイアログの中では引けないので、[`glyph_for`](super::glyph_for) が名指し帯へ当てる
+    /// ターミナルを直接返す。
     pub fn glyph(&self) -> Option<u16> {
         match self {
-            Self::Builtin(id) => Some(
-                command_registry::by_id(*id)
-                    .and_then(|c| c.glyph)
-                    .unwrap_or(glyph::LIGHTNING_BOLT),
-            ),
+            Self::Builtin(id) => Some(super::glyph_for(*id)),
             Self::User(_) => Some(glyph::TERMINAL),
             Self::Separator => None,
         }
@@ -251,21 +247,38 @@ impl CommandBarDraft {
             .collect()
     }
 
-    /// `item` を `column` の `after` の直後（`None` なら末尾）へ足す。配置済みなら何もしない。
-    /// 足した位置を返す。
-    pub fn add(&mut self, column: Column, after: Option<usize>, item: DraftItem) -> Option<usize> {
-        if item != DraftItem::Separator && self.is_placed(&item) {
+    /// コマンドを `column` の `at`（挿入位置。`None` なら末尾）へ足す。配置済みなら何もしない。
+    /// 足した位置を返す。区切り線は [`insert_separator`](Self::insert_separator) で足す。
+    pub fn add(&mut self, column: Column, at: Option<usize>, item: DraftItem) -> Option<usize> {
+        if item == DraftItem::Separator || self.is_placed(&item) {
             return None;
         }
         let list = self.column_mut(column);
-        let at = after.map_or(list.len(), |i| (i + 1).min(list.len()));
+        let at = at.map_or(list.len(), |i| i.min(list.len()));
         list.insert(at, item);
         Some(at)
     }
 
-    /// 区切り線を `column` の `after` の直後（`None` なら末尾）へ足す。
-    pub fn insert_separator(&mut self, column: Column, after: Option<usize>) -> Option<usize> {
-        self.add(column, after, DraftItem::Separator)
+    /// `column` の `at`（挿入位置）へ区切り線を足せるか。
+    ///
+    /// 並びは常に区切り線を整えた形（連続なし・先頭末尾なし）で持つ。整えると消える位置——列の
+    /// 先頭・末尾・既存の区切り線の隣——には足させない。足せてしまうと、プレビューには出るのに
+    /// 帯には出ず、しかも並びが変わった扱いで `[command_bar]` を書き直す。
+    pub fn can_insert_separator(&self, column: Column, at: usize) -> bool {
+        let list = self.column(column);
+        at > 0
+            && at < list.len()
+            && list[at - 1] != DraftItem::Separator
+            && list[at] != DraftItem::Separator
+    }
+
+    /// 区切り線を `column` の `at`（挿入位置）へ足す。足せない位置なら何もしない。
+    pub fn insert_separator(&mut self, column: Column, at: usize) -> Option<usize> {
+        if !self.can_insert_separator(column, at) {
+            return None;
+        }
+        self.column_mut(column).insert(at, DraftItem::Separator);
+        Some(at)
     }
 
     pub fn remove(&mut self, column: Column, index: usize) {
@@ -273,6 +286,13 @@ impl CommandBarDraft {
         if index < list.len() {
             list.remove(index);
         }
+        self.normalize();
+    }
+
+    /// 区切り線を整える（削除・移動で区切り線が隣り合ったり端に出たりしたとき）。
+    fn normalize(&mut self) {
+        self.primary = normalized(&self.primary);
+        self.overflow = normalized(&self.overflow);
     }
 
     /// 1 つ上へ。「…」の先頭は帯の末尾へ移る。移った先を返す。
@@ -285,10 +305,13 @@ impl CommandBarDraft {
             (Column::Overflow, 0) => {
                 let item = self.overflow.remove(0);
                 self.primary.push(item);
-                Some((Column::Primary, self.primary.len() - 1))
+                let to = (Column::Primary, self.primary.len() - 1);
+                self.normalize();
+                Some(to)
             }
             (_, i) => {
                 self.column_mut(column).swap(i - 1, i);
+                self.normalize();
                 Some((column, i - 1))
             }
         }
@@ -304,11 +327,13 @@ impl CommandBarDraft {
             Column::Primary if index + 1 == len => {
                 let item = self.primary.remove(index);
                 self.overflow.insert(0, item);
+                self.normalize();
                 Some((Column::Overflow, 0))
             }
             Column::Overflow if index + 1 == len => None,
             _ => {
                 self.column_mut(column).swap(index, index + 1);
+                self.normalize();
                 Some((column, index + 1))
             }
         }
@@ -319,9 +344,11 @@ impl CommandBarDraft {
         (self.primary, self.overflow) = default_items();
     }
 
-    /// 開いた時点から並びが変わったか。
+    /// 開いた時点から並びが変わったか。比べるのは区切り線を整えた形どうし（読み込みは
+    /// `resolve_layout` が整えた後なので、initial は既に整った形）。
     pub fn is_dirty(&self) -> bool {
-        (&self.primary, &self.overflow) != (&self.initial.0, &self.initial.1)
+        (normalized(&self.primary), normalized(&self.overflow))
+            != (self.initial.0.clone(), self.initial.1.clone())
     }
 
     /// 書き戻す `[command_bar]`。区切り線を整えたうえで既定と同じなら `None`（セクションを消す）。
@@ -415,7 +442,7 @@ mod tests {
         let base = config_with(None, None);
         let mut draft = CommandBarDraft::from_config(&base);
         draft.add(Column::Primary, None, DraftItem::User("wm".into()));
-        draft.insert_separator(Column::Overflow, Some(0));
+        assert_eq!(draft.insert_separator(Column::Overflow, 1), Some(1));
         draft.move_down(Column::Primary, 0);
 
         let written = draft.to_config().expect("既定と違う");
@@ -438,21 +465,45 @@ mod tests {
         assert_eq!(again.overflow(), normalized(draft.overflow()).as_slice());
     }
 
-    /// 区切り線の連続・先頭・末尾は書く前に整える。
+    /// 区切り線は整えると消える位置（列の端・区切り線の隣）へは足せず、削除や移動で端や隣どうしに
+    /// 出た区切り線はその場で整える。整えた結果が開いた時点と同じなら変更なし。
     #[test]
-    fn separators_are_normalized_on_write() {
-        let mut draft = CommandBarDraft::from_config(&config_with(Some(&["copy"]), Some(&[])));
-        draft.insert_separator(Column::Primary, None);
-        draft.insert_separator(Column::Primary, None);
-        draft.add(Column::Primary, None, builtin("move"));
-        draft.insert_separator(Column::Primary, None);
-        draft.insert_separator(Column::Overflow, None);
-        let written = draft.to_config().unwrap();
+    fn separators_only_go_where_they_survive() {
+        let config = config_with(Some(&["copy", "move"]), Some(&[]));
+        let mut draft = CommandBarDraft::from_config(&config);
+        assert_eq!(draft.insert_separator(Column::Primary, 0), None, "先頭");
+        assert_eq!(draft.insert_separator(Column::Primary, 2), None, "末尾");
+        assert_eq!(draft.insert_separator(Column::Overflow, 0), None, "空の列");
+        assert_eq!(draft.insert_separator(Column::Primary, 1), Some(1));
         assert_eq!(
-            written.primary.unwrap(),
+            draft.insert_separator(Column::Primary, 1),
+            None,
+            "区切り線の前"
+        );
+        assert_eq!(
+            draft.insert_separator(Column::Primary, 2),
+            None,
+            "区切り線の後"
+        );
+        assert_eq!(
+            draft.to_config().unwrap().primary.unwrap(),
             vec!["copy".to_string(), SEPARATOR_TOKEN.into(), "move".into()]
         );
-        assert_eq!(written.overflow.unwrap(), Vec::<String>::new());
+
+        // 足した区切り線を消せば開いた時点と同じ（変更なし）。
+        draft.remove(Column::Primary, 1);
+        assert!(!draft.is_dirty());
+
+        // 区切り線の後ろのコマンドを消すと、末尾に残る区切り線も一緒に消える。
+        draft.insert_separator(Column::Primary, 1);
+        draft.remove(Column::Primary, 2);
+        assert_eq!(draft.primary(), &[builtin("copy")]);
+
+        // 区切り線を先頭へ動かすと消える。
+        draft.add(Column::Primary, None, builtin("move"));
+        draft.insert_separator(Column::Primary, 1);
+        draft.move_up(Column::Primary, 1);
+        assert_eq!(draft.primary(), &[builtin("copy"), builtin("move")]);
     }
 
     /// 境界をまたぐ移動: 帯の末尾の「下へ」は「…」の先頭へ、「…」の先頭の「上へ」は帯の末尾へ。
