@@ -56,6 +56,8 @@ NextFiler は、キーボードによる効率的な操作とモダンなユー�
 | --- | --- |
 | 使う人 | [ユーザーガイド](docs/user/README.md) — インストール・ショートカット・設定・クラウド接続・困ったときは |
 | 開発する人 | [開発者向けドキュメント](docs/dev/README.md) — アーキテクチャ・開発ガイド・詳細仕様 |
+| 協力する人 | [CONTRIBUTING.md](CONTRIBUTING.md) — 不具合の報告・機能の提案・Pull Request の送り方 |
+| 脆弱性を見つけた人 | [SECURITY.md](SECURITY.md) — 公開の Issue に書かずに報告する方法 |
 
 ビルド手順・プロジェクト構成・コーディング規約・CI は
 [開発者ガイド](docs/dev/development/guide.md) にあります。
