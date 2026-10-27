@@ -1413,7 +1413,7 @@ search-unsupported-cloud-content = クラウドでは内容検索を使えませ
 # ごみ箱はシェル越しに 1 段だけ列挙する（#1586）。中身も更新日時も取れないため、内容・
 # 更新日時・空フォルダーの条件は答えを出せない。
 search-unsupported-recycle-condition = ごみ箱ではこの条件で検索できません
-search-everything-no-reply = Everything が応答しませんでした。検索は完了していません。もう一度実行するか、設定 > 一般 > 検索 で Everything をオフにしてください。
+search-everything-no-reply = Everything が応答しませんでした。検索は完了していません。もう一度実行するか、設定 > 検索 > 索引 で Everything をオフにしてください。
 search-unsupported-base = この場所では検索できません
 # 複数フォルダー基点検索（`in:`、#1400）を引き受けない場所（クラウド・ごみ箱）。
 search-unsupported-in-location = この場所では検索フォルダー（in:）を指定できません
@@ -1932,8 +1932,16 @@ unc-connect-failed = SMB接続に失敗しました: { $message }
 
 # 設定ダイアログ
 dialog-settings-title = 設定
-dialog-settings-category-general = 一般
+dialog-settings-category-general = 全般
 dialog-settings-category-language = 言語
+dialog-settings-category-view = 表示
+dialog-settings-category-filter = フィルター
+dialog-settings-category-find = 検索
+dialog-settings-category-movement = 移動
+dialog-settings-category-mark = マーク
+dialog-settings-category-jobs = ジョブ
+dialog-settings-category-external-apps = 外部アプリ
+dialog-settings-category-customize = カスタマイズ
 dialog-settings-category-layout = レイアウト
 dialog-settings-category-list = 一覧
 dialog-settings-category-appearance = 外観
@@ -1953,8 +1961,8 @@ dialog-settings-category-box = Box
 settings-box-description = ご自身の Box Developer Console で作成した OAuth 2.0 アプリの client_id / client_secret を登録してください。リダイレクト URI に http://localhost:48485 を追加してください（ポートまで完全一致が必要です）。
 settings-box-client-id-label = client_id
 settings-box-client-secret-label = client_secret
-dialog-settings-category-cloud = クラウド
-dialog-settings-category-cloud-general = 全般
+dialog-settings-category-cloud = ネットワーク
+dialog-settings-category-cloud-general = サービス
 settings-cloud-description = 各クラウドサービスの有効/無効を切り替えます。無効にしたサービスは左ペインのツリーから非表示になります。
 settings-language-label = 言語
 settings-language-japanese = 日本語
@@ -2103,7 +2111,7 @@ toast-tab-closed-folder-gone = { $name } がなくなったため、タブを閉
 toast-tab-locked = このタブはロックされているため閉じられません。
 toast-tab-move-last = ペインの最後のタブは移動できません
 
-dialog-settings-category-navigation = 移動
+dialog-settings-category-navigation = カーソル
 settings-navigation-wrap-cursor = 一覧の端で↑↓を押すと反対の端へ回り込む
 settings-navigation-side-arrow-go-up = 左ペインの←・右ペインの→で親フォルダーへ移動する
 settings-navigation-root-backspace-drives = 親の無い場所で Backspace を押すとドライブ一覧へ移動する
@@ -2170,8 +2178,8 @@ settings-virtual-trash-days-label = 保持日数
 settings-virtual-trash-days-description = 空欄は既定の { $default } 日です。0 にすると仮想ごみ箱を使わず、ごみ箱の無い保存先の削除は従来どおり恒久削除になります。最大 { $max } 日。期限を過ぎた分は、次に退避するときに消えます。
 settings-virtual-trash-max-label = 1 回の削除で退避できる上限（MB）
 settings-virtual-trash-max-description = 空欄は既定の { $default } MB です（1〜{ $max } MB）。合計がこれを超える削除は何も消さずに止まり、Shift+Delete（恒久削除）を案内します。
-dialog-settings-category-confirm-automation = 確認と自動化
-dialog-settings-category-confirm-before = 操作前の確認
+dialog-settings-category-confirm-automation = 確認
+dialog-settings-category-confirm-before = 操作前
 dialog-settings-category-unmarked = 未マーク時
 dialog-settings-category-confirm-unattended = 無人モード
 settings-confirm-before-description = 操作を始める前に確認を出すかを、操作の種類ごとに選びます。
@@ -2214,7 +2222,7 @@ settings-migemo-status-disabled = 状態: 辞書は未設定です（英字だ�
 settings-migemo-status-loading = 状態: 辞書を読み込んでいます...
 settings-migemo-status-ready = 状態: 辞書を読み込みました（読み { $count } 件）
 settings-migemo-status-failed = 状態: 辞書を読み込めませんでした（{ $reason }）
-dialog-settings-category-search = 検索
+dialog-settings-category-search = 索引
 settings-search-everything-check = ローカルフォルダーの検索に Everything を使う
 settings-search-everything-status-running = 状態: Everything { $version } が起動しています
 settings-search-everything-status-missing = 状態: Everything は起動していません。検索は従来どおりフォルダーを走査します。
@@ -2239,7 +2247,7 @@ settings-bookmarks-alias-duplicate = 同じエイリアスが別の登録フォ�
 settings-bookmark-show-folder-bar = フォルダーバーを表示する
 
 # パターンマークのプリセット（#1487）
-dialog-settings-category-mark-presets = パターンマーク
+dialog-settings-category-mark-presets = プリセット
 settings-mark-presets-name-label = 名前
 settings-mark-presets-pattern-label = パターン
 settings-mark-presets-btn-save = 保存
@@ -2247,7 +2255,7 @@ settings-mark-presets-hint = ここで登録したパターンは「プリセッ
 settings-mark-presets-syntax = 書式は [スイッチ] パターン。-D フォルダーのみ / -F ファイルのみ / -U マークを外す / -! マークを反転 / -- スイッチの終わり。m/…/ で正規表現（大文字小文字は無視。区別するには (?-i)）。
 
 # 保存可能フィルター（#1451）
-dialog-settings-category-saved-filters = 保存したフィルター
+dialog-settings-category-saved-filters = プリセット
 settings-saved-filters-name-label = 名前
 settings-saved-filters-query-label = 条件
 settings-saved-filters-hint = ここで登録した条件は「プリセットで絞り込み」「保存したフィルターで検索」「条件付きコピー／移動／削除」から呼び出せます。名前を打って「保存」で追加し、同じ名前なら上書きします。並び順がそのまま一覧の並び順です。
@@ -2259,7 +2267,7 @@ settings-global-hide-description = ここに書いた名前に一致するファ
 settings-global-hide-patterns-label = 常時非表示にする名前（1 行に 1 つ。* と ? が使えます。大小文字は区別しません）
 
 # 設定の書き出しと読み込み（#1504）
-dialog-settings-category-settings-transfer = 書き出しと読み込み
+dialog-settings-category-settings-transfer = バックアップ
 settings-transfer-description = 設定一式（config.toml・ファイルタグ・タブセット）を 1 つの zip にまとめて持ち出し、別のマシンや復旧時に読み込めます。キーの割り当ては config.toml に含まれます。クラウドや接続の認証情報は、このマシンでしか復号できないため含まれません。書き出すのは保存済みの設定です（このダイアログでの変更は、先に「OK」で保存してください）。
 settings-transfer-export-button = 書き出し...
 settings-transfer-import-button = 読み込み...

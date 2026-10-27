@@ -111,7 +111,6 @@ pub fn create(
     parent: HWND,
     h_font: HFONT,
     dpi: u32,
-    _config: &Config,
     manager: Arc<RegisteredFolderManager>,
 ) -> anyhow::Result<Box<dyn SettingsPanel>> {
     let listbox = ControlBuilder::new(parent, dpi)

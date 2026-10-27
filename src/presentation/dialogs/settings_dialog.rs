@@ -6,10 +6,10 @@ use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{DeleteObject, HFONT, InvalidateRect};
 use windows::Win32::UI::Controls::{
     HTREEITEM, ICC_TREEVIEW_CLASSES, ICC_UPDOWN_CLASS, INITCOMMONCONTROLSEX, InitCommonControlsEx,
-    LVN_ITEMCHANGED, NMHDR, NMTREEVIEWW, TVE_EXPAND, TVGN_CARET, TVI_LAST, TVI_ROOT, TVIF_PARAM,
-    TVIF_TEXT, TVINSERTSTRUCTW, TVINSERTSTRUCTW_0, TVITEMW, TVM_EXPAND, TVM_INSERTITEMW,
-    TVM_SELECTITEM, TVN_SELCHANGEDW, TVS_HASBUTTONS, TVS_LINESATROOT, TVS_SHOWSELALWAYS,
-    WC_TREEVIEWW,
+    LVN_ITEMCHANGED, NMHDR, NMTREEVIEWW, TVE_COLLAPSE, TVE_EXPAND, TVGN_CARET, TVI_LAST, TVI_ROOT,
+    TVIF_PARAM, TVIF_TEXT, TVINSERTSTRUCTW, TVINSERTSTRUCTW_0, TVITEMW, TVM_EXPAND,
+    TVM_INSERTITEMW, TVM_SELECTITEM, TVN_SELCHANGEDW, TVS_HASBUTTONS, TVS_LINESATROOT,
+    TVS_SHOWSELALWAYS, WC_TREEVIEWW,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -40,6 +40,9 @@ use panel::{EmptyPanel, SettingsPanel};
 
 struct DialogState {
     hwnd_tree: HWND,
+    /// ツリーノード。インデックスは `CATEGORIES` の並び（＝パネル index）。選択に合わせて
+    /// グループを開閉する（[`DialogState::expand_only_root_of`]）ために持つ。
+    tree_items: Vec<HTREEITEM>,
     /// カテゴリパネル群。インデックスがツリーノードの lParam（パネル ID）に対応する。
     /// 各パネルは自身のコントロール HWND を保持し、値の read/write・再配置・
     /// フォント適用・コマンド処理を `SettingsPanel` 越しに自己完結で行う。
@@ -117,8 +120,35 @@ impl DialogState {
             .build()
     }
 
+    /// `index` のノードが属するグループだけを開き、ほかのグループを畳む（#2589）。
+    ///
+    /// 全グループを開くと 49 行になり、ツリー（高さ ~446px）に収まらない。畳めばルート 13 行が
+    /// 一度に見える。`index` 自身のグループは畳まないので、選択行がツリーから隠れることはない
+    /// （選択を含むノードを畳むと選択が親へ移り、`TVN_SELCHANGED` がもう 1 度飛ぶ）。
+    ///
+    /// 開閉で飛ぶ `TVN_ITEMEXPANDING` / `TVN_ITEMEXPANDED` は、状態を借用中のこの呼び出しの中で
+    /// 届くので `dialog_wnd_proc` の `try_borrow_mut` が失敗して既定処理（＝開閉を許す）へ落ちる。
+    fn expand_only_root_of(hwnd_tree: HWND, tree_items: &[HTREEITEM], index: usize) {
+        let open = category::root_of(index);
+        for (i, (spec, item)) in CATEGORIES.iter().zip(tree_items).enumerate() {
+            if spec.parent.is_some() {
+                continue;
+            }
+            let action = if i == open { TVE_EXPAND } else { TVE_COLLAPSE };
+            unsafe {
+                SendMessageW(
+                    hwnd_tree,
+                    TVM_EXPAND,
+                    Some(WPARAM(action.0 as usize)),
+                    Some(LPARAM(item.0)),
+                );
+            }
+        }
+    }
+
     /// ツリー・各カテゴリパネルを生成する。
-    /// 戻り値: (ツリーの HWND, インデックス順のパネル群)。
+    /// 戻り値: (ツリーの HWND, インデックス順のツリーノード, インデックス順のパネル群)。
+    #[allow(clippy::type_complexity)]
     fn create_controls(
         window: HWND,
         h_font: HFONT,
@@ -126,7 +156,7 @@ impl DialogState {
         config_store: &Arc<dyn ConfigStore>,
         registered_folder_manager: &Arc<RegisteredFolderManager>,
         migemo: &crate::presentation::windows::window_state::MigemoState,
-    ) -> anyhow::Result<(HWND, Vec<Box<dyn SettingsPanel>>)> {
+    ) -> anyhow::Result<(HWND, Vec<HTREEITEM>, Vec<Box<dyn SettingsPanel>>)> {
         unsafe {
             let icce = INITCOMMONCONTROLSEX {
                 dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
@@ -197,18 +227,11 @@ impl DialogState {
             items.push((spec.id, item));
         }
 
+        let tree_items: Vec<HTREEITEM> = items.iter().map(|(_, item)| *item).collect();
+        // 開いておくのは初期選択（index 0）のグループだけ。以降は選択の変化に合わせて
+        // `on_message` が開閉する。
+        Self::expand_only_root_of(hwnd_tree, &tree_items, 0);
         unsafe {
-            // 子を持つカテゴリは開いた状態で見せる。
-            for (id, item) in &items {
-                if category::has_children(id) {
-                    SendMessageW(
-                        hwnd_tree,
-                        TVM_EXPAND,
-                        Some(WPARAM(TVE_EXPAND.0 as usize)),
-                        Some(LPARAM(item.0)),
-                    );
-                }
-            }
             // 初期選択は先頭カテゴリ（index 0 = 起動時に可視のパネル）。
             if let Some((_, first)) = items.first() {
                 SendMessageW(
@@ -248,7 +271,7 @@ impl DialogState {
             dpi,
         )?;
 
-        Ok((hwnd_tree, panels))
+        Ok((hwnd_tree, tree_items, panels))
     }
 
     fn switch_panel(&mut self, new_idx: usize) {
@@ -316,8 +339,9 @@ impl DialogHandler for DialogState {
             &self.registered_folder_manager.clone(),
             &self.migemo.clone(),
         ) {
-            Ok((hwnd_tree, panels)) => {
+            Ok((hwnd_tree, tree_items, panels)) => {
                 self.hwnd_tree = hwnd_tree;
+                self.tree_items = tree_items;
                 self.panels = panels;
 
                 // ボタンを持つパネル（登録フォルダーの追加/削除/並べ替え、ビューアーの「参照…」）は
@@ -369,6 +393,7 @@ impl DialogHandler for DialogState {
                 if !nm_tree.is_null() {
                     let panel_idx = unsafe { (*nm_tree).itemNew.lParam.0 as usize };
                     self.switch_panel(panel_idx);
+                    Self::expand_only_root_of(self.hwnd_tree, &self.tree_items, panel_idx);
                 }
                 return Some(LRESULT(0));
             }
@@ -551,6 +576,7 @@ impl SettingsDialog {
 
         let state = Rc::new(RefCell::new(DialogState {
             hwnd_tree: HWND(null_mut()),
+            tree_items: Vec::new(),
             panels: Vec::new(),
             current_panel: 0,
             h_font,
