@@ -148,6 +148,13 @@ Err(AppError::AuthenticationError(e.to_string().into()))
 - ゆえに **`e.to_string()` を利用者へ見せてはならない**。生のキーが画面に出る。ユーザー向けの
   文言は必ず `ErrorPresenter::localize`（または `localize_parts`）を通す。`Display` はログ専用。
 
+`ErrorDetail::Localized` の**引数も `ErrorDetail`** で、入れ子にできる（#2363）。部分失敗を
+包むバリアント（`AttributesNotChanged` / `TimestampsNotChanged` / `TextNotConverted` /
+`ImageNotRotated` / `LinkReplaceKeptAside`）は、原因のエラーを `AppError::as_detail()` で
+キーと引数のまま `{$cause}` へ差し込み、`ErrorPresenter::localize_detail` が内側まで同じ
+ロケールで解決する。原因を `to_string()` で潰して差し込んではならない（生のキーが出る）。
+`ErrorDetail::key_with` の引数は訳さない文字列なので `Raw` として運ばれる。
+
 解決済みの文字列を**保持**する消費先も作らないこと。`ViewPlaceholder::Error` はキーと引数を
 持ち、描画のたびに `ErrorPresenter::localize_parts` で解決する（文字列で持つと、言語を
 切り替えても古い言語のまま貼り付く）。
@@ -157,7 +164,7 @@ Err(AppError::AuthenticationError(e.to_string().into()))
 | テスト | 何を落とすか |
 | --- | --- |
 | [`tests/error_message_i18n_test.rs`](../../../tests/error_message_i18n_test.rs) | `AppError::<バリアント>` / `ErrorDetail::<…>` に続く括弧の中に、日本語を含む文字列リテラルがあること |
-| [`tests/error_locale_deferral_test.rs`](../../../tests/error_locale_deferral_test.rs) | 生成後に言語を切り替えたとき、外側と詳細文が揃って追随しないこと |
+| [`tests/error_locale_deferral_test.rs`](../../../tests/error_locale_deferral_test.rs) | 生成後に言語を切り替えたとき、外側と詳細文（包み型の `{$cause}` に入れ子になった原因を含む, #2363）が揃って追随しないこと |
 | `error_detail_messages_are_translated_in_the_reference_locale`（`i18n.rs`） | en カタログの `error-detail-*` に日本語が残っていること |
 | [`tests/error_message_key_catalog_test.rs`](../../../tests/error_message_key_catalog_test.rs) | `message_key()` が返すキーが ja / en のどちらかのカタログに無いこと（#1868）。**綴りを間違えても型は通り、実行時にそのエラーが出たときだけ壊れる**——`all_locales_have_identical_message_keys` は ja と en の一致しか見ないので、両方に無いキーは素通りする |
 

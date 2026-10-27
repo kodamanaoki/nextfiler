@@ -84,4 +84,23 @@ fn the_detail_follows_the_locale_at_display_time() {
         ErrorPresenter::localize(&raw),
         "不明なエラーが発生しました: exit status 128"
     );
+
+    // 部分失敗の包み型が原因として別のエラーを運ぶとき（#2363）。入れ子の内側まで表示時の
+    // ロケールで解決される——内側を生成時やログ用の `Display` で固めると、外側だけが切り替わる。
+    let nested = AppError::TextNotConverted {
+        names: "a.txt".to_string(),
+        cause: std::sync::Arc::new(AppError::AuthenticationError(ErrorDetail::key(
+            "error-detail-not-signed-in",
+        ))),
+        mixed: false,
+    };
+    assert_eq!(
+        ErrorPresenter::localize(&nested),
+        "次のファイルを変換できませんでした: a.txt。原因: 認証エラー: 未認証です"
+    );
+    i18n::change_language(Some("en".to_string())).expect("en へ戻せるはず");
+    assert_eq!(
+        ErrorPresenter::localize(&nested),
+        "These files were not converted: a.txt. Cause: Authentication error: Not signed in"
+    );
 }
