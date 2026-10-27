@@ -440,7 +440,7 @@ mod tests {
     fn character_keys_never_reach_the_global_allowlist() {
         use crate::presentation::keyboard::binding::{Chord, Scope, focus_independent_command_for};
         use windows::Win32::UI::Input::KeyboardAndMouse::{VK_HOME, VK_SPACE};
-        for key in [KEY_K, KEY_Z, VK_SPACE.0, VK_HOME.0] {
+        for key in [KEY_K, KEY_Q, VK_SPACE.0, VK_HOME.0] {
             assert_eq!(
                 focus_independent_command_for(
                     Chord {
