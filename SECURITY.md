@@ -33,7 +33,7 @@ NextFiler にセキュリティ上の問題を見つけたときは、**公開�
 - 接続先のパスワード・鍵のパスフレーズ・クラウドのアクセストークン、利用者が登録したクライアント
   シークレット（Google Drive / Box）は、`%APPDATA%\nextfiler\` に
   **Windows のログインアカウントに紐づけて暗号化（DPAPI）**して保存します。
-  詳しくは [インストールと起動](docs/user/installation.md) の「PC 側に保存されるもの」と、
+  詳しくは [インストールと起動の「PC 側に保存されるもの」](docs/user/installation.md#pc-側appdatanextfilerに保存されるもの) と、
   開発者向けの [資格情報の共通抽象](docs/dev/specs/auth/credentials.md) を参照してください。
 - 実行ファイルに埋め込んでいるのは、クラウドサービスへの登録で得た**公開してよい識別子**だけです。
   秘密の値は埋め込んでいません。
