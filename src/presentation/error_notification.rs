@@ -550,6 +550,7 @@ mod tests {
         setup();
         let inner = AppError::AuthenticationError(ErrorDetail::key("error-detail-not-signed-in"));
         let resolved_inner = ErrorPresenter::localize(&inner);
+        let log_inner = inner.to_string();
         let wrapped = AppError::TextNotConverted {
             names: "a.txt".into(),
             cause: Arc::new(inner),
@@ -562,8 +563,8 @@ mod tests {
             "入れ子の原因が解決されていない: {message}"
         );
         assert!(
-            !message.contains("error-detail-") && !message.contains("error-authentication"),
-            "生のキーが出ている: {message}"
+            !message.contains(&log_inner) && !message.contains("error-detail-"),
+            "ログ用の文言（生のキー）が出ている: {message}"
         );
     }
 

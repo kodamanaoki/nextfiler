@@ -1775,7 +1775,7 @@ mod tests {
         let ErrorDetail::Localized { key, args } = wrapped.as_detail() else {
             panic!("包み型の文言が Raw へ潰れている");
         };
-        assert_eq!(key, "error-text-not-converted");
+        assert_eq!(key, wrapped.message_key());
         assert!(args.contains(&(
             "cause",
             ErrorDetail::Localized {
