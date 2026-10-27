@@ -276,7 +276,7 @@ OAuth 2.1 が必須とする PKCE で secret 不要の認証を行う。
 2. API は **Scoped access**、アクセス範囲はアプリ要件に応じて **Full Dropbox** または **App folder** を選ぶ。
 3. 「Settings」→ **OAuth 2** → **Redirect URIs** に `http://localhost:48484` を登録する。
 4. PKCE を使うため **App secret は使用しない**（コピー・配布しない）。表示される **App key** を
-   `config.toml` の `[dropbox] client_id` に設定する（未設定時は既定の `client_id` を使用）。
+   `config.toml` の `[dropbox] client_id` に設定する（未設定・空文字・空白のみなら既定の `client_id` を使用）。
 5. 「Permissions」で次のスコープを有効化する: `files.content.read` / `files.content.write` /
    `files.metadata.read` / `sharing.read`。
 

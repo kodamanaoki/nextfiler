@@ -3729,8 +3729,8 @@ GCP プロジェクトで「デスクトップアプリ」型 OAuth クライア
 PKCE フローのため **App secret は不要**。手順の詳細は
 [Dropbox 仕様 §3.3](../filesystem/dropbox.md#33-oauth-フローpkce) を参照。
 
-- App key を `config.toml` の `[dropbox].client_id` に設定する（キー自体を書かない＝未設定なら既定の
-  `client_id` を使用。Microsoft 系と異なり、空文字 `""` は既定へフォールバックしないので注意）。
+- App key を `config.toml` の `[dropbox].client_id` に設定する（未設定・空文字 `""`・空白のみなら既定の
+  `client_id` を使用。Microsoft 系と同じ `resolve_client_id`）。
 - リダイレクト URI として `http://localhost:48484` を登録する（Dropbox は完全一致が必要なため固定ポート）。
 
 ### 6.4 Box
