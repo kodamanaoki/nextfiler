@@ -39,6 +39,7 @@ pub mod panel_attention;
 pub mod panel_bookmark;
 pub mod panel_box;
 pub mod panel_cloud;
+pub mod panel_command_bar;
 pub mod panel_confirm_before;
 pub mod panel_diff;
 pub mod panel_editor;
@@ -532,6 +533,16 @@ pub const CATEGORIES: &[CategorySpec] = &[
             panel_keybindings::create(hwnd, font, dpi, deps.config)
         }),
     },
+    // コマンドバー（#2605）。`[command_bar]`（#2604）の並びの編集。帯の見た目の話だが、
+    // キーバインドと同じく「コマンドをどこから呼べるようにするか」を決める場所なのでここに置く。
+    CategorySpec {
+        id: "command-bar",
+        i18n_key: "dialog-settings-category-command-bar",
+        parent: Some("customize"),
+        make_panel: Some(|hwnd, font, dpi, deps| {
+            panel_command_bar::create(hwnd, font, dpi, deps.config)
+        }),
+    },
 ];
 
 /// `id` のカテゴリが子を持つか。グループが行き止まりでないことの検査にだけ使う。
@@ -784,7 +795,7 @@ mod tests {
                 "external-apps",
                 &["open", "editor", "viewer", "diff", "user-commands"],
             ),
-            ("customize", &["keybindings"]),
+            ("customize", &["keybindings", "command-bar"]),
         ];
         let actual: Vec<(&str, Option<&str>)> =
             CATEGORIES.iter().map(|c| (c.id, c.parent)).collect();
