@@ -1366,8 +1366,8 @@ mod tests {
         }
     }
 
-    /// 完全削除（#862）。`Shift+Delete` / `Shift+D` は shift 完全一致で恒久削除へ確定し、
-    /// 修飾なしの `Delete` / `D` は従来どおりごみ箱送りのまま。
+    /// 完全削除（#862）。`Shift+Delete` は shift 完全一致で、`Ctrl+D`（#2585 で `Shift+D` から退避）は
+    /// `Ctrl` 段で恒久削除へ確定し、修飾なしの `Delete` / `D` は従来どおりごみ箱送りのまま。
     #[test]
     fn shift_delete_maps_to_permanent_delete() {
         for scope in [Scope::List, Scope::Tree] {
@@ -1376,7 +1376,7 @@ mod tests {
                 Some(menu::IDM_EDIT_DELETE_PERMANENT)
             );
             assert_eq!(
-                command_for(Chord::shift(KEY_D), scope),
+                command_for(Chord::ctrl(KEY_D), scope),
                 Some(menu::IDM_EDIT_DELETE_PERMANENT)
             );
             assert_eq!(
@@ -1431,22 +1431,31 @@ mod tests {
 
     #[test]
     fn shift_specific_bindings_win_over_fallback() {
-        // Shift+C / Shift+M はリストで登録転送。ツリーでは List 専用に一致せず C/M（コピー/移動）へ。
+        // 登録転送は `Ctrl+K` / `Ctrl+M`（#2585 で `Shift+C` / `Shift+M` から退避）。リスト専用なので
+        // ツリーでは一致せず、`Ctrl`+英字は素の英字へ落ちないので何もしない（`K` / `M` を引かない）。
         assert_eq!(
-            command_for(Chord::shift(KEY_C), Scope::List),
+            command_for(Chord::ctrl(KEY_K), Scope::List),
             Some(menu::IDM_TRANSFER_REGISTERED_COPY)
         );
         assert_eq!(
-            command_for(Chord::shift(KEY_M), Scope::List),
+            command_for(Chord::ctrl(KEY_M), Scope::List),
             Some(menu::IDM_TRANSFER_REGISTERED_MOVE)
         );
+        assert_eq!(command_for(Chord::ctrl(KEY_K), Scope::Tree), None);
+        assert_eq!(command_for(Chord::ctrl(KEY_M), Scope::Tree), None);
+        // 修飾なしの `C` / `M` はツリーでコピー / 移動のまま。
         assert_eq!(
-            command_for(Chord::shift(KEY_C), Scope::Tree),
+            command_for(Chord::plain(KEY_C), Scope::Tree),
             Some(menu::IDM_EDIT_COPY)
         );
         assert_eq!(
-            command_for(Chord::shift(KEY_M), Scope::Tree),
+            command_for(Chord::plain(KEY_M), Scope::Tree),
             Some(menu::IDM_EDIT_MOVE)
+        );
+        // `Shift` 専用束縛が単押しのフォールバックに勝つ側は `Shift+Delete` で見る。
+        assert_eq!(
+            command_for(Chord::shift(VK_DELETE.0), Scope::List),
+            Some(menu::IDM_EDIT_DELETE_PERMANENT)
         );
     }
 
@@ -1942,10 +1951,10 @@ mod tests {
     }
 
     #[test]
-    fn shift_l_is_registered_dialog_in_both_scopes() {
+    fn ctrl_b_is_registered_dialog_in_both_scopes() {
         for scope in [Scope::List, Scope::Tree] {
             assert_eq!(
-                command_for(Chord::shift(KEY_L), scope),
+                command_for(Chord::ctrl(KEY_B), scope),
                 Some(menu::IDM_SHOW_REGISTERED_FOLDER_DIALOG)
             );
             assert_eq!(
@@ -2135,11 +2144,15 @@ mod tests {
                 "key {key:#x} の単独押下はコントロール既定へ素通しすべき"
             );
         }
-        // 非 Ctrl 束縛しか持たないコマンドキーは Ctrl レーンの対象外（`Ctrl+K` 等は
-        // 修飾フォールバックで `K` へ落ちるが、横取り自体は非 Ctrl レーンが済ませている）。
+        // `Ctrl`+英字の束縛（#2585 で退避した `Ctrl+K` など）は Ctrl レーンで拾い、単独の `K` は
+        // 別の（修飾なしの）束縛を持つので単独押下側のレーンも true のまま。
+        assert!(intercept_ctrl_in_view(KEY_K, Scope::List));
+        assert!(intercept_in_view(KEY_K, Scope::List));
+        // 非 Ctrl 束縛しか持たないコマンドキーは Ctrl レーンの対象外（`Ctrl+Delete` 等は
+        // 修飾フォールバックで `Delete` へ落ちるが、横取り自体は非 Ctrl レーンが済ませている）。
         // `Home` は #1390 で `Ctrl+Home`（先頭へのカーソルジャンプ）が付いたため、この列からは
         // 外してある（`edge_jump_bindings_resolve_in_list_and_tree` が Ctrl レーンの解決先を見る）。
-        for key in [KEY_K, VK_SPACE.0, VK_DELETE.0, VK_F5.0] {
+        for key in [VK_SPACE.0, VK_DELETE.0, VK_F5.0] {
             assert!(
                 !intercept_ctrl_in_view(key, Scope::List),
                 "key {key:#x} に Ctrl 束縛は無い"
@@ -2256,16 +2269,16 @@ mod tests {
 
     #[test]
     fn pane_sync_keys_resolve_in_both_scopes() {
-        // O / Shift+O はフォーカス非依存（#869）。同期はアクティブペイン基準で、ツリーに
+        // O / Ctrl+O（#2585 で Shift+O から退避）はフォーカス非依存（#869）。同期はアクティブペイン基準で、ツリーに
         // フォーカスがあっても同じコマンドになる。
         for scope in [Scope::List, Scope::Tree] {
             assert_eq!(
                 command_for(Chord::plain(KEY_O), scope),
                 Some(menu::IDM_PANE_SYNC_TO_OTHER)
             );
-            // Shift 専用束縛が完全一致で先に決まり、修飾フォールバックで O（逆方向）へ落ちない。
+            // Ctrl 専用束縛が完全一致で先に決まり、Ctrl+英字は素の O（逆方向）へ落ちない。
             assert_eq!(
-                command_for(Chord::shift(KEY_O), scope),
+                command_for(Chord::ctrl(KEY_O), scope),
                 Some(menu::IDM_PANE_SYNC_FROM_OTHER)
             );
         }
@@ -2332,23 +2345,37 @@ mod tests {
         }
     }
 
-    /// `Ctrl`+英字はインクリメンタルサーチの予約（#895 / 既存方針の回帰ガード）。
+    /// `Shift`+英字・`Ctrl+Shift`+英字はインクリメンタルサーチの予約（#895 / #2585 の回帰ガード）。
     /// 既定表がこの領域を一切使わず、設定ファイルからも割り当てられないことを A–Z 全件で押さえる。
+    /// 一方 `Ctrl`+英字は既定では予約でなく、割り当てられる（#2585 より前は逆だった）。
+    /// `forward = "Ctrl"` と明示した設定では従来どおり `Ctrl`+英字が予約になる。
     #[test]
-    fn ctrl_alpha_is_reserved_for_incremental_search() {
+    fn shift_alpha_is_reserved_for_incremental_search() {
         for bnd in BINDINGS {
             assert!(
-                !(bnd.chord.ctrl && (0x41..=0x5A).contains(&bnd.chord.key)),
-                "既定束縛 {:?} が Ctrl+英字（インクリメンタルサーチ予約）を奪っている",
+                !(bnd.chord.shift && !bnd.chord.alt && (0x41..=0x5A).contains(&bnd.chord.key)),
+                "既定束縛 {:?} が Shift+英字 / Ctrl+Shift+英字（インクリメンタルサーチ予約）を奪っている",
                 bnd.chord
             );
         }
+        let legacy_ctrl = IncrementalSearchKeys {
+            forward: Some(Modifiers {
+                ctrl: true,
+                shift: false,
+                alt: false,
+            }),
+            backward: Some(Modifiers {
+                ctrl: true,
+                shift: true,
+                alt: false,
+            }),
+        };
         for key in 0x41..=0x5Au16 {
-            for shift in [false, true] {
+            for ctrl in [false, true] {
                 let chord = Chord {
                     key,
-                    ctrl: true,
-                    shift,
+                    ctrl,
+                    shift: true,
                     alt: false,
                 };
                 assert!(
@@ -2356,6 +2383,15 @@ mod tests {
                     "{chord:?} は設定ファイルからも割り当て不可であるべき"
                 );
             }
+            let ctrl_alpha = Chord::ctrl(key);
+            assert!(
+                !parse::is_reserved(ctrl_alpha),
+                "{ctrl_alpha:?} は既定では予約でない"
+            );
+            assert!(
+                parse::is_reserved_with(ctrl_alpha, legacy_ctrl),
+                "{ctrl_alpha:?} は forward = \"Ctrl\" 明示の設定では予約のまま"
+            );
         }
     }
 
@@ -3015,9 +3051,12 @@ mod tests {
     /// プレフィックスは 1 打目の chord の修飾レーンで横取りされる（単押しのレーンは奪わない）。
     #[test]
     fn prefix_is_intercepted_on_its_modifier_lane() {
-        let t = table_with_flat(&[("Shift+F D", "delete")]);
-        assert!(intercept_shift_in_view_of(&t, KEY_F, Scope::List));
-        assert!(!intercept_in_view_of(&t, KEY_F, Scope::List));
+        // `Shift`+英字はインクリメンタルサーチの予約なので、`Shift` レーンのプレフィックスは
+        // 英字でない `F8` で見る。
+        use windows::Win32::UI::Input::KeyboardAndMouse::VK_F8;
+        let t = table_with_flat(&[("Shift+F8 D", "delete")]);
+        assert!(intercept_shift_in_view_of(&t, VK_F8.0, Scope::List));
+        assert!(!intercept_in_view_of(&t, VK_F8.0, Scope::List));
     }
 
     /// 素通し集合のキーがプレフィックスでも完全一致で横取りされ、`Shift+↑` などは巻き込まない。
@@ -3076,14 +3115,18 @@ mod tests {
 
         const DOC: &str = include_str!("../../../docs/dev/specs/operations/keyboard.md");
 
-        /// 文書化の対象にする chord の帯（**修飾なし** と **`Shift` 併用**）。
+        /// 文書化の対象にする chord の帯（**修飾なし**・**`Shift` 併用**・**`Ctrl`+英字**）。
         ///
-        /// `Ctrl` 段・`Alt` 段は帯ごと事情が違い、chord 単位で「空き」を列挙しても読者の役に
-        /// 立たないため定義域から外して散文で説明する（keyboard.md の
-        /// 「`Ctrl` 段・`Alt` 段」）——`Ctrl`+英字は 26 文字とも恒久予約、`Ctrl` 専用の割当は
-        /// [`intercept_ctrl_in_view`] のレーンで効き、`Ctrl`+矢印は完全一致レーン
-        /// （[`intercept_exact_in_view`]、#1575）で効く、`Alt`+英字はメニューバーのニーモニックを
-        /// 奪う、といった具合。
+        /// `Ctrl`+英字（#2585）は、既定ではインクリメンタルサーチの予約から外れ（`Shift`+英字と
+        /// `Ctrl+Shift`+英字が予約になった）、26 文字とも割り当てられる帯になったので定義域に
+        /// 入れる。`Shift`+英字は全部 [`Class::Reserved`] に分類されるが、その事実を表で保つため
+        /// 定義域に残す。
+        ///
+        /// それ以外の `Ctrl` 段・`Alt` 段は帯ごと事情が違い、chord 単位で「空き」を列挙しても
+        /// 読者の役に立たないため定義域から外して散文で説明する（keyboard.md の
+        /// 「`Ctrl` 段・`Alt` 段」）——`Ctrl` 専用の割当は [`intercept_ctrl_in_view`] のレーンで
+        /// 効き、`Ctrl`+矢印は完全一致レーン（[`intercept_exact_in_view`]、#1575）で効く、
+        /// `Alt`+英字はメニューバーのニーモニックを奪う、といった具合。
         fn domain() -> Vec<Chord> {
             let keys = (0x41..=0x5Au16) // A-Z
                 .chain(0x30..=0x39u16) // 0-9
@@ -3109,6 +3152,7 @@ mod tests {
                 // ピン留めの既定を書き表すために #1529 で加えた。
                 .chain([KEY_BACKSLASH, KEY_COLON, KEY_CARET, KEY_SLASH, KEY_EQUAL]);
             keys.flat_map(|k| [Chord::plain(k), Chord::shift(k)])
+                .chain((0x41..=0x5Au16).map(Chord::ctrl))
                 .collect()
         }
 
@@ -3302,9 +3346,10 @@ mod tests {
         /// [`Class::Free`] のまま実挙動だけが「無反応」へ変わる**——#878 から #1576 まで
         /// `Insert` / `F4` がその状態で、keyboard.md の注記で補っていた。
         ///
-        /// 押す条件は「空きキーを普通に押したとき」に揃える（`Ctrl` なし・検索中でない。
-        /// `Shift` はその chord のとおりに押す）。`Ctrl`+英字と検索中の英字はインクリメンタル
-        /// サーチの予約で、空き / 束縛に関わらず横取りされるため、ここで見ても意味がない。
+        /// 押す条件は「空きキーを普通に押したとき」に揃える（検索中でない。`Shift` / `Ctrl` は
+        /// その chord のとおりに押す）。検索中の英字はインクリメンタルサーチが空き / 束縛に
+        /// 関わらず横取りするため、ここで見ても意味がない。未割当の `Ctrl`+英字は横取りされない
+        /// （修飾なしレーンを `Ctrl` 押下中は引かない、#2585）ので、表 1 の `Ctrl`+英字の行を支える。
         /// 素通し集合のキーは per-control ハンドラーが
         /// 本判定の手前で完全一致レーンへ分岐する（#1575）ので実際にはここへ来ないが、
         /// 除外せずに含めておくと将来そちらへ併記を足したときも捕まえられる。
@@ -3323,7 +3368,7 @@ mod tests {
                         "リスト",
                         key_mapping::should_handle_in_list_view(
                             chord.key,
-                            false,
+                            chord.ctrl,
                             chord.shift,
                             false,
                             is_alpha,
@@ -3335,7 +3380,7 @@ mod tests {
                         "ツリー",
                         key_mapping::should_handle_in_tree_view(
                             chord.key,
-                            false,
+                            chord.ctrl,
                             chord.shift,
                             false,
                             is_alpha,
@@ -3352,17 +3397,26 @@ mod tests {
             }
         }
 
-        /// #1379 の棚卸しで数えた「`Shift`+英字は 18 個割り当てられる」が今も成り立つ。
+        /// `Ctrl`+英字のうち割り当てられる（`Free` か `Fallback`）のは 20 個（26 − 既定束縛 6 個）。
         ///
-        /// 表 1 と表 2 に分かれて載るので、どちらか片方だけを見ていると数が変わったことに
-        /// 気付けない。keyboard.md の本文もこの 18 という数を書いている。
+        /// 既定束縛の 6 個は退避した `Ctrl+K`/`M`/`D`/`B`/`O`/`U`（#2585）。表 1 と表 2 に分かれて
+        /// 載るので、どちらか片方だけを見ていると数が変わったことに気付けない。keyboard.md の
+        /// 本文もこの数を書く。（かつての「`Shift`+英字は 18 個」は、`Shift`+英字が全部予約に
+        /// なったので前提ごと消えた。）
         #[test]
-        fn eighteen_shift_alpha_chords_remain_assignable() {
+        fn twenty_ctrl_alpha_chords_remain_assignable() {
             let assignable = (0x41..=0x5Au16)
-                .map(Chord::shift)
+                .map(Chord::ctrl)
                 .filter(|&c| matches!(classify(c), Class::Free | Class::Fallback))
                 .count();
-            assert_eq!(assignable, 18, "Shift+英字の割当可能数が変わった");
+            assert_eq!(assignable, 20, "Ctrl+英字の割当可能数が変わった");
+            // Shift+英字は 26 文字とも予約。
+            assert!(
+                (0x41..=0x5Au16)
+                    .map(Chord::shift)
+                    .all(|c| classify(c) == Class::Reserved),
+                "Shift+英字はすべて予約のはず"
+            );
         }
     }
 }

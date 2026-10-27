@@ -134,6 +134,21 @@ mod tests {
         outcome_of(consumed, provider.take_sent())
     }
 
+    /// [`press`] の `Shift` 押下版（`ctrl` を併せて指定できる）。
+    fn press_shifted(vkey: u16, ctrl: bool, is_searching: bool) -> Outcome {
+        let main_hwnd = test_hwnd(1);
+        let view_hwnd = test_hwnd(2);
+        let mut state = create_test_state();
+        state.ui.search_state.is_searching = is_searching;
+
+        let provider = RecordingProvider::new();
+        provider.press_shift();
+        let handler = ListViewKeyHandler::new(main_hwnd);
+        let msg = key_msg(view_hwnd, vkey);
+        let consumed = handler.handle(vkey, ctrl, &state, &msg, &provider);
+        outcome_of(consumed, provider.take_sent())
+    }
+
     /// chord × 期待される振り分けの表（#895）。`ListViewKeyHandler` は
     /// 「素通し / メインウィンドウへ転送 / 消費のみ」の 3 択に振り分ける。
     /// 転送された先で chord → Command ID を引くのは `binding` の担当（そちらのテスト）。
@@ -300,8 +315,15 @@ mod tests {
                 KEY_F,
                 true,
                 false,
-                Outcome::Forward(KEY_F),
-                "Ctrl+英字はインクリメンタルサーチ開始",
+                Outcome::Swallow,
+                "未割当の Ctrl+英字はインクリメンタルサーチを始めず、素の英字と同じ未束縛の扱い（#2585。開始は Shift+英字）",
+            ),
+            (
+                KEY_K,
+                true,
+                false,
+                Outcome::Forward(KEY_K),
+                "Ctrl+K は束縛あり（登録転送、#2585 で Shift+C から退避）なので転送",
             ),
             (
                 KEY_F,
@@ -467,17 +489,21 @@ mod tests {
         }
     }
 
-    /// Ctrl+英字はインクリメンタルサーチの予約（既存方針の回帰ガード, #895）。
-    /// A–Z の全 26 文字がコマンドとして横取りされず、必ずメインウィンドウへ転送されること。
+    /// `Shift`+英字・`Ctrl+Shift`+英字はリストフォーカス時もインクリメンタルサーチの予約
+    /// （#895 / #2585）。A–Z の全 26 文字がコマンドとして横取りされず、必ずメインウィンドウへ
+    /// 転送されること。
     #[test]
-    fn ctrl_alpha_is_always_forwarded_for_incremental_search() {
+    fn shift_alpha_is_always_forwarded_for_incremental_search() {
         for vkey in KEY_A..=KEY_Z {
-            assert_eq!(
-                press(vkey, true, false),
-                Outcome::Forward(vkey),
-                "Ctrl+{} が検索へ届いていない",
-                char::from(vkey as u8)
-            );
+            for ctrl in [false, true] {
+                assert_eq!(
+                    press_shifted(vkey, ctrl, false),
+                    Outcome::Forward(vkey),
+                    "{}Shift+{} が検索へ届いていない",
+                    if ctrl { "Ctrl+" } else { "" },
+                    char::from(vkey as u8)
+                );
+            }
         }
     }
 

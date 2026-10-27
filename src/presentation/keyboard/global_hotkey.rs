@@ -164,17 +164,12 @@ mod tests {
     }
 
     /// 予約の集合は `[keybindings]` の `is_reserved` と同一で、独自に持たない。
-    /// 既定の起動修飾では `Ctrl`+英字・`Ctrl+Shift`+英字（インクリメンタルサーチ）と
-    /// `Ctrl+Alt`+英字（AltGr、設定に依らず予約）が予約になる。
+    /// 既定の起動修飾では `Shift`+英字・`Ctrl+Shift`+英字（インクリメンタルサーチ）と
+    /// `Ctrl+Alt`+英字（AltGr、設定に依らず予約）が予約になる。`Ctrl`+英字は予約でなく
+    /// 通る（#2585 より前は予約だった）。
     #[test]
     fn reserved_chords_are_rejected_with_the_same_predicate_as_keybindings() {
-        for text in [
-            "Ctrl+E",
-            "Ctrl+Alt+E",
-            "Ctrl+Shift+Q",
-            "Alt+F4",
-            "Alt+Space",
-        ] {
+        for text in ["Ctrl+Alt+E", "Ctrl+Shift+Q", "Alt+F4", "Alt+Space"] {
             let chord = parse_chord(text).unwrap();
             assert!(is_reserved(chord), "{text} は [keybindings] でも予約のはず");
             assert_eq!(
@@ -183,6 +178,9 @@ mod tests {
                 "{text}"
             );
         }
+        // `Ctrl`+英字は既定の起動修飾では予約でない。
+        assert!(!is_reserved(parse_chord("Ctrl+E").unwrap()));
+        assert!(parse_global_hotkey("Ctrl+E").is_ok());
     }
 
     /// keyboard.md「既定で空いているキー」の帯（ファンクション段・名前付きキー）に修飾を

@@ -381,9 +381,31 @@ mod tests {
             Scope::List,
         ));
 
-        // Ctrl + Alpha (Start search)
+        // Shift + Alpha (Start search, #2585)
         assert!(should_handle_in_list_view(
             KEY_F,
+            false,
+            true,
+            false,
+            true,
+            false,
+            Scope::List,
+        ));
+
+        // Ctrl + Alpha without a binding does not start a search and is not intercepted (#2585)
+        assert!(!should_handle_in_list_view(
+            KEY_F,
+            true,
+            false,
+            false,
+            true,
+            false,
+            Scope::List,
+        ));
+
+        // Ctrl + Alpha with a Ctrl binding (Ctrl+K = registered copy) is intercepted
+        assert!(should_handle_in_list_view(
+            KEY_K,
             true,
             false,
             false,
@@ -683,14 +705,24 @@ mod tests {
         // 既定（#2585 から forward=Shift）では Shift+F を横取りし、Ctrl+F はしない。
         let defaults = IncrementalSearchKeys::default();
         assert!(should_handle_in_list_view_with(
-            Chord { key: KEY_F, ctrl: false, shift: true, alt: false },
+            Chord {
+                key: KEY_F,
+                ctrl: false,
+                shift: true,
+                alt: false
+            },
             true,
             false,
             defaults,
             Scope::List,
         ));
         assert!(!should_handle_in_list_view_with(
-            Chord { key: KEY_F, ctrl: true, shift: false, alt: false },
+            Chord {
+                key: KEY_F,
+                ctrl: true,
+                shift: false,
+                alt: false
+            },
             true,
             false,
             defaults,
@@ -707,7 +739,12 @@ mod tests {
             backward: None,
         };
         assert!(should_handle_in_list_view_with(
-            Chord { key: KEY_F, ctrl: true, shift: false, alt: false },
+            Chord {
+                key: KEY_F,
+                ctrl: true,
+                shift: false,
+                alt: false
+            },
             true,
             false,
             ctrl_keys,
@@ -740,13 +777,7 @@ mod tests {
         for scope in [Scope::List, Scope::Tree] {
             for key in [KEY_R, KEY_N, KEY_S] {
                 assert!(
-                    !should_handle_in_list_view_with(
-                        ctrl(key),
-                        true,
-                        false,
-                        defaults,
-                        scope
-                    ),
+                    !should_handle_in_list_view_with(ctrl(key), true, false, defaults, scope),
                     "Ctrl+{} を横取りしている（{scope:?}）",
                     char::from(key as u8)
                 );

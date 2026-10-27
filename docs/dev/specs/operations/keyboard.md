@@ -565,7 +565,7 @@ Explorer 等との競合を減らすため「修飾+A〜Z の恒久予約」（#
 | 帯 | キー | 割り当てない場合の現在の挙動 |
 | :--- | :--- | :--- |
 | 英字 | `F` / `H` / `J` / `W` / `Y` / `Z` | リストでは消費のみ、ツリーでは素通し。**どちらでも何も起きません**（先頭文字ジャンプはありません。#2348。`Y` / `Z` は #2586 で取り消し / やり直しを外して空いた） |
-| `Shift`+英字 | `Shift+F` / `Shift+H` / `Shift+J` / `Shift+W` / `Shift+Y` / `Shift+Z` | 同上 |
+| `Ctrl`+英字 | `Ctrl+A` / `Ctrl+C` / `Ctrl+E` / `Ctrl+F` / `Ctrl+G` / `Ctrl+H` / `Ctrl+I` / `Ctrl+J` / `Ctrl+L` / `Ctrl+N` / `Ctrl+P` / `Ctrl+Q` / `Ctrl+R` / `Ctrl+S` / `Ctrl+T` / `Ctrl+V` / `Ctrl+W` / `Ctrl+X` / `Ctrl+Y` / `Ctrl+Z` | 同上。**素の英字のコマンドへは落ちません**（`Ctrl+R` は `R` の名前変更を引かない。#2585） |
 | 数字 | `0` / `4` / `5` / `6` / `7` / `8` / `9` | 素通し（どちらのビューにも数字の既定が無いので何も起きません。`4` は #1526 で空いた） |
 | `Shift`+数字 | `Shift+0` / `Shift+4` / `Shift+5` / `Shift+6` / `Shift+7` / `Shift+8` / `Shift+9` | 同上 |
 | ファンクション | `F4` / `F7` / `F8` / `F9` / `F10` / `F11` / `F12` | `F4` / `F7`〜`F9` / `F11` / `F12` は素通し（どのコントロールにも既定が無いので何も起きません。`F4` は #1576 で素通しへ戻りました。`F6` は #1404 で反対側のペインへのフォーカス移動に充てました）。`F10` はメニューバーを開く |
@@ -639,7 +639,6 @@ Explorer 等との競合を減らすため「修飾+A〜Z の恒久予約」（#
 
 | 帯 | キー | 現在の動作 |
 | :--- | :--- | :--- |
-| `Shift`+英字 | `Shift+A` / `Shift+B` / `Shift+E` / `Shift+G` / `Shift+I` / `Shift+K` / `Shift+N` / `Shift+P` / `Shift+R` / `Shift+T` / `Shift+U` / `Shift+V` | 単押しと同じコマンド |
 | `Shift`+数字 | `Shift+1` / `Shift+2` / `Shift+3` | 表示モード切替（単押しと同じ） |
 | `Shift`+ファンクション | `Shift+F1` / `Shift+F2` / `Shift+F3` / `Shift+F5` / `Shift+F6` | 単押しと同じコマンド |
 | その他 | `Shift+Space` / `Shift+\` / `Shift+^` | 単押しと同じコマンド |

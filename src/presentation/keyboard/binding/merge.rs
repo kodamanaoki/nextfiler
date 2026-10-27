@@ -677,31 +677,33 @@ mod tests {
     #[test]
     fn binding_a_shift_only_chord_reaches_dispatch_without_swallowing_the_plain_key() {
         use super::super::{intercept_in_view_of, intercept_shift_in_view_of};
-        // 既定では `F` はどちらのレーンにも載らない空きキー。
+        use windows::Win32::UI::Input::KeyboardAndMouse::VK_F8;
+        // `Shift`+英字はインクリメンタルサーチの予約（#2585）なので、`Shift` 専用の割当は
+        // 英字でない `F8` で見る。既定では `F8` はどちらのレーンにも載らない空きキー。
         assert!(!intercept_in_view_of(
             super::super::BINDINGS,
-            KEY_F,
+            VK_F8.0,
             Scope::List
         ));
         assert!(!intercept_shift_in_view_of(
             super::super::BINDINGS,
-            KEY_F,
+            VK_F8.0,
             Scope::List
         ));
 
-        let table = build_effective(&config_with(&[("Shift+F", "toggle-hidden")]));
+        let table = build_effective(&config_with(&[("Shift+F8", "toggle-hidden")]));
         // Shift 押下時は横取りされ、転送先の dispatch がコマンドを引ける。
-        assert!(intercept_shift_in_view_of(&table, KEY_F, Scope::List));
+        assert!(intercept_shift_in_view_of(&table, VK_F8.0, Scope::List));
         assert_eq!(
-            command_for_in(&table, Chord::shift(KEY_F), Scope::List),
+            command_for_in(&table, Chord::shift(VK_F8.0), Scope::List),
             Some(menu::IDM_VIEW_SHOW_HIDDEN)
         );
-        // 単押しの `F` は未束縛のままで、横取りもされない（コントロール既定へ素通しする）。
+        // 単押しの `F8` は未束縛のままで、横取りもされない（コントロール既定へ素通しする）。
         assert_eq!(
-            command_for_in(&table, Chord::plain(KEY_F), Scope::List),
+            command_for_in(&table, Chord::plain(VK_F8.0), Scope::List),
             None
         );
-        assert!(!intercept_in_view_of(&table, KEY_F, Scope::List));
+        assert!(!intercept_in_view_of(&table, VK_F8.0, Scope::List));
     }
 
     /// 単押し側に束縛があるキーは、`Shift` 段の割当があっても修飾なしのレーンで拾う（#1494）。
@@ -818,7 +820,7 @@ mod tests {
     fn commands_without_a_default_key_can_be_bound() {
         let table = build_effective(&config_with(&[
             ("H", "toggle-hidden"),
-            ("Shift+R", "batch-rename"),
+            ("Shift+F5", "batch-rename"),
         ]));
         // scope は Any 宣言なので、リスト / ツリーのどちらにフォーカスがあっても効く。
         for scope in [Scope::List, Scope::Tree] {
@@ -828,24 +830,17 @@ mod tests {
                 "{scope:?} で H が隠しファイル表示に解決しない"
             );
         }
-        // Shift 専用の割当は完全一致で確定する（素の R＝名前の変更へ落ちない）。
+        // Shift 専用の割当は完全一致で確定する（素の F5＝更新へ落ちない）。`Shift`+英字は
+        // インクリメンタルサーチの予約（#2585）なので `Shift+F5` で見る。
+        use windows::Win32::UI::Input::KeyboardAndMouse::VK_F5;
         assert_eq!(
-            command_for_in(
-                &table,
-                Chord {
-                    key: b'R' as u16,
-                    ctrl: false,
-                    shift: true,
-                    alt: false
-                },
-                Scope::List
-            ),
+            command_for_in(&table, Chord::shift(VK_F5.0), Scope::List),
             Some(menu::IDM_BATCH_RENAME)
         );
         assert_eq!(
-            command_for_in(&table, Chord::plain(KEY_R), Scope::List),
-            Some(menu::IDM_EDIT_RENAME),
-            "既定の R（名前の変更）は無傷"
+            command_for_in(&table, Chord::plain(VK_F5.0), Scope::List),
+            Some(menu::IDM_VIEW_REFRESH),
+            "既定の F5（更新）は無傷"
         );
     }
 
@@ -1858,14 +1853,14 @@ mod tests {
     /// 単打と二段を同時に書いても、キー順（BTreeMap は "X" < "X K"）に依らず単打は消える。
     #[test]
     fn sequence_wins_regardless_of_key_order() {
-        for (single, seq_key) in [("X", "X K"), ("X", "X A"), ("Shift+X", "Shift+X A")] {
+        for (single, seq_key) in [("X", "X K"), ("X", "X A"), ("Shift+F5", "Shift+F5 A")] {
             let table = build_effective(&config_with(&[(single, "copy"), (seq_key, "new-folder")]));
             let chord = super::parse::parse_chord(single).unwrap();
             assert_eq!(
                 command_for_in(&table, chord, Scope::List),
                 if chord.shift {
-                    // Shift+X は消え、修飾フォールバック先の既定 X も 1 打目ではないので残る。
-                    Some(menu::IDM_FILE_EXECUTE)
+                    // Shift+F5 は消え、修飾フォールバック先の既定 F5 も 1 打目ではないので残る。
+                    Some(menu::IDM_VIEW_REFRESH)
                 } else {
                     None
                 },
@@ -1885,10 +1880,14 @@ mod tests {
     #[test]
     fn reserved_prefix_is_rejected() {
         let table = build_effective(&config_with(&[
-            ("Ctrl+A K", "new-folder"),
+            ("Shift+A K", "new-folder"),
+            ("Ctrl+Shift+A K", "new-folder"),
             ("Enter K", "new-folder"),
         ]));
         assert!(table.iter().all(|b| b.then.is_none()));
+        // `Ctrl`+英字は既定では予約でない（#2585）ので、1 打目に使える。
+        let table = build_effective(&config_with(&[("Ctrl+A K", "new-folder")]));
+        assert!(table.iter().any(|b| b.then.is_some()));
     }
 
     /// 2 打目の `Esc` は取消に使うため入らない。

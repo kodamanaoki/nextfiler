@@ -954,7 +954,7 @@ mod tests {
         let mut d = KeymapDraft::from_config(&AppConfig::default());
         let t = builtin(menu::IDM_FILE_NEW);
         assert_eq!(
-            d.assign(one(Chord::ctrl(KEY_K)), ScopeChoice::Both, t.clone()),
+            d.assign(one(Chord::shift(KEY_K)), ScopeChoice::Both, t.clone()),
             Err(Rejection::Reserved)
         );
         assert_eq!(
@@ -966,7 +966,7 @@ mod tests {
             Err(Rejection::EscapeAsSecond)
         );
         assert_eq!(
-            d.check(one(Chord::ctrl(KEY_K)), ScopeChoice::Both, &t)
+            d.check(one(Chord::shift(KEY_K)), ScopeChoice::Both, &t)
                 .rejection,
             Some(Rejection::Reserved)
         );

@@ -5761,7 +5761,7 @@ mod tests {
             (menu::IDM_EDIT_COPY, "C"),
             (menu::IDM_EDIT_MOVE, "M"),
             (menu::IDM_EDIT_DELETE, "D"),
-            (menu::IDM_EDIT_DELETE_PERMANENT, "Shift+D"),
+            (menu::IDM_EDIT_DELETE_PERMANENT, "Ctrl+D"),
             (menu::IDM_EDIT_RENAME, "R"),
             (menu::IDM_DIR_NEW, "K"),
             (menu::IDM_FILE_PROPERTIES, "A"),
@@ -5772,10 +5772,10 @@ mod tests {
             (menu::IDM_NAV_FORWARD, "Alt+→"),
             (menu::IDM_NAV_HISTORY_LIST, "Alt+↓"),
             (menu::IDM_PANE_SYNC_TO_OTHER, "O"),
-            (menu::IDM_PANE_SYNC_FROM_OTHER, "Shift+O"),
+            (menu::IDM_PANE_SYNC_FROM_OTHER, "Ctrl+O"),
             (menu::IDM_PANE_FOCUS_OTHER, "F6"),
             (menu::IDM_HELP_SHORTCUTS, "F1"),
-            (menu::IDM_TOOLS_USER_COMMANDS, "Shift+X"),
+            (menu::IDM_TOOLS_USER_COMMANDS, "Ctrl+U"),
         ];
         for &(id, expected) in previous {
             let label = shortcut_label_in(binding::BINDINGS, id)
@@ -5813,14 +5813,15 @@ mod tests {
     }
 
     /// インクリメンタルサーチの起動修飾に食われたキーは表記から落ちる（#1380 の継承）。
-    /// 起動修飾を `Shift` にすると `Shift+D` は押してもサーチが始まるだけなので、完全削除は
-    /// 表記から `Shift+D` が落ちて `Shift+Delete`（英字でないので食われない）だけが残る。
+    /// 起動修飾を `Ctrl` と明示すると `Ctrl+D` は押してもサーチが始まるだけなので、完全削除は
+    /// 表記から `Ctrl+D` が落ちて `Shift+Delete`（英字でないので食われない）と、退避前の
+    /// `Shift+D`（`LEGACY_SHIFT_FALLBACKS` が戻す。#2585）が残る。
     #[test]
     fn shortcut_label_drops_keys_taken_by_isearch() {
-        let table = effective_table_for(&[], &[], Some("Shift"));
+        let table = effective_table_for(&[], &[], Some("Ctrl"));
         assert_eq!(
             shortcut_label_in(&table, menu::IDM_EDIT_DELETE_PERMANENT),
-            Some("Shift+Delete".to_string())
+            Some("Shift+Delete / Shift+D".to_string())
         );
         assert_eq!(
             shortcut_label_in(&table, menu::IDM_EDIT_DELETE),

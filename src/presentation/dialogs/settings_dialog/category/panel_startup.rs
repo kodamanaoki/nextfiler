@@ -1107,17 +1107,18 @@ mod tests {
         )
         .expect("起動パネルを作れない");
 
-        let ctrl_e = Chord {
+        // `Ctrl`+英字は既定では予約でない（#2585）ので、予約の代表は `Ctrl+Shift`+英字（逆方向サーチ）。
+        let ctrl_shift_e = Chord {
             key: VK_E.0,
             ctrl: true,
-            shift: false,
+            shift: true,
             alt: false,
         };
         unsafe {
             SendMessageW(
                 host.control(ID_STARTUP_HOTKEY),
                 HKM_SETHOTKEY,
-                Some(WPARAM(to_hotkey_control(ctrl_e) as usize)),
+                Some(WPARAM(to_hotkey_control(ctrl_shift_e) as usize)),
                 Some(LPARAM(0)),
             );
         }
@@ -1223,14 +1224,15 @@ mod tests {
             crate::fl!("settings-startup-hotkey-note")
         );
 
-        let ctrl_e = Chord {
+        // `Ctrl`+英字は既定では予約でない（#2585）ので、予約の代表は `Ctrl+Shift`+英字（逆方向サーチ）。
+        let ctrl_shift_e = Chord {
             key: VK_E.0,
             ctrl: true,
-            shift: false,
+            shift: true,
             alt: false,
         };
         assert_eq!(
-            hotkey_status_text(to_hotkey_control(ctrl_e)),
+            hotkey_status_text(to_hotkey_control(ctrl_shift_e)),
             crate::fl!("settings-startup-hotkey-invalid-reserved")
         );
 

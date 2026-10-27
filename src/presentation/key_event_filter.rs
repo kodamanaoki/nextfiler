@@ -760,18 +760,18 @@ mod tests {
 
         let filter = KeyEventFilter::new_with_provider(main_hwnd, Box::new(provider.clone()));
 
-        // Ctrl + F (Search) in ListView
-        provider.set_key_state(VK_CONTROL.0 as i32, -1);
+        // Shift + F (Search, #2585) in ListView
+        provider.set_key_state(VK_SHIFT.0 as i32, -1);
 
         let result = unsafe { filter.process_keydown(&key_msg(lv_hwnd, VK_F.0)) };
-        assert!(result); // Ctrl+F should be consumed
+        assert!(result); // Shift+F should be consumed
 
         assert_eq!(provider.take_sent(), vec![Sent::KeyEvent(VK_F.0)]);
     }
 
     /// インラインリネーム（#899）中は、グローバルショートカットも含めて一切横取りしない。
     ///
-    /// 重ねた EDIT はリストビューの子なので、素通しにしないと `Q`（`Shift+Q` = クラウド管理）や
+    /// 重ねた EDIT はリストビューの子なので、素通しにしないと `F5`（最新の情報に更新）や
     /// `Tab` を打っただけでコマンドが走ってしまう。編集していないとき（フォーカスがリストビュー
     /// 自身）は従来どおり横取りされることも同じ表で押さえる。
     #[test]
@@ -788,19 +788,14 @@ mod tests {
 
         // (フォーカス先, 期待する消費, 説明)
         let cases: &[(HWND, bool, &str)] = &[
-            (
-                edit_hwnd,
-                false,
-                "編集中の EDIT 上では Shift+Q を横取りしない",
-            ),
-            (lv_hwnd, true, "編集していなければ従来どおりクラウド管理へ"),
+            (edit_hwnd, false, "編集中の EDIT 上では F5 を横取りしない"),
+            (lv_hwnd, true, "編集していなければ従来どおり更新へ"),
         ];
         for (focus, expected, why) in cases {
             let provider = RecordingProvider::new();
             provider.set_focus(*focus);
             provider.set_parent(lv_hwnd, main_hwnd);
             provider.set_parent(edit_hwnd, lv_hwnd);
-            provider.press_shift();
             provider.set_window_long_ptr(
                 main_hwnd,
                 GWLP_USERDATA.0,
@@ -811,7 +806,7 @@ mod tests {
             let consumed = unsafe {
                 filter.process_keydown(&key_msg(
                     *focus,
-                    crate::presentation::keyboard::constants::KEY_Q,
+                    windows::Win32::UI::Input::KeyboardAndMouse::VK_F5.0,
                 ))
             };
             assert_eq!(consumed, *expected, "{why}");
@@ -822,7 +817,7 @@ mod tests {
     /// ツリーのインラインリネーム（#1050）中も同じく一切横取りしない。
     ///
     /// EDIT はツリービューの子として重なる。リストビューだけを見ていると、ツリーで名前を
-    /// 打っている最中の `Q` がクラウド管理ダイアログを開いてしまう。
+    /// 打っている最中の `F1`（フォーカス非依存コマンド）がヘルプを開いてしまう。
     #[test]
     fn tree_inline_rename_edit_passes_every_key_through() {
         use crate::tests::mocks::MockTreeView;
@@ -842,20 +837,15 @@ mod tests {
             (
                 edit_hwnd,
                 false,
-                "ツリーで編集中の EDIT 上では Shift+Q を横取りしない",
+                "ツリーで編集中の EDIT 上では F1 を横取りしない",
             ),
-            (
-                tree_hwnd,
-                true,
-                "編集していなければ従来どおりクラウド管理へ",
-            ),
+            (tree_hwnd, true, "編集していなければ従来どおりヘルプへ"),
         ];
         for (focus, expected, why) in cases {
             let provider = RecordingProvider::new();
             provider.set_focus(*focus);
             provider.set_parent(tree_hwnd, main_hwnd);
             provider.set_parent(edit_hwnd, tree_hwnd);
-            provider.press_shift();
             provider.set_window_long_ptr(
                 main_hwnd,
                 GWLP_USERDATA.0,
@@ -866,7 +856,7 @@ mod tests {
             let consumed = unsafe {
                 filter.process_keydown(&key_msg(
                     *focus,
-                    crate::presentation::keyboard::constants::KEY_Q,
+                    windows::Win32::UI::Input::KeyboardAndMouse::VK_F1.0,
                 ))
             };
             assert_eq!(consumed, *expected, "{why}");
