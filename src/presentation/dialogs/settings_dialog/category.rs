@@ -40,6 +40,7 @@ pub mod panel_attention;
 pub mod panel_bookmark;
 pub mod panel_box;
 pub mod panel_cloud;
+pub mod panel_command_bar;
 pub mod panel_config_list;
 pub mod panel_confirm_before;
 pub mod panel_diff;
@@ -534,6 +535,16 @@ pub const CATEGORIES: &[CategorySpec] = &[
             panel_keybindings::create(hwnd, font, dpi, deps.config)
         }),
     },
+    // コマンドバー（#2605）。`[command_bar]`（#2604）の並びの編集。帯の見た目の話だが、
+    // キーバインドと同じく「コマンドをどこから呼べるようにするか」を決める場所なのでここに置く。
+    CategorySpec {
+        id: "command-bar",
+        i18n_key: "dialog-settings-category-command-bar",
+        parent: Some("customize"),
+        make_panel: Some(|hwnd, font, dpi, deps| {
+            panel_command_bar::create(hwnd, font, dpi, deps.config)
+        }),
+    },
     // ── 詳細設定（#2809。#2588 の案で末尾は「詳細設定」） ─────────────────
     //
     // 専用パネルの無い config のキーを 1 つずつ編集する about:config 風の一覧。専用パネルの
@@ -563,8 +574,8 @@ fn has_children(id: &str) -> bool {
 
 /// `index` のノードが属するルートグループの index（ルート自身なら `index`）。
 ///
-/// ツリーは「選択中のグループだけ展開」する（#2589）。全部を開くと 14 グループ・37 リーフで
-/// 51 行になり、高さ ~446px のツリーに収まらない。選択が変わるたびにこの関数でルートを引き、
+/// ツリーは「選択中のグループだけ展開」する（#2589）。全部を開くと 14 グループ・38 リーフで
+/// 52 行になり、高さ ~446px のツリーに収まらない。選択が変わるたびにこの関数でルートを引き、
 /// それ以外のルートを畳む。範囲外の `index` はそのまま返す。
 pub fn root_of(index: usize) -> usize {
     let mut current = index;
@@ -805,7 +816,7 @@ mod tests {
                 "external-apps",
                 &["open", "editor", "viewer", "diff", "user-commands"],
             ),
-            ("customize", &["keybindings"]),
+            ("customize", &["keybindings", "command-bar"]),
             ("advanced", &["config-list"]),
         ];
         let actual: Vec<(&str, Option<&str>)> =

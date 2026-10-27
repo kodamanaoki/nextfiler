@@ -331,8 +331,8 @@ pub const CATALOG: &[ConfigKeySpec] = &[
     boolean("columns.auto_hide")
         .effective(|c| c.auto_hide_columns_enabled().to_string())
         .owner("list"),
-    literal("command_bar.primary"),
-    literal("command_bar.overflow"),
+    literal("command_bar.primary").owner("command-bar"),
+    literal("command_bar.overflow").owner("command-bar"),
     boolean("preview.advance_across_folders")
         .effective(|c| c.preview_advance_across_folders().to_string())
         .owner("preview"),
@@ -1208,6 +1208,13 @@ mod tests {
     ///
     /// 見本は 2 通り（真偽・最小/最大・先頭/末尾の候補）で試す。1 通りだと、パネルが書いた
     /// 値とたまたま同じ見本のキーが「書かない」に見える。
+    /// 編集したときだけ自分のキーを書くパネル。何も触らずに `write_to_config` しても値が
+    /// 変わらないので、実測では「書かない」に見える。書くキーを別のパネルが持つこと
+    /// （上の向きの検査）はこの表に関係なく測る。
+    ///
+    /// - `command-bar`（#2605）: 無変更なら `[command_bar]` を書かない（`panel_command_bar.rs`）。
+    const WRITES_ONLY_WHEN_EDITED: &[&str] = &["command-bar"];
+
     #[test]
     fn panel_owned_keys_match_what_panels_write() {
         use crate::domain::config::key_value::{get, to_value};
@@ -1259,6 +1266,9 @@ mod tests {
                 .collect();
             for key in written.difference(&declared) {
                 problems.push(format!("'{id}' のパネルは '{key}' を書くが owner が違う"));
+            }
+            if WRITES_ONLY_WHEN_EDITED.contains(id) {
+                continue;
             }
             for key in declared.difference(written) {
                 problems.push(format!("'{key}' の owner は '{id}' だがパネルは書かない"));
