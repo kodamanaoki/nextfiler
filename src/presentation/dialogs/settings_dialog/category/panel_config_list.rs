@@ -63,6 +63,7 @@ const CB_RESETCONTENT: u32 = 0x014B;
 const CB_ADDSTRING: u32 = 0x0143;
 const CB_GETCURSEL: u32 = 0x0147;
 const CB_SETCURSEL: u32 = 0x014E;
+const CBN_SELCHANGE: u32 = 1;
 
 /// (id, x, y, w, h) の 96 DPI 基準レイアウト。パネル領域は 520×446（`settings_dialog/layout.rs`）。
 ///
@@ -101,6 +102,12 @@ pub struct ConfigListPanel {
     shown: RefCell<Vec<&'static ConfigKeySpec>>,
     /// 一覧の組み直し・行の更新中。それが起こす `LVN_ITEMCHANGED` を無視する。
     repopulating: Cell<bool>,
+    /// 値の欄を利用者が変えたが、まだ［適用］していない。
+    ///
+    /// 値の欄で Enter を押すとダイアログの既定ボタン（OK）が走る。［適用］を押す前の入力が
+    /// そこで黙って捨てられないよう、OK の書き戻しでこれを適用してから書く
+    /// （[`write_to_config`](SettingsPanel::write_to_config)）。
+    pending: Cell<bool>,
 }
 
 /// 設定一覧パネルのコントロールを生成する。
@@ -110,6 +117,15 @@ pub fn create(
     dpi: u32,
     config: &Config,
 ) -> anyhow::Result<Box<dyn SettingsPanel>> {
+    Ok(Box::new(build(parent, h_font, dpi, config)?))
+}
+
+fn build(
+    parent: HWND,
+    h_font: HFONT,
+    dpi: u32,
+    config: &Config,
+) -> anyhow::Result<ConfigListPanel> {
     unsafe {
         let icce = INITCOMMONCONTROLSEX {
             dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
@@ -205,9 +221,10 @@ pub fn create(
         draft: RefCell::new(ConfigDraft::new(config.clone())),
         shown: RefCell::new(Vec::new()),
         repopulating: Cell::new(false),
+        pending: Cell::new(false),
     };
     panel.populate(None);
-    Ok(Box::new(panel))
+    Ok(panel)
 }
 
 impl ConfigListPanel {
@@ -354,8 +371,14 @@ impl ConfigListPanel {
         }
     }
 
-    /// 選んだキーに合わせて、編集欄・ボタン・ヒントを更新する。
+    /// 選んだキーに合わせて、編集欄・ボタン・ヒントを更新する。値の欄を入れ直すので、
+    /// ［適用］していない入力は捨てる（行を選び直したら、前の行の入力は持ち越さない）。
     fn refresh_editor(&self) {
+        self.fill_editor();
+        self.pending.set(false);
+    }
+
+    fn fill_editor(&self) {
         self.set_text(ID_CL_MESSAGE, "");
         let Some(spec) = self.selected_spec() else {
             self.set_text(ID_CL_KEY, "");
@@ -516,6 +539,19 @@ impl SettingsPanel for ConfigListPanel {
     }
 
     fn write_to_config(&self, config: &mut Config) {
+        if self.pending.get()
+            && let Some(spec) = self.selected_spec()
+            && let Some(text) = self.input_text(spec)
+        {
+            let result = parse_input(spec, &text)
+                .and_then(|value| self.draft.borrow_mut().apply(spec.key, Some(value)));
+            if let Err(rejection) = result {
+                log::warn!(
+                    "設定一覧: 適用していない '{}' の入力を受け付けませんでした: {rejection:?}",
+                    spec.key
+                );
+            }
+        }
         self.draft.borrow().write(config);
     }
 
@@ -566,6 +602,8 @@ impl SettingsPanel for ConfigListPanel {
             ID_CL_BTN_APPLY if code == BN_CLICKED => self.handle_apply(),
             ID_CL_BTN_RESET if code == BN_CLICKED => self.handle_reset(),
             ID_CL_BTN_OPEN if code == BN_CLICKED => self.handle_open(window),
+            ID_CL_EDIT if code == EN_CHANGE => self.pending.set(true),
+            ID_CL_COMBO if code == CBN_SELCHANGE => self.pending.set(true),
             // 値の入力欄・コンボ・ボタンのほかの通知は何もしない（自分の id なので処理済み）。
             ID_CL_EDIT | ID_CL_COMBO | ID_CL_BTN_APPLY | ID_CL_BTN_RESET | ID_CL_BTN_OPEN => {}
             _ => return false,
@@ -587,6 +625,7 @@ impl SettingsPanel for ConfigListPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::presentation::dialogs::settings_dialog::panel::test_support::PanelHost;
 
     /// 配置がパネルの枠（520×446）からはみ出さない。
     #[test]
@@ -596,5 +635,76 @@ mod tests {
             assert!(y + height <= 446, "id={id} が下へはみ出す");
         }
         assert!(COLUMN_WIDTHS.iter().sum::<i32>() <= 488 - 20);
+    }
+
+    const TIMEOUT: &str = "network.reachability_timeout_ms";
+
+    fn timeout_of(config: &Config) -> Option<u32> {
+        config
+            .network
+            .as_ref()
+            .and_then(|n| n.reachability_timeout_ms)
+    }
+
+    /// 実物のコントロールでパネルを作り、`key` の行を選んだ状態にする。
+    fn panel_with_selected(host: &PanelHost, key: &str) -> ConfigListPanel {
+        let panel = build(host.container(), HFONT::default(), 96, &Config::default()).unwrap();
+        let row = panel
+            .shown
+            .borrow()
+            .iter()
+            .position(|spec| spec.key == key)
+            .unwrap();
+        panel.select_row(row);
+        panel.refresh_editor();
+        panel
+    }
+
+    fn type_into_value(panel: &ConfigListPanel, text: &str) {
+        let text = wide(text);
+        unsafe {
+            let _ = SetWindowTextW(panel.edit, PCWSTR(text.as_ptr()));
+        }
+        // 利用者の入力なら EN_CHANGE が転送されて届く。
+        panel.on_command(panel.container, ID_CL_EDIT, EN_CHANGE);
+    }
+
+    /// 値の欄に入れて［適用］せずに OK（値の欄の Enter は既定ボタンの OK）を押しても、入力が
+    /// 捨てられずに書かれる。
+    #[test]
+    fn an_unapplied_input_is_written_on_ok() {
+        let host = PanelHost::visible();
+        let panel = panel_with_selected(&host, TIMEOUT);
+        type_into_value(&panel, "1500");
+
+        let mut config = Config::default();
+        panel.write_to_config(&mut config);
+        assert_eq!(timeout_of(&config), Some(1500));
+    }
+
+    /// 行を選び直したら、前の行の未適用の入力は持ち越さない。プログラムが値の欄を入れ直した
+    /// だけでも書かない（未適用の印は利用者の入力でだけ立つ）。
+    #[test]
+    fn selecting_another_row_drops_the_unapplied_input() {
+        let host = PanelHost::visible();
+        let panel = panel_with_selected(&host, TIMEOUT);
+        type_into_value(&panel, "1500");
+        panel.refresh_editor();
+
+        let mut config = Config::default();
+        panel.write_to_config(&mut config);
+        assert_eq!(timeout_of(&config), None);
+    }
+
+    /// 受け付けない未適用の入力は、OK で書かれない（ほかの編集は書かれる）。
+    #[test]
+    fn a_rejected_unapplied_input_is_not_written_on_ok() {
+        let host = PanelHost::visible();
+        let panel = panel_with_selected(&host, TIMEOUT);
+        type_into_value(&panel, "abc");
+
+        let mut config = Config::default();
+        panel.write_to_config(&mut config);
+        assert_eq!(timeout_of(&config), None);
     }
 }
