@@ -528,7 +528,7 @@ mod migemo_wiring_tests {
         state
     }
 
-    /// 入口 1: 順方向の走査（`Ctrl+[A-Z]` の初回ジャンプ・次項目サーチ）。
+    /// 入口 1: 順方向の走査（`Shift+[A-Z]` の初回ジャンプ・次項目サーチ）。
     #[test]
     fn forward_scan_finds_japanese_name_by_romaji() {
         let mut state = state_with_japanese_names();
@@ -542,7 +542,7 @@ mod migemo_wiring_tests {
         );
     }
 
-    /// 入口 2: 逆方向の走査（`Shift+Ctrl+[A-Z]`）。
+    /// 入口 2: 逆方向の走査（`Ctrl+Shift+[A-Z]`）。
     #[test]
     fn backward_scan_finds_japanese_name_by_romaji() {
         let mut state = state_with_japanese_names();
@@ -559,7 +559,7 @@ mod migemo_wiring_tests {
     /// 入口 3: 検索開始時の「現在の項目が既に該当するか」。
     ///
     /// 該当していれば**次**のマッチへ進む。ここだけ `starts_with` のままだと、
-    /// カーソルが既に「決算資料.xlsx」にある状態で `Ctrl+K` を押しても先頭から探し直し、
+    /// カーソルが既に「決算資料.xlsx」にある状態で `Shift+K` を押しても先頭から探し直し、
     /// 同じ行に留まる（同じキーをもう一度押して初めて動く）。
     ///
     /// 該当を **2 件**置いて 1 件目にカーソルを乗せるのがこのテストの肝。1 件しか無いと
@@ -591,14 +591,14 @@ mod migemo_wiring_tests {
             .expect("一覧がある")
             .set_selected_item(1);
 
-        // `Ctrl+K`。`k` は「決算(けっさん)」の読みの 1 文字目。
+        // `Shift+K`。`k` は「決算(けっさん)」の読みの 1 文字目。
         KeyboardHandler::handle_search(
             &mut state,
             HWND::default(),
             Chord {
                 key: b'K' as u16,
-                ctrl: true,
-                shift: false,
+                ctrl: false,
+                shift: true,
                 alt: false,
             },
             true,
@@ -616,15 +616,15 @@ mod migemo_wiring_tests {
         );
     }
 
-    /// 通常のキー入力経路で `Ctrl+K` → `essan` と打つ。
+    /// 通常のキー入力経路で `Shift+K` → `essan` と打つ。
     fn type_kessan(state: &mut WindowState) {
         KeyboardHandler::handle_search(
             state,
             HWND::default(),
             Chord {
                 key: b'K' as u16,
-                ctrl: true,
-                shift: false,
+                ctrl: false,
+                shift: true,
                 alt: false,
             },
             true,
@@ -1368,15 +1368,20 @@ mod isearch_action_tests {
         binding::Modifiers { ctrl, shift, alt }
     }
 
-    /// 既定設定（forward=Ctrl / backward=Ctrl+Shift）での振る舞い。
+    /// 既定設定（#2585 から forward=Shift / backward=Ctrl+Shift）と `forward = "Ctrl"` 明示での振る舞い。
     #[test]
     fn isearch_action_follows_keys() {
         let default_keys = IncrementalSearchKeys::default();
 
         assert_eq!(
-            isearch_action(chord(KEY_K, true, false, false), default_keys, false, true),
+            isearch_action(chord(KEY_K, false, true, false), default_keys, false, true),
             IsearchAction::Forward,
-            "既定の Ctrl+K は正方向起動"
+            "既定の Shift+K は正方向起動"
+        );
+        assert_eq!(
+            isearch_action(chord(KEY_K, true, false, false), default_keys, false, true),
+            IsearchAction::None,
+            "既定の Ctrl+K はもう起動キーでない（束縛へ渡す）"
         );
         assert_eq!(
             isearch_action(chord(KEY_K, true, true, false), default_keys, false, true),
@@ -1395,8 +1400,24 @@ mod isearch_action_tests {
         );
         assert_eq!(
             isearch_action(chord(KEY_K, false, true, false), default_keys, true, true),
+            IsearchAction::Forward,
+            "既定の検索中の Shift+K は起動キーそのもの（同じ文字なら次の候補、違えばやり直し）"
+        );
+
+        // `forward = "Ctrl"` を明示した利用者（#2585 より前の既定）。
+        let ctrl_keys = IncrementalSearchKeys {
+            forward: Some(modifiers(true, false, false)),
+            backward: Some(modifiers(true, true, false)),
+        };
+        assert_eq!(
+            isearch_action(chord(KEY_K, true, false, false), ctrl_keys, false, true),
+            IsearchAction::Forward,
+            "Ctrl 設定では Ctrl+K が正方向起動"
+        );
+        assert_eq!(
+            isearch_action(chord(KEY_K, false, true, false), ctrl_keys, true, true),
             IsearchAction::Append,
-            "検索中の Shift+K も追加（Shift だけなら Ctrl/Alt を伴わない）"
+            "Ctrl 設定の検索中の Shift+K は追加（Shift だけなら Ctrl/Alt を伴わない）"
         );
         assert_eq!(
             isearch_action(chord(KEY_K, false, false, false), default_keys, false, true),
@@ -1460,6 +1481,9 @@ mod search_ops_action_tests {
 
     #[test]
     fn isearch_action_in_search_ops_table() {
+        // 既定は #2585 から正方向 `Shift`。`Shift+Space`（マークサーチ）が起動キーと衝突しないのは
+        // `Space` が英字でなく、この表が英字の判定より先に引かれるから——下の `Shift+Space` の行が
+        // その固定になる。
         let keys = IncrementalSearchKeys::default();
         let cases: &[(u16, bool, bool, bool, IsearchAction, &str)] = &[
             (
@@ -1737,8 +1761,8 @@ mod search_ops_tests {
             .expect("一覧がある")
             .toggle_selection(0);
 
-        // Ctrl+X で検索開始 → Shift+Space でマークサーチ ON → Ctrl+Space で全マーク。
-        press(&mut state, b'X' as u16, true, false);
+        // Shift+X で検索開始 → Shift+Space でマークサーチ ON → Ctrl+Space で全マーク。
+        press(&mut state, b'X' as u16, false, true);
         press(&mut state, VK_SPACE.0, false, true);
         assert!(
             state.ui.search_state.marked_only(),
@@ -1789,7 +1813,7 @@ mod search_ops_tests {
             .search_state
             .set_match_mode(IncrementalMatchMode::Prefix);
 
-        press(&mut state, b'P' as u16, true, false);
+        press(&mut state, b'P' as u16, false, true);
         assert_eq!(
             state.ui.search_state.last_match_index, None,
             "前提: Prefix では p 始まりが無い"
@@ -1865,7 +1889,7 @@ mod search_ops_tests {
         let mut state = create_test_state();
         seed_list_with_viewport(&mut state, vec![item("alpha.txt"), item("bravo.txt")], 10);
 
-        press(&mut state, b'A' as u16, true, false); // Ctrl+A: 検索開始
+        press(&mut state, b'A' as u16, false, true); // Shift+A: 検索開始
         assert!(state.ui.search_state.is_searching);
 
         press(&mut state, VK_TAB.0, false, false); // Tab: 一致方式を Substring へ
@@ -1875,9 +1899,9 @@ mod search_ops_tests {
             "前提: トグルで Substring になっている"
         );
 
-        // Ctrl+B: クエリが "b" で終わっていないので `start_search` が再度呼ばれ、別文字で
+        // Shift+B: クエリが "b" で終わっていないので `start_search` が再度呼ばれ、別文字で
         // 検索を始め直す。
-        press(&mut state, b'B' as u16, true, false);
+        press(&mut state, b'B' as u16, false, true);
         assert!(state.ui.search_state.is_searching, "検索は継続している");
         assert_eq!(
             state.ui.search_state.match_mode(),
@@ -1923,11 +1947,11 @@ mod search_ops_tests {
         );
 
         // ケース A: トグル後もカーソル行が該当し続けるなら動かさない。
-        press(&mut state, b'K' as u16, true, false);
+        press(&mut state, b'K' as u16, false, true);
         assert_eq!(
             state.ui.search_state.last_match_index,
             Some(0),
-            "前提: Ctrl+K で kite.txt に当たる"
+            "前提: Shift+K で kite.txt に当たる"
         );
 
         press(&mut state, VK_TAB.0, false, false);
@@ -1944,7 +1968,7 @@ mod search_ops_tests {
         SearchController::end_search(&mut state, HWND::default());
 
         // ケース B: トグル後に該当しなくなれば、カーソルの次から順方向に探して移動する。
-        press(&mut state, b'P' as u16, true, false);
+        press(&mut state, b'P' as u16, false, true);
         assert_eq!(
             state.ui.search_state.last_match_index, None,
             "前提: Prefix では p 始まりが無い"

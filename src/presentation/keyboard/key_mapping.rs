@@ -127,7 +127,7 @@ pub fn intercept_pass_through_key(
 /// [`binding::intercept_alt_in_view`] で引く。
 ///
 /// **修飾なしのレーンは `Shift` 押下に依らず引く。** `Shift` まで見て絞ると修飾フォールバックが
-/// 横取りの手前で切れる（`K` だけを割り当てた状態の `Shift+K`）。
+/// 横取りの手前で切れる（`F5` だけを割り当てた状態の `Shift+F5`）。
 ///
 /// **素通し集合のキー（矢印 / `PageUp` / `PageDown`）はここへ来ない。** per-control ハンドラーが
 /// 本関数の手前で [`intercept_pass_through_key`] を引き、完全一致の割当があればそこで横取りし、
@@ -182,8 +182,12 @@ fn should_handle_in_list_view_with(
     } = chord;
 
     // 束縛テーブルに修飾なしの束縛があるコマンドキー。Shift 押下時も引く（修飾フォールバックで
-    // `Shift+K` が `K` へ落ちるため）。
-    if super::binding::intercept_in_view(vkey, scope) {
+    // `Shift+F5` が `F5` へ落ちるため）。
+    //
+    // **`Ctrl`+英字では引かない**（#2585）。`Ctrl`+英字は素の英字へフォールバックしない
+    // （`binding::relaxations`）ので、ここで横取りしても転送先で何も起きず飲み込むだけになる。
+    // `Ctrl`+英字の割当は下の `Ctrl` レーンが拾う。
+    if !(ctrl_pressed && is_alpha) && super::binding::intercept_in_view(vkey, scope) {
         return true;
     }
 
@@ -201,8 +205,9 @@ fn should_handle_in_list_view_with(
 
     // テーブル外の特殊段キー。Omnibar 起動（'/'/':'/'S'）と Esc は dispatch の特殊段で処理する。
     // ここへ「転送先に処理が無いキー」を足すと、未割当のあいだコントロール既定も出ない無反応キーに
-    // なる（#1576 で外した Insert/F4 がその形だった）。
-    if matches!(vkey, KEY_SLASH | KEY_COLON | KEY_S) || vkey == VK_ESCAPE.0 {
+    // なる（#1576 で外した Insert/F4 がその形だった）。Omnibar 起動の 3 キーは特殊段が `Ctrl` 併用を
+    // 見ないので、`Ctrl` 併用では引かない（#2585 で `Ctrl+S` が予約を外れ、無反応キーになるのを防ぐ）。
+    if (!ctrl_pressed && matches!(vkey, KEY_SLASH | KEY_COLON | KEY_S)) || vkey == VK_ESCAPE.0 {
         return true;
     }
 
@@ -376,9 +381,31 @@ mod tests {
             Scope::List,
         ));
 
-        // Ctrl + Alpha (Start search)
+        // Shift + Alpha (Start search, #2585)
         assert!(should_handle_in_list_view(
             KEY_F,
+            false,
+            true,
+            false,
+            true,
+            false,
+            Scope::List,
+        ));
+
+        // Ctrl + Alpha without a binding does not start a search and is not intercepted (#2585)
+        assert!(!should_handle_in_list_view(
+            KEY_F,
+            true,
+            false,
+            false,
+            true,
+            false,
+            Scope::List,
+        ));
+
+        // Ctrl + Alpha with a Ctrl binding (Ctrl+K = registered copy) is intercepted
+        assert!(should_handle_in_list_view(
+            KEY_K,
             true,
             false,
             false,
@@ -675,18 +702,105 @@ mod tests {
             Scope::List,
         ));
 
-        // 既定（forward=Ctrl）では Ctrl+F を横取りする。
+        // 既定（#2585 から forward=Shift）では Shift+F を横取りし、Ctrl+F はしない。
+        let defaults = IncrementalSearchKeys::default();
+        assert!(should_handle_in_list_view_with(
+            Chord {
+                key: KEY_F,
+                ctrl: false,
+                shift: true,
+                alt: false
+            },
+            true,
+            false,
+            defaults,
+            Scope::List,
+        ));
+        assert!(!should_handle_in_list_view_with(
+            Chord {
+                key: KEY_F,
+                ctrl: true,
+                shift: false,
+                alt: false
+            },
+            true,
+            false,
+            defaults,
+            Scope::List,
+        ));
+
+        // `forward = "Ctrl"` を明示した設定では、従来どおり Ctrl+F を横取りする。
+        let ctrl_keys = IncrementalSearchKeys {
+            forward: Some(Modifiers {
+                ctrl: true,
+                shift: false,
+                alt: false,
+            }),
+            backward: None,
+        };
         assert!(should_handle_in_list_view_with(
             Chord {
                 key: KEY_F,
                 ctrl: true,
                 shift: false,
-                alt: false,
+                alt: false
             },
             true,
             false,
-            IncrementalSearchKeys::default(),
+            ctrl_keys,
             Scope::List,
+        ));
+    }
+
+    /// 割り当てていない `Ctrl`+英字は、素の英字に束縛があっても一覧 / ツリーで横取りしない（#2585）。
+    ///
+    /// `Ctrl`+英字は素の英字へフォールバックしない（`binding::relaxations`）ので、修飾なしレーンが
+    /// `Ctrl` 押下中に引かれると、転送先で何も起きずに飲み込むだけになる。`Ctrl+S` も同じで、
+    /// Omnibar の検索モード起動（`S`）は `Ctrl` 併用を見ない。対照として、`Ctrl` レーンに載る
+    /// 既定束縛（`Ctrl+K`）は横取りすることも見る。
+    #[test]
+    fn unbound_ctrl_alpha_is_not_intercepted() {
+        use super::super::binding::{Chord, IncrementalSearchKeys};
+        let ctrl = |key| Chord {
+            key,
+            ctrl: true,
+            shift: false,
+            alt: false,
+        };
+        let plain = |key| Chord {
+            key,
+            ctrl: false,
+            shift: false,
+            alt: false,
+        };
+        let defaults = IncrementalSearchKeys::default();
+        for scope in [Scope::List, Scope::Tree] {
+            for key in [KEY_R, KEY_N, KEY_S] {
+                assert!(
+                    !should_handle_in_list_view_with(ctrl(key), true, false, defaults, scope),
+                    "Ctrl+{} を横取りしている（{scope:?}）",
+                    char::from(key as u8)
+                );
+            }
+            assert!(
+                should_handle_in_list_view_with(ctrl(KEY_K), true, false, defaults, scope),
+                "Ctrl+K（登録フォルダーへコピー）は Ctrl レーンで横取りする（{scope:?}）"
+            );
+        }
+        // 素の英字と `S` は従来どおり横取りする。
+        assert!(should_handle_in_list_view_with(
+            plain(KEY_R),
+            true,
+            false,
+            defaults,
+            Scope::List
+        ));
+        assert!(should_handle_in_list_view_with(
+            plain(KEY_S),
+            true,
+            false,
+            defaults,
+            Scope::List
         ));
     }
 }

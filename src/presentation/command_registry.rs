@@ -1096,7 +1096,7 @@ pub const COMMANDS: &[Command] = &[
     },
     // 場所へ移動（#1425）。Omnibar の `Go` モードを開く。**既定キーは無い**——#1379 の原則 1
     // （空きがあっても配らない）に従い、パレットと `[keybindings]` から呼ぶ。登録フォルダーの
-    // 一覧（`Shift+L`）は管理 UI と転送先の選択を兼ねるので置き換えない。ドライブは必ず 1 台は
+    // 一覧（`Ctrl+B`）は管理 UI と転送先の選択を兼ねるので置き換えない。ドライブは必ず 1 台は
     // あるので `always`。メニューバーには載せない。
     Command {
         id: menu::IDM_NAV_GO_TO_PLACE,
@@ -1175,7 +1175,7 @@ pub const COMMANDS: &[Command] = &[
     },
     // 左右ペインの表示内容の交換（#1393）。同期 2 件と同じくメニューバーには載せず、パレットと
     // `[keybindings]` から実行する。**既定キーは持たない**——Issue 本文の `Ctrl+U` 案は
-    // 「修飾キー + 英字は恒久予約」（#1379 の原則 2）に反し、空きから別のキーを充てることも
+    // #2585 でユーザーコマンドのランチャーが使うことになり、空きから別のキーを充てることも
     // 原則 1（使用頻度で選び、空いているからでは配らない）で採らないと判断した。
     Command {
         id: menu::IDM_PANE_SWAP,
@@ -1568,7 +1568,7 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-clipboard-copy",
         menu_key: Some("menu-clipboard-copy"),
         glyph: Some(glyph::COPY),
-        // キー割り当ては本 Issue の対象外（Ctrl+英字はインクリメンタルサーチ予約, #872）。
+        // キー割り当ては本 Issue の対象外（既定のキーは無い。割り当ては #2587 で検討する）。
         aliases: &["clip-copy", "os-copy"],
         in_palette: true,
         scope: Scope::Any,
@@ -1613,7 +1613,7 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-create-shortcut",
         menu_key: Some("menu-create-shortcut"),
         glyph: Some(glyph::LINK),
-        // 既定のキー割当は持たない（`Ctrl`+英字はインクリメンタルサーチ予約, 単独英字も空きが無い）。
+        // 既定のキー割当は持たない（単独英字も空きが無い。`Ctrl`+英字の割り当ては #2587 で検討する）。
         aliases: &["shortcut", "link", "lnk"],
         in_palette: true,
         scope: Scope::Any,
@@ -1631,7 +1631,7 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-create-link",
         menu_key: Some("menu-create-link"),
         glyph: Some(glyph::LINK),
-        // 既定のキー割当は持たない（`Ctrl`+英字はインクリメンタルサーチ予約, 単独英字も空きが無い）。
+        // 既定のキー割当は持たない（単独英字も空きが無い。`Ctrl`+英字の割り当ては #2587 で検討する）。
         // `link` は `create-shortcut` が先に持っている（#882）ので、ここでは重ねない。
         aliases: &["symlink", "hardlink", "junction", "mklink"],
         in_palette: true,
@@ -1679,8 +1679,8 @@ pub const COMMANDS: &[Command] = &[
         menu_key: Some("menu-copy-parent-path"),
         glyph: Some(glyph::COPY),
         // 既定のキー割当を持たないコマンド（#863）。英字キーは 1 文字あたり単独と `Shift+` の
-        // 2 枠しか無く（`Ctrl`+英字はインクリメンタルサーチ予約）、フルパスと名前のみで
-        // `V` / `Shift+V` を使い切るため、こちらはメニュー / パレット専用にする。
+        // 2 枠しか無く（#863 の当時。`Shift`+英字は #2585 からインクリメンタルサーチの起動）、
+        // フルパスと名前のみで `V` / `Shift+V` を使い切るため、こちらはメニュー / パレット専用にする。
         aliases: &["copy-folder-path", "folder-path", "dir-path"],
         in_palette: true,
         scope: Scope::Any,
@@ -1783,7 +1783,7 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-clipboard-paste",
         menu_key: Some("menu-clipboard-paste"),
         glyph: Some(glyph::PASTE),
-        // キー割り当ては本 Issue の対象外（Ctrl+英字はインクリメンタルサーチ予約, #873）。
+        // キー割り当ては本 Issue の対象外（既定のキーは無い。割り当ては #2587 で検討する）。
         aliases: &["clip-paste", "paste"],
         in_palette: true,
         scope: Scope::Any,
@@ -1799,8 +1799,8 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-paste-into-folder",
         menu_key: Some("menu-paste-into-folder"),
         glyph: Some(glyph::PASTE),
-        // 既定のキー割当は持たない。素の貼り付け自体が既定キーを持たない（`Ctrl`+英字は
-        // インクリメンタルサーチ予約, #872 / #873）うえ、#1379 の原則 1（空いているからと
+        // 既定のキー割当は持たない。素の貼り付け自体が既定キーを持たない（#872 / #873。
+        // `Ctrl`+英字の割り当ては #2587 で検討する）うえ、#1379 の原則 1（空いているからと
         // いって配らない）に照らしても、宛先違いの変種へ単押しの空きを充てる場面ではない。
         // `[keybindings]` の `paste-into-folder` で割り当てられる。
         aliases: &["paste-into", "paste-to-folder"],
@@ -1818,7 +1818,7 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-clipboard-paste-history",
         menu_key: Some("menu-clipboard-paste-history"),
         glyph: Some(glyph::PASTE),
-        // 既定のキー割当は持たない（Ctrl+英字はインクリメンタルサーチ予約, #1379 の方針）。
+        // 既定のキー割当は持たない（#1379 の方針。`Ctrl`+英字の割り当ては #2587 で検討する）。
         aliases: &["paste-history", "clipboard-history"],
         in_palette: true,
         scope: Scope::Any,
@@ -2938,7 +2938,7 @@ pub const COMMANDS: &[Command] = &[
         checked: None,
     },
     // 先頭/末尾へのカーソルジャンプ（#1390）。`Ctrl+Home`/`Ctrl+End` は英字ではないので
-    // `Ctrl`+英字の恒久予約帯に触れない。`Scope::Any` にするのは、束縛側の横取りレーン
+    // インクリメンタルサーチの予約帯に触れない。`Scope::Any` にするのは、束縛側の横取りレーン
     // （`intercept_ctrl_in_view`）がスコープを見ないため——`Scope::List` だけに割り当てると
     // ツリーの `Ctrl+End`（現状は素通しで末尾ノードへ）まで横取りされ未束縛のまま飲み込まれる。
     // ハンドラー側でフォーカス（ツリー/一覧）に応じて振り分ける。
@@ -3139,8 +3139,8 @@ pub const COMMANDS: &[Command] = &[
         enabled: needs_target,
         checked: None,
     },
-    // タブ操作の拡充（#1428）。**どれも既定キーを持たない**——`Ctrl`+英字はインクリメンタル
-    // サーチの恒久予約帯で、`Ctrl+1`〜`Ctrl+3` は修飾フォールバックで表示モード切替が既に
+    // タブ操作の拡充（#1428）。**どれも既定キーを持たない**——`Ctrl`+英字の割り当ては #2587 で
+    // 検討する。`Ctrl+1`〜`Ctrl+3` は修飾フォールバックで表示モード切替が既に
     // 動いている。空いている `Ctrl+4`〜`Ctrl+9` だけを配ると番号と桁がずれるので、#1379 の
     // 「空いていても配らない」に従ってパレットと `[keybindings]` へ委ねる。
     //
@@ -3232,7 +3232,7 @@ pub const COMMANDS: &[Command] = &[
         checked: None,
     },
     // 閉じたタブを開き直す（#1343）。#1428 の 15 個と同じく既定キーは無い——ブラウザー慣習の
-    // `Ctrl+Shift+T` は `Ctrl`+英字の恒久予約帯に当たる。パレットと `[keybindings]` から届く。
+    // `Ctrl+Shift+T` は逆方向のインクリメンタルサーチの起動に予約されている。パレットと `[keybindings]` から届く。
     // `enabled` は `always`（「迷ったら有効にする」）——履歴が空なら実行側が no-op になる。
     Command {
         id: menu::IDM_TAB_REOPEN_CLOSED,
@@ -3248,7 +3248,7 @@ pub const COMMANDS: &[Command] = &[
         checked: None,
     },
     // タブ一覧（#1392）。Omnibar の `Tabs` モードを開く。既定キーは `Ctrl+↓`（履歴の一覧
-    // `Alt+↓` と対。TC の `cm_SrcTabsList` = `Ctrl+Shift+A` は `Ctrl`+英字の恒久予約帯）。
+    // `Alt+↓` と対。TC の `cm_SrcTabsList` = `Ctrl+Shift+A` は逆方向のインクリメンタルサーチの起動に予約されている）。
     // 矢印は素通し集合なので完全一致レーンでだけ横取りされ、単押しの `↓` は一覧のカーソル
     // 移動のまま。`enabled` は `always`——タブが 1 枚でも閉じた記録があれば行はあるし、
     // 無ければ空の一覧が開いて Esc で戻るだけ。メニューバーには載せない。
@@ -3412,7 +3412,7 @@ pub const COMMANDS: &[Command] = &[
         checked: None,
     },
     // アクティブタブのロックのトグル（#1395）。**既定キーは持たない**——タブ操作の拡充
-    // （#1428）と同じ理由で、`Ctrl`+英字の恒久予約帯を避けパレットと `[keybindings]` へ委ねる。
+    // （#1428）と同じ理由で、`Ctrl`+英字の割り当ては #2587 で検討し、パレットと `[keybindings]` へ委ねる。
     // `checked` を持たないのは、`IDM_TAB_*` がメニューバーに 1 つも載らず（#1734）、述語の
     // 読み手（`apply_menu_check`）が居ないため。チェック表示はタブの右クリックメニューが
     // **押したタブ**のロックから直接引く（`TabMenuEffect::is_checked`）。
@@ -5761,7 +5761,7 @@ mod tests {
             (menu::IDM_EDIT_COPY, "C"),
             (menu::IDM_EDIT_MOVE, "M"),
             (menu::IDM_EDIT_DELETE, "D"),
-            (menu::IDM_EDIT_DELETE_PERMANENT, "Shift+D"),
+            (menu::IDM_EDIT_DELETE_PERMANENT, "Ctrl+D"),
             (menu::IDM_EDIT_RENAME, "R"),
             (menu::IDM_DIR_NEW, "K"),
             (menu::IDM_FILE_PROPERTIES, "A"),
@@ -5772,10 +5772,10 @@ mod tests {
             (menu::IDM_NAV_FORWARD, "Alt+→"),
             (menu::IDM_NAV_HISTORY_LIST, "Alt+↓"),
             (menu::IDM_PANE_SYNC_TO_OTHER, "O"),
-            (menu::IDM_PANE_SYNC_FROM_OTHER, "Shift+O"),
+            (menu::IDM_PANE_SYNC_FROM_OTHER, "Ctrl+O"),
             (menu::IDM_PANE_FOCUS_OTHER, "F6"),
             (menu::IDM_HELP_SHORTCUTS, "F1"),
-            (menu::IDM_TOOLS_USER_COMMANDS, "Shift+X"),
+            (menu::IDM_TOOLS_USER_COMMANDS, "Ctrl+U"),
         ];
         for &(id, expected) in previous {
             let label = shortcut_label_in(binding::BINDINGS, id)
@@ -5813,14 +5813,15 @@ mod tests {
     }
 
     /// インクリメンタルサーチの起動修飾に食われたキーは表記から落ちる（#1380 の継承）。
-    /// 起動修飾を `Shift` にすると `Shift+D` は押してもサーチが始まるだけなので、完全削除は
-    /// 表記から `Shift+D` が落ちて `Shift+Delete`（英字でないので食われない）だけが残る。
+    /// 起動修飾を `Ctrl` と明示すると `Ctrl+D` は押してもサーチが始まるだけなので、完全削除は
+    /// 表記から `Ctrl+D` が落ちて `Shift+Delete`（英字でないので食われない）と、退避前の
+    /// `Shift+D`（`LEGACY_SHIFT_FALLBACKS` が戻す。#2585）が残る。
     #[test]
     fn shortcut_label_drops_keys_taken_by_isearch() {
-        let table = effective_table_for(&[], &[], Some("Shift"));
+        let table = effective_table_for(&[], &[], Some("Ctrl"));
         assert_eq!(
             shortcut_label_in(&table, menu::IDM_EDIT_DELETE_PERMANENT),
-            Some("Shift+Delete".to_string())
+            Some("Shift+Delete / Shift+D".to_string())
         );
         assert_eq!(
             shortcut_label_in(&table, menu::IDM_EDIT_DELETE),

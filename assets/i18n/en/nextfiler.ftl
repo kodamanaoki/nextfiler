@@ -1012,7 +1012,6 @@ shortcut-special-isearch-mark-all = Mark all matching items
 shortcut-special-isearch-match-mode = Toggle prefix / substring match
 shortcut-special-isearch-marked-only = Toggle searching marked items only
 shortcut-scope-isearch = during incremental search
-shortcut-special-cloud-manage = Manage cloud connections
 shortcut-special-exit-confirm = Show the exit confirmation dialog
 shortcut-special-word-delete = Delete the previous path segment
 
@@ -2154,7 +2153,7 @@ settings-startup-browse = Browse...
 settings-startup-register-check = Start NextFiler when I sign in to Windows
 settings-startup-tray-check = Close and minimize to the taskbar tray (shows a tray icon)
 settings-startup-hotkey-label = Global hotkey to bring NextFiler to the front
-settings-startup-hotkey-note = Combine with Ctrl or Alt (Shift alone cannot be registered). Press Backspace to clear. The incremental search modifier + letter (Ctrl+letter by default) is reserved.
+settings-startup-hotkey-note = Combine with Ctrl or Alt (Shift alone cannot be registered). Press Backspace to clear. The incremental search modifier + letter (Ctrl+Shift+letter by default) is reserved.
 settings-startup-hotkey-invalid-modifier = Ctrl or Alt is required (Shift alone would steal typing from other apps). This will not be registered.
 settings-startup-hotkey-invalid-reserved = This combination is reserved (incremental search modifier + letter, Alt+F4, ...). This will not be registered.
 settings-startup-hotkey-invalid-key = This key cannot be written to the settings (numpad, symbol keys, ...). This will not be registered.

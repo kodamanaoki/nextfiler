@@ -772,7 +772,7 @@ Omnibar は COMBOBOX のドロップダウンをそのまま使えますが、�
 - 開き方は既存の入口に揃える。ピン留めの行はホームのピン留め一覧と同じ `open_pinned_listing_item`（サービスルートのログイン確認・ドライブのルートの #1350 入場）。それ以外のパスの行は ID ベースのクラウドで未ログインなら `KeyboardHandler::confirm_id_based_login`（アドレス欄の Enter と共有）でログイン確認を挟む。ドライブ行に併記する場所は確定時と同じ `drive_entry_target` で求める（記憶が無効・今そのドライブに居るときはルートなので併記しない）。
 - ペインを移ると畳む（`ModeBinding::Pane`。`Command` / `Tabs` と同じ）。
 - 打鍵の扱いは `CommandInputKeyHandler` を共用する（`Tabs` と同じ）。
-- `Shift+L` の登録フォルダー一覧は管理 UI と転送先の選択を兼ねるので、置き換えずに残す。
+- `Ctrl+B` の登録フォルダー一覧は管理 UI と転送先の選択を兼ねるので、置き換えずに残す。
 
 ### 13.5 範囲外
 

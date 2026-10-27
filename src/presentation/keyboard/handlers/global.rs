@@ -1,7 +1,5 @@
 use super::{KeyHandler, KeyboardStateProvider};
-use crate::presentation::components::menu::IDM_CLOUD_MANAGE;
 use crate::presentation::keyboard::binding;
-use crate::presentation::keyboard::constants::KEY_Q;
 use crate::presentation::windows::main_window::app_message::send_key_event_via;
 use crate::presentation::windows::window_state::WindowState;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -18,24 +16,6 @@ impl GlobalKeyHandler {
     pub fn new(main_hwnd: HWND) -> Self {
         Self { main_hwnd }
     }
-}
-
-/// `Shift+Q` がインクリメンタルサーチの起動キーに重なっているか（#1380）。
-///
-/// グローバル [`binding::isearch_keys`] はプロセスで 1 つの値で、テストから差し替えると並行する他のテストへ漏れるため、
-/// 実効起動修飾 `keys` を引数に取る純関数版で切り出してある。
-fn shift_q_overlaps_isearch_with(
-    shift_pressed: bool,
-    alt_pressed: bool,
-    keys: binding::IncrementalSearchKeys,
-) -> bool {
-    keys.direction(binding::Chord {
-        key: KEY_Q,
-        ctrl: false,
-        shift: shift_pressed,
-        alt: alt_pressed,
-    })
-    .is_some()
 }
 
 /// 打鍵の送り先が一覧（各ペインのアクティブタブ）かツリーなら、その束縛表の scope（#1351）。
@@ -71,38 +51,19 @@ impl KeyHandler for GlobalKeyHandler {
         message: &MSG,
         provider: &dyn KeyboardStateProvider,
     ) -> bool {
-        // Shift+Q → クラウドストレージ接続先の管理ダイアログ。
-        // ただし `Shift+Q` がインクリメンタルサーチの起動キーに重なる設定（#1380）では道を
-        // 譲り、後段の一覧 / ツリーハンドラーへ落としてサーチを起動させる。
-        let shift_pressed = provider.get_key_state(0x10) < 0;
-        let alt_pressed_for_isearch = provider.get_key_state(VK_MENU.0 as i32) < 0;
-        if vkey == KEY_Q
-            && shift_pressed
-            && !ctrl_pressed
-            && !shift_q_overlaps_isearch_with(
-                shift_pressed,
-                alt_pressed_for_isearch,
-                binding::isearch_keys(),
-            )
-        {
-            provider.send_message(
-                self.main_hwnd,
-                WM_COMMAND,
-                WPARAM(IDM_CLOUD_MANAGE),
-                LPARAM(0),
-            );
-            return true;
-        }
+        // かつてはこの手前に `Shift+Q`（クラウド管理）の直書きがあった。#2585 で `Shift`+英字を
+        // インクリメンタルサーチの正方向へ明け渡したので撤去した（コマンドはネットワークメニューと
+        // コマンドパレットに残り、`[keybindings]` で割り当て直せる）。
 
         // 束縛テーブルのうち「テキスト入力中でも効かせる」コマンド（#906 のショートカット一覧）。
-        // 上の `Shift+Q` と違い chord は固定で持たず表から引くので、#41 で再割当しても
-        // 追随する。ここで拾うのは、フォーカス判定より手前でないとアドレスバーや Omnibar の
-        // 各モードで専用ハンドラーに消費され、束縛テーブルまで届かないため。
+        // chord は固定で持たず表から引くので、#41 で再割当しても追随する。ここで拾うのは、
+        // フォーカス判定より手前でないとアドレスバーや Omnibar の各モードで専用ハンドラーに
+        // 消費され、束縛テーブルまで届かないため。
         let chord = binding::Chord {
             key: vkey,
             ctrl: ctrl_pressed,
-            shift: shift_pressed,
-            alt: alt_pressed_for_isearch,
+            shift: provider.get_key_state(0x10) < 0,
+            alt: provider.get_key_state(VK_MENU.0 as i32) < 0,
         };
         // 一覧 / ツリーからの打鍵はそのビューの scope で引き、二段ストロークのプレフィックスには
         // 譲る（#1351。譲らないと `Shift+F1 K` の 1 打目が修飾フォールバックで F1 のヘルプになる）。
@@ -160,7 +121,7 @@ mod tests {
     use super::*;
     use crate::presentation::components::menu::IDM_HELP_SHORTCUTS;
     use crate::presentation::keyboard::constants::{
-        KEY_1, KEY_2, KEY_3, KEY_4, KEY_A, KEY_K, KEY_Z,
+        KEY_1, KEY_2, KEY_3, KEY_4, KEY_A, KEY_K, KEY_Q, KEY_Z,
     };
     use crate::presentation::keyboard::handlers::test_support::{
         Outcome, RecordingProvider, key_msg, outcome_of, test_hwnd,
@@ -212,14 +173,15 @@ mod tests {
         use windows::Win32::UI::Input::KeyboardAndMouse::{VK_F1, VK_F5};
 
         let cases: &[Case] = &[
-            // --- テーブルを経由せず固定コマンドを送るキー ---
+            // --- かつて固定コマンドを送っていたキー ---
             (
                 KEY_Q,
                 false,
                 true,
                 From::Other,
-                Outcome::Command(IDM_CLOUD_MANAGE),
-                "Shift+Q = クラウド管理",
+                Outcome::PassThrough,
+                "Shift+Q は #2585 でクラウド管理の直書きを撤去した（入力欄では大文字の Q、\
+                 一覧ではインクリメンタルサーチの起動キー）",
             ),
             (
                 KEY_Q,
@@ -228,14 +190,6 @@ mod tests {
                 From::Other,
                 Outcome::PassThrough,
                 "単独 Q は束縛テーブル側（登録フォルダートグル）へ落とす",
-            ),
-            (
-                KEY_Q,
-                true,
-                true,
-                From::Other,
-                Outcome::PassThrough,
-                "Ctrl 併用は除外（Ctrl+英字はインクリメンタルサーチの予約）",
             ),
             (
                 VK_F11.0,
@@ -383,16 +337,18 @@ mod tests {
         }
     }
 
-    /// Ctrl+英字はインクリメンタルサーチの予約なので、グローバル段はどの文字も消費しない（#895）。
-    /// `Q` だけは `Shift+Q`（クラウド管理）を持つが、Ctrl 併用時は除外される。
+    /// 修飾 + 英字はグローバル段がどの文字も消費しない（#895）。`Shift`+英字は入力欄の大文字と
+    /// インクリメンタルサーチの起動（#2585）、`Ctrl`+英字は一覧 / ツリーの束縛（`Ctrl` レーン）が
+    /// 受け持つ。グローバル段が拾うのはファンクションキーの許可リストだけ。
     #[test]
-    fn ctrl_alpha_is_never_consumed_globally() {
+    fn modified_alpha_is_never_consumed_globally() {
         for vkey in KEY_A..=KEY_Z {
-            for shift in [false, true] {
+            for (ctrl, shift) in [(true, false), (true, true), (false, true)] {
                 assert_eq!(
-                    press(vkey, true, shift, From::ListView),
+                    press(vkey, ctrl, shift, From::ListView),
                     Outcome::PassThrough,
-                    "Ctrl+{}{} をグローバル段が消費している",
+                    "{}{}{} をグローバル段が消費している",
+                    if ctrl { "Ctrl+" } else { "" },
                     if shift { "Shift+" } else { "" },
                     char::from(vkey as u8)
                 );
@@ -474,40 +430,5 @@ mod tests {
         for from in [From::ListView, From::Other] {
             assert_eq!(press(KEY_4, false, false, from), Outcome::PassThrough);
         }
-    }
-
-    /// `Shift+Q` はインクリメンタルサーチの起動キーに重なる設定（#1380）では道を譲る。
-    ///
-    /// グローバル [`binding::isearch_keys`] を差し替えられないので、判定ヘルパー
-    /// [`shift_q_overlaps_isearch_with`] を直接叩く（実経路は既定設定分だけ [`press`] で見る）。
-    #[test]
-    fn shift_q_yields_to_isearch_when_shift_is_the_modifier() {
-        use crate::presentation::keyboard::binding::{IncrementalSearchKeys, Modifiers};
-
-        let shift_keys = IncrementalSearchKeys {
-            forward: Some(Modifiers {
-                ctrl: false,
-                shift: true,
-                alt: false,
-            }),
-            backward: None,
-        };
-        assert!(
-            shift_q_overlaps_isearch_with(true, false, shift_keys),
-            "Shift 設定では Shift+Q がサーチ起動キーへ重なる"
-        );
-
-        let default_keys = IncrementalSearchKeys::default();
-        assert!(
-            !shift_q_overlaps_isearch_with(true, false, default_keys),
-            "既定設定（forward=Ctrl）では Shift+Q は重ならない"
-        );
-
-        // 既定設定での実経路: 従来どおり Shift+Q はクラウド管理へ送られる。
-        assert_eq!(
-            press(KEY_Q, false, true, From::Other),
-            Outcome::Command(IDM_CLOUD_MANAGE),
-            "既定設定では従来どおり Shift+Q でクラウド管理が開く"
-        );
     }
 }

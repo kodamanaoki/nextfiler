@@ -130,7 +130,7 @@ define_menu_ids! {
     /// コンテキストメニュー・`[keybindings]` から呼ぶ。
     IDM_EDIT_LIFT_CONTENTS;
     IDM_EDIT_DELETE;
-    /// ごみ箱を経由しない恒久削除（#862、`Shift+Delete` / `Shift+D`）。Undo 対象外。
+    /// ごみ箱を経由しない恒久削除（#862、`Shift+Delete` / `Ctrl+D`）。Undo 対象外。
     IDM_EDIT_DELETE_PERMANENT;
     IDM_EDIT_RENAME;
     IDM_EDIT_SELECT_ALL;
@@ -464,9 +464,9 @@ define_menu_ids! {
     /// `^`（CARET）: カレントフォルダーをピン留めにトグル（#657）。`Q`=登録フォルダーと対。
     /// リスト選択項目の [`IDM_TOGGLE_PINNED_ITEM`] とは別（カレント自身が対象）。
     IDM_PIN_FOLDER;
-    /// `Shift+C`: 選択項目を登録フォルダーへコピー転送。
+    /// `Ctrl+K`: 選択項目を登録フォルダーへコピー転送。
     IDM_TRANSFER_REGISTERED_COPY;
-    /// `Shift+M`: 選択項目を登録フォルダーへ移動転送。
+    /// `Ctrl+M`: 選択項目を登録フォルダーへ移動転送。
     IDM_TRANSFER_REGISTERED_MOVE;
     /// 選択項目を登録フォルダーの階層メニュー（カスケード宛先メニュー, #1359）で選んだ
     /// フォルダーへコピー転送。既定キーなし（パレット・`[keybindings]` の名前指定・
@@ -540,7 +540,7 @@ define_menu_ids! {
 
     // -- タブ操作の拡充（#1428）--
     //
-    // どれも既定キーを持たない。`Ctrl`+英字はインクリメンタルサーチの恒久予約帯で、
+    // どれも既定キーを持たない（`Ctrl`+英字の割り当ては #2587 で検討する）。
     // `Ctrl+1`〜`Ctrl+3` は修飾フォールバックで表示モード切替（単一 / 2 ペイン / ツリー）が
     // 既に動いている（`ctrl_fallback_preserves_non_alpha_commands` が固定している旧 dispatch
     // 互換）。空いている `Ctrl+4`〜`Ctrl+9` だけを配ると番号と桁がずれるので、#1379 の
@@ -705,7 +705,7 @@ define_menu_ids! {
     /// `O`: 逆ペインをアクティブペインのパスへ合わせる（#869）。2 ペイン表示時のみ有効で、
     /// 遷移は通常のナビゲーション（履歴に積む）として行い、フォーカスとアクティブペインは動かさない。
     IDM_PANE_SYNC_TO_OTHER;
-    /// `Shift+O`: アクティブペインを逆ペインのパスへ合わせる（#869）。
+    /// `Ctrl+O`: アクティブペインを逆ペインのパスへ合わせる（#869）。
     /// [`IDM_PANE_SYNC_TO_OTHER`] の逆方向。
     IDM_PANE_SYNC_FROM_OTHER;
     /// 左右ペインの表示内容を交換する（#1393、Total Commander の `cm_Exchange` 相当）。
@@ -918,7 +918,7 @@ define_menu_ids! {
     /// 既定キーは持たない（メニューとコマンドパレットから起動）。
     IDM_TOOLS_EXPORT_LIST;
 
-    /// ユーザー定義外部コマンドのランチャーを開く（#867、`Shift+X`）。設定
+    /// ユーザー定義外部コマンドのランチャーを開く（#867、`Ctrl+U`）。設定
     /// `[[user_commands]]` に登録した外部ツールをカーソル位置のポップアップに並べ、選んだ
     /// ものを選択ファイル（マクロ展開）を引数にして起動する。個々の登録は固定 id を持てない
     /// ため、ポップアップの項目は動的帯（[`USER_CMD_FIRST`]）で振る。登録 0 件のときは

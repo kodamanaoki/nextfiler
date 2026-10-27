@@ -880,7 +880,7 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | `image_rotate_controller.rs` | 画像ファイルそのものの回転（#2016）のコマンド本体。対象と場所の確認、無劣化だけの回転ジョブの投入（履歴は `ForwardBulkChange` で回せた分だけ）、完了時の件数と再エンコードの確認 |
 | `file_verify_controller.rs` / `duplicate_finder_controller.rs` / `folder_size_controller.rs` | ファイル検証（#643 / #1240）、重複ファイル検索（#879）、フォルダーサイズのオンデマンド計算（#39）のコマンド本体と結果の反映 |
 | `diff_controller.rs` / `remote_edit_controller.rs` | 差分ツールで比較（#1382）と、リモートファイルの編集（#1458、`E` の非ローカル分岐）のコマンド本体 |
-| `user_command_controller.rs`     | ユーザー定義外部コマンド（ランチャー）の起動（#867、`Shift+X`） |
+| `user_command_controller.rs`     | ユーザー定義外部コマンド（ランチャー）の起動（#867、`Ctrl+U`） |
 | `tag_controller.rs`              | ファイルタグの付与/解除と、タグ定義の管理ダイアログの起動（#641 / #1317） |
 | `transfer_report_controller.rs`  | 転送で運ばれなかった項目を完了時にまとめて見せ、選んだぶんを再投入する（#1904） |
 | `command_sequence_controller.rs` / `key_prefix_controller.rs` | 内蔵コマンドの列の逐次実行（#1536）と、二段ストローク（`"X K" = "コマンド"`）の 1 打目を受けてから 2 打目を待つあいだの状態（#1351） |

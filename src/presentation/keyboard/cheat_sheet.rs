@@ -14,8 +14,8 @@
 //!    再割当しても、一覧は何もせずに追随する。表示名は Command ID から
 //!    [`command_registry`] を引く（#876 の単一レジストリ）。
 //! 2. **[`SPECIAL_KEYS`]**（手書き）— 束縛テーブルに載らないキー。`/` `:` `S` のモード起動、
-//!    `Enter` / `Esc` / `Tab` / `Backspace`、[`GlobalKeyHandler`](super::handlers::global) が
-//!    固定で処理する `Shift+Q`、ツリー自身の既定である `↑` `↓` `←` `→`。**どこにも表として
+//!    `Enter` / `Esc` / `Tab` / `Backspace`、ツリー自身の既定である `↑` `↓` `←` `→`
+//!    （[`GlobalKeyHandler`](super::handlers::global) が固定で処理していた `Shift+Q` は #2585 で撤去）。**どこにも表として
 //!    存在しない**ため、ここが唯一の掲載元になる。
 //! 3. **インクリメンタルサーチの行**（[`isearch_entries`]）— 起動修飾が `[incremental_search]`
 //!    （#1380）で変わるので、手書きせず実効値から組み立てる。
@@ -27,7 +27,7 @@
 //! [`command_registry`]: crate::presentation::command_registry
 
 use super::binding::{self, Category, Chord, IncrementalSearchKeys, Modifiers, Scope, parse};
-use super::constants::{KEY_A, KEY_COLON, KEY_Q, KEY_S, KEY_SLASH, KEY_Z};
+use super::constants::{KEY_A, KEY_COLON, KEY_S, KEY_SLASH, KEY_Z};
 use crate::infrastructure::i18n::{tr, tr_args};
 use crate::presentation::command_registry;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -260,13 +260,6 @@ const SPECIAL_KEYS: &[SpecialKey] = &[
     // 表記を [`isearch_entries`] が実効値から組み立て、この直後（`:` の行の後）へ差し込む。
     sk(
         Category::Misc,
-        "Shift+Q",
-        "shortcut-special-cloud-manage",
-        None,
-        &[g(KEY_Q, false, true)],
-    ),
-    sk(
-        Category::Misc,
         "Escape",
         "shortcut-special-exit-confirm",
         None,
@@ -301,7 +294,7 @@ fn build_with(keys: IncrementalSearchKeys) -> Vec<ShortcutCategory> {
                 .flat_map(bound_entries)
                 .collect();
             for s in SPECIAL_KEYS.iter().filter(|s| s.category == category) {
-                // 起動修飾がこのキーに重なる設定（`Shift` を選んだときの `Shift+Q` など）では、
+                // 起動修飾がこのキーに重なる設定（`guards` に挙げた chord が起動キーになる設定）では、
                 // そのキーを押すとサーチが始まるので行を出さない。
                 if s.guards
                     .iter()
@@ -616,8 +609,8 @@ mod tests {
 
     /// インクリメンタルサーチの行は起動修飾の実効値に追随する（#1380）。
     ///
-    /// 既定は従来どおりの表記、`Alt` / `Alt+Shift` ではその表記、割り当てなしの方向は行ごと
-    /// 消える。`Shift` を起動修飾にすると、押すとサーチが始まる `Shift+Q` の行も消える。
+    /// 既定（#2585 から正方向 `Shift`）、`Alt` / `Alt+Shift` ではその表記、割り当てなしの方向は
+    /// 行ごと消える。かつての `Shift+Q`（クラウド管理）の行は #2585 で撤去したので、どの設定でも出ない。
     #[test]
     fn isearch_rows_follow_settings() {
         crate::tests::i18n::init_i18n();
@@ -633,16 +626,21 @@ mod tests {
         let m = |ctrl, shift, alt| Some(Modifiers { ctrl, shift, alt });
         const FWD: &str = "shortcut-special-incremental-search";
         const BACK: &str = "shortcut-special-incremental-search-back";
-        const CLOUD: &str = "shortcut-special-cloud-manage";
         const MARK_ALL: &str = "shortcut-special-isearch-mark-all";
         const MATCH_MODE: &str = "shortcut-special-isearch-match-mode";
         const MARKED_ONLY: &str = "shortcut-special-isearch-marked-only";
         const MOVE: &str = "shortcut-special-isearch-move";
 
         let sheet = build_with(IncrementalSearchKeys::default());
-        assert_eq!(keys_of(&sheet, FWD), ["Ctrl+A 〜 Ctrl+Z"]);
+        assert_eq!(keys_of(&sheet, FWD), ["Shift+A 〜 Shift+Z"]);
         assert_eq!(keys_of(&sheet, BACK), ["Ctrl+Shift+A 〜 Ctrl+Shift+Z"]);
-        assert_eq!(keys_of(&sheet, CLOUD), ["Shift+Q"]);
+        assert!(
+            sheet
+                .iter()
+                .flat_map(|c| c.entries.iter())
+                .all(|e| e.keys != "Shift+Q"),
+            "Shift+Q（クラウド管理）の行は #2585 で撤去した"
+        );
         // 検索中だけの操作（#2293）。`keyboard/search.rs` の `search_ops_action` と同じ chord。
         assert_eq!(keys_of(&sheet, MARK_ALL), ["Ctrl+Space"]);
         assert_eq!(keys_of(&sheet, MATCH_MODE), ["Tab"]);
@@ -667,16 +665,13 @@ mod tests {
             "サーチが始まらない設定では検索中の操作の行も出さない（#2293）"
         );
 
+        // `forward = "Ctrl"` を明示した利用者（#2585 より前の既定）。
         let sheet = build_with(IncrementalSearchKeys {
-            forward: m(false, true, false),
+            forward: m(true, false, false),
             backward: None,
         });
-        assert_eq!(keys_of(&sheet, FWD), ["Shift+A 〜 Shift+Z"]);
+        assert_eq!(keys_of(&sheet, FWD), ["Ctrl+A 〜 Ctrl+Z"]);
         assert!(keys_of(&sheet, BACK).is_empty());
-        assert!(
-            keys_of(&sheet, CLOUD).is_empty(),
-            "Shift 起動修飾では Shift+Q の行を出さない"
-        );
     }
 
     /// [`SPECIAL_KEYS`] のカテゴリはすべて [`Category::ALL`] に載っている（＝行が消えない）。

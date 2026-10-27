@@ -1009,7 +1009,6 @@ shortcut-special-isearch-mark-all = 一致する項目をすべてマーク
 shortcut-special-isearch-match-mode = 前方一致 / 部分一致を切り替え
 shortcut-special-isearch-marked-only = マークした項目だけを対象にする（切り替え）
 shortcut-scope-isearch = インクリメンタルサーチ中
-shortcut-special-cloud-manage = クラウド接続の管理
 shortcut-special-exit-confirm = 終了確認ダイアログを表示
 shortcut-special-word-delete = 直前のパスセグメントを削除
 
@@ -2141,7 +2140,7 @@ settings-startup-browse = 参照...
 settings-startup-register-check = Windows へのサインイン時に NextFiler を起動する
 settings-startup-tray-check = 閉じる・最小化でタスクトレイに格納する（トレイアイコンを表示）
 settings-startup-hotkey-label = 前面化するグローバルホットキー
-settings-startup-hotkey-note = Ctrl または Alt と組み合わせます（Shift だけでは登録できません）。Backspace で解除します。インクリメンタルサーチの修飾キー＋英字（既定は Ctrl+英字）は使えません。
+settings-startup-hotkey-note = Ctrl または Alt と組み合わせます（Shift だけでは登録できません）。Backspace で解除します。インクリメンタルサーチの修飾キー＋英字（既定では Ctrl+Shift+英字）は使えません。
 settings-startup-hotkey-invalid-modifier = Ctrl または Alt が必要です（Shift だけでは他のアプリの文字入力を奪います）。このままでは登録されません。
 settings-startup-hotkey-invalid-reserved = この組み合わせは予約されています（インクリメンタルサーチの修飾キー＋英字・Alt+F4 など）。このままでは登録されません。
 settings-startup-hotkey-invalid-key = このキーは設定に書けません（テンキー・記号キーなど）。このままでは登録されません。

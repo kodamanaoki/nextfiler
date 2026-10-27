@@ -462,7 +462,7 @@ mod tests {
         let config = AppConfig {
             resident: Some(ResidentConfig {
                 tray: None,
-                hotkey: Some("Ctrl+E".to_string()),
+                hotkey: Some("Ctrl+Shift+E".to_string()),
             }),
             ..Default::default()
         };
@@ -470,7 +470,7 @@ mod tests {
         assert_eq!(
             failures,
             vec![ApplyFailure::HotkeyInvalid {
-                value: "Ctrl+E".to_string(),
+                value: "Ctrl+Shift+E".to_string(),
                 reason: HotkeyRejection::Reserved,
             }]
         );

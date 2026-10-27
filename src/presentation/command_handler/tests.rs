@@ -777,7 +777,7 @@ fn pane_sync_to_other_navigates_the_other_pane_to_the_active_path() {
     );
 }
 
-/// `Shift+O`（[`menu::IDM_PANE_SYNC_FROM_OTHER`]）は逆方向で、アクティブペインが逆ペインの
+/// `Ctrl+O`（#2585 で `Shift+O` から移した。[`menu::IDM_PANE_SYNC_FROM_OTHER`]）は逆方向で、アクティブペインが逆ペインの
 /// パスへナビゲートすること（#869）。`O` と取り違えていないことを固定する。
 #[test]
 fn pane_sync_from_other_navigates_the_active_pane_to_the_other_path() {

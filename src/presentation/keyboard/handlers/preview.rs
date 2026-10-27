@@ -18,7 +18,7 @@
 //! # ただし「本文のキーはすべて EDIT へ渡る」わけではない
 //!
 //! このレーンが引かれるのは [`GlobalKeyHandler`](super::global) の**後**なので、そちらが先に
-//! 拾う chord はプレビュー本文でも同じ動作になる——`Shift+Q`（クラウド管理）・
+//! 拾う chord はプレビュー本文でも同じ動作になる——
 //! フォーカス非依存の束縛（`F1` 等）・`Tab`・`Ctrl+{Insert, F4, PageUp, PageDown}`（タブ操作）。
 //! **`Ctrl+Insert` は EDIT の標準コピー chord の一方だが、ここでは新規タブになる**（`Ctrl+C` は
 //! グローバル段に無いので本文でそのままコピーに使える）。`Ctrl+C` は**矩形選択があるときだけ
@@ -42,8 +42,8 @@
 //! # 検索の入力欄はグローバル段より手前で打ち切る
 //!
 //! 入力欄は**テキストを打つ場所**なので、`KeyEventFilter` はここを
-//! [`GlobalKeyHandler`](super::global) より手前で処理する。通してしまうと `Shift+Q` が
-//! クラウド管理ダイアログを開いて語に `Q` を打てない（インラインリネームの EDIT を
+//! [`GlobalKeyHandler`](super::global) より手前で処理する。通してしまうと `Tab` や
+//! フォーカス非依存の束縛（`F1` 等）が先に奪われて入力欄に届かない（インラインリネームの EDIT を
 //! 早期 return で守っているのと同じ理由）。
 
 use super::KeyboardStateProvider;
@@ -189,7 +189,7 @@ impl PreviewKeyHandler {
         // `EM_SETREADONLY(0)` で書き込み可へ戻すと効き、書き込み可の検索入力欄でも効く）。
         // `Ctrl+C` と違って既定処理に任せられないので、ここで拾って `EM_SETSEL` へ変える。
         //
-        // 一覧のインクリメンタルサーチ（`Ctrl`+英字）は**このレーンでは引かれない**ので、
+        // 一覧のインクリメンタルサーチ（`Shift`+英字）は**このレーンでは引かれない**ので、
         // ここで消費しても一覧のキーは 1 つも減らない。
         if vkey == KEY_A && ctrl_pressed && state.shows_text {
             provider.send_message(host_hwnd, NFPV_SELECT_ALL, WPARAM(0), LPARAM(0));

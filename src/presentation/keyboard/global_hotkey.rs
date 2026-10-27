@@ -38,7 +38,7 @@ pub enum HotkeyRejection {
     /// 奪うことになる。
     NoModifier,
     /// `[keybindings]` でも予約されている chord（インクリメンタルサーチの起動修飾+英字＝既定は
-    /// `Ctrl`+英字、`Alt+F4` / `Alt+Space` など）。
+    /// `Shift`+英字、`Alt+F4` / `Alt+Space` など）。
     Reserved,
 }
 
@@ -48,6 +48,11 @@ pub enum HotkeyRejection {
 /// 持たない**——修飾+英字の予約帯（#1379 原則 2）が `[keybindings]` 側で広がったり
 /// 狭まったり、起動修飾の設定（`[incremental_search]`、#1380）で動いたりしたとき、こちらだけ
 /// 古い集合を見続けないため。
+///
+/// その帰結として、#2585 で起動修飾の既定が `Ctrl` から `Shift` へ移ったとき、`Ctrl`+英字
+/// （`Ctrl+E` など）も登録できるようになった——`Alt`+英字が以前から登録できたのと同じ扱いで、
+/// どの chord を OS 全体から奪うかは利用者が選ぶ。`[keybindings]` の既定（`Ctrl+K` など）と
+/// 重ねれば、冒頭の注記どおりそちらが影に入る。
 pub fn validate_global_hotkey(chord: Chord) -> Result<(), HotkeyRejection> {
     if !(chord.ctrl || chord.alt) {
         return Err(HotkeyRejection::NoModifier);
@@ -164,17 +169,12 @@ mod tests {
     }
 
     /// 予約の集合は `[keybindings]` の `is_reserved` と同一で、独自に持たない。
-    /// 既定の起動修飾では `Ctrl`+英字・`Ctrl+Shift`+英字（インクリメンタルサーチ）と
-    /// `Ctrl+Alt`+英字（AltGr、設定に依らず予約）が予約になる。
+    /// 既定の起動修飾では `Shift`+英字・`Ctrl+Shift`+英字（インクリメンタルサーチ）と
+    /// `Ctrl+Alt`+英字（AltGr、設定に依らず予約）が予約になる。`Ctrl`+英字は予約でなく
+    /// 通る（#2585 より前は予約だった）。
     #[test]
     fn reserved_chords_are_rejected_with_the_same_predicate_as_keybindings() {
-        for text in [
-            "Ctrl+E",
-            "Ctrl+Alt+E",
-            "Ctrl+Shift+Q",
-            "Alt+F4",
-            "Alt+Space",
-        ] {
+        for text in ["Ctrl+Alt+E", "Ctrl+Shift+Q", "Alt+F4", "Alt+Space"] {
             let chord = parse_chord(text).unwrap();
             assert!(is_reserved(chord), "{text} は [keybindings] でも予約のはず");
             assert_eq!(
@@ -183,6 +183,9 @@ mod tests {
                 "{text}"
             );
         }
+        // `Ctrl`+英字は既定の起動修飾では予約でない。
+        assert!(!is_reserved(parse_chord("Ctrl+E").unwrap()));
+        assert!(parse_global_hotkey("Ctrl+E").is_ok());
     }
 
     /// keyboard.md「既定で空いているキー」の帯（ファンクション段・名前付きキー）に修飾を

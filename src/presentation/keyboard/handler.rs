@@ -211,8 +211,8 @@ impl KeyboardHandler {
         // 1b. 検索モード起動（'S'）。list/tree フォーカス時のみここへ届く（#649 / Omnibar #644）。
         //     S は英字なのでインクリメンタルサーチ（正方向の起動修飾+英字/検索中の文字追加）より
         //     後に判定し、検索中の 's' 入力（照合語追加）を壊さない。'/'・':' と同様に Shift は
-        //     見ない（key_mapping が修飾なしで横取りするため、Shift 限定にすると Shift+S が
-        //     死にキーになる）。
+        //     見ない。既定では `Shift+S` は段 1 がサーチの起動として先に消費する（#2585）ので、
+        //     ここで `Shift+S` を受けるのは起動修飾を `Shift` 以外へ変えた設定のときだけ。
         if ctx.vkey == constants::KEY_S && !ctx.ctrl_pressed {
             use crate::presentation::windows::window_state::OmnibarController;
             OmnibarController::activate_search(state, window);
@@ -237,8 +237,8 @@ impl KeyboardHandler {
         //    送信は等価（`input.rs` の `WM_APPCOMMAND` 腕も同じ形で直に呼んでいる）。
         //    二段ストロークの 1 打目（#1351）は単打の引き当てより先に見る。マージがプレフィックスと
         //    同じ chord の単打を外しているので順序で結果は変わらないが、ここで待ちに入れば
-        //    修飾フォールバック（`Shift+X` → `X`）で単打へ落ちる余地を考えずに済む。判定は
-        //    完全一致のみ（`Shift+X` は `X` の二段を始めない）。
+        //    修飾フォールバック（`Shift+F2` → `F2`）で単打へ落ちる余地を考えずに済む。判定は
+        //    完全一致のみ（`Shift+F2` は `F2` の二段を始めない）。
         //    一覧 / ツリーにフォーカスがあるときだけ待ちに入る。グローバル段は `Ctrl`+タブ操作を
         //    フォーカスに依らず転送してくるので、アドレスバーで押したそれを 1 打目にすると、
         //    次にアドレスバーへ打つ文字で待ちが解けるだけの空打ちになる。
@@ -488,28 +488,28 @@ mod tests {
                 "Shift+Delete は完全削除",
             ),
             (
-                KEY_K,
+                VK_F5.0,
                 false,
                 true,
                 false,
-                Some(menu::IDM_DIR_NEW),
-                "Shift 専用束縛の無いキーは Shift を無視する",
+                Some(menu::IDM_VIEW_REFRESH),
+                "Shift 専用束縛の無いキーは Shift を無視する（Shift+英字はサーチの予約なので F5 で見る）",
             ),
             (
-                KEY_C,
-                false,
+                KEY_K,
                 true,
+                false,
                 false,
                 Some(menu::IDM_TRANSFER_REGISTERED_COPY),
-                "リストの Shift+C は登録フォルダーへ転送",
+                "リストの Ctrl+K は登録フォルダーへ転送（#2585 で Shift+C から退避）",
             ),
             (
-                KEY_C,
+                KEY_K,
+                true,
                 false,
                 true,
-                true,
-                Some(menu::IDM_EDIT_COPY),
-                "ツリーでは List 専用に一致せず C（コピー）へ落ちる",
+                None,
+                "ツリーでは List 専用に一致せず、Ctrl+英字は K（新規フォルダー）へ落ちない",
             ),
             (
                 VK_INSERT.0,

@@ -873,11 +873,11 @@ mod tests {
     fn the_status_decides_whether_ok_is_possible() {
         let draft = KeymapDraft::from_config(&AppConfig::default());
         let target = Target::Builtin(menu::IDM_DIR_NEW);
-        let chord = |key, ctrl| {
+        let chord = |key, shift| {
             Some(Captured::Chord(Chord {
                 key,
-                ctrl,
-                shift: false,
+                ctrl: false,
+                shift,
                 alt: false,
             }))
         };
@@ -891,7 +891,7 @@ mod tests {
             None,
             ScopeChoice::Both,
         );
-        assert_eq!(reserved, None, "Ctrl+K は予約");
+        assert_eq!(reserved, None, "Shift+K は予約（インクリメンタルサーチ）");
         let (_, unsupported) = status_for(
             &draft,
             &target,
