@@ -2341,7 +2341,7 @@ settings-transfer-import-confirm = Your current settings will be replaced with t
     Exported: { $exported } (NextFiler { $version })
 
     One generation of the previous contents is kept next to them with a .preimport suffix. Continue?
-settings-transfer-import-done = Settings imported and applied.
+settings-transfer-import-done = Settings imported. They take effect right away, without restarting NextFiler.
 settings-transfer-error-title = Export / Import Settings
 settings-transfer-error-nothing-to-export = No settings files were found to export.
 settings-transfer-error-destination-is-settings = The export destination is a settings file itself. Choose another name (exporting there would overwrite the very settings you are backing up).
