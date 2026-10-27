@@ -2958,15 +2958,30 @@ overflow = ["new-folder", "toggle-grid", "toggle-hidden", "select-all", "attribu
   （primary → overflow の順で先勝ち、両列をまたぐ）は、そのエントリだけ `log::warn!` して無視します。
   区切り線は連続を 1 本に、先頭・末尾を除去します。
 - **設定は書かれた文字列のまま保持し、保存で正規化して書き戻しません**（不明名も消えません）。
+  例外は設定ダイアログのパネルで並びを変えたときだけで、その場合は下記の規則で正規名に書き直します。
 - glyph の無いコマンドは仮グリフ（稲妻）、ユーザー定義コマンドはターミナルのグリフで描きます。
   表示名（ツールチップ・読み上げ・「…」）はユーザー定義コマンドならエイリアスです。
 - ユーザー定義コマンドの id は `[keybindings]` / マウスジェスチャと同じ名指し帯を共有します。
 - 設定ダイアログの OK（`SettingsChanged`）で即時に反映されます（再起動不要）。
   支援技術の child id は実効構成の主ボタン列の宣言順 + 「…」です。
-- 設定ダイアログに編集 UI は無い（`config.toml` のみ。#2605 で予定）。
+- 設定ダイアログ「カスタマイズ › コマンドバー」（パネル index 49、`CATEGORIES` の末尾）で編集できます（#2605）。
+  - 構成: 検索エディット + 候補の ListView（アイコン + 名前。配線済み＝`in_palette` の内蔵コマンドと、
+    エイリアスを持つユーザー定義コマンドのうち未配置のもの）+ 「帯に追加」「「…」に追加」ボタン +
+    並びの ListView（帯のボタン → 境界行「ここから下は「…」メニュー」→「…」の中身。アイコン + 名前で
+    プレビューを兼ねる）+ 「上へ」「下へ」「削除」「区切り線を挿入」ボタン + 「既定に戻す」ボタン + 説明ラベル。
+  - 追加は右の一覧で選んだ行の直後（選んだ行が同じ列に無ければその列の末尾）。帯の末尾で「下へ」→「…」の先頭へ、
+    「…」の先頭で「上へ」→帯の末尾へ移り、境界をまたぎます。
+  - 書き戻し: 何も変えていなければ `[command_bar]` に触れません（手書きの不明名もそのまま）。変えたときは
+    正規名（コマンド名・ユーザーコマンドのエイリアス・`"separator"`）で `primary` / `overflow` の両方を書き直し、
+    区切り線の連続・先頭・末尾は整えます。結果が既定と同じならセクションごと消します。手書きの不明名は
+    変えた時点で残りません（キーバインドの編集と同じ）。
+  - OK で再起動なしに反映します。ユーザー定義コマンドの候補はダイアログを開いた時点の登録から作るため、
+    同じダイアログで付け足したエイリアスは開き直すまで出ません。
 
 実装: `src/domain/config.rs`（`CommandBarConfig`）・
-`src/presentation/components/toolbar/commands.rs`（`default_layout` / `resolve_layout`）。
+`src/presentation/components/toolbar/commands.rs`（`default_layout` / `resolve_layout`）・
+`src/presentation/components/toolbar/commands/draft.rs`（編集モデル `CommandBarDraft`）・
+`src/presentation/dialogs/settings_dialog/category/panel_command_bar.rs`（編集パネル）。
 
 ## 2. 永続化フォーマット
 
@@ -3432,6 +3447,7 @@ OK 押下・DPI 変更・コマンドをすべてこのトレイト越しにイ�
 | ユーザーコマンド (46) | `panel_user_commands.rs` | リストボックス + 追加 / 編集 / 削除 / 上 / 下ボタン + 確認回数エディット（`ES_NUMBER`） | `user_commands` / `user_command.confirm_threshold` |
 | カスタマイズ (47) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
 | キーバインド (48) | `panel_keybindings.rs` | 絞り込みエディット + ListView（コマンド / キー / 既定）+ 選んだコマンドのキーのリストボックス + 「追加...」「削除」「既定に戻す」ボタン + 「すべて既定に戻す」ボタン + 説明ラベル（「追加...」は `keybinding_edit_dialog.rs`。編集は純粋モデル `KeymapDraft`、[keyboard.md § GUI エディター](keyboard.md#gui-エディター1409)） | `keybindings`（無変更なら書かない） |
+| コマンドバー (49) | `panel_command_bar.rs` | 検索エディット + 候補 ListView + 「帯に追加」「「…」に追加」ボタン + 並びの ListView（帯 → 境界行 → 「…」）+ 「上へ」「下へ」「削除」「区切り線を挿入」ボタン + 「既定に戻す」ボタン + 説明ラベル（編集は純粋モデル `CommandBarDraft`、[§ 1.38](#138-コマンドバーcommand_bar)） | `command_bar`（無変更なら書かない） |
 
 > カテゴリ名はツリーに出る表示名（ja カタログの値）をそのまま書く。
 >
