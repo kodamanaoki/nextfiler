@@ -4,6 +4,8 @@ use crate::domain::virtual_path::{location_match_key, same_location};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
+pub mod key_value;
+
 /// 設定スキーマの現行バージョン番号。
 ///
 /// スキーマを破壊的に変更する（キー名変更・型変更・フィールド廃止など）たびに
