@@ -112,7 +112,11 @@ fn dynamic_crt_names_are_recognized() {
     ] {
         assert!(is_dynamic_crt(dll), "{dll} を CRT と判定できない");
     }
-    for dll in ["kernel32.dll", "api-ms-win-core-synch-l1-2-0.dll", "msvcrt.dll"] {
+    for dll in [
+        "kernel32.dll",
+        "api-ms-win-core-synch-l1-2-0.dll",
+        "msvcrt.dll",
+    ] {
         assert!(!is_dynamic_crt(dll), "{dll} を CRT と誤判定した");
     }
 }
