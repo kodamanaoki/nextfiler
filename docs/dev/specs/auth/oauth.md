@@ -239,10 +239,13 @@ SharePoint と OneDrive for Business は同一 Azure AD テナントで認証す
 Business の tenant も `[sharepoint].tenant_id` で決まり、`[onedrive].tenant_id` は実経路では
 使われない。OneDrive Personal (MSA) は前述のとおり tenant を `consumers` に固定する。
 
-一方 `client_id` は公開識別子のため埋め込み可で、Microsoft 系と Dropbox は未設定・空文字・空白のみの
-ときに `DEFAULT_CLIENT_ID` へフォールバックする（`resolve_client_id`。Dropbox は #2819 で揃えた）。
-Google Drive / Box は BYO 方式のため `DEFAULT_CLIENT_ID`（Microsoft のアプリ登録 GUID）へは
-フォールバックせず、未設定なら「未構成」として扱う（`is_ready()` が `false`）。
+一方 `client_id` は公開識別子のため埋め込み可で、Microsoft 系は未設定・空文字・空白のみの
+ときに `DEFAULT_CLIENT_ID` へフォールバックする（`resolve_client_id`）。
+Google Drive / Box / Dropbox は BYO 方式のため `DEFAULT_CLIENT_ID`（Microsoft のアプリ登録 GUID）へは
+フォールバックせず、未設定・空文字・空白のみなら「未構成」として扱う（`is_ready()` が `false`）。
+Dropbox は secret を持たない（PKCE）ので、`is_ready()` が見るのは `client_id` だけ。NextFiler は
+Dropbox 用の app key を同梱しない。以前は Dropbox も `DEFAULT_CLIENT_ID` へ倒していたが、Dropbox は
+これを `unknown_client_id` で拒否する（#2821、2026-10-27 実測）。
 
 ---
 

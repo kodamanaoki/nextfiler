@@ -319,24 +319,31 @@ impl AuthConfig {
     /// 対話的ログインに必要な資格情報が揃っているか。
     ///
     /// Google Drive / Box は BYO 方式のため `client_id` と `client_secret` の両方が必須。
-    /// その他のサービスは `DEFAULT_CLIENT_ID` ＋ PKCE で動作するため常に `true`。
+    /// Dropbox も BYO 方式だが PKCE で secret を持たないので `client_id` だけが必須（#2821）。
+    /// その他のサービスは埋め込みの `client_id` ＋ PKCE で動作するため常に `true`。
     pub fn is_ready(&self) -> bool {
         match self.service_type {
             ServiceType::GoogleDrive | ServiceType::Box => {
                 !self.client_id.is_empty() && self.client_secret.is_some()
             }
+            ServiceType::Dropbox => !self.client_id.is_empty(),
             _ => true,
         }
     }
 
-    /// Dropbox 用 AuthConfig を生成
+    /// Dropbox 用 AuthConfig を生成する（Bring-your-own app key）。
     ///
     /// Dropbox はパブリッククライアント＋PKCE フローのため `client_secret` を送らない
     /// （`OAuthTokenProvider` は `client_secret` が `None` のとき secret 非送信の PKCE 経路に乗る）。
-    /// `client_id` は Microsoft 系と同じく未設定・空文字・空白のみなら `DEFAULT_CLIENT_ID`（#2819）。
+    ///
+    /// NextFiler は Dropbox 用の app key を同梱しない。`client_id` が未設定・空文字・空白のみなら
+    /// 空のまま「未構成」とし、[`AuthConfig::is_ready`] が `false` を返す（#2821）。以前は
+    /// `DEFAULT_CLIENT_ID` へ倒していたが、これは Microsoft のアプリ登録 GUID で、Dropbox は
+    /// `unknown_client_id` で拒否する（2026-10-27 実測）。
     pub fn from_dropbox_config(db: &Option<super::config::DropboxConfig>) -> Self {
         Self {
-            client_id: resolve_client_id(&db.as_ref().and_then(|c| c.client_id.clone())),
+            client_id: normalize_optional(&db.as_ref().and_then(|c| c.client_id.clone()))
+                .unwrap_or_default(),
             client_secret: None,
             tenant_id: String::new(),
             scopes: DROPBOX_SCOPES.iter().map(|s| s.to_string()).collect(),
@@ -584,13 +591,24 @@ mod tests {
         }
     }
 
+    /// app key を書いていない Dropbox は「未構成」になる（#2821）。`DEFAULT_CLIENT_ID` は
+    /// Microsoft のアプリ登録 GUID で、Dropbox は `unknown_client_id` で拒否するので、そこへ
+    /// 倒すとブラウザーに Dropbox のエラーが出るだけで未構成の案内が出ない。
     #[test]
-    fn test_from_dropbox_config_none_uses_default_client_id() {
-        let config = AuthConfig::from_dropbox_config(&None);
-        assert_eq!(config.service_type, ServiceType::Dropbox);
-        assert_eq!(config.client_id, DEFAULT_CLIENT_ID);
-        // PKCE フローのため client_secret は常に送らない
-        assert_eq!(config.client_secret, None);
+    fn test_from_dropbox_config_without_client_id_is_not_ready() {
+        let section_without_key = Some(crate::domain::config::DropboxConfig {
+            client_id: None,
+            enabled: Some(true),
+        });
+        for (name, db) in [("no section", None), ("no key", section_without_key)] {
+            let config = AuthConfig::from_dropbox_config(&db);
+            assert_eq!(config.service_type, ServiceType::Dropbox, "{name}");
+            assert!(config.client_id.is_empty(), "{name}");
+            assert_ne!(config.client_id, DEFAULT_CLIENT_ID, "{name}");
+            assert!(!config.is_ready(), "{name}");
+            // PKCE フローのため client_secret は常に送らない
+            assert_eq!(config.client_secret, None, "{name}");
+        }
     }
 
     #[test]
@@ -603,6 +621,8 @@ mod tests {
         assert_eq!(config.client_id, "db-app-key");
         // config に app key を指定しても secret は持たない（PKCE）
         assert_eq!(config.client_secret, None);
+        // secret が無くても app key だけでログインを始められる
+        assert!(config.is_ready());
         assert!(config.scopes.iter().any(|s| s == "files.content.read"));
     }
 
@@ -616,7 +636,8 @@ mod tests {
     }
 
     /// config から `client_id` を読む全経路で、空文字・空白のみの解決結果を固定する（#2819）。
-    /// 既定の client_id で動くサービスは `DEFAULT_CLIENT_ID` へ、BYO 方式（GD / Box）は未構成へ倒す。
+    /// 既定の client_id で動くサービスは `DEFAULT_CLIENT_ID` へ、BYO 方式（GD / Box / Dropbox）は
+    /// 未構成へ倒す（Dropbox は #2821 で BYO 側へ移した）。
     #[test]
     fn test_blank_client_id_resolves_per_provider() {
         for blank in ["", "   "] {
@@ -636,7 +657,6 @@ mod tests {
                 enabled: None,
             });
             for (name, config) in [
-                ("dropbox", AuthConfig::from_dropbox_config(&db)),
                 ("sharepoint", AuthConfig::from_sharepoint_config(&sp)),
                 (
                     "microsoft_business",
@@ -659,6 +679,7 @@ mod tests {
                     AuthConfig::for_google_drive(id(), Some("s".to_string())),
                 ),
                 ("box", AuthConfig::for_box(id(), Some("s".to_string()))),
+                ("dropbox", AuthConfig::from_dropbox_config(&db)),
             ] {
                 assert!(config.client_id.is_empty(), "{name} / {blank:?}");
                 assert!(!config.is_ready(), "{name} / {blank:?}");

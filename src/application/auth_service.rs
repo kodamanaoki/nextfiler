@@ -386,6 +386,23 @@ mod tests {
         assert!(svc.is_authenticated().unwrap());
     }
 
+    /// app key を書いていない Dropbox は、provider へ渡す前に `CredentialsNotConfigured` で
+    /// 止まる（#2821）。メニューとツリーの両入口はここで合流するので、案内が出るかはこの 1 点で決まる。
+    #[test]
+    fn test_start_login_unconfigured_dropbox_returns_credentials_not_configured() {
+        let svc = AuthService::new(
+            Arc::new(MockProvider::new("token-db")),
+            Arc::new(MockStorage::default()),
+            AuthConfig::from_dropbox_config(&None),
+        );
+        assert!(!svc.credentials_ready());
+        match svc.start_login(None) {
+            Err(AppError::CredentialsNotConfigured(service)) => assert_eq!(service, "Dropbox"),
+            other => panic!("未構成の Dropbox は CredentialsNotConfigured のはず: {other:?}"),
+        }
+        assert!(!svc.is_authenticated().unwrap());
+    }
+
     #[test]
     fn test_logout_clears_authentication() {
         let svc = make_service("token-sp", ServiceType::SharePoint);

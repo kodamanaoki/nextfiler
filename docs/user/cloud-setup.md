@@ -6,8 +6,8 @@ NextFiler からは、ローカルドライブと同じ操作でクラウドス�
 | 種類 | サービス | 事前の準備 |
 | --- | --- | --- |
 | ネットワーク | SMB / SFTP / FTP / WebDAV / S3 / Seafile | **不要**。アプリの中でサーバーとアカウントを登録するだけ |
-| クラウド | SharePoint / OneDrive / Dropbox / pCloud | 表示を有効にしてログインするだけ |
-| クラウド | Google Drive / Box | **利用者ご自身での接続情報の登録が必要** |
+| クラウド | SharePoint / OneDrive / pCloud | 表示を有効にしてログインするだけ |
+| クラウド | Google Drive / Box / Dropbox | **利用者ご自身での接続情報の登録が必要** |
 
 ## ネットワークの共有につなぐ
 
@@ -138,7 +138,7 @@ OneDrive・iCloud Drive・Dropbox・Google ドライブ・Box などの**デス�
 
 ## そのまま使えるサービス
 
-**SharePoint / OneDrive / Dropbox / pCloud は、表示を有効にすればすぐログインできます。** NextFiler が
+**SharePoint / OneDrive / pCloud は、表示を有効にすればすぐログインできます。** NextFiler が
 用意した接続情報を使うため、利用者側の登録作業は要りません。
 
 自分の組織で用意したアプリを使いたい場合だけ、後述の手順で登録します。
@@ -157,6 +157,11 @@ OneDrive・iCloud Drive・Dropbox・Google ドライブ・Box などの**デス�
 
 クライアント シークレットは、設定ダイアログの「ネットワーク」→「Google Drive」／「Box」の入力欄に
 入れると、Windows のアカウントに紐づけて暗号化したファイルに保存されます。
+
+**Dropbox も、利用者ご自身のアプリの App key を登録しないとログインできません。** NextFiler は
+Dropbox 用の接続情報を同梱していないためです。Dropbox はシークレットを使わないので、登録する値は
+App key（`client_id`）の 1 つだけです（手順は後述の「Dropbox」）。登録しないままログインしようとすると、
+登録を促す案内が出ます。
 
 ---
 
@@ -229,7 +234,7 @@ enabled = true
 
 ### Dropbox
 
-そのままログインできます。独自のアプリを使う場合のみ、次の登録を行います。
+**登録が必要です。**
 
 1. [Dropbox App Console](https://www.dropbox.com/developers/apps) でアプリを作ります。
 2. **App key** を控えます（App secret は使いません）。
@@ -243,7 +248,11 @@ client_id = "（App key）"
 enabled = true
 ```
 
-> Dropbox は、`client_id` を書かないか、空（`client_id = ""`）にした場合に既定の接続情報へ切り替わります。
+App key は、設定ダイアログの「詳細設定」→「設定一覧」で `dropbox.client_id` に入れても登録できます。
+どちらの方法でも、**反映は NextFiler の再起動後**です。
+
+> `client_id` を書かないか、空（`client_id = ""`）にした場合は未登録として扱い、ログインの代わりに
+> 登録を促す案内が出ます。
 
 #### 共有リンクを開く
 
