@@ -252,8 +252,8 @@ pub const BINDINGS: &[Binding] = &[
         menu::IDM_TOGGLE_REGISTERED_FOLDER,
     ),
     b(Chord::plain(KEY_CARET), Scope::Any, menu::IDM_PIN_FOLDER),
-    b(Chord::plain(KEY_Z), Scope::Any, menu::IDM_EDIT_UNDO),
-    b(Chord::plain(KEY_Y), Scope::Any, menu::IDM_EDIT_REDO),
+    // 取り消し / やり直しはかつて単押しの `Z` / `Y` だった。誤打で Undo が走るのを避けるため外し
+    // （#2586）、`Ctrl+Z` / `Ctrl+Y` へ一本化する（#2587）。
     // 登録ビューアーで開く（#855）。FD / あふ流の `V` = View。`X`（関連付け実行）・`E`（編集）
     // とは独立した閲覧専用アプリの枠で、対象はフォーカス中の単一ファイル。
     //
@@ -2041,7 +2041,6 @@ mod tests {
             KEY_E,
             KEY_Q,
             KEY_CARET,
-            KEY_Z,
             KEY_L,
             KEY_BACKSLASH,
             KEY_1,
@@ -2057,11 +2056,32 @@ mod tests {
         // Ctrl 専用のタブ操作キー（単独押下）は横取りしない。既定キーを手放した `End` / `W`
         // （#1525）も同じく横取りしない。`End` はコントロール既定（末尾移動）へ戻り、`W` は英字なので
         // リストでは消費のみ・ツリーでは素通しで何も起きない（先頭文字ジャンプは無い、#2348）。
-        for key in [VK_PRIOR.0, VK_NEXT.0, VK_END.0, KEY_W] {
+        // 取り消し / やり直しを手放した `Z` / `Y`（#2586）も同じ。
+        for key in [VK_PRIOR.0, VK_NEXT.0, VK_END.0, KEY_W, KEY_Z, KEY_Y] {
             assert!(
                 !intercept_in_view(key, Scope::List),
                 "key {key:#x} must pass through"
             );
+        }
+    }
+
+    /// 取り消し / やり直しは単押しの英字（`Shift` 併用を含む）で走らない（#2586）。
+    ///
+    /// 単押しの `Z` / `Y` は誤打で Undo が走る事故の元だったので外した。`Shift` 併用も見るのは、
+    /// 修飾フォールバックで `Shift+Z` が素の `Z` の束縛へ落ちるため——束縛を戻すとどちらでも落ちる。
+    #[test]
+    fn undo_redo_have_no_single_letter_default() {
+        for key in [KEY_Z, KEY_Y] {
+            for chord in [Chord::plain(key), Chord::shift(key)] {
+                for scope in [Scope::List, Scope::Tree] {
+                    let command = command_for(chord, scope);
+                    assert!(
+                        command != Some(menu::IDM_EDIT_UNDO)
+                            && command != Some(menu::IDM_EDIT_REDO),
+                        "{chord:?}（{scope:?}）が取り消し / やり直しへ引き当たった: {command:?}"
+                    );
+                }
+            }
         }
     }
 
