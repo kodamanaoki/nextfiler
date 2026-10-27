@@ -1582,6 +1582,7 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-clipboard-cut",
         menu_key: Some("menu-clipboard-cut"),
         glyph: Some(glyph::CUT),
+        // 既定のキーは `Ctrl+X`（#2587）。対象は `Ctrl+C`（`clipboard-copy`）と同じ。
         aliases: &["clip-cut", "os-cut", "cut"],
         in_palette: true,
         scope: Scope::Any,
@@ -3026,8 +3027,8 @@ pub const COMMANDS: &[Command] = &[
         checked: None,
     },
     Command {
-        // 既定キー `4` は #1526 で撤去した。撤去だけだとアドレスバー編集への到達手段が
-        // マウスクリックと `Tab` 巡回（#1532）だけになるため、パレットにも載せる。
+        // 既定キーは `Ctrl+L`（#2587）。かつての `4` は #1526 で撤去し、そのときアドレスバー編集への
+        // 到達手段がマウスクリックと `Tab` 巡回（#1532）だけになったため、パレットにも載せた。
         id: menu::IDM_OMNIBAR_EDIT,
         name: "focus-address-bar",
         name_key: "cmd-omnibar-edit",
