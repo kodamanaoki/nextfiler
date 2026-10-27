@@ -541,7 +541,7 @@ hover の面・警告色への寄せは出しません——押しても閉じ�
 
 `TabMenuCommand` と `ReopenClosedTab` の送出元だけは帯ではなく `main_window_actions::show_tab_context_menu`（メニューを閉じた後）です。`ReopenClosedTab` は `NewTab` と同じく押したタブに依らずペインだけを運び、受信側は `tab_ops::reopen_closed_tab` へ流します。`tab_index` は**押したタブ**で、アクティブタブではありません。メニューの「新しいタブ」「タブを閉じる」は `NewTab` / `CloseTab` が既に同じ対象を運ぶのでそちらへ合流します（8.9）。
 
-`NewTab` は押されたバーのペインを指定します（アクティブペインではありません）。受信側は `tab_ops::open_new_tab_in_pane` へ流し、新しいタブを開きます — `Ctrl+Insert` と同じ経路です。開く場所は設定 `window.new_tab_location`（#1261。設定ダイアログ「タブ」）に従い、既定はそのペインのカレントパス、「ホーム」設定なら `home://` です。
+`NewTab` は押されたバーのペインを指定します（アクティブペインではありません）。受信側は `tab_ops::open_new_tab_in_pane` へ流し、新しいタブを開きます — `Ctrl+Insert` と同じ経路です。開く場所は設定 `window.new_tab_location`（#1261。設定ダイアログ「移動 › タブ」）に従い、既定はそのペインのカレントパス、「ホーム」設定なら `home://` です。
 
 通知の送出は状態の借用を落としてから行います。親はこの同期通知の中でバーを読み書きする（タブ内容の差し替え・並べ替え）ためです。
 

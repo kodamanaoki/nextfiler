@@ -8,16 +8,16 @@ NextFiler のウィンドウ構成・レイアウト・デザインに関する�
 
 | 要素 | 既定 | 切り替え | 永続化 |
 | --- | --- | --- | --- |
-| ペイン | 1 ペイン | `1` / `2`（左右 2 分割） / 表示メニュー「シングルペイン表示」「デュアルペイン表示」 / パレット `single-pane` `dual-pane` | `window.is_dual_pane`（既定 `false`）・設定ダイアログ「表示」 |
+| ペイン | 1 ペイン | `1` / `2`（左右 2 分割） / 表示メニュー「シングルペイン表示」「デュアルペイン表示」 / パレット `single-pane` `dual-pane` | `window.is_dual_pane`（既定 `false`）・設定ダイアログ「表示 › レイアウト」 |
 | タブ | 各ペインに 1 枚 | `Ctrl+Insert` / `Ctrl+F4` / `Ctrl+PageUp` / `Ctrl+PageDown` | `window.left_tabs` / `window.right_tabs`（ローカルパスのみ） |
-| ツリービュー | **表示** | `3` / 表示メニュー「フォルダーツリー」 | `window.show_tree_view`（既定 `true`）・`window.tree_splitter_pos`・設定ダイアログ「表示」 |
+| ツリービュー | **表示** | `3` / 表示メニュー「フォルダーツリー」 | `window.show_tree_view`（既定 `true`）・`window.tree_splitter_pos`・設定ダイアログ「表示 › レイアウト」 |
 | プレビューペイン（［詳細｜プレビュー］タブ） | 非表示 | `F3`（プレビュータブ）/ 表示メニュー「プレビュー」「詳細ペイン」/ パレット `toggle-info-pane`（詳細タブ） | `window.preview_visible`（既定 `false`）・`window.preview_width`・`window.side_pane_tab`（既定 `"preview"`） |
-| ツールバー（コマンドバー） | **表示** | 表示メニュー「ツールバー」 / パレット `toggle-toolbar` | `window.show_toolbar`（既定 `true`）・設定ダイアログ「表示」 |
-| フォルダーバー（登録フォルダー常設バー） | 非表示 | 表示メニュー「フォルダーバー」 / パレット `toggle-folder-bar` | `window.show_folder_bar`（既定 `false`）・設定ダイアログ「登録フォルダー」（[フォルダーバー](folder_bar.md)） |
-| ステータスバー | **表示** | 表示メニュー「ステータスバー」 / パレット `toggle-status-bar` | `window.show_status_bar`（既定 `true`）・設定ダイアログ「表示」 |
+| ツールバー（コマンドバー） | **表示** | 表示メニュー「ツールバー」 / パレット `toggle-toolbar` | `window.show_toolbar`（既定 `true`）・設定ダイアログ「表示 › レイアウト」 |
+| フォルダーバー（登録フォルダー常設バー） | 非表示 | 表示メニュー「フォルダーバー」 / パレット `toggle-folder-bar` | `window.show_folder_bar`（既定 `false`）・設定ダイアログ「表示 › レイアウト」（[フォルダーバー](folder_bar.md)） |
+| ステータスバー | **表示** | 表示メニュー「ステータスバー」 / パレット `toggle-status-bar` | `window.show_status_bar`（既定 `true`）・設定ダイアログ「表示 › レイアウト」 |
 
-- ペイン分割・ツリー表示・ツールバー / ステータスバーの表示は設定ダイアログの「表示」
-  カテゴリからも切り替えられます（`settings_dialog/category/panel_display.rs`）。
+- ペイン分割・ツリー表示・ツールバー / ステータスバーの表示は設定ダイアログの「表示 › レイアウト」
+  カテゴリからも切り替えられます（`settings_dialog/category/panel_layout.rs`）。
 - ツールバー / ステータスバーには既定キーを配っていません（#1505）。`[keybindings]` へ
   `toggle-toolbar` / `toggle-status-bar` と書けば任意のキーへ割り当てられます。フォルダーバー（#1431）も
   既定キーは無く、`toggle-folder-bar` で同じように割り当てられます。
@@ -282,7 +282,7 @@ NextFiler のウィンドウ構成・レイアウト・デザインに関する�
   タグが 0 件でも出ますが、`[tags] enabled = false` のときだけ節ごと出しません）。各節の中身は
   [treeview.md](treeview.md) に委ねます。
 - 既定で表示されます（`window.show_tree_view` の既定が `true`）。`3` と表示メニューでトグルでき、
-  設定ダイアログの「表示」からも切り替えられます。
+  設定ダイアログの「表示 › レイアウト」からも切り替えられます。
 - セクション見出しの折りたたみ状態は `window.collapsed_tree_sections` に保存されます
   （**折りたたみ側**を保存するため、一覧に無いセクションは次回起動で展開になります）。
 - 開いていたフォルダーノードは終了時に `window.expanded_tree_nodes` へ書き出し、次回起動で開き直します

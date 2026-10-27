@@ -374,7 +374,7 @@ dispatch_commands! {
 - 不正なコマンド名・パース不能な chord・予約キーへの割当は `log::warn!` してスキップし、
   既定へフォールバックします（起動は妨げません）。
 - ファイル監視によるホットリロードは無く、手で書き換えた分は設定ダイアログの OK か再起動で反映されます。
-- **GUI エディター（#1409）**: 設定ダイアログの「一般 › キーバインド」（`panel_keybindings.rs`、追加は
+- **GUI エディター（#1409）**: 設定ダイアログの「カスタマイズ › キーバインド」（`panel_keybindings.rs`、追加は
   `keybinding_edit_dialog.rs`）が編集 UI です。編集状態は Win32 非依存の `KeymapDraft`
   （`keyboard/binding/keymap_draft.rs`）が持ち、既定表との差分を `[keybindings]` へ書き戻します
   （無変更なら書かない。効いていなかった手書き行は残らない）。符号化の詳細は
