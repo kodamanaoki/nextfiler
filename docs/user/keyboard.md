@@ -529,7 +529,8 @@ NextFiler はキーボードだけで操作できるように作られていま�
 ### 項目へ飛ぶ検索の修飾キーを変える
 
 `Shift` + 英字（前の項目へは `Ctrl+Shift` + 英字）の修飾キーは、`config.toml` の
-`[incremental_search]` で変えられます。変えたら起動し直してください。
+`[incremental_search]` で変えられます。変えたら、NextFiler を起動し直すか、設定ダイアログを開いて
+「OK」を押すと反映されます。
 
 ```toml
 [incremental_search]

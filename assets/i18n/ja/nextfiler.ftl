@@ -2328,7 +2328,7 @@ settings-transfer-import-confirm = 現在の設定を、選んだアーカイブ
     書き出し: { $exported }（NextFiler { $version }）
 
     置き換える前の内容は、同じ場所に .preimport を付けた名前で 1 世代だけ残ります。続行しますか？
-settings-transfer-import-done = 設定を読み込みました。キーの割り当ての変更は、次回の起動から反映されます。
+settings-transfer-import-done = 設定を読み込み、反映しました。
 settings-transfer-error-title = 設定の書き出し / 読み込み
 settings-transfer-error-nothing-to-export = 書き出せる設定ファイルが見つかりませんでした。
 settings-transfer-error-destination-is-settings = 書き出し先が設定ファイルそのものです。別の名前を指定してください（このまま書き出すと、控えたい設定を上書きしてしまいます）。
