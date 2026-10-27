@@ -18,6 +18,7 @@
 | 同梱物 | クレートごとの著作権表示がリリース zip に入る | `tests/third_party_licenses_test.rs` |
 | 配布物 | zip に開発者向けドキュメントが混ざらない | `tests/release_package_test.rs` と梱包時の列挙 |
 | 設定ファイル | 実データの `config.toml` が追跡されていない（`.gitignore` 済み） | ✕ |
+| 報告窓口 | 公開に切り替えた直後に、リポジトリーの Settings › Code security で「Private vulnerability reporting」を有効にする（[SECURITY.md](../../../SECURITY.md) が案内する報告経路。無効のままだと Security タブに報告ボタンが出ない） | ✕（公開後に手で） |
 
 **「Issue が挙げた箇所を直せば終わり」ではない。** #1511 の起票時点で個人を指す値は 20 か所
 あったが、Issue 本文が列挙していたのは 11 か所だった。残りは同じ値が別のファイルへ写って

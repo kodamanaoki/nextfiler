@@ -17,6 +17,8 @@ NextFiler の設計・実装・開発手順に関する資料の索引です。
 | [アーキテクチャ](architecture.md)               | 設計・レイヤー構成・データフロー   |
 | [機能仕様](specs/features.md)                   | ファイルシステム対応・実行モデル等 |
 | [開発者ガイド](development/guide.md)            | コーディング規約（層の依存方向・パス抽象化・エラー処理・i18n・非同期）・Git 運用・CI・テスト戦略 |
+| [CONTRIBUTING](../../CONTRIBUTING.md)           | 不具合の報告・Pull Request の受け入れ方針（リポジトリー直下） |
+| [SECURITY](../../SECURITY.md)                   | 脆弱性の非公開の報告方法・資格情報の保存方式の要約（リポジトリー直下） |
 | [テスト戦略の詳細](development/testing_strategy.md) | テストの分類・書き方           |
 | [アクセシビリティ](development/accessibility.md) | MSAA 公開・自前描画コントロールの対応状況 |
 | [UI スレッド停止の計測](development/ui_thread_stall_measurement.md) | 応答しなくなる時間の実測手順 |
