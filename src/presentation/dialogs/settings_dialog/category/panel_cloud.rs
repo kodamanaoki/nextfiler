@@ -24,7 +24,7 @@ const BM_GETCHECK: u32 = 0x00F0;
 const BST_CHECKED: usize = 1;
 const BST_UNCHECKED: usize = 0;
 
-/// クラウド（全般）カテゴリのパネル。各サービスの有効/無効チェックボックスを保持する。
+/// 「ネットワーク › サービス」カテゴリのパネル。各サービスの有効/無効チェックボックスを保持する。
 ///
 /// `enabled` を書くセクションは Google Drive / Box パネルが `client_id` を書くセクションと
 /// 同じなので、`write_to_config` は clone-modify-write する（走査順に依存しない。

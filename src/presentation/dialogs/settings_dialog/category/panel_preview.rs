@@ -1,4 +1,4 @@
-//! 「一般 > プレビュー」パネル（#1471）。プレビューペインの挙動をまとめる。
+//! 「表示 > プレビュー」パネル（#1471）。プレビューペインの挙動をまとめる。
 //!
 //! - プレビューのファイル送りで隣のフォルダーへ続けるか（#1408）
 //! - スライドショーの自動送り間隔（#2015）
@@ -33,7 +33,7 @@ pub const ID_LABEL_PREVIEW_EXCLUDES: i32 = 3203;
 pub const ID_EDIT_PREVIEW_EXCLUDES: i32 = 3204;
 
 // 行の矩形（96dpi 換算・`(x, y, width, height)`）。**`create` と `reposition` はこの表だけを
-// 見る**（`panel_display.rs` が #1505 で踏んだ、座標の二重書きによる DPI 変更時の崩れを避ける）。
+// 見る**（旧「表示」パネルが #1505 で踏んだ、座標の二重書きによる DPI 変更時の崩れを避ける）。
 const ROW_ADVANCE_ACROSS_FOLDERS: (i32, i32, i32, i32) = (16, 16, 460, 24);
 const ROW_SLIDESHOW_INTERVAL_LABEL: (i32, i32, i32, i32) = (16, 47, 460, 24);
 const ROW_SLIDESHOW_INTERVAL_EDIT: (i32, i32, i32, i32) = (16, 78, 120, 24);

@@ -12,7 +12,7 @@
 ### 1.1 表示・非表示（#1505）
 
 「表示」メニューの「ステータスバー」・コマンドパレット（`toggle-status-bar`）・設定ダイアログの
-「表示」カテゴリから隠せます。状態は `LayoutState::show_status_bar` が持ち、
+「表示 › レイアウト」から隠せます。状態は `LayoutState::show_status_bar` が持ち、
 `window.show_status_bar`（既定 `true`）へ永続化します。既定キーは配っていません。
 
 - `MainWindowLayout::layout_status_bar` が `ShowWindow(SW_HIDE)` し、**占有高さ 0 を返します**

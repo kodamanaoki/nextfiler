@@ -736,7 +736,7 @@ SDK の DLL（`Everything64.dll`）は Everything 本体に同梱されておら
 （`main_window/app_messages.rs` の `on_settings_changed`）の 2 か所——`ExportFormatCell`
 （Google ネイティブ形式の書き出し形式）と同じ形で、スイッチの中身を入れ替えるだけなので
 タブごとのレジストリを組み直す必要はない（読み手は `SearchStrategy::Index` の列挙時の
-1 か所で、開いたままのタブにも効く）。設定ダイアログは「一般 > 検索」
+1 か所で、開いたままのタブにも効く）。設定ダイアログは「検索 > 索引」
 （`panel_search.rs`）で、常駐している Everything の版（`probe_version()`）も表示する。
 
 ### テスト

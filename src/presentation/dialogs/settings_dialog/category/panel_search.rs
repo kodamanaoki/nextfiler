@@ -1,4 +1,4 @@
-//! 「一般 > 検索」パネル（#651）。`search://` の実行で voidtools Everything の索引を使うか。
+//! 「検索 > 索引」パネル（#651）。`search://` の実行で voidtools Everything の索引を使うか。
 //!
 //! [`panel_migemo`](super::panel_migemo) と同じく、設定したのに効いているか分からないままに
 //! しないため、常駐している Everything の版を実行時に読んで状態行へ出す

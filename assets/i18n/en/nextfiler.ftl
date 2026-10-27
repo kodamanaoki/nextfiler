@@ -196,7 +196,7 @@ filter-preset-min-1mb = 1 MB or larger
 filter-preset-min-10mb = 10 MB or larger
 filter-preset-min-100mb = 100 MB or larger
 # Saved filters (#1451)
-saved-filter-menu-empty = No saved filters (add one in Settings > Saved Filters)
+saved-filter-menu-empty = No saved filters (add one in Settings > Filter > Presets)
 # Tab decoration (#1437)
 tab-rename-title = Tab name (leave empty to use the folder name)
 # Tab sets (#1396)
@@ -567,7 +567,7 @@ error-source-rows-not-filesystem = "{$name}" is not a file system location and c
 # Copy As / Move As (#1473) take exactly one item. Wildcard renaming of several items is a later stage.
 error-transfer-as-single-only = Copy As / Move As work on exactly one selected item
 error-filtered-transfer-no-match = No selected item matches the saved filter
-error-filtered-transfer-unreadable-token = This saved filter has a condition whose value cannot be read: { $tokens }. Fix it in Settings > Saved Filters and try again
+error-filtered-transfer-unreadable-token = This saved filter has a condition whose value cannot be read: { $tokens }. Fix it in Settings > Filter > Presets and try again
 error-filtered-transfer-no-condition = This saved filter has no condition to narrow the target
 error-filtered-transfer-unsupported-token = This saved filter uses { $tokens }, which cannot be used to narrow this operation. Remove it from the condition and try again
 # Copy/Move excluding patterns (#1406).
@@ -1421,7 +1421,7 @@ search-unsupported-cloud-content = Content search is unavailable here
 # The Recycle Bin is listed one level deep through the shell, which reports neither file
 # contents nor timestamps (#1586). Content, date and empty-folder conditions cannot be answered.
 search-unsupported-recycle-condition = Cannot use this condition in the Recycle Bin
-search-everything-no-reply = Everything did not respond. The search was not completed; try again, or turn off Everything under Settings > General > Search.
+search-everything-no-reply = Everything did not respond. The search was not completed; try again, or turn off Everything under Settings > Search > Index.
 search-unsupported-base = Cannot search from this location
 # Locations that do not support multi-folder search bases (`in:`, #1400): cloud and the Recycle Bin.
 search-unsupported-in-location = Search folders (in:) cannot be specified for this location
@@ -1947,7 +1947,16 @@ unc-connect-failed = SMB connection failed: { $message }
 dialog-settings-title = Settings
 dialog-settings-category-general = General
 dialog-settings-category-language = Language
-dialog-settings-category-display = Display
+dialog-settings-category-view = View
+dialog-settings-category-filter = Filter
+dialog-settings-category-find = Search
+dialog-settings-category-movement = Navigation
+dialog-settings-category-mark = Marks
+dialog-settings-category-jobs = Jobs
+dialog-settings-category-external-apps = External apps
+dialog-settings-category-customize = Customize
+dialog-settings-category-layout = Layout
+dialog-settings-category-list = File list
 dialog-settings-category-appearance = Appearance
 dialog-settings-category-theme = Theme
 dialog-settings-category-font = Font
@@ -1965,8 +1974,8 @@ dialog-settings-category-box = Box
 settings-box-description = Register the client_id / client_secret of an OAuth 2.0 app created in your own Box Developer Console. Add http://localhost:48485 as a redirect URI (the port must match exactly).
 settings-box-client-id-label = client_id
 settings-box-client-secret-label = client_secret
-dialog-settings-category-cloud = Cloud
-dialog-settings-category-cloud-general = General
+dialog-settings-category-cloud = Network
+dialog-settings-category-cloud-general = Services
 settings-cloud-description = Enable or disable each cloud service. Disabled services are hidden from the tree in the left pane.
 settings-language-label = Language
 settings-language-japanese = Japanese
@@ -2115,7 +2124,7 @@ toast-tab-closed-folder-gone = Closed the tab because { $name } is gone
 toast-tab-locked = This tab is locked and can't be closed.
 toast-tab-move-last = Cannot move the last tab of a pane
 
-dialog-settings-category-navigation = Navigation
+dialog-settings-category-navigation = Cursor
 settings-navigation-wrap-cursor = Up / Down at either end of the list wraps to the other end
 settings-navigation-side-arrow-go-up = Left in the left pane / Right in the right pane goes to the parent folder
 settings-navigation-root-backspace-drives = Backspace at a location with no parent opens the drive list
@@ -2184,6 +2193,7 @@ settings-virtual-trash-max-label = Size limit per deletion (MB)
 settings-virtual-trash-max-description = Leave empty for the default of { $default } MB (1 to { $max } MB). A deletion whose total exceeds this stops without deleting anything and points you to Shift+Delete (permanent delete).
 dialog-settings-category-confirm-automation = Confirmations
 dialog-settings-category-confirm-before = Before acting
+dialog-settings-category-unmarked = When unmarked
 dialog-settings-category-confirm-unattended = Unattended
 settings-confirm-before-description = Chooses which kinds of operation stop and ask before they start.
 settings-confirm-before-copy = Ask before a copy starts
@@ -2225,7 +2235,7 @@ settings-migemo-status-disabled = Status: no dictionary configured (matching ASC
 settings-migemo-status-loading = Status: loading the dictionary...
 settings-migemo-status-ready = Status: dictionary loaded ({ $count } readings)
 settings-migemo-status-failed = Status: could not load the dictionary ({ $reason })
-dialog-settings-category-search = Search
+dialog-settings-category-search = Index
 settings-search-everything-check = Use Everything for searching local folders
 settings-search-everything-status-running = Status: Everything { $version } is running
 settings-search-everything-status-missing = Status: Everything is not running. Searches scan folders as before.
@@ -2250,7 +2260,7 @@ settings-bookmarks-alias-duplicate = Another registered folder already uses this
 settings-bookmark-show-folder-bar = Show folder bar
 
 # Pattern mark presets (#1487)
-dialog-settings-category-mark-presets = Pattern Marks
+dialog-settings-category-mark-presets = Presets
 settings-mark-presets-name-label = Name
 settings-mark-presets-pattern-label = Pattern
 settings-mark-presets-btn-save = Save
@@ -2258,7 +2268,7 @@ settings-mark-presets-hint = Patterns registered here can be recalled from Mark 
 settings-mark-presets-syntax = The format is [switches] pattern. -D folders only / -F files only / -U clear marks / -! invert marks / -- end of switches. Write m/…/ for a regular expression (case is ignored; use (?-i) to make it matter).
 
 # Saved filter presets (#1451)
-dialog-settings-category-saved-filters = Saved Filters
+dialog-settings-category-saved-filters = Presets
 settings-saved-filters-name-label = Name
 settings-saved-filters-query-label = Condition
 settings-saved-filters-hint = Conditions registered here can be recalled from Filter by Preset, Search with Saved Filter, and Copy/Move/Delete Filtered. Type a name and press Save to add one; an existing name is replaced. The order here is the order in the list.
@@ -2270,7 +2280,7 @@ settings-global-hide-description = Files and folders whose names match these pat
 settings-global-hide-patterns-label = Names to always hide (one per line; * and ? are allowed; case is ignored)
 
 # Settings export / import (#1504)
-dialog-settings-category-settings-transfer = Export & Import
+dialog-settings-category-settings-transfer = Backup
 settings-transfer-description = Collect your settings (config.toml, file tags and tab sets) into a single zip to carry to another machine or to restore later. Key bindings are part of config.toml. Cloud and connection credentials are not included, because they can only be decrypted on this machine. What gets exported is the saved settings (press OK first to save changes made in this dialog).
 settings-transfer-export-button = Export...
 settings-transfer-import-button = Import...

@@ -14,7 +14,7 @@
 ### 1.1 表示・非表示（#1505）
 
 帯は「表示」メニューの「ツールバー」・コマンドパレット（`toggle-toolbar`）・設定ダイアログの
-「表示」カテゴリから隠せます。状態は `LayoutState::show_toolbar` が持ち、`window.show_toolbar`
+「表示 › レイアウト」から隠せます。状態は `LayoutState::show_toolbar` が持ち、`window.show_toolbar`
 （既定 `true`）へ永続化します。既定キーは配っていません（`[keybindings]` で割り当て可能）。
 
 隠すと次の 4 つが同時に起きます。切り替えの入口は必ず

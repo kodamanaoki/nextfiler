@@ -1,4 +1,4 @@
-//! 「一般 > 常時非表示」パネル（#1457 M3）。全フォルダー共通で一覧とツリーから外す名前を
+//! 「フィルター > 常時非表示」パネル（#1457 M3）。全フォルダー共通で一覧とツリーから外す名前を
 //! 編集する。
 //!
 //! 一時解除（表示メニューから）はセッション限りの状態で保存しないため、ここには出さない
@@ -116,8 +116,8 @@ impl SettingsPanel for GlobalHidePanel {
     }
 
     fn write_to_config(&self, config: &mut Config) {
-        // clone-modify-write（`SettingsPanel::write_to_config` の規約）。「表示」パネルも同じ
-        // `[filter]` セクションの `clear_on_go_up` を書くため、ここでセクションを丸ごと差し替える
+        // clone-modify-write（`SettingsPanel::write_to_config` の規約）。「移動 › カーソル」
+        // パネル（`panel_navigation.rs`）も同じ `[filter]` セクションの `clear_on_go_up` を書くため、ここでセクションを丸ごと差し替える
         // と走査順であちらの値が消える。
         let mut filter = config.filter.clone().unwrap_or_default();
         // 空でも `Some(vec![])` を書き出す。`None` にすると toml がキーごと省くので、

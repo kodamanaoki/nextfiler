@@ -29,7 +29,7 @@
 | --- | --- |
 | 表示メニュー「フォルダーバー(&6)」 | `IDM_VIEW_FOLDER_BAR`。チェック付き。表示メニューの英字キーは尽きているので、空いていた数字の `6` をニーモニックにしている |
 | コマンドパレット | `toggle-folder-bar`（別名 `folder-bar` / `bookmark-bar`）。既定キーは配らない（`[keybindings]` で割り当て可能。[コマンド仕様](../operations/commands.md)） |
-| 設定ダイアログ「登録フォルダー」パネル | 「フォルダーバーを表示する」チェックボックス（`ID_BM_SHOW_FOLDER_BAR`）。表示パネル（`panel_display`）は満杯のため、登録フォルダーの置き場であるこちらに置く |
+| 設定ダイアログ「表示 › レイアウト」パネル | 「フォルダーバーを表示する」チェックボックス（`ID_CHECK_FOLDER_BAR`、`panel_layout.rs`） |
 
 状態は `LayoutState::show_folder_bar` が持ち、`window.show_folder_bar` へ永続化します（[設定・構成](../operations/configuration.md)）。切り替えの入口は必ず `LayoutController::apply_bar_visibility` を通します（Mica の延長量・トーストの下端余白・レイアウトの引き直しをまとめた合流点。[レイアウト 2.3](layout.md#23-ヘッダー帯omnibar-行--コマンドバー行--フォルダーバー行)）。
 

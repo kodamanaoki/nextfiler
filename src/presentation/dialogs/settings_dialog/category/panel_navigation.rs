@@ -1,7 +1,7 @@
-//! 「一般 > 移動」パネル（#1482）。カーソル・マウスによる移動の既定動作（`[navigation]`）を
+//! 「移動 > カーソル」パネル（#1482）。カーソル・マウスによる移動の既定動作（`[navigation]`）を
 //! チェックボックスで切り替える。
 //!
-//! 持つのは 4 つ（どれも既定オフ）:
+//! 持つのは 4 つ（どれも既定オフ）に、#2589 で他のパネルから移した 2 つを末尾に足した 6 つ:
 //!
 //! - 一覧の端で ↑↓ を押すと反対の端へ回る（`wrap_cursor`）
 //! - グループ非表示のとき、左ペインの ← / 右ペインの → で親フォルダーへ移動する
@@ -12,6 +12,13 @@
 //! 最後の 1 つは #1482 まで「表示」パネルにあった。「表示」は 96dpi 換算の残り高さが
 //! 乏しく、移動の設定を足す場所が無かったので、同じ `[navigation]` セクションを書く 4 つを
 //! ここへまとめた。config のキーは変えていないので、既存の `config.toml` はそのまま読める。
+//!
+//! 末尾の 2 つは #2589 で移した:
+//!
+//! - ドライブ切替で前回のフォルダーへ戻る（`remember_drive_dirs`, #1350, 既定オン）。
+//!   「タブ」パネルにあった。
+//! - 即時フィルター中の「上へ」でまずフィルターを解除する（`filter.clear_on_go_up`, #1442,
+//!   既定オフ）。「表示」パネルにあった。書き先は `[filter]` で、`[navigation]` ではない。
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
@@ -32,21 +39,27 @@ pub const ID_CHECK_WRAP_CURSOR: i32 = 3100;
 pub const ID_CHECK_SIDE_ARROW_GO_UP: i32 = 3101;
 pub const ID_CHECK_ROOT_BACKSPACE_DRIVES: i32 = 3102;
 pub const ID_CHECK_BLANK_DBLCLICK_GO_UP: i32 = 3103;
+pub const ID_CHECK_REMEMBER_DRIVE_DIRS: i32 = 3104;
+pub const ID_CHECK_FILTER_CLEAR_ON_GO_UP: i32 = 3105;
 
 // 行の矩形（96dpi 換算・`(x, y, width, height)`）。**`create` と `reposition` はこの表だけを
-// 見る**（`panel_display.rs` と同じ流儀）。
+// 見る**（`panel_layout.rs` と同じ流儀）。
 const ROW_WRAP_CURSOR: (i32, i32, i32, i32) = (16, 16, 460, 24);
 const ROW_SIDE_ARROW_GO_UP: (i32, i32, i32, i32) = (16, 48, 460, 24);
 const ROW_ROOT_BACKSPACE_DRIVES: (i32, i32, i32, i32) = (16, 80, 460, 24);
 const ROW_BLANK_DBLCLICK_GO_UP: (i32, i32, i32, i32) = (16, 112, 460, 24);
+const ROW_REMEMBER_DRIVE_DIRS: (i32, i32, i32, i32) = (16, 144, 460, 24);
+const ROW_FILTER_CLEAR_ON_GO_UP: (i32, i32, i32, i32) = (16, 176, 460, 24);
 
 /// 生成順に並べた行の矩形。`reposition` が [`NavigationPanel::controls_in_row_order`] と
 /// **同じ長さの配列**として対にするので、片方だけ増やすとコンパイルが通らない。
-const ROWS: [(i32, i32, i32, i32); 4] = [
+const ROWS: [(i32, i32, i32, i32); 6] = [
     ROW_WRAP_CURSOR,
     ROW_SIDE_ARROW_GO_UP,
     ROW_ROOT_BACKSPACE_DRIVES,
     ROW_BLANK_DBLCLICK_GO_UP,
+    ROW_REMEMBER_DRIVE_DIRS,
+    ROW_FILTER_CLEAR_ON_GO_UP,
 ];
 
 /// フォント適用の対象。件数は `ROWS` と突き合わせる。
@@ -55,6 +68,8 @@ const NAVIGATION_IDS: [i32; ROWS.len()] = [
     ID_CHECK_SIDE_ARROW_GO_UP,
     ID_CHECK_ROOT_BACKSPACE_DRIVES,
     ID_CHECK_BLANK_DBLCLICK_GO_UP,
+    ID_CHECK_REMEMBER_DRIVE_DIRS,
+    ID_CHECK_FILTER_CLEAR_ON_GO_UP,
 ];
 
 const BS_AUTOCHECKBOX: u32 = 0x0003;
@@ -68,6 +83,8 @@ pub struct NavigationPanel {
     side_arrow_go_up: HWND,
     root_backspace_drives: HWND,
     blank_dblclick_go_up: HWND,
+    remember_drive_dirs: HWND,
+    filter_clear_on_go_up: HWND,
 }
 
 /// 移動パネルのコントロールを生成する。
@@ -120,6 +137,21 @@ pub fn create(
         ID_CHECK_BLANK_DBLCLICK_GO_UP,
         config.blank_double_click_goes_up(),
     )?;
+    // ドライブごとの最終訪問ディレクトリの記憶（#1350）。**既定はオン**で、`[navigation]` が
+    // 無い旧 config もチェック付きで開く。
+    let remember_drive_dirs = make(
+        crate::fl!("settings-tab-remember-drive-dirs"),
+        ROW_REMEMBER_DRIVE_DIRS,
+        ID_CHECK_REMEMBER_DRIVE_DIRS,
+        config.remember_drive_dirs(),
+    )?;
+    // 即時フィルター中の「上へ」（#1442）。既定はオフ。
+    let filter_clear_on_go_up = make(
+        crate::fl!("settings-display-filter-clear-on-go-up"),
+        ROW_FILTER_CLEAR_ON_GO_UP,
+        ID_CHECK_FILTER_CLEAR_ON_GO_UP,
+        config.filter_clear_on_go_up(),
+    )?;
 
     DialogHelper::apply_font_to_controls(parent, &NAVIGATION_IDS, h_font);
 
@@ -129,6 +161,8 @@ pub fn create(
         side_arrow_go_up,
         root_backspace_drives,
         blank_dblclick_go_up,
+        remember_drive_dirs,
+        filter_clear_on_go_up,
     }))
 }
 
@@ -140,6 +174,8 @@ impl NavigationPanel {
             self.side_arrow_go_up,
             self.root_backspace_drives,
             self.blank_dblclick_go_up,
+            self.remember_drive_dirs,
+            self.filter_clear_on_go_up,
         ]
     }
 
@@ -165,6 +201,8 @@ impl SettingsPanel for NavigationPanel {
                 blank_dblclick_go_up: Self::is_checked(self.blank_dblclick_go_up),
             },
         );
+        write_remember_drive_dirs(config, Self::is_checked(self.remember_drive_dirs));
+        write_filter_clear_on_go_up(config, Self::is_checked(self.filter_clear_on_go_up));
     }
 
     fn reposition(&self, dpi: u32) {
@@ -213,10 +251,36 @@ fn write_navigation(config: &mut Config, checks: NavigationChecks) {
     nav.blank_double_click_go_up = Some(checks.blank_dblclick_go_up);
 }
 
+/// ドライブごとの最終訪問ディレクトリの記憶（#1350）のチェック状態を `[navigation]` へ書き出す。
+///
+/// 余白のダブルクリック（#1506, `write_navigation`）と同じく**既定側（オン）も明示的に書く**。
+/// 書かないと、一度オフにしてから戻したときに `remember_drive_dirs = false` が残り、設定で戻した
+/// のに記憶が働かないままになる。
+fn write_remember_drive_dirs(config: &mut Config, checked: bool) {
+    config
+        .navigation
+        .get_or_insert_with(Default::default)
+        .remember_drive_dirs = Some(checked);
+}
+
+/// 即時フィルター中の「上へ」でまずフィルターを解除するか（#1442）のチェック状態を `[filter]` へ
+/// 書き出す。
+///
+/// 減光（#1429）と同じく**既定側（オフ）も明示的に書く**。書かないと、一度オンにしてから
+/// 戻したときに `clear_on_go_up = true` が残り、設定で切ったのに 2 段階のままになる。
+///
+/// `write_to_config` から切り出してあるのは、コントロールを作らずにこの規則を固定するため。
+fn write_filter_clear_on_go_up(config: &mut Config, checked: bool) {
+    config
+        .filter
+        .get_or_insert_with(Default::default)
+        .clear_on_go_up = Some(checked);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::config::NavigationConfig;
+    use crate::domain::config::{FilterConfig, NavigationConfig};
     use crate::presentation::dialogs::settings_dialog::panel::test_support::PanelHost;
     use std::collections::BTreeMap;
 
@@ -253,7 +317,7 @@ mod tests {
         assert!(NAVIGATION_IDS.iter().all(|id| (3100..3200).contains(id)));
     }
 
-    /// 4 つのチェックボックスが Tab 巡回に入り、それぞれ 1 コントロール 1 群で閉じる。
+    /// 6 つのチェックボックスが Tab 巡回に入り、それぞれ 1 コントロール 1 群で閉じる。
     #[test]
     fn the_checkboxes_are_reachable_by_tab_and_each_closes_its_group() {
         let host = PanelHost::visible();
@@ -276,7 +340,8 @@ mod tests {
         }
     }
 
-    /// 初期状態は config を映す。既定は全部オフ、オンにした項目だけがチェック付きで開く。
+    /// 初期状態は config を映す。既定は「ドライブ切替で前回のフォルダー」（#1350）だけがオンで、
+    /// ほかはオフ。オンにした項目だけがチェック付きで開く。
     #[test]
     fn the_panel_opens_with_the_config_state() {
         let state = |config: &Config| {
@@ -284,17 +349,25 @@ mod tests {
             create(host.container(), HFONT::default(), 96, config).expect("パネルを作れない");
             NAVIGATION_IDS.map(|id| NavigationPanel::is_checked(host.control(id)))
         };
-        assert_eq!(state(&Config::default()), [false; 4]);
+        assert_eq!(
+            state(&Config::default()),
+            [false, false, false, false, true, false]
+        );
 
         let config = Config {
             navigation: Some(NavigationConfig {
                 wrap_cursor: Some(true),
                 root_backspace_drives: Some(true),
+                remember_drive_dirs: Some(false),
+                ..Default::default()
+            }),
+            filter: Some(FilterConfig {
+                clear_on_go_up: Some(true),
                 ..Default::default()
             }),
             ..Default::default()
         };
-        assert_eq!(state(&config), [true, false, true, false]);
+        assert_eq!(state(&config), [true, false, true, false, false, true]);
     }
 
     /// オフへ戻した設定は `Some(false)` として書き出す。キーごと消すと旧 `true` が生き残る。
@@ -357,5 +430,77 @@ mod tests {
         assert!(config.side_arrow_goes_up());
         assert!(!config.root_backspace_opens_drives());
         assert!(config.blank_double_click_goes_up());
+    }
+
+    /// #1350: オフへ戻した設定は `Some(false)` として書き出す。キーごと消すと旧 `true` が
+    /// 生き残り、設定で切ったのにドライブの記憶が働き続ける。
+    #[test]
+    fn turning_the_remember_drive_dirs_off_writes_false_instead_of_dropping_the_key() {
+        let mut config = Config {
+            navigation: Some(NavigationConfig {
+                remember_drive_dirs: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        write_remember_drive_dirs(&mut config, false);
+
+        assert_eq!(
+            config
+                .navigation
+                .as_ref()
+                .expect("[navigation] は残る")
+                .remember_drive_dirs,
+            Some(false)
+        );
+        assert!(!config.remember_drive_dirs());
+    }
+
+    /// #1350: `[navigation]` セクションが無い旧 config でも、オンにすればセクションごと
+    /// 作られる。
+    #[test]
+    fn turning_the_remember_drive_dirs_on_creates_the_section() {
+        let mut config = Config::default();
+
+        write_remember_drive_dirs(&mut config, true);
+
+        assert!(config.remember_drive_dirs());
+    }
+
+    /// #1442: オフへ戻した設定は `Some(false)` として書き出す。キーごと消すと旧 `true` が
+    /// 生き残り、設定で切ったのに「上へ」が 2 段階のままになる。
+    #[test]
+    fn turning_the_filter_clear_off_writes_false_instead_of_dropping_the_key() {
+        let mut config = Config {
+            filter: Some(FilterConfig {
+                clear_on_go_up: Some(true),
+                hide_patterns: None,
+                held_scopes_operations: None,
+            }),
+            ..Default::default()
+        };
+
+        write_filter_clear_on_go_up(&mut config, false);
+
+        assert_eq!(
+            config
+                .filter
+                .as_ref()
+                .expect("[filter] は残る")
+                .clear_on_go_up,
+            Some(false)
+        );
+        assert!(!config.filter_clear_on_go_up());
+    }
+
+    /// #1442: `[filter]` セクションが無い旧 config でも、オンにすればセクションごと作られる。
+    #[test]
+    fn turning_the_filter_clear_on_creates_the_section() {
+        let mut config = Config::default();
+
+        write_filter_clear_on_go_up(&mut config, true);
+
+        assert!(config.filter_clear_on_go_up());
     }
 }

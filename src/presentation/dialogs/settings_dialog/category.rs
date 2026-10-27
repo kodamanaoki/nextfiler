@@ -12,6 +12,8 @@
 //!
 //! 1. `settings_dialog/category/panel_xxx.rs` を作る（[`SettingsPanel`] 実装 + `create`）。
 //! 2. **このファイル**へ `pub mod panel_xxx;` と [`CATEGORIES`] のエントリを 1 つずつ足す。
+//!    置き場所は既存のグループの下（ルート直下にパネルを置かない・3 段目を作らない。
+//!    [`CATEGORIES`] の「形と並び」）。
 //!
 //! パネルの `pub mod` 宣言をここに置き、パネル本体を `category/` 配下に置いているのは、
 //! **カテゴリ登録で編集するファイルをこの 1 本に閉じる**ため（#1315）。以前は宣言が
@@ -39,7 +41,6 @@ pub mod panel_box;
 pub mod panel_cloud;
 pub mod panel_confirm_before;
 pub mod panel_diff;
-pub mod panel_display;
 pub mod panel_editor;
 pub mod panel_file_operations;
 pub mod panel_font;
@@ -48,6 +49,8 @@ pub mod panel_google_drive;
 pub mod panel_icons;
 pub mod panel_keybindings;
 pub mod panel_language;
+pub mod panel_layout;
+pub mod panel_list;
 pub mod panel_mark_presets;
 pub mod panel_migemo;
 pub mod panel_navigation;
@@ -62,6 +65,7 @@ pub mod panel_tab;
 pub mod panel_theme;
 pub mod panel_timestamps;
 pub mod panel_unattended;
+pub mod panel_unmarked;
 pub mod panel_user_commands;
 pub mod panel_verify;
 pub mod panel_viewer;
@@ -104,7 +108,21 @@ pub struct CategorySpec {
 /// 「OK 時の `write_to_config` の走査順」でもある。走査順に意味を持たせないため、同じ config
 /// セクションを触るパネルは clone-modify-write する規約になっている
 /// （[`SettingsPanel::write_to_config`] のドキュメント参照）。
+///
+/// # 形と並び（#2588 の案を #2589 で実装）
+///
+/// - **ルート直下はパネルを持たないグループだけ**、深さは「グループ › リーフ」の 2 段に固定する
+///   （`the_tree_is_groups_then_leaves` が縛る）。
+/// - グループは意味で切り、リーフ 1 枚＝1 つの話題。粒度は項目数でなく話題でそろえる——パネル
+///   領域は 96dpi 換算で 446px しか無く、説明の長い項目は 1〜2 個で 1 枚を使い切るため。
+/// - 並びは Windows のオプションダイアログの慣習（先頭が「全般」、次が「表示」）のあと、
+///   メニューバーの順（ディレクトリ → ネットワーク → 編集 → ツール → 設定）に沿う。メニューに
+///   無い話題（外観・フィルター・検索）は意味の近い「表示」の直後に置く。
+/// - 項目は話題の場所に置く。かつて余白の都合で別のパネルへ逃がしていた 4 項目
+///   （フォルダーバー・ドライブ切替の記憶・絞り込み中の「上へ」・マークしていないときの動き）は
+///   #2589 で話題の場所へ戻した。config のキーはどれも変えていない。
 pub const CATEGORIES: &[CategorySpec] = &[
+    // ── 全般 ────────────────────────────────────────────────
     CategorySpec {
         id: "general",
         i18n_key: "dialog-settings-category-general",
@@ -119,49 +137,7 @@ pub const CATEGORIES: &[CategorySpec] = &[
             panel_language::create(hwnd, font, dpi, deps.config)
         }),
     },
-    CategorySpec {
-        id: "display",
-        i18n_key: "dialog-settings-category-display",
-        parent: Some("general"),
-        make_panel: Some(|hwnd, font, dpi, deps| {
-            panel_display::create(hwnd, font, dpi, deps.config)
-        }),
-    },
-    // プレビュー（#1471）。ファイル送り（#1408）・スライドショーの間隔（#2015）・自動読み込みの
-    // 除外パターン。「表示」パネルに余白が無く除外の欄を足せないので、#1408 / #2015 と合わせて
-    // 移した。
-    CategorySpec {
-        id: "preview",
-        i18n_key: "dialog-settings-category-preview",
-        parent: Some("general"),
-        make_panel: Some(|hwnd, font, dpi, deps| {
-            panel_preview::create(hwnd, font, dpi, deps.config)
-        }),
-    },
-    // タブ（#1992）。タブを開くときと閉じたあとの既定をまとめる。「表示」の隣に置くのは、
-    // 窓の見え方の次に来るのが「その中で何枚開くか」だから。**「表示」へ足せないのが直接の
-    // 理由**でもある——#1992 の時点のあちらは 96dpi 換算の残り高さが 2px しか無く、行を 1 つも
-    // 足せなかった（#1482 で余白ダブルクリックを「移動」へ移したので、今は 1 行ぶん空いている）。#1261 / #1712 の 2 件はここへ移してある。
-    CategorySpec {
-        id: "tab",
-        i18n_key: "dialog-settings-category-tab",
-        parent: Some("general"),
-        make_panel: Some(|hwnd, font, dpi, deps| panel_tab::create(hwnd, font, dpi, deps.config)),
-    },
-    // 移動（#1482）。カーソル・マウスによる移動の既定動作（端ループ・←→で親・ルートの
-    // Backspace・余白のダブルクリック）。「タブ」の隣に置くのは、どれも「一覧のどこへ動くか」
-    // の設定で、窓の見え方（「表示」）とは別の話題だから。「表示」は行の余地が乏しい。
-    CategorySpec {
-        id: "navigation",
-        i18n_key: "dialog-settings-category-navigation",
-        parent: Some("general"),
-        make_panel: Some(|hwnd, font, dpi, deps| {
-            panel_navigation::create(hwnd, font, dpi, deps.config)
-        }),
-    },
-    // 起動（#1472）。起動時にどこを開くか。「表示」の隣に置くのは、窓の見え方の次に来るのが
-    // 「開いた瞬間どこに居るか」だから。「表示」パネルへ足さないのは、あちらが一覧・ペインの
-    // 見せ方の設定で埋まっており、起動時の挙動は別の話題になるため。
+    // 起動（#1472）。起動時にどこを開くか・サインイン時の起動・常駐。
     CategorySpec {
         id: "startup",
         i18n_key: "dialog-settings-category-startup",
@@ -170,198 +146,52 @@ pub const CATEGORIES: &[CategorySpec] = &[
             panel_startup::create(hwnd, font, dpi, deps.config)
         }),
     },
-    // パターンマーク（#1487）。`G` のドロップダウンへ並べる名前付きプリセットの登録先。
-    // 「起動」の隣に置くのは、どちらも**一覧の見え方ではなく操作の下ごしらえ**だから。
-    // 呼び出しは Omnibar 側にあり、ここは登録するだけの場所である。
+    // バックアップ（#1504。設定一式の書き出し / 読み込み）。値を編集するのではなくその場で
+    // 実行する操作だが、ルート直下にパネルを置かない規則に合わせて「全般」の末尾に置く。
     CategorySpec {
-        id: "mark-presets",
-        i18n_key: "dialog-settings-category-mark-presets",
+        id: "settings-transfer",
+        i18n_key: "dialog-settings-category-settings-transfer",
         parent: Some("general"),
-        make_panel: Some(|hwnd, font, dpi, deps| {
-            panel_mark_presets::create(hwnd, font, dpi, deps.config)
-        }),
+        make_panel: Some(|hwnd, font, dpi, _deps| panel_settings_transfer::create(hwnd, font, dpi)),
     },
-    // 保存可能フィルター（#1451）。即時フィルター／検索の条件式に名前を付けて登録する場所。
-    // 「パターンマーク」の隣に置くのは、どちらも「呼び出しは他画面・ここは登録だけ」という
-    // 同じ形の名前付きプリセットだから。呼び出し側は「プリセットで絞り込み」ポップアップ・
-    // Omnibar の `search-saved-filter`・`copy-filtered` / `move-filtered` / `delete-filtered`。
+    // ── 表示（表示メニューの「画面の組み立て」と「一覧の見え方」） ─────────
     CategorySpec {
-        id: "saved-filters",
-        i18n_key: "dialog-settings-category-saved-filters",
-        parent: Some("general"),
-        make_panel: Some(|hwnd, font, dpi, deps| {
-            panel_saved_filters::create(hwnd, font, dpi, deps.config)
-        }),
-    },
-    // 常時非表示パターン（#1457）。全フォルダー共通で一覧とツリーから外す名前の登録先。
-    // 「表示」パネルは最下端が 424/446 で満杯だったため（#2015 の時点。#1482 以降は 392）、複数行エディットを持つ
-    // 独立カテゴリにした。「パターンマーク」の隣に置くのは、どちらもワイルドカードの表だから。
-    CategorySpec {
-        id: "global-hide",
-        i18n_key: "dialog-settings-category-global-hide",
-        parent: Some("general"),
-        make_panel: Some(|hwnd, font, dpi, deps| {
-            panel_global_hide::create(hwnd, font, dpi, deps.config)
-        }),
-    },
-    // ファイル操作（#1583 / #1486 / #1485）。「運ぶときに何を保つか」をまとめる場所。
-    // 「表示」の隣に置くのは、一覧の見え方とは別の「運ぶときの既定」だから。
-    //
-    // **枝にしてあるのは高さが足りないから**（#1448 の「確認と自動化」と同じ理由）。パネル
-    // 領域は 96dpi 換算で 446px で、アクセス権のコンボ 2 つ + 説明だけで 394px を使う。
-    // 更新日時の保持（#1486）と比較の許容差（#1485）——どちらも説明が長い——は 1 枚に載らない。
-    CategorySpec {
-        id: "file-operations",
-        i18n_key: "dialog-settings-category-file-operations",
-        parent: Some("general"),
+        id: "view",
+        i18n_key: "dialog-settings-category-view",
+        parent: None,
         make_panel: None,
     },
-    // アクセス権（#1583）。コピー / 移動先の ACL をどう扱うか。
+    // レイアウト（#2589）。2 画面・ツリー・ツールバー・ステータスバー・フォルダーバー。
     CategorySpec {
-        id: "file-operations-acl",
-        i18n_key: "dialog-settings-category-file-operations-acl",
-        parent: Some("file-operations"),
+        id: "layout",
+        i18n_key: "dialog-settings-category-layout",
+        parent: Some("view"),
         make_panel: Some(|hwnd, font, dpi, deps| {
-            panel_file_operations::create(hwnd, font, dpi, deps.config)
+            panel_layout::create(hwnd, font, dpi, deps.config)
         }),
     },
-    // タイムスタンプ（#1486 / #1485）。運んだフォルダーの更新日時を保つか・更新日時の比較で
-    // どこまでを「同時刻」とみなすか。**同じ `[file_operations]` を触る 2 枚目**で、書き戻しは
-    // どちらも clone-modify-write なので走査順に依存しない。
+    // 一覧（#2589）。減光・1 行おきの色・自然順・列幅の自動調整 / 自動非表示。
     CategorySpec {
-        id: "file-operations-timestamps",
-        i18n_key: "dialog-settings-category-file-operations-timestamps",
-        parent: Some("file-operations"),
+        id: "list",
+        i18n_key: "dialog-settings-category-list",
+        parent: Some("view"),
+        make_panel: Some(|hwnd, font, dpi, deps| panel_list::create(hwnd, font, dpi, deps.config)),
+    },
+    // アイコン（#1374）。取得の速度と品質のトレードオフ（簡易モード・拡張子指定・タイムアウト）。
+    CategorySpec {
+        id: "icons",
+        i18n_key: "dialog-settings-category-icons",
+        parent: Some("view"),
+        make_panel: Some(|hwnd, font, dpi, deps| panel_icons::create(hwnd, font, dpi, deps.config)),
+    },
+    // プレビュー（#1471）。ファイル送り（#1408）・スライドショーの間隔（#2015）・自動読み込みの
+    // 除外パターン。
+    CategorySpec {
+        id: "preview",
+        i18n_key: "dialog-settings-category-preview",
+        parent: Some("view"),
         make_panel: Some(|hwnd, font, dpi, deps| {
-            panel_timestamps::create(hwnd, font, dpi, deps.config)
-        }),
-    },
-    // 並列実行（#1475）。無関係な宛先どうしを並列に走らせるか。**同じ `[file_operations]` を
-    // 触る 3 枚目**で clone-modify-write。
-    CategorySpec {
-        id: "file-operations-parallel",
-        i18n_key: "dialog-settings-category-file-operations-parallel",
-        parent: Some("file-operations"),
-        make_panel: Some(|hwnd, font, dpi, deps| {
-            panel_parallel::create(hwnd, font, dpi, deps.config)
-        }),
-    },
-    // 検証（#1387）。コピー後に読み直して照合するかの既定。**同じ `[file_operations]` を
-    // 触る 4 枚目**で clone-modify-write。
-    CategorySpec {
-        id: "file-operations-verify",
-        i18n_key: "dialog-settings-category-file-operations-verify",
-        parent: Some("file-operations"),
-        make_panel: Some(|hwnd, font, dpi, deps| {
-            panel_verify::create(hwnd, font, dpi, deps.config)
-        }),
-    },
-    // 注意喚起（#2669）。ジョブ完了・入力待ちのときのタスクバー点滅と最小化の復元。**同じ
-    // `[file_operations]` を触る 5 枚目**で clone-modify-write。
-    CategorySpec {
-        id: "file-operations-attention",
-        i18n_key: "dialog-settings-category-file-operations-attention",
-        parent: Some("file-operations"),
-        make_panel: Some(|hwnd, font, dpi, deps| {
-            panel_attention::create(hwnd, font, dpi, deps.config)
-        }),
-    },
-    // 仮想ごみ箱（#1434 / #2715）。ごみ箱の無い保存先で削除した項目の保持日数と退避サイズの
-    // 上限。**同じ `[file_operations]` を触る 6 枚目**で clone-modify-write。
-    CategorySpec {
-        id: "file-operations-virtual-trash",
-        i18n_key: "dialog-settings-category-file-operations-virtual-trash",
-        parent: Some("file-operations"),
-        make_panel: Some(|hwnd, font, dpi, deps| {
-            panel_virtual_trash::create(hwnd, font, dpi, deps.config)
-        }),
-    },
-    // 確認と自動化（#1448 / #1484）。確認をどこで出す / 出さないか。「ファイル操作」の隣に
-    // 置くのは、あちらが「運ぶときに何を保つか」で、こちらが「どこで手を止めるか」だから
-    // ——同じ転送の話でも探しに行く場所が違う。
-    //
-    // **枝にしてあるのは高さが足りないから**。パネル領域は 96dpi 換算で 446px で、無人モード
-    // だけで 378px を使う（en の説明が 8 行要る, #1448）。確認を増やす側（#1484）は
-    // チェックボックス 4 個とコンボ 1 個で 250px 前後になり、1 枚には収まらない。
-    // **同じ枝の下に並べる**ことで #1448 の「増やす設定と減らす設定が別の場所にあると、
-    // 利用者はどちらか一方しか見つけられない」は保っている。
-    CategorySpec {
-        id: "confirm-automation",
-        i18n_key: "dialog-settings-category-confirm-automation",
-        parent: Some("general"),
-        make_panel: None,
-    },
-    // 操作前の確認（#1484）。確認を**増やす**側。無人モードより前に置くのは、既定のまま
-    // （確認する）の利用者がまず見るのがこちらだから。
-    CategorySpec {
-        id: "confirm-before",
-        i18n_key: "dialog-settings-category-confirm-before",
-        parent: Some("confirm-automation"),
-        make_panel: Some(|hwnd, font, dpi, deps| {
-            panel_confirm_before::create(hwnd, font, dpi, deps.config)
-        }),
-    },
-    // 無人モード（#1448）。確認を**減らす**側。
-    CategorySpec {
-        id: "confirm-unattended",
-        i18n_key: "dialog-settings-category-confirm-unattended",
-        parent: Some("confirm-automation"),
-        make_panel: Some(|hwnd, font, dpi, deps| {
-            panel_unattended::create(hwnd, font, dpi, deps.config)
-        }),
-    },
-    // エディター（#1490）・ビューアー（#855）・ユーザーコマンド（#867）はどれも「一般」の子。
-    // エディターをビューアーの前に置くのは、`E` と `V` が同じ規約の兄弟だから——並べておけば
-    // 「片方にしか無い設定」を探しに行かずに済む。
-    CategorySpec {
-        id: "editor",
-        i18n_key: "dialog-settings-category-editor",
-        parent: Some("general"),
-        make_panel: Some(|hwnd, font, dpi, deps| {
-            panel_editor::create(hwnd, font, dpi, deps.config)
-        }),
-    },
-    // 開くアプリ（#1358）。`X` / Enter の拡張子別振り分け。ビューアーの隣に置くのは、
-    // 「どのアプリで開くか」を決める 3 つ（`E` / `V` / `X`）を並べるため。
-    CategorySpec {
-        id: "open",
-        i18n_key: "dialog-settings-category-open",
-        parent: Some("general"),
-        make_panel: Some(|hwnd, font, dpi, deps| panel_open::create(hwnd, font, dpi, deps.config)),
-    },
-    CategorySpec {
-        id: "viewer",
-        i18n_key: "dialog-settings-category-viewer",
-        parent: Some("general"),
-        make_panel: Some(|hwnd, font, dpi, deps| {
-            panel_viewer::create(hwnd, font, dpi, deps.config)
-        }),
-    },
-    // 差分ツール（#1382）。「差分ツールで比較」の起動コマンド。開くアプリ系の並びの末尾に置く。
-    CategorySpec {
-        id: "diff",
-        i18n_key: "dialog-settings-category-diff",
-        parent: Some("general"),
-        make_panel: Some(|hwnd, font, dpi, deps| panel_diff::create(hwnd, font, dpi, deps.config)),
-    },
-    CategorySpec {
-        id: "user-commands",
-        i18n_key: "dialog-settings-category-user-commands",
-        parent: Some("general"),
-        make_panel: Some(|hwnd, font, dpi, deps| {
-            panel_user_commands::create(hwnd, font, dpi, deps.config)
-        }),
-    },
-    // キーバインド（#1409）。`[keybindings]` の確認と編集。ユーザーコマンドの隣に置くのは、
-    // エイリアスを付けた登録がここでキーを持てるから（#1344）。ただし一覧はダイアログを開いた
-    // 時点の登録から作るので、同じダイアログでエイリアスを付け足した・変えた登録は、一度 OK して
-    // 開き直すまでここに出ない（`panel_keybindings.rs` 冒頭）。
-    CategorySpec {
-        id: "keybindings",
-        i18n_key: "dialog-settings-category-keybindings",
-        parent: Some("general"),
-        make_panel: Some(|hwnd, font, dpi, deps| {
-            panel_keybindings::create(hwnd, font, dpi, deps.config)
+            panel_preview::create(hwnd, font, dpi, deps.config)
         }),
     },
     // 自動更新（#1375）。ディレクトリ監視の効き方（デバウンス窓・項目数閾値・除外パス）。
@@ -369,35 +199,10 @@ pub const CATEGORIES: &[CategorySpec] = &[
     CategorySpec {
         id: "watch",
         i18n_key: "dialog-settings-category-watch",
-        parent: Some("general"),
+        parent: Some("view"),
         make_panel: Some(|hwnd, font, dpi, deps| panel_watch::create(hwnd, font, dpi, deps.config)),
     },
-    // アイコン（#1374）。取得の速度と品質のトレードオフ（簡易モード・拡張子指定・タイムアウト）。
-    CategorySpec {
-        id: "icons",
-        i18n_key: "dialog-settings-category-icons",
-        parent: Some("general"),
-        make_panel: Some(|hwnd, font, dpi, deps| panel_icons::create(hwnd, font, dpi, deps.config)),
-    },
-    // migemo 対応インクリメンタルサーチ（#864）。辞書は同梱しないので、置き場所を指す
-    // 設定と読み込み状態の表示がここに要る。
-    CategorySpec {
-        id: "migemo",
-        i18n_key: "dialog-settings-category-migemo",
-        parent: Some("general"),
-        make_panel: Some(|hwnd, font, dpi, deps| {
-            panel_migemo::create(hwnd, font, dpi, deps.config, deps.migemo)
-        }),
-    },
-    // `search://` の外部索引（Everything, #651）。索引を使うかと、常駐しているかの表示。
-    CategorySpec {
-        id: "search",
-        i18n_key: "dialog-settings-category-search",
-        parent: Some("general"),
-        make_panel: Some(|hwnd, font, dpi, deps| {
-            panel_search::create(hwnd, font, dpi, deps.config)
-        }),
-    },
+    // ── 外観 ────────────────────────────────────────────────
     CategorySpec {
         id: "appearance",
         i18n_key: "dialog-settings-category-appearance",
@@ -416,21 +221,95 @@ pub const CATEGORIES: &[CategorySpec] = &[
         parent: Some("appearance"),
         make_panel: Some(|hwnd, font, dpi, deps| panel_font::create(hwnd, font, dpi, deps.config)),
     },
+    // ── フィルター（何を出すか。「どう見せるか」の表示とは別の意味） ─────────
+    CategorySpec {
+        id: "filter",
+        i18n_key: "dialog-settings-category-filter",
+        parent: None,
+        make_panel: None,
+    },
+    // 常時非表示パターン（#1457）。全フォルダー共通で一覧とツリーから外す名前の登録先。
+    CategorySpec {
+        id: "global-hide",
+        i18n_key: "dialog-settings-category-global-hide",
+        parent: Some("filter"),
+        make_panel: Some(|hwnd, font, dpi, deps| {
+            panel_global_hide::create(hwnd, font, dpi, deps.config)
+        }),
+    },
+    // フィルターのプリセット（#1451）。即時フィルター／検索の条件式に名前を付けて登録する場所。
+    // 呼び出し側は「プリセットで絞り込み」ポップアップ・Omnibar の `search-saved-filter`・
+    // `copy-filtered` / `move-filtered` / `delete-filtered`。
+    CategorySpec {
+        id: "saved-filters",
+        i18n_key: "dialog-settings-category-saved-filters",
+        parent: Some("filter"),
+        make_panel: Some(|hwnd, font, dpi, deps| {
+            panel_saved_filters::create(hwnd, font, dpi, deps.config)
+        }),
+    },
+    // ── 検索 ────────────────────────────────────────────────
+    CategorySpec {
+        id: "find",
+        i18n_key: "dialog-settings-category-find",
+        parent: None,
+        make_panel: None,
+    },
+    // migemo 対応インクリメンタルサーチ（#864）。辞書は同梱しないので、置き場所を指す
+    // 設定と読み込み状態の表示がここに要る。
+    CategorySpec {
+        id: "migemo",
+        i18n_key: "dialog-settings-category-migemo",
+        parent: Some("find"),
+        make_panel: Some(|hwnd, font, dpi, deps| {
+            panel_migemo::create(hwnd, font, dpi, deps.config, deps.migemo)
+        }),
+    },
+    // 索引（`search://` の外部索引 Everything, #651）。索引を使うかと、常駐しているかの表示。
+    CategorySpec {
+        id: "search",
+        i18n_key: "dialog-settings-category-search",
+        parent: Some("find"),
+        make_panel: Some(|hwnd, font, dpi, deps| {
+            panel_search::create(hwnd, font, dpi, deps.config)
+        }),
+    },
+    // ── 移動（ディレクトリ メニュー） ─────────────────────────────
+    CategorySpec {
+        id: "movement",
+        i18n_key: "dialog-settings-category-movement",
+        parent: None,
+        make_panel: None,
+    },
+    // カーソル（#1482）。カーソル・マウスによる移動の既定動作（端ループ・←→で親・ルートの
+    // Backspace・余白のダブルクリック）と、ドライブ切替の記憶・絞り込み中の「上へ」。
+    CategorySpec {
+        id: "navigation",
+        i18n_key: "dialog-settings-category-navigation",
+        parent: Some("movement"),
+        make_panel: Some(|hwnd, font, dpi, deps| {
+            panel_navigation::create(hwnd, font, dpi, deps.config)
+        }),
+    },
+    // タブ（#1992）。タブを開くときと閉じたあとの既定。
+    CategorySpec {
+        id: "tab",
+        i18n_key: "dialog-settings-category-tab",
+        parent: Some("movement"),
+        make_panel: Some(|hwnd, font, dpi, deps| panel_tab::create(hwnd, font, dpi, deps.config)),
+    },
     CategorySpec {
         id: "bookmarks",
         i18n_key: "dialog-settings-category-bookmarks",
-        parent: None,
+        parent: Some("movement"),
         make_panel: Some(|hwnd, font, dpi, deps| {
-            panel_bookmark::create(
-                hwnd,
-                font,
-                dpi,
-                deps.config,
-                deps.registered_folder_manager.clone(),
-            )
+            panel_bookmark::create(hwnd, font, dpi, deps.registered_folder_manager.clone())
         }),
     },
-    // クラウド（親）配下に「全般（有効/無効）」「Google Drive」「Box」の 3 ページを並べる。
+    // ── ネットワーク（ネットワーク メニュー: サインイン・クラウドの管理） ──────────
+    //
+    // 「サービス」（有効/無効）を Google Drive / Box より前に置く。どちらも同じセクションを
+    // clone-modify-write するので走査順には依存しない（`panel_cloud.rs` 冒頭）。
     CategorySpec {
         id: "cloud",
         i18n_key: "dialog-settings-category-cloud",
@@ -457,19 +336,224 @@ pub const CATEGORIES: &[CategorySpec] = &[
         parent: Some("cloud"),
         make_panel: Some(|hwnd, font, dpi, deps| panel_box::create(hwnd, font, dpi, deps.config)),
     },
-    // 設定一式の書き出し / 読み込み（#1504）。値を編集するのではなくその場で実行する操作
-    // なので、どの設定の子でもなくルート直下に置く。
+    // ── マーク（編集 メニュー: パターンでマーク・プリセット） ─────────────
     CategorySpec {
-        id: "settings-transfer",
-        i18n_key: "dialog-settings-category-settings-transfer",
+        id: "mark",
+        i18n_key: "dialog-settings-category-mark",
         parent: None,
-        make_panel: Some(|hwnd, font, dpi, _deps| panel_settings_transfer::create(hwnd, font, dpi)),
+        make_panel: None,
+    },
+    // パターンマークのプリセット（#1487）。`G` のドロップダウンへ並べる名前付きプリセットの
+    // 登録先。呼び出しは Omnibar 側にあり、ここは登録するだけの場所である。
+    CategorySpec {
+        id: "mark-presets",
+        i18n_key: "dialog-settings-category-mark-presets",
+        parent: Some("mark"),
+        make_panel: Some(|hwnd, font, dpi, deps| {
+            panel_mark_presets::create(hwnd, font, dpi, deps.config)
+        }),
+    },
+    // 未マーク時（#1484 の一部を #2589 で分離）。マークを付けずに操作キーを押したときの動き。
+    // 確認ではなくマークの話題なので「確認 › 操作前」から移した。`[confirmations]` を
+    // 操作前パネルと一緒に書くが、どちらも clone-modify-write。
+    CategorySpec {
+        id: "unmarked",
+        i18n_key: "dialog-settings-category-unmarked",
+        parent: Some("mark"),
+        make_panel: Some(|hwnd, font, dpi, deps| {
+            panel_unmarked::create(hwnd, font, dpi, deps.config)
+        }),
+    },
+    // ── ファイル操作（ファイルへの作用: 運ぶときに何を保つか） ──────────────
+    //
+    // 以下 4 枚と「ジョブ」の 2 枚は同じ `[file_operations]` を触る。書き戻しはどれも
+    // clone-modify-write なので走査順に依存しない。
+    CategorySpec {
+        id: "file-operations",
+        i18n_key: "dialog-settings-category-file-operations",
+        parent: None,
+        make_panel: None,
+    },
+    // 検証（#1387）。コピー後に読み直して照合するかの既定。
+    CategorySpec {
+        id: "file-operations-verify",
+        i18n_key: "dialog-settings-category-file-operations-verify",
+        parent: Some("file-operations"),
+        make_panel: Some(|hwnd, font, dpi, deps| {
+            panel_verify::create(hwnd, font, dpi, deps.config)
+        }),
+    },
+    // アクセス権（#1583）。コピー / 移動先の ACL をどう扱うか。
+    CategorySpec {
+        id: "file-operations-acl",
+        i18n_key: "dialog-settings-category-file-operations-acl",
+        parent: Some("file-operations"),
+        make_panel: Some(|hwnd, font, dpi, deps| {
+            panel_file_operations::create(hwnd, font, dpi, deps.config)
+        }),
+    },
+    // タイムスタンプ（#1486 / #1485）。運んだフォルダーの更新日時を保つか・更新日時の比較で
+    // どこまでを「同時刻」とみなすか。
+    CategorySpec {
+        id: "file-operations-timestamps",
+        i18n_key: "dialog-settings-category-file-operations-timestamps",
+        parent: Some("file-operations"),
+        make_panel: Some(|hwnd, font, dpi, deps| {
+            panel_timestamps::create(hwnd, font, dpi, deps.config)
+        }),
+    },
+    // 仮想ごみ箱（#1434 / #2715）。ごみ箱の無い保存先で削除した項目の保持日数と退避サイズの
+    // 上限。
+    CategorySpec {
+        id: "file-operations-virtual-trash",
+        i18n_key: "dialog-settings-category-file-operations-virtual-trash",
+        parent: Some("file-operations"),
+        make_panel: Some(|hwnd, font, dpi, deps| {
+            panel_virtual_trash::create(hwnd, font, dpi, deps.config)
+        }),
+    },
+    // ── 確認（途中で手を止めるか。ファイル操作の直後） ────────────────────
+    //
+    // 確認を**増やす**側（操作前, #1484）と**減らす**側（無人モード, #1448）を同じグループに
+    // 隣り合わせて置く——#1448 の「増やす設定と減らす設定が別の場所にあると、利用者はどちらか
+    // 一方しか見つけられない」。1 枚に収めないのは高さが足りないから（無人モードだけで 378px）。
+    CategorySpec {
+        id: "confirm-automation",
+        i18n_key: "dialog-settings-category-confirm-automation",
+        parent: None,
+        make_panel: None,
+    },
+    CategorySpec {
+        id: "confirm-before",
+        i18n_key: "dialog-settings-category-confirm-before",
+        parent: Some("confirm-automation"),
+        make_panel: Some(|hwnd, font, dpi, deps| {
+            panel_confirm_before::create(hwnd, font, dpi, deps.config)
+        }),
+    },
+    CategorySpec {
+        id: "confirm-unattended",
+        i18n_key: "dialog-settings-category-confirm-unattended",
+        parent: Some("confirm-automation"),
+        make_panel: Some(|hwnd, font, dpi, deps| {
+            panel_unattended::create(hwnd, font, dpi, deps.config)
+        }),
+    },
+    // ── ジョブ（ジョブの走り方。ジョブ一覧はツールメニューだが、ファイル操作と意味が続く） ──
+    CategorySpec {
+        id: "jobs",
+        i18n_key: "dialog-settings-category-jobs",
+        parent: None,
+        make_panel: None,
+    },
+    // 並列実行（#1475）。無関係な宛先どうしを並列に走らせるか。
+    CategorySpec {
+        id: "file-operations-parallel",
+        i18n_key: "dialog-settings-category-file-operations-parallel",
+        parent: Some("jobs"),
+        make_panel: Some(|hwnd, font, dpi, deps| {
+            panel_parallel::create(hwnd, font, dpi, deps.config)
+        }),
+    },
+    // 注意喚起（#2669）。ジョブ完了・入力待ちのときのタスクバー点滅と最小化の復元。
+    CategorySpec {
+        id: "file-operations-attention",
+        i18n_key: "dialog-settings-category-file-operations-attention",
+        parent: Some("jobs"),
+        make_panel: Some(|hwnd, font, dpi, deps| {
+            panel_attention::create(hwnd, font, dpi, deps.config)
+        }),
+    },
+    // ── 外部アプリ（ツール メニュー: 外部プログラムを登録して起動する） ──────────
+    CategorySpec {
+        id: "external-apps",
+        i18n_key: "dialog-settings-category-external-apps",
+        parent: None,
+        make_panel: None,
+    },
+    // 開くアプリ（#1358）。`X` / Enter の拡張子別振り分け。エディター（`E`）・ビューアー（`V`）と
+    // 「どのアプリで開くか」を決める 3 つを並べる。
+    CategorySpec {
+        id: "open",
+        i18n_key: "dialog-settings-category-open",
+        parent: Some("external-apps"),
+        make_panel: Some(|hwnd, font, dpi, deps| panel_open::create(hwnd, font, dpi, deps.config)),
+    },
+    // エディター（#1490）をビューアー（#855）の前に置くのは、`E` と `V` が同じ規約の兄弟だから
+    // ——並べておけば「片方にしか無い設定」を探しに行かずに済む。
+    CategorySpec {
+        id: "editor",
+        i18n_key: "dialog-settings-category-editor",
+        parent: Some("external-apps"),
+        make_panel: Some(|hwnd, font, dpi, deps| {
+            panel_editor::create(hwnd, font, dpi, deps.config)
+        }),
+    },
+    CategorySpec {
+        id: "viewer",
+        i18n_key: "dialog-settings-category-viewer",
+        parent: Some("external-apps"),
+        make_panel: Some(|hwnd, font, dpi, deps| {
+            panel_viewer::create(hwnd, font, dpi, deps.config)
+        }),
+    },
+    // 差分ツール（#1382）。「差分ツールで比較」の起動コマンド。
+    CategorySpec {
+        id: "diff",
+        i18n_key: "dialog-settings-category-diff",
+        parent: Some("external-apps"),
+        make_panel: Some(|hwnd, font, dpi, deps| panel_diff::create(hwnd, font, dpi, deps.config)),
+    },
+    // ユーザーコマンド（#867）。エイリアスでキーを持てる（#1344）が、それはキーバインド側から
+    // 引く関係なので、配置は「外部プログラムを登録して起動する」意味のこちらに置く。
+    CategorySpec {
+        id: "user-commands",
+        i18n_key: "dialog-settings-category-user-commands",
+        parent: Some("external-apps"),
+        make_panel: Some(|hwnd, font, dpi, deps| {
+            panel_user_commands::create(hwnd, font, dpi, deps.config)
+        }),
+    },
+    // ── カスタマイズ（設定 メニュー） ──────────────────────────────
+    CategorySpec {
+        id: "customize",
+        i18n_key: "dialog-settings-category-customize",
+        parent: None,
+        make_panel: None,
+    },
+    // キーバインド（#1409）。`[keybindings]` の確認と編集。一覧はダイアログを開いた時点の
+    // 登録から作るので、同じダイアログでユーザーコマンドへエイリアスを付け足した・変えた登録は、
+    // 一度 OK して開き直すまでここに出ない（`panel_keybindings.rs` 冒頭）。
+    CategorySpec {
+        id: "keybindings",
+        i18n_key: "dialog-settings-category-keybindings",
+        parent: Some("customize"),
+        make_panel: Some(|hwnd, font, dpi, deps| {
+            panel_keybindings::create(hwnd, font, dpi, deps.config)
+        }),
     },
 ];
 
-/// `id` のカテゴリが子を持つか。ツリーの初期展開の判定に使う。
-pub fn has_children(id: &str) -> bool {
+/// `id` のカテゴリが子を持つか。グループが行き止まりでないことの検査にだけ使う。
+#[cfg(test)]
+fn has_children(id: &str) -> bool {
     CATEGORIES.iter().any(|c| c.parent == Some(id))
+}
+
+/// `index` のノードが属するルートグループの index（ルート自身なら `index`）。
+///
+/// ツリーは「選択中のグループだけ展開」する（#2589）。全部を開くと 13 グループ・36 リーフで
+/// 49 行になり、高さ ~446px のツリーに収まらない。選択が変わるたびにこの関数でルートを引き、
+/// それ以外のルートを畳む。範囲外の `index` はそのまま返す。
+pub fn root_of(index: usize) -> usize {
+    let mut current = index;
+    while let Some(parent) = CATEGORIES.get(current).and_then(|c| c.parent) {
+        match CATEGORIES.iter().position(|c| c.id == parent) {
+            Some(pos) => current = pos,
+            None => break,
+        }
+    }
+    current
 }
 
 #[cfg(test)]
@@ -628,5 +712,113 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// ルート直下はパネルを持たないグループだけで、リーフはその 1 段下にしか無い（#2589）。
+    ///
+    /// ルートにパネルを置くと「全般」以外の受け皿が再びでき、3 段目を作ると初期展開
+    /// （選択中のグループだけ開く）で孫が見えなくなる。
+    #[test]
+    fn the_tree_is_groups_then_leaves() {
+        for c in CATEGORIES {
+            match c.parent {
+                None => assert!(
+                    c.make_panel.is_none(),
+                    "'{}' はルート直下なのにパネルを持つ（ルートはグループだけ）",
+                    c.id
+                ),
+                Some(parent) => {
+                    let parent = CATEGORIES
+                        .iter()
+                        .find(|p| p.id == parent)
+                        .expect("親の実在は parent_ids_exist_and_precede_children が見る");
+                    assert!(
+                        parent.parent.is_none(),
+                        "'{}' は 3 段目にある（親 '{}' もリーフ）",
+                        c.id,
+                        parent.id
+                    );
+                    assert!(
+                        c.make_panel.is_some(),
+                        "'{}' は 2 段目なのにパネルが無い",
+                        c.id
+                    );
+                }
+            }
+        }
+    }
+
+    /// ツリーの形と並びが #2588 で承認した案（#2589 の正典）のとおり。
+    ///
+    /// 並び順はパネル index でもあるので、入れ替えは実機の検証項目まで動かす。正典を変えるなら
+    /// Issue で合意してからこの表を直すこと。
+    #[test]
+    fn the_tree_matches_the_approved_layout() {
+        let expected: &[(&str, &[&str])] = &[
+            ("general", &["language", "startup", "settings-transfer"]),
+            ("view", &["layout", "list", "icons", "preview", "watch"]),
+            ("appearance", &["theme", "font"]),
+            ("filter", &["global-hide", "saved-filters"]),
+            ("find", &["migemo", "search"]),
+            ("movement", &["navigation", "tab", "bookmarks"]),
+            ("cloud", &["cloud-general", "google-drive", "box"]),
+            ("mark", &["mark-presets", "unmarked"]),
+            (
+                "file-operations",
+                &[
+                    "file-operations-verify",
+                    "file-operations-acl",
+                    "file-operations-timestamps",
+                    "file-operations-virtual-trash",
+                ],
+            ),
+            (
+                "confirm-automation",
+                &["confirm-before", "confirm-unattended"],
+            ),
+            (
+                "jobs",
+                &["file-operations-parallel", "file-operations-attention"],
+            ),
+            (
+                "external-apps",
+                &["open", "editor", "viewer", "diff", "user-commands"],
+            ),
+            ("customize", &["keybindings"]),
+        ];
+        let actual: Vec<(&str, Option<&str>)> =
+            CATEGORIES.iter().map(|c| (c.id, c.parent)).collect();
+        let wanted: Vec<(&str, Option<&str>)> = expected
+            .iter()
+            .flat_map(|(group, leaves)| {
+                std::iter::once((*group, None))
+                    .chain(leaves.iter().map(|leaf| (*leaf, Some(*group))))
+            })
+            .collect();
+        assert_eq!(actual, wanted);
+    }
+
+    /// 展開の判定: リーフはそのグループへ、グループは自分自身へ解ける（#2589）。
+    ///
+    /// 取り違えると、リーフを選んだときにそのグループが畳まれて選択行がツリーから消える。
+    #[test]
+    fn root_of_returns_the_top_level_group() {
+        for (i, c) in CATEGORIES.iter().enumerate() {
+            let root = root_of(i);
+            assert!(
+                CATEGORIES[root].parent.is_none(),
+                "'{}' のルートがルートでない",
+                c.id
+            );
+            match c.parent {
+                None => assert_eq!(root, i, "グループ '{}' は自分自身へ解ける", c.id),
+                Some(parent) => assert_eq!(CATEGORIES[root].id, parent, "'{}'", c.id),
+            }
+        }
+        assert_eq!(
+            root_of(CATEGORIES.len()),
+            CATEGORIES.len(),
+            "範囲外はそのまま"
+        );
     }
 }

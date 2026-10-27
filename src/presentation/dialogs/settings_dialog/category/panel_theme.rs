@@ -277,7 +277,7 @@ mod tests {
     use crate::presentation::dialogs::settings_dialog::panel::test_support::PanelHost;
 
     /// #1681: パネル内のコントロールが Tab 巡回に入り、テーマのラジオは矢印キーで群内に閉じる
-    /// （`panel_display` と同型。ラジオを持つ設定パネルはこの 2 つだけ）。
+    /// （`panel_tab` と同型）。
     #[test]
     fn the_theme_radios_form_a_group_reachable_by_tab() {
         let host = PanelHost::visible();

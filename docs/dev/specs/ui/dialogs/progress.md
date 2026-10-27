@@ -509,7 +509,7 @@ UI スレッド                       バックグラウンドスレッド (JobM
 
 ジョブが終わったとき・ジョブが利用者の応答を待って止まったときに、窓へ注意を向けさせます。
 電源操作（§12）と違い**常設の設定**（`[file_operations]` の `attention_flash_taskbar` /
-`attention_restore_minimized`、どちらも既定オフ）で、設定ダイアログの「一般 › ファイル操作 › 注意喚起」から
+`attention_restore_minimized`、どちらも既定オフ）で、設定ダイアログの「ジョブ › 注意喚起」から
 切り替えます。判定と適用は `presentation/windows/attention.rs`。
 
 ### 契機
