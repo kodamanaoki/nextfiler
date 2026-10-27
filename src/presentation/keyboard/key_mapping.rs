@@ -127,7 +127,7 @@ pub fn intercept_pass_through_key(
 /// [`binding::intercept_alt_in_view`] で引く。
 ///
 /// **修飾なしのレーンは `Shift` 押下に依らず引く。** `Shift` まで見て絞ると修飾フォールバックが
-/// 横取りの手前で切れる（`K` だけを割り当てた状態の `Shift+K`）。
+/// 横取りの手前で切れる（`F5` だけを割り当てた状態の `Shift+F5`）。
 ///
 /// **素通し集合のキー（矢印 / `PageUp` / `PageDown`）はここへ来ない。** per-control ハンドラーが
 /// 本関数の手前で [`intercept_pass_through_key`] を引き、完全一致の割当があればそこで横取りし、

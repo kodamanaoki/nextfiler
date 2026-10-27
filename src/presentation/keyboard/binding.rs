@@ -717,12 +717,13 @@ impl IncrementalSearchKeys {
             return defaults;
         };
 
-        let forward = match isearch.forward.as_deref().map(parse::parse_modifiers) {
-            None => defaults.forward,
-            Some(Ok(m)) => m,
+        // 外側の `None` は「書いていない」（下で既定を当てる）、`Some(None)` は明示の割り当てなし。
+        let written_forward = match isearch.forward.as_deref().map(parse::parse_modifiers) {
+            None => None,
+            Some(Ok(m)) => Some(m),
             Some(Err(msg)) => {
                 log::warn!("incremental_search.forward: {msg} 既定（Shift）へ戻します。");
-                defaults.forward
+                Some(defaults.forward)
             }
         };
         let backward = match isearch.backward.as_deref().map(parse::parse_modifiers) {
@@ -732,6 +733,26 @@ impl IncrementalSearchKeys {
                 log::warn!("incremental_search.backward: {msg} 既定（Ctrl+Shift）へ戻します。");
                 defaults.backward
             }
+        };
+
+        // `forward` を書いていない利用者は新しい既定（`Shift`）へ移す（#2585）。ただし `backward` に
+        // その新しい既定と同じ組み合わせを書いていたなら、書いた当時の正方向は旧既定の `Ctrl` だった。
+        // 新しい既定を当てると下の衝突解決で逆方向が黙って消え、`Shift`+英字の意味も逆から順へ
+        // 反転するので、この形だけは旧既定の `Ctrl` を当てる（`Shift` 段の既定も
+        // [`LEGACY_SHIFT_FALLBACKS`] で戻る）。
+        let forward = match written_forward {
+            Some(f) => f,
+            None if backward.is_some() && backward == defaults.forward => {
+                log::info!(
+                    "incremental_search: forward が未設定で backward が既定の forward（Shift）と同じなので、forward に従来の既定 Ctrl を当てます。"
+                );
+                Some(Modifiers {
+                    ctrl: true,
+                    shift: false,
+                    alt: false,
+                })
+            }
+            None => defaults.forward,
         };
 
         if let (Some(f), Some(bwd)) = (forward, backward)
@@ -2430,6 +2451,22 @@ mod tests {
         let defaults = IncrementalSearchKeys::from_config(&AppConfig::default());
         assert_eq!(defaults.forward, Some(shift));
         assert_eq!(defaults.backward, Some(ctrl_shift));
+
+        // `backward` だけを書いた旧 config（#2585 より前は forward=Ctrl が暗黙）。新しい既定の
+        // forward（Shift）と同じ backward なら forward に旧既定の Ctrl を当て、逆方向を生かす。
+        // 落ちるのは、新しい既定を当てて下の衝突解決が backward を黙って消したとき。
+        let backward_only_shift =
+            IncrementalSearchKeys::from_config(&isearch_cfg(None, Some("Shift")));
+        assert_eq!(backward_only_shift.forward, Some(ctrl));
+        assert_eq!(backward_only_shift.backward, Some(shift));
+        // 新しい既定と衝突しない backward だけなら、forward は新しい既定へ移る。
+        let backward_only_alt = IncrementalSearchKeys::from_config(&isearch_cfg(None, Some("Alt")));
+        assert_eq!(backward_only_alt.forward, Some(shift));
+        // 明示の forward = "none" は旧既定へ倒さない（書いていないのとは別）。
+        let none_and_shift =
+            IncrementalSearchKeys::from_config(&isearch_cfg(Some("none"), Some("Shift")));
+        assert_eq!(none_and_shift.forward, None);
+        assert_eq!(none_and_shift.backward, Some(shift));
 
         // `forward = "Ctrl"` を明示した利用者は、新しい既定へ移さずその値を尊重する（#2585）。
         let explicit_ctrl = IncrementalSearchKeys::from_config(&isearch_cfg(Some("Ctrl"), None));

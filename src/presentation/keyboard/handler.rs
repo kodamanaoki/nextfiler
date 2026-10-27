@@ -211,8 +211,8 @@ impl KeyboardHandler {
         // 1b. 検索モード起動（'S'）。list/tree フォーカス時のみここへ届く（#649 / Omnibar #644）。
         //     S は英字なのでインクリメンタルサーチ（正方向の起動修飾+英字/検索中の文字追加）より
         //     後に判定し、検索中の 's' 入力（照合語追加）を壊さない。'/'・':' と同様に Shift は
-        //     見ない（key_mapping が修飾なしで横取りするため、Shift 限定にすると Shift+S が
-        //     死にキーになる）。
+        //     見ない。既定では `Shift+S` は段 1 がサーチの起動として先に消費する（#2585）ので、
+        //     ここで `Shift+S` を受けるのは起動修飾を `Shift` 以外へ変えた設定のときだけ。
         if ctx.vkey == constants::KEY_S && !ctx.ctrl_pressed {
             use crate::presentation::windows::window_state::OmnibarController;
             OmnibarController::activate_search(state, window);

@@ -1008,10 +1008,14 @@ mod tests {
         );
     }
 
+    /// `Shift+Q` の割当は、既定ではインクリメンタルサーチの起動修飾の予約帯に入るので無視され、
+    /// 起動修飾を変えれば実効表へ入る（#2585）。
+    ///
+    /// かつては「GlobalKeyHandler がテーブルを経由せず握る」固定の予約（`is_reserved_with` の
+    /// カテゴリ B）を見るテストだった。#2585 でその直書きを撤去したので、予約の根拠は起動修飾だけに
+    /// なった——起動修飾を外した設定で入ることを見ないと、固定の予約が復活しても気付けない。
     #[test]
-    fn global_handler_keys_are_rejected() {
-        // Shift+Q（クラウド管理）は GlobalKeyHandler がテーブルを経由せず握るため予約。
-        // 割当は無視される。
+    fn shift_q_follows_the_isearch_reservation_only() {
         let table = build_effective(&config_with(&[("Shift+Q", "copy")]));
         // 実効表そのものに Shift+Q の行が入らないことを見る（`command_for_in` は未束縛の修飾
         // 付き chord を単独キーへフォールバックさせるので、引き当て結果では判定できない）。
@@ -1020,6 +1024,13 @@ mod tests {
         assert_eq!(
             command_for_in(&table, Chord::plain(KEY_Q), Scope::List),
             Some(menu::IDM_TOGGLE_REGISTERED_FOLDER)
+        );
+
+        let table = build_effective(&config_with_isearch_forward("Alt", &[("Shift+Q", "copy")]));
+        assert_eq!(
+            command_for_in(&table, Chord::shift(KEY_Q), Scope::List),
+            Some(menu::IDM_EDIT_COPY),
+            "起動修飾を Alt にすれば Shift+Q は割り当てられる"
         );
     }
 

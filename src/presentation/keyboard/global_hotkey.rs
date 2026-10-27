@@ -48,6 +48,11 @@ pub enum HotkeyRejection {
 /// 持たない**——修飾+英字の予約帯（#1379 原則 2）が `[keybindings]` 側で広がったり
 /// 狭まったり、起動修飾の設定（`[incremental_search]`、#1380）で動いたりしたとき、こちらだけ
 /// 古い集合を見続けないため。
+///
+/// その帰結として、#2585 で起動修飾の既定が `Ctrl` から `Shift` へ移ったとき、`Ctrl`+英字
+/// （`Ctrl+E` など）も登録できるようになった——`Alt`+英字が以前から登録できたのと同じ扱いで、
+/// どの chord を OS 全体から奪うかは利用者が選ぶ。`[keybindings]` の既定（`Ctrl+K` など）と
+/// 重ねれば、冒頭の注記どおりそちらが影に入る。
 pub fn validate_global_hotkey(chord: Chord) -> Result<(), HotkeyRejection> {
     if !(chord.ctrl || chord.alt) {
         return Err(HotkeyRejection::NoModifier);
