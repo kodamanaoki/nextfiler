@@ -1,6 +1,6 @@
 //! Segoe Fluent Icons グリフを HICON へ描画するヘルパー。
 //!
-//! UI アイコンを SVG ラスタライズではなくフォントグリフとして描く。テキスト色を
+//! UI アイコンを原則としてフォントグリフとして描く。テキスト色を
 //! そのまま適用できるため、テーマ切替（[`ColorTokens`](crate::presentation::theme::ColorTokens)）
 //! と DPI スケールに追従する。全グリフ等幅・中央配置のためボタン内センタリングも容易。
 //!
@@ -10,6 +10,14 @@
 //! GDI のテキスト描画はアルファチャンネルを書かないため、白グリフを黒地へグレースケール
 //! （ClearType ではなく `ANTIALIASED_QUALITY`）で描き、各ピクセルの被覆率をアルファに、
 //! RGB を指定色へ置換して 32bpp アイコンを合成する。
+//!
+//! # 独自アイコン（#2607）
+//!
+//! フォントに無い絵は SVG で持ち、フォントの空き帯（[`CUSTOM_RANGE`]）のコードポイントを
+//! 名札にして同じ `u16` で流す。グレースケールの描画結果（被覆率）を作るところ
+//! （`draw_glyph_dib`）だけが SVG へ振り分けるので、着色・無効色・ハイコントラスト色・DPI に
+//! 応じたキャンバス寸法はフォントグリフと同じ式に乗る。`DrawTextW` でグリフを直接描く
+//! 呼び出し側は [`is_custom`] で振り分けること（フォントで描くと空白になる）。
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -233,6 +241,100 @@ pub mod glyph {
     pub const CONNECTIONS: u16 = 0xE703;
     /// クラウド接続の管理（`Cloud`）。
     pub const CLOUD: u16 = 0xE753;
+
+    // ---- 独自アイコン（#2607） --------------------------------------------------------------
+    //
+    // Fluent グリフで表せないコマンドの絵。フォントには無く、[`CUSTOM_RANGE`](super::CUSTOM_RANGE)
+    // に予約したコードポイントを**名札**として使い、原本の SVG（`assets/icons/commands/`）は
+    // [`CUSTOM_ICONS`](super::CUSTOM_ICONS) が持つ。描画は名札を見て SVG へ振り分けるので、
+    // 呼び出し側はフォントグリフと区別せずに `u16` のまま扱える。出所とライセンスは
+    // `docs/dev/development/command_icons.md`。
+
+    /// ファイルの分割（1 枚の文書が 3 片へ）。
+    pub const SPLIT: u16 = 0xE500;
+}
+
+/// 独自アイコン（#2607）に予約したコードポイントの帯。
+///
+/// Segoe Fluent Icons / Segoe MDL2 Assets のどちらも U+E500〜E5AF にグリフを持たない
+/// （2026-10 に開発機の両フォントで実測。E5xx で在るのは E5B0 / E5B1 だけ）。描画は
+/// [`CUSTOM_ICONS`] を先に引くので、将来のフォントがこの帯へグリフを足しても絵は変わらない。
+pub(crate) const CUSTOM_RANGE: std::ops::RangeInclusive<u16> = 0xE500..=0xE57F;
+
+/// 独自アイコンの名札（[`glyph`] の定数）と原本 SVG の対応表（#2607）。
+///
+/// SVG は 16×16 の格子に 1px の線で描き、色は使わない（被覆率だけを取り、色は描画時に
+/// テーマから載せる）。
+pub(crate) const CUSTOM_ICONS: &[(u16, &[u8])] = &[(
+    glyph::SPLIT,
+    include_bytes!("../../assets/icons/commands/split.svg"),
+)];
+
+/// `codepoint` が独自アイコン（#2607）の名札なら、その原本 SVG を返す。
+fn custom_svg(codepoint: u16) -> Option<&'static [u8]> {
+    // フォントグリフ（帯の外）は表を引かずに返す。描画のたびに通る。
+    if !CUSTOM_RANGE.contains(&codepoint) {
+        return None;
+    }
+    CUSTOM_ICONS
+        .iter()
+        .find(|(cp, _)| *cp == codepoint)
+        .map(|(_, svg)| *svg)
+}
+
+/// `codepoint` が独自アイコン（#2607）の名札か。フォントで描けない（`DrawTextW` では空白になる）
+/// ので、自前でグリフを描く呼び出し側はこれで振り分ける。
+pub fn is_custom(codepoint: u16) -> bool {
+    custom_svg(codepoint).is_some()
+}
+
+/// 独自アイコン `codepoint` を `px` 四方で描いた被覆率（0〜255、行優先）。
+///
+/// 描くのはテーマ切替・DPI 変更・メニューの再描画のたびなので、`(codepoint, px)` ごとに
+/// キャッシュする（数十個 × 数サイズで固定）。原本が壊れていれば `None`（それもキャッシュする）。
+fn custom_coverage(codepoint: u16, px: i32) -> Option<std::rc::Rc<[u8]>> {
+    thread_local! {
+        static COVERAGE_CACHE: RefCell<HashMap<(u16, i32), Option<std::rc::Rc<[u8]>>>> =
+            RefCell::new(HashMap::new());
+    }
+    let svg = custom_svg(codepoint)?;
+    if px <= 0 {
+        return None;
+    }
+    COVERAGE_CACHE.with(|cache| {
+        cache
+            .borrow_mut()
+            .entry((codepoint, px))
+            .or_insert_with(|| {
+                let bgra =
+                    crate::presentation::image_loader::svg_to_bgra(svg, px as u32, px as u32, None)
+                        .ok()?;
+                // 乗算済みαのαがそのまま被覆率。色は捨てる。
+                Some(bgra.as_chunks::<4>().0.iter().map(|p| p[3]).collect())
+            })
+            .clone()
+    })
+}
+
+/// 被覆率 `coverage`（`glyph` 四方）を、`canvas` 四方の BGRA 画素列 `px` の中央へ全チャネル
+/// 同値で書く（フォントの白グリフを黒地へ描いたのと同じ形）。はみ出す分は捨てる。
+fn blit_coverage_centered(px: &mut [u8], canvas: i32, coverage: &[u8], glyph: i32) {
+    let offset = (canvas - glyph) / 2;
+    for gy in 0..glyph {
+        let y = gy + offset;
+        if !(0..canvas).contains(&y) {
+            continue;
+        }
+        for gx in 0..glyph {
+            let x = gx + offset;
+            if !(0..canvas).contains(&x) {
+                continue;
+            }
+            let c = coverage[(gy * glyph + gx) as usize];
+            let i = ((y * canvas + x) * 4) as usize;
+            px[i..i + 4].fill(c);
+        }
+    }
 }
 
 /// フォントが最も鮮明に描画される推奨ピクセルサイズ。これ以外は滲む。
@@ -393,6 +495,8 @@ pub fn render_hicon(codepoint: u16, canvas_px: i32, color: COLORREF) -> Option<H
 /// `codepoint` のグリフを `canvas` 四方の 32bpp トップダウン DIB へ白でグレースケール描画し、
 /// その HBITMAP と画素バッファ（BGRA）先頭ポインタを返す。
 ///
+/// 独自アイコン（#2607）は SVG を `glyph` 四方で描いた被覆率を、同じ形でキャンバス中央へ置く。
+///
 /// 描画結果は全チャネルに被覆率（グレー階調）が入った状態。呼び出し側が用途に応じて
 /// アルファ／RGB を組み立て、返った HBITMAP の破棄（`DeleteObject`）に責任を持つ。返る
 /// `bits` は HBITMAP が生存する間のみ有効（DC からは切り離し済みだが DIB のメモリは残る）。
@@ -425,6 +529,19 @@ unsafe fn draw_glyph_dib(codepoint: u16, canvas: i32, glyph: i32) -> Option<(HBI
                 return None;
             }
         };
+
+        // 独自アイコン（#2607）はフォントを通さず、SVG の被覆率を同じ形で置く。
+        if custom_svg(codepoint).is_some() {
+            let _ = DeleteDC(mem_dc);
+            let Some(coverage) = custom_coverage(codepoint, glyph) else {
+                let _ = DeleteObject(HGDIOBJ(dib.0));
+                return None;
+            };
+            let px =
+                std::slice::from_raw_parts_mut(bits as *mut u8, (canvas * canvas * 4) as usize);
+            blit_coverage_centered(px, canvas, &coverage, glyph);
+            return Some((dib, bits as *mut u8));
+        }
 
         let old_bmp = SelectObject(mem_dc, HGDIOBJ(dib.0));
         let font = icon_font(glyph);
@@ -580,14 +697,119 @@ mod tests {
         assert!(render_menu_bitmap(glyph::COPY, -8, COLORREF(0x00FF_FFFF)).is_none());
     }
 
+    /// 独自アイコン（#2607）の名札が予約帯の中にあり、重複しないこと。
+    ///
+    /// 帯の外へ置くと、フォントの実在グリフと同じ番号を名札にしてしまいうる（表を先に引くので
+    /// 絵は SVG になるが、その番号のフォントグリフを別の場所で使えなくなる）。重複は後の行が
+    /// 永久に引かれない。
+    #[test]
+    fn custom_icons_are_in_reserved_range_and_unique() {
+        let mut seen = std::collections::HashSet::new();
+        for (cp, _) in CUSTOM_ICONS {
+            assert!(CUSTOM_RANGE.contains(cp), "U+{cp:04X} が予約帯の外にある");
+            assert!(seen.insert(*cp), "U+{cp:04X} が重複している");
+        }
+    }
+
+    /// 独自アイコンの原本がすべて読めて、推奨サイズのどれでも空にならないこと（#2607）。
+    ///
+    /// SVG が壊れている・線が細すぎて消えると、そのボタンは黙って絵を失う。
+    #[test]
+    fn custom_icons_render_nonempty_at_crisp_sizes() {
+        for (cp, _) in CUSTOM_ICONS {
+            for size in CRISP_SIZES {
+                let coverage =
+                    custom_coverage(*cp, size).unwrap_or_else(|| panic!("U+{cp:04X} を描けない"));
+                assert_eq!(coverage.len(), (size * size) as usize);
+                // 半分以上の濃さの画素が 1 個も無ければ、見えていないのと同じ。
+                assert!(
+                    coverage.iter().any(|&c| c >= 128),
+                    "U+{cp:04X} が {size}px で空"
+                );
+            }
+        }
+    }
+
+    /// DPI 換算のキャンバスが推奨サイズより大きいとき、独自アイコンはフォントグリフと同じく
+    /// 推奨サイズで描いて中央へ置くこと（#2607）。
+    ///
+    /// キャンバス全面へ引き伸ばすとフォントグリフより大きくなり、左上へ置くとボタンの中で偏る。
+    #[test]
+    fn custom_icon_is_centered_in_larger_canvas() {
+        let (canvas, glyph_px) = (48, 32);
+        let (dib, bits) = unsafe { draw_glyph_dib(glyph::SPLIT, canvas, glyph_px) }
+            .expect("custom icon must draw");
+        let px = unsafe { std::slice::from_raw_parts(bits, (canvas * canvas * 4) as usize) };
+        let (mut min, mut max) = (canvas, -1);
+        for (i, p) in px.as_chunks::<4>().0.iter().enumerate() {
+            if p[0] > 0 {
+                let (x, y) = (i as i32 % canvas, i as i32 / canvas);
+                min = min.min(x).min(y);
+                max = max.max(x).max(y);
+            }
+        }
+        unsafe {
+            let _ = DeleteObject(HGDIOBJ(dib.0));
+        }
+        let offset = (canvas - glyph_px) / 2;
+        assert!(max >= 0, "何も描かれていない");
+        assert!(
+            min >= offset && max < offset + glyph_px,
+            "絵が中央の {glyph_px}px 四方からはみ出す (min={min}, max={max})"
+        );
+        // 引き伸ばしていないこと（絵が推奨サイズの枠のほぼ全体に及ぶ）も確かめる。
+        assert!(
+            max - min >= glyph_px / 2,
+            "絵が小さすぎる (min={min}, max={max})"
+        );
+    }
+
+    /// 独自アイコンの `HICON` が指定色で塗られること（#2607）。テーマ色・無効色・ハイコントラスト
+    /// 色はすべてこの色の引数で届くので、ここが効かないとどれにも追随しない。
+    #[test]
+    fn render_hicon_tints_custom_icon() {
+        use windows::Win32::Graphics::Gdi::GetBitmapBits;
+        use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo};
+
+        let size = 24;
+        // COLORREF は 0x00BBGGRR。
+        let color = COLORREF(0x0030_6090);
+        let icon = render_hicon(glyph::SPLIT, size, color).expect("custom icon must render");
+        let mut info = ICONINFO::default();
+        let mut buf = vec![0u8; (size * size * 4) as usize];
+        unsafe {
+            GetIconInfo(icon, &mut info).expect("GetIconInfo");
+            GetBitmapBits(
+                info.hbmColor,
+                buf.len() as i32,
+                buf.as_mut_ptr() as *mut std::ffi::c_void,
+            );
+            let _ = DeleteObject(HGDIOBJ(info.hbmColor.0));
+            let _ = DeleteObject(HGDIOBJ(info.hbmMask.0));
+            let _ = DestroyIcon(icon);
+        }
+        let opaque: Vec<_> = buf.as_chunks::<4>().0.iter().filter(|p| p[3] > 0).collect();
+        assert!(!opaque.is_empty(), "何も描かれていない");
+        for p in opaque {
+            assert_eq!((p[0], p[1], p[2]), (0x30, 0x60, 0x90), "色が載っていない");
+        }
+    }
+
     #[test]
     fn render_menu_bitmap_is_premultiplied_and_tinted() {
+        // フォントグリフと独自アイコン（#2607）の両方で同じ不変条件を満たすこと。
+        for code in [glyph::COPY, glyph::SPLIT] {
+            assert_menu_bitmap_is_premultiplied_and_tinted(code);
+        }
+    }
+
+    fn assert_menu_bitmap_is_premultiplied_and_tinted(code: u16) {
         use windows::Win32::Graphics::Gdi::GetBitmapBits;
 
         // 白（0x00FFFFFF = BGR 全 255）でグリフを描く。乗算済みαでは各色チャネルが
         // α（被覆率）を超えてはならず、白のため被覆のある画素は color==alpha になる。
         let size = 16;
-        let hbmp = render_menu_bitmap(glyph::COPY, size, COLORREF(0x00FF_FFFF))
+        let hbmp = render_menu_bitmap(code, size, COLORREF(0x00FF_FFFF))
             .expect("valid glyph/size must yield a bitmap");
 
         let mut buf = vec![0u8; (size * size * 4) as usize];

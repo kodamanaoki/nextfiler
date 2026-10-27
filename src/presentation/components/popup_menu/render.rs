@@ -26,7 +26,7 @@ use windows::Win32::Graphics::Gdi::{
     DT_VCENTER, DeleteObject, EndPaint, FillRect, HDC, IntersectClipRect, PAINTSTRUCT,
     SelectObject,
 };
-use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+use windows::Win32::UI::WindowsAndMessaging::{DI_NORMAL, DestroyIcon, DrawIconEx, GetClientRect};
 
 use super::window::{PopupWindowState, RenderItem, state_of};
 use crate::presentation::gdiplus::AaCanvas;
@@ -338,6 +338,19 @@ unsafe fn draw_glyph(
     rect: RECT,
     color: COLORREF,
 ) {
+    // 独自アイコン（#2607）はフォントに無いので、アイコンとして焼いて置く（`DrawTextW` では
+    // 空白になる）。`HICON` はアルファを持つので Acrylic の上でもそのまま載る（コマンドバーと同じ）。
+    if glyph_icon::is_custom(code) {
+        if let Some(icon) = glyph_icon::render_hicon(code, size_px, color) {
+            let x = rect.left + (rect.right - rect.left - size_px) / 2;
+            let y = rect.top + (rect.bottom - rect.top - size_px) / 2;
+            unsafe {
+                let _ = DrawIconEx(hdc, x, y, icon, size_px, size_px, 0, None, DI_NORMAL);
+                let _ = DestroyIcon(icon);
+            }
+        }
+        return;
+    }
     // アイコンフォントは推奨サイズ（16/20/24/32）でしか鮮明に出ない。
     let font = glyph_icon::icon_font(glyph_icon::round_size(size_px));
     let text = String::from_utf16_lossy(&[code]);
@@ -388,5 +401,64 @@ unsafe fn fill_solid(hdc: HDC, rect: RECT, color: COLORREF) {
         let brush = CreateSolidBrush(color);
         FillRect(hdc, &rect, brush);
         let _ = DeleteObject(brush.into());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Graphics::Gdi::{
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
+        DeleteDC, HGDIOBJ,
+    };
+
+    /// 独自アイコン（#2607）の名札を渡すと、アイコン列に絵が載ること。
+    ///
+    /// フォントで描く経路へ流すと、名札のコードポイントはフォントに無いので空白になる
+    /// （メニューにアイコンが黙って出なくなる）。
+    #[test]
+    fn draw_glyph_paints_custom_icon() {
+        const SIZE: i32 = 32;
+        unsafe {
+            let dc = CreateCompatibleDC(None);
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: SIZE,
+                    biHeight: -SIZE,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+            let dib =
+                CreateDIBSection(Some(dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0).expect("DIB");
+            let old = SelectObject(dc, HGDIOBJ(dib.0));
+            let theme = TextTheme::open();
+            let rect = RECT {
+                left: 0,
+                top: 0,
+                right: SIZE,
+                bottom: SIZE,
+            };
+            draw_glyph(
+                dc,
+                &theme,
+                glyph_icon::glyph::SPLIT,
+                16,
+                rect,
+                COLORREF(0x00FF_FFFF),
+            );
+            let px = std::slice::from_raw_parts(bits as *const u8, (SIZE * SIZE * 4) as usize);
+            let painted = px.as_chunks::<4>().0.iter().filter(|p| p[3] > 0).count();
+            drop(theme);
+            SelectObject(dc, old);
+            let _ = DeleteObject(HGDIOBJ(dib.0));
+            let _ = DeleteDC(dc);
+            assert!(painted > 0, "独自アイコンがアイコン列に描かれていない");
+        }
     }
 }
