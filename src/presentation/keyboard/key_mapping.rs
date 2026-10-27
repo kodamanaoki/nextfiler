@@ -394,7 +394,7 @@ mod tests {
 
         // Ctrl + Alpha without a binding does not start a search and is not intercepted (#2585)
         assert!(!should_handle_in_list_view(
-            KEY_F,
+            KEY_J,
             true,
             false,
             false,
@@ -635,10 +635,10 @@ mod tests {
             }),
             backward: None,
         };
-        // Alt 設定では Ctrl+F（未束縛の英字）はもう起動キーでないので横取りしない。
+        // Alt 設定では Ctrl+J（未束縛の英字）はもう起動キーでないので横取りしない。
         assert!(!should_handle_in_list_view_with(
             Chord {
-                key: KEY_F,
+                key: KEY_J,
                 ctrl: true,
                 shift: false,
                 alt: false,
@@ -688,10 +688,10 @@ mod tests {
             forward: None,
             backward: None,
         };
-        // 割り当てなしでは Ctrl+F も横取りしない。
+        // 割り当てなしでは Ctrl+J（未束縛の英字）も横取りしない。
         assert!(!should_handle_in_list_view_with(
             Chord {
-                key: KEY_F,
+                key: KEY_J,
                 ctrl: true,
                 shift: false,
                 alt: false,
@@ -702,7 +702,8 @@ mod tests {
             Scope::List,
         ));
 
-        // 既定（#2585 から forward=Shift）では Shift+F を横取りし、Ctrl+F はしない。
+        // 既定（#2585 から forward=Shift）では Shift+F を横取りし、未束縛の Ctrl+J はしない
+        // （`Ctrl+F` は #2587 で検索モードの束縛を得たので、束縛の側から横取りされる）。
         let defaults = IncrementalSearchKeys::default();
         assert!(should_handle_in_list_view_with(
             Chord {
@@ -718,7 +719,7 @@ mod tests {
         ));
         assert!(!should_handle_in_list_view_with(
             Chord {
-                key: KEY_F,
+                key: KEY_J,
                 ctrl: true,
                 shift: false,
                 alt: false

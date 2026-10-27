@@ -1832,14 +1832,18 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-edit-select-all",
         menu_key: Some("menu-edit-select-all"),
         glyph: Some(glyph::SELECT_ALL),
-        // 既定のキー割当を持たない（#1288）。`Home` は全選択トグル（`IDM_SELECT_ALL_TOGGLE`、
-        // 全選択 ⇄ 全解除）の束縛で、トグルしないこのコマンドとは別物（`menu.rs` 参照）。
-        // docs/dev/specs/operations/commands.md はこのコマンドを「メニューのみ」と定めている。
-        // `FileOpsHandler` が `WM_COMMAND(IDM_EDIT_SELECT_ALL)` を配線済み（#677）のためパレットにも
-        // 載せる。有効条件は `needs_items` なので、項目のある文脈でだけ候補に現れる。
+        // 既定のキーは `Ctrl+A`（#2587。#1288 から #2587 まではキーを持たなかった）。`Home` は
+        // 全選択トグル（`IDM_SELECT_ALL_TOGGLE`、全選択 ⇄ 全解除）の束縛で、トグルしないこのコマンドとは
+        // 別物（`menu.rs` 参照）。`FileOpsHandler` が `WM_COMMAND(IDM_EDIT_SELECT_ALL)` を配線済み
+        // （#677）のためパレットにも載せる。有効条件は `needs_items` なので、項目のある文脈でだけ
+        // 候補に現れる。
+        //
+        // scope は `List`（#2587 で `Any` から変えた）。実行先は常にアクティブペインの一覧を全選択
+        // するので、ツリーで効かせると見えていない一覧の選択だけが変わる。キー（`Ctrl+A`）と
+        // マウスジェスチャはツリーでは引かない。メニュー・コマンドバー・パレットは scope を見ない。
         aliases: &["all"],
         in_palette: true,
-        scope: Scope::Any,
+        scope: Scope::List,
         category: Category::Selection,
         enabled: needs_items,
         checked: None,
