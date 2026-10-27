@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1" stroke-linecap="round" stroke-linejoin="round">
+  <!-- プロパティ（シェルのプロパティダイアログ）: タブの付いたシート -->
+  <path d="M1.5 4.5h13v10h-13z"/>
+  <path d="M1.5 4.5v-3h5v3"/>
+  <path d="M6.5 2.5h4v2"/>
+  <path d="M4 8h8 M4 11h5"/>
+</svg>

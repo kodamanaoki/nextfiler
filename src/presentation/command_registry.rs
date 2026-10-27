@@ -110,10 +110,10 @@ pub struct Command {
     /// コマンドバーのボタングリフ（`glyph_icon::glyph`）。右クリックメニューの「パスのコピー」
     /// サブメニューもここから引く（メニューバーはアイコンを持たない）。
     ///
-    /// `None` は「コマンドバーに置く意味が薄い」か「既存の Fluent グリフで表せず独自アイコン
-    /// （#2607）待ち」のどちらかで、どちらに当たるかはテストの `NOT_FOR_COMMAND_BAR` /
-    /// `AWAITING_CUSTOM_ICON` が持つ（#2606）。`None` のコマンドをバーに置くと「…」の絵へ
-    /// フォールバックする。
+    /// Fluent グリフで表せないコマンドは独自アイコン（#2607。`glyph_icon` の予約帯の名札で、
+    /// 原本は SVG）を持つ。`None` は「コマンドバーに置く意味が薄い」コマンドだけで、その分類は
+    /// テストの `NOT_FOR_COMMAND_BAR` が持つ（#2606）。`None` のコマンドをバーに置くと仮グリフ
+    /// （稲妻）になる（`toolbar::commands::glyph_for`）。
     pub glyph: Option<u16>,
     /// パレット検索用のエイリアス（[`name`](Self::name) の短縮形・別名）。0 個でもよい。
     ///
@@ -1152,7 +1152,7 @@ pub const COMMANDS: &[Command] = &[
         name: "sync-to-other",
         name_key: "cmd-pane-sync-to-other",
         menu_key: None,
-        glyph: None,
+        glyph: Some(glyph::SYNC_TO_OTHER),
         aliases: &["sync-pane", "sync-other"],
         in_palette: true,
         scope: Scope::Any,
@@ -1165,7 +1165,7 @@ pub const COMMANDS: &[Command] = &[
         name: "sync-from-other",
         name_key: "cmd-pane-sync-from-other",
         menu_key: None,
-        glyph: None,
+        glyph: Some(glyph::SYNC_FROM_OTHER),
         aliases: &["sync-self", "sync-active"],
         in_palette: true,
         scope: Scope::Any,
@@ -1893,7 +1893,7 @@ pub const COMMANDS: &[Command] = &[
         name: "mark-invert",
         name_key: "cmd-mark-invert",
         menu_key: Some("menu-mark-invert"),
-        glyph: None,
+        glyph: Some(glyph::MARK_INVERT),
         aliases: &["invert"],
         in_palette: true,
         scope: Scope::List,
@@ -1907,7 +1907,7 @@ pub const COMMANDS: &[Command] = &[
         name: "mark-restore",
         name_key: "cmd-mark-restore",
         menu_key: Some("menu-mark-restore"),
-        glyph: None,
+        glyph: Some(glyph::MARK_RESTORE),
         aliases: &["restore-selection", "reselect"],
         in_palette: true,
         scope: Scope::List,
@@ -1961,7 +1961,7 @@ pub const COMMANDS: &[Command] = &[
         name: "mark-same-extension",
         name_key: "cmd-mark-same-extension",
         menu_key: Some("menu-mark-same-extension"),
-        glyph: None,
+        glyph: Some(glyph::MARK_SAME_EXTENSION),
         aliases: &["similar", "same-ext"],
         in_palette: true,
         scope: Scope::List,
@@ -1974,7 +1974,7 @@ pub const COMMANDS: &[Command] = &[
         name: "mark-same-basename",
         name_key: "cmd-mark-same-basename",
         menu_key: Some("menu-mark-same-basename"),
-        glyph: None,
+        glyph: Some(glyph::MARK_SAME_BASENAME),
         aliases: &["similar-base", "same-base"],
         in_palette: true,
         scope: Scope::List,
@@ -1989,7 +1989,7 @@ pub const COMMANDS: &[Command] = &[
         name: "mark-copy-to-other",
         name_key: "cmd-mark-copy-to-other",
         menu_key: Some("menu-mark-copy-to-other"),
-        glyph: None,
+        glyph: Some(glyph::MARK_COPY_TO_OTHER),
         aliases: &["sourcetodest", "mark-to-other"],
         in_palette: true,
         scope: Scope::List,
@@ -2002,7 +2002,7 @@ pub const COMMANDS: &[Command] = &[
         name: "mark-copy-from-other",
         name_key: "cmd-mark-copy-from-other",
         menu_key: Some("menu-mark-copy-from-other"),
-        glyph: None,
+        glyph: Some(glyph::MARK_COPY_FROM_OTHER),
         aliases: &["desttosource", "mark-from-other"],
         in_palette: true,
         scope: Scope::List,
@@ -2017,7 +2017,7 @@ pub const COMMANDS: &[Command] = &[
         name: "compare-mark",
         name_key: "cmd-compare-mark",
         menu_key: Some("menu-compare-mark"),
-        glyph: None,
+        glyph: Some(glyph::COMPARE_MARK),
         // #1525 で既定キー `W` を手放した（理由は `mark-pattern-toggle` の注記と同じ）。
         aliases: &["diff", "compare-folders"],
         in_palette: true,
@@ -2049,7 +2049,7 @@ pub const COMMANDS: &[Command] = &[
         name: "find-empty-folders",
         name_key: "cmd-find-empty-folders",
         menu_key: Some("menu-find-empty-folders"),
-        glyph: None,
+        glyph: Some(glyph::FIND_EMPTY_FOLDERS),
         aliases: &["empty", "cleanup"],
         in_palette: true,
         scope: Scope::Any,
@@ -2142,7 +2142,7 @@ pub const COMMANDS: &[Command] = &[
         name: "rotate-image-left",
         name_key: "cmd-rotate-image-left",
         menu_key: Some("menu-rotate-image-left"),
-        glyph: None,
+        glyph: Some(glyph::ROTATE_IMAGE_LEFT),
         aliases: &["rotate-file-left"],
         in_palette: true,
         scope: Scope::Any,
@@ -2155,7 +2155,7 @@ pub const COMMANDS: &[Command] = &[
         name: "rotate-image-right",
         name_key: "cmd-rotate-image-right",
         menu_key: Some("menu-rotate-image-right"),
-        glyph: None,
+        glyph: Some(glyph::ROTATE_IMAGE_RIGHT),
         aliases: &["rotate-file-right"],
         in_palette: true,
         scope: Scope::Any,
@@ -2170,7 +2170,7 @@ pub const COMMANDS: &[Command] = &[
         name: "sort-similar",
         name_key: "cmd-sort-similar",
         menu_key: Some("menu-sort-similar"),
-        glyph: None,
+        glyph: Some(glyph::SORT_SIMILAR),
         aliases: &["similarcopy", "auto-sort"],
         in_palette: true,
         scope: Scope::List,
@@ -2187,7 +2187,7 @@ pub const COMMANDS: &[Command] = &[
         name: "compare-files",
         name_key: "cmd-compare-files",
         menu_key: Some("menu-compare-files"),
-        glyph: None,
+        glyph: Some(glyph::COMPARE_FILES),
         aliases: &["external-diff"],
         in_palette: true,
         scope: Scope::Any,
@@ -2269,7 +2269,7 @@ pub const COMMANDS: &[Command] = &[
         name: "find-duplicates",
         name_key: "cmd-find-duplicates",
         menu_key: Some("menu-find-duplicates"),
-        glyph: None,
+        glyph: Some(glyph::FIND_DUPLICATES),
         aliases: &["duplicates", "dupes", "dedupe", "identical"],
         in_palette: true,
         scope: Scope::Any,
@@ -2299,7 +2299,7 @@ pub const COMMANDS: &[Command] = &[
         name: "open-terminal-admin",
         name_key: "cmd-open-terminal-admin",
         menu_key: Some("menu-open-terminal-admin"),
-        glyph: None,
+        glyph: Some(glyph::OPEN_TERMINAL_ADMIN),
         aliases: &["admin-terminal", "elevated", "runas", "sudo"],
         in_palette: true,
         scope: Scope::Any,
@@ -2330,7 +2330,7 @@ pub const COMMANDS: &[Command] = &[
         name: "mount-as-drive",
         name_key: "cmd-mount-as-drive",
         menu_key: Some("menu-mount-as-drive"),
-        glyph: None,
+        glyph: Some(glyph::MOUNT_AS_DRIVE),
         aliases: &["subst", "mount", "map-drive-letter"],
         in_palette: true,
         scope: Scope::Any,
@@ -2345,7 +2345,7 @@ pub const COMMANDS: &[Command] = &[
         name: "unmount-drive",
         name_key: "cmd-unmount-drive",
         menu_key: Some("menu-unmount-drive"),
-        glyph: None,
+        glyph: Some(glyph::UNMOUNT_DRIVE),
         aliases: &["unsubst", "unmount"],
         in_palette: true,
         scope: Scope::Any,
@@ -2443,7 +2443,7 @@ pub const COMMANDS: &[Command] = &[
         name: "clear-tags",
         name_key: "cmd-clear-tags",
         menu_key: Some("menu-tags-clear"),
-        glyph: None,
+        glyph: Some(glyph::CLEAR_TAGS),
         aliases: &["untag", "remove-tags"],
         in_palette: true,
         scope: Scope::List,
@@ -2459,7 +2459,7 @@ pub const COMMANDS: &[Command] = &[
         name: "new-temporary-tag",
         name_key: "cmd-new-temporary-tag",
         menu_key: Some("menu-tags-new-temporary"),
-        glyph: None,
+        glyph: Some(glyph::NEW_TEMPORARY_TAG),
         aliases: &["temp-tag", "work-set"],
         in_palette: true,
         scope: Scope::List,
@@ -2518,7 +2518,7 @@ pub const COMMANDS: &[Command] = &[
         name: "recycle-bin",
         name_key: "cmd-go-recycle-bin",
         menu_key: Some("menu-go-recycle-bin"),
-        glyph: None,
+        glyph: Some(glyph::RECYCLE_BIN),
         // `trash` は削除（`IDM_EDIT_DELETE`）が先に持っている。ごみ箱を「開く」入口が
         // 「送る」操作と同じ語を分け合うことはできないので取りに行かない（#1528 の語空間）。
         aliases: &["bin", "recycle"],
@@ -2535,7 +2535,7 @@ pub const COMMANDS: &[Command] = &[
         name: "open-virtual-trash",
         name_key: "cmd-go-virtual-trash",
         menu_key: Some("menu-go-virtual-trash"),
-        glyph: None,
+        glyph: Some(glyph::OPEN_VIRTUAL_TRASH),
         aliases: &["vtrash", "virtual-trash"],
         in_palette: true,
         scope: Scope::Any,
@@ -2574,7 +2574,7 @@ pub const COMMANDS: &[Command] = &[
         name: "undo-history",
         name_key: "cmd-edit-undo-history",
         menu_key: Some("menu-edit-undo-history"),
-        glyph: None,
+        glyph: Some(glyph::UNDO_HISTORY),
         aliases: &["undo-list"],
         in_palette: true,
         scope: Scope::Any,
@@ -2673,7 +2673,7 @@ pub const COMMANDS: &[Command] = &[
         name: "information",
         name_key: "cmd-file-info",
         menu_key: None,
-        glyph: None,
+        glyph: Some(glyph::INFORMATION),
         // `properties` 系はここが持つ（#1528）——エクスプローラーの「プロパティ」と同じものを
         // 出すのはこちらだからである。`shell-properties` は #1528 以前のコマンド名で、既存の
         // `[keybindings]` をそのまま動かすために残す（`by_name` がエイリアスまで見る）。
@@ -2766,7 +2766,7 @@ pub const COMMANDS: &[Command] = &[
         name: "split",
         name_key: "cmd-file-split",
         menu_key: Some("menu-file-split"),
-        glyph: None,
+        glyph: Some(glyph::SPLIT),
         aliases: &["divide"],
         in_palette: true,
         scope: Scope::List,
@@ -2779,7 +2779,7 @@ pub const COMMANDS: &[Command] = &[
         name: "join",
         name_key: "cmd-file-join",
         menu_key: Some("menu-file-join"),
-        glyph: None,
+        glyph: Some(glyph::JOIN),
         aliases: &["merge", "concat"],
         in_palette: true,
         scope: Scope::List,
@@ -3044,7 +3044,7 @@ pub const COMMANDS: &[Command] = &[
         name: "single-pane",
         name_key: "cmd-view-single-pane",
         menu_key: Some("menu-view-single-pane"),
-        glyph: None,
+        glyph: Some(glyph::SINGLE_PANE_VIEW),
         aliases: &["one-pane", "unsplit"],
         in_palette: true,
         scope: Scope::Any,
@@ -3057,7 +3057,7 @@ pub const COMMANDS: &[Command] = &[
         name: "dual-pane",
         name_key: "cmd-view-dual-pane",
         menu_key: Some("menu-view-dual-pane"),
-        glyph: None,
+        glyph: Some(glyph::DUAL_PANE_VIEW),
         // `split` は単独ではファイルの分割（`cmd-file-split`）が持っている。
         aliases: &["two-pane", "split-pane"],
         in_palette: true,
@@ -3131,7 +3131,7 @@ pub const COMMANDS: &[Command] = &[
         name: "open-in-new-tab",
         name_key: "cmd-tab-open-in-new-tab",
         menu_key: None,
-        glyph: None,
+        glyph: Some(glyph::OPEN_IN_NEW_TAB),
         aliases: &[],
         in_palette: true,
         scope: Scope::Any,
@@ -3239,7 +3239,7 @@ pub const COMMANDS: &[Command] = &[
         name: "reopen-closed-tab",
         name_key: "cmd-tab-reopen-closed",
         menu_key: Some("menu-tab-reopen-closed"),
-        glyph: None,
+        glyph: Some(glyph::REOPEN_CLOSED_TAB),
         aliases: &["undo-close-tab"],
         in_palette: true,
         scope: Scope::Any,
@@ -3595,7 +3595,7 @@ pub const COMMANDS: &[Command] = &[
         name: "toggle-nav-sync",
         name_key: "cmd-view-nav-sync",
         menu_key: Some("menu-view-nav-sync"),
-        glyph: None,
+        glyph: Some(glyph::TOGGLE_NAV_SYNC),
         aliases: &["nav-sync", "sync-lock", "navigation-lock"],
         in_palette: true,
         scope: Scope::Any,
@@ -3611,7 +3611,7 @@ pub const COMMANDS: &[Command] = &[
         name: "toggle-tree",
         name_key: "cmd-view-tree",
         menu_key: Some("menu-view-tree"),
-        glyph: None,
+        glyph: Some(glyph::TOGGLE_TREE),
         aliases: &["tree", "tree-view", "tree-pane"],
         in_palette: true,
         scope: Scope::Any,
@@ -4364,7 +4364,7 @@ pub const COMMANDS: &[Command] = &[
         name: "toggle-subfolders",
         name_key: "cmd-view-flatten-subfolders",
         menu_key: Some("menu-view-flatten-subfolders"),
-        glyph: None,
+        glyph: Some(glyph::TOGGLE_SUBFOLDERS),
         aliases: &["flatten", "subfolders", "unfold", "deep"],
         in_palette: true,
         scope: Scope::Any,
@@ -4379,7 +4379,7 @@ pub const COMMANDS: &[Command] = &[
         name: "toggle-global-hide",
         name_key: "cmd-view-suspend-global-hide",
         menu_key: Some("menu-view-suspend-global-hide"),
-        glyph: None,
+        glyph: Some(glyph::TOGGLE_GLOBAL_HIDE),
         aliases: &["show-everything", "suspend-global-hide"],
         in_palette: true,
         scope: Scope::Any,
@@ -4415,7 +4415,7 @@ pub const COMMANDS: &[Command] = &[
         name: "toggle-held-filter",
         name_key: "cmd-toggle-held-filter",
         menu_key: Some("menu-toggle-held-filter"),
-        glyph: None,
+        glyph: Some(glyph::TOGGLE_HELD_FILTER),
         aliases: &["hold-filter", "pin-filter", "sticky-filter"],
         in_palette: true,
         scope: Scope::List,
@@ -4459,7 +4459,7 @@ pub const COMMANDS: &[Command] = &[
         name: "toggle-info-pane",
         name_key: "cmd-view-info-pane",
         menu_key: Some("menu-view-info-pane"),
-        glyph: None,
+        glyph: Some(glyph::TOGGLE_INFO_PANE),
         aliases: &["info-pane", "details-pane"],
         in_palette: true,
         scope: Scope::Any,
@@ -4474,7 +4474,7 @@ pub const COMMANDS: &[Command] = &[
         name: "toggle-preview-window",
         name_key: "cmd-view-preview-window",
         menu_key: Some("menu-view-preview-window"),
-        glyph: None,
+        glyph: Some(glyph::TOGGLE_PREVIEW_WINDOW),
         aliases: &["preview-window", "float-preview"],
         in_palette: true,
         scope: Scope::Any,
@@ -8154,50 +8154,6 @@ mod tests {
         }
     }
 
-    /// 既存の Fluent グリフで表せず、独自アイコン（#2607）を待っているコマンド（#2606）。
-    ///
-    /// #2607 がアイコンを付けたら、ここから消す（`command_bar_glyph_inventory_is_complete` が
-    /// 消し忘れを落とす）。それぞれ何を表したいかは #2607 のコメントにある。
-    const AWAITING_CUSTOM_ICON: &[&str] = &[
-        "information",
-        "sync-to-other",
-        "sync-from-other",
-        "mark-invert",
-        "mark-restore",
-        "mark-same-extension",
-        "mark-same-basename",
-        "mark-copy-to-other",
-        "mark-copy-from-other",
-        "compare-mark",
-        "find-empty-folders",
-        "rotate-image-left",
-        "rotate-image-right",
-        "sort-similar",
-        "compare-files",
-        "find-duplicates",
-        "open-terminal-admin",
-        "mount-as-drive",
-        "unmount-drive",
-        "clear-tags",
-        "new-temporary-tag",
-        "recycle-bin",
-        "open-virtual-trash",
-        "undo-history",
-        "split",
-        "join",
-        "single-pane",
-        "dual-pane",
-        "open-in-new-tab",
-        "reopen-closed-tab",
-        "toggle-nav-sync",
-        "toggle-tree",
-        "toggle-subfolders",
-        "toggle-global-hide",
-        "toggle-held-filter",
-        "toggle-info-pane",
-        "toggle-preview-window",
-    ];
-
     /// コマンドバーに置く意味が薄いため glyph を持たせないコマンド（#2606）。
     ///
     /// `in_palette = false`（`WM_COMMAND` 未配線＝バーから押しても動かない）のコマンドは
@@ -8322,35 +8278,69 @@ mod tests {
         "pcloud-logout",
     ];
 
-    /// 配線済みのコマンドは「glyph 有り」「独自アイコン待ち」「対象外」のちょうど 1 つに入る
-    /// こと（#2606）。
+    /// 配線済みのコマンドは「glyph 有り」「対象外」のちょうど一方に入ること（#2606）。
     ///
-    /// コマンドを足したのにどれにも分類していないと落ちる（バーに置くと黙って「…」の絵になる）。
-    /// #2607 で glyph を付けたのにリストから消し忘れた場合、名前を変えてリストが空振りした
-    /// 場合も落ちる。
+    /// コマンドを足したのに glyph も対象外の分類も付けていないと落ちる（バーに置くと黙って仮の
+    /// 絵になる）。Fluent グリフで表せないなら独自アイコン（#2607、`glyph_icon::CUSTOM_ICONS`）を
+    /// 足す。対象外のコマンドに glyph を付けた場合、名前を変えてリストが空振りした場合も落ちる。
     #[test]
     fn command_bar_glyph_inventory_is_complete() {
-        for list in [AWAITING_CUSTOM_ICON, NOT_FOR_COMMAND_BAR] {
-            for name in list {
-                assert!(
-                    COMMANDS.iter().any(|c| c.name == *name),
-                    "分類リストの {name} がレジストリに無い"
-                );
-            }
+        for name in NOT_FOR_COMMAND_BAR {
+            assert!(
+                COMMANDS.iter().any(|c| c.name == *name),
+                "分類リストの {name} がレジストリに無い"
+            );
         }
         for c in COMMANDS {
-            let awaiting = AWAITING_CUSTOM_ICON.contains(&c.name);
             let excluded = NOT_FOR_COMMAND_BAR.contains(&c.name) || !c.in_palette;
-            let classes = [c.glyph.is_some(), awaiting, excluded]
-                .iter()
-                .filter(|&&b| b)
-                .count();
-            assert_eq!(
-                classes, 1,
-                "{} は glyph 有り / 独自アイコン待ち / 対象外のちょうど 1 つに入る \
-                 (glyph={:?}, awaiting={awaiting}, excluded={excluded})",
-                c.name, c.glyph
+            assert_ne!(
+                c.glyph.is_some(),
+                excluded,
+                "{} は glyph 有り / 対象外のちょうど一方に入る (glyph={:?}, excluded={excluded})",
+                c.name,
+                c.glyph
             );
+        }
+    }
+
+    /// 独自アイコン（#2607）はそれぞれちょうど 1 つのコマンドが使い、表の全部がどこかで使われる
+    /// こと。
+    ///
+    /// 独自アイコンは Fluent グリフで表せない（または既存の絵と重なる）コマンドのために 1 つずつ
+    /// 描いたもので、2 つのコマンドが共有すると絵で見分けられなくなる。使われない絵は消し忘れ。
+    #[test]
+    fn custom_icons_are_each_used_once() {
+        use crate::presentation::glyph_icon::CUSTOM_ICONS;
+        for (cp, _) in CUSTOM_ICONS {
+            let users: Vec<_> = COMMANDS
+                .iter()
+                .filter(|c| c.glyph == Some(*cp))
+                .map(|c| c.name)
+                .collect();
+            assert_eq!(
+                users.len(),
+                1,
+                "独自アイコン U+{cp:04X} の使い手: {users:?}"
+            );
+        }
+    }
+
+    /// レジストリの glyph が独自アイコンの予約帯（#2607）に入るなら、それは表に在る独自アイコン
+    /// であること。
+    ///
+    /// 帯の中で表に無い番号はフォントにも無いので、どの経路でも空白になる。
+    #[test]
+    fn registry_glyphs_in_custom_range_are_custom_icons() {
+        use crate::presentation::glyph_icon::{CUSTOM_RANGE, is_custom};
+        for c in COMMANDS {
+            let Some(g) = c.glyph else { continue };
+            if CUSTOM_RANGE.contains(&g) {
+                assert!(
+                    is_custom(g),
+                    "{} の glyph U+{g:04X} が独自アイコンの表に無い",
+                    c.name
+                );
+            }
         }
     }
 
@@ -8374,12 +8364,15 @@ mod tests {
     ///
     /// Windows 10 では Segoe MDL2 Assets へフォールバックするため、Fluent にしか無いグリフは
     /// そこで空白になる。搭載されていないフォントは測れないので飛ばす（どちらも無ければ空振り）。
+    /// 独自アイコン（#2607）はフォントを通さずに描くので対象外。
     #[test]
     fn registry_glyphs_exist_in_both_icon_fonts() {
-        use crate::presentation::glyph_icon::{FLUENT_FACE, MDL2_FACE, face_has_glyph};
+        use crate::presentation::glyph_icon::{FLUENT_FACE, MDL2_FACE, face_has_glyph, is_custom};
         for face in [FLUENT_FACE, MDL2_FACE] {
             for c in COMMANDS {
-                let Some(g) = c.glyph else { continue };
+                let Some(g) = c.glyph.filter(|&g| !is_custom(g)) else {
+                    continue;
+                };
                 if let Some(present) = face_has_glyph(face, g) {
                     assert!(present, "{} の glyph U+{g:04X} が {face} に無い", c.name);
                 }

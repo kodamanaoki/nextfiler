@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1" stroke-linecap="round" stroke-linejoin="round">
+  <!-- 閉じたタブを開き直す: タブ＋戻る矢印 -->
+  <path d="M1.5 14.5v-9l1-3h4l1 3h7v9z M8 5.5l1-2.5h3.5l1 2.5"/>
+  <path d="M9.5 12.5h1a1.75 1.75 0 0 0 0-3.5H5.5 M7 7.5L5.5 9 7 10.5"/>
+</svg>

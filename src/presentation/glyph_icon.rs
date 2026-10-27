@@ -250,8 +250,80 @@ pub mod glyph {
     // 呼び出し側はフォントグリフと区別せずに `u16` のまま扱える。出所とライセンスは
     // `docs/dev/development/command_icons.md`。
 
-    /// ファイルの分割（1 枚の文書が 3 片へ）。
+    /// ファイルの分割: 1 枚の文書が 3 片へ切り離される（結合と対）。
     pub const SPLIT: u16 = 0xE500;
+    /// プロパティ（シェルのプロパティダイアログ）: タブの付いたシート。
+    pub const INFORMATION: u16 = 0xE501;
+    /// 逆ペインをこのペインに合わせる: 2 枚のパネル＋右向き矢印。
+    pub const SYNC_TO_OTHER: u16 = 0xE502;
+    /// このペインを逆ペインに合わせる: 2 枚のパネル＋左向き矢印。
+    pub const SYNC_FROM_OTHER: u16 = 0xE503;
+    /// マークを反転: チェック済みと空のチェックボックス＋入れ替えの矢印。
+    pub const MARK_INVERT: u16 = 0xE504;
+    /// マークを復元: チェックボックス＋戻る矢印。
+    pub const MARK_RESTORE: u16 = 0xE505;
+    /// 同じ拡張子をマーク: チェックボックス＋ワイルドカード（*）。
+    pub const MARK_SAME_EXTENSION: u16 = 0xE506;
+    /// 同じベース名をマーク: チェックボックス＋名前の「A」。
+    pub const MARK_SAME_BASENAME: u16 = 0xE507;
+    /// マークを逆ペインへ写す: チェックボックス＋右向き矢印。
+    pub const MARK_COPY_TO_OTHER: u16 = 0xE508;
+    /// 逆ペインのマークを写す: チェックボックス＋左向き矢印。
+    pub const MARK_COPY_FROM_OTHER: u16 = 0xE509;
+    /// フォルダー比較でマーク: 左右のパネルそれぞれにチェック。
+    pub const COMPARE_MARK: u16 = 0xE50A;
+    /// 空フォルダーを検索: 中身の無いフォルダー＋虫めがね。
+    pub const FIND_EMPTY_FOLDERS: u16 = 0xE50B;
+    /// 画像ファイルを左へ回転: 画像＋反時計回りの矢印（右回転と鏡像）。
+    pub const ROTATE_IMAGE_LEFT: u16 = 0xE50C;
+    /// 画像ファイルを右へ回転: 画像＋時計回りの矢印（左回転と鏡像）。
+    pub const ROTATE_IMAGE_RIGHT: u16 = 0xE50D;
+    /// 似た名前で仕分け: 1 本が 2 つのフォルダーへ枝分かれ。
+    pub const SORT_SIMILAR: u16 = 0xE50E;
+    /// 差分ツールで比較: 左右に並んだ 2 枚の文書。
+    pub const COMPARE_FILES: u16 = 0xE50F;
+    /// 重複ファイルを検索: 重なった 2 枚の文書＋虫めがね。
+    pub const FIND_DUPLICATES: u16 = 0xE510;
+    /// 管理者としてターミナルを開く: ターミナル＋盾。
+    pub const OPEN_TERMINAL_ADMIN: u16 = 0xE511;
+    /// フォルダーをドライブとしてマウント: フォルダー→ドライブ（下向き矢印）。
+    pub const MOUNT_AS_DRIVE: u16 = 0xE512;
+    /// ドライブのマウントを解除: フォルダー＋×＋ドライブ（マウントと対）。
+    pub const UNMOUNT_DRIVE: u16 = 0xE513;
+    /// タグをすべて外す: タグ＋×。
+    pub const CLEAR_TAGS: u16 = 0xE514;
+    /// 新しい一時タグにまとめる: タグ＋＋。
+    pub const NEW_TEMPORARY_TAG: u16 = 0xE515;
+    /// ごみ箱を開く: 箱＋循環矢印（削除のごみ箱と見分ける）。
+    pub const RECYCLE_BIN: u16 = 0xE516;
+    /// 仮想ごみ箱を開く: 箱＋雲。
+    pub const OPEN_VIRTUAL_TRASH: u16 = 0xE517;
+    /// 取り消し履歴: 戻る矢印＋一覧。
+    pub const UNDO_HISTORY: u16 = 0xE518;
+    /// ファイルの結合: 継ぎ目の残る 1 枚の文書（分割と対）。
+    pub const JOIN: u16 = 0xE519;
+    /// シングルペイン表示: 区切りの無い 1 枚のパネル（2 ペインと対）。
+    pub const SINGLE_PANE_VIEW: u16 = 0xE51A;
+    /// デュアルペイン表示: 離れた左右 2 枚のパネル（1 ペインと対）。
+    pub const DUAL_PANE_VIEW: u16 = 0xE51B;
+    /// 新しいタブで開く: タブ＋＋。
+    pub const OPEN_IN_NEW_TAB: u16 = 0xE51C;
+    /// 閉じたタブを開き直す: タブ＋戻る矢印。
+    pub const REOPEN_CLOSED_TAB: u16 = 0xE51D;
+    /// ナビゲーション同期: 2 枚のパネル＋鎖。
+    pub const TOGGLE_NAV_SYNC: u16 = 0xE51E;
+    /// ツリー表示の切替: 階層の枝線。
+    pub const TOGGLE_TREE: u16 = 0xE51F;
+    /// サブフォルダーを含めて表示: 階層→平らな 1 列。
+    pub const TOGGLE_SUBFOLDERS: u16 = 0xE520;
+    /// 常時非表示パターンの一時解除: 目＋一時停止。
+    pub const TOGGLE_GLOBAL_HIDE: u16 = 0xE521;
+    /// フィルターの保持を切り替え: 漏斗＋ピン。
+    pub const TOGGLE_HELD_FILTER: u16 = 0xE522;
+    /// 詳細ペインの表示切替: パネル＋右側に i。
+    pub const TOGGLE_INFO_PANE: u16 = 0xE523;
+    /// プレビューの別窓表示の切替: 窓＋目。
+    pub const TOGGLE_PREVIEW_WINDOW: u16 = 0xE524;
 }
 
 /// 独自アイコン（#2607）に予約したコードポイントの帯。
@@ -265,10 +337,156 @@ pub(crate) const CUSTOM_RANGE: std::ops::RangeInclusive<u16> = 0xE500..=0xE57F;
 ///
 /// SVG は 16×16 の格子に 1px の線で描き、色は使わない（被覆率だけを取り、色は描画時に
 /// テーマから載せる）。
-pub(crate) const CUSTOM_ICONS: &[(u16, &[u8])] = &[(
-    glyph::SPLIT,
-    include_bytes!("../../assets/icons/commands/split.svg"),
-)];
+pub(crate) const CUSTOM_ICONS: &[(u16, &[u8])] = &[
+    (
+        glyph::SPLIT,
+        include_bytes!("../../assets/icons/commands/split.svg"),
+    ),
+    (
+        glyph::INFORMATION,
+        include_bytes!("../../assets/icons/commands/information.svg"),
+    ),
+    (
+        glyph::SYNC_TO_OTHER,
+        include_bytes!("../../assets/icons/commands/sync-to-other.svg"),
+    ),
+    (
+        glyph::SYNC_FROM_OTHER,
+        include_bytes!("../../assets/icons/commands/sync-from-other.svg"),
+    ),
+    (
+        glyph::MARK_INVERT,
+        include_bytes!("../../assets/icons/commands/mark-invert.svg"),
+    ),
+    (
+        glyph::MARK_RESTORE,
+        include_bytes!("../../assets/icons/commands/mark-restore.svg"),
+    ),
+    (
+        glyph::MARK_SAME_EXTENSION,
+        include_bytes!("../../assets/icons/commands/mark-same-extension.svg"),
+    ),
+    (
+        glyph::MARK_SAME_BASENAME,
+        include_bytes!("../../assets/icons/commands/mark-same-basename.svg"),
+    ),
+    (
+        glyph::MARK_COPY_TO_OTHER,
+        include_bytes!("../../assets/icons/commands/mark-copy-to-other.svg"),
+    ),
+    (
+        glyph::MARK_COPY_FROM_OTHER,
+        include_bytes!("../../assets/icons/commands/mark-copy-from-other.svg"),
+    ),
+    (
+        glyph::COMPARE_MARK,
+        include_bytes!("../../assets/icons/commands/compare-mark.svg"),
+    ),
+    (
+        glyph::FIND_EMPTY_FOLDERS,
+        include_bytes!("../../assets/icons/commands/find-empty-folders.svg"),
+    ),
+    (
+        glyph::ROTATE_IMAGE_LEFT,
+        include_bytes!("../../assets/icons/commands/rotate-image-left.svg"),
+    ),
+    (
+        glyph::ROTATE_IMAGE_RIGHT,
+        include_bytes!("../../assets/icons/commands/rotate-image-right.svg"),
+    ),
+    (
+        glyph::SORT_SIMILAR,
+        include_bytes!("../../assets/icons/commands/sort-similar.svg"),
+    ),
+    (
+        glyph::COMPARE_FILES,
+        include_bytes!("../../assets/icons/commands/compare-files.svg"),
+    ),
+    (
+        glyph::FIND_DUPLICATES,
+        include_bytes!("../../assets/icons/commands/find-duplicates.svg"),
+    ),
+    (
+        glyph::OPEN_TERMINAL_ADMIN,
+        include_bytes!("../../assets/icons/commands/open-terminal-admin.svg"),
+    ),
+    (
+        glyph::MOUNT_AS_DRIVE,
+        include_bytes!("../../assets/icons/commands/mount-as-drive.svg"),
+    ),
+    (
+        glyph::UNMOUNT_DRIVE,
+        include_bytes!("../../assets/icons/commands/unmount-drive.svg"),
+    ),
+    (
+        glyph::CLEAR_TAGS,
+        include_bytes!("../../assets/icons/commands/clear-tags.svg"),
+    ),
+    (
+        glyph::NEW_TEMPORARY_TAG,
+        include_bytes!("../../assets/icons/commands/new-temporary-tag.svg"),
+    ),
+    (
+        glyph::RECYCLE_BIN,
+        include_bytes!("../../assets/icons/commands/recycle-bin.svg"),
+    ),
+    (
+        glyph::OPEN_VIRTUAL_TRASH,
+        include_bytes!("../../assets/icons/commands/open-virtual-trash.svg"),
+    ),
+    (
+        glyph::UNDO_HISTORY,
+        include_bytes!("../../assets/icons/commands/undo-history.svg"),
+    ),
+    (
+        glyph::JOIN,
+        include_bytes!("../../assets/icons/commands/join.svg"),
+    ),
+    (
+        glyph::SINGLE_PANE_VIEW,
+        include_bytes!("../../assets/icons/commands/single-pane.svg"),
+    ),
+    (
+        glyph::DUAL_PANE_VIEW,
+        include_bytes!("../../assets/icons/commands/dual-pane.svg"),
+    ),
+    (
+        glyph::OPEN_IN_NEW_TAB,
+        include_bytes!("../../assets/icons/commands/open-in-new-tab.svg"),
+    ),
+    (
+        glyph::REOPEN_CLOSED_TAB,
+        include_bytes!("../../assets/icons/commands/reopen-closed-tab.svg"),
+    ),
+    (
+        glyph::TOGGLE_NAV_SYNC,
+        include_bytes!("../../assets/icons/commands/toggle-nav-sync.svg"),
+    ),
+    (
+        glyph::TOGGLE_TREE,
+        include_bytes!("../../assets/icons/commands/toggle-tree.svg"),
+    ),
+    (
+        glyph::TOGGLE_SUBFOLDERS,
+        include_bytes!("../../assets/icons/commands/toggle-subfolders.svg"),
+    ),
+    (
+        glyph::TOGGLE_GLOBAL_HIDE,
+        include_bytes!("../../assets/icons/commands/toggle-global-hide.svg"),
+    ),
+    (
+        glyph::TOGGLE_HELD_FILTER,
+        include_bytes!("../../assets/icons/commands/toggle-held-filter.svg"),
+    ),
+    (
+        glyph::TOGGLE_INFO_PANE,
+        include_bytes!("../../assets/icons/commands/toggle-info-pane.svg"),
+    ),
+    (
+        glyph::TOGGLE_PREVIEW_WINDOW,
+        include_bytes!("../../assets/icons/commands/toggle-preview-window.svg"),
+    ),
+];
 
 /// `codepoint` が独自アイコン（#2607）の名札なら、その原本 SVG を返す。
 fn custom_svg(codepoint: u16) -> Option<&'static [u8]> {

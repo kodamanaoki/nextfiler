@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1" stroke-linecap="round" stroke-linejoin="round">
+  <!-- 似た名前で仕分け: 1 本が 2 つのフォルダーへ枝分かれ -->
+  <path d="M1.5 8h3.5 M5 8l3-4.5h1.5 M5 8l3 4.5h1.5"/>
+  <path d="M10.5 6V1.5h1.5l.8.8h1.7V6z"/>
+  <path d="M10.5 14.5V10h1.5l.8.8h1.7v3.7z"/>
+</svg>

@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1" stroke-linecap="round" stroke-linejoin="round">
+  <!-- 逆ペインのマークを写す: チェックボックス＋左向き矢印 -->
+  <path d="M7.5 1.5h7v7h-7z M9.5 5l1.5 1.5 2.5-3"/>
+  <path d="M10.5 12.5h-8 M5 10l-2.5 2.5L5 15"/>
+</svg>
