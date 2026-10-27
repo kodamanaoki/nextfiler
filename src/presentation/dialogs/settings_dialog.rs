@@ -12,6 +12,7 @@ use windows::Win32::UI::Controls::{
     TVS_LINESATROOT, TVS_SHOWSELALWAYS, WC_TREEVIEWW,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, GWLP_WNDPROC, GetDlgItem, GetParent, GetPropW, SW_HIDE, SW_SHOW,
     SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetPropW, SetWindowLongPtrW, SetWindowPos,
@@ -36,7 +37,7 @@ use layout::{
     BUTTON_AREA_TOP, BUTTON_Y, DIALOG_CLIENT_HEIGHT, DIALOG_CLIENT_WIDTH, ID_PANEL_BASE,
     ID_SETTINGS_TREE, LEFT_PANE_WIDTH, scale_to_dpi as s,
 };
-use panel::{EmptyPanel, SettingsPanel};
+use panel::{EmptyPanel, SettingsPanel, WM_SETTINGS_OPEN_CATEGORY};
 
 struct DialogState {
     hwnd_tree: HWND,
@@ -122,7 +123,7 @@ impl DialogState {
 
     /// `index` のノードが属するグループだけを開き、ほかのグループを畳む（#2589）。
     ///
-    /// 全グループを開くと 50 行になり、ツリー（高さ ~446px）に収まらない。畳めばルート 13 行が
+    /// 全グループを開くと 52 行になり、ツリー（高さ ~446px）に収まらない。畳めばルート 14 行が
     /// 一度に見える。`index` 自身のグループは畳まないので、選択行がツリーから隠れることはない
     /// （選択を含むノードを畳むと選択が親へ移り、`TVN_SELCHANGED` がもう 1 度飛ぶ）。
     ///
@@ -276,6 +277,33 @@ impl DialogState {
         Ok((hwnd_tree, tree_items, panels))
     }
 
+    /// パネルの依頼（[`WM_SETTINGS_OPEN_CATEGORY`]）で `index` のカテゴリへ移る（#2809）。
+    ///
+    /// `TVM_SELECTITEM` が同期で返す `TVN_SELCHANGED` は、状態を借用中のこの呼び出しの中で届くので
+    /// `dialog_wnd_proc` の `try_borrow_mut` が失敗して既定処理へ落ちる——**パネルの切り替えは
+    /// 通知に任せられない**ので、ここで自分で行う。開閉も同じ理由で先に済ませておく。
+    ///
+    /// 依頼したボタンは隠れるパネルの上にあり、フォーカスを持ったまま見えなくなる。キーボードの
+    /// 行き場が無くなるので、フォーカスはツリーへ移す。
+    fn open_category(&mut self, index: usize) {
+        let Some(item) = self.tree_items.get(index).copied() else {
+            return;
+        };
+        Self::expand_only_root_of(self.hwnd_tree, &self.tree_items, index);
+        unsafe {
+            SendMessageW(
+                self.hwnd_tree,
+                TVM_SELECTITEM,
+                Some(WPARAM(TVGN_CARET as usize)),
+                Some(LPARAM(item.0)),
+            );
+        }
+        self.switch_panel(index);
+        unsafe {
+            let _ = SetFocus(Some(self.hwnd_tree));
+        }
+    }
+
     fn switch_panel(&mut self, new_idx: usize) {
         if new_idx == self.current_panel || new_idx >= self.panels.len() {
             return;
@@ -381,9 +409,13 @@ impl DialogHandler for DialogState {
         &mut self,
         window: HWND,
         message: u32,
-        _wparam: WPARAM,
+        wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<LRESULT> {
+        if message == WM_SETTINGS_OPEN_CATEGORY {
+            self.open_category(wparam.0);
+            return Some(LRESULT(0));
+        }
         if message == WM_NOTIFY {
             let nmhdr = lparam.0 as *const NMHDR;
             if nmhdr.is_null() {
@@ -417,6 +449,13 @@ impl DialogHandler for DialogState {
 
     fn on_command(&mut self, window: HWND, id: i32, code: u32) -> LRESULT {
         if id == const_id::ID_OK {
+            // 未確定の入力を受け付けないパネルがあれば、保存せずそこを見せる。理由はパネルが
+            // 自分で出している（`SettingsPanel::commit_pending`）。
+            if let Some(index) = self.panels.iter().position(|p| !p.commit_pending()) {
+                self.open_category(index);
+                return LRESULT(0);
+            }
+
             let mut config = self.config_store.load();
 
             // 各パネルが自身のコントロール値を config（および DPAPI）へ書き出す。

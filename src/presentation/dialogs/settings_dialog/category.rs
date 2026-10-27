@@ -34,12 +34,14 @@ use crate::domain::config::AppConfig;
 
 use super::panel::SettingsPanel;
 
+pub mod config_catalog;
 pub(crate) mod executable_prefix;
 pub mod panel_attention;
 pub mod panel_bookmark;
 pub mod panel_box;
 pub mod panel_cloud;
 pub mod panel_command_bar;
+pub mod panel_config_list;
 pub mod panel_confirm_before;
 pub mod panel_diff;
 pub mod panel_editor;
@@ -543,6 +545,25 @@ pub const CATEGORIES: &[CategorySpec] = &[
             panel_command_bar::create(hwnd, font, dpi, deps.config)
         }),
     },
+    // ── 詳細設定（#2809。#2588 の案で末尾は「詳細設定」） ─────────────────
+    //
+    // 専用パネルの無い config のキーを 1 つずつ編集する about:config 風の一覧。専用パネルの
+    // あるキーは読み取り専用で、［パネルを開く］から専用パネルへ飛ぶ。ほかの全パネルの
+    // 受け皿なので、末尾に置く。専用パネルのキーは書かないので走査順には依存しない。
+    CategorySpec {
+        id: "advanced",
+        i18n_key: "dialog-settings-category-advanced",
+        parent: None,
+        make_panel: None,
+    },
+    CategorySpec {
+        id: "config-list",
+        i18n_key: "dialog-settings-category-config-list",
+        parent: Some("advanced"),
+        make_panel: Some(|hwnd, font, dpi, deps| {
+            panel_config_list::create(hwnd, font, dpi, deps.config)
+        }),
+    },
 ];
 
 /// `id` のカテゴリが子を持つか。グループが行き止まりでないことの検査にだけ使う。
@@ -553,8 +574,8 @@ fn has_children(id: &str) -> bool {
 
 /// `index` のノードが属するルートグループの index（ルート自身なら `index`）。
 ///
-/// ツリーは「選択中のグループだけ展開」する（#2589）。全部を開くと 13 グループ・37 リーフで
-/// 50 行になり、高さ ~446px のツリーに収まらない。選択が変わるたびにこの関数でルートを引き、
+/// ツリーは「選択中のグループだけ展開」する（#2589）。全部を開くと 14 グループ・38 リーフで
+/// 52 行になり、高さ ~446px のツリーに収まらない。選択が変わるたびにこの関数でルートを引き、
 /// それ以外のルートを畳む。範囲外の `index` はそのまま返す。
 pub fn root_of(index: usize) -> usize {
     let mut current = index;
@@ -796,6 +817,7 @@ mod tests {
                 &["open", "editor", "viewer", "diff", "user-commands"],
             ),
             ("customize", &["keybindings", "command-bar"]),
+            ("advanced", &["config-list"]),
         ];
         let actual: Vec<(&str, Option<&str>)> =
             CATEGORIES.iter().map(|c| (c.id, c.parent)).collect();

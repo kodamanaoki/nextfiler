@@ -1,7 +1,16 @@
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::HFONT;
+use windows::Win32::UI::WindowsAndMessaging::WM_APP;
 
 use crate::domain::config::AppConfig;
+
+/// パネルがダイアログ本体へ「このカテゴリ（`wParam` = [`CATEGORIES`](super::category::CATEGORIES)
+/// の index）を開いてほしい」と頼むメッセージ（#2809）。
+///
+/// 「設定一覧」が読み取り専用のキーから専用パネルへ飛ぶのに使う。パネルはダイアログのツリーや
+/// 他パネルを持たないので、選択の切り替えはダイアログ本体が受けて行う。`on_command` の最中に
+/// 切り替えるとパネル自身の表示を畳むことになるため、**送らず投函する**（`PostMessageW`）。
+pub const WM_SETTINGS_OPEN_CATEGORY: u32 = WM_APP + 1;
 
 /// 設定ダイアログの 1 カテゴリ（右ペインのパネル）を表す共通インターフェース。
 ///
@@ -25,6 +34,16 @@ pub trait SettingsPanel {
     /// 走査順＝[`CATEGORIES`](super::category::CATEGORIES) の並び順に依存する**。この規約がある
     /// おかげでカテゴリの並べ替えが保存結果を変えない。
     fn write_to_config(&self, _config: &mut AppConfig) {}
+
+    /// OK の保存より前に、まだ確定していない入力を確定する（#2809）。受け付けられない入力が
+    /// あれば理由をパネルに出して `false` を返し、ダイアログ本体は**保存せず閉じずに**その
+    /// パネルへ移る。
+    ///
+    /// [`write_to_config`](Self::write_to_config) は失敗を返せないので、そこで弾くと理由は
+    /// ログにしか残らず、利用者には保存されたように見えたまま入力が消える。既定は何もしない。
+    fn commit_pending(&self) -> bool {
+        true
+    }
 
     /// DPI 変更時にパネル内コントロールを再配置する。
     fn reposition(&self, _dpi: u32) {}
