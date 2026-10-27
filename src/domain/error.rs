@@ -13,9 +13,13 @@ use thiserror::Error;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ErrorDetail {
     /// 開発者が書いた文言。カタログのキーと、そこへ差し込む引数だけを持つ。
+    ///
+    /// **引数も [`ErrorDetail`]**（#2363）。別のエラーの文言を差し込む包み型（`cause` を持つ
+    /// 部分失敗など、[`AppError::as_detail`]）では引数そのものが訳す文言になりうるので、解決済みの
+    /// 文字列で持つと入れ子の側を表示時に解決できない。
     Localized {
         key: &'static str,
-        args: Vec<(&'static str, String)>,
+        args: Vec<(&'static str, ErrorDetail)>,
     },
     /// 翻訳できない文字列。OS / 外部 API 由来のメッセージ（`e.to_string()`、エラー JSON）や、
     /// パス・項目名のようにそもそも訳す対象でないもの。
@@ -31,9 +35,16 @@ impl ErrorDetail {
         }
     }
 
-    /// 引数付きのカタログのキー。可変部（OS 由来のメッセージなど）はここへ渡す。
+    /// 引数付きのカタログのキー。可変部（OS 由来のメッセージなど）はここへ渡す。引数は訳す
+    /// 対象でないので [`ErrorDetail::Raw`] として運ぶ。
     pub fn key_with(key: &'static str, args: Vec<(&'static str, String)>) -> Self {
-        Self::Localized { key, args }
+        Self::Localized {
+            key,
+            args: args
+                .into_iter()
+                .map(|(name, value)| (name, Self::Raw(value)))
+                .collect(),
+        }
     }
 }
 
@@ -986,20 +997,15 @@ impl AppError {
 
     /// このエラーの文言を、**別のエラーの文言へ差し込む詳細文**として返す（#2359）。
     ///
-    /// 解決は表示時に行う（[`ErrorDetail`] の規約）。ただし [`ErrorDetail::Localized`] の引数は
-    /// 解決済みの文字列しか持てないので、引数がすべて [`ErrorDetail::Raw`]（OS のメッセージ・
-    /// パス・項目名）のときだけキーのまま運ぶ。引数に訳す文言が入れ子になっている場合は
-    /// ログ用の `Display` へ落とす——包まれる側（リンク作成の失敗）で実際に来るのは `Io` と
-    /// 引数なしの専用型なので、ここへ落ちるのは想定外の経路だけ。
+    /// 解決は表示時に行う（[`ErrorDetail`] の規約）。引数に訳す文言（`AuthenticationError` の
+    /// 詳細文、包まれた部分失敗の `cause` など）が入れ子になっていても、キーのまま運ぶ——
+    /// 以前（#2359）は引数が解決済みの文字列しか持てず、その場合はログ用の `Display` へ落として
+    /// 生のキーが画面に出ていた（#2363）。
     pub fn as_detail(&self) -> ErrorDetail {
-        let mut args = Vec::new();
-        for (name, detail) in self.message_args() {
-            match detail {
-                ErrorDetail::Raw(text) => args.push((name, text)),
-                ErrorDetail::Localized { .. } => return ErrorDetail::Raw(self.to_string()),
-            }
+        ErrorDetail::Localized {
+            key: self.message_key(),
+            args: self.message_args(),
         }
-        ErrorDetail::key_with(self.message_key(), args)
     }
 
     /// i18n メッセージキーを返します。バリアント→キーの写像はここを唯一の源とし、
@@ -1747,14 +1753,61 @@ mod tests {
         }
     }
 
-    /// 原因の引数に訳す文言が入れ子になっているときは、`Localized` の引数（解決済みの文字列）
-    /// では運べないので、ログ用の `Display` へ落とす（`as_detail` の退避路）。キーのまま
-    /// 運ぶと、入れ子の側が解決されずに `{$message}` の形で出る。
+    /// 原因の引数に訳す文言が入れ子になっていても、`as_detail` はキーのまま運ぶ（#2363）。
+    /// 以前はログ用の `Display` へ落としており、利用者には生のキーが出ていた。
     #[test]
-    fn as_detail_falls_back_to_display_for_nested_localized_args() {
-        let inner =
-            AppError::InternalError(ErrorDetail::key("error-detail-jump-list-update-failed"));
-        assert_eq!(inner.as_detail(), ErrorDetail::Raw(inner.to_string()));
+    fn as_detail_keeps_nested_localized_args() {
+        let inner = AppError::AuthenticationError(ErrorDetail::key("error-detail-not-signed-in"));
+        assert_eq!(
+            inner.as_detail(),
+            ErrorDetail::Localized {
+                key: "error-authentication",
+                args: vec![("message", ErrorDetail::key("error-detail-not-signed-in"))],
+            }
+        );
+
+        // 包み型の中の包み型でも、入れ子はそのまま辿れる。
+        let wrapped = AppError::TextNotConverted {
+            names: "a.txt".into(),
+            cause: std::sync::Arc::new(inner),
+            mixed: false,
+        };
+        let ErrorDetail::Localized { key, args } = wrapped.as_detail() else {
+            panic!("包み型の文言が Raw へ潰れている");
+        };
+        assert_eq!(key, wrapped.message_key());
+        assert!(args.contains(&(
+            "cause",
+            ErrorDetail::Localized {
+                key: "error-authentication",
+                args: vec![("message", ErrorDetail::key("error-detail-not-signed-in"))],
+            }
+        )));
+    }
+
+    /// ログ用の `Display` は入れ子の引数も落とさずに出す（診断情報を残す, PR #1655 と同じ理由）。
+    #[test]
+    fn display_renders_nested_detail_args() {
+        let inner = AppError::InternalError(ErrorDetail::key_with(
+            "error-detail-jump-list-update-failed",
+            vec![("message", "denied".to_string())],
+        ));
+        assert_eq!(
+            inner.as_detail().to_string(),
+            "error-internal [message=error-detail-jump-list-update-failed [message=denied]]"
+        );
+
+        // 包み型の `cause` も、内側の引数まで出る。
+        let wrapped = AppError::TextNotConverted {
+            names: "a.txt".into(),
+            cause: std::sync::Arc::new(inner),
+            mixed: false,
+        };
+        assert_eq!(
+            wrapped.as_detail().to_string(),
+            "error-text-not-converted [names=a.txt, cause=error-internal \
+             [message=error-detail-jump-list-update-failed [message=denied]]]"
+        );
     }
 
     /// ごみ箱へ送れない項目の通知は**モーダル**（#1706）。
