@@ -39,7 +39,6 @@ pub mod panel_box;
 pub mod panel_cloud;
 pub mod panel_confirm_before;
 pub mod panel_diff;
-pub mod panel_display;
 pub mod panel_editor;
 pub mod panel_file_operations;
 pub mod panel_font;
@@ -48,6 +47,8 @@ pub mod panel_google_drive;
 pub mod panel_icons;
 pub mod panel_keybindings;
 pub mod panel_language;
+pub mod panel_layout;
+pub mod panel_list;
 pub mod panel_mark_presets;
 pub mod panel_migemo;
 pub mod panel_navigation;
@@ -62,6 +63,7 @@ pub mod panel_tab;
 pub mod panel_theme;
 pub mod panel_timestamps;
 pub mod panel_unattended;
+pub mod panel_unmarked;
 pub mod panel_user_commands;
 pub mod panel_verify;
 pub mod panel_viewer;
@@ -120,12 +122,18 @@ pub const CATEGORIES: &[CategorySpec] = &[
         }),
     },
     CategorySpec {
-        id: "display",
-        i18n_key: "dialog-settings-category-display",
+        id: "layout",
+        i18n_key: "dialog-settings-category-layout",
         parent: Some("general"),
         make_panel: Some(|hwnd, font, dpi, deps| {
-            panel_display::create(hwnd, font, dpi, deps.config)
+            panel_layout::create(hwnd, font, dpi, deps.config)
         }),
+    },
+    CategorySpec {
+        id: "list",
+        i18n_key: "dialog-settings-category-list",
+        parent: Some("general"),
+        make_panel: Some(|hwnd, font, dpi, deps| panel_list::create(hwnd, font, dpi, deps.config)),
     },
     // プレビュー（#1471）。ファイル送り（#1408）・スライドショーの間隔（#2015）・自動読み込みの
     // 除外パターン。「表示」パネルに余白が無く除外の欄を足せないので、#1408 / #2015 と合わせて
@@ -299,6 +307,14 @@ pub const CATEGORIES: &[CategorySpec] = &[
         parent: Some("confirm-automation"),
         make_panel: Some(|hwnd, font, dpi, deps| {
             panel_confirm_before::create(hwnd, font, dpi, deps.config)
+        }),
+    },
+    CategorySpec {
+        id: "unmarked",
+        i18n_key: "dialog-settings-category-unmarked",
+        parent: Some("confirm-automation"),
+        make_panel: Some(|hwnd, font, dpi, deps| {
+            panel_unmarked::create(hwnd, font, dpi, deps.config)
         }),
     },
     // 無人モード（#1448）。確認を**減らす**側。
