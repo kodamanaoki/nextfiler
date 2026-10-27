@@ -1568,7 +1568,7 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-clipboard-copy",
         menu_key: Some("menu-clipboard-copy"),
         glyph: Some(glyph::COPY),
-        // キー割り当ては本 Issue の対象外（既定のキーは無い。割り当ては #2587 で検討する）。
+        // 既定のキーは `Ctrl+C`（#2587）。ツリーでは、ツリーで選んだノードが対象になる。
         aliases: &["clip-copy", "os-copy"],
         in_palette: true,
         scope: Scope::Any,
@@ -1613,7 +1613,7 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-create-shortcut",
         menu_key: Some("menu-create-shortcut"),
         glyph: Some(glyph::LINK),
-        // 既定のキー割当は持たない（単独英字も空きが無い。`Ctrl`+英字の割り当ては #2587 で検討する）。
+        // 既定のキー割当は持たない（#2587 では配らなかった。#2584 §4 の原則 1：頻度の高いものだけ）。
         aliases: &["shortcut", "link", "lnk"],
         in_palette: true,
         scope: Scope::Any,
@@ -1631,7 +1631,7 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-create-link",
         menu_key: Some("menu-create-link"),
         glyph: Some(glyph::LINK),
-        // 既定のキー割当は持たない（単独英字も空きが無い。`Ctrl`+英字の割り当ては #2587 で検討する）。
+        // 既定のキー割当は持たない（#2587 では配らなかった。#2584 §4 の原則 1：頻度の高いものだけ）。
         // `link` は `create-shortcut` が先に持っている（#882）ので、ここでは重ねない。
         aliases: &["symlink", "hardlink", "junction", "mklink"],
         in_palette: true,
@@ -1783,7 +1783,8 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-clipboard-paste",
         menu_key: Some("menu-clipboard-paste"),
         glyph: Some(glyph::PASTE),
-        // キー割り当ては本 Issue の対象外（既定のキーは無い。割り当ては #2587 で検討する）。
+        // 既定のキーは `Ctrl+V`（#2587）。宛先はツリーでも一覧でもアクティブペインのカレント
+        // （メニューと同じ）。
         aliases: &["clip-paste", "paste"],
         in_palette: true,
         scope: Scope::Any,
@@ -1799,9 +1800,9 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-paste-into-folder",
         menu_key: Some("menu-paste-into-folder"),
         glyph: Some(glyph::PASTE),
-        // 既定のキー割当は持たない。素の貼り付け自体が既定キーを持たない（#872 / #873。
-        // `Ctrl`+英字の割り当ては #2587 で検討する）うえ、#1379 の原則 1（空いているからと
-        // いって配らない）に照らしても、宛先違いの変種へ単押しの空きを充てる場面ではない。
+        // 既定のキー割当は持たない。素の貼り付けは `Ctrl+V`（#2587）を得たが、#2587 では
+        // 配らなかった（#2584 §4 の原則 1：頻度の高いものだけ）。宛先違いの変種へ空きを
+        // 充てる場面ではない。
         // `[keybindings]` の `paste-into-folder` で割り当てられる。
         aliases: &["paste-into", "paste-to-folder"],
         in_palette: true,
@@ -1818,7 +1819,7 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-clipboard-paste-history",
         menu_key: Some("menu-clipboard-paste-history"),
         glyph: Some(glyph::PASTE),
-        // 既定のキー割当は持たない（#1379 の方針。`Ctrl`+英字の割り当ては #2587 で検討する）。
+        // 既定のキー割当は持たない（#1379 の方針。#2587 では配らなかった：#2584 §4 の原則 1）。
         aliases: &["paste-history", "clipboard-history"],
         in_palette: true,
         scope: Scope::Any,
@@ -3143,8 +3144,8 @@ pub const COMMANDS: &[Command] = &[
         enabled: needs_target,
         checked: None,
     },
-    // タブ操作の拡充（#1428）。**どれも既定キーを持たない**——`Ctrl`+英字の割り当ては #2587 で
-    // 検討する。`Ctrl+1`〜`Ctrl+3` は修飾フォールバックで表示モード切替が既に
+    // タブ操作の拡充（#1428）。**どれも既定キーを持たない**——#2587 では配らなかった
+    // （#2584 §4 の原則 1：頻度の高いものだけ）。`Ctrl+1`〜`Ctrl+3` は修飾フォールバックで表示モード切替が既に
     // 動いている。空いている `Ctrl+4`〜`Ctrl+9` だけを配ると番号と桁がずれるので、#1379 の
     // 「空いていても配らない」に従ってパレットと `[keybindings]` へ委ねる。
     //
@@ -3416,7 +3417,7 @@ pub const COMMANDS: &[Command] = &[
         checked: None,
     },
     // アクティブタブのロックのトグル（#1395）。**既定キーは持たない**——タブ操作の拡充
-    // （#1428）と同じ理由で、`Ctrl`+英字の割り当ては #2587 で検討し、パレットと `[keybindings]` へ委ねる。
+    // （#1428）と同じ理由で、#2587 でも配らず（#2584 §4 の原則 1）、パレットと `[keybindings]` へ委ねる。
     // `checked` を持たないのは、`IDM_TAB_*` がメニューバーに 1 つも載らず（#1734）、述語の
     // 読み手（`apply_menu_check`）が居ないため。チェック表示はタブの右クリックメニューが
     // **押したタブ**のロックから直接引く（`TabMenuEffect::is_checked`）。
