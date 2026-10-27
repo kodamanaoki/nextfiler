@@ -1796,6 +1796,18 @@ mod tests {
             inner.as_detail().to_string(),
             "error-internal [message=error-detail-jump-list-update-failed [message=denied]]"
         );
+
+        // 包み型の `cause` も、内側の引数まで出る。
+        let wrapped = AppError::TextNotConverted {
+            names: "a.txt".into(),
+            cause: std::sync::Arc::new(inner),
+            mixed: false,
+        };
+        assert_eq!(
+            wrapped.as_detail().to_string(),
+            "error-text-not-converted [names=a.txt, cause=error-internal \
+             [message=error-detail-jump-list-update-failed [message=denied]]]"
+        );
     }
 
     /// ごみ箱へ送れない項目の通知は**モーダル**（#1706）。
