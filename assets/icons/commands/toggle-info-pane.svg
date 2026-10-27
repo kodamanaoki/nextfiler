@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1" stroke-linecap="round" stroke-linejoin="round">
+  <!-- 詳細ペインの表示切替: パネル＋右側に i -->
+  <path d="M1.5 2.5h13v11h-13z M9.5 2.5v11"/>
+  <path d="M12.5 8v3.5"/>
+  <circle cx="12.5" cy="5.75" r="0.6" fill="#000" stroke="none"/>
+</svg>

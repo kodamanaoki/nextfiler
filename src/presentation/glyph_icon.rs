@@ -1,6 +1,6 @@
 //! Segoe Fluent Icons グリフを HICON へ描画するヘルパー。
 //!
-//! UI アイコンを SVG ラスタライズではなくフォントグリフとして描く。テキスト色を
+//! UI アイコンを原則としてフォントグリフとして描く。テキスト色を
 //! そのまま適用できるため、テーマ切替（[`ColorTokens`](crate::presentation::theme::ColorTokens)）
 //! と DPI スケールに追従する。全グリフ等幅・中央配置のためボタン内センタリングも容易。
 //!
@@ -10,6 +10,14 @@
 //! GDI のテキスト描画はアルファチャンネルを書かないため、白グリフを黒地へグレースケール
 //! （ClearType ではなく `ANTIALIASED_QUALITY`）で描き、各ピクセルの被覆率をアルファに、
 //! RGB を指定色へ置換して 32bpp アイコンを合成する。
+//!
+//! # 独自アイコン（#2607）
+//!
+//! フォントに無い絵は SVG で持ち、フォントの空き帯（[`CUSTOM_RANGE`]）のコードポイントを
+//! 名札にして同じ `u16` で流す。グレースケールの描画結果（被覆率）を作るところ
+//! （`draw_glyph_dib`）だけが SVG へ振り分けるので、着色・無効色・ハイコントラスト色・DPI に
+//! 応じたキャンバス寸法はフォントグリフと同じ式に乗る。`DrawTextW` でグリフを直接描く
+//! 呼び出し側は [`is_custom`] で振り分けること（フォントで描くと空白になる）。
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -233,6 +241,321 @@ pub mod glyph {
     pub const CONNECTIONS: u16 = 0xE703;
     /// クラウド接続の管理（`Cloud`）。
     pub const CLOUD: u16 = 0xE753;
+
+    // ---- 独自アイコン（#2607） --------------------------------------------------------------
+    //
+    // Fluent グリフで表せないコマンドの絵。フォントには無く、[`CUSTOM_RANGE`](super::CUSTOM_RANGE)
+    // に予約したコードポイントを**名札**として使い、原本の SVG（`assets/icons/commands/`）は
+    // [`CUSTOM_ICONS`](super::CUSTOM_ICONS) が持つ。描画は名札を見て SVG へ振り分けるので、
+    // 呼び出し側はフォントグリフと区別せずに `u16` のまま扱える。出所とライセンスは
+    // `docs/dev/development/command_icons.md`。
+
+    /// ファイルの分割: 1 枚の文書が 3 片へ切り離される（結合と対）。
+    pub const SPLIT: u16 = 0xE500;
+    /// プロパティ（シェルのプロパティダイアログ）: タブの付いたシート。
+    pub const INFORMATION: u16 = 0xE501;
+    /// 逆ペインをこのペインに合わせる: 2 枚のパネル＋右向き矢印。
+    pub const SYNC_TO_OTHER: u16 = 0xE502;
+    /// このペインを逆ペインに合わせる: 2 枚のパネル＋左向き矢印。
+    pub const SYNC_FROM_OTHER: u16 = 0xE503;
+    /// マークを反転: チェック済みと空のチェックボックス＋入れ替えの矢印。
+    pub const MARK_INVERT: u16 = 0xE504;
+    /// マークを復元: チェックボックス＋戻る矢印。
+    pub const MARK_RESTORE: u16 = 0xE505;
+    /// 同じ拡張子をマーク: チェックボックス＋ワイルドカード（*）。
+    pub const MARK_SAME_EXTENSION: u16 = 0xE506;
+    /// 同じベース名をマーク: チェックボックス＋名前の「A」。
+    pub const MARK_SAME_BASENAME: u16 = 0xE507;
+    /// マークを逆ペインへ写す: チェックボックス＋右向き矢印。
+    pub const MARK_COPY_TO_OTHER: u16 = 0xE508;
+    /// 逆ペインのマークを写す: チェックボックス＋左向き矢印。
+    pub const MARK_COPY_FROM_OTHER: u16 = 0xE509;
+    /// フォルダー比較でマーク: 左右のパネルそれぞれにチェック。
+    pub const COMPARE_MARK: u16 = 0xE50A;
+    /// 空フォルダーを検索: 中身の無いフォルダー＋虫めがね。
+    pub const FIND_EMPTY_FOLDERS: u16 = 0xE50B;
+    /// 画像ファイルを左へ回転: 画像＋反時計回りの矢印（右回転と鏡像）。
+    pub const ROTATE_IMAGE_LEFT: u16 = 0xE50C;
+    /// 画像ファイルを右へ回転: 画像＋時計回りの矢印（左回転と鏡像）。
+    pub const ROTATE_IMAGE_RIGHT: u16 = 0xE50D;
+    /// 似た名前で仕分け: 1 本が 2 つのフォルダーへ枝分かれ。
+    pub const SORT_SIMILAR: u16 = 0xE50E;
+    /// 差分ツールで比較: 左右に並んだ 2 枚の文書。
+    pub const COMPARE_FILES: u16 = 0xE50F;
+    /// 重複ファイルを検索: 重なった 2 枚の文書＋虫めがね。
+    pub const FIND_DUPLICATES: u16 = 0xE510;
+    /// 管理者としてターミナルを開く: ターミナル＋盾。
+    pub const OPEN_TERMINAL_ADMIN: u16 = 0xE511;
+    /// フォルダーをドライブとしてマウント: フォルダー→ドライブ（下向き矢印）。
+    pub const MOUNT_AS_DRIVE: u16 = 0xE512;
+    /// ドライブのマウントを解除: フォルダー＋×＋ドライブ（マウントと対）。
+    pub const UNMOUNT_DRIVE: u16 = 0xE513;
+    /// タグをすべて外す: タグ＋×。
+    pub const CLEAR_TAGS: u16 = 0xE514;
+    /// 新しい一時タグにまとめる: タグ＋＋。
+    pub const NEW_TEMPORARY_TAG: u16 = 0xE515;
+    /// ごみ箱を開く: 箱＋循環矢印（削除のごみ箱と見分ける）。
+    pub const RECYCLE_BIN: u16 = 0xE516;
+    /// 仮想ごみ箱を開く: 箱＋雲。
+    pub const OPEN_VIRTUAL_TRASH: u16 = 0xE517;
+    /// 取り消し履歴: 戻る矢印＋一覧。
+    pub const UNDO_HISTORY: u16 = 0xE518;
+    /// ファイルの結合: 継ぎ目の残る 1 枚の文書（分割と対）。
+    pub const JOIN: u16 = 0xE519;
+    /// シングルペイン表示: 区切りの無い 1 枚のパネル（2 ペインと対）。
+    pub const SINGLE_PANE_VIEW: u16 = 0xE51A;
+    /// デュアルペイン表示: 離れた左右 2 枚のパネル（1 ペインと対）。
+    pub const DUAL_PANE_VIEW: u16 = 0xE51B;
+    /// 新しいタブで開く: タブ＋＋。
+    pub const OPEN_IN_NEW_TAB: u16 = 0xE51C;
+    /// 閉じたタブを開き直す: タブ＋戻る矢印。
+    pub const REOPEN_CLOSED_TAB: u16 = 0xE51D;
+    /// ナビゲーション同期: 2 枚のパネル＋鎖。
+    pub const TOGGLE_NAV_SYNC: u16 = 0xE51E;
+    /// ツリー表示の切替: 階層の枝線。
+    pub const TOGGLE_TREE: u16 = 0xE51F;
+    /// サブフォルダーを含めて表示: 階層→平らな 1 列。
+    pub const TOGGLE_SUBFOLDERS: u16 = 0xE520;
+    /// 常時非表示パターンの一時解除: 目＋一時停止。
+    pub const TOGGLE_GLOBAL_HIDE: u16 = 0xE521;
+    /// フィルターの保持を切り替え: 漏斗＋ピン。
+    pub const TOGGLE_HELD_FILTER: u16 = 0xE522;
+    /// 詳細ペインの表示切替: パネル＋右側に i。
+    pub const TOGGLE_INFO_PANE: u16 = 0xE523;
+    /// プレビューの別窓表示の切替: 窓＋目。
+    pub const TOGGLE_PREVIEW_WINDOW: u16 = 0xE524;
+}
+
+/// 独自アイコン（#2607）に予約したコードポイントの帯。
+///
+/// Segoe Fluent Icons / Segoe MDL2 Assets のどちらも U+E500〜E5AF にグリフを持たない
+/// （2026-10 に開発機の両フォントで実測。E5xx で在るのは E5B0 / E5B1 だけ）。描画は
+/// [`CUSTOM_ICONS`] を先に引くので、将来のフォントがこの帯へグリフを足しても絵は変わらない。
+pub(crate) const CUSTOM_RANGE: std::ops::RangeInclusive<u16> = 0xE500..=0xE57F;
+
+/// 独自アイコンの名札（[`glyph`] の定数）と原本 SVG の対応表（#2607）。
+///
+/// SVG は 16×16 の格子に 1px の線で描き、色は使わない（被覆率だけを取り、色は描画時に
+/// テーマから載せる）。
+pub(crate) const CUSTOM_ICONS: &[(u16, &[u8])] = &[
+    (
+        glyph::SPLIT,
+        include_bytes!("../../assets/icons/commands/split.svg"),
+    ),
+    (
+        glyph::INFORMATION,
+        include_bytes!("../../assets/icons/commands/information.svg"),
+    ),
+    (
+        glyph::SYNC_TO_OTHER,
+        include_bytes!("../../assets/icons/commands/sync-to-other.svg"),
+    ),
+    (
+        glyph::SYNC_FROM_OTHER,
+        include_bytes!("../../assets/icons/commands/sync-from-other.svg"),
+    ),
+    (
+        glyph::MARK_INVERT,
+        include_bytes!("../../assets/icons/commands/mark-invert.svg"),
+    ),
+    (
+        glyph::MARK_RESTORE,
+        include_bytes!("../../assets/icons/commands/mark-restore.svg"),
+    ),
+    (
+        glyph::MARK_SAME_EXTENSION,
+        include_bytes!("../../assets/icons/commands/mark-same-extension.svg"),
+    ),
+    (
+        glyph::MARK_SAME_BASENAME,
+        include_bytes!("../../assets/icons/commands/mark-same-basename.svg"),
+    ),
+    (
+        glyph::MARK_COPY_TO_OTHER,
+        include_bytes!("../../assets/icons/commands/mark-copy-to-other.svg"),
+    ),
+    (
+        glyph::MARK_COPY_FROM_OTHER,
+        include_bytes!("../../assets/icons/commands/mark-copy-from-other.svg"),
+    ),
+    (
+        glyph::COMPARE_MARK,
+        include_bytes!("../../assets/icons/commands/compare-mark.svg"),
+    ),
+    (
+        glyph::FIND_EMPTY_FOLDERS,
+        include_bytes!("../../assets/icons/commands/find-empty-folders.svg"),
+    ),
+    (
+        glyph::ROTATE_IMAGE_LEFT,
+        include_bytes!("../../assets/icons/commands/rotate-image-left.svg"),
+    ),
+    (
+        glyph::ROTATE_IMAGE_RIGHT,
+        include_bytes!("../../assets/icons/commands/rotate-image-right.svg"),
+    ),
+    (
+        glyph::SORT_SIMILAR,
+        include_bytes!("../../assets/icons/commands/sort-similar.svg"),
+    ),
+    (
+        glyph::COMPARE_FILES,
+        include_bytes!("../../assets/icons/commands/compare-files.svg"),
+    ),
+    (
+        glyph::FIND_DUPLICATES,
+        include_bytes!("../../assets/icons/commands/find-duplicates.svg"),
+    ),
+    (
+        glyph::OPEN_TERMINAL_ADMIN,
+        include_bytes!("../../assets/icons/commands/open-terminal-admin.svg"),
+    ),
+    (
+        glyph::MOUNT_AS_DRIVE,
+        include_bytes!("../../assets/icons/commands/mount-as-drive.svg"),
+    ),
+    (
+        glyph::UNMOUNT_DRIVE,
+        include_bytes!("../../assets/icons/commands/unmount-drive.svg"),
+    ),
+    (
+        glyph::CLEAR_TAGS,
+        include_bytes!("../../assets/icons/commands/clear-tags.svg"),
+    ),
+    (
+        glyph::NEW_TEMPORARY_TAG,
+        include_bytes!("../../assets/icons/commands/new-temporary-tag.svg"),
+    ),
+    (
+        glyph::RECYCLE_BIN,
+        include_bytes!("../../assets/icons/commands/recycle-bin.svg"),
+    ),
+    (
+        glyph::OPEN_VIRTUAL_TRASH,
+        include_bytes!("../../assets/icons/commands/open-virtual-trash.svg"),
+    ),
+    (
+        glyph::UNDO_HISTORY,
+        include_bytes!("../../assets/icons/commands/undo-history.svg"),
+    ),
+    (
+        glyph::JOIN,
+        include_bytes!("../../assets/icons/commands/join.svg"),
+    ),
+    (
+        glyph::SINGLE_PANE_VIEW,
+        include_bytes!("../../assets/icons/commands/single-pane.svg"),
+    ),
+    (
+        glyph::DUAL_PANE_VIEW,
+        include_bytes!("../../assets/icons/commands/dual-pane.svg"),
+    ),
+    (
+        glyph::OPEN_IN_NEW_TAB,
+        include_bytes!("../../assets/icons/commands/open-in-new-tab.svg"),
+    ),
+    (
+        glyph::REOPEN_CLOSED_TAB,
+        include_bytes!("../../assets/icons/commands/reopen-closed-tab.svg"),
+    ),
+    (
+        glyph::TOGGLE_NAV_SYNC,
+        include_bytes!("../../assets/icons/commands/toggle-nav-sync.svg"),
+    ),
+    (
+        glyph::TOGGLE_TREE,
+        include_bytes!("../../assets/icons/commands/toggle-tree.svg"),
+    ),
+    (
+        glyph::TOGGLE_SUBFOLDERS,
+        include_bytes!("../../assets/icons/commands/toggle-subfolders.svg"),
+    ),
+    (
+        glyph::TOGGLE_GLOBAL_HIDE,
+        include_bytes!("../../assets/icons/commands/toggle-global-hide.svg"),
+    ),
+    (
+        glyph::TOGGLE_HELD_FILTER,
+        include_bytes!("../../assets/icons/commands/toggle-held-filter.svg"),
+    ),
+    (
+        glyph::TOGGLE_INFO_PANE,
+        include_bytes!("../../assets/icons/commands/toggle-info-pane.svg"),
+    ),
+    (
+        glyph::TOGGLE_PREVIEW_WINDOW,
+        include_bytes!("../../assets/icons/commands/toggle-preview-window.svg"),
+    ),
+];
+
+/// `codepoint` が独自アイコン（#2607）の名札なら、その原本 SVG を返す。
+fn custom_svg(codepoint: u16) -> Option<&'static [u8]> {
+    // フォントグリフ（帯の外）は表を引かずに返す。描画のたびに通る。
+    if !CUSTOM_RANGE.contains(&codepoint) {
+        return None;
+    }
+    CUSTOM_ICONS
+        .iter()
+        .find(|(cp, _)| *cp == codepoint)
+        .map(|(_, svg)| *svg)
+}
+
+/// `codepoint` が独自アイコン（#2607）の名札か。フォントで描けない（`DrawTextW` では空白になる）
+/// ので、自前でグリフを描く呼び出し側はこれで振り分ける。
+pub fn is_custom(codepoint: u16) -> bool {
+    custom_svg(codepoint).is_some()
+}
+
+/// 独自アイコンの被覆率（0〜255、行優先）。キャッシュと描画結果で共有する。
+type Coverage = std::rc::Rc<[u8]>;
+
+/// 独自アイコン `codepoint` を `px` 四方で描いた被覆率。
+///
+/// 描くのはテーマ切替・DPI 変更・メニューの再描画のたびなので、`(codepoint, px)` ごとに
+/// キャッシュする（数十個 × 数サイズで固定）。原本が壊れていれば `None`（それもキャッシュする）。
+fn custom_coverage(codepoint: u16, px: i32) -> Option<Coverage> {
+    thread_local! {
+        static COVERAGE_CACHE: RefCell<HashMap<(u16, i32), Option<Coverage>>> =
+            RefCell::new(HashMap::new());
+    }
+    let svg = custom_svg(codepoint)?;
+    if px <= 0 {
+        return None;
+    }
+    COVERAGE_CACHE.with(|cache| {
+        cache
+            .borrow_mut()
+            .entry((codepoint, px))
+            .or_insert_with(|| {
+                let bgra =
+                    crate::presentation::image_loader::svg_to_bgra(svg, px as u32, px as u32, None)
+                        .ok()?;
+                // 乗算済みαのαがそのまま被覆率。色は捨てる。
+                Some(bgra.as_chunks::<4>().0.iter().map(|p| p[3]).collect())
+            })
+            .clone()
+    })
+}
+
+/// 被覆率 `coverage`（`glyph` 四方）を、`canvas` 四方の BGRA 画素列 `px` の中央へ全チャネル
+/// 同値で書く（フォントの白グリフを黒地へ描いたのと同じ形）。はみ出す分は捨てる。
+fn blit_coverage_centered(px: &mut [u8], canvas: i32, coverage: &[u8], glyph: i32) {
+    let offset = (canvas - glyph) / 2;
+    for gy in 0..glyph {
+        let y = gy + offset;
+        if !(0..canvas).contains(&y) {
+            continue;
+        }
+        for gx in 0..glyph {
+            let x = gx + offset;
+            if !(0..canvas).contains(&x) {
+                continue;
+            }
+            let c = coverage[(gy * glyph + gx) as usize];
+            let i = ((y * canvas + x) * 4) as usize;
+            px[i..i + 4].fill(c);
+        }
+    }
 }
 
 /// フォントが最も鮮明に描画される推奨ピクセルサイズ。これ以外は滲む。
@@ -393,6 +716,8 @@ pub fn render_hicon(codepoint: u16, canvas_px: i32, color: COLORREF) -> Option<H
 /// `codepoint` のグリフを `canvas` 四方の 32bpp トップダウン DIB へ白でグレースケール描画し、
 /// その HBITMAP と画素バッファ（BGRA）先頭ポインタを返す。
 ///
+/// 独自アイコン（#2607）は SVG を `glyph` 四方で描いた被覆率を、同じ形でキャンバス中央へ置く。
+///
 /// 描画結果は全チャネルに被覆率（グレー階調）が入った状態。呼び出し側が用途に応じて
 /// アルファ／RGB を組み立て、返った HBITMAP の破棄（`DeleteObject`）に責任を持つ。返る
 /// `bits` は HBITMAP が生存する間のみ有効（DC からは切り離し済みだが DIB のメモリは残る）。
@@ -425,6 +750,19 @@ unsafe fn draw_glyph_dib(codepoint: u16, canvas: i32, glyph: i32) -> Option<(HBI
                 return None;
             }
         };
+
+        // 独自アイコン（#2607）はフォントを通さず、SVG の被覆率を同じ形で置く。
+        if custom_svg(codepoint).is_some() {
+            let _ = DeleteDC(mem_dc);
+            let Some(coverage) = custom_coverage(codepoint, glyph) else {
+                let _ = DeleteObject(HGDIOBJ(dib.0));
+                return None;
+            };
+            let px =
+                std::slice::from_raw_parts_mut(bits as *mut u8, (canvas * canvas * 4) as usize);
+            blit_coverage_centered(px, canvas, &coverage, glyph);
+            return Some((dib, bits as *mut u8));
+        }
 
         let old_bmp = SelectObject(mem_dc, HGDIOBJ(dib.0));
         let font = icon_font(glyph);
@@ -580,14 +918,141 @@ mod tests {
         assert!(render_menu_bitmap(glyph::COPY, -8, COLORREF(0x00FF_FFFF)).is_none());
     }
 
+    /// 独自アイコン（#2607）の名札が予約帯の中にあり、重複しないこと。
+    ///
+    /// 帯の外へ置くと、フォントの実在グリフと同じ番号を名札にしてしまいうる（表を先に引くので
+    /// 絵は SVG になるが、その番号のフォントグリフを別の場所で使えなくなる）。重複は後の行が
+    /// 永久に引かれない。
+    #[test]
+    fn custom_icons_are_in_reserved_range_and_unique() {
+        let mut seen = std::collections::HashSet::new();
+        for (cp, _) in CUSTOM_ICONS {
+            assert!(CUSTOM_RANGE.contains(cp), "U+{cp:04X} が予約帯の外にある");
+            assert!(seen.insert(*cp), "U+{cp:04X} が重複している");
+        }
+    }
+
+    /// 独自アイコンの原本がすべて読めて、推奨サイズのどれでも空にならないこと（#2607）。
+    ///
+    /// SVG が壊れている・線が細すぎて消えると、そのボタンは黙って絵を失う。
+    #[test]
+    fn custom_icons_render_nonempty_at_crisp_sizes() {
+        for (cp, _) in CUSTOM_ICONS {
+            for size in CRISP_SIZES {
+                let coverage =
+                    custom_coverage(*cp, size).unwrap_or_else(|| panic!("U+{cp:04X} を描けない"));
+                assert_eq!(coverage.len(), (size * size) as usize);
+                // 半分以上の濃さの画素が 1 個も無ければ、見えていないのと同じ。
+                assert!(
+                    coverage.iter().any(|&c| c >= 128),
+                    "U+{cp:04X} が {size}px で空"
+                );
+            }
+        }
+    }
+
+    /// DPI 換算のキャンバスが推奨サイズより大きいとき、独自アイコンはフォントグリフと同じく
+    /// 推奨サイズで描いて中央へ置くこと（#2607）。
+    ///
+    /// キャンバス全面へ引き伸ばすとフォントグリフより大きくなり、左上へ置くとボタンの中で偏る。
+    #[test]
+    fn custom_icon_is_centered_in_larger_canvas() {
+        let (canvas, glyph_px) = (48, 32);
+        let (dib, bits) = unsafe { draw_glyph_dib(glyph::SPLIT, canvas, glyph_px) }
+            .expect("custom icon must draw");
+        let px = unsafe { std::slice::from_raw_parts(bits, (canvas * canvas * 4) as usize) };
+        // 線のある画素の外接矩形を、軸ごとに (min, max) で取る。
+        let (mut xs, mut ys) = ((canvas, -1), (canvas, -1));
+        for (i, p) in px.as_chunks::<4>().0.iter().enumerate() {
+            if p[0] > 0 {
+                let (x, y) = (i as i32 % canvas, i as i32 / canvas);
+                xs = (xs.0.min(x), xs.1.max(x));
+                ys = (ys.0.min(y), ys.1.max(y));
+            }
+        }
+        unsafe {
+            let _ = DeleteObject(HGDIOBJ(dib.0));
+        }
+        let offset = (canvas - glyph_px) / 2;
+        assert!(xs.1 >= 0, "何も描かれていない");
+        for (axis, (min, max)) in [("x", xs), ("y", ys)] {
+            // 引き伸ばしていない・偏っていないこと（中央の推奨サイズの枠に収まる）。
+            assert!(
+                min >= offset && max < offset + glyph_px,
+                "{axis} 方向に絵が中央の {glyph_px}px 四方からはみ出す (min={min}, max={max})"
+            );
+            // 縮んで描かれていないこと（絵が推奨サイズの枠の半分以上に及ぶ）。
+            assert!(
+                max - min >= glyph_px / 2,
+                "{axis} 方向に絵が小さすぎる (min={min}, max={max})"
+            );
+        }
+    }
+
+    /// 独自アイコンの名札が、搭載されているアイコンフォントのどちらにも無いこと（#2607）。
+    ///
+    /// [`CUSTOM_RANGE`] は両フォントの空き帯として選んだ。フォントが同じ番号にグリフを持つと、
+    /// その番号のフォントグリフを使おうとした箇所が黙って SVG の絵にすり替わる。搭載されていない
+    /// フォントは測れないので飛ばす。
+    #[test]
+    fn custom_icon_codepoints_are_absent_from_icon_fonts() {
+        for face in [FLUENT_FACE, MDL2_FACE] {
+            for (cp, _) in CUSTOM_ICONS {
+                assert_ne!(
+                    face_has_glyph(face, *cp),
+                    Some(true),
+                    "{face} が独自アイコンの名札 U+{cp:04X} にグリフを持つ"
+                );
+            }
+        }
+    }
+
+    /// 独自アイコンの `HICON` が指定色で塗られること（#2607）。テーマ色・無効色・ハイコントラスト
+    /// 色はすべてこの色の引数で届くので、ここが効かないとどれにも追随しない。
+    #[test]
+    fn render_hicon_tints_custom_icon() {
+        use windows::Win32::Graphics::Gdi::GetBitmapBits;
+        use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo};
+
+        let size = 24;
+        // COLORREF は 0x00BBGGRR。
+        let color = COLORREF(0x0030_6090);
+        let icon = render_hicon(glyph::SPLIT, size, color).expect("custom icon must render");
+        let mut info = ICONINFO::default();
+        let mut buf = vec![0u8; (size * size * 4) as usize];
+        unsafe {
+            GetIconInfo(icon, &mut info).expect("GetIconInfo");
+            GetBitmapBits(
+                info.hbmColor,
+                buf.len() as i32,
+                buf.as_mut_ptr() as *mut std::ffi::c_void,
+            );
+            let _ = DeleteObject(HGDIOBJ(info.hbmColor.0));
+            let _ = DeleteObject(HGDIOBJ(info.hbmMask.0));
+            let _ = DestroyIcon(icon);
+        }
+        let opaque: Vec<_> = buf.as_chunks::<4>().0.iter().filter(|p| p[3] > 0).collect();
+        assert!(!opaque.is_empty(), "何も描かれていない");
+        for p in opaque {
+            assert_eq!((p[0], p[1], p[2]), (0x30, 0x60, 0x90), "色が載っていない");
+        }
+    }
+
     #[test]
     fn render_menu_bitmap_is_premultiplied_and_tinted() {
+        // フォントグリフと独自アイコン（#2607）の両方で同じ不変条件を満たすこと。
+        for code in [glyph::COPY, glyph::SPLIT] {
+            assert_menu_bitmap_is_premultiplied_and_tinted(code);
+        }
+    }
+
+    fn assert_menu_bitmap_is_premultiplied_and_tinted(code: u16) {
         use windows::Win32::Graphics::Gdi::GetBitmapBits;
 
         // 白（0x00FFFFFF = BGR 全 255）でグリフを描く。乗算済みαでは各色チャネルが
         // α（被覆率）を超えてはならず、白のため被覆のある画素は color==alpha になる。
         let size = 16;
-        let hbmp = render_menu_bitmap(glyph::COPY, size, COLORREF(0x00FF_FFFF))
+        let hbmp = render_menu_bitmap(code, size, COLORREF(0x00FF_FFFF))
             .expect("valid glyph/size must yield a bitmap");
 
         let mut buf = vec![0u8; (size * size * 4) as usize];

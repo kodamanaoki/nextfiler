@@ -280,8 +280,8 @@ mod tests {
 
     /// 既定構成の主ボタンはレジストリに glyph を持つこと。
     ///
-    /// 欠けても `rebuild_icons` が「…」グリフへ黙ってフォールバックするため、実行しないと
-    /// 気付けない（全ボタンが同じ「…」の絵になる）。宣言時点で落とす。
+    /// 欠けても [`glyph_for`] が仮グリフ（稲妻）へ黙ってフォールバックするため、実行しないと
+    /// 気付けない（欠けたボタンがすべて同じ稲妻の絵になる）。宣言時点で落とす。
     #[test]
     fn every_default_primary_command_has_a_glyph() {
         for e in default_layout().primary {

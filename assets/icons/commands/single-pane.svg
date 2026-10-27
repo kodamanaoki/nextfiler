@@ -1,0 +1,4 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1" stroke-linecap="round" stroke-linejoin="round">
+  <!-- シングルペイン表示: 区切りの無い 1 枚のパネル（2 ペインと対） -->
+  <path d="M1.5 2.5h13v11h-13z M1.5 5.5h13"/>
+</svg>
