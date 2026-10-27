@@ -506,13 +506,16 @@ pub fn is_custom(codepoint: u16) -> bool {
     custom_svg(codepoint).is_some()
 }
 
-/// 独自アイコン `codepoint` を `px` 四方で描いた被覆率（0〜255、行優先）。
+/// 独自アイコンの被覆率（0〜255、行優先）。キャッシュと描画結果で共有する。
+type Coverage = std::rc::Rc<[u8]>;
+
+/// 独自アイコン `codepoint` を `px` 四方で描いた被覆率。
 ///
 /// 描くのはテーマ切替・DPI 変更・メニューの再描画のたびなので、`(codepoint, px)` ごとに
 /// キャッシュする（数十個 × 数サイズで固定）。原本が壊れていれば `None`（それもキャッシュする）。
-fn custom_coverage(codepoint: u16, px: i32) -> Option<std::rc::Rc<[u8]>> {
+fn custom_coverage(codepoint: u16, px: i32) -> Option<Coverage> {
     thread_local! {
-        static COVERAGE_CACHE: RefCell<HashMap<(u16, i32), Option<std::rc::Rc<[u8]>>>> =
+        static COVERAGE_CACHE: RefCell<HashMap<(u16, i32), Option<Coverage>>> =
             RefCell::new(HashMap::new());
     }
     let svg = custom_svg(codepoint)?;
