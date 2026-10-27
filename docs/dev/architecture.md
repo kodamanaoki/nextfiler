@@ -441,7 +441,7 @@ src/
 │   ├── theme.rs                   # テーマ管理（配色。+ color_tokens / typography）
 │   ├── icon_helper.rs             # ファイルアイコン取得・アプリアイコン（#2193）
 │   ├── image_loader.rs            # SVG/画像のロードと描画
-│   ├── glyph_icon.rs              # Segoe Fluent Icons グリフ → HICON
+│   ├── glyph_icon.rs              # Segoe Fluent Icons グリフ・独自アイコン（SVG）→ HICON
 │   ├── gdiplus.rs                 # GDI+ による角丸のアンチエイリアス描画
 │   ├── glass_buffer.rs            # Mica 延長フレーム上の 32bpp DIB バックバッファ
 │   ├── paint.rs                   # GDI の半透明合成ヘルパー
@@ -1036,7 +1036,7 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | `dark_mode.rs`          | ダークモードの判定・適用。詳細: [`specs/ui/theme.md`](specs/ui/theme.md) |
 | `icon_helper.rs`        | ファイルアイコン取得・アプリアイコン（#2193） |
 | `image_loader.rs`       | SVG/画像のロードと描画       |
-| `glyph_icon.rs`         | Segoe Fluent Icons のグリフを `HICON` へ描画する |
+| `glyph_icon.rs`         | Segoe Fluent Icons のグリフと独自アイコン（SVG、#2607）を `HICON` へ描画する |
 | `gdiplus.rs`            | GDI+ による角丸のアンチエイリアス描画（#675） |
 | `glass_buffer.rs`       | Mica 延長フレーム上の子ウィンドウ描画用 32bpp DIB バックバッファ（#822） |
 | `paint.rs`              | GDI の半透明合成ヘルパー（`FillRect` では塗れない半透明を `AlphaBlend` で乗せる。#838 / #1429） |
