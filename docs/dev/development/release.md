@@ -107,6 +107,7 @@ target/release/nextfiler.exe と gen_third_party_licenses.exe を生成
 （gen_app_icon.exe も作られるが、開発時に .ico を作り直す道具で配布物には入らない）
     ↓
 packaging/package_release.ps1
+  ├ nextfiler.exe の import 表を検査（C ランタイムが動的リンクなら失敗）
   ├ packaging/contents.txt のとおりに詰める
   ├ gen_third_party_licenses で THIRD-PARTY-LICENSES.md を生成
   └ zip の中身を列挙して検査（開発者向けが混ざっていれば失敗）
@@ -115,6 +116,20 @@ GitHub Releases に nextfiler-<タグ>-x64.zip と nextfiler.exe を添付
 ```
 
 ビルドの進捗・結果は Actions タブで確認できます。
+
+### C ランタイムの静的リンク（#2824）
+
+[.cargo/config.toml](../../../.cargo/config.toml) で `-C target-feature=+crt-static` を指定し、
+MSVC の C ランタイムを exe へ静的リンクしています。そのため配る exe は `VCRUNTIME140.dll` /
+`api-ms-win-crt-*.dll` を import せず、利用者に Visual C++ 再頒布可能パッケージを求めません
+（[利用者向けの要件](../../user/installation.md)の「追加のランタイム：不要」はこれが前提）。
+
+- 設定はデバッグビルドとテストにも効きます。外れていないことは `tests/crt_static_test.rs`
+  （デバッグ版の `nextfiler.exe` とテスト自身の exe）と梱包スクリプト（配る exe）で検査します。
+- 環境変数 `RUSTFLAGS` / `CARGO_ENCODED_RUSTFLAGS` を設定すると、`.cargo/config.toml` の
+  rustflags は足されずに**丸ごと無視されます**。ローカルでそれらを使ってリリースビルドすると、
+  梱包の検査で止まります。また `.cargo/config.toml` の `[target.…] rustflags` は
+  `[build] rustflags` より優先されるため、ユーザー単位の設定に書いた `[build] rustflags` は効きません。
 
 ### 配布物の中身（#1513）
 
