@@ -121,6 +121,20 @@ fn default_items() -> (Vec<DraftItem>, Vec<DraftItem>) {
     (items_of(&primary, &[]), items_of(&overflow, &[]))
 }
 
+/// `items[index]` が [`normalized`] で残るか（同じ規則を 1 要素について問う）。
+fn survives(items: &[DraftItem], index: usize) -> bool {
+    if items[index] != DraftItem::Separator {
+        return true;
+    }
+    // 前にコマンドがあり（連続の 2 本目以降や先頭でない）、後ろにもコマンドがある（末尾でない）
+    // 区切り線だけが残る。連続のうち残るのは最初の 1 本。
+    let previous_is_command = index > 0 && items[index - 1] != DraftItem::Separator;
+    let has_command_after = items[index + 1..]
+        .iter()
+        .any(|i| *i != DraftItem::Separator);
+    previous_is_command && has_command_after
+}
+
 /// 区切り線の連続を 1 つにし、先頭・末尾を除く（読み込み側 `normalize_separators` と同じ規則）。
 fn normalized(items: &[DraftItem]) -> Vec<DraftItem> {
     let mut out: Vec<DraftItem> = Vec::with_capacity(items.len());
@@ -295,6 +309,25 @@ impl CommandBarDraft {
         self.overflow = normalized(&self.overflow);
     }
 
+    /// 移動の後始末: 区切り線を整え、移した要素が整えた後に居る位置を返す。
+    ///
+    /// 整えると移した要素より前の区切り線が消えうるので、整える前の位置をそのまま返すと別の
+    /// 行を指す（`[copy, separator, move]` で copy を下へ → `[copy, move]` なのに 1 番目＝move を
+    /// 選び、続く操作が別のコマンドに効く）。移した要素自身が消えた（端へ出た区切り線）ときは、
+    /// その場所に詰めて来た行（無ければ列の末尾）を返す。
+    fn settle(&mut self, (column, index): (Column, usize)) -> (Column, usize) {
+        let before = self.column(column).clone();
+        self.normalize();
+        let after = self.column(column);
+        // 整える前の index までに残った要素の数が、整えた後の位置。消えた要素は数えない。
+        let kept_before = before[..index]
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| survives(&before, *i))
+            .count();
+        (column, kept_before.min(after.len().saturating_sub(1)))
+    }
+
     /// 1 つ上へ。「…」の先頭は帯の末尾へ移る。移った先を返す。
     pub fn move_up(&mut self, column: Column, index: usize) -> Option<(Column, usize)> {
         if index >= self.column(column).len() {
@@ -305,14 +338,11 @@ impl CommandBarDraft {
             (Column::Overflow, 0) => {
                 let item = self.overflow.remove(0);
                 self.primary.push(item);
-                let to = (Column::Primary, self.primary.len() - 1);
-                self.normalize();
-                Some(to)
+                Some(self.settle((Column::Primary, self.primary.len() - 1)))
             }
             (_, i) => {
                 self.column_mut(column).swap(i - 1, i);
-                self.normalize();
-                Some((column, i - 1))
+                Some(self.settle((column, i - 1)))
             }
         }
     }
@@ -327,14 +357,12 @@ impl CommandBarDraft {
             Column::Primary if index + 1 == len => {
                 let item = self.primary.remove(index);
                 self.overflow.insert(0, item);
-                self.normalize();
-                Some((Column::Overflow, 0))
+                Some(self.settle((Column::Overflow, 0)))
             }
             Column::Overflow if index + 1 == len => None,
             _ => {
                 self.column_mut(column).swap(index, index + 1);
-                self.normalize();
-                Some((column, index + 1))
+                Some(self.settle((column, index + 1)))
             }
         }
     }
@@ -504,6 +532,34 @@ mod tests {
         draft.insert_separator(Column::Primary, 1);
         draft.move_up(Column::Primary, 1);
         assert_eq!(draft.primary(), &[builtin("copy"), builtin("move")]);
+    }
+
+    /// 移動で区切り線が消えても、返す位置は移したコマンド自身を指す（PR#2817 の P2）。
+    #[test]
+    fn move_returns_where_the_moved_command_lands_after_normalizing() {
+        let config = config_with(Some(&["copy", "separator", "move"]), Some(&["delete"]));
+        let mut draft = CommandBarDraft::from_config(&config);
+        // 下へ: [separator, copy, move] → 先頭の区切り線が消えて [copy, move]。copy は 0 番目。
+        let to = draft.move_down(Column::Primary, 0).unwrap();
+        assert_eq!(draft.primary(), &[builtin("copy"), builtin("move")]);
+        assert_eq!(to, (Column::Primary, 0));
+
+        // 上へ: [copy, separator, move] で move を上へ → [copy, move, separator] → [copy, move]。
+        let mut draft = CommandBarDraft::from_config(&config);
+        let to = draft.move_up(Column::Primary, 2).unwrap();
+        assert_eq!(draft.primary(), &[builtin("copy"), builtin("move")]);
+        assert_eq!(to, (Column::Primary, 1));
+
+        // 区切り線そのものを先頭へ動かして消えたときは、そこへ詰めて来た行を指す。
+        let mut draft = CommandBarDraft::from_config(&config);
+        let to = draft.move_up(Column::Primary, 1).unwrap();
+        assert_eq!(draft.primary(), &[builtin("copy"), builtin("move")]);
+        assert_eq!(to, (Column::Primary, 0));
+
+        // 境界をまたいで帯の末尾へ上げたとき、帯の区切り線の扱いに関わらず移した要素を指す。
+        let mut draft = CommandBarDraft::from_config(&config);
+        let to = draft.move_up(Column::Overflow, 0).unwrap();
+        assert_eq!(draft.primary().get(to.1), Some(&builtin("delete")));
     }
 
     /// 境界をまたぐ移動: 帯の末尾の「下へ」は「…」の先頭へ、「…」の先頭の「上へ」は帯の末尾へ。
