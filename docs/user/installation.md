@@ -8,7 +8,10 @@ NextFiler はインストーラーを持ちません。実行ファイルを 1 �
 | --- | --- |
 | OS | Windows 10 / Windows 11 |
 | インストール作業 | 不要（実行ファイルを置くだけ） |
-| 追加のランタイム | 不要 |
+| 追加のランタイム | Microsoft Visual C++ 再頒布可能パッケージ（x64）。多くの環境では導入済みです |
+
+起動時に `VCRUNTIME140.dll` が見つからないと表示されたときは、Microsoft の配布ページ
+（<https://aka.ms/vs/17/release/vc_redist.x64.exe>）から入れてください。
 
 ## 入手する
 
@@ -65,11 +68,15 @@ PC 側に残ります**（下記）。持ち運んだ先では接続先の登録
 | ファイル | 内容 |
 | --- | --- |
 | `config.toml` | 設定。アプリが読み書きします。手で編集することもできます |
-| `config.toml.bak` | 保存する直前の内容を 1 世代だけ残したもの |
+| `config.toml.bak` | その起動で最初に保存する直前の内容（＝起動前の内容）を 1 世代だけ残したもの |
 | `config.toml.invalid` | 設定ファイルが読めなかったとき、その原本を退避したもの |
 | `tags.toml` | ファイルに付けたタグ |
+| `tab_sets.toml` | 保存したタブセット |
+| `folder_sizes.toml` | フォルダーの大きさのキャッシュ |
+| `operation_log.jsonl` | 操作ログ。操作したファイルのフルパスが**平文**で残ります |
+| `virtual-trash\` | 仮想ごみ箱の退避フォルダー。削除した項目の中身が入るので、容量を食うことがあります |
 
-設定を手で書くときの見本として、zip に `config.toml.example` を同梱しています。設定できる
+設定を手で書くときの見本として、zip に `config.toml.example` を同梱しています。主な
 項目がコメント付きで並んでいるので、`config.toml` という名前でコピーし、変えたい項目だけを
 残してください（すべての項目を書く必要はありません）。同じものは
 [リポジトリ](https://github.com/kodamanaoki/nextfiler/blob/main/config.toml.example)
@@ -77,7 +84,7 @@ PC 側に残ります**（下記）。持ち運んだ先では接続先の登録
 
 `config.toml.bak` と `config.toml.invalid` はアプリが読み込むことはありません。設定を
 失ったときに手で `config.toml` へ戻すためのものです。詳しくは
-[困ったときは](troubleshooting.md#設定を変えたのに反映されない) を参照してください。
+[困ったときは](troubleshooting.md#設定を失ってしまった) を参照してください。
 
 ### PC 側（`%APPDATA%\nextfiler\`）に保存されるもの
 
@@ -131,9 +138,15 @@ Releases ページには zip と `nextfiler.exe` 単体の両方があります�
 
 ## アンインストール
 
-1. NextFiler を終了します。
-2. `nextfiler.exe` を置いたフォルダーごと削除します（設定ファイルとタグも一緒に消えます）。
-3. `%APPDATA%\nextfiler\` フォルダーを削除します。クラウドやネットワークにつないだことが
+1. 設定ダイアログの「全般 › 起動」で「Windows へのサインイン時に NextFiler を起動する」を
+   オンにしていた場合は、オフにして「OK」を押します。
+2. NextFiler を終了します。
+3. `nextfiler.exe` を置いたフォルダーごと削除します（設定ファイル・タグ・タブセット・操作ログ・
+   仮想ごみ箱の退避フォルダーも一緒に消えます。退避中の項目を戻したいときは、先に取り出して
+   ください）。
+4. `%APPDATA%\nextfiler\` フォルダーを削除します。クラウドやネットワークにつないだことが
    あれば、[前述のもの](#pc-側appdatanextfilerに保存されるもの)がここに残っています。
 
-レジストリは使用しないため、他に消すものはありません。
+レジストリは、サインイン時の起動をオンにした場合だけ使います（
+`HKCU\Software\Microsoft\Windows\CurrentVersion\Run` に値 `NextFiler` を書きます）。手順 1 で
+オフにしておけば、他に消すものはありません。
