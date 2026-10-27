@@ -125,10 +125,11 @@ MSVC の C ランタイムを exe へ静的リンクしています。そのた�
 （[利用者向けの要件](../../user/installation.md)の「追加のランタイム：不要」はこれが前提）。
 
 - 設定はデバッグビルドとテストにも効きます。外れていないことは `tests/crt_static_test.rs`
-  （テスト自身の exe）と梱包スクリプト（配る exe）の 2 か所で検査します。
-- 環境変数 `RUSTFLAGS` を設定すると、`.cargo/config.toml` の rustflags は足されずに
-  **丸ごと無視されます**。ローカルで `RUSTFLAGS` を使ってリリースビルドすると、梱包の検査で
-  止まります。
+  （デバッグ版の `nextfiler.exe` とテスト自身の exe）と梱包スクリプト（配る exe）で検査します。
+- 環境変数 `RUSTFLAGS` / `CARGO_ENCODED_RUSTFLAGS` を設定すると、`.cargo/config.toml` の
+  rustflags は足されずに**丸ごと無視されます**。ローカルでそれらを使ってリリースビルドすると、
+  梱包の検査で止まります。また `.cargo/config.toml` の `[target.…] rustflags` は
+  `[build] rustflags` より優先されるため、ユーザー単位の設定に書いた `[build] rustflags` は効きません。
 
 ### 配布物の中身（#1513）
 

@@ -4,11 +4,17 @@
 //! import し、Visual C++ 再頒布可能パッケージの無い環境で起動しなくなる。開発機には大抵
 //! 入っているので、**手元で動かしても気付けない。**
 //!
-//! 設定はデバッグビルドにも同じ値で効くので、ここではテスト自身の exe の import 表を読む。
+//! 設定はデバッグビルドにも同じ値で効くので、ここではデバッグ版の exe の import 表を読む。
 //! 設定が消えたときのほか、環境変数 `RUSTFLAGS` が設定の rustflags を丸ごと上書きした
 //! ときも落ちる。配る exe そのものは `packaging/package_release.ps1` が同じ規則で見る。
+//!
+//! 見るのはテスト自身の exe だけでは足りない。テスト exe は C をビルドする依存（ring /
+//! lzma-sys / zstd-sys / unrar_sys）をリンクしないので、そのどれかが /MD でコンパイルされて
+//! CRT が混在しても（リンカーは LNK4098 の警告だけで通す）気付けない。アプリ本体の
+//! `nextfiler.exe` も読む。
 
 use std::fs;
+use std::path::Path;
 
 fn u16_at(bytes: &[u8], offset: usize) -> usize {
     u16::from_le_bytes([bytes[offset], bytes[offset + 1]]) as usize
@@ -81,24 +87,36 @@ fn is_dynamic_crt(dll: &str) -> bool {
         || dll.starts_with("api-ms-win-crt-")
 }
 
-#[test]
-fn the_build_links_the_crt_statically() {
-    let exe = std::env::current_exe().expect("テストの exe の場所が分からない");
-    let bytes = fs::read(&exe).expect("テストの exe を読めない");
+fn assert_links_the_crt_statically(exe: &Path) {
+    let bytes = fs::read(exe).unwrap_or_else(|e| panic!("{} を読めない: {e}", exe.display()));
     let dlls = imported_dlls(&bytes);
 
     // 読み方が壊れて 0 件になると、下の検査は無内容に通る。
     assert!(
         dlls.iter().any(|d| d == "kernel32.dll"),
-        "import 表を読めていない（kernel32.dll が見つからない）: {dlls:?}"
+        "{} の import 表を読めていない（kernel32.dll が見つからない）: {dlls:?}",
+        exe.display()
     );
 
     let crt: Vec<&String> = dlls.iter().filter(|d| is_dynamic_crt(d)).collect();
     assert!(
         crt.is_empty(),
-        "C ランタイムが動的リンクされている: {crt:?}\n\
-         .cargo/config.toml の +crt-static が外れたか、環境変数 RUSTFLAGS がそれを上書きしている"
+        "{} は C ランタイムを動的リンクしている: {crt:?}\n\
+         .cargo/config.toml の +crt-static が外れたか、環境変数 RUSTFLAGS / CARGO_ENCODED_RUSTFLAGS が\
+         それを上書きしたか、C をビルドする依存が /MD でコンパイルされている",
+        exe.display()
     );
+}
+
+#[test]
+fn the_app_links_the_crt_statically() {
+    assert_links_the_crt_statically(Path::new(env!("CARGO_BIN_EXE_nextfiler")));
+}
+
+#[test]
+fn the_test_build_links_the_crt_statically() {
+    let exe = std::env::current_exe().expect("テストの exe の場所が分からない");
+    assert_links_the_crt_statically(&exe);
 }
 
 #[test]

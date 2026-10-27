@@ -116,7 +116,7 @@ if ($imports -notcontains 'kernel32.dll') {
 }
 $dynamicCrt = @($imports | Where-Object { $_ -match '^(vcruntime|msvcp|ucrtbase|api-ms-win-crt-)' })
 if ($dynamicCrt.Count -gt 0) {
-    throw "C ランタイムが動的リンクされている: $($dynamicCrt -join ', ')（.cargo/config.toml の +crt-static が外れたか、環境変数 RUSTFLAGS がそれを上書きしている）"
+    throw "C ランタイムが動的リンクされている: $($dynamicCrt -join ', ')（.cargo/config.toml の +crt-static が外れたか、環境変数 RUSTFLAGS / CARGO_ENCODED_RUSTFLAGS がそれを上書きしている）"
 }
 Write-Host "C ランタイムの静的リンクを確認した（import $($imports.Count) 件に CRT の DLL なし）"
 

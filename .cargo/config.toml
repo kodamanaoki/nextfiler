@@ -11,6 +11,8 @@
 # 構成を配ることになる。** 外れていないことは tests/crt_static_test.rs（テスト自身の exe）と
 # packaging/package_release.ps1（配る exe）の 2 か所で見ている。
 #
-# 注意: 環境変数 `RUSTFLAGS` を設定すると、ここの rustflags は**足されずに丸ごと無視される**。
+# 注意: 環境変数 `RUSTFLAGS` / `CARGO_ENCODED_RUSTFLAGS` を設定すると、ここの rustflags は
+# **足されずに丸ごと無視される**。逆に、ここは `[build] rustflags` より優先されるので、
+# ユーザー単位の ~/.cargo/config.toml に書いた `[build] rustflags` は効かなくなる。
 [target.'cfg(all(target_os = "windows", target_env = "msvc"))']
 rustflags = ["-C", "target-feature=+crt-static"]
