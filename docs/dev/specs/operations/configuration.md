@@ -1461,7 +1461,7 @@ remember_cursor_positions = true
   **記録がまだその値のときだけ**行います（`HistoryManager::forget_drive_dir_if`。比較と消去は
   同じロック内）。列挙の最中に別のタブが同じドライブの別の場所へ移って記録を更新していれば、
   それは新しい有効な記録なので残します。
-- 設定ダイアログの「移動 › タブ」に ON/OFF のチェックボックスがあります（`panel_tab.rs`）。
+- 設定ダイアログの「移動 › カーソル」に ON/OFF のチェックボックスがあります（`panel_navigation.rs`）。
 
 `remember_cursor_positions`（#1405）はフォルダーごとのカーソル位置の記憶を使うかで、これも記憶
 そのもの（`[history] cursor_positions`）とは分けてあり、設定がオフでも記録は続けます。
@@ -3333,8 +3333,9 @@ modified = 1789999999      # 計算時点のフォルダー自身の更新日時
 `cargo test` が落ちる（#1594。表示名は `i18n_key` を ja カタログで解決したもので照合する）。
 
 エントリは `{ id, i18n_key, parent, make_panel }` を持ち、`settings_dialog.rs` の共通走査が
-コンテナ生成・ツリー挿入（`parent` の `id` 参照で親子を解決）・子を持つノードの展開・
-パネル `Vec` の構築をまとめて行う。親は自身より前に定義する（挿入が 1 パスのため。
+コンテナ生成・ツリー挿入（`parent` の `id` 参照で親子を解決）・パネル `Vec` の構築をまとめて行う。
+ツリーは初期選択（先頭）のグループだけを開き、以降はマウスで選んだノードのグループだけを開いて
+ほかを畳む（#2589。全部開くと 49 行になりツリーに収まらない。キーボードでは ← / → で開閉する）。親は自身より前に定義する（挿入が 1 パスのため。
 `category.rs` の `parent_ids_exist_and_precede_children` が保証する）。
 `make_panel: None` はコントロールを持たないグルーピング用の親カテゴリで、`EmptyPanel` になる。
 
@@ -3402,7 +3403,7 @@ OK 押下・DPI 変更・コマンドをすべてこのトレイト越しにイ�
 | インクリメンタルサーチ (17) | `panel_migemo.rs` | 一致方式チェックボックス（ファイル名の途中にも一致させる）+ 説明ラベル + チェックボックス（migemo を使う）＋ 辞書パスエディット + 「参照…」ボタン + 読み込み状態ラベル | `incremental_search.match_mode` / `migemo.enabled` / `migemo.dict_path` |
 | 索引 (18) | `panel_search.rs` | チェックボックス（Everything を使う）+ 常駐状態ラベル + 説明ラベル | `search.everything` |
 | 移動 (19) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
-| カーソル (20) | `panel_navigation.rs` | チェックボックス 6 種（一覧の端で ↑↓ を押すと反対の端へ回り込む / 左ペインの ←・右ペインの → で親フォルダーへ移動する / 親の無い場所で Backspace を押すとドライブ一覧へ移動する / 一覧の余白をダブルクリックしたら親フォルダーへ移動する / 即時フィルター中の「上へ」でまず解除する / ドライブを切り替えたとき前回のフォルダーに戻る）。前の 4 つは既定オフ | `navigation.wrap_cursor` / `navigation.side_arrow_go_up` / `navigation.root_backspace_drives` / `navigation.blank_double_click_go_up` / `filter.clear_on_go_up` / `navigation.remember_drive_dirs` |
+| カーソル (20) | `panel_navigation.rs` | チェックボックス 6 種（一覧の端で ↑↓ を押すと反対の端へ回り込む / 左ペインの ←・右ペインの → で親フォルダーへ移動する / 親の無い場所で Backspace を押すとドライブ一覧へ移動する / 一覧の余白をダブルクリックしたら親フォルダーへ移動する / ドライブを切り替えたとき前回のフォルダーに戻る / 即時フィルター中の「上へ」でまず解除する）。ドライブの記憶だけ既定オン | `navigation.wrap_cursor` / `navigation.side_arrow_go_up` / `navigation.root_backspace_drives` / `navigation.blank_double_click_go_up` / `navigation.remember_drive_dirs` / `filter.clear_on_go_up` |
 | タブ (21) | `panel_tab.rs` | ラジオボタン 2 種（新規タブで開く場所: 現在のフォルダー / ホーム）＋ チェックボックス 1 種（同じフォルダーのタブがあれば切り替える）＋ ラジオボタン 2 種（新規タブを追加する位置: 末尾 / アクティブタブの右隣）＋ ラジオボタン 5 種（タブを閉じたあとにアクティブにするタブ: 右 / 左 / 先頭 / 末尾 / 直前にアクティブだったタブ） | `window.new_tab_location` / `window.new_tab_find_existing` / `window.new_tab_position` / `window.close_tab_focus` |
 | 登録フォルダー (22) | `panel_bookmark.rs` | リストボックス + 追加 / 削除 / 上 / 下ボタン | `registered_folders` |
 | ネットワーク (23) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |

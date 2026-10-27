@@ -534,8 +534,9 @@ pub const CATEGORIES: &[CategorySpec] = &[
     },
 ];
 
-/// `id` のカテゴリが子を持つか。
-pub fn has_children(id: &str) -> bool {
+/// `id` のカテゴリが子を持つか。グループが行き止まりでないことの検査にだけ使う。
+#[cfg(test)]
+fn has_children(id: &str) -> bool {
     CATEGORIES.iter().any(|c| c.parent == Some(id))
 }
 

@@ -6,10 +6,10 @@ use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{DeleteObject, HFONT, InvalidateRect};
 use windows::Win32::UI::Controls::{
     HTREEITEM, ICC_TREEVIEW_CLASSES, ICC_UPDOWN_CLASS, INITCOMMONCONTROLSEX, InitCommonControlsEx,
-    LVN_ITEMCHANGED, NMHDR, NMTREEVIEWW, TVE_COLLAPSE, TVE_EXPAND, TVGN_CARET, TVI_LAST, TVI_ROOT,
-    TVIF_PARAM, TVIF_TEXT, TVINSERTSTRUCTW, TVINSERTSTRUCTW_0, TVITEMW, TVM_EXPAND,
-    TVM_INSERTITEMW, TVM_SELECTITEM, TVN_SELCHANGEDW, TVS_HASBUTTONS, TVS_LINESATROOT,
-    TVS_SHOWSELALWAYS, WC_TREEVIEWW,
+    LVN_ITEMCHANGED, NM_TREEVIEW_ACTION, NMHDR, NMTREEVIEWW, TVC_BYMOUSE, TVE_COLLAPSE, TVE_EXPAND,
+    TVGN_CARET, TVI_LAST, TVI_ROOT, TVIF_PARAM, TVIF_TEXT, TVINSERTSTRUCTW, TVINSERTSTRUCTW_0,
+    TVITEMW, TVM_EXPAND, TVM_INSERTITEMW, TVM_SELECTITEM, TVN_SELCHANGEDW, TVS_HASBUTTONS,
+    TVS_LINESATROOT, TVS_SHOWSELALWAYS, WC_TREEVIEWW,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -128,6 +128,8 @@ impl DialogState {
     ///
     /// 開閉で飛ぶ `TVN_ITEMEXPANDING` / `TVN_ITEMEXPANDED` は、状態を借用中のこの呼び出しの中で
     /// 届くので `dialog_wnd_proc` の `try_borrow_mut` が失敗して既定処理（＝開閉を許す）へ落ちる。
+    ///
+    /// 選択の変化から呼ぶのはマウスで選んだときだけ（[`reshapes_tree`]）。
     fn expand_only_root_of(hwnd_tree: HWND, tree_items: &[HTREEITEM], index: usize) {
         let open = category::root_of(index);
         for (i, (spec, item)) in CATEGORIES.iter().zip(tree_items).enumerate() {
@@ -393,7 +395,9 @@ impl DialogHandler for DialogState {
                 if !nm_tree.is_null() {
                     let panel_idx = unsafe { (*nm_tree).itemNew.lParam.0 as usize };
                     self.switch_panel(panel_idx);
-                    Self::expand_only_root_of(self.hwnd_tree, &self.tree_items, panel_idx);
+                    if reshapes_tree(unsafe { (*nm_tree).action }) {
+                        Self::expand_only_root_of(self.hwnd_tree, &self.tree_items, panel_idx);
+                    }
                 }
                 return Some(LRESULT(0));
             }
@@ -416,8 +420,8 @@ impl DialogHandler for DialogState {
             let mut config = self.config_store.load();
 
             // 各パネルが自身のコントロール値を config（および DPAPI）へ書き出す。
-            // index 順に走るため、同一 config セクションを触るパネル間の依存
-            // （GD/Box の client_id → クラウドの enabled）が保たれる。
+            // 同じ config セクションを触るパネルはどれも clone-modify-write するので、
+            // 走査順（index 順）には依存しない（`category::CATEGORIES` の doc）。
             for p in &self.panels {
                 p.write_to_config(&mut config);
             }
@@ -613,10 +617,90 @@ impl SettingsDialog {
     }
 }
 
+/// 選択の変化のうち、グループの開閉をやり直すもの（#2589）。**マウスで選んだときだけ。**
+///
+/// - `TVC_UNKNOWN` は、選択を含むグループを利用者が [-] で畳んだときにも来る（コントロールが
+///   選択を親へ移す）。ここで開き直すと、畳む処理の最中に逆向きの `TVM_EXPAND` を入れ子で送り、
+///   畳んだはずのグループが開き直る。
+/// - `TVC_BYKEYBOARD` で開閉すると、↑ で前のグループの見出しへ移った瞬間にそこが開き、次の ↑ が
+///   さらに上の見出しへ飛ぶので、↑ だけでは前のグループの子に一度も止まれない。キーボードでは
+///   TreeView 標準の ← / → で開閉する。
+fn reshapes_tree(action: NM_TREEVIEW_ACTION) -> bool {
+    action == TVC_BYMOUSE
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use panel::test_support::PanelHost;
+
+    /// 開閉をやり直すのはマウスで選んだときだけ。キーボード・畳みに伴う移動（`TVC_UNKNOWN`）で
+    /// 開閉すると、↑ で前のグループの子へ止まれない／畳んだグループが開き直る（#2589）。
+    #[test]
+    fn only_a_mouse_click_reshapes_the_tree() {
+        use windows::Win32::UI::Controls::{TVC_BYKEYBOARD, TVC_UNKNOWN};
+        assert!(reshapes_tree(TVC_BYMOUSE));
+        assert!(!reshapes_tree(TVC_BYKEYBOARD));
+        assert!(!reshapes_tree(TVC_UNKNOWN));
+    }
+
+    /// 実物の TreeView で、選んだノードのグループだけが開き、ほかのグループは畳まれる（#2589）。
+    ///
+    /// `root_of` の純粋関数テストだけでは、ルートを取り違えて開閉を送る先を誤っても、
+    /// 畳み忘れても素通りする。開閉状態は `TVM_GETITEMSTATE` の `TVIS_EXPANDED` で読む。
+    #[test]
+    fn only_the_group_of_the_selected_node_stays_expanded() {
+        use windows::Win32::UI::Controls::{TVIS_EXPANDED, TVM_GETITEMSTATE};
+
+        unsafe {
+            let _ = InitCommonControlsEx(&INITCOMMONCONTROLSEX {
+                dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
+                dwICC: ICC_TREEVIEW_CLASSES,
+            });
+        }
+        let host = PanelHost::visible();
+        let tree = host.add_control(WC_TREEVIEWW, ID_PROBE);
+
+        let mut items: Vec<HTREEITEM> = Vec::with_capacity(CATEGORIES.len());
+        for (i, spec) in CATEGORIES.iter().enumerate() {
+            let parent = spec
+                .parent
+                .and_then(|p| CATEGORIES.iter().position(|c| c.id == p))
+                .map_or(TVI_ROOT, |pos| items[pos]);
+            items.push(DialogState::insert_tree_node(tree, spec.id, parent, i));
+        }
+        let expanded_roots = || -> Vec<&str> {
+            CATEGORIES
+                .iter()
+                .zip(&items)
+                .filter(|(spec, item)| {
+                    spec.parent.is_none()
+                        && unsafe {
+                            SendMessageW(
+                                tree,
+                                TVM_GETITEMSTATE,
+                                Some(WPARAM(item.0 as usize)),
+                                Some(LPARAM(TVIS_EXPANDED.0 as isize)),
+                            )
+                        }
+                        .0 as u32
+                            & TVIS_EXPANDED.0
+                            != 0
+                })
+                .map(|(spec, _)| spec.id)
+                .collect()
+        };
+        let index_of = |id: &str| CATEGORIES.iter().position(|c| c.id == id).unwrap();
+
+        DialogState::expand_only_root_of(tree, &items, 0);
+        assert_eq!(expanded_roots(), ["general"], "初期表示");
+
+        DialogState::expand_only_root_of(tree, &items, index_of("layout"));
+        assert_eq!(expanded_roots(), ["view"], "リーフを選ぶとそのグループだけ");
+
+        DialogState::expand_only_root_of(tree, &items, index_of("customize"));
+        assert_eq!(expanded_roots(), ["customize"], "グループを選ぶと自分だけ");
+    }
 
     /// パネル内のコントロールを引くための id（実物のパネルとは無関係の任意の値。ただし
     /// `PanelHost` が建てるボタン帯の `ID_OK` / `ID_CANCEL` とは重ねない）。

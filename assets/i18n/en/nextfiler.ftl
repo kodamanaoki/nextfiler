@@ -196,7 +196,7 @@ filter-preset-min-1mb = 1 MB or larger
 filter-preset-min-10mb = 10 MB or larger
 filter-preset-min-100mb = 100 MB or larger
 # Saved filters (#1451)
-saved-filter-menu-empty = No saved filters (add one in Settings > Saved Filters)
+saved-filter-menu-empty = No saved filters (add one in Settings > Filter > Presets)
 # Tab decoration (#1437)
 tab-rename-title = Tab name (leave empty to use the folder name)
 # Tab sets (#1396)
@@ -567,7 +567,7 @@ error-source-rows-not-filesystem = "{$name}" is not a file system location and c
 # Copy As / Move As (#1473) take exactly one item. Wildcard renaming of several items is a later stage.
 error-transfer-as-single-only = Copy As / Move As work on exactly one selected item
 error-filtered-transfer-no-match = No selected item matches the saved filter
-error-filtered-transfer-unreadable-token = This saved filter has a condition whose value cannot be read: { $tokens }. Fix it in Settings > Saved Filters and try again
+error-filtered-transfer-unreadable-token = This saved filter has a condition whose value cannot be read: { $tokens }. Fix it in Settings > Filter > Presets and try again
 error-filtered-transfer-no-condition = This saved filter has no condition to narrow the target
 error-filtered-transfer-unsupported-token = This saved filter uses { $tokens }, which cannot be used to narrow this operation. Remove it from the condition and try again
 # Copy/Move excluding patterns (#1406).

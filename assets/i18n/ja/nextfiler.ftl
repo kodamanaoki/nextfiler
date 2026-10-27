@@ -197,7 +197,7 @@ filter-preset-min-1mb = 1 MB 以上
 filter-preset-min-10mb = 10 MB 以上
 filter-preset-min-100mb = 100 MB 以上
 # 保存したフィルター（#1451）
-saved-filter-menu-empty = 保存したフィルターはありません（設定の「保存したフィルター」で登録）
+saved-filter-menu-empty = 保存したフィルターはありません（設定の「フィルター › プリセット」で登録）
 # タブの装飾（#1437）
 tab-rename-title = タブ名（空欄でフォルダー名に戻す）
 # タブセット（#1396）
@@ -567,7 +567,7 @@ error-source-rows-not-filesystem = 「{$name}」はファイルシステム上�
 # 別名でコピー / 移動（#1473）は 1 件だけを対象にする。複数のワイルドカード変換は第 2 段階。
 error-transfer-as-single-only = 別名でコピー / 移動は 1 件だけ選んで実行してください
 error-filtered-transfer-no-match = 選択した項目に、保存したフィルターの条件に一致するものがありません
-error-filtered-transfer-unreadable-token = この保存したフィルターには値を読めない条件があります: { $tokens }。設定の「保存したフィルター」で直してから実行してください
+error-filtered-transfer-unreadable-token = この保存したフィルターには値を読めない条件があります: { $tokens }。設定の「フィルター › プリセット」で直してから実行してください
 error-filtered-transfer-no-condition = この保存したフィルターには、対象を絞る条件がありません
 error-filtered-transfer-unsupported-token = この保存したフィルターの { $tokens } は条件付きの操作には使えません。条件から外してから実行してください
 # 除外してコピー / 移動（#1406）。
