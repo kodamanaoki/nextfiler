@@ -5,6 +5,8 @@
 取り消し可能にする**という方針で実装されている。これにより、今後 reverse 実装を増やすだけで
 Undo 可能範囲を広げられ、スタック構造そのものを作り直す必要がない。
 
+> 注記: このファイルを含む開発用 docs（architecture / development / specs/filesystem）で `Z` / `Y` と書いているのは、取り消し / やり直しのコマンドの略記である（既定キーではない。#2586 で単押しの `Z` / `Y` の割当は外した）。
+
 中核は `src/presentation/windows/window_state/undo_controller.rs`。copy/move/delete のように
 「実際に作られた宛先」や「ごみ箱内パス」を完了後に知る必要がある操作は、`JobManager` 側の
 `TransferUndoInfo` を完了通知で UI まで運んで履歴を確定する。
@@ -874,10 +876,9 @@ parallel_transfers`）を選んでも、この規則は変えない。
 
 ## キーバインドと UI 連携
 
-- **キー**: コマンドキー方式で `Z` = Undo、`Y` = Redo（`keyboard/binding.rs` の `BINDINGS`、
-  `KEY_Z`/`KEY_Y`）。`Ctrl`+英字はインクリメンタルサーチの予約なので `Ctrl+Z`/`Ctrl+Y` は無い。
-  ツリーフォーカス時はリストへ流さないコマンドキー扱い。
-- **メニュー**: Edit メニューの「取り消し(Z)」/「やり直し(Y)」（`IDM_EDIT_UNDO` /
+- **キー**: 既定キーなし（#2586 で単押しの `Z` / `Y` の割当を外した）。編集メニューとコマンドパレット
+  （`undo` / `redo`）から実行する。後継の `Ctrl+Z` / `Ctrl+Y` は #2587 で追加する予定（まだ効かない）。
+- **メニュー**: Edit メニューの「取り消し(&Z)」/「やり直し(&Y)」（`(Z)` / `(Y)` はキーではなくメニューのニーモニック。`IDM_EDIT_UNDO` /
   `IDM_EDIT_REDO`）。`command_handler/file_ops.rs` が同じ `perform_undo`/`perform_redo` を呼ぶ。
 - **進捗ラベル**: 逆操作・再適用ジョブには `progress-operation-undo`（「取り消し中...」）/
   `progress-operation-redo`（「やり直し中...」）を表示する。
