@@ -8,10 +8,7 @@ NextFiler はインストーラーを持ちません。実行ファイルを 1 �
 | --- | --- |
 | OS | Windows 10 / Windows 11 |
 | インストール作業 | 不要（実行ファイルを置くだけ） |
-| 追加のランタイム | Microsoft Visual C++ 再頒布可能パッケージ（x64）。多くの環境では導入済みです |
-
-起動時に `VCRUNTIME140.dll` が見つからないと表示されたときは、Microsoft の配布ページ
-（<https://aka.ms/vs/17/release/vc_redist.x64.exe>）から入れてください。
+| 追加のランタイム | 不要 |
 
 ## 入手する
 

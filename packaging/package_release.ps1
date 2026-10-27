@@ -58,6 +58,68 @@ if (-not (Test-Path -LiteralPath $ExePath)) {
     throw "実行ファイルが無い: $ExePath（先に cargo build --release を実行すること）"
 }
 
+# --- C ランタイムが静的リンクされていること（#2824） -----------------------------
+#
+# 動的リンクの exe は Visual C++ 再頒布可能パッケージが無い環境で起動しない。開発機には
+# 大抵入っているので、配る前に気付く機会がここしか無い。zip の中の exe と単体で添付する
+# exe は同じファイル（release.yml）なので、1 回見れば両方を守れる。
+# 判定の規則は tests/crt_static_test.rs と同じ。
+
+function Get-ImportedDlls {
+    param([byte[]]$Bytes)
+    $pe = [BitConverter]::ToInt32($Bytes, 0x3C)
+    if ([BitConverter]::ToUInt32($Bytes, $pe) -ne 0x00004550) { throw 'PE シグネチャが無い' }
+    $coff = $pe + 4
+    $sectionCount = [BitConverter]::ToUInt16($Bytes, $coff + 2)
+    $optional = $coff + 20
+    if ([BitConverter]::ToUInt16($Bytes, $optional) -ne 0x20B) { throw 'PE32+ ではない' }
+    $sections = $optional + [BitConverter]::ToUInt16($Bytes, $coff + 16)
+    $dataDirectory = $optional + 112
+
+    $toOffset = {
+        param([long]$Rva)
+        for ($i = 0; $i -lt $sectionCount; $i++) {
+            $header = $sections + $i * 40
+            $virtualSize = [BitConverter]::ToUInt32($Bytes, $header + 8)
+            $virtualAddress = [BitConverter]::ToUInt32($Bytes, $header + 12)
+            $rawSize = [BitConverter]::ToUInt32($Bytes, $header + 16)
+            $rawPointer = [BitConverter]::ToUInt32($Bytes, $header + 20)
+            if ($Rva -ge $virtualAddress -and $Rva -lt $virtualAddress + [Math]::Max($virtualSize, $rawSize)) {
+                return [int]($Rva - $virtualAddress + $rawPointer)
+            }
+        }
+        throw "RVA $Rva がどのセクションにも入っていない"
+    }
+
+    $names = @()
+    # (データディレクトリの番号, 記述子の大きさ, 記述子の中の名前 RVA の位置)。import と遅延 import。
+    foreach ($kind in @(@(1, 20, 12), @(13, 32, 4))) {
+        $rva = [BitConverter]::ToUInt32($Bytes, $dataDirectory + $kind[0] * 8)
+        if ($rva -eq 0) { continue }
+        $descriptor = & $toOffset $rva
+        while ($true) {
+            $nameRva = [BitConverter]::ToUInt32($Bytes, $descriptor + $kind[2])
+            if ($nameRva -eq 0) { break }
+            $start = & $toOffset $nameRva
+            $end = [Array]::IndexOf($Bytes, [byte]0, $start)
+            $names += [Text.Encoding]::ASCII.GetString($Bytes, $start, $end - $start).ToLowerInvariant()
+            $descriptor += $kind[1]
+        }
+    }
+    return $names
+}
+
+$imports = @(Get-ImportedDlls -Bytes ([IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $ExePath).Path)))
+# 読み方が壊れて 0 件になると、下の検査は無内容に通る。
+if ($imports -notcontains 'kernel32.dll') {
+    throw "実行ファイルの import 表を読めていない（kernel32.dll が見つからない）: $ExePath"
+}
+$dynamicCrt = @($imports | Where-Object { $_ -match '^(vcruntime|msvcp|ucrtbase|api-ms-win-crt-)' })
+if ($dynamicCrt.Count -gt 0) {
+    throw "C ランタイムが動的リンクされている: $($dynamicCrt -join ', ')（.cargo/config.toml の +crt-static が外れたか、環境変数 RUSTFLAGS がそれを上書きしている）"
+}
+Write-Host "C ランタイムの静的リンクを確認した（import $($imports.Count) 件に CRT の DLL なし）"
+
 $stageName = "nextfiler-$Version-x64"
 $stageRoot = Join-Path $OutDir $stageName
 $zipPath = Join-Path $OutDir "$stageName.zip"
