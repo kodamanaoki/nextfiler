@@ -40,6 +40,7 @@ pub mod panel_attention;
 pub mod panel_bookmark;
 pub mod panel_box;
 pub mod panel_cloud;
+pub mod panel_config_list;
 pub mod panel_confirm_before;
 pub mod panel_diff;
 pub mod panel_editor;
@@ -533,6 +534,25 @@ pub const CATEGORIES: &[CategorySpec] = &[
             panel_keybindings::create(hwnd, font, dpi, deps.config)
         }),
     },
+    // ── 詳細設定（#2809。#2588 の案で末尾は「詳細設定」） ─────────────────
+    //
+    // 専用パネルの無い config のキーを 1 つずつ編集する about:config 風の一覧。専用パネルの
+    // あるキーは読み取り専用で、［パネルを開く］から専用パネルへ飛ぶ。ほかの全パネルの
+    // 受け皿なので、末尾に置く。専用パネルのキーは書かないので走査順には依存しない。
+    CategorySpec {
+        id: "advanced",
+        i18n_key: "dialog-settings-category-advanced",
+        parent: None,
+        make_panel: None,
+    },
+    CategorySpec {
+        id: "config-list",
+        i18n_key: "dialog-settings-category-config-list",
+        parent: Some("advanced"),
+        make_panel: Some(|hwnd, font, dpi, deps| {
+            panel_config_list::create(hwnd, font, dpi, deps.config)
+        }),
+    },
 ];
 
 /// `id` のカテゴリが子を持つか。グループが行き止まりでないことの検査にだけ使う。
@@ -786,6 +806,7 @@ mod tests {
                 &["open", "editor", "viewer", "diff", "user-commands"],
             ),
             ("customize", &["keybindings"]),
+            ("advanced", &["config-list"]),
         ];
         let actual: Vec<(&str, Option<&str>)> =
             CATEGORIES.iter().map(|c| (c.id, c.parent)).collect();

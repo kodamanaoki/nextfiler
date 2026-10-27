@@ -1,7 +1,16 @@
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::HFONT;
+use windows::Win32::UI::WindowsAndMessaging::WM_APP;
 
 use crate::domain::config::AppConfig;
+
+/// パネルがダイアログ本体へ「このカテゴリ（`wParam` = [`CATEGORIES`](super::category::CATEGORIES)
+/// の index）を開いてほしい」と頼むメッセージ（#2809）。
+///
+/// 「設定一覧」が読み取り専用のキーから専用パネルへ飛ぶのに使う。パネルはダイアログのツリーや
+/// 他パネルを持たないので、選択の切り替えはダイアログ本体が受けて行う。`on_command` の最中に
+/// 切り替えるとパネル自身の表示を畳むことになるため、**送らず投函する**（`PostMessageW`）。
+pub const WM_SETTINGS_OPEN_CATEGORY: u32 = WM_APP + 1;
 
 /// 設定ダイアログの 1 カテゴリ（右ペインのパネル）を表す共通インターフェース。
 ///

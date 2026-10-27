@@ -113,10 +113,10 @@ pub const CATALOG: &[ConfigKeySpec] = &[
     }),
     int("zip_filename_encoding", 0, U32_MAX),
     table_array("batch_rename_presets"),
-    table_array("mark_pattern_presets"),
-    table_array("saved_filters"),
-    table_array("open_rules"),
-    table_array("user_commands"),
+    table_array("mark_pattern_presets").owner("mark-presets"),
+    table_array("saved_filters").owner("saved-filters"),
+    table_array("open_rules").owner("open"),
+    table_array("user_commands").owner("user-commands"),
     table_array("tab_decorations"),
     // ── [window]（状態でなく設定のもの。状態は EXCLUDED） ──
     choice("window.new_tab_location", &["current", "home"])
@@ -274,7 +274,7 @@ pub const CATALOG: &[ConfigKeySpec] = &[
     text("viewer.command")
         .effective(|c| c.viewer_command().unwrap_or_default().to_string())
         .owner("viewer"),
-    table_array("viewer.rules"),
+    table_array("viewer.rules").owner("viewer"),
     text("editor.command")
         .effective(|c| c.editor_command().unwrap_or_default().to_string())
         .owner("editor"),
@@ -1251,9 +1251,10 @@ mod tests {
 
         let mut problems = Vec::new();
         for (id, written) in &written_by {
+            // 表の配列は測っていない（上の `changed`）ので、宣言の側からも外す。
             let declared: BTreeSet<&str> = CATALOG
                 .iter()
-                .filter(|spec| spec.owner == Some(*id))
+                .filter(|spec| spec.owner == Some(*id) && spec.kind != KeyKind::TableArray)
                 .map(|spec| spec.key)
                 .collect();
             for key in written.difference(&declared) {
