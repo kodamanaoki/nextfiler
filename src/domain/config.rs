@@ -373,7 +373,7 @@ pub struct AppConfig {
     /// 既定のキー割当を上書きする（既定表と適用ロジックは presentation 層の
     /// `keyboard::binding` にある）。
     ///
-    /// キー（TOML のキー）は `"K"` / `"Shift+C"` / `"Ctrl+Insert"` / `"Delete"` のような
+    /// キー（TOML のキー）は `"K"` / `"Ctrl+K"` / `"Ctrl+Insert"` / `"Delete"` のような
     /// chord 文字列、値はコマンド名（例 `"new_folder"` / `"delete"` / `"tree_info"`）。
     /// 値が空文字列のエントリはその chord を無効化する。
     ///
@@ -383,9 +383,8 @@ pub struct AppConfig {
     /// **その文脈だけ**を置き換え、平らな値の後に重ねる（同じ chord を両方が触れば節が勝つ）。
     /// 不正なコマンド名・パース不能な chord・
     /// 予約キー（`Ctrl` を伴わない `/` `:` `S`（`Shift` / `Alt` 併用も含む）・インクリメンタル
-    /// サーチの起動修飾＋英字（既定は `Ctrl`+英字 / `Ctrl+Shift`+英字）・`Ctrl+Alt`+英字・
-    /// 修飾に依らない `Enter`/`Esc`/`Tab`/`Backspace`・`Ctrl` を伴わない `Shift+Q`（`Alt` 併用も
-    /// 含む）・`Alt+F4`/`Alt+Space`）への割当は起動時に
+    /// サーチの起動修飾＋英字（既定は `Shift`+英字 / `Ctrl+Shift`+英字）・`Ctrl+Alt`+英字・
+    /// 修飾に依らない `Enter`/`Esc`/`Tab`/`Backspace`・`Alt+F4`/`Alt+Space`）への割当は起動時に
     /// `log::warn!` してスキップし、既定へフォールバックする。正典は
     /// [`parse::is_reserved`](crate::presentation::keyboard::binding::parse::is_reserved)
     /// （`F5` は #1044 で、`F11` は #1531 で、`PageUp`/`PageDown` 単独は #1575 で予約から外れた）。
@@ -508,7 +507,7 @@ pub struct AppConfig {
     /// ユーザー定義外部コマンド（ランチャー）の登録（#867）。`[[user_commands]]` の配列で、
     /// **並び順がランチャーの並び順**（利用者が設定ダイアログで入れ替える）。
     ///
-    /// セクションごと無い旧 config は「登録 0 件」として扱う（`Shift+X` はトーストで
+    /// セクションごと無い旧 config は「登録 0 件」として扱う（`Ctrl+U` はトーストで
     /// 知らせて何もしない）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_commands: Option<Vec<UserCommandConfig>>,
@@ -2805,7 +2804,7 @@ pub struct UserCommandConfig {
     pub name: Option<String>,
     /// コマンドパレット（`:`）と `[keybindings]` から名指しするための英単語名（#1344）。
     ///
-    /// 未設定・空欄なら従来どおり `Shift+X` のランチャー専用で、パレットにもキー割当にも
+    /// 未設定・空欄なら従来どおり `Ctrl+U` のランチャー専用で、パレットにもキー割当にも
     /// 出てこない（既存の設定を無変更のまま動かすため、必須にはしない）。
     ///
     /// 採否の判定はここではなく
@@ -2835,7 +2834,7 @@ pub struct UserCommandConfig {
     /// アプリ内で 1 つに保つ**ためにこちらへ揃えた——同じ `img[0-9]?.txt` が即時フィルターと
     /// 振り分けとランチャーで違う意味を持つのを避ける。
     ///
-    /// **絞り込みが効くのは候補を並べる場所だけ**（`Shift+X` のランチャーと `context_menus` の
+    /// **絞り込みが効くのは候補を並べる場所だけ**（`Ctrl+U` のランチャーと `context_menus` の
     /// 右クリックメニュー）。エイリアスやキー割当で名指しした起動は絞り込まない——利用者が
     /// その登録を名指ししている以上、対象の名前で黙って無反応にするほうが説明が付かない。
     ///
@@ -2864,7 +2863,7 @@ pub struct UserCommandConfig {
     pub when: Option<String>,
     /// この登録を出す右クリックメニュー（#1440）。`["item", "background"]` のように書く。
     ///
-    /// 未設定・空配列なら従来どおり `Shift+X` のランチャー専用で、右クリックメニューには
+    /// 未設定・空配列なら従来どおり `Ctrl+U` のランチャー専用で、右クリックメニューには
     /// 出てこない（既存の設定を無変更のまま動かすため）。
     ///
     /// **`Vec<ContextMenuScope>` ではなく文字列の列で持つ。** serde に判定させると綴りを 1 つ

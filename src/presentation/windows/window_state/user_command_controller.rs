@@ -1,4 +1,4 @@
-//! ユーザー定義外部コマンド（ランチャー）の起動（#867、`Shift+X`）。
+//! ユーザー定義外部コマンド（ランチャー）の起動（#867、`Ctrl+U`）。
 //!
 //! 設定 `[[user_commands]]` に登録した外部ツールをポップアップに並べ、選ばれたものを
 //! 選択状態から作った引数で起動する。伝統的ファイラー（だいなファイラーの「外部コマンド」・
@@ -52,7 +52,7 @@ use crate::presentation::components::menu;
 use std::cell::OnceCell;
 use windows::Win32::Foundation::HWND;
 
-/// ランチャー（`Shift+X`）を押したときに実際に何が起きるか。
+/// ランチャー（`Ctrl+U`）を押したときに実際に何が起きるか。
 ///
 /// プロセス起動もメニュー表示も伴わない判定部分をここへ切り出し、表として検証できるように
 /// する（#855 の `ViewerAction` と同型）。
@@ -99,7 +99,7 @@ impl<'a> MenuTarget<'a> {
         }
     }
 
-    /// 一覧の項目が対象（`Shift+X` のランチャー / 一覧の右クリック）。エイリアスやキー割当で
+    /// 一覧の項目が対象（`Ctrl+U` のランチャー / 一覧の右クリック）。エイリアスやキー割当で
     /// 名指しした起動は絞り込まないので、ここを通らない。
     ///
     /// `name` は `patterns` が照合する表示名（押した行のカーソル項目）。`selected` は
@@ -153,7 +153,7 @@ pub struct MenuEntries {
 }
 
 impl MenuEntries {
-    /// `Shift+X` のランチャーに並べる登録（実行できる登録すべてが候補）。
+    /// `Ctrl+U` のランチャーに並べる登録（実行できる登録すべてが候補）。
     pub fn for_launcher(config: &crate::domain::config::AppConfig, target: &MenuTarget) -> Self {
         Self::collect(config, target, |_| true)
     }
@@ -334,7 +334,7 @@ enum UserCommandBlocked {
 /// 「何を対象にするか」を決めないまま書けてしまうと、その場で取り違えが入る。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MacroTarget {
-    /// アクティブペインの一覧（`Shift+X` のランチャー / 一覧の右クリック / エイリアス）。
+    /// アクティブペインの一覧（`Ctrl+U` のランチャー / 一覧の右クリック / エイリアス）。
     ActivePane,
     /// ツリーで右クリックしたノード（#1735）。
     ///
@@ -360,7 +360,7 @@ pub enum MacroTarget {
 pub struct UserCommandController;
 
 impl UserCommandController {
-    /// ランチャーのポップアップを開き、選ばれた登録を起動する（`Shift+X`）。
+    /// ランチャーのポップアップを開き、選ばれた登録を起動する（`Ctrl+U`）。
     ///
     /// ポップアップ（`popup_host`。自前ポップアップ #853 も `TrackPopupMenu` への降格も）は
     /// 同期（閉じるまで戻らない）なので、**閉じた後に**起動する
@@ -575,7 +575,7 @@ impl UserCommandController {
     }
 
     /// ランチャーの項目を積む。表示位置は**アクティブペインの一覧の左上**にする（キーボード
-    /// `Shift+X` やコマンドパレットからも開くので、マウスカーソル位置に出すと「別モニターの
+    /// `Ctrl+U` やコマンドパレットからも開くので、マウスカーソル位置に出すと「別モニターの
     /// どこか」に開きうる。一覧の角なら常に画面内で、操作対象の近くになる）——そちらは
     /// [`popup_host::active_list_anchor`] が決める。
     fn build_launcher_menu(

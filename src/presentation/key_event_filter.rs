@@ -514,8 +514,8 @@ impl KeyEventFilter {
 
         // インラインリネーム（#899）中は一切横取りしない。重ねた EDIT はリストビューの子
         // ウィンドウで、`determine_active_control` はどれにも当たらず素通しになるが、その手前の
-        // グローバルハンドラーが `Shift+Q` / `Tab` を奪ってしまう（`Q` を打つとクラウド管理
-        // ダイアログが開く）。編集中はここで打ち切り、EDIT の既定処理へ全部渡す。
+        // グローバルハンドラーが `Tab` やフォーカス非依存コマンド（`F1` 等）を奪ってしまう。
+        // 編集中はここで打ち切り、EDIT の既定処理へ全部渡す。
         // **ここはフォーカス非依存コマンド（#906）も通さない。** 早期 return の手前で許可リストを
         // 評価すれば `F1` は編集中でも開くが、モーダルの生成でフォーカスが移った瞬間に EDIT が
         // `WM_KILLFOCUS`（`wparam` = ダイアログ ≠ NULL）を受け、`inline_edit` の**確定経路**へ
@@ -528,7 +528,7 @@ impl KeyEventFilter {
         }
 
         // プレビューの検索バー（#1362）も**テキストを打つ場所**なので、グローバル段より手前で
-        // 打ち切る。通すと `Shift+Q` がクラウド管理ダイアログを開き、語に `Q` を打てない
+        // 打ち切る。通すと `Tab` やフォーカス非依存コマンド（`F1` 等）が先に奪われて入力欄に届かない
         // （インラインリネームの EDIT を早期 return で守っているのと同じ理由）。
         if let Some(host) = state.ui.ui_components.preview_host.as_ref()
             && host.focus_kind(focus_hwnd) == Some(PreviewFocus::Find)
@@ -1530,14 +1530,15 @@ mod tests {
         assert!(pending, "待ちを取り出すのは dispatch の仕事");
     }
 
-    /// グローバル段より手前で拾う: `Shift+Q`（クラウド管理を直接 `WM_COMMAND` で開く）が
-    /// 2 打目ならコマンドは送らず、キーとして dispatch へ回す。
+    /// グローバル段より手前で拾う: `F1`（グローバル段がフォーカス非依存コマンドとして直接
+    /// `WM_COMMAND` で開くショートカット一覧）が 2 打目ならコマンドは送らず、キーとして dispatch へ
+    /// 回す。#2585 まではグローバル段の直書きだった `Shift+Q`（クラウド管理）でこれを見ていた。
     #[test]
     fn pending_prefix_is_taken_before_the_global_stage() {
-        const VK_Q: u16 = b'Q' as u16;
-        let (consumed, sent, _) = press_while_pending(true, key_msg, VK_Q, true);
+        use windows::Win32::UI::Input::KeyboardAndMouse::VK_F1;
+        let (consumed, sent, _) = press_while_pending(true, key_msg, VK_F1.0, false);
         assert!(consumed);
-        assert_eq!(sent, vec![Sent::KeyEvent(VK_Q)]);
+        assert_eq!(sent, vec![Sent::KeyEvent(VK_F1.0)]);
     }
 
     /// `Alt` 併用の 2 打目（`WM_SYSKEYDOWN`）も転送する。Alt 束縛の無いキーは待っていなければ

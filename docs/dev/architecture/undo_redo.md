@@ -229,7 +229,7 @@ Delete の `clean` は意味が違い、**出所 FS が 1 つか**だけを表�
 | ごみ箱からの復元（#563 / #1326） | ジョブを起こさない（同期実行） | なし | 恒久削除と同じく**呼び出し側が実績を見て**`Opaque` を積む（#1784。下記） |
 | ごみ箱の「すべて元に戻す」（#1326） | `request_restore_all_items` | 登録しない | 文脈を持たないまま完了するので `Opaque` を積む。**ただし条件は `success` ではなく実績**（#1784。下記） |
 
-完全削除（`Shift+Delete` / `Shift+D`, #862）は `WritableFileSystem::delete_items_permanently`
+完全削除（`Shift+Delete` / `Ctrl+D`, #862。`Ctrl+D` は #2585 で `Shift+D` から移した）は `WritableFileSystem::delete_items_permanently`
 （ローカル FS は `FOF_ALLOWUNDO` を外す）で実行し、ごみ箱内パスが生まれない。`DeleteJob` が
 `TransferUndoInfo` に載せるのは「実体が消えた」という印（`changed_any`）だけで、復元の材料は
 持たない。`submit_delete` も `ForwardDelete` を登録しないため、完了通知はどの pending にも

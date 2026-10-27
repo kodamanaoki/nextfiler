@@ -134,7 +134,7 @@ enum AddressBarMode {
 
 `src/presentation/dialogs/registered_folder_dialog.rs`。登録フォルダーを一覧表示する独立ダイアログ。
 
-- リストボックス + 「実行」「閉じる」ボタンで構成。転送先として開いたとき（`Shift+C` / `Shift+M`、
+- リストボックス + 「実行」「閉じる」ボタンで構成。転送先として開いたとき（`Ctrl+K` / `Ctrl+M`、
   `action_label` が `Some`）だけ［階層から選ぶ…］（#1359）を足す
 - `1`〜`9` キーで直接選択、Enter またはダブルクリックで確定
 - 戻り値は `(Option<RegisteredFolderPick>, bool)` = （選ばれたもの, 変更有無）。
@@ -143,13 +143,13 @@ enum AddressBarMode {
   `go-to-place`（[commands.md](commands.md#場所へ移動)）が担う。このダイアログは登録の管理と転送先の
   選択のために残す
 
-### 3.3 登録フォルダーへの転送（`Shift+C` / `Shift+M`）とカスケード宛先メニュー（#1359）
+### 3.3 登録フォルダーへの転送（`Ctrl+K` / `Ctrl+M`）とカスケード宛先メニュー（#1359）
 
 選択項目を登録フォルダーへコピー / 移動する入口は 2 つあり、**宛先の選び方だけが違う**。
 
 | コマンド | 既定キー | 宛先の選び方 |
 | --- | --- | --- |
-| `copy-to-registered` / `move-to-registered` | `Shift+C` / `Shift+M` | 3.2 のダイアログ（一覧） |
+| `copy-to-registered` / `move-to-registered` | `Ctrl+K` / `Ctrl+M` | 3.2 のダイアログ（一覧） |
 | `copy-to-folder-menu` / `move-to-folder-menu` | なし（パレット・`[keybindings]` の名前指定） | カスケード宛先メニュー（階層ポップアップ） |
 
 ダイアログの［階層から選ぶ…］は、同じ対象のままカスケード宛先メニューへ切り替える（ダイアログを

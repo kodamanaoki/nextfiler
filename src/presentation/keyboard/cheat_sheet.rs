@@ -294,7 +294,7 @@ fn build_with(keys: IncrementalSearchKeys) -> Vec<ShortcutCategory> {
                 .flat_map(bound_entries)
                 .collect();
             for s in SPECIAL_KEYS.iter().filter(|s| s.category == category) {
-                // 起動修飾がこのキーに重なる設定（`Shift` を選んだときの `Shift+Q` など）では、
+                // 起動修飾がこのキーに重なる設定（`guards` に挙げた chord が起動キーになる設定）では、
                 // そのキーを押すとサーチが始まるので行を出さない。
                 if s.guards
                     .iter()

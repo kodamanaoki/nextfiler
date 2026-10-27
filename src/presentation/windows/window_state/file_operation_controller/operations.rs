@@ -2366,7 +2366,7 @@ impl FileOperationController {
         Self::handle_delete_selection(state, window, false);
     }
 
-    /// ごみ箱を経由しない恒久削除（#862、`Shift+Delete` / `Shift+D`）。恒久削除を保証できない
+    /// ごみ箱を経由しない恒久削除（#862、`Shift+Delete` / `Ctrl+D`）。恒久削除を保証できない
     /// FS（`supports_permanent_delete` が false）では通常削除として扱う。
     pub fn handle_delete_paths_permanently(state: &mut WindowState, window: HWND) {
         Self::handle_delete_selection(state, window, true);
@@ -7893,7 +7893,7 @@ impl FileOperationController {
     /// 横断集約一覧（`tag://{id}`）の行は読み取り専用のセクション疑似 FS へ投入されていた。
     ///
     /// **実害が出るのは横断集約一覧の行だけ。** ツリー分岐へ届く入口は現状の UI に無い——
-    /// キー束縛の `Shift+C` / `Shift+M` は `Scope::List` 固定（ツリーでは `C` / `M` へ倒れる）で、
+    /// キー束縛の `Ctrl+K` / `Ctrl+M` は `Scope::List` 固定（ツリーでは何も起きない）で、
     /// コマンドパレットは実行の前にパレットを畳んで一覧へフォーカスを戻す
     /// （`OmnibarController::execute_selected_command` → `restore_path_mode` → `lv.set_focus()`
     /// が同期に `ILVN_GOT_FOCUS` を起こす）ので、ディスパッチ時点で `last_focused_pane` は

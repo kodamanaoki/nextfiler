@@ -38,7 +38,7 @@ pub enum HotkeyRejection {
     /// 奪うことになる。
     NoModifier,
     /// `[keybindings]` でも予約されている chord（インクリメンタルサーチの起動修飾+英字＝既定は
-    /// `Ctrl`+英字、`Alt+F4` / `Alt+Space` など）。
+    /// `Shift`+英字、`Alt+F4` / `Alt+Space` など）。
     Reserved,
 }
 

@@ -396,7 +396,7 @@ pub const BINDINGS: &[Binding] = &[
     b(Chord::ctrl(VK_DOWN.0), Scope::Any, menu::IDM_TAB_LIST),
     // 先頭/末尾へのカーソルジャンプ（#1390）。`Home`/`End`/`Shift+Home` は #1379 で全マーク
     // トグル・反転に割り当て済みなので、ジャンプは `Ctrl` 併用へ置く。`Ctrl+Home`/`Ctrl+End`
-    // は修飾 + 英字ではないため `Ctrl`+英字の恒久予約（#1379 原則 2）に触れない。
+    // は修飾 + 英字ではないため、インクリメンタルサーチの予約（#1379 原則 2）に触れない。
     //
     // `Scope::List` ではなく `Scope::Any` にしているのは、横取りレーン
     // （`intercept_ctrl_in_view`）がスコープを見ずにキー単位で握るため——`List` だけへ割り当てる
@@ -1018,7 +1018,7 @@ fn intercept_in_view_of(table: &[Binding], vkey: u16, scope: Scope) -> bool {
 ///
 /// これが無かったころは [`intercept_in_view`] が `Shift` 束縛も一律に拾っていたため、`Shift` 段
 /// だけを割り当てると単押しが**コントロール既定も出ない無反応**になっていた。既定表の `Shift`
-/// 束縛（`Shift+C` / `Shift+M` / `Shift+O` / `Shift+X` / `Shift+L` / `Shift+D` / `Shift+Home`）は
+/// 束縛（当時の `Shift+C` / `Shift+M` / `Shift+O` / `Shift+X` / `Shift+L` / `Shift+D` / `Shift+Home`。英字の 6 つは #2585 で `Ctrl` 段へ移した）は
 /// どれも単押し側にも束縛があったため表に出ず、`Shift+F4`（ターミナルをここで開く）が
 /// **単押しの空いたままの `Shift` 専用既定束縛**の 1 号になったところで表に出た（`F4` の単独抑止は
 /// #1576 で外したばかりで、`free_keys` の等式がこの食い違いを検出する）。

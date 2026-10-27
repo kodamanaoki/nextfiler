@@ -310,7 +310,7 @@ mod tests {
                 Outcome::Forward(VK_ESCAPE.0),
                 "Esc = 検索終了・D&D 中止",
             ),
-            // --- インクリメンタルサーチ（Ctrl+英字 / 検索中の英字）---
+            // --- インクリメンタルサーチ（Shift+英字 / 検索中の英字）---
             (
                 KEY_F,
                 true,

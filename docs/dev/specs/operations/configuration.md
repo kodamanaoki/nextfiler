@@ -40,7 +40,7 @@ TOML へ直接シリアライズ／デシリアライズされる。
 | `view_defaults` | `Option<ViewProperties>` | ビュー設定のグローバル既定（`folder_views` の一段上のフォールバック）。詳細は [1.2](#12-サブ構造体) |
 | `keybindings` | `Option<BTreeMap<String, KeybindingEntry>>` | キーバインディングのカスタマイズ。`"chord" = "コマンド名"`（`KeybindingEntry::Command`、全文脈で再定義。`"X K"` の空白区切りは二段ストローク）と、サブテーブル `[keybindings.list]` / `[keybindings.tree]`（`KeybindingEntry::Section`、その scope だけを置き換え。`#[serde(untagged)]`）のマップで既定の割当を上書きする（#1351）。詳細は [キーボード操作仕様](keyboard.md) |
 | `keyboard_layout` | `Option<String>` | 既定キーバインドの配列差を選ぶ配列（`"jis"` / `"us"`、未知の値は JIS）。`None` なら初回起動時に判定して保存し、以後は保存値に従う（#1529）。詳細は [keyboard.md § キーバインディングのカスタマイズ](keyboard.md#キーバインディングのカスタマイズ41) |
-| `incremental_search` | `Option<IncrementalSearchConfig>` | インクリメンタルサーチの起動修飾キー（`[incremental_search]` の `forward` / `backward`。`Ctrl`/`Alt`/`Shift` の組み合わせか `"none"`。未設定は `Ctrl` / `Ctrl+Shift`）。予約帯もこれに追随する（#1380）。詳細は [incremental_search.md § 起動修飾キーの設定](incremental_search.md#起動修飾キーの設定1380)。同じセクションの `match_mode` で一致方式（`"prefix"` 前方一致・既定 / `"substring"` 部分一致）を選ぶ（#1469、[§ 一致方式の設定](incremental_search.md#一致方式の設定1469)） |
+| `incremental_search` | `Option<IncrementalSearchConfig>` | インクリメンタルサーチの起動修飾キー（`[incremental_search]` の `forward` / `backward`。`Ctrl`/`Alt`/`Shift` の組み合わせか `"none"`。未設定は `Shift` / `Ctrl+Shift`。#2585 で正方向の既定を `Ctrl` から移した）。予約帯もこれに追随する（#1380）。詳細は [incremental_search.md § 起動修飾キーの設定](incremental_search.md#起動修飾キーの設定1380)。同じセクションの `match_mode` で一致方式（`"prefix"` 前方一致・既定 / `"substring"` 部分一致）を選ぶ（#1469、[§ 一致方式の設定](incremental_search.md#一致方式の設定1469)） |
 | `zip_filename_encoding` | `Option<u32>` | 書庫のエントリ名復号に使う Windows コードページ番号（形式が自分の既定を申告していなければこれが既定）。詳細は [1.3](#13-zip_filename_encoding-の初回確定) |
 | `last_compress_format` | `Option<String>` | 圧縮コマンドで前回選んだアーカイブ形式（`"zip"` / `"7z"` / `"tar"` / `"tar.gz"` / `"tar.bz2"` / `"tar.xz"` / `"tar.zst"`）。次回の初期選択に使う。未設定・未知の値は ZIP 扱い。設定ダイアログには出さず、圧縮を実行するたびに更新される。詳細は [圧縮コマンド](commands.md#圧縮) |
 | `last_compress_level` | `Option<String>` | 圧縮コマンドで前回選んだ圧縮レベル（`"store"` / `"fastest"` / `"fast"` / `"normal"` / `"good"` / `"best"`）。次回の初期選択に使う。未設定・未知の値は「標準」扱い。形式ごとに別々には覚えない。設定ダイアログには出さず、レベルを出す形式で圧縮を実行するたびに更新される。詳細は [圧縮コマンド](commands.md#圧縮) |
@@ -56,7 +56,7 @@ TOML へ直接シリアライズ／デシリアライズされる。
 | `diff` | `Option<DiffConfig>` | 「差分ツールで比較」が起動する外部ツールの明示指定。未設定なら WinMerge を自動検出する。詳細は [1.35](#135-差分ツールdiff) |
 | `viewer` | `Option<ViewerConfig>` | `V` で開く閲覧専用アプリ（ビューアー）の登録と、拡張子パターン別の振り分け。詳細は [1.6](#16-ビューアーviewer) |
 | `open_rules` | `Option<Vec<LaunchRuleConfig>>` | `X` / Enter / ダブルクリックで開くアプリの、ファイル名パターン別の振り分け（配列＝評価順）。一致する行が無ければ Windows の関連付けで開く。1 行に 2 件以上のアプリを書くと実行時に選択メニューが出る（#1919）。詳細は [1.23](#123-開くアプリの振り分けopen_rules) |
-| `user_commands` | `Option<Vec<UserCommandConfig>>` | `Shift+X` のランチャー（と `context_menus` を書いた登録は右クリックメニュー）に並べるユーザー定義外部コマンドの登録（配列＝ランチャーの並び順）。`patterns` を書いた登録は対象のファイル名に一致したときだけ、`when` を書いた登録は対象が条件（ItemCondition）に一致したときだけ並ぶ。`steps` を書いた登録は外部プログラムの代わりに内蔵コマンドを順に実行する。詳細は [1.7](#17-ユーザー定義外部コマンドuser_commands) |
+| `user_commands` | `Option<Vec<UserCommandConfig>>` | `Ctrl+U` のランチャー（と `context_menus` を書いた登録は右クリックメニュー）に並べるユーザー定義外部コマンドの登録（配列＝ランチャーの並び順）。`patterns` を書いた登録は対象のファイル名に一致したときだけ、`when` を書いた登録は対象が条件（ItemCondition）に一致したときだけ並ぶ。`steps` を書いた登録は外部プログラムの代わりに内蔵コマンドを順に実行する。詳細は [1.7](#17-ユーザー定義外部コマンドuser_commands) |
 | `user_command` | `Option<UserCommandOptionsConfig>` | ユーザー定義外部コマンド全体に掛かる設定（#1345）。登録の配列 `user_commands` とは別のセクション。セクションごと無い設定ファイルは既定として扱う。詳細は [1.27](#127-ユーザーコマンド全体の設定user_command) |
 | `file_colors` | `Option<FileColorConfig>` | 拡張子別の色分け・隠しファイルの淡色表示・偽装名の警告色・経過時間の色分け・属性の色分け。詳細は [1.8](#18-一覧の色分けfile_colors) |
 | `overlays` | `Option<OverlayConfig>` | アイテム状態オーバーレイ（Git 等の状態バッジ）。詳細は [1.9](#19-アイテム状態オーバーレイoverlays) |
@@ -507,7 +507,7 @@ commands = ['"C:\tools\binviewer.exe"']
 
 ### 1.7 ユーザー定義外部コマンド（user_commands）
 
-`Shift+X` のランチャーに並べる外部コマンドの登録（#867）。配列の**並び順がランチャーの並び順**で、
+`Ctrl+U` のランチャーに並べる外部コマンドの登録（#867）。配列の**並び順がランチャーの並び順**で、
 設定ダイアログの「外部アプリ > ユーザーコマンド」で編集する。
 
 | フィールド | 型 | 意味 |
@@ -570,7 +570,7 @@ when = "type:image size:<10MB"
 - `patterns` を書いた登録は、**対象のファイル名に一致したときだけ**ランチャーと右クリック
   メニューに並ぶ（#1358）。書き方は振り分け（[1.6](#16-ビューアーviewer)）と同じ `NameMatcher` で、
   `m/…/` なら正規表現（#1444）・`*` / `?` を含めば全体マスク・`;` 区切りで OR・どちらでもなければ
-  部分一致。対象は `Shift+X` と一覧の
+  部分一致。対象は `Ctrl+U` と一覧の
   右クリックがカーソル行 / 押した行、ツリーの右クリックが押したノード。**対象が決まらない場所
   （一覧の余白）では出ない。**
   - **掲載時に見るのはこの欄だけ**である。上の「掲載の可否だけを決める欄なので、非ローカルや
@@ -994,7 +994,7 @@ enabled = true
 
 ### 1.10 migemo（migemo）
 
-`Ctrl+[A-Z]`（起動修飾は `[incremental_search]` で変えられる）で始まる[インクリメンタルサーチ](incremental_search.md)を、ローマ字入力のまま
+`Shift+[A-Z]`（起動修飾は `[incremental_search]` で変えられる）で始まる[インクリメンタルサーチ](incremental_search.md)を、ローマ字入力のまま
 日本語ファイル名へ当てられるようにする（#864）。`kessan` と打つと「決算資料.xlsx」へ飛ぶ。
 
 **辞書は同梱していない。** C/Migemo の標準辞書は SKK 辞書から生成された GPL であり、
@@ -2705,7 +2705,7 @@ hotkey = "Ctrl+Shift+F9"
   アイコンのクリックとトレイメニューの「開く」は往復させず、常に前面化です。判定は
   `resident::HotkeyAction::decide`。
 - `hotkey` は `RegisterHotKey` で OS に登録するため、アプリのどの窓より手前で奪われます。
-  検証は `[keybindings]` と同じパーサと予約述語（インクリメンタルサーチの修飾キー+英字——既定は `Ctrl`+英字——・`Alt+F4` 等は不可）に加えて
+  検証は `[keybindings]` と同じパーサと予約述語（インクリメンタルサーチの修飾キー+英字——既定は `Shift`+英字と `Ctrl+Shift`+英字——・`Alt+F4` 等は不可）に加えて
   「`Ctrl` か `Alt` を含む」ことを要求し（`Shift` だけの chord は OS 全体から大文字・記号の
   入力を奪うので不可。設定パネルの hotkey コントロールも `HKCOMB_NONE | HKCOMB_S` で同じ
   2 形を拒む）、config に書ける名前を持たないキー（テンキー・OEM 記号）も通しません。既定値は
