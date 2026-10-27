@@ -330,7 +330,7 @@ fn test_encrypted_library_listing_refused() {
         match err {
             AppError::InvalidPath(ErrorDetail::Localized { key, args }) => {
                 assert_eq!(key, ENCRYPTED_LIBRARY_KEY);
-                assert_eq!(args, vec![("name", "Secret".to_string())]);
+                assert_eq!(args, vec![("name", ErrorDetail::Raw("Secret".to_string()))]);
             }
             other => panic!("暗号化ライブラリの拒否になっていない: {other:?}"),
         }

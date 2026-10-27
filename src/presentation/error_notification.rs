@@ -34,10 +34,11 @@ impl ErrorPresenter {
     }
 
     /// 詳細文を現在のロケールで解決する。`Raw` は OS／外部由来で訳せないのでそのまま。
+    /// 引数に入れ子の詳細文（包まれたエラーの文言, #2363）があれば、それも同じロケールで解決する。
     pub fn localize_detail(detail: &ErrorDetail) -> String {
         match detail {
             ErrorDetail::Raw(text) => text.clone(),
-            ErrorDetail::Localized { key, args } => crate::infrastructure::i18n::tr_args(key, args),
+            ErrorDetail::Localized { key, args } => Self::localize_parts(key, args),
         }
     }
 
@@ -540,6 +541,30 @@ mod tests {
         ) {
             (None, false)
         }
+    }
+
+    /// 包み型の `cause` に訳す文言が入れ子になっていても、内側まで同じロケールで解決する（#2363）。
+    /// 以前はログ用の `Display`（`Authentication error: error-detail-not-signed-in`）が差し込まれていた。
+    #[test]
+    fn localize_resolves_nested_detail() {
+        setup();
+        let inner = AppError::AuthenticationError(ErrorDetail::key("error-detail-not-signed-in"));
+        let resolved_inner = ErrorPresenter::localize(&inner);
+        let wrapped = AppError::TextNotConverted {
+            names: "a.txt".into(),
+            cause: Arc::new(inner),
+            mixed: false,
+        };
+
+        let message = ErrorPresenter::localize(&wrapped);
+        assert!(
+            message.contains(&resolved_inner),
+            "入れ子の原因が解決されていない: {message}"
+        );
+        assert!(
+            !message.contains("error-detail-") && !message.contains("error-authentication"),
+            "生のキーが出ている: {message}"
+        );
     }
 
     #[test]
