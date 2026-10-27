@@ -130,8 +130,9 @@ pub fn parse_input(spec: &ConfigKeySpec, text: &str) -> Result<toml::Value, Reje
 /// 入力欄の文字列を、[`ConfigDraft::apply`] へ渡す値にする。文字列のキーで欄が空なら `None`
 /// （＝［既定に戻す］）。
 ///
-/// 空文字を `key = ""` として書くと、空を既定へ戻さない解釈側で既定の値が空に置き換わって
-/// 壊れる。しかも一覧では値の列が空に見えるだけで、未設定と見分けが付かない。
+/// 空文字を `key = ""` として書くと、一覧では値の列が空に見えるだけで未設定と見分けが付かない。
+/// 解釈側が空を既定へ戻すかはキーごとに違う（`dropbox.client_id` は #2819 まで戻さず壊れた）ので、
+/// 書き込み側で未設定へ倒しておけば、そうしたキーが増えても安全に保てる。
 /// 未設定の文字列のキーは空の欄で開くので、打って消しただけでもここへ来る。
 pub fn parse_edit(spec: &ConfigKeySpec, text: &str) -> Result<Option<toml::Value>, Reject> {
     if spec.kind == KeyKind::Str && text.is_empty() {
@@ -350,8 +351,8 @@ mod tests {
         Some(toml::Value::Integer(n))
     }
 
-    /// 文字列のキーの欄を空にして適用すると、`key = ""` でなく未設定に戻る。空文字は既定へ
-    /// 戻さない解釈側で既定の値を空に置き換えて壊す。
+    /// 文字列のキーの欄を空にして適用すると、`key = ""` でなく未設定に戻る。`dropbox.client_id` の
+    /// 解釈側は #2819 で空を既定へ戻すようになったが、書き込み側は解釈側に頼らず未設定へ倒す。
     #[test]
     fn an_empty_string_input_resets_instead_of_writing_empty() {
         const KEY: &str = "dropbox.client_id";
