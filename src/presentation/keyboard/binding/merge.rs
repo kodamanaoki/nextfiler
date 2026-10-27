@@ -122,18 +122,33 @@ pub fn build_effective(config: &AppConfig) -> Effective {
     // `build_effective` はグローバル無しで直接呼ばれる）。
     let isearch_keys = IncrementalSearchKeys::from_config(config);
     // 予約範囲（起動修飾 + A〜Z、Ctrl+Alt 帯を含む）に入った既定束縛を外す。設定次第で既定表の
-    // Shift+英字束縛（例: forward="Shift" のときの Shift+C/D/L/M/O/X）が丸ごと届かなくなるため。
+    // Ctrl+英字束縛（例: forward="Ctrl" と明示したときの Ctrl+K/M/D/B/O/U）が丸ごと届かなくなるため。
+    //
+    // 外した束縛のうち #2585 で `Shift` 段から退避してきたものは、退避前の chord が予約に当たらなければ
+    // そこへ戻す（[`super::LEGACY_SHIFT_FALLBACKS`]）。`Ctrl` を選び続ける利用者は `Shift` 段が
+    // 空いているので、#2585 より前の割当がそのまま使える。警告は出さない——利用者が書いた行ではない。
+    let mut restored: Vec<Binding> = Vec::new();
     table.retain(|b| {
-        if parse::is_reserved_with(b.chord, isearch_keys) {
-            log::info!(
-                "incremental_search: 既定束縛 {:?} が起動修飾の予約範囲に入ったため外します。",
-                b.chord
-            );
-            false
-        } else {
-            true
+        if !parse::is_reserved_with(b.chord, isearch_keys) {
+            return true;
         }
+        log::info!(
+            "incremental_search: 既定束縛 {:?} が起動修飾の予約範囲に入ったため外します。",
+            b.chord
+        );
+        if let Some(&(_, legacy)) = super::LEGACY_SHIFT_FALLBACKS
+            .iter()
+            .find(|(moved, _)| *moved == b.chord)
+            && !parse::is_reserved_with(legacy, isearch_keys)
+        {
+            restored.push(Binding {
+                chord: legacy,
+                ..b.clone()
+            });
+        }
+        false
     });
+    table.extend(restored);
 
     let mut user_aliases: Vec<String> = Vec::new();
 
@@ -1310,38 +1325,37 @@ mod tests {
         }
     }
 
-    /// `forward = "Shift"` にすると、既定の `Shift`+英字束縛（`Shift+C/D/L/M/O/X`）が実効表から
-    /// 消える（Shift 単独+英字がインクリメンタルサーチの予約帯に入るため）。英字以外の
-    /// `Shift+F4` / `Shift+Delete` や単独 `C` は巻き添えにしない。加えて `Ctrl` が予約帯から
-    /// 外れるので `[keybindings]` の `Ctrl+K` 割当が実効表へ入ることも確かめる。
+    /// 既定（#2585 から正方向 `Shift`）の実効表に `Shift`+英字の束縛は 1 つも無く、退避先の
+    /// `Ctrl+K/M/D/B/O/U` がそのまま載る。英字以外の `Shift+F4` / `Shift+Delete` や単独の英字は
+    /// 巻き添えにしない。
     #[test]
-    fn shift_isearch_drops_default_shift_letter_bindings() {
+    fn default_isearch_keeps_ctrl_letter_defaults_and_no_shift_letters() {
         use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DELETE, VK_F4};
 
-        let table = build_effective(&config_with_isearch_forward(
-            "Shift",
-            &[("Ctrl+K", "new_file")],
-        ));
-
-        for key in [KEY_C, KEY_D, KEY_L, KEY_M, KEY_O, KEY_X] {
+        let table = build_effective(&AppConfig::default());
+        for key in KEY_A..=KEY_Z {
             assert!(
                 !table.iter().any(|b| b.chord == Chord::shift(key)),
-                "Shift+{} が残っている（予約帯から外れているべき）",
+                "Shift+{} が既定の実効表に残っている（インクリメンタルサーチの予約帯）",
                 char::from(key as u8)
             );
         }
-
-        // 英字以外の Shift 束縛は巻き添えにしない。
-        assert!(
-            table.iter().any(|b| b.chord == Chord::shift(VK_F4.0)),
-            "Shift+F4 が巻き添えで消えている"
-        );
-        assert!(
-            table.iter().any(|b| b.chord == Chord::shift(VK_DELETE.0)),
-            "Shift+Delete が巻き添えで消えている"
-        );
-
-        // 単独の英字束縛（Shift を伴わない）は無傷。
+        for (&(moved, _), command) in super::super::LEGACY_SHIFT_FALLBACKS.iter().zip([
+            menu::IDM_TRANSFER_REGISTERED_COPY,
+            menu::IDM_TRANSFER_REGISTERED_MOVE,
+            menu::IDM_EDIT_DELETE_PERMANENT,
+            menu::IDM_SHOW_REGISTERED_FOLDER_DIALOG,
+            menu::IDM_PANE_SYNC_FROM_OTHER,
+            menu::IDM_TOOLS_USER_COMMANDS,
+        ]) {
+            assert_eq!(
+                command_for_in(&table, moved, Scope::List),
+                Some(command),
+                "{moved:?} が退避先として効いていない"
+            );
+        }
+        assert!(table.iter().any(|b| b.chord == Chord::shift(VK_F4.0)));
+        assert!(table.iter().any(|b| b.chord == Chord::shift(VK_DELETE.0)));
         for key in [KEY_C, KEY_D, KEY_L, KEY_M, KEY_O, KEY_X] {
             assert!(
                 table.iter().any(|b| b.chord == Chord::plain(key)),
@@ -1349,12 +1363,58 @@ mod tests {
                 char::from(key as u8)
             );
         }
+    }
 
-        // Ctrl は予約帯から外れたので、`[keybindings]` の Ctrl+K 割当が通る。
+    /// `forward = "Ctrl"` を明示した利用者（#2585 の config 移行）: 退避先の `Ctrl`+英字は予約に
+    /// 当たって外れ、代わりに退避前の `Shift+C/M/D/L/O/X` が同じコマンドで戻る。
+    ///
+    /// 落ちるのは、戻し忘れ（この利用者だけ 6 コマンドがキーを失う）・戻し先の取り違え・利用者の
+    /// `[keybindings]` より戻しが勝つ（戻しは既定の一部で、利用者の行が後から重なるべき）とき。
+    #[test]
+    fn explicit_ctrl_forward_restores_legacy_shift_defaults() {
+        let table = build_effective(&config_with_isearch_forward("Ctrl", &[]));
+        for &(moved, legacy) in super::super::LEGACY_SHIFT_FALLBACKS {
+            assert!(
+                !table.iter().any(|b| b.chord == moved),
+                "{moved:?} は Ctrl 起動修飾の予約帯なので外れているべき"
+            );
+            let expected = command_for_in(super::super::BINDINGS, moved, Scope::List);
+            assert!(expected.is_some(), "前提: {moved:?} は既定表にある");
+            assert_eq!(
+                command_for_in(&table, legacy, Scope::List),
+                expected,
+                "{legacy:?} に退避前のコマンドが戻っていない"
+            );
+        }
+        // List 専用の転送は scope ごと戻る（ツリーでは C のコピーへ落ちる、#2585 より前と同じ）。
         assert_eq!(
-            command_for_in(&table, Chord::ctrl(KEY_K), Scope::List),
+            command_for_in(&table, Chord::shift(KEY_C), Scope::Tree),
+            Some(menu::IDM_EDIT_COPY)
+        );
+
+        // 利用者の行は戻した既定より後に重なる。
+        let table = build_effective(&config_with_isearch_forward(
+            "Ctrl",
+            &[("Shift+C", "new_file")],
+        ));
+        assert_eq!(
+            command_for_in(&table, Chord::shift(KEY_C), Scope::List),
             Some(menu::IDM_FILE_NEW)
         );
+    }
+
+    /// 起動修飾を `Alt` にした利用者には `Ctrl` も `Shift` も予約でないので、退避先の `Ctrl`+英字が
+    /// そのまま効き、旧 `Shift` 段は戻さない（1 コマンドに 2 キーを占めさせない）。
+    #[test]
+    fn alt_isearch_keeps_ctrl_defaults_without_legacy_shift() {
+        let table = build_effective(&config_with_isearch_forward("Alt", &[]));
+        for &(moved, legacy) in super::super::LEGACY_SHIFT_FALLBACKS {
+            assert!(table.iter().any(|b| b.chord == moved), "{moved:?} が消えた");
+            assert!(
+                !table.iter().any(|b| b.chord == legacy),
+                "{legacy:?} を戻している"
+            );
+        }
     }
 
     fn gesture_id(effective: &super::Effective, notation: &str) -> Option<usize> {

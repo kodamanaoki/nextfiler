@@ -317,19 +317,21 @@ pub fn is_reserved(chord: Chord) -> bool {
 /// この chord が「束縛テーブルへ到達せず効かない」予約キーか、`keys`（インクリメンタルサーチの
 /// 実効起動修飾、#1380）を明示して判定する（#41）。
 ///
-/// 割り当ててもコマンドとして働かないため、マージ時に警告してスキップする対象。4 系統ある:
+/// 割り当ててもコマンドとして働かないため、マージ時に警告してスキップする対象。3 系統ある
+/// （かつての B は #2585 で消えた。見出しの文字は他所の参照のため振り直さない）:
 ///
 /// **A. `dispatch` の特殊段が先に消費する**（[`dispatch`](super::super::handler)）:
 /// - 単独（非 `Ctrl`）の `/`（即時フィルター）・`:`（コマンドパレット）・`S`（検索モード）
 /// - `Enter` / `Esc` / `Tab` / `Backspace`（モード遷移・テキスト消費。修飾に依らず）
 /// - `keys.forward` / `keys.backward` の組み合わせ + 英字（インクリメンタルサーチ。既定は
-///   `Ctrl`+英字 / `Ctrl+Shift`+英字）。割り当てなし（`None`）の側は予約しない。
+///   `Shift`+英字 / `Ctrl+Shift`+英字。#2585 より前は `Ctrl`+英字 / `Ctrl+Shift`+英字）。
+///   割り当てなし（`None`）の側は予約しない。
 ///
-/// **B. [`GlobalKeyHandler`](super::super::handlers::global) がテーブルを経由せず固定コマンドを送る**:
-/// - `Shift+Q`（クラウド管理）。単独 `Q`（登録フォルダートグル）は束縛可能なので `Shift` 限定。
-///
-/// `F11`（プレビュー切替）はかつてここにあったが、#1531 の一本化で `F3` の通常束縛になり予約から
-/// 外れた。当時の判定は修飾を見なかったため `Shift+F11` / `Ctrl+F11` も塞いでいた。
+/// **B.（撤去済み）[`GlobalKeyHandler`](super::super::handlers::global) がテーブルを経由せず
+/// 固定コマンドを送るキー**。最後まで残っていた `Shift+Q`（クラウド管理）は、#2585 で `Shift`+英字を
+/// インクリメンタルサーチへ明け渡したときに直書きごと撤去した。その前の `F11`（プレビュー切替）は
+/// #1531 の一本化で `F3` の通常束縛になり予約から外れた（当時の判定は修飾を見なかったため
+/// `Shift+F11` / `Ctrl+F11` も塞いでいた）。
 ///
 /// **C. OS がウィンドウ操作に使う `Alt` 併用キー**（#1037）:
 /// - `Alt+F4`（ウィンドウを閉じる）・`Alt+Space`（システムメニュー）。横取りするとこれらが
@@ -362,12 +364,6 @@ pub fn is_reserved_with(chord: Chord, keys: super::IncrementalSearchKeys) -> boo
         return true;
     }
     if keys.direction(chord).is_some() {
-        return true;
-    }
-    // B. GlobalKeyHandler がテーブルを経由せず固定コマンドを送るキー。`F11`（プレビュー切替）は
-    //    かつてここにあったが、#1531 の一本化で `F3` へ寄せたため予約から外れた（修飾を見ない
-    //    判定だったので `Shift+F11` / `Ctrl+F11` も巻き添えで予約されていた）。
-    if k == KEY_Q && chord.shift && !chord.ctrl {
         return true;
     }
     // C. OS がウィンドウ操作に使う Alt 併用キー。
@@ -618,16 +614,28 @@ mod tests {
         assert!(is_reserved(Chord::plain(KEY_S)));
         // Shift+S も予約（S は shift を見ない）。
         assert!(is_reserved(Chord::shift(KEY_S)));
-        // Ctrl+英字（インクリメンタルサーチ）。
-        assert!(is_reserved(Chord::ctrl(KEY_F)));
+        // Shift+英字 / Ctrl+Shift+英字（インクリメンタルサーチの既定、#2585）。
+        assert!(is_reserved(Chord::shift(KEY_F)));
+        assert!(is_reserved(Chord::ctrl_shift(KEY_F)));
+        // Ctrl+英字は #2585 で予約を外れた（既定束縛の帯になった）。
+        assert!(!is_reserved(Chord::ctrl(KEY_F)));
         // Enter/Esc/Tab/Backspace。
         use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN, VK_TAB};
         assert!(is_reserved(Chord::plain(VK_RETURN.0)));
         assert!(is_reserved(Chord::plain(VK_ESCAPE.0)));
         assert!(is_reserved(Chord::plain(VK_TAB.0)));
         use windows::Win32::UI::Input::KeyboardAndMouse::VK_F11;
-        // GlobalKeyHandler が固定コマンドを送る Shift+Q。
-        assert!(is_reserved(Chord::shift(KEY_Q)));
+        // Shift+Q はクラウド管理の直書き（旧カテゴリ B）が #2585 で消えた。予約なのは
+        // インクリメンタルサーチの起動キーとしてで、起動修飾を変えれば空く。
+        let alt_keys = super::super::IncrementalSearchKeys {
+            forward: Some(super::super::Modifiers {
+                ctrl: false,
+                shift: false,
+                alt: true,
+            }),
+            backward: None,
+        };
+        assert!(!is_reserved_with(Chord::shift(KEY_Q), alt_keys));
         // F11 は #1531 でここから外れた（プレビューは F3 の通常束縛へ一本化）。修飾を見ない
         // 判定だったので Ctrl+F11 / Shift+F11 も巻き添えで塞がっていた——3 chord とも空く。
         assert!(!is_reserved(Chord::plain(VK_F11.0)));
@@ -682,7 +690,7 @@ mod tests {
         for c in [
             Chord::plain(KEY_K),
             Chord::plain(KEY_D),
-            Chord::shift(KEY_C),
+            Chord::ctrl(KEY_K),
             Chord::ctrl(KEY_INSERT),
             Chord::ctrl(VK_PRIOR.0),
             Chord::ctrl(VK_NEXT.0),
@@ -703,7 +711,7 @@ mod tests {
     ///
     /// 設定ごとに A〜Z × 修飾 8 通り（ctrl/shift/alt の全組み合わせ）を総当たりし、予約が
     /// 「forward 完全一致 + backward 完全一致 + Ctrl+Alt 帯（AltGr、Shift 有無を問わず） +
-    /// 既存の固定予約（`!ctrl && S` / `Shift+Q`）」のどれかに一致することだけを確かめる
+    /// 既存の固定予約（`!ctrl && S`）」のどれかに一致することだけを確かめる
     /// （実装をなぞらず、band の集合として独立に再計算する）。
     #[test]
     fn reserved_band_follows_isearch_keys() {
@@ -742,8 +750,7 @@ mod tests {
                                 alt,
                             };
                             let is_altgr = ctrl && alt;
-                            let is_fixed =
-                                (!ctrl && key == KEY_S) || (shift && !ctrl && key == KEY_Q);
+                            let is_fixed = !ctrl && key == KEY_S;
                             let in_forward = keys.forward.is_some_and(|m| chord.modifiers_match(m));
                             let in_backward =
                                 keys.backward.is_some_and(|m| chord.modifiers_match(m));

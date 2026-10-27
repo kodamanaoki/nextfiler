@@ -1012,7 +1012,6 @@ shortcut-special-isearch-mark-all = Mark all matching items
 shortcut-special-isearch-match-mode = Toggle prefix / substring match
 shortcut-special-isearch-marked-only = Toggle searching marked items only
 shortcut-scope-isearch = during incremental search
-shortcut-special-cloud-manage = Manage cloud connections
 shortcut-special-exit-confirm = Show the exit confirmation dialog
 shortcut-special-word-delete = Delete the previous path segment
 

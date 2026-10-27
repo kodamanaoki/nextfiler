@@ -1368,15 +1368,20 @@ mod isearch_action_tests {
         binding::Modifiers { ctrl, shift, alt }
     }
 
-    /// 既定設定（forward=Ctrl / backward=Ctrl+Shift）での振る舞い。
+    /// 既定設定（#2585 から forward=Shift / backward=Ctrl+Shift）と `forward = "Ctrl"` 明示での振る舞い。
     #[test]
     fn isearch_action_follows_keys() {
         let default_keys = IncrementalSearchKeys::default();
 
         assert_eq!(
-            isearch_action(chord(KEY_K, true, false, false), default_keys, false, true),
+            isearch_action(chord(KEY_K, false, true, false), default_keys, false, true),
             IsearchAction::Forward,
-            "既定の Ctrl+K は正方向起動"
+            "既定の Shift+K は正方向起動"
+        );
+        assert_eq!(
+            isearch_action(chord(KEY_K, true, false, false), default_keys, false, true),
+            IsearchAction::None,
+            "既定の Ctrl+K はもう起動キーでない（束縛へ渡す）"
         );
         assert_eq!(
             isearch_action(chord(KEY_K, true, true, false), default_keys, false, true),
@@ -1395,8 +1400,24 @@ mod isearch_action_tests {
         );
         assert_eq!(
             isearch_action(chord(KEY_K, false, true, false), default_keys, true, true),
+            IsearchAction::Forward,
+            "既定の検索中の Shift+K は起動キーそのもの（同じ文字なら次の候補、違えばやり直し）"
+        );
+
+        // `forward = "Ctrl"` を明示した利用者（#2585 より前の既定）。
+        let ctrl_keys = IncrementalSearchKeys {
+            forward: Some(modifiers(true, false, false)),
+            backward: Some(modifiers(true, true, false)),
+        };
+        assert_eq!(
+            isearch_action(chord(KEY_K, true, false, false), ctrl_keys, false, true),
+            IsearchAction::Forward,
+            "Ctrl 設定では Ctrl+K が正方向起動"
+        );
+        assert_eq!(
+            isearch_action(chord(KEY_K, false, true, false), ctrl_keys, true, true),
             IsearchAction::Append,
-            "検索中の Shift+K も追加（Shift だけなら Ctrl/Alt を伴わない）"
+            "Ctrl 設定の検索中の Shift+K は追加（Shift だけなら Ctrl/Alt を伴わない）"
         );
         assert_eq!(
             isearch_action(chord(KEY_K, false, false, false), default_keys, false, true),
@@ -1460,6 +1481,9 @@ mod search_ops_action_tests {
 
     #[test]
     fn isearch_action_in_search_ops_table() {
+        // 既定は #2585 から正方向 `Shift`。`Shift+Space`（マークサーチ）が起動キーと衝突しないのは
+        // `Space` が英字でなく、この表が英字の判定より先に引かれるから——下の `Shift+Space` の行が
+        // その固定になる。
         let keys = IncrementalSearchKeys::default();
         let cases: &[(u16, bool, bool, bool, IsearchAction, &str)] = &[
             (

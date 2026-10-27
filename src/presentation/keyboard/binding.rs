@@ -26,13 +26,16 @@
 //! 次はモード遷移やテキスト消費・フォーカス文脈カスケードで固定 chord→command に馴染まない
 //! ため、[`dispatch`](super::handler::KeyboardHandler) 側の特殊段として残す:
 //! `/`・`:`・`S`（Omnibar 起動）、インクリメンタルサーチ（英字のテキスト入力）、
-//! `Enter`・`Esc`・`Tab`・`Backspace`。また `Shift+Q`（クラウド管理）・
-//! `Tab`・`1`〜`3`・`Ctrl+タブ操作` は [`GlobalKeyHandler`] が横取りする（本テーブルの
-//! `Ctrl+タブ操作` 束縛は `dispatch` 到達後の実行先の定義）。
+//! `Enter`・`Esc`・`Tab`・`Backspace`。また `Tab`・`1`〜`3`・`Ctrl+タブ操作` は
+//! [`GlobalKeyHandler`] が横取りする（本テーブルの `Ctrl+タブ操作` 束縛は `dispatch` 到達後の
+//! 実行先の定義）。`Shift+Q`（クラウド管理）の直書きは #2585 で撤去した。
 //!
-//! インクリメンタルサーチの起動修飾は既定で `Ctrl`（正方向）/`Ctrl+Shift`（逆方向）だが、
-//! `config.toml` の `[incremental_search]`（#1380）で `Alt`/`Shift` 等へ変更できる
+//! インクリメンタルサーチの起動修飾は既定で `Shift`（正方向）/`Ctrl+Shift`（逆方向）だが、
+//! `config.toml` の `[incremental_search]`（#1380）で `Ctrl`/`Alt` 等へ変更できる
 //! （[`IncrementalSearchKeys`]）。予約範囲（[`parse::is_reserved_with`]）はこの実効値に追随する。
+//! 正方向の既定は #2585 で `Ctrl` から `Shift` へ移し（#2584 の新割当表）、`Shift` 段にあった
+//! 既定束縛を `Ctrl` 段へ退避した（[`LEGACY_SHIFT_FALLBACKS`]）。割り当てていない `Ctrl`+英字は
+//! 素の英字へフォールバックせず、何もしない（[`relaxations`]）。
 //!
 //! [`GlobalKeyHandler`]: super::handlers::global::GlobalKeyHandler
 //!
@@ -223,15 +226,16 @@ pub const BINDINGS: &[Binding] = &[
     b(Chord::plain(KEY_B), Scope::Any, menu::IDM_FILE_DUPLICATE),
     b(Chord::plain(KEY_D), Scope::Any, menu::IDM_EDIT_DELETE),
     b(Chord::plain(VK_DELETE.0), Scope::Any, menu::IDM_EDIT_DELETE),
-    // 完全削除（#862）。`Shift+Delete` は Explorer 準拠、`Shift+D` はあふw 準拠。どちらも
-    // shift 完全一致で先に確定するため、shift フォールバックで通常削除へ落ちなくなる。
+    // 完全削除（#862）。`Shift+Delete` は Explorer 準拠で、shift 完全一致で先に確定するため
+    // shift フォールバックで通常削除へ落ちない。英字側はあふw 準拠の `Shift+D` だったが、#2585 で
+    // `Shift`+英字をインクリメンタルサーチへ明け渡したので `Ctrl+D` へ移した（削除の `D` を保つ）。
     b(
         Chord::shift(VK_DELETE.0),
         Scope::Any,
         menu::IDM_EDIT_DELETE_PERMANENT,
     ),
     b(
-        Chord::shift(KEY_D),
+        Chord::ctrl(KEY_D),
         Scope::Any,
         menu::IDM_EDIT_DELETE_PERMANENT,
     ),
@@ -263,23 +267,23 @@ pub const BINDINGS: &[Binding] = &[
     // コンテキストメニューから実行でき、`[keybindings]` で好きな chord へ割り当て直せる
     // （カタログには残してある）。
     b(Chord::plain(KEY_V), Scope::Any, menu::IDM_FILE_VIEW),
-    // ユーザー定義外部コマンドのランチャー（#867）。`X`（関連付け実行）の対として
-    // 「登録した外部ツールで実行」を `Shift+X` に置く。明示束縛が必須で、無いと shift
-    // フォールバックで `X`（実行）へ落ちる（`Shift+O` / `Shift+D` と同じ事情）。
+    // ユーザー定義外部コマンドのランチャー（#867）。#2585 までは `X`（関連付け実行）の対として
+    // `Shift+X` に置いていた。`Shift`+英字をインクリメンタルサーチへ明け渡したので `Ctrl+U`
+    // （User commands）へ移した——`Ctrl+X` は切り取り（#2587）へ渡す。
     b(
-        Chord::shift(KEY_X),
+        Chord::ctrl(KEY_U),
         Scope::Any,
         menu::IDM_TOOLS_USER_COMMANDS,
     ),
-    // 2 ペインのパス同期（#869）。`Shift+O` は明示束縛が必須で、無いと Shift フォールバックで
-    // `O`（逆方向）へ落ちる。
+    // 2 ペインのパス同期（#869）。逆向きは #2585 で `Shift+O` から `Ctrl+O` へ移した（`O` と対で
+    // 覚えられる）。
     b(
         Chord::plain(KEY_O),
         Scope::Any,
         menu::IDM_PANE_SYNC_TO_OTHER,
     ),
     b(
-        Chord::shift(KEY_O),
+        Chord::ctrl(KEY_O),
         Scope::Any,
         menu::IDM_PANE_SYNC_FROM_OTHER,
     ),
@@ -331,8 +335,10 @@ pub const BINDINGS: &[Binding] = &[
     ),
     // ナビゲーション。
     b(Chord::plain(KEY_L), Scope::Any, menu::IDM_NAV_GOTO),
+    // 登録フォルダー一覧。#2585 で `Shift+L` から `Ctrl+B`（Bookmarks）へ移した。`Ctrl+L` は
+    // アドレスバーへ渡し（#2587）、`Alt+D` は「ディレクトリ(&D)」メニューのニーモニックなので使えない。
     b(
-        Chord::shift(KEY_L),
+        Chord::ctrl(KEY_B),
         Scope::Any,
         menu::IDM_SHOW_REGISTERED_FOLDER_DIALOG,
     ),
@@ -439,13 +445,18 @@ pub const BINDINGS: &[Binding] = &[
     b(Chord::plain(KEY_T), Scope::List, menu::IDM_FILE_TIMESTAMP),
     b(Chord::plain(KEY_P), Scope::List, menu::IDM_FILE_COMPRESS),
     b(Chord::plain(KEY_U), Scope::List, menu::IDM_FILE_EXTRACT),
+    // 登録フォルダーへの転送。#2585 で `Shift+C` / `Shift+M` から移した。`Ctrl+C` はクリップボード
+    // へ渡す（#2587）ので、コピーは `C` と同じ音の `K`（Kopy）。移動は `M` を保つ。
+    //
+    // `List` 専用のまま `Ctrl` レーン（[`intercept_ctrl_in_view`]）に載るので、ツリーで押すと
+    // 横取りされて未束縛の無反応になる（ツリーでの扱いは #2587 で決める）。
     b(
-        Chord::shift(KEY_C),
+        Chord::ctrl(KEY_K),
         Scope::List,
         menu::IDM_TRANSFER_REGISTERED_COPY,
     ),
     b(
-        Chord::shift(KEY_M),
+        Chord::ctrl(KEY_M),
         Scope::List,
         menu::IDM_TRANSFER_REGISTERED_MOVE,
     ),
@@ -453,6 +464,20 @@ pub const BINDINGS: &[Binding] = &[
     b(Chord::plain(KEY_I), Scope::Tree, menu::IDM_TREE_INFO),
     b(Chord::plain(KEY_A), Scope::Tree, menu::IDM_TREE_ATTRIBUTES),
     b(Chord::plain(KEY_T), Scope::Tree, menu::IDM_TREE_TIMESTAMP),
+];
+
+/// #2585 で `Shift` 段から退避した既定束縛の `(新しい chord, 退避前の chord)`。
+///
+/// インクリメンタルサーチの起動修飾を `forward = "Ctrl"` と明示した利用者には新しい chord が
+/// 予約に当たって届かないので、[`merge::build_effective`] が退避前の chord へ戻す（戻し先が予約に
+/// 当たる設定では戻さない）。`Shift+Q`（クラウド管理）は退避ではなく撤去したのでここに無い。
+pub(crate) const LEGACY_SHIFT_FALLBACKS: &[(Chord, Chord)] = &[
+    (Chord::ctrl(KEY_K), Chord::shift(KEY_C)),
+    (Chord::ctrl(KEY_M), Chord::shift(KEY_M)),
+    (Chord::ctrl(KEY_D), Chord::shift(KEY_D)),
+    (Chord::ctrl(KEY_B), Chord::shift(KEY_L)),
+    (Chord::ctrl(KEY_O), Chord::shift(KEY_O)),
+    (Chord::ctrl(KEY_U), Chord::shift(KEY_X)),
 ];
 
 /// #1355 以前に `config.toml` の `[keybindings]` で使えた旧コマンド名。
@@ -649,7 +674,11 @@ pub enum SearchDirection {
 }
 
 /// インクリメンタルサーチの起動修飾キー（#1380）。`[incremental_search]` セクションから
-/// 解決した実効値。既定は正方向 `Ctrl` / 逆方向 `Ctrl+Shift`（従来どおりの挙動）。
+/// 解決した実効値。既定は正方向 `Shift` / 逆方向 `Ctrl+Shift`。
+///
+/// 正方向の既定は #2585 で `Ctrl` から `Shift` へ移した（#2584 の新割当表）。config は書き換えない:
+/// `forward` を書いていない利用者は新しい既定へ移り、`forward = "Ctrl"` と明示した利用者はその
+/// 値のまま `Ctrl`+英字の予約が残る（その場合の退避先は [`LEGACY_SHIFT_FALLBACKS`]）。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct IncrementalSearchKeys {
     /// 正方向（次候補）。`None` は割り当てなし。
@@ -662,8 +691,8 @@ impl Default for IncrementalSearchKeys {
     fn default() -> Self {
         Self {
             forward: Some(Modifiers {
-                ctrl: true,
-                shift: false,
+                ctrl: false,
+                shift: true,
                 alt: false,
             }),
             backward: Some(Modifiers {
@@ -692,7 +721,7 @@ impl IncrementalSearchKeys {
             None => defaults.forward,
             Some(Ok(m)) => m,
             Some(Err(msg)) => {
-                log::warn!("incremental_search.forward: {msg} 既定（Ctrl）へ戻します。");
+                log::warn!("incremental_search.forward: {msg} 既定（Shift）へ戻します。");
                 defaults.forward
             }
         };
@@ -835,8 +864,8 @@ fn is_prefix_in(table: &[Binding], chord: Chord, scope: Scope) -> bool {
 
 /// 二段ストローク `prefix` → `second` に束縛された Command ID を引く（#1351）。
 ///
-/// 2 打目は [`command_for`] と同じ修飾フォールバック（完全一致 → `Shift` 除去 → `Ctrl` 除去 →
-/// 両方除去。`Alt` は外さない）で照合する。`scope` 専用 → `Any` の順（[`lookup_exact`] と同じ優先）。
+/// 2 打目は [`command_for`] と同じ修飾フォールバック（[`relaxations`]: 完全一致 → `Shift` 除去 →
+/// `Ctrl` 除去 → 両方除去。`Alt` は外さず、`Ctrl`+英字は `Ctrl` も外さない）で照合する。`scope` 専用 → `Any` の順（[`lookup_exact`] と同じ優先）。
 pub fn sequence_command(prefix: Chord, second: Chord, scope: Scope) -> Option<usize> {
     sequence_command_in(&table(), prefix, second, scope)
 }
@@ -854,52 +883,19 @@ pub(crate) fn sequence_command_in(
             .find(|b| b.chord == prefix && b.then == Some(then) && b.scope == scope)
             .map(|b| b.command)
     };
+    relaxations(second).find_map(|c| exact(c, scope).or_else(|| exact(c, Scope::Any)))
+}
+
+/// 修飾フォールバックで試す chord の列（[`command_for`] / [`sequence_command`] が共有）。
+///
+/// `完全一致 → Shift を外す → Ctrl を外す → 両方外す` の順。ただし **`Ctrl`+英字は `Ctrl` を外す
+/// 2 段を試さない**（#2585）。`Ctrl`+英字は #2585 までインクリメンタルサーチの予約で、ここへ
+/// 届かなかったので素の英字へ落ちる経路が表に出ていなかった。予約を `Shift` へ移したいま、外すと
+/// 割り当てていない `Ctrl+R` が `R`（名前変更）、`Ctrl+N` が `N`（新規ファイル）として動いてしまう。
+/// 英字以外（`Ctrl+F6` → `F6`、`Ctrl+Delete` → `Delete` など）は従来どおり外す。
+fn relaxations(chord: Chord) -> impl Iterator<Item = Chord> {
+    let keeps_ctrl = chord.ctrl && (0x41..=0x5A).contains(&chord.key);
     [
-        second,
-        Chord {
-            shift: false,
-            ..second
-        },
-        Chord {
-            ctrl: false,
-            ..second
-        },
-        Chord {
-            ctrl: false,
-            shift: false,
-            ..second
-        },
-    ]
-    .into_iter()
-    .find_map(|c| exact(c, scope).or_else(|| exact(c, Scope::Any)))
-}
-
-/// `chord`（フォーカス `scope`）に束縛された Command ID を引く。
-///
-/// 完全一致が無ければ、修飾を段階的に外して再試行する（**修飾フォールバック**）:
-/// `完全一致 → Shift を外す → Ctrl を外す → 両方外す`。これにより旧 dispatch の忠実再現:
-/// - **Shift フォールバック**: `Shift+C/M/L` のような shift 専用束縛は完全一致で先に確定しつつ、
-///   その他のコマンドキー（`K` 等）は shift を無視する。例: `Shift+K` は `K`（新規フォルダー）へ、
-///   ツリーの `Shift+C` は List 専用の登録転送に一致せず `C`（コピー）へ。
-/// - **Ctrl フォールバック**: 旧 dispatch は非英字コマンドキー（`Space/Home/End/Delete/1..4/\`）を
-///   vkey のみで処理し Ctrl を無視していた。`Ctrl+Delete`＝削除・`Ctrl+Space`＝選択トグル・
-///   `Ctrl+1`＝単一ペイン等をそのまま維持する。英字の `Ctrl` 併用は本関数の手前で検索が消費する
-///   ため到達せず、`Ctrl` 専用のタブ操作（`Ctrl+Insert` 等）は完全一致で先に確定するため壊れない。
-///
-/// フォールバックは修飾を**外すだけ**で足さないため、単独キー（`Insert` 単独等）が `Ctrl` 専用束縛
-/// （`Ctrl+Insert`）を誤って引くことはない。
-///
-/// **`Alt` は外さない**（#1037）。外すと `Alt+K` が `K`（新規フォルダー）に化け、メニューバーの
-/// ニーモニック（`Alt`+英字）を全部奪ってしまう。同じ理由で、`Ctrl+Alt`+英字（国際配列の AltGr）が
-/// 素の英字コマンドへ落ちることも無くなる。
-pub fn command_for(chord: Chord, scope: Scope) -> Option<usize> {
-    command_for_in(&table(), chord, scope)
-}
-
-/// [`command_for`] の本体。引く束縛表を明示的に受け取る（テスト・[`init_from_config`] 前の
-/// マージ結果検証で、グローバルな [`RUNTIME`] を触らずに引けるようにするため）。
-fn command_for_in(table: &[Binding], chord: Chord, scope: Scope) -> Option<usize> {
-    let relaxations = [
         chord,
         Chord {
             shift: false,
@@ -914,10 +910,41 @@ fn command_for_in(table: &[Binding], chord: Chord, scope: Scope) -> Option<usize
             shift: false,
             ..chord
         },
-    ];
-    relaxations
-        .into_iter()
-        .find_map(|c| lookup_exact(table, c, scope))
+    ]
+    .into_iter()
+    .enumerate()
+    .filter(move |&(i, _)| !keeps_ctrl || i < 2)
+    .map(|(_, c)| c)
+}
+
+/// `chord`（フォーカス `scope`）に束縛された Command ID を引く。
+///
+/// 完全一致が無ければ、修飾を段階的に外して再試行する（**修飾フォールバック**）:
+/// `完全一致 → Shift を外す → Ctrl を外す → 両方外す`。これにより旧 dispatch の忠実再現:
+/// - **Shift フォールバック**: `Shift+Home`・`Shift+Delete` のような shift 専用束縛は完全一致で先に
+///   確定しつつ、その他のコマンドキー（`F5` 等）は shift を無視する。例: `Shift+F5` は `F5`（更新）へ。
+///   `Shift`+英字は既定ではインクリメンタルサーチが本関数の手前で消費するので届かない（#2585。
+///   それまでは `Shift+K` が `K` の新規フォルダーへ落ちていた）。
+/// - **Ctrl フォールバック**: 旧 dispatch は非英字コマンドキー（`Space/Home/End/Delete/1..4/\`）を
+///   vkey のみで処理し Ctrl を無視していた。`Ctrl+Delete`＝削除・`Ctrl+Space`＝選択トグル・
+///   `Ctrl+1`＝単一ペイン等をそのまま維持する。`Ctrl` 専用のタブ操作（`Ctrl+Insert` 等）は完全一致で
+///   先に確定するため壊れない。**`Ctrl`+英字だけは外さない**（#2585、[`relaxations`]）——割り当てて
+///   いなければ何もしない。
+///
+/// フォールバックは修飾を**外すだけ**で足さないため、単独キー（`Insert` 単独等）が `Ctrl` 専用束縛
+/// （`Ctrl+Insert`）を誤って引くことはない。
+///
+/// **`Alt` は外さない**（#1037）。外すと `Alt+K` が `K`（新規フォルダー）に化け、メニューバーの
+/// ニーモニック（`Alt`+英字）を全部奪ってしまう。同じ理由で、`Ctrl+Alt`+英字（国際配列の AltGr）が
+/// 素の英字コマンドへ落ちることも無くなる。
+pub fn command_for(chord: Chord, scope: Scope) -> Option<usize> {
+    command_for_in(&table(), chord, scope)
+}
+
+/// [`command_for`] の本体。引く束縛表を明示的に受け取る（テスト・[`init_from_config`] 前の
+/// マージ結果検証で、グローバルな [`RUNTIME`] を触らずに引けるようにするため）。
+fn command_for_in(table: &[Binding], chord: Chord, scope: Scope) -> Option<usize> {
+    relaxations(chord).find_map(|c| lookup_exact(table, c, scope))
 }
 
 /// このキーをリスト / ツリービューのフォーカス時に横取り（コントロール既定を抑止して dispatch へ
@@ -2357,11 +2384,21 @@ mod tests {
             shift: true,
             alt: false,
         };
+        let shift = Modifiers {
+            ctrl: false,
+            shift: true,
+            alt: false,
+        };
 
-        // 未設定（セクションごと無い）→ 既定。
+        // 未設定（セクションごと無い）→ 既定。正方向は #2585 で `Ctrl` から `Shift` へ移った。
         let defaults = IncrementalSearchKeys::from_config(&AppConfig::default());
-        assert_eq!(defaults.forward, Some(ctrl));
+        assert_eq!(defaults.forward, Some(shift));
         assert_eq!(defaults.backward, Some(ctrl_shift));
+
+        // `forward = "Ctrl"` を明示した利用者は、新しい既定へ移さずその値を尊重する（#2585）。
+        let explicit_ctrl = IncrementalSearchKeys::from_config(&isearch_cfg(Some("Ctrl"), None));
+        assert_eq!(explicit_ctrl.forward, Some(ctrl));
+        assert_eq!(explicit_ctrl.backward, Some(ctrl_shift));
 
         // forward/backward が None（セクションはあるが値なし）→ それぞれ既定。
         let both_unset = IncrementalSearchKeys::from_config(&isearch_cfg(None, None));
@@ -2393,10 +2430,15 @@ mod tests {
         assert_eq!(both_none.forward, None);
         assert_eq!(both_none.backward, None);
 
-        // direction: Ctrl と Ctrl+Shift を取り違えない。英字以外は None。
+        // direction: Shift と Ctrl+Shift を取り違えない。英字以外は None。
+        assert_eq!(
+            defaults.direction(Chord::shift(KEY_F)),
+            Some(SearchDirection::Forward)
+        );
         assert_eq!(
             defaults.direction(Chord::ctrl(KEY_F)),
-            Some(SearchDirection::Forward)
+            None,
+            "既定では Ctrl+英字は起動キーでない（#2585）"
         );
         assert_eq!(
             defaults.direction(Chord {
@@ -2409,7 +2451,7 @@ mod tests {
         );
         // Ctrl+Alt（AltGr 帯）は forward の完全一致にならない。
         assert_eq!(
-            defaults.direction(Chord {
+            explicit_ctrl.direction(Chord {
                 key: KEY_F,
                 ctrl: true,
                 shift: false,
@@ -2418,7 +2460,65 @@ mod tests {
             None
         );
         use windows::Win32::UI::Input::KeyboardAndMouse::VK_F4;
-        assert_eq!(defaults.direction(Chord::ctrl(VK_F4.0)), None);
+        assert_eq!(defaults.direction(Chord::shift(VK_F4.0)), None);
+        assert_eq!(explicit_ctrl.direction(Chord::ctrl(VK_F4.0)), None);
+    }
+
+    /// 割り当てていない `Ctrl`+英字は素の英字のコマンドへ落ちない（#2585）。
+    ///
+    /// `Ctrl`+英字はインクリメンタルサーチの予約だったので、修飾フォールバックの `Ctrl` を外す段は
+    /// 英字に対して一度も走っていなかった。予約が外れたいま、ここが緩むと `Ctrl+R` で名前変更、
+    /// `Ctrl+N` で新規ファイルが走る。2 打目（[`sequence_command_in`]）も同じ列を通る。
+    /// 対照として、英字以外の `Ctrl` フォールバック（`Ctrl+F6` → `F6`）と、`Shift` だけを外す段
+    /// （`Ctrl+Shift+K` → `Ctrl+K`）は残ることも見る。
+    #[test]
+    fn ctrl_alpha_does_not_fall_back_to_plain_letter() {
+        for (key, plain_command) in [
+            (KEY_R, menu::IDM_EDIT_RENAME),
+            (KEY_N, menu::IDM_FILE_NEW),
+            (KEY_C, menu::IDM_EDIT_COPY),
+        ] {
+            assert_eq!(
+                command_for_in(BINDINGS, Chord::plain(key), Scope::List),
+                Some(plain_command),
+                "前提: 素の英字には既定束縛がある"
+            );
+            for scope in [Scope::List, Scope::Tree] {
+                assert_eq!(
+                    command_for_in(BINDINGS, Chord::ctrl(key), scope),
+                    None,
+                    "Ctrl+{} が素の英字のコマンドへ落ちた（{scope:?}）",
+                    char::from(key as u8)
+                );
+            }
+        }
+        assert_eq!(
+            command_for_in(BINDINGS, Chord::ctrl(VK_F6.0), Scope::List),
+            Some(menu::IDM_PANE_FOCUS_OTHER),
+            "英字以外の Ctrl フォールバックは残す"
+        );
+        assert_eq!(
+            command_for_in(BINDINGS, Chord::ctrl_shift(KEY_K), Scope::List),
+            Some(menu::IDM_TRANSFER_REGISTERED_COPY),
+            "Shift を外す段は Ctrl+英字でも残す（Ctrl+Shift+K → Ctrl+K）"
+        );
+
+        // 2 打目も同じ規則。`"Shift+F1 R" = rename` を書いた表で `Shift+F1` → `Ctrl+R` は引かない。
+        let prefix = Chord::shift(VK_F1.0);
+        let mut table = BINDINGS.to_vec();
+        table.push(Binding {
+            then: Some(Chord::plain(KEY_R)),
+            ..b(prefix, Scope::Any, menu::IDM_EDIT_RENAME)
+        });
+        assert_eq!(
+            sequence_command_in(&table, prefix, Chord::plain(KEY_R), Scope::List),
+            Some(menu::IDM_EDIT_RENAME)
+        );
+        assert_eq!(
+            sequence_command_in(&table, prefix, Chord::ctrl(KEY_R), Scope::List),
+            None,
+            "2 打目の Ctrl+R が R へ落ちた"
+        );
     }
 
     /// 既定表の各束縛は、そのコマンドがレジストリで宣言している scope と一致する（#1530）。

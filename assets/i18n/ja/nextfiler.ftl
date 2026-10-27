@@ -1009,7 +1009,6 @@ shortcut-special-isearch-mark-all = 一致する項目をすべてマーク
 shortcut-special-isearch-match-mode = 前方一致 / 部分一致を切り替え
 shortcut-special-isearch-marked-only = マークした項目だけを対象にする（切り替え）
 shortcut-scope-isearch = インクリメンタルサーチ中
-shortcut-special-cloud-manage = クラウド接続の管理
 shortcut-special-exit-confirm = 終了確認ダイアログを表示
 shortcut-special-word-delete = 直前のパスセグメントを削除
 
