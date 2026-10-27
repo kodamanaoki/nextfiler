@@ -1409,6 +1409,55 @@ mod tests {
         );
     }
 
+    /// `forward = "Ctrl"` を明示した利用者には、#2587 で配った `Ctrl`+英字 10 個も予約に当たって
+    /// 外れ、どこへも戻らない（退避ではなく新設なので戻し先が無い）。`Ctrl+Z` / `Ctrl+Y` も外れるので、
+    /// この利用者の取り消し / やり直しはメニューとパレットからになる（`Z` / `Y` は #2586 で外した）。
+    ///
+    /// 落ちるのは、10 個のどれかを [`super::super::LEGACY_SHIFT_FALLBACKS`] へ載せて `Shift` 段へ
+    /// 戻してしまう（`Shift`+英字は予約でないこの設定では効いてしまう）か、予約の除去が漏れたとき。
+    #[test]
+    fn explicit_ctrl_forward_drops_a4_defaults_without_fallback() {
+        const A4: [u16; 10] = [
+            KEY_A, KEY_C, KEY_F, KEY_L, KEY_T, KEY_V, KEY_W, KEY_X, KEY_Y, KEY_Z,
+        ];
+        let defaults = build_effective(&AppConfig::default());
+        let table = build_effective(&config_with_isearch_forward("Ctrl", &[]));
+        for key in A4 {
+            let name = char::from(key as u8);
+            let Some(command) = defaults
+                .iter()
+                .find(|b| b.chord == Chord::ctrl(key))
+                .map(|b| b.command)
+            else {
+                panic!("前提: Ctrl+{name} は既定の実効表にある");
+            };
+            assert!(
+                !table.iter().any(|b| b.chord == Chord::ctrl(key)),
+                "Ctrl+{name} は Ctrl 起動修飾の予約帯なので外れているべき"
+            );
+            // そのコマンドが持つ chord は、既定表にもともとあった Ctrl+英字以外のもの
+            // （`Ctrl+T` の `new-tab` なら `Ctrl+Insert`）だけ。どこかへ戻っていれば増えている。
+            let kept = |t: &[Binding]| -> Vec<Chord> {
+                t.iter()
+                    .filter(|b| b.command == command)
+                    .map(|b| b.chord)
+                    .filter(|c| !(c.ctrl && !c.shift && !c.alt && A4.contains(&c.key)))
+                    .collect()
+            };
+            assert_eq!(
+                kept(&table),
+                kept(&defaults),
+                "Ctrl+{name} のコマンドが別の chord へ戻っている"
+            );
+        }
+        for command in [menu::IDM_EDIT_UNDO, menu::IDM_EDIT_REDO] {
+            assert!(
+                !table.iter().any(|b| b.command == command),
+                "forward = \"Ctrl\" では取り消し / やり直しのキーは無い"
+            );
+        }
+    }
+
     /// 起動修飾を `Alt` にした利用者には `Ctrl` も `Shift` も予約でないので、退避先の `Ctrl`+英字が
     /// そのまま効き、旧 `Shift` 段は戻さない（1 コマンドに 2 キーを占めさせない）。
     #[test]

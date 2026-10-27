@@ -312,7 +312,7 @@ mod tests {
             ),
             // --- インクリメンタルサーチ（Shift+英字 / 検索中の英字）---
             (
-                KEY_F,
+                KEY_J,
                 true,
                 false,
                 Outcome::Swallow,

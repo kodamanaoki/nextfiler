@@ -256,8 +256,16 @@ pub const BINDINGS: &[Binding] = &[
         menu::IDM_TOGGLE_REGISTERED_FOLDER,
     ),
     b(Chord::plain(KEY_CARET), Scope::Any, menu::IDM_PIN_FOLDER),
-    // 取り消し / やり直しはかつて単押しの `Z` / `Y` だった。誤打で Undo が走るのを避けるため外し
-    // （#2586）、`Ctrl+Z` / `Ctrl+Y` へ一本化する（#2587）。
+    // 取り消し / やり直し。かつては単押しの `Z` / `Y` だったが、誤打で Undo が走るのを避けるため
+    // 外し（#2586）、`Ctrl+Z` / `Ctrl+Y` へ一本化した（#2587）。
+    b(Chord::ctrl(KEY_Z), Scope::Any, menu::IDM_EDIT_UNDO),
+    b(Chord::ctrl(KEY_Y), Scope::Any, menu::IDM_EDIT_REDO),
+    // OS クリップボードとの受け渡し（#872 / #873。キーは #2587）。ペイン間転送の `C` / `M` とは
+    // 別動作で、Explorer と同じ文字を当てる。コピー / 切り取りは `FollowsFocus`（ツリーでは
+    // 選んだノードが対象）、貼り付けの宛先はメニューと同じくアクティブペインのカレント。
+    b(Chord::ctrl(KEY_C), Scope::Any, menu::IDM_CLIPBOARD_COPY),
+    b(Chord::ctrl(KEY_X), Scope::Any, menu::IDM_CLIPBOARD_CUT),
+    b(Chord::ctrl(KEY_V), Scope::Any, menu::IDM_CLIPBOARD_PASTE),
     // 登録ビューアーで開く（#855）。FD / あふ流の `V` = View。`X`（関連付け実行）・`E`（編集）
     // とは独立した閲覧専用アプリの枠で、対象はフォーカス中の単一ファイル。
     //
@@ -335,6 +343,11 @@ pub const BINDINGS: &[Binding] = &[
     ),
     // ナビゲーション。
     b(Chord::plain(KEY_L), Scope::Any, menu::IDM_NAV_GOTO),
+    // アドレスバーへのフォーカス（#2587）。#1526 で `4` を外したとき「代替キーは別途検討」と
+    // していた分で、ブラウザー / Explorer と同じ `Ctrl+L`。
+    b(Chord::ctrl(KEY_L), Scope::Any, menu::IDM_OMNIBAR_EDIT),
+    // 検索モード（#2587）。`S` は残し、Explorer / ブラウザーと同じ `Ctrl+F` を 2 本目の入口にする。
+    b(Chord::ctrl(KEY_F), Scope::Any, menu::IDM_OMNIBAR_SEARCH),
     // 登録フォルダー一覧。#2585 で `Shift+L` から `Ctrl+B`（Bookmarks）へ移した。`Ctrl+L` は
     // アドレスバーへ渡し（#2587）、`Alt+D` は「ディレクトリ(&D)」メニューのニーモニックなので使えない。
     b(
@@ -376,6 +389,10 @@ pub const BINDINGS: &[Binding] = &[
     b(Chord::ctrl(VK_F4.0), Scope::Any, menu::IDM_TAB_CLOSE),
     b(Chord::ctrl(VK_PRIOR.0), Scope::Any, menu::IDM_TAB_PREV),
     b(Chord::ctrl(VK_NEXT.0), Scope::Any, menu::IDM_TAB_NEXT),
+    // 慣習の文字が空いているので 2 本目の入口として足す（#2587）。`Ctrl+Insert` / `Ctrl+F4` は残す。
+    // `GlobalKeyHandler` の横取りは上の 4 キーだけで、こちらは一覧 / ツリーの `Ctrl` レーンで届く。
+    b(Chord::ctrl(KEY_T), Scope::Any, menu::IDM_TAB_NEW),
+    b(Chord::ctrl(KEY_W), Scope::Any, menu::IDM_TAB_CLOSE),
     // タブ一覧ポップアップ（#1392）。履歴の一覧（`Alt+↓`、#1389）と対の位置づけで、こちらは
     // `Ctrl+↓`。
     //
@@ -439,6 +456,10 @@ pub const BINDINGS: &[Binding] = &[
     // からは `mark-pattern-toggle` / `compare-mark` として割り当て直せる（#1530）。
     b(Chord::plain(KEY_G), Scope::List, menu::IDM_MARK_PATTERN),
     b(Chord::shift(VK_HOME.0), Scope::List, menu::IDM_MARK_INVERT),
+    // すべて選択（#2587）。`Home`（全マークのトグル）は残し、トグルしない方を `Ctrl+A` に置く。
+    // `List` 専用にするのは、実行先が常にアクティブペインの一覧を全選択するため——ツリーで押すと
+    // 見えていない一覧の選択だけが変わる。ツリーでは `Ctrl` レーンに横取りされて何もしない。
+    b(Chord::ctrl(KEY_A), Scope::List, menu::IDM_EDIT_SELECT_ALL),
     b(Chord::plain(KEY_E), Scope::List, menu::IDM_FILE_EDIT),
     b(Chord::plain(KEY_I), Scope::List, menu::IDM_FILE_INFO),
     b(Chord::plain(KEY_A), Scope::List, menu::IDM_FILE_PROPERTIES),
@@ -449,7 +470,8 @@ pub const BINDINGS: &[Binding] = &[
     // へ渡す（#2587）ので、コピーは `C` と同じ音の `K`（Kopy）。移動は `M` を保つ。
     //
     // `List` 専用のまま `Ctrl` レーン（[`intercept_ctrl_in_view`]）に載るので、ツリーで押すと
-    // 横取りされて未束縛の無反応になる（ツリーでの扱いは #2587 で決める）。
+    // 横取りされて未束縛の無反応になる。#2587 でこのままと決めた——コマンド自体が `List` 専用で、
+    // ツリーのノードを登録フォルダーへ送る入口は持たない。
     b(
         Chord::ctrl(KEY_K),
         Scope::List,
@@ -1590,16 +1612,21 @@ mod tests {
         }
     }
 
-    /// アドレスバーへのフォーカスは #1526 で既定キー `4` を手放した。
+    /// アドレスバーへのフォーカスは #1526 で既定キー `4` を手放し、#2587 で `Ctrl+L` を得た。
     ///
-    /// 代替の到達手段は `Tab` 巡回（#1532）とコマンドパレット。パレット掲載は
-    /// `focus_address_bar_is_in_the_palette`（`command_registry`）が別途固定する——ここで
-    /// 束縛だけ外してパレットを開け忘れると、キーボードからの入口が消える。
+    /// `4` は空きのまま戻さない（表示モードの `1`〜`3` と意味が揃わない）。`Tab` 巡回（#1532）と
+    /// コマンドパレット（`focus_address_bar_is_in_the_palette` が固定）の入口も残る。
     #[test]
-    fn focus_address_bar_has_no_default_binding() {
-        assert!(
-            !BINDINGS.iter().any(|b| b.command == menu::IDM_OMNIBAR_EDIT),
-            "focus-address-bar に既定キーが復活している"
+    fn focus_address_bar_is_ctrl_l_not_four() {
+        let chords: Vec<Chord> = BINDINGS
+            .iter()
+            .filter(|b| b.command == menu::IDM_OMNIBAR_EDIT)
+            .map(|b| b.chord)
+            .collect();
+        assert_eq!(
+            chords,
+            vec![Chord::ctrl(KEY_L)],
+            "focus-address-bar の既定キーは Ctrl+L だけ"
         );
         // `4` は両 scope で未束縛。表示モードの `1`〜`3` は残る。
         for scope in [Scope::List, Scope::Tree] {
@@ -2197,7 +2224,7 @@ mod tests {
             assert!(intercept_alt_in_view(key, Scope::List));
         }
         // 未割当キーはどのレーンにも載らない。
-        assert!(!intercept_ctrl_in_view(KEY_W, Scope::List));
+        assert!(!intercept_ctrl_in_view(KEY_J, Scope::List));
         // `End` は #1390 で `Ctrl+End`（末尾へのカーソルジャンプ）が付いたため、Ctrl レーンは
         // true に変わった。単押し `End` は素通しのまま（コントロール既定の末尾移動、#1525）。
         assert!(intercept_ctrl_in_view(VK_END.0, Scope::List));
@@ -2416,6 +2443,65 @@ mod tests {
         }
     }
 
+    /// #2584 の新割当表 §4（#2587）の `Ctrl`+英字 10 個が、一覧とツリーのそれぞれで表どおりの
+    /// コマンドを引き、`Ctrl` レーンで横取りされる。
+    ///
+    /// 落ちるのは、コマンドの取り違え・scope の付け間違い（`Ctrl+A` を `Any` にするとツリーで
+    /// 見えない一覧を全選択する。`Ctrl+C` を `List` にするとツリーのノードをコピーできない）・
+    /// 行の削除のいずれか。
+    #[test]
+    fn a4_ctrl_alpha_defaults_follow_the_2584_table() {
+        // (key, 一覧で引くコマンド, ツリーで引くコマンド)
+        let cases: &[(u16, usize, Option<usize>)] = &[
+            (
+                KEY_C,
+                menu::IDM_CLIPBOARD_COPY,
+                Some(menu::IDM_CLIPBOARD_COPY),
+            ),
+            (
+                KEY_X,
+                menu::IDM_CLIPBOARD_CUT,
+                Some(menu::IDM_CLIPBOARD_CUT),
+            ),
+            (
+                KEY_V,
+                menu::IDM_CLIPBOARD_PASTE,
+                Some(menu::IDM_CLIPBOARD_PASTE),
+            ),
+            (KEY_Z, menu::IDM_EDIT_UNDO, Some(menu::IDM_EDIT_UNDO)),
+            (KEY_Y, menu::IDM_EDIT_REDO, Some(menu::IDM_EDIT_REDO)),
+            (KEY_A, menu::IDM_EDIT_SELECT_ALL, None),
+            (KEY_L, menu::IDM_OMNIBAR_EDIT, Some(menu::IDM_OMNIBAR_EDIT)),
+            (KEY_T, menu::IDM_TAB_NEW, Some(menu::IDM_TAB_NEW)),
+            (KEY_W, menu::IDM_TAB_CLOSE, Some(menu::IDM_TAB_CLOSE)),
+            (
+                KEY_F,
+                menu::IDM_OMNIBAR_SEARCH,
+                Some(menu::IDM_OMNIBAR_SEARCH),
+            ),
+        ];
+        for &(key, list, tree) in cases {
+            let chord = Chord::ctrl(key);
+            let name = char::from(key as u8);
+            assert_eq!(
+                command_for_in(BINDINGS, chord, Scope::List),
+                Some(list),
+                "一覧の Ctrl+{name}"
+            );
+            assert_eq!(
+                command_for_in(BINDINGS, chord, Scope::Tree),
+                tree,
+                "ツリーの Ctrl+{name}"
+            );
+            for scope in [Scope::List, Scope::Tree] {
+                assert!(
+                    intercept_ctrl_in_view_of(BINDINGS, key, scope),
+                    "Ctrl+{name} が {scope:?} の Ctrl レーンで横取りされない"
+                );
+            }
+        }
+    }
+
     /// #1380: `IncrementalSearchKeys::from_config` の既定・不正値フォールバック・衝突解決、
     /// および `direction` の判定条件（英字のみ・修飾完全一致）。
     #[test]
@@ -2549,7 +2635,7 @@ mod tests {
         for (key, plain_command) in [
             (KEY_R, menu::IDM_EDIT_RENAME),
             (KEY_N, menu::IDM_FILE_NEW),
-            (KEY_C, menu::IDM_EDIT_COPY),
+            (KEY_E, menu::IDM_FILE_EDIT),
         ] {
             assert_eq!(
                 command_for_in(BINDINGS, Chord::plain(key), Scope::List),
@@ -2646,7 +2732,6 @@ mod tests {
         for name in [
             "batch-rename",
             "toggle-hidden",
-            "select-all",
             "go-up",
             "copy-parent-path",
             "about",
@@ -3434,19 +3519,24 @@ mod tests {
             }
         }
 
-        /// `Ctrl`+英字のうち割り当てられる（`Free` か `Fallback`）のは 20 個（26 − 既定束縛 6 個）。
+        /// `Ctrl`+英字のうち割り当てられる（`Free` か `Fallback`）のは 10 個（26 − 既定束縛 16 個）で、
+        /// その顔ぶれは #2584 の新割当表 §4 が「配らない」とした `E G H I J N P Q R S` と一致する。
         ///
-        /// 既定束縛の 6 個は退避した `Ctrl+K`/`M`/`D`/`B`/`O`/`U`（#2585）。表 1 と表 2 に分かれて
+        /// 既定束縛の 16 個は、退避した `Ctrl+K`/`M`/`D`/`B`/`O`/`U`（#2585）と、高頻度コマンドへ
+        /// 配った `Ctrl+A`/`C`/`F`/`L`/`T`/`V`/`W`/`X`/`Y`/`Z`（#2587）。表 1 と表 2 に分かれて
         /// 載るので、どちらか片方だけを見ていると数が変わったことに気付けない。keyboard.md の
         /// 本文もこの数を書く。（かつての「`Shift`+英字は 18 個」は、`Shift`+英字が全部予約に
         /// なったので前提ごと消えた。）
         #[test]
-        fn twenty_ctrl_alpha_chords_remain_assignable() {
-            let assignable = (0x41..=0x5Au16)
-                .map(Chord::ctrl)
-                .filter(|&c| matches!(classify(c), Class::Free | Class::Fallback))
-                .count();
-            assert_eq!(assignable, 20, "Ctrl+英字の割当可能数が変わった");
+        fn ten_ctrl_alpha_chords_remain_assignable() {
+            let assignable: String = (0x41..=0x5Au16)
+                .filter(|&k| matches!(classify(Chord::ctrl(k)), Class::Free | Class::Fallback))
+                .map(|k| char::from(k as u8))
+                .collect();
+            assert_eq!(
+                assignable, "EGHIJNPQRS",
+                "Ctrl+英字の空きが #2584 の新割当表と違う"
+            );
             // Shift+英字は 26 文字とも予約。
             assert!(
                 (0x41..=0x5Au16)

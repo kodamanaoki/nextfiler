@@ -300,7 +300,7 @@ mod tests {
             ),
             // --- インクリメンタルサーチ ---
             (
-                KEY_F,
+                KEY_J,
                 true,
                 false,
                 Outcome::PassThrough,
