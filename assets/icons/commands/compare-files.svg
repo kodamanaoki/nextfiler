@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1" stroke-linecap="round" stroke-linejoin="round">
   <!-- 差分ツールで比較: 左右に並んだ 2 枚の文書 -->
-  <path d="M1.5 13.5v-11h3.5l2 2v9z"/>
-  <path d="M8.5 13.5v-11h3.5l2 2v9z"/>
-  <path d="M3 7.5h2.5 M3 10h2.5 M10 7.5h2.5 M10 10h2.5"/>
+  <path d="M1.5 13.5v-11h4l2 2v9z"/>
+  <path d="M8.5 13.5v-11h4l2 2v9z"/>
+  <path d="M3.5 7.5h2.5 M3.5 10.5h2.5 M10.5 7.5h2.5 M10.5 10.5h2.5"/>
 </svg>

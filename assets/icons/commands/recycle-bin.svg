@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1" stroke-linecap="round" stroke-linejoin="round">
   <!-- ごみ箱を開く: 箱＋循環矢印（削除のごみ箱と見分ける） -->
-  <path d="M2.5 3.5h9 M3.5 3.5l.8 10.5c.05.6.5 1 1 1h3.4c.5 0 .95-.4 1-1l.8-10.5"/>
-  <path d="M9 7.5a2 2 0 1 0 .6 2.8 M9.5 6v1.9H7.6"/>
+  <path d="M2.5 3.5h9 M3.5 3.5l.8 10c.05.6.5 1 1 1h3.4c.5 0 .95-.4 1-1l.8-10"/>
+  <path d="M9 7.5a2 2 0 1 0 .6 2.8 M9.5 5.5v2H7.5"/>
 </svg>

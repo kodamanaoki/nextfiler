@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1" stroke-linecap="round" stroke-linejoin="round">
   <!-- フィルターの保持を切り替え: 漏斗＋ピン -->
-  <path d="M1.5 2.5h9l-3.5 4.5v5l-2 1.5V7z"/>
+  <path d="M1.5 2.5h9l-3 4.5v5l-2 1.5V7z"/>
   <path d="M11.5 7.5h2v3h-2z M10 10.5h5 M12.5 10.5v4.5"/>
 </svg>

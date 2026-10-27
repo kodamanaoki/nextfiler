@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1" stroke-linecap="round" stroke-linejoin="round">
   <!-- デュアルペイン表示: 離れた左右 2 枚のパネル（1 ペインと対） -->
-  <path d="M1.5 2.5h5v11h-5z M1.5 5h5"/>
-  <path d="M9.5 2.5h5v11h-5z M9.5 5h5"/>
+  <path d="M1.5 2.5h5v11h-5z M1.5 5.5h5"/>
+  <path d="M9.5 2.5h5v11h-5z M9.5 5.5h5"/>
 </svg>

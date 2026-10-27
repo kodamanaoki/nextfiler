@@ -961,28 +961,50 @@ mod tests {
         let (dib, bits) = unsafe { draw_glyph_dib(glyph::SPLIT, canvas, glyph_px) }
             .expect("custom icon must draw");
         let px = unsafe { std::slice::from_raw_parts(bits, (canvas * canvas * 4) as usize) };
-        let (mut min, mut max) = (canvas, -1);
+        // 線のある画素の外接矩形を、軸ごとに (min, max) で取る。
+        let (mut xs, mut ys) = ((canvas, -1), (canvas, -1));
         for (i, p) in px.as_chunks::<4>().0.iter().enumerate() {
             if p[0] > 0 {
                 let (x, y) = (i as i32 % canvas, i as i32 / canvas);
-                min = min.min(x).min(y);
-                max = max.max(x).max(y);
+                xs = (xs.0.min(x), xs.1.max(x));
+                ys = (ys.0.min(y), ys.1.max(y));
             }
         }
         unsafe {
             let _ = DeleteObject(HGDIOBJ(dib.0));
         }
         let offset = (canvas - glyph_px) / 2;
-        assert!(max >= 0, "何も描かれていない");
-        assert!(
-            min >= offset && max < offset + glyph_px,
-            "絵が中央の {glyph_px}px 四方からはみ出す (min={min}, max={max})"
-        );
-        // 引き伸ばしていないこと（絵が推奨サイズの枠のほぼ全体に及ぶ）も確かめる。
-        assert!(
-            max - min >= glyph_px / 2,
-            "絵が小さすぎる (min={min}, max={max})"
-        );
+        assert!(xs.1 >= 0, "何も描かれていない");
+        for (axis, (min, max)) in [("x", xs), ("y", ys)] {
+            // 引き伸ばしていない・偏っていないこと（中央の推奨サイズの枠に収まる）。
+            assert!(
+                min >= offset && max < offset + glyph_px,
+                "{axis} 方向に絵が中央の {glyph_px}px 四方からはみ出す (min={min}, max={max})"
+            );
+            // 縮んで描かれていないこと（絵が推奨サイズの枠の半分以上に及ぶ）。
+            assert!(
+                max - min >= glyph_px / 2,
+                "{axis} 方向に絵が小さすぎる (min={min}, max={max})"
+            );
+        }
+    }
+
+    /// 独自アイコンの名札が、搭載されているアイコンフォントのどちらにも無いこと（#2607）。
+    ///
+    /// [`CUSTOM_RANGE`] は両フォントの空き帯として選んだ。フォントが同じ番号にグリフを持つと、
+    /// その番号のフォントグリフを使おうとした箇所が黙って SVG の絵にすり替わる。搭載されていない
+    /// フォントは測れないので飛ばす。
+    #[test]
+    fn custom_icon_codepoints_are_absent_from_icon_fonts() {
+        for face in [FLUENT_FACE, MDL2_FACE] {
+            for (cp, _) in CUSTOM_ICONS {
+                assert_ne!(
+                    face_has_glyph(face, *cp),
+                    Some(true),
+                    "{face} が独自アイコンの名札 U+{cp:04X} にグリフを持つ"
+                );
+            }
+        }
     }
 
     /// 独自アイコンの `HICON` が指定色で塗られること（#2607）。テーマ色・無効色・ハイコントラスト

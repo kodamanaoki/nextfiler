@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1" stroke-linecap="round" stroke-linejoin="round">
   <!-- ファイルの結合: 継ぎ目の残る 1 枚の文書（分割と対） -->
   <path d="M3.5 14.5v-13h6l3 3v10z"/>
-  <path d="M3.5 7.5h9 M3.5 11h9"/>
-  <path d="M1.5 7.5h1 M1.5 11h1 M13.5 7.5h1 M13.5 11h1"/>
+  <path d="M3.5 7.5h9 M3.5 11.5h9"/>
+  <path d="M1.5 7.5h1 M1.5 11.5h1 M13.5 7.5h1 M13.5 11.5h1"/>
 </svg>
