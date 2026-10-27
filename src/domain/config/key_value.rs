@@ -53,6 +53,10 @@ pub fn get<'a>(root: &'a toml::Value, key: &str) -> Option<&'a toml::Value> {
 /// `config` の `key` を `value` に差し替えた [`AppConfig`] を返す。`None` はキーを取り除く
 /// （＝未設定に戻す。既定値はアクセサーが決める）。
 ///
+/// 往復は TOML を経由するので、**TOML に書かれないフィールドは戻り値で `None` になる**
+/// （`#[serde(skip_serializing)]` の `google_drive.client_secret` / `box.client_secret`。どちらも
+/// DPAPI 側が持つ値で、保存する TOML にも元から出ない）。戻り値を保存以外に使うときは注意。
+///
 /// 取り除いた結果、途中の表が空になっても表は残す——空の `[network]` は `None` の節と同じに
 /// 読める（各節の struct は `Default`）ので害が無く、残した方が他のキーの並びを動かさない。
 pub fn set(

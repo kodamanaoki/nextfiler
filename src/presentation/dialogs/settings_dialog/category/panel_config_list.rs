@@ -41,7 +41,7 @@ use crate::presentation::dialogs::settings_dialog::panel::{
 
 use super::CATEGORIES;
 use super::config_catalog::{ConfigKeySpec, KeyKind};
-use draft::{ConfigDraft, State, candidates, hint, is_read_only, parse_input};
+use draft::{ConfigDraft, State, candidates, hint, is_read_only, parse_edit};
 
 // コントロール id はダイアログ全体で一意にする（#855）。3702 番までが使用中。
 pub const ID_CL_FILTER_LABEL: i32 = 3710;
@@ -501,8 +501,8 @@ impl ConfigListPanel {
         let Some(text) = self.input_text(spec) else {
             return;
         };
-        let result = parse_input(spec, &text)
-            .and_then(|value| self.draft.borrow_mut().apply(spec.key, Some(value)));
+        let result = parse_edit(spec, &text)
+            .and_then(|value| self.draft.borrow_mut().apply(spec.key, value));
         self.finish(spec, result);
     }
 
@@ -543,8 +543,8 @@ impl SettingsPanel for ConfigListPanel {
             && let Some(spec) = self.selected_spec()
             && let Some(text) = self.input_text(spec)
         {
-            let result = parse_input(spec, &text)
-                .and_then(|value| self.draft.borrow_mut().apply(spec.key, Some(value)));
+            let result = parse_edit(spec, &text)
+                .and_then(|value| self.draft.borrow_mut().apply(spec.key, value));
             if let Err(rejection) = result {
                 log::warn!(
                     "設定一覧: 適用していない '{}' の入力を受け付けませんでした: {rejection:?}",

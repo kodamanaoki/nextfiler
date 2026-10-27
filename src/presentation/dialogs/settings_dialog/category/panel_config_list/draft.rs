@@ -127,6 +127,19 @@ pub fn parse_input(spec: &ConfigKeySpec, text: &str) -> Result<toml::Value, Reje
     }
 }
 
+/// 入力欄の文字列を、[`ConfigDraft::apply`] へ渡す値にする。文字列のキーで欄が空なら `None`
+/// （＝［既定に戻す］）。
+///
+/// 空文字を `key = ""` として書くと、空を既定へ戻さない解釈側（`dropbox.client_id` など）で
+/// 既定の値が空に置き換わって壊れる。しかも一覧では値の列が空に見えるだけで気付けない。
+/// 未設定の文字列のキーは空の欄で開くので、打って消しただけでもここへ来る。
+pub fn parse_edit(spec: &ConfigKeySpec, text: &str) -> Result<Option<toml::Value>, Reject> {
+    if spec.kind == KeyKind::Str && text.is_empty() {
+        return Ok(None);
+    }
+    parse_input(spec, text).map(Some)
+}
+
 /// 入力した値の正規の文字列（`ConfigKeySpec::effective` と突き合わせる形）。
 fn canonical(value: &toml::Value) -> Option<String> {
     match value {
@@ -294,6 +307,17 @@ impl ConfigDraft {
             return Err(Reject::FallsBackToDefault);
         }
 
+        // 未設定のキーへ既定と同じ値を入れても、明示の値にはしない。書くと、既定が将来変わっても
+        // そのキーだけ追従しなくなる。コンボは未設定のとき既定を選んだ状態で開くので、何も
+        // 変えずに［適用］しただけでこれが起きる。
+        if let (Some(effective), Some(wanted)) =
+            (spec.effective, value.as_ref().and_then(canonical))
+            && self.current_value(spec).is_none()
+            && effective(&self.working()) == wanted
+        {
+            return Ok(());
+        }
+
         if value.as_ref() == key_value::get(&self.base_value, spec.key) {
             self.dirty.remove(spec.key);
         } else {
@@ -324,6 +348,51 @@ mod tests {
 
     fn int(n: i64) -> Option<toml::Value> {
         Some(toml::Value::Integer(n))
+    }
+
+    /// 文字列のキーの欄を空にして適用すると、`key = ""` でなく未設定に戻る。空文字は既定へ
+    /// 戻さない解釈側（`dropbox.client_id`）で既定の値を空に置き換えて壊す。
+    #[test]
+    fn an_empty_string_input_resets_instead_of_writing_empty() {
+        const KEY: &str = "dropbox.client_id";
+        assert_eq!(parse_edit(spec(KEY), ""), Ok(None));
+        assert_eq!(
+            parse_edit(spec(KEY), "id"),
+            Ok(Some(toml::Value::String("id".into())))
+        );
+        // 文字列以外の空欄は従来どおり型の検査で弾く。
+        assert_eq!(parse_edit(spec(TIMEOUT), ""), Err(Reject::NotANumber));
+
+        let base = key_value::set(
+            &AppConfig::default(),
+            KEY,
+            Some(toml::Value::String("id".into())),
+        )
+        .unwrap();
+        let mut draft = ConfigDraft::new(base.clone());
+        draft
+            .apply(KEY, parse_edit(spec(KEY), "").unwrap())
+            .unwrap();
+        let mut config = base;
+        draft.write(&mut config);
+        assert_eq!(get(&to_value(&config).unwrap(), KEY), None);
+    }
+
+    /// 未設定のキーへ既定と同じ値を適用しても、明示の値として書かない（既定が変わったとき
+    /// 追従しなくなる）。コンボは未設定のとき既定を選んで開くので、そのまま［適用］すると起きる。
+    #[test]
+    fn applying_the_default_to_an_unset_key_writes_nothing() {
+        const KEY: &str = "keyboard_layout";
+        let default = (spec(KEY).effective.unwrap())(&AppConfig::default());
+        let mut draft = ConfigDraft::new(AppConfig::default());
+        draft
+            .apply(KEY, Some(toml::Value::String(default)))
+            .unwrap();
+        assert_eq!(draft.state(spec(KEY)), State::Default);
+
+        let mut config = AppConfig::default();
+        draft.write(&mut config);
+        assert_eq!(get(&to_value(&config).unwrap(), KEY), None);
     }
 
     #[test]
