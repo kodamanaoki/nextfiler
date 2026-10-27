@@ -676,6 +676,21 @@ impl NetworkHandler {
                 return;
             }
 
+            // Bring-your-own app key（#2821）: client_id 未登録ならログインを始めず案内する。
+            // 通知は AppError::CredentialsNotConfigured を唯一の写像源として ErrorPresenter::post_notify へ寄せる（#696）。
+            if !auth.credentials_ready() {
+                // 文言の振り分け（`AppError::message_key`）が brand_name と比べるので同じ値から作る。
+                let err = crate::domain::error::AppError::CredentialsNotConfigured(
+                    ServiceType::Dropbox.brand_name().to_string(),
+                );
+                crate::presentation::error_notification::ErrorPresenter::post_notify(
+                    window,
+                    &crate::fl!("cloud-dropbox-credentials-title"),
+                    &err,
+                );
+                return;
+            }
+
             use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
 
             AuthenticationOrchestrator::run_login(

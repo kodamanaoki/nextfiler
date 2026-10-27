@@ -158,7 +158,7 @@ TOML へ直接シリアライズ／デシリアライズされる。
 | `SharePointConfig` | `client_id` / `tenant_id` / `enabled` | `tenant_id` 未設定・空は `common`（マルチテナント） |
 | `OneDriveConfig` | `client_id` / `tenant_id` / `enabled` | OneDrive for Business の tenant は `[sharepoint].tenant_id` で決まる |
 | `GoogleDriveConfig` | `client_id` / `client_secret` / `enabled` / `export_document` / `export_spreadsheet` / `export_presentation` / `export_drawing` | Bring-your-own credentials。`client_secret` は移行用の読み取り専用。`export_*` は認証と無関係な書き出し形式（#1885, 下記） |
-| `DropboxConfig` | `client_id` / `enabled` | パブリッククライアント＋PKCE のため secret を持たない |
+| `DropboxConfig` | `client_id` / `enabled` | パブリッククライアント＋PKCE のため secret を持たない。app key は同梱しないので Bring-your-own（`client_id` 必須、#2821） |
 | `BoxConfig` | `client_id` / `client_secret` / `enabled` | confidential client（PKCE 非対応）のため Bring-your-own credentials |
 | `PCloudConfig` | `enabled` | 埋め込みの公開 `client_id` とトークンフローで動くため、資格情報を持たない。ログインは［ネットワーク］メニューの「pCloud ログイン」。[pCloud 仕様](../filesystem/pcloud.md) |
 
@@ -3678,8 +3678,8 @@ Copy-Item config.toml.example config.toml
 ```
 
 `config.toml.example` の `client_id` 行はすべて**コメントアウト済みの例**になっている。
-そのままコピーすると、SharePoint / OneDrive / Dropbox は NextFiler 既定の `client_id` で動作し、
-Google Drive と Box は未構成（要登録）の状態になる。独自アプリを使うサービスだけ、対応する行の
+そのままコピーすると、SharePoint / OneDrive は NextFiler 既定の `client_id` で動作し、
+Google Drive・Box・Dropbox は未構成（要登録）の状態になる。独自アプリを使うサービスだけ、対応する行の
 コメントを外して実値に置き換える。プレースホルダ文字列（`YOUR_...`）を有効化したままにすると、
 それが実際の `client_id` として送られてログインに失敗するため注意する。
 
@@ -3729,8 +3729,9 @@ GCP プロジェクトで「デスクトップアプリ」型 OAuth クライア
 PKCE フローのため **App secret は不要**。手順の詳細は
 [Dropbox 仕様 §3.3](../filesystem/dropbox.md#33-oauth-フローpkce) を参照。
 
-- App key を `config.toml` の `[dropbox].client_id` に設定する（未設定・空文字 `""`・空白のみなら既定の
-  `client_id` を使用。Microsoft 系と同じ `resolve_client_id`）。
+- App key を `config.toml` の `[dropbox].client_id` に設定する（設定一覧の `dropbox.client_id` でもよい。
+  反映は再起動後）。未設定・空文字 `""`・空白のみなら未構成で、ログインを始めずに登録を促す案内を出す
+  （NextFiler は Dropbox 用の app key を同梱しない。#2821）。
 - リダイレクト URI として `http://localhost:48484` を登録する（Dropbox は完全一致が必要なため固定ポート）。
 
 ### 6.4 Box

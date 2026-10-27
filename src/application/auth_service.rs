@@ -67,7 +67,10 @@ impl AuthService {
         if !config.is_ready() {
             let service = match config.service_type {
                 crate::domain::auth::ServiceType::GoogleDrive => "Google Drive",
-                crate::domain::auth::ServiceType::Dropbox => "Dropbox",
+                // 文言の振り分け（`AppError::message_key`）が brand_name と比べるので同じ値から作る。
+                crate::domain::auth::ServiceType::Dropbox => {
+                    crate::domain::auth::ServiceType::Dropbox.brand_name()
+                }
                 crate::domain::auth::ServiceType::Box => "Box",
                 crate::domain::auth::ServiceType::PCloud => "pCloud",
                 crate::domain::auth::ServiceType::OneDriveBusiness
@@ -384,6 +387,28 @@ mod tests {
         let token = svc.start_login(None).unwrap();
         assert_eq!(token.access_token, "token-sp");
         assert!(svc.is_authenticated().unwrap());
+    }
+
+    /// app key を書いていない Dropbox は、provider へ渡す前に `CredentialsNotConfigured` で
+    /// 止まり、Dropbox 専用の文言へ振り分けられる（#2821）。ツリー・Omnibar の入口はここで止まる
+    /// （メニューは `handle_dropbox_login` の事前の門番で先に戻る。GD / Box と同じ形）。
+    #[test]
+    fn test_start_login_unconfigured_dropbox_returns_credentials_not_configured() {
+        let svc = AuthService::new(
+            Arc::new(MockProvider::new("token-db")),
+            Arc::new(MockStorage::default()),
+            AuthConfig::from_dropbox_config(&None),
+        );
+        assert!(!svc.credentials_ready());
+        match svc.start_login(None) {
+            Err(err @ AppError::CredentialsNotConfigured(_)) => assert_eq!(
+                err.message_key(),
+                "error-credentials-not-configured-dropbox",
+                "作る側の service 名が振り分けの基準とずれると共通の文言（client_secret を案内）へ落ちる"
+            ),
+            other => panic!("未構成の Dropbox は CredentialsNotConfigured のはず: {other:?}"),
+        }
+        assert!(!svc.is_authenticated().unwrap());
     }
 
     #[test]

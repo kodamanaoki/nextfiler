@@ -1014,6 +1014,13 @@ impl AppError {
             AppError::AlreadyExists(_) => "error-already-exists",
             AppError::AuthenticationError(_) => "error-authentication",
             AppError::AuthenticationCancelled => "error-authentication-cancelled",
+            // Dropbox は secret を持たず（PKCE）、登録先も設定一覧の `dropbox.client_id` なので、
+            // 「client_id / client_secret を設定ダイアログの「{service}」で」という共通の文言が当たらない（#2821）。
+            AppError::CredentialsNotConfigured(service)
+                if service == crate::domain::auth::ServiceType::Dropbox.brand_name() =>
+            {
+                "error-credentials-not-configured-dropbox"
+            }
             AppError::CredentialsNotConfigured(_) => "error-credentials-not-configured",
             AppError::ConnectionNotRegistered(_) => "error-connection-not-registered",
             AppError::ConnectionAmbiguous { .. } => "error-connection-ambiguous",
@@ -2130,6 +2137,22 @@ mod tests {
             value(LOCALES[1].1),
             "{$service} credentials (client_id / client_secret) are not registered. Please register them under \"{$service}\" in the Settings dialog."
         );
+    }
+
+    /// 未構成の Dropbox は専用の文言へ振り分ける（#2821）。共通の文言は「client_secret」と
+    /// 「設定ダイアログの「Dropbox」」を案内するが、Dropbox には secret も専用ページも無い。
+    #[test]
+    fn credentials_not_configured_dropbox_uses_app_key_wording() {
+        let key = AppError::CredentialsNotConfigured("Dropbox".into()).message_key();
+        assert_ne!(
+            key,
+            AppError::CredentialsNotConfigured("Box".into()).message_key()
+        );
+        for (locale, ftl) in LOCALES {
+            let line = ftl_line(ftl, key);
+            assert!(line.contains("dropbox.client_id"), "{locale}: {line}");
+            assert!(!line.contains("client_secret"), "{locale}: {line}");
+        }
     }
 
     #[test]
