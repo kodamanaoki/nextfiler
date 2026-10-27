@@ -105,8 +105,8 @@ pub struct ConfigListPanel {
     /// 値の欄を利用者が変えたが、まだ［適用］していない。
     ///
     /// 値の欄で Enter を押すとダイアログの既定ボタン（OK）が走る。［適用］を押す前の入力が
-    /// そこで黙って捨てられないよう、OK の書き戻しでこれを適用してから書く
-    /// （[`write_to_config`](SettingsPanel::write_to_config)）。
+    /// そこで黙って捨てられないよう、OK の保存より前にこれを確定する
+    /// （[`commit_pending`](SettingsPanel::commit_pending)。受け付けなければ保存しない）。
     pending: Cell<bool>,
 }
 
@@ -539,20 +539,26 @@ impl SettingsPanel for ConfigListPanel {
     }
 
     fn write_to_config(&self, config: &mut Config) {
-        if self.pending.get()
-            && let Some(spec) = self.selected_spec()
-            && let Some(text) = self.input_text(spec)
-        {
-            let result = parse_edit(spec, &text)
-                .and_then(|value| self.draft.borrow_mut().apply(spec.key, value));
-            if let Err(rejection) = result {
-                log::warn!(
-                    "設定一覧: 適用していない '{}' の入力を受け付けませんでした: {rejection:?}",
-                    spec.key
-                );
-            }
-        }
         self.draft.borrow().write(config);
+    }
+
+    /// ［適用］していない入力を［適用］と同じ経路で確定する。受け付けなければ理由を
+    /// メッセージ欄に出して `false`（OK は保存も閉じもしない）。
+    fn commit_pending(&self) -> bool {
+        if !self.pending.get() {
+            return true;
+        }
+        let Some(spec) = self.selected_spec() else {
+            return true;
+        };
+        let Some(text) = self.input_text(spec) else {
+            return true;
+        };
+        let result = parse_edit(spec, &text)
+            .and_then(|value| self.draft.borrow_mut().apply(spec.key, value));
+        let accepted = result.is_ok();
+        self.finish(spec, result);
+        accepted
     }
 
     fn reposition(&self, dpi: u32) {
@@ -677,6 +683,7 @@ mod tests {
         let panel = panel_with_selected(&host, TIMEOUT);
         type_into_value(&panel, "1500");
 
+        assert!(panel.commit_pending(), "受け付ける入力は確定できる");
         let mut config = Config::default();
         panel.write_to_config(&mut config);
         assert_eq!(timeout_of(&config), Some(1500));
@@ -691,20 +698,34 @@ mod tests {
         type_into_value(&panel, "1500");
         panel.refresh_editor();
 
+        assert!(panel.commit_pending());
         let mut config = Config::default();
         panel.write_to_config(&mut config);
         assert_eq!(timeout_of(&config), None);
     }
 
-    /// 受け付けない未適用の入力は、OK で書かれない（ほかの編集は書かれる）。
+    /// 受け付けない未適用の入力では OK が止まる。理由は［適用］と同じくメッセージ欄に出て、
+    /// 入力は欄に残る（ログに書くだけで閉じると、保存されたように見えたまま入力が消える）。
     #[test]
-    fn a_rejected_unapplied_input_is_not_written_on_ok() {
+    fn a_rejected_unapplied_input_stops_ok_and_shows_why() {
         let host = PanelHost::visible();
         let panel = panel_with_selected(&host, TIMEOUT);
         type_into_value(&panel, "abc");
 
+        assert!(!panel.commit_pending(), "不正な入力で OK を止める");
+        let message = ConfigListPanel::text_of(panel.control(ID_CL_MESSAGE).unwrap());
+        assert_eq!(message, draft::Reject::NotANumber.message());
+        assert_eq!(
+            ConfigListPanel::text_of(panel.edit),
+            "abc",
+            "入力を消さない"
+        );
+
+        // 直してから OK すれば通る（未確定の印は拒否では消えない）。
+        type_into_value(&panel, "1500");
+        assert!(panel.commit_pending());
         let mut config = Config::default();
         panel.write_to_config(&mut config);
-        assert_eq!(timeout_of(&config), None);
+        assert_eq!(timeout_of(&config), Some(1500));
     }
 }

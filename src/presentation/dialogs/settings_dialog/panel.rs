@@ -35,6 +35,16 @@ pub trait SettingsPanel {
     /// おかげでカテゴリの並べ替えが保存結果を変えない。
     fn write_to_config(&self, _config: &mut AppConfig) {}
 
+    /// OK の保存より前に、まだ確定していない入力を確定する（#2809）。受け付けられない入力が
+    /// あれば理由をパネルに出して `false` を返し、ダイアログ本体は**保存せず閉じずに**その
+    /// パネルへ移る。
+    ///
+    /// [`write_to_config`](Self::write_to_config) は失敗を返せないので、そこで弾くと理由は
+    /// ログにしか残らず、利用者には保存されたように見えたまま入力が消える。既定は何もしない。
+    fn commit_pending(&self) -> bool {
+        true
+    }
+
     /// DPI 変更時にパネル内コントロールを再配置する。
     fn reposition(&self, _dpi: u32) {}
 

@@ -449,6 +449,13 @@ impl DialogHandler for DialogState {
 
     fn on_command(&mut self, window: HWND, id: i32, code: u32) -> LRESULT {
         if id == const_id::ID_OK {
+            // 未確定の入力を受け付けないパネルがあれば、保存せずそこを見せる。理由はパネルが
+            // 自分で出している（`SettingsPanel::commit_pending`）。
+            if let Some(index) = self.panels.iter().position(|p| !p.commit_pending()) {
+                self.open_category(index);
+                return LRESULT(0);
+            }
+
             let mut config = self.config_store.load();
 
             // 各パネルが自身のコントロール値を config（および DPAPI）へ書き出す。
