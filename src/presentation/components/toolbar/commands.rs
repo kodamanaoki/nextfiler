@@ -22,6 +22,8 @@ use crate::presentation::glyph_icon::glyph;
 
 pub use crate::presentation::command_registry::CommandContext;
 
+pub mod draft;
+
 /// 既定構成で帯へ直接並べるボタン。Explorer のコマンドバーに倣い、先頭にナビゲーション群
 /// （戻る / 進む / 上へ、#1038）を置き、続けて選択に対する頻出操作を並べる。
 ///
