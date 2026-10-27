@@ -350,8 +350,7 @@ mode = "system"
 # Dropbox（パブリッククライアント + PKCE）
 # App Console で取得した App key を client_id に設定します。
 # PKCE フローのため App secret は不要です（config.toml にも持ちません）。
-# この行をコメントのまま（キー自体を書かない）にすると NextFiler 既定の client_id が
-# 使われます。空文字 "" は既定へフォールバックしないため設定しないでください。
+# この行をコメントのまま（または空文字 ""）にすると NextFiler 既定の client_id が使われます。
 [dropbox]
 # client_id = "YOUR_DROPBOX_APP_KEY"
 # enabled = true  # 左ペインに Dropbox を表示する（既定は非表示）

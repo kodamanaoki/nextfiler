@@ -333,12 +333,10 @@ impl AuthConfig {
     ///
     /// Dropbox はパブリッククライアント＋PKCE フローのため `client_secret` を送らない
     /// （`OAuthTokenProvider` は `client_secret` が `None` のとき secret 非送信の PKCE 経路に乗る）。
+    /// `client_id` は Microsoft 系と同じく未設定・空文字・空白のみなら `DEFAULT_CLIENT_ID`（#2819）。
     pub fn from_dropbox_config(db: &Option<super::config::DropboxConfig>) -> Self {
         Self {
-            client_id: db
-                .as_ref()
-                .and_then(|c| c.client_id.clone())
-                .unwrap_or_else(|| DEFAULT_CLIENT_ID.to_string()),
+            client_id: resolve_client_id(&db.as_ref().and_then(|c| c.client_id.clone())),
             client_secret: None,
             tenant_id: String::new(),
             scopes: DROPBOX_SCOPES.iter().map(|s| s.to_string()).collect(),
@@ -606,6 +604,66 @@ mod tests {
         // config に app key を指定しても secret は持たない（PKCE）
         assert_eq!(config.client_secret, None);
         assert!(config.scopes.iter().any(|s| s == "files.content.read"));
+    }
+
+    #[test]
+    fn test_from_dropbox_config_trims_configured_client_id() {
+        let db = Some(crate::domain::config::DropboxConfig {
+            client_id: Some("  db-app-key  ".to_string()),
+            enabled: None,
+        });
+        assert_eq!(AuthConfig::from_dropbox_config(&db).client_id, "db-app-key");
+    }
+
+    /// config から `client_id` を読む全経路で、空文字・空白のみの解決結果を固定する（#2819）。
+    /// 既定の client_id で動くサービスは `DEFAULT_CLIENT_ID` へ、BYO 方式（GD / Box）は未構成へ倒す。
+    #[test]
+    fn test_blank_client_id_resolves_per_provider() {
+        for blank in ["", "   "] {
+            let id = || Some(blank.to_string());
+            let sp = Some(SharePointConfig {
+                client_id: id(),
+                tenant_id: None,
+                enabled: None,
+            });
+            let od = Some(OneDriveConfig {
+                client_id: id(),
+                tenant_id: None,
+                enabled: None,
+            });
+            let db = Some(crate::domain::config::DropboxConfig {
+                client_id: id(),
+                enabled: None,
+            });
+            for (name, config) in [
+                ("dropbox", AuthConfig::from_dropbox_config(&db)),
+                ("sharepoint", AuthConfig::from_sharepoint_config(&sp)),
+                (
+                    "microsoft_business",
+                    AuthConfig::from_microsoft_business_config(&sp),
+                ),
+                (
+                    "onedrive_business",
+                    AuthConfig::from_onedrive_business_config(&od),
+                ),
+                (
+                    "onedrive_personal",
+                    AuthConfig::from_onedrive_personal_config(&od),
+                ),
+            ] {
+                assert_eq!(config.client_id, DEFAULT_CLIENT_ID, "{name} / {blank:?}");
+            }
+            for (name, config) in [
+                (
+                    "google_drive",
+                    AuthConfig::for_google_drive(id(), Some("s".to_string())),
+                ),
+                ("box", AuthConfig::for_box(id(), Some("s".to_string()))),
+            ] {
+                assert!(config.client_id.is_empty(), "{name} / {blank:?}");
+                assert!(!config.is_ready(), "{name} / {blank:?}");
+            }
+        }
     }
 
     #[test]
