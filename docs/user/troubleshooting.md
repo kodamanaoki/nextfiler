@@ -336,5 +336,5 @@ dict_path = 'C:\tools\migemo\migemo-dict'   # ' で囲む。" で囲むと壊れ
   デバイス）
 - 何をしたときに、何が起きたか
 
-セキュリティ上の問題は公開の Issue に書かず、[SECURITY.md](../../SECURITY.md) の方法で
+セキュリティ上の問題は公開の Issue に書かず、[SECURITY.md](https://github.com/kodamanaoki/nextfiler/blob/main/SECURITY.md) の方法で
 お知らせください。
