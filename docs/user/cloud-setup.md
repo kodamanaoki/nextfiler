@@ -155,7 +155,7 @@ is needed (and it is unrelated to the cloud display setting above).
   or moving things on the cloud side too). You can copy (copy to the opposite pane, drag, and paste
   from "Copy to Clipboard"). Dragging copies without a modifier key. To delete or move the folder
   itself, operate from its actual location on the drive.
-- When no sync app is installed, or the registered folder no longer exists, the whole section is not
+- When no sync app is installed, or the folder it registered no longer exists, the whole section is not
   shown.
 - What is listed in the tree is read at startup. Right after installing an app, restart NextFiler
   (the list shown when you open *Synced folders* is read again each time).

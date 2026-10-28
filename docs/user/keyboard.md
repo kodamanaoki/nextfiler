@@ -1,7 +1,7 @@
 # Keyboard Shortcuts
 
 NextFiler is built so that you can operate it with the keyboard alone. This page introduces the
-**out-of-the-box state, that is, the default key assignments**.
+**out-of-the-box state, that is, the default key bindings**.
 
 > **You can also open the list inside the app with `F1`.** That list shows the assignments actually
 > in use as they are, so after you change a key it is the accurate one (close it with `Esc`).
@@ -490,7 +490,7 @@ the second" (up to two).
   it ends. The second key never acts as an assignment of its own.
 - The wait is also released if you operate something other than the list or tree such as the address
   bar, move focus to the list or tree, or switch windows.
-- **A single-key assignment of the same first key can no longer be used.** For example, if you write
+- **A single-key binding that starts with the same key can no longer be used.** For example, if you write
   `"X K"`, the default `X` (run) does not work on its own.
 - The first key cannot be a key listed under "Keys that cannot be changed". The second can be
   anything except `Esc` (`Enter`, `Tab`, and `Ctrl` + letter are also fine).

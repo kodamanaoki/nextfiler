@@ -22,7 +22,7 @@ have it at hand, you can copy it and use it.
 Copy-Item config.toml.example config.toml
 ```
 
-After editing, restart NextFiler (the key assignments in `[keybindings]` also take effect when you
+After editing, restart NextFiler (the key bindings in `[keybindings]` also take effect when you
 open the Settings dialog and press "OK").
 
 > **Items you do not write become their default values.** It is enough to write only the lines you
@@ -68,12 +68,12 @@ open the Settings dialog and press "OK").
 | External apps > Viewer | The viewer app opened with the `V` key |
 | External apps > Diff tool | The external tool that receives two files for "Compare with diff tool" (WinMerge is detected automatically if not set) |
 | External apps > User commands | Registering the external commands called with `Ctrl+U` (they can be narrowed by target file name or condition), the threshold for confirmation when many are launched at once |
-| Customize > Key bindings | Checking, adding, deleting and resetting key assignments ([Changing key bindings](keyboard.md#changing-key-bindings)) |
+| Customize > Key bindings | Checking, adding, deleting and resetting key bindings ([Changing key bindings](keyboard.md#changing-key-bindings)) |
 | Customize > Command bar | Adding, deleting and reordering the commands placed on the command bar, separators, reset ([Commands on the command bar](#commands-on-the-command-bar)) |
 | Advanced > All Settings | Settings that have no dedicated item (keys of `config.toml`) can be narrowed by key name and checked, edited and reset one at a time. Settings that have a dedicated item are read-only, and "Open panel" takes you to that item. Array settings (`batch_rename_presets`, `tab_decorations`, `file_colors.attribute_rules` and so on) show only a count and cannot be edited here |
 
 Pressing "OK" saves, and **many items take effect immediately without a restart** (the color scheme,
-font, language, dual pane, tree display, sorting, key assignments and so on).
+font, language, dual pane, tree display, sorting, key bindings and so on).
 
 ## Main settings
 
@@ -280,7 +280,7 @@ A modifier key with no assignment (including when nothing is held) opens as befo
 The target of the command is the row you double-clicked. When you double-click one of the checked
 items, all the checked items are the target. When you double-click a row that is not checked, the
 existing checks are cleared and only that row is the target. Command names are written the same way
-as key assignments (`[keybindings]`), and aliases of user commands can also be used. Tree-only
+as key bindings (`[keybindings]`), and aliases of user commands can also be used. Tree-only
 operations (such as expanding the folder tree) cannot be assigned.
 
 It has no effect on blank space in the list, the column heading band, or double-clicks in the folder
@@ -372,13 +372,13 @@ on_items = "drag"
 - With `[mouse_gestures.bindings]` you can change or add assignments. Movements in sequence, such as
   `"UD"` (up, then down), can also be assigned (in the example, "Refresh"). Setting the value to an
   empty string removes the default assignment of that movement (example: `"U" = ""`). Command names
-  are written the same way as key assignments (`[keybindings]`), and the names shown in the command
+  are written the same way as key bindings (`[keybindings]`), and the names shown in the command
   palette (`:`) can be used as they are.
 - If you draw an operation that can be used only in the list over the folder tree (or the reverse),
-  nothing happens (the same as key assignments). To cancel partway, move in a direction with no
+  nothing happens (the same as key bindings). To cancel partway, move in a direction with no
   assignment and then release.
 - It does not work on the tab strip or the breadcrumbs. The setting takes effect **from the next
-  launch** (the same as key assignments).
+  launch** (the same as key bindings).
 
 ### Commands on the command bar
 
@@ -825,7 +825,7 @@ same". The default is 2 seconds, and writing `0` distinguishes even a difference
 
 It applies in the following 3 places.
 
-- "Newer than the opposite pane" in **Mark by folder comparison**
+- "Items newer than the other pane" in **Mark by folder comparison**
 - Whether **folder sync** regards something as a difference
 - The "(newer)" mark added to the modified-time row of the **overwrite confirmation dialog**
 
@@ -974,13 +974,13 @@ single-pane display it already asks for the destination, so nothing changes.
 
 This screen also has "Conflict" choices. You can choose, **for that time only**, the behavior when the
 same name exists at the destination (ask / overwrite / skip / keep both / keep the newer one). At
-first, the setting value of "Not asking when names are the same (unattended mode)" is selected.
+first, the setting value of "Unattended mode (what to do when an item has the same name)" is selected.
 
 It applies only to copy / move from keys and menus. It does not appear for drag and drop, paste or
-transfer to a bookmark (`Ctrl+K` / `Ctrl+M`). If you want to stop before a drop, use "Confirm before
-copy" and "Confirm before move" above (those also appear for drag and drop).
+transfer to a bookmark (`Ctrl+K` / `Ctrl+M`). If you want to stop before a drop, use "Ask before a copy starts"
+and "Ask before a move starts" above (those also appear for drag and drop).
 
-It is a separate setting from "Confirm before copy / move". If you set both to `true`, a confirmation
+It is a separate setting from "Ask before a copy starts" and "Ask before a move starts". If you set this and either of those to `true`, a confirmation
 also appears after you enter the destination.
 
 You can also choose it from *Confirmations > Before acting* in the Settings dialog.
@@ -1063,7 +1063,7 @@ on_folder_gone = "ancestor"   # "ancestor" (default) / "close-tab". when the fol
   `"ancestor"`.
 
 You can also change it from *View > Auto Update* in the Settings dialog (`on_folder_gone` is the check
-box "Close the tab when the folder being shown disappears").
+box "Close the tab when the folder it shows is gone").
 
 **When you want to stop it temporarily** (for example, while copying a large number of files), use
 "Pause Auto Update" in the View menu without changing the settings. While it is stopped, the status bar
@@ -1478,7 +1478,7 @@ stops appearing.
 #### Attaching automatically to what matches a condition
 
 With "Tags" > "Auto-Tagging Rules...", you can automatically attach a tag to items that match a name or
-a condition. One rule is a set of "tag to attach", "condition" and "location", and the condition is
+a condition. One rule is a set of "Tag to apply", "Condition" and "Location", and the condition is
 written the same way as in search.
 
 | How to write | Meaning |
@@ -2035,7 +2035,7 @@ machines.
 
 **What is included**
 
-- `config.toml` (key assignments, color schemes, bookmarks, the viewer, user commands and so on —
+- `config.toml` (key bindings, color schemes, bookmarks, the viewer, user commands and so on —
   everything in the settings that appear in this document)
 - `tags.toml` ([File tags](#file-tags))
 - `tab_sets.toml` (tab sets. Not included in an environment that does not have it)
@@ -2054,7 +2054,7 @@ at the first connection.
   that does not contain `tab_sets.toml`, your current tab sets remain). The contents from before the
   replacement remain for one generation in the same folder under a name with `.preimport` added
   (`config.toml.preimport`).
-- Color schemes, fonts, language, bookmarks, tags, key assignments and the like **take effect
+- Color schemes, fonts, language, bookmarks, tags, key bindings and the like **take effect
   immediately** without a restart.
 - For the window position and the tabs that were open, the current state of the screen takes priority
   (the window that is open now does not move even if you import).

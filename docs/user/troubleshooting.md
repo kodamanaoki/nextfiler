@@ -31,7 +31,7 @@ Common mistakes:
 
 ### Only some items have no effect
 
-When you press "OK" in the Settings dialog, many settings, including the key assignments
+When you press "OK" in the Settings dialog, many settings, including the key bindings
 (Customize > Key bindings), take effect at that moment. When you edit `config.toml` by hand, restart
 NextFiler, or open the Settings dialog and press "OK".
 
