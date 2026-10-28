@@ -165,7 +165,8 @@ Co-Authored-By: ...
   | `feat` | 機能の追加・既存機能の拡張 |
   | `fix` | 不具合の修正 |
   | `docs` | 文書だけの変更 |
-  | `refactor` | 振る舞いを変えない構造の変更 |
+  | `perf` | 振る舞いを変えない性能の改善 |
+  | `refactor` | 振る舞いも性能も変えない構造の変更 |
   | `test` | テストだけの変更 |
   | `build` | ビルド・依存・パッケージング・CI |
   | `chore` | 上のどれにも入らない保守 |
@@ -175,7 +176,7 @@ Co-Authored-By: ...
 
 ### 2.3 Pull Request
 
-- **タイトル**: [2.2](#22-コミットメッセージ) の件名と同じ書式で書く。`main` へは squash merge で入り、PR タイトルがそのままコミットの件名になる（GitHub が末尾に ` (#<PR 番号>)` を足す）。
+- **タイトル**: [2.2](#22-コミットメッセージ) の件名と同じ書式で書く。`main` へは squash merge で入る。リポジトリの設定（`squash_merge_commit_title = COMMIT_OR_PR_TITLE`・`squash_merge_commit_message = COMMIT_MESSAGES`）により、`main` に残るコミットの件名は PR タイトル、**コミットが 1 本だけの PR ではそのコミットの件名**になり、本文は PR 本文ではなく**各コミットのメッセージを連結したもの**になる（どちらも GitHub が件名の末尾に ` (#<PR 番号>)` を足す）。PR タイトルだけを直しても `main` の記録は直らないので、ブランチ上のコミットも 2.2 に従って書く。
 - **本文**: [`.github/pull_request_template.md`](../../../.github/pull_request_template.md) の節（Summary / Related issue / Tests / Checklist）に沿って書く。PR で片付く Issue は `Closes #<issue>`、関係するだけの Issue（親 Issue を含む）は `Refs #<issue>` で書く。
 - **レビュー**: 指摘も返信も英語。
 
@@ -183,7 +184,7 @@ Co-Authored-By: ...
 
 - **タイトル**: 何を変えるかを 1 行で。不具合なら、原因の推測ではなく見えている症状を書く。
 - **本文**: 背景・作業・完了条件を書く。Web から起票するときは [`.github/ISSUE_TEMPLATE/`](../../../.github/ISSUE_TEMPLATE/) のテンプレートを使う。`gh issue create --body` はテンプレートを通らないが、同じく英語で書く。
-- **ラベル**: `type:*` を 1 つ付け、関係する機能があれば `feature:*` を足す。
+- **ラベル**: 当てはまる `type:*`（`feature` / `bug` / `test` / `refactor` / `research`）を 1 つ付け、関係する機能があれば `feature:*` を足す。文書だけの Issue には `documentation` を付ける。
 
 ---
 

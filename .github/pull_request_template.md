@@ -1,5 +1,7 @@
 <!--
-Write the title as `<type>(#<issue>): <summary>` — it becomes the commit subject on squash merge.
+Write the title as `<type>(#<issue>): <summary>`. On squash merge the title becomes the commit
+subject, except for a PR with a single commit, which keeps that commit's subject; the commit body
+is made of the branch's commit messages, so write those in the same format.
 Write the title and body in English. Conventions: docs/dev/development/guide.md §2.
 -->
 

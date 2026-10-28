@@ -226,3 +226,6 @@ catalog and the glossary in the same PR.
 unless it is listed in `PENDING_JA` — the documents that D2/D3 have not translated yet. A listed
 file that no longer contains Japanese also fails, so the list can only shrink, and D2/D3 remove
 entries as they go. The glossary is exempt because its Japanese column is the point of it.
+
+The same test also checks the GitHub Issue templates under `.github/ISSUE_TEMPLATE/`, which are
+not Markdown: from D5 (#2597) on they must not contain Japanese, with no pending list.
