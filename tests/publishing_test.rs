@@ -372,7 +372,10 @@ fn the_notices_agree_with_the_actual_dependency_count() {
 /// 表の合計だけを見ると、前文の「◯◯ クレートです」が古いまま通る。逆も同じなので両方見る。
 fn declared_crate_counts(notices: &str) -> Vec<(&'static str, usize)> {
     vec![
-        ("前文のクレート数", number_before(notices, " runtime crates")),
+        (
+            "前文のクレート数",
+            number_before(notices, " runtime crates"),
+        ),
         ("表の合計", number_after(notices, "**Total** | **")),
     ]
 }

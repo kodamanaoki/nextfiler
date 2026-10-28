@@ -854,7 +854,8 @@ pub fn render(notices: &[CrateNotice], product: &str, version: &str) -> Result<S
 
     writeln!(out, "## Crates").map_err(|why| why.to_string())?;
     writeln!(out).map_err(|why| why.to_string())?;
-    writeln!(out, "| Crate | Version | Declared | Applied | Text |").map_err(|why| why.to_string())?;
+    writeln!(out, "| Crate | Version | Declared | Applied | Text |")
+        .map_err(|why| why.to_string())?;
     writeln!(out, "| --- | --- | --- | --- | --- |").map_err(|why| why.to_string())?;
     out.push_str(&rows);
     writeln!(out).map_err(|why| why.to_string())?;
