@@ -1,64 +1,64 @@
-name: バグ報告
-description: 期待どおりに動かない・落ちる・表示が崩れるときの報告
+name: Bug report
+description: Report something that does not work as expected, crashes or is drawn incorrectly
 labels: ["type:bug"]
 body:
   - type: markdown
     attributes:
       value: |
-        報告ありがとうございます。書く前に、同じ不具合が [Issues](https://github.com/kodamanaoki/nextfiler/issues) に無いかを検索してください。
+        Thank you for the report. Before you write it, please search [Issues](https://github.com/kodamanaoki/nextfiler/issues) for the same bug.
 
-        **セキュリティ上の問題はここに書かないでください。** 報告の方法は [SECURITY.md](https://github.com/kodamanaoki/nextfiler/blob/main/SECURITY.md) にあります。
+        **Do not report security issues here.** [SECURITY.md](https://github.com/kodamanaoki/nextfiler/blob/main/SECURITY.md) explains how to report them.
 
   - type: textarea
     id: summary
     attributes:
-      label: 概要
-      description: 何が起きたかを簡潔に書いてください。
+      label: Summary
+      description: Briefly describe what happened.
     validations:
       required: true
 
   - type: input
     id: version
     attributes:
-      label: NextFiler の版
-      description: メニューの「ヘルプ › バージョン情報」に出る版とビルドを書いてください。起動してすぐ落ちて開けないときは、`nextfiler.exe` のプロパティの「詳細」タブにある「ファイル バージョン」か、ダウンロードした zip の名前を書いてください。
-      placeholder: "例: バージョン 0.1.0 / Release ビルド（x86_64）"
+      label: NextFiler version
+      description: Enter the version and build shown in Help > About. If NextFiler crashes at startup and you cannot open it, enter the "File version" on the Details tab of the properties of `nextfiler.exe`, or the name of the zip file you downloaded.
+      placeholder: "e.g. Version 0.1.0 / Release build (x86_64)"
     validations:
       required: true
 
   - type: input
     id: windows
     attributes:
-      label: Windows の版
-      description: 「ファイル名を指定して実行」（Win + R）で `winver` と入力すると確かめられます。
-      placeholder: "例: Windows 11 24H2（OS ビルド 26100.4351）"
+      label: Windows version
+      description: Press Win + R and run `winver` to see it.
+      placeholder: "e.g. Windows 11 24H2 (OS Build 26100.4351)"
     validations:
       required: true
 
   - type: dropdown
     id: location
     attributes:
-      label: 開いていた場所の種類
-      description: 不具合が起きたときに開いていた場所です。複数あれば全部選んでください。
+      label: Kind of location
+      description: The location that was open when the bug occurred. Select all that apply.
       multiple: true
       options:
-        - ローカル（PC 内のドライブ）
-        - 圧縮ファイルの中
-        - クラウド（OneDrive・Google ドライブ・S3 互換・MEGA など）
-        - ネットワーク（共有フォルダー・SFTP・FTP・WebDAV など）
-        - デバイス（スマートフォン・カメラなど）
-        - 場所に関係しない・分からない（検索結果・ごみ箱なども含む）
+        - Local (a drive in this PC)
+        - Inside an archive
+        - Cloud (OneDrive, Google Drive, S3-compatible storage, MEGA, …)
+        - Network (shared folders, SFTP, FTP, WebDAV, …)
+        - Device (a smartphone, a camera, …)
+        - Not related to a location, or unknown (including search results and the Recycle Bin)
     validations:
       required: true
 
   - type: textarea
     id: reproduce
     attributes:
-      label: 再現手順
-      description: 不具合が起きるまでの操作を順に書いてください。
+      label: Steps to reproduce
+      description: List the steps that lead to the bug, in order.
       value: |
-        1. 
-        2. 
+        1.
+        2.
         3.
     validations:
       required: true
@@ -66,22 +66,22 @@ body:
   - type: textarea
     id: expected
     attributes:
-      label: 期待される動作
+      label: Expected behavior
     validations:
       required: true
 
   - type: textarea
     id: actual
     attributes:
-      label: 実際の動作
-      description: エラーの文言があればそのまま書いてください。スクリーンショットも貼れます。
+      label: Actual behavior
+      description: Quote any error message exactly. You can also paste screenshots.
     validations:
       required: true
 
   - type: textarea
     id: notes
     attributes:
-      label: 備考
-      description: 操作ログ（`operation_log.jsonl`）や設定ファイルを添えるときは、ファイルのパスやサーバー名など、公開したくない情報が含まれていないかを確かめてから貼ってください。
+      label: Notes
+      description: Before you attach the operation log (`operation_log.jsonl`) or a configuration file, check that it does not contain anything you do not want to make public, such as file paths or server names.
     validations:
       required: false

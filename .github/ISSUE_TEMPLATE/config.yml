@@ -1,5 +1,5 @@
 blank_issues_enabled: false
 contact_links:
-  - name: セキュリティ上の問題の報告
+  - name: Report a security issue
     url: https://github.com/kodamanaoki/nextfiler/blob/main/SECURITY.md
-    about: セキュリティ上の問題は公開の Issue に書かないでください。報告の方法は SECURITY.md にあります。
+    about: Do not report security issues in a public Issue. SECURITY.md explains how to report them.
