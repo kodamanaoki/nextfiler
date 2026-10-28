@@ -35,7 +35,7 @@ open the Settings dialog and press "OK").
 | --- | --- |
 | General > Language | The display language (Japanese / English) |
 | General > Startup | The place to open at startup (continue from last time / a fixed folder / Home), starting when you sign in to Windows, minimizing or closing to the system tray, the global hotkey that brings the window to the front |
-| General > Backup | Exporting and restoring the whole set of settings ([Moving and restoring settings](configuration.md)) |
+| General > Backup | Exporting and restoring the whole set of settings ([Moving and restoring settings](#moving-and-restoring-settings)) |
 | View > Layout | Dual pane, showing the folder tree, showing the toolbar, showing the status bar, showing the folder bar |
 | View > File list | Dimming the pane that is not being operated, alternating row background colors, comparing serial numbers as numbers (natural order), automatic column width adjustment, automatically hiding columns when the width is not enough |
 | View > Icons | How icons are obtained, switching when it takes a long time, the extensions to use simple icons for |
@@ -394,7 +394,7 @@ overflow = ["new-folder", "toggle-grid", "toggle-hidden", "select-all", "attribu
 
 - Each element is a command name. The names and aliases shown in the command palette (`:`) can be
   used as they are (`-` / `_` and case are not distinguished), and aliases given in
-  [Registering external commands](configuration.md) can also be written. `"separator"` is a
+  [Registering external commands](#registering-external-commands) can also be written. `"separator"` is a
   separator line.
 - `primary` and `overflow` are decided separately. If you do not write one, that side stays at the
   default. With `[]` (empty), nothing is placed. Even with no buttons at all, "..." appears at the
@@ -1033,101 +1033,103 @@ place again.
   thing stops there.** So there is only one "Failed" in the list, and anything after it has not been
   tried yet.
 
-### 自動更新（フォルダーの監視）
+### Automatic refresh (watching folders)
 
-表示中のフォルダーは自動で監視され、他のアプリがファイルを作ったり消したりすると一覧に反映
-されます。**既定のままで問題ありません。** うまくいかない場所があるときだけ調整してください。
+The folder being shown is watched automatically, and when another app creates or deletes a file, it is
+reflected in the list. **The defaults are fine.** Adjust only if there is a place where it does not
+work well.
 
 ```toml
 [watch]
-debounce_ms = 300         # 変更をまとめる時間（ミリ秒）。10〜10000。既定は 150
-max_items = 200000        # この項目数以上のフォルダーでは自動更新しない。0 と省略で制限なし
-excludes = ['\\unstable-server\share', 'Z:\*']   # 監視しないフォルダー
-on_folder_gone = "ancestor"   # "ancestor"（既定）/ "close-tab"。表示中のフォルダーがなくなったとき
+debounce_ms = 300         # time over which changes are batched (ms). 10 to 10000. default 150
+max_items = 200000        # no automatic refresh for folders with at least this many items. 0 or omitted = no limit
+excludes = ['\\unstable-server\share', 'Z:\*']   # folders not to watch
+on_folder_gone = "ancestor"   # "ancestor" (default) / "close-tab". when the folder being shown disappears
 ```
 
-- **`debounce_ms`** … 変更が続いているあいだは待って、落ち着いてから 1 回だけ反映します。
-  大量のファイルがまとめて作られる場所では、長くすると反映の回数が減ります。
-- **`max_items`** … 項目数が非常に多いフォルダーで自動更新を止めます。止まっているあいだも
-  `F5` で手動更新できます。
-- **`excludes`** … 応答が不安定なファイルサーバーなど、監視したくない場所を書きます。`*` と `?`
-  が使えます。**書いたフォルダーとその配下すべて**が対象外になります。サーバー全体を外すときは
-  `'\\server\*'` と書いてください。パスは `' '`（シングルクォート）で囲みます——`" "` だと `\` が
-  特殊な意味になり、設定ファイル全体が読めなくなります。
-- **`on_folder_gone`** … タブで表示しているフォルダーがなくなったとき
-  （他のアプリで削除された、など）の動きです。`"ancestor"`（既定）は最寄りの親フォルダーへ移動します。`"close-tab"` は
-  そのフォルダーを表示していたタブを閉じます（通知が出ます。そのペインに残る最後のタブは閉じず、
-  最寄りの親フォルダーへ移動します）。知らない綴りは `"ancestor"` として
-  読みます。
+- **`debounce_ms`** … While changes keep coming, it waits and reflects them only once after things
+  settle. In a place where a large number of files are created at once, making it longer reduces the
+  number of refreshes.
+- **`max_items`** … Stops automatic refresh in a folder with a very large number of items. While it is
+  stopped you can still refresh manually with `F5`.
+- **`excludes`** … Write places you do not want to watch, such as a file server that responds
+  unreliably. `*` and `?` can be used. **The written folder and everything under it** are excluded. To
+  leave out a whole server, write `'\\server\*'`. Enclose paths in `' '` (single quotes) — with `" "`,
+  `\` takes a special meaning and the whole configuration file becomes unreadable.
+- **`on_folder_gone`** … The behavior when the folder shown in a tab disappears (for example, it was
+  deleted by another app). `"ancestor"` (default) moves to the nearest parent folder. `"close-tab"`
+  closes the tab that was showing that folder (a notice appears. The last tab remaining in that pane is
+  not closed; it moves to the nearest parent folder instead). An unknown spelling is read as
+  `"ancestor"`.
 
-設定ダイアログの「表示 › 自動更新」からも変えられます（`on_folder_gone` は「表示中のフォルダーが
-なくなったら、そのタブを閉じる」のチェックです）。
+You can also change it from *View > Auto Update* in the Settings dialog (`on_folder_gone` is the check
+box "Close the tab when the folder being shown disappears").
 
-**一時的に止めたいとき**（大量のファイルをコピーしている最中など）は、設定を変えずに表示メニューの
-「自動更新を一時停止」を使ってください。止めているあいだはステータスバーに「自動更新 停止中」と
-出ます。もう一度選ぶと、止めているあいだの変更をまとめて取り込んで再開します。この切り替えは
-**保存されない**ので、次に起動したときは自動更新が効いた状態に戻ります。
+**When you want to stop it temporarily** (for example, while copying a large number of files), use
+"Pause Auto Update" in the View menu without changing the settings. While it is stopped, the status bar
+shows "Auto update paused". Choosing it again takes in the changes made while it was stopped all at
+once and resumes. This switch is **not saved**, so the next time you start, automatic refresh is back
+in effect.
 
-### アイコンの取得方法
+### How icons are obtained
 
-一覧やツリーのアイコンは、既定ではファイルの実体を見て決まります。ネットワークドライブや
-ファイルサーバーでは、1 件のアイコンを取るのに数秒かかることがあります（この開発機の NAS で
-実測 2.9 秒。同じファイルでも 2 回目以降は 7 ミリ秒です）。ウイルス対策ソフトやシェル拡張が
-噛んでいると、ローカルでも遅くなることがあります。**既定のままで問題ありません。** 待たされる
-場所があるときだけ調整してください。
+By default, the icons in the list and the tree are decided by looking at the file itself. On a network
+drive or a file server, getting one icon can take several seconds (measured at 2.9 seconds on the
+developer's NAS; from the second time for the same file, it is 7 milliseconds). If antivirus software
+or a shell extension gets in the way, even a local drive can be slow. **The defaults are fine.** Adjust
+only if there is a place that makes you wait.
 
 ```toml
 [icons]
-mode = "network-simple"              # "normal"（既定）/ "network-simple" / "simple"
-simple_extensions = ["exe", "dll"]   # 常に簡易にする拡張子
-timeout_ms = 800                     # この時間を超えたら、そのドライブ・共有は以後簡易にする
+mode = "network-simple"              # "normal" (default) / "network-simple" / "simple"
+simple_extensions = ["exe", "dll"]   # extensions to always use simple icons for
+timeout_ms = 800                     # beyond this time, that drive or share uses simple icons from then on
 ```
 
-- **`mode`** … `"normal"` は実体を見ます（既定）。`"network-simple"` はネットワークのパスだけ
-  簡易にします。`"simple"` は常に簡易です。
-- **`simple_extensions`** … その拡張子だけ簡易にします。`exe` でも `.exe` でも書けます。
-  フォルダーには効きません。
-- **`timeout_ms`** … 1 件の取得がこの時間を超えたら、そのドライブ・共有のアイコンを以後は
-  簡易に切り替えます。50〜60000 ミリ秒。`0` と省略で無効です。切り替えは**次の 1 件から**効きます
-  （始まってしまった取得は途中で止められません）。この記録はアプリを終了するまでで、次に起動すると
-  また通常から始まります。
+- **`mode`** … `"normal"` looks at the file itself (the default). `"network-simple"` uses simple icons
+  only for network paths. `"simple"` always uses simple icons.
+- **`simple_extensions`** … Uses simple icons only for those extensions. You can write either `exe` or
+  `.exe`. It has no effect on folders.
+- **`timeout_ms`** … If getting one icon takes longer than this time, the icons of that drive or share
+  switch to simple from then on. 50 to 60000 ms. `0` or omitted disables it. The switch takes effect
+  **from the next one** (a retrieval that has already started cannot be stopped partway). This record
+  lasts until you quit the app, and the next time you start it begins with normal again.
 
-**「簡易」は名前の拡張子とファイル属性だけからアイコンを決める方法です。** ファイルの中身を
-読みに行かないので待たされません。そのかわり、ショートカットの矢印などの重ね表示が付かず、
-実行ファイルは埋め込みのアイコンではなく共通のアイコンになります。
+**"Simple" is a method that decides the icon only from the name's extension and the file attributes.**
+It does not read the contents of the file, so it does not make you wait. In exchange, overlays such as
+the shortcut arrow are not added, and an executable gets a common icon instead of its embedded icon.
 
-設定ダイアログの「表示 › アイコン」からも変えられます。変えると、その場でツリーと一覧の
-アイコンを取り直します。
+You can also change it from *View > Icons* in the Settings dialog. When you change it, the icons of the
+tree and the list are fetched again on the spot.
 
-### つながらないファイルサーバーで待たされないようにする
+### Not being kept waiting by a file server that cannot be reached
 
-ファイルサーバーや NAS の電源が切れていたりネットワークから外れていたりすると、Windows は
-その共有を開こうとして 20 秒以上待つことがあります。NextFiler は共有を開く前にサーバーへ短く
-問い合わせ、応答が無ければすぐに「サーバーに接続できません」と知らせます。**既定のままで
-問題ありません。**
+If a file server or NAS is powered off or off the network, Windows can wait 20 seconds or more trying
+to open that share. Before opening a share, NextFiler briefly queries the server, and if there is no
+response it immediately reports "Cannot connect to the server". **The defaults are fine.**
 
 ```toml
 [network]
-reachability_timeout_ms = 2500   # 応答を待つ時間（ミリ秒）。0 で問い合わせをしない
+reachability_timeout_ms = 2500   # time to wait for a response (ms). 0 = do not query
 ```
 
-- 100〜10000 ミリ秒の範囲で指定できます。**2000 より短くしないでください。** 動いているのに
-  共有を提供していないサーバーまで「接続できない」と判定されることがあります。
-- `0` にすると問い合わせをせず、従来どおり Windows の判断を待ちます。
-- 一度「接続できない」と判定したサーバーは 10 秒間、「接続できる」と判定したサーバーは 30 秒間、
-  問い合わせを省きます。
-- リモートデスクトップのドライブ（`\\tsclient`）、WSL（`\\wsl$`）、WebDAV（`\\サーバー@SSL\…` や
-  `\\サーバー\DavWWWRoot\…`）は問い合わせの対象外です。
-- **それ以外の綴りで、ふだんの共有（TCP 445 番）を通さずに開いている場所**——インターネット越しの
-  WebDAV、SMB over QUIC、NetBIOS（139 番）だけの古い機器——が「接続できません」になるときは、
-  `0` にしてください。
+- You can specify a value in the range 100 to 10000 ms. **Do not make it shorter than 2000.** A server
+  that is running but does not offer shares can be judged "cannot connect".
+- With `0`, no query is made and it waits for Windows' decision, as before.
+- For a server judged "cannot connect" once, the query is skipped for 10 seconds, and for a server
+  judged "can connect", for 30 seconds.
+- Remote Desktop drives (`\\tsclient`), WSL (`\\wsl$`) and WebDAV (`\\server@SSL\...` and
+  `\\server\DavWWWRoot\...`) are not subject to the query.
+- **If a place that is opened with any other spelling without going through the usual share port (TCP
+  445)** — WebDAV over the internet, SMB over QUIC, an old device that has only NetBIOS (port 139) —
+  gets "cannot connect", set it to `0`.
 
-専用の項目は無く、「詳細設定 › 設定一覧」で編集できます。
+There is no dedicated item; you can edit it in *Advanced > All Settings*.
 
-### Google ドキュメント等をコピーするときの変換形式
+### Conversion format when copying Google Docs and the like
 
-Google ドキュメント・スプレッドシート・スライド・図形描画は Drive 上にしか実体が無いため、
-ほかの場所へコピーするときは選んだ形式に変換して書き出します。
+Google Docs, Sheets, Slides and Drawings exist only on Drive, so when you copy them to another place,
+they are converted to the chosen format and written out.
 
 ```toml
 [google_drive]
@@ -1137,221 +1139,231 @@ export_presentation = "pptx"   # pptx | odp | pdf | txt
 export_drawing      = "png"    # png | pdf | jpg | svg
 ```
 
-- 値は拡張子と同じ綴りです。書かない項目と知らない綴りは、例に書いた既定
-  （`docx` / `xlsx` / `pptx` / `png`）になります。
-- `csv` / `tsv` は先頭のシートだけが書き出されます。
-- Google ドキュメント等の書き出しは 10 MB までです。超える項目はコピーできません（ブラウザーで
-  開いてダウンロードしてください）。
+- A value is spelled the same as the extension. Items you do not write, and unknown spellings, become
+  the defaults shown in the example (`docx` / `xlsx` / `pptx` / `png`).
+- For `csv` / `tsv`, only the first sheet is written out.
+- Export of Google Docs and the like is limited to 10 MB. Items over that cannot be copied (open them in
+  a browser and download).
 
-設定ダイアログの「ネットワーク › Google Drive」からも選べます。
+You can also choose it from *Network > Google Drive* in the Settings dialog.
 
-### 操作していない側のペインを薄くする
+### Dimming the pane that is not being operated
 
-2 画面で作業しているとき、どちらが操作対象か分かりやすくします。**既定はオフ**です。
+When you work in dual pane, this makes it easier to see which one is the target of operations. **The
+default is off.**
 
 ```toml
 [panes]
-dim_inactive = true       # 薄くする
-inactive_opacity = 80     # 濃さ（%）。50〜100 の範囲。100 は薄くしないのと同じ
+dim_inactive = true       # dim it
+inactive_opacity = 80     # strength (%). range 50 to 100. 100 is the same as not dimming
 ```
 
-薄くするかどうかは設定ダイアログの「表示 › 一覧」で切り替えられます。濃さ（`inactive_opacity`）には
-専用の項目は無く、「詳細設定 › 設定一覧」で編集できます。
+Whether to dim can be switched in *View > File list* in the Settings dialog. The strength
+(`inactive_opacity`) has no dedicated item; you can edit it in *Advanced > All Settings*.
 
-### 一覧の行を 1 行おきに塗り分ける
+### Painting list rows in alternating colors
 
-詳細表示で 2 行目・4 行目…に薄い帯を敷いて、横に長い行を目で追いやすくします。**既定はオフ**
-です。設定ダイアログの「表示 › 一覧」からも切り替えられます。
+In details view, this lays a light band on the 2nd, 4th ... rows so that long rows are easier to follow
+with the eye. **The default is off.** You can also switch it from *View > File list* in the Settings
+dialog.
 
 ```toml
 [theme]
-alternating_rows = true               # 1 行おきに帯を敷く
-alternating_row_light = "#F0F0F0"     # 明るい配色のときの帯の色
-alternating_row_dark  = "#353535"     # 暗い配色のときの帯の色
+alternating_rows = true               # lay a band on every other row
+alternating_row_light = "#F0F0F0"     # band color for the light color scheme
+alternating_row_dark  = "#353535"     # band color for the dark color scheme
 ```
 
-色を書かなければ、配色に合わせて自動で決まります（明るい配色では少し暗く、暗い配色では少し
-明るく）。色の調整（`alternating_row_light` / `alternating_row_dark`）には専用の項目は無く、「詳細設定 › 設定一覧」で
-編集できます。
+If you do not write colors, they are decided automatically to suit the color scheme (slightly darker for
+the light scheme, slightly lighter for the dark scheme). The color adjustment (`alternating_row_light` /
+`alternating_row_dark`) has no dedicated item; you can edit it in *Advanced > All Settings*.
 
-帯が出るのは**詳細表示だけ**です。グリッド表示とツリーには出ません。ハイコントラスト表示中は、
-この設定に関わらず帯を敷きません。
+The band appears **only in details view**. It does not appear in grid view or in the tree. Under high
+contrast display, no band is laid regardless of this setting.
 
-### 拡張子ごとの色分け
+### Coloring by extension
 
-一覧の**名前**の文字色を、ファイルの種類ごとに変えます。既定で有効です。
+This changes the text color of the **name** in the list for each kind of file. It is enabled by default.
 
 ```toml
 [file_colors]
-enabled = true                  # 種類ごとの色分け
-dim_hidden = true               # 隠しファイルを薄く表示する
-warn_suspicious_names = true    # 偽装が疑われる名前を警告色にする
-suspicious_light = "#A3006E"    # 明るい配色のときの警告色
-suspicious_dark  = "#FF82D1"    # 暗い配色のときの警告色
+enabled = true                  # color by kind
+dim_hidden = true               # show hidden files dimmed
+warn_suspicious_names = true    # use the warning color for names suspected of spoofing
+suspicious_light = "#A3006E"    # warning color for the light color scheme
+suspicious_dark  = "#FF82D1"    # warning color for the dark color scheme
 
-[file_colors.light]           # 明るい配色のときの色
+[file_colors.light]           # colors for the light color scheme
 executable = "#B3261E"
 archive    = "#7A3E9D"
 
-[file_colors.dark]            # 暗い配色のときの色
+[file_colors.dark]            # colors for the dark color scheme
 executable = "#FF8A80"
 archive    = "#D9A6F2"
 ```
 
-種類の名前は `executable`（実行ファイル）/ `archive`（圧縮ファイル）/ `image`（画像）/
-`video`（動画）/ `audio`（音声）/ `document`（文書）の 6 つです。書いた種類だけが既定の色を
-置き換えます。読めない色や知らない種類名は、その行だけが無視されます。
+There are 6 kind names: `executable` (executable files) / `archive` (archives) / `image` (images) /
+`video` (videos) / `audio` (audio) / `document` (documents). Only the kinds you write replace the
+default colors. A color that cannot be read, or an unknown kind name, is ignored for that line only.
 
-`enabled` / `dim_hidden` / `warn_suspicious_names` はそれぞれ別々に効きます。色分けをやめても、
-隠しファイルを薄く表示する設定と、次に説明する警告色は残ります。あとで説明する日時の色分けと
-属性の色分けも、これらとは別々に効きます。
+`enabled` / `dim_hidden` / `warn_suspicious_names` each work separately. Even if you stop coloring, the
+setting that shows hidden files dimmed and the warning color described next remain. The date coloring
+and the attribute coloring described later also work separately from these.
 
-### 偽装が疑われる名前の警告
+### Warning for names suspected of spoofing
 
-拡張子を偽って見せかけたファイル名を、種類ごとの色より**優先して**警告色で表示します。既定で
-有効です。ダウンロードフォルダーでの誤実行を防ぐための表示なので、上の `enabled` を切っても
-残ります。
+A file name made to look as if it had a different extension is shown in the warning color, **taking
+priority over** the color for its kind. It is enabled by default. Because this display is meant to
+prevent running something by mistake in the Downloads folder, it remains even if you turn off `enabled`
+above.
 
-拾うのは次の 3 つです。
+It picks up the following 3.
 
-- **文字の並びを反転させる制御文字を含む名前**。`photo` のうしろに反転を指示する見えない文字を
-  置き、続けて `gnp.exe` と書くと、一覧では画像ファイルのように見えるのに実体は `.exe` です
-  （この文書に実物を載せるとこの行自体が反転してしまうため、文字そのものは省いています）。
-  この種類だけは色を付けるだけでなく、**表示そのものを直します**——次の「見えない文字の
-  可視化」を参照してください。
-- **拡張子の直前に空白が 4 つ以上ある名前**。`document.txt          .exe` のように、本当の
-  拡張子を一覧の右端の外へ押し出す手口です。全角空白でも同じように拾います。
-- **無害な拡張子の後ろに、実行される拡張子が続く名前**。`invoice.pdf.exe` のほか、
-  ショートカットやスクリプトも対象です（`invoice.pdf.lnk` / `請求書.pdf.js` /
-  `photo.jpg.hta` など）。拡張子のあいだに空白を挟んだ `invoice.pdf .exe` も同じく拾います。
+- **A name containing a control character that reverses the order of characters.** If you put, after
+  `photo`, an invisible character that instructs reversal, and then write `gnp.exe`, the list makes it
+  look like an image file while it is really an `.exe` (the character itself is omitted here, because
+  putting the real thing in this document would reverse this very line). For this kind alone, it does
+  not just add color but **fixes the display itself** — see "Making invisible characters visible" below.
+- **A name with 4 or more spaces just before the extension.** In a name such as
+  `document.txt          .exe`, it is a trick that pushes the real extension outside the right edge of
+  the list. Full-width spaces are picked up in the same way.
+- **A name where an executable extension follows a harmless extension.** Besides `invoice.pdf.exe`,
+  shortcuts and scripts are also covered (`invoice.pdf.lnk` / `report.pdf.js` / `photo.jpg.hta` and the
+  like). `invoice.pdf .exe`, with a space between the extensions, is picked up in the same way.
 
-版番号を挟んだ `setup.v1.exe` や、`data.tar.gz` のような普通の二重拡張子は警告しません。
-`my file .txt` のように空白が数個だけの名前も対象外です。
+An ordinary double extension such as `setup.v1.exe` with a version number in it, or `data.tar.gz`, is
+not warned about. A name with only a few spaces, such as `my file .txt`, is also excluded.
 
-ソースコードを置いたフォルダーでは、`bundle.html.js` のような生成物が警告色になることが
-あります。`.js` は偽装によく使われるので、取りこぼすより警告する側に倒しています。警告色が
-付いても操作は一切妨げられません（名前の色が変わるだけです）。気になるときは
-`warn_suspicious_names = false` で切れます。
+In a folder that holds source code, generated files such as `bundle.html.js` may show the warning color.
+`.js` is often used for spoofing, so it errs on the side of warning rather than missing one. Even with
+the warning color, no operation is blocked at all (only the color of the name changes). If it bothers
+you, you can turn it off with `warn_suspicious_names = false`.
 
-警告色を変えたいときは `suspicious_light` / `suspicious_dark` に書きます。既定の色は、種類ごとの
-6 色のどれとも見間違えないマゼンタ系です。ハイコントラスト表示中は、この設定に関わらず色を
-付けません。
+To change the warning color, write `suspicious_light` / `suspicious_dark`. The default color is a
+magenta that cannot be mistaken for any of the 6 colors by kind. Under high contrast display, no color
+is applied regardless of this setting.
 
-### 見えない文字の可視化
+### Making invisible characters visible
 
-上の 1 つめ——**文字の並びを反転させる制御文字**——については、色を付けるだけでは足りません。
-色は「この名前は怪しい」と伝えるだけで、反転そのものは画面に残ったままだからです。そこで
-NextFiler は、名前に含まれるこの種の文字を `<U+202E>` のような**見える綴りへ開いて**表示します。
-実体が「`photo` + 反転指示 + `gnp.exe`」のファイルは `photo<U+202E>gnp.exe` と並び、本当の
-拡張子 `.exe` が末尾に見えます（開かないと `photoexe.png` と読めてしまいます）。
+For the first one above — **the control character that reverses the order of characters** — adding color
+is not enough. Color only says "this name is suspicious", and the reversal itself is still left on the
+screen. So NextFiler **expands** this kind of character in a name into a **visible spelling** such as
+`<U+202E>` when displaying it. A file whose real name is "`photo` + reversal instruction + `gnp.exe`"
+is lined up as `photo<U+202E>gnp.exe`, and the real extension `.exe` can be seen at the end (without
+expanding, it would read as `photoexe.png`).
 
-除去せずに綴りへ開くのは、消してしまうと**表示名と実際の名前が黙って食い違う**ためです。
-見えているとおりに打ち込んでも見つからないファイルができるより、「ここに何かが埋まっている」と
-見せるほうが安全です。
+The reason it is expanded into a spelling instead of being removed is that removing it would **silently
+make the displayed name differ from the actual name**. Showing "something is buried here" is safer than
+leaving a file that cannot be found even when you type it as it appears.
 
-開いて表示するのは次の場所です。
+It is expanded in the following places.
 
-- ファイル一覧（詳細表示・グリッド表示）とグループの見出し
-- 左のフォルダーツリー
-- タブの見出しとパンくず（フォルダー名）
-- ホーム画面のカード（最近のファイル・ドライブ）
-- マウスを重ねたときのインフォチップ、プレビューペインの見出し
-- 上書きの確認・削除の確認・コピー / 移動の確認
-- 画面読み上げソフトへ渡す名前（画面に見えているものと同じ綴り）
+- The file list (details view, grid view) and group headings
+- The folder tree on the left
+- Tab titles and the breadcrumbs (folder names)
+- Cards on the Home screen (recent files, drives)
+- Info tips shown when the mouse is over something, and the heading of the Preview Pane
+- Overwrite confirmations, delete confirmations, and copy / move confirmations
+- The name passed to screen readers (the same spelling as what is visible on screen)
 
-逆に、**名前を編集する場所では開きません**。F2 のリネーム欄とアドレスバーには実際の名前が
-そのまま入るので、開いた綴りを間違って確定してしまうことはありません。絞り込み（フィルター）
-やコピー・移動が見るのも実際の名前です。プレビューペインに映すファイルの**中身**も対象外で、
-アラビア語やヘブライ語の文書はそのまま正しく表示されます。
+Conversely, **it is not expanded where you edit a name**. The actual name goes as it is into the F2
+rename field and the address bar, so there is no risk of confirming the expanded spelling by mistake.
+Filtering, and copy / move, also look at the actual name. The **contents** of a file shown in the
+Preview Pane are also excluded, and documents in Arabic or Hebrew are displayed correctly as they are.
 
-進捗ダイアログ・プロパティのタイトル・転送レポートのように、**操作を始めたあとで名前を出す
-だけの表示**は今のところ実際の名前をそのまま出します（そこで実行や削除を決めるわけではない
-ため）。開くかどうかは、ファイルを開く・消す・上書きするといった**判断をする画面**を基準に
-しています。
+For **displays that only show a name after an operation has started**, such as the progress dialog, the
+title of Properties and the transfer report, the actual name is shown as it is for now (because nothing
+is decided to run or delete there). Whether to expand is based on the **screens where a decision is
+made**, such as opening, deleting or overwriting a file.
 
-### 更新日時の新しさで色を変える
+### Coloring by how recent the modified time is
 
-最後に更新してからの経過時間で、**「更新日時」列**の文字色を変えます。新しいものほど暖色、
-古いものほど寒色になるので、最近さわったファイルがひと目で分かります。**既定ではオフ**です。
+Based on the time elapsed since the last update, this changes the text color of the **"Date Modified"
+column**. Newer ones are warmer and older ones are cooler, so you can see at a glance the files you
+touched recently. **The default is off.**
 
 ```toml
 [file_colors]
-age_colors = true             # 更新日時の色分けを使う
+age_colors = true             # use coloring by modified time
 
-[file_colors.age_light]       # 明るい配色のときの色
-day   = "#C43E00"             # 24 時間以内
-week  = "#8A6A00"             # 7 日以内
-month = "#1A6E5E"             # 30 日以内
-older = "#5B6270"             # それ以前
+[file_colors.age_light]       # colors for the light color scheme
+day   = "#C43E00"             # within 24 hours
+week  = "#8A6A00"             # within 7 days
+month = "#1A6E5E"             # within 30 days
+older = "#5B6270"             # older than that
 
-[file_colors.age_dark]        # 暗い配色のときの色
+[file_colors.age_dark]        # colors for the dark color scheme
 day   = "#FF9E6B"
 week  = "#E0C060"
 month = "#66D6BC"
 older = "#A8B0BE"
 ```
 
-既定でオフなのは、この色分けが**すべての行に付く**からです（どのファイルにも「最後に更新して
-からの時間」があります）。既定で入れると一覧の見た目が全体的に変わってしまうため、使いたい方が
-自分で入れる形にしています。
+It is off by default because this coloring is applied to **every row** (every file has a "time since it
+was last updated"). Turning it on by default would change the look of the whole list, so it is left for
+those who want it to turn on themselves.
 
-区切りの時間（24 時間 / 7 日 / 30 日）は変えられません。色は帯ごとに書き換えられます。読めない
-色や知らない帯の名前は、その行だけが無視されます。
+The boundary times (24 hours / 7 days / 30 days) cannot be changed. Colors can be rewritten band by
+band. A color that cannot be read, or an unknown band name, is ignored for that line only.
 
-名前の色（種類ごとの色分け・警告色）とは**別の列**なので、両方を同時に使えます。`age_colors` は
-`enabled` とは別々に効くので、種類ごとの色分けを切ったままこちらだけ使うこともできます。
+It is a **separate column** from the name color (coloring by kind and the warning color), so you can use
+both at once. `age_colors` works separately from `enabled`, so you can also use only this one while
+leaving coloring by kind turned off.
 
-色が付くのは**詳細表示の「更新日時」列だけ**です。「作成日時」列に同じ色を出すには、次の設定を
-別に入れます。グリッド表示には列そのものが無いので出ません。更新日時が分からないファイル
-（列が `----` のもの）と `..` にも付きません。ハイコントラスト表示中は、この設定に関わらず色を
-付けません。
+The color appears **only in the "Date Modified" column of details view**. To show the same colors in the
+"Date Created" column, turn on the next setting separately. Grid view has no such column, so nothing
+appears. It is also not applied to files whose modified time is unknown (those whose column is `----`)
+or to `..`. Under high contrast display, no color is applied regardless of this setting.
 
-なお、色が切り替わるのはその行が描き直されたときです。ウィンドウを開いたまま日付をまたいでも、
-その場で勝手に色が変わることはありません。
+Note that colors switch when that row is redrawn. Even if the date changes while the window is left
+open, the colors do not change on their own at that moment.
 
-### 作成日時の新しさで色を変える
+### Coloring by how recent the created time is
 
-同じ帯・同じ色を**「作成日時」列**にも出します。**既定ではオフ**です。
-
-```toml
-[file_colors]
-created_age_colors = true     # 作成日時の色分けを使う
-```
-
-色は上の `[file_colors.age_light]` / `[file_colors.age_dark]` を「更新日時」列と**共有します**。
-同じ「24 時間以内」が列によって違う色になると、色の意味が読めなくなるためです。
-
-切り替えは「更新日時」列と別々です。片方だけ使うことも、両方使うこともできます（同じ行で
-更新日時と作成日時の帯が違うのは普通なので、それぞれの列がそれぞれの色になります）。
-
-「作成日時」列は既定では表示されていないので、列を出すまでは有効にしても見た目は変わりません
-（列ヘッダーの右クリックから出せます）。作成日時を持たない場所（S3・Seafile・SFTP / FTP・書庫の中・
-Dropbox）では、列が `----` のままで色も付きません。
-
-### 属性で色を変える
-
-読み取り専用やシステムといった属性を持つ項目の**名前**を、専用の色で表示します。
-**既定ではオフ**です。
+The same bands and the same colors are also shown in the **"Date Created" column**. **The default is
+off.**
 
 ```toml
 [file_colors]
-attribute_colors = true       # 属性による色分けを使う
+created_age_colors = true     # use coloring by created time
 ```
 
-有効にすると、**読み取り専用**と**システム**の項目が同じ色（黄緑）で表示されます。種類ごとの
-色分けより**優先**します（優先順位は 偽装名の警告 > 属性 > 種類ごとの色分け）。種類ごとの
-色分けと違って、**フォルダーにも付きます**——システムフォルダーや隠しフォルダーは、属性そのものに
-意味があるためです。
+The colors **share** `[file_colors.age_light]` / `[file_colors.age_dark]` above with the "Date Modified"
+column. This is because if the same "within 24 hours" had a different color in each column, the meaning
+of the colors could not be read.
 
-ただし、**「読み取り専用」だけはフォルダーには付きません**。Windows はフォルダーのこの印を
-「読み取り専用」の意味では使っておらず、**「表示をカスタマイズしているフォルダー」の目印**に
-しています（この開発機で数えたところ、ユーザーフォルダー直下の 62 個中 13 個——デスクトップ・
-ドキュメント・ダウンロード・ピクチャ・OneDrive など——にこの印が付いていました）。付けてしまうと
-よく開くフォルダーが軒並み色付きになり、色が何も伝えなくなります。ファイルの「読み取り専用」は
-言葉どおりの意味なので、そちらには付きます。
+The switch is separate from the "Date Modified" column. You can use just one, or both (it is normal for
+the modified and created bands of the same row to differ, so each column gets its own color).
 
-対象の属性と色を自分で決めるには、規則を書きます。**上から順に照合して、最初に当たった規則の
-色**を使います。
+The "Date Created" column is not shown by default, so until you show the column, turning it on does not
+change the look (you can show it from the right-click menu of the column header). In places that have no
+created time (S3, Seafile, SFTP / FTP, inside archives, Dropbox), the column stays `----` and no color
+is applied.
+
+### Coloring by attribute
+
+The **name** of an item that has an attribute such as read-only or system is shown in a dedicated color.
+**The default is off.**
+
+```toml
+[file_colors]
+attribute_colors = true       # use coloring by attribute
+```
+
+When enabled, **read-only** and **system** items are shown in the same color (yellow-green). It
+**takes priority over** coloring by kind (the priority order is spoofed-name warning > attribute >
+coloring by kind). Unlike coloring by kind, **it also applies to folders** — for a system folder or a
+hidden folder, the attribute itself carries meaning.
+
+However, **"read-only" alone is not applied to folders**. Windows does not use this mark on a folder to
+mean "read-only"; it uses it as a **marker of a "folder with a customized view"** (counted on the
+developer's PC, 13 of the 62 directly under the user folder — Desktop, Documents, Downloads, Pictures,
+OneDrive and so on — had this mark). If it were applied, the frequently opened folders would nearly all
+be colored, and the color would convey nothing. A file's "read-only" means what it says, so it is
+applied to files.
+
+To decide the attributes and colors yourself, write rules. They are matched **from the top, and the
+color of the first rule that matches** is used.
 
 ```toml
 [[file_colors.attribute_rules]]
@@ -1365,140 +1377,153 @@ light = "#467800"
 dark  = "#A5D364"
 ```
 
-`attr` に書けるのは `readonly`（読み取り専用）/ `hidden`（隠し）/ `system`（システム）/
-`archive`（アーカイブ属性）/ `compressed`（NTFS 圧縮）/ `encrypted`（NTFS 暗号化）の 6 つです。
-ここの `archive` は「アーカイブ属性」で、種類ごとの色分けに書く `archive`（圧縮ファイル）とは
-別のものです。
+`attr` can be one of 6: `readonly` (read-only) / `hidden` (hidden) / `system` (system) / `archive`
+(archive attribute) / `compressed` (NTFS compression) / `encrypted` (NTFS encryption). The `archive`
+here is the "archive attribute", which is different from the `archive` (archives) written in coloring by
+kind.
 
-規則を**1 つでも書くと、上の 2 つ（読み取り専用・システム）の既定を丸ごと置き換えます**。
-1 行だけ足すことはできません（順番に意味があるためです）。色を省いた規則は既定の色になります。
-読めない色や知らない属性名は、その行だけが無視されます。
+If you **write even one rule, it replaces the default of the two above (read-only and system) as a
+whole**. You cannot add just one line (because the order has meaning). A rule without colors gets the
+default color. A color that cannot be read, or an unknown attribute name, is ignored for that line only.
 
-既定で読み取り専用とシステムが同じ色なのは、名前の色に使える色がもう残っていないためです。
-種類ごとの 6 色と警告色ですでに色相が埋まっており、どれとも見分けが付く色は 1 つしか取れません。
-属性ごとに分けたいときは、上のように規則ごとに色を書いてください。
+By default read-only and system have the same color because there are no colors left that can be used
+for a name. The hues are already filled by the 6 colors by kind and the warning color, and only one
+color can be taken that can be told apart from all of them. If you want to separate them by attribute,
+write a color for each rule, as above.
 
-隠しファイルが既定の規則に入っていないのは、薄く表示する設定（`dim_hidden`）が既にあるためです
-（規則に書けば色も付けられます。薄い表示と色は同時に効きます）。アーカイブ属性はほとんどの
-ファイルに付いているので、これも既定には入れていません。
+Hidden files are not in the default rules because there is already a setting that shows them dimmed
+(`dim_hidden`) (if you write it in a rule, a color can be applied too. The dimmed display and the color
+work at the same time). The archive attribute is not in the defaults either, because most files have it.
 
-属性を持たない場所（クラウド・書庫の中・SFTP / FTP）では色は付きません。ハイコントラスト表示中は、
-この設定に関わらず色を付けません。`attribute_colors` は `enabled` とは別々に効きます。
+In places that have no attributes (the cloud, inside archives, SFTP / FTP), no color is applied. Under
+high contrast display, no color is applied regardless of this setting. `attribute_colors` works
+separately from `enabled`.
 
-### 状態バッジ
+### Status badges
 
-一覧のアイコンの隅に、そのファイルの状態を小さな丸で重ねます。いまは Git で管理している
-フォルダーの状態（変更あり / 追加 / 削除 / 衝突 / 未追跡）を表示します。既定で有効です。
+A small circle showing the file's state is overlaid on the corner of the icon in the list. For now it
+shows the state of folders managed with Git (changed / added / deleted / conflicted / untracked). It is
+enabled by default.
 
 ```toml
 [overlays]
 enabled = true
 ```
 
-切ると、バッジが消えるだけでなく状態の調べ物自体を行わなくなります。
+When turned off, not only do the badges disappear, but the state is no longer checked at all.
 
-### ファイルタグ
+### File tags
 
-ファイルやフォルダーに色付きのタグを付けられます。既定で有効です。
+You can attach colored tags to files and folders. It is enabled by default.
 
 ```toml
 [tags]
 enabled = true
 ```
 
-タグの内容そのものは `config.toml` ではなく、隣の `tags.toml` に保存されます（設定が既定へ
-戻ってしまってもタグまで失わないように分けてあります）。タグの作成・改名・色の変更・削除は、
-項目を右クリック →「タグ」→「タグの管理...」から行います。
+The tags themselves are saved not in `config.toml` but in `tags.toml` next to it (they are kept separate
+so that you do not lose the tags even if the settings go back to the defaults). You create, rename,
+recolor and delete tags from right-click on an item > "Tags" > "Manage Tags...".
 
-付け外しは「タグ」サブメニューから行います。**登録した順に上から 9 個までは、名前の前に番号が
-出ます**。メニューを開いたままその数字キーを押せば、その場で付け外しできます（`1` を押せば
-1 番目のタグ）。複数のファイルに印を付けてから開けば、まとめて付け外しできます——選んだ全部に
-付いているタグを押すと外れ、そうでなければ全部に付きます。「すべてのタグを外す」で、選んだ
-ファイルのタグを一度に落とせます。
+You attach and remove them from the "Tags" submenu. **Up to the first 9 tags, in the order they were
+registered, get a number in front of their names.** While the menu is open, press that number key and
+the tag is attached or removed on the spot (press `1` for the 1st tag). If you mark several files and
+then open it, you can attach or remove for all of them at once — pressing a tag that all the selected
+files have removes it, and otherwise it is attached to all. With "Remove All Tags" you can clear the
+tags of the selected files at once.
 
-マウスを使わずに同じポップアップを出したいときは、コマンドパレット（`:`）で `tag-items` と
-打つか、`config.toml` の `[keybindings]` で好きなキーに割り当てます
-（[キーボードショートカット](keyboard.md#operations-with-no-default-key)）。
+If you want to bring up the same popup without the mouse, type `tag-items` in the command palette (`:`),
+or assign it to any key in `[keybindings]` of `config.toml`
+([Keyboard shortcuts](keyboard.md#operations-with-no-default-key)).
 
-左のツリーには「タグ」セクションが出ます。タグを選ぶと、そのタグが付いた項目がフォルダーや
-ドライブを横断して 1 つの一覧に並びます（ローカルとクラウドが同じ一覧に混ざります）。それぞれの
-置き場所は「場所」列で分かります。ローカルなら `C:\work\docs`、接続先やクラウドならアドレス欄と
-同じ形（`sftp://alice@example.com:22/home/alice` など）で出ます。この一覧からファイルを開いたり、
-反対のペインへコピー / 移動したりできます。圧縮（`P`）もできますが、選んだ項目が全部同じ
-フォルダーにあるときだけで、書庫はそのフォルダーに作られます（接続先やクラウド上の項目は圧縮できません）。
-書庫の行なら展開（`U`）もできます。展開先を訊く画面の初期値は、その書庫が置かれているフォルダーです
-（圧縮と同じく、接続先やクラウド上の書庫は展開できません）。
+The tree on the left shows a "Tags" section. When you select a tag, the items with that tag line up in
+one list across folders and drives (local and cloud are mixed in the same list). The place where each
+one is kept is shown in the "Location" column: for local ones, `C:\work\docs`, and for connection
+targets and the cloud, the same form as the address bar (such as
+`sftp://alice@example.com:22/home/alice`). From this list you can open files and copy / move them to the
+opposite pane. You can also compress (`P`), but only when the selected items are all in the same
+folder, and the archive is created in that folder (items on connection targets and the cloud cannot be
+compressed). For a row that is an archive you can also extract (`U`). The initial value on the screen
+that asks for the extraction destination is the folder where that archive is kept (as with compressing,
+archives on connection targets and the cloud cannot be extracted).
 
-いまの作業のためだけに散らばったファイルをまとめたいときは、選んでから「タグ」→「新しい一時タグに
-まとめる」を使います（パレットでは `new-temporary-tag`）。`作業セット 1` のような名前の**一時タグ**が
-作られ、ツリーの「タグ」セクションから 1 つの一覧として開けます。一時タグは `tags.toml` に保存されず、
-**アプリを終了すると消えます**。ツリーやメニューでは名前に「（一時）」が付くので、普通のタグと
-見分けられます。残しておきたくなったら「タグの管理...」で「一時タグ（終了時に破棄）」のチェックを
-外して「更新」すれば、普通のタグになります。
+When you want to gather files scattered about only for the work at hand, select them and use "Tags" >
+"Group into New Temporary Tag" (`new-temporary-tag` in the palette). A **temporary tag** with a name
+such as `Work set 1` is created and can be opened as one list from the "Tags" section of the tree. A
+temporary tag is not saved in `tags.toml`, and **disappears when you quit the app**. In the tree and
+menus, "(temporary)" is added to its name, so you can tell it apart from an ordinary tag. If you decide
+you want to keep it, clear the check "Temporary (discarded on exit)" in "Manage Tags..." and press
+"Update", and it becomes an ordinary tag.
 
-Google ドライブと Box の項目だけは「場所」列が空欄になります。これらのサービスはファイルを
-「どこにあるか」ではなく ID で識別するため、置き場所を出すには 1 件ずつ問い合わせが要るからです。
+Only for Google Drive and Box items, the "Location" column is blank. These services identify files by
+ID, not by "where they are", so showing the location needs a query for each item.
 
-タグは実体に付いていきます。移動・リネーム・コピーをしてもタグは外れず、フォルダーごと動かせば
-その中のファイルのタグもまとめて追従します。取り消しで戻せばタグも元に戻ります。
-ごみ箱へ送っただけならタグは残るので、戻せばそのまま付いています（完全に削除したときは落ちます）。
+Tags follow the item itself. Even if you move, rename or copy it, the tag does not come off, and if you
+move a folder, the tags of the files inside follow along together. If you restore with Undo, the tags are
+restored too. If it was only sent to the Recycle Bin, the tag remains, so if you restore it, it is
+attached as it was (when it is permanently deleted, it is dropped).
 
-アプリの外（エクスプローラー等）でファイルを消したり動かしたりした分は追従できません。溜まった
-分は「タグ」→「見つからない付与を掃除...」で落とせます（件数を確認してから実行します）。接続
-されていないドライブやログインしていないクラウドの項目は、確かめようがないので対象外です。
+Changes made by deleting or moving files outside the app (in Explorer and so on) cannot be followed.
+What has accumulated can be dropped with "Tags" > "Sweep Missing Assignments..." (it runs after you
+confirm the count). Items on drives that are not connected, or on cloud services you are not signed in
+to, cannot be checked, so they are excluded.
 
-`S` の検索では `tag:作業中` のように書いて、現在のフォルダー配下をタグで絞り込めます。
-カンマで並べると「どれか」（`tag:作業中,あとで読む`）、`tag:` を重ねると「すべて」
-（`tag:作業中 tag:重要`）の意味になります。`type:` や `after:` と組み合わせられます。
+In a search with `S`, you can write something like `tag:work` to narrow by tag under the current
+folder. Listing with a comma means "any" (`tag:work,read-later`), and repeating `tag:` means "all"
+(`tag:work tag:important`). It can be combined with `type:` and `after:`.
 
-切ってもタグは消えず、表示が止まるだけです。ツリーの「タグ」セクションも出なくなります。
+Turning it off does not erase the tags; the display just stops. The "Tags" section of the tree also
+stops appearing.
 
-#### 条件に合うものへ自動で付ける
+#### Attaching automatically to what matches a condition
 
-「タグ」→「自動付与ルール...」で、名前や条件に合う項目へタグを自動で付けられます。1 つの
-ルールは「付けるタグ」「条件」「場所」の組で、条件の書き方は検索と同じです。
+With "Tags" > "Auto-Tagging Rules...", you can automatically attach a tag to items that match a name or
+a condition. One rule is a set of "tag to attach", "condition" and "location", and the condition is
+written the same way as in search.
 
-| 書き方 | 意味 |
+| How to write | Meaning |
 | --- | --- |
-| `*.bak` | 名前が `.bak` で終わるもの（`*` と `?` が使えます） |
-| `*.jpg;*.png` | どちらかに当てはまるもの（`;` で並べます） |
-| `報告` | 名前に「報告」を含むもの（`*` `?` を使わなければ部分一致です） |
-| `m/^img\d+/` | 正規表現で指定します（`m/` と `/` で囲みます。書いた場所がどこかに含まれていれば当てはまり、先頭に固定したいときは `^` を書きます） |
-| `type:image` | 画像ファイル（`type:pdf` のように拡張子でも書けます） |
-| `after:2026-01-01` | その日以降に更新されたもの |
-| `before:2026-01-01` | その日より前に更新されたもの（`after:` と組み合わせると期間になります） |
-| `size:>10MB` | 10MB を超えるもの（`>=` `<` `<=` や `1MB..100MB` のような範囲も書けます。フォルダーには当てはまりません） |
-| `attr:hidden` | 隠しファイル（`readonly`＝読み取り専用、`system`＝システムファイルも指定できます。カンマで区切ると「どれか」、`attr:` を重ねると「すべて」になります） |
+| `*.bak` | Names that end in `.bak` (`*` and `?` can be used) |
+| `*.jpg;*.png` | Those that match either one (separate with `;`) |
+| `report` | Names that contain "report" (if you do not use `*` or `?`, it is a substring match) |
+| `m/^img\d+/` | Specify with a regular expression (enclose in `m/` and `/`. It matches if what you wrote is contained anywhere; write `^` if you want to anchor it to the start) |
+| `type:image` | Image files (you can also write it by extension, like `type:pdf`) |
+| `after:2026-01-01` | Those modified on or after that day |
+| `before:2026-01-01` | Those modified before that day (combined with `after:` it becomes a period) |
+| `size:>10MB` | Those over 10MB (`>=` `<` `<=` and ranges such as `1MB..100MB` can also be written. It does not match folders) |
+| `attr:hidden` | Hidden files (`readonly` = read-only and `system` = system files can also be specified. Separating with a comma means "any", and repeating `attr:` means "all") |
 
-書き方は絞り込み（`/`）やパターンでの一括マークと同じです。写真や曲の情報で絞る
-`width:>1920`（幅）・`height:`（高さ）・`taken:2024`（撮影日時）・`title:`・`artist:`・`album:`・
-`pages:`（ページ数）も書けます。これらはファイルを 1 つずつ開いて読む必要があるため、ルールの
-「場所」に入るフォルダーを開くと、ルールのほかの条件（`*.jpg` など）に合うファイルだけを背景で
-読み込み、読み終えたところでまとめてタグが付きます（読み終わるまでは付きません）。
-クラウドや SFTP など、手元にファイルの実体が無い場所では
-これらの条件に合うものは 0 件になります。
+The way of writing is the same as for filtering (`/`) and marking in bulk by pattern. You can also write
+`width:>1920` (width), `height:`, `taken:2024` (date taken), `title:`, `artist:`, `album:` and `pages:`
+(page count), which narrow by information about photos and songs. Because these require opening and
+reading each file, when you open a folder that falls within the rule's "location", only the files that
+match the rule's other conditions (such as `*.jpg`) are read in the background, and the tags are
+attached all at once when reading finishes (they are not attached until the reading is done). In
+places where the file itself is not at hand, such as the cloud or SFTP, nothing matches these
+conditions.
 
-これらは空白で並べると「すべてを満たすもの」になります（`*.bak type:txt`）。「場所」を書くと、
-そのフォルダーの配下だけが対象になります。空欄ならどこでも対象です。チェックを外すと、条件を
-消さずにそのルールだけ止められます。
+Putting these side by side with spaces means "satisfy all" (`*.bak type:txt`). If you write a
+"location", only what is under that folder is targeted. If it is empty, it applies everywhere. If you
+clear the check, you can stop just that rule without deleting its condition.
 
-自動で付いたタグは**その場で判定して表示しているだけ**で、ファイルに付いた記録としては残り
-ません。そのため次の 2 点が手で付けたタグと違います。
+A tag attached automatically is **only judged and shown on the spot**, and does not remain as a record
+attached to the file. So it differs from a tag you attached by hand in the following 2 points.
 
-- ルールを直したり止めたりすると、その場でぜんぶ消えます（後片付けは要りません）。
-- 左のツリーの「タグ」からたどる一覧には**出ません**（どこを探せばよいかが分からないためです）。
-  `S` の検索で `tag:` を使えば、そのフォルダー配下から探せます。
+- When you fix or stop a rule, they all disappear on the spot (no cleanup is needed).
+- They **do not appear** in the list reached from "Tags" in the tree on the left (because it is unclear
+  where to look). If you use `tag:` in a search with `S`, you can search for them under that folder.
 
-条件が合っているぶんは外せないので、メニューではチェックが付いたまま押せない状態になります
-（押しても見た目が変わらないためです）。外したいときはルールのほうを直してください。手で付けた
-ぶんだけを落としたいときは「すべてのタグを外す」が使えます。
+What matches the condition cannot be removed, so in the menu the check stays on and cannot be pressed
+(because pressing would not change the appearance). If you want to remove it, fix the rule. If you want
+to drop only what you attached by hand, you can use "Remove All Tags".
 
-なお、ファイルの中身で絞る `content:`、空フォルダーだけの `empty:`、タグ自身を指す `tag:` は、
-自動付与ルールでは使えません。
+Note that `content:`, which narrows by file contents, `empty:`, which matches only empty folders, and
+`tag:`, which refers to tags themselves, cannot be used in auto-tagging rules.
 
-### 編集用アプリ（エディター）
+### Editing app (editor)
 
-`E` キーで開くエディターを指定します。書かなければ Windows の関連付け（edit 動詞）に従います。
+This specifies the editor opened with the `E` key. If not written, it follows the Windows association
+(the edit verb).
 
 ```toml
 [editor]
@@ -1507,71 +1532,79 @@ multiple = "together"
 confirm_threshold = 10
 ```
 
-- `command` の書き方は下のビューアーとまったく同じです。**コマンドラインの前半部分**で、
-  開くファイルのパスは実行時に引用符付きで末尾へ足されます。引数を付けられます。パスに
-  空白を含む実行ファイルは自分で `"` で囲んでください（「参照…」で選べば自動で囲まれます）。
-- `multiple` は、チェックで複数のファイルを選んでいるときに `E` を押した場合の動作です。
+- How `command` is written is exactly the same as for the viewer below. It is **the first part of a
+  command line**, and the path of the file to open is appended to the end, in quotation marks, at run
+  time. Arguments can be added. For an executable whose path contains spaces, enclose it in `"`
+  yourself (if you choose it with "Browse...", it is enclosed automatically).
+- `multiple` is the behavior when you press `E` while several files are selected with checks.
 
-  | 値 | 動作 |
+  | Value | Behavior |
   | --- | --- |
-  | `"focused"`（既定） | カーソル行の 1 件だけを開きます |
-  | `"together"` | チェックしたすべてを 1 回で開きます（タブで並びます） |
-  | `"separate"` | チェックしたすべてを 1 件ずつ別々に開きます |
+  | `"focused"` (default) | Opens only the one item at the cursor row |
+  | `"together"` | Opens all the checked ones in one go (they line up in tabs) |
+  | `"separate"` | Opens all the checked ones separately, one at a time |
 
-  `"together"` は `command` を指定したときだけ働きます。指定していないときは `"separate"` と
-  同じ動作になります（Windows の関連付けは 1 回に 1 ファイルしか受け取れないためです）。
-- `confirm_threshold` は「この件数以上を開くときは確認する」件数です。既定は 10 件で、`0` を
-  書くと確認しません。
-- 設定ダイアログの「外部アプリ › エディター」からも指定できます。
+  `"together"` works only when `command` is specified. When it is not specified, it behaves the same as
+  `"separate"` (because a Windows association can receive only one file at a time).
+- `confirm_threshold` is the number "at or above which a confirmation appears when opening that many".
+  The default is 10, and writing `0` means no confirmation.
+- You can also specify it from *External apps > Editor* in the Settings dialog.
 
-閲覧専用アプリ（`V`）は複数選択に対応していません。1 ファイルを見るための道具だからです。
+The view-only app (`V`) does not support multiple selection, because it is a tool for looking at one
+file.
 
-### 差分ツール
+### Diff tool
 
-「差分ツールで比較」（メニューの「ツール」、またはコマンドパレットで `compare-files`）が、2 つのファイル
-（または 2 つのフォルダー）を渡す外部ツールを指定します。
+"Compare with diff tool" (in the *Tools* menu, or `compare-files` in the command palette) specifies the
+external tool that receives 2 files (or 2 folders).
 
 ```toml
 [diff]
 command = '"C:\Program Files\WinMerge\WinMergeU.exe" /u /e'
 ```
 
-- 書かなければ **WinMerge を自動検出**します（Program Files などにある `WinMergeU.exe`）。見つかれば
-  `/u` を付けて起動します。WinMerge 以外を使うときや、別のオプションを付けたいときだけ書いてください。
-- `command` の書き方はエディター・ビューアーとまったく同じで、**コマンドラインの前半部分**です。比較する
-  2 つのパスは、左・右の順に引用符付きで末尾へ足されます。引数を付けられます。パスに空白を含む実行
-  ファイルは自分で `"` で囲んでください（「参照…」で選べば自動で囲まれます）。
-- 例（Beyond Compare）: `command = '"C:\Program Files\Beyond Compare 5\BComp.exe"'`
-- 例（VS Code）: `command = '"C:\Program Files\Microsoft VS Code\Code.exe" --diff'`
-- **何を比較するか**: アクティブなペインでちょうど 2 件をマークしていればその 2 件です。そうでなければ、
-  左右のペインそれぞれのカーソル項目（そのペインでマークが 1 件だけあればそれ）を比較します。左は
-  画面の左のペインです。ファイルとフォルダーの組み合わせは比較できず、フォルダーの比較はローカル同士だけです。
-- **クラウド・SFTP・書庫の中のファイル**も比較できます。いったん一時フォルダー（`%TEMP%\nextfiler-diff`）へ
-  取得してから差分ツールへ渡します（取得中は進捗が出て、途中で中止できます）。取得したファイルは
-  **読み取り専用**です——差分ツールで編集して保存しても元のファイルには戻らないためです（WinMerge では保存しようとすると警告が出ます）。一時ファイルは、
-  取得から 24 時間を過ぎたものを NextFiler が起動時と次の比較のときに消します。
-- 既定のキーはありません。メニューかコマンドパレットから実行するか、`[keybindings]` で割り当ててください。
-- 設定ダイアログの「外部アプリ › 差分ツール」からも指定できます。
+- If not written, **WinMerge is detected automatically** (`WinMergeU.exe` in Program Files and the
+  like). If found, it is started with `/u` added. Write it only when you use something other than
+  WinMerge or want to add other options.
+- How `command` is written is exactly the same as for the editor and the viewer, and it is **the first
+  part of a command line**. The 2 paths to compare are appended to the end, in quotation marks, in the
+  order left, right. Arguments can be added. For an executable whose path contains spaces, enclose it
+  in `"` yourself (if you choose it with "Browse...", it is enclosed automatically).
+- Example (Beyond Compare): `command = '"C:\Program Files\Beyond Compare 5\BComp.exe"'`
+- Example (VS Code): `command = '"C:\Program Files\Microsoft VS Code\Code.exe" --diff'`
+- **What is compared**: If exactly 2 items are marked in the active pane, those 2. Otherwise, the cursor
+  items of the left and right panes (or, in a pane, the one marked item if only one is marked) are
+  compared. Left is the pane on the left of the screen. A combination of a file and a folder cannot be
+  compared, and comparing folders is possible only between local ones.
+- **Files in the cloud, SFTP and inside archives** can also be compared. They are first fetched into a
+  temporary folder (`%TEMP%\nextfiler-diff`) and then passed to the diff tool (progress is shown while
+  fetching, and you can cancel partway). The fetched files are **read-only** — because even if you edit
+  and save in the diff tool, it does not go back to the original file (WinMerge shows a warning when you
+  try to save). NextFiler deletes temporary files more than 24 hours old at startup and at the next
+  comparison.
+- There is no default key. Run it from the menu or the command palette, or assign it in `[keybindings]`.
+- You can also specify it from *External apps > Diff tool* in the Settings dialog.
 
-### 閲覧用アプリ（ビューアー）
+### Viewing app (viewer)
 
-`V` キーで開くアプリを登録します。関連付けとは無関係に、NextFiler の中だけで決まります。
+This registers the app opened with the `V` key. It is decided only inside NextFiler, independent of the
+association.
 
 ```toml
 [viewer]
 command = '"C:\Program Files\Notepad++\notepad++.exe" -multiInst'
 ```
 
-- 値は**コマンドラインの前半部分**です。開くファイルのパスは実行時に引用符付きで末尾へ
-  足されるので、ここには書きません。
-- 引数を付けられます。
-- **パスに空白を含む実行ファイルは自分で `"` で囲んでください。** 設定ダイアログの「参照…」で
-  選んだ場合は必要に応じて自動で囲まれます。
+- The value is **the first part of a command line**. The path of the file to open is appended to the
+  end, in quotation marks, at run time, so do not write it here.
+- Arguments can be added.
+- **For an executable whose path contains spaces, enclose it in `"` yourself.** If you choose it with
+  "Browse..." in the Settings dialog, it is enclosed automatically when necessary.
 
-#### 拡張子で開くアプリを変える
+#### Changing the app by extension
 
-巨大なログは高機能なテキストビューアー、バイナリは Hex エディター、画像は画像ビューアー、と
-いった振り分けを 1 つの `V` キーでできます。
+You can do things like "a feature-rich text viewer for huge logs, a hex editor for binaries, an image
+viewer for images" with the single `V` key.
 
 ```toml
 [[viewer.rules]]
@@ -1583,22 +1616,25 @@ patterns = "*.bin;*.dat"
 command = '"C:\tools\hexedit.exe"'
 ```
 
-- **書いた順に上から判定し、最初に当てはまった行のアプリで開きます。** どれにも当てはまらな
-  ければ、上の `[viewer] command` で開きます。
-- 対象のファイル名の書き方は**即時フィルター（`/`）の名前の部分と同じ**です（`size:` のような条件は書けません）。
-  - `*` や `?` を含む書き方は、ファイル名**全体**に対する指定になります（`*.log` は拡張子が
-    log のものだけ）。この書き方のときだけ、`;` で区切って複数書けます。
-  - 含まない書き方は名前の**一部**として、書いたとおりに探します。`log` と書くと `catalog.txt`
-    にも当たるので、拡張子だけに効かせたいときは `*.log` と書いてください。
-  - **`log;txt` のように `*` や `?` を使わずに `;` で並べても、区切りとしては働きません**
-    （`log;txt` という並びを探すことになり、どのファイルにも当たりません）。`*.log;*.txt` と
-    書いてください。
-  - `m/^img\d+/` のように `m/` と `/` で囲むと、正規表現で指定できます。
-- `command` の書き方は上と同じです（前半部分だけ・引数を付けられる・空白を含むパスは `"` で
-  囲む）。
-- **同じ行に 2 つ以上のアプリを書くと、`V` を押したときにどれで開くかを選ぶメニューが出ます。**
-  2 つ目以降は `commands` に並べます（[開くアプリ](#開くアプリ拡張子ごとの割り当て)と同じ
-  書き方です）。
+- **Rows are checked from the top in the order written, and the app of the first row that matches
+  opens it.** If none match, it opens with `[viewer] command` above.
+- The way to write the target file names is **the same as the name part of the instant filter (`/`)**
+  (conditions such as `size:` cannot be written).
+  - A pattern that contains `*` or `?` is a specification against the **whole** file name (`*.log`
+    matches only those whose extension is log). Only in this form can you write several, separated by
+    `;`.
+  - A pattern without them is searched for as written, as **part** of the name. Writing `log` also
+    matches `catalog.txt`, so write `*.log` if you want it to apply to the extension only.
+  - **Writing items side by side with `;` without using `*` or `?`, as in `log;txt`, does not work as a
+    separator** (it searches for the sequence `log;txt`, which matches no file). Write
+    `*.log;*.txt`.
+  - If you enclose it in `m/` and `/`, as in `m/^img\d+/`, you can specify it with a regular
+    expression.
+- How `command` is written is the same as above (first part only, arguments can be added, enclose a
+  path with spaces in `"`).
+- **If you write 2 or more apps in the same row, pressing `V` shows a menu to choose which one to open
+  with.** List the 2nd and later in `commands` (the way of writing is the same as for
+  [Open with](#open-with-assignment-by-extension)).
 
   ```toml
   [[viewer.rules]]
@@ -1607,17 +1643,17 @@ command = '"C:\tools\hexedit.exe"'
   commands = ['"C:\tools\binviewer.exe"']
   ```
 
-- 設定ダイアログの「外部アプリ › ビューアー」からも、追加・編集・並べ替えができます。並び順が
-  そのまま判定の順番です。
+- You can also add, edit and reorder from *External apps > Viewer* in the Settings dialog. The order is
+  the order of matching, as it is.
 
-`V` が働かない条件は [困ったときは](troubleshooting.md#the-viewer-does-not-open-with-the-v-key) を
-参照してください。
+For the conditions under which `V` does not work, see
+[Troubleshooting](troubleshooting.md#the-viewer-does-not-open-with-the-v-key).
 
-### 開くアプリ（拡張子ごとの割り当て）
+### Open with (assignment by extension)
 
-`Enter`・ダブルクリック・`X` キーでファイルを開くときのアプリを、ファイル名ごとに決められます。
-**Windows の関連付けは変えません。** ここに当てはまる行があるときだけそのアプリで開き、無ければ
-これまでどおり関連付けで開きます。
+You can decide, per file name, the app used when you open a file with `Enter`, a double-click or the
+`X` key. **It does not change the Windows association.** Only when there is a matching row does it open
+with that app, and otherwise it opens with the association as before.
 
 ```toml
 [[open_rules]]
@@ -1629,10 +1665,10 @@ patterns = "*.log;*.txt"
 command = '"C:\tools\largefileviewer.exe" -readonly'
 ```
 
-- **書いた順に上から判定し、最初に当てはまった行のアプリで開きます。** どれにも当てはまらな
-  ければ Windows の関連付けで開きます。
-- **同じ行に 2 つ以上のアプリを書くと、開くときにどれで開くかを選ぶメニューが出ます。**
-  2 つ目以降は `commands` に並べます。
+- **Rows are checked from the top in the order written, and the app of the first row that matches
+  opens it.** If none match, it opens with the Windows association.
+- **If you write 2 or more apps in the same row, a menu to choose which one to open with appears when
+  opening.** List the 2nd and later in `commands`.
 
   ```toml
   [[open_rules]]
@@ -1641,219 +1677,236 @@ command = '"C:\tools\largefileviewer.exe" -readonly'
   commands = ['"C:\Program Files\Microsoft VS Code\Code.exe"', 'notepad.exe']
   ```
 
-  メニューは書いた順に並び、先頭 9 個は数字キーでも選べます。`Esc` で閉じれば何も起動しません。
-  設定ダイアログからも作れます——「起動するアプリ」の欄は**1 行に 1 つ**で、2 行以上書けば
-  メニューが出ます（「参照…」で選んだアプリは末尾の行に足されます）。
-- **別々の行に同じパターンを書いてもメニューは出ません。** 当たるのは最初の 1 行だけです。
-  選ばせたいアプリは**同じ行にまとめて**書いてください。
-- 対象のファイル名の書き方は[閲覧用アプリ](#拡張子で開くアプリを変える)とまったく同じです
-  （`*` や `?` を含めれば名前全体に対する指定で `;` で複数書ける、含まなければ名前の一部、
-  `m/…/` で囲めば正規表現）。
-- `command` は**コマンドラインの前半部分**です。開くファイルのパスは実行時に引用符付きで末尾へ
-  足されるので、ここには書きません。引数を付けられます。パスに空白を含む実行ファイルは自分で
-  `"` で囲んでください（「参照…」で選べば自動で囲まれます）。
-- 設定ダイアログの「外部アプリ › 開くアプリ」からも、追加・編集・並べ替えができます。並び順が
-  そのまま判定の順番です。
-- **クラウドや書庫の中、ごみ箱の項目には効きません。** 外部のアプリへ渡せる Windows のパスが
-  無いためで、これらはこれまでどおりブラウザーや Office で開きます。
-- **ショートカット（`.lnk`）は、ショートカット自身の名前で判定します。** リンク先がフォルダーなら
-  そのフォルダーへ移動しますが、ファイルを指すショートカットはショートカットのまま Windows へ
-  渡します（そうしないと、ショートカットに設定した引数や作業フォルダーが失われるためです）。
-  つまり `*.md` の行を書いても、`report.md` へのショートカットは関連付けで開きます。
-  ショートカット自体を振り分けたいときは `*.lnk` と書いてください。
+  The menu lines up in the order written, and the first 9 can also be chosen with number keys. If you
+  close it with `Esc`, nothing is launched. You can also make it from the Settings dialog — the
+  "Applications to launch" field takes **one per line**, and if you write 2 or more lines the menu
+  appears (an app chosen with "Browse..." is added to the last line).
+- **Writing the same pattern in separate rows does not bring up a menu.** Only the first row matches.
+  Write the apps you want to choose from **together in the same row**.
+- The way to write the target file names is exactly the same as for the
+  [viewer](#changing-the-app-by-extension) (if it contains `*` or `?` it is a specification against the
+  whole name and several can be written with `;`; if not, it is part of the name; if enclosed in `m/…/`,
+  it is a regular expression).
+- `command` is **the first part of a command line**. The path of the file to open is appended to the
+  end, in quotation marks, at run time, so do not write it here. Arguments can be added. For an
+  executable whose path contains spaces, enclose it in `"` yourself (if you choose it with "Browse...",
+  it is enclosed automatically).
+- You can also add, edit and reorder from *External apps > Open with* in the Settings dialog. The order
+  is the order of matching, as it is.
+- **It does not apply to items in the cloud, inside archives, or in the Recycle Bin.** This is because
+  there is no Windows path that can be handed to an external app, and these open in a browser or Office
+  as before.
+- **A shortcut (`.lnk`) is matched by the shortcut's own name.** If the link target is a folder, it
+  moves to that folder, but a shortcut pointing to a file is handed to Windows as the shortcut (if not,
+  the arguments and working folder set on the shortcut would be lost). That means that even if you
+  write a `*.md` row, a shortcut to `report.md` opens with the association. If you want to assign
+  shortcuts themselves, write `*.lnk`.
 
-`V` キー（[閲覧用アプリ](#閲覧用アプリビューアー)）と `E` キー（[編集用アプリ](#編集用アプリエディター)）は
-別々の設定です。同じファイルをどのキーで開くかで違うアプリを使い分けられます。
+The `V` key ([Viewing app](#viewing-app-viewer)) and the `E` key ([Editing app](#editing-app-editor)) are
+separate settings. You can use different apps depending on which key you open the same file with.
 
-### 外部コマンドの登録
+### Registering external commands
 
-`Ctrl+U` を押すと、ここに登録した外部コマンドの一覧が出ます。書いた順にそのまま並びます。
+When you press `Ctrl+U`, the list of external commands registered here appears. They line up as written.
 
 ```toml
 [[user_commands]]
-name = "差分を取る"
+name = "Compare"
 alias = "win-merge"
 program = 'C:\Program Files\WinMerge\WinMergeU.exe'
 args = "$D $O"
 
 [[user_commands]]
-name = "エディターで開く"
+name = "Open in editor"
 program = "notepad.exe"
 args = "$MF"
 working_dir = "$D"
 context_menus = ["item", "tree"]
 
 [[user_commands]]
-name = "画像を開く"
+name = "Open image"
 program = 'C:\tools\imageviewer.exe'
 args = "$F"
 patterns = "*.png;*.jpg"
 ```
 
-引数に書ける置き換え文字:
+Replacement characters you can write in arguments:
 
-| 書き方 | 置き換わるもの |
+| How to write | What it is replaced with |
 | :--- | --- |
-| `$F` | カーソル位置の項目のフルパス |
-| `$N` | カーソル位置の項目の名前 |
-| `$D` | いま開いているフォルダー |
-| `$O` | 反対側のペインのフォルダー |
-| `$MF` | 印を付けた項目すべて（件数ぶんの引数に広がります） |
-| `$OF` | 反対側のペインのカーソル位置の項目のフルパス |
-| `$OC` | 反対側のペインのカーソル位置の項目の名前 |
-| `$OX` | 反対側のペインのカーソル位置の項目の名前（拡張子なし） |
-| `$MO` | 反対側のペインで印を付けた項目すべて |
-| `$I` | 実行するときに入力欄を出して、打った文字 |
-| `$~` | NextFiler 本体（`nextfiler.exe`）があるフォルダー |
-| `$$` | `$` そのもの |
-| `%名前%` | 環境変数の値（例: `%USERPROFILE%`） |
+| `$F` | The full path of the item at the cursor |
+| `$N` | The name of the item at the cursor |
+| `$D` | The folder now open |
+| `$O` | The folder of the opposite pane |
+| `$MF` | All marked items (expands into as many arguments as there are items) |
+| `$OF` | The full path of the item at the cursor in the opposite pane |
+| `$OC` | The name of the item at the cursor in the opposite pane |
+| `$OX` | The name of the item at the cursor in the opposite pane (without the extension) |
+| `$MO` | All items marked in the opposite pane |
+| `$I` | Shows an input field at run time, and what you type |
+| `$~` | The folder where NextFiler itself (`nextfiler.exe`) is |
+| `$$` | `$` itself |
+| `%NAME%` | The value of an environment variable (example: `%USERPROFILE%`) |
 
-- 左右のペインで選んだファイルを比べたいときは `args = "$F $OF"` のように書きます。
-  反対側のペインの項目（`$OF` / `$OC` / `$OX` / `$MO`）は、2 ペインで表示しているときだけ使えます。
-- `$I` を書いた登録は、実行するたびに入力欄が出ます（最初はカーソル位置の項目の名前が
-  入っています）。キャンセルすると何も起動しません。何も入力せずに OK したときも起動しません。
-  何か所に書いても、印を付けて 1 件ずつ起動するときも、尋ねるのは 1 回だけです。
-- `$` で始まる置き換え文字は引数と作業フォルダーの欄だけで使えます（実行ファイルの欄では
-  置き換えません）。
-- 作業フォルダーの欄の `$MF` / `$MO` は、指す項目が 1 件のときだけ使えます。`$MF` は印が
-  1 件以下のときや `per_item = true` で 1 件ずつ起動するとき、`$MO` は反対側のペインの印が
-  1 件以下のときです（`$MO` は `per_item = true` でも 1 件ずつにはなりません）。2 件以上を
-  指すときは起動せず、その旨を知らせます。
-- `%名前%` は引数・作業フォルダー・実行ファイルの欄で使えます。置き換えた値には引用符を
-  付けないので、空白を含むかもしれないときは `"%名前%"` と囲んでください。ない名前は
-  `%名前%` のまま渡ります。ファイル名に含まれる `%` は置き換えません。
+- To compare files selected in the left and right panes, write something like `args = "$F $OF"`. Items of
+  the opposite pane (`$OF` / `$OC` / `$OX` / `$MO`) can be used only when two panes are shown.
+- A registration that contains `$I` shows an input field every time it runs (at first it contains the
+  name of the item at the cursor). If you cancel, nothing is launched. It also does not launch if you
+  press OK without entering anything. However many places you write it, and even when you mark items
+  and launch them one at a time, it asks only once.
+- Replacement characters starting with `$` can be used only in the arguments and working folder fields
+  (they are not replaced in the executable field).
+- `$MF` / `$MO` in the working folder field can be used only when they refer to a single item. `$MF` is
+  when there is one mark or fewer, or when launching one at a time with `per_item = true`; `$MO` is when
+  the opposite pane has one mark or fewer (`$MO` does not become one-at-a-time even with
+  `per_item = true`). When it refers to 2 or more, it is not launched and you are told so.
+- `%NAME%` can be used in the arguments, working folder and executable fields. The replaced value is not
+  put in quotation marks, so if it might contain spaces, enclose it as `"%NAME%"`. A name that does not
+  exist is passed as `%NAME%` as it is. A `%` contained in a file name is not replaced.
 
-印を付けた項目を**1 件ずつ別々に**渡したいときは `per_item = true` を書きます。
+When you want to pass marked items **one at a time, separately**, write `per_item = true`.
 
 ```toml
 [[user_commands]]
-name = "画像を変換"
+name = "Convert images"
 program = 'C:\tools\convert.exe'
 args = "$F"
 per_item = true
 ```
 
-- 印を 3 件付けて実行すると、`convert.exe` が**3 回**起動します（1 回に 1 ファイル）。
-  `$MF` は逆に、1 回の起動でまとめて全部を渡します。1 ファイルずつしか受け取らないツールや、
-  引数が長くなりすぎるときはこちらを使ってください。
-- 各回の `$F` / `$N` / `$MF` はその 1 件を指します。`$D` と `$O` はフォルダーなので変わりません。
-  反対側のペインの項目（`$OF` など）・`$I`・`$~` も毎回同じです。
-- **`$F` / `$N` / `$MF` のどれも使っていない登録は繰り返しません。** 渡すファイルが引数に
-  出てこないので、同じものを何度も起動するだけになるためです。
-- 起動する順番は一覧の並び順です。**ただし前のアプリが終わるのを待ちません**（待っている間
-  NextFiler が固まってしまうため）。
-- 途中の 1 件が起動できなくても残りは続けます。うまくいかなかったことは最初の 1 件だけ
-  お知らせします。
-- フォルダーツリーを右クリックして実行したときは対象がそのフォルダー 1 件なので、1 回だけ
-  起動します。
-- **起動が 10 回以上になるときは確認します。** 回数は設定ダイアログの
-  「外部アプリ › ユーザーコマンド」か、`config.toml` の次の書き方で変えられます（`0` で確認しません）。
+- If you mark 3 items and run it, `convert.exe` is launched **3 times** (one file per run). `$MF`, in
+  contrast, passes everything in a single launch. Use that for a tool that accepts only one file at a
+  time, or when the arguments would become too long.
+- In each run, `$F` / `$N` / `$MF` refer to that one item. `$D` and `$O` are folders, so they do not
+  change. Items of the opposite pane (`$OF` and the like), `$I` and `$~` are also the same every time.
+- **A registration that uses none of `$F` / `$N` / `$MF` does not repeat.** The file to pass does not
+  appear in the arguments, so it would only launch the same thing many times.
+- The order of launching is the order of the list. **However, it does not wait for the previous app to
+  finish** (because NextFiler would freeze while waiting).
+- Even if one launch partway through fails, the rest continue. Only the first failure is reported.
+- When you run it by right-clicking the folder tree, the target is that one folder, so it launches only
+  once.
+- **A launch of 10 or more times is confirmed.** You can change the count in *External apps > User
+  commands* in the Settings dialog, or as follows in `config.toml` (`0` means no confirmation).
 
 ```toml
 [user_command]
 confirm_threshold = 10
 ```
 
-- **引用符は NextFiler が付けます。** `args` に自分で `"` を書くと二重になってしまいます。
-- `alias` に英単語の名前を付けると、コマンドパレット（`:`）から名前で実行したり、
-  [キーに割り当てたり](keyboard.md#changing-key-bindings) できます。付けなければ `Ctrl+U`
-  の一覧専用です。
-- `patterns` を書くと、**その名前のファイルにカーソルがあるときだけ**一覧に出ます。
-  書き方は[開くアプリ](#開くアプリ拡張子ごとの割り当て)と同じです（`*.png;*.jpg` のように
-  書き、`m/…/` の正規表現も使えます）。書かなければこれまでどおり常に出ます。右クリックメ
-  ニューにも同じように効き、一覧の余白（対象が決まらない場所）では `patterns` を書いた登録
-  は出ません。
-  - `alias` で名前を指定して実行するときは絞り込みません（名指ししているものを黙って
-    動かさないほうが分かりにくいためです）。
-- `when` を書くと、**その条件に当たる項目のときだけ**一覧に出ます。検索の絞り込みと同じ
-  条件文字列です（`type:image`＝画像だけ、`size:<10MB`＝10MB 未満だけ、`attr:hidden`＝隠し
-  ファイルだけ、など。空白で区切ると全部に合うときだけ出ます）。
-  `patterns`（ファイル名）と一緒に書くと、両方に当てはまったときだけ出ます。
-  - 一覧や `Ctrl+U` では、**印を付けた項目が全部当てはまったときだけ**出ます（1 件でも
-    当てはまらなければ出ません。印が無ければカーソルのある項目で判断します）。フォルダーツリーやタブでは名前とフォルダーとしてだけ
-    見るので、サイズや日付、属性を条件にした `when` はそこには出しません。
-  - 写真や曲の情報（`width:` / `height:` / `taken:` / `title:` / `artist:` / `album:` /
-    `pages:`）も書けますが、一覧が**その情報を既に読み込んでいるときだけ**判断できます
-    （その情報で並べ替え・グループ化・絞り込みをしているとき、またはその情報を条件にした
-    タグの自動付与ルールが効く場所にいるとき）。読み込んでいない項目では、そのコマンドは
-    出ません（メニューを開くたびにファイルを読むと遅くなるため）。
-  - タグや、中身を読む・配下を数える条件（`tag:` / `content:` / `empty:` / `in:` / `exclude:`）
-    は使えません。それだけを書いた場合は絞り込みなしとして扱います。
-  - `alias` で名前を指定して実行するときは、`patterns` と同じく絞り込みません。
-- `context_menus` を書くと、右クリックしたときのメニューの末尾にも出ます。
-  `"item"` は一覧の項目の上、`"background"` は一覧の余白、`"tree"` は左のフォルダーツリー、
-  `"tab"` はタブです。並べて書けばその全部に出ます。設定ダイアログの
-  「外部アプリ › ユーザーコマンド」からはチェックボックスで選べます。ツリーで出るのは
-  **フォルダーの行の上を右クリックしたとき**、タブで出るのは**タブそのものを右クリック
-  したとき**だけです——何も無いところ（余白）のメニューには対象になるフォルダーが
-  無いので出ません。
-- **ツリーやタブから起動したときは、対象が右クリックしたフォルダーになります。** `$F` と
-  `$D` はどちらもそのフォルダー、`$MF` はその 1 件だけ、`$O` は反対側のペインのフォルダーです
-  （一覧のカーソル位置は使いません）。タブの場合は**押したタブが開いているフォルダー**で、
-  いま表に出ているタブではありません。ピン留めなどの見出しやクラウド上のフォルダーには
-  Windows のパスが無いので、そこで選ぶと「ローカルのファイルだけです」と出ます。
-- `alias` を付けた登録は、**アドレス欄にその名前を打って `Enter`** でもすぐ起動します
-  （`win-merge` と打つ → WinMerge が開く）。起動するのは登録した名前とぴったり同じときだけで、
-  `\` や `:` を含む文字列・大文字混じりの文字列はこれまでどおりパスとして扱われます。
-- 名前が空の登録と、実行ファイルと手順（`steps`）のどちらも無い・両方ある登録は一覧に出ません。
+- **Quotation marks are added by NextFiler.** If you write `"` yourself in `args`, it ends up doubled.
+- If you give `alias` a name in English words, you can run it by name from the command palette (`:`) or
+  [assign it to a key](keyboard.md#changing-key-bindings). If you do not give one, it is only in the
+  `Ctrl+U` list.
+- If you write `patterns`, it appears in the list **only when the cursor is on a file with that name**.
+  The way to write it is the same as [Open with](#open-with-assignment-by-extension) (write something
+  like `*.png;*.jpg`, and `m/…/` regular expressions can also be used). If you do not write it, it
+  always appears, as before. It works in the same way in the right-click menu, and in a blank area of
+  the list (a place where the target is not decided), registrations that have `patterns` do not appear.
+  - When you run it by specifying a name with `alias`, it does not narrow (because silently not running
+    something that was named explicitly is harder to understand).
+- If you write `when`, it appears in the list **only for items that match that condition**. It is the
+  same condition string as the search filter (`type:image` = images only, `size:<10MB` = under 10MB
+  only, `attr:hidden` = hidden files only, and so on; if you separate with spaces, it appears only when
+  all match). If you write it together with `patterns` (file names), it appears only when both match.
+  - In the list and `Ctrl+U`, it appears **only when all the marked items match** (it does not appear
+    if even one does not match. If nothing is marked, it is judged by the item at the cursor). In the
+    folder tree and tabs, it looks only at the name and at being a folder, so a `when` whose condition
+    is size, date or attribute does not appear there.
+  - Information about photos and songs (`width:` / `height:` / `taken:` / `title:` / `artist:` /
+    `album:` / `pages:`) can also be written, but it can be judged **only when the list has already
+    read that information** (when you are sorting, grouping or filtering by that information, or when
+    you are in a place where an auto-tagging rule whose condition is that information applies). For
+    items that have not read it, the command does not appear (because reading files every time the menu
+    opens would be slow).
+  - Conditions that involve tags or reading contents or counting what is under a folder (`tag:` /
+    `content:` / `empty:` / `in:` / `exclude:`) cannot be used. If only those are written, it is
+    treated as no narrowing.
+  - When you run it by specifying a name with `alias`, it does not narrow, as with `patterns`.
+- If you write `context_menus`, it also appears at the end of the right-click menu. `"item"` is on an
+  item of the list, `"background"` is a blank area of the list, `"tree"` is the folder tree on the left,
+  and `"tab"` is a tab. If you write several side by side, it appears on all of them. In the Settings
+  dialog under *External apps > User commands*, you can choose with check boxes. In the tree it appears
+  **only when you right-click on a folder row**, and on a tab **only when you right-click the tab
+  itself** — in the menu of a place with nothing (a blank area) there is no target folder, so it does
+  not appear.
+- **When launched from the tree or a tab, the target is the folder you right-clicked.** `$F` and `$D` are
+  both that folder, `$MF` is just that one item, and `$O` is the folder of the opposite pane (the cursor
+  position in the list is not used). For a tab, it is **the folder that the tab you pressed has open**,
+  not the tab now in front. A heading such as Pinned, or a folder in the cloud, has no Windows path, so
+  if you choose it there, "Only local items can be passed to external commands" appears.
+- A registration with an `alias` also starts immediately when you **type that name in the address bar
+  and press `Enter`** (type `win-merge` → WinMerge opens). It starts only when it is exactly the same as
+  the registered name, and a string containing `\` or `:` or a string with capital letters is treated as
+  a path, as before.
+- A registration with an empty name, and a registration that has neither an executable nor steps
+  (`steps`) or has both, do not appear in the list.
 
-#### 内蔵コマンドをまとめて実行する
+#### Running built-in commands together
 
-`program` の代わりに `steps` を書くと、外部プログラムではなく **NextFiler の内蔵コマンドを順に**
-実行する登録になります。コマンド名はコマンドパレット（`:`）に出てくる名前です。
+If you write `steps` instead of `program`, it becomes a registration that runs **NextFiler's built-in
+commands in order** instead of an external program. The command names are the names that appear in the
+command palette (`:`).
 
 ```toml
 [[user_commands]]
-name = "全部選んでコピー"
+name = "Select all and copy"
 steps = ["select-all", "clipboard-copy"]
 ```
 
-- `program` と `steps` は**どちらか一方**だけ書きます（両方・どちらも無いと登録として使えません）。
-- 書けるのは内蔵コマンドだけです。ほかのユーザーコマンドの `alias` は書けません。
-- 実行する前に名前をすべて確かめ、**1 つでも見つからなければ何も実行しません**。
-- 各ステップは、そのときのフォーカスと選択に対して実行されます。`args`・`working_dir`・
-  `per_item`・マクロは使いません。
-- ツリーやタブの右クリックメニューから実行しても、右クリックした場所ではなく、
-  一覧のフォーカスと選択に対して実行されます。
-- 前のステップが落ち着く（コピーなどの処理が終わる、開いたダイアログが閉じる、
-  フォルダーの読み直しが済む）のを待ってから、次のステップを実行します。
-- 次のときは、残りのステップを実行せずに止めます: 処理が失敗した・取り消された、
-  次のステップがその時点では使えない状態だった、ダイアログを開いたのに何も実行せずに閉じた
-  （キャンセルとみなします）。なお、OK を押しても処理が起きないダイアログの後でも止まります。
-- 同時に動かせる列は 1 本です。動いている間にもう一度（どの手順の登録でも）実行すると、
-  新しい列は始まらず、**動いている列が止まります**。待ちが終わらないときの止め方です。
-- 設定ダイアログの「手順」欄には、内蔵コマンド名を**空白で区切って**書きます
-  （例: `select-all clipboard-copy`）。「実行ファイル」欄は空にしてください。
+- Write **only one of** `program` and `steps` (with both, or neither, it cannot be used as a
+  registration).
+- Only built-in commands can be written. The `alias` of another user command cannot be written.
+- Before running, all the names are checked, and **if even one is not found, nothing is run**.
+- Each step is run against the focus and selection at that moment. `args`, `working_dir`, `per_item`
+  and macros are not used.
+- Even when run from the right-click menu of the tree or a tab, it is run against the focus and
+  selection of the list, not the place you right-clicked.
+- It waits until the previous step settles (processing such as a copy ends, a dialog it opened closes,
+  the reload of a folder is done) before running the next step.
+- In the following cases, it stops without running the remaining steps: processing failed or was
+  canceled, the next step was in a state that could not be used at that time, or a dialog was opened and
+  closed without running anything (treated as cancel). It also stops after a dialog where pressing OK
+  causes no processing.
+- Only one sequence can run at a time. If you run it again while one is running (any registration with
+  steps), a new sequence does not start, and **the running sequence stops**. This is the way to stop it
+  when the wait does not end.
+- In the "Steps" field of the Settings dialog, write built-in command names **separated by spaces**
+  (example: `select-all clipboard-copy`). Leave the "Executable" field empty.
 
-### ローマ字で日本語ファイル名を検索する（migemo）
+### Searching Japanese file names in Latin letters (migemo)
 
-`Shift` + 英字（修飾キーは[変えられます](keyboard.md#changing-the-modifier-key-of-jump-to-item-search)）の検索を、ローマ字入力のまま日本語のファイル名に当てられるようになります
-（`kessan` と打って「決算資料.xlsx」へ飛ぶ）。
+This makes it possible to match Japanese file names while still typing in Latin letters, in a search
+with `Shift` + letter (the modifier key
+[can be changed](keyboard.md#changing-the-modifier-key-of-jump-to-item-search)) (typing `kessan` jumps
+to a file whose name is the Japanese word for "financial results").
 
-**辞書は付属していません。** 別途入手した辞書ファイルの場所を指定したときだけ有効になります。
+**No dictionary is bundled.** It becomes active only when you specify the location of a dictionary file
+you obtained separately.
 
-#### 辞書を入手する
+#### Getting a dictionary
 
-読み込めるのは**プレーンテキスト形式**の辞書（`migemo-dict`）です。バイナリ形式の
-`migemo-compact-dict` は読めません。
+What can be loaded is a dictionary in **plain text format** (`migemo-dict`). The binary-format
+`migemo-compact-dict` cannot be read.
 
-| 配布元 | ライセンス | 規模 |
+| Source | License | Size |
 | --- | --- | --- |
-| [yet-another-migemo-dict](https://github.com/oguna/yet-another-migemo-dict) | BSD-3-Clause | 約 89,000 読み / 2.6MB |
-| [migemo-dict-latest](https://github.com/oguna/migemo-dict-latest) | GPL | 約 160,000 読み / 5.0MB |
-| [C/Migemo](https://github.com/koron/cmigemo) 同梱の辞書 | GPL | — |
+| [yet-another-migemo-dict](https://github.com/oguna/yet-another-migemo-dict) | BSD-3-Clause | About 89,000 readings / 2.6MB |
+| [migemo-dict-latest](https://github.com/oguna/migemo-dict-latest) | GPL | About 160,000 readings / 5.0MB |
+| The dictionary bundled with [C/Migemo](https://github.com/koron/cmigemo) | GPL | — |
 
-どれもリリースの `migemo-dict.zip` を展開すると `migemo-dict` というファイルが出てきます。
-好きな場所に置いて、そのパスを指定してください。
+In each, extracting the release's `migemo-dict.zip` gives a file named `migemo-dict`. Put it anywhere
+you like and specify its path.
 
-選び方の目安:
+A guide to choosing:
 
-- 語彙が広いのは GPL 版です。当たりはこちらのほうが良くなります。
-- BSD 版は 1 つの漢字に多くの読みが登録されているため、**関係なさそうな項目にも当たる**ことが
-  あります（「決」が「しゃく」でも引けるなど）。これは辞書データの性質です。
-- どちらでも「けっさん → 決算」のような基本的な変換は引けます。
+- The GPL version has the wider vocabulary. Hits are better with it.
+- The BSD version has many readings registered for a single kanji, so it **may also hit items that seem
+  unrelated** (for example, a kanji can be found even by an unrelated reading). This is a property of
+  the dictionary data.
+- With either, basic conversions such as "kessan → the word for financial results" can be looked up.
 
-#### 設定する
+#### Setting it up
 
 ```toml
 [migemo]
@@ -1861,88 +1914,93 @@ enabled = true
 dict_path = 'C:\tools\migemo\migemo-dict'
 ```
 
-> **パスは `'` （シングルクォート）で囲んでください。** `"` で囲むと `\t` などが特殊な文字と
-> 解釈され、設定ファイル全体が壊れます。
+> **Enclose the path in `'` (single quotes).** If you enclose it in `"`, `\t` and the like are read as
+> special characters, and the whole configuration file breaks.
 
-- 辞書を指定しない間も、これまでどおり英字だけで照合します。機能が落ちることはありません。
-- 辞書は起動後に裏で読み込まれます。読み終わるまでは英字だけで照合します。
-- 読み込みの結果（登録件数や失敗の理由）は設定ダイアログの「検索 › インクリメンタルサーチ」に表示されます。
+- While no dictionary is specified, matching uses Latin letters only, as before. No function is lost.
+- The dictionary is loaded in the background after startup. Until loading finishes, matching uses Latin
+  letters only.
+- The result of loading (the number of entries, or the reason for a failure) is shown in *Search >
+  Incremental search* in the Settings dialog.
 
-辞書を差し替えたときの反映のさせ方:
+How to have a replaced dictionary take effect:
 
-| 状況 | 反映のさせ方 |
+| Situation | How to have it take effect |
 | --- | --- |
-| 別のパスへ置いた | 設定ダイアログでパスを変えて「OK」 |
-| 前回の読み込みが失敗していた（置き忘れ・パスの間違いを直した） | 設定ダイアログで「OK」（パスは変えなくて構いません） |
-| 同じパスのまま中身だけを差し替えた | NextFiler を再起動する |
+| You put it at a different path | Change the path in the Settings dialog and press "OK" |
+| The previous load failed (you fixed a forgotten placement or a wrong path) | Press "OK" in the Settings dialog (you do not need to change the path) |
+| You replaced only the contents at the same path | Restart NextFiler |
 
-### 検索に Everything を使う
+### Using Everything for search
 
-[voidtools Everything](https://www.voidtools.com/) が常駐していれば、ローカルフォルダーの
-検索（`S` キー / `search://`）はフォルダーを走査せず Everything の索引から答えます。大きな
-ドライブほど速くなり、結果はこれまでどおりの走査と同じです。
+If [voidtools Everything](https://www.voidtools.com/) is running, search in local folders (the `S` key /
+`search://`) answers from Everything's index without scanning folders. The bigger the drive, the faster
+it gets, and the results are the same as with the scan as before.
 
-**既定でオンです。** Everything が入っていない・起動していない環境では何も変わりません
-（索引が無ければ、これまでどおりフォルダーを走査します）。Everything が索引しない場所
-（ネットワークドライブ・除外フォルダー）や、索引で表せない条件（`content:` / `empty:folders` /
-`;` や `[` を含むワイルドカード・`m/…/` の正規表現）も自動的に走査へ切り替わります。見つかる
-結果は変わらず、速さだけが違います。`*.docx` のような単純なワイルドカードは索引から答えます。
+**The default is on.** In an environment where Everything is not installed or not running, nothing
+changes (if there is no index, it scans folders as before). Places that Everything does not index
+(network drives, excluded folders) and conditions that an index cannot express (`content:` /
+`empty:folders` / wildcards containing `;` or `[` / `m/…/` regular expressions) also switch to scanning
+automatically. The results found do not change; only the speed differs. A simple wildcard such as
+`*.docx` is answered from the index.
 
-設定ダイアログの「検索 › 索引」でオン/オフを切り替えられ、常駐している Everything の版が
-表示されます。`config.toml` で切るには:
+You can turn it on or off in *Search > Index* in the Settings dialog, and the version of the running
+Everything is shown. To turn it off in `config.toml`:
 
 ```toml
 [search]
 everything = false
 ```
 
-### 更新の確認
+### Checking for updates
 
 ```toml
 [update_check]
 enabled = true
 ```
 
-詳しくは [インストールと起動](installation.md#checking-for-updates) を参照してください。
+For details, see [Installation and launch](installation.md#checking-for-updates).
 
-### タスクバーのジャンプリスト
+### Taskbar jump list
 
-タスクバーのアイコンを右クリックしたときに出る一覧に、「ピン留め」と「最近使った場所」を
-載せます。
+In the list shown when you right-click the taskbar icon, "Pinned" and "Recent" are put.
 
 ```toml
 [jump_list]
-recent_enabled = false   # 「最近使った場所」を載せない
+recent_enabled = false   # do not put "Recent"
 ```
 
-「ピン留め」はこの設定の影響を受けません。
+"Pinned" is not affected by this setting.
 
-### 常駐して使う（スタートアップ・タスクトレイ・グローバルホットキー）
+### Running resident (startup, system tray, global hotkey)
 
-設定ダイアログの「全般 › 起動」から、次の 3 つを個別に有効にできます（既定はすべてオフ）。
+From *General > Startup* in the Settings dialog, you can enable the following 3 individually (all off by
+default).
 
-- **Windows へのサインイン時に起動する**: チェックすると、サインインのたびに NextFiler が
-  自動で起動します。「閉じる・最小化でタスクトレイに格納する」も有効なら、起動時にウィンドウを
-  表示せずタスクトレイに格納された状態で静かに始まります（タスクトレイのアイコンをクリックする、
-  グローバルホットキーを押す、アイコンを右クリックして「開く」を選ぶ、のいずれかで画面に出せます）。
-  格納が無効なら、従来どおりウィンドウが開いた状態で起動します。
-- **閉じる・最小化でタスクトレイに格納する**: チェックすると、× ボタン・`Alt+F4`・最小化・
-  `Esc` の終了確認のいずれでもウィンドウは閉じず、タスクトレイへしまわれます（アプリは
-  動いたままです）。タスクトレイのアイコンをクリックする、後述のグローバルホットキーを押す、
-  アイコンを右クリックして「開く」を選ぶ、のいずれでも元どおり画面に戻せます。
-- **前面化するグローバルホットキー**: NextFiler がどこにいても（他のアプリを使っていても）
-  指定したキーの組み合わせで画面の一番手前に呼び出せます。「閉じる・最小化でタスクトレイに
-  格納する」が有効なら、NextFiler が手前にあるときに同じキーを押すとタスクトレイへしまわれます
-  （同じキーで呼び出しと格納を往復できます）。格納が無効なら呼び出すだけです。ホットキー欄を
-  クリックして組み合わせを押すと登録され、`Backspace` で解除できます。`Ctrl` か `Alt` と組み合わせる
-  必要があり（`Shift` だけでは他のアプリの文字入力を奪ってしまうため登録できません）、
-  `Ctrl+Shift+英字`（インクリメンタルサーチ用に予約。修飾キーを変えた場合は変えた先 + 英字）や `Alt+F4` のような組み合わせ、テンキーや
-  記号キーは使えません。他のアプリが同じ組み合わせをすでに使っていると登録できず、通知で
-  知らせます。
-- トレイへの格納は、トレイアイコンが表示できているときだけ働きます。サインイン直後などで
-  アイコンを出せなかったときは × で普通に閉じ、通知で知らせます。
+- **Start NextFiler when I sign in to Windows**: When checked, NextFiler starts automatically each time
+  you sign in. If "Close and minimize to the taskbar tray" is also enabled, it starts quietly at startup
+  with the window not shown and tucked away in the system tray (you can bring it on screen by clicking
+  the tray icon, pressing the global hotkey, or right-clicking the icon and choosing "Open"). If the
+  tray option is disabled, it starts with the window open, as before.
+- **Close and minimize to the taskbar tray**: When checked, the window is not closed by the × button,
+  `Alt+F4`, minimizing, or the quit confirmation of `Esc`; it is put away in the system tray (the app
+  keeps running). You can bring it back on screen by clicking the tray icon, pressing the global hotkey
+  described below, or right-clicking the icon and choosing "Open".
+- **Global hotkey to bring NextFiler to the front**: Wherever NextFiler is (even while you are using
+  another app), the specified key combination calls it to the very front. If "Close and minimize to the
+  taskbar tray" is enabled, pressing the same key while NextFiler is in front puts it away in the
+  system tray (you can go back and forth between calling and putting away with the same key). If the
+  tray option is disabled, it only calls it. When you click the hotkey field and press a combination, it
+  is registered, and you can clear it with `Backspace`. It must be combined with `Ctrl` or `Alt`
+  (`Shift` alone cannot be registered, because it would take text input away from other apps), and
+  combinations such as `Ctrl+Shift+letter` (reserved for incremental search; if you changed the
+  modifier key, the changed modifier + letter) and `Alt+F4`, the numeric keypad and symbol keys cannot
+  be used. If another app is already using the same combination, it cannot be registered, and you are
+  told in a notice.
+- Putting it in the tray works only while the tray icon can be shown. If the icon could not be shown,
+  for example right after signing in, it closes normally with × and you are told in a notice.
 
-`config.toml` では `[resident]` セクションです。
+In `config.toml`, it is the `[resident]` section.
 
 ```toml
 [resident]
@@ -1950,95 +2008,102 @@ tray = true
 hotkey = "Ctrl+Shift+F9"
 ```
 
-タスクトレイに格納しているときにアプリを終えるには、メニューバー「ファイル」→「終了」か、
-タスクトレイアイコンを右クリックして「終了」を選びます。タスクトレイのメニューには
-「開く」「新しいウィンドウ」に加えて、タスクバーの「ピン留め」「最近使った場所」
-（[タスクバーのジャンプリスト](#タスクバーのジャンプリスト)）と同じ場所の一覧も並びます。
+To quit the app while it is in the tray, choose *File > Exit* from the menu bar, or right-click the tray
+icon and choose "Exit". The tray menu also lists, in addition to "Open" and "New Window", the same
+places as the taskbar's "Pinned" and "Recent" ([Taskbar jump list](#taskbar-jump-list)).
 
-Windows へのサインイン時の起動だけは `config.toml` に持ちません。有効・無効は Windows の
-スタートアップ登録そのものが真実で、設定ダイアログはそれを直接読み書きします。
+Only starting at Windows sign-in is not kept in `config.toml`. The truth of enabled / disabled is
+Windows' startup registration itself, and the Settings dialog reads and writes it directly.
 
-以前のバージョンで「Windows へのサインイン時に起動する」を登録した人も、設定ダイアログを一度
-開いて OK で閉じ直せば、上で説明した新しい形（トレイ格納が有効ならウィンドウを表示せず起動する）
-に更新されます。
+Someone who registered "Start NextFiler when I sign in to Windows" in an earlier version can have it
+updated to the new form described above (starting without showing the window if tray storage is
+enabled) by opening the Settings dialog once and closing it again with OK.
 
-### キーの割り当て
+### Key bindings
 
-[キーボードショートカット](keyboard.md#changing-key-bindings) を参照してください。
+See [Keyboard shortcuts](keyboard.md#changing-key-bindings).
 
-## 設定を持ち出す・戻す
+## Moving and restoring settings
 
-設定一式を 1 つの zip にまとめて書き出せます。新しいマシンへ移るとき、設定を変える前に
-控えを取っておきたいとき、複数のマシンで同じ設定を使いたいときに使えます。
+You can export the whole set of settings into one zip. Use it when you move to a new machine, when you
+want to keep a copy before changing settings, or when you want to use the same settings on several
+machines.
 
-- 設定ダイアログの **「全般 › バックアップ」**
-- メニューの **「設定」→「設定を書き出す...」/「設定を読み込む...」**（コマンドパレットからは
-  `settings-export` / `settings-import`）
+- *General > Backup* in the Settings dialog
+- *Settings > Export Settings... / Import Settings...* in the menu (from the command palette,
+  `settings-export` / `settings-import`)
 
-**入るもの**
+**What is included**
 
-- `config.toml`（キーの割り当て・配色・登録フォルダー・ビューアー・ユーザーコマンドなど、
-  この文書に出てくる設定のすべて）
-- `tags.toml`（[ファイルタグ](#ファイルタグ)）
-- `tab_sets.toml`（タブセット。無い環境では入りません）
+- `config.toml` (key assignments, color schemes, bookmarks, the viewer, user commands and so on —
+  everything in the settings that appear in this document)
+- `tags.toml` ([File tags](#file-tags))
+- `tab_sets.toml` (tab sets. Not included in an environment that does not have it)
 
-**入らないもの**
+**What is not included**
 
-クラウドや接続（SFTP / FTP / WebDAV / SMB / S3 / Seafile / MEGA）の**認証情報**は入りません。Windows の機能で
-**このマシンでしか復号できない**形に暗号化して保存されているため、持ち出しても別のマシンでは
-使えないからです。SSH のホスト鍵や証明書の信頼も同じ理由で入りません。移行先では、これらは
-最初の接続時に改めて入力してください。
+The **credentials** of the cloud and connections (SFTP / FTP / WebDAV / SMB / S3 / Seafile / MEGA) are
+not included. They are saved encrypted by a Windows feature in a form that **can be decrypted only on
+this machine**, so they could not be used on another machine even if carried over. SSH host keys and
+the trust in certificates are not included for the same reason. On the destination, enter these again
+at the first connection.
 
-**読み込むときに知っておくこと**
+**What to know when importing**
 
-- **アーカイブに入っているファイルだけ**が置き換わります（たとえば `tab_sets.toml` が入っていない
-  アーカイブを読み込んでも、今のタブセットは残ります）。置き換える前の内容は、同じフォルダーに
-  `.preimport` を付けた名前で 1 世代だけ残ります（`config.toml.preimport`）。
-- 配色・フォント・言語・登録フォルダー・タグ・キーの割り当てなどは、再起動しなくても**すぐ反映
-  されます**。
-- ウィンドウの位置や開いていたタブは、今の画面の状態が優先されます（読み込んでも今開いている
-  窓は動きません）。
-- 書き出されるのは**保存済みの設定**です。設定ダイアログで変更した内容も書き出したいときは、
-  先に「OK」で保存してください。
+- **Only the files contained in the archive** are replaced (for example, even if you import an archive
+  that does not contain `tab_sets.toml`, your current tab sets remain). The contents from before the
+  replacement remain for one generation in the same folder under a name with `.preimport` added
+  (`config.toml.preimport`).
+- Color schemes, fonts, language, bookmarks, tags, key assignments and the like **take effect
+  immediately** without a restart.
+- For the window position and the tabs that were open, the current state of the screen takes priority
+  (the window that is open now does not move even if you import).
+- What is exported is the **saved settings**. If you want to export changes you made in the Settings
+  dialog too, save them with "OK" first.
 
-## アプリが自動で書く項目
+## Items the app writes automatically
 
-次の項目はアプリが起動・終了のたびに書き換えます。手で編集する必要はありません。
+The app rewrites the following items at every startup and exit. You do not need to edit them by hand.
 
-- ウィンドウの位置・大きさ・最大化の状態
-- 開いていたタブとフォルダー、ペインの分割位置
-- フォルダーごとの表示設定（表示モード・並び順・列の幅・隠しファイルの表示）
-  - 表示を変えすぎて元に戻せなくなったフォルダーは、「表示」メニューの
-    **「このフォルダーの表示設定を既定に戻す」** で戻せます（そのフォルダーぶんだけが消え、
-    他のフォルダーは変わりません）。
-- 登録フォルダーとピン留め
-- 移動の履歴、アドレスバーの入力履歴
-- 圧縮ファイル内の日本語ファイル名を読むための文字コード（初回起動時に Windows の設定から
-  決まります）
-- タブにつけた色や名前（`[[tab_decorations]]`）
-- 一括リネームで保存したプリセット（`[[batch_rename_presets]]`。一括リネームのダイアログで
-  保存・削除したときだけ更新されます）
-- 表示メニューで選んだビューの既定（`[view_defaults]`）
-- 圧縮・展開・フォルダー作成のダイアログで前回選んだ内容（`last_compress_format` /
-  `last_compress_level` / `last_extract_skip_single_root` / `last_create_dir_enter_created`）
-- 更新の確認を最後に行った時刻（`[update_check]` の `last_checked`）
-- サイドペインのプレビューを別窓にしているか、別窓を最前面にするか、別窓の位置と大きさ
-  （`preview_floating` / `preview_window_topmost` / `preview_window_bounds`）
-- フォルダーツリーの開いているフォルダー（`expanded_tree_nodes`）と、畳んだ見出し
-  （`collapsed_tree_sections`）
-- 設定ファイルの版（`version`）。保存のたびに現行の版へ書き直されます
-- 上の移動の履歴・入力履歴とあわせて、フォルダーごとのカーソル位置・ドライブごとの最後のフォルダー・
-  除外してコピー / 移動の入力履歴（いずれも `[history]`）
+- The window position, size and maximized state
+- The tabs and folders that were open, and the split position of the panes
+- Per-folder view settings (view mode, sort order, column widths, showing hidden files)
+  - For a folder whose display you changed so much that you cannot restore it, use
+    **"Reset view settings for this folder"** in the View menu (only that folder's setting is erased;
+    other folders do not change).
+- Bookmarks and Pinned
+- The history of navigation, and the input history of the address bar
+- The character encoding for reading Japanese file names inside archives (decided from the Windows
+  settings at first launch)
+- The colors and names given to tabs (`[[tab_decorations]]`)
+- Presets saved in batch rename (`[[batch_rename_presets]]`. Updated only when you save or delete in the
+  batch rename dialog)
+- The view defaults chosen in the View menu (`[view_defaults]`)
+- What you chose last time in the compress, extract and create folder dialogs
+  (`last_compress_format` / `last_compress_level` / `last_extract_skip_single_root` /
+  `last_create_dir_enter_created`)
+- The time of the last update check (`last_checked` of `[update_check]`)
+- Whether the side pane's preview is shown in a separate window, whether the separate window is on top,
+  and the position and size of the separate window (`preview_floating` / `preview_window_topmost` /
+  `preview_window_bounds`)
+- The folders open in the folder tree (`expanded_tree_nodes`) and the collapsed headings
+  (`collapsed_tree_sections`)
+- The version of the configuration file (`version`). It is rewritten to the current version at every
+  save
+- Together with the navigation history and input history above, the cursor position for each folder,
+  the last folder for each drive, and the input history for exclude-and-copy / move (all in `[history]`)
 
-## 設定ファイルが壊れたときの動き
+## What happens when the configuration file is broken
 
-次のどちらかの場合、NextFiler は**すべての設定を既定値にして起動**し、お知らせを表示します。
+In either of the following cases, NextFiler **starts with every setting at its default** and shows a
+notice.
 
-- TOML として読めない（書き方が壊れている）。
-- TOML としては読めても、値の型が合っていない（たとえば `[window]` の `width = "wide"` のように、
-  数値の項目に文字列を書いた）。
+- It cannot be read as TOML (the syntax is broken).
+- It can be read as TOML but a value has the wrong type (for example, writing a string for a numeric
+  item, as in `width = "wide"` of `[window]`).
 
-このとき、元のファイルは `config.toml.invalid` として同じフォルダーに残されます。**値の型が合わない
-項目が 1 つあるだけでも、他の設定を含めて既定に戻ります。**
+In that case, the original file is left in the same folder as `config.toml.invalid`. **Even a single
+item whose value has the wrong type sends everything, including the other settings, back to the
+defaults.**
 
-対処は [困ったときは](troubleshooting.md#a-setting-i-changed-has-no-effect) を参照してください。
+For what to do, see [Troubleshooting](troubleshooting.md#a-setting-i-changed-has-no-effect).

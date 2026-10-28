@@ -49,7 +49,7 @@ back to `config.toml`.
 
 As a precaution against losing them, it helps to export the whole set of settings to a file with
 *General > Backup* in the Settings dialog
-([Moving and restoring settings](configuration.md)).
+([Moving and restoring settings](configuration.md#moving-and-restoring-settings)).
 
 ## Copy or move does not start for a long time
 
@@ -138,7 +138,7 @@ The path of the file to open is appended to the end automatically at run time, s
 
 ## The app assignment for opening files does not work
 
-If you wrote `[[open_rules]]` ([Open with](configuration.md)) and files still open with the app they
+If you wrote `[[open_rules]]` ([Open with](configuration.md#open-with-assignment-by-extension)) and files still open with the app they
 used to, check the following.
 
 | Common cause | What to do |

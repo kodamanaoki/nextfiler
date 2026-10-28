@@ -23,8 +23,6 @@ use nextfiler::infrastructure::i18n::contains_japanese;
 /// Documents that are allowed to contain Japanese because their translation step has not run yet.
 /// Remove a line when the document is translated; never add one.
 const PENDING_JA: &[&str] = &[
-    // D2 #2594 — user-facing
-    "docs/user/configuration.md",
     // D3 #2595 — developer documents
     "docs/dev/README.md",
     "docs/dev/architecture.md",

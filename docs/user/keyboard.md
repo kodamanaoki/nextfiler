@@ -147,9 +147,9 @@ extension. Every operation can be undone with `Ctrl+Z`.
 | :--- | :--- |
 | `Enter` | Opens with the associated app |
 | `E` | Opens with the app for editing |
-| `V` | Opens with the viewer app registered in the settings ([Settings](configuration.md)) |
+| `V` | Opens with the viewer app registered in the settings ([Settings](configuration.md#viewing-app-viewer)) |
 | `X` | Runs after you type a file name |
-| `Ctrl+U` | Chooses and runs an external command registered in the settings ([Settings](configuration.md)) |
+| `Ctrl+U` | Chooses and runs an external command registered in the settings ([Settings](configuration.md#registering-external-commands)) |
 | `Shift+F4` | Opens a terminal in the folder you are viewing (local folders only) |
 
 ## Changing how things are displayed
@@ -330,7 +330,7 @@ with the method described later.
 | Toggle Hidden Files | `toggle-hidden` |
 | Include Subfolders | `toggle-subfolders` |
 | Split File / Join Files (list only) | `split` / `join` |
-| Compare with diff tool (WinMerge and others. [Settings](configuration.md)) | `compare-files` |
+| Compare with diff tool (WinMerge and others. [Settings](configuration.md#diff-tool)) | `compare-files` |
 | Restore from the Recycle Bin | `restore` |
 | Empty Recycle Bin | `empty-recycle-bin` |
 | Center Window (bring the window back to the center of the screen) | `center-window` |
