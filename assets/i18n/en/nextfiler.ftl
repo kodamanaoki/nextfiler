@@ -486,8 +486,8 @@ omnibar-tabs-pane-left = Left
 omnibar-tabs-pane-right = Right
 omnibar-tabs-closed = Closed
 # Go to place (#1425): placeholder and the prefixes that tell where a row came from.
-omnibar-go-placeholder = Go to place (registered, pinned, drives, standard folders, history)
-omnibar-go-group-registered = Registered
+omnibar-go-placeholder = Go to place (bookmarks, pinned, drives, standard folders, history)
+omnibar-go-group-registered = Bookmarks
 omnibar-go-group-pinned = Pinned
 omnibar-go-group-drive = Drive
 omnibar-go-group-builtin = Folder

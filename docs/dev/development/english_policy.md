@@ -16,8 +16,8 @@ is merged (§3.4).
 | Step | Issue | Area | Size at #2593 |
 | --- | --- | --- | --- |
 | D1 | #2593 | This policy, the [glossary](../glossary.md), the English catalog's term fixes, and the guards in §6 | — |
-| D2 | #2594 | User-facing text: `README.md`, `docs/user/**`, `packaging/README.dist.md`, `SECURITY.md`, `CONTRIBUTING.md`, and the headings that `src/third_party_licenses.rs` writes into `THIRD-PARTY-NOTICES.md` | 6 + 4 files, about 4,000 lines |
-| D3 | #2595 | `docs/dev/**` | 62 files, about 38,000 lines |
+| D2 | #2594 | User-facing text: `README.md`, `docs/user/**`, `packaging/README.dist.md`, `SECURITY.md`, `CONTRIBUTING.md`, and the headings that `src/third_party_licenses.rs` writes into `THIRD-PARTY-NOTICES.md` | 11 Markdown files (6 in `docs/user`), about 4,000 lines |
+| D3 | #2595 | `docs/dev/**` | 64 files (all of `docs/dev` except this policy and the glossary), about 38,000 lines |
 | D4 | #2596 | Comments (including doc comments) and non-catalog string literals (§3.3) in `src/`, `tests/`, `build.rs`, `Cargo.toml`, `packaging/*.ps1`, `.github/workflows/*.yml` | 125,000 Japanese comment lines; split per §5 |
 | D5 | #2597 | Commit messages, PR bodies, Issues, `.github/ISSUE_TEMPLATE/*`, and the operating rules in `guide.md` | — |
 | D6 | #2598 | The agent configuration under `.claude/` (not tracked by this repository) | — |
@@ -141,6 +141,9 @@ same PR as the translation of the document they read:
 | `tests/publishing_test.rs` | `README.md`, `CONTRIBUTING.md`, `SECURITY.md`, `THIRD-PARTY-NOTICES.md` |
 | `tests/architecture_dependency_doc_test.rs` | `docs/dev/architecture.md` |
 | `tests/timestamp_support_doc_test.rs` | the timestamp support table |
+| `tests/release_package_test.rs` | the code spans in `packaging/README.dist.md` |
+| unit tests in `src/presentation/command_registry.rs` | `docs/dev/specs/operations/commands.md` (`include_str!`) |
+| unit tests in `src/presentation/keyboard/binding.rs` | `docs/dev/specs/operations/keyboard.md` (`include_str!`) |
 
 This list is the state at #2593. Before translating a document, search `tests/` and `src/` for
 its file name; a test that reads it is part of the translation.
@@ -206,8 +209,10 @@ units listed as pending.
 - a row names a catalog key that does not exist in both catalogs,
 - the English value of that key does not contain the row's English term, or the Japanese value
   does not contain the Japanese term,
-- any English catalog value contains a word from a row's *Do not use* column, or
-- the table cannot be read (zero rows).
+- any English catalog value — including the variants of a select expression, attributes and
+  terms — contains a word from a row's *Do not use* column, or
+- fewer rows (40) or *Do not use* words (10) are read than the table holds, which means the table
+  format changed under the reader.
 
 This is what keeps the glossary true after it is written: renaming a UI term means changing the
 catalog and the glossary in the same PR.

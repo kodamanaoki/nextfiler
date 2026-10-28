@@ -151,7 +151,10 @@ fn markdown_outside_the_pending_list_is_english() {
 fn every_pending_document_still_needs_translation() {
     let files = markdown_files();
     let mut stale = Vec::new();
-    for rel in PENDING_JA.iter().chain(JAPANESE_BY_DESIGN.iter().map(|(f, _)| f)) {
+    for rel in PENDING_JA
+        .iter()
+        .chain(JAPANESE_BY_DESIGN.iter().map(|(f, _)| f))
+    {
         if !files.iter().any(|f| f == rel) {
             stale.push(format!("{rel}: no longer exists"));
             continue;

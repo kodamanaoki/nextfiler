@@ -4,8 +4,9 @@ The English term for each Japanese term used in NextFiler's UI, documents and co
 reference for translating documents and comments into English (#2593,
 [English Migration Policy](development/english_policy.md)) and for writing new English text.
 
-- **UI terms** are bound to the catalogs by `tests/glossary_test.rs`: each row names a catalog key
-  whose Japanese value contains the Japanese term and whose English value contains the English term,
+- **UI terms** are bound to the catalogs by `tests/glossary_test.rs`: each row names one or more catalog
+  keys whose Japanese values contain the Japanese term and whose English values contain the English
+  term,
   and no English catalog value may contain a word from the *Do not use* column. Changing a UI term
   therefore means changing `assets/i18n/en/nextfiler.ftl` and this table in the same PR.
   Matching ignores case and access keys (`&`).
@@ -32,7 +33,7 @@ When a concept is missing, add it here in the same PR that first needs it.
 | ステータスバー | status bar | `menu-view-status-bar` | | |
 | ツールバー | toolbar | `menu-view-toolbar` | | |
 | ホーム | Home | `tree-home` | | The start view, a proper name. |
-| 登録フォルダー | bookmark | `dialog-settings-category-bookmarks` | registered folder | Code and the spec file still say *registered folders* (`registered_folders.md`). |
+| 登録フォルダー | bookmark | `dialog-settings-category-bookmarks`, `cmd-register-folder`, `acc-name-folder-bar`, `omnibar-go-placeholder` | registered folder | Code and the spec file still say *registered folders* (`registered_folders.md`). |
 | ピン留め | Pinned | `tree-section-pinned` | sidebar | The tree section; *Add to Pinned*. |
 | 同期フォルダー | synced folder | `tree-section-synced` | sync root, synced root | *Sync root* is the Windows API term; use it only when talking about that API. |
 | タグ | tag | `label-col-tags` | | |
@@ -84,8 +85,9 @@ When a concept is missing, add it here in the same PR that first needs it.
 | Japanese | English | In code | Notes |
 | --- | --- | --- | --- |
 | 仮想パス | virtual path | `VirtualPath` | The path abstraction over every file system. |
-| 疑似ルート | pseudo root | `VirtualPath::Physical` with a shell name | Home, This PC, … — places that are not a folder on disk. |
-| 疑似 FS / 合成一覧 | synthetic listing | `SyntheticListing` | Search results, tag views: a list that is not a folder. |
+| 疑似ルート | pseudo root | `VirtualPath::Physical` holding a scheme-like path (`home://`, `pinned://`, `cloud://`, …) | Home and the tree sections — places that are not a folder on disk. Shell places such as This PC are `VirtualPath::Shell`, not pseudo roots. |
+| 疑似 FS | pseudo file system | `src/infrastructure/*_root_filesystem.rs` | The read-only file system behind a pseudo root. |
+| 合成ビュー | synthetic view | `VirtualPath::is_synthetic_view` (`Search`, `TagQuery`) | Search results and tag views: a list that is not a folder. Pseudo roots are not synthetic views. |
 | 接続型 FS | connection file system | `ConnectionFileSystem` | SFTP, FTP, WebDAV, … — file systems that hold a session. |
 | 出所 | source | `src`, `src_fs` | Where a transfer reads from. |
 | 宛先 | destination | `dest` | Where a transfer writes to. |
