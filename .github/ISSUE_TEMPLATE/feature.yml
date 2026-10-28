@@ -1,78 +1,46 @@
-name: 機能チケット
-description: 新機能や機能改善のチケット
+name: 機能の提案
+description: 新しい機能や、今ある機能の改善の提案
 labels: ["type:feature"]
 body:
   - type: markdown
     attributes:
-      value: "## 機能チケット"
+      value: |
+        提案ありがとうございます。書く前に、同じ提案が [Issues](https://github.com/kodamanaoki/nextfiler/issues) に無いかを検索してください。
+
+        採るかどうかと、いつ取り組むかは開発者が判断します。返答に時間がかかることがあります。機能の追加や設計に関わる変更を Pull Request で送るときは、先にこの提案の Issue で相談してください（[CONTRIBUTING.md](https://github.com/kodamanaoki/nextfiler/blob/main/CONTRIBUTING.md#pull-request)）。
+
+        **セキュリティ上の問題はここに書かないでください。** 報告の方法は [SECURITY.md](https://github.com/kodamanaoki/nextfiler/blob/main/SECURITY.md) にあります。
 
   - type: textarea
-    id: summary
+    id: problem
     attributes:
-      label: 概要
-      description: 作業の背景と目的を簡潔に記述してください。
+      label: 困っていること・やりたいこと
+      description: どんな場面で、何に困っているか（何をしたいか）を書いてください。提案の背景になります。
     validations:
       required: true
 
   - type: textarea
-    id: tasks
+    id: proposal
     attributes:
-      label: 作業内容
-      description: 具体的な作業ステップをリスト化してください。
-      value: |
-        - [ ] ステップ1
-        - [ ] ステップ2
+      label: 提案する動き
+      description: どう動けば解決するかを書いてください。メニュー・キー・設定など、操作の形が浮かんでいればそれも書いてください。
     validations:
       required: true
 
   - type: textarea
-    id: target-files
+    id: alternatives
     attributes:
-      label: 対象ファイル
-      description: 変更対象のファイルパスを記述してください。
-      value: |
-        - `src/path/to/file.rs`
+      label: 代わりに考えたこと
+      description: 今の回避策や、ほかの方法・ほかのツールでの動きがあれば書いてください。
     validations:
       required: false
 
-  - type: textarea
-    id: acceptance-criteria
+  - type: input
+    id: version
     attributes:
-      label: 完了条件
-      description: 受入基準をチェックリスト形式で記述してください。
-      value: |
-        - [ ] 条件1
-        - [ ] CI パス
-    validations:
-      required: true
-
-  - type: dropdown
-    id: priority
-    attributes:
-      label: 優先度
-      options:
-        - "🔴 高"
-        - "🟡 中"
-        - "🟢 低"
-    validations:
-      required: true
-
-  - type: dropdown
-    id: estimate
-    attributes:
-      label: 見積もり
-      options:
-        - "小（1時間以内）"
-        - "中（1-2時間）"
-        - "大（3時間以上）"
-    validations:
-      required: true
-
-  - type: textarea
-    id: related
-    attributes:
-      label: 関連
-      description: 関連チケットやドキュメントへのリンク
+      label: NextFiler の版
+      description: 試した版があれば、メニューの「ヘルプ › バージョン情報」に出る版を書いてください。
+      placeholder: "例: バージョン 0.1.0"
     validations:
       required: false
 
@@ -80,5 +48,6 @@ body:
     id: notes
     attributes:
       label: 備考
+      description: 関連する Issue、参考資料、スクリーンショットなどがあれば添えてください。
     validations:
       required: false
