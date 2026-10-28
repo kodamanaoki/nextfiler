@@ -81,7 +81,7 @@ change (you do not need to write all of them). The same file is also in the
 
 The app never reads `config.toml.bak` or `config.toml.invalid`. They are for putting back into
 `config.toml` by hand when you have lost your settings. For details, see
-[Troubleshooting](troubleshooting.md).
+[Troubleshooting](troubleshooting.md#i-lost-my-settings).
 
 ### Stored on the PC (`%APPDATA%\nextfiler\`)
 

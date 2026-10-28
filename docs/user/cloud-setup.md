@@ -1,95 +1,109 @@
-# クラウドストレージとネットワークの設定
+# Cloud Storage and Network Setup
 
-NextFiler からは、ローカルドライブと同じ操作でクラウドストレージやネットワーク上の共有を
-開けます。使いはじめるまでの手順はサービスによって違います。
+From NextFiler you can open cloud storage and shares on the network with the same operations as a
+local drive. The steps to get started differ by service.
 
-| 種類 | サービス | 事前の準備 |
+| Kind | Service | Preparation needed |
 | --- | --- | --- |
-| ネットワーク | SMB / SFTP / FTP / WebDAV / S3 / Seafile / MEGA | **不要**。アプリの中でサーバーとアカウントを登録するだけ |
-| クラウド | SharePoint / OneDrive / pCloud | 表示を有効にしてログインするだけ |
-| クラウド | Google Drive / Box / Dropbox | **利用者ご自身での接続情報の登録が必要** |
+| Network | SMB / SFTP / FTP / WebDAV / S3 / Seafile / MEGA | **None.** Just register the server and account inside the app |
+| Cloud | SharePoint / OneDrive / pCloud | Just turn on the display and sign in |
+| Cloud | Google Drive / Box / Dropbox | **You must register the connection details yourself** |
 
-## ネットワークの共有につなぐ
+## Connecting to network shares
 
-メニューの「ネットワーク」から、つなぎたい種類を選びます。
+From the *Network* menu, choose the kind you want to connect to.
 
-| メニュー | 内容 |
+| Menu item | Contents |
 | --- | --- |
-| SMB共有に接続... | Windows のファイル共有・NAS |
-| SFTP サーバーへ接続... | SSH 経由のファイル転送 |
-| FTP サーバーへ接続... | FTP / FTPS |
-| WebDAV サーバーへ接続... | Nextcloud / ownCloud などの WebDAV |
-| S3 ストレージへ接続... | Amazon S3 と、S3 互換のストレージ |
-| Seafile に接続... | Seafile サーバーのライブラリ（同期アプリは不要） |
-| MEGA に接続... | MEGA（mega.nz）のクラウドドライブ（MEGAsync は不要） |
+| Connect to SMB Share... | Windows file sharing, NAS |
+| Connect to SFTP Server... | File transfer over SSH |
+| Connect to FTP Server... | FTP / FTPS |
+| Connect to WebDAV Server... | WebDAV, such as Nextcloud / ownCloud |
+| Connect to S3 Storage... | Amazon S3 and S3-compatible storage |
+| Connect to Seafile... | Libraries on a Seafile server (the sync client is not needed) |
+| Connect to MEGA... | The MEGA (mega.nz) cloud drive (MEGAsync is not needed) |
 
 ### Seafile
 
-「Seafile に接続...」で、サーバー名・ユーザー名（メールアドレス）・パスワードを入れます。2 段階認証を
-使っているアカウントでは、認証アプリのコード（6 桁）も入れます（空のまま接続すると、コードを求める
-表示とともにダイアログが開き直します）。
+With "Connect to Seafile...", enter the server name, the user name (email address) and the password.
+For an account that uses two-factor authentication, also enter the authenticator code (6 digits). (If
+you connect with it empty, the dialog opens again with a message asking for the code.)
 
-- 保存されるのは Seafile が発行する**アクセストークンだけ**で、パスワードは保存しません。
-- つなぐとライブラリの一覧が開きます。同じ名前のライブラリ（自分のものと共有されたものなど）も別々に並びます。
-  アドレスバーにはライブラリの名前でなく ID が出ます。
-- **暗号化ライブラリは開けません**（一覧には出ますが、開こうとすると開けない旨を表示します）。
-  読み取り専用で共有されたライブラリは、中の項目に読み取り専用の印が付き、書き込みは失敗します。
-- 削除した項目は Seafile のライブラリのごみ箱に入ります（Seafile の Web 画面から戻せます）。
-  NextFiler の「元に戻す」の対象にはなりません。
-- ライブラリそのものの作成・削除・名前の変更、日時の変更はできません。名前に `\` や `:` を含む項目は
-  コピー・移動できない場合があります（Seafile の Web 画面で名前を変えてください）。
-- 接続を削除しても、サーバー側のトークンは取り消しません（同じアカウントの他のアプリまでログアウト
-  してしまうため）。取り消すときは Seafile の Web 画面から行ってください。
+- Only the **access token** issued by Seafile is saved; the password is not saved.
+- When connected, the list of libraries opens. Libraries with the same name (your own and one shared
+  with you, for example) are listed separately. The address bar shows the library's ID, not its name.
+- **Encrypted libraries cannot be opened** (they appear in the list, but trying to open one shows a
+  message that it cannot be opened). In a library shared read-only, the items inside carry a
+  read-only mark and writing fails.
+- Deleted items go into the Seafile library's trash (you can restore them from Seafile's web
+  interface). They are not a target of NextFiler's Undo.
+- You cannot create, delete or rename a library itself, or change dates and times. Items whose names
+  contain `\` or `:` may not be copyable or movable (rename them in Seafile's web interface).
+- Deleting a connection does not revoke the token on the server (that would also sign out other
+  apps using the same account). To revoke it, do so from Seafile's web interface.
 
 ### MEGA
 
-「MEGA に接続...」で、メールアドレス・パスワードを入れます。2 段階認証を使っているアカウントでは、
-認証アプリのコードも入れます（空のまま接続すると、コードを求める表示とともにダイアログが開き直します）。
+With "Connect to MEGA...", enter the email address and the password. For an account that uses
+two-factor authentication, also enter the authenticator code. (If you connect with it empty, the
+dialog opens again with a message asking for the code.)
 
-- 保存されるのは MEGA が発行する**セッションだけ**で、パスワードは保存しません。次回からはパスワードなしで
-  再開できます。「ログイン状態を保存する」を外すと、アプリを閉じるまでの接続になります。
-- つなぐとクラウドドライブ（Cloud Drive）のルートが開きます。MEGA は内容も名前も端末で復号するため、
-  最初の表示でアカウント全体のファイル一覧を取得します（ファイルが多いと少し時間がかかります。5 万項目で
-  8 秒ほど）。以後は変更分だけを受け取るので、他の端末やブラウザーでの変更は 10 秒ほど経ってから一覧を
-  開き直す（`F5` など）と反映されます。
-- 同じフォルダーに**同じ名前の項目が並ぶことがあります**（MEGA は拒みません）。NextFiler から新しく
-  作る・名前を変える・コピー・移動するときは、同名があれば確認するか失敗します。アドレスバーには
-  フォルダー名でなくノードハンドル（英数字の ID）が出ます。
-- 削除した項目は MEGA のごみ箱に入り、取り消しで元の場所へ戻せます。「完全に削除」はごみ箱を経由せず、戻せません。
-- ごみ箱・Vault（Backups）は一覧に出ません。フォルダーを上書きするコピー・移動と、日時の変更はできません。
-- タグは MEGA の中での移動・名前の変更には付いていきます。MEGA の中でコピーした項目と、ほかの場所から
-  MEGA へコピー・移動した項目には付きません。
-- 接続を削除すると、サーバー側のセッションも閉じます（MEGA のセッションは接続ごとに別物で、
-  他のアプリやブラウザーのログインは巻き込みません）。
+- Only the **session** issued by MEGA is saved; the password is not saved. From the next time you can
+  resume without the password. If you clear "Stay signed in (save the session)", the connection lasts
+  until you close the app.
+- When connected, the root of the Cloud Drive opens. MEGA decrypts both contents and names on the
+  device, so the first display fetches the file list of the whole account (this takes a little time
+  with many files; about 8 seconds for 50,000 items). After that only the changes are received, so a
+  change made on another device or in a browser shows up when you reopen the list (`F5` or the like)
+  about 10 seconds later.
+- **Items with the same name can sit side by side** in the same folder (MEGA does not refuse this).
+  When you create, rename, copy or move something from NextFiler, a name that already exists is
+  confirmed or the operation fails. The address bar shows the node handle (an alphanumeric ID), not
+  the folder name.
+- Deleted items go into MEGA's trash and can be put back in their original place with Undo.
+  "Permanently delete" does not go through the trash and cannot be undone.
+- The trash and the Vault (Backups) do not appear in the list. Copying or moving that overwrites a
+  folder, and changing dates and times, are not possible.
+- Tags follow an item when it is moved or renamed within MEGA. They are not attached to an item
+  copied within MEGA, or to an item copied or moved to MEGA from elsewhere.
+- Deleting a connection also closes the session on the server (a MEGA session is separate for each
+  connection and does not affect sign-ins of other apps or browsers).
 
-一度つないだ接続先は保存され、「接続の管理...」（SMB は「接続済みSMB共有の管理...」）から
-一覧・編集・切断・削除ができます。切断・削除すると、その接続先を開いていたタブは（背面のタブも）
-ホームへ戻ります。クラウドからログアウトしたときも同じです。
+A connection target you have connected to once is saved, and from "Manage Connections..." (for SMB,
+"Manage SMB Connections...") you can list, edit, disconnect and delete it. When you disconnect or
+delete it, the tabs that had that connection target open (including background tabs) go back to
+Home. The same happens when you sign out of a cloud service.
 
-## スマホ・カメラをつなぐ（USB）
+## Connecting a phone or camera (USB)
 
-スマートフォンやデジタルカメラ（MTP / PTP 対応の機器）を USB ケーブルでつなぎ、端末側で
-**「ファイル転送」**（カメラは PC へ取り込める状態）を選ぶと、左のツリーの**「デバイス」**に
-端末の名前で現れます。設定や登録は要りません。開くと「内部共有ストレージ」などのストレージが並びます。
+Connect a smartphone or digital camera (a device that supports MTP / PTP) with a USB cable and
+choose **"File transfer"** on the device (for a camera, put it in a state where it can import to the
+PC); it then appears under **Devices** in the tree on the left by the device's name. No settings or
+registration are needed. When you open it, storages such as "Internal shared storage" are listed.
 
-- コピー、フォルダーの作成、名前の変更、削除ができます。パソコンとの間のコピー・移動も同じ操作です。
-- 端末にはごみ箱が無いので、削除した項目は NextFiler の仮想ごみ箱へいったん退避され、取り消しで
-  元に戻せます（[仮想ごみ箱](configuration.md#ごみ箱の無い場所で削除した項目を残す仮想ごみ箱)。日数を `0` にした
-  ときや大きさの上限を超えたとき、`Shift+Delete` での削除は元に戻せません）。名前の変更は、端末が
-  受け付けない場合はできません。
-- 日時の変更はできません。パソコンから端末へコピーしたファイルの更新日時は、コピーした時刻になります。
-- 端末を抜き差しすると、ツリーの「デバイス」と一覧へ自動で反映されます。
-  Android は、USB の用途で「ファイル転送」を選んだ時点でつながったことになります。
-- つないでいない端末の場所を開こうとすると、「デバイス … が接続されていません」と表示されます。
-  ケーブルをつなぎ直し、端末側で「ファイル転送」を選んでください。
-- 同じ名前の端末を 2 台つなぐと、2 台目以降は「名前 (2)」「名前 (3)」のように番号が付きます。
-- 端末が画面ロック中だと、応答が止まって操作が失敗することがあります。ロックを解除してからやり直してください。
+- You can copy, create folders, rename and delete. Copying and moving between the computer and the
+  device uses the same operations.
+- A device has no Recycle Bin, so a deleted item is first set aside in NextFiler's Virtual Trash and
+  can be put back with Undo ([Virtual Trash](configuration.md). A deletion with `Shift+Delete`, or
+  when the retention days is set to `0` or the size limit is exceeded, cannot be undone). Renaming is
+  not possible when the device does not accept it.
+- You cannot change dates and times. The modified time of a file copied from the computer to the
+  device is the time it was copied.
+- When you plug or unplug a device, *Devices* in the tree and the list are updated automatically.
+  On Android, the device counts as connected from the moment you choose "File transfer" as the USB
+  use.
+- If you try to open the location of a device that is not connected, "The device … is not connected"
+  is shown. Reconnect the cable and choose "File transfer" on the device.
+- When you connect two devices with the same name, the second and later ones get a number, like
+  "Name (2)" and "Name (3)".
+- While the device's screen is locked, it can stop responding and operations can fail. Unlock it and
+  try again.
 
-## クラウドストレージを表示する
+## Showing cloud storage
 
-**クラウドサービスは、既定では左側に表示されません。** 使うサービスだけを有効にします。
+**Cloud services are not shown on the left by default.** Turn on only the services you use.
 
-設定ダイアログの「ネットワーク › サービス」でチェックを入れるか、`config.toml` に書きます。
+Check them under *Network > Services* in the Settings dialog, or write them in `config.toml`.
 
 ```toml
 [onedrive]
@@ -99,110 +113,122 @@ enabled = true
 enabled = true
 ```
 
-有効にすると左のツリーにそのサービスが現れます。メニューの「ネットワーク」から
-「Microsoft 365 ログイン」「Google Drive ログイン」などを選ぶとログイン画面が開きます。
+Once turned on, the service appears in the tree on the left. From the *Network* menu, choose "Sign in
+to Microsoft 365", "Sign in to Google Drive" or the like to open the sign-in screen.
 
-### 同期フォルダー（設定不要）
+### Synced folders (no setup needed)
 
-OneDrive・iCloud Drive・Dropbox・Google ドライブ・Box などの**デスクトップアプリを入れて同期している場合は、何も設定
-しなくても**左のツリーに「同期フォルダー」が現れ、各サービスの同期フォルダーが並びます。
-中身は PC 上の普通のフォルダーなので、ログインは要りません（上のクラウド表示の設定とも無関係です）。
+If you have installed the **desktop app** of OneDrive, iCloud Drive, Dropbox, Google Drive, Box or
+the like and are syncing, **without any setup** *Synced folders* appears in the tree on the left and
+lists the synced folders of each service. The contents are ordinary folders on the PC, so no sign-in
+is needed (and it is unrelated to the cloud display setting above).
 
-- 拾うのは、Windows の同期の仕組み（Cloud Files）に登録されたフォルダーと、Dropbox の同期フォルダー、
-  Google ドライブ（パソコン版）がミラーリングしているフォルダー（マイドライブと、「マイパソコン」で同期している
-  フォルダー）、Box Drive の同期フォルダー（「Box」の名前で並びます）、pCloud の「同期」で組んだローカルの
-  フォルダー、MEGA（MEGA Desktop App）の同期フォルダーとバックアップのフォルダーです。Google ドライブと pCloud の
-  フォルダーは「Google Drive - マイドライブ」「pCloud - Photos」のように、英語のサービス名にフォルダー名を添えて並びます。
-  MEGA は、既定の同期が「MEGA」の名前で並び、ほかの同期やバックアップは「MEGA - Photos」のように
-  同期の名前を添えて並びます。Cloud Files に対応した同期アプリなら、アプリの種類によらずまとめて表示されます。
-- Google ドライブを「ストリーミング」で使っているときの仮想ドライブ（`G:` など）は、ここではなく「ドライブ」に並びます。
-- pCloud Drive の仮想ドライブ（`P:` など）も、ここではなく「ドライブ」に並びます。pCloud でサインアウトしているあいだは、
-  pCloud の同期フォルダーを表示しません（反映の時機は下の「起動時に読み取ります」のとおりです）。
-- MEGA は、サインアウトしているあいだ表示しません（反映の時機は下の「起動時に読み取ります」のとおりです）。
-  MEGA の設定でエクスプローラーのナビゲーションペインへの表示を切っていると、表示されません。
-  同期とバックアップは区別せず、同じように並びます。
-- Nutstore（坚果云）は、クラウド全体が「Nutstore」の名前で並び、「ローカルに同期」したフォルダーは
-  「Nutstore-ABC」のようにフォルダーごとに並びます。Nutstore でサインアウトすると、どちらも表示しなくなります
-  （反映の時機は下の「起動時に読み取ります」のとおりです）。サインアウトするとローカルへの同期は Nutstore 側で
-  解除され、サインインし直しても戻りません。そのフォルダーと中身は同期先に普通のフォルダーとして残ります。
-- 同じ名前のフォルダーが複数あるとき（SeaDrive に複数のアカウントを登録した場合など）は、
-  「SeaDrive (admin)」「SeaDrive (alice)」のように、見分けがつくだけの場所の一部（フォルダー名など）を括弧で添えて並べます。
-  名前が重ならないフォルダーの表示は変わりません。
-- 「同期フォルダー」（ツリーの項目と、見出しを開いたときの一覧の行）からは、同期フォルダーそのものの
-  削除・移動・切り取り・名前の変更はできません（同期でクラウド側まで消えたり動いたりするのを防ぐため）。
-  コピー（反対ペインへのコピー・ドラッグ・「クリップボードにコピー」からの貼り付け）はできます。ドラッグは修飾キーなしで
-  コピーになります。フォルダー自体を削除・移動するときは、ドライブ側の実際の場所から操作してください。
-- 同期アプリを入れていない場合や、登録先のフォルダーが無くなっている場合は、セクションごと表示しません。
-- ツリーに並ぶ内容は起動時に読み取ります。アプリを入れた直後は NextFiler を再起動してください
-  （「同期フォルダー」を開いたときの一覧は毎回読み直します）。
+- What it picks up: folders registered with Windows' sync mechanism (Cloud Files), Dropbox's sync
+  folder, the folders that Google Drive (the desktop version) mirrors (My Drive, and the folders
+  synced under "My Computer"), Box Drive's sync folder (listed under the name "Box"), the local
+  folders set up with pCloud's "Sync", and the sync folders and backup folders of MEGA (the MEGA
+  Desktop App). Google Drive and pCloud folders are listed with the folder name added to the English
+  service name, like "Google Drive - My Drive" and "pCloud - Photos". For MEGA, the default sync is
+  listed under the name "MEGA", and other syncs and backups are listed with the sync's name added,
+  like "MEGA - Photos". Any sync app that supports Cloud Files is displayed together, whatever kind
+  of app it is.
+- The virtual drive (such as `G:`) used when you use Google Drive in "streaming" mode is listed under
+  *Drives*, not here.
+- The virtual drive of pCloud Drive (such as `P:`) is also listed under *Drives*, not here. While you
+  are signed out of pCloud, the pCloud sync folders are not shown (when the change is reflected is as
+  described under "Read at startup" below).
+- MEGA is not shown while you are signed out (when the change is reflected is as described under
+  "Read at startup" below). It is also not shown if you have turned off the display in Explorer's
+  navigation pane in MEGA's settings. Syncs and backups are not distinguished and are listed the
+  same way.
+- For Nutstore (Jianguoyun), the whole cloud is listed under the name "Nutstore", and the folders
+  you "sync locally" are listed folder by folder, like "Nutstore-ABC". When you sign out of
+  Nutstore, neither is shown (when the change is reflected is as described under "Read at startup"
+  below). Signing out ends the local sync on the Nutstore side, and it does not come back when you
+  sign in again. The folder and its contents remain as an ordinary folder at the sync destination.
+- When there are several folders with the same name (for example, when several accounts are
+  registered in SeaDrive), part of the location (such as the folder name) is added in parentheses
+  just enough to tell them apart, like "SeaDrive (admin)" and "SeaDrive (alice)". The display of
+  folders whose names do not collide does not change.
+- From *Synced folders* (the tree item, and the rows of the list shown when you open the heading),
+  you cannot delete, move, cut or rename the synced folder itself (to prevent the sync from deleting
+  or moving things on the cloud side too). You can copy (copy to the opposite pane, drag, and paste
+  from "Copy to Clipboard"). Dragging copies without a modifier key. To delete or move the folder
+  itself, operate from its actual location on the drive.
+- When no sync app is installed, or the registered folder no longer exists, the whole section is not
+  shown.
+- What is listed in the tree is read at startup. Right after installing an app, restart NextFiler
+  (the list shown when you open *Synced folders* is read again each time).
 
-## そのまま使えるサービス
+## Services that work as they are
 
-**SharePoint / OneDrive / pCloud は、表示を有効にすればすぐログインできます。** NextFiler が
-用意した接続情報を使うため、利用者側の登録作業は要りません。
+**For SharePoint / OneDrive / pCloud, you can sign in right away once the display is turned on.**
+NextFiler uses connection details it has prepared, so no registration is needed on your side.
 
-自分の組織で用意したアプリを使いたい場合だけ、後述の手順で登録します。
+Register using the steps below only when you want to use an app set up by your own organization.
 
-## 接続情報の登録が必要なサービス
+## Services that need you to register connection details
 
-**Google Drive と Box は、利用者ご自身が接続情報を用意しないとログインできません。** これらの
-サービスは提供元の規約上、アプリに接続情報を埋め込んで配布できないためです。
+**For Google Drive and Box, you cannot sign in unless you prepare the connection details yourself.**
+This is because, under the providers' terms, these services do not allow connection details to be
+embedded in an app and distributed.
 
-登録する値は 2 つです。
+You register two values.
 
-| 値 | 保存先 |
+| Value | Where it is saved |
 | --- | --- |
-| クライアント ID | `config.toml`（公開してよい識別子のため、そのまま書きます） |
-| クライアント シークレット | **設定ダイアログから入力**します。`config.toml` には書きません |
+| Client ID | `config.toml` (it is an identifier that is fine to make public, so you write it as it is) |
+| Client secret | **Enter it in the Settings dialog.** Do not write it in `config.toml` |
 
-クライアント シークレットは、設定ダイアログの「ネットワーク › Google Drive」／「ネットワーク › Box」の入力欄に
-入れると、Windows のアカウントに紐づけて暗号化したファイルに保存されます。
+When you enter the client secret in the input field of *Network > Google Drive* / *Network > Box* in
+the Settings dialog, it is saved in a file encrypted and tied to your Windows account.
 
-**Dropbox も、利用者ご自身のアプリの App key を登録しないとログインできません。** NextFiler は
-Dropbox 用の接続情報を同梱していないためです。Dropbox はシークレットを使わないので、登録する値は
-App key（`client_id`）の 1 つだけです（手順は後述の「Dropbox」）。登録しないままログインしようとすると、
-登録を促す案内が出ます。
+**Dropbox also cannot be signed in to unless you register the App key of your own app.** This is
+because NextFiler does not bundle connection details for Dropbox. Dropbox does not use a secret, so
+the only value to register is the App key (`client_id`) (the steps are under "Dropbox" below). If you
+try to sign in without registering it, a message prompting you to register appears.
 
 ---
 
-## サービス別の手順
+## Steps by service
 
-### SharePoint / OneDrive for Business（Microsoft 365）
+### SharePoint / OneDrive for Business (Microsoft 365)
 
-そのままログインできます。組織で用意した独自のアプリを使う場合のみ、次の登録を行います。
+You can sign in as it is. Do the following registration only when you use your own app set up by
+your organization.
 
-1. [Azure ポータル](https://portal.azure.com/) を開き、**Microsoft Entra ID → アプリの登録 →
-   新規登録**。
-2. 「サポートされているアカウントの種類」で**任意の組織ディレクトリ＋個人の Microsoft
-   アカウント**（マルチテナント）を選びます。
-3. **リダイレクト URI** はプラットフォームに「**モバイルアプリケーションとデスクトップ
-   アプリケーション**」を追加し、`http://localhost` を登録します。
-4. 「認証」で**パブリック クライアント フローを許可**を有効にします
-   （クライアント シークレットは作りません）。
-5. 「概要」に出る**アプリケーション (クライアント) ID** を `config.toml` に書きます。
+1. Open the [Azure portal](https://portal.azure.com/), then **Microsoft Entra ID > App registrations
+   > New registration**.
+2. Under "Supported account types", choose **any organizational directory plus personal Microsoft
+   accounts** (multitenant).
+3. For the **Redirect URI**, add "**Mobile and desktop applications**" as the platform and register
+   `http://localhost`.
+4. Under "Authentication", enable **Allow public client flows**
+   (do not create a client secret).
+5. Write the **Application (client) ID** shown under "Overview" in `config.toml`.
 
 ```toml
 [sharepoint]
-client_id = "（手順 5 で控えた ID）"
+client_id = "(the ID you noted in step 5)"
 enabled = true
 
 [onedrive]
-client_id = "（同じ ID）"
+client_id = "(the same ID)"
 enabled = true
 ```
 
-特定の組織だけに限定したい場合は `[sharepoint]` に `tenant_id` を書きます。書かなければ
-どの組織でもログインできる状態で動きます。OneDrive for Business の所属先も
-`[sharepoint].tenant_id` で決まります。
+To limit it to a specific organization, write `tenant_id` in `[sharepoint]`. If you do not write it,
+it works in a state where you can sign in with any organization. The organization OneDrive for
+Business belongs to is also decided by `[sharepoint].tenant_id`.
 
-**ログインしたあと、使う SharePoint サイトの URL を登録します。** 左のツリーの「SharePoint」を
-開いて登録済みのサイトが 0 件のときは、「SharePoint サイトの追加」ダイアログが開きます。サイトの
-URL（`.sharepoint.com/sites/…`）と、必要なら表示名を入れてください。あとから足したり直したり
-するには、メニューの「ネットワーク」→「接続先の管理...」を使います。
+**After signing in, register the URL of the SharePoint site you use.** When you open "SharePoint" in
+the tree on the left and there are 0 registered sites, the "Add SharePoint Site" dialog opens. Enter
+the site's URL (`.sharepoint.com/sites/...`) and, if needed, a display name. To add or fix one later,
+use the *Network* menu > "Manage Cloud Connections...".
 
-### OneDrive（個人）
+### OneDrive (personal)
 
-そのままログインできます。メニューの「ネットワーク」→「OneDrive (個人) ログイン」を選びます。
+You can sign in as it is. Choose the *Network* menu > "Sign in to OneDrive (Personal)".
 
 ```toml
 [onedrive]
@@ -211,136 +237,144 @@ enabled = true
 
 ### Google Drive
 
-**登録が必要です。**
+**Registration is required.**
 
-1. [Google Cloud Console](https://console.cloud.google.com/) でプロジェクトを作ります
-   （既存のものでも構いません）。
-2. 「API とサービス」→「ライブラリ」で **Google Drive API** を有効にします。
-3. 「API とサービス」→「OAuth 同意画面」を設定します。個人で使う場合、User Type は
-   **External** を選びます。
-   - **スコープに `.../auth/drive`・`.../auth/userinfo.email`・`.../auth/userinfo.profile` を
-     追加してください。** とくに `.../auth/drive` を追加し忘れると、ログインには成功するのに
-     ファイル一覧が表示できない状態になります。
-   - 公開ステータスが「テスト中」のままなら、**自分の Google アカウントをテストユーザーに
-     追加**してください。追加しないとログインが拒否されます。
-4. 「認証情報」→「認証情報を作成」→「OAuth クライアント ID」で、アプリケーションの種類に
-   **デスクトップ アプリ**を選んで作成します。
-5. 発行された**クライアント ID**と**クライアント シークレット**を控えます。
-6. NextFiler の設定ダイアログの「ネットワーク › Google Drive」に両方を入力して「OK」を
-   押します。**再起動は不要です。**
+1. Create a project in the [Google Cloud Console](https://console.cloud.google.com/) (an existing
+   one will do).
+2. Under "APIs & Services" > "Library", enable the **Google Drive API**.
+3. Set up "APIs & Services" > "OAuth consent screen". For personal use, choose **External** as the
+   User Type.
+   - **Add `.../auth/drive`, `.../auth/userinfo.email` and `.../auth/userinfo.profile` to the
+     scopes.** In particular, if you forget to add `.../auth/drive`, sign-in succeeds but the file
+     list cannot be shown.
+   - If the publishing status stays "Testing", **add your own Google account as a test user**. If you
+     do not, sign-in is refused.
+4. Under "Credentials" > "Create credentials" > "OAuth client ID", choose **Desktop app** as the
+   "Application type" and create it.
+5. Note the issued **client ID** and **client secret**.
+6. Enter both under *Network > Google Drive* in NextFiler's Settings dialog and press "OK".
+   **A restart is not needed.**
 
-クライアント ID だけを `config.toml` に書くこともできます。
+You can also write only the client ID in `config.toml`.
 
 ```toml
 [google_drive]
-client_id = "（手順 5 のクライアント ID）.apps.googleusercontent.com"
+client_id = "(the client ID from step 5).apps.googleusercontent.com"
 enabled = true
 ```
 
 ### Dropbox
 
-**登録が必要です。**
+**Registration is required.**
 
-1. [Dropbox App Console](https://www.dropbox.com/developers/apps) でアプリを作ります。
-2. **App key** を控えます（App secret は使いません）。
-3. リダイレクト URI に `http://localhost:48484` を登録します（この番号は固定です）。
-4. 「Permissions」で `files.content.read` / `files.content.write` / `files.metadata.read` /
-   `sharing.read` を有効にします。
+1. Create an app in the [Dropbox App Console](https://www.dropbox.com/developers/apps).
+2. Note the **App key** (the App secret is not used).
+3. Register `http://localhost:48484` as the redirect URI (this number is fixed).
+4. Under "Permissions", enable `files.content.read` / `files.content.write` /
+   `files.metadata.read` / `sharing.read`.
 
 ```toml
 [dropbox]
-client_id = "（App key）"
+client_id = "(the App key)"
 enabled = true
 ```
 
-App key は、設定ダイアログの「詳細設定」→「設定一覧」で `dropbox.client_id` に入れても登録できます。
-どちらの方法でも、**反映は NextFiler の再起動後**です。
+You can also register the App key by entering it in `dropbox.client_id` under *Advanced > All
+Settings* in the Settings dialog. With either method, **it takes effect after NextFiler is
+restarted**.
 
-> `client_id` を書かないか、空（`client_id = ""`）にした場合は未登録として扱い、ログインの代わりに
-> 登録を促す案内が出ます。
+> If you do not write `client_id`, or leave it empty (`client_id = ""`), it is treated as not
+> registered, and a message prompting you to register appears instead of signing in.
 
-#### 共有リンクを開く
+#### Opening a shared link
 
-ブラウザーの Dropbox で「リンクをコピー」して得た URL（`https://www.dropbox.com/scl/fo/…` など）を
-アドレスバーに貼ると、そのフォルダーを開けます。ファイルのリンクを貼ったときは、そのファイルが
-入っているフォルダーが開きます。
+Paste a URL obtained with "Copy link" in Dropbox in a browser (such as `https://www.dropbox.com/scl/fo/...`)
+into the address bar, and that folder opens. If you paste the link to a file, the folder containing
+that file opens.
 
-開けるのは**自分が作成した共有リンク**だけです。他の人が作ったリンクは自分の Dropbox の中に
-場所を持たないため、その旨を伝えて止まります（ブラウザーで開いてください）。
+Only **shared links you created yourself** can be opened. A link made by someone else has no location
+in your own Dropbox, so NextFiler says so and stops (open it in a browser).
 
-> このバージョンより前にログインしていた場合、共有リンクを初めて開くときに「認証の期限が切れました。
-> もう一度ログインしてください」と表示されます。共有リンクを読むための権限が増えたためで、
-> ログインし直すと使えるようになります。
+> If you signed in before this version, the first time you open a shared link, "Your sign-in is no
+> longer valid. Please sign in again." is shown. This is because the permissions needed to read
+> shared links were added; once you sign in again it works.
 
 ### Box
 
-**登録が必要です。**
+**Registration is required.**
 
-1. [Box Developer Console](https://app.box.com/developers/console) で**カスタムアプリ**を作ります。
-2. 認証方式に **ユーザー認証（OAuth 2.0）** を選びます（JWT やクライアント資格情報は使えません）。
-3. 「構成」タブで次を設定して保存します。
-   - **OAuth 2.0 リダイレクト URI** に `http://localhost:48485` を追加します。
-     **この番号は固定です。** Box はポート番号まで一致を求めるため、他の番号では動きません。
-   - **アプリケーション スコープ**で「すべてのファイルとフォルダーの読み取り/書き込み」を
-     有効にします。
-4. **クライアント ID** と **クライアント シークレット**を控えます。
-5. NextFiler の設定ダイアログの「ネットワーク › Box」に両方を入力して「OK」を押します。
-   **再起動は不要です。**
+1. In the [Box Developer Console](https://app.box.com/developers/console), create a **Custom App**.
+2. As the authentication method, choose **User Authentication (OAuth 2.0)** (JWT and client
+   credentials cannot be used).
+3. On the "Configuration" tab, set the following and save.
+   - Add `http://localhost:48485` to **OAuth 2.0 Redirect URIs**.
+     **This number is fixed.** Box requires the port number to match as well, so other numbers do not
+     work.
+   - Under **Application Scopes**, enable "Read all files and folders stored in Box" and "Write all
+     files and folders stored in Box".
+4. Note the **Client ID** and the **Client Secret**.
+5. Enter both under *Network > Box* in NextFiler's Settings dialog and press "OK".
+   **A restart is not needed.**
 
-クライアント ID だけを `config.toml` に書くこともできます。
+You can also write only the client ID in `config.toml`.
 
 ```toml
 [box]
-client_id = "（手順 4 のクライアント ID）"
+client_id = "(the client ID from step 4)"
 enabled = true
 ```
 
-> 会社が管理する Box アカウントでは、管理者のポリシーによって `http://localhost` 形式の
-> リダイレクト URI を登録できないことがあります。その場合は管理者に相談するか、個人の
-> 開発者アカウントでアプリを作ってください。
+> On a Box account managed by a company, the administrator's policy may not let you register a
+> redirect URI of the `http://localhost` form. In that case, consult your administrator, or create the
+> app with a personal developer account.
 
 ### pCloud
 
-**登録は要りません。** NextFiler が用意した接続情報を使います。
+**No registration is needed.** NextFiler uses the connection details it has prepared.
 
-1. 設定ダイアログの「ネットワーク › サービス」で「pCloud」にチェックを入れて「OK」を押します。
-   左側のツリーに pCloud が現れます。
-2. メニューの「ネットワーク」→「pCloud ログイン」を選ぶか、ツリーの pCloud を開きます。
-3. ブラウザーが開くので、pCloud にサインインして許可します。完了のページが出たら、NextFiler に戻ります。
+1. Under *Network > Services* in the Settings dialog, check "pCloud" and press "OK".
+   pCloud appears in the tree on the left.
+2. Choose the *Network* menu > "Sign in to pCloud", or open pCloud in the tree.
+3. A browser opens; sign in to pCloud and allow access. When the completion page appears, return to
+   NextFiler.
 
 ```toml
 [pcloud]
 enabled = true
 ```
 
-- US と EU のどちらのデータセンターのアカウントでも、自動で判別して使えます（設定は要りません）。
-- ログインの有効期間は約 1 年を見込んでいます。期限が切れた（または pCloud 側で取り消した）場合は、
-  「認証の期限が切れました」と表示されるので、もう一度ログインしてください。
-- ログインの待ち受けにはポート 48486 を使います。他のアプリが使っているとログインできません。
-- 削除したファイルは pCloud のごみ箱へ入ります。NextFiler からは元に戻せないので、pCloud の Web 画面から復元してください。
-- 暗号化フォルダー（Crypto）と共有リンクには対応していません。
+- Accounts in either the US or the EU data center are detected automatically and work (no setting is
+  needed).
+- The sign-in is expected to last about 1 year. When it expires (or is revoked on the pCloud side),
+  "Your sign-in is no longer valid. Please sign in again." is shown, so sign in again.
+- Port 48486 is used to wait for the sign-in. If another app is using it, you cannot sign in.
+- Deleted files go into pCloud's trash. They cannot be restored from NextFiler, so restore them from
+  pCloud's web interface.
+- Encrypted folders (Crypto) and shared links are not supported.
 
 ---
 
-## 接続の情報はどこに保存されるか
+## Where the connection information is saved
 
-クラウドのログイン情報も、ネットワークの接続先の登録も、`config.toml` ではなく
-`%APPDATA%\nextfiler\` の下に保存されます（[詳しい一覧](installation.md#stored-on-the-pc-appdatanextfiler)）。
+Both cloud sign-in data and the registration of network connection targets are saved not in
+`config.toml` but under `%APPDATA%\nextfiler\`
+([detailed list](installation.md#stored-on-the-pc-appdatanextfiler)).
 
-- パスワードやアクセストークンは **Windows のログインアカウントに紐づけて暗号化**されます。
-  別のユーザーや別の PC へファイルをコピーしても復号できません。
-- 次回以降の起動では自動でログイン状態が復元されます。
-- ログアウトはメニューの「ネットワーク」から行います。
-- 実行ファイルを USB などで持ち運んでも、**この部分だけは引き継がれません。**
+- Passwords and access tokens are **encrypted and tied to your Windows account**.
+  They cannot be decrypted even if you copy the files to another user or another PC.
+- From the next launch on, the signed-in state is restored automatically.
+- You sign out from the *Network* menu.
+- Even if you carry the executable around on a USB stick or the like, **this part alone is not
+  carried over.**
 
-## 設定するときの注意
+## Notes on setting up
 
-- `config.toml.example` に書いてある `YOUR_...` のような値は**書き方の見本**です。行頭の `#` を
-  外して**そのまま**使うと、その文字列が本物のクライアント ID として送られ、ログインに
-  失敗します。自分の値に置き換えてください。
-- クライアント シークレットを `config.toml` に直接書かないでください。設定ダイアログから
-  入力すれば暗号化して保存されます。
-- `config.toml` には個人の情報が入ります。他の人に渡すときは中身を確認してください。
+- Values such as `YOUR_...` written in `config.toml.example` are **samples of how to write it**. If
+  you remove the leading `#` and use them **as they are**, that string is sent as a real client ID
+  and sign-in fails. Replace them with your own values.
+- Do not write the client secret directly in `config.toml`. If you enter it from the Settings dialog,
+  it is encrypted and saved.
+- `config.toml` contains personal information. Check its contents before handing it to someone else.
 
-うまくいかないときは [困ったときは](troubleshooting.md#クラウドストレージにログインできない) を
-参照してください。
+If things do not work, see
+[Troubleshooting](troubleshooting.md#i-cannot-sign-in-to-cloud-storage).

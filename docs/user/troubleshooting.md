@@ -1,340 +1,365 @@
-# 困ったときは
+# Troubleshooting
 
-## 設定を変えたのに反映されない
+## A setting I changed has no effect
 
-### 起動時に「設定を読み込めず既定で起動」と出た
+### "Config unreadable; using defaults" appeared at startup
 
-`config.toml` が TOML として壊れているか、値の型が合わない項目がある（数値の項目に文字列を
-書いた、など）と、NextFiler は**すべての設定を既定値にして起動**し、
-「設定を読み込めず既定で起動（クリックで開く）」というお知らせを表示します。書いた設定は 1 つも
-効きません。お知らせをクリックすると、退避先のフォルダーが開きます。
+If `config.toml` is broken as TOML, or has an item whose value has the wrong type (for example, a
+string written for a numeric item), NextFiler **starts with every setting at its default** and shows
+the notice "Config unreadable; using defaults (click to open)". None of the settings you wrote take
+effect. Clicking the notice opens the folder the original file was set aside into.
 
-お知らせは数秒で消えます。見逃したときは **「ツール」メニュー > 「通知履歴」** を開いてください
-（このセッションで出た直近 50 件を新しい順に並べます）。
+The notice disappears after a few seconds. If you missed it, open *Tools > Notification History*
+(it lists the 50 most recent notices of this session, newest first).
 
-元のファイルは同じフォルダーの `config.toml.invalid` に退避されています。
+The original file is set aside as `config.toml.invalid` in the same folder.
 
-1. NextFiler を終了します。
-2. `config.toml.invalid` をテキストエディターで開き、書き間違いを直します。
-3. 直したものを `config.toml` として保存し、起動し直します。
+1. Quit NextFiler.
+2. Open `config.toml.invalid` in a text editor and fix the mistake.
+3. Save the fixed file as `config.toml` and start NextFiler again.
 
-よくある書き間違い:
+Common mistakes:
 
-- **Windows のパスを `"` で囲んだ。** `"C:\tools\dict"` は `\t` がタブ文字と解釈されて壊れます。
-  `'C:\tools\dict'` のように `'` で囲んでください。
-- **`[window]` のような見出しより後ろに、`language = "ja"` のような単独の項目を書いた。**
-  見出しのない項目はファイルの**先頭**に置きます。
-- 引用符やかっこの閉じ忘れ。
-- **数値やオン / オフの項目を引用符で囲んだ。** `width = "1200"` や `natural = "true"` は文字列と
-  みなされ、型が合わないので設定全体が既定に戻ります。`width = 1200`・`natural = true` と
-  書いてください。
+- **Enclosing a Windows path in `"`.** In `"C:\tools\dict"`, `\t` is read as a tab character and the
+  value breaks. Enclose it in `'`, as in `'C:\tools\dict'`.
+- **Writing a standalone item such as `language = "ja"` after a heading such as `[window]`.** Items
+  without a heading go at the **top** of the file.
+- Forgetting to close a quotation mark or a bracket.
+- **Enclosing a number or an on/off item in quotation marks.** `width = "1200"` and
+  `natural = "true"` are taken as strings, the type does not match, and the whole configuration goes
+  back to the defaults. Write `width = 1200` and `natural = true`.
 
-### 特定の項目だけが効かない
+### Only some items have no effect
 
-設定ダイアログの「OK」を押すと、キーの割り当て（カスタマイズ › キーバインド）を含む多くの設定が
-その時点で反映されます。`config.toml` を手で書き換えたときは、NextFiler を再起動するか、設定
-ダイアログを開いて「OK」を押してください。
+When you press "OK" in the Settings dialog, many settings, including the key assignments
+(Customize > Key bindings), take effect at that moment. When you edit `config.toml` by hand, restart
+NextFiler, or open the Settings dialog and press "OK".
 
-書いた覚えのない値に戻る場合は、その項目が設定ダイアログにもあり、ダイアログの「OK」で
-上書きされている可能性があります。
+If a value you do not remember writing comes back, that item may also be in the Settings dialog and
+may have been overwritten by "OK" in the dialog.
 
-### 設定を失ってしまった
+### I lost my settings
 
-その起動で最初に保存する直前の内容（＝起動前の内容）が `config.toml.bak` に 1 世代だけ残っています。NextFiler を終了してから、
-`config.toml.bak` を `config.toml` へコピーし直してください。
+The contents from just before the first save in that launch (that is, the contents from before the
+launch) remain as one generation in `config.toml.bak`. Quit NextFiler, then copy `config.toml.bak`
+back to `config.toml`.
 
-> **`.bak` は 1 世代だけです。** 気づかないまま起動と終了を繰り返すと、そちらも上書きされます。
-> 設定を失ったことに気づいたら、まず NextFiler を終了してください。
+> **There is only one `.bak` generation.** If you start and quit repeatedly without noticing, it is
+> overwritten too. As soon as you notice you have lost your settings, quit NextFiler first.
 
-失う前の備えには、設定ダイアログの「全般 › バックアップ」で設定一式をファイルへ書き出しておくと
-安心です（[設定を持ち出す・戻す](configuration.md#設定を持ち出す戻す)）。
+As a precaution against losing them, it helps to export the whole set of settings to a file with
+*General > Backup* in the Settings dialog
+([Moving and restoring settings](configuration.md)).
 
-## コピーや移動がなかなか始まらない
+## Copy or move does not start for a long time
 
-コピーや移動が始まらないときは、前の操作の順番待ちかもしれません。ファイル操作は 1 件ずつ順に
-実行されるので、大きな転送の後ろに並んだ操作は前が終わるまで始まりません（出所も宛先も別の
-ドライブどうしの操作を同時に走らせる設定は、設定ダイアログの「ジョブ › 並列実行」です。
-[説明](configuration.md#関係のないドライブどうしの操作を同時に実行する)）。
-**「ツール」メニュー > 「ジョブ一覧」** を開くと、実行中のジョブと順番待ちのジョブが並び、
-選んで「ジョブを中止」を押せば個別に止められます。
+When a copy or move does not start, it may be waiting behind a previous operation. File operations
+run one at a time, so an operation queued behind a large transfer does not start until the earlier
+one finishes. (The setting that lets operations run at the same time when their source and
+destination are on different drives is *Jobs > Parallel execution* in the Settings dialog.
+[Explanation](configuration.md).)
+Open **Tools > Job List** to see the running jobs and the waiting jobs side by side; you can select
+one and press "Cancel Job" to stop it individually.
 
-## 終わった操作の結果やエラーを見返したい
+## I want to review the result or error of a finished operation
 
-進捗ダイアログは操作が終わると閉じ、エラーのメッセージも閉じてしまうと読み返せません。
-**「ツール」メニュー > 「ジョブ一覧」** の下段「完了したジョブ」に、この起動中に終わった操作が
-新しい順に並びます（直近 100 件）。結果が「失敗」や「一部未転送」の行を選ぶと、その下にエラーの
-本文と運ばれなかった項目の一覧が出て、文字を選んでコピーできます。NextFiler を終了すると
-消えます。
+The progress dialog closes when the operation ends, and an error message cannot be read again once it
+is closed. In the lower part of **Tools > Job List**, "Completed jobs", the operations that finished
+during this launch are listed newest first (the last 100). Select a row whose result is "Failed" or
+"Incomplete", and the text of the error and the list of items that were not transferred appear
+below it, where you can select the text and copy it. They disappear when you quit NextFiler.
 
-## ウィンドウが画面の外に出てしまった
+## The window went off screen
 
-外部ディスプレイを外した状態で起動すると、前回の位置が画面の外になることがあります。
+If you start NextFiler with an external display disconnected, the previous position can end up off
+screen.
 
-NextFiler は起動時にこれを検出し、**メインのディスプレイの中央へ自動で戻します。** 戻らない
-場合は、コマンドパレット（`:`）で `center-window` を実行してください。
+NextFiler detects this at startup and **moves the window back to the center of the main display
+automatically.** If it does not come back, run `center-window` from the command palette (`:`).
 
-## クラウドストレージが左側に出てこない
+## Cloud storage does not appear on the left
 
-**クラウドサービスは既定では表示されません。** 設定ダイアログの「ネットワーク › サービス」で、使う
-サービスにチェックを入れてください。`config.toml` に直接書く場合は次のとおりです。
+**Cloud services are not shown by default.** In the Settings dialog, under *Network > Services*,
+check the services you use. To write it directly in `config.toml`:
 
 ```toml
 [google_drive]
 enabled = true
 ```
 
-## クラウドストレージにログインできない
+## I cannot sign in to cloud storage
 
-### ログイン画面が出る前に失敗する
+### It fails before the sign-in screen appears
 
-`config.toml` のクライアント ID を確認してください。`config.toml.example` の見本の値
-（`YOUR_...` で始まるもの）の行頭 `#` を外しただけになっていると、その文字列がそのまま送られて
-失敗します。
+Check the client ID in `config.toml`. If you only removed the leading `#` from the sample values in
+`config.toml.example` (the ones that start with `YOUR_...`), that string is sent as it is and the
+sign-in fails.
 
-使わないサービスのクライアント ID は、**行ごと消す**か `#` でコメントに戻してください。
+For a service you do not use, **delete the whole line** of its client ID, or turn it back into a
+comment with `#`.
 
-### Google Drive / Box でログイン画面が出ない
+### The sign-in screen does not appear for Google Drive / Box
 
-この 2 つは、利用者ご自身での接続情報の登録が必要です。
-[クラウドストレージとネットワークの設定](cloud-setup.md#接続情報の登録が必要なサービス) を
-参照してください。
+These two require you to register the connection details yourself.
+See [Cloud storage and network setup](cloud-setup.md#services-that-need-you-to-register-connection-details).
 
-クライアント シークレットは `config.toml` ではなく、**設定ダイアログの「ネットワーク › Google Drive」／
-「ネットワーク › Box」**の入力欄に入れます。
+The client secret goes not in `config.toml` but in the input field of **Network > Google Drive** /
+**Network > Box** in the Settings dialog.
 
-### ログインしたのに次の起動でまた聞かれる
+### I signed in, but I am asked again at the next launch
 
-ログイン情報は `%APPDATA%\nextfiler\` の下に、Windows のログインアカウントに紐づけて
-暗号化して保存されます。別の PC からコピーしてきたファイルや、別のユーザーで作られた
-ファイルは復号できないため、ログインし直しになります。
+The sign-in data is saved under `%APPDATA%\nextfiler\`, encrypted and tied to your Windows account.
+A file copied from another PC, or a file created by another user, cannot be decrypted, so you have
+to sign in again.
 
-## `V` キーでビューアーが開かない
+## The viewer does not open with the `V` key
 
-`V` は、次のいずれかに当てはまると起動せず、理由を画面の隅にお知らせとして出します。
+`V` does not start the viewer when any of the following applies, and shows the reason as a notice in
+the corner of the screen.
 
-| 理由 | 対処 |
+| Reason | What to do |
 | --- | --- |
-| ビューアーが登録されていない | 設定ダイアログの「外部アプリ › ビューアー」で登録します |
-| 対象がフォルダー | ファイルにカーソルを合わせてください |
-| 対象がクラウド・圧縮ファイルの中・ごみ箱の項目 | 外部アプリへ渡せるパスが無いためです。いったんローカルへコピーしてください |
-| 拡張子ごとの振り分けはあるが、このファイルに当てはまる行が無い | 当てはまる行を足すか、どれにも当てはまらないときのアプリ（`[viewer] command`）を登録します |
-| コマンドラインが長すぎる | 登録したコマンドの前半部分が長すぎます（Windows の上限は 32,767 文字）。短くしてください |
+| No viewer is registered | Register one under *External apps > Viewer* in the Settings dialog |
+| The target is a folder | Put the cursor on a file |
+| The target is an item in the cloud, inside an archive, or in the Recycle Bin | There is no path that can be handed to an external app. Copy it to a local location first |
+| There is a per-extension assignment, but no row applies to this file | Add a row that applies, or register the app to use when none applies (`[viewer] command`) |
+| The command line is too long | The first part of the registered command is too long (the Windows limit is 32,767 characters). Shorten it |
 
-登録したのに起動しない場合は、コマンドの書き方を確認してください。**パスに空白を含む実行
-ファイルは `"` で囲む**必要があります。
+If it does not start even though you registered one, check how the command is written. **An
+executable whose path contains spaces must be enclosed in `"`.**
 
 ```toml
 [viewer]
 command = '"C:\Program Files\Notepad++\notepad++.exe" -multiInst'
 ```
 
-開くファイルのパスは実行時に自動で末尾へ足されるので、`command` に書いてはいけません。
+The path of the file to open is appended to the end automatically at run time, so do not write it in
+`command`.
 
-## 開くアプリの振り分けが効かない
+## The app assignment for opening files does not work
 
-`[[open_rules]]`（[開くアプリ](configuration.md#開くアプリ拡張子ごとの割り当て)）を書いたのに
-これまでどおりのアプリで開く場合は、次を確認してください。
+If you wrote `[[open_rules]]` ([Open with](configuration.md)) and files still open with the app they
+used to, check the following.
 
-| よくある原因 | 対処 |
+| Common cause | What to do |
 | --- | --- |
-| `patterns` に `*` や `?` が無いのに `;` で並べた | `;` が区切りとして働くのは `*` や `?` を含む書き方のときだけです。`log;txt` ではなく `*.log;*.txt` と書いてください |
-| 上の行が先に当たっている | 書いた順に上から判定し、最初に当たった行が勝ちます。順番を入れ替えてください（設定ダイアログの「↑」「↓」ボタンでも動かせます） |
-| 対象がクラウド・圧縮ファイルの中・ごみ箱・コントロールパネルなどの項目 | 外部アプリへ渡せる Windows のパスが無いので、振り分けは効きません。いったんローカルへコピーしてください |
-| 圧縮ファイル（書庫）を `Enter` やダブルクリックで開いた | それらは書庫の**中へ入る**操作なので、振り分けは通りません。書庫を関連付けとは別のアプリで開きたいときは `X` キーを使ってください |
-| フォルダーで試している | フォルダーは振り分けの対象ではありません（`Enter` や `X` はその中へ移動します） |
-| `patterns` が空、または `command` と `commands` のどちらにもアプリが書かれていない | どちらかを欠く行は無視されます。**`command` を空にして `commands` にだけ書いた行は有効**です（アプリが 1 つも無い行だけが無視されます）。設定ダイアログの一覧では「(未設定)」と出ます |
-| 同じパターンの行を 2 つ書いて、選択メニューが出るのを期待した | 当たるのは最初の 1 行だけです。選ばせたいアプリは**同じ行にまとめて**書いてください（`commands` に並べる／設定ダイアログの「起動するアプリ」の欄を 2 行以上にする） |
+| `patterns` has no `*` or `?` but items are separated with `;` | `;` works as a separator only when the pattern contains `*` or `?`. Write `*.log;*.txt`, not `log;txt` |
+| A row above is matching first | Rows are checked from the top in the order written, and the first row that matches wins. Change the order (you can also move them with the "↑" and "↓" buttons in the Settings dialog) |
+| The target is an item in the cloud, inside an archive, in the Recycle Bin, in Control Panel, or the like | There is no Windows path that can be handed to an external app, so the assignment does not apply. Copy it to a local location first |
+| You opened an archive with `Enter` or a double-click | Those operations **enter** the archive, so the assignment is not used. To open an archive with an app other than the associated one, use the `X` key |
+| You are trying it on a folder | Folders are not subject to the assignment (`Enter` and `X` move into them) |
+| `patterns` is empty, or neither `command` nor `commands` names an app | A row missing either one is ignored. **A row with `command` empty and an app only in `commands` is valid** (only a row with no app at all is ignored). The list in the Settings dialog shows "(not set)" |
+| You wrote two rows with the same pattern and expected a selection menu | Only the first row matches. Put the apps you want to choose from **in the same row** (list them in `commands`, or make the "Applications to launch" field two or more lines in the Settings dialog) |
 
-「コマンドラインが長すぎて開くアプリを起動できません」と出た場合は、`command` に書いた
-コマンドラインの前半部分が長すぎます（Windows の上限は 32,767 文字）。**このときは関連付けで
-開き直すこともしません**——設定が効いていないのか長すぎるのかが分からなくなるためです。
+If "The command line is too long to launch the app for this file" appears, the first part of the
+command line written in `command` is too long (the Windows limit is 32,767 characters). **In this
+case NextFiler does not fall back to opening it with the association either**, because then you
+could not tell whether the setting is not taking effect or the command line is too long.
 
-`Ctrl+U` で「選択中の項目に一致する外部コマンドがありません」と出た場合は、登録した外部
-コマンドの `patterns` が選択中の項目の名前に当てはまっていません。`patterns` を消せば
-常に出るようになります。
+If `Ctrl+U` shows "No external command matches the selected items", the `patterns` of the registered
+external commands do not match the names of the selected items. If you delete `patterns`, the
+command always appears.
 
-## 割り当てたキーが効かない
+## A key I assigned does not work
 
-順に確認してください。
+Check in this order.
 
-1. **反映しましたか。** 設定ダイアログ（カスタマイズ › キーバインド）の「OK」で、再起動せずにすぐ
-   反映されます。`config.toml` を手で書き換えたときは、再起動するか、設定ダイアログを開いて
-   「OK」を押してください。
-2. **変えられないキーではありませんか。**
-   `Shift` + 英字、`Ctrl` を付けない `/` `:` `S`、`Enter` `Esc` `Tab` `Backspace` などは割り当てても
-   動きません（[一覧](keyboard.md#変えられないキー)）。
-3. **コマンド名は合っていますか。** コマンドパレット（`:`）を開くと、各項目の横に正しい名前が
-   出ています。
-4. **`Ctrl+Shift` 付きだけを割り当てていませんか。** たとえば `"Ctrl+Shift+F7"` だけを書くと、
-   `Ctrl+F7` が無反応になります（`Shift` だけの割り当てでは、この巻き添えは起きません）。
-5. **矢印・`PageUp` / `PageDown`・`F10` を、書いたのと違う組み合わせで押していませんか。**
-   この 3 種類は書いた組み合わせをそのまま押したときだけ効きます（`"Up"` と書いて `Shift+↑` を
-   押しても動きません）。また、一覧用のコマンドを割り当てた場合はフォルダーツリー側では
-   効きません（[説明](keyboard.md#矢印キーやページキーやf10は書いたとおりにだけ効きます)）。
+1. **Did you apply it?** With "OK" in the Settings dialog (Customize > Key bindings), it takes
+   effect immediately without a restart. When you edit `config.toml` by hand, restart, or open the
+   Settings dialog and press "OK".
+2. **Is it a key that cannot be changed?**
+   `Shift` + a letter, `/` `:` `S` without `Ctrl`, and `Enter` `Esc` `Tab` `Backspace` and the like
+   do not work even if you assign them
+   ([list](keyboard.md#keys-that-cannot-be-changed)).
+3. **Is the command name correct?** Open the command palette (`:`) and the correct name is shown
+   next to each item.
+4. **Did you assign only a `Ctrl+Shift` combination?** For example, writing only `"Ctrl+Shift+F7"`
+   makes `Ctrl+F7` do nothing (an assignment with `Shift` alone does not have this side effect).
+5. **Are you pressing arrows, `PageUp` / `PageDown` or `F10` in a different combination from the
+   one you wrote?** These three kinds work only when you press exactly the combination you wrote
+   (if you write `"Up"` and press `Shift+↑`, nothing happens). Also, a command for the list does not
+   work on the folder tree side
+   ([explanation](keyboard.md#arrow-keys-page-keys-and-f10-work-only-as-written)).
 
-書き間違いがあっても起動は妨げられず、その行だけが無視されて既定のまま動きます。
+Even if there is a mistake, startup is not blocked; only that line is ignored and the default stays
+in effect.
 
-## クラウド上のファイルの削除がうまくいかない
+## Deleting files on cloud storage does not go well
 
-サービスによって、削除の扱いが違います。
+How deletion is handled differs by service.
 
-| サービス | `Shift+Delete`（完全に削除） | 取り消し |
+| Service | `Shift+Delete` (permanently delete) | Undo |
 | --- | --- | --- |
-| ローカル | 完全に削除されます | 取り消せます（ごみ箱送りの場合） |
-| WebDAV / SFTP / FTP / S3 | 完全に削除されます | 通常の削除（`Delete`）は仮想ごみ箱へ退避されるので取り消せます。`Shift+Delete` と保持日数 `0` のときの削除は完全削除で、取り消せません。仮想ごみ箱の大きさの上限を超える項目を通常の削除にかけたときは、**何も消さずにエラーで止まります**（[仮想ごみ箱](configuration.md#ごみ箱の無い場所で削除した項目を残す仮想ごみ箱)）。ただし WebDAV でつないだ Nextcloud / ownCloud は削除がサーバー側のごみ箱へ入るので、取り消しでは戻せません（Web 画面から復元してください） |
-| ネットワーク共有（SMB）・リムーバブルドライブ | 完全に削除されます | WebDAV などと同じく、通常の削除は仮想ごみ箱へ退避されるので取り消せます |
-| MTP 機器（スマホ・カメラ） | 完全に削除されます | **取り消せません**（通常の削除も完全削除です） |
-| Seafile | ライブラリのごみ箱へ入ります | **取り消せません**（ライブラリのごみ箱へ入るので、Seafile の Web 画面から復元してください） |
-| Google Drive | 完全に削除されます | 取り消せます（通常の削除のとき） |
-| OneDrive（個人用）/ Box | サービス側のごみ箱へ入ります | 取り消せます（通常の削除のとき） |
-| Dropbox | サービス側のごみ箱へ入ります | ファイルもフォルダーも取り消せます（ただし中身が 100 件を超えるフォルダーは**取り消せません**） |
-| OneDrive（職場・学校用）/ SharePoint | サービス側のごみ箱へ入ります | 取り消せます（通常の削除のとき。まれに取り消せない記録になります） |
-| pCloud | サービス側のごみ箱へ入ります | **取り消せません** |
-| MEGA | **完全に削除されます**（通常の削除は MEGA のごみ箱へ入ります） | 取り消せます（通常の削除のとき） |
+| Local | Deleted permanently | Can be undone (when sent to the Recycle Bin) |
+| WebDAV / SFTP / FTP / S3 | Deleted permanently | A normal delete (`Delete`) sets the item aside in Virtual Trash, so it can be undone. `Shift+Delete`, and a delete when the retention days is `0`, are permanent and cannot be undone. When you apply a normal delete to an item that exceeds the size limit of Virtual Trash, it **stops with an error without deleting anything** ([Virtual Trash](configuration.md)). However, for Nextcloud / ownCloud connected over WebDAV, deletion goes into the server-side trash, so Undo cannot restore it (restore it from the web interface) |
+| Network shares (SMB), removable drives | Deleted permanently | As with WebDAV and the others, a normal delete sets the item aside in Virtual Trash, so it can be undone |
+| MTP devices (phones, cameras) | Deleted permanently | **Cannot be undone** (a normal delete is also permanent) |
+| Seafile | Goes into the library's trash | **Cannot be undone** (it goes into the library's trash, so restore it from Seafile's web interface) |
+| Google Drive | Deleted permanently | Can be undone (for a normal delete) |
+| OneDrive (personal) / Box | Goes into the service's trash | Can be undone (for a normal delete) |
+| Dropbox | Goes into the service's trash | Files and folders can be undone (but a folder with more than 100 items inside **cannot be undone**) |
+| OneDrive (work or school) / SharePoint | Goes into the service's trash | Can be undone (for a normal delete; occasionally it becomes a record that cannot be undone) |
+| pCloud | Goes into the service's trash | **Cannot be undone** |
+| MEGA | **Deleted permanently** (a normal delete goes into MEGA's trash) | Can be undone (for a normal delete) |
 
-- OneDrive・SharePoint・Dropbox・Box・pCloud では `Shift+Delete` を押しても、通常の削除として実行されます。
-  サービス側のごみ箱から戻せるものを「元に戻せません」と案内しないためです。
-- 取り消しで戻せない削除（pCloud、中身が 100 件を超える Dropbox のフォルダー、および後述のとおり戻す手がかりを
-  取れなかった OneDrive の職場・学校用 / SharePoint の削除）は、**各サービスの Web 画面のごみ箱から**復元してください。Dropbox は、中身（ファイルと空の
-  フォルダーの合計）が 100 件を超えるフォルダーを 1 つでも含めて削除すると、その削除全体が取り消しで戻せなく
-  なります。中身の一覧を取れなかったフォルダーも同じです。
-- Google Drive・OneDrive（個人用）・OneDrive（職場・学校用）・SharePoint・Box・Dropbox（100 件までのフォルダーを含む）・MEGA の通常の削除（`Delete`）はサービスのごみ箱へ
-  送られ、取り消しで元に戻せます。ただし取り消す前にサービスのごみ箱を空にした（または保存期間が過ぎた）ファイルは
-  戻せません。
-- Dropbox のフォルダーは、中身を 1 件ずつ戻すため時間がかかります（1 件あたり数秒。100 件なら数分）。
-  途中で取り消すこともできます。元の場所に、削除したときには無かったファイルを置いた同名のフォルダーが
-  あるときは、取り消しは「既に存在します」と表示して何も戻しません（そのファイルは変わりません）。削除の処理中に
-  ほかの端末などから追加されたファイルは、戻る対象に含まれません（Dropbox の Web 画面のごみ箱には残ります）。
-- 元の場所に同じ名前のファイルがあると、取り消しは「既に存在します」と表示して戻さずに止まります（どちらも
-  消えたり名前が変わったりしません）。名前を変えるなどしてから、もう一度取り消してください。
-- MEGA で、削除した項目の元のフォルダーも MEGA のごみ箱にあるときは、先にそのフォルダーを戻してから
-  もう一度取り消してください。元のフォルダーを削除のあとで別の場所へ移したときも戻りません。
-  フォルダーを元の場所へ戻してから取り消してください。
-- OneDrive（職場・学校用）/ SharePoint でも同じです。元のフォルダーを削除のあとで移動・改名したときは、
-  元の場所へ戻してから取り消してください。元のフォルダーもごみ箱にあるときは、先にそのフォルダーを
-  戻してください。
-- OneDrive（職場・学校用）/ SharePoint の削除は、サービス側の仕組みの都合で 1 件あたりの時間が少し長く
-  なります（1 件で 1 秒前後）。また、削除した項目をごみ箱の中から特定できなかったとき（同じ名前の項目を
-  同時に削除したときなど）や、サービスの仕様変更で情報を取れなくなったときは、削除自体は成功しても
-  取り消しで戻せない記録になります。その場合は**サービスの Web 画面のごみ箱から**復元してください。
-- 取り返しのつかない操作になるのは、`Shift+Delete`（完全削除）と、仮想ごみ箱が効かない場合
-  （保持日数 `0`）の削除です。Google Drive の `Shift+Delete` もこれにあたります。
-- クラウドへの**コピー**を取り消しで戻すと、コピーしてできた項目がそのサービスのごみ箱へ送られます。
-  取り消せるのは、上の表で削除を取り消しで戻せるサービス（Google Drive・OneDrive（個人用・職場・学校用）・SharePoint・
-  Box・Dropbox・MEGA）へのコピーと、ローカルへのコピー（コピー元はクラウド・SFTP・圧縮ファイルの中などどこでも）です。
-  それ以外のサービスへのコピー（SFTP / FTP / WebDAV / S3・MTP 機器・Seafile・pCloud など。
-  仮想ごみ箱の対象でも、コピーの取り消しには使われません）と、同じアカウントの中でのコピーは
-  取り消せません。
+- On OneDrive, SharePoint, Dropbox, Box and pCloud, pressing `Shift+Delete` runs a normal delete.
+  This is so that an item that can be restored from the service's trash is not described as
+  "cannot be restored".
+- For deletions that Undo cannot restore (pCloud, a Dropbox folder with more than 100 items inside,
+  and, as described below, a OneDrive work or school / SharePoint deletion for which no clue to
+  restore it could be obtained), restore them **from the trash in each service's web interface**.
+  For Dropbox, if you delete a selection that includes even one folder with more than 100 items
+  inside (files and empty folders combined), the whole deletion can no longer be restored by Undo.
+  The same applies to a folder whose list of contents could not be obtained.
+- A normal delete (`Delete`) on Google Drive, OneDrive (personal), OneDrive (work or school),
+  SharePoint, Box, Dropbox (including folders of up to 100 items) and MEGA is sent to the service's
+  trash and can be restored by Undo. However, a file cannot be restored if you emptied the service's
+  trash (or its retention period passed) before undoing.
+- A Dropbox folder takes time to restore because its contents are restored one item at a time (a few
+  seconds per item; a few minutes for 100 items). You can also cancel partway. If, at the original
+  location, there is a folder with the same name in which you placed a file that did not exist when
+  you deleted it, Undo shows "Already exists" and restores nothing (that file is not changed). Files
+  added from another device or the like while the deletion was in progress are not included in what
+  is restored (they remain in the trash in Dropbox's web interface).
+- If a file with the same name exists at the original location, Undo shows "Already exists" and
+  stops without restoring (neither one is deleted or renamed). Rename one of them or the like, and
+  then undo again.
+- On MEGA, when the original folder of the deleted item is also in MEGA's trash, restore that folder
+  first and then undo again. It also does not restore when you moved the original folder elsewhere
+  after the deletion. Put the folder back in its original place and then undo.
+- The same applies to OneDrive (work or school) / SharePoint. If you moved or renamed the original
+  folder after the deletion, put it back in its original place and then undo. If the original folder
+  is also in the trash, restore that folder first.
+- Deleting on OneDrive (work or school) / SharePoint takes a little longer per item because of how
+  the service works (about 1 second per item). Also, when the deleted item could not be identified
+  in the trash (for example, when items with the same name were deleted at the same time), or when
+  the information could not be obtained because the service changed its specification, the deletion
+  itself succeeds but is recorded as one that Undo cannot restore. In that case, restore it **from
+  the trash in the service's web interface**.
+- The operations that cannot be taken back are `Shift+Delete` (permanent deletion) and a delete when
+  Virtual Trash does not apply (retention days `0`). `Shift+Delete` on Google Drive is one of them.
+- Undoing a **copy** to the cloud sends the items created by the copy to that service's trash.
+  The copies that can be undone are copies to the services in the table above whose deletion Undo
+  can restore (Google Drive, OneDrive (personal, work or school), SharePoint, Box, Dropbox, MEGA),
+  and copies to a local location (wherever the copy source is: cloud, SFTP, inside an archive, and
+  so on). Copies to any other service (SFTP / FTP / WebDAV / S3, MTP devices, Seafile, pCloud, and
+  so on; even where Virtual Trash applies, it is not used to undo a copy) and copies within the same
+  account cannot be undone.
 
-## 圧縮ファイルの中の日本語ファイル名が文字化けする
+## Japanese file names inside an archive are garbled
 
-古い ZIP ファイルには、ファイル名の文字コードの情報が入っていないものがあります。NextFiler は
-初回起動時に Windows の設定から文字コードを決め、`config.toml` に記録します。LZH / LHA は
-文字コードの情報を持てない形式なので、こちらは **Shift_JIS として読みます**（設定にかかわらず。
-LZH のほとんどは日本語の道具で作られているためです）。
+Some old ZIP files carry no information about the character encoding of the file names. On first
+launch, NextFiler decides the encoding from the Windows settings and records it in `config.toml`.
+LZH / LHA is a format that cannot carry encoding information, so it is **read as Shift_JIS**
+(regardless of the setting, because most LZH files were made with Japanese tools).
 
-**その書庫だけ直したいとき**は、圧縮ファイルを選ぶか中を開いた状態で、「表示」メニューか
-右クリックの「書庫の文字コードを指定」を選んでください。候補から選び直すと、一覧の表示も
-展開されるファイル名もその場で切り替わります。日本語環境で中国語圏や韓国語圏の ZIP を開いた
-ようなときは、こちらが手軽です。**LZH / LHA も同じ手順**で選び直せます（こちらは中を見る
-ときだけで、LZH の展開そのものには対応していません）。
+**To fix just that one archive**, select the archive or open it, then choose "Archive File Name
+Encoding..." from the *View* menu or the right-click menu. When you choose again from the
+candidates, both the list display and the extracted file names switch on the spot. This is the easy
+way when, for example, you open a Chinese or Korean ZIP in a Japanese environment. **LZH / LHA can
+be chosen again the same way** (here it applies only to viewing the contents; extracting LZH itself
+is not supported).
 
-この指定はアプリを終了すると消えます。**いつも同じ文字コードで開きたい**場合は、`config.toml`
-の値そのものを直してください（効くのは ZIP です）。
+This choice is discarded when you quit the app. If you want to **always open with the same
+encoding**, fix the value in `config.toml` itself (it applies to ZIP).
 
 ```toml
-zip_filename_encoding = 932     # 932 = 日本語 (Shift_JIS)、65001 = UTF-8
+zip_filename_encoding = 932     # 932 = Japanese (Shift_JIS), 65001 = UTF-8
 ```
 
-どちらも一覧の表示と展開の両方に効きます。
+Both affect both the list display and extraction.
 
-## パスワード付きの圧縮ファイルが開けない／中身が見えない
+## A password-protected archive cannot be opened or its contents cannot be seen
 
-パスワード付きの書庫は、**どこまで暗号化されているか**で見え方が変わります。
+How a password-protected archive looks depends on **how much of it is encrypted**.
 
-**開こうとしたときに「〜はパスワードで保護されています。」と聞かれる**（ファイル名まで暗号化
-された 7z / RAR）場合は、そこで入力すれば一覧が出ます。間違えると「パスワードが違います。
-〜のパスワードを入力し直してください。」と聞き直されます。キャンセルすると開きませんが、
-もう一度開けばまた聞かれます。
+**When you are asked "… is password protected." as you try to open it** (a 7z / RAR whose file names
+are also encrypted), enter the password there and the list appears. If it is wrong, you are asked
+again with "Incorrect password. Enter the password for … again." If you cancel, it does not open, but
+if you open it again, you are asked again.
 
-**一覧は出るのに、プレビューが「〜はパスワードで保護されています。表示メニューの「書庫の
-パスワードを入力」で鍵を預けると読めます」で止まる**（中身だけ暗号化された ZIP / 7z / RAR）
-場合は、書庫の中を開いた状態で「表示」メニューか右クリックの「書庫のパスワードを入力」を選び、
-パスワードを預けてください。預けるとプレビューがその場で読み直されます。普通のフォルダーで
-書庫を 1 つ選んで実行しても預けられます（このときや、プレビューを畳んでいるときは「〜の
-パスワードを預かりました（このセッションの間）」と出るだけで、画面は変わりません）。
+**When the list appears but the preview stops at "… is password protected. Enter the password from
+View › "Enter Archive Password" to read it"** (a ZIP / 7z / RAR with only the contents encrypted),
+open the inside of the archive and choose "Enter Archive Password..." from the *View* menu or the
+right-click menu, and store the password. When you store it, the preview is read again on the spot.
+You can also store it by selecting one archive in an ordinary folder and running it (in that case, or
+when the preview is collapsed, only "Password for … stored for this session" appears and the screen
+does not change).
 
-**中身を取り出す**には次のようにします。
+**To take the contents out**, do the following.
 
-- **ZIP / 7z** は、そのまま `U`（展開する）で展開できます。パスワードが要るときは展開の途中で
-  聞かれます（預けてあれば聞かれません）。
-- **RAR** は書庫まるごとの展開に対応していません（「展開に対応していない形式です」と出ます）。
-  書庫の中を開き、取り出したい項目を選んで `U` を押すかコピーしてください。パスワードが要る
-  ときはそこで聞かれます。聞き直しは 1 回までで、それでも違うと「コピーされなかった項目」に
-  「パスワードが違います」（下記の RAR4 では「アーカイブエラーが発生しました」）と載ります。
-  「書庫のパスワードを入力」で入れ直してから、もう一度コピーしてください。
+- **ZIP / 7z** can be extracted as they are with `U` (extract). When a password is needed, you are
+  asked partway through the extraction (not asked if you have stored it).
+- **RAR** does not support extracting the whole archive ("Extraction does not support this archive
+  format" appears). Open the inside of the archive, select the items you want to take out, and press
+  `U` or copy them. When a password is needed, you are asked there. You are asked again only once; if
+  it is still wrong, "Incorrect password" ("Archive error" for the RAR4 described below) is listed
+  under "Items Not Copied". Enter it again with "Enter Archive Password", then copy again.
 
-補足:
+Notes:
 
-- 預けたパスワードは **アプリを終了すると消えます**。`config.toml` にもログにも書かれません。
-- 間違ったパスワードを預けると、プレビューには「〜の預かっているパスワードが違います」と
-  出ます。ただし **古い形式の RAR（RAR4）で中身だけ暗号化したもの**は、形式がパスワードの
-  正誤を判定できないため、プレビューでは「プレビューを生成できませんでした」、コピーの結果
-  では「アーカイブエラーが発生しました」としか出ません。どちらも「書庫のパスワードを入力」で
-  もう一度入れれば上書きできます。
-- 入れ子になった書庫は、内側の書庫ごとに別のパスワードとして扱います。内側の書庫の中で
-  「書庫のパスワードを入力」を実行すると、その内側の書庫に預けられます（内側の書庫の名前が
-  特殊で「名前が特殊な書庫には鍵を預けられません」と出る場合は、外へ取り出してから開いて
-  ください）。
-- tar 系 / LZH / CAB / ISO は暗号化を持たない形式です。これらでは右クリックに「書庫の
-  パスワードを入力」が出ず、「表示」メニューから選ぶと「この形式はパスワードに対応して
-  いません」と出ます。
+- A stored password is **discarded when you quit the app**. It is written neither to `config.toml`
+  nor to the log.
+- If you store a wrong password, the preview shows "The stored password for … is incorrect". However,
+  for an **old-format RAR (RAR4) with only the contents encrypted**, the format cannot tell whether a
+  password is right, so the preview shows only "Couldn't generate a preview" and the result of a
+  copy shows only "Archive error". In both cases you can overwrite it by entering it again with
+  "Enter Archive Password".
+- A nested archive is treated as having a separate password for each inner archive. If you run
+  "Enter Archive Password" inside an inner archive, it is stored for that inner archive (if the
+  inner archive's name is unusual and "Archive name too unusual for a password" appears, take it
+  out and then open it).
+- tar-family / LZH / CAB / ISO are formats with no encryption. For these, "Enter Archive Password"
+  does not appear in the right-click menu, and if you choose it from the *View* menu, "This format
+  does not take a password" appears.
 
-## ローマ字での検索（migemo）が効かない
+## Romaji search (migemo) does not work
 
-**辞書は付属していません。** 辞書ファイルを別途用意し、その場所を指定したときだけ有効に
-なります。
+**No dictionary is bundled.** It becomes active only when you prepare a dictionary file separately
+and specify its location.
 
-設定ダイアログの「検索 › インクリメンタルサーチ」を開くと、辞書の読み込み結果（登録件数、または失敗した
-理由）が表示されます。まずここを確認してください。
+Open *Search > Incremental search* in the Settings dialog and the result of loading the dictionary
+(the number of entries, or the reason it failed) is shown. Check there first.
 
-指定したのに読み込まれない場合は、パスの書き方を確認してください。
+If you specified one but it is not loaded, check how the path is written.
 
 ```toml
 [migemo]
-dict_path = 'C:\tools\migemo\migemo-dict'   # ' で囲む。" で囲むと壊れます
+dict_path = 'C:\tools\migemo\migemo-dict'   # enclose in '. Enclosing in " breaks it
 ```
 
-辞書は起動後に裏で読み込まれます。読み終わるまでは英字だけで照合します。
+The dictionary is loaded in the background after startup. Until loading finishes, matching uses
+Latin letters only.
 
-## 一覧の表示が遅い、操作が固まる
+## The file list is slow or the app freezes
 
-- **ネットワークドライブや切断された共有**を開くと、応答が返るまで待たされることがあります。
-  接続していないネットワークドライブが割り当てられている場合は、外すと改善します。
-- 項目数が非常に多いフォルダーでは、`[sort]` の `natural = false`（連番を数字として比べない）に
-  すると並べ替えが軽くなります。
-- サムネイル表示は画像の読み込みを伴います。詳細表示（`Ctrl` + マウスホイールで切り替え）の
-  ほうが軽くなります。
+- Opening a **network drive or a disconnected share** can make you wait until a response comes back.
+  If a network drive that is not connected is assigned, removing it improves things.
+- In a folder with a very large number of items, setting `natural = false` in `[sort]` (do not
+  compare serial numbers as numbers) makes sorting lighter.
+- Thumbnail display involves loading images. Details view (switch with `Ctrl` + mouse wheel) is
+  lighter.
 
-## 更新のお知らせが出ない
+## No update notice appears
 
-- 前回の確認から **24 時間**経つまでは問い合わせません。
-- `[update_check]` の `enabled = false` を書いていると確認しません。
-- オフラインや通信の失敗のときは、警告を出さずに黙って見送ります。
+- It does not ask again until **24 hours** have passed since the last check.
+- If you wrote `enabled = false` in `[update_check]`, it does not check.
+- When you are offline or the communication fails, it silently skips without showing a warning.
 
-最新版は [Releases ページ](https://github.com/kodamanaoki/nextfiler/releases) でいつでも
-確認できます。
+You can always check the latest version on the
+[Releases page](https://github.com/kodamanaoki/nextfiler/releases).
 
-## それでも解決しない
+## It is still not solved
 
-[Issues](https://github.com/kodamanaoki/nextfiler/issues) の「バグ報告」テンプレートで
-お知らせください。テンプレートでは次を書いていただきます。
+Report it with the "Bug report" template in
+[Issues](https://github.com/kodamanaoki/nextfiler/issues). The template asks you to write the
+following.
 
-- Windows のバージョン
-- NextFiler のバージョン（メニューの「ヘルプ › バージョン情報」）
-- 不具合が起きたときに開いていた場所の種類（ローカル・圧縮ファイルの中・クラウド・ネットワーク・
-  デバイス）
-- 何をしたときに、何が起きたか
+- The Windows version
+- The NextFiler version (*Help > About* in the menu)
+- The kind of location that was open when the problem occurred (local, inside an archive, cloud,
+  network, device)
+- What you did and what happened
 
-セキュリティ上の問題は公開の Issue に書かず、[SECURITY.md](https://github.com/kodamanaoki/nextfiler/blob/main/SECURITY.md) の方法で
-お知らせください。
+Do not post security problems in a public Issue; report them by the method in
+[SECURITY.md](https://github.com/kodamanaoki/nextfiler/blob/main/SECURITY.md).
