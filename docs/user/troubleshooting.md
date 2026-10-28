@@ -327,8 +327,14 @@ dict_path = 'C:\tools\migemo\migemo-dict'   # ' で囲む。" で囲むと壊れ
 
 ## それでも解決しない
 
-[Issues](https://github.com/kodamanaoki/nextfiler/issues) に、次の情報を添えてお知らせください。
+[Issues](https://github.com/kodamanaoki/nextfiler/issues) の「バグ報告」テンプレートで
+お知らせください。テンプレートでは次を書いていただきます。
 
 - Windows のバージョン
-- NextFiler のバージョン（メニューの「ヘルプ」→「バージョン情報」）
+- NextFiler のバージョン（メニューの「ヘルプ › バージョン情報」）
+- 不具合が起きたときに開いていた場所の種類（ローカル・圧縮ファイルの中・クラウド・ネットワーク・
+  デバイス）
 - 何をしたときに、何が起きたか
+
+セキュリティ上の問題は公開の Issue に書かず、[SECURITY.md](../../SECURITY.md) の方法で
+お知らせください。
