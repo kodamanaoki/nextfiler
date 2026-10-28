@@ -1,64 +1,68 @@
-# NextFiler への協力
+# Contributing to NextFiler
 
-NextFiler に関心を持っていただき、ありがとうございます。このプロジェクトは個人が開発・保守して
-います。Issue や Pull Request への返答に時間がかかることがある点を、あらかじめご了承ください。
+Thank you for your interest in NextFiler. This project is developed and maintained by one person.
+Please be aware in advance that replies to Issues and Pull Requests can take some time.
 
-## 不具合の報告・機能の提案
+## Reporting bugs and suggesting features
 
-[Issues](https://github.com/kodamanaoki/nextfiler/issues) から、テンプレートを選んで書いて
-ください。リポジトリーへの書き込み権限が無い場合、Issues の画面からはテンプレートを使わない空の
-Issue は作れません。
+Choose a template and fill it in from [Issues](https://github.com/kodamanaoki/nextfiler/issues).
+Without write access to the repository, you cannot create a blank Issue that does not use a template
+from the Issues page.
 
-| テンプレート | 使うとき |
+| Template | When to use |
 | --- | --- |
-| バグ報告 | 期待どおりに動かない・落ちる・表示が崩れる |
-| 機能の提案 | 新しい機能や、今ある機能の改善の提案 |
+| Bug report | It does not work as expected, it crashes, or the display is broken |
+| Feature proposal | A suggestion for a new feature or an improvement to an existing one |
 
-書く前に、同じ報告や提案が Issues に無いかを検索してください。
+Before you write, search Issues for the same report or suggestion.
 
-「バグ報告」のテンプレートでは、原因を追うために次を書いていただきます。
+The "Bug report" template asks you to write the following, so that the cause can be tracked down.
 
-- NextFiler の版（メニューの「ヘルプ › バージョン情報」に出ます）と Windows の版
-- 不具合が起きたときに開いていた場所の種類（ローカル・圧縮ファイルの中・クラウド・ネットワーク・
-  デバイス）
-- 再現する手順
-- 期待した動きと、実際の動き（エラーの文言やスクリーンショット）
+- The NextFiler version (shown in Help > About in the menu) and the Windows version
+- The kind of location that was open when the problem occurred (local, inside an archive, cloud,
+  network, device)
+- The steps to reproduce it
+- What you expected and what actually happened (error messages or screenshots)
 
-操作ログ（`operation_log.jsonl`）や設定ファイルを「備考」に添えるときは、ファイルのパスや
-サーバー名など、公開したくない情報が含まれていないかを確かめてから貼ってください。
+If you attach the operation log (`operation_log.jsonl`) or the configuration file to the "Notes"
+field, check first that it does not contain information you do not want to make public, such as file
+paths or server names.
 
-「機能の提案」のテンプレートでは、次を書いていただきます。
+The "Feature proposal" template asks you to write the following.
 
-- 困っていること・やりたいこと（提案の背景）
-- 提案する動き
-- 代わりに考えたこと（今の回避策や、ほかのツールでの動き。任意）
-- 試した NextFiler の版（任意）
+- What you are struggling with or want to do (the background of the proposal)
+- The behavior you propose
+- Alternatives you considered (your current workaround, or how other tools behave; optional)
+- The NextFiler version you tried (optional)
 
-採るかどうかと、いつ取り組むかは開発者が判断します。
+The developer decides whether to adopt it and when to work on it.
 
-**セキュリティ上の問題は公開の Issue に書かないでください。** 報告の方法は
-[SECURITY.md](SECURITY.md) にあります。
+**Do not post security problems in a public Issue.** How to report them is described in
+[SECURITY.md](SECURITY.md).
 
-## Pull Request
+## Pull Requests
 
-小さな修正（誤字・ドキュメントの誤り・明らかな不具合の修正）は、そのまま Pull Request を
-送っていただいて構いません。機能の追加や設計に関わる変更は、作業を始める前に Issue で相談して
-ください。方針が合わずに受け入れられない、ということを避けるためです。
+For small fixes (typos, errors in the documentation, fixes for obvious bugs), you are welcome to send
+a Pull Request right away. For adding a feature or a change that affects the design, please discuss
+it in an Issue before you start. This is to avoid the case where a change cannot be accepted because
+the direction does not match.
 
-Pull Request を送る前に、次を確かめてください。
+Before you send a Pull Request, check the following.
 
-- [開発者ガイド](docs/dev/development/guide.md) の規約（層の依存方向・パスの扱い・エラー処理・
-  i18n・非同期処理など）に沿っている。
-- 同ガイドの「CI ワークフロー」にある 4 点（`cargo fmt` / `cargo check` /
-  `cargo clippy --all-targets -- -D warnings` / `cargo test`）がすべて通る。
-- 画面に出る文言を足したときは、日本語と英語の両方（`assets/i18n/ja/` と `assets/i18n/en/`）に
-  入れている。
-- 振る舞いを変えたときは、関係するドキュメント（[ユーザーガイド](docs/user/README.md) や
-  [開発者向けドキュメント](docs/dev/README.md)）も直している。
+- It follows the conventions in the [developer guide](docs/dev/development/guide.md) (dependency
+  direction between layers, handling of paths, error handling, i18n, asynchronous processing, and so
+  on).
+- The four checks listed under "CI workflow" in the same guide (`cargo fmt` / `cargo check` /
+  `cargo clippy --all-targets -- -D warnings` / `cargo test`) all pass.
+- When you add text shown on screen, you have added it in both Japanese and English
+  (`assets/i18n/ja/` and `assets/i18n/en/`).
+- When you change behavior, you have also fixed the related documents (the
+  [user guide](docs/user/README.md) and the
+  [developer documentation](docs/dev/README.md)).
 
-ビルドは Windows でのみ通ります（Win32 API を直接使うため）。
+The build works only on Windows (it uses the Win32 API directly).
 
-## ライセンス
+## License
 
-送っていただいた変更は、このリポジトリーと同じ [MIT License](LICENSE) のもとで公開されることに
-同意したものとして扱います。
+A change you send is treated as agreed to be published under the same [MIT License](LICENSE) as this
+repository.

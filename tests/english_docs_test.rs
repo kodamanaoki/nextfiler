@@ -24,17 +24,10 @@ use nextfiler::infrastructure::i18n::contains_japanese;
 /// Remove a line when the document is translated; never add one.
 const PENDING_JA: &[&str] = &[
     // D2 #2594 — user-facing
-    "CONTRIBUTING.md",
-    "README.md",
-    "SECURITY.md",
-    "THIRD-PARTY-NOTICES.md",
-    "docs/user/README.md",
     "docs/user/cloud-setup.md",
     "docs/user/configuration.md",
-    "docs/user/installation.md",
     "docs/user/keyboard.md",
     "docs/user/troubleshooting.md",
-    "packaging/README.dist.md",
     // D3 #2595 — developer documents
     "docs/dev/README.md",
     "docs/dev/architecture.md",

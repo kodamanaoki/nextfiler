@@ -1,67 +1,69 @@
-# NextFiler ユーザーガイド
+# NextFiler User Guide
 
-NextFiler は、キーボード操作を主軸にした Windows 向けのファイルマネージャーです。
+NextFiler is a Windows file manager built around keyboard operation.
 
-## NextFiler とは
+## What is NextFiler
 
-ファイルの移動・コピー・整理を、マウスに持ち替えずに終わらせることを目指したファイル
-マネージャーです。左右に 2 つのフォルダーを並べて片方からもう片方へ運ぶ「2 画面」の操作を
-中心に、タブ・フォルダーツリー・プレビューを組み合わせて使います。
+It is a file manager that aims to let you finish moving, copying and organizing files without
+reaching for the mouse. It centers on "dual pane" operation, where two folders sit side by side and
+you carry files from one to the other, and combines it with tabs, a folder tree and a preview.
 
-ローカルのドライブだけでなく、圧縮ファイルの中身、クラウドストレージ、ネットワーク上の
-共有も、同じ画面・同じキー操作で開けます。
+Not only local drives but also the contents of archives, cloud storage and shares on the network
+open on the same screen with the same key operations.
 
-## 主な機能
+## Main features
 
-- **キーボード主軸の操作** — 矢印キーとショートカットだけでほとんどの操作が完結します。
-  割り当ては自由に変更できます。
-- **2 画面分割** — 左右にフォルダーを並べ、比較・コピー・移動を直感的に行えます。
-- **タブ** — 複数のフォルダーをタブで持ち、素早く切り替えられます。
-- **待たされないファイル操作** — コピー・移動・削除は裏で進み、その間も画面は操作できます。
-- **いろいろな場所を同じ操作で** — ローカルドライブ、圧縮ファイルの中身、クラウドストレージ
-  （SharePoint / OneDrive / Google Drive / Dropbox / Box / pCloud）、ネットワーク（SMB / SFTP / FTP /
-  WebDAV / S3 / Seafile / MEGA）、USB でつないだスマホ・カメラ（MTP / PTP。ツリーの「デバイス」）。
-  ツリーの「ネットワーク」からコンピューターと共有フォルダーを辿れ、アドレスバーに
-  `\\サーバー名` と入れるとそのサーバーの共有一覧が開きます。
-- **検索と絞り込み** — 表示中の一覧をその場で絞り込む即時フィルター、結果をフォルダーのように
-  開ける検索、コマンド名で実行するコマンドパレット。
-- **ドラッグ & ドロップ / クリップボード** — エクスプローラーとの相互のドラッグ & ドロップ、
-  コピー・切り取り・貼り付けに対応します。
-- **取り消し / やり直し** — ファイル操作を何段階もさかのぼって取り消せます。
-- **表示のカスタマイズ** — 詳細表示とグリッド / アイコン表示、プレビュー（別窓にもできます）、
-  隠しファイルや列の切り替え。設定はフォルダーごとに覚えます。
-- **ファイル整理ツール** — 一括リネーム、フォルダーの比較 / 同期、重複ファイルの検索、
-  ファイルの分割 / 結合、チェックサムの計算。
-- **タグ** — ファイルにタグを付けて、タグ単位で一覧にまとめて開けます。
-- **履歴と安全網** — 操作ログ、取り消し履歴、クリップボード履歴、仮想ごみ箱。
-- **常駐・マウスジェスチャ・コマンドバー** — 使い方に合わせて呼び出し方を選べます。
-- **設定ダイアログ** — 表示・操作・キー割り当てなどを画面上で変更できます。
-- **日本語 / 英語** — 表示言語を切り替えられます。
+- **Keyboard-centered operation** — Most operations can be completed with the arrow keys and
+  shortcuts alone. The key bindings can be changed freely.
+- **Dual pane** — Place two folders side by side to compare, copy and move intuitively.
+- **Tabs** — Keep several folders in tabs and switch between them quickly.
+- **File operations that do not keep you waiting** — Copy, move and delete proceed in the
+  background, and the window stays usable meanwhile.
+- **Many places, the same operations** — Local drives, the contents of archives, cloud storage
+  (SharePoint / OneDrive / Google Drive / Dropbox / Box / pCloud), network locations (SMB / SFTP /
+  FTP / WebDAV / S3 / Seafile / MEGA), and phones and cameras connected over USB (MTP / PTP; *Devices*
+  in the tree). You can walk through computers and shared folders from *Network* in the tree, and
+  typing `\\servername` in the address bar opens the list of shares on that server.
+- **Search and filter** — An instant filter that narrows the current list in place, a search whose
+  results open like a folder, and a command palette that runs commands by name.
+- **Drag and drop / clipboard** — Drag and drop in both directions with Explorer, and copy, cut and
+  paste.
+- **Undo / Redo** — File operations can be undone many steps back.
+- **Customizable display** — Details view and grid / icon views, a preview (which can also be shown
+  in a separate window), and toggles for hidden files and columns. The settings are remembered for
+  each folder.
+- **File organizing tools** — Batch rename, folder compare / sync, duplicate file search, file
+  split / join, and checksum calculation.
+- **Tags** — Tag files and open all files with a tag together as one list.
+- **History and safety nets** — Operation log, Undo history, clipboard history, and Virtual Trash.
+- **Resident mode, mouse gestures and command bar** — Choose how to call NextFiler to suit the way
+  you work.
+- **Settings dialog** — Change the display, operation, key bindings and more on screen.
+- **Japanese / English** — The display language can be switched.
 
-## 目次
+## Contents
 
-| ドキュメント | 内容 |
+| Document | Contents |
 | --- | --- |
-| [インストールと起動](installation.md) | 入手・配置・システム要件・更新の確認・アンインストール |
-| [キーボードショートカット](keyboard.md) | 既定のキー割り当てと、割り当てを変える方法 |
-| [設定](configuration.md) | 設定ダイアログと設定ファイルの項目 |
-| [クラウドストレージの設定](cloud-setup.md) | 各サービスを使えるようにするまでの手順 |
-| [困ったときは](troubleshooting.md) | よくある問題と対処 |
+| [Installation and launch](installation.md) | Getting it, placing it, system requirements, checking for updates, uninstalling |
+| [Keyboard shortcuts](keyboard.md) | The default key bindings and how to change them |
+| [Settings](configuration.md) | The Settings dialog and the items of the configuration file |
+| [Cloud storage setup](cloud-setup.md) | Steps to get each service ready to use |
+| [Troubleshooting](troubleshooting.md) | Common problems and what to do about them |
 
-## 最初に覚えるとよいこと
+## What to learn first
 
-| キー | できること |
+| Key | What it does |
 | :--- | :--- |
-| `F1` | ショートカット一覧をアプリ内で開く（`Esc` で閉じる） |
-| `:` | コマンドパレット。キーを覚えていない操作も名前で実行できる |
-| `/` | 表示中の一覧をその場で絞り込む |
-| `2` | 2 画面表示にする（1 画面へ戻すのは `1`） |
+| `F1` | Opens the list of shortcuts inside the app (close it with `Esc`) |
+| `:` | Command palette. Runs operations by name, even when you do not remember the key |
+| `/` | Narrows the current list in place |
+| `2` | Switches to dual-pane display (`1` returns to a single pane) |
 
-`F1` の一覧はアプリが実際に使っている割り当てをそのまま表示するので、キーを変更した場合も
-そちらが正確です。
+The `F1` list shows the key bindings the app is actually using, as they are, so it is the accurate
+one even after you change a key.
 
 ---
 
-NextFiler の内部設計や開発手順に関する資料は、リポジトリの
-[開発者向けドキュメント](https://github.com/kodamanaoki/nextfiler/tree/main/docs/dev)
-にあります。
+Material about NextFiler's internal design and development procedures is in the repository's
+[developer documentation](https://github.com/kodamanaoki/nextfiler/tree/main/docs/dev).

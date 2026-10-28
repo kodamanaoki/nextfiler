@@ -1,39 +1,42 @@
-# セキュリティ上の問題の報告
+# Reporting a Security Issue
 
-## 報告のしかた
+## How to report
 
-NextFiler にセキュリティ上の問題を見つけたときは、**公開の Issue には書かず**、GitHub の
-非公開の報告機能を使ってください。
+When you find a security problem in NextFiler, **do not write it in a public Issue**. Use GitHub's
+private reporting feature.
 
-1. リポジトリーの [Security](https://github.com/kodamanaoki/nextfiler/security) タブを開く。
-2. 「Report a vulnerability」から、問題の内容・再現の手順・影響すると考える範囲を書いて送る。
+1. Open the [Security](https://github.com/kodamanaoki/nextfiler/security) tab of the repository.
+2. From "Report a vulnerability", describe the problem, the steps to reproduce it, and the range you
+   think it affects, and send it.
 
-報告の内容は、修正版を公開するまで非公開のまま扱います。このプロジェクトは個人で保守しているため、
-返答や修正までの日数はお約束できませんが、受け取った報告には必ず目を通します。
+The contents of a report are kept private until a fixed version is published. Because this project
+is maintained by one person, no time frame for a reply or a fix can be promised, but every report
+received will be read.
 
-## 対象
+## Scope
 
-修正するのは**最新のリリース**です。古い版への修正版は出しません。
+Fixes are made for the **latest release**. No fixed versions are issued for older versions.
 
-特に次のような問題の報告を歓迎します。
+Reports of problems like the following are especially welcome.
 
-- 保存した資格情報（パスワード・秘密鍵のパスフレーズ・アクセストークンなど）が漏れる、または
-  他のユーザーから読める。
-- 接続先の身元の確認（SFTP のホスト鍵、FTPS / WebDAV (HTTPS) の証明書）をすり抜けられる。
-- 細工したファイル名・圧縮ファイル・サーバーの応答によって、意図しない場所へ書き込む、
-  意図しないプログラムを実行する、などが起きる。
+- Saved credentials (passwords, private key passphrases, access tokens, and so on) leak, or can be
+  read by other users.
+- The verification of the identity of a connection target (SFTP host keys, FTPS / WebDAV (HTTPS)
+  certificates) can be bypassed.
+- A crafted file name, archive or server response causes writing to an unintended location,
+  running an unintended program, or the like.
 
-クラウドストレージやネットワーク上のサーバー（各サービス・サーバーソフトそのもの）の脆弱性は、
-それぞれの提供元へ報告してください。
+Vulnerabilities in cloud storage or servers on the network (the services and server software
+themselves) should be reported to their respective providers.
 
-## 資格情報の保存について
+## How credentials are stored
 
-参考までに、NextFiler が資格情報をどう保存しているかを記します。
+For reference, this is how NextFiler stores credentials.
 
-- 接続先のパスワード・鍵のパスフレーズ・クラウドのアクセストークン、利用者が登録したクライアント
-  シークレット（Google Drive / Box）は、`%APPDATA%\nextfiler\` に
-  **Windows のログインアカウントに紐づけて暗号化（DPAPI）**して保存します。
-  詳しくは [インストールと起動の「PC 側に保存されるもの」](docs/user/installation.md#pc-側appdatanextfilerに保存されるもの) と、
-  開発者向けの [資格情報の共通抽象](docs/dev/specs/auth/credentials.md) を参照してください。
-- 実行ファイルに埋め込んでいるのは、クラウドサービスへの登録で得た**公開してよい識別子**だけです。
-  秘密の値は埋め込んでいません。
+- Connection passwords, key passphrases, cloud access tokens, and the client secrets that users
+  register themselves (Google Drive / Box) are saved in `%APPDATA%\nextfiler\`,
+  **encrypted and tied to your Windows account (DPAPI)**.
+  For details, see [the "Stored on the PC" section of Installation and launch](docs/user/installation.md#stored-on-the-pc-appdatanextfiler) and
+  the developer-facing [common abstraction for credentials](docs/dev/specs/auth/credentials.md).
+- Only the **identifiers that are fine to make public**, obtained by registering with the cloud
+  services, are embedded in the executable. No secret values are embedded.

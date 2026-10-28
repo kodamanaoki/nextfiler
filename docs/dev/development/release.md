@@ -175,7 +175,7 @@ pwsh packaging/package_release.ps1
    `config.toml.example` を `config.toml` へコピーすると設定が読まれることを確認する
 
 `nextfiler.exe` 単体を併記しているのは、既に使っている利用者が実行ファイルだけを
-差し替える運用（[インストールと起動](../../user/installation.md#新しい版へ入れ替える)）を
+差し替える運用（[インストールと起動](../../user/installation.md#replacing-with-a-newer-version)）を
 壊さないためです。
 
 ### Actions のログから確認する

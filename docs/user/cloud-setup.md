@@ -325,7 +325,7 @@ enabled = true
 ## 接続の情報はどこに保存されるか
 
 クラウドのログイン情報も、ネットワークの接続先の登録も、`config.toml` ではなく
-`%APPDATA%\nextfiler\` の下に保存されます（[詳しい一覧](installation.md#pc-側appdatanextfilerに保存されるもの)）。
+`%APPDATA%\nextfiler\` の下に保存されます（[詳しい一覧](installation.md#stored-on-the-pc-appdatanextfiler)）。
 
 - パスワードやアクセストークンは **Windows のログインアカウントに紐づけて暗号化**されます。
   別のユーザーや別の PC へファイルをコピーしても復号できません。

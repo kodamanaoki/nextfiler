@@ -1819,7 +1819,7 @@ everything = false
 enabled = true
 ```
 
-詳しくは [インストールと起動](installation.md#更新の確認) を参照してください。
+詳しくは [インストールと起動](installation.md#checking-for-updates) を参照してください。
 
 ### タスクバーのジャンプリスト
 
