@@ -6,7 +6,7 @@ NextFiler に関心を持っていただき、ありがとうございます。�
 ## 不具合の報告・機能の提案
 
 [Issues](https://github.com/kodamanaoki/nextfiler/issues) から、テンプレートを選んで書いて
-ください。
+ください。テンプレートを使わない空の Issue は作れません。
 
 | テンプレート | 使うとき |
 | --- | --- |
