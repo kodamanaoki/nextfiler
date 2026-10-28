@@ -1,0 +1,219 @@
+# English Migration Policy
+
+This document decides how NextFiler moves from Japanese to English as the language of its
+documentation, source comments and development records (#2593, parent #2582). It is written in
+English because it is the first document of the new regime and the reference that every later step
+translates against. Terms are fixed in the [glossary](../glossary.md).
+
+Until each step below is merged, the area it covers stays in Japanese and the rules of
+[guide.md §1.2](guide.md#12-言語) still apply to it. New text follows this document from the day it
+is merged (§3.4).
+
+---
+
+## 1. Scope and order
+
+| Step | Issue | Area | Size at #2593 |
+| --- | --- | --- | --- |
+| D1 | #2593 | This policy, the [glossary](../glossary.md), the English catalog's term fixes, and the guards in §6 | — |
+| D2 | #2594 | User-facing text: `README.md`, `docs/user/**`, `packaging/README.dist.md`, `SECURITY.md`, `CONTRIBUTING.md`, and the headings that `src/third_party_licenses.rs` writes into `THIRD-PARTY-NOTICES.md` | 6 + 4 files, about 4,000 lines |
+| D3 | #2595 | `docs/dev/**` | 62 files, about 38,000 lines |
+| D4 | #2596 | Comments (including doc comments) and non-catalog string literals (§3.3) in `src/`, `tests/`, `build.rs`, `Cargo.toml`, `packaging/*.ps1`, `.github/workflows/*.yml` | 125,000 Japanese comment lines; split per §5 |
+| D5 | #2597 | Commit messages, PR bodies, Issues, `.github/ISSUE_TEMPLATE/*`, and the operating rules in `guide.md` | — |
+| D6 | #2598 | The agent configuration under `.claude/` (not tracked by this repository) | — |
+
+**Order.** D2–D4 depend only on D1 and may run in parallel; within them, prefer D2 → D3 → D4.
+User-facing text goes first because it is what an outside reader meets first, and `docs/dev/**`
+before comments because the documents name the concepts that the comments then refer to.
+D5 may also run in parallel, but its switch-over (§3.4) applies to records written after it is
+merged, regardless of how far D2–D4 have come. D6 follows D5 (it puts D5's rules into the
+commands that write commits, PRs and Issues).
+
+Adding languages beyond Japanese and English is not part of this work (#2583: #2599–#2601). Those
+steps start from the English text that D2–D4 produce.
+
+---
+
+## 2. What stays Japanese
+
+- **The Japanese catalog** `assets/i18n/ja/nextfiler.ftl` — the values and their comments. It is a
+  translation like any other locale; the English catalog is the reference text (#2599).
+- **Test data that is Japanese on purpose**: file names, archive entries, search queries and
+  other inputs that exercise non-ASCII handling, migemo, IME-related paths or the Japanese
+  catalog. Only the *messages* around them (assertion text, comments) are translated.
+- **The Japanese spelling tables** `JA_TERMS` / `JA_DOC_TERMS` in `src/infrastructure/i18n.rs`
+  and the checks built on them. Once D2/D3 leave no Japanese Markdown, their Markdown half checks
+  nothing; D3 decides whether to narrow them to the catalog or drop that half.
+- **The Japanese column of the glossary.**
+- **History**: existing commits, Issues, PRs and review comments (§3.2).
+
+---
+
+## 3. Decisions
+
+### 3.1 One language for documents: English only
+
+Documents are maintained in English only. No Japanese copy (`README.ja.md`, `docs/user/ja/`) is
+kept.
+
+- The application's UI scales to more languages through catalogs; documents do not. Every
+  translated copy of `docs/**` is another 40,000 lines that drift independently, and the tests
+  that bind documents to the implementation (§4.3) would have to exist once per language.
+- A copy that is allowed to lag cannot be trusted, and a copy that may not lag doubles every
+  change. Neither fits a repository whose documents are checked against the code.
+
+### 3.2 History is not rewritten
+
+- Existing commit messages are left as they are (rewriting them would rewrite every hash).
+- Existing Issues, PRs and review comments are left as they are, open ones included. An open
+  Issue may be retitled or summarised in English when someone works on it, but there is no bulk
+  translation.
+- References such as `(#1234)` in English comments and documents keep pointing at Japanese
+  Issues. That is accepted: the reference records *where* a decision was made; the text around it
+  must say *what* was decided, in English, without requiring the reader to open the Issue.
+
+### 3.3 Strings that do not go through the catalog
+
+Every Japanese string literal that is not a catalog value is translated together with the
+comments of the same file, in D4:
+
+| Kind | Examples | Size at #2593 |
+| --- | --- | --- |
+| Log messages | `log::warn!("…")` | 265 of 755 calls |
+| Panic and assertion messages | `expect("…")`, `panic!`, `assert!(…, "…")` | several thousand lines, mostly in test modules |
+| Build and release scripts | comments and step names in `packaging/*.ps1`, `.github/workflows/*.yml` | — |
+
+They go with the comments because they sit in the same lines and the same review, and splitting
+them would mean touching every file twice.
+
+User-visible text that does not go through the catalog (for example the OAuth callback page,
+#1658) is a defect of the catalog boundary, not a translation task; collecting it into the catalog
+is #2600.
+
+The headings of the generated `THIRD-PARTY-NOTICES.md` are written by
+`src/third_party_licenses.rs`; they belong to D2 because the file ships to users.
+
+### 3.4 New text during the transition
+
+From the day this document is merged:
+
+- **New Markdown files are written in English.** This includes the specification documents split
+  out in #2592 (#2825–#2839). `tests/english_docs_test.rs` enforces it (§6.2).
+- Edits to a document that is still Japanese stay in Japanese, so that a file is never half and
+  half; it is translated as a whole in D2/D3.
+- New comments follow the language of the file they are in until that file's D4 unit is done.
+- Commit messages, PRs and Issues stay in Japanese until D5 is merged.
+
+---
+
+## 4. How to translate
+
+### 4.1 Faithful, not condensed
+
+Translate the meaning sentence by sentence. Do not summarise, shorten or "clean up" while
+translating:
+
+- The long comments and document passages in this repository record *why* something is the way it
+  is — the failure that made it so, with its Issue number. Dropping a clause drops the reason, and
+  the next reader re-introduces the bug.
+- A translation PR whose diff also removes content cannot be reviewed as a translation.
+
+If a passage is wrong or obsolete, fix it in a separate commit (or Issue) that says so.
+
+### 4.2 What to keep verbatim
+
+- Code identifiers, paths, commands, config keys and values, log excerpts, error codes.
+- Issue and PR references (`#1234`, `PR#1234`) and their placement.
+- Emphasis (`**…**`) — it marks the sentence a reader must not skip.
+- Markdown anchors that other files link to. A heading that is translated changes its anchor;
+  update every link to it in the same PR (`rg "file.md#"` over the repository).
+
+### 4.3 Tests that read document text
+
+Some tests parse documents and fail when a heading or a sentence changes. They are updated in the
+same PR as the translation of the document they read:
+
+| Test | Reads |
+| --- | --- |
+| `tests/user_docs_test.rs` | `docs/user/**`, `README.md`, every Markdown file (spelling) |
+| `tests/settings_category_doc_test.rs` | the settings category tree and panel table |
+| `tests/publishing_test.rs` | `README.md`, `CONTRIBUTING.md`, `SECURITY.md`, `THIRD-PARTY-NOTICES.md` |
+| `tests/architecture_dependency_doc_test.rs` | `docs/dev/architecture.md` |
+| `tests/timestamp_support_doc_test.rs` | the timestamp support table |
+
+This list is the state at #2593. Before translating a document, search `tests/` and `src/` for
+its file name; a test that reads it is part of the translation.
+
+### 4.4 Style
+
+- **US English**: *color*, *canceled*, *behavior*.
+- **UI labels are quoted exactly as the English catalog shows them**, without the access-key
+  suffix: write *View > Folder Bar*, not *View > Folder Bar(&6)*. When a label in the catalog and
+  a document disagree, the catalog wins; fix the document, or fix the catalog and the glossary
+  together.
+- **Glossary terms only.** Use the English term from the glossary for every concept it lists, and
+  none of the words in its *Do not use* column. A concept that is missing from the glossary is
+  added to it in the same PR.
+- **Product name**: `NextFiler` / `nextfiler` / `NEXTFILER` as in guide.md §1.2
+  (`tests/product_name_test.rs`).
+- Sentences in the present tense, active voice where natural. Keep the paragraph structure of the
+  source, so that a reviewer can compare the two side by side.
+
+### 4.5 Who translates
+
+Translation units follow the delegation rules in the project's workflow: the main session writes
+the plan (the unit, the glossary, the tests that read the files), a coder translates, and the
+main session accepts the diff. Review checks three things: nothing was dropped (§4.1), the
+glossary was followed (§4.4), and the tests in §4.3 still bind what they bound before.
+
+---
+
+## 5. Splitting D4
+
+D4 is split into units of about 10,000 Japanese comment lines, each its own Issue under #2596 and
+its own PR. A unit is a module subtree, so that a reviewer reads related code together. Measured at
+#2593 (lines beginning with `//` that contain Japanese):
+
+| Unit | Japanese comment lines |
+| --- | --- |
+| `src/domain` | 10,777 |
+| `src/application/job_manager` + `job_manager_test` | 6,633 |
+| `src/application` (the rest) | 9,735 |
+| `src/infrastructure` (three units; `local_filesystem` alone is 5,763) | 28,916 |
+| `src/presentation/windows` (three units) | 27,153 |
+| `src/presentation/itemviews` | 9,409 |
+| `src/presentation/components` | 8,762 |
+| `src/presentation/dialogs` | 8,147 |
+| `src/presentation` (the rest: `keyboard`, `command_handler`, `command_registry`, …) | ≈ 9,700 |
+| `tests/`, `src/tests/`, `src/bin/`, `src/utils/`, `src/*.rs`, `build.rs`, `Cargo.toml`, scripts and workflows | 5,964 + the non-Rust files |
+
+The exact boundaries are settled when D4 starts, from a fresh count; the table fixes only the
+granularity. Units do not overlap, and two units never run against the same files at once.
+
+D4 ends with a guard like the one in §6.2 for Rust sources: comments and log, panic and assertion
+messages in finished units must not contain Japanese (test data is exempt, §2), with the remaining
+units listed as pending.
+
+---
+
+## 6. Guards added in D1
+
+### 6.1 Glossary against the catalogs
+
+`tests/glossary_test.rs` reads the UI table of the [glossary](../glossary.md) and fails when
+
+- a row names a catalog key that does not exist in both catalogs,
+- the English value of that key does not contain the row's English term, or the Japanese value
+  does not contain the Japanese term,
+- any English catalog value contains a word from a row's *Do not use* column, or
+- the table cannot be read (zero rows).
+
+This is what keeps the glossary true after it is written: renaming a UI term means changing the
+catalog and the glossary in the same PR.
+
+### 6.2 New Markdown is English
+
+`tests/english_docs_test.rs` checks every tracked Markdown file. A file must not contain Japanese
+unless it is listed in `PENDING_JA` — the documents that D2/D3 have not translated yet. A listed
+file that no longer contains Japanese also fails, so the list can only shrink, and D2/D3 remove
+entries as they go. The glossary is exempt because its Japanese column is the point of it.
