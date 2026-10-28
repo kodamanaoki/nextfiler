@@ -7,7 +7,9 @@ body:
       value: |
         提案ありがとうございます。書く前に、同じ提案が [Issues](https://github.com/kodamanaoki/nextfiler/issues) に無いかを検索してください。
 
-        採るかどうかと、いつ取り組むかは開発者が判断します。返答に時間がかかることがあります。機能の追加や設計に関わる変更を Pull Request で送るときは、先にこの Issue で相談してください（[CONTRIBUTING.md](https://github.com/kodamanaoki/nextfiler/blob/main/CONTRIBUTING.md#pull-request)）。
+        採るかどうかと、いつ取り組むかは開発者が判断します。返答に時間がかかることがあります。機能の追加や設計に関わる変更を Pull Request で送るときは、先にこの提案の Issue で相談してください（[CONTRIBUTING.md](https://github.com/kodamanaoki/nextfiler/blob/main/CONTRIBUTING.md#pull-request)）。
+
+        **セキュリティ上の問題はここに書かないでください。** 報告の方法は [SECURITY.md](https://github.com/kodamanaoki/nextfiler/blob/main/SECURITY.md) にあります。
 
   - type: textarea
     id: problem
