@@ -1,0 +1,108 @@
+# Glossary
+
+The English term for each Japanese term used in NextFiler's UI, documents and comments. It is the
+reference for translating documents and comments into English (#2593,
+[English Migration Policy](development/english_policy.md)) and for writing new English text.
+
+- **UI terms** are bound to the catalogs by `tests/glossary_test.rs`: each row names a catalog key
+  whose Japanese value contains the Japanese term and whose English value contains the English term,
+  and no English catalog value may contain a word from the *Do not use* column. Changing a UI term
+  therefore means changing `assets/i18n/en/nextfiler.ftl` and this table in the same PR.
+  Matching ignores case and access keys (`&`).
+- **Development terms** do not appear in the UI. They are the words that documents and comments
+  use for the design; the *In code* column names the identifier when there is one.
+
+When a concept is missing, add it here in the same PR that first needs it.
+
+---
+
+## UI terms
+
+| Japanese | English | Catalog key | Do not use | Notes |
+| --- | --- | --- | --- | --- |
+| ペイン | pane | `cmd-view-dual-pane` | | *Single pane* / *dual pane* view. |
+| 詳細ペイン | details pane | `menu-view-info-pane` | | |
+| プレビュー | preview | `dialog-settings-category-preview` | | The pane is *Preview Pane* in the View menu. |
+| タブ | tab | `dialog-settings-category-tab` | | |
+| ツリー | tree | `cmd-view-tree` | | |
+| ファイル一覧 | file list | `acc-name-file-list` | | The list of items in a pane. |
+| アドレスバー | address bar | `cmd-omnibar-edit` | omnibar, location bar, path bar | *Omnibar* is the code name only. |
+| フォルダーバー | folder bar | `menu-view-folder-bar` | | Shows the bookmarks. |
+| ドライブ | drive | `acc-name-drive-bar` | | |
+| ステータスバー | status bar | `menu-view-status-bar` | | |
+| ツールバー | toolbar | `menu-view-toolbar` | | |
+| ホーム | Home | `tree-home` | | The start view, a proper name. |
+| 登録フォルダー | bookmark | `dialog-settings-category-bookmarks` | registered folder | Code and the spec file still say *registered folders* (`registered_folders.md`). |
+| ピン留め | Pinned | `tree-section-pinned` | sidebar | The tree section; *Add to Pinned*. |
+| 同期フォルダー | synced folder | `tree-section-synced` | sync root, synced root | *Sync root* is the Windows API term; use it only when talking about that API. |
+| タグ | tag | `label-col-tags` | | |
+| 一時タグ | temporary tag | `cmd-new-temporary-tag` | | Discarded on exit. |
+| マーク | mark | `cmd-mark-invert` | | Not the same as the selection (選択, *selection*): marks persist while the cursor moves. |
+| ジョブ | job | `cmd-job-list` | | A file operation running in the background. |
+| ごみ箱 | Recycle Bin | `shell-recycle-bin` | trash can, wastebasket | The Windows Recycle Bin, a proper name. A cloud service's own bin is that service's *trash*. |
+| 仮想ごみ箱 | Virtual Trash | `virtual-trash-title` | | NextFiler's own bin for locations without a Recycle Bin. |
+| 完全に削除 | permanently delete | `op-discard-virtual-trash-title` | | |
+| 元に戻す | Undo | `cmd-edit-undo` | | In the Recycle Bin and Virtual Trash the same Japanese means *Restore*. |
+| やり直し | Redo | `cmd-edit-redo` | | |
+| 書庫 | archive | `file-type-group-archive` | compressed file | A ZIP, 7z, … file. |
+| 圧縮 | compress | `cmd-file-compress` | | |
+| 展開 | extract | `cmd-file-extract` | unpack, decompress | For an archive. For a tree node the same Japanese means *expand*. |
+| 一括リネーム | batch rename | `cmd-batch-rename` | | |
+| 名前の変更 | rename | `cmd-edit-rename` | | |
+| 接続 | connect | `smb-connect-dialog-connect` | | *Connection* for the noun. |
+| 資格情報 | credentials | `sftp-connect-dialog-save-credentials` | | |
+| ログイン | sign in | `cmd-box-login` | login, log in, logout, log out | ログアウト is *sign out*. Japanese uses ログイン for cloud services and サインイン for Windows; English uses *sign in* for both. |
+| インクリメンタルサーチ | incremental search | `dialog-settings-category-migemo` | type-ahead | |
+| 検索 | search | `cmd-search` | | |
+| 絞り込み | filter | `settings-keybindings-filter` | | |
+| フィルターの保持 | held filter | `cmd-toggle-held-filter` | | A quick filter kept across folders. |
+| マスク | mask | `confirm-transfer-mask-note` | | A file-name pattern (`*.txt`). A held filter applied to an operation becomes its mask. |
+| 除外 | exclude | `sync-preview-row-skip` | | |
+| 並べ替え | sort | `cmd-view-sort-name` | | |
+| グループ化 | group | `cmd-view-group-name` | | |
+| 隠しファイル | hidden files | `menu-view-show-hidden` | | |
+| キーバインド | key bindings | `dialog-settings-category-keybindings` | keymap, key assignment | *Hotkey* is only the global hotkey of resident mode. |
+| キーボードショートカット | keyboard shortcuts | `shortcut-help-title` | | |
+| ショートカットの作成 | create shortcut | `cmd-create-shortcut` | | ショートカット alone is a `.lnk` file; for keys say *keyboard shortcut*. |
+| ユーザーコマンド | user command | `cmd-user-commands` | custom command | |
+| エイリアス | alias | `settings-bookmarks-alias-title` | | |
+| コマンドパレット | command palette | `shortcut-special-palette` | | |
+| ビューアー | viewer | `dialog-settings-category-viewer` | | |
+| エディター | editor | `dialog-settings-category-editor` | | |
+| 差分ツール | diff tool | `dialog-settings-category-diff` | | |
+| ネットワークドライブ | network drive | `cmd-map-network-drive` | mapped drive | |
+| プロパティ | properties | `cmd-file-info` | | |
+| 設定 | settings | `dialog-settings-title` | preferences | |
+| 既定 | default | `settings-keybindings-col-default` | | |
+| 項目 | item | `file-verify-col-item` | | A file or a folder. |
+| 新しいフォルダー | new folder | `cmd-dir-new` | | |
+
+---
+
+## Development terms
+
+| Japanese | English | In code | Notes |
+| --- | --- | --- | --- |
+| 仮想パス | virtual path | `VirtualPath` | The path abstraction over every file system. |
+| 疑似ルート | pseudo root | `VirtualPath::Physical` with a shell name | Home, This PC, … — places that are not a folder on disk. |
+| 疑似 FS / 合成一覧 | synthetic listing | `SyntheticListing` | Search results, tag views: a list that is not a folder. |
+| 接続型 FS | connection file system | `ConnectionFileSystem` | SFTP, FTP, WebDAV, … — file systems that hold a session. |
+| 出所 | source | `src`, `src_fs` | Where a transfer reads from. |
+| 宛先 | destination | `dest` | Where a transfer writes to. |
+| 着地 / 着地点 | landing | `landing` | Where an item actually ended up, which can differ from the planned destination (renamed, merged). |
+| 入口 | entry point | | A path by which the user reaches a behavior (a command, a key, a menu, a drop). |
+| 合流点 | merge point | | The place where all entry points meet; the right place for a fix or a check. |
+| 経路 | route | | A code path. Do not say *path* for it; *path* is a file path. |
+| ジョブレーン | job lane | `JobLane` | |
+| オーナードロー | owner-draw | | A control that NextFiler paints itself. |
+| モーダルループ | modal loop | | A message loop nested inside a dialog or menu. |
+| 投函 | post | `PostMessageW` | As opposed to *send* (`SendMessageW`). |
+| 退避 | set aside | | Moving something out of the way so it can be restored. |
+| 部分失敗 | partial failure | | |
+| 恒久削除 | permanent deletion | | Deletion that cannot be undone. |
+| 取り残し | stale paint | | Pixels left over from an earlier draw. |
+| 実機検証 | in-app verification | | Checking a change in the running application. |
+| 実測 | measurement | | What was observed, as opposed to what the documentation or the Issue says. |
+| 変異検証 | mutation check | | Breaking the code on purpose to see that a test fails. |
+| 空回り | vacuous | | A check that passes because it checks nothing. |
+| 縛る / 固定する | bind / pin | | A test that *binds* a behavior fails when the behavior changes. |

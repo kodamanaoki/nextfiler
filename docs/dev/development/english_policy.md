@@ -6,7 +6,7 @@ English because it is the first document of the new regime and the reference tha
 translates against. Terms are fixed in the [glossary](../glossary.md).
 
 Until each step below is merged, the area it covers stays in Japanese and the rules of
-[guide.md §1.2](guide.md#12-言語) still apply to it. New text follows this document from the day it
+[guide.md](guide.md) §1.2 still apply to it. New text follows this document from the day it
 is merged (§3.4).
 
 ---
@@ -102,6 +102,7 @@ From the day this document is merged:
 - Edits to a document that is still Japanese stay in Japanese, so that a file is never half and
   half; it is translated as a whole in D2/D3.
 - New comments follow the language of the file they are in until that file's D4 unit is done.
+  A new source file is written in English, so that D4 does not grow while it runs.
 - Commit messages, PRs and Issues stay in Japanese until D5 is merged.
 
 ---
