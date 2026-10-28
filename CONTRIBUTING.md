@@ -12,27 +12,27 @@ from the Issues page.
 | Template | When to use |
 | --- | --- |
 | Bug report | It does not work as expected, it crashes, or the display is broken |
-| Feature proposal | A suggestion for a new feature or an improvement to an existing one |
+| Feature request | A suggestion for a new feature or an improvement to an existing one |
 
 Before you write, search Issues for the same report or suggestion.
 
 The "Bug report" template asks you to write the following, so that the cause can be tracked down.
 
-- The NextFiler version (shown in Help > About in the menu) and the Windows version
-- The kind of location that was open when the problem occurred (local, inside an archive, cloud,
+- NextFiler version (shown in Help > About in the menu) and Windows version
+- Kind of location that was open when the problem occurred (local, inside an archive, cloud,
   network, device)
-- The steps to reproduce it
-- What you expected and what actually happened (error messages or screenshots)
+- Steps to reproduce
+- Expected behavior and actual behavior (error messages or screenshots)
 
 If you attach the operation log (`operation_log.jsonl`) or the configuration file to the "Notes"
 field, check first that it does not contain information you do not want to make public, such as file
 paths or server names.
 
-The "Feature proposal" template asks you to write the following.
+The "Feature request" template asks you to write the following.
 
-- What you are struggling with or want to do (the background of the proposal)
-- The behavior you propose
-- Alternatives you considered (your current workaround, or how other tools behave; optional)
+- Problem or goal: what you are struggling with or want to do (the background of the proposal)
+- Proposed behavior
+- Alternatives considered: your current workaround, or how other tools behave (optional)
 - The NextFiler version you tried (optional)
 
 The developer decides whether to adopt it and when to work on it.
