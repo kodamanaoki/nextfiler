@@ -240,7 +240,7 @@ fn the_license_is_spelled_the_same_in_all_three_places() {
     );
 }
 
-/// README の「## ライセンス」節の本文（次の `## ` まで）。
+/// README の `## License` 節の本文（次の `## ` まで）。
 fn license_section(readme: &str) -> String {
     const HEADING: &str = "## License";
     let start = readme
@@ -369,7 +369,7 @@ fn the_notices_agree_with_the_actual_dependency_count() {
 
 /// `THIRD-PARTY-NOTICES.md` がクレート数を申告している 2 か所。
 ///
-/// 表の合計だけを見ると、前文の「◯◯ クレートです」が古いまま通る。逆も同じなので両方見る。
+/// 表の合計だけを見ると、前文の「◯◯ runtime crates」が古いまま通る。逆も同じなので両方見る。
 fn declared_crate_counts(notices: &str) -> Vec<(&'static str, usize)> {
     vec![
         (

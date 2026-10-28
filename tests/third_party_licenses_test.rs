@@ -282,7 +282,9 @@ fn the_rendered_notice_lists_every_crate() {
 /// リンクのアンカーと見出しは `render` の別々の行が組むので、片方の綴りだけを変えると
 /// （#2594 で見出しを英訳したときのように）リンクが黙って行き先を失う。GitHub の
 /// スラッグ規則どおり「`### Text 3` → `#text-3`」で突き合わせ、どちらかに余りがあれば落とす。
-/// 配布 zip の利用者向け文書なので、日本語が混じらないこと（#2593 の方針）もここで見る。
+/// 配布 zip の利用者向け文書なので、`render` 自身が書く文に日本語が混じらないこと（#2593 の
+/// 方針）もここで見る。クレートから来る値（ライセンス本文・表の行・`Source:` / `Used by:` の
+/// 後ろ）は外す——依存が日本語の著作権者名を持ち込んだだけで赤になると、翻訳と無関係に落ちる。
 #[test]
 fn the_rendered_index_links_land_on_text_headings() {
     let notices = collect(&repo_root()).unwrap_or_else(|why| panic!("告知を集められない: {why}"));
@@ -309,8 +311,35 @@ fn the_rendered_index_links_land_on_text_headings() {
         "一覧のリンク先と本文の見出しが食い違っている（左: リンク先、右: 見出しのスラッグ）"
     );
 
-    let japanese: Vec<&str> = rendered
-        .lines()
+    let lines: Vec<&str> = rendered.lines().collect();
+    let mut own_text = Vec::new();
+    let mut in_fence = false;
+    for (i, line) in lines.iter().enumerate() {
+        if line.starts_with("````") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        if line.starts_with('|') {
+            // 表は見出し行（直後が区切り行）だけが `render` の文。
+            if lines.get(i + 1).is_some_and(|next| next.starts_with("| ---")) {
+                own_text.push(*line);
+            }
+            continue;
+        }
+        match line.split_once(": ") {
+            Some((label @ ("Source" | "Used by"), _)) => own_text.push(label),
+            _ => own_text.push(line),
+        }
+    }
+    assert!(
+        own_text.iter().any(|line| line.starts_with("| Crate |")),
+        "表の見出し行を拾えていない。走査が空回りしている"
+    );
+    let japanese: Vec<&str> = own_text
+        .into_iter()
         .filter(|line| nextfiler::infrastructure::i18n::contains_japanese(line))
         .take(5)
         .collect();
