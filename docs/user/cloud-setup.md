@@ -84,7 +84,7 @@ registration are needed. When you open it, storages such as "Internal shared sto
 - You can copy, create folders, rename and delete. Copying and moving between the computer and the
   device uses the same operations.
 - A device has no Recycle Bin, so a deleted item is first set aside in NextFiler's Virtual Trash and
-  can be put back with Undo ([Virtual Trash](configuration.md). A deletion with `Shift+Delete`, or
+  can be put back with Undo ([Virtual Trash](configuration.md#keeping-items-deleted-where-there-is-no-recycle-bin-virtual-trash). A deletion with `Shift+Delete`, or
   when the retention days is set to `0` or the size limit is exceeded, cannot be undone). Renaming is
   not possible when the device does not accept it.
 - You cannot change dates and times. The modified time of a file copied from the computer to the

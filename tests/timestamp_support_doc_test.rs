@@ -48,22 +48,21 @@ const HOOK: &str = "timestamp_change_support";
 /// §4.3 の表がある見出し。
 const DEV_DOC_HEADING: &str = "### 4.3 FileSystem 側の対応（能力照会）";
 
-/// 利用者向けの 2 つの列挙。`（` の直後から `）` までを名前の並びとして読む。
+/// 利用者向けの 2 つの列挙。`(` の直後から `)` までを名前の並びとして読む。
 const USER_DOC_ANCHORS: [(&str, bool); 2] = [
-    ("日時の変更に対応している場所（", true),
-    ("日時の変更に対応していない場所（", false),
+    ("locations that support changing timestamps (", true),
+    ("locations that do not support changing timestamps (", false),
 ];
 
 /// 文書に出る FS 名 → その宣言を持つ型。
 ///
-/// 1 つの型が複数の名前で呼ばれる（`FTP` / `FTPS`、開発者向けの `Google Drive` と
-/// 利用者向けの `Google ドライブ`、`S3` と `Amazon S3`）。OneDrive と SharePoint は
+/// 1 つの型が複数の名前で呼ばれる（`FTP` / `FTPS`、開発者向けの `ローカル` と
+/// 利用者向けの `this PC`、`S3` と `Amazon S3`）。OneDrive と SharePoint は
 /// どちらも `GraphFileSystem` の宣言で決まる——Graph 双子は provider 側にフックを持たない。
 const NAMES: [(&str, &str); 19] = [
     ("ローカル", "LocalFileSystem"),
-    ("パソコンの中", "LocalFileSystem"),
+    ("this PC", "LocalFileSystem"),
     ("Google Drive", "GoogleDriveProvider"),
-    ("Google ドライブ", "GoogleDriveProvider"),
     ("Box", "BoxProvider"),
     ("pCloud", "PCloudProvider"),
     ("SFTP", "SftpProvider"),
@@ -79,6 +78,7 @@ const NAMES: [(&str, &str); 19] = [
     ("MEGA", "MegaFileSystem"),
     ("WPD", "WpdProvider"),
     ("ZIP 書庫の中", "ArchiveFileSystem"),
+    ("inside a ZIP archive", "ArchiveFileSystem"),
 ];
 
 /// 自分では宣言せず provider へ素通しする共通層。文書の一覧には出ない（利用者から見て
@@ -869,9 +869,10 @@ fn parse_backticked_support(cell: &str, line: &str) -> Support {
     })
 }
 
-/// `<アンカー>名前・名前・…）` の並びを採る。アンカーは 1 度しか現れてはならない。
+/// `<アンカー>名前, 名前, … and 名前)` の並びを採る。アンカーは 1 度しか現れてはならない。
 ///
-/// 折り返しで途中に改行が入るので、`）` までを読んでから改行を落とす。
+/// 折り返しで途中に改行が入るので、`)` までを読んでから改行を空白に直す。区切りは `,` で、
+/// 各要素の先頭の `and ` は剥がす。
 fn parse_parenthesized_names(text: &str, anchor: &str) -> Vec<String> {
     let occurrences = text.matches(anchor).count();
     assert_eq!(
@@ -883,12 +884,15 @@ fn parse_parenthesized_names(text: &str, anchor: &str) -> Vec<String> {
     let start = text.find(anchor).expect("直前に数えている") + anchor.len();
     let rest = &text[start..];
     let end = rest
-        .find('）')
+        .find(')')
         .unwrap_or_else(|| panic!("{USER_DOC}: 「{anchor}」に閉じ括弧が無い"));
     rest[..end]
-        .replace(['\r', '\n'], "")
-        .split(['・'])
-        .map(|s| s.trim().to_string())
+        .replace(['\r', '\n'], " ")
+        .split(',')
+        .map(|s| {
+            let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
+            s.strip_prefix("and ").unwrap_or(&s).trim().to_string()
+        })
         .filter(|s| !s.is_empty())
         .collect()
 }

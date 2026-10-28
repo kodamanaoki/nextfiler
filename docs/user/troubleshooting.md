@@ -57,7 +57,7 @@ When a copy or move does not start, it may be waiting behind a previous operatio
 run one at a time, so an operation queued behind a large transfer does not start until the earlier
 one finishes. (The setting that lets operations run at the same time when their source and
 destination are on different drives is *Jobs > Parallel execution* in the Settings dialog.
-[Explanation](configuration.md).)
+[Explanation](configuration.md#running-operations-between-unrelated-drives-at-the-same-time).)
 Open **Tools > Job List** to see the running jobs and the waiting jobs side by side; you can select
 one and press "Cancel Job" to stop it individually.
 
@@ -191,7 +191,7 @@ How deletion is handled differs by service.
 | Service | `Shift+Delete` (permanently delete) | Undo |
 | --- | --- | --- |
 | Local | Deleted permanently | Can be undone (when sent to the Recycle Bin) |
-| WebDAV / SFTP / FTP / S3 | Deleted permanently | A normal delete (`Delete`) sets the item aside in Virtual Trash, so it can be undone. `Shift+Delete`, and a delete when the retention days is `0`, are permanent and cannot be undone. When you apply a normal delete to an item that exceeds the size limit of Virtual Trash, it **stops with an error without deleting anything** ([Virtual Trash](configuration.md)). However, for Nextcloud / ownCloud connected over WebDAV, deletion goes into the server-side trash, so Undo cannot restore it (restore it from the web interface) |
+| WebDAV / SFTP / FTP / S3 | Deleted permanently | A normal delete (`Delete`) sets the item aside in Virtual Trash, so it can be undone. `Shift+Delete`, and a delete when the retention days is `0`, are permanent and cannot be undone. When you apply a normal delete to an item that exceeds the size limit of Virtual Trash, it **stops with an error without deleting anything** ([Virtual Trash](configuration.md#keeping-items-deleted-where-there-is-no-recycle-bin-virtual-trash)). However, for Nextcloud / ownCloud connected over WebDAV, deletion goes into the server-side trash, so Undo cannot restore it (restore it from the web interface) |
 | Network shares (SMB), removable drives | Deleted permanently | As with WebDAV and the others, a normal delete sets the item aside in Virtual Trash, so it can be undone |
 | MTP devices (phones, cameras) | Deleted permanently | **Cannot be undone** (a normal delete is also permanent) |
 | Seafile | Goes into the library's trash | **Cannot be undone** (it goes into the library's trash, so restore it from Seafile's web interface) |

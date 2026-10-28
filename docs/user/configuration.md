@@ -1,236 +1,247 @@
-# 設定
+# Settings
 
-設定を変える方法は 3 つあります。
+There are three ways to change settings.
 
-| 方法 | 向いていること |
+| Method | Best for |
 | --- | --- |
-| **設定ダイアログ**（メニューの「設定」→「設定を開く...」） | よく使う項目を画面から選ぶ |
-| **設定ダイアログの「詳細設定 › 設定一覧」** | 専用の項目が無い設定を、キー名で探して 1 つずつ変える |
-| **`config.toml` を直接編集** | 一覧に出ない設定（配列の設定や、アプリが自動で書く項目）を変える |
+| **The Settings dialog** (*Settings > Open Settings...* in the menu) | Choosing frequently used items on screen |
+| **The Settings dialog's *Advanced > All Settings*** | Finding settings that have no dedicated item by key name and changing them one at a time |
+| **Editing `config.toml` directly** | Changing settings that do not appear in the list (array settings, and items the app writes automatically) |
 
-## 設定ファイルの場所
+## Location of the configuration file
 
-`config.toml` は `nextfiler.exe` と**同じフォルダー**にあります。初回起動時に自動で作られます。
+`config.toml` is in the **same folder** as `nextfiler.exe`. It is created automatically on the first
+launch.
 
-書き方の見本として
-[`config.toml.example`](https://github.com/kodamanaoki/nextfiler/blob/main/config.toml.example)
-がリポジトリにあります。主な項目がコメント付きで並んでいるので、手で書くときの下敷きに
-してください。手元に置いてあるなら、コピーして使えます。
+As a sample of how to write it, the repository has
+[`config.toml.example`](https://github.com/kodamanaoki/nextfiler/blob/main/config.toml.example).
+It lists the main items with comments, so use it as a starting point when writing by hand. If you
+have it at hand, you can copy it and use it.
 
 ```powershell
 Copy-Item config.toml.example config.toml
 ```
 
-編集したら NextFiler を再起動します（キーの割り当て `[keybindings]` は、設定ダイアログを開いて「OK」を押しても反映されます）。
+After editing, restart NextFiler (the key assignments in `[keybindings]` also take effect when you
+open the Settings dialog and press "OK").
 
-> **書かなかった項目は既定値になります。** 必要な行だけを書けば十分で、他の設定が巻き添えで
-> 消えることはありません（ファイルが TOML として読めて、値の型が合っている限り）。
+> **Items you do not write become their default values.** It is enough to write only the lines you
+> need, and your other settings are not lost as a side effect (as long as the file is readable as
+> TOML and the value types match).
 
-## 設定ダイアログの項目
+## Items in the Settings dialog
 
-| カテゴリ | 変えられること |
+| Category | What you can change |
 | --- | --- |
-| 全般 › 言語 | 表示言語（日本語 / 英語） |
-| 全般 › 起動 | 起動したときに開く場所（前回の続き / 決まったフォルダー / ホーム）、Windows へのサインイン時に起動する、閉じる・最小化でタスクトレイに格納する、前面化するグローバルホットキー |
-| 全般 › バックアップ | 設定一式の持ち出しと復元（[設定を持ち出す・戻す](#設定を持ち出す戻す)） |
-| 表示 › レイアウト | 2 画面分割、フォルダーツリーの表示、ツールバーの表示、ステータスバーの表示、フォルダーバーの表示 |
-| 表示 › 一覧 | 操作していない側のペインを薄くする、1 行おきの背景色、連番を数値として比較する（自然順）、列幅の自動調整、幅が足りないときの列の自動非表示 |
-| 表示 › アイコン | アイコンの取得方法、時間が掛かったときの切り替え、簡易にする拡張子 |
-| 表示 › プレビュー | プレビューの送りを隣のフォルダーへ続けるか、スライドショーの間隔、自動では読み込まないファイルのパターン（ネットワーク上・ドライブ丸ごと・拡張子など） |
-| 表示 › 自動更新 | 変更をまとめる時間、自動更新しない項目数、監視しないフォルダー、表示中のフォルダーがなくなったらそのタブを閉じるか |
-| 外観 › テーマ | 配色（システムに従う / 明るい / 暗い）、半透明の背景とアニメーションの使用 |
-| 外観 › フォント | フォント名とサイズ |
-| フィルター › 常時非表示 | どのフォルダーでも一覧とツリーから外す名前のパターン |
-| フィルター › プリセット | 保存したフィルター（名前と条件）の登録・削除・並べ替え |
-| 検索 › インクリメンタルサーチ | 途中にも一致させるか（部分一致）、ローマ字で日本語ファイル名を検索するための辞書 |
-| 検索 › 索引 | Everything の索引を検索に使うか |
-| 移動 › カーソル | 一覧の端での回り込み、左右の矢印キー・余白のダブルクリックでの「上へ」、親の無い場所での Backspace でドライブ一覧へ移るか、即時フィルター中の「上へ」でまずフィルターを解除する、ドライブを切り替えたとき前回のフォルダーへ戻る |
-| 移動 › タブ | 新しいタブで開く場所、同じフォルダーのタブがあれば切り替える、新規タブを追加する位置（末尾 / アクティブタブの右隣）、タブを閉じたあとにアクティブにするタブ（右 / 左 / 先頭 / 末尾 / 直前にアクティブだったタブ） |
-| 移動 › 登録フォルダー | ブックマークの追加・削除・並べ替え、エイリアス（短い呼び名）の設定（[フォルダーのエイリアス](#フォルダーのエイリアス)）、階層メニューで展開するか |
-| ネットワーク › サービス | どのクラウドサービスを左側に表示するか |
-| ネットワーク › Google Drive | Google Drive の接続情報、Google ドキュメント等を別の場所へコピーするときの変換形式 |
-| ネットワーク › Box | Box の接続情報 |
-| マーク › プリセット | 「プリセットでマーク」で呼び出すパターンの登録・削除・並べ替え |
-| マーク › 未マーク時 | マークが 1 つも無いまま操作キーを押したときの動き（カーソル位置を対象にする / マークする / 何もしない） |
-| ファイル操作 › 検証 | コピー後・移動で出所を消す前に、SHA-256 で照合して検証するか |
-| ファイル操作 › アクセス権 | コピー / 移動したときのアクセス許可の扱い |
-| ファイル操作 › タイムスタンプ | 運んだフォルダーの更新日時を保つか、更新日時の許容誤差 |
-| ファイル操作 › 仮想ごみ箱 | ごみ箱の無い場所で削除した項目を残す日数、1 回の削除で退避できる大きさの上限 |
-| 確認 › 操作前 | 操作の種類ごとに実行前の確認を出すか、コピー / 移動の前に宛先を確認するか |
-| 確認 › 無人モード | 同じ名前の項目に当たったときに確認せず流すか |
-| ジョブ › 並列実行 | 関係のないドライブどうしの操作を同時に実行するか |
-| ジョブ › 注意喚起 | 操作の完了や応答待ちのとき、タスクバーのボタンの点滅や最小化からの復帰で知らせるか |
-| 外部アプリ › 開くアプリ | `Enter`・ダブルクリック・`X` キーで開くアプリの、ファイル名ごとの割り当て |
-| 外部アプリ › エディター | `E` キーで開く編集用アプリ、複数選択しているときの動作、確認を出す件数 |
-| 外部アプリ › ビューアー | `V` キーで開く閲覧用アプリ |
-| 外部アプリ › 差分ツール | 「差分ツールで比較」で 2 つのファイルを渡す外部ツール（未設定なら WinMerge を自動検出） |
-| 外部アプリ › ユーザーコマンド | `Ctrl+U` で呼び出す外部コマンドの登録（対象のファイル名や条件で絞り込めます）、一度に起動する回数が多いときの確認のしきい値 |
-| カスタマイズ › キーバインド | キーの割り当ての確認・追加・削除・既定に戻す（[キーの割り当てを変える](keyboard.md#changing-key-bindings)） |
-| カスタマイズ › コマンドバー | コマンドバーに並べるコマンドの追加・削除・並べ替え・区切り線・既定に戻す（[コマンドバーに並べるコマンド](#コマンドバーに並べるコマンド)） |
-| 詳細設定 › 設定一覧 | 専用の項目が無い設定（`config.toml` のキー）を、キー名で絞り込んで 1 つずつ確認・編集・既定に戻す。専用の項目がある設定は読み取り専用で、［パネルを開く］からその項目へ移れる。配列の設定（`batch_rename_presets`・`tab_decorations`・`file_colors.attribute_rules` など）は件数の表示だけで、ここでは編集できない |
+| General > Language | The display language (Japanese / English) |
+| General > Startup | The place to open at startup (continue from last time / a fixed folder / Home), starting when you sign in to Windows, minimizing or closing to the system tray, the global hotkey that brings the window to the front |
+| General > Backup | Exporting and restoring the whole set of settings ([Moving and restoring settings](configuration.md)) |
+| View > Layout | Dual pane, showing the folder tree, showing the toolbar, showing the status bar, showing the folder bar |
+| View > File list | Dimming the pane that is not being operated, alternating row background colors, comparing serial numbers as numbers (natural order), automatic column width adjustment, automatically hiding columns when the width is not enough |
+| View > Icons | How icons are obtained, switching when it takes a long time, the extensions to use simple icons for |
+| View > Preview | Whether preview advancing continues into the adjacent folder, the slideshow interval, patterns of files not loaded automatically (on the network, whole drives, extensions, and so on) |
+| View > Auto Update | The time over which changes are batched, the item count above which there is no automatic update, folders not to watch, whether to close the tab when the folder being shown disappears |
+| Appearance > Theme | The color scheme (follow the system / light / dark), use of the translucent background and animations |
+| Appearance > Font | Font name and size |
+| Filter > Always Hidden | Name patterns to leave out of the list and the tree in every folder |
+| Filter > Presets | Registering, deleting and reordering saved filters (name and condition) |
+| Search > Incremental search | Whether to match in the middle of names too (substring match), the dictionary for searching Japanese file names in Latin letters |
+| Search > Index | Whether to use Everything's index for search |
+| Navigation > Cursor | Wrapping at the ends of the list, "go up" with the left / right arrow keys and a double-click on blank space, whether Backspace in a place with no parent moves to the list of drives, whether "Up" during an instant filter first clears the filter, returning to the previous folder when you switch drives |
+| Navigation > Tabs | Where a new tab opens, switching to an existing tab for the same folder, the position where a new tab is added (end / right of the active tab), which tab becomes active after a tab is closed (right / left / first / last / the previously active tab) |
+| Navigation > Bookmarks | Adding, deleting and reordering bookmarks, setting aliases (short names) ([Folder aliases](#folder-aliases)), whether to expand them as a cascading menu |
+| Network > Services | Which cloud services to show on the left |
+| Network > Google Drive | Google Drive's connection details, the conversion format used when copying Google Docs and the like to another place |
+| Network > Box | Box's connection details |
+| Marks > Presets | Registering, deleting and reordering the patterns called up with "Mark by Preset" |
+| Marks > When unmarked | What happens when you press an operation key with nothing marked (act on the item under the cursor / mark it / do nothing) |
+| File operations > Verification | Whether to verify by SHA-256 after a copy, and before the source is deleted in a move |
+| File operations > Permissions | How access permissions are handled on copy / move |
+| File operations > Timestamps | Whether to keep the modified time of carried folders, the tolerance for modified times |
+| File operations > Virtual Trash | The number of days to keep items deleted where there is no Recycle Bin, the upper limit on the size that can be set aside in one deletion |
+| Confirmations > Before acting | Whether to ask before running each kind of operation, whether to confirm the destination before copy / move |
+| Confirmations > Unattended | Whether to proceed without asking when an item with the same name is hit |
+| Jobs > Parallel execution | Whether to run operations between unrelated drives at the same time |
+| Jobs > Attention | Whether to notify you, with a flashing taskbar button or restoring from minimized, when an operation completes or is waiting for a response |
+| External apps > Open with | Per-file-name assignment of the app opened with `Enter`, a double-click or the `X` key |
+| External apps > Editor | The editing app opened with the `E` key, the behavior when several items are selected, the item count at which a confirmation appears |
+| External apps > Viewer | The viewer app opened with the `V` key |
+| External apps > Diff tool | The external tool that receives two files for "Compare with diff tool" (WinMerge is detected automatically if not set) |
+| External apps > User commands | Registering the external commands called with `Ctrl+U` (they can be narrowed by target file name or condition), the threshold for confirmation when many are launched at once |
+| Customize > Key bindings | Checking, adding, deleting and resetting key assignments ([Changing key bindings](keyboard.md#changing-key-bindings)) |
+| Customize > Command bar | Adding, deleting and reordering the commands placed on the command bar, separators, reset ([Commands on the command bar](#commands-on-the-command-bar)) |
+| Advanced > All Settings | Settings that have no dedicated item (keys of `config.toml`) can be narrowed by key name and checked, edited and reset one at a time. Settings that have a dedicated item are read-only, and "Open panel" takes you to that item. Array settings (`batch_rename_presets`, `tab_decorations`, `file_colors.attribute_rules` and so on) show only a count and cannot be edited here |
 
-「OK」を押すと保存され、**多くの項目は再起動なしですぐ反映されます**（配色・フォント・言語・
-2 画面分割・ツリーの表示・並べ替え・キーの割り当てなど）。
+Pressing "OK" saves, and **many items take effect immediately without a restart** (the color scheme,
+font, language, dual pane, tree display, sorting, key assignments and so on).
 
-## 主な設定項目
+## Main settings
 
-### 表示言語
+### Display language
 
 ```toml
-language = "ja"   # "ja" または "en"。省略すると Windows の言語から決まります
+language = "ja"   # "ja" or "en". If omitted, it is decided from the Windows language
 ```
 
-### 配色とフォント
+### Color scheme and font
 
 ```toml
 [theme]
 mode = "system"          # "system" / "light" / "dark"
-font_family = "Meiryo"   # 省略すると標準のフォント
-font_size = 11           # pt。省略すると標準のサイズ
+font_family = "Meiryo"   # If omitted, the standard font
+font_size = 11           # in pt. If omitted, the standard size
 ```
 
-### 半透明の背景とアニメーション
+### Translucent background and animations
 
 ```toml
 [theme]
-backdrop = "auto"        # "auto"（既定）/ "off"
-animations = "auto"      # "auto"（既定）/ "off"
+backdrop = "auto"        # "auto" (default) / "off"
+animations = "auto"      # "auto" (default) / "off"
 ```
 
-`backdrop` を `"off"` にすると、ウィンドウの背景（Mica）とメニューの半透明（Acrylic）をやめて
-不透明で描きます。`animations` を `"off"` にすると、マウスを乗せたときの色の変化と、読み込み中の
-タブで回るアイコンが止まります。**画面の描画が乱れるパソコンや、リモートデスクトップ経由で
-使うときの逃げ道**です。
+Setting `backdrop` to `"off"` stops the window background (Mica) and the translucency of menus
+(Acrylic), and draws them opaque. Setting `animations` to `"off"` stops the color change when the
+mouse is over something, and the spinning icon on a tab that is loading. **This is a way out for PCs
+where the screen drawing is disturbed, and for use over Remote Desktop.**
 
-既定の `"auto"` は今までどおりで、ハイコントラストのときや、Windows の「アニメーションを表示する」
-を切っているときは自動的に無効になります。設定ダイアログの「外観 › テーマ」からも切り替えられ、
-どちらも再起動なしですぐ反映されます。
+The default `"auto"` is as before, and it is disabled automatically under high contrast or when
+Windows' "Show animations" is turned off. You can also switch it from *Appearance > Theme* in the
+Settings dialog, and both take effect immediately without a restart.
 
-### 並べ替え
+### Sorting
 
 ```toml
 [sort]
 natural = true
 ```
 
-`true`（既定）なら、ファイル名の中の連番を数字として比べます。`img1` `img2` `img10` の順に
-並びます。`false` にすると単純な文字の順（`img1` `img10` `img2`）になります。
+When `true` (the default), serial numbers inside file names are compared as numbers. They are
+arranged in the order `img1` `img2` `img10`. With `false`, it is a simple character order (`img1`
+`img10` `img2`).
 
-項目数が非常に多いフォルダーで並べ替えを速くしたい場合は `false` にする手もあります。
-設定ダイアログの「表示 › 一覧」からも切り替えられます。
+In a folder with a very large number of items, you can also set it to `false` to make sorting
+faster. You can also switch it from *View > File list* in the Settings dialog.
 
-並べ替えの基準（列見出しのクリック・`Ctrl`+クリックで重ねた第 2・第 3 の基準を含む）は
-フォルダーごとに自動で保存されます。保存先は `[folder_views."<フォルダー>"]` の
-`sort_role` / `sort_descending` / `sort_then` で、`sort_then` は
-`["modified:desc", "name:asc"]` のように「基準:向き」を優先順に並べたものです。基準の綴りは
-`name` / `size` / `modified` / `created` / `type` に加えて、写真や曲などの情報で並べるときの
-`date_taken`（撮影日時）/ `dimensions`（大きさ）/ `title` / `artist` / `album` / `pages`
-（ページ数）、向きは `asc`（昇順）/ `desc`（降順）です。
+The sort keys (including the 2nd and 3rd keys stacked by clicking a column heading or
+`Ctrl`+clicking) are saved automatically for each folder. They are saved in `sort_role` /
+`sort_descending` / `sort_then` of `[folder_views."<folder>"]`, and `sort_then` lists "key:direction"
+in priority order, as in `["modified:desc", "name:asc"]`. The spellings of the keys are `name` /
+`size` / `modified` / `created` / `type`, plus `date_taken` (date taken) / `dimensions` (size) /
+`title` / `artist` / `album` / `pages` (page count) for sorting by information such as photos and
+songs, and the directions are `asc` (ascending) / `desc` (descending).
 
-### 詳細表示の列幅の自動調整
+### Automatic column width adjustment in details view
 
 ```toml
 [columns]
-auto_fit = false    # 既定は false。true で、表示中の全列を常に内容の幅に合わせる
-auto_hide = true    # 既定は true。幅が足りないときに優先度の低い列から自動で隠す
+auto_fit = false    # default false. true always fits every shown column to its contents
+auto_hide = true    # default true. automatically hides lower-priority columns when the width is not enough
 ```
 
-`auto_fit` を `true` にすると、詳細表示の全列が常に内容の幅に合わせられます。`auto_hide` が
-`true`（既定）のあいだは、ペインの幅が足りないとき優先度の低い列から自動で隠します。隠すのは
-表示だけで、列の表示・非表示の選び方は書き換えません。設定ダイアログの「表示 › 一覧」からも
-切り替えられます。
+When `auto_fit` is `true`, all columns in details view are always fitted to the width of their
+contents. While `auto_hide` is `true` (the default), when the pane is not wide enough, columns are
+hidden automatically starting from the lowest priority. Only the display is hidden; how you chose
+which columns to show or hide is not rewritten. You can also switch it from *View > File list* in the
+Settings dialog.
 
-### プレビューの送りとスライドショー
+### Preview advancing and the slideshow
 
 ```toml
 [preview]
-advance_across_folders = false         # 既定は false
-slideshow_interval_secs = 5            # 秒。1〜3600。既定は 5
-excludes = ['\\*', 'L:\*', '*.pdf']    # 選んでも自動では読み込まないファイル
+advance_across_folders = false         # default false
+slideshow_interval_secs = 5            # seconds. 1 to 3600. default 5
+excludes = ['\\*', 'L:\*', '*.pdf']    # files not loaded automatically even when selected
 ```
 
-- **`advance_across_folders`** … フォルダーの端までプレビューを送ったとき、隣のフォルダーへ続けて
-  閲覧するかどうかです。既定はオフで、端で止まります。
-- **`slideshow_interval_secs`** … スライドショーの自動送りの間隔（秒）です。範囲外の値は 1〜3600 の
-  範囲に丸めます。書かなければ 5 秒です。
-- **`excludes`** … 選んでも自動では読み込まないファイルのパターンです。`\\*` でネットワーク上の
-  すべて、`L:\*` でドライブ丸ごと、`*.pdf` で拡張子ごと。区切り（`\`）かドライブの `:` を含む要素は
-  場所（そのフォルダー自身と配下）、含まない要素は名前として扱います。書かなければ何も除外しません。
-  パスは `' '`（シングルクォート）で囲みます。
+- **`advance_across_folders`** … Whether, when you advance the preview to the end of a folder, to
+  continue viewing in the adjacent folder. The default is off, and it stops at the end.
+- **`slideshow_interval_secs`** … The interval (seconds) of automatic advancing in the slideshow. A
+  value out of range is rounded into the range 1 to 3600. If not written, it is 5 seconds.
+- **`excludes`** … Patterns of files not loaded automatically even when selected. `\\*` for
+  everything on the network, `L:\*` for a whole drive, `*.pdf` for an extension. An element that
+  contains a separator (`\`) or a drive `:` is treated as a location (that folder itself and
+  everything under it), and an element that does not is treated as a name. If not written, nothing is
+  excluded. Enclose paths in `' '` (single quotes).
 
-設定ダイアログの「表示 › プレビュー」からも変えられます。
+You can also change it from *View > Preview* in the Settings dialog.
 
-### 絞り込み中の「上へ」
+### "Up" during a filter
 
 ```toml
 [filter]
 clear_on_go_up = true
 ```
 
-`/` で一覧を絞り込んでいるあいだ、`Backspace`（「上へ」）を**まず絞り込みの解除**に使います。
-もう一度押すと親フォルダーへ移動します。**既定はオフ**で、そのときは絞り込み中でも 1 回で
-親フォルダーへ移動します。設定ダイアログの「移動 › カーソル」からも切り替えられます。
+While you are narrowing the list with `/`, `Backspace` ("Up") is **first used to clear the
+filter**. Pressing it again moves to the parent folder. **The default is off**, in which case a
+single press moves to the parent folder even during a filter. You can also switch it from
+*Navigation > Cursor* in the Settings dialog.
 
-絞り込みを保持している（`Shift+Enter` で保持した）あいだは、フォルダーを移っても同じ絞り込みが
-効き続けるのが目的なので、この設定がオンでも「上へ」は 1 回で親フォルダーへ移動します。
+While a filter is being held (held with `Shift+Enter`), the point is that the same filter keeps
+applying as you move between folders, so even with this setting on, "Up" moves to the parent folder
+in a single press.
 
-一覧の `..` をダブルクリック（または Enter）した場合は、この設定に関わらずそのまま親フォルダーへ
-移動します。`..` は絞り込み中でも必ず表示されます。
+If you double-click `..` in the list (or press Enter on it), it moves to the parent folder as it is,
+regardless of this setting. `..` is always shown, even during a filter.
 
-### 常時非表示にするファイル
+### Files that are always hidden
 
 ```toml
 [filter]
 hide_patterns = ['desktop.ini', 'Thumbs.db', '*.tmp']
 ```
 
-ここに書いた名前に一致するファイル・フォルダーを、**開いたフォルダーがどこでも常に**一覧と
-フォルダーツリーから外します。1 要素 1 パターンで、`*` と `?` が使えます。一致は**名前全体**に
-対して行うので、`desktop.ini` と書いても `xdesktop.ini.bak` までは外れません。大小文字は
-区別しません。
+Files and folders that match the names written here are **always** left out of the list and the
+folder tree, **whichever folder you open**. One pattern per element, and `*` and `?` can be used.
+Matching is done against the **whole name**, so writing `desktop.ini` does not leave out even
+`xdesktop.ini.bak`. Case is not distinguished.
 
-即時フィルター（`/`）と違い、こちらは絞り込み語ではなく設定として持ち続けます。設定ダイアログの
-「フィルター › 常時非表示」からも同じ内容を設定できます。検索結果・書庫の中・クラウドでも同じように
-効くので、検索で `*.tmp` を探しても一致するファイルは出ません。
+Unlike the instant filter (`/`), this is kept as a setting, not as a filter term. You can set the same
+thing from *Filter > Always Hidden* in the Settings dialog. It also applies in search results, inside
+archives and on the cloud, so even if you search for `*.tmp`, matching files do not appear.
 
-一時的にすべて見たいときは、表示メニューの「常時非表示パターンを一時解除」を使ってください。
-一時解除はそのセッション限りで、次に起動したときは元のパターンに戻ります。
+To see everything temporarily, use "Suspend Always-Hidden Patterns" in the View menu. The suspension
+lasts only for that session, and the original patterns return the next time you start.
 
-### 保持フィルターをコピー / 移動にも適用する
+### Apply the held filter to copy / move too
 
 ```toml
 [filter]
 held_scopes_operations = true
 ```
 
-絞り込み（`/`）を `Shift+Enter` で保持しているあいだ、その照合語をコピー / 移動とフォルダー
-サイズにも効かせます。**既定はオフ**で、そのときはコピー / 移動は保持フィルターの内容に関わらず
-選んだものをすべて運びます。表示メニューの「保持フィルターを操作にも適用」（コマンド
-`toggle-held-filter-scope`）からも切り替えられます。
+While you are holding a filter (`/`) with `Shift+Enter`, its matching term also applies to copy /
+move and to folder sizes. **The default is off**, in which case copy / move carries everything you
+selected regardless of the contents of the held filter. You can also switch it from "Apply Held Filter
+to Operations" in the View menu (the command `toggle-held-filter-scope`).
 
-オンにすると、フォルダーを選んでコピー / 移動したとき、その配下から照合語に一致しないファイルは
-運ばれません（トップレベルで直接選んだファイルは常に運びます）。一致するファイルが 1 件も無い
-フォルダーは、宛先に作られません。この転送は確認ダイアログの設定に関わらず必ず確認し、本文に
-使っているマスクを表示します。フォルダーサイズも同じマスクで計算しますが、その結果はステータス
-バーにだけ表示され、一覧のサイズ列には書き込まれません。
+When it is on and you select a folder and copy / move it, files under it that do not match the term
+are not carried (files you selected directly at the top level are always carried). A folder with no
+matching file at all is not created at the destination. This transfer is always confirmed regardless
+of the confirmation dialog settings, and the mask in use is shown in the body. Folder sizes are also
+calculated with the same mask, but the result is shown only in the status bar and is not written to
+the size column of the list.
 
-### 余白のダブルクリックで親フォルダーへ
+### Double-click on blank space to go to the parent folder
 
 ```toml
 [navigation]
 blank_double_click_go_up = true
 ```
 
-一覧の**何も無いところ**をダブルクリックすると、親フォルダーへ移動します。マウスだけで操作して
-いるときに、ツールバーの「↑」やパスの表示まで手を運ばずに戻れます。**既定はオフ**で、そのときは
-今までどおり何も起きません。設定ダイアログの「移動 › カーソル」からも切り替えられます。
+Double-clicking **an empty area** of the list moves to the parent folder. When you are operating with
+only the mouse, you can go back without moving your hand to the "↑" on the toolbar or the path
+display. **The default is off**, in which case nothing happens, as before. You can also switch it from
+*Navigation > Cursor* in the Settings dialog.
 
-「何も無いところ」は、クリックすると選択が外れる場所と同じです（一覧の下の空き・詳細表示で列より
-右の空き）。列見出しの帯とグループの見出しは含みません。フォルダーツリーには効きません。
+"An empty area" is the same as the places where clicking clears the selection (the free space below
+the list, and in details view the free space to the right of the columns). The column heading band and
+group headings are not included. It has no effect on the folder tree.
 
-絞り込み中（`/`）の扱いは、上の `clear_on_go_up` の設定に従います。
+How it behaves during a filter (`/`) follows the `clear_on_go_up` setting above.
 
-### カーソル移動の作法（端ループ・左右キーで親へ・ルートでドライブ一覧）
+### Cursor movement habits (wrapping at the ends, left / right keys to go up, drive list at the root)
 
 ```toml
 [navigation]
@@ -239,19 +250,22 @@ side_arrow_go_up = true
 root_backspace_drives = true
 ```
 
-2 画面のキーボードファイラーに慣れた方向けの 3 つのオプションです。どれも**既定はオフ**で、
-設定ダイアログの「移動 › カーソル」から 1 つずつ切り替えられます。フォルダーツリーには効きません。
+Three options for people used to dual-pane keyboard file managers. **All are off by default**, and you
+can switch them one at a time from *Navigation > Cursor* in the Settings dialog. They have no effect on
+the folder tree.
 
-- `wrap_cursor` — 一覧のいちばん上で `↑` を押すといちばん下へ、いちばん下で `↓` を押すといちばん上へ
-  回ります。`Shift` を押しながらのときと、`PageUp` / `PageDown` は回りません。
-- `side_arrow_go_up` — **左のペインでは `←`、右のペインでは `→`** で一つ上のフォルダーへ戻ります
-  （外側を指す矢印が「上へ」になります）。1 画面表示では `←` です。詳細表示でグループ表示を
-  していないときだけ効きます。
-- `root_backspace_drives` — それ以上さかのぼれない場所（ネットワーク共有のいちばん上、クラウドの
-  いちばん上など）で一覧の `Backspace` を押すと、ドライブの一覧へ移ります。`C:\` などのドライブの
-  いちばん上からは、この設定に関わらず `Backspace` でドライブの一覧へ移ります。
+- `wrap_cursor` — Pressing `↑` at the very top of the list goes to the very bottom, and pressing `↓`
+  at the very bottom goes to the very top. It does not wrap while holding `Shift`, or with `PageUp` /
+  `PageDown`.
+- `side_arrow_go_up` — **`←` in the left pane and `→` in the right pane** go back up one folder (the
+  arrow that points outward becomes "Up"). In single-pane display it is `←`. It works only in details
+  view when groups are not shown.
+- `root_backspace_drives` — Pressing `Backspace` in the list at a place you cannot go back up from
+  (the very top of a network share, the very top of the cloud, and so on) moves to the list of drives.
+  From the very top of a drive such as `C:\`, `Backspace` moves to the list of drives regardless of
+  this setting.
 
-### ダブルクリックの修飾キー別コマンド
+### Commands for double-click by modifier key
 
 ```toml
 [navigation.double_click]
@@ -259,74 +273,83 @@ root_backspace_drives = true
 "Ctrl" = "open-in-new-tab"
 ```
 
-一覧（詳細表示・アイコン表示）の**行の上**をダブルクリックしたとき、`Ctrl` / `Shift` / `Alt`
-（の組み合わせ）を押していれば、いつもの「開く」の代わりにここで割り当てたコマンドを実行します。
-割り当ての無い修飾キー（何も押していないときを含む）は今までどおり開きます。
+When you double-click **on a row** of the list (details view, icon view) while holding `Ctrl` /
+`Shift` / `Alt` (or a combination), the command assigned here is run instead of the usual "open".
+A modifier key with no assignment (including when nothing is held) opens as before.
 
-コマンドの対象はダブルクリックした行です。チェックを付けた項目の 1 つをダブルクリックしたときは、
-チェックを付けた項目全体が対象になります。チェックの付いていない行をダブルクリックしたときは、
-付いていたチェックを外して、その行だけが対象になります。コマンド名はキー割り当て（`[keybindings]`）と同じ書き方で、
-ユーザーコマンドのエイリアスも使えます。ツリー専用の操作（フォルダーツリーの展開など）は
-割り当てられません。
+The target of the command is the row you double-clicked. When you double-click one of the checked
+items, all the checked items are the target. When you double-click a row that is not checked, the
+existing checks are cleared and only that row is the target. Command names are written the same way
+as key assignments (`[keybindings]`), and aliases of user commands can also be used. Tree-only
+operations (such as expanding the folder tree) cannot be assigned.
 
-一覧の余白・列見出しの帯・フォルダーツリーのダブルクリックには効きません。設定は**次に起動した
-ときから**反映されます。
+It has no effect on blank space in the list, the column heading band, or double-clicks in the folder
+tree. The setting takes effect **from the next launch**.
 
-### ドライブを切り替えたとき前回のフォルダーへ戻る
+### Return to the previous folder when switching drives
 
 ```toml
 [navigation]
 remember_drive_dirs = true
 ```
 
-ドライブごとに最後に開いていたフォルダーを記憶し、次にそのドライブへ入ったときはそこへ戻ります。
-**既定はオン**です。設定ダイアログの「移動 › カーソル」からも切り替えられます。
+The last folder opened is remembered for each drive, and the next time you enter that drive, it goes
+back there. **The default is on.** You can also switch it from *Navigation > Cursor* in the Settings
+dialog.
 
-記憶が効くのは、ドライブバーでのドライブ選択・`Ctrl+←`/`Ctrl+→` によるドライブの巡回・ホームの
-ドライブカード・ピン留めしたドライブ・ドライブ一覧（`drives://`）の行からドライブへ入る操作です。
-**今いるドライブと同じドライブを選んだときはルートへ**移動します（従来どおり）。`\` による
-ルートへの移動・フォルダーツリーのドライブノード・パンくず・アドレス入力・ドラッグ中にドライブの
-行の上で待って開いたとき（スプリング遷移）は、この設定に関わらず常にルートへ入ります。
+The memory applies when you enter a drive by choosing a drive in the drive bar, cycling drives with
+`Ctrl+←`/`Ctrl+→`, a drive card in Home, a pinned drive, or a row of the drive list (`drives://`).
+**If you choose the same drive you are on, it moves to the root** (as before). Moving to the root
+with `\`, a drive node in the folder tree, the breadcrumbs, typing an address, and opening by waiting
+over a drive row while dragging (spring-loaded transition) always enter the root regardless of this
+setting.
 
-記憶されるのは移動して辿り着いたフォルダーです。タブを切り替えて表示しただけのフォルダーは
-記憶を更新しません。
+What is remembered is the folder you reached by navigating. A folder that was merely shown by
+switching tabs does not update the memory.
 
-記憶先のフォルダーが無くなっていた場合は、記憶を消してルートへ移動します（エラーは表示しません）。
-ネットワークドライブが切断されているなど、フォルダーが無いとは言い切れない失敗では記憶を残したまま
-通常どおりエラーを表示します。アクセス権が無くて入れなかったときはエラーを表示し、記憶は消します
-（次からはルートへ入ります）。オフにしても記憶そのものは取り続けます（次にオンへ
-戻したときにすぐ効くように）。
+If the remembered folder no longer exists, the memory is erased and it moves to the root (no error is
+shown). For a failure where you cannot say the folder is gone, such as a disconnected network drive,
+the memory is kept and the error is shown as usual. When you could not enter because of missing access
+permission, the error is shown and the memory is erased (from the next time it enters the root). Even
+when it is off, the memory itself continues to be taken (so that it works right away when you turn it
+back on).
 
-### フォルダーごとにカーソル位置を覚える
+### Remember the cursor position for each folder
 
 ```toml
 [navigation]
 remember_cursor_positions = true
 ```
 
-フォルダーごとに最後にカーソルがあった項目を覚え、戻る・進む・アドレス入力などで**別の場所から
-そのフォルダーへ入ったとき**にその項目へカーソルを戻します。終了時に開いていたタブのカーソル位置は
-次回起動時にも復元されます。**既定はオン**です（専用の項目は無く、「詳細設定 › 設定一覧」で編集できます）。
+The item the cursor was last on is remembered for each folder, and when you **enter that folder from
+another place** by going back, going forward, typing an address and so on, the cursor returns to that
+item. The cursor positions of the tabs that were open at exit are also restored at the next launch.
+**The default is on** (there is no dedicated item; you can edit it in *Advanced > All Settings*).
 
-- 覚えていた項目が無くなっていたら、同じ位置の項目（末尾だった場合はその直前）へカーソルを置きます。
-- 「上へ」で親フォルダーへ戻ったときは、従来どおり今までいたフォルダーにカーソルが合います。
-- 検索結果・タグの一覧・ホームでは覚えません。
-- オフにしても記憶そのものは取り続けます（次にオンへ戻したときにすぐ効くように）。
+- If the remembered item is gone, the cursor goes to the item at the same position (the one just
+  before it, if it was at the end).
+- When you go back to the parent folder with "Up", the cursor is on the folder you were in, as
+  before.
+- It is not remembered in search results, tag lists or Home.
+- Even when it is off, the memory itself continues to be taken (so that it works right away when you
+  turn it back on).
 
-### マウスジェスチャ
+### Mouse gestures
 
-一覧・フォルダーツリーの何も無いところで右ボタンを押したまま上下左右へ動かし、離すとその動きに
-割り当てたコマンドが実行されます。既定の割り当ては次のとおりです。
+In an empty area of the list or the folder tree, hold the right button and move up, down, left or
+right, then release, and the command assigned to that movement runs. The default assignments are as
+follows.
 
-| 動き | コマンド |
+| Movement | Command |
 | --- | --- |
-| 左へ 1 回 | 戻る |
-| 右へ 1 回 | 進む |
-| 上へ 1 回 | 上のフォルダーへ |
+| Left once | Back |
+| Right once | Forward |
+| Up once | Up |
 
-動かしている間は、動きの向きと割り当てられたコマンド名（割り当てが無ければ「（未割り当て）」）が
-マウスの近くに小さく表示されます。1 回も動かさずに離すと、いつもどおり右クリックメニューが
-開きます。動かしたのに割り当てが無い動きだった場合は何も起きません（メニューも開きません）。
+While you are moving, the direction of the movement and the name of the assigned command ("(Not
+assigned)" if there is no assignment) are shown small near the mouse. If you release without moving
+even once, the right-click menu opens as usual. If you moved but the movement has no assignment,
+nothing happens (the menu does not open either).
 
 ```toml
 [mouse_gestures]
@@ -340,25 +363,28 @@ on_items = "drag"
 "UD" = "refresh"
 ```
 
-- `enabled = false` にすると、マウスジェスチャを丸ごと無効にできます（右ボタンは常にドラッグや
-  右クリックのままになります）。
-- `on_items` は、ファイルやフォルダーの**行の上**で右ボタンを押したときの動作です。既定の
-  `"drag"` は今までどおり右ボタンでのドラッグ（コピー / 移動）を優先し、行の上ではジェスチャは
-  始まりません。`"gesture"` にすると行の上でもジェスチャになりますが、その代わり行の上からの
-  右ボタンドラッグはできなくなります。
-- `[mouse_gestures.bindings]` で割り当てを変えたり足したりできます。`"UD"`（上へ動かしてから
-  下へ）のように続けた動きも割り当てられます（例では「更新」）。値を空文字列にすると、その動きの
-  既定の割り当てを外せます（例: `"U" = ""`）。コマンド名はキー割り当て
-  （`[keybindings]`）と同じ書き方で、コマンドパレット（`:`）に出る名前がそのまま使えます。
-- 一覧でしか使えない操作をフォルダーツリーの上で描いたとき（またはその逆）は、何も起きません
-  （キー割り当てと同じです）。途中で取り消したいときは、割り当ての無い向きへ動かしてから離します。
-- タブの並びやパンくずの上では働きません。設定は**次に起動したときから**反映されます
-  （キー割り当てと同じです）。
+- Setting `enabled = false` disables mouse gestures entirely (the right button always stays for
+  dragging and right-clicking).
+- `on_items` is the behavior when you press the right button **on a row** of a file or folder. The
+  default `"drag"` keeps giving priority to right-button dragging (copy / move) as before, and a
+  gesture does not start on a row. With `"gesture"`, a gesture also starts on a row, but in exchange
+  right-button dragging from a row is no longer possible.
+- With `[mouse_gestures.bindings]` you can change or add assignments. Movements in sequence, such as
+  `"UD"` (up, then down), can also be assigned (in the example, "Refresh"). Setting the value to an
+  empty string removes the default assignment of that movement (example: `"U" = ""`). Command names
+  are written the same way as key assignments (`[keybindings]`), and the names shown in the command
+  palette (`:`) can be used as they are.
+- If you draw an operation that can be used only in the list over the folder tree (or the reverse),
+  nothing happens (the same as key assignments). To cancel partway, move in a direction with no
+  assignment and then release.
+- It does not work on the tab strip or the breadcrumbs. The setting takes effect **from the next
+  launch** (the same as key assignments).
 
-### コマンドバーに並べるコマンド
+### Commands on the command bar
 
-ウィンドウ上部のコマンドバーに並べるコマンドを選べます。`primary` は帯へ直接並べるボタン、
-`overflow` は右端の「…」メニューに収めるコマンドです。次の例が既定の構成そのものです。
+You can choose the commands placed on the command bar at the top of the window. `primary` are the
+buttons placed directly on the band, and `overflow` are the commands tucked into the "..." menu at the
+right end. The following example is the default configuration itself.
 
 ```toml
 [command_bar]
@@ -366,103 +392,115 @@ primary = ["go-back", "go-forward", "go-up", "separator", "copy", "move", "renam
 overflow = ["new-folder", "toggle-grid", "toggle-hidden", "select-all", "attributes"]
 ```
 
-- 各要素はコマンド名です。コマンドパレット（`:`）に出る名前やエイリアスがそのまま使え
-  （`-` / `_` と大小は区別しません）、[外部コマンドの登録](#外部コマンドの登録)で付けた
-  エイリアスも書けます。`"separator"` は区切り線です。
-- `primary` と `overflow` は別々に決まります。片方を書かなければ、その側は既定のままです。
-  `[]`（空）にすると何も並びません。ボタンが 1 つも無くても「…」は帯の先頭に出ます。
-  `overflow` を空にすると「…」は押せなくなります（灰色で表示されます）。
-- **無視される名前**: 存在しない名前、コマンドパレットに出ないコマンド、すでに並べたコマンド
-  （`primary` が先で、`primary` と `overflow` をまたいでも重複は最初の 1 つだけ）は、その行だけ
-  無視されてログに警告が出ます（起動は妨げません）。区切り線が続いたときは 1 本になり、先頭と
-  末尾の区切り線は取り除かれます。
-- 無視された名前も、画面で並びを変えない限りファイルからは消えません（設定の保存でも書き換えません）。
-- アイコンが無いコマンドは稲妻のアイコン、外部コマンドはターミナルのアイコンで表示されます。
-- 設定ダイアログの **OK** を押すと、すぐ反映されます（再起動は不要です）。この設定は
-  設定ダイアログの **カスタマイズ › コマンドバー** でも編集できます（追加・削除・並べ替え・区切り線の
-  挿入・既定に戻す）。画面で並びを変えて OK を押すと、`primary` / `overflow` は正規の名前で書き直され、
-  無視されていた名前は消えます。何も変えなければ `config.toml` には触れません。
+- Each element is a command name. The names and aliases shown in the command palette (`:`) can be
+  used as they are (`-` / `_` and case are not distinguished), and aliases given in
+  [Registering external commands](configuration.md) can also be written. `"separator"` is a
+  separator line.
+- `primary` and `overflow` are decided separately. If you do not write one, that side stays at the
+  default. With `[]` (empty), nothing is placed. Even with no buttons at all, "..." appears at the
+  start of the band. If you empty `overflow`, "..." can no longer be pressed (it is shown in gray).
+- **Names that are ignored**: a name that does not exist, a command that does not appear in the
+  command palette, and a command already placed (`primary` comes first, and across `primary` and
+  `overflow` only the first duplicate counts) are ignored for that line only, and a warning appears
+  in the log (startup is not blocked). When separators come in a row they become one, and separators
+  at the start and end are removed.
+- An ignored name does not disappear from the file unless you change the arrangement on screen (saving
+  settings does not rewrite it either).
+- A command without an icon is shown with a lightning icon, and an external command with a terminal
+  icon.
+- When you press **OK** in the Settings dialog, it takes effect immediately (no restart needed). You
+  can also edit this setting in *Customize > Command bar* in the Settings dialog (add, delete,
+  reorder, insert a separator, reset). If you change the arrangement on screen and press OK,
+  `primary` / `overflow` are rewritten with canonical names, and ignored names disappear. If you
+  change nothing, `config.toml` is not touched.
 
-### フォルダーツリーの開いた状態
+### Open state of the folder tree
 
-左のフォルダーツリーで開いていたフォルダーは、**次に起動したときも開いたまま**になります。
-深い階層で作業していても、毎回たどり直す必要はありません。
+The folders that were open in the folder tree on the left **stay open the next time you start**.
+Even if you work in a deep hierarchy, you do not have to trace your way down every time.
 
 ```toml
 [window]
 expanded_tree_nodes = ["C:\\work", "C:\\work\\src"]
 ```
 
-設定ダイアログの項目はありません。ツリーを開いたり閉じたりすると、終了時にそのまま記録
-されます。
+There is no item in the Settings dialog. When you open and close the tree, it is recorded as it is at
+exit.
 
-- 記録されるのは**画面で開いて見えていたもの**だけです。親を閉じてから終了したときは、
-  その中で開いていたフォルダーは記録されません（次回は親を開いた時点の形で始まります）。
-- 記録されるのは**この PC の中のフォルダー**だけです。クラウド（OneDrive・Google ドライブ
-  など）、SFTP・FTP などの接続先、圧縮ファイルの中、**ネットワーク上の共有（`\\サーバー\共有`・
-  ネットワークドライブ・WSL）** は、開いたままにしません。**起動しただけでサインインや接続、
-  WSL の起動が走るのを避ける**ためです。
-- 記録するのは 200 件までです。超えたぶんは深いものから落ちます。
-- 前回開いていたフォルダーが無くなっていたときは、その枝だけ開かずに始まります。
-- 「ドライブ」「ピン留め」などの**見出し**の開閉は、これとは別に前から記録しています。
+- Only what was **open and visible on screen** is recorded. If you close a parent and then quit, the
+  folders that were open inside it are not recorded (the next time starts in the form it had when the
+  parent was opened).
+- Only **folders inside this PC** are recorded. The cloud (OneDrive, Google Drive and the like),
+  connection targets such as SFTP and FTP, the inside of archives, and **shares on the network
+  (`\\server\share`, network drives, WSL)** are not kept open. This is to **avoid sign-in,
+  connection or starting WSL just because the app was launched**.
+- Up to 200 entries are recorded. Beyond that, the deeper ones are dropped first.
+- If a folder that was open last time is gone, only that branch starts without being opened.
+- The opening and closing of **headings** such as *Drives* and *Pinned* has been recorded separately
+  from this for some time.
 
-タブを切り替えたときは、ツリーは開いたままです（ツリーは全タブで共通です）。
+When you switch tabs, the tree stays open (the tree is shared by all tabs).
 
-### 起動したときに開く場所
+### Where to open at startup
 
 ```toml
 [window]
-startup_location = "folder"   # "restore"（既定）/ "folder" / "home"
-startup_folder = "D:\\work"   # startup_location = "folder" のときの行き先
+startup_location = "folder"   # "restore" (default) / "folder" / "home"
+startup_folder = "D:\\work"   # the destination when startup_location = "folder"
 ```
 
-起動したときにどこを開くかを選べます。
+You can choose where to open at startup.
 
-| 設定 | 開く場所 |
+| Setting | Where it opens |
 | --- | --- |
-| `"restore"`（既定） | 前回終了したときのペインとタブをそのまま開きます |
-| `"folder"` | `startup_folder` に書いたフォルダーを 1 つだけ開きます |
-| `"home"` | ホーム（ドライブとピン留めのカードが並ぶ画面）を開きます |
+| `"restore"` (default) | Opens the panes and tabs as they were when you last quit |
+| `"folder"` | Opens only the one folder written in `startup_folder` |
+| `"home"` | Opens Home (the screen where cards for drives and Pinned are lined up) |
 
-**既定は「前回の続き」**で、今までどおりの動きです。決まった場所から始めたい人だけ変えて
-ください。設定ダイアログの「全般 › 起動」から選べます（`startup_folder` は「参照...」で
-選べます）。
+**The default is "continue from last time"**, which is the same behavior as before. Change it only if
+you want to start from a fixed place. You can choose it from *General > Startup* in the Settings
+dialog (`startup_folder` can be chosen with "Browse...").
 
-- 「決まったフォルダー」と「ホーム」は、**2 画面分割のときは左右とも同じ場所**を開きます。
-  2 画面分割そのものや、ツリー・ツールバーの表示は、どの設定でも前回のまま復元されます。
-- 書いたフォルダーが見つからないときは `C:\` を開きます。
-- 圧縮ファイルを書くと、その**中身**を開きます（アドレスバーに書いたときと同じです）。
-- どの設定でも、終了時のタブは記録し続けます。「前回の続き」へ戻せば、そこから再開できます。
-- フォルダーを指定して NextFiler を起動したとき（エクスプローラーの「ここで開く」など）は、
-  その場所が優先されます。
+- "Fixed folder" and "Home" open **the same place in both panes when in dual pane**. Dual pane itself,
+  and the display of the tree and toolbar, are restored as last time under any setting.
+- If the written folder cannot be found, `C:\` is opened.
+- If you write an archive, its **contents** are opened (the same as when you write it in the address
+  bar).
+- Under any setting, the tabs at exit continue to be recorded. If you go back to "continue from last
+  time", you can resume from there.
+- When you start NextFiler with a folder specified (such as Explorer's "open here"), that place takes
+  priority.
 
-### 新しいタブの開き方・タブを閉じたあとの動き
+### How new tabs open and what happens after closing a tab
 
 ```toml
 [window]
-new_tab_location = "current"       # "current"（既定）/ "home"。新しいタブで最初に開く場所
-new_tab_find_existing = "never"    # "never"（既定）/ "pane"
-new_tab_position = "end"           # "end"（既定）/ "adjacent"
-close_tab_focus = "right"          # "right"（既定）/ "left" / "first" / "last" / "recent"
+new_tab_location = "current"       # "current" (default) / "home". Where a new tab first opens
+new_tab_find_existing = "never"    # "never" (default) / "pane"
+new_tab_position = "end"           # "end" (default) / "adjacent"
+close_tab_focus = "right"          # "right" (default) / "left" / "first" / "last" / "recent"
 ```
 
-- **`new_tab_location`** … 新しいタブを開いたときの最初の表示です。`"current"` は今開いている
-  フォルダー、`"home"` はホーム画面です。
-- **`new_tab_find_existing`** … 「新しいタブで開く」で、同じ場所のタブがすでにあるときの動きです。
-  `"never"` は常に新しいタブを作ります。`"pane"` はそのペインのタブから同じ場所のタブを探して、
-  あればそれへ切り替えます。
-- **`new_tab_position`** … 新しいタブを並べる位置です。`"end"` はタブ列の末尾、`"adjacent"` は
-  アクティブなタブの右隣です。起動時のタブの復元には効きません（前回の並びをそのまま戻します）。
-- **`close_tab_focus`** … アクティブなタブを閉じたあとにアクティブにするタブです。`"right"`
-  （右のタブ）/ `"left"`（左のタブ）/ `"first"`（先頭）/ `"last"`（末尾）/ `"recent"`
-  （直前にアクティブだったタブ）。
+- **`new_tab_location`** … What is shown first when you open a new tab. `"current"` is the folder now
+  open, and `"home"` is the Home screen.
+- **`new_tab_find_existing`** … The behavior of "open in a new tab" when there is already a tab for
+  the same place. `"never"` always creates a new tab. `"pane"` looks for a tab with the same place
+  among the tabs of that pane, and switches to it if there is one.
+- **`new_tab_position`** … Where a new tab is placed. `"end"` is the end of the tab strip, and
+  `"adjacent"` is right of the active tab. It does not apply to restoring tabs at startup (the
+  previous order is restored as it was).
+- **`close_tab_focus`** … The tab to make active after the active tab is closed. `"right"` (the tab
+  on the right) / `"left"` (the tab on the left) / `"first"` (the first) / `"last"` (the last) /
+  `"recent"` (the tab that was active just before).
 
-書かない項目と、知らない綴りは既定として読みます。設定ダイアログの「移動 › タブ」からも変えられます。
+Items you do not write, and unknown spellings, are read as the default. You can also change it from
+*Navigation > Tabs* in the Settings dialog.
 
-### フォルダーのエイリアス
+### Folder aliases
 
-登録フォルダーに短い呼び名（エイリアス）を付けると、アドレス欄や移動先ダイアログ（`L`）で
-`/呼び名` と打つだけでそのフォルダーへ移動できます。コピー / 移動などの宛先にも使えます。
+If you give a bookmark a short name (alias), you can move to that folder just by typing `/name` in the
+address bar or the move-to dialog (`L`). It can also be used as the destination of copy / move and the
+like.
 
 ```toml
 registered_folders = [
@@ -471,483 +509,529 @@ registered_folders = [
 ]
 ```
 
-設定ダイアログの「移動 › 登録フォルダー」で一覧から行を選び、「エイリアス:」欄に呼び名を入れます
-（欄から離れるか「OK」を押すと反映されます）。一覧には ` /docs` のように添えて表示されます。
+In *Navigation > Bookmarks* in the Settings dialog, select a row from the list and enter the name in
+the "Alias:" field (it takes effect when you leave the field or press "OK"). In the list it is shown
+with ` /docs` appended.
 
-`cascade = true` を付けた登録フォルダーは、コマンド `copy-to-folder-menu` / `move-to-folder-menu`
-（登録フォルダーの階層から選んでコピー / 移動）のメニューで、配下のフォルダーがサブメニューとして
-展開されます。既定は `false`（展開しない）で、設定ダイアログの同じページの「階層メニューで展開」からも
-切り替えられます。
+For a bookmark with `cascade = true`, the folders under it expand as submenus in the menus of the
+commands `copy-to-folder-menu` / `move-to-folder-menu` (choose from the hierarchy of bookmarks to
+copy / move). The default is `false` (do not expand), and you can also switch it from "Expand as
+cascading menu" on the same page of the Settings dialog.
 
-| 打つもの | 行き先 |
+| What you type | Where it goes |
 | --- | --- |
-| `/docs` | `alias` が `docs` の登録フォルダー |
-| `/docs\2025` | その下の `2025` フォルダー（`\` でも `/` でも区切れます） |
-| `/home` `/desktop` `/documents` `/downloads` `/music` `/pictures` `/videos` | ホーム・デスクトップ・ドキュメント・ダウンロード・ミュージック・ピクチャ・ビデオ |
-| `~` | ホームフォルダー（`~\Documents` のように続けられます） |
-| `/$USB` | ボリュームラベルが `USB` のドライブ（`/$USB\photos` のように続けられます） |
+| `/docs` | The bookmark whose `alias` is `docs` |
+| `/docs\2025` | The `2025` folder under it (you can separate with either `\` or `/`) |
+| `/home` `/desktop` `/documents` `/downloads` `/music` `/pictures` `/videos` | Home, Desktop, Documents, Downloads, Music, Pictures, Videos |
+| `~` | The home folder (you can continue it, like `~\Documents`) |
+| `/$USB` | The drive whose volume label is `USB` (you can continue it, like `/$USB\photos`) |
 
-- 大文字と小文字は区別しません。
-- 呼び名に使えるのは、空白・`\` `/` `:` を含まない 64 文字までの文字列です（日本語も使えます）。
-  先頭を `$` や `~` にすることはできません。ほかの登録フォルダーと同じ呼び名（大文字小文字違いも）は
-  付けられません。使えない綴りを打つと、欄にその理由がバルーンで出ます。
-- 登録フォルダーの呼び名は、上の内蔵の名前（`/downloads` など）より優先されます。同じ名前を付ければ
-  内蔵の行き先を差し替えられます。
-- どの呼び名にも当たらない `/foo` は、従来どおり今のドライブの直下の `foo` として扱われます。
-  呼び名（内蔵の名前を含む）と同じ綴りのフォルダーをドライブの直下で指したいときは、`\home\work` の
-  ように `\` で始めてください（`/home/work` はホームフォルダーの下を指します）。
-- `/$ラベル` で引けるのは、**このパソコンに接続されたドライブ**（内蔵・USB・光学ドライブなど）です。
-  **ネットワークドライブのラベルでは引けません**（共有先へ問い合わせるとアプリが長く止まることがあるため）。
-  `subst` で割り当てたドライブも対象外です。ラベルに当たるドライブが無いときや複数あるときは、
-  その旨のメッセージが出て移動しません。ディスクの入った光学ドライブや省電力で止まっている USB の
-  ハードディスクがあると、回転が始まるまで数秒待つことがあります。
-- Google Drive や Box など、クラウドの登録フォルダーのエイリアスには、`/呼び名` までは使えますが
-  `\` に続けて下のフォルダーを指定することはできません（メッセージが出ます）。
-- 使えるのは、アドレス欄に打って `Enter` を押したとき、移動先ダイアログ（`L`）、そしてコピー / 移動・
-  展開・リンク作成の宛先ダイアログです。どれも `/docs\` まで打つと、その下のフォルダー名の候補も
-  出ます（`/$ラベル` の候補は出ません）。
-- 宛先ダイアログでは、どの呼び名にも当たらない `/foo`（とホームを決められないときの `~`）は
-  ドライブの直下として扱わず、メッセージを出してコピー / 移動などを始めません。存在しない宛先は
-  自動で作られるため、打ち間違いで思わぬ場所にフォルダーができるのを防ぐためです。ドライブの直下を
-  宛先にしたいときは `\foo` のように `\` で始めてください。宛先でも内蔵の名前は優先されるので、
-  `/home/work` はホームフォルダーの下（無ければそこに作られます）を指します。
+- Case is not distinguished.
+- A name can be a string of up to 64 characters that contains no space and none of `\` `/` `:` (non-English
+  characters such as Japanese can also be used). It cannot start with `$` or `~`. You cannot give the
+  same name as another bookmark (including a difference only in case). If you type a spelling that
+  cannot be used, the reason is shown in a balloon on the field.
+- A bookmark's name takes priority over the built-in names above (such as `/downloads`). If you give
+  the same name, you can replace the built-in destination.
+- A `/foo` that matches no name is treated, as before, as `foo` directly under the current drive. If
+  you want to point to a folder with the same spelling as a name (including built-in names) directly
+  under the drive, start with `\`, like `\home\work` (`/home/work` points under the home folder).
+- What `/$label` can look up is **drives connected to this computer** (internal, USB, optical drives
+  and so on). **It cannot look up by the label of a network drive** (because asking the share can make
+  the app stall for a long time). Drives assigned with `subst` are also excluded. When no drive
+  matches the label, or several do, a message to that effect appears and it does not move. If there is
+  an optical drive with a disc or a USB hard disk stopped for power saving, you may wait a few seconds
+  until it starts spinning.
+- For the alias of a cloud bookmark such as Google Drive or Box, you can use it up to `/name`, but you
+  cannot follow it with `\` to specify a folder below (a message appears).
+- It can be used when you type in the address bar and press `Enter`, in the move-to dialog (`L`), and
+  in the destination dialogs of copy / move, extract and link creation. In all of them, if you type
+  up to `/docs\`, candidates for the folder names under it also appear (candidates for `/$label` do
+  not appear).
+- In a destination dialog, a `/foo` that matches no name (and `~` when the home cannot be determined)
+  is not treated as directly under the drive; a message appears and the copy / move and the like do
+  not start. This is because a destination that does not exist is created automatically, and this
+  prevents a typo from creating a folder in an unexpected place. If you want a place directly under a
+  drive as the destination, start with `\`, like `\foo`. Built-in names also take priority in a
+  destination, so `/home/work` points under the home folder (and is created there if it does not
+  exist).
 
-### コピー / 移動したときのアクセス許可
-
-```toml
-[file_operations]
-copy_acl = "inherit"   # "inherit"（既定）/ "preserve"
-move_acl = "keep"      # "keep"（既定）/ "reinherit"
-```
-
-**既定のままなら Windows とまったく同じ扱い**です。エクスプローラーでコピー / 移動したときと
-同じことが起きます。
-
-- コピーした先のファイルは、**運び先のフォルダーから受け継ぐアクセス許可だけ**を持ちます。元の
-  ファイルに個別に付けたアクセス許可や、「継承を無効にする」設定は引き継がれません。そのため
-  **人に見せたくないフォルダーを共有フォルダーへコピーすると、その時点で共有側の権限で中身が
-  読めるようになります**。
-- 同じドライブの中で移動したファイルは、**個別に付けたアクセス許可と「継承を無効にする」設定を
-  そのまま持っていきます**。そのため**共有フォルダーへ移しても、共有側の権限は付いてきません**。
-
-どちらの向きにも困ることがあるので、設定で打ち消せます。
-
-- `copy_acl = "preserve"`: コピー元のアクセス許可を持ち込みます。人に見せたくないフォルダーを
-  コピーしても、中身が読めるようにはなりません。
-- `move_acl = "reinherit"`: 移動先フォルダーのアクセス許可を継承し直します（移動したあとに
-  プロパティで「継承を有効にする」を押すのと同じ状態）。
-
-設定ダイアログの「ファイル操作 › アクセス権」からも選べます。効くのは**同じドライブのローカルフォルダーの
-あいだだけ**で、クラウドやネットワーク上の場所では無視されます。書き換えるのは運んだ項目そのもの
-で、その中のファイル 1 つずつには個別のアクセス許可を付けません（中のファイルは運んだ項目から
-受け継ぎます）。同じ名前のファイルを上書きしたときは、そこにあったアクセス許可を書き換えません。
-
-移動でアクセス許可を書き換えたときは、**元に戻す（Ctrl+Z）でアクセス許可も元に戻ります**。
-
-### コピー / 移動したフォルダーの更新日時
+### Access permissions on copy / move
 
 ```toml
 [file_operations]
-preserve_dir_timestamps = true   # 既定は false
+copy_acl = "inherit"   # "inherit" (default) / "preserve"
+move_acl = "keep"      # "keep" (default) / "reinherit"
 ```
 
-フォルダーをコピーすると、**運び先にできたフォルダーの更新日時は「中身を書き込んだ時刻」**に
-なります。ファイルの更新日時はそのまま運ばれるのに、フォルダーだけ今の日時に変わってしまう、
-という状態です。バックアップや世代の保管でフォルダーの日付を残したいときに困ります。
+**With the defaults, it is handled exactly like Windows.** The same thing happens as when you
+copy / move in Explorer.
 
-`true` にすると、運んだフォルダーの更新日時をコピー元・移動元と同じ日時に戻します。入れ子の
-フォルダーもすべて対象です。
+- A copied file has **only the access permissions inherited from the destination folder**. Permissions
+  set individually on the original file, and the "disable inheritance" setting, are not carried over.
+  So **if you copy a folder you do not want others to see into a shared folder, its contents become
+  readable with the shared side's permissions at that moment**.
+- A file moved within the same drive **keeps its individually set access permissions and the "disable
+  inheritance" setting as they are**. So **even if you move it into a shared folder, the shared side's
+  permissions do not come along**.
 
-- **既にあるフォルダーへ混ぜて運んだときは、そのフォルダー自身の更新日時も出所の日時になります。**
-  既定を `false`（オフ）にしてあるのはこのためで、選んだときだけ書き換えます。
-- 作成日時とアクセス日時は変えません。ファイルの扱いと同じです。
-- 同じドライブの中の移動は、Windows がもともと日時ごと動かすので、この設定に関係なく保たれます。
-- クラウドや接続先（Google Drive など）では、**その場所が日時の変更に対応している場合だけ**
-  反映されます。対応していない場所では何も起きません（エラーにもなりません）。
-- **同じクラウドの中だけで完結するコピー**（たとえば Google ドライブの中で別のフォルダーへ運ぶ）
-  でも、Google ドライブなら反映されます。同じクラウドの中の移動は、フォルダーがそのまま動く
-  ので元から日時が変わりません。
-- フォルダーの同期と、複製（同じ場所へのコピー）には効きません。
+Either direction can be a problem, so you can override it with settings.
 
-設定ダイアログの「ファイル操作 › タイムスタンプ」からも切り替えられます。
+- `copy_acl = "preserve"`: Brings in the access permissions of the copy source. Even if you copy a
+  folder you do not want others to see, its contents do not become readable.
+- `move_acl = "reinherit"`: Re-inherits the access permissions of the destination folder (the same
+  state as pressing "enable inheritance" in the properties after moving).
 
-なお、**ファイルの更新日時にはこの設定は要りません**。パソコンの中でのコピーはもともと
-更新日時ごと運ばれますし、クラウド・書庫・接続先からパソコンへコピーしたときも引き継がれます。
-ただしフォルダーと同様、運び先が日時の変更に対応していない場所（Amazon S3・OneDrive・
-SharePoint・Dropbox・WebDAV・Seafile・MEGA・WPD）へ運んだときは、運び先の更新日時はコピーした時刻になります。
-日時の変更に対応している場所（パソコンの中・Google ドライブ・Box・pCloud・SFTP・FTP・ZIP 書庫の中）では、運び先の
-更新日時を運び元と同じ日時に揃えます。ただし **FTP は日時を変える命令に対応していないサーバーが
-あり**、そのときは運んだ時刻のまま残ります（エラーにはならず、コピー自体は成功します）。
-同じクラウドの中だけで完結するコピー・移動（たとえば Google ドライブの中で別のフォルダーへ
-運ぶ）は、そのサービスの動作しだいです。
+You can also choose it from *File operations > Permissions* in the Settings dialog. It applies **only
+between local folders on the same drive**, and is ignored in the cloud and in network locations. What
+is rewritten is the carried item itself; individual permissions are not set on each file inside it
+(the files inside inherit from the carried item). When you overwrite a file with the same name, the
+access permissions that were there are not rewritten.
 
-### 関係のないドライブどうしの操作を同時に実行する
+When a move rewrote the access permissions, **Undo (Ctrl+Z) also restores the access permissions**.
+
+### Modified time of copied / moved folders
 
 ```toml
 [file_operations]
-parallel_transfers = true   # 既定は false
+preserve_dir_timestamps = true   # default false
 ```
 
-コピー・移動・複製・圧縮・展開は、既定では 1 件ずつ順番に実行されます。この設定をオンにすると、
-出所も宛先も互いに別のドライブ（またはネットワーク共有・クラウドのアカウント）にある操作どうしを
-同時に走らせるようになります。同じドライブに触れる操作は、この設定に関係なく今までどおり
-順番に実行されます。
+When you copy a folder, **the modified time of the folder created at the destination becomes "the time
+its contents were written"**. This is a state where a file's modified time is carried over as it is,
+but only the folder changes to the current time. It is a problem when you want to keep the folder's
+date in backups or archival of generations.
 
-SSD どうしの組み合わせやネットワーク越しの転送では、同時に走らせることで体感の速度が上がる
-ことがあります。一方、**回転式のハードディスク（HDD）が関わる操作を同時に走らせると、読み書き
-ヘッドの移動が増えてかえって遅くなる**ことがあります。NAS や外付けドライブが内部で HDD を
-使っているか SSD を使っているかをアプリ側から判別する手段が無いため、**既定はオフ**にしてあり、
-速くなると分かっている環境の利用者だけがオンにしてください。
+With `true`, the modified time of the carried folder is set back to the same time as the copy source /
+move source. Nested folders are all included.
 
-設定ダイアログの「ジョブ › 並列実行」からも切り替えられます。
+- **When you carry into an existing folder and merge, that folder's own modified time also becomes
+  the source's time.** This is why the default is `false` (off), and it rewrites only when you choose
+  it.
+- The created time and the access time are not changed. The same as for files.
+- A move within the same drive moves the times along with it in Windows to begin with, so they are
+  kept regardless of this setting.
+- On the cloud and on connection targets (such as Google Drive), it is reflected **only where that
+  location supports changing timestamps**. Where it is not supported, nothing happens (and it is not
+  an error either).
+- Even for a **copy that completes within the same cloud** (for example, carrying to another folder
+  inside Google Drive), it is reflected on Google Drive. A move within the same cloud moves the folder
+  as it is, so the time does not change in the first place.
+- It does not apply to folder sync and duplication (copy to the same place).
 
-### コピーした後で中身を照合する（検証）
+You can also switch it from *File operations > Timestamps* in the Settings dialog.
+
+Note that **this setting is not needed for a file's modified time**. A copy within the PC carries the
+modified time along to begin with, and it is also carried over when you copy from the cloud, an
+archive or a connection target to the PC. However, as with folders, when you carry to one of the
+locations that do not support changing timestamps (Amazon S3, OneDrive, SharePoint, Dropbox, WebDAV,
+Seafile, MEGA, and WPD), the modified time at the destination becomes the time of the copy. At the
+locations that support changing timestamps (this PC, Google Drive, Box, pCloud, SFTP, FTP, and inside
+a ZIP archive), the destination's modified time is set to the same time as the source. However, **some FTP servers do
+not support the command that changes times**, and in that case the time stays as the time it was
+carried (it does not become an error, and the copy itself succeeds). Copies and moves that complete
+only within the same cloud (for example, carrying to another folder inside Google Drive) depend on
+that service's behavior.
+
+### Running operations between unrelated drives at the same time
 
 ```toml
 [file_operations]
-verify_after_copy = true   # 既定は false
+parallel_transfers = true   # default false
 ```
 
-オンにすると、コピーが終わった後で、コピー元とコピー先のファイルを読み直して中身が同じかを
-確かめます（SHA-256 で照合します）。大切なデータや、USB メモリ・外付けドライブ・NAS への
-コピーで「ちゃんと書けたか」を確かめたいときに使います。
+Copy, move, duplicate, compress and extract run one at a time, in order, by default. When you turn
+this setting on, operations whose source and destination are on different drives (or network shares,
+or cloud accounts) from each other run at the same time. Operations that touch the same drive still
+run in order as before, regardless of this setting.
 
-- 一致しなかったファイル、読めずに確かめられなかったファイルは、コピーが終わったときに出る
-  一覧に理由つきで並びます。一覧から選んで、もう一度コピーできます。
-- パソコンの中のドライブへのコピーでは、Windows が覚えている内容ではなく、ドライブに実際に
-  書かれた内容を読み直します。
-- 読み直すぶん、コピーにかかる時間はおおむね倍近くになります。そのため既定はオフです。
-- コピーの宛先を入力するダイアログの「コピー後に検証する」で、1 回ごとにオン・オフを切り替え
-  られます。この設定はそのチェックの初期値です。ドラッグ＆ドロップや貼り付けでのコピーには
-  この設定がそのまま効きます。
-- 複製・フォルダーの同期・展開は対象外です。移動は次の節の設定で決まります。
-- 同じクラウドの中だけで完結するコピー（たとえば OneDrive の中で別のフォルダーへ運ぶ）は、
-  クラウドの中で複製されるため検証できません。その項目は一覧に「未検証」として並びます。
+Between SSDs, or for transfers over a network, running them at the same time can make it feel faster.
+On the other hand, **running operations that involve a spinning hard disk (HDD) at the same time can
+increase read/write head movement and make things slower instead**. The app has no way to tell whether
+a NAS or an external drive uses an HDD or an SSD inside, so **the default is off**; turn it on only if
+you are in an environment you know will get faster.
 
-### 移動で出所を消す前に中身を照合する（検証）
+You can also switch it from *Jobs > Parallel execution* in the Settings dialog.
+
+### Verify contents after copying (verification)
 
 ```toml
 [file_operations]
-verify_after_move = true   # 既定は false
+verify_after_copy = true   # default false
 ```
 
-オンにすると、ドライブやクラウドをまたぐ移動で、コピー元を消す前にコピー元とコピー先を読み直して
-中身が同じかを確かめます（SHA-256 で照合します）。**一致した項目だけ**コピー元を削除し、一致
-しなかった項目・確かめられなかった項目はコピー元を残します。
+When turned on, after a copy finishes, the source and destination files are read again to check that
+their contents are the same (compared by SHA-256). Use it when you want to check that the data "was
+really written", for important data, or for copies to a USB stick, an external drive or a NAS.
 
-- 同じドライブの中の移動は、中身を書き直さずに名前や場所だけを付け替えるので、照合しません。
-- フォルダーの中の 1 ファイルでも一致しなかったり確かめられなかったりしたら、**そのフォルダー全体の
-  コピー元を残します**。残した項目は、移動が終わったときに出る一覧に「出所を残しました」と並びます。
-- ドライブをまたぐ移動（C: から D:、パソコンから NAS など）は、コピーして照合してから、コピー元を
-  ごみ箱へ送る流れになります。コピー元のドライブの空き容量は、ごみ箱を空にするまで戻りません。
-- コピー元を残した項目があるときは、その移動を取り消し（Undo）の対象にしません（コピー元も残って
-  いる中途半端な状態のため）。
-- 読み直すぶん、移動にかかる時間は増えます。そのため既定はオフです。
-- 移動の宛先を入力するダイアログの「出所を消す前に検証する」で、1 回ごとにオン・オフを切り替え
-  られます。この設定はそのチェックの初期値です。
-- 取り消し（Undo）の戻し転送は検証しません。
+- Files that did not match, and files that could not be read and so could not be checked, are listed
+  with reasons in the list shown when the copy finishes. You can select from the list and copy again.
+- For a copy to a drive in the PC, what was actually written to the drive is read back, not what
+  Windows remembers.
+- Because of the re-reading, copies take roughly twice as long. That is why the default is off.
+- With "Verify after copying" in the dialog where you enter the copy destination, you can turn it on
+  or off for each copy. This setting is the initial value of that check. For copies by drag and drop or
+  paste, this setting applies as it is.
+- Duplication, folder sync and extraction are not covered. Moves are decided by the setting in the
+  next section.
+- A copy that completes only within the same cloud (for example, carrying to another folder inside
+  OneDrive) is duplicated inside the cloud and cannot be verified. Such items are listed as "Not
+  verified (server-side copy)".
 
-設定ダイアログの「ファイル操作 › 検証」からも切り替えられます。
-
-### 終わったとき・応答を待つときに窓へ知らせる
+### Verify contents before deleting the source in a move (verification)
 
 ```toml
 [file_operations]
-attention_flash_taskbar = true       # 既定は false
-attention_restore_minimized = true   # 既定は false
+verify_after_move = true   # default false
 ```
 
-ファイル操作がすべて終わったとき、または上書きの確認や書庫のパスワードなど、操作の途中で
-こちらの応答を待つときに、窓へ注意を向けさせます。どちらも既定はオフです。
+When turned on, in a move across drives or the cloud, before the source is deleted, the source and
+destination are read again to check that their contents are the same (compared by SHA-256). **Only
+the items that matched** have their source deleted, and the source is kept for items that did not
+match or could not be checked.
 
-- `attention_flash_taskbar`：窓が前面に無いとき、タスクバーのボタンを点滅させます。窓を前面に
-  すると止まります。
-- `attention_restore_minimized`：窓が最小化されていたら、元のサイズへ戻します。
-- 窓ごとに判定します。内蔵コマンドの連続実行は、最後のステップが終わったときに知らせます。
+- A move within the same drive only reattaches names and locations without rewriting the contents, so
+  it is not compared.
+- If even one file in a folder did not match or could not be checked, **the source of that whole
+  folder is kept**. Kept items are listed in the list shown when the move finishes, as "Not verified
+  (source kept)" and the like.
+- A move across drives (from C: to D:, from the PC to a NAS and so on) copies, verifies, and then
+  sends the source to the Recycle Bin. The free space of the source drive does not come back until you
+  empty the Recycle Bin.
+- A move that has items whose source was kept is not made a target of Undo (because it is left in a
+  half-done state with the source also remaining).
+- Because of the re-reading, moves take longer. That is why the default is off.
+- With "Verify before deleting the source" in the dialog where you enter the move destination, you
+  can turn it on or off for each move. This setting is the initial value of that check.
+- The restoring transfer of Undo is not verified.
 
-設定ダイアログの「ジョブ › 注意喚起」からも切り替えられます。
+You can also switch it from *File operations > Verification* in the Settings dialog.
 
-### ごみ箱の無い場所で削除した項目を残す（仮想ごみ箱）
+### Notify the window when finished or waiting for a response
 
 ```toml
 [file_operations]
-virtual_trash_days = 7       # 既定は 7。0 で使わない（最大 3650）
-virtual_trash_max_mb = 1024  # 既定は 1024（1〜1048576）
+attention_flash_taskbar = true       # default false
+attention_restore_minimized = true   # default false
 ```
 
-ネットワーク共有・USB メモリなどのリムーバブルドライブ・SFTP / FTP・WebDAV・S3・USB でつないだスマホやカメラのように、
-Windows のごみ箱が使えない場所で削除（`Delete`）した項目を、NextFiler の隣の `virtual-trash`
-フォルダーへいったん退避します。退避した削除は取り消しで元に戻せます。
+When all file operations have finished, or when an operation is waiting for your response partway
+through, such as an overwrite confirmation or an archive password, this draws attention to the window.
+Both are off by default.
 
-- `virtual_trash_days`：退避した項目を残す日数です。期限を過ぎた分は、次に退避するときに消えます。
-  **`0` にすると仮想ごみ箱を使わず**、こうした場所での削除は以前どおり元に戻せない削除になります。
-- `virtual_trash_max_mb`：1 回の削除で退避できる合計の大きさ（MB。1 MB ＝ 1024 × 1024 バイト）です。超える削除は**何も消さずに
-  止まり**、`Shift+Delete`（元に戻せない削除）を案内します。
-- 変更は次の削除から効きます。すでに退避した項目は、仮想ごみ箱を使わない設定にした後でも戻せます。
+- `attention_flash_taskbar`: When the window is not in front, flashes the taskbar button. It stops when
+  you bring the window to the front.
+- `attention_restore_minimized`: If the window is minimized, restores it to its original size.
+- It is decided per window. For a chained run of built-in commands, it notifies you when the last step
+  finishes.
 
-設定ダイアログの「ファイル操作 › 仮想ごみ箱」からも変えられます。欄を空にすると既定値に戻ります。
+You can also switch it from *Jobs > Attention* in the Settings dialog.
 
-### 操作ログの保持件数
+### Keeping items deleted where there is no Recycle Bin (Virtual Trash)
 
 ```toml
 [file_operations]
-operation_log_max_entries = 1000  # 既定は 1000。0 で記録しない（最大 100000）
+virtual_trash_days = 7       # default 7. 0 = do not use (max 3650)
+virtual_trash_max_mb = 1024  # default 1024 (1 to 1048576)
 ```
 
-ファイル操作（コピー・移動・削除・改名・圧縮・展開・同期など。取り消しとやり直しも含みます）の記録を、
-NextFiler の隣の `operation_log.jsonl` に残す件数です。上限を超えると古い記録から消えます。
-**`0` にすると記録しません。**
+For network shares, removable drives such as USB sticks, SFTP / FTP, WebDAV, S3, and phones and
+cameras connected over USB — places where the Windows Recycle Bin cannot be used — an item you
+delete (`Delete`) is first set aside in the `virtual-trash` folder next to NextFiler. A set-aside
+deletion can be put back with Undo.
 
-- 記録にはフルパスが平文で入ります。共有する場合は注意してください。
-- シェルの右クリックメニューから実行した操作と、他のアプリが行った操作は載りません。
-- 設定のエクスポートには含まれません。
+- `virtual_trash_days`: The number of days to keep set-aside items. Items past the deadline are erased
+  the next time something is set aside. **With `0`, Virtual Trash is not used**, and deletion in such
+  places is an irreversible deletion, as before.
+- `virtual_trash_max_mb`: The total size that can be set aside in one deletion (in MB; 1 MB = 1024 ×
+  1024 bytes). A deletion that exceeds it **stops without deleting anything** and points you to
+  `Shift+Delete` (the irreversible deletion).
+- Changes take effect from the next deletion. Items already set aside can be restored even after you
+  turn Virtual Trash off.
 
-### 階層を畳んで運ぶときの区切り文字
+You can also change it from *File operations > Virtual Trash* in the Settings dialog. Emptying a field
+returns it to the default value.
+
+### Number of operation log entries to keep
 
 ```toml
 [file_operations]
-flatten_separator = "_"   # 空欄なら "_"
+operation_log_max_entries = 1000  # default 1000. 0 = do not record (max 100000)
 ```
 
-「階層を畳んでコピー」「階層を畳んで移動」は、検索結果のように**あちこちに散らばった
-ファイル**を 1 つのフォルダーへまとめて運ぶコマンドです。このとき、元のフォルダー名を
-ファイル名の頭に付けて区別します。`C:\写真` を検索した結果の `2024\01\IMG_001.jpg` と
-`2024\02\IMG_001.jpg` を運ぶと、運び先には `2024_01_IMG_001.jpg` と `2024_02_IMG_001.jpg` が
-並びます。つなぎに使う文字がこの設定です。
+This is the number of records of file operations (copy, move, delete, rename, compress, extract, sync
+and so on, including Undo and Redo) to keep in `operation_log.jsonl` next to NextFiler. When the limit
+is exceeded, the oldest records are erased first. **With `0`, nothing is recorded.**
 
-**フォルダーを選ぶと、その中を全部降りて集めます。** 普通のフォルダーを開いた状態で写真の入った
-フォルダー `写真2024` をマークして運ぶと、その配下にあるファイルが 1 つずつ運び先の直下に並び、
-名前は `写真2024_01_IMG_001.jpg` のようになります（フォルダー名 → 中の階層 → ファイル名の順に
-つなぎます）。運び先にフォルダーは作られません。中身が空のフォルダーは運び先に現れません。
+- Full paths are recorded in plain text. Be careful if you share it.
+- Operations run from the shell's right-click menu, and operations done by other apps, are not
+  included.
+- It is not included in the export of settings.
 
-- **ファイル名に使える 1 文字**を指定してください。`\ / : * ? " < > |` や 2 文字以上を書くと、
-  既定の `_` に戻ります。
-- 元のフォルダーが分からない一覧（普通のフォルダー・ピン留め・タグ）で**ファイル**を選んだ
-  ときは、名前は変わりません。畳む階層が無いためです（フォルダーを選んだときは上のとおり
-  中を降ります）。
-- 「階層を畳んで移動」で**空になったフォルダーは消えます**。運び終えたあとに、選んだフォルダーと
-  その中のフォルダーを「空のときだけ消す」形で片付けるので、運べなかったファイルやスキップした
-  ファイルが残っているフォルダーはそのまま残ります。Google Drive・Dropbox・OneDrive・SharePoint・
-  WebDAV・Seafile・MEGA では「空のときだけ消す」削除が無いためフォルダーが残ります。要らなく
-  なったフォルダーは自分で削除してください。
-- 「階層を畳んで移動」は取り消せます。ファイルは元の階層の元の名前へ戻り、消えたフォルダーは
-  戻すときに作り直されます（中身が空だったフォルダーは戻りません）。検索結果やタグの一覧から
-  フォルダーを選んだときは、元の階層を組めないので取り消せません。「階層を畳んでコピー」は
-  常に取り消せます。
-- 中身を**1 段だけ・名前を変えずに**引き上げたいときは、コマンドパレットの「フォルダーの中身を
-  引き上げ」（`lift-contents`）か、フォルダーの右クリックメニューを使ってください。中身が
-  親フォルダーへ移動し、空になったフォルダーは消えます（Google Drive・Dropbox・OneDrive・
-  SharePoint・WebDAV・Seafile・MEGA など消せない場所では残ります）。実行前に必ず確認が出ます。
-  取り消せます。
-
-### 更新日時の許容誤差
+### Separator when carrying with folders flattened
 
 ```toml
 [file_operations]
-timestamp_tolerance_secs = 2   # 空欄なら 2。0 で厳密に比べる
+flatten_separator = "_"   # if empty, "_"
 ```
 
-USB メモリ（FAT / exFAT）や書庫の中は、更新日時を **2 秒きざみでしか持てません**。クラウドとの
-やり取りでも秒未満が丸められます。そのため、まったく同じファイルでも往復させただけで日時が
-少しずれ、**中身は同じなのに毎回「新しい」と出てしまいます**。
+"Copy Flattening Folders" and "Move Flattening Folders" are commands that gather **files scattered
+around**, as in search results, and carry them into one folder. In doing so, the original folder names
+are put at the head of the file names to tell them apart. If you carry `2024\01\IMG_001.jpg` and
+`2024\02\IMG_001.jpg` from a search of `C:\Photos`, `2024_01_IMG_001.jpg` and `2024_02_IMG_001.jpg`
+line up at the destination. This setting is the character used to join them.
 
-この設定は「差がこの秒数以内なら同じ日時とみなす」しきい値です。既定は 2 秒で、`0` と書くと
-1 秒未満の差も見分けます。
+**When you select a folder, everything inside it is descended into and gathered.** If, with an
+ordinary folder open, you mark the folder `Photos2024` that holds photos and carry it, the files under
+it line up one by one directly in the destination, with names like `Photos2024_01_IMG_001.jpg` (joined
+in the order folder name → hierarchy inside → file name). No folders are created at the destination.
+A folder whose contents are empty does not appear at the destination.
 
-効くのは次の 3 か所です。
+- Specify **one character that can be used in file names**. If you write `\ / : * ? " < > |` or two or
+  more characters, it goes back to the default `_`.
+- When you select a **file** in a list where the original folder is unknown (an ordinary folder,
+  Pinned, tags), the name does not change, because there is no hierarchy to flatten (when you select a
+  folder, it descends into it as above).
+- **Folders that became empty are deleted** by "Move Flattening Folders". After carrying, it tidies
+  the selected folder and the folders inside it in an "delete only if empty" way, so a folder where a
+  file that could not be carried or was skipped remains stays as it is. On Google Drive, Dropbox,
+  OneDrive, SharePoint, WebDAV, Seafile and MEGA there is no "delete only if empty" deletion, so the
+  folders remain. Delete the folders you no longer need yourself.
+- "Move Flattening Folders" can be undone. Files go back to their original hierarchy under their
+  original names, and folders that disappeared are recreated when restoring (folders whose contents
+  were empty do not come back). When you select a folder from search results or a tag list, the
+  original hierarchy cannot be assembled, so it cannot be undone. "Copy Flattening Folders" can always
+  be undone.
+- To pull up the contents **by one level only, without changing names**, use "Lift Folder Contents"
+  (`lift-contents`) in the command palette, or the folder's right-click menu. The contents move to the
+  parent folder, and the folder that became empty is deleted (it remains in places where it cannot be
+  deleted, such as Google Drive, Dropbox, OneDrive, SharePoint, WebDAV, Seafile and MEGA). A
+  confirmation always appears before it runs. It can be undone.
 
-- **フォルダー比較でマーク**の「逆ペインより新しい」
-- **フォルダーの同期**で差分と見なすかどうか
-- **上書き確認ダイアログ**で更新日時の行に付く「（新しい）」の印
-
-- 夏時間で 1 時間ずれる場所を扱うなら `3600` と書けます。上限は 86400（1 日）です。
-- ちょうど許容誤差ぶんの差は「同じ日時」です（2 秒なら、ちょうど 2 秒差までが同じ）。
-- **無人モードの「新しい方を残す」には効きません。** パソコンの中のコピー / 移動は Windows に
-  任せており、そこでは日時を比べるのも Windows なので許容誤差を渡せません。クラウドや接続先だけ
-  緩めると、同じ設定・同じ操作でも運び先の種類で結果が変わってしまうため、揃えて厳密なままに
-  してあります。
-- **パソコンの中どうしのコピー / 移動では、上書き確認は Windows 標準のダイアログ**が出ます。
-  そちらの表示は NextFiler が作っていないので、3 つ目の効果（「新しい」の印）は現れません。
-- 変わるのは**表示と差分の判定だけ**で、何が上書きされるかは変わりません。
-
-設定ダイアログの「ファイル操作 › タイムスタンプ」からも変えられます。
-
-### 貼り付けで作るファイルの名前（スマートペースト）
+### Tolerance for modified times
 
 ```toml
 [file_operations]
-paste_name_format = "clip_%Y%m%d_%H%M%S"   # 既定
+timestamp_tolerance_secs = 2   # if empty, 2. 0 compares strictly
 ```
 
-クリップボードにファイルが無く、テキストか画像だけが入っているとき、「クリップボードから貼り付け」で
-そこから新しいファイルを作ります（テキストは `.txt`、画像は `.png`）。そのファイル名（拡張子を除く
-部分）の書式です。`%Y` `%m` `%d` `%H` `%M` `%S` などの日時の書式が使えます。
+USB sticks (FAT / exFAT) and the inside of archives can hold modified times **only in 2-second steps**.
+Exchanges with the cloud also round off the sub-second part. As a result, even for exactly the same
+file, just going back and forth shifts the time slightly, and **even though the contents are the same,
+it shows "newer" every time**.
 
-例: `paste_name_format = "memo_%Y-%m-%d"` なら `memo_2026-10-18.txt` ができます。
+This setting is a threshold: "if the difference is within this many seconds, treat the times as the
+same". The default is 2 seconds, and writing `0` distinguishes even a difference under 1 second.
 
-- 同じ名前がすでにあれば、`memo_2026-10-18 (2).txt` のように番号を付けて残します。
-- 書式が正しくないとき、`:` を含むなどファイル名に使えない結果になるとき、空になるときは、
-  既定の書式を使います。
-- 貼り付けられる先は、パソコンの中のフォルダーだけです。
+It applies in the following 3 places.
 
-### クリップボード履歴の世代数
+- "Newer than the opposite pane" in **Mark by folder comparison**
+- Whether **folder sync** regards something as a difference
+- The "(newer)" mark added to the modified-time row of the **overwrite confirmation dialog**
+
+- If you deal with places that shift by 1 hour because of daylight saving time, you can write `3600`.
+  The upper limit is 86400 (1 day).
+- A difference of exactly the tolerance is "the same time" (with 2 seconds, up to exactly a 2-second
+  difference is the same).
+- **It does not apply to "keep the newer one" of unattended mode.** Copy / move within the PC is left
+  to Windows, and there Windows also compares the times, so the tolerance cannot be passed. If only the
+  cloud and connection targets were loosened, the result would change with the kind of destination even
+  with the same setting and the same operation, so they are all kept strict.
+- **For copy / move between locations in the PC, the overwrite confirmation is the standard Windows
+  dialog.** NextFiler does not make that display, so the 3rd effect (the "newer" mark) does not appear.
+- What changes is **only the display and the judgment of differences**; what gets overwritten does not
+  change.
+
+You can also change it from *File operations > Timestamps* in the Settings dialog.
+
+### Name of the file created by pasting (smart paste)
 
 ```toml
 [file_operations]
-clipboard_history_size = 15   # 既定
+paste_name_format = "clip_%Y%m%d_%H%M%S"   # default
 ```
 
-「クリップボード履歴から貼り付け」で選べる世代数です。対象は NextFiler の「クリップボードへコピー /
-切り取り」だけで、アプリを終了すると消えます。`0` にすると履歴を取りません。上限は 100 です。
+When the clipboard has no files and holds only text or an image, "Paste from Clipboard" creates a new
+file from it (text becomes `.txt`, an image becomes `.png`). This is the format of that file name (the
+part without the extension). Date and time formats such as `%Y` `%m` `%d` `%H` `%M` `%S` can be used.
 
-### 同じ名前のときに確認しない（無人モード）
+Example: `paste_name_format = "memo_%Y-%m-%d"` creates `memo_2026-10-18.txt`.
+
+- If the same name already exists, it is kept with a number added, like `memo_2026-10-18 (2).txt`.
+- When the format is invalid, when the result cannot be used as a file name (for example, it contains
+  `:`), or when it is empty, the default format is used.
+- The destination for pasting is limited to folders in the PC.
+
+### Number of clipboard history generations
 
 ```toml
 [file_operations]
-unattended = "off"   # "off"（既定）/ "overwrite" / "skip" / "keep-both" / "newer"
+clipboard_history_size = 15   # default
 ```
 
-コピーや移動の途中で運び先に同じ名前の項目があると、既定では**そのつど確認**します。件数の多い
-コピーでは、最初の 1 件で必ず手が止まります。無人モードは**その動作を先に決めておき、確認を
-出さずに最後まで流します**。
+The number of generations you can choose from in "Paste from Clipboard History". The target is only
+NextFiler's "Copy to Clipboard / cut", and it is cleared when you quit the app. With `0`, no history is
+taken. The upper limit is 100.
 
-| 値 | 動作 |
+### Not asking when names are the same (unattended mode)
+
+```toml
+[file_operations]
+unattended = "off"   # "off" (default) / "overwrite" / "skip" / "keep-both" / "newer"
+```
+
+If an item with the same name exists at the destination partway through a copy or move, by default
+**you are asked each time**. In a copy with many items, you always stop at the first one. Unattended
+mode **decides that behavior in advance and runs to the end without showing a confirmation**.
+
+| Value | Behavior |
 | --- | --- |
-| `"off"`（既定） | これまでどおり、そのつど確認します |
-| `"overwrite"` | 確認せずに上書きします |
-| `"skip"` | 確認せずにスキップします（運び先のものが残ります） |
-| `"keep-both"` | 確認せずに両方残します（別の名前を付けて運びます） |
-| `"newer"` | 更新日時が新しい方を残します（運び元が新しければ上書き、そうでなければスキップ） |
+| `"off"` (default) | Asks each time, as before |
+| `"overwrite"` | Overwrites without asking |
+| `"skip"` | Skips without asking (the one at the destination stays) |
+| `"keep-both"` | Keeps both without asking (carries it under another name) |
+| `"newer"` | Keeps the one with the newer modified time (overwrites if the source is newer, otherwise skips) |
 
-設定ダイアログの「確認 › 無人モード」からも選べます。
+You can also choose it from *Confirmations > Unattended* in the Settings dialog.
 
-- **フォルダーを運ぶときは、運び先の同名フォルダーへ中身を混ぜます。** 同じ名前のフォルダーが
-  あるというだけで、フォルダーごとスキップしたり別の名前にしたりはしません。判断が働くのは
-  **同じ名前のファイル 1 つずつ**です。
-- **元に戻す（Ctrl+Z）は、この設定にかかわらず確認します。** 戻す先に何かあるということは、
-  取り消したい操作が上書きしていたということなので、そこを黙って処理すると取り消しが 2 度目の
-  事故になります。「やり直し（Ctrl+Y）」はコピー / 移動のやり直しなので、この設定に従います。
-- **フォルダーの同期・複製・書庫の展開には効きません。** 同期は実行前に「何を上書きするか」を
-  一覧で見せて承認をもらう別のしくみです。
-- **`"newer"` で更新日時が分からない項目はスキップします。** 同じ日時のときもスキップです。
-  尋ねられない以上どちらかに決めるしかないので、運び先のものを壊さない方を選んでいます。
-- **`"keep-both"` の付ける名前は場所によって違います。** パソコンの中どうしのコピー / 移動では
-  Windows が名前を決めます（`メモ - コピー.txt` のような形。Windows のバージョンや表示言語で
-  変わるため、ここでは決まった形を書きません）。クラウドや接続先が絡むときは `メモ~1.txt` の
-  ように `~1` が付きます。
-- **無人モードのときは、Windows のエラー画面も出しません。** 他のアプリが開いているファイルに
-  当たると、これまでは「使用中のフォルダー」という画面が出てそこで止まっていました。無人モードは
-  止まらずに最後まで進み、運べなかったものは下の一覧でまとめて確認できます。既定（`"off"`）の
-  ときは、これまでどおりその場でエラー画面が出ます（その場で「再試行」を選べるほうが速いため）。
-- 書き間違えた値（`"Overwrite"` のような大文字違いを含む）は `"off"` として読みます。知らない
-  うちに上書きが始まらないようにするためです。
-- **1 回だけ変えたいときは、コピー / 移動の宛先を入力する画面で選べます。** 1 画面のときは
-  いつも、2 画面のときは下の「コピー / 移動の前に宛先を確認する」を `true` にしたときに出る
-  画面に、「衝突時」の選択肢が並びます。最初はこの設定の値が選ばれているので、そのまま
-  Enter なら今までどおりです。そこで別のものを選ぶと、**その回のコピー / 移動だけ**その
-  動きになり、設定は変わりません。次の回もやり直しも、この設定の値に戻ります。
+- **When you carry a folder, the contents are merged into the same-named folder at the destination.**
+  A folder is not skipped as a whole, or given another name, just because a folder of the same name
+  exists. The decision works on **each file with the same name**.
+- **Undo (Ctrl+Z) asks regardless of this setting.** If something is in the place being restored to,
+  the operation you want to undo had overwritten it, and handling that silently would make the Undo a
+  second accident. "Redo (Ctrl+Y)" is a redo of a copy / move, so it follows this setting.
+- **It does not apply to folder sync, duplication or extracting archives.** Sync is a separate
+  mechanism that shows "what will be overwritten" in a list before running and gets your approval.
+- **With `"newer"`, an item whose modified time is unknown is skipped.** The same time is also
+  skipped. Since it cannot ask, it has to decide one way or the other, and it chooses the one that
+  does not destroy what is at the destination.
+- **The name `"keep-both"` adds differs by location.** For copy / move between locations in the PC,
+  Windows decides the name (a form like `Memo - Copy.txt`; it changes with the Windows version and
+  display language, so no fixed form is written here). When the cloud or a connection target is
+  involved, `~1` is added, as in `Memo~1.txt`.
+- **In unattended mode, Windows' error screen is not shown either.** Previously, hitting a file that
+  another app had open showed a "Folder In Use" screen and stopped there. Unattended mode goes on to
+  the end without stopping, and what could not be carried can be checked together in the list below.
+  With the default (`"off"`), the error screen appears on the spot as before (because being able to
+  choose "Try Again" on the spot is faster).
+- A mistyped value (including a difference in case, such as `"Overwrite"`) is read as `"off"`. This is
+  so that overwriting does not start without your noticing.
+- **To change it just once, you can choose it on the screen where you enter the destination of a copy
+  / move.** In single-pane display it always appears, and in dual pane it appears when you set "Confirm
+  the destination before copy / move" below to `true`; the "Conflict" choices are lined up there. At
+  first the value of this setting is selected, so pressing Enter as it is behaves as before. If you
+  choose something else there, **only that copy / move** behaves that way, and the setting does not
+  change. The next time, and a redo, go back to the value of this setting.
 
-### 操作の前に確認する・マークしていないときの動き
+### Confirm before an operation, and what happens when nothing is marked
 
 ```toml
 [confirmations]
-before_copy = false             # コピーの前に確認する（既定 false）
-before_move = false             # 移動の前に確認する（既定 false）
-before_delete = true            # 削除（ごみ箱へ送る）の前に確認する（既定 true）
-before_permanent_delete = true  # 恒久削除の前に確認する（既定 true）
-ask_transfer_destination = false   # コピー / 移動の前に宛先を確認する（既定 false）
-unmarked_action = "operate"     # "operate"（既定）/ "mark" / "nothing"
+before_copy = false             # confirm before copy (default false)
+before_move = false             # confirm before move (default false)
+before_delete = true            # confirm before delete (send to the Recycle Bin) (default true)
+before_permanent_delete = true  # confirm before permanent deletion (default true)
+ask_transfer_destination = false   # confirm the destination before copy / move (default false)
+unmarked_action = "operate"     # "operate" (default) / "mark" / "nothing"
 ```
 
-無人モードが「確認を減らす」設定なのに対して、こちらは「確認を増やす」側です。設定ダイアログ
-の「確認 › 操作前」からも選べます（`unmarked_action` だけは「マーク › 未マーク時」）。**どれも既定はこれまでどおりの動き**
-です。
+Whereas unattended mode is the setting that "reduces confirmations", this is the side that "increases
+confirmations". You can also choose it from *Confirmations > Before acting* in the Settings dialog
+(only `unmarked_action` is in *Marks > When unmarked*). **All of them default to the behavior as
+before.**
 
-#### 操作の前に確認する
+#### Confirm before an operation
 
-削除の 2 つは**もともと確認が出ている**ので、既定が `true` です。`false` にすると確認なしで
-消えます。コピーと移動は既定が `false` で、`true` にすると転送を始める前に「〇件を『運び先』へ
-コピーします」と訊きます。
+The two for deletion **already had a confirmation**, so the default is `true`. With `false`, items are
+deleted without confirmation. For copy and move the default is `false`, and with `true` it asks, before
+starting the transfer, something like `Copy N item(s) to "destination"?`.
 
-- コピー / 移動の確認は、キーやメニューからの操作だけでなく、**ドラッグ＆ドロップ、貼り付け、
-  登録フォルダーへの転送、選択項目を新しいフォルダーへまとめる操作にも出ます**。ただし
-  「選択項目を新しいフォルダーへまとめる」だけは**フォルダーを作ったあとに訊きます**。
-  「いいえ」を答えると、空のフォルダーだけが残ります。
-- **元に戻す（Ctrl+Z）の戻し転送には出ません。** 一度答えた操作の巻き戻しだからです。
-- **フォルダーの同期には出ません。** あちらは実行前に「何を上書きするか」を一覧で見せて
-  確認を取る別のしくみです。この一覧のほうが「〇件をコピーします」より詳しいので、重ねて
-  訊くことはしません。
-- **複製は「複数選んだとき」だけ出ます。** 1 つだけ選んで複製したときは名前を訊く画面が出て
-  そこでやめられるので、確認を重ねません。複数選んだときは名前を訊かないため、コピーの確認を
-  有効にしていれば「〇件を複製します」と訊きます。
-- **ごみ箱の中の項目を消すときと、ごみ箱を空にするときの確認は消せません。** これは Windows
-  自身が出しているもので、アプリの側から止められません。
-- **圧縮・展開に専用の項目はありません。** どちらも実行する前に「どこへ出すか」を訊く画面が
-  必ず出るので、確認の役目はそこが果たしています（そのまま Enter を押せば従来どおりです）。
+- The confirmation for copy / move appears not only for operations from keys and menus but also for
+  **drag and drop, paste, transfer to a bookmark, and the operation of gathering the selected items into
+  a new folder**. However, only "gather the selected items into a new folder" **asks after creating the
+  folder**. If you answer "No", only the empty folder remains.
+- **It does not appear for the restoring transfer of Undo (Ctrl+Z).** This is because it is the
+  rewinding of an operation you already answered.
+- **It does not appear for folder sync.** Sync is a separate mechanism that shows "what will be
+  overwritten" in a list before running and gets confirmation. That list is more detailed than "Copy N
+  item(s)", so it does not ask twice.
+- **Duplication appears only "when you selected several".** When you duplicate one selected item, a
+  screen asking for the name appears and you can stop there, so confirmations are not stacked. When you
+  select several, the name is not asked, so if the copy confirmation is enabled it asks something like
+  "Duplicate N item(s)?".
+- **The confirmation when deleting an item in the Recycle Bin, and when emptying the Recycle Bin,
+  cannot be turned off.** Windows itself shows it, and the app cannot stop it.
+- **Compress and extract have no dedicated item.** Both always show a screen asking "where to put it"
+  before running, so that is where the confirmation role is fulfilled (pressing Enter as it is behaves
+  as before).
 
-#### コピー / 移動の前に宛先を確認する
+#### Confirm the destination before copy / move
 
-2 画面のとき `C` / `M` は反対側のペインへそのまま運びますが、この設定を `true` にすると宛先を
-入力する画面が先に出ます。入力欄には最初から反対側のフォルダーが入っているので、そのまま
-Enter で今までどおり、書き換えれば別の場所へ運べます。Esc で取りやめます。1 画面のときは
-もともと宛先を訊くので変わりません。
+In dual pane, `C` / `M` carry straight to the opposite pane, but when you set this to `true`, a screen
+for entering the destination appears first. The input field already contains the opposite folder, so
+pressing Enter as it is behaves as before, and rewriting it carries to another place. Esc cancels. In
+single-pane display it already asks for the destination, so nothing changes.
 
-この画面には「衝突時」の選択肢も並びます。運び先に同じ名前があったときの動き（確認する /
-上書き / スキップ / 両方残す / 新しい方を残す）を、**その回だけ**選べます。最初は「同じ名前の
-ときに確認しない（無人モード）」の設定値が選ばれています。
+This screen also has "Conflict" choices. You can choose, **for that time only**, the behavior when the
+same name exists at the destination (ask / overwrite / skip / keep both / keep the newer one). At
+first, the setting value of "Not asking when names are the same (unattended mode)" is selected.
 
-効くのはキーやメニューのコピー / 移動だけです。ドラッグ＆ドロップ・貼り付け・登録フォルダーへの
-転送（`Ctrl+K` / `Ctrl+M`）には出ません。ドロップの前に手を止めたいときは、上の「コピーの前に
-確認する」「移動の前に確認する」を使ってください（あちらはドラッグ＆ドロップにも出ます）。
+It applies only to copy / move from keys and menus. It does not appear for drag and drop, paste or
+transfer to a bookmark (`Ctrl+K` / `Ctrl+M`). If you want to stop before a drop, use "Confirm before
+copy" and "Confirm before move" above (those also appear for drag and drop).
 
-「コピー / 移動の前に確認する」とは別の設定です。両方 `true` にすると、宛先を入れた後に確認も
-出ます。
+It is a separate setting from "Confirm before copy / move". If you set both to `true`, a confirmation
+also appears after you enter the destination.
 
-設定ダイアログの「確認 › 操作前」からも選べます。
+You can also choose it from *Confirmations > Before acting* in the Settings dialog.
 
-#### マークしていないときの動き
+#### What happens when nothing is marked
 
-チェック（マーク）を 1 つも付けずにコピーや削除のキーを押したときの動きです。
+This is the behavior when you press a copy or delete key without having checked (marked) anything.
 
-| 値 | 動作 |
+| Value | Behavior |
 | --- | --- |
-| `"operate"`（既定） | これまでどおり、カーソル位置の項目をそのまま操作します |
-| `"mark"` | カーソル位置の項目にマークを付けるだけで、操作はしません。もう一度押すと実行されます |
-| `"nothing"` | 何もしません |
+| `"operate"` (default) | Operates on the item at the cursor as it is, as before |
+| `"mark"` | Only marks the item at the cursor, without operating. Pressing again runs it |
+| `"nothing"` | Does nothing |
 
-設定ダイアログの「マーク › 未マーク時」からも選べます。
+You can also choose it from *Marks > When unmarked* in the Settings dialog.
 
-- 効くのは**マークした項目に対して行う操作**（コピー・移動・削除・圧縮・展開・一括リネーム・
-  属性や日時の変更など）です。**開く・編集・情報の表示のように「カーソル位置の 1 件」を見る
-  操作は変わりません。**
-- **左のフォルダーツリーで選んだフォルダーを対象にする操作にも効きません**（ツリーには
-  「マーク」がないためです）。ただし複製・分割・結合・属性変更・日時変更は、ツリーを選んで
-  いても対象が右の一覧のままなので、これらには効きます。
-- `..`（上の階層へ戻る行）にカーソルがあるときは、`"mark"` でもマークは付きません。
+- It applies to **operations performed on marked items** (copy, move, delete, compress, extract, batch
+  rename, changing attributes or dates and times, and so on). **Operations that look at "the one item at
+  the cursor", such as open, edit and show information, do not change.**
+- **It also has no effect on operations that target the folder selected in the folder tree on the left**
+  (because the tree has no "marks"). However, duplicate, split, join, change attributes and change
+  dates and times keep their target in the list on the right even when the tree is selected, so it
+  applies to these.
+- When the cursor is on `..` (the row that goes back up), no mark is placed even with `"mark"`.
 
-### 運ばれなかったものを、終わったときにまとめて確認する
+### Check together at the end what was not carried
 
-コピーや移動が終わったとき、**スキップされたものや運べなかったものが 1 つでもあれば一覧が出ます**
-（1 つも無ければ何も出ません）。無人モードは確認で止まらないぶん、何が運ばれなかったのかを
-後から確かめられないと困るため、対で用意しています。**この一覧は無人モードでなくても出ます**
-——確認画面で「スキップ」を選んだものも同じように並びます。
+When a copy or move finishes, **if there is even one skipped item or one that could not be carried, a
+list appears** (if there is none, nothing appears). Because unattended mode does not stop to ask, it
+would be a problem if you could not check afterward what was not carried, so the two are prepared as a
+pair. **This list also appears when not in unattended mode** — items for which you chose "Skip" on the
+confirmation screen are listed in the same way.
 
-一覧には「名前 / 出所 / 理由」が並びます。理由は「スキップ」（そう決めたとおりに運ばなかった）、
-「失敗」（運ぼうとして運べなかった。Windows からの説明が付きます）、「不明」（運ばれたかどうかが
-分からなかった）の 3 つです。
+The list shows "Name / Location / Reason". The reason is one of 3: "Skipped" (not carried, as decided),
+"Failed" (tried to carry but could not; an explanation from Windows is attached), and "Unknown" (it
+could not be determined whether it was carried).
 
-運び直したいものにチェックを付けて「再試行」を押すと、そのぶんだけをもう一度同じ場所へ運びます。
+Check the items you want to carry again and press "Retry", and only those are carried to the same
+place again.
 
-- **再試行のときは、無人モードの設定を使いません。** 同じ設定のままだともう一度同じ理由で
-  スキップされるだけなので、そのつど確認する動作に戻します。運び直すということは「今度は
-  1 つずつ決めたい」ということだからです。
-- **フォルダーの中の 1 つだけが運ばれなかったときは、そのファイルが一覧に出ます。** 再試行すると
-  元と同じ階層（`運び先\フォルダー名\…`）へ運びます。
-- **一覧が出ないことは「全部運べた」の保証ではありません。** クラウドの中だけで完結するコピーの
-  ように、1 つずつの結果が分からない運び方では一覧は出ません。うまくいかなかったときは
-  これまでどおりエラーでお知らせします。
-- **クラウドや接続先との間でファイルを運んでいるときに失敗すると、そこで全体が止まります。**
-  そのため一覧に並ぶ「失敗」は 1 つだけで、それより後のものはまだ試していません。
+- **On a retry, the unattended-mode setting is not used.** With the same setting they would just be
+  skipped again for the same reason, so it goes back to asking each time. Carrying again means "this
+  time I want to decide one by one".
+- **When only one item inside a folder was not carried, that file appears in the list.** On a retry, it
+  is carried to the same hierarchy as the original (`destination\folder name\...`).
+- **Not seeing the list is not a guarantee that "everything was carried".** For ways of carrying where
+  the result of each item is not known, such as a copy that completes only within the cloud, the list
+  does not appear. When it did not go well, you are notified with an error as before.
+- **If a failure occurs while carrying files to or from the cloud or a connection target, the whole
+  thing stops there.** So there is only one "Failed" in the list, and anything after it has not been
+  tried yet.
 
 ### 自動更新（フォルダーの監視）
 
