@@ -1,7 +1,7 @@
 menu-file = File(&F)
 menu-register-folder = Add to Bookmarks(&B)
 menu-unregister-folder = Remove from Bookmarks(&B)
-menu-pin-add = Pin to Sidebar(&P)
+menu-pin-add = Add to Pinned(&P)
 menu-pin-remove = Remove Pin(&P)
 menu-show-registered-folders = Bookmarks(&L)
 menu-tags-submenu = Tags(&G)
@@ -22,10 +22,10 @@ toast-tags-sweep-done = Swept { $count } assignment(s)
 toast-tag-temporary-created = Grouped { $count } item(s) into temporary tag "{ $name }" (discarded on exit)
 toast-folder-registered = Added to bookmarks
 toast-folder-unregistered = Removed from bookmarks
-toast-pinned-added = Pinned to sidebar
+toast-pinned-added = Added to Pinned
 toast-pinned-removed = Pin removed
 toast-pinned-removed-count = Removed { $count } pins
-toast-no-registered-folders = No registered folders
+toast-no-registered-folders = No bookmarks
 toast-readonly-location = This location is read-only
 toast-synthetic-view-not-writable = Cannot create or duplicate items in search results or tag views
 toast-duplicate-parent-unknown = Cannot duplicate: the parent folder of some items could not be determined
@@ -345,8 +345,8 @@ menu-tree-collapse-all = Collapse All(&C)
 menu-tree-collapse-others = Collapse All But Current Folder(&O)
 menu-tree-filter = Filter Tree(&F)
 menu-tree-lock = Lock Tree(&5)
-# アクセスキーは表示メニュー内で重複させない（#1666）。T / S / B は既に使われているので
-# 「toolbar」「status Bar」から残っている文字を採る（#1505）。
+# Access keys must not repeat within the View menu (#1666). T / S / B are already taken, so
+# these use the letters left in "toolbar" and "status Bar" (#1505).
 menu-view-toolbar = Toolbar(&O)
 menu-view-status-bar = Status Bar(&B)
 # Every letter in the View menu is taken, so this uses the free digit 6 (#1431).
@@ -486,8 +486,8 @@ omnibar-tabs-pane-left = Left
 omnibar-tabs-pane-right = Right
 omnibar-tabs-closed = Closed
 # Go to place (#1425): placeholder and the prefixes that tell where a row came from.
-omnibar-go-placeholder = Go to place (registered, pinned, drives, standard folders, history)
-omnibar-go-group-registered = Registered
+omnibar-go-placeholder = Go to place (bookmarks, pinned, drives, standard folders, history)
+omnibar-go-group-registered = Bookmarks
 omnibar-go-group-pinned = Pinned
 omnibar-go-group-drive = Drive
 omnibar-go-group-builtin = Folder
@@ -513,7 +513,7 @@ toast-mark-similar-no-cursor = No item under the cursor
 # Incremental search ops (#2293): mark-all / marked-only toggle refusals.
 toast-isearch-mark-none = No matching items
 toast-isearch-no-marks = No marked items
-# 二段ストロークの 2 打目が未定義（#1351）
+# The second stroke of a two-stroke key sequence is not assigned (#1351)
 toast-key-sequence-undefined = { $keys } is not assigned to anything
 # Copying marks to/from the other pane (#1459 M3)
 toast-mark-copy-needs-dual = Mark copy requires the dual-pane view
@@ -651,8 +651,8 @@ cmd-edit-redo = Redo
 cmd-edit-undo-history = Undo history
 cmd-dir-new = New Folder
 cmd-dir-new-with-selection = Move Selection to New Folder
-cmd-register-folder = Toggle Registered Folder
-cmd-show-registered-folders = Registered Folders
+cmd-register-folder = Toggle Bookmark
+cmd-show-registered-folders = Bookmarks
 cmd-file-new = New File
 cmd-file-edit = Edit
 cmd-file-info = Properties
@@ -666,10 +666,10 @@ cmd-file-join = Join Files
 cmd-file-timestamp = Change Timestamp
 cmd-file-unblock = Unblock
 cmd-pin-folder = Toggle Pinned Folder
-cmd-transfer-registered-copy = Copy to Registered Folder
-cmd-transfer-registered-move = Move to Registered Folder
-cmd-transfer-cascade-copy = Copy to Folder in Registered Folder Tree
-cmd-transfer-cascade-move = Move to Folder in Registered Folder Tree
+cmd-transfer-registered-copy = Copy to Bookmarked Folder
+cmd-transfer-registered-move = Move to Bookmarked Folder
+cmd-transfer-cascade-copy = Copy to Folder under a Bookmark
+cmd-transfer-cascade-move = Move to Folder under a Bookmark
 cmd-view-refresh = Refresh
 cmd-view-auto-update = Pause auto update
 cmd-view-nav-sync = Navigation sync (panes follow each other)
@@ -757,7 +757,7 @@ cmd-preview-slideshow = Start or Stop the Slideshow
 cmd-archive-encoding = Pick Archive File Name Encoding
 cmd-archive-password = Enter Archive Password
 cmd-view-reset-props = Reset View Settings for This Folder
-# ビュー内プレースホルダー（#897）
+# Placeholders inside the view (#897)
 placeholder-loading = Loading…
 placeholder-empty-folder = This folder is empty
 placeholder-no-filter-match = No items match the filter
@@ -766,7 +766,7 @@ placeholder-no-search-results = No items match your search
 placeholder-no-device-storage = No storage found on the device. If the device is locked, unlock it; if it asks what to use USB for, choose "File transfer". Then reload with "Refresh" (F5 by default)
 placeholder-no-network-hosts = No computers found on the network. Network discovery may be turned off. Type \\servername in the address bar to open a server directly
 placeholder-listing-error = Couldn't list this folder: { $reason }
-# プレビューペイン（#795）
+# Preview pane (#795)
 preview-loading = Loading…
 preview-excluded = This file matches an exclusion pattern, so it is not loaded automatically. Right-click and choose "Load This File" to show it.
 preview-truncated = …(truncated — right-click and choose “Load the Whole Text” to see the rest)
@@ -777,10 +777,10 @@ preview-meta-failed = Couldn't generate a preview
 preview-meta-handler-unresponsive = The program that previews this file type stopped responding, so the preview was abandoned
 preview-meta-archive-password-required = "{$name}" is password protected. Enter the password from View › "Enter Archive Password" to read it
 preview-meta-archive-password-incorrect = The stored password for "{$name}" is incorrect. Enter it again from View › "Enter Archive Password"
-# プレビュー本文内検索（#1362）
+# Find in the preview text (#1362)
 preview-find-placeholder = Find in text
 preview-find-no-matches = No matches
-# プレビュー詳細情報／複数選択／フォルダー（#796）
+# Preview details, multiple selection and folders (#796)
 preview-details-type = Type
 preview-details-size = Size
 preview-details-modified = Modified
@@ -950,7 +950,7 @@ cmd-tree-timestamp = Change folder timestamps
 cmd-overflow = More commands
 
 # Folder bar (registered folders, #1431)
-folder-bar-overflow = More registered folders
+folder-bar-overflow = More bookmarks
 # Text beside the cursor while dragging files (folder bar #1431; tab bar, list and tree #2745).
 # %1 is replaced by the folder name (the tag name for a tag) by the shell (not a Fluent variable).
 drop-desc-move = Move to %1
@@ -961,7 +961,7 @@ drop-desc-tag = Add tag "%1"
 # Reordering a pin inside the pinned section (#1899): not a transfer, so never say "Move".
 drop-desc-reorder = Reorder here
 # Do not name a key here: register-folder can be rebound in [keybindings].
-folder-bar-empty-hint = No registered folders. Registered folders appear here.
+folder-bar-empty-hint = No bookmarks. Bookmarked folders appear here.
 
 # Shortcut cheat sheet dialog (#906).
 # The rows themselves are generated from the binding table and the command registry, so what
@@ -1273,7 +1273,7 @@ error-authentication-cancelled = Authentication cancelled.
 # The token is invalid or expired (#1652). This used to reuse error-authentication with the
 # literal "Unauthorized" substituted in, which leaked English into the Japanese catalogue.
 error-unauthorized = Your sign-in is no longer valid. Please sign in again.
-error-scope-insufficient = Insufficient permissions (scopes) for {$service}. Please log out and log in again, granting all requested permissions.
+error-scope-insufficient = Insufficient permissions (scopes) for {$service}. Please sign out and sign in again, granting all requested permissions.
 error-filesystem-retired = {$endpoint} has been disconnected or removed. Reconnect to continue.
 error-credentials-not-configured = {$service} credentials (client_id / client_secret) are not registered. Please register them under "{$service}" in the Settings dialog.
 error-credentials-not-configured-dropbox = No Dropbox App key (client_id) is registered. Set the App key of an app you created in the Dropbox App Console as dropbox.client_id under "Advanced › All Settings" in the Settings dialog (or as [dropbox] client_id in config.toml), then restart NextFiler.
@@ -1285,9 +1285,9 @@ error-connection-ambiguous = {$count} connections are saved for {$endpoint}. Inc
 cloud-google-drive-credentials-title = Google Drive Credentials
 cloud-box-credentials-title = Box Credentials
 cloud-dropbox-credentials-title = Dropbox Credentials
-auth-dialog-title = {$service} Login
+auth-dialog-title = Sign in to {$service}
 auth-dialog-message = Please complete the authentication in your browser
-auth-dialog-description = A {$service} login page will open in your default browser. Please do not close this window until the authentication is complete.
+auth-dialog-description = A {$service} sign-in page will open in your default browser. Please do not close this window until the authentication is complete.
 # The OAuth callback page returned to the browser (#1658, #1659). Values are **plain text** — the
 # markup lives only in infrastructure/auth/oauth_callback_page.rs, which escapes these before
 # inserting them. The title is shared by <title> and the heading so one page cannot mix locales.
@@ -1306,18 +1306,18 @@ auth-callback-failed-message = You are not signed in. Return to NextFiler and tr
 # Shared by every outcome, so the key is not named after any one of them.
 auth-callback-close-hint = It is safe to close this tab manually.
 menu-network = Network(&N)
-menu-microsoft365-login = Microsoft 365 Login(&M)
-menu-microsoft365-logout = Microsoft 365 Logout(&M)
-menu-onedrive-personal-login = OneDrive (Personal) Login(&P)
-menu-onedrive-personal-logout = OneDrive (Personal) Logout(&P)
-menu-google-drive-login = Google Drive Login(&G)
-menu-google-drive-logout = Google Drive Logout(&G)
-menu-dropbox-login = Dropbox Login(&D)
-menu-dropbox-logout = Dropbox Logout(&D)
-menu-box-login = Box Login(&B)
-menu-box-logout = Box Logout(&B)
-menu-pcloud-login = pCloud Login(&L)
-menu-pcloud-logout = pCloud Logout(&L)
+menu-microsoft365-login = Sign in to Microsoft 365(&M)
+menu-microsoft365-logout = Sign out of Microsoft 365(&M)
+menu-onedrive-personal-login = Sign in to OneDrive (Personal)(&P)
+menu-onedrive-personal-logout = Sign out of OneDrive (Personal)(&P)
+menu-google-drive-login = Sign in to Google Drive(&G)
+menu-google-drive-logout = Sign out of Google Drive(&G)
+menu-dropbox-login = Sign in to Dropbox(&D)
+menu-dropbox-logout = Sign out of Dropbox(&D)
+menu-box-login = Sign in to Box(&B)
+menu-box-logout = Sign out of Box(&B)
+menu-pcloud-login = Sign in to pCloud(&L)
+menu-pcloud-logout = Sign out of pCloud(&L)
 error-archive = Archive error: {$message}
 archive-nested-too-large = The nested archive is too large to open (limit {$limit} MB): {$name}
 error-archive-entry-too-large = The archive entry exceeds the read limit: {$name}
@@ -1778,7 +1778,7 @@ overlay-state-untracked = Untracked
 # New internal errors
 error-serialize-failed = Failed to serialize data.
 error-mutex-poison-history = History shared data (Mutex) is poisoned.
-error-mutex-poison-registered = Registered folder shared data (Mutex) is poisoned.
+error-mutex-poison-registered = Bookmark shared data (Mutex) is poisoned.
 error-mutex-poison-nav-history = Navigation history shared data (Mutex) is poisoned.
 
 # Single-instance IPC forward failure dialog (#487)
@@ -1786,32 +1786,32 @@ ipc-forward-failed-title = NextFiler
 ipc-forward-failed-message = Could not send the request to the running NextFiler instance.
 
 # SharePoint login error dialogs
-error-sp-login-title = SharePoint Login Error
+error-sp-login-title = SharePoint Sign-in Error
 
 # OneDrive login error dialogs
-error-odp-login-title = OneDrive Personal Login Error
+error-odp-login-title = OneDrive Personal Sign-in Error
 
 # OneDrive Personal status bar
 status-odp-connected = OneDrive (Personal): {$user}
 status-odp-connected-anonymous = OneDrive (Personal): Connected
 
 # Google Drive login error dialogs
-error-gd-login-title = Google Drive Login Error
+error-gd-login-title = Google Drive Sign-in Error
 
 # Google Drive status bar
 status-gd-connected = Google Drive: {$user}
 status-gd-connected-anonymous = Google Drive: Connected
 
 # Dropbox login error dialogs
-error-dropbox-login-title = Dropbox Login Error
+error-dropbox-login-title = Dropbox Sign-in Error
 
 # Dropbox status bar
 status-dropbox-connected = Dropbox: {$user}
 status-dropbox-connected-anonymous = Dropbox: Connected
 
 # Box login error dialogs
-error-box-login-title = Box Login Error
-error-pcloud-login-title = pCloud Login Error
+error-box-login-title = Box Sign-in Error
+error-pcloud-login-title = pCloud Sign-in Error
 
 # Box status bar
 status-box-connected = Box: {$user}
@@ -1905,14 +1905,14 @@ ftp-connect-dialog-host = Host:
 ftp-connect-dialog-port = Port:
 ftp-connect-dialog-user = Username:
 ftp-connect-dialog-password = Password:
-ftp-connect-dialog-anonymous = Anonymous login
+ftp-connect-dialog-anonymous = Anonymous connection
 ftp-connect-dialog-use-tls = Use FTPS (TLS) (recommended)
 ftp-connect-dialog-plain-warning = ⚠ Plain FTP is not encrypted
 ftp-connect-dialog-save-credentials = Save credentials
 ftp-connect-dialog-connect = Connect
 ftp-connect-dialog-error-empty-host = Please enter a host name
 ftp-connect-dialog-error-invalid-port = Please enter a valid port number (1-65535)
-ftp-connect-dialog-error-empty-user = Please enter a username (or select anonymous login)
+ftp-connect-dialog-error-empty-user = Please enter a username (or select anonymous connection)
 ftp-connect-dialog-error-empty-password = Please enter a password
 menu-ftp-connect = Connect to FTP Server(&T)...
 ftp-tofu-title = Verify FTPS Server Certificate
@@ -2301,7 +2301,7 @@ settings-bookmarks-cascade = Expand as cascading menu
 settings-bookmarks-alias = Alias:
 settings-bookmarks-alias-title = Alias
 settings-bookmarks-alias-invalid = Spaces and \ / : are not allowed, and an alias cannot start with $ or ~ (up to 64 characters). Type /name in the address bar to open it.
-settings-bookmarks-alias-duplicate = Another registered folder already uses this alias (case is ignored).
+settings-bookmarks-alias-duplicate = Another bookmark already uses this alias (case is ignored).
 settings-bookmark-show-folder-bar = Show folder bar
 
 # Pattern mark presets (#1487)
@@ -2386,8 +2386,8 @@ home-section-recent = Recent Files
 home-empty = Nothing to show here
 
 # Cloud login confirmation dialog
-login-confirm-title = Login Required
-login-confirm-message = You are not logged in to { $service }. Would you like to log in now?
+login-confirm-title = Sign-in Required
+login-confirm-message = You are not signed in to { $service }. Would you like to sign in now?
 
 # SharePoint site registration dialog
 sharepoint-site-dialog-title = Add SharePoint Site
@@ -2513,8 +2513,8 @@ file-verify-col-file = File
 # The list mixes hash values and digital signatures, so the columns get neutral headings.
 file-verify-col-item = Item
 file-verify-col-value = Value
-# 読めなかったファイルの行で項目欄に出す記号。約物は言語ごとに違うため
-# コードではなくカタログに置く（acc-detail-separator と同じ理由）。
+# The mark shown in the item column for a file that could not be read. Punctuation differs by
+# language, so it lives in the catalog rather than in code (same reason as acc-detail-separator).
 file-verify-no-algorithm = {"—"}
 file-verify-error = Could not compute: {$message}
 file-verify-summary = Computed hashes for {$files} file(s)
@@ -2741,7 +2741,7 @@ acc-name-file-list = File list
 acc-name-folder-tree = Folder tree
 acc-name-command-bar = Command bar
 acc-name-drive-bar = Drives
-acc-name-folder-bar = Registered folders
+acc-name-folder-bar = Bookmarks
 acc-name-tab-bar = Tabs
 # Names of the tab bar's horizontal scroll chevrons (#1257). They only exist while the tabs do
 # not fit the bar even at their minimum width.
@@ -2777,7 +2777,7 @@ acc-name-breadcrumb-chevron = Subfolders of {$name}
 # Joins a row's supporting details (type, size, modified) into one spoken phrase. Punctuation
 # differs per language, so the separator belongs here rather than in the code.
 acc-detail-separator = {","}{" "}
-# S3 / S3 互換ストレージ（#407）
+# S3 / S3-compatible storage (#407)
 s3-connect-dialog-title = Connect to S3 Storage
 s3-connect-dialog-endpoint = Endpoint:
 s3-connect-dialog-port = Port:
