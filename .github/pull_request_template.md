@@ -1,0 +1,24 @@
+<!--
+Write the title as `<type>(#<issue>): <summary>` — it becomes the commit subject on squash merge.
+Write the title and body in English. Conventions: docs/dev/development/guide.md §2.
+-->
+
+## Summary
+
+<!-- What changes and why. Say what was decided, so that a reader does not have to open the Issue. -->
+
+## Related issue
+
+Closes #
+
+<!-- Use `Refs #<n>` for an Issue this PR touches but does not finish (a parent Issue, for example). -->
+
+## Tests
+
+<!-- Tests added or changed, and what each one fails on. How the change was checked in the running app, if it changes behavior. -->
+
+## Checklist
+
+- [ ] `cargo fmt`, `cargo check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` pass.
+- [ ] New UI text is in both catalogs (`assets/i18n/en/` and `assets/i18n/ja/`), with the terms of `docs/dev/glossary.md`.
+- [ ] Documents that describe the changed behavior are updated.

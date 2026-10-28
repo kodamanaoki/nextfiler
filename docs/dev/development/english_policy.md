@@ -103,7 +103,10 @@ From the day this document is merged:
   half; it is translated as a whole in D2/D3.
 - New comments follow the language of the file they are in until that file's D4 unit is done.
   A new source file is written in English, so that D4 does not grow while it runs.
-- Commit messages, PRs and Issues stay in Japanese until D5 is merged.
+- Commit messages, PRs and Issues are written in English from the day D5 (#2597) is merged; until
+  then they stayed in Japanese. Their format — the commit subject, the PR body and the Issue
+  layout — is fixed in [guide.md](guide.md) §2. GitHub Issue templates and labels are English
+  from the same day.
 
 ---
 
