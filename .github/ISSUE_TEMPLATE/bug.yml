@@ -1,16 +1,53 @@
 name: バグ報告
-description: バグや不具合の報告
+description: 期待どおりに動かない・落ちる・表示が崩れるときの報告
 labels: ["type:bug"]
 body:
   - type: markdown
     attributes:
-      value: "## バグ報告"
+      value: |
+        報告ありがとうございます。書く前に、同じ不具合が [Issues](https://github.com/kodamanaoki/nextfiler/issues) に無いかを検索してください。
+
+        **セキュリティ上の問題はここに書かないでください。** 報告の方法は [SECURITY.md](https://github.com/kodamanaoki/nextfiler/blob/main/SECURITY.md) にあります。
 
   - type: textarea
     id: summary
     attributes:
       label: 概要
-      description: バグの内容を簡潔に記述してください。
+      description: 何が起きたかを簡潔に書いてください。
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: NextFiler の版
+      description: メニューの「ヘルプ › バージョン情報」に出る版とビルドを書いてください。
+      placeholder: "例: バージョン 0.1.0 / Release ビルド（x86_64）"
+    validations:
+      required: true
+
+  - type: input
+    id: windows
+    attributes:
+      label: Windows の版
+      description: 「ファイル名を指定して実行」（Win + R）で `winver` と入力すると確かめられます。
+      placeholder: "例: Windows 11 24H2（OS ビルド 26100.4351）"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: location
+    attributes:
+      label: 開いていた場所の種類
+      description: 不具合が起きたときに開いていた場所です。複数あれば全部選んでください。
+      multiple: true
+      options:
+        - ローカル（PC 内のドライブ）
+        - 圧縮ファイルの中
+        - クラウド（OneDrive・Google ドライブなど）
+        - ネットワーク（共有フォルダー・SFTP・FTP など）
+        - デバイス（スマートフォン・カメラなど）
+        - 場所に関係しない・分からない
     validations:
       required: true
 
@@ -18,10 +55,10 @@ body:
     id: reproduce
     attributes:
       label: 再現手順
-      description: バグを再現するための手順を記述してください。
+      description: 不具合が起きるまでの操作を順に書いてください。
       value: |
-        1. 
-        2. 
+        1.
+        2.
         3.
     validations:
       required: true
@@ -37,25 +74,7 @@ body:
     id: actual
     attributes:
       label: 実際の動作
-    validations:
-      required: true
-
-  - type: textarea
-    id: target-files
-    attributes:
-      label: 対象ファイル
-      description: 関連するファイルパスがあれば記述してください。
-    validations:
-      required: false
-
-  - type: dropdown
-    id: priority
-    attributes:
-      label: 優先度
-      options:
-        - "🔴 高"
-        - "🟡 中"
-        - "🟢 低"
+      description: エラーの文言があればそのまま書いてください。スクリーンショットも貼れます。
     validations:
       required: true
 
@@ -63,5 +82,6 @@ body:
     id: notes
     attributes:
       label: 備考
+      description: 操作ログ（`operation_log.jsonl`）や設定ファイルを添えるときは、ファイルのパスやサーバー名など、公開したくない情報が含まれていないかを確かめてから貼ってください。
     validations:
       required: false
