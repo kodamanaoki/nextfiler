@@ -403,7 +403,7 @@ Box の Web URL は id だけで決まる純関数（`domain/cloud_web_url.rs` �
   消すことになるため）。
 - **両方残す**: `resolve_duplicate_name`（`foo.txt` → `foo~1.txt`）を copy の `name` に載せる。
 
-詳細は [クラウドストレージ provider の追加手順](../../development/cloud_storage_providers.md#同一アカウント内-copymove-の衝突解決)。
+詳細は [クラウドストレージ provider の追加手順](../../development/cloud_storage_providers.md#conflict-resolution-for-copymove-within-the-same-account)。
 
 ### 5.6 進捗監視
 

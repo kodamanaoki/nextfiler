@@ -594,7 +594,7 @@ Google Drive は親を `parents` 配列で管理するため、移動は親の�
   消すことになるため）。
 - **両方残す**: `resolve_duplicate_name`（`foo.txt` → `foo~1.txt`）。空き名は宛先フォルダーの列挙で判定。
 
-詳細は [クラウドストレージ provider の追加手順](../../development/cloud_storage_providers.md#同一アカウント内-copymove-の衝突解決)。
+詳細は [クラウドストレージ provider の追加手順](../../development/cloud_storage_providers.md#conflict-resolution-for-copymove-within-the-same-account)。
 
 ### 5.7 進捗監視
 
