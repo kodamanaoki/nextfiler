@@ -30,6 +30,9 @@ pub mod platform_trust;
 use crate::domain::connection_profile::ConnectionProfile;
 use crate::domain::error::AppError;
 use crate::infrastructure::cert_tofu::platform_trust::ChainVerifier;
+use crate::infrastructure::json_file::{
+    StoreLoadProblem, load_json_for_cache, write_json_atomically,
+};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
@@ -85,6 +88,8 @@ pub struct TrustedCertsStore {
     file_path: PathBuf,
     /// `host:port` → `SHA256:...` の対応。ロード済みキャッシュ兼、保存元。
     entries: Mutex<BTreeMap<String, String>>,
+    /// 読み込み時の問題（壊れた原本の退避済み／書き込み拒否）。無ければ `None`。
+    load_problem: Option<StoreLoadProblem>,
 }
 
 /// 削除しようとしている接続と**同じ (host, port)** を使う別のプロファイルが残るか（#1329）。
@@ -127,24 +132,18 @@ impl TrustedCertsStore {
 
     /// 保存先ファイルを明示してストアを構築し、既存の内容をロードする。
     pub fn with_path(file_path: PathBuf) -> Self {
-        let entries = Self::load_from(&file_path);
+        let (entries, load_problem) =
+            load_json_for_cache::<BTreeMap<String, String>>(&file_path, "trusted certs");
         Self {
             file_path,
             entries: Mutex::new(entries),
+            load_problem,
         }
     }
 
-    fn load_from(path: &PathBuf) -> BTreeMap<String, String> {
-        if !path.exists() {
-            return BTreeMap::new();
-        }
-        match std::fs::read_to_string(path) {
-            Ok(json) => serde_json::from_str(&json).unwrap_or_default(),
-            Err(e) => {
-                log::warn!("Failed to read trusted certs store {:?}: {}", path, e);
-                BTreeMap::new()
-            }
-        }
+    /// 読み込み時に問題があったか。接続フローが TOFU ダイアログで利用者へ知らせるために使う。
+    pub fn load_problem(&self) -> Option<StoreLoadProblem> {
+        self.load_problem.clone()
     }
 
     /// 記録済みフィンガープリントを返す（未記録なら `None`）。
@@ -189,17 +188,15 @@ impl TrustedCertsStore {
     }
 
     fn persist(&self) -> Result<(), AppError> {
-        if let Some(parent) = self.file_path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| AppError::Io(std::io::Error::other(e.to_string())))?;
+        // 読めなかった原本・退避できなかった原本は、このセッションでは上書きしない。
+        if matches!(self.load_problem, Some(StoreLoadProblem::NotWritable)) {
+            return Err(AppError::Io(std::io::Error::other(format!(
+                "refusing to overwrite {}: the existing file could not be read or preserved",
+                self.file_path.display()
+            ))));
         }
-        let json = {
-            let guard = self.entries.lock().unwrap();
-            serde_json::to_string_pretty(&*guard)
-                .map_err(|e| AppError::Io(std::io::Error::other(e.to_string())))?
-        };
-        std::fs::write(&self.file_path, json)
-            .map_err(|e| AppError::Io(std::io::Error::other(e.to_string())))
+        let guard = self.entries.lock().unwrap();
+        write_json_atomically(&self.file_path, &*guard)
     }
 }
 
@@ -603,5 +600,47 @@ mod tests {
         // 判定器を渡さないプロトコル（FTPS）は「判定していない」＝偽に倒す。
         let verifier = verifier_with_chain_verifier(CertMode::CaptureOnly, None);
         assert!(!capture_through_handshake(&verifier).platform_trusted);
+    }
+
+    #[test]
+    fn corrupt_file_does_not_erase_other_hosts_on_insert() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("trusted_certs.json");
+        {
+            let store = TrustedCertsStore::with_path(path.clone());
+            store.insert("a", 21, "SHA256:aaa").unwrap();
+            store.insert("b", 21, "SHA256:bbb").unwrap();
+        }
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes.truncate(bytes.len() - 3);
+        std::fs::write(&path, &bytes).unwrap();
+
+        let store = TrustedCertsStore::with_path(path.clone());
+        let backup = dir.path().join("trusted_certs.json.invalid");
+        assert_eq!(
+            store.load_problem(),
+            Some(StoreLoadProblem::Preserved(backup.clone()))
+        );
+        assert_eq!(std::fs::read(&backup).unwrap(), bytes);
+        // 記録が読めなかったので b は未知として扱われる。
+        assert_eq!(store.evaluate("b", 21, "SHA256:bbb"), CertStatus::New);
+
+        store.insert("c", 21, "SHA256:ccc").unwrap();
+        // 退避した原本は a と b を含む壊れた JSON のまま残る。
+        assert_eq!(std::fs::read(&backup).unwrap(), bytes);
+    }
+
+    #[test]
+    fn unpreservable_corrupt_file_refuses_insert_and_keeps_original() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("trusted_certs.json");
+        std::fs::write(&path, b"{not valid json").unwrap();
+        // 同名ディレクトリで退避（copy）を失敗させる。
+        std::fs::create_dir(dir.path().join("trusted_certs.json.invalid")).unwrap();
+
+        let store = TrustedCertsStore::with_path(path.clone());
+        assert_eq!(store.load_problem(), Some(StoreLoadProblem::NotWritable));
+        assert!(store.insert("c", 21, "SHA256:ccc").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"{not valid json");
     }
 }

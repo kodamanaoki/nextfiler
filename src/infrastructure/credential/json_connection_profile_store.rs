@@ -1,5 +1,8 @@
 use crate::domain::connection_profile::{ConnectionProfile, ConnectionProfileStore};
 use crate::domain::error::AppError;
+use crate::infrastructure::json_file::{
+    JsonReadFailure, guard_overwrite, read_json, write_json_atomically,
+};
 use std::path::PathBuf;
 
 /// [`ConnectionProfile`] の一覧を平文 JSON で保存する汎用ストア。
@@ -34,14 +37,20 @@ impl JsonConnectionProfileStore {
 
 impl ConnectionProfileStore for JsonConnectionProfileStore {
     fn load_all(&self) -> Vec<ConnectionProfile> {
-        if !self.file_path.exists() {
-            return Vec::new();
-        }
-        match std::fs::read_to_string(&self.file_path) {
-            Ok(json) => serde_json::from_str(&json).unwrap_or_default(),
-            Err(e) => {
+        match read_json::<Vec<ConnectionProfile>>(&self.file_path) {
+            Ok(Some(profiles)) => profiles,
+            Ok(None) => Vec::new(),
+            Err(JsonReadFailure::Read(e)) => {
                 log::warn!(
                     "Failed to read connection profiles {:?}: {}",
+                    self.file_path,
+                    e
+                );
+                Vec::new()
+            }
+            Err(JsonReadFailure::Parse(e)) => {
+                log::warn!(
+                    "Failed to parse connection profiles {:?}: {}",
                     self.file_path,
                     e
                 );
@@ -50,15 +59,12 @@ impl ConnectionProfileStore for JsonConnectionProfileStore {
         }
     }
 
+    /// 書く直前に毎回、現在のファイルを確かめる（このストアはキャッシュを持たず毎回読むため、
+    /// 起動時の判断を持ち越さない。tab_set_repository と同じ理由）。壊れていれば `.invalid` へ
+    /// 退避してから書き、退避できなければ原本に触れず失敗にする（#2875）。
     fn save_all(&self, profiles: &[ConnectionProfile]) -> Result<(), AppError> {
-        if let Some(parent) = self.file_path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| AppError::Io(std::io::Error::other(e.to_string())))?;
-        }
-        let json = serde_json::to_string_pretty(profiles)
-            .map_err(|e| AppError::Io(std::io::Error::other(e.to_string())))?;
-        std::fs::write(&self.file_path, json)
-            .map_err(|e| AppError::Io(std::io::Error::other(e.to_string())))
+        guard_overwrite::<Vec<ConnectionProfile>>(&self.file_path, "connection profiles")?;
+        write_json_atomically(&self.file_path, profiles)
     }
 }
 
@@ -143,5 +149,32 @@ mod tests {
         let store = JsonConnectionProfileStore::with_path(dir.path().join("smb.json"));
         store.save_all(&[]).unwrap();
         assert!(store.load_all().is_empty());
+    }
+
+    #[test]
+    fn save_all_preserves_corrupt_original() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("smb.json");
+        std::fs::write(&path, b"{not valid json").unwrap();
+
+        let store = JsonConnectionProfileStore::with_path(path);
+        store.save_all(&[profile("smb", "srv", "share")]).unwrap();
+
+        let backup = dir.path().join("smb.json.invalid");
+        assert_eq!(std::fs::read(&backup).unwrap(), b"{not valid json");
+        assert_eq!(store.load_all().len(), 1);
+    }
+
+    #[test]
+    fn save_all_refuses_when_original_cannot_be_preserved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("smb.json");
+        std::fs::write(&path, b"{not valid json").unwrap();
+        // 同名ディレクトリで退避（copy）を失敗させる。
+        std::fs::create_dir(dir.path().join("smb.json.invalid")).unwrap();
+
+        let store = JsonConnectionProfileStore::with_path(path.clone());
+        assert!(store.save_all(&[profile("smb", "srv", "share")]).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"{not valid json");
     }
 }
