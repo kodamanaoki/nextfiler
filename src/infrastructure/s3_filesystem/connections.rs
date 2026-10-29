@@ -227,10 +227,17 @@ impl S3Connections {
             self.repository.delete_credential(&profile)?;
         }
         let fs = self.build_fs(&profile, Some(&credential))?;
-        self.cache
+        let replaced = self
+            .cache
             .write()
             .unwrap()
             .insert(profile.credential_key(), fs.clone());
+        if let Some(old) = replaced {
+            // 同じエンドポイントの再登録（#2877）: 置き換えられた旧インスタンスは無効化する
+            // （古いシークレットキーで通信を続けさせない）。S3 の identity はアクセスキー ID まで
+            // 含むので、ここで置き換わるのはシークレットキー・リージョンだけを変えた再登録。
+            old.retire();
+        }
         Ok(fs)
     }
 

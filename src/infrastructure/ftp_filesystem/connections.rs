@@ -175,10 +175,16 @@ impl FtpConnections {
             self.repository.delete_credential(&profile)?;
         }
         let fs = self.build_fs(&profile, credential);
-        self.cache
+        let replaced = self
+            .cache
             .write()
             .unwrap()
             .insert(profile.credential_key(), fs.clone());
+        if let Some(old) = replaced {
+            // 同じエンドポイントの再登録（#2877）: 置き換えられた旧インスタンスは無効化する
+            // （古い資格情報で通信を続けさせない）。
+            old.retire();
+        }
         Ok(fs)
     }
 
@@ -359,6 +365,43 @@ mod tests {
                 "手放した接続の FS は、配った先から操作できてはいけない"
             );
         }
+    }
+
+    /// #2877: 同じエンドポイントの再登録（接続管理の編集で host:port を変えない場合）は、
+    /// 既に配った旧インスタンスを無効化する。キャッシュの置き換えだけだと、タブや実行中ジョブが
+    /// 掴んだ旧 FS が古い資格情報で通信を続けてしまう。
+    #[test]
+    fn test_reregistering_the_same_endpoint_retires_the_filesystem_already_handed_out() {
+        let (_d, h) = temp_holder();
+        let handed_out = h
+            .register(TEST_HOST, 21, "u", false, test_credential(), false)
+            .unwrap();
+        let current = h
+            .register(TEST_HOST, 21, "u2", false, test_credential(), false)
+            .unwrap();
+        assert!(
+            matches!(
+                handed_out.get_item(std::path::Path::new("/pub")),
+                Err(AppError::FileSystemRetired(_))
+            ),
+            "置き換えられた旧インスタンスは、配った先から操作できてはいけない"
+        );
+        assert!(
+            !std::ptr::eq(
+                Arc::as_ptr(&handed_out) as *const (),
+                Arc::as_ptr(&current) as *const ()
+            ),
+            "再登録で新しいインスタンスが作られる"
+        );
+        // current に get_item は呼ばない（実接続を試みるため）。キャッシュ上の現行であることだけ見る。
+        let resolved = h.resolve(TEST_HOST, 21, false).unwrap();
+        assert!(
+            std::ptr::eq(
+                Arc::as_ptr(&resolved) as *const (),
+                Arc::as_ptr(&current) as *const ()
+            ),
+            "キャッシュ上の現行インスタンスは再登録で返った FS"
+        );
     }
 
     #[test]
