@@ -1,130 +1,130 @@
-# 公開前チェックリスト
+# Pre-publication Checklist
 
-このリポジトリーを公開するにあたって確認した項目と、**あえてそうしないと決めたこと**の
-根拠をまとめる（#1509 / #1511）。公開後も、依存を足したときやリリースを切るときに
-ここへ戻ってくる。
+A summary of the items we checked before making this repository public, and the rationale for what
+we **decided deliberately not to do** (#1509 / #1511). Even after publication, come back here
+when you add a dependency or cut a release.
 
 ---
 
-## 公開前に確認する項目
+## Items to check before publication
 
-| 観点 | 確認すること | 機械で押さえているか |
+| Aspect | What to check | Enforced by machine? |
 | --- | --- | --- |
-| 資格情報 | API キー・トークン・パスワードがツリーと履歴に無い | [gitleaks](#機械スキャンgitleaks) |
-| 個人パス | 開発機の Windows ユーザー名・NAS のホスト名が無い | `tests/publishing_test.rs` |
-| アカウント名 | 実在の検証用テナント・個人アカウントが無い | `tests/publishing_test.rs` |
-| ライセンス | `Cargo.toml` / `LICENSE` / `README.md` が揃っている | `tests/publishing_test.rs` |
-| 同梱物 | 独自条項を持つ依存の告知が [THIRD-PARTY-NOTICES.md](../../../THIRD-PARTY-NOTICES.md) にある | ✕（依存を足したら手で確かめる） |
-| 同梱物 | クレートごとの著作権表示がリリース zip に入る | `tests/third_party_licenses_test.rs` |
-| 配布物 | zip に開発者向けドキュメントが混ざらない | `tests/release_package_test.rs` と梱包時の列挙 |
-| 設定ファイル | 実データの `config.toml` が追跡されていない（`.gitignore` 済み） | ✕ |
+| Credentials | There are no API keys, tokens or passwords in the tree or the history | [gitleaks](#machine-scan-gitleaks) |
+| Personal paths | There is no Windows user name of the development machine or host name of the NAS | `tests/publishing_test.rs` |
+| Account names | There are no real test tenants or personal accounts | `tests/publishing_test.rs` |
+| License | `Cargo.toml` / `LICENSE` / `README.md` are consistent | `tests/publishing_test.rs` |
+| Bundled files | The notices for dependencies with their own terms are in [THIRD-PARTY-NOTICES.md](../../../THIRD-PARTY-NOTICES.md) | ✕ (check by hand when you add a dependency) |
+| Bundled files | The copyright notice of each crate goes into the release zip | `tests/third_party_licenses_test.rs` |
+| Distribution | Developer documents are not mixed into the zip | `tests/release_package_test.rs` and the listing at packaging time |
+| Settings file | A `config.toml` with real data is not tracked (already in `.gitignore`) | ✕ |
 
-**「Issue が挙げた箇所を直せば終わり」ではない。** #1511 の起票時点で個人を指す値は 20 か所
-あったが、Issue 本文が列挙していたのは 11 か所だった。残りは同じ値が別のファイルへ写って
-いたもので、目視で数え直す限り同じ取りこぼしが起きる。だから値のほうを検査に持たせている。
+**"Fixing the places the Issue named is not the end."** When #1511 was filed, there were 20 places that point to an individual,
+but the Issue body listed only 11. The rest were the same values copied into other files, and
+as long as you recount by eye, the same omission happens. That is why the checks hold the values themselves.
 
-## 公開に切り替えた直後にやること
+## What to do right after switching to public
 
-| 観点 | やること | 機械で押さえているか |
+| Aspect | What to do | Enforced by machine? |
 | --- | --- | --- |
-| 報告窓口 | リポジトリーの Settings › Code security で「Private vulnerability reporting」を有効にする。[SECURITY.md](../../../SECURITY.md) が案内する報告経路で、無効のままだと Security タブに報告ボタンが出ない（非公開リポジトリーでは有効にできない） | ✕（手で） |
+| Reporting channel | In the repository's Settings › Code security, enable "Private vulnerability reporting". It is the reporting route that [SECURITY.md](../../../SECURITY.md) points to, and if it stays disabled, no report button appears on the Security tab (it cannot be enabled on a private repository) | ✕ (by hand) |
 
 ---
 
-## 履歴を書き換えないと決めた根拠
+## Rationale for deciding not to rewrite the history
 
-**過去のコミット履歴は書き換えない**（2026-08-11 決定）。
+**We do not rewrite the past commit history** (decided 2026-08-11).
 
-- 決定時点の全 1,139 コミットを走査して、API キー・トークン・実資格情報は検出されなかった。
-  `AKIA…` は AWS が公式ドキュメントで使うサンプル値（`AKIAEXAMPLE` /
-  `AKIAIOSFODNN7EXAMPLE`）で、実データの `config.toml` は一度も追跡されていない。
-  2026-08-23 に [gitleaks](#機械スキャンgitleaks) で機械的に裏取りし、同じ結論になった。
-- 残る論点は個人メールアドレス（author）とローカルパスだけだった。
-- 書き換えれば全コミットの SHA が変わり、既存の PR / Issue に残るコミット参照がすべて
-  切れる。**得られるものに対して壊すものが大きい。**
+- We scanned all 1,139 commits at the time of the decision, and no API keys, tokens or real credentials were detected.
+  `AKIA…` is a sample value that AWS uses in its official documentation (`AKIAEXAMPLE` /
+  `AKIAIOSFODNN7EXAMPLE`), and a `config.toml` with real data has never been tracked.
+  On 2026-08-23 we backed this up mechanically with [gitleaks](#machine-scan-gitleaks) and reached the same conclusion.
+- The only remaining issues were the personal email address (author) and local paths.
+- Rewriting would change the SHA of every commit and break every commit reference left in existing PRs / Issues.
+  **What we would break is large compared with what we would gain.**
 
 ---
 
-## 残すと判断したもの
+## What we decided to leave
 
-| 残すもの | 理由 |
+| What is left | Reason |
 | --- | --- |
-| `kodamanaoki/nextfiler` | 更新チェック（#803）の通信先。`src/infrastructure/github_release_source.rs` / `src/application/update_check_service.rs` / [設定・構成](../specs/operations/configuration.md) / [リリース手順](release.md) で使うほか、バージョン情報ダイアログのリポジトリ URL（`src/presentation/dialogs/about_dialog.rs` の `REPOSITORY_URL`）と `Cargo.toml` の `repository` にも使う。**実装上必要** |
-| `AKIAEXAMPLE` / `AKIAIOSFODNN7EXAMPLE` | AWS が公式ドキュメントで使うサンプルのアクセスキー ID。実在しない |
-| 履歴に残る作業ゴミ | `check_err.txt`（空）・`test_config_cmd.toml`・`build.bat`・`.agent/`。いずれも秘匿情報を含まず、消すには履歴の書き換えが要る |
-| 個人メールアドレス（履歴の author） | 749 コミット（2026-08-23 時点）。書き換えのコストが上と同じ |
+| `kodamanaoki/nextfiler` | The destination of the update check (#803). It is used in `src/infrastructure/github_release_source.rs` / `src/application/update_check_service.rs` / [Settings and configuration](../specs/operations/configuration.md) / [Release procedure](release.md), and also for the repository URL in the About dialog (`REPOSITORY_URL` in `src/presentation/dialogs/about_dialog.rs`) and for `repository` in `Cargo.toml`. **Required by the implementation** |
+| `AKIAEXAMPLE` / `AKIAIOSFODNN7EXAMPLE` | Sample access key IDs that AWS uses in its official documentation. They do not exist |
+| Stray work files left in the history | `check_err.txt` (empty), `test_config_cmd.toml`, `build.bat`, `.agent/`. None of them contains secrets, and removing them would require rewriting the history |
+| Personal email address (author in the history) | 749 commits (as of 2026-08-23). The cost of rewriting is the same as above |
 
 ---
 
-## コミットの author
+## Commit author
 
-`git config user.email` はすでに GitHub の noreply アドレスになっている。それでも
-**2026-04 以降のコミットの author は個人のメールアドレスになっている**——squash merge を
-GitHub 側で行っているため、author に載るのは**ローカル設定ではなく GitHub アカウントの
-公開メールアドレス**だから。
+`git config user.email` is already a GitHub noreply address. Even so,
+**the author of commits since 2026-04 is a personal email address** — because the squash merge is
+done on the GitHub side, what goes into the author is **the public email address of the GitHub account, not the
+local setting**.
 
-今後のコミットで noreply に揃えるには、github.com の Settings → Emails で
-**Keep my email addresses private** を有効化する（リポジトリー側では変えられない）。
+To make future commits use the noreply address, enable
+**Keep my email addresses private** under Settings → Emails on github.com (it cannot be changed on the repository side).
 
 ---
 
-## 依存を足すときに見ること
+## What to look at when you add a dependency
 
-`cargo add` したら、その依存が引き込むライセンスを確かめる。
+After a `cargo add`, check the licenses that the dependency pulls in.
 
 ```bash
 cargo metadata --format-version 1
 ```
 
-- **GPL / LGPL / AGPL が増えていないか。** 推移的に入るので、直接の依存だけ見ても足りない。
-  #1511 の時点で GPL-3.0 の `noalloc` が **MIT のクレート 2 段下**にいて、MIT で配る
-  バイナリーと両立しなかった（#1837。上流が `hadris-common 2.1.0` で `heapless` へ
-  置き換えたので、`hadris-iso` を 2 系へ上げて解消した）。
-  **ここは `tests/publishing_test.rs` が機械で押さえている**——通常依存の到達集合ぜんぶを
-  `cargo metadata` から数え、許容的なライセンスだけでは満たせないクレートがあれば赤になる。
-  `OR` で許容側を選べるもの（`self_cell` の `Apache-2.0 OR GPL-2.0-only` など）は通る。
-  判定は `PERMISSIVE_LICENSES` の**許可リスト**なので、**見慣れない SPDX 識別子は
-  コピーレフトかどうかに関わらず赤になる**——中身を判断してから表に足すこと。拒否リスト
-  （コピーレフトの綴りを並べる形）にすると、表に無い綴りが黙って通る。
-- **`license` フィールドと同梱物が食い違っていないか。** `unrar_sys` は `MIT OR Apache-2.0`
-  を申告しているが、`vendor/` に入っている UnRAR のソースには独自の条項が付く。
-  **この食い違いは上の検査では捕まらない**（申告しか見ないため）。同梱物は目で見る。
-- 告知が要るものが増えたら [THIRD-PARTY-NOTICES.md](../../../THIRD-PARTY-NOTICES.md) に足す。
-  クレート数の申告も同じテストが照合するので、数え直さないと赤になる。
-- **クレートごとの著作権表示は手で足さない。** リリースのたびに
-  `src/bin/gen_third_party_licenses.rs` が `THIRD-PARTY-LICENSES.md` を生成して zip へ
-  同梱する（#1513）。ライセンスファイルを同梱していないクレートは SPDX の正文で埋め、
-  埋めたことを一覧の冒頭に出す。`packaging/spdx/` に正文が無い識別子を引いたときは
-  **生成が失敗してリリースが止まる**ので、正文を足してから通すこと。
+- **Check that no GPL / LGPL / AGPL has been added.** They come in transitively, so looking only at direct dependencies is not enough.
+  At the time of #1511, the GPL-3.0 `noalloc` sat **two levels below an MIT crate**, and it was
+  incompatible with a binary distributed under MIT (#1837. Upstream replaced it with `heapless` in `hadris-common 2.1.0`,
+  and we resolved it by raising `hadris-iso` to version 2).
+  **`tests/publishing_test.rs` enforces this by machine** — it counts the whole reachable set of normal dependencies
+  from `cargo metadata`, and goes red if any crate cannot be satisfied by permissive licenses alone.
+  Those where an `OR` lets you choose the permissive side (such as `self_cell`'s `Apache-2.0 OR GPL-2.0-only`) pass.
+  The decision uses the **allowlist** `PERMISSIVE_LICENSES`, so **an unfamiliar SPDX identifier
+  goes red regardless of whether it is copyleft** — decide on its substance before adding it to the table. If it were a denylist
+  (a form that lists copyleft spellings), a spelling not in the table would pass silently.
+- **Check that the `license` field and the bundled files do not disagree.** `unrar_sys` declares `MIT OR Apache-2.0`,
+  but the UnRAR source in `vendor/` carries its own terms.
+  **The check above does not catch this disagreement** (it looks only at the declaration). Look at the bundled files by eye.
+- When more items need a notice, add them to [THIRD-PARTY-NOTICES.md](../../../THIRD-PARTY-NOTICES.md).
+  The same test also reconciles the declared number of crates, so if you do not recount, it goes red.
+- **Do not add the copyright notice of each crate by hand.** At every release,
+  `src/bin/gen_third_party_licenses.rs` generates `THIRD-PARTY-LICENSES.md` and bundles it into the zip
+  (#1513). For crates that do not bundle a license file, the SPDX text is filled in,
+  and the fact that it was filled in is shown at the top of the list. If an identifier is looked up for which there is no text in `packaging/spdx/`,
+  **the generation fails and the release stops**, so add the text before running it.
 
 ---
 
-## 機械スキャン（gitleaks）
+## Machine scan (gitleaks)
 
-手動走査（`git log -S` / `git grep`）の結果を機械で裏取りする。
+Back up the results of the manual scan (`git log -S` / `git grep`) mechanically.
 
 ```bash
 gitleaks git --log-opts="--all" --redact --report-path ../gitleaks-report.json .
 ```
 
-`detect` サブコマンドは 8.19 で `git` / `dir` に分かれたので、古い書き方（`gitleaks detect
---source .`）は通らない。レポートはリポジトリーの外へ出す（`--redact` を付けても検出値の
-所在は残るため）。
+The `detect` subcommand was split into `git` / `dir` in 8.19, so the old way of writing it (`gitleaks detect
+--source .`) does not work. Put the report outside the repository (even with `--redact`, the
+location of the detected value remains).
 
-検出があったら、実資格情報なのかサンプル値なのかを 1 件ずつ判断する。誤検出だと判断した
-ものは [`.gitleaksignore`](../../../.gitleaksignore) に**理由を書いて**指紋を載せる——
-除外は *捨てる* 操作なので、後から見て判断をやり直せる形で残す。
+If something is detected, judge one by one whether it is a real credential or a sample value. For
+what you judge to be a false positive, put its fingerprint in [`.gitleaksignore`](../../../.gitleaksignore) **with the reason written** —
+an exclusion is an operation that *throws away*, so leave it in a form that lets you redo the judgment later.
 
-### 2026-08-23 の結果（gitleaks 8.30.1・1,348 コミット・25.16 MB）
+### Result of 2026-08-23 (gitleaks 8.30.1, 1,348 commits, 25.16 MB)
 
-検出 5 件、**すべて誤検出**。
+5 detections, **all false positives**.
 
-| 件数 | 規則 | 実体 |
+| Count | Rule | What it actually was |
 | ---: | --- | --- |
-| 3 | `private-key` | テスト用 SFTP サーバーの使い捨て ed25519 鍵（`src/infrastructure/sftp_filesystem/server_test.rs`）。プロセス内で立てるサーバーの host 鍵・エージェント登録用のクライアント鍵・拒否経路の検証用の別鍵 |
-| 2 | `generic-api-key` | i18n のメッセージキー `name_key: "cmd-m365-logout"`。規則が「`key` を含む名前 + ハイフン区切りの値」に反応した |
+| 3 | `private-key` | Throwaway ed25519 keys of the test SFTP server (`src/infrastructure/sftp_filesystem/server_test.rs`): the host key of the server started in-process, the client key for agent registration, and a separate key for verifying the rejection route |
+| 2 | `generic-api-key` | The i18n message key `name_key: "cmd-m365-logout"`. The rule reacted to "a name that contains `key` + a hyphen-separated value" |
 
-実資格情報は 1 件も無い。`AKIAEXAMPLE` / `AKIAIOSFODNN7EXAMPLE` は gitleaks の AWS 規則
-自身がサンプル値として弾いており、検出に上がらなかった。
+There is not a single real credential. `AKIAEXAMPLE` / `AKIAIOSFODNN7EXAMPLE` are rejected by gitleaks' own AWS rule
+as sample values, and did not come up as detections.
 
-詳細は #1511 のコメントにも残してある。
+The details are also left in the comments on #1511.

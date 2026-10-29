@@ -1,68 +1,68 @@
 # NextFiler TODO List
 
-## 🧪 テスト拡充 (Testing)
+## 🧪 Testing
 
-## 🔧 リファクタリング (Refactoring)
+## 🔧 Refactoring
 
-## 📚 ドキュメント (Documentation)
+## 📚 Documentation
 
-## 🚀 機能追加 (Features)
+## 🚀 Features
 
-### 一般機能
-- [x] **ブックマーク**: 頻繁にアクセスするパスを登録・ジャンプできる機能（登録フォルダー。`registered_folder_manager.rs`・設定のブックマークパネル）
-- [x] **コマンドパレット**: リスト/ツリーにフォーカスがある状態で `:` キーを押すと Omnibar のコマンドモードが開き、パレット掲載対象（`Command::in_palette`）のうち現在の文脈で実行可能なコマンドを検索・実行（#42）。`in_palette: false` のコマンドと、現在の選択・パスで無効なコマンドは候補に出ない
-- [x] **キーバインディング**: `config.toml` の `[keybindings]` で、全コマンド（`command_registry::COMMANDS`）のショートカットキーを変更（#41 / #1530）。予約キー（`Ctrl` を伴わない `/` `:` `S`（`Shift` / `Alt` 併用を含む）、`Enter`/`Esc`/`Tab`/`Backspace`、インクリメンタルサーチの起動修飾+英字（既定は `Shift`+英字（#2585 より前は `Ctrl`+英字）。起動修飾は `[incremental_search]` で変更できる。#1380）、`Ctrl+Alt`+英字（AltGr）、`Alt+F4`/`Alt+Space`）は固定で、割り当てても無視される。単独の `PageUp`/`PageDown` は #1575 で割り当てられるようになった
-- [x] **ピン留めフォルダー**: `^` でフォルダーをピン留めし、ツリーの「ピン留め」セクション（`pinned://`）から辿る（#657）
+### General features
+- [x] **Bookmarks**: a feature to register frequently visited paths and jump to them (called *registered folders* in the code: `registered_folder_manager.rs`; the Bookmarks panel in Settings)
+- [x] **Command palette**: pressing the `:` key while the list or tree has focus opens the address bar's command mode, and searches for and runs the commands that can be run in the current context among those listed in the palette (`Command::in_palette`) (#42). Commands with `in_palette: false`, and commands that are disabled for the current selection or path, do not appear as candidates
+- [x] **Key bindings**: change the keyboard shortcut of every command (`command_registry::COMMANDS`) in `[keybindings]` of `config.toml` (#41 / #1530). Reserved keys (`/` `:` `S` without `Ctrl` (including combinations with `Shift` / `Alt`), `Enter`/`Esc`/`Tab`/`Backspace`, the incremental-search start modifier + a letter (by default `Shift` + a letter (`Ctrl` + a letter before #2585); the start modifier can be changed in `[incremental_search]`; #1380), `Ctrl+Alt` + a letter (AltGr), `Alt+F4`/`Alt+Space`) are fixed, and assigning them is ignored. A lone `PageUp`/`PageDown` became assignable in #1575
+- [x] **Pinned folders**: pin a folder with `^` and reach it from the "Pinned" section of the tree (`pinned://`) (#657)
 
-### ファイル操作
+### File operations
 
-- [x] **Undo/Redo**: リネーム・生成（フォルダー / ファイル / 複製）・削除・コピー・移動・ショートカット作成・一括リネーム・属性/タイムスタンプ一括変更を統一履歴へ記録し、**可逆条件を満たすものだけ**取り消し・やり直しできる（#541）。属性/タイムスタンプ変更以外はごみ箱を持つローカル FS が要件で（FS 跨ぎの移動だけは戻し転送経路のため例外的に可逆）、上書きを伴った転送・恒久削除・クラウド上の削除は記録のみで取り消せない。部分失敗した操作は、可逆条件を満たす完了済みの部分だけを取り消せる（#544）
-- [x] **高度な一括リネーム**: 正規表現・ワイルドカード置換、連番付与・桁揃え、大文字小文字変換をリアルタイムプレビュー付きで適用（#43 / #934-#938）
-- [x] **ディレクトリ比較**: 2 ペイン表示時に左右を突き合わせ、欠落・自ペインが新しい・サイズ相違の項目をまとめてマーク（`compare-mark`。#861。既定キー `W` は #1525 で撤去）
-- [x] **フォルダー同期（片方向）**: 左（アクティブペイン）を正として右へ「更新」/「ミラー」で同期。実行前にプレビューを出す（#940）
-- [ ] **双方向同期**: 削除の伝播に前回状態の記録が必要なため未対応（`folder_sync.rs` の将来スコープ）
-- [x] **クイックプレビュー**: プレビューペイン（`F3`。#795 / #796 / #849。#1531 で Quick Look ポップアップ #40 を廃してここへ一本化）でファイルの中身を高速プレビュー。画像・テキスト・コードはネイティブ描画、それ以外は OS の `IPreviewHandler`（PDF 等。#849）に委ねる
-- [x] **フォルダーサイズ計算**: 選択項目の合計サイズを配下まで数えてオンデマンドで求める（メニュー「ツール > フォルダーサイズを計算」。#39）。合計はステータスバー、対象ごとの値は行のサイズ列に出る（サイズ列で並べ替えていれば計算した行が実サイズの位置へ移る。#1426）。走査は Concurrent レーンのジョブで、進捗ダイアログは出さずステータスバーに途中経過を出す。移動・再計算で中断。`list_directory` を持つ FS すべてが対象で、名前代理の reparse point には降りない（クラウドのプレースホルダーは降りる。#1481。DFS link など中身を透過的に読めない reparse フォルダーにも降りない。#2409。読めなかった枝・飛ばしたリンクがあれば「一部読み取れず」と添える）。「ディスク使用量を計算」は占有サイズ（ハードリンクは 1 回）も求めてステータスバーに併記する（ローカルのみ。#1481）。結果は `folder_sizes.toml` に永続キャッシュし、再表示・次回起動後はサイズ列へ `≈` 付きの薄い色で出す（表示中フォルダーの直下の変化を監視で見たら無効化。深い階層の変化は検知しない。#1415）
-- [x] **ファイルタイプサマリー**: 今の一覧（選択があれば選択項目）を拡張子別に数え、件数・合計サイズ・サイズの割合とグループ（実行 / 画像 / 音声 / 動画 / 文書 / 書庫）を一覧表示する読むだけのダイアログ（メニュー「ツール > ファイルタイプサマリー」。#1467）。**列挙済みの項目を畳むだけ**で I/O が無いためジョブも進捗も持たず、一覧を出せる FS ならどこでも動く。数えるのはフィルター適用後の表示中の行で、`..` は数えない。フォルダーは 1 行にまとまり配下は数えない（それは #39 の役目）。グループ表は拡張子別色分け（#865）・検索の `type=`（#650）と共有する
-- [x] **ファイル一覧のエクスポート**: 今の一覧（チェックがあればその項目）を CSV / TSV に書き出す（メニュー「ツール > ファイル一覧をエクスポート」・`export-list`。#1366）。列・形式・BOM・サブフォルダーの再帰をダイアログで選び、書き出しは Concurrent レーンのジョブ（進捗・キャンセル付き。一時ファイル経由で置き換え）。対象はチェック集合で、無ければ表示中の全行（`..` は除く）。検索結果・横断集約一覧からも使える
-- [x] **重複ファイル検索**: 指定フォルダー配下を再帰走査し、**内容が一致する**ファイルを組にして一覧表示する「重複ファイル」ダイアログ（#879）。判定はサイズ → 先頭 64 KiB のハッシュ → 全体のハッシュ（SHA-256）の段階比較で、次の段へ進むのは前の段で一致した組だけ。走査はジョブ（進捗・キャンセル付き）で、結果から「各組の 1 個目以外を選択」→ 削除（ごみ箱・Undo 付き）へ繋がる
-- [x] **ゴミ箱からの復元**: ごみ箱を開いているとき（ごみ箱を基点にした検索結果を含む）、選択項目を元のパスへ復元する（「復元」「すべて復元」。シェルの `undelete` verb に委ねる。#1326 / #1586 / #1784）
-- [ ] **クリップボード履歴（コピーキュー）**: 複数回コピーしたファイルをリスト管理し、貼り付け先で履歴から選択できる多段コピーキュー
-- [x] **ファイルハッシュ値表示**: 選択ファイルの MD5 / SHA-1 / SHA-256 を計算して一覧表示し、配布元が公開しているハッシュとの照合とクリップボードへのコピーができる「ファイルの検証」ダイアログ（#643）。読み取りストリームを開ける FS すべて（ローカル / アーカイブ内 / クラウド / SFTP / FTP / WebDAV）が対象で、計算はジョブ（進捗・キャンセル付き）。デジタル署名（Authenticode）の検証（#1240）も同じダイアログに載り、署名者・証明書チェーン・タイムスタンプと `WinVerifyTrust` の信頼判定を表示する（`WinVerifyTrust` が実ファイルパスを要求するためローカル限定）
-- [x] **チェックサムファイルの作成と一括検証**: 選択ファイルから `.sha256` / `.sha1` / `.md5` / `.sfv` を書き出し（1 つにまとめる / ファイルごと）、チェックサムファイルに書かれた全ファイルを現在のフォルダー基準で一括照合して一致 / 不一致 / 見つかりません / 読み取れない を一覧表示する（#1391、Total Commander の `cm_CRCcreate` / `cm_CRCcheck` 相当）。書式は GNU coreutils / BSD / SFV を読み、アルゴリズムは行ごとの桁数で決める
-- [x] **バッチ属性変更**: 複数ファイルの読み取り専用・隠しファイル・システム・アーカイブ属性（#1464 で非インデックス・圧縮・暗号化を追加）を 3 状態チェックボックス（付与 / 解除 / 変更しない）でまとめて変更するダイアログ（#939）。属性ビットを持つのはローカル FS だけで、非対応 FS は `Unsupported` を返す（Graph / Box / Google Drive）か、変更を無視して成功扱いにする（Dropbox / WebDAV / 接続型 FS）
+- [x] **Undo/Redo**: renaming, creating (folder / file / duplicate), deleting, copying, moving, creating shortcuts, batch rename, and bulk attribute/timestamp changes are recorded in the unified history, and **only those that satisfy the reversibility condition** can be undone and redone (#541). Except for attribute/timestamp changes, the requirement is a local FS that has a Recycle Bin (a move across file systems alone is reversible as an exception, because it goes through the transfer route that moves things back); transfers that involved an overwrite, permanent deletion, and deletion on the cloud are only recorded and cannot be undone. For an operation that partly failed, only the completed part that satisfies the reversibility condition can be undone (#544)
+- [x] **Advanced batch rename**: applies regular-expression and wildcard replacement, sequence numbers and zero-padding, and case conversion, with a real-time preview (#43 / #934-#938)
+- [x] **Directory comparison**: with two panes shown, compares left and right, and marks together the items that are missing, newer in this pane, or different in size (`compare-mark`. #861. The default key `W` was removed in #1525)
+- [x] **Folder synchronization (one-way)**: synchronizes with the left (the active pane) as the source of truth to the right, by "Update" / "Mirror". A preview is shown before execution (#940)
+- [ ] **Two-way synchronization**: not supported, because propagating deletions requires a record of the previous state (future scope of `folder_sync.rs`)
+- [x] **Quick preview**: quickly previews the contents of a file in the Preview Pane (`F3`. #795 / #796 / #849. #1531 removed the Quick Look popup #40 and unified it here). Images, text and code are drawn natively, and everything else is left to the OS `IPreviewHandler` (PDF and so on. #849)
+- [x] **Folder size calculation**: obtains the total size of the selected items, counting down into their contents on demand (menu "Tools > Calculate Folder Size". #39). The total appears in the status bar, and the value for each target appears in the Size column of its row (if sorted by the Size column, the calculated row moves to the position of its actual size. #1426). The scan is a job on the Concurrent lane; no progress dialog is shown, and progress along the way appears in the status bar. It is interrupted by navigating or recalculating. Every FS that has `list_directory` is a target, and it does not descend into name-surrogate reparse points (it does descend into cloud placeholders. #1481. It also does not descend into reparse folders whose contents cannot be read transparently, such as DFS links. #2409. If there is a branch that could not be read or a link that was skipped, "partly unreadable" is appended). "Calculate Usage on Disk" also obtains the occupied size (a hard link counted once) and shows it alongside in the status bar (local only. #1481). The result is persisted in the cache `folder_sizes.toml`, and on redisplay and after the next launch it is shown in the Size column in a pale color with a `≈` prefix (it is invalidated when a change directly under the displayed folder is seen by the watcher; changes in deeper levels are not detected. #1415)
+- [x] **File type summary**: a read-only dialog that counts the current list (the selected items, if there is a selection) by extension and lists the count, the total size, the share of size, and the group (Executable / Image / Audio / Video / Document / Archive) (menu "Tools > File Type Summary". #1467). It only **folds already-enumerated items** and has no I/O, so it has neither a job nor progress and works on any FS that can show a list. What it counts are the rows being displayed after the filter is applied, and `..` is not counted. A folder is one row and its contents are not counted (that is the role of #39). The group table is shared with the per-extension coloring (#865) and the search `type=` (#650)
+- [x] **File list export**: writes the current list (the checked items, if any are checked) to CSV / TSV (menu "Tools > Export File List" and `export-list`. #1366). The columns, the format, the BOM and recursion into subfolders are chosen in the dialog, and the writing is a job on the Concurrent lane (with progress and cancellation; it is replaced via a temporary file). The target is the set of checks, or, if there are none, all displayed rows (excluding `..`). It can also be used from search results and aggregated lists across locations
+- [x] **Duplicate file search**: a "Duplicate Files" dialog that recursively scans under a specified folder and lists the files whose **contents are identical**, grouped into sets (#879). The decision is a staged comparison of size → hash of the first 64 KiB → hash of the whole file (SHA-256), and only the sets that matched at the previous stage move on to the next. The scan is a job (with progress and cancellation), and from the result it leads to "select all but the first of each set" → delete (to the Recycle Bin, with Undo)
+- [x] **Restore from the Recycle Bin**: while the Recycle Bin is open (including search results based at the Recycle Bin), restores the selected items to their original paths ("Restore" and "Restore All". Left to the shell's `undelete` verb. #1326 / #1586 / #1784)
+- [ ] **Clipboard history (copy queue)**: a multi-stage copy queue that manages files copied several times as a list and lets you choose from the history at the paste destination
+- [x] **File hash display**: the "Verify Files" dialog, which computes and lists the MD5 / SHA-1 / SHA-256 of the selected files, and lets you compare them with a hash published by the distributor and copy them to the clipboard (#643). Every FS that can open a read stream (local / inside an archive / cloud / SFTP / FTP / WebDAV) is a target, and the computation is a job (with progress and cancellation). Verification of the digital signature (Authenticode) (#1240) is also in the same dialog, and shows the signer, the certificate chain, the timestamp, and the trust decision of `WinVerifyTrust` (local only, because `WinVerifyTrust` requires a real file path)
+- [x] **Creating checksum files and bulk verification**: writes `.sha256` / `.sha1` / `.md5` / `.sfv` from the selected files (combined into one / one per file), and checks in bulk all the files written in a checksum file against the current folder, listing OK / Mismatch / Missing / Unreadable (#1391, the counterpart of Total Commander's `cm_CRCcreate` / `cm_CRCcheck`). It reads the GNU coreutils / BSD / SFV formats, and decides the algorithm from the number of digits on each line
+- [x] **Batch attribute change**: a dialog that changes together the read-only, hidden, system and archive attributes of multiple files (#1464 added not-indexed, compressed and encrypted) with three-state checkboxes (set / clear / leave unchanged) (#939). Only the local FS has attribute bits, and an unsupported FS either returns `Unsupported` (Graph / Box / Google Drive) or ignores the change and treats it as a success (Dropbox / WebDAV / connection file systems)
 
-### ファイルシステム拡張
-- [x] **シェルネームスペース**: シェルネームスペース（ゴミ箱、PCなど）のブラウズ対応（`shell_filesystem.rs`）
-- [x] **圧縮ファイル**: 圧縮ファイルの中身をフォルダーとしてブラウズ（ZIP/RAR/7z/tar 系/gz/bz2/xz/zst/lz4/CAB/ISO/LZH。物理書庫の ZIP は書き込み可＝#1477、ネストした書庫と ZIP 以外は読み取り専用）
-- [x] **クラウドストレージ**: SharePoint / OneDrive（Business・Personal）/ Google Drive / Dropbox / Box に対応（サービスごとに有効／無効を設定でき、既定はすべて無効）。iCloud Drive はサードパーティ向けの公開 API が無いため対象外（#408 検討クローズ）で、iCloud for Windows の同期フォルダーをローカルとして扱う
-- [x] **ネットワークプロトコル**: SMB（UNC パス）/ SFTP（`sftp://`。#539）/ FTP・FTPS（`ftp://` / `ftps://`。#871）/ WebDAV（`webdav://` / `davs://`。#870）/ S3・S3 互換（`s3://` / `s3http://`。#407）/ Seafile（`seafile://` / `seafilehttp://`。#2537）/ MEGA（`mega://`。#2536）に対応
-- [x] **ポータブルデバイス（MTP/PTP）**: USB でつないだスマホ・デジタルカメラを `wpd://<デバイス名>/<ストレージ>/…` としてブラウズ・コピー・フォルダー作成・改名・削除（ツリーの「デバイス」セクション `devices://`。#1401）。抜き差しはツリーと `devices://` へ自動で反映される（`WM_DEVICECHANGE`。#2758）。サムネイル・ネイティブ Copy/Move は対象外
-- [x] **検索フォルダー**: 検索結果を仮想フォルダー（`search://`）として扱い、そのまま辿れる。リスト/ツリーにフォーカスがある状態で `S` キーを押すと Omnibar の検索モードが開く（#482 / #649）
-- [x] **ファイルタグ付け**: OSの階層構造に依存しないファイル/フォルダーへのタグ付けと抽出機能（#1317 / #1318 / #1319 / #1410 / #1455 / #1769）。色付きタグを付与し、`tag://{id}` でそのタグの付いた項目を横断して一覧できる。キーボードでのクイック付与と全解除、自動付与ルール、一時タグを持つ（[ファイルタグ](../specs/ui/tags.md)）
+### File system extensions
+- [x] **Shell namespace**: browsing support for the shell namespace (Recycle Bin, This PC, etc.) (`shell_filesystem.rs`)
+- [x] **Archives**: browse the contents of an archive as a folder (ZIP/RAR/7z/tar family/gz/bz2/xz/zst/lz4/CAB/ISO/LZH. A ZIP that is a physical archive is writable = #1477; nested archives and everything other than ZIP are read-only)
+- [x] **Cloud storage**: supports SharePoint / OneDrive (Business and Personal) / Google Drive / Dropbox / Box (each service can be enabled or disabled in the settings, and all are disabled by default). iCloud Drive is out of scope because there is no public API for third parties (#408 study closed), and the synced folder of iCloud for Windows is treated as local
+- [x] **Network protocols**: supports SMB (UNC paths) / SFTP (`sftp://`. #539) / FTP and FTPS (`ftp://` / `ftps://`. #871) / WebDAV (`webdav://` / `davs://`. #870) / S3 and S3-compatible (`s3://` / `s3http://`. #407) / Seafile (`seafile://` / `seafilehttp://`. #2537) / MEGA (`mega://`. #2536)
+- [x] **Portable devices (MTP/PTP)**: browse, copy, create folders in, rename and delete on a smartphone or digital camera connected over USB as `wpd://<device name>/<storage>/…` (the "Devices" section of the tree, `devices://`. #1401). Connecting and disconnecting are reflected automatically in the tree and in `devices://` (`WM_DEVICECHANGE`. #2758). Thumbnails and native Copy/Move are out of scope
+- [x] **Search folders**: treats search results as a virtual folder (`search://`) that can be followed as is. Pressing the `S` key while the list or tree has focus opens the address bar's search mode (#482 / #649)
+- [x] **File tagging**: tagging files and folders independently of the OS hierarchy, and extracting by tag (#1317 / #1318 / #1319 / #1410 / #1455 / #1769). You assign colored tags, and `tag://{id}` lists the items carrying that tag across locations. It has quick assignment and clear-all from the keyboard, automatic assignment rules, and temporary tags ([File tags](../specs/ui/tags.md))
 
-### 検索・フィルター
-- [x] **インクリメンタルフィルター**: リスト/ツリーにフォーカスがある状態で `/` キーを押すと Omnibar のフィルターモードが開き、表示エントリをリアルタイム絞り込み（#642）。ツリーにフォーカスがあるときはツリーを絞り込む（#1447）
-- [x] **コンテンツ検索（全文検索）**: `content:` トークン（URL では `&content=`）で**ファイルの中身**を含む検索を行い結果をリスト表示（#800）。テキストスキャンは独自実装で、Windows Search インデックスは使わない
+### Search and filter
+- [x] **Incremental filter**: pressing the `/` key while the list or tree has focus opens the address bar's filter mode, and narrows the displayed entries in real time (#642). When the tree has focus, it narrows the tree (#1447)
+- [x] **Content search (full-text search)**: with the `content:` token (`&content=` in a URL), searches including the **contents of files** and shows the results as a list (#800). The text scan is our own implementation and does not use the Windows Search index
 
-### セッション・状態管理
-- [x] **セッション保存と復元**: 終了時のタブ一覧・アクティブタブ・ペイン構成（2 ペイン / ツリー / スプリッター / プレビューペイン）を `config.toml` へ保存し、次回起動時に復元。保存対象は**ローカル（`Physical` かつ非 SMB）のタブと `tag://{id}` のタブ**で、クラウド / Shell / SMB のタブは除外される。タブのロック状態も保存する（#1395）。片側にローカルタブが残らなければシングルペインへ縮退し、両側とも残らなければ既定の `C:\` で起動する。表示モードとソート状態はフォルダーごとのビュープロパティが持つ（#478）。起動時に開く場所は、前回の復元・固定フォルダー・ホーム画面から選べる（#1472、`startup_location`）
-- [ ] **ピン留めタブ**: タブを固定してセッションをまたいで常に表示させる機能（ブックマークとは別概念）。タブロック（#1395）で、閉じられない固定とセッションをまたいだ保存（`left_locked_tabs` / `right_locked_tabs`）は実装済み
+### Session and state management
+- [x] **Saving and restoring the session**: saves the tab list, the active tab and the pane configuration (two panes / tree / splitter / Preview Pane) at exit to `config.toml`, and restores them at the next launch. What is saved is **local tabs (`Physical` and not SMB) and `tag://{id}` tabs**, and cloud / Shell / SMB tabs are excluded. The lock state of tabs is also saved (#1395). If no local tab remains on one side, it collapses to a single pane, and if none remain on either side, it starts with the default `C:\`. The display mode and sort state are held by the per-folder view properties (#478). The location to open at startup can be chosen from restoring the previous one, a fixed folder, or the Home view (#1472, `startup_location`)
+- [ ] **Pinned tabs**: a feature to fix a tab so that it is always shown across sessions (a different concept from bookmarks). With tab locking (#1395), pinning that cannot be closed and saving across sessions (`left_locked_tabs` / `right_locked_tabs`) are already implemented
 
-### 国際化 (i18n)
+### Internationalization (i18n)
 
-### UI/UX改善
-- [x] **外観**: Fluent2, Material Designなどのモダンなデザイン適用。Windows 11 Fluent Design 準拠への移行（#670）でカラートークン・Fluent グリフ・タイポグラフィ・Mica・角丸選択・パンくず・コマンドバー・コンテキストメニュー・ステータスバー・タブバーの仕上げ（#679）・ホーム画面（#681）・モーション（#682）まで適用済み
-- [x] **テーマ対応**: ダークモード/ライトモード切替機能（`theme.rs`・`dark_mode.rs`・設定のテーマパネル）
-- [ ] **カラーテーマ**: ユーザーによるアクセントカラー等のカスタマイズ（現状はシステムアクセントカラーへの追従のみ。#671）
-- [ ] **背景画像**: ウィンドウ背景への画像設定（不透明度調整など）
-- [x] **タブの色とカスタム名**: タブの下辺に色帯を付け、タブ名を変更する（右クリックメニュー。パス単位で `config.toml` の `tab_decorations` に保存。#1437）
-- [ ] **パスに基づく背景色の自動変更**: 特定のパス（本番環境、システムフォルダー等）に基づくタブや背景色の自動変更（#1437 の色は利用者が場所ごとに選ぶもので、パスの条件による自動適用ではない）
-- [ ] **コマンドバーの機能強化**: 標準で使用できるコマンドボタンの種類を増やし、より多くの操作をワンクリックで実行可能にする
-- [ ] **ツールバーのカスタマイズ**: ユーザーがツールバー（コマンドバー）に表示するボタンを自由に配置・変更し、その設定を保存・復元できる機能
-- [ ] **ペインレイアウトのプリセット保存**: 左右ペイン・ツリー表示等のレイアウト構成を名前付きプリセットとして保存・瞬時切り替えできる機能（関連: タブセット（#1396）はタブの並びを名前付きで保存・復元するもので、ペイン構成そのものは対象外）
-- [x] **サイドボタン対応**: 進む/戻るサイドボタン（`XBUTTON1` / `XBUTTON2`）でのナビゲーション履歴移動（#900）
-- [x] **マウスジェスチャー**: 一覧・ツリーの余白（設定で行の上も可）を右ボタンで押したまま上下左右へ動かし、離した方向列にコマンドを実行（既定は左＝戻る・右＝進む・上＝上のフォルダーへ。`[mouse_gestures]`。#1436）
-- [ ] **右ボタン+ホイールでのタブ切り替え**: マウスジェスチャーとは別の、ホイール操作によるタブ切り替え機能（未実装。タブバー上のホイールは、あふれたタブ列を横へ送る操作として実装済み＝#1257。タブの切り替えではない）
+### UI/UX improvements
+- [x] **Appearance**: applying a modern design such as Fluent 2 or Material Design. The migration to Windows 11 Fluent Design compliance (#670) has applied color tokens, Fluent glyphs, typography, Mica, rounded selection, breadcrumbs, the command bar, the context menu, the status bar, the finishing of the tab bar (#679), the Home view (#681), and motion (#682)
+- [x] **Theme support**: a switch between dark mode and light mode (`theme.rs`, `dark_mode.rs`, the Theme panel in Settings)
+- [ ] **Color themes**: user customization of the accent color and so on (currently it only follows the system accent color. #671)
+- [ ] **Background image**: setting an image on the window background (with opacity adjustment and so on)
+- [x] **Tab color and custom name**: puts a color band on the bottom edge of a tab and renames the tab (context menu. Saved per path in `tab_decorations` of `config.toml`. #1437)
+- [ ] **Automatic background color change based on path**: automatically changing the tab or background color based on particular paths (production environments, system folders, etc.) (the color of #1437 is chosen by the user per location, and is not automatically applied by a path condition)
+- [ ] **Stronger command bar**: increase the kinds of command buttons available by default, so that more operations can be run with one click
+- [ ] **Toolbar customization**: a feature that lets the user freely place and change the buttons shown on the toolbar (command bar), and save and restore that setting
+- [ ] **Saving pane layout presets**: a feature to save a layout configuration such as left/right panes and the tree view as a named preset and switch to it instantly (related: tab sets (#1396) save and restore the arrangement of tabs by name, and the pane configuration itself is out of scope)
+- [x] **Side button support**: moving through the navigation history with the back/forward side buttons (`XBUTTON1` / `XBUTTON2`) (#900)
+- [x] **Mouse gestures**: with the right button held down on the margin of the list or tree (optionally on a row too, in the settings), move up, down, left or right, and run the command for the sequence of directions when you release (by default left = Back, right = Forward, up = Go to the parent folder. `[mouse_gestures]`. #1436)
+- [ ] **Switching tabs with right button + wheel**: a tab-switching feature using the wheel, separate from mouse gestures (not implemented. The wheel on the tab bar is already implemented as an operation that scrolls the overflowing row of tabs sideways = #1257. It is not tab switching)
 
-## 🐛 バグ修正 (Bug Fixes)
+## 🐛 Bug Fixes
