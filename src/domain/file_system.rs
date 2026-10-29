@@ -2162,7 +2162,7 @@ pub enum TransferPlacement {
     #[default]
     Flat,
     /// **Fold** the location the list carries ([`FileItem::relative_dir`]) **into the name** and
-    /// place directly under the destination (flatten copy / flatten move; equivalent to AFXW; #1479).
+    /// place directly under the destination (flatten copy / flatten move; equivalent to AFxW; #1479).
     ///
     /// It is the counterpart of [`KeepFolders`](Self::KeepFolders), and **the collection is the same;
     /// only the placement differs**. That one cuts the location as subfolders, while this one joins
