@@ -1,24 +1,27 @@
-//! ローマ字 → ひらがな読みの変換（#864 migemo 対応インクリメンタルサーチ）。
+//! Conversion from romaji to a hiragana reading (incremental search with migemo support, #864).
 //!
-//! migemo 辞書は「読み(ひらがな) → 単語」の対応表なので、`kessan` のようなローマ字入力を
-//! 辞書に問い合わせるには、まず読み `けっさん` へ直す必要がある。ここはその変換だけを持つ。
-//! 辞書も検索も参照しない純粋な文字列処理なので domain に置く。
+//! A migemo dictionary is a table of "reading (hiragana) → word", so to query the dictionary with
+//! romaji input such as `kessan`, it must first be converted to the reading `けっさん`. This module
+//! holds only that conversion. It is pure string processing that references neither the
+//! dictionary nor search, so it lives in domain.
 //!
-//! 綴りは 1 つのかなに対して複数ありうる（`shi` / `si`、`ja` / `zya` / `jya`）。表を
-//! [`romaji_table!`] の 1 呼び出しに閉じ、綴りから引く変換と「この子音で始まりうるかな」を
-//! **同じ表から**導く。子音 → かなの対応を別表に持つと、綴りを 1 行足したときに片方だけ
-//! 更新して素通りする（#866 / #712 と同型の事故）。
+//! One kana can have several spellings (`shi` / `si`, `ja` / `zya` / `jya`). The table is closed
+//! into a single invocation of [`romaji_table!`], and both the conversion that looks up by spelling
+//! and "the kana that can start with this consonant" are derived **from the same table**. If the
+//! consonant → kana mapping were kept in a separate table, adding one spelling would update only
+//! one of them and slip through (the same kind of accident as #866 / #712).
 
-/// ローマ字を読みへ変換した結果。
+/// The result of converting romaji to a reading.
 ///
-/// インクリメンタルサーチは 1 文字ごとに走るため、入力の末尾は母音が来る前の
-/// 子音だけ（`kes` の `s`）で終わることが常態になる。確定した読みと未確定の子音を
-/// 分けて返し、辞書引き側が「`け` で始まり、次が `さ行` の読み」という絞り込みに使う。
+/// Incremental search runs on every character, so it is the normal state for the end of the input
+/// to be only a consonant before the vowel comes (the `s` of `kes`). The confirmed reading and the
+/// unconfirmed consonant are returned separately, and the dictionary lookup side uses them to
+/// narrow down to "a reading that starts with `け` and whose next kana is in the `さ` row".
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Reading {
-    /// 確定したひらがな。
+    /// The confirmed hiragana.
     pub kana: String,
-    /// 末尾に残った未確定のローマ字（子音列）。確定していれば空。
+    /// The unconfirmed romaji (consonants) left at the end. Empty if everything is confirmed.
     pub pending: String,
 }
 
@@ -28,15 +31,18 @@ impl Reading {
     }
 }
 
-/// ローマ字の綴りとひらがなの対応表を生成する。
+/// Generates the table of romaji spellings and hiragana.
 ///
-/// 各行は `"綴り" => "かな"`。同じかなへ複数の綴りを割り当ててよい（逆引きは使わない）。
+/// Each row is `"spelling" => "kana"`. Several spellings may be assigned to the same kana (the
+/// reverse lookup is not used).
 macro_rules! romaji_table {
     ($($romaji:literal => $kana:literal),* $(,)?) => {
-        /// 綴り → かな。最長一致で引くため、綴りの長さは揃っていなくてよい。
+        /// Spelling → kana. It is looked up by longest match, so the spellings need not have the
+        /// same length.
         const ROMAJI_TABLE: &[(&str, &str)] = &[$(($romaji, $kana)),*];
 
-        /// 表中で最も長い綴りの文字数。最長一致の走査幅に使う。
+        /// The number of characters of the longest spelling in the table. Used as the scan width
+        /// of the longest match.
         const MAX_ROMAJI_LEN: usize = {
             let mut max = 0;
             let table = [$($romaji.len()),*];
@@ -53,27 +59,27 @@ macro_rules! romaji_table {
 }
 
 romaji_table! {
-    // あ行
+    // The `あ` row
     "a" => "あ", "i" => "い", "u" => "う", "e" => "え", "o" => "お",
-    // か行
+    // The `か` row
     "ka" => "か", "ki" => "き", "ku" => "く", "ke" => "け", "ko" => "こ",
     "kya" => "きゃ", "kyi" => "きぃ", "kyu" => "きゅ", "kye" => "きぇ", "kyo" => "きょ",
     "ca" => "か", "cu" => "く", "co" => "こ",
     "qa" => "くぁ", "qi" => "くぃ", "qu" => "く", "qe" => "くぇ", "qo" => "くぉ",
-    // が行
+    // The `が` row
     "ga" => "が", "gi" => "ぎ", "gu" => "ぐ", "ge" => "げ", "go" => "ご",
     "gya" => "ぎゃ", "gyi" => "ぎぃ", "gyu" => "ぎゅ", "gye" => "ぎぇ", "gyo" => "ぎょ",
-    // さ行
+    // The `さ` row
     "sa" => "さ", "si" => "し", "shi" => "し", "su" => "す", "se" => "せ", "so" => "そ",
     "sha" => "しゃ", "shu" => "しゅ", "she" => "しぇ", "sho" => "しょ",
     "sya" => "しゃ", "syi" => "しぃ", "syu" => "しゅ", "sye" => "しぇ", "syo" => "しょ",
     "ci" => "し", "ce" => "せ",
-    // ざ行
+    // The `ざ` row
     "za" => "ざ", "zi" => "じ", "ji" => "じ", "zu" => "ず", "ze" => "ぜ", "zo" => "ぞ",
     "ja" => "じゃ", "ju" => "じゅ", "je" => "じぇ", "jo" => "じょ",
     "jya" => "じゃ", "jyi" => "じぃ", "jyu" => "じゅ", "jye" => "じぇ", "jyo" => "じょ",
     "zya" => "じゃ", "zyi" => "じぃ", "zyu" => "じゅ", "zye" => "じぇ", "zyo" => "じょ",
-    // た行
+    // The `た` row
     "ta" => "た", "ti" => "ち", "chi" => "ち", "tu" => "つ", "tsu" => "つ",
     "te" => "て", "to" => "と",
     "cha" => "ちゃ", "chu" => "ちゅ", "che" => "ちぇ", "cho" => "ちょ",
@@ -82,67 +88,69 @@ romaji_table! {
     "tha" => "てゃ", "thi" => "てぃ", "thu" => "てゅ", "the" => "てぇ", "tho" => "てょ",
     "tsa" => "つぁ", "tsi" => "つぃ", "tse" => "つぇ", "tso" => "つぉ",
     "twu" => "とぅ",
-    // だ行
+    // The `だ` row
     "da" => "だ", "di" => "ぢ", "du" => "づ", "de" => "で", "do" => "ど",
     "dya" => "ぢゃ", "dyi" => "ぢぃ", "dyu" => "ぢゅ", "dye" => "ぢぇ", "dyo" => "ぢょ",
     "dha" => "でゃ", "dhi" => "でぃ", "dhu" => "でゅ", "dhe" => "でぇ", "dho" => "でょ",
     "dwu" => "どぅ",
-    // な行
+    // The `な` row
     "na" => "な", "ni" => "に", "nu" => "ぬ", "ne" => "ね", "no" => "の",
     "nya" => "にゃ", "nyi" => "にぃ", "nyu" => "にゅ", "nye" => "にぇ", "nyo" => "にょ",
-    // は行
+    // The `は` row
     "ha" => "は", "hi" => "ひ", "hu" => "ふ", "fu" => "ふ", "he" => "へ", "ho" => "ほ",
     "hya" => "ひゃ", "hyi" => "ひぃ", "hyu" => "ひゅ", "hye" => "ひぇ", "hyo" => "ひょ",
     "fa" => "ふぁ", "fi" => "ふぃ", "fe" => "ふぇ", "fo" => "ふぉ",
     "fya" => "ふゃ", "fyu" => "ふゅ", "fyo" => "ふょ",
-    // ば行
+    // The `ば` row
     "ba" => "ば", "bi" => "び", "bu" => "ぶ", "be" => "べ", "bo" => "ぼ",
     "bya" => "びゃ", "byi" => "びぃ", "byu" => "びゅ", "bye" => "びぇ", "byo" => "びょ",
-    // ぱ行
+    // The `ぱ` row
     "pa" => "ぱ", "pi" => "ぴ", "pu" => "ぷ", "pe" => "ぺ", "po" => "ぽ",
     "pya" => "ぴゃ", "pyi" => "ぴぃ", "pyu" => "ぴゅ", "pye" => "ぴぇ", "pyo" => "ぴょ",
-    // ま行
+    // The `ま` row
     "ma" => "ま", "mi" => "み", "mu" => "む", "me" => "め", "mo" => "も",
     "mya" => "みゃ", "myi" => "みぃ", "myu" => "みゅ", "mye" => "みぇ", "myo" => "みょ",
-    // や行
+    // The `や` row
     "ya" => "や", "yi" => "い", "yu" => "ゆ", "ye" => "いぇ", "yo" => "よ",
-    // ら行
+    // The `ら` row
     "ra" => "ら", "ri" => "り", "ru" => "る", "re" => "れ", "ro" => "ろ",
     "rya" => "りゃ", "ryi" => "りぃ", "ryu" => "りゅ", "rye" => "りぇ", "ryo" => "りょ",
-    // わ行
+    // The `わ` row
     "wa" => "わ", "wi" => "うぃ", "wu" => "う", "we" => "うぇ", "wo" => "を",
     "wha" => "うぁ", "who" => "うぉ",
-    // ヴ
+    // `ヴ`
     "va" => "ゔぁ", "vi" => "ゔぃ", "vu" => "ゔ", "ve" => "ゔぇ", "vo" => "ゔぉ",
     "vya" => "ゔゃ", "vyu" => "ゔゅ", "vyo" => "ゔょ",
-    // 小書き（`l` / `x` 前置）
+    // Small kana (prefixed with `l` / `x`)
     "la" => "ぁ", "li" => "ぃ", "lu" => "ぅ", "le" => "ぇ", "lo" => "ぉ",
     "xa" => "ぁ", "xi" => "ぃ", "xu" => "ぅ", "xe" => "ぇ", "xo" => "ぉ",
     "lya" => "ゃ", "lyu" => "ゅ", "lyo" => "ょ", "ltu" => "っ", "ltsu" => "っ",
     "xya" => "ゃ", "xyu" => "ゅ", "xyo" => "ょ", "xtu" => "っ", "xtsu" => "っ",
     "lwa" => "ゎ", "xwa" => "ゎ",
-    // 撥音。`nn` は次が母音でも「ん」で確定させる綴り。
+    // The syllabic nasal. `nn` is a spelling that confirms `ん` even when a vowel follows.
     "nn" => "ん",
 }
 
-/// 母音。撥音・促音の判定に使う。
+/// Vowels. Used to judge the syllabic nasal and the geminate consonant.
 const VOWELS: &[u8] = b"aiueo";
 
-/// ローマ字を読みの候補へ変換する。
+/// Converts romaji into candidate readings.
 ///
-/// 返す候補は 1 つとは限らない。末尾の `n` は「ん」で終わった読み（`kansan` → `かんさん`）
-/// にも、`na` 等へ続く途中（`kansan` → `かんさ` + `n`）にもなりうるため、両方返して
-/// 呼び出し側に「どちらでも当たる」検索をさせる。どちらか一方に決めてしまうと、
-/// `sin` と打った時点で「新聞(しんぶん)」が落ちるか「品質(しんしつ)」が落ちるかの
-/// どちらかが必ず起きる。
+/// There is not necessarily only one candidate returned. A trailing `n` can be a reading that ends
+/// in `ん` (`kansan` → `かんさん`) and also a point partway to `na` and the like (`kansan` →
+/// `かんさ` + `n`), so both are returned and the caller does a search that "hits either way". If
+/// one of them were chosen, then at the moment `sin` is typed, either `新聞 (しんぶん)` or
+/// `品質 (しんしつ)` would inevitably be dropped.
 ///
-/// 入力は ASCII 英小文字を想定する（インクリメンタルサーチの入力経路が `A-Z` のみ）。
-/// 表に無い文字が現れた時点で変換を打ち切り、そこから先を [`Reading::pending`] へ回す。
+/// The input is expected to be lowercase ASCII letters (the input route of incremental search is
+/// only `A-Z`). At the point where a character not in the table appears, the conversion stops and
+/// the rest goes to [`Reading::pending`].
 pub fn to_readings(romaji: &str) -> Vec<Reading> {
     let primary = convert(romaji);
 
-    // 末尾が「ん」で終わり、かつ入力の末尾が `n` 1 文字（`nn` や `n'` で明示的に確定させた
-    // わけではない）なら、まだ `na` 等へ続く途中でもある。`ん` を落とした読みを別候補に足す。
+    // If it ends in `ん` and the end of the input is a single `n` (not confirmed explicitly with
+    // `nn` or `n'`), it is also partway to `na` and the like. Add the reading with the `ん`
+    // dropped as another candidate.
     let ends_with_bare_n = romaji.ends_with('n')
         && !romaji.ends_with("nn")
         && primary.pending.is_empty()
@@ -156,14 +164,15 @@ pub fn to_readings(romaji: &str) -> Vec<Reading> {
     vec![primary]
 }
 
-/// 貪欲な最長一致で 1 本の読みへ変換する。
+/// Converts into a single reading by greedy longest match.
 fn convert(romaji: &str) -> Reading {
     let bytes = romaji.as_bytes();
     let mut kana = String::with_capacity(romaji.len() * 3);
     let mut i = 0;
 
     while i < bytes.len() {
-        // 促音: 同じ子音が 2 つ続く（`kk` / `ss` / `tt`）。`nn` は撥音なので除く。
+        // Geminate consonant: the same consonant twice in a row (`kk` / `ss` / `tt`). `nn` is the
+        // syllabic nasal, so it is excluded.
         if is_consonant(bytes[i])
             && bytes[i] != b'n'
             && i + 1 < bytes.len()
@@ -174,8 +183,8 @@ fn convert(romaji: &str) -> Reading {
             continue;
         }
 
-        // 撥音: `n` の次が母音でも `y` でもない（`kanji` の `n`、末尾の `n`）。
-        // `nn` / `n'` は表側に持たせてあるので、ここへは来ない。
+        // Syllabic nasal: the `n` is followed by neither a vowel nor `y` (the `n` of `kanji`, a
+        // trailing `n`). `nn` / `n'` are held on the table side, so they never come here.
         if bytes[i] == b'n'
             && !(i + 1 < bytes.len() && (is_vowel(bytes[i + 1]) || bytes[i + 1] == b'y'))
             && !starts_with_at(bytes, i, b"nn")
@@ -185,11 +194,12 @@ fn convert(romaji: &str) -> Reading {
             continue;
         }
 
-        // 表の最長一致。
+        // Longest match against the table.
         //
-        // 切り出しは `str::get` で行う。`&romaji[i..i + len]` と直接スライスすると、
-        // 非 ASCII を含む入力（`kあ` など）で文字境界を割って **panic** する。今の呼び出し元は
-        // インクリメンタルサーチの `A-Z` だけだが、この関数は `pub` なので入力を選ばない。
+        // The cut is done with `str::get`. Slicing directly with `&romaji[i..i + len]` would split a
+        // character boundary and **panic** on input containing non-ASCII (such as `kあ`). The
+        // current callers pass only the `A-Z` of incremental search, but this function is `pub`, so
+        // it cannot choose its input.
         let mut matched = false;
         let max = MAX_ROMAJI_LEN.min(bytes.len() - i);
         for len in (1..=max).rev() {
@@ -204,7 +214,7 @@ fn convert(romaji: &str) -> Reading {
             }
         }
         if !matched {
-            // 表に無い綴り。ここから先は未確定として持ち帰る（`kes` の `s` はこれ）。
+            // A spelling not in the table. Take the rest back as unconfirmed (the `s` of `kes` is this).
             return Reading::new(kana, romaji[i..].to_string());
         }
     }
@@ -212,7 +222,7 @@ fn convert(romaji: &str) -> Reading {
     Reading::new(kana, String::new())
 }
 
-/// 綴りからかなを引く。
+/// Looks up the kana from a spelling.
 fn lookup(spell: &str) -> Option<&'static str> {
     ROMAJI_TABLE
         .iter()
@@ -232,13 +242,14 @@ fn starts_with_at(bytes: &[u8], at: usize, needle: &[u8]) -> bool {
     bytes.len() >= at + needle.len() && &bytes[at..at + needle.len()] == needle
 }
 
-/// 未確定の子音列に続きうるかなの先頭文字を返す。
+/// Returns the first characters of the kana that can follow an unconfirmed consonant sequence.
 ///
-/// `けっさ` + 未確定 `n` から「次は `な行`（`な` `に` `ぬ` `ね` `の` `にゃ`…）」を導き、
-/// 辞書引きの絞り込みに使う。対応は [`ROMAJI_TABLE`] から導出するので、綴りを足したときに
-/// この関数だけ古いままになることがない。
+/// From `けっさ` + unconfirmed `n` it derives "the next is in the `な` row (`な` `に` `ぬ` `ね` `の`
+/// `にゃ`…)", which is used to narrow down the dictionary lookup. The mapping is derived from
+/// [`ROMAJI_TABLE`], so this function alone cannot be left stale when a spelling is added.
 ///
-/// 促音（`kess` の 2 つ目以降の `s`）は呼び出し前に取り除かれている前提。
+/// It is assumed that the geminate consonant (the second and later `s` of `kess`) has been removed
+/// before the call.
 pub fn kana_heads_for(pending: &str) -> Vec<char> {
     let mut heads: Vec<char> = ROMAJI_TABLE
         .iter()
@@ -254,11 +265,13 @@ pub fn kana_heads_for(pending: &str) -> Vec<char> {
 mod tests {
     use super::*;
 
-    /// 変換の期待値表。`to_readings` の先頭候補（主変換）と突き合わせる。
+    /// The table of expected conversion values. Compared with the first candidate of `to_readings`
+    /// (the primary conversion).
     ///
-    /// 表を関数の外に出しておくと、綴りを足したときにここへ 1 行足すだけで検査が増える。
+    /// With the table kept outside the function, adding a spelling only needs one more line here to
+    /// increase the checks.
     const CASES: &[(&str, &str, &str)] = &[
-        // (入力, 期待するかな, 期待する未確定)
+        // (input, expected kana, expected pending)
         ("kessan", "けっさん", ""),
         ("kes", "け", "s"),
         ("kess", "けっ", "s"),
@@ -277,7 +290,8 @@ mod tests {
         ("matte", "まって", ""),
         ("konnnichiha", "こんにちは", ""),
         ("fairu", "ふぁいる", ""),
-        // 表に無い綴りへ入った時点で打ち切る（`th` は `tha`…の途中なので確定できない）。
+        // Stop at the point of entering a spelling not in the table (`th` is partway to `tha`…, so
+        // it cannot be confirmed).
         ("shashinth", "しゃしん", "th"),
         ("ryokou", "りょこう", ""),
         ("happyou", "はっぴょう", ""),
@@ -291,14 +305,14 @@ mod tests {
             assert_eq!(
                 (primary.kana.as_str(), primary.pending.as_str()),
                 (*kana, *pending),
-                "入力 {input:?} の変換"
+                "conversion of input {input:?}"
             );
         }
     }
 
     #[test]
     fn trailing_bare_n_yields_both_readings() {
-        // 末尾の `n` は「ん」で終わった読みにも、`な行`へ続く途中にもなる。
+        // A trailing `n` can be a reading that ends in `ん` and also a point partway to the `な` row.
         let readings = to_readings("kansan");
         assert_eq!(
             readings,
@@ -306,22 +320,27 @@ mod tests {
                 Reading::new("かんさん".to_string(), String::new()),
                 Reading::new("かんさ".to_string(), "n".to_string()),
             ],
-            "末尾 n は確定・未確定の両方を返す"
+            "a trailing n returns both the confirmed and the unconfirmed reading"
         );
     }
 
     #[test]
     fn explicit_nn_is_not_ambiguous() {
-        // `nn` と明示的に打ったなら「ん」で確定。`な行`へ続く候補は返さない。
+        // If `nn` was typed explicitly, `ん` is confirmed. A candidate continuing to the `な` row is
+        // not returned.
         let readings = to_readings("kansann");
-        assert_eq!(readings.len(), 1, "nn で確定させた入力は候補 1 本");
+        assert_eq!(
+            readings.len(),
+            1,
+            "input confirmed with nn has one candidate"
+        );
         assert_eq!(readings[0].kana, "かんさん");
         assert!(readings[0].pending.is_empty());
     }
 
     #[test]
     fn n_before_vowel_is_na_row() {
-        // `な` は撥音ではない。`n` の直後が母音なら な行として読む。
+        // `な` is not the syllabic nasal. If a vowel directly follows the `n`, it is read as the `な` row.
         assert_eq!(to_readings("kana")[0].kana, "かな");
         assert_eq!(to_readings("kanya")[0].kana, "かにゃ");
     }
@@ -332,18 +351,24 @@ mod tests {
         for expected in ['さ', 'し', 'す', 'せ', 'そ'] {
             assert!(
                 heads.contains(&expected),
-                "未確定 s には {expected} が続きうる: {heads:?}"
+                "{expected} can follow an unconfirmed s: {heads:?}"
             );
         }
-        assert!(!heads.contains(&'か'), "s から か行は続かない: {heads:?}");
+        assert!(
+            !heads.contains(&'か'),
+            "the か row cannot follow s: {heads:?}"
+        );
 
-        // 拗音の綴り（`sha` / `sya`）も同じ表から拾えている。
-        assert!(heads.contains(&'し'), "sha / sya の `し` も含む: {heads:?}");
+        // The spellings of contracted sounds (`sha` / `sya`) are also picked up from the same table.
+        assert!(
+            heads.contains(&'し'),
+            "`し` of sha / sya is included too: {heads:?}"
+        );
     }
 
     #[test]
     fn unknown_spelling_becomes_pending() {
-        // 表に無い綴りで打ち切る。変換できたところまでは残す。
+        // Stops at a spelling not in the table. What could be converted is kept.
         let reading = &to_readings("kaq")[0];
         assert_eq!(reading.kana, "か");
         assert_eq!(reading.pending, "q");
@@ -351,17 +376,20 @@ mod tests {
 
     #[test]
     fn non_ascii_input_does_not_panic() {
-        // 直接スライスしていた頃は、非 ASCII の途中でバイト境界を割って panic した。
-        // 変換できるところまで進み、残りを未確定として返す。
+        // When it sliced directly, it split a byte boundary in the middle of non-ASCII and
+        // panicked. It now advances as far as it can convert and returns the rest as unconfirmed.
         let reading = &to_readings("kあ")[0];
         assert_eq!(reading.kana, "");
-        assert_eq!(reading.pending, "kあ", "k 単独は表に無いのでそこから未確定");
+        assert_eq!(
+            reading.pending, "kあ",
+            "k alone is not in the table, so it is unconfirmed from there"
+        );
 
         let reading = &to_readings("kaあい")[0];
         assert_eq!(reading.kana, "か");
         assert_eq!(reading.pending, "あい");
 
-        // 先頭から非 ASCII でも落ちない。
+        // It does not fall over even with non-ASCII from the start.
         assert_eq!(to_readings("あ")[0].pending, "あ");
     }
 
@@ -382,7 +410,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             MAX_ROMAJI_LEN, actual,
-            "最長一致の走査幅が表の最長綴りと一致している"
+            "the scan width of the longest match equals the longest spelling in the table"
         );
     }
 }

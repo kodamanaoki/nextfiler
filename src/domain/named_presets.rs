@@ -1,40 +1,46 @@
-//! 名前付き登録一覧の作法（#1452 / #1487 / #1451）。
+//! Conventions for lists of named registrations (#1452 / #1487 / #1451).
 //!
-//! 一括リネームのプリセット（[`BatchRenamePresetConfig`]）とパターンマークのプリセット
-//! （[`MarkPatternPresetConfig`]）、保存可能フィルターのプリセット（[`SavedFilterConfig`]）は
-//! **器（config の配列）を共有しない**——中身は互いに無関係で、1 つの配列へ混ぜると片方の
-//! スキーマ変更が他方の読み込みを巻き込む（#1446 の面が広がる）。共通なのは「名前」の扱い
-//! だけなので、そこだけをここへ抽出する。
+//! The batch-rename presets ([`BatchRenamePresetConfig`]), the pattern-mark presets
+//! ([`MarkPatternPresetConfig`]) and the saved-filter presets ([`SavedFilterConfig`]) **do not
+//! share a container (an array in config)** — their contents are unrelated to one another, and
+//! mixing them into one array would drag a schema change of one into the loading of the other
+//! (widening the surface of #1446). Only the handling of the "name" is common, so only that is
+//! extracted here.
 //!
-//! - 名前は前後の空白を落とす。**大文字小文字は区別する**（利用者が付けた表示名なので、
-//!   `Photos` と `photos` を同じ名前とは決めない）。
-//! - 名前が空になる登録は一覧に出さない（選べない項目になる）。
-//! - 同名は 1 件に畳む。上書きは**その位置のまま**（並び順＝保存順なので末尾へ飛ばさない）。
+//! - A name has its surrounding whitespace dropped. **Case is distinguished** (it is a display
+//!   name the user gave, so `Photos` and `photos` are not decided to be the same name).
+//! - A registration whose name becomes empty is not shown in the list (it would be an item that
+//!   cannot be selected).
+//! - Entries with the same name are collapsed into one. An overwrite **stays in its position**
+//!   (the display order = the saved order, so it is not sent to the end).
 //!
 //! [`BatchRenamePresetConfig`]: crate::domain::config::BatchRenamePresetConfig
 //! [`MarkPatternPresetConfig`]: crate::domain::config::MarkPatternPresetConfig
 //! [`SavedFilterConfig`]: crate::domain::config::SavedFilterConfig
 
-/// 名前で引ける登録。config の型がこれを実装すると、上の作法をそのまま共有できる。
+/// A registration that can be looked up by name. When a config type implements this, it can share
+/// the conventions above as they are.
 pub trait NamedPreset {
-    /// 登録の名前（未設定は空文字）。
+    /// The name of the registration (empty string if unset).
     fn preset_name(&self) -> &str;
-    /// 正規化した名前を書き戻す。
+    /// Writes the normalized name back.
     fn set_preset_name(&mut self, name: String);
 }
 
-/// 名前を正規化する。前後の空白を落とすだけ。
+/// Normalizes a name. It only drops the surrounding whitespace.
 pub fn normalize_name(raw: &str) -> String {
     raw.trim().to_string()
 }
 
-/// 名前が完全一致する登録の位置。**空の名前はどの登録にも当たらない**。
+/// The position of the registration whose name matches exactly. **An empty name matches no
+/// registration.**
 ///
-/// [`NamedPreset::preset_name`] は「名前が未設定」を空文字へ潰す（config の型はどれも
-/// `Option<String>` で持つ）ので、空文字で引けると**名前の無い登録に当たってしまう**。
-/// [`sanitize`] を通した一覧にはそもそも入っていないが、それを暗黙の前提にすると
-/// [`button_states`] が空欄の名前で「削除」を有効にしうる形になる。ここで弾いておけば
-/// 前提が要らない。
+/// [`NamedPreset::preset_name`] collapses "the name is unset" into an empty string (every config
+/// type holds it as an `Option<String>`), so if an empty string could be looked up, it would **hit
+/// a registration that has no name**. Such an entry is not in a list that went through
+/// [`sanitize`] in the first place, but making that an implicit premise would let
+/// [`button_states`] enable "Delete" for a blank name. Rejecting it here removes the need for the
+/// premise.
 pub fn find<T: NamedPreset>(presets: &[T], name: &str) -> Option<usize> {
     if name.is_empty() {
         return None;
@@ -42,16 +48,18 @@ pub fn find<T: NamedPreset>(presets: &[T], name: &str) -> Option<usize> {
     presets.iter().position(|p| p.preset_name() == name)
 }
 
-/// 設定から読んだ一覧を、一覧に出せる形へ整える。
+/// Arranges a list read from the settings into a form that can be shown in a list.
 ///
-/// 名前の無い（または空白だけの）登録は落とす。同名が複数ある設定（手で書けば作れる）は
-/// **先勝ち**で 1 件に畳む——同じ名前が 2 行並ぶと、消したつもりの登録が残る。
+/// A registration with no name (or only whitespace) is dropped. Settings with several entries of
+/// the same name (which can be made by hand-writing) are collapsed into one by **first wins** — if
+/// the same name lined up on two rows, a registration the user thinks they deleted would remain.
 ///
-/// **整えるのは読み込んだ側の持ち物だけ**で、この関数は設定を書き戻さない。書き戻しがいつ
-/// 起きるかは呼び出し側で違う——一括リネームのダイアログは保存・削除の操作をしたときだけ、
-/// パターンマークの設定パネルは**そのパネルを触らずに OK を押しても**（設定ダイアログは
-/// 全パネルの `write_to_config` を毎回走らせる）。後者では、手で書いた同名・空名の登録が
-/// OK 一発で畳まれる。
+/// **What it arranges is only what the loading side owns**, and this function does not write the
+/// settings back. When the write-back happens differs by caller — the batch-rename dialog only
+/// when the user saves or deletes, and the settings panel of pattern marks **even if OK is pressed
+/// without touching that panel** (the settings dialog runs `write_to_config` of all panels every
+/// time). In the latter, hand-written registrations with duplicate or empty names are collapsed by
+/// a single press of OK.
 pub fn sanitize<T: NamedPreset>(presets: Vec<T>) -> Vec<T> {
     let mut out: Vec<T> = Vec::new();
     for mut p in presets {
@@ -65,7 +73,8 @@ pub fn sanitize<T: NamedPreset>(presets: Vec<T>) -> Vec<T> {
     out
 }
 
-/// 登録を追加する。同名があれば**その位置のまま**中身だけ差し替える。
+/// Adds a registration. If one with the same name exists, only the content is replaced, **leaving
+/// it in its position**.
 pub fn upsert<T: NamedPreset>(presets: &mut Vec<T>, preset: T) {
     match find(presets, preset.preset_name()) {
         Some(i) => presets[i] = preset,
@@ -73,14 +82,17 @@ pub fn upsert<T: NamedPreset>(presets: &mut Vec<T>, preset: T) {
     }
 }
 
-/// 名前の欄の内容から「保存」「削除」を押せるかを決める。戻り値は `(保存, 削除)`。
+/// Decides from the content of the name field whether "Save" and "Delete" can be pressed. The
+/// return value is `(save, delete)`.
 ///
-/// 保存は名前が要る——空欄で登録すると、一覧に出せない（＝二度と呼び出せない）ものが増える。
-/// 削除は**その名前の登録が実在するときだけ**——打ちかけの名前で押せてしまうと、何が消えるのか
-/// 押す前に分からない。
+/// Saving needs a name — registering with a blank would add entries that cannot be shown in the
+/// list (= can never be called up again). Delete is allowed **only when a registration with that
+/// name actually exists** — if it could be pressed with a half-typed name, it would be impossible
+/// to tell what will be deleted before pressing.
 ///
-/// HWND を持たないのは、この 2 つが docs に書いた仕様そのものだからである。コントロールの
-/// 有効/無効として直に書くと、述語が反転しても実機を触るまで誰も気づかない。
+/// It holds no HWND because these two are the very specification written in the docs. If they were
+/// written directly as the enabled/disabled state of controls, nobody would notice even if the
+/// predicate were inverted until touching the running app.
 pub fn button_states<T: NamedPreset>(presets: &[T], raw_name: &str) -> (bool, bool) {
     let name = normalize_name(raw_name);
     (!name.is_empty(), find(presets, &name).is_some())
@@ -90,7 +102,7 @@ pub fn button_states<T: NamedPreset>(presets: &[T], raw_name: &str) -> (bool, bo
 mod tests {
     use super::*;
 
-    /// 名前と中身を 1 つずつ持つだけの登録。
+    /// A registration that merely holds one name and one body.
     #[derive(Debug, Clone, PartialEq, Eq)]
     struct Entry {
         name: String,
@@ -123,7 +135,7 @@ mod tests {
     fn names_keep_their_case_but_lose_the_padding() {
         assert_eq!(normalize_name("  Photos  "), "Photos");
         assert_eq!(normalize_name("photos"), "photos");
-        // 大文字小文字が違えば別の登録。
+        // A different case is a different registration.
         let list = vec![Entry::new("Photos", "a"), Entry::new("photos", "b")];
         assert_eq!(names(&sanitize(list)), vec!["Photos", "photos"]);
     }
@@ -137,12 +149,16 @@ mod tests {
         ];
         let out = sanitize(list);
         assert_eq!(names(&out), vec!["keep"]);
-        assert_eq!(out[0].body, "c", "名前だけを整え、中身は触らない");
+        assert_eq!(
+            out[0].body, "c",
+            "only the name is arranged and the body is not touched"
+        );
     }
 
     #[test]
     fn duplicates_collapse_to_the_first_one() {
-        // 消したつもりの登録が 2 行目として残らないように、先勝ちで畳む。
+        // Collapse by first wins so that a registration the user thinks they deleted does not
+        // remain as the second row.
         let list = vec![
             Entry::new("dup", "first"),
             Entry::new(" dup ", "second"),
@@ -155,7 +171,7 @@ mod tests {
 
     #[test]
     fn upsert_keeps_the_position_of_an_existing_name() {
-        // 並び順＝保存順なので、上書きで末尾へ飛ばさない。
+        // The display order = the saved order, so an overwrite does not send it to the end.
         let mut list = vec![
             Entry::new("a", "1"),
             Entry::new("b", "2"),
@@ -176,18 +192,20 @@ mod tests {
     #[test]
     fn the_delete_button_needs_an_existing_registration() {
         let list = vec![Entry::new("a", "1")];
-        // 打ちかけの名前では削除を押せない（何が消えるか押す前に分からないため）。
+        // Delete cannot be pressed with a half-typed name (because it is impossible to tell what will
+        // be deleted before pressing).
         assert_eq!(button_states(&list, "a"), (true, true));
         assert_eq!(button_states(&list, " a "), (true, true));
         assert_eq!(button_states(&list, "ab"), (true, false));
-        // 名前が空なら保存もできない。
+        // Save is not possible either if the name is empty.
         assert_eq!(button_states(&list, "   "), (false, false));
     }
 
     #[test]
     fn an_empty_name_matches_nothing_even_when_one_is_stored() {
-        // `preset_name()` は「名前が未設定」を空文字へ潰すので、空文字で引けてしまうと
-        // 名前の無い登録に当たる。`sanitize` を通す前の一覧でも当たらないことを固定する。
+        // `preset_name()` collapses "the name is unset" into an empty string, so if an empty string
+        // could be looked up, it would hit a registration that has no name. This pins that it does
+        // not hit even in a list from before it went through `sanitize`.
         let list = vec![Entry::new("", "nameless"), Entry::new("a", "1")];
         assert_eq!(find(&list, ""), None);
         assert_eq!(find(&list, "a"), Some(1));

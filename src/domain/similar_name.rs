@@ -1,66 +1,76 @@
-//! 似た名前のフォルダーへの自動仕分け（#1368, あふw の SimilarCopy 由来）の照合規則。
+//! Matching rules for automatic sorting into folders with similar names (#1368, from AFxW's
+//! SimilarCopy).
 //!
-//! 項目名とフォルダー名を同じ規則で**キー**へ正規化し、フォルダーのキーが項目のキーにどれだけ
-//! 含まれるかで最良の仕分け先を選ぶ。FS には触れない純関数だけを置く——候補になるフォルダーの
-//! 列挙（一覧の表示行）と、選んだ結果の転送はプレゼンテーション層の仕事。
+//! Item names and folder names are normalized into a **key** by the same rules, and the best
+//! destination is chosen by how much of the folder's key is contained in the item's key. Only pure
+//! functions that do not touch the file system are placed here — enumerating the candidate folders
+//! (the display rows of the list) and transferring the chosen result is the presentation layer's
+//! job.
 //!
-//! # 正規化（[`normalize_key`]）
+//! # Normalization ([`normalize_key`])
 //!
-//! 1. ファイルは**語幹だけ**を見る（[`split_stem_ext`]）。拡張子は分類の手掛かりにしない——
-//!    `ABC商事.pdf` と `ABC商事.xlsx` は同じ取引先のフォルダーへ行くべきもの。フォルダーは
-//!    名前全体（`v1.2` の `.2` を拡張子と読まない）。
-//! 2. NFKC で全角英数・半角カナ・合成済み記号（`㈱` → `(株)`）を畳む。
-//! 3. 小文字へ畳む。
-//! 4. ひらがなをカタカナへ寄せる（`がいど` と `ガイド` を同じにする）。
-//! 5. 文字（[`char::is_alphabetic`]）だけを残す——数字・記号・空白・区切りを落とす。日付や
-//!    連番（`2024-05_請求書 (1)`）は仕分け先の名前を表さないので、比べると逆に邪魔になる。
-//!    漢字・かな・長音符（`ー`、Lm）は文字として残る。
+//! 1. A file looks at **the stem only** ([`split_stem_ext`]). The extension is not used as a clue
+//!    for classification — `ABC商事.pdf` and `ABC商事.xlsx` should go to the same client's folder.
+//!    A folder uses the whole name (the `.2` of `v1.2` is not read as an extension).
+//! 2. NFKC folds full-width alphanumerics, half-width katakana and precomposed symbols
+//!    (`㈱` → `(株)`).
+//! 3. Fold to lowercase.
+//! 4. Bring hiragana to katakana (making `がいど` and `ガイド` the same).
+//! 5. Keep only letters ([`char::is_alphabetic`]) — drop digits, symbols, whitespace and
+//!    separators. A date or serial number (`2024-05_請求書 (1)`) does not represent the name of the
+//!    destination, so comparing it would only get in the way. Kanji, kana and the long-vowel mark
+//!    (`ー`, Lm) remain as letters.
 //!
-//! # 採点（[`best_folder`]）
+//! # Scoring ([`best_folder`])
 //!
-//! キーを**文字 bigram の多重集合**に割り、フォルダーの bigram のうち項目の側にも出てくる数
-//! （多重度は小さいほう）を数える。点数 ＝ 一致数 ÷ フォルダーの bigram 数——「フォルダー名が
-//! 項目名の中にどれだけ現れるか」で、項目名が長くても下がらない（`請求書_ABC商事_見積.pdf` の
-//! `ABC商事` は 1.0）。対称な類似度（Dice など）にすると、長い項目名ほど短いフォルダー名に
-//! 届かなくなり、仕分けたい典型（日付や種別を足した名前）を取りこぼす。
+//! The key is split into a **multiset of character bigrams**, and the number of the folder's
+//! bigrams that also appear on the item's side is counted (the multiplicity is the smaller one).
+//! Score = number of matches ÷ number of the folder's bigrams — "how much of the folder name
+//! appears in the item name", which does not drop even when the item name is long (`ABC商事` in
+//! `請求書_ABC商事_見積.pdf` is 1.0). With a symmetric similarity (such as Dice), the longer the
+//! item name, the less it reaches a short folder name, and the typical case we want to sort (names
+//! with a date or a kind added) would be missed.
 //!
-//! [`MATCH_THRESHOLD`] 以上を候補とし、順位は次の順で決める:
+//! Those at or above [`MATCH_THRESHOLD`] become candidates, and the ranking is decided in this
+//! order:
 //!
-//! 1. 点数の高いほう
-//! 2. 一致した bigram の多いほう——`請求書_ABC商事` は `請求書`（2 個一致）と `ABC商事`（4 個
-//!    一致）のどちらも 1.0 になるが、長く一致したほうがより具体的な分類先と読む
-//! 3. フォルダー名の昇順（結果を決定的にする）
+//! 1. The higher score
+//! 2. The one with more matched bigrams — for `請求書_ABC商事`, both `請求書` (2 matches) and
+//!    `ABC商事` (4 matches) get 1.0, but the one that matched longer is read as the more specific
+//!    destination
+//! 3. Ascending folder name (to make the result deterministic)
 //!
-//! キーが 1 文字のフォルダーは bigram を持たないので、**キーが完全に一致したときだけ**候補に
-//! する。1 文字が含まれるだけで 1.0 にすると、`A` というフォルダーが英字を含むあらゆる名前を
-//! 吸い込む。
+//! A folder whose key is one character has no bigram, so it becomes a candidate **only when the key
+//! matches exactly**. If merely containing one character gave 1.0, a folder named `A` would suck
+//! in every name containing a Latin letter.
 
 use crate::domain::file_name::split_stem_ext;
 use crate::domain::fs_boundary_path::is_plain_child_name;
 use std::collections::HashMap;
 
-/// 候補にする最低点（0.0〜1.0）。`photo` と `phone` の 0.5 を落とし、`reports` と
-/// `report_final` の 0.83 を拾う辺り。
+/// The minimum score to become a candidate (0.0 to 1.0). Roughly where it drops the 0.5 of `photo`
+/// and `phone` and picks up the 0.83 of `reports` and `report_final`.
 pub const MATCH_THRESHOLD: f32 = 0.6;
 
-/// 仕分け先の候補。`folder_index` は [`plan_sort`] / [`best_folder`] へ渡したフォルダー列の添字。
+/// A candidate destination. `folder_index` is an index into the folder list passed to
+/// [`plan_sort`] / [`best_folder`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SortMatch {
     pub folder_index: usize,
-    /// 0.0〜1.0。
+    /// 0.0 to 1.0.
     pub score: f32,
 }
 
-/// 仕分けの対象になる項目（一覧の 1 行）。
+/// An item subject to sorting (one row of the list).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SortItem {
     pub name: String,
     pub is_dir: bool,
 }
 
-/// 名前を照合用のキーへ正規化する（規則はモジュール doc）。
+/// Normalizes a name into a key for matching (the rules are in the module doc).
 ///
-/// 文字が 1 つも残らなければ空文字列——空のキーは何とも一致させない。
+/// If no character is left, the empty string — an empty key matches nothing.
 pub fn normalize_key(name: &str, is_dir: bool) -> String {
     let base = if is_dir { name } else { split_stem_ext(name).0 };
     icu_normalizer::ComposingNormalizer::new_nfkc()
@@ -72,7 +82,7 @@ pub fn normalize_key(name: &str, is_dir: bool) -> String {
         .collect()
 }
 
-/// ひらがな（ぁ〜ゖ）をカタカナへ寄せる。それ以外はそのまま。
+/// Brings hiragana (`ぁ` to `ゖ`) to katakana. Anything else stays as is.
 fn hiragana_to_katakana(c: char) -> char {
     match c {
         '\u{3041}'..='\u{3096}' => char::from_u32(c as u32 + 0x60).unwrap_or(c),
@@ -80,7 +90,7 @@ fn hiragana_to_katakana(c: char) -> char {
     }
 }
 
-/// キーの文字 bigram の多重集合。
+/// The multiset of character bigrams of a key.
 fn bigrams(key: &str) -> HashMap<(char, char), usize> {
     let chars: Vec<char> = key.chars().collect();
     let mut grams = HashMap::new();
@@ -90,7 +100,7 @@ fn bigrams(key: &str) -> HashMap<(char, char), usize> {
     grams
 }
 
-/// 正規化済みのフォルダー（候補になれないものは持たない）。
+/// A normalized folder (those that cannot become candidates are not held).
 struct FolderKey {
     index: usize,
     key: String,
@@ -98,11 +108,12 @@ struct FolderKey {
     gram_count: usize,
 }
 
-/// 候補になれるフォルダーだけをキーへ畳む。
+/// Folds only the folders that can become candidates into keys.
 ///
-/// 落とすのは: 実名として 1 段のフォルダー名にできない綴り（[`is_plain_child_name`]。宛先の
-/// 下に切るセグメントとして使うため。Google Drive は `/` を名前に置ける）、`excluded` の添字
-/// （選択したフォルダー自身など）、キーが空のもの（`2024` のような数字だけの名前）。
+/// What is dropped: spellings that cannot be a single-level folder name as a real name
+/// ([`is_plain_child_name`]; because it is used as a segment cut under the destination — Google
+/// Drive allows `/` in a name), the indices in `excluded` (such as the selected folder itself), and
+/// those whose key is empty (a name of digits only, like `2024`).
 fn folder_keys(folders: &[String], excluded: &[usize]) -> Vec<FolderKey> {
     folders
         .iter()
@@ -125,17 +136,17 @@ fn folder_keys(folders: &[String], excluded: &[usize]) -> Vec<FolderKey> {
         .collect()
 }
 
-/// 1 項目の最良の仕分け先（無ければ `None`）。
+/// The best destination for one item (`None` if there is none).
 fn best_among(item_key: &str, folders: &[String], keys: &[FolderKey]) -> Option<SortMatch> {
     if item_key.is_empty() {
         return None;
     }
     let item_grams = bigrams(item_key);
-    // (点数, 一致数, フォルダー添字)
+    // (score, number of matches, folder index)
     let mut best: Option<(f32, usize, usize)> = None;
     for folder in keys {
         let (score, matched) = if folder.gram_count == 0 {
-            // 1 文字のキー: 完全一致だけ。
+            // A one-character key: exact match only.
             if folder.key == item_key {
                 (1.0, 1)
             } else {
@@ -172,7 +183,8 @@ fn best_among(item_key: &str, folders: &[String], keys: &[FolderKey]) -> Option<
     })
 }
 
-/// `name` の最良の仕分け先を `folders` から選ぶ。`excluded` は候補にしない添字。
+/// Chooses the best destination for `name` from `folders`. `excluded` are indices that are not made
+/// candidates.
 pub fn best_folder(
     name: &str,
     is_dir: bool,
@@ -183,10 +195,11 @@ pub fn best_folder(
     best_among(&normalize_key(name, is_dir), folders, &keys)
 }
 
-/// 全項目の仕分け先を一度に決める。結果は `items` と同順・同数。
+/// Decides the destinations of all items at once. The result has the same order and count as
+/// `items`.
 ///
-/// フォルダーのキーは 1 回だけ作る（項目ごとに [`best_folder`] を呼ぶと、フォルダー数 × 項目数
-/// の正規化になる）。
+/// The folders' keys are built only once (calling [`best_folder`] per item would make the
+/// normalization count the number of folders × the number of items).
 pub fn plan_sort(
     items: &[SortItem],
     folders: &[String],

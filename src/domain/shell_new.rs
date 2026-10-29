@@ -1,36 +1,40 @@
-//! シェルの「新規作成」テンプレートのモデル（#884）。
+//! The model of the shell's "New" templates (#884).
 //!
-//! 実際の列挙（レジストリ走査）と生成（ファイル書き込み）は infrastructure 層
-//! （`infrastructure::shell_new`）が担う。ここに置くのは、application のジョブ
-//! （`CreateFromTemplateJob`）と presentation のメニューが受け渡す**値**だけ。
-//! [`shortcut`](crate::domain::shortcut) と同じ分担。
+//! The actual enumeration (scanning the registry) and generation (writing the file) are done by
+//! the infrastructure layer (`infrastructure::shell_new`). What is placed here is only the
+//! **values** that the application job (`CreateFromTemplateJob`) and the presentation menu hand
+//! to each other. The same division of roles as [`shortcut`](crate::domain::shortcut).
 
 use std::path::PathBuf;
 
-/// テンプレートが生成するファイルの中身。
+/// The content of the file that a template generates.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ShellNewContent {
-    /// 0 バイトのファイル（レジストリの `NullFile`）。
+    /// A 0-byte file (`NullFile` in the registry).
     NullFile,
-    /// ひな形ファイルをコピーする（`FileName`）。パスは解決・環境変数展開済み。
+    /// Copies a template file (`FileName`). The path is already resolved and environment-variable
+    /// expanded.
     FileName(PathBuf),
-    /// バイト列をそのまま書き出す（`Data`）。
+    /// Writes the byte sequence out as is (`Data`).
     Data(Vec<u8>),
 }
 
-/// 「新規作成」サブメニューへ並べる 1 テンプレート。
+/// One template to list in the "New" submenu.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShellNewTemplate {
-    /// 先頭ドット付きの拡張子（`".docx"`）。
+    /// The extension with a leading dot (`".docx"`).
     pub extension: String,
-    /// メニューに出す種別名（`"Microsoft Word 文書"`）。レジストリ側が既にローカライズ済み。
+    /// The type name shown in the menu (`"Microsoft Word 文書"`). The registry side has already
+    /// localized it.
     pub display_name: String,
-    /// レジストリが指定する生成物の既定名（`ShellNew\ItemName`。拡張子は含まない）。
+    /// The default name of the product specified by the registry (`ShellNew\ItemName`; the
+    /// extension is not included).
     ///
-    /// **メニューの文言とは別物**。`.zip` はメニューが「圧縮 (zip 形式) フォルダー」なのに対し
-    /// こちらは「新しい圧縮された (ZIP) フォルダー」で、Explorer が実際に作るファイル名はこちら。
-    /// 指定が無ければ呼び出し側が [`display_name`](Self::display_name) から組み立てる。
+    /// **It is a different thing from the menu wording.** For `.zip`, the menu says
+    /// `圧縮 (zip 形式) フォルダー`, whereas this is `新しい圧縮された (ZIP) フォルダー`, and the file
+    /// name that Explorer actually creates is this one. If not specified, the caller builds it from
+    /// [`display_name`](Self::display_name).
     pub item_name: Option<String>,
-    /// 生成する中身。
+    /// The content to generate.
     pub content: ShellNewContent,
 }

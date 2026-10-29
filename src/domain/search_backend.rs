@@ -1,16 +1,19 @@
-//! 検索（`search://`）バックエンドのプロバイダーレジストリ（#886）。
+//! The provider registry of search (`search://`) backends (#886).
 //!
-//! `search://{base}?q=...` の検索実行を、単一のローカル再帰走査実装
-//! （[`SearchFileSystem`](crate::infrastructure::search_filesystem::SearchFileSystem)）へ
-//! ハードコードするのをやめ、[`ArchiveProvider`](crate::domain::archive_provider::ArchiveProvider)
-//! と同型の「provider 1 つ + レジストリ登録 1 行」で差し替え可能にする。クラウド基底検索
-//! （#652）・ごみ箱（#1586）・Everything（#651, [`SearchIndex`] を介する）がこの実装として
-//! 差し込まれている。内容検索（#800）は別バックエンドではなく既定の走査の追加条件。
+//! Stops hard-coding the execution of a `search://{base}?q=...` search into the single local
+//! recursive-scan implementation
+//! ([`SearchFileSystem`](crate::infrastructure::search_filesystem::SearchFileSystem)), and makes it
+//! replaceable with the same shape as
+//! [`ArchiveProvider`](crate::domain::archive_provider::ArchiveProvider): "one provider + one
+//! registry line". Cloud-base search (#652), the Recycle Bin (#1586) and Everything (#651, via
+//! [`SearchIndex`]) are plugged in as this implementation. Content search (#800) is not a separate
+//! backend but an additional condition of the default scan.
 //!
-//! バックエンドは「対応する基底スキーム」と「対応するクエリ条件」を [`SearchBackendProvider::supports`]
-//! で宣言する（能力宣言）。レジストリは登録順の**先頭一致**で最初に対応したバックエンドを選び、
-//! どれも対応しなければ呼び出し元が明示エラーにする。既定は現行の再帰走査バックエンドで、
-//! 任意の絶対ローカルフォルダーを基底として受ける。
+//! A backend declares the "base scheme it supports" and the "query conditions it supports" with
+//! [`SearchBackendProvider::supports`] (capability declaration). The registry picks the first
+//! backend that supports it by **first match** in registration order, and if none supports it, the
+//! caller turns it into an explicit error. The default is the current recursive-scan backend,
+//! which accepts any absolute local folder as the base.
 
 use crate::domain::FileSystem;
 use crate::domain::error::AppError;
@@ -20,29 +23,32 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// 検索バックエンドのプロバイダー。
+/// A provider of a search backend.
 ///
-/// 各バックエンド（再帰走査 / Everything / 内容検索 / クラウド …）がこのトレイトを実装し、
-/// 検索スキーム解決のレジストリ（`build_search_backends`）へ登録される。新バックエンドの
-/// 追加は実装 1 つ + 登録 1 行で完結する。
+/// Each backend (recursive scan / Everything / content search / cloud …) implements this trait and
+/// is registered in the registry that resolves the search scheme (`build_search_backends`). Adding
+/// a new backend is completed with one implementation + one registration line.
 ///
-/// レジストリは**先頭一致**で評価するため、より特殊なバックエンドを前に、汎用の
-/// フォールバックを後ろに置く。
+/// The registry evaluates by **first match**, so put the more specialized backends first and the
+/// generic fallback last.
 pub trait SearchBackendProvider: Send + Sync {
-    /// このバックエンドが基底 `base` と条件 `query` の組を扱えるか（能力宣言）。
+    /// Whether this backend can handle the pair of base `base` and condition `query` (capability
+    /// declaration).
     ///
-    /// 「対応する基底スキーム」（`base` の種別・絶対性）と「対応するクエリ条件」（`query` の
-    /// 内容）の双方をここで判定する。真を返した最初のバックエンドが選ばれる。
+    /// Both the "base scheme it supports" (the kind and absoluteness of `base`) and the "query
+    /// conditions it supports" (the content of `query`) are judged here. The first backend that
+    /// returns true is chosen.
     ///
-    /// **認証状態を見てはならない。** 未ログインのクラウドを「非対応」にすると、どのバックエンドも
-    /// 一致しない経路（＝「この場所では検索できません」）へ落ちてしまい、フォルダーを直接開いた
-    /// ときの「ログインしてください」と別の説明になる。認証は
-    /// [`create`](Self::create) が基底 FS を解決する時点で通常のナビゲーションと同じエラーとして
-    /// 現れる。
+    /// **It must not look at the authentication state.** If a cloud that is not signed in were made
+    /// "unsupported", it would fall to the route where no backend matches (= "search is not
+    /// available in this location"), which is a different explanation from the "please sign in"
+    /// shown when the folder is opened directly. Authentication appears as the same error as
+    /// ordinary navigation at the point where [`create`](Self::create) resolves the base file
+    /// system.
     fn supports(&self, base: &VirtualPath, query: &SearchQuery) -> bool;
 
-    /// 基底 `base` と条件 `query` に対応する検索結果 `FileSystem` を生成する。
-    /// 呼び出し元は [`supports`](Self::supports) が真のときのみ呼ぶ。
+    /// Creates the search-result `FileSystem` for the base `base` and the condition `query`.
+    /// The caller calls it only when [`supports`](Self::supports) is true.
     fn create(
         &self,
         base: &VirtualPath,
@@ -50,48 +56,59 @@ pub trait SearchBackendProvider: Send + Sync {
     ) -> Result<Arc<dyn FileSystem>, AppError>;
 }
 
-/// 外部の検索索引（Everything, #651）。
+/// An external search index (Everything, #651).
 ///
-/// [`SearchableFileSystem`](crate::domain::file_system::SearchableFileSystem) と形は同じ
-/// （「引き受けられるか」と「検索して sink へ流す」）だが、**FS ではない**——結果の行は
-/// ローカル FS の境界パスであり、開く・消す・コピーはローカル FS へ委譲される。索引は
-/// 「どの行が条件に合うか」を速く答えるだけで、行の実体は持たない。
+/// It has the same shape as [`SearchableFileSystem`](crate::domain::file_system::SearchableFileSystem)
+/// ("whether it can take it on" and "search and stream into a sink"), but **it is not a file
+/// system** — the result rows are boundary paths of the local file system, and open, delete and
+/// copy are delegated to the local file system. The index only answers quickly "which rows match
+/// the condition" and does not hold the substance of the rows.
 ///
-/// 判定を 2 段に分けているのは呼ばれるスレッドが違うため。
+/// The judgment is split into two stages because the calling threads differ.
 ///
-/// - [`supports_query`](Self::supports_query) は**静的**で、外部プロセスに触れない。
-///   `SearchBackendProvider::supports`（UI スレッド・レジストリの先頭一致）から呼ぶ。
-/// - [`covers`](Self::covers) と [`search`](Self::search) は**外部プロセスと往復する**。
-///   列挙ワーカー（`SearchFileSystem::list_directory`）からだけ呼ぶ。Everything の返信は
-///   自分のウィンドウへ `WM_COPYDATA` で届くのでメッセージポンプが要り、UI スレッドで回すと
-///   無関係なメッセージまで捌くことになる。
+/// - [`supports_query`](Self::supports_query) is **static** and does not touch the external
+///   process. It is called from `SearchBackendProvider::supports` (UI thread, first match of the
+///   registry).
+/// - [`covers`](Self::covers) and [`search`](Self::search) **make round trips with the external
+///   process**. They are called only from the enumeration worker
+///   (`SearchFileSystem::list_directory`). Everything's reply arrives at our own window via
+///   `WM_COPYDATA`, so a message pump is needed, and running it on the UI thread would end up
+///   dispatching unrelated messages too.
 pub trait SearchIndex: Send + Sync {
-    /// 条件 `query` を索引の構文で**正確に**表せるか（表せない条件は黙って落とさず偽を返す）。
+    /// Whether the condition `query` can be expressed **exactly** in the index's syntax (a
+    /// condition that cannot be expressed is not silently dropped; false is returned).
     ///
-    /// 偽ならレジストリは次のバックエンド（再帰走査）へ進む。基点は見ない——基点が索引に
-    /// 載っているかは外部プロセスに聞かないと分からず、それは [`covers`](Self::covers) の仕事。
+    /// If false, the registry moves on to the next backend (recursive scan). The base is not
+    /// looked at — whether the base is in the index cannot be known without asking the external
+    /// process, and that is the job of [`covers`](Self::covers).
     fn supports_query(&self, query: &SearchQuery) -> bool;
 
-    /// いまこの基点 `base`（FS 境界の絶対パス）について索引が答えられるか。
+    /// Whether the index can answer right now for this base `base` (an absolute path at the file
+    /// system boundary).
     ///
-    /// 外部プロセスが居ない・基点が索引に載っていない（索引対象外のドライブ・ネットワーク
-    /// パス）・締切までに返信が無い、のいずれでも偽。呼び出し元はそのまま再帰走査へ落ちる
-    /// ——**索引が無いことは結果を変えず、速さだけを変える**。
+    /// False in any of these cases: the external process is not running, the base is not in the
+    /// index (a drive or network path outside the index), or there is no reply by the deadline. The
+    /// caller falls straight to the recursive scan — **the absence of an index does not change the
+    /// result, only the speed**.
     ///
-    /// `cancel` がセットされたら待たずに偽を返してよい（呼び出し元の走査が直後に
-    /// `OperationCancelled` を返す）。外部プロセスへの往復は締切まで数秒かかりうるので、
-    /// ここで見ないと取り消しがその間だけ効かない。
+    /// When `cancel` is set, it may return false without waiting (the caller's scan returns
+    /// `OperationCancelled` right after). The round trip to the external process can take several
+    /// seconds until the deadline, so without looking here the cancellation would not take effect
+    /// during that time.
     fn covers(&self, base: &Path, cancel: Option<&AtomicBool>) -> bool;
 
-    /// `base` 配下を索引で検索し、一致した行を `sink` へ流す。
+    /// Searches under `base` with the index and streams the matching rows into `sink`.
     ///
-    /// 契約は [`SearchableFileSystem::search`] と同じ: ページごとに push してキャンセルを見る、
-    /// 行の `path` はローカル FS へそのまま渡せる絶対パス、`relative_dir` は基点から見た
-    /// 所在（起点直下は `None`）。メタデータ条件の最終判定は呼び出し元が行うので、索引で
-    /// 絞れるだけ絞ればよい。呼び出し元は [`covers`](Self::covers) が真のときだけ呼ぶ。
+    /// The contract is the same as [`SearchableFileSystem::search`]: push page by page and watch
+    /// for cancellation; the `path` of a row is an absolute path that can be handed to the local
+    /// file system as is; `relative_dir` is the location as seen from the base (`None` directly
+    /// under the origin). The final judgment of metadata conditions is done by the caller, so it is
+    /// enough to narrow down as far as the index can. The caller calls it only when
+    /// [`covers`](Self::covers) is true.
     ///
-    /// 途中で返信が途絶えたら `Err` を返す。既に流した行があるので、呼び出し元は走査へ
-    /// 落とさずエラーとして見せる（落とすと同じ行が二重に出る）。
+    /// If the reply breaks off midway, return `Err`. Rows have already been streamed, so the caller
+    /// shows it as an error instead of falling back to a scan (falling back would show the same
+    /// rows twice).
     ///
     /// [`SearchableFileSystem::search`]: crate::domain::file_system::SearchableFileSystem::search
     fn search(
@@ -103,15 +120,18 @@ pub trait SearchIndex: Send + Sync {
     ) -> Result<(), AppError>;
 }
 
-/// 外部索引（Everything）を使うかどうかの共有スイッチ（#651）。
+/// A shared switch for whether to use the external index (Everything) (#651).
 ///
-/// [`ExportFormatCell`](crate::domain::google_export::ExportFormatCell) と同じ作り: 起動時と
-/// 設定適用時に [`set`](Self::set) で書き、検索 FS が列挙のたびに（`SearchStrategy::Index`）
-/// [`is_enabled`](Self::is_enabled) で読む——`EverythingSearchBackend::supports` では読まない
-/// （開いたままのタブにもオフ→オンの両方向で効かせるため）。検索バックエンドのレジストリはタブごとに組まれる
-/// ので、値でなく**このハンドル**を渡し、設定変更が組み直しなしで全タブに届くようにする。
+/// Built like [`ExportFormatCell`](crate::domain::google_export::ExportFormatCell): it is written
+/// with [`set`](Self::set) at startup and when settings are applied, and the search file system
+/// reads it with [`is_enabled`](Self::is_enabled) at every enumeration
+/// (`SearchStrategy::Index`) — it is not read in `EverythingSearchBackend::supports` (so that it
+/// takes effect on tabs that are already open, in both the off → on and on → off directions). The
+/// registry of search backends is built per tab, so **this handle** is passed instead of a value,
+/// so that a settings change reaches all tabs without rebuilding.
 ///
-/// [`Clone`] は同じスイッチを指すハンドルの複製で、値の複製ではない。既定は**有効**。
+/// [`Clone`] duplicates the handle that points at the same switch, not the value. The default is
+/// **enabled**.
 #[derive(Debug, Clone)]
 pub struct SearchIndexToggle(Arc<AtomicBool>);
 
@@ -130,7 +150,7 @@ impl SearchIndexToggle {
         self.0.load(Ordering::Relaxed)
     }
 
-    /// 設定を適用したときに呼ぶ。
+    /// Called when settings are applied.
     pub fn set(&self, enabled: bool) {
         self.0.store(enabled, Ordering::Relaxed);
     }

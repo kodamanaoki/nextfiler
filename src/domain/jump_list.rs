@@ -1,72 +1,79 @@
-//! タスクバーのジャンプリスト（#799）の項目モデルと公開の抽象。
+//! The item model and public abstraction of the taskbar Jump List (#799).
 //!
-//! 「最近」「ピン留め」の 2 カテゴリを Windows のタスクバーへ載せる。組み立て（どのパスを
-//! どの順で載せるか）は application 層、実際の登録（`ICustomDestinationList`）は
-//! infrastructure 層が持ち、ここは両者が受け渡す**データと契約**だけを定義する
-//! （[`shortcut`](crate::domain::shortcut) と同じ型）。
+//! Puts two categories, "Recent" and "Pinned", on the Windows taskbar. Assembly (which paths go in
+//! which order) belongs to the application layer, and the actual registration
+//! (`ICustomDestinationList`) belongs to the infrastructure layer; this module defines only the
+//! **data and contract** that the two exchange (the same kind of type as
+//! [`shortcut`](crate::domain::shortcut)).
 //!
-//! 項目は「NextFiler を引数付きで起動する」ショートカットとして登録される。引数は
-//! `virtual_path_from_arg`（#1078）が解釈できる 1 個のパス文字列で、組み立て側が
-//! 決める（[`JumpListItem::argument`]）。
+//! Each item is registered as a shortcut that "launches NextFiler with an argument". The argument
+//! is one path string that `virtual_path_from_arg` (#1078) can interpret, and the assembling side
+//! decides it ([`JumpListItem::argument`]).
 
-/// ジャンプリストの 1 項目。
+/// One item of the Jump List.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JumpListItem {
-    /// メニューに出る項目名。フォルダー名のような短い表示名を入れる。
+    /// The item name shown in the menu. Holds a short display name such as a folder name.
     pub title: String,
-    /// ツールチップに出る場所の全体表記（ローカルはネイティブ表記、クラウドは URL）。
+    /// The full notation of the location shown in the tooltip (native notation for local, a URL
+    /// for cloud).
     pub description: String,
-    /// 起動引数 1 個ぶんの文字列（コマンドライン用のクォート前）。
+    /// The string for one launch argument (before quoting for the command line).
     ///
-    /// 受け側（`command_from_args` → `virtual_path_from_arg`）が解釈できる形であること。
-    /// 同一性の判定（ユーザーが消した項目の照合）にもこの文字列を使う。
+    /// It must be in a form the receiving side (`command_from_args` → `virtual_path_from_arg`)
+    /// can interpret. This string is also used to decide identity (matching items the user
+    /// removed).
     pub argument: String,
 }
 
-/// ジャンプリストの 1 カテゴリ（見出し + 項目）。
+/// One category of the Jump List (a heading + items).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JumpListCategory {
-    /// 見出し（ローカライズ済み）。
+    /// The heading (already localized).
     pub title: String,
     pub items: Vec<JumpListItem>,
 }
 
-/// 組み立て済みのジャンプリストを OS へ公開するバックエンド。
+/// The backend that publishes an assembled Jump List to the OS.
 ///
-/// 実装は infrastructure 層（`ICustomDestinationList`）。公開はシェルへのプロセス間呼び出しと
-/// ディスク書き込みを伴うため、実装側で UI スレッド外へ逃がす前提でよい。**呼び出しは
-/// 失敗を返さない**（ジャンプリストの登録に失敗してもファイラーの操作は続行できるべきで、
-/// 呼び出し側にエラー処理を強いる価値が無い。失敗はログに落とす）。
+/// Implemented in the infrastructure layer (`ICustomDestinationList`). Publishing involves
+/// inter-process calls to the shell and disk writes, so the implementation may assume it moves
+/// them off the UI thread. **The call does not return a failure** (even if registering the Jump
+/// List fails, the file manager's operations should be able to continue, and it is not worth
+/// forcing error handling on the caller. Failures are written to the log).
 pub trait JumpListPublisher: Send + Sync {
-    /// ジャンプリストを `categories` の内容で置き換える。空のカテゴリは実装側が落とす。
+    /// Replaces the Jump List with the contents of `categories`. The implementation drops empty
+    /// categories.
     fn publish(&self, categories: Vec<JumpListCategory>);
 }
 
-/// 何もしない [`JumpListPublisher`]。テストとジャンプリストを持たない構成用。
+/// A [`JumpListPublisher`] that does nothing. For tests and for configurations without a Jump List.
 pub struct NoopJumpListPublisher;
 
 impl JumpListPublisher for NoopJumpListPublisher {
     fn publish(&self, _categories: Vec<JumpListCategory>) {}
 }
 
-/// ユーザーがジャンプリストから消した項目（`GetRemovedDestinations`）を取り除く。
+/// Removes the items that the user removed from the Jump List (`GetRemovedDestinations`).
 ///
-/// `ICustomDestinationList` の契約で、**消された項目を再び載せると `AppendCategory` が失敗し、
-/// そのカテゴリごと表示されなくなる**。除外は毎回の公開前に行う必要がある（消された項目は
-/// こちらの履歴・ピン一覧には残り続けるため）。
+/// By the contract of `ICustomDestinationList`, **putting a removed item back makes
+/// `AppendCategory` fail, and the whole category stops being shown**. The exclusion must be done
+/// before every publish (because the removed items stay in our history and pin list).
 ///
-/// 照合は起動引数の**完全一致**で行う。シェルが返すのはこちらが登録した `IShellLink` その物で、
-/// 引数は同じ場所からは常に同じ文字列が組み立てられる（ローカルパスは列挙時に実表記へ正規化
-/// 済み、クラウドは正規 URL）ため、これで取りこぼさない。
+/// Matching is done by **exact match** of the launch argument. What the shell returns is the very
+/// `IShellLink` we registered, and the argument is always built as the same string from the same
+/// place (a local path is normalized to its real spelling at enumeration time, and a cloud one is
+/// the canonical URL), so nothing is missed this way.
 ///
-/// **大小を無視してはいけない。** Google Drive / Box の不透明 ID は大小を区別するので、
-/// `gdrive://AbC` と `gdrive://abc` は別の場所になる。片方を消しただけでもう片方まで
-/// 落としてしまう。
+/// **Case must not be ignored.** The opaque IDs of Google Drive / Box distinguish case, so
+/// `gdrive://AbC` and `gdrive://abc` are different places. Removing just one of them would drop
+/// the other too.
 ///
-/// 逆に、万一こちらの表記が揺れて消された項目と一致しなかった場合でも、シェル側もその項目を
-/// 「別の宛先」と見るので `AppendCategory` は失敗しない（再び現れるだけ）。
+/// Conversely, even if our spelling happened to vary and failed to match a removed item, the
+/// shell side also sees that item as "another destination", so `AppendCategory` does not fail (the
+/// item merely reappears).
 ///
-/// 項目が無くなったカテゴリは見出しだけが残らないよう捨てる。
+/// A category left with no items is discarded so that only its heading does not remain.
 pub fn retain_not_removed(
     categories: Vec<JumpListCategory>,
     removed_arguments: &[String],
@@ -101,7 +108,7 @@ mod tests {
         }
     }
 
-    /// 消された項目だけが落ち、残りは順序を保つ。
+    /// Only the removed items are dropped, and the rest keep their order.
     #[test]
     fn drops_removed_items_and_keeps_order() {
         let categories = vec![category("最近", &[r"C:\a", r"C:\b", r"C:\c"])];
@@ -109,12 +116,12 @@ mod tests {
         assert_eq!(
             filtered,
             vec![category("最近", &[r"C:\a", r"C:\c"])],
-            "消された項目だけが落ちるべき"
+            "only the removed items should be dropped"
         );
     }
 
-    /// **大小違いは別の場所として残す。** Google Drive / Box の不透明 ID は大小を区別するので、
-    /// 大小を無視すると片方を消しただけで別の場所まで落ちる。
+    /// **A difference in case is kept as a distinct location.** The opaque IDs of Google Drive /
+    /// Box distinguish case, so ignoring case would drop another location merely by removing one.
     #[test]
     fn treats_case_differences_as_distinct_destinations() {
         let categories = vec![category("ピン留め", &["gdrive://AbC", "gdrive://abc"])];
@@ -122,8 +129,9 @@ mod tests {
         assert_eq!(filtered, vec![category("ピン留め", &["gdrive://abc"])]);
     }
 
-    /// 全項目が消えたカテゴリは見出しごと落とす（空の見出しだけが残ると不格好で、
-    /// `AppendCategory` に空コレクションを渡すことにもなる）。
+    /// A category whose items were all removed is dropped together with its heading (a lone empty
+    /// heading would look bad, and it would also mean passing an empty collection to
+    /// `AppendCategory`).
     #[test]
     fn drops_categories_that_became_empty() {
         let categories = vec![
@@ -134,7 +142,7 @@ mod tests {
         assert_eq!(filtered, vec![category("ピン留め", &[r"C:\b"])]);
     }
 
-    /// 消された項目が無ければそのまま通る。
+    /// If nothing was removed, everything passes through as is.
     #[test]
     fn keeps_everything_when_nothing_was_removed() {
         let categories = vec![category("最近", &[r"C:\a"])];

@@ -1,26 +1,31 @@
-//! 単体リネームダイアログの補助（#2676）——名前の整形と、現在名の部分の切り出し。
+//! Helpers for the single-item rename dialog (#2676) — formatting a name and cutting out a part of
+//! the current name.
 //!
-//! どれも**入力欄に今ある文字列**（または開いた時点の名前）を受けて新しい文字列を返すだけで、
-//! FS には触れない。拡張子の分け方は [`split_name`]——一括リネームと同じ [`split_stem_ext`] に、
-//! 「拡張子」側に空白があれば拡張子と見なさない例外を 1 つ足したもの（フォルダーも区別しない）。
+//! Each of them only takes **the string currently in the input field** (or the name at the time
+//! the dialog was opened) and returns a new string, and none touches the file system. The way of
+//! splitting off the extension is [`split_name`] — the same [`split_stem_ext`] as batch rename,
+//! with one added exception: if the "extension" side contains whitespace, it is not regarded as an
+//! extension (folders are not distinguished either).
 //!
-//! 整形はどれも**語幹だけ**に効き、拡張子は残す。結果の語幹が空になるなら変えない
-//! （`(2).txt` の「コピー除去」で `.txt` が残るより、何もしないほうが予測しやすい）。
+//! Every formatting step affects **the stem only** and leaves the extension. If the resulting
+//! stem would be empty, nothing is changed (doing nothing is more predictable than leaving `.txt`
+//! after "removing the copy suffix" from `(2).txt`).
 
 use crate::domain::file_name::split_stem_ext;
 
-/// 現在名のどの部分を貼り付けるか（あふw の ALT+F / ALT+W / ALT+E）。
+/// Which part of the current name to paste (ALT+F / ALT+W / ALT+E of AFxW).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NamePart {
-    /// 名前全体。
+    /// The whole name.
     Whole,
-    /// 拡張子以外（語幹）。
+    /// Everything except the extension (the stem).
     Stem,
-    /// 拡張子のみ。**ドットを含めない**（`txt`）。
+    /// The extension only. **Without the dot** (`txt`).
     Extension,
 }
 
-/// `original` の `part` を返す。拡張子が無い名前の [`NamePart::Extension`] は空。
+/// Returns the `part` of `original`. [`NamePart::Extension`] of a name without an extension is
+/// empty.
 pub fn name_part(original: &str, part: NamePart) -> &str {
     let (stem, ext) = split_name(original);
     match part {
@@ -30,11 +35,12 @@ pub fn name_part(original: &str, part: NamePart) -> &str {
     }
 }
 
-/// 複製・衝突回避で付いた語尾（` - コピー` / ` - Copy` / ` (2)` / `~1`）を取り除く。
-/// 変わらなければ `None`。
+/// Removes the suffix added by duplication or collision avoidance (` - コピー` / ` - Copy` /
+/// ` (2)` / `~1`). `None` if nothing changes.
 ///
-/// 重なった語尾（`a - コピー - コピー (2)`）は取り切れるまで繰り返す。` (N)` と `~N` の番号は
-/// 1〜3 桁に限る——`報告書 (2023)` の年号まで取ると、整形のつもりで名前の意味を消す。
+/// Stacked suffixes (`a - コピー - コピー (2)`) are removed repeatedly until none is left. The
+/// numbers of ` (N)` and `~N` are limited to 1 to 3 digits — removing even a year such as
+/// `報告書 (2023)` would erase the meaning of the name in the name of formatting.
 pub fn strip_copy_suffix(name: &str) -> Option<String> {
     map_stem(name, |stem| {
         let mut current = stem;
@@ -48,8 +54,9 @@ pub fn strip_copy_suffix(name: &str) -> Option<String> {
     })
 }
 
-/// 語幹の先頭の数字（全角を含む）と、その直後の区切り（空白・`_`・`-`・`.`）を取り除く。
-/// 先頭が数字でなければ・取ると空になるなら `None`。
+/// Removes the leading digits of the stem (including full-width ones) and the separator right
+/// after them (whitespace, `_`, `-`, `.`). `None` if it does not start with a digit, or if removing
+/// would leave it empty.
 pub fn strip_leading_digits(name: &str) -> Option<String> {
     map_stem(name, |stem| {
         let rest = stem.trim_start_matches(is_digit);
@@ -60,8 +67,8 @@ pub fn strip_leading_digits(name: &str) -> Option<String> {
     })
 }
 
-/// 語幹の末尾の数字（全角を含む）と、その直前の区切りを取り除く。
-/// 末尾が数字でなければ・取ると空になるなら `None`。
+/// Removes the trailing digits of the stem (including full-width ones) and the separator right
+/// before them. `None` if it does not end with a digit, or if removing would leave it empty.
 pub fn strip_trailing_digits(name: &str) -> Option<String> {
     map_stem(name, |stem| {
         let rest = stem.trim_end_matches(is_digit);
@@ -72,12 +79,15 @@ pub fn strip_trailing_digits(name: &str) -> Option<String> {
     })
 }
 
-/// `name` を（語幹, 拡張子）へ分ける。補助のすべて（整形・貼り付け・挿入位置）がこれを引く。
+/// Splits `name` into (stem, extension). Every helper (formatting, pasting, insertion position)
+/// goes through this.
 ///
-/// [`split_stem_ext`] は最後の `.` 以降を無条件に拡張子とするので、`v1.0 - コピー`（ドットを
-/// 含むフォルダーの複製）が語幹 `v1`・拡張子 `.0 - コピー` に割れ、語尾の除去が何もしなくなる。
-/// **「拡張子」に空白が含まれるならそれは拡張子ではない**として名前全体を語幹に戻す——複製や
-/// 衝突回避の語尾は必ず空白で始まり、実在の拡張子は空白を持たない。
+/// [`split_stem_ext`] unconditionally takes everything after the last `.` as the extension, so
+/// `v1.0 - コピー` (a duplicate of a folder containing a dot) splits into the stem `v1` and the
+/// extension `.0 - コピー`, and the removal of the suffix does nothing. **If the "extension"
+/// contains whitespace, it is not an extension**, and the whole name is put back as the stem — the
+/// suffix of a duplicate or collision avoidance always starts with whitespace, and a real
+/// extension has none.
 pub fn split_name(name: &str) -> (&str, &str) {
     let (stem, ext) = split_stem_ext(name);
     if ext.chars().any(char::is_whitespace) {
@@ -87,12 +97,15 @@ pub fn split_name(name: &str) -> (&str, &str) {
     }
 }
 
-/// 挿入する範囲（UTF-16 単位の `(start, end)`）。`selection` は入力欄の現在の選択。
+/// The range to insert into (`(start, end)` in UTF-16 units). `selection` is the current selection
+/// of the input field.
 ///
-/// `pristine`（開いてからまだ入力欄が編集されていない）で**全体が選ばれているときは置き換えず、
-/// 語幹の末尾へ挿す**。ダイアログは名前を全選択して開くので、素直に選択を置き換えると
-/// 「開いてすぐ日付を挿入」で名前が丸ごと消える。利用者が自分で全選択したとき（`pristine` が偽）
-/// とキャレット・部分選択は、選択をそのまま置き換える。
+/// When `pristine` (the input field has not been edited since opening) and **the whole text is
+/// selected, it does not replace but inserts at the end of the stem**. The dialog opens with the
+/// whole name selected, so replacing the selection naively would make the name vanish entirely on
+/// "insert the date right after opening". When the user selected everything themselves
+/// (`pristine` is false), and for a caret or a partial selection, the selection is replaced as it
+/// is.
 pub fn insertion_range(text: &str, selection: (usize, usize), pristine: bool) -> (usize, usize) {
     let (start, end) = (selection.0.min(selection.1), selection.0.max(selection.1));
     let len = utf16_len(text);
@@ -103,7 +116,8 @@ pub fn insertion_range(text: &str, selection: (usize, usize), pristine: bool) ->
     (start.min(len), end.min(len))
 }
 
-/// 語幹へ `f` を当てて拡張子を戻す。変わらない・語幹が空になるなら `None`。
+/// Applies `f` to the stem and puts the extension back. `None` if nothing changes or the stem would
+/// be empty.
 fn map_stem(name: &str, f: impl FnOnce(&str) -> String) -> Option<String> {
     let (stem, ext) = split_name(name);
     let new_stem = f(stem);
@@ -113,7 +127,7 @@ fn map_stem(name: &str, f: impl FnOnce(&str) -> String) -> Option<String> {
     Some(format!("{new_stem}{ext}"))
 }
 
-/// 語尾を 1 つだけ取る。取れなければ `None`。
+/// Removes exactly one suffix. `None` if none can be removed.
 fn strip_one_copy_suffix(stem: &str) -> Option<&str> {
     const COPY_MARKERS: [&str; 2] = [" - コピー", " - Copy"];
     if let Some(rest) = strip_numbered(stem, " (", ")") {
@@ -128,7 +142,7 @@ fn strip_one_copy_suffix(stem: &str) -> Option<&str> {
     strip_numbered(stem, "~", "")
 }
 
-/// `{open}N{close}` で終わっていれば、その手前を返す（N は 1〜3 桁の ASCII 数字）。
+/// If it ends with `{open}N{close}`, returns what precedes it (N is 1 to 3 ASCII digits).
 fn strip_numbered<'a>(stem: &'a str, open: &str, close: &str) -> Option<&'a str> {
     let body = stem.strip_suffix(close)?;
     let digits = body.len() - body.trim_end_matches(|c: char| c.is_ascii_digit()).len();
@@ -164,7 +178,8 @@ mod tests {
             ("report~1.txt", "report.txt"),
             ("report - コピー - コピー.txt", "report.txt"),
             ("New Folder (2)", "New Folder"),
-            // ドットを含むフォルダーの複製（「拡張子」に空白があれば名前全体が語幹）。
+            // A duplicate of a folder containing a dot (if the "extension" has whitespace, the whole
+            // name is the stem).
             ("v1.0 - コピー", "v1.0"),
             ("My.Project (2)", "My.Project"),
             ("node.js - Copy", "node.js"),
@@ -191,7 +206,7 @@ mod tests {
         assert_eq!(strip_copy_suffix(" (2).txt"), None);
         assert_eq!(strip_leading_digits("2024.txt"), None);
         assert_eq!(strip_trailing_digits("2024.txt"), None);
-        // 途中で空になる手前で止まる。
+        // It stops just before the point where it would become empty.
         assert_eq!(
             strip_copy_suffix(" - コピー (2).txt").as_deref(),
             Some(" - コピー.txt")
@@ -215,9 +230,9 @@ mod tests {
         assert_eq!(strip_trailing_digits("IMG 12").as_deref(), Some("IMG"));
         assert_eq!(strip_leading_digits("photo1.jpg"), None);
         assert_eq!(strip_trailing_digits("1photo.jpg"), None);
-        // 拡張子の数字（`.mp3` の 3）は語幹ではないので触らない。
+        // Digits in the extension (the 3 of `.mp3`) are not part of the stem, so they are left alone.
         assert_eq!(strip_trailing_digits("song.mp3"), None);
-        // 空白を含む「拡張子」は拡張子ではない。
+        // An "extension" containing whitespace is not an extension.
         assert_eq!(
             strip_trailing_digits("Photos.2024 12").as_deref(),
             Some("Photos.2024")
@@ -239,19 +254,19 @@ mod tests {
 
     #[test]
     fn whole_selection_inserts_at_stem_end_only_while_pristine() {
-        // 開いた直後の全選択は語幹の末尾へ。逆向きの選択も同じ。
+        // A select-all right after opening goes to the end of the stem. A reversed selection is the same.
         assert_eq!(insertion_range("report.txt", (0, 10), true), (6, 6));
         assert_eq!(insertion_range("report.txt", (10, 0), true), (6, 6));
         assert_eq!(insertion_range("noext", (0, 5), true), (5, 5));
         assert_eq!(insertion_range("v1.0 - コピー", (0, 10), true), (10, 10));
-        // 利用者が編集した後の全選択は、ふつうの選択どおり置き換える。
+        // A select-all after the user has edited replaces like an ordinary selection.
         assert_eq!(insertion_range("report.txt", (0, 10), false), (0, 10));
-        // キャレットと部分選択はそのまま。
+        // A caret and a partial selection stay as they are.
         assert_eq!(insertion_range("report.txt", (3, 3), true), (3, 3));
         assert_eq!(insertion_range("report.txt", (0, 6), true), (0, 6));
-        // 空の入力欄はキャレット 0。
+        // An empty input field has the caret at 0.
         assert_eq!(insertion_range("", (0, 0), true), (0, 0));
-        // UTF-16 単位で数える（サロゲートペアは 2）。
+        // Counted in UTF-16 units (a surrogate pair is 2).
         assert_eq!(insertion_range("𠮷.txt", (0, 6), true), (2, 2));
     }
 }

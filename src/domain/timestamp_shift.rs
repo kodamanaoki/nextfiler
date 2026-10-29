@@ -1,80 +1,96 @@
-//! タイムスタンプの相対シフト（#1465）。デジカメの時計ズレ補正のように、**元の日時を基準に
-//! 一定量だけずらす**指定を表す。
+//! A relative shift of timestamps (#1465). It represents a specification that **shifts by a fixed
+//! amount relative to the original date and time**, like correcting the clock drift of a digital
+//! camera.
 //!
-//! # 構文
+//! # Syntax
 //!
 //! ```text
-//! [±]Y:M:D [±]H:M:S    2 群 = 日付部 + 時刻部
-//! [±]H:M:S             1 群 = 時刻部のみ
+//! [±]Y:M:D [±]H:M:S    2 groups = date part + time part
+//! [±]H:M:S             1 group  = time part only
 //! ```
 //!
-//! 符号は**群ごと**に付き、省略すれば `+`。各群は必ず 3 要素で、欠けても余っても読まない
-//! （`1:30` を「1 分 30 秒」と読むか「1 時間 30 分」と読むかは決められない——どちらに倒しても
-//! 半分の利用者が黙って別の量をずらすので、要素数を固定して弾く）。
+//! The sign is attached **per group**, and if omitted it is `+`. Each group always has exactly 3
+//! elements, and it is not read if elements are missing or extra (it cannot be decided whether
+//! `1:30` is read as "1 minute 30 seconds" or "1 hour 30 minutes" — whichever way it falls, half of
+//! the users would silently shift by a different amount, so the number of elements is fixed and the
+//! rest rejected).
 //!
-//! 1 群を**時刻部**と読むのは、時計ズレ補正でずらしたいのがほぼ時分秒だからで、Directory Opus
-//! の Time Shifting とも一致する（`+1:30:00` = 1 時間 30 分進める）。
+//! One group is read as the **time part** because what one wants to shift when correcting clock
+//! drift is almost always hours, minutes and seconds, and it is also consistent with Directory
+//! Opus's Time Shifting (`+1:30:00` = advance by 1 hour 30 minutes).
 //!
-//! # 適用の規約
+//! # Conventions of application
 //!
-//! 年・月・日は**暦の加算**、時・分・秒は**絶対時間の加算**。
+//! Years, months and days are **calendar additions**, and hours, minutes and seconds are **absolute
+//! time additions**.
 //!
-//! - 年月を動かした先に日が無ければ**月末へ丸める**（1/31 の 1 か月後は 2/28、閏年なら 2/29）。
-//!   [`DateTimeField`](crate::presentation::components::date_time_field) が上下キーで年月を
-//!   動かすときの規約と同じで、同じダイアログの中で 2 通りの丸めが混ざらないようにしてある。
-//! - 「1 日戻す」は 24 時間ではなく**前日の同じ時刻**。夏時間のある地域では両者が 1 時間ずれる
-//!   ので、暦の日として足す側を採る。
-//! - 逆に時分秒は絶対時間で足す。「1 時間進める」は時計ズレの補正そのもので、暦の都合で
-//!   1 時間以外になっては用を成さない。
+//! - If the day does not exist after moving the year and month, it is **rounded to the end of the
+//!   month** (one month after 1/31 is 2/28, or 2/29 in a leap year). This is the same convention as
+//!   when [`DateTimeField`](crate::presentation::components::date_time_field) moves the year and
+//!   month with the up/down keys, so that two kinds of rounding do not get mixed within the same
+//!   dialog.
+//! - "Go back one day" means **the same time on the previous day**, not 24 hours. In regions with
+//!   daylight saving time the two differ by one hour, so the side that adds as a calendar day is
+//!   taken.
+//! - Conversely, hours, minutes and seconds are added in absolute time. "Advance by one hour" is
+//!   exactly the correction of clock drift, and it is useless if it becomes something other than one
+//!   hour because of the calendar.
 //!
-//! # 単一ソース
+//! # Single source
 //!
-//! 綴りの解釈（[`TimestampShift::parse`]）と適用（[`TimestampShift::apply`]）はここだけが持つ。
-//! ダイアログは入力欄の文字列を渡すだけ、適用側は項目ごとの旧日時を渡すだけで、どちらも
-//! 暦の計算を書かない。
+//! The interpretation of the spelling ([`TimestampShift::parse`]) and the application
+//! ([`TimestampShift::apply`]) are held only here. The dialog just passes the string of the input
+//! field, and the applying side just passes the old date and time of each item, and neither writes
+//! calendar calculations.
 
 use chrono::{DateTime, Datelike, Days, Local, Months, TimeDelta, TimeZone};
 use std::time::SystemTime;
 
-/// 1 要素に書ける最大値。
+/// The maximum value that can be written in one element.
 ///
-/// 上限そのものに意味があるのではなく、**桁を取り違えた指定を事故にしない**ためにある
-/// （[`split_size::MAX_PARTS`](crate::domain::split_size::MAX_PARTS) と同じ役目）。4 桁あれば
-/// 年でも秒でも現実的な指定は通り、内部の加算が i64 から溢れる余地も無くなる。
+/// The limit itself has no meaning; it exists so that **a specification with the digits mixed up
+/// does not become an accident** (the same role as
+/// [`split_size::MAX_PARTS`](crate::domain::split_size::MAX_PARTS)). With 4 digits, realistic
+/// specifications pass for both years and seconds, and there is also no room for the internal
+/// addition to overflow i64.
 pub const MAX_COMPONENT: u32 = 9999;
 
-/// 適用結果として認める西暦の下限。
+/// The lower limit of the year (CE) accepted as the result of application.
 ///
-/// Windows のファイル時刻（`FILETIME`）の紀元が 1601-01-01 で、これより前の日時はそもそも
-/// 書き込めない。
+/// The epoch of the Windows file time (`FILETIME`) is 1601-01-01, and a date and time before this
+/// cannot be written in the first place.
 pub const MIN_YEAR: i32 = 1601;
 
-/// 適用結果として認める西暦の上限。
+/// The upper limit of the year (CE) accepted as the result of application.
 ///
-/// 日時ピッカー（`DateTimeField`）が受け付ける上限と同じ。ここを越える結果を書き込めても
-/// ダイアログでは表示も編集もできず、Undo で戻すまで手が出せなくなる。
+/// The same as the upper limit that the date-time picker (`DateTimeField`) accepts. Even if a result
+/// beyond this could be written, the dialog could neither display nor edit it, and nothing could be
+/// done until it is brought back with Undo.
 pub const MAX_YEAR: i32 = 9999;
 
-/// 相対シフト量（#1465）。
+/// A relative shift amount (#1465).
 ///
-/// 年と月は月数へ、時分秒は秒数へ畳んで持つ——符号は群ごとに 1 つなので、群の中の要素を
-/// 別々に持つ意味が無い。日だけ独立しているのは、暦の加算で月末の丸めが挟まるため
-/// （[`Self::apply`]）。
+/// Years and months are folded into a number of months, and hours, minutes and seconds into a
+/// number of seconds — there is one sign per group, so there is no point in holding the elements
+/// within a group separately. Only the days are independent because the calendar addition involves
+/// rounding to the end of the month ([`Self::apply`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TimestampShift {
-    /// 日付部の年・月を畳んだ月数（符号つき）。
+    /// The number of months folded from the years and months of the date part (signed).
     months: i64,
-    /// 日付部の日数（符号つき）。
+    /// The number of days of the date part (signed).
     days: i64,
-    /// 時刻部を畳んだ秒数（符号つき）。
+    /// The number of seconds folded from the time part (signed).
     seconds: i64,
 }
 
 impl TimestampShift {
-    /// 入力欄の綴りを読む。読めない綴りは `None`（理由は区別しない——画面に出す文言は
-    /// 書式の案内 1 つで、どこが悪いかを言い分けても打ち直す先は同じ入力欄になる）。
+    /// Reads the spelling of the input field. A spelling that cannot be read is `None` (the reasons
+    /// are not distinguished — the wording shown on the screen is a single guide to the format, and
+    /// even if we said which part is wrong, the place to retype is the same input field).
     pub fn parse(text: &str) -> Option<Self> {
-        // 群の区切りは空白。全角空白で区切られても読めるよう `split_whitespace` に任せる。
+        // Groups are separated by whitespace. Leave it to `split_whitespace` so that a separator
+        // that is a full-width space can also be read.
         let groups: Vec<&str> = text.split_whitespace().collect();
         let (date, time) = match groups.as_slice() {
             [time] => (None, *time),
@@ -103,26 +119,30 @@ impl TimestampShift {
         })
     }
 
-    /// 何も動かさない指定か。読めた綴りでも `0:0:0 0:0:0` は変更にならないので、投入する側が
-    /// 「種別を 1 つもチェックしていない」場合と同じく手前で止められるようにしておく。
+    /// Whether this is a specification that moves nothing. Even a spelling that could be read,
+    /// `0:0:0 0:0:0` is not a change, so the submitting side is given the means to stop early, the
+    /// same as when "not a single kind is checked".
     pub fn is_zero(&self) -> bool {
         self.months == 0 && self.days == 0 && self.seconds == 0
     }
 
-    /// `base` をこの量だけずらす。表現できる範囲（[`MIN_YEAR`]..=[`MAX_YEAR`]）を外れる結果と、
-    /// **その地域に存在しない時刻**（夏時間で飛ぶ 1 時間）は `None`。同じ時刻が 2 回来る側は
-    /// 早いほうを採って通す（[`resolve_local`]）。
+    /// Shifts `base` by this amount. A result outside the representable range
+    /// ([`MIN_YEAR`]..=[`MAX_YEAR`]) and **a time that does not exist in that region** (the hour
+    /// skipped by daylight saving time) give `None`. For the side where the same time occurs twice,
+    /// the earlier one is taken and passed through ([`resolve_local`]).
     ///
-    /// 適用順は 年月 → 日 → 時分秒。年月を先に動かして月末へ丸めてから日を足すので、
-    /// 「1 か月と 1 日後」は「月末へ丸めた翌月の日付の翌日」になる。
+    /// The order of application is year/month → day → hours/minutes/seconds. The year and month are
+    /// moved first and rounded to the end of the month before the day is added, so "one month and
+    /// one day later" becomes "the day after the date of the next month rounded to its end".
     pub fn apply(&self, base: SystemTime) -> Option<SystemTime> {
         let dt: DateTime<Local> = base.into();
         Some(self.apply_at(dt)?.into())
     }
 
-    /// [`Self::apply`] の中身。タイムゾーンを型で受けるので、夏時間を持つ地域の挙動を
-    /// テストから測れる（開発機のタイムゾーンが日本＝夏時間なしなので、`Local` のままでは
-    /// 切り替え前後の分岐を一度も通らない）。
+    /// The body of [`Self::apply`]. It takes the time zone as a type, so the behavior of a region
+    /// with daylight saving time can be measured from tests (the time zone of the development machine
+    /// is Japan = no daylight saving time, so with `Local` as is, the branches before and after the
+    /// switch are never passed through).
     fn apply_at<Tz: TimeZone>(&self, dt: DateTime<Tz>) -> Option<DateTime<Tz>> {
         let dt = add_months(dt, self.months)?;
         let dt = add_days(dt, self.days)?;
@@ -135,7 +155,7 @@ impl TimestampShift {
     }
 }
 
-/// 1 群（`[±]a:b:c`）を符号と 3 要素へ分ける。
+/// Splits one group (`[±]a:b:c`) into a sign and 3 elements.
 fn parse_group(group: &str) -> Option<(i64, [u32; 3])> {
     let (sign, rest) = match group.strip_prefix('-') {
         Some(rest) => (-1, rest),
@@ -146,7 +166,7 @@ fn parse_group(group: &str) -> Option<(i64, [u32; 3])> {
     let mut values = [0u32; 3];
     for slot in values.iter_mut() {
         let part = parts.next()?;
-        // `parse` は前置の `+` や空白を通してしまうので、数字だけであることを先に確かめる。
+        // `parse` lets a leading `+` or whitespace through, so first confirm that it is digits only.
         if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
             return None;
         }
@@ -156,7 +176,7 @@ fn parse_group(group: &str) -> Option<(i64, [u32; 3])> {
         }
         *slot = value;
     }
-    // 4 要素目があれば読まない（`1:2:3:4` を黙って前 3 つとして扱わない）。
+    // If there is a 4th element, do not read it (`1:2:3:4` is not silently treated as the first 3).
     if parts.next().is_some() {
         return None;
     }
@@ -164,7 +184,8 @@ fn parse_group(group: &str) -> Option<(i64, [u32; 3])> {
     Some((sign, values))
 }
 
-/// 暦の月を足す（負なら引く）。存在しない日は月末へ丸められる（chrono の `Months` の規約）。
+/// Adds calendar months (subtracts if negative). A day that does not exist is rounded to the end of
+/// the month (the convention of chrono's `Months`).
 fn add_months<Tz: TimeZone>(dt: DateTime<Tz>, months: i64) -> Option<DateTime<Tz>> {
     if months == 0 {
         return Some(dt);
@@ -178,7 +199,7 @@ fn add_months<Tz: TimeZone>(dt: DateTime<Tz>, months: i64) -> Option<DateTime<Tz
     resolve_local(&dt.timezone(), naive)
 }
 
-/// 暦の日を足す（負なら引く）。24 時間ではなく「翌日の同じ時刻」。
+/// Adds calendar days (subtracts if negative). "The same time on the next day", not 24 hours.
 fn add_days<Tz: TimeZone>(dt: DateTime<Tz>, days: i64) -> Option<DateTime<Tz>> {
     if days == 0 {
         return Some(dt);
@@ -192,18 +213,21 @@ fn add_days<Tz: TimeZone>(dt: DateTime<Tz>, days: i64) -> Option<DateTime<Tz>> {
     resolve_local(&dt.timezone(), naive)
 }
 
-/// 暦の上で決めた壁時計をローカル時刻へ戻す。
+/// Turns a wall-clock time decided on the calendar back into local time.
 ///
-/// **2 回現れる時刻は早いほうを採り、`None` にするのは本当に存在しない時刻だけ。**
-/// chrono の `checked_add_days` などが内部で呼ぶ `.single()` は、夏時間の戻る側（同じ時刻が
-/// 2 回来る 1 時間）でも `None` を返す。そのまま使うと、その 1 時間に撮った写真だけが
-/// 「ずらせない項目」として黙って除外される——**その瞬間は実在する**ので拒む理由が無い。
+/// **A time that appears twice takes the earlier one, and only a time that truly does not exist
+/// gives `None`.** The `.single()` that chrono's `checked_add_days` and the like call internally
+/// returns `None` even on the side where daylight saving time falls back (the hour in which the
+/// same time occurs twice). Used as is, only the photos taken in that hour would be silently
+/// excluded as "items that cannot be shifted" — **that moment really exists**, so there is no reason
+/// to refuse it.
 ///
-/// **壁時計を経由してよいのは、暦の成分を実際に動かすときだけ。** 動かさないのに
-/// `naive_local()` から解き直すと、曖昧な 1 時間の**後半**に居た瞬間が前半へ 1 時間巻き戻る
-/// ——時刻部だけのシフト（`+0:30:00`）で「30 分進める」が「30 分戻す」になりうる。
-/// [`add_months`] / [`add_days`] が 0 を素通しするのはそのため（chrono 自身の
-/// `checked_add_days` も同じ理由で `Days::new(0)` を早期に返している）。
+/// **Going through the wall clock is allowed only when a calendar component is actually moved.** If
+/// it is solved again from `naive_local()` without moving anything, a moment that was in the
+/// **second half** of an ambiguous hour is wound back one hour into the first half — with a shift of
+/// the time part only (`+0:30:00`), "advance by 30 minutes" can become "go back 30 minutes". That is
+/// why [`add_months`] / [`add_days`] pass 0 straight through (chrono's own `checked_add_days` also
+/// returns early for `Days::new(0)` for the same reason).
 fn resolve_local<Tz: TimeZone>(tz: &Tz, naive: chrono::NaiveDateTime) -> Option<DateTime<Tz>> {
     tz.from_local_datetime(&naive).earliest()
 }
@@ -213,16 +237,16 @@ mod tests {
     use super::*;
     use chrono::{FixedOffset, MappedLocalTime, TimeZone, Timelike};
 
-    /// ローカル時刻から `SystemTime` を作る（テストの基準日時）。
+    /// Builds a `SystemTime` from local time (the base date and time of the tests).
     fn at(y: i32, mo: u32, d: u32, h: u32, mi: u32, s: u32) -> SystemTime {
         Local
             .with_ymd_and_hms(y, mo, d, h, mi, s)
             .single()
-            .expect("基準日時を作れない")
+            .expect("cannot build the base date and time")
             .into()
     }
 
-    /// `SystemTime` をローカルの年月日時分秒へ戻す（比較用）。
+    /// Turns a `SystemTime` back into local year/month/day/hour/minute/second (for comparison).
     fn parts(t: SystemTime) -> (i32, u32, u32, u32, u32, u32) {
         let dt: DateTime<Local> = t.into();
         (
@@ -235,27 +259,29 @@ mod tests {
         )
     }
 
-    /// 読めた綴りを基準日時へ当てて結果を見る、というテストの定型。
+    /// The test idiom: apply a spelling that could be read to a base date and time and look at the
+    /// result.
     fn shifted(expr: &str, base: SystemTime) -> (i32, u32, u32, u32, u32, u32) {
-        let shift = TimestampShift::parse(expr).unwrap_or_else(|| panic!("{expr} を読めない"));
+        let shift = TimestampShift::parse(expr).unwrap_or_else(|| panic!("cannot read {expr}"));
         parts(
             shift
                 .apply(base)
-                .unwrap_or_else(|| panic!("{expr} を適用できない")),
+                .unwrap_or_else(|| panic!("cannot apply {expr}")),
         )
     }
 
-    /// Issue #1465 の例その 1。**群が 1 つなら時刻部**として読む。
+    /// Example 1 of Issue #1465. **With one group, it is read as the time part.**
     #[test]
     fn a_single_group_is_the_time_part() {
         assert_eq!(
             shifted("+1:30:00", at(2026, 8, 30, 10, 0, 0)),
             (2026, 8, 30, 11, 30, 0),
-            "1 群を日付部として読むと 1 年 30 か月後になってしまう"
+            "reading one group as the date part would give 1 year and 30 months later"
         );
     }
 
-    /// Issue #1465 の例その 2。**群が 2 つなら日付部 + 時刻部**で、`-0:0:1 0:0:0` は 1 日戻す。
+    /// Example 2 of Issue #1465. **With two groups, it is the date part + the time part**, and
+    /// `-0:0:1 0:0:0` goes back one day.
     #[test]
     fn two_groups_are_the_date_part_then_the_time_part() {
         assert_eq!(
@@ -264,7 +290,8 @@ mod tests {
         );
     }
 
-    /// 符号は群ごとに独立する。日付部を戻して時刻部を進める、が書ける。
+    /// The sign is independent per group. One can write "go back the date part and advance the time
+    /// part".
     #[test]
     fn each_group_carries_its_own_sign() {
         assert_eq!(
@@ -273,7 +300,7 @@ mod tests {
         );
     }
 
-    /// 符号を省いたら進める側。
+    /// If the sign is omitted, it is the forward side.
     #[test]
     fn the_sign_defaults_to_forward() {
         assert_eq!(
@@ -282,7 +309,7 @@ mod tests {
         );
     }
 
-    /// 年は 12 か月として畳まれ、月と一緒に 1 つの符号で動く。
+    /// A year is folded as 12 months and moves together with the month under one sign.
     #[test]
     fn years_and_months_move_together_under_one_sign() {
         assert_eq!(
@@ -291,7 +318,8 @@ mod tests {
         );
     }
 
-    /// 年月を動かした先に日が無ければ**月末へ丸める**（`DateTimeField` と同じ規約）。
+    /// If the day does not exist after moving the year and month, it is **rounded to the end of the
+    /// month** (the same convention as `DateTimeField`).
     #[test]
     fn the_day_is_clamped_to_the_end_of_the_month() {
         assert_eq!(
@@ -300,7 +328,7 @@ mod tests {
         );
     }
 
-    /// 閏年なら丸め先は 2/29。
+    /// In a leap year the rounding target is 2/29.
     #[test]
     fn the_clamp_follows_the_leap_year() {
         assert_eq!(
@@ -309,17 +337,18 @@ mod tests {
         );
     }
 
-    /// 年月を先に丸めてから日を足す（順序が逆だと 1 日ずれる）。
+    /// Round the year and month first and then add the day (in the reverse order it is off by one
+    /// day).
     #[test]
     fn the_month_is_applied_before_the_day() {
         assert_eq!(
             shifted("0:1:1 0:0:0", at(2026, 1, 31, 10, 0, 0)),
             (2026, 3, 1, 10, 0, 0),
-            "1/31 → (月末へ丸めて) 2/28 → 翌日 3/1"
+            "1/31 → (rounded to the end of the month) 2/28 → the next day 3/1"
         );
     }
 
-    /// 時分秒は繰り上がって日付を越える。
+    /// Hours, minutes and seconds carry over past the date.
     #[test]
     fn the_time_part_carries_into_the_date() {
         assert_eq!(
@@ -328,7 +357,7 @@ mod tests {
         );
     }
 
-    /// 秒だけの補正（時計ズレの典型）。
+    /// A correction of seconds alone (the typical clock drift).
     #[test]
     fn seconds_alone_move_the_clock() {
         assert_eq!(
@@ -337,101 +366,105 @@ mod tests {
         );
     }
 
-    /// 全 0 は「変化なし」。読めるが、投入する側は手前で止められる。
+    /// All zeros means "no change". It can be read, but the submitting side can stop early.
     #[test]
     fn an_all_zero_shift_is_readable_and_reports_itself_as_no_change() {
-        let shift = TimestampShift::parse("0:0:0 0:0:0").expect("全 0 は読める");
+        let shift = TimestampShift::parse("0:0:0 0:0:0").expect("all zeros can be read");
         assert!(shift.is_zero());
         let base = at(2026, 8, 30, 10, 0, 0);
         assert_eq!(shift.apply(base), Some(base));
     }
 
-    /// 読めない綴り。**要素数を固定する**ので `1:30` のような省略形は通さない。
+    /// Spellings that cannot be read. **The number of elements is fixed**, so an abbreviation such as
+    /// `1:30` is not accepted.
     #[test]
     fn a_malformed_expression_is_refused() {
         for expr in [
-            "",                  // 空欄
-            "   ",               // 空白だけ
-            "1:30",              // 要素が足りない（1 分 30 秒か 1 時間 30 分か決められない）
-            "1:2:3:4",           // 要素が多い
-            "1:2:3 4:5:6 7:8:9", // 群が多い
-            "1:2:",              // 要素が空
-            ":1:2",              // 先頭の要素が空
-            "a:b:c",             // 数字でない
-            "1:2:-3",            // 符号は群の先頭だけ
+            "",                  // blank
+            "   ",               // whitespace only
+            "1:30",    // too few elements (cannot decide between 1 min 30 s and 1 h 30 min)
+            "1:2:3:4", // too many elements
+            "1:2:3 4:5:6 7:8:9", // too many groups
+            "1:2:",    // an empty element
+            ":1:2",    // the first element is empty
+            "a:b:c",   // not digits
+            "1:2:-3",  // the sign is only at the head of a group
             "1:2:+3",
-            "1: 2:3",    // 要素の中の空白（群が割れて要素数が合わなくなる）
-            "10000:0:0", // 上限超え
+            "1: 2:3", // whitespace inside an element (the group splits and the element count no longer fits)
+            "10000:0:0", // over the limit
             "0:0:0 10000:0:0",
             "--1:2:3",
             "+-1:2:3",
         ] {
             assert!(
                 TimestampShift::parse(expr).is_none(),
-                "{expr:?} を読めてしまった"
+                "{expr:?} could be read"
             );
         }
     }
 
-    /// 表現できる範囲を外れる結果は適用しない（書けても直せなくなる）。
+    /// A result outside the representable range is not applied (even if it could be written, it
+    /// could not be fixed).
     #[test]
     fn a_result_outside_the_representable_range_is_refused() {
-        let shift = TimestampShift::parse("9999:0:0 0:0:0").expect("読める");
+        let shift = TimestampShift::parse("9999:0:0 0:0:0").expect("can be read");
         assert_eq!(
             shift.apply(at(2026, 8, 30, 10, 0, 0)),
             None,
-            "上限（{MAX_YEAR}）を越える結果を返してはならない"
+            "a result beyond the upper limit ({MAX_YEAR}) must not be returned"
         );
 
-        let back = TimestampShift::parse("-9999:0:0 0:0:0").expect("読める");
+        let back = TimestampShift::parse("-9999:0:0 0:0:0").expect("can be read");
         assert_eq!(
             back.apply(at(2026, 8, 30, 10, 0, 0)),
             None,
-            "下限（{MIN_YEAR}）を下回る結果を返してはならない"
+            "a result below the lower limit ({MIN_YEAR}) must not be returned"
         );
     }
 
-    /// 境界のすぐ内側は通る（範囲の検査が広すぎないこと）。
+    /// Just inside the boundary passes (the range check must not be too broad).
     #[test]
     fn the_edge_of_the_range_is_still_applied() {
-        let shift = TimestampShift::parse("1:0:0 0:0:0").expect("読める");
+        let shift = TimestampShift::parse("1:0:0 0:0:0").expect("can be read");
         assert_eq!(
             shift.apply(at(9998, 6, 15, 10, 0, 0)).map(parts),
             Some((9999, 6, 15, 10, 0, 0))
         );
     }
 
-    // ─── 夏時間のある地域（検証用タイムゾーン） ──────────────────────────────
+    // ─── A region with daylight saving time (a time zone for verification) ───────────────
     //
-    // 開発機のタイムゾーンは日本＝夏時間が無いので、`Local` のままでは切り替え前後の分岐を
-    // 一度も通らない。**「日本で緑だから正しい」と言えない場所**なので、地域そのものを
-    // 型で差し込んで測る（[`TimestampShift::apply_at`]）。
+    // The time zone of the development machine is Japan = no daylight saving time, so with `Local`
+    // as is, the branches before and after the switch are never passed through. This is a **place
+    // where "it is green in Japan, therefore it is correct" cannot be said**, so the region itself
+    // is plugged in as a type and measured ([`TimestampShift::apply_at`]).
 
-    /// 標準時のオフセット（秒）。US Eastern の EST 相当。
+    /// The standard-time offset (seconds). Equivalent to EST of US Eastern.
     const STANDARD_OFFSET: i32 = -5 * 3600;
-    /// 夏時間のオフセット（秒）。EDT 相当。
+    /// The daylight-saving-time offset (seconds). Equivalent to EDT.
     const DAYLIGHT_OFFSET: i32 = -4 * 3600;
 
-    /// 夏時間を持つ地域を模した検証用タイムゾーン。2026 年の切り替えだけを持つ。
+    /// A time zone for verification imitating a region with daylight saving time. It has only the
+    /// switches of 2026.
     ///
-    /// - 進む: 2026-03-08 07:00 UTC（現地 02:00 → 03:00。**02:00〜03:00 は存在しない**）
-    /// - 戻る: 2026-11-01 06:00 UTC（現地 02:00 → 01:00。**01:00〜02:00 が 2 回来る**）
+    /// - Forward: 2026-03-08 07:00 UTC (local 02:00 → 03:00. **02:00 to 03:00 does not exist**)
+    /// - Back: 2026-11-01 06:00 UTC (local 02:00 → 01:00. **01:00 to 02:00 occurs twice**)
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     struct DstZone;
 
     impl DstZone {
         fn standard() -> FixedOffset {
-            FixedOffset::east_opt(STANDARD_OFFSET).expect("標準時のオフセット")
+            FixedOffset::east_opt(STANDARD_OFFSET).expect("the standard-time offset")
         }
 
         fn daylight() -> FixedOffset {
-            FixedOffset::east_opt(DAYLIGHT_OFFSET).expect("夏時間のオフセット")
+            FixedOffset::east_opt(DAYLIGHT_OFFSET).expect("the daylight-saving-time offset")
         }
 
         fn naive(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> chrono::NaiveDateTime {
             chrono::NaiveDate::from_ymd_opt(y, mo, d)
                 .and_then(|date| date.and_hms_opt(h, mi, 0))
-                .expect("境界の日時")
+                .expect("the date and time of the boundary")
         }
     }
 
@@ -446,7 +479,7 @@ mod tests {
             &self,
             _local: &chrono::NaiveDate,
         ) -> MappedLocalTime<FixedOffset> {
-            // 日付だけの API はこのテストで使わない。
+            // The date-only API is not used in this test.
             MappedLocalTime::Single(Self::standard())
         }
 
@@ -455,11 +488,12 @@ mod tests {
             local: &chrono::NaiveDateTime,
         ) -> MappedLocalTime<FixedOffset> {
             if *local >= Self::naive(2026, 3, 8, 2, 0) && *local < Self::naive(2026, 3, 8, 3, 0) {
-                // 飛んだ 1 時間。この壁時計は存在しない。
+                // The skipped hour. This wall-clock time does not exist.
                 return MappedLocalTime::None;
             }
             if *local >= Self::naive(2026, 11, 1, 1, 0) && *local < Self::naive(2026, 11, 1, 2, 0) {
-                // 2 回来る 1 時間。先に来るのは夏時間側（UTC = 現地 + 4 時間）。
+                // The hour that occurs twice. The one that comes first is the daylight-saving side
+                // (UTC = local + 4 hours).
                 return MappedLocalTime::Ambiguous(Self::daylight(), Self::standard());
             }
             let daylight =
@@ -486,13 +520,14 @@ mod tests {
         }
     }
 
-    /// UTC の瞬間から `DstZone` の日時を作る。曖昧な壁時計の**どちら側か**を指定できる
-    /// 唯一の入口なので、境界のテストはここから組む。
+    /// Builds a `DstZone` date and time from a UTC instant. It is the only entry point where **which
+    /// side** of an ambiguous wall-clock time can be specified, so the boundary tests are built from
+    /// here.
     fn dst_at_utc(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> DateTime<DstZone> {
         DstZone.from_utc_datetime(&DstZone::naive(y, mo, d, h, mi))
     }
 
-    /// `DateTime` を (年, 月, 日, 時, 分, オフセット秒) へ開く。
+    /// Opens a `DateTime` into (year, month, day, hour, minute, offset seconds).
     fn dst_parts(dt: DateTime<DstZone>) -> (i32, u32, u32, u32, u32, i32) {
         (
             dt.year(),
@@ -504,67 +539,74 @@ mod tests {
         )
     }
 
-    /// 時刻部だけのシフトは、曖昧な 1 時間の**後半**に居る瞬間をそのまま基準にする。
+    /// A shift of the time part only takes a moment in the **second half** of an ambiguous hour as
+    /// the base, as it is.
     ///
-    /// 暦の成分を動かさないのに壁時計から解き直すと、後半（標準時側）に居た瞬間が前半
-    /// （夏時間側）へ 1 時間巻き戻る。そこから 30 分進めると **01:00** に着き、
-    /// 「30 分進める」つもりの指定が 30 分戻す形になる——時計ズレ補正の向きが逆転する。
+    /// If it were solved again from the wall clock without moving any calendar component, a moment
+    /// that was in the second half (standard-time side) would be wound back one hour into the first
+    /// half (daylight-saving side). Advancing 30 minutes from there lands on **01:00**, and a
+    /// specification meant as "advance by 30 minutes" takes the form of going back 30 minutes — the
+    /// direction of the clock-drift correction is reversed.
     #[test]
     fn a_time_only_shift_keeps_the_later_side_of_an_ambiguous_hour() {
-        // 2026-11-01 06:30 UTC ＝ 現地 01:30 の**2 回目**（標準時側）。
+        // 2026-11-01 06:30 UTC = the **second occurrence** of local 01:30 (standard-time side).
         let base = dst_at_utc(2026, 11, 1, 6, 30);
         assert_eq!(
             dst_parts(base),
             (2026, 11, 1, 1, 30, STANDARD_OFFSET),
-            "基準が曖昧な 1 時間の後半になっていない（テストの前提）"
+            "the base is not in the second half of the ambiguous hour (the premise of the test)"
         );
 
         let shifted = TimestampShift::parse("+0:30:00")
-            .expect("読める")
+            .expect("can be read")
             .apply_at(base)
-            .expect("30 分進めるだけなので必ず求まる");
+            .expect("it only advances 30 minutes, so it is always found");
 
         assert_eq!(
             dst_parts(shifted),
             (2026, 11, 1, 2, 0, STANDARD_OFFSET),
-            "後半側の 01:30 の 30 分後は 02:00。前半側へ巻き戻ると 01:00 になる"
+            "30 minutes after the second-half 01:30 is 02:00. Winding back to the first half gives 01:00"
         );
     }
 
-    /// 曖昧な 1 時間へ**着地する**シフトは、早いほう（1 回目）を採って通す。
+    /// A shift that **lands on** an ambiguous hour takes the earlier one (the first occurrence) and
+    /// passes it through.
     ///
-    /// `.single()` のままだとここが `None` になり、その 1 時間に撮った項目だけが黙って
-    /// 「ずらせない」に落ちる。実在する瞬間なので拒まない。
+    /// With `.single()` as is, this would be `None`, and only the items taken in that hour would
+    /// silently fall into "cannot be shifted". It is a moment that really exists, so it is not
+    /// refused.
     #[test]
     fn a_shift_landing_on_an_ambiguous_hour_takes_the_earlier_one() {
-        // 前日の 01:30（曖昧でない）から 1 日進めて、2 回来る 01:30 へ着地させる。
+        // Advance one day from 01:30 of the previous day (not ambiguous) and land on the 01:30 that
+        // occurs twice.
         let base = dst_at_utc(2026, 10, 31, 5, 30);
         assert_eq!(dst_parts(base), (2026, 10, 31, 1, 30, DAYLIGHT_OFFSET));
 
         let shifted = TimestampShift::parse("0:0:1 0:0:0")
-            .expect("読める")
+            .expect("can be read")
             .apply_at(base)
-            .expect("2 回来る時刻でも拒まない");
+            .expect("a time that occurs twice is not refused");
 
         assert_eq!(
             dst_parts(shifted),
             (2026, 11, 1, 1, 30, DAYLIGHT_OFFSET),
-            "早いほう（夏時間側）に着地すべき"
+            "it should land on the earlier one (daylight-saving side)"
         );
     }
 
-    /// 存在しない 1 時間へ着地するシフトは通さない（`None` にするのはここだけ）。
+    /// A shift that lands on a nonexistent hour is not passed (this is the only place that gives
+    /// `None`).
     #[test]
     fn a_shift_landing_on_a_nonexistent_hour_is_refused() {
-        let base = dst_at_utc(2026, 3, 7, 7, 30); // 現地 2026-03-07 02:30
+        let base = dst_at_utc(2026, 3, 7, 7, 30); // local 2026-03-07 02:30
         assert_eq!(dst_parts(base), (2026, 3, 7, 2, 30, STANDARD_OFFSET));
 
         assert_eq!(
             TimestampShift::parse("0:0:1 0:0:0")
-                .expect("読める")
+                .expect("can be read")
                 .apply_at(base),
             None,
-            "2026-03-08 02:30 はこの地域に存在しない"
+            "2026-03-08 02:30 does not exist in this region"
         );
     }
 }

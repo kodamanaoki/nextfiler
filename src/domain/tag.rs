@@ -1,36 +1,40 @@
-//! ファイルタグ（#641 / #1317）のドメインモデル。
+//! The domain model of file tags (#641 / #1317).
 //!
-//! フォルダー階層は 1 アイテム＝1 か所に縛るが、タグは 1 アイテムへ複数の文脈を与えられる。
-//! macOS Finder / Files (files.community) のタグに相当する「場所に依らない整理軸」で、
-//! 付与したアイテムはフォルダーを跨いで 1 つの一覧へ集約できる（集約ビュー自体は #1318）。
+//! A folder hierarchy ties one item to one place, but a tag can give one item several contexts.
+//! It is an "organizing axis independent of location" equivalent to the tags of macOS Finder /
+//! Files (files.community), and tagged items can be gathered across folders into a single list (the
+//! aggregated view itself is #1318).
 //!
-//! # アイテム側のキー
+//! # The item-side key
 //!
-//! タグの付与先は **`VirtualPath::to_canonical_url()` の文字列**で持つ。ピン留め
-//! （[`PinnedFolderManager`](crate::application::pinned_folder_manager)）・状態オーバーレイの
-//! `dir_key`（#479）と**同じ関数**を通した文字列で、ローカルもクラウドも同列に扱える。
-//! 生のパス文字列とは別物なので、入れる側と引く側は必ず同じ導出を通すこと（#479 でここを
-//! 取り違えてテストが落ちている）。
+//! The target of a tag assignment is held as the **string of `VirtualPath::to_canonical_url()`**.
+//! It is a string that went through **the same function** as pinning
+//! ([`PinnedFolderManager`](crate::application::pinned_folder_manager)) and the `dir_key` of the
+//! state overlay (#479), so local and cloud are handled on an equal footing. It is a different
+//! thing from a raw path string, so the side that puts it in and the side that looks it up must
+//! always go through the same derivation (mixing this up in #479 made a test fail).
 //!
-//! # 名前ではなく ID で参照する理由
+//! # Why items are referenced by ID, not by name
 //!
-//! 付与表が持つのは [`TagId`] であって名前ではない。名前で持つと、タグを改名した瞬間に
-//! すべての付与が迷子になる（あるいは改名のたびに付与表を書き換えて回ることになる）。
-//! 名前は表示のためだけの属性で、同名のタグが 2 つあってもモデルとしては壊れない。
+//! What the assignment table holds is a [`TagId`], not a name. If it held names, the moment a tag
+//! was renamed all assignments would be lost (or the assignment table would have to be rewritten at
+//! every rename). The name is an attribute for display only, and the model is not broken even if
+//! there are two tags with the same name.
 
 use crate::domain::file_system::FileItem;
 use crate::domain::item_metadata::MetadataSortValues;
 use std::fmt;
 
-/// タグの安定 ID。改名しても変わらないので、付与表はこれで参照する。
+/// The stable ID of a tag. It does not change on rename, so the assignment table refers to tags by
+/// it.
 ///
-/// 実体は `tags.toml` にそのまま書ける短い文字列（`t1` / `t2` …）。人が設定ファイルを
-/// 読んだときに追える形にしてある。
+/// The substance is a short string that can be written as is in `tags.toml` (`t1` / `t2` …). It is
+/// kept in a form a person can follow when reading the settings file.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TagId(String);
 
 impl TagId {
-    /// 保存済み文字列から復元する。
+    /// Restores from a saved string.
     pub fn new(id: impl Into<String>) -> Self {
         Self(id.into())
     }
@@ -46,12 +50,13 @@ impl fmt::Display for TagId {
     }
 }
 
-/// タグの色。**固定パレット**で、任意の色は選べない。
+/// The color of a tag. A **fixed palette**; an arbitrary color cannot be chosen.
 ///
-/// 自由な hex を選ばせない理由は 2 つある。ライト/ダークで別の実効色を当てられること
-/// （淡い黄色は白地で消え、濃い青は暗地で沈む）と、下地に対するコントラスト比を
-/// テストで検証できること（#865 / #479 の `DEFAULT_COLORS` と同じ検証を当てる）。
-/// 実際の RGB 値は表示層が持つ——ドメインは「どの色か」までしか決めない。
+/// There are two reasons for not letting users pick a free hex value. A different effective color
+/// can be applied for light and dark (a pale yellow disappears on a white background, and a deep
+/// blue sinks into a dark one), and the contrast ratio against the background can be verified by
+/// tests (the same verification as the `DEFAULT_COLORS` of #865 / #479 is applied). The actual RGB
+/// values are held by the display layer — the domain decides only "which color".
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum TagColor {
     Red,
@@ -64,7 +69,7 @@ pub enum TagColor {
 }
 
 impl TagColor {
-    /// 全色（パレットの並び順＝色選択 UI の並び順）。
+    /// All colors (the palette order = the order in the color-selection UI).
     pub const ALL: &'static [TagColor] = &[
         TagColor::Red,
         TagColor::Orange,
@@ -75,7 +80,7 @@ impl TagColor {
         TagColor::Gray,
     ];
 
-    /// `tags.toml` に書く安定文字列。
+    /// The stable string written to `tags.toml`.
     pub fn as_str(self) -> &'static str {
         match self {
             TagColor::Red => "red",
@@ -88,15 +93,16 @@ impl TagColor {
         }
     }
 
-    /// 保存文字列から復元する。未知の文字列は `None`。
+    /// Restores from a saved string. `None` for an unknown string.
     pub fn parse(s: &str) -> Option<Self> {
         Self::ALL.iter().copied().find(|c| c.as_str() == s)
     }
 
-    /// 色名の i18n メッセージ ID。
+    /// The i18n message ID of the color name.
     ///
-    /// **色そのものを唯一の手掛かりにしない**ための口（#479 の `RowOverlay.label_key` と同じ
-    /// 理由）。色を区別しづらい利用者には、色選択 UI もバッジの説明も名前で伝わる必要がある。
+    /// An outlet so that **the color itself is not the only clue** (the same reason as
+    /// `RowOverlay.label_key` of #479). For users who have trouble telling colors apart, both the
+    /// color-selection UI and the badge description must be conveyed by name.
     pub fn label_key(self) -> &'static str {
         match self {
             TagColor::Red => "tag-color-red",
@@ -110,61 +116,68 @@ impl TagColor {
     }
 }
 
-/// タグ 1 件の定義。
+/// The definition of one tag.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Tag {
-    /// 安定 ID。付与表はこれで参照する。
+    /// The stable ID. The assignment table refers to tags by it.
     pub id: TagId,
-    /// 表示名。改名しても [`id`](Self::id) は変わらない。
+    /// The display name. [`id`](Self::id) does not change on rename.
     pub name: String,
-    /// パレット上の色。
+    /// The color on the palette.
     pub color: TagColor,
-    /// 一時タグか（#1769）。真なら使い捨ての作業セットで、`tags.toml` へは**保存されず**、
-    /// プロセス終了で自然に消える。永続化される定義・付与・自動付与ルールから除く扱いは
-    /// [`TagManager::snapshot`](crate::application::tag_manager::TagManager::snapshot) 側で行う。
+    /// Whether it is a temporary tag (#1769). If true, it is a throwaway working set that is **not
+    /// saved** to `tags.toml` and disappears naturally when the process ends. Excluding it from the
+    /// persisted definitions, assignments and auto-assignment rules is done on the
+    /// [`TagManager::snapshot`](crate::application::tag_manager::TagManager::snapshot) side.
     pub temporary: bool,
 }
 
-/// タグ定義と「アイテム → タグ」の付与を保持・問い合わせする口。
+/// The outlet that holds and queries tag definitions and the "item → tag" assignments.
 ///
-/// 実装は [`TagManager`](crate::application::tag_manager::TagManager)。永続化そのものは
-/// infrastructure 側（`tags.toml`）が担い、この trait は**メモリ上の現在値**だけを扱う。
+/// The implementation is [`TagManager`](crate::application::tag_manager::TagManager). Persistence
+/// itself is done by the infrastructure side (`tags.toml`), and this trait handles only the
+/// **current in-memory values**.
 ///
-/// `&self` で変更できる（内部可変性）のは、UI スレッドが `Arc` 越しに 1 つの実体を共有し、
-/// 付与と表示の両方から触るため。
+/// It can be mutated through `&self` (interior mutability) because the UI thread shares a single
+/// instance across an `Arc` and touches it from both assignment and display.
 pub trait TagStore: Send + Sync {
-    /// 定義済みタグを表示順（作成順）で返す。
+    /// Returns the defined tags in display order (creation order).
     fn tags(&self) -> Vec<Tag>;
 
-    /// 指定アイテム（正規 URL）に**手で付けた**タグを、定義の表示順で返す。
+    /// Returns the tags that were **attached by hand** to the given item (canonical URL), in the
+    /// display order of the definitions.
     ///
-    /// 定義から消えた ID は返さない（付与表に残骸があっても表示には出さない）。
+    /// An ID that disappeared from the definitions is not returned (even if debris remains in the
+    /// assignment table, it is not shown).
     ///
-    /// 自動付与ルール（#1455）は含まない。付け外し（[`assign`](Self::assign) /
-    /// [`unassign`](Self::unassign)）が動かせるのはこちらだけなので、**メニューの
-    /// チェック状態と「押したら変わるもの」を一致させる**にはこの口が要る。表示と検索が
-    /// 見るのはルール込みの [`tags_for_item`](Self::tags_for_item) のほう。
+    /// Auto-assignment rules (#1455) are not included. Attaching and detaching
+    /// ([`assign`](Self::assign) / [`unassign`](Self::unassign)) can only move these, so this outlet
+    /// is needed to **make the check state of the menu match "what changes when pressed"**. What
+    /// display and search look at is [`tags_for_item`](Self::tags_for_item), which includes rules.
     fn tags_for(&self, key: &str) -> Vec<Tag>;
 
-    /// 指定アイテムに付いているタグを、**手動付与と自動付与ルールを合わせて**定義の表示順で
-    /// 返す（#1455）。一覧のバッジ・「タグ」列・インフォチップ・検索の `tag:` が見るのは
-    /// こちら。
+    /// Returns the tags attached to the given item, **combining manual assignments and
+    /// auto-assignment rules**, in the display order of the definitions (#1455). This is what the
+    /// list badges, the "Tags" column, the info chip and the `tag:` of search look at.
     ///
-    /// 引数が 3 つあるのは、ルールが**同一性**と**所在**の両方を見るため:
+    /// There are three arguments because the rules look at both **identity** and **location**:
     ///
-    /// - `key` は付与表の同一性キー（`item_identity_key`）。手動付与を引くのはこちら。
-    /// - `scope` はルールの「場所」の限定を判定する**祖先の証人**（`scope_witness`）。同一性
-    ///   キーで代用できないのは、Google Drive / Box のそれが項目自身の不透明 ID
-    ///   （`gdrive://abc123`）＝祖先を持たないためで、そちらで祖先を辿ると場所を限定した
-    ///   ルールが全件外れる。判定材料が無い場所では `None`——場所つきのルールだけが effect を
-    ///   失い、場所を持たないルールは通常どおり効く。
-    /// - `item` は種別・更新日時の条件に要る。
-    /// - `metadata` はメタデータ条件（`width:` `artist:` …、#2578）を持つルールのための値の
-    ///   提供口。呼ぶのは実装が安い条件を通した後だけで、1 回の呼び出しで高々 1 度。`None` を
-    ///   返す（未走査・値なし）とメタデータ条件のルールは一致しない。
+    /// - `key` is the identity key of the assignment table (`item_identity_key`). Manual assignments
+    ///   are looked up by this.
+    /// - `scope` is the **witness of an ancestor** (`scope_witness`) used to judge a rule's
+    ///   "location" restriction. The identity key cannot stand in for it because, for Google Drive /
+    ///   Box, that key is the item's own opaque ID (`gdrive://abc123`) = it has no ancestors, and
+    ///   walking ancestors from it would make every rule restricted to a location miss. In a place
+    ///   with no material for the judgment, `None` — only rules with a location lose their effect,
+    ///   and rules without a location work as usual.
+    /// - `item` is needed for the conditions on kind and modification time.
+    /// - `metadata` is the outlet that supplies values for rules with metadata conditions (`width:`
+    ///   `artist:` …, #2578). It is called only after the conditions that are cheap for the
+    ///   implementation have passed, and at most once per call. If it returns `None` (not yet
+    ///   scanned or no value), a rule with a metadata condition does not match.
     ///
-    /// **既定実装は [`tags_for`](Self::tags_for) へ委譲する**ので、ルールを持たない実装
-    /// （テストのスタブ）は何も書かなくてよい。
+    /// **The default implementation delegates to [`tags_for`](Self::tags_for)**, so an implementation
+    /// with no rules (a test stub) need not write anything.
     fn tags_for_item(
         &self,
         key: &str,
@@ -175,20 +188,21 @@ pub trait TagStore: Send + Sync {
         self.tags_for(key)
     }
 
-    /// 付与する。既に付いていれば何もせず `false`。
+    /// Assigns. If already attached, does nothing and returns `false`.
     fn assign(&self, key: &str, tag: &TagId) -> bool;
 
-    /// 解除する。付いていなければ `false`。
+    /// Unassigns. `false` if not attached.
     fn unassign(&self, key: &str, tag: &TagId) -> bool;
 }
 
-/// 付与表を**その都度**引く口（#1319）。
+/// The outlet that looks up the assignment table **each time** (#1319).
 ///
-/// 検索の `tag:` 絞り込みが使う。バックエンドのレジストリはアプリ起動時に 1 度だけ組むのに
-/// 対し、付与表はその後で差し込まれる——値で受け取るとレジストリを組んだ時点の `None` が
-/// 焼き付き、`tag:` が永久に効かなくなる。「まだ無いかもしれないもの」を渡すための形。
+/// Used by the `tag:` filter of search. The registry of backends is built only once at app startup,
+/// whereas the assignment table is plugged in afterwards — if it were received by value, the `None`
+/// at the time the registry was built would be burned in and `tag:` would never take effect. A shape
+/// for passing "something that may not exist yet".
 pub trait TagStoreSource: Send + Sync {
-    /// 現在の付与表。タグ機能が配線されていなければ `None`。
+    /// The current assignment table. `None` if the tag feature is not wired up.
     fn tag_store(&self) -> Option<std::sync::Arc<dyn TagStore>>;
 }
 
@@ -204,8 +218,9 @@ mod tests {
         assert_eq!(TagColor::parse("chartreuse"), None);
     }
 
-    /// 保存文字列とラベルキーは色ごとに一意。取り違えると、設定ファイル上で 2 色が同じ色に
-    /// 化けたり、色選択 UI に同じ名前が 2 つ並んだりする。
+    /// The saved string and the label key are unique per color. Mixing them up would turn two colors
+    /// into the same color in the settings file, or line up the same name twice in the
+    /// color-selection UI.
     #[test]
     fn every_color_has_a_distinct_string_and_label() {
         let strings: std::collections::HashSet<_> =

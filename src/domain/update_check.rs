@@ -1,17 +1,19 @@
-//! 更新チェック（#803）の純粋ロジック — リリースタグのバージョン比較と取得元の抽象。
+//! The pure logic of the update check (#803) — version comparison of release tags and the
+//! abstraction of the source.
 //!
-//! GitHub Releases の最新リリースを取り出す実装（HTTP）は infrastructure 側にあり、
-//! ここは「タグ文字列をどう解釈し、どちらが新しいか」だけを持つ。判断を domain に
-//! 置くことで、通信なしでバージョン比較の境界をテストできる。
+//! The implementation (HTTP) that fetches the latest release from GitHub Releases is on the
+//! infrastructure side, and this module holds only "how to interpret a tag string and which is
+//! newer". Placing the judgment in domain lets the boundaries of version comparison be tested
+//! without communication.
 //!
-//! スコープは通知のみ。ダウンロードや自己置換（self-update）は行わない。
+//! The scope is notification only. It does no downloading or self-replacement (self-update).
 
 use crate::domain::error::AppError;
 
-/// `major.minor.patch` の 3 数値だけを持つリリースバージョン。
+/// A release version holding only the 3 numbers `major.minor.patch`.
 ///
-/// 導出した `Ord` は宣言順（major → minor → patch）の辞書順比較になるため、
-/// そのまま新旧の判定に使える。
+/// The derived `Ord` is a lexicographic comparison in declaration order (major → minor → patch), so
+/// it can be used as is to judge newer or older.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ReleaseVersion {
     pub major: u64,
@@ -20,18 +22,18 @@ pub struct ReleaseVersion {
 }
 
 impl ReleaseVersion {
-    /// リリースタグ（`v1.2.3` / `1.2.3` / `v1.2`）を解釈する。解釈できなければ `None`。
+    /// Interprets a release tag (`v1.2.3` / `1.2.3` / `v1.2`). `None` if it cannot be interpreted.
     ///
-    /// - 先頭の `v` / `V` は 1 文字だけ取り除く（GitHub のリリースタグは `v*`）。
-    /// - **プレリリース・ビルドメタ（`-` / `+` を含むタグ）は `None`**。安定版だけを
-    ///   通知対象にしたいので、判定できないものは「新版なし」に倒す。
-    ///   `/releases/latest` はそもそも prerelease を返さないが、タグ命名は自由なので
-    ///   ここでも弾いておく。
-    /// - **要素はちょうど 3 つを要求する**。`v1` / `v1.2` のような短縮タグも、4 要素以上の
-    ///   タグも `None`。リリース手順が `vMAJOR.MINOR.PATCH` を契約にしているため、
-    ///   そこから外れたタグは「タグ付けミス」の可能性が高い。欠けた要素を 0 で補うと、
-    ///   ミスのたびに利用者を誤ったリリースへ誘導してしまう。
-    /// - 数値でない要素・空文字は `None`。
+    /// - A leading `v` / `V` is removed, one character only (GitHub release tags are `v*`).
+    /// - **A pre-release or build metadata (a tag containing `-` / `+`) is `None`**. We want to
+    ///   notify only about stable releases, so what cannot be judged falls to "no new version".
+    ///   `/releases/latest` does not return a prerelease in the first place, but tag naming is free,
+    ///   so it is rejected here too.
+    /// - **Exactly 3 components are required.** A shortened tag such as `v1` / `v1.2`, and a tag
+    ///   with 4 or more components, are `None`. The release procedure makes `vMAJOR.MINOR.PATCH` the
+    ///   contract, so a tag that departs from it is likely a "tagging mistake". If missing
+    ///   components were filled with 0, every mistake would lead users to the wrong release.
+    /// - A non-numeric component or an empty string is `None`.
     pub fn parse(tag: &str) -> Option<Self> {
         let tag = tag.trim();
         let tag = tag.strip_prefix(['v', 'V']).unwrap_or(tag);
@@ -55,27 +57,28 @@ impl ReleaseVersion {
     }
 }
 
-/// 取得できた最新リリースの情報。`html_url` はブラウザーで開くリリースページ。
+/// Information about the latest release that could be fetched. `html_url` is the release page to
+/// open in the browser.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReleaseInfo {
-    /// リリースタグ（`v1.2.3`）。通知の表示にも使う。
+    /// The release tag (`v1.2.3`). Also used for the notification display.
     pub tag: String,
-    /// リリースページの URL。トーストのクリックで開く。
+    /// The URL of the release page. Opened by clicking the toast.
     pub html_url: String,
 }
 
-/// 最新リリースの取得元。実装は infrastructure の `GitHubReleaseSource`。
+/// The source of the latest release. The implementation is `GitHubReleaseSource` in infrastructure.
 ///
-/// 呼び出しは HTTP を伴うため **UI スレッドから直接呼ばないこと**（背景スレッドで
-/// 実行して結果を `AppMessage` で UI へ渡す）。
+/// The call involves HTTP, so **do not call it directly from the UI thread** (run it on a
+/// background thread and pass the result to the UI with `AppMessage`).
 pub trait ReleaseSource: Send + Sync {
     fn latest_release(&self) -> Result<ReleaseInfo, AppError>;
 }
 
-/// `current` より `latest` が新しいときだけ `true`。
+/// `true` only when `latest` is newer than `current`.
 ///
-/// どちらかのタグを解釈できない場合は `false`（＝通知しない）。判定できないものを
-/// 「新版あり」に倒すと、毎起動で無意味な通知が出続けてしまう。
+/// If either tag cannot be interpreted, `false` (= do not notify). If what cannot be judged fell to
+/// "a new version exists", a meaningless notification would keep appearing at every startup.
 pub fn is_newer(latest_tag: &str, current_version: &str) -> bool {
     match (
         ReleaseVersion::parse(latest_tag),
@@ -103,22 +106,22 @@ mod tests {
         assert_eq!(ReleaseVersion::parse("v1.2.3"), Some(ver(1, 2, 3)));
         assert_eq!(ReleaseVersion::parse("1.2.3"), Some(ver(1, 2, 3)));
         assert_eq!(ReleaseVersion::parse("V1.2.3"), Some(ver(1, 2, 3)));
-        // 前後の空白は許容する（タグ名の手入力ぶれ）。
+        // Surrounding whitespace is tolerated (variation from typing a tag name by hand).
         assert_eq!(ReleaseVersion::parse("  v1.2.3 "), Some(ver(1, 2, 3)));
     }
 
-    /// 短縮タグ（`v1` / `v1.2`）は受理しない。0 で補うと、タグ付けミスのたびに
-    /// 誤ったリリースへ誘導してしまう。
+    /// A shortened tag (`v1` / `v1.2`) is not accepted. Filling with 0 would lead users to the
+    /// wrong release at every tagging mistake.
     #[test]
     fn rejects_shortened_tags() {
         assert_eq!(ReleaseVersion::parse("v1.2"), None);
         assert_eq!(ReleaseVersion::parse("v2"), None);
-        // 短縮タグを新版として扱わない（v0.1.0 の利用者に v1 を通知しない）。
+        // A shortened tag is not treated as a new version (a user of v0.1.0 is not notified of v1).
         assert!(!is_newer("v1", "0.1.0"));
         assert!(!is_newer("v1.2", "0.1.0"));
     }
 
-    /// プレリリース・ビルドメタは通知対象外（安定版だけを知らせる）。
+    /// Pre-releases and build metadata are not notified (only stable releases are announced).
     #[test]
     fn rejects_prerelease_and_build_metadata() {
         assert_eq!(ReleaseVersion::parse("v1.2.3-beta.1"), None);
@@ -142,7 +145,8 @@ mod tests {
         assert!(is_newer("v0.1.2", "0.1.1"));
     }
 
-    /// 同版・旧版では通知しない（毎起動の通知を避ける最重要ケース）。
+    /// The same or an older version is not notified (the most important case for avoiding a
+    /// notification at every startup).
     #[test]
     fn does_not_report_same_or_older_release() {
         assert!(!is_newer("v0.1.0", "0.1.0"));
@@ -150,7 +154,7 @@ mod tests {
         assert!(!is_newer("v1.0.0", "1.0.1"));
     }
 
-    /// 解釈できないタグは「新版なし」に倒す。
+    /// A tag that cannot be interpreted falls to "no new version".
     #[test]
     fn treats_unparsable_versions_as_not_newer() {
         assert!(!is_newer("nightly", "0.1.0"));

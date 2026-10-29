@@ -1,31 +1,35 @@
-//! インターネットショートカット（`.url`）の解釈（#1055）。
+//! Interpretation of internet shortcuts (`.url`) (#1055).
 //!
-//! `.url` は INI 形式のテキストで、`[InternetShortcut]` セクションの `URL=` 行にリンク先が
-//! 入る。ここに置くのは **純粋な解釈だけ**（ファイル読み取りは infrastructure 側）:
+//! A `.url` file is INI-format text, and the link target sits on the `URL=` line of the
+//! `[InternetShortcut]` section. This module holds **pure interpretation only** (reading the file
+//! is the infrastructure side's job):
 //!
-//! 1. [`parse_internet_shortcut`] — INI テキストから `URL=` の値を取り出す。
-//! 2. [`cloud_location_for_url`] — その URL が NextFiler でブラウズできるクラウドの
-//!    **フォルダー**を指すなら [`VirtualPath`] を返す。
+//! 1. [`parse_internet_shortcut`] — extracts the `URL=` value from INI text.
+//! 2. [`cloud_location_for_url`] — returns a [`VirtualPath`] if the URL points at a **folder** of a
+//!    cloud that NextFiler can browse.
 //!
-//! Google Drive / Box は対象外。両者はフラット ID 方式で、https URL から内部 ID を引くには
-//! API 往復が要る（そもそも `VirtualPath::from_string` は https URL をこの 2 つへは解釈しない）。
+//! Google Drive / Box are out of scope. Both use the flat-ID scheme, so resolving an internal ID
+//! from an https URL needs an API round trip (and `VirtualPath::from_string` does not interpret
+//! an https URL as either of these two in the first place).
 
 use super::virtual_path::VirtualPath;
 
-/// `.url`（INI 形式）から `[InternetShortcut]` セクションの `URL=` の値を取り出す。
+/// Extracts the value of `URL=` in the `[InternetShortcut]` section from a `.url` (INI format).
 ///
-/// 取り出せない（セクションが無い／`URL=` が無い／値が空）場合は `None`。呼び出し側は
-/// 従来どおりシェルへ委譲する。
+/// Returns `None` when it cannot be extracted (no section / no `URL=` / empty value). The caller
+/// delegates to the shell as before.
 ///
-/// 実ファイルの揺れを許容する:
+/// Tolerates the variations found in real files:
 ///
-/// - 先頭の BOM（U+FEFF）
-/// - セクション名・キー名の大小混在（`[INTERNETSHORTCUT]` / `Url=`）
-/// - 他キーの混在（`IconFile` / `IconIndex` / `HotKey` / `Modified`）
-/// - 他セクションの混在（`[{000214A0-0000-0000-C000-000000000046}]` 等）。**そちらの `URL=`
-///   は拾わない**（別セクションのキーを取り違えると無関係な場所へ飛ぶ）
+/// - a leading BOM (U+FEFF)
+/// - mixed case in section and key names (`[INTERNETSHORTCUT]` / `Url=`)
+/// - other keys mixed in (`IconFile` / `IconIndex` / `HotKey` / `Modified`)
+/// - other sections mixed in (`[{000214A0-0000-0000-C000-000000000046}]` and the like). **Their
+///   `URL=` is not picked up** (mistaking a key of another section would jump to an unrelated
+///   place)
 ///
-/// 値に含まれる `=` は分割しない（`https://…?a=1` を壊さないため最初の `=` だけで切る）。
+/// A `=` inside the value is not split (the line is cut only at the first `=` so that
+/// `https://…?a=1` is not broken).
 pub fn parse_internet_shortcut(content: &str) -> Option<String> {
     let mut in_section = false;
     for line in content.trim_start_matches('\u{FEFF}').lines() {
@@ -51,28 +55,31 @@ pub fn parse_internet_shortcut(content: &str) -> Option<String> {
     None
 }
 
-/// `.url` のリンク先 URL が、NextFiler でブラウズできるクラウドの**フォルダー**を指すなら
-/// その [`VirtualPath`] を返す。
+/// If the link target URL of a `.url` points at a **folder** of a cloud that NextFiler can
+/// browse, returns its [`VirtualPath`].
 ///
-/// 対象は SharePoint / OneDrive / Dropbox の 3 つ（Google Drive / Box は本モジュール冒頭の
-/// とおり対象外）。一般 Web URL は `None` になり、呼び出し側はブラウザーへ落とす。
+/// The targets are SharePoint / OneDrive / Dropbox (Google Drive / Box are out of scope, as the
+/// head of this module says). A general web URL yields `None`, and the caller falls back to the
+/// browser.
 ///
-/// **`from_string` に渡す前に URL の実ホストを照合する**（[`is_cloud_host`]）。`from_string` の
-/// クラウド判定は URL 全体への `contains()` なので、
-/// `https://example.com/r?to=https://onedrive.live.com/Docs` のようなリダイレクト URL まで
-/// OneDrive と解釈してしまう。`.url` の中身は他人が作ったファイルから来るため、ここで
-/// ホストを固めておかないと一般 Web URL がペイン遷移（→ 列挙エラー）へ流れる。
+/// **The real host of the URL is checked before it is passed to `from_string`**
+/// ([`is_cloud_host`]). `from_string` decides on the cloud with `contains()` over the whole URL,
+/// so even a redirect URL such as `https://example.com/r?to=https://onedrive.live.com/Docs` would
+/// be interpreted as OneDrive. The content of a `.url` comes from a file someone else made, so
+/// unless the host is pinned down here, a general web URL flows into a pane navigation (→ an
+/// enumeration error).
 ///
-/// 共有リンク（`/:f:/s/…` / `1drv.ms/f/…` / Dropbox の `…/scl/fo/…`）は**そのまま**返す。
-/// 正規 URL への解決はナビゲーション側（`list_sharing_url` / `resolve_sharing_url` →
-/// `SharingUrlResolver`）が担うので、ここで先回りして解決する必要はない（アドレスバーに
-/// 共有リンクを貼ったときと同じ経路に乗る）。
+/// A sharing link (`/:f:/s/…` / `1drv.ms/f/…` / Dropbox's `…/scl/fo/…`) is returned **as is**.
+/// Resolving it to a canonical URL is the navigation side's job (`list_sharing_url` /
+/// `resolve_sharing_url` → `SharingUrlResolver`), so there is no need to resolve it ahead of time
+/// here (it takes the same route as pasting a sharing link into the address bar).
 ///
-/// **戻り値は「候補」で、フォルダーだと確定したわけではない。** 構文でファイルと判る共有
-/// リンク（`/:x:/` 等）だけはここで落とすが、正規 URL がフォルダーかファイルかは URL からは
-/// 決められない（[`is_definitely_file`] のコメント参照）。実体の確認は
-/// [`ShortcutResolveJob`](crate::application::job_manager::ShortcutResolveJob) が
-/// リンク先の FS へ `get_item()` を投げて行う。
+/// **The return value is a "candidate"; it is not confirmed to be a folder.** Only a sharing link
+/// whose syntax shows it is a file (`/:x:/` and the like) is rejected here, but whether a
+/// canonical URL is a folder or a file cannot be decided from the URL (see the comment of
+/// [`is_definitely_file`]). The actual item is confirmed by
+/// [`ShortcutResolveJob`](crate::application::job_manager::ShortcutResolveJob), which issues
+/// `get_item()` to the file system of the link target.
 pub fn cloud_location_for_url(url: &str) -> Option<VirtualPath> {
     if !is_cloud_host(url) {
         return None;
@@ -87,20 +94,22 @@ pub fn cloud_location_for_url(url: &str) -> Option<VirtualPath> {
     (!is_definitely_file(target_url)).then_some(vpath)
 }
 
-/// 解析した URL を**そのままブラウザーへ渡してよい**か（#1062）。
+/// Whether the parsed URL **may be handed to the browser as is** (#1062).
 ///
-/// ローカルの `.url` はシェルに丸投げするのでスキームの選別も OS 任せでよいが、リモート上の
-/// `.url` は `.url` 自体をシェルへ渡せず、こちらが解析した URL を直接 `ShellExecuteW` に
-/// 渡すことになる。`.url` の中身は他人が作ったファイルから来るため、通常の Web リンク
-/// （`http` / `https`）に限る。それ以外は呼び出し側が `Unresolved`（＝従来経路）へ落とす。
+/// A local `.url` is passed wholesale to the shell, so the OS may also decide which schemes to
+/// accept. A `.url` on a remote cannot itself be passed to the shell, though, so the URL that we
+/// parsed is passed directly to `ShellExecuteW`. The content of a `.url` comes from a file someone
+/// else made, so this is limited to ordinary web links (`http` / `https`). For anything else the
+/// caller falls back to `Unresolved` (i.e. the previous route).
 pub fn is_browser_openable_url(url: &str) -> bool {
     url::Url::parse(url).is_ok_and(|parsed| matches!(parsed.scheme(), "http" | "https"))
 }
 
-/// URL の**実ホスト**が対応クラウドのものか（`contains()` ではなく `Url::host_str()` で照合）。
+/// Whether the **real host** of the URL belongs to a supported cloud (checked with
+/// `Url::host_str()`, not `contains()`).
 ///
-/// `https` 以外は無条件に対象外。3 サービスとも https のみを扱い、`VirtualPath` 側の判定も
-/// `https://` 始まりを要求している。
+/// Anything other than `https` is unconditionally out of scope. All three services handle only
+/// https, and the check on the `VirtualPath` side also requires the URL to start with `https://`.
 fn is_cloud_host(url: &str) -> bool {
     let Ok(parsed) = url::Url::parse(url) else {
         return false;
@@ -112,34 +121,37 @@ fn is_cloud_host(url: &str) -> bool {
         return false;
     };
     let host = host.to_ascii_lowercase();
-    // SharePoint / OneDrive for Business はテナント固有のサブドメイン。末尾一致で見る
-    // （`.` を含めないと `evilsharepoint.com` を通してしまう）。
+    // SharePoint / OneDrive for Business use a tenant-specific subdomain. Check by suffix match
+    // (without the `.`, `evilsharepoint.com` would get through).
     host == "www.dropbox.com"
         || host == "onedrive.live.com"
         || host == "1drv.ms"
         || host.ends_with(".sharepoint.com")
 }
 
-/// クラウド URL が**ファイルだと構文から確定できる**か。
+/// Whether a cloud URL **can be determined from its syntax to be a file**.
 ///
-/// 確定できるのは共有リンクだけ。SharePoint / OneDrive の共有リンクは `/:f:/` `/:x:/` `/:w:/`
-/// のようにパス先頭で対象種別を明示しており、`f` がフォルダー、それ以外はドキュメント。
-/// 1drv.ms 短縮リンクもホスト直下の 1 文字セグメントが同じ役割を持つ。共有リンクは
-/// `get_item()` で実体を引けない（共有リンクの API は別経路）ので、**この構文が唯一の
-/// 手掛かり**。
+/// Only a sharing link can be determined. A SharePoint / OneDrive sharing link states the target
+/// kind at the head of the path, as in `/:f:/` `/:x:/` `/:w:/`: `f` is a folder, anything else is
+/// a document. A 1drv.ms short link has a one-character segment right under the host that plays
+/// the same role. A sharing link cannot be resolved to an item with `get_item()` (the sharing-link
+/// API is a separate route), so **this syntax is the only clue**.
 ///
-/// **Dropbox はドメインの [`VirtualPath::dropbox_sharing_link_is_folder`] に委ねる**（#1806）。
-/// 綴りを割る規則を 2 か所に持つと、新しい共有リンク形式を片方だけに足した時点で
-/// 「共有リンクだが種別不明」になり、ファイルのリンクが遷移対象へ回る。
+/// **Dropbox is left to the domain's [`VirtualPath::dropbox_sharing_link_is_folder`]** (#1806).
+/// If the rule that splits the spelling lived in two places, the moment a new sharing-link form
+/// was added to only one of them it would become "a sharing link of unknown kind", and a link to a
+/// file would be routed to navigation.
 ///
-/// 正規 URL については何も判定しない（`false` を返す）。末尾セグメントの拡張子で推測する手も
-/// あるが、`README` のような拡張子なしファイルをフォルダーと誤判定し、遷移して列挙エラーに
-/// なる。逆に拡張子なしをファイル扱いにすると**拡張子を持たない通常のフォルダー**が軒並み
-/// ブラウザー行きになり本機能が成立しない。構文では決着しないため、正規 URL は
-/// [`ShortcutResolveJob`](crate::application::job_manager::ShortcutResolveJob) が
-/// リンク先の FS へ `get_item()` を投げて実体で確定させる。
+/// Nothing is decided about a canonical URL (it returns `false`). One could guess from the
+/// extension of the last segment, but that mistakes an extensionless file such as `README` for a
+/// folder, navigates to it and gets an enumeration error. Conversely, treating extensionless
+/// names as files would send **ordinary folders without an extension** to the browser across the
+/// board, and this feature would not hold. Syntax does not settle it, so a canonical URL is
+/// confirmed against the actual item by
+/// [`ShortcutResolveJob`](crate::application::job_manager::ShortcutResolveJob), which issues
+/// `get_item()` to the file system of the link target.
 fn is_definitely_file(url: &str) -> bool {
-    // Dropbox は綴りの解析をドメイン側の 1 本へ委ねる（#1806）。
+    // Dropbox delegates parsing of the spelling to the single function on the domain side (#1806).
     if let Some(is_folder) = VirtualPath::dropbox_sharing_link_is_folder(url) {
         return !is_folder;
     }
@@ -147,29 +159,30 @@ fn is_definitely_file(url: &str) -> bool {
         .strip_prefix("https://")
         .or_else(|| url.strip_prefix("http://"))
         .unwrap_or(url);
-    // クエリ（`?e=xxxx`）とフラグメントを落としてからセグメントへ割る。
+    // Drop the query (`?e=xxxx`) and the fragment, then split into segments.
     let path = path
         .split(['?', '#'])
         .next()
         .unwrap_or(path)
         .trim_end_matches('/');
     let mut segments = path.split('/').filter(|s| !s.is_empty());
-    // 先頭はホスト。以降がパスセグメント。
+    // The first is the host. The rest are path segments.
     let host = segments.next().unwrap_or("");
     let segments: Vec<&str> = segments.collect();
 
     sharing_kind_marker(host, &segments).is_some_and(|kind| kind != "f")
 }
 
-/// 共有リンクの対象種別マーカー（`f` = フォルダー、`x`/`w`/`b` 等 = ファイル）を返す。
-/// 共有リンクでなければ `None`。
+/// Returns the target-kind marker of a sharing link (`f` = folder, `x`/`w`/`b` etc. = file).
+/// `None` if it is not a sharing link.
 ///
 /// - SharePoint / OneDrive for Business: `https://{host}/:f:/s/{site}/{id}`
-///   → 先頭セグメントが `:f:` 形式
-/// - 個人用 OneDrive 短縮リンク: `https://1drv.ms/f/c/{cid}/{id}`
-///   → 先頭セグメントが 1 文字
+///   → the first segment has the `:f:` form
+/// - Personal OneDrive short link: `https://1drv.ms/f/c/{cid}/{id}`
+///   → the first segment is one character
 ///
-/// Dropbox はここを通らない（[`is_definitely_file`] が先にドメインの述語で決める・#1806）。
+/// Dropbox does not go through here ([`is_definitely_file`] decides first with the domain's
+/// predicate; #1806).
 fn sharing_kind_marker<'a>(host: &str, segments: &[&'a str]) -> Option<&'a str> {
     let first = segments.first()?;
     if host.eq_ignore_ascii_case("1drv.ms") {
@@ -185,7 +198,7 @@ fn sharing_kind_marker<'a>(host: &str, segments: &[&'a str]) -> Option<&'a str> 
 mod tests {
     use super::*;
 
-    /// Windows が書き出す素直な `.url`。
+    /// A plain `.url` as Windows writes it.
     #[test]
     fn parses_plain_internet_shortcut() {
         let content = "[InternetShortcut]\r\nURL=https://example.com/\r\n";
@@ -195,8 +208,8 @@ mod tests {
         );
     }
 
-    /// BOM 付きで保存された `.url`。BOM を残すとセクション行が `\u{FEFF}[InternetShortcut]`
-    /// になり、セクション判定が丸ごと外れる。
+    /// A `.url` saved with a BOM. If the BOM is left in, the section line becomes
+    /// `\u{FEFF}[InternetShortcut]` and the section detection misses entirely.
     #[test]
     fn parses_with_utf8_bom() {
         let content = "\u{FEFF}[InternetShortcut]\r\nURL=https://example.com/\r\n";
@@ -206,7 +219,7 @@ mod tests {
         );
     }
 
-    /// セクション名・キー名の大小は問わない。
+    /// The case of section and key names does not matter.
     #[test]
     fn parses_case_insensitive_section_and_key() {
         let content = "[INTERNETSHORTCUT]\nUrl=https://example.com/\n";
@@ -216,7 +229,7 @@ mod tests {
         );
     }
 
-    /// アイコン等の他キーが混ざっていても `URL=` を拾う。
+    /// `URL=` is picked up even when other keys such as icons are mixed in.
     #[test]
     fn parses_with_other_keys() {
         let content = "[InternetShortcut]\r\nIDList=\r\nIconFile=C:\\icons\\a.ico\r\nIconIndex=0\r\nURL=https://example.com/x\r\nHotKey=0\r\n";
@@ -226,21 +239,21 @@ mod tests {
         );
     }
 
-    /// `URL=` を欠く `.url` は `None`（呼び出し側は従来どおりシェルへ委譲する）。
+    /// A `.url` lacking `URL=` yields `None` (the caller delegates to the shell as before).
     #[test]
     fn returns_none_without_url_key() {
         let content = "[InternetShortcut]\r\nIconIndex=0\r\n";
         assert_eq!(parse_internet_shortcut(content), None);
-        // 値が空のものも「取り出せなかった」扱いにする。
+        // An empty value also counts as "could not be extracted".
         assert_eq!(
             parse_internet_shortcut("[InternetShortcut]\r\nURL=\r\n"),
             None
         );
-        // そもそも INI でないファイル。
+        // A file that is not INI at all.
         assert_eq!(parse_internet_shortcut("not a shortcut at all"), None);
     }
 
-    /// 他セクションの `URL=` は拾わない。取り違えると無関係な場所へ飛ぶ。
+    /// A `URL=` of another section is not picked up. Mistaking it would jump to an unrelated place.
     #[test]
     fn ignores_url_in_other_sections() {
         let content = concat!(
@@ -254,14 +267,14 @@ mod tests {
             parse_internet_shortcut(content).as_deref(),
             Some("https://real.example.com/")
         );
-        // セクション見出しより前に置かれた `URL=` も拾わない。
+        // A `URL=` placed before the section heading is not picked up either.
         assert_eq!(
             parse_internet_shortcut("URL=https://decoy.example.com/\r\n[InternetShortcut]\r\n"),
             None
         );
     }
 
-    /// 値に `=` を含む URL を切り詰めない。
+    /// A URL containing `=` in its value is not truncated.
     #[test]
     fn keeps_equals_sign_in_value() {
         let content = "[InternetShortcut]\r\nURL=https://example.com/a?b=1&c=2\r\n";
@@ -271,7 +284,7 @@ mod tests {
         );
     }
 
-    /// SharePoint / OneDrive Business / Dropbox のフォルダー URL は遷移対象。
+    /// Folder URLs of SharePoint / OneDrive Business / Dropbox are navigation targets.
     #[test]
     fn maps_cloud_folder_urls_to_virtual_path() {
         assert!(matches!(
@@ -292,26 +305,28 @@ mod tests {
         ));
     }
 
-    /// **Dropbox の共有リンクはフォルダーだけが遷移対象**（#1806）。
+    /// **Only folder sharing links of Dropbox are navigation targets** (#1806).
     ///
-    /// #1800 の時点では解決経路が無かったため 3 形すべてを `None`（＝ブラウザー委譲）にして
-    /// いた。#1806 で `resolve_sharing_url` が付いたので、SharePoint / OneDrive の共有リンクと
-    /// 同じ扱い——遷移対象として返し、正規 URL への解決はナビゲーション側が担う——へ揃える。
+    /// As of #1800 there was no resolution route, so all three forms returned `None` (= delegate
+    /// to the browser). #1806 added `resolve_sharing_url`, so they are now treated the same as
+    /// SharePoint / OneDrive sharing links — returned as navigation targets, with the resolution
+    /// to a canonical URL handled by the navigation side.
     ///
-    /// **ファイルの共有リンク（`scl/fi` / 旧 `s`）は従来どおりブラウザーへ落とす。** 綴りだけで
-    /// ファイルと確定できる（[`is_definitely_file`]）ので、`.url` をダブルクリックした利用者の
-    /// 意図は「そのファイルを開く」であって「そのファイルが入っているフォルダーを開く」では
-    /// ない。アドレスバーへ貼ったときに親フォルダーへ解決するのとは**入口が違うので答えも違う**。
+    /// **A sharing link to a file (`scl/fi` / the old `s`) still falls back to the browser.** The
+    /// spelling alone settles that it is a file ([`is_definitely_file`]), and what a user who
+    /// double-clicks the `.url` means is "open that file", not "open the folder that contains that
+    /// file". This differs from resolving to the parent folder when the link is pasted into the
+    /// address bar: **the entry point differs, so the answer differs**.
     #[test]
     fn maps_dropbox_folder_sharing_links_but_not_file_ones() {
         for url in [
             "https://www.dropbox.com/scl/fo/def456/AAA?rlkey=k",
-            // 旧形式のフォルダー共有リンク。
+            // A folder sharing link in the old format.
             "https://www.dropbox.com/sh/hij012/AAB?dl=0",
         ] {
             assert!(
                 matches!(cloud_location_for_url(url), Some(VirtualPath::Dropbox { url: u }) if u == url),
-                "フォルダーの共有リンクは遷移対象（綴りはそのまま）: {url}"
+                "a folder sharing link must be a navigation target (spelling unchanged): {url}"
             );
         }
         for url in [
@@ -321,17 +336,17 @@ mod tests {
             assert_eq!(
                 cloud_location_for_url(url),
                 None,
-                "ファイルの共有リンクはブラウザーへ落とすこと: {url}"
+                "a file sharing link must fall back to the browser: {url}"
             );
         }
-        // 共有リンクですらない dropbox.com のページは従来どおり対象外。
+        // A dropbox.com page that is not even a sharing link is out of scope as before.
         assert_eq!(
             cloud_location_for_url("https://www.dropbox.com/login"),
             None
         );
     }
 
-    /// 一般 Web URL は遷移対象にしない（従来どおりブラウザーで開く）。
+    /// General web URLs are not navigation targets (they open in the browser as before).
     #[test]
     fn rejects_generic_web_urls() {
         assert_eq!(cloud_location_for_url("https://example.com"), None);
@@ -340,7 +355,8 @@ mod tests {
             None
         );
         assert_eq!(cloud_location_for_url("http://intranet/share"), None);
-        // Google Drive / Box の https URL は対象外（`from_string` もクラウドへは解釈しない）。
+        // https URLs of Google Drive / Box are out of scope (`from_string` does not interpret them as
+        // a cloud either).
         assert_eq!(
             cloud_location_for_url("https://drive.google.com/drive/folders/abc123"),
             None
@@ -351,49 +367,52 @@ mod tests {
         );
     }
 
-    /// ホストが対応クラウドでない URL は、クラウド名を**含んでいても**対象にしない。
+    /// A URL whose host is not a supported cloud is not a target, **even if it contains** a cloud
+    /// name.
     ///
-    /// `VirtualPath::from_string` のクラウド判定は URL 全体への `contains()` なので、
-    /// リダイレクト URL のクエリに OneDrive の URL が入っているだけで OneDrive と解釈される。
-    /// `.url` の中身は他人が作ったファイルから来るため、ここを通すと一般 Web URL が
-    /// ペイン遷移（→ 列挙エラー）へ流れ、「一般 Web URL はブラウザー」の受け入れ条件が壊れる。
+    /// The cloud detection of `VirtualPath::from_string` is `contains()` over the whole URL, so a
+    /// redirect URL is interpreted as OneDrive merely because its query holds a OneDrive URL. The
+    /// content of a `.url` comes from a file someone else made, so letting this through would send
+    /// a general web URL into a pane navigation (→ an enumeration error) and break the acceptance
+    /// condition "a general web URL goes to the browser".
     #[test]
     fn rejects_urls_whose_host_is_not_cloud() {
         assert_eq!(
             cloud_location_for_url("https://example.com/r?to=https://onedrive.live.com/Documents"),
             None,
-            "クエリに OneDrive URL を埋めたリダイレクトを OneDrive 扱いしてはいけない"
+            "a redirect that embeds a OneDrive URL in its query must not be treated as OneDrive"
         );
         assert_eq!(
             cloud_location_for_url("https://example.com/1drv.ms/f/AbCdEf"),
             None,
-            "パスに 1drv.ms を含むだけの URL を共有リンク扱いしてはいけない"
+            "a URL that merely contains 1drv.ms in its path must not be treated as a sharing link"
         );
         assert_eq!(
             cloud_location_for_url("https://example.com/x/-my.sharepoint.com/Documents"),
             None
         );
-        // ドメイン末尾一致は `.` 込みで見る（`evilsharepoint.com` を通さない）。
+        // The domain suffix match includes the `.` (so `evilsharepoint.com` does not get through).
         assert_eq!(
             cloud_location_for_url("https://evilsharepoint.com/sites/T/Docs/Reports"),
             None
         );
-        // https 以外は対象外。
+        // Anything other than https is out of scope.
         assert_eq!(
             cloud_location_for_url("http://contoso.sharepoint.com/sites/T/Docs/Reports"),
             None
         );
-        // URL として解釈できないものも落とす。
+        // Something that cannot be parsed as a URL is rejected too.
         assert_eq!(cloud_location_for_url("not a url at all"), None);
     }
 
-    /// 正規 URL は**拡張子で種別を決めない**。フォルダーもファイルも等しく候補として返し、
-    /// 確定は `ShortcutResolveJob` の `get_item()` に委ねる。
+    /// A canonical URL **is not classified by its extension**. Folders and files are alike
+    /// returned as candidates, and confirmation is left to `get_item()` in `ShortcutResolveJob`.
     ///
-    /// 以前は末尾セグメントの拡張子で推測していたが、`README` のような拡張子なしファイルを
-    /// フォルダーと誤判定して遷移し、列挙エラーになった。逆に拡張子なしをファイル扱いにすると
-    /// 拡張子を持たない**通常のフォルダー**が軒並みブラウザー行きになり本機能が成立しない。
-    /// 構文では決着しないので推測そのものをやめた。
+    /// It used to guess from the extension of the last segment, but that mistook an extensionless
+    /// file such as `README` for a folder, navigated to it and got an enumeration error.
+    /// Conversely, treating extensionless names as files would send **ordinary folders** without
+    /// an extension to the browser across the board, and this feature would not hold. Syntax does
+    /// not settle it, so the guessing itself was dropped.
     #[test]
     fn returns_canonical_urls_as_candidates_regardless_of_extension() {
         for url in [
@@ -401,18 +420,18 @@ mod tests {
             "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/README",
             "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Q1%20Report.xlsx",
             "https://www.dropbox.com/home/Projects/notes.txt",
-            // ホストのみ（個人用 OneDrive のルート locator はこの形）も候補に残す。
+            // A bare host (the root locator of personal OneDrive has this form) also stays a candidate.
             "https://onedrive.live.com/",
             "https://www.dropbox.com/",
         ] {
             assert!(
                 cloud_location_for_url(url).is_some(),
-                "正規 URL は候補として返し、種別の確定は FS へ委ねるべき: {url}"
+                "a canonical URL must be returned as a candidate, leaving the kind to the file system: {url}"
             );
         }
     }
 
-    /// 共有リンクは種別マーカーで判定する。`:f:` / `1drv.ms/f/` がフォルダー。
+    /// A sharing link is classified by its kind marker. `:f:` / `1drv.ms/f/` are folders.
     #[test]
     fn detects_sharing_link_kind_by_marker() {
         assert!(matches!(
@@ -427,7 +446,7 @@ mod tests {
             cloud_location_for_url("https://1drv.ms/f/c/1a2b3c/AbCdEf"),
             Some(VirtualPath::OneDrive { .. })
         ));
-        // ドキュメントの共有リンク（`:x:` = Excel、`:w:` = Word）はブラウザーへ。
+        // A sharing link to a document (`:x:` = Excel, `:w:` = Word) goes to the browser.
         assert_eq!(
             cloud_location_for_url("https://contoso.sharepoint.com/:x:/s/Team/Ec_AbC123?e=xYz"),
             None
@@ -438,12 +457,12 @@ mod tests {
         );
     }
 
-    /// リモート `.url` から直接ブラウザーへ渡してよいのは通常の Web リンクだけ（#1062）。
+    /// Only ordinary web links may be passed directly to the browser from a remote `.url` (#1062).
     #[test]
     fn accepts_only_http_urls_for_direct_browser_open() {
         assert!(is_browser_openable_url("https://example.com/docs"));
         assert!(is_browser_openable_url("http://intranet/share"));
-        // シェルを介さず ShellExecuteW へ渡すので、他スキームは通さない。
+        // It is passed to ShellExecuteW without going through the shell, so other schemes are not let through.
         assert!(!is_browser_openable_url("file:///C:/Windows/System32"));
         assert!(!is_browser_openable_url("javascript:alert(1)"));
         assert!(!is_browser_openable_url(
@@ -452,19 +471,19 @@ mod tests {
         assert!(!is_browser_openable_url("not a url at all"));
     }
 
-    /// ブラウザーのアドレスバーから取った `?id=` 付きポータル URL は、正規のパスへ解決した
-    /// 形で候補にする（`from_string` の `resolve_onedrive_id_query`）。生の `?id=` のまま
-    /// 渡すと FS 側が項目を引けない。
+    /// A portal URL with `?id=` taken from a browser's address bar becomes a candidate in the form
+    /// resolved to a canonical path (`resolve_onedrive_id_query` of `from_string`). Passing the
+    /// raw `?id=` as is would leave the file system side unable to look up the item.
     #[test]
     fn resolves_onedrive_portal_id_query() {
         match cloud_location_for_url("https://onedrive.live.com/?id=%2FDocuments%2FPhotos") {
             Some(VirtualPath::OneDrive { url }) => {
                 assert!(
                     url.ends_with("/Documents/Photos"),
-                    "`?id=` をパスへ解決するべき: {url}"
+                    "`?id=` must be resolved to a path: {url}"
                 );
             }
-            other => panic!("OneDrive の候補になるべき: {other:?}"),
+            other => panic!("expected a OneDrive candidate: {other:?}"),
         }
     }
 }
