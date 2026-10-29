@@ -1,324 +1,323 @@
-# キーバインディング拡張ガイド
+# Keybinding Extension Guide
 
-`src/presentation/keyboard/` 配下の構造と、キー割当の仕組み・新しいコマンドの追加手順を
-説明します。キー入力は **chord → Command ID（`IDM_*`）束縛テーブル**（#878）で解決され、
-そのテーブルは `config.toml` の `[keybindings]` でカスタマイズできます（#41）。
+This explains the structure under `src/presentation/keyboard/`, how key assignment works, and the steps to add a new command.
+Key input is resolved by the **chord → Command ID (`IDM_*`) binding table** (#878), and
+that table can be customized with `[keybindings]` in `config.toml` (#41).
 
 ---
 
-## ディレクトリ構造
+## Directory structure
 
 ```
 src/presentation/keyboard/
-├── constants.rs       # 仮想キーコード定数 (KEY_K, KEY_C, …)
-├── handler.rs         # KeyboardHandler::dispatch (エントリポイント)
-├── navigation.rs      # Enter / Backspace / Tab / Esc の特殊段 (dispatch から呼ぶ)
-├── search.rs          # インクリメンタルサーチの特殊段 (dispatch から呼ぶ)
-├── tab_ops.rs         # タブ操作の実装
-├── cheat_sheet.rs     # F1 のショートカット一覧の内容モデル (#906)
-├── global_hotkey.rs   # 前面化グローバルホットキー (RegisterHotKey) の chord 解釈・検証 (#1441)
-├── key_mapping.rs     # ナビゲーションキー判定 / 横取り判定 (should_handle_in_list_view)
-├── binding.rs         # chord→Command ID 束縛テーブル (単一ソース) + 実効表の解決
+├── constants.rs       # Virtual key code constants (KEY_K, KEY_C, …)
+├── handler.rs         # KeyboardHandler::dispatch (entry point)
+├── navigation.rs      # Special stage for Enter / Backspace / Tab / Esc (called from dispatch)
+├── search.rs          # Special stage for incremental search (called from dispatch)
+├── tab_ops.rs         # Implementation of tab operations
+├── cheat_sheet.rs     # Content model of F1's shortcut list (#906)
+├── global_hotkey.rs   # Chord interpretation and validation for the bring-to-front global hotkey (RegisterHotKey) (#1441)
+├── key_mapping.rs     # Navigation key decision / interception decision (should_handle_in_list_view)
+├── binding.rs         # The chord→Command ID binding table (single source) + resolution of the effective table
 ├── binding/
-│   ├── parse.rs       # chord 文字列 ("Ctrl+Shift+N") ⇔ Chord の相互変換
-│   ├── merge.rs       # config [keybindings] を既定表へ重ねて実効表を作る (#41)
-│   └── keymap_draft.rs  # キーバインド編集パネルの編集状態 (Win32 非依存, #1409)
-├── handlers.rs        # KeyHandler / KeyboardStateProvider トレイト定義 + サブモジュール宣言
-└── handlers/          # KeyHandler 実装 (フォーカス先ごとの前段)
+│   ├── parse.rs       # Mutual conversion between chord strings ("Ctrl+Shift+N") and Chord
+│   ├── merge.rs       # Lays config [keybindings] over the default table to build the effective table (#41)
+│   └── keymap_draft.rs  # Editing state of the key binding editing panel (independent of Win32, #1409)
+├── handlers.rs        # KeyHandler / KeyboardStateProvider trait definitions + submodule declarations
+└── handlers/          # KeyHandler implementations (front stage per focus target)
     ├── global.rs
     ├── list_view.rs
     ├── tree_view.rs
     ├── address_bar.rs
-    ├── filter_input.rs    # Omnibar の Filter / Search / Mark モード
-    ├── command_input.rs   # Omnibar の Command / Tabs モード
-    ├── preview.rs         # プレビューペイン本文 / 検索バーのキー処理 (#1362)
-    └── test_support.rs    # #[cfg(test)]。記録用プロバイダーと Outcome (#895)
+    ├── filter_input.rs    # The address bar's Filter / Search / Mark modes
+    ├── command_input.rs   # The address bar's Command / Tabs modes
+    ├── preview.rs         # Key handling for the preview pane body / search bar (#1362)
+    └── test_support.rs    # #[cfg(test)]. The recording provider and Outcome (#895)
 ```
 
-（モジュール定義は `module.rs` + `module/` 規約どおり `keyboard.rs` / `binding.rs` / `handlers.rs`
-が担う。`mod.rs` は使わない。）
+(Module definitions are carried by `keyboard.rs` / `binding.rs` / `handlers.rs`, following the `module.rs` + `module/` convention.
+`mod.rs` is not used.)
 
-### 各ファイルの役割
+### Role of each file
 
-| ファイル | 役割 |
+| File | Role |
 |---|---|
-| `constants.rs` | `u16` 仮想キーコード定数を集約。新しいキーはここに追加する。 |
-| `handler.rs` | `KeyboardHandler::dispatch` が転送されたキーイベントを受け取り、特殊段（Omnibar 起動・検索・Enter/Esc/Tab/Backspace）を順に通したのち、束縛テーブルで Command ID を引いて `CommandHandler::handle` を直接呼ぶ（#1896。`WM_COMMAND` を送り返すと `&mut WindowState` の排他参照が二重になるため）。特殊段の実体は `search.rs` / `navigation.rs` にある。 |
-| `navigation.rs` | `Enter` / `Backspace` / `Tab` / `Esc` の特殊段（`handle_navigation`）。Omnibar 各モード連携・アドレス入力の正規化・SMB 接続・D&D 中止・フォーカス巡回などのフォーカス文脈カスケードを持つ。`Tab` の巡回順（アドレスバー → コマンドバー → ツリー → ペイン群 → プレビュー。`Shift+Tab` は逆回り。#827 / #1532 / #1362）は `TabCycle` が唯一の定義元。 |
-| `search.rs` | インクリメンタルサーチの特殊段（`handle_search`）と、前方 / 後方への再ジャンプ。 |
-| `tab_ops.rs` | タブの追加 / クローズ / 切替の実処理。`Ctrl` 併用のタブ操作コマンドの実行先。 |
-| `binding.rs` | **キー割当の単一ソース**。既定表 `BINDINGS`、コマンド名の引き当て `command_for_name`、chord の引き当て `command_for` / 横取り判定 `intercept_in_view`・`intercept_shift_in_view`・`intercept_ctrl_in_view`・`intercept_alt_in_view`、実効表の解決 `init_from_config` / `table()`。コマンドごとの `scope` / `category` は `command_registry` が持つ（#1530）。 |
-| `binding/parse.rs` | chord 文字列 ⇔ `Chord` の相互変換と、予約キー判定 `is_reserved`。 |
-| `binding/merge.rs` | `config.toml` の `[keybindings]` を既定表へ重ねて実効束縛表を作る（`build_effective`）。バリデーションと警告。 |
-| `key_mapping.rs` | 「コントロール既定へ素通しするキー」（`is_navigation_key` / `is_tree_navigation_key`。完全一致の割当があれば `intercept_pass_through_key` が横取りへ回す・#1575）と、「そのキーをコマンドとして横取りするか」（`should_handle_in_list_view`、束縛テーブルから導出。修飾なし・`Shift`・`Ctrl` の 3 レーンを引く）の判定。 |
-| `cheat_sheet.rs` | `F1`（`IDM_HELP_SHORTCUTS`）で開くショートカット一覧ダイアログの「カテゴリ → 行」を組み立てる、Win32 に触れない内容モデル（#906）。 |
-| `global_hotkey.rs` | 前面化のグローバルホットキー（`RegisterHotKey`, #1441）の chord の解釈・検証と、Win32 の 2 つの表現との変換。受け付ける集合は `[keybindings]` と同じパーサ・予約述語に、「`Ctrl` か `Alt` を含む」条件を足したもの。 |
-| `binding/keymap_draft.rs` | キーバインド編集パネル（#1409）の編集状態（`KeymapDraft`）。いま効いている束縛表を複製して割当・削除・既定へ戻すを当て、衝突の判定と置き換えを決める。保存するのは既定表との差分だけ。 |
-| `handlers.rs` | `KeyHandler`（キーイベント処理の共通インターフェース）と `KeyboardStateProvider`（フォーカス / キー状態の注入点。テストで差し替える）のトレイト定義。 |
-| `handlers/` | `KeyHandler` を実装したフォーカス先ごとの前段。`KeyEventFilter` がフォーカスから 1 つ選んで呼ぶ。`preview.rs` はプレビューペインにフォーカスがある間だけ働き、一覧のキーは奪わない（#1362）。 |
+| `constants.rs` | Consolidates the `u16` virtual key code constants. Add new keys here. |
+| `handler.rs` | `KeyboardHandler::dispatch` receives the forwarded key event, passes it in order through the special stages (address bar launch, search, Enter/Esc/Tab/Backspace), then looks up the Command ID in the binding table and calls `CommandHandler::handle` directly (#1896; sending `WM_COMMAND` back would double the exclusive reference to `&mut WindowState`). The substance of the special stages is in `search.rs` / `navigation.rs`. |
+| `navigation.rs` | The special stage for `Enter` / `Backspace` / `Tab` / `Esc` (`handle_navigation`). It has the cascade of focus contexts: cooperation with each address bar mode, normalization of address input, SMB connection, canceling drag and drop, focus cycling, and so on. The cycling order of `Tab` (address bar → command bar → tree → pane group → preview; `Shift+Tab` goes the reverse way; #827 / #1532 / #1362) has `TabCycle` as its sole definition. |
+| `search.rs` | The special stage for incremental search (`handle_search`), and re-jumping forward / backward. |
+| `tab_ops.rs` | The actual processing of adding / closing / switching tabs. The execution target of the `Ctrl`-combined tab operation commands. |
+| `binding.rs` | **The single source of key assignment.** The default table `BINDINGS`, the command name lookup `command_for_name`, the chord lookup `command_for` / the interception decisions `intercept_in_view`, `intercept_shift_in_view`, `intercept_ctrl_in_view` and `intercept_alt_in_view`, and the resolution of the effective table `init_from_config` / `table()`. The `scope` / `category` of each command is held by `command_registry` (#1530). |
+| `binding/parse.rs` | Mutual conversion between chord strings and `Chord`, and the reserved key decision `is_reserved`. |
+| `binding/merge.rs` | Lays `[keybindings]` of `config.toml` over the default table to build the effective binding table (`build_effective`). Validation and warnings. |
+| `key_mapping.rs` | The decisions of "keys that pass through to the control default" (`is_navigation_key` / `is_tree_navigation_key`; if there is an exact-match assignment, `intercept_pass_through_key` redirects it to interception, #1575) and "whether to intercept that key as a command" (`should_handle_in_list_view`, derived from the binding table; it looks up three lanes: no modifier, `Shift` and `Ctrl`). |
+| `cheat_sheet.rs` | A content model that does not touch Win32, which assembles the "category → rows" of the shortcut list dialog opened with `F1` (`IDM_HELP_SHORTCUTS`) (#906). |
+| `global_hotkey.rs` | The interpretation and validation of the chord of the bring-to-front global hotkey (`RegisterHotKey`, #1441), and conversion to Win32's two representations. The set it accepts is the same parser and reserved predicate as `[keybindings]` with the condition "contains `Ctrl` or `Alt`" added. |
+| `binding/keymap_draft.rs` | The editing state (`KeymapDraft`) of the key binding editing panel (#1409). It duplicates the binding table currently in effect and applies assign, delete and reset to default, and decides conflict detection and replacement. What is saved is only the difference from the default table. |
+| `handlers.rs` | The trait definitions of `KeyHandler` (the common interface for key event handling) and `KeyboardStateProvider` (the injection point for focus / key state; swapped in tests). |
+| `handlers/` | The front stages per focus target that implement `KeyHandler`. `KeyEventFilter` chooses one from the focus and calls it. `preview.rs` works only while the preview pane has focus, and does not take the list's keys (#1362). |
 
 ---
 
-## キーバインディング解決フロー
+## Key binding resolution flow
 
 ```
-WM_KEYDOWN  /  WM_SYSKEYDOWN（Alt 併用キー, #1037）
+WM_KEYDOWN  /  WM_SYSKEYDOWN (Alt-combined keys, #1037)
     ▼
-KeyEventFilter::process_keydown   (key_event_filter.rs)  ← 横取り段
-    │  ⓪ 二段ストロークの 2 打目待ち（#1351）: UIState.pending_prefix が立っている間は、
-    │       WM_SYSKEYDOWN 分岐・インラインリネーム・プレビュー検索・グローバル段より手前で
-    │       pending_key_action を見る。一覧 / ツリーへの打鍵（修飾キー単独と VK_PROCESSKEY を除く）
-    │       は dispatch へ転送し、それ以外（アドレスバー等）なら待ちを解除して通常処理へ進む。
-    │  ① GlobalKeyHandler（フォーカス非依存で最初に走る）
-    │       binding::FOCUS_INDEPENDENT_COMMANDS（F1 など 8 件。#906 ほか）はテーブルから引いて送る。
-    │       Tab と Ctrl+タブ操作はメインウィンドウへ転送。1〜3（表示モード）も転送するが、
-    │       メッセージがリストビュー由来のときだけ。この 1〜3 は束縛テーブルから
-    │       導出されない固定条件なので、既定キーを増減したら手で追随させる（#1526 で 4 を撤去）。
-    │  ② フォーカス先（ActiveControl）を判定して 1 つの KeyHandler へ委譲
+KeyEventFilter::process_keydown   (key_event_filter.rs)  ← interception stage
+    │  ⓪ Waiting for the second stroke of a two-stroke sequence (#1351): while UIState.pending_prefix is set, before
+    │       the WM_SYSKEYDOWN branch, inline rename, preview search and the global stage,
+    │       it looks at pending_key_action. Keystrokes to the list / tree (excluding a modifier key alone and VK_PROCESSKEY)
+    │       are forwarded to dispatch, and for anything else (the address bar, etc.) the wait is released and it proceeds to normal processing.
+    │  ① GlobalKeyHandler (runs first, independent of focus)
+    │       binding::FOCUS_INDEPENDENT_COMMANDS (8 items such as F1; #906 and others) are looked up from the table and sent.
+    │       Tab and Ctrl+tab operations are forwarded to the main window. 1-3 (display modes) are also forwarded,
+    │       but only when the message comes from the list view. These 1-3 are a fixed condition not
+    │       derived from the binding table, so when default keys are added or removed they must be followed by hand (4 was removed in #1526).
+    │  ② Determine the focus target (ActiveControl) and delegate to one KeyHandler
     │       ListView / TreeView / AddressBar / FilterInput / CommandInput /
-    │       Preview / PreviewFind（プレビュー本文と検索バー, #1362）
-    │       各ハンドラーは「素通し / 転送 / 消費のみ」の 3 択に振り分ける。
-    │       リスト・ツリーは is_(tree_)navigation_key を先に見て、intercept_exact_in_view
-    │       （chord + scope の完全一致, #1575）が引ければ転送・引けなければ素通しする。
-    │       残りを should_handle_in_list_view（束縛テーブル由来）で横取りする。
-    │       ここは修飾でレーンが分かれ、intercept_in_view（修飾なし）と
-    │       intercept_shift_in_view（Shift 押下時のみ, #1494）と
-    │       intercept_ctrl_in_view（Ctrl 押下時のみ, #1574）の 3 つを引く。
-    │       テーブル外の併記は特殊段が実際に処理する '/' ':' 'S' Esc と、
-    │       インクリメンタルサーチの起動キー（binding::isearch_direction が引ける英字 chord,
-    │       #1380）・検索中の英字だけ（#1576 で Insert / F4 の「抑止のみ」併記を撤去）。
-    │  ※ WM_SYSKEYDOWN はどちらのハンドラーへも渡さず、手前で打ち切る。フォーカス判定だけは
-    │     使い、リスト / ツリーにフォーカスがあるときだけ横取りして直接転送する
-    │     （Omnibar のフィルター系モードでは Alt+↓/↑ の履歴ドロップダウンを抑止するのみ）。
-    │     素通し集合のキー（矢印/PageUp/PageDown/F10）は Alt 押下の有無に依らず
-    │     intercept_exact_in_view、それ以外は Alt 押下時のみ intercept_alt_in_view（#1575）
-    │     か、起動修飾に Alt を含む設定でのインクリメンタルサーチの起動キー（#1380）。
-    │     引けなければ既定処理（メニューバー起動 / WM_CONTEXTMENU / Alt メニュー）へ委ねる。
+    │       Preview / PreviewFind (the preview body and search bar, #1362)
+    │       Each handler sorts into three choices: "pass through / forward / consume only".
+    │       The list and tree look at is_(tree_)navigation_key first, and if intercept_exact_in_view
+    │       (an exact match of chord + scope, #1575) can look it up they forward, and if not they pass through.
+    │       The rest are intercepted by should_handle_in_list_view (derived from the binding table).
+    │       Here the lanes split by modifier, and three are looked up: intercept_in_view (no modifier),
+    │       intercept_shift_in_view (only when Shift is pressed, #1494) and
+    │       intercept_ctrl_in_view (only when Ctrl is pressed, #1574).
+    │       The only things listed alongside outside the table are '/' ':' 'S' Esc, which the special stage actually handles, and
+    │       the incremental search start keys (letter chords that binding::isearch_direction can look up,
+    │       #1380) and letters during a search (the "suppress only" entries for Insert / F4 were removed in #1576).
+    │  * WM_SYSKEYDOWN is passed to neither handler and is cut off before. Only the focus decision is
+    │     used, and only when the list / tree has focus is it intercepted and forwarded directly
+    │     (in the address bar's filter-type modes it only suppresses the Alt+Down/Up history dropdown).
+    │     Keys in the pass-through set (arrows/PageUp/PageDown/F10) go to intercept_exact_in_view regardless of whether Alt is pressed,
+    │     and the others go to intercept_alt_in_view only when Alt is pressed (#1575),
+    │     or are the incremental search start key in a setting whose start modifier includes Alt (#1380).
+    │     If it cannot be looked up, it leaves it to the default processing (menu bar activation / WM_CONTEXTMENU / the Alt menu).
     │
-    │  転送 = send_key_event_via → WM_APP_DISPATCH(AppMessage::KeyEvent)
+    │  Forwarding = send_key_event_via → WM_APP_DISPATCH(AppMessage::KeyEvent)
     ▼
-KeyboardHandler::handle_app_key_event   (app_messages.rs 経由で handler.rs へ)
-    │  KeyEventContext を構築 (vkey / ctrl / shift / alt / is_tree_focused)
+KeyboardHandler::handle_app_key_event   (to handler.rs via app_messages.rs)
+    │  Builds a KeyEventContext (vkey / ctrl / shift / alt / is_tree_focused)
     │
     ▼
-dispatch()  段 00（2 打目待ち）→ 特殊段 → 束縛テーブル の順
+dispatch()  Stage 00 (waiting for the second stroke) → special stages → binding table, in this order
     │
-    ├─ 段 00: KeyPrefixController::take（window_state/key_prefix_controller.rs）が
-    │    保留中の 1 打目を取り出し、pending_outcome で Cancel（Esc）/ Run（2 打目が引けた）/
-    │    Undefined（トースト）に振り分けて終わる。単打の段へは流さない。
+    ├─ Stage 00: KeyPrefixController::take (window_state/key_prefix_controller.rs) takes out
+    │    the pending first stroke, sorts it with pending_outcome into Cancel (Esc) / Run (the second stroke could be looked up) /
+    │    Undefined (toast), and ends. It is not passed on to the single-stroke stages.
     │
-    ├─ 特殊段（固定 chord→command に馴染まないもの。テーブルには載せない）
-    │    ├ '/'        即時フィルター起動（#642）
-    │    ├ ':'        コマンドパレット起動（#42）
-    │    ├ 英字       インクリメンタルサーチ（search.rs）
-    │    ├ 'S'        検索モード起動（#649）
-    │    └ Enter / Backspace / Tab / Esc（navigation.rs。モード遷移・テキスト消費）
+    ├─ Special stages (those that do not fit a fixed chord→command. Not put in the table)
+    │    ├ '/'        Launch the instant filter (#642)
+    │    ├ ':'        Launch the command palette (#42)
+    │    ├ letters    Incremental search (search.rs)
+    │    ├ 'S'        Launch search mode (#649)
+    │    └ Enter / Backspace / Tab / Esc (navigation.rs. Mode transitions and text consumption)
     │
-    └─ 束縛テーブル（#878）
-         chord = {vkey, ctrl, shift, alt} と scope = {List, Tree} を作り、
-         binding::command_for(chord, scope) で Command ID を引く。
-         1 打目になるキー（binding::is_prefix）は KeyPrefixController::begin で待ちを始め、
-         ステータスバー Part 0 に表示して終わる（段 3）。
-         見つかれば CommandHandler::handle を直接呼び（#1896）、
-         CommandHandler の 5 段ディスパッチへ合流する。
-         未束縛（ツリーでの E/P/U 等）は LRESULT(0) で消費のみ＝「握り潰し」。
+    └─ Binding table (#878)
+         Builds chord = {vkey, ctrl, shift, alt} and scope = {List, Tree},
+         and looks up the Command ID with binding::command_for(chord, scope).
+         A key that becomes a first stroke (binding::is_prefix) starts a wait with KeyPrefixController::begin,
+         shows it in status bar Part 0, and ends (stage 3).
+         If found, it calls CommandHandler::handle directly (#1896),
+         and joins the five-stage dispatch of CommandHandler.
+         Unbound (E/P/U and the like in the tree) is consumed only with LRESULT(0) = "swallowed".
 ```
 
-特殊段の**並び順には意味があります**。`S` は Omnibar 起動キーですが英字なので、`/`・`:` と違って
-インクリメンタルサーチより**後**に判定します（先に置くと検索中の `s` 入力が照合語へ届かず、
-検索モードが起動してしまう）。`/`・`:`・`S` はいずれも `Shift` を見ません（`key_mapping` が修飾
-なしで横取りするため、`Shift` 限定にすると `Shift+S` が死にキーになる）。なお既定では `Shift`+英字が
-インクリメンタルサーチの起動キー（#2585）なので、`Shift+S` はこの特殊段より手前でサーチの起動として処理される。
+**The order of the special stages matters.** `S` is an address bar launch key, but since it is a letter, unlike `/` and `:`
+it is decided **after** incremental search (if placed first, the `s` typed during a search would not reach the matching term, and
+search mode would start). None of `/`, `:` and `S` look at `Shift` (because `key_mapping` intercepts them with no
+modifier, making them `Shift`-only would make `Shift+S` a dead key). By default `Shift`+letter is
+the incremental search start key (#2585), so `Shift+S` is handled as a search start before this special stage.
 
-`command_for` はフォーカス文脈（scope）専用 → `Any` の順で完全一致を引き、無ければ修飾を
-段階的に外して再試行する（完全一致 → Shift 除去 → Ctrl 除去 → 両方除去）。**`Alt` は外しません**
-（外すと `Alt`+英字がメニューバーのニーモニックを奪うため）。詳細は `binding.rs` の doc コメント参照。
+`command_for` looks up an exact match in the order focus-context (scope)-specific → `Any`, and if there is none it retries, stripping modifiers
+step by step (exact match → remove Shift → remove Ctrl → remove both). **It does not strip `Alt`**
+(stripping it would let `Alt`+letter steal the menu bar's mnemonics). For details, see the doc comment in `binding.rs`.
 
-### 横取りの 5 レーン
+### The five interception lanes
 
-横取り判定は**押している修飾でレーンが分かれます**（最後の 1 つだけは対象キーで分かれます）。
-どのレーンも束縛テーブルから導出するので、`BINDINGS` を編集すればそのまま追随します。
+The interception decision **splits into lanes by the modifier being pressed** (only the last one splits by the target key).
+Every lane is derived from the binding table, so editing `BINDINGS` is followed as is.
 
-| レーン | 判定 | 引く場所 |
+| Lane | Decision | Where it is looked up |
 | :--- | :--- | :--- |
-| 修飾なし | `binding::intercept_in_view` | `should_handle_in_list_view` |
-| `Shift` 併用 | `binding::intercept_shift_in_view` | 同上（**`Shift` 押下時のみ**, #1494） |
-| `Ctrl` 併用 | `binding::intercept_ctrl_in_view` | 同上（**`Ctrl` 押下時のみ**） |
-| `Alt` 併用 | `binding::intercept_alt_in_view` | `KeyEventFilter`（`WM_SYSKEYDOWN` の `KF_ALTDOWN` 側） |
-| 素通し集合のキー（**修飾段に依らず**） | `binding::intercept_exact_in_view` | per-control ハンドラー（素通しの手前）と `KeyEventFilter`（`WM_SYSKEYDOWN` 全体） |
+| No modifier | `binding::intercept_in_view` | `should_handle_in_list_view` |
+| With `Shift` | `binding::intercept_shift_in_view` | Same as above (**only when `Shift` is pressed**, #1494) |
+| With `Ctrl` | `binding::intercept_ctrl_in_view` | Same as above (**only when `Ctrl` is pressed**) |
+| With `Alt` | `binding::intercept_alt_in_view` | `KeyEventFilter` (the `KF_ALTDOWN` side of `WM_SYSKEYDOWN`) |
+| Keys in the pass-through set (**regardless of the modifier stage**) | `binding::intercept_exact_in_view` | The per-control handlers (before pass-through) and `KeyEventFilter` (all of `WM_SYSKEYDOWN`) |
 
-`[keybindings.list]` / `[keybindings.tree]` の節由来の割当（`Binding::strict_scope`）は、
-レーンの判定で `Binding::lane_applies` が**書いた文脈のビューでだけ**当たりにします。既定表と平らな
-`[keybindings]` は従来どおり両ビューで横取りします（この非対称は既定の挙動を変えないための意図的なもの）。
-二段ストロークの 1 打目は、1 打目の chord でレーンを判定します。
+Assignments originating from the `[keybindings.list]` / `[keybindings.tree]` sections (`Binding::strict_scope`) are, in the lane decision,
+made to hit by `Binding::lane_applies` **only in the view of the context they were written for**. The default table and the flat
+`[keybindings]` intercept in both views as before (this asymmetry is intentional, so as not to change the default behavior).
+For the first stroke of a two-stroke sequence, the lane is decided by the chord of the first stroke.
 
-レーンを分ける理由は、**修飾専用の割当が単独押下を奪わないようにする**ためです。`Ctrl` 束縛を
-修飾なしのレーンへ混ぜると、`Ctrl+PageUp`（タブ切替）の存在だけで単押しの `PageUp` が
-コントロール既定のページ移動を失います。逆にレーンが無いと、その修飾専用の割当がそのキーに
-他の束縛が無い限り届きません（#1574 で塞いだ穴。`Alt` は最初から専用レーンがあったため
-効いており、非対称になっていました）。`Shift` レーンも同じ理由で #1494 に分けました——既定の
-`Shift+F4`（ターミナルをここで開く）が単押しの `F4` を飲み込まないようにするためで、`F4` は
-#1576 で素通しへ戻したばかりでした。
+The reason for splitting the lanes is **so that a modifier-only assignment does not steal a lone keypress**. If a `Ctrl` binding were mixed into the
+no-modifier lane, the mere existence of `Ctrl+PageUp` (tab switching) would make a plain `PageUp`
+lose the control's default page movement. Conversely, without lanes, that modifier-only assignment would not reach the key
+unless the key had another binding (a hole closed in #1574. `Alt` worked from the start because it had a dedicated lane,
+which made it asymmetric). The `Shift` lane was split in #1494 for the same reason — so that the default
+`Shift+F4` (open terminal here) does not swallow a plain `F4`, and `F4` had just been
+returned to pass-through in #1576.
 
-**修飾なしのレーンは `Shift` 押下時にも引きます。** ここまで絞ると修飾フォールバックが横取りの
-手前で切れます——`F2` だけを割り当てた状態で `Shift+F2` を押したとき、`command_for` は `Shift` を
-外して `F2` へ落とせるのに、そこへ届く前に素通しになります。したがって `Shift` レーンが実際に
-効くのは**単押し側が空いているキー**だけです。
+**The no-modifier lane is also looked up when `Shift` is pressed.** If narrowed down this far, the modifier fallback is cut off before
+interception — when only `F2` is assigned and `Shift+F2` is pressed, `command_for` could strip `Shift` and fall to `F2`,
+but it passes through before reaching there. Therefore the `Shift` lane actually works
+**only for keys whose plain form is free**.
 
-`Ctrl` レーンは今も **vkey 単位で `Shift` を見ません**。`Ctrl+Shift+F6` だけを割り当てると
-`Ctrl+F6` も横取り対象になり、未束縛のまま飲み込まれます（`Shift` 段が #1494 以前に持っていた
-のと同じ穴。既定表に `Ctrl+Shift` の束縛は無いので、`[keybindings]` に書いたときだけ現れます）。
+The `Ctrl` lane still **does not look at `Shift` per vkey**. If only `Ctrl+Shift+F6` is assigned,
+`Ctrl+F6` also becomes an interception target and is swallowed unbound (the same hole the `Shift` stage had before #1494; the default table has no `Ctrl+Shift` binding,
+so it appears only when written in `[keybindings]`).
 
-**5 つ目だけは chord + scope の完全一致です**（#1575）。対象は素通し集合のキー
-（矢印 / `PageUp` / `PageDown` / `F10`）。ここでフォールバックを許すと、`Up` を割り当てた瞬間に
-`Shift+↑` の範囲選択が失われ、しかも `Shift+↑` は未束縛なのでフォールバックで `Up` のコマンドが
-動く、という形になります。コントロール既定そのものが本体のキーではこの粗さを許容できないため、
-**押している修飾とフォーカスに対して明示的に書かれた 1 件があるときだけ**奪います。予約キー
-（`Tab` / `Enter` / `Backspace`）が紛れ込まないのは、`merge` が予約を表へ入れないためです。
+**Only the fifth is an exact match of chord + scope** (#1575). The targets are keys of the pass-through set
+(arrows / `PageUp` / `PageDown` / `F10`). If a fallback were allowed here, the moment `Up` was assigned
+the range selection of `Shift+↑` would be lost, and moreover since `Shift+↑` is unbound the command of `Up` would
+run by fallback. For keys where the control default is itself the main body, this coarseness cannot be tolerated, so
+it takes over **only when there is one entry explicitly written for the modifier being pressed and the focus**. The reserved keys
+(`Tab` / `Enter` / `Backspace`) do not get mixed in because `merge` does not put reserved keys into the table.
 
-**このレーンは修飾段で分かれません。** 素通し集合のキーは `Alt` 併用も上 4 つではなくここで
-判定します。`Alt` レーンへ渡すと約束が `Alt` 段でだけ破れるためで、`"Alt+PageUp"` の割当が
-`Shift+Alt+PageUp` まで巻き込み、一覧専用の割当がツリー側の同じキーを飲み込みます。既定の
-履歴移動（`Alt+←` / `Alt+→` は `Scope::Any`）は完全一致で引けるので無傷ですが、`Shift+Alt+←` の
-ようなフォールバック経由の打鍵は効かなくなります。**`intercept_alt_in_view` がいま実際に引くのは、
-利用者が `Alt` 併用を割り当てた非素通しキーだけ**です。
+**This lane does not split by modifier stage.** For keys in the pass-through set, the `Alt`-combined case is also
+decided here rather than by the above four. If it were handed to the `Alt` lane, the promise would break only at the `Alt` stage: an assignment of `"Alt+PageUp"` would
+also catch `Shift+Alt+PageUp`, and an assignment specific to the list would swallow the same key on the tree side. The default
+history navigation (`Alt+←` / `Alt+→` are `Scope::Any`) can be looked up by exact match so it is unharmed, but a keystroke by way of fallback such as `Shift+Alt+←`
+stops working. **What `intercept_alt_in_view` actually looks up now is
+only the non-pass-through keys to which the user assigned an `Alt` combination.**
 
-### Alt 併用キー（#1037）
+### Alt-combined keys (#1037)
 
-`Alt` 併用キーは `WM_KEYDOWN` ではなく **`WM_SYSKEYDOWN`** で届くため、`WM_KEYDOWN` 用の
-横取り判定（`intercept_in_view` / `intercept_ctrl_in_view` → `should_handle_in_list_view`）には
-載せません。代わりに `binding::intercept_alt_in_view` を `KeyEventFilter` が直接引き、
-リスト / ツリーにフォーカスがあるときだけメインウィンドウへ転送します。
+`Alt`-combined keys arrive not as `WM_KEYDOWN` but as **`WM_SYSKEYDOWN`**, so they are not put on the
+interception decision for `WM_KEYDOWN` (`intercept_in_view` / `intercept_ctrl_in_view` → `should_handle_in_list_view`).
+Instead `KeyEventFilter` looks up `binding::intercept_alt_in_view` directly, and
+forwards to the main window only when the list / tree has focus.
 
-横取りしたメッセージはそのまま消費して構いません（`DefWindowProc` へ通す必要はない）。「`Alt`
-併用キーを飲み込むと `Alt` 解放でメニューバーが開くのでは」という懸念は実機で否定済みで、
-Windows はメニュー活性化の要否を入力キュー側で追跡しており、他キーの打鍵自体で解除されます。
-`TranslateMessage` も通らないため、未対応ニーモニックの `WM_SYSCHAR` 警告音も鳴りません。
-
----
-
-## 束縛テーブルの構造
-
-正典は 2 か所です。
-
-- **`binding.rs` の `BINDINGS: &[Binding]`** — 既定のキー割当。
-  `Binding { chord: Chord{key, ctrl, shift, alt}, scope, command: IDM_* }`。
-- **`command_registry.rs` の `COMMANDS: &[Command]`** — コマンド定義。`scope` と `category` を
-  各コマンドが持ちます（#1530）。設定ファイルでユーザーが書くコマンド名は `Command::name`
-  と `Command::aliases`（#1355 / #1528）で、引き当ては `binding::command_for_name` が行います
-  （区切りの `-` / `_` と大文字小文字を無視し、名前 → エイリアスの順で引き、#1355 以前の旧名は
-  `DEPRECATED_COMMAND_NAMES` で受けます）。
-
-`scope` は `List` / `Tree` / `Any`（フォーカス非依存）。同じキーがフォーカスで別コマンドに
-なるのは `I` / `A` / `T`（リスト版 `information`/`attributes`/`timestamp` と ツリー版
-`folder-information`/`folder-attributes`/`folder-timestamp`）だけです。`I` はシェルのプロパティ
-シート、`A` は独自の属性変更ダイアログで、コマンド名は #1528 でこの実体に合わせました。
-
-**キーを割り当てられるのはレジストリの全コマンド**です（#1530）。既定キーの有無は関係なく、
-`batch-rename` のようにメニュー / パレット専用のコマンドも `[keybindings]` から割り当てられます。
-かつては `binding.rs` に `COMMAND_CATALOG` という別表があり、そこへ載せたコマンドしか
-割り当てられませんでした（レジストリ 104 のうち 49 が割当不可）。
-
-`BINDINGS` の `scope` がレジストリの宣言と食い違っていないことは
-`default_bindings_agree_with_the_declared_scope` が保証します。
+An intercepted message may be consumed as is (there is no need to pass it to `DefWindowProc`). The concern that "swallowing an `Alt`-combined key
+would open the menu bar when `Alt` is released" has been ruled out in the running application:
+Windows tracks whether the menu needs to be activated on the input queue side, and it is canceled by the keystroke of another key itself.
+It does not go through `TranslateMessage` either, so the `WM_SYSCHAR` warning beep for an unsupported mnemonic does not sound.
 
 ---
 
-## 新しいコマンドを追加する手順
+## Structure of the binding table
 
-例として「選択アイテムのハッシュ値を表示」するコマンドを `H` キーに割り当てます（`H` は
-`BINDINGS` にも `constants.rs` にも現れない空きキーです。既存キーを選ぶと `BINDINGS` の
-重複になるため、先に空きであることを確かめてください）。
+There are two canonical sources.
 
-> **これは手順の説明のための例です。** 既定のキー割当は「使用頻度で選び、空いているからでは配らない」
-> 原則（#1379。[コマンド仕様](../specs/operations/commands.md) の `swap-panes` の項、
-> [キーボード仕様](../specs/operations/keyboard.md) の「予約キーの見直しの結論（#1351）」を参照）に従う。
-> 実在のコマンドに既定キーを足すかどうかは、空きがあるかではなくこの原則で決める。既定キーを持たせない
-> コマンドは、レジストリへの登録だけで利用者が `[keybindings]` から割り当てられる（ステップ 3 の末尾）。
+- **`BINDINGS: &[Binding]` in `binding.rs`** — the default key assignments.
+  `Binding { chord: Chord{key, ctrl, shift, alt}, scope, command: IDM_* }`.
+- **`COMMANDS: &[Command]` in `command_registry.rs`** — the command definitions. Each command has its `scope` and
+  `category` (#1530). The command names the user writes in the settings file are `Command::name`
+  and `Command::aliases` (#1355 / #1528), and the lookup is done by `binding::command_for_name`
+  (ignoring the separators `-` / `_` and case, looking up in the order name → alias, with old names from before #1355 accepted via
+  `DEPRECATED_COMMAND_NAMES`).
 
-### ステップ 1: Command ID を用意する
+`scope` is `List` / `Tree` / `Any` (independent of focus). The same key becomes a different command depending on focus only for `I` / `A` / `T` (the list versions `information`/`attributes`/`timestamp` and the tree versions
+`folder-information`/`folder-attributes`/`folder-timestamp`). `I` is the shell's properties
+sheet and `A` is our own attribute change dialog, and the command names were aligned with this reality in #1528.
 
-`src/presentation/components/menu.rs` の `define_menu_ids!` ブロック内に `IDM_*` を宣言します
-（`IDM_*` の定義はここが正典。マクロの外に `pub const` で書くと重複検査から漏れます）。
-既存のメニュー/コマンドに相当するものがあれば再利用します。**値は書きません**——意味の近い並びへ
-`IDM_FILE_HASH;` のように 1 行足すだけで、マクロが宣言順に採番します（#1158）。
+**Every command in the registry can be assigned a key** (#1530). Whether there is a default key does not matter, and
+a menu / palette-only command such as `batch-rename` can also be assigned from `[keybindings]`.
+There used to be a separate table `COMMAND_CATALOG` in `binding.rs`, and only commands listed there could be
+assigned (49 of the 104 in the registry could not be assigned).
 
-手書きの「最大値 + 1」をやめたのは、**並行 PR で破れる**ためです。各 PR は自分のブランチで最大値を
-見るので全員が同じ番号を採り、それぞれのブランチでは緑のまま、マージ後に初めて衝突します
-（#1156 では 3 本の PR が揃って同じ id を採り、`origin/main` 由来の全ブランチの CI が赤くなりました）。
-宣言順の自動採番なら、別々の位置へ追記したブランチ同士がマージされても値は自動的に一意になります。
+That the `scope` of `BINDINGS` does not disagree with the registry's declaration is guaranteed by
+`default_bindings_agree_with_the_declared_scope`.
 
-途中へ挿入すると後続の id の値はずれますが、値はどこにも永続化していない（設定の `[keybindings]` は
-コマンド**名**で引く）うえ参照はすべて定数経由なので影響しません。生の数値直書きは
-`command_registry` の `registry_ids_are_defined_in_menu` が禁じています。値の重複自体は
-`menu_ids_are_unique`、採番方式の崩れは `menu_ids_are_a_contiguous_block_from_base` が落とします
-（#1015 / #1158。#862 では `IDM_EDIT_CUT` との衝突が実機で Shift+Delete の誤動作として現れました）。
-`command_registry` の `ids_are_unique` はレジストリへの重複掲載のみを見ます。
+---
 
-### ステップ 2: 仮想キーコード定数を追加する
+## Steps to add a new command
 
-[src/presentation/keyboard/constants.rs](../../../src/presentation/keyboard/constants.rs) に定数を追加します。
+As an example, we assign a command that "shows the hash value of the selected items" to the `H` key (`H` is a free key that appears in neither
+`BINDINGS` nor `constants.rs`. Choosing an existing key would duplicate `BINDINGS`, so first
+confirm that it is free).
+
+> **This is an example for explaining the procedure.** Default key assignment follows the principle of "choose by frequency of use, and do not hand out keys just because they are free"
+> (#1379. See the `swap-panes` item of the [command specification](../specs/operations/commands.md), and
+> "Conclusion of the review of reserved keys (#1351)" in the [keyboard specification](../specs/operations/keyboard.md)).
+> Whether to add a default key to a real command is decided by this principle, not by whether a key is free. A command given no default key
+> can be assigned by the user from `[keybindings]` just by being registered in the registry (the end of step 3).
+
+### Step 1: Prepare the Command ID
+
+Declare the `IDM_*` inside the `define_menu_ids!` block in `src/presentation/components/menu.rs`
+(this is the canonical place for `IDM_*` definitions; writing a `pub const` outside the macro escapes the duplicate check).
+If there is something equivalent in the existing menus/commands, reuse it. **Do not write a value** — just add one line such as
+`IDM_FILE_HASH;` in a place with a close meaning, and the macro numbers in declaration order (#1158).
+
+The reason we stopped hand-writing "maximum + 1" is that **it breaks with parallel PRs**. Each PR looks at the maximum on its own branch,
+so everyone takes the same number, and each stays green on its own branch and conflicts only after merging
+(in #1156, three PRs all took the same id, and CI on every branch derived from `origin/main` turned red).
+With automatic numbering in declaration order, even when branches that appended in different places are merged, the values are automatically unique.
+
+Inserting in the middle shifts the values of the following ids, but values are persisted nowhere (the `[keybindings]` of settings look up by command
+**name**) and all references go through constants, so there is no effect. Writing a raw numeric literal is forbidden by
+`registry_ids_are_defined_in_menu` in `command_registry`. Duplication of values itself is failed by
+`menu_ids_are_unique`, and a break of the numbering scheme by `menu_ids_are_a_contiguous_block_from_base`
+(#1015 / #1158. In #862, a collision with `IDM_EDIT_CUT` showed up in the running application as the malfunction of Shift+Delete).
+`ids_are_unique` of `command_registry` looks only at duplicate listing in the registry.
+
+### Step 2: Add a virtual key code constant
+
+Add a constant to [src/presentation/keyboard/constants.rs](../../../src/presentation/keyboard/constants.rs).
 
 ```rust
 pub const KEY_H: u16 = 0x48;
 ```
 
-### ステップ 3: 束縛テーブルへ登録する
+### Step 3: Register it in the binding table
 
-[src/presentation/keyboard/binding.rs](../../../src/presentation/keyboard/binding.rs) の
-`BINDINGS` へ既定割当を 1 行足します。
+Add one default assignment line to `BINDINGS` in
+[src/presentation/keyboard/binding.rs](../../../src/presentation/keyboard/binding.rs).
 
 ```rust
 b(Chord::plain(KEY_H), Scope::List, menu::IDM_FILE_HASH),
 ```
 
-`scope` と `category` はコマンドレジストリ（`command_registry::COMMANDS`）側の登録が持つので、
-**そちらへの登録が先に要ります**。`scope` は既定束縛と一致していなければならず
-（`default_bindings_agree_with_the_declared_scope`）、`category` は `F1` のショートカット一覧
-（#906）でこのコマンドを載せる見出しです。一覧はレジストリと実効束縛表から自動生成されるので、
-**キーを割り当てれば一覧にも自動で載ります**（各カテゴリ内の並びはレジストリの宣言順）。
-コマンド名の付け方は
-[コマンド仕様 § コマンド名の体系](../specs/operations/commands.md#コマンド名の体系コマンド名--エイリアス--機能名)
-に従ってください。`config.toml.example` は名前の一覧を持たない（`commands.md` を参照する）ため
-追随は不要です。
-メニューやパレットへ出さないキーボード専用コマンドなら `in_palette: false` / `menu_key: None` で登録してください。
+`scope` and `category` are held by the registration on the command registry (`command_registry::COMMANDS`) side, so
+**registering there is needed first**. `scope` must match the default binding
+(`default_bindings_agree_with_the_declared_scope`), and `category` is the heading under which this command is listed in the `F1` shortcut list
+(#906). The list is generated automatically from the registry and the effective binding table, so
+**assigning a key also lists it automatically** (the order within each category is the registry's declaration order).
+For how to name the command, follow
+[Command specification § The command naming system](../specs/operations/commands.md) (the section on the command name system: command name / alias / feature name).
+`config.toml.example` does not hold a list of names (it refers to `commands.md`), so no
+follow-up is needed.
+For a keyboard-only command that is not shown in menus or the palette, register it with `in_palette: false` / `menu_key: None`.
 
-> **コマンドバーのツールチップと「…」オーバーフローメニューのキー表記は、実効束縛表から自動で
-> 導かれます（#2372、`command_registry::shortcut_label`）。** キーを動かしても表記の手入れは
-> 不要で、`[keybindings]` での再割当にも追随します（#855 で `V` を手放したときのような取り残しは
-> 起きません）。束縛表を経由せずに効くキー（`IDM_NAV_UP` の `Backspace`）だけは、
-> `command_registry` の `KEYS_OUTSIDE_TABLE` へ理由付きで載せます。
+> **The key notation of command bar tooltips and the "…" overflow menu is derived automatically from the effective binding table
+> (#2372, `command_registry::shortcut_label`).** Even if you move a key, there is no need to maintain the notation,
+> and it follows reassignment in `[keybindings]` too (a leftover like when `V` was given up in #855 does not
+> occur). Only keys that take effect without going through the binding table (`Backspace` of `IDM_NAV_UP`) are
+> listed with a reason in `KEYS_OUTSIDE_TABLE` of `command_registry`.
 
-既定キーを持たせない（メニュー / コマンドパレット専用にする）場合は `BINDINGS` に載せません。
-レジストリへの登録だけで**利用者は `[keybindings]` から割り当てられます**（#1530。例:
-`batch-rename` / `copy-parent-path` / `toggle-hidden`）。「既定キーを外す」ことは
-「二度と割り当てられなくする」ことではありません。
+When giving no default key (making it menu / command-palette only), do not put it in `BINDINGS`.
+Just by being registered in the registry, **the user can assign it from `[keybindings]`** (#1530. Examples:
+`batch-rename` / `copy-parent-path` / `toggle-hidden`). "Removing the default key" is not
+"making it unassignable forever".
 
-これだけで横取り判定（[§ 横取りの 5 レーン](#横取りの-5-レーン)）とディスパッチ（`command_for`）の
-両方に反映されます。かつて必要だった `is_command_key` / `should_handle_in_list_view` / 用途別
-`match` への個別登録は不要です（#878 で束縛テーブル 1 か所へ集約済み）。
+This alone is reflected in both the interception decision ([§ The five interception lanes](#the-five-interception-lanes)) and dispatch (`command_for`).
+The individual registrations in `is_command_key` / `should_handle_in_list_view` / per-use
+`match`es that used to be needed are unnecessary (consolidated into one place, the binding table, in #878).
 
-> **注意: 素通し集合に載っているキーは、既定表へ足しても普通には効きません（#1044）。**
-> `key_mapping.rs` の `is_navigation_key` / `is_tree_navigation_key` に載るキーは、
-> `ListViewKeyHandler` / `TreeViewKeyHandler` が横取り判定より**手前**で `false` を返して
-> コントロール既定へ素通しさせます。ここに載ったキーは 3 レーン（`intercept_in_view` /
-> `intercept_shift_in_view`（#1494）/ `intercept_ctrl_in_view`）へ届かないため、`BINDINGS` に足しても無反応になります。実際に `F5` が
-> この状態で、「更新が効かない」不具合として現れました（#1044 で素通し集合から外して解決）。
-> **束縛を足したら、そのキーが素通し集合に載っていないことも確認してください**
-> （`free_keys::no_default_binding_lands_on_a_pass_through_key` が既定表について見張っています）。
-> 逆に、コントロール既定（`↑`/`↓`/`PageUp`/`PageDown` 等）を残したいキーはここへ載せます。
+> **Note: a key in the pass-through set does not take effect normally even if added to the default table (#1044).**
+> For the keys listed in `is_navigation_key` / `is_tree_navigation_key` of `key_mapping.rs`,
+> `ListViewKeyHandler` / `TreeViewKeyHandler` return `false` **before** the interception decision and
+> let them pass through to the control default. A key listed here does not reach the three lanes (`intercept_in_view` /
+> `intercept_shift_in_view` (#1494) / `intercept_ctrl_in_view`), so adding it to `BINDINGS` gives no response. In fact `F5` was
+> in this state and appeared as the defect "refresh does not work" (resolved in #1044 by removing it from the pass-through set).
+> **After adding a binding, also confirm that the key is not listed in the pass-through set**
+> (`free_keys::no_default_binding_lands_on_a_pass_through_key` watches the default table for this).
+> Conversely, keys for which you want to keep the control default (`↑`/`↓`/`PageUp`/`PageDown`, etc.) are listed here.
 >
-> **ただし「二度とコマンドにならない」ではありません（#1575）。** 素通しの手前には完全一致レーン
-> （`intercept_exact_in_view`）があり、**利用者が押している修飾と scope に完全一致する割当を
-> 書いたときだけ**素通しをやめます。`is_(tree_)navigation_key` は正確には
-> 「**完全一致の割当が無いかぎり譲るキー**」の集合です。既定表がここへ載せてはいけないのは、
-> 完全一致でしか効かない＝他の修飾段だけ既定が残る非対称が生まれるためです。
+> **However, it is not "never becomes a command" (#1575).** Before pass-through there is an exact-match lane
+> (`intercept_exact_in_view`), which stops passing through **only when the user writes an assignment that matches the modifier being pressed and the scope exactly**.
+> `is_(tree_)navigation_key` is, precisely, the set of
+> "**keys that yield unless there is an exact-match assignment**". The reason the default table must not list them here is that
+> they take effect only by exact match, which creates the asymmetry that the default remains only at the other modifier stages.
 
-### ステップ 4: `CommandHandler` に実装を配線する
+### Step 4: Wire up the implementation in `CommandHandler`
 
-`WM_COMMAND(IDM_FILE_HASH)` を受ける先を `src/presentation/command_handler/` の該当サブモジュールへ
-追加します。分岐は `dispatch_commands!`（`command_handler.rs`）で宣言します。実際の IO は
-`application/` 層が担当します。
+Add the destination that receives `WM_COMMAND(IDM_FILE_HASH)` to the relevant submodule of `src/presentation/command_handler/`.
+The branch is declared with `dispatch_commands!` (`command_handler.rs`). The actual IO is handled by
+the `application/` layer.
 
 ```rust
 dispatch_commands! {
@@ -329,150 +328,148 @@ dispatch_commands! {
 }
 ```
 
-`Some(LRESULT(0))` の return はマクロが付けるのでアームには書きません。マクロは同じ入力から
-そのハンドラーが処理する id の一覧 `HANDLED_IDS` も生成し、`every_command_id_reaches_a_handler`
-（#1197）が「定義済みの `IDM_*` がすべてどれかのハンドラーへ到達すること」を見張ります。
-**このステップを飛ばすと `cargo test` が落ちます**——かつては落ちず、メニューには項目が出るのに
-押しても無反応、という形で実機でだけ現れました（#1183 の `IDM_HELP_ABOUT`）。
+The macro adds the return of `Some(LRESULT(0))`, so do not write it in the arm. From the same input, the macro also generates
+the list `HANDLED_IDS` of ids that handler processes, and `every_command_id_reaches_a_handler`
+(#1197) watches that "every defined `IDM_*` reaches some handler".
+**If you skip this step, `cargo test` fails** — it used to not fail, and appeared only in the running application in the form
+where an item shows in the menu but nothing happens when pressed (`IDM_HELP_ABOUT` of #1183).
 
-意図的にコマンドを発火させない id（無効項目として掲載するだけ、など）は
-`command_handler/tests.rs` の `UNDISPATCHED_ON_PURPOSE` へ**理由付きで**載せます。
+An id that intentionally does not fire a command (such as one listed only as a disabled item) is listed **with a reason** in
+`UNDISPATCHED_ON_PURPOSE` in `command_handler/tests.rs`.
 
-### ステップ 5: i18n 文字列 / パレット掲載（任意）
+### Step 5: i18n strings / palette listing (optional)
 
-ユーザーへ表示する文字列は Fluent ファイル（`assets/i18n/{en,ja}/nextfiler.ftl`）へ追加し、
-`crate::fl!("...")` で参照します。`src/presentation/command_registry.rs` の `COMMANDS` への
-登録は**任意ではありません**（順序としてはステップ 3 より前に済ませます）——一意なコマンド名
-（#1355）・ショートカット一覧の表示名・`scope` / `category`（#1530）がここにしか無いためで、
-`in_palette` はパレットに載せるかどうかだけを決めます。
+Add strings shown to the user to the Fluent files (`assets/i18n/{en,ja}/nextfiler.ftl`) and
+refer to them with `crate::fl!("...")`. Registration in `COMMANDS` of `src/presentation/command_registry.rs` is
+**not optional** (in order, it is done before step 3) — because the unique command name
+(#1355), the display name in the shortcut list, and the `scope` / `category` (#1530) exist only there,
+and `in_palette` decides only whether to list it in the palette.
 
 ---
 
-## 設定ファイルによるカスタマイズ（#41）
+## Customization via the settings file (#41)
 
-ユーザーは `config.toml` の `[keybindings]` で既定割当を上書きできます。
+The user can override the default assignments with `[keybindings]` in `config.toml`.
 
 ```toml
 [keybindings]
-"F3"      = "rename"     # "chord" = "コマンド名"（パレットに併記される名前と同じ）
+"F3"      = "rename"     # "chord" = "command name" (the same name as shown alongside in the palette)
 "Delete"  = "delete"
-"J"       = ""           # 空文字で無効化
-"Shift+F8" = "win-merge"  # [[user_commands]] の alias（#1344）
+"J"       = ""           # An empty string disables it
+"Shift+F8" = "win-merge"  # The alias of [[user_commands]] (#1344)
 ```
 
-- 起動時と設定ダイアログの OK（`SettingsChanged`）で
-  [`binding::reload_from_config`](../../../src/presentation/keyboard/binding.rs)（`init_from_config` は
-  その別名）が `merge::build_effective` で既定表へ config を重ね、実効値（束縛表・ユーザーコマンドの
-  名指し slot・ジェスチャ・ダブルクリック・インクリメンタルサーチの修飾）を 1 つの `Runtime` として
-  `RwLock<Option<Arc<Runtime>>>` へ差し替えます。
-  `command_for` と横取りの 5 レーンはこの実効表（未初期化時は `BINDINGS`）を引きます。
-- chord 文字列の書式は [`config.toml.example`](../../../config.toml.example) と
-  [keyboard.md](../specs/operations/keyboard.md#キーバインディングのカスタマイズ41)、
-  値に書けるコマンド名の一覧は [commands.md](../specs/operations/commands.md) を参照
-  （#1530 以降は**全コマンド**が対象）。
-- 不正なコマンド名・パース不能な chord・予約キーへの割当は `log::warn!` してスキップし、
-  既定へフォールバックします（起動は妨げません）。
-- ファイル監視によるホットリロードは無く、手で書き換えた分は設定ダイアログの OK か再起動で反映されます。
-- **GUI エディター（#1409）**: 設定ダイアログの「カスタマイズ › キーバインド」（`panel_keybindings.rs`、追加は
-  `keybinding_edit_dialog.rs`）が編集 UI です。編集状態は Win32 非依存の `KeymapDraft`
-  （`keyboard/binding/keymap_draft.rs`）が持ち、既定表との差分を `[keybindings]` へ書き戻します
-  （無変更なら書かない。効いていなかった手書き行は残らない）。符号化の詳細は
-  [keyboard.md § GUI エディター](../specs/operations/keyboard.md#gui-エディター1409)。
-- **文脈別の節（#1351）**: `keybindings` は `BTreeMap<String, KeybindingEntry>`
-  （`KeybindingEntry::Command(String)` か `Section(BTreeMap<String, String>)`、`#[serde(untagged)]`）です。
-  平らな chord は全文脈で再定義し、`[keybindings.list]` / `[keybindings.tree]` はその scope だけを
-  置き換えます（適用順は平ら → list → tree で節が勝つ）。`Any` の既定束縛を節で置き換えるときは
-  反対側の scope へ付け替えて残し、空値はその scope だけ無効化します。反対側専用のコマンドと
-  list / tree 以外の節名は warn して無視します。節由来の束縛は `strict_scope` を持ち、
-  書いた文脈のビューでだけ横取りします。
-- **二段ストローク（#1351）**: `"X K"` のように空白区切りの chord を 2 つまで書けます。
-  1 打目は予約不可・完全一致（修飾フォールバックなし）、2 打目は `Esc` 以外なら何でも可で、
-  単打と同じ修飾フォールバックがあります（`Alt` は外さない）。束縛は `Binding::then` /
-  `is_prefix` / `sequence_command` が扱い、`command_for` は二段束縛を見ません。
-  状態は `UIState.pending_prefix`（`Cell<Option<PendingPrefix>>`）で、書き手は
-  `window_state/key_prefix_controller.rs` だけです。待ちはタイムアウトを持たず、
-  `Esc`・一覧 / ツリー外への打鍵・一覧 / ツリー / ホームのフォーカス獲得・非アクティブ化で解除します。
-- サブテーブルを書いた `config.toml` を旧バージョンで開くと設定全体の読み込みに失敗し、
-  既定で起動します（原本は `config.toml.invalid` へ退避）。
+- At startup and on OK in the settings dialog (`SettingsChanged`),
+  [`binding::reload_from_config`](../../../src/presentation/keyboard/binding.rs) (`init_from_config` is
+  its alias) lays config over the default table with `merge::build_effective`, and swaps the effective values (the binding table, the
+  named slots of user commands, gestures, double-click, and the incremental search modifiers) as one `Runtime` into
+  `RwLock<Option<Arc<Runtime>>>`.
+  `command_for` and the five interception lanes look up this effective table (`BINDINGS` when uninitialized).
+- For the format of chord strings, see [`config.toml.example`](../../../config.toml.example) and
+  [keyboard.md](../specs/operations/keyboard.md) (the section on customizing key bindings, #41), and for the list of command names that can be written as values, see [commands.md](../specs/operations/commands.md)
+  (since #1530, **every command** is a target).
+- An invalid command name, an unparsable chord, or an assignment to a reserved key is skipped with a `log::warn!`,
+  and falls back to the default (startup is not prevented).
+- There is no hot reload by file watching, and what was rewritten by hand is reflected by OK in the settings dialog or by restarting.
+- **GUI editor (#1409)**: "Customize › Key Bindings" in the settings dialog (`panel_keybindings.rs`, with adding done in
+  `keybinding_edit_dialog.rs`) is the editing UI. The editing state is held by the Win32-independent `KeymapDraft`
+  (`keyboard/binding/keymap_draft.rs`), and the difference from the default table is written back to `[keybindings]`
+  (nothing is written if unchanged; hand-written lines that were not in effect do not remain). For the details of the encoding, see
+  [keyboard.md § GUI editor](../specs/operations/keyboard.md) (the GUI editor section, #1409).
+- **Context-specific sections (#1351)**: `keybindings` is a `BTreeMap<String, KeybindingEntry>`
+  (`KeybindingEntry::Command(String)` or `Section(BTreeMap<String, String>)`, `#[serde(untagged)]`).
+  A flat chord is redefined in all contexts, and `[keybindings.list]` / `[keybindings.tree]` replace only that scope
+  (the order of application is flat → list → tree, with the section winning). When replacing a default binding of `Any` with a section,
+  it is kept by moving it to the opposite scope, and an empty value disables only that scope. Commands specific to the opposite side and
+  section names other than list / tree are warned about and ignored. Section-derived bindings have `strict_scope` and
+  intercept only in the view of the context they were written for.
+- **Two-stroke sequences (#1351)**: you can write up to two chords separated by a space, as in `"X K"`.
+  The first stroke cannot be reserved and is an exact match (no modifier fallback), the second stroke can be anything other than `Esc`,
+  and has the same modifier fallback as a single stroke (`Alt` is not stripped). Bindings are handled by `Binding::then` /
+  `is_prefix` / `sequence_command`, and `command_for` does not look at two-stroke bindings.
+  The state is `UIState.pending_prefix` (`Cell<Option<PendingPrefix>>`), and the only writer is
+  `window_state/key_prefix_controller.rs`. The wait has no timeout, and is released by
+  `Esc`, a keystroke outside the list / tree, the list / tree / Home gaining focus, and deactivation.
+- If a `config.toml` containing a subtable is opened with an older version, loading the whole settings fails, and
+  it starts with the defaults (the original is set aside to `config.toml.invalid`).
 
-### ユーザー定義コマンドの名指し（#1344）
+### Naming user-defined commands (#1344)
 
-内蔵コマンド名で引けなかった値は、`[[user_commands]]` の `alias` として
-`command_registry::user_entries::find_by_alias` で解決します。
+A value that could not be looked up by a built-in command name is resolved as the `alias` of `[[user_commands]]` by
+`command_registry::user_entries::find_by_alias`.
 
-**束縛値に登録の並び順 index（`USER_CMD_FIRST + index`）を焼き込んではいけません。**
-実効表は設定ダイアログの OK のたびに作り直されるうえ、登録の並べ替えもできるので、同じ index が別の登録を
-指し、キーが黙って別のコマンドを起動します。そこで `merge::build_effective` は名指しされた
-エイリアスを `Effective::user_aliases` へ積み、その **slot** を `menu::USER_ALIAS_CMD_FIRST` 帯の
-id として束縛します。押下時の流れは次のとおりです。
+**You must not bake the registration order index (`USER_CMD_FIRST + index`) into a binding value.**
+The effective table is rebuilt every time OK is pressed in the settings dialog, and registrations can be reordered, so the same index
+can point to a different registration and a key silently launches a different command. So `merge::build_effective` piles the named
+aliases into `Effective::user_aliases` and binds their **slot** as an
+id in the `menu::USER_ALIAS_CMD_FIRST` band. The flow at the time of a keypress is as follows.
 
 ```
-キー押下 → command_for() → USER_ALIAS_CMD_FIRST + slot
+Key press → command_for() → USER_ALIAS_CMD_FIRST + slot
         → binding::user_command_alias(id) → "win-merge"
-        → UserCommandController::run_by_alias() → その時点の config から index を解決
+        → UserCommandController::run_by_alias() → resolves the index from the config at that time
 ```
 
-slot の並びは表を作り直すたびに変わりうるため（`reload_from_config`）、束縛表・ジェスチャ・
-ダブルクリックとエイリアス表は `Runtime` として**同じ版を一括で差し替えます**（別の版のエイリアス表を
-引くと別のコマンドが起動する）。同じ理由で帯の id は版をまたいで運びません。実行を投函で後回しにする
-マウスジェスチャ・ダブルクリックは、投函する前にエイリアスへ解決して `AppMessage::RunUserCommandAlias`
-で運びます（`gesture::run_command`）。
-同じエイリアスを複数の chord へ割り当てても slot は 1 つにします（別 slot にすると、同じ
-コマンドを指す id が複数できて `command_for` の戻り値どうしを比較できなくなります）。
+The order of slots can change every time the table is rebuilt (`reload_from_config`), so the binding table, gestures,
+double-click and the alias table are **swapped as the same version in one go** as a `Runtime` (looking up another version's alias table
+would launch a different command). For the same reason, ids in the band are not carried across versions. Mouse gestures and double-click, which defer execution by posting,
+resolve to an alias before posting and carry it with `AppMessage::RunUserCommandAlias`
+(`gesture::run_command`).
+Even if the same alias is assigned to multiple chords, there is only one slot (with separate slots, there would be multiple ids pointing to the same
+command, and the return values of `command_for` could not be compared with each other).
 
-### 設計上の注意
+### Design notes
 
-- **予約キー**: 割り当てても効かないため `parse::is_reserved` が warn します。4 系統:
-  (A) 特殊段が消費する `/`・`:`・`S`（単独）・インクリメンタルサーチの起動キー
-  （`[incremental_search]` の正方向 / 逆方向の修飾 + 英字の完全一致。既定は `Shift`+英字と
-  `Ctrl+Shift`+英字、#1380 / #2585）・`Enter`/`Esc`/`Tab`/`Backspace`、
-  (B) 旧カテゴリ（`GlobalKeyHandler` がテーブルを経由せず固定コマンドを送っていた `Shift+Q`。
-  #2585 で直書きごと撤去したので、いまこの系統に載るキーは無い）、(C) OS がウィンドウ操作に
-  使う `Alt+F4`・`Alt+Space`、(D) `Ctrl+Alt`+英字（AltGr。設定に依らず常に予約）。
-  判定の本体は起動修飾を引数に取る `parse::is_reserved_with` で、`merge::build_effective` は
-  グローバルの初期化前に走るので config から作った値でこちらを直に呼びます。起動修飾の予約帯に
-  入った**既定**の束縛（`Ctrl` を選んだときの `Ctrl+K` など）も、ここで実効表から外します。`F11`（プレビュー）は #1531 で (B) から外れ、既定では未割当です。
-  単独の `PageUp`/`PageDown` はかつて「per-control ハンドラーが素通しする」系統として予約して
-  いましたが、#1575 の完全一致レーンで割当可能になり、この系統ごと無くなりました。
-- **物理配列依存の刻印**: `:`(`VK_OEM_1`) / `^`(`VK_OEM_7`) / `\`(`VK_OEM_5`) は JIS 配列前提の
-  刻印です。束縛テーブルが持つのは仮想キーコードで、UI/設定で刻印を提示する際は配列差に注意。
-- **同一キーのフォーカス別動作**: 既定の `I`/`A`/`T`（リスト/ツリーで別コマンド）に当たる
-  「同じ chord がリストとツリーで別コマンド」は、#1351 以降 `[keybindings.list]` と
-  `[keybindings.tree]` に同じ chord を別々に書けば再現できます（平らな `[keybindings]` は
-  全文脈で 1 コマンドのままです）。
-- **プレフィックス優先で既定の単打が消える**（#1351）: `"X K"` を書くと、同じ 1 打目の単打
-  （既定の `X` など）は `merge` の `sweep_prefix_conflicts` が掃除して単独では動かなくなります。
-  二段と単打の共存（タイムアウトで単打に落とす等）は採りません。
-- **未定義の 2 打目は単打へ流し直さない**（#1351）: トーストを出して終わります。流し直すと、
-  打ち間違いが別のコマンドとして実行されてしまうためです。
+- **Reserved keys**: an assignment has no effect, so `parse::is_reserved` warns. Four systems:
+  (A) `/`, `:`, `S` (alone) and the incremental search start keys consumed by the special stage
+  (an exact match of the modifier + letter for the forward / backward directions of `[incremental_search]`; the defaults are `Shift`+letter and
+  `Ctrl+Shift`+letter, #1380 / #2585), and `Enter`/`Esc`/`Tab`/`Backspace`;
+  (B) the old category (`Shift+Q`, which `GlobalKeyHandler` sent as a fixed command without going through the table.
+  It was removed along with its hard-coded entry in #2585, so no key is listed in this system now); (C) `Alt+F4` and `Alt+Space`, which the OS
+  uses for window operations; (D) `Ctrl+Alt`+letter (AltGr; always reserved regardless of settings).
+  The substance of the decision is `parse::is_reserved_with`, which takes the start modifier as an argument, and since `merge::build_effective` runs
+  before the global is initialized, it calls this directly with a value built from config. **Default** bindings that fall into the reserved band of the start modifier
+  (such as `Ctrl+K` when `Ctrl` is chosen) are also removed from the effective table here. `F11` (preview) left (B) in #1531 and is unassigned by default.
+  A lone `PageUp`/`PageDown` used to be reserved as the system that "per-control handlers pass through", but with
+  the exact-match lane of #1575 they became assignable, and the system itself disappeared.
+- **Imprints dependent on the physical layout**: `:` (`VK_OEM_1`) / `^` (`VK_OEM_7`) / `\` (`VK_OEM_5`) are
+  key legends that presuppose the JIS layout. What the binding table holds is virtual key codes, so be careful about layout differences when presenting key legends in the UI/settings.
+- **Different behavior of the same key by focus**: the default `I`/`A`/`T` (different commands in the list/tree) are examples of
+  "the same chord being a different command in the list and tree", and since #1351 this can be reproduced by writing the same chord separately in `[keybindings.list]` and
+  `[keybindings.tree]` (a flat `[keybindings]` remains one command
+  in all contexts).
+- **With a prefix, the default single stroke disappears** (#1351): if you write `"X K"`, the single stroke of the same first stroke
+  (the default `X`, etc.) is swept away by `merge`'s `sweep_prefix_conflicts` and no longer works alone.
+  We do not adopt coexistence of two-stroke and single-stroke (such as falling to the single stroke on timeout).
+- **An undefined second stroke is not re-flowed to a single stroke** (#1351): it shows a toast and ends. If re-flowed,
+  a typo would be executed as a different command.
 
 ---
 
-## 注意事項
+## Notes
 
-- **検索モードとの競合**: 英字キーの意味はインクリメンタルサーチの状態で変わります。
-  - **非検索中**: 束縛テーブルに非 `Ctrl` 束縛のある英字だけが横取りされてコマンドになります
-    （`S` は束縛ではなく特殊段で Omnibar の検索モードを起動）。残りの英字はリストでは消費のみ、
-    ツリーでは素通しで、どちらでも何も起きません（先頭文字ジャンプは無い。#2348）。
-  - **検索中**: 修飾なしの英字は照合語へ追加されます（起動キーは次候補 /
-    前候補。既定では `Shift`+英字が起動キーなので、`Shift` だけの英字が追加になるのは
-    `forward = "Ctrl"` などの設定のときです。`Ctrl` を含む起動キー以外の英字は検索を終えて束縛表へ渡ります。`Alt` 併用は
-    `WM_SYSKEYDOWN` で届き、起動キーでも `Alt` 束縛のあるキーでもなければ横取りされないので、
-    検索は続いたままメニューのニーモニックへ流れます）。`dispatch` の検索段（`search.rs` の
-    `handle_search`）が `S` の特殊段より手前で `Some` を返して消費するため、`S` も `K` のような
-    コマンドキーも**この間はコマンドとして働きません**（`s` は検索語の 1 文字として届きます）。
-    コマンドを使いたいときは検索を終えてから打ちます。
-  - インクリメンタルサーチの起動キー（既定は `Shift`+英字 / `Ctrl+Shift`+英字）は常に検索
-    （開始 / 次候補 / 前候補）に予約されており、コマンドへは割り当てられません
-    （`parse::is_reserved`）。起動修飾は `[incremental_search]` で変えられ、判定は
-    `binding::isearch_direction`（修飾の完全一致）1 か所が持ちます（#1380）。
-- **ビルド確認**: 変更後は必ず `cargo check` と `cargo test` でエラーが無いことを確認して
-  ください（束縛テーブルとレジストリ宣言の整合はテストが検証します）。
-- **テストの所在**: 「chord × フォーカス状態 → Command ID」は `handler.rs` の
-  `chord_and_focus_resolve_to_command_id_table`、既定表全件の引き当ては `binding.rs` の
-  `every_default_binding_resolves_to_itself`、「どのキーを横取りしてメインウィンドウへ送るか」は
-  `handlers/` の `global.rs` / `list_view.rs` / `tree_view.rs` / `filter_input.rs` /
-  `command_input.rs` にある `*_key_routing_table` が表として持ちます（#895。`address_bar.rs` だけは
-  履歴走査など状態を持つ操作が主なので、表ではなく個別のテストです）。素通し集合は
-  `key_mapping.rs` の `test_f5_is_not_a_navigation_key` などが押さえます。キーを増やしたら該当する
-  表へ 1 行足してください。
+- **Conflict with search mode**: the meaning of letter keys changes with the state of incremental search.
+  - **Not searching**: only letters that have a non-`Ctrl` binding in the binding table are intercepted and become commands
+    (`S` is not a binding; the special stage launches the address bar's search mode). The remaining letters are consume-only in the list and
+    pass-through in the tree, and nothing happens in either (there is no first-letter jump; #2348).
+  - **During a search**: a letter with no modifier is added to the matching term (the start key is next candidate /
+    previous candidate. By default `Shift`+letter is the start key, so a `Shift`-only letter is added only with a setting such as
+    `forward = "Ctrl"`. A letter that includes `Ctrl` and is not a start key ends the search and is handed to the binding table. An `Alt` combination
+    arrives as `WM_SYSKEYDOWN` and is not intercepted unless it is a start key or a key with an `Alt` binding, so
+    the search stays on and it flows to the menu mnemonics). Since the search stage of `dispatch` (`handle_search` in `search.rs`)
+    returns `Some` and consumes before the special stage of `S`, neither `S` nor a command key such as `K`
+    **works as a command during this time** (`s` arrives as one character of the search term).
+    When you want to use a command, end the search and then type it.
+  - The incremental search start keys (by default `Shift`+letter / `Ctrl+Shift`+letter) are always reserved for search
+    (start / next candidate / previous candidate) and cannot be assigned to a command
+    (`parse::is_reserved`). The start modifier can be changed in `[incremental_search]`, and the decision is held in one place by
+    `binding::isearch_direction` (an exact match of the modifier) (#1380).
+- **Build check**: after a change, always confirm there are no errors with `cargo check` and `cargo test`
+  (the consistency between the binding table and the registry declaration is verified by tests).
+- **Where the tests are**: "chord × focus state → Command ID" is `chord_and_focus_resolve_to_command_id_table` in `handler.rs`,
+  the lookup of the whole default table is `every_default_binding_resolves_to_itself` in `binding.rs`, and "which keys are intercepted and sent to the main window" is
+  held as tables by the `*_key_routing_table` in `global.rs` / `list_view.rs` / `tree_view.rs` / `filter_input.rs` /
+  `command_input.rs` under `handlers/` (#895; only `address_bar.rs` consists mainly of stateful operations such as
+  history traversal, so it has individual tests rather than a table). The pass-through set is
+  covered by `test_f5_is_not_a_navigation_key` and the like in `key_mapping.rs`. When you add a key, add one line to the relevant
+  table.
