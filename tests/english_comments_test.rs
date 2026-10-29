@@ -128,8 +128,9 @@ fn comment_blocks(src: &str) -> Vec<CommentBlock> {
 }
 
 /// The block with its code fences (```` ``` ````) and code spans (`` `…` ``) blanked, line for
-/// line — where Japanese test data may be quoted. A backtick without a partner opens nothing, so a
-/// stray one cannot hide the rest of the block.
+/// line — where Japanese test data may be quoted. As in CommonMark, a run of N backticks opens a
+/// span that only the next run of exactly N closes (so ``` `` a`b `` ``` is one span), and a run
+/// without such a partner opens nothing, so a stray backtick cannot hide the rest of the block.
 fn without_code(block: &str) -> String {
     // Lines inside a fence are dropped; the fence lines themselves too.
     let mut in_fence = false;
@@ -150,28 +151,46 @@ fn without_code(block: &str) -> String {
             }
         })
         .collect();
-    let mut ticks = kept.iter().map(|l| l.matches('`').count()).sum::<usize>();
-    // An odd count leaves the last backtick unpaired; it is read as a plain character.
-    let unpaired = ticks % 2 == 1;
-    let mut in_span = false;
-    let mut out = Vec::new();
-    for line in kept {
-        let mut visible = String::new();
-        for ch in line.chars() {
-            if ch == '`' {
-                ticks -= 1;
-                if !(unpaired && ticks == 0) {
-                    in_span = !in_span;
-                    continue;
-                }
+    let chars: Vec<char> = kept.join("\n").chars().collect();
+    let run_at = |i: usize| chars[i..].iter().take_while(|c| **c == '`').count();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] != '`' {
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        let open = run_at(i);
+        // The next run of the same length closes the span; shorter or longer runs are its content.
+        let mut j = i + open;
+        let close = loop {
+            if j >= chars.len() {
+                break None;
             }
-            if !in_span {
-                visible.push(ch);
+            if chars[j] == '`' {
+                let run = run_at(j);
+                if run == open {
+                    break Some(j + run);
+                }
+                j += run;
+            } else {
+                j += 1;
+            }
+        };
+        match close {
+            Some(end) => {
+                // Blank the span but keep its line breaks, so that line numbers stay true.
+                out.extend(chars[i..end].iter().filter(|c| **c == '\n'));
+                i = end;
+            }
+            None => {
+                out.extend(&chars[i..i + open]);
+                i += open;
             }
         }
-        out.push(visible);
     }
-    out.join("\n")
+    out
 }
 
 /// The source lines of the comments in `src` that contain Japanese outside code spans and fences.
@@ -330,6 +349,7 @@ fn f() {
     /// ```
     /// let p = "資料/決算.xlsx";
     /// ```
+    /// Test input: ``決算資料.xlsx``, and ``a`資料`b`` with single backticks inside.
 }
 "##;
     assert!(
@@ -352,6 +372,8 @@ fn f() {
         ("// it`s 日本語\n", 1),
         // Lines of a block comment are counted one by one.
         ("/* English\n   日本語 */\n", 2),
+        // A run closes only on a run of the same length.
+        ("// ``open` 日本語\n", 1),
         // A blank line ends a run of line comments, and with it any open span.
         ("// `open\n\n// 日本語`\n", 3),
     ] {
