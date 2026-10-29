@@ -1,69 +1,68 @@
-# migemo 辞書の入手
+# Obtaining a migemo Dictionary
 
-[インクリメンタルサーチ](../specs/operations/incremental_search.md#migemoローマ字で日本語ファイル名を検索)を
-ローマ字で日本語ファイル名に当てる機能（#864）は、**辞書ファイルを同梱していない**。
-この文書は、なぜ同梱しないのか・どれを選べばよいのか・どう設定するのかをまとめる。
-
----
-
-## なぜ同梱しないのか
-
-migemo で広く使われている辞書は、いずれも [SKK 辞書](https://github.com/skk-dev/dict)から
-生成されている。SKK 辞書は GPL であり、そこから生成した辞書も GPL を継承する。
-NextFiler は [MIT](../../../LICENSE)（#1511）なので、GPL のデータを配布物へ含めると
-配布物全体が GPL になってしまう。
-
-代わりに、**利用者が置いた辞書を設定で指す**方式にしている。辞書を設定しない間、
-インクリメンタルサーチは従来どおり ASCII 一致（`[incremental_search] match_mode` の方式）で動く（機能が劣化することはない）。
-
-なお、下表の BSD-3-Clause の辞書なら MIT と両立するので、**それを同梱することは
-ライセンス上は可能**。ただし同梱するかどうかは配布サイズと更新への追随の判断になり、
-まだ検討していない。現状はどの辞書も同梱していない。
+The feature that matches Japanese file names with romaji in [incremental search](../specs/operations/incremental_search.md) (the migemo section) (#864) **does not bundle a dictionary file**.
+This document explains why it is not bundled, which one to choose, and how to configure it.
 
 ---
 
-## 辞書の選択肢
+## Why it is not bundled
 
-NextFiler が読むのは**プレーンテキスト形式**の辞書（`migemo-dict`）。1 行 1 読みで、
-タブ区切りに `読み(ひらがな)` と単語が並ぶ。
+The widely used migemo dictionaries are all generated from the [SKK dictionary](https://github.com/skk-dev/dict).
+The SKK dictionary is GPL, and a dictionary generated from it inherits the GPL.
+NextFiler is [MIT](../../../LICENSE) (#1511), so including GPL data in the distribution would make
+the whole distribution GPL.
+
+Instead, the design is that **the user places a dictionary and points to it in the settings**. While no dictionary is set,
+incremental search works as before with ASCII matching (the method of `[incremental_search] match_mode`) (the feature does not degrade).
+
+Note that a dictionary under BSD-3-Clause in the table below is compatible with MIT, so **bundling it is
+possible license-wise**. However, whether to bundle it comes down to a judgment about distribution size and keeping up with updates, and
+we have not yet considered it. At present no dictionary is bundled.
+
+---
+
+## Dictionary choices
+
+What NextFiler reads is a dictionary in **plain text format** (`migemo-dict`). One reading per line, with
+a tab-separated `reading (hiragana)` followed by the words.
 
 ```text
 けっさん	決算
 けっさく	傑作	欠作
 ```
 
-バイナリの `migemo-compact-dict` は読めない。
+The binary `migemo-compact-dict` cannot be read.
 
-| 配布元 | ライセンス | 生成元 | 規模 |
+| Source | License | Generated from | Size |
 | --- | --- | --- | --- |
-| [oguna/yet-another-migemo-dict](https://github.com/oguna/yet-another-migemo-dict) | **BSD-3-Clause** | Mozc の単漢字辞書 + UniDic | 89,177 読み / 2.6MB |
-| [oguna/migemo-dict-latest](https://github.com/oguna/migemo-dict-latest) | **GPL**（SKK 辞書由来） | SKK-JISYO | 160,718 読み / 5.0MB |
-| [C/Migemo](https://github.com/koron/cmigemo) 同梱辞書 | **GPL**（SKK 辞書由来） | SKK-JISYO | — |
+| [oguna/yet-another-migemo-dict](https://github.com/oguna/yet-another-migemo-dict) | **BSD-3-Clause** | Mozc's single-kanji dictionary + UniDic | 89,177 readings / 2.6MB |
+| [oguna/migemo-dict-latest](https://github.com/oguna/migemo-dict-latest) | **GPL** (derived from the SKK dictionary) | SKK-JISYO | 160,718 readings / 5.0MB |
+| The dictionary bundled with [C/Migemo](https://github.com/koron/cmigemo) | **GPL** (derived from the SKK dictionary) | SKK-JISYO | — |
 
-どちらもリリースの `migemo-dict.zip` を展開すると `migemo-dict` が出てくる。
+For both of the first two, extracting `migemo-dict.zip` from the release gives `migemo-dict`.
 
-**選び方の目安**:
+**Guidelines for choosing**:
 
-- 自分の環境で使うだけなら、語彙の広い GPL 版のほうが当たりはよい。
-- 単漢字辞書（BSD 版）は 1 つの漢字に多くの読みが登録されているため、**ノイズが増える**
-  ことがある。たとえば「決」は「しゃく」の読みでも引ける（Mozc の単漢字データにそう入って
-  いるため）ので、`sya` と打って「決算資料.xlsx」に当たることがある。これは NextFiler の
-  実装ではなく辞書データの性質。
-- どちらの版も「けっさん → 決算」は引ける。
-
----
-
-## 文字エンコーディング
-
-読み込み時に UTF-8 → CP932 → EUC-JP の順で試し、置換の起きなかったものを採る
-（C/Migemo は 3 種類のエンコーディングで辞書を配っているため）。上記 2 つの配布物は
-どちらも UTF-8 なので、通常は意識しなくてよい。
+- If you are using it only in your own environment, the GPL version with the broader vocabulary gives better hits.
+- The single-kanji dictionary (the BSD version) registers many readings for one kanji, so **noise can increase**.
+  For example, the kanji `決` (*ketsu*, "decide") can also be looked up by the reading `しゃく` (*shaku*) (because Mozc's single-kanji data
+  includes it), so typing `sya` can match a file named `決算資料.xlsx` (*kessan shiryō*, "settlement documents"). This is not NextFiler's
+  implementation but a property of the dictionary data.
+- With either version, the reading `けっさん` (*kessan*) looks up the word `決算` (*kessan*, "settlement").
 
 ---
 
-## 設定
+## Character encoding
 
-設定ダイアログの「検索 > インクリメンタルサーチ」、または `config.toml`:
+At load time it tries UTF-8 → CP932 → EUC-JP in that order and takes the first one in which no replacement occurred
+(because C/Migemo distributes its dictionary in three kinds of encoding). Both of the above two distributions
+are UTF-8, so normally you do not need to be aware of this.
+
+---
+
+## Settings
+
+"Search > Incremental Search" in the settings dialog, or `config.toml`:
 
 ```toml
 [migemo]
@@ -71,24 +70,23 @@ enabled = true
 dict_path = 'C:\tools\migemo\migemo-dict'
 ```
 
-パスは**リテラル文字列（`'…'`）で書く**。`"…"` にすると `\t` 等がエスケープとして解釈され、
-TOML として壊れて設定全体が既定へ戻る。
+**Write the path as a literal string (`'…'`).** With `"…"`, `\t` and the like are interpreted as escapes,
+the TOML breaks, and the whole configuration falls back to the defaults.
 
-設定ダイアログには辞書の読み込み結果（読みの件数、または失敗の理由）が表示される。
-パスを間違えても検索は黙って従来動作へ落ちるので、効いていないと思ったらここを見る。
+The settings dialog shows the result of loading the dictionary (the number of readings, or the reason for a failure).
+Even with a wrong path, search silently falls back to the previous behavior, so if you think it is not taking effect, look here.
 
-詳細な設定項目は [設定仕様 1.10](../specs/operations/configuration.md#110-migemomigemo) を参照。
+For the detailed setting items, see [Settings specification 1.10](../specs/operations/configuration.md) (the migemo section).
 
 ---
 
-## 辞書を更新するとき
+## When updating the dictionary
 
-| 状況 | 読み直しの起こし方 |
+| Situation | How to trigger a reload |
 | --- | --- |
-| 別のパスへ置いた | 設定ダイアログでパスを変えて OK |
-| 前回の読み込みが**失敗**していた（置き忘れ・パスの誤りを直した） | 設定ダイアログで OK（パスは変えなくてよい） |
-| 同じパスの辞書の**中身だけ**を差し替えた | アプリを再起動する |
+| It was placed at a different path | Change the path in the settings dialog and press OK |
+| The previous load had **failed** (you fixed a forgotten placement or a wrong path) | Press OK in the settings dialog (the path need not be changed) |
+| Only the **contents** of the dictionary at the same path were replaced | Restart the app |
 
-3 つ目だけ OK で反映されないのは、同じパスを指したまま OK されるたびに数 MB を読み直さない
-ようにしているため（設定ダイアログは migemo と無関係な変更でも OK される）。
-
+Only the third is not reflected by OK because it avoids rereading several MB every time OK is pressed while still pointing at the same path
+(the settings dialog is OK'd even for changes unrelated to migemo).

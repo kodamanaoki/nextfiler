@@ -1,96 +1,96 @@
-# UI スレッドの停止時間を計測する
+# Measuring UI Thread Stall Time
 
-NextFiler は Win32 ネイティブの単一 UI スレッドで動く。ウィンドウプロシージャの中で
-時間のかかる処理を呼ぶと、その間アプリは操作を一切受け付けない。とくに**ファイルシステム
-API はネットワークドライブで数十秒返らないことがある**ため、UI スレッドから同期で呼んで
-いないかは実測で確かめる必要がある。
+NextFiler runs on a single native Win32 UI thread. If you call a time-consuming operation inside the window procedure,
+the app accepts no input at all for that time. In particular, **file system
+APIs can fail to return for tens of seconds on a network drive**, so whether anything is called
+synchronously from the UI thread must be confirmed by measurement.
 
-このページはその計測手順（#1198 で確立）をまとめる。
+This page summarizes that measurement procedure (established in #1198).
 
-## 何を測るか
+## What is measured
 
-メインウィンドウへ `SendMessageTimeoutW(WM_NULL)` を一定間隔で投げ、返るまでの時間を測る。
-`WM_NULL` はウィンドウプロシージャが何もしないメッセージなので、往復にかかった時間は
-そのまま**「UI スレッドが他の仕事で塞がっていた時間」**になる。
+It sends `SendMessageTimeoutW(WM_NULL)` to the main window at a fixed interval and measures the time until it returns.
+`WM_NULL` is a message for which the window procedure does nothing, so the time the round trip takes is
+directly **"the time the UI thread was blocked by other work"**.
 
-スクリプトは [`tools/measure_ui_stall.ps1`](../../../tools/measure_ui_stall.ps1)。
+The script is [`tools/measure_ui_stall.ps1`](../../../tools/measure_ui_stall.ps1).
 
 ```powershell
 pwsh -NoProfile -File tools/measure_ui_stall.ps1 -StartPath L:\pic
 ```
 
-主なパラメーター:
+The main parameters:
 
-| | 既定 | 意味 |
+| | Default | Meaning |
 | --- | --- | --- |
-| `-Exe` | `target/debug/nextfiler.exe` | 計測対象の実行ファイル |
-| `-StartPath` | （なし） | 起動時に開くフォルダー |
-| `-DurationSec` | 60 | ウィンドウが出てから計測を続ける秒数 |
-| `-IntervalMs` | 120 | ping の間隔 |
-| `-TimeoutMs` | 4000 | これを超えた ping を「返らなかった」と数える |
-| `-AttachPid` | （なし） | 既に起動しているプロセスへ接続する（起動も終了もしない） |
-| `-Csv` | （なし） | 各サンプルの書き出し先 |
+| `-Exe` | `target/debug/nextfiler.exe` | The executable to measure |
+| `-StartPath` | (none) | The folder to open at startup |
+| `-DurationSec` | 60 | The number of seconds to keep measuring after the window appears |
+| `-IntervalMs` | 120 | The interval between pings |
+| `-TimeoutMs` | 4000 | A ping that exceeds this is counted as "did not return" |
+| `-AttachPid` | (none) | Attach to an already running process (it neither starts nor terminates it) |
+| `-Csv` | (none) | Where to write each sample |
 
-出力される `worst rtt (ms)` が最悪の停止時間、`stalls >= 4000ms` が返らなかった回数、
-`stall at (s)` がその時刻。`window_shown_ms` は起動からウィンドウが出るまでの時間。
+In the output, `worst rtt (ms)` is the worst stall time, `stalls >= 4000ms` is the number of times it did not return, and
+`stall at (s)` is the time of that. `window_shown_ms` is the time from startup until the window appears.
 
-## 落とし穴
+## Pitfalls
 
-### `SMTO_ABORTIFHUNG` を付けない
+### Do not add `SMTO_ABORTIFHUNG`
 
-`SendMessageTimeoutW` の `fuFlags` に `SMTO_ABORTIFHUNG` を付けると、「ハングしている」と
-判断された時点で早期に返る。**測りたいものが測れなくなる**ので `SMTO_NORMAL`（0）を使う。
+If you add `SMTO_ABORTIFHUNG` to the `fuFlags` of `SendMessageTimeoutW`, it returns early once the window is judged to be
+"hung". **It makes what you want to measure unmeasurable**, so use `SMTO_NORMAL` (0).
 
-### 単一インスタンス IPC による汚染
+### Contamination by single-instance IPC
 
-NextFiler はユーザーごとに 1 インスタンスしか動かない（#487、パイプ
-`\\.\pipe\nextfiler-<user>`）。他セッションの NextFiler が動いていると、こちらの起動は
-引数を先行インスタンスへ転送して即座に終了する。その結果「窓が出ない」「別プロセスの窓を
-測る」が起きる。
+NextFiler runs only one instance per user (#487, the pipe
+`\\.\pipe\nextfiler-<user>`). If another session's NextFiler is running, our launch forwards its
+arguments to the earlier instance and exits immediately. As a result "the window does not appear" or "the window of a different process is
+measured" happens.
 
-スクリプトは起動前に他インスタンスの有無を確かめ、**毎サンプルでも数え直して**
-`contaminated` として報告する。ここが 0 でない計測結果は信用しない。
+The script checks for other instances before launching, **recounts them at every sample too**, and
+reports it as `contaminated`. Do not trust a measurement result where this is not 0.
 
-### 起動時間は A/B の判別材料にならない
+### Startup time is not a basis for A/B discrimination
 
-`window_shown_ms` は同じバイナリでも 593ms〜20 秒超まで暴れる。原因が「起動時に
-ネットワークへ同期で問い合わせているか」そのものなので、**傾向としては読めるが 1 回の値で
-優劣を決めてはいけない**。判定には停止回数と最悪 rtt を使う。
+`window_shown_ms` swings from 593ms to over 20 seconds even for the same binary. The cause is precisely whether it "queries the network
+synchronously at startup", so **it can be read as a trend, but you must not decide which is better
+from a single value**. Use the number of stalls and the worst rtt for the decision.
 
-### 設定はバイナリの隣から読まれる
+### Settings are read from next to the binary
 
-`config.toml` は実行ファイルと同じディレクトリから読まれる。前回のタブが復元されて
-`-StartPath` の場所が表示されないことがあるので、A/B では**バイナリごと専用ディレクトリへ
-置いて設定を分離する**か、事前に `config.toml` を消す。
+`config.toml` is read from the same directory as the executable. The previous tabs may be restored and
+the `-StartPath` location may not be shown, so for A/B, either **place each binary in its own directory to
+separate the settings**, or delete `config.toml` beforehand.
 
-## 対照を取る
+## Take a control
 
-停止がネットワーク I/O 由来かどうかは、同じ計測をローカル固定ディスクで行えば分かる。
+Whether a stall comes from network I/O can be found out by doing the same measurement on a local fixed disk.
 
 ```powershell
 pwsh -NoProfile -File tools/measure_ui_stall.ps1 -StartPath C:\Windows -DurationSec 30
 ```
 
-#1198 の実測では `C:\Windows` は 187 サンプルで最悪 14.5ms・停止 0 回だった。
+In the measurement of #1198, `C:\Windows` had a worst of 14.5ms over 187 samples and 0 stalls.
 
-## 実測例（#1198）
+## Measurement example (#1198)
 
-マップネットワークドライブ `L:`（`\\NAS\Share`）を表示した状態で 60 秒。
-順序による偏りを消すため 2 ラウンドで順番を入れ替えている。汚染はすべて 0 件。
+60 seconds with the mapped network drive `L:` (`\\NAS\Share`) displayed.
+To remove the bias from ordering, the order was swapped across two rounds. Contamination was 0 in every case.
 
-| ラウンド | バイナリ | ウィンドウ表示まで | 最悪 rtt | 4 秒超の停止 |
+| Round | Binary | Until the window is shown | Worst rtt | Stalls over 4 seconds |
 | --- | --- | --- | --- | --- |
-| 1 | 修正前 | 20,017ms | 4,014ms | **7 回** |
-| 1 | 修正後 | 5,586ms | 15.6ms | 0 回 |
-| 2 | 修正後 | 593ms | 16.9ms | 0 回 |
-| 2 | 修正前 | 10,074ms | 4,013ms | **14 回** |
+| 1 | Before the fix | 20,017ms | 4,014ms | **7 times** |
+| 1 | After the fix | 5,586ms | 15.6ms | 0 times |
+| 2 | After the fix | 593ms | 16.9ms | 0 times |
+| 2 | Before the fix | 10,074ms | 4,013ms | **14 times** |
 
-原因は 1 秒周期の存在確認タイマー（#552）が UI スレッドで `Path::exists()` を呼んでいた
-こと。`Path::exists()` は `std::fs::metadata` ＝ `CreateFileW` でハンドルを開くため SMB では
-実 I/O になる。同じ `L:\pic` へ 1 秒間隔で 25 回叩いたスタンドアロン計測では、通常 2〜3ms の
-ところ **13.5s / 20.4s / 27.3s / 47.6s** と周期的にブロックした（`GetFileAttributesW` は
-全サンプル 1ms 未満）。
+The cause was that the existence-check timer with a 1-second period (#552) called `Path::exists()` on the UI thread.
+`Path::exists()` opens a handle via `std::fs::metadata` = `CreateFileW`, so on SMB it becomes
+real I/O. In a standalone measurement that hit the same `L:\pic` 25 times at 1-second intervals, where it normally takes 2 to 3ms,
+it blocked periodically at **13.5s / 20.4s / 27.3s / 47.6s** (`GetFileAttributesW` was
+under 1ms in every sample).
 
-**教訓: ファイルシステム API が速いかどうかは、対象がネットワーク越しになりうる限り
-仮定してはいけない。** 同種の実測は #881（`GetDiskFreeSpaceExW` が接続中コールドの NAS で
-5,841ms）でも出ている。
+**Lesson: do not assume whether a file system API is fast, as long as the target can be over a network.**
+The same kind of measurement also appeared in #881 (`GetDiskFreeSpaceExW` took
+5,841ms on a NAS that was cold at connection time).

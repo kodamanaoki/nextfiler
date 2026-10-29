@@ -575,10 +575,10 @@ authentication, VirtualPath, the tree, and so on.
 >   (the "S3 / S3-compatible mapping" in [`filesystem_requirements.md`](filesystem_requirements.md)).
 > - **WebDAV (#870)**: It is HTTP, but with `PROPFIND` XML multistatus and path-based operations, and the structure does not fit `CloudProvider`, which is REST-JSON +
 >   cursor paging. It was not put on any of the three foundations, and `FileSystem` was
->   implemented directly ([`filesystem_requirements.md`](filesystem_requirements.md) (the WebDAV (#870) mapping section)).
+>   implemented directly ([`filesystem_requirements.md`](filesystem_requirements.md#webdav-870-mapping)).
 > - **Seafile (#2537)**: It is REST-JSON but not OAuth; it is a scheme that obtains an
 >   API token from username + password (+ two-step verification), and it too was implemented directly
->   ([`filesystem_requirements.md`](filesystem_requirements.md) (the Seafile (#2537) mapping section)).
+>   ([`filesystem_requirements.md`](filesystem_requirements.md#seafile-2537-mapping)).
 > - **iCloud Drive (#408, study closed)**: There is **no public API** that third parties can use
 >   (WebDAV / FTP are not public, CloudKit is limited to the developer's own container, and `icloud.com`'s web services
 >   are reverse-engineered and break whenever Apple changes them). The synced folder of iCloud for Windows
