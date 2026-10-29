@@ -1,604 +1,649 @@
-# キーボードショートカット
+# Keyboard Shortcuts
 
-NextFiler はキーボードだけで操作できるように作られています。ここでは**購入時の状態＝既定の
-割り当て**を紹介します。
+NextFiler is built so that you can operate it with the keyboard alone. This page introduces the
+**out-of-the-box state, that is, the default key bindings**.
 
-> **アプリの中でも `F1` で一覧を開けます。** そちらは実際に使われている割り当てをそのまま
-> 表示するので、キーを変更したあとはそちらが正確です（`Esc` で閉じます）。
+> **You can also open the list inside the app with `F1`.** That list shows the assignments actually
+> in use as they are, so after you change a key it is the accurate one (close it with `Esc`).
 
-キーを覚えていない操作は、**`:` でコマンドパレット**を開き、名前の一部を打てば実行できます。
+For an operation whose key you do not remember, open the **command palette with `:`** and type part
+of its name to run it.
 
-## 移動する
+## Moving
 
-| キー | できること |
+| Key | What it does |
 | :--- | :--- |
-| `↑` `↓` | カーソルを上下へ動かす（設定で、端から反対の端へ回るようにもできます） |
-| `Enter` | 開く（フォルダーなら中へ入る。ファイルなら実行する） |
-| `Backspace` | 一つ上のフォルダーへ戻る（設定で、それ以上さかのぼれない場所からドライブの一覧へ移るようにもできます） |
-| `←` / `→` | 設定をオンにすると、左のペインでは `←`・右のペインでは `→` で一つ上のフォルダーへ戻る（詳細表示でグループ表示していないとき） |
-| `\` | いま居るドライブのいちばん上へ |
-| `Ctrl+←` / `Ctrl+→` | 隣のドライブへ移る（ドライブレター順。端まで行くと反対の端へ回る） |
-| `Alt+←` / `Alt+→` | 表示した場所の履歴を戻る / 進む（マウスの戻る・進むボタンと同じ） |
-| `Alt+↓` | 表示した場所の履歴を一覧で開き、選んだ場所へ直接移動する（`1`〜`9` のキーで即決。現在の場所にはチェック印） |
-| `L` | 場所を指定して移動する |
-| `Ctrl+L` | アドレスバーへ移ってパスを直接打つ（`Tab` で巡回しても着きます。アドレスバーに居るときは何も変わりません） |
-| `Ctrl+B` | 登録フォルダー（ブックマーク）の一覧から選んで移動する |
-| `F5` | 表示を最新の状態に読み直す |
-| `Ctrl+Home` / `Ctrl+End` | カーソルを一覧のいちばん上 / いちばん下へ移す（印は変わりません。ツリーでは最初 / 最後のフォルダーへ） |
-| `Tab` / `Shift+Tab` | 操作する場所を順に切り替える（アドレスバー → コマンドバー → フォルダーバー（表示中のみ） → ツリー → 左 → 右） |
-| `F6` | 反対側のペインへ移る（2 画面のとき。場所は変えず、操作する側だけを切り替えます。アドレスバーに入力中でも効きます） |
+| `↑` `↓` | Moves the cursor up and down (a setting can make it wrap from one end to the other) |
+| `Enter` | Opens (enters a folder; runs a file) |
+| `Backspace` | Goes back to the parent folder (a setting can make it move to the list of drives from a place where you cannot go up any further) |
+| `←` / `→` | With the setting turned on, goes up to the parent folder with `←` in the left pane and `→` in the right pane (in details view when groups are not shown) |
+| `\` | To the top of the current drive |
+| `Ctrl+←` / `Ctrl+→` | Moves to the adjacent drive (in drive letter order; going past the end wraps to the other end) |
+| `Alt+←` / `Alt+→` | Goes back / forward in the history of places shown (the same as the mouse back / forward buttons) |
+| `Alt+↓` | Opens the history of places shown as a list and moves directly to the one you choose (decide instantly with the `1` to `9` keys; the current place has a check mark) |
+| `L` | Moves to a place you specify |
+| `Ctrl+L` | Moves to the address bar so you can type a path directly (you also get there by cycling with `Tab`; nothing changes when you are already in the address bar) |
+| `Ctrl+B` | Chooses from the list of bookmarks and moves there |
+| `F5` | Reloads the display to the latest state |
+| `Ctrl+Home` / `Ctrl+End` | Moves the cursor to the very top / bottom of the list (marks do not change; in the tree, to the first / last folder) |
+| `Tab` / `Shift+Tab` | Switches the place being operated in order (address bar → command bar → folder bar (only while shown) → tree → left → right) |
+| `F6` | Moves to the opposite pane (when in dual pane; it does not change the place, only the side being operated. It works even while typing in the address bar) |
 
-### アドレスバーにパスを打っているとき
+### While typing a path in the address bar
 
-`C:\Win` のように途中まで打つと、その場所にあるフォルダーの候補が下に開きます（1 文字なら
-先頭が一致するもの、2 文字以上なら名前の途中に含むものも出ます）。候補が開いている間だけ、
-次のキーの働きが変わります。
+If you type part of a path such as `C:\Win`, candidates for the folders in that place open below (for
+1 character, those that start with it; for 2 or more characters, those that contain it in the middle
+of the name also appear). Only while the candidates are open, the following keys behave differently.
 
-| キー | できること |
+| Key | What it does |
 | --- | --- |
-| `↓` / `↑` | 候補を選ぶ（選んだだけでは移動しません） |
-| `Enter` | 選んだ候補の場所へ移動する |
-| `Tab` | 選んだ候補（選んでいなければいちばん上）を入力し、続けてその中のフォルダーの候補を出す |
-| `Esc` | 候補だけを閉じる（もう一度押すと入力をやめます） |
+| `↓` / `↑` | Chooses a candidate (choosing alone does not move there) |
+| `Enter` | Moves to the place of the chosen candidate |
+| `Tab` | Enters the chosen candidate (the top one if none is chosen) and then shows candidates for the folders inside it |
+| `Esc` | Closes only the candidates (press again to leave the input) |
 
-候補が閉じているときは、`↑` で移動の履歴、`↓` で登録フォルダーを順に入れられます（これまでと
-同じです）。Google Drive・Box・圧縮ファイルの中では候補は出ません。
+While the candidates are closed, `↑` fills in the history of places and `↓` the bookmarks, in order
+(as before). No candidates appear in Google Drive, Box or inside archives.
 
-入力欄の中では `Ctrl+Backspace` で、直前のパスの区切り（`\` や `/`）までの 1 区画をまとめて
-消せます。
+In the input field, `Ctrl+Backspace` deletes one segment at a time back to the previous path
+separator (`\` or `/`).
 
-### 移動先・宛先を入力するダイアログでも同じ補完が効く
+### The same completion works in dialogs where you enter a destination
 
-「場所を指定して移動する」（`L`）や、コピー・移動・展開・リンク作成の宛先を打つダイアログでも、
-上と同じ補完が使えます。キーの働きもほぼ同じですが、次の 2 点だけ違います。
+The same completion can be used in the "move to a place you specify" dialog (`L`) and in the dialogs
+where you type the destination of a copy, move, extract or link creation. The keys behave almost the
+same, with only these two differences.
 
-- `Enter` は選んだ候補の場所でそのままダイアログを確定します（＝ OK を押したのと同じ）。
-- `Esc` はまず候補だけを閉じます。もう一度押すとダイアログ自体を閉じます。
+- `Enter` confirms the dialog right away with the place of the chosen candidate (the same as pressing
+  OK).
+- `Esc` first closes only the candidates. Press it again to close the dialog itself.
 
-対象外（Google Drive・Box・圧縮ファイルの中では候補が出ない）もアドレスバーと同じです。
+The exceptions (no candidates in Google Drive, Box or inside archives) are the same as in the address
+bar.
 
-## 探す
+## Searching
 
-| キー | できること |
+| Key | What it does |
 | :--- | :--- |
-| `/` | 表示中の一覧をその場で絞り込む（`Enter` で絞り込んだまま一覧へ戻る、`Esc` で解除）。ツリーを操作しているときはツリーを絞り込む（[ツリーで使うキー](#左のフォルダーツリーで使うキー)） |
-| `Shift+Enter`（絞り込み入力中） | 今の絞り込み語を保持する（入力を空にして押すと解除）。保持中はフォルダーを移っても同じ絞り込みが効き続ける。保持中はフォルダーを絞り込みから外して常に表示する（入力中は従来どおりフォルダーも絞られる）。保持を解くのはモード無しの `Esc` |
-| `S` / `Ctrl+F` | 検索する。結果はフォルダーのように開いて操作できる |
-| `:` | コマンドパレット。操作を名前で探して実行する |
-| `F1` | ショートカット一覧をアプリ内で開く（`Esc` で閉じる。実際に使われている割り当てを表示します） |
-| `Shift` + 英字 | 打った文字で始まる項目へ飛ぶ（同じキーを続けて押すと次の項目へ）。`Shift` は別の修飾キーに変えられます（[項目へ飛ぶ検索の修飾キーを変える](#項目へ飛ぶ検索の修飾キーを変える)）。検索の途中で使えるキーは[項目へ飛ぶ検索の途中でできること](#項目へ飛ぶ検索の途中でできること) |
-| `Ctrl+Shift` + 英字 | 同上。前の項目へ戻る |
+| `/` | Narrows the current list in place (`Enter` returns to the list keeping the filter, `Esc` clears it). While you are operating the tree, it narrows the tree ([Keys used in the folder tree](#keys-used-in-the-folder-tree-on-the-left)) |
+| `Shift+Enter` (while typing a filter) | Holds the current filter term (press it with the input empty to clear it). While held, the same filter keeps applying when you move to other folders. While held, folders are exempt from the filter and always shown (while typing, folders are filtered as before). The way to release the hold is a mode-less `Esc` |
+| `S` / `Ctrl+F` | Searches. The results can be opened and operated like a folder |
+| `:` | Command palette. Finds an operation by name and runs it |
+| `F1` | Opens the list of shortcuts inside the app (close it with `Esc`. It shows the assignments actually in use) |
+| `Shift` + letter | Jumps to the item that starts with the typed letter (press the same key repeatedly to go to the next item). `Shift` can be changed to another modifier key ([Changing the modifier key of jump-to-item search](#changing-the-modifier-key-of-jump-to-item-search)). The keys you can use during a search are in [What you can do during jump-to-item search](#what-you-can-do-during-jump-to-item-search) |
+| `Ctrl+Shift` + letter | Same as above. Goes back to the previous item |
 
-## 選ぶ・印を付ける
+## Selecting and marking
 
-複数のファイルをまとめて操作するときは、先に印（マーク）を付けます。
+When you operate on several files at once, mark them first.
 
-| キー | できること |
+| Key | What it does |
 | :--- | :--- |
-| `Space` | カーソル位置の項目の印を付ける / 外す |
-| `Shift+↑` / `↓` / `End` / `PageUp` / `PageDown` | カーソルを動かしながら、通った範囲に印を付ける。押し始める前に付けていた印は残り、引き返すと範囲から外れた項目は押し始める前の状態に戻る（グリッド表示では `Shift+←` / `→` も同じ） |
-| `Ctrl+Shift+Home` / `Ctrl+Shift+End` | いちばん上 / いちばん下まで、通った範囲に印を付けながらカーソルを移す（付け方は上の行と同じ） |
-| `Home` | すべてに印を付ける / すべて外す |
-| `Ctrl+A` | 一覧のすべての項目を選ぶ（一覧専用。ツリーでは何も起きません） |
-| `Shift+Home` | 印を反転する |
-| `G` | ワイルドカード（`*.txt` など）で指定して印を付ける |
+| `Space` | Marks / unmarks the item at the cursor |
+| `Shift+↑` / `↓` / `End` / `PageUp` / `PageDown` | Moves the cursor while marking the range it passes. Marks you had before you started pressing stay, and when you turn back, items that left the range return to their state from before you started pressing (in grid view, `Shift+←` / `→` do the same) |
+| `Ctrl+Shift+Home` / `Ctrl+Shift+End` | Moves the cursor to the very top / bottom while marking the range it passes (marked the same way as the row above) |
+| `Home` | Marks all / unmarks all |
+| `Ctrl+A` | Selects all items in the list (list only; nothing happens in the tree) |
+| `Shift+Home` | Inverts the marks |
+| `G` | Marks by specifying a wildcard (such as `*.txt`) |
 
-## ファイルを操作する
+## Operating on files
 
-| キー | できること |
+| Key | What it does |
 | :--- | :--- |
-| `C` | コピー |
-| `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | クリップボードへコピー / 切り取り / 貼り付け（コピーと切り取りはツリーでは選んでいるフォルダーが対象。貼り付け先は操作中のペインの今の場所） |
-| `M` | 移動 |
-| `Ctrl+K` / `Ctrl+M` | 登録フォルダーから宛先を選んでコピー / 移動 |
-| `B` | 同じ場所へ複製 |
-| `D` または `Delete` | 削除（ごみ箱へ送る。取り消しで戻せます） |
-| `Ctrl+D` または `Shift+Delete` | 完全に削除（ごみ箱を経由しません。取り消せません） |
-| `R` | 名前を変える（複数選んでいるときは一括リネーム） |
-| `F2` | 一覧の中でその場で名前を書き換える |
-| `K` | 新しいフォルダーを作る |
-| `N` | 新しいファイルを作る |
-| `P` | 圧縮する |
-| `U` | 展開する |
-| `A` | 属性を変える |
-| `T` | 日時を変える |
-| `I` | プロパティを表示する |
-| `Ctrl+Z` / `Ctrl+Y` | 直前の操作を取り消す / 取り消しをやり直す（編集メニューやコマンドパレットの `undo` / `redo` からも実行できます） |
+| `C` | Copy |
+| `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | Copy / cut / paste with the clipboard (copy and cut apply to the selected folder in the tree. The paste destination is the current place of the pane being operated) |
+| `M` | Move |
+| `Ctrl+K` / `Ctrl+M` | Choose a destination from the bookmarks and copy / move |
+| `B` | Duplicate in the same place |
+| `D` or `Delete` | Delete (sends to the Recycle Bin. It can be restored with Undo) |
+| `Ctrl+D` or `Shift+Delete` | Permanently delete (does not go through the Recycle Bin. It cannot be undone) |
+| `R` | Rename (batch rename when several are selected) |
+| `F2` | Rename in place inside the list |
+| `K` | Create a new folder |
+| `N` | Create a new file |
+| `P` | Compress |
+| `U` | Extract |
+| `A` | Change attributes |
+| `T` | Change dates and times |
+| `I` | Show properties |
+| `Ctrl+Z` / `Ctrl+Y` | Undo the last operation / redo what was undone (you can also run them from the Edit menu or from `undo` / `redo` in the command palette) |
 
-アドレスバーや入力欄、プレビューの本文に居るときは、`Ctrl+C` / `Ctrl+X` / `Ctrl+V` / `Ctrl+A` は
-その欄の文字に対する操作になります（上の一覧の動きにはなりません）。
+While you are in the address bar, an input field or the body of the preview, `Ctrl+C` / `Ctrl+X` /
+`Ctrl+V` / `Ctrl+A` act on the text in that field (they do not do what the list above says).
 
-ごみ箱を開いているときは、`D` / `Delete` も**完全に削除**になります。すでにごみ箱にあるものを
-ごみ箱へ送ることはできないためで、確認は Windows 自身が出します。名前の変更はごみ箱の中では
-できません。
+While the Recycle Bin is open, `D` / `Delete` also **permanently delete**. This is because an item
+already in the Recycle Bin cannot be sent to the Recycle Bin, and Windows itself shows the
+confirmation. Renaming is not possible inside the Recycle Bin.
 
-### 名前を変えるダイアログの中で
+### In the rename dialog
 
-`R` で開く名前の入力欄では、元の名前の一部を貼り付けられます（カーソルの位置へ入ります）。
+In the name input field opened with `R`, you can paste part of the original name (it goes in at the
+cursor position).
 
-| キー | できること |
+| Key | What it does |
 | :--- | :--- |
-| `Alt+F` | 元の名前全体を貼り付ける |
-| `Alt+W` | 元の名前の拡張子以外を貼り付ける |
-| `Alt+E` | 元の名前の拡張子だけを貼り付ける（`.` は付きません） |
+| `Alt+F` | Pastes the whole original name |
+| `Alt+W` | Pastes the original name without the extension |
+| `Alt+E` | Pastes only the extension of the original name (no `.` is added) |
 
-左下の「補助」ボタン（`Alt+A`）からは、上の 3 つに加えて次の操作ができます。
+From the "Assist..." button at the lower left (`Alt+A`), in addition to the three above you can do
+the following.
 
-- 今日の日付（`2026-10-17`）や今の日時（`20261017_153000`）を挿入する。書式は一括リネームの
-  日時の差し込みと同じです。
-- 「 - コピー」「 - Copy」「 (2)」「~1」など、複製や名前の衝突で付いた語尾を取り除く
-  （`(2023)` のような 4 桁以上の番号は残します）。
-- 名前の先頭 / 末尾の数字を、隣の区切り（空白・`_`・`-`・`.`）ごと取り除く。
+- Insert today's date (`2026-10-17`) or the current date and time (`20261017_153000`). The format is
+  the same as the date and time insertion of batch rename.
+- Remove suffixes added by duplicating or a name collision, such as " - Copy" (including the
+  localized form Windows adds in a Japanese environment), " (2)" and "~1" (numbers of 4 or more digits, like `(2023)`, are kept).
+- Remove the digits at the start / end of the name together with the adjacent separator (space, `_`,
+  `-`, `.`).
 
-取り除く操作は拡張子には触れません。開いた直後（名前全体が選ばれたまま、まだ何も打っていない）に
-挿入しても名前は消えず、拡張子の手前に入ります。どの操作も `Ctrl+Z` で元に戻せます。
+The removing operations do not touch the extension. If you insert right after opening (with the whole
+name still selected and nothing typed yet), the name is not erased and the text goes in before the
+extension. Every operation can be undone with `Ctrl+Z`.
 
-## 開く・外部のアプリへ渡す
+## Opening and handing off to external apps
 
-| キー | できること |
+| Key | What it does |
 | :--- | :--- |
-| `Enter` | 関連付けられたアプリで開く |
-| `E` | 編集用のアプリで開く |
-| `V` | 設定に登録した閲覧用アプリで開く（[設定](configuration.md#閲覧用アプリビューアー)） |
-| `X` | ファイル名を打って実行する |
-| `Ctrl+U` | 設定に登録した外部コマンドを選んで実行する（[設定](configuration.md#外部コマンドの登録)） |
-| `Shift+F4` | いま見ているフォルダーでターミナルを開く（ローカルのフォルダーのみ） |
+| `Enter` | Opens with the associated app |
+| `E` | Opens with the app for editing |
+| `V` | Opens with the viewer app registered in the settings ([Settings](configuration.md#viewing-app-viewer)) |
+| `X` | Runs after you type a file name |
+| `Ctrl+U` | Chooses and runs an external command registered in the settings ([Settings](configuration.md#registering-external-commands)) |
+| `Shift+F4` | Opens a terminal in the folder you are viewing (local folders only) |
 
-## 画面の見せ方を変える
+## Changing how things are displayed
 
-| キー | できること |
+| Key | What it does |
 | :--- | :--- |
-| `1` | 1 画面表示（「表示」メニューからも切り替えられます） |
-| `2` | 2 画面表示（左右に並べる。「表示」メニューからも切り替えられます） |
-| `3` | 左のフォルダーツリーの表示 / 非表示 |
-| `F3` | プレビューの表示 / 非表示（詳細タブを映しているときはプレビュータブへ切り替え） |
-| `Ctrl` + マウスホイール | アイコンの大きさを段階的に変える（詳細 → 中 → 大 → 特大） |
-| `O` | 反対側のペインを、いま見ている場所と同じにする（2 画面のとき） |
-| `Ctrl+O` | いま見ているペインを、反対側と同じ場所にする（2 画面のとき） |
-| `←` / `→` | グループを折りたたむ / 展開する（一覧をグループ分けして表示しているとき） |
+| `1` | Single-pane display (you can also switch from the *View* menu) |
+| `2` | Dual-pane display (side by side; you can also switch from the *View* menu) |
+| `3` | Shows / hides the folder tree on the left |
+| `F3` | Shows / hides the preview (when the Details tab is showing, switches to the Preview tab) |
+| `Ctrl` + mouse wheel | Changes the icon size in steps (details → medium → large → extra large) |
+| `O` | Makes the opposite pane the same place as the one you are viewing (in dual pane) |
+| `Ctrl+O` | Makes the pane you are viewing the same place as the opposite one (in dual pane) |
+| `←` / `→` | Collapses / expands a group (when the list is displayed in groups) |
 
-### 詳細ペイン
+### Details pane
 
-プレビューペインの上端の［詳細］タブを押すか、「表示」メニューの「詳細ペイン」で、選んだ項目の
-名前・場所・サイズ・日時・属性、写真の撮影日時や音楽のアーティストなどと、付いているタグを
-いつも横に表示しておけます。既定のキーはありません（`[keybindings]` でコマンド `toggle-info-pane`
-に割り当てられます）。タグをクリックするとそのタグの付いた項目の一覧へ移動し、「×」で外し、
-「＋」で付けられます。
+With the *Details* tab at the top of the Preview Pane, or *View > Details Pane*, you can keep showing
+at the side the name, location, size, dates and times and attributes of the selected item, the date
+taken of a photo or the artist of a piece of music, and the tags attached. There is no default key
+(you can assign the command `toggle-info-pane` in `[keybindings]`). Click a tag to move to the list
+of items with that tag, remove it with "×", and add one with "+".
 
-タグはキーボードでも操作できます。`Tab` で詳細ペインへフォーカスを移すと、選んでいるタグに太い枠が
-付きます。
+Tags can also be operated from the keyboard. When you move focus to the details pane with `Tab`, the
+selected tag gets a thick frame.
 
-| キー | できること |
+| Key | What it does |
 | :--- | :--- |
-| `←` / `→` | 前 / 次のタグを選ぶ（末尾は「＋」） |
-| `Home` / `End` | 先頭のタグ / 「＋」を選ぶ |
-| `Enter` | 選んだタグの付いた項目の一覧へ移動する。「＋」ならタグを付けるメニューを開く |
-| `Delete` | 選んだタグを外す（「×」が出ているタグだけ） |
+| `←` / `→` | Selects the previous / next tag (the end is "+") |
+| `Home` / `End` | Selects the first tag / "+" |
+| `Enter` | Moves to the list of items with the selected tag. For "+", opens the menu for attaching a tag |
+| `Delete` | Removes the selected tag (only for a tag showing "×") |
 
-［詳細］と［プレビュー］のタブを、ペインを閉じずに切り替えるコマンド `switch-side-pane-tab`
-もあります。既定のキーはありません（コマンドパレットから実行するか、`[keybindings]` で割り当てます）。
-`F3` と `toggle-info-pane` は、いま映しているタブで押すとペインを閉じます。
+There is also a command `switch-side-pane-tab` that switches between the *Details* and *Preview*
+tabs without closing the pane. It has no default key (run it from the command palette, or assign it
+in `[keybindings]`). `F3` and `toggle-info-pane` close the pane when pressed on the tab currently
+shown.
 
-### プレビューを別窓で表示する
+### Showing the preview in a separate window
 
-サイドペインは、フローティングの別窓でも表示できます（「表示」メニューの「プレビューを別窓で表示」、
-コマンド `toggle-preview-window`。既定のキーはありません）。プレビュー／詳細タブ・ファイル送り・
-スライドショー・検索・画像操作は、右ドックと同じ中身をそのまま別窓へ付け替えたものです。別窓は
-既定で常に最前面に出ます（`toggle-preview-window-topmost` で切り替え）。表示してもフォーカスは一覧に
-残り、位置・大きさ・別窓かどうかは保存されます。
+The side pane can also be shown in a floating separate window (*View > Show Preview in Separate
+Window*, the command `toggle-preview-window`; there is no default key). The Preview / Details tabs,
+moving to the next file, the slideshow, search and image operations are the same contents as the
+right dock, moved to the separate window as they are. The separate window is always on top by default
+(switch with `toggle-preview-window-topmost`). Showing it leaves focus in the list, and the position,
+the size and whether it is a separate window are saved.
 
-別窓をアクティブにしているときのキーは次のとおりです。
+The keys while the separate window is active are as follows.
 
-| キー | できること |
+| Key | What it does |
 | :--- | :--- |
-| `←` / `→` | テキスト以外（画像・フォルダー情報・詳細タブなど）を表示中は、前 / 次のファイルへ送る。テキストでは本文のカーソル移動、詳細タブでタグを選べるときはタグの選択になる |
-| `Esc` | 検索バー・矩形選択など取り消すものが無いとき、別窓を閉じる |
-| `F3` | プレビュータブを表示中は別窓を閉じる（詳細タブではプレビュータブへ切り替える。右ドックと同じ） |
+| `←` / `→` | While something other than text (an image, folder information, the Details tab, and so on) is shown, moves to the previous / next file. In text it moves the cursor in the body, and when tags can be selected on the Details tab it selects tags |
+| `Esc` | Closes the separate window when there is nothing to cancel, such as a search bar or a rectangular selection |
+| `F3` | While the Preview tab is shown, closes the separate window (on the Details tab, switches to the Preview tab. The same as the right dock) |
 
-### プレビューの中での操作
+### Operations inside the preview
 
-`Tab` でプレビューへフォーカスを移すか、プレビューをクリックすると使えます。
+You can use these after moving focus to the preview with `Tab`, or after clicking the preview.
 
-| キー | できること |
+| Key | What it does |
 | :--- | :--- |
-| `/` | 本文の中を検索する（テキストを表示しているとき） |
-| `Enter` / `Shift+Enter` | 次 / 前の候補へ移動する（検索の入力中） |
-| `Esc` / `Tab` | 検索をやめて本文へ戻る |
-| `Ctrl+C` | 選んだ範囲をコピーする（マウスでドラッグして選びます） |
-| `Alt` + ドラッグ | 四角い範囲（ブロック）を選ぶ。`Alt+Shift` + クリックで範囲を広げられます |
-| `Alt+Shift+↑` / `↓` / `←` / `→` | キーボードで四角い範囲を選ぶ。カーソルの位置から始まり、押した方向へ 1 行 / 1 文字ずつ広がります |
-| `Alt+Shift+Home` / `End` | 四角い範囲を行頭 / 行末まで広げる |
-| `Esc` | ブロック選択をやめる（検索の入力中なら、先に検索をやめます） |
-| `Ctrl+A` | 本文をすべて選ぶ |
-| `PageUp` / `PageDown` / `Home` / `End` | 本文をスクロールする |
-| `Ctrl` + マウスホイール | 画像を拡大 / 縮小する（マウスの位置が中心になります） |
-| ダブルクリック | 画像を「画面に合わせる」と「原寸」で切り替える |
-| `[` / `]` | 画像を左 / 右へ 90 度回す（画像を表示しているとき） |
+| `/` | Searches inside the body (when text is shown) |
+| `Enter` / `Shift+Enter` | Moves to the next / previous candidate (while typing a search) |
+| `Esc` / `Tab` | Stops the search and returns to the body |
+| `Ctrl+C` | Copies the selected range (select it by dragging with the mouse) |
+| `Alt` + drag | Selects a rectangular range (block). `Alt+Shift` + click extends the range |
+| `Alt+Shift+↑` / `↓` / `←` / `→` | Selects a rectangular range with the keyboard. It starts at the cursor position and grows one line / one character at a time in the direction pressed |
+| `Alt+Shift+Home` / `End` | Extends the rectangular range to the start / end of the line |
+| `Esc` | Stops block selection (if you are typing a search, stops the search first) |
+| `Ctrl+A` | Selects the whole body |
+| `PageUp` / `PageDown` / `Home` / `End` | Scrolls the body |
+| `Ctrl` + mouse wheel | Zooms the image in / out (the mouse position is the center) |
+| Double-click | Switches the image between "fit to screen" and "actual size" |
+| `[` / `]` | Rotates the image 90 degrees to the left / right (when an image is shown) |
 
-画像を拡大して枠に収まらなくなったら、ドラッグで動かせます。マウスホイールだけを回すと上下に
-動きます。別のファイルを選ぶと、拡大率は「画面に合わせる」に戻ります。
+When you have zoomed an image so that it no longer fits the frame, you can move it by dragging.
+Turning only the mouse wheel moves it up and down. When you select another file, the zoom goes back
+to "fit to screen".
 
-画像を表示しているときは、**画像を右クリック**すると左右反転・上下反転・等倍表示・全体表示・
-画像のコピーもできます。コマンドパレット（`:`）からも同じ操作を呼べます。これらは
-`[keybindings]` で好きなキーに割り当てられます（`preview-flip-horizontal` など）。**回転の
-`[` / `]` は組み込みで固定**されており、`[keybindings]` には書けません（設定に書ける記号は
-`\` / `:` / `^` / `/` / `=` の 5 つだけです）。
-なお、回転や反転で変わるのは**表示だけ**です。ファイルそのものは書き換わらず、別のファイルを
-選ぶと元の向きに戻ります。
+While an image is shown, **right-clicking the image** also lets you flip horizontally, flip
+vertically, show at actual size, show the whole image and copy the image. The same operations can be
+called from the command palette (`:`). They can be assigned to any key in `[keybindings]`
+(`preview-flip-horizontal` and so on). **The rotation keys `[` / `]` are fixed in the program** and
+cannot be written in `[keybindings]` (only 5 symbols can be written in the settings: `\` / `:` / `^`
+/ `/` / `=`).
+Note that rotating and flipping change **only the display**. The file itself is not rewritten, and
+when you select another file it returns to its original orientation.
 
-テキストの一部をコピーするには、マウスでドラッグして選んで `Ctrl+C` を押すか、本文を
-**右クリック**して「選択範囲をコピー」を選びます。**`Alt` を押しながらドラッグ**すると、
-行をまたいで**四角い範囲**（ブロック）だけを選べます——ログの 1 列や表の 1 桁だけを取り出す
-ときに便利です。コピーすると各行の該当部分が 1 行ずつ並びます（範囲より短い行は空行になります）。
-長い行が折り返されているときは、折り返された部分も別の行として数えます。ブロック選択は、
-普通のクリック・カーソルキー・検索・別のファイルの表示で解除されます。
+To copy part of a text, select it by dragging with the mouse and press `Ctrl+C`, or **right-click**
+the body and choose "Copy Selection". **Dragging while holding `Alt`** selects only a **rectangular
+range** (block) across lines — handy for taking out just one column of a log or one column of a
+table. When you copy, the relevant part of each line is placed one per line (a line shorter than the
+range becomes an empty line). When a long line is wrapped, the wrapped part is counted as a separate
+line. Block selection is cleared by an ordinary click, cursor keys, a search, or showing another
+file.
 
-大きなテキストは末尾が「…（以下省略）」になります。続きを読むには本文を**右クリック**して
-「本文をすべて読み込む」を選んでください。それでも収まらないほど大きなファイルは、`V`
-（ビューアー）で開きます。
+A large text ends with "…(truncated — right-click and choose “Load the Whole Text” to see the
+rest)". To read the rest, **right-click** the body and choose "Load the Whole Text". A file too large
+even for that is opened with `V` (the viewer).
 
-## タブ
+## Tabs
 
-| キー | できること |
+| Key | What it does |
 | :--- | :--- |
-| `Ctrl+Insert` / `Ctrl+T` | 新しいタブを開く |
-| `Ctrl+F4` / `Ctrl+W` | いまのタブを閉じる |
-| `Ctrl+PageUp` / `Ctrl+PageDown` | 前 / 次のタブへ |
-| `Ctrl+↓` | 開いているタブの一覧を開き、名前やパスで絞り込んで切り替える（最近閉じたタブも選んで開き直せる。何も打たずに Enter で直前のタブへ） |
+| `Ctrl+Insert` / `Ctrl+T` | Opens a new tab |
+| `Ctrl+F4` / `Ctrl+W` | Closes the current tab |
+| `Ctrl+PageUp` / `Ctrl+PageDown` | To the previous / next tab |
+| `Ctrl+↓` | Opens the list of open tabs and switches by narrowing with a name or path (recently closed tabs can also be chosen and reopened. Press Enter without typing anything to go to the previous tab) |
 
-`Ctrl+T` / `Ctrl+W` は一覧かツリーを操作しているときに効きます。アドレスバーやプレビューに居るときは
-`Ctrl+Insert` / `Ctrl+F4` を使ってください。
+`Ctrl+T` / `Ctrl+W` work while you are operating the list or the tree. While you are in the address
+bar or the preview, use `Ctrl+Insert` / `Ctrl+F4`.
 
-## 登録する（ブックマーク・ピン留め）
+## Registering (bookmarks and Pinned)
 
-| キー | できること |
+| Key | What it does |
 | :--- | :--- |
-| `Q` | いまの場所を登録フォルダーに追加する / 外す |
-| `^` | いまの場所を左ツリーの「ピン留め」に追加する / 外す（英語（US）配列のキーボードでは `=`） |
+| `Q` | Adds the current place to the bookmarks / removes it |
+| `^` | Adds the current place to *Pinned* in the left tree / removes it (`=` on an English (US) layout keyboard) |
 
-「ピン留め」の並びは、左ツリーの中でピンをドラッグして入れ替えられます。行の上半分に落とすとその手前、下半分に落とすとその後ろに入ります。動くのは並びだけで、ピンが指しているフォルダーそのものは移動しません。
+You can reorder *Pinned* by dragging pins in the left tree. Dropping on the upper half of a row puts
+it before that row, and dropping on the lower half puts it after. Only the order moves; the folder a
+pin points to is not moved.
 
-## クラウドストレージ
+## Cloud storage
 
-| キー | できること |
+| Key | What it does |
 | :--- | :--- |
-| （既定のキーなし） | クラウドストレージの接続先を管理する（[設定手順](cloud-setup.md)）。ネットワークメニューの「接続先の管理…」かコマンドパレットから開きます。`[keybindings]` で `cloud-manage` にキーを割り当てることもできます |
+| (no default key) | Manages the connection targets of cloud storage ([setup steps](cloud-setup.md)). Open it from "Manage Cloud Connections..." in the Network menu or from the command palette. You can also assign a key to `cloud-manage` in `[keybindings]` |
 
-## 終了する
+## Quitting
 
-`Esc` を押すと終了の確認が出ます。ただし、絞り込み・検索・コマンドパレット・パス編集などの
-入力中や、ドラッグ中は、そちらを解除するだけで確認は出ません。
+Pressing `Esc` shows a quit confirmation. However, while you are typing in a filter, search, command
+palette, path edit or the like, or while dragging, it only cancels that and no confirmation appears.
 
-## 左のフォルダーツリーで使うキー
+## Keys used in the folder tree on the left
 
-ツリーを操作しているときは、次のキーがツリー用に働きます。
+While you are operating the tree, the following keys work for the tree.
 
-| キー | できること |
+| Key | What it does |
 | :--- | :--- |
-| `↑` `↓` | 上下のフォルダーへ |
-| `→` | 開く / 中のフォルダーへ |
-| `←` | 閉じる / 親フォルダーへ |
-| `/` | ツリーをその場で絞り込む。打った語に一致するフォルダーと、その上の階層だけが残る（`Enter` で絞り込んだままツリーへ戻る、`Esc` で解除して元の開き方に戻る）。探すのは一度開いたことのあるフォルダーの中だけ |
+| `↑` `↓` | To the folder above / below |
+| `→` | Opens / goes into the folder inside |
+| `←` | Closes / goes to the parent folder |
+| `/` | Narrows the tree in place. Only the folders matching the typed word, and the levels above them, remain (`Enter` returns to the tree keeping the filter, `Esc` clears it and returns to the original way of being open). It searches only within folders that have been opened once |
 
-ファイル操作のキー（`C` `M` `K` `D` `R` など）と `Ctrl+C` / `Ctrl+X` / `Ctrl+V` はツリーでもそのまま使えます
-（`Ctrl+C` / `Ctrl+X` の対象はツリーで選んでいるフォルダー、`Ctrl+V` の貼り付け先は操作中のペインの今の場所です）。
-ただし一覧専用の操作（`E` 編集・`P` 圧縮・`U` 展開・`Space` 印付け・`Ctrl+A` すべて選択・
-`G` パターンで印付け・`Home` / `Shift+Home` 全印の切り替え / 反転・`Ctrl+K` / `Ctrl+M` 登録
-フォルダーへコピー / 移動など）はツリーでは何も起きません。
+The file operation keys (`C` `M` `K` `D` `R` and so on) and `Ctrl+C` / `Ctrl+X` / `Ctrl+V` can be
+used in the tree as they are (the target of `Ctrl+C` / `Ctrl+X` is the folder selected in the tree,
+and the paste destination of `Ctrl+V` is the current place of the pane being operated).
+However, list-only operations (`E` edit, `P` compress, `U` extract, `Space` mark, `Ctrl+A` select all,
+`G` mark by pattern, `Home` / `Shift+Home` toggle / invert all marks, `Ctrl+K` / `Ctrl+M` copy / move
+to a bookmark, and so on) do nothing in the tree.
 
-エクスプローラーと違い、文字キーを押してその文字で始まるフォルダーへ移る機能はありません。
-キーが割り当てられていない英字（既定では `F` `H` `J` `W` `Y` `Z`）は、インクリメンタルサーチ中を除き、
-ツリーでも一覧でも押しても何も起きません。
+Unlike Explorer, there is no feature that moves to the folder starting with a letter when you press
+that letter key. Letters that have no key assigned (by default `F` `H` `J` `W` `Y` `Z`) do nothing
+when pressed in the tree or the list, except during an incremental search.
 
-ツリーの**何も無いところ**を右クリックすると、フォルダーに関係しない操作だけのメニューが
-出ます（「現在のフォルダーまで展開」「すべて折りたたむ」「ツリーを絞り込む」など）。フォルダーの行の上で右クリック
-したときのメニューとは中身が別です。
+**Right-clicking an empty area** of the tree shows a menu of only the operations unrelated to
+folders ("Expand to Current Folder", "Collapse All", "Filter Tree" and so on). Its contents differ
+from the menu shown when you right-click on a folder row.
 
-## 既定ではキーが割り当てられていない操作
+## Operations with no default key
 
-よく使うものだけをキーに置く方針のため、次のような操作には既定のキーがありません。
-メニューかコマンドパレット（`:`）から実行するか、後述の方法で好きなキーに割り当ててください。
+Because the policy is to put only frequently used operations on keys, the following operations have
+no default key. Run them from a menu or from the command palette (`:`), or assign them to any key
+with the method described later.
 
-| 操作 | コマンドパレットで打つ名前 |
+| Operation | Name to type in the command palette |
 | --- | --- |
-| フルパスをコピー | `copy-path` |
-| 名前をコピー | `copy-name` |
-| フルパスを引用符付きでコピー | `copy-path-quoted` |
-| フルパスをスラッシュ区切りでコピー | `copy-path-forward-slash` |
-| フルパスを二重バックスラッシュでコピー | `copy-path-double-backslash` |
-| フルパスを長いパス形式（`\\?\`）でコピー | `copy-path-extended` |
-| フルパスを 8.3 短縮形式でコピー | `copy-path-short` |
-| 配下のフォルダー構造を相対パスでコピー | `copy-dir-tree` |
-| 一括リネーム | `batch-rename` |
-| 隠しファイルの表示切り替え | `toggle-hidden` |
-| サブフォルダーを含めて表示 | `toggle-subfolders` |
-| ファイルの分割 / 結合（一覧だけ） | `split` / `join` |
-| 差分ツールで比較（WinMerge など。[設定](configuration.md#差分ツール)） | `compare-files` |
-| ごみ箱から復元 | `restore` |
-| ごみ箱を空にする | `empty-recycle-bin` |
-| ウィンドウを画面の中央へ戻す | `center-window` |
-| 通知履歴を開く（消えたトーストを見返す） | `notifications` |
-| 取り消し履歴を開く（一覧から選んだ操作だけを取り消す。編集メニューにもあります） | `undo-history` |
-| 場所へ移動（登録フォルダー・ピン留め・ドライブ・定番フォルダー・訪問履歴を 1 つの一覧に並べて絞り込み、選んだ場所へ移る。既定のキーはなく、[キー割り当て](#キーの割り当てを変える)で好きなキーを当てられます） | `go-to-place` |
-| ジョブ一覧を開く（実行中・待機中のジョブを見て止める） | `jobs` |
-| タグを付ける（数字キーで選ぶポップアップ。一覧だけ） | `tag-items` |
-| タグをすべて外す（一覧だけ） | `clear-tags` |
-| 新しい一時タグにまとめる（一覧だけ） | `new-temporary-tag` |
-| ツリーをいま開いているフォルダーまで展開 | `tree-reveal-current` |
-| ツリーをすべて折りたたむ | `tree-collapse-all` |
-| ツリーを現在のフォルダー以外折りたたむ | `tree-collapse-others` |
-| ツリーの選択をロック / 解除（ロック中は選んでもフォルダーを開かず、Enter で開く） | `toggle-tree-lock` |
-| 選んだフォルダーをもう一方のペインで開く | `open-in-other-pane` |
-| 左のペインへ移る / 右のペインへ移る（`F6` の絶対指定版） | `focus-left-pane` / `focus-right-pane` |
-| 並べ替えの基準を選ぶ（番号キーで選ぶポップアップ） | `sort-menu` |
-| 次の / 前の並べ替え基準へ（名前→サイズ→更新日時→作成日時→種類の順に巡回） | `sort-next-role` / `sort-prev-role` |
-| 名前 / サイズ / 更新日時 / 作成日時 / 種類で並べ替え | `sort-by-name` / `sort-by-size` / `sort-by-modified` / `sort-by-created` / `sort-by-type` |
-| 撮影日時 / 画像サイズ / タイトル / アーティスト / アルバム / ページ数で並べ替え | `sort-by-date-taken` / `sort-by-dimensions` / `sort-by-title` / `sort-by-artist` / `sort-by-album` / `sort-by-pages` |
-| 昇順 / 降順に並べ替え | `sort-ascending` / `sort-descending` |
-| 次に名前 / サイズ / 更新日時 / 作成日時 / 種類で並べ替え（第 2・第 3 の基準を足す・切り替える・外す） | `sort-then-by-name` / `sort-then-by-size` / `sort-then-by-modified` / `sort-then-by-created` / `sort-then-by-type` |
-| 次に撮影日時 / 画像サイズ / タイトル / アーティスト / アルバム / ページ数で並べ替え | `sort-then-by-date-taken` / `sort-then-by-dimensions` / `sort-then-by-title` / `sort-then-by-artist` / `sort-then-by-album` / `sort-then-by-pages` |
-| 第 2・第 3 の並べ替え基準を外す | `sort-clear-secondary` |
-| 閉じたタブを開き直す | `reopen-closed-tab` |
-| 左右ペインの表示内容を交換 | `swap-panes` |
-| フォルダーパスのコピー（いま見ているフォルダー） | `copy-parent-path` |
-| グリッド / 詳細表示の切替 | `toggle-grid` |
-| エクスプローラーで開く | `open-in-explorer` |
-| 設定を開く | `settings` |
-| 直前パターンのマークを切り替え（`G` で確定した直後に意味を持ちます） | `mark-pattern-toggle` |
-| フォルダー比較でマーク（2 画面のとき） | `compare-mark` |
-| 詳細ペインの表示切替 | `toggle-info-pane` |
-| サイドペインのタブ切替（詳細 / プレビュー） | `switch-side-pane-tab` |
-| プレビューの別窓表示の切替 | `toggle-preview-window` |
-| クラウド接続の管理 | `cloud-manage` |
-| プレビューを次 / 前のファイルへ送る | `preview-next` / `preview-prev` |
-| スライドショーの開始 / 停止 | `preview-slideshow` |
+| Copy Full Path | `copy-path` |
+| Copy Name | `copy-name` |
+| Copy Quoted Full Path | `copy-path-quoted` |
+| Copy with Forward Slashes | `copy-path-forward-slash` |
+| Copy with Double Backslashes | `copy-path-double-backslash` |
+| Copy Long Path Form (`\\?\`) | `copy-path-extended` |
+| Copy 8.3 Short Form | `copy-path-short` |
+| Copy Folder Structure (Relative Paths) | `copy-dir-tree` |
+| Batch Rename | `batch-rename` |
+| Toggle Hidden Files | `toggle-hidden` |
+| Include Subfolders | `toggle-subfolders` |
+| Split File / Join Files (list only) | `split` / `join` |
+| Compare with diff tool (WinMerge and others. [Settings](configuration.md#diff-tool)) | `compare-files` |
+| Restore from the Recycle Bin | `restore` |
+| Empty Recycle Bin | `empty-recycle-bin` |
+| Center Window (bring the window back to the center of the screen) | `center-window` |
+| Notification History (review notices that have disappeared) | `notifications` |
+| Undo history (undo only an operation chosen from the list. It is also in the Edit menu) | `undo-history` |
+| Go to place (lists bookmarks, Pinned, drives, standard folders and visit history in one list, narrows it, and moves to the one you choose. There is no default key; you can assign any key with [Changing key bindings](#changing-key-bindings)) | `go-to-place` |
+| Job List (see running and waiting jobs and stop them) | `jobs` |
+| Tag items (a popup chosen with number keys. List only) | `tag-items` |
+| Remove all tags (list only) | `clear-tags` |
+| Group into new temporary tag (list only) | `new-temporary-tag` |
+| Expand Tree to Current Folder (expand the tree to the folder now open) | `tree-reveal-current` |
+| Collapse All Tree Nodes | `tree-collapse-all` |
+| Collapse Tree Except Current Folder | `tree-collapse-others` |
+| Lock / unlock the tree selection (while locked, selecting does not open the folder; Enter opens it) | `toggle-tree-lock` |
+| Open the selected folder in the other pane | `open-in-other-pane` |
+| Move to the left pane / move to the right pane (the absolute version of `F6`) | `focus-left-pane` / `focus-right-pane` |
+| Choose Sort Order (a popup chosen with number keys) | `sort-menu` |
+| Next / Previous Sort Key (cycles in the order name → size → date modified → date created → type) | `sort-next-role` / `sort-prev-role` |
+| Sort by Name / Size / Date Modified / Date Created / Type | `sort-by-name` / `sort-by-size` / `sort-by-modified` / `sort-by-created` / `sort-by-type` |
+| Sort by Date Taken / Dimensions / Title / Artist / Album / Page Count | `sort-by-date-taken` / `sort-by-dimensions` / `sort-by-title` / `sort-by-artist` / `sort-by-album` / `sort-by-pages` |
+| Sort Ascending / Descending | `sort-ascending` / `sort-descending` |
+| Then Sort by Name / Size / Date Modified / Date Created / Type (add, switch or remove the 2nd and 3rd keys) | `sort-then-by-name` / `sort-then-by-size` / `sort-then-by-modified` / `sort-then-by-created` / `sort-then-by-type` |
+| Then Sort by Date Taken / Dimensions / Title / Artist / Album / Page Count | `sort-then-by-date-taken` / `sort-then-by-dimensions` / `sort-then-by-title` / `sort-then-by-artist` / `sort-then-by-album` / `sort-then-by-pages` |
+| Clear Secondary Sort Keys (remove the 2nd and 3rd sort keys) | `sort-clear-secondary` |
+| Reopen closed tab | `reopen-closed-tab` |
+| Swap Pane Contents | `swap-panes` |
+| Copy Folder Path (the folder you are viewing) | `copy-parent-path` |
+| Toggle Grid/Details View | `toggle-grid` |
+| Open in File Explorer | `open-in-explorer` |
+| Open Settings | `settings` |
+| Toggle last pattern mark (meaningful right after confirming with `G`) | `mark-pattern-toggle` |
+| Mark by folder comparison (in dual pane) | `compare-mark` |
+| Toggle Details Pane | `toggle-info-pane` |
+| Switch Side Pane Tab (Details / Preview) | `switch-side-pane-tab` |
+| Toggle Preview in Separate Window | `toggle-preview-window` |
+| Manage Cloud Connections | `cloud-manage` |
+| Preview the Next / Previous File | `preview-next` / `preview-prev` |
+| Start or Stop the Slideshow | `preview-slideshow` |
 
-> **選んだフォルダーを反対側で開けます。** 一覧やフォルダーツリーでフォルダーを右クリック →
-> 「もう一方のペインで開く」を選ぶと、**いま見ている場所はそのまま**で反対側だけがそのフォルダー
-> に変わります。1 画面表示のときは 2 画面にしてから開くので、先に `2` を押しておく必要はありません。
+> **You can open the selected folder on the opposite side.** Right-click a folder in the list or in
+> the folder tree and choose "Open in Other Pane", and **the place you are viewing stays as it is**
+> while only the opposite side changes to that folder. In single-pane display it switches to dual
+> pane before opening, so you do not need to press `2` first.
 
-> **タグは数字キーで付けられます。** 項目を右クリック →「タグ」を開くと、登録した順に上から
-> 9 個までのタグに番号が出ます。その数字キーを押せば、その場で付け外しできます。`tag-items` を
-> 好きなキーに割り当てておけば、右クリックせずに同じポップアップを出せます。
+> **You can attach tags with the number keys.** Right-click an item and open "Tags", and numbers
+> appear for up to 9 tags, from the top in the order they were registered. Press that number key and
+> the tag is attached or removed on the spot. If you assign `tag-items` to any key, you can bring up
+> the same popup without right-clicking.
 
-> **並べ替えはキーボードだけでも変えられます。** 表示メニューの「並べ替え」で開くポップアップに、
-> 今の基準と昇順 / 降順のチェックが付いて並びます。番号キーで選べます。基準を変えても昇順 / 降順は
-> そのままで、昇順 / 降順を変えても基準はそのままです。列見出しの無いグリッド表示でも使えます。
-> 撮影日時・タイトルなどのメタデータでの並べ替えは、ポップアップの「メタデータ」の中にあります
-> （列を表示していなくても選べます）。次の / 前の基準へ切り替えるコマンドはメタデータを通りません。
-> 例えば `[keybindings]` に `"Ctrl+Shift+Down" = "sort-next-role"` と書くと、キー 1 つで次の基準へ
-> 切り替えられます。このとき一覧の `Ctrl+Shift+↓`（`Shift+↓` と同じ範囲選択）は使えなくなるので、
-> 範囲選択は `Shift+↓` で行ってください。
+> **You can change the sort order with the keyboard alone.** In the popup opened with *View > Sort
+> By...*, the current key and the ascending / descending check marks are listed. You can choose with
+> the number keys. Changing the key leaves ascending / descending as it is, and changing ascending /
+> descending leaves the key as it is. It also works in grid view, which has no column headings.
+> Sorting by metadata such as date taken or title is under "Metadata" in the popup (you can choose it
+> even when the column is not shown). The commands that switch to the next / previous key do not go
+> through metadata. For example, if you write `"Ctrl+Shift+Down" = "sort-next-role"` in
+> `[keybindings]`, one key switches to the next key. In that case the list's `Ctrl+Shift+↓` (range
+> selection, the same as `Shift+↓`) can no longer be used, so do range selection with `Shift+↓`.
 
-> **並べ替えの基準は 3 つまで重ねられます。** 列見出しを `Ctrl` を押しながらクリックすると、その列が
-> 「次の基準」として足されます。例えば「種類」をクリックしてから `Ctrl` を押して「更新日時」を
-> クリックすると、同じ種類のファイルが更新日時の順に並びます。足した列の見出しには ▲/▼ と
-> 順番の数字（2・3）が付きます。もう一度 `Ctrl`+クリックすると降順に、さらにもう一度で外れます。
-> `Ctrl` を押さずに別の列をクリックすると、その列だけの並べ替えに戻ります（いまの第 1 の列を
-> クリックしたときは向きだけが変わり、足した基準は残ります）。キーボードからは並べ替えの
-> ポップアップの「次の基準で並べ替え」か、`sort-then-by-*` のコマンドで同じことができます。
-> 重ねた基準もフォルダーごとに覚えます。
+> **Up to 3 sort keys can be stacked.** If you click a column heading while holding `Ctrl`, that
+> column is added as the "next key". For example, click "Type", then hold `Ctrl` and click "Date
+> Modified", and files of the same type are arranged in order of date modified. The heading of an
+> added column gets ▲/▼ and a sequence number (2, 3). `Ctrl`+click again makes it descending, and
+> once more removes it. If you click another column without `Ctrl`, it goes back to sorting by that
+> column only (when you click the current 1st column, only the direction changes and the added keys
+> stay). From the keyboard, you can do the same with "Then Sort By" in the sort popup, or with the
+> `sort-then-by-*` commands. The stacked keys are also remembered for each folder.
 
-## キーの割り当てを変える
+## Changing key bindings
 
-設定ダイアログの「カスタマイズ › キーバインド」で、いまの割り当てを一覧で確認し、そのまま編集できます。
-コマンド名・キーで絞り込み、「追加...」で割り当てたいキーを実際に押して取り込み、「削除」で外し、
-「既定に戻す」「すべて既定に戻す」で元へ戻せます。「効く場所」で、一覧とツリーの両方・一覧だけ・
-ツリーだけを選べます（一覧専用・ツリー専用のコマンドは選べません）。変えられないキーや、設定に
-書けないキーは「OK」を押せません。すでに別のコマンドに割り当たっているキーを押すと、そのコマンド名が
-出て、「OK」で置き換わります。
+In *Customize > Key bindings* in the Settings dialog, you can check the current assignments as a list
+and edit them as they are. You can narrow by command name or key, press the key you want to assign
+for real and have it captured with "Add...", remove with "Delete", and go back with "Reset" and
+"Reset all". With "Applies in", you can choose both the list and the tree, the list only, or the tree
+only (list-only and tree-only commands cannot be chosen). "OK" cannot be pressed for a key that
+cannot be changed or a key that cannot be written in the settings. If you press a key already
+assigned to another command, that command's name is shown, and "OK" replaces it.
 
-「OK」を押すと**再起動なしですぐ反映されます**。
+When you press "OK", **it takes effect immediately without a restart**.
 
-エイリアスを付けたユーザーコマンドもこの一覧に並びます。ただし一覧は設定ダイアログを開いたときの
-登録から作るので、同じダイアログの「ユーザーコマンド」でエイリアスを付けた・変えた登録は、一度「OK」で
-閉じて開き直してから割り当ててください。
+User commands that have an alias are also listed here. However, the list is built from the
+registrations at the time you opened the Settings dialog, so for a registration whose alias you added
+or changed in "User commands" in the same dialog, close the dialog with "OK" once and reopen it
+before you assign it.
 
-> **ダイアログで変えると、`[keybindings]` は書き直されます。** 何も変えずに「OK」を押したときは
-> `config.toml` の `[keybindings]` に触れません。1 つでも変えると、既定との違いから書き直すので、
-> もともと効いていなかった手書きの行（存在しないコマンド名や、変えられないキーへの割り当てなど）と
-> コメントは消えます。
+> **If you change keys in the dialog, `[keybindings]` is rewritten.** If you press "OK" without
+> changing anything, `[keybindings]` in `config.toml` is not touched. If you change even one, it is
+> rewritten from the differences from the defaults, so hand-written lines that were not taking effect
+> to begin with (a command name that does not exist, an assignment to a key that cannot be changed,
+> and so on) and comments are erased.
 
-`config.toml` に `[keybindings]` を直接書いても、同じ割り当てができます。書式は
-`"キー" = "コマンド名"` です。**直接書き換えた内容は、設定ダイアログを開いて「OK」を押すと
-反映されます**（ファイルの変更は監視していないので、それ以外は NextFiler を再起動すると反映されます）。
+You can also make the same assignments by writing `[keybindings]` directly in `config.toml`. The
+format is `"key" = "command name"`. **Content you rewrote directly takes effect when you open the
+Settings dialog and press "OK"** (changes to the file are not watched, so otherwise it takes effect
+after you restart NextFiler).
 
 ```toml
 [keybindings]
-"F" = "copy-path"          # 既定でキーの無い操作に割り当てる
+"F" = "copy-path"          # assign to an operation that has no default key
 "Ctrl+N" = "copy-name"
-"F11" = "preview"          # プレビューの開閉を F11 でも行う
+"F11" = "preview"          # also open and close the preview with F11
 "H" = "toggle-hidden"
-"Delete" = ""              # 空文字にするとそのキーを無効にする
+"Delete" = ""              # an empty string disables that key
 ```
 
-### キーの書き方
+### How to write keys
 
-- 修飾キーは `Ctrl+` / `Alt+` / `Shift+`（大文字小文字・順番は自由）。
-- キー名は 英字 `A`〜`Z`、数字 `0`〜`9`、`F1`〜`F24`、
-  `Space` `Delete` `Insert` `Home` `End` `PageUp` `PageDown`、
-  `Enter` `Tab` `Esc` `Backspace`（この 4 つは「変えられないキー」なので、修飾キーを付けても
-  1 打目には使えません。二段ストロークの 2 打目には `Enter` `Tab` `Backspace` を書けます。`Esc` は
-  取り消しに使うので 2 打目にも書けません）、
-  `Left` `Right` `Up` `Down`、記号 `\` `:` `^` `/` `=`。
-- 同じ操作を複数のキーに割り当てられます。
-- コマンド名は、コマンドパレット（`:`）で候補の横に出ている名前と同じです。
-  区切りの `-` と `_`、大文字小文字は区別しません。短い別名（`cp` `info` など）も使えます。
+- The modifier keys are `Ctrl+` / `Alt+` / `Shift+` (case and order are free).
+- Key names are the letters `A` to `Z`, the digits `0` to `9`, `F1` to `F24`,
+  `Space` `Delete` `Insert` `Home` `End` `PageUp` `PageDown`,
+  `Enter` `Tab` `Esc` `Backspace` (these 4 are "keys that cannot be changed", so even with a modifier
+  key they cannot be used as the first stroke. `Enter` `Tab` `Backspace` can be written as the second
+  stroke of a two-stroke key. `Esc` is used for canceling, so it cannot be written as the second
+  stroke either),
+  `Left` `Right` `Up` `Down`, and the symbols `\` `:` `^` `/` `=`.
+- You can assign the same operation to several keys.
+- A command name is the same as the name shown next to a candidate in the command palette (`:`).
+  Case and the separators `-` and `_` are not distinguished. Short aliases (`cp`, `info` and so on)
+  can also be used.
 
-### 一覧だけ・ツリーだけで変える
+### Changing only in the list or only in the tree
 
-上のように `[keybindings]` へ直接書いたキーは、ファイル一覧とフォルダーツリーの両方で変わります。
-片方だけ変えたいときは、`[keybindings.list]`（一覧）または `[keybindings.tree]`（ツリー）に書きます。
+A key written directly in `[keybindings]` as above changes in both the file list and the folder tree.
+To change only one of them, write it in `[keybindings.list]` (the list) or `[keybindings.tree]` (the
+tree).
 
 ```toml
 [keybindings.list]
-"J" = "copy-path"          # 一覧でだけ J を割り当てる（ツリーの J は変わらない）
+"J" = "copy-path"          # assign J in the list only (J in the tree does not change)
 
 [keybindings.tree]
-"H" = "toggle-hidden"      # ツリーでだけ H を割り当てる
+"H" = "toggle-hidden"      # assign H in the tree only
 ```
 
-- 節に書いたキーは、その側だけを置き換えます。反対側の割り当ては変わりません。
-- `[keybindings]` に直接書いた分の後に、`list`、`tree` の順で重ねます。同じキーを両方に書くと節が優先です。
-- 値を `""` にすると、その側だけ無効になります。
-- 反対側でしか使えないコマンド（一覧専用のコマンドを `[keybindings.tree]` に書くなど）と、
-  `list` `tree` 以外の名前の節は無視されます。
+- A key written in a section replaces only that side. The assignments on the opposite side do not
+  change.
+- They are layered in the order `list`, then `tree`, after what is written directly in
+  `[keybindings]`. If you write the same key in both, the section takes priority.
+- Setting the value to `""` disables it on that side only.
+- A command that can be used only on the opposite side (for example, writing a list-only command in
+  `[keybindings.tree]`) and a section with a name other than `list` or `tree` are ignored.
 
-### 2 回に分けて押すキー（二段ストローク）
+### Keys pressed in two steps (two-stroke)
 
-キーを空白で区切って 2 つ書くと、「1 つ目を押してから 2 つ目を押す」割り当てになります（2 つまで）。
+If you write two keys separated by a space, it becomes an assignment of "press the first, then press
+the second" (up to two).
 
 ```toml
 [keybindings]
-"J I" = "information"      # J を押してから I でプロパティ
-"J N" = "new-folder"       # J を押してから N で新規フォルダー
+"J I" = "information"      # press J, then I for properties
+"J N" = "new-folder"       # press J, then N for a new folder
 ```
 
-- 1 つ目のキーを押すと、ステータスバーの左端に「次のキーを待っています（Esc で取消）」と出ます。
-  `Esc` で取り消せます。時間切れはありません。
-- 2 つ目に割り当てのないキーを押すと、「何も割り当てられていません」と知らせて終わります。
-  2 つ目のキーが単独の割り当てとして動くことはありません。
-- アドレスバーなど一覧・ツリー以外を操作する、一覧・ツリーにフォーカスを移す、ウィンドウを
-  切り替える、のいずれでも待ちは解除されます。
-- **同じ 1 つ目のキーの単独の割り当ては使えなくなります。** たとえば `"X K"` を書くと、
-  既定の `X`（実行）は単独では動きません。
-- 1 つ目は「変えられないキー」に書いたキーにできません。2 つ目は `Esc` 以外なら何でも置けます
-  （`Enter` や `Tab`、`Ctrl` + 英字も可）。
+- When you press the first key, "waiting for the next key (Esc to cancel)" appears at the left end of
+  the status bar. You can cancel with `Esc`. There is no timeout.
+- If you press a key with no assignment as the second, "… is not assigned to anything" is shown and
+  it ends. The second key never acts as an assignment of its own.
+- The wait is also released if you operate something other than the list or tree such as the address
+  bar, move focus to the list or tree, or switch windows.
+- **A single-key binding that starts with the same key can no longer be used.** For example, if you write
+  `"X K"`, the default `X` (run) does not work on its own.
+- The first key cannot be a key listed under "Keys that cannot be changed". The second can be
+  anything except `Esc` (`Enter`, `Tab`, and `Ctrl` + letter are also fine).
 
-> **旧バージョンへ戻すときの注意:** `[keybindings.list]` のような節を書いた `config.toml` を
-> 古いバージョンで開くと、設定全体が読めずに既定の設定で起動します（元のファイルは
-> `config.toml.invalid` として残ります）。戻す前に、節を消すか別の場所へ控えてください。
+> **A note when you go back to an old version:** If you open a `config.toml` containing a section such
+> as `[keybindings.list]` with an old version, the whole configuration cannot be read and it starts
+> with the default settings (the original file is kept as `config.toml.invalid`). Before going back,
+> delete the section or keep a copy of it elsewhere.
 
-### 変えられないキー
+### Keys that cannot be changed
 
-次のキーは割り当てても効きません。
+The following keys have no effect even if you assign them.
 
-- `Ctrl` を付けない `/` `:` `S`（`Shift` / `Alt` 付きも含む。絞り込み・コマンドパレット・検索）
-- `Shift` + 英字と `Ctrl+Shift` + 英字（項目へ飛ぶ検索に使うため、26 文字すべて予約されています。
-  修飾キーを変えると、予約されるのも変えた先の修飾キー + 英字になります）
-- `Ctrl+Alt` + 英字
+- `/` `:` `S` without `Ctrl` (including with `Shift` / `Alt`. Filter, command palette, search)
+- `Shift` + letter and `Ctrl+Shift` + letter (all 26 letters are reserved because they are used for
+  jump-to-item search. If you change the modifier key, what is reserved also becomes the changed
+  modifier key + letter)
+- `Ctrl+Alt` + letter
 - `Enter` `Esc` `Tab` `Backspace`
-- `Alt+F4`（ウィンドウを閉じる）・`Alt+Space`（システムメニュー）— Windows が使います
+- `Alt+F4` (close the window) and `Alt+Space` (system menu) — Windows uses them
 
-### 空いているキー
+### Free keys
 
-既定で何も割り当てられておらず、そのまま使えるのは次のキーです。
+The following keys have nothing assigned by default and can be used as they are.
 
-| 種類 | キー |
+| Kind | Keys |
 | --- | --- |
-| 英字 | `F` `H` `J` `W` `Y` `Z`（`Shift` と一緒だと項目へ飛ぶ検索の起動になります） |
-| `Ctrl` + 英字 | `E` `G` `H` `I` `J` `N` `P` `Q` `R` `S`（`Ctrl` と一緒の 10 個。素の英字のコマンドへは落ちず、押しても何も起きません。`Ctrl+A` `Ctrl+B` `Ctrl+C` `Ctrl+D` `Ctrl+F` `Ctrl+K` `Ctrl+L` `Ctrl+M` `Ctrl+O` `Ctrl+T` `Ctrl+U` `Ctrl+V` `Ctrl+W` `Ctrl+X` `Ctrl+Y` `Ctrl+Z` の 16 個には既定の割り当てがあります） |
-| 数字 | `0` `4` `5` `6` `7` `8` `9`（`Shift` と一緒でも） |
-| ファンクション | `F4` `F7` `F8` `F9` `F10` `F11` `F12`（`Shift` と一緒でも。ただし `Shift+F4` はターミナルを開くのに使っています。`F6` は反対側のペインへ移るキーです） |
-| 記号 | `=`（`Shift` と一緒でも。日本語（JIS）配列では `;` のキー） |
-| 編集キー | `Insert` `End`（`Shift` と一緒でも） |
-| 矢印 | `←` `→` `↑` `↓`（単押しと `Shift` 付き。`Shift` 付きに割り当てると、その方向の範囲選択は効かなくなります。`Ctrl+←` `Ctrl+→`（ドライブ巡回）・`Ctrl+↓`（タブ一覧）・`Alt+←` `Alt+→` `Alt+↓`（履歴）は使用中です） |
-| ページ | `PageUp` `PageDown`（`Shift` と一緒でも。`Ctrl` と一緒だとタブ切り替え） |
+| Letters | `F` `H` `J` `W` `Y` `Z` (together with `Shift` they start jump-to-item search) |
+| `Ctrl` + letter | `E` `G` `H` `I` `J` `N` `P` `Q` `R` `S` (the 10 with `Ctrl`. They do not fall through to the command of the bare letter, and nothing happens when pressed. The 16 `Ctrl+A` `Ctrl+B` `Ctrl+C` `Ctrl+D` `Ctrl+F` `Ctrl+K` `Ctrl+L` `Ctrl+M` `Ctrl+O` `Ctrl+T` `Ctrl+U` `Ctrl+V` `Ctrl+W` `Ctrl+X` `Ctrl+Y` `Ctrl+Z` have default assignments) |
+| Digits | `0` `4` `5` `6` `7` `8` `9` (also with `Shift`) |
+| Function | `F4` `F7` `F8` `F9` `F10` `F11` `F12` (also with `Shift`. However, `Shift+F4` is used to open a terminal. `F6` is the key that moves to the opposite pane) |
+| Symbols | `=` (also with `Shift`. On a Japanese (JIS) layout, the `;` key) |
+| Editing keys | `Insert` `End` (also with `Shift`) |
+| Arrows | `←` `→` `↑` `↓` (alone and with `Shift`. If you assign one with `Shift`, range selection in that direction stops working. `Ctrl+←` `Ctrl+→` (cycling drives), `Ctrl+↓` (tab list), and `Alt+←` `Alt+→` `Alt+↓` (history) are in use) |
+| Page | `PageUp` `PageDown` (also with `Shift`. With `Ctrl` they switch tabs) |
 
-記号キーは、`=` 以外（`\` `:` `^` `/`）に空きはありません。
+Among the symbol keys, apart from `=` (`\` `:` `^` `/`) there are no free ones.
 
-記号キーの既定は、キーボードの配列によって一部変わります。初めて起動したときに、使っている
-キーボードが日本語（JIS）配列か英語（US）配列かを調べて `config.toml` に
-`keyboard_layout = "jis"`（または `"us"`）と書き込み、以後はその値に従います。
+The defaults of the symbol keys change in part depending on the keyboard layout. On first launch,
+NextFiler checks whether the keyboard you use is a Japanese (JIS) or an English (US) layout, writes
+`keyboard_layout = "jis"` (or `"us"`) to `config.toml`, and follows that value from then on.
 
-- **英語（US）配列では、ピン留めのキーが `^` ではなく `=` になります。** JIS の `^` キーと
-  同じ場所にあるキーです。代わりに `'` のキーが空きになります（設定には `"^"` と書きます）。
-- それ以外のキーは配列によらず同じです。JIS でも US でもない配列では JIS と同じ既定になります。
-- キーボードを付け替えても自動では変わりません。変えたいときは `keyboard_layout` の値を
-  書き換えるか、その行を消して起動し直してください。`[keybindings]` に書いた割り当ては
-  いつでもこの既定より優先されます。
+- **On an English (US) layout, the key for pinning is `=`, not `^`.** It is the key in the same place
+  as the `^` key on JIS. Instead, the `'` key is free (write `"^"` in the settings).
+- Other keys are the same regardless of the layout. On a layout that is neither JIS nor US, the
+  defaults are the same as JIS.
+- Replacing the keyboard does not change it automatically. To change it, rewrite the value of
+  `keyboard_layout`, or delete that line and start again. Assignments you wrote in `[keybindings]`
+  always take priority over these defaults.
 
-> **`Shift` 付きだけを割り当てても、`Shift` 無しの単押しはそのまま残ります。** たとえば
-> `"Shift+F7"` だけを書いても、`F7` はこれまでどおり使えます。`Ctrl` を付けた割り当ても同じです。ただし `Ctrl+Shift` 付きだけを書いたときは、
-> `Ctrl` だけを押した組み合わせが何も起きなくなります。
+> **Even if you assign only a `Shift` combination, the bare press without `Shift` stays as it is.**
+> For example, even if you write only `"Shift+F7"`, `F7` can still be used as before. The same goes
+> for an assignment with `Ctrl`. However, when you write only a `Ctrl+Shift` combination, the
+> combination with `Ctrl` alone does nothing.
 
-#### 矢印キーやページキーやF10は書いたとおりにだけ効きます
+#### Arrow keys, page keys and F10 work only as written
 
-この 3 種類はキー本来の役目（カーソル移動・ページ移動・メニューバー）が大切なので、
-**書いた組み合わせをそのまま押したときだけ**コマンドになります。
+For these three kinds, the keys' original roles (moving the cursor, moving pages, the menu bar) are
+important, so they become a command **only when you press exactly the combination you wrote**.
 
-- `"Up"` を割り当てても、`Shift+↑` の範囲選択はそのまま残ります。
-- `"Left"` に一覧用のコマンドを割り当てても、フォルダーツリーの `←`（折りたたみ）は残ります。
-- 割り当てた組み合わせの本来の動きは無くなります。たとえば `"Left"` を割り当てると
-  大きいアイコン表示での横移動が、`"F10"` を割り当てるとメニューバーを開く操作が
-  （`Alt` でも開けます）、`"Shift+F10"` を割り当てると右クリックメニューが使えなくなります。
-- **詳細表示では `←` `→` はもともと何も起きません。**「`←` で親フォルダーへ・`→` で開く」
-  のような、他のファイラーでよくある割り当てを置くのに向いています。
-- `Alt` を付けた組み合わせも同じ扱いです。既定の `Alt+←` / `Alt+→`（履歴を戻る・進む）は
-  そのまま使えますが、`Shift+Alt+←` のように割り当てていない組み合わせは動きません。
+- Even if you assign `"Up"`, range selection with `Shift+↑` remains.
+- Even if you assign a list command to `"Left"`, `←` (collapse) in the folder tree remains.
+- The original behavior of the combination you assigned is lost. For example, assigning `"Left"`
+  loses sideways movement in large icon view, assigning `"F10"` loses the operation that opens the
+  menu bar (you can still open it with `Alt`), and assigning `"Shift+F10"` loses the right-click
+  menu.
+- **In details view, `←` `→` do nothing to begin with.** That makes it a good place to put the kind
+  of assignment other file managers often have, such as "`←` to the parent folder, `→` to open".
+- A combination with `Alt` is treated the same way. The default `Alt+←` / `Alt+→` (history back /
+  forward) can still be used, but a combination you have not assigned, such as `Shift+Alt+←`, does
+  not work.
 
-### 項目へ飛ぶ検索の修飾キーを変える
+### Changing the modifier key of jump-to-item search
 
-`Shift` + 英字（前の項目へは `Ctrl+Shift` + 英字）の修飾キーは、`config.toml` の
-`[incremental_search]` で変えられます。変えたら、NextFiler を起動し直すか、設定ダイアログを開いて
-「OK」を押すと反映されます。
-
-```toml
-[incremental_search]
-forward  = "Alt"        # 次の項目へ（既定は "Shift"）
-backward = "Alt+Shift"  # 前の項目へ（既定は "Ctrl+Shift"）
-```
-
-- 書けるのは `Ctrl` / `Alt` / `Shift` とその組み合わせ（`"Ctrl+Alt"` など）です。
-  `"none"` と書くとその方向は使わなくなります。`Ctrl+Alt` を含めると、AltGr キーで記号を打つ
-  配列（ドイツ語配列など）では、一覧を操作している間その記号が打てなくなります。
-- 次の項目へと前の項目へに同じ組み合わせは書けません（書いた場合、前の項目へが無効になります）。
-- **変えた先の修飾キー + 英字は 26 文字すべて検索用になります。** そこに割り当てられていた
-  キーは使えなくなります。たとえば `"Ctrl"` にすると、`Ctrl+D`（完全に削除）・`Ctrl+U`
-  （ユーザーコマンド）・`Ctrl+K`（登録フォルダーへコピー）などは押しても検索が始まるだけになります
-  （メニューやコマンドパレットからは使えます。`Shift` 側へ戻る 6 個は、`Shift` が検索の予約で
-  なくなる場合に限り `Shift` 付きで使えます。次の箇条書きを参照）。`Ctrl+C` / `Ctrl+X` / `Ctrl+V`（クリップボード）・`Ctrl+A`・
-  `Ctrl+Z` / `Ctrl+Y`・`Ctrl+L`・`Ctrl+T` / `Ctrl+W`・`Ctrl+F` といった新しい既定の割り当ても同じく使えなくなります。
-  `Z` / `Y` 単押しには取り消し / やり直しの割り当てが無いので、このときの取り消し / やり直しは
-  編集メニューかコマンドパレット（`undo` / `redo`）から行います。`forward` を書かずに
-  `backward = "Shift"` とだけ書いた場合も、次の項目へは `Ctrl` になるので同じです。
-- **`forward = "Ctrl"` と書けば、従来どおり `Ctrl` + 英字で検索を始められます。** このとき
-  `Shift` + 英字は検索の予約でなくなり、以前の `Shift+C` / `Shift+M`（登録フォルダーへコピー / 移動）・
-  `Shift+D`（完全に削除）・`Shift+L`（登録フォルダー一覧）・`Shift+O`（パス同期の逆向き）・
-  `Shift+X`（ユーザーコマンド）がそのまま使えます（`forward` を書かない場合は新しい既定の `Shift` に
-  なります。`Ctrl+K` などの退避先は検索に使われるので使えません）。
-- `Alt` を含めると、一覧やフォルダーツリーを操作している間は `Alt` + 英字でメニューを開けなく
-  なります（`Alt` を単独で押すか `F10` で開けます）。
-- 空いた修飾キー（`Alt` にしたときの `Shift` + 英字など）は `[keybindings]` で割り当てられます。
-
-### 項目へ飛ぶ検索を名前の途中にも当てる
-
-項目へ飛ぶ検索（`Shift` + 英字）は、既定では名前の**先頭**が打った文字と同じ項目へ飛びます。
-`config.toml` に次のように書くと、名前の**途中**に打った文字を含む項目にも飛ぶようになります
-（`port` と打つと `report.txt` へ飛びます）。
+The modifier key of `Shift` + letter (`Ctrl+Shift` + letter for the previous item) can be changed
+with `[incremental_search]` in `config.toml`. After changing it, restart NextFiler, or open the
+Settings dialog and press "OK", and it takes effect.
 
 ```toml
 [incremental_search]
-match_mode = "substring"  # 途中にも当てる（既定は "prefix" ＝先頭だけ）
+forward  = "Alt"        # to the next item (default is "Shift")
+backward = "Alt+Shift"  # to the previous item (default is "Ctrl+Shift")
 ```
 
-- 設定ダイアログの「検索 › インクリメンタルサーチ」にある「ファイル名の途中にも一致させる」でも
-  切り替えられます。
-- 設定ダイアログで OK を押したときか、起動し直したときに反映されます。
-- migemo（ローマ字で日本語名を探す機能）を使っている場合は、日本語名にも同じく途中から当たります。
-- 検索している間は、一覧で見えている項目の名前のうち、打った文字に当たっている部分に色が付きます
-  （ハイコントラストでは下線になります）。
-- 検索している間だけ `Tab` で先頭 / 途中を切り替えられます（その検索の間だけ。次の検索は設定の値に戻ります）。
+- You can write `Ctrl` / `Alt` / `Shift` and their combinations (such as `"Ctrl+Alt"`). Writing
+  `"none"` stops using that direction. If you include `Ctrl+Alt`, then on layouts that type symbols
+  with the AltGr key (such as the German layout), you cannot type those symbols while operating the
+  list.
+- You cannot write the same combination for the next item and the previous item (if you do, the
+  previous item is disabled).
+- **With the modifier key you changed to, all 26 letters become search.** The keys that were assigned
+  there become unusable. For example, if you set `"Ctrl"`, then pressing `Ctrl+D` (permanently
+  delete), `Ctrl+U` (user command), `Ctrl+K` (copy to a bookmark) and the like only starts a search
+  (they can still be used from the menu or the command palette. The 6 that go back to the `Shift`
+  side can be used with `Shift` only when `Shift` is no longer reserved for search. See the next
+  bullet). The new default assignments such as `Ctrl+C` / `Ctrl+X` / `Ctrl+V` (clipboard), `Ctrl+A`,
+  `Ctrl+Z` / `Ctrl+Y`, `Ctrl+L`, `Ctrl+T` / `Ctrl+W` and `Ctrl+F` also become unusable in the same
+  way. A bare `Z` / `Y` has no Undo / Redo assignment, so in this case you do Undo / Redo from the
+  Edit menu or the command palette (`undo` / `redo`). The same applies if you write only
+  `backward = "Shift"` without `forward`, because the next item then becomes `Ctrl`.
+- **If you write `forward = "Ctrl"`, you can start a search with `Ctrl` + letter as before.** In that
+  case `Shift` + letter is no longer reserved for search, and the earlier `Shift+C` / `Shift+M` (copy
+  / move to a bookmark), `Shift+D` (permanently delete), `Shift+L` (bookmark list), `Shift+O`
+  (reverse path sync) and `Shift+X` (user command) can be used as they were (if you do not write
+  `forward`, it becomes the new default `Shift`. The fallback targets such as `Ctrl+K` are used for
+  search, so they cannot be used).
+- If you include `Alt`, then while you are operating the list or the folder tree you can no longer
+  open a menu with `Alt` + letter (you can open it by pressing `Alt` alone or with `F10`).
+- A freed modifier key (such as `Shift` + letter when you made it `Alt`) can be assigned in
+  `[keybindings]`.
 
-### 項目へ飛ぶ検索の途中でできること
+### Matching jump-to-item search in the middle of names
 
-`Shift` + 英字で検索している間は、次のキーが検索を続けたまま使えます。
+By default, jump-to-item search (`Shift` + letter) jumps to an item whose name **starts** with the
+typed letters. If you write the following in `config.toml`, it also jumps to an item that contains the
+typed letters in the **middle** of the name (typing `port` jumps to `report.txt`).
 
-| キー | 動作 |
+```toml
+[incremental_search]
+match_mode = "substring"  # also match in the middle (default is "prefix" = start only)
+```
+
+- You can also switch it with "Match anywhere in the file name (substring match)" under *Search >
+  Incremental search* in the Settings dialog.
+- It takes effect when you press OK in the Settings dialog, or when you start again.
+- If you use migemo (the feature that finds Japanese names from Latin letters), Japanese names are
+  likewise matched from the middle.
+- While searching, the part of the names of the items visible in the list that matches the typed
+  letters is colored (underlined in high contrast).
+- Only while searching, `Tab` switches between start / middle (only for that search; the next search
+  returns to the value in the settings).
+
+### What you can do during jump-to-item search
+
+While you are searching with `Shift` + letter, the following keys can be used while continuing the
+search.
+
+| Key | Action |
 |---|---|
-| `↓` / `↑` | 次 / 前の当たる項目へ移る |
-| `Ctrl+Space` | 当たる項目をすべてマークする（今あるマークはそのまま） |
-| `Tab` | 名前の先頭だけに当てるか、途中にも当てるかを切り替える |
-| `Shift+Space` | マークした項目だけを検索の対象にする（もう一度押すと元に戻る） |
+| `↓` / `↑` | Moves to the next / previous matching item |
+| `Ctrl+Space` | Marks all matching items (the marks you already have stay) |
+| `Tab` | Switches between matching only the start of the name and matching in the middle too |
+| `Shift+Space` | Limits the search to the marked items only (press again to return) |
 
-- 切り替えはその検索の間だけです。検索が終わると元に戻ります。
-- 検索していないときの `Tab`・`Space`・カーソルキーの働きは変わりません。
+- The switch lasts only for that search. When the search ends, it goes back.
+- The behavior of `Tab`, `Space` and the cursor keys when not searching does not change.
 
-### 書き間違えたときは
+### If you make a mistake
 
-存在しないコマンド名、読めないキー、割り当てられないキーを書いた場合は、その行だけが
-無視されて既定のまま起動します。**アプリが起動しなくなることはありません。**
+If you write a command name that does not exist, a key that cannot be read, or a key that cannot be
+assigned, only that line is ignored and NextFiler starts with the defaults. **The app never fails to
+start.**
 
 ---
 
-設定ファイルの場所と他の設定項目は [設定](configuration.md) を参照してください。
+For the location of the configuration file and the other settings, see [Settings](configuration.md).

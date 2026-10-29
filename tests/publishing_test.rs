@@ -240,9 +240,9 @@ fn the_license_is_spelled_the_same_in_all_three_places() {
     );
 }
 
-/// README の「## ライセンス」節の本文（次の `## ` まで）。
+/// README の `## License` 節の本文（次の `## ` まで）。
 fn license_section(readme: &str) -> String {
-    const HEADING: &str = "## ライセンス";
+    const HEADING: &str = "## License";
     let start = readme
         .find(HEADING)
         .unwrap_or_else(|| panic!("README.md に `{HEADING}` が無い"));
@@ -259,10 +259,10 @@ fn license_section(readme: &str) -> String {
 /// あるだけで通ってしまう。
 #[test]
 fn the_license_section_stops_at_the_next_heading() {
-    let readme = "# T\n\n## ライセンス\n\nMIT です。\n\n## 次\n\nここは入らない\n";
+    let readme = "# T\n\n## License\n\nMIT.\n\n## Next\n\nnot included\n";
     let section = license_section(readme);
-    assert!(section.contains("MIT です。"));
-    assert!(!section.contains("ここは入らない"), "{section}");
+    assert!(section.contains("MIT."));
+    assert!(!section.contains("not included"), "{section}");
 }
 
 // ---------------------------------------------------------------------------
@@ -369,11 +369,14 @@ fn the_notices_agree_with_the_actual_dependency_count() {
 
 /// `THIRD-PARTY-NOTICES.md` がクレート数を申告している 2 か所。
 ///
-/// 表の合計だけを見ると、前文の「◯◯ クレートです」が古いまま通る。逆も同じなので両方見る。
+/// 表の合計だけを見ると、前文の「◯◯ runtime crates」が古いまま通る。逆も同じなので両方見る。
 fn declared_crate_counts(notices: &str) -> Vec<(&'static str, usize)> {
     vec![
-        ("前文のクレート数", number_before(notices, " クレートです")),
-        ("表の合計", number_after(notices, "**合計** | **")),
+        (
+            "前文のクレート数",
+            number_before(notices, " runtime crates"),
+        ),
+        ("表の合計", number_after(notices, "**Total** | **")),
     ]
 }
 

@@ -1,33 +1,33 @@
 # NextFiler
 
-Windows 向けの、キーボード操作を主軸としたファイルマネージャーです。
+A Windows file manager built around keyboard operation.
 
-## すぐ使う
+## Quick start
 
-1. この zip の中身を、書き込みできるフォルダーへそのまま展開します。
-2. `nextfiler.exe` をダブルクリックします。インストール作業は要りません。
+1. Extract the contents of this zip as they are into a writable folder.
+2. Double-click `nextfiler.exe`. No installation is needed.
 
-設定は `nextfiler.exe` と同じフォルダーの `config.toml` に保存されます（初回起動時に
-アプリが作ります）。`C:\Program Files` の下など書き込みが制限される場所へ置くと、
-ウィンドウの位置や表示設定が保存されません。
+Settings are saved in `config.toml` in the same folder as `nextfiler.exe` (the app creates it on the
+first launch). If you put NextFiler in a place where writing is restricted, such as under
+`C:\Program Files`, the window position and display settings are not saved.
 
-## 同梱物
+## What is included
 
-| ファイル | 内容 |
+| File | Contents |
 | --- | --- |
-| `nextfiler.exe` | 本体 |
-| `config.toml.example` | 設定ファイルの見本。設定できる項目がコメント付きで並んでいます |
-| `docs\README.md` | 使い方の入口。インストール・ショートカット・設定・クラウド接続・困ったときは |
-| `LICENSE` | 本体のライセンス（MIT） |
-| `THIRD-PARTY-NOTICES.md` | 同梱するサードパーティー製ライブラリーのうち、独自の条項を持つものの告知 |
-| `THIRD-PARTY-LICENSES.md` | 同上、クレートごとの著作権表示と許諾条項の一覧 |
+| `nextfiler.exe` | The program itself |
+| `config.toml.example` | A sample configuration file. The items you can set are listed with comments |
+| `docs\README.md` | The entry point to how to use NextFiler: installation, shortcuts, settings, cloud connections, troubleshooting |
+| `LICENSE` | The license of NextFiler itself (MIT) |
+| `THIRD-PARTY-NOTICES.md` | Notices for those bundled third-party libraries that have terms of their own |
+| `THIRD-PARTY-LICENSES.md` | Ditto: a list of the copyright notices and license terms, crate by crate |
 
-設定を手で書くときは、`config.toml.example` を `config.toml` という名前でコピーし、
-変えたい項目だけを残してください。すべての項目を書く必要はありません。
+To write settings by hand, copy `config.toml.example` under the name `config.toml` and keep only the
+items you want to change. You do not need to write all of the items.
 
-## 困ったときは
+## Troubleshooting
 
-`docs\troubleshooting.md` に、よくある問題と対処があります。キー割り当ての一覧は
-アプリの `F1` でも開けます（`Esc` で閉じます）。
+`docs\troubleshooting.md` describes common problems and what to do about them. The list of key
+bindings can also be opened with `F1` in the app (close it with `Esc`).
 
-最新版とソースコードは https://github.com/kodamanaoki/nextfiler にあります。
+The latest version and the source code are at https://github.com/kodamanaoki/nextfiler.

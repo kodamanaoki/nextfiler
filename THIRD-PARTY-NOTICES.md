@@ -1,66 +1,67 @@
-# サードパーティーのライセンス告知
+# Third-Party License Notices
 
-NextFiler 本体は [MIT License](LICENSE) ですが、実行ファイルには Rust のクレートとして
-取り込んだサードパーティー製のコードが含まれます。この文書は、そのうち**普通の
-MIT / Apache-2.0 の告知では済まないもの**——独自条項を持つもの、複製物への全文同梱を
-求めるもの、そして未解消の非互換——を扱います。
+The NextFiler program itself is under the [MIT License](LICENSE), but the executable contains
+third-party code that was pulled in as Rust crates. This document covers the part of that code for
+which **an ordinary MIT / Apache-2.0 notice is not enough** — code with terms of its own, code that
+requires the full text to accompany copies, and an unresolved incompatibility.
 
-MIT / Apache-2.0 / BSD / ISC / Zlib といった許容的ライセンスは、いずれも「著作権表示と
-許諾表示を複製物に含めること」を求めます。クレートごとの著作権表示を網羅した一覧は、
-リリース zip に同梱する `THIRD-PARTY-LICENSES.md` が**機械生成**します（#1513）。この
-文書には載せません。
-複数のライセンスから選べるもの（`MIT OR Apache-2.0` のような `OR` 表記）は、いずれも
-MIT または Apache-2.0 を選択します。
+Permissive licenses such as MIT / Apache-2.0 / BSD / ISC / Zlib all require "including the
+copyright notice and the permission notice in copies". The list of copyright notices that covers
+every crate is **machine-generated** (#1513) into `THIRD-PARTY-LICENSES.md`, which is bundled in the
+release zip. It is not reproduced in this document.
+For crates that offer a choice of licenses (the `OR` notation, such as `MIT OR Apache-2.0`), the
+choice is always MIT or Apache-2.0.
 
 ---
 
-## 依存の全体像
+## Overview of the dependencies
 
-2026-10-24 時点、ビルドに入るランタイム依存（`dev-dependencies` と
-`build-dependencies` を除いた通常依存）は 439 クレートです。次のコマンドで数え直せます。
+As of 2026-10-24, the dependencies that go into the build (regular dependencies, excluding
+`dev-dependencies` and `build-dependencies`) come to 439 runtime crates. You can recount them with
+the following command.
 
 ```bash
 cargo metadata --format-version 1
 ```
 
-**この数と、許容的なライセンスだけで満たせることは、`tests/publishing_test.rs` が機械で
-押さえています**（#1837）。判定は許可リスト方式なので、**見慣れない SPDX 識別子が増えた
-場合もそこが赤になります**——中身を判断してから表に足す運用です。依存を足して数が変わった
-ときも同じく赤になります。
+**`tests/publishing_test.rs` checks mechanically both this number and that the dependencies can be
+satisfied with permissive licenses alone** (#1837). The check uses an allowlist, so **it also goes
+red when an unfamiliar SPDX identifier appears** — the rule is to judge its contents first and then
+add it to the table. It goes red in the same way when you add a dependency and the number changes.
 
-| ライセンス | クレート数 | この文書での扱い |
+| License | Crates | How this document treats it |
 | --- | ---: | --- |
-| **MIT または Apache-2.0 を選べるもの**（単独および `OR` 組み合わせ） | 401 | 一覧は `THIRD-PARTY-LICENSES.md` へ |
-| `Unicode-3.0` | 18 | [全文を掲載](#unicode-30icu4x) |
-| `BSD-3-Clause` 単独 | 8 | [下記](#bsd-3-clause--bsd-2-clause) |
-| `ISC` 単独 | 2 | `rustls-webpki` / `untrusted`。著作権表示のみ（`THIRD-PARTY-LICENSES.md` に載る） |
-| `(Apache-2.0 OR MIT) AND BSD-3-Clause` | 1 | [encoding_rs](#bsd-3-clause-encoding_rs-の-whatwg-データ) |
-| `(MIT OR Apache-2.0) AND Unicode-3.0` | 1 | `unicode-ident`。[Unicode-3.0](#unicode-30icu4x) の告知も要る |
-| `Apache-2.0 AND ISC` | 1 | `ring`。両方の告知が要る（`THIRD-PARTY-LICENSES.md` に載る） |
-| `BSD-2-Clause` 単独 | 1 | `arrayref`。[下記](#bsd-3-clause--bsd-2-clause) |
-| `CC0-1.0 OR MIT-0` | 1 | `ppmd-rust`。MIT-0 を選択（告知不要） |
-| `CDLA-Permissive-2.0` | 1 | [全文を掲載](#cdla-permissive-20-webpki-root-certs) |
-| `MPL-2.0` | 1 | [下記](#mpl-20-option-ext) |
-| `Zlib` 単独 | 2 | `slotmap` / `zlib-rs`。著作権表示のみ（`THIRD-PARTY-LICENSES.md` に載る） |
-| `bzip2-1.0.6` | 1 | [全文を掲載](#bzip2-106-libbz2-rs-sys) |
-| **合計** | **439** | |
+| **Those that offer a choice of MIT or Apache-2.0** (alone and in `OR` combinations) | 401 | The list is in `THIRD-PARTY-LICENSES.md` |
+| `Unicode-3.0` | 18 | [Full text included](#unicode-30-icu4x) |
+| `BSD-3-Clause` alone | 8 | [See below](#bsd-3-clause--bsd-2-clause) |
+| `ISC` alone | 2 | `rustls-webpki` / `untrusted`. Copyright notice only (listed in `THIRD-PARTY-LICENSES.md`) |
+| `(Apache-2.0 OR MIT) AND BSD-3-Clause` | 1 | [encoding_rs](#bsd-3-clause-encoding_rs-whatwg-data) |
+| `(MIT OR Apache-2.0) AND Unicode-3.0` | 1 | `unicode-ident`. The [Unicode-3.0](#unicode-30-icu4x) notice is also needed |
+| `Apache-2.0 AND ISC` | 1 | `ring`. Both notices are needed (listed in `THIRD-PARTY-LICENSES.md`) |
+| `BSD-2-Clause` alone | 1 | `arrayref`. [See below](#bsd-3-clause--bsd-2-clause) |
+| `CC0-1.0 OR MIT-0` | 1 | `ppmd-rust`. MIT-0 is chosen (no notice needed) |
+| `CDLA-Permissive-2.0` | 1 | [Full text included](#cdla-permissive-20-webpki-root-certs) |
+| `MPL-2.0` | 1 | [See below](#mpl-20-option-ext) |
+| `Zlib` alone | 2 | `slotmap` / `zlib-rs`. Copyright notice only (listed in `THIRD-PARTY-LICENSES.md`) |
+| `bzip2-1.0.6` | 1 | [Full text included](#bzip2-106-libbz2-rs-sys) |
+| **Total** | **439** | |
 
-1 行目に畳んだ 401 クレートには、`OR` の選択肢に**コピーレフトを含むもの**が混ざって
-います——`self_cell`（`Apache-2.0 OR GPL-2.0-only`）と `r-efi`
-（`MIT OR Apache-2.0 OR LGPL-2.1-or-later`）で、いずれも許容的なほうを選ぶため義務は
-生じません。**選択肢が無いコピーレフトは 1 件もありません**。
+The 401 crates folded into the first row include some whose `OR` choices **contain a copyleft
+license** — `self_cell` (`Apache-2.0 OR GPL-2.0-only`) and `r-efi`
+(`MIT OR Apache-2.0 OR LGPL-2.1-or-later`). Both choose the permissive option, so no obligation
+arises. **There is not a single copyleft crate that has no alternative.**
 
-`unrar` / `unrar_sys` は上表では 1 行目に数えられていますが、**クレートの申告と同梱物の
-実体が食い違います**。次節で扱います。
+`unrar` / `unrar_sys` are counted in the first row of the table above, but **what the crate declares
+and what it actually bundles disagree**. The next section covers them.
 
 ---
 
-## UnRAR（RAR 書庫の展開）
+## UnRAR (extracting RAR archives)
 
-`unrar` / `unrar_sys` クレートは、`vendor/unrar/` に UnRAR のソースコードを同梱しています。
-クレート自体の `license` フィールドは `MIT OR Apache-2.0` ですが、同梱されたコードに
-適用されるのは以下の UnRAR ライセンスです。**その第 2 項は、再配布に際して当該条項の
-全文を license または documentation に含めることを求めています。**
+The `unrar` / `unrar_sys` crates bundle the UnRAR source code in `vendor/unrar/`. The crate's own
+`license` field is `MIT OR Apache-2.0`, but the license that applies to the bundled code is the
+UnRAR license below. **Its clause 2 requires that, on redistribution, the full text of that clause
+be included in the license or in the documentation.**
 
 ```text
  ******    *****   ******   UnRAR - free utility for RAR archives
@@ -107,30 +108,30 @@ cargo metadata --format-version 1
                                             Alexander L. Roshal
 ```
 
-NextFiler は RAR 書庫を**読む**だけで、RAR 形式で圧縮する機能は持ちません
-（[圧縮形式プロバイダー](docs/dev/development/archive_providers.md)）。第 2 項の
-「RAR 互換アーカイバーの開発」には当たりません。
+NextFiler only **reads** RAR archives and has no feature for compressing into the RAR format
+([archive format providers](docs/dev/development/archive_providers.md)). It does not fall under
+clause 2's "development of a RAR compatible archiver".
 
 ---
 
 ## MPL-2.0: option-ext
 
-`dirs` → `dirs-sys` → `option-ext` が Mozilla Public License 2.0 です。MPL-2.0 は
-**ファイル単位**のコピーレフトで、当該ファイルを改変しない限り、他のコードのライセンスには
-影響しません。NextFiler は `option-ext` を無改変で利用しています。
+`dirs` → `dirs-sys` → `option-ext` is under the Mozilla Public License 2.0. MPL-2.0 is a
+**file-level** copyleft, and it does not affect the licenses of other code unless that file is
+modified. NextFiler uses `option-ext` unmodified.
 
-ソースコードは https://github.com/soc/option-ext から、ライセンス全文は
-https://www.mozilla.org/MPL/2.0/ から入手できます。
+The source code is available from https://github.com/soc/option-ext, and the full license text from
+https://www.mozilla.org/MPL/2.0/.
 
 ---
 
-## Unicode-3.0（ICU4X）
+## Unicode-3.0 (ICU4X)
 
-`url` → `idna` 経由で ICU4X のクレート 18 本（`icu_collections` / `icu_locale_core` /
+Through `url` → `idna`, 18 ICU4X crates (`icu_collections` / `icu_locale_core` /
 `icu_normalizer` / `icu_normalizer_data` / `icu_properties` / `icu_properties_data` /
 `icu_provider` / `litemap` / `potential_utf` / `tinystr` / `writeable` / `yoke` /
-`yoke-derive` / `zerofrom` / `zerofrom-derive` / `zerotrie` / `zerovec` / `zerovec-derive`）が
-入ります。`unicode-ident` も `(MIT OR Apache-2.0) AND Unicode-3.0` です。
+`yoke-derive` / `zerofrom` / `zerofrom-derive` / `zerotrie` / `zerovec` / `zerovec-derive`) come
+in. `unicode-ident` is also `(MIT OR Apache-2.0) AND Unicode-3.0`.
 
 ```text
 UNICODE LICENSE V3
@@ -176,14 +177,15 @@ authorization of the copyright holder.
 SPDX-License-Identifier: Unicode-3.0
 ```
 
-ICU4X の一部は ICU4C / ICU4J から取り込まれており、`ICU 1.8.1 to ICU 57.1 © 1995-2016
-International Business Machines Corporation and others` の著作権表示も伴います。
+Part of ICU4X was taken from ICU4C / ICU4J, and it also carries the copyright notice `ICU 1.8.1 to
+ICU 57.1 © 1995-2016 International Business Machines Corporation and others`.
 
 ---
 
 ## bzip2-1.0.6: libbz2-rs-sys
 
-`bzip2` → `libbz2-rs-sys` は bzip2 / libbzip2 と同じライセンス（BSD 類似の 4 条項）です。
+`bzip2` → `libbz2-rs-sys` is under the same license as bzip2 / libbzip2 (a BSD-like license with four
+clauses).
 
 ```text
 The original program, "bzip2", the associated library "libbzip2", and all
@@ -235,9 +237,9 @@ bzip2/libbzip2 version 1.1.0 of 6 September 2010
 
 ## CDLA-Permissive-2.0: webpki-root-certs
 
-`reqwest` → `rustls-platform-verifier` → `webpki-root-certs` は、Mozilla の CA 証明書
-ストアを Rust のデータとして配布するクレートです。**第 2.1 項が、データを共有する際に
-この契約の本文を利用可能にすることを求めます。**
+`reqwest` → `rustls-platform-verifier` → `webpki-root-certs` is a crate that distributes
+Mozilla's CA certificate store as Rust data. **Clause 2.1 requires that the text of this agreement
+be made available when the data is shared.**
 
 ```text
 # Community Data License Agreement - Permissive - Version 2.0
@@ -305,10 +307,10 @@ insights.
 
 ---
 
-## BSD-3-Clause: encoding_rs の WHATWG データ
+## BSD-3-Clause: encoding_rs WHATWG data
 
-`encoding_rs` は `(Apache-2.0 OR MIT) AND BSD-3-Clause` です。`AND` の側は WHATWG
-Encoding Standard 由来のデータで、著作権者が Mozilla ではなく WHATWG になります。
+`encoding_rs` is `(Apache-2.0 OR MIT) AND BSD-3-Clause`. The `AND` side is data derived from the
+WHATWG Encoding Standard, and its copyright holder is WHATWG rather than Mozilla.
 
 ```text
 Copyright © WHATWG (Apple, Google, Mozilla, Microsoft).
@@ -341,8 +343,9 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ## BSD-3-Clause / BSD-2-Clause
 
-上記のほか、`curve25519-dalek` / `ed25519-dalek` / `subtle` / `tiny-skia` /
-`tiny-skia-path` / `zstd` / `zstd-safe` / `zstd-sys`（BSD-3-Clause。`zstd` 系は 0.14 で
-MIT / Apache-2.0 から、同梱する C 版 zstd と同じ条項へ移った——#2767）と `arrayref`（BSD-2-Clause）が入ります。いずれも
-著作権表示と条項の複製を求める同型の告知で足りるため、著作権者ごとの表示は
-`THIRD-PARTY-LICENSES.md` に載ります。
+In addition to the above, `curve25519-dalek` / `ed25519-dalek` / `subtle` / `tiny-skia` /
+`tiny-skia-path` / `zstd` / `zstd-safe` / `zstd-sys` (BSD-3-Clause; the `zstd` crates moved in 0.14
+from MIT / Apache-2.0 to the same terms as the bundled C zstd — #2767) and `arrayref`
+(BSD-2-Clause) come in. All of them are covered by the same kind of notice, which requires
+reproducing the copyright notice and the terms, so the notice for each copyright holder is listed in
+`THIRD-PARTY-LICENSES.md`.

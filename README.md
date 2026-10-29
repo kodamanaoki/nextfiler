@@ -1,70 +1,73 @@
 # NextFiler
 
-Windows 向けの、モダンで高速な、キーボード操作を主軸としたファイルマネージャーです。
+A modern, fast file manager for Windows, built around keyboard operation.
 
-## 概要
+## Overview
 
-NextFiler は、キーボードによる効率的な操作とモダンなユーザーインターフェースの両立を目指した
-ファイルマネージャーです。Rust の持つ安全性を活かし、Win32 API を直接利用することで、軽量かつ
-レスポンスの良い動作を実現しています。
+NextFiler is a file manager that aims to combine efficient keyboard operation with a modern user
+interface. It uses the safety of Rust and calls the Win32 API directly, which makes it lightweight
+and responsive.
 
-## 主な機能
+## Main features
 
-- **キーボード主軸の操作**: 矢印キーやショートカットキーのみでほぼ全ての操作が完結します。
-  キー割り当ては設定ダイアログ（カスタマイズ › キーバインド）または設定ファイルで変更できます。
-- **2 画面分割とタブ**: 左右にペインを配置してファイルの比較・移動・コピーを直感的に行え、
-  それぞれをタブで切り替えられます。
-- **非同期ファイル操作**: コピー・移動・削除などの時間のかかる操作はバックグラウンドで実行され、
-  操作中に UI がフリーズしません。
-- **多様なストレージ**: ローカルに加え、圧縮ファイルの中身、クラウドストレージ
-  （SharePoint / OneDrive / Google Drive / Dropbox / Box / pCloud）、ネットワーク
-  （SMB / SFTP / FTP / WebDAV / S3 / Seafile / MEGA）、USB でつないだスマホ・カメラ（MTP / PTP）を
-  同じ操作でブラウズできます。
-- **検索と絞り込み**: 一覧をその場で絞り込む即時フィルター、結果をフォルダーのように開ける検索、
-  コマンド名で実行するコマンドパレットを備えます。
-- **ドラッグ & ドロップ / クリップボード**: エクスプローラーとの相互のドラッグ & ドロップ、
-  コピー・切り取り・貼り付けに対応します。
-- **取り消し / やり直し**: ファイル操作を複数段さかのぼって取り消せます。
-- **表示のカスタマイズ**: 詳細表示とグリッド / アイコン表示、プレビュー（別窓にもできます）、
-  隠しファイルや列の切り替え。設定はフォルダーごとに覚えます。
-- **ファイル整理ツール**: 一括リネーム、フォルダーの比較 / 同期、重複ファイルの検索、
-  ファイルの分割 / 結合、チェックサムの計算。
-- **タグ**: ファイルにタグを付けて、タグ単位で一覧にまとめて開けます。
-- **履歴と安全網**: 操作ログ、取り消し履歴、クリップボード履歴、仮想ごみ箱。
-- **常駐・マウスジェスチャ・コマンドバー**: 使い方に合わせて呼び出し方を選べます。
-- **設定ダイアログ**: 表示・操作・キー割り当てなどを画面上で変更できます。
-- **多言語対応 (i18n)**: 日本語と英語に対応しています。
+- **Keyboard-centered operation**: Almost every operation can be completed with the arrow keys and
+  keyboard shortcuts alone. Key bindings can be changed in the Settings dialog
+  (Customize > Key bindings) or in the configuration file.
+- **Dual pane and tabs**: Place two panes side by side to compare, move and copy files intuitively,
+  and switch between folders with a tab in each pane.
+- **Asynchronous file operations**: Time-consuming operations such as copy, move and delete run in
+  the background, so the UI does not freeze while they run.
+- **Many kinds of storage**: In addition to local drives, you can browse the contents of archives,
+  cloud storage (SharePoint / OneDrive / Google Drive / Dropbox / Box / pCloud), network locations
+  (SMB / SFTP / FTP / WebDAV / S3 / Seafile / MEGA), and phones and cameras connected over USB
+  (MTP / PTP) with the same operations.
+- **Search and filter**: An instant filter that narrows the list in place, a search whose results
+  open like a folder, and a command palette that runs commands by name.
+- **Drag and drop / clipboard**: Drag and drop in both directions with Explorer, and copy, cut and
+  paste.
+- **Undo / Redo**: File operations can be undone several steps back.
+- **Customizable display**: Details view and grid / icon views, a preview (which can also be shown
+  in a separate window), and toggles for hidden files and columns. The settings are remembered for
+  each folder.
+- **File organizing tools**: Batch rename, folder compare / sync, duplicate file search, file
+  split / join, and checksum calculation.
+- **Tags**: Tag files and open all files with a tag together as one list.
+- **History and safety nets**: Operation log, Undo history, clipboard history, and Virtual Trash.
+- **Resident mode, mouse gestures and command bar**: Choose how to call NextFiler to suit the way
+  you work.
+- **Settings dialog**: Change the display, operation, key bindings and more on screen.
+- **Multilingual support (i18n)**: Japanese and English are supported.
 
-## 入手する
+## Getting NextFiler
 
-[Releases ページ](https://github.com/kodamanaoki/nextfiler/releases) から
-`nextfiler-<バージョン>-x64.zip` をダウンロードし、書き込みできるフォルダーへ展開して
-`nextfiler.exe` を実行してください。インストール作業は不要です。zip にはユーザーガイド・
-設定ファイルの見本・ライセンス告知が入っています。
+Download `nextfiler-<version>-x64.zip` from the
+[Releases page](https://github.com/kodamanaoki/nextfiler/releases), extract it to a writable folder,
+and run `nextfiler.exe`. No installation is needed. The zip contains the user guide, a sample
+configuration file and the license notices.
 
-実行ファイルを差し替えるだけでよい場合のために、`nextfiler.exe` 単体も同じページに
-置いてあります。
+For those who only need to replace the executable, `nextfiler.exe` alone is also available on the
+same page.
 
-動作環境は Windows 10 / 11 です。
+NextFiler runs on Windows 10 / 11.
 
-設定は実行ファイルと同じディレクトリの `config.toml` に保存されます。書き方の見本として
-[`config.toml.example`](config.toml.example) を同梱しています。
+Settings are saved in `config.toml` in the same directory as the executable. A sample showing how to
+write it, [`config.toml.example`](config.toml.example), is included.
 
-## ドキュメント
+## Documentation
 
-| 対象 | ドキュメント |
+| For | Documentation |
 | --- | --- |
-| 使う人 | [ユーザーガイド](docs/user/README.md) — インストール・ショートカット・設定・クラウド接続・困ったときは |
-| 開発する人 | [開発者向けドキュメント](docs/dev/README.md) — アーキテクチャ・開発ガイド・詳細仕様 |
-| 協力する人 | [CONTRIBUTING.md](CONTRIBUTING.md) — 不具合の報告・機能の提案・Pull Request の送り方 |
-| 脆弱性を見つけた人 | [SECURITY.md](SECURITY.md) — 公開の Issue に書かずに報告する方法 |
+| Users | [User guide](docs/user/README.md) — installation, shortcuts, settings, cloud connections, troubleshooting |
+| Developers | [Developer documentation](docs/dev/README.md) — architecture, development guide, detailed specifications |
+| Contributors | [CONTRIBUTING.md](CONTRIBUTING.md) — reporting bugs, suggesting features, sending Pull Requests |
+| Anyone who finds a vulnerability | [SECURITY.md](SECURITY.md) — how to report it without posting a public Issue |
 
-ビルド手順・プロジェクト構成・コーディング規約・CI は
-[開発者ガイド](docs/dev/development/guide.md) にあります。
+Build instructions, the project structure, coding conventions and CI are in the
+[developer guide](docs/dev/development/guide.md).
 
-## ライセンス
+## License
 
-[MIT License](LICENSE) です。Copyright (c) 2026 Naoki Kodama。
+Released under the [MIT License](LICENSE). Copyright (c) 2026 Naoki Kodama.
 
-実行ファイルには多数のサードパーティー製ライブラリーが含まれます。再配布に際して告知が
-必要なものは [サードパーティーのライセンス告知](THIRD-PARTY-NOTICES.md) にまとめてあります。
+The executable includes many third-party libraries. The notices that must accompany redistribution
+are collected in the [third-party license notices](THIRD-PARTY-NOTICES.md).

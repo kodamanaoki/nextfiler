@@ -785,7 +785,7 @@ pub fn render(notices: &[CrateNotice], product: &str, version: &str) -> Result<S
         let mut links = Vec::new();
         for text in &notice.texts {
             let index = assign(text, &who);
-            links.push(format!("[{index}](#本文-{index})"));
+            links.push(format!("[{index}](#text-{index})"));
         }
         writeln!(
             rows,
@@ -813,64 +813,64 @@ pub fn render(notices: &[CrateNotice], product: &str, version: &str) -> Result<S
     }
 
     let mut out = String::new();
-    writeln!(out, "# {product} {version} サードパーティーライセンス一覧")
-        .map_err(|why| why.to_string())?;
+    writeln!(out, "# {product} {version} Third-Party Licenses").map_err(|why| why.to_string())?;
     writeln!(out).map_err(|why| why.to_string())?;
     writeln!(
         out,
-        "{product} の実行ファイルには、次の {} 個のサードパーティー製クレートが含まれます。\n\
-         それぞれの著作権表示と許諾条項を掲載します。この文書は `cargo metadata` の\n\
-         ランタイム依存から機械生成しています。",
+        "The {product} executable contains the following {} third-party crates. Their copyright\n\
+         notices and license terms are reproduced below. This document is generated from the\n\
+         runtime dependencies reported by `cargo metadata`.",
         notices.len()
     )
     .map_err(|why| why.to_string())?;
     writeln!(out).map_err(|why| why.to_string())?;
     writeln!(
         out,
-        "独自条項を持つもの（UnRAR）と、全文の掲載が要るものの扱いは `THIRD-PARTY-NOTICES.md`\n\
-         にあります。複数のライセンスから選べるもの（`OR`）は MIT または Apache-2.0 を\n\
-         選択しています。"
+        "Components with terms of their own (UnRAR) and those whose full text must be reproduced\n\
+         are covered in `THIRD-PARTY-NOTICES.md`. Where a crate offers a choice of licenses\n\
+         (`OR`), MIT or Apache-2.0 is chosen."
     )
     .map_err(|why| why.to_string())?;
     writeln!(out).map_err(|why| why.to_string())?;
 
-    writeln!(out, "## ライセンス本文を同梱していないクレート").map_err(|why| why.to_string())?;
+    writeln!(out, "## Crates that do not ship a license text").map_err(|why| why.to_string())?;
     writeln!(out).map_err(|why| why.to_string())?;
     if synthesized_count == 0 {
-        writeln!(out, "ありません。").map_err(|why| why.to_string())?;
+        writeln!(out, "None.").map_err(|why| why.to_string())?;
     } else {
         writeln!(
             out,
-            "次の {synthesized_count} 個は、公開されているソースにライセンスファイルが\n\
-             含まれていません。申告された SPDX 識別子の正文を掲載し、著作権者は\n\
-             `Cargo.toml` の `authors` を記載しています。"
+            "The following {synthesized_count} crates do not include a license file in their\n\
+             published source. The canonical text of the declared SPDX identifier is reproduced,\n\
+             and the copyright holders are taken from `authors` in `Cargo.toml`."
         )
         .map_err(|why| why.to_string())?;
         writeln!(out).map_err(|why| why.to_string())?;
-        writeln!(out, "| クレート | 版 | 適用 | authors |").map_err(|why| why.to_string())?;
+        writeln!(out, "| Crate | Version | Applied | authors |").map_err(|why| why.to_string())?;
         writeln!(out, "| --- | --- | --- | --- |").map_err(|why| why.to_string())?;
         out.push_str(&synthesized_rows);
     }
     writeln!(out).map_err(|why| why.to_string())?;
 
-    writeln!(out, "## クレート一覧").map_err(|why| why.to_string())?;
+    writeln!(out, "## Crates").map_err(|why| why.to_string())?;
     writeln!(out).map_err(|why| why.to_string())?;
-    writeln!(out, "| クレート | 版 | 申告 | 適用 | 本文 |").map_err(|why| why.to_string())?;
+    writeln!(out, "| Crate | Version | Declared | Applied | Text |")
+        .map_err(|why| why.to_string())?;
     writeln!(out, "| --- | --- | --- | --- | --- |").map_err(|why| why.to_string())?;
     out.push_str(&rows);
     writeln!(out).map_err(|why| why.to_string())?;
 
-    writeln!(out, "## ライセンス本文").map_err(|why| why.to_string())?;
+    writeln!(out, "## License texts").map_err(|why| why.to_string())?;
     writeln!(out).map_err(|why| why.to_string())?;
     for (index, (text, users)) in &order {
-        writeln!(out, "### 本文 {index}").map_err(|why| why.to_string())?;
+        writeln!(out, "### Text {index}").map_err(|why| why.to_string())?;
         writeln!(out).map_err(|why| why.to_string())?;
         writeln!(
             out,
-            "由来: {}{}",
+            "Source: {}{}",
             text.label,
             if text.synthesized {
-                "（SPDX の正文）"
+                " (canonical SPDX text)"
             } else {
                 ""
             }
@@ -879,7 +879,7 @@ pub fn render(notices: &[CrateNotice], product: &str, version: &str) -> Result<S
         writeln!(out).map_err(|why| why.to_string())?;
         writeln!(
             out,
-            "対象: {}",
+            "Used by: {}",
             users
                 .iter()
                 .map(|who| format!("`{who}`"))

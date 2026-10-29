@@ -263,7 +263,7 @@ fn the_rendered_notice_lists_every_crate() {
         .iter()
         .flat_map(|n| n.texts.iter().map(|t| t.body.as_str()))
         .collect();
-    let sections = rendered.matches("### 本文 ").count();
+    let sections = rendered.matches("### Text ").count();
     assert_eq!(
         sections,
         distinct.len(),
@@ -274,5 +274,81 @@ fn the_rendered_notice_lists_every_crate() {
     assert!(
         distinct.len() < total,
         "本文 {total} 個がすべて異なる。同じ本文を配っているクレートが 1 組も無いのは不自然"
+    );
+}
+
+/// 一覧の本文リンクが、すべて本文の見出しへ着地すること。
+///
+/// リンクのアンカーと見出しは `render` の別々の行が組むので、片方の綴りだけを変えると
+/// （#2594 で見出しを英訳したときのように）リンクが黙って行き先を失う。GitHub の
+/// スラッグ規則どおり「`### Text 3` → `#text-3`」で突き合わせ、どちらかに余りがあれば落とす。
+/// 配布 zip の利用者向け文書なので、`render` 自身が書く文に日本語が混じらないこと（#2593 の
+/// 方針）もここで見る。クレートから来る値（ライセンス本文・表の行・`Source:` / `Used by:` の
+/// 後ろ）は外す——依存が日本語の著作権者名を持ち込んだだけで赤になると、翻訳と無関係に落ちる。
+#[test]
+fn the_rendered_index_links_land_on_text_headings() {
+    let notices = collect(&repo_root()).unwrap_or_else(|why| panic!("告知を集められない: {why}"));
+    let rendered =
+        render(&notices, "NextFiler", "0.0.0").unwrap_or_else(|why| panic!("組めない: {why}"));
+
+    let headings: BTreeSet<String> = rendered
+        .lines()
+        .filter_map(|line| line.strip_prefix("### "))
+        .map(|title| title.to_lowercase().replace(' ', "-"))
+        .collect();
+    let mut targets = BTreeSet::new();
+    for piece in rendered.split("](#").skip(1) {
+        let end = piece.find(')').expect("リンクが閉じていない");
+        targets.insert(piece[..end].to_string());
+    }
+    assert!(
+        targets.len() > 100,
+        "本文リンクが {} 種しか無い。走査が空回りしている",
+        targets.len()
+    );
+    assert_eq!(
+        targets, headings,
+        "一覧のリンク先と本文の見出しが食い違っている（左: リンク先、右: 見出しのスラッグ）"
+    );
+
+    let lines: Vec<&str> = rendered.lines().collect();
+    let mut own_text = Vec::new();
+    let mut in_fence = false;
+    for (i, line) in lines.iter().enumerate() {
+        if line.starts_with("````") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        if line.starts_with('|') {
+            // 表は見出し行（直後が区切り行）だけが `render` の文。
+            if lines
+                .get(i + 1)
+                .is_some_and(|next| next.starts_with("| ---"))
+            {
+                own_text.push(*line);
+            }
+            continue;
+        }
+        match line.split_once(": ") {
+            Some((label @ ("Source" | "Used by"), _)) => own_text.push(label),
+            _ => own_text.push(line),
+        }
+    }
+    assert!(
+        own_text.iter().any(|line| line.starts_with("| Crate |")),
+        "表の見出し行を拾えていない。走査が空回りしている"
+    );
+    let japanese: Vec<&str> = own_text
+        .into_iter()
+        .filter(|line| nextfiler::infrastructure::i18n::contains_japanese(line))
+        .take(5)
+        .collect();
+    assert!(
+        japanese.is_empty(),
+        "生成した告知に日本語が残っている:\n{}",
+        japanese.join("\n")
     );
 }
