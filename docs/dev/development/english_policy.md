@@ -246,7 +246,9 @@ holds while D4 runs:
 
 - **Rust sources**: the comments, doc comments included, must not contain Japanese. String
   literals are not checked until D4-14 (§5), because Japanese test data is legitimate (§2).
-  Japanese quoted in backticks inside a comment is treated as test data.
+  Japanese quoted in a code span or a code fence inside a comment is treated as test data. The
+  guard cannot tell a quoted Japanese sentence from data, so prose put in backticks passes it;
+  review catches that.
 - **Every other tracked text file** — scripts, workflows, `Cargo.toml`, icons, manifests — must
   not contain Japanese anywhere. Markdown is left to §6.2; the catalogs (`assets/i18n/`) and
   `tests/fixtures/` are exempt (§2).

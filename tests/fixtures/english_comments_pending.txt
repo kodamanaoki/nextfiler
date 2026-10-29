@@ -3,7 +3,7 @@
 # Read by tests/english_comments_test.rs: a file outside this list must not contain Japanese
 # (in comments, for Rust sources), and a file on it must still contain some. Translating a
 # unit removes its section in the same PR. Never add a file, except one split out of a listed
-# file, which goes under the same unit. See docs/dev/development/english_policy.md section 5.
+# file, which goes under the same unit. See docs/dev/development/english_policy.md sections 5 and 6.3.
 
 ## D4-1 #2859 src/domain
 src/domain/acl.rs

@@ -18,8 +18,9 @@
 //!
 //! - **Rust sources**: the comments, doc comments included. String literals are not checked here —
 //!   Japanese test data is legitimate (policy §2), and telling it apart from log, panic and
-//!   assertion messages is left to D4-14 (#2872). Inside a comment, Japanese quoted in backticks
-//!   (`` `決算資料.xlsx` ``) is test data and is allowed.
+//!   assertion messages is left to D4-14 (#2872). Inside a comment, Japanese quoted in a code span
+//!   (`` `決算資料.xlsx` ``, also when it wraps across lines) or a code fence is test data and is
+//!   allowed.
 //! - **Every other tracked text file** (scripts, workflows, manifests, `Cargo.toml`, icons, …): the
 //!   whole file. Markdown is left to `tests/english_docs_test.rs`, the catalogs stay translated
 //!   (policy §2), and `tests/fixtures/` is test data.
@@ -90,25 +91,100 @@ fn is_by_design(rel: &str) -> bool {
     })
 }
 
-/// Removes the backtick spans of a comment, where Japanese test data may be quoted.
-fn without_code_spans(comment: &str) -> String {
-    let mut out = String::new();
-    for (i, part) in comment.split('`').enumerate() {
-        if i % 2 == 0 {
-            out.push_str(part);
-        }
-    }
-    out
+/// One comment as a reader sees it: a block comment, or a run of line comments on consecutive lines.
+struct CommentBlock {
+    first_line: usize,
+    /// The comments' text, one source line per line.
+    text: String,
 }
 
-/// The line numbers of the comments in `src` that contain Japanese outside backticks.
+/// Joins line comments on consecutive lines into one block. `lex` returns each `//` line on its
+/// own, but a code span or a code fence in rustdoc often wraps across lines; counting backticks
+/// line by line would hide the prose after a wrapped span and expose the data inside it.
+fn comment_blocks(src: &str) -> Vec<CommentBlock> {
+    let mut blocks: Vec<CommentBlock> = Vec::new();
+    // End of the previous comment when it was a line comment.
+    let mut prev_line_end: Option<usize> = None;
+    for c in common::lex(src).comments {
+        let is_line = c.text.starts_with("//");
+        let continues = is_line
+            && prev_line_end.is_some_and(|end| {
+                let gap = &src[end..c.start];
+                gap.matches('\n').count() == 1 && gap.trim().is_empty()
+            });
+        prev_line_end = is_line.then(|| c.start + c.text.len());
+        match blocks.last_mut() {
+            Some(block) if continues => {
+                block.text.push('\n');
+                block.text.push_str(&c.text);
+            }
+            _ => blocks.push(CommentBlock {
+                first_line: common::line_of(src, c.start),
+                text: c.text,
+            }),
+        }
+    }
+    blocks
+}
+
+/// The block with its code fences (```` ``` ````) and code spans (`` `…` ``) blanked, line for
+/// line — where Japanese test data may be quoted. A backtick without a partner opens nothing, so a
+/// stray one cannot hide the rest of the block.
+fn without_code(block: &str) -> String {
+    // Lines inside a fence are dropped; the fence lines themselves too.
+    let mut in_fence = false;
+    let kept: Vec<&str> = block
+        .split('\n')
+        .map(|line| {
+            let body = line
+                .trim_start()
+                .trim_start_matches(['/', '!', '*'])
+                .trim_start();
+            if body.starts_with("```") {
+                in_fence = !in_fence;
+                ""
+            } else if in_fence {
+                ""
+            } else {
+                line
+            }
+        })
+        .collect();
+    let mut ticks = kept.iter().map(|l| l.matches('`').count()).sum::<usize>();
+    // An odd count leaves the last backtick unpaired; it is read as a plain character.
+    let unpaired = ticks % 2 == 1;
+    let mut in_span = false;
+    let mut out = Vec::new();
+    for line in kept {
+        let mut visible = String::new();
+        for ch in line.chars() {
+            if ch == '`' {
+                ticks -= 1;
+                if !(unpaired && ticks == 0) {
+                    in_span = !in_span;
+                    continue;
+                }
+            }
+            if !in_span {
+                visible.push(ch);
+            }
+        }
+        out.push(visible);
+    }
+    out.join("\n")
+}
+
+/// The source lines of the comments in `src` that contain Japanese outside code spans and fences.
 fn japanese_comment_lines(src: &str) -> Vec<usize> {
-    common::lex(src)
-        .comments
-        .iter()
-        .filter(|c| contains_japanese(&without_code_spans(&c.text)))
-        .map(|c| common::line_of(src, c.start))
-        .collect()
+    let mut lines = Vec::new();
+    for block in comment_blocks(src) {
+        for (offset, line) in without_code(&block.text).split('\n').enumerate() {
+            if contains_japanese(line) {
+                lines.push(block.first_line + offset);
+            }
+        }
+    }
+    lines
 }
 
 /// What a file is checked for.
@@ -148,7 +224,7 @@ fn scanned_files() -> Vec<(String, Kind, String)> {
     out
 }
 
-/// Where Japanese was found in a file: line numbers (Rust comments) or the first line (other files).
+/// The lines of a file that contain Japanese: comment lines in a Rust source, any line elsewhere.
 fn japanese_in(kind: &Kind, text: &str) -> Vec<usize> {
     match kind {
         Kind::Rust => japanese_comment_lines(text),
@@ -249,11 +325,17 @@ fn f() {
     let c = '/';
     // English only, with test data `決算資料.xlsx`
     /* English block */
+    /// A span wrapped across lines: `C:/資料/
+    /// 決算.xlsx` stays data.
+    /// ```
+    /// let p = "資料/決算.xlsx";
+    /// ```
 }
 "##;
     assert!(
         japanese_comment_lines(src).is_empty(),
-        "Japanese in string literals, raw strings and backticks must not count as a comment"
+        "Japanese in string literals, raw strings, code spans (wrapped or not) and code fences \
+         must not count as a comment"
     );
 
     for (src, line) in [
@@ -264,6 +346,14 @@ fn f() {
         ("fn f() {\n    /* outer /* 入れ子 */ */\n}\n", 2),
         ("let s = \"//\"; // 末尾の日本語\n", 1),
         ("// `code` then 日本語 after it\n", 1),
+        // The prose after a span that wraps across lines is prose again.
+        ("/// see `foo\n/// bar` これは日本語\n", 2),
+        // A stray backtick opens nothing.
+        ("// it`s 日本語\n", 1),
+        // Lines of a block comment are counted one by one.
+        ("/* English\n   日本語 */\n", 2),
+        // A blank line ends a run of line comments, and with it any open span.
+        ("// `open\n\n// 日本語`\n", 3),
     ] {
         assert_eq!(
             japanese_comment_lines(src),
