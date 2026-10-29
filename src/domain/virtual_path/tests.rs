@@ -2248,7 +2248,7 @@ round_trip_table! {
     ],
     Seafile: VirtualPath::Seafile { .. } => [
         // **The short `seafile://` is HTTPS**, and plain HTTP is `seafilehttp://` (the same
-        // assignment as S3). The root `/` is the library list. The user is the login name (an email
+        // assignment as S3). The root `/` is the library list. The user is the account name (an email
         // address) and contains `@`.
         rt(
             "seafile_root_is_library_list",
@@ -2286,7 +2286,7 @@ round_trip_table! {
         ),
     ],
     Mega: VirtualPath::Mega { .. } => [
-        // It has no host, and the whole authority is the login name (containing `@`). The root is
+        // It has no host, and the whole authority is the account name (containing `@`). The root is
         // `/`.
         rt(
             "mega_root",
@@ -6000,7 +6000,7 @@ fn sample_s3(path: &str, secure: bool) -> VirtualPath {
     }
 }
 
-/// A Seafile sample for the round-trip table. `user` is the login name (an email address = it
+/// A Seafile sample for the round-trip table. `user` is the account name (an email address = it
 /// contains `@`).
 fn sample_seafile(path: &str, secure: bool) -> VirtualPath {
     VirtualPath::Seafile {
@@ -6174,7 +6174,7 @@ fn test_seafile_partial_eq_distinguishes_user_secure_port_and_path() {
             secure: true,
         }
     );
-    // A difference in user (the login name) is a different connection.
+    // A difference in user (the account name) is a different connection.
     assert_ne!(
         sample_seafile("/R", true),
         VirtualPath::Seafile {
@@ -6218,7 +6218,7 @@ fn test_seafile_address_bar_path_is_human_readable() {
 
 // ─── MEGA (#2536) ─────────────────────────────────────────────────────
 
-/// A MEGA sample for the round-trip table. `user` is the login name (an email address = it
+/// A MEGA sample for the round-trip table. `user` is the account name (an email address = it
 /// contains `@`, in lowercase canonical form).
 fn sample_mega(path: &str) -> VirtualPath {
     VirtualPath::Mega {
@@ -6227,8 +6227,8 @@ fn sample_mega(path: &str) -> VirtualPath {
     }
 }
 
-/// `mega://<login name>/<h>/<h>` ⇄ the variant. The login name contains `@`, and uppercase is
-/// aligned to lowercase. A login name alone, or with a trailing `/`, is the root.
+/// `mega://<account name>/<h>/<h>` ⇄ the variant. The account name contains `@`, and uppercase is
+/// aligned to lowercase. A account name alone, or with a trailing `/`, is the root.
 #[test]
 fn mega_url_roundtrip() {
     let vp = VirtualPath::from_string("mega://alice@example.com/AbCd1234/EfGh5678");
@@ -6242,14 +6242,14 @@ fn mega_url_roundtrip() {
         "mega://alice@example.com/AbCd1234/EfGh5678"
     );
 
-    // The login name is in the same canonical form as MegaConnections::endpoint_profile (trim +
+    // The account name is in the same canonical form as MegaConnections::endpoint_profile (trim +
     // lowercase). Handles are case-sensitive, so the path is not lowercased.
     assert_eq!(
         VirtualPath::from_string("mega://Alice@Example.COM/AbCd1234"),
         sample_mega("/AbCd1234")
     );
 
-    // A login name alone, or with a trailing `/`, is the root.
+    // A account name alone, or with a trailing `/`, is the root.
     assert_eq!(
         VirtualPath::from_string("mega://alice@example.com"),
         sample_mega("/")
@@ -6264,7 +6264,7 @@ fn mega_url_roundtrip() {
         sample_mega("/AbCd1234")
     );
 
-    // If the login name is empty, the user is empty (if there is one registration, that one; if
+    // If the account name is empty, the user is empty (if there is one registration, that one; if
     // several, it is treated as ambiguous).
     for url in ["mega://", "mega:///", "mega:///AbCd1234"] {
         let VirtualPath::Mega { user, .. } = VirtualPath::from_string(url) else {
@@ -6783,7 +6783,7 @@ fn non_root_locations_are_transferable() {
                 archive_path: Box::new(VirtualPath::Physical(PathBuf::from("C:\\data.zip"))),
                 internal_path: PathBuf::new(),
             },
-            "the archive root is the compressed file itself = 1 item inside the parent folder",
+            "the archive root is the archive file itself = 1 item inside the parent folder",
         ),
         (
             VirtualPath::Shell("::{645FF040-5081-101B-9F08-00AA002F954E}".to_string()),

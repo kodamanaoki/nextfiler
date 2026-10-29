@@ -522,7 +522,11 @@ mod tests {
             ),
             ("$FILE is the same", "-D$FILE", vec![literal("-D$FILE")]),
             ("$DIR is the same", "$DIR", vec![literal("$DIR")]),
-            ("longer spelling continues", "$MFX", vec![literal("$MFX")]),
+            (
+                "a longer spelling continues the same way",
+                "$MFX",
+                vec![literal("$MFX")],
+            ),
             ("digits make an unknown word", "$F1", vec![literal("$F1")]),
             ("`_` continues a name", "$D_TMP", vec![literal("$D_TMP")]),
             (
@@ -540,7 +544,11 @@ mod tests {
                 "$F を開く",
                 vec![Token::Macro(CommandMacro::FullPath), literal(" を開く")],
             ),
-            ("a bare $ at the end", "a$", vec![literal("a$")]),
+            (
+                "a bare $ at the end is also a literal",
+                "a$",
+                vec![literal("a$")],
+            ),
             (
                 "a lowercase spelling is the same macro",
                 "$f",

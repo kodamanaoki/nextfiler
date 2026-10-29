@@ -1066,8 +1066,9 @@ mod tests {
     fn compress_options_carries_the_level_even_when_the_format_does_not_offer_it() {
         for format in ArchiveFormat::ALL {
             for level in CompressionLevel::ALL {
-                let options = CompressOptions::new(*format, None, *level)
-                    .unwrap_or_else(|_| panic!("{format:?}/{level:?}: buildable without a key"));
+                let options = CompressOptions::new(*format, None, *level).unwrap_or_else(|_| {
+                    panic!("{format:?}/{level:?}: should be buildable without a key")
+                });
                 assert_eq!(options.level(), *level);
             }
         }

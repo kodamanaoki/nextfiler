@@ -398,7 +398,7 @@ mod tests {
         ] {
             assert!(
                 TimestampShift::parse(expr).is_none(),
-                "{expr:?} could be read"
+                "{expr:?} was unexpectedly accepted"
             );
         }
     }

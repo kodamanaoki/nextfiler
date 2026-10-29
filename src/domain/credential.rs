@@ -19,9 +19,9 @@ pub enum CredentialKind {
     SshAgent,
     /// Access key ID + secret access key (S3 / S3-compatible, #407).
     AccessKey,
-    /// Login name + API token (Seafile, #2537).
+    /// Account name + API token (Seafile, #2537).
     ApiToken,
-    /// Login name + saved session (MEGA, #2536).
+    /// Account name + saved session (MEGA, #2536).
     MegaSession,
     /// OAuth 2.0 token (cloud storage).
     Oauth,
@@ -77,14 +77,14 @@ pub enum Credential {
         secret_access_key: String,
         region: String,
     },
-    /// Login name + API token (Seafile, #2537).
+    /// Account name + API token (Seafile, #2537).
     ///
     /// **The password is not saved.** For a user with 2FA enabled, a saved password cannot be
     /// reused (a one-time code is needed every time), and the token is one per user and the same
-    /// value is returned at every login, so holding only the token is enough to reconnect.
-    /// `username` is a non-secret login name (an email address), and `token` is the secret part.
+    /// value is returned at every sign-in, so holding only the token is enough to reconnect.
+    /// `username` is a non-secret account name (an email address), and `token` is the secret part.
     ApiToken { username: String, token: String },
-    /// Login name + saved session (MEGA, #2536).
+    /// Account name + saved session (MEGA, #2536).
     ///
     /// `session` is the base64url of the byte sequence for saving a MEGA session (the SDK
     /// `dumpsession` format. `0x01 || ECB(session key, master key) || sid`). **The master key does
@@ -94,7 +94,7 @@ pub enum Credential {
     ///
     /// **The password is not saved.** For an account with 2FA enabled, a saved password cannot be
     /// reused (a one-time code is needed every time), and the session alone can resume. `username`
-    /// is a non-secret login name (an email address), and `session` is the secret part.
+    /// is a non-secret account name (an email address), and `session` is the secret part.
     MegaSession { username: String, session: String },
     /// An OAuth 2.0 token. Holds an existing [`AuthToken`] as is.
     Oauth(AuthToken),

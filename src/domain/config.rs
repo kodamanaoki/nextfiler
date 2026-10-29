@@ -353,7 +353,7 @@ pub struct AppConfig {
     /// pCloud settings (#2534). It holds no credentials (the embedded public client_id and the
     /// token flow).
     pub pcloud: Option<PCloudConfig>,
-    /// The list of bookmarks (registered folders).
+    /// The list of bookmarks (`registered_folders`).
     ///
     /// An entry without `path` has **only that entry** discarded on load (see
     /// [`deserialize_registered_folders`]).
@@ -397,7 +397,7 @@ pub struct AppConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub view_defaults: Option<ViewProperties>,
     /// Key binding customization (#41). A map of `"chord" = "command name"` that overrides the
-    /// default key assignments (the default table and the apply logic live in the presentation
+    /// default key bindings (the default table and the apply logic live in the presentation
     /// layer's `keyboard::binding`).
     ///
     /// A key (the TOML key) is a chord string such as `"K"` / `"Ctrl+K"` / `"Ctrl+Insert"` /
@@ -2046,7 +2046,7 @@ impl AppConfig {
     /// way but to remove the sentinel = drop the key itself.
     ///
     /// An emptied `folder_views` is folded to `None`. Unlike `pinned_folders`, it does not
-    /// distinguish "not seeded" from "cleared all" (an unregistered folder just falls to
+    /// distinguish "not seeded" from "cleared all" (a folder with no entry just falls to
     /// [`view_defaults`](Self::view_defaults), and there is nothing to re-seed), so there is no
     /// point in leaving an empty table written.
     ///
@@ -3086,7 +3086,7 @@ pub struct UserCommandConfig {
     /// (#1344).
     ///
     /// If unset or blank, it is for the `Ctrl+U` launcher only, as before, and appears neither
-    /// in the palette nor in key assignments (it is not made mandatory, so that existing settings
+    /// in the palette nor in key bindings (it is not made mandatory, so that existing settings
     /// keep working unchanged).
     ///
     /// The decision to accept it is made not here but by
@@ -3120,7 +3120,7 @@ pub struct UserCommandConfig {
     /// in dispatch and in the launcher.
     ///
     /// **Filtering applies only where candidates are listed** (the `Ctrl+U` launcher and the
-    /// right-click menu of `context_menus`). A launch named through an alias or a key assignment
+    /// right-click menu of `context_menus`). A launch named through an alias or a key binding
     /// is not filtered — since the user is naming that registration, going silently unresponsive
     /// because of the target's name would be harder to explain.
     ///
@@ -8025,7 +8025,7 @@ D = \"\"
     /// "Do not group" is **saved as a sentinel value without removing the key** (#880).
     ///
     /// With an implementation that removes the key, when the global default
-    /// (`view_defaults.group_role`) groups, a per-folder release falls back to the upper level
+    /// (`view_defaults.group_role`) groups, a per-folder clearing falls back to the upper level
     /// and reverts.
     #[test]
     fn test_set_folder_group_role_none_overrides_the_global_default() {
@@ -8040,7 +8040,7 @@ D = \"\"
         assert_eq!(
             config.resolved_group_role("C:\\pics"),
             Some(GROUP_ROLE_NONE.to_string()),
-            "the release remains as a sentinel value and does not revert to the global default"
+            "the clearing remains as a sentinel value and does not revert to the global default"
         );
         // The sentinel value is rejected as unknown by `SortRole::from_config_str` = on the
         // resolving side it becomes no grouping.
@@ -8216,7 +8216,7 @@ D = \"\"
             config.resolved_visible_columns("C:\\pics"),
             Some(vec!["name".to_string(), "size".to_string()]),
         );
-        // An unregistered folder falls back to the global default.
+        // A folder with no entry falls back to the global default.
         assert_eq!(
             config.resolved_visible_columns("C:\\other"),
             Some(vec!["name".to_string()]),
@@ -8343,7 +8343,7 @@ D = \"\"
                 ("size".to_string(), 100),
             ]))
         );
-        // An unregistered folder gets the default only.
+        // A folder with no entry gets the default only.
         assert_eq!(
             config.resolved_column_widths("C:\\other"),
             Some(BTreeMap::from([
@@ -8673,7 +8673,7 @@ D = \"\"
 
     #[test]
     fn test_clear_folder_view_reports_absent_entry() {
-        // Unregistered folder: nothing happens and it returns false. The caller uses this to
+        // A folder with no entry: nothing happens and it returns false. The caller uses this to
         // report "there was nothing to reset".
         let mut config = AppConfig {
             folder_views: Some(BTreeMap::from([(

@@ -288,9 +288,9 @@ impl VirtualPathDisplay for VirtualPath {
                 }
             }
             Self::Mega { user, path } => {
-                // The canonical URL is `mega://<login name>/<h>/<h>`. There is no host or port, and
-                // the whole authority is the login name (`@` is written raw; the parser takes the
-                // whole authority as the login name, so it round-trips). The segments are node
+                // The canonical URL is `mega://<account name>/<h>/<h>`. There is no host or port, and
+                // the whole authority is the account name (`@` is written raw; the parser takes the
+                // whole authority as the account name, so it round-trips). The segments are node
                 // handles (base64url), so encoding does not change them, but they go through the
                 // segment encoding to match the other connection types.
                 let encoded_path = path

@@ -227,7 +227,7 @@ pub enum VirtualPath {
     /// url is an https:// URL that is percent-encoded per RFC 3986
     /// Example: "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Reports"
     SharePoint { url: String },
-    /// An OneDrive path (shared by Consumer / Business, decoded)
+    /// A OneDrive path (shared by Consumer / Business, decoded)
     /// Consumer example: "https://onedrive.live.com/Documents/folder"
     /// (the drive root is "https://onedrive.live.com". `Documents` is an ordinary folder directly
     /// under it, #2790)
@@ -343,7 +343,7 @@ pub enum VirtualPath {
     },
     /// A path on Seafile (Web API) (#2537).
     ///
-    /// host / port are the identity of the server, and `user` is the **login name (an email
+    /// host / port are the identity of the server, and `user` is the **account name (an email
     /// address)**. It is included in the identity so that the same server can be used with
     /// different accounts.
     ///
@@ -372,7 +372,7 @@ pub enum VirtualPath {
     },
     /// A path on MEGA (mega.nz) (#2536).
     ///
-    /// The host is fixed (`mega.nz`), so it is not held. `user` is the **login name (an email
+    /// The host is fixed (`mega.nz`), so it is not held. `user` is the **account name (an email
     /// address; the same trimmed + lowercased canonical form as
     /// `MegaConnections::endpoint_profile`)**, and it is included in the identity so that several
     /// accounts can be used on the same machine.
@@ -384,7 +384,7 @@ pub enum VirtualPath {
     /// (Seafile differs only directly under the root). The display name is handled by the FS's
     /// `get_display_name`.
     ///
-    /// The canonical URL is `mega://<login name>/<h>/<h>` (the whole authority is the login name,
+    /// The canonical URL is `mega://<account name>/<h>/<h>` (the whole authority is the account name,
     /// and an email address containing `@` is written as it is; there is no host:port). The session
     /// is not included in the URL and is held by the connection repository (DPAPI-encrypted).
     ///

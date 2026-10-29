@@ -69,16 +69,16 @@ impl Gesture {
     pub fn parse(s: &str) -> Result<Gesture, String> {
         let trimmed = s.trim();
         if trimmed.is_empty() {
-            return Err("空のジェスチャは指定できません".to_string());
+            return Err("an empty gesture cannot be specified".to_string());
         }
         let mut dirs = Vec::with_capacity(trimmed.len());
         for c in trimmed.chars() {
             let upper = c.to_ascii_uppercase();
-            let dir = Direction::from_char(upper)
-                .ok_or_else(|| format!("'{c}' は U/D/L/R のいずれでもありません"))?;
+            let dir =
+                Direction::from_char(upper).ok_or_else(|| format!("'{c}' is none of U/D/L/R"))?;
             if dirs.last() == Some(&dir) {
                 return Err(format!(
-                    "同じ向き '{upper}' が連続しています（認識器はこの形を生成しません）"
+                    "the same direction '{upper}' repeats (the recognizer never generates this form)"
                 ));
             }
             dirs.push(dir);

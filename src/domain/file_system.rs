@@ -1466,7 +1466,7 @@ pub trait FileSystem: Send + Sync {
     /// **Stops this instance from being used from now on** (#1593). The default is a no-op.
     ///
     /// Call it at **the same place** where the holder removes it from the cache, on disconnecting or
-    /// deleting a connection or on a cloud logout. An `Arc<dyn FileSystem>` has already been handed
+    /// deleting a connection or on a cloud sign-out. An `Arc<dyn FileSystem>` has already been handed
     /// to tabs and running jobs, and removing it from the holder does not reach where it was
     /// handed. retire is the only means of invalidating it together with where it was handed, and
     /// from then on operations through this instance must fail with
@@ -3341,7 +3341,7 @@ pub trait WritableFileSystem: Send + Sync {
     ///   trash, #2712) bypasses the trash and deletes completely
     ///
     /// Conversely, an FS whose ordinary deletion is a move to a server-side trash must stay `false`
-    /// (`DELETE driveItem` of OneDrive / SharePoint goes to the recycle bin, and Box's
+    /// (`DELETE driveItem` of OneDrive / SharePoint goes to its trash, and Box's
     /// `DELETE /files|folders/{id}` and Dropbox's `files/delete_v2` go to trash). If it lies here, a
     /// mismatch arises where the UI asserts "cannot be undone" and discards the Undo context while it
     /// is actually restorable. The caller (UI) does not request permanent deletion on an FS whose

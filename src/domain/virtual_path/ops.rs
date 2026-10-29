@@ -909,7 +909,7 @@ impl VirtualPathOps for VirtualPath {
             }
             // A MEGA segment is a node handle, not a name (the display name is handled by the FS's
             // get_display_name).
-            // The root `/` is the login name (the service name if it is empty).
+            // The root `/` is the account name (the service name if it is empty).
             Self::Mega { user, path } => {
                 let trimmed = path.trim_end_matches('/');
                 if trimmed.is_empty() {

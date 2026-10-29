@@ -830,14 +830,14 @@ fn parse_seafile(rest: &str, secure: bool) -> VirtualPath {
     }
 }
 
-/// Parses the body `<login name>[/<h>[/<h>…]]`, with the `mega://` removed, into
+/// Parses the body `<account name>[/<h>[/<h>…]]`, with the `mega://` removed, into
 /// `VirtualPath::Mega` (#2536).
 ///
-/// - **The whole authority is the login name** (an email address containing `@` is written as it
+/// - **The whole authority is the account name** (an email address containing `@` is written as it
 ///   is; there is no host:port). Surrounding whitespace is removed and it is lowercased (the same
 ///   canonical form as `MegaConnections::endpoint_profile`; MEGA does not distinguish the case of
-///   the login name). It is not percent-decoded (the same as the user of Seafile / S3)
-/// - If the login name is empty (`mega://` / `mega:///…`), the user is empty (if there is exactly
+///   the account name). It is not percent-decoded (the same as the user of Seafile / S3)
+/// - If the account name is empty (`mega://` / `mega:///…`), the user is empty (if there is exactly
 ///   one registration it is that one, and if there are several it is treated as ambiguous; the
 ///   same as an empty "user" of Seafile)
 /// - `/path` is optional (when omitted, or when it is only a trailing `/`, it is the root `/`).

@@ -27,7 +27,7 @@ pub struct ConnectionProfile {
     /// The user name (`None` if there is none). **Whether this value is `None` does not correspond
     /// to an anonymous connection.** How anonymity is decided differs per protocol:
     /// - FTP: an anonymous connection also has a credential. It is a `UsernamePassword` for the
-    ///   `anonymous` login, this value is `Some("anonymous")`, and
+    ///   `anonymous` sign-in, this value is `Some("anonymous")`, and
     ///   [`credential_kind`](Self::credential_kind) is also the same as for a normal connection.
     ///   Whether it is anonymous is decided by the content of the credential (whether it logs in as
     ///   `anonymous`).

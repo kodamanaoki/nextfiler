@@ -90,7 +90,7 @@ pub const PCLOUD_API_HOSTS: [&str; 2] = ["api.pcloud.com", "eapi.pcloud.com"];
 ///
 /// The token-flow response has neither `expires_in` nor a refresh token, and for an OAuth token
 /// even `listtokens`, which queries the expiry, is rejected with `1000 Log in required` (measured).
-/// The default of the login token in the documentation (`authexpire` = 1 year) is used as a
+/// The default of the sign-in token in the documentation (`authexpire` = 1 year) is used as a
 /// placeholder. If it is revoked on the server side before then, the API returns `2094`, and the FS
 /// prompts for signing in again as `Unauthorized`.
 pub const PCLOUD_TOKEN_LIFETIME: Duration = Duration::from_secs(365 * 24 * 60 * 60);

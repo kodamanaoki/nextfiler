@@ -13,7 +13,7 @@
 //! `seafileh…`), so as long as the comparison includes the `://`, the result does not depend on
 //! the order of the checks.
 //!
-//! MEGA (`mega://`, #2536) has **no host / port** (the whole authority is the login name) and no
+//! MEGA (`mega://`, #2536) has **no host / port** (the whole authority is the account name) and no
 //! secure distinction either (always TLS). The table holds only the single row with
 //! `secure = true`, and the `secure` column has no meaning — as with SFTP, the rendering
 //! ([`remote_scheme_name`]) ignores `secure`.
@@ -26,7 +26,7 @@ pub enum RemoteFamily {
     WebDav,
     S3,
     Seafile,
-    /// Has no host / port (the whole authority is the login name). There is no secure
+    /// Has no host / port (the whole authority is the account name). There is no secure
     /// distinction either.
     Mega,
 }
@@ -140,7 +140,7 @@ mod tests {
             let vp = VirtualPath::from_string(&format!("{}://host/dir", s.name));
             let ok = match (&vp, s.family) {
                 (VirtualPath::Sftp { host, .. }, RemoteFamily::Sftp) => host == "host",
-                // MEGA has no host; the whole authority is the login name.
+                // MEGA has no host; the whole authority is the account name.
                 (VirtualPath::Mega { user, .. }, RemoteFamily::Mega) => user == "host",
                 (VirtualPath::Ftp { host, secure, .. }, RemoteFamily::Ftp)
                 | (VirtualPath::WebDav { host, secure, .. }, RemoteFamily::WebDav)
