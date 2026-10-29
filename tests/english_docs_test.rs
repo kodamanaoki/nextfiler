@@ -147,6 +147,37 @@ fn markdown_outside_the_pending_list_is_english() {
     assert!(english > 0, "no English Markdown file was checked");
 }
 
+/// Issue templates are what an outside reporter reads first, and they are not Markdown, so the
+/// check above does not see them. Issues are written in English from #2597 on
+/// (docs/dev/development/guide.md §2.1).
+#[test]
+fn issue_templates_are_english() {
+    let templates: Vec<String> = common::tracked_files()
+        .iter()
+        .map(|p| common::rel(p))
+        .filter(|rel| rel.starts_with(".github/ISSUE_TEMPLATE/"))
+        .collect();
+    // bug.yml alone would do; zero means the listing or the folder moved under the check.
+    assert!(
+        !templates.is_empty(),
+        "no file was found under .github/ISSUE_TEMPLATE/"
+    );
+    let mut japanese = Vec::new();
+    for rel in &templates {
+        let text = fs::read_to_string(common::repo_root().join(rel))
+            .unwrap_or_else(|e| panic!("cannot read {rel}: {e}"));
+        if let Some(line) = text.lines().position(contains_japanese) {
+            japanese.push(format!("{rel}:{}", line + 1));
+        }
+    }
+    assert!(
+        japanese.is_empty(),
+        "these Issue templates contain Japanese; Issues are written in English \
+         (docs/dev/development/guide.md §2.1). The first line with Japanese is shown:\n{}",
+        japanese.join("\n")
+    );
+}
+
 #[test]
 fn every_pending_document_still_needs_translation() {
     let files = markdown_files();

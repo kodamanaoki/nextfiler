@@ -1,53 +1,53 @@
-name: 機能の提案
-description: 新しい機能や、今ある機能の改善の提案
+name: Feature request
+description: Suggest a new feature or an improvement to an existing one
 labels: ["type:feature"]
 body:
   - type: markdown
     attributes:
       value: |
-        提案ありがとうございます。書く前に、同じ提案が [Issues](https://github.com/kodamanaoki/nextfiler/issues) に無いかを検索してください。
+        Thank you for the suggestion. Before you write it, please search [Issues](https://github.com/kodamanaoki/nextfiler/issues) for the same suggestion.
 
-        採るかどうかと、いつ取り組むかは開発者が判断します。返答に時間がかかることがあります。機能の追加や設計に関わる変更を Pull Request で送るときは、先にこの提案の Issue で相談してください（[CONTRIBUTING.md](https://github.com/kodamanaoki/nextfiler/blob/main/CONTRIBUTING.md#pull-request)）。
+        The developer decides whether to take it up and when to work on it, and a reply may take some time. If you plan to send a Pull Request that adds a feature or changes the design, discuss it in this Issue first ([CONTRIBUTING.md](https://github.com/kodamanaoki/nextfiler/blob/main/CONTRIBUTING.md#pull-request)).
 
-        **セキュリティ上の問題はここに書かないでください。** 報告の方法は [SECURITY.md](https://github.com/kodamanaoki/nextfiler/blob/main/SECURITY.md) にあります。
+        **Do not report security issues here.** [SECURITY.md](https://github.com/kodamanaoki/nextfiler/blob/main/SECURITY.md) explains how to report them.
 
   - type: textarea
     id: problem
     attributes:
-      label: 困っていること・やりたいこと
-      description: どんな場面で、何に困っているか（何をしたいか）を書いてください。提案の背景になります。
+      label: Problem or goal
+      description: Describe the situation and what gets in your way (or what you want to do). This is the background of the suggestion.
     validations:
       required: true
 
   - type: textarea
     id: proposal
     attributes:
-      label: 提案する動き
-      description: どう動けば解決するかを書いてください。メニュー・キー・設定など、操作の形が浮かんでいればそれも書いてください。
+      label: Proposed behavior
+      description: Describe how NextFiler should behave to solve it. If you have a menu, a key or a setting in mind, describe that too.
     validations:
       required: true
 
   - type: textarea
     id: alternatives
     attributes:
-      label: 代わりに考えたこと
-      description: 今の回避策や、ほかの方法・ほかのツールでの動きがあれば書いてください。
+      label: Alternatives considered
+      description: Your current workaround, or how other approaches or other tools handle it, if any.
     validations:
       required: false
 
   - type: input
     id: version
     attributes:
-      label: NextFiler の版
-      description: 試した版があれば、メニューの「ヘルプ › バージョン情報」に出る版を書いてください。
-      placeholder: "例: バージョン 0.1.0"
+      label: NextFiler version
+      description: If you tried a version, enter the version shown in Help > About.
+      placeholder: "e.g. Version 0.1.0"
     validations:
       required: false
 
   - type: textarea
     id: notes
     attributes:
-      label: 備考
-      description: 関連する Issue、参考資料、スクリーンショットなどがあれば添えてください。
+      label: Notes
+      description: Related Issues, references or screenshots, if any.
     validations:
       required: false
