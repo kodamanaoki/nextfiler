@@ -1,34 +1,34 @@
-# アーキテクチャドキュメント
+# Architecture Document
 
-NextFiler は **クリーンアーキテクチャ** を採用し、Win32 API 依存部分を局所化しています。本ドキュメントでは、各層の責務と依存関係を説明します。
-
----
-
-## 1. コーディング規約 (Coding Conventions)
-
-コーディング規約・Git 運用ルール・CI ワークフローについては [開発者ガイド](development/guide.md) を参照してください。
+NextFiler adopts **Clean Architecture** and keeps the parts that depend on the Win32 API localized. This document describes the responsibilities and dependencies of each layer.
 
 ---
 
-## 2. レイヤー構成
+## 1. Coding Conventions
+
+For coding conventions, Git workflow rules and CI workflows, see the [Developer Guide](development/guide.md).
+
+---
+
+## 2. Layer Structure
 
 ```mermaid
 graph TB
-    subgraph Presentation["Presentation層 (UI)"]
+    subgraph Presentation["Presentation layer (UI)"]
         Windows["windows/"]
         Components["components/ + itemviews/"]
         Dialogs["dialogs/"]
         Keyboard["keyboard/"]
     end
 
-    subgraph Application["Application層 (ユースケース)"]
-        Navigator["navigator.rs (FileSystemRouter / SchemeProvider レジストリ)"]
+    subgraph Application["Application layer (use cases)"]
+        Navigator["navigator.rs (FileSystemRouter / SchemeProvider registry)"]
         JobManager["job_manager.rs"]
         HistoryManager["history_manager.rs"]
     end
 
-    subgraph Domain["Domain層 (ビジネスロジック)"]
-        FileSystem["file_system.rs (FileSystem + ケイパビリティ・トレイト)"]
+    subgraph Domain["Domain layer (business logic)"]
+        FileSystem["file_system.rs (FileSystem + capability traits)"]
         Watcher["watcher.rs (WatchableFileSystem)"]
         VirtualPath["virtual_path.rs"]
         ArchiveProvider["archive_provider.rs"]
@@ -36,13 +36,13 @@ graph TB
         AppError["error.rs"]
     end
 
-    subgraph Infrastructure["Infrastructure層 (外部依存)"]
+    subgraph Infrastructure["Infrastructure layer (external dependencies)"]
         LocalFileSystem["local_filesystem.rs"]
         ArchiveFileSystem["archive_filesystem.rs + *_provider.rs"]
-        CloudFileSystem["rest_cloud_filesystem / graph_filesystem (クラウド5サービス)"]
+        CloudFileSystem["rest_cloud_filesystem / graph_filesystem (5 cloud services)"]
         ConnectionFileSystem["connection_filesystem.rs (SFTP / FTP) / webdav_filesystem.rs / s3_filesystem/ / seafile_filesystem/ / mega_filesystem/ / wpd_filesystem/"]
-        ShellFileSystem["shell_filesystem.rs (+ smb_filesystem.rs は接続管理のみ)"]
-        PseudoFileSystem["*_root_filesystem.rs / search_filesystem.rs (疑似FS)"]
+        ShellFileSystem["shell_filesystem.rs (+ smb_filesystem.rs only manages connections)"]
+        PseudoFileSystem["*_root_filesystem.rs / search_filesystem.rs (pseudo file systems)"]
         Auth["auth.rs (DPAPI / OAuth)"]
         ConfigRepo["config_repository.rs"]
         I18n["i18n.rs"]
@@ -54,1001 +54,1000 @@ graph TB
     Presentation --> Infrastructure
 ```
 
-### ディレクトリ構造詳細
+### Directory structure in detail
 
-> ファイル数が多いため、ツリーは主要モジュールを中心に示し、テスト専用サブモジュールや
-> 細分化されたサブファイルはディレクトリ単位でまとめて記載しています。
+> Because there are many files, the tree shows mainly the major modules; test-only submodules and
+> finely split sub-files are listed together by directory.
 
 ```text
 src/
-├── application/                    # アプリケーション層
-│   ├── archive_encoding.rs        # 書庫のファイル名エンコーディングの指定（#1502）
-│   ├── archive_password.rs        # 暗号化書庫のパスワード（書庫 1 つ単位で保持、#1397）
-│   ├── auth_service.rs            # OAuth 認証フロー・トークン管理のユースケース
-│   ├── auth_services.rs           # サービス種別 → AuthService の保管庫
-│   ├── batch_rename.rs            # 一括リネームのヘッドレス中核（ルール適用・衝突検出）
-│   ├── bulk_create.rs             # ファイル一括作成（連番名の組み立てと作成前判定、#2678）
-│   ├── checksum_file.rs           # チェックサムファイル（`.sha256` 等）の書式化と解析（#1391）
-│   ├── connection_manager_service.rs # 接続型 FS の保存済み接続を横断して束ねるユースケース（#1329）
-│   ├── copy_verify.rs             # コピー後の検証（実際に書いたファイルの照合、#1387）
-│   ├── duplicate_finder.rs        # 重複ファイル検索の段階比較（#879）
-│   ├── file_hash.rs               # ファイル内容のハッシュ計算と期待値との突き合わせ（#643）
-│   ├── file_signature.rs          # デジタル署名（Authenticode）の検証結果の型と依頼口（#1240）
-│   ├── file_split.rs              # ファイルの分割と結合（#868）
-│   ├── file_type_summary.rs       # ファイルタイプサマリー（拡張子別の内訳、#1467）
-│   ├── folder_compare.rs          # 2ペイン間のフォルダー比較判定
-│   ├── folder_size.rs             # フォルダーサイズのオンデマンド計算（#39）
-│   ├── folder_size_cache.rs       # フォルダーサイズの永続キャッシュ（#1415）
-│   ├── folder_sync.rs             # フォルダー同期（再帰走査と差分の転送化）
-│   ├── history_manager.rs         # 履歴（前へ/次へ）管理・永続化
-│   ├── home_model.rs              # ホーム画面（`home://`）に並べるカードの組み立て（#681）
-│   ├── icon_tuning.rs             # アイコン取得の応答性チューニングの解決（#1374）
-│   ├── incremental_matcher.rs     # インクリメンタルサーチの照合規則（#864 / #1469）
-│   ├── item_condition.rs          # 名前＋メタデータ条件の照合（即時フィルター・タグ自動付与ルール共用）
-│   ├── image_rotate.rs            # 画像ファイルそのものの回転の型と規則（無劣化の判定・EXIF の向き、#2016）
-│   ├── item_model.rs              # リストビュー用アイテムモデル（ItemModel）
-│   ├── item_model/                # grouping（グループ表示の見出し・折りたたみ）
-│   ├── job_manager.rs             # ファイル操作ジョブの管理（JobManager）
-│   ├── job_manager/               # jobs（操作ごとの FileJob 実装）/ scheduler（Exclusive のキー予約）/
+├── application/                    # Application layer
+│   ├── archive_encoding.rs        # Specifying the file-name encoding of archives (#1502)
+│   ├── archive_password.rs        # Passwords of encrypted archives (held per archive, #1397)
+│   ├── auth_service.rs            # Use case for the OAuth authentication flow and token management
+│   ├── auth_services.rs           # Store mapping a service kind to its AuthService
+│   ├── batch_rename.rs            # Headless core of batch rename (applying rules, detecting collisions)
+│   ├── bulk_create.rs             # Creating files in bulk (building numbered names and the pre-creation check, #2678)
+│   ├── checksum_file.rs           # Formatting and parsing checksum files (`.sha256` etc., #1391)
+│   ├── connection_manager_service.rs # Use case that bundles the saved connections of connection file systems (#1329)
+│   ├── copy_verify.rs             # Verification after a copy (checking the file actually written, #1387)
+│   ├── duplicate_finder.rs        # Staged comparison for finding duplicate files (#879)
+│   ├── file_hash.rs               # Computing file content hashes and matching them to expected values (#643)
+│   ├── file_signature.rs          # Types for the result of verifying a digital signature (Authenticode) and the request entry (#1240)
+│   ├── file_split.rs              # Splitting and joining files (#868)
+│   ├── file_type_summary.rs       # File type summary (breakdown by extension, #1467)
+│   ├── folder_compare.rs          # Folder comparison between the two panes
+│   ├── folder_size.rs             # On-demand computation of folder sizes (#39)
+│   ├── folder_size_cache.rs       # Persistent cache of folder sizes (#1415)
+│   ├── folder_sync.rs             # Folder sync (recursive walk and turning differences into transfers)
+│   ├── history_manager.rs         # Managing and persisting history (back/forward)
+│   ├── home_model.rs              # Building the cards laid out on the Home screen (`home://`, #681)
+│   ├── icon_tuning.rs             # Resolving the responsiveness tuning of icon retrieval (#1374)
+│   ├── incremental_matcher.rs     # Matching rules of incremental search (#864 / #1469)
+│   ├── item_condition.rs          # Matching name + metadata conditions (shared by the instant filter and tag auto-assignment rules)
+│   ├── image_rotate.rs            # Types and rules for rotating the image file itself (lossless check, EXIF orientation, #2016)
+│   ├── item_model.rs              # Item model for the list view (ItemModel)
+│   ├── item_model/                # grouping (headings and collapsing of the group display)
+│   ├── job_manager.rs             # Managing file operation jobs (JobManager)
+│   ├── job_manager/               # jobs (FileJob implementation per operation) / scheduler (Exclusive key reservation) /
 │   │                              #   checksum_jobs / text_convert_jobs / image_rotate_jobs / diff_fetch / edit_write_back /
 │   │                              #   flatten_descend / transfer_timestamps
-│   ├── job_manager_test/          # JobManager の各種テスト（クロスFS・競合解決等）
-│   ├── jump_list.rs               # ジャンプリストに載せる 2 カテゴリの組み立て（#799）
-│   ├── launch_rules.rs            # 「どのファイル名をどの前置きで開くか」の表（#1384 / #1358 / #1919）
-│   ├── list_export.rs             # 一覧の CSV/TSV エクスポートの整形（#1366）
-│   ├── location_alias.rs          # 場所入力のフォルダーエイリアス展開規則（`/名前` `/$ラベル` `~`、#1461）
-│   ├── mark_pattern.rs            # パターンマークの入力書式（スイッチ）。正規表現の解析は NameMatcher へ委譲
-│   ├── migemo.rs                  # migemo（ローマ字検索）の辞書とクエリ展開（#864）
+│   ├── job_manager_test/          # Tests of JobManager (cross-FS, conflict resolution, etc.)
+│   ├── jump_list.rs               # Building the two categories shown in the Jump List (#799)
+│   ├── launch_rules.rs            # The table of "which file name is opened with which prefix" (#1384 / #1358 / #1919)
+│   ├── list_export.rs             # Formatting the CSV/TSV export of the list (#1366)
+│   ├── location_alias.rs          # Expansion rules of folder aliases in location input (`/name` `/$label` `~`, #1461)
+│   ├── mark_pattern.rs            # Input format (switches) of pattern marks. Parsing regular expressions is delegated to NameMatcher
+│   ├── migemo.rs                  # The dictionary and query expansion of migemo (romaji search, #864)
 │   ├── migemo/                    # candidates / dictionary
-│   ├── name_sort.rs               # ファイル名の自然順の並べ替え規則（#1357）
-│   ├── nav_sync.rs                # 継続的パス同期モード（両ペインの連動）の純粋ロジック（#1432）
-│   ├── navigator.rs               # ナビゲーションロジック本体
+│   ├── name_sort.rs               # Natural-order sort rules for file names (#1357)
+│   ├── nav_sync.rs                # Pure logic of the continuous path sync mode (linking both panes, #1432)
+│   ├── navigator.rs               # The navigation logic itself
 │   ├── navigator/                 # filesystem_router / scheme_provider / scheme_registry /
 │   │                              #   path_resolver / cloud_file_systems / ancestry /
 │   │                              #   navigation_history / sharing_url_resolver / item_location
-│   ├── operation_log.rs           # 永続操作ログの型（対象・出どころ・結末・1 件、#1449）
-│   ├── overlay_provider.rs        # アイテム状態オーバーレイの提供口（#479）
-│   ├── pinned_folder_manager.rs   # 「ピン留め」セクションのピン一覧管理
-│   ├── preview.rs                 # プレビュー描画基盤の抽象層（Win32 非依存）
-│   ├── preview_exclusion.rs       # プレビューの自動読み込みを止める除外パターン（#1471）
-│   ├── registered_folder_manager.rs # 登録フォルダー（ブックマーク）管理
-│   ├── remote_edit.rs             # リモートファイルの編集セッションの判定（#1458）
-│   ├── removable_drives.rs        # 取り外し可能ドライブの状態（取り外し中の文字を持つ純粋な状態、#1495）
-│   ├── rename_tokens.rs           # 一括リネームの置換文字列に差し込むトークン（#2573 / #1370）
-│   ├── roles_updater.rs           # 可視範囲のロール（アイコン等）解決の更新
-│   ├── smart_paste.rs             # スマートペーストの純粋ロジック（作成名の組み立て・テキストのバイト列化・CF_DIB の解釈と PNG 化、#1367）
-│   ├── smb_connection_service.rs  # SMB 接続のユースケース
-│   ├── source_spool.rs            # 出所を一時ファイルへ読み切る（読み取りを閉じないと書けない FS。#2796 / #2800）
-│   ├── subtree_mask.rs            # ジョブ側のマスク照合（保持スコープ・条件付きコピー / 移動 / 削除、#2577）
-│   ├── tab_decoration_manager.rs  # タブの装飾（色・名前）のメモリ上の保持（#1437）
-│   ├── tag_follow.rs              # ファイル操作へのタグ追従（#1319）
-│   ├── tag_manager.rs             # ファイルタグのメモリ上の保持と問い合わせ（`TagStore` の実装、#641 / #1317）
-│   ├── tag_rule.rs                # タグの自動付与ルール（#1455）
-│   ├── text_convert.rs            # テキストの文字コード・改行コードの判定と一括変換（#1369）
-│   ├── transfer_rate.rs           # ファイル操作の転送速度と残り時間の推定（#904）
-│   ├── tree_item_model.rs         # ツリービュー用アイテムモデル
-│   ├── unique_name.rs             # 生成物の一意名解決（`New File (2)` 等）
-│   ├── update_check_service.rs    # 更新チェックの実行判断と結果判定（#803）
-│   ├── viewer_rules.rs            # `V`（閲覧）の拡張子別振り分けの解決（#1384）
-│   ├── visibility_filter.rs       # 列挙時の可視性フィルターの適用口（隠し属性・常時非表示パターン、#835 / #1457）
-│   ├── watch_tuning.rs            # ディレクトリ監視のチューニング設定の解決（#1375）
-│   └── web_open.rs                # クラウド項目を Office / ブラウザーのどちらで開くかの振り分け
-├── domain/                         # ドメイン層
-│   ├── acl.rs                     # 転送後のアクセス権（ACL）の扱い（#1583）
-│   ├── archive_format.rs          # 作成できるアーカイブ形式（#866）
-│   ├── archive_identity.rs        # 書庫の同一性（物理の根 + 成分列、#1972）
-│   ├── archive_provider.rs        # ArchiveProvider トレイト・ArchiveEntry・拡張子判定
-│   ├── auth.rs                    # 認証関連ドメインモデル
-│   ├── bulk_dir_spec.rs           # 一括フォルダー作成の入力解釈（#1365）
-│   ├── cloud_web_url.rs           # クラウド項目 → ブラウザー用 Web URL の変換
-│   ├── config.rs                  # 設定データモデル
-│   ├── confirm_policy.rs          # 操作確認ポリシー（どこで手を止めるか、#1484）
-│   ├── connection_profile.rs      # 接続プロファイル（SFTP/FTP/WebDAV）と永続化トレイト
-│   ├── connection_provider.rs     # 接続型FS のプロトコル固有点を切り出すトレイト
-│   ├── connection_registry.rs     # 接続型 FS の保存済み接続を管理する抽象（#1329）
-│   ├── credential.rs              # 資格情報モデル（Credential）と CredentialStore トレイト
-│   ├── diff_target.rs             # 「差分ツールで比較」の対象選定（#1382）
-│   ├── drop_target.rs             # ドロップ可否判定（D&D とメニュー操作で共用）
-│   ├── error.rs                   # AppError 統一エラー型
-│   ├── exclude_patterns.rs        # コピー/移動から除外するパターン（#1406）
-│   ├── file_name.rs               # ファイル名の分解規則（語幹と拡張子の境界）
-│   ├── file_system.rs             # FileSystem トレイト・ケイパビリティ群・FileItem 等コアデータ型
-│   ├── file_type_group.rs         # 拡張子グループ（実行 / 書庫 / 画像 / 動画 / 音声 / 文書）の単一定義
-│   ├── finish_action.rs           # ジョブ完了時アクション（#1460）
-│   ├── fs_boundary_path.rs        # FS 境界パスへの子名連結規約
-│   ├── fs_resolver.rs             # ロケーション → FileSystem の解決口（LocationFileSystemResolver）
-│   ├── google_export.rs           # Google ドキュメント等の書き出し形式表（#1874 / #1885）
-│   ├── internet_shortcut.rs       # `.url` の解釈（純粋部分）
-│   ├── item_metadata.rs           # 項目メタデータ（EXIF・音声タグ・ページ数等）のモデル（#1385）
-│   ├── job_ui.rs                  # ジョブ→UI 通知の抽象
-│   ├── jump_list.rs               # ジャンプリストの項目モデルと公開の抽象（#799）
-│   ├── link.rs                    # リンク作成の種別（LinkMode / LinkKind）と相対パス計算
-│   ├── live_search.rs             # 検索結果一覧の監視イベントへの追従（#2250）
-│   ├── mouse_gesture.rs           # マウスジェスチャの純粋ロジック（#1436）
-│   ├── name_matcher.rs            # 表示名の照合規則（即時フィルター・パターン一括マーク・検索の term 共用）
-│   ├── named_presets.rs           # 名前付き登録一覧の作法（一括リネーム・パターンマーク共用）
-│   ├── office_uri.rs              # Office URI スキーム（`ms-excel:` 等）の組み立て
-│   ├── overlay_state.rs           # アイテム状態オーバーレイの意味（#479）
-│   ├── path_patterns.rs           # 場所を指すワイルドカードパターンの照合（#1375 / #1471）
-│   ├── rename_assist.rs           # 単体リネームダイアログの補助（名前の整形・選択範囲、#2676）
-│   ├── romaji.rs                  # ローマ字 → ひらがな読みの変換（migemo 検索、#864）
-│   ├── search_backend.rs          # 検索バックエンドのプロバイダーレジストリ
-│   ├── shell_new.rs               # 「新規作成」テンプレートのモデル
-│   ├── shortcut.rs                # `.lnk` / `.url` のリンク先解決の抽象
-│   ├── split_size.rs              # ファイル分割のサイズ指定とパート名の規約（#868）
-│   ├── suspicious_name.rs         # 偽装を狙ったファイル名の検出（#1372）
-│   ├── sync_status.rs             # クラウドストレージの 1 アイテム分の同期状態（#1105）
-│   ├── tag.rs                     # ファイルタグのモデル（Tag / TagId / TagColor）と TagStore
-│   ├── timestamp_shift.rs         # タイムスタンプの相対シフト（#1465）
-│   ├── timestamp_tolerance.rs     # 更新日時の許容誤差（#1485）
-│   ├── update_check.rs            # 更新チェックのバージョン比較と取得元の抽象（#803）
-│   ├── user_command.rs            # ユーザー定義外部コマンドの引数テンプレート（#867）
-│   ├── virtual_path.rs            # 物理/アーカイブ/クラウド統一パス型 本体
+│   ├── operation_log.rs           # Types of the persistent operation log (target, origin, outcome, one entry, #1449)
+│   ├── overlay_provider.rs        # The provider of item state overlays (#479)
+│   ├── pinned_folder_manager.rs   # Managing the list of pins in the "Pinned" section
+│   ├── preview.rs                 # Abstraction layer of the preview rendering foundation (Win32-independent)
+│   ├── preview_exclusion.rs       # Exclusion patterns that stop the automatic loading of previews (#1471)
+│   ├── registered_folder_manager.rs # Managing bookmarks
+│   ├── remote_edit.rs             # Deciding on edit sessions of remote files (#1458)
+│   ├── removable_drives.rs        # State of removable drives (pure state holding the letters being ejected, #1495)
+│   ├── rename_tokens.rs           # Tokens inserted into the replacement string of batch rename (#2573 / #1370)
+│   ├── roles_updater.rs           # Updating the resolution of roles (icons etc.) in the visible range
+│   ├── smart_paste.rs             # Pure logic of smart paste (building the created name, turning text into bytes, interpreting CF_DIB and converting it to PNG, #1367)
+│   ├── smb_connection_service.rs  # Use case of SMB connections
+│   ├── source_spool.rs            # Reading the source fully into a temporary file (for file systems that cannot write until the read is closed. #2796 / #2800)
+│   ├── subtree_mask.rs            # Mask matching on the job side (retention scope; conditional copy / move / delete, #2577)
+│   ├── tab_decoration_manager.rs  # Holding tab decorations (color, name) in memory (#1437)
+│   ├── tag_follow.rs              # Making tags follow file operations (#1319)
+│   ├── tag_manager.rs             # Holding file tags in memory and answering queries (the implementation of `TagStore`, #641 / #1317)
+│   ├── tag_rule.rs                # Automatic tag assignment rules (#1455)
+│   ├── text_convert.rs            # Detecting and bulk-converting the character encoding and line endings of text (#1369)
+│   ├── transfer_rate.rs           # Estimating the transfer rate and remaining time of file operations (#904)
+│   ├── tree_item_model.rs         # Item model for the tree view
+│   ├── unique_name.rs             # Resolving unique names of generated items (`New File (2)` etc.)
+│   ├── update_check_service.rs    # Deciding when to run the update check and judging its result (#803)
+│   ├── viewer_rules.rs            # Resolving the per-extension dispatch of `V` (view, #1384)
+│   ├── visibility_filter.rs       # The entry that applies the visibility filter during enumeration (hidden attribute, always-hidden patterns, #835 / #1457)
+│   ├── watch_tuning.rs            # Resolving the tuning settings of directory watching (#1375)
+│   └── web_open.rs                # Dispatching whether a cloud item opens in Office or in the browser
+├── domain/                         # Domain layer
+│   ├── acl.rs                     # Handling of access rights (ACLs) after a transfer (#1583)
+│   ├── archive_format.rs          # Archive formats that can be created (#866)
+│   ├── archive_identity.rs        # Identity of an archive (physical root + component sequence, #1972)
+│   ├── archive_provider.rs        # The ArchiveProvider trait, ArchiveEntry, extension detection
+│   ├── auth.rs                    # Authentication-related domain models
+│   ├── bulk_dir_spec.rs           # Interpreting the input of bulk folder creation (#1365)
+│   ├── cloud_web_url.rs           # Converting a cloud item to a Web URL for the browser
+│   ├── config.rs                  # The settings data model
+│   ├── confirm_policy.rs          # Operation confirmation policy (where to stop and ask, #1484)
+│   ├── connection_profile.rs      # Connection profiles (SFTP/FTP/WebDAV) and the persistence trait
+│   ├── connection_provider.rs     # Trait that separates out the protocol-specific points of connection file systems
+│   ├── connection_registry.rs     # Abstraction managing the saved connections of connection file systems (#1329)
+│   ├── credential.rs              # The credentials model (Credential) and the CredentialStore trait
+│   ├── diff_target.rs             # Choosing the targets of "Compare with diff tool" (#1382)
+│   ├── drop_target.rs             # Deciding whether a drop is allowed (shared by drag and drop and menu operations)
+│   ├── error.rs                   # AppError, the unified error type
+│   ├── exclude_patterns.rs        # Patterns excluded from copy/move (#1406)
+│   ├── file_name.rs               # Rules for splitting file names (the boundary between stem and extension)
+│   ├── file_system.rs             # The FileSystem trait, the capability traits, and core data types such as FileItem
+│   ├── file_type_group.rs         # Single definition of the extension groups (executable / archive / image / video / audio / document)
+│   ├── finish_action.rs           # Action on job completion (#1460)
+│   ├── fs_boundary_path.rs        # Convention for joining child names onto FS boundary paths
+│   ├── fs_resolver.rs             # The entry that resolves a location to a FileSystem (LocationFileSystemResolver)
+│   ├── google_export.rs           # Table of export formats for Google Docs and similar (#1874 / #1885)
+│   ├── internet_shortcut.rs       # Interpreting `.url` (the pure part)
+│   ├── item_metadata.rs           # Model of item metadata (EXIF, audio tags, page count, etc., #1385)
+│   ├── job_ui.rs                  # Abstraction of job-to-UI notification
+│   ├── jump_list.rs               # The item model of the Jump List and the public abstraction (#799)
+│   ├── link.rs                    # The kinds of link creation (LinkMode / LinkKind) and relative path computation
+│   ├── live_search.rs             # Following watch events in the search result list (#2250)
+│   ├── mouse_gesture.rs           # Pure logic of mouse gestures (#1436)
+│   ├── name_matcher.rs            # Matching rules for display names (shared by the instant filter, bulk pattern marking and search terms)
+│   ├── named_presets.rs           # Conventions for named lists of saved entries (shared by batch rename and pattern marks)
+│   ├── office_uri.rs              # Building Office URI schemes (`ms-excel:` etc.)
+│   ├── overlay_state.rs           # The meaning of item state overlays (#479)
+│   ├── path_patterns.rs           # Matching wildcard patterns that point at locations (#1375 / #1471)
+│   ├── rename_assist.rs           # Aids for the single-item rename dialog (name formatting, selection range, #2676)
+│   ├── romaji.rs                  # Converting romaji to hiragana readings (migemo search, #864)
+│   ├── search_backend.rs          # The provider registry of search backends
+│   ├── shell_new.rs               # The model of "New" templates
+│   ├── shortcut.rs                # Abstraction of resolving the targets of `.lnk` / `.url`
+│   ├── split_size.rs              # Size specification of file splitting and the naming convention of parts (#868)
+│   ├── suspicious_name.rs         # Detecting file names meant to deceive (#1372)
+│   ├── sync_status.rs             # Sync state of one item in cloud storage (#1105)
+│   ├── tag.rs                     # The file tag model (Tag / TagId / TagColor) and TagStore
+│   ├── timestamp_shift.rs         # Relative shifting of timestamps (#1465)
+│   ├── timestamp_tolerance.rs     # Tolerance for modification times (#1485)
+│   ├── update_check.rs            # Version comparison of the update check and the abstraction of its source (#803)
+│   ├── user_command.rs            # Argument templates of user-defined external commands (#867)
+│   ├── virtual_path.rs            # The unified path type for physical / archive / cloud (the type itself)
 │   ├── virtual_path/              # parser / ops / display / url_normalizer / search_query / wsl /
 │   │                              #   location_key / metadata_condition / unc / remote_scheme / tests
-│   ├── visibility_filter.rs       # 列挙時の可視性の規則（隠し属性・常時非表示パターン、#835 / #1457）
-│   ├── watcher.rs                 # 変更監視のケイパビリティ抽象（WatchableFileSystem）
-│   ├── wildcard.rs                # ワイルドカードパターン → 正規表現の共通変換
-│   └── zone_identifier.rs         # Mark of the Web（URL セキュリティゾーン）の意味づけ（#1373）
-├── infrastructure/                 # インフラストラクチャ層
-│   ├── local_filesystem.rs        # LocalFileSystem 本体
+│   ├── visibility_filter.rs       # Rules of visibility during enumeration (hidden attribute, always-hidden patterns, #835 / #1457)
+│   ├── watcher.rs                 # The capability abstraction of change watching (WatchableFileSystem)
+│   ├── wildcard.rs                # Common conversion from wildcard patterns to regular expressions
+│   └── zone_identifier.rs         # The meaning given to Mark of the Web (URL security zone, #1373)
+├── infrastructure/                 # Infrastructure layer
+│   ├── local_filesystem.rs        # LocalFileSystem itself
 │   ├── local_filesystem/          # query / crud / link / transfer / archive / archive_source / validation /
 │   │                              #   progress_sink / shell_action / win32_error_codes / acl / ntfs_attributes /
 │   │                              #   resource_key / write_denied / total_bytes / unbuffered_read /
 │   │                              #   extract_output / elevation_probe / tests
-│   ├── archive_filesystem.rs      # アーカイブFS 実装（物理書庫の ZIP のみ書き込み可。+ writable）
-│   ├── archive_wiring.rs          # 書庫ごとの値（エンコーディング・鍵）を provider へ配線する（#1972）
-│   ├── zip_provider.rs            # ZIP 形式
-│   ├── zip_edit.rs                # ZIP 書庫の編集合成器（#1477。触らないエントリは元のバイト範囲のまま写す）
-│   ├── rar_provider.rs            # RAR 形式
-│   ├── sevenz_provider.rs         # 7z 形式
-│   ├── tar_provider.rs            # tar 系（.tar / .tar.gz / .tar.bz2 / .tar.xz 等）
-│   ├── gz_provider.rs             # gz / bz2 単一エントリ
-│   ├── xz_provider.rs             # xz 単一エントリ
-│   ├── zst_provider.rs            # zstd 単一エントリ
-│   ├── lz4_provider.rs            # lz4 単一エントリ
-│   ├── cab_provider.rs            # CAB 形式
-│   ├── iso_provider.rs            # ISO イメージ
-│   ├── lzh_provider.rs            # LZH / LHA 形式
-│   ├── cloud_primitives.rs        # クラウドFS 共通プリミティブ（ストリーミングDL 等）
-│   ├── rest_cloud_filesystem.rs   # 簡易REST三種の共通基盤（RestCloudFileSystem + CloudProvider）
-│   ├── graph_filesystem.rs        # Graph 双子の共通基盤（+ download / upload / writer）
-│   ├── sharepoint_filesystem.rs   # SharePoint 固有点（+ models / sharing / tests）
-│   ├── onedrive_filesystem.rs     # OneDrive 固有点（+ tests）
-│   ├── google_drive_filesystem.rs # Google Drive 固有点（+ models/provider/reader/writer）
-│   ├── dropbox_filesystem.rs      # Dropbox 固有点（+ models/provider/reader/writer）
-│   ├── box_filesystem.rs          # Box 固有点（+ models/provider/reader/writer）
-│   ├── pcloud_filesystem.rs       # pCloud 固有点（+ models/provider/reader/writer）
-│   ├── connection_filesystem.rs   # 接続型（非HTTP）FS の共通基盤（+ pool / mock）
-│   ├── sftp_filesystem.rs         # SFTP FS（+ session/transfer/host_key/repository 等）
-│   ├── ftp_filesystem.rs          # FTP/FTPS FS（+ session/transfer/repository 等）
-│   ├── webdav_filesystem.rs       # WebDAV FS 独立実装（+ client/propfind/digest/transfer 等）
-│   ├── s3_filesystem.rs           # S3 / S3 互換 FS 独立実装（#407。+ client/sigv4/xml/transfer/connections/repository 等）
-│   ├── seafile_filesystem.rs      # Seafile FS 独立実装（#2537。+ client/transfer/connections/repository 等）
-│   ├── mega_filesystem.rs         # MEGA FS 独立実装（#2536。+ crypto/hashcash/client/tree/path/transfer/connections/repository 等）
-│   ├── wpd_filesystem.rs          # WPD（MTP/PTP）デバイス FS（#1401。③ ConnectionFileSystem に載る。+ com/object_tree/provider/transfer/devices）
-│   ├── devices_root_filesystem.rs # 「デバイス」セクション（`devices://`）の子（接続中の WPD デバイス）を供給する疑似 FS
-│   ├── smb_filesystem.rs          # SMB 共有の接続管理（+ connection.rs）。FS 実装ではない
-│   ├── server_share_filesystem.rs # サーバーだけの UNC（`\\HOST`）の共有一覧を供給する疑似 FS（#1489）
-│   ├── shell_filesystem.rs        # シェルネームスペース（ごみ箱等）
-│   ├── search_filesystem.rs       # 検索結果（`search://`）を供給する疑似 FS
-│   ├── everything_search.rs       # voidtools Everything を検索の外部索引にする（#651。+ ipc/syntax/coverage）
-│   ├── tag_aggregate_filesystem.rs # タグの横断集約（`tag://{id}`）を供給する疑似 FS
-│   ├── unresolved_filesystem.rs   # まだ解決できていない場所の埋め草 FS（#1802）
-│   ├── section_root_filesystem.rs # セクション疑似ルート共通実装
+│   ├── archive_filesystem.rs      # Archive FS implementation (only ZIP among physical archives is writable. + writable)
+│   ├── archive_wiring.rs          # Wires per-archive values (encoding, key) to the provider (#1972)
+│   ├── zip_provider.rs            # ZIP format
+│   ├── zip_edit.rs                # Edit synthesizer for ZIP archives (#1477. Entries left untouched are copied as their original byte ranges)
+│   ├── rar_provider.rs            # RAR format
+│   ├── sevenz_provider.rs         # 7z format
+│   ├── tar_provider.rs            # tar family (.tar / .tar.gz / .tar.bz2 / .tar.xz, etc.)
+│   ├── gz_provider.rs             # gz / bz2 single entry
+│   ├── xz_provider.rs             # xz single entry
+│   ├── zst_provider.rs            # zstd single entry
+│   ├── lz4_provider.rs            # lz4 single entry
+│   ├── cab_provider.rs            # CAB format
+│   ├── iso_provider.rs            # ISO image
+│   ├── lzh_provider.rs            # LZH / LHA format
+│   ├── cloud_primitives.rs        # Primitives shared by cloud file systems (streaming download, etc.)
+│   ├── rest_cloud_filesystem.rs   # Common foundation of the three simple REST services (RestCloudFileSystem + CloudProvider)
+│   ├── graph_filesystem.rs        # Common foundation of the Graph twins (+ download / upload / writer)
+│   ├── sharepoint_filesystem.rs   # SharePoint-specific points (+ models / sharing / tests)
+│   ├── onedrive_filesystem.rs     # OneDrive-specific points (+ tests)
+│   ├── google_drive_filesystem.rs # Google Drive-specific points (+ models/provider/reader/writer)
+│   ├── dropbox_filesystem.rs      # Dropbox-specific points (+ models/provider/reader/writer)
+│   ├── box_filesystem.rs          # Box-specific points (+ models/provider/reader/writer)
+│   ├── pcloud_filesystem.rs       # pCloud-specific points (+ models/provider/reader/writer)
+│   ├── connection_filesystem.rs   # Common foundation of connection (non-HTTP) file systems (+ pool / mock)
+│   ├── sftp_filesystem.rs         # SFTP FS (+ session/transfer/host_key/repository, etc.)
+│   ├── ftp_filesystem.rs          # FTP/FTPS FS (+ session/transfer/repository, etc.)
+│   ├── webdav_filesystem.rs       # WebDAV FS, independent implementation (+ client/propfind/digest/transfer, etc.)
+│   ├── s3_filesystem.rs           # S3 / S3-compatible FS, independent implementation (#407. + client/sigv4/xml/transfer/connections/repository, etc.)
+│   ├── seafile_filesystem.rs      # Seafile FS, independent implementation (#2537. + client/transfer/connections/repository, etc.)
+│   ├── mega_filesystem.rs         # MEGA FS, independent implementation (#2536. + crypto/hashcash/client/tree/path/transfer/connections/repository, etc.)
+│   ├── wpd_filesystem.rs          # WPD (MTP/PTP) device FS (#1401. Rides on ConnectionFileSystem ③. + com/object_tree/provider/transfer/devices)
+│   ├── devices_root_filesystem.rs # Pseudo file system supplying the children of the "Devices" section (`devices://`) (the connected WPD devices)
+│   ├── smb_filesystem.rs          # Connection management of SMB shares (+ connection.rs). Not an FS implementation
+│   ├── server_share_filesystem.rs # Pseudo file system supplying the share list of a server-only UNC (`\\HOST`) (#1489)
+│   ├── shell_filesystem.rs        # Shell namespace (Recycle Bin, etc.)
+│   ├── search_filesystem.rs       # Pseudo file system supplying search results (`search://`)
+│   ├── everything_search.rs       # Uses voidtools Everything as the external index of search (#651. + ipc/syntax/coverage)
+│   ├── tag_aggregate_filesystem.rs # Pseudo file system supplying the cross-cutting aggregation of tags (`tag://{id}`)
+│   ├── unresolved_filesystem.rs   # Filler FS for a location that is not resolved yet (#1802)
+│   ├── section_root_filesystem.rs # Common implementation of section pseudo roots
 │   ├── drives_root_filesystem.rs / cloud_root_filesystem.rs / pinned_root_filesystem.rs /
 │   │   synced_folders_filesystem.rs / home_root_filesystem.rs /
-│   │   wsl_root_filesystem.rs     #   各セクションの子供給（`drives://` 等）
-│   ├── onedrive_root_filesystem.rs / sharepoint_root_filesystem.rs # クラウドのトップ/サイト疑似FS
-│   ├── recent_files.rs            # ホーム画面の「最近のファイル」（Recent フォルダーの `.lnk` の解決）
-│   ├── auth.rs                    # 認証基盤（+ auth/dpapi_token_storage / oauth_token_provider /
-│   │                              #   oauth_callback_page / dpapi_secret_store）
-│   ├── credential.rs              # 資格情報・接続プロファイルの永続化（+ credential/ の各実装）
-│   ├── dpapi_crypto.rs            # DPAPI 暗号化プリミティブ
-│   ├── cert_tofu.rs               # TLS 証明書の TOFU 検証・永続化（FTPS / `davs://`）
-│   ├── chunk_uploader.rs          # 分割アップロード
-│   ├── upload_config.rs           # 分割アップロード設定
-│   ├── directory_watcher.rs       # ローカルフォルダーの外部変更監視
-│   ├── volume_labels.rs           # ローカルドライブのボリュームラベル列挙（`/$ラベル`、#1461）
-│   ├── http_client.rs             # HTTP クライアント共通基盤
-│   ├── graph_api_utils.rs         # Microsoft Graph API ユーティリティ
-│   ├── transfer_utils.rs          # クロスFS 転送ユーティリティ
-│   ├── fs_boundary.rs             # 接続型 FS 境界のパス呼び出し規約の表明
-│   ├── temp_spill.rs              # 仮想FS の実体を一時ファイルへ書き出す共通処理
-│   ├── async_utils.rs             # 非同期ヘルパー（async → 同期契約の橋渡し）
-│   ├── com_scope.rs               # COM アパートメント初期化の RAII ガード
-│   ├── zip_utils.rs               # ZIP の閲覧側・展開側が共有するユーティリティ（鍵エラーの型付け・パスワード候補・エントリ名の復号と正規化・日時変換）
-│   ├── code_page.rs               # Windows コードページによるバイト列の復号（#1502 / #1633）
-│   ├── dos_time.rs                # MS-DOS 形式の日時の変換（ZIP / RAR / CAB / LZH）
-│   ├── preview_resolver.rs        # ネイティブプレビュー解決（WIC / IPreviewHandler）
-│   ├── wic_image.rs               # WIC による画像デコードの共用（プレビュー・サムネイル）
-│   ├── image_rotate.rs            # WIC で画像ファイルを回して書き戻す（#2016）
-│   ├── replace_file.rs            # 一時ファイルの中身で既存ファイルを原子的に置き換える（ReplaceFileW。書庫の編集・画像の回転）
-│   ├── thumbnail.rs               # サムネイル生成（IShellItemImageFactory）
-│   ├── system_icon.rs             # システムイメージリストのアイコン索引解決
-│   ├── item_metadata.rs           # 項目メタデータ（EXIF・音声タグ等）の読み取りと解決バックエンド（#1385）
-│   ├── sync_status.rs             # クラウド同期状態の解決バックエンド（#1105）
-│   ├── overlay.rs / overlay/      # アイテム状態オーバーレイの提供元の具体実装（#479。+ git_status）
-│   ├── shortcut.rs / internet_shortcut.rs # `.lnk` / `.url` の解決実装
-│   ├── shell_new.rs               # 「新規作成」テンプレートの列挙・生成
-│   ├── external_open.rs           # 外部アプリ／既定ブラウザーで URI を開く
-│   ├── external_app_launch.rs     # 設定に登録した外部アプリ（ビューアー・エディター）での起動（#855 / #1490）
-│   ├── explorer_launch.rs         # カレントフォルダーをエクスプローラーで開く（#1360）
-│   ├── terminal_launch.rs         # ターミナル起動（OS の既定のターミナル アプリに従う）
-│   ├── user_command_launch.rs     # ユーザー定義外部コマンドの起動（#867）
-│   ├── process_launch.rs          # 外部プロセス起動の共通部
-│   ├── process_exit_wait.rs       # 起動した外部プロセスの終了待ち（#1458）
-│   ├── diff_tool.rs               # 外部差分ツールの検出と起動（#1382）
-│   ├── diff_temp.rs               # 差分ツールへ渡すリモートファイルの一時置き場（#1382）
-│   ├── elevation_trust.rs         # 管理者として起動してよいパスかの DACL 判定（#1360）
-│   ├── authenticode.rs            # Authenticode 署名の検証（`WinVerifyTrust`、#1240）
-│   ├── zone_identifier.rs         # `Zone.Identifier`（Mark of the Web）の読み取り・削除（#1373）
-│   ├── restart_manager.rs         # ファイルを掴んでいるプロセスの問い合わせ（Restart Manager、#1348）
-│   ├── power.rs                   # 電源操作（スリープ / 休止 / シャットダウン、#1460）
-│   ├── startup_registration.rs    # サインイン時の自動起動（スタートアップ登録、#1441）
-│   ├── keyboard_layout.rs         # 装着中のキーボード配列の判定（#1529）
-│   ├── jump_list.rs               # タスクバーのジャンプリスト登録（#799）
-│   ├── registry.rs                # Windows レジストリ読み取りの共有ラッパ
-│   ├── single_instance.rs         # シングルインスタンス化 + 名前付きパイプ IPC（+ pipe / protocol）
-│   ├── app_paths.rs               # アプリのデータファイル（`config.toml` 等）の置き場所
-│   ├── config_repository.rs / config_migration.rs # config.toml 読み書き・スキーマ移行
-│   ├── tag_repository.rs          # ファイルタグの永続化（`tags.toml`）
-│   ├── tab_set_repository.rs      # タブセットの永続化（`tab_sets.toml`）
-│   ├── folder_size_cache_repository.rs # フォルダーサイズの永続キャッシュの読み書き（`folder_sizes.toml`）
-│   ├── settings_archive.rs        # 設定一式の書き出し / 読み込み（zip + マニフェスト）
-│   ├── operation_log_repository.rs # 永続操作ログ（`operation_log.jsonl`）の読み書きと書き込みスレッド（#1449）
-│   ├── smb_connection_repository.rs # SMB 接続情報の永続化
-│   ├── github_release_source.rs   # GitHub Releases から最新リリースを取得する `ReleaseSource` 実装（#803）
-│   ├── migemo_dict_loader.rs      # migemo 辞書ファイルの読み込み（#864）
-│   ├── dos_device.rs              # ドライブ文字の割り当て（`subst` 相当、#1414）
-│   ├── network_drive.rs           # ネットワークドライブの割り当て・切断・照会（#1378）
-│   ├── network_path.rs            # パスがネットワーク越しかの I/O なし判定（#1374）
-│   ├── network_reachability.rs    # ネットワーク共有の到達性プローブ（#1376）
-│   ├── known_network_hosts.rs     # 「ネットワーク」フォルダーへ補う既知の SMB サーバー（#2561）
-│   ├── known_folder_names.rs      # 既知フォルダーの実パス → ローカライズ表示名の表（#2320）
-│   ├── device_eject.rs            # ドライブの安全な取り外しの要求（#1495）
-│   ├── path_identity.rs           # ファイルシステムへ触らないパスの同一性判定
-│   ├── win32_path.rs              # Win32 へパスを渡すときの UTF-16 変換
-│   ├── user_sid.rs                # 現在のプロセスのユーザー SID の取得
-│   ├── filetime_utils.rs          # ファイル日時ユーティリティ
-│   └── i18n.rs                    # 国際化（多言語対応）
-├── presentation/                   # プレゼンテーション層
-│   ├── command_handler/           # コマンドディスパッチ
-│   │   ├── auth_orchestrator.rs   # 認証フローのオーケストレーション
-│   │   ├── control.rs             # アプリ制御系コマンド
-│   │   ├── file_ops.rs            # ファイル操作系コマンド
-│   │   ├── navigation.rs          # ナビゲーション系コマンド
-│   │   ├── network.rs             # ネットワーク/クラウド接続系コマンド
-│   │   ├── tests.rs               # コマンドハンドラー テスト
-│   │   └── view.rs                # 表示系コマンド
-│   ├── components/                # UIコンポーネント
-│   │   ├── address_bar.rs         # アドレス入力バー
-│   │   ├── breadcrumb_bar.rs      # パンくずバー（+ event_handler/renderer/state）
-│   │   ├── cloud_status_icons.rs  # クラウド接続状態アイコン
-│   │   ├── date_time_field.rs     # 日時入力欄（自前描画）
-│   │   ├── drive_bar.rs           # ドライブ選択バー（+ event_handler/layout/renderer/state）
-│   │   ├── folder_bar.rs          # フォルダーバー（登録フォルダー常設バー #1431。+ event_handler/renderer/state/accessible）
-│   │   ├── home_view.rs           # ホーム画面（`home://`）のカードビュー（+ event_handler/layout/renderer/state）
-│   │   ├── info_tip.rs            # 項目 hover のインフォチップ
-│   │   ├── job_history.rs         # 完了ジョブのセッション内履歴（#2020）
-│   │   ├── job_list.rs            # ジョブ一覧の行組み立て（#2019）
-│   │   ├── menu.rs / menu_builder.rs # メニューバー
-│   │   ├── notification_history.rs # トースト通知の履歴（#1411）
-│   │   ├── operation_log.rs       # 永続操作ログの行・詳細の組み立てと検索（#1449）
-│   │   ├── omnibar.rs             # Omnibar（統合入力欄）のモード定義
-│   │   ├── pane.rs                # ペイン管理
-│   │   ├── path_completion.rs / path_completion_session.rs # パス入力のサブフォルダー補完の規則・状態機械（#1377 / #2317）
-│   │   ├── scheme_completion.rs   # パス編集のリモートスキーム入力補助の規則（#1493）
-│   │   ├── popup_menu.rs          # Windows 11 スタイルの自前ポップアップメニュー（+ popup_menu/）
-│   │   ├── preview_host.rs        # プレビュー描画ホスト（+ handler_session: IPreviewHandler のワーカー）
-│   │   ├── specs.rs               # ビュー操作トレイト・DPI 対応サイズ定数
-│   │   ├── split_drop_overlay.rs  # タブを右端へ運ぶ間に新しいペインの範囲を示す半透明の目印（#1497）
-│   │   ├── status_bar.rs          # ステータスバー
-│   │   ├── tab_control.rs         # タブコントロール（+ event_handler/renderer/state）
-│   │   ├── toast_notification.rs  # トースト通知
-│   │   ├── toolbar.rs             # コマンドバー（+ commands/event_handler/renderer/state）
-│   │   ├── tooltip.rs             # 矩形単位のツールチップ
-│   │   ├── undo_history.rs        # 取り消し履歴の一覧の行モデル（#1463）
-│   │   └── view_factory.rs        # ビュー生成ファクトリ
-│   ├── itemviews/                 # オーナードロー統一ビュー基盤
-│   │   ├── item_list_view.rs      # ItemListView 本体（リスト/ツリー両モード）
+│   │   wsl_root_filesystem.rs     #   Supplying the children of each section (`drives://` etc.)
+│   ├── onedrive_root_filesystem.rs / sharepoint_root_filesystem.rs # Pseudo file systems for the cloud top level and sites
+│   ├── recent_files.rs            # "Recent files" on the Home screen (resolving the `.lnk` files of the Recent folder)
+│   ├── auth.rs                    # Authentication foundation (+ auth/dpapi_token_storage / oauth_token_provider /
+│   │                              #   oauth_callback_page / dpapi_secret_store)
+│   ├── credential.rs              # Persistence of credentials and connection profiles (+ the implementations under credential/)
+│   ├── dpapi_crypto.rs            # DPAPI encryption primitives
+│   ├── cert_tofu.rs               # TOFU verification and persistence of TLS certificates (FTPS / `davs://`)
+│   ├── chunk_uploader.rs          # Chunked upload
+│   ├── upload_config.rs           # Chunked upload settings
+│   ├── directory_watcher.rs       # Watching external changes of local folders
+│   ├── volume_labels.rs           # Enumerating the volume labels of local drives (`/$label`, #1461)
+│   ├── http_client.rs             # Common foundation of the HTTP client
+│   ├── graph_api_utils.rs         # Microsoft Graph API utilities
+│   ├── transfer_utils.rs          # Cross-FS transfer utilities
+│   ├── fs_boundary.rs             # Assertion of the path-calling convention at connection FS boundaries
+│   ├── temp_spill.rs              # Common handling that writes the contents of a virtual FS item to a temporary file
+│   ├── async_utils.rs             # Async helpers (bridging async to a synchronous contract)
+│   ├── com_scope.rs               # RAII guard for COM apartment initialization
+│   ├── zip_utils.rs               # Utilities shared by the browsing and extracting sides of ZIP (typing key errors, password candidates, decoding and normalizing entry names, time conversion)
+│   ├── code_page.rs               # Decoding byte sequences by Windows code page (#1502 / #1633)
+│   ├── dos_time.rs                # Converting MS-DOS date and time (ZIP / RAR / CAB / LZH)
+│   ├── preview_resolver.rs        # Native preview resolution (WIC / IPreviewHandler)
+│   ├── wic_image.rs               # Shared image decoding through WIC (previews and thumbnails)
+│   ├── image_rotate.rs            # Rotates an image file with WIC and writes it back (#2016)
+│   ├── replace_file.rs            # Atomically replaces an existing file with the contents of a temporary file (ReplaceFileW. Archive editing and image rotation)
+│   ├── thumbnail.rs               # Thumbnail generation (IShellItemImageFactory)
+│   ├── system_icon.rs             # Resolving icon indexes of the system image list
+│   ├── item_metadata.rs           # Reading item metadata (EXIF, audio tags, etc.) and its resolution backend (#1385)
+│   ├── sync_status.rs             # Resolution backend of cloud sync state (#1105)
+│   ├── overlay.rs / overlay/      # Concrete implementations of the providers of item state overlays (#479. + git_status)
+│   ├── shortcut.rs / internet_shortcut.rs # Implementations that resolve `.lnk` / `.url`
+│   ├── shell_new.rs               # Enumerating and generating "New" templates
+│   ├── external_open.rs           # Opening a URI in an external app / the default browser
+│   ├── external_app_launch.rs     # Launching through external apps registered in settings (viewer, editor) (#855 / #1490)
+│   ├── explorer_launch.rs         # Opening the current folder in Explorer (#1360)
+│   ├── terminal_launch.rs         # Launching a terminal (follows the OS default terminal app)
+│   ├── user_command_launch.rs     # Launching user-defined external commands (#867)
+│   ├── process_launch.rs          # Common part of launching external processes
+│   ├── process_exit_wait.rs       # Waiting for a launched external process to exit (#1458)
+│   ├── diff_tool.rs               # Detecting and launching the external diff tool (#1382)
+│   ├── diff_temp.rs               # Temporary storage for remote files handed to the diff tool (#1382)
+│   ├── elevation_trust.rs         # DACL check of whether a path may be launched as administrator (#1360)
+│   ├── authenticode.rs            # Verifying Authenticode signatures (`WinVerifyTrust`, #1240)
+│   ├── zone_identifier.rs         # Reading and deleting `Zone.Identifier` (Mark of the Web, #1373)
+│   ├── restart_manager.rs         # Querying the processes that hold a file (Restart Manager, #1348)
+│   ├── power.rs                   # Power operations (sleep / hibernate / shutdown, #1460)
+│   ├── startup_registration.rs    # Automatic start at sign-in (startup registration, #1441)
+│   ├── keyboard_layout.rs         # Determining the installed keyboard layout (#1529)
+│   ├── jump_list.rs               # Registering the taskbar Jump List (#799)
+│   ├── registry.rs                # Shared wrapper for reading the Windows registry
+│   ├── single_instance.rs         # Single instance + named-pipe IPC (+ pipe / protocol)
+│   ├── app_paths.rs               # Where the app's data files (`config.toml` etc.) live
+│   ├── config_repository.rs / config_migration.rs # Reading and writing config.toml, schema migration
+│   ├── tag_repository.rs          # Persistence of file tags (`tags.toml`)
+│   ├── tab_set_repository.rs      # Persistence of tab sets (`tab_sets.toml`)
+│   ├── folder_size_cache_repository.rs # Reading and writing the persistent folder size cache (`folder_sizes.toml`)
+│   ├── settings_archive.rs        # Exporting / importing the whole settings (zip + manifest)
+│   ├── operation_log_repository.rs # Reading and writing the persistent operation log (`operation_log.jsonl`) and its writer thread (#1449)
+│   ├── smb_connection_repository.rs # Persistence of SMB connection information
+│   ├── github_release_source.rs   # `ReleaseSource` implementation that fetches the latest release from GitHub Releases (#803)
+│   ├── migemo_dict_loader.rs      # Loading migemo dictionary files (#864)
+│   ├── dos_device.rs              # Assigning drive letters (the equivalent of `subst`, #1414)
+│   ├── network_drive.rs           # Assigning, disconnecting and querying network drives (#1378)
+│   ├── network_path.rs            # I/O-free check of whether a path goes over the network (#1374)
+│   ├── network_reachability.rs    # Reachability probe of network shares (#1376)
+│   ├── known_network_hosts.rs     # Known SMB servers added to the "Network" folder (#2561)
+│   ├── known_folder_names.rs      # Table from the real path of a known folder to its localized display name (#2320)
+│   ├── device_eject.rs            # Request to safely remove a drive (#1495)
+│   ├── path_identity.rs           # Identity check of paths that does not touch the file system
+│   ├── win32_path.rs              # UTF-16 conversion when handing a path to Win32
+│   ├── user_sid.rs                # Getting the user SID of the current process
+│   ├── filetime_utils.rs          # File time utilities
+│   └── i18n.rs                    # Internationalization (multi-language support)
+├── presentation/                   # Presentation layer
+│   ├── command_handler/           # Command dispatch
+│   │   ├── auth_orchestrator.rs   # Orchestrating the authentication flow
+│   │   ├── control.rs             # Application control commands
+│   │   ├── file_ops.rs            # File operation commands
+│   │   ├── navigation.rs          # Navigation commands
+│   │   ├── network.rs             # Network/cloud connection commands
+│   │   ├── tests.rs               # Command handler tests
+│   │   └── view.rs                # View commands
+│   ├── components/                # UI components
+│   │   ├── address_bar.rs         # Address input bar
+│   │   ├── breadcrumb_bar.rs      # Breadcrumb bar (+ event_handler/renderer/state)
+│   │   ├── cloud_status_icons.rs  # Cloud connection state icons
+│   │   ├── date_time_field.rs     # Date and time input field (owner-draw)
+│   │   ├── drive_bar.rs           # Drive selection bar (+ event_handler/layout/renderer/state)
+│   │   ├── folder_bar.rs          # Folder bar (the permanent bookmark bar #1431. + event_handler/renderer/state/accessible)
+│   │   ├── home_view.rs           # Card view of the Home screen (`home://`) (+ event_handler/layout/renderer/state)
+│   │   ├── info_tip.rs            # Info tip shown when hovering an item
+│   │   ├── job_history.rs         # In-session history of completed jobs (#2020)
+│   │   ├── job_list.rs            # Building the rows of the job list (#2019)
+│   │   ├── menu.rs / menu_builder.rs # Menu bar
+│   │   ├── notification_history.rs # History of toast notifications (#1411)
+│   │   ├── operation_log.rs       # Building and searching the rows and details of the persistent operation log (#1449)
+│   │   ├── omnibar.rs             # Mode definitions of the Omnibar (the unified input field)
+│   │   ├── pane.rs                # Pane management
+│   │   ├── path_completion.rs / path_completion_session.rs # Rules and state machine of subfolder completion in path input (#1377 / #2317)
+│   │   ├── scheme_completion.rs   # Rules of the remote scheme input aid in path editing (#1493)
+│   │   ├── popup_menu.rs          # Owner-draw popup menu in the Windows 11 style (+ popup_menu/)
+│   │   ├── preview_host.rs        # Preview rendering host (+ handler_session: the IPreviewHandler worker)
+│   │   ├── specs.rs               # View operation traits and DPI-aware size constants
+│   │   ├── split_drop_overlay.rs  # Translucent marker showing the extent of the new pane while a tab is carried to the right edge (#1497)
+│   │   ├── status_bar.rs          # Status bar
+│   │   ├── tab_control.rs         # Tab control (+ event_handler/renderer/state)
+│   │   ├── toast_notification.rs  # Toast notifications
+│   │   ├── toolbar.rs             # Command bar (+ commands/event_handler/renderer/state)
+│   │   ├── tooltip.rs             # Per-rectangle tooltips
+│   │   ├── undo_history.rs        # Row model of the undo history list (#1463)
+│   │   └── view_factory.rs        # View creation factory
+│   ├── itemviews/                 # Unified owner-draw view foundation
+│   │   ├── item_list_view.rs      # ItemListView itself (both list and tree modes)
 │   │   ├── item_list_view/        # renderer / input / dnd / inline_edit / node_ops /
 │   │   │                          #   placeholder / ports / selection_ops / view_ops /
 │   │   │                          #   accessible / uia / auto_hide / autofit / gesture / group_focus /
 │   │   │                          #   label_layout / rubber_band / scroll_markers / search_highlight
-│   │   ├── columns.rs             # 列レジストリ（ColumnDef テーブル）
-│   │   ├── controller.rs          # 入力・状態制御
-│   │   ├── layouter.rs            # 行・列レイアウト計算（+ layouter/grid_groups）
-│   │   ├── file_colors.rs         # 拡張子別の色分け・隠しファイルの淡色・偽装名の警告色
-│   │   ├── overlay_badges.rs      # アイテム状態オーバーレイの色解決と行への反映
-│   │   ├── tag_badges.rs          # ファイルタグの色解決と行への反映
-│   │   ├── selection_manager.rs   # 選択状態管理
-│   │   ├── clipboard.rs           # クリップボード連携（+ file_group / path_text）
-│   │   ├── drag_source.rs / external_drop_target.rs # D&D の送り出し・受け取り
-│   │   ├── virtual_data_object.rs # 仮想FS からの遅延レンダリングドラッグ（+ collect）
-│   │   ├── shell_binding.rs / shell_context_menu.rs # シェル COM 連携・コンテキストメニュー
-│   │   └── thumbnail_cache.rs     # ビュー側サムネイル LRU キャッシュ
-│   ├── panels/                    # サイドバー Panel 共通基底
-│   │   ├── address_bar_panel.rs   # アドレスバー Panel
-│   │   └── tree_view_panel.rs     # ツリービュー Panel
-│   ├── dialogs/                   # ダイアログ
-│   │   ├── auth_dialog.rs         # 認証ダイアログ
-│   │   ├── about_dialog.rs / shortcut_help_dialog.rs # バージョン情報・ショートカット一覧（チートシート）
-│   │   ├── cloud_connections_dialog.rs / cloud_connection_edit_dialog.rs # クラウド接続管理
-│   │   ├── sharepoint_site_dialog.rs # SharePoint サイト入力
-│   │   ├── smb_connect_dialog.rs / smb_connections_dialog.rs # SMB 接続
-│   │   ├── sftp_connect_dialog.rs / ftp_connect_dialog.rs / webdav_connect_dialog.rs # 接続型FS
-│   │   ├── s3_connect_dialog.rs / seafile_connect_dialog.rs / mega_connect_dialog.rs # S3 / Seafile / MEGA の接続入力
-│   │   ├── connections_dialog.rs / connect_flow.rs # 接続型FS の接続管理（#1329）と接続確立フロー
-│   │   ├── archive_password_dialog.rs # 暗号化書庫のパスワード入力
-│   │   ├── bulk_create_dialog.rs / text_convert_dialog.rs # ファイル一括作成・文字コード/改行コード一括変換
-│   │   ├── checksum_create_dialog.rs / checksum_verify_dialog.rs / file_verify_dialog.rs # チェックサム・ファイル検証
-│   │   ├── duplicate_dialog.rs / duplicate_options_dialog.rs # 重複ファイル検索
-│   │   ├── exclude_pattern_dialog.rs / export_list_dialog.rs / file_type_summary_dialog.rs # 除外コピー・一覧エクスポート・タイプサマリー
-│   │   ├── finish_action_countdown_dialog.rs # ジョブ完了時アクションのカウントダウン
-│   │   ├── job_list_dialog.rs / notification_history_dialog.rs / undo_history_dialog.rs / transfer_report_dialog.rs # 各種履歴・一覧
-│   │   ├── operation_log_dialog.rs # 操作ログ（検索・詳細・エクスポート、#1449）
-│   │   ├── keybinding_edit_dialog.rs / launch_rule_edit_dialog.rs / user_command_edit_dialog.rs # 設定パネルの 1 件編集
-│   │   ├── tag_manage_dialog.rs / tag_rules_dialog.rs # タグの管理・自動付与ルール
-│   │   ├── path_completion_popup.rs / settings_transfer.rs # サブフォルダー補完の候補リスト・設定の書き出し/読み込みのフロー
-│   │   ├── settings_dialog.rs     # 設定ダイアログ（+ settings_dialog/category/ パネル群）
-│   │   ├── registered_folder_dialog.rs # 登録フォルダー編集
-│   │   ├── file_operation_dialog.rs  # コピー/移動/削除パス入力
-│   │   ├── file_progress_dialog.rs   # ファイル操作進捗
-│   │   ├── delete_confirm_dialog.rs / overwrite_confirm_dialog.rs # 確認ダイアログ
-│   │   ├── batch_rename_dialog.rs # 一括リネーム
-│   │   ├── folder_compare_dialog.rs / sync_preview_dialog.rs # フォルダー比較・同期プレビュー
-│   │   ├── property_dialog.rs     # ファイルプロパティ表示
-│   │   ├── timestamp_dialog.rs    # タイムスタンプ変更
+│   │   ├── columns.rs             # Column registry (the ColumnDef table)
+│   │   ├── controller.rs          # Input and state control
+│   │   ├── layouter.rs            # Row and column layout computation (+ layouter/grid_groups)
+│   │   ├── file_colors.rs         # Coloring by extension, dimming of hidden files, warning color for deceptive names
+│   │   ├── overlay_badges.rs      # Resolving the colors of item state overlays and reflecting them in rows
+│   │   ├── tag_badges.rs          # Resolving the colors of file tags and reflecting them in rows
+│   │   ├── selection_manager.rs   # Selection state management
+│   │   ├── clipboard.rs           # Clipboard integration (+ file_group / path_text)
+│   │   ├── drag_source.rs / external_drop_target.rs # Sending out and receiving drag and drop
+│   │   ├── virtual_data_object.rs # Delayed-rendering drag from a virtual FS (+ collect)
+│   │   ├── shell_binding.rs / shell_context_menu.rs # Shell COM integration and the context menu
+│   │   └── thumbnail_cache.rs     # LRU thumbnail cache on the view side
+│   ├── panels/                    # Common base of sidebar panels
+│   │   ├── address_bar_panel.rs   # Address bar panel
+│   │   └── tree_view_panel.rs     # Tree view panel
+│   ├── dialogs/                   # Dialogs
+│   │   ├── auth_dialog.rs         # Authentication dialog
+│   │   ├── about_dialog.rs / shortcut_help_dialog.rs # About, and the list of shortcuts (cheat sheet)
+│   │   ├── cloud_connections_dialog.rs / cloud_connection_edit_dialog.rs # Managing cloud connections
+│   │   ├── sharepoint_site_dialog.rs # Entering a SharePoint site
+│   │   ├── smb_connect_dialog.rs / smb_connections_dialog.rs # SMB connections
+│   │   ├── sftp_connect_dialog.rs / ftp_connect_dialog.rs / webdav_connect_dialog.rs # Connection file systems
+│   │   ├── s3_connect_dialog.rs / seafile_connect_dialog.rs / mega_connect_dialog.rs # Connection input for S3 / Seafile / MEGA
+│   │   ├── connections_dialog.rs / connect_flow.rs # Managing connection file system connections (#1329) and the connection establishing flow
+│   │   ├── archive_password_dialog.rs # Entering the password of an encrypted archive
+│   │   ├── bulk_create_dialog.rs / text_convert_dialog.rs # Bulk file creation, bulk conversion of character encoding / line endings
+│   │   ├── checksum_create_dialog.rs / checksum_verify_dialog.rs / file_verify_dialog.rs # Checksums and file verification
+│   │   ├── duplicate_dialog.rs / duplicate_options_dialog.rs # Duplicate file search
+│   │   ├── exclude_pattern_dialog.rs / export_list_dialog.rs / file_type_summary_dialog.rs # Copy with exclusions, list export, type summary
+│   │   ├── finish_action_countdown_dialog.rs # Countdown of the action on job completion
+│   │   ├── job_list_dialog.rs / notification_history_dialog.rs / undo_history_dialog.rs / transfer_report_dialog.rs # Various histories and lists
+│   │   ├── operation_log_dialog.rs # Operation log (search, details, export, #1449)
+│   │   ├── keybinding_edit_dialog.rs / launch_rule_edit_dialog.rs / user_command_edit_dialog.rs # Editing one entry of a settings panel
+│   │   ├── tag_manage_dialog.rs / tag_rules_dialog.rs # Managing tags and the automatic assignment rules
+│   │   ├── path_completion_popup.rs / settings_transfer.rs # The candidate list of subfolder completion, and the flow of exporting / importing settings
+│   │   ├── settings_dialog.rs     # Settings dialog (+ the panels under settings_dialog/category/)
+│   │   ├── registered_folder_dialog.rs # Editing bookmarks
+│   │   ├── file_operation_dialog.rs  # Path input for copy/move/delete
+│   │   ├── file_progress_dialog.rs   # Progress of file operations
+│   │   ├── delete_confirm_dialog.rs / overwrite_confirm_dialog.rs # Confirmation dialogs
+│   │   ├── batch_rename_dialog.rs # Batch rename
+│   │   ├── folder_compare_dialog.rs / sync_preview_dialog.rs # Folder comparison and sync preview
+│   │   ├── property_dialog.rs     # Displaying file properties
+│   │   ├── timestamp_dialog.rs    # Changing timestamps
 │   │   ├── control_builder.rs / dialog_helper.rs / dialog_theme.rs / handler.rs /
-│   │   │   service.rs / layout_constants.rs / modal_parent.rs # 共通基盤
-│   ├── keyboard/                  # キーボード入力処理
-│   │   ├── binding.rs             # キー束縛テーブル（BINDINGS。+ parse / merge / keymap_draft）
-│   │   ├── cheat_sheet.rs         # ショートカット一覧（チートシート）の内容モデル
-│   │   ├── global_hotkey.rs       # グローバルホットキーの chord の解釈・検証
-│   │   ├── constants.rs           # キーコード定数
-│   │   ├── handler.rs             # キーイベントハンドラー（エントリーポイント）
-│   │   ├── handlers/              # global / list_view / tree_view / address_bar /
-│   │   │                          #   command_input / filter_input / preview 別ハンドラー
-│   │   ├── key_mapping.rs         # キーコード→定数マッピング
-│   │   ├── navigation.rs / search.rs / tab_ops.rs # 系統別のキー処理
-│   ├── windows/                   # ウィンドウ管理
-│   │   ├── main_window.rs         # メインウィンドウ本体
-│   │   ├── shared_services.rs     # プロセス単位の共有サービス群（#798）
-│   │   ├── window_registry.rs     # 開いている窓の台帳（#798）
-│   │   ├── ui_thread.rs           # OLE/GDI+ 初期化とメッセージループ（#798）
+│   │   │   service.rs / layout_constants.rs / modal_parent.rs # Common foundation
+│   ├── keyboard/                  # Keyboard input handling
+│   │   ├── binding.rs             # The key binding table (BINDINGS. + parse / merge / keymap_draft)
+│   │   ├── cheat_sheet.rs         # Content model of the list of shortcuts (cheat sheet)
+│   │   ├── global_hotkey.rs       # Interpreting and validating the chord of the global hotkey
+│   │   ├── constants.rs           # Key code constants
+│   │   ├── handler.rs             # Key event handler (entry point)
+│   │   ├── handlers/              # Handlers for global / list_view / tree_view / address_bar /
+│   │   │                          #   command_input / filter_input / preview
+│   │   ├── key_mapping.rs         # Mapping from key codes to constants
+│   │   ├── navigation.rs / search.rs / tab_ops.rs # Key handling by category
+│   ├── windows/                   # Window management
+│   │   ├── main_window.rs         # The main window itself
+│   │   ├── shared_services.rs     # Per-process shared services (#798)
+│   │   ├── window_registry.rs     # Registry of the open windows (#798)
+│   │   ├── ui_thread.rs           # OLE/GDI+ initialization and the message loop (#798)
 │   │   ├── main_window/           # app_message / app_messages / input / layout / lifecycle / placement
-│   │   ├── attention.rs           # ジョブ完了時・入力待ち時の注意喚起（#2669）
-│   │   ├── finish_action.rs       # ジョブ完了時アクションの予約と「処理中」の台帳（#1460）
-│   │   ├── home_view_notify_handler.rs # ホームビューからの WM_NOTIFY の処理
-│   │   ├── resident.rs            # 常駐運用（タスクトレイ・グローバルホットキー、#1441。+ host / tray_menu）
+│   │   ├── attention.rs           # Drawing attention when a job completes or input is awaited (#2669)
+│   │   ├── finish_action.rs       # Reserving the action on job completion and the ledger of "in progress" (#1460)
+│   │   ├── home_view_notify_handler.rs # Handling WM_NOTIFY from the Home view
+│   │   ├── resident.rs            # Resident operation (task tray, global hotkey, #1441. + host / tray_menu)
 │   │   ├── main_window_actions.rs / main_window_initializer.rs / main_window_layout.rs
-│   │   ├── pane_layout.rs         # ペインレイアウト（+ single / dual）
-│   │   ├── file_operation_notifier.rs # ファイル操作通知
-│   │   ├── job_ui_delegate.rs     # JobUi トレイトの UI 側実装
-│   │   ├── listview_notify_handler.rs / treeview_notify_handler.rs # 通知処理
-│   │   ├── window_state.rs        # ウィンドウ状態管理本体
-│   │   └── window_state/          # state / 各種 controller / tab / search / tree など（後述）
-│   ├── command_handler.rs         # コマンドハンドラー本体
-│   ├── command_registry.rs        # コマンドの単一レジストリ（メニュー/コマンドバー共用。+ user_entries）
-│   ├── accessibility.rs           # 支援技術へコントロールの名前を出す共通処理（#802。+ accessibility/bar）
-│   ├── motion.rs                  # Fluent モーション（hover の短いフェード、#682。+ motion/window_fade）
-│   ├── breadcrumb.rs              # パンくずセグメントの生成
-│   ├── location_alias_sources.rs  # フォルダーエイリアス展開へ実機の情報（登録一覧・既知フォルダー・ボリューム）を差し込む供給元
-│   ├── components.rs / dialogs.rs / keyboard.rs / windows.rs / itemviews.rs / panels.rs # モジュール定義
-│   ├── constants.rs               # 定数定義（レイアウト・タイマー等）
-│   ├── dark_mode.rs               # ダークモード判定・適用
-│   ├── theme.rs                   # テーマ管理（配色。+ color_tokens / typography）
-│   ├── icon_helper.rs             # ファイルアイコン取得・アプリアイコン（#2193）
-│   ├── image_loader.rs            # SVG/画像のロードと描画
-│   ├── glyph_icon.rs              # Segoe Fluent Icons グリフ・独自アイコン（SVG）→ HICON
-│   ├── gdiplus.rs                 # GDI+ による角丸のアンチエイリアス描画
-│   ├── glass_buffer.rs            # Mica 延長フレーム上の 32bpp DIB バックバッファ
-│   ├── paint.rs                   # GDI の半透明合成ヘルパー
-│   ├── text_draw.rs               # `DrawTextW` の共通ラッパー
-│   ├── text_ellipsis.rs           # 拡張子を残す中間省略（名前列・グリッドのラベルの切り詰め）
-│   ├── error_notification.rs      # エラー通知
-│   ├── key_event_filter.rs        # キーイベントのフィルター処理
-│   ├── keyboard_handler.rs        # キーボードハンドラー統合
-│   └── utils.rs                   # プレゼンテーション層ユーティリティ
-├── tests/                          # 共通テストモック
-│   ├── mocks.rs                   # モック モジュール定義
+│   │   ├── pane_layout.rs         # Pane layout (+ single / dual)
+│   │   ├── file_operation_notifier.rs # File operation notifications
+│   │   ├── job_ui_delegate.rs     # UI-side implementation of the JobUi trait
+│   │   ├── listview_notify_handler.rs / treeview_notify_handler.rs # Notification handling
+│   │   ├── window_state.rs        # The window state management itself
+│   │   └── window_state/          # state / the various controllers / tab / search / tree, etc. (described later)
+│   ├── command_handler.rs         # The command handler itself
+│   ├── command_registry.rs        # The single registry of commands (shared by the menu and the command bar. + user_entries)
+│   ├── accessibility.rs           # Common handling that exposes control names to assistive technology (#802. + accessibility/bar)
+│   ├── motion.rs                  # Fluent motion (a short fade on hover, #682. + motion/window_fade)
+│   ├── breadcrumb.rs              # Generating breadcrumb segments
+│   ├── location_alias_sources.rs  # Suppliers that feed real-machine information (the list of bookmarks, known folders, volumes) into folder alias expansion
+│   ├── components.rs / dialogs.rs / keyboard.rs / windows.rs / itemviews.rs / panels.rs # Module definitions
+│   ├── constants.rs               # Constant definitions (layout, timers, etc.)
+│   ├── dark_mode.rs               # Detecting and applying dark mode
+│   ├── theme.rs                   # Theme management (colors. + color_tokens / typography)
+│   ├── icon_helper.rs             # Getting file icons and the app icon (#2193)
+│   ├── image_loader.rs            # Loading and drawing SVGs / images
+│   ├── glyph_icon.rs              # Segoe Fluent Icons glyphs and custom icons (SVG) to HICON
+│   ├── gdiplus.rs                 # Antialiased rounded-corner drawing with GDI+
+│   ├── glass_buffer.rs            # 32bpp DIB back buffer on the Mica extended frame
+│   ├── paint.rs                   # GDI helpers for translucent compositing
+│   ├── text_draw.rs               # Common wrapper of `DrawTextW`
+│   ├── text_ellipsis.rs           # Middle ellipsis that keeps the extension (truncating labels in the name column and the grid)
+│   ├── error_notification.rs      # Error notifications
+│   ├── key_event_filter.rs        # Filtering of key events
+│   ├── keyboard_handler.rs        # Integration of keyboard handlers
+│   └── utils.rs                   # Presentation layer utilities
+├── tests/                          # Common test mocks
+│   ├── mocks.rs                   # Mock module definitions
 │   ├── mocks/                     # file_system_mock / archive_mock / service_mock /
 │   │                              #   job_ui_mock / ui_mock / chunk_strategy_mock / cloud_auth_mock
-│   └── （補助）                   # modal_pump / wait / temp_files / recycle_bin / source / i18n /
-│                                  #   zip_fixtures / links / long_paths / abnormal_names ほか
-├── utils/windows.rs                # Win32 共通ユーティリティ
-├── app_icon.rs                     # アプリアイコン `.ico` の生成と読み取り（#2193）
-├── third_party_licenses.rs         # 同梱するサードパーティーのライセンス告知（#1513）
-├── bin/                            # gen_app_icon / gen_third_party_licenses（生成用ツール）
-├── main.rs                         # エントリーポイント
-├── lib.rs                          # ライブラリクレートルート
-├── logging.rs                      # ログ設定・初期化
-├── application.rs / domain.rs / infrastructure.rs / presentation.rs / tests.rs / utils.rs # 各層モジュール定義
+│   └── (helpers)                  # modal_pump / wait / temp_files / recycle_bin / source / i18n /
+│                                  #   zip_fixtures / links / long_paths / abnormal_names and others
+├── utils/windows.rs                # Common Win32 utilities
+├── app_icon.rs                     # Generating and reading the app icon `.ico` (#2193)
+├── third_party_licenses.rs         # License notices of the bundled third-party software (#1513)
+├── bin/                            # gen_app_icon / gen_third_party_licenses (generator tools)
+├── main.rs                         # Entry point
+├── lib.rs                          # Library crate root
+├── logging.rs                      # Log configuration and initialization
+├── application.rs / domain.rs / infrastructure.rs / presentation.rs / tests.rs / utils.rs # Module definitions of each layer
 ```
 
 ---
 
-## 3. 各層の責務
+## 3. Responsibilities of Each Layer
 
-### Domain層 (`src/domain/`)
+### Domain layer (`src/domain/`)
 
-**純粋な Rust コードで構成されるビジネスロジック層。外部依存を持たない。**
+**The business logic layer, made of pure Rust code. It has no external dependencies.**
 
-| モジュール            | 責務                                                                   |
+| Module                | Responsibility                                                         |
 | --------------------- | ---------------------------------------------------------------------- |
-| `file_system.rs`      | `FileSystem` トレイトと**ケイパビリティ・トレイト群**（後述）、`FileItem`、`FileType` などのコアデータ型を定義 |
-| `watcher.rs`          | 変更監視のケイパビリティ抽象 `WatchableFileSystem` / `DirectoryWatch`（#693）。詳細: [`architecture/directory_watcher.md`](architecture/directory_watcher.md) |
-| `virtual_path.rs`     | 物理パス・アーカイブ内パス・各クラウド URL を統一的に扱う `VirtualPath` 型（`virtual_path/` に parser/ops/display/url_normalizer/search_query/wsl/location_key/metadata_condition/unc/remote_scheme を分割。`location_key` は場所ごとの設定を引く照合キー #2302、`metadata_condition` は検索・即時フィルターのメタデータ条件 #2572、`unc` はサーバーだけの UNC（`\\HOST`）の判別 #1489、`remote_scheme` は手で打てる接続型スキームの表 #1493） |
-| `archive_provider.rs` | アーカイブ操作のための `ArchiveProvider` トレイトと拡張子判定          |
-| `file_name.rs`        | 「どこからが拡張子か」の単一規則 `split_stem_ext`。一括リネーム（#43）の拡張子保持と、名前列・グリッドのラベルの中間省略（#1470 / #1554）が共有する |
-| `search_backend.rs`   | 検索（`search://`）バックエンドのプロバイダーレジストリ（#886）           |
-| `fs_resolver.rs`      | ロケーション → `FileSystem` の解決口 `LocationFileSystemResolver`（#652 / #1318 / #2138）。合成ビュー（検索の起点・タグ集約の項目）とタグ掃除（背景スレッドでキーごと）が application 層のスキームレジストリへ戻るための一方向のトレイト。実在の門番を持たない `resolve_location_unverified` を併せ持つ（タグ集約の項目とタグ掃除はこちら。門番つきは検索の起点だけ、#2142）。走査 1 回の中だけ同じ書庫の FS を共有する `ScopedLocationResolver`（#2146）もここ |
-| `tag.rs`              | ファイルタグ（#641 / #1317）のモデル `Tag` / `TagId` / `TagColor` と保持口 `TagStore`。詳細: [`specs/ui/tags.md`](specs/ui/tags.md) |
-| `auth.rs`             | 認証関連のドメインモデル（アカウント種別・トークン等）                  |
-| `credential.rs` / `connection_profile.rs` | 資格情報 `Credential` と接続プロファイル `ConnectionProfile`、およびその永続化トレイト（`CredentialStore` / `ConnectionProfileStore`） |
-| `connection_provider.rs` | 接続型（非HTTP）FS のプロトコル固有点を切り出すトレイト（#890）      |
-| `shortcut.rs` / `internet_shortcut.rs` | `.lnk` / `.url` のリンク先解決の抽象と `.url` の解釈（#1054 / #1055） |
-| `office_uri.rs` / `cloud_web_url.rs` | Office URI（`ms-excel:` 等）の組み立てと、クラウド項目 → ブラウザー用 Web URL の変換（#857 / #858） |
-| `shell_new.rs`        | シェルの「新規作成」テンプレートのモデル（#884）                       |
-| `link.rs`             | リンク作成の種別（利用者が選ぶ `LinkMode` と FS に頼む `LinkKind`）と、シンボリックリンクを相対形で保存するための相対パス計算（#1342） |
-| `drop_target.rs`      | ドロップ可否判定（D&D とメニュー経由のコピー/移動で共用）              |
-| `fs_boundary_path.rs` | FS 境界のディレクトリパスへ子の名前を連結する規約（#1079）             |
-| `job_ui.rs`           | ジョブから UI への通知を抽象化するトレイト                            |
-| `config.rs`           | 設定データのドメインモデル (`WindowConfig` 等)                         |
-| `named_presets.rs`    | 名前付き登録一覧の作法（空名は登録しない・同名はその位置のまま上書き・並び順は保存順）。一括リネーム（#1452）とパターンマーク（#1487）のプリセットが**器は別のまま**共有する |
-| `name_matcher.rs` / `wildcard.rs` | 表示名の照合規則（即時フィルター・パターン一括マーク・検索の term で共用、#2217 で domain へ）とワイルドカード → 正規表現の変換。`m/…/` の正規表現（#1444）の読み手もここ 1 か所 |
-| `acl.rs`              | 転送（コピー / 移動）後のアクセス権（ACL）の扱い（#1583）。既定は Windows の既定のままでセキュリティ記述子には触らない |
-| `archive_format.rs`   | 作成できるアーカイブ形式（#866）。閲覧側の `ArchiveProvider` とは別に、書き出す形式を決める |
-| `archive_identity.rs` | 書庫の同一性（#1972）。物理ファイルとして存在する根と、その中を辿る成分列の 2 つで「どの書庫か」を表す |
-| `bulk_dir_spec.rs`    | 一括フォルダー作成（#1365）の入力解釈。1 本の入力欄から作るフォルダーの階層列を取り出す純粋関数群 |
-| `confirm_policy.rs`   | 操作確認ポリシー（#1484）。どこで手を止めるかを設定から解いた形 |
-| `connection_registry.rs` | 接続型 FS の保存済み接続を管理する抽象（#1329）。各接続ホルダー（infrastructure）が実装し、接続管理 UI が使う |
-| `diff_target.rs`      | 「差分ツールで比較」の対象選定（#1382）。UI 型に依存しない純関数 |
-| `exclude_patterns.rs` | コピー / 移動から除外するパターン（`*.tmp;node_modules/`、#1406） |
-| `file_type_group.rs`  | 拡張子グループ（実行 / 書庫 / 画像 / 動画 / 音声 / 文書）の単一定義 |
-| `finish_action.rs`    | ジョブ完了時アクション（#1460）。プロセス内の全ファイル操作ジョブが終わったときに 1 回だけ実行する予約の型 |
-| `google_export.rs`    | Google ドキュメント等のネイティブ形式を持ち出せるバイト列へ書き出すときの形式表（#1874 / #1885） |
-| `item_metadata.rs`    | 項目メタデータ（EXIF 撮影日時・画像サイズ・音声タグ・文書のページ数、#1385）のモデル。読み取りは infrastructure の `item_metadata` |
-| `jump_list.rs`        | タスクバーのジャンプリスト（#799）の項目モデルと公開の抽象 |
-| `live_search.rs`      | 検索結果一覧の追従（#2250）。`watch_subtree` が届ける変更を再照合して差分にする `LiveSearchFileSystem` |
-| `mouse_gesture.rs`    | マウスジェスチャ（#1436）の純粋ロジック。右ボタン押下中の移動を方向列へ変換して照合する |
-| `overlay_state.rs`    | アイテム 1 件に重ねる「状態」の意味（#479） |
-| `path_patterns.rs`    | 場所を指すワイルドカードパターン（`\\server\*`・`Z:\*`）の照合（自動更新の除外 #1375・プレビューの自動読み込みの除外 #1471） |
-| `rename_assist.rs`    | 単体リネームダイアログの補助（#2676）。名前の整形と、現在名の部分の切り出し |
-| `romaji.rs`           | ローマ字 → ひらがな読みの変換（migemo 対応のインクリメンタルサーチ、#864） |
-| `split_size.rs`       | ファイル分割のサイズ指定とパート名の規約（#868） |
-| `suspicious_name.rs`  | 偽装を狙って組まれたファイル名（拡張子が実際と違って見える名前）の検出（#1372） |
-| `sync_status.rs`      | クラウドストレージの 1 アイテム分の同期状態（#1105） |
-| `timestamp_shift.rs`  | タイムスタンプの相対シフト（#1465）。元の日時を基準に一定量ずらす指定 |
-| `timestamp_tolerance.rs` | 更新日時の許容誤差（#1485）。どこまでの差を「同時刻」とみなすかを設定から解いた形 |
-| `update_check.rs`     | 更新チェック（#803）の純粋ロジック。リリースタグのバージョン比較と取得元の抽象 |
-| `user_command.rs`     | ユーザー定義外部コマンド（ランチャー）の引数テンプレート（#867） |
-| `visibility_filter.rs` | 列挙時の可視性の規則（隠し属性 #835 + 常時非表示パターン #1457）。再帰する列挙も同じ規則を使うため domain に置く |
-| `zone_identifier.rs`  | Mark of the Web（`Zone.Identifier`）の URL セキュリティゾーンの意味づけ（#1373） |
-| `error.rs`            | 統一エラー型 `AppError` と i18n メッセージキーマッピング               |
+| `file_system.rs`      | Defines the `FileSystem` trait, the **capability traits** (described later), and core data types such as `FileItem` and `FileType` |
+| `watcher.rs`          | The capability abstractions for change watching, `WatchableFileSystem` / `DirectoryWatch` (#693). Details: [`architecture/directory_watcher.md`](architecture/directory_watcher.md) |
+| `virtual_path.rs`     | The `VirtualPath` type that handles physical paths, paths inside archives and cloud URLs uniformly (split into parser/ops/display/url_normalizer/search_query/wsl/location_key/metadata_condition/unc/remote_scheme under `virtual_path/`. `location_key` is the matching key that looks up per-location settings (#2302), `metadata_condition` is the metadata condition of search and the instant filter (#2572), `unc` tells server-only UNC paths (`\\HOST`) apart (#1489), and `remote_scheme` is the table of connection schemes that can be typed by hand (#1493)) |
+| `archive_provider.rs` | The `ArchiveProvider` trait for archive operations, and extension detection |
+| `file_name.rs`        | `split_stem_ext`, the single rule for "where the extension starts". Shared by extension preservation in batch rename (#43) and the middle ellipsis of labels in the name column and the grid (#1470 / #1554) |
+| `search_backend.rs`   | The provider registry of search (`search://`) backends (#886)           |
+| `fs_resolver.rs`      | `LocationFileSystemResolver`, the entry that resolves a location to a `FileSystem` (#652 / #1318 / #2138). A one-way trait that lets synthetic views (the start of a search, the items of a tag aggregation) and tag cleanup (per key, on a background thread) get back to the scheme registry of the application layer. It also has `resolve_location_unverified`, which has no guard checking existence (tag aggregation items and tag cleanup use this one; only the start of a search uses the guarded one, #2142). `ScopedLocationResolver`, which shares the FS of the same archive only within one walk (#2146), is also here |
+| `tag.rs`              | The file tag (#641 / #1317) model `Tag` / `TagId` / `TagColor` and the holding entry `TagStore`. Details: [`specs/ui/tags.md`](specs/ui/tags.md) |
+| `auth.rs`             | Authentication-related domain models (account kinds, tokens, etc.)      |
+| `credential.rs` / `connection_profile.rs` | The credentials `Credential` and the connection profile `ConnectionProfile`, and their persistence traits (`CredentialStore` / `ConnectionProfileStore`) |
+| `connection_provider.rs` | Trait that separates out the protocol-specific points of connection (non-HTTP) file systems (#890) |
+| `shortcut.rs` / `internet_shortcut.rs` | Abstraction of resolving the targets of `.lnk` / `.url`, and the interpretation of `.url` (#1054 / #1055) |
+| `office_uri.rs` / `cloud_web_url.rs` | Building Office URIs (`ms-excel:` etc.), and converting a cloud item to a Web URL for the browser (#857 / #858) |
+| `shell_new.rs`        | The model of the shell's "New" templates (#884)                        |
+| `link.rs`             | The kinds of link creation (`LinkMode`, which the user chooses, and `LinkKind`, which is requested of the FS), and the relative path computation for storing symbolic links in relative form (#1342) |
+| `drop_target.rs`      | Deciding whether a drop is allowed (shared by drag and drop and by copy/move through the menu) |
+| `fs_boundary_path.rs` | Convention for joining a child name onto the directory path at an FS boundary (#1079) |
+| `job_ui.rs`           | Trait that abstracts notification from jobs to the UI                  |
+| `config.rs`           | Domain model of the settings data (`WindowConfig` etc.)                |
+| `named_presets.rs`    | Conventions for named lists of saved entries (an empty name is not registered; a same-named entry is overwritten in place; the order is the saved order). The presets of batch rename (#1452) and pattern marks (#1487) share it while **their containers remain separate** |
+| `name_matcher.rs` / `wildcard.rs` | The matching rules for display names (shared by the instant filter, bulk pattern marking and search terms; moved to domain in #2217) and the conversion from wildcards to regular expressions. The reader of the `m/…/` regular expression (#1444) is also in this one place |
+| `acl.rs`              | Handling of access rights (ACLs) after a transfer (copy / move) (#1583). The default is to leave Windows' default as it is and not touch the security descriptor |
+| `archive_format.rs`   | Archive formats that can be created (#866). Separately from the browsing-side `ArchiveProvider`, it decides the formats to write |
+| `archive_identity.rs` | Identity of an archive (#1972). It expresses "which archive" by two things: the root that exists as a physical file, and the component sequence that walks inside it |
+| `bulk_dir_spec.rs`    | Interpreting the input of bulk folder creation (#1365). A group of pure functions that extracts the sequence of folder hierarchies to create from a single input field |
+| `confirm_policy.rs`   | Operation confirmation policy (#1484). The form in which "where to stop and ask" is resolved from the settings |
+| `connection_registry.rs` | Abstraction managing the saved connections of connection file systems (#1329). Each connection holder (infrastructure) implements it, and the connection management UI uses it |
+| `diff_target.rs`      | Choosing the targets of "Compare with diff tool" (#1382). Pure functions that do not depend on UI types |
+| `exclude_patterns.rs` | Patterns excluded from copy / move (`*.tmp;node_modules/`, #1406)       |
+| `file_type_group.rs`  | Single definition of the extension groups (executable / archive / image / video / audio / document) |
+| `finish_action.rs`    | Action on job completion (#1460). The type of a reservation that runs exactly once when all file operation jobs in the process have finished |
+| `google_export.rs`    | The table of formats used when writing native formats such as Google Docs out to byte sequences that can be taken out (#1874 / #1885) |
+| `item_metadata.rs`    | Model of item metadata (EXIF capture date and time, image size, audio tags, page count of documents, #1385). Reading is done by `item_metadata` in infrastructure |
+| `jump_list.rs`        | The item model of the taskbar Jump List (#799) and the public abstraction |
+| `live_search.rs`      | Following the search result list (#2250). `LiveSearchFileSystem`, which re-matches the changes delivered by `watch_subtree` and turns them into differences |
+| `mouse_gesture.rs`    | Pure logic of mouse gestures (#1436). Converts movement while the right button is held into a direction sequence and matches it |
+| `overlay_state.rs`    | The meaning of the "state" overlaid on one item (#479)                  |
+| `path_patterns.rs`    | Matching wildcard patterns that point at locations (`\\server\*`, `Z:\*`) (exclusions from auto refresh #1375 and from automatic preview loading #1471) |
+| `rename_assist.rs`    | Aids for the single-item rename dialog (#2676). Name formatting, and cutting out the part of the current name |
+| `romaji.rs`           | Converting romaji to hiragana readings (migemo-enabled incremental search, #864) |
+| `split_size.rs`       | Size specification of file splitting and the naming convention of parts (#868) |
+| `suspicious_name.rs`  | Detecting file names built to deceive (names whose extension looks different from the real one) (#1372) |
+| `sync_status.rs`      | Sync state of one item in cloud storage (#1105)                         |
+| `timestamp_shift.rs`  | Relative shifting of timestamps (#1465). A specification that shifts by a fixed amount from the original time |
+| `timestamp_tolerance.rs` | Tolerance for modification times (#1485). The form in which "how large a difference counts as the same time" is resolved from the settings |
+| `update_check.rs`     | Pure logic of the update check (#803). Version comparison of release tags and the abstraction of the source |
+| `user_command.rs`     | Argument templates of user-defined external commands (launcher) (#867)  |
+| `visibility_filter.rs` | Rules of visibility during enumeration (hidden attribute #835 + always-hidden patterns #1457). Placed in domain because recursive enumeration uses the same rules |
+| `zone_identifier.rs`  | The meaning given to the URL security zone of the Mark of the Web (`Zone.Identifier`) (#1373) |
+| `error.rs`            | The unified error type `AppError` and the mapping to i18n message keys |
 
-#### ケイパビリティ・トレイト（能力ベース設計）
+#### Capability traits (capability-based design)
 
-`FileSystem` は**読み取りの最小契約**だけを持ち、それ以外の能力は個別のトレイトへ切り出されている。
-FS はサポートする能力だけを実装し、`FileSystem` 側のアクセサをオーバーライドして自身を返す。
-アクセサの既定はいずれも `None` で、**呼び出し側は `None` を「その能力が無い」として扱い、
-フォールバックするか操作を弾く**（#695 で `WritableFileSystem` へ統合、#693 で監視を能力化）。
+`FileSystem` holds only the **minimal read contract**; every other ability is split out into an individual trait.
+A file system implements only the capabilities it supports, and overrides the accessors on the `FileSystem` side to return itself.
+Every accessor defaults to `None`, and **the caller treats `None` as "this capability is absent" and
+either falls back or rejects the operation** (merged into `WritableFileSystem` in #695; watching made a capability in #693).
 
-| ケイパビリティ            | アクセサ                | 実装する FS                             | `None` のときの扱い                       |
+| Capability                | Accessor                | File systems that implement it          | Handling when `None`                      |
 | ------------------------- | ----------------------- | --------------------------------------- | ----------------------------------------- |
-| `WritableFileSystem`      | `as_writable()`         | ローカル / `GraphFileSystem` / `RestCloudFileSystem` / WebDAV / S3 / Seafile / MEGA / `ConnectionFileSystem`（SFTP・FTP） / アーカイブ FS（物理書庫の ZIP のみ。#1477） | 読み取り専用（ネストした書庫・ZIP 以外の書庫・疑似ルート FS） |
-| `CompressibleFileSystem`  | `as_compressible()`     | ローカルのみ                            | 圧縮/展開コマンドの入口ガードが弾く       |
-| `ShellActionFileSystem`   | `as_shell_actionable()` | ローカル / シェルネームスペース          | `as_web_openable()` へフォールバック      |
-| `WebOpenableFileSystem`   | `as_web_openable()`     | `GraphFileSystem` / `RestCloudFileSystem` / WebDAV / Seafile（#857 / #858） | 外部で開く手段が無い                      |
-| `ExportableFileSystem`    | `as_exportable()`       | `RestCloudFileSystem`（実際に変換するのは Google Drive のネイティブ形式だけ。#1874。書き出す形式は設定で選べる #1885） | どの項目もそのまま `open_read` で運ぶ |
-| `WatchableFileSystem`     | `as_watchable()`        | ローカルのみ                            | 監視なし（手動更新のみ）                  |
-| `SearchableFileSystem`    | `as_searchable()`       | `GraphFileSystem` / `RestCloudFileSystem` / シェルネームスペース（#1301。サーバーサイド検索 API を持つ FS） | 検索バックエンドが配下の再帰走査へフォールバックする |
-| `LiveSearchFileSystem`    | `as_live_search()`      | `SearchFileSystem`（#2250。走査——再帰 walk・外部索引——で集めた結果で、基底 FS が `as_watchable()` を持ち、条件が空でなく、空フォルダー検索（`empty:folders`）でないものだけ） | 検索結果は追従しない（手動更新へフォールバック） |
+| `WritableFileSystem`      | `as_writable()`         | Local / `GraphFileSystem` / `RestCloudFileSystem` / WebDAV / S3 / Seafile / MEGA / `ConnectionFileSystem` (SFTP, FTP) / archive FS (only ZIP among physical archives. #1477) | Read-only (nested archives, archives other than ZIP, pseudo-root file systems) |
+| `CompressibleFileSystem`  | `as_compressible()`     | Local only                              | The entry guard of the compress/extract commands rejects it |
+| `ShellActionFileSystem`   | `as_shell_actionable()` | Local / shell namespace                 | Falls back to `as_web_openable()`         |
+| `WebOpenableFileSystem`   | `as_web_openable()`     | `GraphFileSystem` / `RestCloudFileSystem` / WebDAV / Seafile (#857 / #858) | No way to open externally                 |
+| `ExportableFileSystem`    | `as_exportable()`       | `RestCloudFileSystem` (only the native formats of Google Drive are actually converted. #1874. The format to write can be chosen in settings #1885) | Every item is carried as it is through `open_read` |
+| `WatchableFileSystem`     | `as_watchable()`        | Local only                              | No watching (manual refresh only)         |
+| `SearchableFileSystem`    | `as_searchable()`       | `GraphFileSystem` / `RestCloudFileSystem` / shell namespace (#1301. File systems that have a server-side search API) | The search backend falls back to a recursive walk beneath it |
+| `LiveSearchFileSystem`    | `as_live_search()`      | `SearchFileSystem` (#2250. Only for results gathered by a walk—a recursive walk or an external index—whose base FS has `as_watchable()`, whose condition is not empty, and which is not an empty-folder search (`empty:folders`)) | Search results do not follow changes (falls back to manual refresh) |
 
-`SearchFileSystem`（`search://`）は自前では持たず、`as_writable()` / `as_shell_actionable()` /
-`as_web_openable()` / `as_exportable()` を検索元 FS へそのまま委譲する（検索結果の項目パスは
-実体の完全なロケーション——ローカルなら絶対パス、クラウドなら URL やフラット ID——であるため。
-#1715）。ただし `as_compressible()` だけは明示的に `None` を返す（圧縮の宛先既定パスが検索 URL に
-なり実体を持たないため）。`as_live_search()` は逆に自前の判定で答える（上の表のとおり、条件を満たす
-検索だけが自分自身を返す）。
+`SearchFileSystem` (`search://`) does not hold these itself, and delegates `as_writable()` / `as_shell_actionable()` /
+`as_web_openable()` / `as_exportable()` as they are to the file system that the search came from (because the item paths of search results are
+the full locations of the actual items—an absolute path for local, a URL or a flat ID for cloud.
+#1715). Only `as_compressible()` explicitly returns `None` (because the default destination path of compression would
+become the search URL, which has no entity). `as_live_search()`, conversely, answers by its own decision (as in the table above, only a search
+that meets the conditions returns itself).
 
-`TagAggregateFileSystem`（`tag://{id}`, #1318）は同じ委譲規約を `FileSystem` の各メソッドでは
-守るが（渡されたパスが自ロケーションなら合成応答、それ以外は**そのパス自身の FS** へ委譲）、
-**ケイパビリティ・アクセサはすべて `None`** にしてある。アクセサは引数にパスを取らないため、
-項目ごとに出所 FS が違う一覧では「どの FS の能力か」を決めようがない（先頭項目の FS を返すと、
-2 件目以降が黙って別の FS の実装で処理される）。項目ごとの解決が要る操作は呼び出し側が行う
-——コピー / 移動は `is_cross_fs_listing` の経路（#1644）、開く / 外部オープンは
-`FileExecuteController::open_target`、削除は FS 横断削除の器（#1757）待ちで、いまは
-読み取り専用として通常のガードが弾く。
+`TagAggregateFileSystem` (`tag://{id}`, #1318) follows the same delegation convention in each method of `FileSystem`
+(a synthetic response if the given path is its own location; otherwise delegation to **that path's own FS**),
+but **returns `None` from every capability accessor**. An accessor takes no path argument,
+so in a list whose items come from different file systems there is no way to decide "whose capability this is" (returning the FS of the first item
+would silently make the second and later items be handled by another FS's implementation). An operation that needs per-item resolution is done by the caller
+—copy / move goes through the `is_cross_fs_listing` route (#1644), opening / external opening through
+`FileExecuteController::open_target`, and deletion awaits a cross-FS deletion container (#1757); for now the
+ordinary guards reject them as read-only.
 
-`WritableFileSystem` は書き込み系（作成・リネーム・削除・コピー/移動）に加え、FS ごとの差異を
-表す判定メソッドも持つ（`requires_create_before_write()` / `supports_native_transfer()` /
-`needs_source_closed_before_write()` / `resolve_existing()` など）。ID ベースのクラウドとパスベースの FS の違いを、呼び出し側の
-`matches!` ではなくこの既定値つきメソッドで吸収する。
+Besides the write operations (create, rename, delete, copy/move), `WritableFileSystem` also has judgment methods that
+express the differences between file systems (`requires_create_before_write()` / `supports_native_transfer()` /
+`needs_source_closed_before_write()` / `resolve_existing()`, and so on). The difference between ID-based clouds and path-based file systems is absorbed by these methods with default values, rather than by `matches!` on the
+caller's side.
 
 ---
 
-### Application層 (`src/application/`)
+### Application layer (`src/application/`)
 
-**ユースケースを実装するアプリケーションサービス層。Domain 層に依存。**
+**The application service layer that implements the use cases. It depends on the Domain layer.**
 
-| モジュール                     | 責務                                                                                                                                 |
+| Module                         | Responsibility                                                                                                                       |
 | ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------ |
-| `navigator.rs`                 | ディレクトリ移動、親・子フォルダーへのナビゲーションロジック。`navigator/` の構成は後述 |
-| `job_manager.rs`               | ファイル操作を `FileJob`（操作ごとのジョブ）として実体化し、`JobId` を払い出して実行・状態追跡する `JobManager`。UI スレッドとは別のバックグラウンドスレッドで実行され、UI のフリーズを回避する。詳細: [`architecture/file_operation_jobs.md`](architecture/file_operation_jobs.md) |
-| `history_manager.rs`           | 入力履歴（ダイアログ等）の保持と、ナビゲーション履歴の**永続化**（設定への保存/復元）。移動中のスタック操作自体は `navigator/navigation_history.rs` が持つ |
-| `auth_service.rs` / `auth_services.rs` | OAuth 認証フロー・トークン取得/更新のユースケースと、サービス種別 → `AuthService` の保管庫 |
-| `item_model.rs` / `tree_item_model.rs` | リスト/ツリービュー用のアイテムモデル（UI ビューに供給するデータモデル）                                                     |
-| `roles_updater.rs`             | 可視範囲のロール（アイコン等）解決を更新する                                                                                          |
-| `batch_rename.rs`              | 一括リネームのヘッドレス中核（ルール適用・段を同時に掛ける合成ルール・新旧名算出・衝突検出・一括 Undo 用の逆操作構築、#934 / #1386） |
-| `folder_compare.rs` / `folder_sync.rs` | 2 ペイン間のフォルダー比較判定（#861）と、それを使った再帰同期の差分算出（#940） |
-| `preview.rs`                   | プレビュー描画基盤の抽象層（Win32 非依存の型と純粋ロジック、#795）                                                                    |
-| `web_open.rs`                  | クラウド上のファイルをデスクトップ Office とブラウザーのどちらで開くかの振り分け（#857 / #858 / #1063） |
-| `unique_name.rs`               | 生成物の一意名解決（`New File (2)` 等の採番、#541 / #774 / #1079）                                                                   |
-| `item_condition.rs` | 検索トークン文法を「名前部（`NameMatcher`）＋メタデータ部（`SearchMatcher`）」に分けて照合する（即時フィルター #1356・タグ自動付与ルール #1455・パターン一括マーク・ユーザーコマンドの `when` で共用。`content:` / `empty:` / `tag:` は落として報告。メタデータ条件は `parse_for_listing` で残し、一覧系は走査済みの値で #2572 / #2578、条件付き操作・保持スコープはジョブが 1 件ずつ読んで #2577 評価する） |
-| `mark_pattern.rs`              | パターンマーク（`G`）の入力書式（#1487）。スイッチ（`-D` / `-F` / `-U` / `-!` / `--`）を解析し、パターン本体は `NameMatcher`（`m/…/` の正規表現を含む、#1444）へ委譲する |
-| `location_alias.rs`            | アドレス欄・移動先ダイアログ・宛先ダイアログ（#2706）のフォルダーエイリアス（`/名前` `/$ラベル` `~`、#1461）を展開後の場所文字列へ変える純粋規則（`expand` / `alias_form_name` / `is_valid_alias`）。登録一覧・既知フォルダー・ボリューム列挙は `AliasSources` トレイトで受け取り、infrastructure には依存しない（実体は presentation の `location_alias_sources.rs` が差し込む）。詳細: [`specs/ui/address_bar.md`](specs/ui/address_bar.md) §12 |
-| `registered_folder_manager.rs` | 登録フォルダー（ブックマーク）の管理。詳細: [`specs/operations/registered_folders.md`](specs/operations/registered_folders.md) |
-| `pinned_folder_manager.rs`     | 左ペイン「ピン留め」セクションのピン一覧の管理（#657。登録フォルダーとは独立）        |
-| `smb_connection_service.rs`    | SMB 接続のユースケース                                                                                                                |
-| `removable_drives.rs`          | 取り外し可能ドライブの状態（#1495）。「取り外し可能な文字 → 取り外し対象のデバイスノード」と「取り外し中の文字」を持つ純粋な状態で、I/O はしない（判定は `EjectController` の背景スレッドが書き込む）。**このレイヤーで唯一のプロセス全体の `static`**——デバイスは全窓に共通で、取り外し中の除外は全窓の監視（`WatchState::allows`）に効かせる必要があるため |
-| `bulk_create.rs`               | ファイル一括作成（#2678）の名前の組み立て（前置き + ゼロ埋めの番号 + 後置き + 拡張子）と作成前の判定 |
-| `checksum_file.rs` / `file_hash.rs` | チェックサムファイル（`.sha256` / `.sha1` / `.md5` / `.sfv`）の書式化と解析（#1391。I/O を持たない純関数）と、ファイル内容のハッシュ計算・期待値との突き合わせ（#643） |
-| `file_signature.rs`            | デジタル署名（Authenticode）の検証結果の型と依頼口（#1240）。実装は `infrastructure::authenticode` |
-| `copy_verify.rs`               | コピー後の検証（#1387）。ジョブが転送で実際に書いたファイルの `(出所, 着地)` を集めて照合する |
-| `duplicate_finder.rs`          | 重複ファイル検索の段階比較（#879）。サイズ → 先頭ブロック → 全体の順に絞る |
-| `file_split.rs`                | ファイルの分割と結合（#868）。`open_read` / `open_write` だけを相手にするのでどの FS からでも動く。読み取りを閉じないと書けない FS（WPD）では `source_spool.rs` で読み切ってから書く（#2800） |
-| `source_spool.rs`              | 出所を一時ファイルへ読み切る（#2796）。同じ端末の中の転送（`job_manager`）と分割・結合（`file_split.rs`）が共用する |
-| `file_type_summary.rs`         | ファイルタイプサマリー（#1467）。一覧の項目を拡張子別に数える |
-| `folder_size.rs` / `folder_size_cache.rs` | フォルダーサイズのオンデマンド計算（#39）と、その永続キャッシュ（#1415。永続化は infrastructure の `folder_size_cache_repository`） |
-| `text_convert.rs`              | テキストファイルの文字コード・改行コードの判定と一括変換（#1369）。純関数で、読み書きはジョブが行う |
-| `image_rotate.rs`              | 画像ファイルそのものの回転（#2016）の型（`QuarterTurn` / `RotateMode` / `RotateResult`）と依頼口 `ImageRotator`、JPEG の SOF から MCU を読んで無劣化で回せるかを決める純関数、EXIF の鏡像の向きで回す向きを反転する規則。実装は `infrastructure::image_rotate`（presentation が注入する。`file_signature` と同じ形） |
-| `list_export.rs`               | 一覧の CSV/TSV エクスポート（#1366）の行の組み立てと書式化 |
-| `operation_log.rs`             | 永続操作ログ（#1449）の純粋な型（`SubjectItem` / `OperationSubjects` / `OperationLogEntry` / `LogOrigin` / `LogOutcome`）。ジョブが `FileJob::log_subjects` で対象を宣言し、完了通知が運ぶ。詳細: [`architecture/job_queue_visibility.md`](architecture/job_queue_visibility.md) |
-| `transfer_rate.rs`             | ファイル操作の転送速度と残り時間の推定（#904） |
-| `tag_manager.rs` / `tag_follow.rs` / `tag_rule.rs` | ファイルタグのメモリ上の保持と問い合わせ（`TagStore` の実装、#641 / #1317）、ファイル操作へのタグ追従（#1319）、タグの自動付与ルール（#1455） |
-| `tab_decoration_manager.rs`    | タブの装飾（色・名前）のメモリ上の保持（#1437）。パスごとに保持し、両方未設定のエントリは持たない |
-| `connection_manager_service.rs` | 接続型 FS（SFTP / FTP / WebDAV / S3 等）の保存済み接続を `ConnectionRegistry` として束ねる接続管理のユースケース（#1329） |
-| `archive_encoding.rs` / `archive_password.rs` | 書庫 1 つ単位の読み方の指定——ファイル名の文字コード（#1502）と暗号化書庫の鍵（#1397） |
-| `subtree_mask.rs`              | ジョブ側のマスク照合（保持スコープ #2229・条件付きコピー / 移動 #1451・条件付き削除 #2240・フォルダーサイズの絞り込み）。メタデータ条件も含めて評価する（#2577） |
-| `visibility_filter.rs`         | 列挙時の可視性フィルターの適用口（隠し属性 #835 + 常時非表示パターン #1457）。規則本体は domain の `visibility_filter` |
-| `watch_tuning.rs` / `icon_tuning.rs` / `preview_exclusion.rs` | 設定の生の値を使う側が扱う形へ解決する——監視のデバウンス・閾値・除外（#1375）、アイコン取得の応答性（#1374）、プレビューの自動読み込みの除外パターン（#1471） |
-| `launch_rules.rs` / `viewer_rules.rs` | 「どのファイル名をどの前置きで開くか」の表（#1384 / #1358 / #1919）と、`V`（閲覧）の拡張子別振り分けの解決（#1384） |
-| `incremental_matcher.rs` / `migemo.rs` | インクリメンタルサーチの照合規則（#864 / #1469）と、migemo（ローマ字による日本語検索）の辞書・クエリ展開（#864。辞書ファイルは同梱しない） |
-| `name_sort.rs`                 | ファイル名の自然順の並べ替え規則（#1357）。連番を数値として比較する |
-| `nav_sync.rs`                  | 継続的パス同期モード（#1432）の純粋ロジック。片側が動いたら反対側の行き先を決める |
-| `rename_tokens.rs`             | 一括リネームの名前テンプレート・置換文字列に差し込むトークン（`{taken}` / `{width}` 等 #2573 / #1370、`{name}` / `{counter}` 等 #1386） |
-| `remote_edit.rs`               | リモートファイルの編集セッションの判定（#1458）。一時フォルダーへ取得し、外部エディターで編集し、保存のたびに書き戻す |
-| `smart_paste.rs`               | スマートペースト（#1367）の I/O を持たない部分。クリップボードにファイルが無くテキストか画像があるとき、貼り付けで作る `.txt` / `.png` のファイル名の組み立て・テキストのバイト列化・`CF_DIB` の解釈と PNG 化 |
-| `update_check_service.rs`      | 更新チェックの実行判断（頻度制限）と、取得した最新リリースが新版かの判定（#803） |
-| `home_model.rs` / `jump_list.rs` | ホーム画面（`home://`, #681）に並べるカードの組み立てと、ジャンプリスト（#799）に載せる 2 カテゴリの組み立て |
-| `overlay_provider.rs`          | アイテム状態オーバーレイの提供口（#479）。FS の列挙では得られない 1 ディレクトリ分の状態を供給する抽象 |
+| `navigator.rs`                 | Navigation logic for moving between directories and to parent and child folders. The structure of `navigator/` is described later |
+| `job_manager.rs`               | `JobManager`, which materializes file operations as `FileJob`s (a job per operation), hands out a `JobId`, and runs and tracks them. It runs on a background thread separate from the UI thread, which avoids freezing the UI. Details: [`architecture/file_operation_jobs.md`](architecture/file_operation_jobs.md) |
+| `history_manager.rs`           | Holds input history (dialogs, etc.) and **persists** navigation history (saving to and restoring from the settings). The stack operations during navigation themselves are held by `navigator/navigation_history.rs` |
+| `auth_service.rs` / `auth_services.rs` | The use case of the OAuth authentication flow and token acquisition/refresh, and the store mapping a service kind to its `AuthService` |
+| `item_model.rs` / `tree_item_model.rs` | Item models for the list/tree views (the data models supplied to the UI views)                                       |
+| `roles_updater.rs`             | Updates the resolution of roles (icons etc.) in the visible range                                                                     |
+| `batch_rename.rs`              | The headless core of batch rename (applying rules, composite rules that apply stages at once, computing old and new names, detecting collisions, building the inverse operations for batch Undo; #934 / #1386) |
+| `folder_compare.rs` / `folder_sync.rs` | Folder comparison between the two panes (#861), and the computation of differences for recursive sync that uses it (#940) |
+| `preview.rs`                   | The abstraction layer of the preview rendering foundation (Win32-independent types and pure logic, #795)                              |
+| `web_open.rs`                  | Dispatching whether a file in the cloud opens in desktop Office or in the browser (#857 / #858 / #1063) |
+| `unique_name.rs`               | Resolving unique names of generated items (numbering such as `New File (2)`, #541 / #774 / #1079)                                     |
+| `item_condition.rs` | Matches the search token grammar by splitting it into "a name part (`NameMatcher`) + a metadata part (`SearchMatcher`)" (shared by the instant filter #1356, tag auto-assignment rules #1455, bulk pattern marking, and the `when` of user commands. `content:` / `empty:` / `tag:` are dropped and reported. Metadata conditions are kept by `parse_for_listing`; list-type callers evaluate them with the values already gathered by the walk (#2572 / #2578), while conditional operations and retention scopes have the job read them one item at a time (#2577)) |
+| `mark_pattern.rs`              | The input format of pattern marks (`G`) (#1487). It parses the switches (`-D` / `-F` / `-U` / `-!` / `--`) and delegates the pattern body to `NameMatcher` (including the `m/…/` regular expression, #1444) |
+| `location_alias.rs`            | Pure rules (`expand` / `alias_form_name` / `is_valid_alias`) that turn the folder aliases (`/name` `/$label` `~`, #1461) of the address bar, the move-destination dialog and the destination dialog (#2706) into the expanded location string. The list of bookmarks, known folders and volume enumeration are received through the `AliasSources` trait, so it does not depend on infrastructure (the presentation `location_alias_sources.rs` plugs in the real ones). Details: [`specs/ui/address_bar.md`](specs/ui/address_bar.md) §12 |
+| `registered_folder_manager.rs` | Managing bookmarks. Details: [`specs/operations/registered_folders.md`](specs/operations/registered_folders.md) |
+| `pinned_folder_manager.rs`     | Managing the list of pins in the "Pinned" section of the left pane (#657. Independent of bookmarks)                                   |
+| `smb_connection_service.rs`    | Use case of SMB connections                                                                                                           |
+| `removable_drives.rs`          | State of removable drives (#1495). A pure state holding "removable letter → device node to eject" and "letters being ejected", with no I/O (the `EjectController` background thread writes the judgment). **The only process-wide `static` in this layer**—a device is common to all windows, and the exclusion during ejection has to take effect in the watching of every window (`WatchState::allows`) |
+| `bulk_create.rs`               | Building names for bulk file creation (#2678) (prefix + zero-padded number + suffix + extension) and the pre-creation check |
+| `checksum_file.rs` / `file_hash.rs` | Formatting and parsing checksum files (`.sha256` / `.sha1` / `.md5` / `.sfv`) (#1391. Pure functions with no I/O), and computing file content hashes and matching them to expected values (#643) |
+| `file_signature.rs`            | Types for the result of verifying a digital signature (Authenticode) and the request entry (#1240). Implemented in `infrastructure::authenticode` |
+| `copy_verify.rs`               | Verification after a copy (#1387). Gathers and matches the `(source, landing)` of the files the job actually wrote in the transfer |
+| `duplicate_finder.rs`          | Staged comparison for finding duplicate files (#879). Narrows down in the order size → first block → whole file |
+| `file_split.rs`                | Splitting and joining files (#868). It deals only with `open_read` / `open_write`, so it works from any FS. For file systems that cannot write until the read is closed (WPD), it reads the source fully with `source_spool.rs` before writing (#2800) |
+| `source_spool.rs`              | Reads the source fully into a temporary file (#2796). Shared by transfers within the same terminal (`job_manager`) and by splitting and joining (`file_split.rs`) |
+| `file_type_summary.rs`         | File type summary (#1467). Counts the items of the list by extension |
+| `folder_size.rs` / `folder_size_cache.rs` | On-demand computation of folder sizes (#39) and its persistent cache (#1415. Persistence is done by `folder_size_cache_repository` in infrastructure) |
+| `text_convert.rs`              | Detecting and bulk-converting the character encoding and line endings of text files (#1369). Pure functions; the job does the reading and writing |
+| `image_rotate.rs`              | The types for rotating the image file itself (#2016) (`QuarterTurn` / `RotateMode` / `RotateResult`) and the request entry `ImageRotator`; a pure function that reads the MCU from the JPEG SOF to decide whether it can be rotated losslessly; and the rule that reverses the rotation direction for a mirrored EXIF orientation. Implemented in `infrastructure::image_rotate` (injected by presentation, the same shape as `file_signature`) |
+| `list_export.rs`               | Building and formatting the rows of the CSV/TSV export of the list (#1366) |
+| `operation_log.rs`             | The pure types of the persistent operation log (#1449) (`SubjectItem` / `OperationSubjects` / `OperationLogEntry` / `LogOrigin` / `LogOutcome`). A job declares its targets with `FileJob::log_subjects`, and the completion notification carries them. Details: [`architecture/job_queue_visibility.md`](architecture/job_queue_visibility.md) |
+| `transfer_rate.rs`             | Estimating the transfer rate and remaining time of file operations (#904) |
+| `tag_manager.rs` / `tag_follow.rs` / `tag_rule.rs` | Holding file tags in memory and answering queries (the implementation of `TagStore`, #641 / #1317), making tags follow file operations (#1319), and the automatic tag assignment rules (#1455) |
+| `tab_decoration_manager.rs`    | Holding tab decorations (color, name) in memory (#1437). Held per path; an entry with both unset is not kept |
+| `connection_manager_service.rs` | The connection management use case that bundles the saved connections of connection file systems (SFTP / FTP / WebDAV / S3, etc.) as a `ConnectionRegistry` (#1329) |
+| `archive_encoding.rs` / `archive_password.rs` | Per-archive reading specifications—the character encoding of file names (#1502) and the key of an encrypted archive (#1397) |
+| `subtree_mask.rs`              | Mask matching on the job side (retention scope #2229, conditional copy / move #1451, conditional delete #2240, narrowing of folder sizes). It evaluates metadata conditions too (#2577) |
+| `visibility_filter.rs`         | The entry that applies the visibility filter during enumeration (hidden attribute #835 + always-hidden patterns #1457). The rules themselves are in the domain `visibility_filter` |
+| `watch_tuning.rs` / `icon_tuning.rs` / `preview_exclusion.rs` | Resolve the raw values of the settings into the form that the consumer handles—the debounce, thresholds and exclusions of watching (#1375), the responsiveness of icon retrieval (#1374), and the exclusion patterns of automatic preview loading (#1471) |
+| `launch_rules.rs` / `viewer_rules.rs` | The table of "which file name is opened with which prefix" (#1384 / #1358 / #1919), and the resolution of the per-extension dispatch of `V` (view) (#1384) |
+| `incremental_matcher.rs` / `migemo.rs` | The matching rules of incremental search (#864 / #1469), and the dictionary and query expansion of migemo (Japanese search by romaji) (#864. The dictionary file is not bundled) |
+| `name_sort.rs`                 | Natural-order sort rules for file names (#1357). Compares serial numbers as numbers |
+| `nav_sync.rs`                  | Pure logic of the continuous path sync mode (#1432). When one side moves, it decides where the opposite side goes |
+| `rename_tokens.rs`             | Tokens inserted into the name template and replacement string of batch rename (`{taken}` / `{width}` etc. #2573 / #1370, `{name}` / `{counter}` etc. #1386) |
+| `remote_edit.rs`               | Deciding on edit sessions of remote files (#1458). Fetches into a temporary folder, edits with an external editor, and writes back on every save |
+| `smart_paste.rs`               | The I/O-free part of smart paste (#1367). When the clipboard has no files but has text or an image, building the file name of the `.txt` / `.png` created by pasting, turning text into bytes, and interpreting `CF_DIB` and converting it to PNG |
+| `update_check_service.rs`      | Deciding when to run the update check (rate limiting), and judging whether the fetched latest release is newer (#803) |
+| `home_model.rs` / `jump_list.rs` | Building the cards laid out on the Home screen (`home://`, #681), and building the two categories shown in the Jump List (#799) |
+| `overlay_provider.rs`          | The provider of item state overlays (#479). An abstraction that supplies the state of one directory that file system enumeration cannot obtain |
 
-#### navigator/ サブモジュール
+#### navigator/ submodules
 
-スキーム（`VirtualPath` のバリアント）から `FileSystem` を解決する経路は、**登録制のレジストリ**
-として構成されている（#691）。かつては `FileSystemRouter` の `resolve()` が全バリアントを 1 つの
-巨大 `match` で捌いていたが、`ArchiveProvider` で実証済みの「`Vec<Arc<dyn _>>` + `supports()` で
-先頭一致ディスパッチ」へ置き換え、スキームの追加を「provider 1 つ + レジストリ登録」で完結させた。
+The route that resolves a `FileSystem` from a scheme (a variant of `VirtualPath`) is organized as a **registry with registration**
+(#691). `FileSystemRouter`'s `resolve()` used to handle every variant in one huge `match`, but it was replaced with the "`Vec<Arc<dyn _>>` + `supports()` first-match
+dispatch" already proven with `ArchiveProvider`, so adding a scheme is completed by "one provider + a registry entry".
 
-| モジュール               | 責務                                                                                     |
+| Module                   | Responsibility                                                                           |
 | ------------------------ | ---------------------------------------------------------------------------------------- |
-| `filesystem_router.rs`   | `FileSystemRouter`。パスに対する FS 解決の入口。解決自体は `SchemeProvider` レジストリへ委譲する。現在地を伴う `resolve()` と、まだどこにも居ない生成時点用の `resolve_initial()` を持つ（後者を使わないとアーカイブの FS 再利用条件が誤成立する、#1199） |
-| `scheme_provider.rs`     | `SchemeProvider` トレイトと各スキームの実装、および `build_scheme_providers()`（後述）    |
-| `scheme_registry.rs`     | 統合スキームレジストリ（#777）。セクション疑似ルートとクラウドサービスの記述子 `SchemeDescriptor` を**単一テーブル**に集約し、`SectionSpec` / `CloudServiceSpec` はその射影ビューに降格 |
-| `path_resolver.rs`       | パス文字列の解決・正規化                                                                  |
-| `cloud_file_systems.rs`  | 生成済みクラウド FS のスロット保管庫（`CloudFileSystems`）。疑似ルート FS の生成に要る依存（登録フォルダー・ピン留め・設定ストア）も起動時に投入され、ルーターがここから参照する |
-| `ancestry.rs`            | ある `VirtualPath` から「最上位の祖先 → … → 自分自身」の並びを組み立てる（#676）。ツリーの自動展開とパンくずが同じ並びを使う |
-| `navigation_history.rs`  | ナビゲーションの前後移動スタック。永続化と入力履歴は `history_manager.rs` の担当で、ここでは扱わない |
-| `sharing_url_resolver.rs`| SharePoint / OneDrive / Dropbox の共有リンク URL を、FS 経由で正規 URL へ解決する（共有リンクでなければ素通し。判定はドメインの `is_opaque_sharing_location()` 1 本） |
-| `item_location.rs`       | 一覧の 1 項目を、保存・照合に使える正規 URL へ直す（#657 / #1317）。項目ごとに出所 FS が違う合成一覧（`pinned://` / `sync://` / `tag://{id}`）かの判定 `is_cross_fs_listing` もここ |
+| `filesystem_router.rs`   | `FileSystemRouter`. The entry of FS resolution for a path. The resolution itself is delegated to the `SchemeProvider` registry. It has `resolve()`, which accompanies a current location, and `resolve_initial()` for the time of creation when it is not anywhere yet (without the latter, the reuse condition of an archive's FS is wrongly satisfied, #1199) |
+| `scheme_provider.rs`     | The `SchemeProvider` trait, the implementation for each scheme, and `build_scheme_providers()` (described later) |
+| `scheme_registry.rs`     | The integrated scheme registry (#777). It gathers the section pseudo roots and the cloud service descriptors `SchemeDescriptor` into a **single table**, and demotes `SectionSpec` / `CloudServiceSpec` to projection views of it |
+| `path_resolver.rs`       | Resolving and normalizing path strings                                                    |
+| `cloud_file_systems.rs`  | The slot store of created cloud file systems (`CloudFileSystems`). The dependencies needed to create pseudo-root file systems (bookmarks, Pinned, the settings store) are also injected at startup, and the router refers to them from here |
+| `ancestry.rs`            | Builds the sequence "topmost ancestor → … → itself" from a `VirtualPath` (#676). The tree's automatic expansion and the breadcrumbs use the same sequence |
+| `navigation_history.rs`  | The back/forward stack of navigation. Persistence and input history are the job of `history_manager.rs` and are not handled here |
+| `sharing_url_resolver.rs`| Resolves the sharing link URLs of SharePoint / OneDrive / Dropbox to canonical URLs through the FS (anything that is not a sharing link passes through. The decision is the single domain function `is_opaque_sharing_location()`) |
+| `item_location.rs`       | Turns one item of a list into a canonical URL usable for storing and matching (#657 / #1317). It also holds the decision `is_cross_fs_listing`, which tells whether a synthetic list whose items come from different file systems per item (`pinned://` / `sync://` / `tag://{id}`) |
 
-`build_scheme_providers()` が構築するベクタは **先頭一致**で評価される。実装は以下の 17 種
-（2026-10 時点で、解決器の一覧に入るインスタンスは 20 個——クラウドは汎用実装 6 インスタンス——で、
-その後ろに `Search` と `TagQuery` の 2 個が積まれて計 22 個）で、**登録順がそのまま優先順**になる。
-`Physical` を受けるものの中で `LocalSchemeProvider` は必ず末尾に置き、疑似ルート（`onedrive-root://` 等、
-`://` を含む `Physical`）や未対応スキームの止め役がそれより前で先取りされるようにする。
+The vector that `build_scheme_providers()` builds is evaluated by **first match**. The implementation is the following 17 kinds
+(as of 2026-10, 20 instances enter the resolver's list—the cloud being 6 instances of the generic implementation—and
+`Search` and `TagQuery` are stacked behind them for 22 in total), and **the registration order is the priority order as it is**.
+Among those that accept `Physical`, `LocalSchemeProvider` is always placed last, so that the stoppers for pseudo roots (`Physical` containing `://`, such as `onedrive-root://`) and for unsupported schemes
+are not pre-empted by it.
 
-| 順 | プロバイダー                  | 受け持つパス                                             |
+| Order | Provider                    | Paths it handles                                         |
 | -- | ----------------------------- | -------------------------------------------------------- |
-| 1  | `OneDriveRootSchemeProvider`  | `onedrive-root://`（Personal / Business を束ねる合成ビュー） |
+| 1  | `OneDriveRootSchemeProvider`  | `onedrive-root://` (a synthetic view that bundles Personal / Business) |
 | 2  | `SharePointRootSchemeProvider`| `sharepoint-root://` / `sharepoint-site://{url}`          |
-| 3  | `SectionSchemeProvider`       | セクション疑似ルート（`home://` / `drives://` / `cloud://` / `pinned://` / `sync://` / `wsl://` / `devices://` / `tag://`） |
-| 4  | `ServerSharesSchemeProvider`  | サーバーだけの UNC（`\\HOST`）。共有一覧を供給する（#1489） |
-| 5  | `ArchiveSchemeProvider`       | `VirtualPath::Archive`（拡張子で `ArchiveProvider` を選択） |
-| 6  | `ShellSchemeProvider`         | `VirtualPath::Shell`（シェルネームスペース）              |
-| 7  | `SftpSchemeProvider`          | `VirtualPath::Sftp`（`sftp://`）                          |
-| 8  | `FtpSchemeProvider`           | `VirtualPath::Ftp`（`ftp://` / `ftps://`）                |
-| 9  | `WebDavSchemeProvider`        | `VirtualPath::WebDav`（`webdav://` / `davs://`）          |
-| 10 | `S3SchemeProvider`            | `VirtualPath::S3`（`s3://`＝HTTPS / `s3http://`、#407）   |
-| 11 | `SeafileSchemeProvider`       | `VirtualPath::Seafile`（`seafile://`＝HTTPS / `seafilehttp://`、#2537） |
-| 12 | `MegaSchemeProvider`          | `VirtualPath::Mega`（`mega://`、#2536。authority 全体がログイン名） |
-| 13 | `WpdSchemeProvider`           | `VirtualPath::Wpd`（`wpd://<デバイス名>/…`、#1401）。`WpdDevices::resolve` が接続中のデバイスを名前で引く |
-| 14 | `CloudSchemeProvider` × 7     | クラウド各サービス。SharePoint / Google Drive / Dropbox / Box / pCloud / OneDrive Personal / OneDrive Business の**汎用実装 7 インスタンス**（OneDrive の 2 つは同じ `OneDrive` バリアントを URL で判別する） |
-| 15 | `UnsupportedSchemeProvider`   | 上のどれにも先取りされなかった `scheme://`（未対応スキーム）を、ローカル FS へ落ちる前に専用のエラーで止める（#1302）。**必ず `LocalSchemeProvider` の直前** |
-| 16 | `LocalSchemeProvider`         | 任意の `VirtualPath::Physical`（**`Physical` を受けるものの中で必ず末尾**） |
-| —  | `SearchSchemeProvider`         | `VirtualPath::Search`（`search://`）。`Local` の後ろに積まれ、**解決器の一覧（`LocationFileSystemResolver`）には入らない** |
-| —  | `TagQuerySchemeProvider`       | `VirtualPath::TagQuery`（`tag://{id}`）。同上 |
+| 3  | `SectionSchemeProvider`       | Section pseudo roots (`home://` / `drives://` / `cloud://` / `pinned://` / `sync://` / `wsl://` / `devices://` / `tag://`) |
+| 4  | `ServerSharesSchemeProvider`  | Server-only UNC (`\\HOST`). Supplies the share list (#1489) |
+| 5  | `ArchiveSchemeProvider`       | `VirtualPath::Archive` (selects an `ArchiveProvider` by extension) |
+| 6  | `ShellSchemeProvider`         | `VirtualPath::Shell` (the shell namespace)                |
+| 7  | `SftpSchemeProvider`          | `VirtualPath::Sftp` (`sftp://`)                           |
+| 8  | `FtpSchemeProvider`           | `VirtualPath::Ftp` (`ftp://` / `ftps://`)                 |
+| 9  | `WebDavSchemeProvider`        | `VirtualPath::WebDav` (`webdav://` / `davs://`)           |
+| 10 | `S3SchemeProvider`            | `VirtualPath::S3` (`s3://` = HTTPS / `s3http://`, #407)   |
+| 11 | `SeafileSchemeProvider`       | `VirtualPath::Seafile` (`seafile://` = HTTPS / `seafilehttp://`, #2537) |
+| 12 | `MegaSchemeProvider`          | `VirtualPath::Mega` (`mega://`, #2536. The whole authority is the sign-in name) |
+| 13 | `WpdSchemeProvider`           | `VirtualPath::Wpd` (`wpd://<device name>/…`, #1401). `WpdDevices::resolve` looks up the connected device by name |
+| 14 | `CloudSchemeProvider` × 7     | Each cloud service. **7 instances of the generic implementation** for SharePoint / Google Drive / Dropbox / Box / pCloud / OneDrive Personal / OneDrive Business (the two OneDrive ones tell the same `OneDrive` variant apart by URL) |
+| 15 | `UnsupportedSchemeProvider`   | Stops a `scheme://` that none of the above pre-empted (an unsupported scheme) with a dedicated error before it falls to the local FS (#1302). **Always immediately before `LocalSchemeProvider`** |
+| 16 | `LocalSchemeProvider`         | Any `VirtualPath::Physical` (**always last among those that accept `Physical`**) |
+| —  | `SearchSchemeProvider`         | `VirtualPath::Search` (`search://`). Stacked behind `Local`, and **not in the resolver's list (`LocationFileSystemResolver`)** |
+| —  | `TagQuerySchemeProvider`       | `VirtualPath::TagQuery` (`tag://{id}`). Same as above |
 
-検索とタグ集約は、合成ビューの起点・項目を解くために上の 15 行（20 インスタンス）の一覧を使う。
-この 2 つ自身を一覧へ入れると合成ビューが自分自身へ解決を戻してしまうため、`Local` の後ろへ別に積む。
-`Search` / `TagQuery` は `Physical` を受けないので、キャッチオールの規約とは干渉しない。
+Search and tag aggregation use the list of the 15 rows above (20 instances) to resolve the start and the items of a synthetic view.
+If these two themselves were put in the list, a synthetic view would hand the resolution back to itself, so they are stacked separately behind `Local`.
+`Search` / `TagQuery` do not accept `Physical`, so they do not interfere with the catch-all convention.
 
-### 非同期ファイル操作アーキテクチャ
+### Asynchronous file operation architecture
 
-ファイル操作は UI スレッド（メインスレッド）をブロックしないよう、以下のフローで実行されます。
+File operations run in the following flow so as not to block the UI thread (the main thread).
 
-1.  **Request**: ユーザー操作 -> `CommandHandler` -> `JobManager` へジョブ投入。`JobId` を採番し、
-    `FileJob::lane()` が返す**レーン**に応じて振り分ける（#445）
-    - `Exclusive`（既定）: `crossbeam_channel` の待ち行列をディスパッチャが捌き、**既定は 1 件ずつ
-      直列**。設定で並列化を選ぶと資源キーの交わらないジョブだけが並走する（#1475）。
-      ファイル操作全般（コピー/移動/削除/作成/リネーム/圧縮/展開/同期など）
-    - `Concurrent`: ジョブごとに `thread::spawn` で**並列実行**。読み取り系（一覧取得・ツリー展開・
-      ロール解決・並べ替え・プレビュー生成・ショートカット解決）と、他のファイル操作をブロック
-      すべきでない走査（ビュー設定の一括適用・フォルダー同期の走査）
-2.  **Worker Thread**: いずれのレーンもスレッド先頭で COM を STA（`COINIT_APARTMENTTHREADED`）で
-    初期化し（`ComScope`）、`FileJob::execute()` を実行する
-3.  **Execution**: 実際の操作は解決済みの `FileSystem` の能力（`as_writable()` 等）へ委譲する。
-    `IFileOperation`（Win32 API）を使うのは**ローカルファイルシステムの実装**で、クラウドや
-    リモート FS は各プロトコルの API 呼び出しやストリーミング転送になる
-4.  **Notification**: 完了・進捗は `AppMessage` の各バリアントへ内包し、単一のカスタムメッセージ
-    `WM_APP_DISPATCH` を `PostMessageW`（非同期）でメインウィンドウへ送る（#685）
-5.  **Update UI**: メインウィンドウがメッセージを受け取り、UI を更新（リスト再読み込み等）
+1.  **Request**: user action -> `CommandHandler` -> submit a job to `JobManager`. A `JobId` is assigned, and the job is sorted by the
+    **lane** that `FileJob::lane()` returns (#445)
+    - `Exclusive` (default): the dispatcher works through the `crossbeam_channel` queue and **by default runs one at a time,
+      serially**. If parallelism is chosen in the settings, only jobs whose resource keys do not intersect run side by side (#1475).
+      File operations in general (copy/move/delete/create/rename/compress/extract/sync, etc.)
+    - `Concurrent`: each job is **run in parallel** with `thread::spawn`. Read-type work (listing, tree expansion,
+      role resolution, sorting, preview generation, shortcut resolution) and walks that
+      should not block other file operations (bulk application of view settings, the walk of folder sync)
+2.  **Worker Thread**: In either lane, COM is initialized as an STA (`COINIT_APARTMENTTHREADED`) at the start of the thread
+    (`ComScope`), and `FileJob::execute()` is run
+3.  **Execution**: the actual operation is delegated to the capabilities of the resolved `FileSystem` (`as_writable()` etc.).
+    It is the **local file system implementation** that uses `IFileOperation` (a Win32 API); for clouds and
+    remote file systems, it becomes calls to each protocol's API and streaming transfer
+4.  **Notification**: completion and progress are wrapped into the variants of `AppMessage`, and the single custom message
+    `WM_APP_DISPATCH` is sent to the main window with `PostMessageW` (asynchronous) (#685)
+5.  **Update UI**: the main window receives the message and updates the UI (reloading the list, etc.)
 
-レーンの詳細・`FileJob` の一覧・進捗ダイアログを出す条件（レーンではなく `op_type` で決まる）は
-[`architecture/file_operation_jobs.md`](architecture/file_operation_jobs.md)、`AppMessage` の
-搬送規約は [`architecture/async_message_flow.md`](architecture/async_message_flow.md) を参照。
+For the details of the lanes, the list of `FileJob`s, and the condition for showing the progress dialog (decided by `op_type`, not by the lane), see
+[`architecture/file_operation_jobs.md`](architecture/file_operation_jobs.md); the delivery convention of `AppMessage` is in
+[`architecture/async_message_flow.md`](architecture/async_message_flow.md).
 
 ---
 
-### Infrastructure層 (`src/infrastructure/`)
+### Infrastructure layer (`src/infrastructure/`)
 
-**外部システム（ファイルシステム、設定ファイル等）との接続を担う。Domain 層のトレイトを実装。**
+**Handles the connection to external systems (file systems, configuration files, etc.). It implements the traits of the Domain layer.**
 
-| モジュール                                  | 責務                                                         |
+| Module                                      | Responsibility                                               |
 | ------------------------------------------- | ------------------------------------------------------------ |
-| `local_filesystem.rs`                       | `FileSystem` トレイトの Windows ローカルファイルシステム実装 |
-| `archive_filesystem.rs`                     | `FileSystem` トレイトのアーカイブファイルシステム実装（物理書庫の ZIP のみ書き込み可。それ以外は読み取り専用） |
-| `zip_edit.rs`                               | ZIP 書庫の編集合成器（#1477）。既存エントリを元のバイト範囲のまま新しい書庫へ写し、追加・削除・改名分だけを合成する。`ArchiveFileSystem` の書き込み側（`archive_filesystem/writable.rs`）が `ArchiveEditor` 経由で使う: [`development/archive_providers.md`](development/archive_providers.md#書き込み1477) |
-| `zip_provider.rs` 他 `*_provider.rs`        | `ArchiveProvider` 実装。ZIP / RAR / 7z / tar 系 / gz / bz2 / xz / zst / lz4 / CAB / ISO / LZH に対応。provider の保持と拡張子による選択は `ArchiveSchemeProvider`（#691）が担う。詳細: [`development/archive_providers.md`](development/archive_providers.md) |
-| `rest_cloud_filesystem.rs` / `graph_filesystem.rs` / `cloud_primitives.rs` | クラウド FS の共通基盤（#689）。クラウドは **2 クラスタ**に分かれ、簡易REST四種（Dropbox / Box / Google Drive / pCloud）は `RestCloudFileSystem<P>` + `CloudProvider`、Graph 双子（OneDrive / SharePoint）は `GraphFileSystem<P>` + `GraphProvider` を土台とする。両者に共通するのは `cloud_primitives` のプリミティブ（ストリーミングダウンロード・レスポンス検証・進捗表示名）のみ |
-| `sharepoint_filesystem.rs` / `onedrive_filesystem.rs` / `google_drive_filesystem.rs` / `dropbox_filesystem.rs` / `box_filesystem.rs` / `pcloud_filesystem.rs` | 上記基盤に差し込む各サービスの固有点（URL 構造・モデル・認証・エラー整形）。実装ガイド: [`development/cloud_storage_providers.md`](development/cloud_storage_providers.md)／個別仕様: [SharePoint](specs/filesystem/sharepoint.md) / [OneDrive](specs/filesystem/onedrive.md) / [Google Drive](specs/filesystem/google_drive.md) / [Dropbox](specs/filesystem/dropbox.md) / [Box](specs/filesystem/box.md) / [pCloud](specs/filesystem/pcloud.md) |
-| `connection_filesystem.rs` (`connection_filesystem/`) | 接続型（非HTTP）プロトコル FS の共通基盤（`ConnectionFileSystem<P>` + `ConnectionPool<P>`）。SFTP/FTP のセッション/接続プール/再接続を集約。新 FS の基盤選択と最低要件: [`development/filesystem_requirements.md`](development/filesystem_requirements.md) |
-| `sftp_filesystem.rs` / `ftp_filesystem.rs`  | 上記基盤に差し込む SFTP（#539）/ FTP・FTPS（#871）のプロトコル実装 |
-| `s3_filesystem.rs` (`s3_filesystem/`)       | Amazon S3 / S3 互換ストレージ（`s3://` が HTTPS・`s3http://` が平文 HTTP、#407）。リクエストごとに SigV4 で署名する HTTP 実装で、接続型基盤にも REST 基盤にも乗らないため WebDAV と同じく **`FileSystem` を直接実装**する |
-| `seafile_filesystem.rs` (`seafile_filesystem/`) | Seafile Web API（`seafile://` が HTTPS・`seafilehttp://` が平文 HTTP、#2537）。OAuth 前提の REST 基盤にも非 HTTP の接続型基盤にも乗らないため **`FileSystem` を直接実装**する。境界パスは `/<repo_id>/<ライブラリ内パス>` |
-| `wpd_filesystem.rs` (`wpd_filesystem/`)     | WPD（Windows Portable Devices）＝ MTP/PTP デバイス（`wpd://<デバイス名>/<ストレージ>/…`、#1401）。USB のスマホ・カメラを ③ `ConnectionFileSystem<WpdProvider>` に載せる（1 プロバイダー＝1 デバイス、資格情報・保存接続なし）。`com`（WPD COM の薄い層）/ `object_tree`（パス→オブジェクト ID の解決とキャッシュ）/ `provider` / `transfer` / `devices`（列挙・名前付け・`WpdDevices`）。詳細: [`specs/filesystem/wpd.md`](specs/filesystem/wpd.md) |
-| `webdav_filesystem.rs` (`webdav_filesystem/`) | WebDAV（`webdav://` / `davs://`、#870）。HTTP を話すため接続型基盤に乗らず、REST 基盤とも構造が異なるため **`FileSystem` を直接実装**する |
-| `smb_filesystem.rs`                         | SMB（ネットワーク共有）への**接続ライフサイクル管理**（`SmbConnectionManager`）。UNC パスのファイル操作自体は `LocalFileSystem` が扱うため、これ自体は `FileSystem` 実装ではない |
-| `server_share_filesystem.rs`                | サーバーだけの UNC（`\\HOST`）の共有一覧を `WNetOpenEnumW` で供給する読み取り専用の疑似 FS（#1489）。共有以下は `LocalFileSystem` が扱う。詳細: [`specs/filesystem/smb.md`](specs/filesystem/smb.md) §9 |
-| `shell_filesystem.rs`                       | シェルネームスペース（ごみ箱等）の `FileSystem` 実装     |
-| `search_filesystem.rs`                      | 検索結果（`search://`）を供給する疑似 FS（#482 / #650）      |
-| `tag_aggregate_filesystem.rs`               | タグの横断集約（`tag://{id}`）を供給する読み取り専用の疑似 FS と、「タグ」見出し（`tag://`）の子供給（#1318）。付与されたアイテムは場所を選ばないため、**項目ごとに**出所 FS を解決する（`LocationFileSystemResolver`）。詳細: [`specs/ui/tags.md`](specs/ui/tags.md) |
-| `section_root_filesystem.rs` / `drives_root_filesystem.rs` / `cloud_root_filesystem.rs` / `pinned_root_filesystem.rs` / `synced_folders_filesystem.rs` / `wsl_root_filesystem.rs` / `devices_root_filesystem.rs` / `home_root_filesystem.rs` | ツリーのセクション見出し（`drives://` / `cloud://` / `pinned://` / `sync://` / `wsl://` / `devices://` / `tag://`）を ListView で開いたときの中身を供給する読み取り専用の疑似 FS（#656 / #657 / #658 / #1318 / #1508 / #2467 / #2468 / #2470 / #2761）。`sync://` の検出源は SyncRootManager・Dropbox の `info.json`・Google Drive for desktop の `root_preference_sqlite.db`（OS 同梱の `winsqlite3.dll` で読む）・Box Drive の `HKCU\Software\Box\Box\preferences`（Cloud Files に乗らない旧来の作りの版）・pCloud の `%LOCALAPPDATA%\pCloud\data.db` の `syncfolder`（「同期」機能の組のローカル側。pCloud が稼働中ずっと排他ロックで握るので、開けなければ `immutable=1` で開き直して読む）・MEGA Desktop App の同期・バックアップ（エクスプローラーのナビゲーションペインの登録 `HKCU\…\Explorer\Desktop\NameSpace` の既定値 `MEGA` の CLSID の `TargetFolderPath`。サインアウト中はデータフォルダー `%LOCALAPPDATA%\Mega Limited\MEGAsync` のセッションのキャッシュ `status_*.db` が無いことで見分けて出さない）。共通の実装を `SectionRootFileSystem` に集約し、各ファイルは子項目の供給だけを担う。`devices://`（#1401）の子は接続中の WPD デバイス（行き先は `wpd://<名前>/`）で、WSL と違い 0 台でも見出しを出す。`home://`（#681）も同じ形で載るが**子を持たない**——中身は列挙ではなくカードビューが描く（[`specs/ui/home_view.md`](specs/ui/home_view.md)） |
-| `recent_files.rs`                           | ホーム画面の「最近のファイル」（#681）。シェルの Recent フォルダー（`FOLDERID_Recent`）の `.lnk` を新しい順に解決する |
-| `onedrive_root_filesystem.rs` / `sharepoint_root_filesystem.rs` | OneDrive トップ（`onedrive-root://`、#608）と SharePoint トップ／サイト（`sharepoint-root://` / `sharepoint-site://`、#609）の合成ビューを供給する疑似 FS |
-| `auth.rs` (`auth/`)                         | DPAPI トークン保存（`dpapi_token_storage`）と OAuth トークン提供（`oauth_token_provider`）、コールバックでブラウザーへ返すページ（`oauth_callback_page`）。詳細: [`specs/auth/overview.md`](specs/auth/overview.md) |
-| `credential.rs` (`credential/`) / `dpapi_crypto.rs` | 資格情報・接続プロファイルの永続化（DPAPI / JSON）と DPAPI 暗号化プリミティブ |
-| `cert_tofu.rs`                              | TLS サーバー証明書の TOFU 検証と信頼済み証明書の永続化（FTPS / `davs://`） |
-| `chunk_uploader.rs` / `upload_config.rs`    | クラウド向け分割アップロード。詳細: [`specs/operations/chunk_upload.md`](specs/operations/chunk_upload.md) |
-| `directory_watcher.rs`                      | ローカルフォルダーの外部変更監視。監視ハンドルが `DirectoryWatch` を実装し、能力を公開する `WatchableFileSystem` 側は `LocalFileSystem` が実装する。詳細: [`architecture/directory_watcher.md`](architecture/directory_watcher.md) |
-| `volume_labels.rs`                          | ローカルドライブのボリュームラベル列挙（#1461、`/$ラベル`）。固定・リムーバブル・CD-ROM・RAM ディスクだけを `SEM_FAILCRITICALERRORS` の下で引き、ネットワークドライブ（ラベル取得が UI スレッドを数十秒止める）と `subst`（実体と同じラベルで重複する）は外す。詳細: [`specs/ui/address_bar.md`](specs/ui/address_bar.md) §12.2 |
-| `dos_device.rs`                             | ドライブ文字の割り当て（#1414、`subst` 相当）。`DefineDosDeviceW` / `QueryDosDeviceW` の薄い包みで、空き文字の判定・張る・外す・`subst` の実体の解釈を持つ。同じ文字への定義は積み重なるので、空きは張る直前に確かめ直し、外すときは現在の定義だけを完全一致で外す。即座に戻る（I/O をしない）ので UI スレッドから呼んでよい |
-| `network_drive.rs`                          | ネットワークドライブ（OS のネットワーク接続, #1378）。OS 標準の割り当てダイアログ（`WNetConnectionDialog1W`）・切断（`WNetCancelConnection2W`、`CONNECT_UPDATE_PROFILE` で永続割り当ても消す）・ドライブ文字の接続先の照会（`WNetGetConnectionW`。`local_filesystem::resource_key` の UNC 化もここを使う）。アプリ内の保存接続（`smb_filesystem` / #1329）には触れない |
-| `http_client.rs` / `graph_api_utils.rs`     | HTTP クライアントと Microsoft Graph API ユーティリティ       |
-| `async_utils.rs`                            | クラウド FS の非同期 HTTP を同期の `FileSystem` 契約へ橋渡しする（`block_on_async`） |
-| `fs_boundary.rs` / `transfer_utils.rs` / `temp_spill.rs` | FS 境界のパス規約の表明（#963）、クロスFS 転送の共通処理、仮想 FS の実体を一時ファイルへ書き出す処理（#849 / #1062） |
-| `preview_resolver.rs` / `thumbnail.rs` / `system_icon.rs` | プレビュー解決（WIC / `IPreviewHandler`、#795 / #849）、サムネイル生成（`IShellItemImageFactory`、#534）、アイコン索引解決 |
-| `shortcut.rs` / `internet_shortcut.rs` / `shell_new.rs` / `external_open.rs` | `.lnk` / `.url` のリンク先解決、「新規作成」テンプレートの列挙・生成（#884）、外部アプリ／既定ブラウザーでの URI オープン（#857） |
-| `terminal_launch.rs`                        | 現在フォルダーを作業ディレクトリにしたターミナル起動。Windows Terminal → `pwsh` → `powershell` の順にフォールバックする（#877）。OS の「既定のターミナル アプリ」に Windows Terminal 以外が**明示的に選ばれている**ときは先頭候補を飛ばし、ホストの選択を OS のコンソール引き渡しに委ねる（#1503） |
-| `registry.rs` / `com_scope.rs`              | Windows レジストリ読み取りの共有ラッパ（#1071）と COM アパートメント初期化の RAII ガード |
-| `zip_utils.rs`                              | ZIP の閲覧側（`ZipArchiveProvider`）と展開側（`local_filesystem::archive`）が共有するユーティリティ。鍵に関するエラーの型付け（#1397）・パスワード候補・エントリ名の復号と正規化・MS-DOS 日時の変換 |
-| `single_instance.rs` (`single_instance/`)   | シングルインスタンス化と名前付きパイプ IPC（#487）           |
-| `config_repository.rs` / `config_migration.rs` / `smb_connection_repository.rs` | 設定・SMB 接続情報の永続化。設定スキーマのバージョニングと移行: [`development/config_migration.md`](development/config_migration.md) |
-| `tab_set_repository.rs`                     | タブセット（#1396）の永続化（`tab_sets.toml`）。キャッシュを持たず操作のたびに読む |
-| `device_eject.rs`                           | ドライブ文字 → ディスクのデバイスノード → 取り外し可能なノード（ディスク自身か直接の親まで）を解決し、`CM_Request_Device_EjectW` で安全な取り外しを要求する（#1495）。拒否の種類（`PNP_VETO_TYPE`）を利用者向けの理由へ分類する。すべてブロックしうる I/O で、背景スレッド専用 |
-| `folder_size_cache_repository.rs`           | フォルダーサイズの永続キャッシュ（#1415）の読み書き（`folder_sizes.toml`）。作り直せるので壊れた原本は退避せず空で始める |
-| `settings_archive.rs`                       | 設定一式（`config.toml` / `tags.toml` / `tab_sets.toml`）の書き出し / 読み込み（#1504）。zip + マニフェストの形・検証・原子的な置き換え: [`specs/operations/configuration.md`](specs/operations/configuration.md) |
-| `operation_log_repository.rs`               | 永続操作ログ（#1449）。exe の隣の `operation_log.jsonl` へ 1 行 1 件で追記し、専用スレッド（`OperationLogWriter`）が書く。件数が保持件数を超えたら新しい側へ書き直す |
-| `unresolved_filesystem.rs`                  | まだ解決できていない場所の埋め草 FS（#1802）。タブが「何も掴んでいない状態」を表すための、何も出さない `FileSystem` |
-| `everything_search.rs` (`everything_search/`) | voidtools Everything を `search://` の外部索引として使う（#651）。既定の再帰走査より速く、IPC・検索構文の変換・カバレッジ判定に分かれる |
-| `item_metadata.rs` / `sync_status.rs`       | OS のプロパティシステムを引く解決バックエンド——項目メタデータ（EXIF・音声タグ・ページ数、#1385）とクラウド同期状態（`System.StorageProviderState`、#1105） |
-| `overlay.rs` (`overlay/`)                   | アイテム状態オーバーレイ（#479）の提供元の具体実装（`overlay/git_status.rs` ほか） |
-| `app_paths.rs` / `tag_repository.rs`        | アプリのデータファイル（`config.toml` / `tags.toml` / `tab_sets.toml` / `folder_sizes.toml`）の置き場所（#1317）と、タグの永続化（`tags.toml`） |
-| `archive_wiring.rs` / `code_page.rs` / `dos_time.rs` | 書庫まわりの配線——書庫ごとの値（エンコーディング #1502・鍵 #1397）を provider へ渡す配線（#1972）、Windows コードページによる名前の復号（#1502 / #1633）、MS-DOS 形式日時の変換 |
-| `path_identity.rs` / `win32_path.rs` / `user_sid.rs` | ファイルシステムへ触らないパスの同一性判定、Win32 へ渡す UTF-16 パスの作り方（#1198 / #1327）、現在のプロセスのユーザー SID の取得 |
-| `network_path.rs` / `network_reachability.rs` / `known_network_hosts.rs` | パスがネットワーク越しかの I/O なし判定（#1374）、ネットワーク共有の到達性プローブ（#1376）、「ネットワーク」フォルダーへ補う既知の SMB サーバー（#2561） |
-| `known_folder_names.rs`                     | 既知フォルダー（ダウンロード・ドキュメント等）の実パス → ローカライズ表示名の表（#2320） |
-| `process_launch.rs` / `external_app_launch.rs` / `explorer_launch.rs` / `user_command_launch.rs` | 外部プロセス起動の共通部（`CreateProcessW` 直呼び）と、それに載る起動——登録した外部アプリ（ビューアー #855・エディター #1490）、エクスプローラー（#1360）、ユーザー定義外部コマンド（#867） |
-| `process_exit_wait.rs`                      | 起動した外部プロセスの終了を別スレッドで待って知らせる（リモート編集のセッションを締めるため、#1458） |
-| `diff_tool.rs` / `diff_temp.rs`             | 外部差分ツール（既定候補は WinMerge）の検出と起動（#1382）と、渡すために取得したリモートファイルの一時置き場 |
-| `elevation_trust.rs` / `authenticode.rs` / `zone_identifier.rs` | 管理者として起動してよいパスかの DACL 判定（#1360）、Authenticode 署名の検証（`WinVerifyTrust`、#1240）、`Zone.Identifier`（Mark of the Web）の読み取り・削除（#1373） |
-| `restart_manager.rs` / `power.rs` / `startup_registration.rs` | ファイルを掴んでいるプロセスの問い合わせ（Restart Manager、#1348）、電源操作（スリープ / 休止 / シャットダウン、#1460）、サインイン時の自動起動（HKCU の `Run`、#1441） |
-| `keyboard_layout.rs` / `wic_image.rs`       | 装着中のキーボード配列の判定（初回起動時の 1 回、#1529）と、WIC による画像デコードの共用（プレビュー原寸 #795・書庫内画像のサムネイル #1445） |
-| `image_rotate.rs` / `replace_file.rs`       | 画像ファイルそのものの回転（#2016。JPEG は `BitmapTransform` で DCT 係数のまま回し、無劣化で回せない寸法は触らずに返す。PNG/BMP は `IWICBitmapFlipRotator`。EXIF は引き継ぎ、埋め込みサムネイルを消し画素寸法を入れ替える）と、一時ファイルの中身で既存ファイルを `ReplaceFileW` で原子的に置き換える共通処理（失敗時はバックアップ名から戻す。`zip_edit` と共用） |
-| `jump_list.rs`                              | タスクバーのジャンプリスト登録（#799、`ICustomDestinationList`）。載せる内容は application の `jump_list` が決める |
-| `github_release_source.rs` / `migemo_dict_loader.rs` | GitHub Releases から最新リリースを取得する `ReleaseSource` 実装（#803）と、利用者が置いた migemo 辞書ファイルの読み込み（#864） |
-| `filetime_utils.rs`                         | ファイル日時のフォーマット・変換ユーティリティ               |
-| `i18n.rs`                                   | 国際化（多言語対応）の初期化と管理                           |
+| `local_filesystem.rs`                       | The Windows local file system implementation of the `FileSystem` trait |
+| `archive_filesystem.rs`                     | The archive file system implementation of the `FileSystem` trait (only ZIP among physical archives is writable; everything else is read-only) |
+| `zip_edit.rs`                               | The edit synthesizer for ZIP archives (#1477). Copies existing entries into a new archive as their original byte ranges, and synthesizes only the additions, deletions and renames. The write side of `ArchiveFileSystem` (`archive_filesystem/writable.rs`) uses it through `ArchiveEditor`: [`development/archive_providers.md`](development/archive_providers.md) (the writing section, #1477) |
+| `zip_provider.rs` and the other `*_provider.rs` | `ArchiveProvider` implementations. They support ZIP / RAR / 7z / the tar family / gz / bz2 / xz / zst / lz4 / CAB / ISO / LZH. Holding the providers and selecting one by extension is done by `ArchiveSchemeProvider` (#691). Details: [`development/archive_providers.md`](development/archive_providers.md) |
+| `rest_cloud_filesystem.rs` / `graph_filesystem.rs` / `cloud_primitives.rs` | The common foundation of cloud file systems (#689). Clouds are divided into **2 clusters**: the four simple REST services (Dropbox / Box / Google Drive / pCloud) are based on `RestCloudFileSystem<P>` + `CloudProvider`, and the Graph twins (OneDrive / SharePoint) on `GraphFileSystem<P>` + `GraphProvider`. All the two share is the primitives of `cloud_primitives` (streaming download, response validation, progress display names) |
+| `sharepoint_filesystem.rs` / `onedrive_filesystem.rs` / `google_drive_filesystem.rs` / `dropbox_filesystem.rs` / `box_filesystem.rs` / `pcloud_filesystem.rs` | The service-specific points plugged into the foundations above (URL structure, models, authentication, error formatting). Implementation guide: [`development/cloud_storage_providers.md`](development/cloud_storage_providers.md) / individual specifications: [SharePoint](specs/filesystem/sharepoint.md) / [OneDrive](specs/filesystem/onedrive.md) / [Google Drive](specs/filesystem/google_drive.md) / [Dropbox](specs/filesystem/dropbox.md) / [Box](specs/filesystem/box.md) / [pCloud](specs/filesystem/pcloud.md) |
+| `connection_filesystem.rs` (`connection_filesystem/`) | The common foundation of connection (non-HTTP) protocol file systems (`ConnectionFileSystem<P>` + `ConnectionPool<P>`). It gathers the sessions, connection pool and reconnection of SFTP/FTP. Choosing a foundation for a new FS and the minimum requirements: [`development/filesystem_requirements.md`](development/filesystem_requirements.md) |
+| `sftp_filesystem.rs` / `ftp_filesystem.rs`  | The protocol implementations of SFTP (#539) / FTP and FTPS (#871) plugged into the foundation above |
+| `s3_filesystem.rs` (`s3_filesystem/`)       | Amazon S3 / S3-compatible storage (`s3://` is HTTPS, `s3http://` is plain HTTP, #407). It is an HTTP implementation that signs each request with SigV4, and fits neither the connection foundation nor the REST foundation, so, like WebDAV, it **implements `FileSystem` directly** |
+| `seafile_filesystem.rs` (`seafile_filesystem/`) | The Seafile Web API (`seafile://` is HTTPS, `seafilehttp://` is plain HTTP, #2537). It fits neither the OAuth-based REST foundation nor the non-HTTP connection foundation, so it **implements `FileSystem` directly**. The boundary path is `/<repo_id>/<path inside the library>` |
+| `wpd_filesystem.rs` (`wpd_filesystem/`)     | WPD (Windows Portable Devices) = MTP/PTP devices (`wpd://<device name>/<storage>/…`, #1401). It puts USB phones and cameras on ③ `ConnectionFileSystem<WpdProvider>` (one provider = one device, no credentials or saved connections). `com` (a thin layer over WPD COM) / `object_tree` (resolving a path to an object ID, and its cache) / `provider` / `transfer` / `devices` (enumeration, naming, `WpdDevices`). Details: [`specs/filesystem/wpd.md`](specs/filesystem/wpd.md) |
+| `webdav_filesystem.rs` (`webdav_filesystem/`) | WebDAV (`webdav://` / `davs://`, #870). It speaks HTTP, so it does not fit the connection foundation, and its structure differs from the REST foundation, so it **implements `FileSystem` directly** |
+| `smb_filesystem.rs`                         | **Connection lifecycle management** for SMB (network shares) (`SmbConnectionManager`). File operations on UNC paths themselves are handled by `LocalFileSystem`, so this is not itself a `FileSystem` implementation |
+| `server_share_filesystem.rs`                | A read-only pseudo file system that supplies the share list of a server-only UNC (`\\HOST`) with `WNetOpenEnumW` (#1489). Beneath a share, `LocalFileSystem` handles it. Details: [`specs/filesystem/smb.md`](specs/filesystem/smb.md) §9 |
+| `shell_filesystem.rs`                       | The `FileSystem` implementation of the shell namespace (Recycle Bin, etc.) |
+| `search_filesystem.rs`                      | A pseudo file system that supplies search results (`search://`) (#482 / #650) |
+| `tag_aggregate_filesystem.rs`               | A read-only pseudo file system that supplies the cross-cutting aggregation of tags (`tag://{id}`), and the supply of the children of the "Tags" heading (`tag://`) (#1318). Items that have been tagged can be anywhere, so it resolves the source FS **per item** (`LocationFileSystemResolver`). Details: [`specs/ui/tags.md`](specs/ui/tags.md) |
+| `section_root_filesystem.rs` / `drives_root_filesystem.rs` / `cloud_root_filesystem.rs` / `pinned_root_filesystem.rs` / `synced_folders_filesystem.rs` / `wsl_root_filesystem.rs` / `devices_root_filesystem.rs` / `home_root_filesystem.rs` | Read-only pseudo file systems that supply the contents when a section heading of the tree (`drives://` / `cloud://` / `pinned://` / `sync://` / `wsl://` / `devices://` / `tag://`) is opened in the ListView (#656 / #657 / #658 / #1318 / #1508 / #2467 / #2468 / #2470 / #2761). The detection sources of `sync://` are SyncRootManager; Dropbox's `info.json`; Google Drive for desktop's `root_preference_sqlite.db` (read with `winsqlite3.dll`, which ships with the OS); Box Drive's `HKCU\Software\Box\Box\preferences` (versions of the older design that do not ride on Cloud Files); the `syncfolder` of pCloud's `%LOCALAPPDATA%\pCloud\data.db` (the local side of a pair of the "Sync" feature. pCloud holds it under an exclusive lock the whole time it runs, so if it cannot be opened, it is reopened with `immutable=1` and read); and the sync and backup of the MEGA Desktop App (the `TargetFolderPath` of the CLSID in the default value `MEGA` of Explorer's navigation pane registration `HKCU\…\Explorer\Desktop\NameSpace`. While signed out, it is told apart by the absence of the session cache `status_*.db` in the data folder `%LOCALAPPDATA%\Mega Limited\MEGAsync`, and is not shown). The common implementation is gathered in `SectionRootFileSystem`, and each file is responsible only for supplying its child items. The children of `devices://` (#1401) are the connected WPD devices (their destination is `wpd://<name>/`), and unlike WSL, the heading is shown even with 0 devices. `home://` (#681) is also mounted in the same form but **has no children**—its contents are drawn by the card view, not by enumeration ([`specs/ui/home_view.md`](specs/ui/home_view.md)) |
+| `recent_files.rs`                           | "Recent files" on the Home screen (#681). Resolves the `.lnk` files of the shell's Recent folder (`FOLDERID_Recent`) in newest-first order |
+| `onedrive_root_filesystem.rs` / `sharepoint_root_filesystem.rs` | Pseudo file systems that supply the synthetic views of the OneDrive top (`onedrive-root://`, #608) and the SharePoint top / sites (`sharepoint-root://` / `sharepoint-site://`, #609) |
+| `auth.rs` (`auth/`)                         | DPAPI token storage (`dpapi_token_storage`), OAuth token provision (`oauth_token_provider`), and the page returned to the browser on the callback (`oauth_callback_page`). Details: [`specs/auth/overview.md`](specs/auth/overview.md) |
+| `credential.rs` (`credential/`) / `dpapi_crypto.rs` | Persistence of credentials and connection profiles (DPAPI / JSON) and the DPAPI encryption primitives |
+| `cert_tofu.rs`                              | TOFU verification of TLS server certificates and persistence of trusted certificates (FTPS / `davs://`) |
+| `chunk_uploader.rs` / `upload_config.rs`    | Chunked upload for clouds. Details: [`specs/operations/chunk_upload.md`](specs/operations/chunk_upload.md) |
+| `directory_watcher.rs`                      | Watching external changes of local folders. The watch handle implements `DirectoryWatch`, and `LocalFileSystem` implements `WatchableFileSystem`, which exposes the capability. Details: [`architecture/directory_watcher.md`](architecture/directory_watcher.md) |
+| `volume_labels.rs`                          | Enumerating the volume labels of local drives (#1461, `/$label`). It queries only fixed disks, removable drives, CD-ROMs and RAM disks under `SEM_FAILCRITICALERRORS`, and leaves out network drives (getting the label stalls the UI thread for tens of seconds) and `subst` (which duplicates the label of the real drive). Details: [`specs/ui/address_bar.md`](specs/ui/address_bar.md) §12.2 |
+| `dos_device.rs`                             | Assigning drive letters (#1414, the equivalent of `subst`). A thin wrapper over `DefineDosDeviceW` / `QueryDosDeviceW`, holding the check for a free letter, assigning, removing, and interpreting the real target of `subst`. Definitions for the same letter pile up, so a free letter is checked again right before assigning, and when removing, only the current definition is removed by exact match. It returns immediately (no I/O), so it may be called from the UI thread |
+| `network_drive.rs`                          | Network drives (the OS's network connections, #1378). The OS-standard assignment dialog (`WNetConnectionDialog1W`), disconnecting (`WNetCancelConnection2W`; `CONNECT_UPDATE_PROFILE` also erases a persistent assignment), and querying the target of a drive letter (`WNetGetConnectionW`. The UNC conversion in `local_filesystem::resource_key` uses it too). It does not touch the saved connections inside the app (`smb_filesystem` / #1329) |
+| `http_client.rs` / `graph_api_utils.rs`     | The HTTP client and Microsoft Graph API utilities            |
+| `async_utils.rs`                            | Bridges the asynchronous HTTP of cloud file systems to the synchronous `FileSystem` contract (`block_on_async`) |
+| `fs_boundary.rs` / `transfer_utils.rs` / `temp_spill.rs` | Assertion of the path convention at FS boundaries (#963), common handling of cross-FS transfers, and handling that writes the contents of a virtual FS item to a temporary file (#849 / #1062) |
+| `preview_resolver.rs` / `thumbnail.rs` / `system_icon.rs` | Preview resolution (WIC / `IPreviewHandler`, #795 / #849), thumbnail generation (`IShellItemImageFactory`, #534), and icon index resolution |
+| `shortcut.rs` / `internet_shortcut.rs` / `shell_new.rs` / `external_open.rs` | Resolving the targets of `.lnk` / `.url`, enumerating and generating "New" templates (#884), and opening a URI in an external app / the default browser (#857) |
+| `terminal_launch.rs`                        | Launching a terminal with the current folder as the working directory. It falls back in the order Windows Terminal → `pwsh` → `powershell` (#877). When something other than Windows Terminal has been **explicitly chosen** as the OS "Default terminal application", it skips the first candidate and leaves the choice of host to the OS console handoff (#1503) |
+| `registry.rs` / `com_scope.rs`              | The shared wrapper for reading the Windows registry (#1071) and the RAII guard for COM apartment initialization |
+| `zip_utils.rs`                              | Utilities shared by the browsing side of ZIP (`ZipArchiveProvider`) and the extracting side (`local_filesystem::archive`). Typing key-related errors (#1397), password candidates, decoding and normalizing entry names, and converting MS-DOS date and time |
+| `single_instance.rs` (`single_instance/`)   | Single instance and named-pipe IPC (#487)                    |
+| `config_repository.rs` / `config_migration.rs` / `smb_connection_repository.rs` | Persistence of settings and SMB connection information. Versioning and migration of the settings schema: [`development/config_migration.md`](development/config_migration.md) |
+| `tab_set_repository.rs`                     | Persistence of tab sets (#1396) (`tab_sets.toml`). It holds no cache and reads on every operation |
+| `device_eject.rs`                           | Resolves drive letter → the disk's device node → a removable node (the disk itself or up to its direct parent), and requests a safe removal with `CM_Request_Device_EjectW` (#1495). It classifies the kind of veto (`PNP_VETO_TYPE`) into a reason for the user. All of it is I/O that can block, and is for background threads only |
+| `folder_size_cache_repository.rs`           | Reading and writing the persistent folder size cache (#1415) (`folder_sizes.toml`). It can be rebuilt, so a broken original is not set aside and it starts empty |
+| `settings_archive.rs`                       | Exporting / importing the whole settings (`config.toml` / `tags.toml` / `tab_sets.toml`) (#1504). The zip + manifest form, validation, and atomic replacement: [`specs/operations/configuration.md`](specs/operations/configuration.md) |
+| `operation_log_repository.rs`               | The persistent operation log (#1449). It appends one entry per line to `operation_log.jsonl` next to the exe, written by a dedicated thread (`OperationLogWriter`). When the count exceeds the retention count, it is rewritten with the newer side |
+| `unresolved_filesystem.rs`                  | The filler FS for a location that is not resolved yet (#1802). A `FileSystem` that yields nothing, used to express a tab being in the "state of holding nothing" |
+| `everything_search.rs` (`everything_search/`) | Uses voidtools Everything as the external index of `search://` (#651). Faster than the default recursive walk; divided into IPC, conversion of the search syntax, and the coverage judgment |
+| `item_metadata.rs` / `sync_status.rs`       | Resolution backends that query the OS property system—item metadata (EXIF, audio tags, page count, #1385) and cloud sync state (`System.StorageProviderState`, #1105) |
+| `overlay.rs` (`overlay/`)                   | Concrete implementations of the providers of item state overlays (#479) (`overlay/git_status.rs` and others) |
+| `app_paths.rs` / `tag_repository.rs`        | Where the app's data files (`config.toml` / `tags.toml` / `tab_sets.toml` / `folder_sizes.toml`) live (#1317), and the persistence of tags (`tags.toml`) |
+| `archive_wiring.rs` / `code_page.rs` / `dos_time.rs` | Wiring around archives—the wiring that hands per-archive values (encoding #1502, key #1397) to the provider (#1972), decoding names by Windows code page (#1502 / #1633), and converting MS-DOS date and time |
+| `path_identity.rs` / `win32_path.rs` / `user_sid.rs` | Identity check of paths that does not touch the file system, how to build UTF-16 paths to hand to Win32 (#1198 / #1327), and getting the user SID of the current process |
+| `network_path.rs` / `network_reachability.rs` / `known_network_hosts.rs` | I/O-free check of whether a path goes over the network (#1374), the reachability probe of network shares (#1376), and the known SMB servers added to the "Network" folder (#2561) |
+| `known_folder_names.rs`                     | The table from the real path of a known folder (Downloads, Documents, etc.) to its localized display name (#2320) |
+| `process_launch.rs` / `external_app_launch.rs` / `explorer_launch.rs` / `user_command_launch.rs` | The common part of launching external processes (a direct `CreateProcessW` call), and the launches that ride on it—registered external apps (viewer #855, editor #1490), Explorer (#1360), and user-defined external commands (#867) |
+| `process_exit_wait.rs`                      | Waits on another thread for a launched external process to exit and notifies (to close a remote edit session, #1458) |
+| `diff_tool.rs` / `diff_temp.rs`             | Detecting and launching the external diff tool (WinMerge is the default candidate) (#1382), and the temporary storage for remote files fetched to hand to it |
+| `elevation_trust.rs` / `authenticode.rs` / `zone_identifier.rs` | The DACL check of whether a path may be launched as administrator (#1360), verifying Authenticode signatures (`WinVerifyTrust`, #1240), and reading and deleting `Zone.Identifier` (Mark of the Web) (#1373) |
+| `restart_manager.rs` / `power.rs` / `startup_registration.rs` | Querying the processes that hold a file (Restart Manager, #1348), power operations (sleep / hibernate / shutdown, #1460), and automatic start at sign-in (`Run` under HKCU, #1441) |
+| `keyboard_layout.rs` / `wic_image.rs`       | Determining the installed keyboard layout (once at first launch, #1529), and the shared image decoding through WIC (full-size preview #795, thumbnails of images in archives #1445) |
+| `image_rotate.rs` / `replace_file.rs`       | Rotating the image file itself (#2016. JPEG is rotated as DCT coefficients with `BitmapTransform`, and dimensions that cannot be rotated losslessly are returned untouched. PNG/BMP use `IWICBitmapFlipRotator`. EXIF is carried over, the embedded thumbnail is removed, and the pixel dimensions are swapped), and the common handling that atomically replaces an existing file with the contents of a temporary file via `ReplaceFileW` (on failure it restores from the backup name. Shared with `zip_edit`) |
+| `jump_list.rs`                              | Registering the taskbar Jump List (#799, `ICustomDestinationList`). The application `jump_list` decides what goes in it |
+| `github_release_source.rs` / `migemo_dict_loader.rs` | The `ReleaseSource` implementation that fetches the latest release from GitHub Releases (#803), and loading the migemo dictionary file that the user placed (#864) |
+| `filetime_utils.rs`                         | Utilities for formatting and converting file times           |
+| `i18n.rs`                                   | Initialization and management of internationalization (multi-language support) |
 
-#### local_filesystem サブモジュール (`src/infrastructure/local_filesystem/`)
+#### local_filesystem submodules (`src/infrastructure/local_filesystem/`)
 
-`LocalFileSystem` の実装は責務ごとにサブモジュールに分割されています。
+The implementation of `LocalFileSystem` is split into submodules by responsibility.
 
-| モジュール      | 責務                                         |
+| Module          | Responsibility                               |
 | --------------- | -------------------------------------------- |
-| `query.rs`               | ディレクトリ一覧取得・ファイル情報読み取り   |
-| `crud.rs`                | ファイル/フォルダーの作成・リネーム・削除      |
-| `link.rs`                | リンク作成（ハードリンク / シンボリックリンク / ジャンクション。ジャンクションは `REPARSE_DATA_BUFFER` を手組みして `FSCTL_SET_REPARSE_POINT`。#1342） |
-| `transfer.rs`            | ファイルのコピー・移動操作（`IFileOperation`） |
-| `archive.rs`             | アーカイブ関連操作（`CompressibleFileSystem` の実装） |
-| `archive_source.rs`      | 書庫ファイルの読み口 `ArchiveSource`（#2074）。NAS の一過性ネットワークエラーを開き直して再開し、失敗の出所を `SourceFailure` に記録する。閲覧側の `*_provider.rs`（rar はエントリ走査をクレートがパスから開くため、切断検出だけが乗る）と `archive.rs` が共有。素の `File::open` へ戻らないことは `tests/archive_source_open_scan_test.rs` が縛る（#2122）: [`development/archive_providers.md`](development/archive_providers.md#書庫ファイルの読み口archivesource) |
-| `shell_action.rs`        | シェルのアクション実行（`ShellActionFileSystem` の実装。開く/編集/プロパティ/ごみ箱の復元・恒久削除） |
-| `progress_sink.rs`       | `IFileOperationProgressSink` による進捗・実宛先の捕捉 |
-| `validation.rs`          | ファイル名バリデーション（予約語チェック等） |
-| `win32_error_codes.rs`   | Win32 の失敗コードの判定ヘルパー。シェル操作のキャンセルを示す HRESULT 定数と、`windows::core::Error` から Win32 コードを取り出す `win32_code()`（`Error::code()` は HRESULT を返すので、生のコードと直接比べると分岐が丸ごと死ぬ。#1673）。ローカル FS 外——`terminal_launch.rs`——からも呼ぶ |
-| `acl.rs`                 | 転送後のアクセス権（DACL）の調整（#1583）。`WritableFileSystem::adjust_transfer_acl` のローカル実装 |
-| `ntfs_attributes.rs`     | NTFS 固有の属性（圧縮 `C` / 暗号化 `E`）の変更（#1464） |
-| `resource_key.rs`        | 並列実行（#1475）のための資源キー解決。Volume キーは `subst` ドライブを実体へ寄せる（詳細: [`architecture/job_queue_visibility.md`](architecture/job_queue_visibility.md)） |
-| `write_denied.rs`        | 書き込み箇所のアクセス拒否を専用の `AppError::WriteAccessDenied` へ写す（#2343） |
-| `total_bytes.rs`         | ローカル転送の総バイト量の算出（#1234）。`IFileOperation` が教えてくれない進捗の分母 |
-| `unbuffered_read.rs`     | OS のファイルキャッシュを通さない読み取り（コピー後の検証用、#1387） |
-| `extract_output.rs`      | 展開先への書き出し（#2081） |
-| `elevation_probe.rs`     | 非昇格プロセスが管理者だけが書ける場所へ書くときの各経路の挙動を測るライブ検証（#1450。`#[ignore]`・CI 非対象） |
-| `tests.rs`               | LocalFileSystem のユニットテスト             |
+| `query.rs`               | Listing directories and reading file information |
+| `crud.rs`                | Creating, renaming and deleting files/folders |
+| `link.rs`                | Link creation (hard link / symbolic link / junction. A junction hand-builds `REPARSE_DATA_BUFFER` and uses `FSCTL_SET_REPARSE_POINT`. #1342) |
+| `transfer.rs`            | Copy and move operations of files (`IFileOperation`) |
+| `archive.rs`             | Archive-related operations (the implementation of `CompressibleFileSystem`) |
+| `archive_source.rs`      | `ArchiveSource`, the reading entry of archive files (#2074). It reopens and resumes after a transient network error on a NAS, and records the origin of a failure in `SourceFailure`. Shared by the browsing-side `*_provider.rs` (for rar, the crate opens the entry walk from the path, so only the disconnect detection rides on it) and `archive.rs`. That nothing goes back to a bare `File::open` is bound by `tests/archive_source_open_scan_test.rs` (#2122): [`development/archive_providers.md`](development/archive_providers.md) (the section on the archive file reading entry `ArchiveSource`) |
+| `shell_action.rs`        | Executing shell actions (the implementation of `ShellActionFileSystem`. Open / edit / properties / restoring from the Recycle Bin / permanent delete) |
+| `progress_sink.rs`       | Capturing progress and the actual destination through `IFileOperationProgressSink` |
+| `validation.rs`          | File name validation (reserved name check, etc.) |
+| `win32_error_codes.rs`   | Helpers that judge Win32 failure codes. The HRESULT constants that indicate cancellation of a shell operation, and `win32_code()`, which extracts the Win32 code from a `windows::core::Error` (`Error::code()` returns an HRESULT, so comparing it directly with a raw code kills the whole branch. #1673). It is also called from outside the local FS—`terminal_launch.rs` |
+| `acl.rs`                 | Adjusting the access rights (DACL) after a transfer (#1583). The local implementation of `WritableFileSystem::adjust_transfer_acl` |
+| `ntfs_attributes.rs`     | Changing NTFS-specific attributes (compression `C` / encryption `E`) (#1464) |
+| `resource_key.rs`        | Resolving resource keys for parallel execution (#1475). A Volume key maps a `subst` drive to its real target (details: [`architecture/job_queue_visibility.md`](architecture/job_queue_visibility.md)) |
+| `write_denied.rs`        | Maps an access denial at the place being written to the dedicated `AppError::WriteAccessDenied` (#2343) |
+| `total_bytes.rs`         | Computing the total byte count of a local transfer (#1234). The denominator of progress that `IFileOperation` does not give |
+| `unbuffered_read.rs`     | Reading that bypasses the OS file cache (for verification after a copy, #1387) |
+| `extract_output.rs`      | Writing out to the extraction destination (#2081) |
+| `elevation_probe.rs`     | A live check that measures the behavior of each route when a non-elevated process writes to a place only administrators can write (#1450. `#[ignore]`, not run in CI) |
+| `tests.rs`               | Unit tests of LocalFileSystem                |
 
 ---
 
-### Presentation層 (`src/presentation/`)
+### Presentation layer (`src/presentation/`)
 
-**Win32 API を使用した UI 層。ユーザー操作を受け取り、Application 層を呼び出す。**
+**The UI layer that uses the Win32 API. It receives user operations and calls the Application layer.**
 
 #### windows/
-| モジュール                   | 責務                                                     |
+| Module                       | Responsibility                                           |
 | ---------------------------- | -------------------------------------------------------- |
-| `main_window.rs`             | メインウィンドウ 1 枚の生成とウィンドウプロシージャ       |
-| `shared_services.rs`         | プロセス単位の共有サービス群。全窓が同じ `Arc` を持つ（#798） |
-| `window_registry.rs`         | 開いている窓の台帳。IPC の宛先・設定変更の全窓投函・最後の窓での終了判定（#798）・セッション終了時の保存順（#2194） |
-| `ui_thread.rs`               | OLE/GDI+ の初期化とメッセージループ。スレッドの物なので窓から分離（#798） |
-| `main_window_initializer.rs` | ウィンドウとコンポーネントの初期化                       |
-| `main_window_layout.rs`      | ウィンドウサイズ変更時のレイアウト計算                   |
-| `main_window_actions.rs`     | ファイル操作・ナビゲーションなどのアクション実行         |
-| `window_state.rs`            | ウィンドウの状態管理（フォーカス、選択、テーマ等）       |
-| `listview_notify_handler.rs` | ListView からの通知処理                                  |
-| `treeview_notify_handler.rs` | TreeView からの通知処理                                  |
-| `pane_layout.rs`             | ペインレイアウト計算（`single` / `dual`）                |
-| `file_operation_notifier.rs` | ファイル操作の進捗/完了通知                              |
-| `job_ui_delegate.rs`         | `JobUi` トレイトの UI 側実装（ジョブ→UI 反映）           |
-| `attention.rs`               | ジョブ完了時・入力待ち時の注意喚起（#2669）。設定に従い、窓が前面に無いときタスクバーを点滅させ、最小化されていれば元のサイズへ戻す（どちらも既定オフ） |
-| `finish_action.rs`           | ジョブ完了時アクションの予約と、プロセス全体の「処理中」の台帳（#1460）。窓を閉じてもジョブは止まらない |
-| `home_view_notify_handler.rs` | ホームビュー（#681）からの `WM_NOTIFY` を裁く           |
-| `resident.rs` (`resident/`)  | 常駐運用（#1441）。隠しホスト窓・トレイアイコン・`RegisterHotKey`（`host.rs`）と、トレイ右クリックメニューのモデル（`tray_menu.rs`） |
+| `main_window.rs`             | Creating one main window and its window procedure         |
+| `shared_services.rs`         | Per-process shared services. All windows hold the same `Arc` (#798) |
+| `window_registry.rs`         | The registry of open windows. The destination of IPC, posting settings changes to all windows, deciding to exit at the last window (#798), and the save order at session end (#2194) |
+| `ui_thread.rs`               | OLE/GDI+ initialization and the message loop. It belongs to the thread, so it is separated from the window (#798) |
+| `main_window_initializer.rs` | Initializing the window and components                   |
+| `main_window_layout.rs`      | Layout computation when the window is resized            |
+| `main_window_actions.rs`     | Executing actions such as file operations and navigation |
+| `window_state.rs`            | Window state management (focus, selection, theme, etc.)  |
+| `listview_notify_handler.rs` | Handling notifications from the ListView                 |
+| `treeview_notify_handler.rs` | Handling notifications from the TreeView                 |
+| `pane_layout.rs`             | Pane layout computation (`single` / `dual`)              |
+| `file_operation_notifier.rs` | Progress/completion notifications of file operations     |
+| `job_ui_delegate.rs`         | The UI-side implementation of the `JobUi` trait (reflecting jobs in the UI) |
+| `attention.rs`               | Drawing attention when a job completes or input is awaited (#2669). Following the settings, it flashes the taskbar when the window is not in front, and restores the window to its original size if minimized (both off by default) |
+| `finish_action.rs`           | Reserving the action on job completion, and the process-wide ledger of "in progress" (#1460). Closing a window does not stop jobs |
+| `home_view_notify_handler.rs` | Handles `WM_NOTIFY` from the Home view (#681)           |
+| `resident.rs` (`resident/`)  | Resident operation (#1441). The hidden host window, the tray icon and `RegisterHotKey` (`host.rs`), and the model of the tray right-click menu (`tray_menu.rs`) |
 
-##### main_window/ サブモジュール
-| モジュール        | 責務                                         |
+##### main_window/ submodules
+| Module            | Responsibility                               |
 | ----------------- | -------------------------------------------- |
-| `app_message.rs`  | `AppMessage` 型と単一カスタムメッセージ `WM_APP_DISPATCH` の搬送規約（#685） |
-| `app_messages.rs` | 受信した `AppMessage` の処理                 |
-| `input.rs`        | マウス・キーボード入力イベント処理           |
-| `layout.rs`       | ウィンドウレイアウト処理                     |
-| `lifecycle.rs`    | ウィンドウの初期化・終了ライフサイクル管理   |
-| `placement.rs`    | ウィンドウ位置の画面外復帰（#1419）          |
+| `app_message.rs`  | The `AppMessage` type and the delivery convention of the single custom message `WM_APP_DISPATCH` (#685) |
+| `app_messages.rs` | Handling of received `AppMessage`s           |
+| `input.rs`        | Handling mouse and keyboard input events     |
+| `layout.rs`       | Window layout handling                       |
+| `lifecycle.rs`    | Managing the initialization and shutdown lifecycle of the window |
+| `placement.rs`    | Bringing the window position back from off-screen (#1419) |
 
-##### window_state/ サブモジュール
+##### window_state/ submodules
 
-`WindowState` は状態そのものを持つ `*_state.rs` と、それを操作する `*_controller.rs` に
-分かれている（#889 で `pane_controller.rs` を関心軸別コントローラーへ分割）。
+`WindowState` is divided into `*_state.rs`, which holds the state itself, and `*_controller.rs`, which operates on it
+(`pane_controller.rs` was split into controllers by concern in #889).
 
-| モジュール                       | 責務                                 |
+| Module                           | Responsibility                       |
 | -------------------------------- | ------------------------------------ |
-| `state.rs`                       | コア状態（`WindowState` 構造体）定義 |
-| `initialization.rs`              | ウィンドウ状態の初期化処理           |
-| `pane_manager.rs` / `pane_controller.rs` / `pane_lifecycle_controller.rs` | ペイン（左右パネル）の管理・制御・生成/破棄 |
-| `tab.rs`                         | タブ状態管理                         |
-| `closed_tabs.rs`                 | 閉じたタブの記録（#1343、セッション内・上限 20 件） |
-| `tab_list.rs`                    | タブ一覧ポップアップ（#1392）の並び・絞り込み・同一性からの引き直し |
-| `goto_list.rs`                   | 場所へ移動（#1425）の候補一覧の組み立て・重複除去・絞り込み（候補源の収集と確定は `omnibar_controller.rs`） |
-| `tab_set_controller.rs`          | タブセット（#1396）の取り出し（`capture`）・適用（置き換え / 追記）・保存と削除のダイアログ |
-| `tab_set_menu.rs`                | 保存したタブセットのポップアップ（開く / 追記 / 削除） |
-| `layout_state.rs` / `layout_controller.rs` | レイアウト状態管理・制御     |
-| `theme_state.rs`                 | テーマ状態管理                       |
-| `ui_components.rs`               | UIコンポーネント参照管理             |
-| `navigation_controller.rs`       | ナビゲーション（移動・履歴・選択復帰）の制御 |
-| `directory_listing_controller.rs`| ディレクトリ列挙の投入と結果反映     |
-| `dir_watcher_controller.rs`      | フォルダー監視の張り替えと変更通知の反映（#693 の `as_watchable()` 経由） |
-| `drive_mount_controller.rs`      | フォルダーのドライブ文字へのマウントと解除（#1414、`subst` 相当）。マウント（コマンドの空き文字ポップアップ・一覧右クリックのサブメニュー）と解除（コマンド・ドライブバー・ツリー）の各合流点で、結果をトーストで知らせ、全窓のドライブ表示を再同期する |
-| `eject_controller.rs`            | ドライブの安全な取り外し（#1495）。入口（コマンド・ドライブバー・ツリー）の合流点で、全窓の監視を外してから背景で取り外しを要求し、結果をトーストで知らせる。取り外し可否の判定も背景で回す |
-| `network_drive_controller.rs`   | ネットワークドライブの割り当てと切断（#1378）。割り当てはモーダル投函で OS 標準のダイアログを開き、切断（コマンド・ドライブバー・ツリー）は 1 点に合流して、取り外しと同じ印で全窓の監視を外してから背景で切り、成功したら開いていたタブを UNC 側へ据え直す |
-| `roles_controller.rs`            | 可視範囲のロール（アイコン・サムネイル等）解決の制御 |
-| `search_controller.rs` / `search_state.rs` | インクリメンタルサーチ制御・状態 |
-| `omnibar_controller.rs`          | Omnibar（統合入力欄）のモード調停（#644） |
-| `tree_controller.rs` / `tree_view_state.rs` | ツリービュー制御・状態      |
-| `file_operation_controller.rs`   | ファイル操作の制御（`file_operation_controller/` に context / folder_registration / operations / pin / copy_dir_tree（フォルダー構造のコピー #1365）/ dedicated_panic（専用経路のジョブが panic したときの待ちの解除 #2646）/ filtered_delete（条件付き削除 #2240）を分割） |
-| `file_operation_logic.rs`        | ファイル操作の内部ロジック           |
-| `file_execute_controller.rs`     | ファイル実行（開く）制御             |
-| `file_ops_properties.rs`         | プロパティ操作状態管理               |
-| `undo_controller.rs`             | Undo/Redo コマンドスタック（#541）。履歴の途中の段だけを取り消す任意選択 Undo（#1463）は `undo_controller/selective.rs`。詳細: [`architecture/undo_redo.md`](architecture/undo_redo.md) |
-| `folder_compare_controller.rs` / `folder_sync_controller.rs` | フォルダー比較マーク（#861）とフォルダー同期（#940）のコマンド本体 |
-| `preview_controller.rs`          | プレビューペインの制御（#795）       |
-| `archive_encoding_controller.rs` / `archive_password_controller.rs` | 書庫 1 つ単位の読み方の指定——ファイル名の文字コード（#1502）と鍵の明示入力（#2177）。前者は根の物理書庫へ、後者は最内殻の書庫の同一性へ効く |
-| `view_settings_controller.rs`    | 表示設定（`ViewProperties`）の適用・永続化 |
-| `status_ui_controller.rs`        | ステータスバー等の表示更新           |
-| `folder_bar_controller.rs`       | フォルダーバー（#1431）の一覧の同期（登録フォルダーの世代照合）とバーからの要求（移動・コンテキストメニュー・「»」の一覧）の処理 |
-| `applied_view_settings.rs`       | この窓の一覧・ツリーへ反映済みの表示設定（自然順ソート・常時オートフィット、#2384）。プロセスに 1 つの旗と窓ごとのこの値との差分で、設定 OK を受けた各窓が自分のタブへ反映するかを決める |
-| `bulk_create_controller.rs` / `checksum_controller.rs` / `text_convert_controller.rs` / `list_export_controller.rs` | ファイル一括作成（#2678）、チェックサムファイルの作成と一括検証（#1391）、文字コード・改行コード一括変換（#1369）、一覧の CSV/TSV エクスポート（#1366）のコマンド本体 |
-| `image_rotate_controller.rs` | 画像ファイルそのものの回転（#2016）のコマンド本体。対象と場所の確認、無劣化だけの回転ジョブの投入（履歴は `ForwardBulkChange` で回せた分だけ）、完了時の件数と再エンコードの確認 |
-| `file_verify_controller.rs` / `duplicate_finder_controller.rs` / `folder_size_controller.rs` | ファイル検証（#643 / #1240）、重複ファイル検索（#879）、フォルダーサイズのオンデマンド計算（#39）のコマンド本体と結果の反映 |
-| `diff_controller.rs` / `remote_edit_controller.rs` | 差分ツールで比較（#1382）と、リモートファイルの編集（#1458、`E` の非ローカル分岐）のコマンド本体 |
-| `user_command_controller.rs`     | ユーザー定義外部コマンド（ランチャー）の起動（#867、`Ctrl+U`） |
-| `tag_controller.rs`              | ファイルタグの付与/解除と、タグ定義の管理ダイアログの起動（#641 / #1317） |
-| `transfer_report_controller.rs`  | 転送で運ばれなかった項目を完了時にまとめて見せ、選んだぶんを再投入する（#1904） |
-| `command_sequence_controller.rs` / `key_prefix_controller.rs` | 内蔵コマンドの列の逐次実行（#1536）と、二段ストローク（`"X K" = "コマンド"`）の 1 打目を受けてから 2 打目を待つあいだの状態（#1351） |
-| `cascade_dest_menu.rs`           | カスケード宛先メニュー（#1359）。登録フォルダーの配下を階層ポップアップでたどり、選んだフォルダーへコピー / 移動する |
-| `popup_host.rs`                  | ポップアップメニューを開く唯一の合流点（#1725） |
-| `sort_menu.rs` / `group_menu.rs` / `filter_preset_menu.rs` / `saved_filter_menu.rs` / `mark_preset_menu.rs` / `open_with_menu.rs` / `history_popup.rs` | 各種ポップアップ——並べ替え（#1480）、グループ表示の基準（#2570）、即時フィルターのプリセット（#1356）、保存したフィルター（#1451）、パターンマークのプリセット（#1487）、同じ名前に複数割り当てた「開くアプリ」（#1919）、ナビゲーション履歴（#1389） |
-| `dialog_path_completion.rs` / `omnibar_path_completion.rs` | 移動先・宛先ダイアログ（#2317）と Omnibar の `Edit` モード（#1377）のサブフォルダー補完の主窓側 |
-| `home_controller.rs`             | ホーム画面（`home://`, #681）の表示切り替えと中身の読み込み |
-| `overlay_controller.rs`          | アイテム状態オーバーレイ（#479）の走査の起動と取り込み |
-| `locale_controller.rs`           | ロケール切替（#334 / #1667 / #1675）で作り直す表示面を 1 か所へ集めたコントローラー |
-| `migemo_state.rs`                | migemo 辞書の保持と読み込み状態（#864） |
-| `watch_state.rs` / `global_hide_state.rs` | 自動更新（ディレクトリ監視）の効き方（#1375。取り外し中のドライブも除外する）と、全フォルダー共通の常時非表示パターンの効き方（#1457）を決める 1 か所ずつ |
-| `fs_event_stat.rs` / `fs_invalidation_controller.rs` / `folder_existence.rs` | 監視イベントの差分適用に要る per-item stat の背景スレッド化（#1206）、無効化された FS を掴んでいるタブの掃き出し（#1593）、表示中フォルダーの存在確認の進行状態（#552 / #1198） |
-| `jump_list_controller.rs` / `startup_tabs.rs` | タスクバーのジャンプリストの更新（#799）と、起動時に各ペインが最初に開く場所の決定（#1472） |
-| `preview_advance_controller.rs` / `slideshow_controller.rs` | プレビューを次/前のファイルへ送る（#1408）、プレビューのスライドショー（一定間隔の自動送り、#2015） |
-| `metadata_sort_controller.rs`     | メタデータ列（#1385）で並べ替えるための全件走査 |
-| `mark_copy_controller.rs` / `mark_memory.rs` | 逆ペインへのマーク転写（#1459）と、直前のファイル操作前のマーク状態の復元（#1394） |
-| `disk_space.rs` / `op_label.rs`   | ステータスバーのディスク空き容量の取得状態（#680 / #1192）と、ジョブ投入の操作ラベル（#2018） |
+| `state.rs`                       | Definition of the core state (the `WindowState` struct) |
+| `initialization.rs`              | Initialization of the window state   |
+| `pane_manager.rs` / `pane_controller.rs` / `pane_lifecycle_controller.rs` | Management, control, and creation/destruction of the panes (the left and right panels) |
+| `tab.rs`                         | Tab state management                 |
+| `closed_tabs.rs`                 | Record of closed tabs (#1343, within the session, up to 20 entries) |
+| `tab_list.rs`                    | Ordering and filtering of the tab list popup (#1392), and re-resolving from identity |
+| `goto_list.rs`                   | Building, deduplicating and filtering the candidate list of Go to Location (#1425) (gathering the candidate sources and committing are in `omnibar_controller.rs`) |
+| `tab_set_controller.rs`          | Capturing (`capture`) and applying (replace / append) tab sets (#1396), and the save and delete dialogs |
+| `tab_set_menu.rs`                | The popup of saved tab sets (open / append / delete) |
+| `layout_state.rs` / `layout_controller.rs` | Layout state management and control |
+| `theme_state.rs`                 | Theme state management               |
+| `ui_components.rs`               | Managing references to UI components |
+| `navigation_controller.rs`       | Control of navigation (moving, history, restoring the selection) |
+| `directory_listing_controller.rs`| Submitting directory enumeration and reflecting the results |
+| `dir_watcher_controller.rs`      | Re-establishing folder watching and reflecting change notifications (via `as_watchable()` of #693) |
+| `drive_mount_controller.rs`      | Mounting a folder to a drive letter and unmounting it (#1414, the equivalent of `subst`). At each merge point of mounting (the free-letter popup of the command, the submenu of the list right-click) and unmounting (the command, the drive bar, the tree), it reports the result with a toast and re-syncs the drive display of all windows |
+| `eject_controller.rs`            | Safe removal of drives (#1495). At the merge point of the entry points (the command, the drive bar, the tree), it removes the watching of all windows, then requests the removal in the background and reports the result with a toast. The judgment of whether removal is possible is also run in the background |
+| `network_drive_controller.rs`   | Assigning and disconnecting network drives (#1378). Assignment opens the OS-standard dialog by modal posting; disconnecting (the command, the drive bar, the tree) merges into one point, removes the watching of all windows with the same mark as ejection, disconnects in the background, and on success resets the tabs that were open to the UNC side |
+| `roles_controller.rs`            | Control of resolving roles (icons, thumbnails, etc.) in the visible range |
+| `search_controller.rs` / `search_state.rs` | Incremental search control and state |
+| `omnibar_controller.rs`          | Mediating the modes of the Omnibar (the unified input field) (#644) |
+| `tree_controller.rs` / `tree_view_state.rs` | Tree view control and state |
+| `file_operation_controller.rs`   | Control of file operations (split under `file_operation_controller/` into context / folder_registration / operations / pin / copy_dir_tree (copying the folder structure #1365) / dedicated_panic (releasing the wait when a job on the dedicated route panics #2646) / filtered_delete (conditional delete #2240)) |
+| `file_operation_logic.rs`        | Internal logic of file operations    |
+| `file_execute_controller.rs`     | Control of executing (opening) files |
+| `file_ops_properties.rs`         | Managing the state of properties operations |
+| `undo_controller.rs`             | The Undo/Redo command stack (#541). Arbitrary-selection Undo (#1463), which undoes only a step in the middle of the history, is in `undo_controller/selective.rs`. Details: [`architecture/undo_redo.md`](architecture/undo_redo.md) |
+| `folder_compare_controller.rs` / `folder_sync_controller.rs` | The command bodies of folder comparison marks (#861) and folder sync (#940) |
+| `preview_controller.rs`          | Control of the preview pane (#795)   |
+| `archive_encoding_controller.rs` / `archive_password_controller.rs` | Per-archive reading specifications—the character encoding of file names (#1502) and explicit key input (#2177). The former applies to the physical archive at the root, the latter to the identity of the innermost archive |
+| `view_settings_controller.rs`    | Applying and persisting view settings (`ViewProperties`) |
+| `status_ui_controller.rs`        | Updating the display of the status bar and similar |
+| `folder_bar_controller.rs`       | Syncing the list of the folder bar (#1431) (checking the generation of bookmarks) and handling requests from the bar (navigation, context menu, the "»" list) |
+| `applied_view_settings.rs`       | View settings already reflected in this window's list and tree (natural-order sort, always-autofit, #2384). With one flag per process and the difference from this per-window value, it decides whether each window that received the settings OK reflects them into its own tabs |
+| `bulk_create_controller.rs` / `checksum_controller.rs` / `text_convert_controller.rs` / `list_export_controller.rs` | The command bodies of bulk file creation (#2678), creating checksum files and bulk verification (#1391), bulk conversion of character encoding / line endings (#1369), and CSV/TSV export of the list (#1366) |
+| `image_rotate_controller.rs` | The command body of rotating the image file itself (#2016). Confirming the targets and the location, submitting a job that rotates only losslessly (the history covers only what could be rotated, via `ForwardBulkChange`), and the confirmation of the count and of re-encoding on completion |
+| `file_verify_controller.rs` / `duplicate_finder_controller.rs` / `folder_size_controller.rs` | The command bodies and result reflection of file verification (#643 / #1240), duplicate file search (#879), and on-demand folder size computation (#39) |
+| `diff_controller.rs` / `remote_edit_controller.rs` | The command bodies of Compare with diff tool (#1382) and editing remote files (#1458, the non-local branch of `E`) |
+| `user_command_controller.rs`     | Launching user-defined external commands (launcher) (#867, `Ctrl+U`) |
+| `tag_controller.rs`              | Assigning/removing file tags, and launching the tag definition management dialog (#641 / #1317) |
+| `transfer_report_controller.rs`  | Shows the items a transfer did not carry together on completion, and resubmits the ones chosen (#1904) |
+| `command_sequence_controller.rs` / `key_prefix_controller.rs` | Sequential execution of a sequence of built-in commands (#1536), and the state between receiving the first stroke of a two-stroke binding (`"X K" = "command"`) and waiting for the second (#1351) |
+| `cascade_dest_menu.rs`           | The cascading destination menu (#1359). Walks down the bookmarks in hierarchical popups and copies / moves to the chosen folder |
+| `popup_host.rs`                  | The only merge point that opens popup menus (#1725) |
+| `sort_menu.rs` / `group_menu.rs` / `filter_preset_menu.rs` / `saved_filter_menu.rs` / `mark_preset_menu.rs` / `open_with_menu.rs` / `history_popup.rs` | Various popups—sort (#1480), the criterion of group display (#2570), presets of the instant filter (#1356), saved filters (#1451), presets of pattern marks (#1487), the "open with" apps when several are assigned to the same name (#1919), and navigation history (#1389) |
+| `dialog_path_completion.rs` / `omnibar_path_completion.rs` | The main-window side of subfolder completion for the move-destination and destination dialogs (#2317) and the `Edit` mode of the Omnibar (#1377) |
+| `home_controller.rs`             | Switching the display of the Home screen (`home://`, #681) and loading its contents |
+| `overlay_controller.rs`          | Starting the walk of item state overlays (#479) and taking in its results |
+| `locale_controller.rs`           | The controller that gathers into one place the display surfaces rebuilt on a locale switch (#334 / #1667 / #1675) |
+| `migemo_state.rs`                | Holding the migemo dictionary and its loading state (#864) |
+| `watch_state.rs` / `global_hide_state.rs` | One place each that decides how automatic refresh (directory watching) takes effect (#1375. Drives being ejected are excluded too) and how the always-hidden patterns common to all folders take effect (#1457) |
+| `fs_event_stat.rs` / `fs_invalidation_controller.rs` / `folder_existence.rs` | Moving the per-item stat needed to apply differences of watch events to a background thread (#1206), sweeping out tabs holding an invalidated FS (#1593), and the progress state of the existence check of the displayed folder (#552 / #1198) |
+| `jump_list_controller.rs` / `startup_tabs.rs` | Updating the taskbar Jump List (#799), and deciding the location each pane opens first at startup (#1472) |
+| `preview_advance_controller.rs` / `slideshow_controller.rs` | Advancing the preview to the next/previous file (#1408), and the preview slideshow (automatic advance at a fixed interval, #2015) |
+| `metadata_sort_controller.rs`     | The full walk for sorting by a metadata column (#1385) |
+| `mark_copy_controller.rs` / `mark_memory.rs` | Transcribing marks to the opposite pane (#1459), and restoring the mark state from before the last file operation (#1394) |
+| `disk_space.rs` / `op_label.rs`   | The acquisition state of the free disk space on the status bar (#680 / #1192), and the operation label of job submission (#2018) |
 
 #### components/
-| モジュール              | 責務                                                       |
+| Module                  | Responsibility                                             |
 | ----------------------- | ---------------------------------------------------------- |
-| `specs.rs`              | `ListViewOperation` / `TreeViewOperation` 等のビュー操作トレイトと DPI 対応サイズ定数 |
-| `view_factory.rs`       | ビュー（リスト/ツリー）生成ファクトリ                      |
-| `address_bar.rs`        | アドレス入力バー（Omnibar の実体となる単一 COMBOBOX）      |
-| `omnibar.rs`            | Omnibar（統合入力欄）のモード定義。パス入力/フィルター/検索などを 1 つの入力欄で切り替える（#644） |
-| `breadcrumb_bar.rs`     | パンくずバー。アドレスバーと同じ矩形に重ねて配置する（#676。`breadcrumb_bar/` に event_handler/renderer/state を分割） |
-| `drive_bar.rs`          | ドライブ選択バー（自前描画。`drive_bar/` に event_handler/layout/renderer/state を分割） |
-| `folder_bar.rs`         | フォルダーバー（登録フォルダー常設バー、#1431。自前描画。`folder_bar/` に event_handler/renderer/state/accessible を分割）。詳細: [`specs/ui/folder_bar.md`](specs/ui/folder_bar.md) |
-| `toolbar.rs`            | コマンドバー（#677。`toolbar/` に commands/event_handler/renderer/state を分割）。詳細: [`specs/ui/toolbar.md`](specs/ui/toolbar.md) |
-| `menu.rs` / `menu_builder.rs` | メニューバー                                         |
-| `status_bar.rs`         | ステータスバー                                             |
-| `cloud_status_icons.rs` | クラウド接続状態アイコン                                   |
-| `date_time_field.rs`    | 日時入力欄。自前描画でダークテーマへ追随（`date_time_field/` に model/renderer/state を分割） |
-| `pane.rs`               | ペイン管理                                                 |
-| `preview_host.rs`       | プレビュー描画ホスト（解決済みのプレビュー内容を子ウィンドウへ描画、#795）。`IPreviewHandler` の COM 呼び出しは `preview_host/handler_session.rs` が表示ごとの専用 STA スレッドで行い、無応答なら打ち切る（#1363） |
-| `tab_control.rs`        | タブコントロール（`tab_control/` に event_handler/renderer/state を分割） |
-| `info_tip.rs`           | 項目 hover のインフォチップ（#896）                        |
-| `tooltip.rs`            | 矩形単位のツールチップ（`TOOLTIPS_CLASS` の薄いラッパー）   |
-| `toast_notification.rs` | トースト通知                                               |
-| `home_view.rs`          | ホーム画面（`home://`）のカードビュー（`home_view/` に event_handler/layout/renderer/state を分割）。詳細: [`specs/ui/home_view.md`](specs/ui/home_view.md) |
-| `popup_menu.rs`         | Windows 11 スタイルの自前ポップアップメニュー（#853 / #678） |
-| `path_completion.rs` / `path_completion_session.rs` | パス入力のサブフォルダー補完の純粋な規則（#1377）と、EDIT ベースの入力欄（移動先・宛先ダイアログ）向けの補完状態機械（#2317） |
-| `scheme_completion.rs`  | パス編集の空欄・スキーム名の打ちかけに出すリモートスキームの候補の規則（#1493）。候補は `domain::virtual_path::REMOTE_SCHEMES` から引く |
-| `job_list.rs` / `job_history.rs` | ジョブ一覧の行組み立て（#2019）と、完了ジョブのセッション内履歴（#2020） |
-| `notification_history.rs` / `undo_history.rs` | トースト通知の履歴（#1411）と、取り消し履歴の一覧の行モデル（#1463） |
-| `operation_log.rs` | 永続操作ログ（#1449）の 1 件の組み立て（`entry_from` / `origin_of`）と、一覧の行・検索・エクスポート本文 |
-| `split_drop_overlay.rs` | タブを一覧の右端へ運んでいる間、新しいペインが現れる範囲を示す半透明の目印（#1497） |
+| `specs.rs`              | View operation traits such as `ListViewOperation` / `TreeViewOperation`, and DPI-aware size constants |
+| `view_factory.rs`       | Creation factory of views (list/tree)                      |
+| `address_bar.rs`        | Address input bar (the single COMBOBOX that is the substance of the Omnibar) |
+| `omnibar.rs`            | Mode definitions of the Omnibar (the unified input field). Switches among path input / filter / search and so on in one input field (#644) |
+| `breadcrumb_bar.rs`     | The breadcrumb bar. Placed overlapping the same rectangle as the address bar (#676. Split into event_handler/renderer/state under `breadcrumb_bar/`) |
+| `drive_bar.rs`          | The drive selection bar (owner-draw. Split into event_handler/layout/renderer/state under `drive_bar/`) |
+| `folder_bar.rs`         | The folder bar (the permanent bookmark bar, #1431. Owner-draw. Split into event_handler/renderer/state/accessible under `folder_bar/`). Details: [`specs/ui/folder_bar.md`](specs/ui/folder_bar.md) |
+| `toolbar.rs`            | The command bar (#677. Split into commands/event_handler/renderer/state under `toolbar/`). Details: [`specs/ui/toolbar.md`](specs/ui/toolbar.md) |
+| `menu.rs` / `menu_builder.rs` | The menu bar                                         |
+| `status_bar.rs`         | The status bar                                             |
+| `cloud_status_icons.rs` | Cloud connection state icons                               |
+| `date_time_field.rs`    | The date and time input field. Owner-draw, following the dark theme (split into model/renderer/state under `date_time_field/`) |
+| `pane.rs`               | Pane management                                            |
+| `preview_host.rs`       | The preview rendering host (renders the resolved preview content to a child window, #795). The COM calls of `IPreviewHandler` are made by `preview_host/handler_session.rs` on a dedicated STA thread per display, and are abandoned if there is no response (#1363) |
+| `tab_control.rs`        | The tab control (split into event_handler/renderer/state under `tab_control/`) |
+| `info_tip.rs`           | The info tip shown when hovering an item (#896)            |
+| `tooltip.rs`            | Per-rectangle tooltips (a thin wrapper of `TOOLTIPS_CLASS`) |
+| `toast_notification.rs` | Toast notifications                                        |
+| `home_view.rs`          | The card view of the Home screen (`home://`) (split into event_handler/layout/renderer/state under `home_view/`). Details: [`specs/ui/home_view.md`](specs/ui/home_view.md) |
+| `popup_menu.rs`         | Owner-draw popup menu in the Windows 11 style (#853 / #678) |
+| `path_completion.rs` / `path_completion_session.rs` | The pure rules of subfolder completion in path input (#1377), and the completion state machine for EDIT-based input fields (the move-destination and destination dialogs) (#2317) |
+| `scheme_completion.rs`  | The rules of the remote scheme candidates shown when path editing is blank or a scheme name is half typed (#1493). The candidates are drawn from `domain::virtual_path::REMOTE_SCHEMES` |
+| `job_list.rs` / `job_history.rs` | Building the rows of the job list (#2019), and the in-session history of completed jobs (#2020) |
+| `notification_history.rs` / `undo_history.rs` | The history of toast notifications (#1411), and the row model of the undo history list (#1463) |
+| `operation_log.rs` | Building one entry of the persistent operation log (#1449) (`entry_from` / `origin_of`), and the rows, search and export body of the list |
+| `split_drop_overlay.rs` | A translucent marker showing the extent where the new pane will appear while a tab is carried to the right edge of the list (#1497) |
 
-> ファイル一覧・フォルダーツリーの実体は Win32 ネイティブの ListView/TreeView ではなく、
-> オーナードローで統一実装した `itemviews/`（`ItemListView`）が担う。
-> リスト/ツリーの両モードを 1 つのビュー実装でカバーし、`specs.rs` の
-> `ListViewOperation` / `TreeViewOperation` トレイト越しに操作される。
+> The substance of the file list and the folder tree is not Win32's native ListView/TreeView, but
+> `itemviews/` (`ItemListView`), implemented uniformly as owner-draw.
+> One view implementation covers both the list and tree modes, and it is operated through the
+> `ListViewOperation` / `TreeViewOperation` traits of `specs.rs`.
 
 #### itemviews/
-| モジュール              | 責務                                                       |
+| Module                  | Responsibility                                             |
 | ----------------------- | ---------------------------------------------------------- |
-| `item_list_view.rs`     | `ItemListView` 本体。リスト/ツリー両モードのオーナードロー描画（`item_list_view/` に renderer / input / dnd / inline_edit / node_ops / placeholder / ports / selection_ops / view_ops に加え、accessible（MSAA #802）/ uia（UI Automation #1223）/ auto_hide（幅に応じた列の自動非表示 #1422）/ autofit（列幅オートフィット #1499）/ gesture（マウスジェスチャ #1436）/ group_focus（グループ見出しへのフォーカス #1292）/ label_layout / rubber_band（矩形選択 #838）/ scroll_markers・search_highlight（インクリメンタルサーチの一致表示 #2294）を分割） |
-| `columns.rs`            | 列レジストリ（`ColumnDef` テーブル）。列種・行の描画属性の拡張基盤。詳細: [`development/columns_and_roles.md`](development/columns_and_roles.md) |
-| `controller.rs`         | 入力イベント・状態制御                                     |
-| `layouter.rs`           | 行・列のレイアウト計算（`layouter/grid_groups.rs` はグリッド表示にグループ見出しを挟むときの縦方向の幾何 #1291） |
-| `selection_manager.rs`  | 複数選択・選択状態の管理                                   |
-| `thumbnail_cache.rs`    | ビュー側サムネイルの LRU キャッシュ（#534）                |
-| `clipboard.rs`          | クリップボードへのコピー/切り取りと貼り付け（#872-874。`clipboard/` に file_group / path_text を分割） |
-| `drag_source.rs` / `external_drop_target.rs` | NextFiler → 外部/別ペインのドラッグ（#589 / #590）と、OLE 経由で届くドロップ（#588。受ける面はアイテムビューとタブバー #1730 の 2 種） |
-| `virtual_data_object.rs`| クラウド/アーカイブ FS から外部アプリへの遅延レンダリングドラッグ（#597。エントリ列の収集は `virtual_data_object/collect.rs` が背景スレッドで行う, #1521） |
-| `shell_binding.rs`      | 選択ローカルパス群からシェル製 COM オブジェクト（`IDataObject` / `IContextMenu`）を得る共有ヘルパー |
-| `shell_context_menu.rs` | シェルのコンテキストメニュー統合（#797）                   |
-| `file_colors.rs`        | 拡張子別の色分け・隠しファイルの淡色表示（#865）・偽装名の警告色（#1372） |
-| `overlay_badges.rs` / `tag_badges.rs` | アイテム状態オーバーレイ（#479）とファイルタグ（#641 / #1317）の色解決と行への反映 |
+| `item_list_view.rs`     | `ItemListView` itself. Owner-draw rendering of both list and tree modes (split under `item_list_view/` into renderer / input / dnd / inline_edit / node_ops / placeholder / ports / selection_ops / view_ops, and also accessible (MSAA #802) / uia (UI Automation #1223) / auto_hide (automatic hiding of columns by width #1422) / autofit (column width autofit #1499) / gesture (mouse gestures #1436) / group_focus (focus on group headings #1292) / label_layout / rubber_band (rectangle selection #838) / scroll_markers and search_highlight (display of incremental search matches #2294)) |
+| `columns.rs`            | The column registry (the `ColumnDef` table). The extension foundation for column kinds and row drawing attributes. Details: [`development/columns_and_roles.md`](development/columns_and_roles.md) |
+| `controller.rs`         | Input events and state control                             |
+| `layouter.rs`           | Row and column layout computation (`layouter/grid_groups.rs` is the vertical geometry when group headings are inserted into the grid display #1291) |
+| `selection_manager.rs`  | Multiple selection and management of the selection state   |
+| `thumbnail_cache.rs`    | The LRU cache of view-side thumbnails (#534)               |
+| `clipboard.rs`          | Copy/cut to and paste from the clipboard (#872-874. Split into file_group / path_text under `clipboard/`) |
+| `drag_source.rs` / `external_drop_target.rs` | Dragging from NextFiler to the outside / another pane (#589 / #590), and drops arriving through OLE (#588. The receiving surfaces are two kinds: the item view and the tab bar #1730) |
+| `virtual_data_object.rs`| Delayed-rendering drag from cloud/archive file systems to external apps (#597. Gathering the sequence of entries is done by `virtual_data_object/collect.rs` on a background thread, #1521) |
+| `shell_binding.rs`      | Shared helper that obtains shell-made COM objects (`IDataObject` / `IContextMenu`) from the selected local paths |
+| `shell_context_menu.rs` | Integration of the shell context menu (#797)               |
+| `file_colors.rs`        | Coloring by extension, dim display of hidden files (#865), and the warning color of deceptive names (#1372) |
+| `overlay_badges.rs` / `tag_badges.rs` | Resolving the colors of item state overlays (#479) and file tags (#641 / #1317) and reflecting them in rows |
 
 #### panels/
-| モジュール              | 責務                                                       |
+| Module                  | Responsibility                                             |
 | ----------------------- | ---------------------------------------------------------- |
-| `address_bar_panel.rs`  | アドレスバーを内包するサイドバー Panel                     |
-| `tree_view_panel.rs`    | ツリービューを内包するサイドバー Panel                     |
+| `address_bar_panel.rs`  | The sidebar Panel that contains the address bar            |
+| `tree_view_panel.rs`    | The sidebar Panel that contains the tree view              |
 
 #### dialogs/
-| モジュール                                            | 責務                                               |
+| Module                                                | Responsibility                                     |
 | ----------------------------------------------------- | -------------------------------------------------- |
-| `dialog_helper.rs` / `control_builder.rs` / `dialog_theme.rs` / `handler.rs` / `service.rs` / `layout_constants.rs` / `modal_parent.rs` | ダイアログ共通基盤（センタリング・コントロール生成・テーマ適用・共通処理・入れ子のモーダルが押さえる親の無効化） |
-| `file_operation_dialog.rs`                            | コピー/移動/削除時のパス入力ダイアログ             |
-| `file_progress_dialog.rs`                             | ファイル操作の進捗ダイアログ                       |
-| `delete_confirm_dialog.rs` / `overwrite_confirm_dialog.rs` | 削除/上書きの確認ダイアログ                   |
-| `batch_rename_dialog.rs`                              | 一括リネームダイアログ（#935）                     |
-| `folder_compare_dialog.rs` / `sync_preview_dialog.rs` | フォルダー比較の条件指定（#861）と同期差分のプレビュー（#940） |
-| `property_dialog.rs`                                  | ファイルプロパティ表示ダイアログ。詳細: [`specs/ui/dialogs/properties.md`](specs/ui/dialogs/properties.md) |
-| `timestamp_dialog.rs`                                 | タイムスタンプ変更ダイアログ。詳細: [`specs/ui/dialogs/properties.md`](specs/ui/dialogs/properties.md) |
-| `settings_dialog.rs` (`settings_dialog/`)             | 設定ダイアログ。カテゴリは `settings_dialog/category.rs` の `CATEGORIES` が正典で、各パネルは `settings_dialog/category/panel_*.rs`（主なもの: 外観/表示/ビューアー/フォント/言語/テーマ/ブックマーク/クラウド/Google Drive/Box/キー割当/ファイル操作/検証/監視）。カテゴリの足し方は `category.rs` 冒頭を参照 |
-| `auth_dialog.rs`                                      | OAuth 認証ダイアログ                               |
-| `cloud_connections_dialog.rs` / `cloud_connection_edit_dialog.rs` | クラウド接続の一覧・編集                |
-| `sharepoint_site_dialog.rs`                           | SharePoint サイト入力ダイアログ                    |
-| `smb_connect_dialog.rs` / `smb_connections_dialog.rs` | SMB 接続入力・一覧ダイアログ                       |
-| `sftp_connect_dialog.rs` / `ftp_connect_dialog.rs` / `webdav_connect_dialog.rs` | SFTP / FTP / WebDAV の接続入力ダイアログ |
-| `registered_folder_dialog.rs`                         | 登録フォルダー（ブックマーク）編集ダイアログ       |
-| `s3_connect_dialog.rs` / `seafile_connect_dialog.rs` / `mega_connect_dialog.rs` | S3（#407）/ Seafile（#2537）/ MEGA（#2536）の接続入力ダイアログ |
-| `connections_dialog.rs` / `connect_flow.rs`          | 接続型 FS の保存済み接続の管理ダイアログ（#1329）と、接続確立フロー（SFTP / FTP / WebDAV / S3 / Seafile / MEGA 共通） |
-| `archive_password_dialog.rs`                          | 暗号化書庫のパスワード入力ダイアログ（#1397）      |
-| `bulk_create_dialog.rs` / `text_convert_dialog.rs`    | ファイル一括作成（#2678）と、文字コード・改行コード一括変換（#1369）のダイアログ |
-| `checksum_create_dialog.rs` / `checksum_verify_dialog.rs` / `file_verify_dialog.rs` | チェックサムファイルの作成オプションと検証結果（#1391）、ファイル検証の結果（#643 / #1240） |
-| `duplicate_options_dialog.rs` / `duplicate_dialog.rs` | 重複ファイル検索の走査前オプション（#1466）と結果（#879） |
-| `exclude_pattern_dialog.rs` / `export_list_dialog.rs` / `file_type_summary_dialog.rs` | 除外してコピー / 移動の除外パターン入力（#1406）、一覧の CSV/TSV エクスポートのオプション（#1366）、ファイルタイプサマリー（#1467） |
-| `finish_action_countdown_dialog.rs`                   | ジョブ完了時アクションのカウントダウン（#1460）    |
-| `job_list_dialog.rs` / `notification_history_dialog.rs` / `undo_history_dialog.rs` / `transfer_report_dialog.rs` | ジョブ一覧（#2019）、通知履歴（#1411）、取り消し履歴（#1463）、転送で運ばれなかった項目の一覧（#1904） |
-| `operation_log_dialog.rs` | 操作ログの画面（#1449）。検索・詳細・エクスポートを持つモーダル。入口はツールメニューとコマンド `operation-log` |
-| `keybinding_edit_dialog.rs` / `launch_rule_edit_dialog.rs` / `user_command_edit_dialog.rs` | 設定パネルから開く 1 件の追加・編集——キー割当（#1409）、起動の振り分け（#1384 / #1358）、ユーザー定義外部コマンド（#867） |
-| `tag_manage_dialog.rs` / `tag_rules_dialog.rs`        | タグの管理（作成・改名・色変更・削除）とタグの自動付与ルールの編集（#641 / #1317 / #1455） |
-| `about_dialog.rs` / `shortcut_help_dialog.rs`         | バージョン情報（#1183）とキーボードショートカット一覧（チートシート、#906、`F1`） |
-| `path_completion_popup.rs` / `settings_transfer.rs`   | 入力欄の直下に出すサブフォルダー補完の候補リスト（#2317）と、設定一式の書き出し / 読み込みの操作フロー（#1504） |
+| `dialog_helper.rs` / `control_builder.rs` / `dialog_theme.rs` / `handler.rs` / `service.rs` / `layout_constants.rs` / `modal_parent.rs` | The common dialog foundation (centering, creating controls, applying the theme, shared handling, and disabling the parent that a nested modal holds down) |
+| `file_operation_dialog.rs`                            | The path input dialog for copy/move/delete         |
+| `file_progress_dialog.rs`                             | The progress dialog of file operations             |
+| `delete_confirm_dialog.rs` / `overwrite_confirm_dialog.rs` | Confirmation dialogs for delete/overwrite     |
+| `batch_rename_dialog.rs`                              | The batch rename dialog (#935)                     |
+| `folder_compare_dialog.rs` / `sync_preview_dialog.rs` | Specifying the conditions of folder comparison (#861) and previewing sync differences (#940) |
+| `property_dialog.rs`                                  | The dialog that displays file properties. Details: [`specs/ui/dialogs/properties.md`](specs/ui/dialogs/properties.md) |
+| `timestamp_dialog.rs`                                 | The dialog for changing timestamps. Details: [`specs/ui/dialogs/properties.md`](specs/ui/dialogs/properties.md) |
+| `settings_dialog.rs` (`settings_dialog/`)             | The settings dialog. The categories are canonically defined by `CATEGORIES` in `settings_dialog/category.rs`, and each panel is `settings_dialog/category/panel_*.rs` (the main ones: Appearance / View / Viewer / Font / Language / Theme / Bookmarks / Network / Google Drive / Box / Key bindings / File operations / Verification / Auto Update). For how to add a category, see the top of `category.rs` |
+| `auth_dialog.rs`                                      | The OAuth authentication dialog                    |
+| `cloud_connections_dialog.rs` / `cloud_connection_edit_dialog.rs` | List and editing of cloud connections  |
+| `sharepoint_site_dialog.rs`                           | The SharePoint site input dialog                   |
+| `smb_connect_dialog.rs` / `smb_connections_dialog.rs` | SMB connection input and list dialogs              |
+| `sftp_connect_dialog.rs` / `ftp_connect_dialog.rs` / `webdav_connect_dialog.rs` | Connection input dialogs of SFTP / FTP / WebDAV |
+| `registered_folder_dialog.rs`                         | The dialog for editing bookmarks                   |
+| `s3_connect_dialog.rs` / `seafile_connect_dialog.rs` / `mega_connect_dialog.rs` | Connection input dialogs of S3 (#407) / Seafile (#2537) / MEGA (#2536) |
+| `connections_dialog.rs` / `connect_flow.rs`          | The dialog that manages the saved connections of connection file systems (#1329), and the connection establishing flow (common to SFTP / FTP / WebDAV / S3 / Seafile / MEGA) |
+| `archive_password_dialog.rs`                          | The password input dialog for encrypted archives (#1397) |
+| `bulk_create_dialog.rs` / `text_convert_dialog.rs`    | Dialogs for bulk file creation (#2678) and bulk conversion of character encoding / line endings (#1369) |
+| `checksum_create_dialog.rs` / `checksum_verify_dialog.rs` / `file_verify_dialog.rs` | The creation options and verification results of checksum files (#1391), and the results of file verification (#643 / #1240) |
+| `duplicate_options_dialog.rs` / `duplicate_dialog.rs` | The pre-walk options of duplicate file search (#1466) and its results (#879) |
+| `exclude_pattern_dialog.rs` / `export_list_dialog.rs` / `file_type_summary_dialog.rs` | Input of the exclusion patterns for copy / move with exclusions (#1406), the options of the CSV/TSV export of the list (#1366), and the file type summary (#1467) |
+| `finish_action_countdown_dialog.rs`                   | The countdown of the action on job completion (#1460) |
+| `job_list_dialog.rs` / `notification_history_dialog.rs` / `undo_history_dialog.rs` / `transfer_report_dialog.rs` | The job list (#2019), notification history (#1411), undo history (#1463), and the list of items a transfer did not carry (#1904) |
+| `operation_log_dialog.rs` | The operation log screen (#1449). A modal with search, details and export. Its entries are the Tools menu and the command `operation-log` |
+| `keybinding_edit_dialog.rs` / `launch_rule_edit_dialog.rs` / `user_command_edit_dialog.rs` | Adding and editing one entry, opened from a settings panel—key bindings (#1409), launch dispatch (#1384 / #1358), and user-defined external commands (#867) |
+| `tag_manage_dialog.rs` / `tag_rules_dialog.rs`        | Managing tags (create, rename, change color, delete) and editing the automatic tag assignment rules (#641 / #1317 / #1455) |
+| `about_dialog.rs` / `shortcut_help_dialog.rs`         | About (#1183) and the list of keyboard shortcuts (cheat sheet, #906, `F1`) |
+| `path_completion_popup.rs` / `settings_transfer.rs`   | The candidate list of subfolder completion shown directly under the input field (#2317), and the operation flow of exporting / importing the whole settings (#1504) |
 
 #### keyboard/
 
-キー割り当ての正典は `binding.rs` の `BINDINGS` テーブル（#878）。キー一覧と操作の対応は
-[`specs/operations/keyboard.md`](specs/operations/keyboard.md) を参照。
+The canonical source of the key bindings is the `BINDINGS` table in `binding.rs` (#878). For the correspondence between keys and operations, see
+[`specs/operations/keyboard.md`](specs/operations/keyboard.md).
 
-| モジュール       | 責務                                       |
+| Module           | Responsibility                             |
 | ---------------- | ------------------------------------------ |
-| `binding.rs`     | 既定のキー束縛テーブル `BINDINGS`（#878）。`binding/parse.rs` が設定の chord 文字列を解釈し、`binding/merge.rs` が `[keybindings]` を重ねて実効束縛表を作る（#41）。`binding/keymap_draft.rs` はキーバインド編集パネル（#1409）の編集状態を持つ Win32 非依存のモデル |
-| `handler.rs`     | キーイベントハンドラー（エントリーポイント） |
-| `handlers/`      | フォーカス対象別ハンドラー（global / list_view / tree_view / address_bar / command_input / filter_input / preview） |
-| `key_mapping.rs` | キーコード→定数名マッピング                |
-| `constants.rs`   | キーコード定数                             |
-| `navigation.rs`  | ナビゲーション系キー処理                   |
-| `search.rs`      | インクリメンタルサーチ                     |
-| `tab_ops.rs`     | タブ操作系キー処理                         |
-| `cheat_sheet.rs` | ショートカット一覧（チートシート）の内容モデル（#906）。実効束縛表ほか 3 つの出どころから「カテゴリ → 行」を組む、Win32 に触れない純粋なデータ生成 |
-| `global_hotkey.rs` | グローバルホットキー（#1441）の chord の解釈・検証と、Win32 の 2 つの表現との変換（`[keybindings]` と同じパーサ・予約述語で受け付ける集合を決め、`Ctrl` か `Alt` を含むことを要求する） |
+| `binding.rs`     | The default key binding table `BINDINGS` (#878). `binding/parse.rs` interprets the chord strings of the settings, and `binding/merge.rs` layers `[keybindings]` on top to build the effective binding table (#41). `binding/keymap_draft.rs` is a Win32-independent model holding the editing state of the key bindings editing panel (#1409) |
+| `handler.rs`     | The key event handler (entry point)        |
+| `handlers/`      | Handlers per focus target (global / list_view / tree_view / address_bar / command_input / filter_input / preview) |
+| `key_mapping.rs` | Mapping from key codes to constant names   |
+| `constants.rs`   | Key code constants                         |
+| `navigation.rs`  | Navigation key handling                    |
+| `search.rs`      | Incremental search                         |
+| `tab_ops.rs`     | Tab operation key handling                 |
+| `cheat_sheet.rs` | The content model of the list of shortcuts (cheat sheet) (#906). Pure data generation that does not touch Win32, building "category → rows" from three sources including the effective binding table |
+| `global_hotkey.rs` | Interpreting and validating the chord of the global hotkey (#1441), and converting to and from the two Win32 representations (the set it accepts is decided with the same parser and reservation predicate as `[keybindings]`, and it requires `Ctrl` or `Alt` to be included) |
 
-#### command_handler/ サブモジュール
-| モジュール      | 責務                         |
+#### command_handler/ submodules
+| Module          | Responsibility               |
 | --------------- | ---------------------------- |
-| `navigation.rs`        | ナビゲーション系コマンド処理 |
-| `file_ops.rs`          | ファイル操作系コマンド処理   |
-| `view.rs`              | 表示系コマンド処理           |
-| `control.rs`           | アプリ制御系コマンド処理     |
-| `network.rs`           | ネットワーク/クラウド接続系コマンド処理 |
-| `auth_orchestrator.rs` | OAuth 認証フローのオーケストレーション |
-| `tests.rs`             | コマンドハンドラーのテスト     |
+| `navigation.rs`        | Navigation command handling |
+| `file_ops.rs`          | File operation command handling |
+| `view.rs`              | View command handling       |
+| `control.rs`           | Application control command handling |
+| `network.rs`           | Network/cloud connection command handling |
+| `auth_orchestrator.rs` | Orchestrating the OAuth authentication flow |
+| `tests.rs`             | Tests of the command handler |
 
-#### その他
-| モジュール            | 責務                         |
+#### Others
+| Module                | Responsibility               |
 | --------------------- | ---------------------------- |
-| `command_handler.rs`    | コマンドハンドラー本体         |
-| `command_registry.rs`   | コマンドの単一レジストリ（#876）。メニューバーとコマンドバーが同じ定義を参照する |
-| `location_alias_sources.rs` | フォルダーエイリアス展開（#1461）の供給元 `AppAliasSources`。登録フォルダー（確定 1 回ぶんの写し）・既知フォルダー（`FOLDERID_Profile` 等。存在は確かめない）・ボリューム列挙（`infrastructure::volume_labels`）を `application::location_alias::AliasSources` の形で渡す。アドレス欄の Enter・移動先ダイアログ・宛先ダイアログ（#2706）・パス補完の親の解決が共用する |
-| `breadcrumb.rs`         | `VirtualPath` をクリック可能な階層セグメントの列へ落とす（#676）。シェブロンのフライアウト項目（子フォルダー）の生成も持つ（#825） |
-| `key_event_filter.rs`   | キーイベントのフィルター処理 |
-| `keyboard_handler.rs`   | キーボードハンドラー統合       |
-| `accessibility.rs`      | 支援技術（スクリーンリーダー）へコントロールの名前を出す共通処理（#802）。`accessibility/bar.rs` は自前描画バーの項目を公開する共通プロバイダー（#1222） |
-| `motion.rs`             | Fluent モーション（#682）。ホバー等の状態変化を短いフェードで繋ぐ。`motion/window_fade.rs` は窓ごと再描画する自前描画コントロール向けの配線 |
-| `command_registry/`     | `command_registry.rs` の下位。`user_entries.rs` はユーザー定義コマンドのエイリアス層（#1344） |
-| `theme.rs`              | テーマ管理（配色）。`theme/color_tokens.rs` に Fluent カラートークン、`theme/typography.rs` に Windows 11 タイプランプを分割。詳細: [`specs/ui/theme.md`](specs/ui/theme.md) |
-| `dark_mode.rs`          | ダークモードの判定・適用。詳細: [`specs/ui/theme.md`](specs/ui/theme.md) |
-| `icon_helper.rs`        | ファイルアイコン取得・アプリアイコン（#2193） |
-| `image_loader.rs`       | SVG/画像のロードと描画       |
-| `glyph_icon.rs`         | Segoe Fluent Icons のグリフと独自アイコン（SVG、#2607）を `HICON` へ描画する |
-| `gdiplus.rs`            | GDI+ による角丸のアンチエイリアス描画（#675） |
-| `glass_buffer.rs`       | Mica 延長フレーム上の子ウィンドウ描画用 32bpp DIB バックバッファ（#822） |
-| `paint.rs`              | GDI の半透明合成ヘルパー（`FillRect` では塗れない半透明を `AlphaBlend` で乗せる。#838 / #1429） |
-| `text_draw.rs`          | `DrawTextW` の共通ラッパー（空文字列で落ちる問題への対処、#1073） |
-| `text_ellipsis.rs`      | 拡張子を残した中間省略（`DT_*` に無いので自前で組み立てる、#1470 / #1554） |
-| `error_notification.rs` | エラー通知の表示             |
-| `utils.rs`              | プレゼンテーション層ユーティリティ |
-| `constants.rs`          | 定数定義（レイアウト・タイマー等） |
+| `command_handler.rs`    | The command handler itself   |
+| `command_registry.rs`   | The single registry of commands (#876). The menu bar and the command bar refer to the same definition |
+| `location_alias_sources.rs` | `AppAliasSources`, the supplier for folder alias expansion (#1461). It passes bookmarks (a copy for one commit), known folders (`FOLDERID_Profile` etc.; existence is not checked), and volume enumeration (`infrastructure::volume_labels`) in the form of `application::location_alias::AliasSources`. Shared by Enter in the address bar, the move-destination dialog, the destination dialog (#2706), and resolving the parent in path completion |
+| `breadcrumb.rs`         | Breaks a `VirtualPath` down into a sequence of clickable hierarchy segments (#676). It also generates the chevron flyout items (child folders) (#825) |
+| `key_event_filter.rs`   | Filtering of key events      |
+| `keyboard_handler.rs`   | Integration of keyboard handlers |
+| `accessibility.rs`      | Common handling that exposes control names to assistive technology (screen readers) (#802). `accessibility/bar.rs` is the common provider that exposes the items of owner-draw bars (#1222) |
+| `motion.rs`             | Fluent motion (#682). Connects state changes such as hover with a short fade. `motion/window_fade.rs` is the wiring for owner-draw controls that repaint the whole window |
+| `command_registry/`     | Beneath `command_registry.rs`. `user_entries.rs` is the alias layer of user-defined commands (#1344) |
+| `theme.rs`              | Theme management (colors). Split into the Fluent color tokens in `theme/color_tokens.rs` and the Windows 11 type ramp in `theme/typography.rs`. Details: [`specs/ui/theme.md`](specs/ui/theme.md) |
+| `dark_mode.rs`          | Detecting and applying dark mode. Details: [`specs/ui/theme.md`](specs/ui/theme.md) |
+| `icon_helper.rs`        | Getting file icons and the app icon (#2193) |
+| `image_loader.rs`       | Loading and drawing SVGs / images |
+| `glyph_icon.rs`         | Renders Segoe Fluent Icons glyphs and custom icons (SVG, #2607) to an `HICON` |
+| `gdiplus.rs`            | Antialiased rounded-corner drawing with GDI+ (#675) |
+| `glass_buffer.rs`       | The 32bpp DIB back buffer for drawing child windows on the Mica extended frame (#822) |
+| `paint.rs`              | GDI helpers for translucent compositing (lays down with `AlphaBlend` the translucency that `FillRect` cannot paint. #838 / #1429) |
+| `text_draw.rs`          | Common wrapper of `DrawTextW` (the workaround for the crash on an empty string, #1073) |
+| `text_ellipsis.rs`      | Middle ellipsis that keeps the extension (built by hand because `DT_*` has none, #1470 / #1554) |
+| `error_notification.rs` | Displaying error notifications |
+| `utils.rs`              | Presentation layer utilities |
+| `constants.rs`          | Constant definitions (layout, timers, etc.) |
 
 ---
 
-## 4. 依存ルール
+## 4. Dependency Rules
 
 ```
 ┌─────────────────────────────────────────────────────────────┐
@@ -1056,84 +1055,84 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 │    (Win32 API, UI Components)                               │
 ├─────────────────────────────────────────────────────────────┤
 │                      Application                             │
-│    (ユースケース実装)                                          │
+│    (use case implementation)                                  │
 ├─────────────────────────────────────────────────────────────┤
 │                        Domain                                │
-│    (純粋 Rust, 外部依存なし)                                    │
+│    (pure Rust, no external dependencies)                       │
 ├─────────────────────────────────────────────────────────────┤
 │                     Infrastructure                           │
-│    (Win32 API, ファイルシステム, 設定ファイル)                    │
+│    (Win32 API, file system, configuration files)                 │
 └─────────────────────────────────────────────────────────────┘
 
-依存方向: 上 → 下 （上位層は下位層に依存可能）
-例外: Infrastructure 層は Domain 層のトレイトを実装するため、Domain 層に依存
+Dependency direction: top → bottom (an upper layer may depend on a lower layer)
+Exception: the Infrastructure layer implements traits of the Domain layer, so it depends on the Domain layer
 ```
 
-### 依存の原則
+### Principles of dependency
 
-1. **Domain 層は他のどの層にも依存しない** — Application / Infrastructure / Presentation を
-   `use` せず、`windows` クレート（Win32 API）にも触れない。ただし外部クレートを一切使わない
-   わけではなく、シリアライズやエラー定義などプラットフォーム非依存のものは使う
-   （`serde` / `thiserror` / `chrono` / `regex` / `url` / `log` 等。テストコードでは `toml` / `serde_json` も使う）
-2. **Application 層は原則として Domain 層のトレイト越しに動く** — 具象の `FileSystem` 実装は
-   `Arc<dyn FileSystem>` として受け取り、実装型を知らない
-3. **Infrastructure 層は Domain 層のトレイトを実装**
-4. **Presentation 層は Application 層と Infrastructure 層を組み合わせて使用**
+1. **The Domain layer depends on no other layer** — it does not
+   `use` Application / Infrastructure / Presentation, and does not touch the `windows` crate (the Win32 API) either. That does not mean it uses no external
+   crates at all: it does use platform-independent ones, for serialization and error definitions
+   (`serde` / `thiserror` / `chrono` / `regex` / `url` / `log`, etc. Test code also uses `toml` / `serde_json`)
+2. **The Application layer, as a rule, works through the traits of the Domain layer** — it receives a concrete `FileSystem` implementation
+   as `Arc<dyn FileSystem>` and does not know the implementing type
+3. **The Infrastructure layer implements the traits of the Domain layer**
+4. **The Presentation layer uses the Application layer and the Infrastructure layer in combination**
 
-#### 原則 2 の例外（意図された依存）
+#### Exceptions to Principle 2 (Intended Dependencies)
 
-Application 層のうち、**FS の生成・配線や OS 機能の実行そのものを担う箇所**は具象型を知る必要が
-あるため、Infrastructure 層へ意図的に依存している。以下がテストコードを除いた**全 14 モジュール**
-（`src/application/` 内で `crate::infrastructure` を参照する production code の実測）。
+Among the Application layer, **the places that are themselves responsible for creating and wiring file systems or for executing OS functions** need to know
+concrete types, so they depend on the Infrastructure layer intentionally. Below are **all 14 modules**, test code excluded
+(measured from the production code in `src/application/` that references `crate::infrastructure`).
 
-| 依存元                                     | 依存先と理由                                                        |
+| Dependent                                  | Dependency and reason                                               |
 | ------------------------------------------ | ------------------------------------------------------------------- |
-| `navigator/scheme_provider.rs` / `navigator/scheme_registry.rs` | 各スキームの `FileSystem` を**構築する**のが仕事のため、具象 FS 型と疑似ルートのパス定数を参照する |
-| `navigator/filesystem_router.rs` / `navigator.rs` | SFTP/FTP/WebDAV/S3/Seafile/MEGA の接続ホルダー型（`SftpConnections` 等）を受け取る。`navigator.rs` は加えて、タブが何も掴んでいない状態の埋め草 FS（`unresolved_filesystem::UnresolvedFileSystem`、#1802）を使い、列挙の前にネットワーク共有の到達性を `network_reachability::unreachable_host` へ問う（#1376。DNS・TCP・MPR の I/O を伴うのでワーカー上の `list_for_request` からだけ呼ぶ。テストは thread_local の差し替えで判定を固定する） |
-| `navigator/ancestry.rs`                    | 疑似ルートのパス定数（`CLOUD_ROOT_PATH` 等）で祖先チェーンの断絶を埋める |
-| `navigator/item_location.rs`               | 疑似ルートのパス定数（`PINNED_ROOT_PATH` / `synced_folders_filesystem::SYNCED_ROOT_PATH`）で合成一覧かを判定する |
-| `job_manager.rs`                           | ワーカースレッドの COM 初期化（`ComScope`）                          |
-| `job_manager/jobs.rs`                      | ジョブ本体が OS 機能を直接呼ぶ箇所（`shell_new::create_from_template` / `shortcut::create_shortcut`）と、メタデータ条件の値を読む本番の読み取り器（`item_metadata::MetadataResolver`。条件付き操作・降下の展開・フォルダーサイズの絞り込みへ渡す、#2577 / #1984）と、Shell 名前空間の再帰で実フォルダーを指さない項目（PC・ネットワーク等）へ降りないための判定（`shell_filesystem::shell_location_is_filesystem`、#2298）と、フォルダーサイズの記録に使う直接 stat（`local_filesystem::query::direct_modified`。一覧に載る mtime は NTFS で中身の変化に追随しない、#2327）と、ディスク使用量の計算が使う占有の取得（`local_filesystem::query::file_allocation`。列挙の AllocationSize は WOF 圧縮・ハードリンクで誤る、#1481）と、一覧のエクスポートが一時ファイルを直接書く箇所のアクセス拒否の写し（`local_filesystem::write_denied::admin_required_or`、一時ファイルの作成は `temp_file_denied_or`。昇格できない書き込みを専用の文言で伝える、#2343 / #2725） |
-| `job_manager/scheduler.rs`                 | 資源キーの同一性判定（`path_identity::same_wide`。ボリューム GUID と `\\server\share` は大文字小文字を区別せずに比べる Win32 の序数比較）。#1475 |
-| `item_model.rs`                            | アイコン未解決時のプレースホルダー索引（`system_icon::placeholder_icon_index`）と、行の同一性判定（`path_identity`。検索結果のパスをキーにした差分で、Everything 経路の行と監視イベントの綴りの大小違いを同じ行とみなす、#2250） |
-| `smb_connection_service.rs`                | SMB 接続の実行（`SmbConnectionManager`）と接続情報の永続化           |
-| `archive_encoding.rs`                      | ZIP エントリ名の既定コードページ（`code_page::CP_UTF8`。閲覧側・展開側と同じ 1 つの定数を共有する）と、書庫の同一性判定（`path_identity`。Windows の序数・大文字小文字非区別の比較が Win32 の呼び出し）。#1283 / #1502 |
-| `archive_password.rs`                      | 書庫の同一性判定（`path_identity`）。暗号化書庫の鍵を書庫 1 つ単位で引くキーが `archive_encoding.rs` と同じ規則である必要があるため、同じ比較器を共有する。ネストした書庫の一時パスは `identity_for` で同一性へ読み替える（別名、#1972）——展開ジョブとコピー／移動ジョブが共用する `JobArchivePassword` もこれで引く（#2187）。#1397 |
-| `subtree_mask.rs`                         | ジョブ側のマスク照合でメタデータ条件を読む前に、シェルで指せない異常名を除く判定（`win32_path::has_shell_unaddressable_component`。末尾ピリオド等の名前をプロパティストアへ渡すと正規化で別物を読む——検索 FS の `metadata_matches` と同じ規則）。値の読み取りそのものは `RoleResolver` の注入で、本番の `MetadataResolver` はジョブ（`jobs.rs`）が渡す。#2577 |
+| `navigator/scheme_provider.rs` / `navigator/scheme_registry.rs` | Their job is to **construct** the `FileSystem` of each scheme, so they refer to the concrete FS types and to the path constants of the pseudo roots |
+| `navigator/filesystem_router.rs` / `navigator.rs` | They receive the connection holder types of SFTP/FTP/WebDAV/S3/Seafile/MEGA (`SftpConnections` etc.). In addition, `navigator.rs` uses the filler FS for the state where a tab holds nothing (`unresolved_filesystem::UnresolvedFileSystem`, #1802), and before enumerating it asks `network_reachability::unreachable_host` about the reachability of the network share (#1376. It involves DNS, TCP and MPR I/O, so it is called only from `list_for_request` on the worker. Tests pin the judgment by swapping a thread_local) |
+| `navigator/ancestry.rs`                    | Fills a break in the ancestor chain with the path constants of the pseudo roots (`CLOUD_ROOT_PATH` etc.) |
+| `navigator/item_location.rs`               | Decides whether a list is synthetic by the path constants of the pseudo roots (`PINNED_ROOT_PATH` / `synced_folders_filesystem::SYNCED_ROOT_PATH`) |
+| `job_manager.rs`                           | COM initialization of the worker thread (`ComScope`)                 |
+| `job_manager/jobs.rs`                      | The places where a job body calls OS functions directly (`shell_new::create_from_template` / `shortcut::create_shortcut`); the production reader that reads the values of metadata conditions (`item_metadata::MetadataResolver`. Handed to conditional operations, expanding descents, and narrowing by folder size, #2577 / #1984); the judgment that keeps the recursion of the Shell namespace from descending into items that do not point at a real folder (PC, Network, etc.) (`shell_filesystem::shell_location_is_filesystem`, #2298); the direct stat used to record folder sizes (`local_filesystem::query::direct_modified`. The mtime shown in the list does not follow changes in the contents on NTFS, #2327); the acquisition of the allocation used by the disk usage computation (`local_filesystem::query::file_allocation`. The AllocationSize of enumeration is wrong with WOF compression and hard links, #1481); and the mapping of access denial at the place where the list export writes a temporary file directly (`local_filesystem::write_denied::admin_required_or`, and `temp_file_denied_or` for creating the temporary file. It reports writes that cannot be elevated with dedicated wording, #2343 / #2725) |
+| `job_manager/scheduler.rs`                 | Identity check of resource keys (`path_identity::same_wide`. A Win32 ordinal comparison that compares volume GUIDs and `\\server\share` case-insensitively). #1475 |
+| `item_model.rs`                            | The placeholder index when an icon is unresolved (`system_icon::placeholder_icon_index`), and the identity check of rows (`path_identity`. In the differencing keyed by the path of search results, it treats rows from the Everything route and watch events that differ only in the case of the spelling as the same row, #2250) |
+| `smb_connection_service.rs`                | Executing SMB connections (`SmbConnectionManager`) and persisting connection information |
+| `archive_encoding.rs`                      | The default code page of ZIP entry names (`code_page::CP_UTF8`. One constant shared with the browsing and extracting sides), and the identity check of archives (`path_identity`. Windows' ordinal, case-insensitive comparison is a Win32 call). #1283 / #1502 |
+| `archive_password.rs`                      | Identity check of archives (`path_identity`). The key for looking up the key of an encrypted archive per archive has to follow the same rule as `archive_encoding.rs`, so they share the same comparator. The temporary path of a nested archive is read as its identity through `identity_for` (an alias, #1972)—`JobArchivePassword`, shared by the extract job and the copy/move job, is looked up with this too (#2187). #1397 |
+| `subtree_mask.rs`                         | The judgment that, before the job-side mask matching reads metadata conditions, removes abnormal names that the shell cannot address (`win32_path::has_shell_unaddressable_component`. Handing a name such as one with a trailing period to the property store reads something else after normalization—the same rule as `metadata_matches` of the search FS). The reading of the values itself is by injecting a `RoleResolver`, and the production `MetadataResolver` is passed by the job (`jobs.rs`). #2577 |
 
-上記以外の Application モジュール（`batch_rename` / `folder_compare` / `folder_sync` /
-`unique_name` / `preview` / `web_open` / `roles_updater` など）は
-Domain のみに依存し、Win32 にも具象 FS にも触れないため、`MockFileSystem` だけでユニットテスト
-できる。
+The Application modules other than the above (`batch_rename` / `folder_compare` / `folder_sync` /
+`unique_name` / `preview` / `web_open` / `roles_updater`, and so on) depend
+only on Domain and touch neither Win32 nor concrete file systems, so they can be unit-tested
+with `MockFileSystem` alone.
 
-なお `grep -rl "crate::infrastructure" src/application/` は **37 ファイル**返す。うち 16 件は
-`job_manager_test/` 配下のテストコードで、残る 21 件のうち **7 件**（`preview.rs` /
+Note that `grep -rl "crate::infrastructure" src/application/` returns **37 files**.
+Of these, 16 are test code under `job_manager_test/`, and of the remaining 21 files, **7 files** (`preview.rs` /
 `roles_updater.rs` / `home_model.rs` / `jump_list.rs` / `overlay_provider.rs` / `tag_manager.rs` /
-`icon_tuning.rs`）は
-既定バックエンド実装などを指す **doc コメントのリンクだけ**でコード上の依存ではない。
-実依存は上の表の 14 モジュールがすべて。
+`icon_tuning.rs`) are
+**only doc-comment links** that point at default backend implementations and the like, and are not dependencies in code.
+The real dependencies are exactly the 14 modules in the table above.
 
-表の「依存元」は `src/application/` からの相対パスで書く。この一覧と本節の散文中の件数は
-`tests/architecture_dependency_doc_test.rs` が実参照と突き合わせており、モジュールが増減した
-まま表を直し忘れると `cargo test` が落ちる（#1544）。
+The "Dependent" column of the table is written as a path relative to `src/application/`. This list and the counts in the prose of this section are
+checked against the actual references by `tests/architecture_dependency_doc_test.rs`, so if modules are added or removed and
+the table is left unfixed, `cargo test` fails (#1544).
 
 ---
 
-## 5. 主要なデータフロー
+## 5. Main Data Flows
 
-### ファイル一覧取得
+### Getting the file list
 
-列挙は `Concurrent` レーンのジョブで実行され、結果は `ListingSink` へ**バッチで**流し込まれる
-（#533）。`list_directory` は `Vec<FileItem>` を返さず、走査の途中でキャンセルもできる。
+Enumeration runs as a job in the `Concurrent` lane, and the results are poured **in batches** into a `ListingSink`
+(#533). `list_directory` does not return a `Vec<FileItem>`, and it can be canceled in the middle of the walk.
 
-**navigator 状態（`current_path` / `current_fs` / 履歴）を確定する契機は 2 通りあり、排他である**
-（#557）。アクティブな可視タブでは `StreamingSink` が**初回バッチ**に `NavCommit` を載せ、
-`handle_list_dir_partial` が `begin_navigation()` を呼んで列挙完了を待たずに確定する
-（新規作成・貼り付け等の「現在ディレクトリ基準」の操作が、表示中のフォルダーを対象にするため）。
-このとき `streaming_listing` が立ち、完了時の `handle_list_dir_complete` は
-`early_committed` を見て `commit_navigation()` を**意図的にスキップ**する（履歴の二重 push 回避）。
-初回バッチを描画しない経路（背景タブなど）では早期確定が起きず、完了時の
-`commit_navigation()` が唯一の確定点になる。
+**There are two occasions on which the navigator state (`current_path` / `current_fs` / history) is committed, and they are mutually exclusive**
+(#557). In the active visible tab, `StreamingSink` puts a `NavCommit` on the **first batch**,
+and `handle_list_dir_partial` calls `begin_navigation()` to commit without waiting for enumeration to finish
+(because "current directory"-based operations such as create and paste target the folder being displayed).
+At this point `streaming_listing` is set, and on completion `handle_list_dir_complete` looks at
+`early_committed` and **intentionally skips** `commit_navigation()` (to avoid pushing the history twice).
+On a route that does not render the first batch (a background tab, for example), the early commit does not happen, and the
+`commit_navigation()` on completion is the only commit point.
 
 ```mermaid
 sequenceDiagram
@@ -1141,39 +1140,39 @@ sequenceDiagram
     participant Job as Application<br/>(JobManager / ListDirectoryJob)
     participant Nav as Application<br/>(Navigator / FileSystemRouter)
     participant FS as Domain<br/>(FileSystem trait)
-    participant Impl as Infrastructure<br/>(LocalFileSystem 等)
+    participant Impl as Infrastructure<br/>(LocalFileSystem etc.)
 
     UI->>Nav: prepare_set_path(path)
-    Nav->>Nav: SchemeProvider レジストリで FS を解決
-    Nav-->>UI: NavigationRequest（解決済み fs を同梱）
-    UI->>Job: 列挙ジョブを Concurrent レーンへ投入
+    Nav->>Nav: Resolve the FS with the SchemeProvider registry
+    Nav-->>UI: NavigationRequest (with the resolved fs bundled)
+    UI->>Job: Submit the enumeration job to the Concurrent lane
     Job->>FS: list_directory(path, sink, cancel)
-    FS->>Impl: 実装を呼び出し
-    Impl-->>Job: sink.push_batch(Vec<FileItem>) を 1 回以上
+    FS->>Impl: Call the implementation
+    Impl-->>Job: sink.push_batch(Vec<FileItem>) one or more times
 
-    Job-->>UI: ListDirPartial（初回バッチに NavCommit 同梱）
-    alt アクティブな可視タブ（逐次表示する）
-        UI->>Nav: begin_navigation(commit) で早期確定
-        UI->>UI: モデルを差し替え、以降のバッチは追記
+    Job-->>UI: ListDirPartial (NavCommit bundled with the first batch)
+    alt Active visible tab (displays progressively)
+        UI->>Nav: Early commit with begin_navigation(commit)
+        UI->>UI: Swap the model; later batches are appended
         Job-->>UI: ListDirComplete
-        UI->>UI: early_committed のため commit_navigation はスキップ
-    else 背景タブ等（初回バッチを描画しない）
+        UI->>UI: commit_navigation is skipped because of early_committed
+    else Background tab etc. (does not render the first batch)
         Job-->>UI: ListDirComplete
-        UI->>Nav: commit_navigation(prepared) で確定
+        UI->>Nav: Commit with commit_navigation(prepared)
     end
-    UI->>UI: 全件で最終モデルを作り直して再描画
+    UI->>UI: Rebuild the final model from all items and repaint
 ```
 
-### キーボードコマンド実行
+### Executing a keyboard command
 
-キーは `BINDINGS` テーブル（#878）でフォーカス（スコープ）とキーの組から**コマンド ID** に
-解決され、`CommandHandler::handle` を**直に呼ぶ**（#1896）。これによりメニュー・コマンドバー由来の
-コマンド（こちらは `WM_COMMAND` で届く）と**同じ** `CommandHandler` の入口へ合流する。
-`WM_COMMAND` を自窓へ送り返さないのは、受け側の腕が `GWLP_USERDATA` からもう 1 本の
-`&mut WindowState` を作り、キー処理が握っている `state` と排他参照が重なるため。
-二段ストローク（`"X K" = "コマンド"`、#1351）の 1 打目は、単打の引き当てより先に
-`KeyPrefixController` が受けて待ちに入り、2 打目で完了・取り消し・未定義のトーストのいずれかに
-なる。
+A key is resolved to a **command ID** from the pair of focus (scope) and key by the `BINDINGS` table (#878), and
+`CommandHandler::handle` is **called directly** (#1896). This makes it merge into the **same** `CommandHandler` entry as commands coming from the menu and the command bar
+(which arrive by `WM_COMMAND`).
+The reason it does not send `WM_COMMAND` back to its own window is that the receiving arm would create a second
+`&mut WindowState` from `GWLP_USERDATA`, which would overlap the exclusive reference to `state` that the key handling holds.
+The first stroke of a two-stroke binding (`"X K" = "command"`, #1351) is received by
+`KeyPrefixController` before a single-stroke lookup and goes into waiting; the second stroke ends in one of completion, cancellation, or an
+undefined-binding toast.
 
 ```mermaid
 sequenceDiagram
@@ -1184,40 +1183,40 @@ sequenceDiagram
     participant Job as job_manager.rs
 
     WndProc->>Key: handle_app_key_event(vkey)
-    alt 二段ストロークの待ち中、または 1 打目（#1351）
-        Key->>Key: KeyPrefixController が 1 打目を保持 / 2 打目で完了・取消
+    alt Waiting on a two-stroke binding, or on the first stroke (#1351)
+        Key->>Key: KeyPrefixController holds the first stroke / completes or cancels on the second
     end
-    Key->>Key: BINDINGS でスコープ+キー → コマンド ID を解決
-    Key->>Handler: CommandHandler::handle(コマンド ID) を直呼び（#1896）
-    Handler->>State: 状態取得（選択ファイル等）
-    Handler->>Job: ジョブ投入（request_* / submit）
-    Job-->>State: 完了を AppMessage で通知し UI 更新
+    Key->>Key: Resolve scope + key → command ID with BINDINGS
+    Key->>Handler: Call CommandHandler::handle(command ID) directly (#1896)
+    Handler->>State: Get state (selected files, etc.)
+    Handler->>Job: Submit a job (request_* / submit)
+    Job-->>State: Notify completion with AppMessage and update the UI
 ```
 
-> Enter / Backspace / Tab / Esc と `/` `:` `S`（Omnibar 起動）は、フォーカス文脈による
-> カスケードが必要なため束縛テーブルには載せず、`dispatch` の特殊段で先に処理される。
+> Enter / Backspace / Tab / Esc and `/` `:` `S` (starting the Omnibar) need a cascade
+> by focus context, so they are not in the binding table and are handled first in a special stage of `dispatch`.
 
 ---
 
-## 6. テスト戦略
+## 6. Test Strategy
 
-テスト方針・テスト種別・テスト関連ファイルについては [開発者ガイド](development/guide.md) を参照してください。
-
----
-
-## 7. 追加リソース
-
-- [概要](README.md) - プロジェクト概要・ビルド手順
-- [機能仕様](specs/features.md) - ファイルシステム対応・実行モデル等
-- [UI仕様](specs/ui/components.md) - ウィンドウ構成・コンポーネント仕様
-- [コマンド仕様](specs/operations/commands.md) - 各コマンドの意味・動作仕様
-- [キーバインド](specs/operations/keyboard.md) - キーボードショートカット一覧
-- [開発者ガイド](development/guide.md) - コーディング規約・テスト戦略
-- [TODO](development/todo.md) - 未実装機能一覧
+For the test policy, test categories and test-related files, see the [Developer Guide](development/guide.md).
 
 ---
 
-## 8. 現状 (Current Status)
+## 7. Additional Resources
 
-*   **TODO/FIXME**: 未配線処理を示す `TODO` コメントは 0 件（最後の 1 件だったツリーの属性変更は #1620 で配線済み。タイムスタンプ変更は #1527）。`FIXME` も 0 件。
-*   **モジュール構成**: 全てのモジュールは `mod.rs` を使用しない新しいスタイルに移行済みです。
+- [Overview](README.md) - Project overview and build steps
+- [Feature Specification](specs/features.md) - File system support, execution model, etc.
+- [UI Specification](specs/ui/components.md) - Window structure and component specifications
+- [Command Specification](specs/operations/commands.md) - Meaning and behavior of each command
+- [Key Bindings](specs/operations/keyboard.md) - List of keyboard shortcuts
+- [Developer Guide](development/guide.md) - Coding conventions and test strategy
+- [TODO](development/todo.md) - List of unimplemented features
+
+---
+
+## 8. Current Status
+
+*   **TODO/FIXME**: There are 0 `TODO` comments indicating unwired handling (the last one, attribute changes in the tree, was wired in #1620; timestamp changes are #1527). There are also 0 `FIXME`s.
+*   **Module structure**: All modules have been migrated to the newer style that does not use `mod.rs`.

@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 const NEEDLE: &str = "crate::infrastructure";
 
 /// 一覧が置かれている節の見出し。
-const SECTION_HEADING: &str = "#### 原則 2 の例外（意図された依存）";
+const SECTION_HEADING: &str = "#### Exceptions to Principle 2 (Intended Dependencies)";
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -275,7 +275,7 @@ fn read_document() -> Documented {
     );
 
     // doc コメントのみと注記されたファイル（`**N 件**（`a.rs` / `b.rs` …）` の括弧内）。
-    let doc_only = backticked(between(&section, "件**（", "）").unwrap_or_else(|| {
+    let doc_only = backticked(between(&section, " files** (", ")").unwrap_or_else(|| {
         panic!(
             "docs/dev/architecture.md に doc コメントのみのファイルを列挙した \
              `**N 件**（…）` が見つからない"
@@ -439,38 +439,38 @@ fn dependency_counts_match_source() {
 
     let expected: [(&str, &str, usize, &str); 6] = [
         (
-            "テストコードを除いた**全 ",
-            " モジュール**",
+            "**all ",
+            " modules**",
             measured.real.len(),
             "実依存のモジュール数",
         ),
         (
-            "は **",
-            " ファイル**返す",
+            "returns **",
+            " files**",
             measured.total(),
             "`crate::infrastructure` が出現するファイル総数",
         ),
         (
-            "うち ",
-            " 件は",
+            "Of these, ",
+            " are test code",
             measured.test_code.len(),
             "`job_manager_test/` 配下のテストコード",
         ),
         (
-            "残る ",
-            " 件のうち",
+            "of the remaining ",
+            " files, **",
             measured.non_test(),
             "テストコードを除いたファイル数",
         ),
         (
-            "のうち **",
-            " 件**",
+            "files, **",
+            " files** (",
             measured.doc_only.len(),
             "doc コメントのリンクだけのファイル数",
         ),
         (
-            "実依存は上の表の ",
-            " モジュールがすべて",
+            "exactly the ",
+            " modules in the table",
             measured.real.len(),
             "実依存のモジュール数（結びの再掲）",
         ),
