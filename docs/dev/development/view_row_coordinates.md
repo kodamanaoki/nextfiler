@@ -1,13 +1,13 @@
-# 自前描画ビューの行を外から叩く
+# Poking the Rows of an Owner-Drawn View from Outside
 
-一覧もツリーも Win32 の `SysListView32` / `SysTreeView32` ではなく、オーナードロー統一ビュー
-`NextFilerItemListView`（[listview.md](../specs/ui/listview.md) / [treeview.md](../specs/ui/treeview.md)）
-です。したがって外部プロセスから行を選ぶ・展開するときに `LVM_*` / `TVM_*` は使えず、
-**クライアント座標を自分で計算して `WM_LBUTTONDOWN` を Post する**か、**Win32 のフォーカスを
-移してキーを Post する**しかありません。
+Both the list and the tree are not Win32 `SysListView32` / `SysTreeView32` but the unified owner-draw view
+`NextFilerItemListView` ([listview.md](../specs/ui/listview.md) / [treeview.md](../specs/ui/treeview.md)).
+Therefore, when an external process selects or expands a row, `LVM_*` / `TVM_*` cannot be used, and the only options are to
+**compute client coordinates yourself and Post `WM_LBUTTONDOWN`**, or to **move the Win32 focus
+and Post keys**.
 
-このページは、その座標を推測せずに出す手順（#1573 で確立）をまとめます。スクリプトは
-[`tools/probe_tree_rows.ps1`](../../../tools/probe_tree_rows.ps1)。
+This page summarizes the procedure for producing those coordinates without guessing (established in #1573). The script is
+[`tools/probe_tree_rows.ps1`](../../../tools/probe_tree_rows.ps1).
 
 ```powershell
 pwsh -NoProfile -File tools/probe_tree_rows.ps1
@@ -15,87 +15,85 @@ pwsh -NoProfile -File tools/probe_tree_rows.ps1 -Expand keys -GroundTruthCsidl 1
 pwsh -NoProfile -File tools/probe_tree_rows.ps1 -AttachPid 1234 -TreeRow 0 -Expand click
 ```
 
-主なパラメーター:
+The main parameters:
 
-| | 既定 | 意味 |
+| | Default | Meaning |
 | --- | --- | --- |
-| `-Exe` | `target/debug/nextfiler.exe` | 起動する実行ファイル |
-| `-AttachPid` | （なし） | 起動中のインスタンスへ接続する（起動も終了もしない） |
-| `-TreeRow` | `-1` | 対象のツリー表示行（0 始まり）。負値は末尾から |
-| `-TreeLevel` | `0` | 対象行の階層。`-Expand click` では**対象行に合わせる**（後述） |
-| `-Expand` | `none` | `keys`（フォーカス＋キー）／`click`（座標クリック） |
-| `-GroundTruthCsidl` | （なし） | OS 側の件数を展開の**前後で挟んで**突き合わせる（10 = ごみ箱） |
-| `-Capture` | （なし） | `PrintWindow` の PNG 書き出し先 |
+| `-Exe` | `target/debug/nextfiler.exe` | The executable to launch |
+| `-AttachPid` | (none) | Attach to a running instance (it neither starts nor terminates it) |
+| `-TreeRow` | `-1` | The target tree display row (0-based). A negative value counts from the end |
+| `-TreeLevel` | `0` | The level of the target row. With `-Expand click` it must **match the target row** (described below) |
+| `-Expand` | `none` | `keys` (focus + keys) / `click` (coordinate click) |
+| `-GroundTruthCsidl` | (none) | Compares the OS-side count by **bracketing it before and after** the expansion (10 = Recycle Bin) |
+| `-Capture` | (none) | Where to write the `PrintWindow` PNG |
 
-`-AttachPid` で使うインスタンスは**別に起こしてから**渡します。`-KeepOpen` で起動しっぱなしに
-すると、アプリが呼び出し元の標準出力を継承したままになり、**シェルはアプリが終わるまで戻り
-ません**（`Start-Process -RedirectStandardOutput <file>` で起こせばこれを避けられます）。
+Pass the instance used with `-AttachPid` **after starting it separately**. If you leave it running with `-KeepOpen`,
+the app keeps inheriting the caller's standard output and **the shell does not come back
+until the app ends** (starting it with `Start-Process -RedirectStandardOutput <file>` avoids this).
 
-## 1. 3 つの座標系を混ぜない
+## 1. Do not mix the three coordinate systems
 
-ここでいつも間違えます。**`PrintWindow` の画像はクライアント領域ではなく window rect を
-写す**ので、画像座標の原点は**メイン窓の `GetWindowRect` 左上（スクリーン座標）**です。
+This is where mistakes are always made. **The `PrintWindow` image shows the window rect, not the client area**,
+so the origin of image coordinates is **the top-left of the main window's `GetWindowRect` (screen coordinates)**.
 
-| 座標系 | 原点 |
+| Coordinate system | Origin |
 | --- | --- |
-| 画像（`PrintWindow` の出力） | メイン窓の **window rect** 左上 |
-| メイン窓のクライアント座標 | メイン窓の **client rect** 左上（＝枠とタイトルバーのぶん内側） |
-| 子窓（ツリー・一覧）のクライアント座標 | その子窓の client rect 左上 |
+| Image (the output of `PrintWindow`) | The top-left of the main window's **window rect** |
+| The main window's client coordinates | The top-left of the main window's **client rect** (= inside by the frame and title bar) |
+| Client coordinates of a child window (tree, list) | The top-left of that child window's client rect |
 
-つまり「ツリーの原点はメイン窓クライアントの `(0, 102)`」といった値を画像座標から引いても
-合いません。実測（144dpi・非最大化）では非クライアント枠が `(11, 75)` あり、そのぶん縦に
-ズレます。**正しい変換は 1 本道です。**
+That is, subtracting a value such as "the tree's origin is `(0, 102)` in the main window's client" from image coordinates
+does not line up. In the measurement (144dpi, not maximized) the non-client frame is `(11, 75)`, and the vertical position is off by that much. **The correct conversion is a single road.**
 
 ```
-画像(ix, iy) → スクリーン(ix + mainWindowRect.L, iy + mainWindowRect.T)
-             → ScreenToClient(対象の子窓)
+image (ix, iy) → screen (ix + mainWindowRect.L, iy + mainWindowRect.T)
+               → ScreenToClient(the target child window)
 ```
 
-逆向き（クライアント → 画像）は `ClientToScreen` してから `mainWindowRect` の左上を引きます。
-子窓の `GetWindowRect` は**スクリーン座標**で返るので、実測なしにこの変換が組めます
-（スクリプトは各子窓の screen rect と image rect を並べて出します）。
+The reverse direction (client → image) does `ClientToScreen` and then subtracts the top-left of `mainWindowRect`.
+A child window's `GetWindowRect` returns **screen coordinates**, so this conversion can be built without measurement
+(the script prints each child window's screen rect and image rect side by side).
 
-## 2. 行の座標はソースの定数から起こす
+## 2. Derive row coordinates from the source's constants
 
-キャプチャを判読して行位置を読むと「見えているから合っている」型の誤読が入ります。
-論理値は [`item_list_view.rs`](../../../src/presentation/itemviews/item_list_view.rs) の定数
-（96 DPI 基準）で、`GetDpiForWindow` の値で `v * dpi / 96` にスケールされます。
+Reading row positions by interpreting a capture introduces the "it looks right so it is right" kind of misreading.
+The logical values are the constants of [`item_list_view.rs`](../../../src/presentation/itemviews/item_list_view.rs)
+(based on 96 DPI), scaled as `v * dpi / 96` with the value of `GetDpiForWindow`.
 
 | | 96 DPI | 144 DPI |
 | --- | --- | --- |
 | `ROW_HEIGHT` | 20 | 30 |
-| `INDENT_PER_LEVEL`（ツリー 1 階層） | 16 | 24 |
-| `CHECKBOX_SIZE`（展開トグル glyph の一辺） | 13 | 19 |
-| `HEADER_HEIGHT` | 24 | 36（**ツリーは 0**） |
-| `CELL_PADDING` | 4 | **4**（後述） |
+| `INDENT_PER_LEVEL` (one tree level) | 16 | 24 |
+| `CHECKBOX_SIZE` (one side of the expand toggle glyph) | 13 | 19 |
+| `HEADER_HEIGHT` | 24 | 36 (**0 for the tree**) |
+| `CELL_PADDING` | 4 | **4** (described below) |
 
-行 `n` の矩形は
-[`Layouter::row_rect`](../../../src/presentation/itemviews/layouter.rs) より
+The rectangle of row `n`, per
+[`Layouter::row_rect`](../../../src/presentation/itemviews/layouter.rs), is
 
 ```
 y = header_height + n * row_height - scroll_offset
 ```
 
-この式そのものは、`row_rect` が表示順 → 行番号を解いてから呼ぶ内部の `rect_of_row` にあります。
-`rect_of_row` は private なので、ソースを引くときの入口は `row_rect` です。
+This formula itself is in the internal `rect_of_row` that `row_rect` calls after resolving display order → row number.
+`rect_of_row` is private, so the entry point when consulting the source is `row_rect`.
 
-展開トグル glyph はチェックボックスと同じ矩形
-（[`renderer::checkbox_rect`](../../../src/presentation/itemviews/item_list_view/renderer.rs)）で、
-ツリーの名前列は `col_x = 0` なので
+The expand toggle glyph has the same rectangle as the checkbox
+([`renderer::checkbox_rect`](../../../src/presentation/itemviews/item_list_view/renderer.rs)),
+and since the tree's name column has `col_x = 0`,
 
 ```
 left = CELL_PADDING + indent
 top  = y + (row_height - glyph) / 2
 ```
 
-**`CELL_PADDING` はここでは DPI スケールされません。** 同じ定数がグリッドの
-`grid_label_rect` では `scale(CELL_PADDING)` として使われているので、「全部スケールされている」
-と仮定すると 144dpi で 2px ずれます。144dpi・level 0 のトグルは `x = 4..23` です。
+**`CELL_PADDING` is not DPI-scaled here.** The same constant is used as `scale(CELL_PADDING)` in the grid's
+`grid_label_rect`, so assuming "everything is scaled" is off by 2px at 144dpi. The toggle at 144dpi, level 0 is at `x = 4..23`.
 
-**インデントは `level * indent_per_level` そのものではなく、頭打ちになります（#1907）。**
-名前セルの右端は名前列の幅で止まる（ツリーは横スクロールを持たず `sync_tree_column_width` が
-`col_width = client_width` を入れる）ので、頭打ちが無いと深い階層で名前テキストの残り幅が 0 以下に
-なり、`draw_name_text` が `right <= left` で描画そのものを打ち切ります。
+**The indent is not simply `level * indent_per_level` but is capped (#1907).**
+The right edge of the name cell stops at the name column's width (the tree has no horizontal scroll, and `sync_tree_column_width` puts
+`col_width = client_width`), so without a cap the remaining width of the name text at deep levels would become 0 or less,
+and `draw_name_text` would abort drawing itself at `right <= left`.
 
 ```
 indent     = min(level * indent_per_level, max_indent)
@@ -104,161 +102,157 @@ fixed      = CELL_PADDING + glyph + CELL_PADDING + icon + CELL_PADDING   # 96dpi
 min_text   = NAME_MIN_TEXT_WIDTH(40) * dpi / 96
 ```
 
-`min_text` の定数は [`renderer.rs`](../../../src/presentation/itemviews/item_list_view/renderer.rs) の
-`NAME_MIN_TEXT_WIDTH` です（値は `COL_MIN_WIDTH` を借りた 40 ですが、`COL_MIN_WIDTH` の側は
-**列ドラッグの下限幅**で用途が別。頭打ちを追うなら前者を引きます）。
+The constant for `min_text` is `NAME_MIN_TEXT_WIDTH` in [`renderer.rs`](../../../src/presentation/itemviews/item_list_view/renderer.rs)
+(its value is 40, borrowed from `COL_MIN_WIDTH`, but `COL_MIN_WIDTH` is the
+**minimum width for column dragging** and has a different purpose. If you are tracking the cap, look up the former).
 
-この 2 つから、**名前列そのものの下限幅**が導かれます（`renderer::name_col_min_width` /
-`item_list_view::col_min_width`・#1911）——`CELL_PADDING + fixed + min_text` は `max_indent` が
-0 になる境界そのもので、96dpi なら 85px・144dpi なら 119px です。詳細表示ではここが列ドラッグ・
-保存値の復元・オートフィットの下限になります。**ツリーは `col_width = client_width` なので
-この下限を掛けられません**。そこは `name_text_right` が `right = max(right, left)` で反転だけを
-防ぎます——潰れた側は幅 0 の矩形になり、名前は 1px も描かれず、インラインリネームの `EDIT` は
-`2 * EDIT_PAD_X`（96dpi で 4px）まで縮みます。**「出ない」ではなく「読めない大きさで出る」**
-（負の幅を `CreateWindowExW` へ渡さないことだけが保証です）。
+From these two, **the minimum width of the name column itself** is derived (`renderer::name_col_min_width` /
+`item_list_view::col_min_width`, #1911) — `CELL_PADDING + fixed + min_text` is exactly the boundary at which `max_indent` becomes
+0, which is 85px at 96dpi and 119px at 144dpi. In details view, this is the lower bound for column dragging,
+restoring saved values and auto-fit. **The tree cannot have this lower bound applied, because `col_width = client_width`.**
+There, `name_text_right` only prevents inversion with `right = max(right, left)` — the squashed side becomes a rectangle of width 0, the name is not drawn at all by even 1px, and the inline rename's `EDIT`
+shrinks to `2 * EDIT_PAD_X` (4px at 96dpi). **It is not "does not appear" but "appears at a size too small to read"**
+(the only guarantee is that a negative width is not passed to `CreateWindowExW`).
 
-144dpi・ツリー幅 318px なら `max_indent = 318 - 4 - 55 - 60 = 199`、つまり **level 9 から頭打ち**
-（level 8 の 192 までは素の値）。修正前は level 10 が「…」だけ・level 11 以降は名前が 1px も
-描かれず、level 13 では**展開トグル自体が画面の外**でした（同条件で実測）。
+At 144dpi with a tree width of 318px, `max_indent = 318 - 4 - 55 - 60 = 199`, that is, **it is capped from level 9**
+(up to level 8's 192 it is the plain value). Before the fix, level 10 was only "…", from level 11 on the name was not drawn by even 1px, and at level 13 **the expand toggle itself was off the screen**
+(measured under the same conditions).
 
-`tools/probe_tree_rows.ps1` はこの式を写しており、頭打ちに掛かると `note:` を出します。
-**深い階層の行を叩くときに `level * indent_per_level` を手で計算すると glyph の右を押します。**
+`tools/probe_tree_rows.ps1` mirrors this formula and prints a `note:` when the cap applies.
+**When poking a deep-level row, computing `level * indent_per_level` by hand presses to the right of the glyph.**
 
-当たり判定（[`input::click_in_expander`](../../../src/presentation/itemviews/item_list_view/input.rs)）は
-描画と同じ矩形を共有するので、この式で出した点をクリックすれば必ず当たります。
+The hit test ([`input::click_in_expander`](../../../src/presentation/itemviews/item_list_view/input.rs)) shares the same rectangle as the drawing,
+so clicking a point derived by this formula will always hit.
 
-**`level` は外から観測できないので、呼び出す側が知っている必要があります**（`-TreeLevel`）。
-起動直後のツリーにも、ピン留め・ドライブ・クラウド・WSL の配下が展開済みの `level 1` として
-並んでいます。144dpi なら `level 0` の glyph は `x = 4..23`、`level 1` は `x = 28..47` で重なりが
-無いため、階層を 1 つ間違えるとトグルの外＝**行本体**を押します。
+**`level` cannot be observed from outside, so the calling side must know it** (`-TreeLevel`).
+Immediately after startup the tree also has, as already-expanded `level 1`, the contents of Pinned, Drives, Cloud and WSL.
+At 144dpi the glyph at `level 0` is at `x = 4..23` and at `level 1` at `x = 28..47`, with no overlap, so
+getting one level wrong presses outside the toggle = **the row body**.
 
-**そしてこの外し方は、行数だけ見ると成功に見えます。** 行本体のクリックは `on_row_click` で
-選択＋ナビゲーションになり、そのナビゲーションに**ツリーが追随して別のノードを展開する**ため
-行数が増えるからです。ピン留めの「ドキュメント」行（`level 1`）で実測した対照:
+**And this way of missing looks like a success if you only look at the row count.** A click on the row body becomes selection + navigation in `on_row_click`, and
+**the tree follows that navigation and expands another node**, so the row count increases.
+A contrast measured on the Pinned "Documents" row (`level 1`):
 
-| `-TreeLevel` | 増分 | アドレスバー | 実際に起きたこと |
+| `-TreeLevel` | Increase | Address bar | What actually happened |
 | --- | --- | --- | --- |
-| `0`（誤り） | +17 | `C:\` → `C:\Users\user\Documents` | 行を選択 → 遷移 → 追随で `C:\` の配下が展開された |
-| `1`（正しい） | **+29** | `C:\` のまま | トグルが効いた（29 = ドキュメントの可視サブフォルダー数） |
+| `0` (wrong) | +17 | `C:\` → `C:\Users\user\Documents` | Selected the row → navigated → following expanded what is under `C:\` |
+| `1` (correct) | **+29** | Still `C:\` | The toggle worked (29 = the number of visible subfolders of Documents) |
 
-判定に使うのは増分ではなく**アドレスバーが変わっていないこと**です。トグルのクリックは選択を
-動かさない（`on_tree_toggle` の `select = false`）ので、変わっていたら glyph を外しています。
-スクリプトはこれを検出して警告します。
+What you use for the decision is not the increase but **that the address bar has not changed**. A click on the toggle does not
+move the selection (`select = false` of `on_tree_toggle`), so if it changed, the glyph was missed.
+The script detects this and warns.
 
-逆に、**増分 0 を「クリックが外れた」と読んではいけません**。子を持たないフォルダーでも
-▶ は出る（`expandable` は中身を見ずに決まる）ので、トグルが正しく効いても増分は 0 です
-（デスクトップで実測）。対象行は**子を持つことが分かっているもの**を選びます。
+Conversely, **do not read an increase of 0 as "the click missed".** The ▶ appears even for a folder with no children
+(`expandable` is decided without looking at the contents), so even when the toggle worked correctly the increase is 0
+(measured on the Desktop). Choose a target row **known to have children**.
 
-## 3. 行数は `GetScrollInfo` で読む
+## 3. Read the row count with `GetScrollInfo`
 
-ビューは `update_scrollbar` で縦スクロールバーへ `nMax = content_height()` を入れており、
-行ベース（Detail / Tree）では `content_height() = 総行数 × 行高` です。`GetScrollInfo` は
-ポインタを運ばないので**クロスプロセスで読めます**。
-
-```
-可視行数 = GetScrollInfo(hwnd, SB_VERT).nMax / row_height
-scroll_offset = 同 .nPos
-```
-
-これが**展開結果の機械可読な観測点**になります。ツリーのノードを展開したときに増えた行数が
-そのまま子の件数なので、キャプチャを数えずに済みます。展開ジョブは Concurrent レーンの
-ワーカーで走るため、固定 sleep ではなく「増えて、かつ変化が止まる」までポーリングします。
-
-**`nPage` をビューポート高として使ってはいけません。** `SetScrollInfo` は `nPage` を範囲サイズ+1
-へ丸めるので、内容が窓より短いときは実寸より小さい値が返ります（実測: クライアント高 528px に
-対し `nPage = 451`）。高さが要るときは `GetClientRect` から採ります（ツリーはヘッダーが無いので
-クライアント高がそのまま行領域の高さです）。
-
-## 4. 対象行を可視範囲へ入れてからクリックする
-
-`row_rect` は**画面外の `y` を返し得る契約**です（スクロール量を引いた値なので負にも下方にも
-なる）。総行数の範囲内であることを確かめただけでクリックを送ると、**窓の外を押して no-op に
-なります**。no-op はアドレスバーも行数も動かさないため、どの判定にも引っかからず「任意の行を
-展開できた」ような出力だけが残ります。
-
-スクロールは `WM_VSCROLL` の `SB_LINEUP` / `SB_LINEDOWN` で行います。`handle_vscroll` が 1 通ごとに
-ちょうど行高ぶん動かすので、必要段数は計算できます。
+The view puts `nMax = content_height()` into the vertical scroll bar in `update_scrollbar`, and for row-based views (Detail / Tree)
+`content_height() = total rows × row height`. `GetScrollInfo` carries no
+pointer, so it **can be read across processes**.
 
 ```
-目標 nPos = min(row * row_height, max(nMax - クライアント高, 0))
-段数     = |目標 nPos - 現在の nPos| / row_height
+visible rows = GetScrollInfo(hwnd, SB_VERT).nMax / row_height
+scroll_offset = the same .nPos
 ```
 
-必要段数をまとめて Post したあと `GetScrollInfo` で読み直し、`0 <= row_y` かつ
-`row_y + row_height <= クライアント高` を満たすまで繰り返します。スクリプトはこれを
-`Set-RowVisible` で行い、入らなければ**クリックを送らずに落とします**（黙って外すより落とす）。
+This becomes **the machine-readable observation point of the expansion result**. The number of rows added when a tree node is expanded is
+directly the number of children, so you need not count a capture. The expansion job runs on a worker on the Concurrent lane, so
+instead of a fixed sleep, poll until "it has increased, and the change has stopped".
 
-実測（ごみ箱を展開して 485 行にした状態で行 400 を狙う）: `nPos` が `12000`（= 400 × 30）まで
-動いて行 400 が可視域の先頭に来ます。同じ行に対して
+**Do not use `nPage` as the viewport height.** `SetScrollInfo` rounds `nPage` to the range size + 1,
+so when the content is shorter than the window a value smaller than the real size is returned (measured: `nPage = 451` for
+a client height of 528px). When you need the height, take it from `GetClientRect` (the tree has no header, so the client height is directly
+the height of the row area).
 
-| `-TreeLevel` | 増分 | アドレスバー | |
+## 4. Put the target row into the visible range before clicking
+
+`row_rect` has the **contract that it can return an off-screen `y`** (it is a value with the scroll amount subtracted, so it
+can be negative or below). If you send a click after only confirming it is within the range of the total row count, **you press outside the window and it becomes a
+no-op**. A no-op moves neither the address bar nor the row count, so it is caught by no decision, and only output that looks like "any row could
+be expanded" remains.
+
+Scrolling is done with `SB_LINEUP` / `SB_LINEDOWN` of `WM_VSCROLL`. `handle_vscroll` moves by exactly one row height per message,
+so the required number of steps can be computed.
+
+```
+target nPos = min(row * row_height, max(nMax - client height, 0))
+steps       = |target nPos - current nPos| / row_height
+```
+
+After Posting the required number of steps together, reread with `GetScrollInfo` and repeat until `0 <= row_y` and
+`row_y + row_height <= client height` hold. The script does this with
+`Set-RowVisible`, and if it does not fit it **fails without sending the click** (failing rather than silently missing).
+
+Measurement (aiming at row 400 with the Recycle Bin expanded to 485 rows): `nPos` moves to `12000` (= 400 × 30)
+and row 400 comes to the top of the visible area. For the same row,
+
+| `-TreeLevel` | Increase | Address bar | |
 | --- | --- | --- | --- |
-| `0`（誤り） | +15 | `C:\` → `…\$Recycle.Bin\…\$RNXM63N` | 行本体を押した（WARNING） |
-| `1`（正しい） | +1 | `C:\` のまま | トグルが効いた |
+| `0` (wrong) | +15 | `C:\` → `…\$Recycle.Bin\…\$RNXM63N` | Pressed the row body (WARNING) |
+| `1` (correct) | +1 | Still `C:\` | The toggle worked |
 
-`scroll_offset` は行の `y` に効くので、対象行を計算する前に必ず読み直します。
+`scroll_offset` affects a row's `y`, so always reread it before computing the target row.
 
-## 5. キー経路と座標経路の使い分け
+## 5. Choosing between the key route and the coordinate route
 
-| | できること | 観測点 |
+| | What it can do | Observation point |
 | --- | --- | --- |
-| キー（`AttachThreadInput` → `SetFocus` → `WM_KEYDOWN` を Post） | 選択が動くので**ペインがナビゲートする** | 行数＋アドレスバー（ctrl id 1）・ステータスバー（ctrl id 3） |
-| 座標クリック（トグル glyph へ `WM_LBUTTONDOWN`/`UP`） | 展開だけ。**選択は動かずナビゲートしない** | 行数＋「アドレスバーが変わっていないこと」 |
+| Keys (`AttachThreadInput` → `SetFocus` → Post `WM_KEYDOWN`) | The selection moves, so **the pane navigates** | Row count + the address bar (ctrl id 1) and the status bar (ctrl id 3) |
+| Coordinate click (`WM_LBUTTONDOWN`/`UP` on the toggle glyph) | Expansion only. **The selection does not move and it does not navigate** | Row count + "the address bar has not changed" |
 
-トグル glyph のクリックが選択を変えないのは仕様です
-（`on_tree_toggle(..., select = false)` が選択を元のノードへ戻す）。**アドレスバーが変わらない
-ことを「クリックが届いていない」と読み違えない**こと。逆にアドレスバーが変わっていたら、
-行数が増えていてもトグルは押せていません。
+That a click on the toggle glyph does not change the selection is by design
+(`on_tree_toggle(..., select = false)` returns the selection to the original node). **Do not misread the address bar not changing
+as "the click did not arrive".** Conversely, if the address bar changed, the toggle was not pressed even if
+the row count increased.
 
-`SetFocus` の結果は `GetFocus()` の戻り値で必ず確かめます。フォーカスが移っていなければキーは
-1 つも届きません。
+Always confirm the result of `SetFocus` with the return value of `GetFocus()`. If the focus has not moved, not a single key
+arrives.
 
-**ツリーへ `ESC` を送ってはいけません。** 外から Post した `WM_KEYDOWN` でも、フォーカスが
-ビューに載っていればアプリのキーボード層まで届きます。ツリーの `ESC` は
-[`TreeViewKeyHandler`](../../../src/presentation/keyboard/handlers/tree_view.rs) が特殊段へ転送する
-ため、`#32770` のタイトル `確認`（終了確認）が出ます（実測）。ここへ `ENTER` が続くとアプリが
-終了します。インライン編集の取り消しは編集用の `Edit` へ直接送ってください。
+**Do not send `ESC` to the tree.** Even a `WM_KEYDOWN` Posted from outside reaches the app's keyboard layer
+if the focus is on the view. The tree's `ESC` is forwarded by [`TreeViewKeyHandler`](../../../src/presentation/keyboard/handlers/tree_view.rs) to the special stage,
+so a `#32770` with the title `Confirmation` (the exit confirmation) appears (measured). If an `ENTER` follows, the app
+exits. Send the cancellation of inline editing directly to the `Edit` for editing.
 
-キー経路は `End` で末尾ノードへ一発で行けます。ツリーのトップレベルは
+The key route can go in one shot to the last node with `End`. The tree's top level is assembled by
 [`MainWindowInitializer::build_tree_roots`](../../../src/presentation/windows/main_window_initializer.rs)
-（private）が組み立てており、**最後のルートがごみ箱**です
-（その手前がネットワーク）。
+(private), and **the last root is the Recycle Bin**
+(Network is just before it).
 
-## 6. 期待値は OS 側から採り、動いていないことまで確かめる
+## 6. Take the expected value from the OS side, and confirm even that it is not moving
 
-アプリの表示だけを見ても「全部落としている」型の不具合は検出できません。ごみ箱なら
-`Shell.Application` の `NameSpace(10)` が独立した観測点になります。ツリーに出るのは
-`file_type.is_dir()` の項目だけ（削除されたフォルダーのみ。削除されたファイルは
-`FileType::ShellNamespace`）なので、突き合わせる相手は `IsFolder` の件数です。
+Looking only at the app's display cannot detect the "drops everything" kind of defect. For the Recycle Bin,
+`Shell.Application`'s `NameSpace(10)` becomes an independent observation point. What appears in the tree is only items with
+`file_type.is_dir()` (only deleted folders; deleted files are
+`FileType::ShellNamespace`), so what to match against is the count of `IsFolder`.
 
-**別々のタイミングで採った数字を比べてはいけません。** ごみ箱の中身は分単位で変わります
-（#1573 の検証中、40 分ほどの間にフォルダーが 440 → 443 → 446 → 470 と動きました）。
+**Do not compare numbers taken at different times.** The contents of the Recycle Bin change by the minute
+(during the verification of #1573, folders moved 440 → 443 → 446 → 470 over about 40 minutes).
 
-しかも**アプリが列挙した瞬間と OS を数えた瞬間は必ずずれます**。非同期展開の完了を待ってから
-数えるので、その間に対象が増えれば正しい実装でも不一致になり、**減れば不具合を偶然隠します**。
-片側だけで採った数字は、一致しても不一致でも根拠になりません。
+Moreover, **the moment the app enumerated and the moment the OS was counted always differ.** It counts after waiting for the asynchronous expansion to complete,
+so if the target increases in between, even a correct implementation mismatches, and **if it decreases, it accidentally hides a defect**.
+A number taken from one side only is no basis whether it matches or not.
 
-そこで ground truth は**入力を送る直前と展開完了の直後で挟み**、両端が一致したときだけ判定します。
-動いていたらスクリプトは `match=INDETERMINATE` を出します——判定できるふりをせず、対象が静止
-している状態で採り直すのが正しい対応です。
+So the ground truth is **bracketed right before sending the input and right after the expansion completes**, and judged only when both ends match.
+If it was moving, the script prints `match=INDETERMINATE` — the right response is to retake it with the target at rest, not to pretend it can be judged.
 
-## 7. 検証の型（#1573 の実績）
+## 7. The pattern of verification (the track record of #1573)
 
-`SFGAO_*` と `FILE_ATTRIBUTE_*` のビット衝突でごみ箱が 0 項目になる不具合（#1564）について、
-一覧側は修正時に実証済みでしたが、ツリー側は未確認のまま残っていました。上の手順で確かめた
-結果が次です（144dpi・非最大化）。
+For the defect in which a bit collision between `SFGAO_*` and `FILE_ATTRIBUTE_*` made the Recycle Bin 0 items (#1564),
+the list side had been demonstrated at the time of the fix, but the tree side remained unconfirmed.
+The result of checking with the above procedure is the following (144dpi, not maximized).
 
-| ビルド | 経路 | 展開前 | 展開後 | 増分 | OS 側（同時刻） |
+| Build | Route | Before expansion | After expansion | Increase | OS side (same time) |
 | --- | --- | --- | --- | --- | --- |
-| 修正版 | キー | 15 行 | 458 行 | **+443** | 443 |
-| 修正版 | 座標クリック | 15 行 | 458 行 | **+443** | 443 |
-| 対照 | キー | 15 行 | 15 行 | **0** | 446 |
-| 対照 | 座標クリック | 15 行 | 15 行 | **0** | 446 |
+| Fixed | Keys | 15 rows | 458 rows | **+443** | 443 |
+| Fixed | Coordinate click | 15 rows | 458 rows | **+443** | 443 |
+| Control | Keys | 15 rows | 15 rows | **0** | 446 |
+| Control | Coordinate click | 15 rows | 15 rows | **0** | 446 |
 
-**対照ビルドは「広いマスク＋SFGAO 生載せ」の組ごと戻します。** `sfgao_to_file_attributes` を
-恒等に戻すだけの対照は緑になってしまいます——`SFGAO_QUERY_MASK` が絞られたままだと
-`SFGAO_CANMOVE`(0x2) がそもそも返らないためです。**対照が症状を再現しなかったら、まず対照の
-作り方を疑う**こと。「直っている」証拠ではありません。
+**The control build reverts the pair "wide mask + raw SFGAO" together.** A control that merely reverts `sfgao_to_file_attributes` to
+the identity comes out green — because if `SFGAO_QUERY_MASK` stays narrowed, `SFGAO_CANMOVE` (0x2) is not returned in the first place.
+**If the control did not reproduce the symptom, first suspect how the control was made.** It is not evidence of "it is fixed".
 
-修正版のキー経路では、展開後に `→` をもう一度送って先頭の子へ移ると、アドレスバーが
-`C:\$Recycle.Bin\S-1-5-21-…\$RZ1LO1X` を返します。件数とは独立した 2 本目の観測点です。
+On the fixed build's key route, after expansion, sending `→` once more to move to the first child makes the address bar return
+`C:\$Recycle.Bin\S-1-5-21-…\$RZ1LO1X`. It is a second observation point independent of the count.

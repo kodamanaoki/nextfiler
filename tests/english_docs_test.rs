@@ -27,8 +27,6 @@ const PENDING_JA: &[&str] = &[
     "docs/dev/development/columns_and_roles.md",
     "docs/dev/development/command_icons.md",
     "docs/dev/development/keybindings_guide.md",
-    "docs/dev/development/search_backends.md",
-    "docs/dev/development/view_row_coordinates.md",
     "docs/dev/specs/auth/credentials.md",
     "docs/dev/specs/auth/oauth.md",
     "docs/dev/specs/auth/overview.md",
