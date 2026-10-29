@@ -73,7 +73,10 @@ canonical URL there instead is a caller bug, caught by `debug_assert_server_path
 source of the identity; `ConnectionProfile::same_endpoint`). Consequences:
 
 - One server holds one profile and one credential. Connecting to the same server as another user
-  overwrites the earlier one.
+  through the dialog overwrites the earlier one.
+- An address with another user name opens the saved connection as the saved user, without the
+  dialog: `SftpConnections::resolve` and `KeyboardHandler::endpoint_is_connected` look up
+  `(host, port)` only.
 - The credential key is `sftp_<host>_p<port>` (`ConnectionProfile::credential_key`, characters
   other than letters, digits and `-` become `_`). The same server on port 22 and port 2222 are two
   endpoints with two credentials and two host keys.
@@ -139,7 +142,8 @@ empty result is an error.
 | Method | Credential | What happens |
 | --- | --- | --- |
 | Password | `UsernamePassword` | `authenticate_password` |
-| Private key file | `PrivateKey { key_path, passphrase }` | `load_secret_key` reads the key file with the passphrase (an empty passphrase is `None`). The
+| Private key file | `PrivateKey { key_path, passphrase }` | `load_secret_key` reads the key file with the passphrase (the dialog's `collect_result` turns an
+empty passphrase into `None`). The
 russh 0.64.1 parser (`keys::format::decode_secret_key`) recognizes OpenSSH, PKCS#1 / PKCS#5 RSA,
 PKCS#8 and SEC1 EC PEM keys and PuTTY `.ppk` files (read from the crate source, not measured); a load failure is `AuthenticationError("failed to load private key: …")`. For an RSA key the best hash the server accepts (`rsa-sha2-256` / `-512`) is chosen |
 | SSH agent | `SshAgent { username }` | the agent signs; the private key never enters the process ([§4.1](#41-ssh-agent)) |
@@ -175,8 +179,8 @@ A server that rejects the credential gives `AuthenticationError("SFTP authentica
   so a further attempt on the same connection cannot be trusted.
 - An agent with no identity gives an error that says to add one with `ssh-add`.
 
-This check runs on the UI thread during the dialog's credential check ([§3.2](#32-flow) step 3),
-which is why the agent round trips have a limit at all.
+The dialog's credential check ([§3.2](#32-flow) step 3) keeps the UI thread waiting for this, which
+is why the agent round trips have a limit at all.
 
 ---
 
@@ -200,9 +204,10 @@ which is why the agent round trips have a limit at all.
 
 The probe (`probe_host_key`, mode `CaptureOnly`) accepts any key so that the handshake completes
 without a credential, records what it saw, and disconnects. On *Yes* to a `New` or `Mismatch` key,
-`trust_host_key` writes the presented fingerprint, replacing the old one. A failure to write
-`known_hosts.json` is only logged; the following credential check then fails with the unknown-key
-error.
+`trust_host_key` records the presented fingerprint, replacing the old one. `KnownHostsStore::insert`
+updates the in-memory table before writing the file, and a failure to write `known_hosts.json` is
+only logged: the key stays trusted for the rest of the process, and after a restart the same server
+is rejected as unknown.
 
 Every other connection — the credential check, the pool, a restart — uses `Strict`. A key that
 changes after the dialog therefore makes listings fail until the user connects through the dialog
@@ -291,7 +296,10 @@ layers, and "never on the UI thread" cannot be guaranteed.
 | Keepalive | every 15 s, 3 unanswered = error | the SSH transport for the whole session |
 | Request timeout | 10 s (the `russh-sftp` default) | each SFTP request: listing, stat, read, write |
 
-The connect timeout covers TCP and the key exchange, and the agent round trips ([§4.1](#41-ssh-agent)).
+The connect timeout is applied to each stage separately, not as one budget: TCP and the key
+exchange, connecting to the agent (shared between its routes), and listing the agent's identities
+([§4.1](#41-ssh-agent)). A dialog check with the SSH agent can therefore wait up to about three
+times the limit.
 Authentication, opening the channel and the subsystem request have no limit of their own; the
 keepalive bounds them. `inactivity_timeout` is not used, so idle pooled sessions stay open.
 
@@ -307,12 +315,14 @@ keepalive bounds them. `inactivity_timeout` is not used, so idle pooled sessions
 | other SFTP status | `Io(Other)` with the status code |
 | SFTP channel lost (`IO`, `UnexpectedBehavior`) / `Timeout` | `Io(ConnectionReset)` / `Io(TimedOut)` |
 | connect timeout | `Io(TimedOut)` |
+| any other russh error | `InternalError("SSH error: …")` |
 
 `is_fatal_disconnect` is the default `is_disconnect_io_error` (`ConnectionReset`,
 `ConnectionAborted`, `BrokenPipe`, `UnexpectedEof`, `TimedOut`, `NotConnected`). On such an error:
 
-- **Reads** (`with_session_read`: listing, stat, existence, `canonicalize`) drop the session,
-  connect once more and retry once.
+- **Reads** (`with_session_read`: listing, stat, existence, `canonicalize`) drop the session
+  and retry once on another session — an idle one if the pool has one, otherwise a new connection.
+  If that one fails the same way, the error is returned.
 - **Writes** (`with_session_write`: create, rename, delete, set time) drop the session and return
   the error **without retrying**: if the server finished the operation and only the reply was lost,
   a retry would run it twice or report a false `AlreadyExists` / `PathNotFound`.
@@ -360,9 +370,11 @@ optimization.
 
 ### 9.3 Delete
 
-The protocol has no trash, so `supports_permanent_delete` is `true` and a normal delete sets the
-items aside in Virtual Trash (`supports_virtual_trash`, #1434); `Shift+Delete` is a permanent
-deletion. `delete_one` checks the type with `symlink_metadata` (`LSTAT`): a folder is emptied
+The protocol has no trash, so `supports_permanent_delete` is `true` and `supports_virtual_trash` is
+`true` (#1434): a normal delete sets the items aside in Virtual Trash while
+`[file_operations] virtual_trash_days` is above 0 (`VirtualTrashPolicy::from_config`; the size limit
+`virtual_trash_max_bytes` also applies). With `0`, a normal delete is a permanent deletion, as
+`Shift+Delete` always is. `delete_one` checks the type with `symlink_metadata` (`LSTAT`): a folder is emptied
 recursively and then removed, anything else — including a symbolic link — is removed with
 `remove_file`. Items are deleted one by one, and a partial failure still reports what was deleted
 (#1764).
@@ -371,7 +383,7 @@ recursively and then removed, anything else — including a symbolic link — is
 
 - **Modified time only** (`TimestampSupport::ModifiedOnly`, #1828). SFTP v3 attributes have the
   access and modified times and no created time.
-- The value is a 32-bit unsigned Unix time: a date before 1970-01-01 or from 2106-02-07 on fails
+- The value is a 32-bit unsigned Unix time: a time before 1970-01-01 00:00:00 UTC or after 2106-02-07 06:28:15 UTC fails
   with `InvalidInput` instead of being clamped.
 - `SSH_FXP_SETSTAT` sets all flagged fields together and follows links, so the modified time is
   sent only when nothing else can change. It is refused with `Unsupported` when the target is a
@@ -409,16 +421,18 @@ cannot answer this, because it returns the spelling it was given.
 
 Opening an item from the file list (`Enter`, a double-click: `listview_notify_handler.rs`
 `handle_item_activated`; *Open*: `NavigationHandler::open_focused_item`; `X`:
-`FileExecuteController::handle_execute_file`) branches on `item.file_type` only. Only `Directory`
-navigates; everything else, `Symlink` included, goes to `FileExecuteController::open_file_item`.
-There the SFTP file system has neither `as_shell_actionable` nor `as_web_openable`, and its items
+`FileExecuteController::handle_execute_file`) branches on `item.file_type` only. `Directory`
+navigates into the folder and `ParentDir` goes up; everything else, `Symlink` included, goes to
+`FileExecuteController::open_file_item`. A link file (`.lnk` / `.url`) is resolved there first by a
+background job, whatever the file system (`request_link_resolution`), and its target is opened. For
+any other item the SFTP file system has neither `as_shell_actionable` nor `as_web_openable`, and its items
 are not OS paths that `[[open_rules]]` could pass on, so the result is the
 `ExternalOpenUnavailable` notice. Consequences:
 
 - **A link to a folder does not open as a folder**; enter its target by typing the path in the
   address bar.
-- **A file on SFTP is not opened by `Enter` either**: nothing downloads it to a temporary file for
-  an external app.
+- **A file on SFTP other than a link file is not opened by `Enter` either**: nothing downloads it to
+  a temporary file for an external app.
 
 This is from reading the code (#2825); it was not driven in the running app.
 

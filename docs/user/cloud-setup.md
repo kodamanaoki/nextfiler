@@ -47,17 +47,19 @@ if that server is not registered yet, the same dialog opens with the values fill
   connection. Without "Save credentials", you connect through the dialog again after restarting the
   app.
 - One server (host and port) holds one connection: connecting to it as another user replaces the
-  earlier one.
+  earlier one. An address with a different user name opens the saved connection as the saved user.
 - "Edit" in "Manage Connections..." does not remember the authentication method or the password;
   enter them again.
 - Copying or moving within the same server downloads and uploads the data again (SFTP has no
   server-side copy). Renaming is done on the server.
-- SFTP has no trash. A normal delete sets items aside in Virtual Trash; `Shift+Delete` deletes them
-  permanently.
+- SFTP has no trash, so a deleted item is first set aside in NextFiler's Virtual Trash and can be
+  put back with Undo
+  ([Virtual Trash](configuration.md#keeping-items-deleted-where-there-is-no-recycle-bin-virtual-trash)).
+  A deletion with `Shift+Delete`, or when the retention days is set to `0`, cannot be undone.
 - Only the modified time can be changed (SFTP has no created time), and not through a symbolic
   link. Keyboard-interactive (one-time password) login is not supported.
-- Opening a file with `Enter` or a double-click does not start an app for it; copy it to a local
-  folder first. A symbolic link to a folder does not open as a folder either; type the folder's path
+- Opening a file with `Enter` or a double-click does not start an app for it (a shortcut, `.lnk` or
+  `.url`, still opens its target); copy the file to a local folder first. A symbolic link to a folder does not open as a folder either; type the folder's path
   in the address bar.
 
 ### Seafile
