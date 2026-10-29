@@ -126,3 +126,9 @@ When a concept is missing, add it here in the same PR that first needs it.
 | 完了通知 | completion notification | `CompletePayload` | The message a job sends to the UI thread when it ends. |
 | 不透明な locator | opaque locator | `is_opaque_sharing_location` | A location that is kept exactly as given and has no parent or children, such as a sharing link. |
 | 読み口 | reader | `ArchiveSource` | The one object through which the bytes of an archive file are read (`Read + Seek`), shared by browsing, creating and extracting. |
+| 集中コピー / 集中移動 | flatten copy / flatten move | `TransferPlacement::Flatten`, `Descend::Flatten` | A transfer that puts every item directly under the destination and folds the folders it came from into its name (`2024\a.txt` → `2024_a.txt`). AFxW's 集中複写. |
+| 階層再現コピー | hierarchy-preserving copy | `TransferPlacement::KeepFolders` | A transfer that recreates under the destination the folders an item came from. PPx's `-keepdir`. |
+| 引き上げ | lift | `Descend::Lift` | Moving the children of a folder up into its parent and removing the folder that became empty. |
+| 所在 | location | `RelativeLocation` | Where an item of a list sits relative to the place the list was taken from, such as a search result's folder. |
+| 境界パス | boundary path | `VirtualPath::fs_boundary_path` | The path a `VirtualPath` hands to its file system: a local path, or a `/`-separated server path or ID chain. |
+| 門番 | gatekeeper | | A check inside one function that refuses what must not pass, as opposed to a *gate*, which every route must pass. |
