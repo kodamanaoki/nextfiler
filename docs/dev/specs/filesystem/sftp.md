@@ -440,7 +440,12 @@ are not OS paths that `[[open_rules]]` could pass on, so the result is the
 - **A file on SFTP other than a link file is not opened by `Enter` either**: nothing downloads it to
   a temporary file for an external app.
 
-This is from reading the code (#2825); it was not driven in the running app.
+Measured against OpenSSH (`atmoz/sftp`) for #2879 and #2880: a link to a folder is listed among the
+files (type *File*, the size is the length of the link target), and `Enter` and the `execute`
+command (`X`) on it or on a regular file each show the `error-external-open-unavailable` toast and
+start no process. Double-click was not driven; it reaches the same `handle_item_activated`.
+Typing the link's path in the address bar does open the target folder. The fixes are tracked in
+#2879 (enter a link to a folder) and #2880 (open a file through a temporary copy).
 
 ---
 
