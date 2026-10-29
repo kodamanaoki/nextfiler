@@ -1,52 +1,57 @@
-//! WSL ディストリビューション共有を指す UNC パスの形の判別（#658）。
+//! Recognizing the shape of a UNC path that points at a WSL distribution share (#658).
 //!
-//! WSL のファイルシステムは `\\wsl.localhost\<ディストリビューション名>` という UNC 共有として
-//! 見える。`\\wsl$\<名前>` は同じものを指す旧来の別名で、現在の Windows でも解決できるため
-//! **受理はする**（Explorer のアドレスバーからコピーしたパスに現れる）が、こちらから生成する
-//! のは [`WSL_UNC_PREFIX`] だけに統一する。
+//! The WSL file system appears as a UNC share named `\\wsl.localhost\<distribution name>`.
+//! `\\wsl$\<name>` is the older alias for the same thing and still resolves on current Windows,
+//! so it is **accepted** (it shows up in paths copied from the Explorer address bar), but the
+//! only form this code generates is [`WSL_UNC_PREFIX`].
 //!
-//! ここに置くのは「共有ルートちょうどか」の純粋な判定だけで、実際にどのディストリビューションが
-//! 登録されているか（レジストリ走査）は infrastructure 側
-//! （[`wsl_root_filesystem`](crate::infrastructure::wsl_root_filesystem)）の仕事。
-//! [`VirtualPath::parent`](crate::domain::virtual_path::VirtualPathOps::parent) が
-//! 共有ルートの親を「WSL」セクション見出しへ繋ぐのに domain 側の判定を必要とするため、
-//! 形の知識だけをこちらへ切り出している。
+//! All that lives here is the pure test for "is this exactly a share root"; finding out which
+//! distributions are actually registered (a registry scan) is the job of the infrastructure side
+//! ([`wsl_root_filesystem`](crate::infrastructure::wsl_root_filesystem)).
+//! [`VirtualPath::parent`](crate::domain::virtual_path::VirtualPathOps::parent) needs a
+//! domain-side test to connect the parent of a share root to the "WSL" section heading, so only
+//! the knowledge of the shape is split out into this module.
 
 use std::path::Path;
 
-/// 生成に使う正規の UNC 接頭辞（Microsoft の現行推奨形）。
+/// The canonical UNC prefix used for generation (Microsoft's currently recommended form).
 pub const WSL_UNC_PREFIX: &str = r"\\wsl.localhost\";
 
-/// 受理だけする旧来の別名。`wsl$` は共有名ではなく**サーバー名**なので、隠し共有の `$` とは
-/// 意味が違う（`\\wsl$\Ubuntu` = サーバー `wsl$` の共有 `Ubuntu`）。
+/// The older alias, accepted but never generated. `wsl$` is a **server name**, not a share name,
+/// so its `$` does not mean what the `$` of a hidden share means (`\\wsl$\Ubuntu` = the share
+/// `Ubuntu` on the server `wsl$`).
 pub const WSL_UNC_PREFIX_LEGACY: &str = r"\\wsl$\";
 
-/// `path` が WSL ディストリビューションの共有ルート **ちょうど**（`\\wsl.localhost\Ubuntu` /
-/// `\\wsl$\Ubuntu`）ならディストリビューション名を返す。配下（`...\Ubuntu\home`）や接頭辞だけ
-/// （`\\wsl.localhost\`）は `None`。
+/// Returns the distribution name if `path` is **exactly** the share root of a WSL distribution
+/// (`\\wsl.localhost\Ubuntu` / `\\wsl$\Ubuntu`). A path below it (`...\Ubuntu\home`) or the prefix
+/// alone (`\\wsl.localhost\`) gives `None`.
 ///
-/// UNC のサーバー名・共有名は大小を区別しないため、接頭辞の照合も大小無視で行う。
+/// UNC server and share names are case-insensitive, so the prefix is matched case-insensitively
+/// too.
 ///
-/// 共有ルートは `Path::file_name()` が `None` を返す（プレフィックス＋ルートで終わるため）ので、
-/// 表示名を出す側は生の UNC 文字列へ落ちてしまう。ここが「Ubuntu」というフレンドリ名の
-/// 単一ソースになる（タブ名・パンくず）。
+/// `Path::file_name()` returns `None` for a share root (it ends in a prefix plus a root), so the
+/// code that produces a display name would fall back to the raw UNC string. This function is the
+/// single source of the friendly name "Ubuntu" (tab name, breadcrumbs).
 pub fn wsl_distro_name(path: &Path) -> Option<String> {
     let s = path.to_string_lossy();
     let distro = [WSL_UNC_PREFIX, WSL_UNC_PREFIX_LEGACY]
         .iter()
         .find_map(|prefix| {
-            // 非 ASCII のサーバー名（`\\サーバー\共有`）だと `prefix.len()` バイト目が文字境界に
-            // 当たらず、`&s[..prefix.len()]` は panic する。`get` なら境界外は `None` に落ちる。
+            // With a non-ASCII server name (`\\サーバー\共有`), byte `prefix.len()` does not fall on
+            // a character boundary, so `&s[..prefix.len()]` panics. With `get`, an out-of-boundary
+            // slice falls through to `None`.
             let head = s.get(..prefix.len())?;
             head.eq_ignore_ascii_case(prefix)
                 .then(|| &s[prefix.len()..])
         })?;
-    // 末尾の区切りは共有ルートの表記ゆれ（`\\wsl.localhost\Ubuntu\`）として許容する。
+    // A trailing separator is tolerated as a notation variant of the share root
+    // (`\\wsl.localhost\Ubuntu\`).
     let distro = distro.trim_end_matches('\\');
     (!distro.is_empty() && !distro.contains('\\')).then(|| distro.to_string())
 }
 
-/// `path` が WSL ディストリビューションの共有ルートちょうどか（[`wsl_distro_name`] の述語版）。
+/// Whether `path` is exactly the share root of a WSL distribution (the predicate form of
+/// [`wsl_distro_name`]).
 pub fn is_wsl_distro_root(path: &Path) -> bool {
     wsl_distro_name(path).is_some()
 }
@@ -63,11 +68,11 @@ mod tests {
             (r"\\wsl.localhost\Ubuntu-24.04", "Ubuntu-24.04"),
             (r"\\wsl.localhost\docker-desktop", "docker-desktop"),
             (r"\\wsl$\Ubuntu", "Ubuntu"),
-            // 末尾区切り付きも共有ルート。
+            // A trailing separator is still a share root.
             (r"\\wsl.localhost\Ubuntu\", "Ubuntu"),
             (r"\\wsl$\Ubuntu\", "Ubuntu"),
-            // UNC のサーバー名・共有名は大小を区別しない。ディストリビューション名そのものは
-            // レジストリ登録どおりの綴りで返す（表示に使うため）。
+            // UNC server and share names are case-insensitive. The distribution name itself is
+            // returned with the spelling it has in the registry (because it is used for display).
             (r"\\WSL.LOCALHOST\Ubuntu", "Ubuntu"),
             (r"\\WSL$\Ubuntu", "Ubuntu"),
         ] {
@@ -79,21 +84,23 @@ mod tests {
     #[test]
     fn rejects_descendants_and_other_unc() {
         for p in [
-            // 配下は共有ルートではない（親は通常どおり 1 段上のディレクトリ）。
+            // A path below it is not a share root (its parent is the directory one level up, as
+            // usual).
             r"\\wsl.localhost\Ubuntu\home",
             r"\\wsl.localhost\Ubuntu\home\user",
-            // 接頭辞だけ・ディストリビューション名が無い。
+            // The prefix alone, with no distribution name.
             r"\\wsl.localhost\",
             r"\\wsl.localhost",
             r"\\wsl$\",
-            // 別サーバーの UNC・ローカルパス・疑似ルート。
+            // A UNC path on another server, a local path, a pseudo root.
             r"\\server\share",
             r"\\wsl.localhost.example.com\share",
             r"C:\Users",
             "wsl://",
             "drives://",
-            // 非 ASCII のサーバー名。接頭辞長のバイト位置が文字境界に当たらないため、
-            // 素朴な `&s[..n]` だと **panic** する（`\\サ` の 2 文字目の途中で切る）。
+            // Non-ASCII server names. The byte position at the prefix length does not fall on a
+            // character boundary, so a naive `&s[..n]` **panics** (it cuts in the middle of the
+            // 2nd character of `\\サ`).
             r"\\サーバー\共有",
             r"\\日本語サーバ\share\folder",
             "あ",

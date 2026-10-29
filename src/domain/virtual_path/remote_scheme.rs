@@ -1,20 +1,24 @@
-//! 手で打てるリモート接続スキームの単一ソース。
+//! The single source of the remote connection schemes that can be typed by hand.
 //!
-//! パーサー（`VirtualPath::from_string`）の分岐・表示の書き出し（`to_canonical_url` /
-//! `address_bar_path`）・接続一覧のプロトコル表示名・アドレスバーのスキーム補完（#1493）は
-//! すべてこの表を参照する。**スキームを足すときはここへ 1 行足す**（解析関数と
-//! `VirtualPath` のバリアントが要るなら、それも併せて足す）。
+//! The branches of the parser (`VirtualPath::from_string`), the rendering of the display forms
+//! (`to_canonical_url` / `address_bar_path`), the protocol display names in the connection list
+//! and the scheme completion in the address bar (#1493) all refer to this table. **When you add a
+//! scheme, add one row here** (and, if it needs a parse function and a `VirtualPath` variant, add
+//! those too).
 //!
-//! S3 / Seafile は FTP / WebDAV とは割り当てが逆で、**短い綴り（`s3://` / `seafile://`）が
-//! TLS（HTTPS）側**にある。`s3://` は AWS のツール群で実サービスを指す綴りとして定着して
-//! いるため。長い綴り（`s3http://` / `seafilehttp://`）は短い綴りを接頭に持たない
-//! （`s3h…` / `seafileh…`）ので、`://` まで含めて比較する限り判定順に依存しない。
+//! S3 / Seafile assign the spellings the other way around from FTP / WebDAV: **the short spelling
+//! (`s3://` / `seafile://`) is the TLS (HTTPS) side**. This is because `s3://` has become
+//! established in AWS tooling as the spelling that points at the real service. The long spellings
+//! (`s3http://` / `seafilehttp://`) do not have the short spelling as a prefix (`s3h…` /
+//! `seafileh…`), so as long as the comparison includes the `://`, the result does not depend on
+//! the order of the checks.
 //!
-//! MEGA（`mega://`、#2536）は **host / port を持たない**（authority 全体がログイン名）うえ
-//! secure の区別も無い（常に TLS）。表では `secure = true` の 1 行だけを持ち、`secure` 列は
-//! 意味を持たない——SFTP と同じく書き出し（[`remote_scheme_name`]）は `secure` を無視する。
+//! MEGA (`mega://`, #2536) has **no host / port** (the whole authority is the login name) and no
+//! secure distinction either (always TLS). The table holds only the single row with
+//! `secure = true`, and the `secure` column has no meaning — as with SFTP, the rendering
+//! ([`remote_scheme_name`]) ignores `secure`.
 
-/// 接続型スキームの系統（`VirtualPath` のバリアントに対応する）。
+/// The family of a connection-type scheme (corresponds to a `VirtualPath` variant).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RemoteFamily {
     Sftp,
@@ -22,20 +26,23 @@ pub enum RemoteFamily {
     WebDav,
     S3,
     Seafile,
-    /// host / port を持たない（authority 全体がログイン名）。secure の区別も無い。
+    /// Has no host / port (the whole authority is the login name). There is no secure
+    /// distinction either.
     Mega,
 }
 
-/// 手で打てるリモートスキーム 1 件。
+/// One remote scheme that can be typed by hand.
 #[derive(Debug, Clone, Copy)]
 pub struct RemoteScheme {
-    /// `://` を含まない小文字の綴り。
+    /// The lowercase spelling, without the `://`.
     pub name: &'static str,
     pub family: RemoteFamily,
-    /// TLS（HTTPS / FTPS / SSH）側か。SFTP は常に真。
+    /// Whether it is the TLS (HTTPS / FTPS / SSH) side. Always true for SFTP.
     pub secure: bool,
-    /// 接続一覧に出す表示名（#1329 の `protocol_label`）。固有名詞で翻訳しないので、表示用でも
-    /// i18n を通さずドメインの表に置く（綴りと表示名を 1 行で並べて食い違いを防ぐのが目的）。
+    /// The display name shown in the connection list (the `protocol_label` of #1329). It is a
+    /// proper noun and is not translated, so even though it is for display it sits in the
+    /// domain's table without going through i18n (the aim is to keep the spelling and the display
+    /// name side by side on one row so they cannot drift apart).
     pub label: &'static str,
 }
 
@@ -53,7 +60,7 @@ const fn scheme(
     }
 }
 
-/// 全リモートスキーム（補完の提示順もこの順）。
+/// All remote schemes (completion also offers them in this order).
 pub const REMOTE_SCHEMES: &[RemoteScheme] = &[
     scheme("sftp", RemoteFamily::Sftp, true, "SFTP"),
     scheme("ftp", RemoteFamily::Ftp, false, "FTP"),
@@ -72,25 +79,26 @@ pub const REMOTE_SCHEMES: &[RemoteScheme] = &[
     scheme("mega", RemoteFamily::Mega, true, "MEGA"),
 ];
 
-/// 系統と secure から書き出すスキーム名を表から引く。SFTP・MEGA は `secure` を無視して
-/// `sftp` / `mega`（1 種類しか無い）。
+/// Looks up in the table the scheme name to render from a family and `secure`. SFTP and MEGA
+/// ignore `secure` and give `sftp` / `mega` (there is only one spelling each).
 ///
-/// 綴りをここで別に持たない（持つと表と書き出しが食い違いうる）。表に無い組は
-/// `remote_scheme_name_covers_every_family` が落とすので、実行時に `expect` へ届くことはない。
+/// The spellings are not kept separately here (that would let the table and the rendering drift
+/// apart). A combination missing from the table makes `remote_scheme_name_covers_every_family`
+/// fail, so it never reaches the `expect` at run time.
 pub fn remote_scheme_name(family: RemoteFamily, secure: bool) -> &'static str {
     REMOTE_SCHEMES
         .iter()
         .find(|s| s.family == family && (single_spelling(family) || s.secure == secure))
         .map(|s| s.name)
-        .expect("REMOTE_SCHEMES は全系統 × secure を持つ")
+        .expect("REMOTE_SCHEMES has every family × secure")
 }
 
-/// secure の区別が無く、綴りが 1 種類しかない系統か。
+/// Whether the family has no secure distinction and only one spelling.
 fn single_spelling(family: RemoteFamily) -> bool {
     matches!(family, RemoteFamily::Sftp | RemoteFamily::Mega)
 }
 
-/// スキーム名（大文字小文字を区別しない）から表の行を引く。
+/// Looks up a table row from a scheme name (case-insensitive).
 pub fn find_remote_scheme(name: &str) -> Option<&'static RemoteScheme> {
     REMOTE_SCHEMES
         .iter()
@@ -102,7 +110,8 @@ mod tests {
     use super::*;
     use crate::domain::virtual_path::VirtualPath;
 
-    /// 網羅 match で全系統を列挙する（バリアント追加でここがコンパイルエラーになる）。
+    /// Enumerates every family with an exhaustive match (adding a variant makes this a compile
+    /// error).
     fn all_families() -> Vec<RemoteFamily> {
         let mut v = Vec::new();
         for f in [
@@ -131,7 +140,7 @@ mod tests {
             let vp = VirtualPath::from_string(&format!("{}://host/dir", s.name));
             let ok = match (&vp, s.family) {
                 (VirtualPath::Sftp { host, .. }, RemoteFamily::Sftp) => host == "host",
-                // MEGA は host を持たず、authority 全体がログイン名。
+                // MEGA has no host; the whole authority is the login name.
                 (VirtualPath::Mega { user, .. }, RemoteFamily::Mega) => user == "host",
                 (VirtualPath::Ftp { host, secure, .. }, RemoteFamily::Ftp)
                 | (VirtualPath::WebDav { host, secure, .. }, RemoteFamily::WebDav)
@@ -141,7 +150,11 @@ mod tests {
                 }
                 _ => false,
             };
-            assert!(ok, "{}:// が表の行と違う形に解析された: {:?}", s.name, vp);
+            assert!(
+                ok,
+                "{}:// was parsed into a form different from its table row: {:?}",
+                s.name, vp
+            );
         }
     }
 
@@ -150,7 +163,8 @@ mod tests {
         for family in all_families() {
             for secure in [true, false] {
                 let name = remote_scheme_name(family, secure);
-                let row = find_remote_scheme(name).unwrap_or_else(|| panic!("{name} が表に無い"));
+                let row = find_remote_scheme(name)
+                    .unwrap_or_else(|| panic!("{name} is not in the table"));
                 assert_eq!(row.family, family);
                 if !single_spelling(family) {
                     assert_eq!(row.secure, secure, "{name}");
@@ -182,7 +196,7 @@ mod tests {
             );
             assert!(
                 REMOTE_SCHEMES[i + 1..].iter().all(|o| o.name != s.name),
-                "重複: {}",
+                "duplicate: {}",
                 s.name
             );
         }

@@ -21,8 +21,9 @@ pub use ops::VirtualPathOps;
 pub use remote_scheme::{
     REMOTE_SCHEMES, RemoteFamily, RemoteScheme, find_remote_scheme, remote_scheme_name,
 };
-// `FileTypeGroup` の定義は domain 直下（#865 で描画側と共用するため引き上げた）。検索の
-// `type=` フィルターと同じ名前空間から引けるよう、ここから再エクスポートし続ける。
+// The definition of `FileTypeGroup` is directly under domain (it was moved up in #865 so that the
+// drawing side can share it). It keeps being re-exported from here so that it can be looked up
+// from the same namespace as the search `type=` filter.
 pub use crate::domain::file_type_group::FileTypeGroup;
 pub use search_query::{
     FileAttribute, RootError, SearchMatcher, SearchQuery, SizeFilter, TypeFilter, format_date,
@@ -30,127 +31,145 @@ pub use search_query::{
 pub use url_normalizer::{
     is_pseudo_root_path, normalize_path_buf, trim_url_body_trailing_slashes, url_scheme,
 };
-// FS 境界パスの連結・分解（`domain::fs_boundary_path`）にもクエリの割り方を配る（#1804）。
+// It also hands the way of splitting the query to the joining and splitting of FS boundary paths
+// (`domain::fs_boundary_path`) (#1804).
 pub use unc::{NETWORK_SHELL_PARSING_NAME, unc_server_root, unc_share_parts, unc_share_root};
 pub(crate) use url_normalizer::split_https_url_query;
 pub use wsl::{WSL_UNC_PREFIX, WSL_UNC_PREFIX_LEGACY, is_wsl_distro_root, wsl_distro_name};
 
-/// `archive://` スキームの接頭辞。`!/` を階層境界として解釈する
-/// [`parser`] と、その境界を壊さずに末尾スラッシュを削る
-/// [`url_normalizer::trim_url_body_trailing_slashes`] が**必ず同じスキームを見る**ための
-/// 単一定義。片方だけが `archive://` と判定すると、境界の `/` を残したまま別スキームとして
-/// 解析される（あるいはその逆）ため、この 2 者は必ずここを共有する。
+/// The prefix of the `archive://` scheme. A single definition so that [`parser`], which
+/// interprets `!/` as the hierarchy boundary, and
+/// [`url_normalizer::trim_url_body_trailing_slashes`], which trims trailing slashes without
+/// breaking that boundary, **always look at the same scheme**. If only one of them judged
+/// something to be `archive://`, it would be parsed as a different scheme with the boundary `/`
+/// left in (or the reverse), so these two always share this.
 const ARCHIVE_URL_PREFIX: &str = "archive://";
 
-/// タグ（#1318）のスキーム接頭辞。**この 1 つの綴りが 2 つのものを表す**:
+/// The scheme prefix of tags (#1318). **This one spelling stands for two things**:
 ///
-/// - `tag://` そのもの … ツリーの「タグ」セクション見出し（`Physical` の疑似ルート）。
-///   [`TAG_ROOT_PATH`](crate::infrastructure::tag_aggregate_filesystem::TAG_ROOT_PATH) が
-///   この定数をそのまま使う。
-/// - `tag://{id}` … そのタグの横断集約ロケーション（[`VirtualPath::TagQuery`]）。
+/// - `tag://` itself … the "Tags" section heading of the tree (a `Physical` pseudo root).
+///   [`TAG_ROOT_PATH`](crate::infrastructure::tag_aggregate_filesystem::TAG_ROOT_PATH) uses this
+///   constant as it is.
+/// - `tag://{id}` … the cross-cutting aggregation location of that tag
+///   ([`VirtualPath::TagQuery`]).
 ///
-/// 見出しと集約で別々の綴りを持たせない（`tags://` と `tag://` のような対）のは、
-/// 「見出しの子＝集約」という関係が URL の形からそのまま読めるようにするため。分けると、
-/// 判定・生成・ドキュメントのすべてで 2 つの綴りの対応表を持つことになる。
+/// The heading and the aggregation are not given separate spellings (a pair like `tags://` and
+/// `tag://`) so that the relationship "a child of the heading = an aggregation" can be read
+/// straight from the shape of the URL. Splitting them would mean keeping a correspondence table of
+/// two spellings in the tests, the generation and the documentation alike.
 pub const TAG_URL_PREFIX: &str = "tag://";
 
-/// 「デバイス」セクション見出し（`devices://`, #1401）の疑似パス。`Physical` の疑似ルートで、
-/// 子は WPD デバイス（[`VirtualPath::Wpd`]）。[`VirtualPath::Wpd`] のルートの親でもあるので
-/// domain に置く（infrastructure の `DEVICES_ROOT_PATH` がこの定数をそのまま使う）。
+/// The pseudo path of the "Devices" section heading (`devices://`, #1401). A `Physical` pseudo
+/// root whose children are WPD devices ([`VirtualPath::Wpd`]). It is also the parent of the root of
+/// [`VirtualPath::Wpd`], so it lives in the domain (the infrastructure's `DEVICES_ROOT_PATH` uses
+/// this constant as it is).
 pub const DEVICES_URL_PREFIX: &str = "devices://";
 
-/// Dropbox Web のホスト部。[`DROPBOX_HOME_URL`] の前半で、両者の関係は
-/// `dropbox_home_url_is_the_host_plus_home` が縛る（片方だけを書き換えると、ホストのみの URL を
-/// ルートへ潰す判定が別のホストを見る）。
+/// The host part of Dropbox Web. The first half of [`DROPBOX_HOME_URL`], and the relationship
+/// between the two is bound by `dropbox_home_url_is_the_host_plus_home` (if only one were
+/// rewritten, the test that collapses a host-only URL into the root would look at a different
+/// host).
 pub(crate) const DROPBOX_HOST_URL: &str = "https://www.dropbox.com";
 
-/// Dropbox のルート（アカウント直下）を表す Web URL。
+/// The Web URL that denotes the root of Dropbox (directly under the account).
 ///
-/// **Dropbox でブラウズできる場所は、この綴りとその配下だけ**（#1800）。入口の判定
-/// （`parser`）・ルート判定と親子の組み立て（`ops`）・API パスへの変換
-/// （[`url_to_api_path`](crate::infrastructure::dropbox_filesystem::models::url_to_api_path)）が
-/// **同じ 1 つの綴り**を見るための単一定義。ここが割れると、入口が受けた場所を FS が
-/// 剥がせず——あるいはその逆に——**表示している場所と中身が食い違う**。
+/// **The only places that can be browsed in Dropbox are this spelling and what is below it**
+/// (#1800). A single definition so that the entrance test (`parser`), the root test and the
+/// assembly of parent and child (`ops`), and the conversion to an API path
+/// ([`url_to_api_path`](crate::infrastructure::dropbox_filesystem::models::url_to_api_path)) look at
+/// **the same one spelling**. If it split, the FS could not strip a place that the entrance
+/// accepted — or the reverse — and **the place displayed and its contents would disagree**.
 pub const DROPBOX_HOME_URL: &str = "https://www.dropbox.com/home";
 
-/// ごみ箱（Recycle Bin）シェル名前空間のパース名（`CLSID_RecycleBin`）。
+/// The parsing name of the Recycle Bin shell namespace (`CLSID_RecycleBin`).
 ///
-/// ツリーのごみ箱ノード（`main_window_initializer`）・シェル API へ渡す解析名
-/// （`local_filesystem::shell_action`）・「いまごみ箱を開いているか」の判定
-/// （[`VirtualPath::is_recycle_bin`]）が**同じ 1 つの文字列**を見るための単一定義。
-/// 以前は 3 箇所に GUID リテラルが散っていた（#1326）。
+/// A single definition so that the Recycle Bin node of the tree (`main_window_initializer`), the
+/// parsing name passed to the shell API (`local_filesystem::shell_action`) and the test "is the
+/// Recycle Bin open right now" ([`VirtualPath::is_recycle_bin`]) look at **the same one string**.
+/// Previously the GUID literal was scattered over 3 places (#1326).
 ///
-/// # ごみ箱の解析名はこの 1 形だけ（#1604 の実測, 2026-08-13）
+/// # The parsing name of the Recycle Bin is this one form only (measured in #1604, 2026-08-13)
 ///
-/// 配下の形（`::{645FF040-…}\<名前>`）は**カレントになりえない**。
+/// The form below it (`::{645FF040-…}\<name>`) **cannot become the current location**.
 ///
-/// - **シェルが解決しない。** `SHCreateItemFromParsingName`（アプリが列挙・存在確認に使う API）
-///   がこの形に `E_FAIL` を返す（ごみ箱に実在する `$R…` 名を渡しても同じ）。
-///   `Shell.Application.NameSpace` でも `null`。**この 1 点で十分**——どこかが文字列として
-///   組み立てたとしても、列挙が `PathNotFound` で落ちるのでカレントにはならない。
-/// - **一覧から降りる経路でも組み立てられない。** ごみ箱を列挙して得る子の解析名は
-///   `C:\$Recycle.Bin\{SID}\$R…`＝**絶対パス**（`SIGDN_DESKTOPABSOLUTEPARSING`, #1564）なので、
-///   [`child_for_listing_item`](VirtualPath::child_for_listing_item) が作るのは
-///   [`Physical`](VirtualPath::Physical)。`item_location.rs` の `join` 経路は
-///   `is_shell()` で早期 return するため通らない。
+/// - **The shell does not resolve it.** `SHCreateItemFromParsingName` (the API the app uses for
+///   enumeration and existence checks) returns `E_FAIL` for this form (the same even when given a
+///   `$R…` name that really exists in the Recycle Bin). `Shell.Application.NameSpace` also gives
+///   `null`. **This single point is enough** — even if somewhere assembles it as a string,
+///   enumeration fails with `PathNotFound`, so it never becomes the current location.
+/// - **It cannot be assembled by descending from a list either.** The parsing name of a child
+///   obtained by enumerating the Recycle Bin is `C:\$Recycle.Bin\{SID}\$R…` = an **absolute path**
+///   (`SIGDN_DESKTOPABSOLUTEPARSING`, #1564), so what
+///   [`child_for_listing_item`](VirtualPath::child_for_listing_item) builds is
+///   [`Physical`](VirtualPath::Physical). The `join` route of `item_location.rs` returns early at
+///   `is_shell()`, so it is not taken.
 ///
-/// ただし `current.join(name)` を直接呼ぶ経路——**アドレス欄への相対名の直打ち**
-/// （`keyboard::navigation` が相対入力をカレントへ連結する）——はこの形の文字列を
-/// **組み立てる**。到達先が無い以上どちらにせよ開けないので、
-/// [`is_recycle_bin_internal`](VirtualPath::is_recycle_bin_internal) が
-/// `Physical` の内部表現と同じ結論（ごみ箱の項目は開かない, #1672）へ合流させる。
+/// However, the routes that call `current.join(name)` directly — **typing a relative name straight
+/// into the address field** (`keyboard::navigation` joins relative input to the current location)
+/// — **do assemble** a string of this form. There is nowhere it can reach, so it cannot be opened
+/// either way, and [`is_recycle_bin_internal`](VirtualPath::is_recycle_bin_internal) merges it into
+/// the same conclusion as the internal representation of `Physical` (an item in the Recycle Bin is
+/// not opened, #1672).
 ///
-/// この前提は `shell_filesystem.rs` の `the_shell_does_not_resolve_a_path_below_the_bin` が
-/// 実 API で等式に固定してある。**落ちたとき**（＝配下形が解決するようになったとき）が、
-/// ここと [`VirtualPath::is_recycle_bin`] の判定を見直す合図。
+/// This premise is pinned as an equation against the real API by
+/// `the_shell_does_not_resolve_a_path_below_the_bin` in `shell_filesystem.rs`. **When that fails**
+/// (= when the form below the root starts to resolve), it is the signal to review the tests here
+/// and in [`VirtualPath::is_recycle_bin`].
 pub const RECYCLE_BIN_PARSING_NAME: &str = "::{645FF040-5081-101B-9F08-00AA002F954E}";
 
-/// シェルの解析名が**ごみ箱そのもの**か。
+/// Whether the shell parsing name is **the Recycle Bin itself**.
 ///
-/// [`VirtualPath::is_recycle_bin`] と比較の中身は同じで、**入力の型と `Search` の扱いが違う**。
-/// あちらは [`VirtualPath`] を受けて `search://` の基点まで透過する「文脈」の述語。こちらは
-/// FS 境界の生パス文字列しか持たない側（`ShellFileSystem::supports_search` /
-/// `RecycleBinSearchBackend`, #1586）のための、**パスの形**を見る述語。
+/// The substance of the comparison is the same as [`VirtualPath::is_recycle_bin`], but **the input
+/// type and the handling of `Search` differ**. That one takes a [`VirtualPath`] and is a "context"
+/// predicate that sees through to the base of a `search://`. This one is a predicate that looks at
+/// **the shape of the path**, for the code that holds only the raw path string at the FS boundary
+/// (`ShellFileSystem::supports_search` / `RecycleBinSearchBackend`, #1586).
 ///
-/// **検索の基点を引き受けてよいかは必ずこちらで決める。** 透過する側を使うと、解析名でない
-/// `search://…` を `SHCreateItemFromParsingName` へ渡すことになる（入れ子の
-/// `search://search://shell://…` は手打ちで到達できる）。
+/// **Whether a search base may be taken on must always be decided by this one.** Using the one that
+/// sees through would hand a `search://…` that is not a parsing name to
+/// `SHCreateItemFromParsingName` (a nested `search://search://shell://…` can be reached by typing
+/// it by hand).
 ///
-/// 解析名の GUID は Shell が大文字で返すが、config から復元したパスなど小文字で来る経路も
-/// あるので大文字小文字を無視して比較し、末尾の区切りだけの違いはルートとして扱う。
+/// The GUID of the parsing name is returned by the shell in uppercase, but there are routes where
+/// it arrives in lowercase, such as a path restored from config, so the comparison ignores case, and
+/// a difference of only a trailing separator is treated as the root.
 pub fn is_recycle_bin_root_parsing_name(parsing_name: &str) -> bool {
     parsing_name
         .trim_end_matches(['\\', '/'])
         .eq_ignore_ascii_case(RECYCLE_BIN_PARSING_NAME)
 }
 
-/// ごみ箱の実体が置かれるボリューム直下のフォルダー名。NTFS / FAT32 のどちらでも同じ綴りで、
-/// 大文字小文字だけが環境によって割れる（`$RECYCLE.BIN` を返すボリュームがある）。
+/// The name of the folder directly under the volume where the actual Recycle Bin is placed. The
+/// spelling is the same on NTFS and FAT32, and only the case differs by environment (some volumes
+/// return `$RECYCLE.BIN`).
 const RECYCLE_BIN_DIR_NAME: &str = "$Recycle.Bin";
 
-/// 物理パスが**ごみ箱の内部表現**を指しているか（#1672）。
+/// Whether a physical path points at **the internal representation of the Recycle Bin** (#1672).
 ///
-/// ごみ箱を列挙して得る子の解析名は `C:\$Recycle.Bin\{SID}\$R…` という絶対パスで
-/// （`SIGDN_DESKTOPABSOLUTEPARSING`, #1564）、これは「削除された項目の置き場所」であって
-/// 利用者に見せる場所ではない。ごみ箱フォルダーそのもの（`C:\$Recycle.Bin`）も、その下の
-/// 任意の深さも同じ 1 つの規則で真になる。
+/// The parsing name of a child obtained by enumerating the Recycle Bin is an absolute path of the
+/// form `C:\$Recycle.Bin\{SID}\$R…` (`SIGDN_DESKTOPABSOLUTEPARSING`, #1564); this is "the place
+/// where deleted items are kept" and not a place to show to the user. The Recycle Bin folder itself
+/// (`C:\$Recycle.Bin`) and any depth below it become true by the same one rule.
 ///
-/// # 真になるのは**ローカルドライブのルート直下**だけ
+/// # It is true only **directly under the root of a local drive**
 ///
-/// `$Recycle.Bin` は**一般のディレクトリ名として作成できる**ので、判定を緩めるほど利用者の
-/// フォルダーを巻き込む。ここが引き受けるのは #1564 で実測した 1 形——ごみ箱の列挙が返す
-/// `SIGDN_DESKTOPABSOLUTEPARSING` は必ずローカルドライブの絶対パスなので、次の 3 つを順に
-/// 満たすものだけを真にする（PR#1685 レビュー P2）:
+/// `$Recycle.Bin` **can be created as an ordinary directory name**, so the looser the test, the more
+/// of the user's folders it catches. What this takes on is the one form measured in #1564 — the
+/// `SIGDN_DESKTOPABSOLUTEPARSING` that the Recycle Bin enumeration returns is always an absolute
+/// path on a local drive, so only what satisfies these 3 conditions in order is made true (PR#1685
+/// review P2):
 ///
-/// 1. 先頭が**ドライブの [`Prefix`](std::path::Prefix)**（`C:` / verbatim の `\\?\C:`）。
-///    **UNC は対象外**——`\\server\share\$Recycle.Bin` は共有のルートに利用者が作れる普通の
-///    ディレクトリで、ごみ箱の列挙からこの形は出てこない。
-/// 2. 続く [`RootDir`](std::path::Component::RootDir)。ドライブ相対（`C:$Recycle.Bin`）や
-///    相対パスは「ルート直下」だと言えないので偽。
-/// 3. その次の構成要素が `$Recycle.Bin`。`C:\work\$Recycle.Bin\notes.txt` は偽。
+/// 1. It starts with a **drive [`Prefix`](std::path::Prefix)** (`C:` / the verbatim `\\?\C:`).
+///    **UNC is out of scope** — `\\server\share\$Recycle.Bin` is an ordinary directory that a user
+///    can create at the root of a share, and this form does not come out of the Recycle Bin
+///    enumeration.
+/// 2. It is followed by a [`RootDir`](std::path::Component::RootDir). A drive-relative path
+///    (`C:$Recycle.Bin`) or a relative path cannot be said to be "directly under the root", so it
+///    is false.
+/// 3. The next component is `$Recycle.Bin`. `C:\work\$Recycle.Bin\notes.txt` is false.
 ///
-/// 前方一致でなく**構成要素**で見るのは、`C:\$Recycle.Bin.bak` のような普通の名前を
-/// 巻き込まないため。大文字小文字はボリュームによって割れる（FAT32 は `$RECYCLE.BIN`）。
+/// It looks at **components** rather than a prefix match so as not to catch ordinary names such as
+/// `C:\$Recycle.Bin.bak`. The case differs by volume (FAT32 has `$RECYCLE.BIN`).
 pub fn is_recycle_bin_internal_path(path: &std::path::Path) -> bool {
     use std::path::{Component, Prefix};
 
@@ -171,12 +190,12 @@ pub fn is_recycle_bin_internal_path(path: &std::path::Path) -> bool {
     )
 }
 
-/// シェルの解析名が**ごみ箱の配下**か（ルート自身は偽）。
+/// Whether the shell parsing name is **below the Recycle Bin** (the root itself is false).
 ///
-/// [`RECYCLE_BIN_PARSING_NAME`] のとおりこの形はシェルが解決しないが、
-/// `current.join(name)` で組み立てる経路（アドレス欄へ相対名を直打ちしたとき）が実際に
-/// 作る。解決できずに `PathNotFound` のモーダルへ落ちるのを、ごみ箱の項目としての扱いへ
-/// 合流させるために見る。
+/// As [`RECYCLE_BIN_PARSING_NAME`] says, the shell does not resolve this form, but the route that
+/// assembles it with `current.join(name)` (when a relative name is typed straight into the address
+/// field) actually creates it. It is looked at so that the case of failing to resolve and falling
+/// to the `PathNotFound` modal is merged into the handling as an item in the Recycle Bin.
 fn is_below_recycle_bin_parsing_name(parsing_name: &str) -> bool {
     if is_recycle_bin_root_parsing_name(parsing_name) {
         return false;
@@ -188,65 +207,66 @@ fn is_below_recycle_bin_parsing_name(parsing_name: &str) -> bool {
         && parsing_name[RECYCLE_BIN_PARSING_NAME.len()..].starts_with(['\\', '/'])
 }
 
-/// 仮想パスを表す列挙型
-/// 物理ファイルシステムのパスと、圧縮ファイル内のパスを統一的に扱う
+/// An enum that represents a virtual path
+/// Handles paths of the physical file system and paths inside an archive in a unified way
 #[derive(Debug, Clone)]
 pub enum VirtualPath {
-    /// 通常の物理ファイルシステム上のパス
+    /// A path on the ordinary physical file system
     Physical(PathBuf),
-    /// 圧縮ファイル内のパス
-    /// archive_path: この圧縮ファイル自身の場所。物理パス(`Physical`)または
-    ///   ネストした別アーカイブ(`Archive`)を指す（多段ネスト対応）。
-    /// internal_path: 圧縮ファイル内の相対パス
+    /// A path inside an archive
+    /// archive_path: the location of this archive itself. Points at a physical path (`Physical`)
+    ///   or at another, nested archive (`Archive`) (multi-level nesting is supported).
+    /// internal_path: the relative path inside the archive
     Archive {
         archive_path: Box<VirtualPath>,
         internal_path: PathBuf,
     },
-    /// シェルネームスペース（仮想フォルダー）
+    /// The shell namespace (virtual folders)
     Shell(String),
-    /// SharePoint Online のパス
-    /// url は RFC 3986 準拠のパーセントエンコード済み https:// URL
-    /// 例: "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Reports"
+    /// A SharePoint Online path
+    /// url is an https:// URL that is percent-encoded per RFC 3986
+    /// Example: "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Reports"
     SharePoint { url: String },
-    /// OneDrive のパス（Consumer / Business 共通、デコード済み）
-    /// Consumer 例: "https://onedrive.live.com/Documents/folder"
-    /// （ドライブルートは "https://onedrive.live.com"。`Documents` は直下の普通のフォルダー, #2790）
-    /// Business 例: "https://contoso-my.sharepoint.com/personal/user_contoso_com/Documents/folder"
+    /// An OneDrive path (shared by Consumer / Business, decoded)
+    /// Consumer example: "https://onedrive.live.com/Documents/folder"
+    /// (the drive root is "https://onedrive.live.com". `Documents` is an ordinary folder directly
+    /// under it, #2790)
+    /// Business example: "https://contoso-my.sharepoint.com/personal/user_contoso_com/Documents/folder"
     OneDrive { url: String },
-    /// Google Drive のパス（ルートからの file_id + 表示名のチェーン）
-    /// ルート例: GoogleDrive { segments: vec![("root".into(), "Google Drive".into())] }
-    /// フォルダー例: GoogleDrive { segments: vec![
+    /// A Google Drive path (a chain of file_id + display name from the root)
+    /// Root example: GoogleDrive { segments: vec![("root".into(), "Google Drive".into())] }
+    /// Folder example: GoogleDrive { segments: vec![
     ///     ("root".into(), "Google Drive".into()),
-    ///     ("abc123".into(), "フォルダー1".into()),
+    ///     ("abc123".into(), "Folder 1".into()),
     /// ]}
     GoogleDrive { segments: Vec<(String, String)> },
-    /// Dropbox のパス（Dropbox Web URL 形式）
-    /// ルート例: "https://www.dropbox.com/home"
-    /// フォルダー例: "https://www.dropbox.com/home/Work/Projects"
+    /// A Dropbox path (in the Dropbox Web URL form)
+    /// Root example: "https://www.dropbox.com/home"
+    /// Folder example: "https://www.dropbox.com/home/Work/Projects"
     Dropbox { url: String },
-    /// Box のパス（ルートからの folder_id/file_id + 表示名のチェーン）。
-    /// Google Drive と同じ ID ベース方式。ルートフォルダーの ID は `"0"`。
-    /// ルート例: Box { segments: vec![("0".into(), "Box".into())] }
-    /// フォルダー例: Box { segments: vec![
+    /// A Box path (a chain of folder_id/file_id + display name from the root).
+    /// The same ID-based scheme as Google Drive. The ID of the root folder is `"0"`.
+    /// Root example: Box { segments: vec![("0".into(), "Box".into())] }
+    /// Folder example: Box { segments: vec![
     ///     ("0".into(), "Box".into()),
-    ///     ("12345".into(), "フォルダー1".into()),
+    ///     ("12345".into(), "Folder 1".into()),
     /// ]}
     Box { segments: Vec<(String, String)> },
-    /// pCloud のパス（ルートからの folder_id/file_id + 表示名のチェーン、#2534）。
-    /// Google Drive / Box と同じ ID ベース方式だが、**id は種別の接頭辞込み**
-    /// （フォルダー `d<folderid>`、ファイル `f<fileid>`）。ID だけで種別が判る。
-    /// ルート例: PCloud { segments: vec![("d0".into(), "pCloud".into())] }
-    /// フォルダー例: PCloud { segments: vec![
+    /// A pCloud path (a chain of folder_id/file_id + display name from the root, #2534).
+    /// The same ID-based scheme as Google Drive / Box, but **the id includes a prefix that marks
+    /// the kind** (folder `d<folderid>`, file `f<fileid>`). The ID alone tells the kind.
+    /// Root example: PCloud { segments: vec![("d0".into(), "pCloud".into())] }
+    /// Folder example: PCloud { segments: vec![
     ///     ("d0".into(), "pCloud".into()),
-    ///     ("d12345".into(), "フォルダー1".into()),
+    ///     ("d12345".into(), "Folder 1".into()),
     /// ]}
     PCloud { segments: Vec<(String, String)> },
-    /// SFTP サーバー上のパス（#539）。
-    /// host / port / user はサーバー identity、path はサーバー上の絶対パス
-    /// （`/` 区切り、ルートは `/`）。正規 URL は `sftp://user@host:port/path`。
-    /// 認証情報（パスワード / 秘密鍵パスフレーズ）は URL に含めず、接続リポジトリ
-    /// （DPAPI 暗号化）が保持する。
-    /// 例: Sftp { host: "example.com".into(), port: 22, user: "alice".into(),
+    /// A path on an SFTP server (#539).
+    /// host / port / user are the server identity, and path is the absolute path on the server
+    /// (`/`-separated, the root is `/`). The canonical URL is `sftp://user@host:port/path`.
+    /// Credentials (the password / the private key passphrase) are not included in the URL and are
+    /// held by the connection repository (DPAPI-encrypted).
+    /// Example: Sftp { host: "example.com".into(), port: 22, user: "alice".into(),
     ///           path: "/home/alice/docs".into() }
     Sftp {
         host: String,
@@ -254,14 +274,15 @@ pub enum VirtualPath {
         user: String,
         path: String,
     },
-    /// FTP / FTPS サーバー上のパス（#871）。
-    /// host / port / user はサーバー identity、path はサーバー上の絶対パス
-    /// （`/` 区切り、ルートは `/`）。`secure` が真なら Explicit FTPS（`ftps://`）、偽なら
-    /// 平文 FTP（`ftp://`）。正規 URL は `ftp://user@host:port/path` /
-    /// `ftps://user@host:port/path`。認証情報（パスワード）は URL に含めず、接続リポジトリ
-    /// （DPAPI 暗号化）が保持する。FTPS のサーバー証明書は指紋 TOFU
-    /// （`infrastructure::cert_tofu`）で検証する。SFTP（#539、SSH ベース）とは別プロトコル。
-    /// 例: Ftp { host: "example.com".into(), port: 21, user: "alice".into(),
+    /// A path on an FTP / FTPS server (#871).
+    /// host / port / user are the server identity, and path is the absolute path on the server
+    /// (`/`-separated, the root is `/`). If `secure` is true it is Explicit FTPS (`ftps://`);
+    /// if false it is plain FTP (`ftp://`). The canonical URL is `ftp://user@host:port/path` /
+    /// `ftps://user@host:port/path`. Credentials (the password) are not included in the URL and are
+    /// held by the connection repository (DPAPI-encrypted). The server certificate of FTPS is
+    /// verified by fingerprint TOFU (`infrastructure::cert_tofu`). It is a different protocol from
+    /// SFTP (#539, SSH-based).
+    /// Example: Ftp { host: "example.com".into(), port: 21, user: "alice".into(),
     ///          path: "/home/alice".into(), secure: true }
     Ftp {
         host: String,
@@ -270,18 +291,19 @@ pub enum VirtualPath {
         path: String,
         secure: bool,
     },
-    /// WebDAV サーバー上のパス（#870）。
-    /// host / port / user はサーバー identity、path はサーバー上の絶対パス
-    /// （`/` 区切り、ルートは `/`）。`secure` が真なら HTTPS（`davs://`）、偽なら
-    /// 平文 HTTP（`webdav://`）。正規 URL は `davs://user@host:port/path` /
-    /// `webdav://user@host:port/path`。認証情報（パスワード）は URL に含めず、接続リポジトリ
-    /// （DPAPI 暗号化）が保持する。`davs://` のサーバー証明書は指紋 TOFU
-    /// （`infrastructure::cert_tofu`）で検証するため、自己署名証明書の NAS にも接続できる。
+    /// A path on a WebDAV server (#870).
+    /// host / port / user are the server identity, and path is the absolute path on the server
+    /// (`/`-separated, the root is `/`). If `secure` is true it is HTTPS (`davs://`); if false it
+    /// is plain HTTP (`webdav://`). The canonical URL is `davs://user@host:port/path` /
+    /// `webdav://user@host:port/path`. Credentials (the password) are not included in the URL and
+    /// are held by the connection repository (DPAPI-encrypted). The server certificate of
+    /// `davs://` is verified by fingerprint TOFU (`infrastructure::cert_tofu`), so it can connect to
+    /// a NAS with a self-signed certificate too.
     ///
-    /// Nextcloud/ownCloud のようにベース URL が `/remote.php/dav/files/USER` の階層下にある
-    /// 場合も、その絶対パスをそのまま `path` に持つ（FTP/SFTP と同じ「サーバー上の絶対パス」
-    /// モデル）。
-    /// 例: WebDav { host: "cloud.example.com".into(), port: 443, user: "alice".into(),
+    /// Even when the base URL is under a hierarchy such as `/remote.php/dav/files/USER`, as in
+    /// Nextcloud/ownCloud, that absolute path is held as it is in `path` (the same "absolute path
+    /// on the server" model as FTP/SFTP).
+    /// Example: WebDav { host: "cloud.example.com".into(), port: 443, user: "alice".into(),
     ///             path: "/remote.php/dav/files/alice".into(), secure: true }
     WebDav {
         host: String,
@@ -290,25 +312,27 @@ pub enum VirtualPath {
         path: String,
         secure: bool,
     },
-    /// Amazon S3 / S3 互換ストレージ上のパス（#407）。
+    /// A path on Amazon S3 / S3-compatible storage (#407).
     ///
-    /// host / port はエンドポイント identity（AWS なら `s3.ap-northeast-1.amazonaws.com`、
-    /// Cloudflare R2 なら `{account}.r2.cloudflarestorage.com`、MinIO なら `localhost:9000`）、
-    /// `user` はアクセスキー ID（非秘匿の識別子。同じエンドポイントを別アカウントで
-    /// 使い分けられるよう identity に含める）。
+    /// host / port are the endpoint identity (`s3.ap-northeast-1.amazonaws.com` for AWS,
+    /// `{account}.r2.cloudflarestorage.com` for Cloudflare R2, `localhost:9000` for MinIO), and
+    /// `user` is the access key ID (a non-secret identifier; it is included in the identity so that
+    /// the same endpoint can be used with different accounts).
     ///
-    /// `path` は **`/バケット名/キー`** 形式で、ルート `/` はバケット一覧を指す。S3 のキー空間は
-    /// フラットだが、`ListObjectsV2` の `delimiter=/` が返す `CommonPrefixes` をフォルダーとして
-    /// 見せるため、UI からは通常の階層に見える。
+    /// `path` is of the form **`/bucket-name/key`**, and the root `/` points at the bucket list. The
+    /// key space of S3 is flat, but the `CommonPrefixes` that `delimiter=/` of `ListObjectsV2`
+    /// returns are shown as folders, so it looks like an ordinary hierarchy from the UI.
     ///
-    /// `secure` が真なら HTTPS（`s3://`）、偽なら平文 HTTP（`s3http://`）。**既定の短い
-    /// スキーム側を HTTPS に割り当てている**のは、`s3://` が AWS のツール群で実サービス
-    /// （常に TLS）を指す綴りとして定着しているため。平文は開発用の MinIO などに限られる
-    /// ので、FTP / WebDAV とは逆に長い綴りを平文へ割り当てた。
+    /// If `secure` is true it is HTTPS (`s3://`); if false it is plain HTTP (`s3http://`). **The
+    /// default short scheme is assigned to HTTPS** because `s3://` has become established in AWS
+    /// tooling as the spelling that points at the real service (always TLS). Plain text is limited
+    /// to development MinIO and the like, so the long spelling was assigned to plain text, the
+    /// opposite of FTP / WebDAV.
     ///
-    /// シークレットアクセスキーは URL に含めず、接続リポジトリ（DPAPI 暗号化）が保持する。
+    /// The secret access key is not included in the URL and is held by the connection repository
+    /// (DPAPI-encrypted).
     ///
-    /// 例: S3 { host: "s3.ap-northeast-1.amazonaws.com".into(), port: 443,
+    /// Example: S3 { host: "s3.ap-northeast-1.amazonaws.com".into(), port: 443,
     ///          user: "AKIAEXAMPLE".into(), path: "/my-bucket/reports".into(), secure: true }
     S3 {
         host: String,
@@ -317,22 +341,26 @@ pub enum VirtualPath {
         path: String,
         secure: bool,
     },
-    /// Seafile（Web API）上のパス（#2537）。
+    /// A path on Seafile (Web API) (#2537).
     ///
-    /// host / port はサーバーの identity、`user` は**ログイン名（メールアドレス）**。
-    /// 同じサーバーを別アカウントで使い分けられるよう identity に含める。
+    /// host / port are the identity of the server, and `user` is the **login name (an email
+    /// address)**. It is included in the identity so that the same server can be used with
+    /// different accounts.
     ///
-    /// `path` は **`/<repo_id>/<ライブラリ内パス>`** 形式で、ルート `/` はライブラリ一覧を指す。
-    /// ライブラリは名前でなく **repo_id（UUID）で識別する**——同名のライブラリが並ぶ
-    /// （自分で同名を作れる・共有された物が自分の物と同名になる、実測）ため、名前では
-    /// 一意にならない。名前は表示名（`get_display_name`）としてだけ使う。
+    /// `path` is of the form **`/<repo_id>/<path inside the library>`**, and the root `/` points at
+    /// the library list. A library is identified **by repo_id (a UUID), not by name** — libraries
+    /// with the same name can sit side by side (you can create one with the same name yourself, and
+    /// a shared one can have the same name as your own; measured), so a name is not unique. The name
+    /// is used only as the display name (`get_display_name`).
     ///
-    /// `secure` が真なら HTTPS（`seafile://`）、偽なら平文 HTTP（`seafilehttp://`）。
-    /// S3 と同じ割り当てで、短い綴りを TLS 側に置いている。
+    /// If `secure` is true it is HTTPS (`seafile://`); if false it is plain HTTP
+    /// (`seafilehttp://`). The assignment is the same as S3, with the short spelling on the TLS
+    /// side.
     ///
-    /// API トークンは URL に含めず、接続リポジトリ（DPAPI 暗号化）が保持する。
+    /// The API token is not included in the URL and is held by the connection repository
+    /// (DPAPI-encrypted).
     ///
-    /// 例: Seafile { host: "seafile.example.com".into(), port: 443,
+    /// Example: Seafile { host: "seafile.example.com".into(), port: 443,
     ///               user: "alice@example.com".into(),
     ///               path: "/0f3c…-repo-id/docs".into(), secure: true }
     Seafile {
@@ -342,59 +370,67 @@ pub enum VirtualPath {
         path: String,
         secure: bool,
     },
-    /// MEGA（mega.nz）上のパス（#2536）。
+    /// A path on MEGA (mega.nz) (#2536).
     ///
-    /// ホストは固定（`mega.nz`）なので持たない。`user` は**ログイン名（メールアドレス。
-    /// `MegaConnections::endpoint_profile` と同じ trim + 小文字の正規形）**で、同じ端末で
-    /// 複数アカウントを使い分けられるよう identity に含める。
+    /// The host is fixed (`mega.nz`), so it is not held. `user` is the **login name (an email
+    /// address; the same trimmed + lowercased canonical form as
+    /// `MegaConnections::endpoint_profile`)**, and it is included in the identity so that several
+    /// accounts can be used on the same machine.
     ///
-    /// `path` は**境界パス**で、`/`（Cloud Drive のルート）か `/<h>/<h>/…`（ルート直下から
-    /// 順のノードハンドルの連鎖。ハンドルは base64url 8 文字）。MEGA は同じ親に同名のノードが
-    /// 並びうるので名前では指せず、**全階層で表示名と区間が別物**（Seafile はルート直下だけ）。
-    /// 表示名は FS の `get_display_name` が担う。
+    /// `path` is a **boundary path**, either `/` (the root of Cloud Drive) or `/<h>/<h>/…` (a chain
+    /// of node handles in order from directly under the root; a handle is 8 base64url characters).
+    /// MEGA can have nodes with the same name under the same parent, so a node cannot be pointed at
+    /// by name, and **at every level the display name and the segment are different things**
+    /// (Seafile differs only directly under the root). The display name is handled by the FS's
+    /// `get_display_name`.
     ///
-    /// 正規 URL は `mega://<ログイン名>/<h>/<h>`（authority 全体がログイン名で、`@` を含む
-    /// メールアドレスをそのまま書く。host:port は無い）。セッションは URL に含めず、接続
-    /// リポジトリ（DPAPI 暗号化）が保持する。
+    /// The canonical URL is `mega://<login name>/<h>/<h>` (the whole authority is the login name,
+    /// and an email address containing `@` is written as it is; there is no host:port). The session
+    /// is not included in the URL and is held by the connection repository (DPAPI-encrypted).
     ///
-    /// 例: Mega { user: "alice@example.com".into(), path: "/AbCd1234/EfGh5678".into() }
+    /// Example: Mega { user: "alice@example.com".into(), path: "/AbCd1234/EfGh5678".into() }
     Mega { user: String, path: String },
-    /// WPD（MTP/PTP）デバイス上のパス（#1401）。`wpd://<デバイス名>/<ストレージ>/…`。
+    /// A path on a WPD (MTP/PTP) device (#1401). `wpd://<device name>/<storage>/…`.
     ///
-    /// `device` は URL のホスト部＝利用者向けのデバイス名（空白・日本語・` (2)` を含みうる）。
-    /// 照合は大文字小文字を無視する。`path` はデバイス内パスで、必ず `/` 始まり・`/` 区切り
-    /// （ルートは `/`）。ポートも認証も無いので接続型の `RemoteFamily` には入れない。
+    /// `device` is the host part of the URL = the device name shown to the user (it can contain
+    /// whitespace, Japanese characters and ` (2)`). Matching ignores case. `path` is the path inside
+    /// the device, and always starts with `/` and is `/`-separated (the root is `/`). It has neither
+    /// a port nor authentication, so it is not put into the connection-type `RemoteFamily`.
     ///
-    /// 例: Wpd { device: "Pixel 8".into(), path: "/内部共有ストレージ/DCIM".into() }
+    /// Example: `Wpd { device: "Pixel 8".into(), path: "/内部共有ストレージ/DCIM".into() }`
     Wpd { device: String, path: String },
-    /// 検索結果のロケーション（#482）。
-    /// base: 検索対象のルート（検索を開始したフォルダー）
-    /// query: 検索条件
-    /// 正規 URL 形式: `search://{base の正規 URL}?q={term}`。詳細フィルター（#650 / #800 / #941）を
-    /// 指定した場合のみ `&type={種類}` / `&modified_since={YYYY-MM-DD}` / `&content={内容語}` /
-    /// `&empty=folders` が続く。base の正規 URL 自身がクエリを持つとき（共有リンク等）のみ
-    /// `search://?base={エンコード済み base}&q={term}` 形式になる（#1026）。
+    /// The location of search results (#482).
+    /// base: the root of the search target (the folder where the search was started)
+    /// query: the search conditions
+    /// Canonical URL form: `search://{canonical URL of base}?q={term}`. Only when detailed filters
+    /// (#650 / #800 / #941) are specified, `&type={kind}` / `&modified_since={YYYY-MM-DD}` /
+    /// `&content={content term}` / `&empty=folders` follow. Only when the canonical URL of base has
+    /// a query itself (a sharing link and the like) does it take the form
+    /// `search://?base={encoded base}&q={term}` (#1026).
     ///
-    /// `query` を箱に入れるのは、条件のフィールドが増えるたびに `VirtualPath` 全体が膨らむのを
-    /// 止めるため（#1400 で `in:` / `exclude:` を足した時点で 216 バイトになり、`VirtualPath` を
-    /// 素で持つ enum が軒並み `large_enum_variant` に掛かった）。パスは至る所で複製されるので、
-    /// 検索でないパスが検索条件ぶんの大きさを払わないようにする。
+    /// `query` is boxed to stop the whole `VirtualPath` from growing every time a field is added to
+    /// the conditions (when `in:` / `exclude:` were added in #1400 it reached 216 bytes, and every
+    /// enum that holds a `VirtualPath` directly was caught by `large_enum_variant`). A path is
+    /// cloned everywhere, so a path that is not a search is kept from paying the size of the search
+    /// conditions.
     Search {
         base: Box<VirtualPath>,
         query: Box<SearchQuery>,
     },
-    /// タグの横断集約ロケーション（#1318）。`id` は [`TagId`](crate::domain::tag::TagId) の
-    /// 文字列（`t1` / `t2` …）。正規 URL 形式は `tag://{id}`。
+    /// The cross-cutting aggregation location of a tag (#1318). `id` is the string of a
+    /// [`TagId`](crate::domain::tag::TagId) (`t1` / `t2` …). The canonical URL form is
+    /// `tag://{id}`.
     ///
-    /// このロケーションが並べるのは、そのタグが付いた**あらゆる場所の実体**で、項目ごとに
-    /// 出所 FS が違う（ローカルとクラウドが同じ一覧に並ぶ）。したがって「行ける場所」を
-    /// 表す通常のパスとは違い、**配下に降りる操作を持たない**——[`join`] は子を完全な
-    /// ロケーションとして解釈し、[`parent`] はタグ見出し（`tag://`）を返す。
+    /// What this location lists is the **real entities from every location** that carry that tag,
+    /// and the source FS differs by item (local and cloud are listed in the same list). Therefore,
+    /// unlike an ordinary path, which denotes "a place you can go to", it **has no operation to
+    /// descend below it** — [`join`] interprets a child as a complete location, and [`parent`]
+    /// returns the tag heading (`tag://`).
     ///
-    /// `tag://`（id が空）は**このバリアントにならない**。あちらはツリーの「タグ」セクション
-    /// 見出しで、`pinned://` と同じ `Physical` の疑似ルートとして扱う（[`from_string`] は
-    /// 非空の id のときだけこのバリアントを作る）。1 つのスキームで見出しと集約を兼ねる形に
-    /// してあるので、綴りは 1 つしか無い。
+    /// `tag://` (with an empty id) **does not become this variant**. That is the "Tags" section
+    /// heading of the tree and is treated as a `Physical` pseudo root, like `pinned://`
+    /// ([`from_string`] creates this variant only for a non-empty id). One scheme serves as both the
+    /// heading and the aggregation, so there is only one spelling.
     ///
     /// [`join`]: crate::domain::virtual_path::VirtualPathOps::join
     /// [`parent`]: crate::domain::virtual_path::VirtualPathOps::parent
@@ -419,16 +455,16 @@ impl PartialEq for VirtualPath {
             (Self::Shell(a), Self::Shell(b)) => a == b,
             (Self::SharePoint { url: a }, Self::SharePoint { url: b }) => a == b,
             (Self::OneDrive { url: a }, Self::OneDrive { url: b }) => a == b,
-            // file_id チェーンのみで比較（表示名は無視）
+            // Compare only the file_id chain (the display name is ignored)
             (Self::GoogleDrive { segments: a }, Self::GoogleDrive { segments: b }) => {
                 a.iter().map(|(id, _)| id).eq(b.iter().map(|(id, _)| id))
             }
             (Self::Dropbox { url: a }, Self::Dropbox { url: b }) => a == b,
-            // file_id チェーンのみで比較（表示名は無視）
+            // Compare only the file_id chain (the display name is ignored)
             (Self::Box { segments: a }, Self::Box { segments: b }) => {
                 a.iter().map(|(id, _)| id).eq(b.iter().map(|(id, _)| id))
             }
-            // file_id チェーンのみで比較（表示名は無視）
+            // Compare only the file_id chain (the display name is ignored)
             (Self::PCloud { segments: a }, Self::PCloud { segments: b }) => {
                 a.iter().map(|(id, _)| id).eq(b.iter().map(|(id, _)| id))
             }
@@ -510,7 +546,8 @@ impl PartialEq for VirtualPath {
                     secure: s2,
                 },
             ) => h1 == h2 && p1 == p2 && u1 == u2 && pa1 == pa2 && s1 == s2,
-            // デバイス名は大文字小文字を区別しない（`WpdDevices::resolve` の照合と同じ）。
+            // The device name is case-insensitive (the same as the matching of
+            // `WpdDevices::resolve`).
             (
                 Self::Wpd {
                     device: d1,
@@ -550,14 +587,15 @@ impl PartialEq for VirtualPath {
 impl Eq for VirtualPath {}
 
 impl VirtualPath {
-    // ─── コンストラクタ ───────────────────────────────────────────────────
+    // ─── Constructors ─────────────────────────────────────────────────────
 
-    /// 物理パスから生成
+    /// Creates from a physical path
     pub fn from_physical(path: PathBuf) -> Self {
         Self::Physical(path)
     }
 
-    /// 圧縮ファイル内パスを生成（物理アーカイブを前提とした後方互換コンストラクタ）
+    /// Creates a path inside an archive (a backward-compatible constructor that assumes a
+    /// physical archive)
     pub fn from_archive(archive_path: PathBuf, internal_path: PathBuf) -> Self {
         Self::Archive {
             archive_path: Box::new(Self::Physical(archive_path)),
@@ -565,11 +603,11 @@ impl VirtualPath {
         }
     }
 
-    /// 現在のパス `current` 内にあるアーカイブファイル（`item_path`）へ侵入した
-    /// `VirtualPath`（そのアーカイブの中身ルート）を返す。
-    /// - `current` が `Archive` の場合は `item_path` をアーカイブ内相対パスとして扱い、
-    ///   ネスト（アーカイブ内アーカイブ）として構築する。
-    /// - それ以外（物理など）は `item_path` を物理パスとして扱う。
+    /// Returns the `VirtualPath` (the contents root of that archive) obtained by entering the
+    /// archive file (`item_path`) located inside the current path `current`.
+    /// - If `current` is an `Archive`, `item_path` is treated as a relative path inside the
+    ///   archive, and is built as nesting (an archive inside an archive).
+    /// - Otherwise (physical and so on), `item_path` is treated as a physical path.
     pub fn enter_archive(current: &VirtualPath, item_path: PathBuf) -> Self {
         let archive_file = match current {
             VirtualPath::Archive { archive_path, .. } => VirtualPath::Archive {
@@ -584,32 +622,35 @@ impl VirtualPath {
         }
     }
 
-    /// 物理パスに含まれるアーカイブ成分を解決して構築する（#1199）。
+    /// Builds a path by resolving the archive components contained in a physical path (#1199).
     ///
-    /// `C:\work\src.zip\Report.txt` のように**アーカイブファイルの先にコンポーネントが続く**
-    /// 形を [`Archive`](Self::Archive) へ組み立てる。一覧から Enter で入る経路は
-    /// [`enter_archive`](Self::enter_archive) を通るので `Archive` になるが、argv / IPC のように
-    /// 外から来たパスはこの関数を通さないと `Physical` のまま `LocalFileSystem` へ落ち、
-    /// アーカイブファイルをディレクトリとして列挙しようとして `ERROR_DIRECTORY_INVALID` で
-    /// 失敗する。
+    /// Assembles a form such as `C:\work\src.zip\Report.txt`, in which **components continue past
+    /// the archive file**, into an [`Archive`](Self::Archive). The route of entering by Enter from
+    /// a list goes through [`enter_archive`](Self::enter_archive), so it becomes an `Archive`, but a
+    /// path that comes from outside, such as argv / IPC, unless it goes through this function, falls
+    /// to `LocalFileSystem` as `Physical`, tries to enumerate the archive file as a directory, and
+    /// fails with `ERROR_DIRECTORY_INVALID`.
     ///
-    /// ネスト（アーカイブ内アーカイブ、#526 / #1094）も同じ規則で多段に組み立てる。結果は
-    /// `enter_archive` や `archive://` の解析（[`parser`]）が作る形と一致する。
+    /// Nesting (an archive inside an archive, #526 / #1094) is also assembled in multiple levels by
+    /// the same rule. The result matches the form that `enter_archive` and the parsing of
+    /// `archive://` ([`parser`]) build.
     ///
-    /// `is_archive_file` は「その候補が**実体としてアーカイブファイル**か」の判定で、拡張子で
-    /// 足切りしたうえで実体を問い合わせる（本番は `FileSystemRouter::is_archive_file`）。
-    /// **拡張子だけで決めてはいけない。**
+    /// `is_archive_file` is the test "is that candidate **really an archive file as an entity**",
+    /// which cuts off by extension first and then asks about the entity (in production,
+    /// `FileSystemRouter::is_archive_file`). **It must not be decided by the extension alone.**
     ///
-    /// - 物理側: `foo.zip` という名前の**ディレクトリ**は作れる。誤認すると、今まで開けていた
-    ///   場所が開けなくなる。
-    /// - アーカイブ内側: ZIP の中に `assets.zip/` という**ディレクトリ**があり得る。一覧経路は
-    ///   `entry.is_dir` を拡張子より先に見て `Directory` として扱う（`ArchiveFileSystem`）ので、
-    ///   ここで拡張子だけを見ると**一覧では開けるパスが argv からだけ開けなくなる**（PR#1205 レビュー）。
+    /// - Physical side: a **directory** named `foo.zip` can be created. Misrecognizing it makes a
+    ///   place that could be opened until now impossible to open.
+    /// - Inside an archive: a ZIP can contain a **directory** named `assets.zip/`. The listing route
+    ///   looks at `entry.is_dir` before the extension and treats it as a `Directory`
+    ///   (`ArchiveFileSystem`), so looking only at the extension here would make **a path that can
+    ///   be opened from the list impossible to open only from argv** (PR#1205 review).
     ///
-    /// 末尾コンポーネントがアーカイブの場合（`C:\work\src.zip` 自体を渡した形）は分割しない。
-    /// これは「アーカイブファイルという 1 項目」を指しており、親フォルダーを開いてそれを選択する
-    /// 従来の扱いが正しい。末尾も「場所」として中へ入りたい入口（アドレスバー）は
-    /// [`from_physical_entering_archives`](Self::from_physical_entering_archives) を使う。
+    /// When the last component is an archive (the form that passes `C:\work\src.zip` itself), it
+    /// is not split. This points at "the single item that is an archive file", and the existing
+    /// handling of opening the parent folder and selecting it is correct. An entry point that wants
+    /// to enter the last one as a "location" too (the address bar) uses
+    /// [`from_physical_entering_archives`](Self::from_physical_entering_archives).
     pub fn from_physical_resolving_archives<F>(path: PathBuf, is_archive_file: F) -> Self
     where
         F: Fn(&Self) -> bool,
@@ -617,17 +658,20 @@ impl VirtualPath {
         Self::resolve_physical_archives(path, is_archive_file, false)
     }
 
-    /// [`from_physical_resolving_archives`](Self::from_physical_resolving_archives) の変種で、
-    /// **末尾コンポーネントがアーカイブファイルならその中身ルートへ入る**（#1212）。
+    /// A variant of [`from_physical_resolving_archives`](Self::from_physical_resolving_archives),
+    /// where **if the last component is an archive file, it enters the contents root of that
+    /// archive** (#1212).
     ///
-    /// アドレスバーの編集初期値は [`address_bar_path`](Self::address_bar_path) のネイティブ表記
-    /// （`C:\work\src.zip` / `C:\work\src.zip\docs`）で、Enter 側はこれを再解釈して「その場所へ
-    /// 行く」必要がある。アーカイブのルートを表示中は初期値が**アーカイブファイル自身のパス**に
-    /// なるため、末尾を分割対象外とする argv / IPC 向けの規則のままだと `Physical` に残り、
-    /// `LocalFileSystem` がファイルをディレクトリとして列挙して `ERROR_DIRECTORY_INVALID` になる。
+    /// The initial edit value of the address bar is the native notation of
+    /// [`address_bar_path`](Self::address_bar_path) (`C:\work\src.zip` / `C:\work\src.zip\docs`),
+    /// and the Enter side has to reinterpret it and "go to that location". While the root of an
+    /// archive is displayed, the initial value is **the path of the archive file itself**, so with
+    /// the rule for argv / IPC, which excludes the last component from splitting, it would stay
+    /// `Physical`, and `LocalFileSystem` would enumerate the file as a directory and fail with
+    /// `ERROR_DIRECTORY_INVALID`.
     ///
-    /// 判定規則そのものは共通で、`is_archive_file` が実体を確かめる（`foo.zip` という名前の
-    /// ディレクトリは昇格しない）。
+    /// The test rule itself is shared, and `is_archive_file` confirms the entity (a directory named
+    /// `foo.zip` is not promoted).
     pub fn from_physical_entering_archives<F>(path: PathBuf, is_archive_file: F) -> Self
     where
         F: Fn(&Self) -> bool,
@@ -635,15 +679,17 @@ impl VirtualPath {
         Self::resolve_physical_archives(path, is_archive_file, true)
     }
 
-    /// [`from_physical_resolving_archives`](Self::from_physical_resolving_archives) /
-    /// [`from_physical_entering_archives`](Self::from_physical_entering_archives) の共通本体。
-    /// `enter_trailing` は「末尾コンポーネントがアーカイブファイルのとき中身ルートへ入るか」。
+    /// The shared body of [`from_physical_resolving_archives`](Self::from_physical_resolving_archives) /
+    /// [`from_physical_entering_archives`](Self::from_physical_entering_archives).
+    /// `enter_trailing` is "whether to enter the contents root when the last component is an
+    /// archive file".
     fn resolve_physical_archives<F>(path: PathBuf, is_archive_file: F, enter_trailing: bool) -> Self
     where
         F: Fn(&Self) -> bool,
     {
         let components: Vec<_> = path.components().collect();
-        // 最外の物理アーカイブを探す。末尾は `enter_trailing` のときだけ対象。
+        // Look for the outermost physical archive. The last component is a target only when
+        // `enter_trailing` is set.
         let split_candidates = if enter_trailing {
             components.len()
         } else {
@@ -657,8 +703,9 @@ impl VirtualPath {
             return Self::Physical(path);
         };
 
-        // `archive_file` は「今いるアーカイブファイル自身」を指す VirtualPath、`internal` は
-        // その中の相対パス。内側のアーカイブに当たるたびに 1 段深くする。
+        // `archive_file` is the VirtualPath that points at "the archive file we are in right now",
+        // and `internal` is the relative path inside it. Each time an inner archive is hit, it goes
+        // one level deeper.
         let mut archive_file = Self::Physical(components[..=split].iter().collect());
         let mut internal = PathBuf::new();
         let last = components.len() - 1;
@@ -667,7 +714,8 @@ impl VirtualPath {
             if (i < last || enter_trailing)
                 && is_archive_extension(&component.as_os_str().to_string_lossy())
             {
-                // 「アーカイブ拡張子だが実体はディレクトリ」なら昇格せず、内部パスとして積み続ける。
+                // If it is "an archive extension but really a directory", it is not promoted and
+                // keeps accumulating as an internal path.
                 let nested = Self::Archive {
                     archive_path: Box::new(archive_file.clone()),
                     internal_path: internal.clone(),
@@ -684,9 +732,9 @@ impl VirtualPath {
         }
     }
 
-    /// ネストの最外にある物理アーカイブファイルのパスを返す。
-    /// `archive_path` チェーンを辿り、最初に到達した `Physical` の `PathBuf` を返す。
-    /// アイコン取得など「実体ファイルの場所」が必要な箇所で使う。
+    /// Returns the path of the physical archive file at the outermost level of the nesting.
+    /// Follows the `archive_path` chain and returns the `PathBuf` of the first `Physical` reached.
+    /// Used where "the location of the real file" is needed, such as getting an icon.
     pub fn outermost_physical_path(&self) -> Option<&PathBuf> {
         match self {
             VirtualPath::Physical(p) => Some(p),
@@ -695,53 +743,58 @@ impl VirtualPath {
         }
     }
 
-    /// シェルパスを生成
+    /// Creates a shell path
     pub fn from_shell(parsing_name: String) -> Self {
         Self::Shell(parsing_name)
     }
 
-    // ─── 型チェック ───────────────────────────────────────────────────────
+    // ─── Type checks ──────────────────────────────────────────────────────
 
-    /// [`Physical`](Self::Physical) バリアントかどうか（#882）。
+    /// Whether this is the [`Physical`](Self::Physical) variant (#882).
     ///
-    /// **「ローカルの実体パス」とは限らない**。疑似ルート（`drives://` / `pinned://` /
-    /// `onedrive-root://` 等）も `Physical` に URL 形の文字列を入れて表される。実体のフォルダーか
-    /// どうかは、これに加えて **FS がローカル実体 FS そのものか**を見て判定すること。
+    /// **It is not necessarily "a local real path"**. A pseudo root (`drives://` / `pinned://` /
+    /// `onedrive-root://` and the like) is also represented by putting a URL-shaped string into
+    /// `Physical`. To tell whether it is a real folder, also look at **whether the FS is the local
+    /// real FS itself**, in addition to this.
     pub fn is_physical(&self) -> bool {
         matches!(self, Self::Physical(_))
     }
 
-    /// 圧縮ファイル内かどうか
+    /// Whether this is inside an archive
     pub fn is_in_archive(&self) -> bool {
         matches!(self, Self::Archive { .. })
     }
 
-    /// Shell関連かどうか
+    /// Whether this is Shell-related
     pub fn is_shell(&self) -> bool {
         matches!(self, Self::Shell(_))
     }
 
-    /// **ごみ箱の文脈にいるか**（#1326 / #1586）。復元・全復元・ごみ箱を空にする、および
-    /// 一覧のコンテキストメニューの出し分けは、すべてこの 1 つの述語に乗る。
+    /// **Whether we are in the context of the Recycle Bin** (#1326 / #1586). Restore, restore all,
+    /// emptying the Recycle Bin, and the choice of what to show in the context menu of the list all
+    /// ride on this one predicate.
     ///
-    /// 真になるのは 2 つ:
+    /// It is true in 2 cases:
     ///
-    /// - ごみ箱（シェル名前空間）**そのもの**（[`is_recycle_bin_root_parsing_name`]）。
-    ///   配下は見ない。[`RECYCLE_BIN_PARSING_NAME`] のとおり配下の解析名は存在せず、**ごみ箱の
-    ///   中のフォルダーはそもそもカレントになれない**——遷移は
-    ///   [`is_recycle_bin_internal`](Self::is_recycle_bin_internal) で止まる（#1672）。
-    ///   仮に届いたとしても偽であるべきで、それは復元の実体である `undelete` verb がごみ箱
-    ///   **直下**のエントリにしかなく、中身に「元に戻す」を出しても実らないため（#1586）。
-    ///   以前は「降りられるから」と配下を含む比較にしていたが、その理由づけは実測で成り立た
-    ///   なかった（#1604）し、いまは降りられもしない。
-    /// - **ごみ箱を基点にした検索結果**（`search://shell://::{645FF040-…}?q=…`, #1586）。
-    ///   検索結果のカレントは [`Search`](Self::Search) なので、ここを透過させないと
-    ///   ごみ箱の中を検索して目的の項目を見つけても復元へ到達できない。
+    /// - The Recycle Bin (the shell namespace) **itself** ([`is_recycle_bin_root_parsing_name`]).
+    ///   What is below it is not looked at. As [`RECYCLE_BIN_PARSING_NAME`] says, a parsing name
+    ///   below it does not exist, and **a folder inside the Recycle Bin cannot become the current
+    ///   location in the first place** — navigation stops at
+    ///   [`is_recycle_bin_internal`](Self::is_recycle_bin_internal) (#1672). Even if one did get
+    ///   here, it should be false, because the `undelete` verb that is the substance of the restore
+    ///   exists only on entries **directly under** the Recycle Bin, and offering "Undo" on what is
+    ///   inside would not take effect (#1586). It used to be a comparison that included what is
+    ///   below it, "because you can descend", but that reasoning did not hold up in measurement
+    ///   (#1604), and now you cannot descend either.
+    /// - **Search results based at the Recycle Bin** (`search://shell://::{645FF040-…}?q=…`,
+    ///   #1586). The current location of search results is a [`Search`](Self::Search), so unless
+    ///   this sees through it, even after searching inside the Recycle Bin and finding the item you
+    ///   want, you cannot reach the restore.
     ///
-    /// **判定対象は「場所」であって「パスの形」ではない。** 真だからといって
-    /// [`to_fs_path`](Self::to_fs_path) がシェルの解析名を返すとは限らない——検索結果では
-    /// `search://…` の URL が返る。シェル API へ渡す解析名が要る場面では
-    /// [`search_base`](Self::search_base) で基点まで降りること。
+    /// **What is tested is the "location", not "the shape of the path".** Even when it is true,
+    /// [`to_fs_path`](Self::to_fs_path) does not necessarily return the shell parsing name — for
+    /// search results it returns the `search://…` URL. Where the parsing name to pass to the shell
+    /// API is needed, descend to the base with [`search_base`](Self::search_base).
     pub fn is_recycle_bin(&self) -> bool {
         match self {
             Self::Shell(s) => is_recycle_bin_root_parsing_name(s),
@@ -750,29 +803,34 @@ impl VirtualPath {
         }
     }
 
-    /// **ごみ箱の内部表現を指しているか**（#1672）。ごみ箱の項目を開こうとしたときに作られる
-    /// パスがこれで、[`is_recycle_bin`](Self::is_recycle_bin)（＝ごみ箱という場所にいるか）とは
-    /// **真になる対象が重ならない**——ごみ箱そのものは前者が真・後者が偽で、削除済み項目は逆。
+    /// **Whether this points at the internal representation of the Recycle Bin** (#1672). This is
+    /// the path built when an attempt is made to open an item in the Recycle Bin, and **the sets
+    /// for which it is true do not overlap** with [`is_recycle_bin`](Self::is_recycle_bin) (= are we
+    /// at the place called the Recycle Bin) — for the Recycle Bin itself the latter is true and
+    /// this one is false, and for a deleted item it is the reverse.
     ///
-    /// 真になる形は 2 つある:
+    /// There are 2 forms for which it is true:
     ///
-    /// - [`Physical`](Self::Physical) の `C:\$Recycle.Bin\{SID}\$R…`
-    ///   （[`is_recycle_bin_internal_path`]）。ごみ箱の一覧・ツリーが持つ子のパスで、そのまま
-    ///   開くと `$Recycle.Bin` の内部表現がアドレスバーに出る。リンク切れのシンボリック
-    ///   リンクなら列挙が `ERROR_PATH_NOT_FOUND` で落ちてエラーになる。
-    /// - [`Shell`](Self::Shell) の `::{645FF040-…}\<名前>`
-    ///   （[`is_below_recycle_bin_parsing_name`]）。`current.join(name)` が作る形＝ごみ箱を
-    ///   開いた状態でアドレス欄へ相対名を直打ちしたとき。
+    /// - The `C:\$Recycle.Bin\{SID}\$R…` of [`Physical`](Self::Physical)
+    ///   ([`is_recycle_bin_internal_path`]). The path of a child held by the list and the tree of
+    ///   the Recycle Bin; opening it as it is puts the internal representation of `$Recycle.Bin` in
+    ///   the address bar. For a dangling symbolic link, the enumeration fails with
+    ///   `ERROR_PATH_NOT_FOUND` and it becomes an error.
+    /// - The `::{645FF040-…}\<name>` of [`Shell`](Self::Shell)
+    ///   ([`is_below_recycle_bin_parsing_name`]). The form that `current.join(name)` builds = when,
+    ///   with the Recycle Bin open, a relative name is typed straight into the address field.
     ///
-    /// [`Search`](Self::Search) と [`Archive`](Self::Archive) は基底へ再帰する。**ごみ箱を基点に
-    /// した検索そのもの（`search://shell://::{645FF040-…}?q=…`）は偽**——基底がごみ箱ルートなので
-    /// 上の 2 形のどちらでもなく、検索結果を開く導線（#1586）はここで塞がらない。真になるのは
-    /// その検索結果の項目を開いたとき（基底が `Physical` の内部表現）。
+    /// [`Search`](Self::Search) and [`Archive`](Self::Archive) recurse into their base. **A search
+    /// based at the Recycle Bin itself (`search://shell://::{645FF040-…}?q=…`) is false** — the base
+    /// is the Recycle Bin root, so it is neither of the 2 forms above, and the path to open search
+    /// results (#1586) is not blocked here. It becomes true when an item of those search results is
+    /// opened (the base is the internal representation of `Physical`).
     ///
-    /// **判定対象は「遷移先」であって「いまいる場所」ではない。** ナビゲーションの合流点
-    /// （`Navigator::prepare_set_path`）とファイル実行の合流点
-    /// （`FileExecuteController::open_file_item`）がこれを見るので、一覧・ツリー・アドレスバー
-    /// 直打ち・履歴のどこから来ても同じ結論になる。
+    /// **What is tested is "the destination", not "the place we are now".** The merge point of
+    /// navigation (`Navigator::prepare_set_path`) and the merge point of file execution
+    /// (`FileExecuteController::open_file_item`) look at this, so the same conclusion comes out
+    /// whether the request comes from the list, the tree, a direct address-bar entry or the
+    /// history.
     pub fn is_recycle_bin_internal(&self) -> bool {
         match self {
             Self::Physical(p) => is_recycle_bin_internal_path(p),
@@ -783,80 +841,83 @@ impl VirtualPath {
         }
     }
 
-    /// SharePoint関連かどうか
+    /// Whether this is SharePoint-related
     pub fn is_sharepoint(&self) -> bool {
         matches!(self, Self::SharePoint { .. })
     }
 
-    /// OneDrive関連かどうか
+    /// Whether this is OneDrive-related
     pub fn is_onedrive(&self) -> bool {
         matches!(self, Self::OneDrive { .. })
     }
 
-    /// Google Drive 関連かどうか
+    /// Whether this is Google Drive-related
     pub fn is_google_drive(&self) -> bool {
         matches!(self, Self::GoogleDrive { .. })
     }
 
-    /// Dropbox 関連かどうか
+    /// Whether this is Dropbox-related
     pub fn is_dropbox(&self) -> bool {
         matches!(self, Self::Dropbox { .. })
     }
 
-    /// Box 関連かどうか
+    /// Whether this is Box-related
     pub fn is_box(&self) -> bool {
         matches!(self, Self::Box { .. })
     }
 
-    /// pCloud 関連かどうか
+    /// Whether this is pCloud-related
     pub fn is_pcloud(&self) -> bool {
         matches!(self, Self::PCloud { .. })
     }
 
-    /// SFTP（`sftp://`）かどうか
+    /// Whether this is SFTP (`sftp://`)
     pub fn is_sftp(&self) -> bool {
         matches!(self, Self::Sftp { .. })
     }
 
-    /// FTP / FTPS（`ftp://` / `ftps://`）かどうか
+    /// Whether this is FTP / FTPS (`ftp://` / `ftps://`)
     pub fn is_ftp(&self) -> bool {
         matches!(self, Self::Ftp { .. })
     }
 
-    /// WebDAV（`webdav://` / `davs://`）かどうか
+    /// Whether this is WebDAV (`webdav://` / `davs://`)
     pub fn is_webdav(&self) -> bool {
         matches!(self, Self::WebDav { .. })
     }
 
-    /// Amazon S3 / S3 互換（`s3://` / `s3http://`）かどうか
+    /// Whether this is Amazon S3 / S3-compatible (`s3://` / `s3http://`)
     pub fn is_s3(&self) -> bool {
         matches!(self, Self::S3 { .. })
     }
 
-    /// Seafile（`seafile://` / `seafilehttp://`、#2537）かどうか
+    /// Whether this is Seafile (`seafile://` / `seafilehttp://`, #2537)
     pub fn is_seafile(&self) -> bool {
         matches!(self, Self::Seafile { .. })
     }
 
-    /// MEGA（`mega://`、#2536）かどうか
+    /// Whether this is MEGA (`mega://`, #2536)
     pub fn is_mega(&self) -> bool {
         matches!(self, Self::Mega { .. })
     }
 
-    /// WPD デバイス（`wpd://`、#1401）かどうか
+    /// Whether this is a WPD device (`wpd://`, #1401)
     pub fn is_wpd(&self) -> bool {
         matches!(self, Self::Wpd { .. })
     }
 
-    /// 書庫ルート（圧縮ファイル自身）か。`internal_path` が文字列として空か `"."`（`./` は含まない。
-    /// `parent()` の Archive 枝が元から見ていた集合と同じ）。
+    /// Whether this is an archive root (the archive file itself). `internal_path` is empty as a
+    /// string or `"."` (`./` is not included; the same set that the Archive branch of `parent()`
+    /// looked at from the start).
     ///
-    /// **書庫 FS の天井**である。`parent()` はここで `archive_path.parent()`＝書庫ファイルが
-    /// 置かれた場所（物理フォルダー、ネストなら親書庫内のフォルダー）へ抜け、別の FS の
-    /// 管轄に入る（#2174）。`parent()` の Archive 枝はこの述語で判定する（対）。
+    /// This is **the ceiling of the archive FS**. Here `parent()` gets out to `archive_path.parent()`
+    /// = the place where the archive file sits (a physical folder, or for nesting a folder inside
+    /// the parent archive), and enters the jurisdiction of a different FS (#2174). The Archive
+    /// branch of `parent()` decides with this predicate (a pair).
     ///
-    /// `is_root_location()` とは別物: 書庫ルートは親フォルダーの中の 1 項目なので転送でき、
-    /// ファイル操作で消える（`is_root_location` は偽のまま）。
+    /// It is a different thing from `is_root_location()`: an archive root is one item inside the
+    /// parent folder, so it can be transferred and it disappears with a file operation
+    /// (`is_root_location` stays false).
     pub fn is_archive_root(&self) -> bool {
         match self {
             Self::Archive { internal_path, .. } => {
@@ -866,36 +927,41 @@ impl VirtualPath {
         }
     }
 
-    /// 検索結果ロケーション（`search://`）かどうか
+    /// Whether this is a search-results location (`search://`)
     pub fn is_search(&self) -> bool {
         matches!(self, Self::Search { .. })
     }
 
-    /// タグの横断集約ロケーション（`tag://{id}`）かどうか（#1318）。
+    /// Whether this is a cross-cutting tag aggregation location (`tag://{id}`) (#1318).
     ///
-    /// **「タグ」セクション見出し（`tag://`）は含まない。** あちらは `Physical` の疑似ルート
-    /// で、判定はセクションレジストリ（`is_section_root`）が持つ。
+    /// **The "Tags" section heading (`tag://`) is not included.** That is a `Physical` pseudo root,
+    /// and the section registry (`is_section_root`) holds the test for it.
     pub fn is_tag_query(&self) -> bool {
         matches!(self, Self::TagQuery { .. })
     }
 
-    /// サブフォルダー平坦化表示（`search://…?flatten=1`、#1424）か。メニューのチェック表示と
-    /// トグルの向き（入る / 戻る）が同じ判定を引くよう、形の判定をここ 1 本に置く。
+    /// Whether this is the subfolder-flattened display (`search://…?flatten=1`, #1424). The test of
+    /// the shape is placed here in one place so that the check mark of the menu and the direction
+    /// of the toggle (enter / return) consult the same test.
     pub fn is_flattened_search(&self) -> bool {
         matches!(self, Self::Search { query, .. } if query.flatten)
     }
 
-    /// **実体を持たない合成ビュー**（`search://` / `tag://{id}`）か（#482 / #1318）。
+    /// Whether this is a **synthetic view that has no entities of its own** (`search://` /
+    /// `tag://{id}`) (#482 / #1318).
     ///
-    /// どちらも「別の場所にある実体を集めて見せている」ロケーションで、そこ自身に物を
-    /// 置く場所が無い。転送・貼り付けの**宛先にできない**判定はこの 1 つを見る。
+    /// Both are locations that "gather and show entities located elsewhere", and there is no place
+    /// in them to put things. The test of being **unable to be the destination** of a transfer or a
+    /// paste looks at this one.
     ///
-    /// 2 つを個別に並べる（`is_search() || is_tag_query()`）形にしないのは、宛先ガードが
-    /// 複数あり、片方だけ足した日に「検索へは貼れないのにタグの一覧へは貼れる」という
-    /// 食い違いが出るため（#1753 と同じ型）。
+    /// The two are not listed separately (`is_search() || is_tag_query()`) because there are
+    /// multiple destination guards, and on the day only one of them gets the addition, a mismatch
+    /// such as "cannot paste into a search but can paste into a tag list" would appear (the same
+    /// type as #1753).
     ///
-    /// セクション見出し（`pinned://` 等）はここに含めない。あちらは読み取り専用の疑似 FS
-    /// として `as_writable()` が `None` を返すので、通常の書き込みガードが受け持つ。
+    /// Section headings (`pinned://` and the like) are not included here. Those are read-only
+    /// pseudo file systems for which `as_writable()` returns `None`, so the ordinary write guard
+    /// handles them.
     pub fn is_synthetic_view(&self) -> bool {
         match self {
             Self::Search { .. } | Self::TagQuery { .. } => true,
@@ -918,9 +984,10 @@ impl VirtualPath {
         }
     }
 
-    /// 検索ロケーション（`search://`）の検索起点 `base` を返す。検索でなければ `None`。
-    /// 検索結果の「場所」列（#653）が、各項目の実体パスを base 基準の相対パスへ
-    /// 変換するために base の実体パスを引く用途。
+    /// Returns the search starting point `base` of a search location (`search://`). `None` if it is
+    /// not a search. Used by the "Location" column of the search results (#653), which looks up the
+    /// real path of base in order to convert the real path of each item into a path relative to
+    /// base.
     pub fn search_base(&self) -> Option<&VirtualPath> {
         match self {
             Self::Search { base, .. } => Some(base),
@@ -928,14 +995,15 @@ impl VirtualPath {
         }
     }
 
-    // ─── 構造的判別子・ケイパビリティ（#777） ───────────────────────────────
-    // presentation が FS インスタンス無しで問い合わせられる純粋述語。散在する
-    // `matches!(VirtualPath::{SharePoint|OneDrive|...})` の手書きグループ（定義が
-    // 食い違いがち）の単一置換先。いずれも全バリアント網羅 match で `_ =>` を避け、
-    // 新バリアント追加時にコンパイルエラーで検出漏れを防ぐ。
+    // ─── Structural discriminators and capabilities (#777) ────────────────
+    // Pure predicates that presentation can query without an FS instance. The single replacement
+    // for the hand-written groups of `matches!(VirtualPath::{SharePoint|OneDrive|...})` that were
+    // scattered around (whose definitions tended to diverge). All of them use an exhaustive match
+    // over every variant and avoid `_ =>`, so that adding a new variant causes a compile error and
+    // prevents a missed detection.
 
-    /// クラウドストレージ（SharePoint / OneDrive / Google Drive / Dropbox / Box / pCloud）か。
-    /// 「クラウドか」の手書き `matches!` グループの単一定義。
+    /// Whether this is cloud storage (SharePoint / OneDrive / Google Drive / Dropbox / Box /
+    /// pCloud). The single definition of the hand-written `matches!` group for "is it cloud".
     pub fn is_cloud(&self) -> bool {
         match self {
             Self::SharePoint { .. }
@@ -955,21 +1023,25 @@ impl VirtualPath {
             | Self::Mega { .. }
             | Self::Wpd { .. }
             | Self::Search { .. }
-            // タグ集約はクラウドではない。**中身にクラウド項目が並ぶこと**とは別の話で、
-            // ここが真になると「このロケーションはクラウド上にある」を前提にした分岐
-            // （認証・URL 区切り・サービス解決）が一斉に効いてしまう（#1318）。
+            // Tag aggregation is not cloud. This is a separate matter from **cloud items being
+            // listed in its contents**; if this became true, the branches that presuppose "this
+            // location is on the cloud" (authentication, URL separation, service resolution) would
+            // all take effect at once (#1318).
             | Self::TagQuery { .. } => false,
         }
     }
 
-    /// 接続型（SFTP / FTP・FTPS / WebDAV / S3 / Seafile / MEGA / WPD）か。
+    /// Whether this is a connection type (SFTP / FTP·FTPS / WebDAV / S3 / Seafile / MEGA / WPD).
     ///
-    /// [`is_cloud`](Self::is_cloud) と別の述語にしてあるのは、両者が**認証・列挙の作法の違う
-    /// 別系統**だから（接続型は OAuth を持たず、接続プロファイルと資格情報で繋ぐ。WPD は
-    /// プロファイルも資格情報も持たず、解決のたびに接続中のデバイスを名前で引く）。
-    /// どちらも真になるバリアントは無い。アドレスは `/` 始まりの境界パスを持つ——SFTP / FTP /
-    /// WebDAV / WPD は名前のパス（`/home/...`）、S3 は `/バケット/キー`、Seafile はルート直下が
-    /// リポジトリ ID、MEGA は全階層がノードハンドルの連鎖で、名前のパスとは限らない。FS 境界の表記は [`to_fs_path`](Self::to_fs_path) が返すその 1 本。
+    /// It is a separate predicate from [`is_cloud`](Self::is_cloud) because the two are **separate
+    /// families with different conventions for authentication and enumeration** (a connection type
+    /// has no OAuth and connects with a connection profile and credentials. WPD has neither a
+    /// profile nor credentials, and looks up the connected device by name every time it resolves).
+    /// There is no variant for which both are true. The address has a boundary path that starts with
+    /// `/` — SFTP / FTP / WebDAV / WPD have a path of names (`/home/...`), S3 has
+    /// `/bucket/key`, Seafile has the repository ID directly under the root, and MEGA has a chain
+    /// of node handles at every level, so it is not necessarily a path of names. The notation at
+    /// the FS boundary is the single one that [`to_fs_path`](Self::to_fs_path) returns.
     pub fn is_connection(&self) -> bool {
         match self {
             Self::Sftp { .. }
@@ -993,9 +1065,10 @@ impl VirtualPath {
         }
     }
 
-    /// クラウドバリアントに対応する認証サービス種別。非クラウドは `None`。
-    /// OneDrive は URL で Personal（MSA: `onedrive.live.com` / `1drv.ms`）と
-    /// Business（`-my.sharepoint.com`）を判別する（`parser` の URL 判定と同基準）。
+    /// The authentication service kind that corresponds to a cloud variant. `None` for non-cloud.
+    /// For OneDrive, Personal (MSA: `onedrive.live.com` / `1drv.ms`) and Business
+    /// (`-my.sharepoint.com`) are told apart by the URL (the same criteria as the URL test of
+    /// `parser`).
     pub fn service_type(&self) -> Option<crate::domain::auth::ServiceType> {
         use crate::domain::auth::ServiceType;
         match self {
@@ -1009,8 +1082,9 @@ impl VirtualPath {
             Self::Dropbox { .. } => Some(ServiceType::Dropbox),
             Self::Box { .. } => Some(ServiceType::Box),
             Self::PCloud { .. } => Some(ServiceType::PCloud),
-            // SFTP / FTP / WebDAV / S3 / Seafile / MEGA は接続型（ConnectionProfile + Credential）
-            // で認証し、WPD は認証を持たない。どちらも OAuth 前提の ServiceType とは別系統のため None。
+            // SFTP / FTP / WebDAV / S3 / Seafile / MEGA authenticate as connection types
+            // (ConnectionProfile + Credential), and WPD has no authentication. Both are a separate
+            // family from the OAuth-based ServiceType, so None.
             Self::Sftp { .. }
             | Self::Ftp { .. }
             | Self::WebDav { .. }
@@ -1026,8 +1100,9 @@ impl VirtualPath {
         }
     }
 
-    /// 不透明 ID ベースのロケーション（Google Drive / Box / pCloud）か。
-    /// segments 継承や `vpath_to_dir` の ID 特例（最終セグメントの file_id を渡す）判定に使う。
+    /// Whether this is an opaque-ID-based location (Google Drive / Box / pCloud).
+    /// Used for the inheritance of segments and for the test of the ID special case of
+    /// `vpath_to_dir` (passing the file_id of the last segment).
     pub fn is_id_based(&self) -> bool {
         match self {
             Self::GoogleDrive { .. } | Self::Box { .. } | Self::PCloud { .. } => true,
@@ -1045,25 +1120,27 @@ impl VirtualPath {
             | Self::Mega { .. }
             | Self::Wpd { .. }
             | Self::Search { .. }
-            // タグの**付与キー**はフラット ID を採る（#1317）が、それは項目側の話。
-            // ロケーションとしての `tag://{id}` は ID チェーンを持たない。
+            // The **assignment key** of a tag takes a flat ID (#1317), but that is a matter on the
+            // item side. `tag://{id}` as a location has no ID chain.
             | Self::TagQuery { .. } => false,
         }
     }
 
-    /// FS 境界（宛先/転送）でパス文字列として渡す形を返す。
-    /// `file_operation_controller` の `vpath_to_dir` を VirtualPath メソッド化したもの
-    /// （SharePoint は生 URL、Archive は internal_path、ID ベースは最終セグメントの
-    /// file_id、その他は正規 URL）。将来 4〜5 箇所の重複 match を一本化する土台。
-    /// 本 Issue では定義追加のみで消費側の全置換は P2（#778）。
+    /// Returns the form passed as a path string at the FS boundary (destination / transfer).
+    /// `vpath_to_dir` of `file_operation_controller` turned into a VirtualPath method (SharePoint
+    /// is the raw URL, Archive is internal_path, ID-based is the file_id of the last segment, and
+    /// everything else is the canonical URL). The groundwork for unifying the 4 to 5 duplicated
+    /// matches in the future.
+    /// This Issue only adds the definition, and replacing all the consumers is P2 (#778).
     pub fn fs_boundary_path(&self) -> PathBuf {
         match self {
             Self::Physical(p) => p.clone(),
             Self::SharePoint { url } => PathBuf::from(url),
             Self::Archive { internal_path, .. } => internal_path.clone(),
-            // 接続型は境界パスをそのまま FS 操作へ渡す。SFTP / FTP / WebDAV / WPD は名前の
-            // パス（`/home/...`）、S3 は `/バケット/キー`、Seafile はルート直下がリポジトリ ID、
-            // MEGA はノードハンドルの連鎖。いずれも `/` 区切りの絶対パス。
+            // A connection type passes the boundary path to the FS operation as it is. SFTP / FTP /
+            // WebDAV / WPD have a path of names (`/home/...`), S3 has `/bucket/key`, Seafile has the
+            // repository ID directly under the root, and MEGA has a chain of node handles. All are
+            // `/`-separated absolute paths.
             Self::Sftp { path, .. }
             | Self::Ftp { path, .. }
             | Self::WebDav { path, .. }
@@ -1082,7 +1159,7 @@ impl VirtualPath {
         }
     }
 
-    /// SMB/UNCパス（\\server\share 形式）かどうかを返す
+    /// Returns whether this is an SMB/UNC path (the \\server\share form)
     pub fn is_smb(&self) -> bool {
         match self {
             VirtualPath::Physical(p) => {
@@ -1097,9 +1174,9 @@ impl VirtualPath {
         }
     }
 
-    // ─── 変換 ─────────────────────────────────────────────────────────────
+    // ─── Conversions ──────────────────────────────────────────────────────
 
-    /// 物理パスとして取得できる場合は取得
+    /// Gets it as a physical path when that is possible
     pub fn as_physical_path(&self) -> Option<&PathBuf> {
         match self {
             VirtualPath::Physical(p) => Some(p),
@@ -1123,7 +1200,7 @@ impl VirtualPath {
         }
     }
 
-    /// Google Drive 専用: 現在のパスに子フォルダーを追加した新しい VirtualPath を返す
+    /// Google Drive only: returns a new VirtualPath with a child folder added to the current path
     pub fn google_drive_child(&self, file_id: &str, display_name: &str) -> Option<Self> {
         if let Self::GoogleDrive { segments } = self {
             let mut new_segments = segments.clone();
@@ -1136,7 +1213,7 @@ impl VirtualPath {
         }
     }
 
-    /// Box 専用: 現在のパスに子フォルダーを追加した新しい VirtualPath を返す
+    /// Box only: returns a new VirtualPath with a child folder added to the current path
     pub fn box_child(&self, file_id: &str, display_name: &str) -> Option<Self> {
         if let Self::Box { segments } = self {
             let mut new_segments = segments.clone();
@@ -1149,7 +1226,8 @@ impl VirtualPath {
         }
     }
 
-    /// pCloud 専用: 現在のパスに子（`d<id>` / `f<id>`）を追加した新しい VirtualPath を返す
+    /// pCloud only: returns a new VirtualPath with a child (`d<id>` / `f<id>`) added to the current
+    /// path
     pub fn pcloud_child(&self, id: &str, display_name: &str) -> Option<Self> {
         if let Self::PCloud { segments } = self {
             let mut new_segments = segments.clone();
@@ -1162,12 +1240,14 @@ impl VirtualPath {
         }
     }
 
-    /// ID ベースのクラウド（Google Drive / Box / pCloud）で、子項目の生パス
-    /// （`gdrive://<id>` / `box://<id>` / `pcloud://<id>` 断片）と表示名から子 VirtualPath を構築する。
+    /// For an ID-based cloud (Google Drive / Box / pCloud), builds a child VirtualPath from the raw
+    /// path of the child item (a `gdrive://<id>` / `box://<id>` / `pcloud://<id>` fragment) and the
+    /// display name.
     ///
-    /// scheme 接頭辞の除去とバリアント別 child 構築（[`google_drive_child`](Self::google_drive_child)
-    /// / [`box_child`](Self::box_child)）を一本化する（#780）。非 ID ベース、または child 構築に
-    /// 失敗した場合は `None`（呼び出し側は `from_string` フォールバックする）。
+    /// Unifies the removal of the scheme prefix and the per-variant child construction
+    /// ([`google_drive_child`](Self::google_drive_child) / [`box_child`](Self::box_child)) (#780).
+    /// `None` if it is not ID-based or the child construction failed (the caller falls back to
+    /// `from_string`).
     pub fn id_based_child(&self, raw_child_path: &str, display_name: &str) -> Option<Self> {
         match self {
             Self::GoogleDrive { .. } => {
@@ -1192,74 +1272,88 @@ impl VirtualPath {
         }
     }
 
-    /// リスティング項目（`FileItem`）の生パス文字列と表示名から、その項目を指す子
-    /// `VirtualPath` を構築する。一覧の活性化（ダブルクリック / Enter）・中クリックの
-    /// 「新しいタブで開く」・`IDM_FILE_OPEN` が共有する、導出規則の単一ソース:
+    /// Builds the child `VirtualPath` that points at a listing item (`FileItem`), from its raw path
+    /// string and display name. The single source of the derivation rule shared by list activation
+    /// (double click / Enter), the middle click "open in a new tab", and `IDM_FILE_OPEN`:
     ///
-    /// 0. 現在地が検索結果（`search://`）なら、生パスは基底 FS の境界パス。基点から
-    ///    [`sibling_from_fs_path`](Self::sibling_from_fs_path) で復元する（#1774）。
-    ///    タグ集約（`tag://{id}`）なら、生パスがそのままロケーション。
-    /// 1. 生パスがシェルパス（`::{...}`）または絶対パスなら、そのまま `from_string`。
-    ///    （物理ファイル/シェル項目は `FileItem.path` が完全な絶対パス／パースネーム。）
-    /// 2. ID ベースのクラウド（Google Drive / Box）なら `id_based_child`（`gdrive://` /
-    ///    `box://` 断片から file_id を取り出し child を構築）。
-    /// 3. それ以外（SharePoint / OneDrive / Dropbox など URL チェーン系）は表示名で `join`。
-    /// 4. `join` が `None`（＝配下を持たない場所＝不透明な共有リンク、#1808）なら、行が持つ
-    ///    `webUrl` をそのままロケーションとして使う。
+    /// 0. If the current location is search results (`search://`), the raw path is the boundary path
+    ///    of the underlying FS. It is restored from the base with
+    ///    [`sibling_from_fs_path`](Self::sibling_from_fs_path) (#1774).
+    ///    For tag aggregation (`tag://{id}`), the raw path is the location as it is.
+    /// 1. If the raw path is a shell path (`::{...}`) or an absolute path, `from_string` as it is.
+    ///    (For a physical file / shell item, `FileItem.path` is a complete absolute path / parsing
+    ///    name.)
+    /// 2. For an ID-based cloud (Google Drive / Box), `id_based_child` (takes the file_id from the
+    ///    `gdrive://` / `box://` fragment and builds the child).
+    /// 3. Otherwise (the URL-chain kinds such as SharePoint / OneDrive / Dropbox), `join` by the
+    ///    display name.
+    /// 4. If `join` is `None` (= a place that has no descendants = an opaque sharing link, #1808),
+    ///    the `webUrl` that the row holds is used as the location as it is.
     ///
-    /// # 検索結果を先に見る理由（#1715）
+    /// # Why search results are looked at first (#1715)
     ///
-    /// 検索の行は「現在地の子」ではなく**任意の場所にある実体**で、`item.path` はその実体を
-    /// 指す（ピン留め・タグのキー導出
-    /// [`item_canonical_url`](crate::application::navigator::item_canonical_url) が合成一覧に
-    /// ついて置いているのと同じ規則）。パスの形は基点の FS で変わる——ローカルなら
-    /// 絶対パスなので 1 で通るが、**クラウド基底の検索（#652）では URL やフラット ID** で、
-    /// 1 の `Path::is_absolute()` は Windows のパス判定なので偽になる。2 も `self` が
-    /// `Search` なので `None`。結果 3 の `Search::join` ＝ `base.join(表示名)` へ落ち、
-    /// `/Work` を基点に `/Work/Sub/Hit` を見つけても `/Work/Hit` を開く（Google Drive / Box
-    /// では表示名を file_id として積んだ無効なパスになる）。
+    /// A row of a search is not "a child of the current location" but **an entity at an arbitrary
+    /// place**, and `item.path` points at that entity (the same rule that
+    /// [`item_canonical_url`](crate::application::navigator::item_canonical_url), the key derivation
+    /// for pinning and tags, applies to synthetic listings). The shape of the path changes with the
+    /// FS of the base — for local it is an absolute path, so it passes at 1, but **in a
+    /// cloud-based search (#652) it is a URL or a flat ID**, and the `Path::is_absolute()` of 1 is a
+    /// Windows path test, so it is false. 2 is also `None` because `self` is a `Search`. It falls to
+    /// the `Search::join` of 3 = `base.join(display name)`, and even when `/Work/Sub/Hit` is found
+    /// from the base `/Work`, it opens `/Work/Hit` (with Google Drive / Box it becomes an invalid
+    /// path with the display name stacked as a file_id).
     ///
-    /// **行の値は「完全なロケーション」ではなく基底 FS の境界パス**（#1774）。同じに見えるのは
-    /// 境界形と正規 URL が一致する FS だけで、SFTP / FTP / WebDAV / S3 / アーカイブでは別物に
-    /// なる。基点からの復元は [`sibling_from_fs_path`](Self::sibling_from_fs_path) に集約する。
+    /// **The value of a row is not "a complete location" but the boundary path of the underlying
+    /// FS** (#1774). They look the same only on file systems where the boundary form and the
+    /// canonical URL coincide, and they are different things on SFTP / FTP / WebDAV / S3 / archives.
+    /// Restoration from the base is gathered into
+    /// [`sibling_from_fs_path`](Self::sibling_from_fs_path).
     ///
-    /// サブツリー一括適用ジョブ（#485）の再帰走査が、後で同フォルダーへナビゲートした
-    /// ときと同じ `to_canonical_url()` キーを得るために使う（キー整合の単一ソース）。
+    /// Used so that the recursive scan of the subtree bulk-apply job (#485) obtains the same
+    /// `to_canonical_url()` key as when one navigates to the same folder later (the single source
+    /// of key consistency).
     pub fn child_for_listing_item(&self, raw_child_path: &str, display_name: &str) -> Self {
-        // 合成一覧（検索結果 #482 / タグ集約 #1318）の行は別の場所の実体を指す。以降の分岐
-        // （カレントを基点に子を組み立てる形）はどれも当てはまらないので、ここで抜ける。
+        // A row of a synthetic listing (search results #482 / tag aggregation #1318) points at an
+        // entity in a different place. None of the later branches (the form that builds a child
+        // from the current location as the base) applies, so it exits here.
         //
-        // 検索は基点から復元する（#1774）。行が持つのは**基底 FS の境界パス**で、スキームを
-        // 境界へ持ち込まない FS（SFTP / FTP / WebDAV / S3 / アーカイブ）では `from_string` が
-        // `Physical` と読み、実在しないローカルパスを開くことになる。
+        // A search is restored from its base (#1774). What the row holds is the **boundary path of
+        // the underlying FS**, and on file systems that do not bring the scheme into the boundary
+        // (SFTP / FTP / WebDAV / S3 / archives) `from_string` would read it as `Physical` and open
+        // a local path that does not exist.
         if let Self::Search { base, .. } = self {
             return base.sibling_from_fs_path(Path::new(raw_child_path));
         }
-        // 残る合成一覧はタグ集約（`tag://{id}`）。項目ごとに出所 FS が違うので復元する基点が
-        // 無い代わりに、行の値がすでに完全なロケーションになっている。
+        // The remaining synthetic listing is tag aggregation (`tag://{id}`). The source FS differs
+        // by item, so there is no base to restore from, but in exchange the value of the row is
+        // already a complete location.
         if self.is_synthetic_view() {
             return Self::from_string(raw_child_path);
         }
-        // Seafile のルート（ライブラリ一覧）の行は、表示名がライブラリ名で境界パスの区間が
-        // repo_id（同名ライブラリが並ぶため ID で識別する、#2537）。名前で join すると表示名を
-        // repo_id として組んでしまうので、**行の境界パス**から組む。ライブラリ内の行は名前と
-        // 区間が一致するので、どの階層でも同じ規則でよい。
+        // For a row at the Seafile root (the library list), the display name is the library name
+        // and the segment of the boundary path is the repo_id (libraries with the same name can sit
+        // side by side, so they are identified by ID, #2537). Joining by name would build the
+        // display name in as the repo_id, so it is built from **the boundary path of the row**. For
+        // a row inside a library the name and the segment coincide, so the same rule works at every
+        // level.
         //
-        // MEGA（#2536）は**全階層で**表示名≠区間（区間は常にノードハンドル）なので、同じく
-        // 行の境界パスから組む。
+        // For MEGA (#2536) the display name ≠ the segment **at every level** (the segment is always
+        // a node handle), so it is likewise built from the boundary path of the row.
         if let Self::Seafile { .. } | Self::Mega { .. } = self {
             return self.sibling_from_fs_path(Path::new(raw_child_path));
         }
-        // 「デバイス」見出し（`devices://`, #1401）の行は `wpd://<名前>/` の正規 URL で、
-        // それ自体が完全なロケーション。Windows の `Path::is_absolute()` は `wpd://…` に偽を返す
-        // ので、素通しすると名前で join した `devices://\名前` のゴミパスになる。
+        // A row of the "Devices" heading (`devices://`, #1401) is the canonical URL
+        // `wpd://<name>/`, and is itself a complete location. The Windows `Path::is_absolute()`
+        // returns false for `wpd://…`, so passing it through would produce a garbage path
+        // `devices://\name`, joined by name.
         if let Self::Physical(p) = self
             && p.to_string_lossy() == DEVICES_URL_PREFIX
         {
             return Self::from_string(raw_child_path);
         }
-        // `\\HOST`（シェルの「ネットワーク」一覧の行、#1489）は std では相対扱いだが、それ自体が
-        // 完全なロケーション。名前で join するとネットワークノードの下のシェルパスに化ける。
+        // `\\HOST` (a row of the shell's "Network" listing, #1489) is treated as relative by std,
+        // but is itself a complete location. Joining by name would turn it into a shell path under
+        // the Network node.
         if raw_child_path.starts_with("::{")
             || std::path::Path::new(raw_child_path).is_absolute()
             || unc_server_root(std::path::Path::new(raw_child_path)).is_some()
@@ -1268,18 +1362,20 @@ impl VirtualPath {
         } else if let Some(child) = self.id_based_child(raw_child_path, display_name) {
             child
         } else {
-            // 4. 配下を持たない場所（不透明な共有リンク、#1808）は名前で子を組めない。共有
-            //    リンク経由の一覧（`list_sharing_url`）の行は Graph の `webUrl` を持っており、
-            //    **行の値がそれ自体で完全なロケーション**なのでそちらを使う。上の 1 で拾えない
-            //    のは `Path::is_absolute()` が Windows のパス判定で `https://…` に偽を返すから
-            //    （#1715 の検索結果・#1774 の境界パスと同じ取りこぼし方）。
+            // 4. A place that has no descendants (an opaque sharing link, #1808) cannot build a child
+            //    by name. A row of a listing obtained through a sharing link (`list_sharing_url`)
+            //    has the Graph `webUrl`, and **the value of the row is itself a complete
+            //    location**, so that is used. The reason 1 above does not catch it is that
+            //    `Path::is_absolute()` is a Windows path test and returns false for `https://…`
+            //    (the same way of being missed as the search results of #1715 and the boundary
+            //    path of #1774).
             self.join(display_name)
                 .unwrap_or_else(|| Self::from_string(raw_child_path))
         }
     }
 
-    /// FileSystem トレイトの各操作（list_directory 等）に渡すパスを返す。
-    /// Archive の場合は internal_path のみを返す点が to_path_buf() と異なる。
+    /// Returns the path to pass to each operation of the FileSystem trait (list_directory and the
+    /// like). It differs from to_path_buf() in that for an Archive it returns only internal_path.
     pub fn to_fs_path(&self) -> PathBuf {
         match self {
             VirtualPath::Physical(p) => p.clone(),
@@ -1300,9 +1396,9 @@ impl VirtualPath {
                 .last()
                 .map(|(id, _)| PathBuf::from(id))
                 .unwrap_or_default(),
-            // 接続型は境界パスをそのまま FS 操作へ渡す。SFTP / FTP / WebDAV / WPD は名前の
-            // パス（`/home/...`）、S3 は `/バケット/キー`、Seafile はルート直下がリポジトリ ID、
-            // MEGA はノードハンドルの連鎖。
+            // A connection type passes the boundary path to the FS operation as it is. SFTP / FTP /
+            // WebDAV / WPD have a path of names (`/home/...`), S3 has `/bucket/key`, Seafile has the
+            // repository ID directly under the root, and MEGA has a chain of node handles.
             VirtualPath::Sftp { path, .. }
             | VirtualPath::Ftp { path, .. }
             | VirtualPath::WebDav { path, .. }
@@ -1310,47 +1406,52 @@ impl VirtualPath {
             | VirtualPath::Mega { path, .. }
             | VirtualPath::Wpd { path, .. }
             | VirtualPath::S3 { path, .. } => PathBuf::from(path),
-            // FS 側で base とクエリを復元できるよう正規 URL を丸ごと渡す
+            // Pass the whole canonical URL so that the FS side can restore the base and the query
             VirtualPath::Search { .. } => PathBuf::from(self.to_canonical_url()),
-            // タグ集約も同じ。FS（`TagAggregateFileSystem`）は渡されたパスが
-            // 自ロケーションかどうかを**この文字列の形**で判別するので、id だけを
-            // 渡すと「実体のパス」と区別が付かなくなる（#1318）。
+            // The same for tag aggregation. The FS (`TagAggregateFileSystem`) tells whether the
+            // path it was given is its own location by **the shape of this string**, so passing
+            // only the id would make it indistinguishable from "the path of a real entity" (#1318).
             VirtualPath::TagQuery { .. } => PathBuf::from(self.to_canonical_url()),
         }
     }
 
-    /// **[`to_fs_path`](Self::to_fs_path) の逆**。この場所と同じ FS 上の別の場所を、その FS の
-    /// 境界パス表記——列挙が [`FileItem.path`](crate::domain::file_system::FileItem::path) に
-    /// 載せる形——から作る（#1774）。
+    /// **The reverse of [`to_fs_path`](Self::to_fs_path)**. Builds another location on the same FS
+    /// as this location from the boundary-path notation of that FS — the form that enumeration puts
+    /// in [`FileItem.path`](crate::domain::file_system::FileItem::path) (#1774).
     ///
-    /// # なぜ `from_string` では足りないか
+    /// # Why `from_string` is not enough
     ///
-    /// 検索結果（`search://`）の行が持つ `path` は**基底 FS の境界パス**であって、その項目自身の
-    /// 正規 URL ではない。境界形と正規 URL が同じ FS（ローカル・URL 系クラウド）なら素の
-    /// [`from_string`](Self::from_string) で戻せるが、**スキームを境界へ持ち込まない FS** では
-    /// 戻せない——SFTP / FTP / WebDAV / S3 の境界は `/home/alice/a.txt`、アーカイブの境界は
-    /// 書庫内の内部パスで、どちらも `from_string` は [`Physical`](Self::Physical) と解釈する。
-    /// 結果、通常閲覧では `sftp://host:22/home/alice/a.txt` になる同じ項目が、検索結果では
-    /// `file:///%2Fhome%2Falice%2Fa.txt` という別のロケーションになる。
+    /// The `path` that a row of search results (`search://`) holds is **the boundary path of the
+    /// underlying FS**, not the canonical URL of that item itself. On file systems where the
+    /// boundary form and the canonical URL are the same (local, URL-type clouds), a plain
+    /// [`from_string`](Self::from_string) can bring it back, but on **file systems that do not bring
+    /// the scheme into the boundary** it cannot — the boundary of SFTP / FTP / WebDAV / S3 is
+    /// `/home/alice/a.txt` and the boundary of an archive is the internal path inside the archive,
+    /// and `from_string` interprets both as [`Physical`](Self::Physical). As a result, the same item
+    /// that becomes `sftp://host:22/home/alice/a.txt` in ordinary browsing becomes a different
+    /// location, `file:///%2Fhome%2Falice%2Fa.txt`, in search results.
     ///
-    /// 戻せるのは、**基点が 1 つに決まっている**から（検索の基底 FS は 1 つ）。基点の側から
-    /// スキームと接続先を与え直せば、境界パスは元のロケーションへ復元できる。項目ごとに出所 FS が
-    /// 違う一覧（`pinned://` / `tag://{id}`）は行の `path` が最初から完全なロケーションなので、
-    /// そもそもこの復元を通さない。
+    /// It can be brought back because **the base is determined to be one** (a search has one
+    /// underlying FS). If the scheme and the connection target are given again from the base side,
+    /// the boundary path can be restored to the original location. For listings whose source FS
+    /// differs by item (`pinned://` / `tag://{id}`), the `path` of a row is a complete location from
+    /// the start, so they do not go through this restoration at all.
     ///
-    /// # 全域関数にしてある
+    /// # It is made a total function
     ///
-    /// 「この FS は差し替えが要る／要らない」を呼び出し側で分けると、対象 FS が増えたときに
-    /// **入口の数だけ取りこぼす**（`item_location` が導出を 1 関数に閉じているのと同じ理由）。
-    /// 差し替えの要らない FS は `from_string` へ落ちるだけで、値は今までと変わらない。
+    /// If the caller splits "this FS needs a substitution / does not", then when the target file
+    /// systems increase it **misses as many times as there are entry points** (the same reason that
+    /// `item_location` closes the derivation inside one function). An FS that needs no substitution
+    /// simply falls to `from_string`, and the value is the same as before.
     ///
-    /// フラット ID のクラウド（Google Drive / Box）が `from_string` 側で正しいのは、列挙が載せる
-    /// のが `gdrive://{id}` という**スキーム付き**の形だから——`to_fs_path()` が返す裸の id とは
-    /// 別物で、`from_string` はこれをそのまま ID として解釈する。ごみ箱（`Shell`）も同じで、
-    /// 列挙が返す子は `C:\$Recycle.Bin\…` という絶対パス（#1564）であってシェルの解析名ではない。
+    /// The reason flat-ID clouds (Google Drive / Box) are correct on the `from_string` side is that
+    /// what enumeration puts in is the **scheme-bearing** form `gdrive://{id}` — a different thing
+    /// from the bare id that `to_fs_path()` returns, and `from_string` interprets it as the ID as it
+    /// is. The Recycle Bin (`Shell`) is the same: the child that enumeration returns is the absolute
+    /// path `C:\$Recycle.Bin\…` (#1564), not a shell parsing name.
     ///
-    /// 組み立ては [`join`](VirtualPathOps::join) と同じ規則——接続型 FS の `path` にはサーバー上の
-    /// 表記をそのまま置き、符号化はしない。
+    /// The assembly follows the same rule as [`join`](VirtualPathOps::join) — the `path` of a
+    /// connection-type FS holds the notation on the server as it is, with no encoding.
     pub fn sibling_from_fs_path(&self, fs_path: &Path) -> Self {
         let raw = fs_path.to_string_lossy();
         match self {
@@ -1426,9 +1527,10 @@ impl VirtualPath {
                 device: device.clone(),
                 path: raw.into_owned(),
             },
-            // 以下は境界形がそのまま正規 URL へ戻る（あるいは戻せない）。**ワイルドカードに
-            // しない**——バリアントが増えたときに黙ってここへ落ちると、まさに「入口の数だけ
-            // 取りこぼす」形になる。名指しにしておけば追加した側がコンパイルエラーで気付く。
+            // For the following, the boundary form returns to the canonical URL as it is (or cannot
+            // be returned). **Do not make this a wildcard** — if a variant is added and silently
+            // falls here, it becomes exactly the "misses as many times as there are entry points"
+            // shape. If they are named, whoever adds a variant notices through a compile error.
             Self::Physical(_)
             | Self::Shell(_)
             | Self::SharePoint { .. }
@@ -1437,7 +1539,8 @@ impl VirtualPath {
             | Self::Dropbox { .. }
             | Self::Box { .. }
             | Self::PCloud { .. }
-            // 検索・タグ集約は「同じ FS 上の別の場所」という関係を持たない（基点にならない）。
+            // Search and tag aggregation have no "another location on the same FS" relationship
+            // (they do not become a base).
             | Self::Search { .. }
             | Self::TagQuery { .. } => Self::from_string(&raw),
         }
@@ -1475,7 +1578,7 @@ impl VirtualPath {
                 .last()
                 .map(|(id, _)| PathBuf::from(id))
                 .unwrap_or_else(|| PathBuf::from("d0")),
-            // URL 系クラウドと同じく正規 URL を丸ごと保持する（表示・ログ用）。
+            // As with the URL-type clouds, the whole canonical URL is kept (for display and logs).
             VirtualPath::Sftp { .. }
             | VirtualPath::Ftp { .. }
             | VirtualPath::WebDav { .. }
@@ -1493,31 +1596,33 @@ impl VirtualPath {
         self.to_canonical_url()
     }
 
-    // ─── 後方互換ラッパー（display trait） ───────────────────────────────
-    // これらのメソッドは VirtualPathDisplay trait の実装に委譲する。
-    // 既存の呼び出し元がトレイトをインポートせずに使えるようにするため残す。
+    // ─── Backward-compatible wrappers (display trait) ─────────────────────
+    // These methods delegate to the implementation of the VirtualPathDisplay trait.
+    // They are kept so that existing callers can use them without importing the trait.
 
-    /// 永続化・シリアライズ用の正規 URL 文字列を返す（`scheme://path` 形式）。
-    /// すべてのバリアントを統一スキームで表現する:
+    /// Returns the canonical URL string for persistence and serialization (the `scheme://path`
+    /// form).
+    /// Every variant is expressed in a unified scheme:
     /// `file://` / `archive://` / `shell://` / `https://`(SharePoint/OneDrive/Dropbox) / `gdrive://`
-    /// `to_canonical_url()` → `from_string()` の往復で元の `VirtualPath` が復元できる。
+    /// A round trip `to_canonical_url()` → `from_string()` restores the original `VirtualPath`.
     pub fn to_canonical_url(&self) -> String {
         display::VirtualPathDisplay::to_canonical_url(self)
     }
 
-    /// アドレスバー表示用のパス文字列を返す。
-    /// SharePoint / OneDrive URL のパスセグメントをデコードして人が読みやすい形式にする。
-    /// 例: "https://tenant.sharepoint.com/sites/Team/Shared%20Documents"
+    /// Returns the path string for display in the address bar.
+    /// Decodes the path segments of a SharePoint / OneDrive URL into a form that is easy for a
+    /// person to read.
+    /// Example: "https://tenant.sharepoint.com/sites/Team/Shared%20Documents"
     ///    → "https://tenant.sharepoint.com/sites/Team/Shared Documents"
     pub fn address_bar_path(&self) -> String {
         display::VirtualPathDisplay::address_bar_path(self)
     }
 
-    /// パス入力ダイアログの初期値用文字列を返す。
-    /// ローカルパス(`Physical`)はネイティブ表記（`C:\folder`）、それ以外は
-    /// `from_string()` で復元可能な正規 URL を返す。
-    /// クラウド系（`gdrive://` 等）やアーカイブ（`archive://`）は `address_bar_path()` の
-    /// 表示用文字列だと round-trip できないため、正規 URL を保持する。
+    /// Returns the string for the initial value of the path input dialog.
+    /// A local path (`Physical`) gives the native notation (`C:\folder`), and anything else gives a
+    /// canonical URL that can be restored with `from_string()`.
+    /// Cloud kinds (`gdrive://` and the like) and archives (`archive://`) cannot round-trip with the
+    /// display string of `address_bar_path()`, so the canonical URL is kept.
     pub fn to_input_default(&self) -> String {
         match self {
             VirtualPath::Physical(_) => self.address_bar_path(),
@@ -1525,44 +1630,45 @@ impl VirtualPath {
         }
     }
 
-    // ─── 後方互換ラッパー（ops trait） ───────────────────────────────────
-    // これらのメソッドは VirtualPathOps trait の実装に委譲する。
+    // ─── Backward-compatible wrappers (ops trait) ─────────────────────────
+    // These methods delegate to the implementation of the VirtualPathOps trait.
 
-    /// 親パスを取得
+    /// Gets the parent path
     pub fn parent(&self) -> Option<Self> {
         ops::VirtualPathOps::parent(self)
     }
 
-    /// この場所自体が「ルート」か（ドライブ／クラウドサービスのルート／セクション見出し）。
-    /// 真ならコピー・移動の**転送元にできない**（#1164）。判定根拠は
-    /// [`VirtualPathOps::is_root_location`](ops::VirtualPathOps::is_root_location) を参照。
+    /// Whether this location itself is a "root" (the root of a drive / cloud service, or a section
+    /// heading). If true, it **cannot be the transfer source** of a copy or a move (#1164). For the
+    /// grounds of the test, see
+    /// [`VirtualPathOps::is_root_location`](ops::VirtualPathOps::is_root_location).
     pub fn is_root_location(&self) -> bool {
         ops::VirtualPathOps::is_root_location(self)
     }
 
-    /// 子パスを結合。**配下を持たない場所では `None`**（不透明な共有リンク、#1808）。
-    /// 理由と、`None` を受けた側が採るべき形は
-    /// [`VirtualPathOps::join`](ops::VirtualPathOps::join) の実装を参照。
+    /// Joins a child path. **A location that has no descendants gives `None`** (an opaque sharing
+    /// link, #1808). For the reason, and the form that the side receiving `None` should take, see
+    /// the implementation of [`VirtualPathOps::join`](ops::VirtualPathOps::join).
     pub fn join(&self, child: &str) -> Option<Self> {
         ops::VirtualPathOps::join(self, child)
     }
 
-    /// ファイル名（ディレクトリ名）を取得
+    /// Gets the file name (directory name)
     pub fn file_name(&self) -> Option<String> {
         ops::VirtualPathOps::file_name(self)
     }
 
-    /// パスを正規化して新しいインスタンスを返す
-    /// - `.` (カレントディレクトリ) の削除
-    /// - `..` (親ディレクトリ) の解決
+    /// Normalizes the path and returns a new instance
+    /// - Removes `.` (the current directory)
+    /// - Resolves `..` (the parent directory)
     pub fn normalize(&self) -> Self {
         ops::VirtualPathOps::normalize(self)
     }
 }
 
-/// OneDrive URL が Personal（MSA）か。`onedrive.live.com` / `1drv.ms` を Personal と
-/// みなし、それ以外（`-my.sharepoint.com` 等）は Business とする（`parser::is_onedrive_url`
-/// の Consumer 判定基準に一致）。
+/// Whether an OneDrive URL is Personal (MSA). `onedrive.live.com` / `1drv.ms` are regarded as
+/// Personal, and everything else (`-my.sharepoint.com` and the like) is Business (matching the
+/// Consumer criteria of `parser::is_onedrive_url`).
 fn is_onedrive_personal_url(url: &str) -> bool {
     url.contains("onedrive.live.com") || url.contains("1drv.ms")
 }

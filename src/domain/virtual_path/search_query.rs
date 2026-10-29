@@ -1,25 +1,27 @@
-//! `search://` の検索条件と、その照合ロジック（#650 / #800 / #1356）。
+//! The search conditions of `search://` and the matching logic for them (#650 / #800 / #1356).
 //!
-//! 条件は「名前（term。部分一致またはワイルドカードマスク）」「種類（type）」「更新日時（modified_since / modified_before）」
-//! 「ファイルサイズ（size）」「Win32 属性（attr）」「内容の部分一致（content）」
-//! 「空フォルダーのみ（empty）」の 7 つ。同じ条件を 2 つの表記で表す:
+//! There are 7 conditions: "name (term; a partial match or a wildcard mask)", "kind (type)",
+//! "modification time (modified_since / modified_before)", "file size (size)", "Win32 attributes
+//! (attr)", "partial match of the content (content)" and "empty folders only (empty)". The same
+//! conditions are expressed in 2 notations:
 //!
-//! - URL クエリ: `search://{base}?q=report&type=rs&modified_since=2026-01-01&content=VirtualPath`
-//! - Omnibar のトークン文法: `report type:rs after:2026-01-01 content:VirtualPath`
+//! - URL query: `search://{base}?q=report&type=rs&modified_since=2026-01-01&content=VirtualPath`
+//! - Omnibar token grammar: `report type:rs after:2026-01-01 content:VirtualPath`
 //!
-//! 双方から同じ [`SearchQuery`] を組み立て、双方へ書き戻せる（往復変換を型で保証する）。
-//! 検索結果ロケーションの表示名にも Omnibar 表記を使うため、ユーザーが打った文法が
-//! そのままタブ名に現れる。
+//! The same [`SearchQuery`] is built from both, and can be written back to both (the round-trip
+//! conversion is guaranteed by the type). The Omnibar notation is also used for the display name
+//! of a search-results location, so the grammar the user typed appears as it is in the tab name.
 //!
-//! 上の 7 つに加え、メタデータ条件（`width:` `height:` `pages:` `taken:` `title:` `artist:`
-//! `album:`、#2572）を [`SearchQuery::metadata`] が持つ。文法と照合は `metadata_condition` に
-//! 閉じており、値の読み取り（I/O）は [`SearchMatcher::metadata`] を受け取る側が担う。
+//! In addition to those 7, [`SearchQuery::metadata`] holds the metadata conditions (`width:`
+//! `height:` `pages:` `taken:` `title:` `artist:` `album:`, #2572). Their grammar and matching are
+//! closed inside `metadata_condition`, and reading the values (I/O) is done by whoever receives
+//! [`SearchMatcher::metadata`].
 //!
-//! 内容一致（content）と空フォルダー（empty, #941）は、この型だけでは判定できない。
-//! 前者はファイルの中身、後者は配下の再帰的な構成を読む必要があり、いずれも I/O を伴う。
-//! そのためここでは条件の有無を [`SearchMatcher::content_needle`] /
-//! [`SearchMatcher::empty_folders_only`] で公開するだけにとどめ、実際の読み取り・判定は
-//! infrastructure 層（`SearchFileSystem`）が行う。
+//! Content matching (content) and empty folders (empty, #941) cannot be decided by this type
+//! alone. The former has to read the contents of a file and the latter the recursive structure
+//! below a folder, and both involve I/O. So this module only exposes whether the conditions are
+//! present through [`SearchMatcher::content_needle`] / [`SearchMatcher::empty_folders_only`], and
+//! the actual reading and deciding is done by the infrastructure layer (`SearchFileSystem`).
 
 use super::metadata_condition::{MetadataConditions, MetadataMatcher};
 use crate::domain::exclude_patterns::{ExcludePatternError, ExcludePatterns};
@@ -30,61 +32,67 @@ use chrono::{Local, NaiveDate, TimeZone};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-/// URL クエリと Omnibar トークンで共用する日付書式。
+/// The date format shared by URL queries and Omnibar tokens.
 const DATE_FORMAT: &str = "%Y-%m-%d";
 
-/// Omnibar トークン文法のキー。
+/// Keys of the Omnibar token grammar.
 const KEY_TYPE: &str = "type";
 const KEY_AFTER: &str = "after";
-/// `after:` の別名。URL クエリのキー名をそのまま打っても通るようにする。
+/// An alias of `after:`. It lets the key name of the URL query also work when typed as it is.
 const KEY_MODIFIED_SINCE: &str = "modified_since";
-/// この日付のローカル 00:00 より前に更新された項目のみ（#1356）。URL クエリのキーは
-/// `modified_before`（`after:` の URL キー `modified_since` と対になる形）。
+/// Only items modified before local 00:00 of this date (#1356). The key in the URL query is
+/// `modified_before` (a form that pairs with `modified_since`, the URL key of `after:`).
 const KEY_BEFORE: &str = "before";
-/// `before:` の別名。`after:` ↔ `modified_since:` と同じく URL キー名でも通す。
+/// An alias of `before:`. As with `after:` ↔ `modified_since:`, the URL key name also works.
 const KEY_MODIFIED_BEFORE: &str = "modified_before";
-/// ファイルサイズのキー（#1356）。URL クエリのキー名と同一。
+/// The key for the file size (#1356). The same as the key name in the URL query.
 const KEY_SIZE: &str = "size";
-/// Win32 属性のキー（#1356）。URL クエリのキー名と同一。
+/// The key for the Win32 attributes (#1356). The same as the key name in the URL query.
 const KEY_ATTR: &str = "attr";
-/// 内容検索のキー（#800）。URL クエリのキー名と同一。
+/// The key for the content search (#800). The same as the key name in the URL query.
 const KEY_CONTENT: &str = "content";
-/// 空フォルダー検索のキー（#941）。URL クエリのキー名と同一。
+/// The key for the empty-folder search (#941). The same as the key name in the URL query.
 const KEY_EMPTY: &str = "empty";
-/// タグ絞り込みのキー（#1319）。URL クエリのキー名と同一。
+/// The key for the tag filter (#1319). The same as the key name in the URL query.
 ///
-/// 値は**タグ名**で、ID ではない。`tag://{id}` が ID を載せるのは次回起動でも復元するからで
-/// （改名で迷子にならないため）、`search://` は復元しない**その場限りの条件**なので事情が違う。
-/// 名前で持つと、打った文法がそのままタブ名に現れる（`type:` / `after:` と同じ往復規約）。
+/// The value is the **tag name**, not the ID. `tag://{id}` carries the ID because it is restored
+/// on the next launch as well (so that a rename does not leave it lost), whereas `search://` is a
+/// **one-off condition that is not restored**, so the situation is different. Keeping it by name
+/// makes the grammar the user typed appear as it is in the tab name (the same round-trip rule as
+/// `type:` / `after:`).
 const KEY_TAG: &str = "tag";
-/// 1 つの `tag:` トークン内で複数のタグを並べる区切り。カンマ区切りは **OR**、トークンを
-/// 重ねると **AND**（`tag:a,b tag:c` ＝「a か b」かつ「c」）。GitHub の `label:` と同じ規約で、
-/// Files のカンマ区切り複数指定（#1341）もこの形で通る。
+/// The separator that lists several tags inside one `tag:` token. Comma-separated is **OR**, and
+/// stacking tokens is **AND** (`tag:a,b tag:c` = "a or b" and "c"). The same convention as
+/// GitHub's `label:`, and Files' comma-separated multiple specification (#1341) also goes through
+/// in this form.
 const TAG_OR_SEPARATOR: char = ',';
-/// [`KEY_EMPTY`] に指定できる唯一の値。将来 `empty:files`（0 バイトファイル）等を足せるよう、
-/// 値を取る形にしておく（値が違えば条件なし扱い）。
+/// The only value that [`KEY_EMPTY`] accepts. It takes a value so that `empty:files` (0-byte
+/// files) and the like can be added in the future (a different value is treated as no condition).
 const EMPTY_VALUE_FOLDERS: &str = "folders";
-/// 検索の複数フォルダー基点のキー（#1400）。URL クエリのキー名と同一。値は `;` 区切りの
-/// 複数要素（`in:a;b`）で、要素ごとに走査の起点を追加する。
+/// The key for multiple folder roots of a search (#1400). The same as the key name in the URL
+/// query. The value has several `;`-separated elements (`in:a;b`), and each element adds a
+/// starting point for the scan.
 const KEY_IN: &str = "in";
-/// 除外パターンのキー（#1400）。URL クエリのキー名と同一。値の文法は
-/// [`ExcludePatterns::parse`] に委ねる（コピー / 移動の `exclude` と同一の文法、#1406）。
+/// The key for the exclude pattern (#1400). The same as the key name in the URL query. The
+/// grammar of the value is delegated to [`ExcludePatterns::parse`] (the same grammar as the
+/// `exclude` of copy / move, #1406).
 const KEY_EXCLUDE: &str = "exclude";
 
-/// `type` フィルター。拡張子グループ指定と生の拡張子指定のどちらか。
+/// The `type` filter. Either an extension-group specification or a raw extension specification.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TypeFilter {
-    /// 拡張子グループ（`type=image`）
+    /// An extension group (`type=image`)
     Group(FileTypeGroup),
-    /// 生の拡張子（`type=pdf`）。ドットなし・小文字で保持する。
+    /// A raw extension (`type=pdf`). Kept without the dot and in lowercase.
     Extension(String),
 }
 
 impl TypeFilter {
-    /// `type` の値を解釈する。グループ名に一致すればグループ、しなければ生の拡張子指定
-    /// として扱う（`pdf` / `.pdf` のどちらの表記でも可）。グループ名（image/audio/…）は
-    /// いずれも実在の拡張子と衝突しないため、この優先順で曖昧さは生じない。
-    /// 値が空なら `None`（条件なし）。
+    /// Interprets the value of `type`. If it matches a group name it is a group; otherwise it is
+    /// treated as a raw extension specification (either `pdf` or `.pdf` is accepted). None of the
+    /// group names (image/audio/…) collides with a real extension, so this priority order causes
+    /// no ambiguity.
+    /// `None` (no condition) if the value is empty.
     pub fn parse(value: &str) -> Option<Self> {
         let v = value.trim().trim_start_matches('.').to_lowercase();
         if v.is_empty() {
@@ -96,7 +104,7 @@ impl TypeFilter {
         })
     }
 
-    /// URL / Omnibar での表記。[`Self::parse`] で元の値へ戻る。
+    /// The notation in the URL / Omnibar. [`Self::parse`] turns it back into the original value.
     pub fn as_value(&self) -> &str {
         match self {
             Self::Group(g) => g.as_str(),
@@ -119,44 +127,46 @@ impl TypeFilter {
     }
 }
 
-/// 項目の拡張子（小文字・ドットなし）。拡張子を持たなければ `None`。
+/// The extension of an item (lowercase, without the dot). `None` if it has no extension.
 ///
-/// 実名（`FileItem::name`）から取る（[`FileItem::extension_str`] 参照）。`path` から取ると
-/// Google Drive / Box のようなフラット ID の FS で `gdrive://{id}` を見ることになり、
-/// `type=pdf` が通常のファイルに一切一致しなくなる。
+/// Taken from the real name (`FileItem::name`) (see [`FileItem::extension_str`]). If it were taken
+/// from `path`, then on an FS with flat IDs such as Google Drive / Box it would look at
+/// `gdrive://{id}`, and `type=pdf` would match no ordinary file at all.
 fn extension_lower(item: &FileItem) -> Option<String> {
     item.extension_str().map(|e| e.to_lowercase())
 }
 
-/// `size` フィルター（#1356）。演算子つき（`>` `>=` `<` `<=`）・範囲（`a..b`、両端含む）・
-/// 裸の値（その値ちょうど）のいずれか。値はバイト数で保持する。
+/// The `size` filter (#1356). One of: with an operator (`>` `>=` `<` `<=`), a range (`a..b`, both
+/// ends inclusive), or a bare value (exactly that value). The value is kept in bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SizeFilter {
-    /// 裸の値。その値ちょうどに一致（`size:0` 等）。
+    /// A bare value. Matches exactly that value (`size:0` and the like).
     Exact(u64),
-    /// `>`。指定値より大きい。
+    /// `>`. Greater than the specified value.
     Greater(u64),
-    /// `>=`。指定値以上。
+    /// `>=`. The specified value or more.
     AtLeast(u64),
-    /// `<`。指定値より小さい。
+    /// `<`. Smaller than the specified value.
     Less(u64),
-    /// `<=`。指定値以下。
+    /// `<=`. The specified value or less.
     AtMost(u64),
-    /// `a..b`（両端含む）。
+    /// `a..b` (both ends inclusive).
     Between(u64, u64),
 }
 
-/// `size` の値に使える単位。1024 進（`KB` = 1024 バイト）。大文字小文字は区別しない。
+/// The units usable in the value of `size`. Base 1024 (`KB` = 1024 bytes). Case-insensitive.
 const SIZE_UNIT_KB: u64 = 1024;
 const SIZE_UNIT_MB: u64 = SIZE_UNIT_KB * 1024;
 const SIZE_UNIT_GB: u64 = SIZE_UNIT_MB * 1024;
 const SIZE_UNIT_TB: u64 = SIZE_UNIT_GB * 1024;
 
 impl SizeFilter {
-    /// `size` の値を解釈する。`>10MB` / `>=10MB` / `<1KB` / `<=1KB` / `1MB..100MB`（両端含む）/
-    /// `0`（裸＝その値ちょうど）のいずれか。空白は前後だけでなく演算子と数値の間にも許す
-    /// （`>= 1 gb` も読める）。単位は大文字小文字を区別せず、小数も書ける（`1.5MB`）。
-    /// 単位なしはバイト。範囲は下限 > 上限なら `None`。読めない値はすべて `None`（条件なし）。
+    /// Interprets the value of `size`. One of `>10MB` / `>=10MB` / `<1KB` / `<=1KB` /
+    /// `1MB..100MB` (both ends inclusive) / `0` (bare = exactly that value). Whitespace is
+    /// allowed not only around the value but also between the operator and the number (`>= 1 gb`
+    /// can be read too). Units are case-insensitive, and decimals can be written (`1.5MB`).
+    /// No unit means bytes. A range with lower bound > upper bound gives `None`. Every unreadable
+    /// value gives `None` (no condition).
     pub fn parse(value: &str) -> Option<Self> {
         let v = value.trim();
         if v.is_empty() {
@@ -182,7 +192,7 @@ impl SizeFilter {
         parse_size_bytes(v).map(Self::Exact)
     }
 
-    /// URL / Omnibar での表記。[`Self::parse`] で元の値へ戻る。
+    /// The notation in the URL / Omnibar. [`Self::parse`] turns it back into the original value.
     pub fn as_value(&self) -> String {
         match self {
             Self::Exact(n) => format_size_token(*n),
@@ -196,8 +206,8 @@ impl SizeFilter {
         }
     }
 
-    /// バイト数 `size` がこの条件を満たすか。フォルダーかどうかはここでは見ない
-    /// （呼び出し側の [`SearchMatcher::matches`] がフォルダーを弾く）。
+    /// Whether the byte count `size` satisfies this condition. Whether the item is a folder is not
+    /// looked at here (the caller's [`SearchMatcher::matches`] rejects folders).
     pub fn matches(&self, size: u64) -> bool {
         match self {
             Self::Exact(n) => size == *n,
@@ -210,7 +220,8 @@ impl SizeFilter {
     }
 }
 
-/// `10MB` / `1.5kb` / `1536`（単位なし＝バイト）を解釈する。負値・空・未知の単位は `None`。
+/// Interprets `10MB` / `1.5kb` / `1536` (no unit = bytes). A negative value, an empty value and
+/// an unknown unit give `None`.
 fn parse_size_bytes(s: &str) -> Option<u64> {
     let s = s.trim();
     if s.is_empty() {
@@ -241,9 +252,9 @@ fn parse_size_bytes(s: &str) -> Option<u64> {
     Some(bytes.round() as u64)
 }
 
-/// バイト数を「割り切れる最大単位」で書く（`10485760` → `10MB`、`1572864` → `1536KB`）。
-/// どの単位でも割り切れなければ（`0` を含む）バイト数のまま書く。[`parse_size_bytes`] で
-/// 元のバイト数へ戻る。
+/// Writes a byte count in "the largest unit that divides it evenly" (`10485760` → `10MB`,
+/// `1572864` → `1536KB`). If no unit divides it evenly (`0` included), it is written as a plain
+/// byte count. [`parse_size_bytes`] turns it back into the original byte count.
 fn format_size_token(bytes: u64) -> String {
     const UNITS: [(u64, &str); 4] = [
         (SIZE_UNIT_TB, "TB"),
@@ -252,7 +263,7 @@ fn format_size_token(bytes: u64) -> String {
         (SIZE_UNIT_KB, "KB"),
     ];
     if bytes == 0 {
-        // `0` はどの単位でも割り切れてしまう（`0TB` になる）ので、バイト数のまま。
+        // `0` is divisible by every unit (it would become `0TB`), so it stays as a byte count.
         return bytes.to_string();
     }
     UNITS
@@ -264,20 +275,22 @@ fn format_size_token(bytes: u64) -> String {
         )
 }
 
-/// `attr` フィルターの値（#1356）。Win32 の `FILE_ATTRIBUTE_*` のうち、利用者が絞り込みたい
-/// 3 つだけを表す（`FileItem::attributes` の生ビットを domain 外へそのまま出さない）。
+/// The value of the `attr` filter (#1356). Of the Win32 `FILE_ATTRIBUTE_*` values, it represents
+/// only the 3 that users want to filter by (the raw bits of `FileItem::attributes` are not exposed
+/// outside the domain as they are).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileAttribute {
-    /// `FILE_ATTRIBUTE_HIDDEN`（0x2）。
+    /// `FILE_ATTRIBUTE_HIDDEN` (0x2).
     Hidden,
-    /// `FILE_ATTRIBUTE_READONLY`（0x1）。
+    /// `FILE_ATTRIBUTE_READONLY` (0x1).
     ReadOnly,
-    /// `FILE_ATTRIBUTE_SYSTEM`（0x4）。
+    /// `FILE_ATTRIBUTE_SYSTEM` (0x4).
     System,
 }
 
 impl FileAttribute {
-    /// `hidden` / `readonly` / `system`（大文字小文字を区別しない）を解釈する。それ以外は `None`。
+    /// Interprets `hidden` / `readonly` / `system` (case-insensitive). Anything else gives
+    /// `None`.
     pub fn parse(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
             "hidden" => Some(Self::Hidden),
@@ -287,7 +300,7 @@ impl FileAttribute {
         }
     }
 
-    /// URL / Omnibar での表記。[`Self::parse`] で元の値へ戻る。
+    /// The notation in the URL / Omnibar. [`Self::parse`] turns it back into the original value.
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Hidden => "hidden",
@@ -296,9 +309,10 @@ impl FileAttribute {
         }
     }
 
-    /// 対応する `FILE_ATTRIBUTE_*` のビット値。`windows` クレートには依存せず、
-    /// [`FileItem::is_hidden`](crate::domain::file_system::FileItem::is_hidden) と同じく
-    /// 定数を直書きする（domain は `windows` クレートに触れない）。
+    /// The bit value of the corresponding `FILE_ATTRIBUTE_*`. It does not depend on the `windows`
+    /// crate; like
+    /// [`FileItem::is_hidden`](crate::domain::file_system::FileItem::is_hidden), it writes the
+    /// constants directly (the domain does not touch the `windows` crate).
     pub fn bit(&self) -> u32 {
         match self {
             Self::Hidden => 0x0000_0002,
@@ -308,9 +322,10 @@ impl FileAttribute {
     }
 }
 
-/// `attr:` の値（`hidden,system`）を OR の群へ解釈する（#1356）。[`parse_tag_group`] と同じ形
-/// ——前後の空白を落とし、未知の値は捨て、1 つも残らなければ `None`（条件なし扱い）。
-/// URL クエリ側（`parser`）と共用する。
+/// Interprets the value of `attr:` (`hidden,system`) as an OR group (#1356). The same form as
+/// [`parse_tag_group`] — surrounding whitespace is dropped, unknown values are discarded, and if
+/// none remain the result is `None` (treated as no condition).
+/// Shared with the URL query side (`parser`).
 pub fn parse_attr_group(value: &str) -> Option<Vec<FileAttribute>> {
     let attrs: Vec<FileAttribute> = value
         .split(TAG_OR_SEPARATOR)
@@ -319,75 +334,88 @@ pub fn parse_attr_group(value: &str) -> Option<Vec<FileAttribute>> {
     (!attrs.is_empty()).then_some(attrs)
 }
 
-/// 検索条件（`search://` URL のクエリ部）。
-/// 全条件が未指定（[`Self::is_empty`]）なら「何にも一致しない」を意味する。
+/// The search conditions (the query part of a `search://` URL).
+/// If no condition at all is specified ([`Self::is_empty`]), it means "matches nothing".
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SearchQuery {
-    /// 検索語（大文字小文字を区別しない）。空（空白のみを含む）なら名前で絞らない。
+    /// The search term (case-insensitive). If it is empty (one that holds only whitespace
+    /// included), the name is not used to filter.
     ///
-    /// 読み方は即時フィルター（`/`）・タグ自動付与ルールと同じ [`NameMatcher`]（#2217）:
-    /// `*` / `?` を含めばワイルドカードマスクの**全体一致**で `;` 区切りは OR、含まなければ
-    /// 部分一致（#650 からの従来挙動）。`*` / `?` は Windows のファイル名に置けないので、
-    /// **ローカル基底では**マスクへ倒しても既存の検索の意味は変わらない（名前に `?` を置ける
-    /// Google Drive の起点では `what?` が「`what` + 1 文字の全体一致」に変わる。即時フィルターと
-    /// 同じ規約に揃える方を取った）。文字列表現（URL の `q=` / Omnibar / タブ名）は入力のまま
-    /// 往復する。
+    /// It is read by the same [`NameMatcher`] as the instant filter (`/`) and the tag
+    /// auto-assignment rules (#2217): if it contains `*` / `?` it is a **whole match** of a
+    /// wildcard mask, where `;`-separated parts are OR; if not, it is a partial match (the
+    /// behavior since #650). `*` / `?` cannot be placed in a Windows file name, so **on a local
+    /// base** switching to the mask does not change the meaning of existing searches (at a Google
+    /// Drive starting point, where `?` can be placed in a name, `what?` changes to "a whole match
+    /// of `what` + 1 character". The choice was to align with the convention of the instant
+    /// filter). The string representations (`q=` of the URL / the Omnibar / the tab name) round-trip
+    /// the input as it is.
     pub term: String,
-    /// 種類。`None` なら種類で絞らない。
+    /// The kind. If `None`, the kind is not used to filter.
     pub file_type: Option<TypeFilter>,
-    /// この日付（ローカルタイムの 00:00）以降に更新された項目のみ。`None` なら日時で絞らない。
+    /// Only items modified on or after this date (local-time 00:00). If `None`, the date and time
+    /// are not used to filter.
     pub modified_since: Option<NaiveDate>,
-    /// この日付（ローカルタイムの 00:00）**より前**に更新された項目のみ（#1356）。`None` なら
-    /// 日時で絞らない。[`modified_since`](Self::modified_since) と組み合わせると範囲になる。
+    /// Only items modified **before** this date (local-time 00:00) (#1356). If `None`, the date
+    /// and time are not used to filter. Combined with [`modified_since`](Self::modified_since) it
+    /// becomes a range.
     pub modified_before: Option<NaiveDate>,
-    /// ファイルサイズ（#1356）。`None` ならサイズで絞らない。フォルダーは常に不一致
-    /// （`size` はフォルダーの容量ではない）。
+    /// The file size (#1356). If `None`, the size is not used to filter. A folder never matches
+    /// (`size` is not the capacity of a folder).
     pub size: Option<SizeFilter>,
-    /// Win32 属性の絞り込み（#1356）。外側が **AND**、内側が **OR**（`tag:` と同じ
-    /// 規約）。空なら絞らない。
+    /// The filter on Win32 attributes (#1356). The outer level is **AND**, and the inner level is
+    /// **OR** (the same convention as `tag:`). If empty, no filtering.
     ///
-    /// 属性を持たない FS（クラウド・書庫・SFTP/FTP は `attributes == 0`）ではどの値でも
-    /// 不一致＝**その起点の検索は 0 件になる**。ごみ箱の `content:` のように起点側で断る
-    /// 経路（`SearchUnsupported`）へは載せていない——属性を供給するかを FS が宣言する手段が
-    /// 無く、クラウドはサーバー検索と再帰走査のどちらへ倒れても結果は同じ 0 件で、断っても
-    /// 走査を省けるだけだからである。制約は利用者向け文書（features.md §3）に書く。
+    /// On a file system that has no attributes (cloud, archives, and SFTP/FTP have
+    /// `attributes == 0`), no value matches = **the search from that starting point yields 0
+    /// results**. It is not put on the route that is declined at the starting point, like the
+    /// `content:` of the Recycle Bin (`SearchUnsupported`) — there is no way for an FS to declare
+    /// whether it supplies attributes, and for the cloud the result is the same 0 whether it falls
+    /// to the server search or to the recursive scan, so declining would only save the scan. The
+    /// constraint is written in the user-facing document (features.md §3).
     pub attributes: Vec<Vec<FileAttribute>>,
-    /// ファイル内容の部分一致（大文字小文字を区別しない literal）。空なら内容で絞らない（#800）。
-    /// 照合には中身の読み取りが必要なため、判定は infrastructure 層が担う。
+    /// A partial match of the file content (a case-insensitive literal). If empty, the content is
+    /// not used to filter (#800). Matching requires reading the contents, so the decision is made
+    /// by the infrastructure layer.
     pub content: String,
-    /// 「実質空のフォルダー」だけを対象にする（#941）。真なら結果はフォルダーのみになり、
-    /// ファイルは一切現れない。「実質空」＝ファイルを 1 つも含まず、含むサブフォルダーが
-    /// すべて実質空であること。判定には配下の再帰走査が必要なため infrastructure 層が担う。
+    /// Target only "effectively empty folders" (#941). If true, the results are folders only, and
+    /// no file appears at all. "Effectively empty" = contains no file, and every subfolder it
+    /// contains is effectively empty. The decision requires a recursive scan below the folder, so
+    /// the infrastructure layer makes it.
     pub empty_folders: bool,
-    /// タグ絞り込み（#1319）。外側が **AND**、内側が **OR**（`tag:a,b tag:c` ＝
-    /// 「a か b」かつ「c」）。空なら絞らない。値はタグ**名**（生の入力のまま持つ）。
+    /// The tag filter (#1319). The outer level is **AND**, and the inner level is **OR**
+    /// (`tag:a,b tag:c` = "a or b" and "c"). If empty, no filtering. The values are tag
+    /// **names** (kept as the raw input).
     ///
-    /// 照合には付与表（[`TagStore`](crate::domain::tag::TagStore)）が要るため、判定は
-    /// infrastructure 層が担う（[`content`](Self::content) と同じ分担）。
+    /// Matching needs the assignment table ([`TagStore`](crate::domain::tag::TagStore)), so the
+    /// decision is made by the infrastructure layer (the same division of work as
+    /// [`content`](Self::content)).
     pub tags: Vec<Vec<String>>,
-    /// 複数フォルダー基点（`in:`、#1400）。`in:` の生の綴りを要素ごとに持つ（`;` で割った
-    /// 要素）。空なら基点は検索対象の base 自身のみ。ローカル基底での解決は
-    /// [`Self::resolve_local_roots`] が担う（クラウド等の解決は infrastructure 層）。
+    /// Multiple folder roots (`in:`, #1400). Holds the raw spelling of `in:` per element (the
+    /// elements split at `;`). If empty, the only root is the base of the search itself.
+    /// Resolution on a local base is done by [`Self::resolve_local_roots`] (resolution for the
+    /// cloud and the like is done by the infrastructure layer).
     pub roots: Vec<String>,
-    /// 除外パターン（`exclude:`、#1400）。値の文法はコピー / 移動の除外（#1406）と同一で、
-    /// [`ExcludePatterns::parse`] が判定する。空なら除外しない。繰り返しトークンは `;` で
-    /// 連結する（和集合）。
+    /// The exclude pattern (`exclude:`, #1400). The grammar of the value is the same as the
+    /// exclusion of copy / move (#1406), and [`ExcludePatterns::parse`] decides it. If empty,
+    /// nothing is excluded. Repeated tokens are joined with `;` (a union).
     pub exclude: String,
-    /// 現在フォルダー配下の全項目を合流させる平坦化表示（#1424）。真なら他の条件が無くても
-    /// 全件一致で走査する。[`is_empty`](Self::is_empty) で条件と数えるのはこのためで、
-    /// 数えないと `list_directory` の「条件なしは 0 件で即終了」の関門に止められる。
-    /// URL クエリ（`flatten=1`）のみで表し、Omnibar トークン文法は持たない——即時的な表示
-    /// 切り替えであり、名前・種類などの絞り込み条件のように打ち込んで指定するものではない
-    /// ため（タブ名にも現れない）。
+    /// The flattened display that merges all items under the current folder (#1424). If true, the
+    /// scan matches everything even when there is no other condition. This is why
+    /// [`is_empty`](Self::is_empty) counts it as a condition; if it were not counted, it would be
+    /// stopped by the gate of `list_directory`, "no condition ends immediately with 0 results".
+    /// It is expressed only in the URL query (`flatten=1`) and has no Omnibar token grammar — it is
+    /// an immediate display toggle, not something typed in to specify like a filtering condition
+    /// such as the name or the kind (and it does not appear in the tab name either).
     pub flatten: bool,
-    /// メタデータ条件（`width:` `height:` `pages:` `taken:` `title:` `artist:` `album:`、#2572）。
-    /// 値の読み取りに I/O が要るため、[`SearchMatcher::matches`] では判定しない
-    /// （[`SearchMatcher::metadata`] を渡すところまでが役目）。
+    /// Metadata conditions (`width:` `height:` `pages:` `taken:` `title:` `artist:` `album:`,
+    /// #2572). Reading the values requires I/O, so [`SearchMatcher::matches`] does not decide them
+    /// (its role goes only as far as handing over [`SearchMatcher::metadata`]).
     pub metadata: MetadataConditions,
 }
 
 impl SearchQuery {
-    /// 名前だけの条件。
+    /// A condition with only a name.
     pub fn new(term: impl Into<String>) -> Self {
         Self {
             term: term.into(),
@@ -395,14 +423,16 @@ impl SearchQuery {
         }
     }
 
-    /// 条件が 1 つも指定されていないか。真なら走査しても意味がない（全件一致になってしまう）
-    /// ため、呼び出し側は検索自体を打ち切る。
+    /// Whether no condition at all is specified. If true, scanning is pointless (everything would
+    /// match), so the caller cuts the search itself short.
     ///
-    /// `roots`（`in:`）と `exclude`（`exclude:`）は数えない——どちらも走査の**範囲**を絞るだけで、
-    /// 「何を探すか」を指定しないため、これだけの入力では依然として全件一致になってしまう。
+    /// `roots` (`in:`) and `exclude` (`exclude:`) are not counted — both only narrow the **range**
+    /// of the scan and do not specify "what to look for", so an input of only these still matches
+    /// everything.
     pub fn is_empty(&self) -> bool {
-        // 空白だけの検索語は [`NameMatcher::parse`] が `None`（名前条件なし）を返すので、
-        // ここでも条件と数えない（数えると走査が「全件一致」で走る）。
+        // A search term of only whitespace makes [`NameMatcher::parse`] return `None` (no name
+        // condition), so it is not counted as a condition here either (if it were, the scan would
+        // run as "match everything").
         self.term.trim().is_empty()
             && self.file_type.is_none()
             && self.modified_since.is_none()
@@ -416,11 +446,11 @@ impl SearchQuery {
             && self.metadata.is_empty()
     }
 
-    /// flatten だけが真で、他の条件が一切無いか（`roots` / `exclude` は走査**範囲**の指定
-    /// であって「絞り込み条件」ではないため、[`is_empty`](Self::is_empty) と同じくここでも
-    /// 無視する）。真なら結果ロケーションの表示名は「検索条件」でなく「対象フォルダー」で
-    /// 表す（[`SearchFileSystem::label`](crate::infrastructure::search_filesystem::SearchFileSystem::label)
-    /// が参照する）。
+    /// Whether only flatten is true and there is no other condition at all (`roots` / `exclude`
+    /// specify the **range** of the scan and are not "filtering conditions", so they are ignored
+    /// here as in [`is_empty`](Self::is_empty)). If true, the display name of the results location
+    /// is expressed as "the target folder" rather than "the search conditions" (referenced by
+    /// [`SearchFileSystem::label`](crate::infrastructure::search_filesystem::SearchFileSystem::label)).
     pub fn is_flatten_only(&self) -> bool {
         self.flatten
             && Self {
@@ -430,43 +460,50 @@ impl SearchQuery {
             .is_empty()
     }
 
-    /// サーバーサイド検索 API（#1301）へ渡す**唯一の検索語**。条件が 1 語も無ければ `None`。
+    /// **The only search term** passed to the server-side search API (#1301). `None` if there is
+    /// no term at all in the conditions.
     ///
-    /// クラウドの検索 API はたいてい自由文の入力が 1 つしかなく（Graph の `q`、Dropbox の
-    /// `query`、Box の `query`）、名前と内容を別々の条件として渡せない。そこで**内容語を
-    /// 優先**する——名前条件は結果に対して
-    /// [`SearchMatcher::matches`] で正確に効かせられるのに対し、内容はサーバーに聞くしか
-    /// 確かめる術が無いためである。内容語が無ければ検索語を送る。
+    /// The search API of a cloud service usually has only one free-text input (Graph's `q`,
+    /// Dropbox's `query`, Box's `query`), and cannot take the name and the content as separate
+    /// conditions. So it **prefers the content term** — the name condition can be applied exactly
+    /// to the results by [`SearchMatcher::matches`], whereas the content can be confirmed only by
+    /// asking the server. If there is no content term, the search term is sent.
     ///
-    /// 語が無い場合（`type:image` だけ、`after:` だけ）に `None` を返すのは、空の検索語を
-    /// 受け付けるかどうかがサービスごとに違い、「全件返る」と「エラー」のどちらにも転ぶため。
-    /// 呼び出し側（`supports_search`）はこれが `None` なら引き受けず、再帰走査へ譲る。
+    /// It returns `None` when there is no term (only `type:image`, only `after:`) because whether
+    /// an empty search term is accepted differs by service, and it can fall either to "everything
+    /// is returned" or to "an error". If this is `None`, the caller (`supports_search`) does not
+    /// take the search on and yields to the recursive scan.
     ///
-    /// **検索語がワイルドカードマスク（[`name_matcher::is_mask`]）のときも送らない**（#2217）。
-    /// 各サービスの自由文検索で `*` / `?` がどう読まれるかは仕様に無く（リテラルに読めば
-    /// 0 件、語の区切りに読めば無関係な項目が返る）、`;` の OR は 1 語に畳めない。名前条件は
-    /// 再帰走査の後段（[`SearchMatcher::matches`]）で正確に効くので、`type:` だけの検索と
-    /// 同じ走査経路へ倒す。内容語があればそちらを送り、名前は後段で絞る（従来どおり）。
+    /// **It does not send the term when it is a wildcard mask ([`name_matcher::is_mask`]) either**
+    /// (#2217). How `*` / `?` are read in each service's free-text search is not in the
+    /// specification (read literally they give 0 results; read as word separators they return
+    /// unrelated items), and the OR of `;` cannot be folded into one term. The name condition is
+    /// applied exactly in the later stage of the recursive scan ([`SearchMatcher::matches`]), so it
+    /// is sent down the same scan route as a search with only `type:`. If there is a content term,
+    /// that is sent and the name is narrowed in the later stage (as before).
     ///
-    /// 正規表現の語（[`name_matcher::is_regex`]、`m/…/`）も同じ理由で送らない（#1444）。
-    /// 各サービスの自由文検索に正規表現の語義は無く（`m/^img/` はそのままリテラルとして
-    /// 0 件になる）、Everything の索引も別方言。名前条件は再帰走査の後段
-    /// （`SearchMatcher::matches`）で正確に効くので、マスクと同じ走査経路へ倒す。
+    /// A regular-expression term ([`name_matcher::is_regex`], `m/…/`) is not sent for the same
+    /// reason (#1444). The free-text search of each service has no regular-expression semantics
+    /// (`m/^img/` yields 0 results as a literal), and the Everything index is a different dialect.
+    /// The name condition is applied exactly in the later stage of the recursive scan
+    /// (`SearchMatcher::matches`), so it is sent down the same scan route as a mask.
     pub fn server_search_needle(&self) -> Option<&str> {
         if !self.content.is_empty() {
             return Some(&self.content);
         }
-        // 後段の照合器（`NameMatcher::parse`）と同じ形＝trim した語を送る。元の語のまま送ると
-        // 先頭空白つきの候補が作られ、後段は候補を削ることしかできないので `report.txt` を
-        // 回収できない（PR#2222 レビュー）。空白だけの語は名前条件でない（`is_empty` と同じ判定）。
+        // Send the same form as the later-stage matcher (`NameMatcher::parse`) = the trimmed term.
+        // Sending the original term would build candidates with leading whitespace, and the later
+        // stage can only prune candidates, so it could not recover `report.txt` (PR#2222 review).
+        // A term of only whitespace is not a name condition (the same test as `is_empty`).
         let term = self.term.trim();
         (!term.is_empty() && !name_matcher::is_mask(term) && !name_matcher::is_regex(term))
             .then_some(term)
     }
 
-    /// 1 回の走査で使い回す照合器を作る。検索語の照合器の構築（小文字化・マスクの正規表現
-    /// コンパイル）・内容語の小文字化・日付の絶対時刻への解決を、項目ごとに繰り返さないための
-    /// 前処理。
+    /// Builds a matcher to be reused throughout one scan. This is preprocessing so that building
+    /// the matcher for the search term (lowercasing, compiling the mask's regular expression),
+    /// lowercasing the content term and resolving the dates to absolute times are not repeated for
+    /// every item.
     pub fn matcher(&self) -> SearchMatcher<'_> {
         SearchMatcher {
             query: self,
@@ -478,12 +515,13 @@ impl SearchQuery {
         }
     }
 
-    /// Omnibar の入力文字列（`report type:image after:2026-01-01`）を解釈する。
+    /// Interprets an Omnibar input string (`report type:image after:2026-01-01`).
     ///
-    /// 既知キーの `key:value` トークンだけを条件として消費し、残りのトークンを
-    /// 空白 1 個で連結して term にする。未知キーを含むトークン（`C:\work` や
-    /// `http://example.com` 等）は term の一部としてそのまま残る。既知キーでも値が
-    /// 不正なら（`after:tomorrow` 等）その条件は未指定のままになる。
+    /// Only `key:value` tokens with a known key are consumed as conditions, and the remaining
+    /// tokens are joined with a single space into the term. A token with an unknown key (such as
+    /// `C:\work` or `http://example.com`) stays as part of the term as it is. Even with a known
+    /// key, if the value is invalid (`after:tomorrow` and the like), that condition stays
+    /// unspecified.
     pub fn parse_omnibar_text(text: &str) -> Self {
         let mut query = Self::default();
         let mut words: Vec<&str> = Vec::new();
@@ -507,15 +545,17 @@ impl SearchQuery {
                         continue;
                     }
                     KEY_ATTR => {
-                        // 空の値や未知の値だけの群は条件なし扱い（`tag:` と同じ規約）。
+                        // A group of empty or only unknown values is treated as no condition (the
+                        // same convention as `tag:`).
                         if let Some(group) = parse_attr_group(value) {
                             query.attributes.push(group);
                         }
                         continue;
                     }
                     KEY_CONTENT => {
-                        // 内容語は空白区切りの 1 トークンのみ（type:/after: と同じ制約）。
-                        // 空の値（`content:`）は条件なし扱いにする。
+                        // The content term is only one whitespace-delimited token (the same
+                        // constraint as type:/after:).
+                        // An empty value (`content:`) is treated as no condition.
                         query.content = value.to_string();
                         continue;
                     }
@@ -524,24 +564,26 @@ impl SearchQuery {
                         continue;
                     }
                     KEY_TAG => {
-                        // 空の値（`tag:`）や区切りだけ（`tag:,`）は条件なし扱い。空の群を
-                        // 積むと「どのタグにも一致しない」＝常に 0 件になる。
+                        // An empty value (`tag:`) or separators only (`tag:,`) is treated as no
+                        // condition. Pushing an empty group would mean "matches no tag" = always 0
+                        // results.
                         if let Some(group) = parse_tag_group(value) {
                             query.tags.push(group);
                         }
                         continue;
                     }
                     KEY_IN => {
-                        // 繰り返しは和集合（追記）。空の要素・値が空（`in:` / `in:;`）は
-                        // 何も足さない。
+                        // Repetition is a union (appended). Empty elements and an empty value
+                        // (`in:` / `in:;`) add nothing.
                         query.roots.extend(parse_root_group(value));
                         continue;
                     }
                     KEY_EXCLUDE => {
-                        // 読めない値（`Err` / 空値の `Ok(None)`）は既存のトークン文法規則と
-                        // 同じく条件なし扱い（`ItemCondition` の `dropped` 網へは
-                        // `unreadable_condition_tokens` 側で報告する）。繰り返しは `;` で連結
-                        // （和集合）。
+                        // An unreadable value (`Err` / the `Ok(None)` of an empty value) is
+                        // treated as no condition, as in the existing token grammar rules (it is
+                        // reported to the `dropped` net of `ItemCondition` by
+                        // `unreadable_condition_tokens`). Repetition is joined with `;` (a
+                        // union).
                         if let Ok(Some(_)) = ExcludePatterns::parse(value) {
                             let trimmed = value.trim();
                             if query.exclude.is_empty() {
@@ -554,7 +596,7 @@ impl SearchQuery {
                         continue;
                     }
                     other => {
-                        // メタデータ条件（#2572）。
+                        // Metadata conditions (#2572).
                         if query.metadata.apply_token(other, value) {
                             continue;
                         }
@@ -567,23 +609,27 @@ impl SearchQuery {
         query
     }
 
-    /// [`Self::parse_omnibar_text`] が**既知キーなのに値を読めず黙って捨てる**トークン
-    /// （`after:tomorrow` / `size:big` / 値が空の `type:` / `attr:bogus` 等）を、入力の綴りのまま返す。
+    /// Returns, with the input's spelling as it is, the tokens that [`Self::parse_omnibar_text`]
+    /// **silently discards even though the key is known, because the value is unreadable**
+    /// (`after:tomorrow` / `size:big` / `type:` with an empty value / `attr:bogus` and the like).
     ///
-    /// 即時フィルターは打鍵ごとに評価するので、入力途中の読めない値を条件なしへ倒すのが正しい
-    /// （#1356）。一方、保存した条件でファイルを運ぶ入口（#1451 の条件付きコピー / 移動）では、
-    /// 捨てた条件のぶん**利用者の意図より多く**運ぶことになるので、この一覧で先に断る。
+    /// The instant filter is evaluated at every keystroke, so it is right to turn an unreadable
+    /// value in the middle of typing into no condition (#1356). On the other hand, at the entry
+    /// points that move files with a saved condition (the conditional copy / move of #1451), a
+    /// discarded condition would make them move **more than the user intended**, so they are
+    /// declined first with this list.
     ///
-    /// 判定は `parse_omnibar_text` と**同じパーサー**を 1 トークンずつ当てる。`attr:` は群の中の
-    /// 値が 1 つでも未知なら読めないとする（`parse_attr_group` は未知の値を捨てて残りで OR を
-    /// 組むので、綴りを間違えた値が黙って消える）。
+    /// The test applies **the same parser** as `parse_omnibar_text` to each token. For `attr:`, if
+    /// even one value in the group is unknown, it is unreadable (`parse_attr_group` discards the
+    /// unknown values and builds the OR from the rest, so a misspelled value silently disappears).
     ///
-    /// `content:` / `empty:` / `tag:` も**値が読めないときだけ**ここで返す（空の `content:`・
-    /// `folders` 以外の `empty:`・区切りだけの `tag:,`）。値が読めるときは条件として残り、
-    /// 評価に I/O が要るという別の理由で `ItemCondition::parse` が `dropped` に報告する——
-    /// 値が読めないと条件が残らないので `dropped` にも載らず、どちらの網も素通りする
-    /// （PR#2239 再レビュー: `*.log empty:bogus` が `*.log` として通った）。**既知キーは全部
-    /// ここに腕を持つ**こと。キーを足したら、この関数にも同じ腕を足す。
+    /// `content:` / `empty:` / `tag:` are also returned here **only when the value is unreadable**
+    /// (an empty `content:`, an `empty:` other than `folders`, a `tag:,` of separators only). When
+    /// the value is readable it remains as a condition, and `ItemCondition::parse` reports it to
+    /// `dropped` for a different reason, that evaluating it requires I/O — when the value is
+    /// unreadable no condition remains, so it is not in `dropped` either, and it slips through
+    /// both nets (PR#2239 re-review: `*.log empty:bogus` went through as `*.log`). **Every known
+    /// key must have an arm here.** When a key is added, add the same arm to this function too.
     pub fn unreadable_condition_tokens(text: &str) -> Vec<String> {
         text.split_whitespace()
             .filter(|token| {
@@ -607,7 +653,7 @@ impl SearchQuery {
                     }
                     KEY_IN => parse_root_group(value).is_empty(),
                     KEY_EXCLUDE => !matches!(ExcludePatterns::parse(value), Ok(Some(_))),
-                    // メタデータ条件（#2572）。
+                    // Metadata conditions (#2572).
                     other => MetadataConditions::unreadable(other, value).unwrap_or(false),
                 }
             })
@@ -615,7 +661,8 @@ impl SearchQuery {
             .collect()
     }
 
-    /// Omnibar のトークン文法での表記。[`Self::parse_omnibar_text`] で元の条件へ戻る。
+    /// The notation in the Omnibar token grammar. [`Self::parse_omnibar_text`] turns it back into
+    /// the original conditions.
     pub fn to_omnibar_text(&self) -> String {
         let mut parts: Vec<String> = Vec::new();
         if !self.term.is_empty() {
@@ -665,11 +712,12 @@ impl SearchQuery {
         parts.join(" ")
     }
 
-    /// `exclude` を解析した [`ExcludePatterns`]（#1400）。空なら `None`。
+    /// The [`ExcludePatterns`] obtained by parsing `exclude` (#1400). `None` if empty.
     ///
-    /// 格納時点で [`ExcludePatterns::parse`] が通ったものしか `exclude` に入らないため
-    /// （[`Self::parse_omnibar_text`] / URL パーサーの規約）、ここでの `Err` は実質起こらないが、
-    /// 起きても呼び出し側を壊さないよう `None`（除外なし）に倒す。
+    /// Only what passed [`ExcludePatterns::parse`] at the time of storing gets into `exclude` (the
+    /// convention of [`Self::parse_omnibar_text`] and the URL parser), so an `Err` here practically
+    /// never happens, but even if it does it falls to `None` (no exclusion) so as not to break the
+    /// caller.
     pub fn exclude_patterns(&self) -> Option<ExcludePatterns> {
         if self.exclude.is_empty() {
             return None;
@@ -677,19 +725,21 @@ impl SearchQuery {
         ExcludePatterns::parse(&self.exclude).ok().flatten()
     }
 
-    /// Omnibar 入力テキスト中の `exclude:` トークンのうち、[`ExcludePatterns::parse`] が読めない
-    /// と答えた最初のパターン（途中に区切りを含む要素）を返す（#1400）。検索の確定時に、読めない
-    /// 除外条件をトーストで断るために使う——[`Self::parse_omnibar_text`] はそれを条件なしへ倒す
-    /// ので、黙って進むと除外したつもりの配下が結果に並ぶ。読めるトークン・値が空のトークン
-    /// （条件なし）では `None`。
+    /// Returns the first pattern (an element that contains a separator in the middle) among the
+    /// `exclude:` tokens in the Omnibar input text for which [`ExcludePatterns::parse`] answered
+    /// that it cannot read it (#1400). Used to decline an unreadable exclude condition with a
+    /// toast when the search is committed — [`Self::parse_omnibar_text`] turns it into no
+    /// condition, so if it proceeded silently, the contents that the user thought were excluded
+    /// would line up in the results. `None` for a readable token and for a token with an empty
+    /// value (no condition).
     pub fn unreadable_exclude_pattern(text: &str) -> Option<String> {
         text.split_whitespace().find_map(|token| {
             let (key, value) = token.split_once(':')?;
             if key.to_ascii_lowercase() != KEY_EXCLUDE {
                 return None;
             }
-            // 失敗の種類を足したら、ここで断るかどうかを決め直す（網羅的に書いて黙って
-            // 素通しさせない）。
+            // When a kind of failure is added, decide again here whether to decline it (written
+            // exhaustively so that it is not silently passed through).
             match ExcludePatterns::parse(value) {
                 Ok(_) => None,
                 Err(ExcludePatternError::PathSeparator(pattern)) => Some(pattern),
@@ -697,22 +747,29 @@ impl SearchQuery {
         })
     }
 
-    /// `roots`（`in:`）をローカル基底 `base` を起点に解決する（#1400）。純粋関数——I/O はしない。
+    /// Resolves `roots` (`in:`) starting from the local base `base` (#1400). A pure function — it
+    /// does no I/O.
     ///
-    /// `roots` が空なら `base` 自身の 1 要素。各要素は次の順で解釈する:
-    /// 1. `://` を含めば [`RootError::NotLocal`]（クラウド等の URL は別途 infrastructure 層が扱う）。
-    /// 2. ドライブ文字＋コロンのみ（`D:`）ならそのドライブのルート（`D:\`）。
-    /// 3. 絶対パス（`C:\...` / UNC `\\server\share\...`）はそのまま。
-    /// 4. それ以外（相対・ルート相対）は `base` からの相対として解決する。
+    /// If `roots` is empty, the result is the single element `base` itself. Each element is
+    /// interpreted in this order:
+    /// 1. If it contains `://`, [`RootError::NotLocal`] (URLs of the cloud and the like are handled
+    ///    separately by the infrastructure layer).
+    /// 2. If it is only a drive letter plus a colon (`D:`), the root of that drive (`D:\`).
+    /// 3. An absolute path (`C:\...` / UNC `\\server\share\...`) is used as it is.
+    /// 4. Anything else (relative, root-relative) is resolved relative to `base`.
     ///
-    /// 解決した結果がドライブ（`C:\`）か UNC（`\\server\share`）の絶対パスにならなければ
-    /// [`RootError::NotLocal`]。ドライブ相対（`D:foo`。プロセスが持つ D: の作業フォルダー基準で
-    /// 決まる）や `\\?\Volume{…}` のような頭は、「場所」列の段にも起点の同一性にも落とせない。
+    /// If the resolved result is not an absolute path of a drive (`C:\`) or of UNC
+    /// (`\\server\share`), [`RootError::NotLocal`]. A drive-relative path (`D:foo`, which is
+    /// decided by the working folder of D: that the process holds) and a head such as
+    /// `\\?\Volume{…}` can be mapped neither to a step of the "Location" column nor to the identity
+    /// of a starting point.
     ///
-    /// 区切りは `\` に揃え、`.` / `..` を字句的に正規化してから、大文字小文字を無視した
-    /// 成分単位の前方一致で重複・包含を除く。**向きに依らない**——後に書いた起点が既に残した
-    /// 起点の親（`in:a\sub;a`）なら、残した方を取り除いて親を足す（親の走査が子の配下を
-    /// もう一度拾い、同じ行が 2 回並ぶのを防ぐ）。順序は残った起点の入力順。
+    /// Separators are aligned to `\`, `.` / `..` are normalized lexically, and then duplicates and
+    /// containment are removed by a component-wise prefix match that ignores case. **It does not
+    /// depend on direction** — if a starting point written later is a parent of one already kept
+    /// (`in:a\sub;a`), the one kept is removed and the parent is added (this prevents the scan of
+    /// the parent from picking up what is below the child again and the same row from appearing
+    /// twice). The order is the input order of the starting points that remain.
     pub fn resolve_local_roots(&self, base: &Path) -> Result<Vec<PathBuf>, RootError> {
         if self.roots.is_empty() {
             return Ok(vec![base.to_path_buf()]);
@@ -754,7 +811,7 @@ impl SearchQuery {
     }
 }
 
-/// `path` がドライブ（`C:\…`）か UNC（`\\server\share\…`）の絶対パスか。
+/// Whether `path` is an absolute path of a drive (`C:\…`) or of UNC (`\\server\share\…`).
 fn is_drive_or_unc_absolute(path: &Path) -> bool {
     use std::path::{Component, Prefix};
     let mut components = path.components();
@@ -767,21 +824,21 @@ fn is_drive_or_unc_absolute(path: &Path) -> bool {
     ) && path.is_absolute()
 }
 
-/// [`SearchQuery::resolve_local_roots`] の失敗理由。
+/// The reason [`SearchQuery::resolve_local_roots`] fails.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RootError {
-    /// ローカル基底では解決できない起点（クラウド等の URL）。
+    /// A starting point that cannot be resolved on a local base (a URL of the cloud and the like).
     NotLocal(String),
 }
 
-/// `element` がドライブ文字＋コロンのみ（`D:`）か。
+/// Whether `element` is only a drive letter plus a colon (`D:`).
 fn is_drive_only(element: &str) -> bool {
     let bytes = element.as_bytes();
     bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
 }
 
-/// `.` を取り除き、`..` は直前の通常成分（`Normal`）を取り除く形で字句的に正規化する
-/// （Prefix / RootDir は越えない）。
+/// Normalizes lexically by removing `.` and having `..` remove the preceding ordinary component
+/// (`Normal`) (it does not go beyond a Prefix / RootDir).
 fn normalize_lexically(path: &Path) -> PathBuf {
     use std::path::Component;
     let mut out: Vec<Component<'_>> = Vec::new();
@@ -801,9 +858,11 @@ fn normalize_lexically(path: &Path) -> PathBuf {
     out.into_iter().collect()
 }
 
-/// `ancestor` が `other` と同一、または `other` の祖先か（成分単位の前方一致・大文字小文字を
-/// 無視）。起点の「場所」の前置きを組む側（`search_filesystem::local_root_prefix`）も同じ比較を
-/// 使う——比較規則が食い違うと、ここで同じと判定した起点を向こうが「基点の外」と扱う。
+/// Whether `ancestor` is the same as `other` or an ancestor of `other` (a component-wise prefix
+/// match, ignoring case). The code that builds the prefix of the "Location" of a starting point
+/// (`search_filesystem::local_root_prefix`) uses the same comparison — if the comparison rules
+/// diverged, a starting point judged here to be the same would be treated by that side as "outside
+/// the base".
 pub fn path_contains_or_equal(ancestor: &Path, other: &Path) -> bool {
     let a: Vec<String> = ancestor
         .components()
@@ -816,8 +875,9 @@ pub fn path_contains_or_equal(ancestor: &Path, other: &Path) -> bool {
     b.len() >= a.len() && a.iter().zip(b.iter()).all(|(x, y)| x == y)
 }
 
-/// `in:` の値（`src;D:\data`）を `;` で割り、前後の空白を落とした非空要素の列にする（#1400）。
-/// 1 つも残らなければ空の `Vec`（＝条件なし）。URL クエリ側（`parser`）と共用する。
+/// Splits the value of `in:` (`src;D:\data`) at `;` into a sequence of non-empty elements with
+/// surrounding whitespace removed (#1400). If none remain, an empty `Vec` (= no condition).
+/// Shared with the URL query side (`parser`).
 pub fn parse_root_group(value: &str) -> Vec<String> {
     value
         .split(';')
@@ -826,11 +886,12 @@ pub fn parse_root_group(value: &str) -> Vec<String> {
         .collect()
 }
 
-/// `tag:` の値（`作業中,あとで読む`）を OR の群へ解釈する（#1319）。
+/// Interprets the value of `tag:` (`作業中,あとで読む`) as an OR group (#1319).
 ///
-/// 前後の空白を落とし、空の要素は捨てる。1 つも残らなければ `None`（条件なし扱い）——空の群を
-/// 積むと「どのタグにも一致しない」になり、`tag:` と打ち間違えただけで 0 件になる。
-/// URL クエリ側（`parser`）と共用する。
+/// Surrounding whitespace is dropped and empty elements are discarded. If none remain, `None`
+/// (treated as no condition) — pushing an empty group would mean "matches no tag", and a mere
+/// typo of `tag:` would give 0 results.
+/// Shared with the URL query side (`parser`).
 pub fn parse_tag_group(value: &str) -> Option<Vec<String>> {
     let names: Vec<String> = value
         .split(TAG_OR_SEPARATOR)
@@ -840,30 +901,32 @@ pub fn parse_tag_group(value: &str) -> Option<Vec<String>> {
     (!names.is_empty()).then_some(names)
 }
 
-/// 前処理済みの照合器（[`SearchQuery::matcher`] で作る）。
+/// A preprocessed matcher (built with [`SearchQuery::matcher`]).
 pub struct SearchMatcher<'a> {
     query: &'a SearchQuery,
-    /// 名前の照合器（#2217）。`None` なら名前で絞らない（term が空か空白のみ）。
+    /// The matcher for the name (#2217). If `None`, the name is not used to filter (term is empty
+    /// or only whitespace).
     name: Option<NameMatcher>,
     modified_since: Option<SystemTime>,
-    /// [`SearchQuery::modified_before`] を絶対時刻へ解決したもの（#1356）。
+    /// [`SearchQuery::modified_before`] resolved to an absolute time (#1356).
     modified_before: Option<SystemTime>,
-    /// 小文字化済みの内容検索語（空なら内容条件なし）。
+    /// The content search term, already lowercased (empty means no content condition).
     content_lower: String,
-    /// メタデータ条件の照合器（#2572）。条件が無ければ `None`。
+    /// The matcher for the metadata conditions (#2572). `None` if there is no condition.
     metadata: Option<MetadataMatcher>,
 }
 
 impl SearchMatcher<'_> {
-    /// 項目が**メタデータ条件**（名前・種類・更新日時・サイズ・属性）を満たすか。
+    /// Whether the item satisfies the **metadata conditions** (name, kind, modification time,
+    /// size, attributes).
     ///
-    /// 内容条件（content）はここでは判定しない。中身の読み取り（I/O）が必要で、
-    /// この照合器は基底 FS を持たないため、内容照合は [`Self::content_needle`] が返す
-    /// 検索語を使って infrastructure 層が別途行う。
+    /// The content condition (content) is not decided here. It needs reading the contents (I/O),
+    /// and this matcher has no underlying FS, so content matching is done separately by the
+    /// infrastructure layer using the search term that [`Self::content_needle`] returns.
     pub fn matches(&self, item: &FileItem) -> bool {
-        // 名前条件が無ければ名前を見ない。小文字化の割り当てが項目ごとに走るので、
-        // 即時フィルター（`ItemCondition` は term を空にした条件でこれを組む）が打鍵ごとに
-        // 全件を通すときにここで省く（#1356）。
+        // If there is no name condition, the name is not looked at. The lowercase allocation runs
+        // for every item, so it is saved here when the instant filter (`ItemCondition` builds this
+        // with a condition whose term is empty) passes every item at each keystroke (#1356).
         if let Some(name) = &self.name {
             let lower = item.name.to_lowercase();
             if !name.matches(&item.name, &lower) {
@@ -876,25 +939,28 @@ impl SearchMatcher<'_> {
             return false;
         }
         if let Some(since) = self.modified_since {
-            // 更新日時が取れない項目は条件を満たすと確認できないため除外する。
+            // An item whose modification time cannot be obtained cannot be confirmed to satisfy
+            // the condition, so it is excluded.
             if item.last_modified.is_none_or(|m| m < since) {
                 return false;
             }
         }
         if let Some(before) = self.modified_before {
-            // `after:` と同じ倒し方: 更新日時が取れない項目は満たすと確認できないため除外。
+            // It falls the same way as `after:`: an item whose modification time cannot be obtained
+            // cannot be confirmed to satisfy it, so it is excluded.
             if item.last_modified.is_none_or(|m| m >= before) {
                 return false;
             }
         }
         if let Some(size) = &self.query.size {
-            // `size` はフォルダーの容量ではないため、フォルダーは常に不一致。
+            // `size` is not the capacity of a folder, so a folder never matches.
             if item.is_dir() || !size.matches(item.size) {
                 return false;
             }
         }
         if !self.query.attributes.is_empty() {
-            // 外側 AND・内側 OR（`tag:` と同じ規約）。属性を持たない FS は 0 なので常に不一致。
+            // Outer AND, inner OR (the same convention as `tag:`). A file system with no
+            // attributes has 0, so it never matches.
             let ok = self.query.attributes.iter().all(|group| {
                 let mask = group.iter().fold(0u32, |acc, a| acc | a.bit());
                 item.attributes & mask != 0
@@ -906,9 +972,10 @@ impl SearchMatcher<'_> {
         true
     }
 
-    /// 内容条件が指定されていれば、小文字化済みの検索語を返す（#800）。
-    /// 呼び出し側（infrastructure）は [`Self::matches`] 通過後にこの語でファイル内容を
-    /// 走査し、内容条件を追加の AND として適用する。`None` なら内容で絞らない。
+    /// If a content condition is specified, returns the search term, already lowercased (#800).
+    /// After an item passes [`Self::matches`], the caller (infrastructure) scans the file content
+    /// with this term and applies the content condition as an additional AND. If `None`, the
+    /// content is not used to filter.
     pub fn content_needle(&self) -> Option<&str> {
         if self.content_lower.is_empty() {
             None
@@ -917,51 +984,58 @@ impl SearchMatcher<'_> {
         }
     }
 
-    /// メタデータ条件（#2572）の照合器。条件が無ければ `None`。
+    /// The matcher for the metadata conditions (#2572). `None` if there is no condition.
     ///
-    /// [`matches`](Self::matches) では判定しない。値の読み取り（EXIF・タグ等のプロパティ取得）が
-    /// I/O を伴うため、[`content_needle`](Self::content_needle) と同じく、条件を渡すところまでが
-    /// 役目。読んだ値に対する判定は [`MetadataMatcher::matches`] を呼び出し側が当てる。
+    /// [`matches`](Self::matches) does not decide them. Reading the values (getting properties
+    /// such as EXIF and tags) involves I/O, so, as with [`content_needle`](Self::content_needle),
+    /// its role goes only as far as handing over the condition. The caller applies
+    /// [`MetadataMatcher::matches`] to the values it has read.
     pub fn metadata(&self) -> Option<&MetadataMatcher> {
         self.metadata.as_ref()
     }
 
-    /// 「実質空のフォルダーのみ」条件が指定されているか（#941）。
+    /// Whether the "effectively empty folders only" condition is specified (#941).
     ///
-    /// 真なら呼び出し側（infrastructure）は配下を後順に走査して実質空のフォルダーを求め、
-    /// それだけを候補にしたうえで [`Self::matches`] の条件を追加の AND として適用する。
+    /// If true, the caller (infrastructure) scans what is below in post-order to find the
+    /// effectively empty folders, makes only those the candidates, and applies the conditions of
+    /// [`Self::matches`] as an additional AND.
     pub fn empty_folders_only(&self) -> bool {
         self.query.empty_folders
     }
 
-    /// タグ条件（#1319）。外側が AND、内側が OR。空なら絞らない。
+    /// The tag condition (#1319). The outer level is AND and the inner level is OR. If empty, no
+    /// filtering.
     ///
-    /// [`matches`](Self::matches) では判定しない。項目 → 付与の照合には付与表と、項目から
-    /// 同一性キーを導く規則（`item_location` の単一ソース）が要り、どちらも domain には無い。
-    /// [`content_needle`](Self::content_needle) と同じく、条件を渡すところまでが役目。
+    /// [`matches`](Self::matches) does not decide it. Matching an item → an assignment needs the
+    /// assignment table and the rule that derives an identity key from an item (the single source
+    /// in `item_location`), and neither is in the domain. As with
+    /// [`content_needle`](Self::content_needle), its role goes only as far as handing over the
+    /// condition.
     pub fn required_tags(&self) -> &[Vec<String>] {
         &self.query.tags
     }
 }
 
-/// `empty` の値を解釈する。`folders`（大文字小文字を区別しない）のときだけ条件ありとみなし、
-/// それ以外（未知の値・空）は条件なし扱いにする。URL クエリ側（`parser`）と共用する。
+/// Interprets the value of `empty`. Only `folders` (case-insensitive) is regarded as having a
+/// condition, and everything else (an unknown value, empty) is treated as no condition. Shared
+/// with the URL query side (`parser`).
 pub fn parse_empty(value: &str) -> bool {
     value.trim().eq_ignore_ascii_case(EMPTY_VALUE_FOLDERS)
 }
 
-/// `YYYY-MM-DD` を解釈する。不正な表記なら `None`（条件なし扱い）。
+/// Interprets `YYYY-MM-DD`. `None` (treated as no condition) for an invalid notation.
 pub fn parse_date(s: &str) -> Option<NaiveDate> {
     NaiveDate::parse_from_str(s.trim(), DATE_FORMAT).ok()
 }
 
-/// 日付を `YYYY-MM-DD` へ書き出す。[`parse_date`] で元の日付へ戻る。
+/// Writes a date as `YYYY-MM-DD`. [`parse_date`] turns it back into the original date.
 pub fn format_date(date: NaiveDate) -> String {
     date.format(DATE_FORMAT).to_string()
 }
 
-/// 日付をローカルタイムのその日 00:00 の絶対時刻へ解決する。
-/// DST の切り替えで 00:00 が存在しない日付では、その日の最も早い時刻を採用する。
+/// Resolves a date to the absolute time of 00:00 of that day in local time.
+/// For a date on which 00:00 does not exist because of a DST switch, the earliest time of that day
+/// is used.
 pub(super) fn local_start_of_day(date: NaiveDate) -> Option<SystemTime> {
     let naive = date.and_hms_opt(0, 0, 0)?;
     let local = Local.from_local_datetime(&naive).earliest()?;
@@ -1016,7 +1090,7 @@ mod tests {
         parse_date(s).expect("test date")
     }
 
-    // ===== 種類フィルター =====
+    // ===== Kind filter =====
 
     #[test]
     fn type_filter_parses_group_before_extension() {
@@ -1032,7 +1106,8 @@ mod tests {
 
     #[test]
     fn type_filter_normalizes_dot_and_case() {
-        // `.PDF` も `pdf` も同じ条件に落ちる（as_value で正規表記へ書き戻る）。
+        // Both `.PDF` and `pdf` fall to the same condition (as_value writes it back to the
+        // canonical notation).
         assert_eq!(
             TypeFilter::parse(".PDF"),
             Some(TypeFilter::Extension("pdf".into()))
@@ -1072,7 +1147,8 @@ mod tests {
 
     #[test]
     fn type_group_never_matches_a_directory_named_like_a_file() {
-        // 拡張子つきの名前のフォルダー（例: `assets.img`）は内容グループに含めない。
+        // A folder whose name has an extension (for example `assets.img`) is not included in a
+        // content group.
         let f = TypeFilter::Group(FileTypeGroup::Image);
         assert!(!f.matches(&dir("shots.png")));
     }
@@ -1087,16 +1163,17 @@ mod tests {
 
     #[test]
     fn archive_group_and_zip_extension_are_distinct_conditions() {
-        // `type=archive` はグループ、`type=zip` は拡張子。両者は別条件として共存する。
+        // `type=archive` is a group and `type=zip` is an extension. The two coexist as separate
+        // conditions.
         assert!(TypeFilter::parse("archive").unwrap().matches(&file("a.7z")));
         assert!(!TypeFilter::parse("zip").unwrap().matches(&file("a.7z")));
     }
 
     #[test]
     fn type_filter_reads_the_extension_from_the_display_name() {
-        // Google Drive / Box は `path` が `gdrive://{id}` / `box://{id}` の不透明 ID で拡張子を
-        // 持たない。`path` から拡張子を取ると、これらの FS では `type=` が通常のファイルに
-        // 一切一致しなくなる（PR#1285 レビュー P2）。
+        // For Google Drive / Box, `path` is an opaque ID, `gdrive://{id}` / `box://{id}`, with no
+        // extension. If the extension were taken from `path`, `type=` would match no ordinary
+        // file at all on these file systems (PR#1285 review P2).
         let flat = |name: &str, path: &str| {
             FileItem::new(
                 name.to_string(),
@@ -1113,12 +1190,12 @@ mod tests {
             assert!(TypeFilter::parse("pdf").unwrap().matches(item));
             assert!(TypeFilter::parse("document").unwrap().matches(item));
         }
-        // ID に紛れ込んだ `.` を拡張子と誤読しない。
+        // A `.` that happens to be in an ID is not misread as an extension.
         let misleading = flat("README", "gdrive://abc.pdf");
         assert!(!TypeFilter::parse("pdf").unwrap().matches(&misleading));
     }
 
-    // ===== サイズフィルター（size, #1356） =====
+    // ===== Size filter (size, #1356) =====
 
     #[test]
     fn size_parses_operators_units_and_ranges() {
@@ -1132,7 +1209,8 @@ mod tests {
             Some(SizeFilter::Between(1024 * 1024, 100 * 1024 * 1024))
         );
         assert_eq!(SizeFilter::parse("0"), Some(SizeFilter::Exact(0)));
-        // 演算子と数値・単位の間、前後の空白は許す。大文字小文字も区別しない。
+        // Whitespace around the value and between the operator and the number / unit is allowed.
+        // It is also case-insensitive.
         assert_eq!(
             SizeFilter::parse("  >= 1 gb  "),
             Some(SizeFilter::AtLeast(1024 * 1024 * 1024))
@@ -1172,7 +1250,7 @@ mod tests {
         assert!(m.matches(&sized(file("empty.txt"), 0)));
     }
 
-    // ===== 照合 =====
+    // ===== Matching =====
 
     #[test]
     fn matcher_term_is_case_insensitive_substring() {
@@ -1182,8 +1260,9 @@ mod tests {
         assert!(!m.matches(&file("notes.txt")));
     }
 
-    /// `*` / `?` を含む検索語はマスクの全体一致（#2217）。部分一致のままだと `*.docx` は
-    /// 0 件（名前に `*` は置けない）で、`a.docx.bak` の除外も効かない。
+    /// A search term containing `*` / `?` is a whole match of a mask (#2217). If it stayed a
+    /// partial match, `*.docx` would give 0 results (`*` cannot be placed in a name), and the
+    /// exclusion of `a.docx.bak` would not work either.
     #[test]
     fn matcher_wildcard_term_matches_whole_name() {
         let q = SearchQuery::new("*.DOCX");
@@ -1199,7 +1278,8 @@ mod tests {
         assert!(!m.matches(&file("reeport.txt")));
         assert!(!m.matches(&file("my_report.txt")));
 
-        // 文字集合はマスクのときだけ効く（`NameMatcher` の規約: 角括弧だけでは切り替えない）。
+        // A character set takes effect only for a mask (the convention of `NameMatcher`: square
+        // brackets alone do not switch to it).
         let q = SearchQuery::new("img[0-9]*.png");
         let m = q.matcher();
         assert!(m.matches(&file("img3_final.png")));
@@ -1208,7 +1288,7 @@ mod tests {
         assert!(q.matcher().matches(&file("x[2024]report.txt")));
     }
 
-    /// `;` 区切りは OR（即時フィルターと同じ読み方）。
+    /// A `;` separator is OR (read the same way as the instant filter).
     #[test]
     fn matcher_semicolon_ors_masks() {
         let q = SearchQuery::new("*.jpg;*.png");
@@ -1216,14 +1296,15 @@ mod tests {
         assert!(m.matches(&file("photo.jpg")));
         assert!(m.matches(&file("photo.PNG")));
         assert!(!m.matches(&file("photo.gif")));
-        // マスクでなければ `;` は文字そのもの（`a;b` は Windows で有効な名前）。
+        // If it is not a mask, `;` is the character itself (`a;b` is a valid name on Windows).
         let q = SearchQuery::new("a;b");
         let m = q.matcher();
         assert!(m.matches(&file("xa;b.txt")));
         assert!(!m.matches(&file("a.txt")));
     }
 
-    /// 空白だけの検索語は名前条件なし（`NameMatcher::parse` と同じ倒し方）。
+    /// A search term of only whitespace means no name condition (it falls the same way as
+    /// `NameMatcher::parse`).
     #[test]
     fn matcher_blank_term_does_not_filter_by_name() {
         let q = SearchQuery {
@@ -1239,9 +1320,10 @@ mod tests {
 
     // ===== server_search_needle =====
 
-    /// マスクはサーバーへ送らない（#2217）——自由文検索での `*` / `?` の読みは仕様に無く、
-    /// `;` の OR は 1 語に畳めない。`None` で走査へ倒し、名前は後段の照合器で絞る。
-    /// 内容語があればそちらを送る（名前がマスクでも同じ）。
+    /// A mask is not sent to the server (#2217) — how `*` / `?` are read in a free-text search is
+    /// not in the specification, and the OR of `;` cannot be folded into one term. It falls to the
+    /// scan with `None`, and the name is narrowed by the later-stage matcher.
+    /// If there is a content term, that is sent (the same even when the name is a mask).
     #[test]
     fn server_search_needle_keeps_mask_terms_off_the_server() {
         assert_eq!(
@@ -1254,8 +1336,10 @@ mod tests {
             SearchQuery::new("[2024]").server_search_needle(),
             Some("[2024]")
         );
-        // 空白だけの語は名前条件でない（`is_empty` と同じ判定）。前後空白は後段の照合器と
-        // 同じく落として送る（元の語のまま送ると後段が回収できない候補になる）。
+        // A term of only whitespace is not a name condition (the same test as `is_empty`).
+        // Surrounding whitespace is dropped before sending, as the later-stage matcher does
+        // (sending the original term would produce candidates that the later stage cannot
+        // recover).
         assert_eq!(SearchQuery::new("  ").server_search_needle(), None);
         assert_eq!(
             SearchQuery::new(" report ").server_search_needle(),
@@ -1268,8 +1352,9 @@ mod tests {
         assert_eq!(SearchQuery::default().server_search_needle(), None);
     }
 
-    /// 正規表現の語も同じ理由でサーバーへ送らない（#1444）——`m/^r/` は自由文検索でも
-    /// Everything の索引でもリテラルにしか読まれず、走査経路の後段でしか正確に効かない。
+    /// A regular-expression term is not sent to the server for the same reason (#1444) — `m/^r/`
+    /// is read only as a literal both by a free-text search and by the Everything index, and takes
+    /// effect exactly only in the later stage of the scan route.
     #[test]
     fn server_search_needle_keeps_regex_terms_off_the_server() {
         assert_eq!(SearchQuery::new("m/^r/").server_search_needle(), None);
@@ -1295,9 +1380,9 @@ mod tests {
         };
         let m = q.matcher();
         assert!(m.matches(&file("report.png")));
-        // 名前は合うが種類が違う
+        // The name matches but the kind is different
         assert!(!m.matches(&file("report.txt")));
-        // 種類は合うが名前が違う
+        // The kind matches but the name is different
         assert!(!m.matches(&file("holiday.png")));
     }
 
@@ -1310,7 +1395,7 @@ mod tests {
             ..Default::default()
         };
         let m = q.matcher();
-        // 当日 00:00 ちょうどは含む（以降＝境界を含む）
+        // Exactly 00:00 of that day is included (on or after = the boundary is included)
         assert!(m.matches(&modified(file("a.txt"), start)));
         assert!(m.matches(&modified(file("b.txt"), start + Duration::from_secs(1))));
         assert!(!m.matches(&modified(file("c.txt"), start - Duration::from_secs(1))));
@@ -1318,7 +1403,8 @@ mod tests {
 
     #[test]
     fn matcher_modified_since_excludes_items_without_timestamp() {
-        // 更新日時が取れない項目は条件を満たすと確認できないため除外する。
+        // An item whose modification time cannot be obtained cannot be confirmed to satisfy the
+        // condition, so it is excluded.
         let q = SearchQuery {
             modified_since: Some(date("2026-01-01")),
             ..Default::default()
@@ -1326,7 +1412,7 @@ mod tests {
         assert!(!q.matcher().matches(&file("unknown.txt")));
     }
 
-    // ===== 更新日時 before（#1356） =====
+    // ===== Modification time before (#1356) =====
 
     #[test]
     fn before_excludes_that_day_and_unknown_mtime() {
@@ -1337,14 +1423,15 @@ mod tests {
             ..Default::default()
         };
         let m = q.matcher();
-        // その日の前日 23:59 は含む（より前）。
+        // 23:59 of the day before that day is included (earlier than it).
         assert!(m.matches(&modified(
             file("a.txt"),
             day_start - Duration::from_secs(60)
         )));
-        // その日 00:00 ちょうどは含まない（境界日は除く）。
+        // Exactly 00:00 of that day is not included (the boundary day is excluded).
         assert!(!m.matches(&modified(file("b.txt"), day_start)));
-        // 更新日時が取れない項目は条件を満たすと確認できないため除外する。
+        // An item whose modification time cannot be obtained cannot be confirmed to satisfy the
+        // condition, so it is excluded.
         assert!(!m.matches(&file("unknown.txt")));
     }
 
@@ -1364,7 +1451,7 @@ mod tests {
         assert!(!m.matches(&modified(file("too_new.txt"), after_range)));
     }
 
-    // ===== 属性フィルター（attr, #1356） =====
+    // ===== Attribute filter (attr, #1356) =====
 
     #[test]
     fn attr_groups_are_or_inside_and_between() {
@@ -1394,7 +1481,7 @@ mod tests {
         );
     }
 
-    // ===== Omnibar トークン文法 =====
+    // ===== Omnibar token grammar =====
 
     #[test]
     fn omnibar_text_parses_term_and_filters() {
@@ -1432,7 +1519,8 @@ mod tests {
 
     #[test]
     fn omnibar_text_keeps_unknown_keys_in_term() {
-        // `C:\work` や URL のような未知キーのトークンは検索語の一部として残す。
+        // A token with an unknown key, such as `C:\work` or a URL, stays as part of the search
+        // term.
         let q = SearchQuery::parse_omnibar_text(r"C:\work http://example.com");
         assert_eq!(q.term, r"C:\work http://example.com");
         assert!(q.file_type.is_none());
@@ -1440,13 +1528,14 @@ mod tests {
 
     #[test]
     fn omnibar_text_ignores_invalid_filter_values() {
-        // 既知キーだが値が不正: そのトークンは消費され、条件は未指定のままになる。
+        // A known key but an invalid value: the token is consumed, and the condition stays
+        // unspecified.
         let q = SearchQuery::parse_omnibar_text("report after:tomorrow");
         assert_eq!(q.term, "report");
         assert_eq!(q.modified_since, None);
     }
 
-    // ===== 内容検索（content, #800） =====
+    // ===== Content search (content, #800) =====
 
     #[test]
     fn omnibar_text_parses_content_token() {
@@ -1458,7 +1547,8 @@ mod tests {
 
     #[test]
     fn omnibar_text_content_is_a_single_token() {
-        // 内容語は空白区切りの 1 トークン（type:/after: と同じ制約）。残りは term になる。
+        // The content term is one whitespace-delimited token (the same constraint as
+        // type:/after:). The rest becomes the term.
         let q = SearchQuery::parse_omnibar_text("content:hello world");
         assert_eq!(q.content, "hello");
         assert_eq!(q.term, "world");
@@ -1466,7 +1556,7 @@ mod tests {
 
     #[test]
     fn omnibar_text_empty_content_is_no_condition() {
-        // `content:` だけ（値が空）は条件なし扱い。
+        // `content:` alone (an empty value) is treated as no condition.
         let q = SearchQuery::parse_omnibar_text("content:");
         assert!(q.content.is_empty());
         assert!(q.is_empty());
@@ -1474,7 +1564,7 @@ mod tests {
 
     #[test]
     fn content_needle_lowercases_and_reports_presence() {
-        // 内容語は照合器で小文字化して公開する。空なら None。
+        // The matcher lowercases the content term and exposes it. None if empty.
         let q = SearchQuery {
             content: "VirtualPath".into(),
             ..Default::default()
@@ -1485,7 +1575,7 @@ mod tests {
 
     #[test]
     fn content_condition_makes_query_non_empty() {
-        // 内容条件だけでも走査対象になる（is_empty で打ち切らない）。
+        // A content condition alone is also a scan target (is_empty does not cut it short).
         assert!(
             !SearchQuery {
                 content: "foo".into(),
@@ -1495,7 +1585,7 @@ mod tests {
         );
     }
 
-    // ===== 空フォルダー検索（empty, #941） =====
+    // ===== Empty-folder search (empty, #941) =====
 
     #[test]
     fn omnibar_text_parses_empty_folders_token() {
@@ -1506,19 +1596,20 @@ mod tests {
 
     #[test]
     fn omnibar_text_empty_key_accepts_only_folders_value() {
-        // 既知キーだが値が `folders` でなければ条件なし（トークンは消費され term に残らない）。
+        // A known key whose value is not `folders` means no condition (the token is consumed and
+        // does not remain in the term).
         for text in ["empty:files", "empty:", "empty:1"] {
             let q = SearchQuery::parse_omnibar_text(text);
             assert!(!q.empty_folders, "should reject {text:?}");
             assert_eq!(q.term, "", "token should be consumed for {text:?}");
         }
-        // 値の大文字小文字は区別しない。
+        // The value is case-insensitive.
         assert!(SearchQuery::parse_omnibar_text("empty:Folders").empty_folders);
     }
 
     #[test]
     fn empty_folders_condition_makes_query_non_empty() {
-        // 空フォルダー条件だけでも走査対象になる（is_empty で打ち切らない）。
+        // An empty-folder condition alone is also a scan target (is_empty does not cut it short).
         let q = SearchQuery {
             empty_folders: true,
             ..Default::default()
@@ -1530,8 +1621,10 @@ mod tests {
 
     #[test]
     fn empty_folders_does_not_change_metadata_matching() {
-        // 空判定は infrastructure 層の担当で、matcher は名前・種類・更新日時だけを見る。
-        // `empty:folders` 単独ならフォルダーもファイルも素通りする（絞り込みは走査側が行う）。
+        // Deciding emptiness is the infrastructure layer's job, and the matcher looks only at the
+        // name, the kind and the modification time.
+        // With `empty:folders` alone, both folders and files pass through (the narrowing is done
+        // by the scan side).
         let q = SearchQuery {
             empty_folders: true,
             ..Default::default()
@@ -1571,14 +1664,16 @@ mod tests {
         let q = SearchQuery::parse_omnibar_text(text);
         let back = q.to_omnibar_text();
         assert_eq!(back, text, "round-trip failed for {text:?}");
-        // `size:>10MB` の表記のまま戻ること（割り切れる最大単位に丸めて別表記にならない）。
+        // It comes back with the notation `size:>10MB` as it is (it is not rounded to the largest
+        // evenly dividing unit and turned into a different notation).
         assert!(back.contains("size:>10MB"), "{back:?}");
         assert_eq!(SearchQuery::parse_omnibar_text(&back), q);
     }
 
-    // ===== タグ絞り込み（#1319） =====
+    // ===== Tag filter (#1319) =====
 
-    /// カンマ区切りは **OR**、トークンを重ねると **AND**（GitHub の `label:` と同じ規約）。
+    /// Comma-separated is **OR**, and stacking tokens is **AND** (the same convention as GitHub's
+    /// `label:`).
     #[test]
     fn omnibar_text_parses_tag_tokens_as_and_of_ors() {
         let q = SearchQuery::parse_omnibar_text("報告 tag:作業中,あとで読む tag:重要");
@@ -1592,27 +1687,29 @@ mod tests {
         );
     }
 
-    /// 空の値（`tag:`）や区切りだけ（`tag:,`）は条件なし扱い。空の群を積むと「どのタグにも
-    /// 一致しない」＝打ち間違えただけで 0 件になる。
+    /// An empty value (`tag:`) or separators only (`tag:,`) is treated as no condition. Pushing an
+    /// empty group would mean "matches no tag" = a mere typo gives 0 results.
     #[test]
     fn an_empty_tag_token_is_no_condition() {
         for text in ["tag:", "tag:,", "tag: ,  ,"] {
             let q = SearchQuery::parse_omnibar_text(text);
             assert!(q.tags.is_empty(), "{text:?}");
         }
-        // 名前の前後の空白は落とす。
+        // Whitespace around a name is dropped.
         assert_eq!(
             SearchQuery::parse_omnibar_text("tag:作業中,,重要").tags,
             vec![vec!["作業中".to_string(), "重要".to_string()]]
         );
     }
 
-    /// タグ条件だけの検索も「条件あり」。空扱いにすると走査そのものが打ち切られる。
+    /// A search with only a tag condition also counts as "has a condition". Treating it as empty
+    /// would cut the scan itself short.
     #[test]
     fn a_tag_condition_makes_the_query_non_empty() {
         let q = SearchQuery::parse_omnibar_text("tag:作業中");
         assert!(!q.is_empty());
-        // 照合器は条件を渡すところまでを担う（判定は infrastructure）。
+        // The matcher's role goes only as far as handing over the condition (the decision is made
+        // by infrastructure).
         assert_eq!(q.matcher().required_tags(), q.tags.as_slice());
     }
 
@@ -1723,7 +1820,7 @@ mod tests {
         assert!(!SearchQuery::new("a").is_flatten_only());
     }
 
-    // ===== 日付 =====
+    // ===== Dates =====
 
     #[test]
     fn date_roundtrips() {
@@ -1731,8 +1828,9 @@ mod tests {
         assert_eq!(parse_date("2026-12-31"), Some(date("2026-12-31")));
     }
 
-    /// 既知キーで値が読めないトークンだけを入力の綴りのまま返す（#1451）。読めるトークン・
-    /// 未知キー・`content:` 等は返さない。
+    /// Returns, with the input's spelling as it is, only the tokens that have a known key and an
+    /// unreadable value (#1451). Readable tokens, unknown keys, `content:` and the like are not
+    /// returned.
     #[test]
     fn unreadable_condition_tokens_lists_known_keys_with_bad_values() {
         assert_eq!(
@@ -1758,7 +1856,7 @@ mod tests {
         );
     }
 
-    // ===== 複数フォルダー基点（in） / 除外パターン（exclude, #1400） =====
+    // ===== Multiple folder roots (in) / exclude pattern (exclude, #1400) =====
 
     #[test]
     fn in_and_exclude_round_trip_through_omnibar_text() {
@@ -1860,8 +1958,10 @@ mod tests {
         );
     }
 
-    /// 重なりの除去は向きに依らない（セルフレビュー high）。後に書いた起点が親なら、先に残した
-    /// 子を取り除く——残すと親の走査が子の配下をもう一度拾い、同じ行が 2 回並ぶ。
+    /// Removing overlaps does not depend on direction (self-review high). If a starting point
+    /// written later is the parent, the child kept earlier is removed — if it were kept, the scan
+    /// of the parent would pick up what is below the child again and the same row would appear
+    /// twice.
     #[test]
     fn resolve_local_roots_drops_an_earlier_root_contained_in_a_later_one() {
         let base = Path::new(r"C:\work");
@@ -1880,8 +1980,9 @@ mod tests {
         );
     }
 
-    /// ドライブ相対（`D:foo`）とドライブ・UNC 以外の頭（`\\?\Volume{…}`）は起点にしない。前者は
-    /// プロセスが持つ作業フォルダーで行き先が変わり、後者は「場所」列の段に落とせない。
+    /// A drive-relative path (`D:foo`) and a head other than a drive or UNC (`\\?\Volume{…}`) are
+    /// not made starting points. The former has a destination that changes with the working folder
+    /// the process holds, and the latter cannot be mapped to a step of the "Location" column.
     #[test]
     fn resolve_local_roots_rejects_drive_relative_and_volume_paths() {
         let base = Path::new(r"C:\work");
@@ -1950,7 +2051,7 @@ mod tests {
         }
     }
 
-    // ===== メタデータ条件（#2572） =====
+    // ===== Metadata conditions (#2572) =====
 
     const METADATA_TEXT: &str = "width:>1920 height:<=1080 pages:5..10 taken:2023..2024-06 title:alpha artist:歌手 album:best";
 
@@ -1966,7 +2067,7 @@ mod tests {
         assert_eq!(q.to_omnibar_text(), METADATA_TEXT);
         assert_eq!(SearchQuery::parse_omnibar_text(&q.to_omnibar_text()), q);
 
-        // `search://` URL の往復（キー名は Omnibar と同一）。
+        // The round trip through a `search://` URL (the key names are the same as the Omnibar).
         let path = crate::domain::virtual_path::VirtualPath::Search {
             base: Box::new(crate::domain::virtual_path::VirtualPath::Physical(
                 PathBuf::from(r"C:\work"),
@@ -1984,8 +2085,8 @@ mod tests {
         );
     }
 
-    /// URL 側の前後空白つきテキスト値（`title=%20foo%20`）は `foo` と同じ条件になる。空白のみは
-    /// 条件なし（読めない値）。
+    /// A text value on the URL side with surrounding whitespace (`title=%20foo%20`) becomes the
+    /// same condition as `foo`. Whitespace only means no condition (an unreadable value).
     #[test]
     fn metadata_text_value_is_trimmed_from_url() {
         use crate::domain::virtual_path::VirtualPath;
@@ -1998,7 +2099,7 @@ mod tests {
         assert!(url.contains("&title=foo"), "{url}");
         let padded = url.replace("&title=foo", "&title=%20foo%20");
         let VirtualPath::Search { query, .. } = VirtualPath::from_string(&padded) else {
-            panic!("search:// として読めない: {padded}");
+            panic!("cannot be read as search://: {padded}");
         };
         assert_eq!(query.metadata.title.as_deref(), Some("foo"));
         assert_eq!(query.to_omnibar_text(), "title:foo");
@@ -2038,7 +2139,7 @@ mod tests {
     fn metadata_tokens_do_not_leak_into_term() {
         let q = SearchQuery::parse_omnibar_text("report width:>1");
         assert_eq!(q.term, "report");
-        // 重複は後勝ち。
+        // A duplicate is last-wins.
         let q = SearchQuery::parse_omnibar_text("width:>1 width:<5");
         assert_eq!(
             q.metadata.width,

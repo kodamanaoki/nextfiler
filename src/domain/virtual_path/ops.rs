@@ -4,19 +4,20 @@ use super::url_normalizer::{
     normalize_path_buf, normalize_url_path, normalize_url_segments, split_https_url_query,
 };
 
-/// Google Drive のルートフォルダー ID（API のエイリアス）。
+/// The root folder ID of Google Drive (an alias in the API).
 const GOOGLE_DRIVE_ROOT_ID: &str = "root";
-/// Box のルートフォルダー ID。
+/// The root folder ID of Box.
 const BOX_ROOT_ID: &str = "0";
-/// pCloud のルートフォルダー ID（種別の接頭辞込み）。
+/// The root folder ID of pCloud (including the prefix that marks the kind).
 const PCLOUD_ROOT_ID: &str = "d0";
 
-/// https:// URL 形式のクラウド（SharePoint / OneDrive / Dropbox）の**表示名**を返す（#1795）。
+/// Returns the **display name** of a cloud in the https:// URL form (SharePoint / OneDrive /
+/// Dropbox) (#1795).
 ///
-/// [`split_https_url_query`] で落とした本体の最終セグメントを URL デコードする
-/// （例: `"Shared%20Documents"` → `"Shared Documents"`）。**クエリは名前ではない**ので
-/// 先に落とす——素で `rsplit('/')` すると共有リンクの名前が `"Ec12345?e=abcd"` になり、
-/// タブ・パンくずにトークンが出る（#1795）。
+/// URL-decodes the last segment of the body left after [`split_https_url_query`] drops the query
+/// (for example `"Shared%20Documents"` → `"Shared Documents"`). **The query is not part of the
+/// name**, so it is dropped first — a plain `rsplit('/')` makes the name of a sharing link
+/// `"Ec12345?e=abcd"`, and the token appears in the tab and the breadcrumbs (#1795).
 fn https_url_display_name(url: &str) -> Option<String> {
     let (body, _) = split_https_url_query(url);
     body.trim_end_matches('/').rsplit('/').next().map(|s| {
@@ -26,12 +27,14 @@ fn https_url_display_name(url: &str) -> Option<String> {
     })
 }
 
-/// https:// URL 形式のクラウド（SharePoint / OneDrive / Dropbox）へ子を 1 段足す（#1795）。
+/// Appends one level of child to a cloud in the https:// URL form (SharePoint / OneDrive /
+/// Dropbox) (#1795).
 ///
-/// セグメントはパーセントエンコードされた形で格納されるため、子名（デコード済みのファイル名）を
-/// encode してから連結する。連結先は [`split_https_url_query`] で落とした**本体**で、クエリは
-/// 末尾へ付け直す——素で末尾へ足すと `…?e=abcd/a.txt` という、クエリの後ろに子が付いた
-/// URL ができる（#1795）。
+/// Segments are stored in percent-encoded form, so the child name (a decoded file name) is
+/// encoded before it is joined. What it is joined to is the **body** left after
+/// [`split_https_url_query`] drops the query, and the query is attached again at the end —
+/// appending to the end as it is produces a URL with a child after the query,
+/// `…?e=abcd/a.txt` (#1795).
 fn https_url_join(url: &str, child: &str) -> String {
     let (body, query) = split_https_url_query(url);
     format!(
@@ -42,22 +45,24 @@ fn https_url_join(url: &str, child: &str) -> String {
     )
 }
 
-/// パス操作の責務を定義するtrait
+/// A trait that defines the responsibility of path operations.
 pub trait VirtualPathOps {
-    /// 親パスを取得する
+    /// Gets the parent path.
     fn parent(&self) -> Option<VirtualPath>;
 
-    /// この場所自体が「ルート」か（＝項目として転送・改名の対象にできないか）を判定する。
+    /// Tests whether this location itself is a "root" (i.e. whether it cannot be the target of a
+    /// transfer or a rename as an item).
     fn is_root_location(&self) -> bool;
 
-    /// 子パスを結合する。**配下を持たない場所では `None`**（不透明な共有リンク、#1808）。
+    /// Joins a child path. **A location that has no descendants gives `None`** (an opaque sharing
+    /// link, #1808).
     fn join(&self, child: &str) -> Option<VirtualPath>;
 
-    /// ファイル名（ディレクトリ名）を取得する
+    /// Gets the file name (directory name).
     fn file_name(&self) -> Option<String>;
 
-    /// パスを正規化した新しいインスタンスを返す。`.` / `..` を解決し、Physical では
-    /// ドライブ相対パス（`X:` / `X:foo`）をドライブルート基準へ揃える（`X:\` / `X:\foo`、#958）
+    /// Returns a new instance with the path normalized. Resolves `.` / `..`, and for Physical
+    /// aligns a drive-relative path (`X:` / `X:foo`) to the drive root (`X:\` / `X:\foo`, #958)
     fn normalize(&self) -> VirtualPath;
 }
 
@@ -65,15 +70,17 @@ impl VirtualPathOps for VirtualPath {
     fn parent(&self) -> Option<VirtualPath> {
         match self {
             Self::Physical(p) => {
-                // 疑似ルートはセクション階層（#656）に沿って親を返す。PathBuf::parent() は
-                // "xxx://" を 1 コンポーネント扱いして Some("") を返してしまうため、通常の
-                // パス処理に入る前にガードする。判定は `normalize_path_buf` と同じ
-                // `is_pseudo_root_path` を使い、`C://Windows` のような物理パスが疑似ルート扱い
-                // されて親なしになるのを防ぐ。
+                // A pseudo root returns its parent along the section hierarchy (#656).
+                // PathBuf::parent() treats "xxx://" as one component and returns Some(""), so
+                // this is guarded before the ordinary path handling. The test uses the same
+                // `is_pseudo_root_path` as `normalize_path_buf`, which keeps a physical path such
+                // as `C://Windows` from being treated as a pseudo root and ending up with no
+                // parent.
                 if super::is_pseudo_root_path(p) {
                     let s = p.to_string_lossy();
-                    // クラウドサービスのトップは「クラウドドライブ」セクションへ、
-                    // SharePoint サイトノードは SharePoint トップへ遡る（ツリー階層と一致）。
+                    // The top of a cloud service goes up to the "Cloud Drives" section, and a
+                    // SharePoint site node goes up to the SharePoint top (matching the tree
+                    // hierarchy).
                     if s == "sharepoint-root://" || s == "onedrive-root://" {
                         Some(Self::Physical(std::path::PathBuf::from("cloud://")))
                     } else if s.starts_with("sharepoint-site://") {
@@ -81,37 +88,42 @@ impl VirtualPathOps for VirtualPath {
                             "sharepoint-root://",
                         )))
                     } else {
-                        // セクション見出し自体（drives:// / cloud://）やプレースホルダーに親はない。
+                        // A section heading itself (drives:// / cloud://) and a placeholder have no
+                        // parent.
                         None
                     }
                 } else if super::is_wsl_distro_root(p) {
-                    // WSL ディストリビューションの共有ルート（`\\wsl.localhost\Ubuntu`）の親は
-                    // 「WSL」セクション（#658）。`Path::parent()` は UNC 共有ルートに対して
-                    // `None` を返すため、下の判定順が逆だとパンくず・ツリー同期が WSL を
-                    // 一般の UNC 共有ルート（下の分岐、親なし）扱いにしてしまう。
+                    // The parent of the share root of a WSL distribution
+                    // (`\\wsl.localhost\Ubuntu`) is the "WSL" section (#658). `Path::parent()`
+                    // returns `None` for a UNC share root, so if the order of the tests below were
+                    // reversed, the breadcrumbs and the tree sync would treat WSL as an ordinary
+                    // UNC share root (the branch below, no parent).
                     Some(Self::Physical(std::path::PathBuf::from("wsl://")))
                 } else if super::unc_server_root(p).is_some() {
-                    // サーバーだけの `\\HOST`（#1489）の親はツリー末尾の「ネットワーク」ノード。
-                    // `Path::parent()` は `\\HOST` に対しても `\` 相当を返すので、必ず
-                    // `p.parent()` より前で捌く（後ろだとルート `\` へ上がってしまう）。
+                    // The parent of a server-only `\\HOST` (#1489) is the "Network" node at the
+                    // end of the tree. `Path::parent()` returns something equivalent to `\` even
+                    // for `\\HOST`, so it must be handled before `p.parent()` (after it, the path
+                    // would go up to the root `\`).
                     Some(Self::Shell(super::NETWORK_SHELL_PARSING_NAME.to_string()))
                 } else if let Some(parent) = p.parent() {
                     Some(Self::Physical(parent.to_path_buf()))
                 } else if let Some((server, _share)) = super::unc_share_parts(p) {
-                    // 一般の UNC 共有ルート（`\\server\share`）の親は、その共有を持つサーバー
-                    // `\\server`（#1489。#2107 では親なしだった）。`Path::parent()` は共有ルートで
-                    // `None` を返すが、`drives://` はドライブレターしか含まない「偽の階層」
-                    // なのでそちらへは繋がない。`\\server` の親は上の分岐でネットワークノードへ
-                    // 繋がる。
+                    // The parent of an ordinary UNC share root (`\\server\share`) is the server that
+                    // holds the share, `\\server` (#1489; it had no parent in #2107).
+                    // `Path::parent()` returns `None` at a share root, but `drives://` contains
+                    // only drive letters and is a "false hierarchy", so it is not connected to
+                    // that. The parent of `\\server` is connected to the Network node by the
+                    // branch above.
                     //
-                    // サーバー名は `Prefix::UNC | VerbatimUNC` の server 部から取る。文字列では
-                    // なく `Prefix` 種別で見るので `//server/share` も `\\サーバー\共有` も
-                    // `\\?\UNC\server\share` も同じ枝に乗る。
+                    // The server name is taken from the server part of `Prefix::UNC |
+                    // VerbatimUNC`. It is looked at by the `Prefix` kind rather than by string, so
+                    // `//server/share`, `\\サーバー\共有` and `\\?\UNC\server\share` all take the
+                    // same branch.
                     Some(Self::Physical(std::path::PathBuf::from(format!(
                         r"\\{server}"
                     ))))
                 } else if p.is_absolute() && p.components().next().is_some() {
-                    // ドライブ直下（C:\ 等）の親は「ドライブ」セクション（#656）
+                    // The parent of a drive root (C:\ and the like) is the "Drives" section (#656)
                     Some(Self::Physical(std::path::PathBuf::from("drives://")))
                 } else {
                     None
@@ -122,17 +134,18 @@ impl VirtualPathOps for VirtualPath {
                 internal_path,
             } => {
                 if self.is_archive_root() {
-                    // ルート（圧縮ファイル自体）の親は、圧縮ファイルが置かれている場所。
-                    // archive_path が Physical ならそのディレクトリ、Archive（ネスト）なら
-                    // 親アーカイブ内のディレクトリへ再帰的に遡る。
-                    // 判定は `is_archive_root()` と共有する（#2174）。
+                    // The parent of the root (the archive file itself) is the place where the
+                    // archive file sits. If archive_path is Physical it is that directory; if it
+                    // is an Archive (nested), it recursively goes up to the directory inside the
+                    // parent archive.
+                    // The test is shared with `is_archive_root()` (#2174).
                     archive_path.parent()
                 } else {
-                    // 圧縮ファイル内の親へ移動
+                    // Move to the parent inside the archive file
                     let parent_internal = internal_path.parent().map(|p| p.to_path_buf());
                     match parent_internal {
                         Some(p) if p.as_os_str().is_empty() => {
-                            // 圧縮ファイルのルートへ
+                            // To the root of the archive file
                             Some(Self::Archive {
                                 archive_path: archive_path.clone(),
                                 internal_path: std::path::PathBuf::new(),
@@ -143,7 +156,8 @@ impl VirtualPathOps for VirtualPath {
                             internal_path: p,
                         }),
                         None => {
-                            // 内部パスが空でないのに親がない場合はルートへ（通常ここには来ないはずだが）
+                            // If the internal path is not empty yet has no parent, go to the root
+                            // (this should not normally be reached)
                             Some(Self::Archive {
                                 archive_path: archive_path.clone(),
                                 internal_path: std::path::PathBuf::new(),
@@ -153,7 +167,7 @@ impl VirtualPathOps for VirtualPath {
                 }
             }
             Self::Shell(s) => {
-                // Shellパスの階層（バックスラッシュ区切り）がある場合に親を返す
+                // Returns the parent when the Shell path has a hierarchy (backslash-separated)
                 if let Some(pos) = s.rfind('\\') {
                     if pos > 0 {
                         Some(Self::Shell(s[..pos].to_string()))
@@ -166,7 +180,8 @@ impl VirtualPathOps for VirtualPath {
             }
             Self::GoogleDrive { segments } => {
                 if segments.len() <= 1 {
-                    // ルートの親は「クラウドドライブ」セクション（#656、ツリー階層と一致）
+                    // The parent of the root is the "Cloud Drives" section (#656, matching the
+                    // tree hierarchy)
                     Some(Self::Physical(std::path::PathBuf::from("cloud://")))
                 } else {
                     let mut parent_segments = segments.clone();
@@ -178,7 +193,8 @@ impl VirtualPathOps for VirtualPath {
             }
             Self::Box { segments } => {
                 if segments.len() <= 1 {
-                    // ルートの親は「クラウドドライブ」セクション（#656、ツリー階層と一致）
+                    // The parent of the root is the "Cloud Drives" section (#656, matching the
+                    // tree hierarchy)
                     Some(Self::Physical(std::path::PathBuf::from("cloud://")))
                 } else {
                     let mut parent_segments = segments.clone();
@@ -190,7 +206,8 @@ impl VirtualPathOps for VirtualPath {
             }
             Self::PCloud { segments } => {
                 if segments.len() <= 1 {
-                    // ルートの親は「クラウドドライブ」セクション（#656、ツリー階層と一致）
+                    // The parent of the root is the "Cloud Drives" section (#656, matching the
+                    // tree hierarchy)
                     Some(Self::Physical(std::path::PathBuf::from("cloud://")))
                 } else {
                     let mut parent_segments = segments.clone();
@@ -200,20 +217,23 @@ impl VirtualPathOps for VirtualPath {
                     })
                 }
             }
-            // 共有リンクに**上位階層は無い**（#1796 / #1806）。`/:f:/s/Team/Ec12345?e=…` も
-            // `…/scl/fo/abc123/x?rlkey=…` も不透明な locator であって、`:f:` はライブラリ名でも
-            // `s` / `Team` / `scl` / `fo` はフォルダーでもない。
-            // 下の 2 枝はこれを構造として割るので、素通しすると `%3Af%3A` へ壊れた上に
-            // トークンを落とした URL——**開くことも共有リンクと判別することもできない値**——を
-            // 「親」として返してしまう。招待された相手が上位を見られる保証も無いので、
-            // サイトルートを推測して落とすのでもなく `None` を返す。
+            // A sharing link has **no upper hierarchy** (#1796 / #1806). Both
+            // `/:f:/s/Team/Ec12345?e=…` and `…/scl/fo/abc123/x?rlkey=…` are opaque locators;
+            // `:f:` is not a library name, and `s` / `Team` / `scl` / `fo` are not folders.
+            // The 2 branches below split this as if it had structure, so passing it through
+            // would return as the "parent" a URL that is both broken into `%3Af%3A` and stripped
+            // of its token — **a value that can neither be opened nor recognized as a sharing
+            // link**. The invited person is not guaranteed to be able to see anything above, so
+            // it neither guesses and cuts down to the site root, but returns `None`.
             //
-            // 一覧が成功した後のパスは `SharingUrlResolver` が正規 URL へ差し替える（#772）ので、
-            // 「上へ」が使えなくなるわけではない。ここで守るのは差し替え前／失敗時の綴り。
-            // 一覧の `..` 行も解決済み URL から作られる（`sharepoint_filesystem/sharing.rs`）。
+            // The path after a successful listing is replaced with the canonical URL by
+            // `SharingUrlResolver` (#772), so "go up" does not become unusable. What is guarded
+            // here is the spelling before the replacement and on failure.
+            // The `..` row of the listing is also built from the resolved URL
+            // (`sharepoint_filesystem/sharing.rs`).
             //
-            // **`Some(self.clone())` にしてはいけない**——`ancestor_chain` が `parent()` を
-            // 辿るループなので、自分自身を返すと無限ループになる。
+            // **Do not turn this into `Some(self.clone())`** — `ancestor_chain` is a loop that
+            // follows `parent()`, so returning the path itself makes an infinite loop.
             Self::SharePoint { .. } | Self::OneDrive { .. } | Self::Dropbox { .. }
                 if self.is_opaque_sharing_location() =>
             {
@@ -221,18 +241,20 @@ impl VirtualPathOps for VirtualPath {
             }
             Self::SharePoint { url } => {
                 let (site_url, library, mut item_segments) = Self::parse_sharepoint_url_parts(url)?;
-                // ライブラリルートからは上に行けない。
+                // You cannot go up from the library root.
                 item_segments.pop()?;
-                // 最後の 1 段を落とすだけ。**セグメント列のまま落とす**ので、名前に `/` を
-                // 含む項目（`a%2Fb`）でも実在しない中間フォルダーを親にしない（#1794）。
-                // 列が空になればライブラリルートへ落ちる。
+                // It only drops the last level. It drops it **from the sequence of segments**, so
+                // even for an item whose name contains `/` (`a%2Fb`) it does not make a
+                // nonexistent intermediate folder the parent (#1794).
+                // If the sequence becomes empty, it falls to the library root.
                 Some(Self::SharePoint {
                     url: Self::build_sharepoint_url(&site_url, &library, &item_segments),
                 })
             }
             Self::Dropbox { url } => {
                 if url == DROPBOX_HOME_URL {
-                    // ルートの親は「クラウドドライブ」セクション（#656、ツリー階層と一致）
+                    // The parent of the root is the "Cloud Drives" section (#656, matching the
+                    // tree hierarchy)
                     return Some(Self::Physical(std::path::PathBuf::from("cloud://")));
                 }
                 if let Some(pos) = url.rfind('/') {
@@ -266,13 +288,14 @@ impl VirtualPathOps for VirtualPath {
                 if host.contains("-my.sharepoint.com") {
                     // Business: /personal/{username}/{item...}
                     // segments[0]="personal", segments[1]=username, segments[2..]=item_path
-                    // ルートは segments.len() <= 3（Documents フォルダーまで）
+                    // The root is segments.len() <= 3 (up to the Documents folder)
                     if segments.len() <= 3 {
                         None
                     } else {
-                        // デコード済みセグメントを再エンコードして URL を構築する。
-                        // デコード後の値をそのまま使うと `#` や `?` が URL 構造文字として
-                        // 誤解釈されるため、セグメント単位でパーセントエンコードする。
+                        // Re-encode the decoded segments to build the URL.
+                        // Using the decoded values as they are would make `#` and `?` be
+                        // misread as URL structure characters, so each segment is
+                        // percent-encoded.
                         let parent_path = segments[..segments.len() - 1]
                             .iter()
                             .map(|s| urlencoding::encode(s).into_owned())
@@ -283,15 +306,18 @@ impl VirtualPathOps for VirtualPath {
                         })
                     }
                 } else {
-                    // Consumer: ドライブルートは `https://onedrive.live.com`（0 段）で、
-                    // `/Documents` はルート直下の普通のフォルダー（#2790。1 段をルートと
-                    // 仮定していたため、直下の項目が親なし＝ルート扱いになり削除・転送を
-                    // 拒否していた）。ブラウザーの `?id=` を展開した `/personal/{cid}/…` は
-                    // `personal/{cid}` までがドライブの入れ物——FS 側の `url_prefix` 解決
-                    // （`onedrive_filesystem.rs`）と同じ境界に揃える。ドライブ直下に
-                    // `personal` という名前の実フォルダーがあると、その配下も入れ物に読む
-                    // （綴りから区別できない既知の曖昧さ。FS 側も同じくドライブルートへ解く
-                    // ので、ここだけ 1 項目として扱うと操作がドライブルートへ飛ぶ）。
+                    // Consumer: the drive root is `https://onedrive.live.com` (0 levels), and
+                    // `/Documents` is an ordinary folder directly under the root (#2790; because
+                    // one level was assumed to be the root, an item directly under it had no
+                    // parent = was treated as the root, and deletion and transfer were refused).
+                    // For `/personal/{cid}/…`, which expands the browser's `?id=`, the container of
+                    // the drive extends through `personal/{cid}` — aligned to the same boundary
+                    // as the FS side's `url_prefix` resolution (`onedrive_filesystem.rs`). If
+                    // there is a real folder named `personal` directly under the drive, what is
+                    // below it is also read as part of the container (a known ambiguity that
+                    // cannot be told apart from the spelling; the FS side also resolves it to the
+                    // drive root in the same way, so treating it as one item only here would make
+                    // the operation jump to the drive root).
                     let root_len = if segments.first().map(String::as_str) == Some("personal")
                         && segments.len() >= 2
                     {
@@ -302,14 +328,15 @@ impl VirtualPathOps for VirtualPath {
                     if segments.len() <= root_len {
                         None
                     } else {
-                        // デコード済みセグメントを再エンコードして URL を構築する。
+                        // Re-encode the decoded segments to build the URL.
                         let parent_path = segments[..segments.len() - 1]
                             .iter()
                             .map(|s| urlencoding::encode(s).into_owned())
                             .collect::<Vec<_>>()
                             .join("/");
-                        // ルート直下の親はドライブルートそのもの。末尾 `/` を付けずに
-                        // ツリー・一覧が載せる綴り（`https://onedrive.live.com`）へ揃える。
+                        // The parent of an item directly under the root is the drive root itself.
+                        // Align it, without a trailing `/`, to the spelling the tree and the list
+                        // carry (`https://onedrive.live.com`).
                         let url = if parent_path.is_empty() {
                             format!("https://{host}")
                         } else {
@@ -325,13 +352,13 @@ impl VirtualPathOps for VirtualPath {
                 user,
                 path,
             } => {
-                // サーバー上の POSIX 絶対パスの親。ルート `/` に親は無い。
+                // The parent of a POSIX absolute path on the server. The root `/` has no parent.
                 if path == "/" || path.is_empty() {
                     None
                 } else {
                     let trimmed = path.trim_end_matches('/');
                     let parent_path = match trimmed.rfind('/') {
-                        // 直下（`/foo`）の親はルート `/`
+                        // The parent of an item directly under the root (`/foo`) is the root `/`
                         Some(0) | None => "/".to_string(),
                         Some(pos) => trimmed[..pos].to_string(),
                     };
@@ -350,7 +377,7 @@ impl VirtualPathOps for VirtualPath {
                 path,
                 secure,
             } => {
-                // サーバー上の POSIX 絶対パスの親。ルート `/` に親は無い。
+                // The parent of a POSIX absolute path on the server. The root `/` has no parent.
                 if path == "/" || path.is_empty() {
                     None
                 } else {
@@ -375,7 +402,7 @@ impl VirtualPathOps for VirtualPath {
                 path,
                 secure,
             } => {
-                // サーバー上の絶対パスの親。ルート `/` に親は無い。
+                // The parent of an absolute path on the server. The root `/` has no parent.
                 if path == "/" || path.is_empty() {
                     None
                 } else {
@@ -400,8 +427,9 @@ impl VirtualPathOps for VirtualPath {
                 path,
                 secure,
             } => {
-                // `/バケット/キー` の親。ルート `/`（バケット一覧）に親は無い。
-                // バケット直下（`/bucket`）の親はルート＝バケット一覧になる。
+                // The parent of `/bucket/key`. The root `/` (the bucket list) has no parent.
+                // The parent of an item directly under a bucket (`/bucket`) is the root = the
+                // bucket list.
                 if path == "/" || path.is_empty() {
                     None
                 } else {
@@ -426,8 +454,9 @@ impl VirtualPathOps for VirtualPath {
                 path,
                 secure,
             } => {
-                // `/repo_id/パス` の親。ルート `/`（ライブラリ一覧）に親は無い。
-                // ライブラリ直下（`/repo_id`）の親はルート＝ライブラリ一覧になる。
+                // The parent of `/repo_id/path`. The root `/` (the library list) has no parent.
+                // The parent of an item directly under a library (`/repo_id`) is the root = the
+                // library list.
                 if path == "/" || path.is_empty() {
                     None
                 } else {
@@ -446,8 +475,10 @@ impl VirtualPathOps for VirtualPath {
                 }
             }
             Self::Mega { user, path } => {
-                // `/<h>/<h>` の親は末尾区間を落とした文字列。ルート `/`（Cloud Drive）に親は無い。
-                // 区間は名前でなくノードハンドルなので、文字列の操作だけで親になる。
+                // The parent of `/<h>/<h>` is the string with the last segment dropped. The root
+                // `/` (Cloud Drive) has no parent.
+                // The segments are node handles, not names, so string manipulation alone gives
+                // the parent.
                 if path == "/" || path.is_empty() {
                     None
                 } else {
@@ -463,8 +494,9 @@ impl VirtualPathOps for VirtualPath {
                 }
             }
             Self::Wpd { device, path } => {
-                // デバイスのルート `/` の親は「デバイス」セクション見出し（#1401）。ツリーの階層
-                // （見出し → 各デバイス）と一致させる。それ以外は末尾 1 段を落とす。
+                // The parent of the device root `/` is the "Devices" section heading (#1401). It
+                // matches the tree hierarchy (heading → each device). Otherwise the last level is
+                // dropped.
                 let trimmed = path.trim_end_matches('/');
                 if trimmed.is_empty() {
                     Some(Self::Physical(std::path::PathBuf::from(
@@ -481,40 +513,44 @@ impl VirtualPathOps for VirtualPath {
                     })
                 }
             }
-            // 検索結果の親は検索を開始したフォルダー（base）
+            // The parent of search results is the folder where the search was started (base)
             Self::Search { base, .. } => Some((**base).clone()),
-            // タグ集約の親は「タグ」セクション見出し（#1318）。ツリーの階層
-            // （見出し → 各タグ）と一致させる——クラウドサービスのトップが `cloud://` を
-            // 親に返すのと同じ扱いで、`..`（上へ）・パンくず・ツリー同期がそのまま揃う。
+            // The parent of tag aggregation is the "Tags" section heading (#1318). It matches the
+            // tree hierarchy (heading → each tag) — the same treatment as the top of a cloud
+            // service returning `cloud://` as its parent, so `..` (go up), the breadcrumbs and the
+            // tree sync line up as they are.
             Self::TagQuery { .. } => Some(Self::Physical(std::path::PathBuf::from(
                 super::TAG_URL_PREFIX,
             ))),
         }
     }
 
-    /// この場所自体が「ルート」か（#1164）。真なら**項目として転送できない**——
-    /// ドライブ／クラウドサービスのルート／セクション見出しは、その中身を持つ入れ物であって
-    /// 親の中の 1 項目ではないため、コピー・移動の転送元にできない。
+    /// Whether this location itself is a "root" (#1164). If true, it **cannot be transferred as
+    /// an item** — the root of a drive / cloud service and a section heading are containers that
+    /// hold their contents, not one item inside a parent, so they cannot be the source of a copy
+    /// or a move.
     ///
-    /// [`parent`](VirtualPathOps::parent) の `None` では代用できない。GD / Box / Dropbox の
-    /// ルートは**ツリー階層に合わせて** `cloud://` を親として返す（`sharepoint-site://` も
-    /// `sharepoint-root://` を返す）ので、`parent().is_none()` はこれらを取りこぼす。
-    /// 逆に SharePoint / OneDrive / 接続型 FS はルートで `None` を返すため、そこは委譲できる。
+    /// The `None` of [`parent`](VirtualPathOps::parent) cannot stand in for this. The roots of GD
+    /// / Box / Dropbox return `cloud://` as their parent **to match the tree hierarchy** (and
+    /// `sharepoint-site://` returns `sharepoint-root://` too), so `parent().is_none()` misses
+    /// them. Conversely, SharePoint / OneDrive / the connection file systems return `None` at
+    /// the root, so those can delegate.
     ///
-    /// ID ベース（GD / Box）は**セグメント数ではなくルート ID との一致**で判定する。
-    /// 一覧の項目パス（`gdrive://{id}`）を `from_string` で復元すると親チェーンを失って
-    /// セグメントが 1 つになるため、段数で判定すると**あらゆる GD / Box 項目**がルート扱いに
-    /// なってしまう。
+    /// ID-based ones (GD / Box) are decided by **a match with the root ID, not by the number of
+    /// segments**. Restoring the item path of a list (`gdrive://{id}`) with `from_string` loses
+    /// the parent chain and leaves a single segment, so deciding by the number of levels would
+    /// treat **every GD / Box item** as a root.
     fn is_root_location(&self) -> bool {
         match self {
             Self::Physical(p) => {
-                // セクション見出し（`drives://` / `cloud://` …）とクラウド疑似ルート
-                // （`sharepoint-root://` / `sharepoint-site://` / `onedrive-root://`）。
+                // Section headings (`drives://` / `cloud://` …) and cloud pseudo roots
+                // (`sharepoint-root://` / `sharepoint-site://` / `onedrive-root://`).
                 super::is_pseudo_root_path(p)
-                    // ドライブルート（`C:\`）と UNC 共有ルート（WSL ディストロ含む）。
+                    // Drive roots (`C:\`) and UNC share roots (WSL distributions included).
                     || (p.is_absolute() && p.parent().is_none())
-                    // サーバーだけの `\\HOST`（#1489）。std では相対扱いで上の判定を抜けるが、
-                    // 共有ルートと同じく入れ物であって項目ではない（削除・改名・転送の対象外）。
+                    // A server-only `\\HOST` (#1489). std treats it as relative and it slips past
+                    // the test above, but like a share root it is a container and not an item
+                    // (excluded from deletion, rename and transfer).
                     || super::unc_server_root(p).is_some()
             }
             Self::GoogleDrive { segments } => segments
@@ -524,38 +560,45 @@ impl VirtualPathOps for VirtualPath {
             Self::PCloud { segments } => segments
                 .last()
                 .is_none_or(|(id, _)| id == PCLOUD_ROOT_ID),
-            // 共有リンクは「リンク 1 本で開いた入れ物そのもの」で、親の中の 1 項目ではない
-            // （#1806。`parent()` が `None` を返すのと対）。SharePoint / OneDrive の共有リンクが
-            // `parent().is_none()` 経由でルートになるのと同じ位置へ揃える。
+            // A sharing link is "the container itself, opened by one link", not one item inside a
+            // parent (#1806; the counterpart of `parent()` returning `None`). It is aligned to the
+            // same position as the sharing links of SharePoint / OneDrive, which become roots via
+            // `parent().is_none()`.
             Self::Dropbox { url } => url == DROPBOX_HOME_URL || Self::is_dropbox_sharing_url(url),
-            // ルートで `parent()` が `None` を返す系（SharePoint ライブラリルート /
-            // OneDrive ドライブルート / サーバー絶対パスの `/`）。
+            // The kinds whose `parent()` returns `None` at the root (the SharePoint library root /
+            // the OneDrive drive root / the `/` of an absolute server path).
             //
-            // S3 でルートに当たるのは `/`（バケット一覧）だけ。個々のバケット（`/bucket`）は
-            // 一覧の中の 1 項目なので**ここでは弾かない** — ローカルへのダウンロードは
-            // 通してよく、S3 内へのコピー（バケット作成が要る）だけを FS 側の
-            // `create_dir` が明示エラーで止める。
+            // In S3 the only thing that counts as the root is `/` (the bucket list). An
+            // individual bucket (`/bucket`) is one item in the list, so it is **not rejected
+            // here** — downloading to local may go through, and only copying into S3 (which would
+            // require creating a bucket) is stopped by the FS side's `create_dir` with an
+            // explicit error.
             Self::SharePoint { .. }
             | Self::OneDrive { .. }
             | Self::Sftp { .. }
             | Self::Ftp { .. }
             | Self::WebDav { .. }
             | Self::S3 { .. }
-            // Seafile も S3 と同型: ルートは `/`（ライブラリ一覧）だけで、ライブラリ（`/repo_id`）は
-            // 一覧の中の 1 項目（ライブラリ自体の作成・削除・改名は FS 側が明示エラーで止める）。
-            // MEGA も同型（ルートは Cloud Drive の `/` だけ。直下のノードは一覧の中の 1 項目）。
+            // Seafile has the same shape as S3: the only root is `/` (the library list), and a
+            // library (`/repo_id`) is one item in the list (creating, deleting and renaming a
+            // library itself are stopped by the FS side with an explicit error).
+            // MEGA has the same shape too (the only root is the `/` of Cloud Drive; a node
+            // directly under it is one item in the list).
             | Self::Seafile { .. }
             | Self::Mega { .. } => self.parent().is_none(),
-            // WPD は `parent()` が常にある（ルートの親は `devices://` 見出し）ので、
-            // 「ルート」はデバイスのルート `/` で見る。ストレージ（`/内部共有ストレージ`）は
-            // 一覧の中の 1 項目で、ここでは弾かない（Seafile のライブラリと同型）。
+            // WPD always has a `parent()` (the parent of the root is the `devices://` heading),
+            // so the "root" is judged by the device root `/`. A storage (`/内部共有ストレージ`)
+            // is one item in the list and is not rejected here (the same shape as a Seafile
+            // library).
             Self::Wpd { path, .. } => path.trim_end_matches('/').is_empty(),
-            // アーカイブのルートは「圧縮ファイルそのもの」＝親フォルダーの中の 1 項目なので
-            // 転送できる。シェル名前空間・検索結果も入れ物ではない。
+            // The root of an archive is "the archive file itself" = one item inside the parent
+            // folder, so it can be transferred. The shell namespace and search results are not
+            // containers either.
             //
-            // タグ集約（`tag://{id}`）も入れ物ではない。**見出し `tag://` のほうは
-            // `Physical` の疑似ルート**なので、上の `Physical` の枝が `is_pseudo_root_path`
-            // で拾ってルート扱いにする（＝転送元にできない）。ここで扱うのは集約側だけ。
+            // Tag aggregation (`tag://{id}`) is not a container either. **The heading `tag://`,
+            // on the other hand, is a `Physical` pseudo root**, so the `Physical` branch above
+            // picks it up with `is_pseudo_root_path` and treats it as a root (= it cannot be a
+            // transfer source). What is handled here is only the aggregation side.
             Self::Archive { .. } | Self::Shell(_) | Self::Search { .. } | Self::TagQuery { .. } => {
                 false
             }
@@ -563,26 +606,30 @@ impl VirtualPathOps for VirtualPath {
     }
 
     fn join(&self, child: &str) -> Option<VirtualPath> {
-        // 共有リンクに**配下は無い**（#1808）。`/:f:/s/Team/Ec12345?e=…` は不透明な locator
-        // であって、子を連結できるパス URL ではない。下の 3 枝（SharePoint / OneDrive /
-        // Dropbox）はこれをパス URL として扱うので、素通しすると
-        // `…/Ec12345/a.txt?e=abcd`——**綴りは整っているのに解決できない値**——を作る。
-        // しかもその値は `is_sharepoint_sharing_url` の判定に一致し続けるため、FS は
-        // 解決済みの item ではなく「別の共有 URL」として `/shares/{id}` へ投げる。
+        // A sharing link has **no descendants** (#1808). `/:f:/s/Team/Ec12345?e=…` is an opaque
+        // locator, not a path URL to which a child can be joined. The 3 branches below
+        // (SharePoint / OneDrive / Dropbox) treat it as a path URL, so passing it through would
+        // build `…/Ec12345/a.txt?e=abcd` — **a value whose spelling is well formed but which
+        // cannot be resolved**. Moreover, that value keeps matching the test of
+        // `is_sharepoint_sharing_url`, so the FS would throw it at `/shares/{id}` as "another
+        // sharing URL" rather than as a resolved item.
         //
-        // **トークンを落とす形にしてはいけない。** 判定が偽になり、解決できない URL が
-        // 「解決できる通常の項目パス」として API へ行く——いまより悪くなる。直しは綴りを
-        // 変えることではなく、**綴りを作らないこと**。
+        // **Do not turn this into a form that drops the token.** The test would become false,
+        // and an unresolvable URL would go to the API as "an ordinary item path that can be
+        // resolved" — worse than it is now. The fix is not to change the spelling but **not to
+        // build a spelling**.
         //
-        // 先に canonical な item へ解決してから連結する、という形も採れない。一覧が成功した
-        // タブのパスは `SharingUrlResolver` が正規 URL へ差し替える（#772）ので、ここへ
-        // 共有リンクが来るのは**一覧が成功していないとき**だけ——`resolve_canonical_path` の
-        // キャッシュを埋めるのは `list_sharing_url` だけなので、そのとき解決材料は無い。
+        // The form "resolve it to a canonical item first and then join" cannot be taken either.
+        // The path of a tab whose listing succeeded is replaced with the canonical URL by
+        // `SharingUrlResolver` (#772), so a sharing link reaches here only **when the listing has
+        // not succeeded** — and since only `list_sharing_url` fills the cache of
+        // `resolve_canonical_path`, there is nothing to resolve it with at that point.
         //
-        // `parent()` が同じ理由で `None` を返すのと対（#1796）。一覧の行から子を導く経路は
-        // `None` を「行のパスが正」で吸収する（`child_for_listing_item` /
-        // `child_location_of`）——共有リンク経由の一覧の行は Graph の `webUrl` を持っており、
-        // それ自体が完全なロケーションになっている。
+        // The counterpart of `parent()` returning `None` for the same reason (#1796). The routes
+        // that derive a child from a row of a listing absorb the `None` with "the path of the row
+        // is authoritative" (`child_for_listing_item` / `child_location_of`) — a row of a listing
+        // obtained through a sharing link has the Graph `webUrl`, and that is itself a complete
+        // location.
         if self.is_opaque_sharing_location() {
             return None;
         }
@@ -600,7 +647,8 @@ impl VirtualPathOps for VirtualPath {
                 // Assuming child is a parsing name relative to the current shell item.
                 Self::Shell(format!("{}\\{}", s, child))
             }
-            // https:// URL 形式のクラウド 3 種は同じ規則で連結する（[`https_url_join`]）。
+            // The 3 clouds in the https:// URL form are joined by the same rule
+            // ([`https_url_join`]).
             Self::SharePoint { url } => Self::SharePoint {
                 url: https_url_join(url, child),
             },
@@ -637,7 +685,7 @@ impl VirtualPathOps for VirtualPath {
                 user,
                 path,
             } => {
-                // サーバー上の POSIX 絶対パスへ子名を連結する。
+                // Joins the child name to the POSIX absolute path on the server.
                 let base = path.trim_end_matches('/');
                 Self::Sftp {
                     host: host.clone(),
@@ -685,7 +733,8 @@ impl VirtualPathOps for VirtualPath {
                 path,
                 secure,
             } => {
-                // ルート直下なら子はバケット、それ以外はキーの 1 セグメント。
+                // Directly under the root, the child is a bucket; otherwise it is one segment of the
+                // key.
                 let base = path.trim_end_matches('/');
                 Self::S3 {
                     host: host.clone(),
@@ -702,7 +751,8 @@ impl VirtualPathOps for VirtualPath {
                 path,
                 secure,
             } => {
-                // ルート直下なら子はライブラリ（repo_id）、それ以外はライブラリ内パスの 1 セグメント。
+                // Directly under the root, the child is a library (repo_id); otherwise it is one
+                // segment of the path inside the library.
                 let base = path.trim_end_matches('/');
                 Self::Seafile {
                     host: host.clone(),
@@ -712,10 +762,12 @@ impl VirtualPathOps for VirtualPath {
                     secure: *secure,
                 }
             }
-            // 名前でなく**ハンドルを置く**契約（境界パスの区間はノードハンドル）。名前から子の
-            // ハンドルは決まらないので、行からは `child_for_listing_item` / `child_location_of`
-            // （行の境界パスを使う）で組むこと。ここは新規ファイルの宛先（最後の区間がこれから作る
-            // 名前）を合成するジョブ層の `join_child` 用（`resolve_for_write` が読む）。
+            // The contract is to **put a handle, not a name** (a segment of the boundary path is a
+            // node handle). A name does not determine the child's handle, so from a row build it
+            // with `child_for_listing_item` / `child_location_of` (which use the boundary path of
+            // the row). This is for the job layer's `join_child`, which synthesizes the
+            // destination of a new file (the last segment is the name about to be created)
+            // (`resolve_for_write` reads it).
             Self::Mega { user, path } => {
                 let base = path.trim_end_matches('/');
                 Self::Mega {
@@ -730,38 +782,45 @@ impl VirtualPathOps for VirtualPath {
                     path: format!("{}/{}", base, child),
                 }
             }
-            // **名前を基点の直下に置く**（`parent()` が基点を返すのと対）。検索ビューを
-            // 「基点に居る」とみなす入口（#2249 時点では、移動先ダイアログへの相対名の直打ちと
-            // 新規フォルダーの予定パス `plan_move_into_new_dir`）が頼る契約。
+            // **Put the name directly under the base** (the counterpart of `parent()` returning
+            // the base). This is the contract relied on by the entry points that regard a search
+            // view as "being at the base" (as of #2249, typing a relative name straight into the
+            // move-destination dialog, and the planned path of a new folder,
+            // `plan_move_into_new_dir`).
             //
-            // **行の所在はここでは組めない。** 検索結果の行は基点より深い階層にも、`in:` の
-            // 別起点（#1400）の下にもあるので、`current.join(&item.name)` は基点直下という
-            // 別の場所を指す（#1715 で実際に踏んだ）。行からは `child_for_listing_item` /
-            // `child_location_of` で組むこと——どちらも先頭で検索を基点からの復元へ振り分ける。
+            // **The location of a row cannot be built here.** A row of search results can be at a
+            // level deeper than the base, or under another starting point of `in:` (#1400), so
+            // `current.join(&item.name)` points at a different place, directly under the base
+            // (this was actually stepped on in #1715). From a row, build it with
+            // `child_for_listing_item` / `child_location_of` — both dispatch a search to the
+            // restoration from the base at the start.
             //
-            // 基点が配下を持たない場所（共有リンク）なら、そちらの `None` がそのまま伝わる。
+            // If the base is a place that has no descendants (a sharing link), its `None` is
+            // propagated as it is.
             Self::Search { base, .. } => return base.join(child),
-            // タグ集約に「配下」は無い。並ぶ項目は**あらゆる場所の実体**で、行の
-            // `item.path` 自体が完全なロケーションなので、名前を連ねるのではなく
-            // そのまま復元する（`is_synthetic_listing` が正規 URL の導出をここへ
-            // 落とさないようにしてあるが、`join` 単体で呼ばれても壊れない形にしておく）。
+            // Tag aggregation has no "descendants". The items listed are **real entities from
+            // every location**, and the `item.path` of a row is itself a complete location, so
+            // instead of chaining names it is restored as it is (`is_synthetic_listing` keeps the
+            // derivation of the canonical URL from falling into here, but the form is made so that
+            // it does not break even if `join` is called on its own).
             Self::TagQuery { .. } => VirtualPath::from_string(child),
         })
     }
 
     fn file_name(&self) -> Option<String> {
         match self {
-            // WSL の共有ルート（`\\wsl.localhost\Ubuntu`）は `Path::file_name()` が `None` に
-            // なるため、フレンドリ名（ディストリビューション名）へフォールバックする。
-            // 無いとパンくずの末尾が生の UNC 文字列になる（#658）。
+            // For the share root of WSL (`\\wsl.localhost\Ubuntu`), `Path::file_name()` is `None`,
+            // so it falls back to the friendly name (the distribution name). Without it the end
+            // of the breadcrumbs becomes the raw UNC string (#658).
             //
-            // サーバーだけの `\\HOST`（#1489）は `Path::file_name()` が既にホスト名を返す
-            // （`file_name_of_server_root_is_host` が固定）。
+            // For a server-only `\\HOST` (#1489), `Path::file_name()` already returns the host
+            // name (pinned by `file_name_of_server_root_is_host`).
             //
-            // 一般の UNC 共有ルート（`\\server\share`）は `C:\` と同じく `None` のまま変えない
-            // （#2107）。消費側（パンくずの `segment_label` / タブ名は FS の `get_display_name` /
-            // ジャンプリスト等）はここが `None` のとき `address_bar_path()` へフォールバックして
-            // `\\server\share` を出すので、ここで `server\share` のような別綴りを作らない。
+            // An ordinary UNC share root (`\\server\share`) is left as `None`, as with `C:\`
+            // (#2107). The consumers (the breadcrumbs' `segment_label`, the tab name via the FS's
+            // `get_display_name`, the jump list and so on) fall back to `address_bar_path()` when
+            // this is `None` and show `\\server\share`, so no alternative spelling such as
+            // `server\share` is made here.
             Self::Physical(p) => p
                 .file_name()
                 .map(|s| s.to_string_lossy().to_string())
@@ -771,8 +830,9 @@ impl VirtualPathOps for VirtualPath {
                 internal_path,
             } => {
                 if internal_path.as_os_str().is_empty() {
-                    // ルート（圧縮ファイル自体）の表示名は圧縮ファイル名（xxx.zip）。
-                    // archive_path が Physical / Archive どちらでも file_name() で取得できる。
+                    // The display name of the root (the archive file itself) is the archive file
+                    // name (xxx.zip). It can be obtained with file_name() whether archive_path is
+                    // Physical or Archive.
                     archive_path.file_name()
                 } else {
                     internal_path
@@ -781,8 +841,9 @@ impl VirtualPathOps for VirtualPath {
                 }
             }
             Self::Shell(s) => {
-                // 簡易的に最後のバックスラッシュ以降をファイル名（表示名）として扱う
-                // 正確にはCOMが必要
+                // As a simple approach, treat what follows the last backslash as the file name
+                // (display name)
+                // Strictly, COM is required
                 s.rsplit('\\').next().map(|n| n.to_string())
             }
             Self::GoogleDrive { segments } => segments.last().map(|(id, name)| {
@@ -818,7 +879,8 @@ impl VirtualPathOps for VirtualPath {
                     name.clone()
                 }
             }),
-            // https:// URL 形式のクラウド 3 種は同じ規則で名前を取る（[`https_url_display_name`]）。
+            // The 3 clouds in the https:// URL form take their name by the same rule
+            // ([`https_url_display_name`]).
             Self::SharePoint { url } | Self::OneDrive { url } => https_url_display_name(url),
             Self::Dropbox { url } => {
                 if url == DROPBOX_HOME_URL {
@@ -830,20 +892,24 @@ impl VirtualPathOps for VirtualPath {
             Self::Sftp { host, path, .. }
             | Self::Ftp { host, path, .. }
             | Self::WebDav { host, path, .. }
-            // S3 も同型。ルート `/`（バケット一覧）の表示名はエンドポイントのホスト名。
-            // Seafile も同型（ライブラリ直下の名前は repo_id。表示名は FS の get_display_name が担う）。
+            // S3 has the same shape. The display name of the root `/` (the bucket list) is the
+            // endpoint's host name.
+            // Seafile has the same shape too (the name directly under a library is the repo_id;
+            // the display name is handled by the FS's get_display_name).
             | Self::S3 { host, path, .. }
             | Self::Seafile { host, path, .. } => {
                 let trimmed = path.trim_end_matches('/');
                 if trimmed.is_empty() {
-                    // サーバールート `/` の表示名はホスト名（タブ名等に使う）。
+                    // The display name of the server root `/` is the host name (used for the tab
+                    // name and the like).
                     Some(host.clone())
                 } else {
                     trimmed.rsplit('/').next().map(|s| s.to_string())
                 }
             }
-            // MEGA の区間はノードハンドルで名前ではない（表示名は FS の get_display_name が担う）。
-            // ルート `/` はログイン名（空ならサービス名）。
+            // A MEGA segment is a node handle, not a name (the display name is handled by the FS's
+            // get_display_name).
+            // The root `/` is the login name (the service name if it is empty).
             Self::Mega { user, path } => {
                 let trimmed = path.trim_end_matches('/');
                 if trimmed.is_empty() {
@@ -856,7 +922,8 @@ impl VirtualPathOps for VirtualPath {
                     trimmed.rsplit('/').next().map(|s| s.to_string())
                 }
             }
-            // WPD のルート `/` の表示名はデバイス名、それ以外は末尾の区間。
+            // The display name of the WPD root `/` is the device name; otherwise it is the last
+            // segment.
             Self::Wpd { device, path } => {
                 let trimmed = path.trim_end_matches('/');
                 if trimmed.is_empty() {
@@ -865,23 +932,27 @@ impl VirtualPathOps for VirtualPath {
                     trimmed.rsplit('/').next().map(|s| s.to_string())
                 }
             }
-            // タブ名等に使う名前は検索条件の Omnibar 表記（表示文言の整形は FS の
-            // get_display_name が担う）。term だけの条件なら検索語そのものになり、
-            // 検索語なしの条件（`type:image` 等）でも名前が空にならない。
+            // The name used for the tab name and the like is the Omnibar notation of the search
+            // condition (the shaping of the display wording is handled by the FS's
+            // get_display_name). For a condition that is only a term it is the search term
+            // itself, and even for a condition with no search term (`type:image` and the like) the
+            // name does not become empty.
             Self::Search { query, .. } => Some(query.to_omnibar_text()),
-            // タグ集約の表示名は**パスから導けない**。URL が持つのは安定 ID（`t1`）だけで、
-            // 名前は改名で変わる別の属性だから（#1317 が ID 参照にした理由そのもの）。
-            // `t1` をそのまま返すと、タブにもパンくずにも意味のない文字列が出る。名前を
-            // 供給するのは定義表を見られる FS の `get_display_name` の役目で、そちらが
-            // 応えられなければ `address_bar_path()`（`tag://t1`）へフォールバックする。
+            // The display name of tag aggregation **cannot be derived from the path**. The URL
+            // holds only the stable ID (`t1`), and the name is a separate attribute that changes
+            // on rename (which is exactly why #1317 made it an ID reference). Returning `t1` as it
+            // is would put a meaningless string in the tab and the breadcrumbs. Supplying the name
+            // is the job of the FS's `get_display_name`, which can see the definition table, and
+            // if that cannot answer, it falls back to `address_bar_path()` (`tag://t1`).
             Self::TagQuery { .. } => None,
         }
     }
 
     fn normalize(&self) -> VirtualPath {
         match self {
-            // `onedrive-root://` 等のクラウド疑似ルートの素通しは `normalize_path_buf`
-            // 側が担う（この関数を経由しない infrastructure からの呼び出しも守るため）。
+            // Passing a cloud pseudo root such as `onedrive-root://` through untouched is handled
+            // by `normalize_path_buf` (so that calls from infrastructure that do not go through
+            // this function are protected too).
             Self::Physical(p) => Self::Physical(normalize_path_buf(p)),
             Self::Archive {
                 archive_path,
@@ -895,10 +966,12 @@ impl VirtualPathOps for VirtualPath {
             | Self::Dropbox { .. }
             | Self::Box { .. }
             | Self::PCloud { .. } => self.clone(),
-            // 共有リンク（`/:f:/s/…`・`/:f:/g/…`・`1drv.ms/…`）は構造を解釈せず素通しする。
-            // 下の 2 枝はパスセグメントを割って書き戻すので、通すと `:f:` がライブラリ名／
-            // 通常のセグメントと誤解釈されて `%3Af%3A` に壊れ、`?e=…` トークンも消える。
-            // 判定は `parent()` と同じ合流点の述語 1 本（#1796）。
+            // A sharing link (`/:f:/s/…`, `/:f:/g/…`, `1drv.ms/…`) is passed through without
+            // interpreting its structure. The 2 branches below split the path segments and write
+            // them back, so passing it through would misread `:f:` as a library name / an
+            // ordinary segment and break it into `%3Af%3A`, and the `?e=…` token would also
+            // disappear. The test is the single predicate at the same merge point as `parent()`
+            // (#1796).
             Self::SharePoint { .. } | Self::OneDrive { .. }
                 if self.is_opaque_sharing_location() =>
             {
@@ -925,10 +998,11 @@ impl VirtualPathOps for VirtualPath {
                         Some(h) => h.to_string(),
                         None => return self.clone(),
                     };
-                    // パスセグメントをデコードして正規化（`.` / `..` 解決）した後、
-                    // 再度エンコードして URL を組み立てる。
-                    // デコードした値をそのまま URL に埋め込むと `#` や `?` など
-                    // URL 構造文字が誤解釈されるため、セグメント単位でエンコードする。
+                    // Decode the path segments and normalize them (resolve `.` / `..`), and then
+                    // encode them again to build the URL.
+                    // Embedding the decoded values in the URL as they are would make URL
+                    // structure characters such as `#` and `?` be misread, so each segment is
+                    // encoded.
                     let path_segs: Vec<String> = parsed
                         .path_segments()
                         .map(|segs| {
@@ -941,9 +1015,10 @@ impl VirtualPathOps for VirtualPath {
                             .collect()
                         })
                         .unwrap_or_default();
-                    // `.` / `..` の解決は**セグメント列のまま**行う。連結してから割り直すと、
-                    // 名前に `/` を含むセグメント（`a%2Fb`）が 2 段に化けて割り戻せない
-                    // ——SharePoint 側と同じ欠陥がこちらにもあった（#1794）。
+                    // Resolve `.` / `..` **on the sequence of segments**. If they were joined and
+                    // split again, a segment whose name contains `/` (`a%2Fb`) would turn into 2
+                    // levels and could not be split back — the same defect as on the SharePoint
+                    // side existed here too (#1794).
                     let normalized_encoded = normalize_url_segments(&path_segs)
                         .iter()
                         .map(|s| urlencoding::encode(s).into_owned())
@@ -968,7 +1043,7 @@ impl VirtualPathOps for VirtualPath {
                 user,
                 path,
             } => {
-                // サーバー上の POSIX パスの `.` / `..` を解決し、先頭 `/` を復元する。
+                // Resolve `.` / `..` in the POSIX path on the server, and restore the leading `/`.
                 let normalized = normalize_url_path(path);
                 Self::Sftp {
                     host: host.clone(),
@@ -984,7 +1059,7 @@ impl VirtualPathOps for VirtualPath {
                 path,
                 secure,
             } => {
-                // サーバー上の POSIX パスの `.` / `..` を解決し、先頭 `/` を復元する。
+                // Resolve `.` / `..` in the POSIX path on the server, and restore the leading `/`.
                 let normalized = normalize_url_path(path);
                 Self::Ftp {
                     host: host.clone(),
@@ -1001,7 +1076,8 @@ impl VirtualPathOps for VirtualPath {
                 path,
                 secure,
             } => {
-                // サーバー上の絶対パスの `.` / `..` を解決し、先頭 `/` を復元する。
+                // Resolve `.` / `..` in the absolute path on the server, and restore the leading
+                // `/`.
                 let normalized = normalize_url_path(path);
                 Self::WebDav {
                     host: host.clone(),
@@ -1018,11 +1094,12 @@ impl VirtualPathOps for VirtualPath {
                 path,
                 secure,
             } => {
-                // ナビゲーション（`..` で親フォルダーへ）のための正規化。**キーそのものの
-                // 正規化ではない**点に注意 — S3 のキーは `..` を含みうるが、それは
-                // `VirtualPath` としてユーザーが辿る対象ではないので、ここでは他の
-                // 接続型 FS と同じ POSIX 解決でよい（署名側の `canonical_uri` は
-                // 正規化しない、という S3 の要件とは層が違う）。
+                // Normalization for navigation (going to the parent folder with `..`). Note that
+                // this is **not normalization of the key itself** — an S3 key can contain `..`,
+                // but that is not something the user follows as a `VirtualPath`, so the same POSIX
+                // resolution as the other connection file systems is fine here (this is at a
+                // different layer from the S3 requirement that the signing side's `canonical_uri`
+                // is not normalized).
                 let normalized = normalize_url_path(path);
                 Self::S3 {
                     host: host.clone(),
@@ -1039,8 +1116,8 @@ impl VirtualPathOps for VirtualPath {
                 path,
                 secure,
             } => {
-                // ナビゲーション（`..` で親フォルダーへ）のための正規化。他の接続型 FS と同じ
-                // POSIX 解決でよい。
+                // Normalization for navigation (going to the parent folder with `..`). The same
+                // POSIX resolution as the other connection file systems is fine.
                 let normalized = normalize_url_path(path);
                 Self::Seafile {
                     host: host.clone(),
@@ -1062,7 +1139,8 @@ impl VirtualPathOps for VirtualPath {
                 base: Box::new(base.normalize()),
                 query: query.clone(),
             },
-            // id は `.` / `..` を解決する対象を持たない不透明な文字列（#1317 の安定 ID）。
+            // The id is an opaque string that has nothing to resolve `.` / `..` against (the stable
+            // ID of #1317).
             Self::TagQuery { id } => Self::TagQuery { id: id.clone() },
         }
     }
