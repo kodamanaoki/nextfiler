@@ -26,7 +26,6 @@ const PENDING_JA: &[&str] = &[
     // D3 #2595 — developer documents
     "docs/dev/development/accessibility.md",
     "docs/dev/development/app_icon.md",
-    "docs/dev/development/archive_providers.md",
     "docs/dev/development/cloud_storage_providers.md",
     "docs/dev/development/columns_and_roles.md",
     "docs/dev/development/command_icons.md",

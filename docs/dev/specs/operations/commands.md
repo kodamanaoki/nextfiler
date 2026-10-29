@@ -2606,7 +2606,7 @@ tar 系 / 単体圧縮 / CAB / ISO / LZH は従来どおり読み取り専用。
     （一覧・プレビュー・書庫の中の書庫への進入）と、圧縮の元ファイルの読み取りも使う
     （#2082 / #2088 / #2089）。**RAR の閲覧だけは例外**で、ライブラリがパスから直接開く
     ため再開されず、瞬断の入出力エラーがそのまま出る（LZH は #2149 で同じ読み口に乗った）。実装側の規則は
-    [archive_providers.md の「書庫ファイルの読み口」](../../development/archive_providers.md#書庫ファイルの読み口archivesource)。
+    [archive_providers.md の「書庫ファイルの読み口」](../../development/archive_providers.md#reading-archive-files-archivesource)。
   - **展開先がネットワーク越しなら、書き出し側の一過性のネットワークエラーも開き直して続きから
     書く**（#2081）。展開先がネットワークパス（UNC またはネットワークドライブ）のときは出力
     ファイルを**非キャッシュ（`FILE_FLAG_NO_BUFFERING`）の同期書き**で開く。既定のキャッシュ書き

@@ -1,32 +1,32 @@
-# Archive Providers — アーキテクチャと追加ガイド
+# Archive Providers — Architecture and Guide to Adding One
 
-## アーキテクチャ概要
+## Architecture overview
 
-NextFiler はアーカイブファイルをディレクトリと同様にナビゲートできる。
-この仕組みは `ArchiveProvider` トレイトを中心とするプロバイダーパターンで実現されている。
+NextFiler can navigate an archive file just like a directory.
+This is achieved with a provider pattern centered on the `ArchiveProvider` trait.
 
-### レイヤー構成
+### Layer structure
 
 ```text
 Domain
   ArchiveProvider (trait)          src/domain/archive_provider.rs
   ArchiveEntry (struct)
   ArchiveFileSystemFactory (trait)
-  ArchiveEditor (trait)            書庫内の編集の口（#1477。現状は ZIP だけが持つ）
-  ArchiveEditPlan (struct)         1 回の書き換えで行う編集（削除・改名・複製・日時変更・追加）
-  ArchiveAddition (struct)         追加する 1 エントリ
-  ArchiveAddSource (enum)          追加するエントリの中身（一時ファイル・空・フォルダー）
+  ArchiveEditor (trait)            The entry point for editing inside an archive (#1477; currently only ZIP has one)
+  ArchiveEditPlan (struct)         The edits made in one rewrite (delete, rename, duplicate, change timestamps, add)
+  ArchiveAddition (struct)         One entry to add
+  ArchiveAddSource (enum)          The contents of an entry to add (temporary file, empty, folder)
 
 Infrastructure
   ArchiveFileSystem                src/infrastructure/archive_filesystem.rs
-    └── ArchiveProvider に処理を委譲。FileSystem トレイトとして公開。
-  ArchiveFileSystem の書き込み側   src/infrastructure/archive_filesystem/writable.rs
-    └── `WritableFileSystem` の実装（#1477）。書き込みバッチを計画へ積み、editor で適用する。
-  zip_edit (module)                src/infrastructure/zip_edit.rs（pub(crate)）
-    └── ZIP の編集合成器（#1477）。`ArchiveEditor` は `ZipArchiveProvider` が実装する。
+    └── Delegates processing to ArchiveProvider. Exposed as the FileSystem trait.
+  The write side of ArchiveFileSystem   src/infrastructure/archive_filesystem/writable.rs
+    └── The implementation of `WritableFileSystem` (#1477). Accumulates a write batch into a plan and applies it with the editor.
+  zip_edit (module)                src/infrastructure/zip_edit.rs (pub(crate))
+    └── The ZIP edit synthesizer (#1477). `ZipArchiveProvider` implements `ArchiveEditor`.
   archive_wiring                   src/infrastructure/archive_wiring.rs
-    └── 対応する全形式の provider 一覧と書庫 FS の生成器を、同じエンコーディング・鍵の
-        預かり所から組む（#1972）。
+    └── Builds the list of providers for all supported formats and the archive FS factory from the same
+        holders of encoding and keys (#1972).
   ZipArchiveProvider               src/infrastructure/zip_provider.rs
   RarArchiveProvider               src/infrastructure/rar_provider.rs
   SevenZArchiveProvider            src/infrastructure/sevenz_provider.rs
@@ -39,883 +39,841 @@ Infrastructure
   IsoArchiveProvider               src/infrastructure/iso_provider.rs
   LzhArchiveProvider               src/infrastructure/lzh_provider.rs
   ArchiveSource                    src/infrastructure/local_filesystem/archive_source.rs
-    └── 書庫ファイルの読み口（Read + Seek）。全プロバイダー（rar は切断検出だけ。エントリ
-        走査は unrar がパスから開く）と作成・展開側（local_filesystem/archive.rs）が共有する。
-        後述「書庫ファイルの読み口」。
+    └── The reader of archive files (Read + Seek). Shared by all providers (for rar, only for truncation
+        detection; unrar opens the file from the path for the entry scan) and by the create and extract side (local_filesystem/archive.rs).
+        See "Reading archive files" below.
 
 Application
   FileSystemRouter                 src/application/navigator/filesystem_router.rs
-    └── スキーム→FS の解決は SchemeProvider レジストリ（#691）へ委譲する。
-    └── プロバイダー一覧は src/infrastructure/archive_wiring.rs の `archive_wiring()` が組む。
-        src/main.rs はそれを呼ぶだけで、結果は `SharedServices::new` へ渡り、
-        build_scheme_providers 経由で ArchiveSchemeProvider へ渡される。
+    └── Delegates scheme → FS resolution to the SchemeProvider registry (#691).
+    └── The provider list is built by `archive_wiring()` in src/infrastructure/archive_wiring.rs.
+        src/main.rs only calls it, the result is passed to `SharedServices::new`,
+        and from there to ArchiveSchemeProvider via build_scheme_providers.
   ArchiveSchemeProvider            src/application/navigator/scheme_provider.rs
-    └── Arc<dyn ArchiveProvider> のリストと ArchiveFileSystemFactory を保持し、
-        VirtualPath::Archive を担当する。拡張子でプロバイダーを選択（find_archive_provider）。
+    └── Holds a list of Arc<dyn ArchiveProvider> and an ArchiveFileSystemFactory,
+        and is responsible for VirtualPath::Archive. Selects the provider by extension (find_archive_provider).
 ```
 
-### データフロー
+### Data flow
 
-ユーザーがアーカイブファイルを開いたとき:
+When the user opens an archive file:
 
-1. `FileSystemRouter::resolve` が `SchemeProvider` を先頭一致で評価し、`VirtualPath::Archive`
-   を `ArchiveSchemeProvider` が引き受ける。
-2. `ArchiveSchemeProvider::find_archive_provider` がアーカイブファイル名の拡張子（`supports()`）
-   から `ArchiveProvider` を選択する。
-3. `ArchiveFileSystemFactory::create` で `ArchiveFileSystem` を生成する。
-4. `Navigator` が `ArchiveFileSystem` を通じてエントリを列挙・表示する。
-5. アーカイブ内を移動する際も `ArchiveFileSystem::list_directory` を呼ぶ（プロバイダーへ委譲）。
-   同一アーカイブ内の移動では FS を作り直さず `ctx.current` が持つ現在の FS を再利用する。
+1. `FileSystemRouter::resolve` evaluates the `SchemeProvider`s by first match, and `ArchiveSchemeProvider`
+   takes `VirtualPath::Archive`.
+2. `ArchiveSchemeProvider::find_archive_provider` selects an `ArchiveProvider` from the extension of the archive file name
+   (`supports()`).
+3. `ArchiveFileSystemFactory::create` creates an `ArchiveFileSystem`.
+4. `Navigator` lists and displays the entries through `ArchiveFileSystem`.
+5. Moving around inside the archive also calls `ArchiveFileSystem::list_directory` (delegated to the provider).
+   Moving within the same archive does not recreate the FS and reuses the current FS held by `ctx.current`.
 
 > [!IMPORTANT]
-> この再利用は **「現在地がある」ことが前提**で、`ResolveContext::current` が `None`
-> （`Navigator` 生成時＝まだどこにも居ない）なら必ず開き直す。生成時の解決に開始パス自身を
-> 「現在地」として渡すと、パスだけを見る再利用条件が成立し、まだそのアーカイブの FS では
-> ない `local_fs` がそのまま `current_fs` になる。そのタブは以後アーカイブ内をローカル FS で
-> 見に行き、必ず「アーカイブ内にパスが存在しません」になる（#1199）。生成時の解決は
-> `FileSystemRouter::resolve_initial()` を使うこと。
+> This reuse **presupposes that "there is a current location"**, and if `ResolveContext::current` is `None`
+> (at the time `Navigator` is created = not yet anywhere), it must always open again. If you pass the start path itself
+> as the "current location" in the resolution at creation time, the reuse condition, which looks only at the path, holds, and
+> `local_fs`, which is not yet the FS of that archive, becomes `current_fs` as is. From then on that tab looks inside the archive with the local FS, and always gets
+> "The path does not exist in the archive" (#1199). Use `FileSystemRouter::resolve_initial()` for the resolution at creation time.
 >
-> アーカイブを**開始パスにしたタブ**は、argv / IPC（#1199）・ジャンプリストの
-> `archive://` 項目（#799）・セッション復元と、いずれも通常の入口から作られる。
+> A tab whose **start path is an archive** is created through the normal entry points in every case: argv / IPC (#1199), the
+> `archive://` item of the jump list (#799), and session restore.
 
-`SchemeProvider` はもう 1 つ `is_archive_file()` を持つ。argv / IPC のパスを分解するとき
-（[`from_physical_resolving_archives`](../specs/filesystem/path_handling.md#33-物理パスからのアーカイブ成分の解決--from_physical_resolving_archives-issue-1199)）に
-「この成分の先へアーカイブとして入ってよいか」を**実体で**確かめるための述語で、物理は
-`local_fs`、アーカイブ内エントリは親アーカイブを開いて `get_item()` の種別を引く。判定順は
-`is_enterable_archive_item()`（ディレクトリ判定 → 拡張子）に一本化してあり、`list_directory`
-が `FileType` を決める順序と同じ。**拡張子を先に見ると、ZIP 内の `assets.zip/` のような
-ディレクトリを実在しないネストアーカイブとして扱ってしまう。**
+`SchemeProvider` has one more method, `is_archive_file()`. When decomposing a path from argv / IPC
+([`from_physical_resolving_archives`](../specs/filesystem/path_handling.md) (the section on resolving archive components of a physical path, §3.3, #1199)), it is the predicate that checks **against the real thing**
+whether "it is fine to enter beyond this component as an archive": for a physical path it uses
+`local_fs`, and for an entry inside an archive it opens the parent archive and looks up the kind with `get_item()`. The order of decision is unified into
+`is_enterable_archive_item()` (directory check → extension), which is the same as the order in which `list_directory`
+decides `FileType`. **If you look at the extension first, a directory such as `assets.zip/` inside a ZIP
+is treated as a nested archive that does not exist.**
 
-アーカイブ内アーカイブ（ネスト、#526）の場合は、親アーカイブの `FileSystem` を再帰的に開いて
-内側アーカイブのバイトを読み出し、**元のファイル名のまま**一時ディレクトリへ書き出してから
-プロバイダーを選択する（拡張子で decoder を選ぶ tar / gz 系のため）。一時ディレクトリは
-`ArchiveFileSystemFactory::create` の `temp_guards` として生成先の `FileSystem` が保持する。
-`create` は同時に **その書庫の同一性**（`identity` 引数。ネストのときだけ物理パスと別物）も
-受け取る——書庫ごとの鍵をその一時パスへ繋ぐためで、詳しくは後述の「暗号化された書庫」を参照。
+For an archive inside an archive (nesting, #526), the `FileSystem` of the parent archive is opened recursively,
+the bytes of the inner archive are read out and written to a temporary directory **under the original file name**, and then
+the provider is selected (because tar / gz families choose their decoder by extension). The temporary directory is held by the destination `FileSystem` as the `temp_guards` of
+`ArchiveFileSystemFactory::create`.
+`create` also receives **the identity of that archive** (the `identity` argument; it differs from the physical path only for nesting)
+— in order to tie the per-archive key to that temporary path; for details, see "Encrypted archives" below.
 
-この読み出しには**サイズ上限がある**（`MAX_NESTED_ARCHIVE_BYTES` = 256 MiB、#1094）。ネストの
-段ごとに独立して効き、超えるものは進入せずエラーになる。読み出しは `open_read()` ではなく
-`open_read_bounded(limit + 1)` で行い、戻り長が上限を超えたら超過と判定する（超えていなければ
-戻り長がそのまま全量なので、読み直しはしない）。`open_read()` を使うと `read_entry()` が
-エントリ全体を `Vec<u8>` へ展開してから返すため、呼び出し側で切り詰めても手遅れになる。
-書き出し側（`spill_to_temp`）でも同じ上限を独立に効かせ、一時ディスクの消費も抑える。
+This read-out **has a size limit** (`MAX_NESTED_ARCHIVE_BYTES` = 256 MiB, #1094). It applies independently at each level of
+nesting, and anything that exceeds it is not entered and results in an error. The read-out is done not with `open_read()` but with
+`open_read_bounded(limit + 1)`, and if the returned length exceeds the limit it is judged to be over (if it does not, the returned length is
+the whole thing as is, so there is no rereading). With `open_read()`, `read_entry()` expands
+the whole entry into a `Vec<u8>` before returning, so truncating on the caller's side is too late.
+The writing side (`spill_to_temp`) also applies the same limit independently, which keeps temporary disk consumption down.
 
-### 書庫ファイルの読み口（ArchiveSource）
+### Reading archive files (ArchiveSource)
 
-**書庫ファイルは `std::fs::File` ではなく `ArchiveSource::open(archive_path, cancel)` で開く**
-（`src/infrastructure/local_filesystem/archive_source.rs`。#2074 / #2082 / #2088）。`Read + Seek` を
-実装しているので、`zip::ZipArchive::new` や各ストリーム復号器へは `File` と同じように渡せる。
-閲覧側のプロバイダーと、作成側の圧縮元（zip / 7z は #2082、tar 系は #2089）・展開側の書庫・
-`ArchiveProvider` の外にある設定一式の読み込み（`settings_archive`、#2121）・書庫内の編集
-（`zip_edit.rs` の書庫と追加元、#2710）がこの 1 つの読み口に乗っており、**乗せられる形式で素の
-`File::open` を使って書庫を読む箇所は残っていない**。新しい形式も同じにする。`AppError` を持たない呼び出し元は `archive_source::failure_or`
-（`failure_or_io` の戻りの型を固定しない本体）で同じ分類規則を自分のエラー型に載せる。
+**Open an archive file not with `std::fs::File` but with `ArchiveSource::open(archive_path, cancel)`**
+(`src/infrastructure/local_filesystem/archive_source.rs`; #2074 / #2082 / #2088). It implements `Read + Seek`,
+so it can be passed to `zip::ZipArchive::new` and to each stream decoder just like a `File`.
+The providers on the browsing side, the compression sources on the create side (zip / 7z in #2082, tar families in #2089), the archives on the extract side,
+the reading of the settings set that lies outside `ArchiveProvider` (`settings_archive`, #2121), and editing inside an archive
+(the archive and the addition sources of `zip_edit.rs`, #2710) all ride on this one reader, and **for the formats that can ride on it, there is no place left that reads an archive with a bare
+`File::open`**. Do the same for a new format. A caller that does not have an `AppError` uses `archive_source::failure_or`
+(the body of `failure_or_io`, which does not fix the return type) to put the same classification rule on its own error type.
 
-例外は **rar のエントリ走査**（`unrar::Archive::new` / `with_password`）だけ。
+The exception is only **the rar entry scan** (`unrar::Archive::new` / `with_password`).
 
-書庫内の編集（`src/infrastructure/zip_edit.rs`）は #2710 までこの例外に数えていた。編集は書庫全体を
-読み直して一時ファイルへ書き直すので、大きな書庫を NAS 上で編集すると途中の瞬断で操作ごと失敗して
-いた（書庫は変わらない）。今は EOCD の検査・`ZipArchive::new`・バイト範囲の写しのすべてが
-`ArchiveSource` を読み、瞬断は再開される。zip の失敗は閲覧側と同じ `zip_failure_or_io` で分類する。
-書き出し（一時ファイルへの書き込みと `ReplaceFileW`）の瞬断は再開しない。
+Editing inside an archive (`src/infrastructure/zip_edit.rs`) was counted as an exception until #2710. Editing
+rereads the whole archive and rewrites it to a temporary file, so when a large archive on a NAS was edited, a momentary disconnection partway through made the whole operation fail
+(the archive stays unchanged). Now the EOCD check, `ZipArchive::new` and the copying of byte ranges all
+read `ArchiveSource`, and a momentary disconnection is resumed. A zip failure is classified with `zip_failure_or_io`, the same as on the browsing side.
+A momentary disconnection during the write (writing to the temporary file and `ReplaceFileW`) is not resumed.
 
-rar のエントリ走査は **パスから直接開く** API しか
-公開していないため乗っていない（エントリ走査では `cancel` を使わない。provider の `impl` 直前の
-コメント）。unrar の走査中の NAS の瞬断は再開されない。一方、rar の切断検出
-`ensure_not_truncated`（#2150）の読み口は `ArchiveSource` に載っており、瞬断が再開され、`cancel` は
-その再開待ちの打ち切りに効く（`ArchiveSource::recover`。#2122。走査そのものを途中で止める口ではない）。
-lzh も #2149 までは同じ例外に数えていたが、`delharc::parse_file` は
-`File::open` → `LhaDecodeReader::new(Read)` の便利関数にすぎず、`LhaDecodeReader::new` 自体は
-任意の `Read` を受け取る（`Seek` は要らない）ので、`open_lzh_with` で `ArchiveSource` に載せて
-tar と同じ形にした（開くのは `new` と同じ読み方の `begin_new`。#2161 の項）。
-**新しい形式で「パスから開く便利関数しか無い」と見えたら、その中身が
-`Read` を受け取るコンストラクタの薄い包みでないかを先に読むこと。** rar は
-libunrar が OS のエラーコードを `ERAR_EOPEN` / `ERAR_EREAD` に畳んで捨てるため、
-`RarArchiveProvider::classify` が `UnrarError::code` でファイル側（`EOpen` / `EClose` /
-`EWrite` / `ECreate`）を `Io`（種別 `Other`、`raw_os_error()` は `None`）に、それ以外
-（`BadArchive` / `BadData` / `UnknownFormat` …）を `ArchiveError` に振り分ける（#2141。
-**`ERead` は `ArchiveError` 側**——libunrar は読み取りの失敗 `RARX_READ` と書庫側の異常でも立つ
-`RARX_FATAL`（分割ボリュームの次巻が RAR でない・未知の暗号化バージョン）を同じ `ERAR_EREAD` に
-畳むので識別できない。走査中の瞬断は rar では「書庫が壊れている」に見えたまま。
-`GetLastError` を戻った直後に読めば値は残っていることが多いが、libunrar が `\\?\` 前置で
-`CreateFile` を掛け直してから戻るので契約ではなく、採らない）。
-新しい形式のクレートも `Read`（＋必要なら `Seek`）を受け取る入口が無いなら同じ例外になるが、その場合は
-provider にその旨をコメントで残し、この段落の例外に足すこと。
+The rar entry scan is not on it because it exposes only an API that **opens directly from a path**
+(the entry scan does not use `cancel`; see the comment just before the provider's `impl`). A momentary disconnection of the NAS during unrar's scan is not resumed. On the other hand, the reading of rar's truncation detection
+`ensure_not_truncated` (#2150) rides on `ArchiveSource`, so a momentary disconnection is resumed, and `cancel` takes effect to
+abort the wait for that resumption (`ArchiveSource::recover`; #2122. It is not an entry point for stopping the scan itself partway).
+lzh was also counted as the same exception until #2149, but `delharc::parse_file` is only a convenience function of
+`File::open` → `LhaDecodeReader::new(Read)`, and `LhaDecodeReader::new` itself accepts
+any `Read` (it does not need `Seek`), so we put it on `ArchiveSource` with `open_lzh_with` and made it
+the same shape as tar (what opens it is `begin_new`, which reads the same way as `new`; see the #2161 item).
+**When a new format seems to have "only a convenience function that opens from a path", first read whether its contents are
+just a thin wrapper around a constructor that accepts `Read`.** For rar, because
+libunrar folds OS error codes into `ERAR_EOPEN` / `ERAR_EREAD` and discards them,
+`RarArchiveProvider::classify` sorts by `UnrarError::code` the file-side codes (`EOpen` / `EClose` /
+`EWrite` / `ECreate`) into `Io` (kind `Other`, with `raw_os_error()` being `None`), and the rest
+(`BadArchive` / `BadData` / `UnknownFormat` …) into `ArchiveError` (#2141.
+**`ERead` goes to the `ArchiveError` side** — libunrar folds `RARX_READ`, a read failure, and `RARX_FATAL`, which is also raised by an anomaly on the archive side
+(the next volume of a split set is not RAR, an unknown encryption version), into the same `ERAR_EREAD`,
+so they cannot be told apart. A momentary disconnection during the scan keeps looking like "the archive is corrupt" with rar.
+If you read `GetLastError` right after the return, the value often remains,
+but libunrar calls `CreateFile` again with a `\\?\` prefix before returning, so it is not a contract, and we do not adopt it).
+If the crate of a new format also has no entry point that accepts `Read` (plus `Seek` if needed), it becomes the same exception, but in that case
+leave a comment to that effect in the provider and add it to the exceptions in this paragraph.
 
-素の `File::open` 等が provider の非テスト行に戻らないことは `tests/archive_source_open_scan_test.rs`
-が走査で縛る（#2122。対象は `*_provider.rs` / `iso_provider/` / `local_filesystem/archive.rs` /
-直下の `*_edit.rs` と `*_edit/` 配下（`tests.rs` を除く。#2710）を glob で導出する）。
+That a bare `File::open` and the like do not return to the non-test lines of a provider is pinned by a scan in `tests/archive_source_open_scan_test.rs`
+(#2122. The targets are derived by glob: `*_provider.rs` / `iso_provider/` / `local_filesystem/archive.rs` /
+the `*_edit.rs` directly under it and the files under `*_edit/` (excluding `tests.rs`; #2710)).
 
-理由は 3 つ。
+There are three reasons.
 
-1. **一過性のネットワークエラーを開き直して再開する。** NAS（SMB）上の書庫を読むと、途中の
-   `read` が `ERROR_UNEXP_NET_ERR`（os error 59）を返すことがある（開発機の Buffalo NAS で実測。
-   同じ NAS で `reopen` + `seek` すれば全件読めるので、切断ではなく瞬断）。`File` は失敗した
-   ハンドルを使い続けるしかないが、`ArchiveSource` は `is_transient_network_error` に当たる
-   コードなら開き直して論理位置へ `seek` し、同じ操作をやり直す。回数・間隔の利用者向けの規則は
-   [commands.md の「展開」](../specs/operations/commands.md#展開) に書いてある（ここには重複して
-   書かない）。**開き直した先が同じファイルかはパスでなく同一性で確かめる**（#2102。初回ハンドルの
-   `SourceFileId` と照合し、違えば一過性扱いをやめて中断する。同一性が取れない FS では照合しない）。
-2. **失敗の出所を記録する。** std は os error 59 を `ErrorKind::Uncategorized` に落とすので、
-   種類だけでは「書庫が壊れている」と「環境側の失敗」を区別できない。読み口は自分自身の失敗を
-   `SourceFailure`（`Rc<RefCell<Option<io::Error>>>` の複製ハンドル）に記録し、呼び出し側が
-   **出所**で分類できるようにする（下記）。
-3. **キャンセルトークンの口になる。** `cancel` を渡すと、再開前の待ちを刻みごとに見て止められる
-   （#2090。詳細は「新しい圧縮形式を追加する手順」の `cancel` の段落）。止められた読み口は
-   開き直さず**元の I/O 失敗**（`Io(59)` 等）を返す——`OperationCancelled` に相当する
-   `io::Error` は無い（`Interrupted` は `with_retry` / `io::copy` / `write_entry` が再試行する
-   種別なので使えない）。その失敗を「取り消し」として出すのは**境界の仕事**で、閲覧側は
-   `ArchiveFileSystem::list_directory` / `open_read_bounded`（#2090 / #2108）、ジョブ側は
-   `archive::compress_items` / `extract_items`（#2126）が、provider・形式側の `Err` を
-   トークン確認のうえ `OperationCancelled` へ畳む。間の `map_err(AppError::Io)` や復号器の
-   分類（`failure_or_io`）にこの規則を書き写す必要はない。展開本文の `write_entry`・展開先側 I/O の
-   `extract_entry`・検証の `drain_for_verification` が自分でも見ているのは、早期停止と鍵の
-   尋ね直しの抑止のため。
+1. **Reopen and resume after a transient network error.** When reading an archive on a NAS (SMB), a `read` partway through
+   sometimes returns `ERROR_UNEXP_NET_ERR` (os error 59) (measured on the development machine's Buffalo NAS.
+   With `reopen` + `seek` on the same NAS everything could be read, so it is a momentary disconnection, not a disconnect). A `File` has to keep using the failed
+   handle, but for a code that matches `is_transient_network_error`, `ArchiveSource` reopens, `seek`s to the logical position,
+   and redoes the same operation. The user-facing rule for the number of attempts and the interval is written in
+   [the "Extract" section of commands.md](../specs/operations/commands.md) (it is not duplicated here). **Whether the file that was reopened is the same file is checked not by path but by identity** (#2102. It is compared with the `SourceFileId` of the first handle,
+   and if they differ it stops treating the failure as transient and aborts. On a FS where identity cannot be obtained it does not compare).
+2. **Record where a failure came from.** std folds os error 59 into `ErrorKind::Uncategorized`, so
+   the kind alone cannot tell "the archive is corrupt" from "a failure on the environment side". The reader records its own failures in
+   `SourceFailure` (a cloned handle of `Rc<RefCell<Option<io::Error>>>`) so that the caller can classify by
+   **origin** (see below).
+3. **It becomes the entry point for the cancel token.** When `cancel` is passed, the wait before resumption can be checked at each tick and stopped
+   (#2090. For details, see the paragraph on `cancel` in "Steps to add a new compression format"). A reader that was stopped does not
+   reopen and returns **the original I/O failure** (`Io(59)` etc.) — there is no `io::Error` that corresponds to `OperationCancelled`
+   (`Interrupted` cannot be used, because it is a kind that `with_retry` / `io::copy` / `write_entry` retry).
+   Presenting that failure as a "cancel" is **the job of the boundary**: on the browsing side `ArchiveFileSystem::list_directory` / `open_read_bounded`
+   (#2090 / #2108), and on the job side `archive::compress_items` / `extract_items` (#2126), which, after checking the token, fold the `Err` from the provider or format side into
+   `OperationCancelled`. There is no need to copy this rule into the `map_err(AppError::Io)` in between or into the decoder's
+   classification (`failure_or_io`). What `write_entry` in the extraction body, `extract_entry` for I/O on the extraction destination side, and `drain_for_verification` in verification
+   look at on their own is for stopping early and for suppressing the re-asking of the key.
 
-**デコーダーの失敗は `SourceFailure` を先に見てから分類する。** 読み口が再開を使い切ると、上に乗る
-復号器（`zip` / `sevenz-rust2` / `cab` / `hadris-iso` / 各ストリーム復号器）はその I/O 失敗を自分の
-エラー型に包んで返す。それを文字列に潰して `AppError::ArchiveError` へ落とすと、環境側の失敗が
-「書庫が壊れている」「パスワードが違う」に化ける。型は次の 2 つで、合流点は
-`archive_source::failure_or_io` の 1 つ（`zip_failure_or_io` / `sevenz_failure_or_io` はそこへの
-委譲で、形式固有の `classify` を渡すだけの入口）:
+**For a decoder failure, look at `SourceFailure` first and then classify.** When the reader has used up its resumptions, the
+decoder on top of it (`zip` / `sevenz-rust2` / `cab` / `hadris-iso` / each stream decoder) wraps that I/O failure in its own
+error type and returns it. If you flatten that to a string and drop it into `AppError::ArchiveError`, a failure on the environment side turns into
+"the archive is corrupt" or "the password is wrong". There are two types, and the merge point is the single
+`archive_source::failure_or_io` (`zip_failure_or_io` / `sevenz_failure_or_io` delegate to it
+and are entry points that just pass in the format-specific `classify`):
 
 ```rust
 let source = ArchiveSource::open(archive_path, cancel).map_err(AppError::Io)?;
-let failure = source.failure();          // 読み口を復号器へ渡す前に複製ハンドルを取る
-let archive = SomeCrate::open(source)    // 読み口の所有権はクレートへ移る
+let failure = source.failure();          // Take the cloned handle before passing the reader to the decoder
+let archive = SomeCrate::open(source)    // Ownership of the reader moves to the crate
     .map_err(|e| failure_or_io(&failure, e, |e| AppError::ArchiveError(e.to_string().into())))?;
-// 既に AppError になっている結果（read_prefix など）には io_or_recorded を掛ける
+// For a result that is already an AppError (such as read_prefix), apply io_or_recorded
 io_or_recorded(&failure, read_prefix(reader, limit))
 ```
 
-- `failure_or_io(&failure, e, classify)` — 記録があれば `AppError::Io(記録)`、無ければ `classify(e)`。
-- `io_or_recorded(&failure, result)` — `Result<T, AppError>` に同じ規則を掛ける。
+- `failure_or_io(&failure, e, classify)` — `AppError::Io(the record)` if there is a record, otherwise `classify(e)`.
+- `io_or_recorded(&failure, result)` — applies the same rule to a `Result<T, AppError>`.
 
-**開けた後も記録は要る**（PR#2085 レビュー P2）。ZIP の `by_index_raw` / `by_index`、7z の
-`for_each_entries`、cab の `read_file` はエントリごとに読み口を `seek` / `read` するので、そこで
-再開を使い切った失敗も復号器のエラー型で来る。開く箇所だけ通して以降を素通しにすると、列挙は
-「該当エントリを黙って飛ばす」、取り出しは「entry not found」「壊れている」に化ける。
+**The record is needed even after opening** (PR#2085 review P2). ZIP's `by_index_raw` / `by_index`, 7z's
+`for_each_entries`, and cab's `read_file` `seek` / `read` the reader for each entry, so a failure that used up
+its resumptions there also arrives as the decoder's error type. If you route only the place that opens and let the rest pass through, enumeration turns into
+"silently skip the entry in question" and extraction into "entry not found" or "corrupt".
 
-**「壊れた 1 件を飛ばす」箇所は、読み口の失敗だけは飛ばさない。** 一覧は壊れたエントリ 1 件で
-書庫全体を出せなくしないが、飛ばす前に `SourceFailure` を見て記録があれば `Err(Io)` で抜ける
-（`zip_provider` / `iso_provider` の `skip_or_io`）。飛ばすと NAS の瞬断が「不完全な一覧」
-「存在しない」に化ける。この箇所は**一覧の入口だけでなく、親へ降りる経路（`open_dir_at`）と
-参照解決（Rock Ridge CL の `as_dir_ref`）まで数える**——`.ok()` で `AppError` を `Option` に潰して
-いる箇所を grep すると漏れが見える（#2088 セルフレビューが 2 か所拾った）。
+**A place that "skips one corrupt item" must not skip only the reader's failure.** The listing does not make the whole archive unshowable because of one corrupt entry,
+but before skipping it looks at `SourceFailure`, and if there is a record it exits with `Err(Io)`
+(`skip_or_io` in `zip_provider` / `iso_provider`). If it skipped, a momentary disconnection of the NAS would turn into an "incomplete listing"
+or "does not exist". Count **not only the entry point of the listing but also the route that descends to the parent (`open_dir_at`) and
+reference resolution (`as_dir_ref` of Rock Ridge CL)** for this place — grepping for the places that squash an `AppError` into an `Option` with `.ok()`
+reveals the omissions (the #2088 self-review picked up two places).
 
-**読み口を所有する API を 2 回試すなら、共有ハンドルで 1 回の open に乗せる。** `IsoImage::open` /
-`UdfVolume::open` のように読み口を値で受け取る API を UDF → ISO 9660 の順で試すとき、素朴に
-差し替えると空振りのたびに開き直す。`Rc<RefCell<dyn Read + Seek>>` の複製を渡せば open も
-`SourceFailure` も 1 つで両試行を覆う（`iso_provider` の `SharedSource`。同時に借りる者が
-いないことは呼び出し構造で担保する）。
+**If you try an API that owns the reader twice, put it on one open with a shared handle.** When you try an API that takes the reader by value, such as `IsoImage::open` /
+`UdfVolume::open`, in the order UDF → ISO 9660, naively swapping it
+reopens at every miss. If you pass a clone of `Rc<RefCell<dyn Read + Seek>>`, one open and one
+`SourceFailure` cover both attempts (`SharedSource` in `iso_provider`. That nobody borrows it at the same time
+is guaranteed by the call structure).
 
-**作成側の圧縮元も同じ読み口で、tar 系はヘッダーと本文を同じハンドルから採る**（#2089）。tar の
-ヘッダー（size / mtime / mode）は `ArchiveSource::metadata()`（開いているハンドル自身の metadata）
-から取る（7z は `ArchiveEntry::from_path` がパスから metadata を取り、zip はエントリごとの
-metadata を持たない）。`fs::metadata(path)` → `open(path)` の 2 操作に分けると、その間に対象が原子的に置き換え
-られた（同期ソフトや temp+rename の保存）とき、旧ファイルの size を持つヘッダーと新ファイルの
-本文が組み合わさり、`tar::Builder::append_data` はそれを検査しないので壊れた書庫が `Ok` で
-出来上がる（PR#2101 レビュー P2）。**展開先への書き出しは `ExtractOutput`（`extract_output.rs`）**
-で、展開先がネットワークパスのときだけ `FILE_FLAG_NO_BUFFERING` の同期書きにして `write` の
-成功をサーバー到達の証拠とし、一過性のネットワークエラーを成功済みの位置から書き直す（#2081。
-ローカル宛てのキャッシュ書きでは成功が到達を意味しないので再開しない）。provider が展開を
-自前で書くことは無い（書き出しの合流点は `archive.rs` の `extract_entry` 1 つ）。
+**The compression sources on the create side also use the same reader, and tar families take the header and the body from the same handle** (#2089). The tar
+header (size / mtime / mode) is taken from `ArchiveSource::metadata()` (the metadata of the open handle itself)
+(for 7z, `ArchiveEntry::from_path` takes metadata from the path, and zip has no per-entry
+metadata). If you split it into two operations, `fs::metadata(path)` → `open(path)`, then when the target is atomically replaced between them
+(by sync software or a temp+rename save), a header with the size of the old file is combined with the body of the new file, and
+`tar::Builder::append_data` does not check this, so a corrupt archive is produced as `Ok` (PR#2101 review P2). **Writing to the extraction destination is done by `ExtractOutput` (`extract_output.rs`)**,
+which, only when the destination is a network path, does synchronous writes with `FILE_FLAG_NO_BUFFERING` and takes the success of `write` as evidence of reaching the server, and rewrites
+from the position that has succeeded after a transient network error (#2081.
+For a cached write to a local destination, success does not mean arrival, so it does not resume). A provider never
+writes the extraction itself (the merge point for writing is the single `extract_entry` in `archive.rs`).
 
-**テストは読み口を差し替えて失敗を差し込む。** `archive_source::testing::Script`（`pub(crate)`）に
-書庫のバイト列を渡し、`schedule_read_failure(at_or_after, code)` で失敗を予定してから
-`ArchiveSource::with_opener(script, Duration::ZERO, None)` で読み口にする。そのため provider は
-**開く処理（`ArchiveSource::open` を呼ぶ側）と、読み口を受け取って走査・復号する処理を分けて
-おく**（`zip_provider::open_archive_with` / `zst_provider::decode_prefix<O: SourceOpener>` /
-`tar_provider::open_tar_with` と、それが返す書庫を受け取る `*_in`）。置く定型は 2 本で、`gz_provider.rs` の末尾 2 テストが手本:
+**Tests swap the reader to inject failures.** Pass the bytes of an archive to `archive_source::testing::Script` (`pub(crate)`),
+schedule a failure with `schedule_read_failure(at_or_after, code)`, and then make it a reader with
+`ArchiveSource::with_opener(script, Duration::ZERO, None)`. For this reason a provider keeps
+**the opening (the side that calls `ArchiveSource::open`) separate from the processing that receives the reader and scans and decodes**
+(`zip_provider::open_archive_with` / `zst_provider::decode_prefix<O: SourceOpener>` /
+`tar_provider::open_tar_with`, and the `*_in` that receives the archive they return). There are two standard tests to place, and the last two tests of `gz_provider.rs` are the model:
 
-| テスト | 落ちる条件 |
+| Test | Condition under which it fails |
 | --- | --- |
-| 再開し切れなければ `Io` で返る（`MAX_RETRIES` を超える回数を予定し、`AppError::Io` の `raw_os_error` が予定したコード） | 復号器のエラーを文字列に潰して `ArchiveError` へ落としている |
-| 一過性の 1 回なら再開して復号できる（復号結果が一致し、`with_opener` へ渡す前に取った `script.opens.clone()` が 2） | 再開せずに最初の失敗で抜けている |
+| If it cannot be resumed to the end, it returns `Io` (schedule more failures than `MAX_RETRIES`, and the `raw_os_error` of `AppError::Io` is the scheduled code) | The decoder's error is flattened into a string and dropped into `ArchiveError` |
+| A single transient failure is resumed and decoding succeeds (the decoded result matches, and the `script.opens.clone()` taken before passing to `with_opener` is 2) | It exits at the first failure without resuming |
 
-### 暗号化された書庫（#1397）
+### Encrypted archives (#1397)
 
-パスワード付きの ZIP / 7z / rar は、書庫 1 つ単位の鍵を `ArchivePassword`
-（`src/application/archive_password.rs`）が預かる。構造は `ArchiveEncoding`（#1502。
-`ZipArchiveProvider` の項を参照）とまったく同じで、**閲覧側の provider と展開側
-（`ExtractJob`）へ同じ `Arc` を配る**（`infrastructure::archive_wiring`）。展開のために 1 度
-入れた鍵でそのまま一覧もプレビューも読めるのはこの形のため。鍵は設定ファイルへ書かない
-（セッション限り）。rar は閲覧のみの形式なので配られるのは閲覧側だけ（#2151）。
-
-> [!IMPORTANT]
-> **プロンプトを出すのは利用者が明示的に始めた 4 経路だけである。**
->
-> - 展開コマンド（`ExtractJob` → `JobUiDelegate::ask_archive_password`）
-> - 書庫から外へのコピー／移動（`CopyJob` / `MoveJob` → `cross_fs_copy_items` →
->   `FileSystem::open_read_with_password`、#2187）。`ArchiveFileSystem` だけがこの入口で鍵を尋ねる
->   （`open_read` / `open_read_bounded` は従来どおり黙って失敗する）。ジョブは
->   `JobContext::archive_password`（`JobManager` が持つ、閲覧側と同じ `Arc`）と `ctx.ui` を
->   `JobArchivePassword` に束ねて渡す——展開と同じ調達先。provider は預かり所からしか鍵を受け
->   取らないので、入力値を**一時的に預けて開き直し**、通れば `accept`、通らなければ捨てる。
->   尋ねるのは**エントリごとに 2 回まで**（初回 + 尋ね直し 1 回。7z ヘッダー平文と RAR4 は誤鍵と
->   破損を区別できず、provider 経路には展開側の「尋ね直した鍵か」フラグが無い。ZIP / rar5 も同じ
->   上限で打ち切り、続きはもう一度コピーすればよい）。**1 周目は他の入口が預けていた鍵を既に
->   使っている**（展開側が 1 周目を鍵なしで試すのと違う）ので、その周に鍵が使われていて
->   拒否されたなら最初から尋ね直し（`retry = true`。調達先に覚えている値を返させず捨てさせる）
->   ——`retry = false` で尋ねると同じ鍵の無駄な 1 周が尋ね直しの枠を食う。**鍵が使われた周の
->   `ArchiveError` も拒否と同じ**——RAR4 の `-p` は誤鍵を検証値で弾けず `BadData` →
->   `ArchiveError` にしかならない（#2151）ので、即終了にすると打ち間違いが「書庫が壊れている」で
->   終わって尋ね直せない。鍵が使われていない周の `ArchiveError` は本物の失敗で尋ねない。中断は
->   `ArchivePasswordRequired` でジョブを終える。ネストした書庫は provider が受け取る一時パスを
->   `ArchivePassword::identity_for` で同一性へ読み替えて預ける（#1972 の別名）。委譲ラッパー
->   （`SearchFileSystem` / `TagAggregateFileSystem`）は `open_read_bounded` と同じく転送する。
->   移動は今日 UI が書庫からの移動を弾く（`sources_writable_or_warn`）ので到達しないが、
->   コピーと対の同じ行なので揃えてある。フォルダー同期は `None`（尋ねない）。
-> - `archive://` を開こうとして「鍵が要る」で失敗したナビゲーション
->   （`DirectoryListingController::handle_list_dir_complete` の合流点）
-> - 明示コマンド「書庫のパスワードを入力」（`IDM_ARCHIVE_PASSWORD` →
->   `ArchivePasswordController::open_entry`、#2177）。表示メニュー／コマンドパレット／書庫の中の
->   右クリックから、**いま居る書庫**（多段ネストなら最内殻。`identity_of` の同一性）か、物理
->   フォルダーで**選択した 1 件の書庫**に鍵を預ける。展開とナビゲーションに届かない形——中身だけ
->   暗号化されていて一覧は通るので `archive://` を開く合流点の失敗側に落ちず、展開ジョブも無い
->   `-p` の rar——に、コピーを始めずに鍵を預ける入口（#2187 まではこれが唯一だった）で、ZIP / 7z
->   の中身だけ暗号化でも展開せずにプレビューを読める。鍵を受け付ける形式かは provider の
->   `accepts_password` に訊く（UI に拡張子を書き写さない。`archive_wiring` のテストが zip / 7z /
->   rar の 3 つと過不足なく一致することを固定）。通る鍵か確かめずに預ける（列挙側と同じ規律）
->   ので、間違えていればプレビューが「預かっているパスワードが違います」を出し、同じコマンドで
->   上書きする。預けた後は一覧を描き直さず（名前は変わらない）、その書庫の中に居るなら
->   プレビューの同一性判定（`preview_shown`）を落として描き直す。決着の後始末は列挙側と同じ
->   台帳（下記 `ArchivePromptState`）を通す。
->
-> **provider（`read_entry` / `list_entries`）は尋ねない。** 預かっている鍵があれば使い、
-> 無ければ `AppError::ArchivePasswordRequired` で返すだけである。そこで尋ねると、プレビュー・
-> 内容検索・ネストした書庫への進入といった**利用者が始めていない走査**からモーダルが飛び出す。
-> どれもワーカースレッドから `read_entry` を引くので、「今どのフォルダーを見ているか」とは
-> 無関係に、何件でも、予告なく出うる。
->
-> ナビゲーション側で尋ねられるのは**失敗したタブがそのペインのアクティブである間だけ**。
-> 開き直しに使う `NavigationController::navigate_to_path` が動かすのはアクティブタブで、
-> 失敗した `tab_idx` を指定して投げ直す入口が無いため、切り替えた後に尋ねると
-> **別のタブが元タブの行き先へ飛ぶ**（PR#1649 レビュー P2）。
->
-> **同じ書庫について尋ねるのは 1 回だけである**（#1961）。失敗はペインごとに独立して届き、
-> 起動時の固定フォルダーは左右とも同じ場所を開く（#1472）ので、デュアルペインで暗号化書庫を
-> 指すと同じ書庫の要求が 2 件積まれる。しかも 2 件は**同時**で、1 枚目のモーダルループが
-> `DispatchMessageW` で 2 件目をその場で配送するため、預かり所を見るだけでは間に合わない
-> （1 枚目はまだ鍵を預けていない）。`ArchivePromptState`
-> （`DirectoryListingController`）が尋ね始めた書庫を控え、開いている間に届いた同じ書庫の
-> 要求は**後続として積んで**、答えが出てからまとめて捌く——鍵が入れば開き直し、中断なら
-> 失敗の表示。**知らせる（メッセージボックス／トースト）のは尋ねた 1 件だけ**で、後続は
-> 一覧のプレースホルダーだけを立てる。
->
-> プロンプトが決着したあとに届いた同じ書庫の失敗も、同じ問いを立て直さない。**決着した瞬間に
-> 走っていた列挙**（`ArchivePromptState::mark_settled` がそのジョブを控える）は、決着より前の
-> 鍵で走り切っているだけで、答えに間に合わなかったにすぎない。**鍵が入力された回だけでなく、
-> 中断された回にも控える**——中断で控え忘れると、遅着分が同じ問いをもう一度立て、エラーの
-> 知らせも 2 回になる。扱いは結末ごとに分かれる:
->
-> - 鍵が入力された → 今の預かりで**開き直す**
-> - 中断された → **尋ね直さず表示だけ**（利用者は既に「要らない」と答えており、知らせるのも
->   中断したその 1 回きり）
->
-> 無限に回らないのはジョブの同一性による: 開き直しは新しいジョブを投入するので控えには
-> 載っておらず、それがまた「鍵が要る」で戻れば今度は尋ねる。
->
-> **判定に預かりの値を使ってはいけない。** 列挙が実際にどの鍵で走ったかは UI から見えないので、
-> 答えの後に預かりを読むと「たった今預けられた鍵で失敗した」と誤読し、その正しい鍵を捨てて
-> もう一度尋ねることになる（PR#1971 レビュー P1）。
->
-> 同じ理由で、**通らなかった鍵を捨てるのは尋ねる直前**（`open_archive_password`）であって、
-> 失敗を見た時点（`begin_password_prompt` の投函）ではない。投函時に捨てると、左右の再列挙が
-> 前後してずれた回に、遅れて戻った側の失敗が**先に答えられた正しい鍵まで巻き添えで消す**。
+For a password-protected ZIP / 7z / rar, `ArchivePassword`
+(`src/application/archive_password.rs`) holds the key for each archive. The structure is exactly the same as `ArchiveEncoding` (#1502;
+see the `ZipArchiveProvider` item), and **the same `Arc` is handed to the provider on the browsing side and to the extraction side
+(`ExtractJob`)** (`infrastructure::archive_wiring`). Because of this shape, a key entered once for extraction
+can be used as is for the listing and the preview too. The key is not written to the settings file
+(session only). rar is a browse-only format, so it is handed only to the browsing side (#2151).
 
 > [!IMPORTANT]
-> **`exists()` は「確かに無い」と「読めなかった」を分ける（`Result<bool, AppError>`、#2127）。**
-> `ArchiveSchemeProvider::resolve` は `try_exists(internal_path)` が `Ok(false)` のときだけ
-> `AppError::PathNotFound` にし、`Err`（読み口が再開を使い切った `Io`・`ArchivePasswordRequired`）は
-> 理由ごと上げる。provider の `exists` は `cancel` を受けたときだけ `OperationCancelled` も返すが、
-> `ArchiveFileSystem::try_exists` はトークンを渡さない（`None`）ので、`resolve` 経由では出ない。provider が失敗を `Ok(false)` に畳むと、NAS の瞬断が
-> 「パスが見つかりません」に化け、ヘッダー暗号化 7z の子パスでは**列挙まで辿り着けず、尋ねる
-> 経路ごと消える**（`bool` だった頃に実際に起きていた）。
+> **A prompt appears on only the four routes that the user started explicitly.**
 >
-> **ルートは書庫を開く前に `Ok(true)` と答える**（gz / xz / zst / lz4 / cab / iso は元からその
-> 順序で、zip / 7z / tar は #1397 で揃えた）。ルートが在るかは書庫ファイルそのものの話で、
-> **読めるかどうかは列挙の仕事**。
+> - The extract command (`ExtractJob` → `JobUiDelegate::ask_archive_password`)
+> - Copying / moving out of an archive (`CopyJob` / `MoveJob` → `cross_fs_copy_items` →
+>   `FileSystem::open_read_with_password`, #2187). Only `ArchiveFileSystem` asks for the key at this entry point
+>   (`open_read` / `open_read_bounded` fail silently as before). The job bundles
+>   `JobContext::archive_password` (held by `JobManager`, the same `Arc` as on the browsing side) and `ctx.ui` into
+>   `JobArchivePassword` and passes it — the same source of supply as extraction. The provider accepts a key only from the store, so it
+>   **temporarily deposits the entered value and reopens**, and calls `accept` if it passes and discards it if not.
+>   It asks **at most twice per entry** (the first time + one re-ask. A 7z with plaintext headers and RAR4 cannot distinguish a wrong key from
+>   corruption, and the provider route has no "is this a re-asked key?" flag like the extraction side. ZIP / rar5 are also cut off at the same
+>   limit, and to continue you just copy again). **On the first round, the key that another entry point had deposited is already used**
+>   (unlike the extraction side, which tries the first round without a key), so if the key was used in that round and
+>   it was rejected, it re-asks from the start (`retry = true`. Make the source of supply discard rather than return the remembered value)
+>   — asking with `retry = false` lets a useless round with the same key eat into the re-ask quota. **An `ArchiveError` in a round where the key was used
+>   counts the same as a rejection** — RAR4's `-p` cannot reject a wrong key by a check value, and it only ever becomes `BadData` →
+>   `ArchiveError` (#2151), so if it exited immediately, a typo would
+>   end as "the archive is corrupt" with no chance to re-ask. An `ArchiveError` in a round where no key was used is a real failure and is not asked about. A cancel
+>   ends the job with `ArchivePasswordRequired`. For a nested archive, the temporary path that the provider receives is converted to an identity with
+>   `ArchivePassword::identity_for` and deposited (the alias of #1972). Delegating wrappers
+>   (`SearchFileSystem` / `TagAggregateFileSystem`) forward it just like `open_read_bounded`.
+>   Moving is unreachable today because the UI rejects moving out of an archive (`sources_writable_or_warn`), but
+>   it is kept in line because it is the same line as copy, its counterpart. Folder synchronization is `None` (does not ask).
+> - A navigation that tried to open `archive://` and failed with "a key is required"
+>   (the merge point of `DirectoryListingController::handle_list_dir_complete`)
+> - The explicit command "Enter Archive Password" (`IDM_ARCHIVE_PASSWORD` →
+>   `ArchivePasswordController::open_entry`, #2177). From the View menu / command palette / the right-click menu inside an archive, it deposits a key for **the archive you are in now**
+>   (for multi-level nesting, the innermost shell; the identity of `identity_of`) or for **the one selected archive** in a physical
+>   folder. It is for the forms that neither extraction nor navigation reaches — an `-p` rar where only the contents
+>   are encrypted, so the listing passes and it does not fall on the failure side of the merge point that opens `archive://`, and there is no extraction job either —
+>   and it is the entry point for depositing a key without starting a copy (until #2187 this was the only one), and for ZIP / 7z
+>   with only the contents encrypted, you can read the preview without extracting. Whether a format accepts a key is asked of the provider's
+>   `accepts_password` (the extension is not copied into the UI. The test in `archive_wiring` pins that it matches the three of zip / 7z /
+>   rar exactly). It deposits without checking that the key passes (the same discipline as the listing side),
+>   so if it is wrong the preview shows "The stored password for <name> is incorrect", and the same command overwrites it. After depositing, the listing is not redrawn (the names do not change), and if you are inside that archive
+>   the preview's identity check (`preview_shown`) is dropped and it is redrawn. The cleanup after the settlement goes through the same
+>   ledger as the listing side (`ArchivePromptState` below).
 >
-> この穴は `list_entries` を直接突く検査では見えない（あちらは正しく
-> `ArchivePasswordRequired` を返していた）。境界は `exists` にある。
+> **The provider (`read_entry` / `list_entries`) does not ask.** If there is a stored key it uses it, and
+> if there is none it only returns `AppError::ArchivePasswordRequired`. If it asked there, a modal would pop up from a **scan the user did not start**, such as the preview,
+> content search, and entering a nested archive.
+> All of them pull `read_entry` from a worker thread, so regardless of "which folder is being looked at now", any number of them can appear
+> without notice.
+>
+> On the navigation side, it can ask **only while the failed tab is the active one of that pane**.
+> What `NavigationController::navigate_to_path`, used to reopen, drives is the active tab, and
+> there is no entry point to re-throw by specifying the failed `tab_idx`, so if it asks after switching,
+> **a different tab jumps to the original tab's destination** (PR#1649 review P2).
+>
+> **It asks only once about the same archive** (#1961). Failures arrive independently per pane, and
+> the pinned folder at startup opens the same place on both sides (#1472), so pointing at an encrypted archive in dual pane
+> queues two requests for the same archive. Moreover the two are **simultaneous**: the modal loop of the first dialog
+> dispatches the second on the spot with `DispatchMessageW`, so just looking at the store is too late
+> (the first has not deposited the key yet). `ArchivePromptState`
+> (`DirectoryListingController`) notes the archive it began asking about, and requests for the same archive that arrive while it is open
+> are **queued as followers** and handled together after the answer comes — reopen if a key was entered, show the failure if it was canceled. **Only the one that asked notifies (message box / toast)**, and the followers
+> only set up the placeholder of the listing.
+>
+> A failure for the same archive that arrives after the prompt has been settled also does not raise the same question again. **The enumeration that was running at the moment of settlement** (`ArchivePromptState::mark_settled` notes that job) has merely
+> run to the end with the key from before the settlement, and was simply too late for the answer. **Note it not only for the round where a key was entered but also for the round that was
+> canceled** — if you forget to note it on a cancel, the late arrival raises the same question again, and the error
+> notification also comes twice. The handling splits by outcome:
+>
+> - A key was entered → **reopen** with the current store
+> - Canceled → **do not re-ask, only display** (the user has already answered "not needed", and the notification is
+>   that single time when it was canceled)
+>
+> It does not loop forever because of job identity: reopening submits a new job, which is not
+> in the note, and if that comes back with "a key is required" again, this time it asks.
+>
+> **You must not use the value in the store for the decision.** Which key an enumeration actually ran with is not visible from the UI, so
+> if you read the store after the answer, you misread it as "failed with the key just deposited", discard that correct key, and
+> ask again (PR#1971 review P1).
+>
+> For the same reason, **the discarding of a key that did not pass happens just before asking** (`open_archive_password`),
+> not at the moment the failure is seen (the post of `begin_password_prompt`). If it were discarded at the time of the post, in a round where the re-enumerations of left and right
+> came in a shifted order, the failure of the side that returned late would **take down along with it even the correct key that had been answered first**.
 
-鍵が要るかどうかがどこで分かるかは**形式によって違う**。ここが Issue の言う「形式により
-暗号化範囲が異なる」の実体で、閲覧の見え方もそれに従う。
+> [!IMPORTANT]
+> **`exists()` distinguishes "certainly not there" from "could not be read" (`Result<bool, AppError>`, #2127).**
+> `ArchiveSchemeProvider::resolve` makes it `AppError::PathNotFound` only when `try_exists(internal_path)` is `Ok(false)`, and
+> raises an `Err` (an `Io` where the reader used up its resumptions, `ArchivePasswordRequired`) together with its reason.
+> The provider's `exists` also returns `OperationCancelled`, but only when it is given a `cancel`,
+> and `ArchiveFileSystem::try_exists` passes no token (`None`), so it does not appear via `resolve`. If the provider folds a failure into `Ok(false)`, a momentary disconnection of the NAS turns into
+> "path not found", and for a child path of a header-encrypted 7z **it never reaches the enumeration, and the route that asks
+> vanishes with it** (this actually happened when it was a `bool`).
+>
+> **The root answers `Ok(true)` before opening the archive** (gz / xz / zst / lz4 / cab / iso already had that
+> order, and zip / 7z / tar were brought into line in #1397). Whether the root exists is a matter of the archive file itself, and
+> **whether it can be read is the job of the enumeration**.
+>
+> This hole is not visible to a test that pokes `list_entries` directly (that side correctly returned
+> `ArchivePasswordRequired`). The boundary is at `exists`.
 
-| 形式 | 名前・サイズ | 中身 | 鍵なしで開いたとき |
+Where you find out that a key is required **differs by format**. This is what the Issue means by "the range of encryption differs by format", and how things look when browsing follows it.
+
+| Format | Names and sizes | Contents | When opened without a key |
 | --- | --- | --- | --- |
-| ZIP | 常に平文（中央ディレクトリ） | 暗号化 | **一覧は出る**。中身を読むときだけ失敗する |
-| 7z（ヘッダー暗号化） | 暗号化 | 暗号化 | 開けない。一覧も出ない |
-| 7z（中身のみ暗号化） | 平文 | 暗号化 | 一覧は出る。中身を読むときだけ失敗する |
-| rar（ヘッダー暗号化 `-hp`） | 暗号化 | 暗号化 | 開けない。一覧も出ない（#2151） |
-| rar（中身のみ暗号化 `-p`） | 平文 | 暗号化 | 一覧は出る。中身を読むときだけ失敗する。鍵は明示コマンドで預ける（下記） |
+| ZIP | Always plaintext (central directory) | Encrypted | **The listing appears.** Only reading the contents fails |
+| 7z (header-encrypted) | Encrypted | Encrypted | Cannot be opened. No listing either |
+| 7z (contents only encrypted) | Plaintext | Encrypted | The listing appears. Only reading the contents fails |
+| rar (header-encrypted `-hp`) | Encrypted | Encrypted | Cannot be opened. No listing either (#2151) |
+| rar (contents only encrypted `-p`) | Plaintext | Encrypted | The listing appears. Only reading the contents fails. The key is deposited with the explicit command (below) |
 
-rar は展開対象外（閲覧のみの形式）なので、鍵を尋ねる経路のうち展開ジョブは通らない。ヘッダー
-暗号化の rar は `archive://` を開く合流点でプロンプトが出て、`RarArchiveProvider` が
-`Archive::with_password`（`RARSetPassword`）で渡す。中身だけ暗号化した rar は一覧が通ってしまい
-その合流点に届かないので、鍵を入れる入口は明示コマンド「書庫のパスワードを入力」（#2177）と、
-書庫から外へのコピー（#2187。`-p` の rar から中身を取り出す唯一の手段でもある）の 2 つ——ZIP なら
-展開で入れた鍵がプレビューに効くが、rar には展開の入口が無い。
+rar is outside extraction (a browse-only format), so among the routes that ask for a key, the extraction job does not go through it. A header-encrypted rar
+gets a prompt at the merge point that opens `archive://`, and `RarArchiveProvider` passes it with
+`Archive::with_password` (`RARSetPassword`). A rar with only the contents encrypted passes the listing and does not reach
+that merge point, so there are two entry points for entering a key: the explicit command "Enter Archive Password" (#2177) and
+copying out of the archive (#2187; it is also the only way to take the contents out of a `-p` rar) — for a ZIP, a key entered at
+extraction takes effect on the preview, but rar has no extraction entry point.
 
-鍵が無いまま中身を読んだときの見え方は入口ごとに違う（#2177 で実測）:
+How things look when the contents are read without a key differs by entry point (measured in #2177):
 
-- **プレビュー**: `PreviewJob` は失敗をメタ表示（`MetaReason`）へ落とすが、`root_cause()` が
-  `ArchivePasswordRequired` / `ArchivePasswordIncorrect` のときだけ理由を運び
-  （`MetaReason::ArchivePasswordRequired` / `ArchivePasswordIncorrect`）、明示コマンドを案内する。
-  それ以外の失敗は従来どおり `DecodeFailed`（「プレビューを生成できませんでした」）。**RAR4 の
-  中身だけ暗号化に誤鍵を渡した失敗は `ArchiveError`**（下の `RarArchiveProvider` の項）なので、
-  預かっている鍵が間違っていてもプレビューは汎用の失敗文言になる——このときも明示コマンドで
-  上書きできる。
-- **書庫から外へのコピー**（`ctx.src_fs.open_read_with_password`）: ジョブの中から鍵を尋ねる
-  （上の 4 経路の 2 つ目、#2187）。中断すればジョブの失敗として「この書庫はパスワードで保護されて
-  います」、尋ね直しでも通らなければ ZIP / 7z / rar5 は「パスワードが違います」、RAR4 の `-p` は
-  provider の失敗のまま（`ArchiveError`。誤鍵を検証値で弾けない）が出る。#2187 までは尋ねずに
-  「保護されています」の失敗で終わっていた。
-- **ネストした書庫への進入**: `resolve` が失敗してナビゲーションのメッセージボックスになる
-  （#1972 の「外側が鍵を要求する形」と同じ境界）。
-- **内容検索・サムネイル**: 黙って飛ばす（尋ねない規約）。グリッドのサムネイル（#1445）は #2636 以降
-  `FileSystem::read_many_bounded` で読む（書庫 FS は `ArchiveProvider::read_entries_bounded` へ委譲する）ので、
-  鍵が無ければ `ArchivePasswordRequired` を受けてアイコンのまま（預けた鍵があればそれで読む）。
+- **Preview**: `PreviewJob` drops a failure into the meta display (`MetaReason`), but only when `root_cause()` is
+  `ArchivePasswordRequired` / `ArchivePasswordIncorrect` does it carry the reason
+  (`MetaReason::ArchivePasswordRequired` / `ArchivePasswordIncorrect`) and point to the explicit command.
+  Any other failure is `DecodeFailed` as before ("Couldn't generate a preview"). **The failure of passing a wrong key to a RAR4
+  with only the contents encrypted is an `ArchiveError`** (see the `RarArchiveProvider` item below), so
+  even if the stored key is wrong, the preview shows the generic failure text — in this case too it can be overwritten with the explicit command.
+- **Copying out of an archive** (`ctx.src_fs.open_read_with_password`): the key is asked from inside the job
+  (the second of the four routes above, #2187). If canceled, the job fails with "This archive is password protected"; if the re-ask also fails to pass, ZIP / 7z / rar5 give "Incorrect password", and RAR4's `-p` gives
+  the provider's failure as is (`ArchiveError`; it cannot reject a wrong key by a check value). Until #2187 it did not ask
+  and ended with a "protected" failure.
+- **Entering a nested archive**: `resolve` fails and it becomes the navigation message box
+  (the same boundary as the "form where the outer one requires a key" of #1972).
+- **Content search and thumbnails**: silently skipped (the convention of not asking). Grid thumbnails (#1445) have been read with
+  `FileSystem::read_many_bounded` since #2636 (the archive FS delegates to `ArchiveProvider::read_entries_bounded`), so
+  without a key they receive `ArchivePasswordRequired` and stay as icons (if a key has been deposited, they read with it).
 
-ZIP のメタデータは `by_index_raw`（復号を一切試みない入口）で読む。`by_index` は暗号化フラグが
-立ったエントリで**中身に触れる前に**「鍵が要る」を返すため、そちらを使うと名前もサイズも平文で
-入っているのに**パスワード付き ZIP の一覧が丸ごと出せなくなる**。
+ZIP metadata is read with `by_index_raw` (the entry point that never tries decryption). `by_index` returns "a key is required" for an entry with the encryption flag
+set **before touching the contents**, so using it
+**makes the listing of a password-protected ZIP impossible to show at all**, even though the names and sizes are
+stored in plaintext.
 
-エラーは鍵の問題だけ別の型に載せる（`AppError::ArchivePasswordRequired` /
-`ArchivePasswordIncorrect`）。汎用の `ArchiveError` に混ぜると、呼び出し側が「鍵が足りない」と
-「書庫が壊れている」を区別できず、尋ね直す経路に乗せられない。
+Errors carry only the key problem in separate types (`AppError::ArchivePasswordRequired` /
+`ArchivePasswordIncorrect`). If they were mixed into the generic `ArchiveError`, the caller could not tell "the key is missing" from
+"the archive is corrupt" and could not put it on the re-ask route.
 
-#### 鍵の符号化（#2178）
+#### Key encoding (#2178)
 
-鍵は利用者の入力（UTF-8 の `&str`）だが、形式の入口へ渡す**バイト列**の符号化は形式ごとに違う。
+A key is the user's input (a UTF-8 `&str`), but the encoding of the **byte string** passed to the format's entry point differs by format.
 
-| 形式 | 入口へ渡す形 | 根拠 |
+| Format | Form passed to the entry point | Basis |
 | --- | --- | --- |
-| 7z | `sevenz_rust2::Password::new(&str)`（UTF-16LE） | 仕様が UTF-16LE を定めている |
-| rar | ANSI コードページのバイト列（`code_page::encode(GetACP())`。表せなければ `Incorrect`） | `RARSetPassword(char*)` を libunrar が `CP_ACP` で読む（#2151。下の rar の項） |
-| ZIP | **候補を順に試す**（閲覧・展開）／ANSI コードページ（作成） | 仕様が符号化を定めておらず、**作成側のツール依存**（下記） |
+| 7z | `sevenz_rust2::Password::new(&str)` (UTF-16LE) | The specification defines UTF-16LE |
+| rar | A byte string in the ANSI code page (`code_page::encode(GetACP())`; `Incorrect` if it cannot be represented) | libunrar reads `RARSetPassword(char*)` in `CP_ACP` (#2151; see the rar item below) |
+| ZIP | **Try candidates in order** (browse and extract) / the ANSI code page (create) | The specification does not define the encoding, and it **depends on the tool on the creating side** (below) |
 
-ZIP の暗号化（ZipCrypto / AES）は鍵をバイト列として扱い、仕様は文字の符号化を定めていない。
-非 ASCII の鍵で何が渡るかは作成側のツールごとで、鍵 `秘密` で実測すると（日本語 Windows、
-ACP = OEMCP = 932）:
+ZIP encryption (ZipCrypto / AES) treats the key as a byte string, and the specification does not define a character encoding.
+What gets passed for a non-ASCII key depends on the tool on the creating side; measured with the key `U+79D8 U+5BC6` (the two kanji for "secret") (Japanese Windows,
+ACP = OEMCP = 932):
 
-| ツール | 読む | 作る |
+| Tool | Reads | Creates |
 | --- | --- | --- |
-| 7-Zip 26.01（CLI・GUI） | ACP（`ZipHandler.cpp`: `UnicodeStringToMultiByte2(…, CP_ACP)`。Unix 由来の書庫を UTF-8 で読む分岐は `#if 0`） | 非 ASCII を拒否（`ZipHandlerOut.cpp`: `if (!IsSimpleAsciiString(password)) return E_INVALIDARG;`。「パラメーターが間違っています」） |
-| Explorer（zipfldr、ZipCrypto のみ） | ACP | 不可 |
-| Windows 同梱 `tar.exe`（bsdtar 3.8.8） | ACP | ACP |
-| Info-ZIP unzip 6.00（Git 同梱、UTF-8 ロケール） | UTF-8（ロケールのバイト列） | — |
+| 7-Zip 26.01 (CLI and GUI) | ACP (`ZipHandler.cpp`: `UnicodeStringToMultiByte2(…, CP_ACP)`. The branch that reads a Unix-origin archive as UTF-8 is `#if 0`) | Rejects non-ASCII (`ZipHandlerOut.cpp`: `if (!IsSimpleAsciiString(password)) return E_INVALIDARG;`. "The parameter is incorrect") |
+| Explorer (zipfldr, ZipCrypto only) | ACP | Not possible |
+| Windows-bundled `tar.exe` (bsdtar 3.8.8) | ACP | ACP |
+| Info-ZIP unzip 6.00 (bundled with Git, UTF-8 locale) | UTF-8 (the bytes of the locale) | — |
 
-Windows 上の実装は測った限りすべて ANSI コードページ、UTF-8 なのは Unix ロケールのツール
-（WinRAR / Bandizip は未測）。したがって:
+On Windows, every implementation we measured uses the ANSI code page, and the ones that use UTF-8 are tools in a Unix locale
+(WinRAR / Bandizip were not measured). Therefore:
 
-- **閲覧・展開**は `zip_utils::password_candidates` の候補を順に試す。順は **書庫のコードページ
-  （`ArchiveEncoding::code_page_for`、UTF-8 フラグ無しのエントリ名と同じ値）→ この機の ANSI
-  コードページ → UTF-8** で、同じバイト列になるものと表せない文字を含むものは落とす。ZIP が
-  符号化を定めていない 2 つ——フラグ無しの名前と鍵——は作成側のツールが同じ環境で同じ符号化に
-  するので同じ値で読み、他国の書庫で名前のコードページを上書きすれば鍵もそれで試す。設定が
-  既定（初回起動時の `GetACP`）なら先頭 2 つは畳まれて ACP → UTF-8 の 2 候補。
-- **作成**（`write_zip`）は `zip_utils::password_bytes`＝ANSI コードページ（同じ機の 7-Zip /
-  Explorer / bsdtar が開ける側）。表せない文字（絵文字など）を含む鍵は UTF-8 で暗号化する
-  ——rar と違って `char*` の入口ではないので拒まない。NextFiler 自身（候補の UTF-8）と Unix の
-  ツールでは開ける。best-fit で似た文字へ落とすことはどちらの向きでもしない（黙って別の鍵になる）。
+- **Browsing and extraction** try the candidates of `zip_utils::password_candidates` in order. The order is **the archive's code page
+  (`ArchiveEncoding::code_page_for`, the same value as for entry names without the UTF-8 flag) → this machine's ANSI
+  code page → UTF-8**, dropping those that produce the same byte string and those containing characters that cannot be represented. The two things that ZIP does not define the encoding of — names without the flag and the key — are
+  encoded the same way by the creating tool in the same environment, so they are read with the same value, and if you override the code page for names in an archive from another country, the key is tried with it too. If the setting is the
+  default (`GetACP` at first launch), the first two collapse and there are two candidates, ACP → UTF-8.
+- **Creation** (`write_zip`) uses `zip_utils::password_bytes` = the ANSI code page (the side that 7-Zip /
+  Explorer / bsdtar on the same machine can open). A key containing characters that cannot be represented (emoji, etc.) is encrypted in UTF-8
+  — unlike rar, it is not a `char*` entry point, so it is not refused. NextFiler itself (the UTF-8 candidate) and Unix
+  tools can open it. We never fall back to a similar-looking character by best-fit in either direction (it would silently become a different key).
 
 > [!IMPORTANT]
-> **候補を順に試す側は、検証値をたまたま通った誤候補を最終回答にしない。** `by_index_decrypt`
-> が構築時に見るのは AES で 2 バイト・ZipCrypto で 1 バイトのパスワード検証値だけで、誤った候補を
-> それぞれ 1/65536・1/256 で受理し、末尾（CRC / 認証コード）で初めて落ちる。そこで #1397 の
-> 「鍵は認証済みなので破損」で終えると、次の候補なら開けた書庫を「壊れている」にする。規則は
-> 3 つ: **末尾で落ちた候補の次にまだ候補があればそれも試す**／全候補が検証値で落ちたときだけ
-> 「パスワードが違います」／検証値を通った候補が末尾で落ちて他に無いときだけ破損
-> （閲覧側 `read_entry_with_candidates`・展開側 `resolve_zip_key`）。
+> **The side that tries candidates in order must not make a wrong candidate that happened to pass the check value the final answer.** What `by_index_decrypt`
+> looks at at construction is only the password check value of 2 bytes for AES and 1 byte for ZipCrypto, and it accepts a wrong candidate
+> with probability 1/65536 and 1/256 respectively, which fails only at the end (CRC / authentication code). If you then finish with the #1397
+> "the key is authenticated, so it is corruption", you turn an archive that the next candidate could have opened into "corrupt". There are three rules:
+> **if there are still candidates after one that failed at the end, try them too** / "Incorrect password" only when every candidate failed at the check value / corruption
+> only when the candidate that passed the check value fails at the end and there are no others
+> (`read_entry_with_candidates` on the browsing side, `resolve_zip_key` on the extraction side).
 >
-> 展開は**暗号化エントリごとに通った候補を控え、本展開はそれを使う**。本展開で候補を選び直しては
-> いけない——そこで検証値をすり抜けた別の候補を掴むと、事前検査が塞いだ部分出力がそのまま戻る。
-> **書庫全体で 1 つに固定してもいけない**（PR#2179 レビュー P2）：ZIP の鍵はエントリ単位で、既存の
-> 書庫へ別のツール・別の環境で追記すると、同じ綴りの鍵でも既存エントリが CP932・追記分が UTF-8
-> という正当な書庫ができる。最初に通った候補で固定すると後続はその候補しか試されず、正しい鍵を
-> 入れ直しても「違います」が決定的に繰り返す。エントリごとに決めれば 0 バイトのエントリ
-> （ZipCrypto では CRC が 0・検証値が `0x00` で末尾照合が誤候補を弾けない）も問題にならない——
-> 検証値を通った候補で復号した 0 バイトは正しい中身そのもの。直前のエントリで通った候補は次の
-> エントリでも先に試す（同じ書庫の中では同じ符号化が続くのが普通）。
+> Extraction **notes the candidate that passed for each encrypted entry and uses it for the main extraction**. The main extraction must not
+> choose the candidate again — if it grabs a different candidate that slipped past the check value there, the partial output that the pre-check had blocked comes right back.
+> **Nor may it be fixed to a single one for the whole archive** (PR#2179 review P2): a ZIP key is per entry, and if you append
+> to an existing archive with another tool in another environment, you can get a legitimate archive in which, even with the same spelling of the key, the existing entries are CP932 and the appended ones are UTF-8.
+> If you fix it to the first candidate that passed, only that candidate is tried for the rest, and even if you re-enter the correct key
+> "wrong" repeats deterministically. If decided per entry, a 0-byte entry
+> (in ZipCrypto the CRC is 0 and the check value is `0x00`, so the check at the end cannot reject a wrong candidate) is also not a problem —
+> a 0-byte result decrypted with a candidate that passed the check value is the correct content itself. The candidate that passed on the previous entry is
+> tried first for the next entry too (within the same archive the same encoding normally continues).
 >
-> 閲覧側の `read_entry_bounded`（プレビュー）は途中までしか読まないので、すり抜けた誤候補の化けた
-> 中身が返りうる（圧縮方式に依らず、末尾まで読まない限り検出できない）。防ぐには末尾まで読む
-> （＝上限の意味が無くなる）しかなく、確率と「候補が 2 つ以上あるのは非 ASCII の鍵だけ」から
-> 払っていない。
+> `read_entry_bounded` (preview) on the browsing side reads only part way, so the garbled
+> contents of a wrong candidate that slipped through can be returned (regardless of the compression method, it cannot be detected unless it reads to the end). The only way to prevent it is to read to the end
+> (= the limit loses its meaning), and given the probability and the fact that "only a non-ASCII key has two or more candidates", we do not pay for it.
 >
-> ZipCrypto の書庫は `zip` クレートでは作れない（書き出しが `pub(crate)`）ので、このすり抜けを
-> 決定的に作るテストの材料は `tests::zip_fixtures::build_zipcrypto_zip`（生のバイナリ）と、誤鍵で
-> 検証値が通る／落ちる暗号化ヘッダーを探す `zipcrypto_prefix_slipping_through` /
-> `zipcrypto_prefix_rejecting`。
+> A ZipCrypto archive cannot be created with the `zip` crate (the writing is `pub(crate)`), so the material for a test that produces this slip-through
+> deterministically is `tests::zip_fixtures::build_zipcrypto_zip` (raw binary) and
+> `zipcrypto_prefix_slipping_through` / `zipcrypto_prefix_rejecting`, which look for an encryption header for which the check value passes / fails with a wrong key.
 
-**ネストした書庫も自分の鍵を持てる**（#1972）。内側は一時ファイルへ書き出してから開くため、
-provider が受け取る物理パスは実行のたびに変わる一時パスで、そこへ鍵を預けても次の開き直しには
-効かない。そこで引き当てのキーを**書庫の同一性**（`domain::archive_identity::ArchiveIdentity`。
-物理の根と、その中を辿る成分列を**別々に**持つ）にし、一時パスはその**別名**として
-`ArchivePassword::alias` に登録して繋ぐ。
+**A nested archive can also have its own key** (#1972). The inner one is written out to a temporary file and then opened, so the physical path the
+provider receives is a temporary path that changes every run, and a key deposited there does not
+work for the next reopen. So the lookup key is the **identity of the archive** (`domain::archive_identity::ArchiveIdentity`,
+which holds the physical root and the sequence of components walked inside it **separately**), and the temporary path is registered as its **alias** in
+`ArchivePassword::alias` to tie them.
 
-**根と中で比較規則が違う。** 根は Windows のパスなので大文字小文字を畳むが、書庫の中の
-名前は**区別する**——ZIP のエントリ名は書庫の中の文字列で、provider は完全一致で列挙・
-検索するので、同じ `outer.zip` の中に `secret.zip` と `SECRET.ZIP` が両方在って別々に開ける。
+**The comparison rule differs between the root and the inside.** The root is a Windows path, so it folds case, but names inside an archive
+are **distinguished** — a ZIP entry name is a string inside the archive, and the provider enumerates and
+searches by exact match, so `secret.zip` and `SECRET.ZIP` can both exist in the same `outer.zip` and be opened separately.
 
-provider 側の契約は変わらない——**受け取った物理パスでそのまま引けばよい**。別名を登録するのは
-書き出した当人（`ArchiveFileSystemFactoryImpl::create` が `identity` 引数を受け取る）で、登録の
-生存期間はその書庫を読む `FileSystem` と同じ。新しい形式を足すときに意識することは無いが、
-**provider と生成器へ同じ `ArchivePassword` を配る**必要はある（`infrastructure::archive_wiring`
-が本番・テスト共通の組み立て点）。
+The provider-side contract does not change — **it can simply look up by the physical path it receives**. The one who registers the alias is
+the one who wrote it out (`ArchiveFileSystemFactoryImpl::create` receives the `identity` argument), and the lifetime of the registration is
+the same as that of the `FileSystem` that reads the archive. There is nothing to be aware of when adding a new format, but
+you do need to **hand the same `ArchivePassword` to the provider and the factory** (`infrastructure::archive_wiring`
+is the assembly point common to production and tests).
 
-エンコーディング（`ArchiveEncoding`）のほうは**ネスト対象外のまま**である。上書きの単位は
-利用者が指せる物理書庫で、根の復号結果として内側の名前ごと変わる。
+Encoding (`ArchiveEncoding`) **remains outside nesting**. The unit of override is
+a physical archive that the user can point at, and it changes, including the inner names, as a result of decoding the root.
 
-作成側（パスワード付き書庫を**作る**）は #1397 の P2 で、この節の対象ではない。
+Creating (**making** a password-protected archive) is P2 of #1397 and is not covered by this section.
 
-### 書き込み（#1477）
+### Writing (#1477)
 
-`ArchiveFileSystem` が `as_writable()` で `Some` を返すのは、**物理書庫で、かつ provider が
-`ArchiveProvider::editor()` で `ArchiveEditor` を返すとき**だけである。現状 editor を持つのは ZIP
-（`ZipArchiveProvider`）だけで、ネストした書庫（一時コピーを開いたもの。書き換えても元の書庫へ戻らない）と、
-7z / RAR / tar 系 / 単体圧縮 / CAB / ISO / LZH は従来どおり読み取り専用（`None`）。`as_compressible()`
-は常に `None`。`test_read_only_operations_return_none` が「editor を持たない形式は読み取り専用のまま」を守る。
+`ArchiveFileSystem` returns `Some` from `as_writable()` **only for a physical archive whose provider
+returns an `ArchiveEditor` from `ArchiveProvider::editor()`**. Currently only ZIP (`ZipArchiveProvider`) has an editor,
+and nested archives (those opened from a temporary copy; rewriting does not go back to the original archive) and
+7z / RAR / tar families / single-file compression / CAB / ISO / LZH are read-only (`None`) as before. `as_compressible()`
+always returns `None`. `test_read_only_operations_return_none` guards "formats without an editor stay read-only".
 
-書き込み系コマンド（削除・名前の変更・新規フォルダー・貼り付けなど）は、この `as_writable()` が
-`None` であることを見て**実行前に**塞がれる（メニューは淡色、キー割当からの実行は警告トースト）。
-規則と対象コマンドの一覧は
-[commands.md の「読み取り専用の場所」](../specs/operations/commands.md#読み取り専用の場所) にある。
-判定は能力（`as_writable()`）だけを見て「アーカイブかどうか」では分岐しないので、ZIP が書き込み可に
-なったときも UI 側は何も変えずに書き込みコマンドが通った。
+Write commands (delete, rename, new folder, paste, and so on) are blocked **before they run** when this `as_writable()` is
+`None` (the menu is grayed out, and running one from a key binding gives a warning toast).
+The rule and the list of target commands are in
+[the "Read-only locations" section of commands.md](../specs/operations/commands.md).
+The decision looks only at the capability (`as_writable()`) and does not branch on "is it an archive?", so when ZIP became
+writable, the write commands went through without any change on the UI side.
 
-#### `ArchiveEditor` と `ArchiveEditPlan`
+#### `ArchiveEditor` and `ArchiveEditPlan`
 
-`src/domain/archive_provider.rs` の `ArchiveEditor` が書き換えの口である。呼び出し側（FS 側の
-`archive_filesystem/writable.rs`）は、追加・削除・改名・更新日時の変更を `ArchiveEditPlan` にまとめて
-渡し、editor（`zip_edit.rs`）は書庫全体を同じフォルダーの一時ファイルへ書き直して、`ReplaceFileW` で
-原子的に置き換える（ACL・属性・作成日時は保たれる）。`writable.rs` に `ReplaceFileW` の呼び出しは無い。
-他のプログラムが書庫を開いていると置き換えに失敗し、書庫は変わらない。
-アクセス拒否（一時ファイルを作れないフォルダー・読み取り専用属性の書庫）は他の直接 API の書き込みと
-同じ専用の文言で伝える（[elevation.md §6](../specs/operations/elevation.md#6-シェルを通らない操作)。#2710）。
+`ArchiveEditor` in `src/domain/archive_provider.rs` is the entry point for rewriting. The caller (the FS side,
+`archive_filesystem/writable.rs`) bundles additions, deletions, renames and timestamp changes into an `ArchiveEditPlan` and
+passes it, and the editor (`zip_edit.rs`) rewrites the whole archive to a temporary file in the same folder and replaces it
+atomically with `ReplaceFileW` (ACLs, attributes and creation time are preserved). `writable.rs` has no call to `ReplaceFileW`.
+If another program has the archive open, the replacement fails and the archive stays unchanged.
+Access denied (a folder where a temporary file cannot be created, an archive with the read-only attribute) is reported with the same dedicated wording
+as the writes of other direct APIs ([elevation.md §6](../specs/operations/elevation.md) (the section on operations that do not go through the shell); #2710).
 
-書庫 FS は、書き込みに関わる次の能力も持つ。
+The archive FS also has the following capabilities related to writing.
 
-- `name_equivalence()` は `Exact`（書庫内の照合は大小を区別する。provider の照合が厳密一致のため）。
-- `backing_file()` は物理書庫だけ `Some`（ネストした書庫は `None`）。
-- 書き込みバッチは**スレッドごと**に持つ（`writable.rs`）。同じ `ArchiveFileSystem` の `Arc` を
-  Concurrent レーンの編集の書き戻しと Exclusive レーンのコピーが共有するため。
-- 書庫内の copy / move のネイティブ転送（`copy_items` / `move_items`）と `set_attributes` は
-  `Unsupported`（転送は `cross_fs_copy_items` が受け持つ）。
+- `name_equivalence()` is `Exact` (matching inside an archive is case-sensitive, because the provider's matching is exact).
+- `backing_file()` is `Some` only for a physical archive (`None` for a nested archive).
+- The write batch is held **per thread** (`writable.rs`), because the `Arc` of the same `ArchiveFileSystem` is shared by
+  the write-back of an edit on the Concurrent lane and a copy on the Exclusive lane.
+- The native transfers of copy / move inside an archive (`copy_items` / `move_items`) and `set_attributes` are
+  `Unsupported` (transfers are handled by `cross_fs_copy_items`).
 
-コピー・移動の転送と日時の一括変更は **1 回の書き換えにまとめる**。名前の変更（一括リネームを含む）・複製・削除・新規作成は操作 1 回（一括リネームと複製は 1 件）ごとに書庫を書き直すので、大きな書庫では時間がかかる。転送ジョブは宛先 FS の
-`WritableFileSystem::begin_write_batch` / `commit_write_batch` で挟まれ（`cross_fs_copy_items`、
-`UpdateTimestampsJob`）、書庫はその間の追加を仮置きして commit でまとめて確定する。commit が失敗したら
-成功扱いの項目は失敗へ戻り、移動の出所は消えない。バッチの外の書き込み（編集の書き戻し・分割・
-チェックサム・文字コード変換）は `flush` で 1 回ずつ確定する。
+Copy and move transfers and bulk timestamp changes are **combined into a single rewrite**. Renames (including batch rename), duplicates, deletions and new creations rewrite the archive once per operation (once per item for batch rename and duplicate), so it takes time for a large archive. A transfer job is bracketed by the destination FS's
+`WritableFileSystem::begin_write_batch` / `commit_write_batch` (`cross_fs_copy_items`,
+`UpdateTimestampsJob`), and the archive holds the additions in between provisionally and finalizes them together at commit. If the commit fails,
+items that had been treated as successful revert to failures, and the source of a move is not removed. Writes outside a batch (write-back of an edit, split,
+checksum, character encoding conversion) are finalized one at a time with `flush`.
 
-#### ZIP の実装方針（`src/infrastructure/zip_edit.rs`）
+#### ZIP implementation policy (`src/infrastructure/zip_edit.rs`)
 
-**触らないエントリは元のバイト範囲のまま新しい書庫へ写す**。zip crate の `raw_copy_file` は、UTF-8
-フラグの無い CP932 名などのエントリ名を作り直してしまい、既存の名前が変わる。そこで中央ディレクトリ
-とローカルヘッダー・圧縮データを元のバイト列のままコピーし、新しく足す・改名したエントリだけを
-UTF-8 名（フラグ付き）で書く。既存の名前も圧縮データも 1 バイトも変わらない。
+**Entries that are not touched are copied to the new archive as their original byte ranges.** The zip crate's `raw_copy_file` rebuilds entry names such as CP932 names without the UTF-8
+flag, which changes existing names. So the central directory,
+local headers and compressed data are copied as the original bytes, and only newly added or renamed entries are written with
+UTF-8 names (with the flag). Neither the existing names nor the compressed data change by a single byte.
 
-次の書庫は**操作の開始時に**日本語のエラーで断る（途中まで書いて失敗させない）:
+The following archives are refused **at the start of the operation** with an error message (do not write partway and then fail):
 
-- 暗号化エントリを含む
-- ZIP64（4 GiB 超・65535 件以上）
-- 自己解凍などの先頭データ付き、分割書庫
-- 壊れて見える書庫（ブロックの範囲が重なる、読めたエントリ数が EOCD の記録と合わない＝生の名前が
-  同名で重複していて `ZipArchive` が畳んだ場合など）
+- One that contains encrypted entries
+- ZIP64 (over 4 GiB, 65535 entries or more)
+- One with leading data such as a self-extracting archive, or a split archive
+- One that looks corrupt (block ranges overlap, or the number of entries read does not match the EOCD record = for example,
+  when raw names are duplicated with the same name and `ZipArchive` folded them)
 
-#### 他の形式に足すとき
+#### When adding to other formats
 
-`ArchiveProvider::editor()` が `Some` を返す実装を足せば、FS・UI・ジョブ側は変えずに書き込み可になる。
-ただし形式の性質に注意する。tar 系は**ランダムアクセスが無い**ので、変更のたびに全エントリを読み直して
-書き直す形になる（圧縮 tar は展開しながら）。ZIP のように「触らない部分をバイト範囲のまま写す」
-ことはできず、書き直しの前後でメタデータが保たれるかを形式ごとに確かめること。暗号化・分割・
-先頭データ付きなど、安全に書き直せない書庫は ZIP と同じく操作の開始時に断る。
+If you add an implementation whose `ArchiveProvider::editor()` returns `Some`, it becomes writable without changing the FS, UI or job side.
+However, pay attention to the nature of the format. tar families have **no random access**, so every change means rereading all the entries and
+rewriting them (for compressed tar, while decompressing). You cannot "copy the untouched parts as byte ranges" as with ZIP,
+so check per format whether metadata is preserved before and after the rewrite. Archives that cannot be rewritten safely — encrypted, split,
+or with leading data — are refused at the start of the operation, just as with ZIP.
 
-### 作成側（圧縮・展開）との関係
+### Relationship to the create side (compress and extract)
 
-このページが扱うのは**閲覧と書庫内の編集（ZIP）**である。アーカイブの**作成と展開**は別系統で、
-`LocalFileSystem` の `CompressibleFileSystem` 実装（`src/infrastructure/local_filesystem/archive.rs`）が
-担当する。形式の識別も別で、読み側が「どのプロバイダーが `supports()` を返したか」でしか
-形式を表さないのに対し、作成側は `ArchiveFormat`（`src/domain/archive_format.rs`）という
-enum を持つ（#866）。目的が違うため統合していない——閲覧できる `.rar` / `.iso` / `.lzh` などは
-書き込み手段が無く、`ArchiveFormat` には載らない。
+What this page covers is **browsing and editing inside an archive (ZIP)**. **Creating and extracting** archives is a separate line, handled by
+the `CompressibleFileSystem` implementation of `LocalFileSystem` (`src/infrastructure/local_filesystem/archive.rs`).
+Identification of the format is also separate: whereas the read side expresses a format only by "which provider returned `supports()`",
+the create side has an enum `ArchiveFormat` (`src/domain/archive_format.rs`) (#866). They are not unified because their purposes differ — browsable `.rar` / `.iso` / `.lzh` and the like
+have no means of writing and are not in `ArchiveFormat`.
 
-作成・展開できるのは ZIP / 7z / TAR / TAR+gzip / TAR+bzip2 / TAR+xz / TAR+zstd の 7 形式で、
-一覧は [commands.md の「圧縮」](../specs/operations/commands.md#圧縮) を参照。形式を
-足すときは `ArchiveFormat` のマクロ呼び出しに 1 行足し、`compress_items` と `extract_items` の
-`match` を埋める（`ALL` も UI の選択肢もそこから生成される）。**読み側のプロバイダーが無い形式を
-作成側だけに足さないこと**——`archive.rs` のラウンドトリップテストが `ArchiveFormat::ALL` を
-回して、書いたものを対応するプロバイダーで読み戻せることを検証しているため、コンパイルが
-通らなくなる。マクロの `| "別名"` に足す別名拡張子も**閲覧側が引き受ける綴りだけ**にすること
-（`every_format_extension_is_also_accepted_by_the_browsing_provider` が両側を突き合わせている）。
+The formats that can be created and extracted are the seven ZIP / 7z / TAR / TAR+gzip / TAR+bzip2 / TAR+xz / TAR+zstd, and
+for the list see [the "Compress" section of commands.md](../specs/operations/commands.md). When adding a format, add one line to the macro invocation of `ArchiveFormat` and fill in the
+`match` of `compress_items` and `extract_items` (`ALL` and the UI choices are generated from it). **Do not add a format to the create side alone when the read side has no provider**
+— the round-trip test in `archive.rs` loops over `ArchiveFormat::ALL` and verifies that what was written can be read back with the corresponding provider, so
+it would no longer compile. The alias extensions you add with `| "alias"` in the macro must also be **only spellings that the browsing side accepts**
+(`every_format_extension_is_also_accepted_by_the_browsing_provider` matches the two sides against each other).
 
-**展開（`extract_items`）はプロバイダーへ委譲していない**（#1275）。プロバイダーの `read_entry`
-はエントリごとに書庫を開き直して線形に探すので、閲覧の 1 件取り出しには妥当でも、全件展開に
-使うとエントリ数の 2 乗で効く（`.tar.gz` や 7z ソリッドでは毎回ストリーム全体を復号し直す）。
-展開側は各形式のクレートを直接使い、**書庫を 1 回開いて先頭から順に**書き出す。結果として、
-閲覧だけできる `.rar` / `.iso` / `.lzh` / `.cab` / 単体圧縮は展開コマンドの対象外
-（`AppError::UnsupportedArchiveFormat`）で、従来どおり `archive://` として開いて中身をコピー
-する経路で扱う。これらまで展開したくなったら、`ArchiveProvider` に**先頭から全エントリを
-順に流す**入口を足すのが筋で、`read_entry` を回すのでは足りない。
+**Extraction (`extract_items`) does not delegate to the provider** (#1275). The provider's `read_entry`
+reopens the archive for each entry and searches linearly, so although that is reasonable for taking out one item while browsing, using it to extract everything
+costs the square of the number of entries (for `.tar.gz` or a 7z solid archive it decodes the whole stream again each time).
+The extraction side uses each format's crate directly and writes **opening the archive once and going from the start in order**. As a result,
+`.rar` / `.iso` / `.lzh` / `.cab` and single-file compression, which can only be browsed, are outside the extract command
+(`AppError::UnsupportedArchiveFormat`) and are handled as before by the route of opening them as `archive://` and copying the contents out.
+If you want to extract these too, the right approach is to add to `ArchiveProvider` an entry point that **streams all entries
+in order from the start**; looping `read_entry` is not enough.
 
-系統は別だが、**書庫ファイルを読む口だけは共有している**——展開側の書庫も圧縮側の元ファイルも
-閲覧側と同じ `ArchiveSource` で開き、zip / 7z の展開は失敗の分類も同じ `failure_or_io` を通る
-（tar 系の展開と圧縮元の読み取りは `failure_or_io` を通さず `AppError::Io` へ直接落とすが、
-出所の区別が要る分類を持たないので結果は同じ。前述「書庫ファイルの読み口」）。
+The lines are separate, but **they share the one reader of archive files** — the archive on the extraction side and the source file on the compression side
+are opened with the same `ArchiveSource` as the browsing side, and the extraction of zip / 7z goes through the same `failure_or_io` for classifying failures
+(the extraction and compression-source reads of tar families do not go through `failure_or_io` and drop directly into `AppError::Io`, but
+they have no classification that needs the distinction of origin, so the result is the same. See "Reading archive files" above).
 
 ---
 
-## 各プロバイダーの概要
+## Overview of each provider
 
 ### ZipArchiveProvider
 
-- **対応拡張子**: `.zip`
-- **依存クレート**: `zip`
-- **特記事項**: macOS メタデータ（`__MACOSX/`）を自動的に除外する。
-  コンストラクタ引数を取るプロバイダーの 1 つで、`ZipArchiveProvider::new(encoding)` に
-  `Arc<ArchiveEncoding>`（`src/application/archive_encoding.rs`）を渡す（エンコーディングを受けるのは
-  ZIP と LZH。鍵の `ArchivePassword` を受けるのは ZIP の `.with_password(..)` / 7z の
-  `SevenZArchiveProvider::new(password)` / rar の `RarArchiveProvider::new(password)`）。**1 つのコードページ
-  ではなく解決器を持つ**のは、書庫ごとの上書き（#1502）があるため——復号に使う値は
-  「どの書庫を開いているか」で決まるので、`list_*` / `exists` / `read_entry` の各呼び出しで
-  受け取った書庫パスを使って**呼び出しごとに 1 度**（エントリごとではなく）引く。
-  上書きが無いときの既定は設定 `zip_filename_encoding`（初回起動時に `GetACP()` を保存。
-  [configuration.md 1.3](../specs/operations/configuration.md#13-zip_filename_encoding-の初回確定)）で、
-  `main.rs` が供給する。`ZipArchiveProvider::with_code_page(cp)` は固定値で作るテスト用の近道、
-  `Default` 実装は `CP_UTF8`（65001）を仮定するテスト・後方互換用。
-  同じ `ArchiveEncoding` は**展開コマンドも使う**（`LocalFileSystem::with_zip_encoding`。#1283）。
-  展開はプロバイダーを経由せず `zip` クレートを直接使うが、名前の復号だけは
-  `zip_utils::decode_entry_name` を共有し、コードページも同じ 1 か所から引くので、一覧と
-  展開結果の名前が一致する。
-  ファイル名の文字コードを書庫の中に持たない形式なので、
-  `ArchiveProvider::uses_filename_code_page()` を `true` で上書きする（もう 1 つは
-  `LzhArchiveProvider`。指定 UI の出し分けはこの申告を見る。拡張子を UI 側へ書き写さない）。
-  `filename_code_page_default()` は既定のまま `None` ＝設定値をそのまま既定にする。ZIP は
-  世界中の道具が作るので、閲覧者の環境の ACP が最も当たりやすい。
+- **Supported extensions**: `.zip`
+- **Dependency crate**: `zip`
+- **Notes**: Automatically excludes macOS metadata (`__MACOSX/`).
+  It is one of the providers that take constructor arguments: pass an `Arc<ArchiveEncoding>` (`src/application/archive_encoding.rs`) to `ZipArchiveProvider::new(encoding)`
+  (the ones that take an encoding are
+  ZIP and LZH. The ones that take the key `ArchivePassword` are ZIP's `.with_password(..)`, 7z's
+  `SevenZArchiveProvider::new(password)`, and rar's `RarArchiveProvider::new(password)`). The reason it **holds a resolver rather than a single code
+  page** is the per-archive override (#1502) — the value used for decoding is decided by "which archive is open", so it is looked up
+  using the archive path received in each call of `list_*` / `exists` / `read_entry`, **once per call** (not per entry).
+  The default when there is no override is the setting `zip_filename_encoding` (`GetACP()` is saved at first launch;
+  [configuration.md 1.3](../specs/operations/configuration.md) (the first-launch determination of zip_filename_encoding)),
+  which `main.rs` supplies. `ZipArchiveProvider::with_code_page(cp)` is a shortcut for tests that builds one with a fixed value, and
+  the `Default` implementation is for tests and backward compatibility that assume `CP_UTF8` (65001).
+  The same `ArchiveEncoding` is **also used by the extract command** (`LocalFileSystem::with_zip_encoding`; #1283).
+  Extraction does not go through the provider and uses the `zip` crate directly, but it shares `zip_utils::decode_entry_name` for decoding names only,
+  and takes the code page from the same single place, so the names in the listing and in the
+  extraction result match.
+  Because it is a format that does not carry the file-name character encoding inside the archive,
+  it overrides `ArchiveProvider::uses_filename_code_page()` to `true` (the other one is
+  `LzhArchiveProvider`; the UI for the specification decides whether to show itself by looking at this declaration. The extension is not copied into the UI).
+  `filename_code_page_default()` is left at the default `None` = the setting value is used as the default as is. ZIP is made by tools all over the world, so
+  the viewer's own ACP is the most likely to be right.
 
 ### RarArchiveProvider
 
-- **対応拡張子**: `.rar`
-- **依存クレート**: `unrar`
-- **特記事項**: `unrar` クレートは libunrar のラッパー。`unrar` バイナリへの依存はない。
-  **唯一 `read_entry_bounded` で「先頭 N バイト」を返せない形式**（`unrar` は展開結果を `Vec<u8>`
-  で一括にしか返さず、データコールバックから中断する手段も公開していない）。ヘッダー申告の
-  展開サイズで事前に判定し、上限を超えるエントリはエラーにする。判定が健全なのは libunrar が
-  出力を申告値（`DestUnpSize`）でクランプするため。結果として、上限を超える RAR エントリの
-  プレビューはメタ表示に、その中の `.lnk` / `.url` は従来経路へフォールバックする。
-- **libunrar の利用はプロセス内で直列（#2451）**: libunrar のエラー状態はプロセスに 1 つ
-  （vendor の `global.hpp` の `ErrHandler`）で、`RAROpenArchiveEx` は rar でないと判定したときに
-  その時点のグローバル値から `OpenResult` を決める（`dll.cpp`）。並走する走査の失敗（誤鍵の
-  `RARX_BADPWD` など）が混ざり、ただの `.rar` が `ArchivePasswordIncorrect` や `Io` で返っていた。
-  書庫を開く入口 2 つ（`open_for_listing` / `open_for_processing`）が `static UNRAR` を取り、
-  書庫を閉じるまで持つ（`ensure_not_truncated` の前に手放す）。**libunrar を呼ぶコードを足すときは
-  必ずこの 2 つを通す。** 代償として、別の書庫どうしでも rar の操作はすべて 1 本に並ぶ——書庫からの
-  コピー（`open_read` はエントリごとに `read_entry`）・フォルダーサイズ・ネスト書庫の取り出しも
-  含み、NAS 上の rar の読み取りが止まっている間はローカルの rar の一覧・プレビューも待つ。
-  **錠の待ちは `cancel` を見ない**（キャンセルが効くのは錠を得た後）。
-- **失敗は `UnrarError::code` で分類する（#2141）**: unrar の読み口（エントリ走査）は
-  `ArchiveSource` に乗らないので `SourceFailure` の記録は無く、`classify` がファイル側のコード
-  （`EOpen` / `EClose` / `EWrite` / `ECreate`）を
-  `Io`、鍵のコード（`MissingPassword` / `BadPassword`）を `ArchivePasswordRequired` /
-  `ArchivePasswordIncorrect`（#2151）、それ以外を `ArchiveError` にする。`ERead` は `RARX_READ` と
-  `RARX_FATAL`（書庫側の異常でも立つ）の合流なので `ArchiveError` 側。OS のエラーコードは
-  libunrar が捨てるので `Io` でも `raw_os_error()` は `None`（上の「例外は rar」の段落）。
-- **暗号化書庫の鍵は `ArchivePassword` から `Archive::with_password` で渡す（#2151）**: 書庫を
-  開く入口は `open_for_listing` / `open_for_processing` の 2 本だけで、どちらも預かりを引いてから
-  開く。鍵が要ると分かる時点は `when` で変わる——ヘッダー暗号化書庫は `RAROpenArchiveEx` が
-  （コールバック未設定＝`SilentOpen`）HEAD_CRYPT の手前で止まって**成功**し、最初の
-  `RARReadHeaderEx` が `MissingPassword@Read`（誤鍵は `BadPassword@Read`）、中身だけ暗号化した
-  書庫は本文を読む `@Process` で立つ。分類は `code` だけを見る。**RAR4 の中身暗号化に誤鍵を
-  渡した失敗は `BadData`** で、鍵のせいにしない——RAR4 はパスワード検証値を持たず、復号結果の
-  CRC 不一致にしかならないので壊れた書庫と区別できない（#1397 の「正しい鍵で壊れた書庫を
-  『パスワードが違います』にすると同じ鍵を入れ続ける限り終わらない」の規則）。RAR5 は検証値を
-  持ち `BadPassword` で返る。閲覧のみの形式なので展開側の配線は無く、中身だけ暗号化した rar の
-  鍵は明示コマンド「書庫のパスワードを入力」で預ける（#2177。上の「暗号化された書庫」）。
-  **鍵は ACP のバイト列にしてから渡す**（`code_page::encode(GetACP())`）。`unrar` クレートの
-  `with_password` は `&[u8]` を `CString` にして `RARSetPassword(char*)` へ渡し、libunrar は
-  それを `CharToWide`＝`MultiByteToWideChar(CP_ACP, …)` で読む（ワイド版の入口
-  `UCM_NEEDPASSWORDW` はクレートが公開していない）。UTF-8 のまま渡すと ASCII 以外の鍵が
-  読み替えられて別の鍵になり、正しい鍵で「パスワードが違います」を繰り返す。7z はクレートが
-  仕様どおり UTF-16LE にするので変換不要、zip は符号化が作成側ツール依存なので候補を順に試す
-  （上の「鍵の符号化」）。ACP に表せない文字（絵文字など）を含む鍵は
-  `char*` の入口では渡しようがなく、best-fit で似た文字に落とすと黙って別の鍵になるので、
-  変換せず **`ArchivePasswordIncorrect` として返す**（PR#2176 レビュー P2）。ナビゲーション側は
-  入力値を検証前に預け、`ArchivePasswordIncorrect` のときだけ尋ね直す直前に預かりを捨てる
-  （`open_archive_password`）。`ArchiveError` にするとその破棄経路に乗らず、正しい鍵が ASCII の
-  書庫で 1 度絵文字入りに打ち間違えた値がセッション中その書庫に貼り付いて、正しい鍵を入れ直せ
-  なくなる。本当に ACP に無い文字を鍵に持つ書庫はこの入口からは開けない（文言は「パスワードが
-  違います」で理由は出ない。理由は `warn` ログ）。
-- **本文の途中で切れた書庫は自前のブロック走査で検出する（#2150）**: libunrar はエントリ本文の
-  途中でファイルが終わると `UnexpEndArcMsg` で `RARX_WARNING` を立てるだけで、`RARReadHeaderEx` は
-  `ERAR_END_ARCHIVE` を返し、`unrar` クレートはそれを正常終了（`None`）に畳む。そのままだと
-  `list_entries` が切断位置までの部分一覧を `Ok`、`exists` が切断以降を `Ok(false)`（「確かに
-  無い」＝タグ掃除 / Undo の根拠）で返す。警告は公開 API に出ないので、`ensure_not_truncated` が
-  libunrar と同じ規則（`NextBlockPos > ArcSize`）を RAR4 / RAR5 のヘッダーサイズと本文サイズ
-  （RAR4 `HEAD_SIZE` + `PACK_SIZE`（`LHD_LARGE` の上位 32 bit 込み）、RAR5 `vint HeadSize` +
-  `vint DataSize`）だけで再現し、**一覧の完了・`exists` の `Ok(false)`・`read_entry` の
-  「見つからない」の直前**で呼ぶ（見つかった側の `Ok(true)` は開かない）。切れていれば
-  `ArchiveError`、書庫を読めなければ `Io`。**この読み口は `ArchiveSource`**（#2122）なので、
-  unrar のエントリ走査と違って NAS の瞬断はここで再開される。コストはエントリ数に比例する（ヘッダーごとの
-  seek + 小さな read をもう 1 周。クレートがブロック位置を出さないので避けられない）。libunrar の
-  走査が正常終了した後にだけ呼ぶのでヘッダー CRC の検査は libunrar 任せ（RAR4 でヘッダーの途中で
-  切れた書庫は先に `BadData` で止まる。RAR5 は `ReadHeader50` が CRC より先に `UnexpEndArcMsg` で
-  `ERAR_END_ARCHIVE` にするので、ヘッダー途中の切断もここが唯一の観測点）。
-  **検出できない限界**: (1) ブロック境界ちょうどで切れた書庫（ENDARC だけが欠けた形）は libunrar
-  同様に RAR 1.5 の ENDARC 無し書庫と区別が付かない。(2) **分割ボリュームは渡された巻しか見ない**
-  ——`unrar` クレートは `UCM_CHANGEVOLUMEW` で次巻へ続けて走査するので、2 巻目以降が本文途中で
-  切れていれば従来どおり部分一覧の `Ok` / `Ok(false)` になる（次巻名の解決が要るので未対応）。
-  (3) 暗号化ヘッダー（RAR4 `MHD_PASSWORD`、RAR5 の暗号化ヘッダー）と、先頭に signature が無い
-  ファイル（SFX 前置を含む）は判定しない。RAR5 の fixture `tests/fixtures/rar5_single.rar` は
-  `unrar` 0.5.8 クレート同梱 `data/solid.rar` の複製（1 エントリ・solid）。
-- **一括読み `read_entries_bounded` は書庫を 1 パスで走査する（#2640）**: 要るエントリは `read`、
-  それ以外は `skip`。libunrar はソリッド書庫の `RAR_SKIP` を出力なしの展開で処理する（vendor の
-  `dll.cpp` `ProcessFile`。非ソリッドはシークだけ）ので、既定実装（1 件ずつ）だと読むたびに先頭から
-  展開し直して O(N²) になる。**上限は 1 件読みと同じ**——申告展開サイズが `limit` を超えるエントリは
-  `read` せず `ArchiveEntryTooLarge` を届けて `skip` する（ソリッドの `skip` は展開するが出力を溜めない）。
-  失敗の規則は 7z に揃える: 開けない・ヘッダー・鍵・I/O・取り消し・`skip` の失敗は未着の全添字へ。
-  **1 エントリの本文の破損（`ArchiveError`）だけはその要求に閉じ、書庫を開き直して残りを続ける**
-  ——クレートの `read` は失敗するとカーソルごと消費するので、同じ走査は続けられない。開き直しは毎回
-  少なくとも 1 件を決着させるので回数は要求件数で抑えられ、ソリッドで壊れたエントリより後ろは開き直した
-  走査の `skip` がその破損で失敗して全件へ届く。走査を終えて残った要求は `ensure_not_truncated` を
-  通してから「見つからない」にする。錠（`UNRAR`）は 1 パスの間ずっと持ち、**`on_entry` も錠の中で
-  呼ぶ**——コールバックから rar の操作へ再入するとデッドロックするので、届いた値は控えるだけにする。
+- **Supported extensions**: `.rar`
+- **Dependency crate**: `unrar`
+- **Notes**: The `unrar` crate is a wrapper around libunrar. There is no dependence on the `unrar` binary.
+  **It is the only format that cannot return "the first N bytes" from `read_entry_bounded`** (`unrar` returns the extraction result only all at once as a `Vec<u8>`,
+  and does not expose a way to abort from the data callback). It decides in advance by the extracted size declared in the header,
+  and makes an entry that exceeds the limit an error. The decision is sound because libunrar clamps the
+  output to the declared value (`DestUnpSize`). As a result, the preview of a RAR entry over the limit
+  goes to the meta display, and a `.lnk` / `.url` inside it falls back to the conventional route.
+- **Use of libunrar is serialized within the process (#2451)**: libunrar's error state is one per process
+  (`ErrHandler` in vendor's `global.hpp`), and when `RAROpenArchiveEx` judges that something is not a rar, it decides `OpenResult` from
+  the global value at that moment (`dll.cpp`). Failures of concurrent scans (such as `RARX_BADPWD` from a wrong key) got mixed in, and a plain `.rar` was returned as `ArchivePasswordIncorrect` or `Io`.
+  The two entry points that open an archive (`open_for_listing` / `open_for_processing`) take `static UNRAR` and
+  hold it until the archive is closed (released before `ensure_not_truncated`). **When you add code that calls libunrar,
+  always go through these two.** The cost is that all rar operations line up in a single queue even across different archives — this includes copying out of an archive
+  (`open_read` calls `read_entry` for each entry), folder size, and taking out of a nested archive, and
+  while reading a rar on a NAS is stalled, the listing and preview of a local rar also wait.
+  **Waiting for the lock does not look at `cancel`** (cancel takes effect only after the lock is acquired).
+- **Failures are classified by `UnrarError::code` (#2141)**: unrar's reader (the entry scan) does not ride on
+  `ArchiveSource`, so there is no `SourceFailure` record, and `classify` maps the file-side codes
+  (`EOpen` / `EClose` / `EWrite` / `ECreate`) to
+  `Io`, the key codes (`MissingPassword` / `BadPassword`) to `ArchivePasswordRequired` /
+  `ArchivePasswordIncorrect` (#2151), and everything else to `ArchiveError`. `ERead` is the confluence of `RARX_READ` and
+  `RARX_FATAL` (which is also raised by an anomaly on the archive side), so it goes to the `ArchiveError` side. libunrar discards the OS error code,
+  so even for `Io`, `raw_os_error()` is `None` (the paragraph "the exception is rar" above).
+- **The key of an encrypted archive is passed from `ArchivePassword` with `Archive::with_password` (#2151)**: there are only two entry points that
+  open an archive, `open_for_listing` / `open_for_processing`, and both look up the stored key and then
+  open. The point at which it becomes clear that a key is required changes with `when` — for a header-encrypted archive, `RAROpenArchiveEx` stops just before HEAD_CRYPT
+  (with no callback set = `SilentOpen`) and **succeeds**, and the first
+  `RARReadHeaderEx` gives `MissingPassword@Read` (a wrong key gives `BadPassword@Read`); for an archive with only the contents encrypted,
+  it is raised at `@Process`, which reads the body. The classification looks only at `code`. **The failure of passing a wrong key to the contents-only encryption of RAR4 is `BadData`**, and it is not blamed on the key — RAR4 has no password check value, and
+  it can only show up as a CRC mismatch of the decrypted result, so it cannot be told apart from a corrupt archive (the rule of #1397: "if you turn a corrupt archive with the correct key into
+  'Incorrect password', it never ends as long as you keep entering the same key"). RAR5 has a check value
+  and returns `BadPassword`. It is a browse-only format, so there is no wiring on the extraction side, and the key for a rar with only the contents encrypted is
+  deposited with the explicit command "Enter Archive Password" (#2177; "Encrypted archives" above).
+  **Pass the key after turning it into ACP bytes** (`code_page::encode(GetACP())`). The `unrar` crate's
+  `with_password` turns a `&[u8]` into a `CString` and passes it to `RARSetPassword(char*)`, and libunrar reads
+  it with `CharToWide` = `MultiByteToWideChar(CP_ACP, …)` (the crate does not expose the wide-character entry point
+  `UCM_NEEDPASSWORDW`). If you pass UTF-8 as is, a non-ASCII key is
+  reinterpreted and becomes a different key, and "Incorrect password" repeats even with the correct key. 7z needs no conversion because the crate makes it UTF-16LE
+  as the specification says, and for zip the encoding depends on the creating tool, so candidates are tried in order
+  ("Key encoding" above). A key containing characters that cannot be represented in ACP (emoji, etc.) cannot be passed through the
+  `char*` entry point, and falling back to a similar-looking character by best-fit would silently become a different key, so it is not converted and
+  **it is returned as `ArchivePasswordIncorrect`** (PR#2176 review P2). The navigation side
+  deposits the input value before verification, and only for `ArchivePasswordIncorrect` discards the stored key just before re-asking
+  (`open_archive_password`). If it were an `ArchiveError`, it would not ride that discard route, and a value mistyped once with emoji for an archive whose correct key is ASCII
+  would stick to that archive for the session, making it impossible to re-enter the correct key. An archive whose key really contains characters not in ACP cannot be opened from this entry point (the wording is "The password
+  is wrong" and gives no reason; the reason goes to the `warn` log).
+- **An archive cut off partway through a body is detected by our own block scan (#2150)**: when the file ends partway through an entry body, libunrar only raises `RARX_WARNING` with `UnexpEndArcMsg`, `RARReadHeaderEx` returns
+  `ERAR_END_ARCHIVE`, and the `unrar` crate folds that into a normal end (`None`). Left as is,
+  `list_entries` would return a partial listing up to the truncation point as `Ok`, and `exists` would return everything after the truncation as `Ok(false)` ("certainly
+  absent" = the basis for tag cleanup / Undo). The warning is not exposed in the public API, so `ensure_not_truncated` reproduces
+  libunrar's same rule (`NextBlockPos > ArcSize`) using only the RAR4 / RAR5 header sizes and body sizes
+  (RAR4 `HEAD_SIZE` + `PACK_SIZE` (including the upper 32 bits of `LHD_LARGE`), RAR5 `vint HeadSize` +
+  `vint DataSize`), and is called **just before the completion of a listing, the `Ok(false)` of `exists`, and the
+  "not found" of `read_entry`** (it does not open for the `Ok(true)` of the found side). If it is cut off, it gives
+  `ArchiveError`, and if the archive cannot be read, `Io`. **This reader is `ArchiveSource`** (#2122), so unlike
+  unrar's entry scan, a momentary disconnection of the NAS is resumed here. The cost is proportional to the number of entries (one more pass of a
+  seek per header + a small read. Unavoidable because the crate does not expose block positions). It is called only after libunrar's
+  scan ends normally, so the header CRC check is left to libunrar (an archive cut off partway through a header in RAR4 is stopped earlier by `BadData`. In RAR5, `ReadHeader50` turns it into
+  `ERAR_END_ARCHIVE` with `UnexpEndArcMsg` before the CRC, so a cut partway through a header is also observable only here).
+  **Limits that cannot be detected**: (1) An archive cut exactly at a block boundary (the form where only ENDARC is missing) cannot be told from a RAR 1.5 archive without ENDARC, just like libunrar.
+  (2) **A split volume looks at only the volume that was passed**
+  — the `unrar` crate continues the scan into the next volume with `UCM_CHANGEVOLUMEW`, so if the second and later volumes are
+  cut partway through a body, it is a partial listing `Ok` / `Ok(false)` as before (resolving the next volume's name is needed, so this is unsupported).
+  (3) Encrypted headers (RAR4 `MHD_PASSWORD`, RAR5's encrypted header) and files with no signature at the start
+  (including with an SFX prefix) are not judged. The RAR5 fixture `tests/fixtures/rar5_single.rar` is
+  a copy of `data/solid.rar` bundled with the `unrar` 0.5.8 crate (1 entry, solid).
+- **The bulk read `read_entries_bounded` scans the archive in one pass (#2640)**: needed entries are `read`,
+  and the rest are `skip`ped. libunrar handles `RAR_SKIP` of a solid archive by extracting with no output (vendor's
+  `dll.cpp` `ProcessFile`; for non-solid it is only a seek), so the default implementation (one at a time) would extract again from the start on every read and become O(N²). **The limit is the same as for the single read** — an entry whose declared extracted size exceeds `limit` is
+  not `read`; `ArchiveEntryTooLarge` is delivered and it is `skip`ped (for a solid archive `skip` extracts but does not accumulate the output).
+  The failure rule is aligned with 7z: a failure to open, a header, a key, I/O, cancellation, or `skip` goes to all indexes not yet delivered.
+  **Only the corruption of a single entry's body (`ArchiveError`) is confined to that request, and it reopens the archive and continues with the rest**
+  — the crate's `read` consumes the cursor along with it when it fails, so the same scan cannot continue. Each reopening settles
+  at least one item, so the number of times is bounded by the number of requested items, and for a solid archive, entries after the corrupt one fail at the reopened
+  scan's `skip` because of that corruption, and the failure reaches all of them. Requests left after the scan ends are passed through `ensure_not_truncated`
+  before being made "not found". The lock (`UNRAR`) is held for the whole single pass, and **`on_entry` is also
+  called inside the lock** — re-entering a rar operation from the callback would deadlock, so the delivered value is only noted.
 
 ### SevenZArchiveProvider
 
-- **対応拡張子**: `.7z`
-- **依存クレート**: `sevenz-rust2`
-- **先頭だけの読み（`read_entry_bounded` / `read_entries_bounded`）は要るブロックだけを復号する**（#2636）。
-  `ArchiveReader::for_each_entries` は全ブロックを順に復号するので使わず、`Archive::read` を 1 回だけ行い、
-  `stream_map.file_block_index` で要るエントリのブロックを引いて `BlockDecoder` で 1 ブロックずつ復号する。
-  エントリは callback が渡す `&ArchiveEntry` を `archive.files` 内の同一性（`ptr::eq`）で引く。
-  **`BlockDecoder::for_each_entries` は読み残しを捨てない**ので、同じブロックの後ろにまだ要るエントリが
-  あれば、上限超過分と要らないエントリを `io::sink()` へ読み捨ててから進む（捨てないと後続が
-  エラーにならずにずれたバイト列で返る）。最後の要るエントリを読んだらそのブロックを打ち切る。
+- **Supported extensions**: `.7z`
+- **Dependency crate**: `sevenz-rust2`
+- **Reads of only the beginning (`read_entry_bounded` / `read_entries_bounded`) decode only the blocks that are needed** (#2636).
+  It does not use `ArchiveReader::for_each_entries`, which decodes every block in order; it performs `Archive::read` just once,
+  looks up the block of the needed entry with `stream_map.file_block_index`, and decodes it one block at a time with `BlockDecoder`.
+  The entry is looked up by identity within `archive.files` (`ptr::eq`) from the `&ArchiveEntry` that the callback passes.
+  **`BlockDecoder::for_each_entries` does not discard the unread remainder**, so if there is still a needed entry
+  later in the same block, it reads and discards the over-limit part and the unneeded entries into `io::sink()` before moving on (if it did not discard them, the following
+  entries would not error but would be returned as a shifted byte string). Once the last needed entry has been read, it cuts that block short.
 
 ### TarArchiveProvider
 
-- **対応拡張子**: `.tar`, `.tar.gz`, `.tgz`, `.tar.bz2`, `.tbz2`, `.tar.xz`, `.txz`, `.tar.zst`, `.tar.lz4`, `.tlz4`
-- **依存クレート**: `tar`, `flate2`, `bzip2`, `xz2`, `zstd`, `lz4_flex`
-- **特記事項**: 複合拡張子（`.tar.gz` 等）を処理するため `supports()` をオーバーライドしている。
-  デフォルト実装の `path.extension()`（末尾の単純拡張子のみ）ではなく、ファイル名全体
-  （`path.file_name()`）に対して各拡張子の `ends_with` を試す実装になっている。
-- **エントリ境界でキャンセルを見る（#2109）**: 逐次形式なので一覧も `exists` も `read_entry` も
-  目的のエントリまで（一覧なら末尾まで）本文を読み飛ばす。走査ループ（`list_entries_in` /
-  `list_directory_in` / `exists_in` / `read_entry_in`）は各エントリの先頭で `check_cancellation` を
-  呼び、**ループを抜けた後にももう 1 回呼ぶ**（最終本文の読み飛ばし中に立ったトークンは次の
-  `next()` が `None` を返すのでループ本体では見えない。PR#2110 レビュー P2、`exists_in` は #2141）。
-  開く処理（`open_tar`）と分けてあるのは、読み口を差し替えたテストから呼ぶため。
-- **失敗は読み口の記録を先に見て分類する（#2120）**: `open_tar_with` が `(tar::Archive, SourceFailure)` を
-  返し、走査ループの `map_err` はすべて `tar_failure_or_io`（`failure_or_io` への委譲）を通す。
-  `read_entry_in` の本文読み（`read_prefix`）は `io_or_recorded`。`exists_in` も同じ規則で
-  `Result<bool, AppError>` を返す（#2127。`bool` だった頃は失敗を `false` に畳んでいた）。
-  `tar` と各復号器は読み口の `io::Error` を包まずに返すが、`to_string()` で `ArchiveError` に潰すと
-  `raw_os_error` が落ちて NAS の瞬断が「書庫が壊れている」に化ける。
+- **Supported extensions**: `.tar`, `.tar.gz`, `.tgz`, `.tar.bz2`, `.tbz2`, `.tar.xz`, `.txz`, `.tar.zst`, `.tar.lz4`, `.tlz4`
+- **Dependency crates**: `tar`, `flate2`, `bzip2`, `xz2`, `zstd`, `lz4_flex`
+- **Notes**: It overrides `supports()` to handle compound extensions (`.tar.gz`, etc.).
+  Instead of the default implementation's `path.extension()` (only the simple trailing extension), it tries `ends_with` of each extension against the whole file name
+  (`path.file_name()`).
+- **Cancellation is checked at entry boundaries (#2109)**: it is a sequential format, so the listing, `exists` and `read_entry` all skip over bodies
+  up to the target entry (for a listing, up to the end). The scan loops (`list_entries_in` /
+  `list_directory_in` / `exists_in` / `read_entry_in`) call `check_cancellation` at the start of each entry and
+  **once more after leaving the loop** (a token set while skipping the final body is invisible to the loop body, because the next
+  `next()` returns `None`. PR#2110 review P2; `exists_in` is #2141).
+  The opening (`open_tar`) is kept separate so that tests that swap the reader can call the scan.
+- **Failures are classified by looking at the reader's record first (#2120)**: `open_tar_with` returns
+  `(tar::Archive, SourceFailure)`, and all the `map_err`s of the scan loops go through `tar_failure_or_io` (a delegation to `failure_or_io`).
+  The body read (`read_prefix`) of `read_entry_in` uses `io_or_recorded`. `exists_in` also returns
+  `Result<bool, AppError>` under the same rule (#2127; when it was a `bool`, a failure was folded into `false`).
+  `tar` and the decoders return the reader's `io::Error` without wrapping it, but if it is flattened into an `ArchiveError` with `to_string()`,
+  `raw_os_error` is lost and a momentary disconnection of the NAS turns into "the archive is corrupt".
 
 ### GzArchiveProvider
 
-- **対応拡張子**: `.gz`, `.bz2`（ただし `.tar.gz` / `.tar.bz2` は除外）
-- **依存クレート**: `flate2`, `bzip2`
-- **特記事項**: 単体の `.gz` / `.bz2` ファイルは内部に 1 エントリのみ持つ「シングルエントリアーカイブ」として扱う。
-  `.tar.gz` は `TarArchiveProvider` が担当するため除外される。
+- **Supported extensions**: `.gz`, `.bz2` (except `.tar.gz` / `.tar.bz2`)
+- **Dependency crates**: `flate2`, `bzip2`
+- **Notes**: A single `.gz` / `.bz2` file is treated as a "single-entry archive" with exactly one entry inside.
+  `.tar.gz` is excluded because `TarArchiveProvider` handles it.
 
 ### XzArchiveProvider
 
-- **対応拡張子**: `.xz`（ただし `.tar.xz` は除外）
-- **依存クレート**: `xz2`
-- **特記事項**: 単体の `.xz` ファイルをシングルエントリアーカイブとして扱う。`.tar.xz` は `TarArchiveProvider` が担当。
+- **Supported extensions**: `.xz` (except `.tar.xz`)
+- **Dependency crate**: `xz2`
+- **Notes**: A single `.xz` file is treated as a single-entry archive. `.tar.xz` is handled by `TarArchiveProvider`.
 
 ### ZstArchiveProvider
 
-- **対応拡張子**: `.zst`（ただし `.tar.zst` は除外）
-- **依存クレート**: `zstd`
-- **特記事項**: 単体の `.zst` ファイルは内部に 1 エントリのみ持つ「シングルエントリアーカイブ」として扱う。
-  `.tar.zst` は `TarArchiveProvider` が担当するため除外される。`GzArchiveProvider` と同仕様。
+- **Supported extensions**: `.zst` (except `.tar.zst`)
+- **Dependency crate**: `zstd`
+- **Notes**: A single `.zst` file is treated as a "single-entry archive" with exactly one entry inside.
+  `.tar.zst` is excluded because `TarArchiveProvider` handles it. Same specification as `GzArchiveProvider`.
 
 ### Lz4ArchiveProvider
 
-- **対応拡張子**: `.lz4`（ただし `.tar.lz4` は除外）
-- **依存クレート**: `lz4_flex`
-- **特記事項**: 単体の `.lz4` ファイルは内部に 1 エントリのみ持つ「シングルエントリアーカイブ」として扱う。
-  `.tar.lz4` は `TarArchiveProvider` が担当するため除外される。`ZstArchiveProvider` と同仕様。
-  展開後サイズは LZ4 フレームヘッダーを直接解析して取得する（Magic 4 バイト確認 → FLG バイトの C.Size フラグ（bit3）確認 → 立っていれば続く 8 バイトを LE 整数として読む）。lz4 CLI はデフォルトで content_size をヘッダーに書き込まないため、書き込まれていない場合は `0` を返す。
+- **Supported extensions**: `.lz4` (except `.tar.lz4`)
+- **Dependency crate**: `lz4_flex`
+- **Notes**: A single `.lz4` file is treated as a "single-entry archive" with exactly one entry inside.
+  `.tar.lz4` is excluded because `TarArchiveProvider` handles it. Same specification as `ZstArchiveProvider`.
+  The size after decompression is obtained by parsing the LZ4 frame header directly (check the 4-byte magic → check the C.Size flag (bit 3) of the FLG byte → if set, read the following 8 bytes as an LE integer). The lz4 CLI does not write content_size to the header by default, so if it is not written, `0` is returned.
 
 ### CabArchiveProvider
 
-- **対応拡張子**: `.cab`
-- **依存クレート**: `cab`
-- **特記事項**: Microsoft Cabinet 形式。複数エントリを内包できる。
+- **Supported extensions**: `.cab`
+- **Dependency crate**: `cab`
+- **Notes**: The Microsoft Cabinet format. It can contain multiple entries.
 
 ### IsoArchiveProvider
 
-- **対応拡張子**: `.iso`
-- **依存クレート**: `hadris-iso` / `hadris-udf`
-- **特記事項**: 光ディスクイメージをディレクトリツリーとして列挙する。
-  ISO は同じ内容を**複数の名前空間**で持てるため、どれを見るかを `IsoView::open` が
-  1 か所で決めて一覧・存在確認・読み取りの全経路へ配る（経路ごとに選ぶと、一覧に出た名前で
-  開けないという食い違いが出る）。優先順は
-  **UDF → Rock Ridge → Joliet → ISO 9660 の生名**。
+- **Supported extensions**: `.iso`
+- **Dependency crates**: `hadris-iso` / `hadris-udf`
+- **Notes**: Lists an optical disc image as a directory tree.
+  An ISO can hold the same contents in **multiple namespaces**, so `IsoView::open` decides which one to look at
+  in one place and hands it to all the routes of listing, existence check and reading (if each route chose separately, a mismatch would appear in which a name shown in the listing
+  cannot be opened). The priority order is
+  **UDF → Rock Ridge → Joliet → the raw ISO 9660 names**.
 
-  **UDF が頭なのは Windows がそう振る舞うから**（#1856）。UDF を持つ ISO では、ISO 9660 側に
-  何が書かれていても Windows は UDF の名前を出す（IMAPI2FS で `Fs=4/5/7` の 3 種を作り
-  `Mount-DiskImage` の列挙と突き合わせて実測）。UDF 名は Joliet の 64 文字上限も受けない。
-  **UDF だけを持つ ISO は、UDF を読まないと開くことすらできない**——`IsoImage::open` は
-  LBA 16 に `CD001` を要求するのに対し、UDF のボリューム認識シーケンスはそこに `BEA01` を
-  置くため `InvalidData` で落ちる。`IsoView::open` は UDF として開けなければ黙って ISO 9660 へ
-  落ちる（UDF を持たない ISO が大半で、そこでの失敗は「無い」という答えそのもの。
-  `parse_vrs` は LBA 16 から 16 セクターしか走査しないので空振りは安い）。
+  **UDF comes first because Windows behaves that way** (#1856). For an ISO that has UDF, whatever is written on the ISO 9660 side,
+  Windows shows the UDF names (measured by making three kinds, `Fs=4/5/7`, with IMAPI2FS and comparing against the enumeration of `Mount-DiskImage`).
+  UDF names are also not subject to Joliet's 64-character limit.
+  **An ISO that has only UDF cannot even be opened without reading UDF** — `IsoImage::open` requires `CD001` at
+  LBA 16, whereas the UDF volume recognition sequence puts `BEA01` there, so it fails with `InvalidData`. `IsoView::open` falls back silently to ISO 9660 if it cannot open as UDF
+  (most ISOs have no UDF, and a failure there is simply the answer "there is none".
+  `parse_vrs` scans only 16 sectors from LBA 16, so a miss is cheap).
 
-  Rock Ridge が Joliet より上なのは、`NM` が全エントリに入るのが普通で Joliet の
-  64 文字上限も受けないため。この 3 つは `hadris-iso` の `RootDirs::best_choice()` と同じ
-  順位だが、こちらは**条件を書き下す**。あちらの順位は公開されていない係数表
-  （`EntryType::usefulness`）で決まるので、`Ord` に委ねると上流が係数を変えたときに黙って
-  別の名前空間へ移る。同じ理由で `hadris-optical` の `OpenPolicy::PreferUdf` にも乗らない。
+  Rock Ridge ranks above Joliet because `NM` is normally present in every entry and
+  is not subject to Joliet's 64-character limit either. These three have the same ranking as `RootDirs::best_choice()` of `hadris-iso`, but here **the conditions are written out**. Its ranking is decided by a table of coefficients that is not public
+  (`EntryType::usefulness`), so if we left it to `Ord`, it would silently move to a
+  different namespace when upstream changes the coefficients. For the same reason we do not ride on `hadris-optical`'s `OpenPolicy::PreferUdf` either.
 
-  **Joliet の検出は上流の欠陥を自前で迂回している**（#1842）。`hadris-iso` は SVD の
-  エスケープシーケンス欄を `JolietLevel::escape_sequence()`——32 バイトを**スペース埋め**で
-  返す——と丸ごと比較するが、実際の ISO は同じ欄を **NUL 埋め**で書く（Windows の IMAPI2FS
-  製で `25 2f 45 00 00 …` を実測）。よって一致せず Joliet は常に見落とされ、名前が 8.3 に
-  化けて**非 ASCII は `______~1.TXT` のように復元不能**になっていた。`find_joliet_root` は
-  `read_volume_descriptors()` から SVD を自分で拾い、先頭 3 バイトだけを見る
-  `JolietLevel::from_escape_sequence()` で判定する。上流が直れば `best_choice()` の側が
-  先に当たるので、この迂回は自然に使われなくなる。
+  **Joliet detection works around an upstream defect on our own** (#1842). `hadris-iso` compares the SVD's
+  escape sequence field wholesale with `JolietLevel::escape_sequence()` — which returns 32 bytes **padded with spaces** —
+  but real ISOs write the same field **padded with NUL** (measured `25 2f 45 00 00 …` in one made by Windows' IMAPI2FS).
+  So it does not match, Joliet is always overlooked, names turned into 8.3, and **non-ASCII names became unrecoverable, like `______~1.TXT`**. `find_joliet_root` picks the SVD from
+  `read_volume_descriptors()` itself and decides with `JolietLevel::from_escape_sequence()`, which looks at only the first 3 bytes. If upstream is fixed, the `best_choice()` side
+  will hit first, so this workaround naturally stops being used.
 
-  検出できた場合も名前は **UCS-2BE** なので、`String::from_utf8_lossy` では読めない
-  （`\0L\0o\0n\0g…` になる）。`decode_joliet_name` で復号する。壊れ方が 2 つあるのは
-  この 2 層のためで、テストは**エスケープ欄の埋め方だけを変えた 2 つの ISO** で同じ姿に
-  なることを見る。
+  Even when it is detected, the names are **UCS-2BE**, so they cannot be read with `String::from_utf8_lossy`
+  (they become `\0L\0o\0n\0g…`). They are decoded with `decode_joliet_name`. There are two ways it breaks because of
+  these two layers, and the tests check that **two ISOs differing only in how the escape field is padded** end up looking the same.
 
-  **UDF は `hadris-udf` に「ボリュームを開くところまで」だけを任せる**（#1856）。VRS →
-  Anchor Volume Descriptor Pointer → ボリューム記述子列 → File Set Descriptor の解決と、
-  記述子の型・タグ検証・FID の切り出しはあちらのもので、**ディレクトリの走査と ICB の
-  読み取りは `iso_provider/udf.rs` が持つ**。クレートの一覧（`UdfDir` / `read_file`）に
-  乗らない理由が 3 つあり、どれも ICB を自分で 1 回読めば同時に解ける。
+  **We leave `hadris-udf` only "up to opening the volume"** (#1856). Resolving the VRS →
+  Anchor Volume Descriptor Pointer → volume descriptor sequence → File Set Descriptor, and the validation of descriptor types and tags and the cutting out of FIDs
+  are its job, and **directory scanning and the reading of ICBs are done by `iso_provider/udf.rs`**. There are three reasons not to ride on the crate's listing (`UdfDir` / `read_file`),
+  and all of them are solved at the same time if we read the ICB once ourselves.
 
-  1. `UdfDirEntry` は**更新日時を持たない**。ISO 9660 側は日時を出しているので、そのまま
-     乗ると `ISO 9660 + UDF` の ISO で日付列が消える。
-  2. **先頭だけを読む口が無い**（`read_file` は全量）。`read_entry_bounded` の契約
-     ——「上限を超える分は展開しない」（#1091）——を満たせない。
-  3. `dir::decode_filename` が CS0 圧縮 ID 16（UTF-16BE）を 1 コードユニットずつ
-     `char::from_u32` に掛けるので、**サロゲートペアが黙って落ちる**（`emoji-😀.txt` が
-     `emoji-.txt` になるのを実測）。生バイトは `UdfDirEntry` に残らないため、クレートの
-     一覧に乗る限り外からは直せない。
+  1. `UdfDirEntry` **has no modification time**. The ISO 9660 side provides timestamps, so if we rode on it as is,
+     the date column would disappear for an `ISO 9660 + UDF` ISO.
+  2. **There is no entry point that reads only the beginning** (`read_file` reads everything). It cannot satisfy the contract of `read_entry_bounded`
+     — "do not extract beyond the limit" (#1091).
+  3. `dir::decode_filename` applies `char::from_u32` one code unit at a time to CS0 compression ID 16 (UTF-16BE), so **surrogate pairs are silently dropped**
+     (we measured `emoji-😀.txt` becoming `emoji-.txt`). The raw bytes do not remain in `UdfDirEntry`, so
+     as long as we ride on the crate's listing, it cannot be fixed from outside.
 
-  クレート側の一覧は種別とサイズを埋めるためだけに子の ICB を読み直すので（Known
-  Limitations の「one extra seek per file」）、自前で走査すればその重複も無くなる。
-  **ただしルート直下だけは例外**——ルートの ICB は File Set Descriptor にあるのに
-  `UdfVolume` が公開していないので、`IsoView::open` は ECMA-167 4/14.4.3 の「ルートの親 FID は
-  ルート自身を指す」規約に頼ってクレートの `root_dir()` を 1 度だけ通る。そのぶんルート直下は
-  二重に読む（ルート 500 件で 1.0〜1.3 ms・通常のルートで 11〜15 µs の実測）。避けるには
-  ボリューム記述子列の走査と partition map の解決を自前で持つことになる。
+  The crate's listing rereads the child's ICB only to fill in the kind and size (the "one extra seek per file" in Known
+  Limitations), so scanning ourselves removes that duplication too.
+  **The only exception is directly under the root** — the root's ICB is in the File Set Descriptor but
+  `UdfVolume` does not expose it, so `IsoView::open` relies on the ECMA-167 4/14.4.3 convention that "the parent FID of the root
+  points at the root itself" and goes through the crate's `root_dir()` exactly once. As a result, directly under the root is
+  read twice (measured 1.0 to 1.3 ms for 500 items in the root, and 11 to 15 µs for a normal root). Avoiding it would mean
+  owning the scan of the volume descriptor sequence and the resolution of the partition map ourselves.
 
-  **UDF のフィクスチャだけはリポジトリに実物を置く**（`tests/fixtures/udf_only.iso` /
-  `udf_iso9660.iso`。IMAPI2FS 製で `FileSystemsToCreate` が `4` と `5`）。Joliet 側のように
-  その場で書き出さないのは、**読む側と同じ系統のコードで書くと自己整合してしまう**ため。
-  1 本 1.1 MB あるがほとんどが 0 なので、git のオブジェクトは 2 本あわせて 8 KB 弱に収まる
-  （実測 5,217 + 2,083 バイト）。優先順の検査は
-  **2 つの名前空間が別の答えを返すことを先に確かめる**——同じ答えなら、順序を入れ替える
-  変異が素通りする。
+  **Only the UDF fixtures are placed in the repository as the real thing** (`tests/fixtures/udf_only.iso` /
+  `udf_iso9660.iso`, made with IMAPI2FS, with `FileSystemsToCreate` set to `4` and `5`). We do not write them on the spot as we do for Joliet because
+  **writing them with code from the same line as the reading side would be self-consistent**.
+  Each is 1.1 MB but mostly zeros, so git objects for the two together come to under 8 KB
+  (measured 5,217 + 2,083 bytes). The check of the priority order
+  **first confirms that the two namespaces return different answers** — if they return the same answer,
+  a mutation that swaps the order passes through.
 
 ### LzhArchiveProvider
 
-- **対応拡張子**: `.lzh`, `.lha`
-- **依存クレート**: `delharc`（`lhx` feature 有効）
-- **特記事項**: LZH / LHA 形式。複数エントリを内包できる。
-  ZIP と並んで**エンコーディングを受け取るプロバイダー**で、`LzhArchiveProvider::new(encoding)`
-  に ZIP と同じ `Arc<ArchiveEncoding>` を渡す（#1633）。LZH ヘッダーは ZIP の UTF-8 フラグに
-  相当するものを持たず、エントリ名の文字コードは外から与えるしかないため
-  `uses_filename_code_page()` が `true`。
-  **既定は設定 `zip_filename_encoding` ではなく CP932**（`LZH_DEFAULT_CODE_PAGE`）で、
-  `filename_code_page_default()` がそれを申告する。実在する LZH はほぼ日本語圏の道具で
-  作られており、閲覧者の ACP が 1252 でも CP932 が当たる。優先順は
-  **書庫ごとの上書き → 形式の既定 → 設定**（`ArchiveEncoding::code_page_for_format`）。
-  復号そのものと**先行バイト範囲**は `infrastructure/code_page.rs` を共有する。パス区切りを
-  復号前のバイト列の上で探すため、どのバイトが 2 バイト文字の先行バイトかを
-  `GetCPInfo` から取ってコードページに追随させる（CP932 は `0x81–0x9F` / `0xE0–0xFC`、
-  GBK / UHC / Big5 は `0x81–0xFE`）。ここを固定にすると、2 バイト目が `0x5C` / `0x2F` の
-  文字を含む名前でパスが誤分割される。
-  展開・作成は非対応（`ArchiveFormat` に無い）なので、指定が効くのは一覧の表示だけ。
-- **読み口は `ArchiveSource`（#2149）**: `delharc::parse_file` ではなく `open_lzh_with` が
-  `LhaDecodeReader::default()` + `begin_new(source)` で開く（`new` と同じ `LhaHeader::read` +
-  復号器の構築。`new` でない理由は次の項）。失敗は読み口の記録を先に見て分類する（`lzh_failure_or_io`、
-  `tar_failure_or_io` と同じ `failure_or_io` への委譲）。**`LhaError::Io` の variant では振り分けない**
-  ——`delharc` は書庫が途中で切れていると EOF を自前で `LhaError::Io(UnexpectedEof)` に合成する
-  （`stub_io::read_exact` / `bitstream`）ので、読み口の記録が無い `Io` は書庫側（`ArchiveError`）。
-  本文読み（`read_prefix`）も `std::io::Read for LhaDecodeReader` が `LhaError` を `io::Error` に畳んで
-  返すため、`AppError::Io` を記録の有無で `ArchiveError` に直す（`lzh_read_failure_or_io`）。
-  lzh でないファイル・途中で切れた書庫は `ArchiveError`、開けない書庫は `raw_os_error` 付きの `Io`。
-- **空の書庫は「エントリ 0 件」として開く（#2161）**: 終端バイト `0x00` だけの lzh は実在する
-  ——LHA for UNIX の `lha a`（`lhadd.c` の `cmd_add`）は入力を 1 件も読めなくても
-  `write_archive_tail`（`putc(0x00)`）を書いて書庫を作る（`cmd_delete` は `new_archive_size <= 1`
-  を「空」として書庫ごと消すので、0 バイトも 1 バイトも同じ「空」）。`LhaHeader::read` は先頭
-  バイトが `0x00` でも EOF でも `Ok(None)` を返し、`LhaDecodeReader::new` はそれを
-  `HeaderParse("a header is missing")` にするが、同じ読み方の `begin_new` は `Ok(false)` を返す。
-  `open_lzh_with` はこの `bool` を `OpenedLzh::has_header` に持ち、走査ループ（`entries_in` /
-  `exists_in` / `read_entry_in`）は `while has_header` で一度も回らず、`end_of_walk`（取り消しの検査）だけを
-  通って `list_entries` が `Ok(vec![])`、`exists(子)` が `Ok(false)`、`read_entry` が
-  「見つからない」（zip の空書庫と同じ）。**エラー文字列の照合で判定しない**——`Ok(false)` の意味は
-  公開 API の仕様だが、メッセージの文面は版で変わりうる。**0 バイトの lzh も空の書庫**（`end_of_walk`
-  が終端バイト無しの EOF を正常終端として受け入れているのと同じ読み方。分けるなら読み口の累計
-  `consumed` が 0 か 1 かで分けられるが、分ける根拠が無い）。先頭が `0x00` 以外のゴミは従来どおり
-  `ArchiveError`（`a_non_lzh_file_is_an_archive_error`）。
-  **「空」と言えるのは終端マーカー（または EOF）の後ろに何も無いときだけ**——`begin_new` は先頭
-  バイトが `0x00` なら後続が何バイトあっても `Ok(false)` を返すので、そのまま空と答えると
-  ゼロ埋めされたコピー途中の `.lzh`（`CopyFile` は宛先の長さを先に確保し、未書き込み領域は 0 で
-  読める）が「確かに空」＝ `exists(子)` の `Ok(false)`（タグ掃除 / Undo の「確かに無い」の根拠）に
-  なる（#2139 / #2162 で潰した「判別できないときは不在に倒す」の同型）。`open_lzh_with` は
-  ヘッダーが無かったときだけ読み口を 1 バイト探り（`ensure_nothing_follows`。`Ok(false)` の後の
-  `into_inner` は `UnsupportedDecoder(take(0))` から読み口を返すので panic しない）、何か返れば
-  `ArchiveError`（`a_zero_filled_lzh_is_not_an_empty_archive`）。`lha a` が作る空の書庫は 1 バイト
-  ちょうど、0 バイトは EOF なので正規の 2 形はこの関門を通る。**本文の途中の終端バイト以降の
-  ゴミは検出しない**（走査中の `0x00` を delharc は正常終端と読み、`end_of_walk` は「累計 >= 本文の
-  終端」しか見ない）——ゼロ埋めされたコピー途中のファイルは書き込み済みの先頭数件だけが見え、残りは
-  「確かに無い」になる。#2161 以前からの穴で、`ArchiveSource::metadata().len()`（開いたハンドル
-  自身の長さ）と「終端バイトの位置 + 1」の比較を `end_of_walk` に足せば塞げる（未起票）。
-- **エントリ境界でキャンセルを見る**: `next_file` は前のエントリの本文を読み飛ばしてから次の
-  ヘッダーを読む逐次形式なので、tar と同じく走査ループ（`entries_in` / `exists_in` /
-  `read_entry_in`）の各エントリ先頭で `check_cancellation` を呼び、**ループを抜けた後**は `end_of_walk`（内部で
-  `check_cancellation`。次の項）で見る（最終本文の読み飛ばし中に立ったトークンは
-  `next_file` が `Ok(false)` を返すのでループ本体では見えない。#2109 と同じ穴）。
-- **本文の途中で切れた書庫は読み口の消費バイト数で検出する（#2159）**: `delharc` の `next_file` は
-  前の本文を `discard_to_end` で EOF まで読むだけで `Take` の残量を見ず、続く `LhaHeader::read` は
-  EOF を `Ok(None)`＝正常な終端と読む。そのままだと `list_entries` が切断位置までの部分一覧を
-  `Ok`、`exists` が切断以降を `Ok(false)`（「確かに無い」＝タグ掃除 / Undo の根拠）で返す
-  （rar #2150 と同形）。読み口を `read` が返したバイト数を数える `Counted` で包み
-  （`open_lzh_with`。走査に要る 4 点は `OpenedLzh`＝復号器・失敗の記録・累計バイト数・先頭ヘッダーの有無）、
-  各ヘッダーを読んだ直後の累計 + `header.compressed_size` を「本文の終端」として控え
-  （`body_end_of`）、`next_file` が `Ok(false)` を返した直後の `end_of_walk` で累計がそこに届いて
-  いなければ `ArchiveError`。rar と違い**追加 I/O は無い**（`LhaHeader::read` は要求量ちょうど
-  `read_exact` し、復号器の `new` は先読みしないので、どの level・圧縮法でも等式が成立する。
-  level 1 は `delharc` が拡張ヘッダー分を引いた後の `compressed_size` を `Take` に渡すので同じ）。
-  `end_of_walk` は取り消しの検査も兼ねた**走査の終端の唯一の合流点**で、否定側の答え（一覧の
-  完了・`exists` の `Ok(false)`・`read_entry` の「見つからない」）の直前にだけ置く。見つかった側
-  （`exists_in` の `Ok(true)`・`read_entry_in` の本文読み）は通さない——一致したヘッダーが読めた
-  ことが前の本文が揃っていた証拠で、切れた書庫でも切断より前に在るエントリの `exists` は
-  `Ok(true)`（一致したエントリ自身の本文が切れていても「在る」。`read_entry` が同じエントリを
-  読んで初めて `ArchiveError`）。
-  **検出できない限界**: 本文の終端ちょうどで切れた（終端バイト `0x00` だけ欠けた）書庫は、
-  終端マーカーを書かない正常な書庫と区別できない（`delharc` も EOF を終端と読む）。ヘッダーの
-  途中で切れた形は `delharc` の `UnexpectedEof` 合成で先に `ArchiveError` になる（上の #2149）。
-- **`exists` は一致した時点で読むのをやめる（#2160）**: tar の `exists_in` と同形の `exists_in` が
-  ファイル一致またはディレクトリ接頭辞一致（暗黙ディレクトリは `starts_with("subdir/")` で走査中に
-  決まる）で `Ok(true)` を返し、一致したエントリの本文も次のヘッダーも読まない
-  （`exists_stops_reading_at_the_first_match` が消費バイト数の等式で固定）。#2159 までは
-  `list_all_entries` で末尾まで走査してから `any` で探していたので、1 件目で一致しても書庫全体を
-  読み、NAS 上の大きな lzh でタブ復元・タグ掃除・Undo の存在確認が一覧と同じコストだった。
-  `list_directory` は全件が要るので引き続き `list_all_entries`。
+- **Supported extensions**: `.lzh`, `.lha`
+- **Dependency crate**: `delharc` (with the `lhx` feature enabled)
+- **Notes**: The LZH / LHA format. It can contain multiple entries.
+  Along with ZIP, it is a **provider that takes an encoding**, and the same `Arc<ArchiveEncoding>` as ZIP is passed to `LzhArchiveProvider::new(encoding)` (#1633).
+  The LZH header has nothing equivalent to ZIP's UTF-8 flag, and the character encoding of entry names can only be given from outside, so
+  `uses_filename_code_page()` is `true`.
+  **The default is CP932 (`LZH_DEFAULT_CODE_PAGE`), not the setting `zip_filename_encoding`**, and
+  `filename_code_page_default()` declares it. Almost all LZH archives in existence are made by tools in the Japanese-speaking world, and CP932 is right even if the viewer's ACP is 1252. The priority order is
+  **per-archive override → the format's default → the setting** (`ArchiveEncoding::code_page_for_format`).
+  The decoding itself and the **lead-byte ranges** share `infrastructure/code_page.rs`. Because path separators are searched for on the byte string
+  before decoding, which bytes are lead bytes of a two-byte character is taken from
+  `GetCPInfo` so that it follows the code page (CP932 is `0x81–0x9F` / `0xE0–0xFC`, and
+  GBK / UHC / Big5 are `0x81–0xFE`). If this were fixed, a name containing a character whose second byte is `0x5C` / `0x2F` would have its path split wrongly.
+  Extraction and creation are unsupported (it is not in `ArchiveFormat`), so the specification takes effect only on the display of the listing.
+- **The reader is `ArchiveSource` (#2149)**: instead of `delharc::parse_file`, `open_lzh_with` opens with
+  `LhaDecodeReader::default()` + `begin_new(source)` (the same `LhaHeader::read` as `new` + building the
+  decoder. The reason it is not `new` is in the next item). Failures are classified by looking at the reader's record first (`lzh_failure_or_io`, a delegation to
+  `failure_or_io` the same as `tar_failure_or_io`). **It does not sort by the variant `LhaError::Io`**
+  — when an archive is cut off partway, `delharc` synthesizes EOF itself into `LhaError::Io(UnexpectedEof)` (`stub_io::read_exact` / `bitstream`), so
+  an `Io` without a reader record is on the archive side (`ArchiveError`).
+  The body read (`read_prefix`) also has `std::io::Read for LhaDecodeReader` fold `LhaError` into an `io::Error` and
+  return it, so an `AppError::Io` is turned back into `ArchiveError` depending on the presence of a record (`lzh_read_failure_or_io`).
+  A file that is not lzh or an archive cut off partway is an `ArchiveError`, and an archive that cannot be opened is an `Io` with `raw_os_error`.
+- **An empty archive is opened as "0 entries" (#2161)**: an lzh consisting of only the terminator byte `0x00` really exists
+  — `lha a` of LHA for UNIX (`cmd_add` in `lhadd.c`) writes `write_archive_tail` (`putc(0x00)`) and creates an archive even if it could not read a single input
+  (`cmd_delete` treats `new_archive_size <= 1` as "empty" and deletes the archive, so 0 bytes and 1 byte are the same "empty"). `LhaHeader::read` returns `Ok(None)` whether the first
+  byte is `0x00` or EOF, and `LhaDecodeReader::new` turns that into
+  `HeaderParse("a header is missing")`, but `begin_new`, which reads the same way, returns `Ok(false)`.
+  `open_lzh_with` keeps this `bool` in `OpenedLzh::has_header`, and the scan loops (`entries_in` /
+  `exists_in` / `read_entry_in`) never run because of `while has_header` and pass only through `end_of_walk` (the cancellation check), so
+  `list_entries` gives `Ok(vec![])`, `exists(child)` gives `Ok(false)`, and `read_entry` gives
+  "not found" (the same as an empty zip archive). **It does not decide by matching the error string** — the meaning of `Ok(false)` is
+  the public API's specification, but the wording of a message can change between versions. **A 0-byte lzh is also an empty archive** (the same reading as `end_of_walk`
+  accepting EOF without a terminator byte as a normal end. They could be split by whether the reader's cumulative
+  `consumed` is 0 or 1, but there is no basis for splitting them). Garbage whose first byte is other than `0x00` is an `ArchiveError` as before
+  (`a_non_lzh_file_is_an_archive_error`).
+  **"Empty" can be said only when nothing follows the terminator marker (or EOF)** — `begin_new` returns `Ok(false)` if the first
+  byte is `0x00` no matter how many bytes follow, so answering "empty" as is would make a zero-padded `.lzh` in the middle of being copied (`CopyFile` first reserves the length of the destination, and the unwritten area
+  reads as 0) "certainly empty", i.e. the `Ok(false)` of `exists(child)` (the basis of "certainly absent" for tag cleanup / Undo)
+  (the same shape as "fall to absent when it cannot be told" that #2139 / #2162 squashed). Only when there was no header does `open_lzh_with`
+  probe the reader by 1 byte (`ensure_nothing_follows`; `into_inner` after `Ok(false)` returns the reader from `UnsupportedDecoder(take(0))`, so it does not panic), and if anything is returned, it is an
+  `ArchiveError` (`a_zero_filled_lzh_is_not_an_empty_archive`). The empty archive that `lha a` creates is exactly 1 byte
+  and 0 bytes is EOF, so the two canonical forms pass through this gate. **Garbage after a terminator byte in the middle of a body is not detected**
+  (delharc reads a `0x00` during the scan as a normal end, and `end_of_walk` looks only at "cumulative >= end of body") — for a zero-padded file in the middle of being copied, only the first few already-written entries are visible, and the rest
+  become "certainly absent". It is a hole from before #2161, and it could be closed by adding to `end_of_walk` a comparison of `ArchiveSource::metadata().len()` (the length of the open handle
+  itself) with "terminator byte position + 1" (not yet filed).
+- **Cancellation is checked at entry boundaries**: `next_file` is a sequential format that skips the body of the previous entry and then reads the next
+  header, so as with tar, `check_cancellation` is called at the start of each entry in the scan loops (`entries_in` / `exists_in` /
+  `read_entry_in`), and **after leaving the loop** it is checked by `end_of_walk` (which calls
+  `check_cancellation` internally; next item) (a token set while skipping the final body is invisible to the loop body, because
+  `next_file` returns `Ok(false)`. The same hole as #2109).
+- **An archive cut off partway through a body is detected by the reader's consumed byte count (#2159)**: `delharc`'s `next_file` only reads the
+  previous body to EOF with `discard_to_end` without looking at the remainder of the `Take`, and the following `LhaHeader::read` reads
+  EOF as `Ok(None)` = a normal end. Left as is, `list_entries` would return a partial listing up to the truncation point as
+  `Ok`, and `exists` would return everything after the truncation as `Ok(false)` ("certainly absent" = the basis for tag cleanup / Undo)
+  (the same shape as rar #2150). The reader is wrapped in `Counted`, which counts the bytes that `read` returned
+  (`open_lzh_with`; the four items the scan needs are in `OpenedLzh` = the decoder, the failure record, the cumulative byte count, and whether there is a first header),
+  the cumulative count right after reading each header + `header.compressed_size` is noted as "the end of the body"
+  (`body_end_of`), and in `end_of_walk` right after `next_file` returns `Ok(false)`, if the cumulative count has not
+  reached it, it is an `ArchiveError`. Unlike rar, **there is no extra I/O** (`LhaHeader::read` does `read_exact` of exactly the requested amount, and the decoder's `new` does not read ahead, so the equality holds for every level and compression method.
+  For level 1, `delharc` passes the `compressed_size` after subtracting the extension headers to `Take`, so it is the same).
+  `end_of_walk` is the **single merge point for the end of a scan**, which also serves as the cancellation check, and is placed only just before an answer on the negative side (completion of a listing,
+  the `Ok(false)` of `exists`, the "not found" of `read_entry`). It is not passed on the found side
+  (the `Ok(true)` of `exists_in`, the body read of `read_entry_in`) — being able to read the matching header
+  is the evidence that the previous body was all there, and in a cut-off archive, the `exists` of an entry before the cut is
+  `Ok(true)` (even if the matching entry's own body is cut, it "exists"; `ArchiveError` appears only when `read_entry` reads that same entry).
+  **Limits that cannot be detected**: an archive cut exactly at the end of a body (only the terminator byte `0x00` missing) cannot be told from a normal archive that does not write a
+  terminator marker (`delharc` also reads EOF as a terminator). The form cut partway through a header becomes an `ArchiveError` first through `delharc`'s synthesized `UnexpectedEof` (#2149 above).
+- **`exists` stops reading at the point of a match (#2160)**: `exists_in`, the same shape as tar's `exists_in`, returns `Ok(true)` on a file match or
+  a directory prefix match (an implicit directory is decided during the scan with `starts_with("subdir/")`), and reads neither the matching entry's body nor the next header
+  (`exists_stops_reading_at_the_first_match` pins it with an equality of consumed byte counts). Until #2159 it
+  scanned to the end with `list_all_entries` and then searched with `any`, so even a match on the first entry read the whole archive, and for a large lzh on a NAS the existence checks of tab restore, tag cleanup and Undo
+  cost the same as a listing.
+  `list_directory` needs all the entries, so it still uses `list_all_entries`.
 
 ---
 
-## 新しい圧縮形式を追加する手順
+## Steps to add a new compression format
 
-例として `.xar` 形式を追加する場合を示す。
+As an example, we show adding the `.xar` format.
 
-### 1. プロバイダーファイルを作成する
+### 1. Create the provider file
 
-`src/infrastructure/xar_provider.rs` を新規作成する。
+Create `src/infrastructure/xar_provider.rs`.
 
 ```rust
 use crate::domain::archive_provider::{ArchiveEntry, ArchiveProvider, read_prefix};
@@ -928,12 +886,12 @@ use std::sync::atomic::AtomicBool;
 
 pub struct XarArchiveProvider;
 
-/// `xar` の失敗を `ArchiveError` へ落とす（`failure_or_io` の `classify`）。
+/// Drops a `xar` failure into `ArchiveError` (the `classify` of `failure_or_io`).
 fn archive_error(e: xar::Error) -> AppError {
     AppError::ArchiveError(e.to_string().into())
 }
 
-/// 書庫を開く。読み口は `ArchiveSource`、失敗の記録（`SourceFailure`）も呼び出し元へ返す。
+/// Opens the archive. The reader is `ArchiveSource`, and the failure record (`SourceFailure`) is also returned to the caller.
 fn open_archive<'a>(
     archive_path: &Path,
     cancel: Option<&'a AtomicBool>,
@@ -942,7 +900,7 @@ fn open_archive<'a>(
     open_archive_with(source)
 }
 
-/// 読み口を受け取る側。テストは失敗を差し込んだ読み口（`testing::Script`）をここへ渡す。
+/// The side that receives a reader. A test passes a reader with an injected failure (`testing::Script`) here.
 fn open_archive_with<'a, O: SourceOpener>(
     source: ArchiveSource<'a, O>,
 ) -> Result<(xar::Archive<ArchiveSource<'a, O>>, SourceFailure), AppError> {
@@ -962,8 +920,8 @@ impl ArchiveProvider for XarArchiveProvider {
         cancel: Option<&AtomicBool>,
     ) -> Result<Vec<ArchiveEntry>, AppError> {
         let (archive, failure) = open_archive(archive_path, cancel)?;
-        // TODO: archive を走査して ArchiveEntry を組み立てる。エントリごとの読み取りの失敗も
-        //       `failure_or_io(&failure, e, archive_error)` を通す（開けた後も記録は要る）。
+        // TODO: scan the archive and build ArchiveEntry values. A failure to read each entry also goes through
+        //       `failure_or_io(&failure, e, archive_error)` (the record is needed even after opening).
         todo!()
     }
 
@@ -973,7 +931,7 @@ impl ArchiveProvider for XarArchiveProvider {
         internal_path: &Path,
         cancel: Option<&AtomicBool>,
     ) -> Result<Vec<ArchiveEntry>, AppError> {
-        // TODO: internal_path 直下のエントリのみ返す
+        // TODO: return only the entries directly under internal_path
         todo!()
     }
 
@@ -983,7 +941,7 @@ impl ArchiveProvider for XarArchiveProvider {
         entry_path: &Path,
         cancel: Option<&AtomicBool>,
     ) -> Result<bool, AppError> {
-        // TODO: エントリの存在確認。ルートは開かずに Ok(true)、読めなかったら Err（Ok(false) に畳まない）
+        // TODO: check that the entry exists. The root returns Ok(true) without opening; if it could not be read, return Err (do not fold it into Ok(false))
         todo!()
     }
 
@@ -993,7 +951,7 @@ impl ArchiveProvider for XarArchiveProvider {
         entry_path: &Path,
         cancel: Option<&AtomicBool>,
     ) -> Result<Vec<u8>, AppError> {
-        // TODO: エントリ内容の読み取り（ビューアー表示・ネストアーカイブ展開に使用）
+        // TODO: read the entry contents (used for the viewer display and for extracting a nested archive)
         todo!()
     }
 
@@ -1005,93 +963,86 @@ impl ArchiveProvider for XarArchiveProvider {
         cancel: Option<&AtomicBool>,
     ) -> Result<Vec<u8>, AppError> {
         let (mut archive, failure) = open_archive(archive_path, cancel)?;
-        // TODO: archive から entry_path の Read（xar クレートのエントリ型）を取る。
-        //       取れるなら `read_prefix(reader, limit)` に渡すだけでよく、結果は既に AppError
-        //       なので `io_or_recorded` で読み口の記録を先に見る:
+        // TODO: get the Read for entry_path (the xar crate's entry type) from archive.
+        //       If you can get it, just pass it to `read_prefix(reader, limit)`; the result is already
+        //       an AppError, so look at the reader's record first with `io_or_recorded`:
         //       io_or_recorded(&failure, read_prefix(reader, limit))
         todo!()
     }
 }
 ```
 
-**書庫は `ArchiveSource::open` で開き、失敗は `SourceFailure` を先に見て分類する。** 上の例の
-`open_archive` / `open_archive_with` / `archive_error` がその型で、`std::fs::File` を直接クレートへ
-渡してはいけない理由と、開けた後のエントリ読み取り・「壊れた 1 件を飛ばす」箇所での扱いは前述の
-[書庫ファイルの読み口](#書庫ファイルの読み口archivesource) にある。
+**Open the archive with `ArchiveSource::open`, and classify failures by looking at `SourceFailure` first.** `open_archive` / `open_archive_with` / `archive_error` in the example above are that pattern. The reason you must not pass `std::fs::File` directly to the crate, and how to handle reading entries after opening and the places that "skip one corrupt item", are in the
+[Reading archive files](#reading-archive-files-archivesource) section above.
 
-**`cancel` は読み口へそのまま渡す（#2090）**。`ArchiveSource::open(archive_path, cancel)` に
-渡すと、NAS の一過性エラーからの再開待ちを止められる。`Some` で来るのは一覧
-（`ArchiveFileSystem::list_directory`）と、`FileSystem::open_read_bounded` 経由の `read_entry_bounded`
-のうちトークンを持つ呼び出し元——内容検索（`SearchFileSystem::walk`）と重複検索の先頭ハッシュ
-（`DuplicateScanJob::hash_file`）——と、サムネイルの一括読み（`FileSystem::read_many_bounded` →
-`ArchiveProvider::read_entries_bounded`、#2636）である（#2108）。`exists` / `get_item` / `read_entry`（無制限の
-`open_read`）は `FileSystem` 側にトークンの口が無く、プレビュー・ネスト進入（UI スレッド）・
-リンク解決は口があっても出所にトークンが無いため `None` で来る。
-位置指定で読める形式（zip の中央ディレクトリ、7z / cab のヘッダー、iso のディレクトリレコード、
-単体圧縮のヘッダー・フッター）では、provider 側でトークンを見て自前で中断する必要はない。
+**Pass `cancel` to the reader as is (#2090).** Passing it to `ArchiveSource::open(archive_path, cancel)`
+lets it stop the wait for resumption after a transient NAS error. What arrives as `Some` is the listing
+(`ArchiveFileSystem::list_directory`), those callers that hold a token among the `read_entry_bounded` calls via `FileSystem::open_read_bounded`
+— content search (`SearchFileSystem::walk`) and the leading hash of duplicate search
+(`DuplicateScanJob::hash_file`) — and the bulk read of thumbnails (`FileSystem::read_many_bounded` →
+`ArchiveProvider::read_entries_bounded`, #2636) (#2108). `exists` / `get_item` / `read_entry` (the unbounded
+`open_read`) arrive as `None`, because the `FileSystem` side has no slot for a token, and the preview, entering a nested archive (UI thread), and
+link resolution have no token at the origin even if there were a slot.
+For formats that can be read by position (zip's central directory, the headers of 7z / cab, iso's directory records, and
+the header and footer of single-file compression), the provider does not need to look at the token and abort on its own.
 
-**ストリームを末尾まで読み切る逐次形式だけは、エントリ境界で自分でも見る（#2109）**。tar 系は
-次のエントリへ進むために前のエントリの本文を読み飛ばす（＝外側の復号器を通す）ので、一覧だけでも
-全量を復号する。読み口のトークンは一過性エラーからの再開待ちにしか効かず、読み口が失敗しない限り
-キャンセルは届かないため、`TarArchiveProvider` の走査ループ（`*_in`）は各エントリの先頭で
-`transfer_utils::check_cancellation(cancel)?` を呼んで `AppError::OperationCancelled` で抜ける
-（`exists` も同じく `Err(OperationCancelled)`、#2127）。lzh も同じ逐次形式（`next_file` が前の本文を
-読み飛ばす）なので、`LzhArchiveProvider` の `entries_in` / `exists_in` / `read_entry_in` が同じ形で見る（#2149 / #2160）。粒度はエントリ 1 件で、巨大な 1 件の
-本文を読み飛ばしている途中では止まらない。合流点 `ArchiveFileSystem::list_directory` は provider の `Err` をトークン
-確認のうえ `OperationCancelled` に畳むので、provider が直接この型を返しても同じに乗る。
+**Only the sequential formats that read the stream to the end also look for themselves at entry boundaries (#2109).** tar families
+skip over the body of the previous entry (= pass it through the outer decoder) to advance to the next entry, so even a listing alone
+decodes everything. The reader's token only takes effect on the wait for resumption after a transient error, and unless the reader fails
+a cancel never arrives, so the scan loops of `TarArchiveProvider` (`*_in`) call
+`transfer_utils::check_cancellation(cancel)?` at the start of each entry and leave with `AppError::OperationCancelled`
+(`exists` likewise gives `Err(OperationCancelled)`, #2127). lzh is the same sequential format (`next_file` skips over the previous body), so `LzhArchiveProvider`'s `entries_in` / `exists_in` / `read_entry_in` look in the same way (#2149 / #2160). The granularity is one entry, and it does not stop while skipping over the body of one huge
+entry. The merge point `ArchiveFileSystem::list_directory` folds the provider's `Err` into `OperationCancelled` after checking the token, so even if a provider returns this type directly it rides along the same.
 
-**`read_entry_bounded` は必ず実装する（#1091 / #1094）**。プレビュー・リンクファイル解決・
-内容検索は「先頭 N バイトだけ」を、ネストしたアーカイブへの進入は「上限までの全量」を
-この入口から取る。一方 `read_entry` は上限を持たず、高圧縮率のエントリで大量の
-メモリを消費させられる。ヘッダーの申告サイズによる事前ガードは成立しない（zip は申告を見ずに
-読み切り、単体圧縮の列挙サイズは `0` や 2^32 の剰余）ため、**展開量そのもの**を抑える必要がある。
-トレイトの既定実装はエラーを返すだけで `read_entry` へはフォールバックしない（bounded 化を
-忘れた provider が黙って防御を無効化しないため）ので、実装しないとそれらの機能がこの形式で
-使えなくなる。
+**Always implement `read_entry_bounded` (#1091 / #1094).** The preview, link file resolution and
+content search take "only the first N bytes" from this entry point, and entering a nested archive takes "everything up to the limit". `read_entry`, on the other hand, has no limit and
+lets an entry with a high compression ratio consume a large amount of memory. A pre-guard by the size declared in the header does not hold (zip reads to the end without looking at the declaration,
+and the enumerated size of single-file compression is `0` or modulo 2^32), so you must limit **the amount of decompression itself**.
+The trait's default implementation only returns an error and does not fall back to `read_entry` (so that a provider that forgot to implement bounded does not silently disable
+the defense), so if you do not implement it, those features cannot be used with this format.
 
-実装の型は 3 つ:
+There are three types of implementation:
 
-| 形式 | 実装 |
+| Format | Implementation |
 | --- | --- |
-| エントリの `Read` が取れる（zip / gz 系 / tar / lzh / cab / 単体圧縮） | `read_prefix(reader, limit)` に渡す |
-| エントリの先頭 `limit` バイトだけを自前で読める（iso） | ISO 9660 は `read_entry_prefix` が extent を辿って `min(申告サイズ, limit)` ぶんだけ確保して読み、UDF（`iso_provider/udf.rs`、#1856）も `limit` までを返す。`ArchiveEntryTooLarge` は返さない |
-| エントリを逐次コールバックで受け取る（7z の `BlockDecoder::for_each_entries`） | 対象の `Read` から `take(limit)` して打ち切る。ソリッドなら先行エントリは `io::sink()` へ捨てて位置を合わせる。要るブロックだけを復号する（[SevenZArchiveProvider](#sevenzarchiveprovider)） |
-| 一括でしか読めない（rar） | 申告サイズで事前に判定する。**ただしその申告がライブラリ側で強制されることを確認すること**（libunrar は出力を申告値でクランプする）。先頭だけを返せないなら `AppError::ArchiveEntryTooLarge` を返す（#1094。汎用の `ArchiveError` に混ぜると呼び出し側が「上限超過」を破損等と区別できず、用途ごとの文言へ変換できない） |
+| A `Read` for the entry can be obtained (zip / gz families / tar / lzh / cab / single-file compression) | Pass it to `read_prefix(reader, limit)` |
+| It can read only the first `limit` bytes of the entry by itself (iso) | For ISO 9660, `read_entry_prefix` follows the extent and allocates and reads only `min(declared size, limit)`, and UDF (`iso_provider/udf.rs`, #1856) also returns up to `limit`. It does not return `ArchiveEntryTooLarge` |
+| Entries are received sequentially through a callback (7z's `BlockDecoder::for_each_entries`) | Cut off by `take(limit)` from the target `Read`. For a solid archive, preceding entries are discarded into `io::sink()` to align the position. Decode only the needed blocks ([SevenZArchiveProvider](#sevenzarchiveprovider)) |
+| It can only be read all at once (rar) | Decide in advance by the declared size. **However, confirm that the declaration is enforced on the library side** (libunrar clamps the output to the declared value). If it cannot return only the beginning, return `AppError::ArchiveEntryTooLarge` (#1094. If mixed into the generic `ArchiveError`, the caller cannot distinguish "over the limit" from corruption and the like, and cannot convert it to wording per use) |
 
-**複数エントリの一括読み `read_entries_bounded`（#2636）。** 既定実装は `read_entry_bounded` の繰り返しで、
-非ソリッド形式はこれで足りる。**ソリッド形式は上書きして書庫を 1 パスで読むこと**——1 件ずつ先頭から
-復号し直すと N 件で O(N²) になる（#1445 の実測で可視 34 件に 93 秒）。各添字にちょうど 1 回届けるのが
-契約。書庫全体の失敗（開けない・読み口の失敗・取り消し）は未着の全添字へ同じ分類で届けるが、
-1 ブロックの破損はそのブロックの要求にだけ届けて次のブロックへ進む（非ソリッドは 1 エントリ 1 ブロック
-なので、壊れた 1 件で他の件を落とさない）。上書きしているのは 7z と rar（#2640）。未着の添字へ失敗を
-配る補助 `fail_undelivered` は `domain::archive_provider` にあり、両者が共有する。
+**Bulk reading of multiple entries, `read_entries_bounded` (#2636).** The default implementation is a repetition of `read_entry_bounded`,
+which is enough for non-solid formats. **For solid formats, override it and read the archive in one pass** — decoding again from the start for each item
+becomes O(N²) for N items (measured in #1445: 93 seconds for 34 visible items). The contract is to deliver to each index exactly once. A failure of the whole archive (cannot open, a failure of the reader, cancellation) is delivered to all indexes not yet delivered with the same classification,
+while the corruption of one block is delivered only to the requests of that block and it moves on to the next block (non-solid has one block per entry,
+so one corrupt item does not take down the others). The ones that override it are 7z and rar (#2640). The helper `fail_undelivered`, which
+distributes a failure to the undelivered indexes, is in `domain::archive_provider`, shared by both.
 
-**`list_directory` の実装パターン（他プロバイダーと共通）:**
+**The implementation pattern of `list_directory` (common to the other providers):**
 
-1. `list_entries` で全エントリを取得する。
-2. `internal_path` に一致する直下エントリのみに絞り込む。
-3. `HashSet` で重複排除（暗黙的ディレクトリ）する。
-4. ディレクトリ優先・名前順でソートして返す。
+1. Get all the entries with `list_entries`.
+2. Narrow them down to the direct children that match `internal_path`.
+3. Deduplicate with a `HashSet` (implicit directories).
+4. Sort with directories first and then by name, and return.
 
-`ZipArchiveProvider` や `TarArchiveProvider` の実装を参照のこと。
+See the implementations of `ZipArchiveProvider` and `TarArchiveProvider`.
 
-### 2. モジュールを登録する
+### 2. Register the module
 
-`src/infrastructure.rs` に追加する:
+Add it to `src/infrastructure.rs`:
 
 ```rust
 pub mod xar_provider;
 ```
 
-### 3. プロバイダーを登録する
+### 3. Register the provider
 
-プロバイダーのリストは `src/infrastructure/archive_wiring.rs` の `archive_wiring()` が組む
-（#1972。本番とテストが同じ関数を通る）。`src/main.rs` はそれを呼ぶだけで、戻りの一覧は
-`SharedServices::new` へ渡り、`build_scheme_providers` 経由で `ArchiveSchemeProvider` に届く。
-`archive_wiring()` の `vec!` に追加する:
+The provider list is built by `archive_wiring()` in `src/infrastructure/archive_wiring.rs`
+(#1972; production and tests go through the same function). `src/main.rs` only calls it, and the returned list is passed to
+`SharedServices::new` and reaches `ArchiveSchemeProvider` via `build_scheme_providers`.
+Add to the `vec!` of `archive_wiring()`:
 
 ```rust
-// src/infrastructure/archive_wiring.rs（archive_wiring() の中）
+// src/infrastructure/archive_wiring.rs (inside archive_wiring())
 use crate::infrastructure::xar_provider::XarArchiveProvider;
 
 let providers: Vec<Arc<dyn ArchiveProvider>> = vec![
@@ -1106,49 +1057,49 @@ let providers: Vec<Arc<dyn ArchiveProvider>> = vec![
     Arc::new(CabArchiveProvider),
     Arc::new(IsoArchiveProvider),
     Arc::new(LzhArchiveProvider::new(encoding)),
-    Arc::new(XarArchiveProvider), // 追加
+    Arc::new(XarArchiveProvider), // added
 ];
 ```
 
-プロバイダーは `supports()` が真を返した**先頭のもの**が選ばれる。`TarArchiveProvider` のように
-複合拡張子を扱うプロバイダーと、`GzArchiveProvider` のように単体拡張子を扱うプロバイダーが
-競合する場合は、`supports()` の側で除外条件を書いて排他にする（現行の順序に依存しない）。
+The **first** provider whose `supports()` returns true is selected. When a provider that handles
+compound extensions, such as `TarArchiveProvider`, conflicts with one that handles simple extensions, such as `GzArchiveProvider`,
+write an exclusion condition on the `supports()` side to make them mutually exclusive (so it does not depend on the current order).
 
-### 4. ファイルタイプ判定に拡張子を追加する（必須）
+### 4. Add the extension to file type detection (required)
 
-**この手順を省略すると、Enter キーを押してもアーカイブとして認識されず、OS の関連付けダイアログが開く。**
+**If you skip this step, pressing the Enter key does not recognize it as an archive, and the OS file association dialog opens.**
 
-`src/domain/archive_provider.rs` の `is_archive_extension()` 関数に拡張子を追加する（物理ファイルシステムとアーカイブ内エントリの双方がこの関数を共有して `FileType::Archive` 判定を行う）:
+Add the extension to the `is_archive_extension()` function in `src/domain/archive_provider.rs` (both the physical file system and the entries inside archives share this function to decide `FileType::Archive`):
 
 ```rust
 pub fn is_archive_extension(name: &str) -> bool {
     let lower = name.to_lowercase();
     lower.ends_with(".zip")
-        // ... 既存の拡張子 ...
-        || lower.ends_with(".xar")  // 追加
+        // ... existing extensions ...
+        || lower.ends_with(".xar")  // added
 }
 ```
 
-この関数は「アーカイブ拡張子か否か」の `bool` を返すだけで、**どの拡張子でマッチしたかは区別しない**。
-`||` の連鎖なので**記述順は判定結果に影響しない**（実際、既存の実装では `.tar` が `.tar.gz` より前にある）。
+This function only returns a `bool` for "is it an archive extension or not", and **does not distinguish which extension matched**.
+It is a chain of `||`, so **the order of writing does not affect the result** (in fact, in the existing implementation `.tar` comes before `.tar.gz`).
 
-複合拡張子（`.tar.xar` など）は、後半が単体としても列挙されていれば（この例なら `.xar`）
-追加不要で、単体非対応の場合のみ明示的に列挙する。どのプロバイダーが担当するかの排他は
-この関数ではなく、各プロバイダーの `supports()` オーバーライドで決まる
-（`TarArchiveProvider` が複合拡張子を拾い、`GzArchiveProvider` 等が `.tar.*` を除外する）。
+A compound extension (such as `.tar.xar`) needs no addition if its latter half is enumerated on its own (`.xar` in this example), and
+only if the simple one is unsupported is it enumerated explicitly. Which provider is responsible is decided not by this function but by
+each provider's `supports()` override
+(`TarArchiveProvider` picks up compound extensions, and `GzArchiveProvider` and the like exclude `.tar.*`).
 
-### 5. Cargo.toml に依存クレートを追加する
+### 5. Add the dependency crate to Cargo.toml
 
 ```toml
 [dependencies]
-xar = "x.y.z"  # 実際の xar クレート名・バージョンに合わせる
+xar = "x.y.z"  # match the actual xar crate name and version
 ```
 
-### 6. テストを書く
+### 6. Write tests
 
-#### ユニットテスト（プロバイダーファイル内）
+#### Unit tests (inside the provider file)
 
-`src/infrastructure/xar_provider.rs` の `#[cfg(test)]` ブロックに追加する:
+Add to the `#[cfg(test)]` block of `src/infrastructure/xar_provider.rs`:
 
 ```rust
 #[cfg(test)]
@@ -1165,7 +1116,7 @@ mod tests {
 
     #[test]
     fn test_xar_provider_integration() {
-        // テストフィクスチャを使う
+        // Use a test fixture
         let provider = XarArchiveProvider;
         let entries = provider.list_entries(&fixture_path("test.xar"), None).unwrap();
         assert!(!entries.is_empty());
@@ -1173,94 +1124,93 @@ mod tests {
 }
 ```
 
-フィクスチャは相対パスではなく `env!("CARGO_MANIFEST_DIR")` 起点で組み立てること
-（カレントディレクトリに依存しない）。`RarArchiveProvider` のテストを参照。
+Build the fixture path from `env!("CARGO_MANIFEST_DIR")`, not a relative path
+(so it does not depend on the current directory). See the tests of `RarArchiveProvider`.
 
-**読み口を差し替えたテストを 2 本置く**（「再開し切れなければ `Io` で返る」「一過性の 1 回なら
-再開して読める」）。書庫のバイト列を `archive_source::testing::Script` に渡し、
-`schedule_read_failure` で失敗を予定してから `ArchiveSource::with_opener(script, Duration::ZERO, None)`
-で読み口にして `open_archive_with` へ渡す。手本と落ちる条件は前述の
-[書庫ファイルの読み口](#書庫ファイルの読み口archivesource) の表。
+**Place two tests that swap the reader** ("if it cannot be resumed to the end, it returns `Io`" and "a single transient failure is resumed and
+the read succeeds"). Pass the bytes of the archive to `archive_source::testing::Script`, schedule a failure with
+`schedule_read_failure`, then make it a reader with `ArchiveSource::with_opener(script, Duration::ZERO, None)`
+and pass it to `open_archive_with`. The model and the conditions under which they fail are in the table in
+[Reading archive files](#reading-archive-files-archivesource) above.
 
-#### テストフィクスチャの用意
+#### Preparing test fixtures
 
-依存クレートで書き出せる形式（ZIP / 7z / tar 系 / gz / xz / zst / lz4）は、テスト内で
-`tempfile::tempdir()` にアーカイブを生成する方式を採る。リポジトリにバイナリを置かずに済み、
-期待値もテストから読める。新しい形式もこちらを優先すること。
+For formats that the dependency crate can write (ZIP / 7z / tar families / gz / xz / zst / lz4), we adopt the approach of generating the archive in
+`tempfile::tempdir()` inside the test. This avoids putting binaries in the repository,
+and the expected values can be read from the test. Prefer this for new formats too.
 
-生成できない（または生成が煩雑な）形式だけ、実ファイルを `tests/fixtures/` に置く。
-現在フィクスチャを持つのは以下の 3 形式（`.iso` は UDF 用の 2 本を含む）:
+Only for formats that cannot be generated (or are cumbersome to generate), place real files in `tests/fixtures/`.
+The formats that currently have fixtures are the following three (`.iso` includes the two for UDF):
 
 ```
-tests/fixtures/test.rar            # 基本的なファイル・ディレクトリ構成（RAR4）
-tests/fixtures/implicit_dirs.rar   # 暗黙的ディレクトリを含む構成（RAR4）
-tests/fixtures/rar5_single.rar     # RAR5・1 エントリ（unrar クレート同梱 data/solid.rar の複製、#2150）
-tests/fixtures/rar5_encrypted_headers.rar  # RAR5・ヘッダー暗号化・鍵 password（同 data/comment-hpw-password.rar の複製、#2151）
-tests/fixtures/rar4_encrypted_files.rar    # RAR4・中身のみ暗号化・鍵 unrar（同 data/crypted.rar の複製、#2151）
-tests/fixtures/rar5_solid_multi.rar  # RAR5・ソリッド・4 エントリ（libarchive の test_read_format_rar5_multiple_files_solid.rar.uu を uudecode、BSD-2-Clause、#2640）
-tests/fixtures/rar4_solid.rar        # RAR4・ソリッド・2 エントリ（rarfile の test/files/rar3-solid.rar、ISC、#2640）
+tests/fixtures/test.rar            # A basic file and directory layout (RAR4)
+tests/fixtures/implicit_dirs.rar   # A layout containing implicit directories (RAR4)
+tests/fixtures/rar5_single.rar     # RAR5, 1 entry (a copy of data/solid.rar bundled with the unrar crate, #2150)
+tests/fixtures/rar5_encrypted_headers.rar  # RAR5, header-encrypted, key password (a copy of data/comment-hpw-password.rar in the same, #2151)
+tests/fixtures/rar4_encrypted_files.rar    # RAR4, contents only encrypted, key unrar (a copy of data/crypted.rar in the same, #2151)
+tests/fixtures/rar5_solid_multi.rar  # RAR5, solid, 4 entries (uudecoded from libarchive's test_read_format_rar5_multiple_files_solid.rar.uu, BSD-2-Clause, #2640)
+tests/fixtures/rar4_solid.rar        # RAR4, solid, 2 entries (rarfile's test/files/rar3-solid.rar, ISC, #2640)
 tests/fixtures/test.lzh
 tests/fixtures/test.iso
-tests/fixtures/udf_only.iso        # UDF のみ（#1856）
-tests/fixtures/udf_iso9660.iso     # UDF と ISO 9660 の両方（#1856）
+tests/fixtures/udf_only.iso        # UDF only (#1856)
+tests/fixtures/udf_iso9660.iso     # Both UDF and ISO 9660 (#1856)
 ```
 
-既存の生成ヘルパーは `src/infrastructure/sevenz_provider.rs` の `make_test_7z` と
-`tests/archive_filesystem_test.rs` の `make_test_zip` / `make_inner_tar_gz` を参照のこと。
-`.iso` は上の一覧に実ファイルがあるが、Joliet の検証だけは
-`src/infrastructure/iso_provider.rs` の `build_iso` が `hadris-iso` の書き出しでその場から
-作る——**2 つの ISO の違いがエスケープシーケンス欄の埋め方 1 バイト列だけ**という対照は、
-実ファイルを 2 つ置くより生成して 1 か所を書き換えるほうが読める。
+For the existing generation helpers, see `make_test_7z` in `src/infrastructure/sevenz_provider.rs` and
+`make_test_zip` / `make_inner_tar_gz` in `tests/archive_filesystem_test.rs`.
+`.iso` has real files in the list above, but only the Joliet verification is
+made on the spot by `build_iso` in `src/infrastructure/iso_provider.rs` using `hadris-iso`'s writer
+— for the contrast that **the difference between the two ISOs is only one byte string, the padding of the escape sequence field**,
+generating them and rewriting one place is easier to read than placing two real files.
 
-#### 統合テスト（任意）
+#### Integration tests (optional)
 
-`tests/archive_filesystem_test.rs` に `ArchiveFileSystem` との組み合わせテストを追加できる。
+You can add tests of the combination with `ArchiveFileSystem` to `tests/archive_filesystem_test.rs`.
 
-### 7. 動作確認
+### 7. Verify
 
 ```bash
 cargo check
-cargo test xar       # 新しいテストのみ実行
+cargo test xar       # Run only the new tests
 cargo clippy --all-targets -- -D warnings
 ```
 
 ---
 
-## パス正規化のルール
+## Path normalization rules
 
-各プロバイダーで共通して守るべきパス規則:
+The path rules that every provider must follow:
 
-| 規則 | 詳細 |
+| Rule | Details |
 |------|------|
-| 区切り文字 | アーカイブ内パスは常に `/` を使用する（`\` を `/` に変換する） |
-| 末尾スラッシュ | `list_directory` に渡すパスから末尾 `/` を除去してから比較する |
-| ルート | 空文字列または `"."` がルートを表す |
-| 暗黙的ディレクトリ | ファイルパスから親ディレクトリを推定し、`is_dir: true` のエントリとして返す |
-| 重複排除 | `HashSet<String>` で同じ名前のエントリが重複しないようにする |
+| Separator | Paths inside an archive always use `/` (convert `\` to `/`) |
+| Trailing slash | Strip the trailing `/` from the path passed to `list_directory` before comparing |
+| Root | An empty string or `"."` represents the root |
+| Implicit directories | Infer parent directories from file paths and return them as entries with `is_dir: true` |
+| Deduplication | Use a `HashSet<String>` so that entries with the same name are not duplicated |
 
-## 更新日時のルール
+## Timestamp rules
 
-`ArchiveEntry::last_modified` は `SystemTime`（UTC 基準の一時点）である。格納形式が持つ日時の
-基準に応じて変換方法を選ぶ:
+`ArchiveEntry::last_modified` is a `SystemTime` (a point in time based on UTC). Choose the conversion method according to the
+reference of the timestamps the storage format has:
 
-| 元データ | 例 | 変換 |
+| Source data | Examples | Conversion |
 |------|------|------|
-| **MS-DOS 形式**（タイムゾーン情報を持たない現地時刻） | ZIP / RAR / CAB / LZH(level 0/1) | `infrastructure::dos_time` のヘルパーを使い、**現地時刻として**解釈する |
-| UTC 基準 | 7z(Windows FILETIME) / tar・gz(Unix エポック秒) / LZH(level 2/3) | そのまま `SystemTime` へ |
-| オフセット付き | ISO 9660（GMT オフセットフィールド） | オフセットを適用してから `SystemTime` へ |
-| 日時を持たない | xz / zst / lz4 / bz2 | `std::fs::metadata` から取得 |
+| **MS-DOS format** (local time with no time zone information) | ZIP / RAR / CAB / LZH (level 0/1) | Use the helpers in `infrastructure::dos_time` and interpret it **as local time** |
+| UTC-based | 7z (Windows FILETIME) / tar and gz (Unix epoch seconds) / LZH (level 2/3) | Straight into `SystemTime` |
+| With an offset | ISO 9660 (GMT offset field) | Apply the offset and then convert to `SystemTime` |
+| No timestamp | xz / zst / lz4 / bz2 | Get it from `std::fs::metadata` |
 
-MS-DOS 形式を UTC とみなすと、表示側 (`item_model`) が `DateTime<Local>` へ再変換する分だけ
-タイムゾーンオフセットぶん進んで見える（#1154）。DST の折り返し規約も `dos_time` に集約して
-あるので、新しいプロバイダーで同じ変換を書き起こさないこと。
+If you treat the MS-DOS format as UTC, the display side (`item_model`) reconverts it to `DateTime<Local>`, so it looks advanced by
+the time zone offset (#1154). The DST fold convention is also consolidated in `dos_time`, so do not write the same conversion afresh in a new provider.
 
-回帰テストは CI が単一タイムゾーンでしか回らないことを踏まえ、「UTC で何時か」ではなく
-**「入力の壁時計 == `DateTime<Local>` に戻した壁時計」**で検証する。
+Given that CI runs in only a single time zone, write regression tests to verify not "what time it is in UTC" but
+**"the wall clock of the input == the wall clock after converting back to `DateTime<Local>`"**.
 
-## テスト戦略
+## Testing strategy
 
-- **ユニットテスト**: 各プロバイダーファイル内の `#[cfg(test)]` ブロック。`tempfile::tempdir()` に生成したアーカイブ、または `tests/fixtures/` の実ファイルを使用する（上記「テストフィクスチャの用意」を参照）。
-- **統合テスト**: `tests/archive_filesystem_test.rs`。`ArchiveFileSystem` + プロバイダーの組み合わせ、ネストアーカイブを検証する。
-- **モック**: `src/tests/mocks/archive_mock.rs` の `MockArchiveProvider` / `MockFactory` はドメイン・アプリケーション層のテスト（`filesystem_router.rs` のスキーム解決テストなど）で使用する。
+- **Unit tests**: the `#[cfg(test)]` block in each provider file. Use archives generated in `tempfile::tempdir()` or the real files in `tests/fixtures/` (see "Preparing test fixtures" above).
+- **Integration tests**: `tests/archive_filesystem_test.rs`. They verify the combination of `ArchiveFileSystem` + providers, and nested archives.
+- **Mocks**: `MockArchiveProvider` / `MockFactory` in `src/tests/mocks/archive_mock.rs` are used in domain and application layer tests (such as the scheme resolution tests in `filesystem_router.rs`).
 
-CI は `windows-latest` のみで動作するため、Win32 API に依存しない純粋なアーカイブ操作のテストはすべてのプラットフォームで実行可能である。
+CI runs only on `windows-latest`, so tests of pure archive operations that do not depend on the Win32 API can run on all platforms.
