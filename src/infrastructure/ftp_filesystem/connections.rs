@@ -19,7 +19,9 @@ use crate::domain::file_system::FileSystem;
 use crate::infrastructure::cert_tofu::{
     CapturedCert, TrustedCertsStore, trust_record_is_shared_with_other_profile,
 };
-use crate::infrastructure::connection_filesystem::{ConnectionFileSystem, ConnectionPool};
+use crate::infrastructure::connection_filesystem::{
+    CachedFileSystem, ConnectionFileSystem, ConnectionPool, Registration,
+};
 use crate::infrastructure::ftp_filesystem::provider::FtpProvider;
 use crate::infrastructure::ftp_filesystem::repository::FtpConnectionRepository;
 use std::collections::HashMap;
@@ -65,7 +67,7 @@ pub struct FtpConnections {
     ///
     /// 値を `Arc<dyn FileSystem>` ではなく具象型で持つのは、切断（#1329）でプールの
     /// [`ConnectionFileSystem::disconnect`] を呼ぶため。型消去は取り出すときに行う。
-    cache: RwLock<HashMap<String, Arc<ConnectionFileSystem<FtpProvider>>>>,
+    cache: RwLock<HashMap<String, CachedFileSystem<ConnectionFileSystem<FtpProvider>>>>,
 }
 
 impl Default for FtpConnections {
@@ -174,14 +176,26 @@ impl FtpConnections {
             // 外しても古い資格情報で再起動後も自動再接続できてしまう（#1329 のレビュー指摘）。
             self.repository.delete_credential(&profile)?;
         }
+        let key = profile.credential_key();
+        let registration = Registration {
+            username: profile.username.clone(),
+            credential: Some(credential.clone()),
+        };
+        // 登録内容が変わったときだけ置き換えて旧を retire する（#2877）。同じなら既存を返す
+        // ——資格情報を変えない繋ぎ直しで、旧インスタンスを握る実行中のジョブを落とさないため。
+        if let Some((fs, existing)) = self.cache.read().unwrap().get(&key)
+            && *existing == registration
+        {
+            return Ok(fs.clone());
+        }
         let fs = self.build_fs(&profile, credential);
         let replaced = self
             .cache
             .write()
             .unwrap()
-            .insert(profile.credential_key(), fs.clone());
-        if let Some(old) = replaced {
-            // 同じエンドポイントの再登録（#2877）: 置き換えられた旧インスタンスは無効化する
+            .insert(key, (fs.clone(), registration));
+        if let Some((old, _)) = replaced {
+            // 変わった登録内容で置き換えられた旧インスタンスは無効化する
             // （古い資格情報で通信を続けさせない）。
             old.retire();
         }
@@ -207,7 +221,7 @@ impl FtpConnections {
         secure: bool,
     ) -> Result<Arc<dyn FileSystem>, AppError> {
         let key = endpoint_profile(host, port, "", secure).credential_key();
-        if let Some(fs) = self.cache.read().unwrap().get(&key) {
+        if let Some((fs, _)) = self.cache.read().unwrap().get(&key) {
             return Ok(fs.clone());
         }
         let scheme = scheme_str(secure);
@@ -227,8 +241,15 @@ impl FtpConnections {
                 "{scheme}://{host}:{port}"
             )));
         };
+        let registration = Registration {
+            username: profile.username.clone(),
+            credential: Some(credential.clone()),
+        };
         let fs = self.build_fs(&profile, credential);
-        self.cache.write().unwrap().insert(key, fs.clone());
+        self.cache
+            .write()
+            .unwrap()
+            .insert(key, (fs.clone(), registration));
         Ok(fs)
     }
 }
@@ -256,7 +277,7 @@ impl ConnectionRegistry for FtpConnections {
             .write()
             .unwrap()
             .remove(&profile.credential_key());
-        if let Some(fs) = removed {
+        if let Some((fs, _)) = removed {
             fs.retire();
         }
     }
@@ -401,6 +422,36 @@ mod tests {
                 Arc::as_ptr(&current) as *const ()
             ),
             "キャッシュ上の現行インスタンスは再登録で返った FS"
+        );
+    }
+
+    /// #2877: 資格情報もユーザー名も変えない繋ぎ直し（接続管理の編集で何も変えずに OK 等）は、
+    /// 配ったインスタンスを置き換えない——retire すると、それを握って実行中のジョブが次のファイルで
+    /// `FileSystemRetired` になって途中で落ちる。同一インスタンスであることだけを見る
+    /// （`get_item` は実接続を試みるので呼ばない）。
+    #[test]
+    fn test_reconnecting_with_the_same_registration_keeps_the_filesystem_already_handed_out() {
+        let (_d, h) = temp_holder();
+        let handed_out = h
+            .register(TEST_HOST, 21, "u", false, test_credential(), false)
+            .unwrap();
+        let again = h
+            .register(TEST_HOST, 21, "u", false, test_credential(), false)
+            .unwrap();
+        assert!(
+            std::ptr::eq(
+                Arc::as_ptr(&handed_out) as *const (),
+                Arc::as_ptr(&again) as *const ()
+            ),
+            "同じ登録内容の再登録は、配布済みのインスタンスを返す"
+        );
+        let resolved = h.resolve(TEST_HOST, 21, false).unwrap();
+        assert!(
+            std::ptr::eq(
+                Arc::as_ptr(&resolved) as *const (),
+                Arc::as_ptr(&handed_out) as *const ()
+            ),
+            "キャッシュ上のインスタンスも配布済みのまま"
         );
     }
 

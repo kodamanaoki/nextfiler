@@ -127,6 +127,37 @@ fn test_reregistering_the_same_endpoint_retires_the_filesystem_already_handed_ou
     );
 }
 
+/// #2877: 資格情報もユーザー名も変えない繋ぎ直し（接続管理の編集で何も変えずに OK 等）は、
+/// 配ったインスタンスを置き換えない——retire すると、それを握って実行中のジョブが次のファイルで
+/// `FileSystemRetired` になって途中で落ちる。同一インスタンスであることだけを見る
+/// （`get_item` は実接続を試みるので呼ばない）。
+#[test]
+fn test_reconnecting_with_the_same_registration_keeps_the_filesystem_already_handed_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let conns = connections(dir.path());
+    let handed_out = conns
+        .register(TEST_HOST, 443, true, access_key("AKIA1"), false)
+        .unwrap();
+    let again = conns
+        .register(TEST_HOST, 443, true, access_key("AKIA1"), false)
+        .unwrap();
+    assert!(
+        std::ptr::eq(
+            Arc::as_ptr(&handed_out) as *const (),
+            Arc::as_ptr(&again) as *const ()
+        ),
+        "同じ登録内容の再登録は、配布済みのインスタンスを返す"
+    );
+    let resolved = conns.resolve(TEST_HOST, 443, "AKIA1", true).unwrap();
+    assert!(
+        std::ptr::eq(
+            Arc::as_ptr(&resolved) as *const (),
+            Arc::as_ptr(&handed_out) as *const ()
+        ),
+        "キャッシュ上のインスタンスも配布済みのまま"
+    );
+}
+
 /// #1329: 切断はキャッシュから外すだけで、保存済み接続は残す。
 #[test]
 fn test_registry_disconnect_keeps_the_saved_connection() {
