@@ -581,7 +581,7 @@ caller's side.
 | `auth_service.rs` / `auth_services.rs` | The use case of the OAuth authentication flow and token acquisition/refresh, and the store mapping a service kind to its `AuthService` |
 | `item_model.rs` / `tree_item_model.rs` | Item models for the list/tree views (the data models supplied to the UI views)                                       |
 | `roles_updater.rs`             | Updates the resolution of roles (icons etc.) in the visible range                                                                     |
-| `batch_rename.rs`              | The headless core of batch rename (applying rules, composite rules that apply stages at once, computing old and new names, detecting collisions, building the inverse operations for batch Undo; #934 / #1386) |
+| `batch_rename.rs`              | The headless core of batch rename (applying rules, composite rules that apply stages at once, computing old and new names, detecting collisions, building the reverse operations for batch Undo; #934 / #1386) |
 | `folder_compare.rs` / `folder_sync.rs` | Folder comparison between the two panes (#861), and the computation of differences for recursive sync that uses it (#940) |
 | `preview.rs`                   | The abstraction layer of the preview rendering foundation (Win32-independent types and pure logic, #795)                              |
 | `web_open.rs`                  | Dispatching whether a file in the cloud opens in desktop Office or in the browser (#857 / #858 / #1063) |

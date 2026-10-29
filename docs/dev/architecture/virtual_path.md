@@ -155,7 +155,7 @@ the Dropbox API has no place to specify a location other than `path` (switching 
 
 **Only locations under `/home` and sharing links become this variant** (#1800 / #1806). Alternate spellings of the root
 (host only, trailing slash) are collapsed into `…/home`, and other dropbox.com pages
-(`/login`, Paper's `/scl/pr/…`, etc.) are not accepted at all——when they were accepted by prefix match, the FS silently listed
+(`/login`, Paper's `/scl/pr/…`, etc.) are not accepted at all—when they were accepted by prefix match, the FS silently listed
 the root of the account, which on a real machine was indistinguishable from having opened the root.
 
 Sharing links (`/scl/fo/…`, `/scl/fi/…`, the legacy `/sh/…` and `/s/…`) are stored **as pasted**
@@ -330,7 +330,7 @@ The following patterns are treated as sharing links:
 `is_sharepoint_sharing_url()` (SharePoint / OneDrive)
 
 - The URL path contains `/:X:/s/` or `/:X:/g/` (`X` is a file type identifier: `f`, `u`, `b`, `w`, `x`, `p`)
-- The host is `1drv.ms` (**judged by the host, not by a substring**——`1drv.ms` can really exist as an item name)
+- The host is `1drv.ms` (**judged by the host, not by a substring**—`1drv.ms` can really exist as an item name)
 
 `is_dropbox_sharing_url()` (Dropbox, #1806)
 
@@ -395,7 +395,7 @@ The `VirtualPathOps` trait provides 5 methods: `parent` / `is_root_location` / `
 
 Whether this location itself is a "root" (that is, whether it cannot be the target of a transfer or rename as an item, #1164). The root of a drive / cloud service
 and a section heading are containers that hold their contents and are not one item inside a parent, so they are true.
-**It cannot be substituted with `parent().is_none()`**——the roots of GD / Box / Dropbox return `cloud://` as
+**It cannot be substituted with `parent().is_none()`**—the roots of GD / Box / Dropbox return `cloud://` as
 the parent to match the tree hierarchy, so `None` from `parent()` misses them. The key points of the judgment:
 
 - `Physical` — pseudo roots (`drives://`, etc.), drive roots, UNC share roots (including WSL distros), and the server-only `\\HOST`.
@@ -444,7 +444,7 @@ share (`\\wsl.localhost\Ubuntu`, etc.) belongs under the "WSL" section of the tr
 picked up before the other judgments and connected to `wsl://` (the judgment is `is_wsl_distro_root` in `virtual_path/wsl.rs`. It accepts both `\\wsl.localhost\` and
 the older `\\wsl$\` case-insensitively). The parent of a general UNC share root other than that (`\\server\share`,
 whose first component is `Prefix::UNC` / `Prefix::VerbatimUNC`) is the server `\\server` (#1489),
-and the parent of `\\server` is the network node——`drives://` contains only drive letters, so connecting a share root
+and the parent of `\\server` is the network node—`drives://` contains only drive letters, so connecting a share root
 to it would create a "false hierarchy" (#2107 avoided this by giving it no parent. With #1489 the server's
 share list became openable, and it was connected to the proper hierarchy). `\\server` does not become `Prefix::UNC` in std and is treated as
 relative, so the judgment is held by `virtual_path::unc_server_root` and handled before `Path::parent()`. Only drive roots
@@ -527,7 +527,7 @@ Represents every variant in the `scheme://path` form. Used for saving history, b
 | `Ftp` | `ftp://alice@example.com:21/pub` (`ftps://...` if `secure: true`) |
 | `WebDav` | `davs://alice@cloud.example.com:443/remote.php/dav/files/alice` (`webdav://...` if `secure: false`) |
 | `S3` | `s3://AKIAEXAMPLE@s3.ap-northeast-1.amazonaws.com:443/my-bucket/reports` (`s3http://...` if `secure: false`) |
-| `Seafile` | `seafile://alice@example.com@seafile.example.com:443/{repo_id}/docs` (`seafilehttp://...` if `secure: false`. The `@` of `user` is written raw——the parser splits at the last `@`, so it round-trips) |
+| `Seafile` | `seafile://alice@example.com@seafile.example.com:443/{repo_id}/docs` (`seafilehttp://...` if `secure: false`. The `@` of `user` is written raw—the parser splits at the last `@`, so it round-trips) |
 | `TagQuery` | `tag://t1` |
 | `Search` | `search://file:///C:/Users/foo?q=report&type=pdf` (only when base itself has a query: `search://?base=https%3A%2F%2F...%3Fe%3Dabcd&q=report`) |
 

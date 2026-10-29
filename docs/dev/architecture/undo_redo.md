@@ -73,19 +73,19 @@ for each kind an Undo (reverse operation) and a Redo (re-application) are define
 
   All three **note the parent** (#1855). Only `Dir` used to compute it back with `created.parent()`, but
   on an FS where names can contain separators (Google Drive allows `/` and `\`) that points to a different place
-  ——the `parent()` of the product `C:\dir\a/b`, made by creating `a/b` in `C:\dir`, is `C:\dir\a`.
+  —the `parent()` of the product `C:\dir\a/b`, made by creating `a/b` in `C:\dir`, is `C:\dir\a`.
 - **`Duplicate`** (#1087 / #1427) records a duplication as **one operation = one record**. The reason it is
   separate from `Create` is that there can be multiple products; while duplication was single, `CreateKind::Duplicate` of `Create`
-  was enough. It does not take the form of stacking as many `Create`s as the item count——having one operation demand `Z` N times
+  was enough. It does not take the form of stacking as many `Create`s as the item count—having one operation demand `Z` N times
   would be dishonest, for the same reason that `BatchRename` and bulk attribute changes chose "1 batch = 1 operation".
   With a multiple selection, success or failure is decided independently per item, so finalization is done on completion with the `ForwardDuplicate` context,
   narrowing to only the "`(duplication source, product)` pairs that were actually created" reported by the job (the same treatment as batch rename).
   **A destination that was partly created before an abort or failure inside one item is also included in "created"** (#2066). Attribution is
   **decided by the FS through the return value `(Option<PathBuf>, Result)` of `WritableFileSystem::duplicate_item`**
-  ——for reproducing a folder hierarchy, the actual id of the container the FS created; for S3, the destination key of any object that was carried; for local, the
+  —for reproducing a folder hierarchy, the actual id of the container the FS created; for S3, the destination key of any object that was carried; for local, the
   destination left after the shell transfer. The responsibility of "do not return an item that existed before the call" lies with the FS, and `DuplicateJob`
   accumulates the return value into the results as it is (PR#2067 review P1). It does not adopt a synthesized path (`join_child(dest_dir, new_name)`)
-  plus a comparison of `exists` before and after the call——on an FS with flat IDs such as Google Drive / Box, a synthesized
+  plus a comparison of `exists` before and after the call—on an FS with flat IDs such as Google Drive / Box, a synthesized
   path is not a valid id and `exists` is always false, so it cannot be resolved, and even for path-based FSs a before/after comparison was a TOCTOU that
   pulled in same-name creations by other processes.
   The exception is a **partial failure of a redo**, which splits into two records: the part that could be recreated and the rest (#2487. The same as #2358 of batch
@@ -107,7 +107,7 @@ for each kind an Undo (reverse operation) and a Redo (re-application) are define
   so if there is no `old` for a kind whose `new` is `Some`, that kind is left as it is, and if all three kinds are missing,
   it becomes `update_timestamps(None, None, None)` = **a no-op treated as success** (local passes three NULLs to `SetFileTime`;
   Google Drive does not enter `if let Some(mtime)` and returns `Ok(())`). With neither an error nor a failure, only the history advances one step,
-  and to the user it looks like "it was undone" while the values do not come back. Paths on which the old value is missing really exist——only the local FS
+  and to the user it looks like "it was undone" while the values do not come back. Paths on which the old value is missing really exist—only the local FS
   implements `read_timestamps`, so for Google Drive with `ModifiedOnly`, `item.last_modified` is the
   only supplier, and for an item that does not return `modifiedTime` it is recorded as empty. Even locally, `read_timestamps` has the contract of
   returning "`None` only for kinds that could not be obtained", so the same shape can arise for the creation/access times. If even one is missing,
@@ -182,13 +182,13 @@ For a transfer whose source spans multiple FSs (a bulk operation from the cross-
 picking one representative would make the reverse move throw a path of another FS at that FS (the accident shape of #1545). The judgment is doubled, but
 whereas `clean` expresses "whether it finished cleanly as a result", `src_fs: None` has a separate role of **not giving it the material for the reverse operation
 at all**. For the same reason, a move from a synthetic list (`pinned://` / `search://`) also has `None` for the directory to move back to
-(`selection_src_parent`)——the parent differs per item, so it cannot be fixed to one.
+(`selection_src_parent`)—the parent differs per item, so it cannot be fixed to one.
 
 Even with `clean == true`, it is not necessarily reversible. The judgment of `clean` does not look at Recycle Bin capability, so a copy whose deletion at the destination
 is permanent (to SFTP / FTP / WebDAV / S3 / WPD) also returns from the worker with `clean` still true, and the following
 `build_transfer_record` downgrades it to `Opaque`. The reversibility condition of a copy is only that **deletion at the destination goes into a Recycle Bin that can be restored**
 (`restores_deleted_items`: the shell Recycle Bin or `supports_trash_restore`), regardless of the source FS
-(#2781. Undo only deletes the destination and does not need the source). It is not judged by `supports_permanent_delete`——its default
+(#2781. Undo only deletes the destination and does not need the source). It is not judged by `supports_permanent_delete`—its default
 `false` means "cannot be guaranteed", and WPD, which deletes permanently, also returns `false`. It is not sent to the Virtual Trash (#1434) either
 (the same reason as "Deleting the products of an Undo" in [Virtual Trash](#virtual-trash-1434)). A server-side
 copy within the same account (`copy_items_partial` of REST / Graph / MEGA) does not return the actual destination and `items` is empty, so this too is `Opaque`.
@@ -196,13 +196,13 @@ copy within the same account (`copy_items_partial` of REST / Graph / MEGA) does 
 Also returning with `clean == true` is a move where **the source remained** (`move_source_retained`. It includes an item that was converted and
 written out #1874, or one that did not disappear on deletion of the source). A conversion is not something left uncarried, so
 `clean` does not drop (undoing a Copy = deleting the `.docx` that was made is safe, and dropping `clean` would put it
-out of Undo's reach until now). `build_transfer_record` also looks at this on the success path and downgrades to `Opaque` (#2543)——
+out of Undo's reach until now). `build_transfer_record` also looks at this on the success path and downgrades to `Opaque` (#2543)—
 if it did not, a reversible `Move` would be stacked, and Undo would try to move `dest` back next to the source that still exists. `build_partial_transfer_record`
 on the failure path follows the same rule. The breakdown of the items that remained is held per item in `TransferUndoInfo::retained_sources`,
 and its reader is tag following.
 
 The `clean` of Delete has a different meaning and expresses only **whether the source FS is a single one** (#1757 / #1764). The reason that dropped items are not folded
-in here is that deletion takes the form of recording **only what actually disappeared**——if full capture were the condition, then
+in here is that deletion takes the form of recording **only what actually disappeared**—if full capture were the condition, then
 when 1 of 2 items remained because of a lock, even the side that disappeared could not be restored. The matching against the captured items is done by
 `build_delete_record` against `items` (below).
 
@@ -234,7 +234,7 @@ Permanent deletion (`Shift+Delete` / `Ctrl+D`, #862. `Ctrl+D` was moved from `Sh
 matches no pending entry and is stacked in the history as `Opaque` (recorded only, cannot be undone) (#1758).
 
 **It is not handled by stacking not even an `Opaque`.** If nothing is left in the history, the `Z` right after would jump over the permanent deletion and
-undo **an unrelated operation one before**——which goes against the pillar of #541: put all operations in the unified history and make only those
+undo **an unrelated operation one before**—which goes against the pillar of #541: put all operations in the unified history and make only those
 whose reverse operation is defined undoable. That it cannot be undone is conveyed by the
 "The last operation cannot be undone" (`toast-undo-not-reversible`) shown when `Z` is pressed.
 
@@ -247,7 +247,7 @@ has no context) is pinned by a test that goes through `submit_delete` on the sub
 
 The Undo history is a **within-session** ledger for "putting back what can be undone", and it also contains things that are only stacked and cannot be restored,
 such as `Opaque`. The **record for looking back later at what was done** is a separate thing: the persistent operation log (`operation_log.jsonl`)
-simply records everything regardless of reversibility——Undo / Redo also go into that log with a "provenance".
+simply records everything regardless of reversibility—Undo / Redo also go into that log with a "provenance".
 The recording points, how targets are taken and the limits are in the section
 "Persistent operation log (#1449)" of [`job_queue_visibility.md`](job_queue_visibility.md).
 
@@ -256,7 +256,7 @@ The recording points, how targets are taken and the limits are in the section
 Permanent deletion of Recycle Bin items (#1600) and "Empty the Recycle Bin" (#1326) run the shell API **synchronously**
 on the UI thread. While the shell's confirmation dialog is shown modally the user does nothing else,
 so they are not put on a job (putting them on one would make only the confirmation dialog float up from another thread). As a result, these two
-have no completion notification and do not pass through `handle_completion`, which holds the recording rules——the fix of #1758 that added
+have no completion notification and do not pass through `handle_completion`, which holds the recording rules—the fix of #1758 that added
 `DELETE_ITEMS` to `is_recordable_mutation` does not take effect here.
 
 So the caller (`FileOperationController`) stacks it directly with `UndoController::record_forward_opaque`.
@@ -311,12 +311,12 @@ moves the real items itself, so success means "it moved them"). A restore cannot
 Either way an `Opaque` is stacked for an "operation that did nothing". An `Opaque` cannot be undone, so
 `perform_undo` does not consume it, and **the Undo before it can never be reached again**. So the judgment is gathered into
 `UndoController::has_mutation_evidence`, and only `RESTORE_ITEMS` looks at nothing but `changed_any`
-(= the results). The reverse direction (actually restored but not stacked) is picked up by the results side——a run that only partly
+(= the results). The reverse direction (actually restored but not stacked) is picked up by the results side—a run that only partly
 restored and ended in `Err` is also recorded (the same rule as #1764).
 
 The results are measured **by the real item**. Restored items disappear from the Recycle Bin, so the absence of the `$R` path is the results as it is
 (for selected restore, the matched items; for restore all, the real paths of the enumerated items are noted **before** `undelete`).
-**It stops at the moment even one has been confirmed**——the record needs only "whether even one came back", and this
+**It stops at the moment even one has been confirmed**—the record needs only "whether even one came back", and this
 could otherwise run as many times as there are items.
 
 **It does not double up with the Undo of a deletion.** A restore by `Z` also passes through the same `RESTORE_ITEMS`, but because it has an
@@ -327,7 +327,7 @@ reaches here in the forward direction is "Restore All".
 
 A normal deletion at a storage location without a Recycle Bin becomes a move to a local set-aside folder
 ([file_operation_jobs.md](file_operation_jobs.md#delete-jobs-and-the-virtual-trash-1434)). The material for Undo is
-`virtual_trash: Option<VirtualTrashRecord>` of the `Delete` record——the FS of the set-aside destination (`local_fs`) and
+`virtual_trash: Option<VirtualTrashRecord>` of the `Delete` record—the FS of the set-aside destination (`local_fs`) and
 a sequence of `(original path, local path of the set-aside destination)`. The job results are carried by `TransferUndoInfo::virtual_trashed` /
 `virtual_trash_fs`, and `build_delete_record` puts them in the record only when `clean` (a single source FS). `paths` / `names` are
 "what actually disappeared", the part that went into the shell Recycle Bin and the part that was set aside combined.
@@ -354,7 +354,7 @@ a sequence of `(original path, local path of the set-aside destination)`. The jo
   (`virtual_trash_days = 0`, etc.).
 - Redo sets it aside again (`request_delete_items_to_virtual_trash`). The policy is the current setting, and if it is disabled,
   `VirtualTrashPolicy::for_redo` (it sets aside but does not clean up). If it simply followed the setting at the time of redo, the `Y` of a user who
-  turned off the Virtual Trash after the `Z` would become a **permanent deletion without confirmation**——the original was a deletion that could be restored,
+  turned off the Virtual Trash after the `Z` would become a **permanent deletion without confirmation**—the original was a deletion that could be restored,
   but only the redo would turn into an operation that cannot be restored. The upper limit follows the setting, and when it is exceeded it stops without deleting anything.
 
 #### Restoring and permanently deleting from the restore screen (#2714)
@@ -380,7 +380,7 @@ Redo (re-delete) **throw at a single FS**, so putting one representative on it w
 (the accident shape of #1545). It is the same treatment as making `PendingTransfer::src_fs` an `Option` on the transfer side, and
 **not giving it the material for the reverse operation at all** is the job here (#1644).
 
-The record itself is not dropped——`DELETE_ITEMS` is in `is_recordable_mutation`, so if it were downgraded to irreversible by "register no
+The record itself is not dropped—`DELETE_ITEMS` is in `is_recordable_mutation`, so if it were downgraded to irreversible by "register no
 context", the whole record would vanish from the history (#1758).
 
 ### A failed deletion is also recorded if anything disappeared (#1757)
@@ -395,7 +395,7 @@ There are two consumers: for normal deletion, the `ForwardDelete` arm of `apply_
 
 **"Which ones disappeared" is answered by a separate field (`deleted_paths`)** (#1764). `changed_any` is also set by an actual change that
 cannot be named, so it cannot be used as material for narrowing the history or for tag following (`TagFollowPlan::Forget`). Tag following for permanent deletion used to be conditioned on
-the success of the whole job——which, on a partial failure, **leaves the tags of the side that disappeared** (and conversely, betting on success and dropping everything makes only the tags vanish although the real items exist).
+the success of the whole job—which, on a partial failure, **leaves the tags of the side that disappeared** (and conversely, betting on success and dropping everything makes only the tags vanish although the real items exist).
 
 **One must not measure "whether it disappeared" by the count of `items`.** There are two kinds of deletion that hold no material for restoration
 (permanent deletion produces no path inside the Recycle Bin / an FS that does not support capture returns `Ok(Vec::new())` even on success), and
@@ -415,12 +415,12 @@ on the side that cannot be taken back**.
 - emptying only `trash_paths` (the old implementation) makes the side that went into the Recycle Bin **impossible to restore** too
 
 and the form that avoids all three at once is "only the results". A failure in which not even one disappeared does not stack a record at all
-(`None`)——if an empty record were stacked, `Z` would consume one step with "The last operation cannot be undone" and could no longer
+(`None`)—if an empty record were stacked, `Z` would consume one step with "The last operation cannot be undone" and could no longer
 reach the operation before it.
 
 **There are two stages of material for narrowing.** Only the local FS can hold the key to restoration (`items`), but "which ones
 disappeared" (`deleted_paths`) is known even for an FS that does not support capture. If, because the key is missing, everything that was submitted were put back,
-a partial failure on the cloud would become a record that says "everything was deleted"——when narrowing by key is not possible, narrow by identity,
+a partial failure on the cloud would become a record that says "everything was deleted"—when narrowing by key is not possible, narrow by identity,
 and only when that cannot name them either, go back to all.
 
 **Having no material is not the same as "did not disappear".** Permanent deletion and an FS that does not support capture have empty `items` even when items disappear,
@@ -434,7 +434,7 @@ a partial failure inside a group cannot be expressed by the `Result`, so the job
 However, only an FS that declares `supports_permanent_delete` executes it as a permanent deletion, and for an FS that does not declare it
 (OneDrive / SharePoint / Box / Dropbox — deletion goes to the server-side Recycle Bin),
 `delete_paths_inner` downgrades to a normal deletion, so `ForwardDelete` is registered as before.
-The judgment is **one for the whole selection**——if even one FS that does not declare it is mixed in, the whole is made a normal deletion (#1757).
+The judgment is **one for the whole selection**—if even one FS that does not declare it is mixed in, the whole is made a normal deletion (#1757).
 The user answers a single confirmation, so splitting by item would mean that although they answered "cannot be restored", only some items can be restored
 (or the reverse).
 Note that although it is registered, the `delete_items` of an FS that cannot hold a key to restoration (Seafile / Nextcloud family / pCloud, and deletions including a Dropbox folder for which no note could be taken or an OneDrive business / SharePoint for which a key could not be obtained) cannot capture the key and returns an empty `Vec`, so
@@ -450,14 +450,14 @@ it becomes reversible. The key is an opaque value per provider, and is used only
 | --- | --- | --- | --- |
 | Google Drive | `PATCH /files/{id}` `{trashed: true}` | The input path (the ID does not change) | `{trashed: false}` |
 | OneDrive personal | `DELETE` (note the item id with `GET ?$select=id` before deleting) | item id | `POST /me/drive/items/{id}/restore`. Not called if another item is at the original location |
-| OneDrive business / SharePoint (#2750) | Before deleting, note `sharepointIds` (site) and `webUrl` with `GET`, list the site's `recycleBin/items` of **Graph beta** for the same name (before) → v1.0 `DELETE` → list again (if there is no new row, 4 times in total at 300 ms intervals). Add the id of the one item that increased to the key (for 2 or more, narrow by the `deletedFromLocation` being that of the original parent's location). When the site cannot be built, the beta listing fails, or it cannot be narrowed to one, **no key = that deletion cannot be undone** (the deletion itself succeeds) | `{driveItem id}\|{original parent id}\|{item_path}\|{site}\|{recycleBin id}` (the recycleBin id is new for every deletion, so the key changes on the re-delete of Redo and `trash_paths` is updated) | `POST beta/sites/{site}/recycleBin/items/restore {"ids":[one item]}` (a per-item error in a 207 is an error). Check before calling——another item at the original location → `AlreadyExists` (calling it would rename the existing one), the same id → already restored, absent from the Recycle Bin (`$filter=id eq` is empty) → cannot be restored (removed from the record), the original parent is not at the original parent's path → error and keep the record (calling it would restore into a different folder of the same name). **Beta may change without notice**——even if it changes, the deletion succeeds and only `Z` becomes unusable. Round trips increase by two listings per item |
+| OneDrive business / SharePoint (#2750) | Before deleting, note `sharepointIds` (site) and `webUrl` with `GET`, list the site's `recycleBin/items` of **Graph beta** for the same name (before) → v1.0 `DELETE` → list again (if there is no new row, 4 times in total at 300 ms intervals). Add the id of the one item that increased to the key (for 2 or more, narrow by the `deletedFromLocation` being that of the original parent's location). When the site cannot be built, the beta listing fails, or it cannot be narrowed to one, **no key = that deletion cannot be undone** (the deletion itself succeeds) | `{driveItem id}\|{original parent id}\|{item_path}\|{site}\|{recycleBin id}` (the recycleBin id is new for every deletion, so the key changes on the re-delete of Redo and `trash_paths` is updated) | `POST beta/sites/{site}/recycleBin/items/restore {"ids":[one item]}` (a per-item error in a 207 is an error). Check before calling—another item at the original location → `AlreadyExists` (calling it would rename the existing one), the same id → already restored, absent from the Recycle Bin (`$filter=id eq` is empty) → cannot be restored (removed from the record), the original parent is not at the original parent's path → error and keep the record (calling it would restore into a different folder of the same name). **Beta may change without notice**—even if it changes, the deletion succeeds and only `Z` becomes unusable. Round trips increase by two listings per item |
 | Box | `DELETE` (goes to the Recycle Bin) | The input path (the ID does not change) | `POST /{files\|folders\|web_links}/{id}` |
 | Dropbox (file) | `files/delete_v2` (note the file id in the response) | `id:...` | `files/restore` with the latest rev of `list_revisions`. Not called if another item is at the original path |
 | Dropbox (folder) | **Before** deleting, note the files under it (relative path, id, rev) and empty folders with `list_folder {recursive}`, and then `files/delete_v2` (contents cannot be listed after deletion). If the number of round trips exceeds 100, no note is taken | `dbxtree:{JSON of the note}` | Not called if the folder contains a file with an id that is not in the note at the original location, or a file with a noted id at a relative path different from the note (PR#2786 P2). Missing files are restored with `files/restore` using the noted rev (a 409 `in_progress` is not re-called but waited out until it comes back), and empty folders are created with `create_folder_v2` |
 | MEGA | `m` (to the Recycle Bin node) | The canonical chain at deletion time `/<chain>/<handle>` (the handle does not change. The part before it is the original parent) | `m` to the original parent. Catch up with the server (`sc`; if it fails, refetch with `f`), then confirm the same name under the original parent and whether the parent is in the Recycle Bin |
 
 `CloudProvider::trash_one` returns `Result<Option<PathBuf>>`, and `None` means "it could be deleted but there is no key to put it back"
-(a Dropbox folder for which no note could be taken). The material is put in **only when every item that could be deleted has a key**——if only some were put in,
+(a Dropbox folder for which no note could be taken). The material is put in **only when every item that could be deleted has a key**—if only some were put in,
 `undo_controller::build_delete_record` would drop the items without keys from the record, and items that cannot be restored would silently vanish from the history.
 If even one is `None`, that whole deletion becomes a record that cannot be undone. The results of `restore_trashed(items: &[TrashedItem], ..)`
 (`TrashRestoreOutcome`) are returned **by key**.
@@ -465,10 +465,10 @@ If even one is `None`, that whole deletion becomes a record that cannot be undon
 For Undo, `RestoreItemsJob` restores with `restore_trashed` **in the reverse order of the deletion** (if a parent and a child are put in the same deletion, in the same order
 the parent is still in the Recycle Bin and the restore of the child gets a 404 and falls to "can no longer be restored". #2713), and Redo sends them to the Recycle Bin again. Permanent deletion (`Shift+Delete`) remains `DELETE` and
 `Opaque` as before. An item that was removed from the service's Recycle Bin before the undo cannot be restored and ends in an error, but
-**the history is not blocked**——`restore_trashed` returns per-item results (`TrashRestoreOutcome`), the part that could be restored is moved to
+**the history is not blocked**—`restore_trashed` returns per-item results (`TrashRestoreOutcome`), the part that could be restored is moved to
 Redo, and the part that is certainly gone (a 404 of untrash, etc. = `PathNotFound`) is removed from the record (`split_trash_restore_undo`,
 `HistoryOutcome::Reduced`). Items left unprocessed by a temporary failure or cancel remain on the Undo side and can be retried. An item that stopped because an item of the same name exists at the original location (`AlreadyExists`) likewise remains on the Undo side (it can be `Z`ed again after changing the name).
-Redo (sending to the Recycle Bin again) is split the same way——the items that could be sent go to the Undo side, and the items that could not be sent remain on the Redo side
+Redo (sending to the Recycle Bin again) is split the same way—the items that could be sent go to the Undo side, and the items that could not be sent remain on the Redo side
 (`split_trash_delete_redo`. If the whole were returned to Redo, the items in the Recycle Bin would be in none of the records, and the `Z` right after would undo
 an unrelated operation one before).
 
@@ -494,7 +494,7 @@ wrapper for tests and does not carry the tag count of a batch rename).
   from being destroyed. If there is a completed reversible subset, a `Copy`/`Move` is stacked with `build_partial_transfer_record` to make a manual Undo possible (#544; partial results are kept, following Explorer), and even
   when a reversible record cannot be made, if an actual change remains, only `redo_stack` is cleared. An item that failed partway (the cross-FS
   `Failed { wrote: true }`) is not put in the record that can be undone (`items`), and only discards the Redo via `changed_any`
-  ——a copy does not have the landing of what it left at the destination in its results (`Failed` does not carry `dest`), and for a move the source remains, so
+  —a copy does not have the landing of what it left at the destination in its results (`Failed` does not carry `dest`), and for a move the source remains, so
   putting the destination's item back would conflict.
 
 ### Generating TransferUndoInfo (worker side)
@@ -511,18 +511,18 @@ A copy/move job aggregates the actual destinations and whether anything was over
   fails because it exists (S3 succeeds idempotently), so a merge of folders does not appear in the return value.
   `copy_one_item` checks with `try_exists` before creating, and treats anything other than `Ok(false)` (exists, or cannot be checked) as a landing.
   The same applies when a top-level file is [Overwrite]n. `add_streaming` puts this in the results, then stacks it in
-  `overwritten` and sets `clean = false` / `overwrote = true`——the same treatment as
+  `overwritten` and sets `clean = false` / `overwrote = true`—the same treatment as
   `TransferDest.overwrote` of a native transfer, and the split of Move's Undo / Redo (`split_move`) removes that item from the
   record. A destination based on IDs (`requires_create_before_write`) creates a new one of the same name or fails to create, so
   it is not checked. **In a forward cross-FS move, if there is even one landing, the whole job cannot be undone**
   (on success `build_transfer_record` makes it `Opaque`, and on a failure partway `overwrote` makes
-  `build_partial_transfer_record` not build a partial record)——the same treatment as a merge in a native transfer,
+  `build_partial_transfer_record` not build a partial record)—the same treatment as a merge in a native transfer,
   and the newly carried items of the same job are also taken out of Undo's scope.
 - An overwrite is detected by `TransferDest.overwrote` (native) and `ConflictResolver::overwrote()` (streaming). `finish` writes the aggregated result out to `JobContext.transfer_undo`,
   and it is carried to the UI as `notify_complete` → `CompletePayload.transfer_undo`.
 
 A delete job likewise puts the `(original path, path inside the Recycle Bin)` of the top-level items that could be captured into `transfer_undo`.
-**Even on failure, what had disappeared up to then is put in**——the FS-boundary `delete_items_partial` /
+**Even on failure, what had disappeared up to then is put in**—the FS-boundary `delete_items_partial` /
 `delete_items_permanently_partial` return the results (`DeleteOutcome`) and the outcome separately, so even leaving with `?`
 does not lose the results (#1764. The same shape as `copy_items_partial` / #1720).
 
@@ -548,21 +548,21 @@ when the destination has a Recycle Bin that can be restored (#2781. "The Meaning
 scattered across the hierarchy would be a wrong restoration that spills them into one folder. `OperationRecord::Move` separately has
 `undo_placements` (destination path → relative hierarchy of the move-back destination and original name), which the recording side
 (`build_transfer_record` / `build_partial_transfer_record`) assembles from `PendingTransfer::descended` and
-the results. **The judgment moved from the submitting side to the recording side**——`undo_src_dir_for` on the `FileOperationController` side
+the results. **The judgment moved from the submitting side to the recording side**—`undo_src_dir_for` on the `FileOperationController` side
 was removed, and the submitting side passes `selection_src_parent` as it is regardless of whether there was descent.
 
 **The material is not the spelling of the boundary path but the real names the FS returned at expansion time** (#2033). `expand_descended` holds
 "the real-name segment sequence of that branch" and "the real name of the file" in the process of descending below, so it carries them as
 `TransferUndoInfo::descended_placements` (source path → `DescendedPlacement`) as they are,
 and the recording side never reads the spelling. #2030 derived it by dividing the result path with `strip_prefix`, but that holds only for **FSs whose boundary path segments are decoded real names**,
-and the following two remained irreversible——both get on the same route by carrying the real names.
+and the following two remained irreversible—both get on the same route by carrying the real names.
 
 - **Flat-id clouds** (`gdrive://{id}` / `box://{id}`) … the boundary form is just the id at the end, so
   there is no containment between parent and child, and the spelling cannot be divided.
 - **Clouds with https:// URLs** (SharePoint / OneDrive / Dropbox) … it can be divided, but the divided segments are
   percent-encoded and **not real names** (`Photo Album` is `Photo%20Album`). If this were passed to
   `ensure_dest_subdir` as the real name, Graph's `create_dir` puts the received name into the JSON body as it is, so
-  **a folder with that spelling is created and the API returns success**——which was worse than "cannot be restored": "restoring to a different place and claiming success".
+  **a folder with that spelling is created and the API returns success**—which was worse than "cannot be restored": "restoring to a different place and claiming success".
 
 **If it still cannot be derived, it remains `Opaque` as before.** The judgment is in the single place `flatten_descend::origin_of`, and
 `DescendedPlacement::origin` becomes `None` in two cases:
@@ -570,14 +570,14 @@ and the following two remained irreversible——both get on the same route by c
 - Items for which **the listing carries the location** (those that descended from a search / tag aggregation) … the move-back destination is "where the selected items were
   lined up", so there is no material to build a relative path from there. This is distinguished by `dest_name` being filled.
 - When a **spelling that cannot be interpreted as a one-level child** (does not satisfy `is_plain_child_name`) is mixed in.
-  The Windows generation rule (`is_generatable_name`) is not imposed——the move-back destination is the source itself, so the results show that a spelling like `a*b.txt`
+  The Windows generation rule (`is_generatable_name`) is not imposed—the move-back destination is the source itself, so the results show that a spelling like `a*b.txt`
   can be placed.
 
 If even one cannot be derived, the whole transfer is downgraded to irreversible. Restoring to a place derived halfway is worse than not restoring.
 
 **It can be restored even if the container is gone (#2029).** A descent-aggregated move deletes the source folders that became empty after carrying is finished, but the `rel_dir` of the move-back transfer
-is recreated by `ensure_dest_subdir` for the intermediate folders, so there is no need to put the container in the record. However, **a container recreated by Undo remains after Redo**——Redo only re-moves
-the expanded sequence of files with the forward placement and does not pass through descent (= the disposal of the container). **Lifting (#1439) has the same constraint**——
+is recreated by `ensure_dest_subdir` for the intermediate folders, so there is no need to put the container in the record. However, **a container recreated by Undo remains after Redo**—Redo only re-moves
+the expanded sequence of files with the forward placement and does not pass through descent (= the disposal of the container). **Lifting (#1439) has the same constraint**—
 Undo recreates the container from `DescendedPlacement.origin` (the container's real name `rel_dir` and the child's real name `name`) and
 puts the children back, but Redo only carries the children again and does not delete the container. The real path of the container that Undo recreated
 does not exist at recording time and cannot be derived from the name on an FS with flat ids, so the form of putting the container itself in the record and deleting it on Redo as well
@@ -585,11 +585,11 @@ is not adopted. A folder that **had no file at all** underneath is also not rest
 put in the move-back transfer).
 
 Derivation is imposed only on descended transfers; imposing it on ordinary moves too would drop the moves of flat-id clouds
-wholesale into irreversible. **The forward placement (`placements`) is also copied from the same results**——the value at submission points at the folder
+wholesale into irreversible. **The forward placement (`placements`) is also copied from the same results**—the value at submission points at the folder
 before expansion and cannot be looked up from the expanded files, and left as it is, only Redo would lose the collapsed names and
-flatten (a defect of the same type as #1645). **The same applies to copy** (#2033)——its Undo only sends the destination to the Recycle Bin
+flatten (a defect of the same type as #1645). **The same applies to copy** (#2033)—its Undo only sends the destination to the Recycle Bin
 and does not need a move-back destination, but Redo needs the forward placement. However, for copy, **the record is not dropped even if it cannot be derived**
-(it falls back to the value at submission)——downgrading to `Opaque` would make even a copy that could be undone vanish from the history.
+(it falls back to the value at submission)—downgrading to `Opaque` would make even a copy that could be undone vanish from the history.
 
 ### The effective value of "verification" of a move is kept in the record (#2621)
 
@@ -698,7 +698,7 @@ Moves the record according to success or failure for each `JobHistoryContext` of
     rebuilt from the results so there is no rest to hold, and tags are not moved either.
   - Bulk file creation (`CreateFiles`. #2678) **is also split on a partial failure of the redo** (`split_create_files`).
     Unlike `CreateDirs`, the names that could not be recreated (the user created the same name after the Undo) stay on the Redo side
-    ——if the whole were moved to the Undo side, the next `Z` would send the user's file to the Recycle Bin. The "done" judgment is, for Undo,
+    —if the whole were moved to the Undo side, the next `Z` would send the user's file to the Recycle Bin. The "done" judgment is, for Undo,
     the `deleted_paths` of the delete job, and for Redo, whether the product is on the right side of the results (the created path).
 - **If an Undo that sends products to the Recycle Bin partly fails, it is split into the part that could be sent and the rest** (#2492). The Undo of duplicate, bulk folder
   creation, bulk file creation and shortcut creation is a delete job that sends the products to the Recycle Bin, and a lock in use
@@ -734,7 +734,7 @@ Moves the record according to success or failure for each `JobHistoryContext` of
     appear, so the record is expanded to the children that were carried (expansion is only for local-to-local). The notes of the access rights of the expanded children are copied from the
     `acl_snapshots` of the results (if they were not copied, the permissions of the children would not come back on the next move back).
   - The per-item accompanying information (the forward placements `placements`, the move-back placements `undo_placements`, `acl_snapshots`, `verify`, and
-    tags) also moves together with the items. **When the source remained (`move_source_retained`) it is not split**——whichever side it is put on,
+    tags) also moves together with the items. **When the source remained (`move_source_retained`) it is not split**—whichever side it is put on,
     the next operation collides with the remaining real item.
   - If the user created an item of the same name at the move-back destination or destination, a landing for which [Keep both] was chosen in the OS confirmation becomes `a (2).txt`.
     If the record stayed with the old path, the next operation would move **the user's `a.txt`**, so before restacking,
@@ -745,7 +745,7 @@ Moves the record according to success or failure for each `JobHistoryContext` of
 - **When the move-back transfer of an Undo recreates on another FS, tags are directed to the new landing** (#2508 / #2531). The Undo of an item that was moved from Google Drive to
   local has the move-back transfer recreate it on the cloud, so the ID changes (the landing in the results is a new bare
   ID). Both the re-pointing that is applied (`follow_tags`) and the re-pointing that is restacked (`apply_completion`) are directed to the key with the new ID
-  ——if it went back to the old ID's key as recorded, the restored real item would get no tag and the old key would be debris (#2508). For a folder,
+  —if it went back to the old ID's key as recorded, the restored real item would get no tag and the old key would be debris (#2508). For a folder,
   the descendants are also recreated and the children's IDs change too, but the re-pointing of the children is not under the top, so the keys with the new IDs are added from the landing of the descendants noted by the job
   (`TransferUndoInfo::descendant_items`) (#2531.
   `tag_follow::descendant_flat_landings`). These two places go through the same `history_tag_changes`.
@@ -780,7 +780,7 @@ Moves the record according to success or failure for each `JobHistoryContext` of
 The history, as before, stacks records in **the order the completion notifications are received**. Even if parallel execution (`[file_operations]
 parallel_transfers`) is chosen, this rule does not change.
 
-The reason——two jobs whose completion order is swapped relative to the submission order are limited to combinations that the scheduler (`job_manager::scheduler`) allowed to
+The reason—two jobs whose completion order is swapped relative to the submission order are limited to combinations that the scheduler (`job_manager::scheduler`) allowed to
 run side by side. Running side by side is allowed only when the resource keys do not intersect, so **those two are
 independent of each other**. Two jobs whose keys intersect are serialized in submission order (no overtaking), so for them the
 completion order = submission order stays unchanged. Therefore the completion order of two non-independent jobs is never swapped, and
@@ -806,7 +806,7 @@ with `reinsert_undo`.
 
 If they were restacked at the top as before, an entry pulled out of the middle would come on top of newer entries when it fails, the next `Z` would
 undo it first, and the dependency judgment would also be read in the opposite direction. An entry pulled from the top with `Z` was at the top to begin with, so it returns to the top as before
-——but if another forward operation was stacked during the undo, it returns below that (so that operation order, not completion order, is kept).
+—but if another forward operation was stacked during the undo, it returns below that (so that operation order, not completion order, is kept).
 
 ### Dependency Judgment (`undo_controller/selective.rs`)
 
@@ -837,7 +837,7 @@ The "Status" column of the list and the summary row judge by the same rule on th
 ### Execution (`start_selective_undo` / `continue_selective_undo`)
 
 The dialog returns only the `id`s of the selected entries and does not touch the history. After it closes, `start_selective_undo`
-re-judges **against the current history**——even if the history moved because of a completion notification that arrived while the modal was up, it does not
+re-judges **against the current history**—even if the history moved because of a completion notification that arrived while the modal was up, it does not
 undo entries different from what was seen. If an entry has disappeared, an overlap has arisen, or an undo / redo is running, it does nothing and
 notifies with `toast-undo-selective-changed`.
 

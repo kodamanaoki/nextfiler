@@ -423,7 +423,7 @@ Missed items are not folded into `clean` because the history is a form that reco
 actually disappeared** (`build_delete_record`; [undo_redo.md](undo_redo.md), "What is recorded is
 only 'what actually disappeared'"). What remains in `clean` is only the number of source FSs, and
 with more than one, even if all items were captured they cannot be put in a reversible record—both
-the inverse operation and the re-delete are thrown at a single FS (it is doubly guarded together
+the reverse operation and the re-delete are thrown at a single FS (it is doubly guarded together
 with `PendingDelete::from_sources` on the submitting side).
 
 ### Delete jobs and the Virtual Trash (#1434)
@@ -652,7 +652,7 @@ A transfer (`CopyJob` / `MoveJob`) is dispatched, per group, to one of the follo
 For the design of the Undo/Redo subsystem as a whole, see [the Undo / Redo subsystem](undo_redo.md).
 This section is limited to its job side (the generation route of `TransferUndoInfo`).
 
-- The inverse operation (Undo) of copy/move needs to know "the top-level destinations that were
+- The reverse operation (Undo) of copy/move needs to know "the top-level destinations that were
   actually created". During execution `CopyJob` / `MoveJob` aggregate the destinations and whether an
   overwrite occurred with `TransferUndoAccumulator`, and carry them to the UI as `JobContext.transfer_undo`
   → `notify_complete` → `CompletePayload.transfer_undo` (`TransferUndoInfo { items, clean }`). The UI

@@ -105,5 +105,5 @@ Instructions for installing, operating and configuring the application are in th
 | [Job Queue Visibility](architecture/job_queue_visibility.md) | The conclusion of the study on the list UI and lane splitting |
 | [Async Message Flow](architecture/async_message_flow.md) | `AppMessage` and notifying the UI  |
 | [Directory Watching](architecture/directory_watcher.md)  | Change detection and automatic refresh |
-| [Undo / Redo](architecture/undo_redo.md)                 | Operation history and inverse operations |
+| [Undo / Redo](architecture/undo_redo.md)                 | Operation history and reverse operations |
 | [Error Handling](architecture/error_handling.md)         | `AppError` and the presentation policy |

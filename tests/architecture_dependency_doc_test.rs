@@ -1,4 +1,4 @@
-//! `docs/dev/architecture.md` 「原則 2 の例外（意図された依存）」の一覧が、`src/application/` の
+//! `docs/dev/architecture.md` 「Exceptions to Principle 2 (Intended Dependencies)」の一覧が、`src/application/` の
 //! 実際の `crate::infrastructure` 参照と一致していることを検証する（#1544）。
 //!
 //! この一覧は Application 層にモジュールが増えるたび**黙ってずれる**。#1523 で見つかった
@@ -274,11 +274,11 @@ fn read_document() -> Documented {
          表の書式が変わっていないか確認する"
     );
 
-    // doc コメントのみと注記されたファイル（`**N 件**（`a.rs` / `b.rs` …）` の括弧内）。
+    // doc コメントのみと注記されたファイル（`**N files** (`a.rs` / `b.rs` …)` の括弧内）。
     let doc_only = backticked(between(&section, " files** (", ")").unwrap_or_else(|| {
         panic!(
             "docs/dev/architecture.md に doc コメントのみのファイルを列挙した \
-             `**N 件**（…）` が見つからない"
+             `**N files** (…)` が見つからない"
         )
     }));
 
@@ -313,7 +313,7 @@ fn between<'a>(text: &'a str, open: &str, close: &str) -> Option<&'a str> {
 
 /// 節の本文から `prefix` と `suffix` に挟まれた 10 進数を読む。
 ///
-/// `prefix` は `suffix` の**直前にあるもの**を採る（`うち ` のように節内で複数回現れる
+/// `prefix` は `suffix` の**直前にあるもの**を採る（` files**` のように節内で複数回現れる
 /// 語があるため、前から順に探すと別の箇所を掴む）。
 fn number_between(section: &str, prefix: &str, suffix: &str) -> usize {
     let missing = || -> ! {

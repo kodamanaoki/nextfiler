@@ -111,7 +111,7 @@ When a concept is missing, add it here in the same PR that first needs it.
 | 器 | container | | Something that holds other items or other values: a folder, a library, a wrapper type. |
 | 記述子 | descriptor | | A value that describes how something is shown or handled, such as a column or a section. |
 | 台帳 | ledger | | A record kept in order so that later steps can look up what was done or what is in progress, such as the undo history. |
-| 門 | gate | | A check placed at the single place every route passes, so that a path that bypasses it fails a test. |
+| 門 | gate | | A check placed at the single place every route passes, so that a route that bypasses it fails a test. |
 | 降下 | descent | | Walking down from a selected folder to the items under it during a transfer. |
 | 引換券 | claim ticket | | A guard that carries an in-progress mark with a request or a result and lowers the mark when it is dropped. |
 | 取り消し印 | cancel mark | | A flag set when work is detached or canceled so that a computation still running can see it and stop. |
