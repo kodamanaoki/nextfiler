@@ -271,7 +271,7 @@ presentation layer and reference theme colors (the trait is in application, and 
   **Do not fold "now" into the table** — the color table is rebuilt only on theme reapplication,
   so holding the time in it would freeze in a window left open. The decision is made from the current time inside `decorate`, and when disabled
   it does not even call `SystemTime::now()` (`decorate` runs per visible row and per repaint). The two columns share the color table but **have separate gates**
-  (only one can be enabled), so the color table is built only once by `FileColorTable::build` — rebuilding per column
+  (each can be enabled on its own), so the color table is built only once by `FileColorTable::build` — rebuilding per column
   would emit the warning log for a broken override twice.
 - **Attribute-based coloring (#1438)**: inside the same decorator, match `item.attributes` (Win32
   `FILE_ATTRIBUTE_*`) against an ordered rule table, and put the color of the first rule that hits into
