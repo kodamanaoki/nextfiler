@@ -103,6 +103,7 @@ From the day this document is merged:
   half; it is translated as a whole in D2/D3.
 - New comments follow the language of the file they are in until that file's D4 unit is done.
   A new source file is written in English, so that D4 does not grow while it runs.
+  `tests/english_comments_test.rs` enforces it (§6.3).
 - Commit messages, PRs and Issues are written in English from the day D5 (#2597) is merged; until
   then they stayed in Japanese. Their format — the commit subject, the PR body and the Issue
   layout — is fixed in [guide.md](guide.md) §2. GitHub Issue templates and labels are English
@@ -178,32 +179,39 @@ glossary was followed (§4.4), and the tests in §4.3 still bind what they bound
 ## 5. Splitting D4
 
 D4 is split into units of about 10,000 Japanese comment lines, each its own Issue under #2596 and
-its own PR. A unit is a module subtree, so that a reviewer reads related code together. Measured at
-#2593 (lines beginning with `//` that contain Japanese):
+its own PR. A unit is a module subtree, so that a reviewer reads related code together. The units
+were fixed when D4 started (#2596), from a fresh count of the comment lines that contain Japanese
+(for non-Rust files, every line that does):
 
-| Unit | Japanese comment lines |
-| --- | --- |
-| `src/domain` | 10,777 |
-| `src/application/job_manager` + `job_manager_test` | 6,633 |
-| `src/application` (the rest) | 9,735 |
-| `src/infrastructure` (three units; `local_filesystem` alone is 5,763) | 28,916 |
-| `src/presentation/windows` (three units) | 27,153 |
-| `src/presentation/itemviews` | 9,409 |
-| `src/presentation/components` | 8,762 |
-| `src/presentation/dialogs` | 8,147 |
-| `src/presentation` (the rest: `keyboard`, `command_handler`, `command_registry`, …) | ≈ 9,700 |
-| `tests/`, `src/tests/`, `src/bin/`, `src/utils/`, `src/*.rs`, `build.rs`, `Cargo.toml`, scripts and workflows | 5,964 + the non-Rust files |
+| Unit | Issue | Scope | Files | Japanese lines |
+| --- | --- | --- | --- | --- |
+| D4-1 | #2859 | `src/domain` | 68 | 10,878 |
+| D4-2 | #2860 | `src/application/job_manager` + `job_manager_test` | 59 | 6,666 |
+| D4-3 | #2861 | `src/application` (the rest) | 75 | 9,813 |
+| D4-4 | #2862 | `src/infrastructure`: the local, shell and search file systems and the archives | 53 | 10,281 |
+| D4-5 | #2863 | `src/infrastructure`: the cloud file systems and their auth | 111 | 9,203 |
+| D4-6 | #2864 | `src/infrastructure` (the rest: WebDAV, SFTP, FTP, WPD, config, i18n, …) | 125 | 9,676 |
+| D4-7 | #2865 | `window_state`: the file-operation and undo controllers | 21 | 9,098 |
+| D4-8 | #2866 | `window_state`: the navigation and view controllers | 19 | 8,045 |
+| D4-9 | #2867 | `src/presentation/windows` (the rest) | 85 | 10,152 |
+| D4-10 | #2868 | `src/presentation/itemviews` | 48 | 9,537 |
+| D4-11 | #2869 | `src/presentation/components` | 82 | 8,839 |
+| D4-12 | #2870 | `src/presentation/dialogs` | 104 | 8,220 |
+| D4-13 | #2871 | `src/presentation` (the rest: `keyboard`, `command_handler`, `command_registry`, …) | 60 | 9,749 |
+| D4-14 | #2872 | `tests/`, `src/tests/`, `src/bin/`, `src/utils/`, `src/*.rs`, `build.rs`, `Cargo.toml`, scripts, workflows, and the other text files (icons, `config.toml.example`, manifests) | 137 | 7,123 |
 
-The exact boundaries are settled when D4 starts, from a fresh count; the table fixes only the
-granularity. Units do not overlap, and two units never run against the same files at once.
+The exact file list of each unit is its section of `tests/fixtures/english_comments_pending.txt`
+(§6.3), not this table. Units do not overlap, and two units never run against the same files at
+once. D4-1 to D4-13 may run in any order; D4-14 runs last.
 
-D4 ends with a guard like the one in §6.2 for Rust sources: comments and log, panic and assertion
-messages in finished units must not contain Japanese (test data is exempt, §2), with the remaining
-units listed as pending.
+D4-14 ends D4 by extending the guard of §6.3 to log, panic and assertion messages: they must not
+contain Japanese (test data is exempt, §2).
 
 ---
 
-## 6. Guards added in D1
+## 6. Guards
+
+§6.1 and §6.2 were added in D1, §6.3 at the start of D4.
 
 ### 6.1 Glossary against the catalogs
 
@@ -229,3 +237,23 @@ entries as they go. The glossary is exempt because its Japanese column is the po
 
 The same test also checks the GitHub Issue templates under `.github/ISSUE_TEMPLATE/`, which are
 not Markdown: from D5 (#2597) on they must not contain Japanese, with no pending list.
+
+### 6.3 New comments and scripts are English (added in D4)
+
+`tests/english_comments_test.rs` is the same guard for everything else that is tracked, added at the
+start of D4 (#2596) rather than its end, so that §3.4's "a new source file is written in English"
+holds while D4 runs:
+
+- **Rust sources**: the comments, doc comments included, must not contain Japanese. String
+  literals are not checked until D4-14 (§5), because Japanese test data is legitimate (§2).
+  Japanese quoted in a code span or a code fence inside a comment is treated as test data. The
+  guard cannot tell a quoted Japanese sentence from data, so prose put in backticks passes it;
+  review catches that.
+- **Every other tracked text file** — scripts, workflows, `Cargo.toml`, icons, manifests — must
+  not contain Japanese anywhere. Markdown is left to §6.2; the catalogs (`assets/i18n/`) and
+  `tests/fixtures/` are exempt (§2).
+
+A file may contain Japanese only while it is listed in `tests/fixtures/english_comments_pending.txt`,
+under the heading of its unit. A listed file that no longer contains Japanese fails, so each unit
+removes its section in its own PR. The only file that may be added is one split out of a listed
+file (a module split moves its comments); it goes under the same unit.

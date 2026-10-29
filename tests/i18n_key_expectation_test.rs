@@ -250,7 +250,9 @@ struct Tally {
 
 /// 1 ファイルぶんの違反 `(行, キー)`。
 fn violations_in(src: &str, keys: &BTreeSet<String>, tally: &mut Tally) -> Vec<(usize, String)> {
-    let Lexed { masked, literals } = lex(src);
+    let Lexed {
+        masked, literals, ..
+    } = lex(src);
     let spans = assert_spans(&masked);
     tally.asserts += spans.len();
     let mut out = Vec::new();

@@ -12,6 +12,9 @@
 //! 外しても緑になる、#1625 と同じ形）。走査器そのものの固定テストは、それを使う側のファイルに
 //! 置いてある。
 //!
+//! コメントの言語の検査（`tests/english_comments_test.rs`, #2596）も同じ走査器でコメントだけを
+//! 取り出す——文字列リテラル中の `"//"` をコメントの始まりと誤認しないため。
+//!
 //! [`tests/error_message_i18n_test.rs`]: ../error_message_i18n_test.rs
 //! [`tests/browser_page_i18n_test.rs`]: ../browser_page_i18n_test.rs
 
@@ -182,6 +185,15 @@ pub struct Lexed {
     pub masked: String,
     /// 潰した文字列リテラルの中身。
     pub literals: Vec<Literal>,
+    /// 潰したコメント（`//` / `/* */` を含む全文）。
+    pub comments: Vec<Comment>,
+}
+
+/// 1 つのコメント。`start` は先頭の `/` のバイト位置。`text` は区切り記号ごとの全文。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Comment {
+    pub start: usize,
+    pub text: String,
 }
 
 /// `r"..."` / `r#"..."#` / `br#"..."#` の開始なら `(先頭の `#` の個数, 中身の開始 index)`。
@@ -222,6 +234,7 @@ pub fn lex(src: &str) -> Lexed {
     let n = chars.len();
     let mut bytes = src.as_bytes().to_vec();
     let mut literals = Vec::new();
+    let mut comments = Vec::new();
 
     // chars 上の [from, to) を元ソースのバイト範囲へ直して空白で埋める。
     let byte_at =
@@ -237,6 +250,10 @@ pub fn lex(src: &str) -> Lexed {
             while i < n && chars[i].1 != '\n' {
                 i += 1;
             }
+            comments.push(Comment {
+                start: byte_at(start),
+                text: src[byte_at(start)..byte_at(i)].to_string(),
+            });
             bytes[byte_at(start)..byte_at(i)].fill(b' ');
             continue;
         }
@@ -261,6 +278,10 @@ pub fn lex(src: &str) -> Lexed {
                 }
                 i += 1;
             }
+            comments.push(Comment {
+                start: byte_at(start),
+                text: src[byte_at(start)..byte_at(i)].to_string(),
+            });
             bytes[byte_at(start)..byte_at(i)].fill(b' ');
             continue;
         }
@@ -350,5 +371,6 @@ pub fn lex(src: &str) -> Lexed {
     Lexed {
         masked: String::from_utf8(bytes).expect("空白で潰す範囲は文字境界なので UTF-8 のまま"),
         literals,
+        comments,
     }
 }
