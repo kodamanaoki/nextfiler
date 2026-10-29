@@ -1867,10 +1867,11 @@ sftp-tofu-mismatch = WARNING: The host key for '{ $host }' has changed!
     Stored:    { $stored }
     Presented: { $fingerprint }
     Do you want to trust the new key and continue?
-# Appended to an "unknown host / certificate" prompt (SFTP, FTPS, WebDAV) when the saved trust
-# records could not be read at startup (#2875).
-tofu-trust-store-preserved = Note: the saved trust records could not be read, so every server is treated as new in this session. If you trusted this server before, a changed key cannot be detected.
-    The unreadable file was kept as: { $path }
+# Appended to an "unknown host / certificate" prompt (SFTP, FTPS, WebDAV) while the saved trust
+# records could not be read, or a set-aside copy of unreadable records still exists (#2875).
+tofu-trust-store-preserved = Note: saved trust records could not be read and were set aside. A server recorded only there is treated as new, so if you trusted this server before, a changed key cannot be detected.
+    Set-aside file: { $path }
+    This note stays until that file is deleted.
 tofu-trust-store-not-writable = Note: the saved trust records could not be read, so every server is treated as new in this session. If you trusted this server before, a changed key cannot be detected.
     The file was left untouched, and trusting this server will not be saved this session.
 sftp-connect-error-title = SFTP Connection Error

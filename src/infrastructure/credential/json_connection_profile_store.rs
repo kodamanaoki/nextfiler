@@ -170,8 +170,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("smb.json");
         std::fs::write(&path, b"{not valid json").unwrap();
-        // 同名ディレクトリで退避（copy）を失敗させる。
-        std::fs::create_dir(dir.path().join("smb.json.invalid")).unwrap();
+        // 退避先の名前を全部ディレクトリで塞いで、退避を失敗させる。
+        crate::infrastructure::json_file::block_all_backups(&path);
 
         let store = JsonConnectionProfileStore::with_path(path.clone());
         assert!(store.save_all(&[profile("smb", "srv", "share")]).is_err());

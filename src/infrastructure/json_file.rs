@@ -35,33 +35,95 @@ pub fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, JsonRead
     }
 }
 
+/// Highest numeric suffix tried for a backup (`<name>.invalid.99`).
+const MAX_BACKUP_SUFFIX: u32 = 99;
+
+/// Backup candidates in order: `<name>.invalid`, `<name>.invalid.1` .. `.invalid.99`.
+fn backup_candidates(path: &Path) -> impl Iterator<Item = PathBuf> {
+    let base = path.as_os_str().to_os_string();
+    (0..=MAX_BACKUP_SUFFIX).map(move |i| {
+        let mut name = base.clone();
+        name.push(".invalid");
+        if i > 0 {
+            name.push(format!(".{i}"));
+        }
+        PathBuf::from(name)
+    })
+}
+
 /// Copies an unparsable original to `<name>.invalid` next to it.
 ///
 /// It copies instead of renaming so that, if the copy fails, the original stays
-/// in place. An existing `.invalid` file is overwritten. Returns the backup path
-/// on success.
+/// in place. An earlier backup is never overwritten: it may be the only copy of
+/// records that the current (rewritten) file no longer holds. Candidates
+/// `.invalid`, `.invalid.1` .. `.invalid.99` are tried in order; one whose bytes
+/// equal the original is reused (so restarting with the same damage does not
+/// pile up copies), the first missing one is created with `create_new`, and
+/// ones with different content (or that cannot be read) are skipped. Returns
+/// the backup path on success, `None` if the original cannot be read or every
+/// candidate is taken.
 pub fn preserve_unparsable(path: &Path) -> Option<PathBuf> {
-    let mut name = path.as_os_str().to_os_string();
-    name.push(".invalid");
-    let backup = PathBuf::from(name);
-    match std::fs::copy(path, &backup) {
-        Ok(_) => {
-            log::warn!(
-                "Preserved unparsable {} as {}",
-                path.display(),
-                backup.display()
-            );
-            Some(backup)
-        }
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
         Err(e) => {
             log::error!(
-                "Failed to preserve unparsable {} as {}: {}",
+                "Failed to read unparsable {} for preserving: {}",
                 path.display(),
-                backup.display(),
                 e
             );
-            None
+            return None;
         }
+    };
+    for backup in backup_candidates(path) {
+        match std::fs::read(&backup) {
+            Ok(existing) if existing == bytes => return Some(backup),
+            Ok(_) => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => continue,
+        }
+        let written = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&backup)
+            .and_then(|mut f| f.write_all(&bytes).and_then(|()| f.sync_all()));
+        match written {
+            Ok(()) => {
+                log::warn!(
+                    "Preserved unparsable {} as {}",
+                    path.display(),
+                    backup.display()
+                );
+                return Some(backup);
+            }
+            Err(e) => {
+                log::error!(
+                    "Failed to preserve unparsable {} as {}: {}",
+                    path.display(),
+                    backup.display(),
+                    e
+                );
+                return None;
+            }
+        }
+    }
+    log::error!(
+        "Failed to preserve unparsable {}: every backup name is taken",
+        path.display()
+    );
+    None
+}
+
+/// Returns the first backup (`.invalid`, `.invalid.1` ..) that exists as a regular file.
+pub fn existing_backup(path: &Path) -> Option<PathBuf> {
+    backup_candidates(path).find(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file()))
+}
+
+/// Test helper: occupies every backup name with a directory so that
+/// `preserve_unparsable` cannot succeed.
+#[cfg(test)]
+pub(crate) fn block_all_backups(path: &Path) {
+    for backup in backup_candidates(path) {
+        std::fs::create_dir(backup).unwrap();
     }
 }
 
@@ -91,8 +153,8 @@ pub fn write_json_atomically<T: Serialize + ?Sized>(
 /// State of a store whose file could not be loaded cleanly.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StoreLoadProblem {
-    /// The original could not be parsed and has been preserved at this path.
-    /// Later writes are allowed.
+    /// A backup of an original that could not be parsed is still there at this
+    /// path. Later writes are allowed.
     Preserved(PathBuf),
     /// The file could not be read (I/O), or an unparsable original could not be
     /// preserved. Writes are refused for this session so the original is untouched.
@@ -101,13 +163,24 @@ pub enum StoreLoadProblem {
 
 /// Loads a store into memory for a cache-holding owner. A missing file yields
 /// the default with no problem; any failure yields the default plus the problem.
+///
+/// While a backup of an unparsable original exists, `Preserved` is reported even
+/// when the main file now parses (it was rewritten after the first accepted
+/// record). Hosts that only live in the backup are indistinguishable from a first
+/// connection until the user deals with it; deleting the backup file clears the notice.
 pub fn load_json_for_cache<T: DeserializeOwned + Default>(
     path: &Path,
     label: &str,
 ) -> (T, Option<StoreLoadProblem>) {
     match read_json::<T>(path) {
-        Ok(Some(v)) => (v, None),
-        Ok(None) => (T::default(), None),
+        Ok(Some(v)) => {
+            let problem = existing_backup(path).map(StoreLoadProblem::Preserved);
+            (v, problem)
+        }
+        Ok(None) => {
+            let problem = existing_backup(path).map(StoreLoadProblem::Preserved);
+            (T::default(), problem)
+        }
         Err(JsonReadFailure::Read(e)) => {
             log::warn!("Failed to read {} {}: {}", label, path.display(), e);
             (T::default(), Some(StoreLoadProblem::NotWritable))
@@ -179,5 +252,43 @@ mod tests {
             read_json::<Vec<i32>>(&bad),
             Err(JsonReadFailure::Parse(_))
         ));
+    }
+
+    #[test]
+    fn a_second_corruption_does_not_overwrite_the_first_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.json");
+        std::fs::write(&path, b"{first").unwrap();
+        let first = preserve_unparsable(&path).unwrap();
+        assert_eq!(first, dir.path().join("store.json.invalid"));
+        std::fs::write(&path, b"{second").unwrap();
+        let second = preserve_unparsable(&path).unwrap();
+        assert_eq!(second, dir.path().join("store.json.invalid.1"));
+        assert_eq!(std::fs::read(&first).unwrap(), b"{first");
+        assert_eq!(std::fs::read(&second).unwrap(), b"{second");
+    }
+
+    #[test]
+    fn the_same_corruption_reuses_its_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.json");
+        std::fs::write(&path, b"{broken").unwrap();
+        let a = preserve_unparsable(&path).unwrap();
+        let b = preserve_unparsable(&path).unwrap();
+        assert_eq!(a, b);
+        assert!(!dir.path().join("store.json.invalid.1").exists());
+    }
+
+    #[test]
+    fn unreadable_file_is_not_writable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.json");
+        // A directory in place of the file makes read_to_string fail with
+        // something other than NotFound.
+        std::fs::create_dir(&path).unwrap();
+        let (v, problem) = load_json_for_cache::<Vec<i32>>(&path, "test store");
+        assert!(v.is_empty());
+        assert_eq!(problem, Some(StoreLoadProblem::NotWritable));
+        assert!(guard_overwrite::<Vec<i32>>(&path, "test store").is_err());
     }
 }

@@ -973,6 +973,10 @@ mod tests {
         );
         assert!(preserved.starts_with("base\n\n"));
         assert!(preserved.contains(&backup.display().to_string()));
+        assert!(preserved.ends_with(&crate::fl!(
+            "tofu-trust-store-preserved",
+            path = backup.display().to_string()
+        )));
 
         let blocked =
             with_trust_store_notice("base".to_string(), Some(&StoreLoadProblem::NotWritable));

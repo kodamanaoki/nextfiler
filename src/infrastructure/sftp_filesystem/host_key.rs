@@ -116,6 +116,8 @@ impl KnownHostsStore {
 
     /// ホストの記録を削除して永続化する（接続プロファイル削除時に呼ぶ）。存在しなければ何もしない。
     pub fn remove(&self, host: &str, port: u16) -> Result<(), AppError> {
+        // NotWritable ではメモリを変える前に拒否する（変えると 2 回目の削除が素通りする）。
+        self.refuse_if_not_writable()?;
         let removed = {
             let mut guard = self.entries.lock().unwrap();
             guard.remove(&endpoint_key(host, port)).is_some()
@@ -123,14 +125,20 @@ impl KnownHostsStore {
         if removed { self.persist() } else { Ok(()) }
     }
 
-    fn persist(&self) -> Result<(), AppError> {
-        // 読めなかった原本・退避できなかった原本は、このセッションでは上書きしない。
+    /// 読めなかった原本・退避できなかった原本は、このセッションでは上書きしない。
+    fn refuse_if_not_writable(&self) -> Result<(), AppError> {
         if matches!(self.load_problem, Some(StoreLoadProblem::NotWritable)) {
             return Err(AppError::Io(std::io::Error::other(format!(
                 "refusing to overwrite {}: the existing file could not be read or preserved",
                 self.file_path.display()
             ))));
         }
+        Ok(())
+    }
+
+    fn persist(&self) -> Result<(), AppError> {
+        self.refuse_if_not_writable()?;
+        // ロックを握ったままディスクへ書く（並行する書き込みの順序が入れ替わらないようにするため）。
         let guard = self.entries.lock().unwrap();
         write_json_atomically(&self.file_path, &*guard)
     }
@@ -243,7 +251,7 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_file_does_not_erase_other_hosts_on_insert() {
+    fn corrupt_file_is_kept_in_backup_across_insert() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("known_hosts.json");
         {
@@ -275,8 +283,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("known_hosts.json");
         std::fs::write(&path, b"{not valid json").unwrap();
-        // 同名ディレクトリで退避（copy）を失敗させる。
-        std::fs::create_dir(dir.path().join("known_hosts.json.invalid")).unwrap();
+        // 退避先の名前を全部ディレクトリで塞いで、退避を失敗させる。
+        crate::infrastructure::json_file::block_all_backups(&path);
 
         let store = KnownHostsStore::with_path(path.clone());
         assert_eq!(store.load_problem(), Some(StoreLoadProblem::NotWritable));
@@ -296,5 +304,52 @@ mod tests {
             reloaded.evaluate("host", 22, "SHA256:abc"),
             HostKeyStatus::Match
         );
+    }
+
+    #[test]
+    fn backup_keeps_reporting_after_the_original_is_rewritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("known_hosts.json");
+        std::fs::write(&path, b"{not valid json").unwrap();
+        let backup = dir.path().join("known_hosts.json.invalid");
+
+        let store = KnownHostsStore::with_path(path.clone());
+        assert_eq!(
+            store.load_problem(),
+            Some(StoreLoadProblem::Preserved(backup.clone()))
+        );
+        store.insert("c", 22, "SHA256:ccc").unwrap();
+
+        // 本体は正しい JSON に置き換わったが、退避が残る間は問題として報告し続ける。
+        let reloaded = KnownHostsStore::with_path(path.clone());
+        assert_eq!(
+            reloaded.load_problem(),
+            Some(StoreLoadProblem::Preserved(backup.clone()))
+        );
+        assert_eq!(
+            reloaded.evaluate("c", 22, "SHA256:ccc"),
+            HostKeyStatus::Match
+        );
+
+        std::fs::remove_file(&backup).unwrap();
+        let cleared = KnownHostsStore::with_path(path);
+        assert_eq!(cleared.load_problem(), None);
+    }
+
+    #[test]
+    fn remove_is_refused_without_touching_memory_when_not_writable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("known_hosts.json");
+        std::fs::write(&path, b"{not valid json").unwrap();
+        crate::infrastructure::json_file::block_all_backups(&path);
+
+        let store = KnownHostsStore::with_path(path.clone());
+        assert_eq!(store.load_problem(), Some(StoreLoadProblem::NotWritable));
+        // insert はメモリへ入れたあと persist が拒否する（順序は #2876 の範囲）。
+        assert!(store.insert("c", 22, "SHA256:ccc").is_err());
+        assert!(store.remove("c", 22).is_err());
+        assert!(store.get("c", 22).is_some());
+        assert!(store.remove("c", 22).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"{not valid json");
     }
 }
