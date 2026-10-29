@@ -3,100 +3,105 @@ use crate::domain::error::AppError;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-/// 資格情報の種別。
+/// The kind of credential.
 ///
-/// [`Credential`] の秘匿部を含まない識別子で、接続プロファイル
-/// （[`crate::domain::connection_profile::ConnectionProfile`]）へメタデータとして記録し、
-/// 「どの種別の資格情報を復号すべきか」を UI や再接続処理へ伝えるために使う。
+/// An identifier that does not contain the secret part of a [`Credential`]. It is recorded as
+/// metadata in the connection profile ([`crate::domain::connection_profile::ConnectionProfile`])
+/// and used to tell the UI and the reconnection processing "which kind of credential should be
+/// decrypted".
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CredentialKind {
-    /// ユーザー名 + パスワード（SMB / FTP / WebDAV 等）。
+    /// User name + password (SMB / FTP / WebDAV, etc.).
     UsernamePassword,
-    /// 秘密鍵ファイル + パスフレーズ（SFTP 等）。
+    /// Private key file + passphrase (SFTP, etc.).
     PrivateKey,
-    /// SSH エージェント（OpenSSH agent / Pageant）に署名を委ねる（SFTP、#949）。
+    /// Delegates signing to an SSH agent (OpenSSH agent / Pageant) (SFTP, #949).
     SshAgent,
-    /// アクセスキー ID + シークレットアクセスキー（S3 / S3 互換、#407）。
+    /// Access key ID + secret access key (S3 / S3-compatible, #407).
     AccessKey,
-    /// ログイン名 + API トークン（Seafile、#2537）。
+    /// Login name + API token (Seafile, #2537).
     ApiToken,
-    /// ログイン名 + 保存したセッション（MEGA、#2536）。
+    /// Login name + saved session (MEGA, #2536).
     MegaSession,
-    /// OAuth 2.0 トークン（クラウドストレージ）。
+    /// OAuth 2.0 token (cloud storage).
     Oauth,
 }
 
-/// プロトコル非依存の資格情報の共通抽象。
+/// A common abstraction of credentials, independent of the protocol.
 ///
-/// OAuth トークン・ユーザー名+パスワード・秘密鍵+パスフレーズを単一の型で表現する。
-/// 新しいプロトコル FS は、対応する variant を選んで接続プロファイルへ紐づけるだけで
-/// 資格情報管理（DPAPI 暗号化保存・再接続時の復号）を得られる。
+/// It represents an OAuth token, user name + password, and private key + passphrase with a single
+/// type. A new protocol FS gets credential management (DPAPI-encrypted storage and decryption on
+/// reconnection) just by choosing the corresponding variant and linking it to a connection
+/// profile.
 ///
-/// 将来的にアクセスキー + シークレット（S3、#407）のような方式も variant 追加で拡張できる。
+/// In the future, schemes such as access key + secret (S3, #407) can also be extended by adding a
+/// variant.
 ///
-/// # 永続化フォーマット
+/// # Persistence format
 ///
-/// `#[serde(tag = "type", content = "data")]` による隣接タグ付きで JSON 化する。
-/// 旧来の「素の [`AuthToken`] JSON」（OAuth）や「[`AuthToken`] へパスワードを詰めた JSON」（SMB）
-/// とは構造が明確に異なる（`type` フィールドの有無）ため、読み込み側で新旧を判別して
-/// 遅延移行できる。
+/// It is turned into JSON with an adjacent tag via `#[serde(tag = "type", content = "data")]`. The
+/// structure is clearly different (the presence of the `type` field) from the legacy "bare
+/// [`AuthToken`] JSON" (OAuth) and "JSON that stuffs a password into an [`AuthToken`]" (SMB), so
+/// the reading side can tell old from new and migrate lazily.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data")]
 pub enum Credential {
-    /// ユーザー名 + パスワード。`domain` は Windows ドメイン等の任意項目。
+    /// User name + password. `domain` is an optional item such as a Windows domain.
     UsernamePassword {
         username: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         domain: Option<String>,
         password: String,
     },
-    /// 秘密鍵ファイル + パスフレーズ。`key_path` はローカルの秘密鍵ファイルパス。
+    /// Private key file + passphrase. `key_path` is the path of the local private key file.
     PrivateKey {
         username: String,
         key_path: PathBuf,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         passphrase: Option<String>,
     },
-    /// SSH エージェント認証（#949）。鍵も署名鍵の所在もエージェントが持つため、
-    /// この variant 自体は**秘匿情報を含まない**（ユーザー名のみ）。
+    /// SSH agent authentication (#949). Both the key and the location of the signing key belong to
+    /// the agent, so this variant itself **contains no secret information** (only the user name).
     SshAgent { username: String },
-    /// アクセスキー ID + シークレットアクセスキー（S3 / S3 互換、#407）。
+    /// Access key ID + secret access key (S3 / S3-compatible, #407).
     ///
-    /// `access_key_id` は非秘匿の識別子（AWS の `AKIA…`）で、AWS Signature Version 4 の
-    /// `Credential=` にそのまま現れる。`secret_access_key` が秘匿部。
+    /// `access_key_id` is a non-secret identifier (AWS's `AKIA…`) and appears as is in the
+    /// `Credential=` of AWS Signature Version 4. `secret_access_key` is the secret part.
     ///
-    /// `region` は認証情報そのものではないが**署名の資格情報スコープに入る**ため、
-    /// 秘密鍵と 1 組で持つ（AWS は `ap-northeast-1` 等、Cloudflare R2 は `auto`、
-    /// MinIO は既定 `us-east-1`）。ずれると署名が `SignatureDoesNotMatch` で弾かれる。
+    /// `region` is not the authentication information itself, but it **enters the credential scope
+    /// of the signature**, so it is held as a set with the secret key (AWS has `ap-northeast-1` and
+    /// the like, Cloudflare R2 has `auto`, MinIO defaults to `us-east-1`). If it is off, the
+    /// signature is rejected with `SignatureDoesNotMatch`.
     AccessKey {
         access_key_id: String,
         secret_access_key: String,
         region: String,
     },
-    /// ログイン名 + API トークン（Seafile、#2537）。
+    /// Login name + API token (Seafile, #2537).
     ///
-    /// **パスワードは保存しない。** 2FA が有効な利用者ではパスワードを保存しても再利用できず
-    /// （毎回ワンタイムコードが要る）、トークンは利用者ごとに 1 本でログインのたびに同じ値が
-    /// 返るので、トークンだけを持てば再接続できる。`username` は非秘匿のログイン名
-    /// （メールアドレス）で、`token` が秘匿部。
+    /// **The password is not saved.** For a user with 2FA enabled, a saved password cannot be
+    /// reused (a one-time code is needed every time), and the token is one per user and the same
+    /// value is returned at every login, so holding only the token is enough to reconnect.
+    /// `username` is a non-secret login name (an email address), and `token` is the secret part.
     ApiToken { username: String, token: String },
-    /// ログイン名 + 保存したセッション（MEGA、#2536）。
+    /// Login name + saved session (MEGA, #2536).
     ///
-    /// `session` は MEGA のセッションの保存用バイト列（SDK `dumpsession` 形式。`0x01 ||
-    /// ECB(セッション鍵, マスター鍵) || sid`）の base64url。**マスター鍵は平文では入らず**、
-    /// サーバーだけが持つセッション鍵で包まれた形でしか入らない（それでも `sid` と合わせれば
-    /// セッションを再開できる秘密なので、保存は DPAPI で暗号化する）。
+    /// `session` is the base64url of the byte sequence for saving a MEGA session (the SDK
+    /// `dumpsession` format. `0x01 || ECB(session key, master key) || sid`). **The master key does
+    /// not enter in plaintext**, and enters only wrapped with the session key that only the server
+    /// holds (even so, together with `sid` it is a secret that can resume the session, so storage is
+    /// encrypted with DPAPI).
     ///
-    /// **パスワードは保存しない。** 2FA が有効なアカウントではパスワードを保存しても再利用できず
-    /// （毎回ワンタイムコードが要る）、セッションだけで再開できる。`username` は非秘匿のログイン名
-    /// （メールアドレス）で、`session` が秘匿部。
+    /// **The password is not saved.** For an account with 2FA enabled, a saved password cannot be
+    /// reused (a one-time code is needed every time), and the session alone can resume. `username`
+    /// is a non-secret login name (an email address), and `session` is the secret part.
     MegaSession { username: String, session: String },
-    /// OAuth 2.0 トークン。既存の [`AuthToken`] をそのまま保持する。
+    /// An OAuth 2.0 token. Holds an existing [`AuthToken`] as is.
     Oauth(AuthToken),
 }
 
 impl Credential {
-    /// この資格情報の種別を返す。
+    /// Returns the kind of this credential.
     pub fn kind(&self) -> CredentialKind {
         match self {
             Credential::UsernamePassword { .. } => CredentialKind::UsernamePassword,
@@ -109,11 +114,11 @@ impl Credential {
         }
     }
 
-    /// 非秘匿のユーザー名を返す（OAuth は保持しないため `None`）。
+    /// Returns the non-secret user name (`None` for OAuth, which does not hold one).
     ///
-    /// S3 のアクセスキー ID は「接続を識別する非秘匿の名前」として同じ位置づけなので
-    /// ここから返す（接続プロファイルの `username` に載り、`s3://AKIA…@host/…` の形で
-    /// 正規 URL にも現れる）。
+    /// The S3 access key ID has the same standing as "a non-secret name that identifies a
+    /// connection", so it is returned from here (it is carried in the `username` of the connection
+    /// profile and also appears in the canonical URL in the form `s3://AKIA…@host/…`).
     pub fn username(&self) -> Option<&str> {
         match self {
             Credential::UsernamePassword { username, .. }
@@ -133,16 +138,17 @@ impl From<AuthToken> for Credential {
     }
 }
 
-/// 秘匿資格情報の永続化 trait（方式非依存）。
+/// The persistence trait of secret credentials (independent of the method).
 ///
-/// 具体実装は infrastructure 層（DPAPI 暗号化 + ローカルファイル）に置く。1 インスタンスが
-/// 1 つの資格情報（1 キー）に対応する点は既存の [`crate::domain::auth::TokenStorage`] と揃える。
+/// The concrete implementation is placed in the infrastructure layer (DPAPI encryption + a local
+/// file). That one instance corresponds to one credential (one key) is aligned with the existing
+/// [`crate::domain::auth::TokenStorage`].
 pub trait CredentialStore: Send + Sync {
-    /// 資格情報を暗号化して保存する。
+    /// Encrypts and saves a credential.
     fn save(&self, credential: &Credential) -> Result<(), AppError>;
-    /// 保存済み資格情報を復号して返す。未保存なら `None`。
+    /// Decrypts and returns the saved credential. `None` if nothing is saved.
     fn load(&self) -> Result<Option<Credential>, AppError>;
-    /// 保存済み資格情報を削除する。存在しなければ何もしない。
+    /// Deletes the saved credential. Does nothing if it does not exist.
     fn delete(&self) -> Result<(), AppError>;
 }
 
@@ -214,7 +220,7 @@ mod tests {
         };
         assert_eq!(agent.username(), Some("carol"));
 
-        // アクセスキー ID は非秘匿の識別子なので username として露出する。
+        // The access key ID is a non-secret identifier, so it is exposed as username.
         let access_key = Credential::AccessKey {
             access_key_id: "AKIAEXAMPLE".to_string(),
             secret_access_key: "secret".to_string(),
@@ -268,8 +274,9 @@ mod tests {
 
     #[test]
     fn test_ssh_agent_carries_no_secret() {
-        // エージェント認証は鍵も署名もエージェント側にあるため、永続化 JSON に
-        // 秘匿情報（パスワード／パスフレーズ／鍵パス）が現れないことを固定する。
+        // With agent authentication, both the key and the signing are on the agent side, so this
+        // pins that no secret information (password / passphrase / key path) appears in the
+        // persisted JSON.
         let cred = Credential::SshAgent {
             username: "carol".to_string(),
         };
@@ -294,8 +301,9 @@ mod tests {
 
     #[test]
     fn test_access_key_carries_region() {
-        // リージョンは署名の資格情報スコープに入るため、秘密鍵と 1 組で永続化されること。
-        // 落とすと復元後の署名が SignatureDoesNotMatch になる。
+        // The region enters the credential scope of the signature, so it must be persisted as a set
+        // with the secret key. If it is dropped, the signature after restoration gives
+        // SignatureDoesNotMatch.
         let cred = Credential::AccessKey {
             access_key_id: "AKIAEXAMPLE".to_string(),
             secret_access_key: "secret".to_string(),
@@ -319,7 +327,7 @@ mod tests {
         assert_eq!(restored, cred);
         let value: serde_json::Value = serde_json::to_value(&cred).unwrap();
         assert_eq!(value["type"], "ApiToken");
-        // パスワードは保存しない（2FA ではパスワードを再利用できない）。
+        // The password is not saved (with 2FA a password cannot be reused).
         assert!(value["data"].get("password").is_none());
     }
 
@@ -336,7 +344,7 @@ mod tests {
         assert_eq!(restored, cred);
         let value: serde_json::Value = serde_json::to_value(&cred).unwrap();
         assert_eq!(value["type"], "MegaSession");
-        // パスワードは保存しない（2FA ではパスワードを再利用できない）。
+        // The password is not saved (with 2FA a password cannot be reused).
         assert!(value["data"].get("password").is_none());
     }
 
@@ -350,7 +358,8 @@ mod tests {
 
     #[test]
     fn test_tagged_format_has_type_field() {
-        // 隣接タグ付きにより新形式は必ず "type" を持つ。旧「素の AuthToken JSON」との判別に使う。
+        // Thanks to the adjacent tag, the new format always has "type". It is used to tell it apart
+        // from the old "bare AuthToken JSON".
         let cred = Credential::UsernamePassword {
             username: "u".to_string(),
             domain: None,
@@ -363,7 +372,7 @@ mod tests {
 
     #[test]
     fn test_bare_auth_token_json_is_not_credential() {
-        // 旧 OAuth トークンファイル（素の AuthToken JSON）は Credential として解釈できない。
+        // The old OAuth token file (bare AuthToken JSON) cannot be interpreted as a Credential.
         let bare = serde_json::to_string(&sample_oauth_token()).unwrap();
         assert!(serde_json::from_str::<Credential>(&bare).is_err());
     }

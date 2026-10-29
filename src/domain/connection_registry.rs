@@ -1,45 +1,50 @@
-//! 接続型 FS の保存済み接続を管理する抽象（#1329）。
+//! An abstraction that manages the saved connections of connection file systems (#1329).
 //!
-//! SFTP / FTP / WebDAV / S3 の各接続ホルダー（infrastructure 層）が実装し、接続管理 UI は
-//! 本 trait 越しにだけ触る。プロトコルごとに異なる「エンドポイントの識別子」「TOFU 記録の
-//! 有無」「実セッションを持つか」は実装側へ閉じ込め、UI からは一覧・切断・削除の 3 操作に
-//! 見えるようにする。
+//! The connection holders (infrastructure layer) of SFTP / FTP / WebDAV / S3 implement it, and the
+//! connection management UI touches them only through this trait. What differs per protocol — "the
+//! identifier of the endpoint", "whether a TOFU record exists", "whether it holds a real session" —
+//! is confined to the implementation side, so that from the UI it looks like three operations:
+//! list, disconnect and delete.
 //!
-//! # 「切断」と「削除」の違い
+//! # The difference between "disconnect" and "delete"
 //!
-//! - [`disconnect`](ConnectionRegistry::disconnect): 現在確立しているセッションを閉じ、生成済みの
-//!   [`FileSystem`](crate::domain::file_system::FileSystem) をキャッシュから外す。**保存済みの
-//!   プロファイル・資格情報・TOFU 記録は残す**ため、次にそのパスへ移動すると自動で再接続する。
-//! - [`forget`](ConnectionRegistry::forget): 切断したうえで、保存済みプロファイル・資格情報・
-//!   TOFU 記録（ホスト鍵／サーバー証明書）まで消す。以後の移動は接続ダイアログへ誘導される。
+//! - [`disconnect`](ConnectionRegistry::disconnect): closes the currently established session and
+//!   removes the created [`FileSystem`](crate::domain::file_system::FileSystem) from the cache.
+//!   **The saved profile, credentials and TOFU record are kept**, so navigating to that path next
+//!   reconnects automatically.
+//! - [`forget`](ConnectionRegistry::forget): after disconnecting, also erases the saved profile,
+//!   credentials and TOFU record (host key / server certificate). Later navigation is guided to the
+//!   connection dialog.
 
 use crate::domain::connection_profile::ConnectionProfile;
 use crate::domain::error::AppError;
 
-/// 1 プロトコル分の保存済み接続を束ねるレジストリ。
+/// A registry that bundles the saved connections of one protocol.
 ///
-/// 実装は infrastructure 層の接続ホルダー（`SftpConnections` など）。1 ホルダーが複数スキームを
-/// 扱うことがある（FTP は `ftp` / `ftps`、WebDAV は `webdav` / `davs`、S3 は `s3` / `s3http`）。
+/// The implementation is a connection holder of the infrastructure layer (such as
+/// `SftpConnections`). One holder may handle multiple schemes (FTP has `ftp` / `ftps`, WebDAV has
+/// `webdav` / `davs`, S3 has `s3` / `s3http`).
 pub trait ConnectionRegistry: Send + Sync {
-    /// 保存済み接続プロファイルの一覧を返す。未保存なら空。
+    /// Returns the list of saved connection profiles. Empty if nothing is saved.
     fn list(&self) -> Vec<ConnectionProfile>;
 
-    /// このエンドポイントの [`FileSystem`](crate::domain::file_system::FileSystem) を
-    /// アプリが現在保持しているか（＝[`disconnect`](Self::disconnect) の対象になるか）。
+    /// Whether the app currently holds the [`FileSystem`](crate::domain::file_system::FileSystem) of
+    /// this endpoint (= whether it is a target of [`disconnect`](Self::disconnect)).
     ///
-    /// **ソケットが今この瞬間張られているかではない。** 接続型 FS はいずれも遅延接続で、
-    /// 生成しただけでは繋がず、プールしたセッションはアイドルのまま保持される。UI の状態列は
-    /// この定義のまま表示する。
+    /// **This is not whether a socket is open at this very moment.** Every connection file system
+    /// connects lazily, creating one alone does not connect, and a pooled session is kept idle. The
+    /// status column of the UI is displayed with this definition as is.
     fn is_mounted(&self, profile: &ConnectionProfile) -> bool;
 
-    /// セッションを閉じ、生成済み FS をキャッシュから外す。保存済みの設定は消さない。
+    /// Closes the session and removes the created FS from the cache. Saved settings are not erased.
     ///
-    /// 未接続（`is_mounted` が false）でも呼んでよい（何もしない）。ペインが `Arc` を掴んだままでも
-    /// アイドルセッションは閉じられ、次の操作で改めて接続される。
+    /// It may be called even when not connected (`is_mounted` is false) (it does nothing). Even if a
+    /// pane keeps holding the `Arc`, the idle session is closed and connected again by the next
+    /// operation.
     fn disconnect(&self, profile: &ConnectionProfile);
 
-    /// 切断したうえで、保存済みプロファイル・資格情報・TOFU 記録を削除する。
+    /// After disconnecting, deletes the saved profile, credentials and TOFU record.
     ///
-    /// 存在しないエントリに対して呼んでも成功する（冪等）。
+    /// It succeeds even when called on an entry that does not exist (idempotent).
     fn forget(&self, profile: &ConnectionProfile) -> Result<(), AppError>;
 }

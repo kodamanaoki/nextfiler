@@ -2,16 +2,17 @@ use crate::domain::error::AppError;
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// デフォルト Client ID（NextFiler 公式）
+/// The default Client ID (the official NextFiler one)
 ///
-/// パブリッククライアント（ネイティブ）＋PKCE 構成のため、`client_id` は公開識別子であり
-/// ソースへ埋め込んでも秘匿性の問題はない（`client_secret` は使用しない）。
-/// マルチテナント運用のため、対応する Azure アプリ登録は「任意の組織ディレクトリのアカウント」
-/// として登録し、`tenant_id` は `DEFAULT_TENANT_ID` = `"common"` を既定とする。
+/// Because this is a public client (native) + PKCE configuration, `client_id` is a public
+/// identifier, and embedding it in the source poses no confidentiality problem (`client_secret` is
+/// not used). For multi-tenant operation, the corresponding Azure app registration is registered as
+/// "accounts in any organizational directory", and `tenant_id` defaults to `DEFAULT_TENANT_ID` =
+/// `"common"`.
 pub const DEFAULT_CLIENT_ID: &str = "40d7f742-05cf-4c06-897a-c0f6009a1716";
 pub const DEFAULT_TENANT_ID: &str = "common";
 
-/// SharePoint 用スコープ
+/// Scopes for SharePoint
 pub const SHAREPOINT_SCOPES: &[&str] = &[
     "Files.ReadWrite",
     "Sites.ReadWrite.All",
@@ -19,7 +20,7 @@ pub const SHAREPOINT_SCOPES: &[&str] = &[
     "offline_access",
 ];
 
-/// OneDrive for Business 用スコープ
+/// Scopes for OneDrive for Business
 pub const ONEDRIVE_BUSINESS_SCOPES: &[&str] = &[
     "Files.ReadWrite",
     "Files.ReadWrite.All",
@@ -27,8 +28,8 @@ pub const ONEDRIVE_BUSINESS_SCOPES: &[&str] = &[
     "offline_access",
 ];
 
-/// Microsoft Business (SharePoint + OneDrive for Business) 統合スコープ
-/// 同一 Azure AD テナントで両サービスを単一ログインで利用するためのスコープ
+/// Combined scopes for Microsoft Business (SharePoint + OneDrive for Business)
+/// Scopes for using both services with a single sign-in in the same Azure AD tenant
 pub const MICROSOFT_BUSINESS_SCOPES: &[&str] = &[
     "Files.ReadWrite",
     "Files.ReadWrite.All",
@@ -37,25 +38,25 @@ pub const MICROSOFT_BUSINESS_SCOPES: &[&str] = &[
     "offline_access",
 ];
 
-/// OneDrive Personal (MSA) 用スコープ
-/// consumers エンドポイント経由で Graph API を使用するため Microsoft Graph スコープを指定する
+/// Scopes for OneDrive Personal (MSA)
+/// Microsoft Graph scopes are specified because the Graph API is used via the consumers endpoint
 pub const ONEDRIVE_PERSONAL_SCOPES: &[&str] = &["Files.ReadWrite", "User.Read", "offline_access"];
 
-/// Google Drive 用スコープ
+/// Scopes for Google Drive
 pub const GOOGLE_DRIVE_SCOPES: &[&str] = &[
     "https://www.googleapis.com/auth/drive",
     "https://www.googleapis.com/auth/userinfo.email",
     "https://www.googleapis.com/auth/userinfo.profile",
 ];
 
-/// Dropbox 用スコープ
+/// Scopes for Dropbox
 ///
-/// `sharing.read` は共有リンクの解決（#1806）に要る——`sharing/get_shared_link_metadata` は
-/// このスコープでしか呼べず、`files.metadata.read` では 401 になる。**既存のトークンには
-/// 付いていない**（Dropbox のリフレッシュトークンは発行時のスコープに縛られ、リフレッシュでは
-/// 増えない）ので、更新後に共有リンクを開くと 1 度だけ `error-unauthorized`
-/// （「もう一度ログインしてください」）が出て、再ログインで解消する。App Console 側でも
-/// この権限を有効にしておくこと。
+/// `sharing.read` is needed to resolve shared links (#1806) — `sharing/get_shared_link_metadata`
+/// can be called only with this scope, and with `files.metadata.read` it returns 401. **Existing
+/// tokens do not have it** (a Dropbox refresh token is bound to the scopes at issuance and does not
+/// gain more on refresh), so after an update, opening a shared link shows `error-unauthorized`
+/// ("Please sign in again") once, and signing in again resolves it. Enable this permission on the
+/// App Console side as well.
 pub const DROPBOX_SCOPES: &[&str] = &[
     "files.content.read",
     "files.content.write",
@@ -63,39 +64,41 @@ pub const DROPBOX_SCOPES: &[&str] = &[
     "sharing.read",
 ];
 
-/// Box 用スコープ
+/// Scopes for Box
 ///
-/// `root_readwrite` は認証ユーザーに対する読み書きアクセス（アップロード/ダウンロード/
-/// フォルダー作成/削除など）。authorize リクエストで省略するとアプリ作成時の設定が
-/// 使われるが、明示的に指定する。
+/// `root_readwrite` is read/write access to the authenticated user (upload / download / folder
+/// creation / deletion, etc.). If omitted in the authorize request, the setting made when the app
+/// was created is used, but it is specified explicitly.
 pub const BOX_SCOPES: &[&str] = &["root_readwrite"];
 
-/// pCloud の Client ID（NextFiler 公式アプリ、#2534）。
+/// The pCloud Client ID (the official NextFiler app, #2534).
 ///
-/// pCloud の OAuth は認可コードの交換（`oauth2_token`）に `client_secret` を要求し、PKCE も
-/// 無い。secret は埋め込めないので、**トークン（implicit）フロー**を使う——こちらは
-/// `client_id` だけで完結する（2026-10-20 実測）。`client_id` は公開識別子なので埋め込んでよい。
-/// pCloud の My Apps で「Allow implicit grant」と Redirect URI `http://localhost:48486` を
-/// 有効にしてある前提。
+/// pCloud's OAuth requires `client_secret` for exchanging the authorization code (`oauth2_token`)
+/// and has no PKCE either. The secret cannot be embedded, so the **token (implicit) flow** is used
+/// — this one completes with `client_id` alone (measured on 2026-10-20). `client_id` is a public
+/// identifier, so it may be embedded. This presumes that "Allow implicit grant" and the Redirect
+/// URI `http://localhost:48486` are enabled in pCloud's My Apps.
 pub const PCLOUD_CLIENT_ID: &str = "YsSiHAq9JM4";
 
-/// pCloud の API ホスト（米国・EU）。アカウントのデータ所在地ごとに固定で、**他方のホストへ
-/// 投げたトークンは不正なトークンと同じ `result: 2094` で拒まれる**（2026-10-20 実測）。
-/// 呼び出し側はこの順に試し、`2094` 以外が返ったほうを使う。
+/// The pCloud API hosts (US and EU). They are fixed per data location of the account, and **a token
+/// thrown at the other host is rejected with `result: 2094`, the same as an invalid token**
+/// (measured on 2026-10-20). The caller tries them in this order and uses the one that returned
+/// something other than `2094`.
 pub const PCLOUD_API_HOSTS: [&str; 2] = ["api.pcloud.com", "eapi.pcloud.com"];
 
-/// pCloud のトークンを保存するときの有効期限。
+/// The expiry used when saving a pCloud token.
 ///
-/// トークンフローの応答には `expires_in` もリフレッシュトークンも無く、OAuth トークンでは
-/// 期限を問い合わせる `listtokens` も `1000 Log in required` で拒まれる（実測）。文書にある
-/// ログイントークンの既定（`authexpire` = 1 年）を仮置きする。これより前にサーバー側で
-/// 失効した場合は API が `2094` を返し、FS は `Unauthorized` として再ログインを促す。
+/// The token-flow response has neither `expires_in` nor a refresh token, and for an OAuth token
+/// even `listtokens`, which queries the expiry, is rejected with `1000 Log in required` (measured).
+/// The default of the login token in the documentation (`authexpire` = 1 year) is used as a
+/// placeholder. If it is revoked on the server side before then, the API returns `2094`, and the FS
+/// prompts for signing in again as `Unauthorized`.
 pub const PCLOUD_TOKEN_LIFETIME: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 
-/// 後方互換エイリアス
+/// A backward-compatibility alias
 pub const DEFAULT_SCOPES: &[&str] = MICROSOFT_BUSINESS_SCOPES;
 
-/// 認証サービスの種別
+/// The kind of authentication service
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum ServiceType {
     #[default]
@@ -109,12 +112,13 @@ pub enum ServiceType {
 }
 
 impl ServiceType {
-    /// ログ・認証起動用の安定したブランド識別子（`&'static str`）。
+    /// A stable brand identifier for logs and for starting authentication (`&'static str`).
     ///
-    /// i18n 表示ラベル（`tree-*`、統合スキームレジストリの `service_display_label`）が
-    /// ロケール依存の `String` を返すのに対し、こちらはロケール非依存で `'static`。
-    /// `AuthenticationOrchestrator::run_login` の `log_name`（`&'static str` 要求）や
-    /// ログ出力に使う（#780、旧・呼び出し側の文字列リテラル直書きを集約）。
+    /// Whereas the i18n display labels (`tree-*`, `service_display_label` of the unified scheme
+    /// registry) return a locale-dependent `String`, this one is locale-independent and `'static`.
+    /// It is used for the `log_name` of `AuthenticationOrchestrator::run_login` (which requires
+    /// `&'static str`) and for log output (#780, consolidating the string literals that callers used
+    /// to write directly).
     pub fn brand_name(&self) -> &'static str {
         match self {
             ServiceType::SharePoint => "SharePoint",
@@ -128,7 +132,7 @@ impl ServiceType {
     }
 }
 
-/// 認証設定（方式非依存）
+/// Authentication settings (independent of the method)
 #[derive(Debug, Clone)]
 pub struct AuthConfig {
     pub client_id: String,
@@ -138,11 +142,13 @@ pub struct AuthConfig {
     pub service_type: ServiceType,
 }
 
-/// 空文字・空白のみの設定値を「未設定」(`None`) として扱うよう正規化する。
+/// Normalizes a setting value that is an empty string or only whitespace so that it is treated as
+/// "unset" (`None`).
 ///
-/// 過去のテナント GUID を消した跡などで `tenant_id = ""` が残ると `Some("")` となり、
-/// `Option` ベースの fallback が効かずエンドポイントが壊れる。trim 後に空であれば
-/// `None` に倒し、既定値（`tenant_id` なら `"common"`）へ確実にフォールバックさせる。
+/// If `tenant_id = ""` is left behind, for example after a past tenant GUID was erased, it becomes
+/// `Some("")`, the `Option`-based fallback does not take effect, and the endpoint breaks. If it is
+/// empty after trimming, it falls to `None`, so that it reliably falls back to the default value
+/// (`"common"` for `tenant_id`).
 fn normalize_optional(value: &Option<String>) -> Option<String> {
     value
         .as_ref()
@@ -151,21 +157,23 @@ fn normalize_optional(value: &Option<String>) -> Option<String> {
         .map(|s| s.to_string())
 }
 
-/// `client_id` を解決する（未設定・空文字・空白は `DEFAULT_CLIENT_ID`）。
+/// Resolves `client_id` (unset, an empty string, or whitespace becomes `DEFAULT_CLIENT_ID`).
 fn resolve_client_id(value: &Option<String>) -> String {
     normalize_optional(value).unwrap_or_else(|| DEFAULT_CLIENT_ID.to_string())
 }
 
-/// `tenant_id` を解決する（未設定・空文字・空白は `DEFAULT_TENANT_ID` = `"common"`）。
+/// Resolves `tenant_id` (unset, an empty string, or whitespace becomes `DEFAULT_TENANT_ID` =
+/// `"common"`).
 ///
-/// これにより特定テナント GUID に依存せず、配布既定の `common` で動作する。
+/// This makes it work with the distribution default `common` without depending on a specific
+/// tenant GUID.
 fn resolve_tenant_id(value: &Option<String>) -> String {
     normalize_optional(value).unwrap_or_else(|| DEFAULT_TENANT_ID.to_string())
 }
 
 impl AuthConfig {
-    /// Microsoft Identity Platform エンドポイントに使用するテナントセグメントを返す
-    /// OneDrivePersonal (MSA) の場合は "consumers"、それ以外は tenant_id
+    /// Returns the tenant segment used for the Microsoft Identity Platform endpoint.
+    /// "consumers" for OneDrivePersonal (MSA), tenant_id otherwise
     pub fn tenant_segment(&self) -> &str {
         match self.service_type {
             ServiceType::OneDrivePersonal => "consumers",
@@ -177,7 +185,7 @@ impl AuthConfig {
         }
     }
 
-    /// SharePoint 用 AuthConfig を生成
+    /// Creates an AuthConfig for SharePoint
     pub fn from_sharepoint_config(sp: &Option<super::config::SharePointConfig>) -> Self {
         match sp {
             Some(c) => Self {
@@ -191,7 +199,7 @@ impl AuthConfig {
         }
     }
 
-    /// OneDrive for Business 用 AuthConfig を生成
+    /// Creates an AuthConfig for OneDrive for Business
     pub fn from_onedrive_business_config(od: &Option<super::config::OneDriveConfig>) -> Self {
         match od {
             Some(c) => Self {
@@ -215,8 +223,9 @@ impl AuthConfig {
         }
     }
 
-    /// Microsoft Business (SharePoint + OneDrive for Business) 統合 AuthConfig を生成
-    /// SharePoint の client_id / tenant_id を使用し、両サービスのスコープをまとめてリクエストする
+    /// Creates the combined AuthConfig for Microsoft Business (SharePoint + OneDrive for Business).
+    /// It uses the client_id / tenant_id of SharePoint and requests the scopes of both services
+    /// together
     pub fn from_microsoft_business_config(sp: &Option<super::config::SharePointConfig>) -> Self {
         match sp {
             Some(c) => Self {
@@ -239,14 +248,14 @@ impl AuthConfig {
         }
     }
 
-    /// OneDrive Personal (MSA) 用 AuthConfig を生成
-    /// MSA は tenant_id に関わらず "consumers" エンドポイントを使用する
+    /// Creates an AuthConfig for OneDrive Personal (MSA)
+    /// MSA uses the "consumers" endpoint regardless of tenant_id
     pub fn from_onedrive_personal_config(od: &Option<super::config::OneDriveConfig>) -> Self {
         match od {
             Some(c) => Self {
                 client_id: resolve_client_id(&c.client_id),
                 client_secret: None,
-                // MSA は OneDriveConfig の tenant_id を無視して "consumers" に固定
+                // MSA ignores the tenant_id of OneDriveConfig and is fixed to "consumers"
                 tenant_id: DEFAULT_TENANT_ID.to_string(),
                 scopes: ONEDRIVE_PERSONAL_SCOPES
                     .iter()
@@ -265,16 +274,17 @@ impl AuthConfig {
         }
     }
 
-    /// Google Drive 用 AuthConfig を生成する（Bring-your-own credentials）。
+    /// Creates an AuthConfig for Google Drive (Bring-your-own credentials).
     ///
-    /// Google の「デスクトップアプリ」型 OAuth は PKCE を用いても token 交換に
-    /// `client_secret` が必須で、仕様上 secret をドロップできない。そのため NextFiler は
-    /// 公式 secret を同梱せず、ユーザーが自分の GCP プロジェクトで発行した
-    /// `client_id` / `client_secret` を登録する方式を採る。
+    /// Google's "desktop app" type of OAuth requires `client_secret` for the token exchange even
+    /// when PKCE is used, and by specification the secret cannot be dropped. Therefore NextFiler
+    /// does not bundle an official secret, and takes the approach in which the user registers the
+    /// `client_id` / `client_secret` issued in their own GCP project.
     ///
-    /// 未設定でも他サービスのような `DEFAULT_CLIENT_ID`（Microsoft の GUID）へは
-    /// フォールバックしない（Google では無意味なため）。未設定時は空の `client_id` と
-    /// `None` の secret を持つ「未構成」状態となり、[`AuthConfig::is_ready`] が `false` を返す。
+    /// Even when unset, it does not fall back to `DEFAULT_CLIENT_ID` (a Microsoft GUID) as other
+    /// services do (because it is meaningless for Google). When unset, it is in an "unconfigured"
+    /// state with an empty `client_id` and a `None` secret, and [`AuthConfig::is_ready`] returns
+    /// `false`.
     pub fn for_google_drive(client_id: Option<String>, client_secret: Option<String>) -> Self {
         Self {
             client_id: normalize_optional(&client_id).unwrap_or_default(),
@@ -285,13 +295,14 @@ impl AuthConfig {
         }
     }
 
-    /// Box 用 AuthConfig を生成する（Bring-your-own credentials）。
+    /// Creates an AuthConfig for Box (Bring-your-own credentials).
     ///
-    /// Box の OAuth 2.0 は confidential client（token 交換に `client_secret` 必須）で
-    /// PKCE 非対応のため、Google Drive と同じく secret をドロップできない。NextFiler は
-    /// 公式 secret を同梱せず、ユーザーが自分の Box アプリの `client_id` / `client_secret`
-    /// を登録する方式を採る。未設定時は空の `client_id` と `None` の secret を持つ
-    /// 「未構成」状態となり、[`AuthConfig::is_ready`] が `false` を返す。
+    /// Box's OAuth 2.0 is a confidential client (`client_secret` is required for the token
+    /// exchange) and does not support PKCE, so, as with Google Drive, the secret cannot be dropped.
+    /// NextFiler does not bundle an official secret, and takes the approach in which the user
+    /// registers the `client_id` / `client_secret` of their own Box app. When unset, it is in an
+    /// "unconfigured" state with an empty `client_id` and a `None` secret, and
+    /// [`AuthConfig::is_ready`] returns `false`.
     pub fn for_box(client_id: Option<String>, client_secret: Option<String>) -> Self {
         Self {
             client_id: normalize_optional(&client_id).unwrap_or_default(),
@@ -302,10 +313,11 @@ impl AuthConfig {
         }
     }
 
-    /// pCloud 用 AuthConfig を生成する（#2534）。
+    /// Creates an AuthConfig for pCloud (#2534).
     ///
-    /// 埋め込みの [`PCLOUD_CLIENT_ID`] だけで動く（secret 無しのトークンフロー）。pCloud の
-    /// 権限はアプリ登録で決まり、authorize にスコープの引数は無いので `scopes` は空。
+    /// It works with the embedded [`PCLOUD_CLIENT_ID`] alone (a token flow without a secret).
+    /// pCloud's permissions are decided at app registration, and authorize has no scope argument, so
+    /// `scopes` is empty.
     pub fn for_pcloud() -> Self {
         Self {
             client_id: PCLOUD_CLIENT_ID.to_string(),
@@ -316,11 +328,12 @@ impl AuthConfig {
         }
     }
 
-    /// 対話的ログインに必要な資格情報が揃っているか。
+    /// Whether the credentials needed for interactive sign-in are in place.
     ///
-    /// Google Drive / Box は BYO 方式のため `client_id` と `client_secret` の両方が必須。
-    /// Dropbox も BYO 方式だが PKCE で secret を持たないので `client_id` だけが必須（#2821）。
-    /// その他のサービスは埋め込みの `client_id` ＋ PKCE で動作するため常に `true`。
+    /// Google Drive / Box use the BYO approach, so both `client_id` and `client_secret` are
+    /// required. Dropbox is also BYO but uses PKCE and has no secret, so only `client_id` is
+    /// required (#2821). Other services work with the embedded `client_id` + PKCE, so this is
+    /// always `true`.
     pub fn is_ready(&self) -> bool {
         match self.service_type {
             ServiceType::GoogleDrive | ServiceType::Box => {
@@ -331,15 +344,15 @@ impl AuthConfig {
         }
     }
 
-    /// Dropbox 用 AuthConfig を生成する（Bring-your-own app key）。
+    /// Creates an AuthConfig for Dropbox (Bring-your-own app key).
     ///
-    /// Dropbox はパブリッククライアント＋PKCE フローのため `client_secret` を送らない
-    /// （`OAuthTokenProvider` は `client_secret` が `None` のとき secret 非送信の PKCE 経路に乗る）。
+    /// Dropbox is a public client + PKCE flow, so `client_secret` is not sent (when `client_secret`
+    /// is `None`, `OAuthTokenProvider` takes the PKCE route that does not send a secret).
     ///
-    /// NextFiler は Dropbox 用の app key を同梱しない。`client_id` が未設定・空文字・空白のみなら
-    /// 空のまま「未構成」とし、[`AuthConfig::is_ready`] が `false` を返す（#2821）。以前は
-    /// `DEFAULT_CLIENT_ID` へ倒していたが、これは Microsoft のアプリ登録 GUID で、Dropbox は
-    /// `unknown_client_id` で拒否する（2026-10-27 実測）。
+    /// NextFiler does not bundle an app key for Dropbox. If `client_id` is unset, an empty string,
+    /// or only whitespace, it is left empty as "unconfigured", and [`AuthConfig::is_ready`] returns
+    /// `false` (#2821). It used to fall to `DEFAULT_CLIENT_ID`, but that is the Microsoft app
+    /// registration GUID, and Dropbox rejects it with `unknown_client_id` (measured on 2026-10-27).
     pub fn from_dropbox_config(db: &Option<super::config::DropboxConfig>) -> Self {
         Self {
             client_id: normalize_optional(&db.as_ref().and_then(|c| c.client_id.clone()))
@@ -367,7 +380,7 @@ impl Default for AuthConfig {
     }
 }
 
-/// アクセストークン（方式非依存）
+/// An access token (independent of the method)
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AuthToken {
     pub access_token: String,
@@ -388,11 +401,11 @@ impl AuthToken {
         }
     }
 
-    /// 有効期限の10分前なら true（リフレッシュ推奨）
+    /// True if it is within 10 minutes of the expiry (refresh recommended)
     pub fn needs_refresh(&self) -> bool {
         match self.expires_at {
             Some(exp) => {
-                let margin = Duration::from_secs(600); // 10分マージン（SPトークン有効期限60分向け）
+                let margin = Duration::from_secs(600); // 10-minute margin (for the 60-minute SP token lifetime)
                 SystemTime::now() + margin >= exp
             }
             None => true,
@@ -400,19 +413,19 @@ impl AuthToken {
     }
 }
 
-/// トークンプロバイダー trait（方式非依存）
+/// Token provider trait (independent of the method)
 pub trait AuthTokenProvider: Send + Sync {
-    /// 対話的ログイン（ブラウザー起動等）
+    /// Interactive sign-in (launching a browser, etc.)
     fn login(
         &self,
         config: &AuthConfig,
         parent_window: Option<isize>,
     ) -> Result<AuthToken, AppError>;
-    /// リフレッシュトークンによる更新
+    /// Renewal by a refresh token
     fn refresh(&self, config: &AuthConfig, refresh_token: &str) -> Result<AuthToken, AppError>;
 }
 
-/// トークン永続化 trait（方式非依存）
+/// Token persistence trait (independent of the method)
 pub trait TokenStorage: Send + Sync {
     fn save(&self, token: &AuthToken) -> Result<(), AppError>;
     fn load(&self) -> Result<Option<AuthToken>, AppError>;
@@ -459,7 +472,7 @@ mod tests {
     fn test_auth_config_default_is_sharepoint() {
         let config = AuthConfig::default();
         assert_eq!(config.service_type, ServiceType::SharePoint);
-        // デフォルトは MICROSOFT_BUSINESS_SCOPES（SharePoint + OneDrive Business 統合）
+        // The default is MICROSOFT_BUSINESS_SCOPES (SharePoint + OneDrive Business combined)
         assert!(config.scopes.iter().any(|s| s == "Sites.ReadWrite.All"));
         assert!(config.scopes.iter().any(|s| s == "Files.ReadWrite.All"));
     }
@@ -469,7 +482,7 @@ mod tests {
         let config = AuthConfig::from_microsoft_business_config(&None);
         assert_eq!(config.service_type, ServiceType::SharePoint);
         assert_eq!(config.client_id, DEFAULT_CLIENT_ID);
-        // 両サービスのスコープを含む
+        // Includes the scopes of both services
         assert!(config.scopes.iter().any(|s| s == "Sites.ReadWrite.All"));
         assert!(config.scopes.iter().any(|s| s == "Files.ReadWrite.All"));
     }
@@ -551,14 +564,14 @@ mod tests {
         assert!(config.scopes.iter().any(|s| s == "Files.ReadWrite"));
         assert!(config.scopes.iter().any(|s| s == "User.Read"));
         assert!(config.scopes.iter().any(|s| s == "offline_access"));
-        // Business 専用スコープは含まれない
+        // Business-only scopes are not included
         assert!(!config.scopes.iter().any(|s| s == "Files.ReadWrite.All"));
         assert!(!config.scopes.iter().any(|s| s == "Sites.ReadWrite.All"));
     }
 
     #[test]
     fn test_from_onedrive_personal_config_ignores_tenant_id() {
-        // MSA は OneDriveConfig の tenant_id を無視して "consumers" を使う
+        // MSA ignores the tenant_id of OneDriveConfig and uses "consumers"
         let od = Some(OneDriveConfig {
             client_id: Some("msa-client".to_string()),
             tenant_id: Some("should-be-ignored".to_string()),
@@ -570,11 +583,12 @@ mod tests {
         assert_ne!(config.tenant_id, "should-be-ignored");
     }
 
-    /// Dropbox のスコープは**共有リンクの解決まで含めて**要求する（#1806）。
+    /// The Dropbox scopes are requested **including the resolution of shared links** (#1806).
     ///
-    /// `sharing.read` を落とすと `sharing/get_shared_link_metadata` が 401 になり、共有リンクは
-    /// 「認証の期限が切れました」で止まったまま何度ログインし直しても直らない——スコープは
-    /// 認可リクエストで要求したものしか付かないので、症状からは原因に辿り着けない。
+    /// If `sharing.read` is dropped, `sharing/get_shared_link_metadata` returns 401, and shared
+    /// links stay stopped at "the authentication has expired" however many times the user signs in
+    /// again — only the scopes requested in the authorization request are granted, so the cause
+    /// cannot be traced from the symptom.
     #[test]
     fn dropbox_scopes_cover_reading_writing_and_shared_links() {
         let config = AuthConfig::from_dropbox_config(&None);
@@ -586,14 +600,14 @@ mod tests {
         ] {
             assert!(
                 config.scopes.iter().any(|s| s == scope),
-                "Dropbox のスコープに {scope} が要る"
+                "the Dropbox scopes need {scope}"
             );
         }
     }
 
-    /// app key を書いていない Dropbox は「未構成」になる（#2821）。`DEFAULT_CLIENT_ID` は
-    /// Microsoft のアプリ登録 GUID で、Dropbox は `unknown_client_id` で拒否するので、そこへ
-    /// 倒すとブラウザーに Dropbox のエラーが出るだけで未構成の案内が出ない。
+    /// A Dropbox without an app key written becomes "unconfigured" (#2821). `DEFAULT_CLIENT_ID` is
+    /// the Microsoft app registration GUID, and Dropbox rejects it with `unknown_client_id`, so
+    /// falling to it only shows a Dropbox error in the browser and no unconfigured guidance.
     #[test]
     fn test_from_dropbox_config_without_client_id_is_not_ready() {
         let section_without_key = Some(crate::domain::config::DropboxConfig {
@@ -606,7 +620,7 @@ mod tests {
             assert!(config.client_id.is_empty(), "{name}");
             assert_ne!(config.client_id, DEFAULT_CLIENT_ID, "{name}");
             assert!(!config.is_ready(), "{name}");
-            // PKCE フローのため client_secret は常に送らない
+            // client_secret is never sent because this is a PKCE flow
             assert_eq!(config.client_secret, None, "{name}");
         }
     }
@@ -619,9 +633,9 @@ mod tests {
         });
         let config = AuthConfig::from_dropbox_config(&db);
         assert_eq!(config.client_id, "db-app-key");
-        // config に app key を指定しても secret は持たない（PKCE）
+        // Even if an app key is specified in config, no secret is held (PKCE)
         assert_eq!(config.client_secret, None);
-        // secret が無くても app key だけでログインを始められる
+        // Sign-in can start with the app key alone, without a secret
         assert!(config.is_ready());
         assert!(config.scopes.iter().any(|s| s == "files.content.read"));
     }
@@ -635,9 +649,10 @@ mod tests {
         assert_eq!(AuthConfig::from_dropbox_config(&db).client_id, "db-app-key");
     }
 
-    /// config から `client_id` を読む全経路で、空文字・空白のみの解決結果を固定する（#2819）。
-    /// 既定の client_id で動くサービスは `DEFAULT_CLIENT_ID` へ、BYO 方式（GD / Box / Dropbox）は
-    /// 未構成へ倒す（Dropbox は #2821 で BYO 側へ移した）。
+    /// Pins the resolution result of an empty string or whitespace only, on every route that reads
+    /// `client_id` from config (#2819). Services that work with the default client_id fall to
+    /// `DEFAULT_CLIENT_ID`, and the BYO ones (GD / Box / Dropbox) fall to unconfigured (Dropbox was
+    /// moved to the BYO side in #2821).
     #[test]
     fn test_blank_client_id_resolves_per_provider() {
         for blank in ["", "   "] {
@@ -697,7 +712,7 @@ mod tests {
         assert_eq!(config.client_id, "gd-client");
         assert_eq!(config.client_secret, Some("gd-secret".to_string()));
         assert!(config.is_ready());
-        // Google は token 交換に secret が必須のため scopes に drive を含む
+        // Google requires a secret for the token exchange, and scopes include drive
         assert!(
             config
                 .scopes
@@ -717,7 +732,7 @@ mod tests {
     #[test]
     fn test_for_google_drive_missing_client_id_is_not_ready() {
         let config = AuthConfig::for_google_drive(None, Some("gd-secret".to_string()));
-        // MS の DEFAULT_CLIENT_ID へはフォールバックしない
+        // Does not fall back to the MS DEFAULT_CLIENT_ID
         assert!(config.client_id.is_empty());
         assert_ne!(config.client_id, DEFAULT_CLIENT_ID);
         assert!(!config.is_ready());
@@ -755,7 +770,7 @@ mod tests {
     #[test]
     fn test_for_box_missing_client_id_is_not_ready() {
         let config = AuthConfig::for_box(None, Some("box-secret".to_string()));
-        // MS の DEFAULT_CLIENT_ID へはフォールバックしない
+        // Does not fall back to the MS DEFAULT_CLIENT_ID
         assert!(config.client_id.is_empty());
         assert_ne!(config.client_id, DEFAULT_CLIENT_ID);
         assert!(!config.is_ready());
@@ -777,7 +792,7 @@ mod tests {
 
     #[test]
     fn test_non_google_service_is_always_ready() {
-        // SharePoint 等は DEFAULT_CLIENT_ID + PKCE で動くため常に ready
+        // SharePoint and the like work with DEFAULT_CLIENT_ID + PKCE, so they are always ready
         let config = AuthConfig::from_sharepoint_config(&None);
         assert!(config.is_ready());
     }
@@ -831,7 +846,7 @@ mod tests {
 
     #[test]
     fn test_sharepoint_blank_tenant_falls_back_to_common() {
-        // 過去の GUID を消した跡で tenant_id = "" が残っても common へ倒す
+        // Even if tenant_id = "" is left after a past GUID was erased, it falls to common
         let sp = Some(SharePointConfig {
             client_id: Some("sp-client".to_string()),
             tenant_id: Some("".to_string()),
@@ -856,7 +871,7 @@ mod tests {
 
     #[test]
     fn test_sharepoint_specific_tenant_passes_through() {
-        // 特定テナント GUID を設定した場合はマルチテナントとしてそのまま使う
+        // When a specific tenant GUID is set, it is used as is as multi-tenant
         let sp = Some(SharePointConfig {
             client_id: Some("sp-client".to_string()),
             tenant_id: Some("11111111-2222-3333-4444-555555555555".to_string()),

@@ -1,48 +1,59 @@
-//! ファイル名そのものの分解規則。
+//! Rules for decomposing the file name itself.
 //!
-//! 「どこからが拡張子か」は一括リネーム（#43）と一覧の名前の切り詰め（#1470）が
-//! 別々に判断してはいけない。ルールが割れると、リネームでは拡張子扱いされる末尾が
-//! 描画では語幹の一部として省略される、といった食い違いが表に出る。**規則はここ 1 つ**。
+//! "Where the extension starts" must not be judged separately by batch rename (#43) and the
+//! truncation of names in the list (#1470). If the rules split, a discrepancy shows up on the
+//! surface, such as a tail that rename treats as an extension being elided as part of the stem in
+//! drawing. **There is one rule, here.**
 
-/// 集中複写 / 集中移動（#1479）で所在を名前へ畳むときの**既定の区切り文字**。
+/// The **default separator character** used when folding a location into a name in a flatten
+/// copy / flatten move (#1479).
 ///
-/// あふw の「集中複写」も既定は `_`。設定 `file_operations.flatten_separator` で変えられる。
+/// AFxW's "flatten copy" also defaults to `_`. It can be changed with the setting
+/// `file_operations.flatten_separator`.
 pub const DEFAULT_FLATTEN_SEPARATOR: char = '_';
 
-/// ファイル名 1 成分の長さの上限（UTF-16 単位）。
+/// The upper limit on the length of one file name component (in UTF-16 units).
 ///
-/// NTFS / FAT / ReFS のいずれも 255。**これを超える名前は宛先で必ず拒否される**ので、
-/// 組み立てた名前がここを越えたら組み立てなかったことにする（[`is_generatable_name`]）。
+/// 255 for all of NTFS / FAT / ReFS. **A name that exceeds this is always rejected at the
+/// destination**, so if an assembled name goes beyond it, it is treated as not having been
+/// assembled ([`is_generatable_name`]).
 pub const MAX_NAME_UTF16_UNITS: usize = 255;
 
-/// `c` を**ファイル名の 1 文字として**使えるか（#1479）。
+/// Whether `c` can be used **as one character of a file name** (#1479).
 ///
-/// 弾くのは Windows がファイル名に許さない文字（`\ / : * ? " < > |`）と制御文字。
-/// [`is_plain_child_name`](crate::domain::fs_boundary_path::is_plain_child_name) より狭い
-/// ——あちらは「境界パスの 1 段を指せるか」で、`*` や `?` を通す（実際にそういう名前を持つ
-/// FS がある）。**こちらが作る綴り**は、宛先で必ず名前になるほうへ倒す。
+/// What it rejects are the characters Windows does not allow in file names (`\ / : * ? " < > |`)
+/// and control characters. It is narrower than
+/// [`is_plain_child_name`](crate::domain::fs_boundary_path::is_plain_child_name) — that one asks
+/// "can it point at one level of a boundary path", and lets `*` and `?` through (there are FSes
+/// that actually have such names). **The spelling that this one produces** leans toward what always
+/// becomes a name at the destination.
 ///
-/// 1 文字ずつの判定なので、名前全体の妥当性はこれでは決まらない（末尾のドット・空・`..` は
-/// 並びを見ないと判らない）。全体を見るのは [`is_generatable_name`]。
+/// It is a per-character judgment, so the validity of the whole name is not decided by it (a
+/// trailing dot, empty, and `..` cannot be known without looking at the sequence). The one that
+/// looks at the whole is [`is_generatable_name`].
 pub fn is_usable_in_name(c: char) -> bool {
     !c.is_control() && !matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
 }
 
-/// Windows のシステム予約デバイス名。この綴りは拡張子を付けてもファイル名にできない。
+/// Windows system-reserved device names. These spellings cannot be made into a file name even with
+/// an extension attached.
 const RESERVED_DEVICE_NAMES: [&str; 22] = [
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
     "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
 ];
 
-/// `name` が予約デバイス名か（`CON` そのもの、または `CON.txt` のように拡張子が付いた形）。
+/// Whether `name` is a reserved device name (`CON` itself, or a form with an extension attached
+/// such as `CON.txt`).
 ///
-/// **規則はここ 1 つ**。ローカル FS の入力検査（`validate_new_file_name`）と、NextFiler が
-/// 組み立てた名前の検査（[`is_generatable_name`]）が別々に判断すると、**片方だけが通す綴りが
-/// できる**——実際 #1479 の集中複写は、区切りを `.` にすると所在 `CON` から `CON.txt` を作り、
-/// それが生成側の検査を通ってローカルの検査で落ちていた（レビュー P2 の再指摘）。
+/// **There is one rule, here.** If the input check of the local FS (`validate_new_file_name`) and
+/// the check of names assembled by NextFiler ([`is_generatable_name`]) judged separately, **a
+/// spelling that only one of them lets through would arise** — in fact the flatten copy of
+/// #1479, with the separator set to `.`, made `CON.txt` from the location `CON`, and that passed the
+/// generation-side check and failed the local check (the re-raised review P2).
 ///
-/// 見るのは最初のドットより前（末尾の空白は落とす）。`CON` も `CON.txt` も `CON .txt` も
-/// 予約名として扱う Windows の挙動に合わせてある。
+/// What it looks at is the part before the first dot (trailing whitespace is dropped). It is
+/// aligned with the Windows behavior of treating `CON`, `CON.txt` and `CON .txt` all as reserved
+/// names.
 pub fn is_reserved_device_name(name: &str) -> bool {
     let stem = match name.find('.') {
         Some(dot) => name[..dot].trim_end(),
@@ -53,46 +64,52 @@ pub fn is_reserved_device_name(name: &str) -> bool {
         .any(|reserved| stem.eq_ignore_ascii_case(reserved))
 }
 
-/// **NextFiler が組み立てた名前**を宛先へ渡してよいか（#1479 レビュー P2）。
+/// Whether **a name assembled by NextFiler** may be handed to the destination (#1479 review P2).
 ///
-/// # なぜ [`is_plain_child_name`] では足りないのか
+/// # Why [`is_plain_child_name`] is not enough
 ///
-/// あちらが弾くのは空・`.`・`..`・`/` `\` `:` だけで、Windows が許さない `* ? " < > |`・制御
-/// 文字・長すぎる名前を**通してしまう**。所在のセグメントは列挙した FS の実名で、Google Drive
-/// はフォルダー名に `*` を置けるので、`a*b` に在る `x.txt` を畳むと `a*b_x.txt` になる——
-/// これを「検証済みの宛先名」として渡すと、ローカルへの集中複写が
-/// `IFileOperation::CopyItem` の新名で転送失敗する。「実名にならないなら出所の名前のまま」
-/// という規約は、**弾く条件がこの綴りを含んでいて初めて成り立つ**。
+/// What that one rejects is only empty, `.`, `..`, `/` `\` `:`, and it **lets through** `* ? " < >
+/// |`, control characters and overly long names, which Windows does not allow. The segments of a
+/// location are the real names of the enumerated FS, and Google Drive can put `*` in a folder name,
+/// so folding `x.txt` that lives in `a*b` gives `a*b_x.txt` — if this is handed over as a "validated
+/// destination name", a flatten copy to local fails to transfer at the new name of
+/// `IFileOperation::CopyItem`. The convention "if it would not become a real name, keep the
+/// source's name" **holds only when the rejecting condition includes this spelling**.
 ///
-/// # 既にある名前ではなく、これから作る名前の規則
+/// # A rule for names about to be made, not for names that already exist
 ///
-/// 判定を厳しい側（Windows の規則）へ固定するのは、宛先 FS ごとに緩め直す価値が無いから。
-/// 宛先が Google Drive なら `a*b_x.txt` を受け付けるが、**受け付ける宛先のために作る**と
-/// 「同じ操作が宛先の種類で別の名前になる」ことになり、利用者から見て予測できない。作らずに
-/// 出所の名前へ倒せば、衝突は上書き確認へ落ちるだけで失われるものが無い。
+/// The judgment is fixed to the strict side (Windows's rules) because it is not worth loosening it
+/// again per destination FS. If the destination is Google Drive it would accept `a*b_x.txt`, but
+/// **making it for the destination that accepts it** would mean "the same operation gives a
+/// different name depending on the kind of destination", which the user cannot predict. If it is not
+/// made and falls back to the source's name, a collision merely falls to the overwrite confirmation
+/// and nothing is lost.
 ///
-/// **予約デバイス名も見る**（レビュー P2 の再指摘）。「区切りとセグメントが必ず前に入るから
-/// `CON.txt` は生まれない」は成立しない——区切り文字は設定で変えられ、`.` は有効な 1 文字
-/// なので、所在 `CON` と名前 `txt` から `CON.txt` がそのまま出る。生成側で見ないと、元名への
-/// フォールバックではなく**転送失敗**が残る。
+/// **Reserved device names are also checked** (the re-raised review P2). "The separator and the
+/// segment always go in front, so `CON.txt` is not born" does not hold — the separator character can
+/// be changed by a setting, and `.` is a valid single character, so `CON.txt` comes straight out of
+/// the location `CON` and the name `txt`. If it is not checked on the generation side, what remains
+/// is a **transfer failure** rather than a fallback to the original name.
 ///
 /// [`is_plain_child_name`]: crate::domain::fs_boundary_path::is_plain_child_name
 pub fn is_generatable_name(name: &str) -> bool {
     crate::domain::fs_boundary_path::is_plain_child_name(name)
         && name.chars().all(is_usable_in_name)
-        // 末尾のドット / スペースは通常名前空間が黙って落とす（#1719 / #1720）。落とされた
-        // 名前は隣の項目を指しうるので、作る側では最初から避ける。
+        // A trailing dot / space is silently dropped by the normal namespace (#1719 / #1720). A
+        // dropped name can point at a neighboring item, so the making side avoids it from the start.
         && !name.ends_with('.')
         && !name.ends_with(' ')
         && !is_reserved_device_name(name)
         && name.encode_utf16().count() <= MAX_NAME_UTF16_UNITS
 }
 
-/// `name` を（名前部, 拡張子）へ分割する。拡張子は最後の `.` 以降（`.` を含む）。
-/// 先頭ドットのみ（`.gitignore`）や末尾ドット（`a.`）は拡張子扱いしない。
+/// Splits `name` into (name part, extension). The extension is from the last `.` onward (including
+/// the `.`). A leading dot alone (`.gitignore`) and a trailing dot (`a.`) are not treated as an
+/// extension.
 pub fn split_stem_ext(name: &str) -> (&str, &str) {
     match name.rfind('.') {
-        // 先頭ドットは拡張子ではない（`.gitignore`）。末尾ドットも拡張子扱いしない。
+        // A leading dot is not an extension (`.gitignore`). A trailing dot is not treated as an
+        // extension either.
         Some(idx) if idx > 0 && idx + 1 < name.len() => (&name[..idx], &name[idx..]),
         _ => (name, ""),
     }

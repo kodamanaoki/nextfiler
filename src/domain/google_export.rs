@@ -1,59 +1,67 @@
-//! Google ドキュメント等のネイティブ形式を、持ち出せるバイト列へ書き出すときの形式表
-//! （#1874 / #1885）。
+//! The format table for writing native formats such as Google Docs out into byte sequences that can
+//! be taken out (#1874 / #1885).
 //!
-//! Drive のネイティブ形式（`application/vnd.google-apps.*`）は Drive 上にしか実体が無く、
-//! `?alt=media` は 403 を返す（#1868）。中身を外へ運ぶには `files/{id}/export?mimeType=…` で
-//! **別の形式へ変換して**もらうしかない。
+//! The native formats of Drive (`application/vnd.google-apps.*`) have an entity only on Drive, and
+//! `?alt=media` returns 403 (#1868). To carry the content outside, the only way is to have it
+//! **converted into another format** with `files/{id}/export?mimeType=…`.
 //!
-//! # ここが唯一の対応表である理由
+//! # Why this is the only correspondence table
 //!
-//! 書き出しは 2 か所へ同時に効く——**撃つ URL の `mimeType`**（infrastructure の reader）と、
-//! **宛先に作る名前の拡張子**（application のコピー / presentation の記述子）。この 2 つが
-//! 別々の綴りを持つと、片方を壊しても出力の形が変わらず**どちらの変異も素通りする**（#1842 で
-//! 学んだ「同じ答えを返す 2 つ目の綴り」）。`docx` を要求して `.xlsx` を作る、という食い違いは
-//! 利用者から見て「開けないファイル」でしかない。
+//! The export affects two places at once — **the `mimeType` of the URL that is fired** (the reader
+//! in infrastructure) and **the extension of the name made at the destination** (the copy in
+//! application / the descriptor in presentation). If these two held separate spellings, breaking
+//! one would not change the shape of the output and **neither mutation would be caught** (the
+//! "second spelling that returns the same answer" learned in #1842). A discrepancy such as
+//! requesting `docx` and making `.xlsx` is, to the user, nothing but "a file that cannot be opened".
 //!
-//! そこで [`ExportFormatSpec`] 1 つが mime と拡張子の**両方**を持ち、形式 1 つにつき綴りは
-//! ここ 1 か所しか無い。`pdf` のように 4 つの種別へ現れる形式でも、書いてあるのは
-//! [`PDF`] だけである。
+//! So a single [`ExportFormatSpec`] holds **both** the mime and the extension, and there is only
+//! this one place for the spelling of each format. Even a format such as `pdf` that appears in 4
+//! kinds is written only as [`PDF`].
 //!
-//! # 形式は選べる（#1885）
+//! # The format can be chosen (#1885)
 //!
-//! 種別ごとに [`DocumentFormat`] / [`SpreadsheetFormat`] / [`PresentationFormat`] /
-//! [`DrawingFormat`] を持ち、[`GoogleExportFormats`] がその 4 つを束ねる。**種別ごとに別の
-//! 型にしてあるので、スプレッドシートへ `epub` を選ぶといった組み合わせは書けない**
-//! ——[`GoogleNativeKind::spec`] は `match` で種別から対応する型のフィールドを引くだけで、
-//! 不正な組み合わせを実行時に弾く腕が要らない（#1873 で学んだ「enum に variant を足しても
-//! コンパイラは守らない」の裏返しで、**組み合わせを表現できない型にする**）。
+//! Each kind has [`DocumentFormat`] / [`SpreadsheetFormat`] / [`PresentationFormat`] /
+//! [`DrawingFormat`], and [`GoogleExportFormats`] bundles those four. **Because each kind has a
+//! separate type, a combination such as choosing `epub` for a spreadsheet cannot be written** —
+//! [`GoogleNativeKind::spec`] merely looks up the field of the corresponding type from the kind with
+//! a `match`, and there is no need for an arm that rejects an invalid combination at run time (the
+//! flip side of what was learned in #1873, "adding a variant to an enum is not guarded by the
+//! compiler": **make it a type that cannot express the combination**).
 //!
-//! 既定は Drive 自身のダウンロード既定（ドキュメント→`.docx`、スプレッドシート→`.xlsx`、
-//! スライド→`.pptx`、図形描画→`.png`）で、#1874 の固定値そのもの。設定を書かない利用者の
-//! 出力は変わらない。
+//! The default is Drive's own download default (document → `.docx`, spreadsheet → `.xlsx`, slides →
+//! `.pptx`, drawing → `.png`), which is exactly the fixed value of #1874. The output of a user who
+//! has not written the setting does not change.
 //!
-//! Apps Script と Vids は Drive が 1 形式しか返さないので選択を持たない。**選択肢が 1 つの
-//! コンボを出さない**のは、設定できるかのように見せて実は何も変えられないため。
+//! Apps Script and Vids have no choice, because Drive returns only one format for them. The reason
+//! **a combo with a single choice is not shown** is that it would look as if it could be set while
+//! actually being unable to change anything.
 //!
-//! # 選択はどうやって書き出す側へ届くか
+//! # How the choice reaches the writing-out side
 //!
-//! [`ExportFormatCell`] を Google Drive の `FileSystem` インスタンスが持ち、`export_plan` が
-//! そこから読む。**設定を配るのではなく解決済みの値を配る**（#1375 / #1502 と同じ形）。
+//! The `FileSystem` instance of Google Drive holds an [`ExportFormatCell`], and `export_plan` reads
+//! from it. **What is distributed is not the setting but the resolved value** (the same shape as
+//! #1375 / #1502).
 //!
-//! 書き出しを通る 2 経路——クロス FS コピー（`copy_one_item`）と外部への D&D／貼り付け
-//! （`virtual_data_object` の記述子収集）——は**どちらも FS の `export_plan` を呼ぶ**ので、
-//! セルが 1 つであることがそのまま「2 経路が同じ選択を見る」を意味する。経路ごとに設定を
-//! 引き回す形（#1486 の `TransferPolicy`）は採らない——外部 D&D は `EntrySet` 経由で
-//! ジョブ層を通らず、同じ手が使えない。
+//! The 2 routes that pass through the export — a cross-FS copy (`copy_one_item`) and D&D / paste to
+//! the outside (the descriptor collection of `virtual_data_object`) — **both call the FS's
+//! `export_plan`**, so there being a single cell directly means "the 2 routes see the same choice".
+//! The shape of carrying the setting around per route (the `TransferPolicy` of #1486) is not taken —
+//! the external D&D goes through `EntrySet` and does not pass through the job layer, so the same
+//! move is not available.
 //!
-//! **代償**: セルは実行中に書き換わるので、コピー中に設定を変えると同一ジョブの中で項目
-//! ごとに形式が変わりうる。`TransferPolicy` の「同じ操作の途中で 2 つの世代が混ざらない」
-//! 規約はここでは成立しない。宛先の名前と中身は常に対で正しく（[`ExportFormatSpec`] が
-//! 対を保つ）、失われるものは無いので、経路を貫く配線と引き換えに受け入れている。
+//! **The cost**: the cell is rewritten while running, so if the setting is changed during a copy,
+//! the format may change per item within the same job. The convention of `TransferPolicy`, "two
+//! generations do not get mixed in the middle of the same operation", does not hold here. The name
+//! and the content of the destination are always correct as a pair ([`ExportFormatSpec`] keeps the
+//! pair), and nothing is lost, so it is accepted in exchange for the wiring that runs through the
+//! routes.
 //!
-//! # 書き出せない種別は「できない」のまま
+//! # Kinds that cannot be exported remain "cannot"
 //!
-//! フォーム / サイト / マップ / Jamboard は `export` の対象外で、[`from_mime`] が `None` を返す。
-//! その項目は #1868 の [`AppError::GoogleDriveNotDownloadable`] へ落ちたままになる——**あの
-//! 実装は #1874 の後も生きている**。「全部のネイティブ形式が運べるようになった」ではない。
+//! Forms / Sites / Maps / Jamboard are outside the scope of `export`, and [`from_mime`] returns
+//! `None` for them. Those items remain falling to [`AppError::GoogleDriveNotDownloadable`] of #1868
+//! — **that implementation is still alive after #1874**. It is not that "every native format can now
+//! be carried".
 //!
 //! [`from_mime`]: GoogleNativeKind::from_mime
 //! [`AppError::GoogleDriveNotDownloadable`]: crate::domain::error::AppError::GoogleDriveNotDownloadable
@@ -61,143 +69,147 @@
 use super::file_system::ExportPlan;
 use std::sync::{Arc, RwLock};
 
-/// 書き出す形式 1 つぶん——**撃つ `mimeType` と足す拡張子の対**。
+/// One format to export — **a pair of the `mimeType` to fire and the extension to append**.
 ///
-/// 対で 1 つの値にしてあるので、片方だけを差し替えることができない。`docx` を要求して
-/// `.xlsx` を作る食い違いは、型の上で表現できない。
+/// It is made one value as a pair, so only one of them cannot be swapped out. A discrepancy such as
+/// requesting `docx` and making `.xlsx` cannot be expressed in the type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExportFormatSpec {
-    /// `files/{id}/export?mimeType=` へ渡す形式。
+    /// The format passed to `files/{id}/export?mimeType=`.
     pub mime: &'static str,
-    /// 宛先の名前へ足す拡張子（先頭の `.` は含まない）。
+    /// The extension appended to the destination name (without the leading `.`).
     pub extension: &'static str,
 }
 
-// ── 形式の綴り（**1 形式につきここ 1 か所**）─────────────────────────────
+// ── Spellings of the formats (**one place here per format**) ─────────────────────────────
 //
-// 綴りは Drive の公開仕様（Export MIME types）のもの。1 文字でも違うと 400 が返り、
-// 利用者から見て「その形式だけ書き出せない」になる。
+// The spellings are those of Drive's public specification (Export MIME types). If even one character
+// differs, 400 is returned, and to the user it becomes "only that format cannot be exported".
 
-/// Microsoft Word。
+/// Microsoft Word.
 pub const DOCX: ExportFormatSpec = ExportFormatSpec {
     mime: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     extension: "docx",
 };
-/// OpenDocument テキスト。
+/// OpenDocument Text.
 pub const ODT: ExportFormatSpec = ExportFormatSpec {
     mime: "application/vnd.oasis.opendocument.text",
     extension: "odt",
 };
-/// リッチテキスト。
+/// Rich text.
 pub const RTF: ExportFormatSpec = ExportFormatSpec {
     mime: "application/rtf",
     extension: "rtf",
 };
-/// PDF。**4 つの種別すべてが選べる唯一の形式**なので、綴りはここにしか無い。
+/// PDF. **The only format that all 4 kinds can choose**, so the spelling exists only here.
 pub const PDF: ExportFormatSpec = ExportFormatSpec {
     mime: "application/pdf",
     extension: "pdf",
 };
-/// プレーンテキスト（ドキュメントとスライドが選べる）。
+/// Plain text (documents and slides can choose it).
 pub const TXT: ExportFormatSpec = ExportFormatSpec {
     mime: "text/plain",
     extension: "txt",
 };
-/// EPUB。
+/// EPUB.
 pub const EPUB: ExportFormatSpec = ExportFormatSpec {
     mime: "application/epub+zip",
     extension: "epub",
 };
-/// Markdown。
+/// Markdown.
 pub const MD: ExportFormatSpec = ExportFormatSpec {
     mime: "text/markdown",
     extension: "md",
 };
-/// Microsoft Excel。
+/// Microsoft Excel.
 pub const XLSX: ExportFormatSpec = ExportFormatSpec {
     mime: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     extension: "xlsx",
 };
-/// OpenDocument スプレッドシート。
+/// OpenDocument Spreadsheet.
 pub const ODS: ExportFormatSpec = ExportFormatSpec {
     mime: "application/vnd.oasis.opendocument.spreadsheet",
     extension: "ods",
 };
-/// CSV。**先頭のシートだけ**が書き出される（Drive の仕様）。
+/// CSV. **Only the first sheet** is exported (Drive's specification).
 pub const CSV: ExportFormatSpec = ExportFormatSpec {
     mime: "text/csv",
     extension: "csv",
 };
-/// TSV。CSV と同じく**先頭のシートだけ**。
+/// TSV. As with CSV, **only the first sheet**.
 pub const TSV: ExportFormatSpec = ExportFormatSpec {
     mime: "text/tab-separated-values",
     extension: "tsv",
 };
-/// Microsoft PowerPoint。
+/// Microsoft PowerPoint.
 pub const PPTX: ExportFormatSpec = ExportFormatSpec {
     mime: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
     extension: "pptx",
 };
-/// OpenDocument プレゼンテーション。
+/// OpenDocument Presentation.
 pub const ODP: ExportFormatSpec = ExportFormatSpec {
     mime: "application/vnd.oasis.opendocument.presentation",
     extension: "odp",
 };
-/// PNG 画像。
+/// PNG image.
 pub const PNG: ExportFormatSpec = ExportFormatSpec {
     mime: "image/png",
     extension: "png",
 };
-/// JPEG 画像。拡張子は Drive の表と揃えて `jpg`（`jpeg` ではない）。
+/// JPEG image. The extension is `jpg` (not `jpeg`), aligned with Drive's table.
 pub const JPEG: ExportFormatSpec = ExportFormatSpec {
     mime: "image/jpeg",
     extension: "jpg",
 };
-/// SVG 画像。
+/// SVG image.
 pub const SVG: ExportFormatSpec = ExportFormatSpec {
     mime: "image/svg+xml",
     extension: "svg",
 };
-/// Apps Script の JSON。**選択肢は無い**（Drive が他の形式を返さない）。
+/// The JSON of Apps Script. **There is no choice** (Drive returns no other format).
 pub const SCRIPT_JSON: ExportFormatSpec = ExportFormatSpec {
     mime: "application/vnd.google-apps.script+json",
     extension: "json",
 };
-/// Vids の MP4。**選択肢は無い**。
+/// The MP4 of Vids. **There is no choice.**
 pub const MP4: ExportFormatSpec = ExportFormatSpec {
     mime: "video/mp4",
     extension: "mp4",
 };
 
-/// 種別ごとの書き出し形式が共通して答えられること（#1885）。
+/// What the export format of each kind can answer in common (#1885).
 ///
-/// 設定パネルの 4 つのコンボは中身が違うだけで**作りが完全に同じ**なので、これを通して
-/// 1 本のコードで回す。並び・保存文字列・表示名はいずれも [`google_export_format!`] が同じ
-/// 宣言から出しているので、trait を挟んでも単一ソースは崩れない。
+/// The 4 combos of the settings panel differ only in their content and are **completely identical in
+/// construction**, so they are run through this with a single piece of code. The order, the saved
+/// string and the display name are all produced by [`google_export_format!`] from the same
+/// declaration, so the single source does not break even with a trait in between.
 ///
-/// 種別ごとに別の型のまま扱えるのがこの形の要点で、`dyn` にはしない——`DocumentFormat` を
-/// 期待する場所へ `SpreadsheetFormat` を渡せてしまうと、[`GoogleExportFormats`] を型で
-/// 分けた意味が消える。
+/// The point of this shape is that each kind can be handled as a separate type, and it is not made
+/// `dyn` — if a `SpreadsheetFormat` could be passed where a `DocumentFormat` is expected, the meaning
+/// of splitting [`GoogleExportFormats`] by type would vanish.
 pub trait ExportFormatChoice: Copy + Default + PartialEq + Sized + 'static {
-    /// 選べる形式の全体（宣言順）。コンボの並びはこれ。
+    /// The whole of the formats that can be chosen (in declaration order). The order of the combo is
+    /// this.
     fn all() -> &'static [Self];
-    /// config へ書く文字列。
+    /// The string written to config.
     fn config_key(self) -> &'static str;
-    /// コンボに出す表示名。
+    /// The display name shown in the combo.
     fn label(self) -> &'static str;
-    /// config の文字列から復元する（未知・未設定は既定）。
+    /// Restores from a config string (unknown / unset gives the default).
     fn from_config_key(key: &str) -> Self;
 }
 
-/// 種別 1 つぶんの書き出し形式 enum を、**1 か所の宣言から**生成する（#1885）。
+/// Generates the export-format enum of one kind **from a declaration in one place** (#1885).
 ///
-/// `ALL` と `spec()` / `config_key()` / `label()` を別々に書くと、形式を足したときに片方
-/// だけ更新しても型検査を通ってしまう（`ALL` は単なる配列リテラルなので網羅を強制できない）。
-/// マクロで同じ宣言から展開すれば、1 行足すだけで一覧・対応表・保存文字列・表示名・
-/// それらを回すテストがすべて追随する（[`ArchiveFormat`] と同じ形）。
+/// If `ALL` and `spec()` / `config_key()` / `label()` were written separately, updating only one of
+/// them when adding a format would still pass the type check (`ALL` is a mere array literal, so
+/// completeness cannot be enforced). If they are expanded from the same declaration by a macro,
+/// adding one line makes the list, the correspondence table, the saved string, the display name and
+/// the tests that run through them all follow (the same shape as [`ArchiveFormat`]).
 ///
-/// **先頭に書いた形式が既定**。既定は Drive 自身のダウンロード既定と揃えてあり、
-/// 設定を書かない利用者の出力は #1874 のときから変わらない。
+/// **The format written first is the default.** The default is aligned with Drive's own download
+/// default, and the output of a user who has not written the setting is unchanged from the time of
+/// #1874.
 ///
 /// [`ArchiveFormat`]: crate::domain::archive_format::ArchiveFormat
 macro_rules! google_export_format {
@@ -214,32 +226,36 @@ macro_rules! google_export_format {
         }
 
         impl $name {
-            /// 選べる形式の全体（**宣言順**）。設定コンボの並びもここから出る。
+            /// The whole of the formats that can be chosen (**in declaration order**). The order of
+            /// the settings combo also comes from here.
             pub const ALL: &'static [$name] = &[ $( $name::$variant, )* ];
 
-            /// 撃つ `mimeType` と足す拡張子。
+            /// The `mimeType` to fire and the extension to append.
             pub const fn spec(self) -> ExportFormatSpec {
                 match self { $( $name::$variant => $spec, )* }
             }
 
-            /// config へ書く文字列。**拡張子と同一**にして、config を人が読んで分かるように
-            /// する（`ArchiveFormat::config_key` と同じ規約）。
+            /// The string written to config. It is made **identical to the extension** so that a
+            /// person reading the config can understand it (the same convention as
+            /// `ArchiveFormat::config_key`).
             pub const fn config_key(self) -> &'static str {
                 match self { $( $name::$variant => $key, )* }
             }
 
-            /// 設定コンボに出す表示名。**形式名は固有名詞なので翻訳しない**
-            /// （`ArchiveFormat::label` と同じ規約）。
+            /// The display name shown in the settings combo. **Format names are proper nouns, so
+            /// they are not translated** (the same convention as `ArchiveFormat::label`).
             pub const fn label(self) -> &'static str {
                 match self { $( $name::$variant => $label, )* }
             }
 
-            /// config の文字列から復元する。**未知の値と未設定は既定へ倒す。**
+            /// Restores from a config string. **An unknown value and an unset one fall to the
+            /// default.**
             ///
-            /// 綴りを間違えたときに黙って別の形式で書き出されるより、設定が効いていない
-            /// ほうが気付ける（#1374 の `IconMode::from_config_str` と同じ倒し方）。
-            /// `Option` で返して呼び出し側にフォールバックさせないのは、**倒し方を写す場所を
-            /// 増やさない**ため——読む場所は config の 1 か所しか無い。
+            /// It is easier to notice that the setting is not taking effect than to be silently
+            /// exported in a different format when the spelling is wrong (the same way of falling as
+            /// `IconMode::from_config_str` of #1374). The reason it is not returned as an `Option`
+            /// to have the caller fall back is **not to increase the places that copy the way of
+            /// falling** — there is only one place that reads, in config.
             pub fn from_config_key(key: &str) -> Self {
                 let key = key.trim().to_ascii_lowercase();
                 Self::ALL
@@ -251,13 +267,15 @@ macro_rules! google_export_format {
         }
 
         impl Default for $name {
-            /// 既定は宣言順の先頭＝Drive 自身のダウンロード既定（#1874 の固定値）。
+            /// The default is the first in declaration order = Drive's own download default (the
+            /// fixed value of #1874).
             fn default() -> Self {
                 Self::ALL[0]
             }
         }
 
-        /// 設定パネルの 4 つのコンボを 1 本のコードで回すための口（固有メソッドへの転送）。
+        /// A port for running the 4 combos of the settings panel with a single piece of code
+        /// (forwarding to the inherent methods).
         impl ExportFormatChoice for $name {
             fn all() -> &'static [Self] {
                 Self::ALL
@@ -276,7 +294,7 @@ macro_rules! google_export_format {
 }
 
 google_export_format! {
-    /// Google ドキュメントの書き出し形式（#1885）。
+    /// The export format of Google Docs (#1885).
     DocumentFormat {
         Docx => "docx", DOCX, "Microsoft Word (.docx)";
         Odt  => "odt",  ODT,  "OpenDocument (.odt)";
@@ -289,10 +307,10 @@ google_export_format! {
 }
 
 google_export_format! {
-    /// Google スプレッドシートの書き出し形式（#1885）。
+    /// The export format of Google Sheets (#1885).
     ///
-    /// **`csv` / `tsv` は先頭のシートだけ**が書き出される（Drive の仕様）。複数シートの
-    /// ブックをこれで書き出すと、残りのシートは黙って落ちる。
+    /// **`csv` / `tsv` export only the first sheet** (Drive's specification). If a multi-sheet
+    /// workbook is exported with these, the remaining sheets are silently dropped.
     SpreadsheetFormat {
         Xlsx => "xlsx", XLSX, "Microsoft Excel (.xlsx)";
         Ods  => "ods",  ODS,  "OpenDocument (.ods)";
@@ -303,7 +321,7 @@ google_export_format! {
 }
 
 google_export_format! {
-    /// Google スライドの書き出し形式（#1885）。
+    /// The export format of Google Slides (#1885).
     PresentationFormat {
         Pptx => "pptx", PPTX, "Microsoft PowerPoint (.pptx)";
         Odp  => "odp",  ODP,  "OpenDocument (.odp)";
@@ -313,7 +331,7 @@ google_export_format! {
 }
 
 google_export_format! {
-    /// Google 図形描画の書き出し形式（#1885）。
+    /// The export format of Google Drawings (#1885).
     DrawingFormat {
         Png  => "png", PNG,  "PNG (.png)";
         Pdf  => "pdf", PDF,  "PDF (.pdf)";
@@ -322,82 +340,86 @@ google_export_format! {
     }
 }
 
-/// 種別ごとに選ばれた書き出し形式（#1885）。
+/// The export format chosen for each kind (#1885).
 ///
-/// **種別ごとに別の型**なので、`document` へ `SpreadsheetFormat::Csv` を入れることはできない。
-/// [`GoogleNativeKind::spec`] は種別からここのフィールドを引くだけで済み、「その組み合わせは
-/// 無い」を実行時に弾く腕が要らない。
+/// Because **each kind has a separate type**, `SpreadsheetFormat::Csv` cannot be put into
+/// `document`. [`GoogleNativeKind::spec`] merely looks up the field here from the kind, and there is
+/// no need for an arm that rejects "there is no such combination" at run time.
 ///
-/// [`Default`] は 4 種別すべてが Drive 自身のダウンロード既定＝#1874 の固定値。
+/// [`Default`] has all 4 kinds at Drive's own download default = the fixed value of #1874.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct GoogleExportFormats {
-    /// Google ドキュメント。
+    /// Google Docs.
     pub document: DocumentFormat,
-    /// Google スプレッドシート。
+    /// Google Sheets.
     pub spreadsheet: SpreadsheetFormat,
-    /// Google スライド。
+    /// Google Slides.
     pub presentation: PresentationFormat,
-    /// Google 図形描画。
+    /// Google Drawings.
     pub drawing: DrawingFormat,
 }
 
-/// 書き出し形式の選択を、Google Drive の `FileSystem` インスタンスへ届ける共有セル（#1885）。
+/// A shared cell that delivers the choice of export format to the `FileSystem` instance of Google
+/// Drive (#1885).
 ///
-/// 起動時と設定変更時に [`set`](Self::set) で書き、`export_plan` が [`get`](Self::get) で
-/// 読む。**書く場所は 1 か所・読む実体は 1 つ**なので、コピーと外部 D&D の 2 経路が違う
-/// 世代の設定を見ることがない（モジュールの説明を参照）。
+/// It is written with [`set`](Self::set) at startup and when the settings change, and `export_plan`
+/// reads it with [`get`](Self::get). **There is one place that writes and one entity that is read**,
+/// so the 2 routes, copy and external D&D, never see settings of different generations (see the
+/// module description).
 ///
-/// [`Clone`] は同じセルを指すハンドルの複製で、値の複製ではない。
+/// [`Clone`] is a duplication of a handle pointing at the same cell, not a duplication of the value.
 #[derive(Debug, Clone, Default)]
 pub struct ExportFormatCell(Arc<RwLock<GoogleExportFormats>>);
 
 impl ExportFormatCell {
-    /// 初期値を入れて作る。
+    /// Creates one with an initial value.
     pub fn new(formats: GoogleExportFormats) -> Self {
         Self(Arc::new(RwLock::new(formats)))
     }
 
-    /// 現在の選択。
+    /// The current choice.
     ///
-    /// **錠が毒されていても中の値を読む。** ここで既定へ倒すと、無関係な場所の panic を
-    /// きっかけに利用者の選択が黙って捨てられる。保持中に行うのは `Copy` の値の読み書き
-    /// だけなので、毒されていても値そのものは壊れていない。
+    /// **It reads the inner value even if the lock is poisoned.** If it fell to the default here, the
+    /// user's choice would be silently discarded triggered by a panic in an unrelated place. What is
+    /// done while holding it is only reading and writing a `Copy` value, so even if poisoned the value
+    /// itself is not broken.
     pub fn get(&self) -> GoogleExportFormats {
         *self.0.read().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// 選択を入れ替える。設定を適用したときに呼ぶ。
+    /// Replaces the choice. Called when settings are applied.
     pub fn set(&self, formats: GoogleExportFormats) {
         *self.0.write().unwrap_or_else(|e| e.into_inner()) = formats;
     }
 }
 
-/// `export` で持ち出せる Google ネイティブ形式の種別（#1874）。
+/// The kinds of Google native formats that can be taken out with `export` (#1874).
 ///
-/// **`mimeType` の綴りそのものを持ち回らない。** 種別へ畳んでおくと、対応表がこのモジュール
-/// 1 か所に閉じ、一覧が運ぶ [`ItemSubkind`](super::file_system::ItemSubkind) も
-/// `Copy` の小さな値のままでいられる。
+/// **The spelling of `mimeType` itself is not carried around.** Folding it into a kind confines the
+/// correspondence table to this one module, and the [`ItemSubkind`](super::file_system::ItemSubkind)
+/// that the listing carries can also stay a small `Copy` value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GoogleNativeKind {
-    /// Google ドキュメント。
+    /// Google Docs.
     Document,
-    /// Google スプレッドシート。
+    /// Google Sheets.
     Spreadsheet,
-    /// Google スライド。
+    /// Google Slides.
     Presentation,
-    /// Google 図形描画。
+    /// Google Drawings.
     Drawing,
-    /// Google Apps Script。
+    /// Google Apps Script.
     Script,
-    /// Google Vids。
+    /// Google Vids.
     Video,
 }
 
 impl GoogleNativeKind {
-    /// Drive の `mimeType` から種別を引く。**書き出せない種別と通常のファイルは `None`**。
+    /// Looks up the kind from the Drive `mimeType`. **Kinds that cannot be exported and ordinary
+    /// files give `None`.**
     ///
-    /// `None` は「変換しない」であって「壊れている」ではない。通常のファイルはそのまま
-    /// `?alt=media` で運べるし、書き出せないネイティブ形式は #1868 の診断が受け止める。
+    /// `None` means "do not convert", not "broken". Ordinary files can be carried as they are with
+    /// `?alt=media`, and the diagnostics of #1868 catch native formats that cannot be exported.
     pub fn from_mime(mime: &str) -> Option<Self> {
         match mime {
             "application/vnd.google-apps.document" => Some(Self::Document),
@@ -410,10 +432,10 @@ impl GoogleNativeKind {
         }
     }
 
-    /// 選択に従って、この種別を書き出す形式（#1885）。
+    /// The format in which this kind is exported, following the choice (#1885).
     ///
-    /// **Apps Script と Vids は選択を見ない。** Drive が 1 形式しか返さないので、
-    /// 「選べる」と書ける場所がそもそも無い。
+    /// **Apps Script and Vids do not look at the choice.** Drive returns only one format, so there is
+    /// no place to write "can be chosen" in the first place.
     pub const fn spec(self, formats: GoogleExportFormats) -> ExportFormatSpec {
         match self {
             Self::Document => formats.document.spec(),
@@ -425,13 +447,13 @@ impl GoogleNativeKind {
         }
     }
 
-    /// 一覧に出ている名前から、書き出し先の名前と形式を決める。
+    /// Decides the destination name and format from the name shown in the listing.
     ///
-    /// **拡張子は無条件に足す。** ネイティブ形式の名前は拡張子を持たないのが普通だが、Drive は
-    /// 項目名に `.` を許すので `報告書.docx` という名前の Google ドキュメントが在りうる。それを
-    /// 「もう付いている」と読んで足さないと、**中身が docx でない `報告書.docx`**（例えば
-    /// スプレッドシートを docx 名で書き出したもの）と見分けが付かなくなる。Drive 自身の
-    /// ダウンロードも同じく無条件に足して `報告書.docx.docx` を作る。
+    /// **The extension is appended unconditionally.** Names of native formats ordinarily have no
+    /// extension, but Drive allows `.` in item names, so a Google Doc named `報告書.docx` can exist.
+    /// If that were read as "already attached" and not appended, it could not be told apart from a
+    /// **`報告書.docx` whose content is not docx** (for example, a spreadsheet exported under a docx
+    /// name). Drive's own download likewise appends unconditionally and makes `報告書.docx.docx`.
     pub fn plan(self, name: &str, formats: GoogleExportFormats) -> ExportPlan {
         let spec = self.spec(formats);
         ExportPlan {
@@ -445,8 +467,9 @@ impl GoogleNativeKind {
 mod tests {
     use super::*;
 
-    /// 6 種別の `mimeType` が種別へ写る。**綴りは Drive の公開仕様のもの**で、1 文字でも
-    /// 違うと変換されないまま #1868 のエラーへ落ちる（＝利用者から見て「直っていない」）。
+    /// The `mimeType` of the 6 kinds maps to kinds. **The spellings are those of Drive's public
+    /// specification**, and if even one character differs, it falls to the error of #1868 without
+    /// being converted (= to the user, "it is not fixed").
     #[test]
     fn known_native_mimes_map_to_kinds() {
         for (mime, expected) in [
@@ -475,14 +498,15 @@ mod tests {
             assert_eq!(
                 GoogleNativeKind::from_mime(mime),
                 Some(expected),
-                "{mime} が種別へ写ること"
+                "{mime} must map to a kind"
             );
         }
     }
 
-    /// **書き出せないネイティブ形式とフォルダーは `None`。** ここが `Some` に化けると、
-    /// export できない項目へ `export` を撃って 403 を「変換に失敗した」と読ませることになる。
-    /// 通常のファイル（`?alt=media` で運べる）も `None` でなければならない。
+    /// **Native formats that cannot be exported, and folders, give `None`.** If this turns into
+    /// `Some`, `export` would be fired at an item that cannot be exported, and the 403 would be read
+    /// as "the conversion failed". Ordinary files (which can be carried with `?alt=media`) must also
+    /// be `None`.
     #[test]
     fn non_exportable_mimes_have_no_kind() {
         for mime in [
@@ -499,13 +523,14 @@ mod tests {
             assert_eq!(
                 GoogleNativeKind::from_mime(mime),
                 None,
-                "{mime} は変換の対象外であること"
+                "{mime} must be outside the scope of conversion"
             );
         }
     }
 
-    /// **既定は #1874 の固定値そのもの。** ここが動くと、設定を一度も書いていない利用者の
-    /// 出力が黙って変わる——形式を足すときに宣言の**先頭**へ挿してしまう事故を止める。
+    /// **The default is exactly the fixed value of #1874.** If this moves, the output of a user who
+    /// has never written a setting silently changes — this stops the accident of inserting a format
+    /// at the **front** of the declaration when adding one.
     #[test]
     fn defaults_are_the_formats_drive_downloads_by_default() {
         let formats = GoogleExportFormats::default();
@@ -534,17 +559,18 @@ mod tests {
             (GoogleNativeKind::Video, "video/mp4", "mp4"),
         ] {
             let plan = kind.plan("memo", formats);
-            assert_eq!(plan.mime_type, mime, "{kind:?} の既定の mime");
+            assert_eq!(plan.mime_type, mime, "default mime of {kind:?}");
             assert_eq!(
                 plan.file_name,
                 format!("memo.{ext}"),
-                "{kind:?} の既定の名前"
+                "default name of {kind:?}"
             );
         }
     }
 
-    /// **選択した形式が mime と拡張子の両方へ同時に効く。** 片方だけに効く実装は、宛先に
-    /// 開けないファイル（中身は pdf なのに名前は `.docx`）を残したうえで成功と報告する。
+    /// **The chosen format takes effect on both the mime and the extension at the same time.** An
+    /// implementation that takes effect on only one of them leaves a file that cannot be opened at
+    /// the destination (the content is pdf but the name is `.docx`) and reports success.
     #[test]
     fn selecting_a_format_changes_both_the_mime_and_the_extension() {
         let formats = GoogleExportFormats {
@@ -564,13 +590,14 @@ mod tests {
             (GoogleNativeKind::Drawing, "image/svg+xml", "memo.svg"),
         ] {
             let plan = kind.plan("memo", formats);
-            assert_eq!(plan.mime_type, mime, "{kind:?} の mime");
-            assert_eq!(plan.file_name, name, "{kind:?} の名前");
+            assert_eq!(plan.mime_type, mime, "mime of {kind:?}");
+            assert_eq!(plan.file_name, name, "name of {kind:?}");
         }
     }
 
-    /// **Apps Script と Vids は選択を見ない。** Drive が 1 形式しか返さないので、他の種別の
-    /// 選択を変えてもここは動いてはいけない（「選べないものを選んだつもり」を作らない）。
+    /// **Apps Script and Vids do not look at the choice.** Drive returns only one format, so this
+    /// must not move even if the choice of other kinds is changed (so as not to create "thinking one
+    /// chose something that cannot be chosen").
     #[test]
     fn script_and_video_ignore_the_selection() {
         let formats = GoogleExportFormats {
@@ -589,8 +616,9 @@ mod tests {
         );
     }
 
-    /// 名前に既に同じ拡張子が付いていても**足す**。Drive 自身のダウンロードと同じ規約で、
-    /// 「付いているから省く」と中身の違う同名を見分けられなくなる。
+    /// The extension is **appended** even when the name already has the same extension. This is the
+    /// same convention as Drive's own download, and if it were omitted "because it is already
+    /// attached", same-named files with different content could no longer be told apart.
     #[test]
     fn extension_is_appended_even_when_the_name_already_has_one() {
         let formats = GoogleExportFormats::default();
@@ -608,8 +636,9 @@ mod tests {
         );
     }
 
-    /// 各 enum の `config_key` は**その enum の中で一意**で、`from_config_key` で往復する。
-    /// 重複したキーがあると、後ろの形式を選んでも前の形式が復元されて設定が効かない。
+    /// The `config_key` of each enum is **unique within that enum** and round-trips through
+    /// `from_config_key`. If there is a duplicate key, even choosing the later format restores the
+    /// earlier format and the setting does not take effect.
     #[test]
     fn config_keys_are_unique_within_each_kind_and_round_trip() {
         macro_rules! check {
@@ -619,18 +648,18 @@ mod tests {
                     let key = f.config_key();
                     assert!(
                         !seen.contains(&key),
-                        "{}: config_key {key} が重複している",
+                        "{}: config_key {key} is duplicated",
                         stringify!($ty)
                     );
                     seen.push(key);
                     assert_eq!(
                         $ty::from_config_key(key),
                         f,
-                        "{}: {key} が往復すること",
+                        "{}: {key} must round-trip",
                         stringify!($ty)
                     );
                 }
-                assert!(!seen.is_empty(), "{}: ALL が空", stringify!($ty));
+                assert!(!seen.is_empty(), "{}: ALL is empty", stringify!($ty));
             }};
         }
         check!(DocumentFormat);
@@ -639,8 +668,8 @@ mod tests {
         check!(DrawingFormat);
     }
 
-    /// **config_key は拡張子と同じ綴り。** 別々にすると、config を読んだ利用者が
-    /// 「`pdf` と書いたのに `.pdf` にならない」を切り分けられなくなる。
+    /// **config_key has the same spelling as the extension.** If they were separate, a user reading
+    /// the config could not isolate "I wrote `pdf` but it does not become `.pdf`".
     #[test]
     fn config_keys_match_the_extension_they_produce() {
         macro_rules! check {
@@ -649,7 +678,7 @@ mod tests {
                     assert_eq!(
                         f.config_key(),
                         f.spec().extension,
-                        "{}::{f:?} の config_key と拡張子",
+                        "config_key and extension of {}::{f:?}",
                         stringify!($ty)
                     );
                 }
@@ -661,8 +690,9 @@ mod tests {
         check!(DrawingFormat);
     }
 
-    /// **未知・空・大文字・前後の空白は既定へ倒す。** 綴り間違いで黙って別の形式へ倒れる
-    /// より、設定が効いていないほうが気付ける（#1374 と同じ）。
+    /// **Unknown, empty, uppercase and surrounding whitespace fall to the default.** It is easier to
+    /// notice that the setting is not taking effect than to be silently dropped into a different
+    /// format by a spelling mistake (the same as #1374).
     #[test]
     fn unknown_config_keys_fall_back_to_the_default() {
         assert_eq!(DocumentFormat::from_config_key(""), DocumentFormat::Docx);
@@ -673,9 +703,10 @@ mod tests {
         assert_eq!(
             SpreadsheetFormat::from_config_key("epub"),
             SpreadsheetFormat::Xlsx,
-            "他の種別でしか選べない形式も未知として扱う"
+            "a format that can be chosen only in other kinds is also treated as unknown"
         );
-        // 大小と前後の空白は吸収する（手で書いた config を素直に通す）。
+        // Case and surrounding whitespace are absorbed (a hand-written config is passed through
+        // straightforwardly).
         assert_eq!(
             DocumentFormat::from_config_key(" PDF "),
             DocumentFormat::Pdf
@@ -683,9 +714,10 @@ mod tests {
         assert_eq!(DrawingFormat::from_config_key("Svg"), DrawingFormat::Svg);
     }
 
-    /// **同じ形式は同じ綴り。** `pdf` は 4 つの種別に現れるが、mime と拡張子の綴りは
-    /// [`PDF`] 1 か所しか無い——ここが割れると「ドキュメントの PDF は開けるが図形描画の
-    /// PDF は開けない」のような、種別ごとにしか再現しない食い違いになる。
+    /// **The same format has the same spelling.** `pdf` appears in 4 kinds, but the spelling of the
+    /// mime and the extension exists in only one place, [`PDF`] — if this splits, it becomes a
+    /// discrepancy that reproduces only per kind, such as "the PDF of a document can be opened but
+    /// the PDF of a drawing cannot".
     #[test]
     fn the_same_format_has_the_same_spelling_in_every_kind() {
         assert_eq!(DocumentFormat::Pdf.spec(), PDF);
@@ -696,9 +728,9 @@ mod tests {
         assert_eq!(PresentationFormat::Txt.spec(), TXT);
     }
 
-    /// 表示名は空でなく、**その形式の拡張子を含む**。コンボに `OpenDocument` が 2 つ並ぶ
-    /// （ドキュメントの `.odt` とスプレッドシートの `.ods`）ので、拡張子まで出さないと
-    /// どちらを選んでいるのか読めない。
+    /// The display name is not empty and **contains the extension of that format**. `OpenDocument`
+    /// appears twice in the combo (`.odt` for documents and `.ods` for spreadsheets), so unless the
+    /// extension is shown too, one cannot read which is being chosen.
     #[test]
     fn labels_name_the_extension_they_produce() {
         macro_rules! check {
@@ -707,7 +739,7 @@ mod tests {
                     let label = f.label();
                     assert!(
                         label.contains(&format!(".{}", f.spec().extension)),
-                        "{}::{f:?} のラベル {label} が拡張子を含まない",
+                        "the label {label} of {}::{f:?} does not contain the extension",
                         stringify!($ty)
                     );
                 }
@@ -719,8 +751,9 @@ mod tests {
         check!(DrawingFormat);
     }
 
-    /// セルは**同じ実体を共有する**。複製したハンドルへ書いた値が元のハンドルからも読める
-    /// ——ここが値の複製になっていると、設定変更が生きている FS へ届かない。
+    /// The cell **shares one entity**. A value written to a cloned handle can also be read from the
+    /// original handle — if this became a duplication of the value, a settings change would not
+    /// reach the live FS.
     #[test]
     fn the_cell_shares_one_value_across_handles() {
         let cell = ExportFormatCell::default();
@@ -732,6 +765,10 @@ mod tests {
             ..GoogleExportFormats::default()
         };
         cell.set(next);
-        assert_eq!(handle.get(), next, "複製したハンドルからも新しい値が読める");
+        assert_eq!(
+            handle.get(),
+            next,
+            "the new value can also be read from the cloned handle"
+        );
     }
 }

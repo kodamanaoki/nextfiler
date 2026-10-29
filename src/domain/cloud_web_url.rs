@@ -1,27 +1,30 @@
-//! クラウド／リモート FS の項目を、ブラウザーや外部アプリへ渡せる Web URL に変換する
-//! （#858 / #1030）。
+//! Converts items of cloud / remote file systems into Web URLs that can be handed to a browser or
+//! an external app (#858 / #1030).
 //!
-//! ID ベースのクラウド（Google Drive / Box）の項目パスは `gdrive://{id}` / `box://{id}`、
-//! WebDAV は「サーバー上の絶対パス」という内部表現で、そのままではブラウザーに渡せない。
-//! URL の形は「サービスごとに 1 か所だけが知っている」状態を保ちたいため、
-//! クリップボードへのパスコピー（`presentation` の `path_text`、#863）と実行時の外部オープン
-//! （`infrastructure` の各 FS、#858 / #1030）の共通の置き場として domain に置く。
-//! API 往復を伴わない純関数のみを扱う。
+//! The item paths of ID-based clouds (Google Drive / Box) are `gdrive://{id}` / `box://{id}`, and
+//! WebDAV uses the internal representation "an absolute path on the server"; neither can be handed
+//! to a browser as is. Because we want to keep the shape of the URL in the state where "only one
+//! place per service knows it", it is put in domain as the common home for the path copy to the
+//! clipboard (`path_text` in `presentation`, #863) and the external open at run time (each FS in
+//! `infrastructure`, #858 / #1030). It deals only with pure functions that involve no API round
+//! trip.
 //!
-//! **材料（引数）を揃えられるかは経路によって違う。** 実行経路は 1 往復を払えるのでサーバーに
-//! 種別を訊いてから呼べるが、パスコピーは UI スレッドの同期処理で往復を持てない（#1859）。
-//! そこで**列挙のときに一緒に運ぶ**——`FileItem` の
-//! [`subkind`](crate::domain::file_system::ItemSubkind) が `FileType` の 2 値からこぼれる種別を
-//! 持ち、[`BoxItemKind::from_item`] がそれを URL の経路へ写す（#1873）。ここに置く関数は
-//! **どの経路からも同じ精度で呼べる**ようになっており、`is_dir` だけで丸める入口は持たない。
+//! **Whether the materials (arguments) can be gathered differs by route.** The run route can pay
+//! one round trip, so it can ask the server for the kind before calling, but the path copy is
+//! synchronous processing on the UI thread and cannot hold a round trip (#1859). So **it is carried
+//! along at enumeration time** — the [`subkind`](crate::domain::file_system::ItemSubkind) of
+//! `FileItem` holds the kinds that spill out of the two values of `FileType`, and
+//! [`BoxItemKind::from_item`] maps it to the URL route (#1873). The functions placed here are
+//! made so that **they can be called with the same precision from any route**, and have no entry
+//! that rounds by `is_dir` alone.
 
 use super::file_system::ItemSubkind;
 
-/// Google Drive の項目 ID からブラウザーで開ける URL を作る。
+/// Builds a URL that opens in a browser from the item ID of Google Drive.
 ///
-/// `open?id=` はファイル・フォルダーのどちらでも Google 側が適切なビューへ振り分けるため、
-/// 種別を知らなくてよい。ルート（`root`）と ID 不明のときは ID を持たないマイドライブ
-/// なので固定 URL。
+/// For `open?id=`, Google dispatches to the appropriate view for either a file or a folder, so the
+/// kind need not be known. For the root (`root`) and an unknown ID it is a fixed URL, because My
+/// Drive has no ID.
 pub fn google_drive_web_url(file_id: &str) -> String {
     if file_id.is_empty() || file_id == "root" {
         "https://drive.google.com/drive/my-drive".to_string()
@@ -30,34 +33,37 @@ pub fn google_drive_web_url(file_id: &str) -> String {
     }
 }
 
-/// Box Web の URL 経路を決める項目の種別（#1859）。
+/// The kind of item that decides the URL route of Box Web (#1859).
 ///
-/// **`is_dir: bool` では足りない。** Box の一覧には `web_link`（ブックマーク）も並び、
+/// **`is_dir: bool` is not enough.** The Box listing also contains `web_link` (bookmarks), and
 /// [`BoxEntry::to_file_item`](crate::infrastructure::box_filesystem::models::BoxEntry::to_file_item)
-/// は folder 以外を `File` として通すので、2 値で受けるとブックマークが `/file/{id}` に化ける。
-/// 3 値で受けて**呼び出し側に種別を答えさせる**（`ItemKind::delete_query` と同じ方針で、
-/// 族を足したときにワイルドカードが既定を答えてしまう形を避ける）。呼び出し側が持つ材料
-/// （`is_dir` と [`ItemSubkind`]）からの写像は [`from_item`](Self::from_item) が唯一の場所。
+/// passes everything other than a folder as `File`, so if it were received as two values a bookmark
+/// would turn into `/file/{id}`. It is received as three values so that **the caller must answer the
+/// kind** (the same policy as `ItemKind::delete_query`, avoiding the shape where a wildcard answers
+/// a default when a family is added). The mapping from the materials the caller holds (`is_dir` and
+/// [`ItemSubkind`]) has [`from_item`](Self::from_item) as its only place.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum BoxItemKind {
     File,
     Folder,
-    /// ブックマーク。Box Web から普通に作れて一覧に並ぶ（#1858）。
+    /// A bookmark. It can be created normally from Box Web and appears in the listing (#1858).
     WebLink,
 }
 
 impl BoxItemKind {
-    /// 一覧の項目が持つ 2 つの材料（`is_dir` と細分種別）から URL の経路を決める（#1873）。
+    /// Decides the URL route from the two materials a listed item holds (`is_dir` and the
+    /// subdivided kind) (#1873).
     ///
-    /// **ブックマークは `is_dir` に優先する。** Box の `web_link` はフォルダーを参照していても
-    /// 項目そのものはフォルダーではなく、`/folder/{web_link の id}` は Box 内の 404 になる
-    /// （参照先へ着くのは `/web_link/{id}` のほう）。
+    /// **A bookmark takes precedence over `is_dir`.** Even if a Box `web_link` references a folder,
+    /// the item itself is not a folder, and `/folder/{the id of the web_link}` is a 404 inside Box
+    /// (it is `/web_link/{id}` that reaches the referent).
     ///
-    /// `subkind` は列挙が運んでくる値で、Box 以外の FS と、種別を知り得ない経路
-    /// （ツリーのノード＝常にフォルダー）では `None`。
-    /// **Box 以外の細分種別は `is_dir` で決める。** Google のネイティブ形式（#1874）は
-    /// Drive にしか無く、ここへ届く経路が無い——ただし `_ =>` で丸めずに名指しで倒すのは、
-    /// 次に細分種別が増えたときコンパイラに「Box の URL 経路をどうするか」を問わせるため。
+    /// `subkind` is a value that enumeration carries, and is `None` for FSes other than Box and for
+    /// routes that cannot know the kind (a tree node = always a folder).
+    /// **Subdivided kinds other than Box are decided by `is_dir`.** Google's native formats (#1874)
+    /// exist only in Drive and there is no route by which they reach here — but they are named and
+    /// dispatched rather than rounded with `_ =>` so that, the next time a subdivided kind is added,
+    /// the compiler asks "what should the Box URL route be".
     pub fn from_item(is_dir: bool, subkind: Option<ItemSubkind>) -> Self {
         match subkind {
             Some(ItemSubkind::Bookmark) => Self::WebLink,
@@ -66,7 +72,7 @@ impl BoxItemKind {
         }
     }
 
-    /// URL のリソース部（`/{segment}/{id}`）。
+    /// The resource part of the URL (`/{segment}/{id}`).
     fn segment(self) -> &'static str {
         match self {
             Self::File => "file",
@@ -76,34 +82,37 @@ impl BoxItemKind {
     }
 }
 
-/// Box の項目 ID からブラウザーで開ける URL を作る。Box の Web URL は種別ごとに経路が
-/// 分かれており、**取り違えると Box 内の 404 ページになる**。ルートフォルダーの ID は `0`。
+/// Builds a URL that opens in a browser from the item ID of Box. Box's Web URL has a different
+/// route per kind, and **mixing them up gives a 404 page inside Box**. The ID of the root folder is
+/// `0`.
 ///
-/// `web_link`（ブックマーク）の `/web_link/{id}` は Box 側が**参照先へリダイレクトする**
-/// （実測 2026-08-26・#1859: `app.box.com/web_link/48284096920` →
-/// `app.box.com/folder/394572347602`）。ブックマークを開くとリンク先へ着く、という
-/// `.url` と同じ意味になるので、参照先 URL を API から引き直す必要は無い。
+/// For `/web_link/{id}` of a `web_link` (bookmark), Box **redirects to the referent** (measured
+/// 2026-08-26, #1859: `app.box.com/web_link/48284096920` → `app.box.com/folder/394572347602`).
+/// Opening a bookmark lands at the link target, which is the same meaning as a `.url`, so there is
+/// no need to look up the referent URL again from the API.
 pub fn box_web_url(item_id: &str, kind: BoxItemKind) -> String {
     let id = if item_id.is_empty() { "0" } else { item_id };
-    // ルートは種別に依らずフォルダー（ファイル `0` もブックマーク `0` も存在しない）。
+    // The root is a folder regardless of the kind (neither a file `0` nor a bookmark `0` exists).
     let kind = if id == "0" { BoxItemKind::Folder } else { kind };
     format!("https://app.box.com/{}/{}", kind.segment(), id)
 }
 
-/// WebDAV の接続情報とサーバー上の絶対パスから、ブラウザー／デスクトップ Office へ渡せる
-/// HTTP(S) URL を作る（#870 のパスコピー / #1030 の外部オープン共通）。
+/// Builds an HTTP(S) URL that can be handed to a browser / desktop Office, from the WebDAV
+/// connection information and the absolute path on the server (common to the path copy of #870 and
+/// the external open of #1030).
 ///
-/// - スキーム: `secure` なら `https`、でなければ `http`（`davs://` / `webdav://` は
-///   ブラウザーが解釈できない NextFiler 内部の呼び名）。
-/// - ポート: 既定（443 / 80）のときは省く。
-/// - ユーザー名: `https://user@host/` はブラウザー側で警告・除去の対象になるため付けない
-///   （資格情報は Office / ブラウザーが改めて尋ねる）。
-/// - パス: 呼び出し側が渡すのは**デコード済み**のサーバーパスなので、セグメントごとに
-///   パーセントエンコードし直す（空白を含む名前がそのままだと URL として壊れる）。
+/// - Scheme: `https` if `secure`, otherwise `http` (`davs://` / `webdav://` are NextFiler-internal
+///   names that a browser cannot interpret).
+/// - Port: omitted when it is the default (443 / 80).
+/// - User name: `https://user@host/` is subject to a warning or stripping on the browser side, so
+///   it is not attached (Office / the browser asks for the credentials again).
+/// - Path: what the caller passes is the **decoded** server path, so it is percent-encoded again
+///   per segment (a name that contains whitespace would break as a URL if left as is).
 ///
-/// 生成されるのは項目そのものを指す**直リンク**で、拡張子で終わるため
-/// [`office_uri::office_open_uri`](crate::domain::office_uri::office_open_uri) の直リンク判定を
-/// そのまま満たす（個人用 OneDrive の `d.docs.live.net` と同じ形）。
+/// What is produced is a **direct link** pointing at the item itself, and because it ends with an
+/// extension it satisfies the direct-link check of
+/// [`office_uri::office_open_uri`](crate::domain::office_uri::office_open_uri) as is (the same
+/// shape as `d.docs.live.net` of personal OneDrive).
 pub fn webdav_web_url(host: &str, port: u16, path: &str, secure: bool) -> String {
     let scheme = if secure { "https" } else { "http" };
     let default_port = if secure { 443 } else { 80 };
@@ -115,9 +124,10 @@ pub fn webdav_web_url(host: &str, port: u16, path: &str, secure: bool) -> String
     format!("{}://{}{}", scheme, authority, encode_url_path(path))
 }
 
-/// URL のパスをセグメント単位でパーセントエンコードする（区切りの `/` は保つ）。
+/// Percent-encodes the path of a URL per segment (the separator `/` is kept).
 ///
-/// 先頭の空セグメント（絶対パスの `/`）は空のまま保ち、`/foo/bar` を維持する。
+/// The leading empty segment (the `/` of an absolute path) is kept empty, which preserves
+/// `/foo/bar`.
 pub fn encode_url_path(path: &str) -> String {
     path.split('/')
         .map(|seg| {
@@ -143,7 +153,7 @@ mod tests {
         );
     }
 
-    // マイドライブは ID を持たないため固定 URL へ落とす（`open?id=root` は開けない）。
+    // My Drive has no ID, so it falls to a fixed URL (`open?id=root` cannot be opened).
     #[test]
     fn google_drive_root_falls_back_to_my_drive() {
         for id in ["root", ""] {
@@ -154,9 +164,9 @@ mod tests {
         }
     }
 
-    // Box は種別ごとに URL 経路が違う。取り違えると Box 内の 404 ページになる
-    // （実測 2026-08-26・#1859: web_link の id を `/file/` に載せると
-    // 「お探しのページが見つかりません。」）。
+    // Box has a different URL route per kind. Mixing them up gives a 404 page inside Box
+    // (measured 2026-08-26, #1859: putting the id of a web_link on `/file/` gives
+    // `お探しのページが見つかりません。`).
     #[test]
     fn box_distinguishes_all_three_kinds() {
         assert_eq!(
@@ -173,8 +183,8 @@ mod tests {
         );
     }
 
-    // ルート ID `0` はファイル扱いで来てもフォルダー URL にする（ファイル `0` も
-    // ブックマーク `0` も存在しない）。
+    // The root ID `0` becomes a folder URL even when it arrives treated as a file (neither a file
+    // `0` nor a bookmark `0` exists).
     #[test]
     fn box_root_is_always_a_folder() {
         for id in ["0", ""] {
@@ -184,8 +194,8 @@ mod tests {
         }
     }
 
-    // 一覧が運んでくる 2 つの材料から経路を決める（#1873）。`subkind` が無いときだけ
-    // `is_dir` の 2 値で決まる。
+    // The route is decided from the two materials the listing carries (#1873). Only when there is no
+    // `subkind` is it decided by the two values of `is_dir`.
     #[test]
     fn box_kind_from_item_maps_both_materials() {
         assert_eq!(BoxItemKind::from_item(true, None), BoxItemKind::Folder);
@@ -196,9 +206,10 @@ mod tests {
         );
     }
 
-    // **ブックマークは `is_dir` に優先する。** 参照先がフォルダーでも項目自身はフォルダーでは
-    // なく、`/folder/{web_link の id}` は Box 内の 404（参照先へ着くのは `/web_link/{id}`）。
-    // `is_dir` を先に見る実装だと、この 1 本だけが落ちる。
+    // **A bookmark takes precedence over `is_dir`.** Even if the referent is a folder, the item
+    // itself is not a folder, and `/folder/{the id of the web_link}` is a 404 inside Box (it is
+    // `/web_link/{id}` that reaches the referent). An implementation that looks at `is_dir` first
+    // fails only this one test.
     #[test]
     fn box_bookmark_wins_over_is_dir() {
         assert_eq!(
@@ -214,7 +225,8 @@ mod tests {
         );
     }
 
-    // `davs://` / `webdav://` は NextFiler 内部の呼び名なので、外へ出す URL は素の http(s)。
+    // `davs://` / `webdav://` are NextFiler-internal names, so the URL that goes outside is plain
+    // http(s).
     #[test]
     fn webdav_maps_secure_flag_to_http_scheme() {
         assert_eq!(
@@ -227,7 +239,8 @@ mod tests {
         );
     }
 
-    // 既定ポートは省く（`https://host:443/…` は貼り付け先で不審に見えるだけで情報を足さない）。
+    // The default port is omitted (`https://host:443/…` only looks suspicious where it is pasted
+    // and adds no information).
     #[test]
     fn webdav_omits_default_ports() {
         assert_eq!(
@@ -238,7 +251,8 @@ mod tests {
             webdav_web_url("example.com", 80, "/dav/f.txt", false),
             "http://example.com/dav/f.txt"
         );
-        // 「既定」はスキームごとに違う。http の 443 / https の 80 は非既定なので省かない。
+        // The "default" differs per scheme. 443 for http and 80 for https are non-default, so they
+        // are not omitted.
         assert_eq!(
             webdav_web_url("example.com", 80, "/dav/f.txt", true),
             "https://example.com:80/dav/f.txt"
@@ -249,29 +263,29 @@ mod tests {
         );
     }
 
-    // 渡ってくるサーバーパスはデコード済み。そのまま出すと URL として壊れる。
+    // The server path that arrives is already decoded. Emitting it as is would break as a URL.
     #[test]
     fn webdav_re_encodes_path_segments() {
         assert_eq!(
             webdav_web_url("nas.local", 443, "/dav/my file & co.xlsx", true),
             "https://nas.local/dav/my%20file%20%26%20co.xlsx"
         );
-        // 区切りの `/` は保つ（エンコードするとパスが 1 セグメントに潰れる）。
+        // The separator `/` is kept (encoding it would collapse the path into one segment).
         assert_eq!(
             webdav_web_url("nas.local", 443, "/dav/докс/報告書.docx", true),
             "https://nas.local/dav/%D0%B4%D0%BE%D0%BA%D1%81/\
              %E5%A0%B1%E5%91%8A%E6%9B%B8.docx"
         );
-        // ルート。
+        // The root.
         assert_eq!(
             webdav_web_url("nas.local", 443, "/", true),
             "https://nas.local/"
         );
     }
 
-    /// 合成した URL は Office URI（`ms-excel:ofe|u|…`）に包める**直リンク**でなければならない
-    /// （#1030 の眼目）。Doc.aspx のようなビューアー URL は包めず、包むと Office が
-    /// 「コマンドを認識できなかった」で失敗する。
+    /// The synthesized URL must be a **direct link** that can be wrapped in an Office URI
+    /// (`ms-excel:ofe|u|…`) (the point of #1030). A viewer URL such as Doc.aspx cannot be wrapped,
+    /// and if wrapped, Office fails with `コマンドを認識できなかった`.
     #[test]
     fn webdav_url_is_a_direct_link_office_accepts() {
         let url = webdav_web_url("nas.local", 8443, "/dav/Book 1.xlsx", true);

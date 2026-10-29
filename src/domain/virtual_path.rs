@@ -1451,7 +1451,7 @@ impl VirtualPath {
     /// path `C:\$Recycle.Bin\…` (#1564), not a shell parsing name.
     ///
     /// The assembly follows the same rule as [`join`](VirtualPathOps::join) — the `path` of a
-    /// connection-type FS holds the notation on the server as it is, with no encoding.
+    /// connection file system holds the notation on the server as it is, with no encoding.
     pub fn sibling_from_fs_path(&self, fs_path: &Path) -> Self {
         let raw = fs_path.to_string_lossy();
         match self {

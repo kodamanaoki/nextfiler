@@ -5,38 +5,40 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-/// 圧縮アーカイブ内のエントリ情報。
+/// Information about an entry in a compressed archive.
 ///
-/// `ArchiveProvider::list_entries` / `list_directory` の返却値として使用される。
-/// パスの区切り文字は常に `/` で統一する。
+/// Used as the return value of `ArchiveProvider::list_entries` / `list_directory`.
+/// The path separator is always unified to `/`.
 ///
-/// # `name` フィールドの意味について
-/// `name` の内容は呼び出したメソッドによって異なる:
-/// - `list_entries` が返す場合: アーカイブルートからのフルパス（`path` と同値、例: `"folder/file.txt"`）
-/// - `list_directory` が返す場合: 直下エントリ名のみ（例: `"file.txt"`）
+/// # About the meaning of the `name` field
+/// The content of `name` differs depending on the method that was called:
+/// - When `list_entries` returns it: the full path from the archive root (the same value as `path`,
+///   e.g. `"folder/file.txt"`)
+/// - When `list_directory` returns it: only the name of the direct child entry (e.g. `"file.txt"`)
 ///
-/// この非対称性は既存の全プロバイダー実装に共通している。
-/// 新しいプロバイダーを実装する際は同じ慣習に従うこと。
+/// This asymmetry is common to all existing provider implementations.
+/// Follow the same convention when implementing a new provider.
 #[derive(Debug, Clone)]
 pub struct ArchiveEntry {
-    /// エントリ名。`list_entries` ではフルパス、`list_directory` ではエントリ名のみ（上記を参照）。
+    /// The entry name. The full path in `list_entries`, only the entry name in `list_directory`
+    /// (see above).
     pub name: String,
-    /// アーカイブ内のフルパス（ルートからの相対パス、区切り文字は `/`）
+    /// The full path inside the archive (a path relative to the root, with `/` as the separator)
     pub path: String,
-    /// `true` の場合はディレクトリ、`false` の場合はファイル
+    /// A directory when `true`, a file when `false`
     pub is_dir: bool,
-    /// 展開後のサイズ（バイト）
+    /// The size after extraction (in bytes)
     pub size: u64,
-    /// アーカイブ内での圧縮後サイズ（バイト）。不明な場合は 0。
+    /// The compressed size inside the archive (in bytes). 0 when unknown.
     pub compressed_size: u64,
-    /// エントリの最終更新日時。アーカイブ形式によっては `None` になる。
+    /// The last modified time of the entry. `None` depending on the archive format.
     pub last_modified: Option<std::time::SystemTime>,
 }
 
-/// ファイル名（または末尾コンポーネント）がアーカイブ拡張子かどうかを判定する。
+/// Determines whether a file name (or a trailing component) is an archive extension.
 ///
-/// 物理ファイルシステム（`local_filesystem`）とアーカイブ内エントリの双方で、
-/// アイテムを `FileType::Archive` として扱うべきか判断するために共有する。
+/// Shared by the physical file system (`local_filesystem`) and the entries inside an archive to
+/// decide whether an item should be treated as `FileType::Archive`.
 pub fn is_archive_extension(name: &str) -> bool {
     let lower = name.to_lowercase();
     lower.ends_with(".zip")
@@ -63,46 +65,49 @@ pub fn is_archive_extension(name: &str) -> bool {
         || lower.ends_with(".lha")
 }
 
-/// 追加するエントリの中身（#1477）。
+/// The content of an entry to be added (#1477).
 #[derive(Debug, Clone)]
 pub enum ArchiveAddSource {
-    /// 中身を読む一時ファイル。
+    /// A temporary file from which the content is read.
     File(PathBuf),
     Empty,
     Directory,
 }
 
-/// 書庫へ追加する 1 エントリ。
+/// One entry to add to an archive.
 #[derive(Debug, Clone)]
 pub struct ArchiveAddition {
-    /// 書庫内のパス（復号後・`/` 区切り・先頭末尾の `/` なし）。
+    /// The path inside the archive (decoded, `/`-separated, no leading or trailing `/`).
     pub path: String,
     pub source: ArchiveAddSource,
     pub modified: Option<std::time::SystemTime>,
 }
 
-/// 1 回の書き換えで行う編集。適用順は deletions → renames → copies → retimes → additions。
-/// 名前の照合は復号後・`/` 区切り・先頭末尾 `/` なしの形で行う。
+/// The edits performed in one rewrite. They are applied in the order deletions → renames → copies
+/// → retimes → additions. Names are matched in the decoded, `/`-separated form with no leading or
+/// trailing `/`.
 #[derive(Debug, Clone, Default)]
 pub struct ArchiveEditPlan {
-    /// エントリ path。フォルダーなら配下全部も消す。
+    /// Entry paths. For a folder, everything under it is deleted too.
     pub deletions: Vec<String>,
-    /// (from, to)。ファイル単体、またはフォルダー接頭辞の付け替え。
+    /// (from, to). A single file, or a replacement of a folder prefix.
     pub renames: Vec<(String, String)>,
-    /// (from, to)。元を残したまま複製（ファイルまたはフォルダー）。
+    /// (from, to). Duplicates while leaving the original (a file or a folder).
     pub copies: Vec<(String, String)>,
-    /// 既存エントリの更新日時変更。
+    /// Changes of the modified time of existing entries.
     pub retimes: Vec<(String, std::time::SystemTime)>,
-    /// 新規。同名の既存（適用後に残るもの）があれば置き換える。
+    /// New ones. If an existing entry of the same name (one that remains after applying) exists, it
+    /// is replaced.
     pub additions: Vec<ArchiveAddition>,
 }
 
-/// 書庫を書き換えられる形式の口（#1477）。現状は ZIP だけが持つ。
+/// The port of a format whose archive can be rewritten (#1477). Currently only ZIP has it.
 pub trait ArchiveEditor: Send + Sync {
-    /// 書き換えてよい書庫か（暗号化・ZIP64 等を断る）。バッチ開始時に 1 回呼ぶ。
+    /// Whether the archive may be rewritten (refuses encryption, ZIP64, etc.). Called once at the
+    /// start of a batch.
     fn check_editable(&self, archive_path: &Path) -> Result<(), AppError>;
 
-    /// `plan` を 1 回の原子的な書き換えで適用する。失敗時は書庫を変えない。
+    /// Applies `plan` in one atomic rewrite. On failure the archive is left unchanged.
     fn apply(
         &self,
         archive_path: &Path,
@@ -111,33 +116,34 @@ pub trait ArchiveEditor: Send + Sync {
     ) -> Result<(), AppError>;
 }
 
-/// 圧縮形式プロバイダーのトレイト。
+/// The trait of a compression format provider.
 ///
-/// ZIP / RAR / 7z / tar 系 / gz 系など各圧縮形式がこのトレイトを実装する。
-/// `ArchiveFileSystem` はこのトレイトを通じて形式を問わずアーカイブを操作する。
+/// Each compression format, such as ZIP / RAR / 7z / tar family / gz family, implements this trait.
+/// `ArchiveFileSystem` operates on archives through this trait regardless of the format.
 ///
-/// 新しい圧縮形式を追加する場合は `docs/dev/development/archive_providers.md` を参照。
+/// To add a new compression format, see `docs/dev/development/archive_providers.md`.
 ///
-/// `cancel` は読み口（`ArchiveSource`）の再開待ちを止めるためのトークン（#2090）。provider は
-/// `ArchiveSource::open(archive_path, cancel)` へそのまま渡す。`Some` で来るのは
-/// `ArchiveFileSystem::list_directory`（`FileSystem::list_directory` の `cancel`）と、
-/// `FileSystem::open_read_bounded` 経由の `read_entry_bounded` のうち呼び出し元がトークンを
-/// 持つもの——内容検索・重複検索の先頭ハッシュ——（#2108）と、`FileSystem::read_many_bounded`
-/// 経由の `read_entries_bounded`——サムネイルの一括読み（#2636）——である。`FileSystem::exists` /
-/// `get_item` / `open_read` 経由の呼び出し（provider の `exists` / `list_directory` /
-/// `read_entry`）は `FileSystem` 側にトークンの口が無く、プレビュー・ネスト進入・リンク解決の
-/// `open_read_bounded` は口はあっても出所にトークンが無いので `None` で来る。
+/// `cancel` is a token for stopping the resume wait of the read port (`ArchiveSource`) (#2090). The
+/// provider passes it as is to `ArchiveSource::open(archive_path, cancel)`. It arrives as `Some`
+/// from `ArchiveFileSystem::list_directory` (the `cancel` of `FileSystem::list_directory`), from
+/// `read_entry_bounded` via `FileSystem::open_read_bounded` when the caller holds a token — the
+/// leading hash of a content search or a duplicate search — (#2108), and from
+/// `read_entries_bounded` via `FileSystem::read_many_bounded` — the bulk read of thumbnails
+/// (#2636). Calls via `FileSystem::exists` / `get_item` / `open_read` (the provider's `exists` /
+/// `list_directory` / `read_entry`) arrive as `None` because `FileSystem` has no port for a token
+/// there, and `open_read_bounded` for preview, nested entry and link resolution arrives as `None`
+/// because, although it has a port, the source has no token.
 pub trait ArchiveProvider: Send + Sync {
-    /// このプロバイダーが対応する拡張子の一覧を返す。
+    /// Returns the list of extensions this provider supports.
     ///
-    /// 単純な末尾拡張子でマッチングされるため、`.tar.gz` のような複合拡張子は
-    /// [`supports`] をオーバーライドして対応する（`TarArchiveProvider` を参照）。
+    /// Because matching is done by a simple trailing extension, a compound extension such as
+    /// `.tar.gz` is handled by overriding [`supports`] (see `TarArchiveProvider`).
     fn supported_extensions(&self) -> &[&str];
 
-    /// 指定したパスの拡張子をこのプロバイダーが処理できるか返す。
+    /// Returns whether this provider can handle the extension of the given path.
     ///
-    /// デフォルト実装は `supported_extensions` との大文字小文字非区別マッチングを行う。
-    /// `.tar.gz` など複合拡張子を持つプロバイダーはこのメソッドをオーバーライドする。
+    /// The default implementation does case-insensitive matching against `supported_extensions`.
+    /// A provider with a compound extension such as `.tar.gz` overrides this method.
     fn supports(&self, path: &Path) -> bool {
         path.extension()
             .and_then(|e| e.to_str())
@@ -149,64 +155,73 @@ pub trait ArchiveProvider: Send + Sync {
             .unwrap_or(false)
     }
 
-    /// エントリ名の復号にコードページを使う形式か（#1502 / #1633）。
+    /// Whether this is a format that uses a code page to decode entry names (#1502 / #1633).
     ///
-    /// 「どの文字コードでファイル名が書かれているか」がアーカイブ自身に入っていない形式だけが
-    /// `true` を返す（現状は ZIP の UTF-8 フラグ無しエントリ名と、フラグ自体を持たない LZH）。
-    /// 書庫ごとのエンコーディング指定は、この申告が真の形式でしか意味を持たない。
+    /// Only a format in which "which character encoding the file names are written in" is not
+    /// stored in the archive itself returns `true` (currently ZIP entry names without the UTF-8
+    /// flag, and LZH, which has no such flag at all). The per-archive encoding setting is meaningful
+    /// only for formats where this declaration is true.
     ///
-    /// **UI 側で拡張子を見て判断しない**ための問い合わせ口。判断を書き写すと、対応形式が
-    /// 増えたときに導線の出し分けだけ取り残される。
+    /// A query port so that **the UI side does not judge by looking at the extension**. If the
+    /// judgment is copied over, when supported formats increase only the branching of the entry
+    /// points is left behind.
     fn uses_filename_code_page(&self) -> bool {
         false
     }
 
-    /// 暗号化された書庫を `ArchivePassword` の鍵で読める形式か（#2177）。
+    /// Whether this is a format whose encrypted archives can be read with the key of
+    /// `ArchivePassword` (#2177).
     ///
-    /// 閲覧側の鍵の導線（`ArchivePasswordController`）を出し分ける問い合わせ口で、**UI 側で
-    /// 拡張子を見て判断しない**ため。書き写すと対応形式が増えたときに導線だけ取り残される。
+    /// A query port that branches the viewer-side key entry point (`ArchivePasswordController`), so
+    /// that **the UI side does not judge by looking at the extension**. If copied over, when
+    /// supported formats increase only the entry point is left behind.
     fn accepts_password(&self) -> bool {
         false
     }
 
-    /// 書庫ごとの上書きが無いときに、この形式が使うコードページ（#1633）。
+    /// The code page this format uses when there is no per-archive override (#1633).
     ///
-    /// `None` なら設定 `zip_filename_encoding`（初回起動時の `GetACP()`）を使う——閲覧者の
-    /// 環境のロケールが正解に最も近い形式（ZIP）はこちら。**特定のロケールの道具しか作らない
-    /// 形式**は `Some(...)` で自分の既定を申告する（LZH は日本語圏の形式で、実在する書庫の
-    /// ほとんどが CP932。閲覧者の ACP が 1252 でも既定は CP932 が正しい）。
+    /// With `None`, the setting `zip_filename_encoding` (`GetACP()` at first launch) is used — this
+    /// is for formats where the locale of the viewer's environment is closest to the right answer
+    /// (ZIP). **A format whose tools are made only for a specific locale** declares its own default
+    /// with `Some(...)` (LZH is a format of the Japanese-speaking world, and most existing archives
+    /// are CP932. Even if the viewer's ACP is 1252, the right default is CP932).
     ///
-    /// 申告を [`ArchiveEncoding`] へ渡す形にしてあるのは、復号側と「既定」の表示（指定
-    /// ポップアップの先頭）が**同じ値**を見るため。片方だけ設定値を見ると、「既定 (1252)」と
-    /// 出しながら CP932 で読む状態になる。
+    /// The declaration is passed to [`ArchiveEncoding`] so that the decoding side and the display of
+    /// the "default" (the top of the specification popup) look at **the same value**. If only one of
+    /// them looked at the setting value, it would show "Default (1252)" while reading as CP932.
     ///
     /// [`ArchiveEncoding`]: crate::application::archive_encoding::ArchiveEncoding
     fn filename_code_page_default(&self) -> Option<u32> {
         None
     }
 
-    /// この形式の書庫を書き換える口（#1477）。書き換えられない形式は `None`。
+    /// The port for rewriting an archive of this format (#1477). `None` for a format that cannot be
+    /// rewritten.
     ///
-    /// **UI 側で拡張子を見て判断しない**ための問い合わせ口（`uses_filename_code_page` と同じ
-    /// 理由）。書き写すと、対応形式が増えたときに導線の出し分けだけ取り残される。
+    /// A query port so that **the UI side does not judge by looking at the extension** (the same
+    /// reason as `uses_filename_code_page`). If copied over, when supported formats increase only
+    /// the branching of the entry points is left behind.
     fn editor(&self) -> Option<&dyn ArchiveEditor> {
         None
     }
 
-    /// アーカイブ内の全エントリをフラットに列挙する。
+    /// Enumerates all entries in the archive flatly.
     ///
-    /// ディレクトリエントリが明示されていないアーカイブ（暗黙的ディレクトリ）でも
-    /// ファイルパスから親ディレクトリを推定して返す実装が望ましい。
+    /// Even for an archive in which directory entries are not explicit (implicit directories), an
+    /// implementation that infers the parent directories from the file paths and returns them is
+    /// preferable.
     fn list_entries(
         &self,
         archive_path: &Path,
         cancel: Option<&AtomicBool>,
     ) -> Result<Vec<ArchiveEntry>, AppError>;
 
-    /// `internal_path` 直下のエントリを列挙する（ディレクトリ内容の取得）。
+    /// Enumerates the entries directly under `internal_path` (getting the contents of a directory).
     ///
-    /// `internal_path` が空文字列またはルートを示す場合はアーカイブのルート直下を返す。
-    /// 返却するエントリの `path` フィールドはアーカイブルートからの相対パス（`/` 区切り）。
+    /// If `internal_path` is an empty string or denotes the root, returns what is directly under the
+    /// archive root. The `path` field of the returned entries is a path relative to the archive root
+    /// (`/`-separated).
     fn list_directory(
         &self,
         archive_path: &Path,
@@ -214,15 +229,17 @@ pub trait ArchiveProvider: Send + Sync {
         cancel: Option<&AtomicBool>,
     ) -> Result<Vec<ArchiveEntry>, AppError>;
 
-    /// `entry_path` に対応するエントリがアーカイブ内に存在するか返す。
+    /// Returns whether an entry corresponding to `entry_path` exists in the archive.
     ///
-    /// ファイルとしての一致、ディレクトリとしての一致（末尾 `/` 付き）、
-    /// 暗黙的ディレクトリ（子エントリの存在による推定）を順に確認する実装が望ましい。
+    /// An implementation that checks in order a match as a file, a match as a directory (with a
+    /// trailing `/`), and an implicit directory (inferred from the existence of child entries) is
+    /// preferable.
     ///
-    /// `Ok(true)`＝在る、`Ok(false)`＝確かに無い、`Err`＝読めなかった（読み口の失敗・鍵が要る・
-    /// 取り消し）。**読めなかったを `Ok(false)` に畳まない**（NAS の瞬断が「存在しない」に化ける、
-    /// #2127）。ルート（空パス）は書庫を開かずに `Ok(true)` を返す——読めるかどうかは列挙の
-    /// 仕事（#1397）。
+    /// `Ok(true)` = exists, `Ok(false)` = certainly does not exist, `Err` = could not be read
+    /// (failure of the read port, a key is needed, canceled). **Do not fold "could not be read" into
+    /// `Ok(false)`** (a momentary NAS drop would turn into "does not exist", #2127). The root (empty
+    /// path) returns `Ok(true)` without opening the archive — whether it can be read is the job of
+    /// enumeration (#1397).
     fn exists(
         &self,
         archive_path: &Path,
@@ -230,17 +247,18 @@ pub trait ArchiveProvider: Send + Sync {
         cancel: Option<&AtomicBool>,
     ) -> Result<bool, AppError>;
 
-    /// `entry_path` のエントリ内容をバイト列として読み取る。
+    /// Reads the content of the entry at `entry_path` as a byte sequence.
     ///
-    /// ファイルビューアー表示と、ネストしたアーカイブの一時展開（内側アーカイブの
-    /// バイト取得）の双方で使用するため、常時コンパイルされる。
+    /// It is used both for the file viewer display and for the temporary extraction of a nested
+    /// archive (getting the bytes of the inner archive), so it is always compiled.
     ///
-    /// 導入時は `feature = "file-viewer"` でゲートしていたが（#264）、ネストしたアーカイブ
-    /// 対応（#526）で常時必要になった。テスト側にだけ残っていたゲートも解除し、参照が
-    /// 無くなった feature 定義は Cargo.toml から削除した（#709 / #710 / #1230）。
+    /// When introduced it was gated by `feature = "file-viewer"` (#264), but support for nested
+    /// archives (#526) made it always necessary. The gate that remained only on the test side was
+    /// also removed, and the feature definition that was no longer referenced was deleted from
+    /// Cargo.toml (#709 / #710 / #1230).
     ///
-    /// **エントリ全体を展開する**。先頭の一部しか要らない用途では代わりに
-    /// [`read_entry_bounded`](Self::read_entry_bounded) を使うこと。
+    /// **It extracts the whole entry.** For a use that needs only the beginning, use
+    /// [`read_entry_bounded`](Self::read_entry_bounded) instead.
     fn read_entry(
         &self,
         archive_path: &Path,
@@ -248,24 +266,27 @@ pub trait ArchiveProvider: Send + Sync {
         cancel: Option<&AtomicBool>,
     ) -> Result<Vec<u8>, AppError>;
 
-    /// `entry_path` のエントリ内容を**先頭 `limit` バイトまで**読み取る（#1091）。
+    /// Reads the content of the entry at `entry_path` **up to the first `limit` bytes** (#1091).
     ///
-    /// 返すバイト列の長さは必ず `limit` 以下で、`limit` を超える分は**展開しない**のが契約。
-    /// 「上限を超えてまだ続きがあるか」を知りたい呼び出し側は `limit` に 1 を足して渡し、
-    /// 戻り値の長さで判断する。
+    /// The contract is that the length of the returned byte sequence is always at most `limit`, and
+    /// that anything beyond `limit` is **not extracted**. A caller that wants to know "whether there
+    /// is more past the limit" passes `limit` plus 1 and judges by the length of the return value.
     ///
-    /// [`read_entry`](Self::read_entry) のサイズによる事前ガードでは防御が成立しない
-    /// （zip はヘッダーの申告サイズを見ずに読み切り、単体圧縮の `.bz2` / `.xz` / `.zst` /
-    /// `.lz4` は列挙サイズが `0`、`.gz` の ISIZE は 2^32 の剰余）ため、**展開量そのものを
-    /// 抑える**この入口を用意している。
+    /// A pre-guard by size in [`read_entry`](Self::read_entry) cannot establish the defense (zip
+    /// reads to the end without looking at the size declared in the header, the enumerated size of a
+    /// single-stream `.bz2` / `.xz` / `.zst` / `.lz4` is `0`, and the ISIZE of `.gz` is the
+    /// remainder modulo 2^32), so this entry point is provided to **limit the amount of extraction
+    /// itself**.
     ///
-    /// 逐次読みできない形式（RAR）は、エントリが `limit` を超えるとき先頭だけを取り出せない。
-    /// その場合は [`AppError::ArchiveEntryTooLarge`] を返すこと（#1094）。汎用の
-    /// [`AppError::ArchiveError`] に混ぜると、呼び出し側が「上限超過」を破損等と区別できず、
-    /// 用途に応じた文言（ネストしたアーカイブなら「大きすぎて開けません」）へ変換できない。
+    /// A format that cannot be read sequentially (RAR) cannot extract only the beginning when the
+    /// entry exceeds `limit`. In that case return [`AppError::ArchiveEntryTooLarge`] (#1094). If it
+    /// were mixed into the generic [`AppError::ArchiveError`], the caller could not distinguish
+    /// "limit exceeded" from corruption and so on, and could not convert it into the wording that
+    /// suits the use (for a nested archive, "too large to open").
     ///
-    /// 既定実装は**エラーを返す**。`read_entry` へフォールバックすると、bounded 化を忘れた
-    /// provider が黙って全量展開に戻ってしまうため。新しい provider は必ず上書きすること。
+    /// The default implementation **returns an error**. If it fell back to `read_entry`, a provider
+    /// that forgot to make it bounded would silently go back to extracting everything. A new
+    /// provider must override it.
     fn read_entry_bounded(
         &self,
         _archive_path: &Path,
@@ -282,17 +303,20 @@ pub trait ArchiveProvider: Send + Sync {
         ))
     }
 
-    /// `entry_paths` の各エントリを**先頭 `limit` バイトまで**まとめて読み、`on_entry` へ届ける
-    /// （#2636）。
+    /// Reads each entry of `entry_paths` in bulk **up to the first `limit` bytes** and delivers them
+    /// to `on_entry` (#2636).
     ///
-    /// `index` は `entry_paths` の添字。**各添字にちょうど 1 回**届けるのが契約で、届ける順は
-    /// 任意（ソリッド形式は書庫内の順に 1 パスで復号するので、要求順とは限らない）。`limit` の
-    /// 意味と失敗の分類は [`read_entry_bounded`](Self::read_entry_bounded) と同じ。
+    /// `index` is the subscript into `entry_paths`. The contract is to deliver **exactly once per
+    /// subscript**, and the delivery order is arbitrary (a solid format decodes in one pass in the
+    /// order inside the archive, so it is not necessarily the requested order). The meaning of
+    /// `limit` and the classification of failures are the same as
+    /// [`read_entry_bounded`](Self::read_entry_bounded).
     ///
-    /// 既定実装は `read_entry_bounded` を 1 件ずつ呼ぶ。各件の前に `cancel` が立っていれば、残り
-    /// すべてへ [`AppError::OperationCancelled`] を届けて終える。**ソリッド形式の provider は
-    /// 上書きして書庫を 1 パスで復号すること**——既定のままだと 1 件ごとに先頭から復号し直し、
-    /// N 件で O(N²) になる。
+    /// The default implementation calls `read_entry_bounded` one entry at a time. If `cancel` is set
+    /// before an entry, it delivers [`AppError::OperationCancelled`] to all the rest and finishes.
+    /// **A provider of a solid format must override it and decode the archive in one pass** — left as
+    /// the default, it would decode again from the beginning for every entry, which is O(N²) for N
+    /// entries.
     fn read_entries_bounded(
         &self,
         archive_path: &Path,
@@ -316,11 +340,11 @@ pub trait ArchiveProvider: Send + Sync {
     }
 }
 
-/// `reader` の先頭 `limit` バイトまでを読む。[`ArchiveProvider::read_entry_bounded`] を
-/// 逐次読み（[`Read`]）で実装する provider の共通ヘルパー。
+/// Reads up to the first `limit` bytes of `reader`. A common helper for providers that implement
+/// [`ArchiveProvider::read_entry_bounded`] with sequential reading ([`Read`]).
 ///
-/// 事前確保はしない（申告サイズを信じて `Vec::with_capacity` すると、嘘のヘッダーで
-/// 巨大な確保を起こせるため）。
+/// It does not pre-allocate (if it trusted the declared size and did `Vec::with_capacity`, a false
+/// header could trigger a huge allocation).
 pub fn read_prefix(reader: impl Read, limit: u64) -> Result<Vec<u8>, AppError> {
     let mut buffer = Vec::new();
     reader
@@ -330,9 +354,11 @@ pub fn read_prefix(reader: impl Read, limit: u64) -> Result<Vec<u8>, AppError> {
     Ok(buffer)
 }
 
-/// 届け済みの失敗を、別の添字へ届けるために作り直す（`AppError` は `Clone` できない）。
+/// Rebuilds an already-delivered failure to deliver it to another subscript (`AppError` cannot be
+/// `Clone`d).
 ///
-/// 鍵のエラー種別と取り消しは型を保つ。それ以外は `Io` なら種別と文言を、残りは文言を引き継ぐ。
+/// The error kinds of the key and cancellation keep their type. Otherwise, for `Io` the kind and
+/// the message are carried over, and for the rest the message is.
 fn duplicate_error(error: &AppError) -> AppError {
     match error {
         AppError::Io(e) => AppError::Io(std::io::Error::new(e.kind(), e.to_string())),
@@ -346,9 +372,10 @@ fn duplicate_error(error: &AppError) -> AppError {
     }
 }
 
-/// [`ArchiveProvider::read_entries_bounded`] の上書きで、`targets` のうちまだ届けていない添字へ
-/// `error` を届ける（7z / rar で共有。#2636 / #2640）。元の値は最後の 1 件へそのまま渡し
-/// （`raw_os_error` などを保つ。#2074 / #2082）、他の件へは作り直した値を渡す。
+/// In an override of [`ArchiveProvider::read_entries_bounded`], delivers `error` to the subscripts
+/// of `targets` that have not been delivered yet (shared by 7z / rar. #2636 / #2640). The original
+/// value is passed as is to the last one (keeping `raw_os_error` and so on. #2074 / #2082), and a
+/// rebuilt value is passed to the others.
 pub fn fail_undelivered(
     on_entry: &mut dyn FnMut(usize, Result<Vec<u8>, AppError>),
     delivered: &mut [bool],
@@ -367,23 +394,24 @@ pub fn fail_undelivered(
     delivered[last] = true;
 }
 
-/// `ArchiveFileSystem` を生成するファクトリトレイト。
+/// A factory trait that creates an `ArchiveFileSystem`.
 ///
-/// `FileSystemRouter` が保持し、アーカイブを開く際に `ArchiveFileSystem` インスタンスを
-/// 生成するために使用される。テスト時はモック実装に差し替え可能。
+/// Held by `FileSystemRouter` and used to create an `ArchiveFileSystem` instance when opening an
+/// archive. It can be replaced with a mock implementation in tests.
 pub trait ArchiveFileSystemFactory: Send + Sync {
-    /// 指定したアーカイブパスとプロバイダーから `FileSystem` を生成する。
+    /// Creates a `FileSystem` from the given archive path and provider.
     ///
-    /// `temp_guards` はネストしたアーカイブを開く際に展開した一時ディレクトリの
-    /// 生存管理ハンドル。内側アーカイブは元のファイル名のまま一時ディレクトリ内へ
-    /// 書き出されるため（拡張子で decoder を選ぶ tar/gz 系のため）、ディレクトリごと
-    /// 保持する。生成した `FileSystem` がこれらを保持し、破棄時に削除する。
-    /// 物理アーカイブを直接開く場合は空でよい。
+    /// `temp_guards` are the lifetime-management handles of the temporary directories extracted
+    /// when opening a nested archive. The inner archive is written into the temporary directory
+    /// under its original file name (because the tar/gz family chooses a decoder by the extension),
+    /// so the whole directory is kept. The created `FileSystem` holds them and deletes them when it
+    /// is dropped. When opening a physical archive directly, it can be empty.
     ///
-    /// `identity` は**その書庫の同一性**（`archive_password::identity_of`）。ネストのときだけ
-    /// `Some` で、`archive_path`（開くたびに変わる一時パス）とは別物になる。書庫ごとの値
-    /// ——鍵（#1397）——は同一性で預けられているので、実装はこれを使って
-    /// `archive_path` からの引き当てを繋ぐ（#1972）。物理アーカイブ直開きは `None`。
+    /// `identity` is **the identity of that archive** (`archive_password::identity_of`). It is
+    /// `Some` only for nesting, and is a different thing from `archive_path` (a temporary path that
+    /// changes every time it is opened). Per-archive values — the key (#1397) — are stored by
+    /// identity, so the implementation uses it to connect the lookup from `archive_path` (#1972).
+    /// `None` when a physical archive is opened directly.
     fn create(
         &self,
         archive_path: PathBuf,
@@ -392,7 +420,7 @@ pub trait ArchiveFileSystemFactory: Send + Sync {
         identity: Option<crate::domain::archive_identity::ArchiveIdentity>,
     ) -> Arc<dyn FileSystem>;
 
-    /// トレイトオブジェクトとしてクローンするためのヘルパー。
+    /// A helper for cloning as a trait object.
     fn clone_box(&self) -> Box<dyn ArchiveFileSystemFactory>;
 }
 

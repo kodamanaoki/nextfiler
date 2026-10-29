@@ -1,24 +1,28 @@
-//! 拡張子グループ（実行 / 書庫 / 画像 / 動画 / 音声 / 文書）の単一定義。
+//! The single definition of extension groups (executable / archive / image / video / audio /
+//! document).
 //!
-//! もとは `search://` の `type=` フィルター（#650）専用に
-//! [`virtual_path::search_query`](crate::domain::virtual_path) の中で定義されていたが、
-//! 拡張子別の色分け表示（#865）が同じ「拡張子 → グループ」の対応を必要としたため、
-//! **検索にも描画にも依存しない domain 直下**へ引き上げた。
+//! It was originally defined inside [`virtual_path::search_query`](crate::domain::virtual_path)
+//! exclusively for the `type=` filter of `search://` (#650), but the per-extension color display
+//! (#865) needed the same "extension → group" mapping, so it was lifted to **directly under domain,
+//! depending on neither search nor drawing**.
 //!
-//! 拡張子表を 2 か所に持つと、片方だけ更新して素通りする事故（#866 で同型の失敗をした）
-//! が起きるため、グループ名・拡張子・列挙のすべてを [`file_type_groups!`] の 1 呼び出しから
-//! 生成する。グループを 1 行足せば `ALL` も `parse` も `extensions` も同時に追随する。
+//! If the extension table were kept in two places, an accident where only one is updated and the
+//! other slips through (a failure of the same kind occurred in #866) would happen, so the group
+//! names, extensions and the enumeration are all generated from one invocation of
+//! [`file_type_groups!`]. Add one line for a group and `ALL`, `parse` and `extensions` all follow at
+//! the same time.
 
-/// グループ定義から enum・名前・拡張子表・全列挙をまとめて生成する。
+/// Generates the enum, names, extension tables and the full enumeration together from the group
+/// definitions.
 ///
-/// 各行は `Variant => "url表記", [拡張子…]`。拡張子で判定しない擬似グループ
-/// （`Folder` / `File`）は空リストで書く。
+/// Each line is `Variant => "url notation", [extensions…]`. A pseudo group that is not judged by
+/// extension (`Folder` / `File`) is written with an empty list.
 macro_rules! file_type_groups {
     ($(
         $(#[$meta:meta])*
         $variant:ident => $name:literal, [$($ext:literal),* $(,)?]
     );* $(;)?) => {
-        /// 拡張子グループ（`type=image` 等）。Dolphin の DolphinQuery 相当。
+        /// An extension group (`type=image`, etc.). Equivalent to Dolphin's DolphinQuery.
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
         pub enum FileTypeGroup {
             $(
@@ -28,18 +32,19 @@ macro_rules! file_type_groups {
         }
 
         impl FileTypeGroup {
-            /// 全グループ。表の網羅・重複を見張るテスト（拡張子がグループ間で重複していないか、
-            /// 拡張子を持つグループすべてに既定色が割り当たっているか）が列挙に使う。
+            /// All groups. Used for enumeration by the tests that watch the completeness and
+            /// duplication of the table (whether extensions are duplicated between groups, and
+            /// whether a default color is assigned to every group that has extensions).
             pub const ALL: &'static [Self] = &[$(Self::$variant),*];
 
-            /// URL / Omnibar / 設定ファイルでの表記。
+            /// The notation in URLs / Omnibar / the config file.
             pub fn as_str(&self) -> &'static str {
                 match self {
                     $(Self::$variant => $name,)*
                 }
             }
 
-            /// [`as_str`](Self::as_str) の逆変換。未知の名前は `None`。
+            /// The inverse conversion of [`as_str`](Self::as_str). `None` for an unknown name.
             pub fn parse(s: &str) -> Option<Self> {
                 match s {
                     $($name => Some(Self::$variant),)*
@@ -47,20 +52,23 @@ macro_rules! file_type_groups {
                 }
             }
 
-            /// このグループに属する拡張子（小文字・ドットなし）。
-            /// `Folder` / `File` は拡張子ではなく項目の種別で判定するため空。
+            /// The extensions belonging to this group (lowercase, without the dot).
+            /// `Folder` / `File` are empty because they are judged by the kind of item, not by
+            /// extension.
             pub fn extensions(&self) -> &'static [&'static str] {
                 match self {
                     $(Self::$variant => &[$($ext),*],)*
                 }
             }
 
-            /// 拡張子（小文字・ドットなし）が属するグループ。表に無ければ `None`。
+            /// The group an extension (lowercase, without the dot) belongs to. `None` if it is not
+            /// in the table.
             ///
-            /// 拡張子はグループ間で重複しない（`extensions_are_unique_across_groups`）ので、
-            /// 一致するグループは高々 1 つである。表は数十語しかないため線形に引く——
-            /// 呼び出し側（ファイルタイプサマリー #1467）は集計後の行数ぶんしか引かない。
-            /// 行ごとに引く描画は自前の `HashMap`（`FileColorTable`）を組むこと。
+            /// Extensions are not duplicated between groups (`extensions_are_unique_across_groups`),
+            /// so at most one group matches. The table has only a few dozen words, so it is looked
+            /// up linearly — the caller (the file type summary #1467) looks up only as many times as
+            /// there are rows after aggregation. Drawing, which looks up per row, should build its
+            /// own `HashMap` (`FileColorTable`).
             pub fn for_extension(ext: &str) -> Option<Self> {
                 Self::ALL
                     .iter()
@@ -72,7 +80,7 @@ macro_rules! file_type_groups {
 }
 
 file_type_groups! {
-    /// 実行ファイル・インストーラー・スクリプト（#865）。
+    /// Executables, installers and scripts (#865).
     Executable => "executable", [
         "exe", "com", "bat", "cmd", "ps1", "msi", "msix", "appx", "scr", "vbs", "vbe", "wsf",
     ];
@@ -96,9 +104,9 @@ file_type_groups! {
         "zip", "7z", "rar", "tar", "gz", "tgz", "bz2", "tbz2", "xz", "txz", "zst", "lzh",
         "lha", "cab", "iso",
     ];
-    /// フォルダーのみ（検索専用の擬似グループ）。
+    /// Folders only (a pseudo group exclusively for search).
     Folder => "folder", [];
-    /// フォルダー以外すべて（検索専用の擬似グループ）。
+    /// Everything other than folders (a pseudo group exclusively for search).
     File => "file", [];
 }
 
@@ -109,15 +117,18 @@ mod tests {
 
     #[test]
     fn extensions_are_unique_across_groups() {
-        // 拡張子 → 色の表（`FileColorTable`）はグループ順に `insert` して組むので、重複が
-        // あると後から入れたグループが前を上書きする＝前のグループの色が静かに出なくなる。
-        // 検索の `type=` も同じ表を引くため、影響は色分けだけに留まらない。表を足すときに
-        // ここで落ちる。
+        // The extension → color table (`FileColorTable`) is built by `insert`ing in group order, so
+        // if there is a duplicate the group inserted later overwrites the earlier one = the color of
+        // the earlier group quietly stops appearing. The `type=` of search looks up the same table,
+        // so the impact is not limited to coloring. It fails here when the table is extended.
         let mut owner: HashMap<&str, &'static str> = HashMap::new();
         for group in FileTypeGroup::ALL {
             for ext in group.extensions() {
                 if let Some(prev) = owner.insert(ext, group.as_str()) {
-                    panic!("拡張子 {ext} が {prev} と {} に重複", group.as_str());
+                    panic!(
+                        "extension {ext} is duplicated between {prev} and {}",
+                        group.as_str()
+                    );
                 }
             }
         }
@@ -125,14 +136,14 @@ mod tests {
 
     #[test]
     fn extensions_are_lowercase_and_dotless() {
-        // 引く側（`FileColorTable::color_for_extension` / 検索の `matches`）はどちらも
-        // 小文字・ドットなしに正規化した拡張子で照合するため、表側に大文字やドットが
-        // 混じると、その行だけ永久に一致しなくなる。
+        // The lookup sides (`FileColorTable::color_for_extension` / `matches` of search) both match
+        // with extensions normalized to lowercase without the dot, so if uppercase or a dot is mixed
+        // into the table side, only that row never matches again.
         for group in FileTypeGroup::ALL {
             for ext in group.extensions() {
                 assert!(
                     !ext.is_empty() && !ext.starts_with('.') && ext.to_lowercase() == *ext,
-                    "{ext}（{}）は小文字・ドットなしでない",
+                    "{ext} ({}) is not lowercase and dotless",
                     group.as_str()
                 );
             }
@@ -147,14 +158,14 @@ mod tests {
 
     #[test]
     fn for_extension_finds_the_owning_group() {
-        // 表に載っている全拡張子が、載っているグループへ戻ってくること（`for_extension` が
-        // 表の一部しか見ていない実装になったらここで落ちる）。
+        // Every extension in the table must come back to the group it is listed in (this fails if
+        // `for_extension` becomes an implementation that looks at only part of the table).
         for group in FileTypeGroup::ALL {
             for ext in group.extensions() {
                 assert_eq!(
                     FileTypeGroup::for_extension(ext),
                     Some(*group),
-                    "{ext} が {} へ戻らない",
+                    "{ext} does not come back to {}",
                     group.as_str()
                 );
             }
@@ -164,7 +175,8 @@ mod tests {
     #[test]
     fn for_extension_is_none_outside_the_table() {
         assert_eq!(FileTypeGroup::for_extension("unknownext"), None);
-        // 引く側は小文字・ドットなしに正規化してから渡す約束なので、大文字は一致しない。
+        // The lookup side promises to normalize to lowercase without the dot before passing, so
+        // uppercase does not match.
         assert_eq!(FileTypeGroup::for_extension("JPG"), None);
         assert_eq!(FileTypeGroup::for_extension(""), None);
     }
