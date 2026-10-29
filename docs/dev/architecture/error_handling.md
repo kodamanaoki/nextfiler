@@ -1,185 +1,184 @@
-# エラーハンドリング方針
+# Error Handling Policy
 
-NextFiler のエラー処理は、`AppError` を中心とした型安全な設計で統一されている。
-`thiserror` でドメイン型エラーを定義し、`?` 演算子と `map_err` による伝播で各層の責任を明確に分離する。
+NextFiler's error handling is unified in a type-safe design centered on `AppError`.
+Domain-typed errors are defined with `thiserror`, and propagation with the `?` operator and `map_err` keeps the responsibilities of the layers clearly separated.
 
-実装: [`src/domain/error.rs`](../../../src/domain/error.rs)
+Implementation: [`src/domain/error.rs`](../../../src/domain/error.rs)
 
 ---
 
-## `anyhow` と `thiserror` の使い分け
+## Using `anyhow` and `thiserror` appropriately
 
-| クレート | 用途 | 適用層 |
+| Crate | Purpose | Applicable layer |
 |---------|------|-------|
-| `thiserror` | `AppError` の定義（型安全・パターンマッチ可能） | ドメイン層のみ |
-| `anyhow` | **domain / application / infrastructure では使用禁止**。presentation の Win32 コントロール・ダイアログの生成関数の戻り値にだけ許容 | presentation のみ |
+| `thiserror` | Defining `AppError` (type-safe, pattern-matchable) | Domain layer only |
+| `anyhow` | **Prohibited in domain / application / infrastructure**. Allowed only as the return value of the presentation functions that create Win32 controls and dialogs | Presentation only |
 
-**ルール:** domain / application / infrastructure の関数シグネチャに `anyhow::Error` や `Box<dyn Error>` は使わない。
-すべての `Result` は `Result<T, AppError>` とし、パターンマッチで全バリアントを処理できる状態を保つ。
+**Rule:** Do not use `anyhow::Error` or `Box<dyn Error>` in the function signatures of domain / application / infrastructure.
+Every `Result` is a `Result<T, AppError>`, so that all variants can be handled by pattern matching.
 
-**実態（2026-10 時点）:** `anyhow` が現れるのは presentation と、それを実装するテスト用モック（`src/tests/mocks/`）だけで、
-domain / application / infrastructure には 1 件も無い。presentation の使用は、Win32 のコントロール／ダイアログを生成して
-`HWND` を返す関数（`ViewFactory`、`DialogService` と各ダイアログの `show_*`、`control_builder`、`DialogHelper`）が中心で、
-ウィンドウ生成の失敗に `anyhow!` で文脈を足している。`AppError` で表すべき失敗（ファイル操作・認証・パス）を
-ここへ持ち込まないこと。
+**Actual state (as of 2026-10):** `anyhow` appears only in presentation and in the test mocks that implement it (`src/tests/mocks/`), and
+there is not a single occurrence in domain / application / infrastructure. The use in presentation is centered on the functions that create Win32 controls / dialogs and
+return an `HWND` (`ViewFactory`, `DialogService` and the `show_*` of each dialog, `control_builder`, `DialogHelper`),
+adding context with `anyhow!` to the failure of window creation. Do not bring failures that should be expressed as an `AppError` (file operations, authentication, paths)
+in here.
 
 ---
 
-## `AppError` バリアント一覧
+## `AppError` variants
 
-主なものを挙げる（網羅は `AppError` の定義を正典とする）。
+The main ones are listed (the definition of `AppError` is authoritative for the full set).
 
-| バリアント | フィールド | 使用場面 |
+| Variant | Fields | Where it is used |
 |-----------|----------|---------|
-| `Io(io::Error)` | `#[from]` 自動変換 | `std::fs`・Win32 API の I/O 操作 |
-| `PermissionDenied(String)` | パス情報 | 読み取り/書き込み権限なし |
-| `PathNotFound(String)` | パス情報 | ファイル・ディレクトリが存在しない |
-| `AlreadyExists(String)` | パス情報 | 同名ファイル・ディレクトリが存在 |
-| `AuthenticationError(ErrorDetail)` | 詳細文（キー or 生文字列） | OAuth フロー失敗・トークン取得失敗 |
-| `AuthenticationCancelled` | — | ユーザーが OAuth の同意画面で拒否・キャンセル（コールバックの `error=access_denied`）。生成元は `oauth_token_provider::outcome_into_result` の 1 か所。`AuthenticationError` と分けるのは surface が違うから——こちらは `Notice`（情報トースト）で、自分で押した「拒否」にモーダルを出さない（#1659） |
-| `CredentialsNotConfigured(String)` | サービス名 | クラウド（OAuth）の client_id / client_secret 等が未登録。接続型 FS は下の `ConnectionNotRegistered` |
-| `ConnectionNotRegistered(String)` | エンドポイント（`scheme://host:port`） | 接続型 FS（SFTP/FTP/WebDAV/S3/Seafile）の接続プロファイルまたは資格情報が未保存（#2720）。ナビゲーションはこの解決失敗を見て接続ダイアログへ誘導する |
-| `ConnectionAmbiguous { endpoint, count }` | エンドポイント・件数 | 同じエンドポイントに接続が複数保存され、アドレスから選べない（S3 / Seafile。#2720） |
-| `Unauthorized` | — | トークン無効・期限切れ（要再認証）。専用キー `error-unauthorized` を持つ（#1652 以前は `error-authentication` へ固定文言 `"Unauthorized"` を差し込んでいた） |
-| `AuthorizationScopeInsufficient(String)` | サービス名 | アクセストークンのスコープ不足（要強制再同意。例: Google Drive 403 `ACCESS_TOKEN_SCOPE_INSUFFICIENT`） |
-| `GoogleDriveNotDownloadable(Option<String>)` | 項目名（引けなければ `None`） | Drive 上にしか実体が無く**書き出しにも対応していない**項目のダウンロード（#1868。403 `fileNotDownloadable`）。スコープ不足と同じ 403 なので型で分ける。**名前の有無でキーを分ける**（PR#1876 レビュー P2）——空文字を差し込むと「「」は…」という壊れた文になる。#1874 で Google ドキュメント／スプレッドシート／スライド等は `export` で持ち出せるようになったので、**文言はそれらを名指ししない**（残るのはフォーム・サイト等） |
-| `GoogleDriveExportTooLarge(Option<String>)` | 項目名（引けなければ `None`） | 書き出し（`files/{id}/export`）の 10 MB 上限超過（#1874。403 `exportSizeLimitExceeded`）。上の 2 つと**同じ 403 だが利用者の次の一手が違う**（再ログインでも諦めでもなく「ブラウザーから落とす」）ので、分けないと生 JSON になる |
-| `InvalidPath(ErrorDetail)` | 詳細文（キー or 生文字列） | パース不能・形式不正なパス |
-| `InvalidFileName(String)` | ファイル名 | OS が受け付けないファイル名 |
-| `OperationCancelled` | — | ユーザーが進捗ダイアログをキャンセル |
-| `ArchiveError(ErrorDetail)` | 詳細文（キー or 生文字列） | ZIP 読み書き失敗 |
-| `ConfigError(String)` | エラーメッセージ | 設定ファイルの読み込み・パース失敗 |
-| `Unknown(ErrorDetail)` | 詳細文（キー or 生文字列） | 原因不明（使用は最小限に） |
-| `InternalError(ErrorDetail)` | 詳細文（キー or 生文字列） | Mutex 毒性など想定外の内部状態 |
-| `SharePointError(String)` | エラーメッセージ | SharePoint Graph API エラー |
-| `OneDriveError(String)` | エラーメッセージ | OneDrive Graph API エラー |
-| `GoogleDriveError(String)` | エラーメッセージ | Google Drive REST API エラー |
-| `DropboxError(String)` | エラーメッセージ | Dropbox REST API エラー |
-| `BoxError(String)` | エラーメッセージ | Box REST API エラー |
-| `Unsupported` | — | このファイルシステムで未実装の操作 |
-| `ShellEnumUnsupported(String)` | 表示名 | シェル名前空間の項目が列挙に対応していない（解析名は解決できるのに列挙ハンドラーへバインドできない。#1572） |
-| `RecycleBinItemNotOpenable` | — | ごみ箱の項目を開こうとした（#1672）。引数を持たないのは、渡ってくるのが `$R…` の内部表現で見せられる名前が無いため |
-| `ExternalOpenFailed(String)` | URI スキーム | 外部アプリ／ブラウザーの起動失敗（Office 未インストール等、#857） |
-| `ExternalOpenUnavailable` | — | 外部オープン先の URL をそもそも用意できない（Web URL を持たない FS、URL 解決失敗、#858） |
-| `SmbConnectionError` | `message: ErrorDetail, win32_code: Option<u32>` | SMB 接続失敗（Win32 エラーコード付き） |
-| `SmbAuthError` | `server: String` | SMB 認証失敗 |
-| `SmbTimeout` | `server: String` | SMB 接続タイムアウト |
-| `Unresolved(Arc<AppError>)` | 解決が失敗した理由 | その場所の `FileSystem` をまだ解決できていない（#1802）。前回終了時に開いていたクラウド／接続型のタブを、ログイン・接続の前に復元したときに出る。**唯一の生成元は `UnresolvedFileSystem`** |
-| `FileSystemRetired(String)` | エンドポイント | 切断／削除で無効化済みの FS への操作（#1593）。`ConnectionNotRegistered` と違い接続ダイアログへ誘導しない（たった今手放した FS を、掴んだままの実行中ジョブが触りに来たときに出る）。`Recoverable` |
-| `UnsupportedScheme(String)` / `UnsupportedUrl(String)` | スキーム部（`dropbox://`）/ URL 全体 | どのスキームにも対応しない `scheme://`、対応クラウドとして解釈できない `http(s)://`（#1302）。綴りを直しても直らないので `InvalidPath` と分ける |
-| `SharingLinkHasNoChildren(String)` / `SharingLinkNotInAccount(String)` | 子の綴り / 共有リンク URL | 共有リンクの配下を名前で指した（#1808）／共有リンクが指す項目が自分のアカウントに無い（#1806） |
-| `SearchUnsupported(ErrorDetail)` / `OverwriteUnsupported(String)` | ローカライズ済みの理由文 / 項目名 | 基底と条件の組では実行できない検索（#652 / #1301）、上書きに対応していない保存先への上書き（#1102 / #1124）。どちらも `Recoverable` |
-| `UntrashableName(String)` | 名前 | ごみ箱へ送れない名前（末尾ピリオド等）を、ごみ箱送りとして削除しようとした（#1706）。恒久削除へ黙って倒さない |
-| `ItemsNotDeleted(String)` / `ItemsNotDeletedAccessDenied(String)` / `ItemsNotDeletedInUse { names, apps }` | 消えなかった項目名（+ 保持者） | 削除で消えないまま残った項目（#1706 / #1450 / #1348）。シェルの削除は 1 件でも積めれば成功を返すため、残りを型で運ぶ。保持者を Restart Manager で名指しできたときは `InUse` |
-| `FileInUse { name, apps }` | 名前 + 保持者 | シェルを通らない単一項目の作成・改名・削除が共有違反で失敗し、保持者を名指しできた（#1348） |
-| `WriteAccessDenied(String)` | パス | シェルを通らないローカルの書き込みでアクセス拒否（#2343）。書き込み箇所でだけ `local_filesystem::write_denied` が作る（読み取りの拒否には使わない） |
-| `ItemsNotTransferred(String)` / `UnaddressableDestination(String)` / `AclNotAdjusted(String)` | 項目名 / 宛先フォルダー名 / 項目名 | 転送されなかった項目（#1720）、宛先の祖先がシェルで指せない名前（#1720）、転送は終わったがアクセス権の調整だけ失敗（#1583） |
-| `AttributesNotChanged` / `TimestampsNotChanged` / `TextNotConverted` | `{ names, cause, mixed }` | 属性変更（#2668）・タイムスタンプ変更（#2672）・テキスト変換（#1369）の部分失敗。名前一覧はトーストに入らないのでモーダル |
-| `TextUndecodable` / `TextUnmappable` / `TextFileTooLarge` | 文字コード名・文字・上限 | テキスト変換（#1369）の個別の失敗 |
-| `DecryptKeyUnavailable` | — | EFS 暗号化の解除がアクセス拒否で失敗（#2668）。昇格の案内は誤誘導になるため `WriteAccessDenied` と分ける |
-| `ArchiveEntryTooLarge(String)` / `UnsupportedArchiveFormat(String)` | アーカイブ内パス / 書庫名 | 上限付き読み取りの上限超過（#1094）、展開できない形式（閲覧専用の形式、#1275） |
-| `ArchivePasswordRequired(String)` / `ArchivePasswordIncorrect(String)` / `ArchiveIntegrityFailed(String)` / `ArchivePasswordUnsupportedFormat(String)` | 書庫名 / 形式ラベル | 暗号化書庫の鍵（#1397）。「鍵が要る」「鍵が違う」「復号後の整合性検査に失敗」を分けるのは、再プロンプトの可否と預かった鍵を捨てるかが変わるため。tar 系など鍵を掛けられない形式への作成要求（#1650） |
-| `SplitTooManyParts(String)` / `SplitPartsMissing(String)` / `SplitPartsAmbiguous(String)` | サイズ表記 / パート名 | ファイル分割・結合（#868）の、パートが多すぎる・連番が欠けている・同名パートが複数ある。いずれも `Recoverable` |
-| `RestoreFailed(usize)` / `RecycleBinDeleteFailed(usize)` | 件数 | ごみ箱からの復元で戻せなかった件数（#563 / #1326）、恒久削除で見つからなかった件数（#1600） |
-| `ElevationFailed(String)` / `ElevationUntrusted` / `EditActionUnavailable` / `ShortcutTargetNotFound(String)` | Win32 の失敗理由 / — / — / 参照先 | 管理者としての起動の失敗・信頼できる実体が無い（#1360）、`edit` 動詞に応えるアプリの不在（#1886）、リンク切れ（#1054） |
-| Link 系: `LinkPrivilegeRequired` / `HardLinkAcrossVolumes` / `LinkReplacesSource(String)` / `LinkReplaceKeptAside { .. }` / `LinkUndoIncomplete { .. }` | 項目名など | リンク作成（#1342）の特権不足・別ボリューム・リンク先自身の上書き（#2095）、上書きに失敗し退避した既存を戻せなかった（#2359）、Undo で消さずに残したリンク（#2369）。後ろ 2 つは利用者の項目の名前が変わっているのでモーダル |
-| `NetworkUnreachable { server }` | サーバー名 | 列挙の前の到達性プローブで応答が無いと分かった（#1376）。再試行で直りうるので `Recoverable` |
+| `Io(io::Error)` | automatic conversion by `#[from]` | I/O operations of `std::fs` and the Win32 API |
+| `PermissionDenied(String)` | Path information | No read / write permission |
+| `PathNotFound(String)` | Path information | The file or directory does not exist |
+| `AlreadyExists(String)` | Path information | A file or directory with the same name exists |
+| `AuthenticationError(ErrorDetail)` | Detail text (key or raw string) | OAuth flow failure, token acquisition failure |
+| `AuthenticationCancelled` | — | The user denied or canceled on the OAuth consent screen (`error=access_denied` in the callback). The only place that creates it is `oauth_token_provider::outcome_into_result`. It is separate from `AuthenticationError` because the surface differs—this one is a `Notice` (an informational toast), so that no modal is shown for a "deny" the user pressed themselves (#1659) |
+| `CredentialsNotConfigured(String)` | Service name | The client_id / client_secret etc. of a cloud service (OAuth) are not registered. For connection file systems, see `ConnectionNotRegistered` below |
+| `ConnectionNotRegistered(String)` | Endpoint (`scheme://host:port`) | The connection profile or credentials of a connection file system (SFTP/FTP/WebDAV/S3/Seafile) have not been saved (#2720). Navigation sees this resolution failure and guides the user to the connect dialog |
+| `ConnectionAmbiguous { endpoint, count }` | Endpoint, count | Multiple connections are saved for the same endpoint and cannot be chosen from the address (S3 / Seafile. #2720) |
+| `Unauthorized` | — | The token is invalid or expired (re-authentication needed). It has its own key `error-unauthorized` (before #1652, the fixed text `"Unauthorized"` was inserted into `error-authentication`) |
+| `AuthorizationScopeInsufficient(String)` | Service name | The scope of the access token is insufficient (a forced re-consent is needed. Example: Google Drive 403 `ACCESS_TOKEN_SCOPE_INSUFFICIENT`) |
+| `GoogleDriveNotDownloadable(Option<String>)` | Item name (`None` if it cannot be looked up) | Download of an item that exists only on Drive and **does not support export either** (#1868. 403 `fileNotDownloadable`). It is the same 403 as insufficient scope, so it is separated by type. **The key is split by whether a name is present** (PR#1876 review P2)—inserting an empty string would produce a broken sentence like "'' is …" (an empty quoted name). In #1874 Google Docs / Sheets / Slides and the like became exportable through `export`, so **the text does not name those** (what remains are Forms, Sites, etc.) |
+| `GoogleDriveExportTooLarge(Option<String>)` | Item name (`None` if it cannot be looked up) | The 10 MB limit of an export (`files/{id}/export`) was exceeded (#1874. 403 `exportSizeLimitExceeded`). It is the **same 403 as the two above but the user's next move differs** (not signing in again or giving up, but "download it from the browser"), so without separating it the raw JSON would be shown |
+| `InvalidPath(ErrorDetail)` | Detail text (key or raw string) | A path that cannot be parsed or is malformed |
+| `InvalidFileName(String)` | File name | A file name the OS does not accept |
+| `OperationCancelled` | — | The user canceled the progress dialog |
+| `ArchiveError(ErrorDetail)` | Detail text (key or raw string) | ZIP read / write failure |
+| `ConfigError(String)` | Error message | Failure to read or parse the settings file |
+| `Unknown(ErrorDetail)` | Detail text (key or raw string) | Unknown cause (use minimally) |
+| `InternalError(ErrorDetail)` | Detail text (key or raw string) | An unexpected internal state such as Mutex poisoning |
+| `SharePointError(String)` | Error message | SharePoint Graph API error |
+| `OneDriveError(String)` | Error message | OneDrive Graph API error |
+| `GoogleDriveError(String)` | Error message | Google Drive REST API error |
+| `DropboxError(String)` | Error message | Dropbox REST API error |
+| `BoxError(String)` | Error message | Box REST API error |
+| `Unsupported` | — | An operation not implemented on this file system |
+| `ShellEnumUnsupported(String)` | Display name | An item of the shell namespace does not support enumeration (its parsing name can be resolved but it cannot be bound to the enumeration handler. #1572) |
+| `RecycleBinItemNotOpenable` | — | An attempt to open an item in the Recycle Bin (#1672). It takes no argument because what arrives is the `$R…` internal representation and there is no name that can be shown |
+| `ExternalOpenFailed(String)` | URI scheme | Failure to launch an external app / browser (Office not installed, etc., #857) |
+| `ExternalOpenUnavailable` | — | The URL of the external open destination cannot be prepared in the first place (an FS with no Web URL, a URL resolution failure, #858) |
+| `SmbConnectionError` | `message: ErrorDetail, win32_code: Option<u32>` | SMB connection failure (with a Win32 error code) |
+| `SmbAuthError` | `server: String` | SMB authentication failure |
+| `SmbTimeout` | `server: String` | SMB connection timeout |
+| `Unresolved(Arc<AppError>)` | The reason the resolution failed | The `FileSystem` of that location has not been resolved yet (#1802). It appears when cloud / connection tabs that were open at the previous exit are restored before sign-in or connection. **The only creator is `UnresolvedFileSystem`** |
+| `FileSystemRetired(String)` | Endpoint | An operation on an FS that has been invalidated by disconnection / deletion (#1593). Unlike `ConnectionNotRegistered`, it does not guide to the connect dialog (it appears when a running job that is still holding the FS just released touches it). `Recoverable` |
+| `UnsupportedScheme(String)` / `UnsupportedUrl(String)` | The scheme part (`dropbox://`) / the whole URL | A `scheme://` that matches no scheme, and an `http(s)://` that cannot be interpreted as a supported cloud (#1302). Correcting the spelling does not fix it, so it is separated from `InvalidPath` |
+| `SharingLinkHasNoChildren(String)` / `SharingLinkNotInAccount(String)` | The spelling of the child / the sharing link URL | A child under a sharing link was pointed to by name (#1808) / the item the sharing link points to is not in one's own account (#1806) |
+| `SearchUnsupported(ErrorDetail)` / `OverwriteUnsupported(String)` | A localized reason text / item name | A search that cannot be run with the combination of base and condition (#652 / #1301), and an overwrite to a destination that does not support overwriting (#1102 / #1124). Both are `Recoverable` |
+| `UntrashableName(String)` | Name | An attempt to delete, as a send to the Recycle Bin, a name that cannot be sent to the Recycle Bin (a trailing period, etc.) (#1706). It does not silently fall to permanent deletion |
+| `ItemsNotDeleted(String)` / `ItemsNotDeletedAccessDenied(String)` / `ItemsNotDeletedInUse { names, apps }` | Names of the items that did not disappear (+ holders) | Items that remained without being deleted (#1706 / #1450 / #1348). The shell's delete returns success if even one item is loaded, so the remainder is carried by type. When the holder could be named with the Restart Manager, `InUse` |
+| `FileInUse { name, apps }` | Name + holders | The creation / rename / deletion of a single item that does not go through the shell failed with a sharing violation, and the holders could be named (#1348) |
+| `WriteAccessDenied(String)` | Path | Access denied in a local write that does not go through the shell (#2343). Created by `local_filesystem::write_denied` only at the place of the write (not used for a denied read) |
+| `ItemsNotTransferred(String)` / `UnaddressableDestination(String)` / `AclNotAdjusted(String)` | Item name / destination folder name / item name | Items that were not transferred (#1720), a name of an ancestor of the destination that the shell cannot point to (#1720), the transfer finished but only the adjustment of access rights failed (#1583) |
+| `AttributesNotChanged` / `TimestampsNotChanged` / `TextNotConverted` | `{ names, cause, mixed }` | A partial failure of an attribute change (#2668), a timestamp change (#2672) and a text conversion (#1369). The list of names does not fit in a toast, so it is modal |
+| `TextUndecodable` / `TextUnmappable` / `TextFileTooLarge` | Encoding name, character, limit | Individual failures of a text conversion (#1369) |
+| `DecryptKeyUnavailable` | — | Decrypting EFS encryption failed with access denied (#2668). The guidance to elevate would mislead, so it is separated from `WriteAccessDenied` |
+| `ArchiveEntryTooLarge(String)` / `UnsupportedArchiveFormat(String)` | Path in the archive / archive name | A bounded read exceeded its limit (#1094), a format that cannot be extracted (view-only formats, #1275) |
+| `ArchivePasswordRequired(String)` / `ArchivePasswordIncorrect(String)` / `ArchiveIntegrityFailed(String)` / `ArchivePasswordUnsupportedFormat(String)` | Archive name / format label | The key of an encrypted archive (#1397). "A key is needed", "the key is wrong" and "the integrity check after decryption failed" are separated because whether to prompt again and whether to discard the stored key differ. A creation request for a format that cannot be keyed, such as the tar family (#1650) |
+| `SplitTooManyParts(String)` / `SplitPartsMissing(String)` / `SplitPartsAmbiguous(String)` | Size notation / part name | In splitting / joining files (#868): too many parts, a gap in the sequence numbers, multiple parts with the same name. All are `Recoverable` |
+| `RestoreFailed(usize)` / `RecycleBinDeleteFailed(usize)` | Count | The number of items that could not be restored from the Recycle Bin (#563 / #1326), and the number not found in a permanent deletion (#1600) |
+| `ElevationFailed(String)` / `ElevationUntrusted` / `EditActionUnavailable` / `ShortcutTargetNotFound(String)` | The Win32 failure reason / — / — / the target | Failure to launch as administrator or no trustworthy executable (#1360), the absence of an app that answers the `edit` verb (#1886), a broken link (#1054) |
+| Link family: `LinkPrivilegeRequired` / `HardLinkAcrossVolumes` / `LinkReplacesSource(String)` / `LinkReplaceKeptAside { .. }` / `LinkUndoIncomplete { .. }` | Item names, etc. | Link creation (#1342): insufficient privilege, across volumes, overwriting the link target itself (#2095); the existing item that was set aside because overwriting failed could not be restored (#2359); a link left without being deleted by Undo (#2369). The last two are modal because the name of the user's item has changed |
+| `NetworkUnreachable { server }` | Server name | The reachability probe before enumeration found no response (#1376). It may be fixed by a retry, so `Recoverable` |
 
-各バリアントは `error.rs` の 3 メソッドを**唯一の写像源**として振る舞いが決まる。通知側
-（`ErrorPresenter`）はこれらを再列挙しない。
+The behavior of each variant is determined by the three methods of `error.rs` as the **sole mapping source**. The notification side
+(`ErrorPresenter`) does not enumerate them again.
 
-- `message_key()` — Fluent i18n キーへの写像
-- `message_args()` — メッセージへ差し込む名前付き引数（`{$message}` / `{$name}` / `{$names}` / `{$service}` / `{$server}` / `{$scheme}` など。引数名の網羅は `message_args()` を正典とする）。値は `ErrorDetail` で、**解決は表示時**
-- `severity()` — 深刻度（`Notice` / `Recoverable` / `Blocking`）。通知経路（トースト / ダイアログ）の選択基準
+- `message_key()` — the mapping to a Fluent i18n key
+- `message_args()` — the named arguments inserted into the message (`{$message}` / `{$name}` / `{$names}` / `{$service}` / `{$server}` / `{$scheme}`, etc. `message_args()` is authoritative for the full list of argument names). The values are `ErrorDetail`s, and **resolution is at display time**
+- `severity()` — the severity (`Notice` / `Recoverable` / `Blocking`). The criterion for choosing the notification route (toast / dialog)
 
-### 包みは剥がしてから振り分ける（#1802）
+### Unwrap wrappers before dispatching (#1802)
 
-`Unresolved` は「解決を経ずに掴んでいた」という**素性**を運ぶだけの包みで、利用者から見た
-振る舞いは内側と同じ——上の 3 メソッドはすべて内側へ委譲する。同じ場所をアドレス欄へ直接
-打ったときと文言が変わると、「タブから開いたときだけ違うことを言う」という #1802 そのものを
-新しく作ることになる。
+`Unresolved` is a wrapper that only carries the **provenance** "it was grabbed without going through resolution", and the
+behavior seen by the user is the same as the inside—all three methods above delegate to the inside. If the wording differed from when the same location is
+typed directly into the address bar, it would newly create #1802 itself: "only when opened from a tab does it say something different".
 
-**バリアントで振り分ける判定は `AppError::root_cause()` を通すこと。** 素通しにすると、同じ
-失敗がタブ経由のときだけ別の分岐へ行く（`presence_from_app_error` が実例で、包んだままだと
-「確かに無い」が「判定不能」に化けて祖先へのフォールバックが効かなくなる）。
+**A decision that dispatches on the variant must go through `AppError::root_cause()`.** If it is passed through as it is, the same
+failure goes to a different branch only when it comes via a tab (`presence_from_app_error` is a live example: left wrapped,
+"definitely absent" turns into "undecidable" and the fallback to an ancestor stops working).
 
 ---
 
-## payload に文言を書かない（#1652）
+## Do not write message text into a payload (#1652)
 
-**バリアントが運ぶ payload は、カタログの `{$message}` などへ素のまま差し込まれてそのまま
-画面に出る。** `error-search-unsupported = {$message}` に至っては本文まるごとが payload。
-したがって payload に日本語（や英語）の文言を直書きすると、**どのロケールでもその言語のまま
-出る**——`AppError::AuthenticationError("ブラウザーの起動に失敗しました")` は en ロケールで
-`Authentication error: ブラウザーの起動に失敗しました` になる。
+**The payload that a variant carries is inserted as it is into `{$message}` etc. of the catalog and shown on the
+screen as it is.** In `error-search-unsupported = {$message}`, the entire body is the payload.
+Therefore, if message text in Japanese (or English) is hard-coded into a payload, **it is shown in that language
+in every locale**—`AppError::AuthenticationError("<a Japanese message: the browser failed to launch>")` becomes
+`Authentication error: <a Japanese message: the browser failed to launch>` in the en locale.
 
-開発者が書く文言は必ずカタログを通す。詳細文は `error-detail-*` キーへ置き、**キーと引数のまま**
-`ErrorDetail` で運ぶ。
+Message text that a developer writes must always go through the catalog. Put the detail text under an `error-detail-*` key and carry it **as a key and arguments**
+in an `ErrorDetail`.
 
 ```rust
-// 固定の文言
+// Fixed message text
 Err(AppError::AuthenticationError(ErrorDetail::key(
     "error-detail-browser-launch-failed",
 )))
 
-// OS／外部由来のメッセージを添える場合。可変部は引数として渡す
+// When attaching a message from the OS / an external source. Pass the variable part as an argument
 Err(AppError::ArchiveError(ErrorDetail::key_with(
     "error-detail-temp-dir-create-failed",
     vec![("message", e.to_string())],
 )))
 
-// 訳す対象でない文字列（OS／外部 API 由来、パス、項目名）は Raw。`From<String>` /
-// `From<&str>` があるので `.into()` で足りる。
+// Strings that are not to be translated (from the OS / an external API, paths, item names) are Raw. There are `From<String>` /
+// `From<&str>`, so `.into()` is enough.
 Err(AppError::AuthenticationError(e.to_string().into()))
 ```
 
-### 生成時に解決しない
+### Do not resolve at creation time
 
-`ErrorDetail::Localized` は**キーと引数だけ**を運び、解決は表示時（`ErrorPresenter::localize`）に
-行う。生成時に `fl!` で解決してはいけない——言語変更は再起動なしで即時適用され
-（`i18n::change_language`）、ジョブはワーカースレッドで走るので、**エラーを作った時点の言語と
-画面に出す時点の言語は食い違いうる**。生成時に固定すると、外側のメッセージだけが新しい言語で
-解決され、1 つの文の中で言語が混ざる。
+`ErrorDetail::Localized` carries **only the key and arguments**, and resolution is done at display time (`ErrorPresenter::localize`).
+It must not be resolved with `fl!` at creation time—a language change takes effect immediately without a restart
+(`i18n::change_language`), and jobs run on worker threads, so **the language at the time the error was created and the language
+at the time it is shown on the screen can differ**. If it is fixed at creation time, only the outer message is resolved in the new language,
+and languages get mixed within a single sentence.
 
-この規約から 2 つの帰結が出る。
+Two consequences follow from this convention.
 
-- **`domain` から i18n は呼べない**（`guide.md` 1.4）。したがって `thiserror` が生成する
-  `Display` は解決せず、`ErrorDetail::Localized` は**キーをそのまま出す**。
-- ゆえに **`e.to_string()` を利用者へ見せてはならない**。生のキーが画面に出る。ユーザー向けの
-  文言は必ず `ErrorPresenter::localize`（または `localize_parts`）を通す。`Display` はログ専用。
+- **`domain` cannot call i18n** (`guide.md` 1.4). Therefore the `Display` generated by `thiserror`
+  does not resolve, and `ErrorDetail::Localized` **outputs the key as it is**.
+- Hence **`e.to_string()` must never be shown to the user**. A raw key would appear on the screen. Text for the user
+  must always go through `ErrorPresenter::localize` (or `localize_parts`). `Display` is for logs only.
 
-`ErrorDetail::Localized` の**引数も `ErrorDetail`** で、入れ子にできる（#2363）。部分失敗を
-包むバリアント（`AttributesNotChanged` / `TimestampsNotChanged` / `TextNotConverted` /
-`ImageNotRotated` / `LinkReplaceKeptAside`）は、原因のエラーを `AppError::as_detail()` で
-キーと引数のまま `{$cause}` へ差し込み、`ErrorPresenter::localize_detail` が内側まで同じ
-ロケールで解決する。原因を `to_string()` で潰して差し込んではならない（生のキーが出る）。
-`ErrorDetail::key_with` の引数は訳さない文字列なので `Raw` として運ばれる。
+The **arguments** of `ErrorDetail::Localized` are also `ErrorDetail`s and can be nested (#2363). The variants that
+wrap a partial failure (`AttributesNotChanged` / `TimestampsNotChanged` / `TextNotConverted` /
+`ImageNotRotated` / `LinkReplaceKeptAside`) insert the causing error into `{$cause}` as a key and arguments through `AppError::as_detail()`,
+and `ErrorPresenter::localize_detail` resolves even the inside in the same
+locale. Do not flatten the cause with `to_string()` and insert it (a raw key would appear).
+The arguments of `ErrorDetail::key_with` are strings that are not translated, so they are carried as `Raw`.
 
-解決済みの文字列を**保持**する消費先も作らないこと。`ViewPlaceholder::Error` はキーと引数を
-持ち、描画のたびに `ErrorPresenter::localize_parts` で解決する（文字列で持つと、言語を
-切り替えても古い言語のまま貼り付く）。
+Also do not create a consumer that **holds** an already-resolved string. `ViewPlaceholder::Error` holds the key and arguments and
+resolves them with `ErrorPresenter::localize_parts` at every draw (if it held a string, it would stay stuck in the old language
+even after the language is switched).
 
-### 縛り
+### What binds this
 
-| テスト | 何を落とすか |
+| Test | What makes it fail |
 | --- | --- |
-| [`tests/error_message_i18n_test.rs`](../../../tests/error_message_i18n_test.rs) | `AppError::<バリアント>` / `ErrorDetail::<…>` に続く括弧の中に、日本語を含む文字列リテラルがあること |
-| [`tests/error_locale_deferral_test.rs`](../../../tests/error_locale_deferral_test.rs) | 生成後に言語を切り替えたとき、外側と詳細文（包み型の `{$cause}` に入れ子になった原因を含む, #2363）が揃って追随しないこと |
-| `error_detail_messages_are_translated_in_the_reference_locale`（`i18n.rs`） | en カタログの `error-detail-*` に日本語が残っていること |
-| [`tests/error_message_key_catalog_test.rs`](../../../tests/error_message_key_catalog_test.rs) | `message_key()` が返すキーが ja / en のどちらかのカタログに無いこと（#1868）。**綴りを間違えても型は通り、実行時にそのエラーが出たときだけ壊れる**——`all_locales_have_identical_message_keys` は ja と en の一致しか見ないので、両方に無いキーは素通りする |
+| [`tests/error_message_i18n_test.rs`](../../../tests/error_message_i18n_test.rs) | A string literal containing Japanese inside the parentheses that follow `AppError::<variant>` / `ErrorDetail::<…>` |
+| [`tests/error_locale_deferral_test.rs`](../../../tests/error_locale_deferral_test.rs) | When the language is switched after creation, the outer text and the detail text (including the cause nested in `{$cause}` of a wrapper type, #2363) do not follow together |
+| `error_detail_messages_are_translated_in_the_reference_locale` (`i18n.rs`) | Japanese remaining in an `error-detail-*` of the en catalog |
+| [`tests/error_message_key_catalog_test.rs`](../../../tests/error_message_key_catalog_test.rs) | A key returned by `message_key()` that is in neither the ja nor the en catalog (#1868). **A misspelling still passes the type check and breaks only when that error actually occurs**—`all_locales_have_identical_message_keys` looks only at the agreement between ja and en, so a key missing from both slips through |
 
-日本語リテラルの検査はバリアントで区別しない（一律）。`{$name}` / `{$path}` 系の payload は
-データなので本来は日本語でもよいが、その区別を機械で持つと表が drift したときに黙って通る側へ
-倒れるため、うるさく落ちる側を選んでいる。テストに日本語のデータを置きたいときは変数へ束縛して
-渡す。
+The check for Japanese literals does not distinguish by variant (it is uniform). The `{$name}` / `{$path}` family of payloads is
+data, so Japanese would in principle be fine, but holding that distinction mechanically would lean toward silently passing when the table drifts,
+so the side that fails noisily was chosen. When you want to put Japanese data in a test, bind it to a variable and
+pass that.
 
 ---
 
-## エラー伝播パターン
+## Error propagation patterns
 
-### 1. `?` 演算子による自動伝播（基本）
+### 1. Automatic propagation with the `?` operator (basic)
 
-同じ `AppError` を返す関数間では `?` で伝播する。
+Between functions that return the same `AppError`, propagate with `?`.
 
 ```rust
 // application/auth_service.rs
@@ -190,9 +189,9 @@ pub fn start_login(&self, parent: Option<isize>) -> Result<AuthToken, AppError> 
 }
 ```
 
-### 2. `map_err` による型変換（infrastructure 層）
+### 2. Type conversion with `map_err` (infrastructure layer)
 
-外部クレートのエラーを `AppError` に変換する。
+Convert the error of an external crate into an `AppError`.
 
 ```rust
 // infrastructure/local_filesystem/crud.rs
@@ -203,12 +202,12 @@ client.post(&url).send().await
     .map_err(|e| AppError::AuthenticationError(e.to_string().into()))?;
 ```
 
-`io::Error` は `#[from]` 属性があるため `AppError::Io` へ直接渡せる。
-それ以外の外部クレート型は `.to_string()` でメッセージを取り出して変換する。
+`io::Error` has the `#[from]` attribute, so it can be passed directly to `AppError::Io`.
+Other external crate types are converted by taking the message out with `.to_string()`.
 
-### 3. `ok_or_else` によるカスタムメッセージ付き変換
+### 3. Conversion with a custom message via `ok_or_else`
 
-`Option` を `Result` に変換する際に文脈情報を付加する。
+Add context when converting an `Option` into a `Result`.
 
 ```rust
 // infrastructure/local_filesystem/crud.rs
@@ -216,13 +215,13 @@ path.parent()
     .ok_or_else(|| AppError::InvalidPath("Invalid path: no parent".into()))?;
 ```
 
-### 4. `match` による条件分岐（リトライ・フォールバック）
+### 4. Conditional branching with `match` (retry, fallback)
 
-エラー種別に応じて処理を分岐する場合に使う。`Unauthorized` の自動リトライが典型例。
+Use it when handling branches by the kind of error. The automatic retry of `Unauthorized` is the typical example.
 
 ```rust
-// infrastructure/graph_filesystem.rs（GraphFileSystem::list_directory）
-// 再試行するのは SharePoint だけ（P::should_refresh_on_unauthorized()）
+// infrastructure/graph_filesystem.rs (GraphFileSystem::list_directory)
+// Only SharePoint retries (P::should_refresh_on_unauthorized())
 let items = if P::should_refresh_on_unauthorized()
     && matches!(result, Err(AppError::Unauthorized))
 {
@@ -235,115 +234,115 @@ let items = if P::should_refresh_on_unauthorized()
 
 ---
 
-## 層ごとの責務
+## Responsibilities per layer
 
 ```
-Infrastructure 層
+Infrastructure layer
   std::io::Error ──map_err──> AppError::Io
   reqwest::Error ──map_err──> AppError::AuthenticationError
   zip::Error     ──map_err──> AppError::ArchiveError
-        ↓ ? 演算子
+        ↓ the ? operator
 
-Application 層
-  Result<T, AppError> を ? で呼び出し側へ伝播
-  Unauthorized 等、層をまたぐ状態変化が必要な場合は match で処理
-        ↓ ? 演算子
+Application layer
+  Propagates Result<T, AppError> to the caller with ?
+  Where a state change across layers is needed, as with Unauthorized, handles it with match
+        ↓ the ? operator
 
-Presentation 層
-  Err(e) を catch → ErrorPresenter::post_notify で投函し、配送先が severity に応じ
-                   トースト / ダイアログを自動選択して表示
+Presentation layer
+  Catches Err(e) → posts with ErrorPresenter::post_notify, and the delivery destination
+                   automatically chooses a toast / dialog according to severity and shows it
 ```
 
-Infrastructure 層はエラーを **生成・変換** する。Application 層は基本的に **伝播** のみ行い、
-Presentation 層が唯一エラーを **消費**（ユーザーへの表示）する。
+The Infrastructure layer **creates and converts** errors. The Application layer basically only **propagates**, and
+the Presentation layer is the only one that **consumes** errors (displays them to the user).
 
 ---
 
-## UIでのエラー表示方針
+## Error display policy in the UI
 
-### 標準の入口 `ErrorPresenter::post_notify`
+### The standard entry point `ErrorPresenter::post_notify`
 
-`AppError` のユーザー通知は原則
-[`src/presentation/error_notification.rs`](../../../src/presentation/error_notification.rs) の
-`ErrorPresenter::post_notify` に一本化する。呼び出し側は `AppError` を渡すだけで、トースト／
-モーダルダイアログのどちらで表示するかは `AppError::severity()` から**自動的に決まる**
-（判断基準は `severity()` へ集約し、呼び出し側は使い分けを判断しない）。
+User notification of an `AppError` is, in principle, unified into
+`ErrorPresenter::post_notify` in [`src/presentation/error_notification.rs`](../../../src/presentation/error_notification.rs).
+The caller only passes the `AppError`, and whether it is shown as a toast or a
+modal dialog is **decided automatically** from `AppError::severity()`
+(the criterion is concentrated in `severity()`, and callers do not judge which to use).
 
 ```rust
 ErrorPresenter::post_notify(window, &crate::fl!("error-title-default"), &e);
 ```
 
-**「表示」ではなく「投函」なのが要点**（#1957）。通知はモーダルダイアログになりうるし、
-`MessageBoxW` も OS の中で投函済みの `AppMessage` を同じスレッドの `wnd_proc` へ配送するので、
-`&mut WindowState` を握ったまま出すと排他参照が重なる（`tests/modal_dialog_borrow_test.rs`）。
-`post_notify` は文言と severity まで解決してから [`AppMessage::NotifyUser`] を投函し、
-`WindowState` には一切触らない——**通知が 1 メッセージ遅れて出る**代わりに、呼び出し元は
-借用のことを考えなくてよい。
+**The point is that it is "post", not "show"** (#1957). A notification can become a modal dialog, and
+`MessageBoxW` also delivers already-posted `AppMessage`s to the `wnd_proc` of the same thread inside the OS, so
+showing one while holding a `&mut WindowState` makes exclusive references overlap (`tests/modal_dialog_borrow_test.rs`).
+`post_notify` resolves the text and the severity and then posts [`AppMessage::NotifyUser`], and
+does not touch `WindowState` at all—at the price that **the notification appears one message later**, the caller does not
+have to think about borrows.
 
-`AppError` を持たない通知（文言だけ）は `ErrorPresenter::post_message`。こちらは severity が
-無いので常にモーダル。
+A notification without an `AppError` (text only) uses `ErrorPresenter::post_message`. It has no severity,
+so it is always modal.
 
-配送先（`app_messages::notify_user`）は借用を「出す前／モーダル中」の 2 区間へ割り、経路の
-選択そのものは `ErrorPresenter::notify_parts` の 1 か所にある。`title` はダイアログ経路でのみ
-使われ、`toast_manager` が未設定（起動直後など）の場合はトースト対象の severity でも通知を
-落とさずダイアログにフォールバックする。
+The delivery destination (`app_messages::notify_user`) splits the borrow into the two sections "before showing / during the modal", and the choice of
+route itself is in one place, `ErrorPresenter::notify_parts`. `title` is used only on the dialog route, and
+when `toast_manager` is not set (right after startup, etc.), even a severity that is a toast target falls back to a dialog instead of
+dropping the notification.
 
-> ダイアログの中（`WindowState` を借りていない文脈）から出すときは、投函を挟まず
-> `notify_parts` を直に呼んでよい。そこは再入しても重なる借用が無い。
+> When showing from inside a dialog (a context that does not borrow `WindowState`), you may call
+> `notify_parts` directly without the post in between. There is no overlapping borrow there even if it is re-entered.
 
 [`AppMessage::NotifyUser`]: ../../../src/presentation/windows/main_window/app_message.rs
 
-### severity と表示経路の対応（`AppError::severity()`）
+### Correspondence of severity and display route (`AppError::severity()`)
 
-回復可能性を基準に 3 段階へ分類し、経路と結び付ける。**この表が唯一の使い分け方針**であり、
-実体は `error.rs::severity()` が返す値と一致する。
+Errors are classified into three levels by recoverability and tied to a route. **This table is the only policy for choosing**, and
+it matches the values that `error.rs::severity()` returns.
 
-| severity | 対象バリアント | 表示経路 | 理由 |
+| severity | Target variants | Display route | Reason |
 |----------|--------------|---------|------|
-| `Notice` | `OperationCancelled`, `AuthenticationCancelled` | 情報トースト | ユーザー起因のキャンセル。失敗ではなく操作をブロックしない |
-| `Recoverable` | `AlreadyExists`, `Unsupported`, `SearchUnsupported`, `OverwriteUnsupported`, `ShellEnumUnsupported`, `RecycleBinItemNotOpenable`, `ExternalOpenFailed`, `ElevationFailed`, `ElevationUntrusted`, `ExternalOpenUnavailable`, `EditActionUnavailable`, `ShortcutTargetNotFound`, `LinkPrivilegeRequired`, `HardLinkAcrossVolumes`, `LinkReplacesSource`, `SplitTooManyParts`, `SplitPartsMissing`, `SplitPartsAmbiguous`, `FileSystemRetired`, `NetworkUnreachable` | エラートースト | 別名再試行や非対応の通知、利用者が自分で手放した FS・直せば再試行で通る状態。操作をブロックしない |
-| `Blocking` | 上記以外（`Io` / `PermissionDenied` / `PathNotFound` / 認証系 / クラウド・SMB / 部分失敗を名前つきで読ませる `ItemsNotDeleted*` `ItemsNotTransferred` `AttributesNotChanged` 等） | モーダルダイアログ | 操作が続行不能でユーザーの確認・対応を要する |
+| `Notice` | `OperationCancelled`, `AuthenticationCancelled` | Informational toast | A cancellation caused by the user. It is not a failure and does not block the operation |
+| `Recoverable` | `AlreadyExists`, `Unsupported`, `SearchUnsupported`, `OverwriteUnsupported`, `ShellEnumUnsupported`, `RecycleBinItemNotOpenable`, `ExternalOpenFailed`, `ElevationFailed`, `ElevationUntrusted`, `ExternalOpenUnavailable`, `EditActionUnavailable`, `ShortcutTargetNotFound`, `LinkPrivilegeRequired`, `HardLinkAcrossVolumes`, `LinkReplacesSource`, `SplitTooManyParts`, `SplitPartsMissing`, `SplitPartsAmbiguous`, `FileSystemRetired`, `NetworkUnreachable` | Error toast | A notice of a retry under another name or of non-support, an FS the user released themselves, a state that passes on retry once fixed. It does not block the operation |
+| `Blocking` | Everything other than the above (`Io` / `PermissionDenied` / `PathNotFound` / the authentication family / cloud and SMB / `ItemsNotDeleted*` `ItemsNotTransferred` `AttributesNotChanged` etc., which make partial failures readable with names) | Modal dialog | The operation cannot continue and needs the user's confirmation or action |
 
-`Unresolved` は自分の深刻度を持たず、**内側のエラーの severity をそのまま継ぐ**（`message_key()` / `message_args()` と同じ。包みで一律 `Blocking` にすると、キャンセル由来の理由がタブ経由のときだけモーダルになる）。
-表の `Recoverable` の列挙は `error.rs::severity()` の `match` と一致させる（2026-10 時点で 20 個。増減したらここも直す）。
+`Unresolved` has no severity of its own and **inherits the severity of the inner error as it is** (the same as `message_key()` / `message_args()`. If the wrapper were uniformly `Blocking`, a reason caused by a cancellation would become a modal only when it comes via a tab).
+The list of `Recoverable` in the table must match the `match` of `error.rs::severity()` (20 as of 2026-10. Fix this too when the number changes).
 
-トースト自体の実装は
-[`src/presentation/components/toast_notification.rs`](../../../src/presentation/components/toast_notification.rs)
-を参照。`notify` を介さないバックグラウンド処理の結果通知（成功トースト等）は従来どおり
-`toast_manager.show(ToastOptions::...)` を直接使う。
+For the implementation of the toast itself, see
+[`src/presentation/components/toast_notification.rs`](../../../src/presentation/components/toast_notification.rs).
+For result notifications of background processing that does not go through `notify` (success toasts, etc.), use `toast_manager.show(ToastOptions::...)` directly,
+as before.
 
-### `notify` を経由しない意図的な例外
+### Intentional exceptions that do not go through `notify`
 
-以下は `AppError` を扱うが、`notify` ではなく `DialogHelper::show_error_message` で直接
-表示する。いずれも「操作固有メッセージで包む」「独自 wndproc で `WindowState` を持たない」
-「modal サブダイアログ内でトーストが不適」といった事情による意図的な例外であり、コード側にも
-その旨を明記している。新規に同種の直書きを増やさないこと。
+The following handle an `AppError` but show it directly with `DialogHelper::show_error_message` instead of `notify`.
+All of them are intentional exceptions due to circumstances such as "wrapping with an operation-specific message", "having no `WindowState` in a custom wndproc", and
+"a toast being unsuitable inside a modal sub-dialog", and the code side also states
+so explicitly. Do not add new hard-coded displays of the same kind.
 
-- SMB 接続（[`command_handler/network.rs`](../../../src/presentation/command_handler/network.rs)）
-  — AppError を「接続に失敗しました: {…}」で包み、認証失敗時は入力ダイアログを再表示する。
-  **包む中身は `ErrorPresenter::localize` を通す**（#1652）——`e.to_string()` は `Display` で、
-  前置きが英語固定なうえ `ErrorDetail::Localized` ならキーが生で出る
-- SMB 接続管理ダイアログの接続/再接続/削除
-  （[`dialogs/smb_connections_dialog.rs`](../../../src/presentation/dialogs/smb_connections_dialog.rs)）
-  — 独自 wndproc で `WindowState` を持たず、操作固有メッセージで包んで modal 内表示する
-- 接続型 FS（SFTP / FTP / WebDAV / S3 / Seafile）の接続確立フロー
-  （[`dialogs/connect_flow.rs`](../../../src/presentation/dialogs/connect_flow.rs)）
-  — 接続ダイアログの中から呼ばれて `WindowState` を持たず、接続・事前検証・永続化の失敗を操作固有メッセージで包んで表示する
-- 接続管理ダイアログ（[`dialogs/connections_dialog.rs`](../../../src/presentation/dialogs/connections_dialog.rs)）
-  — 置き換えで残った古いエントリの後始末の失敗（`forget_replaced`）と、接続の削除の失敗（`forget`）。モーダルの中で
-  `WindowState` を持たないため、その場で提示する
+- SMB connection ([`command_handler/network.rs`](../../../src/presentation/command_handler/network.rs))
+  — wraps the AppError in "Failed to connect: {…}" and, on an authentication failure, shows the input dialog again.
+  **The content to be wrapped goes through `ErrorPresenter::localize`** (#1652)—`e.to_string()` is `Display`, and
+  its prefix is fixed in English, and for `ErrorDetail::Localized` the raw key would be shown
+- Connect / reconnect / delete in the SMB connection management dialog
+  ([`dialogs/smb_connections_dialog.rs`](../../../src/presentation/dialogs/smb_connections_dialog.rs))
+  — has no `WindowState` in its own wndproc, and shows inside the modal wrapped with an operation-specific message
+- The connection establishment flow of connection file systems (SFTP / FTP / WebDAV / S3 / Seafile)
+  ([`dialogs/connect_flow.rs`](../../../src/presentation/dialogs/connect_flow.rs))
+  — called from inside the connect dialog without a `WindowState`, and shows the failures of connecting, pre-verification and persisting wrapped with an operation-specific message
+- The connection management dialog ([`dialogs/connections_dialog.rs`](../../../src/presentation/dialogs/connections_dialog.rs))
+  — the failure of cleaning up an old entry left by a replacement (`forget_replaced`) and the failure of deleting a connection (`forget`). Since it has no
+  `WindowState` inside the modal, it presents them on the spot
 
 ---
 
-## 新しいエラーバリアントを追加するときのチェックリスト
+## Checklist for adding a new error variant
 
-`error.rs` を唯一の写像源とするため、通知側（`error_notification.rs`）の修正は不要。
+Because `error.rs` is the sole mapping source, no change to the notification side (`error_notification.rs`) is needed.
 
-1. `src/domain/error.rs` に `#[error("...")]` 付きバリアントを追加する
-2. `message_key()` に対応する i18n キーを追加する
-3. `message_args()` にメッセージへ差し込む名前付き引数を追加する（引数が無ければ空 `Vec`）
-4. `severity()` の分類を確認する（`Notice` / `Recoverable` / `Blocking`。既定は `Blocking`）
-5. `assets/i18n/en/nextfiler.ftl` と `ja/nextfiler.ftl` にメッセージを追加する
-6. payload へ文言を入れるなら、そのぶんも `error-detail-*` キーとして両カタログへ足し、
-   `ErrorDetail::key` / `key_with` で**解決せずに**渡す（[payload に文言を書かない](#payload-に文言を書かない1652)）
-7. `Unknown` や `InternalError` へのフォールバックで済む場合は新バリアント追加不要
+1. Add a variant with `#[error("...")]` to `src/domain/error.rs`
+2. Add the corresponding i18n key to `message_key()`
+3. Add the named arguments inserted into the message to `message_args()` (an empty `Vec` if there are none)
+4. Check the classification in `severity()` (`Notice` / `Recoverable` / `Blocking`. The default is `Blocking`)
+5. Add the message to `assets/i18n/en/nextfiler.ftl` and `ja/nextfiler.ftl`
+6. If you put message text in the payload, add that too as an `error-detail-*` key to both catalogs, and
+   pass it **without resolving** via `ErrorDetail::key` / `key_with` ([Do not write message text into a payload](#do-not-write-message-text-into-a-payload-1652))
+7. If falling back to `Unknown` or `InternalError` is enough, no new variant is needed

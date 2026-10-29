@@ -173,7 +173,7 @@ Application
 起点ごとの再帰監視のイベントを `rematch` で検索条件に通して一覧へ足し引きする。**再照合は索引を
 使わず走査と同じ `ItemFilter` で行う**ので、Everything 経路の一覧でも判定は同じになる。
 サーバーサイド検索・空フォルダー条件は名乗らない。詳細は
-[ディレクトリ監視 4.4](../architecture/directory_watcher.md#44-検索結果一覧の追従2250)。
+[ディレクトリ監視 4.4](../architecture/directory_watcher.md#44-following-the-search-result-list-2250)。
 
 #### 内容検索（content, #800）
 

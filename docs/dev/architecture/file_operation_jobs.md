@@ -1,28 +1,29 @@
-# ファイル操作ジョブと JobManager
+# File operation jobs and JobManager
 
-ファイル操作（作成・リネーム・削除・コピー・移動・複製・圧縮・展開・分割・結合・タイムスタンプ更新など）は、
-操作ごとに独立した **ジョブオブジェクト** として実体化され、バックエンドの **`JobManager`** が
-`JobId` を払い出して実行・状態追跡を行う。Dolphin の KIO（`KIO::copy(...)` が `CopyJob` を生成して
-バックエンドへ手渡す構造）を参考にしている。
+File operations (create, rename, delete, copy, move, duplicate, compress, extract, split, join,
+timestamp update, and so on) are each materialized as an independent **job object**, and the
+backend **`JobManager`** issues a `JobId` for it, runs it and tracks its state. The design takes
+after Dolphin's KIO (the structure in which `KIO::copy(...)` creates a `CopyJob` and hands it to
+the backend).
 
-関連 Issue: #444 / #445 / #446 / #455 / #456 / #457（親 Epic #443）
+Related Issues: #444 / #445 / #446 / #455 / #456 / #457 (parent Epic #443)
 
-## レイヤー構成
+## Layer structure
 
 ```text
 Application  JobManager (job_manager.rs)
-               ├── JobId 採番 / submit()（レーンで振り分け）
-               ├── Exclusive レーン: Dispatcher（投入口は channel の Sender<Submission> だけ。待ち行列は Dispatcher 自身の
-               │     queue: VecDeque<Pending> 1 本で、資源キーの予約で並走を決める。既定は直列）
-               ├── Concurrent レーン: ジョブごとに spawn（無制限・並列実行）
-               ├── cancellation_tokens: CancellationTokenStore（JobId → Arc<AtomicBool>。Dispatcher と共有）
-               └── registry: JobRegistry（JobId → JobEntry: 状態 / レーン / op_type / 投入時刻。Dispatcher と共有）
-                        └── list_jobs() -> Vec<JobDescriptor>（未完了ジョブを投入順に列挙）
+               ├── JobId numbering / submit() (dispatches by lane)
+               ├── Exclusive lane: Dispatcher (the only way in is the channel's Sender<Submission>. The queue is the Dispatcher's own
+               │     single queue: VecDeque<Pending>, and reservations of resource keys decide what runs side by side. Serial by default)
+               ├── Concurrent lane: one spawn per job (unlimited, parallel execution)
+               ├── cancellation_tokens: CancellationTokenStore (JobId → Arc<AtomicBool>. Shared with the Dispatcher)
+               └── registry: JobRegistry (JobId → JobEntry: state / lane / op_type / submission time. Shared with the Dispatcher)
+                        └── list_jobs() -> Vec<JobDescriptor> (lists unfinished jobs in submission order)
                         │ holds / executes
              FileJob (trait, job_manager/jobs.rs)
                ├── lane() -> JobLane { Exclusive | Concurrent }
-               ├── resource_keys() -> Vec<ResourceKey>（既定 All。Copy/Move/Duplicate/Compress/Extract が宣言）
-               │   （一覧は `impl FileJob for` の実装を数えたもの。網羅は各 `impl` と `file_op::*` の宣言を正典とする）
+               ├── resource_keys() -> Vec<ResourceKey> (default All. Copy/Move/Duplicate/Compress/Extract declare them)
+               │   (the list below counts the `impl FileJob for` implementations. The authority for completeness is each `impl` and the `file_op::*` declarations)
                ├── [Exclusive] CreateDirJob / CreateDirsJob / CreateFileJob / CreateFromTemplateJob / CreateFilesFromTemplateJob
                ├── [Exclusive] CreateShortcutsJob / CreateLinksJob / UndoLinksJob
                ├── [Exclusive] RenameJob / BatchRenameJob / ChangeAttributesJob / UnblockJob
@@ -39,21 +40,21 @@ Application  JobManager (job_manager.rs)
                └── [Concurrent] FilteredDeleteScanJob / ExportListJob / CopyDirTreeJob / DiffFetchJob / EditWriteBackJob
 ```
 
-## 実行レーン（#445）
+## Execution lanes (#445)
 
-ジョブは `FileJob::lane()` が返す `JobLane` に応じて 2 つのレーンへ振り分けられる。
+A job goes to one of two lanes according to the `JobLane` that `FileJob::lane()` returns.
 
-| レーン | 実行方式 | 用途 |
+| Lane | How it runs | Used for |
 | --- | --- | --- |
-| `Exclusive`（既定） | 投入順の待ち行列を `Dispatcher` が捌く。**既定は 1 件ずつ直列**。並列化（`[file_operations] parallel_transfers`, #1475）を選ぶと、`resource_keys` の交わらないジョブどうしだけが並走し、交わるジョブは投入順のまま | ファイル操作全般（コピー/移動/削除/作成/リネーム/一括リネーム/属性/圧縮/展開/分割/結合/同期の実行など）。クラウドストレージで時間がかかり得るため既定は全て直列。 |
-| `Concurrent` | ジョブごとに `thread::spawn`（**無制限・並列**） | 読み取り系（一覧取得・ツリー展開・ロール解決・並べ替え計算・プレビュー生成・ショートカット解決）と、読み取り主体で他のファイル操作をブロックすべきでない走査（ビュー設定のサブツリー適用・フォルダー同期の走査）。例外として、書き込みを伴うが Concurrent で走るジョブもある（リモート編集の書き戻し `EditWriteBackJob`、一覧の書き出し `ExportListJob`）。 |
+| `Exclusive` (default) | The `Dispatcher` works through a queue in submission order. **By default one job at a time, serially.** When parallelism is chosen (`[file_operations] parallel_transfers`, #1475), only jobs whose `resource_keys` do not intersect run side by side, and jobs that do intersect stay in submission order | File operations in general (copy / move / delete / create / rename / batch rename / attributes / compress / extract / split / join / sync apply, and so on). Because they can take long on cloud storage, all of them run serially by default. |
+| `Concurrent` | `thread::spawn` per job (**unlimited, parallel**) | Read-only work (directory listing, tree expansion, role resolution, sort computation, preview generation, shortcut resolution), and scans that mainly read and should not block other file operations (applying view properties to a subtree, the folder-sync scan). As exceptions, some jobs write yet still run Concurrent (the remote-edit write-back `EditWriteBackJob`, the list export `ExportListJob`). |
 
-`Concurrent` を返すジョブは以下のとおり（2026-10 時点で 22 種。増減したらこの表も直す）。
+The jobs that return `Concurrent` are as follows (22 kinds as of 2026-10. Update this table too when the count changes).
 
-| ジョブ | `op_type` | 導入 |
+| Job | `op_type` | Introduced |
 | --- | --- | --- |
 | `ListDirectoryJob` | `LIST_DIR` | #451 |
-| `TreeExpansionJob` | `TREE_EXPAND` | #452（宛先は `ExpansionTarget`（6 種）。ツリー展開・パンくずのシェブロンフライアウト #825・プレビューの隣フォルダー探し #1408・パス補完 #1377 / #2317・カスケード宛先メニュー #1359 が共用） |
+| `TreeExpansionJob` | `TREE_EXPAND` | #452 (the target is an `ExpansionTarget` (6 kinds). Shared by tree expansion, the breadcrumb chevron flyout #825, finding the neighboring folder for the preview #1408, path completion #1377 / #2317, and the cascading destination menu #1359) |
 | `RoleResolveJob` | `ROLE_RESOLVE` | #477 |
 | `ApplyViewPropsJob` | `APPLY_VIEW_PROPS` | #485 |
 | `SortJob` | `SORT` | #540 |
@@ -65,713 +66,876 @@ Application  JobManager (job_manager.rs)
 | `FolderSizeJob` | `FOLDER_SIZE` | #39 |
 | `DuplicateScanJob` | `FIND_DUPLICATES` | #879 |
 | `VerifyChecksumJob` | `VERIFY_CHECKSUMS` | #1391 |
-| `MetadataScanJob` | `METADATA_SCAN` | #1385（メタデータ列・条件のための全件走査） |
-| `InfoMetadataJob` | `INFO_METADATA` | #1507（詳細タブ） |
-| `FilteredDeleteScanJob` | `COLLECT_FILTERED_DELETE` | #2240（条件付き削除の確認前走査） |
-| `ExportListJob` | `EXPORT_LIST` | #1366（一覧の CSV/TSV エクスポート） |
-| `CopyDirTreeJob` | `COPY_DIR_TREE` | #1365（フォルダー構造のコピー） |
-| `ContentCompareJob` | `COMPARE_CONTENT` | #1349（フォルダー比較マークの内容比較） |
-| `DiffFetchJob` | `FETCH_FOR_DIFF` / `FETCH_FOR_EDIT` | #1382 / #1458（リモートのファイルを一時ファイルへ取得。取得の目的で `op_type` が変わる） |
-| `EditWriteBackJob` | `EDIT_WRITE_BACK` | #1458（リモート編集の書き戻し） |
-| `AnalyzeTextJob` | `ANALYZE_TEXT` | #1369（文字コード・改行コードの判定） |
+| `MetadataScanJob` | `METADATA_SCAN` | #1385 (a full scan for metadata columns and conditions) |
+| `InfoMetadataJob` | `INFO_METADATA` | #1507 (the details tab) |
+| `FilteredDeleteScanJob` | `COLLECT_FILTERED_DELETE` | #2240 (the scan before the confirmation of a conditional delete) |
+| `ExportListJob` | `EXPORT_LIST` | #1366 (CSV/TSV export of the list) |
+| `CopyDirTreeJob` | `COPY_DIR_TREE` | #1365 (copying the folder structure) |
+| `ContentCompareJob` | `COMPARE_CONTENT` | #1349 (content comparison for the folder-comparison marks) |
+| `DiffFetchJob` | `FETCH_FOR_DIFF` / `FETCH_FOR_EDIT` | #1382 / #1458 (fetches a remote file into a temporary file. The `op_type` changes with the purpose of the fetch) |
+| `EditWriteBackJob` | `EDIT_WRITE_BACK` | #1458 (the write-back of a remote edit) |
+| `AnalyzeTextJob` | `ANALYZE_TEXT` | #1369 (detecting the character encoding and line ending) |
 
-**進捗ダイアログを出すかはレーンではなく `op_type` で決まる。** どちら扱いかは `op_type` 定数と同じ
-入力から `define_file_ops!` が宣言する `file_op::CompletionRoute` が正典で、
-`FileOperationController::handle_file_op_complete` は `completion_route(op_type)` だけを見る
-（列挙を受信側に持たないので、新しいジョブを足したときの載せ忘れが起きない）。
+**Whether the progress dialog appears is decided by `op_type`, not by the lane.** The authority for
+which way a job is handled is `file_op::CompletionRoute`, which `define_file_ops!` declares from the
+same input as the `op_type` constants, and `FileOperationController::handle_file_op_complete` looks
+only at `completion_route(op_type)` (the receiving side holds no list, so a new job cannot be left
+off it by mistake).
 
-| `CompletionRoute` | 扱い | 該当 `op_type` |
+| `CompletionRoute` | Handling | Applicable `op_type` |
 | --- | --- | --- |
-| `Dedicated` | 汎用の完了経路（進捗ダイアログ・processing カウント・全ペイン再列挙）から除外し、結果データは専用の `AppMessage` バリアントが運ぶ | `LIST_DIR` / `TREE_EXPAND` / `ROLE_RESOLVE` / `METADATA_SCAN` / `SORT` / `PREVIEW` / `INFO_METADATA` / `RESOLVE_SHORTCUT` / `RESOLVE_DUPLICATE_NAME` / `FOLDER_SIZE` |
-| `Generic` | 汎用の完了経路に載せる | 上記以外（書き込み系全般 ＋ `APPLY_VIEW_PROPS` / `SYNC_SCAN` / `EDIT_WRITE_BACK`） |
-| `GenericNoRefresh` | 汎用の完了経路に載せるが、**再列挙（`refresh_ui_after_op`）だけ飛ばす**。進捗ダイアログ・processing カウント・エラー通知は `Generic` と同じ | `HASH_FILES` / `FIND_DUPLICATES` / `VERIFY_CHECKSUMS` / `COLLECT_FILTERED_DELETE` / `EXPORT_LIST` / `COPY_DIR_TREE` / `COMPARE_CONTENT` / `FETCH_FOR_DIFF` / `FETCH_FOR_EDIT` / `ANALYZE_TEXT` |
+| `Dedicated` | Excluded from the generic completion route (progress dialog, processing count, re-listing of all panes); the result data is carried by a dedicated `AppMessage` variant | `LIST_DIR` / `TREE_EXPAND` / `ROLE_RESOLVE` / `METADATA_SCAN` / `SORT` / `PREVIEW` / `INFO_METADATA` / `RESOLVE_SHORTCUT` / `RESOLVE_DUPLICATE_NAME` / `FOLDER_SIZE` |
+| `Generic` | Put on the generic completion route | Everything else (write operations in general + `APPLY_VIEW_PROPS` / `SYNC_SCAN` / `EDIT_WRITE_BACK`) |
+| `GenericNoRefresh` | Put on the generic completion route, but **skips only the re-listing (`refresh_ui_after_op`)**. The progress dialog, the processing count and the error notification are the same as for `Generic` | `HASH_FILES` / `FIND_DUPLICATES` / `VERIFY_CHECKSUMS` / `COLLECT_FILTERED_DELETE` / `EXPORT_LIST` / `COPY_DIR_TREE` / `COMPARE_CONTENT` / `FETCH_FOR_DIFF` / `FETCH_FOR_EDIT` / `ANALYZE_TEXT` |
 
-`Dedicated` にする理由は 2 つある。完了で再列挙すると読み取り系ジョブが再投入されて無限ループになる
-こと（#477 で `ROLE_RESOLVE` の漏れによりフリッカが発生した）、そしてループにならなくても背景ソートは
-完了ごとに全ペイン再列挙を招き、重いソートを UI スレッドから外した #540 の意図をその再列挙が相殺する
-こと（#1098）。`Generic` 側は投入時に processing カウントを +1 していることが前提で、増やさずに完了
-すると減算だけが走り「処理中 N 件」が過少になる（#1098 で `SORT` が実際にそうなっていた）。
+There are two reasons for `Dedicated`. Re-listing on completion would resubmit the read jobs and loop
+forever (#477: a missing `ROLE_RESOLVE` caused flicker), and even without a loop, a background sort
+would trigger a re-listing of all panes on every completion, and that re-listing would cancel out
+the point of #540, which took the heavy sort off the UI thread (#1098). The `Generic` side assumes
+the processing count was incremented by 1 at submission; if a job completes without that increment,
+only the decrement runs and "N items processing" is undercounted (that is exactly what `SORT` did
+in #1098).
 
-Concurrent レーンでも `APPLY_VIEW_PROPS` / `SYNC_SCAN` / `HASH_FILES` / `FIND_DUPLICATES` を汎用側へ
-載せているのは意図的で、進捗ダイアログに載せてそのキャンセルボタンで中断できるようにするため。
-`APPLY_VIEW_PROPS` / `SYNC_SCAN` は総数が走査完了まで未知なので `total_items = 1` の件数バー無し表示で、
-走査済み件数を項目名欄に出す。`HASH_FILES`（#643）は対象が投入時に確定しているため件数バーも使え、
-全対象のサイズを先に合計できるので `ByteProgressScope::Job` を名乗って転送速度・残り時間（#904）まで
-出せる。
+Even in the Concurrent lane, `APPLY_VIEW_PROPS` / `SYNC_SCAN` / `HASH_FILES` / `FIND_DUPLICATES` are
+put on the generic side on purpose, so that they appear in the progress dialog and can be interrupted
+with its cancel button. `APPLY_VIEW_PROPS` / `SYNC_SCAN` do not know the total until the scan
+finishes, so they use `total_items = 1` with a display that has no count bar, and show the number of
+items scanned in the item-name field. `HASH_FILES` (#643) can also use the count bar because its
+targets are fixed at submission, and since it can sum the sizes of all targets first, it announces
+itself as `ByteProgressScope::Job` and can even show the transfer rate and the remaining time (#904).
 
-`HASH_FILES` はハッシュ計算に加えてデジタル署名（Authenticode）の検証も行う（#1240）。**`WinVerifyTrust` は
-失効確認（CRL / OCSP）でネットワークに出るため、UI スレッドから呼んではならない**（#1198 / #1206 / #1214）。
-このジョブに載せているのはそのためで、対象がローカルのときだけ呼び出し側（`FileVerifyController`）が
-`SignatureVerifier` を渡す。ジョブ側でパスの見た目からローカルかどうかを判定してはいけない（アーカイブ内の
-項目も絶対パスに見える）。`WinVerifyTrust` 自体は中断できないので、キャンセルの判定はファイル単位になる。
+In addition to computing hashes, `HASH_FILES` verifies digital signatures (Authenticode) (#1240).
+**`WinVerifyTrust` goes out to the network for revocation checking (CRL / OCSP), so it must not be
+called from the UI thread** (#1198 / #1206 / #1214). That is why it sits on this job, and only when
+the target is local does the caller (`FileVerifyController`) pass a `SignatureVerifier`. The job
+must not decide from the look of a path whether it is local (an item inside an archive also looks
+like an absolute path). `WinVerifyTrust` itself cannot be interrupted, so cancellation is judged
+per file.
 
-ハッシュ（`open_read`）と署名（`WinVerifyTrust` がパスから開き直す）は**別々にファイルを開く**ため、
-その間に差し替えられると異なる実体の結果が 1 行に並ぶ。ジョブは読み取りの前後で
-`SignatureVerifier::identity`（ボリューム連番・128 bit ファイル ID・サイズ・更新日時・変更時刻）を
-突き合わせ、変わっていればそのエントリを失敗として返す（片方だけ残すと、残した側が確かめ済みに見える）。
-**サイズと更新日時だけでは足りない**（同じ長さへ差し替えて日時を書き戻せば一致する）。目印を取得
-できなかった場合も「変わっていない」とは言えないので、理由を分けたうえで同じく失敗として返す。
+The hash (`open_read`) and the signature (`WinVerifyTrust` reopens from the path) **open the file
+separately**, so if it is swapped in between, results for different entities line up in one row. The
+job compares `SignatureVerifier::identity` (volume serial number, 128-bit file ID, size, modification
+time, change time) before and after the read, and when it differs returns that entry as a failure
+(keeping only one side would make the kept side look verified). **Size and modification time alone
+are not enough** (swap in a file of the same length and write the time back, and they match). When
+the marker could not be obtained, one cannot say "unchanged" either, so it is returned as a failure
+in the same way, with the reasons kept apart.
 
-`FOLDER_SIZE`（#39）は同じ読み取り専用の走査でも `Dedicated` にしてある。**進捗ダイアログを出さない**
-ためで、オンデマンドで気軽に押す操作のたびにダイアログが開いては閉じるのを避ける（`GenericNoRefresh` でも
-進捗が届いた時点でダイアログは開く）。総数が走査完了まで未知なので件数バーも使えず、汎用側に載せる利点が
-無い。代わりに途中経過と結果を `AppMessage::FolderSizeUpdate` でステータスバーへ流し、中断は UI 側の
-`request_cancel`（移動・再要求）で起こす。通知は `FolderSizePhase` を持ち、**中断を完了と区別する**——
-同じ扱いにすると途中までの合計が最終値の顔で表示に残る。
+`FOLDER_SIZE` (#39) is `Dedicated` even though it is the same kind of read-only scan. The reason is
+that it **does not show the progress dialog**, which avoids a dialog opening and closing every time
+the operation is pressed casually on demand (even with `GenericNoRefresh`, the dialog opens once
+progress arrives). The total is unknown until the scan finishes, so the count bar cannot be used
+either, and there is nothing to gain from putting it on the generic side. Instead, intermediate
+progress and the result flow to the status bar through `AppMessage::FolderSizeUpdate`, and
+interruption is triggered by the UI side's `request_cancel` (navigating away, requesting again). The
+notification carries a `FolderSizePhase` and **tells an interruption apart from a completion**—
+treating them alike would leave the partial total on the display looking like the final value.
 
-`FIND_DUPLICATES`（#879）は**同じジョブの中で両方を使う**。列挙のあいだは分母が無いので
-`ByteProgressScope::Calculating`（#1234）で「計算中」と言い、走査が終わって候補が確定してから
-`Job` へ切り替えて件数バーと残り時間を出す。速度推定は `Calculating` のあいだサンプルを積まないので、
-分母が判明した瞬間に「それまでに進んだぶん」を一気に足した初速の跳ねは起きない。
+`FIND_DUPLICATES` (#879) **uses both within the same job**. While enumerating there is no
+denominator, so it says "calculating" with `ByteProgressScope::Calculating` (#1234), and once the scan
+finishes and the candidates are fixed it switches to `Job` and shows the count bar and the remaining
+time. The speed estimate accumulates no samples during `Calculating`, so the jump in the initial
+speed that would come from adding "everything that progressed so far" at once when the denominator
+becomes known does not occur.
 
-`HASH_FILES` / `FIND_DUPLICATES`（と、同じ理由で表に挙げた他の `GenericNoRefresh`）が `GenericNoRefresh` なのは、
-**読み取るだけで何も変えない**（一時ファイルや新しい出力ファイルを作るだけで、表示中の実体は変わらない）ため。
-なお `FIND_DUPLICATES` の結果ダイアログから削除へ進んだ場合は、別途 `DELETE_ITEMS` が投入される
-（そちらは当然 `Generic` として再列挙する）。完了で再列挙しても
-新しい情報は 1 つも得られないのに、両ペインの選択状態が揺れ、クラウド FS では不要な一覧 API を叩く。
-`APPLY_VIEW_PROPS` はビュー設定を実際に書き換えるので再列挙が要る。`SYNC_SCAN` も走査自体は何も
-変えないが、続く `SYNC_APPLY` の前提となる一覧の鮮度に関わるため現状は `Generic` のまま（切り替えは
-別途検討）。
+`HASH_FILES` / `FIND_DUPLICATES` (and the other `GenericNoRefresh` jobs in the table, for the same
+reason) are `GenericNoRefresh` because they **only read and change nothing** (they only create
+temporary files or new output files; the displayed entities do not change). When the user goes on
+to delete from the result dialog of `FIND_DUPLICATES`, a separate `DELETE_ITEMS` is submitted (that
+one is of course `Generic` and re-lists). Re-listing on completion would yield not a single piece of
+new information, yet it would shake the selection state of both panes and hit unnecessary list APIs
+on cloud file systems. `APPLY_VIEW_PROPS` actually rewrites the view properties, so it needs the
+re-listing. `SYNC_SCAN` also changes nothing by scanning itself, but it concerns the freshness of the
+listing that the following `SYNC_APPLY` presupposes, so it stays `Generic` for now (switching it is
+to be considered separately).
 
-待機中のジョブを一覧で見せる UI（#1354）と、宛先デバイス単位でこのレーンを分割して無関係な操作を
-並列化する案（#1475）の検討結論は [job_queue_visibility.md](job_queue_visibility.md) にある。
+The UI that shows waiting jobs as a list (#1354) and the proposal to split this lane per destination
+device so that unrelated operations run in parallel (#1475) were examined, and the conclusions are in
+[job_queue_visibility.md](job_queue_visibility.md).
 
-### 資源キーと並列化（#1475）
+### Resource keys and parallelization (#1475)
 
-`Exclusive` レーンは `Dispatcher`（`job_manager.rs`）が持つ投入順の待ち行列 1 本と、実行中ジョブが
-保持しているキーの集合とで構成する。設定 `[file_operations] parallel_transfers`（既定 `false`）が
-オフの間は、投入されたジョブに解決を行わず一律 `ResourceKey::All` を与えるので #445 以来の FIFO 直列と
-変わらない。オンにすると、各ジョブが宣言する `FileJob::resource_keys()` が交わらないジョブどうしだけを
-並走させる（規則は `job_manager::scheduler`）。
+The `Exclusive` lane consists of one queue in submission order held by the `Dispatcher`
+(`job_manager.rs`) and the set of keys held by the running jobs. While the setting
+`[file_operations] parallel_transfers` (default `false`) is off, submitted jobs are not resolved and
+are uniformly given `ResourceKey::All`, which is no different from the FIFO serial execution in place
+since #445. When it is on, only jobs whose `FileJob::resource_keys()`, declared by each job, do not
+intersect run side by side (the rules are in `job_manager::scheduler`).
 
-**キーの種類と解決順**（`ResourceKey`。`domain::file_system`）:
+**Kinds of keys and the order of resolution** (`ResourceKey`; `domain::file_system`):
 
-| 種類 | 対象 | 解決 |
+| Kind | Target | Resolution |
 | --- | --- | --- |
-| `Volume` | ローカルボリューム・書庫内 | ネットワーク判定が先（`is_network_path`）。ネットワークでなければボリューム GUID（`GetVolumeNameForVolumeMountPointW`）。ドライブレターでは代用しない。ただし `subst` ドライブはボリュームのマウントポイントではなく GUID が引けないので、`QueryDosDeviceW` で実体のパスへ読み替えてから解き直す（`resource_key.rs` の `subst_target`。入れ子は `MAX_SUBST_HOPS` まで）。書庫内パスは**書庫ファイルが載っているボリューム**のキーになる（`ArchiveFileSystem::resource_key`。引数のパスは見ない） |
-| `Share` | ネットワーク共有 | ネットワークなら UNC へ正規化（割り当て済みドライブは `WNetGetUniversalNameW` / `WNetGetConnectionW`）してから `\\server\share` を取る |
-| `Instance` | クラウド / 接続型 FS（`FileSystem::resource_key` の既定 `None`） | 委譲ラッパーを剥がした基底 FS インスタンス（＝アカウント）の番地（`resource_key_of`。`is_same_filesystem` と同じ取り方） |
-| `All` | 解決に失敗した、または宣言しない FS の既定値 | 他のあらゆるキー（`All` 自身も含む）と競合する。安全側（＝常に直列化される）へ倒す |
+| `Volume` | Local volumes, inside archives | The network check comes first (`is_network_path`). If not a network path, the volume GUID (`GetVolumeNameForVolumeMountPointW`). A drive letter is not used as a substitute. A `subst` drive, however, is not a volume mount point and has no GUID, so it is rewritten to the real path with `QueryDosDeviceW` and then resolved again (`subst_target` in `resource_key.rs`; nesting is followed up to `MAX_SUBST_HOPS`). A path inside an archive becomes the key of **the volume the archive file sits on** (`ArchiveFileSystem::resource_key`; the path argument is not looked at) |
+| `Share` | Network shares | If it is a network path, normalize to a UNC path (network drives assigned to a drive letter via `WNetGetUniversalNameW` / `WNetGetConnectionW`) and then take `\\server\share` |
+| `Instance` | Cloud / connection file systems (the default of `FileSystem::resource_key` is `None`) | The address of the base file system instance (= the account) with the delegating wrappers stripped (`resource_key_of`; taken the same way as `is_same_filesystem`) |
+| `All` | The default for a file system whose resolution failed or that declares nothing | Conflicts with every other key (including `All` itself). Errs on the safe side (= always serialized) |
 
-**比較規則**: `Volume` / `Share` は大小を区別せず比べる（`infrastructure::path_identity::same_wide`。
-`\\SERVER\Share` と `\\server\share` は同じ共有）。`ResourceKey` は比較器（`PartialEq` / `Hash`）を
-持たず `HashMap` の鍵にはしない——保持中のキーは同時実行ジョブの数だけしか無いので、`Vec` に持って
-線形に比べる。
+**Comparison rules**: `Volume` / `Share` are compared case-insensitively
+(`infrastructure::path_identity::same_wide`; `\\SERVER\Share` and `\\server\share` are the same
+share). `ResourceKey` has no comparator (`PartialEq` / `Hash`) and is not used as a `HashMap` key—
+the keys held at any moment number only as many as the concurrently running jobs, so they are kept in
+a `Vec` and compared linearly.
 
-**予約の規則（追い越し禁止）**: ジョブが走り出せるのは、保持中のキーとも、自分より前で待っている
-ジョブのキーとも交わらないときだけ（`scheduler::runnable`）。走り出せないジョブのキーも予約済みとして
-後続に見せる——そうしないと、混雑したキーを待つ大きな転送の脇を無関係な小さなジョブが延々と追い越し
-続けられる。例: A（`C:`→`D:`）が走っている間に B（`D:`→`E:`）・C（`E:`→`F:`）・X（`X:`→`Y:`）が
-投入されると、B は `D:` が空くまで待ち、C は B が予約した `E:` を追い越せずに待つ（A と C は
-キーが交わらないので本来は同時に走れるが、C が B を追い越すことは禁じる）。X は誰とも交わらない
-のですぐ走る。
+**Reservation rule (no overtaking)**: a job may start only when it intersects neither the held keys
+nor the keys of the jobs waiting ahead of it (`scheduler::runnable`). The keys of a job that cannot
+start yet are also shown to later jobs as reserved—otherwise an unrelated small job could keep
+overtaking at the side of a large transfer that waits for a congested key. Example: while A
+(`C:`→`D:`) is running, if B (`D:`→`E:`), C (`E:`→`F:`) and X (`X:`→`Y:`) are submitted, B waits until
+`D:` is free, and C cannot overtake the `E:` that B reserved and waits (A and C do not intersect, so
+they could run at the same time, but C is forbidden to overtake B). X intersects with nobody, so it
+runs at once.
 
-**宣言するのは転送系 5 型**（`CopyJob` / `MoveJob` / `DuplicateJob` / `CompressJob` / `ExtractJob`。
-`transfer_keys` ヘルパーが各項目の `(FS, パス)` と宛先の `(FS, パス)` から組む）で、それ以外
-（リネーム・削除・作成・同期の適用・ごみ箱からの復元等）は `FileJob::resource_keys` の既定
-（`vec![ResourceKey::All]`）のまま——触る場所が投入時に全部わかっている操作だけに限ってある。
+**What declares keys is the five transfer types** (`CopyJob` / `MoveJob` / `DuplicateJob` /
+`CompressJob` / `ExtractJob`; the `transfer_keys` helper builds them from the `(FS, path)` of each
+item and the `(FS, path)` of the destination), and everything else (rename, delete, create, applying
+a sync, restoring from the Recycle Bin, and so on) keeps the default of `FileJob::resource_keys`
+(`vec![ResourceKey::All]`)—only operations whose touched places are all known at submission are
+covered.
 
-**キーはディスパッチャスレッドで解く**（`submit()` を呼ぶ UI スレッドでは解かない）。
-`WNetGetUniversalNameW` による割り当て済みネットワークドライブの UNC 化は実 I/O を伴いうるため。
-並列化がオフの利用者には、この Win32 呼び出しもスレッドの並走も一切増やさない——`Submit` 受信時に
-即 `ResourceKey::All` を積むだけで済む。**項目は 1 件ずつ解く**（`transfer_keys`）——同じ親を持つ
-兄弟でもマウントされたフォルダー / ジャンクションは別のボリュームに解決されるので、親からは
-推定しない。使い回すのは共有（`Share`）を同じドライブレターで引いたときだけ（1 レター ＝ 1 共有
-なので推定ではない）。1 か所でも `All` に落ちたジョブは `All` だけを持つ（安全側の既定を畳み込みで
-消さない）。
+**The keys are resolved on the dispatcher thread** (not on the UI thread that calls `submit()`),
+because turning a network drive assigned to a drive letter into a UNC path with `WNetGetUniversalNameW` can involve real
+I/O. For users who leave parallelism off, neither this Win32 call nor the running of threads side by
+side is added at all—on receiving a `Submit` it only pushes `ResourceKey::All` immediately. **Items
+are resolved one at a time** (`transfer_keys`)—even siblings with the same parent can resolve to
+different volumes if they are mounted folders / junctions, so nothing is inferred from the parent.
+Reuse happens only when a share (`Share`) was looked up with the same drive letter (one letter = one
+share, so it is not an inference). A job that fell to `All` in even one place holds only `All` (the
+safe default is not erased by the folding).
 
-ジョブ由来モーダル（上書き確認・書庫パスワード）の排他は、#1475 より前はレーンが 1 本であることが
-根拠だったが、レーンが並走しうるようになったので `Win32JobUiDelegate` の門（`modal_gate`）へ移した
-（下記「UI 委譲インターフェース」参照）。
+The exclusion of job-originated modals (overwrite confirmation, archive password) was based, before
+the change of #1475, on there being a single lane; now that lanes can run side by side, it has moved to the gate
+(`modal_gate`) of `Win32JobUiDelegate` (see "UI delegation interface" below).
 
-## FileJob トレイト
+## The FileJob trait
 
-各操作は `FileJob` を実装した struct として表現される。
+Each operation is represented as a struct that implements `FileJob`.
 
 ```rust
 pub trait FileJob: Send {
-    fn op_type(&self) -> usize;                              // file_op::* （完了通知に載せる種別）
+    fn op_type(&self) -> usize;                              // file_op::* (the kind carried in the completion notification)
     fn execute(&self, ctx: &JobContext) -> Result<(), AppError>;
-    fn lane(&self) -> JobLane { JobLane::Exclusive }         // 実行レーン（既定は Exclusive）
-    fn resource_keys(&self) -> Vec<ResourceKey> { vec![ResourceKey::All] } // 並列化キー（既定 All。#1475）
+    fn lane(&self) -> JobLane { JobLane::Exclusive }         // execution lane (default Exclusive)
+    fn resource_keys(&self) -> Vec<ResourceKey> { vec![ResourceKey::All] } // parallelization keys (default All. #1475)
 }
 
 pub struct JobContext<'a> {
-    pub job_id: JobId,                                       // 結果通知へ自身の JobId を載せる用
-    pub progress: &'a (dyn Fn(ProgressInfo) + Send + Sync),  // 進捗コールバック
-    pub cancellation_token: &'a AtomicBool,                  // キャンセルトークン
-    pub ui: &'a dyn JobUiDelegate,                           // 上書き競合などの UI 委譲先（#446）
-    pub archive_password: Option<&'a ArchivePassword>,       // 暗号化書庫の鍵の預かり所（#1397 / #2187。None は鍵を尋ねない経路）
-    pub transfer_undo: RefCell<Option<TransferUndoInfo>>,    // copy/move が実宛先を書き戻す枠（#560）
-    pub transfer_report: RefCell<Option<TransferReport>>,    // 運ばれなかった項目の記録枠（#1904）
+    pub job_id: JobId,                                       // to carry the job's own JobId in the result notification
+    pub progress: &'a (dyn Fn(ProgressInfo) + Send + Sync),  // progress callback
+    pub cancellation_token: &'a AtomicBool,                  // cancellation token
+    pub ui: &'a dyn JobUiDelegate,                           // UI delegate for overwrite conflicts and the like (#446)
+    pub archive_password: Option<&'a ArchivePassword>,       // custody of the key of an encrypted archive (#1397 / #2187. None is a route that does not ask for a key)
+    pub transfer_undo: RefCell<Option<TransferUndoInfo>>,    // slot where copy/move write back the actual destination (#560)
+    pub transfer_report: RefCell<Option<TransferReport>>,    // slot recording the items that were not carried (#1904)
 }
 ```
 
-`execute()` が対応する `FileSystem` 能力トレイト（`WritableFileSystem` / `CompressibleFileSystem`）を
-呼び出す。`CopyJob` / `MoveJob` は **ネイティブ転送 / ストリーミングの分岐を内部に持ち**、透過的に扱う。
+`execute()` calls the corresponding `FileSystem` capability traits (`WritableFileSystem` /
+`CompressibleFileSystem`). `CopyJob` / `MoveJob` **hold the native-transfer / streaming branching
+inside themselves** and handle it transparently.
 
-### per-item FS とグルーピング（#457 / #1644 / #1757）
+### Per-item FS and grouping (#457 / #1644 / #1757)
 
-`CopyJob` / `MoveJob` / `DeleteJob` は **項目ごとに出所 FS を持つ** 入力 `items: Vec<TransferSource>`
-（`{ path（FS 境界形）, name（表示名）, fs（出所 FS） }`）を受け取る。1 ユーザー操作＝1 ジョブを
-保ったまま、単体/複数、さらに **複数 FS 跨ぎの選択** を統一的に扱える。
+`CopyJob` / `MoveJob` / `DeleteJob` take an input `items: Vec<TransferSource>`, **each item carrying
+its own source FS** (`{ path (FS-boundary form), name (display name), fs (source FS) }`). Keeping one
+user operation = one job, this handles a single item, several items, and even **a selection that
+spans several FSs** in a uniform way.
 
-多 FS の選択を作るのは横断集約一覧（`pinned://` / `tag://{id}`）で、UI 側の解決は
-`FileOperationController::selection_transfer_sources` に閉じている（#1644。詳細は
-[listview.md](../specs/ui/listview.md) の内部 D&D の節）。全項目が同一 FS の呼び出し元
-（通常の一覧・ツリー・`CF_HDROP`）は `TransferSource::all_from` で組み立てる——**入口は 1 つ**で、
-単一 FS 用の別 API は持たない。
+A multi-FS selection is produced by the cross-cutting aggregated lists (`pinned://` / `tag://{id}`),
+and the UI-side resolution is confined to `FileOperationController::selection_transfer_sources`
+(#1644; for details see the section on internal D&D in [listview.md](../specs/ui/listview.md)).
+Callers where all items are on the same FS (a normal list, the tree, `CF_HDROP`) build it with
+`TransferSource::all_from`—**there is one entry point**, and no separate API for a single FS is kept.
 
-`execute()` は items を出所 FS の **インスタンス同一性**（`is_same_filesystem` = `Arc::ptr_eq`）で
-グループ化する。転送は `(出所 FS, 宛先の相対階層)` で切り（`group_transfer_items`。相対階層は
-階層再現コピー #1645）、**削除は出所 FS だけで切る**（`group_by_src_fs`）——削除には宛先が無く、
-したがって「宛先の下に切るサブフォルダー」も無いので、`rel_dir` で割ると同じ FS の項目が意味の
-無い理由で複数グループに分かれる。
+`execute()` groups the items by the **instance identity** of the source FS (`is_same_filesystem` =
+`Arc::ptr_eq`). A transfer is split by `(source FS, relative hierarchy of the destination)`
+(`group_transfer_items`; the relative hierarchy is the hierarchy-reproducing copy, #1645), and **a
+delete is split by the source FS alone** (`group_by_src_fs`)—a delete has no destination and
+therefore no "subfolder to cut under the destination", so dividing by `rel_dir` would split items of
+the same FS into several groups for no meaningful reason.
 
-集中複写 / 集中移動（#1479）は**グループを割らない**——所在をサブフォルダーではなく名前の頭へ
-畳むので、宛先は 1 つのままだからである。畳んだ名前は `TransferSource::dest_name` が項目ごとに
-運び、グループから `(パス列, 表示名列, 宛先名列)` の 3 本へ割って `copy_items` / `move_items` の
-`dest_names` へ渡す。**割る場所は `TransferGroup::split` の 1 か所**にしてある（3 本を別々に
-組むと、片方だけ絞ったときに黙って並びがずれる）。`dest_names` の要素が `None` なら出所の名前の
-まま置く＝従来の転送で、列ごと `None` を渡すのも同じ意味になる。
+Centralized copy / centralized move (#1479) **do not split the groups**—they fold the location into
+the head of the name rather than into a subfolder, so the destination stays one. The folded name is
+carried per item by `TransferSource::dest_name`, and the group splits into three lines
+`(paths, display names, destination names)` and passes them as `dest_names` of `copy_items` /
+`move_items`. **The place where it is split is the single `TransferGroup::split`** (building the
+three lines separately would silently shift the alignment when only one of them is narrowed). If an
+element of `dest_names` is `None`, the item is placed under the source's name = the same as the
+conventional transfer, and passing `None` for the whole column means the same.
 
-集中複写 / 集中移動でマークされたのが**フォルダー**なら、`execute()` は**グループ分けの前**に
-配下全階層を降りて 1 ファイル 1 項目へ展開する（#1984。`job_manager::flatten_descend`）。指示は
-`TransferSource::descend`（`Descend::Flatten { separator }` / `Descend::Lift`）で項目ごとに運び、
-載せるのは `apply_placement` の 1 か所——ディレクトリの項目にだけ載る。
+When what is marked in a centralized copy / centralized move is a **folder**, `execute()` descends
+through all levels beneath it **before the grouping** and expands it into one item per file (#1984;
+`job_manager::flatten_descend`). The instruction is carried per item by `TransferSource::descend`
+(`Descend::Flatten { separator }` / `Descend::Lift`), and the only place that sets it is
+`apply_placement`—it goes only on directory items.
 
-「フォルダーの中身を引き上げ」（#1439）も同じ入口（`expand_descended` → `Descend::Lift` は
-`expand_lifted`）で展開する。`Descend::Flatten` との違いは 3 つ——**1 段だけ降りる**（配下全階層は
-降りない）、**名前を畳まない**（`dest_name` は付けない）、**サブフォルダーは階層ごと 1 項目**
-（`Flatten` はファイルへ展開するがサブフォルダー自身は項目にしない）。器は深さ 0 の
-`OpenedSource` としてだけ持ち帰る——直下の子は展開しないので、これより深い `OpenedSource` は
-積まない。器と同名の子（名前の比較は出所 FS の `name_equivalence`）と、実体がフォルダーで
-なくなっていた項目はどちらも運ばず `unfinished` へ載る。
+"Lift the contents of the folder" (#1439) is expanded through the same entry point
+(`expand_descended` → `expand_lifted` for `Descend::Lift`). It differs from `Descend::Flatten` in
+three ways—it **descends one level only** (not all levels beneath), it **does not fold the name**
+(no `dest_name` is set), and a **subfolder goes as one item with its whole hierarchy** (`Flatten`
+expands into files but does not make the subfolder itself an item). The container is carried back
+only as an `OpenedSource` of depth 0—direct children are not expanded, so no `OpenedSource` deeper
+than this is pushed. A child with the same name as the container (names are compared with the source
+FS's `name_equivalence`), and an item whose entity is no longer a folder, are both not carried and
+land in `unfinished`.
 
-**降りるのを `copy_one_item` の中に書けない**のが位置の理由である。ローカル同士のネイティブ転送
-（`copy_items_partial` ＝ `IFileOperation`）はトップレベル項目のままシェルへ渡るので、器を作らず
-配下を撒く判断がその内側には届かない。逆に入口で展開してしまえば、以降の項目は**すべてファイル**
-になり、畳んだ名前は #1479 が両経路へ通してある `dest_name` にそのまま乗る——ネイティブ /
-ストリーミングのどちらも 1 行も変えずに済む。
+**The descent cannot be written inside `copy_one_item`**, and that is the reason for its position. A
+native transfer between local locations (`copy_items_partial` = `IFileOperation`) goes to the shell
+with the items still top-level, so the decision to scatter the contents without making a container
+does not reach inside it. Conversely, if it is expanded at the entrance, all items after that are
+**files**, and the folded name rides as it is on the `dest_name` that #1479 passed through both
+routes—without changing a single line in either native or streaming.
 
-降下で決めてあることは 5 つ。
+Five things are settled about the descent.
 
-- **起点はマークしたフォルダーの親**（＝一覧の起点）。フォルダー自身の名前が畳んだ名前の頭に
-  残るので、`img/a/x.png` と `doc/a/x.png` を同時にマークしても宛先で衝突しない。
-- **サブフォルダー自身は項目にしない。** 集めるのはファイルなので、空のフォルダーは宛先に
-  現れない。起点より下の reparse point には降りない（#1516）。
-- **空になった出所フォルダーは、移動では消す**（#2029）。`delete_items` は空でなくても消すので
-  使えない。原語は `WritableFileSystem::remove_empty_dir`——**空でなければ必ず失敗する**削除で、
-  「空か」を先に列挙して確かめてから再帰削除を呼ぶ形は禁止（確認と削除の間に競争が入り、列挙が
-  返さなかった子・方針どおりスキップした子・運べなかった子が残っていても消える）。ローカルの
-  シェル経路が `remove_emptied_sources`（PR#1909）で `std::fs::remove_dir` に乗っていたのと同じ
-  規約を FS 非依存の層へ持ち上げた形。**持たない FS は既定実装で何もしない**（消せないことは
-  失うことではない。どの FS が持つかは `filesystem_requirements.md` §3.4）。展開
-  （`expand_descended`）が開いたフォルダーを `OpenedSource`（起点＝深さ 0）として持ち帰り、
-  `MoveJob` が運び終えたあとに**深い順**で試す——親を先に試すとまだ子フォルダーが残っていて
-  必ず失敗する。深さを `path.components()` で数えないのは、フラット id の FS では 1 セグメント
-  しか無いため。空でないフォルダーは原語が失敗するので残り、それは警告にしない。**対象にしない
-  もの**: 列挙に失敗したフォルダー（返さなかった子が居るかもしれない）・起点が reparse point
-  （`remove_dir` はジャンクションをリンク先が空でなくても消す）。copy では出所が残るのが正しいので
-  呼ばず、中断した move も呼ばない（利用者が止めたのだからクラウドへ往復を足さない）。失敗した
-  転送では呼ぶ（運べた子のぶんだけ空になった殻を残さない）。
-- **降下した move も可逆**（#2030 / #2033）。`OperationRecord::Move` が `undo_placements`（宛先
-  パス → 戻し先の相対階層と元の名前）を持ち、Undo の戻し転送がそれを `TransferSource::rel_dir` /
-  `dest_name` に載せる。`ensure_dest_subdir` が中間フォルダーを作るので、転送の仕組みは
-  1 行も変えていない。判断は投入側から記録側へ移った——投入側は降下の有無に関わらず
-  `selection_src_parent` をそのまま渡し、記録側（`build_transfer_record` /
-  `build_partial_transfer_record`）が `PendingTransfer::descended` を見て組む。
-- **材料は綴りではなく実名**（#2033）。展開（`expand_descended`）は降りる過程で「その枝の実名
-  セグメント列」と「ファイルの実名」を持っているので、それを `DescendedPlacement` として
-  `TransferUndoInfo::descended_placements`（キーは出所パス）へ積み、記録側は境界パスの綴りを
-  一度も読まない。#2030 は実績パスを `strip_prefix` で割っていたが、それが成立するのは境界形の
-  セグメントが復号済み実名である FS だけで、フラット id のクラウド（`gdrive://{id}` /
-  `box://{id}`。親子に包含関係が無く割れない）と https:// URL のクラウド（SharePoint /
-  OneDrive / Dropbox。割れはするがパーセントエンコード済みで実名でない）が非可逆のまま残って
-  いた。後者はとくに危うく、`Photo%20Album` を実名として受け取った `create_dir` が**その綴りの
-  フォルダーを作って成功を返す**——「戻せない」より悪い。実名を運ぶ形にしたことで両方が同じ
-  経路に乗る。**それでも導けなければ非可逆**（`Opaque`）で、判断は `origin_of` の 1 か所
-  ——一覧が所在を載せている項目（戻し先からの相対を組む材料が無い）と、1 段の子として解釈
-  できない綴りが混ざる場合。
-- **copy も同じ配置を積む**（#2033）。copy の Undo は生成した宛先をごみ箱送りするだけなので
-  戻し先は要らないが、**Redo は前向きの配置を要る**——投入時の配置のキーは展開前のフォルダーで、
-  展開後のファイルでは引けないため、無いと Redo だけが宛先直下へ元の名前で落ちる。
+- **The origin is the parent of the marked folder** (= the origin of the list). The folder's own
+  name remains at the head of the folded name, so marking `img/a/x.png` and `doc/a/x.png` at the
+  same time does not collide at the destination.
+- **The subfolder itself does not become an item.** What is collected is files, so an empty folder
+  does not appear at the destination. Reparse points below the origin are not descended into (#1516).
+- **A source folder that has become empty is removed by a move** (#2029). `delete_items` is not
+  usable because it removes even a non-empty folder. The primitive is
+  `WritableFileSystem::remove_empty_dir`—a deletion that **always fails if the folder is not
+  empty**, and the form that first enumerates to check "is it empty?" and then calls a recursive
+  delete is forbidden (a race enters between the check and the delete, and the folder is removed
+  even if a child the enumeration did not return, a child skipped by policy, or a child that could
+  not be carried remains). It lifts, into the FS-independent layer, the same convention by which the
+  local shell route relied on `std::fs::remove_dir` in `remove_emptied_sources` (PR#1909). **An FS
+  that does not have it does nothing in the default implementation** (being unable to remove is not
+  a loss. Which FSs have it: `filesystem_requirements.md` §3.4). The expansion (`expand_descended`)
+  carries back the folders it opened as `OpenedSource` (origin = depth 0), and `MoveJob` tries them
+  in **deepest-first order** after it finishes carrying—trying the parent first would always fail
+  because child folders still remain. The depth is not counted with `path.components()` because an
+  FS with flat ids has only one segment. A non-empty folder fails the primitive and so remains, and
+  that is not made a warning. **What is not a target**: a folder whose enumeration failed (there may
+  be a child that was not returned) and an origin that is a reparse point (`remove_dir` removes a
+  junction even when its link target is not empty). A copy does not call it because it is right for
+  the source to remain, and an interrupted move does not call it either (the user stopped it, so a
+  round trip to the cloud is not added). A failed transfer does call it (so that it does not leave a
+  shell emptied only by the children that could be carried).
+- **A move that descended is also reversible** (#2030 / #2033). `OperationRecord::Move` holds
+  `undo_placements` (destination path → the relative hierarchy of the restore destination and the
+  original name), and the restoring transfer of an Undo puts it on `TransferSource::rel_dir` /
+  `dest_name`. `ensure_dest_subdir` creates the intermediate folders, so not a single line of the
+  transfer mechanism was changed. The decision moved from the submitting side to the recording
+  side—the submitting side passes `selection_src_parent` as it is whether or not a descent took
+  place, and the recording side (`build_transfer_record` / `build_partial_transfer_record`) builds it
+  by looking at `PendingTransfer::descended`.
+- **The material is the real name, not the spelling** (#2033). The expansion (`expand_descended`)
+  holds, in the course of descending, "the sequence of real-name segments of that branch" and "the
+  real name of the file", so it pushes them as a `DescendedPlacement` into
+  `TransferUndoInfo::descended_placements` (keyed by source path), and the recording side never
+  reads the spelling of the boundary path. #2030 split the result path with `strip_prefix`, but that
+  holds only for an FS whose boundary-form segments are decoded real names; flat-id clouds
+  (`gdrive://{id}` / `box://{id}`, where parent and child have no containment relation and cannot be
+  split) and https:// URL clouds (SharePoint / OneDrive / Dropbox, which can be split but are
+  percent-encoded and are not real names) remained irreversible. The latter was especially
+  dangerous: a `create_dir` that received `Photo%20Album` as a real name **creates a folder with
+  that spelling and returns success**—worse than "cannot be undone". Carrying the real name puts
+  both on the same route. **If it still cannot be derived, it is irreversible** (`Opaque`), and the
+  decision is in the single place `origin_of`—when items whose location the list carries (there is
+  no material to build the relative path from the restore destination) are mixed with spellings that
+  cannot be interpreted as a one-level child.
+- **A copy pushes the same placement** (#2033). The Undo of a copy merely sends the created
+  destination to the Recycle Bin, so it needs no restore destination, but **a Redo needs the forward
+  placement**—the key of the placement at submission is the folder before expansion and cannot be
+  looked up with the files after expansion, so without it only the Redo would drop the items
+  directly under the destination under their original names.
 
-進捗の分母は展開後に確定するので、`cross_fs_copy_items` の `total_items` は**真のファイル数**に
-なる（#904 / #1234）。列挙中は `processed_items` が 0 のままの通知を間引いて出す——進捗ダイアログ
-は `processed_items > 0` になるまで現れないので、分母だけが先に届く。列挙はジョブスレッドで走り、
-1 項目ごとに中断を見る（クラウドでは列挙自体が遅い。#445）。
+The denominator of the progress is fixed after the expansion, so `total_items` of
+`cross_fs_copy_items` becomes the **true number of files** (#904 / #1234). During enumeration,
+notifications whose `processed_items` is still 0 are thinned out when emitted—the progress dialog
+does not appear until `processed_items > 0`, so only the denominator arrives first. The enumeration
+runs on the job thread and checks for interruption on every item (on the cloud the enumeration itself
+is slow. #445).
 
-**画面に出ている間の分母がこの値とは限らない。** 実測（#1984 の実機検証。100 ファイルを
-ローカル → ローカルへ）では、件数バーの上限が `0 → 64 → 100 → 66 → 6600` と動いた。
+**The denominator while it is on the screen is not necessarily this value.** According to
+measurement (the in-app verification of #1984; 100 files, local → local), the upper limit of the
+count bar moved as `0 → 64 → 100 → 66 → 6600`.
 
-- `64` は列挙中の中間通知（`PROGRESS_EVERY`）、`100` が展開後の確定値。どちらも
-  ダイアログが**まだ非可視**の間の値である。
-- `66` / `6600` は転送が始まってからの値で、ネイティブ経路（`IFileOperation`）の
-  `progress_sink` が**作業単位**を `total_items` に載せるため（2 MiB / 32 KiB = 64、
-  100 件で 6600）。#904 / #1234 の既存仕様で、降下集約が持ち込んだものではない。
-- さらに、`FileOperationWindowsNotifier::notify_progress` のジョブ単位 100ms スロットルが
-  `collecting(64)` 直後の `collecting(100)` を捨てることがある（列挙が 100ms 未満で終わり、
-  かつ 64 件を超える木で起きる）。捨てられても害は無い——その値が使われるのはダイアログの
-  生成時だけで、可視になる前に転送側の通知が上書きするからである。
+- `64` is the intermediate notification during enumeration (`PROGRESS_EVERY`), and `100` is the fixed
+  value after expansion. Both are values during the time the dialog is **still invisible**.
+- `66` / `6600` are values after the transfer has started, because the `progress_sink` of the native
+  route (`IFileOperation`) puts the **unit of work** in `total_items` (2 MiB / 32 KiB = 64, and 6600
+  for 100 items). This is the existing specification of #904 / #1234 and was not introduced by the
+  descent aggregation.
+- Furthermore, the per-job 100 ms throttle of `FileOperationWindowsNotifier::notify_progress` can
+  discard the `collecting(100)` immediately after `collecting(64)` (this happens in a tree whose
+  enumeration finishes in under 100 ms and that has more than 64 items). Being discarded does no harm—
+  that value is used only when the dialog is created, and the notification from the transfer side
+  overwrites it before the dialog becomes visible.
 
-つまり**確定した分母を利用者が見るのは、ネイティブ経路を通らない転送（FS 跨ぎ）だけ**である。
+In other words, **the user sees the fixed denominator only in a transfer that does not pass through
+the native route (across FSs)**.
 
-`DeleteJob` はグループごとに `delete_items_partial` / `delete_items_permanently_partial` を
-呼ぶ。**途中で失敗しても、そこまでの実績を `?` の前に `transfer_undo` へ書く**（#1720 の型）。
-これを書かないと、実体が消えているのに履歴へ何も載らず、直後の `Z` が一つ前の無関係な操作を
-取り消す。
+`DeleteJob` calls `delete_items_partial` / `delete_items_permanently_partial` for each group.
+**Even on a failure midway, it writes the results up to that point into `transfer_undo` before the
+`?`** (the pattern of #1720). Without this, the entities are gone but nothing goes into the history,
+and the immediately following `Z` undoes the unrelated previous operation.
 
-**`Result` は「成功」と「実績」を同じ枠に載せている。** `delete_items` は「`Ok` なら全件」の
-契約なので、**グループ内の部分失敗を表せない**——2 件のうち 1 件がロックで残ると `Err` になり、
-ごみ箱へ入った 1 件が戻り値から消える。実績を別の枠（`DeleteOutcome`）で返す `*_partial` を
-呼ぶのはそのため（#1764。`copy_items_partial` / #1720 と同型）。既定実装が `delete_items` へ
-委譲するので、部分成功を返せる FS だけが override すればよい。
+**`Result` puts "success" and "results" in the same slot.** `delete_items` has the contract "if `Ok`,
+all of the items", so it **cannot express a partial failure within a group**—if one of two items
+remains because of a lock, it becomes `Err` and the one item that went into the Recycle Bin
+disappears from the return value. That is why it calls the `*_partial` variants, which return the
+results in a separate slot (`DeleteOutcome`) (#1764; the same type as `copy_items_partial` / #1720).
+The default implementation delegates to `delete_items`, so only an FS that can return a partial
+success needs to override it.
 
-`TransferUndoInfo` の主な枠は役割が違う（実体は 14 フィールド前後で、ここは削除の判断に関わるものを挙げる。
-網羅は `TransferUndoInfo` の定義を正典とする）。
+The main slots of `TransferUndoInfo` have different roles (the actual struct has about 14 fields,
+and the ones listed here are those that bear on the delete decision. The authority for completeness
+is the definition of `TransferUndoInfo`).
 
-| 枠 | 意味 |
+| Slot | Meaning |
 | --- | --- |
-| `items` | **復元の材料**（捕捉した `(元パス, ごみ箱内パス)`） |
-| `deleted_paths` | **消えたものの同一性**（材料を持たない FS でも埋まる） |
-| `deleted_src_fs` | `deleted_paths` の各項目の**出所 FS**（同順・同数。#2073） |
-| `changed_any` | **実体が 1 件以上動いたか**（同一性を名指しできない実変更でも真。復元も使う） |
-| `clean` | **出所 FS が 1 つか**（削除では取りこぼしを表さない） |
+| `items` | **The material for restoring** (captured `(original path, path in the Recycle Bin)`) |
+| `deleted_paths` | **The identity of what disappeared** (filled even on an FS that holds no material) |
+| `deleted_src_fs` | The **source FS** of each item in `deleted_paths` (same order and count. #2073) |
+| `changed_any` | **Whether one or more entities moved** (true even for a real change whose identity cannot be named. Restore uses it too) |
+| `clean` | **Whether the source FS is one** (a delete does not express missed items with it) |
 
-**「消えたか」を `items` の件数で測ってはいけない。** 材料を持たない削除が 2 種類ある——恒久
-削除はごみ箱内パスがそもそも生まれず、捕捉非対応の FS（クラウド等）は削除に成功しても
-`delete_items` が `Ok(Vec::new())` を返す。件数で見ると、どちらも「何も起きなかった」と読める。
+**Do not measure "did it disappear?" by the count of `items`.** There are two kinds of deletion that
+hold no material—a permanent deletion never produces a path in the Recycle Bin in the first place,
+and on an FS that does not support capture (the cloud and the like), `delete_items` returns
+`Ok(Vec::new())` even when the deletion succeeded. Judged by count, both read as "nothing happened".
 
-**`deleted_src_fs` は `deleted_paths` を FS 跨ぎで区別するための列**（#2073）。境界パスは FS を
-持たないので、横断集約一覧から別の接続先の同じパス（`/home/a.txt`）を同時に消すと、パスだけでは
-どちらが消えたか言えない。ジョブは出所 FS ごとに束ねて削除しているので、そのグループの FS を
-`deleted_paths.extend` と同じ場所で同数だけ伸ばす。読むのはタグ追従（`TagFollowPlan::Forget`）
-だけで、履歴は複数 FS の削除を `Opaque` に倒す。
+**`deleted_src_fs` is the column that tells the entries of `deleted_paths` apart across FSs** (#2073).
+A boundary path has no FS, so when the same path (`/home/a.txt`) on different connection targets is
+deleted at once from a cross-cutting aggregated list, the path alone cannot say which one
+disappeared. The job bundles and deletes per source FS, so it extends the FS of that group by the
+same count at the same place as `deleted_paths.extend`. Only the tag follow-up
+(`TagFollowPlan::Forget`) reads it, and the history falls a multi-FS delete back to `Opaque`.
 
-**`deleted_paths` と `changed_any` を兼ねてもいけない。** `deleted_paths` は消費者（履歴の
-絞り込み・タグ追従）が「この項目に触ってよい」と読む枠なので**控えめ**でなければならない
-——実際には残っている項目を載せると、実在するファイルのタグが黙って消える。`changed_any` は
-「履歴を飛び越えさせない」ための枠なので**強気**でなければならない——名指しできないだけで
-実体が失われていることがある（S3 でフォルダーの配下キーだけ消えた／`Advise` が通らず捕捉が
-1 件も立たなかった）。`changed_any == true && deleted_paths.is_empty()` は正常な状態である。
+**`deleted_paths` and `changed_any` must not be merged either.** `deleted_paths` is the slot that
+consumers (narrowing of the history, tag follow-up) read as "this item may be touched", so it must be
+**conservative**—listing an item that actually remains would silently erase the tags of a file that
+exists. `changed_any` is the slot that exists "so that the history is not jumped over", so it must
+be **assertive**—an entity can have been lost merely without being nameable (on S3 only the keys
+under a folder were removed / `Advise` did not go through and not a single capture was raised).
+`changed_any == true && deleted_paths.is_empty()` is a normal state.
 
-`changed_any` に削除固有の名前を付けないのは、**印を要する操作が 2 つある**から（#1784）。
-ごみ箱からの復元（`RestoreAllItemsJob`）も同じ枠へ実績を載せる——あちらは逆に、`Result` の
-成功が実変更の代理にならない（空のごみ箱でも実行でき、`undelete` はキャンセルでも `Ok` を
-返す）ので、印だけが判定材料になる。判定規則は `UndoController::has_mutation_evidence`。
+`changed_any` is not given a name specific to deletion because **two operations need the mark**
+(#1784). Restoring from the Recycle Bin (`RestoreAllItemsJob`) also puts its results in the same
+slot—for it, conversely, the success of `Result` is no proxy for an actual change (it can run on an
+empty Recycle Bin, and `undelete` returns `Ok` even on a cancel), so the mark is the only material
+for the decision. The decision rule is `UndoController::has_mutation_evidence`.
 
-取りこぼしを `clean` で畳まないのは、履歴が**実際に消えた分だけ**を記録する形だから
-（`build_delete_record`。[undo_redo.md](undo_redo.md) の「記録するのは『実際に消えた分』だけ」）。
-`clean` に残したのは出所 FS の本数だけで、複数なら全件捕捉できても可逆レコードには載せられない
-——逆操作も再削除も単一 FS へ投げる形だから（投入側の `PendingDelete::from_sources` と二重に
-倒してある）。
+Missed items are not folded into `clean` because the history is a form that records **only what
+actually disappeared** (`build_delete_record`; [undo_redo.md](undo_redo.md), "What is recorded is
+only 'what actually disappeared'"). What remains in `clean` is only the number of source FSs, and
+with more than one, even if all items were captured they cannot be put in a reversible record—both
+the reverse operation and the re-delete are thrown at a single FS (it is doubly guarded together
+with `PendingDelete::from_sources` on the submitting side).
 
-### 削除ジョブと仮想ごみ箱（#1434）
+### Delete jobs and the Virtual Trash (#1434)
 
-通常削除（`permanent == false`）の `DeleteJob` は、`virtual_trash: Option<VirtualTrashPolicy>` が
-`Some` のとき、各グループの項目を `split_virtual` で次の 2 つに分ける。
+When `virtual_trash: Option<VirtualTrashPolicy>` is `Some`, a `DeleteJob` for a normal delete
+(`permanent == false`) splits the items of each group into the following two with `split_virtual`.
 
-1. **仮想ごみ箱へ退避する分** — `WritableFileSystem::supports_virtual_trash(path)` が真で、
-   退避フォルダーの配下ではない項目（配下を退避すると自分自身へ入れ子になる）。
-2. **従来どおり消す分** — それ以外。シェルのごみ箱送り、または FS の恒久削除。
+1. **The part set aside into the Virtual Trash** — items for which
+   `WritableFileSystem::supports_virtual_trash(path)` is true and that are not under the set-aside
+   folder (setting aside what is under it would nest it into itself).
+2. **The part deleted as before** — everything else. Sending to the shell's Recycle Bin, or the FS's
+   permanent deletion.
 
-退避する分は `trash_into_virtual`（`virtual_trash_jobs.rs`）が次の順で進める。
+`trash_into_virtual` (`virtual_trash_jobs.rs`) proceeds with the part to be set aside in this order.
 
-1. **サイズ測定** — 動かす前に合計を測り、`max_bytes` を超えれば `AppError::VirtualTrashTooLarge`
-   で**何もせず**返す。測れなかったときも同じ。
-2. **期限切れの掃除** — 名前が器の形のものだけ恒久削除する。失敗は削除を止めない（ログのみ）。
-3. **器とマニフェスト** — `<root>\<YYYYMMDD-HHMMSS-xxxxxxxx>\` を作り、`manifest.toml` を書く。
-4. **移動ジョブの再利用** — 元の親ごとの番号を `rel_dir` として `MoveJob` に渡す。部分失敗・照合・
-   出所が残った項目の扱いは移動と同じ規約に乗る。
-5. **実績の読み替え** — 移動の実績のうち「出所が消えたもの」だけを退避扱い
-   （`TransferUndoInfo::virtual_trashed` / `virtual_trash_fs`）にし、`deleted_paths` と
-   `changed_any` にも載せる。出所を消せなかった**ファイル**の退避先の複製は消す（1 回の削除の
-   成否で、出所は無傷）。**フォルダー**は消さない——接続型の再帰削除は子を順に消し、途中で止まると
-   トップレベルが残る（`retained`）が、配下の無変更は保証されない。複製は消えた子の唯一のコピー
-   なので器ごと残し、記録には載せずに `outcome.partial`（実変更の印）だけを立てる。1 件も退避
-   できず部分削除も無ければ器ごと消す。
+1. **Size measurement** — it measures the total before moving anything, and if it exceeds
+   `max_bytes` it returns `AppError::VirtualTrashTooLarge` **without doing anything**. The same when
+   it could not measure.
+2. **Sweeping the expired** — it permanently deletes only those whose name has the form of a
+   container. A failure does not stop the delete (log only).
+3. **The container and the manifest** — it creates `<root>\<YYYYMMDD-HHMMSS-xxxxxxxx>\` and writes
+   `manifest.toml`.
+4. **Reusing the move job** — it passes the per-original-parent number to `MoveJob` as `rel_dir`. The
+   handling of partial failure, reconciliation and items whose source remained follows the same
+   convention as a move.
+5. **Rereading the results** — of the move's results, only "those whose source disappeared" are
+   treated as set aside (`TransferUndoInfo::virtual_trashed` / `virtual_trash_fs`), and they are also
+   put in `deleted_paths` and `changed_any`. For a **file** whose source could not be removed, the
+   duplicate at the set-aside destination is removed (the success or failure of a single deletion;
+   the source is intact). A **folder** is not removed—a recursive delete on a connection file system
+   removes the children in order, and if it stops midway the top level remains (`retained`), but no
+   change beneath it is guaranteed. The duplicate is the only copy of the children that were removed,
+   so it is kept together with its container, not put in the record, and only `outcome.partial` (the
+   mark of an actual change) is raised. If not a single item could be set aside and there was no
+   partial deletion either, the container is removed with it.
 
-グループの先頭で退避を処理し、失敗なら `?` で抜ける——実績は抜ける前に書く規約のとおり。
-恒久削除（`permanent`）には効かない。
+The set-aside is handled at the head of the group, and on failure it exits with `?`—as in the
+convention of writing the results before exiting. It has no effect on permanent deletion
+(`permanent`).
 
-#### manifest・一覧・完全削除・復元画面からの戻し（#2714）
+#### The manifest, the list, permanent deletion, and restoring from the restore screen (#2714)
 
-- **manifest の元の場所** — 各項目に `location`（`FileSystem::item_location` が返す正規 URL。再起動後も
-  同じ FS へ解決できる。Local / SFTP・FTP / WebDAV / S3 が実装）と `partial`（出所の削除が途中で止まった
-  フォルダー。退避後に manifest を書き直す）を書く。これらの無い旧形式は、`restore_target` が
-  ローカルの絶対パスだけ補い、それ以外は戻し先なし（戻せない）になる。
-- **一覧** — `application::virtual_trash_catalog::list_entries` が退避ルート直下の**退避単位の形の名前だけ**
-  を新しい順に読む（利用者が置いた物は出さない）。実体の残る項目だけを返し、読めない manifest の単位は
-  `unreadable` にする。
-- **完全削除** — `DiscardVirtualTrashJob`（`file_op::DISCARD_VIRTUAL_TRASH`）。対象がルート外・ルート自身
-  でないかを**先に全件検査し、1 件でも違反があれば何も消さない**。消した結果、空になった退避単位は
-  片付ける。
-- **復元画面の戻し** — 既存の `RestoreVirtualTrashJob` を**退避単位ごとに 1 本**投入する。元の FS は
-  manifest の場所からアクティブペインのナビゲーターで引き当て、引き当てられない単位は投入しない。
+- **The original location in the manifest** — each item gets a `location` (the canonical URL that
+  `FileSystem::item_location` returns; it can be resolved to the same FS even after a restart;
+  implemented by Local / SFTP·FTP / WebDAV / S3) and a `partial` (a folder whose source deletion
+  stopped midway; the manifest is rewritten after the set-aside). For an old format without these,
+  `restore_target` supplements only a local absolute path, and otherwise there is no restore
+  destination (it cannot be restored).
+- **The list** — `application::virtual_trash_catalog::list_entries` reads **only the names shaped
+  like a set-aside unit** directly under the set-aside root, newest first (things the user placed
+  there are not shown). It returns only items whose entity remains, and marks a unit whose manifest
+  cannot be read as `unreadable`.
+- **Permanent deletion** — `DiscardVirtualTrashJob` (`file_op::DISCARD_VIRTUAL_TRASH`). It **first
+  checks all targets for being outside the root or the root itself, and if even one violates it
+  deletes nothing**. A set-aside unit that became empty as a result is cleaned up.
+- **Restoring from the restore screen** — it submits the existing `RestoreVirtualTrashJob`, **one per
+  set-aside unit**. The original FS is looked up from the manifest's location with the navigator of
+  the active pane, and a unit that cannot be looked up is not submitted.
 
-**退避するのは利用者が削除として選んだ操作だけ**である。`DeleteJob` の `virtual_trash` は
-既定で `None` で、方針を載せるのは `JobManager::request_delete_items_to_virtual_trash` だけ——
-呼ぶのは一覧・ツリーの削除（`FileOperationController::submit_delete` に `virtual_trash = true` を
-渡す経路。条件付き削除を含む）と、退避した削除のやり直し（`Y`）。`request_delete_items` は
-方針を載せない。これを使う次の経路は退避しない。
+**What is set aside is only the operation the user chose as a delete.** The `virtual_trash` of
+`DeleteJob` is `None` by default, and the only thing that sets the policy is
+`JobManager::request_delete_items_to_virtual_trash`—the callers are the delete from the list and the
+tree (the route that passes `virtual_trash = true` to `FileOperationController::submit_delete`,
+including the conditional delete) and the redo of a set-aside delete (`Y`).
+`request_delete_items` does not set a policy. The following routes that use it do not set aside.
 
-- **Undo の生成物の削除**（コピー・作成・複製・一括作成・ショートカットの取り消し）——退避すると
-  上限で取り消しそのものが止まり（NAS へ 3 GiB コピーして `Z`）、上限以下でも取り消すたびに
-  生成物の複製が退避フォルダーへ溜まる。
-- **外部への移動の出所削除**（`submit_virtual_move_delete`, #597）——中身は移動先へ運び終えて
-  いるので、退避すると転送量が倍になり、上限で移動が「コピーだけ」に終わる。
+- **Deleting what an Undo generated** (undoing a copy, create, duplicate, bulk create, or
+  shortcut)—setting aside would stop the undo itself at the limit (copy 3 GiB to a NAS and press
+  `Z`), and even below the limit a duplicate of the generated product would pile up in the
+  set-aside folder every time something is undone.
+- **Deleting the source of a move to the outside** (`submit_virtual_move_delete`, #597)—the content
+  has already been carried to the destination, so setting aside would double the transfer volume and
+  the move would end as "copy only" at the limit.
 
-`DeleteJob` を通らず、FS の削除（`delete_items` / `delete_items_partial`）を直接呼ぶ次の経路も
-退避しない。
+The following routes, which do not pass through `DeleteJob` and call the FS's delete
+(`delete_items` / `delete_items_partial`) directly, do not set aside either.
 
-- **移動の出所削除** — 運んだ先に中身があるので、出所の複製を退避しても意味がない（移動の
-  Undo も宛先側で行う）。
-- **リンクの Undo** — 作ったリンクを消すだけで、中身は別の場所にある。
-- **フォルダー同期の適用・ファイル分割** — ジョブ内部の後始末（同期の削除計画の適用・分割や
-  結合の途中失敗で出た生成物の片付け。`file_split.rs`）であり、利用者が削除として選んだ
-  ものではない。
+- **Deleting the source of a move** — the content is at the place carried to, so there is no point in
+  setting aside a duplicate of the source (the Undo of a move is also done on the destination side).
+- **The Undo of a link** — it only removes the link that was made; the content is in another place.
+- **Applying a folder sync and splitting a file** — internal cleanup of a job (applying the delete plan
+  of a sync, and clearing the products left by a failure midway in a split or join; `file_split.rs`),
+  not something the user chose as a delete.
 
-上限（`max_bytes`）は**出所 FS のグループごと**に測る。横断集約一覧で複数の FS を同時に消すと、
-前のグループが退避されたあとで後ろのグループだけが上限で止まりうる（グループごとに実績を
-書く削除ジョブの規約どおり、止まる前に退避した分は記録に載る）。
+The limit (`max_bytes`) is measured **per group of the source FS**. When several FSs are deleted at
+once from a cross-cutting aggregated list, after the earlier group has been set aside only the later
+group can stop at the limit (as in the convention of the delete job that writes results per group,
+what was set aside before the stop goes into the record).
 
-転送（`CopyJob` / `MoveJob`）はグループ単位で次のいずれかへ振り分ける。
+A transfer (`CopyJob` / `MoveJob`) is dispatched, per group, to one of the following.
 
-- ネイティブ転送: グループの出所 FS が宛先と **同一インスタンス** かつ
-  `WritableFileSystem::supports_native_transfer()`（既定 `true`）のとき、ネイティブの
-  `copy_items` / `move_items` を一括使用。`MoveJob` のネイティブグループはアトミック移動（コピー＋削除不要）。
-  この経路は `cross_fs_copy_items` を通らないため、**衝突解決は FS 側の責務**になる（下記参照）。
-- ストリーミング: 異 FS／別アカウントの同種クラウド／ネイティブ転送非対応の同一 FS は
-  `cross_fs_copy_items`（ストリームコピー＋競合解決）へフォールバック。`MoveJob` のストリーミング
-  グループは「コピー → コピー成功項目のみ削除」で実現する。
-  - インスタンス同一性で判定するため、別アカウントの同種クラウド（例: 個人 OneDrive ＋ 職場 OneDrive）が
-    誤って「同一 FS」と判定され、別アカウント間でサーバーサイド copy を試みることはない（#456）。
-  - **委譲ラッパーは同一性を答える前に剥がす**（#1763）。`FileSystem::delegation_base` を名乗る FS
-    ——検索結果の `SearchFileSystem`——は `as_writable` / `as_shell_actionable` / `as_web_openable` を
-    基底 FS へそのまま流すので、実際に `copy_items` を実行するのは基底である。ラッパー自身の番地で
-    答えると基底がまったく同じでも「別の FS」になり、ローカル→ローカルの転送までストリーミング経路を
-    通っていた。剥がすのは委譲の層だけで、剥がした後の基底どうしには上の規約がそのまま効く
-    （ごみ箱基点の検索は `ShellFileSystem`、クラウド基点は各クラウド FS のままである）。
-  - **宛先に実体を作るのは `open_read` に成功してから**（#1878）。フラット id の FS
-    （`requires_create_before_write()` が真＝Box / Google Drive）は `open_write` に実 id が要るので
-    書き込み先を `create_file` で先に作るが、それを `open_read` より前に置くと、**出所を読めなかった
-    ときに名前まで正しい 0 バイトの器だけが宛先に残る**——利用者からは「コピーできたが中身が空」に
-    見え、失敗したことすら伝わらない。到達性は `open_read` が失敗しうる組み合わせすべて
-    （Google Drive の**書き出しに対応しない**ネイティブ形式 #1868 / Box の `web_link` #1864 /
-    通信断・クォータ超過。#1874 で書き出せるようになった種別はここを通らず `open_export` を通る）。
-    `copy_one_item` は書き込み先の**決定**（衝突解決・別名採番）と**実体化**を `PlannedWriteTarget`
-    で分け、実体化だけを `open_read` の後ろへ置いている。**失敗後に消す形は採らない**——転送は
-    自動ロールバックせず部分結果を残す方針（#544 / PR#575）なので、そもそも作らない側に寄せる。
-    - FS 側の遅延をやめる（#1864）だけでは閉じない。あれは `open_read` の**戻り値**で失敗を
-      表面化させたもので、`create_file` がその手前にある限り器はできる。**FS の契約とジョブの
-      順序は対で初めて成立する。**
-  - **同じインスタンスの中で運ぶとき、出所を読み切ってから宛先を開く FS がある**（#2796）。
-    `WritableFileSystem::needs_source_closed_before_write()`（既定 `false`）が真で、出所と宛先が
-    同一インスタンス（`is_same_filesystem`）なら、`copy_one_item` は `open_read` の直後に出所を
-    一時ファイル（`application/source_spool.rs` の `spool_source`）へ読み切って読み取りを閉じ、それから
-    `create_file` / `open_write` へ進む。サイズヒントは読み切った実長。WPD は 1 台への要求を
-    1 本ずつしか受けず、ダウンロードを開いたままの書き込み開始・改名（上書きの退避）を
-    `ERROR_BUSY` で拒むため（[WPD 仕様](../specs/filesystem/wpd.md) §10）。進捗は 1 本のバーで、
-    分母を実長の 2 倍にして前半を読み切り・後半を書き込みに充てる。別インスタンスへの転送は
-    従来どおり読みながら書く。分割・結合（`file_split.rs`）も同じ判定で、分割は出所を、結合は全パートを
-    1 本の一時ファイルへ読み切ってから書き込みを開き、実際に書く長さを申告する（#2800）。
-  - **同じ保存先の中で、衝突の相手が出所そのものなら尋ねずに Skip にする**（#2796 / #2801）。
-    `copy_one_item` は、出所と宛先が同じ保存先（`is_same_store`）で、既存の `canonicalize_path` が
-    出所と一致する項目を、競合を尋ねる前に（［上書き］／［両方残す］の答えや無人モードの方針より先に）
-    Skip へ倒す（スキップ一覧に載る）。［両方残す］まで止めるのは、全項目がその場なら UI が転送ごと
-    捨てるのと結果を揃えるため（その場への複製は頼まれた転送ではない）。上書きは宛先を開いた時点で出所を切り詰め（SFTP の CREATE|TRUNCATE・FTP の
-    `STOR`）、読み切る FS（WPD）でも自分自身へ書き戻すだけで、移動はその後に同じパスを出所として
-    消す——唯一の実体が消える。UI の `is_redundant_transfer` は全項目がその場のときしか弾かないので、
-    一部だけ宛先に居る項目を混ぜた選択や配下を畳む転送（#1984）は素通りする。ここに来るのは
-    ネイティブ転送を使わない同一保存先の組（SFTP / FTP / WPD / 書き込み可能な書庫）だけで、REST
-    系のクラウドは自前の `is_same_item` で同じことをしている。大文字小文字だけが違う名前（大小を
-    区別しない SFTP サーバー）は、パスの比較では同一と分からず対象外。
-  - **シンボリックリンク越しの別名は、SFTP ではサーバーの `realpath` で解決してから比べる**（#2805。
-    リンクを解決するのは realpath がリンクを解決するサーバー（OpenSSH 等）で、SFTP v3 の仕様が
-    保証するのは `.`/`..` の正規化だけ）。
-    `/link` → `/upload` のとき、`/upload/a.txt` を `/link` へ運ぶと既存 `/link/a.txt` は出所自身だが、
-    パスの文字列は違う。`ConnectionFileSystem::canonicalize_path` が provider の `canonicalize`
-    （SFTP は `SSH_FXP_REALPATH`）で両側を解決するので、上の比較がそのまま同一と分かる。検索結果を
-    出所にしたとき（出所 FS が `SearchFileSystem`）も、正規化は基底 FS へ委譲される。往復は
-    衝突した項目のうち生パスが違うものだけ、1 項目 2 往復で払う（生パスが一致すれば往復なしで
-    同一と確定する。`canonicalize_path` を呼ぶのは競合が見つかった後）。解決できないとき
-    （サーバーが応答しない・接続できない）は入力のパスのまま比べる＝従来どおり。FTP には解決手段が
-    無いので、FTP 上のリンク越しの別名は見逃す。UI の `is_redundant_transfer` は UI スレッドで往復
-    できないのでパスの比較のまま。
+- Native transfer: when the group's source FS is the **same instance** as the destination and
+  `WritableFileSystem::supports_native_transfer()` (default `true`) holds, the native `copy_items` /
+  `move_items` are used in one batch. The native group of `MoveJob` is an atomic move (no copy + delete
+  needed). This route does not pass through `cross_fs_copy_items`, so **conflict resolution is the
+  FS's responsibility** (see below).
+- Streaming: a different FS / a cloud of the same kind under another account / the same FS that does
+  not support native transfer falls back to `cross_fs_copy_items` (stream copy + conflict
+  resolution). The streaming group of `MoveJob` is realized as "copy → delete only the items whose
+  copy succeeded".
+  - Because the decision is made by instance identity, a cloud of the same kind under another account
+    (for example a personal OneDrive + a work OneDrive) is not mistaken for "the same FS" and no
+    server-side copy is attempted between different accounts (#456).
+  - **Delegating wrappers are stripped before answering the identity question** (#1763). An FS that
+    declares `FileSystem::delegation_base`—`SearchFileSystem` of the search results—passes
+    `as_writable` / `as_shell_actionable` / `as_web_openable` straight through to the base FS, so the
+    one that actually runs `copy_items` is the base. Answering with the wrapper's own address makes it
+    "a different FS" even when the base is exactly the same, and even a local → local transfer went
+    through the streaming route. Only the delegation layer is stripped, and the convention above
+    applies as it is between bases after stripping (a search based on the Recycle Bin stays
+    `ShellFileSystem`, and a search based on a cloud stays that cloud FS).
+  - **The entity is created at the destination only after `open_read` has succeeded** (#1878). An FS
+    with flat ids (`requires_create_before_write()` true = Box / Google Drive) needs a real id for
+    `open_write`, so it creates the write target first with `create_file`; but placing that before
+    `open_read` means that **when the source could not be read, only a 0-byte container with the
+    right name remains at the destination**—to the user it looks like "copied, but empty", and not
+    even the failure is conveyed. Reachability covers every combination in which `open_read` can fail
+    (a native format of Google Drive that **does not support export** #1868 / the `web_link` of Box
+    #1864 / a lost connection or exceeded quota. The kinds that became exportable in #1874 do not pass
+    here but go through `open_export`). `copy_one_item` separates the **decision** of the write target
+    (conflict resolution, numbering of an alternative name) from its **materialization** with
+    `PlannedWriteTarget`, and places only the materialization after `open_read`. **The form of
+    deleting after a failure is not adopted**—the policy is that a transfer does not roll back
+    automatically and leaves the partial result (#544 / PR#575), so the approach leans to not creating
+    it in the first place.
+    - Ending the FS-side delay (#1864) alone does not close it. That surfaced the failure in the
+      **return value** of `open_read`, and as long as `create_file` sits in front of it the container
+      is made. **The FS contract and the job's order hold only as a pair.**
+  - **Some FSs open the destination only after reading the source to the end, when carrying within
+    the same instance** (#2796). When `WritableFileSystem::needs_source_closed_before_write()`
+    (default `false`) is true and the source and the destination are the same instance
+    (`is_same_filesystem`), `copy_one_item` reads the source to the end into a temporary file
+    (`spool_source` in `application/source_spool.rs`) right after `open_read`, closes the read, and
+    only then proceeds to `create_file` / `open_write`. The size hint is the actual length read. This
+    is because WPD accepts only one request at a time to a device and rejects, with `ERROR_BUSY`,
+    starting a write or a rename (setting aside for an overwrite) while a download is left open ([the
+    WPD specification](../specs/filesystem/wpd.md) §10). Progress is one bar, with the denominator at
+    twice the actual length, the first half spent on reading to the end and the second half on
+    writing. A transfer to a different instance writes while reading, as before. Split and join
+    (`file_split.rs`) use the same decision: a split reads the source, and a join reads all parts, to
+    the end into one temporary file before opening the write, and declares the length actually
+    written (#2800).
+  - **Within the same store, when the conflicting counterpart is the source itself, it becomes Skip
+    without asking** (#2796 / #2801). When the source and the destination are the same store
+    (`is_same_store`) and the existing `canonicalize_path` of an existing item matches the source,
+    `copy_one_item` turns it into Skip before asking about the conflict (ahead of the answers
+    [Overwrite] / [Keep both] and the policy of the unattended mode) (it goes on the skip list).
+    [Keep both] is stopped as well in order to line the result up with the UI, which discards the whole
+    transfer when every item is already in place (a duplicate in place is not the transfer that was
+    asked for). An overwrite truncates the source at the moment the destination is opened (CREATE|TRUNCATE
+    on SFTP, `STOR` on FTP), and even on an FS that reads to the end (WPD) it merely writes back to
+    itself, and the move afterward deletes the same path as the source—the only entity is lost. The
+    UI's `is_redundant_transfer` rejects only when all items are in place, so a selection that mixes
+    in items of which only some are at the destination, and a transfer that folds what is beneath
+    (#1984), slip through. What arrives here is only pairs in the same store that do not use native
+    transfer (SFTP / FTP / WPD / a writable archive), and REST-based clouds do the same with their own
+    `is_same_item`. Names that differ only in case (an SFTP server that does not distinguish case) are
+    not seen as the same by comparing paths and are out of scope.
+  - **An alias through a symbolic link is compared after being resolved by the server's `realpath` on
+    SFTP** (#2805. It is the server whose realpath resolves links (OpenSSH and the like) that resolves
+    the link; what the SFTP v3 specification guarantees is only the normalization of `.`/`..`). With
+    `/link` → `/upload`, carrying `/upload/a.txt` to `/link` makes the existing `/link/a.txt` the
+    source itself, but the path strings differ. `ConnectionFileSystem::canonicalize_path` resolves both
+    sides with the provider's `canonicalize` (`SSH_FXP_REALPATH` for SFTP), so the comparison above
+    sees them as the same as it is. When the search results are the source (the source FS is
+    `SearchFileSystem`), the normalization is also delegated to the base FS. The round trips are paid
+    only for the conflicting items whose raw paths differ, at 2 round trips per item (if the raw paths
+    match, it is settled as the same without a round trip. `canonicalize_path` is called after a
+    conflict has been found). When it cannot be resolved (the server does not respond / cannot connect),
+    the input paths are compared as they are = as before. FTP has no means of resolving, so an alias
+    through a link on FTP is missed. The UI's `is_redundant_transfer` cannot make a round trip on the
+    UI thread, so it stays a comparison of paths.
 
-### 共有 ConflictResolver と項目単位の結果記録（#457）
+### The shared ConflictResolver and per-item result recording (#457)
 
-- ジョブは **1 つの `ConflictResolver` を生成** し、ネイティブ `copy_items` / `move_items` と
-  `cross_fs_copy_items` の各経路へ `&mut` で注入する。これにより「すべて上書き/スキップ」状態が
-  ジョブ内の全グループ・全 FS を跨いで一貫する。
-- `cross_fs_copy_items` は **項目単位の結果**（`ItemOutcome`: `Copied { dest }` /
-  `Converted { dest }` / `Landed { dest }` / `CopiedPartial { dest }` / `Skipped` / `Failed { wrote }`）を記録して返す。これは履歴登録・Undo の基盤。
-  `wrote` は失敗（中断を含む）するまでに宛先へ作った・書いた物が残るか（#2633）。残るなら
-  `TransferUndoInfo::changed_any` へ写して Redo を捨てる材料にする（取り消せる項目には載せない）。
-  `MoveJob` はこの記録を使って **残らず運んだ（`Copied` / `Landed`）項目のみ** を出所 FS から削除するため、
-  部分失敗時に未コピー項目を消さない。`Landed`（宛先の既存フォルダーへ結合した・トップレベルの
-  ファイルを［上書き］した, #2532）は運び残しが無いので出所を消すが、Undo の記録では既存物への
-  着地（`TransferUndoInfo::overwritten`）として扱い、取り消せる項目にしない。`CopiedPartial`（配下に競合スキップされた項目が残る
-  ディレクトリ）と `Converted`（変換して書き出した項目 #1874）は削除対象から除外する。判定は
-  `sources_safe_to_delete` の 1 本。配下のフォルダーの列挙に失敗した項目は、子のファイルの
-  読み書きの失敗と同じく `Failed`（fail-fast）になり一覧に載る——黙って飛ばすと運んでいない子を
-  残したまま `Copied` になり、Move が出所ごと消す（#2625）。同じ合流点を通る FS 跨ぎのフォルダー同期も
-  ここで止まる（読めないサブフォルダーを飛ばして完走しない）。
-  - **`Converted` を `CopiedPartial` に畳まない**（PR#1884 レビュー P2）。畳むと 2 つの帰結が同時に
-    効き、Move の出所削除を抑えるのと**引き換えに宛先が Undo の記録から落ちる**。変換したコピーは
-    運び残しが無く、取り消し（作った `.docx` を消す）は何も失わないので、`items` には記録して
-    `clean` も落とさない。Move での「宛先はできたが出所も残る」中間状態は**項目ごとに
-    `TransferUndoInfo::retained_sources`** が表す（`Converted` の出所と、出所の削除で消えなかった
-    出所。#2543。鍵は出所 FS と境界パスの対——`item_src_fs` と同じ理由で、横断集約一覧の別の接続先の
-    同じパスを区別する）。ジョブ全体の `move_source_retained` はそこから導く。出所削除に失敗したときと
-    同じ状態なので同じ印を立て、可逆 Move の記録は成功・失敗の両経路（`build_transfer_record` /
-    `build_partial_transfer_record`）で抑える。
-  - **Move の出所削除は `delete_items_partial` で行う。** 途中で落ちても消えた項目
-    （`DeleteOutcome::deleted`）は残存に数えない（#1764 の実績同梱の規則を Move の出所削除にも
-    適用）。全件を残存にすると、消えた項目の配下のタグが残骸になる。タグ追従はこの集合を見て、
-    残った項目の頂点と配下を移さず写す。
-  - **同じ不変条件を守る場所がもう 1 つある。** 外部 D&D の MOVE 完了は `ItemOutcome` を通らず、
-    `presentation` の `deletable_move_sources` が `Collected::retained_tops` で判断する（#1535 の
-    リンク省略と #1874 の変換を**同じ 1 本のリスト**へ入れる）。片方だけ直すと、外へドラッグ
-    したときだけ出所の Google ドキュメントが消える（PR#1884 レビュー P1）。
-  - 制約: 進捗の件数（`total_items`）はストリーミンググループ単位（全体集計は対象外）。ネイティブ
-    `copy_items` は実 ID を返さないため、ネイティブグループの `Copied.dest` は合成パス止まり。
+- The job **creates one `ConflictResolver`** and injects it by `&mut` into each of the native
+  `copy_items` / `move_items` and `cross_fs_copy_items` routes. This keeps the "overwrite all / skip
+  all" state consistent across all groups and all FSs in the job.
+- `cross_fs_copy_items` records and returns a **per-item result** (`ItemOutcome`: `Copied { dest }` /
+  `Converted { dest }` / `Landed { dest }` / `CopiedPartial { dest }` / `Skipped` / `Failed { wrote }`).
+  This is the basis of history registration and Undo. `wrote` says whether what was created or
+  written at the destination before the failure (including an interruption) remains (#2633). If it
+  remains, it is copied to `TransferUndoInfo::changed_any` and serves as the material for discarding
+  the Redo (it is not put on the items that can be undone). `MoveJob` uses this record to delete from
+  the source FS **only the items that were carried without remainder (`Copied` / `Landed`)**, so
+  uncopied items are not deleted on a partial failure. `Landed` (merged into an existing folder at the
+  destination / a top-level file was overwritten with [Overwrite], #2532) leaves nothing uncarried, so its source is
+  deleted, but in the Undo record it is treated as a landing on an existing thing
+  (`TransferUndoInfo::overwritten`) and is not made an item that can be undone. `CopiedPartial` (a
+  directory under which items skipped by a conflict remain) and `Converted` (an item converted and
+  written out, #1874) are excluded from deletion. The decision is the single
+  `sources_safe_to_delete`. An item whose enumeration of the folder beneath it failed becomes `Failed`
+  (fail-fast) and goes on the list, just like a failure to read or write a child file—skipping it
+  silently would make it `Copied` with the uncarried children left behind, and the Move would delete
+  the source along with them (#2625). An FS-crossing folder sync that passes through the same merge
+  point also stops here (it does not skip an unreadable subfolder and run to the end).
+  - **Do not fold `Converted` into `CopiedPartial`** (PR#1884 review P2). Folding makes two
+    consequences take effect at once, and **in exchange for suppressing the source deletion of a Move,
+    the destination drops out of the Undo record**. A converted copy leaves nothing uncarried, and
+    undoing it (deleting the `.docx` that was made) loses nothing, so it is recorded in `items` and
+    `clean` is not dropped either. The intermediate state of a Move, "the destination was made but the
+    source also remains", is expressed **per item by `TransferUndoInfo::retained_sources`** (the
+    source of a `Converted`, and a source that was not removed by the source deletion. #2543. The key
+    is the pair of source FS and boundary path—for the same reason as `item_src_fs`, to tell apart the
+    same path on different connection targets in a cross-cutting aggregated list). The job-wide
+    `move_source_retained` is derived from it. It is the same state as when the source deletion fails,
+    so it raises the same mark, and the record of a reversible Move is suppressed on both the success
+    and failure routes (`build_transfer_record` / `build_partial_transfer_record`).
+  - **The source deletion of a Move is done with `delete_items_partial`.** Even when it falls midway,
+    the items that disappeared (`DeleteOutcome::deleted`) are not counted as remaining (the rule of
+    #1764 of bundling results is applied to the source deletion of a Move as well). Counting all of
+    them as remaining would leave the tags beneath an item that disappeared as debris. The tag
+    follow-up looks at this set and copies, without moving, the apexes and what is beneath them of the
+    items that remained.
+  - **There is one more place that guards the same invariant.** The MOVE completion of an external D&D
+    does not pass through `ItemOutcome`, and `deletable_move_sources` of `presentation` decides by
+    `Collected::retained_tops` (it puts the link omission of #1535 and the conversion of #1874 into
+    **the same single list**). Fixing only one would delete the source Google document only when
+    dragging out (PR#1884 review P1).
+  - Constraint: the count of progress (`total_items`) is per streaming group (the overall total is out
+    of scope). The native `copy_items` does not return a real ID, so `Copied.dest` of a native group
+    stops at a synthetic path.
 
-### copy/move の Undo 配線（#560）
+### Wiring Undo for copy/move (#560)
 
-Undo/Redo サブシステム全体の設計は [Undo / Redo サブシステム](undo_redo.md) を参照。本節はその
-ジョブ側（`TransferUndoInfo` の生成経路）に絞って述べる。
+For the design of the Undo/Redo subsystem as a whole, see [the Undo / Redo subsystem](undo_redo.md).
+This section is limited to its job side (the generation route of `TransferUndoInfo`).
 
-- copy/move の逆操作（Undo）は「実際に作られたトップレベル宛先」を知る必要がある。`CopyJob` /
-  `MoveJob` は実行中に `TransferUndoAccumulator` で宛先と上書き有無を集約し、`JobContext.transfer_undo`
-  → `notify_complete` → `CompletePayload.transfer_undo`（`TransferUndoInfo { items, clean }`）として
-  UI まで運ぶ。UI（`UndoController`）が同一 FS・ごみ箱能力ありなら `OperationRecord::Copy/Move` を、
-  そうでなければ `Opaque` を履歴へ積む。
-- **`items` の各項目の出所 FS を `item_src_fs` に同順・同数で添える**（#2073）。`items` の出所側は
-  FS を持たない境界パスなので、横断集約一覧で別の接続先の同じパスを同時に運ぶと、宛先の対から
-  どちらの項目かを区別できない。`TransferUndoAccumulator::add_native` / `add_streaming` は
-  グループの出所 FS を受け取り、`items.push` と同じ場所で `item_src_fs` を伸ばす（複製ジョブも
-  同じ列を埋める）。読むのはタグ追従（`TagFollowPlan::Transfer`）だけ——Undo 基盤は複数 FS の
-  転送を `Opaque` に倒すので、`items` の突き合わせは単一 FS＝境界パスが一意のときしか走らない。
-- ストリーミング経路は `cross_fs_copy_items` の `ItemOutcome` から、ネイティブ経路は
-  `WritableFileSystem::copy_items` / `move_items` が返す `Vec<TransferDest>` から宛先を得る。ローカル FS は
-  `ProgressSink` が `PostCopyItem` / `PostMoveItem` の `psinewlycreated`（実宛先）を捕捉し、事前存在
-  スナップショットと突き合わせて上書きを判定して返す。実宛先を捕捉できない FS（クラウド等）は空 `Vec` を
-  返し、`add_native` が件数不一致から非可逆と判定する。
-- 上書き発生は `ConflictResolver::overwrote()`（ストリーミング）と `TransferDest.overwrote`（ネイティブ）で
-  検出し、いずれかが立つと `clean=false`（Undo 対象外）になる。FS 跨ぎ・クラウド・部分コピーも `clean=false`。
+- The reverse operation (Undo) of copy/move needs to know "the top-level destinations that were
+  actually created". During execution `CopyJob` / `MoveJob` aggregate the destinations and whether an
+  overwrite occurred with `TransferUndoAccumulator`, and carry them to the UI as `JobContext.transfer_undo`
+  → `notify_complete` → `CompletePayload.transfer_undo` (`TransferUndoInfo { items, clean }`). The UI
+  (`UndoController`) pushes `OperationRecord::Copy/Move` to the history if it is the same FS with
+  Recycle Bin capability, and `Opaque` otherwise.
+- **The source FS of each item of `items` is attached as `item_src_fs`, in the same order and count**
+  (#2073). The source side of `items` is a boundary path that has no FS, so when the same path on
+  different connection targets is carried at once from a cross-cutting aggregated list, the
+  destination pair cannot tell which item is which. `TransferUndoAccumulator::add_native` /
+  `add_streaming` receive the group's source FS and extend `item_src_fs` at the same place as
+  `items.push` (the duplicate job fills the same column too). Only the tag follow-up
+  (`TagFollowPlan::Transfer`) reads it—the Undo foundation falls a multi-FS transfer back to `Opaque`,
+  so the matching of `items` runs only for a single FS = when the boundary path is unique.
+- The streaming route obtains the destination from the `ItemOutcome` of `cross_fs_copy_items`, and the
+  native route from the `Vec<TransferDest>` that `WritableFileSystem::copy_items` / `move_items`
+  return. For the local FS, `ProgressSink` captures the `psinewlycreated` (the actual destination) of
+  `PostCopyItem` / `PostMoveItem`, checks it against the pre-existence snapshot to decide on an
+  overwrite, and returns it. An FS that cannot capture the actual destination (the cloud and the like)
+  returns an empty `Vec`, and `add_native` judges it irreversible from the count mismatch.
+- The occurrence of an overwrite is detected by `ConflictResolver::overwrote()` (streaming) and
+  `TransferDest.overwrote` (native), and when either is raised it becomes `clean=false` (out of scope
+  for Undo). Crossing FSs, the cloud, and a partial copy are also `clean=false`.
 
-> **クラウド FS インスタンスの共有**: `is_same_filesystem` がインスタンス同一性のみで判定できるのは、
-> クラウド FS（SharePoint / OneDrive / Google Drive / Dropbox）をアカウント単位で 1 つだけ生成し、
-> アプリ全体で共有しているため。`CloudFileSystems`（`application/navigator/cloud_file_systems.rs`）が
-> アカウントごとの `Arc<dyn FileSystem>` を保持し、`WindowServices` と全ペイン/タブの `FileSystemRouter`
-> が同一の `Arc<CloudFileSystems>` を参照する。これにより同一アカウントはどのペインからでも同じ `Arc` に
-> 解決され、別ペインで同じクラウドフォルダーを開いた移動/コピーでも UI の同一フォルダー判定
-> （`operations.rs` の no-op 早期終了）が正しく働く（#456 PR レビュー指摘対応）。
-> ログイン/ログアウトは `CloudFileSystems` のスロットを投入/破棄し、ルーターは未投入時のみ認証から遅延生成する。
+> **Sharing the cloud FS instances**: `is_same_filesystem` can decide by instance identity alone
+> because cloud FSs (SharePoint / OneDrive / Google Drive / Dropbox) are created only once per
+> account and shared across the whole application. `CloudFileSystems`
+> (`application/navigator/cloud_file_systems.rs`) holds an `Arc<dyn FileSystem>` per account, and
+> `WindowServices` and the `FileSystemRouter` of every pane/tab refer to the same `Arc<CloudFileSystems>`.
+> This resolves the same account to the same `Arc` from any pane, so even for a move/copy that opened
+> the same cloud folder in another pane, the UI's same-folder decision (the no-op early exit in
+> `operations.rs`) works correctly (in response to the review comment of #456's PR).
+> Signing in / signing out puts into or discards the slot of `CloudFileSystems`, and the router creates
+> lazily from the authentication only when nothing has been put there.
 
-## UI 委譲インターフェース（#446）
+## UI delegation interface (#446)
 
-コピー/移動先に同名ファイルがあるときの上書き確認だけは UI を伴う。これを `JobUiDelegate`
-（ドメイン層 `domain/job_ui.rs`）で委譲し、HWND 等の UI 依存をワーカースレッドのジョブから隔離する。
-KIO の `AskUserActionInterface` / `JobUiDelegate` に相当する。
+Only the overwrite confirmation, when a file of the same name exists at the copy/move destination,
+involves the UI. This is delegated through `JobUiDelegate` (domain layer `domain/job_ui.rs`), which
+isolates UI dependencies such as an HWND from the job on the worker thread. It corresponds to KIO's
+`AskUserActionInterface` / `JobUiDelegate`.
 
 ```rust
 pub trait JobUiDelegate: Send + Sync {
     fn ask_overwrite(&self, conflict: &ConflictInfo, multiple: bool) -> OverwriteChoice;
-    /// 暗号化書庫のパスワード（#1397）。None は利用者の中断。既定は尋ねずに中断
+    /// The password of an encrypted archive (#1397). None is the user's interruption. The default interrupts without asking
     fn ask_archive_password(&self, archive_name: &str, retry: bool) -> Option<String> { None }
 }
 ```
 
-- **比較材料**（#801）: `ConflictInfo` はファイル名に加え、コピー元とコピー先それぞれの
-  `ConflictSide`（サイズ・更新日時・ディレクトリか）を運ぶ。ダイアログはこれを並べて新しい方 / 大きい方を
-  示す。FS によって取れない値があるためどのフィールドも `Option` で、取れなかった行は空のまま出す。
-  宛先側は競合検出の往復で既に取れており、コピー元側だけが 1 往復増えるが、走るのは
-  **材料が要るときだけ**である（`ConflictResolver::needs_conflict_info()`（`domain/job_ui.rs`）が偽、つまり
-  「すべて〜」が確定した後や、名前を見ずに答えが決まる無人モードの方針では収集ごと省き、`ConflictInfo::named()` を渡す）。
-  **「尋ねるか」ではない**（#1448）: 無人モードの「新しい方を残す」（`KeepNewer`）は delegate へ尋ねないが、両側の
-  更新日時を比べるので材料は要る。ここを省かないと、
-  多数選択の一括コピーで件数ぶんの往復を無駄に払う。
-- **更新日時の許容誤差は `ConflictResolver` が刻む**（#1485）: `ConflictInfo::timestamp_tolerance`
-  は「新しい」の印を付ける幅で、設定から来る。競合を作るのは FS 実装（クラウド / WebDAV / S3 /
-  FS 跨ぎ）で、そこに設定は届いていない——**どの経路も必ず通る `resolve()` の 1 点**、delegate へ
-  尋ねる直前で足す。無人モードの「新しい方を残す」はこれを見ない（ローカル同士は
-  `FOFX_KEEPNEWERFILE` に預けており、許容差を渡す手段が無いため。`domain::job_ui::keep_newer`）。
-- **名前は片側だけでは足りない**（#1186）: `NameEquivalence` が `Exact` でない FS
-  （ローカル / OneDrive / SharePoint / Dropbox は `IgnoreCase`、Box は `IgnoreCaseAndAccents`）は
-  名前を**畳んで**衝突を検出するため、`ConflictInfo::name`（これから書く名前）と宛先の実体の名前は
-  食い違いうる。`Test.txt` を書こうとして `tèst.txt` に当たる、`Report.txt` で `report.txt` に当たる、
-  といったことが起きる。上書きで消えるのは宛先側なので、その実名を `with_dest_name()` で添える
-  （検出した経路はどこも既存の `FileItem` を手にしているため追加の往復は要らない）。ダイアログは
-  `dest_name()` を見出しに出し、`names_differ()` が真のときだけ両セクションへ実名を添える。
-  ここを 1 つの名前で通すと、**ユーザーは存在しないファイル名を見せられたまま上書きを承認する**。
-- **状態管理**: `ConflictResolver`（ドメイン層）が「すべて上書き / すべてスキップ / すべて両方残す」状態を
-  保持し、必要なときだけ delegate に尋ねる。ジョブが 1 つ生成し、`cross_fs_copy_items` および
-  ネイティブ転送を行う FS（Graph = OneDrive / SharePoint、WebDAV、簡易REST三種 = Dropbox / Box /
-  Google Drive）の `copy_items` / `move_items` の各経路へ `&mut` で注入することで、
-  状態をジョブ横断で共有する（#457。以前は各所に `overwrite_all` / `skip_all` を直書き、または経路ごとに
-  resolver を個別生成していた重複ロジックを集約）。
-  **ネイティブ転送側で解決を怠ると既存を無確認で壊す**——簡易REST三種はこれを実装しておらず、
-  同一アカウント内の copy/move が上書き確認を出していなかった（#1153）。
-- **「両方残す」**（#801）: `ConflictResolution::KeepBoth` は「既存を残して別名で書け」という指示だけを運び、
-  **名前は呼び出し側が決める**。生成規則は `application::unique_name::resolve_duplicate_name`
-  （`foo.txt` → `foo~1.txt`）の単一ソースを全経路で使い、空き判定の手段だけを FS ごとに変える
-  （クロス FS は `name_exists`、Graph と簡易REST三種は宛先フォルダーの列挙、WebDAV は候補名へ
-  `Overwrite: F` で投げたときの 412）。Graph の `@microsoft.graph.conflictBehavior=rename` には委ねない —— 経路によって
-  付く名前が変わるうえ、`conflictBehavior` 自体が OneDrive Consumer では非対応のため（#1102）。
-  既存を消さないので `ConflictResolver::overwrote()` は立たず、Undo 対象から外れない。
-- **注入**: `JobManager::new_with_ui_delegate(notifier, ui_delegate, ...)` で委譲先を受け取り、`JobContext.ui`
-  として各ジョブへ渡す（残りの引数は読み取り系ジョブごとの結果通知先）。本番は presentation の
-  `Win32JobUiDelegate`（`AtomicIsize` で保持した HWND と `DialogService` 経由でダイアログ表示）を注入する。
-  `JobManager::new()` は `NoopJobUiDelegate`（常に上書き）と各 `Noop*Notifier` 既定で、HWND 不在の
-  テスト・ヘッドレス向け。
-- **`WritableFileSystem`**: `copy_items` / `move_items` は `owner: Option<isize>`（ネイティブ
-  `IFileOperation` 用の親ウィンドウ）に加え `conflict: &mut ConflictResolver` を受け取る（#457。以前の
-  `ui: Option<&dyn JobUiDelegate>` を置換）。ローカル FS は自前の競合 UI を持つため `conflict` を無視し、
-  cloud FS は注入された `conflict` で競合を解決する。
-- **対象外**: エラー通知（`FileOperationNotifier` → `AppMessage::FileOpComplete` → `ErrorPresenter`）と
-  操作前の確認（削除確認など、UI スレッドで `DialogService` 経由）は既に疎結合のため delegate には含めない。
+- **Comparison material** (#801): in addition to the file name, `ConflictInfo` carries a `ConflictSide`
+  (size, modification time, whether it is a directory) for each of the copy source and the copy
+  destination. The dialog lines them up and indicates the newer / larger one. Some values cannot be
+  obtained on some FSs, so every field is an `Option`, and a row that could not be obtained is shown
+  empty. The destination side has already been obtained in the round trip of conflict detection, and
+  only the copy source side adds one round trip, but it runs **only when the material is needed**
+  (when `ConflictResolver::needs_conflict_info()` (`domain/job_ui.rs`) is false, that is, after "all"
+  has been settled, or under an unattended-mode policy whose answer is decided without looking at the
+  name, the collection itself is omitted and `ConflictInfo::named()` is passed). **The criterion is
+  not "whether it asks"** (#1448): the unattended mode's "keep the newer one" (`KeepNewer`) does not
+  ask the delegate, but it compares the modification times of both sides, so the material is needed.
+  Without leaving this out, a bulk copy of a large selection would pay a pointless number of round
+  trips.
+- **The tolerance of the modification time is stamped by `ConflictResolver`** (#1485):
+  `ConflictInfo::timestamp_tolerance` is the width within which the "newer" mark is applied, and it
+  comes from the settings. The ones that create conflicts are the FS implementations (cloud / WebDAV /
+  S3 / FS-crossing), and the settings do not reach them—it is added at **the single point `resolve()`,
+  which every route necessarily passes**, immediately before asking the delegate. The unattended
+  mode's "keep the newer one" does not look at it (local-to-local is entrusted to `FOFX_KEEPNEWERFILE`,
+  and there is no means of passing the tolerance; `domain::job_ui::keep_newer`).
+- **One side's name is not enough** (#1186): an FS whose `NameEquivalence` is not `Exact` (local /
+  OneDrive / SharePoint / Dropbox are `IgnoreCase`, Box is `IgnoreCaseAndAccents`) detects conflicts by
+  **folding** names, so `ConflictInfo::name` (the name about to be written) and the name of the
+  destination entity can differ. Trying to write `Test.txt` can hit `tèst.txt`, or `Report.txt` can
+  hit `report.txt`. What disappears in an overwrite is the destination side, so its real name is
+  attached with `with_dest_name()` (every detecting route already holds the existing `FileItem`, so no
+  additional round trip is needed). The dialog puts `dest_name()` in the heading and attaches the real
+  names to both sections only when `names_differ()` is true. Passing through here with a single name
+  would have **the user approve an overwrite while being shown a file name that does not exist**.
+- **State management**: `ConflictResolver` (domain layer) holds the state of "overwrite all / skip all
+  / keep both for all" and asks the delegate only when needed. The job creates one, and by injecting
+  it with `&mut` into `cross_fs_copy_items` and each route of `copy_items` / `move_items` of the FSs
+  that do native transfer (Graph = OneDrive / SharePoint, WebDAV, the three simple REST ones =
+  Dropbox / Box / Google Drive), the state is shared across the job (#457. Previously
+  `overwrite_all` / `skip_all` were written directly in several places, or a resolver was created
+  separately per route; this consolidates that duplicated logic). **Neglecting the resolution on the
+  native-transfer side destroys existing things without confirmation**—the three simple REST ones did
+  not implement it, and a copy/move within the same account was not showing the overwrite confirmation
+  (#1153).
+- **"Keep both"** (#801): `ConflictResolution::KeepBoth` carries only the instruction "leave the
+  existing one and write under another name", and **the caller decides the name**. The generation
+  rule uses the single source `application::unique_name::resolve_duplicate_name` (`foo.txt` →
+  `foo~1.txt`) on every route, and only the means of testing whether a name is free changes per FS
+  (cross-FS uses `name_exists`; Graph and the three simple REST ones enumerate the destination folder;
+  WebDAV gets a 412 when it throws the candidate name with `Overwrite: F`). It is not left to Graph's
+  `@microsoft.graph.conflictBehavior=rename`—the name given changes by route, and
+  `conflictBehavior` itself is unsupported on OneDrive Consumer (#1102). Nothing existing is deleted,
+  so `ConflictResolver::overwrote()` is not raised and the item is not removed from Undo's scope.
+- **Injection**: `JobManager::new_with_ui_delegate(notifier, ui_delegate, ...)` receives the delegate
+  and passes it to each job as `JobContext.ui` (the remaining arguments are the result notification
+  targets of each read job). In production the presentation's `Win32JobUiDelegate` (shows dialogs via
+  an HWND held in an `AtomicIsize` and `DialogService`) is injected. `JobManager::new()` has
+  `NoopJobUiDelegate` (always overwrite) and the `Noop*Notifier` defaults, for tests and headless use
+  where there is no HWND.
+- **`WritableFileSystem`**: `copy_items` / `move_items` receive `conflict: &mut ConflictResolver` in
+  addition to `owner: Option<isize>` (the parent window for the native `IFileOperation`) (#457. It
+  replaced the former `ui: Option<&dyn JobUiDelegate>`). The local FS has its own conflict UI, so it
+  ignores `conflict`, and the cloud FSs resolve conflicts with the injected `conflict`.
+- **Out of scope**: error notification (`FileOperationNotifier` → `AppMessage::FileOpComplete` →
+  `ErrorPresenter`) and confirmation before an operation (delete confirmation and the like, on the UI
+  thread via `DialogService`) are already loosely coupled, so they are not included in the delegate.
 
-ワーカースレッドから同時に 2 枚のモーダルが出ないことは `Win32JobUiDelegate` の門（`modal_gate`）が
-保つ。#1475 より前はレーンが 1 本であることが根拠だった（`job_ui_delegate.rs` の module doc）。
+That two modals never come up at once from worker threads is kept by the gate (`modal_gate`) of
+`Win32JobUiDelegate`. Before #1475 the basis was that there was a single lane (the module doc of
+`job_ui_delegate.rs`).
 
 ## JobManager
 
 ```rust
-let items = TransferSource::all_from(srcs, names, &src_fs); // 混在なら自前で組む（#1644）
+let items = TransferSource::all_from(srcs, names, &src_fs); // for a mixed selection, build it yourself (#1644)
 let id: Option<JobId> = job_manager.request_copy_items(items, dst, dest_fs, hwnd);
 let status: Option<JobStatus> = job_manager.job_status(id);
-let jobs: Vec<JobDescriptor> = job_manager.list_jobs(); // 未完了ジョブを投入順に（#2018）
+let jobs: Vec<JobDescriptor> = job_manager.list_jobs(); // unfinished jobs in submission order (#2018)
 ```
 
-- `request_*` メソッドは対応するジョブを生成して `submit()` し、`Option<JobId>` を返す
-  （空リスト等で未投入の場合は `None`）。
-- `submit()` は `JobId` を採番し、`registry` に `JobEntry`（`Queued` ＋ レーン・`op_type`・投入時刻）と
-  `cancellation_tokens` にトークンを登録した上で、
-  ジョブの `lane()` に応じてディスパッチャへ送る（`Submission`。ディスパッチャが資源キーを解いて
-  `Pending` として待ち行列 `queue` の末尾へ積む）／Concurrent スレッドを spawn する。
-  **記述子の材料が採れるのはここだけ**で、この後ジョブ本体は channel か spawn したスレッドへ渡る。
-- 各レーンは受信したジョブを `Queued` → `Running` と状態遷移させながら `execute()` し、完了時に
-  `FileOperationNotifier` で UI スレッドへ通知する。Exclusive はディスパッチャが走り出せるジョブ
-  ごとにスレッドを起こす。
-- `registry` は**実行中ジョブの追跡専用**で、完了（成功/失敗/キャンセル）したジョブのエントリは
-  完了通知の直前に削除する（#450）。これにより長時間セッションでの緩やかなメモリ増加を防ぐ。
-  終了状態は registry に残らないため、`job_status()` は完了後 `None` を返す（成否は通知側で伝える）。
-  なお Undo/Redo は registry を参照せず、`FileOperationNotifier::notify_complete` の成否と
-  `TransferUndoInfo` から独自の履歴スタックを更新する（#541）。
-- **ジョブ本体の panic は `run_job` が受け止める**（#2626）。`execute()` を `catch_unwind` で包み、
-  panic を `AppError::InternalError`（`error-detail-job-panicked`、panic の文言つき）へ変えて
-  通常の失敗と同じく registry 削除 → 完了通知へ流す。UI 側は `Err` の完了として進捗ダイアログ・
-  processing カウント・`pending_*` を片付ける。Exclusive の実行スレッドはディスパッチャへの完了を
-  Drop（`DoneOnDrop`）で送るので、`run_job` の外側（完了通知など）が panic してもレーンは塞がらない。
-  前提はビルドが `panic = "unwind"`（Cargo.toml に `[profile]` の `panic` 指定が無い既定）であること。
-  **受け止められるのは `execute()` から Rust の呼び出しだけで戻ってくる panic に限る。** COM / Win32 の
-  コールバック（`IFileOperationProgressSink` の実装など、`extern "system"` の vtable の内側）で起きた
-  panic は境界を越えられずプロセスごと abort する。
-  テストでは `CapturingFileOperationNotifier` が panic 由来の完了を見つけると `wait_*` で落とす——
-  ジョブ内の `assert!` や mock のガード `panic!` が `is_err()` だけを見るテストで「期待どおりの失敗」に
-  化けないため。panic を期待するテストは `accept_job_panics()` で作る。
-  結果を専用メッセージで運ぶ `CompletionRoute::Dedicated` のジョブは、panic すると専用メッセージが
-  出ない。そこで `handle_file_op_complete` は Dedicated の早期 return の内側で、panic 由来の `Err`
-  （`is_job_panic`）のときだけ `release_dedicated_wait`（`file_operation_controller/dedicated_panic.rs`）へ
-  回して種別ごとに待ちを解く（#2646）。**汎用経路（再列挙・processing カウント）には載せない**（#477）。
-  - 作り直せる種別（LIST_DIR / TREE_EXPAND / PREVIEW / INFO_METADATA / FOLDER_SIZE）は専用メッセージの
-    失敗版を組んで投函し、通常の完了と同じ受け手・借用規約を通す。TREE_EXPAND は 6 つの待ちから
-    `job_id` の持ち主を探して宛先を決める。
-  - 材料が UI 側に残らない種別（SORT / RESOLVE_SHORTCUT / RESOLVE_DUPLICATE_NAME / METADATA_SCAN）は
-    待ちのフィールドを直接外す。METADATA_SCAN は再投入もパターンマークの適用もしない
-    （決まって panic する入力で panic → 再投入のループになるため）。メタデータ条件の即時フィルターが
-    掛かっていれば一覧のプレースホルダーを失敗へ切り替えて通知する——「読み込み中」の表示はジョブの
-    有無でなくキーに `Unscanned` が残るかで決まるので、待ちを外すだけでは消えない。
-  - ROLE_RESOLVE は何もしない。`resolve` の `Err` でも in_flight が残る既存の扱いと揃え、
-    可視範囲の同期のたびに再投入して panic を繰り返さないため（範囲外へのスクロールか再列挙で解ける）。
-  - 利用者の操作が無反応で終わる種別（フォルダーサイズ・ショートカットを開く・複製・待ちのあった
-    パターンマーク）はエラーを通知する。例外は SORT で、通知しない（ヘッダーの表示が元の並びへ戻り、
-    操作が効かなかったことは見て分かるため）。
-- `list_jobs()` は**未完了ジョブ（待機中・実行中の両方）**を `JobDescriptor`
-  （`JobId` / `JobStatus` / `JobLane` / `op_type` / 投入時刻）として `JobId` 昇順で返す（#2018）。
-  採番が単調なので昇順＝投入順で、**同じ時刻に投入された 2 件でも並びが決定的**になる。
-  完了したジョブは registry から消えるので現れない。
-  **表示文言は載せない**——application 層へ i18n（`fl!`）を持ち込まないため、UI 側が `op_type` から
-  引く。対象の要約（「`report.txt` ほか 3 件 → `D:\backup`」）も UI 側の持ち物で、
-  `WindowState.ui.pending_op_labels` の `OpLabel` にある。
-- `request_cancel(JobId)` は対象ジョブのトークンを立てる。キュー待機中のジョブも対象で、
-  実行直前にトークンが立っていれば実行せず `Cancelled` として完了する。
+- A `request_*` method creates the corresponding job, `submit()`s it, and returns an `Option<JobId>`
+  (`None` when nothing was submitted, such as for an empty list).
+- `submit()` issues a `JobId`, registers a `JobEntry` in `registry` (`Queued` + lane, `op_type` and
+  submission time) and a token in `cancellation_tokens`, and then, according to the job's `lane()`,
+  either sends it to the dispatcher (a `Submission`; the dispatcher resolves the resource keys and
+  pushes it as a `Pending` onto the end of the queue `queue`) or spawns a Concurrent thread. **This is
+  the only place where the material for a descriptor can be taken**; after this the job body is passed
+  to the channel or to the spawned thread.
+- Each lane `execute()`s the jobs it receives, moving their state `Queued` → `Running`, and on
+  completion notifies the UI thread through `FileOperationNotifier`. For Exclusive, the dispatcher
+  starts a thread for each job that can start running.
+- `registry` is **dedicated to tracking running jobs**, and the entry of a job that has finished
+  (success / failure / cancel) is deleted just before the completion notification (#450). This
+  prevents a slow growth of memory in a long session. A finished state does not remain in the
+  registry, so `job_status()` returns `None` after completion (success or failure is conveyed by the
+  notification side). Undo/Redo does not refer to the registry either, and updates its own history
+  stack from the success or failure of `FileOperationNotifier::notify_complete` and the
+  `TransferUndoInfo` (#541).
+- **A panic in the job body is caught by `run_job`** (#2626). It wraps `execute()` in `catch_unwind`,
+  turns the panic into `AppError::InternalError` (`error-detail-job-panicked`, with the panic text),
+  and sends it through registry deletion → completion notification just like a normal failure. The UI
+  side clears the progress dialog, the processing count and `pending_*` as a completion with `Err`.
+  The execution thread of Exclusive sends its completion to the dispatcher by Drop (`DoneOnDrop`), so
+  even if something outside `run_job` (the completion notification and the like) panics, the lane is
+  not blocked. The premise is that the build uses `panic = "unwind"` (the default, as Cargo.toml has no
+  `panic` setting in `[profile]`). **What can be caught is limited to a panic that returns from
+  `execute()` through Rust calls alone.** A panic that occurs inside a COM / Win32 callback (such as
+  the implementation of `IFileOperationProgressSink`, inside an `extern "system"` vtable) cannot cross
+  the boundary and aborts the whole process. In tests, `CapturingFileOperationNotifier` fails `wait_*`
+  when it finds a completion caused by a panic—so that an `assert!` inside a job or a guard `panic!`
+  of a mock does not turn into an "expected failure" in a test that looks only at `is_err()`. A test
+  that expects a panic is built with `accept_job_panics()`. A job of `CompletionRoute::Dedicated`,
+  which carries its result in a dedicated message, does not produce the dedicated message when it
+  panics. So `handle_file_op_complete`, inside the early return for Dedicated, routes only an `Err`
+  caused by a panic (`is_job_panic`) to `release_dedicated_wait`
+  (`file_operation_controller/dedicated_panic.rs`) and releases the wait per kind (#2646). **It is not
+  put on the generic route (re-listing, processing count)** (#477).
+  - For the kinds that can be rebuilt (LIST_DIR / TREE_EXPAND / PREVIEW / INFO_METADATA /
+    FOLDER_SIZE), it builds the failure version of the dedicated message and posts it, passing it
+    through the same receiver and borrowing convention as a normal completion. TREE_EXPAND finds the
+    owner of the `job_id` among the 6 waits and decides the target.
+  - For the kinds whose material does not remain on the UI side (SORT / RESOLVE_SHORTCUT /
+    RESOLVE_DUPLICATE_NAME / METADATA_SCAN), the wait field is removed directly. METADATA_SCAN neither
+    resubmits nor applies the pattern mark (an input that panics will panic every time, which would
+    make a panic → resubmit loop). If the immediate filter on a metadata condition is in effect, it
+    switches the placeholder of the list to a failure and notifies—the "loading" display is decided
+    not by the presence of the job but by whether `Unscanned` remains in the key, so merely removing
+    the wait does not clear it.
+  - ROLE_RESOLVE does nothing. It matches the existing treatment in which in_flight remains even on an
+    `Err` of `resolve`, so as not to resubmit at every sync of the visible range and repeat the panic
+    (it is resolved by scrolling out of range or by a re-listing).
+  - For the kinds where the user's operation would end without any response (folder size, opening a
+    shortcut, duplicate, a pattern mark that had a wait), an error is notified. The exception is SORT,
+    which does not notify (the display of the header returns to the original order, and it can be seen
+    that the operation did not take effect).
+- `list_jobs()` returns the **unfinished jobs (both waiting and running)** as `JobDescriptor`
+  (`JobId` / `JobStatus` / `JobLane` / `op_type` / submission time) in ascending `JobId` order
+  (#2018). The numbering is monotonic, so ascending = submission order, and **even two jobs
+  submitted at the same time have a deterministic order**. A finished job disappears from the registry
+  and so does not appear. **No display text is carried**—so as not to bring i18n (`fl!`) into the
+  application layer, the UI side looks it up from the `op_type`. The summary of the target ("`report.txt`
+  and 3 more → `D:\backup`") is also the UI side's own, and lives in the `OpLabel` of
+  `WindowState.ui.pending_op_labels`.
+- `request_cancel(JobId)` raises the target job's token. A job waiting in the queue is also a target,
+  and if the token is raised just before execution it does not run and completes as `Cancelled`.
 
-## UI スレッドとの連携（Win32 互換）
+## Coordination with the UI thread (Win32 compatibility)
 
-- 完了/進捗/キャンセルは `AppMessage::FileOpComplete` / `FileOpProgress` / `FileOpCancel` で UI スレッドへ
-  伝達する。搬送は単一の `WM_APP_DISPATCH` で、`LPARAM` は常に `Box::into_raw(Box<AppMessage>)` の生
-  ポインタ、`WPARAM` は未使用（`0`）。#685 で旧 `WM_APP_FILE_OP_*` 等の個別メッセージから集約した。
-- 進捗・完了はペイロード（`ProgressPayload` / `CompletePayload`）をバリアントに内包し、含まれる `JobId` で
-  UI 側がジョブを区別してダイアログへ振り分ける。送信は `FileOperationNotifier` の本番実装
-  `FileOperationWindowsNotifier`（presentation）が `post_app_message` で行う。
-- キャンセルは進捗ダイアログのキャンセルボタンが `AppMessage::FileOpCancel { job_id }` を投函し、UI 側が
-  `request_cancel(JobId)` を呼ぶ。`job_id` はバリアントに内包する（旧方式の `WPARAM` 搬送は廃止）。
-- 進捗のスロットリング（100ms）は `JobId` 単位で行う。最終進捗（`total_items > 0` かつ
-  `processed_items >= total_items`）はスロットルをバイパスし、同時にそのジョブのスロットル状態を解放する。
-- 読み取り系ジョブは結果データ（`Vec<FileItem>` や解決値）を `Result<(), AppError>` に載せられないため、
-  `ListDirComplete` / `ListDirPartial` / `TreeExpandComplete` / `RoleResolved` / `SortDone` / `PreviewReady` /
-  `ShortcutResolved` / `DuplicateNameResolved` / `FolderSizeUpdate` の専用バリアントと、対応する専用
-  Notifier トレイトを持つ。`FolderSizeUpdate`（#39）だけは完了時の 1 回ではなく**走査中も届く**
-  （100ms で間引く。間引かないと小さいフォルダーが大量にある木でメッセージキューが埋まる）。
-  `DuplicateNameResolved`（#1087）だけは結果を表示に使うのではなく、受け取った UI が**そこで初めて入力
-  ダイアログを開く**（解決した一意名がダイアログの初期値になる）。
-- 詳細なメッセージフローは [`async_message_flow.md`](async_message_flow.md) を参照。
-- 未完了ジョブの一覧は `JobManager::list_jobs()`（#2018）が返し、**ジョブ一覧**（#2019、
-  `presentation/dialogs/job_list_dialog.rs`）が出す。待機中か実行中かを知っているのは
-  `JobManager` だけで、対象の要約を持っているのは投入時に控えた UI 側の `pending_op_labels`
-  だけなので、行はその 2 つを突き合わせて組む（`presentation/components/job_list.rs`）。
-  一覧からの中止は進捗ダイアログの中止ボタンと同じ `AppMessage::FileOpCancel` へ落ち、
-  合流点は `handle_file_op_cancel` の 1 つのまま。
-  - 旗が**項目の内部**まで届くかは FS 側の配線で決まる。複製（`DuplicateJob` →
-    `WritableFileSystem::duplicate_item`）は #2066 まで旗の引数を持たず、項目の間でしか止まれなかった
-    ——利用者が選ぶのは大抵 1 件なので「ジョブを中止」が一度も効かない形。いまはローカルが
-    中止専用の `ProgressSink`（進捗コールバック無し）を `Advise` してシェル転送の内部で止まり、
-    子を 1 つずつ運ぶ FS（REST クラウド／S3）は子の間で見る。進捗通知を足していないので
-    自前の進捗ダイアログの生成条件には触れず、シェルの進行状況窓（#1021）と二重にはならない。
-    **サーバー側で運ぶ Graph は旗を受けても見ない**——202 の後に打ち切れるのは monitor URL の
-    監視だけで、コピーは向こうで完了し宛先が遅れて現れる。「中止」と記録した生成物は実績に
-    載らず Undo できないので、止められないものを中止と言わない（完走を待って実績に載せる）。
-- 完了したジョブは registry に残らない（上の #450）ので、完了通知の合流点
-  `handle_file_op_complete` が `UIState::job_history`（#2020、
-  `presentation/components/job_history.rs`。直近 100 件・セッション内のみ）へ種別・対象・
-  結末・エラー本文を積み、ジョブ一覧の下段「完了」の区画が新しい順に出す。判断の記録は
-  [`job_queue_visibility.md`](job_queue_visibility.md) の「完了ジョブの履歴」。
+- Completion / progress / cancel are conveyed to the UI thread by `AppMessage::FileOpComplete` /
+  `FileOpProgress` / `FileOpCancel`. The transport is a single `WM_APP_DISPATCH`, where `LPARAM` is
+  always the raw pointer of `Box::into_raw(Box<AppMessage>)` and `WPARAM` is unused (`0`). It was
+  consolidated in #685 from the former individual messages such as `WM_APP_FILE_OP_*`.
+- Progress and completion embed their payloads (`ProgressPayload` / `CompletePayload`) in the
+  variants, and the UI side tells jobs apart by the `JobId` they contain and routes them to the
+  dialogs. The sending is done by `FileOperationWindowsNotifier` (presentation), the production
+  implementation of `FileOperationNotifier`, with `post_app_message`.
+- For cancel, the cancel button of the progress dialog posts `AppMessage::FileOpCancel { job_id }`,
+  and the UI side calls `request_cancel(JobId)`. The `job_id` is embedded in the variant (the former
+  transport by `WPARAM` has been abolished).
+- The throttling of progress (100 ms) is done per `JobId`. The final progress (`total_items > 0` and
+  `processed_items >= total_items`) bypasses the throttle and at the same time releases that job's
+  throttle state.
+- Read jobs cannot put result data (a `Vec<FileItem>` or a resolved value) in a `Result<(), AppError>`,
+  so they have dedicated variants — `ListDirComplete` / `ListDirPartial` / `TreeExpandComplete` /
+  `RoleResolved` / `SortDone` / `PreviewReady` / `ShortcutResolved` / `DuplicateNameResolved` /
+  `FolderSizeUpdate` — and the corresponding dedicated Notifier traits. Only `FolderSizeUpdate` (#39)
+  arrives **during the scan** and not just once on completion (thinned out at 100 ms; without thinning,
+  the message queue would be filled in a tree with a large number of small folders). Only
+  `DuplicateNameResolved` (#1087) is not used to display its result: the UI that received it **opens
+  the input dialog only then** (the resolved unique name becomes the initial value of the dialog).
+- For the detailed message flow, see [`async_message_flow.md`](async_message_flow.md).
+- The list of unfinished jobs is returned by `JobManager::list_jobs()` (#2018) and shown by the **job
+  list** (#2019, `presentation/dialogs/job_list_dialog.rs`). Only the `JobManager` knows whether a job
+  is waiting or running, and the only holder of the summary of the target is the UI side's
+  `pending_op_labels` noted at submission, so a row is built by matching those two
+  (`presentation/components/job_list.rs`). Canceling from the list falls into the same
+  `AppMessage::FileOpCancel` as the cancel button of the progress dialog, and the merge point remains
+  the single `handle_file_op_cancel`.
+  - Whether the flag reaches **the inside of an item** is decided by the FS-side wiring. Duplicate
+    (`DuplicateJob` → `WritableFileSystem::duplicate_item`) had no flag argument until #2066 and could
+    stop only between items—since the user usually selects one item, a form in which "cancel the job"
+    never worked. Now the local one `Advise`s a cancel-only `ProgressSink` (with no progress callback)
+    and stops inside the shell transfer, and an FS that carries children one at a time (REST clouds /
+    S3) looks between the children. No progress notification was added, so the creation condition of
+    the app's own progress dialog is untouched and it does not double up with the shell's progress
+    window (#1021). **Graph, which carries on the server side, does not look at the flag even when it
+    receives it**—after the 202, only the monitoring of the monitor URL can be cut off, and the copy
+    completes over there and the destination appears with a delay. A product recorded as "canceled"
+    would not go in the results and could not be undone, so what cannot be stopped is not called a
+    cancel (it waits for completion and goes into the results).
+- A finished job does not remain in the registry (#450 above), so the merge point of the completion
+  notification `handle_file_op_complete` pushes the kind, target, outcome and error text into
+  `UIState::job_history` (#2020, `presentation/components/job_history.rs`; the latest 100 entries,
+  within the session only), and the "Completed jobs" section in the lower part of the job list shows them
+  newest first. The record of the decision is in "History of completed jobs" of
+  [`job_queue_visibility.md`](job_queue_visibility.md).
 
-### 完了時アクションの台帳（#1460）
+### The ledger of completion actions (#1460)
 
-進捗ダイアログの「完了時」コンボで予約した電源操作は、**プロセス内の全窓でジョブが無くなった**ときに
-実行します。`JobManager` と `processing_tasks_count` は窓ごとにある（#798）ので、窓 1 枚の数だけを
-見ると別の窓のコピー中に実行してしまいます。そこで各窓が自分の「処理中」
-（`processing_tasks_count > 0 || command_sequence.is_some()`）を
-`presentation/windows/finish_action.rs` のスレッドローカルな台帳へ書き、判定は台帳全体で行います
-（窓どうしの `WindowState` は覗き合わない）。
+A power operation reserved with the "When done" combo of the progress dialog is executed when
+**no window in the process has a job left**. The `JobManager` and `processing_tasks_count` exist per
+window (#798), so looking only at the count of one window would execute it while another window is
+copying. So each window writes its own "processing" state
+(`processing_tasks_count > 0 || command_sequence.is_some()`) into a thread-local ledger in
+`presentation/windows/finish_action.rs`, and the decision is made on the ledger as a whole (the
+`WindowState`s of the windows do not peek at each other).
 
-- 書く地点は、投入の合流点 `record_job_submission`、完了の合流点 `handle_file_op_complete`、
-  内蔵コマンドの列（#1536）の開始・終了、窓の `WM_DESTROY`（`forget_window`）。**処理中のまま壊れた
-  窓は孤児として数え続ける**（`JobManager` は `Drop` でジョブを止めず、完了通知は壊れた窓へ届かない。
-  外して落ち着いた扱いにすると残ったジョブの書き込み中に電源を落とす）。`Dedicated` 経路は
-  `processing_tasks_count` と同じ線引きで数えない。
-- 全窓が落ち着いた遷移で予約があれば `AppMessage::CheckFinishAction` を**投函**する。その場で
-  カウントダウンを出さないのは、落ち着いた地点が完了処理や列の判定の途中で、次の投入より先に
-  判定を確定させないため。配送先で再確認してから `NextFilerFinishActionWindow` を開く。
-- カウントダウン中の中断・停止・実行の判定は純関数 `tick_decision`。実行は
-  `infrastructure/power.rs`、失敗と予約の取り消しは `AppMessage::FinishActionNotice`。
-- 予約は台帳に 1 つだけで config には書かず、実行・取り消しで「何もしない」へ戻る。
-- UI 仕様: [progress.md §12](../specs/ui/dialogs/progress.md)
-- 同じ台帳の**窓ごとの**「処理中→落ち着いた」遷移で、注意喚起（#2669、タスクバー点滅・最小化からの
-  復帰）の `AppMessage::RequestAttention` も投函する。こちらは全窓を待たず、配送先で「その窓がまだ
-  落ち着いているか」を確かめ直す。ジョブの入力待ち（`Win32JobUiDelegate` の上書き確認・書庫の
-  パスワード）はワーカースレッドから同じメッセージを投函する。判定は `presentation/windows/attention.rs`、
-  UI 仕様は [progress.md §13](../specs/ui/dialogs/progress.md)
+- The places that write are the merge point of submission `record_job_submission`, the merge point of
+  completion `handle_file_op_complete`, the start and end of a built-in command sequence (#1536), and
+  the window's `WM_DESTROY` (`forget_window`). **A window destroyed while processing continues to be
+  counted as an orphan** (`JobManager` does not stop jobs on `Drop`, and the completion notification
+  does not reach a destroyed window. Removing it and treating things as settled would cut the power
+  while the remaining jobs are writing). The `Dedicated` route is not counted, drawing the line in the
+  same place as `processing_tasks_count`.
+- On the transition where all windows have settled, if there is a reservation, it **posts**
+  `AppMessage::CheckFinishAction`. The countdown is not shown on the spot because the settled point is
+  in the middle of completion handling or the decision of a sequence, and the decision must not be
+  finalized ahead of the next submission. After rechecking at the delivery destination, it opens
+  `NextFilerFinishActionWindow`.
+- The decision to interrupt, stop or execute during the countdown is the pure function `tick_decision`.
+  Execution is in `infrastructure/power.rs`, and failure and cancellation of the reservation are in
+  `AppMessage::FinishActionNotice`.
+- There is only one reservation in the ledger and it is not written to the config; execution or
+  cancellation returns it to "do nothing".
+- UI specification: [progress.md §12](../specs/ui/dialogs/progress.md)
+- On the **per-window** "processing → settled" transition of the same ledger, it also posts the
+  `AppMessage::RequestAttention` of the attention call (#2669, flashing the taskbar and restoring from
+  minimized). This one does not wait for all windows, and rechecks at the delivery destination "whether
+  that window is still settled". When a job waits for input (the overwrite confirmation and the archive
+  password of `Win32JobUiDelegate`), the same message is posted from the worker thread. The decision is
+  in `presentation/windows/attention.rs`, and the UI specification is
+  [progress.md §13](../specs/ui/dialogs/progress.md)
 
-## 後続子 Issue のスコープ外
+## Out of scope for the follow-up child Issues
 
-- **Undo/Redo**（`FileUndoManager` 相当）— Epic #443 の対象外。後に #541（コマンドスタック基盤）以降で
-  実装し、copy/move のジョブ側配線は #560 で入った（[Undo / Redo サブシステム](undo_redo.md)）。
+- **Undo/Redo** (the equivalent of `FileUndoManager`)—out of scope for Epic #443. It was implemented
+  later in #541 (the command stack foundation) onward, and the job-side wiring of copy/move came in
+  with #560 ([the Undo / Redo subsystem](undo_redo.md)).
 
-なお #445 で用意した Concurrent レーンへの読み取り系ジョブ移行（一覧取得 #451 / ツリー展開 #452）は
-完了済みで、その後も新規の読み取り系ジョブが同レーンへ追加されている（上記「実行レーン」の表を参照）。
+Note that the migration of read jobs to the Concurrent lane prepared in #445 (listing #451 / tree
+expansion #452) is already complete, and new read jobs have been added to that lane since then (see
+the table in "Execution lanes" above).

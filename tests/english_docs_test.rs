@@ -24,15 +24,6 @@ use nextfiler::infrastructure::i18n::contains_japanese;
 /// Remove a line when the document is translated; never add one.
 const PENDING_JA: &[&str] = &[
     // D3 #2595 — developer documents
-    "docs/dev/README.md",
-    "docs/dev/architecture.md",
-    "docs/dev/architecture/async_message_flow.md",
-    "docs/dev/architecture/directory_watcher.md",
-    "docs/dev/architecture/error_handling.md",
-    "docs/dev/architecture/file_operation_jobs.md",
-    "docs/dev/architecture/job_queue_visibility.md",
-    "docs/dev/architecture/undo_redo.md",
-    "docs/dev/architecture/virtual_path.md",
     "docs/dev/development/accessibility.md",
     "docs/dev/development/app_icon.md",
     "docs/dev/development/archive_providers.md",

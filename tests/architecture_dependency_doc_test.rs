@@ -1,4 +1,4 @@
-//! `docs/dev/architecture.md` 「原則 2 の例外（意図された依存）」の一覧が、`src/application/` の
+//! `docs/dev/architecture.md` 「Exceptions to Principle 2 (Intended Dependencies)」の一覧が、`src/application/` の
 //! 実際の `crate::infrastructure` 参照と一致していることを検証する（#1544）。
 //!
 //! この一覧は Application 層にモジュールが増えるたび**黙ってずれる**。#1523 で見つかった
@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 const NEEDLE: &str = "crate::infrastructure";
 
 /// 一覧が置かれている節の見出し。
-const SECTION_HEADING: &str = "#### 原則 2 の例外（意図された依存）";
+const SECTION_HEADING: &str = "#### Exceptions to Principle 2 (Intended Dependencies)";
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -274,11 +274,11 @@ fn read_document() -> Documented {
          表の書式が変わっていないか確認する"
     );
 
-    // doc コメントのみと注記されたファイル（`**N 件**（`a.rs` / `b.rs` …）` の括弧内）。
-    let doc_only = backticked(between(&section, "件**（", "）").unwrap_or_else(|| {
+    // doc コメントのみと注記されたファイル（`**N files** (`a.rs` / `b.rs` …)` の括弧内）。
+    let doc_only = backticked(between(&section, " files** (", ")").unwrap_or_else(|| {
         panic!(
             "docs/dev/architecture.md に doc コメントのみのファイルを列挙した \
-             `**N 件**（…）` が見つからない"
+             `**N files** (…)` が見つからない"
         )
     }));
 
@@ -313,7 +313,7 @@ fn between<'a>(text: &'a str, open: &str, close: &str) -> Option<&'a str> {
 
 /// 節の本文から `prefix` と `suffix` に挟まれた 10 進数を読む。
 ///
-/// `prefix` は `suffix` の**直前にあるもの**を採る（`うち ` のように節内で複数回現れる
+/// `prefix` は `suffix` の**直前にあるもの**を採る（` files**` のように節内で複数回現れる
 /// 語があるため、前から順に探すと別の箇所を掴む）。
 fn number_between(section: &str, prefix: &str, suffix: &str) -> usize {
     let missing = || -> ! {
@@ -439,38 +439,38 @@ fn dependency_counts_match_source() {
 
     let expected: [(&str, &str, usize, &str); 6] = [
         (
-            "テストコードを除いた**全 ",
-            " モジュール**",
+            "**all ",
+            " modules**",
             measured.real.len(),
             "実依存のモジュール数",
         ),
         (
-            "は **",
-            " ファイル**返す",
+            "returns **",
+            " files**",
             measured.total(),
             "`crate::infrastructure` が出現するファイル総数",
         ),
         (
-            "うち ",
-            " 件は",
+            "Of these, ",
+            " are test code",
             measured.test_code.len(),
             "`job_manager_test/` 配下のテストコード",
         ),
         (
-            "残る ",
-            " 件のうち",
+            "of the remaining ",
+            " files, **",
             measured.non_test(),
             "テストコードを除いたファイル数",
         ),
         (
-            "のうち **",
-            " 件**",
+            "files, **",
+            " files** (",
             measured.doc_only.len(),
             "doc コメントのリンクだけのファイル数",
         ),
         (
-            "実依存は上の表の ",
-            " モジュールがすべて",
+            "exactly the ",
+            " modules in the table",
             measured.real.len(),
             "実依存のモジュール数（結びの再掲）",
         ),

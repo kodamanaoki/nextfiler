@@ -108,3 +108,17 @@ When a concept is missing, add it here in the same PR that first needs it.
 | 変異検証 | mutation check | | Breaking the code on purpose to see that a test fails. |
 | 空回り | vacuous | | A check that passes because it checks nothing. |
 | 縛る / 固定する | bind / pin | | A test that *binds* a behavior fails when the behavior changes. |
+| 器 | container | | Something that holds other items or other values: a folder, a library, a wrapper type. |
+| 記述子 | descriptor | | A value that describes how something is shown or handled, such as a column or a section. |
+| 台帳 | ledger | | A record kept in order so that later steps can look up what was done or what is in progress, such as the undo history. |
+| 門 | gate | | A check placed at the single place every route passes, so that a route that bypasses it fails a test. |
+| 降下 | descent | | Walking down from a selected folder to the items under it during a transfer. |
+| 引換券 | claim ticket | | A guard that carries an in-progress mark with a request or a result and lowers the mark when it is dropped. |
+| 取り消し印 | cancel mark | | A flag set when work is detached or canceled so that a computation still running can see it and stop. |
+| 前向き操作 | forward operation | | The operation the user performed, as opposed to its reverse operation. |
+| 逆操作 | reverse operation | | The operation that undoes a recorded forward operation. |
+| 再適用 | re-application | | Running a recorded forward operation again on Redo. |
+| 可逆 / 非可逆 | reversible / irreversible | `is_undoable` | Whether the reverse operation of a record is defined and allowed. |
+| 実績 | results | | What a job reports it actually did, item by item, as opposed to what was planned. |
+| 完了通知 | completion notification | `CompletePayload` | The message a job sends to the UI thread when it ends. |
+| 不透明な locator | opaque locator | `is_opaque_sharing_location` | A location that is kept exactly as given and has no parent or children, such as a sharing link. |

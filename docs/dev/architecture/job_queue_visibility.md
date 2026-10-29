@@ -1,475 +1,550 @@
-# ジョブキューの可視化と実行モデルの分割
+# Job queue visibility and splitting the execution model
 
-検討 Issue #1354（ジョブ一覧 UI）と #1475（コピーキューの自動並列化）の結論を記録する。
-両者は独立した機能に見えるが、**片方の前提がもう片方**であることが調査で判明したため 1 つの文書にまとめる
-（詳細は「#1475 の結論」の節）。
+This records the conclusions of the examination Issue #1354 (the job list UI) and #1475 (automatic
+parallelization of the copy queue). The two look like independent features, but the investigation
+found that **the premise of one is the other**, so they are put into one document (details in the
+section "Conclusion of #1475").
 
-現在の実装そのものは [file_operation_jobs.md](file_operation_jobs.md) を参照。この文書は
-**検討と決定の記録**で、#2018〜#2022 と #1475 は実装済み（各節に「完了」「解消」を付けてある）。
-「起票時」「当時」と書いた箇所はその時点の実測で、今のコードの説明ではない。
-この先に何かを足すときは、ここに残した判断（見送った理由・守る不変条件）に従う。
+For the current implementation itself, see [file_operation_jobs.md](file_operation_jobs.md). This
+document is **a record of examination and decisions**, and #2018 to #2022 and #1475 are implemented
+(each section carries "done" or "resolved"). Passages that say "at filing" or "at the time" are
+measurements from that point and do not describe today's code. When something is added from here on,
+follow the decisions left here (the reasons for deferring, and the invariants to keep).
 
-## 現状の実測
+## Measurements of the current state
 
-Issue 本文の「Exclusive レーンのキューで順番待ちしているジョブは UI から見えない」は正しいが、
-何が足りないかの内訳は本文よりも細かい。着手前に数えた結果を残す。
+The sentence in the Issue body, "jobs waiting in the Exclusive lane's queue are invisible to the UI",
+is correct, but the breakdown of what is missing is finer than the body says. The results counted
+before starting are kept here.
 
-| 論点 | 実測 |
+| Point | Measurement |
 | --- | --- |
-| 待機ジョブの列挙 | **起票時は状態は取れるが API が無かった。** `submit()` は投入時点で registry へ `Queued` を入れ、`run_job` が走り始めて初めて `Running` に変えるので、「いま待っている `JobId` の集合」は当時の registry にも**あった**。無かったのは列挙 API と記述メタデータで、**どちらも #2018 で入れた**（`JobEntry` / `JobManager::list_jobs()`） |
-| 待機ジョブの**順序** | **起票時は取れなかった。** Exclusive レーンは `crossbeam_channel::unbounded()` で、待機中のジョブ本体は channel の中にあり、channel は覗くことも要素を抜くこともできなかった（件数だけは `Sender::len()` で取れる）。**並べ替えを見送る理由はここ**であって、列挙ができない理由ではない。**#1475 で待機列は `Dispatcher` が持つ `queue: VecDeque<Pending>` に移り、channel は投入口（`Sender<Submission>`）だけになった**（`job_manager.rs`）。キューは Dispatcher スレッドの私物なので、外から並べ替えるには Dispatcher へ制御メッセージを足す必要がある |
-| 待機ジョブのキャンセル | **既にできる。** `submit()` は投入時点でトークンを登録し、`run_job` は `execute()` の前にトークンを見て、立っていれば実行せず `Cancelled` として完了通知を出す。**欠けているのは JobId を名指しする UI だけ**である |
-| registry の中身 | 起票時は `HashMap<JobId, JobStatus>` で、状態の 2 値しか持たなかった（**何のジョブで何を対象にしているかを持たない**）。**#2018 で `JobEntry`（状態 / レーン / `op_type` / 投入時刻）へ広げ、`list_jobs()` を生やした。** `job_status()` の本番利用者が存在しない（読者はテストのみ）のは #450 のまま |
-| UI 側が持っている材料 | 起票時は `WindowState.ui.pending_op_labels: HashMap<JobId, String>` が**汎用文言だけ**を持ち、2 本のコピーが並んでも見分けられなかった。**#2018 で `OpLabel { operation, target }` へ分けた**（`presentation/windows/window_state/op_label.rs`）。`target` は「`report.txt` ほか 3 件 → `D:\backup`」の形で、動詞ごとの合流点（転送 / 削除 / 単体リネーム / 一括リネーム / 複製）が投入時に組む |
-| ラベルの網羅 | 起票時は `current_op_label` を立てる箇所が本番 18 か所で、`CreateDir` / `CreateFile` / 単体 `Rename` / `CreateFromTemplate` / `Compress` / **書庫まるごとの `Extract`** / `Split` / `Join` / `RestoreAllItems`（#1326 のごみ箱を空にする側）には無く、`build_operation_label` の `unwrap_or_default()` で**空文字**になっていた。**#2018 でこの 9 経路へ動詞を足して 27 か所にし、`tests/job_bookkeeping_convergence_test.rs` が集合として固定している**（新しい投入経路をラベル無しで足すと赤くなる）。なお選択項目の復元（`handle_restore_items`）はジョブを起こさず UI スレッドで同期実行するので、そもそも一覧に載らない |
-| ラベルが**進捗ダイアログには出ない**操作 | `RestoreAllItemsJob::execute` は `ctx.progress` を 1 度も呼ばない（実体は項目ごとの `IContextMenu` の `undelete` verb で、進捗はシェルが自前の窓 `OperationStatusWindow` に出す）。進捗通知が来ないと `handle_file_op_progress` は `create_progress_dialog` へ入らないので、**「すべて元に戻す」には進捗ダイアログ自体が存在しない**（2026-09-09 実測。1000 件・320MB のごみ箱で 56.6 秒かかる間、`NextFilerMultiFileProgressDialog` は可視・非可視のどちらでも 1 度も現れない）。`progress-operation-restore-all` は `pending_op_labels` には積まれるので、**この文言を実際に見せられるのは #2019 の一覧が入ってから**。同じ理屈で、新規フォルダー / 新規ファイル / テンプレート / 単体リネームは進捗が来る前に終わるため、実機でラベルを目視できない |
-| 完了ジョブの履歴 | 起票時は**無かった。** registry は完了通知の直前にエントリを消す（#450。実行中追跡専用という設計判断）。通知履歴（#1411）は `ToastManager::show()` を通ったものだけを控える。**成功した完了はトーストを出さないので載らない。失敗は深刻度が `Notice` / `Recoverable` のときだけトーストとして載る**（`ErrorPresenter::routes_to_toast`。分割・結合の失敗や `AlreadyExists` / `Unsupported` が該当）が、`JobId` を持たず何を対象にした操作かも分からない。**#2020 で `UIState::job_history`（`presentation/components/job_history.rs`）へ入れた**——下の「完了ジョブの履歴」の節 |
+| Enumerating waiting jobs | **At filing, the state could be obtained but there was no API.** `submit()` puts `Queued` into the registry at submission, and `run_job` changes it to `Running` only when it starts running, so "the set of `JobId`s that are waiting now" **existed** in the registry even then. What was missing were the enumeration API and the descriptive metadata, and **both were added in #2018** (`JobEntry` / `JobManager::list_jobs()`) |
+| The **order** of waiting jobs | **It could not be obtained at filing.** The Exclusive lane was a `crossbeam_channel::unbounded()`, the bodies of waiting jobs were inside the channel, and the channel could neither be peeked into nor have elements removed from it (only the count could be had with `Sender::len()`). **This is the reason for deferring reordering**, not a reason why enumeration was impossible. **With #1475 the waiting queue moved to the `queue: VecDeque<Pending>` that the `Dispatcher` holds, and the channel became only the entrance (`Sender<Submission>`)** (`job_manager.rs`). The queue is the Dispatcher thread's private property, so reordering from outside would require adding a control message to the Dispatcher |
+| Canceling a waiting job | **Already possible.** `submit()` registers the token at submission, and `run_job` looks at the token before `execute()`, and if it is raised it does not run and sends the completion notification as `Cancelled`. **What is missing is only a UI that names a JobId** |
+| The contents of the registry | At filing it was a `HashMap<JobId, JobStatus>` and held only the two values of the state (**it does not hold what job it is or what it targets**). **#2018 widened it to `JobEntry` (state / lane / `op_type` / submission time) and added `list_jobs()`.** That `job_status()` has no production user (the only readers are tests) is as of #450 |
+| The material the UI side holds | At filing, `WindowState.ui.pending_op_labels: HashMap<JobId, String>` held **only a generic text**, so two copies side by side could not be told apart. **#2018 split it into `OpLabel { operation, target }`** (`presentation/windows/window_state/op_label.rs`). `target` has the form "`report.txt` and 3 more → `D:\backup`", and the merge point of each verb (transfer / delete / single rename / batch rename / duplicate) builds it at submission |
+| Coverage of the labels | At filing there were 18 production places that raise `current_op_label`, and `CreateDir` / `CreateFile` / single `Rename` / `CreateFromTemplate` / `Compress` / **`Extract` of a whole archive** / `Split` / `Join` / `RestoreAllItems` (the empty-the-Recycle-Bin side of #1326) had none, so they became an **empty string** through the `unwrap_or_default()` of `build_operation_label`. **#2018 added a verb to these 9 routes, making 27 places, and `tests/job_bookkeeping_convergence_test.rs` pins it as a set** (adding a new submission route without a label turns it red). Note that restoring selected items (`handle_restore_items`) does not start a job and runs synchronously on the UI thread, so it never appears in the list in the first place |
+| Operations whose label is **not shown in the progress dialog** | `RestoreAllItemsJob::execute` never calls `ctx.progress` (the substance is the `undelete` verb of `IContextMenu` for each item, and the shell shows progress in its own window, `OperationStatusWindow`). Without a progress notification `handle_file_op_progress` does not enter `create_progress_dialog`, so **a progress dialog itself does not exist for "Restore All"** (measured 2026-09-09. While a Recycle Bin of 1000 items and 320 MB takes 56.6 seconds, `NextFilerMultiFileProgressDialog` never appears, visible or invisible). `progress-operation-restore-all` is pushed into `pending_op_labels`, so **this text can actually be shown only once the list of #2019 is in**. By the same logic, new folder / new file / template / single rename finish before any progress arrives, so the label cannot be seen by eye in the app |
+| History of completed jobs | At filing there was **none.** The registry deletes the entry just before the completion notification (#450; a design decision that it is dedicated to tracking running jobs). The notification history (#1411) keeps only what went through `ToastManager::show()`. **A successful completion shows no toast, so it is not recorded. A failure is recorded as a toast only when its severity is `Notice` / `Recoverable`** (`ErrorPresenter::routes_to_toast`; a failure of split / join, and `AlreadyExists` / `Unsupported`, apply), but it carries no `JobId` and does not tell what the operation targeted. **#2020 put it into `UIState::job_history` (`presentation/components/job_history.rs`)**—see the section "History of completed jobs" below |
 
-### 記帳の合流点は 1 つではなく 3 つだった（#2018 で畳んだ）
+### The bookkeeping merge point was three, not one (consolidated in #2018)
 
-`with_job_manager_history` の doc コメントは「**すべてのファイル操作ジョブはここを通す**」と書いていたが、
-これは実測で偽だった。`processing_tasks_count += 1`（＝投入を数える行）を数えると 3 か所あった。
+The doc comment of `with_job_manager_history` said "**every file operation job goes through here**",
+but measurement showed this was false. Counting `processing_tasks_count += 1` (= the line that counts
+a submission) found 3 places.
 
-| 場所 | 通る操作 | `pending_parent_reloads` |
+| Place | Operations that pass | `pending_parent_reloads` |
 | --- | --- | --- |
-| `FileOperationController::with_job_manager_history` | 通常のファイル操作全般 | 積む |
-| `FileOperationController::start_apply_view_props` | ビュー設定のサブツリー適用（#485） | **積まない** |
-| `UndoController::finish_submit` | Undo / Redo の実行（#541） | **積まない** |
+| `FileOperationController::with_job_manager_history` | File operations in general | Pushes |
+| `FileOperationController::start_apply_view_props` | Applying view properties to a subtree (#485) | **Does not push** |
+| `UndoController::finish_submit` | Running Undo / Redo (#541) | **Does not push** |
 
-後ろ 2 つは同じ後始末（カウント・ラベル・ステータスバー更新・ダイアログのラベル再構成）を自前で書き写していた。
-**ジョブ一覧はこの 3 か所すべてから材料を受け取れないと、Undo 中とビュー設定適用中だけ一覧から消える**ので、
-記述子を足す前にここを 1 本へ畳んだ。これは #1306 が一度踏んだ形（独自に書いた投入経路が
-静かに取りこぼす）の再来で、doc コメントだけが「合流点は 1 つ」を守っていた。
+The latter two had copied out the same cleanup (the count, the label, the status bar update, and
+rebuilding the labels of the dialog) by themselves. **If the job list could not receive material from
+all three places, it would lose entries during Undo and during applying view properties only**, so
+this was folded into one before the descriptor was added. This is the shape that #1306 stepped on once
+(a submission route written on its own quietly drops things) coming back, and only a doc comment was
+keeping "the merge point is one".
 
-**現在の合流点は `FileOperationController::record_job_submission` の 1 つ**で、3 経路はどれもここを呼ぶ。
-経路に固有の登録（親リロード / 履歴文脈 / サブツリー適用の収集先 / Undo の pending）は呼び出し元に残して
-ある——後ろ 2 つが積まないのが正しい挙動なので、共通部へ寄せてはいけない。
+**The current merge point is the single `FileOperationController::record_job_submission`**, and all
+three routes call it. The registrations specific to a route (parent reload / history context / the
+collection target of a subtree application / Undo's pending) are left with the caller—the latter two
+do not push, and that is the correct behavior, so they must not be moved into the common part.
 
-**唯一であることは doc ではなく検査が守る。** `tests/job_bookkeeping_convergence_test.rs` が `syn` の AST で
-`processing_tasks_count` への加算と `pending_op_labels.insert` を数え、`record_job_submission` 以外に
-現れたら赤くする。走査が全件「対象外」に倒れても緑にならないよう、書き方を並べた見本（陽性対照）と
-実ツリーからの収集件数の下限を対で置いてある。
+**That it is the only one is guarded by a check, not by a doc.** `tests/job_bookkeeping_convergence_test.rs`
+counts the additions to `processing_tasks_count` and `pending_op_labels.insert` with the `syn` AST, and
+turns red if they appear anywhere other than `record_job_submission`. So that it does not stay green
+when the scan falls entirely to "out of scope", it places a sample listing the ways of writing it (a
+positive control) and a lower bound on the number collected from the real tree, as a pair.
 
-### 「残り N 件」はレーンを跨いで数えていた（#2022 で修正済み）
+### "N remaining" was counted across lanes (fixed in #2022)
 
-進捗ダイアログの操作ラベルに付く `progress-remaining-jobs`（「（残り N 件）」）は当初
-`processing_tasks_count - 1` で、doc は「Exclusive キューに溜まっている残りジョブ数」と説明していた。
-だが `processing_tasks_count` が数えているのは `CompletionRoute` が `Generic` / `GenericNoRefresh` の
-ジョブすべてで、**Concurrent レーンの `APPLY_VIEW_PROPS` / `SYNC_SCAN` / `HASH_FILES` / `FIND_DUPLICATES`
-が混ざる**。これらは待っておらず既に走っているので、「残り」という言葉が指すものと一致しない。
-既存の小さな欠陥として派生 Issue へ分け、#2022 で `list_jobs()` の記述子から
-**`lane == Exclusive` かつ `status == Queued`** を数える形へ直した
-（`FileOperationController::queued_exclusive_count`）。`processing_tasks_count` はステータスバー用として
-そのまま残る。
+The `progress-remaining-jobs` ("(N queued)") attached to the operation label of the progress dialog
+was at first `processing_tasks_count - 1`, and the doc explained it as "the number of remaining jobs
+piled in the Exclusive queue". But what `processing_tasks_count` counts is all the jobs whose
+`CompletionRoute` is `Generic` / `GenericNoRefresh`, and **the Concurrent lane's `APPLY_VIEW_PROPS` /
+`SYNC_SCAN` / `HASH_FILES` / `FIND_DUPLICATES` get mixed in**. These are not waiting but already
+running, so they do not match what the word "remaining" points to. It was split off into a derived
+Issue as an existing small defect, and #2022 changed it to count, from the descriptors of
+`list_jobs()`, those with **`lane == Exclusive` and `status == Queued`**
+(`FileOperationController::queued_exclusive_count`). `processing_tasks_count` is kept as it is for the
+status bar.
 
-`status` だけで絞ると別の形で再発する。`submit()` は Concurrent ジョブも `Queued` で registry に入れ、
-spawn したスレッドが `run_job` に入ってから `Running` にするが、ラベルの更新
-（`record_job_submission` → `refresh_progress_dialog_labels`）はその `submit()` と同期で走る。投入の瞬間の
-Concurrent ジョブはまず `Queued` に見え、ラベルは次の投入か完了まで更新されないので、
-「（残り 1 件）」が検証の終わりまで出続ける。
+Narrowing by `status` alone recurs in another form. `submit()` also puts a Concurrent job into the
+registry as `Queued`, and the spawned thread makes it `Running` after entering `run_job`, but the
+update of the label (`record_job_submission` → `refresh_progress_dialog_labels`) runs synchronously
+with that `submit()`. A Concurrent job at the moment of submission first looks `Queued`, and the label
+is not updated until the next submission or completion, so "(1 queued)" keeps showing until the end of
+the verification.
 
-同じ隙間は Exclusive の先頭にもある（PR #2048 のレビューで指摘）。レーンが空いているときに投入した
-Exclusive ジョブも、ラベルを組む瞬間はまだ `Queued` で、ワーカーが取り出して `Running` を書くのは
-その後。そのまま数えると検証（Concurrent）のダイアログへ「（残り 1 件）」が付く。`Running` 遷移で
-ラベルを更新する通知経路は足さず、**Exclusive に `Running` が無ければ先頭の 1 件を差し引く**ことで
-純関数のまま解いた——何も走っていなければディスパッチャは必ず先頭を起こすので、先頭は待っていない
-（#2022 当時はワーカーが単一スレッドで同じことが言えた）。並列実行（`parallel_transfers` 有効、#1475）では
-Exclusive にも同時に走るジョブがあるので、走っているジョブがあるときに投入した非競合のジョブも「これから
-走る」のに `Queued` で数えてしまう。キーはディスパッチャしか知らず、この純関数では見分けられない——
-その分は窓が開いた瞬間に全窓のラベルを引き直す（`handle_file_op_progress`）ことで消える
-（`file_operation_controller.rs` の `queued_exclusive_count` の doc）。
+The same gap exists at the head of Exclusive (pointed out in the review of PR #2048). An Exclusive job
+submitted while the lane is free is also still `Queued` at the moment the label is built, and the
+worker takes it and writes `Running` only after that. Counted as it is, "(1 queued)" gets attached to
+the dialog of the verification (Concurrent). Without adding a notification route that updates the label
+on the `Running` transition, it was solved while keeping the pure function by **subtracting the head
+one when there is no `Running` in Exclusive**—if nothing is running, the dispatcher always wakes the
+head, so the head is not waiting (at the time of #2022 the same could be said because the worker was a
+single thread). With parallel execution (`parallel_transfers` enabled, #1475) there are also jobs
+running at the same time in Exclusive, so a non-conflicting job submitted while some job is running is
+also about to run, yet is counted as `Queued`. The keys are known only to the dispatcher and this pure
+function cannot tell them apart—that portion disappears by redrawing the labels of all windows at the
+moment a window opens (`handle_file_op_progress`) (the doc of `queued_exclusive_count` in
+`file_operation_controller.rs`).
 
-## #1354 の結論: 一覧 UI を足す（検討クローズにはしない）
+## Conclusion of #1354: add a list UI (do not close it as considered)
 
-Issue の選択肢 3（「現状の進捗ダイアログで足りる」ならクローズ）は採らない。理由は 2 つある。
+Option 3 of the Issue (close it if "the current progress dialog is enough") is not taken. There are
+two reasons.
 
-1. **キャンセル機構は既に待機ジョブへ届いているのに、その入口だけが無い。** 実装の大半が済んでいて
-   UI が欠けているだけ、という状態は「足りている」とは言えない。
-2. **Exclusive レーンが直列である以上、待ち行列は必ずできる。** クラウド / リモート FS では
-   `CreateDir` や `Rename` すら遅くなり得るという理由で全ファイル操作を直列にしてある（#445）。
-   直列化を選んだ設計そのものが、待ち行列の可視化を要求している。
+1. **The cancellation mechanism already reaches waiting jobs, and only its entrance is missing.** A
+   state in which most of the implementation is done and only the UI is lacking cannot be called
+   "enough".
+2. **As long as the Exclusive lane is serial, a waiting queue necessarily forms.** All file operations
+   are made serial on the grounds that even `CreateDir` and `Rename` can become slow on cloud / remote
+   FSs (#445). The very design that chose serialization demands making the waiting queue visible.
 
-要件は調査 Issue 群（PPx `*job` #1331 / TC BTM #1333 / だいな #1334 / OC Taskmaster #1335 /
-DOpus Jobs Bar #1338 / Files #1341）で広く集まっているので、採否を明示する。
+Requirements have been gathered widely in the survey Issues (PPx `*job` #1331 / TC BTM #1333 / Dyna #1334
+/ OC Taskmaster #1335 / DOpus Jobs Bar #1338 / Files #1341), so adoption or deferral is stated
+explicitly.
 
-### 採るもの
+### Adopted
 
-- **実行中ジョブと待機中ジョブの一覧表示**（種別・対象・投入時刻・状態）
-- **一覧からの個別キャンセル**（実行中・待機中の双方。機構は既にある）
-- **完了ジョブのセッション内履歴**（結果とエラーの見返し。だいなのメッセージ画面が要件の出どころ）。
-  registry へ完了状態を戻すのではなく、通知履歴（#1411）と同じ**別のリングバッファ**として持つ——
-  #450 の「registry は実行中追跡専用」を崩さずに済み、上限件数の管理も既に前例がある
+- **A list display of running jobs and waiting jobs** (kind, target, submission time, state)
+- **Individual cancel from the list** (both running and waiting. The mechanism already exists)
+- **An in-session history of completed jobs** (to look back at results and errors; the source of the
+  requirement is Dyna's message screen). Rather than putting the completed state back into the
+  registry, it is kept as **a separate ring buffer** like the notification history (#1411)—this avoids
+  breaking #450's "the registry is dedicated to tracking running jobs", and there is already a
+  precedent for managing the maximum count
 
-### 見送るもの
+### Deferred
 
-| 要件 | 出どころ | 見送る理由 |
+| Requirement | Source | Reason for deferring |
 | --- | --- | --- |
-| キューの並べ替え | TC BTM | 起票時の理由は「待機列が `crossbeam_channel` である限り実現できない」だった。#1475 で待機列が `Dispatcher` の `VecDeque<Pending>` に移ったため**この理由は成り立たなくなった**。並べ替えは今も実装しておらず、新しい前提での再検討もまだしていない。再検討するときは、順序の入れ替えが下記「キーの予約で解く」の追い越し禁止の規則と整合するかを見る |
-| 一時停止 / 再開 | TC BTM / DOpus Jobs Bar | `IFileOperation` に中断の仕組みが無い。止められるのはストリーミング経路（`cross_fs_copy_items`）だけで、**同じ「一時停止」ボタンがローカル同士では効かずクラウド跨ぎでは効く**という割れ方をする。経路によって意味が変わる操作は UI に出さない |
-| 手動エントリの追加（`sleep:` 等） | TC BTM | NextFiler にはジョブを外から組み立てる語彙が無く、用途に対して土台が大きすぎる |
-| ジョブ開始前の衝突解決の事前指定 | OC Taskmaster | 独立した機能で、既に受け皿がある（#1352 の検討から分離した #2017「転送ごとの衝突方針指定」）。ここでは扱わない |
+| Reordering the queue | TC BTM | The reason at filing was "it cannot be realized as long as the waiting queue is a `crossbeam_channel`". With #1475 the waiting queue moved to the `Dispatcher`'s `VecDeque<Pending>`, so **this reason no longer holds**. Reordering is still not implemented, and no re-examination under the new premise has been done yet. When re-examining, look at whether swapping the order is consistent with the no-overtaking rule of "solving it by reserving keys" below |
+| Pause / resume | TC BTM / DOpus Jobs Bar | `IFileOperation` has no suspension mechanism. Only the streaming route (`cross_fs_copy_items`) can be stopped, so it splits in a way that **the same "pause" button does not work for local-to-local but works across clouds**. An operation whose meaning changes by route is not put in the UI |
+| Adding manual entries (`sleep:` and the like) | TC BTM | NextFiler has no vocabulary for assembling jobs from outside, and the foundation is too large for the use |
+| Specifying the conflict resolution in advance, before the job starts | OC Taskmaster | A separate feature, and a receptacle already exists (#2017 "specify the conflict policy per transfer", split off from the examination of #1352). It is not handled here |
 
-常駐バー（DOpus Jobs Bar）・ステータスセンター（Files）といった**常設導線**は、要件としては妥当だが
-レイアウト改修（[layout.md](../specs/ui/layout.md)）を伴うので、まず一覧そのものを作ってから別途判断する。
-最初の導線は「ツール」メニューとコマンドパレットで、通知履歴（#1411）の隣に置く。
+**Permanent routes** such as the resident bar (DOpus Jobs Bar) and the status center (Files) are
+reasonable as requirements but involve a layout overhaul ([layout.md](../specs/ui/layout.md)), so the
+list itself is built first and they are decided separately. The first route is the "Tools" menu and the
+command palette, placed next to the notification history (#1411).
 
-## 器はモードレスにする
+## Make the container modeless
 
-**ジョブ一覧はモードレスウィンドウとして作る。** モーダル（`DialogHelper::run_modal_loop`）にしてはならない。
+**The job list is built as a modeless window.** It must not be made modal (`DialogHelper::run_modal_loop`).
 
-理由は借用である。一覧は開いている間じゅうジョブの進捗・完了を反映し続ける必要があり、それは
-`AppMessage` を処理し続けるということで、モーダルループの中で `wnd_proc` へ再入することを意味する。
-これは #1940 / #1942 / #1957 が閉じたばかりの
-「モーダルループを跨ぐ `&mut WindowState`」の族そのもので、`dispatch_commands!` が渡す `&mut WindowState`
-が生きたまま再入した `wnd_proc` が `GWLP_USERDATA` から別の `&mut` を作る。行を所有値へ写しても
-外側の可変参照は生きたままなので写しでは閉じない。
+The reason is borrowing. While it is open, the list must keep reflecting the progress and completion of
+jobs, which means it keeps processing `AppMessage`, and that means re-entering `wnd_proc` from inside a
+modal loop. This is exactly the family that #1940 / #1942 / #1957 have just closed, "a `&mut WindowState`
+across a modal loop": the `wnd_proc` that is re-entered while the `&mut WindowState` passed by
+`dispatch_commands!` is still alive makes another `&mut` from `GWLP_USERDATA`. Copying the rows into
+owned values does not close it, because the outer mutable reference stays alive.
 
-前例は既にある。
+There are already precedents.
 
-- **進捗ダイアログはモードレス**（`WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_BORDER`、`run_modal_loop`
-  を通らない）。UI スレッドが `set_progress` / `set_operation_label` を直接叩いて更新している。
-  ジョブ一覧はこの器をそのまま踏襲できる
-- **通知履歴はモーダル**（`run_modal_loop`）。あちらは開いた時点のスナップショットを見せるだけで
-  ライブ更新が要らないから成立している。**一覧のほうを同じ形で作ると成立しない**
+- **The progress dialog is modeless** (`WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_BORDER`, not passing
+  through `run_modal_loop`). The UI thread updates it by calling `set_progress` /
+  `set_operation_label` directly. The job list can follow this container as it is
+- **The notification history is modal** (`run_modal_loop`). That one holds up only because it merely
+  shows a snapshot as of the time it was opened and needs no live update. **Building the list in the
+  same form would not hold up**
 
-実装で決まったこと（#2019）:
+What was decided in the implementation (#2019):
 
-- **更新の駆動はタイマー 1 本にした。** `Queued → Running` の遷移はワーカースレッド
-  （`JobManager::run_job` の `set_status`）で起き、**UI へ通知されない**。投入と完了にフックを足しても
-  この遷移だけは拾えずタイマーが要るので、駆動を 2 本に増やさず 400ms のタイマーだけにしてある。
-  中身が前回と同じなら ListView を一切触らないので、何も起きていない間に選択が飛ばない
-- **内部の読み取りジョブは一覧に出さない。** `list_jobs()` は未完了ジョブを全部返すので
-  `LIST_DIR` / `TREE_EXPAND` / `ROLE_RESOLVE` / `SORT` / `PREVIEW` まで含まれる。絞り込みは
-  `completion_route(op_type) != Dedicated` だけで決め、**op 種別を列挙しない**——列挙すると
-  次に足される op がどちらの分類にも入らないまま黙って落ちる
-- **状態の列は 3 値。** 「待機中 / 実行中」に加えて「中止しています」を出す。`request_cancel`
-  はトークンを立てるだけで registry を変えず、**待機中のジョブはワーカーが取り出すまで
-  `Queued` のまま**なので、`JobStatus` だけで描くと中止を押しても行が何も変わらない
-  ——先頭で 1 時間の転送が走っていれば 1 時間そのままで、**押しても何も起きないボタン**に
-  見える（#1183 と同じ壊れ方。2026-09-09 の実機検証で実際にそう見えた）。旗は
-  `JobDescriptor::cancel_requested`（`list_jobs()` がトークンから読む）
-- **モードレスの窓はダイアログのキー操作を自分では受け取れない。** `Tab` の巡回も `Esc` の
-  取り消しも `IsDialogMessageW` が作る動きで、主窓のメッセージループはそれを呼んでいない
-  （進捗ダイアログで両方効かないのはこのため）。メッセージループは `ui_thread.rs` の
-  `run_message_loop`（#798。`MainWindow::run` ではない）で、そこから「宛先が一覧とその子の
-  ときだけ `IsDialogMessageW` へ通す」前処理（`job_list_dialog::pretranslate`。完了時アクションの
-  カウントダウン窓 #1460 の `finish_action_countdown_dialog::pretranslate` も同じ形）を呼んでいる。
-  `IsDialogMessageW` を実際に呼ぶのは各ダイアログモジュールのその関数と、モーダルの
-  `DialogHelper::run_modal_loop` で、ループ本体は呼ばない
+- **The update is driven by a single timer.** The `Queued → Running` transition happens on the worker
+  thread (`set_status` of `JobManager::run_job`) and **is not notified to the UI**. Even if hooks were
+  added to submission and completion, this transition alone could not be picked up and a timer would
+  still be needed, so instead of increasing the drivers to two there is only a 400 ms timer. If the
+  contents are the same as last time the ListView is not touched at all, so the selection does not jump
+  while nothing is happening
+- **Internal read jobs are not shown in the list.** `list_jobs()` returns all unfinished jobs, so it
+  includes even `LIST_DIR` / `TREE_EXPAND` / `ROLE_RESOLVE` / `SORT` / `PREVIEW`. The narrowing is
+  decided only by `completion_route(op_type) != Dedicated`, and **the op kinds are not enumerated**—
+  enumerating would silently drop the op added next, which falls into neither classification
+- **The state column has 3 values.** In addition to "Queued / Running", it shows "Cancelling".
+  `request_cancel` only raises the token and does not change the registry, and **a waiting job stays
+  `Queued` until the worker takes it**, so drawing by `JobStatus` alone would leave the row unchanged
+  even when cancel is pressed—if a one-hour transfer is running at the head, it stays that way for one
+  hour, and it looks like **a button that does nothing when pressed** (the same way of breaking as
+  #1183; it actually looked that way in the in-app verification of 2026-09-09). The flag is
+  `JobDescriptor::cancel_requested` (`list_jobs()` reads it from the token)
+- **A modeless window cannot receive dialog key handling by itself.** Both the cycling of `Tab` and the
+  cancel of `Esc` are behaviors that `IsDialogMessageW` makes, and the message loop of the main window
+  does not call it (that is why neither works in the progress dialog). The message loop is
+  `run_message_loop` in `ui_thread.rs` (#798; not `MainWindow::run`), and from there it calls a
+  pre-processing step that "passes to `IsDialogMessageW` only when the destination is the list or its
+  children" (`job_list_dialog::pretranslate`; `finish_action_countdown_dialog::pretranslate` of the
+  countdown window of the completion action #1460 has the same form). What actually calls
+  `IsDialogMessageW` is that function in each dialog module and the modal `DialogHelper::run_modal_loop`,
+  and the loop body does not call it
 
-## 記述子はどこに置くか
+## Where to put the descriptor
 
-一覧に出す 1 行は 2 種類の材料でできている。置き場所を分ける。
+One row shown in the list is made of two kinds of material. The places are separated.
 
-**この節は #2018 で実装済み。** 置き場所の判断は次のとおりで、そのまま入っている。
+**This section is implemented in #2018.** The decision on the places is as follows, and it is in as is.
 
-| 材料 | 持ち主 | 理由 |
+| Material | Owner | Reason |
 | --- | --- | --- |
-| `JobId` / `JobStatus` / `JobLane` / `op_type` / 投入時刻 | **`JobManager`**（registry の値を `JobEntry` へ広げ `list_jobs()` を生やした） | **待機中か実行中かを知っているのは JobManager だけ。** UI 側の `processing_tasks_count` はレーンも状態も区別しない |
-| 表示文言（「コピー中: `report.txt` ほか 3 件 → `D:\backup`」） | **UI 側**（`OpLabel { operation, target }`。`op_label.rs`） | application 層に i18n（`fl!`）を持ち込まない。対象の要約は投入時にしか分からない材料で、`current_op_label` と同じ性質を持つ |
+| `JobId` / `JobStatus` / `JobLane` / `op_type` / submission time | **`JobManager`** (the registry value was widened to `JobEntry` and `list_jobs()` added) | **Only the JobManager knows whether a job is waiting or running.** The UI side's `processing_tasks_count` distinguishes neither the lane nor the state |
+| Display text ("Copying: `report.txt` and 3 more → `D:\backup`") | **UI side** (`OpLabel { operation, target }`; `op_label.rs`) | i18n (`fl!`) is not brought into the application layer. The summary of the target is material known only at submission, and has the same nature as `current_op_label` |
 
-`JobManager` 側へ表示文字列を持たせる案は採らなかった。`op_type` は既に `define_file_ops!` が単一ソースとして
-宣言しており（`CompletionRoute` と同じ入力）、UI は `op_type` から文言を引ける。
-逆に UI 側だけで完結させる案も採らない——待機中と実行中を区別できないので、一覧の主目的が満たせない。
+The idea of having the `JobManager` side hold the display strings was not adopted. `op_type` is already
+declared by `define_file_ops!` as a single source (the same input as `CompletionRoute`), and the UI can
+look up the text from `op_type`. Conversely, the idea of completing it on the UI side alone is not
+adopted either—it cannot tell waiting from running, so the main purpose of the list is not met.
 
-**対象の要約は動詞ごとの合流点で組む。** `submit_confirmed_transfer` / `submit_delete` /
-`submit_single_rename` / `submit_batch_rename` / `submit_duplicate` の 5 か所で、既に立っているラベルへ
-後から `target` を足す形にしてある（タグ追従 #1319 が使っているのと同じ合流点）。動詞を立てる 27 か所
-それぞれに配らないのは、`(sources, dest)` を持っているのが合流点の側だから。名前は必ず
-`display_safe` を通す（#1987。`fl!` は `set_use_isolating(false)` なので、名前に残った `U+202E` が
-続く宛先パスの並びまで反転させる）。
+**The summary of the target is built at the merge point of each verb.** At the 5 places
+`submit_confirmed_transfer` / `submit_delete` / `submit_single_rename` / `submit_batch_rename` /
+`submit_duplicate`, `target` is added afterwards to the label that has already been raised (the same
+merge point that the tag follow-up #1319 uses). It is not distributed to each of the 27 places that
+raise a verb because it is the merge point that holds `(sources, dest)`. Names always go through
+`display_safe` (#1987; `fl!` is `set_use_isolating(false)`, so a `U+202E` left in a name reverses even
+the order of the destination path that follows).
 
-**進捗ダイアログには `target` を出さない。** 操作ラベルは高さ 20px の単一行 STATIC
-（`file_progress_dialog.rs` の `OPERATION_LABEL_H`）で、長い要約を流すと切れる。`build_operation_label` は
-`operation` ＋ 残り件数だけを組む。`target` を読むのは #2019 の一覧。
+**`target` is not shown in the progress dialog.** The operation label is a single-line STATIC with a
+height of 20 px (`OPERATION_LABEL_H` in `file_progress_dialog.rs`), and a long summary would be cut off
+if it were run. `build_operation_label` builds only `operation` + the remaining count. What reads
+`target` is the list of #2019.
 
-## 完了ジョブの履歴（#2020）
+## History of completed jobs (#2020)
 
-一覧の下段に「完了」の区画がある。材料は `UIState::job_history`
-（`presentation/components/job_history.rs` の `JobHistory`）で、**registry へ完了状態を戻していない**
-——#450 の「registry は実行中追跡専用」はそのまま。決めたことは 4 つ。
+The lower part of the list has a "Completed jobs" section. The material is `UIState::job_history` (the
+`JobHistory` of `presentation/components/job_history.rs`), and **the completed state is not put back
+into the registry**—#450's "the registry is dedicated to tracking running jobs" stays as it is. Four
+things were decided.
 
-| 論点 | 決めたこと | 理由 |
+| Point | What was decided | Reason |
 | --- | --- | --- |
-| 記録点 | `FileOperationController::handle_file_op_complete` の 1 か所。`Dedicated` の早期 return の**後**で、`pending_op_labels.remove(&job_id)` が返す `OpLabel` をそのまま使う | 完了通知の本番配送先はここ 1 つ（`app_messages.rs` の `FileOpComplete` の腕）。`notify_complete` を呼ぶのも `run_job` の 2 行だけ。絞り込みが一覧（`job_list::is_user_visible`）と同じ集合になるので、一覧に出たものだけが履歴へ載る |
-| 上限と永続化 | 直近 **100 件**・セッション内のみ | 通知履歴の 50 件に対し、新規フォルダー / 単体リネームも 1 件ずつ載るので倍。1 件は数百バイトで上限を上げる費用は無い。永続ログは #1449 で別に持った（下の「永続操作ログ（#1449）」の節）。この履歴は画面の見返し用のまま |
-| 結末の値 | **成功 / 一部未転送 / 失敗 / 中止**の 4 値（`JobOutcome`）。`Ok` かつ `transfer_report` が `Some` なら「一部未転送」 | `Ok` の中に「方針どおりスキップした項目がある転送」が混ざる（#1904）。成功と同じ顔で並べると、スキップされたことを後から知る手段がまた無くなる |
-| `TransferReport` の扱い | 詳細に**要約して残す**（`名前 [出所]: 理由 (詳細)` を 1 行ずつ、200 件で打ち切って「ほか N 件」）。再試行は既存の転送レポートダイアログの仕事のまま | レポートダイアログはモーダルで閉じたら消える。見返したいのはまさにこの一覧なので本文は残すが、再試行に要る `TransferSource` まで抱えると履歴が転送の器になる。**出所は落とさない**——同名の葉が複数並びうるので、名前だけでは `report.txt: 失敗` が 2 行並んでどちらか分からない（レポートダイアログが「出所」の列を持つのと同じ理由。セルフレビューの指摘）。フラット id 系は `location_of` の規約どおり空 |
+| Recording point | A single place, `FileOperationController::handle_file_op_complete`. **After** the early return for `Dedicated`, using as it is the `OpLabel` that `pending_op_labels.remove(&job_id)` returns | This is the single production delivery destination of the completion notification (the `FileOpComplete` arm of `app_messages.rs`). `notify_complete` is also called from only 2 lines of `run_job`. The narrowing becomes the same set as the list (`job_list::is_user_visible`), so only what appeared in the list goes into the history |
+| Limit and persistence | The latest **100 entries**, within the session only | Against the notification history's 50, a new folder / single rename also goes in one by one, hence double. An entry is a few hundred bytes, so raising the limit costs nothing. A persistent log was kept separately in #1449 (the section "Persistent operation log (#1449)" below). This history stays for looking back on screen |
+| Values of the outcome | **4 values: Succeeded / Incomplete / Failed / Cancelled** (`JobOutcome`). `Ok` with a `transfer_report` that is `Some` is "Incomplete" | "A transfer that has items skipped according to the policy" gets mixed into `Ok` (#1904). Lining it up with the same look as a success would again leave no way to learn afterward that something was skipped |
+| Handling of `TransferReport` | **Kept in summary** in the details (one line each of `name [source]: reason (detail)`, cut off at 200 and followed by "and N more"). Retrying remains the job of the existing transfer report dialog | The report dialog is modal and disappears when closed. This list is exactly what one wants to look back at, so the body is kept, but holding even the `TransferSource` needed for a retry would turn the history into a container of the transfer. **The source is not dropped**—several leaves with the same name can line up, so with names alone two lines of `report.txt: Failed` appear and one cannot tell which is which (the same reason the report dialog has a "Source" column; pointed out in the self-review). For flat-id types it is empty, following the convention of `location_of` |
 
-**通知履歴との関係は「両方に載せたまま」。** 失敗したジョブは深刻度次第で通知履歴にも載るが、あちらは
-「消えたトーストの控え」で `JobId` も対象も持たず、こちらは「何を対象にした操作がどう終わったか」の
-記録で成功と中止も載る。目的が違うので片方へ寄せない。
+**The relation to the notification history is "keep it in both."** A failed job also goes into the
+notification history depending on its severity, but that one is "a copy of toasts that have
+disappeared" and holds neither the `JobId` nor the target, whereas this one is a record of "how the
+operation on what target ended", and successes and cancellations go in as well. The purposes differ, so
+neither is folded into the other.
 
-**`submitted_at` は載せない。** registry は `notify_complete` の前にエントリを消すので、完了通知の
-時点では投入時刻を引けない。履歴に要るのは「いつ終わったか」なので完了時刻（`Local::now()`）を持つ。
+**`submitted_at` is not recorded.** The registry deletes the entry before `notify_complete`, so the
+submission time cannot be looked up at the time of the completion notification. What the history needs
+is "when it ended", so it holds the completion time (`Local::now()`).
 
-**種別は `op_type` の名詞、対象はラベルから。** 実行中の一覧は投入時のラベル（`progress-operation-copy`
-＝「コピー中...」）をそのまま種別に出すが、終わった行に進行形を付けると「コピー中... | 成功」と
-読める（実機検証で実際にそう見えた）。履歴の種別は `FileOperationLogic::get_operation_name(op_type)`
-（「コピー」「複製」「削除」）で引き、ラベルからは対象の要約だけを引き継ぐ。`get_operation_name` が
-検証・同期・重複検索・ビュー設定適用で返していた `progress-operation-*`（進行形）も名詞キー
-（`file-verify-title` / `sync-preview-title` / `op-find-duplicates-title` / `op-apply-viewprops-title`）へ
-替えた——あの関数はエラーの題名にも使われる名詞の置き場で、進行形は `OpLabel` が別に持つ。Undo / Redo は
-op 種別が元の操作と同じなので「取り消し」とは出ない——ラベルの進行形を残す案はこれを守れるが、
-毎行に付く進行形のほうが目に付くので採らなかった。
+**The kind is the noun of `op_type`, and the target comes from the label.** The running list shows the
+label at submission (`progress-operation-copy` = "Copying...") as it is for the kind, but attaching a
+progressive form to a finished row makes it read "Copying... | Succeeded" (it actually looked like that
+in the in-app verification). The kind of the history is looked up with
+`FileOperationLogic::get_operation_name(op_type)` ("Copy", "Duplicate", "Delete"), and only the summary
+of the target is carried over from the label. The `progress-operation-*` (progressive forms) that
+`get_operation_name` had been returning for verify, sync, duplicate search and applying view properties
+were also replaced with noun keys (`file-verify-title` / `sync-preview-title` /
+`op-find-duplicates-title` / `op-apply-viewprops-title`)—that function is a place for nouns that is
+also used for the titles of errors, and progressive forms are held separately by `OpLabel`. Undo / Redo
+have the same op kind as the original operation, so they do not show up as "Undo"—the idea of keeping
+the progressive form of the label could protect that, but the progressive form attached to every row
+stands out more, so it was not adopted.
 
-**UI 側で確定した失敗はジョブの結果より優先する。** ビュー設定のサブツリー適用（#485）は走査ジョブが
-`Ok` でも UI スレッドの保存が失敗しうる。`result` だけを見ると 1 件も保存されず失敗ダイアログが出た
-操作が履歴で「成功」になるので、保存失敗を実効結果として渡す（`outcome_of` が `Result<(), &AppError>`
-を受けるのはこのため）。
+**A failure settled on the UI side takes precedence over the job's result.** In applying view
+properties to a subtree (#485), the saving on the UI thread can fail even when the scanning job is
+`Ok`. Looking at `result` alone would make an operation for which not a single item was saved and a
+failure dialog appeared into a "Succeeded" in the history, so the saving failure is passed as the
+effective result (that is why `outcome_of` takes a `Result<(), &AppError>`).
 
-**運ばれなかった項目の名前と出所は `display_safe` を通す**（#1987）。`UnfinishedItem::name` は未加工の
-表示名で、`U+202E` を含むと EDIT の中で後続の理由まで逆順に見え、エラーを確かめる画面で偽装が成立する。
+**The names and sources of the items that were not carried go through `display_safe`** (#1987).
+`UnfinishedItem::name` is an unprocessed display name, and if it contains `U+202E` the reason that
+follows appears reversed too inside the EDIT, and spoofing holds on the screen meant for checking
+errors.
 
-**使用中で失敗した項目の理由は、保持者つきの訳せる文言になる**（#1348）。ローカル転送の失敗は
-OS の文言をそのまま出す（`FailureDetail::Raw`）が、Restart Manager が保持者を引けた行だけは
-`FailureDetail::Localized`（`transfer-report-detail-in-use`。OS の文言＋「アプリ名 (PID n)」）で運ぶ。
+**The reason for an item that failed because it was in use becomes a translatable text with the
+holder** (#1348). A failure of a local transfer shows the OS text as it is (`FailureDetail::Raw`), but
+only the row for which the Restart Manager could look up the holder is carried as
+`FailureDetail::Localized` (`transfer-report-detail-in-use`; the OS text + "app name (PID n)").
 
-**文言は記録時のロケールで凍る。** 種別・対象・エラー本文はすべて解決済みの文字列（エラー本文は
-モーダルが出す `ErrorPresenter::localize` と同じもの）。結末の 4 値だけは `JobOutcome` のまま持ち、
-一覧を組むたびに `fl!` で解決する（通知履歴の `ToastKind` と同じ扱い）。
+**The text freezes at the locale of the recording time.** The kind, target and error text are all
+resolved strings (the error text is the same as `ErrorPresenter::localize`, which the modal shows).
+Only the 4 values of the outcome are kept as a `JobOutcome` and are resolved with `fl!` each time the
+list is built (the same treatment as `ToastKind` of the notification history).
 
-**詳細は読み取り専用の EDIT。** STATIC だとエラー本文を選んでコピーできず、運ばれなかった項目が
-数十行あってもスクロールできない。`WM_NOTIFY` は選択変更以外でも届くので、出している本文と同じなら
-`WM_SETTEXT` しない——書き直すたびに EDIT の中で選んでいた範囲が消える。
+**The details are a read-only EDIT.** With a STATIC one could not select and copy the error text, nor
+scroll even when dozens of items were not carried. `WM_NOTIFY` also arrives for things other than a
+change of selection, so it does not `WM_SETTEXT` when the text is the same as what is shown—rewriting
+every time erases the range that was selected in the EDIT.
 
-## 永続操作ログ（#1449）
+## Persistent operation log (#1449)
 
-「いつ・何を・どこへ・どう終わったか」をアプリを閉じても残す。材料は完了ジョブ履歴（#2020）と同じ
-`CompletedJob` に、ジョブが宣言した対象と出どころ（通常 / 取り消し / やり直し）を足したもの。
-画面は「ツール > 操作ログ」とコマンド `operation-log`（別名 `file-log` / `operation-history`）。
+It keeps "when, what, to where, and how it ended" even after the application is closed. The material
+is the same `CompletedJob` as the completed job history (#2020), with the subjects and origin (normal /
+undo / redo) that the job declared added. The screen is "Tools > Operation Log" and the command
+`operation-log` (aliases `file-log` / `operation-history`).
 
-| 論点 | 決めたこと | 理由 |
+| Point | What was decided | Reason |
 | --- | --- | --- |
-| 記録点 | `FileOperationController::handle_file_op_complete` の 1 か所（`components::operation_log::record_completed_job` を呼び、書き込み口の `record_configured` を呼ぶのはその中だけ。件数を直に渡す `record_with` は非公開）。セッション内履歴の `job_history.push` と同じ箇所で、出どころ（`components::operation_log::origin_of`）は `UndoController::handle_completion` が Undo 文脈を消費する**前に**読む。`tests/operation_log_record_point_test.rs` が呼び出しの数を、`the_completion_records_one_entry_with_the_undo_origin` が中身（Undo 由来の完了が出どころ「取り消し」で 1 件）を縛る | 完了通知の本番配送先がここ 1 つで、`notify_complete` を呼ぶのも `run_job` の 2 か所（待機中キャンセルの経路と通常の完了）だけ。Undo 文脈を消費した後では「やり直し由来か」が分からなくなる |
-| 対象の取り方 | ラベルでなく**ジョブ自身**から取る。`FileJob::log_subjects()` は既定実装の無い必須メソッドで、実体を変えうるジョブは `Some(OperationSubjects)`、読むだけのジョブは `None`。`run_job` がキャンセル判定より前に 1 回だけ取り、`notify_complete(…, subjects)` から `CompletePayload.subjects` に載せる（待機中キャンセルでも載る）。`None` なら記録しない。**実行後は実績で確かめ直す**（`FileJob::land_subjects`。既定は「実績の左が項目のパスと一致したら行き先を実績の右に」、作成系は作ったもので置き換える）。型は `application/operation_log.rs`（1 件に載せる項目は `MAX_SUBJECT_ITEMS = 1000` まで、超えた分は件数だけ） | ラベル（`OpLabel`）の合流点が持つのは要約だけで項目ごとのパスを持たず、Undo / Redo の投入はラベルの合流点を通らない。必須メソッドにしたのは、新しいジョブを足すときに「記録するか」の判断を省けないようにするため（既定実装を置くと、書き忘れが黙って「記録しない」になる）。宣言は走らせる前の計画値で、改名の衝突回避（`b (2).txt`、#2353）・新規作成の採番・コピーの別名着地では着地が計画と違う——計画値のままだと「消えたファイルの行方」が**別の既存ファイル**を指す（セルフレビュー high） |
-| 保存形式と上限 | exe の隣の `operation_log.jsonl` に **1 行 1 件**で追記（`infrastructure/operation_log_repository.rs`）。解釈できない行は読み飛ばし、書き直しではその行は消える。書きかけの行の後ろへ追記するときは改行を補う。件数が `max + max(max/10, 10)` を超えたら新しい `max` 件に書き直す。保持件数は `[file_operations] operation_log_max_entries`（既定 1000、`0` で無効、最大 100000）。書き込み口へは起動時（`main_window_initializer`）と設定の反映時（`app_messages.rs`）に `set_max_entries` で流す。流し込まれるまでの初期値は 0 | 1 行 1 件の追記なら、解釈できない行を読み飛ばすだけで残りを読める。余白（`max/10`、最低 10）を持たせるのは、超えるたびに全体を書き直さないため。初期値を 0 にしたのは、主窓を作らずに完了処理を通すテストが本物のログへ書かないため。設定のエクスポート（`settings_archive::ARCHIVED_FILES`）には含めない——履歴であって設定ではない |
-| 書き込みスレッド | 専用スレッド（`OperationLogWriter::global()`）へ投函するだけで、UI スレッドは I/O しない。**読み出しも同じスレッド**で、画面は `snapshot_with` が読み終えてから `ModalDialogKind::OperationLog { entries }` を投函して開く。終了時だけ `main` が `flush` で待ち行列を書き切る | 完了通知も画面を開く操作も UI スレッドで処理されるので、そこでファイル I/O をして止めない（exe が SMB 上だと数十秒止まりうる。画面を開く経路で同期に待っていたのをセルフレビューが指摘）。読み出しが待ち行列の後ろに並ぶので、直前の操作が画面に出ない食い違いも起きない。切り離したスレッドはプロセスの終了で待ち行列ごと消えるので、全窓が閉じた後に 1 回だけ待つ |
-| 載らないもの | `JobManager` を通らない操作（シェルの右クリックメニューの動詞、他アプリの操作）、読むだけのジョブ（`log_subjects` が `None`）、`Dedicated` 経路のジョブ（完了通知自体を専用メッセージで運ぶもの） | 記録点は完了通知の合流点なので、そこを通らないものは構造上載らない。足すなら入口ごとに別の記録点が要り、「1 か所」の保証が崩れる |
-| 既知の限界 | フラット id 系 FS（Google Drive / Box）ではパス列が id になる（名前はジョブが持つ表示名）。`SyncApplyJob` は同期先のルートを持たないので宛先の列が空（各項目はフルパスを持ち、コピーは書き込む先を `to` に持つ。同期は実績を作らないので、これは計画値。ID 方式の宛先は子の id が書き込むまで分からないので「宛先フォルダーの表示パス/子の名前 (宛先フォルダーの正規 URL)」の形）。`CreateDirsJob` の実績の右は着地先でなく持ち主の最上位フォルダーなので、確かめ直しをしない。`RenameJob` は改名前の表示名を持たないので名前は新しい名前（行き先は実績）。複数プロセスが同時に書き直す競合は防いでいない | ジョブが持っていない情報は記録点で作れない（作るために I/O を足すと完了通知が遅れる）。競合は複数プロセスが同時に件数超過を踏む場合に限られるので、この Issue では排他を入れていない |
+| Recording point | A single place, `FileOperationController::handle_file_op_complete` (it calls `components::operation_log::record_completed_job`, and only inside it is `record_configured`, the writing port, called. `record_with`, which passes the count directly, is private). It is the same place as `job_history.push` of the in-session history, and the origin (`components::operation_log::origin_of`) is read **before** `UndoController::handle_completion` consumes the Undo context. `tests/operation_log_record_point_test.rs` binds the number of calls, and `the_completion_records_one_entry_with_the_undo_origin` binds the contents (a completion caused by Undo is one entry with the origin "Undo") | The production delivery destination of the completion notification is this single place, and `notify_complete` is also called from only 2 places in `run_job` (the route of canceling while waiting and the normal completion). After the Undo context has been consumed, "whether it came from a redo" can no longer be known |
+| How the subjects are taken | Taken not from the label but from the **job itself**. `FileJob::log_subjects()` is a required method with no default implementation: a job that can change entities returns `Some(OperationSubjects)`, and a job that only reads returns `None`. `run_job` takes it once, before the cancel decision, and carries it from `notify_complete(…, subjects)` into `CompletePayload.subjects` (it is carried even when canceled while waiting). With `None`, nothing is recorded. **After execution it is checked again against the results** (`FileJob::land_subjects`. The default is "if the left of a result matches the item's path, take the right of the result as the destination"; the create-type jobs replace it with what they made). The types are in `application/operation_log.rs` (the items carried in one entry go up to `MAX_SUBJECT_ITEMS = 1000`, and beyond that only the count) | What the merge point of the label (`OpLabel`) holds is only a summary and not the path of each item, and the submissions of Undo / Redo do not pass through the merge point of the label. It was made a required method so that the judgment of "whether to record" cannot be skipped when a new job is added (placing a default implementation would make forgetting to write it silently "do not record"). The declaration is a planned value before running, and the landing differs from the plan in rename conflict avoidance (`b (2).txt`, #2353), numbering of new creation, and the alternative-name landing of a copy—left as the planned value, "the whereabouts of a vanished file" would point to **another existing file** (self-review high) |
+| Storage format and limit | Appended **one line per entry** to `operation_log.jsonl` next to the exe (`infrastructure/operation_log_repository.rs`). A line that cannot be interpreted is skipped on reading, and that line disappears on rewriting. When appending after a half-written line, a newline is supplemented. When the count exceeds `max + max(max/10, 10)`, it is rewritten to the newest `max` entries. The retained count is `[file_operations] operation_log_max_entries` (default 1000, `0` disables, maximum 100000). It is passed to the writing port by `set_max_entries` at startup (`main_window_initializer`) and when the settings are applied (`app_messages.rs`). The initial value until it is passed is 0 | With one-line-per-entry appending, the rest can be read just by skipping the lines that cannot be interpreted. The margin (`max/10`, at least 10) is there so that the whole is not rewritten every time the limit is exceeded. The initial value is 0 so that tests that run the completion handling without creating a main window do not write to the real log. It is not included in the settings export (`settings_archive::ARCHIVED_FILES`)—it is a history, not a setting |
+| Writing thread | It only posts to a dedicated thread (`OperationLogWriter::global()`), and the UI thread does no I/O. **Reading is on the same thread**, and the screen opens by posting `ModalDialogKind::OperationLog { entries }` after `snapshot_with` has finished reading. Only at exit, `main` waits with `flush` until the queue has been written out | Both the completion notification and the operation of opening the screen are processed on the UI thread, so file I/O is not done there and stopped (it can stall for tens of seconds when the exe is on SMB; the self-review pointed out that the route that opens the screen waited synchronously). Reading lines up behind the queue, so the mismatch where the immediately preceding operation does not appear on the screen cannot happen either. A detached thread disappears with its queue when the process ends, so it waits only once after all windows have closed |
+| What is not recorded | Operations that do not go through `JobManager` (the verbs of the shell's right-click menu, operations of other applications), jobs that only read (`log_subjects` is `None`), and jobs of the `Dedicated` route (those that carry the completion notification itself in a dedicated message) | The recording point is the merge point of the completion notification, so anything that does not pass through it is structurally not recorded. Adding them would need a separate recording point per entry point, and the guarantee of "one place" would break |
+| Known limits | On flat-id FSs (Google Drive / Box) the path column becomes the id (the name is the display name the job holds). `SyncApplyJob` has no root of the sync destination, so the destination column is empty (each item holds a full path, and a copy holds the place it writes to in `to`. A sync produces no results, so this is a planned value. The destination of the ID scheme is not known until the child's id is written, so it takes the form "display path of the destination folder/name of the child (canonical URL of the destination folder)"). The right of the result of `CreateDirsJob` is not the landing place but the owner's top-level folder, so it is not re-checked. `RenameJob` does not hold the display name before the rename, so the name is the new name (the destination is from the result). Races in which several processes rewrite at the same time are not prevented | Information the job does not hold cannot be made at the recording point (adding I/O to make it would delay the completion notification). Races are limited to the case where several processes hit the count overflow at the same time, so this Issue puts in no exclusion |
 
-画面（`presentation/dialogs/operation_log_dialog.rs`、モーダル）は `ModalDialogKind::OperationLog` を投函し、
-`app_messages.rs` の `open_operation_log` が開く。検索は列と詳細の全文に当たる（大文字小文字を区別せず、
-空白区切りは AND）。詳細は宛先とフルパス（改名は「前 → 後」）とエラー本文で、表示する名前は
-`display_safe` を通す。エクスポートは表示中の行を UTF-8（BOM 付き）のテキストへ書き、保存ダイアログは
-`export_list_dialog::choose_save_path` を一覧エクスポートと共有する。
+The screen (`presentation/dialogs/operation_log_dialog.rs`, modal) posts `ModalDialogKind::OperationLog`,
+and `open_operation_log` in `app_messages.rs` opens it. The search applies to the columns and the full
+text of the details (case-insensitive, whitespace-separated terms are ANDed). The details are the
+destination, the full path (for a rename "before → after") and the error text, and the names displayed
+go through `display_safe`. Export writes the rows being displayed into UTF-8 (with BOM) text, and the
+save dialog shares `export_list_dialog::choose_save_path` with the list export.
 
-## #1475 の結論: 実行モデルは今は触らず、順序とキーを決める
+## Conclusion of #1475: leave the execution model alone for now, and decide the order and the keys
 
-**#1475 は実装済み**（PR は Issue を参照）。以下は検討時の記録で、実装は
-[file_operation_jobs.md](file_operation_jobs.md) の「資源キーと並列化」を参照。前提 3 は
-`Win32JobUiDelegate` の門へ排他を移して解消した。
+**#1475 is implemented** (the PR refers to the Issue). What follows is the record from the time of
+examination; for the implementation see "Resource keys and parallelization" in
+[file_operation_jobs.md](file_operation_jobs.md). Premise 3 was resolved by moving the exclusion to the
+gate of `Win32JobUiDelegate`.
 
-#1475 は「宛先/送信元の物理デバイス・共有単位でキューを分割し、無関係な操作を並列化する」提案である。
-調査の結果、**提案そのものは妥当だが、前提が 3 つ未達**であることが分かった（検討時）。3 つは互いに独立で、
-どれか 1 つを直しても他は残る。いまは**3 つとも解消済み**——前提 1 は #2021、前提 3 は #1475
-（排他を `modal_gate` へ移した、`tests/job_ui_modal_premise_test.rs` で固定）、前提 2（パスから引く新しいキー）は
-#1475 の資源キー（`ResourceKey`）で解いた。
+Issue #1475 is a proposal to "split the queue by the physical device or share of the destination/source and
+parallelize unrelated operations". The investigation found that **the proposal itself is reasonable,
+but 3 premises were not met** (at the time of examination). The three are independent of one another,
+and fixing any one leaves the others. Now **all three are resolved**—premise 1 by #2021, premise 3 by
+the change of #1475 (the exclusion moved to `modal_gate`, pinned by `tests/job_ui_modal_premise_test.rs`), and premise
+2 (a new key looked up from the path) by the resource key (`ResourceKey`) of #1475.
 
-### 前提 1: 進捗ダイアログは 1 枚しか出ない（**#2021 で解消**）
+### Premise 1: only one progress dialog can appear (**resolved in #2021**)
 
-起票時、`handle_file_op_progress` は `state.ui.progress_dialog_job` と違う `JobId` の進捗を**捨てて**いた。
-コメントは「Exclusive レーンは直列実行のため通常は発生しない、ルーティングの安全策」と書いており、
-直列であることを前提にした早期 return だった。
+At filing, `handle_file_op_progress` **discarded** progress of a `JobId` different from
+`state.ui.progress_dialog_job`. The comment said "this does not normally occur because the Exclusive
+lane runs serially; a safety measure for routing", an early return that presupposed seriality.
 
-つまり**そのまま並列化すると、2 本目以降の転送は進捗が一切表示されない。** 進み具合も残り時間も出ず、
-キャンセルボタンも出ないので止める手段が無い。これが #1475 本文の「進捗 UI（#1354 のジョブ一覧）と
-セットで検討する」の実体であり、**#1354 が #1475 の前提**という順序が確定した。
+That is, **if parallelized as it is, the second and later transfers would show no progress at all.**
+Neither the progress nor the remaining time appears, and no cancel button appears either, so there is no
+means to stop them. This is the substance of #1475's body saying "examine together with the progress UI
+(the job list of #1354)", and the order that **#1354 is the premise of #1475** was settled.
 
-なお、この前提は並列化を待たずに**既に破れていた**。Concurrent レーンで進捗ダイアログを出すジョブ
-（`HASH_FILES` / `FIND_DUPLICATES` / `SYNC_SCAN` / `APPLY_VIEW_PROPS`）がコピーと同時に走ると、
-後から来た側の進捗は早期 return で捨てられ、窓が一度も出なかった。
+Note that this premise was **already broken** without waiting for parallelization. When a job that shows
+a progress dialog in the Concurrent lane (`HASH_FILES` / `FIND_DUPLICATES` / `SYNC_SCAN` /
+`APPLY_VIEW_PROPS`) ran at the same time as a copy, the progress of the later one was discarded by the
+early return, and the window never appeared.
 
-#2021 で採ったのは**進捗ダイアログを複数出す**ほう（一覧の行に進捗バーを持たせる案は、ジョブ一覧が
-開いていないと 2 本目が見えず、キャンセルの導線まで一覧依存になるので採らなかった）。器は
-`UIState.progress_dialogs: HashMap<JobId, ProgressDialogEntry>` で、表示済みフラグ・速度推定器
-（#904）・カスケードの段をジョブごとに持つ。重なりは右下へ 24px × 段ずらすカスケードで解く
-（段は空いている最小値。詳細は [progress.md](../specs/ui/dialogs/progress.md)）。
-「（残り N 件）」は Exclusive の順番待ち数なので **Exclusive のジョブの窓にだけ**付ける
-（`remaining_for`）——Concurrent の検証の窓に付けると #2022 が消した誤読の再来になる。
+What #2021 adopted is **showing several progress dialogs** (the idea of giving the rows of the list
+progress bars was not adopted, because the second one would not be visible unless the job list is open,
+and even the route to cancel would depend on the list). The container is
+`UIState.progress_dialogs: HashMap<JobId, ProgressDialogEntry>`, which holds, per job, the shown flag,
+the speed estimator (#904) and the cascade level. Overlap is solved with a cascade that shifts to the
+lower right by 24 px × level (the level is the smallest free one; for details see
+[progress.md](../specs/ui/dialogs/progress.md)). "(N queued)" is the number waiting in the Exclusive
+queue, so it is attached **only to the windows of Exclusive jobs** (`remaining_for`)—attaching it to the
+window of a Concurrent verification would bring back the misreading that #2022 removed.
 
-### 前提 2: FS の同一性では物理デバイスを区別できない
+### Premise 2: the identity of the FS cannot distinguish physical devices
 
-`is_same_filesystem` はインスタンス同一性（`Arc::ptr_eq`）で判定する。そして
-**`LocalFileSystem` はアプリ全体で 1 つしか作られない**（`main.rs` で 1 度だけ生成し、
-`FileSystemRouter` の `local_fs` として全ペイン・全タブが共有する）。
+`is_same_filesystem` decides by instance identity (`Arc::ptr_eq`). And **only one `LocalFileSystem` is
+created in the whole application** (it is generated once in `main.rs` and shared by all panes and tabs
+as the `local_fs` of `FileSystemRouter`).
 
-結果、`C:` と `D:`、さらにネットワークドライブに割り当てた `L:` まで、**すべて「同じ FS」**である。
-DOpus の条件（「宛先が同一物理ドライブ」「送信元/宛先が同一のネットワーク共有」）を
-FS の同一性で表すことはできない。
+As a result, `C:` and `D:`, and even `L:` assigned to a network drive, are **all "the same FS"**. DOpus's
+conditions ("the destination is the same physical drive", "the source/destination is the same network
+share") cannot be expressed with the identity of the FS.
 
-したがって並列化の可否を決めるには**パスから引く新しいキー**が要る。設計は次のとおり
-（キーをどう使うかは「同じキューへ入れる」では表せない。次節で扱う）。
+Therefore, deciding whether parallelization is allowed needs **a new key looked up from the path**. The
+design is as follows (how the key is used cannot be expressed by "put them in the same queue"; the next
+section deals with that).
 
-**キーを求める順序は決まっている。** ネットワークかどうかを先に見る——後述のとおり、割り当て済み
-ネットワークドライブはローカルの手順に載せると失敗するためである。
+**The order in which the key is obtained is fixed.** Whether it is a network path is looked at first—as
+described later, a network drive assigned to a drive letter fails if put through the local procedure.
 
-1. **ネットワークか**（`infrastructure::network_path::is_network_path`。ドライブレターは
-   `GetDriveTypeW` が `DRIVE_REMOTE` を返すか、UNC は綴りの形。どちらも実 I/O を伴わない）
-2. ネットワークなら **UNC へ正規化してから** `\\server\share` を取る
-3. ネットワークでなければローカルボリュームとして解く
+1. **Is it a network path?** (`infrastructure::network_path::is_network_path`. For a drive letter,
+   whether `GetDriveTypeW` returns `DRIVE_REMOTE`; for UNC, the shape of the spelling. Neither involves
+   real I/O)
+2. If it is a network path, take `\\server\share` **after normalizing to UNC**
+3. If it is not a network path, resolve it as a local volume
 
-| 対象 | キー |
+| Target | Key |
 | --- | --- |
-| UNC（`\\server\share\...`） | `\\server\share`（サーバー名だけでは share ごとの帯域を区別できず、フルパスでは同じ共有が割れる） |
-| **割り当て済みネットワークドライブ**（`L:` → `\\server\share`） | **`WNetGetUniversalNameW`（無ければ `WNetGetConnectionW`）で UNC 化してから** `\\server\share` を取る。**ローカルの手順に載せてはいけない**——`GetVolumeNameForVolumeMountPointW` は SMB のボリューム管理に対応せず、`L:\dir` ではボリューム GUID が取れない。ここを実装側のフォールバック任せにすると、`L:\dir` と `\\server\share\dir` が**同じ共有なのに別キー**になって同時実行されるか、ネットワークドライブだけ常にグローバル直列のままになる |
-| ローカルの実パス | ボリューム（`GetVolumePathNameW` でマウントポイントへ寄せてから `GetVolumeNameForVolumeMountPointW` のボリューム GUID）。**ドライブレターで代用しない**——`subst`・マウントポイント・ジャンクションで同じ実体が別のレターに見える |
-| クラウド / 接続型 FS | FS インスタンス（＝アカウント）。ここは既存の `is_same_filesystem` がそのまま使える |
-| アーカイブ内 | 書庫ファイル自身のキー（＝その書庫が載っているボリューム）。同一書庫への同時書き込みは直列でなければならない |
+| UNC (`\\server\share\...`) | `\\server\share` (the server name alone cannot distinguish the bandwidth per share, and the full path splits the same share) |
+| **Network drive assigned to a drive letter** (`L:` → `\\server\share`) | Take `\\server\share` **after turning it into UNC with `WNetGetUniversalNameW` (or else `WNetGetConnectionW`)**. **It must not be put through the local procedure**—`GetVolumeNameForVolumeMountPointW` does not support SMB volume management, and the volume GUID cannot be obtained for `L:\dir`. Leaving this to a fallback on the implementation side makes `L:\dir` and `\\server\share\dir` **different keys although they are the same share** and run at the same time, or leaves only the network drive always globally serial |
+| A local real path | The volume (after moving to the mount point with `GetVolumePathNameW`, the volume GUID of `GetVolumeNameForVolumeMountPointW`). **A drive letter is not used as a substitute**—with `subst`, mount points and junctions, the same entity appears under a different letter |
+| Cloud / connection FS | The FS instance (= the account). The existing `is_same_filesystem` can be used here as it is |
+| Inside an archive | The key of the archive file itself (= the volume that archive sits on). Simultaneous writes to the same archive must be serial |
 
-**文字列で表すキーは大文字小文字を区別せずに比べる。** `\\SERVER\Share` と `\\server\share` は
-同じ共有である。`WNetGetUniversalNameW` は UNC 形式を返すが、**綴りの大小まで正規化する契約は
-無い**ので、直接入力された UNC と突き合わせると綴りだけが違うキーができる。素の `String` 等値で
-比べると `\\SERVER\Share\a` と `\\server\share\b` が別キーになり、**同じ共有への操作が同時に走る**
-——キーを設ける目的そのものが失われる。比較は `infrastructure::path_identity` の
-`same_wide`（`CompareStringOrdinal(.., TRUE)`）に委ねる。ボリューム GUID も同じ規則で比べる
-（API が返す綴りに依存しないため）。
+**Keys expressed as strings are compared without distinguishing case.** `\\SERVER\Share` and
+`\\server\share` are the same share. `WNetGetUniversalNameW` returns a UNC form, but **there is no
+contract that normalizes even the case of the spelling**, so matching against a directly entered UNC
+produces keys that differ only in spelling. Comparing with a plain `String` equality makes
+`\\SERVER\Share\a` and `\\server\share\b` different keys, and **operations on the same share run at the
+same time**—the very purpose of having a key is lost. The comparison is entrusted to `same_wide`
+(`CompareStringOrdinal(.., TRUE)`) of `infrastructure::path_identity`. Volume GUIDs are compared by the
+same rule (so as not to depend on the spelling the API returns).
 
-**そのうえで `HashMap` の鍵にしない。** `CompareStringOrdinal` は等値を答えるだけでハッシュを
-与えないので、ハッシュ表の鍵にするには「大小を畳んだ正規形」を別に定義することになり、
-*その正規形が `CompareStringOrdinal` と一致するか*という新しい検証対象が増える（畳み方は
-ASCII の大文字化と一般には一致しない）。**保持中のキーは同時実行ジョブの数だけしか無い**ので、
-`Vec` に持って `same_wide` で線形に比べれば足りる。等値の判定を 1 つに保てる。
+**On top of that, do not use it as a `HashMap` key.** `CompareStringOrdinal` only answers equality and
+gives no hash, so using it as a key of a hash table would require defining separately a "case-folded
+canonical form", and a new thing to verify—*whether that canonical form matches `CompareStringOrdinal`*—
+would be added (the way of folding does not in general match ASCII upper-casing). **The keys held at
+any moment number only as many as the concurrently running jobs**, so keeping them in a `Vec` and
+comparing linearly with `same_wide` is enough. The decision of equality can be kept to one.
 
-検査には**大小だけが違う別名**（`\\SERVER\Share` と `\\server\share`、`C:\X` と `c:\x`）を
-必ず入れる。この規則は入れ忘れても通常のケースでは一切症状が出ず、綴りが混ざったときにだけ
-静かに同時実行になる。
+The checks must always include **aliases that differ only in case** (`\\SERVER\Share` and
+`\\server\share`, `C:\X` and `c:\x`). If this rule is forgotten, no symptom appears in ordinary cases at
+all, and only when spellings are mixed does it quietly become simultaneous execution.
 
-**解決に失敗したら安全側へ倒す。** キーを決められなかったパスには「他のあらゆるキーと競合する」
-特別なキーを与える（＝そのジョブが走っている間は他のどのジョブも走らない）。空のキーや
-パス文字列そのものを代用してはならない——**同じ実体を別キーと誤認する側**へ倒れると、同一デバイス
-への同時書き込みが起きる。並列化は最適化であって、失敗したときに諦めるべきは速度のほうである。
+**If resolution fails, err on the safe side.** A path for which the key could not be decided is given a
+special key that "conflicts with every other key" (= while that job is running no other job runs). An
+empty key or the path string itself must not be substituted—if it falls to the side of **mistaking the
+same entity for a different key**, simultaneous writes to the same device occur. Parallelization is an
+optimization, and what should be given up when it fails is the speed.
 
-なお検討時は `WNetGetUniversalNameW` / `WNetGetConnectionW` をコードベースのどこでも使っていなかった
-（`is_network_path` は `GetDriveTypeW` だけで判定している）が、**#1475 で導入済み**——
-`WNetGetUniversalNameW` は `local_filesystem/resource_key.rs` の UNC 化、`WNetGetConnectionW` は
-`network_drive.rs`（`local_filesystem::resource_key` の UNC 化もここを使う）。
+Note that at the time of examination `WNetGetUniversalNameW` / `WNetGetConnectionW` were not used
+anywhere in the codebase (`is_network_path` decides with `GetDriveTypeW` alone), but they were
+**introduced in #1475**—`WNetGetUniversalNameW` is in the UNC conversion of
+`local_filesystem/resource_key.rs`, and `WNetGetConnectionW` is in `network_drive.rs` (the UNC
+conversion of `local_filesystem::resource_key` uses it as well).
 
-### 「同じキューへ入れる」では表せない——キーの予約で解く
+### It cannot be expressed by "put them in the same queue"—solve it by reserving keys
 
-キーは**送信元と宛先の両方**について求める。ここで「どちらかが一致するジョブ同士を同じキューへ
-入れる」と書きたくなるが、**その定義は成立しない。競合関係が推移的でないためである。**
+The key is obtained for **both the source and the destination**. Here one is tempted to write "put jobs
+of which either side matches into the same queue", but **that definition does not hold. The conflict
+relation is not transitive.**
 
-A（`C:`→`D:`）、B（`D:`→`E:`）、C（`E:`→`F:`）を考える。A と B は競合し、B と C も競合するが、
-**A と C は同時に走れる**。B を A 側のキューへ置けば B と C の直列性が壊れ、連結成分をまとめて
-1 つのキューにすれば A と C まで不要に直列化されて、並列化という目的そのものを失う。
-**ジョブを 1 つのキューへ割り当てるという形では表せない。**
+Consider A (`C:`→`D:`), B (`D:`→`E:`) and C (`E:`→`F:`). A and B conflict, and B and C also conflict,
+but **A and C can run at the same time**. Putting B in A's queue breaks the seriality of B and C, and
+putting the connected component into one queue serializes even A and C needlessly and loses the very
+purpose of parallelization. **It cannot be expressed in the form of assigning a job to one queue.**
 
-正しい形は**キーの予約**である。
+The correct form is **reserving keys**.
 
-- 各ジョブは自分が触るキーの集合（送信元・宛先。同一なら 1 つ）を宣言する
-- ジョブが走り出せるのは、**その集合の全キーが空いているとき**だけ。走り出したら完了まで保持する
-- 投入順の待ち行列は 1 本だけ持ち、先頭から見て「全キーが空いている最初のジョブ」を起こす
+- Each job declares the set of keys it touches (source and destination; one if they are the same)
+- A job can start running only when **all the keys of that set are free**. Once it starts, it holds
+  them until completion
+- Keep only one waiting queue in submission order, and from the head wake "the first job whose keys are
+  all free"
 
-飢餓は**先頭のキー予約**で防ぐ。先頭のジョブが走り出せないとき、そのジョブのキーを予約済みとして
-押さえ、**後ろのジョブがそれらのキーを追い越して取ることを禁じる**。こうしないと、混雑したキーを
-待つ大きな転送の脇を、無関係な小さなジョブが延々と追い越し続けられる。予約しても**キーの重ならない
-ジョブは通れる**ので、目的の並列化は失われない。
+Starvation is prevented by the **key reservation of the head**. When the head job cannot start, its
+keys are held as reserved, and **later jobs are forbidden from overtaking and taking those keys**.
+Without this, an unrelated small job could keep overtaking at the side of a large transfer waiting for
+a congested key. Even with the reservation, **jobs whose keys do not overlap can pass**, so the intended
+parallelization is not lost.
 
-この形なら上の例は素直に動く——A と C は共有キーが無いので同時に走り、B は `D:` と `E:` の両方が
-空くまで待つ。
+With this form the example above works naturally—A and C share no key and so run at the same time, and
+B waits until both `D:` and `E:` are free.
 
-### 前提 3: ジョブ由来モーダルの排他が「レーンが 1 本であること」に依存している（**#1475 で解消**）
+### Premise 3: the exclusion of job-originated modals depends on "there being a single lane" (**resolved in #1475**)
 
-`Win32JobUiDelegate`（`presentation/windows/job_ui_delegate.rs`）は、**ワーカースレッドで
-モーダルループを回すという意図的な例外**（#1958）であり、その module doc が安全である根拠を
-4 点挙げている。そのうちの 1 点がこれである。
+`Win32JobUiDelegate` (`presentation/windows/job_ui_delegate.rs`) is an **intentional exception that
+runs a modal loop on a worker thread** (#1958), and its module doc gives 4 grounds for its safety. One
+of them is this.
 
-> **ジョブ由来のモーダルが 2 枚同時に出ることは無い。** `JobContext::ui` を叩くのは
-> `CopyJob` / `MoveJob` / `ExtractJob` / `SyncApplyJob` の 4 つだけで、どれも `lane()` を
-> 実装しない＝既定の `JobLane::Exclusive`（単一ワーカーの直列実行）だから
+> **Two job-originated modals never appear at the same time.** The only ones that call `JobContext::ui`
+> are `CopyJob` / `MoveJob` / `ExtractJob` / `SyncApplyJob`, and none of them implements `lane()` = the
+> default `JobLane::Exclusive` (serial execution on a single worker)
 
-つまり **Exclusive レーンが 1 本であることが、上書き確認ダイアログと書庫パスワードダイアログの
-排他そのものになっている。** レーンを分割すると、この根拠が消える。
+That is, **the Exclusive lane being a single one is itself the exclusion between the overwrite
+confirmation dialog and the archive password dialog.** Splitting the lane removes this ground.
 
-検討時（#1475 着手前）の実測（`grep -rn "ctx\.ui" src/` は 4 件、いずれも `jobs.rs`。**行番号は当時のもの**で、
-いまのコードとは一致しない。現在の利用者は下の表の 4 型と「その後の追加」の 2 型の計 6 型＝`tests/job_ui_modal_premise_test.rs` の `DOCUMENTED_USERS`）:
+Measurement at the time of examination (before starting #1475) (`grep -rn "ctx\.ui" src/` gives 4 hits,
+all in `jobs.rs`. **The line numbers are those of the time** and do not match the present code. The
+present users are the 4 types in the table below plus the 2 types of "Later additions", 6 types in all =
+`DOCUMENTED_USERS` of `tests/job_ui_modal_premise_test.rs`):
 
-| 行 | 囲っている `impl` | `lane()` |
+| Line | Enclosing `impl` | `lane()` |
 | --- | --- | --- |
-| `jobs.rs:1002` | `impl FileJob for CopyJob` | 未実装（既定＝Exclusive） |
-| `jobs.rs:1152` | `impl FileJob for MoveJob` | 未実装 |
-| `jobs.rs:1588` | `impl FileJob for ExtractJob` | 未実装 |
-| `jobs.rs:2612` | **`impl SyncApplyJob`（inherent impl）** | 未実装 |
+| `jobs.rs:1002` | `impl FileJob for CopyJob` | Not implemented (default = Exclusive) |
+| `jobs.rs:1152` | `impl FileJob for MoveJob` | Not implemented |
+| `jobs.rs:1588` | `impl FileJob for ExtractJob` | Not implemented |
+| `jobs.rs:2612` | **`impl SyncApplyJob` (an inherent impl)** | Not implemented |
 
-当時の `jobs.rs` の `fn lane` は 13 か所で、内訳は `JobLane::Concurrent` を返す 12 型と trait の既定
-（当時の `jobs.rs:483`）1 つ。上の 4 型はどれも書いていない。
+At that time `jobs.rs` had 13 places with `fn lane`: 12 types that return `JobLane::Concurrent` and one
+default of the trait (`jobs.rs:483` at the time). None of the 4 types above writes it.
 
-**並列化したとき何が起きるかは未計測である。** 同じ親（メインウィンドウ）に対して別々の
-ワーカースレッドから 2 枚のモーダルが同時に出うる状態になるが、#1973 の
-`presentation/dialogs/modal_parent.rs` が持つ「親ごとに押さえているダイアログの集合」は
-**入れ子**（内側が閉じたときに親を再有効化してしまう欠陥）を数えるためのもので、
-**別スレッド 2 本が同時に同じ親を押さえる場合は測っていない**。`Win32JobUiDelegate` の doc が #1958 で
-実機計測しているのも「別スレッドが所有する親を持つダイアログ **1 枚**」までである。
+**What happens when parallelized has not been measured.** It becomes a state in which two modals can
+appear at once from separate worker threads over the same parent (the main window), but the "set of
+dialogs held per parent" that `presentation/dialogs/modal_parent.rs` of #1973 holds is for counting
+**nesting** (the defect of re-enabling the parent when the inner one closes), and **the case in which
+two separate threads hold the same parent at the same time has not been measured**. What the doc of
+`Win32JobUiDelegate` measured in the app in #1958 is also only up to "**one** dialog whose parent is
+owned by another thread".
 
-したがってレーン分割は、**ジョブ由来モーダルの排他をレーンから切り離す**こととセットでなければ
-ならない。そして**レーン分割を入れる PR は `Win32JobUiDelegate` の module doc を必ず書き換える**
-——書き換え忘れると、ワーカースレッドでモーダルループを回す例外の正当化だけが古いまま残る。
+Therefore splitting the lane must come as a set with **separating the exclusion of job-originated modals
+from the lane**. And **the PR that introduces the lane split must rewrite the module doc of
+`Win32JobUiDelegate`**—if the rewrite is forgotten, only the justification of the exception of running a
+modal loop on a worker thread stays out of date.
 
-**この前提は検査で固定する**（`ctx.ui` を参照する型の集合と、その各型が `lane()` を実装して
-いないことを `syn` で固定する。`tests/transfer_convergence_test.rs` と同じ型）。仕様は #1475 の
-本文へ要件として書いた——**レーン分割より前に入っていないと意味がない**ためである（分割が前提を
-壊した瞬間に赤くするのが目的なので、分割と同じ PR で足しても手遅れになる）。
+**This premise is pinned by a check** (with `syn`, pin the set of types that refer to `ctx.ui` and that
+each of those types does not implement `lane()`. The same kind as `tests/transfer_convergence_test.rs`).
+The specification was written into the body of #1475 as a requirement—because **it is meaningless unless
+it is in before the lane split** (the purpose is to turn red the moment the split breaks the premise, so
+adding it in the same PR as the split is too late).
 
-**書くときは（当時の）`jobs.rs:2612` に注意する**——ここは `impl FileJob for SyncApplyJob` の**外**にある
-inherent な `impl SyncApplyJob` なので、`impl FileJob` のブロックだけを見る走査器では 4 件のうち
-これだけ取り逃がす（#1940 の「検査で縛った範囲は走査器が見えている範囲でしかない」と同じ形）。
+**When writing it, beware of (the then) `jobs.rs:2612`**—this is an inherent `impl SyncApplyJob`
+**outside** `impl FileJob for SyncApplyJob`, so a scanner that looks only at `impl FileJob` blocks
+misses this one of the 4 (the same shape as #1940's "the range bound by a check is only the range the
+scanner can see").
 
-**解消のしかた**: 排他を `modal_gate`（`Mutex<()>`）へ移し、`tests/job_ui_modal_premise_test.rs` は
-`ctx.ui` を叩く型の集合だけを固定する形にした（`lane()` 未実装の主張は退役）。
+**How it was resolved**: the exclusion moved to `modal_gate` (a `Mutex<()>`), and
+`tests/job_ui_modal_premise_test.rs` became a form that pins only the set of types that call `ctx.ui`
+(the claim that `lane()` is not implemented was retired).
 
-**その後の追加**: #1342 の `CreateLinksJob`（リンク作成。宛先の同名衝突をコピーと同じ
-`ConflictResolver` で捌く）が 5 つ目の `ctx.ui` 利用者になった。門は 1 インスタンスに 1 つで
-全経路を覆うので、型が増えても排他の根拠は変わらない——変わるのは固定している集合だけで、
-`Win32JobUiDelegate` の module doc とこの節、検査の `DOCUMENTED_USERS` を同時に揃える。
-#1382 の `DiffFetchJob`（差分ツールへ渡すファイルの取得。暗号化書庫の鍵を尋ねる）が 6 つ目。
-Concurrent レーンのジョブだが、上のとおり `lane()` は排他の根拠と無関係で、同じ門を通る。
+**Later additions**: the `CreateLinksJob` of #1342 (link creation; it handles a same-name conflict at
+the destination with the same `ConflictResolver` as copy) became the fifth `ctx.ui` user. The gate is
+one per instance and covers every route, so the ground of the exclusion does not change even when types
+increase—what changes is only the pinned set, and the module doc of `Win32JobUiDelegate`, this section
+and `DOCUMENTED_USERS` of the check are aligned at the same time. The `DiffFetchJob` of #1382 (fetching
+the files to hand to the diff tool; it asks for the key of an encrypted archive) is the sixth. It is a
+job of the Concurrent lane, but as above `lane()` has nothing to do with the ground of the exclusion,
+and it passes through the same gate.
 
-### 自動判定はしない
+### No automatic detection
 
-DOpus が直列化する理由はヘッドシーク競合、つまり **HDD を前提にしている**。SSD / NVMe では
-並列のほうが速く、直列化は損になる。
+The reason DOpus serializes is head-seek contention, that is, it **presupposes HDDs**. On SSD / NVMe
+parallel is faster, and serializing is a loss.
 
-seek penalty 自体は `DeviceIoControl` の `IOCTL_STORAGE_QUERY_PROPERTY` に
-`StorageDeviceSeekPenaltyProperty` を渡せば取れる。しかし NAS・仮想ドライブ・USB 経由の外付けでは
-値が当てにならず、**「取れなかった」と「penalty 無し」を区別できない**。取れない側へ倒すと
-ネットワーク越しの転送が無条件で並列化される。
+The seek penalty itself can be obtained by passing `StorageDeviceSeekPenaltyProperty` to
+`IOCTL_STORAGE_QUERY_PROPERTY` of `DeviceIoControl`. But on a NAS, virtual drives and externals via USB
+the value is unreliable, and **"could not be obtained" cannot be distinguished from "no penalty"**.
+Falling to the side of not being obtainable would parallelize transfers over the network
+unconditionally.
 
-よって**媒体の自動判別は行わない**。既定は現状どおり直列で、設定で「無関係な宛先どうしを並列にする」
-を選べる形にする。速いことが分かっている環境の利用者だけが取れる選択肢にする。
+Therefore **no automatic detection of the medium is done**. The default is serial, as now, and a setting
+lets the user choose "run unrelated destinations in parallel". It is made an option only users in an
+environment known to be fast can take.
 
-### Undo の制約
+### Constraint on Undo
 
-`UndoController` は単一の履歴スタックを持ち、**完了通知を受けた順**にレコードを積む（#541）。
-並列化すると完了順が投入順と一致しなくなり、`Z` が「直前にやったこと」を取り消すという意味が
-崩れる。並列化を入れる際は、履歴が何を「直前」と呼ぶかを先に決める必要がある。
-これは #1475 本体の実装 Issue で扱う（キーごとに履歴を分けるのか、投入順で積み直すのか）。
+`UndoController` holds a single history stack and pushes records **in the order the completion
+notifications were received** (#541). With parallelization, the completion order no longer matches the
+submission order, and the meaning that `Z` undoes "what was done just before" collapses. When
+introducing parallelization, one must first decide what the history calls "just before". This is dealt
+with in the implementation Issue of #1475 itself (whether to split the history per key, or to restack in
+submission order).
 
-決定: 完了順のまま（理由は [undo_redo.md](undo_redo.md) の「並列実行と『直前』の定義」）。
+Decision: keep the completion order (the reason is in "Parallel execution and the definition of 'just
+before'" of [undo_redo.md](undo_redo.md)).
 
-### 圧縮 / 展開の別レーン化は特殊ケースとして同じ枠に載る
+### Splitting compress / extract into a separate lane fits the same frame as a special case
 
-#1354 のコメントで挙がった「大きなアーカイブ処理がキューを長時間占有して他の全ファイル操作が止まる」
-（One Commander が内蔵 7zip より外部 7-Zip を推奨する理由と同じ問題）は、独立した論点ではなく
-上のキー分割の特殊ケースである。`CompressJob` / `ExtractJob` のキーは「書庫ファイルが載っている
-ボリューム」なので、無関係なボリュームへのコピーとは自然に別キューへ分かれる。
-**別レーンという概念を新設する必要は無い。**
+"A big archive job occupies the queue for a long time and stops all other file operations" raised in a
+comment of #1354 (the same problem as the reason One Commander recommends the external 7-Zip over the
+built-in 7zip) is not an independent point but a special case of the key split above. The key of
+`CompressJob` / `ExtractJob` is "the volume the archive file sits on", so they naturally fall into a
+different queue from a copy to an unrelated volume. **There is no need to newly introduce the concept of
+a separate lane.**
 
-## 派生 Issue
+## Derived Issues
 
-この検討から次を起票した。並び順は依存関係の順である。
+The following were filed from this examination. The order is that of dependencies.
 
-| Issue | 内容 | 前提 |
+| Issue | Content | Premise |
 | --- | --- | --- |
-| #2018 | ジョブ記述子と `list_jobs()`（`JobManager` 側の土台）＋ 記帳 3 か所を 1 本へ畳む（**完了**） | — |
-| #2019 | ジョブ一覧 UI（モードレス・実行中/待機中の表示・個別キャンセル）（**完了**） | #2018 |
-| #2020 | 完了ジョブのセッション内履歴（結果とエラーの見返し）（**完了**） | #2019 |
-| #2021 | 複数同時進捗の器（進捗ダイアログ 1 枚固定の解消）（**完了**） | #2019 |
-| #2022 | 「残り N 件」がレーンを跨いで数えている件（既存の小さな欠陥）（**完了**） | #2018 |
+| #2018 | The job descriptor and `list_jobs()` (the foundation on the `JobManager` side) + folding the 3 bookkeeping places into one (**done**) | — |
+| #2019 | The job list UI (modeless, display of running/waiting, individual cancel) (**done**) | #2018 |
+| #2020 | An in-session history of completed jobs (to look back at results and errors) (**done**) | #2019 |
+| #2021 | A container for several simultaneous progress displays (resolving the fixing to one progress dialog) (**done**) | #2019 |
+| #2022 | The matter of "N remaining" being counted across lanes (an existing small defect) (**done**) | #2018 |
 
-**宛先キーによるレーン分割（圧縮 / 展開の分離を含む）は新規に起票していない。** #1475 自身を
-検討 Issue から実装 Issue へ再スコープしてそのまま使う——この文書がキーの設計と見送る判断
-（媒体の自動判別をしない）を確定させたので、#1475 に残るのは実装だけである。
+**A lane split by destination key (including separating compress / extract) has not been filed anew.**
+Issue #1475 itself is rescoped from an examination Issue to an implementation Issue and used as it is—this
+document has settled the design of the keys and the decision to defer (no automatic detection of the
+medium), so what remains in #1475 is only the implementation.
 
-前提は #2021（完了）と、**前提 3（ジョブ由来モーダルの排他をレーンから切り離すこと）**の 2 つ。
-どちらも解消済み。
+The premises are #2021 (done) and **premise 3 (separating the exclusion of job-originated modals from
+the lane)**. Both are resolved.
