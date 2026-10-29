@@ -1,109 +1,110 @@
-# 開発者向けドキュメント
+# Developer Documentation
 
-NextFiler の設計・実装・開発手順に関する資料の索引です。
+An index of the documents on NextFiler's design, implementation and development procedures.
 
-利用者向けの導入・操作・設定の手順は [ユーザーガイド](../user/README.md) にあります。
-技術スタック・ビルド手順・プロジェクト構成は [開発者ガイド](development/guide.md)、
-対応機能の一覧は [機能仕様](specs/features.md) を参照してください。
+Instructions for installing, operating and configuring the application are in the
+[User Guide](../user/README.md). For the tech stack, build steps and project structure, see the
+[Developer Guide](development/guide.md); for the list of supported features, see the
+[Feature Specification](specs/features.md).
 
 ---
 
-## ドキュメント一覧
+## Document list
 
-### 全体
+### Overview
 
-| ドキュメント                                    | 内容                               |
+| Document                                        | Contents                           |
 | ----------------------------------------------- | ---------------------------------- |
-| [アーキテクチャ](architecture.md)               | 設計・レイヤー構成・データフロー   |
-| [機能仕様](specs/features.md)                   | ファイルシステム対応・実行モデル等 |
-| [開発者ガイド](development/guide.md)            | コーディング規約（層の依存方向・パス抽象化・エラー処理・i18n・非同期）・Git 運用・CI・テスト戦略 |
-| [English Migration Policy](development/english_policy.md) | 英語化の範囲・順序・過去ログの扱い・訳し方（英語） |
-| [Glossary](glossary.md)                         | 日英の用語対応と使わない訳語（英語） |
-| [CONTRIBUTING](../../CONTRIBUTING.md)           | 不具合の報告・Pull Request の受け入れ方針（リポジトリー直下） |
-| [SECURITY](../../SECURITY.md)                   | 脆弱性の非公開の報告方法・資格情報の保存方式の要約（リポジトリー直下） |
-| [テスト戦略の詳細](development/testing_strategy.md) | テストの分類・書き方           |
-| [アクセシビリティ](development/accessibility.md) | MSAA 公開・自前描画コントロールの対応状況 |
-| [UI スレッド停止の計測](development/ui_thread_stall_measurement.md) | 応答しなくなる時間の実測手順 |
-| [ビューの行を外から叩く](development/view_row_coordinates.md) | 自前描画ビューの行座標の出し方・展開結果の観測点 |
-| [リリース手順](development/release.md)          | タグ付け・成果物の公開             |
-| [公開前チェックリスト](development/publishing.md) | 個人情報・ライセンス・依存の告知の確認・公開直後の報告窓口の有効化 |
-| [TODO](development/todo.md)                     | 未実装機能一覧                     |
+| [Architecture](architecture.md)                 | Design, layer structure, data flow |
+| [Feature Specification](specs/features.md)      | File system support, execution model, etc. |
+| [Developer Guide](development/guide.md)         | Coding conventions (layer dependency direction, path abstraction, error handling, i18n, async), Git workflow, CI, test strategy |
+| [English Migration Policy](development/english_policy.md) | Scope and order of the move to English, handling of past records, how to translate (English) |
+| [Glossary](glossary.md)                         | Japanese-English term correspondence and the translations not to use (English) |
+| [CONTRIBUTING](../../CONTRIBUTING.md)           | How bugs are reported and Pull Requests are accepted (repository root) |
+| [SECURITY](../../SECURITY.md)                   | How to report a vulnerability privately, and a summary of how credentials are stored (repository root) |
+| [Test Strategy in Detail](development/testing_strategy.md) | Test categories and how to write them |
+| [Accessibility](development/accessibility.md)   | MSAA exposure and the status of owner-draw controls |
+| [Measuring UI Thread Stalls](development/ui_thread_stall_measurement.md) | How to measure the time the application stops responding |
+| [Driving View Rows from Outside](development/view_row_coordinates.md) | How to compute row coordinates in owner-draw views, and the observation points for the expanded result |
+| [Release Procedure](development/release.md)     | Tagging and publishing the artifacts |
+| [Pre-Publication Checklist](development/publishing.md) | Checking personal information, licenses and dependency notices; enabling the reporting channels right after publication |
+| [TODO](development/todo.md)                     | List of unimplemented features     |
 
-### 操作・設定
+### Operation and settings
 
-| ドキュメント                                              | 内容                               |
+| Document                                                  | Contents                           |
 | --------------------------------------------------------- | ---------------------------------- |
-| [コマンド仕様](specs/operations/commands.md)              | 各コマンドの意味・動作仕様         |
-| [キーバインド](specs/operations/keyboard.md)              | キーボードショートカット           |
-| [キーバインド実装ガイド](development/keybindings_guide.md) | 束縛テーブルとキー追加手順         |
-| [インクリメンタルサーチ](specs/operations/incremental_search.md) | 前方一致ジャンプ・migemo の仕様 |
-| [migemo 辞書の入手](development/migemo_dictionary.md)     | 辞書を同梱しない理由と選び方       |
-| [アプリアイコン](development/app_icon.md)                 | 原本 SVG からの .ico 生成と埋め込み・各窓が引く経路 |
-| [コマンドの独自アイコン](development/command_icons.md)    | Fluent で表せないコマンドの SVG・出所とライセンス・足し方 |
-| [登録フォルダー](specs/operations/registered_folders.md)  | ブックマークの登録・呼び出し       |
-| [UAC 昇格](specs/operations/elevation.md)                 | 管理者の権限が要る場所への書き込み |
-| [設定・構成](specs/operations/configuration.md)           | Config構造・永続化・設定ダイアログ |
-| [設定のマイグレーション](development/config_migration.md) | 設定スキーマ変更時の移行           |
+| [Command Specification](specs/operations/commands.md)     | Meaning and behavior of each command |
+| [Key Bindings](specs/operations/keyboard.md)              | Keyboard shortcuts                 |
+| [Key Bindings Implementation Guide](development/keybindings_guide.md) | The binding table and how to add a key |
+| [Incremental Search](specs/operations/incremental_search.md) | Prefix-match jump and the migemo specification |
+| [Obtaining a migemo Dictionary](development/migemo_dictionary.md) | Why no dictionary is bundled, and how to choose one |
+| [App Icon](development/app_icon.md)                       | Generating the .ico from the source SVG, embedding it, and the route each window takes to load it |
+| [Dedicated Command Icons](development/command_icons.md)      | SVGs for commands Fluent cannot express: their origin and license, and how to add one |
+| [Bookmarks](specs/operations/registered_folders.md)       | Registering and recalling bookmarks |
+| [UAC Elevation](specs/operations/elevation.md)            | Writing to places that require administrator rights |
+| [Settings and Configuration](specs/operations/configuration.md) | Config structure, persistence, the settings dialog |
+| [Config Migration](development/config_migration.md)       | Migration when the settings schema changes |
 
 ### UI
 
-| ドキュメント                                        | 内容                                 |
+| Document                                            | Contents                             |
 | --------------------------------------------------- | ------------------------------------ |
-| [コンポーネント](specs/ui/components.md)            | ウィンドウ構成・コンポーネント仕様   |
-| [レイアウト](specs/ui/layout.md)                    | 画面の要素配置                       |
-| [ListView](specs/ui/listview.md)                    | ファイル一覧ビュー                   |
-| [TreeView](specs/ui/treeview.md)                    | フォルダーツリー                     |
-| [タブコントロール](specs/ui/tab_control.md)         | タブの管理                           |
-| [アドレスバー](specs/ui/address_bar.md)             | パス入力・Omnibar                    |
-| [コマンドバー](specs/ui/toolbar.md)                 | 上部のコマンドボタン帯               |
-| [ドライブバー](specs/ui/drive_bar.md)               | ドライブ・クラウドの選択             |
-| [フォルダーバー](specs/ui/folder_bar.md)            | 登録フォルダーの常設ボタン列         |
-| [ステータスバー](specs/ui/status_bar.md)            | 選択数・サイズ・メッセージ           |
-| [ファイルタグ](specs/ui/tags.md)                    | 色付きタグの付与・表示・永続化       |
-| [トースト通知](specs/ui/toast_notification.md)      | 一時的な通知表示                     |
-| [テーマ](specs/ui/theme.md)                         | ダークモード・カラートークン         |
-| [進捗ダイアログ](specs/ui/dialogs/progress.md)      | ファイル操作の進捗表示               |
-| [プロパティダイアログ](specs/ui/dialogs/properties.md) | ファイルのプロパティ表示          |
-| [ホームビュー](specs/ui/home_view.md)               | ホーム画面（自前描画のカード）       |
-| [ポップアップメニュー](specs/ui/popup_menu.md)      | 自前描画のポップアップメニュー       |
-| [列とロール](development/columns_and_roles.md)      | 列の定義と非同期ロール解決           |
+| [Components](specs/ui/components.md)                | Window structure and component specifications |
+| [Layout](specs/ui/layout.md)                        | Placement of the elements on screen  |
+| [ListView](specs/ui/listview.md)                    | The file list view                   |
+| [TreeView](specs/ui/treeview.md)                    | The folder tree                      |
+| [Tab Control](specs/ui/tab_control.md)              | Managing tabs                        |
+| [Address Bar](specs/ui/address_bar.md)              | Path input and the Omnibar           |
+| [Command Bar](specs/ui/toolbar.md)                  | The strip of command buttons at the top |
+| [Drive Bar](specs/ui/drive_bar.md)                  | Choosing drives and clouds           |
+| [Folder Bar](specs/ui/folder_bar.md)                | The permanent row of bookmark buttons |
+| [Status Bar](specs/ui/status_bar.md)                | Selection count, size, messages      |
+| [File Tags](specs/ui/tags.md)                       | Assigning, displaying and persisting colored tags |
+| [Toast Notifications](specs/ui/toast_notification.md) | Temporary notifications            |
+| [Theme](specs/ui/theme.md)                          | Dark mode and color tokens           |
+| [Progress Dialog](specs/ui/dialogs/progress.md)     | Progress display for file operations |
+| [Properties Dialog](specs/ui/dialogs/properties.md) | Displaying file properties           |
+| [Home View](specs/ui/home_view.md)                  | The Home screen (owner-draw cards)   |
+| [Popup Menu](specs/ui/popup_menu.md)                | The owner-draw popup menu            |
+| [Columns and Roles](development/columns_and_roles.md) | Column definitions and asynchronous role resolution |
 
-### ファイルシステム
+### File systems
 
-| ドキュメント                                                | 内容                             |
+| Document                                                    | Contents                         |
 | ----------------------------------------------------------- | -------------------------------- |
-| [パスの扱い](specs/filesystem/path_handling.md)             | `VirtualPath` の表記と正規化     |
-| [VirtualPath](architecture/virtual_path.md)                 | パス抽象の設計                   |
+| [Path Handling](specs/filesystem/path_handling.md)          | Notation and normalization of `VirtualPath` |
+| [VirtualPath](architecture/virtual_path.md)                 | Design of the path abstraction   |
 | [SharePoint](specs/filesystem/sharepoint.md)                | SharePoint Online                |
-| [OneDrive](specs/filesystem/onedrive.md)                    | OneDrive（Business・Personal）   |
+| [OneDrive](specs/filesystem/onedrive.md)                    | OneDrive (Business and Personal) |
 | [Google Drive](specs/filesystem/google_drive.md)            | Google Drive                     |
 | [Dropbox](specs/filesystem/dropbox.md)                      | Dropbox                          |
 | [Box](specs/filesystem/box.md)                              | Box                              |
-| [pCloud](specs/filesystem/pcloud.md)                        | pCloud（トークンフロー）         |
-| [SMB](specs/filesystem/smb.md)                              | SMB 共有                         |
-| [SFTP](specs/filesystem/sftp.md)                            | SFTP（SSH のファイル転送）       |
-| [WPD](specs/filesystem/wpd.md)                              | スマホ・カメラ（MTP/PTP、`wpd://`） |
-| [クラウド FS 追加ガイド](development/cloud_storage_providers.md) | クラウド実装の共通化と追加手順 |
-| [チャンクアップロード](specs/operations/chunk_upload.md)    | 大容量ファイルの分割転送         |
-| [圧縮形式プロバイダー](development/archive_providers.md)    | アーカイブ対応と形式の追加手順   |
-| [検索バックエンド](development/search_backends.md)          | `search://` の実行と追加手順     |
-| [FS 実装の要件](development/filesystem_requirements.md)     | `FileSystem` 実装が満たすべき規約 |
+| [pCloud](specs/filesystem/pcloud.md)                        | pCloud (token flow)              |
+| [SMB](specs/filesystem/smb.md)                              | SMB shares                       |
+| [SFTP](specs/filesystem/sftp.md)                            | SFTP (file transfer over SSH)    |
+| [WPD](specs/filesystem/wpd.md)                              | Phones and cameras (MTP/PTP, `wpd://`) |
+| [Guide to Adding a Cloud FS](development/cloud_storage_providers.md) | Sharing cloud implementations and how to add one |
+| [Chunked Upload](specs/operations/chunk_upload.md)          | Split transfer of large files    |
+| [Archive Format Providers](development/archive_providers.md) | Archive support and how to add a format |
+| [Search Backends](development/search_backends.md)           | Execution of `search://` and how to add a backend |
+| [FS Implementation Requirements](development/filesystem_requirements.md) | The rules a `FileSystem` implementation must meet |
 
-### 認証
+### Authentication
 
-| ドキュメント                              | 内容                             |
+| Document                                  | Contents                         |
 | ----------------------------------------- | -------------------------------- |
-| [認証の概要](specs/auth/overview.md)      | 認証スタックの全体像             |
-| [OAuth](specs/auth/oauth.md)              | 全サービス共通の OAuth フロー    |
-| [資格情報](specs/auth/credentials.md)     | トークン・パスワードの保護       |
+| [Authentication Overview](specs/auth/overview.md) | The whole picture of the authentication stack |
+| [OAuth](specs/auth/oauth.md)              | The OAuth flow shared by all services |
+| [Credentials](specs/auth/credentials.md)  | Protecting tokens and passwords  |
 
-### 内部機構
+### Internals
 
-| ドキュメント                                             | 内容                               |
+| Document                                                 | Contents                           |
 | -------------------------------------------------------- | ---------------------------------- |
-| [ファイル操作ジョブ](architecture/file_operation_jobs.md) | `JobManager` と実行レーン          |
-| [ジョブキューの可視化](architecture/job_queue_visibility.md) | 一覧 UI とレーン分割の検討結論 |
-| [非同期メッセージフロー](architecture/async_message_flow.md) | `AppMessage` と UI への通知     |
-| [ディレクトリ監視](architecture/directory_watcher.md)    | 変更検知と自動更新                 |
-| [Undo / Redo](architecture/undo_redo.md)                 | 操作履歴と逆操作                   |
-| [エラーハンドリング](architecture/error_handling.md)     | `AppError` と提示方針              |
+| [File Operation Jobs](architecture/file_operation_jobs.md) | `JobManager` and the execution lanes |
+| [Job Queue Visibility](architecture/job_queue_visibility.md) | The conclusion of the study on the list UI and lane splitting |
+| [Async Message Flow](architecture/async_message_flow.md) | `AppMessage` and notifying the UI  |
+| [Directory Watching](architecture/directory_watcher.md)  | Change detection and automatic refresh |
+| [Undo / Redo](architecture/undo_redo.md)                 | Operation history and reverse operations |
+| [Error Handling](architecture/error_handling.md)         | `AppError` and the presentation policy |

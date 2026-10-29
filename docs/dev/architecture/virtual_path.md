@@ -1,53 +1,53 @@
-# VirtualPath 設計書
+# VirtualPath Design
 
-ローカルパス・アーカイブ内パス・シェル仮想フォルダー・クラウドストレージ（SharePoint / OneDrive /
-Google Drive / Dropbox / Box）・接続型サーバー（SFTP / FTP / WebDAV / S3 / Seafile）・検索結果ロケーション・
-タグの横断集約ロケーションを  
-単一の型で統一表現するドメインモデル（バリアントは 15 個、2026-10 時点）。
+A domain model that represents local paths, paths inside archives, shell virtual folders, cloud storage (SharePoint / OneDrive /
+Google Drive / Dropbox / Box), connection servers (SFTP / FTP / WebDAV / S3 / Seafile), search result locations and
+the cross-cutting aggregation location of tags  
+with a single type (15 variants, as of 2026-10).
 
-実装: [`src/domain/virtual_path.rs`](../../../src/domain/virtual_path.rs) および  
+Implementation: [`src/domain/virtual_path.rs`](../../../src/domain/virtual_path.rs) and  
 [`src/domain/virtual_path/`](../../../src/domain/virtual_path)
 
-| サブモジュール | 役割 |
+| Submodule | Role |
 |------|------|
-| `parser.rs` | `VirtualPath::from_string` の文法（下記「`parser.rs` の文法定義」） |
-| `ops.rs` | `VirtualPathOps`（`parent` / `is_root_location` / `join` / `file_name` / `normalize`） |
-| `display.rs` | 正規 URL（`to_canonical_url`）とアドレスバー表示（`address_bar_path`） |
-| `url_normalizer.rs` | https URL のセグメント正規化とポータル URL（`?id=`）の解決 |
-| `search_query.rs` | 検索条件 `SearchQuery` とその URL / Omnibar 表記 |
-| `metadata_condition.rs` | 検索・即時フィルターのメタデータ条件（`width:` `height:` `pages:` `taken:` `title:` `artist:` `album:`、#2572）。I/O をしない照合 |
-| `location_key.rs` | 場所ごとの設定（タブ装飾 #1437・フォルダー別ビュー #478・カーソル位置の記憶 #1405）を引く照合キー `location_match_key`（#2302）。大小を区別しない FS だけ畳む |
-| `unc.rs` | 共有名を持たない UNC（`\\HOST`、サーバーだけ）の形の判別（#1489）。std の `Path` は UNC と見なさないので、ここが単一ソース |
-| `wsl.rs` | WSL のディストリビューション共有（`\\wsl.localhost\…` / `\\wsl$\…`）の判別（#658） |
-| `remote_scheme.rs` | 手で打てる接続型スキーム（`sftp` / `ftp` / `ftps` / `webdav` / `davs` / `s3` / `s3http` / `seafile` / `seafilehttp`）の表 `REMOTE_SCHEMES`（#1493）。パーサーの分岐・表示の書き出し・接続一覧の表示名・アドレスバーのスキーム補完の単一ソース |
+| `parser.rs` | The grammar of `VirtualPath::from_string` (see "Grammar definition of `parser.rs`" below) |
+| `ops.rs` | `VirtualPathOps` (`parent` / `is_root_location` / `join` / `file_name` / `normalize`) |
+| `display.rs` | The canonical URL (`to_canonical_url`) and the address bar display (`address_bar_path`) |
+| `url_normalizer.rs` | Segment normalization of https URLs and resolution of portal URLs (`?id=`) |
+| `search_query.rs` | The search condition `SearchQuery` and its URL / address bar notation |
+| `metadata_condition.rs` | Metadata conditions for search and the instant filter (`width:` `height:` `pages:` `taken:` `title:` `artist:` `album:`, #2572). Matching that does no I/O |
+| `location_key.rs` | The matching key `location_match_key` (#2302) that looks up per-location settings (tab decoration #1437, per-folder view #478, remembered cursor position #1405). Folds case only for file systems that do not distinguish case |
+| `unc.rs` | Recognizes the form of a UNC path without a share name (`\\HOST`, server only) (#1489). std's `Path` does not regard it as UNC, so this is the single source |
+| `wsl.rs` | Recognizes WSL distribution shares (`\\wsl.localhost\…` / `\\wsl$\…`) (#658) |
+| `remote_scheme.rs` | The table `REMOTE_SCHEMES` (#1493) of connection schemes that can be typed by hand (`sftp` / `ftp` / `ftps` / `webdav` / `davs` / `s3` / `s3http` / `seafile` / `seafilehttp`). The single source for the parser's branches, the display output, the display names of the connection list and the scheme completion of the address bar |
 
 ---
 
-## 設計意図とユースケース
+## Design Intent and Use Cases
 
-ファイルマネージャーが扱うパスには複数の種類がある。
+A file manager handles several kinds of paths.
 
-| 種類 | 例 |
+| Kind | Example |
 |------|-----|
-| Windows ローカルパス | `C:\Users\foo\Documents` |
-| UNC パス | `\\server\share\folder` |
-| ZIP アーカイブ内パス | `C:\archive.zip` の中の `folder/file.txt` |
-| シェル仮想フォルダー | `::{20D04FE0-3AEA-1069-A2D8-08002B30309D}` |
+| Windows local path | `C:\Users\foo\Documents` |
+| UNC path | `\\server\share\folder` |
+| Path inside a ZIP archive | `folder/file.txt` inside `C:\archive.zip` |
+| Shell virtual folder | `::{20D04FE0-3AEA-1069-A2D8-08002B30309D}` |
 | SharePoint Online URL | `https://contoso.sharepoint.com/sites/Team/Shared Documents/file.xlsx` |
 | OneDrive Consumer URL | `https://onedrive.live.com/Documents/folder` |
 | OneDrive Business URL | `https://contoso-my.sharepoint.com/personal/user/Documents/folder` |
 | Dropbox URL | `https://www.dropbox.com/home/Work` |
-| Google Drive / Box のフォルダー ID チェーン | `gdrive://root:Google%20Drive/abc123:Folder1` / `box://0:Box/12345:Folder1` |
-| 接続型サーバー上のパス（SFTP / FTP / WebDAV / S3 / Seafile） | `sftp://alice@example.com:22/home/alice` / `s3://AKIAEXAMPLE@s3.ap-northeast-1.amazonaws.com:443/my-bucket/reports` |
-| 検索結果ロケーション | `search://file:///C:/Users/foo?q=report` |
-| タグの横断集約ロケーション | `tag://t1` |
+| Folder ID chain of Google Drive / Box | `gdrive://root:Google%20Drive/abc123:Folder1` / `box://0:Box/12345:Folder1` |
+| Path on a connection server (SFTP / FTP / WebDAV / S3 / Seafile) | `sftp://alice@example.com:22/home/alice` / `s3://AKIAEXAMPLE@s3.ap-northeast-1.amazonaws.com:443/my-bucket/reports` |
+| Search result location | `search://file:///C:/Users/foo?q=report` |
+| Cross-cutting aggregation location of a tag | `tag://t1` |
 
-これらを `std::path::PathBuf` 単体では表現できない。`VirtualPath` は enum による型安全な統一表現を提供し、  
-上位レイヤー（`JobManager`、UI コンポーネント）がパス種別を意識せずに操作できるようにする。
+`std::path::PathBuf` alone cannot represent these. `VirtualPath` provides a type-safe unified representation as an enum,  
+so that the upper layers (`JobManager`, UI components) can operate without being aware of the kind of path.
 
 ---
 
-## バリアント一覧と内部表現
+## Variants and Internal Representation
 
 ```rust
 pub enum VirtualPath {
@@ -69,304 +69,303 @@ pub enum VirtualPath {
 }
 ```
 
-> `Archive.archive_path` は `Box<VirtualPath>` であり、物理アーカイブだけでなく
-> アーカイブ内アーカイブ（ネスト）も表現できる。`Search.base` も同様に任意の
-> `VirtualPath` を包むため、クラウドやアーカイブを起点にした検索も表現できる。
+> `Archive.archive_path` is a `Box<VirtualPath>`, so it can represent not only a physical archive but also
+> an archive inside an archive (nesting). `Search.base` likewise wraps any
+> `VirtualPath`, so a search that starts from a cloud service or an archive can also be represented.
 
 ### `Physical(PathBuf)`
 
-Windows ローカルパスおよび UNC パスを格納する。  
-UNC パスは `//server/share` 入力を `\\server\share` に正規化して保存する。
+Stores Windows local paths and UNC paths.  
+A UNC path is stored after normalizing the `//server/share` input to `\\server\share`.
 
 ### `Archive { archive_path, internal_path }`
 
-ZIP などのアーカイブ内パスを表す。
+Represents a path inside an archive such as ZIP.
 
-- `archive_path` — アーカイブファイル自体を指す `VirtualPath`（例: `Physical("C:\archive.zip")`）。  
-  ネストしたアーカイブの場合は内側アーカイブを指す `Archive { ... }` になる。
-- `internal_path` — アーカイブ内の相対パス（例: `folder/file.txt`）。  
-  アーカイブルートの場合は空文字列 `""`。
+- `archive_path` — A `VirtualPath` that points at the archive file itself (e.g. `Physical("C:\archive.zip")`).  
+  For a nested archive it is an `Archive { ... }` that points at the inner archive.
+- `internal_path` — The relative path inside the archive (e.g. `folder/file.txt`).  
+  The empty string `""` for the archive root.
 
-階層構造のイメージ:
+An image of the hierarchy:
 
 ```
 Physical(C:\)
   └─ Physical(C:\archive.zip)
-       └─ Archive { archive_path: C:\archive.zip, internal_path: "" }     ← アーカイブルート
+       └─ Archive { archive_path: C:\archive.zip, internal_path: "" }     ← archive root
             └─ Archive { ..., internal_path: "folder" }
                  └─ Archive { ..., internal_path: "folder/file.txt" }
 ```
 
 ### `Shell(String)`
 
-Windowsシェルネームスペース（仮想フォルダー）を格納する。  
-以下のプレフィックスで始まる文字列が対象:
+Stores a Windows shell namespace (virtual folder).  
+Strings that start with one of the following prefixes qualify:
 
-- `::{GUID}` 形式（例: PC フォルダー = `::{20D04FE0-3AEA-1069-A2D8-08002B30309D}`）
-- `shell:` スキーム（例: `shell:MyComputerFolder`）
+- The `::{GUID}` form (e.g. the PC folder = `::{20D04FE0-3AEA-1069-A2D8-08002B30309D}`)
+- The `shell:` scheme (e.g. `shell:MyComputerFolder`)
 
-`parent()` は、`\` 区切りの階層があれば（最後の `\` が先頭以外にあれば）その手前までの `Shell` を返し、
-区切りが無ければ `None`（ナビゲーション階層の最上位）。`::{GUID}\サブ` のような階層はこの規則で上へ辿れる。
+`parent()` returns the `Shell` up to the last `\` if there is a `\`-separated hierarchy (if the last `\` is not at the start),
+and `None` if there is no separator (the top of the navigation hierarchy). A hierarchy such as `::{GUID}\Sub` can be walked up by this rule.
 
 ### `SharePoint { url }`
 
-SharePoint Online のファイル/フォルダー URL を RFC 3986 準拠のパーセントエンコード済み形式で格納する。
+Stores the file / folder URL of SharePoint Online in RFC 3986 compliant percent-encoded form.
 
-内部保存形式の例:
+An example of the internal storage form:
 
 ```
 https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Reports
 ```
 
-ドキュメントライブラリのルートより上への `parent()` は `None`。
+`parent()` above the root of a document library is `None`.
 
 ### `OneDrive { url }`
 
-Consumer（`onedrive.live.com`）と Business（`-my.sharepoint.com/personal/`）を同一バリアントで表す。  
-パーセントエンコード済み形式で格納する。
+Represents Consumer (`onedrive.live.com`) and Business (`-my.sharepoint.com/personal/`) with the same variant.  
+Stored in percent-encoded form.
 
-OneDrive Business のナビゲーション可能ルート:
+The navigable root of OneDrive Business:
 
 ```
 https://contoso-my.sharepoint.com/personal/{username}/Documents
 ```
 
-このパスより上への `parent()` は `None`。  
-OneDrive Consumer のドライブルートは `https://onedrive.live.com`（0 セグメント）で、`Documents` はその直下の普通のフォルダー（#2790）。ブラウザーの `?id=` を展開した `https://onedrive.live.com/personal/{cid}/…` 形は `personal/{cid}`（2 セグメント）までがドライブルート（FS 側の `url_prefix` 解決と同じ境界）。
+`parent()` above this path is `None`.  
+The drive root of OneDrive Consumer is `https://onedrive.live.com` (0 segments), and `Documents` is an ordinary folder directly under it (#2790). For the form `https://onedrive.live.com/personal/{cid}/…` that results from expanding the browser's `?id=`, the drive root extends through `personal/{cid}` (2 segments) (the same boundary as the FS side's `url_prefix` resolution).
 
 ### `GoogleDrive { segments }`
 
-Google Drive のフォルダー階層を `(id, name)` のセグメント列で表す。  
-Google Drive はパスではなくフォルダー ID でアイテムを特定するため、ID と表示名のペアを順に保持する。
+Represents the folder hierarchy of Google Drive as a sequence of `(id, name)` segments.  
+Google Drive identifies items by folder ID, not by path, so it keeps pairs of ID and display name in order.
 
-- `segments` — ルートからの `(folder_id, display_name)` の並び（例: `[("root", "Google Drive"), ("abc123", "Folder1")]`）
-- 正規 URL 表現は `gdrive://` スキームを用いる（後述）。
+- `segments` — The sequence of `(folder_id, display_name)` from the root (e.g. `[("root", "Google Drive"), ("abc123", "Folder1")]`)
+- The canonical URL representation uses the `gdrive://` scheme (described below).
 
 ### `Dropbox { url }`
 
-Dropbox のフォルダー/ファイル URL（`https://www.dropbox.com/home/...`）を格納する。
+Stores the folder / file URL of Dropbox (`https://www.dropbox.com/home/...`).
 
-クエリ（`?role=…` / `?preview=…`）は Dropbox Web UI の表示切り替えであって場所を表さないため、
-`from_string()` が**格納時に落とす**（#1788）。保持していた頃は名前の一部として読まれ、
-`file_name()` が `Work?role=personal`、API パスが `/Work?role=personal` になり、`join()` は
-クエリの後ろへ子を付け、`…/home?role=…` がルートと判定されなかった。落としてよい根拠は
-Dropbox API に `path` 以外の居場所が無いこと（personal / work スペースの切り替えは
-`Dropbox-API-Path-Root` ヘッダーの仕事で、本アプリは未実装）。
+A query (`?role=…` / `?preview=…`) is a display toggle of the Dropbox web UI and does not represent a location,
+so `from_string()` **drops it when storing** (#1788). While it was kept, it was read as part of the name:
+`file_name()` became `Work?role=personal`, the API path became `/Work?role=personal`, `join()` appended
+the child after the query, and `…/home?role=…` was not judged to be the root. The grounds for dropping it are that
+the Dropbox API has no place to specify a location other than `path` (switching between the personal / work spaces is the job of the
+`Dropbox-API-Path-Root` header, which this application does not implement).
 
-**このバリアントになるのは `/home` 配下と共有リンクだけ**（#1800 / #1806）。ルートの別綴り
-（ホストのみ・末尾スラッシュ）は `…/home` へ潰し、それ以外の dropbox.com のページ
-（`/login`・Paper の `/scl/pr/…` 等）はそもそも受けない——前方一致で受けていた頃は FS が
-アカウントのルートを黙って列挙し、実機ではルートを開いたのと区別が付かなかった。
+**Only locations under `/home` and sharing links become this variant** (#1800 / #1806). Alternate spellings of the root
+(host only, trailing slash) are collapsed into `…/home`, and other dropbox.com pages
+(`/login`, Paper's `/scl/pr/…`, etc.) are not accepted at all—when they were accepted by prefix match, the FS silently listed
+the root of the account, which on a real machine was indistinguishable from having opened the root.
 
-共有リンク（`/scl/fo/…`・`/scl/fi/…`・旧形式の `/sh/…`・`/s/…`）は**貼られた綴りのまま**格納する
-（#1806）。`rlkey` はリンクの一部で、上のクエリ落としを通すとリンク自体が成立しなくなるため、
-`/home` 配下とは正反対の扱いになる。この値は `is_opaque_sharing_location()` が真を返す
-**不透明な locator** で、正規パスへの解決は FS 側（`resolve_sharing_url` →
-`SharingUrlResolver`）が担う。
+Sharing links (`/scl/fo/…`, `/scl/fi/…`, the legacy `/sh/…` and `/s/…`) are stored **as pasted**
+(#1806). `rlkey` is part of the link, and passing it through the query dropping above would make the link itself invalid,
+so the treatment is the exact opposite of locations under `/home`. This value is an **opaque locator**
+for which `is_opaque_sharing_location()` returns true, and resolution to a canonical path is done by the FS side (`resolve_sharing_url` →
+`SharingUrlResolver`).
 
 ### `Box { segments }`
 
-Box のフォルダー階層を `(id, name)` のセグメント列で表す。Google Drive と同じ ID ベース方式で、
-ルートフォルダーの ID は `"0"`（Google Drive の `"root"` に相当）。
+Represents the folder hierarchy of Box as a sequence of `(id, name)` segments. It uses the same ID-based scheme as Google Drive,
+and the ID of the root folder is `"0"` (equivalent to `"root"` of Google Drive).
 
-- `segments` — ルートからの `(folder_id, display_name)` の並び（例: `[("0", "Box"), ("12345", "Folder1")]`）
-- 正規 URL 表現は `box://` スキームを用いる（後述）。
-- 詳細は [Box 仕様](../specs/filesystem/box.md) を参照。
+- `segments` — The sequence of `(folder_id, display_name)` from the root (e.g. `[("0", "Box"), ("12345", "Folder1")]`)
+- The canonical URL representation uses the `box://` scheme (described below).
+- For details, see the [Box specification](../specs/filesystem/box.md).
 
-### `Sftp` / `Ftp` / `WebDav` / `S3` / `Seafile`（接続型サーバー）
+### `Sftp` / `Ftp` / `WebDav` / `S3` / `Seafile` (connection servers)
 
-HTTP/OAuth ではなく接続プロファイル + 資格情報で認証するサーバー上のパス。5 バリアントは
-`host` / `port` / `user` でサーバー identity を表し、`path` にサーバー上の絶対パス
-（`/` 区切り、ルートは `/`、**デコード済み**）を持つという同じモデルを共有する。`S3` / `Seafile` も
-`secure` を持つ（`Sftp` だけ持たない）。
+Paths on servers that authenticate with a connection profile + credentials rather than HTTP/OAuth. The 5 variants
+share the same model: `host` / `port` / `user` represent the server identity, and `path` holds the absolute path on the server
+(`/`-separated, the root is `/`, **decoded**). `S3` / `Seafile` also have
+`secure` (only `Sftp` does not).
 
-| バリアント | スキーム | 既定ポート | 備考 |
+| Variant | Scheme | Default port | Notes |
 |-----------|---------|-----------|------|
-| `Sftp` | `sftp://` | 22 | SSH ベース (#539) |
-| `Ftp { secure: false }` | `ftp://` | 21 | 平文 FTP (#871) |
-| `Ftp { secure: true }` | `ftps://` | 21 | Explicit FTPS。証明書は指紋 TOFU |
-| `WebDav { secure: false }` | `webdav://` | 80 | 平文 HTTP (#870) |
-| `WebDav { secure: true }` | `davs://` | 443 | HTTPS。証明書は指紋 TOFU |
-| `S3 { secure: true }` | `s3://` | 443 | HTTPS（#407）。**短い綴りが TLS 側**（FTP / WebDAV とは割り当てが逆。`s3://` は AWS のツール群で実サービスを指す綴りとして定着しているため） |
-| `S3 { secure: false }` | `s3http://` | 80 | 平文 HTTP（開発用の MinIO など） |
-| `Seafile { secure: true }` | `seafile://` | 443 | HTTPS（#2537）。S3 と同じく短い綴りが TLS 側 |
-| `Seafile { secure: false }` | `seafilehttp://` | 80 | 平文 HTTP |
+| `Sftp` | `sftp://` | 22 | SSH-based (#539) |
+| `Ftp { secure: false }` | `ftp://` | 21 | Plain-text FTP (#871) |
+| `Ftp { secure: true }` | `ftps://` | 21 | Explicit FTPS. The certificate uses fingerprint TOFU |
+| `WebDav { secure: false }` | `webdav://` | 80 | Plain-text HTTP (#870) |
+| `WebDav { secure: true }` | `davs://` | 443 | HTTPS. The certificate uses fingerprint TOFU |
+| `S3 { secure: true }` | `s3://` | 443 | HTTPS (#407). **The short spelling is the TLS side** (the assignment is the reverse of FTP / WebDAV, because `s3://` has become established in AWS tooling as the spelling that points at the real service) |
+| `S3 { secure: false }` | `s3http://` | 80 | Plain-text HTTP (MinIO for development, etc.) |
+| `Seafile { secure: true }` | `seafile://` | 443 | HTTPS (#2537). As with S3, the short spelling is the TLS side |
+| `Seafile { secure: false }` | `seafilehttp://` | 80 | Plain-text HTTP |
 
-- パスワード / 秘密鍵パスフレーズは `VirtualPath` に持たせない。接続リポジトリ（DPAPI 暗号化）が保持する。
-- `S3` の `user` はアクセスキー ID（非秘匿の識別子。同じエンドポイントを別アカウントで使い分けるため identity に含める）、
-  `path` は **`/バケット名/キー`**（ルート `/` がバケット一覧。キー空間はフラットだが `delimiter=/` の共通プレフィックスを
-  フォルダーとして見せる）。`Seafile` の `user` はログイン名（メールアドレス）、`path` は **`/<repo_id>/<ライブラリ内パス>`**
-  （ルート `/` がライブラリ一覧。同名のライブラリが並びうるので名前でなく repo_id で識別する）。どちらもルートの直下
-  （`/bucket` / `/repo_id`）は一覧の中の 1 項目であって、`is_root_location()` は真にならない。
-- Nextcloud/ownCloud の `/remote.php/dav/files/USER` のような深いベースパスも、そのまま `path` に持つ。
-- `parent()` はサーバールート `/`（`S3` ならバケット一覧、`Seafile` ならライブラリ一覧）で `None` を返す（それより上へは行けない）。
-- 各プロトコルの FS 側の要件は [filesystem_requirements.md](../development/filesystem_requirements.md) を参照。
+- Passwords / private key passphrases are not held in `VirtualPath`. The connection repository (DPAPI-encrypted) holds them.
+- The `user` of `S3` is the access key ID (a non-secret identifier. It is included in the identity so that the same endpoint can be used with different accounts),
+  and `path` is **`/bucket-name/key`** (the root `/` is the list of buckets. The key space is flat, but the common prefixes of `delimiter=/` are shown
+  as folders). The `user` of `Seafile` is the sign-in name (an email address), and `path` is **`/<repo_id>/<path inside the library>`**
+  (the root `/` is the list of libraries. Libraries with the same name can sit side by side, so they are identified by repo_id, not by name). In both, the entry directly under the root
+  (`/bucket` / `/repo_id`) is one item in the list, and `is_root_location()` does not become true for it.
+- A deep base path such as `/remote.php/dav/files/USER` of Nextcloud/ownCloud is also kept in `path` as it is.
+- `parent()` returns `None` at the server root `/` (for `S3` the list of buckets, for `Seafile` the list of libraries) (one cannot go above it).
+- For the requirements that each protocol places on the FS side, see [filesystem_requirements.md](../development/filesystem_requirements.md).
 
 ### `TagQuery { id }`
 
-タグの横断集約ロケーション（#1318）。`id` は `TagId` の文字列（`t1` / `t2` …）で、正規 URL は `tag://{id}`。
-そのタグが付いた**あらゆる場所の実体**を 1 つの一覧に並べる（ローカルとクラウドが混ざる）ので、通常の
-「行ける場所」を表すパスとは違い、配下に降りる操作を持たない。
+The cross-cutting aggregation location of a tag (#1318). `id` is the string of a `TagId` (`t1` / `t2` …), and the canonical URL is `tag://{id}`.
+It lines up **the real items of every location** that carries the tag in a single list (local and cloud are mixed), so unlike an ordinary
+path that represents a "place you can go to", it has no operation that descends into children.
 
-- `parent()` — ツリーの「タグ」セクション見出し `Physical("tag://")` を返す（ツリー階層と一致）。
-- `join(child)` — 子を完全なロケーションとして `from_string(child)` で復元する（行の `item.path` が既に完全なロケーションのため）。
-- `file_name()` — `None`。名前は改名で変わる別の属性で、URL が持つのは安定 ID だけなので、名前は FS の `get_display_name` が供給する。
-- `tag://`（id が空）はこのバリアントにならない。あちらは `pinned://` と同じ `Physical` の疑似ルート（セクション見出し）。
-- `address_bar_path()` もタグ名には置き換えず `tag://t1` を出す（改名で復元できなくなるため）。
+- `parent()` — Returns `Physical("tag://")`, the "Tags" section heading of the tree (consistent with the tree hierarchy).
+- `join(child)` — Restores the child as a complete location with `from_string(child)` (the row's `item.path` is already a complete location).
+- `file_name()` — `None`. The name is a separate attribute that changes on rename, and the URL carries only the stable ID, so the name is supplied by the FS's `get_display_name`.
+- `tag://` (empty id) does not become this variant. That one is a `Physical` pseudo root (a section heading), the same as `pinned://`.
+- `address_bar_path()` also does not replace it with the tag name and emits `tag://t1` (because it could no longer be restored after a rename).
 
 ### `Search { base, query }`
 
-検索結果を 1 つのロケーションとして表す仮想パス (#482)。
+A virtual path that represents search results as a single location (#482).
 
-- `base` — 検索を開始したフォルダー（任意の `VirtualPath`）。`parent()` はここへ戻る。
-- `query` — 検索条件（`SearchQuery`）。名前（部分一致・ワイルドカードマスク・正規表現 `m/…/`、
-  #2217 / #1444）`term` / 種類 `type` / 更新日時 `modified_since`・`modified_before` / サイズ `size` /
-  属性 `attributes`（#1356）/ 内容の部分一致 `content` / 空フォルダー `empty_folders`（#941）/
-  タグ `tags`（#1319）/ 起点 `roots`・除外 `exclude`・平坦化 `flatten`（下記）/ メタデータ条件 `metadata`
-  （`width:` `height:` `pages:` `taken:` `title:` `artist:` `album:`、#2572）を持つ。
-- 走査の起点は既定では `base` 自身だが、`query.roots`（`in:`, #1400）があればそちらに差し替わる
-  （ローカル基底のみ）。`base` は「上へ」の戻り先と「場所」列の基準として残る。除外パターン
-  `query.exclude`（`exclude:`）も同じく走査の範囲を決める。
-- `query.flatten`（URL `flatten=1`、#1424）は「サブフォルダーを含めて表示」の全件一致フラグ。
-  条件が 1 つも無い検索は 0 件で終わる規約（`SearchQuery::is_empty`）の例外で、これだけで配下の
-  全項目を返す。Omnibar のトークン文法は持たない。平坦化表示かの判定は
-  `VirtualPath::is_flattened_search()` 1 本（メニューのチェックとトグルの向きが共有する）。
-  正規 URL は他の検索と同じく `q=` を必ず持つ（`search://file:///C:/Users/foo?q=&flatten=1`）。
-- 読み取り専用のビューであり、`join()` した子は `base` 配下の実体を指す。
-- 正規 URL 表現は `search://` スキームを用いる（後述）。検索の実行側は
-  [search_backends.md](../development/search_backends.md) を参照。
+- `base` — The folder where the search was started (any `VirtualPath`). `parent()` goes back to it.
+- `query` — The search condition (`SearchQuery`). It has the name (substring match, wildcard mask, regular expression `m/…/`,
+  #2217 / #1444) `term` / kind `type` / modified date and time `modified_since`, `modified_before` / size `size` /
+  attributes `attributes` (#1356) / substring match of content `content` / empty folders `empty_folders` (#941) /
+  tags `tags` (#1319) / start points `roots`, exclusions `exclude` and flattening `flatten` (below) / metadata conditions `metadata`
+  (`width:` `height:` `pages:` `taken:` `title:` `artist:` `album:`, #2572).
+- The start of the traversal is `base` itself by default, but if there is `query.roots` (`in:`, #1400) it is replaced by that
+  (local bases only). `base` remains as the destination of "Up" and the reference of the "Location" column. The exclusion patterns
+  `query.exclude` (`exclude:`) likewise determine the range of the traversal.
+- `query.flatten` (URL `flatten=1`, #1424) is the match-everything flag of "show including subfolders".
+  It is an exception to the convention that a search without any condition ends with 0 results (`SearchQuery::is_empty`), and this alone returns
+  every item underneath. It has no token grammar in the address bar. The judgment of whether the display is flattened is
+  the single `VirtualPath::is_flattened_search()` (shared by the menu's check mark and the direction of the toggle).
+  As with other searches, the canonical URL always has `q=` (`search://file:///C:/Users/foo?q=&flatten=1`).
+- It is a read-only view, and a child produced by `join()` points at a real item under `base`.
+- The canonical URL representation uses the `search://` scheme (described below). For the executing side of the search, see
+  [search_backends.md](../development/search_backends.md).
 
 ---
 
-## `parser.rs` の文法定義
+## Grammar definition of `parser.rs`
 
-`VirtualPath::from_string(s)` は以下の優先順位で種別を判定する。  
-正規 URL スキーム（`scheme://`）を最優先で判定し、続いて従来形式（ネイティブパス・実 https URL・`::{GUID}` 等）も受理する。後者は後方互換ではなくアドレスバー入力 UX のため。
+`VirtualPath::from_string(s)` determines the kind in the following order of precedence.  
+It judges the canonical URL scheme (`scheme://`) first, and then also accepts the conventional forms (native paths, real https URLs, `::{GUID}`, etc.). The latter is for the UX of address bar input, not for backward compatibility.
 
 ```
-入力文字列 s
+input string s
   │
   ├─ starts_with("gdrive://")  → GoogleDrive
-  ├─ starts_with("box://")     → Box（"/" 区切り、各セグメントは "id:name" または "id" のみ）
-  │   （以下 seafile:// までの 9 本は REMOTE_SCHEMES 表を回す 1 分岐。`://` まで比較するので順序に依存しない。#1493）
-  ├─ starts_with("sftp://")    → Sftp（[user@]host[:port][/path]、既定ポート 22）
-  ├─ starts_with("ftps://")    → Ftp { secure: true }（既定ポート 21）
-  ├─ starts_with("ftp://")     → Ftp { secure: false }（既定ポート 21）
-  ├─ starts_with("davs://")    → WebDav { secure: true }（既定ポート 443）
-  ├─ starts_with("webdav://")  → WebDav { secure: false }（既定ポート 80）
-  ├─ starts_with("s3http://")  → S3 { secure: false }（既定ポート 80）
-  ├─ starts_with("s3://")      → S3 { secure: true }（既定ポート 443）
-  ├─ starts_with("seafilehttp://") → Seafile { secure: false }（既定ポート 80）
-  ├─ starts_with("seafile://") → Seafile { secure: true }（既定ポート 443）
-  ├─ starts_with("file://")    → Physical（/C:/.. → C:\.. / authority → \\..）
-  ├─ starts_with("archive://") → Archive（"!/" で archive_path と internal_path に分割）
-  ├─ starts_with("shell://")   → Shell（プレフィックス除去後の文字列が parsing name）
-  ├─ starts_with("tag://") かつ id が非空 → TagQuery { id }（`tag://` だけは見出しで、末尾の Physical へ落ちる）
-  ├─ starts_with("search://")  → Search（最初の "?" でクエリ境界、base は再帰的に from_string。
-  │                                       base が空なら "base=" の退避形式を使う）
+  ├─ starts_with("box://")     → Box ("/"-separated, each segment is "id:name" or just "id")
+  │   (the 9 up to seafile:// are one branch that loops over the REMOTE_SCHEMES table. They compare up to `://`, so they do not depend on order. #1493)
+  ├─ starts_with("sftp://")    → Sftp ([user@]host[:port][/path], default port 22)
+  ├─ starts_with("ftps://")    → Ftp { secure: true } (default port 21)
+  ├─ starts_with("ftp://")     → Ftp { secure: false } (default port 21)
+  ├─ starts_with("davs://")    → WebDav { secure: true } (default port 443)
+  ├─ starts_with("webdav://")  → WebDav { secure: false } (default port 80)
+  ├─ starts_with("s3http://")  → S3 { secure: false } (default port 80)
+  ├─ starts_with("s3://")      → S3 { secure: true } (default port 443)
+  ├─ starts_with("seafilehttp://") → Seafile { secure: false } (default port 80)
+  ├─ starts_with("seafile://") → Seafile { secure: true } (default port 443)
+  ├─ starts_with("file://")    → Physical (/C:/.. → C:\.. / authority → \\..)
+  ├─ starts_with("archive://") → Archive (split into archive_path and internal_path at "!/")
+  ├─ starts_with("shell://")   → Shell (the string after removing the prefix is the parsing name)
+  ├─ starts_with("tag://") and id is non-empty → TagQuery { id } (only `tag://` is a heading and falls through to the Physical at the end)
+  ├─ starts_with("search://")  → Search (the first "?" is the query boundary, base is restored recursively with from_string.
+  │                                       If base is empty, the "base=" escape form is used)
   │
-  ├─ is_dropbox_sharing_url(s) → Dropbox（共有リンクは綴りのまま・#1806）
-  │   （https://www.dropbox.com/{scl/fi|scl/fo|s|sh}/... 。rlkey はリンクの一部なので落とさない）
+  ├─ is_dropbox_sharing_url(s) → Dropbox (a sharing link keeps its spelling, #1806)
+  │   (https://www.dropbox.com/{scl/fi|scl/fo|s|sh}/... . rlkey is part of the link, so it is not dropped)
   ├─ dropbox_location_url(s) → Dropbox
-  │   （https://www.dropbox.com/home[/...] とルートの別綴り（ホストのみ・末尾スラッシュ）だけ。
-  │     /home 配下でも共有リンクでもない dropbox.com の URL（/login・Paper の /scl/pr/… 等）は
-  │     受けず、末尾の Physical へ落ちる。ルーターでは `UnsupportedSchemeProvider` が止めて
-  │     UnsupportedUrl になる。#1800 / #1302）
-  ├─ starts_with("::{") または starts_with("shell:") → Shell(s)
+  │   (only https://www.dropbox.com/home[/...] and the alternate spellings of the root (host only, trailing slash).
+  │     A dropbox.com URL that is neither under /home nor a sharing link (/login, Paper's /scl/pr/…, etc.) is
+  │     not accepted and falls through to the Physical at the end. In the router, `UnsupportedSchemeProvider` stops it and
+  │     it becomes UnsupportedUrl. #1800 / #1302)
+  ├─ starts_with("::{") or starts_with("shell:") → Shell(s)
   │
   ├─ https://onedrive.live.com/...
-  │   または https://1drv.ms/... (Consumer 短縮リンク)
-  │   または https://{tenant}-my.sharepoint.com/... かつ /sites/, /teams/ を含まない
+  │   or https://1drv.ms/... (Consumer short link)
+  │   or https://{tenant}-my.sharepoint.com/... and does not contain /sites/ or /teams/
   │   → OneDrive { url: normalize(s) }
   │
-  ├─ https://*.sharepoint.com/... (上記以外)
+  ├─ https://*.sharepoint.com/... (other than the above)
   │   → SharePoint { url: normalize(s) }
   │
-  ├─ starts_with("//") かつ starts_with("///") でない
-  │   → Physical(s.replace("/", "\"))  ← UNC パス正規化
+  ├─ starts_with("//") and not starts_with("///")
+  │   → Physical(s.replace("/", "\"))  ← UNC path normalization
   │
-  └─ その他
+  └─ otherwise
       → Physical(PathBuf::from(s))
 ```
 
-### `box://` / `sftp://` 系 / `search://` の分解規則
+### Decomposition rules of `box://` / `sftp://` family / `search://`
 
-| スキーム | 分解 |
+| Scheme | Decomposition |
 |---------|------|
-| `box://{id}:{name}/{id}:{name}/...` | `/` でセグメント分割し、`id:name`（`name` はパーセントデコード）または `id` のみとして解釈する。空（`box://`）はルート `[("0", "Box")]`。`:` を含まない後方互換形式では ID が `"0"` のときだけ表示名を `"Box"` に補う |
-| `sftp://` / `ftp://` / `ftps://` / `webdav://` / `davs://` / `s3://` / `s3http://` / `seafile://` / `seafilehttp://` | 最初の `/` までを authority、以降を path とする。authority は**最後の** `@` で `user` を、**最後の** `:` で `port` を切る（最後の `@` で切るので `@` を含むユーザー名も通る。IPv6 の角括弧表記は非対応）。`user@` / `:port` / `/path` はいずれも省略可（省略時は空ユーザー・スキーム既定ポート・ルート `/`）。port が数値でなければ既定ポートに落とす。path の各セグメントはパーセントデコードして格納する |
-| `search://{base}?q={term}[&type=..][&modified_since=..][&modified_before=..][&size=..][&attr=..][&content=..][&empty=folders][&tag=..][&in=..][&exclude=..][&flatten=1][&width=..…]` | **最初の** `?` をクエリ境界とし、base を再帰的に `from_string()` で復元する。キーは `q` / `type` / `modified_since` / `modified_before` / `size` / `attr` / `content` / `empty` / `tag` / `in` / `exclude` / `flatten`（`attr` / `tag` / `in` は同じキーを繰り返して AND / 複数起点を表す）と、メタデータ条件のキー（Omnibar のトークンと同名: `width` `height` `pages` `taken` `title` `artist` `album`、#2572）。それ以外のキーと不正な値（解釈できない日付など）は黙って捨てる（手打ち URL でも解決を止めない） |
-| `search://?base={エンコード済み base}&q={term}[&...]` | base 自身がクエリを持つ場合の退避形式（#1026）。**位置指定の base が空のときだけ** `base=` を base として採用し、パーセントデコードしてから再帰的に `from_string()` で復元する。base が非空なら `base=` は未知キーとして捨てる（手打ち URL が乗っ取られない） |
+| `box://{id}:{name}/{id}:{name}/...` | Split into segments at `/`, and interpret each as `id:name` (`name` is percent-decoded) or just `id`. Empty (`box://`) is the root `[("0", "Box")]`. In the backward-compatible form without `:`, the display name is filled in as `"Box"` only when the ID is `"0"` |
+| `sftp://` / `ftp://` / `ftps://` / `webdav://` / `davs://` / `s3://` / `s3http://` / `seafile://` / `seafilehttp://` | Everything up to the first `/` is the authority, and the rest is the path. In the authority, `user` is cut at the **last** `@` and `port` at the **last** `:` (cutting at the last `@` lets user names that contain `@` through. The bracketed IPv6 notation is not supported). `user@` / `:port` / `/path` are each optional (when omitted: empty user, the scheme's default port, root `/`). If port is not numeric, it falls back to the default port. Each segment of path is stored after percent-decoding |
+| `search://{base}?q={term}[&type=..][&modified_since=..][&modified_before=..][&size=..][&attr=..][&content=..][&empty=folders][&tag=..][&in=..][&exclude=..][&flatten=1][&width=..…]` | The **first** `?` is the query boundary, and base is restored recursively with `from_string()`. The keys are `q` / `type` / `modified_since` / `modified_before` / `size` / `attr` / `content` / `empty` / `tag` / `in` / `exclude` / `flatten` (`attr` / `tag` / `in` repeat the same key to express AND / multiple start points), and the keys of the metadata conditions (the same names as the address bar tokens: `width` `height` `pages` `taken` `title` `artist` `album`, #2572). Other keys and invalid values (a date that cannot be interpreted, etc.) are silently discarded (so that resolution does not stop even for a hand-typed URL) |
+| `search://?base={encoded base}&q={term}[&...]` | The escape form for when base itself has a query (#1026). **Only when the positional base is empty** is `base=` adopted as the base; it is percent-decoded and then restored recursively with `from_string()`. If the base is non-empty, `base=` is discarded as an unknown key (so that a hand-typed URL cannot be hijacked) |
 
 > [!NOTE]
-> base 自身がクエリを持つ場合、位置指定形式では生の `?` がクエリ境界と衝突して往復できない。
-> 該当するのは SharePoint / OneDrive の共有リンク（正規化をスキップして `?e=xxxx` を保持する）、
-> クエリを含んだまま格納された Dropbox URL、そして入れ子の `search://`（base が必ず `?q=` を含む）。
-> `Search { base: SharePoint(".../:f:/s/Team/XXXX?e=abcd"), term: "report" }` を素直に並べると
-> `search://https://.../XXXX?e=abcd?q=report` となり、base は `?e=abcd` 抜きで復元され、`e` が
-> 未知キーとして捨てられて検索語まで失われていた（#1026）。現在は書き出し側が
-> `base.to_canonical_url()` に `?` が含まれるときだけ base を丸ごとパーセントエンコードして
-> `base=` へ退避するため、URL 中の生の `?` は境界の 1 個だけになる。base に `?` が無い通常の
-> ケースは位置指定形式のまま（#482 当時の URL と一字一句同じ）で、保存済み URL もそのまま通る。
+> When base itself has a query, the positional form cannot round-trip because the raw `?` collides with the query boundary.
+> This applies to SharePoint / OneDrive sharing links (which skip normalization and keep `?e=xxxx`),
+> Dropbox URLs that were stored with their query, and a nested `search://` (whose base always contains `?q=`).
+> Laying out `Search { base: SharePoint(".../:f:/s/Team/XXXX?e=abcd"), term: "report" }` naively gives
+> `search://https://.../XXXX?e=abcd?q=report`, in which base was restored without `?e=abcd`, `e` was
+> discarded as an unknown key, and even the search term was lost (#1026). Now the writing side percent-encodes the whole base and escapes it into
+> `base=` only when `base.to_canonical_url()` contains `?`, so the only raw `?` in the URL is the one
+> boundary. The ordinary case where base has no `?` stays in the positional form (character for character the same as the URL at the time of #482), and saved URLs pass through as they are.
 
-### SharePoint URL の構造解析
+### Structural analysis of SharePoint URLs
 
-`parse_sharepoint_url_parts(url)` は URL を 3 要素に分解する。
+`parse_sharepoint_url_parts(url)` decomposes the URL into 3 elements.
 
 ```
 https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Reports/file.xlsx
 │                                                                               │
 └─ site_url: "contoso.sharepoint.com/sites/Team"
-             library: "Shared Documents"    ← デコード済み
-                      item_path: "Reports/file.xlsx"  ← デコード済み
+             library: "Shared Documents"    ← decoded
+                      item_path: "Reports/file.xlsx"  ← decoded
 ```
 
-`build_sharepoint_url(site_url, library, item_path)` は逆方向の変換を行う。  
-各セグメントをエンコードして URL を組み立てる（冪等）。
+`build_sharepoint_url(site_url, library, item_path)` performs the reverse conversion.  
+It builds the URL by encoding each segment (idempotent).
 
-### 共有リンクの判定
+### Recognizing sharing links
 
-以下のパターンを共有リンクとして扱う:
+The following patterns are treated as sharing links:
 
-`is_sharepoint_sharing_url()`（SharePoint / OneDrive）
+`is_sharepoint_sharing_url()` (SharePoint / OneDrive)
 
-- URL パスに `/:X:/s/` または `/:X:/g/` を含む（`X` はファイルタイプ識別子: `f`, `u`, `b`, `w`, `x`, `p`）
-- ホストが `1drv.ms`（**部分文字列ではなくホストで判定する**——`1drv.ms` は項目名として実在しうる）
+- The URL path contains `/:X:/s/` or `/:X:/g/` (`X` is a file type identifier: `f`, `u`, `b`, `w`, `x`, `p`)
+- The host is `1drv.ms` (**judged by the host, not by a substring**—`1drv.ms` can really exist as an item name)
 
-`is_dropbox_sharing_url()`（Dropbox, #1806）
+`is_dropbox_sharing_url()` (Dropbox, #1806)
 
-- `https://www.dropbox.com` の**先頭セグメント**が `s`（旧形式ファイル）・`sh`（旧形式フォルダー）・
-  `scl/fi`（ファイル）・`scl/fo`（フォルダー）のいずれか
+- The **first segment** of `https://www.dropbox.com` is one of `s` (legacy file), `sh` (legacy folder),
+  `scl/fi` (file) and `scl/fo` (folder)
 
-この 2 つを `is_opaque_sharing_location()` が「バリアント持ち上げ」でまとめ、構造を読む動詞
-（`parent()` / `join()` / `normalize()` / アドレスバー表示）は**その合流点 1 本だけ**を引く。
-動詞ごとにサービス別の腕を書き写さないための入れ物（#1753 / #1796 / #1806）。
+`is_opaque_sharing_location()` bundles these two by "variant lifting", and the verbs that read the structure
+(`parent()` / `join()` / `normalize()` / address bar display) consult **that single merge point only**.
+It is a container that avoids copying a service-specific arm into every verb (#1753 / #1796 / #1806).
 
-共有リンクは正規化処理をスキップして元の形式を保持する（理由は後述）。
+Sharing links skip the normalization process and keep their original form (the reason is described below).
 
 ---
 
-## `url_normalizer.rs` の正規化ルール
+## Normalization Rules of `url_normalizer.rs`
 
-### `normalize_https_url_for_input(url)` — 入力 URL 正規化
+### `normalize_https_url_for_input(url)` — normalizing input URLs
 
-1. `https://` プレフィックスを分離
-2. ホスト部はそのまま保持
-3. パス部を `/` で分割し、各セグメントを decode → encode（冪等変換）
-4. クエリ（`?` 以降）は変更せず保持
-5. `#` はパス内のフォルダー名として扱い `%23` にエンコード（URL フラグメントと混同させない）
+1. Separate the `https://` prefix
+2. Keep the host part as it is
+3. Split the path part at `/` and decode → encode each segment (idempotent conversion)
+4. Keep the query (from `?` onward) unchanged
+5. Treat `#` as a folder name inside the path and encode it as `%23` (so that it is not confused with a URL fragment)
 
-**冪等性の保証:**
+**Guarantee of idempotence:**
 
 ```
 "Shared Documents"      → "Shared%20Documents"
-"Shared%20Documents"    → "Shared%20Documents"  （変わらない）
-"Shared%2520Documents"  → "Shared%2520Documents"（二重エンコードは保持）
+"Shared%20Documents"    → "Shared%20Documents"  (unchanged)
+"Shared%2520Documents"  → "Shared%2520Documents" (double encoding is kept)
 ```
 
-### `resolve_onedrive_id_query(url)` — ポータル URL の解決
+### `resolve_onedrive_id_query(url)` — resolving portal URLs
 
-OneDrive/SharePoint のブラウザー URL には `?id=` クエリが付くことがある:
+Browser URLs of OneDrive/SharePoint may carry an `?id=` query:
 
 ```
 https://onedrive.live.com/?id=%2FDocuments%2Ffolder
@@ -376,148 +375,148 @@ https://contoso-my.sharepoint.com/personal/user/Documents/?id=%2Fpersonal%2Fuser
   → https://contoso-my.sharepoint.com/personal/user/Documents/folder
 ```
 
-`onedrive.live.com` の `?viewid=` パラメーターは Graph API アイテム ID として扱い、  
-`https://onedrive.live.com/items/{viewid}` 形式に変換する。
+The `?viewid=` parameter of `onedrive.live.com` is treated as a Graph API item ID  
+and converted to the form `https://onedrive.live.com/items/{viewid}`.
 
-### 共有リンク保護の理由
+### Why sharing links are protected
 
-共有リンク（例: `https://contoso.sharepoint.com/:f:/s/Team/XXXXXX`）を  
-通常の正規化サイクルに通すと、`:f:` が `%3Af%3A` にエンコードされる。  
-次回 `from_string()` を呼んだとき `is_sharepoint_sharing_url()` の判定が失敗し、  
-SharePoint URL として誤解釈される。これを防ぐため共有リンクは正規化をスキップする。
+If a sharing link (e.g. `https://contoso.sharepoint.com/:f:/s/Team/XXXXXX`) is passed through  
+the ordinary normalization cycle, `:f:` is encoded to `%3Af%3A`.  
+The next time `from_string()` is called, the judgment of `is_sharepoint_sharing_url()` fails  
+and the URL is misinterpreted as a SharePoint URL. To prevent this, sharing links skip normalization.
 
 ---
 
-## `ops.rs` の主要操作仕様
+## Specification of the Main Operations of `ops.rs`
 
-`VirtualPathOps` トレイトが提供するメソッドは `parent` / `is_root_location` / `join` / `file_name` / `normalize` の 5 つ。
+The `VirtualPathOps` trait provides 5 methods: `parent` / `is_root_location` / `join` / `file_name` / `normalize`.
 
 ### `is_root_location() -> bool`
 
-この場所自体が「ルート」か（＝項目として転送・改名の対象にできないか、#1164）。ドライブ／クラウドサービスの
-ルート／セクション見出しは、その中身を持つ入れ物であって親の中の 1 項目ではないので真になる。
-**`parent().is_none()` では代用できない**——GD / Box / Dropbox のルートはツリー階層に合わせて `cloud://` を
-親として返すので、`parent()` の `None` はこれらを取りこぼす。判定の要点:
+Whether this location itself is a "root" (that is, whether it cannot be the target of a transfer or rename as an item, #1164). The root of a drive / cloud service
+and a section heading are containers that hold their contents and are not one item inside a parent, so they are true.
+**It cannot be substituted with `parent().is_none()`**—the roots of GD / Box / Dropbox return `cloud://` as
+the parent to match the tree hierarchy, so `None` from `parent()` misses them. The key points of the judgment:
 
-- `Physical` — 疑似ルート（`drives://` 等）・ドライブルート・UNC 共有ルート（WSL ディストロ含む）・サーバーだけの `\\HOST`。
-- `GoogleDrive` / `Box` — **セグメント数ではなくルート ID（`root` / `0`）との一致**。一覧の項目パス（`gdrive://{id}`）を
-  `from_string` で復元すると親チェーンを失い 1 セグメントになるので、段数で見ると全項目がルート扱いになる。
-- `Dropbox` — `/home` または共有リンク（共有リンクは入れ物そのもの）。
-- `SharePoint` / `OneDrive` / `Sftp` / `Ftp` / `WebDav` / `S3` / `Seafile` — `parent().is_none()` に委譲する
-  （`S3` のバケット、`Seafile` のライブラリは一覧の中の 1 項目なのでルートではない）。
-- `Archive` / `Shell` / `Search` / `TagQuery` — 偽（アーカイブのルートは書庫ファイル自身＝親フォルダーの中の 1 項目）。
+- `Physical` — pseudo roots (`drives://`, etc.), drive roots, UNC share roots (including WSL distros), and the server-only `\\HOST`.
+- `GoogleDrive` / `Box` — **a match with the root ID (`root` / `0`), not the number of segments**. When the item path of a listing (`gdrive://{id}`) is restored
+  with `from_string`, it loses the parent chain and becomes 1 segment, so looking at the depth would treat every item as a root.
+- `Dropbox` — `/home` or a sharing link (a sharing link is the container itself).
+- `SharePoint` / `OneDrive` / `Sftp` / `Ftp` / `WebDav` / `S3` / `Seafile` — delegates to `parent().is_none()`
+  (a bucket of `S3` and a library of `Seafile` are one item in a list, so they are not roots).
+- `Archive` / `Shell` / `Search` / `TagQuery` — false (the root of an archive is the archive file itself = one item inside the parent folder).
 
-以下は `parent` / `join` / `file_name` / `normalize` の仕様。
+The following is the specification of `parent` / `join` / `file_name` / `normalize`.
 
 ### `parent() -> Option<VirtualPath>`
 
-| パス | 戻り値 |
+| Path | Return value |
 |------|--------|
 | `Physical("C:\foo\bar")` | `Some(Physical("C:\foo"))` |
-| `Physical("C:\")` | `Some(Physical("drives://"))` — 「ドライブ」セクションへ (#656) |
-| `Physical(r"\\wsl.localhost\Ubuntu")` / `Physical(r"\\wsl$\Ubuntu")` | `Some(Physical("wsl://"))` — 「WSL」セクションへ (#658) |
-| `Physical(r"\\server\share")`（WSL 以外の UNC 共有ルート） | `Some(Physical(r"\\server"))` — その共有を持つサーバーの共有一覧へ (#1489。#2107 では `None`) |
-| `Physical(r"\\server")`（共有名の無いサーバー） | `Some(Shell("::{F02C1A0D-…}"))` — ツリー末尾の「ネットワーク」ノードへ (#1489) |
-| `Physical("drives://" 等の疑似ルート)` | `None` — `://` 入り Physical に親はない |
+| `Physical("C:\")` | `Some(Physical("drives://"))` — to the "Drives" section (#656) |
+| `Physical(r"\\wsl.localhost\Ubuntu")` / `Physical(r"\\wsl$\Ubuntu")` | `Some(Physical("wsl://"))` — to the "WSL" section (#658) |
+| `Physical(r"\\server\share")` (a UNC share root other than WSL) | `Some(Physical(r"\\server"))` — to the share list of the server that has the share (#1489. It was `None` in #2107) |
+| `Physical(r"\\server")` (a server without a share name) | `Some(Shell("::{F02C1A0D-…}"))` — to the "Network" node at the end of the tree (#1489) |
+| `Physical("drives://" and other pseudo roots)` | `None` — a Physical containing `://` has no parent |
 | `Archive { internal: "folder/file.txt" }` | `Some(Archive { internal: "folder" })` |
-| `Archive { internal: "folder" }` | `Some(Archive { internal: "" })` — アーカイブルートへ |
-| `Archive { internal: "" }` | `Some(Physical("C:\"))` — 物理親フォルダーへ（`is_archive_root()` が真＝書庫 FS の天井で、ここだけ FS 境界を跨ぐ、#2174） |
-| `Shell(...)`（`\` 区切りの階層あり） | `Some(Shell(最後の \ の手前まで))` |
-| `Shell(...)`（区切りなし） | `None` — ナビゲーション最上位 |
-| `SharePoint` / `OneDrive` / `Dropbox`（共有リンク） | `None` — 不透明な locator に上位階層は無い（#1796 / #1806） |
-| `SharePoint { ライブラリルート }` | `None` |
-| `OneDrive { Consumer の 0 セグメント（`/personal/{cid}` 形は 2 セグメント）以下 }` | `None`。ルート直下の親は `https://onedrive.live.com`（末尾 `/` なし, #2790） |
-| `OneDrive { Business の 3 セグメント以下 }` | `None` |
-| `GoogleDrive` / `Box`（2 セグメント以上） | 末尾セグメントを 1 つ落とした同バリアント |
-| `GoogleDrive` / `Box`（ルート = 1 セグメント以下） | `Some(Physical("cloud://"))` — 「クラウドドライブ」セクションへ (#656) |
-| `Dropbox { ".../home" }` | `Some(Physical("cloud://"))` — 同上 |
-| `Sftp` / `Ftp` / `WebDav` / `S3` / `Seafile`（`path` が `/` または空） | `None` — サーバールート（`S3` はバケット一覧、`Seafile` はライブラリ一覧）に親はない |
-| `Sftp` / `Ftp` / `WebDav` / `S3` / `Seafile`（それ以外） | 親ディレクトリを持つ同バリアント（`/foo` の親はルート `/`。`S3` の `/bucket`、`Seafile` の `/repo_id` の親もルート） |
-| `Search { base }` | `Some(base)` — 検索を開始したフォルダーへ戻る |
-| `TagQuery { .. }` | `Some(Physical("tag://"))` — 「タグ」セクション見出しへ |
+| `Archive { internal: "folder" }` | `Some(Archive { internal: "" })` — to the archive root |
+| `Archive { internal: "" }` | `Some(Physical("C:\"))` — to the physical parent folder (`is_archive_root()` is true = the ceiling of the archive FS, and this is the only place that crosses the FS boundary, #2174) |
+| `Shell(...)` (with a `\`-separated hierarchy) | `Some(Shell(up to the last \))` |
+| `Shell(...)` (no separator) | `None` — top of the navigation |
+| `SharePoint` / `OneDrive` / `Dropbox` (sharing link) | `None` — an opaque locator has no upper hierarchy (#1796 / #1806) |
+| `SharePoint { library root }` | `None` |
+| `OneDrive { Consumer with 0 segments (the `/personal/{cid}` form is 2 segments) or fewer }` | `None`. The parent directly under the root is `https://onedrive.live.com` (no trailing `/`, #2790) |
+| `OneDrive { Business with 3 segments or fewer }` | `None` |
+| `GoogleDrive` / `Box` (2 or more segments) | The same variant with the last segment dropped |
+| `GoogleDrive` / `Box` (root = 1 segment or fewer) | `Some(Physical("cloud://"))` — to the "Cloud Drives" section (#656) |
+| `Dropbox { ".../home" }` | `Some(Physical("cloud://"))` — same as above |
+| `Sftp` / `Ftp` / `WebDav` / `S3` / `Seafile` (`path` is `/` or empty) | `None` — the server root (for `S3` the list of buckets, for `Seafile` the list of libraries) has no parent |
+| `Sftp` / `Ftp` / `WebDav` / `S3` / `Seafile` (otherwise) | The same variant with the parent directory (the parent of `/foo` is the root `/`. The parent of `S3`'s `/bucket` and `Seafile`'s `/repo_id` is also the root) |
+| `Search { base }` | `Some(base)` — back to the folder where the search was started |
+| `TagQuery { .. }` | `Some(Physical("tag://"))` — to the "Tags" section heading |
 
-URL バリアントの `parent()` は decode → セグメント除去 → encode のサイクルで URL を再構築する。
-`Sftp` / `Ftp` / `WebDav` の `path` はデコード済みで保持するため、この再構築は不要（末尾 `/` を
-落として最後の `/` で切るだけ）。
+The `parent()` of the URL variants rebuilds the URL through a cycle of decode → remove a segment → encode.
+The `path` of `Sftp` / `Ftp` / `WebDav` is kept decoded, so this rebuilding is unnecessary (it only
+drops the trailing `/` and cuts at the last `/`).
 
-`Path::parent()` が `None` を返す絶対パス（＝ルート級）は 3 種に分かれる。WSL のディストリビューション
-共有（`\\wsl.localhost\Ubuntu` 等）はツリーの「WSL」セクション配下に属するので、他の判定より手前で
-拾って `wsl://` へ繋ぐ（判定は `virtual_path/wsl.rs` の `is_wsl_distro_root`。`\\wsl.localhost\` と
-旧来の `\\wsl$\` の双方を大小無視で受理する）。それ以外の一般の UNC 共有ルート（`\\server\share`、
-先頭コンポーネントが `Prefix::UNC` / `Prefix::VerbatimUNC`）の親はサーバー `\\server`（#1489）、
-`\\server` の親はネットワークノード——`drives://` はドライブレターしか含まないため、共有ルートを
-そこへ繋ぐと「偽の階層」ができてしまう（#2107 はこれを避けて親なしにしていた。#1489 でサーバーの
-共有一覧が開けるようになり、本来の階層へ繋いだ）。`\\server` は std では `Prefix::UNC` にならず相対扱い
-なので、判定は `virtual_path::unc_server_root` が持ち、`Path::parent()` より手前で捌く。ドライブルート
-（`C:\`、`Prefix::Disk` / `Prefix::VerbatimDisk`）だけが従来どおり「ドライブ」セクション
-（`drives://`）へ繋がる。
+Absolute paths for which `Path::parent()` returns `None` (= root-class) fall into 3 kinds. The WSL distribution
+share (`\\wsl.localhost\Ubuntu`, etc.) belongs under the "WSL" section of the tree, so it is
+picked up before the other judgments and connected to `wsl://` (the judgment is `is_wsl_distro_root` in `virtual_path/wsl.rs`. It accepts both `\\wsl.localhost\` and
+the older `\\wsl$\` case-insensitively). The parent of a general UNC share root other than that (`\\server\share`,
+whose first component is `Prefix::UNC` / `Prefix::VerbatimUNC`) is the server `\\server` (#1489),
+and the parent of `\\server` is the network node—`drives://` contains only drive letters, so connecting a share root
+to it would create a "false hierarchy" (#2107 avoided this by giving it no parent. With #1489 the server's
+share list became openable, and it was connected to the proper hierarchy). `\\server` does not become `Prefix::UNC` in std and is treated as
+relative, so the judgment is held by `virtual_path::unc_server_root` and handled before `Path::parent()`. Only drive roots
+(`C:\`, `Prefix::Disk` / `Prefix::VerbatimDisk`) connect, as before, to the "Drives" section
+(`drives://`).
 
 ### `join(child: &str) -> Option<VirtualPath>`
 
-`child` はデコード済みファイル名（例: `"Shared Documents"`）を受け取る。
+`child` receives a decoded file name (e.g. `"Shared Documents"`).
 
-**配下を持たない場所では `None`**（#1808）。当てはまるのは不透明な共有リンク
-（`is_opaque_sharing_location()`）で、`parent()` が `None` を返すのと対（#1796）。
+**`None` for locations that have no children** (#1808). This applies to opaque sharing links
+(`is_opaque_sharing_location()`), and pairs with `parent()` returning `None` (#1796).
 
-| パス | 処理 |
+| Path | Processing |
 |------|------|
 | `Physical` | `path.join(child)` |
 | `Archive` | `internal_path.join(child)` |
 | `Shell` | `format!("{}\\{}", s, child)` |
-| `SharePoint` / `OneDrive` / `Dropbox`（共有リンク） | `None` — 不透明な locator に配下は無い（#1808 / #1806） |
-| `SharePoint` / `OneDrive` / `Dropbox` | `child` をエンコードして本体へ足し、クエリを末尾へ付け直す（#1795） |
-| `GoogleDrive` / `Box` | `(child, "")` をセグメント末尾に push。この経路の `child` は**表示名ではなく file_id**（表示名付きで辿るには `google_drive_child()` / `box_child()` / `id_based_child()` を使う） |
-| `Sftp` / `Ftp` / `WebDav` / `S3` / `Seafile` | `path` の末尾 `/` を落として `"{base}/{child}"`。`path` はデコード済みで保持するためエンコードしない（ルート直下の子は `S3` ならバケット、`Seafile` ならライブラリ） |
-| `Search` | `base.join(child)` — 基点の直下に置く（`parent()` が基点を返すのと対）。**検索結果の行の所在はここでは組めない**（行は基点より深い階層や別起点の下にある）ので、行からは `child_for_listing_item` / `child_location_of` で組む |
-| `TagQuery` | `from_string(child)` — 配下を持たず、子は完全なロケーションとして復元する |
+| `SharePoint` / `OneDrive` / `Dropbox` (sharing link) | `None` — an opaque locator has no children (#1808 / #1806) |
+| `SharePoint` / `OneDrive` / `Dropbox` | Encode `child`, add it to the body, and reattach the query at the end (#1795) |
+| `GoogleDrive` / `Box` | Push `(child, "")` onto the end of the segments. On this route `child` is **not a display name but a file_id** (to walk with a display name, use `google_drive_child()` / `box_child()` / `id_based_child()`) |
+| `Sftp` / `Ftp` / `WebDav` / `S3` / `Seafile` | Drop the trailing `/` of `path` and form `"{base}/{child}"`. `path` is kept decoded, so it is not encoded (a child directly under the root is a bucket for `S3` and a library for `Seafile`) |
+| `Search` | `base.join(child)` — placed directly under the base (paired with `parent()` returning the base). **The location of a search result row cannot be built here** (a row lies deeper than the base or under a different start point), so build it from a row with `child_for_listing_item` / `child_location_of` |
+| `TagQuery` | `from_string(child)` — it has no children, and the child is restored as a complete location |
 
 ### `file_name() -> Option<String>`
 
-| パス | 戻り値 |
+| Path | Return value |
 |------|--------|
 | `Physical("C:\foo\bar.txt")` | `Some("bar.txt")` |
-| `Physical(r"\\wsl.localhost\Ubuntu")` | `Some("Ubuntu")` — UNC 共有ルートは `Path::file_name()` が `None` なので、WSL のみディストリビューション名へフォールバックする (#658) |
-| `Physical("C:\")` / `Physical(r"\\server\share")` | `None` — ルートに名前は無い。消費側（パンくず・タブ名等）は `address_bar_path()` へフォールバックする (#2107) |
-| `Archive { internal: "" }` | アーカイブファイル名（例: `"archive.zip"`） |
+| `Physical(r"\\wsl.localhost\Ubuntu")` | `Some("Ubuntu")` — `Path::file_name()` is `None` for a UNC share root, so only WSL falls back to the distribution name (#658) |
+| `Physical("C:\")` / `Physical(r"\\server\share")` | `None` — a root has no name. Consumers (breadcrumbs, tab names, etc.) fall back to `address_bar_path()` (#2107) |
+| `Archive { internal: "" }` | The archive file name (e.g. `"archive.zip"`) |
 | `Archive { internal: "folder/file.txt" }` | `Some("file.txt")` |
-| `Shell("::{GUID}")` | 最後の `\` 以降を簡易的な表示名として返す（区切りが無ければ parsing name 全体）。正確な仮想フォルダー名は別途シェル API で取得する |
-| `SharePoint { url }` | URL 末尾セグメントをデコードした文字列 |
-| `OneDrive { url }` | URL 末尾セグメントをデコードした文字列 |
-| `Dropbox { ".../home" }` | `Some("Dropbox")`。それ以外は URL 末尾セグメントをデコードした文字列 |
-| `GoogleDrive` / `Box` | 末尾セグメントの表示名。表示名が空ならルート ID（`"root"` / `"0"`）をサービス名（`"Google Drive"` / `"Box"`）に、それ以外の ID はそのまま返す |
-| `Sftp` / `Ftp` / `WebDav` / `S3` / `Seafile` | `path` の末尾セグメント。サーバールート `/` ではホスト名（タブ名等に使う）。`Seafile` のライブラリ直下の名前は repo_id で、表示名は FS の `get_display_name` が担う |
-| `Search { query }` | 検索条件の Omnibar 表記（`query.to_omnibar_text()`）。検索語なしの条件（`type:image` 等）でも名前が空にならない |
-| `TagQuery` | `None` — タグ名は改名で変わる別の属性で、URL からは導けない（FS の `get_display_name`、無ければ `address_bar_path()`） |
+| `Shell("::{GUID}")` | Returns everything after the last `\` as a simple display name (the whole parsing name if there is no separator). The exact virtual folder name is obtained separately with the shell API |
+| `SharePoint { url }` | The decoded string of the last URL segment |
+| `OneDrive { url }` | The decoded string of the last URL segment |
+| `Dropbox { ".../home" }` | `Some("Dropbox")`. Otherwise, the decoded string of the last URL segment |
+| `GoogleDrive` / `Box` | The display name of the last segment. If the display name is empty, the root ID (`"root"` / `"0"`) is returned as the service name (`"Google Drive"` / `"Box"`), and any other ID is returned as it is |
+| `Sftp` / `Ftp` / `WebDav` / `S3` / `Seafile` | The last segment of `path`. At the server root `/`, the host name (used for tab names, etc.). The name directly under a `Seafile` library is the repo_id, and the display name is the job of the FS's `get_display_name` |
+| `Search { query }` | The address bar notation of the search condition (`query.to_omnibar_text()`). The name is not empty even for a condition without a search term (`type:image`, etc.) |
+| `TagQuery` | `None` — the tag name is a separate attribute that changes on rename and cannot be derived from the URL (the FS's `get_display_name`, otherwise `address_bar_path()`) |
 
 ### `normalize() -> VirtualPath`
 
-| パス | 処理 |
+| Path | Processing |
 |------|------|
-| `Physical` | `.` / `..` セグメントを解決し、ドライブ相対パス（`X:` / `X:foo`）を `X:\` 基準へ揃える（`normalize_path_buf()`） |
-| `Archive` | `archive_path` と `internal_path` の両方を正規化 |
-| `Shell` | クローンのみ（変更なし） |
-| `SharePoint` / `OneDrive` | 共有リンク → スキップ / 通常 URL → `normalize_https_url_for_input()` |
-| `GoogleDrive` / `Dropbox` / `Box` | クローンのみ（変更なし。Dropbox の共有リンクもここで恒等） |
-| `Sftp` / `Ftp` / `WebDav` / `S3` / `Seafile` | `path` の `.` / `..` を `normalize_url_path()` で解決し、先頭 `/` を復元する（ナビゲーションの `..` のためで、S3 のキーそのものの正規化ではない） |
-| `Search` | `base` を再帰的に正規化する（`query` はそのまま） |
-| `TagQuery` | クローンのみ（`id` は解決対象を持たない不透明な ID） |
+| `Physical` | Resolve the `.` / `..` segments and align drive-relative paths (`X:` / `X:foo`) to the `X:\` base (`normalize_path_buf()`) |
+| `Archive` | Normalize both `archive_path` and `internal_path` |
+| `Shell` | Clone only (no change) |
+| `SharePoint` / `OneDrive` | Sharing link → skip / ordinary URL → `normalize_https_url_for_input()` |
+| `GoogleDrive` / `Dropbox` / `Box` | Clone only (no change. A Dropbox sharing link is also an identity here) |
+| `Sftp` / `Ftp` / `WebDav` / `S3` / `Seafile` | Resolve `.` / `..` of `path` with `normalize_url_path()` and restore the leading `/` (this is for `..` in navigation, not the normalization of S3 keys themselves) |
+| `Search` | Normalize `base` recursively (`query` is left as it is) |
+| `TagQuery` | Clone only (`id` is an opaque ID with nothing to resolve) |
 
 ---
 
-## 表示形式
+## Display Forms
 
-`VirtualPathDisplay` トレイトが 2 種類の文字列形式を提供する。
+The `VirtualPathDisplay` trait provides 2 kinds of string forms.
 
-### `to_canonical_url()` — 永続化・シリアライズ用（正規 URL）
+### `to_canonical_url()` — for persistence and serialization (canonical URL)
 
-すべてのバリアントを `scheme://path` 形式で表現する。履歴・登録フォルダー・タブ・ペインパスの保存に使う。
+Represents every variant in the `scheme://path` form. Used for saving history, bookmarks, tabs and pane paths.
 
-| パス | 出力例 |
+| Path | Output example |
 |------|--------|
-| `Physical`（ドライブ） | `file:///C:/Users/foo` |
-| `Physical`（UNC） | `file://server/share/folder` |
-| `Physical`（疑似ルート） | `drives://` — `://` を含む Physical は `file://` 化せずそのまま返す（履歴の往復のため） |
-| `Archive` | `archive:///C:/data.zip!/folder/file.txt`（jar 風 `!/` 区切り、ルートは末尾 `!/`） |
+| `Physical` (drive) | `file:///C:/Users/foo` |
+| `Physical` (UNC) | `file://server/share/folder` |
+| `Physical` (pseudo root) | `drives://` — a Physical containing `://` is returned as it is without being turned into `file://` (for history round trips) |
+| `Archive` | `archive:///C:/data.zip!/folder/file.txt` (jar-style `!/` separator, the root ends with `!/`) |
 | `Shell` | `shell://::{20D04FE0-3AEA-1069-A2D8-08002B30309D}` |
 | `SharePoint` | `https://contoso.sharepoint.com/sites/Team/Shared%20Documents` |
 | `OneDrive` | `https://onedrive.live.com/Documents/folder` |
@@ -525,40 +524,40 @@ URL バリアントの `parent()` は decode → セグメント除去 → encod
 | `GoogleDrive` | `gdrive://root:Google%20Drive/abc123:Folder1` |
 | `Box` | `box://0:Box/12345:Folder1` |
 | `Sftp` | `sftp://alice@example.com:22/home/alice` |
-| `Ftp` | `ftp://alice@example.com:21/pub`（`secure: true` なら `ftps://...`） |
-| `WebDav` | `davs://alice@cloud.example.com:443/remote.php/dav/files/alice`（`secure: false` なら `webdav://...`） |
-| `S3` | `s3://AKIAEXAMPLE@s3.ap-northeast-1.amazonaws.com:443/my-bucket/reports`（`secure: false` なら `s3http://...`） |
-| `Seafile` | `seafile://alice@example.com@seafile.example.com:443/{repo_id}/docs`（`secure: false` なら `seafilehttp://...`。`user` の `@` は生のまま書く——parser が最後の `@` で分けるので往復する） |
+| `Ftp` | `ftp://alice@example.com:21/pub` (`ftps://...` if `secure: true`) |
+| `WebDav` | `davs://alice@cloud.example.com:443/remote.php/dav/files/alice` (`webdav://...` if `secure: false`) |
+| `S3` | `s3://AKIAEXAMPLE@s3.ap-northeast-1.amazonaws.com:443/my-bucket/reports` (`s3http://...` if `secure: false`) |
+| `Seafile` | `seafile://alice@example.com@seafile.example.com:443/{repo_id}/docs` (`seafilehttp://...` if `secure: false`. The `@` of `user` is written raw—the parser splits at the last `@`, so it round-trips) |
 | `TagQuery` | `tag://t1` |
-| `Search` | `search://file:///C:/Users/foo?q=report&type=pdf`（base 自身がクエリを持つときのみ `search://?base=https%3A%2F%2F...%3Fe%3Dabcd&q=report`） |
+| `Search` | `search://file:///C:/Users/foo?q=report&type=pdf` (only when base itself has a query: `search://?base=https%3A%2F%2F...%3Fe%3Dabcd&q=report`) |
 
-- `file://` のローカルパスはセパレータを `/` に変換するのみで、パーセントエンコードは行わない（`from_string()` 側はプレフィックス除去とセパレータ復元で逆変換するため、エンコードなしでも往復が保証される）。
-- SharePoint / OneDrive / Dropbox は `https://`（https も正当なスキーム）であり、現状の URL をそのまま正規形とする。3 者とも `from_string()` がパスセグメントを decode→encode の冪等変換にかけて格納するため（共有リンクは除く）、**エンコード済み・未エンコードのどちらを打っても同じ値**へ落ちる。表示側（`address_bar_path()`）がデコードした綴りを出す以上、この正規化と対でないと同じ場所が別物になる（#1779）。
-- `Sftp` / `Ftp` / `WebDav` / `S3` / `Seafile` は `path` の各セグメントをパーセントエンコードし、ポートは既定値でも省略せず常に出力する。ユーザーが空のとき（ユーザー名を書かない入口。匿名を意味しない。匿名 FTP は `anonymous@` を持ち、匿名 WebDAV は資格情報を持たない接続として空になる）は 5 者とも `user@` を省く（`sftp://example.com:22/`）。`from_string()` は `user@` の有無どちらも受理するため往復は保たれる。`Sftp` だけは以前 `@` を残しており（`sftp://@example.com:22/`）、正規 URL を文字列キーにする永続データは config の v1→v2 migration で書き換える（#1232。[config_migration.md](../development/config_migration.md)）。
-- `Search` は未指定のフィルターをキーごと省く。条件が `term` だけなら #482 当時の URL と一字一句同じになり、保存済みの `search://` がそのまま通る。base の正規 URL が `?` を含むときだけ `base=` への退避形式に切り替える（#1026。上記の NOTE）。
-- `Search` の検索起点（`in:`, #1400）は起点ごとに `&in=` を繰り返し、除外パターン（`exclude:`）は 1 つの `&exclude=` にまとめる（`search://file:///C:/work?q=report&in=src&in=D%3A%5Cdata&exclude=node_modules%2F`）。`in=` の値は読み込み時に `;` でも割る（Omnibar の `in:a;b` と同じ読み方）ので、`;` を名前に含む起点は表せない。読めない `exclude=`（途中に区切りを含む等）は捨てる。起点は URL に**書いたままの綴り**で持ち、相対パスの解決は検索の実行時に base から行う。
-- `Search` の `query` は `Box<SearchQuery>`。条件のフィールドが増えても `VirtualPath` 全体の大きさを押し上げないため（#1400 で 216 バイトに達し、`VirtualPath` を素で持つ enum が `large_enum_variant` に掛かった）。
-- `to_canonical_url()` → `from_string()` の往復変換で元と同じ `VirtualPath` が復元できることが保証される。
+- A `file://` local path only converts the separators to `/` and does no percent-encoding (the `from_string()` side reverses it by removing the prefix and restoring the separators, so round trips are guaranteed even without encoding).
+- SharePoint / OneDrive / Dropbox are `https://` (https is also a valid scheme), and the current URL is taken as the canonical form as it is. For all three, `from_string()` subjects the path segments to the idempotent decode→encode conversion before storing (except sharing links), so **typing either the encoded or the unencoded form falls to the same value**. Since the display side (`address_bar_path()`) emits the decoded spelling, without this normalization as its counterpart the same location would become different things (#1779).
+- `Sftp` / `Ftp` / `WebDav` / `S3` / `Seafile` percent-encode each segment of `path`, and always emit the port even when it is the default. When the user is empty (an entry point that does not write a user name. It does not mean anonymous: anonymous FTP has `anonymous@`, and anonymous WebDAV is empty as a connection that has no credentials), all five omit `user@` (`sftp://example.com:22/`). `from_string()` accepts both with and without `user@`, so round trips are preserved. Only `Sftp` used to keep the `@` (`sftp://@example.com:22/`), and persisted data that uses the canonical URL as a string key is rewritten by the v1→v2 migration of the config (#1232. [config_migration.md](../development/config_migration.md)).
+- `Search` omits unspecified filters together with their keys. When the condition is only `term`, it is character for character the same as the URL at the time of #482, and saved `search://` URLs pass through as they are. It switches to the `base=` escape form only when the canonical URL of base contains `?` (#1026. See the NOTE above).
+- The start points of a `Search` (`in:`, #1400) repeat `&in=` per start point, and the exclusion patterns (`exclude:`) are combined into a single `&exclude=` (`search://file:///C:/work?q=report&in=src&in=D%3A%5Cdata&exclude=node_modules%2F`). The value of `in=` is also split at `;` when read (the same reading as `in:a;b` in the address bar), so a start point whose name contains `;` cannot be represented. An unreadable `exclude=` (one with a separator in the middle, etc.) is discarded. A start point is held **in the spelling as written** in the URL, and relative paths are resolved from base when the search runs.
+- The `query` of `Search` is a `Box<SearchQuery>`. This is so that more condition fields do not push up the size of `VirtualPath` as a whole (it reached 216 bytes in #1400, and an enum that held `VirtualPath` directly fell foul of `large_enum_variant`).
+- A round-trip conversion `to_canonical_url()` → `from_string()` is guaranteed to restore the same `VirtualPath` as the original.
 
-### `address_bar_path()` — アドレスバー表示用
+### `address_bar_path()` — for the address bar display
 
-ユーザーに見せる人間可読形式。ローカル系はネイティブ表記、リモートは実 URL を返す。
+A human-readable form shown to the user. Local kinds return native notation, and remote kinds return the real URL.
 
-| パス | 出力例 |
+| Path | Output example |
 |------|--------|
-| `Physical` | `C:\Users\foo`（ネイティブ。ドライブルート `C:\` は末尾 `\` 保持） |
-| `Physical`（疑似ルート） | `OneDrive` / `SharePoint` / `Pinned` / `Drives` / `Cloud Drives` — 生の `onedrive-root://` 等を出さずフレンドリ名にする。domain からは section_spec レジストリを参照できないため英語フォールバックのみ返し、presentation 層がローカライズ名で上書きする (#664) |
-| `Archive` | `C:\data.zip\folder\file.txt`（ネイティブ連結） |
-| `Shell` | `::{20D04FE0-3AEA-1069-A2D8-08002B30309D}`（parsing name そのまま） |
-| `SharePoint` / `OneDrive` | `https://...`（パスセグメントをデコードした実 URL） |
-| `Dropbox` | `https://www.dropbox.com/home/My Work`（パスセグメントをデコードした実 URL。クエリ `?role=…` / `?preview=…` は**格納時に落としてある**ので表示にも出ない（#1788）。名前の中の `%` / `/` / `?` は構造の区切りに化けるため `%25` / `%2F` / `%3F` のまま残す。#1779） |
-| `GoogleDrive` | `Google Drive/Folder1`（パンくず名） |
-| `Box` | `Box/Folder1`（パンくず名） |
-| `Sftp` / `Ftp` / `WebDav` / `S3` / `Seafile` | `sftp://alice@example.com:22/home/alice`（`path` はデコード済みなのでそのまま。ユーザーが空なら `user@` を省く） |
-| `TagQuery` | 正規 URL と同じ `tag://t1`（タグ名へは置き換えない。名前は改名で変わり、`from_string` で戻せなくなるため。名前で見せるのはタブ名とツリー） |
-| `Search` | 正規 URL と同じ `search://...`。アドレスバーで Enter すると `from_string()` が同じ検索を復元する（base 自身がクエリを持つ共有リンク等では退避形式のため base がパーセントエンコードされて見える。#1026） |
+| `Physical` | `C:\Users\foo` (native. The drive root `C:\` keeps the trailing `\`) |
+| `Physical` (pseudo root) | `OneDrive` / `SharePoint` / `Pinned` / `Drives` / `Cloud Drives` — gives a friendly name instead of emitting the raw `onedrive-root://`, etc. The domain cannot reference the section_spec registry, so it returns only an English fallback, and the presentation layer overrides it with the localized name (#664) |
+| `Archive` | `C:\data.zip\folder\file.txt` (native concatenation) |
+| `Shell` | `::{20D04FE0-3AEA-1069-A2D8-08002B30309D}` (the parsing name as it is) |
+| `SharePoint` / `OneDrive` | `https://...` (the real URL with the path segments decoded) |
+| `Dropbox` | `https://www.dropbox.com/home/My Work` (the real URL with the path segments decoded. The query `?role=…` / `?preview=…` has been **dropped at storage**, so it does not appear in the display either (#1788). `%` / `/` / `?` inside a name would turn into structural separators, so they are left as `%25` / `%2F` / `%3F`. #1779) |
+| `GoogleDrive` | `Google Drive/Folder1` (breadcrumb name) |
+| `Box` | `Box/Folder1` (breadcrumb name) |
+| `Sftp` / `Ftp` / `WebDav` / `S3` / `Seafile` | `sftp://alice@example.com:22/home/alice` (`path` is already decoded, so it is used as it is. If the user is empty, `user@` is omitted) |
+| `TagQuery` | `tag://t1`, the same as the canonical URL (not replaced with the tag name. The name changes on rename and could no longer be restored by `from_string`. The tab name and the tree show it by name) |
+| `Search` | `search://...`, the same as the canonical URL. When Enter is pressed in the address bar, `from_string()` restores the same search (for a sharing link whose base itself has a query, base looks percent-encoded because of the escape form. #1026) |
 
 ```
-正規形:        https://contoso.sharepoint.com/Shared%20Documents/Reports
-address_bar(): https://contoso.sharepoint.com/Shared Documents/Reports
+canonical form: https://contoso.sharepoint.com/Shared%20Documents/Reports
+address_bar():  https://contoso.sharepoint.com/Shared Documents/Reports
 ```

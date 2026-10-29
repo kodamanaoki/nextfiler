@@ -92,7 +92,7 @@ FS 境界でのパス連結には `fs_boundary_path` の規約を用いる。
 
 ユーザーに見える文字列はすべて Fluent の i18n を通す。キーは `assets/i18n/en/nextfiler.ftl` と `assets/i18n/ja/nextfiler.ftl` の **両方へ、同じ変数を伴って**追加すること。片方だけに足すと `src/infrastructure/i18n.rs` のユニットテストが drift を検出して失敗する。
 
-**`AppError` の payload も画面に出る。** バリアントが運ぶ文字列はカタログの `{$message}` などへ素のまま差し込まれるので、そこへ文言を直書きするとロケールを問わずその言語のまま出る。詳細文は `error-detail-*` キーへ置き、`ErrorDetail::key` で**解決せずに**渡す（#1652。解決は表示時の `ErrorPresenter::localize`。`tests/error_message_i18n_test.rs` と `tests/error_locale_deferral_test.rs` が縛る）。詳細は [エラーハンドリング](../architecture/error_handling.md#payload-に文言を書かない1652) を参照。
+**`AppError` の payload も画面に出る。** バリアントが運ぶ文字列はカタログの `{$message}` などへ素のまま差し込まれるので、そこへ文言を直書きするとロケールを問わずその言語のまま出る。詳細文は `error-detail-*` キーへ置き、`ErrorDetail::key` で**解決せずに**渡す（#1652。解決は表示時の `ErrorPresenter::localize`。`tests/error_message_i18n_test.rs` と `tests/error_locale_deferral_test.rs` が縛る）。詳細は [エラーハンドリング](../architecture/error_handling.md#do-not-write-message-text-into-a-payload-1652) を参照。
 
 **アプリの窓の外へ出す文字列も画面に出る。** OAuth のコールバックで利用者のブラウザーへ返す完了ページがそれで、`AppError` も Win32 の描画も通らないため既存の検査がどれも届かなかった（#1658。起票時は HTML に日本語が直書きで、en ロケールでも日本語のページが出ていた）。ページの組み立ては [oauth_callback_page.rs](../../../src/infrastructure/auth/oauth_callback_page.rs) に閉じ、文言はカタログ、マークアップは Rust 側という境界を保つ。縛りは `tests/browser_page_i18n_test.rs`（ブラウザーへ渡るリテラルに日本語が無いこと。**場所ではなく内容で判定する**ので、次に別の場所へページを書いても効く）と `tests/auth_callback_page_locale_test.rs`（実際に描いたページをロケールごとに見る）。
 

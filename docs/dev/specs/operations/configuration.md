@@ -1722,7 +1722,7 @@ clipboard_history_size = 15
 
 ごみ箱の無い保存先（SFTP / FTP・WebDAV・S3、ローカルの共有・ネットワークドライブ・リムーバブル）の
 通常削除を、exe の隣の `virtual-trash\` への退避に置き換える機能の設定です。仕組みは
-[commands.md の削除](commands.md#削除)、記録は [undo_redo.md](../../architecture/undo_redo.md#仮想ごみ箱1434)。
+[commands.md の削除](commands.md#削除)、記録は [undo_redo.md](../../architecture/undo_redo.md#virtual-trash-1434)。
 
 - `virtual_trash_days` は保持日数です。退避するたびに、期限を過ぎた器（名前が
   `YYYYMMDD-HHMMSS-xxxxxxxx` の形のもの）だけを恒久削除します。**`0` は機能の無効化**で、掃除も

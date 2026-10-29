@@ -1,23 +1,22 @@
-# ディレクトリ監視（自動更新）
+# Directory Watching (Automatic Refresh)
 
-表示中のフォルダーに対する外部からのファイルシステム変更を検知し、リストビュー / ツリービューを自動更新する
-仕組みの設計。
+The design of the mechanism that detects external file system changes to the displayed folder and automatically refreshes the list view / tree view.
 
 > [!IMPORTANT]
-> 監視できるかどうかは `FileSystem::as_watchable()`（ケイパビリティ, #693）が決める。現在これに応じるのは
-> ローカル FS だけで、実体のあるローカルディレクトリ（`VirtualPath::Physical` かつ絶対パス）のみ監視できる。
-> クラウド / アーカイブ / シェルネームスペースなどの仮想ファイルシステムは既定の `None` を返すため監視対象外で、
-> 表示が非ローカルパスへ切り替わると監視は解除される。
+> Whether something can be watched is decided by `FileSystem::as_watchable()` (a capability, #693). Currently only the
+> local FS responds to it, and only a local directory that actually exists (`VirtualPath::Physical` with an absolute path) can be watched.
+> Virtual file systems such as cloud / archive / shell namespace return the default `None`, so they are not watched,
+> and the watch is released when the display switches to a non-local path.
 
 ---
 
-## 1. 監視のケイパビリティ抽象（#693）
+## 1. Watch capability abstraction (#693)
 
-`src/domain/watcher.rs`。「フォルダーの外部変更を監視できる」能力を FS ごとの任意実装として切り出した受け皿。
-presentation は Win32 の監視実装へ直接依存せず、この抽象越しに監視を張る。
+`src/domain/watcher.rs`. A receptacle that carves out the ability to "watch a folder for external changes" as an optional implementation per FS.
+The presentation layer does not depend directly on the Win32 watch implementation; it attaches watches through this abstraction.
 
 ```rust
-// src/domain/file_system.rs — 既定は None（監視不可）。ローカル FS のみ Some を返す。
+// src/domain/file_system.rs — the default is None (cannot be watched). Only the local FS returns Some.
 fn as_watchable(&self) -> Option<&dyn WatchableFileSystem> { None }
 
 // src/domain/watcher.rs
@@ -30,8 +29,8 @@ pub trait WatchableFileSystem: Send + Sync {
         debounce: Duration,
     ) -> Result<Box<dyn DirectoryWatch>, AppError>;
 
-    /// 再帰（`bWatchSubtree` 相当）の監視（#2250）。契約は `watch` と同じで、`events` の名前だけが
-    /// 監視ルートからの相対パスになる。既定は `Err(AppError::Unsupported)`。
+    /// A recursive watch (the equivalent of `bWatchSubtree`) (#2250). The contract is the same as `watch`; only the names in `events` become
+    /// paths relative to the watch root. The default is `Err(AppError::Unsupported)`.
     fn watch_subtree(
         &self,
         path: &Path,
@@ -41,62 +40,60 @@ pub trait WatchableFileSystem: Send + Sync {
     ) -> Result<Box<dyn DirectoryWatch>, AppError> { Err(AppError::Unsupported) }
 }
 
-/// 稼働中の監視ハンドル。`Drop` で停止を要求し、後始末は背景で完遂する（非ブロッキング, #1214）。
+/// A running watch handle. `Drop` requests a stop, and the cleanup is completed in the background (non-blocking, #1214).
 pub trait DirectoryWatch: Send {
-    /// 監視が実際に張られる（arming 完了）まで待つ観測点 (#1155)。
+    /// An observation point that waits until the watch is actually in place (arming complete) (#1155).
     fn wait_until_armed(&self, timeout: Duration) -> bool;
 
-    /// 監視がまだ動いているか（#2250）。既定は `true`（止まり方を持たない実装）。
+    /// Whether the watch is still running (#2250). The default is `true` (for implementations that have no way of stopping).
     fn is_alive(&self) -> bool { true }
 }
 ```
 
-- `on_change`: 変更検知時（デバウンス満了時）に呼ばれるコールバック。**UI メッセージを組み立てるのは
-  presentation 側**で、infra 層は `WM_APP` を知らない（#685）。
-- `debounce`: 変更検知後に追加の変更をまとめる窓（#1375）。**監視ごとに渡し切り**で、後から
-  変えるには張り直す（設定変更で張り直すのは呼び出し側の責務）。既定とクランプは
-  [5. チューニング](#5-チューニング一時停止デバウンス閾値除外)。
-- `events`: `Some` のとき、変更内容を正規化済みの [`FsEvent`](#22-監視フィルターとイベント) 列として蓄積する。
-  `None` なら解析せず `on_change` を呼ぶだけで、その通知をどう扱うかは呼び出し側次第（現在の唯一の利用先は
-  表示フォルダー自身の消失を検知する親ディレクトリ監視 #552 で、受信側は存在確認のきっかけに使う）。
-- `Err` を返すのは、監視を開始できないことが**その場で判る**場合（未対応 FS・資源枯渇等）のみ。
-  呼び出し側は監視なしへフォールバックする。
-- `watch_subtree`（#2250）: 再帰監視。`watch` と契約は同じで、`events` が運ぶ名前だけが**監視ルートからの
-  相対パス**（`\` 区切り）になる。既定は `Err(AppError::Unsupported)` で、ローカル実装だけが応じる。使うのは
-  検索結果一覧の追従（[4.4](#44-検索結果一覧の追従2250)）。
-- `is_alive`（#2250）: 監視がまだ動いているかを返す。ローカル実装は監視中のフォルダー自身が消えると
-  監視を畳んで終わる（#572）。表示フォルダーならペインが祖先へ移る（#552）ので問題にならないが、検索の
-  起点にはその仕組みが無く、「同じ起点なら張り替えない」ガードが止まった監視を持ち続けてしまう。張り替えの
-  判定がここで生死を見て、止まっていれば張り直す。既定は `true`。
-- **`watch()` はブロックしない（#1214）。** 唯一の呼び出し元は UI スレッドで、ネットワークドライブでは
-  ハンドルのオープンが数十秒返らないことがあるため、時間のかかる手続きは実装側が背景スレッドへ逃がす。
-  対象を開けない（実体のないパス・アクセス不可）失敗は `Err` ではなく `wait_until_armed()` の `false`
-  （とイベントが届かないこと）として現れる。この失敗は呼び出し側から観測されず、「同一パスなら
-  張り替えない」ガードにより再装着もされないので、一時的な失敗からの回復（リトライ等）は実装側の責務
-  （ローカル実装は [2.3 ハンドルのオープンとリトライ](#23-ハンドルのオープンとリトライ)）。
-- `wait_until_armed`: `watch()` の復帰は「監視を開始する手続きに入った」ことしか保証しない。ローカル実装の
-  ように別スレッドが OS へ監視要求を出す構造では、復帰直後に起こした変更が要求発行前に落ちて取りこぼされる。
-  この窓を閉じたい呼び出し側（現在の利用先はテスト）は arming 完了まで待ってから変更を起こす。詳細は
-  [2.5 arming の観測点](#25-arming-の観測点)。
+- `on_change`: A callback invoked when a change is detected (when the debounce expires). **It is the presentation side that
+  builds the UI message**; the infrastructure layer does not know `WM_APP` (#685).
+- `debounce`: The window for gathering additional changes after a change is detected (#1375). It is **handed over completely per watch**, and
+  changing it later means re-attaching the watch (re-attaching on a settings change is the caller's responsibility). The default and the clamp are in
+  [5. Tuning](#5-tuning-pause-debounce-threshold-exclusion).
+- `events`: When `Some`, the changes are accumulated as a sequence of normalized [`FsEvent`](#22-watch-filter-and-events)s.
+  When `None`, nothing is parsed and only `on_change` is called, and how that notification is used is up to the caller (currently the only user is
+  the parent directory watch that detects the disappearance of the displayed folder itself, #552, whose receiver uses it as a trigger for an existence check).
+- `Err` is returned only when it is **known on the spot** that the watch cannot be started (an unsupported FS, resource exhaustion, etc.).
+  The caller falls back to having no watch.
+- `watch_subtree` (#2250): A recursive watch. The contract is the same as `watch`, and only the names carried by `events` become
+  **paths relative to the watch root** (separated by `\`). The default is `Err(AppError::Unsupported)`, and only the local implementation responds. It is used
+  to follow the search result list ([4.4](#44-following-the-search-result-list-2250)).
+- `is_alive` (#2250): Returns whether the watch is still running. When the watched folder itself disappears, the local implementation
+  folds up the watch and ends (#572). For the displayed folder this is not a problem because the pane moves to an ancestor (#552), but the
+  origin of a search has no such mechanism, and the guard "do not re-attach if the origin is the same" would keep holding a stopped watch. The
+  re-attachment decision looks at liveness here and re-attaches if it has stopped. The default is `true`.
+- **`watch()` does not block (#1214).** Its only caller is the UI thread, and on a network drive
+  opening the handle can fail to return for tens of seconds, so the implementation moves the time-consuming procedure onto a background thread.
+  A failure to open the target (a path that does not exist or is inaccessible) appears not as an `Err` but as a `false` from `wait_until_armed()`
+  (and as no events arriving). This failure is not observed by the caller, and the guard "do not re-attach for the same path" prevents re-attachment, so recovery from a transient failure (retries, etc.) is the implementation's responsibility
+  (for the local implementation, see [2.3 Opening the handle and retrying](#23-opening-the-handle-and-retrying)).
+- `wait_until_armed`: The return of `watch()` guarantees only that "the procedure to start the watch has been entered". In a structure such as the local implementation
+  in which another thread issues the watch request to the OS, a change made right after the return can fall before the request is issued and be missed.
+  A caller that wants to close this window (currently the users are tests) waits for arming to complete before making changes. For details, see
+  [2.5 The arming observation point](#25-the-arming-observation-point).
 
-実装は現在 `LocalFileSystem` のみ（`src/infrastructure/local_filesystem.rs`）で、`watch()` は
-[`DirectoryWatcher`](#2-directorywatcher) を生成して `Box<dyn DirectoryWatch>` として返す。クラウドは将来
-Microsoft Graph delta query / Dropbox longpoll+cursor / Google Drive changes API をこの trait の実装として
-差し込める。
+The only implementation at present is `LocalFileSystem` (`src/infrastructure/local_filesystem.rs`), and its `watch()` creates a
+[`DirectoryWatcher`](#2-directorywatcher) and returns it as a `Box<dyn DirectoryWatch>`. In the future, the cloud can
+plug in Microsoft Graph delta query / Dropbox longpoll+cursor / the Google Drive changes API as implementations of this trait.
 
 ---
 
 ## 2. DirectoryWatcher
 
-`src/infrastructure/directory_watcher.rs`。上記ケイパビリティのローカル実装で、単一ディレクトリを
-監視するコンポーネント。**既定は非再帰**（`subtree = false`）で、検索結果一覧の追従（#2250）のときだけ
-サブツリー全体を監視する（`watch_subtree`）。
+`src/infrastructure/directory_watcher.rs`. The local implementation of the capability above, a component that watches a single directory.
+**The default is non-recursive** (`subtree = false`), and only when following the search result list (#2250) does it watch
+the whole subtree (`watch_subtree`).
 
 ```rust
 pub struct DirectoryWatcher {
-    stop_event: isize,            // ワーカースレッドへ停止を伝える手動リセットイベント
+    stop_event: isize,            // a manual-reset event that tells the worker thread to stop
     thread: Option<JoinHandle<()>>,
-    armed: ArmState,              // arming 完了の待ち合わせ（Mutex<Option<bool>> + Condvar, #1155）
+    armed: ArmState,              // rendezvous for arming completion (Mutex<Option<bool>> + Condvar, #1155)
 }
 
 pub fn new(
@@ -104,442 +101,442 @@ pub fn new(
     on_change: Box<dyn Fn() + Send + 'static>,
     events: Option<Arc<Mutex<Vec<FsEvent>>>>,
     debounce: Duration,
-    subtree: bool,                // true で bWatchSubtree = TRUE（再帰。#2250）
+    subtree: bool,                // true sets bWatchSubtree = TRUE (recursive, #2250)
 ) -> windows::core::Result<Self>
 ```
 
-`impl DirectoryWatch for DirectoryWatcher` により稼働ハンドルとして抽象へ接続する。どのペインの更新かと
-いった UI 側の識別子は `on_change` クロージャが捕捉するため、監視側は保持しない。
+`impl DirectoryWatch for DirectoryWatcher` connects it to the abstraction as a running handle. The UI-side identifier of which pane to refresh
+is captured by the `on_change` closure, so the watcher side does not hold it.
 
-### 2.1 使用する Win32 API
+### 2.1 Win32 APIs used
 
-| API | 用途 |
+| API | Purpose |
 | --- | --- |
-| `CreateFileW`（`FILE_FLAG_BACKUP_SEMANTICS \| FILE_FLAG_OVERLAPPED`） | 監視対象ディレクトリのハンドルを開く（**ワーカースレッド側**, #1214） |
-| `ReadDirectoryChangesW` | オーバーラップド非同期 I/O で変更を継続監視（`bWatchSubtree` は `new` の `subtree` 引数。既定は `FALSE`） |
-| `CreateEventW` | 停止用の手動リセットイベント / overlapped 完了用の自動リセットイベント |
-| `WaitForSingleObject` | オープンのリトライ間隔を停止イベントを待ちながらあける（#1214） |
-| `WaitForMultipleObjects` | 変更通知イベントと停止イベントを待機 |
-| `GetOverlappedResult` | 完了した監視 I/O の結果とバイト数を取得 |
-| `CancelIoEx` | 停止時に保留中 I/O を中断 |
+| `CreateFileW` (`FILE_FLAG_BACKUP_SEMANTICS \| FILE_FLAG_OVERLAPPED`) | Opens the handle of the directory to watch (**on the worker thread side**, #1214) |
+| `ReadDirectoryChangesW` | Continuously watches for changes with overlapped asynchronous I/O (`bWatchSubtree` is the `subtree` argument of `new`. The default is `FALSE`) |
+| `CreateEventW` | A manual-reset event for stopping / auto-reset events for overlapped completion |
+| `WaitForSingleObject` | Leaves the interval between open retries while waiting on the stop event (#1214) |
+| `WaitForMultipleObjects` | Waits on the change notification event and the stop event |
+| `GetOverlappedResult` | Gets the result and the byte count of the completed watch I/O |
+| `CancelIoEx` | Aborts the pending I/O on stop |
 
-### 2.2 監視フィルターとイベント
+### 2.2 Watch filter and events
 
-`FILE_NOTIFY_CHANGE_FILE_NAME` / `DIR_NAME` / `SIZE` / `LAST_WRITE` / `ATTRIBUTES` を監視する。
-`events` を渡した場合、監視スレッドは `FILE_NOTIFY_INFORMATION` を解析し、監視ルート直下の**基底名**を運ぶ
-正規化済みの `FsEvent`（`src/domain/watcher.rs`）列へ変換する:
+It watches `FILE_NOTIFY_CHANGE_FILE_NAME` / `DIR_NAME` / `SIZE` / `LAST_WRITE` / `ATTRIBUTES`.
+When `events` is passed, the watcher thread parses `FILE_NOTIFY_INFORMATION` and converts it to a sequence of normalized
+`FsEvent`s (`src/domain/watcher.rs`) that carry the **base name** directly under the watch root:
 
 ```rust
 pub enum FsEvent {
     Added(String),
     Removed(String),
-    Modified(String),                                  // サイズ/日時/属性の変更
-    Renamed { old_name: String, new_name: String },    // OLD/NEW をペアリング
-    Overflow,                                          // バッファ溢れ → フル再列挙へ
+    Modified(String),                                  // a change of size / timestamp / attributes
+    Renamed { old_name: String, new_name: String },    // pairs OLD/NEW
+    Overflow,                                          // buffer overflow → full re-listing
 }
 ```
 
-リネームの OLD/NEW は監視スレッド側でペアリングしてから通知する。デバウンス窓内に NEW が来なかった OLD は
-削除として確定する。
+The OLD/NEW of a rename is paired on the watcher thread side before notification. An OLD for which no NEW arrives within the debounce window is
+finalized as a deletion.
 
-受信バッファは非再帰が 4 KiB、再帰（`subtree = true`）が 64 KiB。再帰はサブツリー全体の変更を拾うので
-取りこぼし（`Overflow` → フル再列挙）を避けたく拡げるが、ネットワーク共有越しの `ReadDirectoryChangesW` は
-64 KiB を超えるバッファ長で `ERROR_INVALID_PARAMETER` になるので、その上限は超えない。
+The receive buffer is 4 KiB for non-recursive and 64 KiB for recursive (`subtree = true`). The recursive one picks up changes of the whole subtree, so it is enlarged
+to avoid missed events (`Overflow` → full re-listing), but `ReadDirectoryChangesW` over a network share fails with `ERROR_INVALID_PARAMETER` for a buffer length above
+64 KiB, so that upper limit is not exceeded.
 
-### 2.3 ハンドルのオープンとリトライ
+### 2.3 Opening the handle and retrying
 
-監視対象ディレクトリのハンドル（`CreateFileW`）は **`new()` を呼んだスレッドではなくワーカースレッドが
-開く**。ネットワークドライブではオープンが十数〜数十秒返らないことがあり（#1198 の実測と同根）、
-呼び出しスレッド = UI スレッドで開くとナビゲーション・タブ切替・ツリー展開の直後に UI が固まるため。
-`new()` は wide 文字列変換・停止イベント作成・スレッド起動だけで復帰し、ファイルシステムには触らない。
+The handle (`CreateFileW`) of the directory to watch is **opened by the worker thread, not by the thread that called `new()`**.
+On a network drive, opening can fail to return for ten-odd to tens of seconds (the same root as the measurement in #1198), and
+opening on the calling thread = the UI thread would freeze the UI right after navigation, tab switching or tree expansion.
+`new()` returns after only the wide-string conversion, creating the stop event and starting the thread, and does not touch the file system.
 
-開けない（実体のないパス・アクセス不可）場合もエラーは返らず、ワーカーは**停止イベントを待ちながら
-一定間隔（`REOPEN_RETRY_MS` = 2 秒）でオープンをリトライし続ける**。同期オープン時代は `Err` →
-呼び出し側が監視なしへフォールバック → refresh のたび再試行、という回復経路があったが、非同期化で
-失敗は呼び出し側から観測できず、「同一パスなら張り替えない」ガードにより再装着もされない。一時的な
-ネットワーク断などからの回復はこのリトライが担う。恒久的に開けないパスでもリトライは続くが、監視の
-寿命は呼び出し側が管理しており、ナビゲーション離脱・折りたたみ・ペイン削除の `Drop` で止まる。
+When opening is impossible (a path that does not exist or is inaccessible), no error is returned either, and the worker **keeps retrying the open at
+a fixed interval (`REOPEN_RETRY_MS` = 2 seconds) while waiting on the stop event**. In the synchronous-open days there was a recovery route:
+`Err` → the caller falls back to having no watch → retry at every refresh. With the move to asynchronous, a
+failure cannot be observed by the caller, and the guard "do not re-attach for the same path" prevents re-attachment. Recovery from a transient
+network outage and the like is the job of this retry. The retry continues even for a path that can never be opened, but the lifetime of the watch
+is managed by the caller, and it stops with the `Drop` on navigating away, collapsing, or deleting the pane.
 
-### 2.4 停止
+### 2.4 Stopping
 
-`Drop` は停止イベントを `SetEvent` した後、**呼び出しスレッドでは `join` を待たず即復帰する**（#1214）。
-スレッドの回収とハンドル解放は回収専用スレッド（`nf-dir-watch-reaper`）が `join` → 停止イベントの
-`CloseHandle` まで見届ける。同期 join のままだと、ワーカーがオープンでブロック中
-（ネットワークドライブで数十秒）に張り替えで `Drop` されたとき、UI 停止が「装着」から「旧監視の停止」へ
-移るだけになる。停止イベントをワーカー自身に閉じさせないのは、自然終了（監視対象の削除等）で閉じた後の
-`Drop` が再利用済みハンドル値へ `SetEvent` する競合があるため。ディレクトリ/IO イベントのハンドルは
-従来どおりワーカーが自分で解放する。
+`Drop` calls `SetEvent` on the stop event and then **returns immediately on the calling thread without waiting for `join`** (#1214).
+A dedicated reaper thread (`nf-dir-watch-reaper`) sees the reclaiming of the thread and the release of the handle through, from `join` to
+the `CloseHandle` of the stop event. With a synchronous join, if the worker is blocked in open
+(tens of seconds on a network drive) and is `Drop`ped by a re-attachment, the UI stall would merely move from "attaching" to "stopping the old watch".
+The stop event is not made to be closed by the worker itself because, after a natural termination (deletion of the watched target, etc.) closes it, a
+`Drop` would race to `SetEvent` on a handle value that has been reused. The directory / IO event handles
+are still released by the worker itself, as before.
 
-この停止は「要求」であって、進行中の処理との同期ではない。ワーカーは**停止要求を観測したら**新規の
-監視 I/O を止め、保留中の I/O を `CancelIoEx` で中断して畳む：
+This stop is a "request", not synchronization with the work in progress. When the worker **observes the stop request**, it stops new
+watch I/O and aborts and folds up the pending I/O with `CancelIoEx`:
 
-- **要求と観測の間に競合した開始処理はあり得る。** 停止要求時にワーカーが `CreateFileW` 内でブロック中
-  だったり、リトライ待ちのタイムアウトと競合したりすると、オープンの完了や監視要求の発行が停止観測より
-  先に走る。オープン完了直後にも停止を確認して不要な発行を避けているが、これは削減であって保証ではなく、
-  発行済みの I/O はループの停止観測 → `CancelIoEx` が畳む。
-- **`Drop` は進行中の `on_change` コールバックとも同期しない。** 既に走り出したコールバックが `Drop`
-  復帰後に完了し、通知（`AppMessage::FsChanged` 等）が届くことはある（同期 join 時代も post 済み・
-  未処理の通知は同様に届いた）。受信側は現在の状態と照合して扱う — presentation は watcher 差し替えで
-  旧 `events` バッファごと破棄するため、遅延通知は無害に空振りする。
-- **回収スレッドを作れない（資源枯渇）場合は停止イベント 1 個のリークを許容する。** ワーカーは停止
-  イベント発火済みなので自力でディレクトリ/IO ハンドルを解放して終わる。ここで同期 join に倒すと
-  上記の UI 停止が戻るため、リークのほうを選んでいる。
-
-> [!NOTE]
-> 監視対象ディレクトリ自身が削除/リネームされて `GetOverlappedResult` がエラーを返した場合、監視スレッドは
-> I/O を再発行せずループを抜ける。再発行すると即時エラー完了で `stop_event` が飢餓状態になり、`Overflow` を
-> 蓄積し続けるタイトループ（回収スレッドの `join()` も永久ブロック）に陥るため（#572）。自身の削除/リネームは
-> [親ディレクトリ監視と存在確認タイマー](#3-ライフサイクルと張り替え)が検知する。
-
-### 2.5 arming の観測点
-
-`new()` はワーカースレッドを起こした時点で復帰するため、復帰直後に起こした変更は
-`ReadDirectoryChangesW` の発行前に落ちて取りこぼされる。この「監視が張られるまでの窓」を待ちで
-閉じるのが `wait_until_armed(timeout)` で、ワーカーは初回発行の成否を `Mutex<Option<bool>>` +
-`Condvar` へ一度だけ publish し、待ち側を起こす（#1155）。
-
-- 発行成功で `true`。以後に起こした変更は検知対象になる。
-- ハンドルのオープンの**初回試行**の失敗・`io_event` 生成失敗・発行失敗でも必ず `false` を publish する。
-  監視が立ち上がらなかったとき待ち側がタイムアウト満了まで固まらないため。
-- 再発行（2 回目以降のループ）では既に確定済みなので何もしない。
-- 確定した結果は覆らない。`false` 確定後に[オープンのリトライ](#23-ハンドルのオープンとリトライ)で
-  監視が立ち上がることはあり、その回復は外からはイベントが届き始めることとして現れる。
+- **A start that races between the request and the observation can occur.** If the worker is blocked inside `CreateFileW` at the time of the stop request,
+  or races with the timeout of the retry wait, the completion of the open and the issuing of the watch request
+  run before the stop is observed. The stop is also checked right after the open completes to avoid an unnecessary issue, but this is a reduction, not a guarantee,
+  and I/O that has already been issued is folded up by the loop's observation of the stop → `CancelIoEx`.
+- **`Drop` is not synchronized with an `on_change` callback in progress either.** A callback that has already started running may finish after `Drop`
+  returns, and a notification (`AppMessage::FsChanged`, etc.) may arrive (even in the synchronous-join days, notifications already posted and
+  not yet processed arrived in the same way). The receiver handles it by checking against the current state — because the presentation layer discards
+  the old `events` buffer along with it when it swaps the watcher, a delayed notification harmlessly comes to nothing.
+- **When the reaper thread cannot be created (resource exhaustion), the leak of one stop event is tolerated.** The worker has
+  already had the stop event fired, so it releases the directory / IO handles by itself and ends. Falling back to a synchronous join here would bring back
+  the UI stall above, so the leak is the option chosen.
 
 > [!NOTE]
-> 現在の利用先はファイル監視のテストのみ（`directory_watcher.rs` の #572 スモークテスト・#1214 の
-> 非同期性/リトライ回復テストと、`local_filesystem/tests.rs` の `as_watchable()` 経路 end-to-end）。
-> 以前は固定 200ms sleep で発行完了を仮定しており、高負荷時に #572 スモークは「検証条件が成立しない
-> まま緑」、end-to-end は「作成イベントを取りこぼして赤」になっていた（#1155）。
+> When the watched directory itself is deleted / renamed and `GetOverlappedResult` returns an error, the watcher thread leaves
+> the loop without reissuing the I/O. Reissuing would complete immediately with an error and starve `stop_event`, falling into a
+> tight loop that keeps accumulating `Overflow` (and the `join()` of the reaper thread would also block forever) (#572). The own deletion / rename is
+> detected by the [parent directory watch and the existence check timer](#3-lifecycle-and-re-attachment).
+
+### 2.5 The arming observation point
+
+`new()` returns at the point where it has started the worker thread, so a change made right after the return
+falls before `ReadDirectoryChangesW` is issued and is missed. What closes this "window until the watch is in place" by waiting is
+`wait_until_armed(timeout)`: the worker publishes the success or failure of the first issue exactly once to a `Mutex<Option<bool>>` +
+`Condvar` and wakes the waiter (#1155).
+
+- On a successful issue it is `true`. Changes made after that are subject to detection.
+- Even on a failure of the **first attempt** to open the handle, a failure to create `io_event`, or a failure to issue, it always publishes `false`.
+  This is so that the waiter does not stall until the timeout expires when the watch did not start.
+- On a reissue (the second and later iterations of the loop) nothing is done because it has already been settled.
+- A settled result is not overturned. After `false` is settled, the watch can still come up through the [open retry](#23-opening-the-handle-and-retrying),
+  and from the outside that recovery appears as events starting to arrive.
+
+> [!NOTE]
+> The only users at present are the file watch tests (the #572 smoke test in `directory_watcher.rs`, the asynchrony / retry recovery test of #1214,
+> and the end-to-end test of the `as_watchable()` route in `local_filesystem/tests.rs`).
+> Previously a fixed 200 ms sleep was used to assume that the issue had completed, and under heavy load the #572 smoke test was "green while the verification condition
+> did not hold", and the end-to-end test was "red from missing the creation event" (#1155).
 
 ---
 
-## 3. ライフサイクルと張り替え
+## 3. Lifecycle and re-attachment
 
-ナビゲーション時の張り替えは `window_state/dir_watcher_controller.rs` の
-`DirWatcherController::reattach_watcher()` が担う（#889 のコントローラー分割前は `PaneController` にあった）:
+The re-attachment on navigation is done by `DirWatcherController::reattach_watcher()` in `window_state/dir_watcher_controller.rs`
+(before the controller split of #889 it lived in `PaneController`):
 
-- `fs.as_watchable()` 経由で新しいパスへ監視を付け替える（旧監視は `None` 代入で自動 `Drop`）
-- **監視したいパスを [5. チューニング](#5-チューニング一時停止デバウンス閾値除外) で先に
-  潰す。** 一時停止中・除外パターン該当・項目数が閾値以上なら `None` に倒れ、非ローカル表示と
-  同じ経路で監視が外れる。潰すのは次の同一パスガードの**手前**で、既に張ってある監視も方針が
-  変わった時点で落ちる
-- 同一パスへの遷移では張り替えをスキップして無駄を避ける
-- 非ローカルパス（クラウド等）、および疑似 Physical パス（`onedrive-root://` 等、`is_absolute()==false`）では
-  監視を解除する。これらの自己削除は
-  [監視を持たない FS の自己削除](#411-監視を持たない-fs-の自己削除1310)が別経路で拾う
-- 表示フォルダー**自身**の削除/リネームは自分の監視では報告できないため、親ディレクトリにも監視を張る
-  （#552、`events = None` で「変化あり」通知のみ）。この通知は `handle_self_deletion()` による存在確認の
-  きっかけとして働く（差分適用がドレインするのは self-watcher 側の `events` 列だけで、親の通知そのものが
-  フル再列挙を起こすわけではない）。親が無いドライブルート等では親監視なしへフォールバックする
-- ペイン追加/削除時は `reattach_all_watchers()` が全ペインの監視先を index に対応させ直す
+- It switches the watch to the new path via `fs.as_watchable()` (the old watch is automatically `Drop`ped by assigning `None`)
+- **The paths it wants to watch are screened first by [5. Tuning](#5-tuning-pause-debounce-threshold-exclusion).**
+  If paused, matching an exclusion pattern, or having an item count at or above the threshold, it falls to `None`, and the watch is released through the same route as a
+  non-local display. The screening is done **before** the same-path guard below, so a watch that is already attached also drops the moment the policy
+  changes
+- Navigation to the same path skips the re-attachment to avoid waste
+- For non-local paths (cloud, etc.) and pseudo Physical paths (`onedrive-root://`, etc., `is_absolute()==false`), the
+  watch is released. The self-deletion of these is picked up by another route, the
+  [self-deletion on file systems without a watch](#411-self-deletion-on-file-systems-without-a-watch-1310)
+- The deletion / rename of the displayed folder **itself** cannot be reported by its own watch, so a watch is also attached to the parent directory
+  (#552, with `events = None`, a "something changed" notification only). This notification acts as the trigger for an existence check by `handle_self_deletion()`
+  (what the differential application drains is only the `events` sequence of the self-watcher, and the parent's notification by itself does not
+  cause a full re-listing). For a drive root and the like that has no parent, it falls back to having no parent watch
+- When a pane is added / removed, `reattach_all_watchers()` re-maps the watch targets of all panes to their index
 
 > [!NOTE]
-> リストビューの単一フォルダー監視に加え、ツリービューは展開中の各ノードごとに非再帰監視を張る
-> （`tree_controller.rs` の `reconcile_tree_watchers()`）。対象は「可視ツリー上にあり、かつ展開中」の
-> 実ローカルディレクトリで、折りたたみ・別ルート移動で不要になった監視は `Drop` で停止する。
+> In addition to the single-folder watch of the list view, the tree view attaches a non-recursive watch for each expanded node
+> (`reconcile_tree_watchers()` in `tree_controller.rs`). The targets are real local directories that are "on the visible tree and also expanded",
+> and watches that become unnecessary through collapsing or moving to another root are stopped with `Drop`.
 
 ---
 
-## 4. 変更検知から UI 更新まで
+## 4. From change detection to UI update
 
-### 4.1 通知経路
+### 4.1 Notification route
 
-全 `WM_APP` 通知は型付き `AppMessage` + 単一ディスパッチ `WM_APP_DISPATCH` へ集約されている（#685）。
-監視もこの経路に乗る。
+All `WM_APP` notifications are consolidated into a typed `AppMessage` plus the single dispatch `WM_APP_DISPATCH` (#685).
+The watch rides this route too.
 
 ```text
-監視ワーカースレッド（infrastructure）
-  ReadDirectoryChangesW で変更検知
-  → FsEvent に正規化（rename ペアリング込み）
-  → events バッファ（Arc<Mutex<Vec<FsEvent>>>）に push
-  → 150ms のデバウンス窓が満了したら on_change() を 1 回呼ぶ
+Watch worker thread (infrastructure)
+  Detects a change with ReadDirectoryChangesW
+  → normalizes into FsEvent (including rename pairing)
+  → pushes onto the events buffer (Arc<Mutex<Vec<FsEvent>>>)
+  → when the 150 ms debounce window expires, calls on_change() once
 
-on_change クロージャ（presentation: dir_watcher_controller.rs で生成）
+on_change closure (presentation: created in dir_watcher_controller.rs)
   → post_app_message(hwnd, AppMessage::FsChanged { pane_index })
-     ※ HWND は Send でないため isize でキャプチャして復元する
+     * HWND is not Send, so it is captured as an isize and restored
 
-UI スレッド（main_window/app_messages.rs の handle）
-  AppMessage::FsChanged { pane_index } を受信
-  → DirWatcherController::handle_self_deletion(...)  # 表示フォルダー自身の消失を確認
-  → 消えていなければ DirWatcherController::apply_fs_events(state, hwnd, pane_index)
-     # イベントをドレインし、stat が要る名前を背景スレッドへ渡すところまで
+UI thread (handle in main_window/app_messages.rs)
+  Receives AppMessage::FsChanged { pane_index }
+  → DirWatcherController::handle_self_deletion(...)  # checks the disappearance of the displayed folder itself
+  → if it has not disappeared, DirWatcherController::apply_fs_events(state, hwnd, pane_index)
+     # drains the events and goes as far as handing the names that need a stat to a background thread
 
-背景スレッド（nf-fs-event-stat）
-  → fs_event_stat::collect() でバッチまとめて get_item
+Background thread (nf-fs-event-stat)
+  → get_item for a whole batch with fs_event_stat::collect()
   → post_app_message(hwnd, AppMessage::FsEventsStatted { ... })
 
-UI スレッド
-  AppMessage::FsEventsStatted を受信
-  → DirWatcherController::handle_fs_events_statted(...)  # 差分適用（判定ロジックはここ）
+UI thread
+  Receives AppMessage::FsEventsStatted
+  → DirWatcherController::handle_fs_events_statted(...)  # applies the differences (the decision logic is here)
 ```
 
-大量の変更（一括コピー/削除など）はデバウンス（既定 150ms・設定で変更可、#1375）で 1 回の通知に
-まとめる。デバウンスは監視スレッド側のみに集約されている。
+A large number of changes (bulk copy / delete, etc.) are combined into one notification by the debounce (150 ms by default, changeable in the settings, #1375).
+The debounce is concentrated only on the watcher thread side.
 
-ツリービューの監視は同じ仕組みで `AppMessage::TreeFsChanged` を post し、`TreeController::handle_tree_fs_change()`
-が受ける。
+The tree view's watch posts `AppMessage::TreeFsChanged` by the same mechanism, and `TreeController::handle_tree_fs_change()`
+receives it.
 
-なお、親より上の階層が丸ごと削除された場合は監視自体が届かないため、存在確認タイマー（`WM_TIMER`）からも
-`DirWatcherController::check_panes_self_deletion()` を定期実行し、表示中フォルダーが消えていれば最寄りの
-存在する祖先へフォールバックナビする（#552）。
+Also, when a level above the parent is deleted wholesale, the watch itself does not get the notification, so
+`DirWatcherController::check_panes_self_deletion()` is also run periodically from the existence check timer (`WM_TIMER`), and if the displayed folder has disappeared,
+it navigates by falling back to the nearest existing ancestor (#552).
 
-畳み方は設定で 2 つから選ぶ（`watch.on_folder_gone`, #1991）。既定は上の祖先へのフォールバックで、
-`"close-tab"` ならそのフォルダーを表示していたタブを閉じる（`tab_ops::close_tabs` へ委譲）。**選ぶのは
-動詞だけで、判定は共有したまま**——詳しくは [4.1.2](#412-畳み方の選択1991)。
+What to do about it can be chosen from two by a setting (`watch.on_folder_gone`, #1991). The default is the fallback to the ancestor above, and
+`"close-tab"` closes the tab that was showing the folder (delegated to `tab_ops::close_tabs`). **What is chosen is only
+the verb, and the decision stays shared**—for details, see [4.1.2](#412-choosing-how-to-wrap-up-1991).
 
-### 4.1.1 監視を持たない FS の自己削除（#1310）
+### 4.1.1 Self-deletion on file systems without a watch (#1310)
 
-クラウド（SharePoint / OneDrive / Google Drive / Dropbox / Box）と接続型 FS（SFTP / FTP / WebDAV / S3 / Seafile）、
-アーカイブには監視が無く、上の 2 経路——親ディレクトリ監視も存在確認タイマーも——が働かない。
-（ZIP 書庫への書き込み後の一覧は、監視ではなくファイル操作ジョブの完了で全ペインを再列挙して反映する。）
-**判定と祖先探索は同じ経路（`AppMessage::FolderExistenceProbed`）を通し、起こし方だけを変えている。**
+Cloud (SharePoint / OneDrive / Google Drive / Dropbox / Box), connection file systems (SFTP / FTP / WebDAV / S3 / Seafile) and
+archives have no watch, so neither of the two routes above—the parent directory watch and the existence check timer—works.
+(The list after a write to a ZIP archive is reflected not by a watch but by re-listing all panes at the completion of the file operation job.)
+**The decision and the ancestor search go through the same route (`AppMessage::FolderExistenceProbed`), and only the trigger differs.**
 
-| | ローカル | 監視を持たない FS |
+| | Local | File systems without a watch |
 | --- | --- | --- |
-| 判定手段 | `path_presence()`（`GetFileAttributesW`） | `FileSystem::try_exists()`（#2164）。`Ok(false)` が「確かに無い」、`Err` は `presence_from_app_error()` で振り分け |
-| 起こす場所 | 1 秒周期の `WM_TIMER` | 列挙完了（`handle_list_dir_complete`）— 再列挙 (`Replace`) の成功時と、表示中パスの列挙が「確かに無い」で失敗したとき |
-| 「確かに無い」 | `ERROR_FILE_NOT_FOUND` / `ERROR_PATH_NOT_FOUND` / `ERROR_INVALID_NAME` / `ERROR_INVALID_DRIVE` | `try_exists` の `Ok(false)`。クラウド・接続型は `AppError::PathNotFound`（各 FS が HTTP 404 や `NoSuchFile` から落とす。Google Drive はごみ箱内の 200 + `trashed: true` も、#2165）を写したもの。書庫は provider の `exists`、`search://` は基底フォルダー、`tag://{id}` はタグ定義の不在（#2164） |
+| Means of decision | `path_presence()` (`GetFileAttributesW`) | `FileSystem::try_exists()` (#2164). `Ok(false)` is "definitely absent", and `Err` is sorted by `presence_from_app_error()` |
+| Where it is triggered | `WM_TIMER` with a 1-second period | The completion of the listing (`handle_list_dir_complete`) — on the success of a re-listing (`Replace`), and when the listing of the displayed path fails as "definitely absent" |
+| "Definitely absent" | `ERROR_FILE_NOT_FOUND` / `ERROR_PATH_NOT_FOUND` / `ERROR_INVALID_NAME` / `ERROR_INVALID_DRIVE` | `Ok(false)` of `try_exists`. For cloud and connection file systems, a mapping of `AppError::PathNotFound` (each FS derives it from an HTTP 404 or `NoSuchFile`. For Google Drive, also a 200 + `trashed: true` in the trash, #2165). For archives, the provider's `exists`; for `search://`, the base folder; for `tag://{id}`, the absence of the tag definition (#2164) |
 
-起こし方は FS の種類で分けているが、**右列の引き金（列挙の失敗が「確かに無い」だったとき）自体は FS で
-ゲートしていない**。ローカル FS も `AppError::PathNotFound` を返すようになったので（#1673。それ以前は
-HRESULT の比較を誤っていて `AppError::Io` ＝ `Unknown` にしか落ちず、この引き金は事実上ローカルでは
-引かれなかった）、上の `handle_self_deletion` が畳まなかった場合はローカルでもここへ来る。祖先探索が
-ドライブルート（`C:\`）に達すると `FindFirstFileW` はルートを検索できず `Unknown` になるので、そこで
-打ち切られる——ルートを `Missing` と読んで通り過ぎないよう、ローカル FS の `get_item` は
-`path.exists()` が真なら `PathNotFound` を名乗らない。
+The trigger is split by FS kind, but **the trigger in the right column (the listing failing as "definitely absent") itself is not gated
+by FS**. The local FS now also returns `AppError::PathNotFound` (#1673. Before that,
+the comparison of HRESULT was wrong and it fell only to `AppError::Io` = `Unknown`, so this trigger was effectively never
+pulled for local paths), so if `handle_self_deletion` above did not fold it up, a local path comes here as well. When the ancestor search
+reaches a drive root (`C:\`), `FindFirstFileW` cannot search the root and yields `Unknown`, so it
+stops there—and so that the root is not read as `Missing` and passed over, the local FS's `get_item` does not
+claim `PathNotFound` if `path.exists()` is true.
 
-周期タイマーに載せないのは、判定 1 回がサービスへの往復になるため。ペインの数だけ毎秒 API を叩くことに
-なり、クォータとレート制限を焼く。逆に列挙完了で起こせば、ファイル操作の完了（`refresh_ui_after_op` →
-全ペイン再列挙）と F5 が拾われ、通常のナビゲーション（`Push`/`Back`/`Forward`）では往復が増えない。
+The reason it is not put on the periodic timer is that one decision is a round trip to the service. It would hit the API every second for as many
+panes as there are, burning through the quota and rate limit. Conversely, triggering at the completion of the listing picks up the completion of a file operation (`refresh_ui_after_op` →
+re-listing of all panes) and F5, and ordinary navigation (`Push`/`Back`/`Forward`) adds no round trip.
 
-- **列挙の成功は「フォルダーが健在」の証明にならない。** Google Drive の列挙は `'{id}' in parents` という
-  クエリなので、**消えた親 ID でも 200 + 空リスト**が返る。削除済みフォルダーが「空のフォルダー」として
-  居座るのが Issue #1310 の実機症状で、判定には項目自身のメタデータ取得が要る。
-- **シェル名前空間に根ざす場所は確かめない。** ごみ箱等（`shell://`）と、それを基底にした検索結果（#1586）。`ShellFileSystem` の存在確認は COM を初期化したスレッドでしか成功せず、確認ワーカーは初期化していない。`search://` の `try_exists` は基底へ委譲するので、基底まで見て入口で除外する（`is_rooted_in_shell_namespace`、#2164）。
-- **判定不能では動かさない。** 認証切れ・通信断は `PathPresence::Unknown` ＝在る側。祖先を遡る途中で
-  `Unknown` に当たった場合も、そこで打ち切って何もしない（一時的な障害で階層を駆け上がらない）。
-- **祖先探索はサービスのルートで止まる。** ルート（`gdrive://root` 等）とセクション見出し（`cloud://`）は
-  config とデバイス列挙から決まるので確かめずに行き先にする。フラット ID 系（Google Drive / Box）でも
-  階層は `VirtualPath` の `segments` が持っているため、パスから祖先を導ける。
-- **書庫ルートも天井だが、確かめてから行く（#2174）。** 祖先はすべて表示中ペインの `fs` 1 つで確かめる
-  ので、探索はその FS の管轄を越えられない。`VirtualPath::parent()` が FS 境界を跨ぐのは書庫ルート
-  （`is_archive_root()`）の 1 か所——親は書庫ファイルの置き場所（物理フォルダー、ネストなら親書庫内の
-  フォルダー）で、書庫 FS の `try_exists` に渡すと provider が書庫内の内部パスとして探して「確かに無い」
-  と答え、探索がドライブルートまで駆け上がる。一方でサービスのルートと違って書庫ファイル自身は
-  ファイル操作で消えるので、確かめずに行き先にはしない。書庫ルートが `Present` ならそこへ、`Missing`
-  ならその上は確かめようがないので `Unknown` と同じ側に倒して何もしない。provider の「ルート（空パス）は
-  開かずに `Ok(true)`」（#1397 / #2127）は列挙側の契約であって、ここが到達しない根拠ではない。
-- 判定・祖先探索とも背景スレッド（`nf-folder-exists`）で走り、結果を受けた UI スレッドが確認中に
-  ペインが移動していないか canonical URL で照合してからフォールバックする。
-- **起こせなかった要求は落とさない。** 引換券（`folder_existence`）は `pane_index` だけをキーに
-  しているため、確認中に同じペインでタブが切り替わると、切替先の `Replace` 列挙（`switch_tab` が
-  `refresh_pane` を投入する）が確認を起こせない。周期タイマーを持つローカルは次の 1 秒で拾い直せる
-  が、監視を持たない FS には次の機会が無く**その場所は二度と確かめられない**。弾かれた要求は
-  `mark_pending` で覚えておき、引換券が空く唯一の UI スレッド地点（`handle_existence_probed`）で
-  拾い直す。今の場所を確かめた結果が届いたときは印を落とすだけにして、確認済みの場所へ無駄な
-  往復を投げない。
+- **The success of a listing is no proof that "the folder is alive".** The listing of Google Drive is a query of the form `'{id}' in parents`, so
+  **even a vanished parent ID returns 200 + an empty list**. A deleted folder lingering as an "empty folder" is the real-machine symptom of Issue #1310, and the decision needs
+  the retrieval of the item's own metadata.
+- **Places rooted in the shell namespace are not checked.** The Recycle Bin and the like (`shell://`) and the search results based on it (#1586). The existence check of `ShellFileSystem` succeeds only on a thread that has initialized COM, and the check worker does not initialize it. `try_exists` of `search://` delegates to the base, so the check looks as far as the base and excludes at the entrance (`is_rooted_in_shell_namespace`, #2164).
+- **Do not act on an undecidable result.** An expired authentication or a communication failure is `PathPresence::Unknown` = on the "present" side. If
+  `Unknown` is hit midway while going up the ancestors, it stops there and does nothing (it does not run up the hierarchy because of a transient failure).
+- **The ancestor search stops at the root of the service.** The root (`gdrive://root`, etc.) and the section heading (`cloud://`) are determined from
+  the config and the device enumeration, so they are made the destination without being checked. Even for flat-ID types (Google Drive / Box),
+  the hierarchy is held by the `segments` of `VirtualPath`, so the ancestors can be derived from the path.
+- **The archive root is also a ceiling, but it is checked before going there (#2174).** All the ancestors are checked with the single `fs` of the displayed pane,
+  so the search cannot go beyond the jurisdiction of that FS. The one place where `VirtualPath::parent()` crosses an FS boundary is the archive root
+  (`is_archive_root()`)—its parent is the location of the archive file (a physical folder, or for nesting a
+  folder inside the parent archive), and if that is passed to the `try_exists` of the archive FS, the provider looks for it as an internal path inside the archive and answers "definitely absent",
+  and the search runs all the way up to the drive root. On the other hand, unlike the root of a service, the archive file itself
+  is deleted by file operations, so it is not made a destination without being checked. If the archive root is `Present`, go there; if it is `Missing`,
+  there is no way to check above it, so it is put on the same side as `Unknown` and nothing is done. The provider's "the root (empty path) is
+  `Ok(true)` without opening" (#1397 / #2127) is a contract of the listing side, not a ground for this never being reached.
+- Both the decision and the ancestor search run on a background thread (`nf-folder-exists`), and the UI thread that receives the result
+  checks by canonical URL whether the pane moved during the check before falling back.
+- **A request that could not be triggered is not dropped.** The claim ticket (`folder_existence`) is keyed only by `pane_index`,
+  so if the tab is switched in the same pane during a check, the `Replace` listing of the switch destination (the `refresh_pane` that `switch_tab`
+  submits) cannot trigger a check. A local path with a periodic timer can pick it up again in the next second,
+  but a file system without a watch has no next chance, and **that place can never be checked again**. A request that was turned away is
+  remembered with `mark_pending` and picked up again at the one UI-thread point where the claim ticket becomes free (`handle_existence_probed`).
+  When the result of checking the present place arrives, only the mark is cleared, so as not to throw a wasted
+  round trip at an already-checked place.
 
-### 4.1.2 畳み方の選択（#1991）
+### 4.1.2 Choosing how to wrap up (#1991)
 
-「消えている」と判定されたペインをどうするかは `DirWatcherController::apply_fallback()` 1 か所が持つ。
-ローカル / 非ローカル、監視あり（周期タイマー）/ 監視なし（列挙後の 1 回）の 4 経路がすべてここへ入るので、
-動作を足しても経路ごとの食い違いが生じない。
+What to do with a pane judged "vanished" is held in one place, `DirWatcherController::apply_fallback()`.
+All four routes—local / non-local, with a watch (periodic timer) / without a watch (once after the listing)—enter here, so
+adding behavior produces no discrepancy between routes.
 
-| `watch.on_folder_gone` | 動作 |
+| `watch.on_folder_gone` | Behavior |
 | --- | --- |
-| 未設定・`"ancestor"`・未知の値（既定） | 最寄りの存在する祖先へフォールバックナビする（#552 からの現行挙動） |
-| `"close-tab"` | そのフォルダーを表示していたタブを閉じる（#1991） |
+| Unset, `"ancestor"`, or an unknown value (default) | Falls back by navigating to the nearest existing ancestor (the current behavior since #552) |
+| `"close-tab"` | Closes the tab that was showing the folder (#1991) |
 
-- **設定が差し替えるのは動詞だけで、「いつ畳むか」は変わらない。** `PathPresence::Missing` だけを消滅と
-  みなす・自動更新の一時停止中は動かない・列挙が進行中なら見送る・祖先が全滅なら何もしない——この 4 つは
-  どちらを選んでも共有する。
-- **閉じるのは祖先が求まったときだけ。** 「消えた」の判定より後ろ、祖先探索の**後**に置いてあるので、
-  リムーバブルの取り外しやマップ解除（#661）ではフォールバック先ごと消えて「何もしない」に落ちる。
-  一時的な不在と恒久的な削除の線引きを、閉じる側で作り直さずに済ませるための順序。
-- **最後の 1 枚は閉じない。** `close_tabs` が「全部を指定されたら何もしない」（`Pane::remove_tab` と同じ
-  規則）で拒むので `false` が返り、既定と同じく祖先へ移る。落とし先が枚数で変わる形にはしない。
-- **閉じる後始末は `tab_ops::close_tabs` へ委譲する。** ホームとの入れ替え・再列挙・監視の張り替え・
-  Panel 通知・フォーカス復元・レイアウトは #1428 でそこへ 1 本化してあり、ここで書き直すと片方だけ落とす。
-- 設定は畳むたびに `ConfigStore::load()` で読み直す。ここは「確かに消えている」と分かったときにしか通らない
-  稀な経路なので、TOML の解析を挟んでも体感に出ない（設定ダイアログで変えた直後の 1 回目から効く）。
-- 閉じたことはトーストで知らせる。名前は `display_safe`（#1987）を通す。
+- **What the setting swaps is only the verb; "when to wrap up" does not change.** Treating only `PathPresence::Missing` as a disappearance,
+  not acting while automatic refresh is paused, deferring while a listing is in progress, and doing nothing if all the ancestors are gone—these four
+  are shared whichever is chosen.
+- **It closes only when an ancestor was found.** It is placed after the "vanished" decision and **after** the ancestor search,
+  so on a removable drive being ejected or a mapping being released (#661) the fallback destination vanishes too and it falls to "do nothing".
+  This order spares the closing side from rebuilding the line between a transient absence and a permanent deletion.
+- **The last remaining tab is not closed.** `close_tabs` refuses with "do nothing if all of them are specified" (the same
+  rule as `Pane::remove_tab`), so `false` is returned and it moves to the ancestor as the default does. The landing place is not made to vary with the tab count.
+- **The cleanup of closing is delegated to `tab_ops::close_tabs`.** The swap with Home, the re-listing, the re-attachment of watches,
+  the Panel notification, the focus restoration and the layout were unified into one there in #1428, and rewriting them here would drop one side.
+- The setting is re-read with `ConfigStore::load()` at every wrap-up. This is a rare route that is passed only when it is known "for certain that it has vanished",
+  so including a TOML parse is not noticeable (it takes effect from the first time right after changing it in the settings dialog).
+- The closing is announced with a toast. The name goes through `display_safe` (#1987).
 
-### 4.2 差分適用
+### 4.2 Applying differences
 
-`apply_fs_events()`（`dir_watcher_controller.rs`）は溜まった `FsEvent` をドレインし、種別ごとに `ListDiff` へ
-変換してリストモデル（一覧の唯一の保持先, #625）と `roles_updater` に適用する:
+`apply_fs_events()` (`dir_watcher_controller.rs`) drains the accumulated `FsEvent`s, converts each kind into a `ListDiff`, and applies it to the list model
+(the sole holder of the list, #625) and to `roles_updater`:
 
-| FsEvent | 処理 |
+| FsEvent | Handling |
 | --- | --- |
-| `Added(name)` | stat 結果から `ListDiff::Insert` |
-| `Removed(name)` | `ListDiff::Remove`（stat 不要） |
-| `Modified(name)` | stat 結果から `ListDiff::Update` |
-| `Renamed { old, new }` | 新名の stat 結果から `ListDiff::Rename` |
-| `Overflow` | 情報欠落のためフォルダーをフル再列挙してフォールバック（stat 不要） |
+| `Added(name)` | `ListDiff::Insert` from the stat result |
+| `Removed(name)` | `ListDiff::Remove` (no stat needed) |
+| `Modified(name)` | `ListDiff::Update` from the stat result |
+| `Renamed { old, new }` | `ListDiff::Rename` from the stat result of the new name |
+| `Overflow` | Information is missing, so it falls back to fully re-listing the folder (no stat needed) |
 
-**フォルダーサイズの永続キャッシュ（#1415）も、ここと同じ入口で無効化する。** `apply_fs_events` は
-バッチの対象——監視先自身と祖先、イベントが指す子（配下ごと。リネームは旧名・新名の両方）、`Overflow`
-なら監視先の配下すべて——のキャッシュを、イベントをドレインした直後——stat や表示中のフォルダーとの照合より前——に済ませる
-（フル再列挙へ倒す経路でも、変わった場所自体は分かっているため）。イベントの名前は監視先からの相対なので、基点は表示中の
-フォルダーではなく監視先（`dir_watcher_controller.rs` の `invalidate_folder_size_cache_for_events`）。
+**The persistent cache of folder sizes (#1415) is also invalidated at the same entrance as this.** `apply_fs_events` invalidates the cache of
+the targets of the batch—the watched folder itself and its ancestors, the children the events point to (with everything beneath them; for a rename, both the old name and the new name), and
+for `Overflow`, everything beneath the watched folder—right after draining the events, before the stat and before the check against the displayed folder
+(even on the route that falls to a full re-listing, because the places that changed are known). The names in the events are relative to the watched folder, so the base is
+not the displayed folder but the watched folder (`invalidate_folder_size_cache_for_events` in `dir_watcher_controller.rs`).
 
-新規に可視となったアイテムにはロール（アイコン等）解決ジョブを投入する。stat 失敗や監視先とアクティブタブの
-不一致もフル再列挙へフォールバックする。フォールバック時、フォーカス中アイテムがそのバッチでリネームされて
-いれば新名を渡して選択を追従させる（#546）。
+A role (icon, etc.) resolution job is submitted for newly visible items. A stat failure, or a mismatch between the watched folder and the active tab, also
+falls back to a full re-listing. On a fallback, if the focused item was renamed in that batch,
+the new name is passed so that the selection follows it (#546).
 
-列挙ジョブが進行中（in-flight）の場合は、イベントを**ドレインせず監視バッファに残したまま**適用を見送る
-（#533）。ストリーミング中のモデルは未ソートで、ソート済みを前提とする差分適用が不変条件を破るため。列挙完了時
-（`handle_list_dir_complete`）に本関数が再度呼ばれ、保留分が取りこぼしなく反映される。
+If a listing job is in progress (in-flight), the application is deferred **with the events left in the watch buffer, not drained**
+(#533). The model during streaming is unsorted, and a differential application that presupposes a sorted model would break the invariant. When the listing completes
+(`handle_list_dir_complete`), this function is called again and the held events are reflected without being missed.
 
-### 4.3 per-item stat は背景スレッドで（#1206）
+### 4.3 Per-item stat on a background thread (#1206)
 
-`FsEvent` は基底名しか運ばないため、差分を組むには 1 件ごとに `get_item` が要る（一覧はソートキーになる
-サイズ/更新日時、ツリーは「ディレクトリか」）。この `get_item` はローカル FS では `FindFirstFileW` で、
-マップネットワークドライブでは実測 **12〜20 秒**ブロックする（通常 0.1〜0.3ms）。同一ループ内で直後に呼んだ
-`std::fs::metadata` は 1.9〜2.5ms なので、API 固有ではなく「キャッシュに乗っていない最初のメタデータ往復が
-数十秒かかり、先に走った API がコストを丸ごと被る」現象（#1198 の `Path::exists()` と同じ根っこ）。
+`FsEvent` carries only the base name, so building a difference requires a `get_item` for each item (for the list, the
+size / modification time that become sort keys; for the tree, "is it a directory"). On the local FS this `get_item` is `FindFirstFileW`, and
+on a mapped network drive it was measured blocking for **12 to 20 seconds** (normally 0.1 to 0.3 ms). The `std::fs::metadata` called right after it in the same loop takes 1.9 to 2.5 ms, so
+this is not specific to an API but the phenomenon that "the first metadata round trip not in the cache takes
+tens of seconds, and the API that happens to run first bears the entire cost" (the same root as `Path::exists()` in #1198).
 
-そこで **UI スレッドはドレインまでで、stat は背景スレッドへ出す**（`window_state/fs_event_stat.rs`）。
-判定ロジックそのものは UI スレッドのまま（結果表を引くだけ）なので、フォールバックの条件は変わらない。
+So **the UI thread goes only as far as the drain, and the stat goes out to a background thread** (`window_state/fs_event_stat.rs`).
+The decision logic itself stays on the UI thread (it only looks things up in the result table), so the conditions for the fallback do not change.
 
-- **stat 中はドレインしない。** 待っている間に届いた後続イベントが先に適用されると順序が入れ替わる
-  （`Added(a)` の stat 待ちを `Removed(a)` が追い越すと、消えたはずの行が残る）。イベントは監視バッファに
-  残したままにし、結果の適用後に改めて処理する。印は一覧がペインごと 1 本・ツリーが 1 本。
-- **その印（引換券）は結果メッセージで運び、UI スレッドが差分適用を終えてから落とす。** ワーカー側で
-  落とすと、落としてから投函するまでの隙間に UI スレッドが次のバッチの stat を起こせてしまい、そちらが
-  先に完了・投函されると結局順序が入れ替わる。引換券は `Drop` で印が下りるので、スレッドを起こせなかった
-  ときも投函が失敗したとき（ウィンドウ消滅）も下ろし損ねない。
-- **stat が 1 件も要らないバッチ**（削除のみ・ツリーの `Modified` のみなど）はファイルシステムに触らないので
-  その場で適用する。
-- **結果は照合してから当てる。** 一覧は「別の列挙が進行中でないか」「同じタブか」「同じフォルダーを表示し、
-  同じ監視先が張られているか」に加え、**ドレイン時点のモデル世代（`Tab::sort_generation`）が変わっていないか**
-  を確認し、食い違えば結果ごと捨てる。ツリーも同じく、親ノードの在否・展開/ロード済みに加えて
-  **子ノードの取り付け世代**を照合する。ツリーの世代は**親ディレクトリごと**に持ち
-  （`TreeViewState::population_generations`）、落とすのは差し替わった親のバッチだけにする。
-  ツリー全体で 1 個にすると、無関係なノードの展開完了で全バッチが道連れになり、ドレイン済みで
-  もう watcher に残っていないイベントが失われる（追加の通知が来なければ二度と反映されない）。
-  世代の値は**単調なトークン**を配る（`population_clock`）。監視を外れた親のエントリは
-  `reconcile_tree_watchers` が落とすので、親ごとに 1 から数え直すと「stat 中に畳む → エントリ消滅
-  → 再展開で 1 から」で元の値へ戻り、**まさに検出したかった畳んで再展開のケース**を取り逃がす。
-  場所や `view_id` だけでは足りない: 同じタブで `A → B → A` と往復する、同一フォルダーを refresh する、
-  ツリーノードを畳んで再展開する — いずれも場所も識別子も元に戻るのに、間に挟まった列挙の結果は
-  権威的（stat 後に消えたファイルも織り込み済み）になっている。そこへ古い `FileItem` を当てると
-  **存在しない行やノードが復活し、逆に古い `Removed` は生き残っている項目を消す**（PR#1213 レビュー指摘）。
-  捨てた分の外部変更は次の通知・再列挙で拾い直す。取りこぼしより捏造/消失のほうが害が大きい。
-- **新規作成物のその場編集**（#884）は stat 待ちの間は始めない。差分適用はインライン編集を畳むため、
-  列挙完了の時点で始めても遅れて届く差分に踏み潰される。`handle_fs_events_statted` が差分適用の**後**に
-  呼び直す。
+- **Do not drain while a stat is in progress.** If a later event that arrives during the wait were applied first, the order would be swapped
+  (if `Removed(a)` overtakes a wait for the stat of `Added(a)`, a row that should have disappeared remains). The events are
+  left in the watch buffer and processed again after the result is applied. There is one mark per pane for the list and one for the tree.
+- **That mark (the claim ticket) is carried in the result message and the UI thread drops it after finishing the differential application.** If the worker
+  dropped it, in the gap between dropping it and posting, the UI thread could start the stat of the next batch, and if that one
+  completed and was posted first, the order would be swapped after all. The claim ticket lowers its mark on `Drop`, so it is not left up
+  when the thread could not be started or when the post fails (the window has disappeared).
+- **A batch that needs no stat at all** (deletions only, only the tree's `Modified`, etc.) does not touch the file system, so
+  it is applied on the spot.
+- **The result is checked before it is applied.** For the list, in addition to "is no other listing in progress", "is it the same tab", and "is it showing the same folder
+  with the same watch target attached", it checks **whether the model generation at drain time (`Tab::sort_generation`) is unchanged**,
+  and if they disagree the result is discarded as a whole. The tree is the same: in addition to the presence of the parent node and whether it is expanded / loaded, it matches
+  **the attachment generation of the child nodes**. The tree's generation is held **per parent directory**
+  (`TreeViewState::population_generations`), and only the batches of the parent that was replaced are dropped.
+  If there were one for the whole tree, the completion of an unrelated node's expansion would take every batch down with it, and events that have been drained and
+  are no longer in the watcher would be lost (they would never be reflected unless another notification came).
+  The value of the generation is handed out as a **monotonic token** (`population_clock`). The entry of a parent that left the watch is
+  dropped by `reconcile_tree_watchers`, so if counting were restarted from 1 for each parent, "fold during the stat → the entry disappears
+  → re-expand from 1" would return to the original value, and **the very case we wanted to detect, fold and re-expand,** would be missed.
+  The location or the `view_id` alone is not enough: going back and forth `A → B → A` in the same tab, refreshing the same folder, and
+  collapsing and re-expanding a tree node—in every one of these the location and the identifier return to the original, yet the result of the listing in between
+  is authoritative (it already accounts for files that disappeared after the stat). Applying an old `FileItem` to it
+  **resurrects rows and nodes that do not exist, and conversely an old `Removed` deletes an item that is alive** (pointed out in the review of PR#1213).
+  The external changes that were discarded are picked up again by the next notification or re-listing. Fabrication / loss does more harm than missing an event.
+- **Starting in-place editing of a newly created item** (#884) is not done while waiting for a stat. The differential application collapses inline editing,
+  so even starting it at the completion of the listing would be trampled by a difference that arrives late. `handle_fs_events_statted` calls it again **after** the
+  differential application.
 
-### 4.4 検索結果一覧の追従（#2250）
+### 4.4 Following the search result list (#2250)
 
-`search://` の一覧は表示フォルダーを持たない（`as_physical_path` が `None`）ので、上の監視には
-乗らない。代わりに**起点ごとの再帰監視**（`WatchableFileSystem::watch_subtree`、
-`bWatchSubtree=TRUE`）を張り、変わったパスだけを検索条件で再照合して足し引きする——丸ごとの
-再走査はしない。
+The list of `search://` has no displayed folder (`as_physical_path` is `None`), so it does not
+ride the watch above. Instead it attaches a **recursive watch per origin** (`WatchableFileSystem::watch_subtree`,
+`bWatchSubtree=TRUE`), and re-matches only the changed paths against the search condition to add and remove—it does not
+re-scan the whole.
 
-| 段 | 担い手 |
+| Step | Responsible |
 | --- | --- |
-| 張る/外す | `DirWatcherController::reattach_search_watcher`（`reattach_watcher` の末尾。入口は一覧と共有） |
-| 起点と再照合 | `FileSystem::as_live_search()` → `LiveSearchFileSystem::{watch_roots, rematch}`（`SearchFileSystem` が実装） |
-| 受け口 | `FsChanged` → `apply_fs_events`（in-flight ガードと引換券を共用）→ `apply_search_fs_events` |
-| 再照合 | 背景スレッド `nf-search-rematch` → `AppMessage::SearchEventsRematched` |
-| 適用 | `search_batch_is_current` → `apply_search_changes`（`ListDiff::{UpsertPath, RemovePath}`） |
+| Attach / detach | `DirWatcherController::reattach_search_watcher` (at the end of `reattach_watcher`. The entrance is shared with the list) |
+| Origin and re-matching | `FileSystem::as_live_search()` → `LiveSearchFileSystem::{watch_roots, rematch}` (implemented by `SearchFileSystem`) |
+| Receiver | `FsChanged` → `apply_fs_events` (shares the in-flight guard and the claim ticket) → `apply_search_fs_events` |
+| Re-matching | Background thread `nf-search-rematch` → `AppMessage::SearchEventsRematched` |
+| Application | `search_batch_is_current` → `apply_search_changes` (`ListDiff::{UpsertPath, RemovePath}`) |
 
-- **対象はローカル起点を走査・索引で追う検索だけ。** サーバーサイド検索（クラウド・ごみ箱基点）は
-  再照合が API 往復になるため対象外。**空フォルダー条件（`empty:folders`）も対象外**——「最外殻の
-  空フォルダー」はファイル 1 つの増減で祖先のどこが該当するかが変わり、差分では組めない。
-  再列挙に倒すと忙しいツリーで再走査が続くので、F5 のままにしてある。
-- **再帰監視のイベント名は起点からの相対パス**（`a\b.txt`）。別サブフォルダーへの移動は
-  `Renamed` ではなく `Removed` + `Added` で届く（実測。`RENAMED_OLD/NEW` は同一フォルダー内の
-  改名だけ）。受信バッファは 64 KiB（非再帰は 4 KiB。ネットワーク共有越しは 64 KiB が上限）。
-- **変換規則**（`rematch`）: 削除 → そのパスと配下の行を除く（stat しない）／追加・改名後・更新 →
-  stat して条件（名前・種類・日時・タグ・`exclude:`・`content:`）で再照合し、合えば足し・合わなければ
-  除く。**追加されたフォルダーだけ配下を走査する**——外から持ち込んだフォルダーは配下のイベントが
-  来ない。更新（Modified）では降りない（配下の変更でもフォルダーに Modified が来るため）。所在
-  （`relative_dir`）は走査（`walk`）と同じ導出で組む。
-- **差分は名前でなくパスで当てる。** 検索結果には同名の行が並ぶ（`a\x.txt` と `b\x.txt`）ので、
-  #548 の名前キーの `ListDiff` をそのまま使うと別の行を消す。**同一かどうかは Windows のパス
-  同一性（`path_identity::same_path`、大文字小文字非区別）で決める**——Everything 経路の行は
-  ディスク上の綴り、監視イベントは利用者が打った起点の綴りで届く（`in:C:\foo` と実体 `C:\Foo`）。
-  全行を `same_path` で走査すると大きな一覧で UI スレッドを止めるので、モデルが初めて引かれた
-  ときに作るパス索引（`FileItemModel` の `path_index`）で候補を絞る。索引の鍵は大文字小文字を
-  持ちうる文字をすべて埋め草に潰したもので、同一のパスは必ず同じ鍵になる（大文字へ畳んだ列を
-  鍵にしないのは `path_identity` の方針：大文字化 API の一致はファイル名の同一性の保証でない）。
-- **配下ごとの除去はまとめて 1 回の走査で引く**（`paths_under_any`。行の祖先を集合で引く）。
-  フォルダーを消すと配下 1 件ごとに `Removed` が来るので、1 件ずつ全行を走査すると
-  「件数 × 行数」になる。
-- **Overflow・再照合の失敗・大きすぎるバッチ（512 件超）は全体を再列挙する**（その検索の再走査
-  になる）。1 件ずつの差分適用は UI スレッドで件数に比例する固定費を払うので、大きなバッチは
-  背景で逐次表示される再列挙のほうが軽い。
-- **再照合は取り消せる。** `ActiveSearchWatch` は外れる（張り替え・解除・ペイン削除）と `Drop` で
-  取り消し印を立てる。再照合は同じペインの差分適用の引換券（`StatKey::List`）を握っているので、
-  取り消さないと、ペインが通常のフォルダーへ移っても移動先の自動更新が止まる。
-- **止まった監視は張り直す。** 起点フォルダーが消えると監視は黙って終わる（#572）。表示フォルダー
-  ならペインが祖先へ移るが、検索の起点にその仕組みは無いので、張り替えの判定が
-  `DirectoryWatch::is_alive` を見る（F5 で張り直され、起点が戻るまでオープンを再試行する）。
-- **#1375 の方針**: 一時停止中は張らない。除外パスは起点にも、起点配下のイベントにも効かせる
-  （起点が `C:\` でも、除外した騒がしい場所の変更は再照合へ回さない）。**項目数の閾値は適用しない**
-  ——再帰監視の負荷は結果件数ではなく起点配下の規模で決まり、それは走査しないと分からない
-  （ツリーと同じ「分からないときは張る」）。
-- **タグの付け外しは追従しない**（FS イベントが来ない）。`tag:` 条件の一覧は F5 で取り直す。
+- **The targets are only searches that follow a local origin by scanning or by an index.** A server-side search (cloud, Recycle Bin origin) is
+  excluded because re-matching would be an API round trip. **The empty-folder condition (`empty:folders`) is also excluded**—which ancestor counts as an "outermost
+  empty folder" changes with the increase or decrease of a single file, and cannot be built from differences.
+  Falling to a re-listing would keep re-scanning on a busy tree, so it is left as F5.
+- **The event names of a recursive watch are paths relative to the origin** (`a\b.txt`). A move to a different subfolder arrives not as
+  `Renamed` but as `Removed` + `Added` (measured. `RENAMED_OLD/NEW` come only for a rename within the same folder). The receive buffer is 64 KiB
+  (4 KiB for non-recursive. Over a network share 64 KiB is the upper limit).
+- **Conversion rules** (`rematch`): deletion → remove the rows of that path and beneath it (no stat) / addition, after a rename, update →
+  stat, re-match against the condition (name, kind, date and time, tag, `exclude:`, `content:`), and add if it matches, remove if it does not.
+  **Only an added folder is scanned beneath**—for a folder brought in from outside, no events for its contents
+  arrive. An update (Modified) does not descend (a change beneath also sends Modified to the folder). The location
+  (`relative_dir`) is built by the same derivation as the scan (`walk`).
+- **Differences are applied by path, not by name.** Rows with the same name line up in search results (`a\x.txt` and `b\x.txt`), so
+  using the name-keyed `ListDiff` of #548 as it is would delete a different row. **Whether they are the same is decided by Windows path
+  identity (`path_identity::same_path`, case-insensitive)**—rows from the Everything route arrive
+  with the on-disk spelling, and watch events with the spelling of the origin the user typed (`in:C:\foo` and the actual `C:\Foo`).
+  Scanning all rows with `same_path` would stall the UI thread on a large list, so candidates are narrowed with the path index
+  (`path_index` of `FileItemModel`) built when the model is first queried. The index key collapses every character that can
+  have a case into a filler, so the same path always gets the same key (the key is not a sequence folded to uppercase because of the policy of `path_identity`:
+  a match under an uppercasing API is no guarantee of file-name identity).
+- **Removal of everything beneath is drawn in one scan** (`paths_under_any`. The ancestors of a row are looked up in a set).
+  Deleting a folder sends a `Removed` for each item beneath it, so scanning all rows one item at a time
+  would cost "item count × row count".
+- **Overflow, a re-matching failure, and an oversized batch (more than 512 items) re-list the whole** (which re-scans that search).
+  Applying differences one at a time costs a fixed amount proportional to the item count on the UI thread, so for a large batch a re-listing that is displayed progressively
+  in the background is lighter.
+- **Re-matching can be canceled.** `ActiveSearchWatch` sets a cancel mark with `Drop` when it is detached (re-attachment, release, pane deletion). Re-matching holds the
+  claim ticket (`StatKey::List`) for the same pane's differential application, so
+  without canceling it, the automatic refresh of the destination would stop even if the pane moved to an ordinary folder.
+- **A stopped watch is re-attached.** When the origin folder disappears, the watch ends silently (#572). For the displayed folder
+  the pane moves to an ancestor, but the origin of a search has no such mechanism, so the re-attachment decision looks at
+  `DirectoryWatch::is_alive` (it is re-attached by F5, and retries the open until the origin returns).
+- **The policy of #1375**: do not attach while paused. Excluded paths apply to both the origin and the events beneath the origin
+  (even if the origin is `C:\`, changes in an excluded noisy place are not sent to re-matching). **The item count threshold is not applied**
+  —the load of a recursive watch is decided not by the number of results but by the scale beneath the origin, which cannot be known without scanning
+  (the same "attach when unknown" as the tree).
+- **Tag attach / detach is not followed** (no FS event comes). The list of a `tag:` condition is fetched again with F5.
 
 ---
 
-## 5. チューニング（一時停止・デバウンス・閾値・除外）
+## 5. Tuning (pause, debounce, threshold, exclusion)
 
-「いつ監視を張るか」と「どれくらいまとめるか」は、装着の手前で 1 か所に集めて決める（#1375）。判定を
-使うのは一覧（`DirWatcherController::reattach_watcher`）とツリー
-（`TreeController::desired_tree_watch_paths`）の 2 つだけで、装着の**入口**（ナビゲーション・
-タブ切替・ペイン増減・展開/折りたたみ）がいくつあってもガードはこの 2 か所に閉じる
-——入口ごとに書くと入口を足すたびに再発する（#1274）。
+"When to attach a watch" and "how much to combine" are decided in one place before the attachment (#1375). The decision is
+used by only two: the list (`DirWatcherController::reattach_watcher`) and the tree
+(`TreeController::desired_tree_watch_paths`), and however many **entrances** to attachment there are (navigation,
+tab switching, pane addition / removal, expanding / collapsing), the guard stays closed in these two places
+—writing it per entrance makes it recur every time an entrance is added (#1274).
 
-| | 保持先 | 効く先 |
+| | Held by | Applies to |
 | --- | --- | --- |
-| 一時停止 | `WatchState`（セッション限り・保存しない） | 一覧・親・ツリーの全監視 ＋ 存在確認タイマー |
-| 取り外し中のドライブ | `removable_drives`（プロセス全体で共有、#1495） | `WatchState::allows` が配下の監視を外す |
-| デバウンス窓 | `WatchTuning`（`[watch] debounce_ms`） | 監視スレッド（生成時に渡し切り） |
-| 項目数の閾値 | `WatchTuning`（`[watch] max_items`） | 一覧のみ（検索結果の追従には効かない、4.4） |
-| 除外パターン | `WatchTuning`（`[watch] excludes`） | 一覧・親・ツリーの全監視 |
+| Pause | `WatchState` (this session only, not saved) | All watches of the list, parent and tree + the existence check timer |
+| Drives being ejected | `removable_drives` (shared by the whole process, #1495) | `WatchState::allows` drops the watches beneath them |
+| Debounce window | `WatchTuning` (`[watch] debounce_ms`) | The watcher thread (handed over completely at creation) |
+| Item count threshold | `WatchTuning` (`[watch] max_items`) | The list only (does not apply to following search results, 4.4) |
+| Exclusion patterns | `WatchTuning` (`[watch] excludes`) | All watches of the list, parent and tree |
 
-- **設定の解決は `application::watch_tuning::WatchTuning` が単独で持つ**（既定値・クランプ・
-  除外パターンの正規表現コンパイル）。設定を配るのではなく**解決器を配る**ので、監視を張るたびに
-  設定を読み直す経路が生まれない。設定値の入出力は
-  [configuration.md 1.14](../specs/operations/configuration.md#114-自動更新watch)。
-- **一時停止は存在確認タイマー（#552 / #1198）も止める。** 監視だけ止めてあの確認を回し続けると、
-  止めているつもりのペインが**勝手に祖先へ移動する**（確認は消えていれば遷移まで行う）。
-  判定は `panes_to_probe` という純粋関数へ分けてある——確認は背景スレッドへ出て即座に終わりうる
-  ので、「ワーカーが起きたか」を後から観測するテストは速いマシンでだけ緑になる。
-- **再開では取り込み直す。** 張り直すだけでは、停止中に起きた作成/削除はイベントが二度と来ない
-  ため一覧もツリーも古いまま残る。全ペインを再列挙し、監視対象と同じツリーノードの子を
-  取り直す（`TreeController::reload_watched_nodes`）。
-- **停止の“前”に走り出した完了は捨てる。** 停止した瞬間に監視も確認も止まるが、投函済みの
-  `FsChanged` はキューに残り、存在確認はネットワークドライブで数十秒かかりうる（#1198 の実測
-  47.6s）。着地した結果をそのまま処理すると、**「停止中」と出したあとでペインが祖先へ勝手に
-  移動する**。塞ぐのはペインを動かす 2 経路（`handle_self_deletion` /
-  `handle_existence_probed`）で、どちらも「捨てて再開時の resync に委ねる」。
-  差分適用（`FsEventsStatted` / `TreeFsEventsStatted`）は**既存の現在性チェックで落ちる**——
-  一覧は `statted_batch_is_current` が「同じ監視先が張られているか」を見ており停止で外れ、
-  ツリーは子取り付け世代が監視と一緒に落ちるため世代照合で外れる（この性質に依存している
-  ことはテストで固定してある）。
-- **項目数の閾値が効くのは一覧だけ。** ツリーのノードはそのフォルダーの項目数を知らず
-  （子として読んだサブフォルダーの数は別物）、数え直すには閾値が避けようとしているディレクトリ
-  走査が要る。`WatchTuning::allows` へは「分からない」（`None`）を渡し、**分からないときは張る**
-  側へ倒す。
-- **判定は同一パスガードの手前で行う。** 後ろに置くと、開いたときは少なかったフォルダーが増え
-  続けても監視されたままになる（閾値が効くのは「超えた状態で開き直したとき」だけ、という穴）。
-- **設定変更では全監視を落として張り直す。** デバウンス窓は生成時に渡し切り、除外・閾値も装着時に
-  しか見ないため、同一パスガードに阻まれて反映されない。
-- **取り外し中のドライブ配下も張らない（#1495）。** `WatchState::allows` は一時停止の次に
-  `removable_drives::is_ejecting_path` を見て、取り外し中のドライブ配下を外す——NextFiler 自身の
-  監視ハンドルが取り外しを拒否させる（veto する）ため。取り外し中の文字はプロセス全体で
-  1 つの状態なので、要求した窓以外の窓へは `AppMessage::ReapplyWatchPolicy { resync }` を配って
-  全監視を張り直させる（ネットワークドライブの切断 #1378 も同じ印で放す）。取り外しが失敗して除外を
-  戻すとき（`resync = true`）は、外していた間の変更が届いていないので、自動更新の再開と同じく
-  一覧の再列挙とツリーの再取得で取り込み直す。
+- **The resolution of settings is held solely by `application::watch_tuning::WatchTuning`** (default values, clamping,
+  regular-expression compilation of the exclusion patterns). What is distributed is not the settings but **the resolver**, so no route arises
+  that re-reads the settings every time a watch is attached. For the input and output of the setting values, see
+  [configuration.md](../specs/operations/configuration.md) (section 1.14, "Automatic refresh (watch)").
+- **A pause also stops the existence check timer (#552 / #1198).** If only the watch were stopped while that check kept running, a pane that you meant to have stopped
+  would **move to an ancestor on its own** (the check goes as far as navigating if the folder has disappeared).
+  The decision is separated into the pure function `panes_to_probe`—the check goes out to a background thread and can finish instantly,
+  so a test that observes afterward "whether the worker woke up" is green only on a fast machine.
+- **On resume, the state is taken in again.** Merely re-attaching leaves the list and the tree stale, because for a creation / deletion that occurred during the pause
+  no event will ever come. All panes are re-listed, and the children of the same tree nodes as the watch targets are
+  fetched again (`TreeController::reload_watched_nodes`).
+- **Completions that started running "before" the pause are discarded.** The moment of the pause, the watch and the check stop, but a posted
+  `FsChanged` remains in the queue, and an existence check can take tens of seconds on a network drive (the measured
+  47.6 s of #1198). If the result that landed were processed as it is, **the pane would move to an ancestor on its own after "Paused" was shown**.
+  What blocks it are the two routes that move a pane (`handle_self_deletion` /
+  `handle_existence_probed`), and both "discard it and leave it to the resync on resume".
+  The differential application (`FsEventsStatted` / `TreeFsEventsStatted`) **falls out through the existing currency check**—
+  for the list, `statted_batch_is_current` looks at "whether the same watch target is attached", which is cleared by the pause, and
+  for the tree, the child attachment generation is dropped together with the watch, so the generation check rejects it (the fact that this property is relied upon
+  is pinned by a test).
+- **The item count threshold applies only to the list.** A tree node does not know the item count of that folder
+  (the number of subfolders read as children is a different thing), and counting again would need the directory
+  scan that the threshold is trying to avoid. `WatchTuning::allows` is passed "unknown" (`None`), and **when unknown it leans toward
+  attaching**.
+- **The decision is made before the same-path guard.** If it were placed after, a folder that had few items when opened would stay watched even as it keeps
+  growing (a hole in which the threshold works only "when reopened in a state above it").
+- **A settings change drops all watches and re-attaches them.** The debounce window is handed over completely at creation, and the exclusions and the threshold are looked at only
+  at attachment, so the same-path guard would block them from being reflected.
+- **Watches beneath a drive being ejected are not attached either (#1495).** `WatchState::allows` looks at
+  `removable_drives::is_ejecting_path` right after the pause and drops the watches beneath a drive being ejected—because NextFiler's own
+  watch handle makes the ejection refuse (veto). The letter being ejected is
+  a single state for the whole process, so `AppMessage::ReapplyWatchPolicy { resync }` is distributed to the windows other than the one that requested it so that they
+  re-attach all watches (the disconnection of a network drive, #1378, is released with the same mark). When the ejection fails and the exclusion is
+  reverted (`resync = true`), the changes during the time it was dropped have not arrived, so, as with the resumption of automatic refresh,
+  they are taken in again by re-listing the list and re-fetching the tree.
 
 ---
 
-## 6. 関連ドキュメント
+## 6. Related documents
 
-- [非同期メッセージフロー](async_message_flow.md) — `AppMessage` の集約と単一ディスパッチ（#685）
-- [ファイル操作ジョブ](file_operation_jobs.md)
+- [Asynchronous Message Flow](async_message_flow.md) — the consolidation of `AppMessage` and the single dispatch (#685)
+- [File Operation Jobs](file_operation_jobs.md)
