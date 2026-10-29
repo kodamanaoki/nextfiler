@@ -4352,7 +4352,7 @@ mod tests {
 
     #[test]
     fn test_window_config_default() {
-        // WindowConfig のデフォルト値が期待通りであることを確認
+        // Check that the default values of WindowConfig are as expected
         let config = WindowConfig::default();
         assert_eq!(config.x, 100);
         assert_eq!(config.y, 100);
@@ -4361,8 +4361,8 @@ mod tests {
         assert!(!config.is_maximized);
         assert!(!config.is_dual_pane);
         assert!(config.show_tree_view);
-        // #1505: バーは既定で表示。ここが false だと、更新しただけの利用者から
-        // ツールバーとステータスバーが黙って消える。
+        // #1505: the bars are shown by default. If this is false, the toolbar and the status bar
+        // silently disappear for users who merely updated.
         assert!(config.show_toolbar);
         assert!(!config.show_folder_bar);
         assert!(config.show_status_bar);
@@ -4373,21 +4373,23 @@ mod tests {
         assert_eq!(config.left_active_tab_index, None);
         assert_eq!(config.right_tabs, None);
         assert_eq!(config.right_active_tab_index, None);
-        // 既定は「折りたたみ無し」＝全セクション展開 (#659)
+        // The default is "nothing collapsed", i.e. every section expanded (#659)
         assert_eq!(config.collapsed_tree_sections, None);
-        // 既定は未設定＝ノードの展開状態を復元しない (#1456)
+        // The default is unset, i.e. the expanded state of the nodes is not restored (#1456)
         assert_eq!(config.expanded_tree_nodes, None);
-        // 既定は未設定＝カレントパスで新規タブを開く (#1261)
+        // The default is unset, i.e. a new tab opens at the current path (#1261)
         assert_eq!(config.new_tab_location, None);
-        // 既定は未設定＝既存タブへ合流せず常に新規タブを作る (#1712)
+        // The default is unset, i.e. it never merges into an existing tab and always creates a new
+        // one (#1712)
         assert_eq!(config.new_tab_find_existing, None);
-        // 既定は未設定＝前回のセッションを復元する (#1472)
+        // The default is unset, i.e. the previous session is restored (#1472)
         assert_eq!(config.startup_location, None);
         assert_eq!(config.startup_folder, None);
     }
 
-    /// サイドペインのタブ（#1507）。既定はプレビュー（従来の挙動）、`"details"` を読め、
-    /// キーの無い旧 config も読め、書き出して読み戻しても保たれる。
+    /// The side pane tab (#1507). The default is the preview (the previous behavior), `"details"`
+    /// can be read, an old config without the key can be read, and the value is kept when written
+    /// out and read back.
     #[test]
     fn window_config_side_pane_tab_roundtrip() {
         assert_eq!(WindowConfig::default().side_pane_tab, SidePaneTab::Preview);
@@ -4400,7 +4402,8 @@ side_pane_tab = \"details\"
         .expect("side_pane_tab = \"details\" must parse");
         assert_eq!(details.window.side_pane_tab, SidePaneTab::Details);
 
-        // キー欠落の旧 config は他のフィールドの既定を壊さずプレビューになる。
+        // An old config with the key missing becomes the preview without breaking the defaults of
+        // the other fields.
         let legacy: AppConfig = toml::from_str(
             "[window]
 preview_visible = true
@@ -4415,8 +4418,8 @@ preview_visible = true
         assert_eq!(roundtrip(config).window.side_pane_tab, SidePaneTab::Details);
     }
 
-    /// フローティングプレビュー（#1443）の設定。旧 config（キー無し）は floating=false・
-    /// topmost=true・bounds=None。topmost にフィールド単位 default を付けると落ちる。
+    /// The floating preview settings (#1443). An old config (no keys) gives floating=false,
+    /// topmost=true and bounds=None. This fails if a field-level default is put on topmost.
     #[test]
     fn preview_window_settings_default_for_a_legacy_config() {
         let legacy: AppConfig = toml::from_str(
@@ -4448,7 +4451,8 @@ preview_visible = true
         assert_eq!(back.preview_window_bounds, Some(bounds));
     }
 
-    /// 新規タブの初期表示（#1261）。既定はカレントパスで、`"home"` のときだけホームになる。
+    /// The initial view of a new tab (#1261). The default is the current path; only `"home"` makes
+    /// it Home.
     #[test]
     fn test_new_tab_opens_home_defaults_to_false() {
         assert!(!AppConfig::default().new_tab_opens_home());
@@ -4461,12 +4465,12 @@ preview_visible = true
             ..Default::default()
         };
         assert!(config.new_tab_opens_home());
-        // TOML 往復で設定が保たれる（再起動後も効く）。
+        // The setting survives a TOML roundtrip (it still applies after a restart).
         assert!(roundtrip(config).new_tab_opens_home());
     }
 
-    /// 明示された `"current"` と、未知の値はどちらも既定（カレントパス）へ倒す。
-    /// 未知の値で config 全体がデフォルトへ落ちないことも併せて確かめる。
+    /// An explicit `"current"` and an unknown value both fall back to the default (the current
+    /// path). It also checks that an unknown value does not drop the whole config to its defaults.
     #[test]
     fn test_new_tab_location_unknown_value_falls_back_to_current() {
         for value in [NEW_TAB_LOCATION_CURRENT, "Home", "desktop", ""] {
@@ -4489,12 +4493,12 @@ new_tab_location = "{value}"
                 !loaded.new_tab_opens_home(),
                 "{value:?} should fall back to the current path"
             );
-            // 未知の値でも他のキーは生きている（全体フォールバックしていない）。
+            // The other keys survive even with an unknown value (no fallback of the whole config).
             assert_eq!(loaded.window.width, 1024);
         }
     }
 
-    /// 既存タブへの合流（#1712）。既定は無効で、`"pane"` のときだけ有効になる。
+    /// Merging into an existing tab (#1712). The default is disabled; only `"pane"` enables it.
     #[test]
     fn test_new_tab_finds_existing_defaults_to_false() {
         assert!(!AppConfig::default().new_tab_finds_existing());
@@ -4507,12 +4511,14 @@ new_tab_location = "{value}"
             ..Default::default()
         };
         assert!(config.new_tab_finds_existing());
-        // TOML 往復で設定が保たれる（再起動後も効く）。
+        // The setting survives a TOML roundtrip (it still applies after a restart).
         assert!(roundtrip(config).new_tab_finds_existing());
     }
 
-    /// 明示された `"never"` と、未知の値はどちらも既定（常に新規タブ）へ倒す（#1712）。
-    /// 未知の値で config 全体がデフォルトへ落ちないことも併せて確かめる（#1261 と同型）。
+    /// An explicit `"never"` and an unknown value both fall back to the default (always a new
+    /// tab) (#1712).
+    /// It also checks that an unknown value does not drop the whole config to its defaults (same
+    /// shape as #1261).
     #[test]
     fn test_new_tab_find_existing_unknown_value_falls_back_to_never() {
         for value in [NEW_TAB_FIND_EXISTING_NEVER, "Pane", "all-panes", "true", ""] {
@@ -4535,19 +4541,19 @@ new_tab_find_existing = "{value}"
                 !loaded.new_tab_finds_existing(),
                 "{value:?} should fall back to always opening a new tab"
             );
-            // 未知の値でも他のキーは生きている（全体フォールバックしていない）。
+            // The other keys survive even with an unknown value (no fallback of the whole config).
             assert_eq!(loaded.window.width, 1024);
         }
     }
 
-    /// 新規タブの挿入位置（#1994）。既定は末尾＝現行挙動で、`"adjacent"` のときだけ
-    /// アクティブタブの右隣へ挿す。
+    /// The insertion position of a new tab (#1994). The default is the end (the current
+    /// behavior); only `"adjacent"` inserts it immediately to the right of the active tab.
     #[test]
     fn test_new_tab_position_defaults_to_end() {
         assert_eq!(
             AppConfig::default().new_tab_position(),
             NewTabPosition::End,
-            "未設定は末尾（現行挙動）"
+            "unset means the end (the current behavior)"
         );
 
         let config = AppConfig {
@@ -4558,15 +4564,16 @@ new_tab_find_existing = "{value}"
             ..Default::default()
         };
         assert_eq!(config.new_tab_position(), NewTabPosition::Adjacent);
-        // TOML 往復で設定が保たれる（再起動後も効く）。
+        // The setting survives a TOML roundtrip (it still applies after a restart).
         assert_eq!(
             roundtrip(config).new_tab_position(),
             NewTabPosition::Adjacent
         );
     }
 
-    /// 明示された `"end"` と、未知の値はどちらも既定（末尾）へ倒す（#1994）。
-    /// 未知の値で config 全体がデフォルトへ落ちないことも併せて確かめる（#1712 と同型）。
+    /// An explicit `"end"` and an unknown value both fall back to the default (the end) (#1994).
+    /// It also checks that an unknown value does not drop the whole config to its defaults (same
+    /// shape as #1712).
     #[test]
     fn test_new_tab_position_unknown_value_falls_back_to_end() {
         for value in [
@@ -4597,24 +4604,24 @@ new_tab_position = "{value}"
                 NewTabPosition::End,
                 "{value:?} should fall back to appending at the end"
             );
-            // 未知の値でも他のキーは生きている（全体フォールバックしていない）。
+            // The other keys survive even with an unknown value (no fallback of the whole config).
             assert_eq!(loaded.window.width, 1024);
         }
     }
 
-    /// 表示中フォルダーが消えたときの動作（#1991）。既定は祖先へ移る＝#552 からの現行挙動で、
-    /// `"close-tab"` のときだけタブを閉じる。
+    /// The behavior when the displayed folder disappears (#1991). The default is to move to an
+    /// ancestor (the current behavior since #552); only `"close-tab"` closes the tab.
     #[test]
     fn test_closes_tab_when_folder_gone_defaults_to_false() {
         assert!(!AppConfig::default().closes_tab_when_folder_gone());
-        // `[watch]` セクションごと無い旧 config も既定側。
+        // An old config without the whole `[watch]` section is also on the default side.
         assert!(
             !AppConfig {
                 watch: Some(WatchConfig::default()),
                 ..Default::default()
             }
             .closes_tab_when_folder_gone(),
-            "セクションはあるがキーが無い config も既定側"
+            "a config that has the section but not the key is also on the default side"
         );
 
         let config = AppConfig {
@@ -4625,12 +4632,14 @@ new_tab_position = "{value}"
             ..Default::default()
         };
         assert!(config.closes_tab_when_folder_gone());
-        // TOML 往復で設定が保たれる（再起動後も効く）。
+        // The setting survives a TOML roundtrip (it still applies after a restart).
         assert!(roundtrip(config).closes_tab_when_folder_gone());
     }
 
-    /// 明示された `"ancestor"` と、未知の値はどちらも既定（祖先へ移る）へ倒す（#1991）。
-    /// 未知の値で config 全体がデフォルトへ落ちないことも併せて確かめる（#1712 と同型）。
+    /// An explicit `"ancestor"` and an unknown value both fall back to the default (move to an
+    /// ancestor) (#1991).
+    /// It also checks that an unknown value does not drop the whole config to its defaults (same
+    /// shape as #1712).
     #[test]
     fn test_on_folder_gone_unknown_value_falls_back_to_ancestor() {
         for value in [
@@ -4662,18 +4671,19 @@ on_folder_gone = "{value}"
                 !loaded.closes_tab_when_folder_gone(),
                 "{value:?} should fall back to moving to the nearest ancestor"
             );
-            // 未知の値でも他のキーは生きている（全体フォールバックしていない）。
+            // The other keys survive even with an unknown value (no fallback of the whole config).
             assert_eq!(loaded.window.width, 1024);
             assert_eq!(
                 loaded.watch.as_ref().and_then(|w| w.debounce_ms),
                 Some(300),
-                "同じ `[watch]` の他のキーも生きている"
+                "the other keys of the same `[watch]` survive too"
             );
         }
     }
 
-    /// 起動時に開く場所（#1472）。既定は「前回のセッションを復元」＝現行挙動で、
-    /// 選ばれた 3 値がそれぞれ TOML を往復して効き続けること。
+    /// The location opened at startup (#1472). The default is "restore the previous session" (the
+    /// current behavior), and each of the 3 selectable values keeps taking effect across a TOML
+    /// roundtrip.
     #[test]
     fn test_startup_location_defaults_to_restore() {
         assert_eq!(
@@ -4700,16 +4710,18 @@ on_folder_gone = "{value}"
                 ..Default::default()
             };
             assert_eq!(config.startup_location(), expected, "{location:?}");
-            // TOML 往復で設定が保たれる（再起動後も効く）。
+            // The setting survives a TOML roundtrip (it still applies after a restart).
             let restored = roundtrip(config);
             assert_eq!(restored.startup_location(), expected, "{location:?}");
         }
     }
 
-    /// 「固定フォルダー」を選んだのに行き先が空なら、モードごと既定（復元）へ倒す（#1472）。
+    /// If "fixed folder" is chosen but the destination is empty, the whole mode falls back to the
+    /// default (restore) (#1472).
     ///
-    /// ここで倒しておかないと、消費側が「行き先の無い固定フォルダー」を受け取り、空文字の
-    /// 扱いをもう一度決めることになる（判断が 2 か所へ散る）。
+    /// If it is not folded back here, the consumer receives a "fixed folder with no destination"
+    /// and has to decide again how to treat an empty string (the decision is scattered over 2
+    /// places).
     #[test]
     fn test_startup_folder_without_a_destination_falls_back_to_restore() {
         for folder in [None, Some(""), Some("   ")] {
@@ -4729,7 +4741,8 @@ on_folder_gone = "{value}"
         }
     }
 
-    /// 未知の値は既定（復元）へ倒し、**config 全体をデフォルトへ落とさない**（#1261 と同型）。
+    /// An unknown value falls back to the default (restore) and **does not drop the whole config
+    /// to its defaults** (same shape as #1261).
     #[test]
     fn test_startup_location_unknown_value_falls_back_to_restore() {
         for value in [STARTUP_LOCATION_RESTORE, "Home", "last-session", "true", ""] {
@@ -4754,13 +4767,13 @@ startup_folder = "D:\\work"
                 StartupLocation::Restore,
                 "{value:?} should fall back to restoring the previous session"
             );
-            // 未知の値でも他のキーは生きている（全体フォールバックしていない）。
+            // The other keys survive even with an unknown value (no fallback of the whole config).
             assert_eq!(loaded.window.width, 1024);
         }
     }
 
-    /// 前回の圧縮形式（#866）が TOML を往復すること。全形式で確かめるので、形式を足したら
-    /// この検証も自動で広がる。
+    /// The last compression format (#866) survives a TOML roundtrip. It is checked for every
+    /// format, so adding a format widens this check automatically.
     #[test]
     fn test_last_compress_format_roundtrip() {
         for format in ArchiveFormat::ALL {
@@ -4773,20 +4786,22 @@ startup_folder = "D:\\work"
             assert_eq!(
                 loaded.last_compress_format(),
                 *format,
-                "{format:?} が TOML を往復しない"
+                "{format:?} does not survive a TOML roundtrip"
             );
         }
     }
 
-    /// 展開の「単一フォルダーの階層を作らない」（#1364）が TOML を往復し、**未設定は偽**。
+    /// The extraction option "do not create a single-folder level" (#1364) survives a TOML
+    /// roundtrip, and **unset is false**.
     ///
-    /// 既定を偽にしてあるのは従来の挙動がそちらだから。ここが真へ倒れると、設定を触っていない
-    /// 利用者の展開結果が黙って 1 階層浅くなる。
+    /// The default is false because that is the previous behavior. If this flips to true, the
+    /// extraction result of users who have not touched the setting silently becomes 1 level
+    /// shallower.
     #[test]
     fn test_last_extract_skip_single_root_roundtrip() {
         assert!(
             !AppConfig::default().last_extract_skip_single_root(),
-            "未設定は「作る」（従来どおり）"
+            "unset means \"create\" (as before)"
         );
 
         for value in [true, false] {
@@ -4799,20 +4814,22 @@ startup_folder = "D:\\work"
             assert_eq!(
                 loaded.last_extract_skip_single_root(),
                 value,
-                "{value} が TOML を往復しない"
+                "{value} does not survive a TOML roundtrip"
             );
         }
     }
 
-    /// 作成後にフォルダーを開くか（#1483）が TOML を往復し、**未設定は偽**。
+    /// Whether to open the folder after creating it (#1483) survives a TOML roundtrip, and
+    /// **unset is false**.
     ///
-    /// 既定を偽にしてあるのは従来の挙動がそちらだから。ここが真へ倒れると、設定を触っていない
-    /// 利用者の `K` が、名前を打っただけのつもりで別のフォルダーへ移動してしまう。
+    /// The default is false because that is the previous behavior. If this flips to true, `K` of
+    /// users who have not touched the setting moves them to another folder when they meant only
+    /// to type a name.
     #[test]
     fn test_last_create_dir_enter_created_roundtrip() {
         assert!(
             !AppConfig::default().last_create_dir_enter_created(),
-            "未設定は「開かない」（従来どおり）"
+            "unset means \"do not open\" (as before)"
         );
 
         for value in [true, false] {
@@ -4825,19 +4842,19 @@ startup_folder = "D:\\work"
             assert_eq!(
                 loaded.last_create_dir_enter_created(),
                 value,
-                "{value} が TOML を往復しない"
+                "{value} does not survive a TOML roundtrip"
             );
         }
     }
 
-    /// 未設定・未知の値はどちらも既定（ZIP）へ倒し、**他のキーを巻き添えにしない**。
-    /// `Option<String>` で持っている理由そのものの検証。
+    /// Unset and an unknown value both fall back to the default (ZIP) and **do not drag the other
+    /// keys along**. This verifies the very reason it is held as an `Option<String>`.
     #[test]
     fn test_last_compress_format_unknown_value_falls_back_to_zip() {
         assert_eq!(
             AppConfig::default().last_compress_format(),
             ArchiveFormat::Zip,
-            "未設定は ZIP"
+            "unset is ZIP"
         );
 
         for value in ["rar", "ZIP", "", "tar.lz4"] {
@@ -4860,16 +4877,16 @@ show_tree_view = true
             assert_eq!(
                 loaded.last_compress_format(),
                 ArchiveFormat::Zip,
-                "{value:?} は既定へ倒すべき"
+                "{value:?} should fall back to the default"
             );
             assert_eq!(
                 loaded.window.width, 1024,
-                "{value:?}: 全体フォールバック禁止"
+                "{value:?}: no fallback of the whole config"
             );
         }
     }
 
-    /// 一括リネームのプリセット（#1452）が TOML を往復する。
+    /// The batch rename presets (#1452) survive a TOML roundtrip.
     #[test]
     fn test_batch_rename_presets_roundtrip() {
         let config = AppConfig {
@@ -4898,20 +4915,22 @@ show_tree_view = true
         let loaded: AppConfig = toml::from_str(&toml_str).expect("deserialize");
         assert_eq!(
             loaded.batch_rename_presets, config.batch_rename_presets,
-            "プリセットが TOML を往復しない"
+            "the preset does not survive a TOML roundtrip"
         );
     }
 
-    /// 未設定は「登録 0 件」。手で書いた最小限の登録も**他のキーを巻き添えにせず**読める。
+    /// Unset means "0 entries". A minimal hand-written entry can also be read **without dragging
+    /// the other keys along**.
     ///
-    /// 選択肢を `Option<String>` で持っている理由そのものの検証（#1446）。未知の綴りが
-    /// 1 つあるだけで `AppConfig` 全体が既定へ落ちると、次の保存で原本が消える。
+    /// This verifies the very reason the choices are held as an `Option<String>` (#1446). If a
+    /// single unknown spelling dropped the whole `AppConfig` to its defaults, the next save would
+    /// erase the original.
     #[test]
     fn test_batch_rename_presets_tolerate_partial_and_unknown_entries() {
         assert_eq!(
             AppConfig::default().batch_rename_presets,
             None,
-            "未設定は None（登録 0 件）"
+            "unset is None (0 entries)"
         );
 
         let toml_str = r#"
@@ -4933,18 +4952,22 @@ is_maximized = false
 is_dual_pane = false
 show_tree_view = true
 "#;
-        let loaded: AppConfig = toml::from_str(toml_str).expect("未知の綴りでも解析できるべき");
-        let presets = loaded.batch_rename_presets.expect("登録が読めるべき");
+        let loaded: AppConfig =
+            toml::from_str(toml_str).expect("should parse even with an unknown spelling");
+        let presets = loaded
+            .batch_rename_presets
+            .expect("the entries should be readable");
         assert_eq!(presets.len(), 2);
         assert_eq!(presets[0].name.as_deref(), Some("名前だけ"));
-        // 書かれていない項目は None のまま（読み替え側が既定へ倒す）。
+        // Items that are not written stay None (the reading side falls back to the default).
         assert_eq!(presets[0].operation, None);
-        // 未知の綴りも文字列として素通しする（捨てるのも既定へ倒すのも読み替え側の仕事）。
+        // An unknown spelling also passes through as a string (discarding it or falling back to
+        // the default is the job of the reading side).
         assert_eq!(presets[1].operation.as_deref(), Some("teleport"));
-        assert_eq!(loaded.window.width, 1024, "全体フォールバック禁止");
+        assert_eq!(loaded.window.width, 1024, "no fallback of the whole config");
     }
 
-    /// パターンマークのプリセット（#1487）が TOML を往復する。
+    /// The pattern mark presets (#1487) survive a TOML roundtrip.
     #[test]
     fn test_mark_pattern_presets_roundtrip() {
         let config = AppConfig {
@@ -4964,20 +4987,22 @@ show_tree_view = true
         let loaded: AppConfig = toml::from_str(&toml_str).expect("deserialize");
         assert_eq!(
             loaded.mark_pattern_presets, config.mark_pattern_presets,
-            "プリセットが TOML を往復しない"
+            "the preset does not survive a TOML roundtrip"
         );
     }
 
-    /// 未設定は「登録 0 件」。パターンを欠く登録も**他のキーを巻き添えにせず**読める。
+    /// Unset means "0 entries". An entry missing its pattern can also be read **without dragging
+    /// the other keys along**.
     ///
-    /// 中身を解析結果へ分解せず生の 1 行で持っている理由そのものの検証（#1487）。書式が
-    /// 読めない登録が 1 つあっても、config の解析は落ちず一覧は開ける。
+    /// This verifies the very reason the content is held as a raw single line rather than being
+    /// decomposed into a parse result (#1487). Even with one entry whose syntax cannot be read,
+    /// parsing the config does not fail and the list can be opened.
     #[test]
     fn test_mark_pattern_presets_tolerate_partial_and_unreadable_entries() {
         assert_eq!(
             AppConfig::default().mark_pattern_presets,
             None,
-            "未設定は None（登録 0 件）"
+            "unset is None (0 entries)"
         );
 
         let toml_str = r#"
@@ -4997,17 +5022,25 @@ is_maximized = false
 is_dual_pane = false
 show_tree_view = true
 "#;
-        let loaded: AppConfig = toml::from_str(toml_str).expect("書式が読めなくても解析できるべき");
-        let presets = loaded.mark_pattern_presets.expect("登録が読めるべき");
+        let loaded: AppConfig =
+            toml::from_str(toml_str).expect("should parse even when the syntax cannot be read");
+        let presets = loaded
+            .mark_pattern_presets
+            .expect("the entries should be readable");
         assert_eq!(presets.len(), 2);
         assert_eq!(presets[0].name.as_deref(), Some("名前だけ"));
-        assert_eq!(presets[0].pattern(), "", "書かれていない項目は空文字");
-        // 実行できない書式も文字列として素通しする（読めるかを決めるのは実行時）。
+        assert_eq!(
+            presets[0].pattern(),
+            "",
+            "items that are not written are an empty string"
+        );
+        // A syntax that cannot be executed also passes through as a string (whether it can be
+        // read is decided at run time).
         assert_eq!(presets[1].pattern(), "m/^img");
-        assert_eq!(loaded.window.width, 1024, "全体フォールバック禁止");
+        assert_eq!(loaded.window.width, 1024, "no fallback of the whole config");
     }
 
-    /// 保存可能フィルターのプリセット（#1451）が TOML を往復する。
+    /// The savable filter presets (#1451) survive a TOML roundtrip.
     #[test]
     fn test_saved_filters_roundtrip() {
         let config = AppConfig {
@@ -5027,17 +5060,18 @@ show_tree_view = true
         let loaded: AppConfig = toml::from_str(&toml_str).expect("deserialize");
         assert_eq!(
             loaded.saved_filters, config.saved_filters,
-            "プリセットが TOML を往復しない"
+            "the preset does not survive a TOML roundtrip"
         );
     }
 
-    /// 未設定は「登録 0 件」。既存の（`saved_filters` を持たない）設定ファイルが読める。
+    /// Unset means "0 entries". An existing settings file (one without `saved_filters`) can be
+    /// read.
     #[test]
     fn test_saved_filters_tolerate_missing_section() {
         assert_eq!(
             AppConfig::default().saved_filters,
             None,
-            "未設定は None（登録 0 件）"
+            "unset is None (0 entries)"
         );
 
         let toml_str = r#"
@@ -5050,13 +5084,13 @@ is_maximized = false
 is_dual_pane = false
 show_tree_view = true
 "#;
-        let loaded: AppConfig =
-            toml::from_str(toml_str).expect("saved_filters を欠く既存設定が読めるべき");
+        let loaded: AppConfig = toml::from_str(toml_str)
+            .expect("an existing config without saved_filters should be readable");
         assert_eq!(loaded.saved_filters, None);
-        assert_eq!(loaded.window.width, 1024, "全体フォールバック禁止");
+        assert_eq!(loaded.window.width, 1024, "no fallback of the whole config");
     }
 
-    /// 圧縮レベル（#1454）も設定として TOML を往復する。
+    /// The compression level (#1454) also survives a TOML roundtrip as a setting.
     #[test]
     fn test_last_compress_level_roundtrip() {
         for level in CompressionLevel::ALL {
@@ -5069,19 +5103,20 @@ show_tree_view = true
             assert_eq!(
                 loaded.last_compress_level(),
                 *level,
-                "{level:?} が TOML を往復しない"
+                "{level:?} does not survive a TOML roundtrip"
             );
         }
     }
 
-    /// 未設定・未知の値はどちらも既定（標準）へ倒し、**他のキーを巻き添えにしない**。
-    /// `last_compress_format` と同じ理由で `Option<String>` にしてある。
+    /// Unset and an unknown value both fall back to the default (standard) and **do not drag the
+    /// other keys along**. It is an `Option<String>` for the same reason as
+    /// `last_compress_format`.
     #[test]
     fn test_last_compress_level_unknown_value_falls_back_to_normal() {
         assert_eq!(
             AppConfig::default().last_compress_level(),
             CompressionLevel::Normal,
-            "未設定は標準"
+            "unset is standard"
         );
 
         for value in ["ultra", "Best", "", "9"] {
@@ -5104,16 +5139,16 @@ show_tree_view = true
             assert_eq!(
                 loaded.last_compress_level(),
                 CompressionLevel::Normal,
-                "{value:?} は既定へ倒すべき"
+                "{value:?} should fall back to the default"
             );
             assert_eq!(
                 loaded.window.width, 1024,
-                "{value:?}: 全体フォールバック禁止"
+                "{value:?}: no fallback of the whole config"
             );
         }
     }
 
-    /// 折りたたみセクション一覧が TOML を往復しても順序込みで保たれること (#659)。
+    /// The list of collapsed sections is kept, order included, across a TOML roundtrip (#659).
     #[test]
     fn test_collapsed_tree_sections_roundtrip() {
         let config = AppConfig {
@@ -5135,7 +5170,8 @@ show_tree_view = true
         );
     }
 
-    /// 「全セクション展開」を空 Vec として明示保存しても往復すること (#659)。
+    /// "Every section expanded" survives a roundtrip even when saved explicitly as an empty Vec
+    /// (#659).
     #[test]
     fn test_collapsed_tree_sections_empty_roundtrip() {
         let config = AppConfig {
@@ -5151,25 +5187,27 @@ show_tree_view = true
         assert_eq!(loaded.window.collapsed_tree_sections, Some(Vec::new()));
     }
 
-    /// 当該キーを持たない旧 config は `None`（＝全展開）へフォールバックすること (#659)。
-    /// `None` は TOML へ書き出されないため、既定 config の直列化がそのまま旧形式になる。
+    /// An old config without the key falls back to `None` (= everything expanded) (#659).
+    /// `None` is not written to TOML, so serializing the default config yields the old format as
+    /// is.
     #[test]
     fn test_collapsed_tree_sections_absent_in_old_config() {
         let toml_str =
             toml::to_string(&AppConfig::default()).expect("failed to serialize AppConfig");
         assert!(
             !toml_str.contains("collapsed_tree_sections"),
-            "None は TOML へ書き出されない前提: {toml_str}"
+            "None is assumed not to be written to TOML: {toml_str}"
         );
 
         let loaded: AppConfig = toml::from_str(&toml_str).expect("failed to deserialize AppConfig");
         assert_eq!(loaded.window.collapsed_tree_sections, None);
     }
 
-    /// 展開中ノード一覧が TOML を往復しても**順序込みで**保たれること (#1456)。
+    /// The list of expanded nodes is kept **order included** across a TOML roundtrip (#1456).
     ///
-    /// 順序は装飾ではない——復元は祖先から順に開く前提なので、浅い順が崩れると
-    /// 上限で切ったときに祖先を失った枝が残る。
+    /// The order is not decoration — restoration assumes opening from the ancestors down, so if the
+    /// shallow-first order breaks, a branch that lost its ancestor remains when the list is cut at
+    /// the limit.
     #[test]
     fn test_expanded_tree_nodes_roundtrip() {
         let config = AppConfig {
@@ -5196,7 +5234,8 @@ show_tree_view = true
         );
     }
 
-    /// 「1 つも展開していない」を空 Vec として明示保存しても往復すること (#1456)。
+    /// "Nothing is expanded" survives a roundtrip even when saved explicitly as an empty Vec
+    /// (#1456).
     #[test]
     fn test_expanded_tree_nodes_empty_roundtrip() {
         let config = AppConfig {
@@ -5212,14 +5251,14 @@ show_tree_view = true
         assert_eq!(loaded.window.expanded_tree_nodes, Some(Vec::new()));
     }
 
-    /// 当該キーを持たない旧 config は `None`（＝復元しない）へフォールバックすること (#1456)。
+    /// An old config without the key falls back to `None` (= do not restore) (#1456).
     #[test]
     fn test_expanded_tree_nodes_absent_in_old_config() {
         let toml_str =
             toml::to_string(&AppConfig::default()).expect("failed to serialize AppConfig");
         assert!(
             !toml_str.contains("expanded_tree_nodes"),
-            "None は TOML へ書き出されない前提: {toml_str}"
+            "None is assumed not to be written to TOML: {toml_str}"
         );
 
         let loaded: AppConfig = toml::from_str(&toml_str).expect("failed to deserialize AppConfig");
@@ -5228,7 +5267,7 @@ show_tree_view = true
 
     #[test]
     fn test_app_config_serialization() {
-        // AppConfig がシリアライズ・デシリアライズ可能であることを確認
+        // Check that AppConfig can be serialized and deserialized
         let config = AppConfig::default();
         let loaded = roundtrip(config.clone());
 
@@ -5244,7 +5283,8 @@ show_tree_view = true
         assert_eq!(config.mode, "");
         assert_eq!(config.font_family, None);
         assert_eq!(config.font_size, None);
-        // 描画効果（#1421）の既定は空文字＝"auto"（現行どおりの自動判定）。
+        // The default of the rendering effects (#1421) is the empty string = "auto" (automatic
+        // detection, as it is now).
         assert_eq!(config.backdrop, "");
         assert_eq!(config.animations, "");
         assert!(config.backdrop_allowed());
@@ -5271,9 +5311,10 @@ show_tree_view = true
         assert_eq!(theme.font_size, Some(12));
     }
 
-    /// 描画効果（#1421）で無効になるのは `"off"` だけ。大小文字は無視し、それ以外の綴りは
-    /// すべて自動判定（`"auto"`）へ倒す——`mode` が未知の文字列を `System` へ倒すのと同じ規約で、
-    /// 綴りを間違えた 1 行が「効果が消えた」に化けないようにする。
+    /// Only `"off"` disables the rendering effects (#1421). Case is ignored, and every other
+    /// spelling falls back to automatic detection (`"auto"`) — the same convention as `mode`
+    /// folding an unknown string to `System`, so that one misspelled line does not turn into
+    /// "the effects vanished".
     #[test]
     fn theme_effects_are_only_disabled_by_off() {
         for (value, allowed) in [
@@ -5294,17 +5335,17 @@ show_tree_view = true
             assert_eq!(
                 config.backdrop_allowed(),
                 allowed,
-                "backdrop = {value:?} の解決"
+                "resolution of backdrop = {value:?}"
             );
             assert_eq!(
                 config.animations_allowed(),
                 allowed,
-                "animations = {value:?} の解決"
+                "resolution of animations = {value:?}"
             );
         }
     }
 
-    /// 2 つの効果は独立している（片方を切っても、もう片方は自動判定のまま）。
+    /// The two effects are independent (turning one off leaves the other on automatic detection).
     #[test]
     fn theme_effects_are_independent_of_each_other() {
         let config = ThemeConfig {
@@ -5315,12 +5356,13 @@ show_tree_view = true
         assert!(config.animations_allowed());
     }
 
-    /// `[theme]` に描画効果だけを書いた設定ファイルが**実 `load()` 経路**（`toml::Value::try_into`）を
-    /// 通り、書いた値がそのまま効く。
+    /// A settings file that writes only the rendering effects in `[theme]` goes through the **real
+    /// `load()` route** (`toml::Value::try_into`), and the values written take effect as is.
     ///
-    /// `ThemeConfig` は非 `Option` のフィールドを増やしたので、コンテナの `#[serde(default)]`
-    /// （#1289）が外れていると `mode` を書いていないこのファイルで `AppConfig` 全体が既定へ落ちる。
-    /// 「デシリアライズが成功したか」ではなく**書いた値が読めたか**を見る。
+    /// `ThemeConfig` gained a non-`Option` field, so if the container's `#[serde(default)]`
+    /// (#1289) is missing, this file, which does not write `mode`, drops the whole `AppConfig` to
+    /// its defaults. What is checked is not "did deserialization succeed" but **"could the values
+    /// written be read"**.
     #[test]
     fn theme_effects_survive_a_config_file_without_the_other_theme_keys() {
         let toml_str = r#"
@@ -5331,22 +5373,26 @@ language = "ja"
 backdrop = "off"
 animations = "off"
 "#;
-        let value: toml::Value = toml::from_str(toml_str).expect("TOML として読めること");
-        let config: AppConfig = value.try_into().expect("AppConfig へ変換できること");
+        let value: toml::Value = toml::from_str(toml_str).expect("must be readable as TOML");
+        let config: AppConfig = value.try_into().expect("must convert to AppConfig");
 
         assert_eq!(
             config.language,
             Some("ja".to_string()),
-            "他のキーが既定へ落ちていない"
+            "the other keys did not fall back to their defaults"
         );
-        let theme = config.theme.expect("[theme] が読めること");
+        let theme = config.theme.expect("[theme] must be readable");
         assert!(!theme.backdrop_allowed());
         assert!(!theme.animations_allowed());
-        assert_eq!(theme.mode, "", "書いていないキーはそのフィールドだけが既定");
+        assert_eq!(
+            theme.mode, "",
+            "a key that is not written defaults only its own field"
+        );
     }
 
-    /// #1430: 交互行色だけを書いた設定ファイルが**実 `load()` 経路**を通り、他のキーを既定へ
-    /// 落とさない。色の上書きは書かなければ `None`（＝導出色）のまま。
+    /// #1430: A settings file that writes only the alternating row color goes through the **real
+    /// `load()` route** and does not drop the other keys to their defaults. A color override stays
+    /// `None` (= the derived color) unless it is written.
     #[test]
     fn alternating_rows_survive_a_config_file_without_the_other_theme_keys() {
         let toml_str = r##"
@@ -5357,25 +5403,26 @@ language = "ja"
 alternating_rows = true
 alternating_row_light = "#F0F0F0"
 "##;
-        let value: toml::Value = toml::from_str(toml_str).expect("TOML として読めること");
-        let config: AppConfig = value.try_into().expect("AppConfig へ変換できること");
+        let value: toml::Value = toml::from_str(toml_str).expect("must be readable as TOML");
+        let config: AppConfig = value.try_into().expect("must convert to AppConfig");
 
         assert_eq!(
             config.language,
             Some("ja".to_string()),
-            "他のキーが既定へ落ちていない"
+            "the other keys did not fall back to their defaults"
         );
-        let theme = config.theme.expect("[theme] が読めること");
+        let theme = config.theme.expect("[theme] must be readable");
         assert!(theme.alternating_rows);
         assert_eq!(theme.alternating_row_light.as_deref(), Some("#F0F0F0"));
         assert_eq!(theme.alternating_row_dark, None);
         assert!(
             theme.backdrop_allowed() && theme.animations_allowed(),
-            "描画効果は書いていないので自動判定のまま"
+            "the rendering effects are not written, so they stay on automatic detection"
         );
     }
 
-    /// #1430: 既定はオフ。`[theme]` セクションごと無い設定ファイルでも読める。
+    /// #1430: The default is off. A settings file without the whole `[theme]` section can also be
+    /// read.
     #[test]
     fn alternating_rows_default_to_off() {
         assert!(!ThemeConfig::default().alternating_rows);
@@ -5383,11 +5430,12 @@ alternating_row_light = "#F0F0F0"
         assert!(config.theme.is_none_or(|t| !t.alternating_rows));
     }
 
-    /// #1430: TOML 往復で設定が保たれる（再起動後も効く）。
+    /// #1430: The setting survives a TOML roundtrip (it still applies after a restart).
     ///
-    /// `alternating_rows` は `Option<bool>` ではなく素の `bool` なので、**オフも必ず書き出される**
-    /// ——オンからオフへ戻したときにキーごと消えて旧 `true` が生き残る事故（#1429 が
-    /// `Some(false)` を明示的に書いて避けているもの）が型の側で起こり得ない。
+    /// `alternating_rows` is a plain `bool` rather than an `Option<bool>`, so **off is always
+    /// written out** — the accident where switching from on back to off removes the whole key and
+    /// the old `true` survives (which #1429 avoids by writing `Some(false)` explicitly) cannot
+    /// happen on the type's side.
     #[test]
     fn test_alternating_rows_toml_roundtrip() {
         for on in [true, false] {
@@ -5402,10 +5450,10 @@ alternating_row_light = "#F0F0F0"
             let toml_str = toml::to_string(&config).expect("serialize");
             assert!(
                 toml_str.contains(&format!("alternating_rows = {on}")),
-                "オフでもキーが残ること: {toml_str}"
+                "the key must remain even when off: {toml_str}"
             );
             let parsed = roundtrip(config);
-            let theme = parsed.theme.expect("[theme] が残る");
+            let theme = parsed.theme.expect("[theme] remains");
             assert_eq!(theme.alternating_rows, on);
             assert_eq!(theme.alternating_row_dark.as_deref(), Some("#343434"));
         }
@@ -5459,7 +5507,8 @@ alternating_row_light = "#F0F0F0"
 
     #[test]
     fn test_pinned_folders_toml_roundtrip() {
-        // ピン留め（#657）が文字列配列として registered_folders と独立に TOML 往復できることを確認。
+        // Check that Pinned (#657) can roundtrip through TOML as a string array, independently of
+        // registered_folders.
         let config = AppConfig {
             pinned_folders: Some(vec![
                 "file://C:/Users/foo/Desktop".to_string(),
@@ -5468,10 +5517,10 @@ alternating_row_light = "#F0F0F0"
             ..Default::default()
         };
         let toml_str = toml::to_string(&config).expect("serialize");
-        // `pinned_folders = [...]` の文字列配列 1 個（[[pinned_folders]] テーブル配列ではない）。
+        // A single `pinned_folders = [...]` string array (not a [[pinned_folders]] table array).
         assert!(
             toml_str.contains("pinned_folders = ["),
-            "pinned_folders は文字列配列であるべき: {toml_str}"
+            "pinned_folders should be a string array: {toml_str}"
         );
         let loaded = roundtrip(config);
         let pins = loaded
@@ -5484,13 +5533,14 @@ alternating_row_light = "#F0F0F0"
                 "gdrive://root".to_string()
             ]
         );
-        // registered_folders とは別フィールドで、混線しない。
+        // It is a separate field from registered_folders, so the two do not get mixed up.
         assert!(loaded.registered_folders.is_none());
     }
 
     #[test]
     fn test_pinned_folders_reads_legacy_table_array() {
-        // 旧形式（[[pinned_folders]] の {path=...} テーブル配列）も path を吸収して読める。
+        // The old format (a {path=...} table array of [[pinned_folders]]) can also be read, with
+        // the path absorbed.
         let toml_str = r#"
 [window]
 x = 100
@@ -5520,12 +5570,12 @@ label = "旧ラベル"
 
     #[test]
     fn test_pinned_folders_default_is_none() {
-        // 既定（未初期化）は None。初回 seed 判定の基準になる。
+        // The default (uninitialized) is None. It is the criterion for the first-run seed check.
         assert!(AppConfig::default().pinned_folders.is_none());
     }
 
-    /// ジャンプリストの「最近」はオプトアウト（#799）。セクションごと無い旧 config でも
-    /// 有効として扱い、`false` を明示したときだけ止める。
+    /// The jump list's "Recent" is opt-out (#799). An old config without the whole section is
+    /// also treated as enabled, and it stops only when `false` is given explicitly.
     #[test]
     fn test_jump_list_recent_enabled_defaults_to_true() {
         assert!(AppConfig::default().jump_list_recent_enabled());
@@ -5537,12 +5587,12 @@ label = "旧ラベル"
             ..Default::default()
         };
         assert!(!config.jump_list_recent_enabled());
-        // TOML 往復で設定が保たれる。
+        // The setting survives a TOML roundtrip.
         assert!(!roundtrip(config).jump_list_recent_enabled());
     }
 
-    /// 常駐運用（#1441）はオプトイン。`[resident]` セクションごと無い旧 config でも
-    /// トレイ格納なし・ホットキーなしとして扱う。
+    /// Resident mode (#1441) is opt-in. An old config without the whole `[resident]` section is
+    /// also treated as no tray minimization and no hotkey.
     #[test]
     fn test_resident_defaults_to_off() {
         assert!(!AppConfig::default().tray_enabled());
@@ -5599,15 +5649,16 @@ show_tree_view = true
         assert_eq!(padded.global_hotkey(), Some("Ctrl+F9"));
     }
 
-    /// `[[open_rules]]` を書いていない旧 config は「振り分けなし」＝どの項目も Windows の
-    /// 関連付けで開く（#1358 以前と同じ挙動）。
+    /// An old config that does not write `[[open_rules]]` has "no routing", i.e. every item opens
+    /// with the Windows association (the same behavior as before #1358).
     #[test]
     fn open_rules_default_to_none_without_the_key() {
         assert!(AppConfig::default().open_rules().is_empty());
         assert!(AppConfig::default().open_rules.is_none());
     }
 
-    /// `[[open_rules]]` は TOML を往復しても並び（＝評価順）と値が変わらない（#1358）。
+    /// `[[open_rules]]` keeps its order (= evaluation order) and values across a TOML roundtrip
+    /// (#1358).
     #[test]
     fn open_rules_survive_a_toml_roundtrip_in_order() {
         let config = AppConfig {
@@ -5626,7 +5677,7 @@ show_tree_view = true
             ..Default::default()
         };
 
-        let toml_str = toml::to_string(&config).expect("AppConfig を TOML へ書き出せること");
+        let toml_str = toml::to_string(&config).expect("AppConfig must be writable to TOML");
         assert!(toml_str.contains("[[open_rules]]"), "{toml_str}");
 
         let parsed = roundtrip(config.clone());
@@ -5638,10 +5689,12 @@ show_tree_view = true
         assert_eq!(rules[1].patterns(), Some("*.log;*.txt"));
     }
 
-    /// パターンか前置きを欠く行は `open_rules()` が落とす（config には残す）。
+    /// A row missing the pattern or the prefix is dropped by `open_rules()` (it stays in the
+    /// config).
     ///
-    /// 理由は `viewer_rules()` と同じ——設定ダイアログは打ちかけの登録もそのまま保存できる
-    /// ので、落とす判定は読み出し側の 1 か所へ寄せる。
+    /// The reason is the same as for `viewer_rules()` — the settings dialog can save a
+    /// half-typed entry as is, so the decision to drop is gathered in the single place on the
+    /// reading side.
     #[test]
     fn open_rules_drop_incomplete_entries_without_deleting_them() {
         let config = AppConfig {
@@ -5666,19 +5719,20 @@ show_tree_view = true
         };
 
         let rules = config.open_rules();
-        assert_eq!(rules.len(), 1, "使える行だけが残る");
+        assert_eq!(rules.len(), 1, "only the usable rows remain");
         assert_eq!(rules[0].patterns(), Some("*.log"));
         assert_eq!(
             config.open_rules.as_ref().map(Vec::len),
             Some(3),
-            "config からは消さない（保存したのに開き直したら無くなった、を作らない）"
+            "do not remove it from the config (do not create a \"saved it, but it was gone after reopening\")"
         );
     }
 
-    /// 1 行の開き先は `command` → `commands` の順に並ぶ（#1919）。空白のみの要素は落ちる。
+    /// The openers of one row are ordered `command` then `commands` (#1919). Whitespace-only
+    /// elements are dropped.
     ///
-    /// この並びがそのまま選択メニューの並びになるので、入れ替わると利用者が「1 つ目」と
-    /// 思って書いたものが 2 番目に出る。
+    /// This order becomes the order of the selection menu as is, so if it were swapped, what the
+    /// user wrote thinking of it as the "first" would appear second.
     #[test]
     fn a_launch_rule_lists_its_commands_in_written_order() {
         let rule = LaunchRuleConfig {
@@ -5692,13 +5746,18 @@ show_tree_view = true
         };
 
         assert_eq!(rule.commands(), vec!["md.exe", "code.exe", "notepad.exe"]);
-        assert_eq!(rule.command(), Some("md.exe"), "1 つ目は従来どおり引ける");
+        assert_eq!(
+            rule.command(),
+            Some("md.exe"),
+            "the first one can be looked up as before"
+        );
     }
 
-    /// `command` を空にして `commands` にだけ書いた行も**使える行**（#1919）。
+    /// A row that leaves `command` empty and writes only `commands` is also a **usable row**
+    /// (#1919).
     ///
-    /// `is_runnable` を `command` の有無で見ていると、この形が「打ちかけの行」と誤判定されて
-    /// 実行時に落ち、「保存できたのに効かない」になる。
+    /// If `is_runnable` looked only at whether `command` exists, this shape would be misjudged as
+    /// a "half-typed row" and dropped at run time, becoming "saved but has no effect".
     #[test]
     fn a_rule_with_only_extra_commands_is_runnable() {
         let config = AppConfig {
@@ -5718,16 +5777,20 @@ show_tree_view = true
         };
 
         let rules = config.open_rules();
-        assert_eq!(rules.len(), 1, "使える前置きが 1 件も無い行だけが落ちる");
+        assert_eq!(
+            rules.len(),
+            1,
+            "only rows with no usable prefix at all are dropped"
+        );
         assert_eq!(rules[0].patterns(), Some("*.md"));
         assert_eq!(rules[0].commands(), vec!["code.exe"]);
     }
 
-    /// `commands` は TOML を往復しても並びが変わらない（#1919）。
+    /// `commands` keeps its order across a TOML roundtrip (#1919).
     ///
-    /// **1 件しか書いていない行は `commands` のキーごと出ない**（`skip_serializing_if`）。
-    /// 出てしまうと、#1358 のまま 1 件で使っている利用者の `config.toml` が、設定ダイアログを
-    /// 開いて閉じただけで書き換わる。
+    /// **A row that writes only 1 entry does not emit the `commands` key at all**
+    /// (`skip_serializing_if`). If it were emitted, the `config.toml` of a user who keeps using 1
+    /// entry as in #1358 would be rewritten just by opening and closing the settings dialog.
     #[test]
     fn open_rules_survive_a_toml_roundtrip_with_several_commands() {
         let config = AppConfig {
@@ -5750,11 +5813,11 @@ show_tree_view = true
         assert_eq!(
             toml_str.matches("commands").count(),
             1,
-            "1 件だけの行には `commands` を書かない: {toml_str}"
+            "do not write `commands` for a row with only 1 entry: {toml_str}"
         );
 
-        // 手で `commands = []` と書いた行も、意味が無いのでキーごと消える。`Option::is_none`
-        // だけを見ていると、ここが `commands = []` のまま残る。
+        // A row that has `commands = []` written by hand also loses the whole key, since it means
+        // nothing. If only `Option::is_none` were checked, this would remain as `commands = []`.
         let empty = AppConfig {
             open_rules: Some(vec![LaunchRuleConfig {
                 patterns: Some("*.md".to_string()),
@@ -5766,7 +5829,7 @@ show_tree_view = true
         let empty_toml = toml::to_string_pretty(&empty).expect("serialize");
         assert!(
             !empty_toml.contains("commands"),
-            "空配列は書き出さない: {empty_toml}"
+            "an empty array is not written out: {empty_toml}"
         );
 
         let parsed: AppConfig = toml::from_str(&toml_str).expect("deserialize");
@@ -5779,18 +5842,18 @@ show_tree_view = true
         assert_eq!(rules[1].commands(), vec!["tail.exe"]);
     }
 
-    /// `patterns` を書いていない登録は絞り込みなし（#1358 以前の設定が無変更で動く）。
-    /// 空白のみも未指定へ畳む。
+    /// An entry that does not write `patterns` has no filtering (settings from before #1358 work
+    /// unchanged). Whitespace only is also folded into unspecified.
     #[test]
     fn user_command_patterns_fold_blank_values_to_unset() {
         let cases = [
-            (None, None, "キーごと無い"),
-            (Some(""), None, "空文字列"),
-            (Some("   "), None, "空白のみ"),
+            (None, None, "the key is absent"),
+            (Some(""), None, "empty string"),
+            (Some("   "), None, "whitespace only"),
             (
                 Some("  *.png;*.jpg  "),
                 Some("*.png;*.jpg"),
-                "前後の空白は落とす",
+                "surrounding whitespace is dropped",
             ),
         ];
         for (raw, expected, desc) in cases {
@@ -5803,13 +5866,13 @@ show_tree_view = true
             assert_eq!(entry.patterns(), expected, "{desc}");
             assert!(
                 entry.is_runnable(),
-                "{desc}: パターンの有無は実行可否に関わらない"
+                "{desc}: whether a pattern exists does not affect whether it can run"
             );
         }
     }
 
-    /// `when`（#1736）は書けば TOML 往復で保持し、未設定なら出力にキー自体が出ない
-    /// （`skip_serializing_if` の番人）。
+    /// `when` (#1736) is kept across a TOML roundtrip if written, and the key itself does not
+    /// appear in the output if unset (a guard for `skip_serializing_if`).
     #[test]
     fn user_command_when_round_trips_and_is_omitted_when_unset() {
         let config = AppConfig {
@@ -5840,12 +5903,13 @@ show_tree_view = true
         let unset_toml = toml::to_string_pretty(&unset).expect("serialize");
         assert!(
             !unset_toml.contains("when"),
-            "未設定なら書き出さない: {unset_toml}"
+            "do not write it out when unset: {unset_toml}"
         );
         assert_eq!(roundtrip(unset).user_commands()[0].when(), None);
     }
 
-    /// 振り分けを書いていない旧 config は「振り分けなし」（#1384 以前と同じ挙動）。
+    /// An old config that does not write routing has "no routing" (the same behavior as before
+    /// #1384).
     #[test]
     fn viewer_rules_default_to_none_without_the_section() {
         assert!(AppConfig::default().viewer_rules().is_empty());
@@ -5861,7 +5925,7 @@ show_tree_view = true
         assert_eq!(only_command.viewer_command(), Some("v.exe"));
     }
 
-    /// 振り分けは TOML を往復しても並び（＝評価順）と値が変わらない（#1384）。
+    /// Routing keeps its order (= evaluation order) and values across a TOML roundtrip (#1384).
     #[test]
     fn viewer_rules_survive_a_toml_roundtrip_in_order() {
         let config = AppConfig {
@@ -5883,7 +5947,7 @@ show_tree_view = true
             ..Default::default()
         };
 
-        let toml_str = toml::to_string(&config).expect("AppConfig を TOML へ書き出せること");
+        let toml_str = toml::to_string(&config).expect("AppConfig must be writable to TOML");
         assert!(toml_str.contains("[[viewer.rules]]"), "{toml_str}");
 
         let parsed = roundtrip(config.clone());
@@ -5895,10 +5959,12 @@ show_tree_view = true
         assert_eq!(rules[1].patterns(), Some("*.bin"));
     }
 
-    /// パターンか前置きを欠く行は `viewer_rules()` が落とす（config には残す）。
+    /// A row missing the pattern or the prefix is dropped by `viewer_rules()` (it stays in the
+    /// config).
     ///
-    /// 設定ダイアログは打ちかけの登録もそのまま保存できるので、落とす判定はここ 1 か所。
-    /// 逆に config から消してしまうと「保存したのに開き直したら無くなった」になる。
+    /// The settings dialog can save a half-typed entry as is, so the decision to drop is in this
+    /// single place. Conversely, if it were removed from the config, it would become "saved it,
+    /// but it was gone after reopening".
     #[test]
     fn viewer_rules_drop_incomplete_entries_without_deleting_them() {
         let config = AppConfig {
@@ -5931,8 +5997,12 @@ show_tree_view = true
         };
 
         let rules = config.viewer_rules();
-        assert_eq!(rules.len(), 1, "使えるのは 4 行目だけ");
-        assert_eq!(rules[0].patterns(), Some("*.bin"), "前後の空白は落とす");
+        assert_eq!(rules.len(), 1, "only the 4th row is usable");
+        assert_eq!(
+            rules[0].patterns(),
+            Some("*.bin"),
+            "surrounding whitespace is dropped"
+        );
         assert_eq!(rules[0].command(), Some("hex.exe"));
         assert_eq!(
             config
@@ -5944,14 +6014,15 @@ show_tree_view = true
                 .unwrap()
                 .len(),
             4,
-            "落とすのは読み出しだけで、config からは消さない"
+            "only the reading side drops it; it is not removed from the config"
         );
     }
 
-    /// `[editor]` セクションごと無い旧 config は「明示指定なし・カーソル行 1 件」（#1490）。
+    /// An old config without the whole `[editor]` section means "no explicit setting, 1 cursor
+    /// row" (#1490).
     ///
-    /// **これが本 Issue の既定の受け入れ条件**——設定を触っていない環境の挙動は
-    /// #1886 までと同じでなければならない。
+    /// **This is the acceptance condition for the default in this Issue** — the behavior of an
+    /// environment where the settings were not touched must be the same as up to #1886.
     #[test]
     fn editor_settings_default_to_the_pre_1490_behavior() {
         let config = AppConfig::default();
@@ -5963,21 +6034,23 @@ show_tree_view = true
         );
     }
 
-    /// 明示指定は空白のみを未指定へ畳む（`viewer_command` と同じ規約、#1490）。
+    /// An explicit setting folds whitespace only into unspecified (the same convention as
+    /// `viewer_command`, #1490).
     ///
-    /// 設定ダイアログは入力欄を空にした結果を `Some("")` として保存する（キーごと消すと
-    /// 旧値が残るため）ので、ここで畳まないと「指定を消したのに `E` がまだそのアプリで開く」
-    /// になる。間の空白は引数の区切りなので落とさない。
+    /// The settings dialog saves the result of emptying the input field as `Some("")` (because
+    /// removing the whole key would leave the old value), so without folding it here you get "I
+    /// cleared the setting, yet `E` still opens that app". Whitespace in the middle separates
+    /// arguments, so it is not dropped.
     #[test]
     fn editor_command_folds_blank_values_to_unset() {
-        // (説明, 保存されている値, 解決結果)
+        // (description, stored value, resolved result)
         let cases: [(&str, Option<&str>, Option<&str>); 5] = [
-            ("キーごと無い", None, None),
-            ("空欄", Some(""), None),
-            ("空白のみ", Some("   "), None),
-            ("前後の空白は落とす", Some("  code.exe  "), Some("code.exe")),
+            ("the key is absent", None, None),
+            ("blank", Some(""), None),
+            ("whitespace only", Some("   "), None),
+            ("trims both ends", Some("  code.exe  "), Some("code.exe")),
             (
-                "間の空白は引数の区切りなので残す",
+                "whitespace in the middle separates arguments, so it stays",
                 Some(r#""C:\app\code.exe" -n"#),
                 Some(r#""C:\app\code.exe" -n"#),
             ),
@@ -5995,7 +6068,7 @@ show_tree_view = true
             assert_eq!(
                 roundtrip(config).editor_command(),
                 expected,
-                "{desc}（TOML 往復後）"
+                "{desc} (after the TOML roundtrip)"
             );
         }
     }
@@ -6038,14 +6111,16 @@ show_tree_view = true
         assert!(!toml_str.contains("[diff]"), "{toml_str}");
     }
 
-    /// 複数選択の動作は既知の 3 値だけを受け、未知の値は既定へ倒す（#1490）。
+    /// The multi-selection behavior accepts only the 3 known values, and an unknown value falls
+    /// back to the default (#1490).
     ///
-    /// 未知の値で `AppConfig` 全体のデシリアライズを落とさないため、config 側は
-    /// `Option<String>` のままにしてある。倒し先が既定＝現状維持なのが要点で、
-    /// 綴りを間違えた config が**別の動作**になってはいけない。
+    /// So that an unknown value does not fail the deserialization of the whole `AppConfig`, the
+    /// config side stays an `Option<String>`. The point is that the fallback target is the
+    /// default = keeping the status quo; a config with a misspelling must not turn into **a
+    /// different behavior**.
     #[test]
     fn editor_multiple_accepts_the_three_known_values_and_falls_back() {
-        // (保存されている値, 解決結果)
+        // (stored value, resolved result)
         let cases: [(Option<&str>, EditorMultiple); 7] = [
             (None, EditorMultiple::Focused),
             (Some("focused"), EditorMultiple::Focused),
@@ -6068,30 +6143,31 @@ show_tree_view = true
             assert_eq!(
                 roundtrip(config).editor_multiple(),
                 expected,
-                "{stored:?}（TOML 往復後）"
+                "{stored:?} (after the TOML roundtrip)"
             );
         }
     }
 
-    /// 確認閾値は**読み出し側でも**クランプする（#1490）。
+    /// The confirmation threshold is clamped **on the reading side too** (#1490).
     ///
-    /// 設定パネルの書き出し側にも同じクランプがあるが、**あちらは別の関数**で、手で書いた
-    /// `config.toml` は通らない。ここを外すと `confirm_threshold = -1` が
-    /// `(-1i64) as usize` で桁あふれし、**関門が一度も発火しない**まま静かに壊れる。
+    /// The writing side of the settings panel has the same clamp, but **that is a different
+    /// function** and a hand-written `config.toml` does not go through it. If this is removed,
+    /// `confirm_threshold = -1` overflows at `(-1i64) as usize` and breaks silently, with **the
+    /// gate never firing**.
     #[test]
     fn editor_confirm_threshold_is_clamped_on_read() {
-        // (説明, 保存されている値, 解決結果)
+        // (description, stored value, resolved result)
         let cases: [(&str, Option<i64>, usize); 5] = [
             (
-                "未設定は既定",
+                "unset is the default",
                 None,
                 DEFAULT_LAUNCH_CONFIRM_THRESHOLD as usize,
             ),
-            ("0 は確認しない", Some(0), 0),
-            ("そのまま通る", Some(25), 25),
-            ("負値は 0 へ（桁あふれさせない）", Some(-1), 0),
+            ("0 means never confirm", Some(0), 0),
+            ("passes through as is", Some(25), 25),
+            ("a negative value becomes 0 (no overflow)", Some(-1), 0),
             (
-                "桁違いは上限で頭打ち",
+                "an order of magnitude too large is capped at the upper limit",
                 Some(MAX_LAUNCH_CONFIRM_THRESHOLD + 1),
                 MAX_LAUNCH_CONFIRM_THRESHOLD as usize,
             ),
@@ -6109,24 +6185,25 @@ show_tree_view = true
         }
     }
 
-    /// ユーザーコマンドの確認閾値も読み出し側でクランプする（#1345）。
+    /// The confirmation threshold of user commands is also clamped on the reading side (#1345).
     ///
-    /// `[editor]` と同じ定数を共有していても**アクセサは別**なので、片方のクランプを外しても
-    /// もう片方のテストは緑のままである。同じ表をこちらでも通す。
+    /// Even though it shares the same constants with `[editor]`, **the accessors are separate**,
+    /// so removing the clamp on one side leaves the test on the other side green. The same table
+    /// is run through here too.
     #[test]
     fn user_command_confirm_threshold_is_clamped_on_read() {
-        // (説明, 保存されている値, 解決結果)
+        // (description, stored value, resolved result)
         let cases: [(&str, Option<i64>, usize); 5] = [
             (
-                "未設定は既定",
+                "unset is the default",
                 None,
                 DEFAULT_LAUNCH_CONFIRM_THRESHOLD as usize,
             ),
-            ("0 は確認しない", Some(0), 0),
-            ("そのまま通る", Some(25), 25),
-            ("負値は 0 へ（桁あふれさせない）", Some(-1), 0),
+            ("0 means never confirm", Some(0), 0),
+            ("passes through as is", Some(25), 25),
+            ("a negative value becomes 0 (no overflow)", Some(-1), 0),
             (
-                "桁違いは上限で頭打ち",
+                "an order of magnitude too large is capped at the upper limit",
                 Some(MAX_LAUNCH_CONFIRM_THRESHOLD + 1),
                 MAX_LAUNCH_CONFIRM_THRESHOLD as usize,
             ),
@@ -6143,24 +6220,25 @@ show_tree_view = true
             assert_eq!(
                 roundtrip(config).user_command_confirm_threshold(),
                 expected,
-                "{desc}（TOML 往復後）"
+                "{desc} (after the TOML roundtrip)"
             );
         }
 
-        // セクションごと無い旧 config も既定として読める。
+        // An old config without the whole section can also be read as the default.
         assert_eq!(
             AppConfig::default().user_command_confirm_threshold(),
             DEFAULT_LAUNCH_CONFIRM_THRESHOLD as usize
         );
     }
 
-    /// `per_item` は未設定・`false` が「1 回だけ起動」で、TOML 往復でも変わらない（#1345）。
+    /// For `per_item`, unset and `false` mean "launch only once", and this does not change across
+    /// a TOML roundtrip (#1345).
     ///
-    /// 既定が**書かれていない状態と同じ**であることの番人。ここが真へ倒れると、設定を
-    /// 触っていない環境の登録が黙って N プロセスを起こすようになる。
+    /// A guard that the default is **the same as the not-written state**. If this flips to true,
+    /// entries in an environment where the settings were not touched silently start N processes.
     #[test]
     fn per_item_defaults_to_a_single_launch_and_survives_a_roundtrip() {
-        // (保存されている値, 解決結果)
+        // (stored value, resolved result)
         let cases = [(None, false), (Some(false), false), (Some(true), true)];
 
         for (stored, expected) in cases {
@@ -6178,13 +6256,14 @@ show_tree_view = true
             assert_eq!(
                 read(&roundtrip(config)),
                 expected,
-                "{stored:?}（TOML 往復後）"
+                "{stored:?} (after the TOML roundtrip)"
             );
         }
     }
 
-    /// 内蔵コマンドの列（#1536）だけを持つ登録は実行できる。実行ファイルと列の**両方**を
-    /// 持つ登録は、どちらを動かすかを決められないので実行できない（ランチャーから落ちる）。
+    /// An entry that has only a sequence of built-in commands (#1536) can be run. An entry that
+    /// has **both** an executable and a sequence cannot decide which one to run, so it cannot be
+    /// run (it is dropped from the launcher).
     #[test]
     fn steps_entry_is_runnable_without_program() {
         let entry = |program: Option<&str>, steps: Option<&[&str]>| UserCommandConfig {
@@ -6195,20 +6274,20 @@ show_tree_view = true
         };
         type Case<'a> = (Option<&'a str>, Option<&'a [&'a str]>, bool, &'a str);
         let cases: [Case; 6] = [
-            (None, Some(&["select-all"]), true, "列だけ"),
-            (Some("tool.exe"), None, true, "実行ファイルだけ（従来）"),
-            (Some("tool.exe"), Some(&["select-all"]), false, "両方"),
-            (None, None, false, "どちらも無い"),
-            (None, Some(&[]), false, "空の列"),
-            (None, Some(&["  ", ""]), false, "空欄だけの列"),
+            (None, Some(&["select-all"]), true, "sequence only"),
+            (Some("tool.exe"), None, true, "executable only (old)"),
+            (Some("tool.exe"), Some(&["select-all"]), false, "both"),
+            (None, None, false, "neither"),
+            (None, Some(&[]), false, "empty sequence"),
+            (None, Some(&["  ", ""]), false, "sequence of blanks only"),
         ];
         for (program, steps, expected, desc) in cases {
             assert_eq!(entry(program, steps).is_runnable(), expected, "{desc}");
         }
     }
 
-    /// `steps`（#1536）は前後の空白と空欄の要素を落として読み、TOML 往復で保持し、
-    /// 未設定なら出力にキー自体が出ない。
+    /// `steps` (#1536) is read with surrounding whitespace and blank elements dropped, is kept
+    /// across a TOML roundtrip, and the key itself does not appear in the output when unset.
     #[test]
     fn user_command_steps_round_trip_and_are_omitted_when_unset() {
         let config = AppConfig {
@@ -6237,14 +6316,12 @@ show_tree_view = true
             ..Default::default()
         };
         let text = toml::to_string(&unset).expect("serialize");
-        assert!(
-            !text.contains("steps"),
-            "未設定の steps を書き出した: {text}"
-        );
+        assert!(!text.contains("steps"), "wrote out an unset steps: {text}");
     }
 
-    /// 自然順ソートはオプトアウト（#1357）。セクションごと無い旧 config でも有効として扱い、
-    /// `false` を明示したときだけ素の辞書順へ戻す。
+    /// Natural-order sort is opt-out (#1357). An old config without the whole section is also
+    /// treated as enabled, and it returns to plain lexicographic order only when `false` is given
+    /// explicitly.
     #[test]
     fn test_natural_sort_enabled_defaults_to_true() {
         assert!(AppConfig::default().natural_sort_enabled());
@@ -6256,12 +6333,13 @@ show_tree_view = true
             ..Default::default()
         };
         assert!(!config.natural_sort_enabled());
-        // TOML 往復で設定が保たれる（OFF が保存されずに ON へ戻らない）。
+        // The setting survives a TOML roundtrip (OFF is not left unsaved and reverted to ON).
         assert!(!roundtrip(config).natural_sort_enabled());
     }
 
-    /// Everything の索引利用はオプトアウト（#651）。セクションごと無い旧 config でも有効
-    /// として扱い、`false` を明示したときだけ走査のみへ戻る。
+    /// Using the Everything index is opt-out (#651). An old config without the whole section is
+    /// also treated as enabled, and it returns to scan-only only when `false` is given
+    /// explicitly.
     #[test]
     fn everything_search_is_on_by_default_and_roundtrips() {
         assert!(AppConfig::default().everything_search_enabled());
@@ -6272,16 +6350,17 @@ show_tree_view = true
         let enabled: AppConfig = toml::from_str("[search]\neverything = true").unwrap();
         assert!(enabled.everything_search_enabled());
 
-        // TOML 往復で設定が保たれる（OFF が保存されずに ON へ戻らない）。
+        // The setting survives a TOML roundtrip (OFF is not left unsaved and reverted to ON).
         assert!(!roundtrip(disabled).everything_search_enabled());
     }
 
-    /// 常時オートフィットはオプトイン（#1829）。セクションごと無い旧 config は従来どおり
-    /// （保存済みの列幅で開く）。
+    /// Always-on auto-fit is opt-in (#1829). An old config without the whole section behaves as
+    /// before (opens with the saved column widths).
     #[test]
     fn test_auto_fit_columns_defaults_to_false() {
-        // 既定は accessor 越しに見る。`DEFAULT_AUTO_FIT_COLUMNS` を直に assert すると定数の
-        // 評価になるだけで（clippy の `assertions_on_constants`）、解決の経路を 1 本も通らない。
+        // Look at the default through the accessor. Asserting on `DEFAULT_AUTO_FIT_COLUMNS`
+        // directly would merely evaluate a constant (clippy's `assertions_on_constants`) and
+        // would not pass through a single resolution route.
         assert!(!AppConfig::default().auto_fit_columns_enabled());
 
         let config = AppConfig {
@@ -6292,12 +6371,14 @@ show_tree_view = true
             ..Default::default()
         };
         assert!(config.auto_fit_columns_enabled());
-        // TOML 往復で設定が保たれる（ON が保存されずに既定へ戻らない）。
+        // The setting survives a TOML roundtrip (ON is not left unsaved and reverted to the
+        // default).
         assert!(roundtrip(config).auto_fit_columns_enabled());
     }
 
-    /// 列の自動非表示は既定で有効（#1422）。セクションごと無い旧 config でも有効、明示の
-    /// false だけが無効にし、TOML 往復で保たれる。
+    /// Auto-hiding of columns is enabled by default (#1422). An old config without the whole
+    /// section is also enabled, only an explicit false disables it, and this is kept across a
+    /// TOML roundtrip.
     #[test]
     fn test_auto_hide_columns_defaults_to_true() {
         assert!(AppConfig::default().auto_hide_columns_enabled());
@@ -6310,23 +6391,28 @@ show_tree_view = true
             ..Default::default()
         };
         assert!(!disabled.auto_hide_columns_enabled());
-        // TOML 往復で設定が保たれる（false が保存されずに既定の true へ戻らない）。
+        // The setting survives a TOML roundtrip (false is not left unsaved and reverted to the
+        // default true).
         assert!(!roundtrip(disabled).auto_hide_columns_enabled());
     }
 
-    /// プレビューのファイル送りが隣のフォルダーへ続けて閲覧するのはオプトイン（#1408）。
-    /// セクションごと無い旧 config は従来どおり（フォルダーの端で止まる）。
+    /// Having the preview's file stepping continue browsing into the neighboring folder is opt-in
+    /// (#1408). An old config without the whole section behaves as before (stops at the edge of
+    /// the folder).
     #[test]
     fn test_preview_advance_across_folders_defaults_to_false() {
         assert!(!AppConfig::default().preview_advance_across_folders());
 
-        // `[preview]` セクションを持たない旧 config でも false のまま（#1289 の規約）。
-        let legacy: AppConfig = toml::from_str("version = 1").expect("最小の config を読めない");
+        // It stays false even for an old config without a `[preview]` section (the convention of
+        // #1289).
+        let legacy: AppConfig =
+            toml::from_str("version = 1").expect("cannot read the minimal config");
         assert!(!legacy.preview_advance_across_folders());
     }
 
-    /// TOML 往復で ON/OFF どちらも保たれる（#1408）。`false` を明示した場合にキーが落ちて
-    /// 旧 `true` が生き残る、を防ぐ（#1429 以降と同じ形）。
+    /// Both ON and OFF are kept across a TOML roundtrip (#1408). This prevents the key from being
+    /// dropped when `false` is given explicitly, letting the old `true` survive (the same shape
+    /// as #1429 onward).
     #[test]
     fn test_preview_advance_across_folders_survives_a_roundtrip() {
         let enabled = AppConfig {
@@ -6348,11 +6434,15 @@ show_tree_view = true
         let back = roundtrip(disabled)
             .preview
             .and_then(|c| c.advance_across_folders);
-        assert_eq!(back, Some(false), "false を明示したキーが落ちないこと");
+        assert_eq!(
+            back,
+            Some(false),
+            "the key with an explicit false must not be dropped"
+        );
     }
 
-    /// スライドショーの間隔（#2015）は未設定なら既定 5 秒。`[preview]` セクション自体が
-    /// 無い旧 config でも同じ（#1289 の規約）。
+    /// The slideshow interval (#2015) defaults to 5 seconds when unset. The same holds for an old
+    /// config without the `[preview]` section itself (the convention of #1289).
     #[test]
     fn preview_slideshow_interval_defaults_to_five_seconds() {
         assert_eq!(
@@ -6360,15 +6450,16 @@ show_tree_view = true
             DEFAULT_SLIDESHOW_INTERVAL_SECS as u32
         );
 
-        let legacy: AppConfig = toml::from_str("version = 1").expect("最小の config を読めない");
+        let legacy: AppConfig =
+            toml::from_str("version = 1").expect("cannot read the minimal config");
         assert_eq!(
             legacy.preview_slideshow_interval_secs(),
             DEFAULT_SLIDESHOW_INTERVAL_SECS as u32
         );
     }
 
-    /// 範囲外の値は読み出し時に [`MIN_SLIDESHOW_INTERVAL_SECS`]〜[`MAX_SLIDESHOW_INTERVAL_SECS`]
-    /// へクランプする（`inactive_opacity` と同じ形）。
+    /// An out-of-range value is clamped on reading to [`MIN_SLIDESHOW_INTERVAL_SECS`] through
+    /// [`MAX_SLIDESHOW_INTERVAL_SECS`] (the same shape as `inactive_opacity`).
     #[test]
     fn preview_slideshow_interval_is_clamped_into_range() {
         let zero = AppConfig {
@@ -6399,7 +6490,7 @@ show_tree_view = true
         assert_eq!(too_large.preview_slideshow_interval_secs(), 3600);
     }
 
-    /// TOML 往復で明示的な値が保たれる（#2015）。
+    /// An explicit value is kept across a TOML roundtrip (#2015).
     #[test]
     fn preview_slideshow_interval_survives_a_roundtrip() {
         let config = AppConfig {
@@ -6412,8 +6503,9 @@ show_tree_view = true
         assert_eq!(roundtrip(config).preview_slideshow_interval_secs(), 12);
     }
 
-    /// プレビューの除外パターン（#1471）は TOML 往復で順序ごと保たれる。UNC の `\\` が
-    /// エスケープの往復で崩れると、ネットワーク全体を外したつもりで外れない。
+    /// The preview's exclusion patterns (#1471) are kept, order included, across a TOML
+    /// roundtrip. If the UNC `\\` breaks in the escape roundtrip, the whole network is not
+    /// excluded even though it was meant to be.
     #[test]
     fn preview_excludes_survive_a_roundtrip() {
         let patterns = vec![r"\\*".to_string(), "*.pdf".to_string()];
@@ -6428,20 +6520,21 @@ show_tree_view = true
         assert_eq!(back, Some(patterns));
     }
 
-    /// `[columns]` は他のキーを 1 つも書いていない config からでも読める（#1289 の規約）。
-    /// セクション単位の `#[serde(default)]` が落ちると、このファイルは丸ごと捨てられて
-    /// 「書いた設定が全部効かない」になる。
+    /// `[columns]` can be read even from a config that writes none of the other keys (the
+    /// convention of #1289). If the section-level `#[serde(default)]` is lost, this file is
+    /// thrown away as a whole and becomes "none of the settings I wrote take effect".
     #[test]
     fn auto_fit_survives_a_config_file_with_nothing_else() {
         let toml_str = "\
 [columns]
 auto_fit = true
 ";
-        let config: AppConfig = toml::from_str(toml_str).expect("最小の config を読めない");
+        let config: AppConfig = toml::from_str(toml_str).expect("cannot read the minimal config");
         assert!(config.auto_fit_columns_enabled());
     }
 
-    /// カーソル移動の 3 トグル（#1482）は既定オフで、TOML 往復で保たれる。
+    /// The 3 cursor-movement toggles (#1482) are off by default and are kept across a TOML
+    /// roundtrip.
     #[test]
     fn test_cursor_nav_toggles_default_false_and_roundtrip() {
         let d = AppConfig::default();
@@ -6464,8 +6557,8 @@ auto_fit = true
         assert!(loaded.root_backspace_opens_drives());
     }
 
-    /// 即時フィルター中の「上へ」でまずフィルターを解除するのはオプトイン（#1442）。
-    /// セクションごと無い旧 config は従来どおり（1 回で親へ移動）。
+    /// Having "Up" during an instant filter first clear the filter is opt-in (#1442). An old
+    /// config without the whole section behaves as before (moves to the parent in one step).
     #[test]
     fn test_filter_clear_on_go_up_defaults_to_false() {
         assert!(!AppConfig::default().filter_clear_on_go_up());
@@ -6479,12 +6572,14 @@ auto_fit = true
             ..Default::default()
         };
         assert!(config.filter_clear_on_go_up());
-        // TOML 往復で設定が保たれる（ON が保存されずに既定へ戻らない）。
+        // The setting survives a TOML roundtrip (ON is not left unsaved and reverted to the
+        // default).
         assert!(roundtrip(config).filter_clear_on_go_up());
     }
 
-    /// 全フォルダー共通の常時非表示パターン（#1457）。既定は空スライス、設定すれば TOML 往復で
-    /// 保たれ、`[filter]` の他のキーと同じ生 TOML の実 load 経路でも読める。
+    /// The always-hidden patterns common to all folders (#1457). The default is an empty slice;
+    /// once set they are kept across a TOML roundtrip and can also be read through the real load
+    /// route of raw TOML, like the other keys of `[filter]`.
     #[test]
     fn test_filter_hide_patterns_round_trip() {
         assert!(AppConfig::default().global_hide_patterns().is_empty());
@@ -6507,19 +6602,20 @@ auto_fit = true
         );
 
         let loaded: AppConfig = toml::from_str("[filter]\nhide_patterns = ['Thumbs.db']\n")
-            .expect("hide_patterns のみの config を読めない");
+            .expect("cannot read a config with only hide_patterns");
         assert_eq!(loaded.global_hide_patterns(), &["Thumbs.db".to_string()]);
 
         let empty_section: AppConfig =
-            toml::from_str("[filter]\n").expect("空セクションでも読める");
+            toml::from_str("[filter]\n").expect("an empty section can also be read");
         assert!(empty_section.global_hide_patterns().is_empty());
     }
 
-    /// `[filter]` セクションが在ってキーだけ無い config でも、そのキーだけが既定になる
-    /// （#1289 のコンテナ `#[serde(default)]` が効く）。
+    /// Even for a config that has the `[filter]` section but lacks a key, only that key becomes
+    /// the default (the container `#[serde(default)]` of #1289 takes effect).
     #[test]
     fn test_filter_section_without_key_falls_back_to_default() {
-        let loaded: AppConfig = toml::from_str("[filter]\n").expect("空セクションでも読める");
+        let loaded: AppConfig =
+            toml::from_str("[filter]\n").expect("an empty section can also be read");
         assert!(!loaded.filter_clear_on_go_up());
     }
 
@@ -6559,19 +6655,21 @@ auto_fit = true
 
     #[test]
     fn test_registered_folder_display_label_local_path_not_decoded() {
-        // ローカルパスのパーセント記号は変換しない（実在ディレクトリ名を変えない）
+        // The percent sign in a local path is not converted (so the name of a real directory is
+        // not changed)
         let f = RegisteredFolder::new("C:\\Projects\\foo%20bar".to_string());
         assert_eq!(f.display_label(), "foo%20bar");
     }
 
     #[test]
     fn test_registered_folder_alias_none_is_omitted_and_some_roundtrips() {
-        // None のときは TOML にキーを出さない（既存の設定ファイルの見た目を変えない）。
+        // When None, the key is not written to TOML (so the look of an existing settings file does
+        // not change).
         let plain = AppConfig {
             registered_folders: Some(vec![RegisteredFolder::new("C:\\p".to_string())]),
             ..AppConfig::default()
         };
-        let text = toml::to_string(&plain).expect("シリアライズできる");
+        let text = toml::to_string(&plain).expect("can be serialized");
         assert!(!text.contains("alias"), "{text}");
 
         let mut aliased = RegisteredFolder::new("C:\\p".to_string());
@@ -6580,10 +6678,10 @@ auto_fit = true
             registered_folders: Some(vec![aliased]),
             ..AppConfig::default()
         };
-        let text = toml::to_string(&config).expect("シリアライズできる");
+        let text = toml::to_string(&config).expect("can be serialized");
         assert!(text.contains("alias"), "{text}");
-        let loaded: AppConfig = toml::from_str(&text).expect("読み戻せる");
-        let folders = loaded.registered_folders.expect("登録フォルダーが残る");
+        let loaded: AppConfig = toml::from_str(&text).expect("can be read back");
+        let folders = loaded.registered_folders.expect("the bookmarks remain");
         assert_eq!(folders[0].alias.as_deref(), Some("仕事"));
     }
 
@@ -6614,8 +6712,9 @@ auto_fit = true
 
     #[test]
     fn test_cloud_enabled_defaults_false_when_unset() {
-        // enabled 未設定（config 構造体ごと None、または enabled = None）は
-        // すべて無効扱い（既定オフ）。明示的に enabled = true を書いたサービスのみ表示する。
+        // An unset enabled (the whole config struct being None, or enabled = None) is always
+        // treated as disabled (off by default). Only services that explicitly write
+        // enabled = true are shown.
         let config = AppConfig::default();
         assert!(!config.sharepoint_enabled());
         assert!(!config.onedrive_enabled());
@@ -6623,7 +6722,7 @@ auto_fit = true
         assert!(!config.dropbox_enabled());
         assert!(!config.box_enabled());
         assert!(!config.pcloud_enabled());
-        // `[pcloud]` 節があっても `enabled` を書かなければ無効のまま。
+        // Even with a `[pcloud]` section, it stays disabled unless `enabled` is written.
         let section_only = AppConfig {
             pcloud: Some(PCloudConfig::default()),
             ..Default::default()
@@ -6631,10 +6730,12 @@ auto_fit = true
         assert!(!section_only.pcloud_enabled());
     }
 
-    /// **設定を書いていない利用者の書き出し形式は #1874 の固定値のまま**（#1885）。
+    /// **The export format of users who have not written any settings stays at the fixed values
+    /// of #1874** (#1885).
     ///
-    /// セクションごと無い旧 config も、`[google_drive]` は在るが `export_*` を書いていない
-    /// config も同じ既定へ倒れる。ここが動くと、更新しただけで出力の形が変わる。
+    /// Both an old config without the whole section and a config that has `[google_drive]` but
+    /// does not write `export_*` fall back to the same default. If this moves, the shape of the
+    /// output changes just from updating.
     #[test]
     fn google_export_formats_default_when_unset() {
         use crate::domain::google_export::GoogleExportFormats;
@@ -6642,7 +6743,7 @@ auto_fit = true
         assert_eq!(
             AppConfig::default().google_export_formats(),
             GoogleExportFormats::default(),
-            "セクションごと無い config"
+            "a config without the whole section"
         );
         let with_section = AppConfig {
             google_drive: Some(GoogleDriveConfig {
@@ -6654,14 +6755,16 @@ auto_fit = true
         assert_eq!(
             with_section.google_export_formats(),
             GoogleExportFormats::default(),
-            "`export_*` を書いていない config"
+            "a config that does not write `export_*`"
         );
     }
 
-    /// **書いた綴りが種別ごとに反映され、未知の綴りだけが既定へ倒れる**（#1885）。
+    /// **The spelling written is reflected per kind, and only an unknown spelling falls back to
+    /// the default** (#1885).
     ///
-    /// 1 つでも綴りを間違えると全部が既定へ落ちる実装だと、直したつもりの利用者が
-    /// 「他の 3 つも効かなくなった」に当たる。倒すのは間違えた種別だけ。
+    /// With an implementation where a single misspelling drops everything to the default, a user
+    /// who thinks they fixed it hits "the other 3 stopped working too". Only the kind that was
+    /// misspelled falls back.
     #[test]
     fn google_export_formats_read_each_kind_and_fall_back_per_kind() {
         use crate::domain::google_export::{
@@ -6672,7 +6775,8 @@ auto_fit = true
             google_drive: Some(GoogleDriveConfig {
                 export_document: Some("pdf".to_string()),
                 export_spreadsheet: Some("csv".to_string()),
-                // 他の種別でしか選べない綴り＝この種別では未知。ここだけ既定へ倒れる。
+                // A spelling that can be chosen only for another kind = unknown for this kind.
+                // Only this one falls back to the default.
                 export_presentation: Some("epub".to_string()),
                 export_drawing: Some("SVG".to_string()),
                 ..Default::default()
@@ -6685,13 +6789,17 @@ auto_fit = true
         assert_eq!(
             formats.presentation,
             PresentationFormat::Pptx,
-            "未知の綴りはその種別だけが既定へ倒れること"
+            "an unknown spelling must fall back to the default for that kind only"
         );
-        assert_eq!(formats.drawing, DrawingFormat::Svg, "大小は区別しない");
+        assert_eq!(
+            formats.drawing,
+            DrawingFormat::Svg,
+            "case is not distinguished"
+        );
     }
 
-    /// `export_*` が toml を往復する（#1885）。書き出せていなければ、設定ダイアログで選んでも
-    /// 次の起動で既定へ戻る。
+    /// `export_*` survives a toml roundtrip (#1885). If it is not written out, the choice made in
+    /// the settings dialog reverts to the default on the next launch.
     #[test]
     fn google_export_formats_survive_a_toml_roundtrip() {
         use crate::domain::google_export::DocumentFormat;
@@ -6722,16 +6830,16 @@ auto_fit = true
             }),
             ..Default::default()
         };
-        // 明示 true は有効、明示 false は無効。
+        // An explicit true is enabled, an explicit false is disabled.
         assert!(config.sharepoint_enabled());
         assert!(!config.dropbox_enabled());
-        // enabled を持たないサービスは無効扱い（既定オフ）。
+        // A service without enabled is treated as disabled (off by default).
         assert!(!config.onedrive_enabled());
     }
 
     #[test]
     fn test_cloud_enabled_roundtrip() {
-        // enabled = Some(true) が toml 往復で保持されることを確認。
+        // Check that enabled = Some(true) is kept across a toml roundtrip.
         let config = AppConfig {
             box_storage: Some(BoxConfig {
                 client_id: Some("box-client".to_string()),
@@ -6744,7 +6852,8 @@ auto_fit = true
         assert!(loaded.box_enabled());
     }
 
-    /// `[pcloud] enabled = true` は toml 往復で残り、`false` / 未設定は無効のまま。
+    /// `[pcloud] enabled = true` remains across a toml roundtrip, and `false` / unset stay
+    /// disabled.
     #[test]
     fn test_pcloud_enabled_roundtrip() {
         let config = AppConfig {
@@ -6756,7 +6865,7 @@ auto_fit = true
         let toml_str = toml::to_string(&config).expect("serialize");
         assert!(
             toml_str.contains("[pcloud]"),
-            "toml セクションは [pcloud] であるべき: {toml_str}"
+            "the toml section should be [pcloud]: {toml_str}"
         );
         assert!(roundtrip(config).pcloud_enabled());
 
@@ -6768,8 +6877,8 @@ auto_fit = true
 
     #[test]
     fn test_box_config_toml_roundtrip_uses_box_section() {
-        // `box` は Rust の予約語のためフィールド名は box_storage だが、
-        // serde rename により toml セクションは [box] になることを確認する。
+        // `box` is a Rust reserved word, so the field name is box_storage, but check that the
+        // serde rename makes the toml section [box].
         let config = AppConfig {
             box_storage: Some(BoxConfig {
                 client_id: Some("box-client".to_string()),
@@ -6781,7 +6890,7 @@ auto_fit = true
         let toml_str = toml::to_string(&config).expect("serialize");
         assert!(
             toml_str.contains("[box]"),
-            "toml セクションは [box] であるべき: {toml_str}"
+            "the toml section should be [box]: {toml_str}"
         );
         let loaded = roundtrip(config);
         let box_cfg = loaded.box_storage.expect("box config should be present");
@@ -6790,7 +6899,7 @@ auto_fit = true
 
     #[test]
     fn test_box_config_client_secret_not_serialized() {
-        // client_secret は DPAPI 保護のため toml へ書き出さない（skip_serializing）。
+        // client_secret is DPAPI-protected, so it is not written to toml (skip_serializing).
         let config = AppConfig {
             box_storage: Some(BoxConfig {
                 client_id: Some("box-client".to_string()),
@@ -6804,7 +6913,8 @@ auto_fit = true
         assert!(!toml_str.contains("client_secret"));
     }
 
-    /// #1359: `cascade` は欠落で false、true は往復で残り、false は保存で省略される。
+    /// #1359: `cascade` is false when absent, true remains across a roundtrip, and false is
+    /// omitted on save.
     #[test]
     fn registered_folder_cascade_roundtrips_and_defaults_false() {
         let loaded: AppConfig = toml::from_str(
@@ -6813,15 +6923,15 @@ auto_fit = true
         .expect("deserialize");
         let folders = loaded.registered_folders.clone().expect("folders");
         assert_eq!(folders.len(), 3);
-        assert!(!folders[0].cascade, "cascade 欠落は false");
-        assert!(folders[1].cascade, "cascade = true は true");
+        assert!(!folders[0].cascade, "an absent cascade is false");
+        assert!(folders[1].cascade, "cascade = true is true");
         assert!(!folders[2].cascade);
 
         let serialized = toml::to_string(&loaded).expect("serialize");
         assert_eq!(
             serialized.matches("cascade").count(),
             1,
-            "true のエントリだけ cascade を書く: {serialized}"
+            "write cascade only for the entry that is true: {serialized}"
         );
         assert!(serialized.contains("cascade = true"));
         let again = roundtrip(loaded);
@@ -6831,11 +6941,11 @@ auto_fit = true
 
     #[test]
     fn test_registered_folder_toml_roundtrip_sharepoint() {
-        // SharePoint https:// URL が TOML で正しく往復できることを確認する
+        // Check that a SharePoint https:// URL roundtrips correctly through TOML
         use crate::domain::virtual_path::VirtualPath;
         let url = "https://contoso.sharepoint.com/sites/Team/Shared%20Documents";
         let folder = roundtrip_single_folder(url);
-        // VirtualPath として復元できることも確認
+        // Also check that it can be restored as a VirtualPath
         assert_eq!(
             VirtualPath::from_string(&folder.path),
             VirtualPath::SharePoint {
@@ -6846,11 +6956,11 @@ auto_fit = true
 
     #[test]
     fn test_registered_folder_toml_roundtrip_onedrive() {
-        // OneDrive https:// URL が TOML で正しく往復できることを確認する
+        // Check that a OneDrive https:// URL roundtrips correctly through TOML
         use crate::domain::virtual_path::VirtualPath;
         let url = "https://contoso-my.sharepoint.com/personal/user_contoso_com/Documents/folder";
         let folder = roundtrip_single_folder(url);
-        // VirtualPath として復元できることも確認
+        // Also check that it can be restored as a VirtualPath
         assert_eq!(
             VirtualPath::from_string(&folder.path),
             VirtualPath::OneDrive {
@@ -6861,7 +6971,7 @@ auto_fit = true
 
     #[test]
     fn test_registered_folder_toml_roundtrip_local() {
-        // ローカルパスが TOML で正しく往復できることを確認する
+        // Check that a local path roundtrips correctly through TOML
         use crate::domain::virtual_path::VirtualPath;
         let path = "C:\\Users\\foo\\Documents";
         let folder = roundtrip_single_folder(path);
@@ -6873,7 +6983,7 @@ auto_fit = true
 
     #[test]
     fn test_registered_folder_toml_roundtrip_unc() {
-        // UNCパス（\\server\share）が TOML で正しく往復できることを確認する
+        // Check that a UNC path (\\server\share) roundtrips correctly through TOML
         use crate::domain::virtual_path::VirtualPath;
         let path = r"\\server\share\folder";
         let folder = roundtrip_single_folder(path);
@@ -6883,7 +6993,8 @@ auto_fit = true
 
     #[test]
     fn test_file_colors_defaults_when_section_absent() {
-        // #865: セクションごと無い旧 config は「内蔵パレットで色分け・隠しは淡色」。
+        // #865: An old config without the whole section means "color by the built-in palette,
+        // hidden items dimmed".
         let config = AppConfig::default();
         assert!(config.file_colors_enabled());
         assert!(config.dim_hidden_files());
@@ -6943,13 +7054,14 @@ auto_fit = true
                 .map(String::as_str),
             Some("#D9A6F2")
         );
-        // 逆のテーマ側は空（片方だけ書いた設定がもう片方へ漏れない）。
+        // The opposite theme side is empty (a setting written for only one side does not leak
+        // into the other).
         assert!(parsed.file_color_overrides(false).get("archive").is_none());
-        // 偽装名の警告（#1372）も同じセクションを往復する。
+        // The disguised-name warning (#1372) also roundtrips through the same section.
         assert!(!parsed.warn_suspicious_names());
         assert_eq!(parsed.suspicious_name_color(false), Some("#A3006E"));
         assert_eq!(parsed.suspicious_name_color(true), Some("#FF8AC8"));
-        // 経過時間の色分け（#1416）も同じセクションを往復する。
+        // The coloring by elapsed time (#1416) also roundtrips through the same section.
         assert!(parsed.modified_age_colors_enabled());
         assert_eq!(
             parsed
@@ -6965,19 +7077,20 @@ auto_fit = true
                 .map(String::as_str),
             Some("#A8B0BE")
         );
-        // ここもテーマを跨がない（ライトに書いた帯がダーク側へ漏れない）。
+        // This too does not cross themes (a band written for light does not leak into dark).
         assert!(
             parsed
                 .modified_age_color_overrides(true)
                 .get("day")
                 .is_none()
         );
-        // 属性の色分けと作成日時の色分け（#1438）も同じセクションを往復する。
+        // The coloring by attribute and by creation time (#1438) also roundtrip through the same
+        // section.
         assert!(parsed.attribute_colors_enabled());
         assert!(parsed.created_age_colors_enabled());
         let rules = parsed
             .attribute_color_rules()
-            .expect("規則が往復していない");
+            .expect("the rules did not roundtrip");
         assert_eq!(rules.len(), 1);
         assert_eq!(rules[0].attr.as_deref(), Some("readonly"));
         assert_eq!(rules[0].light.as_deref(), Some("#467800"));
@@ -6986,7 +7099,8 @@ auto_fit = true
 
     #[test]
     fn attribute_and_created_age_colors_are_opt_in() {
-        // #1438: どちらも未設定は無効。規則は「書いていない」と「空の表を書いた」を潰さない。
+        // #1438: Both are disabled when unset. The rules do not collapse "not written" and
+        // "wrote an empty table" into one.
         let config = AppConfig::default();
         assert!(!config.attribute_colors_enabled());
         assert!(!config.created_age_colors_enabled());
@@ -7002,8 +7116,9 @@ auto_fit = true
         assert_eq!(empty.attribute_color_rules(), Some(&[][..]));
     }
 
-    /// #1416: 経過時間の色分けは**オプトイン**。キーが無い config でも、`[file_colors]` の
-    /// 他の軸（既定オン）に引きずられて有効にならない。
+    /// #1416: The coloring by elapsed time is **opt-in**. Even for a config without the key, it
+    /// is not enabled by being dragged along by the other axes of `[file_colors]` (on by
+    /// default).
     #[test]
     fn test_modified_age_colors_default_to_off() {
         assert!(!AppConfig::default().modified_age_colors_enabled());
@@ -7017,7 +7132,8 @@ auto_fit = true
                 .modified_age_color_overrides(true)
                 .is_empty()
         );
-        // セクションはあるがキーが無い場合も同じ（他の軸は有効のまま）。
+        // The same holds when the section exists but the key does not (the other axes stay
+        // enabled).
         let config = AppConfig {
             file_colors: Some(FileColorConfig::default()),
             ..Default::default()
@@ -7026,13 +7142,14 @@ auto_fit = true
         assert!(config.file_colors_enabled());
     }
 
-    /// #1372: `[file_colors]` に警告のキーが無い旧 config は「有効・内蔵既定色」として扱う。
+    /// #1372: An old config whose `[file_colors]` has no warning key is treated as "enabled,
+    /// built-in default color".
     #[test]
     fn test_suspicious_name_warning_defaults_to_on() {
         assert!(AppConfig::default().warn_suspicious_names());
         assert_eq!(AppConfig::default().suspicious_name_color(false), None);
         assert_eq!(AppConfig::default().suspicious_name_color(true), None);
-        // セクションはあるがキーが無い場合も同じ。
+        // The same holds when the section exists but the key does not.
         let config = AppConfig {
             file_colors: Some(FileColorConfig::default()),
             ..Default::default()
@@ -7041,17 +7158,17 @@ auto_fit = true
         assert_eq!(config.suspicious_name_color(false), None);
     }
 
-    /// #1429: `[panes]` セクションごと無い旧 config は減光しない（オプトイン）。
+    /// #1429: An old config without the whole `[panes]` section does not dim (opt-in).
     #[test]
     fn test_inactive_pane_dim_defaults_to_off() {
         assert_eq!(AppConfig::default().inactive_pane_dim_alpha(), 0);
-        // セクションはあるがキーが無い場合も同じ（既定オフ）。
+        // The same holds when the section exists but the key does not (off by default).
         let config = AppConfig {
             panes: Some(PaneConfig::default()),
             ..Default::default()
         };
         assert_eq!(config.inactive_pane_dim_alpha(), 0);
-        // 不透明度だけ書いても、有効化しなければ減光しない。
+        // Writing only the opacity does not dim unless it is enabled.
         let config = AppConfig {
             panes: Some(PaneConfig {
                 dim_inactive: None,
@@ -7062,8 +7179,8 @@ auto_fit = true
         assert_eq!(config.inactive_pane_dim_alpha(), 0);
     }
 
-    /// #1429: 有効時のベール不透明度は `255 * (100 - 不透明度%) / 100`。
-    /// 既定（80%）は 51、100% は「減光なし」と同義の 0 になる。
+    /// #1429: When enabled, the veil opacity is `255 * (100 - opacity%) / 100`.
+    /// The default (80%) gives 51, and 100% gives 0, which is synonymous with "no dimming".
     #[test]
     fn test_inactive_pane_dim_alpha_from_opacity() {
         let alpha_for = |opacity: Option<i64>| {
@@ -7076,11 +7193,12 @@ auto_fit = true
             }
             .inactive_pane_dim_alpha()
         };
-        assert_eq!(alpha_for(None), 51, "既定は 80% = 51/255");
+        assert_eq!(alpha_for(None), 51, "the default is 80% = 51/255");
         assert_eq!(alpha_for(Some(DEFAULT_INACTIVE_PANE_OPACITY)), 51);
-        assert_eq!(alpha_for(Some(100)), 0, "100% は減光なし");
+        assert_eq!(alpha_for(Some(100)), 0, "100% means no dimming");
         assert_eq!(alpha_for(Some(50)), 127);
-        // 範囲外は下限 50% / 上限 100% へクランプする（真っ暗にはしない）。
+        // Out of range is clamped to the lower limit 50% / upper limit 100% (it never goes pitch
+        // dark).
         assert_eq!(
             alpha_for(Some(0)),
             alpha_for(Some(MIN_INACTIVE_PANE_OPACITY))
@@ -7092,8 +7210,8 @@ auto_fit = true
         assert_eq!(alpha_for(Some(1000)), 0);
     }
 
-    /// #1429: 範囲外の不透明度を書いても、そのキーだけがクランプされて他の設定は生き残る
-    /// （`AppConfig` 全体が既定へ落ちない）。
+    /// #1429: Even if an out-of-range opacity is written, only that key is clamped and the other
+    /// settings survive (the whole `AppConfig` does not fall back to its defaults).
     #[test]
     fn test_inactive_opacity_out_of_range_does_not_fail_the_whole_config() {
         let toml_str = r#"
@@ -7108,7 +7226,7 @@ inactive_opacity = 900
         assert_eq!(loaded.inactive_pane_dim_alpha(), 0);
     }
 
-    /// #1429: TOML 往復で設定が保たれる（再起動後も効く）。
+    /// #1429: The setting survives a TOML roundtrip (it still applies after a restart).
     #[test]
     fn test_panes_toml_roundtrip() {
         let config = AppConfig {
@@ -7125,7 +7243,7 @@ inactive_opacity = 900
         assert_eq!(parsed.inactive_pane_dim_alpha(), 76);
     }
 
-    /// #1429: 使っていないセクションは書き出さない（`file_colors` と同じ扱い）。
+    /// #1429: A section that is not used is not written out (treated the same as `file_colors`).
     #[test]
     fn test_panes_absent_section_is_not_serialized() {
         let toml_str = toml::to_string(&AppConfig::default()).expect("serialize");
@@ -7134,24 +7252,26 @@ inactive_opacity = 900
 
     #[test]
     fn test_file_colors_absent_section_is_not_serialized() {
-        // 使っていないセクションを書き出さない（`skip_serializing_if`）。既定 config を保存
-        // しただけで見覚えのないセクションが増えるのを避ける。
+        // A section that is not used is not written out (`skip_serializing_if`). This avoids
+        // unfamiliar sections appearing just from saving the default config.
         let toml_str = toml::to_string(&AppConfig::default()).expect("serialize");
         assert!(!toml_str.contains("file_colors"), "{toml_str}");
     }
 
     #[test]
     fn test_file_colors_unknown_entries_do_not_fail_the_whole_config() {
-        // 未知のグループ名・壊れた色があっても `AppConfig` 全体のデシリアライズは通り、
-        // 他の設定（ここでは language）が既定へ巻き戻らないこと。
-        // 既定 config を土台にする（`[window]` 等の必須フィールドを手書きしないため）。
-        // セクションは末尾に足す——TOML はテーブル見出し以降が同じテーブルに属するので、
-        // 途中へ挟むとトップレベルのキーがそのテーブルへ吸い込まれる。
+        // Even with an unknown group name or a broken color, the deserialization of the whole
+        // `AppConfig` goes through, and the other settings (here, language) are not rolled back to
+        // their defaults.
+        // Use the default config as the base (to avoid hand-writing required fields such as
+        // `[window]`).
+        // The section is appended at the end — in TOML everything after a table heading belongs to
+        // that table, so inserting it in the middle would swallow top-level keys into that table.
         let base = AppConfig {
             language: Some("ja".to_string()),
             ..Default::default()
         };
-        // 色の `#` が閉じ記号と衝突しないよう `r##"…"##`。
+        // Use `r##"…"##` so that the `#` of a color does not collide with the closing delimiter.
         let toml_str = format!(
             "{}{}",
             toml::to_string(&base).expect("serialize"),
@@ -7171,7 +7291,8 @@ nonexistent-group = "#FFFFFF"
 
     #[test]
     fn test_view_properties_default_is_all_none() {
-        // 器の既定は全項目 None（＝すべて上位フォールバックに委ねる）。
+        // The default of the container is None for every item (= everything is left to the
+        // upper-level fallback).
         let vp = ViewProperties::default();
         assert_eq!(vp.view_mode, None);
         assert_eq!(vp.sort_role, None);
@@ -7183,7 +7304,8 @@ nonexistent-group = "#FFFFFF"
 
     #[test]
     fn test_folder_views_toml_shape() {
-        // folder_views はパス文字列をクオートキーにしたネストテーブルになる（flatten 不使用）。
+        // folder_views becomes a nested table keyed by the path string as a quoted key (no
+        // flatten).
         let config = AppConfig {
             folder_views: Some(BTreeMap::from([(
                 "file://C:/Users/foo/Pictures".to_string(),
@@ -7196,14 +7318,14 @@ nonexistent-group = "#FFFFFF"
             ..Default::default()
         };
         let toml_str = toml::to_string(&config).expect("serialize");
-        // クオートキーのテーブル見出し。
+        // A table heading with a quoted key.
         assert!(
             toml_str.contains("[folder_views.\"file://C:/Users/foo/Pictures\"]"),
-            "folder_views はクオートキーのテーブルであるべき: {toml_str}"
+            "folder_views should be a table with quoted keys: {toml_str}"
         );
         assert!(toml_str.contains("sort_role = \"size\""), "{toml_str}");
         assert!(toml_str.contains("sort_descending = true"), "{toml_str}");
-        // None 項目は skip_serializing_if で書き出されない。
+        // None items are not written out because of skip_serializing_if.
         assert!(!toml_str.contains("view_mode"), "{toml_str}");
         assert!(!toml_str.contains("show_hidden"), "{toml_str}");
     }
@@ -7247,7 +7369,8 @@ nonexistent-group = "#FFFFFF"
         );
     }
 
-    /// 大小違いの綴りでも `location_match_key`（#2302）で同一の場所として引ける。
+    /// A spelling that differs only in case can still be looked up as the same location through
+    /// `location_match_key` (#2302).
     #[test]
     fn folder_view_matches_other_case() {
         use crate::domain::virtual_path::VirtualPath;
@@ -7283,7 +7406,8 @@ nonexistent-group = "#FFFFFF"
         assert!(config.folder_view(&b.to_canonical_url()).is_some());
     }
 
-    /// 大小違いの旧キーへ書くと、今の綴りの 1 件へ付け替わり中身も引き継ぐ（#2302）。
+    /// Writing to an old key that differs only in case moves it to the single entry in the
+    /// current spelling and carries the content over (#2302).
     #[test]
     fn set_folder_sort_rekeys_legacy_spelling() {
         let mut config = AppConfig {
@@ -7303,18 +7427,21 @@ nonexistent-group = "#FFFFFF"
             Vec::new(),
         );
         let views = config.folder_views.as_ref().expect("present");
-        assert_eq!(views.len(), 1, "重複が残ってはいけない: {views:?}");
-        let entry = views.get("file:///C:/Work/foo").expect("今の綴りのキー");
+        assert_eq!(views.len(), 1, "no duplicate may remain: {views:?}");
+        let entry = views
+            .get("file:///C:/Work/foo")
+            .expect("the key in the current spelling");
         assert_eq!(
             entry.view_mode,
             Some("grid".to_string()),
-            "旧キーの中身を引き継ぐ"
+            "the content of the old key is carried over"
         );
         assert_eq!(entry.sort_role, Some("size".to_string()));
         assert_eq!(entry.sort_descending, Some(false));
     }
 
-    /// 完全一致キーがあれば、他の大小違いキーは消えるが完全一致側の中身は保持する（#2302）。
+    /// If an exact-match key exists, the other keys that differ only in case are removed, but the
+    /// content of the exact-match side is kept (#2302).
     #[test]
     fn folder_view_entry_exact_match_drops_other_variants() {
         let mut config = AppConfig {
@@ -7343,17 +7470,24 @@ nonexistent-group = "#FFFFFF"
             Vec::new(),
         );
         let views = config.folder_views.as_ref().expect("present");
-        assert_eq!(views.len(), 1, "完全一致以外は消える: {views:?}");
-        let entry = views.get("file:///C:/Work/foo").expect("完全一致キー");
+        assert_eq!(
+            views.len(),
+            1,
+            "everything other than the exact match is removed: {views:?}"
+        );
+        let entry = views
+            .get("file:///C:/Work/foo")
+            .expect("the exact-match key");
         assert_eq!(
             entry.view_mode,
             Some("grid".to_string()),
-            "完全一致側の中身を保持する"
+            "the content of the exact-match side is kept"
         );
         assert_eq!(entry.sort_role, Some("name".to_string()));
     }
 
-    /// 大小違いの複数キーがあっても `clear_folder_view` は全部消す（#2302）。
+    /// Even with several keys that differ only in case, `clear_folder_view` removes them all
+    /// (#2302).
     #[test]
     fn clear_folder_view_removes_all_case_variants() {
         let mut config = AppConfig {
@@ -7379,7 +7513,7 @@ nonexistent-group = "#FFFFFF"
         assert!(config.folder_views.is_none());
     }
 
-    /// 大小を区別するスキームは別エントリのまま（#2302）。
+    /// A scheme that distinguishes case stays a separate entry (#2302).
     #[test]
     fn folder_view_case_sensitive_scheme_stays_distinct() {
         let config = AppConfig {
@@ -7397,10 +7531,10 @@ nonexistent-group = "#FFFFFF"
 
     #[test]
     fn test_keybindings_toml_roundtrip_via_try_into() {
-        // #41: [keybindings] は "chord = コマンド名" のフラットな文字列マップ。
-        // ConfigRepository::load と同じ toml::Value::try_into 経路で取りこぼさないこと
-        // （flatten 不使用の担保）を確認する。完全な config を経由して window 等の
-        // 必須フィールドも満たす。
+        // #41: [keybindings] is a flat string map of "chord = command name".
+        // Check that nothing is dropped through the same toml::Value::try_into route as
+        // ConfigRepository::load (a guarantee that flatten is not used). Going through a complete
+        // config also satisfies required fields such as window.
         let config = AppConfig {
             keybindings: Some(BTreeMap::from([
                 cmd("F2", "rename"),
@@ -7424,7 +7558,7 @@ nonexistent-group = "#FFFFFF"
         assert_eq!(kb.get("D"), Some(&KeybindingEntry::Command(String::new())));
     }
 
-    /// `[keybindings]` の平らな値を `KeybindingEntry::Command` にする補助。
+    /// A helper that turns the flat values of `[keybindings]` into `KeybindingEntry::Command`.
     fn cmd(chord: &str, name: &str) -> (String, KeybindingEntry) {
         (
             chord.to_string(),
@@ -7432,8 +7566,9 @@ nonexistent-group = "#FFFFFF"
         )
     }
 
-    /// #1351: 平らな値と `list` / `tree` サブテーブルの混在が `toml::to_string` → 再読込で往復する。
-    /// 値がテーブルより後ろに並んでも（BTreeMap 順で `list` が `Z` より前）壊れないこと。
+    /// #1351: A mix of flat values and `list` / `tree` subtables roundtrips through
+    /// `toml::to_string` and a reload. It must not break even when values are placed after a
+    /// table (in BTreeMap order `list` comes before `Z`).
     #[test]
     fn keybindings_sections_roundtrip_via_toml() {
         let config = AppConfig {
@@ -7463,12 +7598,12 @@ nonexistent-group = "#FFFFFF"
         let value: toml::Value = toml::from_str(&toml_str).expect("parse to Value");
         let cfg: AppConfig = value.try_into().expect("try_into AppConfig");
         assert_eq!(cfg.keybindings, config.keybindings);
-        // 文字列からの直接デシリアライズも同じ。
+        // Deserializing directly from a string behaves the same.
         let direct: AppConfig = toml::from_str(&toml_str).expect("from_str");
         assert_eq!(direct.keybindings, config.keybindings);
     }
 
-    /// #1351: 従来の平らな `[keybindings]`（文字列だけ）は変わらず読める。
+    /// #1351: The previous flat `[keybindings]` (strings only) can still be read unchanged.
     #[test]
     fn legacy_flat_keybindings_still_deserialize() {
         let cfg: AppConfig = toml::from_str(
@@ -7491,7 +7626,7 @@ D = \"\"
 
     #[test]
     fn test_keybindings_serialize_shape() {
-        // Some のときは [keybindings] テーブルとして書き出される。
+        // When Some, it is written out as a [keybindings] table.
         let config = AppConfig {
             keybindings: Some(BTreeMap::from([cmd("F2", "rename")])),
             ..Default::default()
@@ -7499,12 +7634,13 @@ D = \"\"
         let toml_str = toml::to_string(&config).expect("serialize");
         assert!(toml_str.contains("[keybindings]"), "{toml_str}");
         assert!(toml_str.contains("F2 = \"rename\""), "{toml_str}");
-        // None（未設定）なら skip_serializing_if で書き出されない。
+        // When None (unset), it is not written out because of skip_serializing_if.
         let empty_toml = toml::to_string(&AppConfig::default()).expect("serialize");
         assert!(!empty_toml.contains("keybindings"), "{empty_toml}");
     }
 
-    /// #1380: `[incremental_search]` の toml → struct → toml 往復。未設定なら書き出されない。
+    /// #1380: The toml → struct → toml roundtrip of `[incremental_search]`. It is not written out
+    /// when unset.
     #[test]
     fn test_incremental_search_config_toml_roundtrip() {
         let config = AppConfig {
@@ -7524,14 +7660,15 @@ D = \"\"
         assert_eq!(isearch.backward, Some("Alt+Shift".to_string()));
         assert_eq!(isearch.match_mode, Some("substring".to_string()));
 
-        // 未設定なら skip_serializing_if で書き出されない。
+        // When unset, it is not written out because of skip_serializing_if.
         let empty_toml = toml::to_string(&AppConfig::default()).expect("serialize");
         assert!(!empty_toml.contains("incremental_search"), "{empty_toml}");
     }
 
     #[test]
     fn test_keyboard_layout_roundtrip_and_unknown_falls_back_to_jis() {
-        // #1529: 判定結果は文字列で保存され、読み戻して同じ配列になる。
+        // #1529: The detection result is saved as a string and, read back, becomes the same
+        // array.
         for layout in [KeyboardLayout::Jis, KeyboardLayout::Us] {
             let config = AppConfig {
                 keyboard_layout: Some(layout.as_config_value().to_string()),
@@ -7545,12 +7682,14 @@ D = \"\"
                 "{toml_str}"
             );
         }
-        // 未記載は None（＝初回判定の対象）で、書き出しもしない。
+        // Not written is None (= subject to the first-time detection), and it is not written out
+        // either.
         let empty: AppConfig = toml::from_str("").expect("deserialize");
         assert_eq!(empty.keyboard_layout, None);
         let empty_toml = toml::to_string(&AppConfig::default()).expect("serialize");
         assert!(!empty_toml.contains("keyboard_layout"), "{empty_toml}");
-        // 大小は無視し、未知の値は設定全体を落とさず JIS 扱い。
+        // Case is ignored, and an unknown value is treated as JIS without dropping the whole
+        // config.
         assert_eq!(
             KeyboardLayout::from_config_value(Some(" US ")),
             KeyboardLayout::Us
@@ -7564,7 +7703,7 @@ D = \"\"
 
     #[test]
     fn test_resolved_sort_prefers_folder_over_defaults() {
-        // フォルダー個別があればグローバル既定より優先される。
+        // A per-folder setting, if any, takes precedence over the global default.
         let config = AppConfig {
             view_defaults: Some(ViewProperties {
                 sort_role: Some("name".to_string()),
@@ -7589,7 +7728,7 @@ D = \"\"
 
     #[test]
     fn test_resolved_sort_falls_back_to_defaults() {
-        // フォルダー個別が無いパスはグローバル既定へフォールバック。
+        // A path with no per-folder setting falls back to the global default.
         let config = AppConfig {
             view_defaults: Some(ViewProperties {
                 sort_role: Some("modified".to_string()),
@@ -7606,14 +7745,15 @@ D = \"\"
 
     #[test]
     fn test_resolved_sort_none_when_unset() {
-        // フォルダー個別もグローバル既定も無ければ None（呼び出し側でハードコード既定）。
+        // With neither a per-folder setting nor a global default, None (the caller applies the
+        // hard-coded default).
         let config = AppConfig::default();
         assert_eq!(config.resolved_sort("C:\\any"), None);
     }
 
     #[test]
     fn test_resolved_sort_descending_defaults_false_when_role_only() {
-        // role のみ保存された古いエントリでは descending は昇順（false）扱い。
+        // For an old entry where only role was saved, descending is treated as ascending (false).
         let config = AppConfig {
             folder_views: Some(BTreeMap::from([(
                 "C:\\pics".to_string(),
@@ -7631,7 +7771,7 @@ D = \"\"
         );
     }
 
-    /// `sort_then`（#1462）が TOML へ配列として書かれ、読み戻して一致する。
+    /// `sort_then` (#1462) is written to TOML as an array and matches when read back.
     #[test]
     fn sort_then_roundtrips_in_toml() {
         let config = AppConfig {
@@ -7654,7 +7794,8 @@ D = \"\"
         assert_eq!(parsed.folder_views, config.folder_views);
     }
 
-    /// 副キーを空で保存すると `sort_then` キーは書かれず、前に保存した副キーも消える。
+    /// Saving the secondary keys as empty writes no `sort_then` key, and the previously saved
+    /// secondary keys are also removed.
     #[test]
     fn set_folder_sort_with_empty_secondaries_writes_no_sort_then_key() {
         let mut config = AppConfig::default();
@@ -7674,8 +7815,9 @@ D = \"\"
         );
     }
 
-    /// 副キーは `sort_role` を取った階層と組で取る（フォルダーに `sort_role` だけがあれば、
-    /// 既定側の `sort_then` は混ざらない）。フォルダーに何も無ければ既定の組をそのまま使う。
+    /// The secondary keys are taken as a pair with the level that supplied `sort_role` (if the
+    /// folder has only `sort_role`, the `sort_then` on the default side is not mixed in). If the
+    /// folder has nothing, the default pair is used as is.
     #[test]
     fn resolved_sort_secondaries_follow_role_source() {
         let config = AppConfig {
@@ -7696,16 +7838,17 @@ D = \"\"
         assert_eq!(
             config.resolved_sort("C:\\pics"),
             Some(("type".to_string(), false, Vec::new())),
-            "フォルダー個別の sort_role には既定側の sort_then を付けない"
+            "do not attach the default side's sort_then to a per-folder sort_role"
         );
         assert_eq!(
             config.resolved_sort("C:\\other"),
             Some(("name".to_string(), false, vec!["size:desc".to_string()])),
-            "フォルダーに無ければ既定の role と sort_then を組で取る"
+            "if the folder has none, take the default role and sort_then as a pair"
         );
     }
 
-    /// サブツリー一括適用のスナップショット（`resolved_view_properties`）が副キーも運ぶ。
+    /// The snapshot for applying to a whole subtree (`resolved_view_properties`) also carries the
+    /// secondary keys.
     #[test]
     fn resolved_view_properties_carries_sort_then() {
         let mut config = AppConfig::default();
@@ -7741,7 +7884,7 @@ D = \"\"
 
     #[test]
     fn test_resolved_view_mode_folder_over_defaults() {
-        // フォルダー個別がグローバル既定より優先される（#535）。
+        // A per-folder setting takes precedence over the global default (#535).
         let config = AppConfig {
             view_defaults: Some(ViewProperties {
                 view_mode: Some("details".to_string()),
@@ -7760,7 +7903,7 @@ D = \"\"
             config.resolved_view_mode("C:\\pics"),
             Some("grid".to_string())
         );
-        // 個別が無いパスはグローバル既定へフォールバック。
+        // A path with no per-folder setting falls back to the global default.
         assert_eq!(
             config.resolved_view_mode("C:\\other"),
             Some("details".to_string())
@@ -7775,7 +7918,7 @@ D = \"\"
 
     #[test]
     fn test_resolved_icon_size_folder_over_defaults() {
-        // アイコンサイズ段（#883）も view_mode と同じ階層フォールバック。
+        // The icon size step (#883) also uses the same hierarchical fallback as view_mode.
         let config = AppConfig {
             view_defaults: Some(ViewProperties {
                 icon_size: Some("large".to_string()),
@@ -7801,8 +7944,9 @@ D = \"\"
         assert_eq!(AppConfig::default().resolved_icon_size("C:\\any"), None);
     }
 
-    /// アイコンサイズの保存は同じエントリの他項目（表示モード・ソート）を壊さない（#883）。
-    /// ここが全置換だと、サイズを変えるたびにそのフォルダーの他の表示設定が消える。
+    /// Saving the icon size does not break the other items of the same entry (view mode, sort)
+    /// (#883). If this were a full replacement, the other view settings of that folder would be
+    /// lost every time the size changes.
     #[test]
     fn test_set_folder_icon_size_upsert_preserves_other_fields() {
         let mut config = AppConfig {
@@ -7828,9 +7972,10 @@ D = \"\"
         assert_eq!(entry.sort_role, Some("name".to_string()));
     }
 
-    /// サブツリー一括適用（#485）のスナップショットにアイコンサイズが載ること。
-    /// `resolved_view_properties` は全フィールドを列挙する構造体リテラルなので、項目を足したのに
-    /// ここへ繋がなければ「フォルダーには保存されるが子孫へは配られない」片落ちになる。
+    /// The icon size appears in the snapshot for applying to a whole subtree (#485).
+    /// `resolved_view_properties` is a struct literal that enumerates every field, so if an item
+    /// is added but not wired in here, it becomes a one-sided omission: "saved for the folder but
+    /// not distributed to descendants".
     #[test]
     fn test_resolved_view_properties_includes_icon_size() {
         let config = AppConfig {
@@ -7849,7 +7994,7 @@ D = \"\"
         );
     }
 
-    /// グループ表示の基準（#880）も view_mode と同じ階層フォールバック。
+    /// The grouping criterion (#880) also uses the same hierarchical fallback as view_mode.
     #[test]
     fn test_resolved_group_role_folder_over_defaults() {
         let config = AppConfig {
@@ -7877,10 +8022,11 @@ D = \"\"
         assert_eq!(AppConfig::default().resolved_group_role("C:\\any"), None);
     }
 
-    /// 「グループ化しない」は**キーを消さずに番兵値で保存する**（#880）。
+    /// "Do not group" is **saved as a sentinel value without removing the key** (#880).
     ///
-    /// キーを消す実装だと、グローバル既定（`view_defaults.group_role`）でグループ化している
-    /// ときにフォルダー個別の解除が上位へフォールバックして戻ってしまう。
+    /// With an implementation that removes the key, when the global default
+    /// (`view_defaults.group_role`) groups, a per-folder release falls back to the upper level
+    /// and reverts.
     #[test]
     fn test_set_folder_group_role_none_overrides_the_global_default() {
         let mut config = AppConfig {
@@ -7894,16 +8040,17 @@ D = \"\"
         assert_eq!(
             config.resolved_group_role("C:\\pics"),
             Some(GROUP_ROLE_NONE.to_string()),
-            "解除は番兵値として残り、グローバル既定へは戻らない"
+            "the release remains as a sentinel value and does not revert to the global default"
         );
-        // 番兵値は `SortRole::from_config_str` が未知として弾く＝解決側でグループ化なしになる。
+        // The sentinel value is rejected as unknown by `SortRole::from_config_str` = on the
+        // resolving side it becomes no grouping.
         assert_eq!(
             crate::application::item_model::SortRole::from_config_str(GROUP_ROLE_NONE),
             None
         );
     }
 
-    /// グループ基準の保存は同じエントリの他項目を壊さない（#880）。
+    /// Saving the grouping criterion does not break the other items of the same entry (#880).
     #[test]
     fn test_set_folder_group_role_upsert_preserves_other_fields() {
         let mut config = AppConfig {
@@ -7929,7 +8076,8 @@ D = \"\"
         assert_eq!(entry.sort_role, Some("name".to_string()));
     }
 
-    /// サブツリー一括適用（#485）のスナップショットにグループ基準が載ること（#880）。
+    /// The grouping criterion appears in the snapshot for applying to a whole subtree (#485)
+    /// (#880).
     #[test]
     fn test_resolved_view_properties_includes_group_role() {
         let config = AppConfig {
@@ -7950,7 +8098,8 @@ D = \"\"
 
     #[test]
     fn test_set_folder_view_mode_upsert_preserves_sort() {
-        // view_mode の保存は既存のソート項目を保持する（#535 ⇄ #478 の同一エントリ共存）。
+        // Saving view_mode keeps the existing sort items (#535 and #478 coexisting in the same
+        // entry).
         let mut config = AppConfig {
             folder_views: Some(BTreeMap::from([(
                 "C:\\pics".to_string(),
@@ -7969,13 +8118,17 @@ D = \"\"
             .and_then(|v| v.get("C:\\pics"))
             .expect("pics entry");
         assert_eq!(entry.view_mode, Some("grid".to_string()));
-        assert_eq!(entry.sort_role, Some("name".to_string()), "ソートは保持");
+        assert_eq!(
+            entry.sort_role,
+            Some("name".to_string()),
+            "the sort is kept"
+        );
         assert_eq!(entry.sort_descending, Some(false));
     }
 
     #[test]
     fn test_resolved_show_hidden_folder_over_defaults() {
-        // フォルダー個別がグローバル既定より優先される（#835）。
+        // A per-folder setting takes precedence over the global default (#835).
         let config = AppConfig {
             view_defaults: Some(ViewProperties {
                 show_hidden: Some(false),
@@ -7991,7 +8144,7 @@ D = \"\"
             ..Default::default()
         };
         assert_eq!(config.resolved_show_hidden("C:\\pics"), Some(true));
-        // 個別が無いパスはグローバル既定へフォールバック。
+        // A path with no per-folder setting falls back to the global default.
         assert_eq!(config.resolved_show_hidden("C:\\other"), Some(false));
     }
 
@@ -8003,7 +8156,8 @@ D = \"\"
 
     #[test]
     fn test_set_folder_show_hidden_upsert_preserves_other_fields() {
-        // show_hidden の保存は既存のソート・view_mode を保持する（#835 ⇄ #478/#535 の同一エントリ共存）。
+        // Saving show_hidden keeps the existing sort and view_mode (#835 and #478/#535 coexisting
+        // in the same entry).
         let mut config = AppConfig {
             folder_views: Some(BTreeMap::from([(
                 "C:\\pics".to_string(),
@@ -8018,16 +8172,24 @@ D = \"\"
         };
         config.set_folder_show_hidden("C:\\pics".to_string(), true);
         let views = config.folder_views.as_ref().expect("present");
-        assert_eq!(views.len(), 1, "既存エントリを重複追加しない");
+        assert_eq!(views.len(), 1, "an existing entry is not added again");
         let entry = views.get("C:\\pics").expect("pics entry");
         assert_eq!(entry.show_hidden, Some(true));
-        assert_eq!(entry.sort_role, Some("name".to_string()), "ソートは保持");
-        assert_eq!(entry.view_mode, Some("grid".to_string()), "view_modeは保持");
+        assert_eq!(
+            entry.sort_role,
+            Some("name".to_string()),
+            "the sort is kept"
+        );
+        assert_eq!(
+            entry.view_mode,
+            Some("grid".to_string()),
+            "view_mode is kept"
+        );
     }
 
     #[test]
     fn test_set_folder_show_hidden_creates_entry_when_absent() {
-        // 未登録パスへは新規エントリを作る。
+        // A new entry is created for an unregistered path.
         let mut config = AppConfig::default();
         config.set_folder_show_hidden("C:\\new".to_string(), true);
         assert_eq!(config.resolved_show_hidden("C:\\new"), Some(true));
@@ -8035,7 +8197,7 @@ D = \"\"
 
     #[test]
     fn test_resolved_visible_columns_folder_over_defaults() {
-        // フォルダー個別がグローバル既定より優先される（#836）。
+        // A per-folder setting takes precedence over the global default (#836).
         let config = AppConfig {
             folder_views: Some(BTreeMap::from([(
                 "C:\\pics".to_string(),
@@ -8054,7 +8216,7 @@ D = \"\"
             config.resolved_visible_columns("C:\\pics"),
             Some(vec!["name".to_string(), "size".to_string()]),
         );
-        // 未登録フォルダーはグローバル既定へフォールバック。
+        // An unregistered folder falls back to the global default.
         assert_eq!(
             config.resolved_visible_columns("C:\\other"),
             Some(vec!["name".to_string()]),
@@ -8063,14 +8225,16 @@ D = \"\"
 
     #[test]
     fn test_resolved_visible_columns_none_when_unset() {
-        // どこにも指定が無ければ None（呼び出し側でハードコード既定＝全列）。
+        // With no specification anywhere, None (the caller applies the hard-coded default = all
+        // columns).
         let config = AppConfig::default();
         assert_eq!(config.resolved_visible_columns("C:\\any"), None);
     }
 
     #[test]
     fn test_set_folder_visible_columns_upsert_preserves_other_fields() {
-        // visible_columns の保存は既存のソート・view_mode を保持する（#836 ⇄ #478/#535 の共存）。
+        // Saving visible_columns keeps the existing sort and view_mode (#836 coexisting with
+        // #478/#535).
         let mut config = AppConfig {
             folder_views: Some(BTreeMap::from([(
                 "C:\\pics".to_string(),
@@ -8088,19 +8252,27 @@ D = \"\"
             vec!["name".to_string(), "modified".to_string()],
         );
         let views = config.folder_views.as_ref().expect("present");
-        assert_eq!(views.len(), 1, "既存エントリを重複追加しない");
+        assert_eq!(views.len(), 1, "an existing entry is not added again");
         let entry = views.get("C:\\pics").expect("pics entry");
         assert_eq!(
             entry.visible_columns,
             Some(vec!["name".to_string(), "modified".to_string()])
         );
-        assert_eq!(entry.sort_role, Some("name".to_string()), "ソートは保持");
-        assert_eq!(entry.view_mode, Some("grid".to_string()), "view_modeは保持");
+        assert_eq!(
+            entry.sort_role,
+            Some("name".to_string()),
+            "the sort is kept"
+        );
+        assert_eq!(
+            entry.view_mode,
+            Some("grid".to_string()),
+            "view_mode is kept"
+        );
     }
 
     #[test]
     fn test_set_folder_visible_columns_creates_entry_when_absent() {
-        // 未登録パスへは新規エントリを作る。
+        // A new entry is created for an unregistered path.
         let mut config = AppConfig::default();
         config.set_folder_visible_columns("C:\\new".to_string(), vec!["name".to_string()]);
         assert_eq!(
@@ -8111,7 +8283,8 @@ D = \"\"
 
     #[test]
     fn test_set_folder_sort_updates_existing_and_preserves_other_fields() {
-        // 既存エントリはソートのみ更新し、将来項目（ここでは column_widths）を保持する。
+        // An existing entry has only its sort updated and keeps future items (here,
+        // column_widths).
         let mut config = AppConfig {
             folder_views: Some(BTreeMap::from([(
                 "C:\\pics".to_string(),
@@ -8131,20 +8304,20 @@ D = \"\"
             Vec::new(),
         );
         let views = config.folder_views.as_ref().expect("present");
-        assert_eq!(views.len(), 1, "既存エントリを重複追加しない");
+        assert_eq!(views.len(), 1, "an existing entry is not added again");
         let entry = views.get("C:\\pics").expect("pics entry");
         assert_eq!(entry.sort_role, Some("modified".to_string()));
         assert_eq!(entry.sort_descending, Some(true));
         assert_eq!(
             entry.column_widths,
             Some(BTreeMap::from([("name".to_string(), 250)])),
-            "ソート以外の将来項目は保持される"
+            "future items other than the sort are kept"
         );
     }
 
     #[test]
     fn test_resolved_column_widths_folder_overlays_defaults_per_column() {
-        // グローバル既定に、フォルダー個別を列単位でオーバーレイする（#834）。
+        // The per-folder setting is overlaid on the global default column by column (#834).
         let config = AppConfig {
             view_defaults: Some(ViewProperties {
                 column_widths: Some(BTreeMap::from([
@@ -8162,7 +8335,7 @@ D = \"\"
             )])),
             ..Default::default()
         };
-        // name はフォルダー個別、size は既定へフォールバック。
+        // name uses the per-folder setting, size falls back to the default.
         assert_eq!(
             config.resolved_column_widths("C:\\pics"),
             Some(BTreeMap::from([
@@ -8170,7 +8343,7 @@ D = \"\"
                 ("size".to_string(), 100),
             ]))
         );
-        // 未登録フォルダーは既定のみ。
+        // An unregistered folder gets the default only.
         assert_eq!(
             config.resolved_column_widths("C:\\other"),
             Some(BTreeMap::from([
@@ -8188,7 +8361,8 @@ D = \"\"
 
     #[test]
     fn test_set_folder_column_widths_upsert_preserves_other_fields() {
-        // 列幅の保存は既存のソート・他の列幅を保持し、与えた列だけ上書きする（#834 ⇄ #478 共存）。
+        // Saving column widths keeps the existing sort and the other column widths and overwrites
+        // only the columns given (#834 coexisting with #478).
         let mut config = AppConfig {
             folder_views: Some(BTreeMap::from([(
                 "C:\\pics".to_string(),
@@ -8208,14 +8382,18 @@ D = \"\"
             BTreeMap::from([("name".to_string(), 320)]),
         );
         let views = config.folder_views.as_ref().expect("present");
-        assert_eq!(views.len(), 1, "既存エントリを重複追加しない");
+        assert_eq!(views.len(), 1, "an existing entry is not added again");
         let entry = views.get("C:\\pics").expect("pics entry");
-        assert_eq!(entry.sort_role, Some("name".to_string()), "ソートは保持");
+        assert_eq!(
+            entry.sort_role,
+            Some("name".to_string()),
+            "the sort is kept"
+        );
         assert_eq!(
             entry.column_widths,
             Some(BTreeMap::from([
-                ("name".to_string(), 320), // 上書き
-                ("size".to_string(), 100), // 保持
+                ("name".to_string(), 320), // overwritten
+                ("size".to_string(), 100), // kept
             ]))
         );
     }
@@ -8235,7 +8413,8 @@ D = \"\"
 
     #[test]
     fn test_resolved_view_properties_composes_folder_over_defaults() {
-        // 実効ビュー設定は各項目 folder→defaults で解決して合成する（#485 スナップショット）。
+        // The effective view settings are composed by resolving each item as folder→defaults
+        // (the #485 snapshot).
         let config = AppConfig {
             view_defaults: Some(ViewProperties {
                 view_mode: Some("details".to_string()),
@@ -8264,8 +8443,12 @@ D = \"\"
         assert_eq!(props.view_mode, Some("grid".to_string()));
         assert_eq!(props.sort_role, Some("size".to_string()));
         assert_eq!(props.sort_descending, Some(true));
-        assert_eq!(props.show_hidden, Some(false), "個別に無いのでdefaults");
-        // column_widths は列単位オーバーレイ（name=個別320, size=defaults100）。
+        assert_eq!(
+            props.show_hidden,
+            Some(false),
+            "not set per folder, so defaults"
+        );
+        // column_widths is a per-column overlay (name = per-folder 320, size = defaults 100).
         assert_eq!(
             props.column_widths,
             Some(BTreeMap::from([
@@ -8277,7 +8460,8 @@ D = \"\"
 
     #[test]
     fn test_resolved_view_properties_all_none_when_unset() {
-        // どこにも設定が無ければ全項目 None（＝各項目ハードコード既定へ落ちている状態）。
+        // With no setting anywhere, every item is None (= each item falls to its hard-coded
+        // default).
         let config = AppConfig::default();
         let props = config.resolved_view_properties("C:\\any");
         assert_eq!(props, ViewProperties::default());
@@ -8285,7 +8469,8 @@ D = \"\"
 
     #[test]
     fn test_apply_view_properties_to_replaces_whole_entry() {
-        // 全置換: 子孫の既存エントリを props で丸ごと置き換える（他項目は保持しない）。
+        // Full replacement: the existing entry of a descendant is replaced wholesale by props
+        // (other items are not kept).
         let snapshot = ViewProperties {
             sort_role: Some("modified".to_string()),
             sort_descending: Some(true),
@@ -8295,7 +8480,7 @@ D = \"\"
             folder_views: Some(BTreeMap::from([(
                 "C:\\pics\\sub".to_string(),
                 ViewProperties {
-                    // 子孫が持っていた独自設定（置換で消える）。
+                    // The descendant's own settings (lost by the replacement).
                     view_mode: Some("grid".to_string()),
                     visible_columns: Some(vec!["name".to_string()]),
                     ..Default::default()
@@ -8309,14 +8494,23 @@ D = \"\"
             .as_ref()
             .and_then(|v| v.get("C:\\pics\\sub"))
             .expect("entry");
-        assert_eq!(entry, &snapshot, "エントリ全体が snapshot に置換される");
-        assert_eq!(entry.view_mode, None, "子孫の旧view_modeは消える");
-        assert_eq!(entry.visible_columns, None, "子孫の旧列設定も消える");
+        assert_eq!(
+            entry, &snapshot,
+            "the whole entry is replaced by the snapshot"
+        );
+        assert_eq!(
+            entry.view_mode, None,
+            "the descendant's old view_mode is lost"
+        );
+        assert_eq!(
+            entry.visible_columns, None,
+            "the descendant's old column settings are lost too"
+        );
     }
 
     #[test]
     fn test_apply_view_properties_to_creates_entry_when_absent() {
-        // 未登録の子孫パスには新規エントリを作る。
+        // A new entry is created for an unregistered descendant path.
         let snapshot = ViewProperties {
             sort_role: Some("size".to_string()),
             sort_descending: Some(false),
@@ -8330,8 +8524,8 @@ D = \"\"
         );
     }
 
-    /// 旧綴りのキーがあるときに今の綴りで適用すると、1 件だけに付け替わり中身が props と
-    /// 等しくなる（#2302）。
+    /// Applying in the current spelling when a key in the old spelling exists moves it to a
+    /// single entry whose content equals props (#2302).
     #[test]
     fn apply_view_properties_to_rekeys_legacy_spelling() {
         let props = ViewProperties {
@@ -8350,12 +8544,15 @@ D = \"\"
         };
         config.apply_view_properties_to("file:///C:/Work/foo".to_string(), &props);
         let views = config.folder_views.as_ref().expect("present");
-        assert_eq!(views.len(), 1, "旧綴りが残ってはいけない: {views:?}");
-        let entry = views.get("file:///C:/Work/foo").expect("今の綴りのキー");
+        assert_eq!(views.len(), 1, "no old spelling may remain: {views:?}");
+        let entry = views
+            .get("file:///C:/Work/foo")
+            .expect("the key in the current spelling");
         assert_eq!(entry, &props);
     }
 
-    /// 一括版は旧綴りの付け替えを保ちつつ、大量件数でも二乗にならない（#2302）。
+    /// The bulk version keeps the moving of old spellings and does not become quadratic even for
+    /// a large number of entries (#2302).
     #[test]
     fn apply_view_properties_to_many_rekeys_and_scales() {
         let props = ViewProperties {
@@ -8381,7 +8578,7 @@ D = \"\"
             &props,
         );
         let views = config.folder_views.as_ref().expect("present");
-        assert_eq!(views.len(), 3, "旧綴りが残ってはいけない: {views:?}");
+        assert_eq!(views.len(), 3, "no old spelling may remain: {views:?}");
         assert!(!views.contains_key("file:///C:/work/Foo"));
         for key in [
             "file:///C:/Work/foo",
@@ -8397,17 +8594,19 @@ D = \"\"
         config.apply_view_properties_to_many(urls, &props);
         assert!(
             start.elapsed() < std::time::Duration::from_secs(1),
-            "二乗の走査に戻ると 5000 件で 1 秒を超える: {:?}",
+            "reverting to a quadratic scan exceeds 1 second at 5000 entries: {:?}",
             start.elapsed()
         );
         assert!(config.folder_views.as_ref().expect("present").len() >= 5000);
     }
 
-    /// 既定へ戻す（#1492）: 当該フォルダーのエントリだけが消え、他のフォルダーとグローバル既定は
-    /// 残る。戻り値は「実際に消えたか」。
+    /// Reset to the default (#1492): only the entry of that folder is removed, and the other
+    /// folders and the global default remain. The return value is "whether something was actually
+    /// removed".
     ///
-    /// 消えた後の解決はグローバル既定へ落ちる——ハードコード既定まで落ちるのではない。ここを
-    /// `view_defaults` ごと消す実装にすると、1 フォルダーの取り消しが全フォルダーに効いてしまう。
+    /// After removal, resolution falls to the global default — not all the way to the hard-coded
+    /// default. If this were implemented by removing `view_defaults` as a whole, canceling one
+    /// folder would affect every folder.
     #[test]
     fn test_clear_folder_view_removes_only_that_folder() {
         let mut config = AppConfig {
@@ -8417,8 +8616,9 @@ D = \"\"
                     ViewProperties {
                         view_mode: Some("grid".to_string()),
                         icon_size: Some("extra-large".to_string()),
-                        // 「グループ化しない」を明示保存した状態（番兵）。項目ごとに None を
-                        // 書き戻す実装では消せない値で、エントリ削除でしか既定へ戻らない。
+                        // The state where "do not group" was saved explicitly (the sentinel). It is
+                        // a value that an implementation writing None back item by item cannot
+                        // clear, and only removing the entry returns it to the default.
                         group_role: Some(GROUP_ROLE_NONE.to_string()),
                         show_hidden: Some(true),
                         ..Default::default()
@@ -8440,32 +8640,41 @@ D = \"\"
             ..Default::default()
         };
 
-        assert!(config.clear_folder_view("C:\\pics"), "消えたら true");
+        assert!(
+            config.clear_folder_view("C:\\pics"),
+            "true if it was removed"
+        );
 
-        assert_eq!(config.folder_view("C:\\pics"), None, "エントリごと消える");
-        // 番兵で潰していたグループ化がグローバル既定へ戻る（キーを残す実装なら "none" のまま）。
+        assert_eq!(
+            config.folder_view("C:\\pics"),
+            None,
+            "the whole entry is removed"
+        );
+        // The grouping that had been suppressed by the sentinel returns to the global default (an
+        // implementation that leaves the key would stay "none").
         assert_eq!(
             config.resolved_group_role("C:\\pics"),
             Some("type".to_string()),
-            "消した後はグローバル既定へ落ちる"
+            "after removal it falls to the global default"
         );
         assert_eq!(
             config.resolved_show_hidden("C:\\pics"),
             None,
-            "既定に無い項目は未指定へ戻る"
+            "an item absent from the default returns to unspecified"
         );
-        // 巻き込み防止。
+        // Guard against collateral damage.
         assert_eq!(
             config.resolved_view_mode("C:\\docs"),
             Some("details".to_string()),
-            "他のフォルダーの個別設定は残る"
+            "the per-folder settings of other folders remain"
         );
-        assert!(config.view_defaults.is_some(), "グローバル既定は残る");
+        assert!(config.view_defaults.is_some(), "the global default remains");
     }
 
     #[test]
     fn test_clear_folder_view_reports_absent_entry() {
-        // 未登録フォルダー: 何も起きず false。呼び出し側はこれで「戻すものが無かった」を返す。
+        // Unregistered folder: nothing happens and it returns false. The caller uses this to
+        // report "there was nothing to reset".
         let mut config = AppConfig {
             folder_views: Some(BTreeMap::from([(
                 "C:\\docs".to_string(),
@@ -8479,18 +8688,18 @@ D = \"\"
         assert!(!config.clear_folder_view("C:\\pics"));
         assert!(
             config.folder_view("C:\\docs").is_some(),
-            "巻き添えで消さない"
+            "do not remove it as collateral damage"
         );
 
-        // `folder_views` がそもそも無い設定でも落ちない。
+        // It does not fail even for a config that has no `folder_views` at all.
         let mut empty = AppConfig::default();
         assert!(!empty.clear_folder_view("C:\\pics"));
     }
 
-    /// 最後の 1 件を消したら `folder_views` は `None` へ畳む（#1492）。
+    /// When the last entry is removed, `folder_views` is folded into `None` (#1492).
     ///
-    /// `skip_serializing_if = "Option::is_none"` が効くのは `None` のときだけなので、空の
-    /// `BTreeMap` を残すと `config.toml` に空テーブルが書き出される。
+    /// `skip_serializing_if = "Option::is_none"` works only for `None`, so leaving an empty
+    /// `BTreeMap` would write an empty table to `config.toml`.
     #[test]
     fn test_clear_folder_view_collapses_empty_map() {
         let mut config = AppConfig {
@@ -8504,12 +8713,15 @@ D = \"\"
             ..Default::default()
         };
         assert!(config.clear_folder_view("C:\\pics"));
-        assert!(config.folder_views.is_none(), "空マップは None へ畳む");
+        assert!(
+            config.folder_views.is_none(),
+            "an empty map is folded into None"
+        );
 
         let toml_str = toml::to_string(&config).expect("serialize");
         assert!(
             !toml_str.contains("folder_views"),
-            "空テーブルが書き出されている: {toml_str}"
+            "an empty table was written out: {toml_str}"
         );
     }
 
@@ -8530,11 +8742,12 @@ D = \"\"
         assert_eq!(loaded.window.right_active_tab_index, Some(0));
     }
 
-    /// アクセス権の設定は**それぞれ自分のキーだけ**を読む（#1583）。
+    /// The permission settings each read **only their own key** (#1583).
     ///
-    /// 2 つのアクセサは形が同じで、書き写しでキーを取り違えても型は通る——コピーの設定で移動が
-    /// 動くと、「コピー元の権限を保持する」を選んだだけで移動が継承し直しを始める。片方だけを
-    /// 立てた config で交差を落とす。
+    /// The 2 accessors have the same shape, so the types still pass if the keys are swapped when
+    /// copying one from the other — if the copy setting drives the move, then merely choosing
+    /// "keep the permissions of the copy source" makes the move start re-inheriting. A config
+    /// that sets only one of them catches the cross-over.
     #[test]
     fn the_two_acl_settings_read_their_own_key() {
         use crate::domain::acl::{AclAction, CopyAclChoice, MoveAclChoice};
@@ -8587,13 +8800,13 @@ D = \"\"
         assert_eq!(move_only.move_acl_action(), AclAction::ReinheritAtDest);
         assert_eq!(move_only.copy_acl_action(), AclAction::SystemDefault);
 
-        // セクションごと無い旧 config は両方とも現行挙動。
+        // An old config without the whole section keeps the current behavior for both.
         let none = AppConfig::default();
         assert_eq!(none.copy_acl_action(), AclAction::SystemDefault);
         assert_eq!(none.move_acl_action(), AclAction::SystemDefault);
     }
 
-    /// `[file_operations]` は TOML を往復する（#1583）。
+    /// `[file_operations]` survives a TOML roundtrip (#1583).
     #[test]
     fn file_operations_round_trips_through_toml() {
         let config = AppConfig {
@@ -8620,12 +8833,13 @@ D = \"\"
         let loaded = roundtrip(config);
         let file_operations = loaded
             .file_operations
-            .expect("[file_operations] が消えている");
+            .expect("[file_operations] has disappeared");
         assert_eq!(file_operations.copy_acl.as_deref(), Some("preserve"));
         assert_eq!(file_operations.move_acl.as_deref(), Some("reinherit"));
     }
 
-    /// 無人モード（#1448）の綴りは TOML を往復し、`AppConfig` の窓口が方針まで解く。
+    /// The spelling of unattended mode (#1448) survives a TOML roundtrip, and the `AppConfig`
+    /// front end resolves it all the way to the policy.
     #[test]
     fn the_unattended_policy_round_trips_through_toml() {
         use crate::domain::job_ui::UnattendedPolicy;
@@ -8658,16 +8872,18 @@ D = \"\"
         );
     }
 
-    /// 更新日時の許容誤差（#1485）は TOML を往復し、`AppConfig` の窓口が値まで解く。
+    /// The modification-time tolerance (#1485) survives a TOML roundtrip, and the `AppConfig`
+    /// front end resolves it all the way to the value.
     ///
-    /// **`0` を書いたら `0` が返る**ことまで見る——`skip_serializing_if = "Option::is_none"`
-    /// を付けているので、書き出し側で `Some(0)` を `None` へ畳む実装にしてしまうと、厳密比較を
-    /// 選んだ設定が次の起動で既定の 2 秒へ戻る（保存はできるが読めない）。
+    /// It goes as far as checking that **writing `0` returns `0`** — since
+    /// `skip_serializing_if = "Option::is_none"` is attached, an implementation that folds
+    /// `Some(0)` into `None` on the writing side would make a setting that chose exact comparison
+    /// revert to the default 2 seconds on the next launch (it can be saved but not read).
     #[test]
     fn the_timestamp_tolerance_round_trips_through_toml() {
         use crate::domain::timestamp_tolerance::{DEFAULT_TOLERANCE_SECS, TimestampTolerance};
 
-        // セクションごと無い旧 config は既定の 2 秒。
+        // An old config without the whole section gets the default 2 seconds.
         assert_eq!(
             AppConfig::default().timestamp_tolerance().as_secs(),
             DEFAULT_TOLERANCE_SECS
@@ -8703,7 +8919,8 @@ D = \"\"
             );
         }
 
-        // 上限を超える値は読み出しでクランプされる（設定ファイルは手で書ける）。
+        // A value above the upper limit is clamped on reading (the settings file can be written by
+        // hand).
         let config = AppConfig {
             file_operations: Some(FileOperationsConfig {
                 flatten_separator: None,
@@ -8731,7 +8948,8 @@ D = \"\"
         );
     }
 
-    /// 仮想ごみ箱の保持日数（#1434）は未設定で 7、`0` は無効、上限 3650 にクランプされる。
+    /// The retention days of the Virtual Trash (#1434) are 7 when unset, `0` is disabled, and the
+    /// value is clamped to the upper limit 3650.
     #[test]
     fn virtual_trash_days_defaults_and_zero_disables() {
         assert_eq!(AppConfig::default().virtual_trash_days(), 7);
@@ -8747,7 +8965,8 @@ D = \"\"
         assert_eq!(with(Some(u32::MAX)).virtual_trash_days(), 3650);
     }
 
-    /// 操作ログの保持件数（#1449）は未設定で 1000、`0` は無効、上限 100000 にクランプされる。
+    /// The retained entry count of the operation log (#1449) is 1000 when unset, `0` is
+    /// disabled, and the value is clamped to the upper limit 100000.
     #[test]
     fn operation_log_max_entries_defaults_and_zero_disables() {
         assert_eq!(AppConfig::default().operation_log_max_entries(), 1000);
@@ -8763,7 +8982,8 @@ D = \"\"
         assert_eq!(with(Some(u32::MAX)).operation_log_max_entries(), 100_000);
     }
 
-    /// 仮想ごみ箱の上限（#1434）は未設定で 1024 MiB、MiB 値を 1..=1048576 にクランプして換算する。
+    /// The Virtual Trash limit (#1434) is 1024 MiB when unset, and the MiB value is clamped to
+    /// 1..=1048576 and then converted.
     #[test]
     fn virtual_trash_max_bytes_defaults_and_clamps() {
         const MIB: u64 = 1024 * 1024;
@@ -8783,7 +9003,8 @@ D = \"\"
         );
     }
 
-    /// クリップボード履歴の世代数（#1433）は未設定で 15、`0` はそのまま、上限 100 へクランプする。
+    /// The number of clipboard history generations (#1433) is 15 when unset, `0` is kept as is,
+    /// and the value is clamped to the upper limit 100.
     #[test]
     fn clipboard_history_size_defaults_and_clamps() {
         assert_eq!(AppConfig::default().clipboard_history_size(), 15);
@@ -8806,7 +9027,8 @@ D = \"\"
         assert_eq!(roundtrip(config).clipboard_history_size(), 7);
     }
 
-    /// スマートペーストの名前書式（#1367）は未設定なら `None`、設定すれば TOML を往復して残る。
+    /// The name format of smart paste (#1367) is `None` when unset, and once set it survives a
+    /// TOML roundtrip.
     #[test]
     fn paste_name_format_round_trips() {
         assert_eq!(AppConfig::default().paste_name_format(), None);
@@ -8816,7 +9038,8 @@ D = \"\"
         assert_eq!(roundtrip(config).paste_name_format(), Some("memo-%Y"));
     }
 
-    /// 並列実行（#1475）は `None`/`Some(false)` が既定（＝直列）で、`Some(true)` のときだけ効く。
+    /// Parallel execution (#1475) defaults to `None`/`Some(false)` (= serial) and takes effect
+    /// only for `Some(true)`.
     #[test]
     fn parallel_transfers_defaults_to_false() {
         assert!(!AppConfig::default().parallel_transfers());
@@ -8868,8 +9091,8 @@ D = \"\"
         assert!(enabled.parallel_transfers());
     }
 
-    /// コピー後の検証（#1387）は未設定が false（既定・現行挙動）で、TOML の
-    /// `verify_after_copy = true` を読める。
+    /// Verification after a copy (#1387) is false when unset (the default, the current
+    /// behavior), and the TOML `verify_after_copy = true` can be read.
     #[test]
     fn verify_after_copy_defaults_to_false_and_reads_toml() {
         assert!(!AppConfig::default().verify_after_copy());
@@ -8890,7 +9113,7 @@ verify_after_copy = false
         .unwrap();
         assert!(!disabled.verify_after_copy());
 
-        // 他のキーだけのセクションでも既定は false。
+        // The default is false even for a section that has only other keys.
         let other: AppConfig = toml::from_str(
             "[file_operations]
 parallel_transfers = true
@@ -8900,7 +9123,8 @@ parallel_transfers = true
         assert!(!other.verify_after_copy());
     }
 
-    /// 注意喚起の 2 キー（#2669）は未設定・`Some(false)`・`Some(true)` を bool に写し、互いに独立。
+    /// The 2 alert keys (#2669) map unset, `Some(false)` and `Some(true)` to a bool, and are
+    /// independent of each other.
     #[test]
     fn attention_flags_default_to_false() {
         let default = AppConfig::default();
@@ -8933,8 +9157,9 @@ parallel_transfers = true
         assert!(from_toml.attention_restore_minimized());
     }
 
-    /// 移動前の検証（#2621）は未設定が false（既定・現行挙動）で、TOML の
-    /// `verify_after_move = true` を読め、コピー側のキーとは独立している。
+    /// Verification before a move (#2621) is false when unset (the default, the current
+    /// behavior), the TOML `verify_after_move = true` can be read, and it is independent of the
+    /// key on the copy side.
     #[test]
     fn verify_after_move_defaults_to_false_and_reads_toml() {
         assert!(!AppConfig::default().verify_after_move());
@@ -8967,11 +9192,12 @@ parallel_transfers = true
         assert!(!other.verify_after_move());
     }
 
-    /// 操作確認ポリシー（#1484）は TOML を往復し、`AppConfig` の窓口が方針まで解く。
+    /// The operation confirmation policy (#1484) survives a TOML roundtrip, and the `AppConfig`
+    /// front end resolves it all the way to the policy.
     ///
-    /// **保存した綴りがそのまま読み戻ることを見る**——`[confirmations]` は真偽値と文字列が
-    /// 混ざるので、フィールド名の写し間違いは「保存はできるが読めない」（＝次の起動で既定へ
-    /// 戻る）という形でしか現れない。
+    /// **Check that the spelling saved is read back as is** — `[confirmations]` mixes booleans
+    /// and strings, so a mistyped field name appears only in the form "it can be saved but not
+    /// read" (= it reverts to the default on the next launch).
     #[test]
     fn the_confirmation_policy_round_trips_through_toml() {
         use crate::domain::confirm_policy::{ConfirmableOp, UnmarkedAction};
@@ -8996,14 +9222,18 @@ parallel_transfers = true
         assert!(policy.asks_transfer_destination());
     }
 
-    /// **セクションの無い設定は現行挙動**（#1484）。削除だけ確認し、マークが無ければ
-    /// カーソル行を対象にする。旧 config を開いた利用者の操作が黙って変わらないこと。
+    /// **A config without the section keeps the current behavior** (#1484). Only deletion is
+    /// confirmed, and with no marks the cursor row is the target. The operation of a user who
+    /// opens an old config must not silently change.
     #[test]
     fn an_absent_confirmations_section_is_the_current_behaviour() {
         use crate::domain::confirm_policy::{ConfirmableOp, ConfirmationPolicy, UnmarkedAction};
 
         let loaded = roundtrip(AppConfig::default());
-        assert!(loaded.confirmations.is_none(), "空のセクションを書き出した");
+        assert!(
+            loaded.confirmations.is_none(),
+            "an empty section was written out"
+        );
         let policy = loaded.confirmation_policy();
         assert_eq!(policy, ConfirmationPolicy::default());
         assert!(!policy.before(ConfirmableOp::Copy));
@@ -9012,9 +9242,10 @@ parallel_transfers = true
         assert!(!policy.asks_transfer_destination());
     }
 
-    /// **セクションの無い設定・`"off"`・打ち間違いは「確認する」**（#1448）。
+    /// **A config without the section, `"off"` and a typo all mean "confirm"** (#1448).
     ///
-    /// 既定が無人側へ倒れると、設定を触っていない利用者のコピーが黙って既存を壊す。
+    /// If the default fell to the unattended side, the copy of a user who has not touched the
+    /// settings would silently destroy existing files.
     #[test]
     fn an_absent_or_unreadable_unattended_setting_asks() {
         assert_eq!(AppConfig::default().unattended_policy(), None);
@@ -9049,7 +9280,8 @@ parallel_transfers = true
         }
     }
 
-    /// 集中複写の区切り文字（#1479）は TOML を往復し、`AppConfig` の窓口が 1 文字まで解く。
+    /// The separator character of gathering copy (#1479) survives a TOML roundtrip, and the
+    /// `AppConfig` front end resolves it all the way to a single character.
     #[test]
     fn the_flatten_separator_round_trips_through_toml() {
         for spelling in ["-", "＋", "."] {
@@ -9076,17 +9308,18 @@ parallel_transfers = true
             };
             assert_eq!(
                 roundtrip(config).flatten_separator(),
-                spelling.chars().next().expect("1 文字"),
+                spelling.chars().next().expect("1 character"),
                 "{spelling:?}"
             );
         }
     }
 
-    /// **セクションの無い設定・空・2 文字以上・ファイル名に使えない 1 文字はすべて既定**
-    /// （#1479）。
+    /// **A config without the section, an empty value, 2 or more characters, and a single
+    /// character that cannot be used in a file name all fall back to the default** (#1479).
     ///
-    /// ここで落とさなくても畳んだ名前の実名検査が拾うが、そちらへ落ちると「設定したのに
-    /// 名前が畳まれない」という分かりにくい形になる。設定の解釈で倒しておく。
+    /// Even if it is not dropped here, the real-name check of the folded name would catch it, but
+    /// falling through to that gives the confusing form "I set it, yet the names are not folded".
+    /// So it is folded back at the interpretation of the setting.
     #[test]
     fn an_unusable_flatten_separator_falls_back_to_the_default() {
         use crate::domain::file_name::DEFAULT_FLATTEN_SEPARATOR;
@@ -9134,7 +9367,7 @@ parallel_transfers = true
         }
     }
 
-    // ===== ダブルクリックの修飾キー別コマンド割当（#1737）=====
+    // ===== Command assignment per modifier key for double-click (#1737) =====
 
     #[test]
     fn navigation_double_click_roundtrip() {
@@ -9157,10 +9390,11 @@ parallel_transfers = true
         assert_eq!(nav.double_click, Some(double_click));
     }
 
-    // ===== マウスジェスチャ（#1436）=====
+    // ===== Mouse gestures (#1436) =====
 
-    /// `[command_bar]` は書いた文字列をそのまま保持する（不明名・表記ゆれも正規化して書き戻さない）。
-    /// セクションが無ければ出力にも出ない。
+    /// `[command_bar]` keeps the strings written as is (an unknown name or a spelling variant is
+    /// not normalized and written back). If there is no section, it does not appear in the output
+    /// either.
     #[test]
     fn command_bar_roundtrips_names_verbatim() {
         let toml_str = r#"
@@ -9219,7 +9453,7 @@ primary = ["copy", "no-such", "Separator"]
             };
             assert_eq!(config.gesture_on_items(), GestureOnItems::Drag, "{value:?}");
         }
-        // "gesture"（大文字小文字無視）だけが Gesture。
+        // Only "gesture" (case-insensitive) is Gesture.
         let config = AppConfig {
             mouse_gestures: Some(MouseGestureConfig {
                 enabled: None,
@@ -9245,7 +9479,7 @@ primary = ["copy", "no-such", "Separator"]
         assert!(!config.mouse_gestures_enabled());
     }
 
-    /// ドライブごとの最終訪問ディレクトリ記憶（#1350）の既定は有効。
+    /// Remembering the last visited directory per drive (#1350) is enabled by default.
     #[test]
     fn remember_drive_dirs_defaults_true() {
         assert!(AppConfig::default().remember_drive_dirs());
@@ -9262,7 +9496,8 @@ primary = ["copy", "no-such", "Separator"]
         assert!(!config.remember_drive_dirs());
     }
 
-    /// `drive_last_dirs` が無い旧 `[history]` セクションも読める（#1289 と同じ規約）。
+    /// An old `[history]` section without `drive_last_dirs` can also be read (the same convention
+    /// as #1289).
     #[test]
     fn test_history_without_drive_last_dirs_falls_back_to_empty() {
         let toml_str = r#"
@@ -9271,14 +9506,14 @@ history = ["C:\\old"]
 current_index = 0
 input_history = []
 "#;
-        let loaded: AppConfig =
-            toml::from_str(toml_str).expect("drive_last_dirs を欠く既存設定が読めるべき");
+        let loaded: AppConfig = toml::from_str(toml_str)
+            .expect("an existing config without drive_last_dirs should be readable");
         let history = loaded.history.expect("history should be present");
         assert_eq!(history.history, vec!["C:\\old".to_string()]);
         assert!(history.drive_last_dirs.is_empty());
     }
 
-    /// タブの色分け・カスタム名（#1437）は TOML 往復で値が保たれる。
+    /// The tab coloring and custom names (#1437) keep their values across a TOML roundtrip.
     #[test]
     fn tab_decorations_roundtrip() {
         let config = AppConfig {
@@ -9310,8 +9545,9 @@ input_history = []
         assert_eq!(decorations[1].label, None);
     }
 
-    /// `path` を欠く `tab_decorations` エントリは、そのエントリだけ捨てられ、設定ファイル
-    /// 全体は既定へ落ちない（#1289 と同じ方針、`deserialize_tab_decorations` を参照）。
+    /// A `tab_decorations` entry missing `path` has only that entry discarded, and the settings
+    /// file as a whole does not fall back to its defaults (the same policy as #1289; see
+    /// `deserialize_tab_decorations`).
     #[test]
     fn tab_decoration_without_path_is_dropped_alone() {
         let toml_str = r#"
@@ -9332,20 +9568,25 @@ label = "パス無し"
 path = "file:///C:/ok"
 color = "blue"
 "#;
-        let loaded: AppConfig =
-            toml::from_str(toml_str).expect("path を欠くエントリがあっても全体は読めるべき");
-        // 他のキーが既定へ落ちていないこと。
+        let loaded: AppConfig = toml::from_str(toml_str)
+            .expect("the whole config should be readable even with an entry missing path");
+        // The other keys must not have fallen to their defaults.
         assert_eq!(loaded.window.width, 1024);
         let decorations = loaded
             .tab_decorations
             .expect("tab_decorations should be present");
-        assert_eq!(decorations.len(), 1, "path を欠くエントリだけが捨てられる");
+        assert_eq!(
+            decorations.len(),
+            1,
+            "only the entry missing path is discarded"
+        );
         assert_eq!(decorations[0].path, "file:///C:/ok");
         assert_eq!(decorations[0].color.as_deref(), Some("blue"));
     }
 
-    /// フォルダーごとの最後のカーソル位置（#1405）を記憶するかは**未設定で有効**。
-    /// これが無いと、既定のまま何も設定していない利用者の復元が効かなくなる。
+    /// Whether to remember the last cursor position per folder (#1405) is **enabled when
+    /// unset**. Without this, restoration stops working for users who left everything at the
+    /// default and set nothing.
     #[test]
     fn remember_cursor_positions_defaults_true() {
         assert!(AppConfig::default().remember_cursor_positions());
@@ -9362,9 +9603,9 @@ color = "blue"
         assert!(!config.remember_cursor_positions());
     }
 
-    /// `cursor_positions` が無い旧 `[history]` セクションも読める（#1289 と同じ規約）。
-    /// これが無いと、#1405 より前に書かれた設定ファイルの `[history]` セクション全体が
-    /// 既定へ落ちる。
+    /// An old `[history]` section without `cursor_positions` can also be read (the same
+    /// convention as #1289). Without this, the whole `[history]` section of a settings file
+    /// written before #1405 falls back to its defaults.
     #[test]
     fn history_without_cursor_positions_is_readable() {
         let toml_str = r#"
@@ -9373,8 +9614,8 @@ history = ["C:\\old"]
 current_index = 0
 input_history = []
 "#;
-        let loaded: AppConfig =
-            toml::from_str(toml_str).expect("cursor_positions を欠く既存設定が読めるべき");
+        let loaded: AppConfig = toml::from_str(toml_str)
+            .expect("an existing config without cursor_positions should be readable");
         let history = loaded.history.expect("history should be present");
         assert_eq!(history.history, vec!["C:\\old".to_string()]);
         assert!(history.cursor_positions.is_empty());
@@ -9388,16 +9629,16 @@ input_history = []
             }),
             ..AppConfig::default()
         };
-        // セクションごと無い・値が無いは既定。
+        // No section at all, or no value, gives the default.
         assert_eq!(AppConfig::default().network_reachability_timeout_ms(), 2500);
         assert_eq!(with(None).network_reachability_timeout_ms(), 2500);
-        // 0 は無効（丸めない）。
+        // 0 is disabled (not rounded).
         assert_eq!(with(Some(0)).network_reachability_timeout_ms(), 0);
-        // それ以外は 100..=10000 へ。
+        // Everything else is clamped to 100..=10000.
         assert_eq!(with(Some(1)).network_reachability_timeout_ms(), 100);
         assert_eq!(with(Some(2500)).network_reachability_timeout_ms(), 2500);
         assert_eq!(with(Some(99_999)).network_reachability_timeout_ms(), 10_000);
-        // TOML から読める。
+        // It can be read from TOML.
         let c: AppConfig = toml::from_str(
             "[network]
 reachability_timeout_ms = 0
