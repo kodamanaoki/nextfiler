@@ -225,6 +225,15 @@ impl FsInvalidationController {
             dest.to_string_lossy()
         );
         tab.navigator.relocate_without_listing(dest);
+        // 進行中の列挙は据え直した直後に捨てる（理由は `discard_listing_on_old_fs`）。
+        Self::discard_listing_on_old_fs(state, pane_index, tab_index);
+
+        let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) else {
+            return;
+        };
+        let Some(tab) = pane.tabs.get_mut(tab_index) else {
+            return;
+        };
         // 積んである復帰・追従ヒントは退避前の場所のもの。残すと、切り替えたあとのホームの
         // 列挙がそれを拾って無関係な項目を選んだり、その場編集を始めたりする（#884 / #1049）。
         tab.select_after_op = None;
@@ -232,7 +241,6 @@ impl FsInvalidationController {
         tab.pending_inline_rename = None;
         // 見出しは列挙完了時に更新されるが、背面タブは列挙しないのでここで作り直す。
         pane.refresh_tab_label(tab_index);
-        Self::discard_listing_on_old_fs(state, pane_index, tab_index);
     }
 
     /// 同じエンドポイントへ接続し直した（#2877）接続を開いている**全タブ**を、同じ場所のまま
@@ -248,6 +256,16 @@ impl FsInvalidationController {
     /// 列挙を先に捨てる——旧 FS で始まった列挙の完了が後から届くと `commit_navigation` が
     /// `current_fs` を旧インスタンスへ戻す（#1593 レビュー P1 と同型）。アクティブタブでも
     /// 捨てるのは、`navigate_refresh` が進行中の列挙があると投入をスキップするため。
+    ///
+    /// - **検索結果（`search://`）のタブは常に付け替わる。** 基底で判定して対象になり、検索 FS は
+    ///   解決のたびに作り直される（同一性の比較が成り立たない）。旧い検索 FS は retire 済みの
+    ///   基底を握っているので付け替え自体は要る。アクティブなら検索をやり直すため、**同じ接続に
+    ///   対して 2 回呼ばない**（接続管理の「新規」は呼び出し側の `navigate_after_connect` だけが
+    ///   呼ぶ）。
+    /// - 捨てる列挙の行き先は見ていない（`in_flight_listing` は `JobId` しか持たない）。現在地が
+    ///   この接続のタブで別の場所への移動が走っていた場合、その移動は取り消されて現在地の再列挙に
+    ///   なる。接続ダイアログはモーダルなので、起こるのはダイアログを開く前に始まった移動が
+    ///   閉じるまで終わらなかったときだけ。
     pub fn rebind_reconnected(state: &mut WindowState, reconnected: &[ConnectionProfile]) {
         if reconnected.is_empty() {
             return;
@@ -651,6 +669,45 @@ mod tests {
             .in_flight_listing
             .expect("新しいインスタンスで再列挙が投入されるべき");
         assert_ne!(new_job, old_job, "旧インスタンスの列挙を残してはいけない");
+    }
+
+    /// **接続を基底にした検索結果の背面タブも付け替わり、列挙（検索の走査）は投入しない**
+    /// （#2877）。旧い検索 FS は retire 済みの基底を握っているので掴んだままにできない。一方で
+    /// 背面タブの走査は切り替えたときの `refresh_pane` に任せる——ここで走らせると、表示して
+    /// いない検索のためにリモートを全走査する。
+    #[test]
+    fn background_search_tab_rooted_at_a_reconnected_endpoint_is_rebound_without_listing() {
+        use crate::domain::virtual_path::SearchQuery;
+
+        let mut state = create_test_state();
+        enable_role_resolve_jobs(&mut state);
+        let search = VirtualPath::Search {
+            base: Box::new(sftp("nas.local", 22)),
+            query: Box::new(SearchQuery::new("report")),
+        };
+        let retired: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let background = state.ui.pane_manager.panes[0].add_tab(search.clone());
+        open_tab_on(&mut state, background, search.clone(), retired.clone());
+        reconnect(
+            &mut state,
+            "nas.local",
+            22,
+            Arc::new(MockFileSystem::new(vec![])),
+        );
+
+        FsInvalidationController::rebind_reconnected(&mut state, &[sftp_profile("nas.local", 22)]);
+
+        assert_eq!(current_path_of(&state, background), search);
+        assert!(
+            !Arc::ptr_eq(&current_fs_of(&state, background), &retired),
+            "retire された基底を握る旧い検索 FS を掴んだままにしてはいけない"
+        );
+        assert!(
+            state.ui.pane_manager.panes[0].tabs[background]
+                .in_flight_listing
+                .is_none(),
+            "背面の検索タブで走査を投入しない"
+        );
     }
 
     /// 付け替えは接続し直したエンドポイントのタブだけ。別のエンドポイントのタブと、既に現行の

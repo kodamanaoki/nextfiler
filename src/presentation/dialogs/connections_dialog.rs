@@ -186,8 +186,13 @@ impl DialogState {
     /// 接続し直したエンドポイントを控える。同じダイアログで先に手放していた分は取り下げる
     /// （「切断 → 編集」の最終状態は接続済み。タブはホームへ退避させず新しい接続へ付け替える）。
     fn note_reconnected(&mut self, profile: ConnectionProfile) {
-        self.invalidated.retain(|p| !p.same_endpoint(&profile));
+        self.withdraw_invalidated(&profile);
         self.reconnected.push(profile);
+    }
+
+    /// 同じダイアログで先に手放していたエンドポイントを取り下げる（後の接続が最終状態）。
+    fn withdraw_invalidated(&mut self, profile: &ConnectionProfile) {
+        self.invalidated.retain(|p| !p.same_endpoint(profile));
     }
 
     /// レジストリを束ねたユースケースを組み立てて処理を行う。
@@ -465,7 +470,10 @@ impl DialogState {
         let outcome = ConnectFlow::connect(window, self.h_font, &self.holders, kind, None);
         if let Some(outcome) = outcome {
             // 既存のエンドポイントへ新規で繋いだ場合も、ホルダーは旧インスタンスを置き換える。
-            self.note_reconnected(outcome.profile.clone());
+            // 付け替えは `outcome` を受け取った呼び出し側（`navigate_after_connect`）が行うので
+            // ここでは控えない（2 回付け替えると検索結果のタブが検索をやり直す #2877）。先に
+            // 手放していた分の取り下げだけをする。
+            self.withdraw_invalidated(&outcome.profile);
             self.outcome = Some(outcome);
             DialogHelper::restore_parent_and_close(window);
         }
@@ -791,7 +799,8 @@ pub struct ConnectionsDialogResult {
     /// 切断後も「未接続」表示のまま操作でき、削除後も消したはずの資格情報で通信できてしまう。
     /// 呼び出し側はこの一覧を見て、該当するペインをその場から離脱させる。
     pub invalidated: Vec<ConnectionProfile>,
-    /// このダイアログで**接続し直した**エンドポイント（新規・編集。#2877）。
+    /// このダイアログの「編集」で**接続し直した**エンドポイント（#2877）。「新規」の接続先は
+    /// [`outcome`](Self::outcome) を受け取る側が付け替えるのでここには載せない。
     ///
     /// 同じエンドポイントの再登録では、ホルダーが旧インスタンスを retire して新しいものに
     /// 置き換える。そこを開いているペインは旧 `Arc` を掴んだままなので、呼び出し側はこの一覧を
