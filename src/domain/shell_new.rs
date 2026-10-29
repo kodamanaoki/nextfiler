@@ -31,7 +31,8 @@ pub struct ShellNewTemplate {
     /// extension is not included).
     ///
     /// **It is a different thing from the menu wording.** For `.zip`, the menu says
-    /// `圧縮 (zip 形式) フォルダー`, whereas this is `新しい圧縮された (ZIP) フォルダー`, and the file
+    /// `圧縮 (zip 形式) フォルダー` ("Compressed (zipped) Folder"), whereas this is
+    /// `新しい圧縮された (ZIP) フォルダー` ("New Compressed (zipped) Folder"), and the file
     /// name that Explorer actually creates is this one. If not specified, the caller builds it from
     /// [`display_name`](Self::display_name).
     pub item_name: Option<String>,

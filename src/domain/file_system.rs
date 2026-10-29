@@ -1497,8 +1497,8 @@ pub trait FileSystem: Send + Sync {
     /// connection. Scheme resolution fails then, but a tab cannot exist without some `FileSystem`.
     /// Filling it with the local FS would make **only that tab look at a different place** (the tab
     /// name becomes the spelling of the boundary path, and the enumeration receives the URL as a
-    /// local path and gives `無効なファイル名です`), so a placeholder that holds the reason is
-    /// inserted instead.
+    /// local path and gives `無効なファイル名です`, "invalid file name"), so a placeholder that holds
+    /// the reason is inserted instead.
     ///
     /// Only `UnresolvedFileSystem` implements it. The caller uses it to decide "whether to resolve
     /// again" ([`Navigator::prepare_refresh`] resolves again to recover after sign-in).
@@ -3226,8 +3226,8 @@ pub trait WritableFileSystem: Send + Sync {
     ///
     /// The local FS overrides this with a single shell operation (#2346). If the operation were split
     /// per item, in a place that needs administrator permission the confirmation
-    /// `名前を変更するには管理者の権限が必要です` and the UAC would appear as many times as there are
-    /// items. Bundled, the confirmation is needed only once (with "Apply to all"). In exchange,
+    /// `名前を変更するには管理者の権限が必要です` ("administrator permission is needed to rename")
+    /// and the UAC would appear as many times as there are items. Bundled, the confirmation is needed only once (with "Apply to all"). In exchange,
     /// "stops at the first failure" becomes a **property of this default implementation only**, and on
     /// the local FS, even when there is a failure, the shell continues with the rest according to the
     /// user's choice (skip / continue).

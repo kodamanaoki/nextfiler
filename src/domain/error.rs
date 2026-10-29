@@ -1362,7 +1362,7 @@ impl AppError {
             // It has the dedicated key `error-unauthorized`, so there are no arguments to
             // substitute (#1652). Formerly the fixed text "Unauthorized" was substituted into
             // `error-authentication`, and English leaked even in ja as
-            // `認証エラー: Unauthorized`.
+            // `認証エラー: Unauthorized` ("authentication error: Unauthorized").
             AppError::Unauthorized => vec![],
             AppError::FileSystemRetired(endpoint) => vec![("endpoint", endpoint.clone().into())],
             AppError::AuthorizationScopeInsufficient(service) => {

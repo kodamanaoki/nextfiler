@@ -285,7 +285,8 @@ mod tests {
 
     /// The synthesized URL must be a **direct link** that can be wrapped in an Office URI
     /// (`ms-excel:ofe|u|…`) (the point of #1030). A viewer URL such as Doc.aspx cannot be wrapped,
-    /// and if wrapped, Office fails with `コマンドを認識できなかった`.
+    /// and if wrapped, Office fails with an error saying it could not recognize the command
+    /// (`コマンドを認識できなかった`).
     #[test]
     fn webdav_url_is_a_direct_link_office_accepts() {
         let url = webdav_web_url("nas.local", 8443, "/dav/Book 1.xlsx", true);
