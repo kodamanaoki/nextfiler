@@ -564,6 +564,30 @@ mod tests {
         );
     }
 
+    /// #2877: ユーザー名は同じでパスワードだけを直した再登録も、登録内容が変わったものとして
+    /// 旧インスタンスを retire する。同一判定がユーザー名だけを見る形に退行すると、ここだけが落ちる。
+    #[test]
+    fn test_reregistering_with_only_a_new_password_retires_the_filesystem_already_handed_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let conns = connections(dir.path());
+        let host = "webdav-reregister-test.invalid";
+        let handed_out = conns
+            .register(host, 443, "alice", true, Some(credential()), false)
+            .unwrap();
+        let corrected = Credential::UsernamePassword {
+            username: "alice".to_string(),
+            domain: None,
+            password: "corrected".to_string(),
+        };
+        conns
+            .register(host, 443, "alice", true, Some(corrected), false)
+            .unwrap();
+        assert!(matches!(
+            handed_out.get_item(std::path::Path::new("/dav")),
+            Err(AppError::FileSystemRetired(_))
+        ));
+    }
+
     /// #2877: 資格情報もユーザー名も変えない繋ぎ直し（接続管理の編集で何も変えずに OK 等）は、
     /// 配ったインスタンスを置き換えない——retire すると、それを握って実行中のジョブが次のファイルで
     /// `FileSystemRetired` になって途中で落ちる。同一インスタンスであることだけを見る

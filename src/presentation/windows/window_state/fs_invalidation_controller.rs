@@ -57,7 +57,7 @@ impl FsInvalidation {
             // identity の組み立ては各ホルダーの `endpoint_profile` に委ねる（#1329）。
             // ここで規則を書き写すと、S3 のようにアクセスキー ID まで含む identity でずれる。
             Self::Endpoints(gone) => connect_flow::endpoint_profile_of(target)
-                .is_some_and(|open| gone.iter().any(|g| g.same_endpoint(&open))),
+                .is_some_and(|open| gone.iter().any(|g| opened_on(g, &open))),
             // クラウドは `VirtualPath` 側の純粋判別子で引く（#777）。OneDrive の
             // Personal / Business は URL で分かれるため、ここも自動で分かれる。
             Self::CloudService(service) => target.service_type() == Some(*service),
@@ -80,6 +80,25 @@ impl FsInvalidation {
             Self::Endpoints(_) | Self::CloudService(_) => FsInvalidationController::home(),
         }
     }
+}
+
+/// 開いている場所 `open` が、手放した／接続し直したエンドポイント `gone` のものか。
+///
+/// 基本は identity の一致（[`ConnectionProfile::same_endpoint`]）。例外は**アクセスキー ID を
+/// 省いた S3 のパス**（`s3://host/bucket`）で、ホルダーはそれを「その host:port に登録が 1 つ
+/// なら、それ」と読む（`S3Connections::resolve`）。ここで identity だけを比べるとアクセスキー ID
+/// の有無で一致せず、そのタブだけが退避からも付け替えからも漏れる（#2877）。登録が複数あって
+/// どれか決まらない場所も、解決できない場所なので巻き込んでよい。
+fn opened_on(gone: &ConnectionProfile, open: &ConnectionProfile) -> bool {
+    use crate::infrastructure::s3_filesystem::scheme_str;
+    if gone.same_endpoint(open) {
+        return true;
+    }
+    let s3 = open.scheme == scheme_str(true) || open.scheme == scheme_str(false);
+    s3 && open.path.is_none()
+        && gone.scheme == open.scheme
+        && gone.host == open.host
+        && gone.port == open.port
 }
 
 /// 書庫を外側まで辿った、いちばん外の物理パス。物理パスでも書庫でもなければ `None`。
@@ -267,6 +286,27 @@ impl FsInvalidationController {
     ///   なる。接続ダイアログはモーダルなので、起こるのはダイアログを開く前に始まった移動が
     ///   閉じるまで終わらなかったときだけ。
     pub fn rebind_reconnected(state: &mut WindowState, reconnected: &[ConnectionProfile]) {
+        Self::rebind_in_place(state, reconnected, None);
+    }
+
+    /// [`rebind_reconnected`](Self::rebind_reconnected) の、直後に `pane_index` のアクティブタブを
+    /// 移動させる呼び出し側（`navigate_after_connect`）向け。
+    ///
+    /// そのタブは付け替えて旧い列挙を捨てるところまでで、再列挙はしない。続く移動がすぐ取り消す
+    /// ので、リモートの列挙（検索結果のタブなら全走査）を投げて捨てるだけになる。
+    pub fn rebind_reconnected_before_navigation(
+        state: &mut WindowState,
+        reconnected: &[ConnectionProfile],
+        pane_index: usize,
+    ) {
+        Self::rebind_in_place(state, reconnected, Some(pane_index));
+    }
+
+    fn rebind_in_place(
+        state: &mut WindowState,
+        reconnected: &[ConnectionProfile],
+        navigating_pane: Option<usize>,
+    ) {
         if reconnected.is_empty() {
             return;
         }
@@ -287,7 +327,7 @@ impl FsInvalidationController {
                 );
                 Self::discard_listing_on_old_fs(state, pane_index, tab_index);
             }
-            if rebound.contains(&active_index) {
+            if rebound.contains(&active_index) && navigating_pane != Some(pane_index) {
                 NavigationController::navigate_refresh(state, pane_index, None);
             }
         }
@@ -707,6 +747,55 @@ mod tests {
                 .in_flight_listing
                 .is_none(),
             "背面の検索タブで走査を投入しない"
+        );
+    }
+
+    /// **アクセスキー ID を省いた S3 のパスも、その host:port の登録の対象になる**（#2877）。
+    /// ホルダーはそのパスを「登録が 1 つならそれ」と読むので、identity だけで比べると退避からも
+    /// 付け替えからも漏れ、retire された FS を掴み続ける。別の host・別スキーム（http）は巻き込まない。
+    #[test]
+    fn an_s3_path_without_the_access_key_matches_the_registration_on_its_endpoint() {
+        let s3 = |host: &str, user: &str, secure: bool| VirtualPath::S3 {
+            host: host.to_string(),
+            port: 443,
+            user: user.to_string(),
+            path: "/bucket".to_string(),
+            secure,
+        };
+        let registered = FsInvalidation::Endpoints(vec![
+            crate::infrastructure::s3_filesystem::endpoint_profile("s3.local", 443, "AKIA1", true),
+        ]);
+
+        assert!(registered.matches(&s3("s3.local", "AKIA1", true)));
+        assert!(registered.matches(&s3("s3.local", "", true)));
+        assert!(!registered.matches(&s3("s3.local", "AKIA2", true)));
+        assert!(!registered.matches(&s3("other.local", "", true)));
+        assert!(!registered.matches(&s3("s3.local", "", false)));
+    }
+
+    /// **これから移動させるペインのアクティブタブは、付け替えても再列挙しない**（#2877）。
+    /// `navigate_after_connect` は直後に移動を投入するので、ここで列挙を投げても取り消されるだけ
+    /// （検索結果のタブならリモートの全走査を始めて捨てる）。付け替え自体は行う。
+    #[test]
+    fn the_tab_about_to_navigate_is_rebound_without_relisting() {
+        let mut state = create_test_state();
+        enable_role_resolve_jobs(&mut state);
+        let retired: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        open_tab_on(&mut state, 0, sftp("nas.local", 22), retired);
+        let current: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        reconnect(&mut state, "nas.local", 22, current.clone());
+
+        FsInvalidationController::rebind_reconnected_before_navigation(
+            &mut state,
+            &[sftp_profile("nas.local", 22)],
+            0,
+        );
+
+        let tab = state.ui.pane_manager.panes[0].active_tab();
+        assert!(Arc::ptr_eq(&tab.navigator.get_current_fs(), &current));
+        assert!(
+            tab.in_flight_listing.is_none(),
+            "続く移動に任せ、再列挙は投入しない"
         );
     }
 

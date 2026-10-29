@@ -469,11 +469,13 @@ impl DialogState {
         };
         let outcome = ConnectFlow::connect(window, self.h_font, &self.holders, kind, None);
         if let Some(outcome) = outcome {
-            // 既存のエンドポイントへ新規で繋いだ場合も、ホルダーは旧インスタンスを置き換える。
-            // 付け替えは `outcome` を受け取った呼び出し側（`navigate_after_connect`）が行うので
-            // ここでは控えない（2 回付け替えると検索結果のタブが検索をやり直す #2877）。先に
-            // 手放していた分の取り下げだけをする。
+            // 既存のエンドポイントへ登録内容を変えて新規で繋いだ場合も、ホルダーは旧インスタンスを
+            // 置き換える。付け替えは `outcome` を受け取った呼び出し側（`navigate_after_connect`）が
+            // 行うので、ここでは控えず、先に控えていた分（手放した・編集で繋ぎ直した）も取り下げる
+            // ——2 回付け替えると検索結果のタブが検索をやり直す（#2877）。
             self.withdraw_invalidated(&outcome.profile);
+            self.reconnected
+                .retain(|p| !p.same_endpoint(&outcome.profile));
             self.outcome = Some(outcome);
             DialogHelper::restore_parent_and_close(window);
         }
@@ -570,8 +572,9 @@ impl DialogState {
         if !row.profile.same_endpoint(&outcome.profile) {
             self.note_invalidated(row.profile.clone());
         }
-        // 接続先を変えなかった編集では、ホルダーが旧インスタンスを retire して置き換える。
-        // そのエンドポイントを開いているタブを新しいインスタンスへ付け替えさせる（#2877）。
+        // 接続先を変えずに登録内容を変えた編集では、ホルダーが旧インスタンスを retire して
+        // 置き換える。そのエンドポイントを開いているタブを新しいインスタンスへ付け替えさせる
+        // （#2877。登録内容が同じなら置き換わっておらず、付け替えは何もしない）。
         self.note_reconnected(outcome.profile.clone());
 
         if let Err(e) = self.with_service(|service| service.forget_replaced(&row, &outcome.profile))
@@ -802,8 +805,9 @@ pub struct ConnectionsDialogResult {
     /// このダイアログの「編集」で**接続し直した**エンドポイント（#2877）。「新規」の接続先は
     /// [`outcome`](Self::outcome) を受け取る側が付け替えるのでここには載せない。
     ///
-    /// 同じエンドポイントの再登録では、ホルダーが旧インスタンスを retire して新しいものに
-    /// 置き換える。そこを開いているペインは旧 `Arc` を掴んだままなので、呼び出し側はこの一覧を
+    /// 同じエンドポイントへ登録内容（ユーザー名・資格情報）を変えて繋ぎ直すと、ホルダーが旧
+    /// インスタンスを retire して新しいものに置き換える（同じ内容なら置き換えず、付け替えは
+    /// 何もしない）。そこを開いているペインは旧 `Arc` を掴んだままなので、呼び出し側はこの一覧を
     /// 見て、該当するタブを同じ場所のまま新しいインスタンスへ付け替える。
     /// [`invalidated`](Self::invalidated) とは重ならない（同じ接続は後の操作だけが残る）。
     pub reconnected: Vec<ConnectionProfile>,

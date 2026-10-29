@@ -319,7 +319,8 @@ layers, and "never on the UI thread" cannot be guaranteed.
   the endpoint are moved to the new file system in place — same folder, same history
   (`FsInvalidationController::rebind_reconnected`); a running job on the old one fails at its next
   operation. Connecting again with the same user name and credential keeps the cached file system,
-  so running jobs are not affected.
+  so running jobs are not affected; it also keeps the pool and its idle sessions, so it is not a
+  way to drop a broken idle session (reads retry on a new session, writes do not — [§8.3](#83-errors-and-reconnection)).
 
 ### 8.2 Time limits
 

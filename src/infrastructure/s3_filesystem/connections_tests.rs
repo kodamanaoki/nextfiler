@@ -158,6 +158,26 @@ fn test_reconnecting_with_the_same_registration_keeps_the_filesystem_already_han
     );
 }
 
+/// #2877: アクセスキー ID を省いたパス（`s3://host/bucket`）の解決は、絞り込んだプロファイルの
+/// キャッシュ済みインスタンスを返す。作り直すと、再登録で retire されたものをタブが掴み続け、
+/// 付け替えの同一性比較も成り立たない（保存しない登録は資格情報が無いので作り直せず、
+/// 未接続エラーになっていた）。
+#[test]
+fn test_resolving_without_the_access_key_returns_the_registered_instance() {
+    let dir = tempfile::tempdir().unwrap();
+    let conns = connections(dir.path());
+    let registered = conns
+        .register(TEST_HOST, 443, true, access_key("AKIA1"), false)
+        .unwrap();
+
+    let resolved = conns.resolve(TEST_HOST, 443, "", true).unwrap();
+
+    assert!(std::ptr::eq(
+        Arc::as_ptr(&resolved) as *const (),
+        Arc::as_ptr(&registered) as *const ()
+    ));
+}
+
 /// #1329: 切断はキャッシュから外すだけで、保存済み接続は残す。
 #[test]
 fn test_registry_disconnect_keeps_the_saved_connection() {

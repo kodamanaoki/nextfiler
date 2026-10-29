@@ -380,10 +380,15 @@ impl NetworkHandler {
             LayoutController::restore_active_pane_focus(state);
             return;
         };
-        // 既に開いていた同じエンドポイントへ繋ぎ直した場合、ホルダーは旧インスタンスを retire
-        // している。そこを開いている他のタブを新しいインスタンスへ付け替える（#2877）。
-        FsInvalidationController::rebind_reconnected(state, std::slice::from_ref(&outcome.profile));
+        // 既に開いていた同じエンドポイントへ登録内容を変えて繋ぎ直した場合、ホルダーは旧
+        // インスタンスを retire している。そこを開いているタブを新しいインスタンスへ付け替える
+        // （#2877）。これから移動させるアクティブタブは再列挙させない（移動がすぐ取り消す）。
         let active_idx = state.ui.pane_manager.active_pane_index();
+        FsInvalidationController::rebind_reconnected_before_navigation(
+            state,
+            std::slice::from_ref(&outcome.profile),
+            active_idx,
+        );
         // 描画・アドレスバー・履歴登録は handle_list_dir_complete に集約。
         NavigationController::navigate_to_path(state, window, active_idx, outcome.vpath, None);
     }

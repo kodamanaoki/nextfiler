@@ -293,6 +293,12 @@ impl S3Connections {
             port,
             access_key_id,
         )?;
+        // アクセスキー ID を省いたパスも、絞り込んだプロファイルのキャッシュを先に見る（#2877）。
+        // 見ずに作り直すと、解決のたびに別インスタンスが retire されないまま上書きで捨てられ、
+        // 再登録で retire されたものをタブが掴み続け、付け替えの同一性比較も成り立たない。
+        if let Some((fs, _)) = self.cache.read().unwrap().get(&profile.credential_key()) {
+            return Ok(fs.clone());
+        }
 
         let credential = self.repository.load_credential(&profile);
         // 資格情報が読めない（保存しない選択をした／DPAPI の復号に失敗した）ときは
