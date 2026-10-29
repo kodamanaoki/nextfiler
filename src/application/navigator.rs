@@ -359,6 +359,32 @@ impl Navigator {
         self.history.push(path);
     }
 
+    /// 現在地の FS を引き直し、掴んでいるものと**別のインスタンスが返ったら**差し替える
+    /// （#2877）。差し替えたら `true`。
+    ///
+    /// 同じエンドポイントへ接続し直す（接続管理の編集で資格情報だけ直す）と、ホルダーは旧
+    /// インスタンスを retire して新しいものをキャッシュする。タブは旧 `Arc` を掴んだままなので、
+    /// 再列挙（[`prepare_refresh`](Self::prepare_refresh) は掴んでいる FS をそのまま使う）では
+    /// 戻れない。ここで新しいインスタンスへ付け替える。
+    ///
+    /// [`relocate_without_listing`](Self::relocate_without_listing) と違い**現在地も履歴も
+    /// 動かさない**——場所は変わっておらず、繋ぎ方が変わっただけ。解決できなければ何もしない
+    /// （掴んでいる FS の失敗がそのまま見えるほうが、埋め草に替えて理由を失うより正しい）。
+    /// 引き直しは `resolve_initial`（現在の FS を再利用しうる経路へ旧 FS を渡さない。#1199）。
+    pub fn rebind_current_fs(&mut self) -> bool {
+        let Ok(fs) = self.router.resolve_initial(&self.current_path) else {
+            return false;
+        };
+        if std::ptr::eq(
+            Arc::as_ptr(&fs) as *const (),
+            Arc::as_ptr(&self.current_fs) as *const (),
+        ) {
+            return false;
+        }
+        self.current_fs = fs;
+        true
+    }
+
     /// 履歴（スタックと現在位置）だけを据え直す（#1993）。据えられたら `true`。
     ///
     /// **現在地も `FileSystem` も動かさず、列挙もしない。** そのため `history[index]` が現在地と
@@ -2462,6 +2488,62 @@ mod tests {
     /// そのタブは以後アーカイブ内をローカル FS で見に行き、続く `set_path`（新規タブは必ず
     /// 通る）も同じ再利用条件で `local_fs` を使い回して失敗する——argv からアーカイブ内部の
     /// パスを渡すと「アーカイブ内にパスが存在しません」になっていた実体。
+    /// **同じエンドポイントへ接続し直したタブは、場所も履歴も動かさず新しいインスタンスを
+    /// 掴む**（#2877）。
+    ///
+    /// ホルダーは再登録で旧インスタンスを retire するので、掴んだままだと再列挙のたびに
+    /// `FileSystemRetired` になる。`relocate_without_listing` と違って履歴に積まない——積むと
+    /// 「戻る」が同じ場所を 1 回余計に踏み、進む側の履歴も切り捨てる。
+    #[test]
+    fn test_rebind_current_fs_takes_the_current_instance_without_touching_history() {
+        let local_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let sftp_connections = SftpConnections::for_test();
+        let mut nav = Navigator::new(
+            local_fs.clone(),
+            local_fs.clone(),
+            Arc::new(CloudFileSystems::new()),
+            Arc::new(AuthServices::new()),
+            sftp_connections.clone(),
+            FtpConnections::for_test(),
+            WebDavConnections::for_test(),
+            S3Connections::for_test(),
+            crate::infrastructure::seafile_filesystem::SeafileConnections::for_test(),
+            crate::infrastructure::mega_filesystem::MegaConnections::for_test(),
+            crate::infrastructure::wpd_filesystem::WpdDevices::for_test(),
+            Box::new(MockFactory),
+            Vec::new(),
+            VirtualPath::Physical(PathBuf::from("C:\\")),
+        );
+        let place = VirtualPath::from_string("sftp://nas.local/home/alice");
+        let retired: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        nav.set_current_path_for_test(place.clone());
+        nav.set_current_fs_for_test(retired.clone());
+        let (history_before, index_before) = {
+            let (stack, index) = nav.get_history();
+            (stack.to_vec(), index)
+        };
+        let current: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        sftp_connections.inject_for_test("nas.local", 22, current.clone());
+
+        assert!(
+            nav.rebind_current_fs(),
+            "別インスタンスが返ったら差し替える"
+        );
+
+        assert!(Arc::ptr_eq(&nav.get_current_fs(), &current));
+        assert_eq!(nav.get_current_path(), &place, "場所は動かさない");
+        let (stack, index) = nav.get_history();
+        assert_eq!(
+            (stack, index),
+            (history_before.as_slice(), index_before),
+            "履歴は動かさない"
+        );
+        assert!(
+            !nav.rebind_current_fs(),
+            "既に現行のインスタンスを掴んでいれば何もしない"
+        );
+    }
+
     #[test]
     fn test_new_with_archive_start_path_resolves_archive_fs() {
         let local_fs: Arc<dyn FileSystem> =

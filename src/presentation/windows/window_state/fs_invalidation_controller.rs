@@ -224,16 +224,7 @@ impl FsInvalidationController {
             "background tab {tab_index} of pane {pane_index} {reason}; relocating to {}",
             dest.to_string_lossy()
         );
-        let view_id = tab.view_id;
         tab.navigator.relocate_without_listing(dest);
-        // **進行中の列挙を捨てる。** `handle_list_dir_complete` は全ペイン × 全タブを job_id で
-        // 探して当てるので、退避前に始まった列挙が後から届くと、隠れたタブでも
-        // `commit_navigation` が走って **`current_path` / `current_fs` を旧接続へ戻してしまう**
-        // （実行中の I/O は完走してよい規約なので、この完了は現実に起こる）。`request_navigation`
-        // が新しい列挙を投入するときと同じ後始末で、ジョブ側も止める——手放したエンドポイントを
-        // 読み続ける理由が無い。
-        let cancelled = tab.in_flight_listing.take();
-        tab.streaming_listing = None;
         // 積んである復帰・追従ヒントは退避前の場所のもの。残すと、切り替えたあとのホームの
         // 列挙がそれを拾って無関係な項目を選んだり、その場編集を始めたりする（#884 / #1049）。
         tab.select_after_op = None;
@@ -241,6 +232,67 @@ impl FsInvalidationController {
         tab.pending_inline_rename = None;
         // 見出しは列挙完了時に更新されるが、背面タブは列挙しないのでここで作り直す。
         pane.refresh_tab_label(tab_index);
+        Self::discard_listing_on_old_fs(state, pane_index, tab_index);
+    }
+
+    /// 同じエンドポイントへ接続し直した（#2877）接続を開いている**全タブ**を、同じ場所のまま
+    /// 新しいインスタンスへ付け替える。
+    ///
+    /// ホルダーは再登録で旧インスタンスを retire する（掴んだままの `Arc` からの操作は
+    /// `FileSystemRetired` になる）。接続し直しただけで場所は消えていないので、切断・削除の
+    /// [`invalidate`](Self::invalidate) のようにホームへ退避させず、引き直した FS を掴ませる。
+    /// 掴んでいる FS が既に現行のインスタンスなら（再登録で置き換えが起きなかった）何もしない。
+    ///
+    /// 背面タブは付け替えて進行中の列挙を捨てるだけ（切り替えたときに `refresh_pane` が
+    /// 新しい FS で列挙する）。アクティブタブは付け替えたうえで再列挙する。どちらも進行中の
+    /// 列挙を先に捨てる——旧 FS で始まった列挙の完了が後から届くと `commit_navigation` が
+    /// `current_fs` を旧インスタンスへ戻す（#1593 レビュー P1 と同型）。アクティブタブでも
+    /// 捨てるのは、`navigate_refresh` が進行中の列挙があると投入をスキップするため。
+    pub fn rebind_reconnected(state: &mut WindowState, reconnected: &[ConnectionProfile]) {
+        if reconnected.is_empty() {
+            return;
+        }
+        let target = FsInvalidation::Endpoints(reconnected.to_vec());
+        for pane_index in 0..state.ui.pane_manager.panes.len() {
+            let active_index = state.ui.pane_manager.panes[pane_index].active_tab_index();
+            let rebound: Vec<usize> = state.ui.pane_manager.panes[pane_index]
+                .tabs
+                .iter_mut()
+                .enumerate()
+                .filter(|(_, tab)| target.matches(tab.navigator.get_current_path()))
+                .filter_map(|(index, tab)| tab.navigator.rebind_current_fs().then_some(index))
+                .collect();
+            for &tab_index in &rebound {
+                log::info!(
+                    "tab {tab_index} of pane {pane_index} was open on a re-registered endpoint; \
+                     rebound to the current instance"
+                );
+                Self::discard_listing_on_old_fs(state, pane_index, tab_index);
+            }
+            if rebound.contains(&active_index) {
+                NavigationController::navigate_refresh(state, pane_index, None);
+            }
+        }
+    }
+
+    /// タブが旧 FS で走らせていた列挙と、旧 FS を握る項目を捨てる（退避 #1593 と付け替え
+    /// #2877 の共通の後始末）。
+    ///
+    /// **進行中の列挙を捨てる。** `handle_list_dir_complete` は全ペイン × 全タブを job_id で
+    /// 探して当てるので、前に始まった列挙が後から届くと、隠れたタブでも `commit_navigation` が
+    /// 走って **`current_path` / `current_fs` を旧接続へ戻してしまう**（実行中の I/O は完走して
+    /// よい規約なので、この完了は現実に起こる）。`request_navigation` が新しい列挙を投入する
+    /// ときと同じ後始末で、ジョブ側も止める——手放した FS を読み続ける理由が無い。
+    fn discard_listing_on_old_fs(state: &mut WindowState, pane_index: usize, tab_index: usize) {
+        let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) else {
+            return;
+        };
+        let Some(tab) = pane.tabs.get_mut(tab_index) else {
+            return;
+        };
+        let view_id = tab.view_id;
+        let cancelled = tab.in_flight_listing.take();
+        tab.streaming_listing = None;
         // タブのスピナー（#679）を今の in-flight に合わせる（上で落としたぶんが消える）。
         pane.sync_tab_loading();
 
@@ -250,8 +302,8 @@ impl FsInvalidationController {
             jm.request_cancel(job);
         }
 
-        // ロール項目の `entry_fs`（#1445）も旧 FS を握るので解決層からも捨てる。切り替えたときの
-        // 列挙が seed し直す。
+        // ロール項目の `entry_fs`（#1445）も旧 FS を握るので解決層からも捨てる。次の列挙が
+        // seed し直す。
         match state.services.job_manager.as_ref() {
             Some(jm) => state
                 .ui
@@ -474,6 +526,167 @@ mod tests {
 
         assert_eq!(current_path_of(&state, other), sftp("other.local", 22));
         assert!(Arc::ptr_eq(&current_fs_of(&state, other), &untouched));
+    }
+
+    /// 接続し直したエンドポイントの現行インスタンスを `fs` にする（ホルダーの再登録の代わり）。
+    fn reconnect(state: &mut WindowState, host: &str, port: u16, fs: Arc<dyn FileSystem>) {
+        state.ui.pane_manager.panes[0]
+            .sftp_connections
+            .inject_for_test(host, port, fs);
+    }
+
+    /// **同じエンドポイントへ接続し直した背面タブは、同じ場所のまま新しいインスタンスを掴む**
+    /// （#2877）。
+    ///
+    /// 旧インスタンスはホルダーが retire 済みなので、掴んだままだと切り替えたときの列挙が
+    /// `FileSystemRetired` になる。切断と違って場所は消えていないので、ホームへは退避しない。
+    #[test]
+    fn background_tab_on_a_reconnected_endpoint_is_rebound_in_place() {
+        let mut state = create_test_state();
+        let retired: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let background = state.ui.pane_manager.panes[0].add_tab(sftp("nas.local", 22));
+        open_tab_on(
+            &mut state,
+            background,
+            sftp("nas.local", 22),
+            retired.clone(),
+        );
+        let current: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        reconnect(&mut state, "nas.local", 22, current.clone());
+
+        FsInvalidationController::rebind_reconnected(&mut state, &[sftp_profile("nas.local", 22)]);
+
+        assert_eq!(
+            current_path_of(&state, background),
+            sftp("nas.local", 22),
+            "接続し直しただけなので場所は動かさない"
+        );
+        assert!(
+            Arc::ptr_eq(&current_fs_of(&state, background), &current),
+            "retire された旧インスタンスを掴んだままにしてはいけない"
+        );
+    }
+
+    /// **付け替えの直前に旧インスタンスで始まっていた列挙が、後から届いてタブを旧インスタンスへ
+    /// 戻さない**（#2877。退避の PR#1601 レビュー P1 と同型）。完了を実際に流し込んで確かめる。
+    #[test]
+    fn a_listing_on_the_old_instance_that_finishes_after_the_rebind_cannot_restore_it() {
+        use crate::application::job_manager::ListDirCompletion;
+        use crate::application::navigator::{NavKind, PreparedListing};
+        use crate::presentation::windows::window_state::{
+            DirectoryListingController, NavigationController,
+        };
+
+        let mut state = create_test_state();
+        enable_role_resolve_jobs(&mut state); // 列挙を投入するには JobManager が要る
+        let retired: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let background = state.ui.pane_manager.panes[0].add_tab(sftp("nas.local", 22));
+        open_tab_on(
+            &mut state,
+            background,
+            sftp("nas.local", 22),
+            retired.clone(),
+        );
+        // 旧インスタンスで列挙が走っている状態を、実際にジョブを投入して作る。
+        state.ui.pane_manager.panes[0].set_active_tab_index(background);
+        NavigationController::navigate_refresh(&mut state, 0, None);
+        let job = state.ui.pane_manager.panes[0].tabs[background]
+            .in_flight_listing
+            .expect("列挙が投入されているべき");
+        state.ui.pane_manager.panes[0].set_active_tab_index(0);
+        let current: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        reconnect(&mut state, "nas.local", 22, current.clone());
+
+        FsInvalidationController::rebind_reconnected(&mut state, &[sftp_profile("nas.local", 22)]);
+
+        DirectoryListingController::handle_list_dir_complete(
+            &mut state,
+            HWND::default(),
+            ListDirCompletion {
+                job_id: job,
+                pane_index: 0,
+                path: sftp("nas.local", 22),
+                result: Ok(PreparedListing {
+                    path: sftp("nas.local", 22),
+                    fs: retired.clone(),
+                    items: Vec::new(),
+                    kind: NavKind::Replace,
+                    target_name: None,
+                    sorted_natural: None,
+                }),
+            },
+        );
+
+        assert!(
+            Arc::ptr_eq(&current_fs_of(&state, background), &current),
+            "後着の列挙結果で旧インスタンスを掴み直してはいけない"
+        );
+    }
+
+    /// **アクティブタブは付け替えたうえで再列挙する。旧インスタンスで走っていた列挙は新しい
+    /// 列挙に置き換わる**（#2877）。`navigate_refresh` は進行中の列挙があると投入をスキップ
+    /// するので、旧い列挙を残したままだと再列挙されず、その完了が旧インスタンスを戻す。
+    #[test]
+    fn active_tab_on_a_reconnected_endpoint_relists_on_the_new_instance() {
+        use crate::presentation::windows::window_state::NavigationController;
+
+        let mut state = create_test_state();
+        enable_role_resolve_jobs(&mut state); // 列挙を投入するには JobManager が要る
+        let retired: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        open_tab_on(&mut state, 0, sftp("nas.local", 22), retired);
+        NavigationController::navigate_refresh(&mut state, 0, None);
+        let old_job = state.ui.pane_manager.panes[0]
+            .active_tab()
+            .in_flight_listing
+            .expect("旧インスタンスで列挙が投入されているべき");
+        let current: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        reconnect(&mut state, "nas.local", 22, current.clone());
+
+        FsInvalidationController::rebind_reconnected(&mut state, &[sftp_profile("nas.local", 22)]);
+
+        let tab = state.ui.pane_manager.panes[0].active_tab();
+        assert!(Arc::ptr_eq(&tab.navigator.get_current_fs(), &current));
+        assert_eq!(tab.navigator.get_current_path(), &sftp("nas.local", 22));
+        let new_job = tab
+            .in_flight_listing
+            .expect("新しいインスタンスで再列挙が投入されるべき");
+        assert_ne!(new_job, old_job, "旧インスタンスの列挙を残してはいけない");
+    }
+
+    /// 付け替えは接続し直したエンドポイントのタブだけ。別のエンドポイントのタブと、既に現行の
+    /// インスタンスを掴んでいるタブ（置き換えが起きなかった）は、進行中の列挙ごと触らない。
+    #[test]
+    fn rebinding_leaves_other_endpoints_and_current_instances_alone() {
+        let mut state = create_test_state();
+        let untouched: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let other = state.ui.pane_manager.panes[0].add_tab(sftp("other.local", 22));
+        open_tab_on(
+            &mut state,
+            other,
+            sftp("other.local", 22),
+            untouched.clone(),
+        );
+        let current: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let up_to_date = state.ui.pane_manager.panes[0].add_tab(sftp("nas.local", 22));
+        open_tab_on(
+            &mut state,
+            up_to_date,
+            sftp("nas.local", 22),
+            current.clone(),
+        );
+        reconnect(&mut state, "nas.local", 22, current.clone());
+        let listing = crate::application::job_manager::JobId::from_raw(4242);
+        state.ui.pane_manager.panes[0].tabs[up_to_date].in_flight_listing = Some(listing);
+
+        FsInvalidationController::rebind_reconnected(&mut state, &[sftp_profile("nas.local", 22)]);
+
+        assert!(Arc::ptr_eq(&current_fs_of(&state, other), &untouched));
+        assert_eq!(current_path_of(&state, other), sftp("other.local", 22));
+        assert_eq!(
+            state.ui.pane_manager.panes[0].tabs[up_to_date].in_flight_listing,
+            Some(listing),
+            "置き換えが起きていないタブの列挙は捨てない"
+        );
     }
 
     /// アクティブタブは通常のナビゲーションで退避する（＝列挙を伴う）。確定は列挙完了時なので、

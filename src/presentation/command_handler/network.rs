@@ -380,6 +380,9 @@ impl NetworkHandler {
             LayoutController::restore_active_pane_focus(state);
             return;
         };
+        // 既に開いていた同じエンドポイントへ繋ぎ直した場合、ホルダーは旧インスタンスを retire
+        // している。そこを開いている他のタブを新しいインスタンスへ付け替える（#2877）。
+        FsInvalidationController::rebind_reconnected(state, std::slice::from_ref(&outcome.profile));
         let active_idx = state.ui.pane_manager.active_pane_index();
         // 描画・アドレスバー・履歴登録は handle_list_dir_complete に集約。
         NavigationController::navigate_to_path(state, window, active_idx, outcome.vpath, None);
@@ -539,14 +542,19 @@ impl NetworkHandler {
         // 区間 2。
         let result = ConnectionsDialog::show(window, h_font, holders);
         // 区間 3。掃き出しと移動で 2 回借りるが、どちらも `run_modal_loop` を跨がない。
-        if !result.invalidated.is_empty() {
+        if !result.invalidated.is_empty() || !result.reconnected.is_empty() {
             use crate::presentation::windows::window_state::popup_host;
             if let Some(state) = unsafe { popup_host::state_of(window) } {
-                FsInvalidationController::invalidate(
-                    state,
-                    window,
-                    &FsInvalidation::Endpoints(result.invalidated),
-                );
+                // 接続し直した接続のタブは同じ場所のまま付け替える（#2877）。手放した接続とは
+                // ダイアログ側で重ならないようにしてある（同じ接続は後の操作だけが残る）。
+                FsInvalidationController::rebind_reconnected(state, &result.reconnected);
+                if !result.invalidated.is_empty() {
+                    FsInvalidationController::invalidate(
+                        state,
+                        window,
+                        &FsInvalidation::Endpoints(result.invalidated),
+                    );
+                }
             }
         }
         unsafe { Self::navigate_after_connect(window, result.outcome) };

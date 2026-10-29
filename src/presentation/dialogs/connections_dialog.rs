@@ -164,6 +164,8 @@ struct DialogState {
     outcome: Option<ConnectOutcome>,
     /// 削除して**もう使えなくなった**エンドポイント（[`ConnectionsDialogResult::invalidated`]）。
     invalidated: Vec<ConnectionProfile>,
+    /// 接続し直したエンドポイント（[`ConnectionsDialogResult::reconnected`]）。
+    reconnected: Vec<ConnectionProfile>,
     h_font: HFONT,
     owned_font: Option<HFONT>,
     dpi: u32,
@@ -172,6 +174,22 @@ struct DialogState {
 }
 
 impl DialogState {
+    /// 手放したエンドポイントを控える。同じダイアログで先に接続し直していた分は取り下げる。
+    ///
+    /// 同じ接続への操作は**後のものが最終状態**。「編集 → 切断」で付け替えを残すと、付け替えが
+    /// 保存済み設定から黙って繋ぎ直して切断を取り消す（#2877）。
+    fn note_invalidated(&mut self, profile: ConnectionProfile) {
+        self.reconnected.retain(|p| !p.same_endpoint(&profile));
+        self.invalidated.push(profile);
+    }
+
+    /// 接続し直したエンドポイントを控える。同じダイアログで先に手放していた分は取り下げる
+    /// （「切断 → 編集」の最終状態は接続済み。タブはホームへ退避させず新しい接続へ付け替える）。
+    fn note_reconnected(&mut self, profile: ConnectionProfile) {
+        self.invalidated.retain(|p| !p.same_endpoint(&profile));
+        self.reconnected.push(profile);
+    }
+
     /// レジストリを束ねたユースケースを組み立てて処理を行う。
     ///
     /// レジストリは `&dyn` の借用なので、サービスは操作のたびに作って捨てる（保持すると
@@ -446,6 +464,8 @@ impl DialogState {
         };
         let outcome = ConnectFlow::connect(window, self.h_font, &self.holders, kind, None);
         if let Some(outcome) = outcome {
+            // 既存のエンドポイントへ新規で繋いだ場合も、ホルダーは旧インスタンスを置き換える。
+            self.note_reconnected(outcome.profile.clone());
             self.outcome = Some(outcome);
             DialogHelper::restore_parent_and_close(window);
         }
@@ -540,8 +560,11 @@ impl DialogState {
 
         // 置き換えで消える側は、開いているペインから見ると「削除された接続」と同じ。
         if !row.profile.same_endpoint(&outcome.profile) {
-            self.invalidated.push(row.profile.clone());
+            self.note_invalidated(row.profile.clone());
         }
+        // 接続先を変えなかった編集では、ホルダーが旧インスタンスを retire して置き換える。
+        // そのエンドポイントを開いているタブを新しいインスタンスへ付け替えさせる（#2877）。
+        self.note_reconnected(outcome.profile.clone());
 
         if let Err(e) = self.with_service(|service| service.forget_replaced(&row, &outcome.profile))
         {
@@ -573,7 +596,7 @@ impl DialogState {
         // 切断もペインへ反映させる。キャッシュから外すだけでは、その接続を開いているペインが
         // 掴んだままの FS を使い続ける——WebDAV / S3 は HTTP クライアントごと保持しているので、
         // 一覧は「未接続」なのに実際には繋がったまま操作できてしまう。
-        self.invalidated.push(row.profile.clone());
+        self.note_invalidated(row.profile.clone());
     }
 
     /// 「削除」: 何を消すかを確認したうえで、接続設定・資格情報・TOFU 記録まで消す。
@@ -603,7 +626,7 @@ impl DialogState {
         }
 
         match self.with_service(|service| service.forget(&row)) {
-            Ok(()) => self.invalidated.push(row.profile.clone()),
+            Ok(()) => self.note_invalidated(row.profile.clone()),
             Err(e) => DialogHelper::show_error_message(
                 window,
                 &crate::fl!("connections-dialog-title"),
@@ -768,6 +791,13 @@ pub struct ConnectionsDialogResult {
     /// 切断後も「未接続」表示のまま操作でき、削除後も消したはずの資格情報で通信できてしまう。
     /// 呼び出し側はこの一覧を見て、該当するペインをその場から離脱させる。
     pub invalidated: Vec<ConnectionProfile>,
+    /// このダイアログで**接続し直した**エンドポイント（新規・編集。#2877）。
+    ///
+    /// 同じエンドポイントの再登録では、ホルダーが旧インスタンスを retire して新しいものに
+    /// 置き換える。そこを開いているペインは旧 `Arc` を掴んだままなので、呼び出し側はこの一覧を
+    /// 見て、該当するタブを同じ場所のまま新しいインスタンスへ付け替える。
+    /// [`invalidated`](Self::invalidated) とは重ならない（同じ接続は後の操作だけが残る）。
+    pub reconnected: Vec<ConnectionProfile>,
 }
 
 pub struct ConnectionsDialog;
@@ -788,6 +818,7 @@ impl ConnectionsDialog {
             pending_selection: None,
             outcome: None,
             invalidated: Vec::new(),
+            reconnected: Vec::new(),
             h_font,
             owned_font: None,
             dpi,
@@ -819,6 +850,7 @@ impl ConnectionsDialog {
                 ConnectionsDialogResult {
                     outcome: state.outcome.take(),
                     invalidated: std::mem::take(&mut state.invalidated),
+                    reconnected: std::mem::take(&mut state.reconnected),
                 }
             }
             Err(e) => {
@@ -1020,5 +1052,57 @@ mod tests {
         assert!(ids.iter().all(|id| *id != 0));
         let unique: std::collections::BTreeSet<_> = ids.iter().collect();
         assert_eq!(unique.len(), ids.len());
+    }
+
+    fn dialog_state() -> DialogState {
+        DialogState {
+            holders: ConnectionHolders {
+                sftp: crate::infrastructure::sftp_filesystem::SftpConnections::for_test(),
+                ftp: crate::infrastructure::ftp_filesystem::FtpConnections::for_test(),
+                webdav: crate::infrastructure::webdav_filesystem::WebDavConnections::for_test(),
+                s3: crate::infrastructure::s3_filesystem::S3Connections::for_test(),
+                seafile: crate::infrastructure::seafile_filesystem::SeafileConnections::for_test(),
+                mega: crate::infrastructure::mega_filesystem::MegaConnections::for_test(),
+            },
+            rows: Vec::new(),
+            pending_selection: None,
+            outcome: None,
+            invalidated: Vec::new(),
+            reconnected: Vec::new(),
+            h_font: HFONT::default(),
+            owned_font: None,
+            dpi: 96,
+            client_w: 0,
+            client_h: 0,
+        }
+    }
+
+    /// **同じ接続への操作は後のものだけが残る**（#2877）。
+    ///
+    /// 「編集 → 切断」で付け替えが残ると、呼び出し側の付け替えが保存済み設定から黙って
+    /// 繋ぎ直して切断を取り消す。「切断 → 編集」で退避が残ると、繋ぎ直したのにタブがホームへ
+    /// 飛ばされる。別の接続は互いに取り下げない。
+    #[test]
+    fn the_later_operation_on_the_same_endpoint_wins() {
+        let nas = profile("sftp", "nas.local", 22, "alice");
+        let nas_as_bob = profile("sftp", "nas.local", 22, "bob");
+        let other = profile("sftp", "other.local", 22, "alice");
+
+        let mut edited_then_disconnected = dialog_state();
+        edited_then_disconnected.note_reconnected(other.clone());
+        edited_then_disconnected.note_reconnected(nas.clone());
+        edited_then_disconnected.note_invalidated(nas_as_bob.clone());
+        assert_eq!(edited_then_disconnected.reconnected, vec![other.clone()]);
+        assert_eq!(
+            edited_then_disconnected.invalidated,
+            vec![nas_as_bob.clone()]
+        );
+
+        let mut disconnected_then_edited = dialog_state();
+        disconnected_then_edited.note_invalidated(other.clone());
+        disconnected_then_edited.note_invalidated(nas.clone());
+        disconnected_then_edited.note_reconnected(nas_as_bob.clone());
+        assert_eq!(disconnected_then_edited.invalidated, vec![other]);
+        assert_eq!(disconnected_then_edited.reconnected, vec![nas_as_bob]);
     }
 }
