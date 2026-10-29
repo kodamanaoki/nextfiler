@@ -142,7 +142,7 @@ the namespace side's (`SFGAO_*`) answer is authoritative, and from the real attr
   (the same rule as `list_directory`). The default implementation does not look at the token. Overriding is needed in two kinds of cases:
   - **An FS whose `open_read()` builds the whole entity before returning** — `ArchiveFileSystem` expands the entire entry into a `Vec<u8>` with
     `ArchiveProvider::read_entry()` and then returns a `Cursor`, so truncating on the reading side
-    is too late once it comes back. Delegate to `ArchiveProvider::read_entry_bounded()` to limit the amount of expansion itself.
+    is too late once it comes back. Delegate to `ArchiveProvider::read_entry_bounded()` to limit the amount extracted itself.
   - **An FS that delegates `open_read()` to another FS** — if it delegates like `SearchFileSystem`,
     forward `open_read_bounded()` to the same party too, together with `cancel`. With the default, the delegate's override is not called and the defense is
     silently disabled.
@@ -184,7 +184,7 @@ the namespace side's (`SFGAO_*`) answer is authoritative, and from the real attr
   - **An FS that has a name you cannot tell from the path** — the shell (the COM-derived `Recycle Bin`), search
     (`Search: report type:image`), tag aggregation (the tag name held by the definition table), Seafile (a library `/<repo_id>` is
     the library name. It answers only when it has been noted, and otherwise `None`), and MEGA (the segments are always node handles,
-    so the name is looked up from the already fetched tree. The root is the login name. If not yet fetched, the handle as is).
+    so the name is looked up from the already fetched tree. The root is the sign-in name. If not yet fetched, the handle as is).
     Pseudo roots (OneDrive / SharePoint / section headings / the host name of a server share) and local
     (the localized names of known folders, #2320) also override it. Archives also override it, but what they return is the same last
     segment as the default. The exhaustive list of FSes that override is the grep of `fn get_display_name`.
@@ -269,7 +269,7 @@ The size limit is applied in two stages: **reject in advance by the size from `g
 and in addition the actual read **passes the limit to `open_read_bounded()`** (#1091). The declared size can be
 smaller than the real one (a zip with a lying header, the modulo of `.gz`'s ISIZE), and the former alone lets such a file through.
 **Size 0 (a substitute value for "unknown"; single-file compression `.bz2` / `.xz` and the like are enumerated as `0`) is not rejected** —
-the latter limits the amount of expansion, so it is fine to go and read.
+the latter limits the amount extracted, so it is fine to go and read.
 
 For a link file on a remote, **how the target is opened** also changes:
 
@@ -730,8 +730,8 @@ The behavior was measured with a real account (2026-10-21; "measurement" in the 
 
 | Element | Implementation |
 |------|----------|
-| Scheme | **`mega://` only** (fixed to HTTPS. The destination is fixed to `g.api.mega.co.nz`, so it has no host / port). **The whole authority is the login name** (a canonical form that is case-insensitive = trim + lowercase) |
-| Connection unit | `MegaClient` (session) + a node tree. Endpoint identity is the **login name**. The login name is also put in `ConnectionProfile.path` (because `credential_key` is built only from the path) |
+| Scheme | **`mega://` only** (fixed to HTTPS. The destination is fixed to `g.api.mega.co.nz`, so it has no host / port). **The whole authority is the sign-in name** (a canonical form that is case-insensitive = trim + lowercase) |
+| Connection unit | `MegaClient` (session) + a node tree. Endpoint identity is the **sign-in name**. The sign-in name is also put in `ConnectionProfile.path` (because `credential_key` is built only from the path) |
 | Authentication | Signs in with `us` (v1 / v2. Obtains `sid` by raw decryption of the RSA private key. Two-step verification is `mfa`). **What is saved is only `Credential::MegaSession` (`0x01 \|\| ECB(sek, master) \|\| sid`)** and the password is not saved. Even when a saved session is resumed, `sek` is not rotated (measured: it passes even after resuming 8 times). **A session is a separate thing for each sign-in**, so deleting a connection sends `sml` to close it on the server side too (sent in the background without waiting). **It does not resume during scheme resolution (UI thread)** — it returns an FS that only holds the saved session, and sends `us` at the first operation (a worker). An FS that learned at the first operation that it was **expired** carries a mark, is removed from the cache at the next resolution, and gives `Unauthorized` (no communication) = the address bar guides the user to the connect dialog. The sign-in in the connect dialog and the check right after it use a policy with tightened wait limits (3 resends on connection failure, 30 seconds for 1 PoW round), and the client the FS keeps holding uses the default policy. Neither at sign-in nor in normal operation did 402 / `X-Hashcash` appear (measured. The implementation already supports PoW) |
 | TLS | Normal certificate verification (no TOFU) |
 | How the hierarchy is shown | The root `/` is the root of the Cloud Drive. The boundary path is **`/<handle>/<handle>/…`** — **a folder and a file of the same name can be created under the same parent** (the server does not refuse; measured), so they cannot be identified by name. The display name and the segment diverge **at every level** (Seafile only directly under the root), so the merge points that build a child's location by name (`child_for_listing_item` / `child_location_of` / completion / appending an alias) build it from the row's boundary path. What is under the Rubbish Bin and the Vault does not appear in the boundary path |

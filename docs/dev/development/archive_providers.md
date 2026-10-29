@@ -423,7 +423,7 @@ On Windows, every implementation we measured uses the ANSI code page, and the on
 > **Nor may it be fixed to a single one for the whole archive** (PR#2179 review P2): a ZIP key is per entry, and if you append
 > to an existing archive with another tool in another environment, you can get a legitimate archive in which, even with the same spelling of the key, the existing entries are CP932 and the appended ones are UTF-8.
 > If you fix it to the first candidate that passed, only that candidate is tried for the rest, and even if you re-enter the correct key
-> "wrong" repeats deterministically. If decided per entry, a 0-byte entry
+> "Incorrect password" repeats deterministically. If decided per entry, a 0-byte entry
 > (in ZipCrypto the CRC is 0 and the check value is `0x00`, so the check at the end cannot reject a wrong candidate) is also not a problem —
 > a 0-byte result decrypted with a candidate that passed the check value is the correct content itself. The candidate that passed on the previous entry is
 > tried first for the next entry too (within the same archive the same encoding normally continues).

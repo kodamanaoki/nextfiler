@@ -281,8 +281,8 @@ is a state in which the declaration and the behavior are split (the same shape a
     (measured 2026-08-24). **It is not that passing it has no effect; there is no need to pass it.**
   - **Dropbox's declaration is `None`.** `client_modified` can be sent only at upload time, and
     there is no `update_modified_time` itself (#1846).
-  - If you return `true` from `server_side_ops_preserve_modified_time()`, make **`copy_one` / `move_one` /
-    `rename` not carrying the time part of the pair** as well. If you leave the implementation that carries it and only set the declaration, the round trip is skipped and
+  - If you return `true` from `server_side_ops_preserve_modified_time()`, pair it **with `copy_one` / `move_one` /
+    `rename` not carrying the time, as part of the same change**. If you leave the implementation that carries it and only set the declaration, the round trip is skipped and
     `None` is sent, so the time is lost.
 - **Do not pass it for folders.** The modification time of a transferred folder is a different matter, handled by `preserve_dir_timestamps` of #1486, which is
   intentionally excluded for server-side transfer because the real id of the destination cannot be held.

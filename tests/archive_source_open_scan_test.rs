@@ -5,7 +5,7 @@
 //! `ArchiveSource`（`src/infrastructure/local_filesystem/archive_source.rs`）は NAS の一過性
 //! エラーからの再開・取り消し・開き直したハンドルの同一性照合を 1 か所で持つ読み口で、閲覧側の
 //! provider も作成側の圧縮元も展開側の書庫もこの 1 つに乗せてある（#2074 / #2082 / #2088 / #2089）。
-//! 規則は `docs/dev/development/archive_providers.md` の「書庫ファイルの読み口」に書いたが
+//! 規則は `docs/dev/development/archive_providers.md` の「Reading archive files (ArchiveSource)」に書いたが
 //! （#2091）、**規則を破っても何も起きない**。#2088 まで素の `File::open` は 14 か所あり、Issue が
 //! 13 と数えて 1 か所（`iso_provider/udf.rs`）を漏らした。人手の grep は数え漏らす。
 //!
@@ -247,7 +247,7 @@ fn archives_are_never_opened_with_a_raw_file_handle() {
         "書庫を素の読み口で開いている（#2122）:\n{}\n\
          `ArchiveSource::open(archive_path, cancel)` で開くこと（`Read + Seek` なので `File` と同じように\
          復号器へ渡せる）。素の `File` だと NAS の瞬断からの再開・取り消し・開き直しの同一性照合が\
-         黙って抜ける。docs/dev/development/archive_providers.md「書庫ファイルの読み口」を参照。",
+         黙って抜ける。docs/dev/development/archive_providers.md「Reading archive files (ArchiveSource)」を参照。",
         offenders.join("\n")
     );
 }

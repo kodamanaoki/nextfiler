@@ -62,7 +62,7 @@ are UTF-8, so normally you do not need to be aware of this.
 
 ## Settings
 
-"Search > Incremental Search" in the settings dialog, or `config.toml`:
+"Search > Incremental search" in the settings dialog, or `config.toml`:
 
 ```toml
 [migemo]

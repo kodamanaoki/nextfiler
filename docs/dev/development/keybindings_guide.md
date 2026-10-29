@@ -1,6 +1,6 @@
 # Keybinding Extension Guide
 
-This explains the structure under `src/presentation/keyboard/`, how key assignment works, and the steps to add a new command.
+This explains the structure under `src/presentation/keyboard/`, how key bindings work, and the steps to add a new command.
 Key input is resolved by the **chord → Command ID (`IDM_*`) binding table** (#878), and
 that table can be customized with `[keybindings]` in `config.toml` (#41).
 
@@ -47,7 +47,7 @@ src/presentation/keyboard/
 | `navigation.rs` | The special stage for `Enter` / `Backspace` / `Tab` / `Esc` (`handle_navigation`). It has the cascade of focus contexts: cooperation with each address bar mode, normalization of address input, SMB connection, canceling drag and drop, focus cycling, and so on. The cycling order of `Tab` (address bar → command bar → tree → pane group → preview; `Shift+Tab` goes the reverse way; #827 / #1532 / #1362) has `TabCycle` as its sole definition. |
 | `search.rs` | The special stage for incremental search (`handle_search`), and re-jumping forward / backward. |
 | `tab_ops.rs` | The actual processing of adding / closing / switching tabs. The execution target of the `Ctrl`-combined tab operation commands. |
-| `binding.rs` | **The single source of key assignment.** The default table `BINDINGS`, the command name lookup `command_for_name`, the chord lookup `command_for` / the interception decisions `intercept_in_view`, `intercept_shift_in_view`, `intercept_ctrl_in_view` and `intercept_alt_in_view`, and the resolution of the effective table `init_from_config` / `table()`. The `scope` / `category` of each command is held by `command_registry` (#1530). |
+| `binding.rs` | **The single source of key bindings.** The default table `BINDINGS`, the command name lookup `command_for_name`, the chord lookup `command_for` / the interception decisions `intercept_in_view`, `intercept_shift_in_view`, `intercept_ctrl_in_view` and `intercept_alt_in_view`, and the resolution of the effective table `init_from_config` / `table()`. The `scope` / `category` of each command is held by `command_registry` (#1530). |
 | `binding/parse.rs` | Mutual conversion between chord strings and `Chord`, and the reserved key decision `is_reserved`. |
 | `binding/merge.rs` | Lays `[keybindings]` of `config.toml` over the default table to build the effective binding table (`build_effective`). Validation and warnings. |
 | `key_mapping.rs` | The decisions of "keys that pass through to the control default" (`is_navigation_key` / `is_tree_navigation_key`; if there is an exact-match assignment, `intercept_pass_through_key` redirects it to interception, #1575) and "whether to intercept that key as a command" (`should_handle_in_list_view`, derived from the binding table; it looks up three lanes: no modifier, `Shift` and `Ctrl`). |
@@ -201,7 +201,7 @@ It does not go through `TranslateMessage` either, so the `WM_SYSCHAR` warning be
 
 There are two canonical sources.
 
-- **`BINDINGS: &[Binding]` in `binding.rs`** — the default key assignments.
+- **`BINDINGS: &[Binding]` in `binding.rs`** — the default key bindings.
   `Binding { chord: Chord{key, ctrl, shift, alt}, scope, command: IDM_* }`.
 - **`COMMANDS: &[Command]` in `command_registry.rs`** — the command definitions. Each command has its `scope` and
   `category` (#1530). The command names the user writes in the settings file are `Command::name`
@@ -229,7 +229,7 @@ As an example, we assign a command that "shows the hash value of the selected it
 `BINDINGS` nor `constants.rs`. Choosing an existing key would duplicate `BINDINGS`, so first
 confirm that it is free).
 
-> **This is an example for explaining the procedure.** Default key assignment follows the principle of "choose by frequency of use, and do not hand out keys just because they are free"
+> **This is an example for explaining the procedure.** Choosing default key bindings follows the principle of "choose by frequency of use, and do not hand out keys just because they are free"
 > (#1379. See the `swap-panes` item of the [command specification](../specs/operations/commands.md), and
 > "Conclusion of the review of reserved keys (#1351)" in the [keyboard specification](../specs/operations/keyboard.md)).
 > Whether to add a default key to a real command is decided by this principle, not by whether a key is free. A command given no default key
@@ -371,7 +371,7 @@ The user can override the default assignments with `[keybindings]` in `config.to
 - An invalid command name, an unparsable chord, or an assignment to a reserved key is skipped with a `log::warn!`,
   and falls back to the default (startup is not prevented).
 - There is no hot reload by file watching, and what was rewritten by hand is reflected by OK in the settings dialog or by restarting.
-- **GUI editor (#1409)**: "Customize › Key Bindings" in the settings dialog (`panel_keybindings.rs`, with adding done in
+- **GUI editor (#1409)**: "Customize › Key bindings" in the settings dialog (`panel_keybindings.rs`, with adding done in
   `keybinding_edit_dialog.rs`) is the editing UI. The editing state is held by the Win32-independent `KeymapDraft`
   (`keyboard/binding/keymap_draft.rs`), and the difference from the default table is written back to `[keybindings]`
   (nothing is written if unchanged; hand-written lines that were not in effect do not remain). For the details of the encoding, see

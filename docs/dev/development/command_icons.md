@@ -1,4 +1,4 @@
-# Custom Command Icons
+# In-House Icons for Commands
 
 The icons of the command bar (#677) are, in principle, drawn with Segoe Fluent Icons font glyphs.
 For commands that cannot be expressed with a Fluent glyph, or whose picture would overlap an existing one (the inventory of #2606),

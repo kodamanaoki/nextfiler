@@ -2638,7 +2638,7 @@ everything = true
   自動的に走査へ切り替わります（`*.docx` のような単純なマスクは索引から答えます、#2217）。
 - 設定ダイアログの「検索 > 索引」からも切り替えられ、そちらには常駐している Everything の版が
   表示されます。
-- 詳細は `docs/dev/development/search_backends.md` の「Everything バックエンド（#651）」を
+- 詳細は `docs/dev/development/search_backends.md` の「Everything backend (#651)」を
   参照してください。
 
 実装: `src/domain/config.rs`（`SearchConfig`・`AppConfig::everything_search_enabled`）・
