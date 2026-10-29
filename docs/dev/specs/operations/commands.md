@@ -3778,7 +3778,7 @@ tar 系 / 単体圧縮 / CAB / ISO / LZH は従来どおり読み取り専用。
   - **途中の操作だけを取り消す**（`undo-history`、#1463）: 編集メニュー「取り消し履歴…」（コマンドパレット
     の `undo-history`。既定のキー割当は持たない）が履歴を新しい順に「時刻 / 操作 / 対象 / 場所 / 状態」で
     並べ、選んだ操作だけを新しい操作を残したまま取り消す（複数選択可）。他の操作に依存する段の扱い・
-    実行の流れは [undo_redo.md の「取り消し履歴と任意選択 Undo」](../../architecture/undo_redo.md#取り消し履歴と任意選択-undo1463)
+    実行の流れは [undo_redo.md の「取り消し履歴と任意選択 Undo」](../../architecture/undo_redo.md#the-undo-history-and-arbitrary-selection-undo-1463)
     を参照すること。
 
 #### やり直し
