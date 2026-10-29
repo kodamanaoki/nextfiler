@@ -82,6 +82,7 @@ Instructions for installing, operating and configuring the application are in th
 | [Box](specs/filesystem/box.md)                              | Box                              |
 | [pCloud](specs/filesystem/pcloud.md)                        | pCloud (token flow)              |
 | [SMB](specs/filesystem/smb.md)                              | SMB shares                       |
+| [SFTP](specs/filesystem/sftp.md)                            | SFTP (file transfer over SSH)    |
 | [WPD](specs/filesystem/wpd.md)                              | Phones and cameras (MTP/PTP, `wpd://`) |
 | [Guide to Adding a Cloud FS](development/cloud_storage_providers.md) | Sharing cloud implementations and how to add one |
 | [Chunked Upload](specs/operations/chunk_upload.md)          | Split transfer of large files    |

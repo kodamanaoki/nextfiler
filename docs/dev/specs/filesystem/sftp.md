@@ -1,0 +1,480 @@
+# SFTP Specification
+
+How NextFiler reads and writes files on an SSH server over SFTP (#539, agent authentication #949).
+The implementation is `src/infrastructure/sftp_filesystem.rs` and `sftp_filesystem/`, built on the
+connection file system base (#890, `src/infrastructure/connection_filesystem.rs` and
+`connection_filesystem/pool.rs`). The connect dialog is
+`src/presentation/dialogs/sftp_connect_dialog.rs` and the connection flow is
+`src/presentation/dialogs/connect_flow.rs`.
+
+> [!IMPORTANT]
+> Three things set SFTP apart from the other connection file systems.
+>
+> 1. **The server's identity is pinned on first use.** The host key's SHA256 fingerprint is
+>    recorded when the user accepts it, and every later connection must present the same key
+>    ([§5](#5-host-key-verification-tofu)).
+> 2. **The protocol crate is async, the file system contract is not.** `russh` runs on a runtime
+>    that the SFTP holder owns, and every call is bridged with `block_on` from whichever thread
+>    asks — including the UI thread ([§7](#7-runtime-and-threads)).
+> 3. **There is no server-side copy.** A copy or move inside one server is a download followed by
+>    an upload ([§9.2](#92-copy-and-move)).
+
+The user-facing description is in [Cloud Storage and Network Setup](../../../user/cloud-setup.md#sftp).
+
+---
+
+## 1. Structure
+
+```
+Presentation
+  SftpConnectDialog         host / port / username / authentication method / save credentials
+  ConnectFlow::connect_sftp dialog → host key check → credential check → register
+  ConnectionsDialog         Manage Connections: New / Edit / Disconnect / Delete (#1329)
+
+Application
+  SftpSchemeProvider        resolves VirtualPath::Sftp to the holder's file system
+  ConnectionManagerService  lists saved connections of every connection file system
+
+Infrastructure
+  SftpConnections           one per process: runtime, known hosts, repository, file system cache
+  ConnectionFileSystem<SftpProvider> + ConnectionPool<SftpProvider>
+                            FileSystem / WritableFileSystem over a pool of sessions (#890)
+  SftpProvider              ConnectionProvider: one call per protocol operation
+  session                   connect, host key check, authentication, error mapping
+  agent                     SSH agent connection (#949)
+  host_key                  KnownHostsStore (no russh types; unit-testable)
+  transfer                  SftpReader / SftpWriter: async file ↔ std Read / Write
+  blocking                  SftpRuntime and block_on from any thread (#1324, #2350)
+  repository                profile JSON + DPAPI credential file
+```
+
+| Crate | Version | Role |
+| --- | --- | --- |
+| `russh` | 0.64.1 | SSH transport, key exchange, authentication, agent client |
+| `russh-sftp` | 3.0.1 | SFTP v3 client over an SSH channel |
+
+Both are pure Rust and reuse the `ring` already in the dependency tree, so SFTP adds no C
+dependency.
+
+---
+
+## 2. Addresses and endpoint identity
+
+```
+sftp://<user>@<host>:<port>/<path on the server>
+```
+
+`VirtualPath::Sftp { host, port, user, path }` (see [Virtual paths](../../architecture/virtual_path.md)).
+The path is the absolute path on the server; the provider receives it as
+`VirtualPath::fs_boundary_path()` and only normalizes `\` to `/` (`to_remote_path`). Passing the
+canonical URL there instead is a caller bug, caught by `debug_assert_server_path` in debug builds.
+
+**An endpoint is `(host, port)`. The user name is not part of it** (`endpoint_profile`, the single
+source of the identity; `ConnectionProfile::same_endpoint`). Consequences:
+
+- One server holds one profile and one credential. Connecting to the same server as another user
+  through the dialog overwrites the earlier one.
+- An address with another user name opens the saved connection as the saved user, without the
+  dialog: `SftpConnections::resolve` and `KeyboardHandler::endpoint_is_connected` look up
+  `(host, port)` only.
+- The credential key is `sftp_<host>_p<port>` (`ConnectionProfile::credential_key`, characters
+  other than letters, digits and `-` become `_`). The same server on port 22 and port 2222 are two
+  endpoints with two credentials and two host keys.
+
+---
+
+## 3. Connecting
+
+### 3.1 Entry points
+
+All entry points end in `ConnectFlow::connect_sftp`:
+
+| Entry point | Route | Initial values in the dialog |
+| --- | --- | --- |
+| *Network > Connect to SFTP Server...* | `ModalDialogKind::SftpConnect` → `NetworkHandler::open_sftp_connect` | none (port 22) |
+| An `sftp://` address typed in the address bar or in the go-to dialog (`ModalDialogKind::GoTo`), for an endpoint that `SftpConnections::resolve` cannot resolve | `KeyboardHandler::connect_dialog_for` (#2720) → `ModalDialogKind::SftpConnect` → `open_sftp_connect` | host, port and user from the address |
+| *Manage Connections > New > SFTP...* and *Edit* | `ConnectFlow::connect` | *Edit*: host, port and user of the saved profile |
+
+`connect_dialog_for` does not look at the kind of resolve error: any `Err` opens the dialog.
+
+The dialog never fills in the authentication method or a secret. *Edit* therefore opens with
+*Password* selected, and the user enters the credential again even to keep the same one.
+
+### 3.2 Flow
+
+`ConnectFlow::connect_sftp`:
+
+1. `SftpConnectDialog` collects host, port, user, the authentication method and its fields, and
+   *Save credentials* (`collect_result`). Host, user and key path are trimmed; password and
+   passphrase are kept as typed (spaces are part of them). An empty port means 22; `0` and values
+   above 65535 are rejected.
+2. **Host key check** — `SftpConnections::probe_host_key` connects, captures the key during the key
+   exchange and disconnects before authenticating ([§5](#5-host-key-verification-tofu)). An unknown
+   or changed key asks the user; *No* ends the flow.
+3. **Credential check** — `probe_auth` opens one full session (connect, authenticate, open the
+   `sftp` subsystem) and drops it. A wrong password fails here, before anything is saved. Without
+   this step the file system would be created lazily, the first listing would fail in the
+   background, and the wrong credential would already be saved.
+4. `register` saves the profile, saves or deletes the credential ([§6](#6-what-is-saved)), builds
+   the file system and caches it under the credential key. It does not connect.
+5. The pane navigates to `/` of the endpoint. The first listing opens the first pooled session.
+
+A failure in steps 2–4 is shown as *SFTP Connection Error* with the localized error and ends the
+flow; the dialog does not reopen.
+
+### 3.3 After a restart
+
+`SftpConnections::resolve(host, port)` returns the cached file system, or builds one from the
+saved profile and credential. If either is missing it returns `ConnectionNotRegistered`; an
+address typed by the user then leads to the dialog ([§3.1](#31-entry-points)). A connection saved without credentials therefore
+needs the dialog again after every restart.
+
+---
+
+## 4. Authentication
+
+`session::authenticate`. SFTP needs a credential: anonymous login and OAuth are not supported, and
+any other `Credential` kind fails with `AuthenticationError`.
+
+The user name comes from the profile; if that is empty, from the credential (`resolve_user`). An
+empty result is an error.
+
+| Method | Credential | What happens |
+| --- | --- | --- |
+| Password | `UsernamePassword` | `authenticate_password` |
+| Private key file | `PrivateKey { key_path, passphrase }` | `load_secret_key` reads the key file with the passphrase, then `authenticate_publickey` (below) |
+| SSH agent | `SshAgent { username }` | the agent signs; the private key never enters the process ([§4.1](#41-ssh-agent)) |
+
+For a private key file:
+
+- The dialog's `collect_result` turns an empty passphrase into `None`.
+- The russh 0.64.1 parser (`keys::format::decode_secret_key`) recognizes OpenSSH, PKCS#1 / PKCS#5
+  RSA, PKCS#8 and SEC1 EC PEM keys and PuTTY `.ppk` files (read from the crate source, not
+  measured).
+- A load failure is `AuthenticationError("failed to load private key: …")`.
+- For an RSA key the best hash the server accepts (`rsa-sha2-256` / `-512`) is chosen.
+
+A server that rejects the credential gives `AuthenticationError("SFTP authentication failed
+(credentials rejected)")`.
+
+### 4.1 SSH agent
+
+`agent::connect_agent` tries these routes in order and uses the first one that answers:
+
+1. The named pipe in `SSH_AUTH_SOCK`, if set (1Password, gpg4win and WSL bridges publish theirs
+   here).
+2. The OpenSSH for Windows pipe `\\.\pipe\openssh-ssh-agent` (skipped if it equals the first).
+3. Pageant.
+
+- **A route counts only after it answers a request.** Opening the stream is not enough:
+  `AgentClient::connect_pageant` succeeds even when Pageant is not running and the first request
+  then fails with *early eof*. `connect_endpoint` lists the identities once before returning.
+- **The time limit is split between the routes.** The total (the connect timeout, [§8.2](#82-time-limits))
+  is divided by the number of routes, so a route that hangs cannot use up the time of a working
+  route behind it.
+- When no route answers, the error lists every route with its reason, so the user can tell which
+  agent to start.
+
+`session::authenticate_with_agent` then tries the agent's identities in the agent's order, like
+`ssh`:
+
+- Listing the identities has the time limit; signing does not. A key added with `ssh-add -c` makes
+  the agent ask the user, and waiting for that answer is correct.
+- A server rejection moves on to the next identity. **A signing failure stops** (the user declined
+  the agent's prompt, the key was removed): russh leaves the authentication state machine half way,
+  so a further attempt on the same connection cannot be trusted.
+- An agent with no identity gives an error that says to add one with `ssh-add`.
+
+The dialog's credential check ([§3.2](#32-flow) step 3) keeps the UI thread waiting for this, which
+is why the agent round trips have a limit at all.
+
+---
+
+## 5. Host key verification (TOFU)
+
+`host_key::KnownHostsStore`, `session::ClientHandler::check_server_key`.
+
+- The server's public key is identified by its **SHA256 fingerprint** (`SHA256:…`).
+- Fingerprints are stored per `host:port` in `%APPDATA%\nextfiler\known_hosts.json` (a JSON object,
+  plain text: a fingerprint is not secret). It is not OpenSSH's `known_hosts` file, which NextFiler
+  neither reads nor writes.
+- A host certificate is always rejected. It is only offered when the client asks for certificate
+  algorithms, which russh does not by default and NextFiler does not configure; there is no trusted
+  CA to check it against.
+
+| Status | Meaning | Normal connection (`Strict`) | Dialog |
+| --- | --- | --- | --- |
+| `New` | no record for `host:port` | rejected: `unknown host key (not yet trusted): …` | *Verify SFTP Host Key*: the fingerprint and *Are you sure you want to continue connecting?* |
+| `Match` | same as the record | accepted | none |
+| `Mismatch { stored }` | differs from the record | rejected: `host key mismatch! … possible man-in-the-middle` | the warning with both fingerprints |
+
+The probe (`probe_host_key`, mode `CaptureOnly`) accepts any key so that the handshake completes
+without a credential, records what it saw, and disconnects. On *Yes* to a `New` or `Mismatch` key,
+`trust_host_key` records the presented fingerprint, replacing the old one. `KnownHostsStore::insert`
+updates the in-memory table before writing the file, and a failure to write `known_hosts.json` is
+only logged: the key stays trusted for the rest of the process, and after a restart the same server
+is rejected as unknown.
+
+Every other connection — the credential check, the pool, a restart — uses `Strict`. A key that
+changes after the dialog therefore makes listings fail until the user connects through the dialog
+again.
+
+*Delete* in Manage Connections removes the record for that `host:port` (and no other port).
+
+---
+
+## 6. What is saved
+
+`repository::SftpConnectionRepository` delegates to the shared stores described in
+[Credentials](../auth/credentials.md).
+
+| File | Contents | Protection |
+| --- | --- | --- |
+| `%APPDATA%\nextfiler\connections\sftp.json` | the profiles: scheme, host, port, user name, credential kind | none (no secret) |
+| `%APPDATA%\nextfiler\sftp_<host>_p<port>.dat` | the credential | DPAPI, tied to the Windows account |
+| `%APPDATA%\nextfiler\known_hosts.json` | host key fingerprints ([§5](#5-host-key-verification-tofu)) | none |
+
+What the credential file holds depends on the method:
+
+| Method | Saved |
+| --- | --- |
+| Password | user name and password |
+| Private key file | user name, the **path** of the key file and the passphrase. The key itself is not copied: moving or deleting the file breaks the saved connection |
+| SSH agent | user name only |
+
+*Save credentials* is a statement of state, not "do nothing": clearing it **deletes** an existing
+`.dat` (`register`). Otherwise an edit that clears the box would keep reconnecting with the old
+secret after a restart.
+
+---
+
+## 7. Runtime and threads
+
+`SftpConnections` owns one multi-thread tokio runtime with one worker thread, created on first use
+(`OnceLock`): a user who never opens `sftp://` starts no thread. It is separate from the
+application's runtime. Multi-thread keeps russh's session loop (spawned with `tokio::spawn`)
+running between operations, so work such as the `close_nowait` in `File::drop` is processed.
+
+`blocking::block_on` runs a future on that runtime from any thread:
+
+- **Job threads** are plain OS threads outside any runtime, so the runtime is entered directly.
+- **The UI thread** always drives a runtime (`#[tokio::main]`). Calling `Runtime::block_on` there
+  panics, and a panic cannot unwind through the Win32 FFI, so the process aborts (#1324). Routes
+  that reach SFTP from the UI thread include clipboard copy (#874), dragging out of NextFiler (#597)
+  and the connect dialog's checks. `block_on` detects the runtime with `Handle::try_current()` and
+  moves the call to a scratch thread.
+
+The same applies to dropping the runtime (#2350). The last reference can be dropped inside
+`#[tokio::main]` at exit, where a normal drop panics; `SftpRuntime`'s `Drop` uses
+`shutdown_background` in that case.
+
+`SftpReader` and `SftpWriter` decide per chunk for the same reason: `open_read` has callers in many
+layers, and "never on the UI thread" cannot be guaranteed.
+
+---
+
+## 8. Sessions, time limits and reconnection
+
+### 8.1 The pool
+
+`ConnectionPool` (`connection_filesystem/pool.rs`) serves one endpoint:
+
+- **Lazy**: no session until the first operation.
+- **Reuse**: a healthy session goes back to the pool after each operation; at most 4 idle sessions
+  are kept (`DEFAULT_MAX_IDLE`), more are closed. The number of sessions in use at once is not
+  capped: each operation that finds no idle session opens a new one.
+- **Transfers hold a session** for the life of the stream (`acquire_lease`). Dropping a healthy
+  reader or writer returns it; an I/O error calls `SessionLease::poison` so a broken session is
+  not reused. The file is closed before the session is returned (field order in `SftpReader` /
+  `SftpWriter`).
+- **Retire** (#1593): *Disconnect* and *Delete* in Manage Connections remove the file system from
+  the cache and call `ConnectionPool::retire`. Idle sessions are closed and every later operation —
+  including those of tabs and jobs that still hold the file system — fails with
+  `FileSystemRetired`. Sessions on loan are not taken away (a transfer is not cut in the middle);
+  they are closed when returned. Opening the endpoint again builds a new pool.
+
+### 8.2 Time limits
+
+| Limit | Value | Applies to |
+| --- | --- | --- |
+| Connect timeout, dialog | 20 s (`CONNECT_TIMEOUT`) | the host key probe and the credential check |
+| Connect timeout, pool | 30 s (`pool::DEFAULT_TIMEOUT`) | a session opened by an operation |
+| Keepalive | every 15 s, 3 unanswered = error | the SSH transport for the whole session |
+| Request timeout | 10 s (the `russh-sftp` default) | each SFTP request: listing, stat, read, write |
+
+The connect timeout is applied to each stage separately, not as one budget: TCP and the key
+exchange, connecting to the agent (shared between its routes), and listing the agent's identities
+([§4.1](#41-ssh-agent)). A dialog check with the SSH agent can therefore wait up to about three
+times the limit.
+Authentication, opening the channel and the subsystem request have no limit of their own; the
+keepalive bounds them. `inactivity_timeout` is not used, so idle pooled sessions stay open.
+
+### 8.3 Errors and reconnection
+
+| From | Becomes |
+| --- | --- |
+| socket error | `AppError::Io` with the original `ErrorKind` |
+| `Disconnect`, `HUP`, `SendError`, `ConnectionTimeout` | `Io(ConnectionReset)` |
+| `KeepaliveTimeout`, `InactivityTimeout`, `Elapsed` | `Io(TimedOut)` |
+| authentication and key errors (`NotAuthenticated`, `NoAuthMethod`, `WrongServerSig`, `Keys`, …) | `AuthenticationError` |
+| SFTP `NoSuchFile` / `PermissionDenied` | `PathNotFound` / `PermissionDenied` |
+| other SFTP status | `Io(Other)` with the status code |
+| SFTP channel lost (`IO`, `UnexpectedBehavior`) / `Timeout` | `Io(ConnectionReset)` / `Io(TimedOut)` |
+| connect timeout | `Io(TimedOut)` |
+| any other russh error | `InternalError("SSH error: …")` |
+
+`is_fatal_disconnect` is the default `is_disconnect_io_error` (`ConnectionReset`,
+`ConnectionAborted`, `BrokenPipe`, `UnexpectedEof`, `TimedOut`, `NotConnected`). On such an error:
+
+- **Reads** (`with_session_read`: listing, stat, existence, `canonicalize`) drop the session
+  and retry once on another session — an idle one if the pool has one, otherwise a new connection.
+  If that one fails the same way, the error is returned.
+- **Writes** (`with_session_write`: create, rename, delete, set time) drop the session and return
+  the error **without retrying**: if the server finished the operation and only the reply was lost,
+  a retry would run it twice or report a false `AlreadyExists` / `PathNotFound`.
+- **Transfers** are not retried; the job reports the failure.
+
+Any other error returns the session to the pool and is passed on.
+
+---
+
+## 9. Operations
+
+### 9.1 Mapping
+
+| Operation | SFTP |
+| --- | --- |
+| list | `read_dir`; `.` and `..` are dropped. Sorted folders first, then by name ignoring case (`finalize_listing`) |
+| stat | `metadata` (`SSH_FXP_STAT`) |
+| canonicalize | `realpath` ([§10](#10-symbolic-links)) |
+| read | `open` → `SftpReader` |
+| write | `create` (`CREATE \| TRUNCATE \| WRITE`) → `SftpWriter`. `requires_create_before_write` is `false`, so an existing file is truncated here |
+| new folder | `create_dir` |
+| new file | `open_with_flags(CREATE \| EXCLUDE \| WRITE)` (O_EXCL), closed empty. An existing file is not truncated (#2627); `supports_exclusive_create` is `true` |
+| rename | `rename` to a sibling (rename in place only) |
+| delete | recursive ([§9.3](#93-delete)) |
+| remove an empty folder | `remove_dir`; a folder with children fails with `SSH_FX_FAILURE` (#2029) |
+| set the modified time | `set_metadata` ([§9.4](#94-timestamps-and-attributes)) |
+
+`SftpWriter` reports progress after each chunk and checks the cancel flag before each write. A
+cancel poisons the session and returns `ErrorKind::Other`: `Interrupted` would make `write_all` retry
+forever, and a disconnect kind would trigger a reconnection. `flush` waits for the server's write
+acknowledgements to **detect errors**; it is not what makes the data durable (writes are already
+queued before the `CLOSE`, and the shared transfer loop always calls `flush`).
+
+OpenSSH speaks SFTP v3, which reports an O_EXCL collision as the generic `SSH_FX_FAILURE`. For any
+status other than `NoSuchFile` / `PermissionDenied`, `create_file` checks with `symlink_metadata`
+and turns an existing name into `AlreadyExists`.
+
+### 9.2 Copy and move
+
+SFTP v3 has no server-side copy. `supports_native_transfer` stays `false` (opting in needs both
+`copy_one` and `move_one`), so a copy or move — even inside one server — goes through the shared
+cross-file-system transfer: copy = download + upload, move = copy + delete. Only rename in place
+(`F2`) uses the server's `rename`. A same-server move through POSIX `rename` is a possible later
+optimization.
+
+### 9.3 Delete
+
+The protocol has no trash, so `supports_permanent_delete` is `true` and `supports_virtual_trash` is
+`true` (#1434): a normal delete sets the items aside in Virtual Trash while
+`[file_operations] virtual_trash_days` is above 0 (`VirtualTrashPolicy::from_config`; the size limit
+`virtual_trash_max_bytes` also applies). With `0`, a normal delete is a permanent deletion, as
+`Shift+Delete` always is. `delete_one` checks the type with `symlink_metadata` (`LSTAT`): a folder is emptied
+recursively and then removed, anything else — including a symbolic link — is removed with
+`remove_file`. Items are deleted one by one, and a partial failure still reports what was deleted
+(#1764).
+
+### 9.4 Timestamps and attributes
+
+- **Modified time only** (`TimestampSupport::ModifiedOnly`, #1828). SFTP v3 attributes have the
+  access and modified times and no created time.
+- The value is a 32-bit unsigned Unix time: a time before 1970-01-01 00:00:00 UTC or after 2106-02-07 06:28:15 UTC fails
+  with `InvalidInput` instead of being clamped.
+- `SSH_FXP_SETSTAT` sets all flagged fields together and follows links, so the modified time is
+  sent only when nothing else can change. It is refused with `Unsupported` when the target is a
+  symbolic link, when the server sends no `permissions` (then `is_symlink()` returns `false` even
+  for a link), or when the server sends no access time (the access and modified times travel as a
+  pair, and `russh-sftp` would write 0). The attributes are built from `FileAttributes::empty()`:
+  `Default` carries `size = 0` and mode `0o777`, which would truncate the file and change its mode.
+- Windows attribute bits do not exist; `set_attributes` does nothing.
+
+### 9.5 Names
+
+`name_equivalence` is `Exact`: names that differ only in case are different items. A server on
+Windows may still resolve both spellings to one item, so `aliases_same_entry` (#2804) lists the
+parent and treats two spellings as one item unless both appear as separate entries. `realpath`
+cannot answer this, because it returns the spelling it was given.
+
+---
+
+## 10. Symbolic links
+
+- In a listing, a link is `FileType::Symlink` when the server's `readdir` reports the link itself
+  (OpenSSH does). `Symlink` is never a folder (`is_dir()` is `false`).
+- `stat`, `read` and the listing of a path go through the server, which follows links.
+- Delete removes the link, not its target ([§9.3](#93-delete)). Setting the time refuses a link
+  ([§9.4](#94-timestamps-and-attributes)).
+- Features that skip links on every file system skip SFTP links too, by `FileType::Symlink`
+  (duplicate search, file split, image rotation); the attribute bit alone would miss them, because
+  only local items carry `FILE_ATTRIBUTE_REPARSE_POINT`.
+- **Copying onto the source through a link** (#2805): before overwriting, `canonicalize_path` asks
+  the server's `realpath` for both paths. A destination that is the source under another name is
+  skipped. OpenSSH's `realpath` resolves links but does not fold case. A failure falls back to the
+  input path.
+
+### 10.1 Opening an item
+
+Opening an item from the file list (`Enter`, a double-click: `listview_notify_handler.rs`
+`handle_item_activated`; *Open*: `NavigationHandler::open_focused_item`; `X`:
+`FileExecuteController::handle_execute_file`) branches on `item.file_type` only. `Directory`
+navigates into the folder and `ParentDir` goes up; everything else, `Symlink` included, goes to
+`FileExecuteController::open_file_item`. A link file (`.lnk` / `.url`) is resolved there first by a
+background job, whatever the file system (`request_link_resolution`), and its target is opened. For
+any other item the SFTP file system has neither `as_shell_actionable` nor `as_web_openable`, and its items
+are not OS paths that `[[open_rules]]` could pass on, so the result is the
+`ExternalOpenUnavailable` notice. Consequences:
+
+- **A link to a folder does not open as a folder**; enter its target by typing the path in the
+  address bar.
+- **A file on SFTP other than a link file is not opened by `Enter` either**: nothing downloads it to
+  a temporary file for an external app.
+
+Measured against OpenSSH (`atmoz/sftp`) for #2879 and #2880: a link to a folder is listed among the
+files (type *File*, the size is the length of the link target), and `Enter` and the `execute`
+command (`X`) on it or on a regular file each show the `error-external-open-unavailable` toast and
+start no process. Double-click was not driven; it reaches the same `handle_item_activated`.
+Typing the link's path in the address bar does open the target folder. The fixes are tracked in
+#2879 (enter a link to a folder) and #2880 (open a file through a temporary copy).
+
+---
+
+## 11. Limitations
+
+- One user per server and port ([§2](#2-addresses-and-endpoint-identity)).
+- No created time; only the modified time can be changed ([§9.4](#94-timestamps-and-attributes)).
+- No server-side copy or move ([§9.2](#92-copy-and-move)).
+- *Edit* asks for the credential again ([§3.1](#31-entry-points)).
+- A link to a folder cannot be entered from the list, and a file cannot be opened in an external
+  app with `Enter` ([§10.1](#101-opening-an-item)).
+- No host certificates, and OpenSSH's own `known_hosts` is not shared ([§5](#5-host-key-verification-tofu)).
+- No keyboard-interactive authentication (servers that only allow it, such as some one-time
+  password setups, cannot be used).
+
+---
+
+## 12. Tests
+
+| Test | Server | Runs in CI | Covers |
+| --- | --- | --- | --- |
+| `sftp_filesystem::server_test` | an in-process server (russh server + russh-sftp server on loopback) | yes | host key TOFU, password and agent authentication, listing, stat, transfer, writes, delete, timestamps, links, cross-file-system copy |
+| `sftp_filesystem::live_server_test`, `connections::tests::live_*` | OpenSSH (`atmoz/sftp` at `127.0.0.1:2222`) | no (`#[ignore]`) | behavior of a real OpenSSH: readdir format, permissions, UTF-8 names, chroot, O_EXCL |
+| unit tests in `host_key`, `agent`, `provider`, `connections`, `sftp_connect_dialog` | none | yes | the store, route order and fallback, path helpers, registry operations, dialog input |
+
+The in-process server runs russh's own server, so differences with OpenSSH are checked by the live
+tests. To run them, start the development server (see the comment at the top of
+`live_server_test.rs`), then:
+
+```
+cargo test --lib sftp_filesystem -- --ignored
+```

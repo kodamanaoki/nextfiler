@@ -595,17 +595,19 @@ UI スレッドを待たせないこと。
 ### SFTP（#539）の写像
 
 実装済み（`infrastructure/sftp_filesystem/`）。async な `russh` を provider が所有する tokio
-ランタイム上で `block_on` して同期契約へ橋渡しする。
+ランタイム上で `block_on` して同期契約へ橋渡しする。下の表は他の接続型と並べた写像の要約で、
+認証・ホスト鍵 TOFU・保存先・タイムアウト・リンクの扱いを含む仕様は
+[SFTP 仕様書](../specs/filesystem/sftp.md)にある。
 
 | 要素 | 実装 |
 |------|----------|
-| クレート | `russh` 0.62 + `russh-sftp` 2.3（純 Rust・async・既存 `ring` を再利用し新規 C 依存なし） |
+| クレート | `russh` 0.64.1 + `russh-sftp` 3.0.1（純 Rust・async・既存 `ring` を再利用し新規 C 依存なし） |
 | `Session` | SSH 接続ハンドル + 開いた `SftpSession` サブシステム |
 | `connect` | `Credential::PrivateKey`（鍵+パスフレーズ）/ `UsernamePassword` / `SshAgent`（#949）で認証。ホスト鍵は known_hosts で TOFU 検証。`timeout` を接続確立に適用（SSH トランス層は keepalive で上限化） |
 | エージェント認証（#949） | `sftp_filesystem::agent` が `SSH_AUTH_SOCK` → OpenSSH の既定パイプ `\\.\pipe\openssh-ssh-agent` → Pageant の順に接続。`AgentClient` は russh の `Signer` 実装のため `authenticate_publickey_with` へそのまま渡す。サーバーがどの鍵を受け入れるかは事前に分からないため、`ssh` と同じくエージェントが返す順に 1 本ずつ試す。秘密鍵はプロセスに入らない（署名はエージェント側） |
 | `list_dir` / `stat` | `SftpSession::read_dir` / `metadata` |
 | `open_read` | `SftpSession::open` の `File` を `SftpReader`（`Read`）で包み `SessionLease` で 1 本占有（健全終了でプール返却／I/O 失敗時 `lease.poison()`） |
-| `open_write` | `SftpSession::create`（`CREATE\|TRUNCATE\|WRITE`）の `File` を `SftpWriter`（`Write`）で包む。`flush` で ack をドレインし耐久性を確保。キャンセルは `ErrorKind::Other`（`write_all` が再試行する `Interrupted` は不可）で中断し `poison` |
+| `open_write` | `SftpSession::create`（`CREATE\|TRUNCATE\|WRITE`）の `File` を `SftpWriter`（`Write`）で包む。`flush` は書き込み応答（ack）を待ってサーバー側のエラーを検出するためのもので、データの耐久性はこれに依らない（WRITE は `CLOSE` より前に送信キューへ入る）。キャンセルは `ErrorKind::Other`（`write_all` が再試行する `Interrupted` は不可）で中断し `poison` |
 | `create_dir` / `create_file` / `rename` | `create_dir` / `open_with_flags` の `CREATE\|EXCLUDE\|WRITE`（O_EXCL。空ファイルを残して閉じる。既存は切り詰めず失敗させる、#2627）/ POSIX `rename`（同一ディレクトリ内改名） |
 | `delete_one` | `symlink_metadata` で種別判定。ディレクトリは配下を再帰削除後 `remove_dir`、それ以外は `remove_file`（シンボリックリンクは辿らずリンク自体を削除） |
 | `copy_one` / native | 素の SFTP にサーバーサイド copy は無い。capability フラグは copy/move 一体のため、`supports_native_transfer` は**既定 `false` のまま**にして copy/move をストリーミング（copy=download+upload、move=copy+delete）へ流す。POSIX `rename` を使った同一サーバー move のネイティブ最適化は後続 Issue で検討 |

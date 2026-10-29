@@ -52,6 +52,9 @@ When a concept is missing, add it here in the same PR that first needs it.
 | 名前の変更 | rename | `cmd-edit-rename` | | |
 | 接続 | connect | `smb-connect-dialog-connect` | | *Connection* for the noun. |
 | 資格情報 | credentials | `sftp-connect-dialog-save-credentials` | | |
+| 秘密鍵 | private key | `sftp-connect-dialog-auth-key` | | An SSH key file. |
+| SSH エージェント | SSH agent | `sftp-connect-dialog-auth-agent` | | OpenSSH's agent or Pageant, which signs for NextFiler. |
+| ホスト鍵 | host key | `sftp-tofu-title` | | The SSH server's public key, pinned on first use. |
 | ログイン | sign in | `cmd-box-login` | login, log in, logout, log out | ログアウト is *sign out*. Japanese uses ログイン for cloud services and サインイン for Windows; English uses *sign in* for both. |
 | インクリメンタルサーチ | incremental search | `dialog-settings-category-migemo` | type-ahead | |
 | 検索 | search | `cmd-search` | | |
