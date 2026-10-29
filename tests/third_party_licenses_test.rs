@@ -324,7 +324,10 @@ fn the_rendered_index_links_land_on_text_headings() {
         }
         if line.starts_with('|') {
             // 表は見出し行（直後が区切り行）だけが `render` の文。
-            if lines.get(i + 1).is_some_and(|next| next.starts_with("| ---")) {
+            if lines
+                .get(i + 1)
+                .is_some_and(|next| next.starts_with("| ---"))
+            {
                 own_text.push(*line);
             }
             continue;
