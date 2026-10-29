@@ -50,6 +50,7 @@ pub mod image_rotate;
 pub mod internet_shortcut;
 pub mod iso_provider;
 pub mod item_metadata;
+pub mod json_file;
 pub mod jump_list;
 pub mod keyboard_layout;
 pub mod known_folder_names;

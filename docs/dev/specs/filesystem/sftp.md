@@ -221,6 +221,23 @@ again.
 
 *Delete* in Manage Connections removes the record for that `host:port` (and no other port).
 
+**An unreadable `known_hosts.json`** (#2875). The file is read once, when the process starts. Only a
+missing file counts as "no records". When the file exists but is not valid JSON (a write cut off by a
+crash, a hand edit), it is copied to `known_hosts.json.invalid` before anything else can overwrite
+it; an earlier copy with different content is never overwritten, the new one goes to
+`known_hosts.json.invalid.1` and so on. If it cannot be read at all, or the copy fails, the store
+refuses every write and removal for the rest of the process and leaves the original alone. Either
+way the store starts empty, so every host is `New`, and a key that changed can no longer be told
+apart from a first connection. To say so, the *Verify SFTP Host Key* prompt for a `New` key gets one
+more paragraph: the records could not be read, a host trusted before may be presented as new, and
+where the unreadable file was kept (or that accepting will not be saved this session). The note keeps
+appearing in later sessions as long as a set-aside copy exists, even after the main file has been
+rewritten: a host recorded only in the copy is still `New`. Deleting the copy ends it.
+
+Writes go through a temporary file in the same folder
+and a rename, so a crash leaves either the old or the new file, never a truncated one. FTPS and
+WebDAV certificate trust (`*_trusted_certs.json`) behave the same way.
+
 ---
 
 ## 6. What is saved
@@ -233,6 +250,7 @@ again.
 | `%APPDATA%\nextfiler\connections\sftp.json` | the profiles: scheme, host, port, user name, credential kind | none (no secret) |
 | `%APPDATA%\nextfiler\sftp_<host>_p<port>.dat` | the credential | DPAPI, tied to the Windows account |
 | `%APPDATA%\nextfiler\known_hosts.json` | host key fingerprints ([§5](#5-host-key-verification-tofu)) | none |
+| `%APPDATA%\nextfiler\known_hosts.json.invalid` (`.invalid.1`, …) | a copy of a `known_hosts.json` that could not be parsed, kept before it is overwritten ([§5](#5-host-key-verification-tofu)) | none |
 
 What the credential file holds depends on the method:
 
