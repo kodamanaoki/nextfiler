@@ -328,7 +328,7 @@ Undo 履歴は「取り消せるものを戻す」ための**セッション内*
 ### 仮想ごみ箱（#1434）
 
 ごみ箱の無い保存先の通常削除は、ローカルの退避フォルダーへの移動になる
-（[file_operation_jobs.md](file_operation_jobs.md#削除ジョブと仮想ごみ箱1434)）。Undo の材料は
+（[file_operation_jobs.md](file_operation_jobs.md#delete-jobs-and-the-virtual-trash-1434)）。Undo の材料は
 `Delete` レコードの `virtual_trash: Option<VirtualTrashRecord>`——退避先の FS（`local_fs`）と
 `(元パス, 退避先のローカルパス)` の列——である。ジョブ実績は `TransferUndoInfo::virtual_trashed` /
 `virtual_trash_fs` で運び、`build_delete_record` が `clean`（出所 FS が 1 つ）のときだけレコードへ

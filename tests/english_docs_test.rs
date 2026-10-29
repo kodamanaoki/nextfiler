@@ -24,8 +24,6 @@ use nextfiler::infrastructure::i18n::contains_japanese;
 /// Remove a line when the document is translated; never add one.
 const PENDING_JA: &[&str] = &[
     // D3 #2595 — developer documents
-    "docs/dev/architecture/file_operation_jobs.md",
-    "docs/dev/architecture/job_queue_visibility.md",
     "docs/dev/architecture/undo_redo.md",
     "docs/dev/architecture/virtual_path.md",
     "docs/dev/development/accessibility.md",
