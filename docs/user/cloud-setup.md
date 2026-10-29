@@ -23,6 +23,43 @@ From the *Network* menu, choose the kind you want to connect to.
 | Connect to Seafile... | Libraries on a Seafile server (the sync client is not needed) |
 | Connect to MEGA... | The MEGA (mega.nz) cloud drive (MEGAsync is not needed) |
 
+### SFTP
+
+With "Connect to SFTP Server...", enter the host, the port (22 if left empty) and the user name, and
+choose how to authenticate:
+
+| Authentication | What you enter |
+| --- | --- |
+| Password | The password |
+| Private key file | The key file and its passphrase, if it has one |
+| SSH agent | Nothing more. The key stays in the running agent (OpenSSH's `ssh-agent` service, Pageant, or the agent named by `SSH_AUTH_SOCK`), which signs for NextFiler |
+
+You can also type an address such as `sftp://alice@example.com:22/home/alice` in the address bar;
+if that server is not registered yet, the same dialog opens with the values filled in.
+
+- **The first time you connect to a server, NextFiler shows its host key fingerprint** and asks
+  whether to trust it. Compare it with the fingerprint the server's administrator gives you. From
+  then on the same key is required. If the server presents a different key, a warning appears; a
+  changed key can also mean that someone is intercepting the connection, so answer *Yes* only when
+  you know the key was replaced.
+- With "Save credentials", the password, or the private key file's location and its passphrase, is
+  saved encrypted. The key file itself is not copied, so moving or deleting it breaks the saved
+  connection. Without "Save credentials", you connect through the dialog again after restarting the
+  app.
+- One server (host and port) holds one connection: connecting to it as another user replaces the
+  earlier one.
+- "Edit" in "Manage Connections..." does not remember the authentication method or the password;
+  enter them again.
+- Copying or moving within the same server downloads and uploads the data again (SFTP has no
+  server-side copy). Renaming is done on the server.
+- SFTP has no trash. A normal delete sets items aside in Virtual Trash; `Shift+Delete` deletes them
+  permanently.
+- Only the modified time can be changed (SFTP has no created time), and not through a symbolic
+  link. Keyboard-interactive (one-time password) login is not supported.
+- Opening a file with `Enter` or a double-click does not start an app for it; copy it to a local
+  folder first. A symbolic link to a folder does not open as a folder either; type the folder's path
+  in the address bar.
+
 ### Seafile
 
 With "Connect to Seafile...", enter the server name, the user name (email address) and the password.
