@@ -142,11 +142,17 @@ empty result is an error.
 | Method | Credential | What happens |
 | --- | --- | --- |
 | Password | `UsernamePassword` | `authenticate_password` |
-| Private key file | `PrivateKey { key_path, passphrase }` | `load_secret_key` reads the key file with the passphrase (the dialog's `collect_result` turns an
-empty passphrase into `None`). The
-russh 0.64.1 parser (`keys::format::decode_secret_key`) recognizes OpenSSH, PKCS#1 / PKCS#5 RSA,
-PKCS#8 and SEC1 EC PEM keys and PuTTY `.ppk` files (read from the crate source, not measured); a load failure is `AuthenticationError("failed to load private key: …")`. For an RSA key the best hash the server accepts (`rsa-sha2-256` / `-512`) is chosen |
+| Private key file | `PrivateKey { key_path, passphrase }` | `load_secret_key` reads the key file with the passphrase, then `authenticate_publickey` (below) |
 | SSH agent | `SshAgent { username }` | the agent signs; the private key never enters the process ([§4.1](#41-ssh-agent)) |
+
+For a private key file:
+
+- The dialog's `collect_result` turns an empty passphrase into `None`.
+- The russh 0.64.1 parser (`keys::format::decode_secret_key`) recognizes OpenSSH, PKCS#1 / PKCS#5
+  RSA, PKCS#8 and SEC1 EC PEM keys and PuTTY `.ppk` files (read from the crate source, not
+  measured).
+- A load failure is `AuthenticationError("failed to load private key: …")`.
+- For an RSA key the best hash the server accepts (`rsa-sha2-256` / `-512`) is chosen.
 
 A server that rejects the credential gives `AuthenticationError("SFTP authentication failed
 (credentials rejected)")`.
