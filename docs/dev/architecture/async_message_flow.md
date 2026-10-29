@@ -1,462 +1,461 @@
-# 非同期メッセージフロー
+# Asynchronous Message Flow
 
-UIスレッド（Win32ウィンドウプロシージャ）とバックグラウンドスレッド間の通信は、  
-Win32カスタムウィンドウメッセージを介して行われる。全メッセージは **#685** で単一の
-`WM_APP_DISPATCH` + 型付き [`AppMessage`] enum へ一元化された（旧 `WM_APP + offset` 個別ID方式は全廃）。
+Communication between the UI thread (the Win32 window procedure) and background threads goes through
+Win32 custom window messages. In **#685** all messages were consolidated into a single
+`WM_APP_DISPATCH` plus a typed [`AppMessage`] enum (the old scheme of individual `WM_APP + offset` IDs was removed entirely).
 
-## 概要
+## Overview
 
 ```
-UIスレッド
+UI thread
   └── MainWindow::wnd_proc()
         │
-        ├─→ JobManager（Exclusive / Concurrent レーン）
-        │     要求: ファイル操作・ディレクトリ列挙(#533)・ツリー展開・ロール解決・
-        │           ソート(#540)・プレビュー(#795)・リンク解決(#1054)
-        │     通知: 完了 / 進捗 / 部分バッチ
+        ├─→ JobManager (Exclusive / Concurrent lanes)
+        │     Requests: file operations, directory listing (#533), tree expansion, role resolution,
+        │               sorting (#540), preview (#795), link resolution (#1054)
+        │     Notifications: completion / progress / partial batches
         │
-        ├─→ 認証スレッド（二重ネスト）
-        │     要求: ログイン
-        │     通知: 成功 / 失敗、キャンセル・タイムアウト時はダイアログ閉
+        ├─→ Authentication thread (double nested)
+        │     Requests: sign-in
+        │     Notifications: success / failure; the dialog closes on cancel or timeout
         │
-        ├─→ トークンリフレッシュスレッド
-        │     要求: WM_TIMER 発火ごとに spawn
-        │     通知: 成功 / 失敗
+        ├─→ Token refresh thread
+        │     Requests: spawned on every WM_TIMER tick
+        │     Notifications: success / failure
         │
-        ├─→ フォルダー監視スレッド(#536 / #537)
-        │     要求: 表示フォルダー・ツリーノードへの監視装着
-        │     通知: 外部変更の検知
+        ├─→ Folder watcher thread (#536 / #537)
+        │     Requests: attaching a watch to the displayed folder or tree nodes
+        │     Notifications: detection of an external change
         │
-        └─← IPC 受信スレッド(#487)
-              通知: 外部アプリ / コマンドライン / 二重起動からの要求（一方向）
+        └─← IPC receiver thread (#487)
+              Notifications: requests from external apps / the command line / a second launch (one-way)
 ```
 
-バックグラウンドスレッドから UIスレッドへの通知はすべて `post_app_message()`（内部は `PostMessageW()`）で行われる。  
-UIスレッドから操作を開始する際も即座に戻り、結果はメッセージで受け取る（非ブロッキング）。
+Every notification from a background thread to the UI thread is made with `post_app_message()` (internally `PostMessageW()`).  
+When the UI thread starts an operation it also returns immediately and receives the result as a message (non-blocking).
 
 ---
 
-## AppMessage による集約（#685）
+## Consolidation by AppMessage (#685)
 
-### 搬送規約
+### Transport conventions
 
-- **メッセージ ID は `WM_APP_DISPATCH`（= `WM_APP`, `0x8000`）の 1 本のみ。**
-  通知の種別はメッセージ ID ではなく `AppMessage` の**バリアント**で表す。
-- `LPARAM` は常に `Box::into_raw(Box<AppMessage>)` の生ポインタ、`WPARAM` は未使用（`0`）。
-- 送信は用途で 3 経路：
-  - [`post_app_message`] … `PostMessageW`（非同期）。背景スレッド → UI の通知全般。
-  - [`send_app_message`] … `SendMessageW`（同期）。UIスレッド上の子ウィンドウ → 親ウィンドウの通知専用
-    （宛先が常に有効）。主な送り手は、タブコントロール（`CloseTab` / `TabSelected` / `NewTab` /
-    `TabReordered` / `TabDragHoverSwitch` / `TabDroppedOnPane` / `TabSplitHover` / `TabDroppedToSplit`）・
-    コマンドバー（`ShowCommandOverflow`）・パンくず（`BreadcrumbSegmentClicked` /
-    `BreadcrumbEditRequested`）・移動先ダイアログの入力欄（`DialogPathCompletion`、モーダル中の
-    ダイアログ → 主窓）。タブの右クリックメニューを受けた主窓も、ポップアップを閉じて借用を手放した
-    あとに自窓へ同期送信する（`TabMenuCommand` ほか、`main_window_actions.rs`）。網羅は
-    `send_app_message` の呼び出し元を正典とする。**例外はパンくずの `BreadcrumbFlyoutRequested`（#825）と
-    `BreadcrumbContextMenuRequested`（#1714）で、子ウィンドウ起点だが投函する**——前者は親の
-    処理がそのバーの状態を書き換えるため（同期にすると `wnd_proc` が握っている
-    `&mut BreadcrumbState` の内側で同じ状態をもう一度可変借用することになる）、後者は親が
-    ポップアップメニュー（閉じるまで戻らないモーダルループ。#853 以降は自前ポップアップ）を回すため。
-  - [`send_key_event_via`] … `KeyboardStateProvider` 抽象経由で `KeyEvent` を同期送信（テスト可能化）。
-    同じく `WM_APP_DISPATCH` の同期配送だが、モックへ差し替えられるよう [`send_app_message`] は経由しない。
-- 受信は `app_messages::handle` が [`from_lparam`] で所有権をちょうど 1 回だけ回収し、
-  単一 `match` で分岐する。`match` の網羅性チェックが処理漏れをコンパイルエラー化する。
+- **There is exactly one message ID: `WM_APP_DISPATCH` (= `WM_APP`, `0x8000`).**
+  The kind of a notification is expressed by the **variant** of `AppMessage`, not by the message ID.
+- `LPARAM` is always the raw pointer from `Box::into_raw(Box<AppMessage>)`; `WPARAM` is unused (`0`).
+- There are three sending routes, by purpose:
+  - [`post_app_message`] … `PostMessageW` (asynchronous). Notifications in general, from background threads to the UI.
+  - [`send_app_message`] … `SendMessageW` (synchronous). Reserved for notifications from a child window to its parent window
+    on the UI thread (the destination is always valid). The main senders are the tab control (`CloseTab` / `TabSelected` / `NewTab` /
+    `TabReordered` / `TabDragHoverSwitch` / `TabDroppedOnPane` / `TabSplitHover` / `TabDroppedToSplit`),
+    the command bar (`ShowCommandOverflow`), the breadcrumb (`BreadcrumbSegmentClicked` /
+    `BreadcrumbEditRequested`), and the input field of the destination dialog (`DialogPathCompletion`, from the
+    dialog to the main window while the dialog is modal). The main window that receives a tab's context menu also
+    sends synchronously to itself, after it has closed the popup and released its borrow
+    (`TabMenuCommand` and others, in `main_window_actions.rs`). The callers of
+    `send_app_message` are the authoritative list. **The exceptions are the breadcrumb's `BreadcrumbFlyoutRequested` (#825) and
+    `BreadcrumbContextMenuRequested` (#1714), which originate in a child window but are posted**—the former because the parent's
+    handling rewrites the state of that bar (a synchronous send would borrow the same state mutably a second time inside the
+    `&mut BreadcrumbState` that `wnd_proc` is holding), the latter because the parent runs a
+    popup menu (a modal loop that does not return until the menu closes; since #853 it is a self-drawn popup).
+  - [`send_key_event_via`] … sends a `KeyEvent` synchronously through the `KeyboardStateProvider` abstraction (to make it testable).
+    This is also a synchronous delivery of `WM_APP_DISPATCH`, but it does not go through [`send_app_message`] so that it can be swapped for a mock.
+- On receipt, `app_messages::handle` takes the ownership back exactly once with [`from_lparam`] and
+  branches in a single `match`. The exhaustiveness check of the `match` turns a missed case into a compile error.
 
-搬送物が単一型 `Box<AppMessage>` に揃うため、投函失敗時の自己回収（リーク防止）が monomorphic な
-1 本で済み、旧方式にあったキャスト型消去の危険が消える。
+Because what is carried is always the single type `Box<AppMessage>`, the self-reclaim on a failed post (to prevent leaks) needs only one
+monomorphic path, and the danger of type-erasing casts that the old scheme had is gone.
 
-定数・enum・送受信ヘルパーはすべて
-[`src/presentation/windows/main_window/app_message.rs`](../../../src/presentation/windows/main_window/app_message.rs)
-に集約されている。通知種別の追加は「enum へのバリアント追加」と「受信側 `app_messages::handle` の `match` への対応処理追加」の 2 箇所で完結し、後者を忘れると `match` の網羅性チェックがコンパイルエラーとして検出するため、処理漏れが構造的に起きない。
+The constants, the enum and the send/receive helpers are all gathered in
+[`src/presentation/windows/main_window/app_message.rs`](../../../src/presentation/windows/main_window/app_message.rs).
+Adding a notification kind takes two places: adding a variant to the enum and adding the handling to the `match` of the receiver `app_messages::handle`. If the latter is forgotten, the exhaustiveness check of the `match` reports a compile error, so a missed case cannot happen structurally.
 
-> **旧構造との差分:** #685 以前はオフセット定数を `constants.rs`、実値組み立てを 4 ファイルに分散して
-> いたが、現在は上記 1 ファイルへ集約された。`constants.rs` の旧オフセット定数群は全廃済み。
+> **Difference from the old structure:** Before #685 the offset constants were in `constants.rs` and the actual values were
+> assembled across four files; now they are gathered in the one file above. The old group of offset constants in `constants.rs` has been removed entirely.
 
-### AppMessage バリアント一覧
+### AppMessage variants
 
-主なバリアントを挙げる（網羅は `AppMessage` の定義を正典とする。ほかに仮想エントリの収集失敗、
-ドライブの取り外し／マウント／ネットワークドライブ切断の要求と結果、更新チェック・リモート編集・タグ掃除・設定読み込み失敗の
-通知などがある）。
+The main variants are listed (the definition of `AppMessage` is authoritative for the full set. There are also, for example, failures to
+collect virtual entries, requests and results for ejecting / mounting drives and disconnecting network drives, and notifications of update checks,
+remote editing, tag cleanup and settings load failures).
 
-| バリアント | 内包ペイロード | 送信 | 用途 |
+| Variant | Payload | Send | Purpose |
 |---|---|---|---|
-| `FileOpComplete` | `CompletePayload` | Post | ファイル操作完了通知 |
-| `FileOpProgress` | `ProgressPayload` | Post | ファイル操作進捗通知 |
-| `FileOpCancel` | `{ job_id }` | Post | ファイル操作キャンセル要求 |
-| `ListDirComplete` | `ListDirCompletion` | Post | ディレクトリ列挙ジョブ完了 |
-| `ListDirPartial` | `ListDirPartial` | Post | ディレクトリ列挙の部分バッチ（逐次表示、#533） |
-| `RoleResolved` | `RoleResolvedPayload` | Post | 可視範囲ロール（アイコン等）解決ジョブ完了 |
-| `SortDone` | `SortDoneCompletion` | Post | 非同期ソート完了（#540） |
-| `PreviewReady` | `PreviewReadyPayload` | Post | 選択ファイルのプレビュー生成完了（#795。`target` の世代が現在の選択と一致するときだけ採用） |
-| `InfoMetadataReady` | `InfoMetadataPayload` | Post | 詳細タブ（#1507）のメタデータ読み取り完了（`InfoMetadataJob`・完了経路は Dedicated）。`target` が `info_generation` と一致するときだけ採用 |
-| `InfoPaneAction` | `InfoPaneAction` | Post | 詳細タブのクリック（タブ切替・タグチップの移動／外す／追加）。`PreviewHost` からトップレベルへ投函し、`WM_COMMAND` は経由しない。追加のポップアップは `&mut WindowState` を作る前に開く（#1725） |
-| `ShortcutResolved` | `ShortcutResolvedPayload` | Post | リンクファイル（`.lnk` / `.url`）の参照先解決完了（#1054 / #1055 / #1062） |
-| `TreeExpandComplete` | `TreeExpansionCompletion` | Post | 子フォルダー 1 階層の非同期読み込み完了。宛先はペイロードの `ExpansionTarget`（6 種）が持ち、受信側が `TreeNode`（ツリー展開）・`BreadcrumbFlyout`（パンくずのシェブロンフライアウト、#825）・`PreviewSibling`（プレビューの隣フォルダー探し、#1408）・`PathCompletion`（アドレスバーのパス編集中のサブフォルダー補完、#1377）・`DialogPathCompletion`（移動先・宛先ダイアログの入力欄のサブフォルダー補完、#2317）・`CascadeDestMenu`（カスケード宛先メニューのサブメニュー、#1359）へ振り分ける |
-| `VirtualMoveDelete` | `VirtualMoveDeletePayload` | Post | 仮想データオブジェクトの move 後削除（外部D&D） |
-| `DiskSpaceProbed` | `{ query, value }` | Post | ステータスバーのディスク空き容量の問い合わせ完了（#1192。`GetDiskFreeSpaceExW` はコールドなマップドライブで実測 5.8 秒のため背景スレッドで走らせ、`query` が受信時の現在パスと一致するときだけ採用する） |
-| `FolderExistenceProbed` | `{ pane_index, path, fallback }` | Post | 表示中フォルダーの存在確認の完了（#552 / #1198 / #1310。`Path::exists()` はマップネットワークドライブで実測 47.6 秒ブロックのため確認は背景スレッドで走らせ、`path` が受信時の表示中パスと一致するときだけ採用する。起こし方はローカルが 1 秒周期のタイマー、監視を持たない FS（クラウド・接続型）は列挙完了時の 1 回） |
-| `FsChanged` | `{ pane_index }` | Post | ローカルフォルダーの外部変更検知（リストビュー、#536） |
-| `FsEventsStatted` | `ListStatResult` | Post | 監視イベントの差分適用に要る per-item stat の完了（#1206。`get_item` はマップネットワークドライブで実測 12〜20 秒ブロックのため背景スレッドでバッチまとめて取り、`dir` / `view_id` が受信時の表示と一致するときだけ採用する）。**進行中の印（引換券）をペイロードで運び、受信側が差分適用を終えてから落とす**（ワーカー側で落とすと次のバッチが先に完了してイベント順序が入れ替わる） |
-| `TreeFsChanged` | — | Post | ツリー再帰監視の外部変更検知（#537） |
-| `TreeFsEventsStatted` | `TreeStatResult` | Post | ツリー側の per-item stat の完了（#1206。`FsEventsStatted` のツリー版） |
-| `LoginSuccess` | `ServiceType` | Post | クラウドログイン成功（全サービス共通、#687） |
-| `LoginError` | `(ServiceType, AppError)` | Post | クラウドログイン失敗（実エラーを内包し `ErrorPresenter` で表示、#687） |
-| `TokenRefreshed` | `ServiceType` | Post | バックグラウンドトークンリフレッシュ成功（全サービス共通、#687） |
-| `TokenRefreshFailed` | `(ServiceType, AppError)` | Post | バックグラウンドトークンリフレッシュ失敗（全サービス共通、#687） |
-| `KeyEvent` | `{ vkey }` | Send | キーイベントのメインウィンドウへの中継。`KeyEventFilter` 自身（Alt 束縛、#1037）・グローバルハンドラー・per-control ハンドラー（リスト / ツリー / アドレスバー / フィルター入力 / コマンド入力）が送る |
-| `CloseTab` | `{ pane_index, tab_index }` | Send | タブクローズ要求 |
-| `TabSelected` | `{ pane_index, tab_index }` | Send | タブ選択イベント |
-| `ShowCommandOverflow` | `{ x, y }` | Send | コマンドバーの「…」押下（#677）。メニュー構築は i18n とコマンド可否を握る親側の責務のため、画面座標を添えて親へ依頼する |
-| `BreadcrumbSegmentClicked` | `{ segment_index }` | Send | パンくずのセグメントクリック（#676）。`BreadcrumbBarOperation::segment_target` で移動先を引く |
-| `BreadcrumbEditRequested` | — | Send | パンくずの空白部クリック（#676）。編集モード（COMBOBOX）へ切り替える |
-| `DialogPathCompletion` | `DialogPathCompletionRequest` | Send | 移動先・宛先ダイアログ（`FileOperationDialog`）の入力欄からのサブフォルダー補完要求・取り消し（#2317）。ダイアログはモーダル中で主窓の状態を持たないため、開く側の借用ゼロの区間（#1940）から送る。列挙の投入はアドレスバーの補完（#1377）と同じ経路で行い、結果は `TreeExpandComplete` 経由で受け取ってから `WM_NF_PATH_COMPLETION_LISTING` でダイアログへ転送する |
-| `BreadcrumbFlyoutRequested` | `{ segment_index, x, y }` | Post | パンくずのシェブロン（`segment_index = Some(i)`）または「…」（`None`）の押下（#825）。親が子フォルダーを非同期に取り、`TreeExpandComplete` で戻ってからフライアウトを開く（「…」は手元のセグメント列で作れるため列挙なしで即開く）。**子ウィンドウ起点だが Post** ＝ 親の処理がバーの状態を書き換えるため、同期にすると `wnd_proc` の `&mut BreadcrumbState` と二重借用になる |
-| `BreadcrumbContextMenuRequested` | `{ segment_index, x, y }` | Post | パンくずセグメントの右クリック（#1714）。親がそのセグメントの指すフォルダーを対象にしたコンテキストメニュー（新しいタブ / もう一方のペイン）を開く。**子ウィンドウ起点だが Post** ＝ ポップアップメニューは閉じるまで戻らないモーダルループで、同期にするとバーの `wnd_proc` の内側・マウスキャプチャを握ったまま回ることになる |
-| `SyncTree` | — | Post | ツリービュー同期・リフレッシュ要求 |
-| `ApplyTheme` | — | Post | テーマ適用処理 |
-| `SettingsChanged` | — | Post | 設定変更の反映通知 |
-| `AuthDialogClosed` | — | Post | 認証ダイアログのキャンセル/タイムアウト通知（成功・失敗時は流れない） |
-| `IpcCommand` | `IpcCommand` | Post | 外部アプリ / コマンドライン / 二重起動からの要求（#487）。IPC 受信スレッドに加え、第 1 インスタンス自身の起動引数も同じ経路で処理する |
-| `MetadataScanned` | `MetadataScanCompletion` | Post | メタデータ全件走査（#1385・`MetadataScanJob`・完了経路は Dedicated）の完了。`Tab.metadata_scan` の JobId と一致するものだけ採用する |
-| `FolderSizeUpdate` | `FolderSizeUpdate` | Post | フォルダーサイズ計算（#39）の途中経過・完了・中断（`phase` で区別） |
-| `HomeContentLoaded` | `{ pane_index, content }` | Post | ホーム画面（#681）の中身の収集完了。収集は背景スレッドで、受信時にそのペインがホームを表示していなければ捨てる |
-| `ReapplyWatchPolicy` | `{ resync }` | Post | 全監視を今の方針へ張り直す（#1495。取り外し中のドライブ配下を外す／戻すとき、要求した窓以外の窓へ配る）。受け側は `DirWatcherController::reapply_watch_policy` |
-| `DrivesChanged` | — | Post | ドライブの増減をツリー・ドライブバー・ホームへ再同期する（#1414。`subst` を張った/外した窓から他の窓へ配る） |
-| `TabSplitHover` | `{ screen_pt }` | Send | タブがバーの外（一覧の上）を運ばれている（#1497）。2 ペイン化の落とし先なら親が目印を出して `LRESULT(1)` を返し、そうでなければ消して `LRESULT(0)` を返す（戻り値で答える） |
-| `TabDroppedToSplit` | `{ from_pane, tab_index, screen_pt }` | Send | タブが一覧の右端（2 ペイン化の落とし先）で離された（#1497）。親が落とし先を判定し直し、2 ペイン目を作って運ぶ |
-| `TabMenuCommand` | `{ pane_index, tab_index, action }` | Send | タブの右クリックメニュー（#1734）で選ばれた、**押したタブを対象に取る**操作。`WM_COMMAND` は id しか運べないため専用。送るのは主窓自身で、ポップアップを閉じて借用を手放したあと |
-| `ShowPopupMenu` | `PopupMenuKind` | Post | コマンドの経路（`&mut WindowState` を握っている）から直に開けないポップアップ（#1725）。投函して借用を切る |
-| `ShowModalDialog` | `ModalDialogKind` | Post | `WindowState` を借用している最中に要求されたモーダルダイアログ（#1940）。`ShowPopupMenu` と同じ理由で投函する |
-| `NotifyUser` | `UserNotification` | Post | 借用中に出したくなった通知（#1957）。戻り値を使わない側だけがここへ来る（通知が 1 メッセージ遅れて出る） |
-| `RequestAttention` | `AttentionReason` | Post | 注意喚起（#2669）。設定に従ってタスクバーを点滅させ、最小化から戻す。投函元は UI スレッドの遷移とワーカースレッドのジョブの入力待ち |
-| `CheckFinishAction` | — | Post | 全窓のジョブが落ち着いたので、完了時アクション（#1460）の予約を見直す。判定は配送先でもう一度行う |
-| `AdvanceCommandSequence` | — | Post | 内蔵コマンドの列（#1536）を見直し、今のステップが落ち着いていれば次へ進める。落ち着いたと分かる地点は別の処理の途中なので、その場で呼ばず投函する |
-| `RunUserCommandAlias` | `{ alias }` | Post | マウスジェスチャ・ダブルクリックからユーザー定義コマンドを実行する（#1344 / #1409）。投函した時点で解決したエイリアスを運ぶ（slot で運ぶと設定の作り直しで別の外部プロセスが起動しうる） |
-| `CascadeDestListing` | `{ key }` | Post | カスケード宛先メニュー（#1359）のサブメニューの子フォルダーの列挙要求。投函するのはポップアップの受け箱で、結果は `TreeExpandComplete`（`ExpansionTarget::CascadeDestMenu`）から受け箱へ戻る |
+| `FileOpComplete` | `CompletePayload` | Post | File operation completion notification |
+| `FileOpProgress` | `ProgressPayload` | Post | File operation progress notification |
+| `FileOpCancel` | `{ job_id }` | Post | File operation cancel request |
+| `ListDirComplete` | `ListDirCompletion` | Post | Directory listing job completed |
+| `ListDirPartial` | `ListDirPartial` | Post | A partial batch of a directory listing (progressive display, #533) |
+| `RoleResolved` | `RoleResolvedPayload` | Post | Visible-range role (icons, etc.) resolution job completed |
+| `SortDone` | `SortDoneCompletion` | Post | Asynchronous sort completed (#540) |
+| `PreviewReady` | `PreviewReadyPayload` | Post | Preview generation for the selected file completed (#795. Adopted only when the generation of `target` matches the current selection) |
+| `InfoMetadataReady` | `InfoMetadataPayload` | Post | Metadata reading for the Details tab (#1507) completed (`InfoMetadataJob`; its completion route is Dedicated). Adopted only when `target` matches `info_generation` |
+| `InfoPaneAction` | `InfoPaneAction` | Post | A click in the Details tab (tab switch; moving / removing / adding a tag chip). Posted from `PreviewHost` to the top-level window without going through `WM_COMMAND`. The popup for adding is opened before a `&mut WindowState` is created (#1725) |
+| `ShortcutResolved` | `ShortcutResolvedPayload` | Post | Resolution of the target of a link file (`.lnk` / `.url`) completed (#1054 / #1055 / #1062) |
+| `TreeExpandComplete` | `TreeExpansionCompletion` | Post | Asynchronous loading of one level of child folders completed. The destination is held by the payload's `ExpansionTarget` (6 kinds), and the receiver dispatches to `TreeNode` (tree expansion), `BreadcrumbFlyout` (the breadcrumb's chevron flyout, #825), `PreviewSibling` (finding the neighboring folder for the preview, #1408), `PathCompletion` (subfolder completion while editing the path in the address bar, #1377), `DialogPathCompletion` (subfolder completion for the input field of the destination dialog, #2317) and `CascadeDestMenu` (the submenu of the cascading destination menu, #1359) |
+| `VirtualMoveDelete` | `VirtualMoveDeletePayload` | Post | Deletion after a move of a virtual data object (external drag and drop) |
+| `DiskSpaceProbed` | `{ query, value }` | Post | The query for the free disk space in the status bar completed (#1192. `GetDiskFreeSpaceExW` was measured at 5.8 seconds on a cold network drive, so it runs on a background thread, and the result is adopted only when `query` matches the current path at the time of receipt) |
+| `FolderExistenceProbed` | `{ pane_index, path, fallback }` | Post | The existence check of the displayed folder completed (#552 / #1198 / #1310. `Path::exists()` was measured blocking for 47.6 seconds on a mapped network drive, so the check runs on a background thread, and the result is adopted only when `path` matches the displayed path at the time of receipt. It is triggered by a 1-second timer for local folders, and once at the completion of the listing for file systems without a watch (cloud, connection)) |
+| `FsChanged` | `{ pane_index }` | Post | Detection of an external change in a local folder (list view, #536) |
+| `FsEventsStatted` | `ListStatResult` | Post | The per-item stat needed to apply the differences of watch events completed (#1206. `get_item` was measured blocking for 12 to 20 seconds on a mapped network drive, so a batch is fetched together on a background thread, and the result is adopted only when `dir` / `view_id` match the current display). **The in-progress mark (a claim ticket) is carried in the payload and the receiver drops it after it has finished applying the differences** (if the worker dropped it, the next batch would complete first and the event order would be swapped) |
+| `TreeFsChanged` | — | Post | Detection of an external change by the recursive tree watch (#537) |
+| `TreeFsEventsStatted` | `TreeStatResult` | Post | The per-item stat on the tree side completed (#1206. The tree version of `FsEventsStatted`) |
+| `LoginSuccess` | `ServiceType` | Post | Cloud sign-in succeeded (common to all services, #687) |
+| `LoginError` | `(ServiceType, AppError)` | Post | Cloud sign-in failed (carries the actual error and is shown with `ErrorPresenter`, #687) |
+| `TokenRefreshed` | `ServiceType` | Post | Background token refresh succeeded (common to all services, #687) |
+| `TokenRefreshFailed` | `(ServiceType, AppError)` | Post | Background token refresh failed (common to all services, #687) |
+| `KeyEvent` | `{ vkey }` | Send | Relay of a key event to the main window. Sent by `KeyEventFilter` itself (Alt bindings, #1037), the global handler and the per-control handlers (list / tree / address bar / filter input / command input) |
+| `CloseTab` | `{ pane_index, tab_index }` | Send | Tab close request |
+| `TabSelected` | `{ pane_index, tab_index }` | Send | Tab selection event |
+| `ShowCommandOverflow` | `{ x, y }` | Send | The "…" button of the command bar was pressed (#677). Building the menu is the responsibility of the parent, which holds i18n and the availability of commands, so the request goes to the parent together with the screen coordinates |
+| `BreadcrumbSegmentClicked` | `{ segment_index }` | Send | A breadcrumb segment was clicked (#676). The destination is looked up with `BreadcrumbBarOperation::segment_target` |
+| `BreadcrumbEditRequested` | — | Send | The blank area of the breadcrumb was clicked (#676). Switches to edit mode (COMBOBOX) |
+| `DialogPathCompletion` | `DialogPathCompletionRequest` | Send | A request for, or cancellation of, subfolder completion from the input field of the destination dialog (`FileOperationDialog`) (#2317). The dialog is modal and does not hold the state of the main window, so it is sent from the section in which the opener holds no borrow (#1940). Listings are submitted through the same route as the address bar's completion (#1377); the result is received via `TreeExpandComplete` and then forwarded to the dialog with `WM_NF_PATH_COMPLETION_LISTING` |
+| `BreadcrumbFlyoutRequested` | `{ segment_index, x, y }` | Post | The breadcrumb's chevron (`segment_index = Some(i)`) or "…" (`None`) was pressed (#825). The parent fetches the child folders asynchronously and opens the flyout when `TreeExpandComplete` returns ("…" can be built from the segment list at hand, so it opens immediately without a listing). **It originates in a child window but is a Post** = the parent's handling rewrites the state of the bar, and a synchronous send would borrow `&mut BreadcrumbState` of `wnd_proc` twice |
+| `BreadcrumbContextMenuRequested` | `{ segment_index, x, y }` | Post | A breadcrumb segment was right-clicked (#1714). The parent opens a context menu (new tab / other pane) targeting the folder that segment points to. **It originates in a child window but is a Post** = a popup menu is a modal loop that does not return until it closes, and a synchronous send would run it inside the bar's `wnd_proc` while holding the mouse capture |
+| `SyncTree` | — | Post | Tree view synchronization / refresh request |
+| `ApplyTheme` | — | Post | Theme application |
+| `SettingsChanged` | — | Post | Notification to reflect a settings change |
+| `AuthDialogClosed` | — | Post | Notification that the authentication dialog was canceled / timed out (does not flow on success or failure) |
+| `IpcCommand` | `IpcCommand` | Post | A request from an external app / the command line / a second launch (#487). Besides the IPC receiver thread, the startup arguments of the first instance itself are processed through the same route |
+| `MetadataScanned` | `MetadataScanCompletion` | Post | Completion of the full metadata scan (#1385; `MetadataScanJob`; its completion route is Dedicated). Only the one that matches the JobId of `Tab.metadata_scan` is adopted |
+| `FolderSizeUpdate` | `FolderSizeUpdate` | Post | Progress, completion or abort of the folder size calculation (#39) (distinguished by `phase`) |
+| `HomeContentLoaded` | `{ pane_index, content }` | Post | Collection of the contents of the Home screen (#681) completed. The collection runs on a background thread, and if that pane is not showing Home at the time of receipt, the result is discarded |
+| `ReapplyWatchPolicy` | `{ resync }` | Post | Re-attach all watches under the current policy (#1495. When dropping / restoring the watches under a drive being ejected, it is distributed to windows other than the one that requested it). The receiver is `DirWatcherController::reapply_watch_policy` |
+| `DrivesChanged` | — | Post | Resynchronize the tree, the drive bar and Home with the addition or removal of drives (#1414. Distributed from the window that created / removed a `subst` to the other windows) |
+| `TabSplitHover` | `{ screen_pt }` | Send | A tab is being carried outside the bar (over the list) (#1497). If it is a drop target for splitting into two panes, the parent shows a marker and returns `LRESULT(1)`; otherwise it removes the marker and returns `LRESULT(0)` (answered through the return value) |
+| `TabDroppedToSplit` | `{ from_pane, tab_index, screen_pt }` | Send | A tab was released at the right edge of the list (the drop target for splitting into two panes) (#1497). The parent judges the drop target again, creates the second pane and moves the tab there |
+| `TabMenuCommand` | `{ pane_index, tab_index, action }` | Send | An operation chosen in the tab's context menu (#1734) that **targets the tab that was clicked**. `WM_COMMAND` can carry only an id, hence this dedicated message. It is sent by the main window itself, after it has closed the popup and released its borrow |
+| `ShowPopupMenu` | `PopupMenuKind` | Post | A popup that cannot be opened directly from the command route (which holds `&mut WindowState`) (#1725). It is posted to cut the borrow |
+| `ShowModalDialog` | `ModalDialogKind` | Post | A modal dialog requested while `WindowState` is borrowed (#1940). It is posted for the same reason as `ShowPopupMenu` |
+| `NotifyUser` | `UserNotification` | Post | A notification that came to be shown while a borrow was held (#1957). Only callers that do not use the return value come here (the notification appears one message later) |
+| `RequestAttention` | `AttentionReason` | Post | Calls for attention (#2669). Flashes the taskbar according to the settings and restores the window from minimized. It is posted from transitions on the UI thread and from jobs on worker threads that are waiting for input |
+| `CheckFinishAction` | — | Post | The jobs of all windows have settled, so review the reservation of the on-completion action (#1460). The judgment is made once more at the delivery destination |
+| `AdvanceCommandSequence` | — | Post | Review the sequence of built-in commands (#1536) and, if the current step has settled, advance to the next. The point at which it is known to have settled is in the middle of other processing, so it is posted rather than called on the spot |
+| `RunUserCommandAlias` | `{ alias }` | Post | Runs a user command from a mouse gesture or a double click (#1344 / #1409). It carries the alias resolved at the time of posting (carrying a slot could launch a different external process if the settings are rebuilt) |
+| `CascadeDestListing` | `{ key }` | Post | A request to list the child folders for a submenu of the cascading destination menu (#1359). What is posted is the popup's receiving box, and the result returns to the box from `TreeExpandComplete` (`ExpansionTarget::CascadeDestMenu`) |
 
-> 認証系はサービス種別を `ServiceType` ペイロードで表現し、ログイン成功/失敗・トークン更新成功/失敗の
-> 4 バリアントへ集約している（#687）。受信側はサービス種別で処理を振り分け、タイマー ID・クリア対象 FS・
-> ログイン成功時のツリー展開/ナビゲーションを導出する。ODB（OneDrive for Business）のログインは
-> SharePoint と同一テナントの共有 `AuthService` を用いるため `LoginSuccess(OneDriveBusiness)` は流れず、
-> `LoginSuccess(SharePoint)` が SP と ODB の両方を有効化する。トークンリフレッシュのみ
-> `ServiceType::OneDriveBusiness` が独立タイマーで動く（#612）。
+> Authentication expresses the service kind with the `ServiceType` payload and is consolidated into four variants:
+> sign-in success / failure and token refresh success / failure (#687). The receiver dispatches on the service kind and derives
+> the timer ID, the file system to clear, and the tree expansion / navigation upon sign-in success. The sign-in to ODB (OneDrive for Business)
+> uses the `AuthService` shared with SharePoint in the same tenant, so `LoginSuccess(OneDriveBusiness)` does not flow, and
+> `LoginSuccess(SharePoint)` enables both SP and ODB. Only the token refresh of
+> `ServiceType::OneDriveBusiness` runs on an independent timer (#612).
 
-### 独立メッセージ（集約対象外）
+### Independent message (outside the consolidation)
 
-`AuthWaitDialog` は自前のモーダルウィンドウを持ち、`WM_APP_DISPATCH` とは別系統の
-`WM_APP_AUTHORIZATION_COMPLETE`（= `WM_APP + 99`）で認証完了を受け取る。宛先ウィンドウが
-メインウィンドウではないため集約対象外。定義:
+`AuthWaitDialog` has its own modal window and receives the completion of authentication with
+`WM_APP_AUTHORIZATION_COMPLETE` (= `WM_APP + 99`), which is on a separate line from `WM_APP_DISPATCH`. Because the destination window is
+not the main window, it is outside the consolidation. Definition:
 [`src/presentation/dialogs/auth_dialog.rs`](../../../src/presentation/dialogs/auth_dialog.rs)
 
 ---
 
-## フロー詳細
+## Flow details
 
-### 1. ファイル操作（コピー・移動・削除など）
+### 1. File operations (copy, move, delete, etc.)
 
 ```mermaid
 sequenceDiagram
-    participant UI as UIスレッド
-    participant FS as JobManager<br/>ワーカースレッド
+    participant UI as UI thread
+    participant FS as JobManager<br/>worker thread
     participant Notifier as FileOperationWindowsNotifier
 
-    UI->>FS: request_copy_items() / request_delete_items() など<br/>（Exclusive=channel / Concurrent=spawn）
-    loop ファイルごと
+    UI->>FS: request_copy_items() / request_delete_items(), etc.<br/>(Exclusive=channel / Concurrent=spawn)
+    loop for each file
         FS->>Notifier: notify_progress(JobId, ProgressInfo)
         Notifier-->>UI: post_app_message(AppMessage::FileOpProgress(ProgressPayload{JobId, info}))
-        UI->>UI: FileOperationController::handle_file_op_progress()<br/>→ JobId でダイアログを振り分け → set_progress()
+        UI->>UI: FileOperationController::handle_file_op_progress()<br/>→ dispatch the dialog by JobId → set_progress()
     end
     FS->>Notifier: notify_complete(JobId, op_type, result, transfer_undo)
     Notifier-->>UI: post_app_message(AppMessage::FileOpComplete(CompletePayload{JobId, op_type, result, transfer_undo}))
-    UI->>UI: FileOperationController::handle_file_op_complete()<br/>→ 当該ジョブのダイアログを閉じる<br/>→ 全ペーンをリフレッシュ
+    UI->>UI: FileOperationController::handle_file_op_complete()<br/>→ close the dialog of that job<br/>→ refresh all panes
 ```
 
-- **注意:** 結果データを専用バリアントで運ぶジョブ（`ListDirectoryJob` / `TreeExpansionJob` /
+- **Note:** Jobs that carry their result data in a dedicated variant (`ListDirectoryJob` / `TreeExpansionJob` /
   `RoleResolveJob` / `SortJob` / `MetadataScanJob` / `PreviewJob` / `InfoMetadataJob` /
-  `ShortcutResolveJob` / `DuplicateNameResolveJob` / `FolderSizeJob`）も
-  `run_job` が必ず `notify_complete` を呼ぶため `FileOpComplete` は届くが、
-  `handle_file_op_complete` は `op_type` を見て早期 return する。進捗ダイアログにも processing
-  カウントにも全ペイン再列挙にも載せない（載せると再列挙 → 読み取り系ジョブ再投入 → 完了 →
-  再列挙の無限ループになる。ループにならなくても、背景ソートは完了ごとに全ペイン再列挙を招き、
-  重いソートを UI スレッドから外した #540 の意図をその再列挙が相殺する ← #1098）。
-- **どちら扱いかの正典**は `file_op::CompletionRoute`（3 値。`Dedicated` = 早期 return /
-  `Generic` = 汎用完了経路 / `GenericNoRefresh` = 汎用完了経路に載せるが再列挙だけしない——
-  何も変えないジョブ向け）で、`define_file_ops!` が `op_type` 定数と同じ入力から宣言する
-  （[`src/application/job_manager.rs`](../../../src/application/job_manager.rs)）。受信側は
-  `completion_route(op_type)` を見るだけで列挙を持たないため、新しいジョブを足したときの
-  載せ忘れ（#1098 で `SORT` が落ちた穴）が起きない。同じ Concurrent レーンでも
-  `ApplyViewPropsJob` / `SyncScanJob` は `Generic` で、進捗ダイアログとそのキャンセルを使う。
-- **`FolderSizeJob`（#39）だけは専用バリアントが完了時以外にも飛ぶ。**
-  `AppMessage::FolderSizeUpdate` は走査中の途中経過（`FolderSizePhase::Running`、100ms で間引く）・
-  完了（`Finished`）・中断（`Cancelled`）の 3 局面を同じバリアントで運び、受信側
-  （`FolderSizeController::handle_update`）は in-flight の `JobId` と一致するものだけ採用する。
-  進捗ダイアログを使わないため、キャンセルはダイアログのボタンではなく移動・再要求が起こす。
+  `ShortcutResolveJob` / `DuplicateNameResolveJob` / `FolderSizeJob`) also
+  deliver `FileOpComplete`, because `run_job` always calls `notify_complete`, but
+  `handle_file_op_complete` looks at `op_type` and returns early. They are put on neither the progress dialog, nor the processing
+  count, nor the re-listing of all panes (doing so would make an infinite loop of re-listing → resubmitting read-type jobs → completion →
+  re-listing. Even if it did not loop, a background sort would trigger a re-listing of all panes on every completion, and that re-listing would cancel out the intent of #540,
+  which took the heavy sort off the UI thread ← #1098).
+- **The authority on which treatment applies** is `file_op::CompletionRoute` (three values: `Dedicated` = early return /
+  `Generic` = the generic completion route / `GenericNoRefresh` = put on the generic completion route but without the re-listing—
+  for jobs that change nothing), which `define_file_ops!` declares from the same input as the `op_type` constants
+  ([`src/application/job_manager.rs`](../../../src/application/job_manager.rs)). The receiver only
+  looks at `completion_route(op_type)` and holds no enumeration of its own, so forgetting to register a newly added job
+  (the hole through which `SORT` fell out in #1098) cannot happen. Even on the same Concurrent lane,
+  `ApplyViewPropsJob` / `SyncScanJob` are `Generic` and use the progress dialog and its cancellation.
+- **Only `FolderSizeJob` (#39) sends its dedicated variant at times other than completion.**
+  `AppMessage::FolderSizeUpdate` carries three phases in the same variant: progress during the scan (`FolderSizePhase::Running`, throttled to 100 ms),
+  completion (`Finished`) and abort (`Cancelled`), and the receiver
+  (`FolderSizeController::handle_update`) adopts only the one that matches the in-flight `JobId`.
+  Because no progress dialog is used, cancellation is caused not by a dialog button but by navigating away or requesting again.
 
-- **関連ファイル:**
-  - ディスパッチ: [`src/presentation/command_handler/file_ops.rs`](../../../src/presentation/command_handler/file_ops.rs)
-  - ワーカー: [`src/application/job_manager.rs`](../../../src/application/job_manager.rs) / ジョブ定義 [`src/application/job_manager/jobs.rs`](../../../src/application/job_manager/jobs.rs)
-  - 通知: [`src/presentation/windows/file_operation_notifier.rs`](../../../src/presentation/windows/file_operation_notifier.rs)
-  - 受信: [`src/presentation/windows/window_state/file_operation_controller.rs`](../../../src/presentation/windows/window_state/file_operation_controller.rs)
+- **Related files:**
+  - Dispatch: [`src/presentation/command_handler/file_ops.rs`](../../../src/presentation/command_handler/file_ops.rs)
+  - Worker: [`src/application/job_manager.rs`](../../../src/application/job_manager.rs) / job definitions [`src/application/job_manager/jobs.rs`](../../../src/application/job_manager/jobs.rs)
+  - Notification: [`src/presentation/windows/file_operation_notifier.rs`](../../../src/presentation/windows/file_operation_notifier.rs)
+  - Receipt: [`src/presentation/windows/window_state/file_operation_controller.rs`](../../../src/presentation/windows/window_state/file_operation_controller.rs)
 
-- **キャンセル:** 進捗ダイアログのキャンセルボタンが `AppMessage::FileOpCancel { job_id }` を
-  `post_app_message` すると、`FileOperationController::handle_file_op_cancel()` → `JobManager::request_cancel(JobId)`
-  が当該ジョブのキャンセルトークンをセットし、実行中／キュー待機中のジョブが中断する。
+- **Cancel:** When the cancel button of the progress dialog calls `post_app_message` with `AppMessage::FileOpCancel { job_id }`,
+  `FileOperationController::handle_file_op_cancel()` → `JobManager::request_cancel(JobId)`
+  sets the cancel token of that job, and the running / queued job is aborted.
 
 ---
 
-### 2. 子フォルダー 1 階層の非同期読み込み（ツリー展開 / パンくずのフライアウト）
+### 2. Asynchronous loading of one level of child folders (tree expansion / breadcrumb flyout)
 
 ```mermaid
 sequenceDiagram
-    participant UI as UIスレッド
-    participant JM as JobManager<br/>Concurrent レーン
+    participant UI as UI thread
+    participant JM as JobManager<br/>Concurrent lane
 
-    UI->>UI: ItemListView の ILVN_EXPAND_NEEDED 通知受信<br/>または パンくずのシェブロン押下（#825）
-    UI->>JM: request_tree_expansion(target)<br/>TreeExpansionJob を投入（同一宛先の先行ジョブは request_cancel）
-    JM->>JM: fs.list_directory() でディレクトリスキャン
+    UI->>UI: Receive the ILVN_EXPAND_NEEDED notification of ItemListView<br/>or the breadcrumb chevron is pressed (#825)
+    UI->>JM: request_tree_expansion(target)<br/>Submit a TreeExpansionJob (an earlier job for the same destination gets request_cancel)
+    JM->>JM: Scan the directory with fs.list_directory()
     JM-->>UI: post_app_message(AppMessage::TreeExpandComplete(TreeExpansionCompletion))
-    UI->>UI: target で宛先を振り分け → JobId 照合で古い completion を破棄<br/>→ TreeNode: TreeController が子要素を挿入 → sync_tree_with_current_path() でリトライ（必要時）<br/>→ BreadcrumbFlyout: OmnibarController がフライアウトを開く<br/>→ PreviewSibling（#1408）/ PathCompletion（#1377）/ DialogPathCompletion（#2317）/ CascadeDestMenu（#1359）: それぞれの持ち主が結果を消費する
+    UI->>UI: Dispatch the destination by target → discard a stale completion by matching the JobId<br/>→ TreeNode: TreeController inserts the children → retry with sync_tree_with_current_path() (when needed)<br/>→ BreadcrumbFlyout: OmnibarController opens the flyout<br/>→ PreviewSibling (#1408) / PathCompletion (#1377) / DialogPathCompletion (#2317) / CascadeDestMenu (#1359): each owner consumes the result
 ```
 
-- **関連ファイル:**
-  - `ILVN_EXPAND_NEEDED` の受信: [`src/presentation/windows/treeview_notify_handler.rs`](../../../src/presentation/windows/treeview_notify_handler.rs)
-  - ディスパッチ・受信（ツリー）: [`src/presentation/windows/window_state/tree_controller.rs`](../../../src/presentation/windows/window_state/tree_controller.rs)
-  - ディスパッチ・受信（パンくず）: [`src/presentation/windows/window_state/omnibar_controller.rs`](../../../src/presentation/windows/window_state/omnibar_controller.rs)
-  - ジョブ投入・ジョブ定義: [`src/application/job_manager.rs`](../../../src/application/job_manager.rs) / [`src/application/job_manager/jobs.rs`](../../../src/application/job_manager/jobs.rs)
-  - 通知: [`src/presentation/windows/file_operation_notifier.rs`](../../../src/presentation/windows/file_operation_notifier.rs)
+- **Related files:**
+  - Receipt of `ILVN_EXPAND_NEEDED`: [`src/presentation/windows/treeview_notify_handler.rs`](../../../src/presentation/windows/treeview_notify_handler.rs)
+  - Dispatch and receipt (tree): [`src/presentation/windows/window_state/tree_controller.rs`](../../../src/presentation/windows/window_state/tree_controller.rs)
+  - Dispatch and receipt (breadcrumb): [`src/presentation/windows/window_state/omnibar_controller.rs`](../../../src/presentation/windows/window_state/omnibar_controller.rs)
+  - Job submission and job definitions: [`src/application/job_manager.rs`](../../../src/application/job_manager.rs) / [`src/application/job_manager/jobs.rs`](../../../src/application/job_manager/jobs.rs)
+  - Notification: [`src/presentation/windows/file_operation_notifier.rs`](../../../src/presentation/windows/file_operation_notifier.rs)
 
-- **注意:** ペイロードは `AppMessage` バリアントへ内包され、受信側 `from_lparam` が所有権を回収する。
-- **注意:** `TreeExpansionJob` は同期 I/O 中は止められず、キャンセル後も `OperationCancelled` の
-  completion を送る。受信側は `in_flight_expansions` の `JobId` と一致しない completion を捨てる
-  （捨てないと空 Vec で子要素が消える）。フライアウト側も同じく `JobId` で照合し、さらに**投入時の
-  対象パスが今も同じセグメントに載っているか**を確かめる（取得中に別の場所へ移れるため）。
-- **注意:** 宛先は `ExpansionTarget`（`TreeNode(isize)` / `BreadcrumbFlyout` / `PreviewSibling`（#1408） /
-  `PathCompletion`（#1377） / `DialogPathCompletion`（#2317） / `CascadeDestMenu`（#1359）の 6 種）という**型**で区別する。番兵値
-  （負のノードハンドル等）で兼用すると、値の意味が送信側と受信側の暗黙の取り決めになる。
+- **Note:** The payload is carried inside an `AppMessage` variant, and the receiver `from_lparam` takes the ownership back.
+- **Note:** A `TreeExpansionJob` cannot be stopped during synchronous I/O and sends a
+  completion of `OperationCancelled` even after cancellation. The receiver discards a completion that does not match the `JobId` in `in_flight_expansions`
+  (if it did not, the children would vanish with an empty Vec). The flyout side also matches by `JobId` and, in addition, checks **whether
+  the target path at the time of submission is still on the same segment** (because the user can move elsewhere while the fetch is in progress).
+- **Note:** The destination is distinguished by a **type**, `ExpansionTarget` (6 kinds: `TreeNode(isize)` / `BreadcrumbFlyout` / `PreviewSibling` (#1408) /
+  `PathCompletion` (#1377) / `DialogPathCompletion` (#2317) / `CascadeDestMenu` (#1359)). If a sentinel value
+  (a negative node handle, etc.) were reused for this, the meaning of the value would become an implicit agreement between sender and receiver.
 
 ---
 
-### 3. 認証ログイン（SharePoint / OneDrive / Google Drive / Dropbox / Box）
+### 3. Authentication sign-in (SharePoint / OneDrive / Google Drive / Dropbox / Box)
 
 ```mermaid
 sequenceDiagram
-    participant UI as UIスレッド
-    participant OA as 外側スレッド<br/>（AuthenticationOrchestrator）
-    participant IA as 内側スレッド<br/>（AuthService::start_login）
-    participant DLG as AuthWaitDialog<br/>（独自ウィンドウ）
+    participant UI as UI thread
+    participant OA as Outer thread<br/>(AuthenticationOrchestrator)
+    participant IA as Inner thread<br/>(AuthService::start_login)
+    participant DLG as AuthWaitDialog<br/>(own window)
 
     UI->>OA: std::thread::spawn()<br/>AuthenticationOrchestrator::run_login()
-    OA->>DLG: AuthWaitDialog::show()（ブロッキング）
-    OA->>IA: show() のコールバック内で std::thread::spawn()<br/>AuthService::start_login()
-    IA->>IA: OAuthフロー（ブラウザー起動・コールバック待機）
-    IA-->>DLG: PostMessageW(WM_APP_AUTHORIZATION_COMPLETE)  %% 集約対象外の独立メッセージ
-    DLG->>DLG: ダイアログを閉じる
-    alt ダイアログ完了（成功）
-        OA->>OA: thread::join() で結果を受け取る
+    OA->>DLG: AuthWaitDialog::show() (blocking)
+    OA->>IA: std::thread::spawn() inside the callback of show()<br/>AuthService::start_login()
+    IA->>IA: OAuth flow (launch the browser, wait for the callback)
+    IA-->>DLG: PostMessageW(WM_APP_AUTHORIZATION_COMPLETE)  %% independent message outside the consolidation
+    DLG->>DLG: Close the dialog
+    alt Dialog completed (success)
+        OA->>OA: Receive the result with thread::join()
         OA-->>UI: post_app_message(AppMessage::LoginSuccess(service))
-        UI->>UI: FS初期化・タイマー開始（SetTimer）<br/>→ LayoutController::restore_active_pane_focus()
-    else ダイアログ完了（失敗）
-        OA->>OA: thread::join() で結果を受け取る
+        UI->>UI: Initialize the FS, start the timer (SetTimer)<br/>→ LayoutController::restore_active_pane_focus()
+    else Dialog completed (failure)
+        OA->>OA: Receive the result with thread::join()
         OA-->>UI: post_app_message(AppMessage::LoginError(service, err))
-        UI->>UI: notify_user()（AppMessage::NotifyUser を配送）<br/>→ LayoutController::restore_active_pane_focus()
-    else キャンセル / タイムアウト
+        UI->>UI: notify_user() (delivers AppMessage::NotifyUser)<br/>→ LayoutController::restore_active_pane_focus()
+    else Canceled / timed out
         OA-->>UI: post_app_message(AppMessage::AuthDialogClosed)
         UI->>UI: LayoutController::restore_active_pane_focus()
     end
 ```
 
-- **注意:** `AuthDialogClosed` はキャンセル / タイムアウト時のみ流れる。成功・失敗時のフォーカス復帰は
-  各ログイン成功ハンドラーと `on_login_error` が直接行う。
+- **Note:** `AuthDialogClosed` flows only on cancel / timeout. The focus restoration on success or failure is done directly by
+  each sign-in success handler and by `on_login_error`.
 
-- **関連ファイル:**
-  - オーケストレーター: [`src/presentation/command_handler/auth_orchestrator.rs`](../../../src/presentation/command_handler/auth_orchestrator.rs)
-  - 認証サービス: [`src/application/auth_service.rs`](../../../src/application/auth_service.rs)
-  - 受信: [`src/presentation/windows/main_window/app_messages.rs`](../../../src/presentation/windows/main_window/app_messages.rs)
+- **Related files:**
+  - Orchestrator: [`src/presentation/command_handler/auth_orchestrator.rs`](../../../src/presentation/command_handler/auth_orchestrator.rs)
+  - Authentication service: [`src/application/auth_service.rs`](../../../src/application/auth_service.rs)
+  - Receipt: [`src/presentation/windows/main_window/app_messages.rs`](../../../src/presentation/windows/main_window/app_messages.rs)
 
 ---
 
-### 4. トークンリフレッシュ（バックグラウンド定期更新）
+### 4. Token refresh (periodic background update)
 
 ```mermaid
 sequenceDiagram
     participant Timer as WM_TIMER
-    participant UI as UIスレッド
-    participant T as リフレッシュスレッド
+    participant UI as UI thread
+    participant T as Refresh thread
 
-    Timer->>UI: WM_TIMER（定期発火）
+    Timer->>UI: WM_TIMER (periodic tick)
     UI->>T: std::thread::spawn()<br/>AuthService::try_background_refresh()
-    T->>T: トークン有効期限チェック・リフレッシュ
-    alt 成功
+    T->>T: Check the token expiry and refresh
+    alt Success
         T-->>UI: post_app_message(AppMessage::TokenRefreshed(service))
         UI->>UI: StatusUiController::update_status_bar()
-    else 失敗
+    else Failure
         T-->>UI: post_app_message(AppMessage::TokenRefreshFailed(service, err))
-        UI->>UI: handle_token_refresh_failed()<br/>→ clear_service_fs()（FS ハンドルを None に）<br/>→ KillTimer()<br/>→ StatusUiController::update_status_bar()
-    else リフレッシュ不要
-        T->>T: （何もしない）
+        UI->>UI: handle_token_refresh_failed()<br/>→ clear_service_fs() (set the FS handle to None)<br/>→ KillTimer()<br/>→ StatusUiController::update_status_bar()
+    else No refresh needed
+        T->>T: (do nothing)
     end
 ```
 
-- **関連ファイル:**
-  - タイマーハンドラー: [`src/presentation/windows/main_window.rs`](../../../src/presentation/windows/main_window.rs)
-  - 受信: [`src/presentation/windows/main_window/app_messages.rs`](../../../src/presentation/windows/main_window/app_messages.rs)
+- **Related files:**
+  - Timer handler: [`src/presentation/windows/main_window.rs`](../../../src/presentation/windows/main_window.rs)
+  - Receipt: [`src/presentation/windows/main_window/app_messages.rs`](../../../src/presentation/windows/main_window/app_messages.rs)
 
 ---
 
-## ウィンドウプロシージャのメッセージ処理構造
+## Message handling structure of the window procedure
 
-`MainWindow::wnd_proc()` は4つのハンドラーモジュールを順番に呼び出す。  
-各モジュールは `Option<LRESULT>` を返し、`Some` の場合は以降のモジュールをスキップする。
-どれも受け持たなかったメッセージは、`wnd_proc` 自身の `match` が受ける。
+`MainWindow::wnd_proc()` calls four handler modules in order.  
+Each module returns an `Option<LRESULT>`, and on `Some` the subsequent modules are skipped.
+A message that none of them handles is received by the `match` of `wnd_proc` itself.
 
 ```
 wnd_proc()
-  ├── lifecycle::handle()    WM_CREATE, WM_DESTROY, WM_CLOSE など
-  ├── input::handle()        マウス操作, WM_CONTEXTMENU, WM_APPCOMMAND
-  ├── layout::handle()       WM_SIZE, WM_PAINT など
-  ├── app_messages::handle() WM_APP_DISPATCH（from_lparam で回収 → 単一 match で全 AppMessage を分岐）
-  └── wnd_proc の match      WM_COMMAND（→ CommandHandler::handle）, WM_DRAWITEM など
+  ├── lifecycle::handle()    WM_CREATE, WM_DESTROY, WM_CLOSE, etc.
+  ├── input::handle()        mouse operations, WM_CONTEXTMENU, WM_APPCOMMAND
+  ├── layout::handle()       WM_SIZE, WM_PAINT, etc.
+  ├── app_messages::handle() WM_APP_DISPATCH (reclaim with from_lparam → dispatch every AppMessage in a single match)
+  └── the match of wnd_proc  WM_COMMAND (→ CommandHandler::handle), WM_DRAWITEM, etc.
 ```
 
-**参照:** [`src/presentation/windows/main_window/app_messages.rs`](../../../src/presentation/windows/main_window/app_messages.rs)
+**See:** [`src/presentation/windows/main_window/app_messages.rs`](../../../src/presentation/windows/main_window/app_messages.rs)
 
-### 自窓へ同期メッセージを送らない（#1896）
+### Do not send a synchronous message to your own window (#1896)
 
-上のどの腕も、`GWLP_USERDATA` の生ポインタから `&mut WindowState` を作る。したがって
-**`WindowState` を借用している側が自窓へ `SendMessageW` を送ると、送信中は同じオブジェクトへの
-排他参照が 2 本生きる**（Rust 上は未定義動作）。同期送信なので、`PostMessageW` のように
-「呼び出し元の借用が閉じてから届く」ことも無い。
+Every arm above builds a `&mut WindowState` from the raw pointer in `GWLP_USERDATA`. Therefore,
+**if the side that is borrowing `WindowState` sends `SendMessageW` to its own window, two
+exclusive references to the same object are alive during the send** (undefined behavior in Rust). Because the send is synchronous,
+it also lacks what `PostMessageW` has, namely that "the message arrives after the caller's borrow has closed".
 
-呼び出し元は既に `&mut WindowState` を持っているのだから、**受け側の本体を直に呼ぶ**。
+Since the caller already holds a `&mut WindowState`, it should **call the receiving body directly**.
 
-| やりたいこと | 送っていたもの | 代わりに呼ぶもの |
+| What you want to do | What was sent | What to call instead |
 | --- | --- | --- |
-| コマンドのディスパッチへ合流させる | `WM_COMMAND` | `CommandHandler::handle(window, state, WPARAM(id), LPARAM(0))` |
-| レイアウトを引き直す | `WM_SIZE` | `LayoutController::relayout(state, window)`（実寸は `GetClientRect`）／`LayoutController::apply_size(state, window, w, h)` |
+| Join the command dispatch | `WM_COMMAND` | `CommandHandler::handle(window, state, WPARAM(id), LPARAM(0))` |
+| Redo the layout | `WM_SIZE` | `LayoutController::relayout(state, window)` (the actual size comes from `GetClientRect`) / `LayoutController::apply_size(state, window, w, h)` |
 
-`WM_COMMAND` を扱うのは `wnd_proc` の `match`、`WM_SIZE` は `layout::handle` の 1 腕だけで、
-どちらも `DefWindowProc` へ落とさない。つまり直呼びと送信は実行内容も順序も等価で、
-`PostMessageW` 化のように「実行が遅延して直後の `InvalidateRect` やフォーカス復帰と順序が
-入れ替わる」問題も起きない。
+`WM_COMMAND` is handled only by the `match` of `wnd_proc`, and `WM_SIZE` only by one arm of `layout::handle`;
+neither falls through to `DefWindowProc`. A direct call and a send are therefore equivalent in what runs and in the order, and
+the problem that arises when converting to `PostMessageW`—"execution is delayed and its order swaps with the
+`InvalidateRect` or the focus restoration right after it"—does not occur either.
 
-借用の外から回す経路（ポップアップが閉じた後の `popup_host::forward_as_command`、子ウィンドウが
-親へ通知する `toolbar::perform` など）は別で、そこには渡せる `&mut WindowState` がもう無いので
-`WM_COMMAND` を送るのが正しい。
+Routes that run from outside a borrow (`popup_host::forward_as_command` after a popup has closed, `toolbar::perform`,
+by which a child window notifies its parent, and so on) are different: there is no `&mut WindowState` left to pass there, so
+sending `WM_COMMAND` is correct.
 
-> **門番**: `tests/self_send_reentrancy_test.rs` が、`WM_COMMAND` / `WM_SIZE` を同期送信する関数から
-> **呼び出しを遡った推移閉包**に `WindowState` を借用で受け取る関数が無いことを走査で固定している。
-> 1 段だけの検査では、`HWND` しか取らないヘルパー越しに送る形（上の 2 つがまさにそれ）を
-> 判別できない。同じ族が 3 本あり、走査器は `tests/common/fn_scan.rs` で共有する
-> （違うのは起点の作り方だけで、そこから先は `state_borrowers_reaching` に集めてある）:
+> **Gatekeeper**: `tests/self_send_reentrancy_test.rs` pins by scanning that, in the **transitive closure going back up the
+> call chain** from the functions that synchronously send `WM_COMMAND` / `WM_SIZE`, there is no function that receives `WindowState` by borrow.
+> A one-level check cannot distinguish a form that sends through a helper taking only an `HWND` (the two above are exactly that).
+> There are three tests of this family, and the scanner is shared in `tests/common/fn_scan.rs`
+> (only how the starting points are built differs; everything beyond that is gathered in `state_borrowers_reaching`):
 >
-> | 検査 | 再入させるもの |
+> | Check | What it guards against re-entering |
 > | --- | --- |
-> | `tests/self_send_reentrancy_test.rs` | 自窓への同期 `SendMessageW`（#1896） |
-> | `tests/popup_state_borrow_test.rs` | ポップアップのモーダルループ（#1725） |
-> | `tests/modal_dialog_borrow_test.rs` | ダイアログの `DialogHelper::run_modal_loop`（#1940 / #1942）と OS のモーダル `MessageBoxW` / `IFileDialog::Show`（#1957） |
+> | `tests/self_send_reentrancy_test.rs` | A synchronous `SendMessageW` to the own window (#1896) |
+> | `tests/popup_state_borrow_test.rs` | The modal loop of a popup (#1725) |
+> | `tests/modal_dialog_borrow_test.rs` | The dialog's `DialogHelper::run_modal_loop` (#1940 / #1942) and the OS modal `MessageBoxW` / `IFileDialog::Show` (#1957) |
 >
-> `MessageBoxW` と `IFileDialog::Show` は自前のループを回さないが、**OS の中で投函済みの
-> `AppMessage` を同じスレッドの `wnd_proc` へ配送する**ので同じ族になる（#1940 / #1942 で
-> 対象外にしていたのは危険が無いからではなく、確認ダイアログがほぼ全経路にあって数が桁違い
-> だったから）。直し方は 2 通り——**通知**（戻り値を使わない）は `AppMessage::NotifyUser` を
-> 投函するだけで済み（`ErrorPresenter::post_notify` / `post_message`）、代わりに通知が
-> 1 メッセージ遅れて出る。**確認**（`bool` が続きを駆動する）は #1942 と同じく、門番と承認の
-> 判断を投函の前に残し、ダイアログとその後始末だけを配送先へ移す。
+> `MessageBoxW` and `IFileDialog::Show` do not run a loop of their own, but **inside the OS they deliver the already-posted
+> `AppMessage`s to the `wnd_proc` of the same thread**, so they belong to the same family (they were excluded in #1940 / #1942 not
+> because they are free of danger but because confirmation dialogs exist on almost every route and their number was
+> an order of magnitude larger). There are two ways to fix it: for a **notification** (the return value is not used), just
+> post `AppMessage::NotifyUser` (`ErrorPresenter::post_notify` / `post_message`), at the price that the notification appears
+> one message later. For a **confirmation** (a `bool` drives what follows), as in #1942, leave the gatekeeping and the approval
+> decision before the post, and move only the dialog and its cleanup to the delivery destination.
 >
-> 走査器そのものの穴は「少なく拾う側」へ倒れて**赤くならない形で緩む**ので、変異で試した結果を
-> 各検査に固定してある（完全修飾パスの解決・`dispatch_commands!` の腕・スレッド境界・
-> 空白を含む可視性 `pub(in a::b)`）。**最後の 1 つは #1957 で見つかった実在の穴**で、
-> 転送の合流点 `submit_transfer_with_policy`（#1916）を含む 8 関数が 3 本すべての検査から
-> 丸ごと消えていた。
-> `DialogService` 越しに開くダイアログ（`state.services.dialog_service.show_xxx(…)`）は
-> トレイトオブジェクト越しで実装まで辿れないため、**実装（`dialogs/service.rs`）の側から
-> 「モーダルループへ届くメソッド名」を機械的に導いて**起点にする（#1942）。委譲だけのメソッド
-> （`show_rename_dialog` → `show_input_dialog`）を取りこぼさないよう不動点まで回すこと。
+> A hole in the scanner itself loosens in the direction of "picking up fewer" and **does not turn red**, so the results of trying it with mutations are
+> pinned in each check (resolution of fully qualified paths, the arms of `dispatch_commands!`, thread boundaries, and
+> visibility with whitespace, `pub(in a::b)`). **The last one was a real hole found in #1957**: eight functions,
+> including the merge point of forwarding `submit_transfer_with_policy` (#1916), had vanished entirely from all three checks.
+> For dialogs opened through `DialogService` (`state.services.dialog_service.show_xxx(…)`), the trait object
+> prevents following into the implementation, so **the "names of methods that reach a modal loop" are derived mechanically from the implementation side
+> (`dialogs/service.rs`)** and used as starting points (#1942). Run it to a fixed point so that methods that only delegate
+> (`show_rename_dialog` → `show_input_dialog`) are not missed.
 >
-> **UI スレッド以外からモーダルループを回す経路が 2 本ある**。走査器が `thread::spawn` の実引数を
-> 落とすのは取りこぼしではなく**この族の対象外だから**——`GetMessageW` は呼んだスレッドのキュー
-> しか回さないので UI スレッドの `wnd_proc` は再入せず、`WindowState` は `Send` でないため借用が
-> スレッドを越えない（上の `the_scanner_stops_at_thread_boundaries` はこの切り方を固定していて、
-> アンカーに使っているのが下の 1 本目）。
+> **There are two routes that run a modal loop from a thread other than the UI thread.** The scanner drops the actual arguments of `thread::spawn`, and that is not an oversight but
+> **because they are outside this family**—`GetMessageW` pumps only the queue of the thread that called it, so the `wnd_proc` of the UI thread is not re-entered, and
+> `WindowState` is not `Send`, so the borrow does not cross threads
+> (`the_scanner_stops_at_thread_boundaries` above pins this cut, and the anchor it uses is the first of the two below).
 >
-> | 経路 | 開くもの | 計測 |
+> | Route | What it opens | Measurement |
 > | --- | --- | --- |
-> | `command_handler/auth_orchestrator.rs` の `run_login` | `AuthWaitDialog` | 未計測 |
-> | [`Win32JobUiDelegate`](../../../src/presentation/windows/job_ui_delegate.rs) | 上書き確認・書庫の鍵 | #1958 で実機計測 |
+> | `run_login` in `command_handler/auth_orchestrator.rs` | `AuthWaitDialog` | Not measured |
+> | [`Win32JobUiDelegate`](../../../src/presentation/windows/job_ui_delegate.rs) | Overwrite confirmation, archive key | Measured in-app in #1958 |
 >
-> 別スレッドが所有する親を持つダイアログとしての振る舞い（`EnableWindow` の跨ぎ・入力キューの
-> 結合・親が先に壊れる経路・2 枚同時）は #1958 で 2 本目について測り、UI スレッドのモーダルと
-> 差が出ないことを確かめてある。測った内容は `job_ui_delegate.rs` の型ドキュメントに置いた。
-> なお、そこで見つかった「入れ子のモーダルの内側が閉じると主窓が再有効化される」（#1973）は
-> **スレッドと無関係**で、UI スレッド 1 本の入れ子でも起きた。#1973 で
-> [`dialogs/modal_parent.rs`](../../../src/presentation/dialogs/modal_parent.rs) が親ごとに
-> 「今その親を押さえているダイアログの集合」を持つ形へ直してある（数えないもの——OS の
-> `MessageBoxW` / `IFileDialog::Show`——はそちらの module doc に書いた）。
+> The behavior as a dialog whose owner belongs to another thread (the crossing of `EnableWindow`, the joining of input queues,
+> the route in which the owner is destroyed first, two dialogs at once) was measured for the second one in #1958, and it was confirmed that it
+> does not differ from a modal on the UI thread. What was measured is placed in the type documentation of `job_ui_delegate.rs`.
+> Note that the finding there, "the main window is re-enabled when the inside of a nested modal closes" (#1973), is
+> **unrelated to threads** and occurred with a nesting on the UI thread alone as well. In #1973,
+> [`dialogs/modal_parent.rs`](../../../src/presentation/dialogs/modal_parent.rs) was changed to hold, for each owner,
+> "the set of dialogs currently holding that owner" (what it does not count—the OS
+> `MessageBoxW` / `IFileDialog::Show`—is written in its module doc).
 
 ---
 
-## ポインタ転送によるデータ受け渡し
+## Data transfer by pointer
 
-`LPARAM`（`isize`）経由でヒープデータを転送する低レベルパターンは、#685 で
-[`app_message.rs`](../../../src/presentation/windows/main_window/app_message.rs) の送受信ヘルパーへ集約された。
-呼び出し側は生ポインタを直接扱わず、`AppMessage` 値を渡すだけでよい。
+The low-level pattern of transferring heap data through `LPARAM` (`isize`) was consolidated in #685 into the send/receive helpers of
+[`app_message.rs`](../../../src/presentation/windows/main_window/app_message.rs).
+Callers do not handle raw pointers directly; they only pass an `AppMessage` value.
 
 ```rust
-// 送信側（バックグラウンドスレッド）: Box 化とポインタ転送はヘルパー内部で行われる
-post_app_message(hwnd, AppMessage::FileOpProgress(payload));  // PostMessageW（非同期）
-// send_app_message(hwnd, AppMessage::KeyEvent { vkey });     // SendMessageW（同期）
+// Sender (background thread): boxing and pointer transfer happen inside the helper
+post_app_message(hwnd, AppMessage::FileOpProgress(payload));  // PostMessageW (asynchronous)
+// send_app_message(hwnd, AppMessage::KeyEvent { vkey });     // SendMessageW (synchronous)
 
-// ヘルパー内部（送信）
-let ptr = Box::into_raw(Box::new(msg));  // 所有権を手放す
+// Inside the helper (sending)
+let ptr = Box::into_raw(Box::new(msg));  // give up the ownership
 PostMessageW(Some(hwnd), WM_APP_DISPATCH, WPARAM(0), LPARAM(ptr as isize));
-// 投函失敗時のみ Box::from_raw で自己回収しリークを防ぐ
+// Only when the post fails, reclaim with Box::from_raw by itself to prevent a leak
 
-// 受信側（UIスレッド, app_messages::handle 冒頭で 1 回だけ）
-let app_msg = unsafe { from_lparam(lparam) };  // *Box::from_raw で所有権を回収
-match app_msg { /* バリアントごとに分岐 */ }
+// Receiver (UI thread, exactly once at the top of app_messages::handle)
+let app_msg = unsafe { from_lparam(lparam) };  // take the ownership back with *Box::from_raw
+match app_msg { /* dispatch per variant */ }
 ```
 
-`Box::into_raw()`（送信ヘルパー）と `Box::from_raw()`（`from_lparam`）が搬送 1 件につき必ずペアに
-なることで、メモリリークとダブルフリーを防ぐ。搬送物が単一型 `Box<AppMessage>` に揃うため、
-この回収は monomorphic な 1 経路で完結する。
+Because `Box::into_raw()` (the send helper) and `Box::from_raw()` (`from_lparam`) always form a pair for each
+transported item, memory leaks and double frees are prevented. Because what is carried is always the single type `Box<AppMessage>`,
+this reclaim completes in one monomorphic route.
 
 ---
 
-## キーボードイベントの中継
+## Relaying keyboard events
 
-キーイベントのメインウィンドウへの中継には `SendMessageW`（同期）を使う。  
-`PostMessageW` と異なり、ハンドラーの処理が完了してから呼び出し元に戻る。
+`SendMessageW` (synchronous) is used to relay key events to the main window.  
+Unlike `PostMessageW`, it returns to the caller only after the handler has finished processing.
 
-中継の起点は `KeyEventFilter` で、低レベルキーボードフックではなく**メッセージループ内のフィルター**
-（`GetMessageW` → `process_keydown()` → `TranslateMessage` / `DispatchMessageW`）として動く。
-`true` を返したメッセージはディスパッチせず消費する。
+The starting point of the relay is `KeyEventFilter`, which works not as a low-level keyboard hook but as a **filter inside the message loop**
+(`GetMessageW` → `process_keydown()` → `TranslateMessage` / `DispatchMessageW`).
+A message for which it returns `true` is consumed without being dispatched.
 
 ```
-メッセージループ（ui_thread.rs の run_message_loop, #798）
+Message loop (run_message_loop in ui_thread.rs, #798)
   └── KeyEventFilter::process_keydown(&MSG)
-        ├── 自身が処理（Alt 束縛の横取り、#1037）
+        ├── handles it itself (intercepting Alt bindings, #1037)
         ├── GlobalKeyHandler::handle()
-        └── per-control ハンドラー（ListView / TreeView / AddressBar /
-              FilterInput / CommandInput / Preview / PreviewFind。determine_active_control で選択）
+        └── per-control handlers (ListView / TreeView / AddressBar /
+              FilterInput / CommandInput / Preview / PreviewFind. Chosen by determine_active_control)
                     │
                     └── send_key_event_via(provider, hwnd, vkey)
                           └── SendMessageW(hwnd, WM_APP_DISPATCH, …, Box<AppMessage::KeyEvent { vkey }>)
                                 └── app_messages::handle() → KeyboardHandler::handle_app_key_event()
 ```
 
-プレビュー（`Preview` / `PreviewFind`、#1362）のレーンだけは主窓へ `KeyEvent` を送らない。
-`keyboard/handlers/preview.rs` がプレビューホストへ `NFPV_*` メッセージ（本文内検索・矩形選択・
-詳細タブのチップ操作など）を送り、`WM_COMMAND` で主窓へ行くのは矩形のコピーだけ。検索の入力欄
-（`PreviewFind`）はテキストを打つ場所なので `GlobalKeyHandler` より手前で処理する。
+Only the preview lane (`Preview` / `PreviewFind`, #1362) does not send `KeyEvent` to the main window.
+`keyboard/handlers/preview.rs` sends `NFPV_*` messages to the preview host (search within the body, rectangular selection,
+chip operations in the Details tab, and so on), and only the copy of the rectangle goes to the main window with `WM_COMMAND`. The search input field
+(`PreviewFind`) is a place where text is typed, so it is handled before `GlobalKeyHandler`.
 
-`send_key_event_via` は `KeyboardStateProvider` 抽象経由で送るため、テスト時はモックの
-`send_message` が送信を記録できる。子ウィンドウ起点の同期メッセージ（`CloseTab` / `TabSelected` / `TabSplitHover` /
+`send_key_event_via` sends through the `KeyboardStateProvider` abstraction, so in tests the mock's
+`send_message` can record the send. Synchronous messages that originate in a child window (`CloseTab` / `TabSelected` / `TabSplitHover` /
 `ShowCommandOverflow` / `BreadcrumbSegmentClicked` / `BreadcrumbEditRequested` /
-`DialogPathCompletion` ほか。一覧は上表の送信が `Send` の行）は
-[`send_app_message`] を直接使う（`BreadcrumbFlyoutRequested` と
-`BreadcrumbContextMenuRequested` だけは上表のとおり投函）。
+`DialogPathCompletion`, and others; see the rows whose send is `Send` in the table above) use
+[`send_app_message`] directly (only `BreadcrumbFlyoutRequested` and
+`BreadcrumbContextMenuRequested` are posted, as the table above says).
 
-**参照:** [`src/presentation/key_event_filter.rs`](../../../src/presentation/key_event_filter.rs) /
+**See:** [`src/presentation/key_event_filter.rs`](../../../src/presentation/key_event_filter.rs) /
 [`src/presentation/keyboard/handlers/global.rs`](../../../src/presentation/keyboard/handlers/global.rs) /
 [`src/presentation/keyboard/handlers/preview.rs`](../../../src/presentation/keyboard/handlers/preview.rs)
 
