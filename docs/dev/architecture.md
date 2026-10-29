@@ -294,6 +294,7 @@ src/
 │   ├── config_repository.rs / config_migration.rs # Reading and writing config.toml, schema migration
 │   ├── tag_repository.rs          # Persistence of file tags (`tags.toml`)
 │   ├── tab_set_repository.rs      # Persistence of tab sets (`tab_sets.toml`)
+│   ├── json_file.rs               # Reading and writing the JSON stores (`known_hosts.json`, trusted certificates, connection profiles) without losing a corrupt original (#2875)
 │   ├── folder_size_cache_repository.rs # Reading and writing the persistent folder size cache (`folder_sizes.toml`)
 │   ├── settings_archive.rs        # Exporting / importing the whole settings (zip + manifest)
 │   ├── operation_log_repository.rs # Reading and writing the persistent operation log (`operation_log.jsonl`) and its writer thread (#1449)
@@ -746,6 +747,7 @@ For the details of the lanes, the list of `FileJob`s, and the condition for show
 | `single_instance.rs` (`single_instance/`)   | Single instance and named-pipe IPC (#487)                    |
 | `config_repository.rs` / `config_migration.rs` / `smb_connection_repository.rs` | Persistence of settings and SMB connection information. Versioning and migration of the settings schema: [`development/config_migration.md`](development/config_migration.md) |
 | `tab_set_repository.rs`                     | Persistence of tab sets (#1396) (`tab_sets.toml`). It holds no cache and reads on every operation |
+| `json_file.rs`                              | Shared reading and writing of the plain JSON stores (`known_hosts.json`, `*_trusted_certs.json`, `connections/*.json`) (#2875). Only a missing file counts as empty: an unparsable original is copied to `<name>.invalid` before the next write, a write is refused when the file cannot be read or the copy fails, and every write goes through a temporary file and a rename |
 | `device_eject.rs`                           | Resolves drive letter → the disk's device node → a removable node (the disk itself or up to its direct parent), and requests a safe removal with `CM_Request_Device_EjectW` (#1495). It classifies the kind of veto (`PNP_VETO_TYPE`) into a reason for the user. All of it is I/O that can block, and is for background threads only |
 | `folder_size_cache_repository.rs`           | Reading and writing the persistent folder size cache (#1415) (`folder_sizes.toml`). It can be rebuilt, so a broken original is not set aside and it starts empty |
 | `settings_archive.rs`                       | Exporting / importing the whole settings (`config.toml` / `tags.toml` / `tab_sets.toml`) (#1504). The zip + manifest form, validation, and atomic replacement: [`specs/operations/configuration.md`](specs/operations/configuration.md) |

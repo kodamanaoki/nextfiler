@@ -22,6 +22,7 @@ use crate::domain::error::AppError;
 use crate::domain::virtual_path::VirtualPath;
 use crate::infrastructure::cert_tofu::CertStatus;
 use crate::infrastructure::ftp_filesystem::FtpConnections;
+use crate::infrastructure::json_file::StoreLoadProblem;
 use crate::infrastructure::mega_filesystem::{LoginOutcome as MegaLoginOutcome, MegaConnections};
 use crate::infrastructure::s3_filesystem::S3Connections;
 use crate::infrastructure::seafile_filesystem::{LoginOutcome, SeafileConnections};
@@ -288,10 +289,13 @@ impl ConnectFlow {
                     HostKeyStatus::New => DialogHelper::confirm_yes_no(
                         parent,
                         &crate::fl!("sftp-tofu-title"),
-                        &crate::fl!(
-                            "sftp-tofu-unknown-host",
-                            host = result.host.clone(),
-                            fingerprint = captured.fingerprint.clone()
+                        &with_trust_store_notice(
+                            crate::fl!(
+                                "sftp-tofu-unknown-host",
+                                host = result.host.clone(),
+                                fingerprint = captured.fingerprint.clone()
+                            ),
+                            connections.known_hosts().load_problem().as_ref(),
                         ),
                     ),
                     HostKeyStatus::Mismatch { stored } => DialogHelper::confirm_yes_no(
@@ -398,10 +402,13 @@ impl ConnectFlow {
                         CertStatus::New => DialogHelper::confirm_yes_no(
                             parent,
                             &crate::fl!("ftp-tofu-title"),
-                            &crate::fl!(
-                                "ftp-tofu-unknown-cert",
-                                host = result.host.clone(),
-                                fingerprint = captured.fingerprint.clone()
+                            &with_trust_store_notice(
+                                crate::fl!(
+                                    "ftp-tofu-unknown-cert",
+                                    host = result.host.clone(),
+                                    fingerprint = captured.fingerprint.clone()
+                                ),
+                                connections.trusted_certs().load_problem().as_ref(),
                             ),
                         ),
                         CertStatus::Mismatch { stored } => DialogHelper::confirm_yes_no(
@@ -516,10 +523,13 @@ impl ConnectFlow {
                         CertStatus::New => DialogHelper::confirm_yes_no(
                             parent,
                             &crate::fl!("webdav-tofu-title"),
-                            &crate::fl!(
-                                "webdav-tofu-unknown-cert",
-                                host = result.host.clone(),
-                                fingerprint = captured.fingerprint.clone()
+                            &with_trust_store_notice(
+                                crate::fl!(
+                                    "webdav-tofu-unknown-cert",
+                                    host = result.host.clone(),
+                                    fingerprint = captured.fingerprint.clone()
+                                ),
+                                connections.trusted_certs().load_problem().as_ref(),
                             ),
                         ),
                         CertStatus::Mismatch { stored } => DialogHelper::confirm_yes_no(
@@ -928,9 +938,47 @@ fn probe_bucket_from_path(path: &str) -> Option<String> {
     Some(trimmed.split('/').next().unwrap_or(trimmed).to_string())
 }
 
+/// 「未登録のホスト鍵／証明書」の確認文に、信頼記録を読めなかったことの注意を付け足す（#2875）。
+///
+/// 記録が読めないと全サーバーが `New` になり、鍵の変更（`Mismatch` の警告）が初回接続の確認に
+/// 化ける。利用者がそれを知らないまま受理すると TOFU の意味が無くなるので、受理を問うこの場で
+/// 伝える。問題が無ければ元の文のまま返す。
+fn with_trust_store_notice(message: String, problem: Option<&StoreLoadProblem>) -> String {
+    let notice = match problem {
+        None => return message,
+        Some(StoreLoadProblem::Preserved(backup)) => crate::fl!(
+            "tofu-trust-store-preserved",
+            path = backup.display().to_string()
+        ),
+        Some(StoreLoadProblem::NotWritable) => crate::fl!("tofu-trust-store-not-writable"),
+    };
+    format!("{message}\n\n{notice}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 信頼記録に問題が無ければ確認文は変わらず、退避済みなら注意と保存先が付く（#2875）。
+    #[test]
+    fn trust_store_notice_is_appended_only_when_records_were_unreadable() {
+        // 保存先が文面へ差し込まれることまで見るため、実カタログを読み込む。
+        crate::tests::i18n::init_i18n();
+        assert_eq!(with_trust_store_notice("base".to_string(), None), "base");
+
+        let backup = std::path::PathBuf::from(r"C:\data\known_hosts.json.invalid");
+        let preserved = with_trust_store_notice(
+            "base".to_string(),
+            Some(&StoreLoadProblem::Preserved(backup.clone())),
+        );
+        assert!(preserved.starts_with("base\n\n"));
+        assert!(preserved.contains(&backup.display().to_string()));
+
+        let blocked =
+            with_trust_store_notice("base".to_string(), Some(&StoreLoadProblem::NotWritable));
+        assert!(blocked.starts_with("base\n\n"));
+        assert_ne!(blocked, preserved);
+    }
 
     /// 開き直しで「資格情報を保存する」を外した選択が保たれ、パスワードは空へ戻る。
     #[test]
