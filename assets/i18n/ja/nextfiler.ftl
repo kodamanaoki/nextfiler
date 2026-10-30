@@ -1861,6 +1861,12 @@ tofu-trust-store-preserved = 注意: 読めなかった信頼記録を別のフ�
     このファイルを削除するまで、この注意を表示します。
 tofu-trust-store-not-writable = 注意: 保存済みの信頼記録を読めなかったため、このセッションではすべてのサーバーを初回接続として扱っています。以前信頼したサーバーなら、鍵が変わっていても検出できません。
     ファイルには手を付けていません。このセッションで信頼しても保存されません。
+tofu-host-key-not-saved = ホスト鍵を保存できませんでした: { $message }
+
+    このセッションの間だけ信頼して接続を続けます。NextFiler を再起動した後は、もう一度確認を求めます。
+tofu-cert-not-saved = 証明書を保存できませんでした: { $message }
+
+    このセッションの間だけ信頼して接続を続けます。NextFiler を再起動した後は、もう一度確認を求めます。
 sftp-connect-error-title = SFTP 接続エラー
 sftp-connect-error-failed = 接続に失敗しました: { $message }
 

@@ -1874,6 +1874,12 @@ tofu-trust-store-preserved = Note: saved trust records could not be read and wer
     This note stays until that file is deleted.
 tofu-trust-store-not-writable = Note: the saved trust records could not be read, so every server is treated as new in this session. If you trusted this server before, a changed key cannot be detected.
     The file was left untouched, and trusting this server will not be saved this session.
+tofu-host-key-not-saved = The host key could not be saved: { $message }
+
+    It is trusted for this session only. After NextFiler restarts, you will be asked to verify it again.
+tofu-cert-not-saved = The certificate could not be saved: { $message }
+
+    It is trusted for this session only. After NextFiler restarts, you will be asked to verify it again.
 sftp-connect-error-title = SFTP Connection Error
 sftp-connect-error-failed = Failed to connect: { $message }
 
