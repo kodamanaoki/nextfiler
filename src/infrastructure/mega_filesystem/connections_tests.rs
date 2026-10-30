@@ -389,7 +389,7 @@ fn resume_with_sid(server: &mut ServerGuard, sid_byte: u8, body: String) -> Mock
 
 /// #2885: 同じログイン名でログインし直した登録（接続管理の編集で何も変えずに OK 等）は、セッションが
 /// 別物でも配ったインスタンスを置き換えない——retire すると、それを握って実行中のジョブが次の
-/// ファイルで `FileSystemRetired` になって途中で落ちる。
+/// ファイルで `FileSystemRetired` になって途中で落ちる。保ったインスタンスは新しいセッションで動く。
 #[test]
 fn reregistering_the_same_login_keeps_the_filesystem_already_handed_out() {
     let login = "reregister-same@nextfiler.invalid";
@@ -413,12 +413,65 @@ fn reregistering_the_same_login_keeps_the_filesystem_already_handed_out() {
         "同じログイン名の再登録は、配布済みのインスタンスを返す"
     );
     assert!(Arc::ptr_eq(&handed_out, &conns.resolve(login).unwrap()));
+    assert_eq!(
+        handed_out.client().session().map(|s| s.sid),
+        Some(b64_encode(&[0x22u8; 43])),
+        "保ったインスタンスは、確かめたばかりの新しいセッションで動く"
+    );
     assert!(
         !matches!(
             handed_out.try_exists(Path::new("/")),
             Err(AppError::FileSystemRetired(_))
         ),
         "配布済みのインスタンスは retire されていない"
+    );
+    cleanup(&conns, login);
+}
+
+/// 解決しただけ（保存済みセッション未再開）の FS へ再登録しても、インスタンスは保ったまま新しい
+/// セッションで動く——旧セッションがサーバー側で死んでいても、再ログイン 1 回で直る。保存される
+/// のも新しいセッションで、使うセッションと揃う。
+#[test]
+fn reregistering_over_an_unresumed_session_switches_it_to_the_new_one() {
+    let login = "reregister-pending@nextfiler.invalid";
+    let mut server = Server::new();
+    let old_resume = resume_with_sid(&mut server, 0x21, "[-15]".to_string());
+    let _new_resume = resume_with_sid(
+        &mut server,
+        0x22,
+        json!([{ "u": ME, "sek": b64_encode(&SEK) }]).to_string(),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let conns = connections(dir.path(), &server);
+    let mut profile = endpoint_profile(login);
+    profile.credential_kind = Some(CredentialKind::MegaSession);
+    conns.repository.upsert_profile(&profile).unwrap();
+    conns
+        .repository
+        .save_credential(&profile, &credential_with_sid(login, 0x21))
+        .unwrap();
+    let handed_out = conns.resolve(login).unwrap();
+
+    let again = conns
+        .register(&profile, credential_with_sid(login, 0x22), true)
+        .unwrap();
+
+    assert!(Arc::ptr_eq(&handed_out, &again));
+    // 操作は保存済みの旧セッションを再開しにいかない（失効していても Unauthorized にならない）。
+    assert!(!matches!(
+        handed_out.try_exists(Path::new("/")),
+        Err(AppError::Unauthorized | AppError::FileSystemRetired(_))
+    ));
+    assert!(!old_resume.matched(), "捨てたはずの旧セッションを再開した");
+    assert!(!handed_out.is_session_expired());
+    assert_eq!(
+        handed_out.client().session().map(|s| s.sid),
+        Some(b64_encode(&[0x22u8; 43]))
+    );
+    assert_eq!(
+        conns.repository.load_credential(&profile),
+        Some(credential_with_sid(login, 0x22)),
+        "保存されるのは新しいセッション"
     );
     cleanup(&conns, login);
 }

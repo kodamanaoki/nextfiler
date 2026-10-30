@@ -231,16 +231,16 @@ impl SeafileConnections {
         // 登録内容が変わったときだけ置き換えて旧を retire する（#2885）。同じなら既存を返す
         // ——トークンは利用者ごとに 1 本なので、ログインし直しても登録内容は変わらない。
         // 置き換えると、旧インスタンスを握る実行中のジョブが次のファイルで落ちる。
-        if let Some((cached, existing)) = self.cache.read().unwrap().get(&key)
+        // 確かめと挿入は 1 つのロックの中で行う（間に `resolve` が挿入した FS を黙って
+        // retire しない）。
+        let mut cache = self.cache.write().unwrap();
+        if let Some((cached, existing)) = cache.get(&key)
             && *existing == registration
         {
             return Ok(cached.clone());
         }
-        let replaced = self
-            .cache
-            .write()
-            .unwrap()
-            .insert(key, (fs.clone(), registration));
+        let replaced = cache.insert(key, (fs.clone(), registration));
+        drop(cache);
         if let Some((old, _)) = replaced {
             // 置き換えられた旧インスタンスは無効化する（古いトークンで通信を続けさせない）。
             old.retire();

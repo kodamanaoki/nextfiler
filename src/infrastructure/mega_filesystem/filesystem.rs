@@ -211,6 +211,22 @@ impl MegaFileSystem {
         fs
     }
 
+    /// 同じアカウントでログインし直したセッションへ、**インスタンスを保ったまま**切り替える
+    /// （#2885。接続ホルダーの再登録から呼ぶ）。
+    ///
+    /// 未再開の保存済みセッションは捨てる（再開を待っていた操作は、ロックが空いた後この
+    /// セッションで進む）。旧セッションが失効に気づかれる前に死んでいても、以後の操作は新しい
+    /// セッションで通る。送信済みの要求は旧セッションのまま完了する。
+    pub fn adopt_session(&self, session: MegaSession) {
+        let mut pending = self
+            .pending_session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *pending = None;
+        self.client.set_session(session);
+        self.session_expired.store(false, Ordering::Release);
+    }
+
     /// 退避路の TTL を差し替える（テストで縮める・伸ばす）。
     pub fn with_tree_ttl(mut self, ttl: Duration) -> Self {
         self.ttl = ttl;
