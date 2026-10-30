@@ -317,6 +317,20 @@ impl ConnectFlow {
                         connections.trust_host_key(&result.host, result.port, &captured.fingerprint)
                 {
                     log::error!("Failed to record SFTP host key: {}", e);
+                    // 保存できなくても、このセッションだけは信頼して接続を続ける（#2876）。
+                    // 通知のモーダルより先に信頼しておく（その間の再接続を Strict で落とさない）。
+                    connections.known_hosts().trust_for_session(
+                        &result.host,
+                        result.port,
+                        &captured.fingerprint,
+                    );
+                    notify_trust_not_saved(
+                        parent,
+                        &crate::fl!("sftp-tofu-title"),
+                        TrustTarget::HostKey,
+                        &e,
+                        connections.known_hosts().load_problem().as_ref(),
+                    );
                 }
             }
             Err(e) => {
@@ -430,6 +444,20 @@ impl ConnectFlow {
                             connections.trust_cert(&result.host, result.port, &captured.fingerprint)
                     {
                         log::error!("Failed to record FTPS certificate: {}", e);
+                        // 保存できなくても、このセッションだけは信頼して接続を続ける（#2876）。
+                        // 通知のモーダルより先に信頼しておく（その間の再接続を Strict で落とさない）。
+                        connections.trusted_certs().trust_for_session(
+                            &result.host,
+                            result.port,
+                            &captured.fingerprint,
+                        );
+                        notify_trust_not_saved(
+                            parent,
+                            &crate::fl!("ftp-tofu-title"),
+                            TrustTarget::Certificate,
+                            &e,
+                            connections.trusted_certs().load_problem().as_ref(),
+                        );
                     }
                 }
                 Err(e) => {
@@ -551,6 +579,20 @@ impl ConnectFlow {
                             connections.trust_cert(&result.host, result.port, &captured.fingerprint)
                     {
                         log::error!("Failed to record WebDAV certificate: {}", e);
+                        // 保存できなくても、このセッションだけは信頼して接続を続ける（#2876）。
+                        // 通知のモーダルより先に信頼しておく（その間の再接続を Strict で落とさない）。
+                        connections.trusted_certs().trust_for_session(
+                            &result.host,
+                            result.port,
+                            &captured.fingerprint,
+                        );
+                        notify_trust_not_saved(
+                            parent,
+                            &crate::fl!("webdav-tofu-title"),
+                            TrustTarget::Certificate,
+                            &e,
+                            connections.trusted_certs().load_problem().as_ref(),
+                        );
                     }
                 }
                 Err(e) => {
@@ -955,9 +997,74 @@ fn with_trust_store_notice(message: String, problem: Option<&StoreLoadProblem>) 
     format!("{message}\n\n{notice}")
 }
 
+/// 保存できなかった信頼記録の種類（通知の文言を選ぶ）。
+enum TrustTarget {
+    HostKey,
+    Certificate,
+}
+
+/// TOFU 受理後の記録が書けなかったことと、このセッションだけの信頼になることの文面（#2876）。
+fn trust_not_saved_message(target: TrustTarget, e: &AppError) -> String {
+    let message = crate::presentation::error_notification::ErrorPresenter::localize(e);
+    match target {
+        TrustTarget::HostKey => crate::fl!("tofu-host-key-not-saved", message = message),
+        TrustTarget::Certificate => crate::fl!("tofu-cert-not-saved", message = message),
+    }
+}
+
+/// 記録の保存失敗を利用者へ伝える。モーダルの間は何も保持しない。
+///
+/// 信頼記録を読めず書き込みを拒否している（`NotWritable`）ときは、確認ダイアログの注意文
+/// （[`with_trust_store_notice`]）で「保存されない」と予告済みなので重ねて出さない。
+fn notify_trust_not_saved(
+    parent: HWND,
+    title: &str,
+    target: TrustTarget,
+    e: &AppError,
+    problem: Option<&StoreLoadProblem>,
+) {
+    if !should_notify_trust_not_saved(problem) {
+        return;
+    }
+    DialogHelper::show_error_message(parent, title, &trust_not_saved_message(target, e));
+}
+
+/// 保存失敗を通知するか。`NotWritable` は確認ダイアログで予告済みなので通知しない。
+fn should_notify_trust_not_saved(problem: Option<&StoreLoadProblem>) -> bool {
+    !matches!(problem, Some(StoreLoadProblem::NotWritable))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 書き込み拒否（NotWritable）は確認ダイアログで予告済みなので、保存失敗の通知を重ねない（#2876）。
+    #[test]
+    fn trust_not_saved_is_not_notified_again_when_store_is_not_writable() {
+        assert!(should_notify_trust_not_saved(None));
+        let backup = std::path::PathBuf::from(r"C:\data\known_hosts.json.invalid");
+        assert!(should_notify_trust_not_saved(Some(
+            &StoreLoadProblem::Preserved(backup)
+        )));
+        assert!(!should_notify_trust_not_saved(Some(
+            &StoreLoadProblem::NotWritable
+        )));
+    }
+
+    /// 保存失敗の通知に原因が差し込まれ、ホスト鍵と証明書で別の文言になる（#2876）。
+    #[test]
+    fn trust_not_saved_message_embeds_cause_per_target() {
+        crate::tests::i18n::init_i18n();
+        let e = AppError::Io(std::io::Error::other("disk full"));
+        let host = trust_not_saved_message(TrustTarget::HostKey, &e);
+        let cert = trust_not_saved_message(TrustTarget::Certificate, &e);
+        assert!(host.contains("disk full"), "{host}");
+        assert!(cert.contains("disk full"), "{cert}");
+        assert_ne!(host, cert);
+        // 空行を挟んだ 2 段落目（このセッションだけ信頼する旨）まで届いている。
+        assert!(host.contains("disk full\n\n"), "{host:?}");
+        assert!(cert.contains("disk full\n\n"), "{cert:?}");
+    }
 
     /// 信頼記録に問題が無ければ確認文は変わらず、退避済みなら注意と保存先が付く（#2875）。
     #[test]

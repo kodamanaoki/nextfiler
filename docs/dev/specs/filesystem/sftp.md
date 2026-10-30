@@ -214,9 +214,12 @@ is why the agent round trips have a limit at all.
 The probe (`probe_host_key`, mode `CaptureOnly`) accepts any key so that the handshake completes
 without a credential, records what it saw, and disconnects. On *Yes* to a `New` or `Mismatch` key,
 `trust_host_key` records the presented fingerprint, replacing the old one. `KnownHostsStore::insert`
-updates the in-memory table before writing the file, and a failure to write `known_hosts.json` is
-only logged: the key stays trusted for the rest of the process, and after a restart the same server
-is rejected as unknown.
+writes the file first and updates the in-memory table only after the write succeeds. If writing
+`known_hosts.json` fails, the dialog tells the user that the key could not be saved and that it is
+trusted for this session only (the server is asked about again after a restart), and the connection
+continues with the key trusted through a session-only slot that never touches the file
+(`trust_for_session`, #2876). When the store already refuses writes because the file could not be
+read (see below), the prompt has said so in advance, and no second message follows.
 
 Every other connection — the credential check, the pool, a restart — uses `Strict`. A key that
 changes after the dialog therefore makes listings fail until the user connects through the dialog
@@ -239,7 +242,8 @@ rewritten: a host recorded only in the copy is still `New`. Deleting the copy en
 
 Writes go through a temporary file in the same folder
 and a rename, so a crash leaves either the old or the new file, never a truncated one. FTPS and
-WebDAV certificate trust (`*_trusted_certs.json`) behave the same way.
+WebDAV certificate trust (`*_trusted_certs.json`) behave the same way, including the write-failure
+handling above.
 
 ---
 

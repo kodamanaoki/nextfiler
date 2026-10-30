@@ -30,15 +30,13 @@ pub mod platform_trust;
 use crate::domain::connection_profile::ConnectionProfile;
 use crate::domain::error::AppError;
 use crate::infrastructure::cert_tofu::platform_trust::ChainVerifier;
-use crate::infrastructure::json_file::{
-    StoreLoadProblem, load_json_for_cache, write_json_atomically,
-};
+use crate::infrastructure::fingerprint_store::FingerprintStore;
+use crate::infrastructure::json_file::StoreLoadProblem;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -83,13 +81,11 @@ pub fn fingerprint_of_der(der: &[u8]) -> String {
 /// スレッド横断で共有するため内部を [`Mutex`] で保護する。1 プロセス内で
 /// [`Arc`] 共有し、TLS 検証（照合）と UI（TOFU 受理での更新）が使う。
 /// [`crate::infrastructure::sftp_filesystem::host_key::KnownHostsStore`] の証明書版。
+///
+/// 中身は [`FingerprintStore`]（SFTP と証明書 TOFU の共通ストア）。
 #[derive(Debug)]
 pub struct TrustedCertsStore {
-    file_path: PathBuf,
-    /// `host:port` → `SHA256:...` の対応。ロード済みキャッシュ兼、保存元。
-    entries: Mutex<BTreeMap<String, String>>,
-    /// 読み込み時の問題（壊れた原本の退避済み／書き込み拒否）。無ければ `None`。
-    load_problem: Option<StoreLoadProblem>,
+    inner: FingerprintStore,
 }
 
 /// 削除しようとしている接続と**同じ (host, port)** を使う別のプロファイルが残るか（#1329）。
@@ -111,11 +107,6 @@ pub fn trust_record_is_shared_with_other_profile(
         .any(|p| p.host == target.host && p.port == target.port && !p.same_endpoint(target))
 }
 
-/// `host` と `port` から信頼ストアのキー（`host:port`）を作る。
-fn endpoint_key(host: &str, port: u16) -> String {
-    format!("{}:{}", host, port)
-}
-
 impl TrustedCertsStore {
     /// スキーム専用の保存先 `<data_dir>/nextfiler/<scheme>_trusted_certs.json` を使うストアを
     /// 構築し、既存の内容をロードする。
@@ -132,27 +123,20 @@ impl TrustedCertsStore {
 
     /// 保存先ファイルを明示してストアを構築し、既存の内容をロードする。
     pub fn with_path(file_path: PathBuf) -> Self {
-        let (entries, load_problem) =
-            load_json_for_cache::<BTreeMap<String, String>>(&file_path, "trusted certs");
         Self {
-            file_path,
-            entries: Mutex::new(entries),
-            load_problem,
+            inner: FingerprintStore::with_path(file_path, "trusted certs"),
         }
     }
 
     /// 読み込み時に問題があったか。接続フローが TOFU ダイアログで利用者へ知らせるために使う。
     pub fn load_problem(&self) -> Option<StoreLoadProblem> {
-        self.load_problem.clone()
+        self.inner.load_problem()
     }
 
     /// 記録済みフィンガープリントを返す（未記録なら `None`）。
+    /// [`Self::trust_for_session`] で入れたこのセッションだけの信頼も含む。
     pub fn get(&self, host: &str, port: u16) -> Option<String> {
-        self.entries
-            .lock()
-            .unwrap()
-            .get(&endpoint_key(host, port))
-            .cloned()
+        self.inner.get(host, port)
     }
 
     /// 提示されたフィンガープリントを記録済みと照合する（副作用なし）。
@@ -166,12 +150,17 @@ impl TrustedCertsStore {
 
     /// フィンガープリントを記録して永続化する（TOFU 受理・証明書更新の確定時に呼ぶ）。
     /// 既存エントリは上書きする。
+    ///
+    /// ファイルへの書き込みが成功してからメモリへ反映する。失敗時（`Err`）はメモリを一切変えない
+    /// ので、記録されたことにはならない。保存できないが今回の接続は続けたい場合は
+    /// [`Self::trust_for_session`] を使う。
     pub fn insert(&self, host: &str, port: u16, fingerprint: &str) -> Result<(), AppError> {
-        {
-            let mut guard = self.entries.lock().unwrap();
-            guard.insert(endpoint_key(host, port), fingerprint.to_string());
-        }
-        self.persist()
+        self.inner.insert(host, port, fingerprint)
+    }
+
+    /// このセッションだけ信頼する（ファイルへは書かない。再起動で消える）。
+    pub fn trust_for_session(&self, host: &str, port: u16, fingerprint: &str) {
+        self.inner.trust_for_session(host, port, fingerprint);
     }
 
     /// サーバーの記録を削除して永続化する（接続プロファイル削除時に呼ぶ）。存在しなければ何もしない。
@@ -179,32 +168,10 @@ impl TrustedCertsStore {
     /// 削除して**よいか**は [`trust_record_is_shared_with_other_profile`] で先に確かめること。
     /// 記録のキーは `host:port` だけで scheme を含まないため、同じホスト・ポートを使う別
     /// スキームの接続が残っていると巻き添えで消える。
+    ///
+    /// セッション限りの信頼は常に消える。保存済みの記録はファイルの更新が成功してから消える。
     pub fn remove(&self, host: &str, port: u16) -> Result<(), AppError> {
-        // NotWritable ではメモリを変える前に拒否する（変えると 2 回目の削除が素通りする）。
-        self.refuse_if_not_writable()?;
-        let removed = {
-            let mut guard = self.entries.lock().unwrap();
-            guard.remove(&endpoint_key(host, port)).is_some()
-        };
-        if removed { self.persist() } else { Ok(()) }
-    }
-
-    /// 読めなかった原本・退避できなかった原本は、このセッションでは上書きしない。
-    fn refuse_if_not_writable(&self) -> Result<(), AppError> {
-        if matches!(self.load_problem, Some(StoreLoadProblem::NotWritable)) {
-            return Err(AppError::Io(std::io::Error::other(format!(
-                "refusing to overwrite {}: the existing file could not be read or preserved",
-                self.file_path.display()
-            ))));
-        }
-        Ok(())
-    }
-
-    fn persist(&self) -> Result<(), AppError> {
-        self.refuse_if_not_writable()?;
-        // ロックを握ったままディスクへ書く（並行する書き込みの順序が入れ替わらないようにするため）。
-        let guard = self.entries.lock().unwrap();
-        write_json_atomically(&self.file_path, &*guard)
+        self.inner.remove(host, port)
     }
 }
 
@@ -505,13 +472,18 @@ mod tests {
         // FTPS と WebDAV(HTTPS) で信頼ストアを分離する（同一ホストでも別サービス）。
         let ftp = TrustedCertsStore::for_scheme("ftp");
         let webdav = TrustedCertsStore::for_scheme("webdav");
-        assert_ne!(ftp.file_path, webdav.file_path);
+        assert_ne!(ftp.inner.file_path(), webdav.inner.file_path());
         assert!(
-            ftp.file_path.ends_with("ftp_trusted_certs.json"),
+            ftp.inner.file_path().ends_with("ftp_trusted_certs.json"),
             "既存 FTP 信頼記録を引き継ぐため従来のファイル名を保つ: {:?}",
-            ftp.file_path
+            ftp.inner.file_path()
         );
-        assert!(webdav.file_path.ends_with("webdav_trusted_certs.json"));
+        assert!(
+            webdav
+                .inner
+                .file_path()
+                .ends_with("webdav_trusted_certs.json")
+        );
     }
 
     #[test]
@@ -688,11 +660,14 @@ mod tests {
 
         let store = TrustedCertsStore::with_path(path.clone());
         assert_eq!(store.load_problem(), Some(StoreLoadProblem::NotWritable));
-        // insert はメモリへ入れたあと persist が拒否する（順序は #2876 の範囲）。
+        // 拒否された insert はメモリにも残らない（#2876）。
         assert!(store.insert("c", 21, "SHA256:ccc").is_err());
-        assert!(store.remove("c", 21).is_err());
+        assert!(store.get("c", 21).is_none());
+        // セッション限りの信頼は入り、remove はファイルを書けず Err でも、その分は消える。
+        store.trust_for_session("c", 21, "SHA256:ccc");
         assert!(store.get("c", 21).is_some());
         assert!(store.remove("c", 21).is_err());
+        assert!(store.get("c", 21).is_none());
         assert_eq!(std::fs::read(&path).unwrap(), b"{not valid json");
     }
 }
