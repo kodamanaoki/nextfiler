@@ -202,6 +202,7 @@ fn every_job_submission_path_sets_an_operation_label() {
         "src/presentation/windows/window_state/folder_compare_controller.rs";
     const DIFF: &str = "src/presentation/windows/window_state/diff_controller.rs";
     const REMOTE_EDIT: &str = "src/presentation/windows/window_state/remote_edit_controller.rs";
+    const REMOTE_OPEN: &str = "src/presentation/windows/window_state/remote_open_controller.rs";
     const CHECKSUM: &str = "src/presentation/windows/window_state/checksum_controller.rs";
     const TEXT_CONVERT: &str = "src/presentation/windows/window_state/text_convert_controller.rs";
     const BULK_CREATE: &str = "src/presentation/windows/window_state/bulk_create_controller.rs";
@@ -273,6 +274,9 @@ fn every_job_submission_path_sets_an_operation_label() {
         // 書き戻しは確認に［はい］と答えたとき（編集した項目そのものへ書くジョブを直に投入する）。
         (REMOTE_EDIT, "start"),
         (REMOTE_EDIT, "upload"),
+        // シェルでもブラウザーでも開けない FS のファイルを開く（#2880）。`open_directly` が
+        // 取得できるリモートと判定したときだけ、読み取り専用のコピーへの取得を投入する。
+        (REMOTE_OPEN, "start"),
         // チェックサムファイル（#1391）。作成はオプションダイアログを閉じた配送先が `submit_create`
         // へ合流して投入し、検証は入口が直接投入する。
         (CHECKSUM, "submit_create"),

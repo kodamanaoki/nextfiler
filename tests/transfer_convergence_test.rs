@@ -69,7 +69,7 @@ const TRANSFER_REQUESTS: [&str; 4] = [
 /// どちらかへ分類しないと通らない**——4 つの綴りを決め打ちしただけでは、新しい転送系ジョブが
 /// 生えたときに投入地点の検査が黙って素通りする（それでは「4 本目が生えたら赤になる」という
 /// この検査の触れ込みが嘘になる）。
-const NON_TRANSFER_REQUESTS: [&str; 53] = [
+const NON_TRANSFER_REQUESTS: [&str; 54] = [
     // 読み取り・解決だけで、何も作らない。
     "request_cancel",
     "request_list_directory",
@@ -165,6 +165,9 @@ const NON_TRANSFER_REQUESTS: [&str; 53] = [
     // 編集用の取得（#1458）。`request_diff_fetch` と同じ取得で、アプリが決めた一時フォルダーへ
     // 書くだけ——元の実体は増えも減りもしない。
     "request_edit_fetch",
+    // 開くための取得（#2880）。`request_diff_fetch` と同じ取得で、アプリが決めた一時フォルダーへ
+    // 読み取り専用の写しを書くだけ——元の実体は増えも減りもしない。
+    "request_open_fetch",
     // 編集の書き戻し（#1458）。一時コピーの写しを、**編集した項目そのもの**（取得に使った
     // パス・ID）へ上書きする。利用者が選んだ別の場所へ実体を運ぶのではなく、開いていた
     // 1 件の中身を差し替えるだけで、宛先を名前で引き直すこと自体が誤り（Google Drive の

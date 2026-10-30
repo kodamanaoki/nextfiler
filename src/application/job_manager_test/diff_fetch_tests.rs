@@ -274,11 +274,10 @@ fn open_fetch_marks_the_copy_read_only_and_reports_its_own_op_type() {
     assert!(result.is_ok(), "{result:?}");
 
     assert_eq!(std::fs::read(&dest).unwrap(), content);
-    let mut permissions = std::fs::metadata(&dest).unwrap().permissions();
-    assert!(permissions.readonly(), "開く用は読み取り専用にする");
-    // tempdir の後始末が読み取り専用で止まらないよう、属性を戻す。
-    permissions.set_readonly(false);
-    std::fs::set_permissions(&dest, permissions).unwrap();
+    assert!(
+        std::fs::metadata(&dest).unwrap().permissions().readonly(),
+        "開く用は読み取り専用にする"
+    );
 }
 
 /// 開く用は一覧のサイズを持たない経路があり `size: 0` で来る。進捗の総量は取得元の
@@ -304,8 +303,4 @@ fn open_fetch_takes_the_total_from_get_item_when_the_size_is_unknown() {
         seen.iter().map(|p| p.total_bytes).collect::<Vec<_>>()
     );
     assert_eq!(seen.last().unwrap().processed_bytes, content.len() as u64);
-
-    let mut permissions = std::fs::metadata(&dest).unwrap().permissions();
-    permissions.set_readonly(false);
-    std::fs::set_permissions(&dest, permissions).unwrap();
 }
