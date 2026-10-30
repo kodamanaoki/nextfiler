@@ -162,6 +162,13 @@ impl FsInvalidationController {
     /// 「どのタブがアクティブか」を前提にした状態同期（ホームビューの出し入れ・監視の張り替え）と
     /// 交差する。
     ///
+    /// **現在地は別の場所で、無効化した対象へ移動中のタブ**も（要求先 `in_flight_listing_path`
+    /// で拾い）列挙を捨てて移動を取り消す（#2889）。その列挙は手放した FS で走っており、
+    /// `retire` は貸出中のセッションを奪わないので完走しうる——後着の完了が retire 済みの FS を
+    /// 現在の FS に据える。接続管理ダイアログはモーダルだが、ダイアログを開く前に始まった大きな
+    /// フォルダーの列挙は閉じた後まで走る（SFTP の 6 万件で実測）。移動元はまだ有効な場所なので
+    /// 退避はせず、そこに留める。
+    ///
     /// [`Navigator::relocate_without_listing`]:
     ///     crate::application::navigator::Navigator::relocate_without_listing
     pub fn invalidate(state: &mut WindowState, window: HWND, invalidation: &FsInvalidation) {
@@ -174,8 +181,16 @@ impl FsInvalidationController {
                 .filter(|(_, tab)| invalidation.matches(tab.navigator.get_current_path()))
                 .map(|(index, _)| index)
                 .collect();
-            if hits.is_empty() {
-                continue;
+            // 別の場所からこの対象へ移動中のタブ。列挙は手放した FS で走っており、後着の完了が
+            // `commit_navigation` でそれを現在の FS に据える（retire 済みなら以後の操作はすべて
+            // `FileSystemRetired`）。移動は取り消して現在地に留める——移動元はまだ有効な場所。
+            let moving_in = Self::tabs_moving_into(state, pane_index, invalidation, &hits);
+            for &tab_index in &moving_in {
+                log::info!(
+                    "tab {tab_index} of pane {pane_index} was moving into an invalidated file \
+                     system; the move is cancelled"
+                );
+                Self::discard_listing_on_old_fs(state, pane_index, tab_index);
             }
 
             for tab_index in hits.iter().copied().filter(|&i| i != active_index) {
@@ -206,6 +221,10 @@ impl FsInvalidationController {
                 NavigationController::navigate_to_path_as_fallback(
                     state, window, pane_index, dest, None,
                 );
+            } else if moving_in.contains(&active_index) {
+                // 「読み込み中」を出したまま列挙を失ったので、留まった現在地を列挙し直す。
+                // 背面タブは切り替えたときに `refresh_pane` が列挙する。
+                NavigationController::navigate_refresh(state, pane_index, None);
             }
         }
     }
@@ -340,14 +359,7 @@ impl FsInvalidationController {
             }
             // 別の場所からこの接続先へ移動中のタブ。現在地では拾えないが、列挙は旧インスタンスで
             // 走っており、後着の完了が `commit_navigation` で retire 済みの FS を据えてしまう。
-            let moving_in: Vec<usize> = state.ui.pane_manager.panes[pane_index]
-                .tabs
-                .iter()
-                .enumerate()
-                .filter(|(index, _)| !rebound.contains(index))
-                .filter(|(_, tab)| Self::listing_heads_into(tab, &target))
-                .map(|(index, _)| index)
-                .collect();
+            let moving_in = Self::tabs_moving_into(state, pane_index, &target, &rebound);
             for &tab_index in &moving_in {
                 log::info!(
                     "tab {tab_index} of pane {pane_index} was moving into a re-registered \
@@ -361,6 +373,24 @@ impl FsInvalidationController {
                 NavigationController::navigate_refresh(state, pane_index, None);
             }
         }
+    }
+
+    /// `pane_index` のタブのうち、`excluded` 以外で進行中の列挙の要求先が `target` に当たるもの
+    /// （現在地は別の場所で、`target` へ移動中のタブ）。
+    fn tabs_moving_into(
+        state: &WindowState,
+        pane_index: usize,
+        target: &FsInvalidation,
+        excluded: &[usize],
+    ) -> Vec<usize> {
+        state.ui.pane_manager.panes[pane_index]
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| !excluded.contains(index))
+            .filter(|(_, tab)| Self::listing_heads_into(tab, target))
+            .map(|(index, _)| index)
+            .collect()
     }
 
     /// 進行中の列挙の要求先が `target` に当たるか（要求先は `JobId` と組で控えてあり、別ジョブの
@@ -988,6 +1018,122 @@ mod tests {
                 .is_some(),
             "アクティブタブは移動（＝ホームの列挙）が投入されるべき"
         );
+    }
+
+    /// `tab_index` のタブに、`requested` への移動の列挙が `job` で走っている状態を作る。
+    fn start_moving_into(
+        state: &mut WindowState,
+        tab_index: usize,
+        job: crate::application::job_manager::JobId,
+        requested: VirtualPath,
+    ) {
+        let tab = &mut state.ui.pane_manager.panes[0].tabs[tab_index];
+        tab.in_flight_listing = Some(job);
+        tab.in_flight_listing_path = Some((job, requested));
+    }
+
+    /// `job` の列挙が `path` を `fs` で読み終えた完了を流し込む。
+    fn complete_listing(
+        state: &mut WindowState,
+        job: crate::application::job_manager::JobId,
+        path: VirtualPath,
+        fs: Arc<dyn FileSystem>,
+    ) {
+        use crate::application::job_manager::ListDirCompletion;
+        use crate::application::navigator::{NavKind, PreparedListing};
+        use crate::presentation::windows::window_state::DirectoryListingController;
+
+        DirectoryListingController::handle_list_dir_complete(
+            state,
+            HWND::default(),
+            ListDirCompletion {
+                job_id: job,
+                pane_index: 0,
+                path: path.clone(),
+                result: Ok(PreparedListing {
+                    path,
+                    fs,
+                    items: Vec::new(),
+                    kind: NavKind::Push,
+                    target_name: None,
+                    sorted_natural: None,
+                }),
+            },
+        );
+    }
+
+    /// **別の場所から切断した接続先へ移動中の背面タブは、列挙を捨てて移動元に留まる**（#2889）。
+    /// 現在地だけで絞ると漏れ、`retire` が奪わない貸出中セッションで完走した列挙の後着完了が
+    /// `commit_navigation` で retire 済みの FS を現在の FS に据える（SFTP の実機で再現）。
+    #[test]
+    fn a_background_tab_moving_into_an_invalidated_endpoint_stays_where_it_is() {
+        use crate::application::job_manager::JobId;
+
+        let mut state = create_test_state();
+        let local = VirtualPath::from_string("C:\\work");
+        let local_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let background = state.ui.pane_manager.panes[0].add_tab(local.clone());
+        open_tab_on(&mut state, background, local.clone(), local_fs.clone());
+        let job = JobId::from_raw(4243);
+        start_moving_into(&mut state, background, job, sftp("nas.local", 22));
+
+        FsInvalidationController::invalidate(
+            &mut state,
+            HWND::default(),
+            &FsInvalidation::Endpoints(vec![sftp_profile("nas.local", 22)]),
+        );
+
+        assert_eq!(
+            state.ui.pane_manager.panes[0].tabs[background].in_flight_listing, None,
+            "移動中の列挙は手放した FS で走っているので捨てる"
+        );
+        let retired: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        complete_listing(&mut state, job, sftp("nas.local", 22), retired);
+        assert_eq!(
+            current_path_of(&state, background),
+            local,
+            "移動は取り消し、移動元に留まる（ホームへは退避しない）"
+        );
+        assert!(
+            Arc::ptr_eq(&current_fs_of(&state, background), &local_fs),
+            "後着の列挙結果で retire 済みの FS を掴んではいけない"
+        );
+    }
+
+    /// **アクティブタブも移動を取り消し、留まった現在地を列挙し直す**（#2889）。移動の列挙を
+    /// 捨てただけでは「読み込み中」が出たまま何も来ない。
+    #[test]
+    fn an_active_tab_moving_into_an_invalidated_endpoint_relists_where_it_is() {
+        use crate::application::job_manager::JobId;
+
+        let mut state = create_test_state();
+        enable_role_resolve_jobs(&mut state); // 再列挙を投入するには JobManager が要る
+        let local = VirtualPath::from_string("C:\\work");
+        let local_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        open_tab_on(&mut state, 0, local.clone(), local_fs.clone());
+        let old_job = JobId::from_raw(4244);
+        start_moving_into(&mut state, 0, old_job, sftp("nas.local", 22));
+
+        FsInvalidationController::invalidate(
+            &mut state,
+            HWND::default(),
+            &FsInvalidation::Endpoints(vec![sftp_profile("nas.local", 22)]),
+        );
+
+        let tab = state.ui.pane_manager.panes[0].active_tab();
+        let new_job = tab
+            .in_flight_listing
+            .expect("留まった現在地の再列挙が投入されるべき");
+        assert_ne!(new_job, old_job, "移動の列挙を残してはいけない");
+        assert_eq!(
+            tab.in_flight_listing_path.as_ref().map(|(_, p)| p),
+            Some(&local),
+            "再列挙するのは移動先ではなく現在地"
+        );
+        let retired: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        complete_listing(&mut state, old_job, sftp("nas.local", 22), retired);
+        assert_eq!(current_path_of(&state, 0), local);
+        assert!(Arc::ptr_eq(&current_fs_of(&state, 0), &local_fs));
     }
 
     /// **ログアウトも同じ掃き出し口を通る**（#1593 の受け入れ条件）。接続の切断と別経路にすると、
