@@ -494,6 +494,10 @@ pub struct UIState {
     /// リモートファイルの編集（#1458）のセッションと、取得・書き戻しジョブの控え。窓を閉じると
     /// 一緒に落ち、各セッションの `Drop` が監視を止めて一時コピーを片付ける。
     pub remote_edits: crate::presentation::windows::window_state::RemoteEditState,
+    /// シェルでもブラウザーでも開けない FS のファイルを開く（#2880）ための取得ジョブの控え。
+    /// 完了通知（`op_type = FETCH_FOR_OPEN`）でこのエントリを引き、成功なら取得したコピーを
+    /// 関連付けで開き、それ以外なら一時ディレクトリを消す。
+    pub remote_opens: crate::presentation::windows::window_state::RemoteOpenState,
     /// 実行中の条件付き削除（#2240）の確認前走査ジョブごとの収集先と登録名・条件。完了通知
     /// （`op_type = COLLECT_FILTERED_DELETE`）でこのエントリを引き、確認ダイアログを出す。
     pub pending_filtered_delete:

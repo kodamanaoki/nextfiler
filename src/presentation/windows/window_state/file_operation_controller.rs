@@ -406,6 +406,10 @@ impl FileOperationController {
         let edit_fetched = state.ui.remote_edits.take_fetch(job_id);
         let edit_uploaded = state.ui.remote_edits.take_upload(job_id);
 
+        // 開くための取得（#2880）の完了。取り出しはどの結末でも行い、エントリを残さない。
+        // 関連付けでの起動（または一時ディレクトリの後始末）は進捗ダイアログを閉じた後（この関数の末尾）。
+        let open_fetched = state.ui.remote_opens.take_fetch(job_id);
+
         // 新規フォルダー作成に続く move（#1412）。**実際に作られた場所**が要るので、
         // 完了通知が運ぶ生成物のパスをここで取り出す（`transfer_undo` は下の
         // `UndoController::handle_completion` へ渡すときに消費されるため、その前に読む）。
@@ -610,6 +614,12 @@ impl FileOperationController {
         }
         if let Some(id) = edit_uploaded {
             super::RemoteEditController::on_upload_complete(state, window, id, &result);
+        }
+
+        // 開くための取得（#2880）が終わっていれば、取得したコピーを関連付けで開く。失敗・
+        // キャンセルなら一時ディレクトリを消す（判断は `on_fetch_complete`）。
+        if let Some(pending) = open_fetched {
+            super::RemoteOpenController::on_fetch_complete(state, window, pending, &result);
         }
 
         // 同期の走査が終わっていればプレビューを出し、承認されたら実行を投入する（#940）。
@@ -1948,6 +1958,7 @@ mod tests {
             pending_compare_mark: Default::default(),
             pending_diff_fetch: Default::default(),
             remote_edits: Default::default(),
+            remote_opens: Default::default(),
             pending_filtered_delete: Default::default(),
             pending_paste_move: Default::default(),
             pending_paste_temp: Default::default(),

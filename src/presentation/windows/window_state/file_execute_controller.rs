@@ -846,7 +846,9 @@ impl FileExecuteController {
     ///    OS シェルで実行できないクラウド。まず `document_url()` の直リンクを Office URI
     ///    スキームに包めるか試し（＝編集・保存が本体へ反映される）、包めなければ
     ///    `browser_url()` を既定ハンドラー（ブラウザー）へ渡す。
-    /// 3. どちらの能力も持たない FS（アーカイブ内など）は開く先が無い旨をトーストで知らせる。
+    /// 3. どちらの能力も持たない FS（SFTP / FTP / S3 / MEGA / WPD / 書庫の中）は、一時フォルダーへ
+    ///    読み取り専用のコピーとして取得してから関連付けで開く（#2880、
+    ///    [`RemoteOpenController`](super::RemoteOpenController)）。取得はジョブで、起動は完了通知の後。
     ///
     /// Office 経路は「Office 対象拡張子」「直リンクである」の両方を満たしたときだけ選ばれる。
     /// この振り分け自体は [`web_open_uri`](crate::application::web_open::web_open_uri) に集約して
@@ -919,6 +921,13 @@ impl FileExecuteController {
             return;
         }
 
+        // シェルにもブラウザーにも渡せない FS は、取得したコピーを開く（#2880）。述語は `E` と
+        // 差分ツールの「取得できるリモート」と同じ（`X` と `E` で対象の範囲を食い違わせない）。
+        // 直前でシェル能力を持つ FS は抜けているので、ここで効くのは Web 能力の有無だけ。
+        if fs.as_web_openable().is_none() && Self::is_fetchable_remote(state, fs.as_ref()) {
+            super::RemoteOpenController::start(state, fs, target, name);
+            return;
+        }
         let Some(web_fs) = fs.as_web_openable() else {
             Self::notify_error(window, &AppError::ExternalOpenUnavailable);
             return;
@@ -1868,31 +1877,51 @@ mod tests {
         );
     }
 
-    /// どちらの能力も持たない FS（アーカイブ内など）は開く先が無いので、無反応にせず
-    /// その旨を通知する（#858 の受け入れ条件）。
+    /// どちらの能力も持たない FS（SFTP / FTP / 書庫の中など）のファイルは、トーストで断らずに
+    /// 一時フォルダーへ取得するジョブを投入する（#2880）。#858 までは「開く先が無い」通知で
+    /// 終わっていた。起動は取得の完了通知の後なので、ここではまだ何も実行されない。
     #[test]
-    fn open_file_item_reports_when_no_capability() {
+    fn open_file_item_fetches_a_file_on_a_filesystem_without_open_capability() {
         let pane_fs = Arc::new(MockFileSystem::new(vec![]));
         let (mut state, dialog) = create_test_state_observing_dialogs(pane_fs.clone());
+        // ペインの FS をアプリのローカル FS と別物にする（同一だと「ローカル実体」と判定される）。
+        let local_fs = Arc::new(MockFileSystem::new(vec![]).shell_actionable());
+        state.services.file_system = local_fs.clone();
+        attach_job_manager(&mut state);
+        let temp = tempfile::tempdir().unwrap();
+        state.ui.remote_opens.root = temp.path().to_path_buf();
 
         let path = PathBuf::from("archive://a.zip/a.xlsx");
         with_modal_pump(&mut state, |s, w| {
             FileExecuteController::open_file_item(s, 0, &path, "a.xlsx", w)
         });
 
+        let pending = state.ui.remote_opens.pending_locals();
+        assert_eq!(pending.len(), 1, "取得ジョブを投入するべき");
         assert!(
-            !pane_fs
-                .get_calls()
-                .iter()
-                .any(|c| matches!(c, CallLog::Execute(_))),
-            "能力が無ければ実行はされないべき: {:?}",
-            pane_fs.get_calls()
+            pending[0].starts_with(temp.path()),
+            "取得先は開く用の置き場所の下: {:?}",
+            pending[0]
         );
         assert_eq!(
-            dialog.error_calls.lock().unwrap().len(),
-            1,
-            "開く先が無いことを通知するべき"
+            pending[0].file_name().and_then(|n| n.to_str()),
+            Some("a.xlsx"),
+            "関連付けが効くよう名前と拡張子を保つ"
         );
+        assert!(
+            dialog.error_calls.lock().unwrap().is_empty(),
+            "「開く先が無い」と通知してはならない: {:?}",
+            dialog.error_calls.lock().unwrap()
+        );
+        for fs in [&pane_fs, &local_fs] {
+            assert!(
+                !fs.get_calls()
+                    .iter()
+                    .any(|c| matches!(c, CallLog::Execute(_))),
+                "取得が済むまで実行してはならない: {:?}",
+                fs.get_calls()
+            );
+        }
     }
 
     /// URL 解決の失敗は、能力を持たない FS と**同じ**「開く先が無い」通知にする（#858）。
@@ -1911,12 +1940,13 @@ mod tests {
             FileExecuteController::open_file_item(s, 0, &path, "a.pdf", w)
         });
 
-        // 能力そのものが無い場合（＝確実に ExternalOpenUnavailable）の文言。
+        // 「開く先が無い」通知そのものの文言。能力の無い FS は #2880 から取得して開くので、
+        // 比較の基準は通知を直接出して作る。
         let no_capability_fs = Arc::new(MockFileSystem::new(vec![]));
         let (mut state, no_capability_dialog) =
             create_test_state_observing_dialogs(no_capability_fs);
-        with_modal_pump(&mut state, |s, w| {
-            FileExecuteController::open_file_item(s, 0, &path, "a.pdf", w)
+        with_modal_pump(&mut state, |_, w| {
+            FileExecuteController::notify_error(w, &AppError::ExternalOpenUnavailable)
         });
 
         let resolving = resolving_dialog.error_calls.lock().unwrap();
