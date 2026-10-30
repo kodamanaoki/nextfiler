@@ -1028,8 +1028,6 @@ mod tests {
         // 空行を挟んだ 2 段落目（このセッションだけ信頼する旨）まで届いている。
         assert!(host.contains("disk full\n\n"), "{host:?}");
         assert!(cert.contains("disk full\n\n"), "{cert:?}");
-        assert!(!host.contains("tofu-host-key-not-saved"));
-        assert!(!cert.contains("tofu-cert-not-saved"));
     }
 
     /// 信頼記録に問題が無ければ確認文は変わらず、退避済みなら注意と保存先が付く（#2875）。

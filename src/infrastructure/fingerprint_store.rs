@@ -1,14 +1,15 @@
-//! `host:port` をキーにフィンガープリントを保持する TOFU ストアの共通部分（#2876）。
+//! The shared part of the TOFU stores that keep a fingerprint per `host:port` (#2876).
 //!
-//! SFTP の known_hosts（[`crate::infrastructure::sftp_filesystem::host_key`]）と、FTPS / WebDAV の
-//! 信頼済み証明書（[`crate::infrastructure::cert_tofu`]）は、キー形式・ロード・永続化が同一なので
-//! ここへ集約する。
+//! The SFTP known_hosts ([`crate::infrastructure::sftp_filesystem::host_key`]) and the FTPS / WebDAV
+//! trusted certificates ([`crate::infrastructure::cert_tofu`]) use the same key format, loading and
+//! persistence, so they share this store.
 //!
-//! - **保存済み（`saved`）**: ファイルにある記録。ファイルへの書き込みが**成功してから**メモリへ反映する。
-//!   書き込みに失敗したとき、メモリだけ信頼済みになって再起動で消える、という食い違いを作らない。
-//! - **このセッションだけ（`session_only`）**: 保存できない（または保存しない）信頼の別枠。
-//!   ファイルへは決して書かず、プロセスを終えれば消える。照合（[`FingerprintStore::get`]）は
-//!   こちらを先に見る。
+//! - **Saved (`saved`)**: the records in the file. A record reaches memory only **after** the file
+//!   write succeeded, so a failed write never leaves a host trusted in memory that is gone after a
+//!   restart.
+//! - **This session only (`session_only`)**: a separate slot for a trust that could not (or should
+//!   not) be saved. It is never written to the file and ends with the process. Lookups
+//!   ([`FingerprintStore::get`]) check it first.
 
 use crate::domain::error::AppError;
 use crate::infrastructure::json_file::{
@@ -20,29 +21,29 @@ use std::sync::Mutex;
 
 #[derive(Debug, Default)]
 struct State {
-    /// ファイルにある記録（`host:port` → `SHA256:...`）。
+    /// The records in the file (`host:port` → `SHA256:...`).
     saved: BTreeMap<String, String>,
-    /// このセッションだけ信頼する記録。ファイルへは出さない。
+    /// Records trusted for this session only. Never written to the file.
     session_only: BTreeMap<String, String>,
 }
 
-/// `host` と `port` からストアのキー（`host:port`）を作る。
+/// Builds the store key (`host:port`) from `host` and `port`.
 fn endpoint_key(host: &str, port: u16) -> String {
     format!("{}:{}", host, port)
 }
 
-/// フィンガープリントの永続ストア（スレッド横断で共有するため内部を [`Mutex`] で保護する）。
+/// A persistent fingerprint store (guarded by a [`Mutex`] because it is shared across threads).
 #[derive(Debug)]
 pub struct FingerprintStore {
     file_path: PathBuf,
     state: Mutex<State>,
-    /// 読み込み時の問題（壊れた原本の退避済み／書き込み拒否）。無ければ `None`。
+    /// A problem found while loading (a corrupt original set aside / writes refused). `None` if there was none.
     load_problem: Option<StoreLoadProblem>,
 }
 
 impl FingerprintStore {
-    /// 保存先ファイルを明示してストアを構築し、既存の内容をロードする。
-    /// `label` はロード時のログに出す名前。
+    /// Builds a store on the given file and loads what is already there.
+    /// `label` is the name used in the load log.
     pub fn with_path(file_path: PathBuf, label: &str) -> Self {
         let (saved, load_problem) =
             load_json_for_cache::<BTreeMap<String, String>>(&file_path, label);
@@ -56,18 +57,18 @@ impl FingerprintStore {
         }
     }
 
-    /// 保存先ファイルのパス（ラッパー側のテストが既定パスを確かめるため）。
+    /// The file path (for the wrappers' tests that check the default path).
     #[cfg(test)]
     pub(crate) fn file_path(&self) -> &std::path::Path {
         &self.file_path
     }
 
-    /// 読み込み時に問題があったか。
+    /// Whether loading ran into a problem.
     pub fn load_problem(&self) -> Option<StoreLoadProblem> {
         self.load_problem.clone()
     }
 
-    /// 記録済みフィンガープリントを返す。このセッションだけの信頼を先に見る。
+    /// Returns the recorded fingerprint, checking the session-only trust first.
     pub fn get(&self, host: &str, port: u16) -> Option<String> {
         let key = endpoint_key(host, port);
         let state = self.state.lock().unwrap();
@@ -78,14 +79,15 @@ impl FingerprintStore {
             .cloned()
     }
 
-    /// フィンガープリントを記録してファイルへ書く。既存エントリは上書きする。
+    /// Records the fingerprint and writes the file, replacing an existing entry.
     ///
-    /// 書き込みが成功してからメモリへ反映する。失敗したときはメモリ（保存済みも
-    /// セッション限りも）を一切変えず `Err` を返す。成功時は同じキーのセッション限りの記録を除く。
+    /// Memory is updated only after the write succeeded. On failure nothing in memory (saved or
+    /// session-only) changes and `Err` is returned. On success the session-only record for the
+    /// same key is dropped.
     pub fn insert(&self, host: &str, port: u16, fingerprint: &str) -> Result<(), AppError> {
         self.refuse_if_not_writable()?;
         let key = endpoint_key(host, port);
-        // ロックを握ったままディスクへ書く（並行する書き込みの順序が入れ替わらないようにするため）。
+        // Write while holding the lock so that concurrent writes cannot land out of order.
         let mut state = self.state.lock().unwrap();
         let mut next = state.saved.clone();
         next.insert(key.clone(), fingerprint.to_string());
@@ -95,7 +97,7 @@ impl FingerprintStore {
         Ok(())
     }
 
-    /// このセッションだけ信頼する。ファイルには触れず、失敗しない。
+    /// Trusts for this session only. Does not touch the file and cannot fail.
     pub fn trust_for_session(&self, host: &str, port: u16, fingerprint: &str) {
         self.state
             .lock()
@@ -104,14 +106,15 @@ impl FingerprintStore {
             .insert(endpoint_key(host, port), fingerprint.to_string());
     }
 
-    /// 記録を削除する。存在しなければ何もしない。
+    /// Removes the record. Does nothing if there is none.
     ///
-    /// セッション限りの記録はファイル不要なので無条件に除く。保存済みの記録は、
-    /// 書き込めない状態ならメモリを変える前に拒否し、書き込みが成功してからメモリへ反映する。
+    /// A session-only record needs no file, so it is always dropped. A saved record is refused
+    /// before memory changes when the store is not writable, and leaves memory only after the
+    /// write succeeded.
     pub fn remove(&self, host: &str, port: u16) -> Result<(), AppError> {
         let key = endpoint_key(host, port);
         self.state.lock().unwrap().session_only.remove(&key);
-        // NotWritable ではメモリを変える前に拒否する（変えると 2 回目の削除が素通りする）。
+        // Refuse before touching memory when NotWritable (otherwise a second removal would pass silently).
         self.refuse_if_not_writable()?;
         let mut state = self.state.lock().unwrap();
         if !state.saved.contains_key(&key) {
@@ -124,7 +127,7 @@ impl FingerprintStore {
         Ok(())
     }
 
-    /// 読めなかった原本・退避できなかった原本は、このセッションでは上書きしない。
+    /// An original that could not be read or preserved is not overwritten in this session.
     fn refuse_if_not_writable(&self) -> Result<(), AppError> {
         if matches!(self.load_problem, Some(StoreLoadProblem::NotWritable)) {
             return Err(AppError::Io(std::io::Error::other(format!(
@@ -140,7 +143,7 @@ impl FingerprintStore {
 mod tests {
     use super::*;
 
-    /// 保存先の親ディレクトリの位置に通常ファイルを置き、書き込みが必ず失敗するストアを作る。
+    /// Puts a regular file where the parent directory should be, so every write fails.
     fn failing_store() -> (tempfile::TempDir, PathBuf, FingerprintStore) {
         let dir = tempfile::tempdir().unwrap();
         let blocker = dir.path().join("blocker");
@@ -179,7 +182,7 @@ mod tests {
         set_readonly(&path, false);
         assert!(result.is_err());
         assert_eq!(store.get("h", 22).as_deref(), Some("SHA256:old"));
-        // ファイルも旧値のまま。
+        // The file keeps the old value too.
         let reloaded = FingerprintStore::with_path(path, "test");
         assert_eq!(reloaded.get("h", 22).as_deref(), Some("SHA256:old"));
     }
@@ -202,7 +205,7 @@ mod tests {
         let reloaded = FingerprintStore::with_path(path, "test");
         assert_eq!(reloaded.get("a", 22), None);
         assert_eq!(reloaded.get("b", 22).as_deref(), Some("SHA256:b"));
-        // 元のストアではセッション限りの a がまだ効く。
+        // In the original store the session-only `a` still applies.
         assert_eq!(store.get("a", 22).as_deref(), Some("SHA256:a"));
     }
 
