@@ -478,9 +478,20 @@ into the folder and `ParentDir` goes up; everything else goes to
   is resolved there first by a background job, whatever the file system
   (`request_link_resolution`), and its target is opened. Otherwise the SFTP file system has neither
   `as_shell_actionable` nor `as_web_openable`, and its items are not OS paths that
-  `[[open_rules]]` could pass on, so the result is the `ExternalOpenUnavailable` notice: **a file
-  on SFTP other than a link file is not opened by `Enter`** — nothing downloads it to a temporary
-  file for an external app (#2880).
+  `[[open_rules]]` could pass on (rules still do not apply to a remote row), so the file is
+  fetched and opened from a copy (#2880). `Enter`, a double-click, `X` and the context-menu *Open*
+  all meet in `FileExecuteController::open_directly`, which — for a file system that is a
+  fetchable remote (`is_fetchable_remote`, the same predicate as *Edit* and the diff tool) — has
+  `RemoteOpenController::start` submit a fetch job (`FetchPurpose::Open`, `op_type =
+  FETCH_FOR_OPEN`, Concurrent lane, with a progress dialog and cancel) that writes the file to
+  `%TEMP%\nextfiler-open\<session>\<name>` (name and extension kept by
+  `diff_temp::sanitize_file_name`). The total for progress comes from one `get_item` on the source.
+  When the fetch succeeds the copy is made **read-only** and opened with the local shell default
+  (the associated app), and the `toast-remote-open-read-only` info toast says it is a read-only
+  copy and that *Edit* (`E`, #1458) is what writes changes back; nothing is written back from the
+  opened copy. A failed, cancelled or unlaunchable open removes its session at once; a successful
+  session is kept, and sessions older than 24 hours (`diff_temp::OPEN_STALE_AFTER`) are removed at
+  startup and on every open.
 
 The listing is unchanged: a link to a folder is still listed among the files (type *File*, the size
 is the length of the link target), because knowing the target kind would cost one `STAT` per link.
@@ -503,8 +514,8 @@ typing the link's path in the address bar opened the target folder.
 - No created time; only the modified time can be changed ([§9.4](#94-timestamps-and-attributes)).
 - No server-side copy or move ([§9.2](#92-copy-and-move)).
 - *Edit* asks for the credential again ([§3.1](#31-entry-points)).
-- A link to a folder cannot be entered from the list, and a file cannot be opened in an external
-  app with `Enter` ([§10.1](#101-opening-an-item)).
+- A file opened with `Enter` is a read-only temporary copy, not the file on the server (changes go
+  back through *Edit*, `E`; [§10.1](#101-opening-an-item)).
 - No host certificates, and OpenSSH's own `known_hosts` is not shared ([§5](#5-host-key-verification-tofu)).
 - No keyboard-interactive authentication (servers that only allow it, such as some one-time
   password setups, cannot be used).
