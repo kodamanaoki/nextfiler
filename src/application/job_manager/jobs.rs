@@ -26,44 +26,54 @@ use std::sync::atomic::AtomicBool;
 use super::{ItemOutcome, ItemOutcomeKind, TransferUndoInfo, cross_fs_copy_items};
 use crate::domain::file_system::{NativeCopyOutcome, TransferDest};
 
-/// copy/move 実行中に「実際に作られたトップレベル宛先」を集約し、Undo 可能か（`clean`）を
-/// 判定する補助（#560）。ネイティブ捕捉・ストリーミング双方の結果を受け取り、最後に
-/// [`JobContext::transfer_undo`] へ書き出す。
+/// A helper that, while a copy/move runs, aggregates "the top-level destinations that were actually
+/// created" and decides whether the operation can be undone (`clean`) (#560). It takes the results
+/// of both the native capture and the streaming path, and finally writes them out to
+/// [`JobContext::transfer_undo`].
 struct TransferUndoAccumulator {
     items: Vec<(PathBuf, PathBuf)>,
-    /// [`items`](Self::items) と同順・同数の出所 FS（#2073）。
+    /// The source FS of each entry, in the same order and count as [`items`](Self::items) (#2073).
     item_src_fs: Vec<super::SourceFs>,
     clean: bool,
-    /// この操作で 1 件でも上書きが起きたか（ネイティブ捕捉・ストリーミング双方）。上書きは
-    /// Explorer 同様 OS が処理し旧内容は失われるため Undo 対象外で、#544 の部分失敗時の
-    /// 部分 Undo 記録の抑止にも使う（#576）。
+    /// Whether this operation overwrote even one item (both the native capture and the streaming
+    /// path). As in Explorer, the OS handles an overwrite and the old content is lost, so it is
+    /// excluded from Undo; it is also used to suppress the partial Undo record on partial failure
+    /// in #544 (#576).
     overwrote: bool,
-    /// 既存物へ着地した項目の出所（#2521）。`add_native` は `TransferDest::overwrote` から、
-    /// `add_streaming` は `ItemOutcomeKind::Landed`（既存フォルダーへの結合・トップレベル
-    /// ファイルの［上書き］, #2532）から積む。
+    /// The sources of the items that landed on an existing item (#2521). `add_native` pushes from
+    /// `TransferDest::overwrote`, and `add_streaming` from `ItemOutcomeKind::Landed` (a merge into
+    /// an existing folder, or an [Overwrite] of a top-level file, #2532).
     overwritten: Vec<PathBuf>,
-    /// move の出所削除が失敗し「コピー済みだが出所も残る」中間状態が生じたか（#544 Phase 2）。
-    /// true のとき完了済み項目は完全な move ではない（出所が残存）ため、失敗時の部分 Undo
-    /// （dest を出所へ戻す）が現存する出所と衝突する。可逆 Move 記録を抑止するのに使う。
+    /// Whether a move's source deletion failed and left the intermediate state "copied, but the
+    /// source remains too" (#544 Phase 2). When true, the completed items are not a complete move
+    /// (the source survives), so the partial Undo on failure (putting dest back to the source)
+    /// would collide with the source that still exists. Used to suppress the reversible Move
+    /// record.
     move_source_retained: bool,
-    /// アクセス権を調整した項目の**調整前**のアクセス権（#1583）。移動だけが埋める。
+    /// The access rights of the items whose access rights were adjusted, **before** the adjustment
+    /// (#1583). Only a move fills it.
     acl_snapshots: Vec<crate::domain::acl::AclSnapshot>,
-    /// 展開（`expand_descended`）が持ち帰った項目ごとの配置（#2033）。降下の指示が無ければ空。
+    /// The placement of each item that the expansion (`expand_descended`) brought back (#2033).
+    /// Empty when there was no descent instruction.
     descended_placements:
         std::collections::HashMap<PathBuf, crate::domain::file_system::DescendedPlacement>,
-    /// 跨 FS 転送が控えた配下の着地（#2531）。キーはトップレベル項目の出所。`Copied` /
-    /// `Converted` / `Landed` だけが入る（`CopiedPartial` 等は宛先の木が出所と対応していない）。
-    /// `Landed`（既存フォルダーへの結合, #2532）も配下は実際に運んでいるので、タグの追従に要る。
+    /// The landings of descendants that a cross-FS transfer noted (#2531). The key is the source of
+    /// the top-level item. Only `Copied` / `Converted` / `Landed` go in (for `CopiedPartial` and
+    /// the like, the destination tree does not correspond to the source). `Landed` (a merge into
+    /// an existing folder, #2532) also carried its descendants for real, so it is needed to make
+    /// tags follow.
     descendant_items: std::collections::HashMap<PathBuf, Vec<super::DescendantLanding>>,
-    /// 移動で出所が残ったトップレベル項目の `(出所 FS, 出所)`（#2543）。`mark_sources_retained`
-    /// だけが積む。
+    /// `(source FS, source)` of the top-level items whose source remained after a move (#2543).
+    /// Only `mark_sources_retained` pushes to it.
     retained_sources: Vec<(super::SourceFs, PathBuf)>,
-    /// `items` に載らない実変更があったか（#2633）。途中で失敗・中断した項目が宛先に作った・
-    /// 書いた物を残したとき（`ItemOutcomeKind::Failed { wrote: true }`）に立つ。
+    /// Whether there was a real change that does not appear in `items` (#2633). Set when an item
+    /// that failed or was interrupted midway left what it created or wrote at the destination
+    /// (`ItemOutcomeKind::Failed { wrote: true }`).
     changed_any: bool,
-    /// 移動の後始末（#2029）が実際に消した出所フォルダー（#2784）。
+    /// The source folders that the move's cleanup (#2029) actually removed (#2784).
     removed_sources: Vec<super::RemovedSource>,
-    /// 移動ジョブが `ensure_dest_subdir` で確かめた／作った宛先の中間フォルダー（#2784）。
+    /// The intermediate destination folders that the move job confirmed or created with
+    /// `ensure_dest_subdir` (#2784).
     ensured_dirs: std::collections::HashMap<Vec<String>, PathBuf>,
 }
 
@@ -86,18 +96,20 @@ impl TransferUndoAccumulator {
         }
     }
 
-    /// 宛先の下に確かめた／作った中間フォルダーを取り込む（#2784）。
+    /// Takes in the intermediate folders under the destination that were confirmed or created
+    /// (#2784).
     fn note_ensured_dirs(&mut self, dirs: std::collections::HashMap<Vec<String>, PathBuf>) {
         self.ensured_dirs = dirs;
     }
 
-    /// 移動の後始末が実際に消した出所フォルダーを取り込む（#2784）。
+    /// Takes in the source folders that the move's cleanup actually removed (#2784).
     fn note_removed_sources(&mut self, removed: Vec<super::RemovedSource>) {
         self.removed_sources = removed;
     }
 
-    /// 展開が持ち帰った項目ごとの配置を取り込む（#2033）。降下の指示が無ければ空で、
-    /// そのときの記録は従来どおり投入時の配置を使う。
+    /// Takes in the placement of each item that the expansion brought back (#2033). Empty when
+    /// there was no descent instruction, in which case the record uses the placement at
+    /// submission time as before.
     fn note_descended(
         &mut self,
         placements: std::collections::HashMap<
@@ -108,22 +120,25 @@ impl TransferUndoAccumulator {
         self.descended_placements = placements;
     }
 
-    /// アクセス権の調整結果を取り込む（#1583）。
+    /// Takes in the result of the access-rights adjustment (#1583).
     ///
-    /// **失敗した調整でも、そこまでに書き換えたぶんは受け取る**——書き換えてしまった項目を
-    /// 履歴へ載せないと、Undo が「移動は戻したのに権限は調整されたまま」を作る。
+    /// **Even for a failed adjustment, it accepts what was rewritten up to that point** — if the
+    /// items that were already rewritten are not put in the history, Undo produces "the move was
+    /// reverted but the permissions are still adjusted".
     fn add_acl_snapshots(&mut self, snapshots: Vec<crate::domain::acl::AclSnapshot>) {
         self.acl_snapshots.extend(snapshots);
     }
 
-    /// 出所が残ったトップレベル項目を記録する（#2531 / #2543）。変換して書き出した項目と、
-    /// 出所の削除で消えなかった項目。
+    /// Records the top-level items whose source remained (#2531 / #2543): items that were
+    /// converted and written out, and items that the source deletion did not remove.
     ///
-    /// 完了済み項目の出所が残るため、失敗時の部分 Undo を可逆 Move として記録しない（中間状態を
-    /// 放置せず安全停止、#544 Phase 2）。**ジョブ全体の印（`move_source_retained`）はここから
-    /// 導く**——別々に立てると片方だけ立つ経路ができる。
+    /// Because the source of a completed item remains, the partial Undo on failure is not recorded
+    /// as a reversible Move (it stops safely instead of leaving the intermediate state, #544
+    /// Phase 2). **The job-wide flag (`move_source_retained`) is derived from here** — setting
+    /// them separately would create a route where only one of them is set.
     ///
-    /// 鍵は出所 FS と境界パスの対（別の接続先の同じパスを区別する）。`src_fs` は `srcs` の出所 FS。
+    /// The key is the pair of the source FS and the boundary path (to tell apart the same path on
+    /// different connection targets). `src_fs` is the source FS of `srcs`.
     fn mark_sources_retained(&mut self, src_fs: &Arc<dyn FileSystem>, srcs: &[PathBuf]) {
         self.retained_sources.extend(
             srcs.iter()
@@ -134,26 +149,33 @@ impl TransferUndoAccumulator {
         }
     }
 
-    /// 複数の出所 FS にまたがる操作は「同一 FS で完結」していないため非可逆扱い。
+    /// An operation spanning several source FSs is treated as irreversible because it is not
+    /// "completed within a single FS".
     ///
-    /// **数えるのはグループ数ではなく FS の異なり数**（#1645）。階層再現コピーはグループを
-    /// `(出所 FS, 相対階層)` で切るので、出所が 1 つでもグループは複数になりうる。グループ数で
-    /// 数えると、同一 FS で完結した転送が相対階層を持つだけで Undo 対象から落ちる。
+    /// **What is counted is the number of distinct FSs, not the number of groups** (#1645). A
+    /// hierarchy-preserving copy splits groups by `(source FS, relative hierarchy)`, so even with
+    /// one source there can be several groups. If groups were counted, a transfer that completes
+    /// within a single FS would drop out of Undo merely by having a relative hierarchy.
     fn note_src_fs_count(&mut self, count: usize) {
         if count != 1 {
             self.clean = false;
         }
     }
 
-    /// ネイティブ捕捉の結果（実宛先・上書き有無）を取り込む。上書きが起きた項目は逆操作で
-    /// 旧内容を失うため非可逆扱い（clean=false）にする（#576）。
+    /// Takes in the result of the native capture (the real destination and whether anything was
+    /// overwritten). An item that was overwritten loses its old content on the inverse operation,
+    /// so it is treated as irreversible (clean=false) (#576).
     ///
-    /// **実績の左が投入した出所自身でないもの**は、無人モードが衝突したフォルダーへ降りて
-    /// 運んだ子（`expand_colliding_folders`, #1448）で、既存フォルダーへの結合にあたる。確認
-    /// ありの結合（`TransferDest::overwrote`）と同じく非可逆・上書き扱いにする（#2528）。件数だけで
-    /// 見ると、降りた子がちょうど 1 件・スキップと相殺、のときに clean のまま通り、記録の項目が
-    /// 子になって配置を引けず、Redo は宛先直下へ・移動の Undo は出所の直下へ落ちる。
-    /// `overwritten`（項目単位の着地）には積まない——Redo / Undo の分割が降りた子を展開から外す。
+    /// **An entry whose left side is not the submitted source itself** is a child that the
+    /// unattended mode carried after descending into a colliding folder
+    /// (`expand_colliding_folders`, #1448), which amounts to a merge into an existing folder. As
+    /// with a merge with confirmation (`TransferDest::overwrote`), it is treated as irreversible
+    /// and as an overwrite (#2528). Looking at the counts alone, when exactly one child descended
+    /// and it was offset by a skip, the record passes as clean; the record's item then becomes the
+    /// child, its placement cannot be looked up, and Redo falls directly under the destination and
+    /// the move's Undo directly under the source.
+    /// It is not pushed to `overwritten` (the per-item landings) — the Redo / Undo split takes the
+    /// descended child out of the expansion.
     fn add_native(
         &mut self,
         src_fs: &Arc<dyn FileSystem>,
@@ -163,9 +185,10 @@ impl TransferUndoAccumulator {
         if dests.len() != paths.len() {
             self.clean = false;
         }
-        // 両側を同じ正規化へ通して比べる（ローカル FS は `item.src` を正規化済みで返す）。綴りの
-        // 差で一致を外すと、降りていない転送まで黙って Undo 対象から落ちる。集合にするのは、
-        // 1 万件の転送で件数の 2 乗の比較にしないため。
+        // Compare both sides after passing them through the same normalization (the local FS returns
+        // `item.src` already normalized). If a difference in spelling broke the match, even a
+        // transfer that did not descend would silently drop out of Undo. A set is used so that a
+        // 10,000-item transfer does not turn into a comparison quadratic in the item count.
         let normalize = crate::domain::virtual_path::normalize_path_buf;
         let submitted: std::collections::HashSet<PathBuf> =
             paths.iter().map(|p| normalize(p)).collect();
@@ -187,12 +210,15 @@ impl TransferUndoAccumulator {
         }
     }
 
-    /// ストリーミングコピーの結果（`ItemOutcome`）を取り込む。完全コピー以外は非可逆。
+    /// Takes in the result of the streaming copy (`ItemOutcome`). Anything other than a complete
+    /// copy is irreversible.
     ///
-    /// **既存物へ着地した項目**（`Landed`, #2532）は、`add_native` の `TransferDest::overwrote` と
-    /// 同じく実績に載せたうえで非可逆・上書き扱いにし、項目単位の `overwritten` へ積む。載せない
-    /// と、移動の Undo / Redo の分割（`split_move`）がこの項目を「済み」として向こう側の記録へ
-    /// 移し、次の取り消しが利用者の既存フォルダーを中身ごと運ぶ。
+    /// **An item that landed on an existing item** (`Landed`, #2532) is put in the results just
+    /// like `TransferDest::overwrote` in `add_native`, treated as irreversible and as an
+    /// overwrite, and pushed to the per-item `overwritten`. If it were not put in, the move's
+    /// Undo / Redo split (`split_move`) would treat this item as "done" and move it to the record
+    /// on the other side, and the next cancellation would carry the user's existing folder along
+    /// with its contents.
     fn add_streaming(&mut self, src_fs: &Arc<dyn FileSystem>, outcomes: &[ItemOutcome]) {
         for o in outcomes {
             if let ItemOutcomeKind::Landed { .. } = o.kind {
@@ -201,11 +227,12 @@ impl TransferUndoAccumulator {
                 self.overwritten.push(o.src.clone());
             }
             match &o.kind {
-                // 変換して書き出した項目（#1874）も**完全な転送として記録する**。宛先には
-                // 運ぶべきものが残らず作られており、Copy の取り消し（＝作った `.docx` を消す）は
-                // 何も失わない。Move で出所を消さないことは別の軸（`retained_sources`）が
-                // 担う——ここで `clean` を落とすと、安全に取り消せるコピーまで Undo 対象外に
-                // なる（PR#1884 レビュー P2）。
+                // An item that was converted and written out (#1874) is also **recorded as a
+                // complete transfer**. Everything that had to be carried was created at the
+                // destination, and canceling the Copy (i.e. deleting the `.docx` that was created)
+                // loses nothing. Not deleting the source on a Move is handled by another axis
+                // (`retained_sources`) — dropping `clean` here would take even a copy that can be
+                // canceled safely out of Undo (PR#1884 review P2).
                 ItemOutcomeKind::Copied { dest }
                 | ItemOutcomeKind::Converted { dest }
                 | ItemOutcomeKind::Landed { dest } => {
@@ -219,10 +246,12 @@ impl TransferUndoAccumulator {
                 ItemOutcomeKind::CopiedPartial { .. } | ItemOutcomeKind::Skipped => {
                     self.clean = false;
                 }
-                // 途中まで運んで失敗した項目（#2633）は取り消せる記録に載せない——コピーは宛先に
-                // 残した物の着地を実績に持たず（指せないものは消せない）、移動は出所が残るので
-                // 戻すと衝突する。ただし宛先に残した物は実変更なので印だけ立て、Redo の系列を
-                // 捨てさせる。
+                // An item that failed after being carried partway (#2633) is not put in a record that
+                // can be canceled — a copy has no landing in its results for what it left at the
+                // destination (what cannot be pointed at cannot be deleted), and for a move the
+                // source remains, so reverting would collide. However, what was left at the
+                // destination is a real change, so only the flag is set, making the Redo series be
+                // discarded.
                 ItemOutcomeKind::Failed { wrote } => {
                     self.clean = false;
                     self.changed_any |= wrote;
@@ -231,10 +260,11 @@ impl TransferUndoAccumulator {
         }
     }
 
-    /// 上書き発生を反映し、結果を `ctx` へ書き出す。
+    /// Reflects whether an overwrite occurred and writes the result out to `ctx`.
     fn finish(mut self, conflict: &ConflictResolver, ctx: &JobContext) {
-        // ストリーミング経路（クラウド等）の上書きは ConflictResolver が記録する。上書きが
-        // 起きた操作は完全コピーではない（clean=false）かつ Undo 対象外（overwrote=true, #576）。
+        // Overwrites on the streaming route (cloud and the like) are recorded by the
+        // ConflictResolver. An operation in which an overwrite occurred is not a complete copy
+        // (clean=false) and is excluded from Undo (overwrote=true, #576).
         if conflict.overwrote() {
             self.clean = false;
             self.overwrote = true;
@@ -263,27 +293,32 @@ impl TransferUndoAccumulator {
     }
 }
 
-/// Move が**出所を削除してよい**項目（#1516 / #1874）。
+/// The items whose **source a Move may delete** (#1516 / #1874).
 ///
-/// 完全コピー（`Copied`）だけが対象。他は 1 件ずつ理由が違うが、答えは同じ「消さない」:
+/// Only a complete copy (`Copied`) qualifies. The others each have a different reason, but the
+/// answer is the same: "do not delete":
 ///
-/// - `CopiedPartial`: 配下にスキップが残る。消すと未コピー項目を失う
-/// - `Converted`: 書き出した `.docx` は Drive のネイティブ文書と**同一物ではない**。消すと
-///   コメント・変更履歴・共同編集の状態が復元できない（Drive の削除はごみ箱を経由しない）
-/// - `Skipped`: そもそも宛先に何も無い
-/// - `Failed`: 運べていない子が出所に残る。宛先には失敗するまでに運んだ分が残りうる
-///   （`wrote`、#2633）が、出所を消すと残りを失う
+/// - `CopiedPartial`: skips remain among the descendants. Deleting would lose the uncopied items
+/// - `Converted`: the written-out `.docx` is **not the same thing** as the Drive native document.
+///   Deleting it would make the comments, the revision history and the co-editing state
+///   unrecoverable (Drive deletion does not go through the Recycle Bin)
+/// - `Skipped`: there is nothing at the destination to begin with
+/// - `Failed`: the children that could not be carried remain at the source. What was carried
+///   before the failure may remain at the destination (`wrote`, #2633), but deleting the source
+///   would lose the rest
 ///
-/// **関数に切り出しているのは、この写像がジョブを 1 本組まないと観測できなかったから。**
-/// 種別を 1 つ足したときに「消してよい側」へ倒す間違いは、実アカウントのデータ損失に直結する
-/// のに、`MoveJob` の中に埋まっていると変異が素通りする（PR#1884 レビュー P1 の隣にあった穴）。
-/// 外部 D&D 側の同じ問い（`deletable_move_sources`）も独立した関数になっている。
+/// **This is extracted into a function because the mapping could not be observed without
+/// assembling a whole job.** A mistake that tips toward the "may delete" side when a kind is added
+/// leads straight to data loss in a real account, yet while it is buried inside `MoveJob` a
+/// mutation slips through (a hole that sat next to PR#1884 review P1). The same question on the
+/// external D&D side (`deletable_move_sources`) is also an independent function.
 fn sources_safe_to_delete(outcomes: Vec<ItemOutcome>) -> Vec<PathBuf> {
     outcomes
         .into_iter()
         .filter_map(|o| match o.kind {
-            // 既存物へ着地した項目（#2532）も配下まで残らず運んでいる。着いた側が利用者の既存物
-            // だというのは Undo の記録の話で、出所を消してよいかとは関係しない。
+            // An item that landed on an existing item (#2532) also carried everything down to the
+            // descendants. That the side it arrived at is the user's existing item is a matter of
+            // the Undo record and has nothing to do with whether the source may be deleted.
             ItemOutcomeKind::Copied { .. } | ItemOutcomeKind::Landed { .. } => Some(o.src),
             ItemOutcomeKind::Converted { .. }
             | ItemOutcomeKind::CopiedPartial { .. }
@@ -293,13 +328,16 @@ fn sources_safe_to_delete(outcomes: Vec<ItemOutcome>) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Move で出所が残る項目のうち、**削除を試みる前から残ると分かっている**もの（#2543）。
+/// Of the items whose source remains after a Move, those **known to remain before any deletion is
+/// attempted** (#2543).
 ///
-/// [`sources_safe_to_delete`] と対。変換して書き出した項目（`Converted`）だけが該当する。
-/// 出所の削除を試みて消えなかった項目は、削除の結果を見るまで分からないので、ここには入らない。
+/// The counterpart of [`sources_safe_to_delete`]. Only an item that was converted and written out
+/// (`Converted`) qualifies. An item whose source deletion was attempted but which was not removed
+/// cannot be known until the deletion result is seen, so it does not belong here.
 ///
-/// 網羅 `match` にしてあるのは対の関数と同じ理由——出所を残す種別を 1 つ足したときに、ここから
-/// 漏れる変異をコンパイラに止めさせる（漏れるとその頂点のタグが剥がれる）。
+/// The `match` is exhaustive for the same reason as in the counterpart function — when a kind that
+/// leaves the source is added, the compiler stops the mutation that leaks out of here (if it
+/// leaked, the tags of that top-level item would be stripped).
 fn sources_kept_by_conversion(outcomes: &[ItemOutcome]) -> Vec<PathBuf> {
     outcomes
         .iter()
@@ -314,18 +352,22 @@ fn sources_kept_by_conversion(outcomes: &[ItemOutcome]) -> Vec<PathBuf> {
         .collect()
 }
 
-/// 移動の検証（#2621）で、消してよい出所を**照合の結果で**絞る。戻り値は `(消す, 残す)`。
+/// In the move verification (#2621), narrows down the sources that may be deleted **by the result
+/// of the comparison**. The return value is `(delete, keep)`.
 ///
-/// 照合は 1 ファイル単位だが、出所の削除はトップレベル単位（`delete_items_partial` へ渡すのは
-/// 投入した項目）なので、**問題の行が 1 件でも属するトップレベルは丸ごと残す**——フォルダーの
-/// 子が 1 件不一致なら、一致した兄弟ごとフォルダーを残す。行とトップレベルを結ぶのは
-/// [`UnfinishedItem::top_src`]（パスの包含では結べない FS がある。同欄の doc）。
+/// The comparison is per file, but the source deletion is per top-level item (what is passed to
+/// `delete_items_partial` is the submitted items), so **a top-level item to which even one
+/// problem row belongs is kept as a whole** — if one child of a folder does not match, the folder
+/// is kept along with the siblings that did match. What ties a row to its top-level item is
+/// [`UnfinishedItem::top_src`] (some FSs cannot be tied by path containment; see the doc of that
+/// field).
 ///
-/// 照合の行に限らず、運ばれなかった行（[`UnfinishedItem`] 一般）で絞るのにも使う
-/// （ボリュームをまたぐ検証つき移動。`MoveJob::move_by_verified_native_copy`）。
+/// It is used not only for comparison rows but also to narrow down by the rows that were not
+/// carried (any [`UnfinishedItem`]) (a verified move across volumes,
+/// `MoveJob::move_by_verified_native_copy`).
 ///
-/// `verified` が偽（照合を最後まで終えなかった＝キャンセル）なら全部残す。照合していない
-/// 項目の出所を消すと、壊れた宛先しか残らないことがある。
+/// If `verified` is false (the comparison did not finish = canceled), everything is kept. Deleting
+/// the source of an item that was not compared can leave only a broken destination.
 ///
 /// [`UnfinishedItem`]: crate::domain::file_system::UnfinishedItem
 /// [`UnfinishedItem::top_src`]: crate::domain::file_system::UnfinishedItem::top_src
@@ -337,8 +379,9 @@ fn sources_cleared_by_verify(
     if !verified {
         return (Vec::new(), copied);
     }
-    // 両側を同じ正規化へ通して比べる（シェル転送の行は正規化済みの綴りで返ることがある。
-    // `add_native` と同じ理由）。
+    // Compare both sides after passing them through the same normalization (the rows of a shell
+    // transfer may come back with an already normalized spelling; same reason as in
+    // `add_native`).
     let normalize = crate::domain::virtual_path::normalize_path_buf;
     let flagged: std::collections::HashSet<PathBuf> =
         issues.iter().map(|i| normalize(&i.top_src)).collect();
@@ -347,7 +390,8 @@ fn sources_cleared_by_verify(
         .partition(|p| !flagged.contains(&normalize(p)))
 }
 
-/// [`sources_cleared_by_verify`] をテストから呼ぶ口（モジュール外からは見えないため）。
+/// An entry for calling [`sources_cleared_by_verify`] from tests (because it is not visible from
+/// outside the module).
 #[cfg(test)]
 pub(super) fn sources_cleared_by_verify_for_test(
     copied: Vec<PathBuf>,
@@ -357,24 +401,27 @@ pub(super) fn sources_cleared_by_verify_for_test(
     sources_cleared_by_verify(copied, issues, verified)
 }
 
-/// [`sources_kept_by_conversion`] をテストから呼ぶ口（モジュール外からは見えないため）。
+/// An entry for calling [`sources_kept_by_conversion`] from tests (because it is not visible from
+/// outside the module).
 #[cfg(test)]
 pub(super) fn sources_kept_by_conversion_for_test(outcomes: &[ItemOutcome]) -> Vec<PathBuf> {
     sources_kept_by_conversion(outcomes)
 }
 
-/// [`sources_safe_to_delete`] をテストから呼ぶ口（モジュール外からは見えないため）。
+/// An entry for calling [`sources_safe_to_delete`] from tests (because it is not visible from
+/// outside the module).
 #[cfg(test)]
 pub(super) fn sources_safe_to_delete_for_test(outcomes: Vec<ItemOutcome>) -> Vec<PathBuf> {
     sources_safe_to_delete(outcomes)
 }
 
-/// `add_streaming` の結果（記録した `(出所, 宛先)` と `clean`）をテストから読む口。
+/// An entry for reading the result of `add_streaming` (the recorded `(source, destination)` and
+/// `clean`) from tests.
 ///
-/// [`TransferUndoAccumulator`] はジョブの内部状態で、外から観測できるのは `JobContext` へ
-/// 書き出した後だけ。**どの `ItemOutcomeKind` が Undo の記録に載るか**は結果へ直結する規則
-/// （PR#1884 レビュー P2 で、変換したコピーが黙って落ちていた）なので、ジョブ 1 本を組まずに
-/// この写像だけを固定できるようにしておく。
+/// [`TransferUndoAccumulator`] is the internal state of a job, and it can be observed from outside
+/// only after it has been written out to `JobContext`. **Which `ItemOutcomeKind` goes into the
+/// Undo record** is a rule tied directly to the outcome (in PR#1884 review P2, a converted copy
+/// was silently dropped), so this mapping alone can be pinned without assembling a whole job.
 #[cfg(test)]
 pub(super) fn undo_accumulation_for_test(
     src_fs: &Arc<dyn FileSystem>,
@@ -385,7 +432,7 @@ pub(super) fn undo_accumulation_for_test(
     (acc.items, acc.clean)
 }
 
-/// `add_streaming` が `descendant_items` へ写した結果だけを返す（#2531）。
+/// Returns only what `add_streaming` copied into `descendant_items` (#2531).
 #[cfg(test)]
 pub(super) fn descendant_items_for_test(
     src_fs: &Arc<dyn FileSystem>,
@@ -396,8 +443,8 @@ pub(super) fn descendant_items_for_test(
     acc.descendant_items
 }
 
-/// `add_streaming` のあとに `mark_sources_retained` を呼んだ結果（`retained_sources` と
-/// ジョブ全体の `move_source_retained`）をテストから読む口（#2543）。
+/// An entry for reading from tests the result of calling `mark_sources_retained` after
+/// `add_streaming` (`retained_sources` and the job-wide `move_source_retained`) (#2543).
 #[cfg(test)]
 pub(super) fn retained_after_marking_for_test(
     src_fs: &Arc<dyn FileSystem>,
@@ -410,12 +457,14 @@ pub(super) fn retained_after_marking_for_test(
     (acc.retained_sources, acc.move_source_retained)
 }
 
-/// 転送後のアクセス権の調整を宛先 FS へ委ねる（#1583）。コピーと移動で同じ 1 本を通す。
+/// Delegates the post-transfer access-rights adjustment to the destination FS (#1583). Copy and
+/// move go through this same single function.
 ///
-/// **FS の種類を判定しない**——アクセス権を持たない FS（クラウド / 接続型）は
-/// [`WritableFileSystem::adjust_transfer_acl`] の既定実装（何もしない）に乗っており、
-/// ここで `is_local` のような検査を足すと、判定が FS 側とジョブ側の 2 か所に割れる。
-/// 書き込みできない FS はそもそもこの経路に来ないが、来ても何も起きない側へ倒す。
+/// **It does not check the kind of FS** — an FS that has no access rights (cloud / connection)
+/// relies on the default implementation of [`WritableFileSystem::adjust_transfer_acl`] (which does
+/// nothing), and adding a check such as `is_local` here would split the decision between two
+/// places, the FS side and the job side. An FS that cannot be written to does not come down this
+/// route in the first place, but if it does, it is tipped toward the side where nothing happens.
 ///
 /// [`WritableFileSystem::adjust_transfer_acl`]:
 ///     crate::domain::file_system::WritableFileSystem::adjust_transfer_acl
@@ -436,14 +485,17 @@ fn adjust_transfer_acl(
         .unwrap_or_else(|| (Vec::new(), Ok(())))
 }
 
-/// ネイティブ転送の**前**に、出所ツリーのフォルダーの更新日時を採る（#1486）。
+/// Captures the modification times of the folders of the source tree **before** a native transfer
+/// (#1486).
 ///
-/// 戻り値は `paths` と同じ並び。採らない（機能オフ / 宛先が受け付けない / 相対セグメント列で
-/// 子を指せない）ときは空の `Vec` を返し、[`restore_native_dir_times`] 側が何もしない。
+/// The return value is in the same order as `paths`. When nothing is captured (the feature is off
+/// / the destination does not accept it / children cannot be pointed at with a relative segment
+/// list), it returns an empty `Vec`, and [`restore_native_dir_times`] does nothing.
 ///
-/// **転送の前に採るのは移動のため**。シェル任せの転送は途中経過を覗けず、移動し終えた時点で
-/// 出所は消えている。コピーも同じ形に揃えてある——出所が転送中に書き換わっても、利用者が
-/// 見ていた値がそのまま宛先に載る。
+/// **It is captured before the transfer because of moves.** A transfer left to the shell cannot be
+/// peeked at midway, and by the time the move has finished the source is gone. Copy is aligned to
+/// the same shape — even if the source is rewritten during the transfer, the value the user was
+/// looking at goes onto the destination as it was.
 fn capture_native_dir_times(
     enabled: bool,
     src_fs: &dyn FileSystem,
@@ -469,12 +521,15 @@ fn capture_native_dir_times(
         .collect()
 }
 
-/// [`capture_native_dir_times`] で採った更新日時を、捕捉できた実宛先へ書き戻す（#1486）。
+/// Writes the modification times captured by [`capture_native_dir_times`] back to the real
+/// destinations that could be captured (#1486).
 ///
-/// 対応付けは `TransferDest::src`（入力の `paths` の要素そのもの）で引く。**捕捉件数は
-/// `paths` より少なくなりうる**（転送できなかった項目・捕捉非対応の FS）ので、`dests` の側から
-/// 引いて、無い項目には何もしない。索引は先に 1 回だけ組む——`paths` を項目ごとに線形探索
-/// すると、選択が数千件ある転送で件数の 2 乗のパス比較になる。
+/// The correspondence is looked up by `TransferDest::src` (the very element of the input
+/// `paths`). **The number of captures can be smaller than `paths`** (items that could not be
+/// transferred, FSs that do not support capture), so it looks up from the `dests` side and does
+/// nothing for items that are absent. The index is built only once up front — scanning `paths`
+/// linearly for each item would turn a transfer with thousands of selected items into path
+/// comparisons quadratic in the item count.
 fn restore_native_dir_times(
     dest_fs: &dyn FileSystem,
     paths: &[PathBuf],
@@ -495,19 +550,24 @@ fn restore_native_dir_times(
     }
 }
 
-/// 宛先 FS が**自分で再現した**フォルダーへ、出所の更新日時を書き戻す（#1854）。
+/// Writes the source's modification times back to the folders that the destination FS **reproduced
+/// on its own** (#1854).
 ///
-/// [`restore_native_dir_times`] と対になる、同じ目的の 2 本目。分かれているのは**実宛先を
-/// 知っている場所が違う**からで、書き戻しの規約（深いほうから・ベストエフォート）は
-/// [`transfer_timestamps::apply_modified`] の 1 本を共有する。
+/// The second function with the same purpose, paired with [`restore_native_dir_times`]. They are
+/// separate because **the place that knows the real destination differs**, while the write-back
+/// convention (deepest first, best effort) shares the single
+/// [`transfer_timestamps::apply_modified`].
 ///
-/// - 前走査の側は、相対セグメント列で子を指せる宛先だけが対象（合成パスが有効なアドレスに
-///   なる FS）。設定は [`capture_native_dir_times`] が見ていて、オフなら空が返る。
-/// - こちらは、サーバーサイド転送でフォルダーを受け付けず**器の作成＋配下のコピー**で階層を
-///   再現する宛先（Google Drive。#1844）。器を作ったのは FS 自身なので実 id を持てる。
+/// - The pre-scan side targets only destinations where children can be pointed at with a relative
+///   segment list (an FS where a synthetic path becomes a valid address). The setting is looked at
+///   by [`capture_native_dir_times`], and if it is off, empty is returned.
+/// - This side is for destinations (Google Drive, #1844) that do not accept a folder in a
+///   server-side transfer and reproduce the hierarchy by **creating a container plus copying the
+///   descendants**. The FS itself created the container, so it can hold the real id.
 ///
-/// **`enabled` を明示で受ける**のは、採取が FS 側で無条件に行われるため——1 件も往復を増やさず
-/// 採れる値なので FS には設定を渡しておらず、`reproduced` が空かどうかは関門にならない。
+/// **`enabled` is received explicitly** because the capture is done unconditionally on the FS
+/// side — it is a value that can be taken without adding even one round trip, so the setting is
+/// not passed to the FS, and whether `reproduced` is empty is not a gate.
 ///
 /// [`transfer_timestamps::apply_modified`]: super::transfer_timestamps::apply_modified
 fn restore_reproduced_dir_times(
@@ -521,21 +581,25 @@ fn restore_reproduced_dir_times(
     super::transfer_timestamps::apply_modified(dest_fs, reproduced);
 }
 
-/// [`group_transfer_items`] のグループ: 出所 FS と宛先の相対階層が同じ `(パス, 表示名, 宛先名)` 群。
+/// A group of [`group_transfer_items`]: the `(path, display name, destination name)` entries that
+/// share the same source FS and the same relative hierarchy at the destination.
 pub(super) struct TransferGroup {
-    /// このグループの出所 FS。
+    /// The source FS of this group.
     pub(super) fs: Arc<dyn FileSystem>,
-    /// 宛先ディレクトリの下に切るサブフォルダーのセグメント列（#1645）。空 ＝ 宛先直下。
+    /// The segment list of the subfolder cut under the destination directory (#1645). Empty =
+    /// directly under the destination.
     pub(super) rel_dir: Vec<String>,
-    /// `(パス, 表示名, 宛先名)` の組。表示名は進捗ダイアログ用（#467）、宛先名は集中複写 /
-    /// 集中移動が畳んだ名前（#1479。`None` ＝ 出所の名前のまま）。
+    /// The `(path, display name, destination name)` tuples. The display name is for the progress
+    /// dialog (#467); the destination name is the name that a flatten copy / flatten move folded
+    /// (#1479; `None` = keep the source's name).
     pub(super) items: Vec<(PathBuf, String, Option<String>)>,
 }
 
 impl TransferGroup {
-    /// 3 本の平行な列へ割る。**FS の入口が受け取る形はこの 3 本**なので、割る場所を 1 つに
-    /// 閉じてある——呼び出し側で別々に組むと、片方だけ絞ったときに黙って並びがずれる
-    /// （`transfer_items` が `srcs` と `intended` を 1 つの列から導いているのと同じ理由）。
+    /// Splits into three parallel columns. **The shape that the FS entry points receive is exactly
+    /// these three**, so the place where the split happens is closed into one — if the caller
+    /// built them separately, narrowing only one of them would silently shift the order (the same
+    /// reason `transfer_items` derives `srcs` and `intended` from a single list).
     fn split(&self) -> (Vec<PathBuf>, Vec<String>, Vec<Option<String>>) {
         let mut paths = Vec::with_capacity(self.items.len());
         let mut names = Vec::with_capacity(self.items.len());
@@ -549,16 +613,18 @@ impl TransferGroup {
     }
 }
 
-/// まだ一度も試されていないグループの項目を、未試行（`NotAttempted`）の行にする（#2638）。
+/// Turns the items of groups that have never been tried into not-attempted (`NotAttempted`) rows
+/// (#2638).
 ///
-/// グループは出所 FS ごとに順に転送し、失敗で止まる。止まった後のグループは**試す機会が
-/// 無かった**——一覧（#1904）に載せないと再試行の入口が無い。`top_src` は項目自身（グループ内の
-/// 項目はトップレベル）。`rel_dir` は空で足りる——再試行側（`retry_source`）が owner の
-/// `rel_dir` を足し、`src == top_src` の行には owner の `dest_name` を引き継ぐ。
-/// 名前は `TransferGroup` の表示名（フラット id 系ではパスから導けない）。
+/// Groups are transferred in order, one source FS at a time, and stop on failure. The groups after
+/// the stop **never had a chance to be tried** — unless they are put in the list (#1904), there
+/// is no entry point for a retry. `top_src` is the item itself (items in a group are top-level).
+/// An empty `rel_dir` is enough — the retry side (`retry_source`) adds the owner's `rel_dir` and
+/// carries the owner's `dest_name` over to the row where `src == top_src`. The name is the
+/// `TransferGroup` display name (on flat-id file systems it cannot be derived from the path).
 fn untried_group_rows(groups: &[TransferGroup], unfinished: &mut super::UnfinishedRows) {
     for g in groups {
-        // 行の出所 FS はそのグループの FS（#2648）。
+        // The source FS of a row is the FS of that group (#2648).
         unfinished.extend(
             &g.fs,
             g.items.iter().map(
@@ -575,10 +641,10 @@ fn untried_group_rows(groups: &[TransferGroup], unfinished: &mut super::Unfinish
     }
 }
 
-/// ネイティブ転送（サーバーサイド / OS レベルの `copy_items` / `move_items`）を
-/// 使えるかを判定する。同一インスタンスかつ src 側が `supports_native_transfer()`
-/// を満たす場合のみ true。それ以外（別 FS・別アカウント・ネイティブ転送非対応）は
-/// `cross_fs_copy_items` のストリーミング経路へフォールバックする。
+/// Decides whether a native transfer (the server-side / OS-level `copy_items` / `move_items`) can
+/// be used. True only when they are the same instance and the src side satisfies
+/// `supports_native_transfer()`. Otherwise (a different FS, a different account, no native
+/// transfer support) it falls back to the streaming route of `cross_fs_copy_items`.
 fn use_native_transfer(src_fs: &dyn FileSystem, dest_fs: &dyn FileSystem) -> bool {
     is_same_filesystem(src_fs, dest_fs)
         && src_fs
@@ -586,32 +652,38 @@ fn use_native_transfer(src_fs: &dyn FileSystem, dest_fs: &dyn FileSystem) -> boo
             .is_some_and(|w| w.supports_native_transfer())
 }
 
-/// コピー/移動対象の項目を、**出所 FS のインスタンス同一性**（`is_same_filesystem` =
-/// `Arc::ptr_eq`）と**宛先の相対階層**（[`TransferSource::rel_dir`], #1645）でグループ化する。
-/// 各グループ内は同一 FS インスタンス・同一宛先なので、ネイティブ一括転送（`copy_items` /
-/// `move_items`）かストリーミングかをグループ単位で振り分けられる。最初に現れた順序を保つ。
+/// Groups the copy/move items by the **instance identity of the source FS** (`is_same_filesystem`
+/// = `Arc::ptr_eq`) and the **relative hierarchy at the destination**
+/// ([`TransferSource::rel_dir`], #1645). Within each group the FS instance and the destination are
+/// the same, so whether to use a native bulk transfer (`copy_items` / `move_items`) or streaming
+/// can be decided per group. The order of first appearance is preserved.
 ///
-/// 各項目は `(パス, 表示名)` のペアで保持する。表示名は進捗ダイアログ用で、Google Drive の
-/// ように `gdrive://{id}` パスから実名を導けない FS で使う（#467）。
+/// Each item is held as a `(path, display name)` pair. The display name is for the progress
+/// dialog and is used on file systems like Google Drive, where the real name cannot be derived
+/// from the `gdrive://{id}` path (#467).
 pub(super) fn group_transfer_items(items: &[TransferSource]) -> Vec<TransferGroup> {
     group_items(items, true)
 }
 
-/// 項目を**出所 FS だけ**でグループ化する（#1757）。宛先を持たない操作（削除）用。
+/// Groups the items by the **source FS only** (#1757). For operations that have no destination
+/// (delete).
 ///
-/// [`group_transfer_items`] との差は `rel_dir` を見ないこと。削除には宛先が無く、したがって
-/// 「宛先の下に切るサブフォルダー」も無い——`rel_dir` で割ると、同じ FS の項目が
-/// 意味の無い理由で複数グループに分かれ、`delete_items` の呼び出し回数だけが増える。
+/// The difference from [`group_transfer_items`] is that it does not look at `rel_dir`. A delete
+/// has no destination, and therefore no "subfolder cut under the destination" either — if split by
+/// `rel_dir`, items of the same FS would be divided into several groups for no meaningful reason,
+/// and only the number of `delete_items` calls would grow.
 ///
-/// 実際には削除の項目列は `rel_dir` が空のまま作られるので現状は同じ結果になるが、
-/// **そう作られていることに依存しない**——依存すると、削除の入口が階層再現の項目列を
-/// 受け取れるようになった日に黙って挙動が変わる。
+/// In practice the delete item list is built with `rel_dir` left empty, so the result is the same
+/// for now, but **it does not depend on its being built that way** — depending on it would
+/// silently change the behavior on the day the delete entry point becomes able to receive the item
+/// list of a hierarchy-preserving copy.
 pub(super) fn group_by_src_fs(items: &[TransferSource]) -> Vec<TransferGroup> {
     group_items(items, false)
 }
 
-/// [`group_transfer_items`] / [`group_by_src_fs`] の実体。`split_by_rel_dir` が偽なら
-/// 出所 FS だけでまとめる（グループの `rel_dir` は最初に現れた項目のもの）。
+/// The implementation of [`group_transfer_items`] / [`group_by_src_fs`]. If `split_by_rel_dir` is
+/// false, it groups by the source FS only (the group's `rel_dir` is that of the first item to
+/// appear).
 fn group_items(items: &[TransferSource], split_by_rel_dir: bool) -> Vec<TransferGroup> {
     let mut groups: Vec<TransferGroup> = Vec::new();
     for item in items {
@@ -633,7 +705,8 @@ fn group_items(items: &[TransferSource], split_by_rel_dir: bool) -> Vec<Transfer
     groups
 }
 
-/// グループ列に現れる**出所 FS の異なり数**（[`TransferUndoAccumulator::note_src_fs_count`] 用）。
+/// The **number of distinct source FSs** appearing in the group list (for
+/// [`TransferUndoAccumulator::note_src_fs_count`]).
 pub(super) fn distinct_src_fs_count(groups: &[TransferGroup]) -> usize {
     let mut seen: Vec<&Arc<dyn FileSystem>> = Vec::new();
     for group in groups {
@@ -647,16 +720,20 @@ pub(super) fn distinct_src_fs_count(groups: &[TransferGroup]) -> usize {
     seen.len()
 }
 
-/// 宛先 `base` の下に相対階層 `rel_dir` を作り、**実際に作られた宛先**を返す（#1645）。
+/// Creates the relative hierarchy `rel_dir` under the destination `base` and returns **the
+/// destination that was actually created** (#1645).
 ///
-/// 作成回数を相対パスの実数に抑えるため、作った（または既にあった）プレフィックスを `cache` に
-/// 覚える——中間フォルダーの作成はクラウドでも遅い（#445）。`rel_dir` が空なら `base` をそのまま
-/// 返し、API を 1 回も呼ばない（＝従来経路のコストは変わらない）。
+/// To keep the number of creations down to the actual number of relative paths, the prefixes that
+/// were created (or already existed) are remembered in `cache` — creating an intermediate folder
+/// is slow even on the cloud (#445). If `rel_dir` is empty, it returns `base` as is and calls the
+/// API not even once (= the cost of the conventional route does not change).
 ///
-/// 作法は [`copy_one_item`](crate::application::job_manager) のディレクトリ作成と同じ:
-/// **戻り値を次の親にする**（ID ベース FS では合成パスが無効 id になるため）。既存の同名
-/// フォルダーは先に `resolve_existing` で拾う——ID ベース FS はこれが無いと毎回作ってしまい、
-/// パスベース FS は `Ok(None)` を返すので `create_dir` の失敗を「既にある」と読んで合成パスで続ける。
+/// The manner is the same as the directory creation in
+/// [`copy_one_item`](crate::application::job_manager): **the return value becomes the next
+/// parent** (because on an ID-based FS a synthetic path becomes an invalid id). An existing folder
+/// of the same name is picked up first with `resolve_existing` — without it an ID-based FS would
+/// create one every time, while a path-based FS returns `Ok(None)`, so it reads a `create_dir`
+/// failure as "already exists" and continues with the synthetic path.
 pub(super) fn ensure_dest_subdir(
     dest_fs: &dyn FileSystem,
     base: &std::path::Path,
@@ -682,15 +759,17 @@ pub(super) fn ensure_dest_subdir(
             Some(existing) => existing,
             None => match w_dest_fs.create_dir(&current, segment, None) {
                 Ok(created) => created,
-                // ID ベース FS は親 id が無いと先へ進めないため失敗を伝播する。境界パスの区間が
-                // 同一性の FS（MEGA、#2763）も、合成パスを親にできないので同じ。
+                // An ID-based FS cannot proceed without the parent id, so the failure is propagated.
+                // The same goes for an FS whose boundary-path segments are the identity (MEGA,
+                // #2763), because a synthetic path cannot be made the parent.
                 Err(e)
                     if w_dest_fs.requires_create_before_write()
                         || w_dest_fs.reports_landed_identity() =>
                 {
                     return Err(e);
                 }
-                // パスベース FS は「既にある」が最頻の失敗理由なので合成パスで続行する。
+                // For a path-based FS "already exists" is the most frequent reason for failure, so
+                // it continues with the synthetic path.
                 Err(_) => target,
             },
         };
@@ -699,95 +778,113 @@ pub(super) fn ensure_dest_subdir(
     Ok(current)
 }
 
-/// ジョブ実行時に渡されるコンテキスト。進捗・キャンセル・UI 委譲先を束ねる。
+/// The context passed when a job runs. It bundles progress, cancellation and the UI delegate.
 pub struct JobContext<'a> {
-    /// 実行中のジョブの ID。`Concurrent` レーンのジョブが結果通知に自身の JobId を載せるために使う。
+    /// The ID of the running job. Used so that a job in the `Concurrent` lane can put its own
+    /// JobId in the result notification.
     pub job_id: super::JobId,
     pub progress: &'a (dyn Fn(ProgressInfo) + Send + Sync),
     pub cancellation_token: &'a AtomicBool,
-    /// 上書き競合などの UI 確認を委譲する先。
+    /// The destination to which UI confirmations such as overwrite conflicts are delegated.
     pub ui: &'a dyn JobUiDelegate,
-    /// 暗号化書庫の鍵の預かり所（#1397 / #2187）。閲覧側 provider へ配ったのと同じ `Arc` の
-    /// 中身で、`run_job` が `JobManager` の持つものを載せる。`None` は「この経路は鍵を尋ねない」
-    /// ——テストが `JobContext` を直に組むときの省略用で、本番の `run_job` は常に `Some`。
-    /// ジョブは `ctx.ui` と束ねて [`JobArchivePassword`](crate::application::archive_password::JobArchivePassword)
-    /// を組む（束ねる場所は `JobArchivePassword` の 1 つ。ここで尋ねる判断をしない）。
+    /// The custodian of the encrypted-archive keys (#1397 / #2187). It is the contents of the same
+    /// `Arc` that was handed to the viewing-side provider, and `run_job` puts in the one held by
+    /// `JobManager`. `None` means "this route does not ask for a key" — a shorthand for when a test
+    /// builds a `JobContext` directly; the production `run_job` is always `Some`.
+    /// A job bundles it with `ctx.ui` to build a
+    /// [`JobArchivePassword`](crate::application::archive_password::JobArchivePassword) (the one
+    /// place for bundling is `JobArchivePassword`; the decision to ask is not made here).
     pub archive_password: Option<&'a crate::application::archive_password::ArchivePassword>,
-    /// copy/move ジョブが「実際に作られた宛先」を記録して返す出力枠（#560）。
-    /// `run_job` が実行後に取り出し、完了通知へ載せる。それ以外のジョブは触らない。
+    /// The output slot in which a copy/move job records and returns "the destinations that were
+    /// actually created" (#560). `run_job` takes it out after execution and puts it in the
+    /// completion notification. Other jobs do not touch it.
     pub transfer_undo: std::cell::RefCell<Option<super::TransferUndoInfo>>,
-    /// copy/move ジョブが「**運ばれなかった項目**」を記録して返す出力枠（#1904）。
-    /// `transfer_undo` と同じ形で `run_job` が取り出し、完了通知へ載せる。
+    /// The output slot in which a copy/move job records and returns "**the items that were not
+    /// carried**" (#1904). Like `transfer_undo`, `run_job` takes it out and puts it in the
+    /// completion notification.
     ///
-    /// `transfer_undo` に相乗りさせないのは、**残る条件が違う**から。Undo の記録は可逆な
-    /// 転送でしか作られない（上書きが 1 件でもあれば丸ごと落ちる）が、一覧は上書きした
-    /// 転送でも出す必要がある——というより、**そういう転送でこそ何が運ばれなかったかを
-    /// 見たい**。同じ枠に入れると、片方の都合でもう片方が消える。
+    /// It does not piggyback on `transfer_undo` because **the conditions under which it remains
+    /// differ**. The Undo record is made only for a reversible transfer (a single overwrite drops
+    /// the whole thing), but the list must be shown even for a transfer that overwrote — rather,
+    /// **it is exactly in such a transfer that one wants to see what was not carried**. Putting
+    /// them in the same slot would make one vanish for the convenience of the other.
     pub transfer_report: std::cell::RefCell<Option<super::TransferReport>>,
 }
 
-/// ジョブを実行するレーン。`JobManager` が振り分けに使用する。
+/// The lane in which a job runs. `JobManager` uses it for dispatching.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum JobLane {
-    /// 投入順の待ち行列で捌く（ファイル操作全般。書き込みを跨いで順序を保つ）。
+    /// Handled in a queue in submission order (file operations in general; the order is kept
+    /// across writes).
     ///
-    /// 既定は 1 件ずつの直列。並列化（#1475）を設定で選ぶと、[`FileJob::resource_keys`] が
-    /// 交わらないジョブどうしだけが並走し、交わるジョブは投入順のまま直列になる。
+    /// The default is serial, one at a time. If parallelization (#1475) is chosen in the settings,
+    /// only jobs whose [`FileJob::resource_keys`] do not intersect run side by side, and jobs that
+    /// intersect stay serial in submission order.
     Exclusive,
-    /// ジョブごとにスレッドを生成して並列実行する（読み取り系、および読み取り主体で他の
-    /// ファイル操作をブロックすべきでない走査向け）。進捗ダイアログの有無はレーンではなく
-    /// `op_type` で決まる（`ApplyViewPropsJob` / `SyncScanJob` は本レーンでもダイアログを出す）。
+    /// Spawns a thread per job and runs them in parallel (for read operations and for scans that
+    /// are mainly reads and should not block other file operations). Whether a progress dialog
+    /// appears is decided not by the lane but by `op_type` (`ApplyViewPropsJob` / `SyncScanJob`
+    /// show a dialog even in this lane).
     Concurrent,
 }
 
-/// バックエンドで実行される 1 操作分のジョブ。
+/// A job for one operation executed in the backend.
 ///
-/// 各操作種別ごとに実装が存在し、`execute` 内で対応する `FileSystem` 操作を呼び出す。
-/// KIO の `CopyJob` / `DeleteOrTrashJob` 等に相当する。
+/// An implementation exists for each operation kind, and `execute` calls the corresponding
+/// `FileSystem` operation. It corresponds to KIO's `CopyJob` / `DeleteOrTrashJob` and the like.
 pub trait FileJob: Send {
-    /// 完了通知 (`AppMessage::FileOpComplete`) に載せる操作種別 (`file_op::*`)。
+    /// The operation kind (`file_op::*`) put in the completion notification
+    /// (`AppMessage::FileOpComplete`).
     fn op_type(&self) -> usize;
 
-    /// ジョブを実行する。
+    /// Runs the job.
     fn execute(&self, ctx: &JobContext) -> Result<(), AppError>;
 
-    /// 実行レーン。デフォルトは `Exclusive`（投入順の待ち行列）。
+    /// The execution lane. The default is `Exclusive` (a queue in submission order).
     ///
-    /// ファイル操作はクラウドストレージ等で時間がかかり得るため、書き込み系はすべて
-    /// `Exclusive` を採用する。読み取り系（一覧取得・ツリー展開・ロール解決・並べ替え計算・
-    /// プレビュー生成・ショートカット解決）と、読み取り主体の走査（ビュー設定のサブツリー
-    /// 適用・フォルダー同期の走査）は `Concurrent` を返す。
+    /// File operations can take time on cloud storage and the like, so all writing operations
+    /// adopt `Exclusive`. Read operations (listing, tree expansion, role resolution, sort
+    /// computation, preview generation, shortcut resolution) and scans that are mainly reads
+    /// (applying view settings to a subtree, the folder-sync scan) return `Concurrent`.
     fn lane(&self) -> JobLane {
         JobLane::Exclusive
     }
 
-    /// このジョブが触る資源のキー（#1475）。`Exclusive` レーンの並列化で、**交わらない
-    /// ジョブどうしだけ**が並走する。`Concurrent` レーンでは読まれない。
+    /// The keys of the resources this job touches (#1475). With the parallelization of the
+    /// `Exclusive` lane, **only jobs that do not intersect** run side by side. It is not read in
+    /// the `Concurrent` lane.
     ///
-    /// 既定は [`ResourceKey::All`]＝他のあらゆるジョブと競合する（並列化を選んでも直列のまま）。
-    /// 宣言するのは、触る場所が投入時に全部分かっている転送系（コピー / 移動 / 複製 /
-    /// 圧縮 / 展開）だけで、リネーム・削除・作成・同期の適用・ごみ箱からの復元は既定のまま
-    /// ——復元先はごみ箱の中を読むまで分からず、それ以外は速いので並走させる利益が薄い。
+    /// The default is [`ResourceKey::All`] = conflicts with every other job (stays serial even if
+    /// parallelization is chosen). Only the transfer jobs (copy / move / duplicate / compress /
+    /// extract), whose places to touch are all known at submission, declare it; rename, delete,
+    /// create, applying a sync, and restoring from the Recycle Bin stay at the default — the
+    /// restore destination is not known until the inside of the Recycle Bin is read, and the
+    /// others are fast, so the benefit of running them side by side is slim.
     ///
-    /// **宣言するなら送信元と宛先の両方を載せる。** 片方だけだと、同じ場所を反対向きに触る
-    /// 2 本が並走する。解決できなかった場所は [`resource_key_of`] が `All` へ倒す。
+    /// **If you declare it, put in both the source and the destination.** With only one of them,
+    /// two jobs that touch the same place in opposite directions would run side by side. A place
+    /// that could not be resolved is tipped by [`resource_key_of`] to `All`.
     fn resource_keys(&self) -> Vec<ResourceKey> {
         vec![ResourceKey::All]
     }
 
-    /// 永続操作ログ（#1449）に載せる「操作の対象」。
+    /// The "subjects of the operation" put in the persistent operation log (#1449).
     ///
-    /// 記録するのは**ファイル・フォルダーの実体を変えうるジョブだけ**で、そのジョブは `Some` を返す。
-    /// 一覧・走査・計算など**読むだけのジョブ（と内部用のジョブ）は `None`**。
-    /// 新しいジョブを足すとき「記録するか」の判断を省けないよう、**既定実装は持たせていない**。
+    /// Only **jobs that can change the substance of files and folders** are recorded, and such a
+    /// job returns `Some`. **Jobs that only read (and internal jobs) return `None`**: listing,
+    /// scanning, computation and the like. So that the decision "whether to record it" cannot be
+    /// skipped when a new job is added, **no default implementation is provided**.
     fn log_subjects(&self) -> Option<crate::application::operation_log::OperationSubjects>;
 
-    /// 実行後の実績（`ctx.transfer_undo`）で [`log_subjects`](Self::log_subjects) の宣言を確かめ直す。
+    /// Re-checks the declaration of [`log_subjects`](Self::log_subjects) against the results after
+    /// execution (`ctx.transfer_undo`).
     ///
-    /// 既定は「実績の左が項目のパスと一致したら、行き先を実績の右にする」
-    /// （[`OperationSubjects::apply_landed`](crate::application::operation_log::OperationSubjects::apply_landed)）。
-    /// 改名の衝突回避・コピーの別名着地・ごみ箱内の行き先がこれで実績になる。実績の左が項目の
-    /// パスでないジョブ（作成系の `(親, 作ったもの)`）は自分で上書きする。
+    /// The default is "if the left side of a result matches the path of an item, make the
+    /// destination the right side of the result"
+    /// ([`OperationSubjects::apply_landed`](crate::application::operation_log::OperationSubjects::apply_landed)).
+    /// This is how the collision avoidance of a rename, the alias landing of a copy, and the
+    /// destination inside the Recycle Bin become results. A job whose left side of a result is not
+    /// the path of an item (the `(parent, what was created)` of the create jobs) overrides it itself.
     fn land_subjects(
         &self,
         subjects: &mut crate::application::operation_log::OperationSubjects,
@@ -797,14 +894,17 @@ pub trait FileJob: Send {
     }
 }
 
-/// 同期のコピー 1 件の書き込み先を、操作ログの `to` に載せる文字列にする（#1449）。
+/// Turns the write destination of one sync copy into the string put in the `to` of the operation
+/// log (#1449).
 ///
-/// **ID 方式（Google Drive / Box）では子のパスを合成しない。** `join` は子を未解決の
-/// `(名前, "")` として足すので、`to_fs_path()` は子の**名前**を id の位置に置いた断片を返し、
-/// 宛先フォルダーの id も実体の id も残らない（PR レビュー P2）。書き込む前には子の id は
-/// 分からないので、宛先フォルダーの表示パスに子の名前を続け、括弧の中に宛先フォルダーの
-/// 正規 URL（id の連鎖を持つ）を添える——検索は表示名で当たり、どのフォルダーへ入ったかは
-/// id で追える。それ以外の FS は子の境界パスそのもの。
+/// **For ID-based systems (Google Drive / Box), the child's path is not synthesized.** `join` adds
+/// the child as an unresolved `(name, "")`, so `to_fs_path()` returns a fragment that puts the
+/// child's **name** in the position of the id, and neither the destination folder's id nor the
+/// entity's id remains (PR review P2). The child's id is not known before writing, so the child's
+/// name is appended to the display path of the destination folder, and the canonical URL of the
+/// destination folder (which carries the id chain) is attached in parentheses — a search hits by
+/// display name, and which folder it went into can be traced by id. For any other FS it is the
+/// child's boundary path itself.
 fn sync_copy_destination(
     dest_dir: &crate::domain::virtual_path::VirtualPath,
     name: &str,
@@ -822,9 +922,11 @@ fn sync_copy_destination(
         .map(|to| to.to_fs_path().to_string_lossy().into_owned())
 }
 
-/// 転送系ジョブの `log_subjects`（#1449）: 各項目の表示名とパス、宛先フォルダー。
+/// The `log_subjects` of the transfer jobs (#1449): the display name and path of each item, and the
+/// destination folder.
 ///
-/// 表示名は [`TransferSource::name`]（パスから導かない。フラット id 系 FS でパスは id になる）。
+/// The display name is [`TransferSource::name`] (not derived from the path; on flat-id file systems
+/// the path becomes an id).
 fn transfer_subjects(
     items: &[TransferSource],
     dest: Option<&std::path::Path>,
@@ -838,35 +940,40 @@ fn transfer_subjects(
     ))
 }
 
-/// 転送系ジョブの `resource_keys`（#1475）: 各項目の `(FS, パス)` と宛先の `(FS, パス)`。
+/// The `resource_keys` of the transfer jobs (#1475): the `(FS, path)` of each item and the `(FS,
+/// path)` of the destination.
 ///
-/// **項目ごとに解く。親フォルダーからは推定しない。** 同じ親を持つ兄弟でも、マウントされた
-/// フォルダー / ジャンクションは別のボリュームに解決される（`C:\root\ordinary` は `C:`、
-/// `C:\root\mount` は `D:`。`GetVolumePathNameW` はジャンクションを辿った先を返す）。親単位で
-/// 使い回すと一方のボリュームが予約集合から抜け、そこを使う別の転送が並走する
-/// （PR#2072 レビュー P2）。
+/// **Resolve per item. Do not infer from the parent folder.** Even siblings with the same parent
+/// can resolve to different volumes if they are mounted folders / junctions (`C:\root\ordinary` is
+/// `C:`, `C:\root\mount` is `D:`; `GetVolumePathNameW` returns where the junction leads). If it
+/// were reused per parent, one volume would drop out of the reserved set and another transfer
+/// using it would run side by side (PR#2072 review P2).
 ///
-/// 使い回してよいのは**共有（`Share`）を同じドライブレターで引いたとき**だけ。割り当て済み
-/// ドライブは 1 レター ＝ 1 共有で、`L:\a` も `L:\b` も `WNetGetUniversalNameW` の答えの
-/// 先頭 2 セグメント（＝共有）が同じになる——ここは推定ではなく、レターの対応が 1 つである
-/// ことから決まる。数千件の選択を項目ごとに `WNetGetUniversalNameW`（この開発機の NAS で
-/// 1 回 0.3〜3ms）へ回すとディスパッチャがその間塞がるので、この 1 点だけ畳む。ローカル
-/// ボリュームの解決（`GetVolumePathNameW` 系）は実 I/O を伴わないので項目ごとに払う。
+/// Reuse is allowed only **when a share (`Share`) is looked up with the same drive letter**. An
+/// assigned drive is 1 letter = 1 share, and both `L:\a` and `L:\b` get the same first 2 segments
+/// (= the share) in the answer of `WNetGetUniversalNameW` — this is not an inference but follows
+/// from the letter mapping being unique. Sending a selection of thousands of items through
+/// `WNetGetUniversalNameW` per item (0.3–3 ms each on this development machine's NAS) would block
+/// the dispatcher in the meantime, so only this one point is folded. Resolving a local volume
+/// (the `GetVolumePathNameW` family) involves no real I/O, so it is paid per item.
 ///
-/// 返す集合は重複を畳んである（`scheduler::conflicts` で同じ資源とみなすものは 1 つ）。
-/// 畳まなくても正しさは変わらないが、保持中のキーとの線形比較が項目数ぶん増える。
+/// The returned set has duplicates folded (what `scheduler::conflicts` regards as the same
+/// resource becomes one). Correctness does not change if they are not folded, but linear
+/// comparisons against the held keys grow by the number of items.
 ///
-/// **`All` は畳む側ではなく畳まれる側を全部飲み込む。** 1 か所でも解決できなければジョブ全体が
-/// 「他の全てと競合する」でなければならない（解決失敗は安全側へ倒す規約）。`conflicts` で
-/// 「既にある」を判定すると `All` は何とでも競合するので、先に別のキーが入っていると **`All` の
-/// ほうが捨てられる**——2026-09-13 の実機検証で `subst` ドライブへの宛先がこの形で消え、
-/// `Share` だけを持つジョブとして並走した。
+/// **`All` swallows everything on the side being folded, rather than being the folding side.** If
+/// even one place cannot be resolved, the whole job must "conflict with everything else" (the
+/// convention is that a resolution failure tips to the safe side). If "already present" is judged
+/// with `conflicts`, `All` conflicts with anything, so when another key is already in, **`All` is
+/// the one that gets discarded** — in the in-app verification of 2026-09-13, the destination on a
+/// `subst` drive vanished in exactly this way and the job ran side by side as a job holding only
+/// `Share`.
 fn transfer_keys<'a>(
     items: impl Iterator<Item = (&'a dyn FileSystem, &'a std::path::Path)>,
     dest_fs: &'a dyn FileSystem,
     dest: &'a std::path::Path,
 ) -> Vec<ResourceKey> {
-    // (FS の番地, ドライブレター) → その FS でそのレターが解決された共有。
+    // (address of the FS, drive letter) → the share to which that letter resolved on that FS.
     let mut shares_by_drive: Vec<(usize, [u8; 2], ResourceKey)> = Vec::new();
     let mut keys: Vec<ResourceKey> = Vec::new();
     let mut unresolved = false;
@@ -877,7 +984,8 @@ fn transfer_keys<'a>(
             keys.push(key);
         }
     };
-    // 宛先も項目と同じ手順で解く（同じレターの共有なら使い回せる）。
+    // Resolve the destination by the same procedure as the items (a share of the same letter can
+    // be reused).
     for (fs, path) in items.chain(std::iter::once((dest_fs, dest))) {
         let fs_addr = fs as *const dyn FileSystem as *const () as usize;
         let drive = drive_letter_of(path);
@@ -905,8 +1013,8 @@ fn transfer_keys<'a>(
     keys
 }
 
-/// `X:\...` の形のパスのドライブレター（大文字小文字を畳んだ 2 バイト）。UNC・相対・
-/// クラウドの id はここに当たらず `None`。
+/// The drive letter of a path of the form `X:\...` (2 bytes, case folded). UNC, relative and cloud
+/// ids do not match here and give `None`.
 fn drive_letter_of(path: &std::path::Path) -> Option<[u8; 2]> {
     let text = path.to_str()?;
     let bytes = text.as_bytes();
@@ -917,12 +1025,13 @@ fn drive_letter_of(path: &std::path::Path) -> Option<[u8; 2]> {
     }
 }
 
-/// 件数ベースのジョブ（属性一括変更・ブロック解除）の進捗を 1 件分通知する（#939）。
-/// どちらもローカル FS 限定でフラット ID パスが来ない。クラウドへ届くジョブは
-/// [`report_named_item_progress`] を使う（#2674）。
+/// Notifies the progress of one item for count-based jobs (bulk attribute change, unblock) (#939).
+/// Both are limited to the local FS and never receive flat-ID paths. Jobs that reach the cloud use
+/// [`report_named_item_progress`] (#2674).
 ///
-/// 進捗を通知しないと進捗ダイアログ（＝キャンセルボタン）が生成されず、大量件数を中断できない。
-/// バイト量は扱わないため 0 のままとし、件数のみで進捗を表す。
+/// Unless progress is notified, the progress dialog (= the cancel button) is not created and a
+/// large number of items cannot be interrupted. Byte amounts are not handled, so they stay at 0
+/// and progress is expressed by the item count alone.
 fn report_item_progress(ctx: &JobContext, total: usize, processed: usize, path: &std::path::Path) {
     let current_item_name = path
         .file_name()
@@ -931,11 +1040,11 @@ fn report_item_progress(ctx: &JobContext, total: usize, processed: usize, path: 
     report_named_item_progress(ctx, total, processed, current_item_name);
 }
 
-/// 表示名が分かっている場合の [`report_item_progress`]（#1427）。
+/// [`report_item_progress`] for when the display name is known (#1427).
 ///
-/// パスから名前を導けない FS があるため、呼び出し側が実名を持っているならそれを使う
-/// ——フラット ID のクラウド（Google Drive / Box）では `file_name()` が file id になり、
-/// 進捗ダイアログに `1a2B3c…` と出る。
+/// Some file systems cannot derive the name from the path, so if the caller has the real name it
+/// is used — on flat-ID clouds (Google Drive / Box) `file_name()` becomes the file id, and the
+/// progress dialog shows `1a2B3c…`.
 pub(super) fn report_named_item_progress(
     ctx: &JobContext,
     total: usize,
@@ -952,15 +1061,19 @@ pub(super) fn report_named_item_progress(
     });
 }
 
-/// 一括変更ジョブ（属性/タイムスタンプ）が「実際に適用できた対象」を Undo 基盤へ運ぶ（#939）。
+/// Carries "the targets that could actually be applied" of a bulk-change job
+/// (attributes/timestamps) to the Undo infrastructure (#939).
 ///
-/// **成否に関わらず**書き出すのが要点で、途中キャンセル・部分失敗のときに適用済み分だけを
-/// 取り消せるようにする。これを載せないと、半分だけ変更された状態が履歴に残らず、次の Undo が
-/// 「その 1 つ前の操作」を取り消してしまう（厳密逆順の破れ）。`run_job` が `execute` の戻り値に
-/// 関わらず `ctx.transfer_undo` を `take()` して完了通知へ載せる契約に乗っている。
+/// The point is to write it out **regardless of success or failure**, so that on a mid-way cancel
+/// or a partial failure only the part that was applied can be canceled. Without this, a
+/// half-changed state would not remain in the history, and the next Undo would cancel "the
+/// operation before that one" (a break in strict reverse order). It relies on the contract that
+/// `run_job` does `take()` on `ctx.transfer_undo` and puts it in the completion notification
+/// regardless of the return value of `execute`.
 ///
-/// `TransferUndoInfo.items` は copy/move 用の `(src, dest)` 対の枠なので、対象が 1 パスしかない
-/// 本ジョブでは同じパスを両側に入れて「適用できたパス」の集合として使う。
+/// `TransferUndoInfo.items` is a slot of `(src, dest)` pairs for copy/move, so in this job, whose
+/// target is a single path, the same path is put on both sides and used as the set of "applied
+/// paths".
 fn write_applied_subset(ctx: &JobContext, applied: Vec<PathBuf>, clean: bool) {
     *ctx.transfer_undo.borrow_mut() = Some(TransferUndoInfo {
         virtual_trash_fs: None,
@@ -971,7 +1084,8 @@ fn write_applied_subset(ctx: &JobContext, applied: Vec<PathBuf>, clean: bool) {
         links: Default::default(),
         items: applied.into_iter().map(|p| (p.clone(), p)).collect(),
         clean,
-        // 属性/タイムスタンプ変更は上書きも move の出所残存も伴わない。
+        // An attribute/timestamp change involves neither an overwrite nor a source remaining after
+        // a move.
         overwrote: false,
         overwritten: Vec::new(),
         move_source_retained: false,
@@ -986,12 +1100,13 @@ fn write_applied_subset(ctx: &JobContext, applied: Vec<PathBuf>, clean: bool) {
     });
 }
 
-/// 生成ジョブが「実際に作った 1 件」を Undo 基盤へ運ぶ（#1079）。
+/// Carries "the one item the create job actually made" to the Undo infrastructure (#1079).
 ///
-/// `TransferUndoInfo.items` は copy/move 用の `(src, dest)` 対の枠なので、生成では
-/// `(親ディレクトリ, 生成物の実パス)` を 1 対だけ入れて使う（#939 の一括変更が同じ枠を
-/// 「適用できたパス」の集合として再利用しているのと同じ扱い）。**成功時のみ**書き出す
-/// ——生成物が無いのに Undo レコードを積むと、`Z` が存在しないパスを削除しにいく。
+/// `TransferUndoInfo.items` is a slot of `(src, dest)` pairs for copy/move, so for creation just
+/// one pair of `(parent directory, real path of the created item)` is put in and used (the same
+/// treatment as the bulk change of #939 reusing the same slot as the set of "applied paths").
+/// It is written out **only on success** — if an Undo record were pushed with nothing created, `Z`
+/// would go and delete a path that does not exist.
 fn write_created_item(ctx: &JobContext, parent: &std::path::Path, created: PathBuf) {
     *ctx.transfer_undo.borrow_mut() = Some(TransferUndoInfo {
         virtual_trash_fs: None,
@@ -1002,7 +1117,7 @@ fn write_created_item(ctx: &JobContext, parent: &std::path::Path, created: PathB
         links: Default::default(),
         items: vec![(parent.to_path_buf(), created)],
         clean: true,
-        // 生成は上書きも move の出所残存も伴わない。
+        // Creation involves neither an overwrite nor a source remaining after a move.
         overwrote: false,
         overwritten: Vec::new(),
         move_source_retained: false,
@@ -1017,9 +1132,9 @@ fn write_created_item(ctx: &JobContext, parent: &std::path::Path, created: PathB
     });
 }
 
-/// [`write_created_item`] の複数件版（#1365）。`(項目のキー, その項目が属する根)` を項目ごとに
-/// 載せる（#2492）。根は値の重複を除いた並び（複数の項目が同じ根に属しうる）。
-/// キーは [`create_dirs_entry_key`]。
+/// The multi-item version of [`write_created_item`] (#1365). Puts `(the item's key, the root the
+/// item belongs to)` per item (#2492). The roots are a sequence with duplicate values removed
+/// (several items may belong to the same root). The key is [`create_dirs_entry_key`].
 fn write_created_items(ctx: &JobContext, items: Vec<(PathBuf, PathBuf)>, clean: bool) {
     *ctx.transfer_undo.borrow_mut() = Some(TransferUndoInfo {
         virtual_trash_fs: None,
@@ -1073,10 +1188,12 @@ fn unsupported_link_err() -> AppError {
 }
 
 pub struct CreateDirJob {
-    /// 作成先の**親**（FS 境界パス）。名前と連結せずに持つ（#1855）——フラット id 系では
-    /// 連結した綴りから親 id を割り戻せない（Drive は名前に `/` `\` を許す）。
+    /// The **parent** of the creation destination (an FS boundary path). It is held without being
+    /// joined with the name (#1855) — on flat-id file systems the parent id cannot be recovered from
+    /// the joined spelling (Drive allows `/` and `\` in names).
     pub parent_path: PathBuf,
-    /// 作るフォルダーの名前。区切りを含んでいてもここでは弾かない——受け付けるかは FS が決める。
+    /// The name of the folder to create. Even if it contains a separator it is not rejected here —
+    /// whether to accept it is up to the FS.
     pub name: String,
     pub fs: Arc<dyn FileSystem>,
     pub hwnd: Option<isize>,
@@ -1092,16 +1209,18 @@ impl FileJob for CreateDirJob {
             return Err(unsupported_write_err());
         };
         let created = w.create_dir(&self.parent_path, &self.name, self.hwnd)?;
-        // **実際に作られた場所**を完了通知へ載せる（#1412）。
-        // [`WritableFileSystem::create_dir`] の規約どおり、この中へ子を入れる側は合成した
-        // `{親}/{名前}` ではなくこの値を親に使わなければならない——ローカルは正規化後のパス
-        // （ドライブ相対 `X:new` → `X:\new`, #958）、id ベースのクラウドは新しく振られた id で、
-        // どちらも投入時には分からない。作成に続けて選択項目を移動する経路（#1412）が
-        // 宛先としてこれを引く。
+        // Put **the place that was actually created** in the completion notification (#1412).
+        // As the convention of [`WritableFileSystem::create_dir`] says, whoever puts a child inside
+        // this must use this value as the parent, not the synthesized `{parent}/{name}` — for the
+        // local FS it is the normalized path (drive-relative `X:new` → `X:\new`, #958), and for an
+        // id-based cloud it is the newly assigned id; neither is known at submission. The route
+        // that moves the selected items right after creation (#1412) looks this up as the
+        // destination.
         //
-        // 履歴側も、記録する `OperationRecord::Create` をこの値で確定する（#2344。
-        // `undo_controller::build_create_dir_record`）。管理者の権限が要る場所ではシェルの
-        // 作り直しで `名前 (2)` になりうるので、`(親, 実パス)` の対の形を変えないこと。
+        // The history side also fixes the `OperationRecord::Create` it records with this value
+        // (#2344; `undo_controller::build_create_dir_record`). In a place that needs administrator
+        // rights, the shell's re-creation can turn it into `名前 (2)`, so do not change the shape of
+        // the `(parent, real path)` pair.
         write_created_item(ctx, &self.parent_path, created);
         Ok(())
     }
@@ -1115,10 +1234,11 @@ impl FileJob for CreateDirJob {
         ))
     }
 
-    /// 実績は `(親, 作ったもの)`（`write_created_item`）なので、既定の照合は当たらない。
-    /// 合成した `{親}/{名前}` は、id ベースのクラウドでは存在しないパスで、ローカルでもシェルの
-    /// 作り直し（`名前 (2)`, #2344）で別の既存フォルダーを指しうる。作ったもので置き換える
-    /// （`CreateFileJob` と同じ。PR レビュー P2）。
+    /// The result is `(parent, what was created)` (`write_created_item`), so the default matching
+    /// does not hit. The synthesized `{parent}/{name}` is a path that does not exist on an id-based
+    /// cloud, and even locally it can point to a different existing folder because of the shell's
+    /// re-creation (`名前 (2)`, #2344). Replace it with what was created (the same as
+    /// `CreateFileJob`; PR review P2).
     fn land_subjects(
         &self,
         subjects: &mut crate::application::operation_log::OperationSubjects,
@@ -1128,56 +1248,67 @@ impl FileJob for CreateDirJob {
             && let Some(item) = subjects.items.first_mut()
         {
             let path = created.to_string_lossy().into_owned();
-            // 名前はパスから導かない（id ベースのクラウドでは id になる）。宣言した名前を残す。
+            // Do not derive the name from the path (on an id-based cloud it becomes an id). Keep the
+            // declared name.
             item.path = path;
         }
     }
 }
 
-/// 一括フォルダー作成ジョブの結果（#1365）。完了トーストの材料で、ジョブが書き、
-/// presentation が完了通知の受信時に読む（`Arc<Mutex<_>>` で共有する）。
+/// The result of the bulk folder-creation job (#1365). It is the material for the completion
+/// toast; the job writes it and the presentation layer reads it when the completion notification
+/// is received (shared through `Arc<Mutex<_>>`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CreateDirsOutcome {
-    /// 新規に作ったフォルダーの総数（中間を含む）。
+    /// The total number of newly created folders (including intermediate ones).
     pub created: usize,
-    /// 葉まで既に在った項目の数。
+    /// The number of items that already existed down to the leaf.
     pub skipped: usize,
-    /// 失敗した項目。`(項目の表示（セグメントを `\` で連結）, エラー文言)`。
+    /// The items that failed. `(display of the item (segments joined with `\`), error message)`.
     pub failed: Vec<(String, String)>,
-    /// 項目が 1 つだけで、それを末端まで解決できたときの**各段の実パス**（親に近い順。作った・
-    /// 既にあったを問わない）。1 項目の階層入力（`a\b\c`）に続く「開く」「選択項目を移動」が
-    /// 宛先に使う——Undo の根（`transfer_undo`）は最上位の新しい段なので、宛先には使えない。
+    /// When there is only one item and it could be resolved down to the end, **the real path of
+    /// each level** (in order of closeness to the parent; whether created or already existing).
+    /// The "Open" and "Move selected items" that follow a hierarchy input of one item (`a\b\c`)
+    /// use it as the destination — the Undo root (`transfer_undo`) is the topmost new level, so it
+    /// cannot be used as the destination.
     ///
-    /// 末端だけでなく中間の段も持つのは、id ベースのクラウド（Google Drive / Box）の場所が
-    /// **祖先ごとに実 id を持つ鎖**だから。中間を名前で組むと、`..` やパンくずで戻った先が
-    /// 存在しない id を列挙する。
+    /// It holds not only the end but also the intermediate levels because the locations on an
+    /// id-based cloud (Google Drive / Box) are **a chain in which each ancestor has a real id**.
+    /// If the intermediate levels were built by name, the place reached by going back with `..` or
+    /// the breadcrumbs would enumerate a nonexistent id.
     pub chain: Option<Vec<PathBuf>>,
 }
 
-/// 1 項目（親からの階層セグメント列）を作った結果。
+/// The result of creating one item (a sequence of hierarchy segments from the parent).
 struct CreateDirsEntryResult {
-    /// この項目で新規に作った段の数。
+    /// The number of levels newly created by this item.
     created: usize,
-    /// 最初に新規になった段のパス（その下の段は一緒に消えるので数えない）。
+    /// The path of the first level that became new (the levels under it vanish together with it,
+    /// so they are not counted).
     root: Option<PathBuf>,
-    /// 失敗の原因。途中まで作れていても `created` / `root` は有効。
+    /// The cause of the failure. Even if some levels were created before it, `created` / `root`
+    /// are valid.
     error: Option<AppError>,
-    /// 解決できた段の実パス（親に近い順）。失敗した項目では途中までしか無い。
+    /// The real paths of the levels that could be resolved (in order of closeness to the parent).
+    /// For an item that failed there is only a partial list.
     chain: Vec<PathBuf>,
 }
 
-/// 複数の階層パスをまとめて作るジョブ（#1365）。`entries` の各項目は親からのセグメント列。
+/// A job that creates several hierarchical paths at once (#1365). Each item of `entries` is a
+/// sequence of segments from the parent.
 ///
-/// 段ごとに「既にあるか」を `resolve_existing` → `try_exists` で確かめ、無い段だけ
-/// `create_dir` する。**次の段の親には `create_dir` の戻り値を使う**——合成パスは id ベースの
-/// FS では無効（[`CreateDirJob`] の同種の注意を参照）。1 項目の失敗は他の項目を止めない。
+/// For each level it checks "does it already exist" with `resolve_existing` → `try_exists`, and
+/// calls `create_dir` only for the levels that are missing. **The return value of `create_dir` is
+/// used as the parent of the next level** — a synthetic path is invalid on an id-based FS (see the
+/// similar note in [`CreateDirJob`]). The failure of one item does not stop the other items.
 pub struct CreateDirsJob {
-    /// 作成先の**親**（FS 境界パス）。
+    /// The **parent** of the creation destination (an FS boundary path).
     pub parent_path: PathBuf,
     pub entries: Vec<Vec<String>>,
     pub fs: Arc<dyn FileSystem>,
     pub hwnd: Option<isize>,
-    /// 結果の受け渡し先。ジョブ終了時（成否・キャンセルを問わず）に書く。
+    /// Where the result is handed over. Written when the job ends (whether it succeeded, failed or
+    /// was canceled).
     pub outcome: Arc<std::sync::Mutex<CreateDirsOutcome>>,
 }
 
@@ -1215,7 +1346,8 @@ impl CreateDirsJob {
         result
     }
 
-    /// `dir` の下の `seg` を解決する。戻り値は `(その段のパス, 新規に作ったか)`。
+    /// Resolves `seg` under `dir`. The return value is `(the path of that level, whether it was
+    /// newly created)`.
     fn step(
         &self,
         w: &dyn crate::domain::file_system::WritableFileSystem,
@@ -1223,8 +1355,9 @@ impl CreateDirsJob {
         seg: &str,
     ) -> Result<(PathBuf, bool), AppError> {
         if let Some(p) = w.resolve_existing(dir, seg)? {
-            // id ベースの FS（Google Drive / Box）は同名の**ファイル**も返す。フォルダーで
-            // なければ、その下へは作れない（下の `try_exists` の分岐と同じ扱い）。
+            // An id-based FS (Google Drive / Box) also returns a **file** of the same name. If it is
+            // not a folder, nothing can be created under it (handled the same as the `try_exists`
+            // branch below).
             if !self.fs.get_item(&p)?.is_dir() {
                 return Err(AppError::AlreadyExists(seg.to_string()));
             }
@@ -1232,7 +1365,7 @@ impl CreateDirsJob {
         }
         let target = crate::domain::fs_boundary_path::join_child(dir, seg);
         if self.fs.try_exists(&target)? {
-            // 同名のファイルがあるなら、その下へは作れない。
+            // If a file of the same name exists, nothing can be created under it.
             if !self.fs.get_item(&target)?.is_dir() {
                 return Err(AppError::AlreadyExists(seg.to_string()));
             }
@@ -1240,8 +1373,9 @@ impl CreateDirsJob {
         }
         match w.create_dir(dir, seg, self.hwnd) {
             Ok(created) => Ok((created, true)),
-            // パスベースの FS では合成パスが有効なので、競合で先に作られていても続けられる。
-            // id ベース（作成前に実体が要る FS）では合成パスが無効なので失敗にする。
+            // On a path-based FS the synthetic path is valid, so it can continue even if the folder
+            // was created first because of a race. On an id-based one (an FS that needs the entity
+            // before creation) the synthetic path is invalid, so it is treated as a failure.
             Err(AppError::AlreadyExists(_)) if !w.requires_create_before_write() => {
                 Ok((target, false))
             }
@@ -1250,22 +1384,25 @@ impl CreateDirsJob {
     }
 }
 
-/// `path` が `base` 自身かその配下か（大文字小文字を区別しない）。
+/// Whether `path` is `base` itself or under it (case-insensitive).
 ///
-/// 解釈時の重複除去は大文字小文字を区別しないが、`A | a\b` は別項目として残り、2 つめの項目は
-/// 既存の `A` を**入力の綴り** `a` で辿る。`Path::starts_with` は大文字小文字を区別するので、
-/// `…\a\b` を `…\A` の配下と見られず根が入れ子になる（Undo が先に `A` を消して `a\b` を見失う）。
+/// The duplicate removal at interpretation time is case-insensitive, but `A | a\b` remains as
+/// separate items, and the second item walks the existing `A` by **the spelling of the input**
+/// `a`. `Path::starts_with` is case-sensitive, so `…\a\b` is not seen as being under `…\A` and the
+/// roots become nested (Undo deletes `A` first and loses sight of `a\b`).
 fn is_within_ignoring_case(path: &std::path::Path, base: &std::path::Path) -> bool {
     let lower = |p: &std::path::Path| PathBuf::from(p.to_string_lossy().to_lowercase());
     lower(path).starts_with(lower(base))
 }
 
-/// 一括作成の項目（親からのセグメント列）の**同一性キー**（#2492）。`parent` へ各セグメントを
-/// [`join_child`](crate::domain::fs_boundary_path::join_child) で順に繋いだパス。
+/// The **identity key** of an item of a bulk creation (a sequence of segments from the parent)
+/// (#2492). The path made by joining each segment onto `parent` in order with
+/// [`join_child`](crate::domain::fs_boundary_path::join_child).
 ///
-/// 実在パスではない——シェルの作り直し（#2344）で実パスは `A (2)` などになりうるし、id ベースの
-/// FS では合成パスは無効。ジョブが実績へ載せる側と、履歴が項目を引く側で同じ値を作るためだけの
-/// キーで、そこ以外では使わない。
+/// It is not a real path — with the shell's re-creation (#2344) the real path can become `A (2)`
+/// and the like, and on an id-based FS a synthetic path is invalid. It is a key only so that the
+/// side where the job puts it in the results and the side where the history looks up the item
+/// produce the same value, and it is not used anywhere else.
 pub(crate) fn create_dirs_entry_key(parent: &std::path::Path, segments: &[String]) -> PathBuf {
     segments.iter().fold(parent.to_path_buf(), |p, s| {
         crate::domain::fs_boundary_path::join_child(&p, s)
@@ -1283,7 +1420,8 @@ impl FileJob for CreateDirsJob {
         };
         let mut outcome = CreateDirsOutcome::default();
         let mut roots: Vec<PathBuf> = Vec::new();
-        // `(項目のキー, その項目が属する根)`。何も作らず根にも属さない項目は載せない。
+        // `(the item's key, the root the item belongs to)`. An item that created nothing and
+        // belongs to no root is not put in.
         let mut items: Vec<(PathBuf, PathBuf)> = Vec::new();
         let mut first_error: Option<AppError> = None;
         let mut cancelled = false;
@@ -1297,8 +1435,9 @@ impl FileJob for CreateDirsJob {
             }
             let r = self.create_entry(w, segments);
             outcome.created += r.created;
-            // 前の項目が作った根の配下（`a` の後の `a\b`）は根に数えない。Undo は根ごとに
-            // ごみ箱へ送るので、入れ子のまま載せると先に `a` が消えた後で `a\b` を探して失敗する。
+            // What is under a root made by a previous item (`a\b` after `a`) is not counted as a
+            // root. Undo sends each root to the Recycle Bin, so if they were put in nested, it
+            // would look for `a\b` after `a` has already vanished and fail.
             let owner = match r.root {
                 Some(root) => match roots
                     .iter()
@@ -1310,8 +1449,8 @@ impl FileJob for CreateDirsJob {
                         Some(root)
                     }
                 },
-                // 何も新規に作らなかった項目（`a\x` の後の `a`）も、辿った段が既知の根の配下なら
-                // その根に属する。
+                // An item that created nothing new (`a` after `a\x`) also belongs to a known root if
+                // the levels it walked are under that root.
                 None => r
                     .chain
                     .iter()
@@ -1333,8 +1472,9 @@ impl FileJob for CreateDirsJob {
                 None => {}
             }
         }
-        // 実績は成否・キャンセルに関わらず書く。途中までの作成も履歴に残さないと、
-        // 次の Undo が 1 つ前の操作を取り消してしまう（厳密逆順の破れ）。
+        // Write the results regardless of success, failure or cancellation. Unless the creation made
+        // up to the midpoint is also left in the history, the next Undo would cancel the previous
+        // operation (a break in strict reverse order).
         if !items.is_empty() {
             write_created_items(ctx, items, outcome.failed.is_empty());
         }
@@ -1360,9 +1500,10 @@ impl FileJob for CreateDirsJob {
         Some(OperationSubjects::new(items, None))
     }
 
-    /// 既定の照合を使わない。実績は `(項目のキー, その項目を持つ最上位の新しいフォルダー)` で、
-    /// 右は「着地した先」ではない——既定のままだと `C:\w\a\b → C:\w\a` のように、行き先へ
-    /// 最上位のフォルダーを書いてしまう。項目のパスは宣言（投入時に確定した段の列）のまま残す。
+    /// Does not use the default matching. The result is `(the item's key, the topmost new folder
+    /// that holds the item)`, and the right side is not "the place it landed" — left at the default,
+    /// it would write the topmost folder as the destination, like `C:\w\a\b → C:\w\a`. The item's
+    /// path is left as declared (the sequence of levels fixed at submission).
     fn land_subjects(
         &self,
         _subjects: &mut crate::application::operation_log::OperationSubjects,
@@ -1371,22 +1512,26 @@ impl FileJob for CreateDirsJob {
     }
 }
 
-/// 空ファイルを 1 つ作るジョブ。一意名（`New File (2)` …）の解決も**このジョブが行う**。
+/// A job that creates one empty file. **This job also resolves** the unique name
+/// (`New File (2)` …).
 ///
-/// 解決は `exists` / `resolve_existing` の呼び出しで、クラウド FS では同期化された HTTP に
-/// なる。#541 で presentation 側（UI スレッド）へ出していたが、SharePoint では site/drive
-/// 解決込みで 1 回の判定が複数往復し、同名が増えるほどループするため UI が数秒固まっていた
-/// （#1079）。ワーカースレッドへ戻したうえで、**実際に作られたパスを完了通知へ載せる**
-/// （[`write_created_item`]）ことで、#541 の要件「Undo が生成物を特定できる」を保つ。
-/// 合成パスではなく FS が返した実パスなので、id 系クラウド（Box/GD）でも正確になった。
+/// The resolution is calls to `exists` / `resolve_existing`, which become synchronous HTTP on a
+/// cloud FS. It was put on the presentation side (the UI thread) in #541, but on SharePoint a
+/// single check, including the site/drive resolution, takes several round trips and loops more as
+/// same-named items increase, so the UI froze for several seconds (#1079). After returning it to
+/// the worker thread, **putting the path that was actually created in the completion notification**
+/// ([`write_created_item`]) keeps the requirement of #541 that "Undo can identify the created
+/// item". It is the real path that the FS returned, not a synthetic path, so it became accurate
+/// even on id-based clouds (Box/GD).
 pub struct CreateFileJob {
     pub parent_path: PathBuf,
-    /// 作成するファイルの**基底名**（通常 `New File`）。同名が既にあれば `(2)`, `(3)` … を
-    /// 付けて衝突を避ける。Redo（#541）も解決済みの名前を基底として渡すため、Undo 後に
-    /// 同名が再び現れていれば安全側で採番される。
+    /// The **base name** of the file to create (normally `New File`). If the same name already
+    /// exists, `(2)`, `(3)` … are appended to avoid the collision. Redo (#541) also passes the
+    /// resolved name as the base, so if the same name has reappeared after Undo, a number is
+    /// assigned on the safe side.
     pub base_name: String,
     pub fs: Arc<dyn FileSystem>,
-    /// シェルが確認・昇格の UI を出すときの親ウィンドウ（#2344）。
+    /// The parent window used when the shell shows its confirmation/elevation UI (#2344).
     pub hwnd: Option<isize>,
 }
 
@@ -1409,8 +1554,9 @@ impl FileJob for CreateFileJob {
 
     fn log_subjects(&self) -> Option<crate::application::operation_log::OperationSubjects> {
         use crate::application::operation_log::{OperationSubjects, SubjectItem};
-        // 一意名の解決は実行時（I/O を伴う）なので、ここでは基底名で宣言し、実際に作った
-        // ものは `land_subjects` で差し替える。
+        // The unique-name resolution happens at execution time (it involves I/O), so here it is
+        // declared by the base name, and what was actually created is swapped in by
+        // `land_subjects`.
         let path = crate::domain::fs_boundary_path::join_child(&self.parent_path, &self.base_name);
         Some(OperationSubjects::new(
             [SubjectItem::of(self.base_name.clone(), &path)],
@@ -1418,8 +1564,9 @@ impl FileJob for CreateFileJob {
         ))
     }
 
-    /// 実績は `(親, 作ったもの)`（`write_created_item`）なので、既定の照合は当たらない。
-    /// 作ったもの（`New File (2).txt` のような実際の名前）で項目を置き換える。
+    /// The result is `(parent, what was created)` (`write_created_item`), so the default matching
+    /// does not hit. The item is replaced with what was created (the actual name, such as
+    /// `New File (2).txt`).
     fn land_subjects(
         &self,
         subjects: &mut crate::application::operation_log::OperationSubjects,
@@ -1433,9 +1580,9 @@ impl FileJob for CreateFileJob {
     }
 }
 
-/// シェルの「新規作成」テンプレートからファイルを生成するジョブ（#884）。ローカル物理パス専用
-/// （テンプレートの実体書き込みは `infrastructure::shell_new` が `std::fs` で行う）。`dest` は
-/// 呼び出し側で一意化済みのフルパス。
+/// A job that creates a file from the shell's "New" template (#884). For local physical paths only
+/// (writing the template's contents is done by `infrastructure::shell_new` with `std::fs`). `dest`
+/// is a full path that the caller has already made unique.
 pub struct CreateFromTemplateJob {
     pub template: crate::domain::shell_new::ShellNewTemplate,
     pub dest: PathBuf,
@@ -1450,8 +1597,9 @@ impl FileJob for CreateFromTemplateJob {
         match crate::infrastructure::shell_new::create_from_template(&self.template, &self.dest) {
             Ok(()) => Ok(()),
             Err(e) => {
-                // 作りかけを消せずに残したら、生成物として実績へ載せる（失敗でも履歴が拾えるように。
-                // `record_template_result` と同じ理由。PR#2694 レビュー P2 の再指摘）。
+                // If a half-made item was left behind because it could not be deleted, put it in the
+                // results as a created item (so that the history can pick it up even on failure;
+                // the same reason as `record_template_result`; a repeat of the PR#2694 review P2).
                 if e.left_behind
                     && let Some(parent) = self.dest.parent()
                 {
@@ -1471,13 +1619,15 @@ impl FileJob for CreateFromTemplateJob {
     }
 }
 
-/// 一括ファイル作成（#2678）の 1 件の結果を、実績（`items`）と完了トーストの材料（`outcome`）へ
-/// 振り分ける。失敗ならその失敗を返す。
+/// Sorts the result of one item of a bulk file creation (#2678) into the results (`items`) and the
+/// material for the completion toast (`outcome`). If it failed, returns that failure.
 ///
-/// **失敗でも作りかけを残した項目は実績へ載せる**（`TemplateCreateError::left_behind`）。後始末の
-/// 削除まで失敗した宛先は実在しうる自分の生成物で、載せないと変更が履歴から漏れ、全件がこの形で
-/// 失敗したときに次の Undo が 1 つ前の別の操作を取り消す（PR#2694 レビュー P2 の再指摘）。載せた
-/// 項目は Undo がごみ箱へ送る。失敗の数え方は変えない（トーストは失敗として知らせる）。
+/// **Even on failure, an item that left a half-made item behind is put in the results**
+/// (`TemplateCreateError::left_behind`). A destination for which even the cleanup deletion failed
+/// may really exist as our own creation; if it were not put in, the change would leak out of the
+/// history, and when all items failed in this form the next Undo would cancel a different earlier
+/// operation (a repeat of the PR#2694 review P2). Undo sends the items that were put in to the
+/// Recycle Bin. The way failures are counted does not change (the toast reports them as failures).
 pub(crate) fn record_template_result(
     result: Result<(), crate::infrastructure::shell_new::TemplateCreateError>,
     dest: &std::path::Path,
@@ -1504,19 +1654,21 @@ pub(crate) fn record_template_result(
     }
 }
 
-/// 一括ファイル作成ジョブの結果（#2678）。完了トーストの材料で、ジョブが書き、
-/// presentation が完了通知の受信時に読む（`Arc<Mutex<_>>` で共有する）。
+/// The result of the bulk file-creation job (#2678). It is the material for the completion toast;
+/// the job writes it and the presentation layer reads it when the completion notification is
+/// received (shared through `Arc<Mutex<_>>`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CreateFilesOutcome {
-    /// 新規に作ったファイルの数。
+    /// The number of files newly created.
     pub created: usize,
-    /// 失敗した項目。`(名前, エラー文言)`。
+    /// The items that failed. `(name, error message)`.
     pub failed: Vec<(String, String)>,
 }
 
-/// ShellNew テンプレートから、確定済みの名前列でファイルを一括作成するジョブ（#2678）。
-/// ローカル物理パス専用（[`CreateFromTemplateJob`] と同じ）。既存の名前は上書きせず
-/// （`create_from_template` が失敗を返す）、その項目だけ失敗に数えて続行する。
+/// A job that creates files in bulk from a ShellNew template with a list of already fixed names
+/// (#2678). For local physical paths only (the same as [`CreateFromTemplateJob`]). An existing name
+/// is not overwritten (`create_from_template` returns a failure), and only that item is counted as
+/// a failure while the job continues.
 pub struct CreateFilesFromTemplateJob {
     pub template: crate::domain::shell_new::ShellNewTemplate,
     pub parent: PathBuf,
@@ -1549,7 +1701,8 @@ impl FileJob for CreateFilesFromTemplateJob {
                 first_error.get_or_insert(e);
             }
         }
-        // 実績は成否・キャンセルに関わらず書く（途中までの作成も履歴に残す。`CreateDirsJob` と同じ）。
+        // Write the results regardless of success, failure or cancellation (the creation made up to
+        // the midpoint is also left in the history; the same as `CreateDirsJob`).
         if !items.is_empty() {
             write_created_items(ctx, items, outcome.failed.is_empty() && !cancelled);
         }
@@ -1576,8 +1729,9 @@ impl FileJob for CreateFilesFromTemplateJob {
     }
 }
 
-/// ショートカット（`.lnk`）を生成するジョブ（#590）。`items` は `(リンク先, 生成する .lnk のフルパス)`。
-/// ローカル物理パス専用。COM はワーカースレッドの `ComScope` で初期化済み。
+/// A job that creates shortcuts (`.lnk`) (#590). `items` is `(link target, full path of the .lnk
+/// to create)`. For local physical paths only. COM is already initialized by the worker thread's
+/// `ComScope`.
 pub struct CreateShortcutsJob {
     pub items: Vec<(PathBuf, PathBuf)>,
 }
@@ -1604,85 +1758,107 @@ impl FileJob for CreateShortcutsJob {
     }
 }
 
-/// 1 件のリンクをどこへ置くか（衝突解決の結果）。
+/// Where to put one link (the result of conflict resolution).
 enum LinkPlacement {
-    /// この名前で新しく作る（衝突なし、または「両方残す」の別名）。
+    /// Create anew under this name (no collision, or the alias of "keep both").
     Fresh(String),
-    /// 既存の項目を置き換える（「上書き」）。`existing` は置き換える項目の境界パス。
+    /// Replace an existing item ("Overwrite"). `existing` is the boundary path of the item to be
+    /// replaced.
     Replace {
         existing: PathBuf,
-        /// 既存が reparse point でない実フォルダーか。実フォルダーだけは `remove_empty_dir`
-        /// で消す（空でなければ失敗＝木を消さない）。
+        /// Whether the existing item is a real folder that is not a reparse point. Only a real
+        /// folder is removed with `remove_empty_dir` (fails if it is not empty = the tree is not
+        /// deleted).
         existing_is_plain_dir: bool,
     },
 }
 
-/// 作ったリンクのパスと、作成直後の控え（取れなければ `None`。#2369）。
+/// The path of the link that was created, and the record taken right after creation (`None` if it
+/// could not be taken; #2369).
 type LinkPlaced = (PathBuf, Option<LinkIdentity>);
 
-/// 既存の項目をリンクで置き換える。**作成が失敗しても既存を失わない順序**で行う
-/// （PR#2095 レビュー P1）。
+/// Replaces an existing item with a link. It is done in an **order that does not lose the existing
+/// item even if the creation fails** (PR#2095 review P1).
 ///
-/// 1. 既存を一時名（`{名前}.replaced`, 既存と衝突しない）へ改名して退避する。
-/// 2. 空いた名前でリンクを作る。失敗したら退避を元の名前へ戻してエラーを返す
-///    ——`create_link` は特権不足（1314）・別ボリューム（17）・通常の I/O で普通に失敗する
-///    ので、先に既存を消す順序では「上書きを選んだだけで既存が消え、宛先に何も残らない」。
-/// 3. 退避を消す。実フォルダーは `remove_empty_dir`（空でなければ失敗）、それ以外
-///    （ファイル・ファイルリンク・ジャンクション / フォルダーへのシンボリックリンク）は
-///    昇格しない恒久削除（[`delete_permanently_without_elevation`]。#2368）——reparse point を
-///    こちらへ回すのは `remove_empty_dir` が #1402 の安全弁で reparse point を拒むからで、
-///    恒久削除はリンク自体だけを消す（`reparse_point_tests`）。
-///    消せなければ作ったリンクを消し、退避を元の名前へ戻してエラーを返す（中身のある
-///    フォルダーは木を消さずに残る）。
+/// 1. Set the existing item aside by renaming it to a temporary name (`{name}.replaced`, which
+///    does not collide with the existing one).
+/// 2. Create the link under the freed name. On failure, put the set-aside item back under its
+///    original name and return the error — `create_link` commonly fails for insufficient
+///    privilege (1314), a different volume (17), and ordinary I/O, so in an order that deletes
+///    the existing item first, "merely choosing overwrite deletes the existing item and leaves
+///    nothing at the destination".
+/// 3. Delete the set-aside item. A real folder uses `remove_empty_dir` (fails if not empty);
+///    anything else (a file, a file link, a junction / symbolic link to a folder) uses a
+///    permanent deletion without elevation ([`delete_permanently_without_elevation`]; #2368) —
+///    reparse points are routed here because `remove_empty_dir` rejects reparse points as a
+///    safety valve of #1402, and permanent deletion removes only the link itself
+///    (`reparse_point_tests`). If it cannot be deleted, delete the link that was created, put the
+///    set-aside item back under its original name and return the error (a folder with contents
+///    remains without its tree being deleted).
 ///
-/// 戻し（2・3 の巻き戻し）が失敗した場合は、元の失敗を [`AppError::LinkReplaceKeptAside`] で
-/// 包んで返す（#2359）。既存は一時名で残るので失われはしないが、元の失敗（例「アクセスが
-/// 拒否されました」）だけを返すと、利用者は自分のファイルが一時名に変わったことを知る手段が
-/// 無い。戻し先が埋まるのは現実に起きる——ジャンクションの器を消せずに残したとき（実測。
-/// `local_filesystem::link::create_junction`）や、巻き戻しの間に他のプロセスが同じ名前を
-/// 作ったとき。戻しは上書きしない改名（`MoveFileExW`）なので、埋まっていれば
-/// `AlreadyExists` で失敗する（シェル経由だった頃は `FOF_RENAMEONCOLLISION` で黙って
-/// `名前 (2)` になっていた）。
+/// When the restoration (the rollback of 2 and 3) fails, the original failure is wrapped in
+/// [`AppError::LinkReplaceKeptAside`] and returned (#2359). The existing item remains under the
+/// temporary name, so it is not lost, but if only the original failure (e.g. "Access is denied")
+/// were returned, the user would have no way to know that their own file had changed to a
+/// temporary name. That the restoration destination is occupied does happen in reality — when the
+/// container of a junction was left behind because it could not be deleted (measurement;
+/// `local_filesystem::link::create_junction`), or when another process created the same name
+/// during the rollback. The restoration is a rename that does not overwrite (`MoveFileExW`), so if
+/// it is occupied it fails with `AlreadyExists` (back when it went through the shell, it silently
+/// became `名前 (2)` with `FOF_RENAMEONCOLLISION`).
 ///
-/// # 巻き戻しで消せなかったリンク（#2362）
+/// # A link that could not be deleted in the rollback (#2362)
 ///
-/// 3 の巻き戻しで作ったリンク自体も消せなかったときは、リンクが元の名前を塞ぐので戻しは必ず
-/// 失敗し、同じく既存の一時名を知らせる。**このリンクは実在するので、エラーの 2 要素目で
-/// 呼び出し側へ返す**——呼び出し側は Undo の実績（`created`）へ載せ、取り消せるようにする。
-/// 返さないと、利用者の手元に「Undo できないリンク」が残る。返すのは削除が失敗し、戻しも
-/// 失敗し、元の名前にあるものが作ったリンク自身だと照合できた（[`LinkPresence::InPlace`]）か、
-/// 照会が失敗して判定できない（[`LinkPresence::Unknown`]）が作成直後の控えはあるときだけ——
-/// 戻せたならその名前にあるのは既存で、消えた後に他のプロセスが作った項目でもありうるから。
-/// 判定不能でも控えがあれば載せ、Undo 時に控えと再照合する（#2369）。控えが無い判定不能は
-/// 同一性を確かめる手段が無いので載せない。返す控えは `LinkIdentity` で、成功時のリンクの控えと
-/// 同じ形で返す。Undo はリンクを消すだけで、既存は一時名のまま残る
-/// （一時名はエラーで知らせてある）。返すときは、エラーの `link_left` にもリンクを消せなかった
-/// 理由を入れ、元の名前にあるのが作ったリンク（判定不能なら「残っている可能性」）であることを
-/// 文言で知らせる（#2365・#2369。Undo で消せるかは呼び出し側が Redo かどうかで
-/// `undoable` に確定する。#2380）。
+/// When even the link created is impossible to delete in the rollback of 3, the link blocks the
+/// original name, so the restoration necessarily fails, and the temporary name of the existing
+/// item is reported in the same way. **This link really exists, so it is returned to the caller in
+/// the second element of the error** — the caller puts it in the Undo results (`created`) so that
+/// it can be canceled. Without returning it, a "link that cannot be undone" would be left in the
+/// user's hands. It is returned only when the deletion failed, the restoration also failed, and
+/// either what is at the original name could be matched as the created link itself
+/// ([`LinkPresence::InPlace`]), or the query failed and cannot decide
+/// ([`LinkPresence::Unknown`]) but the record taken right after creation exists — because if the
+/// restoration had succeeded, what is at that name is the existing item, and it could also be an
+/// item that another process created after it vanished.
+/// Even when undecidable, if the record exists it is put in, and at Undo time it is re-matched
+/// against the record (#2369). An undecidable case without a record cannot be put in, because
+/// there is no way to confirm the identity. The record returned is a `LinkIdentity`, returned in
+/// the same form as the link's record on success. Undo only deletes the link, and the existing
+/// item remains under the temporary name (the temporary name has been reported in the error). When
+/// returning it, the reason the link could not be deleted is also put in the error's `link_left`,
+/// and the message tells that what is at the original name is the created link (or, if
+/// undecidable, "possibly remaining") (#2365 / #2369; whether it can be deleted by Undo is fixed
+/// into `undoable` by the caller depending on whether it is a Redo; #2380).
 ///
-/// 到達は実測済み（`elevation_probe::probe_link_replace_both_deletes_fail`）: 親が「作成は
-/// できるが削除はできない」ACL で既存だけに明示の権限がある場所では、作ったリンクは親の ACE を
-/// 継承して DELETE を持たず、昇格しない削除なので消せない（`ItemsNotDeletedAccessDenied`。
-/// 以前はシェルの昇格確認が出た。#2368）。そこへ退避の後に他のプロセスが退避を共有削除なしで
-/// 開くと、3 も `ItemsNotDeletedInUse` で失敗する。
+/// Reachability has been measured (`elevation_probe::probe_link_replace_both_deletes_fail`): in a
+/// place where the parent has an ACL that "allows creating but not deleting" and only the existing
+/// item has an explicit permission, the created link inherits the parent's ACE, has no DELETE, and
+/// cannot be deleted because the deletion does not elevate (`ItemsNotDeletedAccessDenied`;
+/// previously the shell's elevation prompt appeared; #2368). If, after the set-aside, another
+/// process opens the set-aside item without share-delete, 3 also fails with
+/// `ItemsNotDeletedInUse`.
 ///
-/// # 退避と戻しは昇格させない（#2347）
+/// # The set-aside and the restoration do not elevate (#2347)
 ///
-/// 改名は [`rename_without_elevation`] で行う。リンクの作成は直接 API で昇格できない
-/// （`docs/dev/specs/operations/elevation.md` §6）ので、シェル経由の改名で退避すると、管理者の
-/// 権限が要る場所では「確認と UAC（退避）→ 作成がアクセス拒否 → 確認と UAC（戻し）」となり、
-/// 利用者が 2 回承認しても何も起きない（戻しを拒めば既存が一時名のまま残る）。昇格しない
-/// 改名なら退避の時点でアクセス拒否になり、既存に触れずに止まる。
+/// The rename is done with [`rename_without_elevation`]. Creating a link cannot be elevated through
+/// a direct API (`docs/dev/specs/operations/elevation.md` §6), so if the set-aside were done by a
+/// shell rename, in a place that needs administrator rights it would go "confirmation and UAC
+/// (set-aside) → creation is denied access → confirmation and UAC (restoration)", and nothing
+/// would happen even if the user approved twice (if the restoration is declined, the existing item
+/// remains under the temporary name). With a rename that does not elevate, access is denied at the
+/// set-aside, and it stops without touching the existing item.
 ///
-/// 代償: 保護されていない場所でも、既存を他のプロセスが開いていて改名できないときはシェルの
-/// 再試行 UI を出さずに失敗する（使用中なら保持者を名指しする。#1348）。
+/// The price: even in an unprotected place, when another process has the existing item open and it
+/// cannot be renamed, it fails without showing the shell's retry UI (if it is in use, the holder
+/// is named; #1348).
 ///
-/// 退避の削除と、巻き戻しで作ったリンクを撤去する削除も同じ理由で昇格させない（#2368）。
-/// どちらも [`delete_permanently_without_elevation`] で行う。通常の恒久削除は、アクセス拒否で
-/// 残った項目をシェルの昇格確認（UAC）つきで再試行するが、承認してもリンクは作れないので
-/// ここでは意味が無い。1 パス目（シェル経由）は同じなので、reparse point はリンク自体だけを
-/// 消し、使用中なら保持者を名指しする点は変わらない。
+/// The deletion of the set-aside item and the deletion that removes the link created in the
+/// rollback also do not elevate, for the same reason (#2368). Both use
+/// [`delete_permanently_without_elevation`]. The normal permanent deletion retries an item left
+/// by an access denial with the shell's elevation prompt (UAC), but approving cannot make the link
+/// creatable, so it is meaningless here. The first pass (through the shell) is the same, so a
+/// reparse point deletes only the link itself, and naming the holder when it is in use does not
+/// change.
 ///
 /// [`rename_without_elevation`]: crate::domain::file_system::WritableFileSystem::rename_without_elevation
 /// [`delete_permanently_without_elevation`]: crate::domain::file_system::WritableFileSystem::delete_permanently_without_elevation
@@ -1703,14 +1879,15 @@ fn replace_existing_with_link(
     w.rename_without_elevation(existing, &backup_name)
         .map_err(|e| (e, None))?;
     let backup = crate::domain::fs_boundary_path::join_child(dest_dir, &backup_name);
-    // 退避を元の名前へ戻し、利用者へ返すエラーを決める。戻せなければ、既存がどの名前で
-    // 残っているかを `cause` に添える。
+    // Put the set-aside item back under its original name and decide the error returned to the
+    // user. If it cannot be put back, attach to `cause` the name under which the existing item
+    // remains.
     let restore = |why: &str, cause: AppError| -> AppError {
         match w.rename_without_elevation(&backup, dest_name) {
             Ok(()) => cause,
             Err(e) => {
                 log::error!(
-                    "リンク作成の置き換えを巻き戻せない（{why}）: {} を {} へ戻せず: {e}（元の失敗: {cause}）",
+                    "cannot roll back the replacement for link creation ({why}): could not put {} back as {}: {e} (original failure: {cause})",
                     backup.display(),
                     dest_name
                 );
@@ -1726,11 +1903,12 @@ fn replace_existing_with_link(
 
     let link = match w.create_link(dest_dir, dest_name, target, kind) {
         Ok(link) => link,
-        Err(e) => return Err((restore("リンクの作成に失敗", e), None)),
+        Err(e) => return Err((restore("link creation failed", e), None)),
     };
-    // 巻き戻しでリンクを消せなかったとき、元の名前にあるのがこのリンク自身かを照合するための
-    // 控え（#2362）。取れなければ `None`（照合できない＝判定不能として扱う）。Undo 時の
-    // 再照合にも使うので成功時も返す（#2369）。
+    // The record used to check, when the link could not be deleted in the rollback, whether what is
+    // at the original name is this link itself (#2362). `None` if it could not be taken (cannot
+    // match = treated as undecidable). It is also used for the re-matching at Undo time, so it is
+    // returned on success as well (#2369).
     let created = dest_fs
         .get_item(&link)
         .ok()
@@ -1756,15 +1934,16 @@ fn replace_existing_with_link(
             Ok(()) => None,
             Err(undo_err) => {
                 log::error!(
-                    "リンク作成の置き換えを巻き戻せない（既存を消せなかった）: 作ったリンク {} を消せず: {undo_err}",
+                    "cannot roll back the replacement for link creation (the existing item could not be deleted): could not delete the created link {}: {undo_err}",
                     link.display()
                 );
                 Some(undo_err)
             }
         };
-        let mut err = restore("既存を消せなかった", e);
-        // 戻せたならその名前にあるのは既存なので、リンクとして載せると Undo が既存をごみ箱へ
-        // 送る。戻せなかったときだけ、そこにあるのが作ったリンク自身かを確かめる。
+        let mut err = restore("the existing item could not be deleted", e);
+        // If it could be put back, what is at that name is the existing item, so putting it in as a
+        // link would make Undo send the existing item to the Recycle Bin. Only when it could not be
+        // put back, check whether what is there is the created link itself.
         let presence = if link_removal_error.is_some()
             && matches!(err, AppError::LinkReplaceKeptAside { .. })
         {
@@ -1772,17 +1951,19 @@ fn replace_existing_with_link(
         } else {
             None
         };
-        // 判定不能でも控えがあれば載せる（Undo 時に再照合する。#2369）。控えが無ければ載せない。
+        // Even when undecidable, put it in if the record exists (it is re-matched at Undo time;
+        // #2369). If there is no record, do not put it in.
         let survivor = match (presence, created) {
             (Some(LinkPresence::InPlace | LinkPresence::Unknown), Some(identity)) => {
                 Some((link, identity))
             }
             _ => None,
         };
-        // 残ったリンクは実績に載るので、元の名前にあるのが作ったリンク（判定不能なら残って
-        // いる可能性）であることと、消せなかった理由を文言にも添える（#2365・#2369）。載らない
-        // ときは添えない。Undo で消せるかは Redo かどうかで決まる（Redo の失敗は履歴に載らない）ので、
-        // 呼び出し側が `undoable` を確定する（#2380）。
+        // The remaining link is put in the results, so the message also states that what is at the
+        // original name is the created link (or, if undecidable, "possibly remaining") and the
+        // reason it could not be deleted (#2365 / #2369). When it is not put in, it is not added.
+        // Whether it can be deleted by Undo is decided by whether this is a Redo (the failure of a
+        // Redo is not put in the history), so the caller fixes `undoable` (#2380).
         if survivor.is_some()
             && let (AppError::LinkReplaceKeptAside { link_left, .. }, Some(undo_err)) =
                 (&mut err, link_removal_error)
@@ -1798,28 +1979,33 @@ fn replace_existing_with_link(
     Ok((link, created))
 }
 
-/// 巻き戻しで撤去に失敗したリンクが、元の名前にまだ残っているか（#2362・#2369）。
+/// Whether the link whose removal failed in the rollback still remains at the original name
+/// (#2362 / #2369).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LinkPresence {
-    /// 作成直後の控えと一致する項目がある（作ったリンク自身）。
+    /// There is an item that matches the record taken right after creation (the created link
+    /// itself).
     InPlace,
-    /// 確かに無い、または別の項目に入れ替わっている。
+    /// It is certainly absent, or it has been swapped for a different item.
     Gone,
-    /// 判定できない（照会自体が失敗した・控えが無い）。
+    /// Cannot be decided (the query itself failed, or there is no record).
     Unknown,
 }
 
-/// 巻き戻しで撤去に失敗したリンクが、元の名前に残っているかを照合する（#2362・#2369）。
+/// Checks whether the link whose removal failed in the rollback remains at the original name
+/// (#2362 / #2369).
 ///
-/// **削除の `Err` は「消えていない」の証明にならない**（シェルの失敗は残存の確認より先に返る。
-/// `crud::run_delete_into`）。消えた後に他のプロセスが同じ名前で作った項目を載せると、Undo が
-/// それをごみ箱へ送る（Undo は記録したパスを再照合しない）。そこで作成直後に控えた `created` と
-/// 今の項目を [`LinkIdentity::matches`] で照合する:
+/// **An `Err` from the deletion does not prove "it has not vanished"** (a shell failure is
+/// returned before the check of what remains; `crud::run_delete_into`). If an item that another
+/// process created under the same name after it vanished were put in, Undo would send it to the
+/// Recycle Bin (Undo does not re-match the recorded path). So `created`, the record taken right
+/// after creation, is matched against the current item with [`LinkIdentity::matches`]:
 ///
-/// - 同じ項目 → [`LinkPresence::InPlace`]。
-/// - 確かに無い（`PathNotFound`）・別の項目 → [`LinkPresence::Gone`]。
-/// - 照会自体が失敗した・控えが無い（今の項目を照合できない）→ [`LinkPresence::Unknown`]。
-///   呼び出し側は、控えがあれば Undo 時の再照合に委ねて実績へ載せる（#2369）。
+/// - The same item → [`LinkPresence::InPlace`].
+/// - Certainly absent (`PathNotFound`) or a different item → [`LinkPresence::Gone`].
+/// - The query itself failed, or there is no record (the current item cannot be matched) →
+///   [`LinkPresence::Unknown`]. If the record exists, the caller leaves it to the re-matching at
+///   Undo time and puts it in the results (#2369).
 fn link_presence(
     dest_fs: &dyn FileSystem,
     link: &std::path::Path,
@@ -1832,7 +2018,7 @@ fn link_presence(
                 return LinkPresence::Gone;
             }
             log::warn!(
-                "巻き戻しで残ったリンクの照会に失敗（残っているか判定できない）: {}: {e}",
+                "failed to query the link left by the rollback (cannot tell whether it remains): {}: {e}",
                 link.display()
             );
             return LinkPresence::Unknown;
@@ -1845,16 +2031,19 @@ fn link_presence(
     }
 }
 
-/// リンク（シンボリックリンク / ハードリンク / ジャンクション）を作るジョブ（#1342）。
+/// A job that creates links (symbolic links / hard links / junctions) (#1342).
 ///
-/// 実績は**成否に関わらず**書く（`run_job` が `execute` の戻り値に関わらず
-/// `ctx.transfer_undo` を取り出す契約に乗る。理由は [`BatchRenameJob`] と同じ——途中失敗でも
-/// そこまでに作ったリンクは実在するので、Undo 基盤に渡さないと取り消せなくなる）。
+/// The results are written **regardless of success or failure** (it relies on the contract that
+/// `run_job` takes out `ctx.transfer_undo` regardless of the return value of `execute`. The reason
+/// is the same as for [`BatchRenameJob`] — even on a mid-way failure the links created so far
+/// really exist, so unless they are handed to the Undo infrastructure they can no longer be
+/// canceled).
 ///
-/// Overwrite は既存がファイル・リンク（reparse point）・空フォルダーのときだけ置き換え、中身のある
-/// フォルダーは失敗させる（木を消さない）。置き換えは [`replace_existing_with_link`] が
-/// **作成が失敗しても既存を失わない順序**で行い、リンク先そのものを置き換える要求は
-/// [`AppError::LinkReplacesSource`] で断る。
+/// Overwrite replaces only when the existing item is a file, a link (reparse point) or an empty
+/// folder, and makes a folder with contents fail (the tree is not deleted). The replacement is
+/// done by [`replace_existing_with_link`] in an **order that does not lose the existing item even
+/// if the creation fails**, and a request to replace the link target itself is refused with
+/// [`AppError::LinkReplacesSource`].
 pub struct CreateLinksJob {
     pub items: Vec<TransferSource>,
     pub dest_dir: PathBuf,
@@ -1862,10 +2051,12 @@ pub struct CreateLinksJob {
     pub mode: crate::domain::link::LinkMode,
     pub unattended: Option<UnattendedPolicy>,
     pub timestamp_tolerance: TimestampTolerance,
-    /// 失敗した回の実績（作れたリンク・巻き戻しで残ったリンク）が Undo 履歴に載るか（#2365）。
-    /// 通常の作成は載る（`undo_controller::build_link_record`）。Redo は載らない——失敗した
-    /// Redo は記録を redo 側へ戻すだけ（`split_history_outcome`）。載らないのに残ったリンクを
-    /// 「元に戻すで消せる」と案内すると、Undo は何もしないか別の操作を取り消す。
+    /// Whether the results of a failed run (the links that could be created, and the links left by
+    /// the rollback) are put in the Undo history (#2365). A normal creation is put in
+    /// (`undo_controller::build_link_record`). A Redo is not — a failed Redo only returns the record
+    /// to the redo side (`split_history_outcome`). If the remaining link were announced as
+    /// "removable with Undo" even though it is not put in, Undo would do nothing or cancel a
+    /// different operation.
     pub failure_recorded_for_undo: bool,
 }
 
@@ -1891,11 +2082,12 @@ impl FileJob for CreateLinksJob {
 
         let total = self.items.len();
         let mut created: Vec<(PathBuf, PathBuf)> = Vec::new();
-        // 作ったリンクの作成直後の控え（#2369）。取れなかったリンクはキーが無い。
+        // The record of each created link taken right after creation (#2369). A link for which it
+        // could not be taken has no key.
         let mut identities: std::collections::HashMap<PathBuf, LinkIdentity> =
             std::collections::HashMap::new();
         let mut overwrote = false;
-        // 置き換えに成功したリンクのパス（#2380）。
+        // The paths of the links whose replacement succeeded (#2380).
         let mut overwritten: Vec<PathBuf> = Vec::new();
         let mut error = None;
 
@@ -1937,11 +2129,13 @@ impl FileJob for CreateLinksJob {
                 };
                 match conflict.resolve(&info) {
                     ConflictResolution::Overwrite => {
-                        // **リンク先そのものは置き換えない**（PR#2095 レビュー P1）。1 ペインの
-                        // 宛先初期値は出所のフォルダー自身なので、既定のまま「上書き」を選ぶと
-                        // `existing` が選択元になる——ハードリンクなら元を消して作成に失敗し、
-                        // シンボリックリンクなら元が自己参照リンクに化ける。名前の同一視は
-                        // FS に委ねる（`canonicalize_path` が実際の綴りへ寄せる）。
+                        // **Do not replace the link target itself** (PR#2095 review P1). The initial
+                        // destination of a single pane is the source's own folder, so choosing
+                        // "Overwrite" at the default makes `existing` the selection source — for a
+                        // hard link the original is deleted and the creation fails, and for a
+                        // symbolic link the original turns into a self-referencing link. The
+                        // identification of names is left to the FS (`canonicalize_path` brings
+                        // them to the actual spelling).
                         let same_fs = is_same_filesystem(item.fs.as_ref(), self.dest_fs.as_ref());
                         if same_fs
                             && self.dest_fs.canonicalize_path(&existing)
@@ -1999,34 +2193,41 @@ impl FileJob for CreateLinksJob {
                         &item.path,
                         kind,
                     ) {
-                        // 置き換えに成功したときだけ「上書きした」と数える。失敗した回は既存を
-                        // 元の名前（戻せなければ一時名）に残してあるので、何も失っていない。
+                        // Count it as "overwrote" only when the replacement succeeded. On a failed
+                        // run the existing item is left under its original name (or the temporary
+                        // name if it could not be put back), so nothing has been lost.
                         Ok(placed) => {
                             overwrote = true;
-                            // 置き換えたのがこのジョブ自身の作ったリンク（同名の出所を 2 つ
-                            // 選んだ）なら、失ったのは自分の作ったものだけで、今あるリンクを消せば
-                            // 元に戻る。戻せない上書きには数えない（#2380）。綴りの違う同名
-                            // （大文字小文字）は一致しないので上書きに数える＝取り消さない側へ倒れる。
+                            // If what was replaced is a link that this job itself created (two
+                            // sources of the same name were selected), only something it made
+                            // itself was lost, and deleting the link now in place restores the
+                            // original state. It is not counted as an overwrite that cannot be
+                            // undone (#2380). A same name with a different spelling (case) does
+                            // not match, so it is counted as an overwrite = tips toward the side
+                            // that does not cancel.
                             if !created.iter().any(|(_, link)| *link == placed.0) {
                                 overwritten.push(placed.0.clone());
                             }
                             Ok(placed)
                         }
-                        // 巻き戻しで消せずに残ったリンクは実在するので、失敗でも実績に載せて
-                        // Undo で消せるようにする（#2362）。
+                        // A link left because it could not be deleted in the rollback really
+                        // exists, so even on failure it is put in the results so that Undo can
+                        // delete it (#2362).
                         Err((mut e, survivor)) => {
-                            // 同じ名前で先に置き換えが成功していると、そのパスは履歴から外れる
-                            // （`build_link_record`）ので、残ったリンクも Undo では消せない。
+                            // If a replacement under the same name succeeded earlier, that path
+                            // is removed from the history (`build_link_record`), so the remaining
+                            // link cannot be deleted by Undo either.
                             let mut recorded = self.failure_recorded_for_undo;
                             if let Some((link, identity)) = survivor {
                                 recorded &= !overwritten.contains(&link);
                                 identities.insert(link.clone(), identity);
                                 created.push((item.path.clone(), link));
                             }
-                            // 残ったリンクは、別の名前の置き換えたリンクとは別に履歴へ載る
-                            // （`build_link_record` は置き換えた分だけを外す。#2380）。Redo の
-                            // 失敗はそもそも Undo 履歴に載らないので、文言で「元に戻すで
-                            // 消せる」と約束しない（#2365、セルフレビュー M1・PR#2378 P2）。
+                            // The remaining link goes into the history separately from a replaced
+                            // link of a different name (`build_link_record` removes only the
+                            // replaced ones; #2380). The failure of a Redo is not put in the Undo
+                            // history in the first place, so the message does not promise that it
+                            // can be "removed with Undo" (#2365, self-review M1 / PR#2378 P2).
                             if !recorded
                                 && let AppError::LinkReplaceKeptAside {
                                     link_left: Some(left),
@@ -2042,10 +2243,11 @@ impl FileJob for CreateLinksJob {
             };
             match outcome {
                 Ok((link, identity)) => {
-                    // 同じパスの先のリンク（同名の出所で置き換えたこのジョブ自身のリンク）の
-                    // 控えを残さない。控えが取れなかったときに古い控えが残ると、Undo の照合が
-                    // 今あるリンクを「入れ替わった」と判定して消さずに履歴から外す（#2380、
-                    // PR#2400 P2）。
+                    // Do not leave the record of the link at the same path (this job's own link,
+                    // replaced by a source of the same name). If an old record remained when the
+                    // new one could not be taken, the Undo matching would judge the link now in
+                    // place as "swapped" and drop it from the history without deleting it (#2380,
+                    // PR#2400 P2).
                     match identity {
                         Some(identity) => identities.insert(link.clone(), identity),
                         None => identities.remove(&link),
@@ -2099,7 +2301,7 @@ impl FileJob for CreateLinksJob {
 pub struct RenameJob {
     pub target: PathBuf,
     pub new_name: String,
-    /// 新しい名前が何か（Undo の戻し先は `RestoreName`。#2366）。
+    /// What the new name is (the Undo restores via `RestoreName`; #2366).
     pub intent: crate::domain::file_system::RenameIntent,
     pub fs: Arc<dyn FileSystem>,
     pub hwnd: Option<isize>,
@@ -2114,9 +2316,11 @@ impl FileJob for RenameJob {
         let Some(w) = self.fs.as_writable() else {
             return Err(unsupported_write_err());
         };
-        // 1 件の `rename_batch` として走らせ、FS が実際の宛先を知っていれば受け取る（#2353）。
-        // ローカルは衝突回避でシェルが `b (2).txt` を付けることがあり、計画上の名前で Undo すると
-        // 衝突した他人のファイルを改名してしまう。既定実装は `rename` を呼ぶだけで挙動は同じ。
+        // Run it as a single-item `rename_batch` and, if the FS knows the actual destination,
+        // receive it (#2353). For collision avoidance the shell on the local FS may append
+        // `b (2).txt`, and an Undo by the planned name would rename someone else's file that it
+        // collided with. The default implementation merely calls `rename` and the behavior is the
+        // same.
         let outcome = w.rename_batch(
             &[(self.target.clone(), self.new_name.clone())],
             self.intent,
@@ -2124,7 +2328,8 @@ impl FileJob for RenameJob {
             None,
             None,
         );
-        // FS が実宛先を知らなければ載せない（計画上のパスをここで作らない。UI 側が計画値を使う）。
+        // If the FS does not know the actual destination, do not put it in (do not build the
+        // planned path here; the UI side uses the planned value).
         if outcome.renamed.contains(&0)
             && let Some(actual) = outcome.actual_paths.get(&0)
         {
@@ -2158,7 +2363,8 @@ impl FileJob for RenameJob {
 
     fn log_subjects(&self) -> Option<crate::application::operation_log::OperationSubjects> {
         use crate::application::operation_log::{OperationSubjects, SubjectItem};
-        // 改名前の表示名はジョブが持たないので、新しい名前を `name` に使う。
+        // The job does not hold the display name from before the rename, so the new name is used
+        // for `name`.
         let to = match self.target.parent() {
             Some(parent) => crate::domain::fs_boundary_path::join_child(parent, &self.new_name),
             None => PathBuf::from(&self.new_name),
@@ -2174,20 +2380,22 @@ impl FileJob for RenameJob {
     }
 }
 
-/// 一括リネームを 1 ジョブとして実行する（#934, 親 #43）。事前に算出した [`RenamePlan`] の
-/// 実行対象（`Ok`）項目を [`batch_rename::apply_plan`] でまとめて改名し、部分失敗でも改名できた
-/// 分を残す（#544。自動ロールバックしない）。失敗で止まるか残りを続けるかは FS による——ローカルは
-/// 1 回のシェル操作で、利用者がスキップすれば残りを続ける（#2346）。
+/// Runs a batch rename as a single job (#934, parent #43). The executable (`Ok`) items of the
+/// [`RenamePlan`] computed beforehand are renamed together with [`batch_rename::apply_plan`], and
+/// on partial failure the part that could be renamed is kept (#544; no automatic rollback).
+/// Whether it stops at a failure or continues with the rest depends on the FS — locally it is a
+/// single shell operation, and if the user skips, the rest continues (#2346).
 ///
-/// Undo スタックへの「1 バッチ = 1 操作」記録は呼び出し口（ダイアログ #935）が
-/// [`batch_rename::apply_plan`] の逆操作リストを流用して担うため、本ジョブは実行のみに
-/// 徹する（成否のみを完了通知へ載せる）。
+/// The recording of "1 batch = 1 operation" on the Undo stack is handled by the caller (the dialog,
+/// #935), which reuses the inverse-operation list of [`batch_rename::apply_plan`], so this job
+/// sticks to execution only (it puts only success or failure in the completion notification).
 pub struct BatchRenameJob {
     pub plan: crate::application::batch_rename::RenamePlan,
-    /// 新しい名前が何か（Undo の戻し先は `RestoreName`。#2366）。
+    /// What the new name is (the Undo restores via `RestoreName`; #2366).
     pub intent: crate::domain::file_system::RenameIntent,
     pub fs: Arc<dyn FileSystem>,
-    /// 昇格確認（シェルの「管理者の権限が必要です」）の親窓（#2346）。
+    /// The parent window of the elevation prompt (the shell's "Administrator permission is
+    /// required") (#2346).
     pub hwnd: Option<isize>,
 }
 
@@ -2197,8 +2405,9 @@ impl FileJob for BatchRenameJob {
     }
 
     fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
-        // 進捗を通知しないと進捗ダイアログが生成されず、そこにあるキャンセルボタンも出ない
-        // （＝大量件数の一括リネームを中断できない）ため、必ず ctx.progress を渡す。
+        // Unless progress is notified, the progress dialog is not created and the cancel button on
+        // it does not appear either (= a batch rename of a large number of items cannot be
+        // interrupted), so always pass ctx.progress.
         let outcome = crate::application::batch_rename::apply_plan(
             &self.fs,
             &self.plan,
@@ -2207,14 +2416,17 @@ impl FileJob for BatchRenameJob {
             Some(ctx.cancellation_token),
             Some(ctx.progress),
         );
-        // 実際に改名できた `(旧パス, 新パス)` を Undo 基盤へ運ぶ（#935）。**成否に関わらず**
-        // 書き出すのが要点で、途中キャンセル・部分失敗のときに成功分を 1 バッチとして
-        // 取り消せるようにする。これを載せないと、半分改名された状態が履歴に残らず、次の
-        // Undo が「その 1 つ前の操作」を取り消してしまう（厳密逆順の破れ）。
+        // Carry the `(old path, new path)` pairs that were actually renamed to the Undo
+        // infrastructure (#935). The point is to write them out **regardless of success or
+        // failure**, so that on a mid-way cancel or a partial failure the successful part can be
+        // canceled as one batch. Without this, a half-renamed state would not remain in the
+        // history, and the next Undo would cancel "the operation before that one" (a break in
+        // strict reverse order).
         //
-        // これは `run_job` が `execute` の戻り値に関わらず `ctx.transfer_undo` を `take()` して
-        // 完了通知へ載せる契約に乗っている（copy/move が `?` より前に `undo.finish()` を通すのと
-        // 同じ理由）。ここを「成功時のみ運ぶ」に変えると、本ジョブのキャンセル対応も同時に壊れる。
+        // This relies on the contract that `run_job` does `take()` on `ctx.transfer_undo`
+        // regardless of the return value of `execute` and puts it in the completion notification
+        // (the same reason copy/move run `undo.finish()` before the `?`). Changing this to "carry
+        // only on success" would also break this job's cancellation handling at the same time.
         *ctx.transfer_undo.borrow_mut() = Some(TransferUndoInfo {
             virtual_trash_fs: None,
             trash_gone: Vec::new(),
@@ -2229,7 +2441,8 @@ impl FileJob for BatchRenameJob {
                 .map(|e| (e.old_path.clone(), e.new_path.clone()))
                 .collect(),
             clean: outcome.error.is_none(),
-            // rename は上書きせず（衝突はプランで除外済み）、move の出所残存とも無縁。
+            // A rename does not overwrite (collisions are already excluded by the plan) and has
+            // nothing to do with a source remaining after a move.
             overwrote: false,
             overwritten: Vec::new(),
             move_source_retained: false,
@@ -2258,11 +2471,13 @@ impl FileJob for BatchRenameJob {
     }
 }
 
-/// 一括変更ジョブ（属性・タイムスタンプ）の結末を 1 つのエラーへ畳む（#2668 / #2672）。
+/// Folds the outcome of a bulk-change job (attributes / timestamps) into a single error
+/// (#2668 / #2672).
 ///
-/// `failures` は `(表示名, エラー)`。`untried` は接続を失って試さなかった項目の表示名で、
-/// 変更できなかった項目として名前の末尾に足す（原因の同一性 `mixed` には入れない）。
-/// `wrap` は `(names, cause, mixed)` から集計エラーを作る。
+/// `failures` is `(display name, error)`. `untried` holds the display names of the items that were
+/// not tried because the connection was lost, and they are appended to the end of the names as
+/// items that could not be changed (they are not included in the cause-identity `mixed`). `wrap`
+/// builds the aggregate error from `(names, cause, mixed)`.
 pub(super) fn bulk_change_result(
     single: bool,
     mut failures: Vec<(String, AppError)>,
@@ -2270,15 +2485,17 @@ pub(super) fn bulk_change_result(
     cancelled: bool,
     wrap: fn(String, Arc<AppError>, bool) -> AppError,
 ) -> Result<(), AppError> {
-    // 失敗を優先する。キャンセルで未処理の項目は利用者自身の操作の結果なので通知しない。
-    // 対象が 1 件なら、どの項目かは利用者に分かっているので包まず元のエラー（と元の重大度）を
-    // 返す。名前一覧が要るのは複数対象のときだけ。
+    // Failures take priority. Items left unprocessed by a cancellation are the result of the
+    // user's own action, so they are not reported. If there is only one target, the user already
+    // knows which item it is, so the original error (and its original severity) is returned
+    // without wrapping. The list of names is needed only for multiple targets.
     if single && let Some((_, e)) = failures.pop() {
         return Err(e);
     }
     if !failures.is_empty() {
-        // 原因の同一性は差し込み後の内容で比べる。`message_key` だけだと、OS のコードが違う
-        // `Io` どうし（消えた／使用中）が同じ原因として 1 つの文に畳まれる。
+        // Compare the identity of the cause by the content after substitution. With `message_key`
+        // alone, `Io` errors with different OS codes (vanished / in use) would be folded into one
+        // sentence as the same cause.
         let first = failures[0].1.as_detail();
         let mixed = failures.iter().any(|(_, e)| e.as_detail() != first);
         let names = crate::domain::error::summarize_names(
@@ -2296,22 +2513,25 @@ pub(super) fn bulk_change_result(
     Ok(())
 }
 
-/// パスの末尾要素を表示名にする（なければパス全体）。クラウドのフラット ID パスでは末尾が
-/// ID になるので、表示名を運べる経路はそちらを使う。
+/// Uses the last element of the path as the display name (the whole path if there is none). On
+/// flat-ID cloud paths the last element is the ID, so a route that can carry a display name uses
+/// that instead.
 fn path_display_name(p: &std::path::Path) -> String {
     p.file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| p.display().to_string())
 }
 
-/// 複数対象の属性を一括変更するジョブ（#939）。
+/// A job that changes the attributes of multiple targets in bulk (#939).
 ///
-/// 各 `(パス, 属性値, mask)` は「そのパスの属性のうち `mask` のビットだけを属性値の値にする」。
-/// `mask` の外のビットは適用時点の実際の属性を保つ——一覧や Undo 記録の値が古くても、操作が
-/// 触らなかった圧縮・暗号化を巻き込まないため（#1464）。Undo/Redo も、その操作が変えたビット
-/// だけを mask にして同じジョブを呼ぶ。
+/// Each `(path, attribute value, mask)` means "of that path's attributes, set only the bits of
+/// `mask` to the attribute value". The bits outside `mask` keep the actual attributes at the time
+/// of application — so that even if the values in the list or in the Undo record are stale, the
+/// compression and encryption that the operation did not touch are not dragged in (#1464). Undo /
+/// Redo also call the same job with only the bits that operation changed as the mask.
 ///
-/// 失敗した項目は飛ばして続行し、集計して返す（#2668）。Undo は適用できた分だけ。
+/// Items that fail are skipped, the job continues, and the failures are aggregated and returned
+/// (#2668). Undo covers only the part that could be applied.
 pub struct ChangeAttributesJob {
     pub entries: Vec<(PathBuf, u32, u32)>,
     pub fs: Arc<dyn FileSystem>,
@@ -2368,25 +2588,29 @@ impl FileJob for ChangeAttributesJob {
     }
 }
 
-/// 選択項目の `Zone.Identifier`（Mark of the Web）を一括削除するジョブ（#1373）。
+/// A job that deletes the `Zone.Identifier` (Mark of the Web) of the selected items in bulk
+/// (#1373).
 pub struct UnblockJob {
-    /// 投入側が選択から採った起点。ファイルはそれ自身、フォルダーは配下を再帰。
+    /// The starting points that the submitting side took from the selection. A file is itself; a
+    /// folder is recursed into its descendants.
     pub roots: Vec<PathBuf>,
     pub fs: Arc<dyn FileSystem>,
-    /// 実際に消したストリーム数（`remove_zone_identifier` が `Ok(true)` を返した件数）。
+    /// The number of streams actually deleted (the count of times `remove_zone_identifier` returned
+    /// `Ok(true)`).
     pub removed: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl UnblockJob {
-    /// `dir` 配下を深さ優先で走査し、対象パスを `targets` へ積む（`ApplyViewPropsJob::walk`
-    /// と同じ形）。フォルダー自身も対象に入れるが、reparse point のフォルダーには降りない
-    /// （junction cycle 回避）。
+    /// Scans under `dir` depth-first and pushes the target paths into `targets` (the same shape as
+    /// `ApplyViewPropsJob::walk`). The folder itself is also made a target, but it does not descend
+    /// into a folder that is a reparse point (to avoid junction cycles).
     ///
-    /// **列挙の失敗（アクセス拒否等）は起点でも配下でも `error` に控えて走査を続ける**。
-    /// `ApplyViewPropsJob::walk` のように配下の失敗を黙って飛ばすと、その枝の子孫は 1 件も
-    /// `targets` に入らないままジョブが成功し、完了側が「解除しました」の成功トーストを出す
-    /// ——利用者はその枝の `Zone.Identifier` が残ったことを知れない（PR#2180 レビュー P1）。
-    /// 戻り値が `Err` になるのはキャンセルだけ。
+    /// **An enumeration failure (access denied, etc.) is noted in `error`, for a starting point or
+    /// for a descendant alike, and the scan continues.** If a failure among the descendants were
+    /// silently skipped as `ApplyViewPropsJob::walk` does, the descendants of that branch would not
+    /// enter `targets` at all while the job succeeded, and the completion side would show the
+    /// success toast "unblocked" — the user could not tell that the `Zone.Identifier` of that
+    /// branch remained (PR#2180 review P1). Only a cancellation makes the return value `Err`.
     fn walk(
         &self,
         dir: &std::path::Path,
@@ -2407,7 +2631,7 @@ impl UnblockJob {
         {
             Ok(()) => {}
             Err(AppError::OperationCancelled) => return Err(AppError::OperationCancelled),
-            // 読めなかった枝は控えて続行する（結果は失敗になる）。
+            // Note the branch that could not be read and continue (the result becomes a failure).
             Err(e) => {
                 *error = Some(e);
                 return Ok(());
@@ -2418,9 +2642,9 @@ impl UnblockJob {
                 continue;
             }
             targets.push(item.path.clone());
-            // 総数は走査完了まで未知のため、単一ダイアログ（件数バー無し）で見つけた件数を
-            // 出す（`ApplyViewPropsJob::walk` と同じ形。total_items=1・processed_items>0 で
-            // reveal）。
+            // The total is unknown until the scan completes, so show the number found in a single
+            // dialog (without an item-count bar) (the same shape as `ApplyViewPropsJob::walk`;
+            // revealed with total_items=1 and processed_items>0).
             (ctx.progress)(ProgressInfo {
                 total_items: 1,
                 processed_items: targets.len(),
@@ -2429,7 +2653,8 @@ impl UnblockJob {
                 current_item_name: crate::fl!("unblock-progress-collecting", count = targets.len()),
                 byte_scope: ByteProgressScope::Item,
             });
-            // reparse point（directory junction / symlink / volume mount point）は再帰しない。
+            // Do not recurse into a reparse point (directory junction / symlink / volume mount
+            // point).
             if item.is_dir() && !item.is_reparse_point() {
                 self.walk(&item.path, ctx, targets, error)?;
             }
@@ -2443,10 +2668,12 @@ impl FileJob for UnblockJob {
         file_op::UNBLOCK_ITEMS
     }
 
-    /// 削除は Undo 対象外（`Zone.Identifier` を再作成する意味の無い操作）なので、属性/
-    /// タイムスタンプ変更ジョブと違い `write_applied_subset` は呼ばない——ロールバックでき
-    /// ない操作の「どこまで進んだか」を Undo 履歴に混ぜない。エラーが出ても中断せず、
-    /// 集めた対象を最後まで処理する（1 件の失敗で他の対象の解除まで止める理由が無い）。
+    /// The deletion is excluded from Undo (re-creating a `Zone.Identifier` is a pointless
+    /// operation), so unlike the attribute/timestamp change jobs it does not call
+    /// `write_applied_subset` — "how far it got" for an operation that cannot be rolled back is not
+    /// mixed into the Undo history. Even when an error occurs it does not abort, and processes the
+    /// collected targets to the end (there is no reason to stop the unblocking of other targets
+    /// because of one failure).
     fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
         let Some(w) = self.fs.as_writable() else {
             return Err(unsupported_write_err());
@@ -2455,13 +2682,16 @@ impl FileJob for UnblockJob {
             return Err(AppError::Unsupported);
         }
 
-        // 1. 収集: ファイルはそれ自身、フォルダーは配下を再帰（フォルダー自身も対象）。
+        // 1. Collect: a file is itself; a folder is recursed into its descendants (the folder
+        //    itself is also a target).
         //
-        // 列挙失敗（アクセス拒否等）は起点でも配下でも**ここでジョブを止めず、黙りもしない**。
-        // 起点は複数あり、1 つが読めないからといって他の起点や、そのフォルダー自身のストリームまで
-        // 解除しない理由が無い（`ApplyViewPropsJob::walk` が起点の失敗で止まるのは起点が
-        // 1 つだから）。失敗は `error` に控えて削除フェーズへ進み、結果として返す（成功トーストを
-        // 出さない）。キャンセルだけは即座に抜ける。
+        // An enumeration failure (access denied, etc.), for a starting point or for a descendant
+        // alike, **neither stops the job here nor stays silent**. There are several starting
+        // points, and just because one cannot be read there is no reason not to unblock the other
+        // starting points or even that folder's own stream (`ApplyViewPropsJob::walk` stops at a
+        // failure of the starting point because it has only one). The failure is noted in `error`,
+        // the job proceeds to the deletion phase, and returns it as the result (the success toast
+        // is not shown). Only a cancellation exits immediately.
         let mut targets: Vec<PathBuf> = Vec::new();
         let mut error = None;
         for root in &self.roots {
@@ -2478,13 +2708,14 @@ impl FileJob for UnblockJob {
                         self.walk(root, ctx, &mut targets, &mut error)?;
                     }
                 }
-                // `get_item` が `Err` のとき／ファイルのときは、そのパスだけを対象にする。
-                // 消えていれば削除側が `Ok(false)` を返すだけ。
+                // When `get_item` returns `Err` or the item is a file, only that path is made the
+                // target. If it has vanished, the deletion side merely returns `Ok(false)`.
                 _ => targets.push(root.clone()),
             }
         }
 
-        // 2. 削除: 中断せず最後まで続け、最後に見たエラー（収集フェーズのものも含む）を返す。
+        // 2. Delete: continue to the end without aborting, and return the last error seen
+        //    (including one from the collection phase).
         let total = targets.len();
         for (i, path) in targets.iter().enumerate() {
             if ctx
@@ -2517,34 +2748,41 @@ impl FileJob for UnblockJob {
     }
 }
 
-/// 削除ジョブ（#563 / #862 / #1757 / #1764）。
+/// The delete job (#563 / #862 / #1757 / #1764).
 ///
-/// # なぜ項目ごとに FS を持つのか
+/// # Why each item holds its FS
 ///
-/// 横断集約一覧（`tag://{id}`, #1318）の 1 回の選択は、ローカルとクラウドに**またがりうる**。
-/// [`TransferSource`] を受けて [`group_by_src_fs`] で束ね直し、FS ごとに一括削除を呼ぶ
-/// ——copy/move が #1644 で取った形と同じ。単一 FS の呼び出し元は
-/// [`TransferSource::all_from`] で作るので、従来経路のコストも呼び出し回数も変わらない。
+/// A single selection in a cross-aggregated list (`tag://{id}`, #1318) **can span** local and
+/// cloud. It receives [`TransferSource`], regroups with [`group_by_src_fs`], and calls the bulk
+/// delete per FS — the same shape copy/move took in #1644. A single-FS caller builds it with
+/// [`TransferSource::all_from`], so neither the cost nor the number of calls of the conventional
+/// route changes.
 pub struct DeleteJob {
-    /// 削除対象。項目ごとに `(パス, 表示名, 出所 FS)` を持つ。表示名は進捗ダイアログ用（#467）。
-    /// `rel_dir` は削除では意味を持たない（宛先が無い）ので見ない。
+    /// The deletion targets. Each item holds `(path, display name, source FS)`. The display name is
+    /// for the progress dialog (#467). `rel_dir` has no meaning for a deletion (there is no
+    /// destination), so it is not looked at.
     pub items: Vec<TransferSource>,
     pub hwnd: Option<isize>,
-    /// ごみ箱を経由しない恒久削除か（#862）。true なら復元手段が残らないため、完了通知に
-    /// 復元の材料（ごみ箱内パス）は載らない——載るのは「実体が消えた」という印だけで、
-    /// それを頼りに履歴へ `Opaque` が積まれる（#1757 / #1758）。
+    /// Whether this is a permanent deletion that does not go through the Recycle Bin (#862). When
+    /// true, no means of restoration remains, so the material for restoration (the path inside the
+    /// Recycle Bin) is not put in the completion notification — only the mark that "the entity
+    /// vanished" is put in, and relying on it an `Opaque` is pushed to the history (#1757 /
+    /// #1758).
     pub permanent: bool,
-    /// 仮想ごみ箱の方針（#1434）。`Some` のとき、通常削除のうち FS が
+    /// The Virtual Trash policy (#1434). When `Some`, among normal deletions the items for which
+    /// the FS declared
     /// [`supports_virtual_trash`](crate::domain::file_system::WritableFileSystem::supports_virtual_trash)
-    /// を宣言した項目は、シェルのごみ箱でも恒久削除でもなくローカルの退避フォルダーへ移す。
-    /// **恒久削除（`permanent`）には効かない**——利用者が「戻せなくてよい」と選んだ操作。
+    /// are moved to the local set-aside folder, neither to the shell's Recycle Bin nor permanently
+    /// deleted. **It does not apply to a permanent deletion (`permanent`)** — an operation the user
+    /// chose with "it need not be restorable".
     pub virtual_trash: Option<crate::domain::virtual_trash::VirtualTrashPolicy>,
 }
 
 impl DeleteJob {
-    /// グループの項目を「仮想ごみ箱へ退避する分」と「従来どおり消す分」へ分ける（#1434）。
-    /// 退避フォルダーの配下は退避しない（ポータブル運用で退避先がリムーバブルにあるとき、
-    /// 退避フォルダーの中身を消すと自分自身へ入れ子に退避してしまう）。
+    /// Splits the group's items into "those set aside to the Virtual Trash" and "those deleted as
+    /// before" (#1434). What is under the set-aside folder is not set aside (in portable use, when
+    /// the set-aside destination is on removable media, deleting the contents of the set-aside
+    /// folder would set them aside nested into itself).
     fn split_virtual(
         &self,
         writable: &dyn crate::domain::file_system::WritableFileSystem,
@@ -2556,8 +2794,9 @@ impl DeleteJob {
         };
         let (mut vp, mut vn, mut rp, mut rn) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for (path, name) in paths.into_iter().zip(names) {
-            // 退避フォルダーの配下も祖先も退避しない。祖先を退避すると、退避フォルダーごと
-            // 自分自身の配下へ運ぼうとする（ポータブル運用で exe のフォルダーを消したとき）。
+            // Neither what is under the set-aside folder nor its ancestors are set aside. Setting
+            // an ancestor aside would try to carry the set-aside folder itself into its own
+            // subtree (when the exe's folder is deleted in portable use).
             if writable.supports_virtual_trash(&path)
                 && !crate::domain::virtual_trash::is_under_root(&path, &policy.root)
                 && !crate::domain::virtual_trash::is_under_root(&policy.root, &path)
@@ -2579,24 +2818,31 @@ impl FileJob for DeleteJob {
     }
 
     fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
-        // 削除は FS ごとに束ね直して呼ぶが、**成否も実績もグループ単位では閉じない**。
-        // 途中で失敗しても、そこまでに消えたものは消えている——`?` で先に抜けると実績が
-        // 履歴へ載らず、直後の `Z` が一つ前の無関係な操作を取り消す（#1720 / #1758）。
-        // 可変借用を閉じたクロージャでループを回し、結果を捕捉してから書く。
+        // The deletion is regrouped and called per FS, but **neither success/failure nor the
+        // results are closed per group**. Even if it fails midway, what was deleted up to that point
+        // is gone — exiting early with `?` would leave the results out of the history, and the `Z`
+        // right after would cancel the unrelated previous operation (#1720 / #1758). The loop is run
+        // in a closure that closes over the mutable borrow, and the result is captured before being
+        // written.
         //
-        // FS 境界の `delete_items` は「`Ok` なら全件」の契約で、**グループ内の部分失敗を
-        // 表せない**。実績同梱の `delete_items_partial` を呼ぶのはそのため（#1764）。
+        // The FS boundary's `delete_items` has the contract "all items if `Ok`" and **cannot express
+        // a partial failure within a group**. That is why `delete_items_partial`, which carries the
+        // results, is called (#1764).
         //
-        // `trashed` と `changed_any` は役割が違う（#1757）:
+        // `trashed` and `changed_any` have different roles (#1757):
         //
-        // - `trashed` … **復元の材料**。ごみ箱内パスを捕捉できるローカル FS だけが返す。
-        // - `deleted` … **消えたものの同一性**。材料を持たない削除でも埋まり、履歴の絞り込みと
-        //   タグ追従がこれを読む。
-        // - `changed_any` … **実変更の印**。同一性を名指しできない実変更でも立つ。「消えたか」を
-        //   捕捉件数で測ると、成功したクラウド削除が「何も起きなかった」に化ける。
+        // - `trashed` … **the material for restoration**. Only a local FS that can capture the path
+        //   inside the Recycle Bin returns it.
+        // - `deleted` … **the identity of what vanished**. It is filled even for a deletion that has
+        //   no material, and the history narrowing and the tag following read it.
+        // - `changed_any` … **the mark of a real change**. It is set even for a real change whose
+        //   identity cannot be named. If "did it vanish" were measured by the number captured, a
+        //   successful cloud deletion would turn into "nothing happened".
         let mut trashed: Vec<(PathBuf, PathBuf)> = Vec::new();
-        // 仮想ごみ箱（#1434）へ退避した `(元パス, 退避先)`。`trashed` と枠を分けるのは、戻し方が
-        // 違うから（あちらはシェルの `undelete`、こちらは退避先からの戻し転送）。
+        // The `(original path, set-aside destination)` pairs set aside to the Virtual Trash
+        // (#1434). The slot is separate from `trashed` because the way to restore differs (that one
+        // is the shell's `undelete`; this one is a restoring transfer from the set-aside
+        // destination).
         let mut virtual_trashed: Vec<(PathBuf, PathBuf)> = Vec::new();
         let virtual_trash_fs = self
             .virtual_trash
@@ -2604,20 +2850,21 @@ impl FileJob for DeleteJob {
             .filter(|_| !self.permanent)
             .map(|p| super::SourceFs(p.local_fs.clone()));
         let mut deleted_paths: Vec<PathBuf> = Vec::new();
-        // `deleted_paths` と同順・同数の出所 FS（#2073）。
+        // The source FS of each entry, in the same order and count as `deleted_paths` (#2073).
         let mut deleted_src_fs: Vec<super::SourceFs> = Vec::new();
         let mut changed_any = false;
         let groups = group_by_src_fs(&self.items);
-        // 出所 FS が複数なら、逆操作（`restore_items`）を 1 つの FS へは投げられない。
-        // 判定は投入側（`PendingDelete::from_sources`）にもあるが、二重に倒しておく
-        // （`TransferUndoAccumulator::note_src_fs_count` と同じ扱い）。**捕捉件数は見ない**
-        // ——実績分だけを記録する形になったので、取りこぼしはここではなく
-        // `build_delete_record` の突き合わせが吸収する（#1764）。
+        // If there are several source FSs, the inverse operation (`restore_items`) cannot be thrown
+        // at a single FS. The decision also exists on the submitting side
+        // (`PendingDelete::from_sources`), but it is tipped twice (handled the same as
+        // `TransferUndoAccumulator::note_src_fs_count`). **The number captured is not looked at** —
+        // since it became a form that records only the results, missed items are absorbed not here
+        // but by the reconciliation in `build_delete_record` (#1764).
         let clean = groups.len() == 1;
         let result = (|| -> Result<(), AppError> {
             for group in groups {
                 let fs = group.fs.clone();
-                // 削除に宛先は無いので宛先名も無い（#1479）。
+                // A deletion has no destination, so there is no destination name either (#1479).
                 let (paths, names, _) = group.split();
                 let Some(writable) = fs.as_writable() else {
                     return Err(unsupported_write_err());
@@ -2629,8 +2876,9 @@ impl FileJob for DeleteJob {
                     let (outcome, vresult) = super::virtual_trash_jobs::trash_into_virtual(
                         ctx, policy, &fs, &vpaths, &vnames, self.hwnd,
                     );
-                    // 部分削除のフォルダー（配下の一部が消えた）も実変更。記録には載らないが、
-                    // 履歴を飛び越えさせない（#1757 の柱）。
+                    // A partially deleted folder (some of its descendants vanished) is also a real
+                    // change. It does not go into the record, but it must not be allowed to skip
+                    // over the history (a pillar of #1757).
                     changed_any |= !outcome.trashed.is_empty() || outcome.partial;
                     for (src, _) in &outcome.trashed {
                         deleted_paths.push(src.clone());
@@ -2643,9 +2891,10 @@ impl FileJob for DeleteJob {
                     continue;
                 }
                 let (outcome, group_result) = if self.permanent {
-                    // 恒久削除（#862）。ごみ箱内パスは生まれないため復元の材料は無く、
-                    // 呼び出し側（UI）も Undo 文脈を登録しない。**失っても「失った」ことは
-                    // 記録する**（#1757 / #541 の柱）。
+                    // Permanent deletion (#862). No path inside the Recycle Bin is produced, so
+                    // there is no material for restoration, and the caller (the UI) does not
+                    // register an Undo context either. **Even when something is lost, the fact
+                    // that it was "lost" is recorded** (a pillar of #1757 / #541).
                     writable.delete_items_permanently_partial(
                         &paths,
                         Some(&names),
@@ -2678,7 +2927,7 @@ impl FileJob for DeleteJob {
             item_src_fs: Vec::new(),
             items: trashed,
             clean,
-            // delete は上書き・move 出所残存いずれも無い（#544）。
+            // A delete has neither an overwrite nor a source remaining after a move (#544).
             overwrote: false,
             overwritten: Vec::new(),
             move_source_retained: false,
@@ -2703,20 +2952,25 @@ impl FileJob for DeleteJob {
     }
 }
 
-/// リンク作成の Undo（作ったリンクをごみ箱へ送る。#2369）。
+/// The Undo of link creation (sends the created links to the Recycle Bin; #2369).
 ///
-/// op_type は削除と同じ `DELETE_ITEMS`。実体が「ごみ箱へ送って消える」という点で削除そのもので、
-/// 完了通知の扱い（履歴の絞り込み・タグ追従が `deleted_paths` を読む）を既存の削除に乗せるため。
+/// The op_type is `DELETE_ITEMS`, the same as for a deletion. The entity is "sent to the Recycle
+/// Bin and vanishes", which is a deletion itself, and this puts the handling of the completion
+/// notification (the history narrowing and the tag following read `deleted_paths`) on top of the
+/// existing deletion.
 ///
-/// 消す前に、控え（[`LinkIdentity`]）がある項目は今の項目と照合する（ジョブ側で行うので UI を
-/// 塞がない）。同じ項目なら送る。別の項目に入れ替わっていた・確かに無いものは消さずに片付いた
-/// 扱い（`links.settled`）。照会が失敗したものは消さず、`settled` にも入れない（接続が戻って
-/// から再度 Undo で消せる）。控えが無い項目は照合せずに送る（従来どおり）が、確かに無ければ
-/// 片付いた扱いにする。
+/// Before deleting, an item that has a record ([`LinkIdentity`]) is matched against the current
+/// item (done on the job side, so it does not block the UI). If it is the same item, it is sent.
+/// One that has been swapped for a different item, or is certainly absent, is not deleted and is
+/// treated as settled (`links.settled`). One whose query failed is not deleted and is not put in
+/// `settled` either (it can be deleted by another Undo after the connection returns). An item
+/// without a record is sent without matching (as before), but if it is certainly absent it is
+/// treated as settled.
 ///
-/// 削除そのものが失敗したら、その失敗を返す（入れ替わり・保留の通知より優先する）。保留した
-/// 項目は記録に残るので次の Undo で再び照合され、入れ替わっていた項目は片付いた扱いで redo 側へ
-/// 移る——どちらも状態は失わず、失うのは今回の文言だけ。
+/// If the deletion itself fails, that failure is returned (taking priority over the notification of
+/// swaps and holds). The held items remain in the record and are matched again at the next Undo,
+/// and the items that had been swapped move to the redo side as settled — neither loses state; only
+/// this time's message is lost.
 pub struct UndoLinksJob {
     pub items: Vec<(PathBuf, Option<LinkIdentity>)>,
     pub fs: Arc<dyn FileSystem>,
@@ -2728,7 +2982,8 @@ impl FileJob for UndoLinksJob {
         file_op::DELETE_ITEMS
     }
 
-    /// 実績は成否に関わらず書く（`DeleteJob` と同じ。途中で失敗しても消えた分は消えている）。
+    /// The results are written regardless of success or failure (the same as `DeleteJob`; even if it
+    /// fails midway, what was deleted is gone).
     fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
         let mut to_delete: Vec<PathBuf> = Vec::new();
         let mut absent: Vec<PathBuf> = Vec::new();
@@ -2740,19 +2995,22 @@ impl FileJob for UndoLinksJob {
                 .cancellation_token
                 .load(std::sync::atomic::Ordering::Relaxed)
             {
-                // 残りは確かめていないので消さず、片付いた扱いにもしない。
+                // The rest has not been checked, so it is neither deleted nor treated as settled.
                 held.extend(self.items[i..].iter().map(|(p, _)| p.clone()));
                 cancelled = true;
                 break;
             }
-            // 控えの無い項目も照会する。不在の判定に同一性は要らず、確かに無いものを削除へ
-            // 渡すと失敗で終わって片付かない——投入前の存在確認を外した（`target_paths`）ので、
-            // ここで拾わないと記録が undo の先頭で失敗し続け、古い操作へ届かなくなる（#561）。
+            // Items without a record are queried too. Judging absence does not need the identity,
+            // and handing something certainly absent to the deletion ends in failure and does not
+            // get settled — the existence check before submission was removed (`target_paths`), so
+            // unless it is picked up here the record keeps failing at the head of the undo and can
+            // no longer reach older operations (#561).
             match (identity, self.fs.get_item(link)) {
                 (_, Err(e)) if matches!(e.root_cause(), AppError::PathNotFound(_)) => {
                     absent.push(link.clone());
                 }
-                // 控えが無ければ照合できないので従来どおり送る（照会の失敗も削除に判定を任せる）。
+                // Without a record it cannot be matched, so it is sent as before (a query failure is
+                // also left to the deletion to judge).
                 (None, _) => to_delete.push(link.clone()),
                 (Some(identity), Ok(now)) if identity.matches(&now) => {
                     to_delete.push(link.clone());
@@ -2760,7 +3018,7 @@ impl FileJob for UndoLinksJob {
                 (Some(_), Ok(_)) => replaced.push(link.clone()),
                 (Some(_), Err(e)) => {
                     log::warn!(
-                        "リンクの Undo: 照会に失敗したので消さずに残す: {}: {e}",
+                        "Undo of links: the query failed, so it is left without deleting: {}: {e}",
                         link.display()
                     );
                     held.push(link.clone());
@@ -2851,26 +3109,30 @@ impl FileJob for UndoLinksJob {
     }
 }
 
-/// パスの末尾の名前（表示・進捗用）。取れなければパス全体。
+/// The last name of the path (for display and progress). The whole path if it cannot be taken.
 fn item_file_name(path: &std::path::Path) -> String {
     path.file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.display().to_string())
 }
 
-/// ごみ箱に送られた項目を元のパスへ復元するジョブ（Delete の Undo 逆操作。#541）。
+/// A job that restores items sent to the Recycle Bin to their original paths (the inverse of the
+/// Undo of Delete; #541).
 ///
-/// 復元はシェルを持つ FS（ローカル）なら `ShellActionFileSystem::restore_items`
-/// （IContextMenu 経由）、無ければサーバー側ごみ箱を ID のまま戻せる FS
-/// （`supports_trash_restore`。Google Drive, #2712）の `restore_trashed` で行う。
-/// どちらの能力も無い FS では未対応エラーを返す。
+/// The restoration is done with `ShellActionFileSystem::restore_items` (via IContextMenu) for an FS
+/// that has a shell (local), and otherwise with `restore_trashed` of an FS that can restore its
+/// server-side trash by ID (`supports_trash_restore`; Google Drive, #2712). For an FS with neither
+/// capability, an unsupported error is returned.
 pub struct RestoreItemsJob {
-    /// 復元の鍵（`restore_trashed` では [`TrashedItem::trash`]、シェル経路ではごみ箱内パス）。
+    /// The restoration key (with `restore_trashed` it is [`TrashedItem::trash`]; on the shell route
+    /// it is the path inside the Recycle Bin).
     pub paths: Vec<PathBuf>,
-    /// `paths` と同順の削除前の元パス（`restore_trashed` の [`TrashedItem::src`]）。長さが
-    /// 合わない記録では `src` に鍵をそのまま入れる（`trash == src` 相当）。シェル経路は使わない。
+    /// The original paths before deletion, in the same order as `paths` (the [`TrashedItem::src`] of
+    /// `restore_trashed`). For a record whose length does not match, the key is put into `src` as
+    /// it is (equivalent to `trash == src`). The shell route does not use it.
     pub origins: Vec<PathBuf>,
-    /// `paths` と同順の表示名（`restore_trashed` の進捗用。#467）。長さが合わない記録では `None`。
+    /// The display names in the same order as `paths` (for the progress of `restore_trashed`; #467).
+    /// `None` for a record whose length does not match.
     pub names: Option<Vec<String>>,
     pub fs: Arc<dyn FileSystem>,
     pub hwnd: Option<isize>,
@@ -2881,24 +3143,30 @@ impl FileJob for RestoreItemsJob {
         file_op::RESTORE_ITEMS
     }
 
-    /// シェル経路の実績は捨ててよい。この経路は削除の Undo 専用で、履歴は投入時の pending 文脈が
-    /// 決める（`apply_completion` が消費するので `Opaque` へは落ちない。#1784）。
+    /// The results of the shell route may be discarded. This route is dedicated to the Undo of a
+    /// deletion, and the history is decided by the pending context from submission time
+    /// (`apply_completion` consumes it, so it does not fall to `Opaque`; #1784).
     ///
-    /// `restore_trashed` 経路（#2712）は項目別の実績を `transfer_undo` へ載せる——戻せた分を
-    /// Redo へ移し、ごみ箱にも無い分を記録から外すため（`split_trash_restore_undo`）。
+    /// The `restore_trashed` route (#2712) puts the per-item results in `transfer_undo` — to move
+    /// what could be restored to Redo and remove from the record what is not in the Recycle Bin
+    /// either (`split_trash_restore_undo`).
     fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
         if let Some(s) = self.fs.as_shell_actionable() {
             return s.restore_items(&self.paths, self.hwnd).1;
         }
         match self.fs.as_writable() {
             Some(w) if w.supports_trash_restore() => {
-                // **削除の逆順に戻す**（#2713）。親と子を同じ削除に入れると子が先に消えるので、
-                // 同じ順で戻すと親がまだごみ箱に居て子の復元が 404 になり（OneDrive 個人用）、
-                // 「もう戻せない」として記録から落ちる。実績は鍵で照合するので順は結果に影響しない。
+                // **Restore in the reverse order of the deletion** (#2713). When a parent and its
+                // child are put in the same deletion, the child vanishes first, so restoring in
+                // the same order would find the parent still in the Recycle Bin and the child's
+                // restoration would get a 404 (OneDrive personal), dropping it from the record as
+                // "can no longer be restored". The results are matched by key, so the order does
+                // not affect the outcome.
                 //
-                // `origins` の長さが合わないとき（`subset` が揃えるので通常は来ない）は `src` に鍵を
-                // 入れる。これで戻せるのは鍵が元パスそのものの FS（Google Drive / Box）だけで、
-                // 他は事前確認か復元で失敗して記録に残る。
+                // When the length of `origins` does not match (normally it does not happen because
+                // `subset` aligns them), the key is put into `src`. What can be restored this way is
+                // only an FS whose key is the original path itself (Google Drive / Box); the others
+                // fail at the precheck or at the restoration and remain in the record.
                 let items: Vec<TrashedItem> = self
                     .paths
                     .iter()
@@ -2924,7 +3192,8 @@ impl FileJob for RestoreItemsJob {
                     Some(ctx.cancellation_token),
                 );
                 *ctx.transfer_undo.borrow_mut() = Some(TransferUndoInfo {
-                    // 履歴の照合（`split_trash_restore_undo`）は鍵で行うので `(鍵, 鍵)`。
+                    // The history matching (`split_trash_restore_undo`) is done by key, so
+                    // `(key, key)`.
                     items: outcome
                         .restored
                         .iter()
@@ -2943,7 +3212,8 @@ impl FileJob for RestoreItemsJob {
 
     fn log_subjects(&self) -> Option<crate::application::operation_log::OperationSubjects> {
         use crate::application::operation_log::{OperationSubjects, SubjectItem};
-        // 表示名はクラウドのフラット id ではパスから導けないので、運ばれていればそれを使う。
+        // The display name cannot be derived from the path on a cloud's flat ids, so if it was
+        // carried, use it.
         let names = self.names.as_ref().filter(|n| n.len() == self.paths.len());
         let items = self.paths.iter().enumerate().map(|(i, path)| match names {
             Some(names) => SubjectItem::of(names[i].clone(), path),
@@ -2953,11 +3223,12 @@ impl FileJob for RestoreItemsJob {
     }
 }
 
-/// ごみ箱の全項目を元のパスへ復元するジョブ（#1326）。
+/// A job that restores all items in the Recycle Bin to their original paths (#1326).
 ///
-/// [`RestoreItemsJob`] と分けているのは対象の決め方が違うため——あちらは削除時に捕捉した
-/// パスの集合、こちらは**実行時点のごみ箱の中身**が対象になる。UI 側で列挙してからパスを
-/// 渡す形にすると、その列挙（実測 3300 件超）が UI スレッドで走る（#1571）。
+/// It is separate from [`RestoreItemsJob`] because the way the targets are decided differs — that
+/// one targets the set of paths captured at deletion time, while this one targets **the contents
+/// of the Recycle Bin at execution time**. If the UI side enumerated first and then passed the
+/// paths, that enumeration (measured at over 3,300 items) would run on the UI thread (#1571).
 pub struct RestoreAllItemsJob {
     pub fs: Arc<dyn FileSystem>,
     pub hwnd: Option<isize>,
@@ -2968,11 +3239,12 @@ impl FileJob for RestoreAllItemsJob {
         file_op::RESTORE_ITEMS
     }
 
-    /// **実績を完了通知へ載せる**（#1784）。この経路は [`RestoreItemsJob`] と違い pending 文脈を
-    /// 持たないので、履歴に積むかどうかは完了通知の側が決める。そこで `success` を実変更の
-    /// 代理にできない——このコマンドは**空のごみ箱でも実行できる**（`needs_recycle_bin`）し、
-    /// `undelete` は衝突ダイアログをキャンセルされても `Ok` を返す。判定は
-    /// `UndoController::has_mutation_evidence` が `changed_any` だけを見る形になっている。
+    /// **Puts the results in the completion notification** (#1784). Unlike [`RestoreItemsJob`],
+    /// this route has no pending context, so whether to push to the history is decided by the
+    /// completion notification side. `success` therefore cannot stand in for a real change — this
+    /// command **can be run even on an empty Recycle Bin** (`needs_recycle_bin`), and `undelete`
+    /// returns `Ok` even when the collision dialog is canceled. The decision is shaped so that
+    /// `UndoController::has_mutation_evidence` looks only at `changed_any`.
     fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
         let Some(shell) = self.fs.as_shell_actionable() else {
             return Err(unsupported_write_err());
@@ -2985,7 +3257,8 @@ impl FileJob for RestoreAllItemsJob {
             ensured_dirs: Default::default(),
             virtual_trashed: Vec::new(),
             links: Default::default(),
-            // 逆操作を持たない（`Opaque`）ので材料は要らない。運ぶのは実変更の印だけ。
+            // It has no inverse operation (`Opaque`), so no material is needed. Only the mark of a
+            // real change is carried.
             items: Vec::new(),
             clean: false,
             overwrote: false,
@@ -3004,29 +3277,35 @@ impl FileJob for RestoreAllItemsJob {
     }
 
     fn log_subjects(&self) -> Option<crate::application::operation_log::OperationSubjects> {
-        // 対象は実行時のごみ箱の中身で、投入時には分からない。
+        // The targets are the contents of the Recycle Bin at execution time and are not known at
+        // submission.
         Some(crate::application::operation_log::OperationSubjects::default())
     }
 }
 
 pub struct CopyJob {
-    /// コピー対象。項目ごとに `(パス, 表示名, 出所 FS)` を持ち、複数 FS 跨ぎの選択にも対応する。
+    /// The copy targets. Each item holds `(path, display name, source FS)`, and a selection that
+    /// spans several FSs is supported too.
     pub items: Vec<TransferSource>,
     pub dest: PathBuf,
     pub dest_fs: Arc<dyn FileSystem>,
     pub hwnd: Option<isize>,
-    /// 転送後にコピー先のアクセス権へ加える調整（#1583）。設定から解いた値で、既定は
-    /// [`AclAction::SystemDefault`](crate::domain::acl::AclAction::SystemDefault)＝何もしない。
+    /// The adjustment applied to the access rights of the copy destination after the transfer
+    /// (#1583). A value resolved from the settings; the default is
+    /// [`AclAction::SystemDefault`](crate::domain::acl::AclAction::SystemDefault) = do nothing.
     pub acl: crate::domain::acl::AclAction,
-    /// 作られたフォルダーの更新日時を出所へ揃えるか（#1486）。設定から解いた値で、既定は
-    /// `false`（現行挙動＝転送時刻になる）。
+    /// Whether to align the modification times of the created folders with the source (#1486). A
+    /// value resolved from the settings; the default is `false` (the current behavior = they get
+    /// the transfer time).
     pub preserve_dir_timestamps: bool,
-    /// 無人モードの既定動作（#1448）。設定から解いた値で、`None` は現行挙動＝衝突のたびに確認。
+    /// The default action of the unattended mode (#1448). A value resolved from the settings;
+    /// `None` is the current behavior = confirm at every collision.
     pub unattended: Option<crate::domain::job_ui::UnattendedPolicy>,
-    /// 更新日時を「同時刻」とみなす許容差（#1485）。上書き確認ダイアログの「新しい」印に効く。
-    /// 無人モードの「新しい方を残す」は**これを見ない**（`domain::job_ui::keep_newer` 参照）。
+    /// The tolerance within which modification times are regarded as "the same time" (#1485). It
+    /// affects the "newer" mark in the overwrite confirmation dialog. The unattended mode's "keep
+    /// the newer" **does not look at this** (see `domain::job_ui::keep_newer`).
     pub timestamp_tolerance: crate::domain::timestamp_tolerance::TimestampTolerance,
-    /// コピー後に出所と宛先を読み直して照合するか（#1387）。
+    /// Whether to re-read and compare the source and destination after copying (#1387).
     pub verify: bool,
 }
 
@@ -3046,15 +3325,18 @@ impl FileJob for CopyJob {
     }
 
     fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
-        // 運ばれなかった項目の一覧（#1904）。**成否に関わらず ctx へ書き出す**——
-        // 失敗した転送でこそ「どれが残ったか」が要る。**展開より前に用意する**のは、
-        // 降下（#1984）が降りなかった reparse point と列挙に失敗したフォルダーをここへ
-        // 載せるため——載せないと、配下を集めるはずの機能が黙って一部を取りこぼす。
+        // The list of items that were not carried (#1904). **Written out to ctx regardless of
+        // success or failure** — it is precisely in a failed transfer that "which ones remained"
+        // is needed. It is **prepared before the expansion** so that the reparse points the descent
+        // (#1984) did not descend into and the folders whose enumeration failed can be put in it —
+        // without that, the feature that is supposed to gather the descendants would silently miss
+        // some of them.
         let mut unfinished = super::UnfinishedRows::new();
 
-        // マークしたフォルダーの配下を 1 ファイル 1 項目へ展開する（#1984）。**グループ分けの
-        // 前**に置くのが要点で、理由は `flatten_descend` モジュールのドキュメントにある。
-        // 降下の指示が無ければ項目列はそのまま返る＝従来の転送のコストは変わらない。
+        // Expand the descendants of the marked folders into one item per file (#1984). The point is
+        // to place this **before the grouping**; the reason is in the documentation of the
+        // `flatten_descend` module. If there is no descent instruction the item list is returned
+        // as is = the cost of the conventional transfer does not change.
         let expansion = super::flatten_descend::expand_descended(
             &self.items,
             ctx.progress,
@@ -3062,8 +3344,9 @@ impl FileJob for CopyJob {
             &mut unfinished,
             &crate::infrastructure::item_metadata::MetadataResolver,
         )?;
-        // copy では出所が残るのが正しいので、開いた出所フォルダー（#2029）は使わず捨てる
-        // ——後始末（`remove_emptied_sources`）を呼ぶのは `MoveJob` だけ。
+        // In a copy it is correct for the source to remain, so the source folders that were opened
+        // (#2029) are not used and are discarded — only `MoveJob` calls the cleanup
+        // (`remove_emptied_sources`).
         let super::flatten_descend::DescendExpansion {
             items,
             placements,
@@ -3071,18 +3354,21 @@ impl FileJob for CopyJob {
             ensure_dirs,
         } = expansion;
 
-        // 包含マスク付きの転送が 1 件も運ばずに終わるか（#2577）。取りこぼしが無いのに空なら、
-        // 承認した転送が何もしなかったことを UI がトーストで知らせる（`TransferReport::nothing_matched`）。
+        // Whether a transfer with an include mask ends without carrying even one item (#2577). If it
+        // is empty although nothing was missed, the UI tells with a toast that the approved
+        // transfer did nothing (`TransferReport::nothing_matched`).
         let nothing_matched = self.items.iter().any(|s| s.include_mask().is_some())
             && items.is_empty()
             && unfinished.is_empty();
 
-        // ジョブ全体で 1 つの ConflictResolver を共有し、「すべて上書き/スキップ」を全グループへ及ぼす。
-        // 無人モード（#1448）ならリゾルバが方針で即答し、delegate へは一度も尋ねない。
+        // Share one ConflictResolver across the whole job so that "overwrite all / skip all"
+        // extends to every group. In the unattended mode (#1448) the resolver answers immediately
+        // by the policy and never asks the delegate.
         //
-        // **件数は展開後**（#1984）。フォルダー 1 件を投入した集中複写でも、実際に運ぶのが
-        // 50 ファイルなら「すべてに適用」を出さねばならない——投入時の件数で見ると、
-        // 利用者は 50 回同じ確認に答えることになる。
+        // **The count is the one after the expansion** (#1984). Even for a flatten copy submitted
+        // with a single folder, if what is actually carried is 50 files, "Apply to all" must be
+        // offered — judged by the count at submission, the user would answer the same confirmation
+        // 50 times.
         let mut conflict = ConflictResolver::for_policy(
             ctx.ui,
             items.len() > 1,
@@ -3090,35 +3376,42 @@ impl FileJob for CopyJob {
             self.timestamp_tolerance,
         );
 
-        // Undo 基盤（#560）向けに「実際に作られた宛先」を集約する。複数 src_fs グループに
-        // またがる場合は同一 FS で完結していないため非可逆扱いにする。
+        // Aggregate "the destinations actually created" for the Undo infrastructure (#560). When it
+        // spans several src_fs groups, it is not completed within a single FS, so it is treated as
+        // irreversible.
         let mut undo = TransferUndoAccumulator::new();
         undo.note_descended(placements);
         let groups = group_transfer_items(&items);
         undo.note_src_fs_count(distinct_src_fs_count(&groups));
-        // 階層再現（#1645）で作った中間フォルダーの作成先キャッシュ。ジョブ全体で共有し、
-        // 共通プレフィックスを 1 回だけ作る。
+        // The cache of creation destinations for the intermediate folders made by the
+        // hierarchy-preserving copy (#1645). Shared across the whole job, so that a common prefix is
+        // created only once.
         let mut dir_cache = std::collections::HashMap::new();
-        // コピー後の検証（#1387）の対象。グループごとに、実際に書かれたファイルの対を集める。
-        // クロージャの外で持つので、転送が途中で失敗しても運べたぶんは残る。
+        // The targets of the post-copy verification (#1387). For each group, gather the pairs of
+        // files that were actually written. It is held outside the closure, so even if the transfer
+        // fails midway, what could be carried remains.
         let mut verify_targets: Vec<crate::application::copy_verify::VerifyTargets> = Vec::new();
 
-        // 途中失敗しても完了済みの宛先を Undo 基盤へ運べるよう、結果に関わらず最後に
-        // `undo.finish()` を通す（#544）。`?` で早期 return すると finish を飛ばして部分成果を
-        // 失うため、可変借用を閉じたクロージャでループを実行し、結果を捕捉してから finish する。
-        // 転送ループが**着手した**グループ数（`ensure_dest_subdir` を通った時点で数える）。失敗で
-        // 止まったとき、これ以降のグループは一度も試されていない（#2638）。
+        // So that the completed destinations can be carried to the Undo infrastructure even on a
+        // mid-way failure, `undo.finish()` is always run at the end regardless of the result (#544).
+        // An early return with `?` would skip finish and lose the partial results, so the loop is
+        // run in a closure that closes over the mutable borrow, and finish runs after the result is
+        // captured. The number of groups the transfer loop **started** (counted at the point it
+        // passes `ensure_dest_subdir`). When it stops on a failure, the groups after that have never
+        // been tried (#2638).
         let reached = std::cell::Cell::new(0usize);
         let result = (|| -> Result<(), AppError> {
-            // 除外の展開（#1406）で中身が全部除外されたフォルダーは運ぶ項目を持たないので、
-            // グループより先に宛先へ器だけ作る（作成先はグループと同じキャッシュで共有する）。
+            // A folder whose contents were all excluded by the exclusion expansion (#1406) has no
+            // items to carry, so only the container is created at the destination ahead of the
+            // groups (the creation destinations are shared with the same cache as the groups).
             for rel_dir in &ensure_dirs {
                 ensure_dest_subdir(self.dest_fs.as_ref(), &self.dest, rel_dir, &mut dir_cache)?;
             }
             for (gi, group) in groups.iter().enumerate() {
                 let src_fs = group.fs.clone();
                 let rel_dir = group.rel_dir.clone();
-                // このグループの実宛先。相対階層が空なら `self.dest` そのもの（従来経路）。
+                // The real destination of this group. If the relative hierarchy is empty it is
+                // `self.dest` itself (the conventional route).
                 let dest = ensure_dest_subdir(
                     self.dest_fs.as_ref(),
                     &self.dest,
@@ -3128,7 +3421,8 @@ impl FileJob for CopyJob {
                 reached.set(gi + 1);
                 let (paths, names, dest_names) = group.split();
                 if use_native_transfer(src_fs.as_ref(), self.dest_fs.as_ref()) {
-                    // フォルダーの更新日時は転送**前**に採る（#1486。理由は関数のドキュメント）。
+                    // The folders' modification times are captured **before** the transfer (#1486;
+                    // the reason is in the function's documentation).
                     let dir_times = capture_native_dir_times(
                         self.preserve_dir_timestamps,
                         src_fs.as_ref(),
@@ -3136,13 +3430,16 @@ impl FileJob for CopyJob {
                         &paths,
                         ctx.cancellation_token,
                     );
-                    // 同一インスタンスのネイティブ転送。ローカル FS は実宛先と上書き有無を捕捉して
-                    // 返し（Undo 可能）、クラウド等は空 Vec を返す（捕捉非対応＝Undo 対象外）。
-                    // `add_native` が件数不一致・上書き・降下（既存フォルダーへの結合, #2528）を非可逆と判定する。
+                    // A native transfer within the same instance. The local FS captures and returns
+                    // the real destinations and whether anything was overwritten (Undo is possible),
+                    // while the cloud and the like return an empty Vec (capture unsupported =
+                    // excluded from Undo). `add_native` judges a count mismatch, an overwrite and a
+                    // descent (a merge into an existing folder, #2528) as irreversible.
                     //
-                    // **失敗しても実績を先に取り込む**（#1720）。`?` で先に抜けると、実際に転送
-                    // された項目が履歴へ載らず、直後の Undo が一つ前の無関係な操作を取り消す。
-                    // 下のストリーミング経路（`(outcomes, res)`）と同じ形。
+                    // **Take in the results first even on failure** (#1720). Exiting early with `?`
+                    // would leave the items that were actually transferred out of the history, and
+                    // the Undo right after would cancel the unrelated previous operation. The same
+                    // shape as the streaming route below (`(outcomes, res)`).
                     let (outcome, res) = src_fs
                         .as_writable()
                         .map(|w| {
@@ -3169,14 +3466,17 @@ impl FileJob for CopyJob {
                         server_copied,
                     } = outcome;
                     unfinished.extend(&src_fs, not_transferred);
-                    // コピー後の検証の対象（#1387）。着地を名指せない転送（サーバー内コピー）は
-                    // 「未検証」として報せる。
-                    // - `Some(list)`: FS が控えた**実際に送った項目だけ**。衝突でスキップした
-                    //   項目まで積むと、運んでいないものが問題の行になる。転送が途中で失敗しても
-                    //   送れた分は報せる（`res` の成否は問わない）。
-                    // - `None`: 控えない FS。安全側に倒し、転送が成功したなら `paths` 全件を
-                    //   「未検証」にする（スキップも含むが、黙って成功させるよりよい）。`Err` なら
-                    //   積まない——転送前の失敗も `None` を返すので送った分と区別できない。
+                    // The targets of the post-copy verification (#1387). A transfer whose landing
+                    // cannot be named (a server-side copy) is reported as "unverified".
+                    // - `Some(list)`: **only the items actually sent** that the FS noted. If items
+                    //   skipped because of a collision were also put in, things that were not
+                    //   carried would become problem rows. Even if the transfer fails midway, what
+                    //   could be sent is reported (the success of `res` is not asked).
+                    // - `None`: an FS that does not note them. Tipping to the safe side, if the
+                    //   transfer succeeded all of `paths` are made "unverified" (skips are included,
+                    //   but that is better than silently succeeding). On `Err` nothing is put in —
+                    //   a failure before the transfer also returns `None`, so it cannot be told
+                    //   apart from what was sent.
                     if self.verify {
                         match verify_pairs {
                             Some(pairs) => verify_targets.push(
@@ -3189,7 +3489,8 @@ impl FileJob for CopyJob {
                                 let (srcs, names): (Vec<PathBuf>, Vec<String>) = match server_copied
                                 {
                                     Some(list) => {
-                                        // 表示名は `paths` と同じ並びの `names` から位置で引く。
+                                        // The display name is looked up by position from `names`,
+                                        // which is in the same order as `paths`.
                                         let names = list
                                             .iter()
                                             .filter_map(|c| {
@@ -3216,33 +3517,41 @@ impl FileJob for CopyJob {
                             }
                         }
                     }
-                    // アクセス権の調整（#1583）は**転送し終えた実績に対して**行う。転送が
-                    // 途中で失敗していても、運べたぶんの宛先はもう存在するので同じ扱い。
+                    // The access-rights adjustment (#1583) is done **on the results of the
+                    // finished transfer**. Even if the transfer failed midway, the destinations of
+                    // what could be carried already exist, so it is handled the same way.
                     let (_snapshots, acl_res) =
                         adjust_transfer_acl(self.dest_fs.as_ref(), &dests, &self.acl);
-                    // 権限と同じく**運び終えた実績に対して**。フォルダーの更新日時は子を書いた
-                    // 時点で進むので、シェルが全部書き終えたここが最初に効く位置（#1486）。
+                    // Like the permissions, **on the results of what finished being carried**. A
+                    // folder's modification time advances at the moment a child is written, so this
+                    // point, after the shell has written everything, is the first position where it
+                    // takes effect (#1486).
                     restore_native_dir_times(self.dest_fs.as_ref(), &paths, &dir_times, &dests);
-                    // 宛先 FS が階層を再現した経路（#1854）。上書きの後始末（一時名からの改名）も
-                    // `copy_items_partial` の中で終わっているので、**改名が進めた日時をここが
-                    // 上書きし直す**向きになる（Google Drive の改名は更新日時を動かす。#1845）。
+                    // The route where the destination FS reproduced the hierarchy (#1854). The
+                    // cleanup of an overwrite (the rename from the temporary name) is also finished
+                    // inside `copy_items_partial`, so the direction is that **this overwrites again
+                    // the time the rename advanced** (a Google Drive rename moves the modification
+                    // time; #1845).
                     restore_reproduced_dir_times(
                         self.preserve_dir_timestamps,
                         self.dest_fs.as_ref(),
                         &reproduced_dir_times,
                     );
                     undo.add_native(&src_fs, &paths, dests);
-                    // 転送のエラーを優先して伝播する。「宛先に無い」のほうが先に直すべき話で、
-                    // 権限の食い違いは運べた項目についてしか言えない。
+                    // The transfer's error is propagated with priority. "It is not at the
+                    // destination" is the matter to fix first, and a permission mismatch can be
+                    // said only about the items that could be carried.
                     res.and(acl_res)?;
                 } else {
-                    // 異なる FS 間、またはネイティブ転送非対応の同一 FS はストリーミングでコピー。
-                    // 名前は cross_fs 側が FileItem から取得するため不要。
+                    // Between different FSs, or within the same FS that does not support native
+                    // transfer, copy by streaming. The name is not needed because the cross_fs side
+                    // takes it from the FileItem.
                     //
-                    // 書庫から外へのコピーは利用者が明示的に始めた経路なので鍵を尋ねてよい
-                    // （#2187）。ネイティブ転送腕（上の `use_native_transfer` 側）には渡さない
-                    // ——あちらは `as_writable()` を要求する。書庫（ZIP）は #1477 で書けるようになったが
-                    // `supports_native_transfer = false` なので、ネイティブ転送腕へは来ない。
+                    // A copy out of an archive is a route the user started explicitly, so asking
+                    // for the key is fine (#2187). It is not passed to the native-transfer arm (the
+                    // `use_native_transfer` side above) — that one requires `as_writable()`. An
+                    // archive (ZIP) became writable in #1477, but `supports_native_transfer =
+                    // false`, so it does not come to the native-transfer arm.
                     let password_source = ctx.archive_password.map(|store| {
                         crate::application::archive_password::JobArchivePassword::new(store, ctx.ui)
                     });
@@ -3266,7 +3575,8 @@ impl FileJob for CopyJob {
                     );
                     undo.add_streaming(&src_fs_for_undo, &outcomes);
                     unfinished.extend(&src_fs_for_undo, not_transferred);
-                    // 失敗したグループでも、そこまでに書いた対は `res?` より前に積む。
+                    // Even for a failed group, the pairs written up to that point are pushed before
+                    // `res?`.
                     if self.verify {
                         verify_targets.push(
                             crate::application::copy_verify::VerifyTargets::Pairs {
@@ -3281,9 +3591,10 @@ impl FileJob for CopyJob {
             Ok(())
         })();
 
-        // 後続のグループは一度も試されていない（#2638）。失敗で止まったなら未試行として一覧へ
-        // 載せる。**キャンセルは載せない**（#2632 と同じ規約——利用者が止めたもの）。判定は
-        // 検証より前の、転送ループの `result`。個々の `?` ではなく合流点で 1 回だけ。
+        // The subsequent groups have never been tried (#2638). If it stopped on a failure, put them
+        // in the list as not attempted. **A cancellation is not put in** (the same convention as
+        // #2632 — the user stopped it). The decision uses the `result` of the transfer loop, before
+        // the verification. Only once at the merge point, not at each `?`.
         if let Err(e) = &result
             && !matches!(e, AppError::OperationCancelled)
         {
@@ -3291,12 +3602,14 @@ impl FileJob for CopyJob {
         }
 
         undo.finish(&conflict, ctx);
-        // コピー後の検証（#1387）。**転送の後**、運べたぶんに対して行う。転送が途中で失敗して
-        // いても、書けたファイルは比べる（失敗はそれ自体が一覧と結果で報される）。キャンセル
-        // されたなら検証もしない——利用者は止めたかった。
+        // The post-copy verification (#1387). Done **after the transfer**, on what could be
+        // carried. Even if the transfer failed midway, the files that could be written are
+        // compared (the failure itself is reported by the list and the result). If it was
+        // canceled, no verification is done either — the user wanted to stop.
         //
-        // 検証のキャンセルはジョブのキャンセルとして返す。Undo の記録は上の `finish` で既に
-        // 済んでいるので、運んだものは取り消せるまま残る。
+        // A cancellation of the verification is returned as a cancellation of the job. The Undo
+        // record has already been finished by the `finish` above, so what was carried remains
+        // cancelable.
         let result = if self.verify && !matches!(result, Err(AppError::OperationCancelled)) {
             let password_source = ctx.archive_password.map(|store| {
                 crate::application::archive_password::JobArchivePassword::new(store, ctx.ui)
@@ -3315,12 +3628,14 @@ impl FileJob for CopyJob {
         } else {
             result
         };
-        // 一覧は Undo の記録とは**別の枠**へ書く（#1904）。`undo.finish` は上書きが 1 件でも
-        // あれば記録を落とすが、一覧はそういう転送でこそ出す必要がある。
+        // The list is written to a **separate slot** from the Undo record (#1904). `undo.finish`
+        // drops the record if there was even one overwrite, but the list must be shown precisely
+        // for such a transfer.
         //
-        // `sources` は**展開後**の項目列（#1984）。降下集約は入口でフォルダーを配下の
-        // ファイルへ展開するので、そこから先のトップレベルは投入時の列に居ない——一覧の
-        // 再試行が owner を引き当てられるよう、ジョブが実際に扱った列を渡す。
+        // `sources` is the item list **after the expansion** (#1984). The descent aggregation
+        // expands folders into their descendant files at the entrance, so the top-level items from
+        // there on are not in the list at submission time — the list the job actually handled is
+        // passed so that the list's retry can find the owner.
         let (unfinished, unfinished_src_fs) = unfinished.into_parts();
         *ctx.transfer_report.borrow_mut() = Some(super::TransferReport {
             unfinished,
@@ -3336,16 +3651,19 @@ impl FileJob for CopyJob {
     }
 }
 
-/// 書庫の自己移動（#1477）を断る。`MoveJob` の FS 跨ぎ（ストリーミング）の腕が、転送の前に呼ぶ。
+/// Refuses a self-move of an archive (#1477). The cross-FS (streaming) arm of `MoveJob` calls it
+/// before the transfer.
 ///
-/// 次のどちらかに当たる出所があれば `Err`（1 件も運ばない）——
+/// Returns `Err` (nothing is carried) if any source falls under either of the following —
 ///
-/// 1. 宛先が物理書庫で、出所が**その書庫ファイル自身またはそれを含むフォルダー**。書庫を
-///    エントリとして書き込んだ後に出所（物理書庫）を消して、書庫ごと失う。
-/// 2. 出所と宛先が**同じ書庫**（別インスタンスでもよい）で、出所の親が宛先と同じ（その場への
-///    移動）、または宛先が出所自身・その配下。自分自身を同じエントリへ書いた後に出所を消すと、
-///    唯一のエントリが消える。宛先で別の名前になる項目（`dest_name`）は、その場での改名なので
-///    親が同じでも断らない。
+/// 1. The destination is a physical archive, and the source is **that archive file itself or a
+///    folder containing it**. After writing the archive as an entry, the source (the physical
+///    archive) would be deleted, and the archive would be lost along with it.
+/// 2. The source and the destination are **the same archive** (they may be different instances),
+///    and the source's parent is the same as the destination (a move in place), or the destination
+///    is the source itself or under it. If the source is deleted after writing itself to the same
+///    entry, the only entry vanishes. An item that gets a different name at the destination
+///    (`dest_name`) is a rename in place, so it is not refused even if the parent is the same.
 fn refuse_archive_self_move(
     src_fs: &dyn FileSystem,
     dest_fs: &dyn FileSystem,
@@ -3367,7 +3685,8 @@ fn refuse_archive_self_move(
     if !is_same_store(src_fs, dest_fs) {
         return Ok(());
     }
-    // 書庫内パスは先頭末尾の区切りを落として `/` 区切りにそろえる。
+    // Archive-internal paths are aligned to `/` separators with the leading and trailing
+    // separators dropped.
     let norm = |p: &std::path::Path| {
         p.to_string_lossy()
             .replace('\\', "/")
@@ -3395,31 +3714,37 @@ fn refuse_archive_self_move(
 }
 
 pub struct MoveJob {
-    /// 移動対象。項目ごとに `(パス, 表示名, 出所 FS)` を持ち、複数 FS 跨ぎの選択にも対応する。
+    /// The move targets. Each item holds `(path, display name, source FS)`, and a selection that
+    /// spans several FSs is supported too.
     pub items: Vec<TransferSource>,
     pub dest: PathBuf,
     pub dest_fs: Arc<dyn FileSystem>,
     pub hwnd: Option<isize>,
-    /// 転送後に移動先のアクセス権へ加える調整（#1583）。前向きの移動は設定から解いた値、
-    /// **Undo の戻し転送は [`AclAction::Restore`]** が入る（同じ 1 本の経路で書き戻す）。
+    /// The adjustment applied to the access rights of the move destination after the transfer
+    /// (#1583). A forward move gets the value resolved from the settings; **the restoring transfer
+    /// of an Undo gets [`AclAction::Restore`]** (it writes back through the same single route).
     ///
     /// [`AclAction::Restore`]: crate::domain::acl::AclAction::Restore
     pub acl: crate::domain::acl::AclAction,
-    /// 作られたフォルダーの更新日時を出所へ揃えるか（#1486）。規約は [`CopyJob`] と同じ。
+    /// Whether to align the modification times of the created folders with the source (#1486). The
+    /// convention is the same as [`CopyJob`].
     pub preserve_dir_timestamps: bool,
-    /// 無人モードの既定動作（#1448）。規約は [`CopyJob`] と同じ。**Undo の戻し転送は常に
-    /// `None`**（取り消しが 2 度目の破壊にならないように）。
+    /// The default action of the unattended mode (#1448). The convention is the same as
+    /// [`CopyJob`]. **The restoring transfer of an Undo is always `None`** (so that the
+    /// cancellation does not become a second destruction).
     pub unattended: Option<crate::domain::job_ui::UnattendedPolicy>,
-    /// 更新日時の許容差（#1485）。規約は [`CopyJob`] と同じ。
+    /// The tolerance of modification times (#1485). The convention is the same as [`CopyJob`].
     pub timestamp_tolerance: crate::domain::timestamp_tolerance::TimestampTolerance,
-    /// 出所を消す前に出所と宛先を照合し、一致した項目だけ出所を消すか（#2621）。**Undo の戻し
-    /// 転送は常に `false`**。
+    /// Whether to compare the source and destination before deleting the source and delete the
+    /// source only of the items that matched (#2621). **The restoring transfer of an Undo is always
+    /// `false`**.
     pub verify: bool,
 }
 
 impl MoveJob {
-    /// 検証つきの移動で、出所 FS のネイティブ移動が中身を書き直す（＝コピーと削除になる）か
-    /// （#2621）。真なら [`move_by_verified_native_copy`](Self::move_by_verified_native_copy) へ回す。
+    /// For a verified move, whether the native move of the source FS rewrites the contents (= it
+    /// becomes a copy and a delete) (#2621). If true, it is routed to
+    /// [`move_by_verified_native_copy`](Self::move_by_verified_native_copy).
     fn rewrites_on_native_move(
         &self,
         src_fs: &Arc<dyn FileSystem>,
@@ -3432,13 +3757,15 @@ impl MoveJob {
                 .is_some_and(|w| w.native_move_rewrites_data(paths, dest))
     }
 
-    /// ボリュームをまたぐネイティブ移動を「シェルでコピー → 照合 → 一致した出所だけ削除」で
-    /// 行う（#2621）。
+    /// Performs a native move across volumes as "copy with the shell → compare → delete only the
+    /// sources that matched" (#2621).
     ///
-    /// コピーはシェルに任せる（OS の上書き確認・結合はコピーと同じ）。消してよいのは**宛先に
-    /// 着いた**トップレベルのうち、運ばれなかった行（スキップ・失敗・不明）にも照合の問題の
-    /// 行にも属さないものだけ。フォルダーの子が 1 件スキップされたなら、そのフォルダーの出所は
-    /// 残す（シェルの［スキップ］は成功で返るので、結末は項目別の行で見る）。
+    /// The copy is left to the shell (the OS's overwrite confirmation and merging are the same as
+    /// for a copy). What may be deleted is only those top-level items that **arrived at the
+    /// destination** and belong neither to the rows that were not carried (skipped, failed,
+    /// unknown) nor to the problem rows of the comparison. If one child of a folder was skipped,
+    /// that folder's source is kept (the shell's [Skip] returns as success, so the outcome is
+    /// looked at in the per-item rows).
     #[allow(clippy::too_many_arguments)]
     fn move_by_verified_native_copy(
         &self,
@@ -3455,7 +3782,7 @@ impl MoveJob {
         let Some(w) = src_fs.as_writable() else {
             return Err(unsupported_write_err());
         };
-        // フォルダーの更新日時は転送前に採る（#1486。コピーと同じ）。
+        // Capture the folders' modification times before the transfer (#1486; the same as copy).
         let dir_times = capture_native_dir_times(
             self.preserve_dir_timestamps,
             src_fs.as_ref(),
@@ -3481,9 +3808,11 @@ impl MoveJob {
             ..
         } = outcome;
 
-        // 以降の出所は**正規化した綴り**で扱う。記録（`add_native`）は `d.src`＝シェル転送が
-        // 正規化した綴りで積まれ、タグ追従の残存判定（`is_source_retained`）は完全一致で
-        // 比べるので、印を投入時の綴りで付けると残した出所が「移動済み」と読まれる。
+        // From here on the sources are handled in the **normalized spelling**. The record
+        // (`add_native`) is built from `d.src` = the spelling the shell transfer normalized, and the
+        // retention check of the tag following (`is_source_retained`) compares by exact match, so
+        // marking with the spelling at submission would make a source that was kept be read as
+        // "moved".
         let normalize = crate::domain::virtual_path::normalize_path_buf;
         let name_by_path: std::collections::HashMap<PathBuf, String> = paths
             .iter()
@@ -3496,14 +3825,18 @@ impl MoveJob {
             .iter()
             .map(|p| normalize(p))
             .partition(|p| landed.contains(p));
-        // 宛先に着いたトップレベルのうち、運ばれなかった行を持たないもの。持つものは
-        // 「宛先はできたが出所も残る」。
+        // Of the top-level items that arrived at the destination, those that have no row of items
+        // that were not carried. The ones that have one are "the destination was made but the
+        // source remains too".
         let (copied, incomplete) = sources_cleared_by_verify(on_dest, &not_transferred, true);
         undo.mark_sources_retained(src_fs, &incomplete);
-        // 着地にも運ばれなかった行にも現れないトップレベル。無人モード（スキップ・両方残す）が
-        // 宛先の同名フォルダーへ**降りて**子を個別に運んだもので、頂点そのものの着地は無い
-        // （`expand_colliding_folders`）。シェルの移動なら降りた殻も片付くが、ここはコピーなので
-        // 子を運んでも出所は丸ごと残る。**黙って残さない**——残したことを印し、一覧に出す。
+        // Top-level items that appear neither in the landings nor in the rows of items that were not
+        // carried. The unattended mode (skip, keep both) **descended** into the same-named folder at
+        // the destination and carried the children individually, and there is no landing of the
+        // top item itself (`expand_colliding_folders`). With a shell move the descended shell would
+        // also be cleaned up, but here it is a copy, so even after carrying the children the source
+        // remains entirely. **Do not leave it silently** — mark that it was kept, and show it in the
+        // list.
         let reported: std::collections::HashSet<PathBuf> = not_transferred
             .iter()
             .map(|u| normalize(&u.top_src))
@@ -3514,7 +3847,8 @@ impl MoveJob {
             .collect();
         undo.mark_sources_retained(src_fs, &descended);
         unfinished.extend(src_fs, not_transferred);
-        // 転送自体が失敗・中断したなら、着かなかったことはそのエラーが語る（行を足さない）。
+        // If the transfer itself failed or was interrupted, that error tells that it did not arrive
+        // (no row is added).
         if copy_res.is_ok() {
             unfinished.extend(
                 src_fs,
@@ -3534,14 +3868,16 @@ impl MoveJob {
             );
         }
 
-        // 権限と日時は運び終えた実績に対して（コピーと同じ）。移動の設定値で調整し、
-        // 調整前を履歴へ控える（ネイティブ移動の腕と同じ）。
+        // Permissions and times are applied to the results of what finished being carried (the same
+        // as copy). Adjust with the move's setting value and note the pre-adjustment state in the
+        // history (the same as the native-move arm).
         let (snapshots, acl_res) = adjust_transfer_acl(self.dest_fs.as_ref(), &dests, &self.acl);
         undo.add_acl_snapshots(snapshots);
         restore_native_dir_times(self.dest_fs.as_ref(), &paths, &dir_times, &dests);
         undo.add_native(src_fs, &paths, dests);
 
-        // 対を控えられなかったなら照合できない——全部を「未検証」で残す（安全側）。
+        // If the pairs could not be noted, nothing can be compared — leave everything as
+        // "unverified" (the safe side).
         let target = match verify_pairs {
             Some(pairs) => crate::application::copy_verify::VerifyTargets::Pairs {
                 src_fs: src_fs.clone(),
@@ -3567,7 +3903,7 @@ impl MoveJob {
             target,
             copied,
             matches!(copy_res, Err(AppError::OperationCancelled)),
-            // 出所はローカル（書庫ではない）ので鍵は尋ねない。
+            // The source is local (not an archive), so no key is asked for.
             None,
             undo,
             unfinished,
@@ -3576,13 +3912,14 @@ impl MoveJob {
         copy_res.and(acl_res).and(verify_res).and(del_res)
     }
 
-    /// 出所を消す**前に**照合し、消してよい出所だけを返す（#2621）。戻り値の `Result` は
-    /// 照合のキャンセルだけが `Err`。
+    /// Compares **before** deleting the sources and returns only the sources that may be deleted
+    /// (#2621). In the returned `Result`, only a cancellation of the comparison is `Err`.
     ///
-    /// 一致しなかった・比べられなかった項目のトップレベルは出所を残す——宛先が壊れたまま出所を
-    /// 消すと元に戻せない。残した項目は削除の失敗と同じ「出所も残る中間状態」として印を付け、
-    /// 照合の行は一覧へ載せる。`transfer_cancelled` なら照合もしない（利用者は止めたかった）
-    /// ——照合していないので 1 件も消さない。
+    /// The sources of the top-level items that did not match or could not be compared are kept —
+    /// deleting the source while the destination is broken cannot be undone. The kept items are
+    /// marked as the "source remains too" intermediate state, the same as a deletion failure, and
+    /// the comparison rows are put in the list. If `transfer_cancelled`, no comparison is done
+    /// either (the user wanted to stop) — nothing was compared, so not a single one is deleted.
     #[allow(clippy::too_many_arguments)]
     fn verify_before_delete(
         &self,
@@ -3615,7 +3952,8 @@ impl MoveJob {
         (clear, res)
     }
 
-    /// 運び終えた（照合を通った）出所を消す。消えなかった項目は出所が残ったとして印を付ける。
+    /// Deletes the sources that have been carried (and passed the comparison). Items that were not
+    /// deleted are marked as having their source remain.
     fn delete_moved_sources(
         &self,
         ctx: &JobContext,
@@ -3627,7 +3965,8 @@ impl MoveJob {
         if copied.is_empty() {
             return Ok(());
         }
-        // 削除する項目に対応する表示名を引く（出所が GD のとき file_id でなく実名を出す）。
+        // Look up the display names corresponding to the items to delete (when the source is GD,
+        // show the real name rather than the file_id).
         let copied_names: Vec<String> = copied
             .iter()
             .map(|p| {
@@ -3640,9 +3979,10 @@ impl MoveJob {
         let (del_outcome, del_res) = src_fs
             .as_writable()
             .map(|w| {
-                // FS 跨ぎ move の出所削除。ごみ箱内パス（`trashed`）は Undo に使わない
-                // （宛先側で逆操作するため）ので使わない。消えた項目（`deleted`）は
-                // 下で出所が残ったものを割り出すのに使う。
+                // The source deletion of a cross-FS move. The path inside the Recycle Bin
+                // (`trashed`) is not used for Undo (because the inverse operation is done on the
+                // destination side), so it is not used. The items that vanished (`deleted`) are
+                // used below to work out which sources remained.
                 w.delete_items_partial(
                     &copied,
                     Some(&copied_names),
@@ -3653,12 +3993,14 @@ impl MoveJob {
             })
             .unwrap_or_else(|| (DeleteOutcome::none(), Err(unsupported_write_err())));
 
-        // 出所削除に失敗したら「コピー済みだが出所も残る」中間状態。完了済み項目を
-        // 可逆 Move として記録しないよう印を付ける（#544 Phase 2）。
+        // If the source deletion failed, it is the intermediate state "copied, but the source
+        // remains too". Mark it so that the completed items are not recorded as a reversible Move
+        // (#544 Phase 2).
         if del_res.is_err() {
-            // 一括削除が途中で落ちても、消えた項目は実績に載る（#1764）。消えなかった
-            // 項目だけを出所が残ったとして記録する——全件を残存にすると、消えた項目の
-            // 配下のタグが残骸になる（#2531 PR レビュー P2）。
+            // Even if the bulk deletion dies midway, the items that vanished appear in the results
+            // (#1764). Record as having their source remain only the items that did not vanish —
+            // if all of them were made remaining, the tags under the items that vanished would
+            // become debris (#2531 PR review P2).
             let deleted: std::collections::HashSet<&PathBuf> = del_outcome.deleted.iter().collect();
             let left: Vec<PathBuf> = copied
                 .iter()
@@ -3687,12 +4029,14 @@ impl FileJob for MoveJob {
     }
 
     fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
-        // 運ばれなかった項目の一覧（#1904）。展開より前に用意する理由は Copy と同様。
+        // The list of items that were not carried (#1904). The reason it is prepared before the
+        // expansion is the same as for Copy.
         let mut unfinished = super::UnfinishedRows::new();
 
-        // 配下の展開（#1984）も Copy と同様。**コピーだけ直して移動を忘れる**のが、対の動詞を
-        // 持つ機能で最もありがちな落とし方（#1479 の `move_one` に `new_name` を足したのと
-        // 同じ理由）。引き上げ（#1439）も同じ入口で展開する。
+        // The expansion of descendants (#1984) is also the same as Copy. **Fixing only the copy and
+        // forgetting the move** is the most common way for a feature with paired verbs to fall (the
+        // same reason `new_name` was added to `move_one` in #1479). A lift (#1439) is also expanded
+        // at the same entrance.
         let expansion = super::flatten_descend::expand_descended(
             &self.items,
             ctx.progress,
@@ -3700,8 +4044,8 @@ impl FileJob for MoveJob {
             &mut unfinished,
             &crate::infrastructure::item_metadata::MetadataResolver,
         )?;
-        // `opened`（#2029）は運び終えたあとの後始末（`remove_emptied_sources`）へ渡すため
-        // 取っておく——**move だけ**の後始末で、copy は呼ばない。
+        // `opened` (#2029) is kept to hand to the cleanup after the carrying is done
+        // (`remove_emptied_sources`) — a cleanup for **move only**; copy does not call it.
         let super::flatten_descend::DescendExpansion {
             items,
             placements,
@@ -3709,13 +4053,15 @@ impl FileJob for MoveJob {
             ensure_dirs,
         } = expansion;
 
-        // 包含マスク付きの転送が 1 件も運ばずに終わるか（#2577）。取りこぼしが無いのに空なら、
-        // 承認した転送が何もしなかったことを UI がトーストで知らせる（`TransferReport::nothing_matched`）。
+        // Whether a transfer with an include mask ends without carrying even one item (#2577). If it
+        // is empty although nothing was missed, the UI tells with a toast that the approved
+        // transfer did nothing (`TransferReport::nothing_matched`).
         let nothing_matched = self.items.iter().any(|s| s.include_mask().is_some())
             && items.is_empty()
             && unfinished.is_empty();
 
-        // ジョブ全体で 1 つの ConflictResolver を共有する（Copy と同様。件数は展開後）。
+        // Share one ConflictResolver across the whole job (the same as Copy; the count is the one
+        // after the expansion).
         let mut conflict = ConflictResolver::for_policy(
             ctx.ui,
             items.len() > 1,
@@ -3723,22 +4069,27 @@ impl FileJob for MoveJob {
             self.timestamp_tolerance,
         );
 
-        // Undo 基盤（#560）向けに「実際に作られた宛先」を集約する（Copy と同様）。
+        // Aggregate "the destinations actually created" for the Undo infrastructure (#560) (the
+        // same as Copy).
         let mut undo = TransferUndoAccumulator::new();
         undo.note_descended(placements);
         let groups = group_transfer_items(&items);
         undo.note_src_fs_count(distinct_src_fs_count(&groups));
-        // 階層再現（#1645）で作った中間フォルダーの作成先キャッシュ（Copy と同様）。
+        // The cache of creation destinations for the intermediate folders made by the
+        // hierarchy-preserving copy (#1645) (the same as Copy).
         let mut dir_cache = std::collections::HashMap::new();
 
-        // Copy と同様、途中失敗しても完了済みの宛先を Undo 基盤へ運べるよう、結果に関わらず
-        // 最後に `undo.finish()` を通す（#544）。可変借用を閉じたクロージャでループを実行する。
-        // 転送ループが**着手した**グループ数（`ensure_dest_subdir` を通った時点で数える）。失敗で
-        // 止まったとき、これ以降のグループは一度も試されていない（#2638）。
+        // As with Copy, so that the completed destinations can be carried to the Undo
+        // infrastructure even on a mid-way failure, `undo.finish()` is always run at the end
+        // regardless of the result (#544). The loop is run in a closure that closes over the
+        // mutable borrow. The number of groups the transfer loop **started** (counted at the point
+        // it passes `ensure_dest_subdir`). When it stops on a failure, the groups after that have
+        // never been tried (#2638).
         let reached = std::cell::Cell::new(0usize);
         let result = (|| -> Result<(), AppError> {
-            // 除外の展開（#1406）で中身が全部除外されたフォルダーは運ぶ項目を持たないので、
-            // グループより先に宛先へ器だけ作る（作成先はグループと同じキャッシュで共有する）。
+            // A folder whose contents were all excluded by the exclusion expansion (#1406) has no
+            // items to carry, so only the container is created at the destination ahead of the
+            // groups (the creation destinations are shared with the same cache as the groups).
             for rel_dir in &ensure_dirs {
                 ensure_dest_subdir(self.dest_fs.as_ref(), &self.dest, rel_dir, &mut dir_cache)?;
             }
@@ -3755,8 +4106,9 @@ impl FileJob for MoveJob {
                 let (paths, names, dest_names) = group.split();
                 let native = use_native_transfer(src_fs.as_ref(), self.dest_fs.as_ref());
                 if native && self.rewrites_on_native_move(&src_fs, &paths, &dest) {
-                    // ボリュームをまたぐネイティブ移動はシェルがコピーと削除を一続きで行い、
-                    // 間に照合を挟めない。検証つきなら自分でコピー → 照合 → 削除に割る（#2621）。
+                    // A native move across volumes has the shell do the copy and the deletion in one
+                    // go, and a comparison cannot be inserted in between. If verification is on,
+                    // split it ourselves into copy → compare → delete (#2621).
                     self.move_by_verified_native_copy(
                         ctx,
                         &src_fs,
@@ -3769,8 +4121,9 @@ impl FileJob for MoveJob {
                         &mut unfinished,
                     )?;
                 } else if native {
-                    // **移動では転送前に採るしかない**（#1486）。運び終えた時点で出所は消えており、
-                    // シェル任せの転送は途中経過を覗けない。
+                    // **For a move it has to be captured before the transfer** (#1486). By the time
+                    // the carrying is done the source is gone, and a transfer left to the shell
+                    // cannot be peeked at midway.
                     let dir_times = capture_native_dir_times(
                         self.preserve_dir_timestamps,
                         src_fs.as_ref(),
@@ -3778,14 +4131,19 @@ impl FileJob for MoveJob {
                         &paths,
                         ctx.cancellation_token,
                     );
-                    // 同一インスタンスのネイティブ転送。ローカル FS は実宛先と上書き有無を捕捉して
-                    // 返し（Undo 可能）、クラウドの多くは空 Vec を返す（捕捉非対応＝Undo 対象外）。
-                    // MEGA は移動の実宛先を返す（タグの追従用、#2755）が、同一 FS のクラウドの移動は
-                    // 実宛先の有無に関わらず `build_transfer_record` が Undo 対象外にする（ごみ箱能力の要件）。
-                    // `add_native` が件数不一致・上書き・降下（既存フォルダーへの結合, #2528）を非可逆と判定する。
+                    // A native transfer within the same instance. The local FS captures and returns
+                    // the real destinations and whether anything was overwritten (Undo is possible),
+                    // while most clouds return an empty Vec (capture unsupported = excluded from
+                    // Undo). MEGA returns the real destination of a move (for the tag following,
+                    // #2755), but a move within the same cloud FS is excluded from Undo by
+                    // `build_transfer_record` regardless of whether there is a real destination (a
+                    // requirement on the Recycle Bin capability). `add_native` judges a count
+                    // mismatch, an overwrite and a descent (a merge into an existing folder, #2528)
+                    // as irreversible.
                     //
-                    // Copy と同じく**失敗しても実績を先に取り込む**（#1720）。move は取りこぼしが
-                    // あっても他の項目は実際に動いているので、履歴に載らないと戻す手段が消える。
+                    // As with Copy, **take in the results first even on failure** (#1720). Even if
+                    // a move has missed items, the other items have actually moved, so if they are
+                    // not in the history the means to put them back vanishes.
                     let (outcome, res) = src_fs
                         .as_writable()
                         .map(|w| {
@@ -3803,27 +4161,32 @@ impl FileJob for MoveJob {
                         .unwrap_or_else(|| {
                             (NativeCopyOutcome::default(), Err(unsupported_write_err()))
                         });
-                    // 移動では `reproduced_dir_times` は常に空（器を作り直さない）。
+                    // In a move `reproduced_dir_times` is always empty (the container is not
+                    // re-created).
                     let NativeCopyOutcome {
                         dests,
                         unfinished: not_transferred,
                         ..
                     } = outcome;
                     unfinished.extend(&src_fs, not_transferred);
-                    // アクセス権の調整（#1583）。移動は**同じオブジェクトの付け替え**なので、
-                    // 調整前の状態を控えて履歴へ運ぶ——戻し転送では権限が戻らないため。
+                    // The access-rights adjustment (#1583). A move is a **re-attachment of the same
+                    // object**, so the pre-adjustment state is noted and carried to the history —
+                    // because the restoring transfer does not bring the permissions back.
                     let (snapshots, acl_res) =
                         adjust_transfer_acl(self.dest_fs.as_ref(), &dests, &self.acl);
                     undo.add_acl_snapshots(snapshots);
-                    // 同一ボリュームの移動は OS が日時ごと付け替えるので、ここは同じ値を
-                    // 書き直すだけの no-op になる。効くのはボリューム跨ぎ（実測済み）。
+                    // A move within the same volume has the OS re-attach the object together with
+                    // its times, so here it is a no-op that merely rewrites the same value. It
+                    // takes effect across volumes (measured).
                     restore_native_dir_times(self.dest_fs.as_ref(), &paths, &dir_times, &dests);
                     undo.add_native(&src_fs, &paths, dests);
                     res.and(acl_res)?;
                 } else {
-                    // 書庫（#1477）の自己移動は、**何も書く前に**断る。書庫へ commit した後に出所を消すと、
-                    // 唯一の実体（書庫ファイルそのもの、または書庫の中の同じエントリ）を失う。UI の
-                    // ガード（`evaluate_drop`）を通らない投入（Undo/Redo・外部ドロップ等）のための最後の砦。
+                    // A self-move of an archive (#1477) is refused **before anything is written**. If
+                    // the source were deleted after committing to the archive, the only entity (the
+                    // archive file itself, or the same entry inside the archive) would be lost. The
+                    // last bastion for submissions that do not pass through the UI guard
+                    // (`evaluate_drop`) (Undo/Redo, external drops, etc.).
                     refuse_archive_self_move(
                         src_fs.as_ref(),
                         self.dest_fs.as_ref(),
@@ -3832,23 +4195,28 @@ impl FileJob for MoveJob {
                         &dest_names,
                         &dest,
                     )?;
-                    // 異なる FS 間、またはネイティブ転送非対応の同一 FS は、コピーしてから
-                    // 「コピー成功項目のみ」を出所 FS から削除する（部分失敗時に未コピー項目を消さない）。
-                    // 後段削除で実名を表示するため、パス→表示名の対応を保持しておく（#467）。
-                    // 一覧（#1904）の名前欄は `names` をそのまま使う——`paths` と同じ並びで
-                    // 渡す必要があり、`name_by_path`（順序を持たない）からは組めない。
+                    // Between different FSs, or within the same FS that does not support native
+                    // transfer, copy first and then delete "only the successfully copied items"
+                    // from the source FS (so that uncopied items are not deleted on a partial
+                    // failure). To show the real name in the later deletion, the path → display name
+                    // mapping is kept (#467). The name column of the list (#1904) uses `names` as it
+                    // is — it must be passed in the same order as `paths`, and cannot be built from
+                    // `name_by_path` (which has no order).
                     let name_by_path: std::collections::HashMap<PathBuf, String> =
                         paths.iter().cloned().zip(names.iter().cloned()).collect();
-                    // 書庫からの移動は利用者が明示的に始めた経路なので鍵を尋ねてよい（#2187）。
-                    // 書庫（ZIP, #1477）からの移動はここへ来る（出所を消せるのは書庫が書き込み可の
-                    // ときだけで、`sources_writable_or_warn` が先に弾く）。Copy と対の同じ行なので揃える。
+                    // A move out of an archive is a route the user started explicitly, so asking for
+                    // the key is fine (#2187). A move from an archive (ZIP, #1477) comes here (the
+                    // source can be deleted only when the archive is writable, and
+                    // `sources_writable_or_warn` rejects it earlier). It is the same line as its pair
+                    // in Copy, so they are kept aligned.
                     let password_source = ctx.archive_password.map(|store| {
                         crate::application::archive_password::JobArchivePassword::new(store, ctx.ui)
                     });
                     let password = password_source
                         .as_ref()
                         .map(|s| s as &dyn crate::domain::file_system::ArchivePasswordSource);
-                    // 検証（#2621）の対象。書き終えたファイルの対を集める（規約は CopyJob と同じ）。
+                    // The targets of the verification (#2621). Gather the pairs of files that finished
+                    // being written (the convention is the same as CopyJob).
                     let verify_cell = std::cell::RefCell::new(Vec::new());
                     let (outcomes, not_transferred, copy_res) = cross_fs_copy_items(
                         paths,
@@ -3868,21 +4236,25 @@ impl FileJob for MoveJob {
                     undo.add_streaming(&src_fs, &outcomes);
                     unfinished.extend(&src_fs, not_transferred);
 
-                    // 変換して書き出した項目は出所が残る（#1874）。「宛先はできたが出所も残る」
-                    // 中間状態で、可逆 Move の記録を抑える——さもないと Undo が `.docx` を、まだ在る
-                    // Google ドキュメントの上へ戻そうとする。項目ごとに印を付ける（#2543）——
-                    // ジョブ全体の印はそこから導かれる。
+                    // An item that was converted and written out keeps its source (#1874). It is the
+                    // intermediate state "the destination was made but the source remains too", and
+                    // suppresses the reversible Move record — otherwise Undo would try to put the
+                    // `.docx` back on top of the Google Doc that still exists. Mark per item
+                    // (#2543) — the job-wide mark is derived from there.
                     undo.mark_sources_retained(&src_fs, &sources_kept_by_conversion(&outcomes));
 
                     let mut copied: Vec<PathBuf> = sources_safe_to_delete(outcomes);
 
-                    // 出所を消す**前に**照合する（#2621）。一致しなかった・比べられなかった項目の
-                    // トップレベルは出所を残す——宛先が壊れたまま出所を消すと元に戻せない。
-                    // 残した項目は削除の失敗と同じ「出所も残る中間状態」として印を付ける。
+                    // Compare **before** deleting the sources (#2621). The sources of the top-level
+                    // items that did not match or could not be compared are kept — deleting the
+                    // source while the destination is broken cannot be undone. The kept items are
+                    // marked as the "source remains too" intermediate state, the same as a deletion
+                    // failure.
                     //
-                    // **グループごとに照合してから消す**。全グループを運び終えてからまとめて
-                    // 照合する形にすると、途中のグループで転送が失敗したときに、それまでの
-                    // グループの出所を消す時機が無くなる（今までの移動は運べたぶんを消していた）。
+                    // **Compare per group, then delete.** If the comparison were done all at once
+                    // after all groups finished being carried, then when the transfer failed in a
+                    // middle group there would be no occasion to delete the sources of the earlier
+                    // groups (moves so far deleted what could be carried).
                     let mut verify_res = Ok(());
                     if self.verify {
                         let (clear, res) = self.verify_before_delete(
@@ -3905,43 +4277,48 @@ impl FileJob for MoveJob {
                     let del_res =
                         self.delete_moved_sources(ctx, &src_fs, copied, &name_by_path, &mut undo);
 
-                    // コピーのエラーを優先して伝播し、次に照合（キャンセルだけが `Err`）、
-                    // 最後に削除のエラーを伝播する。
+                    // Propagate the copy's error with priority, then the comparison (only a
+                    // cancellation is `Err`), and finally the deletion's error.
                     copy_res.and(verify_res).and(del_res)?;
                 }
             }
             Ok(())
         })();
 
-        // 後続のグループは一度も試されていない（#2638）。失敗で止まったなら未試行として一覧へ
-        // 載せる。**キャンセルは載せない**（#2632 と同じ規約——利用者が止めたもの）。判定は
-        // 検証より前の、転送ループの `result`。個々の `?` ではなく合流点で 1 回だけ。
+        // The subsequent groups have never been tried (#2638). If it stopped on a failure, put them
+        // in the list as not attempted. **A cancellation is not put in** (the same convention as
+        // #2632 — the user stopped it). The decision uses the `result` of the transfer loop, before
+        // the verification. Only once at the merge point, not at each `?`.
         if let Err(e) = &result
             && !matches!(e, AppError::OperationCancelled)
         {
             untried_group_rows(&groups[reached.get()..], &mut unfinished);
         }
 
-        // 開いた出所フォルダーの後始末（#2029）。**move だけ**——copy では出所が残るのが正しい。
-        // **失敗した転送でも通す**（運べた子のぶんだけ空になっていることがあり、そこを残すと
-        // 「移動したのにコピーされただけ」の殻が積み上がる）。中断だけは別——利用者が止めたのだから
-        // クラウドへ往復を足さない。
+        // The cleanup of the source folders that were opened (#2029). **Move only** — in a copy it
+        // is correct for the source to remain. **It runs even for a failed transfer** (a folder may
+        // have become empty only for the part of the children that could be carried, and leaving
+        // those would pile up shells that look "moved but only copied"). A cancellation is the
+        // exception — the user stopped it, so no round trips are added to the cloud.
         if !matches!(result, Err(AppError::OperationCancelled)) {
             let removed =
                 super::flatten_descend::remove_emptied_sources(opened, ctx.cancellation_token);
             undo.note_removed_sources(removed);
         }
-        // 宛先の下に確かめた／作った中間フォルダー（#2784）。Undo の戻し転送が作り直した
-        // フォルダーの新しい ID をタグの付け替えに使う。
+        // The intermediate folders under the destination that were confirmed or created (#2784).
+        // The new ID of a folder that the Undo's restoring transfer re-created is used for
+        // re-attaching tags.
         undo.note_ensured_dirs(dir_cache);
 
         undo.finish(&conflict, ctx);
-        // 一覧は Undo の記録とは**別の枠**へ書く（#1904）。`undo.finish` は上書きが 1 件でも
-        // あれば記録を落とすが、一覧はそういう転送でこそ出す必要がある。
+        // The list is written to a **separate slot** from the Undo record (#1904). `undo.finish`
+        // drops the record if there was even one overwrite, but the list must be shown precisely
+        // for such a transfer.
         //
-        // `sources` は**展開後**の項目列（#1984）。降下集約は入口でフォルダーを配下の
-        // ファイルへ展開するので、そこから先のトップレベルは投入時の列に居ない——一覧の
-        // 再試行が owner を引き当てられるよう、ジョブが実際に扱った列を渡す。
+        // `sources` is the item list **after the expansion** (#1984). The descent aggregation
+        // expands folders into their descendant files at the entrance, so the top-level items from
+        // there on are not in the list at submission time — the list the job actually handled is
+        // passed so that the list's retry can find the owner.
         let (unfinished, unfinished_src_fs) = unfinished.into_parts();
         *ctx.transfer_report.borrow_mut() = Some(super::TransferReport {
             unfinished,
@@ -3958,14 +4335,15 @@ impl FileJob for MoveJob {
 }
 
 pub struct DuplicateJob {
-    /// 複製する項目。1 件でも複数でも同じ形（#1427）。名前は投入前に
-    /// [`DuplicateNameResolveJob`] が解決済みで、宛先ごとに重複しないことが保証されている
-    /// （#2261 で宛先が項目ごとになった）。
+    /// The items to duplicate. The same shape for one item or several (#1427). The names have been
+    /// resolved before submission by [`DuplicateNameResolveJob`], and are guaranteed not to
+    /// duplicate per destination (the destination became per item in #2261).
     pub items: Vec<super::DuplicateItem>,
     pub fs: Arc<dyn FileSystem>,
     pub hwnd: Option<isize>,
-    /// 複製先のアクセス権へ加える調整（#1583）。**コピーと同じ設定**（`copy_acl`）から来る
-    /// ——複製先も「新しく作られたオブジェクト」で、継承の遮断が外れるのは同じだから。
+    /// The adjustment applied to the access rights of the duplicate destination (#1583). It comes
+    /// from **the same setting as copy** (`copy_acl`) — the duplicate is also a "newly created
+    /// object", and the inheritance block comes off in the same way.
     pub acl: crate::domain::acl::AclAction,
 }
 
