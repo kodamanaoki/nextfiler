@@ -58,9 +58,15 @@ if that server is not registered yet, the same dialog opens with the values fill
   A deletion with `Shift+Delete`, or when the retention days is set to `0`, cannot be undone.
 - Only the modified time can be changed (SFTP has no created time), and not through a symbolic
   link. Keyboard-interactive (one-time password) login is not supported.
-- Opening a file with `Enter` or a double-click does not start an app for it (a shortcut, `.lnk` or
-  `.url`, still opens its target); copy the file to a local folder first. A symbolic link to a
-  folder opens as the folder (`Enter`, a double-click or `X`); the address shows the link's path.
+- Opening a file with `Enter`, a double-click or `X` fetches it to a temporary copy and opens that
+  in the associated app (a shortcut, `.lnk` or `.url`, still opens its target). The copy is
+  read-only: to change the file and send it back, use *Edit* (`E`) (not possible inside a nested
+  archive or an archive other than ZIP). Temporary copies are kept in `%TEMP%` and removed after a
+  day. The same applies to FTP, S3, MEGA, devices (MTP/PTP) and files inside an archive. A program
+  or a script opened this way starts at once, as a local one does, without a security warning, so
+  open only what you trust.
+- A symbolic link to a folder opens as the folder (`Enter`, a double-click or `X`); the address
+  shows the link's path.
   A link whose target is missing shows a notice naming the link.
 
 ### Seafile

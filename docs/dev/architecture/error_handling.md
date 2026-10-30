@@ -60,7 +60,7 @@ The main ones are listed (the definition of `AppError` is authoritative for the 
 | `ShellEnumUnsupported(String)` | Display name | An item of the shell namespace does not support enumeration (its parsing name can be resolved but it cannot be bound to the enumeration handler. #1572) |
 | `RecycleBinItemNotOpenable` | — | An attempt to open an item in the Recycle Bin (#1672). It takes no argument because what arrives is the `$R…` internal representation and there is no name that can be shown |
 | `ExternalOpenFailed(String)` | URI scheme | Failure to launch an external app / browser (Office not installed, etc., #857) |
-| `ExternalOpenUnavailable` | — | The URL of the external open destination cannot be prepared in the first place (an FS with no Web URL, a URL resolution failure, #858) |
+| `ExternalOpenUnavailable` | — | The URL of the external open destination cannot be prepared in the first place (a URL resolution failure or a row whose source FS cannot be resolved, #858; since #2880 an FS without a Web URL fetches the file and opens a read-only copy instead) |
 | `SmbConnectionError` | `message: ErrorDetail, win32_code: Option<u32>` | SMB connection failure (with a Win32 error code) |
 | `SmbAuthError` | `server: String` | SMB authentication failure |
 | `SmbTimeout` | `server: String` | SMB connection timeout |

@@ -251,9 +251,12 @@ peeled off completely by `is_same_filesystem`. Forgetting it fails `tests/filesy
 
 `as_shell_actionable()` and `as_web_openable()` are **the receivers of execution (Enter / double-click)**, and
 `FileExecuteController::open_file_item` evaluates them against the active pane's FS in the order
-shell capability → Web URL capability. For an FS where both are `None` there is nowhere to open it, so
-`ExternalOpenUnavailable` is shown as a toast (it is never left unresponsive). An FS that the OS shell cannot open directly
-(clouds) must implement `as_web_openable()`.
+shell capability → Web URL capability. An FS where both are `None` has its file fetched with `open_read` into a
+temporary copy and opened from there (#2880, `RemoteOpenController`; the copy is read-only and
+writing back is *Edit*), so implementing `open_read` is enough to be openable. An FS that the OS
+shell cannot open directly and that wants the browser / Office to open it (clouds) implements
+`as_web_openable()`; without it the file is fetched and opened instead.
+`ExternalOpenUnavailable` is shown only when the URL cannot be prepared or the source FS of the row cannot be resolved.
 
 **Before** this evaluation comes the resolution of the target of link files (`.lnk` / `.url`) (#1054 / #1055 /
 #1062). Submission does not depend on the FS kind, and `ShortcutResolveJob` chooses the entry point of resolution with the same `as_shell_actionable()`:
