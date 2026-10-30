@@ -23,6 +23,7 @@ pub(crate) mod mock;
 pub use pool::ConnectionPool;
 
 use crate::domain::connection_provider::ConnectionProvider;
+use crate::domain::credential::Credential;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
     ByteProgressScope, DeleteOutcome, EmptyDirRemoval, FileItem, FileSystem, ListingSink,
@@ -35,6 +36,22 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
+
+/// キャッシュ済みインスタンスを作った登録内容（#2877）。
+///
+/// 接続ホルダーの `register` は、同じエンドポイントの再登録でこれが前回と等しければ、
+/// 新しいインスタンスを作らず配布済みのものを返す。置き換えて `retire` すると、資格情報を
+/// 何も変えない繋ぎ直しでも、そのインスタンスを握って実行中のジョブが次のファイルで
+/// `FileSystemRetired` になって途中で落ちるため。ユーザー名と資格情報（匿名なら `None`）が
+/// インスタンスの通信相手と権限を決めるので、この 2 つで「同じ登録か」を判定する。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Registration {
+    pub username: Option<String>,
+    pub credential: Option<Credential>,
+}
+
+/// 接続ホルダーのキャッシュの値: 配布するインスタンスと、それを作った登録内容。
+pub type CachedFileSystem<F> = (Arc<F>, Registration);
 
 /// 接続型プロトコル共通の汎用ファイルシステム。プロトコル固有点を
 /// [`ConnectionProvider`](crate::domain::connection_provider::ConnectionProvider) に委ね、接続プール

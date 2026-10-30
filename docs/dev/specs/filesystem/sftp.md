@@ -116,7 +116,10 @@ The dialog never fills in the authentication method or a secret. *Edit* therefor
    this step the file system would be created lazily, the first listing would fail in the
    background, and the wrong credential would already be saved.
 4. `register` saves the profile, saves or deletes the credential ([§6](#6-what-is-saved)), builds
-   the file system and caches it under the credential key. It does not connect.
+   the file system and caches it under the credential key. It does not connect. If the endpoint is
+   already cached with the same user name and credential, it returns the cached file system
+   instead; otherwise it replaces it and retires the old one ([§8.1](#81-the-pool),
+   #2877).
 5. The pane navigates to `/` of the endpoint. The first listing opens the first pooled session.
 
 A failure in steps 2–4 is shown as *SFTP Connection Error* with the localized error and ends the
@@ -310,6 +313,14 @@ layers, and "never on the UI thread" cannot be guaranteed.
   including those of tabs and jobs that still hold the file system — fails with
   `FileSystemRetired`. Sessions on loan are not taken away (a transfer is not cut in the middle);
   they are closed when returned. Opening the endpoint again builds a new pool.
+- **Re-registering** (#2877): connecting again to a cached endpoint with a different user name or
+  credential (*Edit* that keeps host and port, or the connect dialog) replaces the cached file
+  system and retires the old one as above, so nothing keeps using the old credential. Tabs open on
+  the endpoint are moved to the new file system in place — same folder, same history
+  (`FsInvalidationController::rebind_reconnected`); a running job on the old one fails at its next
+  operation. Connecting again with the same user name and credential keeps the cached file system,
+  so running jobs are not affected; it also keeps the pool and its idle sessions, so it is not a
+  way to drop a broken idle session (reads retry on a new session, writes do not — [§8.3](#83-errors-and-reconnection)).
 
 ### 8.2 Time limits
 

@@ -80,6 +80,104 @@ fn test_releasing_a_connection_retires_the_filesystem_already_handed_out() {
     }
 }
 
+/// #2877: 同じエンドポイントの再登録（接続管理の編集でアクセスキー ID を変えずにシークレット
+/// キーを直した場合）は、既に配った旧インスタンスを無効化する。キャッシュの置き換えだけだと、
+/// タブや実行中ジョブが掴んだ旧 FS が古いシークレットキーで通信を続けてしまう。
+///
+/// アクセスキー ID を変えた編集は identity ごと変わるので、ここではなく
+/// `ConnectionManagerService::forget_replaced` の削除が旧インスタンスを無効化する。
+#[test]
+fn test_reregistering_the_same_endpoint_retires_the_filesystem_already_handed_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let conns = connections(dir.path());
+    let handed_out = conns
+        .register(TEST_HOST, 443, true, access_key("AKIA1"), false)
+        .unwrap();
+    let corrected = Credential::AccessKey {
+        access_key_id: "AKIA1".to_string(),
+        secret_access_key: "corrected-secret".to_string(),
+        region: "us-east-1".to_string(),
+    };
+    let current = conns
+        .register(TEST_HOST, 443, true, corrected, false)
+        .unwrap();
+
+    assert!(
+        matches!(
+            handed_out.get_item(std::path::Path::new("/my-bucket/k")),
+            Err(AppError::FileSystemRetired(_))
+        ),
+        "置き換えられた旧インスタンスは、配った先から操作できてはいけない"
+    );
+    // current に get_item は呼ばない（実接続を試みるため）。キャッシュ上の現行であることだけ見る。
+    let resolved = conns.resolve(TEST_HOST, 443, "AKIA1", true).unwrap();
+    assert!(
+        std::ptr::eq(
+            Arc::as_ptr(&resolved) as *const (),
+            Arc::as_ptr(&current) as *const ()
+        ),
+        "キャッシュ上の現行インスタンスは再登録で返った FS"
+    );
+    assert!(
+        !std::ptr::eq(
+            Arc::as_ptr(&handed_out) as *const (),
+            Arc::as_ptr(&current) as *const ()
+        ),
+        "再登録で新しいインスタンスが作られる"
+    );
+}
+
+/// #2877: 資格情報もユーザー名も変えない繋ぎ直し（接続管理の編集で何も変えずに OK 等）は、
+/// 配ったインスタンスを置き換えない——retire すると、それを握って実行中のジョブが次のファイルで
+/// `FileSystemRetired` になって途中で落ちる。同一インスタンスであることだけを見る
+/// （`get_item` は実接続を試みるので呼ばない）。
+#[test]
+fn test_reconnecting_with_the_same_registration_keeps_the_filesystem_already_handed_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let conns = connections(dir.path());
+    let handed_out = conns
+        .register(TEST_HOST, 443, true, access_key("AKIA1"), false)
+        .unwrap();
+    let again = conns
+        .register(TEST_HOST, 443, true, access_key("AKIA1"), false)
+        .unwrap();
+    assert!(
+        std::ptr::eq(
+            Arc::as_ptr(&handed_out) as *const (),
+            Arc::as_ptr(&again) as *const ()
+        ),
+        "同じ登録内容の再登録は、配布済みのインスタンスを返す"
+    );
+    let resolved = conns.resolve(TEST_HOST, 443, "AKIA1", true).unwrap();
+    assert!(
+        std::ptr::eq(
+            Arc::as_ptr(&resolved) as *const (),
+            Arc::as_ptr(&handed_out) as *const ()
+        ),
+        "キャッシュ上のインスタンスも配布済みのまま"
+    );
+}
+
+/// #2877: アクセスキー ID を省いたパス（`s3://host/bucket`）の解決は、絞り込んだプロファイルの
+/// キャッシュ済みインスタンスを返す。作り直すと、再登録で retire されたものをタブが掴み続け、
+/// 付け替えの同一性比較も成り立たない（保存しない登録は資格情報が無いので作り直せず、
+/// 未接続エラーになっていた）。
+#[test]
+fn test_resolving_without_the_access_key_returns_the_registered_instance() {
+    let dir = tempfile::tempdir().unwrap();
+    let conns = connections(dir.path());
+    let registered = conns
+        .register(TEST_HOST, 443, true, access_key("AKIA1"), false)
+        .unwrap();
+
+    let resolved = conns.resolve(TEST_HOST, 443, "", true).unwrap();
+
+    assert!(std::ptr::eq(
+        Arc::as_ptr(&resolved) as *const (),
+        Arc::as_ptr(&registered) as *const ()
+    ));
+}
+
 /// #1329: 切断はキャッシュから外すだけで、保存済み接続は残す。
 #[test]
 fn test_registry_disconnect_keeps_the_saved_connection() {

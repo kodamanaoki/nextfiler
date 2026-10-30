@@ -21,6 +21,7 @@ use crate::infrastructure::async_utils::block_on_async;
 use crate::infrastructure::cert_tofu::{
     CapturedCert, CertMode, TrustedCertsStore, trust_record_is_shared_with_other_profile,
 };
+use crate::infrastructure::connection_filesystem::{CachedFileSystem, Registration};
 use crate::infrastructure::webdav_filesystem::client::{
     WEBDAV_DEFAULT_PORT_HTTP, WEBDAV_DEFAULT_PORT_HTTPS, WebDavClient,
 };
@@ -95,7 +96,7 @@ pub struct WebDavConnections {
     /// プロファイル（JSON）／資格情報（DPAPI）の永続化。
     repository: WebDavConnectionRepository,
     /// エンドポイント（`credential_key`、scheme を含む）→ 生成済み [`FileSystem`] のキャッシュ。
-    cache: RwLock<HashMap<String, Arc<dyn FileSystem>>>,
+    cache: RwLock<HashMap<String, CachedFileSystem<dyn FileSystem>>>,
 }
 
 impl Default for WebDavConnections {
@@ -232,11 +233,29 @@ impl WebDavConnections {
             // （#1329 のレビュー指摘）。
             _ => self.repository.delete_credential(&profile)?,
         }
+        let key = profile.credential_key();
+        let registration = Registration {
+            username: profile.username.clone(),
+            credential: credential.clone(),
+        };
+        // 登録内容が変わったときだけ置き換えて旧を retire する（#2877）。同じなら既存を返す
+        // ——資格情報を変えない繋ぎ直しで、旧インスタンスを握る実行中のジョブを落とさないため。
+        if let Some((fs, existing)) = self.cache.read().unwrap().get(&key)
+            && *existing == registration
+        {
+            return Ok(fs.clone());
+        }
         let fs = self.build_fs(&profile, credential.as_ref())?;
-        self.cache
+        let replaced = self
+            .cache
             .write()
             .unwrap()
-            .insert(profile.credential_key(), fs.clone());
+            .insert(key, (fs.clone(), registration));
+        if let Some((old, _)) = replaced {
+            // 変わった登録内容で置き換えられた旧インスタンスは無効化する
+            // （古い資格情報で通信を続けさせない）。
+            old.retire();
+        }
         Ok(fs)
     }
 
@@ -269,7 +288,7 @@ impl WebDavConnections {
         secure: bool,
     ) -> Result<Arc<dyn FileSystem>, AppError> {
         let key = endpoint_profile(host, port, "", secure).credential_key();
-        if let Some(fs) = self.cache.read().unwrap().get(&key) {
+        if let Some((fs, _)) = self.cache.read().unwrap().get(&key) {
             return Ok(fs.clone());
         }
         let scheme = scheme_str(secure);
@@ -291,8 +310,15 @@ impl WebDavConnections {
                 "{scheme}://{host}:{port}"
             )));
         }
+        let registration = Registration {
+            username: profile.username.clone(),
+            credential: credential.clone(),
+        };
         let fs = self.build_fs(&profile, credential.as_ref())?;
-        self.cache.write().unwrap().insert(key, fs.clone());
+        self.cache
+            .write()
+            .unwrap()
+            .insert(key, (fs.clone(), registration));
         Ok(fs)
     }
 }
@@ -321,7 +347,7 @@ impl ConnectionRegistry for WebDavConnections {
             .write()
             .unwrap()
             .remove(&profile.credential_key());
-        if let Some(fs) = removed {
+        if let Some((fs, _)) = removed {
             fs.retire();
         }
     }
@@ -497,6 +523,101 @@ mod tests {
                 "手放した接続の FS は、配った先から操作できてはいけない"
             );
         }
+    }
+
+    /// #2877: 同じエンドポイントの再登録（接続管理の編集で host:port を変えない場合）は、
+    /// 既に配った旧インスタンスを無効化する。キャッシュの置き換えだけだと、タブや実行中ジョブが
+    /// 掴んだ旧 FS が古い資格情報で通信を続けてしまう。
+    #[test]
+    fn test_reregistering_the_same_endpoint_retires_the_filesystem_already_handed_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let conns = connections(dir.path());
+        let host = "webdav-reregister-test.invalid";
+        let handed_out = conns
+            .register(host, 443, "alice", true, Some(credential()), false)
+            .unwrap();
+        let current = conns
+            .register(host, 443, "bob", true, Some(credential()), false)
+            .unwrap();
+        assert!(
+            matches!(
+                handed_out.get_item(std::path::Path::new("/dav")),
+                Err(AppError::FileSystemRetired(_))
+            ),
+            "置き換えられた旧インスタンスは、配った先から操作できてはいけない"
+        );
+        assert!(
+            !std::ptr::eq(
+                Arc::as_ptr(&handed_out) as *const (),
+                Arc::as_ptr(&current) as *const ()
+            ),
+            "再登録で新しいインスタンスが作られる"
+        );
+        // current に get_item は呼ばない（実接続を試みるため）。キャッシュ上の現行であることだけ見る。
+        let resolved = conns.resolve(host, 443, true).unwrap();
+        assert!(
+            std::ptr::eq(
+                Arc::as_ptr(&resolved) as *const (),
+                Arc::as_ptr(&current) as *const ()
+            ),
+            "キャッシュ上の現行インスタンスは再登録で返った FS"
+        );
+    }
+
+    /// #2877: ユーザー名は同じでパスワードだけを直した再登録も、登録内容が変わったものとして
+    /// 旧インスタンスを retire する。同一判定がユーザー名だけを見る形に退行すると、ここだけが落ちる。
+    #[test]
+    fn test_reregistering_with_only_a_new_password_retires_the_filesystem_already_handed_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let conns = connections(dir.path());
+        let host = "webdav-reregister-test.invalid";
+        let handed_out = conns
+            .register(host, 443, "alice", true, Some(credential()), false)
+            .unwrap();
+        let corrected = Credential::UsernamePassword {
+            username: "alice".to_string(),
+            domain: None,
+            password: "corrected".to_string(),
+        };
+        conns
+            .register(host, 443, "alice", true, Some(corrected), false)
+            .unwrap();
+        assert!(matches!(
+            handed_out.get_item(std::path::Path::new("/dav")),
+            Err(AppError::FileSystemRetired(_))
+        ));
+    }
+
+    /// #2877: 資格情報もユーザー名も変えない繋ぎ直し（接続管理の編集で何も変えずに OK 等）は、
+    /// 配ったインスタンスを置き換えない——retire すると、それを握って実行中のジョブが次のファイルで
+    /// `FileSystemRetired` になって途中で落ちる。同一インスタンスであることだけを見る
+    /// （`get_item` は実接続を試みるので呼ばない）。
+    #[test]
+    fn test_reconnecting_with_the_same_registration_keeps_the_filesystem_already_handed_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let conns = connections(dir.path());
+        let host = "webdav-reconnect-test.invalid";
+        let handed_out = conns
+            .register(host, 443, "alice", true, Some(credential()), false)
+            .unwrap();
+        let again = conns
+            .register(host, 443, "alice", true, Some(credential()), false)
+            .unwrap();
+        assert!(
+            std::ptr::eq(
+                Arc::as_ptr(&handed_out) as *const (),
+                Arc::as_ptr(&again) as *const ()
+            ),
+            "同じ登録内容の再登録は、配布済みのインスタンスを返す"
+        );
+        let resolved = conns.resolve(host, 443, true).unwrap();
+        assert!(
+            std::ptr::eq(
+                Arc::as_ptr(&resolved) as *const (),
+                Arc::as_ptr(&handed_out) as *const ()
+            ),
+            "キャッシュ上のインスタンスも配布済みのまま"
+        );
     }
 
     #[test]

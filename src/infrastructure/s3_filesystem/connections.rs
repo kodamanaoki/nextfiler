@@ -25,6 +25,7 @@ use crate::domain::credential::Credential;
 use crate::domain::error::AppError;
 use crate::domain::file_system::FileSystem;
 use crate::infrastructure::async_utils::block_on_async;
+use crate::infrastructure::connection_filesystem::{CachedFileSystem, Registration};
 use crate::infrastructure::s3_filesystem::client::{S3Client, S3Endpoint};
 use crate::infrastructure::s3_filesystem::filesystem::S3FileSystem;
 use crate::infrastructure::s3_filesystem::repository::S3ConnectionRepository;
@@ -97,7 +98,7 @@ pub struct S3Connections {
     /// プロファイル（JSON）／資格情報（DPAPI）の永続化。
     repository: S3ConnectionRepository,
     /// エンドポイント（`credential_key`）→ 生成済み [`FileSystem`] のキャッシュ。
-    cache: RwLock<HashMap<String, Arc<dyn FileSystem>>>,
+    cache: RwLock<HashMap<String, CachedFileSystem<dyn FileSystem>>>,
 }
 
 impl Default for S3Connections {
@@ -226,11 +227,30 @@ impl S3Connections {
             // 外しても古いシークレットキーで再起動後も自動再接続できてしまう（#1329 のレビュー指摘）。
             self.repository.delete_credential(&profile)?;
         }
+        let key = profile.credential_key();
+        let registration = Registration {
+            username: profile.username.clone(),
+            credential: Some(credential.clone()),
+        };
+        // 登録内容が変わったときだけ置き換えて旧を retire する（#2877）。同じなら既存を返す
+        // ——資格情報を変えない繋ぎ直しで、旧インスタンスを握る実行中のジョブを落とさないため。
+        if let Some((fs, existing)) = self.cache.read().unwrap().get(&key)
+            && *existing == registration
+        {
+            return Ok(fs.clone());
+        }
         let fs = self.build_fs(&profile, Some(&credential))?;
-        self.cache
+        let replaced = self
+            .cache
             .write()
             .unwrap()
-            .insert(profile.credential_key(), fs.clone());
+            .insert(key, (fs.clone(), registration));
+        if let Some((old, _)) = replaced {
+            // 変わった登録内容で置き換えられた旧インスタンスは無効化する（古いシークレットキーで
+            // 通信を続けさせない）。S3 の identity はアクセスキー ID まで含むので、ここで置き換わる
+            // のはシークレットキー・リージョンだけを変えた再登録。
+            old.retire();
+        }
         Ok(fs)
     }
 
@@ -261,7 +281,7 @@ impl S3Connections {
         let scheme = scheme_str(secure);
         if !access_key_id.is_empty() {
             let key = endpoint_profile(host, port, access_key_id, secure).credential_key();
-            if let Some(fs) = self.cache.read().unwrap().get(&key) {
+            if let Some((fs, _)) = self.cache.read().unwrap().get(&key) {
                 return Ok(fs.clone());
             }
         }
@@ -273,6 +293,12 @@ impl S3Connections {
             port,
             access_key_id,
         )?;
+        // アクセスキー ID を省いたパスも、絞り込んだプロファイルのキャッシュを先に見る（#2877）。
+        // 見ずに作り直すと、解決のたびに別インスタンスが retire されないまま上書きで捨てられ、
+        // 再登録で retire されたものをタブが掴み続け、付け替えの同一性比較も成り立たない。
+        if let Some((fs, _)) = self.cache.read().unwrap().get(&profile.credential_key()) {
+            return Ok(fs.clone());
+        }
 
         let credential = self.repository.load_credential(&profile);
         // 資格情報が読めない（保存しない選択をした／DPAPI の復号に失敗した）ときは
@@ -283,11 +309,15 @@ impl S3Connections {
             )));
         };
 
+        let registration = Registration {
+            username: profile.username.clone(),
+            credential: Some(credential.clone()),
+        };
         let fs = self.build_fs(&profile, Some(&credential))?;
         self.cache
             .write()
             .unwrap()
-            .insert(profile.credential_key(), fs.clone());
+            .insert(profile.credential_key(), (fs.clone(), registration));
         Ok(fs)
     }
 }
@@ -346,7 +376,7 @@ impl ConnectionRegistry for S3Connections {
             .write()
             .unwrap()
             .remove(&profile.credential_key());
-        if let Some(fs) = removed {
+        if let Some((fs, _)) = removed {
             fs.retire();
         }
     }
