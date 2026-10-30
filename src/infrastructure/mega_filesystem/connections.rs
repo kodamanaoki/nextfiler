@@ -227,6 +227,16 @@ impl MegaConnections {
     /// ので、失効・破損したセッションでは何も保存・キャッシュしない。`save` が偽なら**以前保存した
     /// セッションファイルを削除する**（「保存しない」は状態の宣言で、残すと編集でチェックを外しても
     /// 古いセッションで自動再接続できてしまう）。
+    ///
+    /// 同じログイン名の FS が既にキャッシュにあり失効していなければ、**それを返して置き換えない**
+    /// （#2885）。他の接続ホルダーは登録内容（[`Registration`]）が同じときだけ置き換えないが、MEGA は
+    /// ログインのたびに別のセッションになるので、資格情報まで比べると接続管理の「編集」を何も
+    /// 変えずに閉じただけでも置き換わり、旧インスタンスを握る実行中のジョブが次のファイルで
+    /// `FileSystemRetired` になる。ログイン名はキーに入っているので、同じキーで変わりうるのは
+    /// セッションだけで、利用者に意味があるのは旧セッションの失効だけ。配布済みの FS は旧セッションで
+    /// 動き続け、保存されるのは新しいセッション（どちらも有効）。
+    ///
+    /// [`Registration`]: crate::infrastructure::connection_filesystem::Registration
     pub fn register(
         &self,
         profile: &ConnectionProfile,
@@ -244,13 +254,19 @@ impl MegaConnections {
         } else {
             self.repository.delete_credential(&profile)?;
         }
+        let key = profile.credential_key();
+        if let Some(cached) = self.cached(&key)
+            && !cached.is_session_expired()
+        {
+            return Ok(cached);
+        }
         let replaced = self
             .cache
             .write()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(profile.credential_key(), fs.clone());
+            .insert(key, fs.clone());
         if let Some(old) = replaced {
-            // 置き換えられた旧インスタンスは無効化する（古いセッションで通信を続けさせない）。
+            // 置き換えられた旧インスタンス（失効済み）は無効化する。
             old.retire();
         }
         Ok(fs)

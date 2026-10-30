@@ -360,6 +360,113 @@ fn register_hands_the_fs_a_client_with_the_default_policy() {
     cleanup(&conns, login);
 }
 
+/// `sid` のバイトだけ違うセッション（ログインし直すたびに別のセッションになる MEGA の再現）。
+fn credential_with_sid(login: &str, sid_byte: u8) -> Credential {
+    session_credential(
+        login,
+        &MegaSession {
+            sid: b64_encode(&[sid_byte; 43]),
+            master_key: MASTER,
+            user_handle: ME.to_string(),
+            rsa: None,
+            session_key: Some(SEK),
+        },
+    )
+}
+
+/// そのセッション（`sid`）での再開（`us`）にだけ `body` を返す。
+fn resume_with_sid(server: &mut ServerGuard, sid_byte: u8, body: String) -> Mock {
+    let sid = b64_encode(&[sid_byte; 43]);
+    server
+        .mock(
+            "POST",
+            Matcher::Regex(format!(r"^/cs\?id=[a-z]{{10}}&sid={sid}$")),
+        )
+        .match_body(Matcher::Regex(r#""a":"us""#.into()))
+        .with_body(body)
+        .create()
+}
+
+/// #2885: 同じログイン名でログインし直した登録（接続管理の編集で何も変えずに OK 等）は、セッションが
+/// 別物でも配ったインスタンスを置き換えない——retire すると、それを握って実行中のジョブが次の
+/// ファイルで `FileSystemRetired` になって途中で落ちる。
+#[test]
+fn reregistering_the_same_login_keeps_the_filesystem_already_handed_out() {
+    let login = "reregister-same@nextfiler.invalid";
+    let mut server = Server::new();
+    let ok = json!([{ "u": ME, "sek": b64_encode(&SEK) }]).to_string();
+    let _first = resume_with_sid(&mut server, 0x21, ok.clone());
+    let _second = resume_with_sid(&mut server, 0x22, ok);
+    let dir = tempfile::tempdir().unwrap();
+    let conns = connections(dir.path(), &server);
+    let profile = endpoint_profile(login);
+
+    let handed_out = conns
+        .register(&profile, credential_with_sid(login, 0x21), false)
+        .unwrap();
+    let again = conns
+        .register(&profile, credential_with_sid(login, 0x22), false)
+        .unwrap();
+
+    assert!(
+        Arc::ptr_eq(&handed_out, &again),
+        "同じログイン名の再登録は、配布済みのインスタンスを返す"
+    );
+    assert!(Arc::ptr_eq(&handed_out, &conns.resolve(login).unwrap()));
+    assert!(
+        !matches!(
+            handed_out.try_exists(Path::new("/")),
+            Err(AppError::FileSystemRetired(_))
+        ),
+        "配布済みのインスタンスは retire されていない"
+    );
+    cleanup(&conns, login);
+}
+
+/// 失効したセッションの FS は、同じログイン名でも再登録で置き換えて retire する（再ログインの目的が
+/// まさにその置き換え）。
+#[test]
+fn reregistering_over_an_expired_session_replaces_and_retires_it() {
+    let login = "reregister-expired@nextfiler.invalid";
+    let mut server = Server::new();
+    let _expired = resume_with_sid(&mut server, 0x21, "[-15]".to_string());
+    let _fresh = resume_with_sid(
+        &mut server,
+        0x22,
+        json!([{ "u": ME, "sek": b64_encode(&SEK) }]).to_string(),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let conns = connections(dir.path(), &server);
+    let mut profile = endpoint_profile(login);
+    profile.credential_kind = Some(CredentialKind::MegaSession);
+    conns.repository.upsert_profile(&profile).unwrap();
+    conns
+        .repository
+        .save_credential(&profile, &credential_with_sid(login, 0x21))
+        .unwrap();
+    let stale = conns.resolve(login).unwrap();
+    assert!(matches!(
+        stale.try_exists(Path::new("/")),
+        Err(AppError::Unauthorized)
+    ));
+    assert!(stale.is_session_expired());
+
+    let current = conns
+        .register(&profile, credential_with_sid(login, 0x22), false)
+        .unwrap();
+
+    assert!(!Arc::ptr_eq(&stale, &current));
+    assert!(matches!(
+        stale.try_exists(Path::new("/")),
+        Err(AppError::FileSystemRetired(_))
+    ));
+    assert!(
+        Arc::ptr_eq(&current, &conns.resolve(login).unwrap()),
+        "キャッシュ上の現行インスタンスは再登録で返った FS"
+    );
+    cleanup(&conns, login);
+}
+
 /// 解決しただけ（セッション未再開）の接続を削除すると、保存済みセッションを再開してから閉じる。
 #[test]
 fn forget_right_after_resolve_resumes_then_closes_the_session() {
