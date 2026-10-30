@@ -21,7 +21,11 @@
 //!   「取得時から内容が変わったか」を比べる基準で、書き出しのループで一緒に計算する（取得後に
 //!   読み直すと大きなファイルでもう一度全体を読むことになる）。
 //!
-//! 完了通知の `op_type` は用途で分ける（`FETCH_FOR_DIFF` / `FETCH_FOR_EDIT`）。受け取る UI の
+//! - 開く用（#2880）は、関連付けのアプリで開くための取得。差分用と同じく**読み取り専用**にし、
+//!   SHA-256 は計算しない。一覧がサイズを持たない経路があるので、進捗の総量は取得元の
+//!   `get_item` から引く。
+//!
+//! 完了通知の `op_type` は用途で分ける（`FETCH_FOR_DIFF` / `FETCH_FOR_EDIT` / `FETCH_FOR_OPEN`）。受け取る UI の
 //! 側が違うので、同じ値だと取り違える。
 //!
 //! # 失敗とキャンセル
@@ -67,6 +71,8 @@ pub enum FetchPurpose {
     Diff,
     /// 外部エディターで編集する（#1458）。読み取り専用にせず、内容の SHA-256 を返す。
     Edit,
+    /// 関連付けのアプリで開く（#2880）。取得後に読み取り専用にする（差分用と同じ）。
+    Open,
 }
 
 pub struct DiffFetchJob {
@@ -89,7 +95,7 @@ impl DiffFetchJob {
         let result = Self::copy_into(target, ctx, report, done_bytes, purpose);
         match result {
             Ok((written, digest)) => match purpose {
-                FetchPurpose::Diff => {
+                FetchPurpose::Diff | FetchPurpose::Open => {
                     // 読み取り専用にする。一時ファイルを差分ツールで編集して保存しても元へは戻らない
                     // ので、保存の時点でツールに止めさせる（WinMerge は上書きするかを尋ねる。属性を
                     // 画面に出すかはツール次第で、WinMerge は出さない）。
@@ -160,6 +166,7 @@ impl FileJob for DiffFetchJob {
         match self.purpose {
             FetchPurpose::Diff => file_op::FETCH_FOR_DIFF,
             FetchPurpose::Edit => file_op::FETCH_FOR_EDIT,
+            FetchPurpose::Open => file_op::FETCH_FOR_OPEN,
         }
     }
 
@@ -169,7 +176,21 @@ impl FileJob for DiffFetchJob {
     }
 
     fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
-        let total_bytes: u64 = self.targets.iter().map(|t| t.size).sum();
+        // 開く用は呼び出し側がサイズを持たないことがあるので、取得元に 1 回だけ尋ねる
+        // （失敗したら一覧のサイズのまま。取得自体は止めない）。
+        let total_bytes: u64 = self
+            .targets
+            .iter()
+            .map(|t| {
+                if self.purpose == FetchPurpose::Open
+                    && let Ok(item) = t.fs.get_item(&t.path)
+                {
+                    item.size
+                } else {
+                    t.size
+                }
+            })
+            .sum();
         let total_items = self.targets.len();
         let mut done_bytes = 0u64;
         for (processed_items, target) in self.targets.iter().enumerate() {
@@ -193,6 +214,7 @@ impl FileJob for DiffFetchJob {
                             match self.purpose {
                                 FetchPurpose::Diff => "差分ツール",
                                 FetchPurpose::Edit => "編集",
+                                FetchPurpose::Open => "開く",
                             },
                             target.path.display()
                         );

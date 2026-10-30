@@ -41,6 +41,7 @@ impl FileOperationLogic {
             op::COMPARE_CONTENT => crate::fl!("op-compare-content-title"),
             op::FETCH_FOR_DIFF => crate::fl!("op-fetch-for-diff-title"),
             op::FETCH_FOR_EDIT => crate::fl!("op-fetch-for-edit-title"),
+            op::FETCH_FOR_OPEN => crate::fl!("op-fetch-for-open-title"),
             op::EDIT_WRITE_BACK => crate::fl!("op-edit-write-back-title"),
             // 利用者が起こす操作なのに未知へ落ちていた 3 つ（#2020）。ジョブ履歴の種別は
             // ここから引くので、落ちると「操作(12)」のような行になる。
@@ -110,6 +111,7 @@ mod tests {
             (op::COMPARE_CONTENT, "op-compare-content-title"),
             (op::FETCH_FOR_DIFF, "op-fetch-for-diff-title"),
             (op::FETCH_FOR_EDIT, "op-fetch-for-edit-title"),
+            (op::FETCH_FOR_OPEN, "op-fetch-for-open-title"),
             (op::EDIT_WRITE_BACK, "op-edit-write-back-title"),
             (op::UPDATE_TIMESTAMPS, "dialog-timestamp-title"),
             (op::CREATE_SHORTCUTS, "cmd-create-shortcut"),

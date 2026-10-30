@@ -256,6 +256,10 @@ pub mod file_op {
         /// 一時ディレクトリへ書くだけで**表示中の実体は何も変えない**ので `GenericNoRefresh`
         /// （書き戻しは編集中の保存を検知したときに別途行う）。
         FETCH_FOR_EDIT => GenericNoRefresh;
+        /// 関連付けのアプリで開くリモートのファイルを一時ファイルへ取得するジョブ（#2880。
+        /// Concurrent レーン）。読み取り専用にして渡す。表示中の実体は何も変えないので
+        /// `GenericNoRefresh`。
+        FETCH_FOR_OPEN => GenericNoRefresh;
         /// リモート編集の書き戻し（#1458。Concurrent レーン）。一時コピーの写しを、編集した
         /// 項目そのもの（取得に使ったパス・ID）へ上書きする。表示中の実体のサイズと更新日時が
         /// 変わるので `Generic`（再列挙する）。
@@ -2568,6 +2572,17 @@ impl JobManager {
         self.submit(Box::new(DiffFetchJob {
             targets: vec![target],
             purpose: FetchPurpose::Edit,
+        }))
+    }
+
+    /// 関連付けのアプリで開くリモートのファイルの取得（#2880）を Concurrent レーンに投入する。
+    ///
+    /// `op_type = FETCH_FOR_OPEN`。取得したファイルは読み取り専用にする。UI スレッドは完了通知で、
+    /// 成功なら関連付けで開き、それ以外なら一時ディレクトリを消す。
+    pub fn request_open_fetch(&self, target: DiffFetchTarget) -> JobId {
+        self.submit(Box::new(DiffFetchJob {
+            targets: vec![target],
+            purpose: FetchPurpose::Open,
         }))
     }
 

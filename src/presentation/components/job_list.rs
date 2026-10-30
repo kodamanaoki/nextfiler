@@ -262,6 +262,7 @@ mod tests {
             op::COMPARE_CONTENT,
             op::FETCH_FOR_DIFF,
             op::FETCH_FOR_EDIT,
+            op::FETCH_FOR_OPEN,
             op::EDIT_WRITE_BACK,
         ] {
             assert!(

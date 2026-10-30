@@ -16,6 +16,12 @@
 //! リモートファイルの編集（#1458）は同じ仕組みを別のルート（[`edit_root`] =
 //! `%TEMP%\nextfiler-edit`）で使う。掃く期限だけが違う（[`EDIT_STALE_AFTER`]）。
 //!
+//! # 開く用のルート
+//!
+//! リモートファイルを関連付けのアプリで開く（#2880）取得は [`open_root`] =
+//! `%TEMP%\nextfiler-open` を使う。開いたコピーは読み取り専用で利用者の編集を持たないので、
+//! 掃く期限は差分用と同じ 24 時間（[`OPEN_STALE_AFTER`]）。
+//!
 //! # 後始末
 //!
 //! 差分ツールがいつ閉じられたかは分からない（WinMerge は既存のプロセスへ引き渡して即座に終わる
@@ -35,6 +41,9 @@ const ROOT_NAME: &str = "nextfiler-diff";
 /// 編集用の置き場所の名前（#1458）。差分用（24 時間で掃く）と分けるのは、編集は
 /// エディターで数日開きっぱなしになりうるため、掃く期限（[`EDIT_STALE_AFTER`]）が違うから。
 const EDIT_ROOT_NAME: &str = "nextfiler-edit";
+
+/// 開く用の置き場所の名前（#2880）。
+const OPEN_ROOT_NAME: &str = "nextfiler-open";
 
 /// これより古いセッションは起動時に消す。
 pub const STALE_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
@@ -76,6 +85,15 @@ pub fn edit_root() -> PathBuf {
 /// セッションのディレクトリ自体の更新日時は動かないので、差分用の 24 時間では長く開いた
 /// エディターの下から消しかねない。
 pub const EDIT_STALE_AFTER: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+/// 開く用の置き場所の根（`%TEMP%\nextfiler-open`、#2880）。
+pub fn open_root() -> PathBuf {
+    std::env::temp_dir().join(OPEN_ROOT_NAME)
+}
+
+/// 開く用のセッションを掃く期限（24 時間）。開いたコピーは読み取り専用で利用者の編集を
+/// 持たないので、差分用と同じでよい。
+pub const OPEN_STALE_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// 新しいセッションのディレクトリのパスを決める（作成はしない）。
 ///
@@ -272,6 +290,14 @@ mod tests {
         assert!(edit_root().ends_with("nextfiler-edit"));
         assert_ne!(edit_root(), root());
         assert!(EDIT_STALE_AFTER > STALE_AFTER);
+    }
+
+    /// 開く用の根（#2880）は差分用・編集用と互いに別の場所。掃き出しの期限が混ざらないための分離。
+    #[test]
+    fn open_root_is_separate_from_the_diff_and_edit_roots() {
+        assert!(open_root().ends_with("nextfiler-open"));
+        assert_ne!(open_root(), root());
+        assert_ne!(open_root(), edit_root());
     }
 
     #[test]

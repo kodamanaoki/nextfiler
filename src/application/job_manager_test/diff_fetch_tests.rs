@@ -250,3 +250,62 @@ fn edit_write_back_writes_to_the_item_path_itself() {
         (1, content.len() as u64)
     );
 }
+
+/// 開く用の取得（#2880）は、差分用と同じく読み取り専用にし、専用の op 種別で通知する。
+/// 読み取り専用にしない（Edit と同じ後処理）／op 種別を取り違える実装だと落ちる。
+#[test]
+fn open_fetch_marks_the_copy_read_only_and_reports_its_own_op_type() {
+    let temp = tempfile::tempdir().unwrap();
+    let content = b"open me".to_vec();
+    let src = write(temp.path(), "doc.txt", &content);
+    let dest = temp.path().join("session").join("doc.txt");
+    let job = DiffFetchJob {
+        targets: vec![target(src, dest.clone(), content.len() as u64)],
+        purpose: FetchPurpose::Open,
+    };
+    assert_eq!(job.op_type(), file_op::FETCH_FOR_OPEN);
+    assert_eq!(job.lane(), JobLane::Concurrent);
+    assert_eq!(
+        file_op::completion_route(file_op::FETCH_FOR_OPEN),
+        file_op::CompletionRoute::GenericNoRefresh
+    );
+
+    let (result, _) = run(&job, &AtomicBool::new(false), &|_| {});
+    assert!(result.is_ok(), "{result:?}");
+
+    assert_eq!(std::fs::read(&dest).unwrap(), content);
+    let mut permissions = std::fs::metadata(&dest).unwrap().permissions();
+    assert!(permissions.readonly(), "開く用は読み取り専用にする");
+    // tempdir の後始末が読み取り専用で止まらないよう、属性を戻す。
+    permissions.set_readonly(false);
+    std::fs::set_permissions(&dest, permissions).unwrap();
+}
+
+/// 開く用は一覧のサイズを持たない経路があり `size: 0` で来る。進捗の総量は取得元の
+/// `get_item` から取る。引かないと総量が 0 のままで落ちる。
+#[test]
+fn open_fetch_takes_the_total_from_get_item_when_the_size_is_unknown() {
+    let temp = tempfile::tempdir().unwrap();
+    let content = vec![7u8; 300 * 1024];
+    let src = write(temp.path(), "big.bin", &content);
+    let dest = temp.path().join("session").join("big.bin");
+    let job = DiffFetchJob {
+        targets: vec![target(src, dest.clone(), 0)],
+        purpose: FetchPurpose::Open,
+    };
+
+    let (result, seen) = run(&job, &AtomicBool::new(false), &|_| {});
+    assert!(result.is_ok(), "{result:?}");
+
+    assert!(!seen.is_empty());
+    assert!(
+        seen.iter().all(|p| p.total_bytes == content.len() as u64),
+        "総量は get_item のサイズ: {:?}",
+        seen.iter().map(|p| p.total_bytes).collect::<Vec<_>>()
+    );
+    assert_eq!(seen.last().unwrap().processed_bytes, content.len() as u64);
+
+    let mut permissions = std::fs::metadata(&dest).unwrap().permissions();
+    permissions.set_readonly(false);
+    std::fs::set_permissions(&dest, permissions).unwrap();
+}

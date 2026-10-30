@@ -613,6 +613,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         if removed > 0 {
             log::info!("リモート編集の古い一時コピーを {removed} 件のセッション分消した");
         }
+        let removed = diff_temp::sweep_stale(
+            &diff_temp::open_root(),
+            std::time::SystemTime::now(),
+            diff_temp::OPEN_STALE_AFTER,
+        );
+        if removed > 0 {
+            log::info!("開いたファイルの古い一時コピーを {removed} 件のセッション分消した");
+        }
     });
 
     // 常駐運用（#1441）の反映（上、窓を建てる前）で失敗した項目を `ConfigLoadFailed` と同じく
