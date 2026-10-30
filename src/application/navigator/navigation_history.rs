@@ -118,6 +118,23 @@ impl NavigationHistory {
         (&self.stack, self.index)
     }
 
+    /// 各エントリーに `f` を当て、`Some` を返したものだけ置き換える（#2886）。1 件でも置き換えたら
+    /// `true`。スタック長も位置も変えない——場所の表記（接続のユーザー）を直すだけで、
+    /// 「戻れる場所」の数や並びは動かさない。
+    pub fn rewrite_entries(
+        &mut self,
+        mut f: impl FnMut(&VirtualPath) -> Option<VirtualPath>,
+    ) -> bool {
+        let mut changed = false;
+        for entry in &mut self.stack {
+            if let Some(new) = f(entry) {
+                *entry = new;
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// 保存済み履歴を復元する。不正な引数の場合は何もせず `false` を返す。
     pub fn restore(&mut self, stack: Vec<VirtualPath>, index: usize) -> bool {
         if !stack.is_empty() && index < stack.len() {
@@ -371,5 +388,28 @@ mod tests {
         let (stack, index) = history.as_slice_with_index();
         assert_eq!(stack, &[vp("a")]);
         assert_eq!(index, 0);
+    }
+
+    #[test]
+    fn rewrite_entries_keeps_the_index_and_length() {
+        let mut history = NavigationHistory::new(vp("a"));
+        history.push(vp("b"));
+        history.push(vp("c"));
+        history.commit_jump(1);
+
+        let changed = history.rewrite_entries(|p| (p == &vp("b")).then(|| vp("B")));
+
+        assert!(changed);
+        let (stack, index) = history.as_slice_with_index();
+        assert_eq!(stack, &[vp("a"), vp("B"), vp("c")]);
+        assert_eq!(index, 1);
+
+        assert!(
+            !history.rewrite_entries(|_| None),
+            "何も置換しなければ false"
+        );
+        let (stack, index) = history.as_slice_with_index();
+        assert_eq!(stack, &[vp("a"), vp("B"), vp("c")]);
+        assert_eq!(index, 1);
     }
 }

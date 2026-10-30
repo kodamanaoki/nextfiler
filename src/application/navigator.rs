@@ -385,6 +385,26 @@ impl Navigator {
         true
     }
 
+    /// 現在地と履歴の各エントリーに `f` を当て、`Some` を返したものを置き換える（#2886）。
+    /// 一つでも変わったら `true`。
+    ///
+    /// 接続し直したエンドポイントの表示上のユーザーを追従させる。場所（host・port・サーバー上の
+    /// パス）は変わらないので、`FileSystem` も履歴の位置も動かさない（`current_fs` は触らない）。
+    pub fn rewrite_paths(
+        &mut self,
+        mut f: impl FnMut(&VirtualPath) -> Option<VirtualPath>,
+    ) -> bool {
+        let history_changed = self.history.rewrite_entries(&mut f);
+        let current_changed = match f(&self.current_path) {
+            Some(new) => {
+                self.current_path = new;
+                true
+            }
+            None => false,
+        };
+        history_changed || current_changed
+    }
+
     /// 履歴（スタックと現在位置）だけを据え直す（#1993）。据えられたら `true`。
     ///
     /// **現在地も `FileSystem` も動かさず、列挙もしない。** そのため `history[index]` が現在地と
@@ -2534,6 +2554,49 @@ mod tests {
         assert!(
             !nav.rebind_current_fs(),
             "既に現行のインスタンスを掴んでいれば何もしない"
+        );
+    }
+
+    /// 現在地と履歴を書き換えても、`FileSystem` と履歴の位置は動かない（#2886）。
+    #[test]
+    fn test_rewrite_paths_rewrites_current_and_history_without_touching_the_fs() {
+        let local_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let mut nav = Navigator::new(
+            local_fs.clone(),
+            local_fs.clone(),
+            Arc::new(CloudFileSystems::new()),
+            Arc::new(AuthServices::new()),
+            SftpConnections::for_test(),
+            FtpConnections::for_test(),
+            WebDavConnections::for_test(),
+            S3Connections::for_test(),
+            crate::infrastructure::seafile_filesystem::SeafileConnections::for_test(),
+            crate::infrastructure::mega_filesystem::MegaConnections::for_test(),
+            crate::infrastructure::wpd_filesystem::WpdDevices::for_test(),
+            Box::new(MockFactory),
+            Vec::new(),
+            VirtualPath::Physical(PathBuf::from("C:\\")),
+        );
+        let before = VirtualPath::from_string("sftp://alice@nas.local/home/alice");
+        let earlier = VirtualPath::from_string("sftp://alice@nas.local/");
+        let fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        nav.set_current_path_for_test(before.clone());
+        nav.set_current_fs_for_test(fs.clone());
+        assert!(nav.adopt_history(vec![earlier, before], 1));
+
+        assert!(nav.rewrite_paths(|p| p.with_connection_user("bob")));
+
+        let expected = VirtualPath::from_string("sftp://bob@nas.local/home/alice");
+        assert_eq!(nav.get_current_path(), &expected);
+        let (stack, index) = nav.get_history();
+        assert_eq!(index, 1);
+        assert_eq!(stack.len(), 2);
+        assert_eq!(&stack[index], nav.get_current_path());
+        assert_eq!(stack[0], VirtualPath::from_string("sftp://bob@nas.local/"));
+        assert!(Arc::ptr_eq(&nav.get_current_fs(), &fs), "FS は動かさない");
+        assert!(
+            !nav.rewrite_paths(|p| p.with_connection_user("bob")),
+            "既に同じユーザーなら何も変わらない"
         );
     }
 

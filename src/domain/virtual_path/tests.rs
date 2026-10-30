@@ -7460,3 +7460,125 @@ fn test_wpd_join_child() {
         sample_wpd("Pixel 8", "/内部共有ストレージ/DCIM/a.jpg")
     );
 }
+
+#[test]
+fn with_connection_user_replaces_only_the_user_of_sftp_ftp_and_webdav() {
+    let sftp = VirtualPath::Sftp {
+        host: "h".into(),
+        port: 2222,
+        user: "alice".into(),
+        path: "/a/b".into(),
+    };
+    assert_eq!(
+        sftp.with_connection_user("bob"),
+        Some(VirtualPath::Sftp {
+            host: "h".into(),
+            port: 2222,
+            user: "bob".into(),
+            path: "/a/b".into(),
+        })
+    );
+    let ftp = VirtualPath::Ftp {
+        host: "h".into(),
+        port: 21,
+        user: "alice".into(),
+        path: "/a".into(),
+        secure: true,
+    };
+    assert_eq!(
+        ftp.with_connection_user("bob"),
+        Some(VirtualPath::Ftp {
+            host: "h".into(),
+            port: 21,
+            user: "bob".into(),
+            path: "/a".into(),
+            secure: true,
+        })
+    );
+    let dav = VirtualPath::WebDav {
+        host: "h".into(),
+        port: 80,
+        user: "alice".into(),
+        path: "/d".into(),
+        secure: false,
+    };
+    assert_eq!(
+        dav.with_connection_user("bob"),
+        Some(VirtualPath::WebDav {
+            host: "h".into(),
+            port: 80,
+            user: "bob".into(),
+            path: "/d".into(),
+            secure: false,
+        })
+    );
+}
+
+#[test]
+fn with_connection_user_is_none_for_the_same_user() {
+    let sftp = VirtualPath::Sftp {
+        host: "h".into(),
+        port: 22,
+        user: "alice".into(),
+        path: "/".into(),
+    };
+    assert_eq!(sftp.with_connection_user("alice"), None);
+}
+
+#[test]
+fn with_connection_user_is_none_where_the_user_is_part_of_the_identity() {
+    let s3 = VirtualPath::S3 {
+        host: "h".into(),
+        port: 443,
+        user: "AKIA".into(),
+        path: "/b".into(),
+        secure: true,
+    };
+    let seafile = VirtualPath::Seafile {
+        host: "h".into(),
+        port: 443,
+        user: "alice".into(),
+        path: "/".into(),
+        secure: true,
+    };
+    let mega = VirtualPath::Mega {
+        user: "alice".into(),
+        path: "/".into(),
+    };
+    let physical = VirtualPath::Physical(PathBuf::from("C:\\x"));
+    for p in [s3, seafile, mega, physical] {
+        assert_eq!(p.with_connection_user("bob"), None, "{p:?}");
+    }
+}
+
+#[test]
+fn with_connection_user_rewrites_the_base_of_a_search() {
+    let query = Box::new(SearchQuery::new("q"));
+    let base = VirtualPath::Sftp {
+        host: "h".into(),
+        port: 22,
+        user: "alice".into(),
+        path: "/".into(),
+    };
+    let search = VirtualPath::Search {
+        base: Box::new(base),
+        query: query.clone(),
+    };
+    assert_eq!(
+        search.with_connection_user("bob"),
+        Some(VirtualPath::Search {
+            base: Box::new(VirtualPath::Sftp {
+                host: "h".into(),
+                port: 22,
+                user: "bob".into(),
+                path: "/".into(),
+            }),
+            query: query.clone(),
+        })
+    );
+    let local = VirtualPath::Search {
+        base: Box::new(VirtualPath::Physical(PathBuf::from("C:\\"))),
+        query,
+    };
+    assert_eq!(local.with_connection_user("bob"), None);
+}
