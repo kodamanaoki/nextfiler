@@ -1447,6 +1447,8 @@ error-external-open-unavailable = Could not determine a URL to open this file wi
 # extension is, and the target is always the single item under the cursor (#1886).
 error-edit-action-unavailable = No application is associated with editing this file.
 error-shortcut-target-not-found = The shortcut target could not be found: {$path}
+error-symlink-target-not-found = The target of the symbolic link "{$name}" could not be found.
+error-symlink-target-unreadable = The target of the symbolic link "{$name}" could not be checked.
 error-link-privilege-required = Creating a symbolic link requires Developer Mode or running as administrator.
 error-hardlink-across-volumes = A hard link can only be created on the same volume as the original.
 error-link-replaces-source = The link would replace its own target: {$name}

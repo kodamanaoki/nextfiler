@@ -78,6 +78,18 @@ pub enum ShortcutTarget {
     /// **the link file itself** (for the cloud, its `browser_url()`; for an archive, "there is
     /// nothing to open"), so the parsed URL is carried this far.
     WebUrl(String),
+    /// A symbolic link on a remote file system (SFTP) whose target is a directory (#2879). The
+    /// caller enters **the link item itself** as a folder, through the same entry as a folder row,
+    /// so the address keeps the link's path (`/upload/link`), not the target's.
+    LinkedDirectory,
+    /// A symbolic link whose target does not exist (the server answered "no such file" for the
+    /// followed path, #2879). Unlike [`Broken`](Self::Broken), the target string is not read; the
+    /// caller names the link itself.
+    BrokenLink,
+    /// A symbolic link whose target could not be checked (permission, connection, … — anything
+    /// other than "not found", #2879). Reported naming the link rather than falling back to the
+    /// file route, whose "cannot open this file" notice would be wrong for a link to a folder.
+    UnreadableLink,
     /// It cannot be read as a link file, or it points to a shell namespace item / a general web
     /// URL and no destination to open within the pane is obtained. The caller falls back to the
     /// previous route (delegating the link item to the shell as is).

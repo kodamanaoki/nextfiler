@@ -5043,12 +5043,25 @@ pub struct ShortcutResolveRequest {
     /// 表示名。従来経路へフォールバックするとき Office URI / ブラウザー URL の振り分けに要る
     /// （パスが不透明 ID の FS では `link_path` から実名を復元できない）。
     pub link_name: String,
-    /// 投入側が判定した種類。ここで拡張子を見直さないのは、パスが不透明 ID の FS
-    /// （Google Drive / Box）で判定が食い違わないようにするため（#1062）。
-    pub kind: LinkKind,
+    /// 何を解決するか。リンクファイルなら投入側が判定した種類（ここで拡張子を見直さないのは、
+    /// パスが不透明 ID の FS（Google Drive / Box）で判定が食い違わないようにするため、#1062）。
+    pub subject: LinkSubject,
     /// リンクファイルが**置かれている** FS（＝投入元ペインの FS、#1062）。シェルへパスを
     /// 渡せる FS かどうかで、解決の入口（`resolve` / `resolve_remote`）が決まる。
     pub source_fs: Arc<dyn FileSystem>,
+}
+
+/// 解決の対象（#2879）。リンクファイル（`.lnk` / `.url`）とシンボリックリンクは読み方が根本から
+/// 違う——前者は**中身**を読んで参照先を取り出し、後者はサーバーにリンクを**たどらせて**種別を見る。
+#[derive(Clone)]
+pub enum LinkSubject {
+    /// リンクファイル。`ShortcutResolver` が読む。
+    File(LinkKind),
+    /// シェルへパスを渡せない FS（SFTP / FTP）上のシンボリックリンクの行（#2879）。行そのものを
+    /// 運ぶのは、参照先がフォルダーだったとき UI 側が**フォルダー行と同じ入口**
+    /// （`open_directory_listing_item`）へ流すため——行き先の導出（検索結果・横断集約一覧の規則）は
+    /// そこが持つ。
+    Symlink(crate::domain::FileItem),
 }
 
 /// リンクファイル（`.lnk` / `.url`）の参照先解決ジョブ。Concurrent レーンで `thread::spawn`
@@ -5079,11 +5092,40 @@ impl ShortcutResolveJob {
     /// 黙って空振りする。
     fn resolve_target(&self) -> ShortcutTarget {
         let req = &self.request;
+        let kind = match &req.subject {
+            LinkSubject::File(kind) => *kind,
+            LinkSubject::Symlink(_) => {
+                return Self::resolve_symlink(req.source_fs.as_ref(), &req.link_path);
+            }
+        };
         if req.source_fs.as_shell_actionable().is_some() {
             self.resolver.resolve(&req.link_path)
         } else {
             self.resolver
-                .resolve_remote(req.source_fs.as_ref(), &req.link_path, req.kind)
+                .resolve_remote(req.source_fs.as_ref(), &req.link_path, kind)
+        }
+    }
+
+    /// シンボリックリンクの参照先の種別を、置き場所の FS に**リンクをたどらせて**決める（#2879）。
+    ///
+    /// SFTP の `get_item` は `SSH_FXP_STAT`（＝たどる）なので、参照先がフォルダーなら `Directory`、
+    /// 参照先が無ければ `PathNotFound` が返る。たどらない FS（FTP の `stat` は親の LIST から引く）は
+    /// `Symlink` のまま返すので、種別を決められず `Unresolved`（＝従来のファイル経路）へ落とす。
+    ///
+    /// 「無い」以外の失敗を `Unresolved` へ落とさないのは、ファイル経路の「開けません」の通知が
+    /// フォルダーへのリンクには誤りだから。リンク名を添えた通知にする。
+    fn resolve_symlink(fs: &dyn FileSystem, link_path: &std::path::Path) -> ShortcutTarget {
+        match fs.get_item(link_path) {
+            Ok(item) => match item.file_type {
+                crate::domain::FileType::Directory => ShortcutTarget::LinkedDirectory,
+                crate::domain::FileType::Symlink => ShortcutTarget::Unresolved,
+                _ => ShortcutTarget::File,
+            },
+            Err(AppError::PathNotFound(_)) => ShortcutTarget::BrokenLink,
+            Err(error) => {
+                log::warn!("symbolic link target check failed for {link_path:?}: {error}");
+                ShortcutTarget::UnreadableLink
+            }
         }
     }
 
@@ -5201,6 +5243,10 @@ impl FileJob for ShortcutResolveJob {
                 view_id: self.request.view_id,
                 link_path: self.request.link_path.clone(),
                 link_name: self.request.link_name.clone(),
+                symlink_item: match &self.request.subject {
+                    LinkSubject::Symlink(item) => Some(item.clone()),
+                    LinkSubject::File(_) => None,
+                },
                 target,
             });
         Ok(())

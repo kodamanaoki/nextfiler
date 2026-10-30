@@ -26,6 +26,9 @@ enum LinkOpen {
     /// 従来経路（リンク項目自体を、置き場所の FS の能力どおりに開く）を続行する。
     /// ローカルならシェル実行、クラウドならブラウザー／Office URI（#1062 以前は前者だけだった）。
     OpenDirectly,
+    /// シンボリックリンクの行そのものを**フォルダー行として**開く（#2879）。行き先の導出は
+    /// フォルダー行と同じ入口（`open_directory_listing_item`）が持つ。
+    EnterLinkedDirectory,
     /// 開く先へ到達できない旨を通知して終わる。
     Report(AppError),
 }
@@ -777,6 +780,61 @@ impl FileExecuteController {
         ViewerAction::Launch { command, path }
     }
 
+    /// 一覧のフォルダーでない行を開く（#2879）。入口（Enter / ダブルクリック / `X` / 「開く」）は
+    /// 行を持ったままここへ合流する——[`open_file_item`](Self::open_file_item) はパスと名前しか
+    /// 受け取らず、行の種別を見られない。
+    ///
+    /// **シェルへパスを渡せない FS（SFTP / FTP）上のシンボリックリンク**は、参照先がフォルダーかも
+    /// しれないので、ファイルとして開く前に背景ジョブでリンクをたどる。フォルダーならリンク行
+    /// そのものをフォルダー行と同じ入口で開き（アドレスはリンクのパスのまま）、ファイルなら従来の
+    /// ファイル経路へ戻る。たどるのはネットワーク往復なので UI スレッドでは行わない。
+    ///
+    /// ローカル（シェル能力あり）の `Symlink` 行は従来どおりシェルへ渡す。ローカルではフォルダーへの
+    /// リンクは `Directory` として列挙されるので、ここへ来るのはファイルへのリンクだけ。
+    pub fn open_non_directory_item(
+        state: &mut WindowState,
+        pane_index: usize,
+        item: &crate::domain::FileItem,
+        window: HWND,
+    ) {
+        if item.file_type == crate::domain::FileType::Symlink
+            && Self::request_symlink_resolution(state, pane_index, item)
+        {
+            return;
+        }
+        Self::open_file_item(state, pane_index, &item.path, &item.name, window);
+    }
+
+    /// シェル能力の無い FS 上のシンボリックリンクなら参照先の種別の確認を背景ジョブへ投入し、
+    /// `true`（＝開くのを保留した）を返す（#2879）。FS は**行の出所**で見る（[`open_target`]、
+    /// 横断集約一覧の行はペインの FS では表せない）。
+    ///
+    /// ごみ箱の内部表現は投入しない——[`open_file_item`](Self::open_file_item) の拒否へ流す。
+    ///
+    /// [`open_target`]: Self::open_target
+    fn request_symlink_resolution(
+        state: &mut WindowState,
+        pane_index: usize,
+        item: &crate::domain::FileItem,
+    ) -> bool {
+        if crate::domain::virtual_path::is_recycle_bin_internal_path(&item.path) {
+            return false;
+        }
+        let Some((source_fs, _)) = Self::open_target(state, pane_index, &item.path) else {
+            return false;
+        };
+        if source_fs.as_shell_actionable().is_some() {
+            return false;
+        }
+        Self::submit_link_resolution(
+            state,
+            pane_index,
+            &item.path,
+            &item.name,
+            crate::application::job_manager::LinkSubject::Symlink(item.clone()),
+        )
+    }
+
     /// 非ディレクトリ項目を「実行」する（Enter / ダブルクリック共通の唯一の経路、#857 / #858）。
     ///
     /// 判定は**アクティブペインの FS の能力**で行う（従来はペインに関わらずローカル FS を
@@ -1079,6 +1137,24 @@ impl FileExecuteController {
         let Some(kind) = crate::domain::shortcut::link_kind(path, name) else {
             return false;
         };
+        Self::submit_link_resolution(
+            state,
+            pane_index,
+            path,
+            name,
+            crate::application::job_manager::LinkSubject::File(kind),
+        )
+    }
+
+    /// 解決ジョブの投入本体（リンクファイルとシンボリックリンクで共有する、#2879）。待ちの差し替え・
+    /// 投入元の識別子・行の出所の FS の選び方を 1 か所に保つ。
+    fn submit_link_resolution(
+        state: &mut WindowState,
+        pane_index: usize,
+        path: &Path,
+        name: &str,
+        subject: crate::application::job_manager::LinkSubject,
+    ) -> bool {
         let Some(view_id) = state
             .ui
             .pane_manager
@@ -1108,7 +1184,7 @@ impl FileExecuteController {
                 view_id,
                 link_path: path.to_path_buf(),
                 link_name: name.to_string(),
-                kind,
+                subject,
                 source_fs,
             },
             state.services.shortcut_resolver.clone(),
@@ -1160,7 +1236,7 @@ impl FileExecuteController {
             return;
         }
 
-        let open = Self::link_open_for(payload.target, |target| {
+        let open = Self::link_open_for(payload.target, &payload.link_name, |target| {
             Self::can_open_location(state, target)
         });
         match open {
@@ -1216,6 +1292,27 @@ impl FileExecuteController {
                     let _ = shell_fs.execute(&target, Some(window.0 as isize));
                 }
             }
+            LinkOpen::EnterLinkedDirectory => {
+                // 行そのものをフォルダー行として流す（行き先の導出はフォルダー行と同じ 1 か所）。
+                // 行はシンボリックリンクの解決なら必ず運ばれている。欠けていれば従来経路へ。
+                let Some(mut item) = payload.symlink_item else {
+                    Self::open_directly(
+                        state,
+                        payload.pane_index,
+                        &payload.link_path,
+                        &payload.link_name,
+                        window,
+                    );
+                    return;
+                };
+                item.file_type = crate::domain::FileType::Directory;
+                crate::presentation::windows::listview_notify_handler::open_directory_listing_item(
+                    state,
+                    window,
+                    payload.pane_index,
+                    &item,
+                );
+            }
             LinkOpen::Report(error) => Self::notify_error(window, &error),
             LinkOpen::OpenDirectly => Self::open_directly(
                 state,
@@ -1234,6 +1331,7 @@ impl FileExecuteController {
     /// 検証できる形に保つ）。開けないときは従来経路＝`.url` をシェルへ渡してブラウザーで開く。
     fn link_open_for(
         target: ShortcutTarget,
+        link_name: &str,
         can_open_location: impl Fn(&VirtualPath) -> bool,
     ) -> LinkOpen {
         match target {
@@ -1264,6 +1362,14 @@ impl FileExecuteController {
             ShortcutTarget::WebUrl(uri) => LinkOpen::OpenUri(uri),
             ShortcutTarget::Broken(shown) => {
                 LinkOpen::Report(AppError::ShortcutTargetNotFound(shown))
+            }
+            // シンボリックリンク（#2879）。参照先の文字列は読んでいないので、リンク自体の名前で知らせる。
+            ShortcutTarget::LinkedDirectory => LinkOpen::EnterLinkedDirectory,
+            ShortcutTarget::BrokenLink => {
+                LinkOpen::Report(AppError::SymlinkTargetNotFound(link_name.to_string()))
+            }
+            ShortcutTarget::UnreadableLink => {
+                LinkOpen::Report(AppError::SymlinkTargetUnreadable(link_name.to_string()))
             }
             ShortcutTarget::File | ShortcutTarget::Unresolved => LinkOpen::OpenDirectly,
         }
@@ -1435,7 +1541,7 @@ impl FileExecuteController {
                 NavigationController::navigate_go_up_ignoring_filter(state, window, active_idx);
             }
             _ => {
-                Self::open_file_item(state, active_idx, &item.path, &item.name, window);
+                Self::open_non_directory_item(state, active_idx, &item, window);
                 LayoutController::restore_focus(state);
             }
         }
@@ -1513,6 +1619,7 @@ mod tests {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default(),
+            symlink_item: None,
             target,
         }
     }
@@ -1996,6 +2103,121 @@ mod tests {
         );
     }
 
+    /// SFTP 相当（シェル能力なし）の FS のシンボリックリンク行で `X` / Enter を押すと、ファイルとして
+    /// 開く前に**参照先の種別の確認を背景ジョブへ投入**する（#2879）。以前は `Symlink` がそのまま
+    /// ファイル経路へ落ち、フォルダーへのリンクで「URL を取得できません」の通知になっていた。
+    #[test]
+    fn symlink_row_on_non_shell_filesystem_defers_to_resolution() {
+        let pane_fs = Arc::new(MockFileSystem::new(vec![]));
+        let mut state = create_test_state_with_fs(pane_fs.clone());
+        let _requested_paths = attach_job_manager(&mut state);
+        let row = symlink_row("C:\\upload\\link");
+
+        with_modal_pump(&mut state, |s, w| {
+            FileExecuteController::open_non_directory_item(s, 0, &row, w)
+        });
+
+        assert!(
+            state.ui.in_flight_shortcut.is_some(),
+            "シンボリックリンクは参照先の確認を待つべき"
+        );
+        assert!(
+            !pane_fs.get_calls().iter().any(|c| matches!(
+                c,
+                CallLog::BrowserUrl(_) | CallLog::DocumentUrl(_) | CallLog::Execute(_)
+            )),
+            "確認前にファイルとして開かないべき: {:?}",
+            pane_fs.get_calls()
+        );
+    }
+
+    /// ローカル（シェル能力あり）の `Symlink` 行は従来どおりシェルへ渡す（#2879）。ローカルでは
+    /// フォルダーへのリンクは `Directory` として列挙されるので、ここに来るのはファイルへのリンク。
+    #[test]
+    fn symlink_row_on_shell_filesystem_still_executes() {
+        let pane_fs = Arc::new(MockFileSystem::new(vec![]).shell_actionable());
+        let mut state = create_test_state_with_fs(pane_fs.clone());
+        let _requested_paths = attach_job_manager(&mut state);
+        let row = symlink_row("C:\\work\\tool.exe");
+
+        with_modal_pump(&mut state, |s, w| {
+            FileExecuteController::open_non_directory_item(s, 0, &row, w)
+        });
+
+        assert!(state.ui.in_flight_shortcut.is_none());
+        assert!(
+            pane_fs
+                .get_calls()
+                .contains(&CallLog::Execute(row.path.clone())),
+            "ローカルのシンボリックリンクはシェル実行のまま: {:?}",
+            pane_fs.get_calls()
+        );
+    }
+
+    /// 参照先がフォルダーと分かったら、**リンク行そのもの**をフォルダー行として開く（#2879）。
+    /// 行き先はリンクのパスで、参照先のパスではない。ファイルとしても開かない。
+    #[test]
+    fn symlink_resolved_to_directory_enters_the_link_row() {
+        let pane_fs = Arc::new(MockFileSystem::new(vec!["C:\\"]));
+        let mut state = create_test_state_with_fs(pane_fs.clone());
+        let requested_paths = attach_job_manager(&mut state);
+        let row = symlink_row("C:\\upload\\link");
+
+        with_modal_pump(&mut state, |s, w| {
+            FileExecuteController::open_non_directory_item(s, 0, &row, w)
+        });
+        let mut payload = resolved_payload(&state, &row.path, ShortcutTarget::LinkedDirectory);
+        payload.symlink_item = Some(row.clone());
+        with_modal_pump(&mut state, |s, w| {
+            FileExecuteController::handle_shortcut_resolved(s, w, payload)
+        });
+
+        let requested = requested_paths
+            .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
+            .expect("リンク行への列挙が投入されるべき");
+        assert_eq!(requested, VirtualPath::from_physical(row.path.clone()));
+        assert!(
+            !pane_fs.get_calls().iter().any(|c| matches!(
+                c,
+                CallLog::BrowserUrl(_) | CallLog::DocumentUrl(_) | CallLog::Execute(_)
+            )),
+            "フォルダーへのリンクをファイルとして開かないべき: {:?}",
+            pane_fs.get_calls()
+        );
+    }
+
+    /// 参照先の無い／確かめられないシンボリックリンクは、**リンク自体の名前**を添えて知らせる（#2879）。
+    #[test]
+    fn broken_symlink_is_reported_with_the_link_name() {
+        match FileExecuteController::link_open_for(
+            ShortcutTarget::BrokenLink,
+            "2879dangling",
+            |_| true,
+        ) {
+            LinkOpen::Report(AppError::SymlinkTargetNotFound(name)) => {
+                assert_eq!(name, "2879dangling")
+            }
+            other => panic!("リンク名つきの通知になるべき: {other:?}"),
+        }
+        match FileExecuteController::link_open_for(ShortcutTarget::UnreadableLink, "x", |_| true) {
+            LinkOpen::Report(AppError::SymlinkTargetUnreadable(name)) => assert_eq!(name, "x"),
+            other => panic!("リンク名つきの通知になるべき: {other:?}"),
+        }
+    }
+
+    /// 一覧のシンボリックリンク行（SFTP の `readdir` と同じく種別は `Symlink`、サイズは参照先文字列長）。
+    fn symlink_row(path: &str) -> crate::domain::FileItem {
+        let path = PathBuf::from(path);
+        crate::domain::FileItem::new(
+            path.file_name().unwrap().to_string_lossy().into_owned(),
+            path,
+            crate::domain::FileType::Symlink,
+            8,
+            None,
+            0,
+        )
+    }
+
     /// ファイル参照先はシェルへ委ねる。実行対象は解決後のパスではなく **`.lnk` 自体**
     /// （引数・作業ディレクトリ・表示状態を効かせるため）。
     #[test]
@@ -2143,6 +2365,7 @@ mod tests {
         OpenUri,
         ExecuteLocal,
         OpenDirectly,
+        EnterLinkedDirectory,
         Report,
     }
 
@@ -2152,6 +2375,7 @@ mod tests {
             LinkOpen::OpenUri(_) => LinkOpenKind::OpenUri,
             LinkOpen::ExecuteLocal(_) => LinkOpenKind::ExecuteLocal,
             LinkOpen::OpenDirectly => LinkOpenKind::OpenDirectly,
+            LinkOpen::EnterLinkedDirectory => LinkOpenKind::EnterLinkedDirectory,
             LinkOpen::Report(_) => LinkOpenKind::Report,
         }
     }
@@ -2228,10 +2452,28 @@ mod tests {
                 true,
                 LinkOpenKind::Report,
             ),
+            (
+                "フォルダーへのシンボリックリンクはリンク行をフォルダーとして開く（#2879）",
+                ShortcutTarget::LinkedDirectory,
+                false,
+                LinkOpenKind::EnterLinkedDirectory,
+            ),
+            (
+                "参照先の無いシンボリックリンクは通知（#2879）",
+                ShortcutTarget::BrokenLink,
+                true,
+                LinkOpenKind::Report,
+            ),
+            (
+                "参照先を確かめられないシンボリックリンクも通知（ファイル経路へ落とさない、#2879）",
+                ShortcutTarget::UnreadableLink,
+                true,
+                LinkOpenKind::Report,
+            ),
         ];
 
         for (desc, target, can_open, expected) in cases {
-            let actual = FileExecuteController::link_open_for(target, |_| can_open);
+            let actual = FileExecuteController::link_open_for(target, "link", |_| can_open);
             assert_eq!(kind_of(&actual), expected, "{desc}: {actual:?}");
         }
     }
@@ -2241,9 +2483,11 @@ mod tests {
     #[test]
     fn link_open_for_keeps_cloud_virtual_path() {
         let cloud = VirtualPath::from_string("https://www.dropbox.com/home/Projects");
-        match FileExecuteController::link_open_for(ShortcutTarget::Location(cloud.clone()), |_| {
-            true
-        }) {
+        match FileExecuteController::link_open_for(
+            ShortcutTarget::Location(cloud.clone()),
+            "link",
+            |_| true,
+        ) {
             LinkOpen::Navigate(target) => assert_eq!(target, cloud),
             other => panic!("ペイン内遷移になるべき: {other:?}"),
         }
@@ -2260,7 +2504,7 @@ mod tests {
             ),
             uri: uri.to_string(),
         };
-        match FileExecuteController::link_open_for(target, |_| true) {
+        match FileExecuteController::link_open_for(target, "link", |_| true) {
             LinkOpen::OpenUri(actual) => assert_eq!(actual, uri),
             other => panic!("外部で開く経路になるべき: {other:?}"),
         }
@@ -2594,6 +2838,7 @@ mod tests {
             view_id: state.ui.pane_manager.panes[0].active_tab().view_id,
             link_path: lnk,
             link_name: "slow.lnk".to_string(),
+            symlink_item: None,
             target: ShortcutTarget::Directory(PathBuf::from("C:\\link_target")),
         };
         with_modal_pump(&mut state, |s, w| {

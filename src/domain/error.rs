@@ -891,6 +891,18 @@ pub enum AppError {
     #[error("Shortcut target not found: {0}")]
     ShortcutTargetNotFound(String),
 
+    /// The target of a symbolic link on a remote file system (SFTP) does not exist (#2879).
+    /// `0` is the link's own name: the target string is not read. A toast, like
+    /// [`ShortcutTargetNotFound`](Self::ShortcutTargetNotFound).
+    #[error("Symbolic link target not found: {0}")]
+    SymlinkTargetNotFound(String),
+
+    /// The target of a symbolic link on a remote file system could not be checked, for a reason
+    /// other than "not found" (permission, connection; #2879). `0` is the link's name. The cause
+    /// is logged.
+    #[error("Symbolic link target could not be checked: {0}")]
+    SymlinkTargetUnreadable(String),
+
     /// The privilege needed to create a symbolic link is missing (#1342; os error 1314 =
     /// ERROR_PRIVILEGE_NOT_HELD). It can be created by enabling developer mode or launching as an
     /// administrator. It does not block the operation, so it is a toast.
@@ -1263,6 +1275,8 @@ impl AppError {
             AppError::ExternalOpenUnavailable => "error-external-open-unavailable",
             AppError::EditActionUnavailable => "error-edit-action-unavailable",
             AppError::ShortcutTargetNotFound(_) => "error-shortcut-target-not-found",
+            AppError::SymlinkTargetNotFound(_) => "error-symlink-target-not-found",
+            AppError::SymlinkTargetUnreadable(_) => "error-symlink-target-unreadable",
             AppError::LinkPrivilegeRequired => "error-link-privilege-required",
             AppError::HardLinkAcrossVolumes => "error-hardlink-across-volumes",
             AppError::LinkReplacesSource(_) => "error-link-replaces-source",
@@ -1484,6 +1498,9 @@ impl AppError {
             AppError::ExternalOpenUnavailable => vec![],
             AppError::EditActionUnavailable => vec![],
             AppError::ShortcutTargetNotFound(path) => vec![("path", path.clone().into())],
+            AppError::SymlinkTargetNotFound(name) | AppError::SymlinkTargetUnreadable(name) => {
+                vec![("name", name.clone().into())]
+            }
             AppError::LinkPrivilegeRequired => vec![],
             AppError::HardLinkAcrossVolumes => vec![],
             AppError::LinkReplacesSource(name) => vec![("name", name.clone().into())],
@@ -1549,6 +1566,8 @@ impl AppError {
             | AppError::ExternalOpenUnavailable
             | AppError::EditActionUnavailable
             | AppError::ShortcutTargetNotFound(_)
+            | AppError::SymlinkTargetNotFound(_)
+            | AppError::SymlinkTargetUnreadable(_)
             | AppError::LinkPrivilegeRequired
             | AppError::HardLinkAcrossVolumes
             | AppError::LinkReplacesSource(_)
