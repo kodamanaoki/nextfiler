@@ -56,6 +56,7 @@ pub use client::{
     AuthTokenOutcome, SEAFILE_DEFAULT_PORT_HTTP, SEAFILE_DEFAULT_PORT_HTTPS, SeafileClient,
     SeafileDirent, SeafileEndpoint, SeafileItemKind, SeafileRepo,
 };
+pub(crate) use connections::scheme_str;
 pub use connections::{LoginOutcome, SeafileConnections, default_port, endpoint_profile};
 pub use filesystem::SeafileFileSystem;
 pub use path::SeafileLocation;

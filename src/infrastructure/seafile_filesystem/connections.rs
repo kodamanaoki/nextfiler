@@ -29,6 +29,7 @@ use crate::domain::credential::Credential;
 use crate::domain::error::AppError;
 use crate::domain::file_system::FileSystem;
 use crate::infrastructure::async_utils::block_on_async;
+use crate::infrastructure::connection_filesystem::{CachedFileSystem, Registration};
 use crate::infrastructure::seafile_filesystem::client::{
     AuthTokenOutcome, SeafileClient, SeafileEndpoint,
 };
@@ -96,7 +97,8 @@ pub struct SeafileConnections {
     /// プロファイル（JSON）／資格情報（DPAPI）の永続化。
     repository: SeafileConnectionRepository,
     /// エンドポイント（`credential_key`）→ 生成済み [`FileSystem`] のキャッシュ。
-    cache: RwLock<HashMap<String, Arc<dyn FileSystem>>>,
+    /// 値の [`Registration`] は、そのインスタンスを作った登録内容（#2885）。
+    cache: RwLock<HashMap<String, CachedFileSystem<dyn FileSystem>>>,
 }
 
 impl Default for SeafileConnections {
@@ -213,6 +215,10 @@ impl SeafileConnections {
     ) -> Result<Arc<dyn FileSystem>, AppError> {
         // 先に FS を組み立てて種別を検査し、ApiToken 以外では何も永続化しない。
         let fs = Self::build_fs(profile, Some(&credential))?;
+        let registration = Registration {
+            username: profile.username.clone(),
+            credential: Some(credential.clone()),
+        };
         let mut profile = profile.clone();
         profile.credential_kind = Some(credential.kind());
         self.repository.upsert_profile(&profile)?;
@@ -221,12 +227,21 @@ impl SeafileConnections {
         } else {
             self.repository.delete_credential(&profile)?;
         }
-        let replaced = self
-            .cache
-            .write()
-            .unwrap()
-            .insert(profile.credential_key(), fs.clone());
-        if let Some(old) = replaced {
+        let key = profile.credential_key();
+        // 登録内容が変わったときだけ置き換えて旧を retire する（#2885）。同じなら既存を返す
+        // ——トークンは利用者ごとに 1 本なので、ログインし直しても登録内容は変わらない。
+        // 置き換えると、旧インスタンスを握る実行中のジョブが次のファイルで落ちる。
+        // 確かめと挿入は 1 つのロックの中で行う（間に `resolve` が挿入した FS を黙って
+        // retire しない）。
+        let mut cache = self.cache.write().unwrap();
+        if let Some((cached, existing)) = cache.get(&key)
+            && *existing == registration
+        {
+            return Ok(cached.clone());
+        }
+        let replaced = cache.insert(key, (fs.clone(), registration));
+        drop(cache);
+        if let Some((old, _)) = replaced {
             // 置き換えられた旧インスタンスは無効化する（古いトークンで通信を続けさせない）。
             old.retire();
         }
@@ -256,7 +271,7 @@ impl SeafileConnections {
         let scheme = scheme_str(secure);
         if !user.is_empty() {
             let key = endpoint_profile(host, port, user, secure).credential_key();
-            if let Some(fs) = self.cache.read().unwrap().get(&key) {
+            if let Some((fs, _)) = self.cache.read().unwrap().get(&key) {
                 return Ok(fs.clone());
             }
         }
@@ -265,7 +280,7 @@ impl SeafileConnections {
 
         // user 空で 1 件に絞れた場合も、そのプロファイルのキャッシュを見る。
         let key = profile.credential_key();
-        if let Some(fs) = self.cache.read().unwrap().get(&key) {
+        if let Some((fs, _)) = self.cache.read().unwrap().get(&key) {
             return Ok(fs.clone());
         }
 
@@ -275,8 +290,15 @@ impl SeafileConnections {
             )));
         };
 
+        let registration = Registration {
+            username: profile.username.clone(),
+            credential: Some(credential.clone()),
+        };
         let fs = Self::build_fs(&profile, Some(&credential))?;
-        self.cache.write().unwrap().insert(key, fs.clone());
+        self.cache
+            .write()
+            .unwrap()
+            .insert(key, (fs.clone(), registration));
         Ok(fs)
     }
 }
@@ -335,7 +357,7 @@ impl ConnectionRegistry for SeafileConnections {
             .write()
             .unwrap()
             .remove(&profile.credential_key());
-        if let Some(fs) = removed {
+        if let Some((fs, _)) = removed {
             fs.retire();
         }
     }

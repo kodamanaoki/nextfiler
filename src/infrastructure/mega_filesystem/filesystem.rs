@@ -169,6 +169,10 @@ pub struct MegaFileSystem {
     /// 保存済みセッションの再開がサーバーに拒否された（失効していた）印。接続ホルダーは次の解決で
     /// この FS をキャッシュから外し、再ログインへ案内する（[`is_session_expired`](Self::is_session_expired)）。
     session_expired: AtomicBool,
+    /// セッションの世代。[`adopt_session`](Self::adopt_session) のたびに進む。切り替えの前に送った
+    /// 要求の失効を、切り替えた後のセッションへ写さないために使う（#2885）。読み書きは
+    /// `pending_session` のロックの中で行う。
+    session_epoch: AtomicU64,
     /// `f` で全体を取得した回数（ログと、ライブ検証で「差分で追いついた」ことの確認に使う）。
     full_fetches: AtomicU64,
 }
@@ -189,6 +193,7 @@ impl MegaFileSystem {
             retired: AtomicBool::new(false),
             pending_session: Mutex::new(None),
             session_expired: AtomicBool::new(false),
+            session_epoch: AtomicU64::new(0),
             full_fetches: AtomicU64::new(0),
         }
     }
@@ -209,6 +214,36 @@ impl MegaFileSystem {
         let fs = Self::new(client, login);
         *fs.pending_session.lock().unwrap_or_else(|e| e.into_inner()) = Some(blob);
         fs
+    }
+
+    /// 同じアカウントでログインし直したセッションへ、**インスタンスを保ったまま**切り替える
+    /// （#2885。接続ホルダーの再登録から呼ぶ）。
+    ///
+    /// 未再開の保存済みセッションは捨てる（再開を待っていた操作は、ロックが空いた後この
+    /// セッションで進む）。旧セッションが失効に気づかれる前に死んでいても、以後の操作は新しい
+    /// セッションで通る。送信済みの要求は旧セッションのまま完了する。
+    pub fn adopt_session(&self, session: MegaSession) {
+        let mut pending = self
+            .pending_session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *pending = None;
+        self.client.set_session(session);
+        self.session_epoch.fetch_add(1, Ordering::AcqRel);
+        self.session_expired.store(false, Ordering::Release);
+    }
+
+    /// `epoch` の世代のセッションで送った要求が失効を返したことを記録する。その間に
+    /// [`adopt_session`](Self::adopt_session) で切り替わっていれば、失効したのは旧セッションなので
+    /// 印を付けない（付けると、有効な新しいセッションの FS を接続ホルダーが外して retire する）。
+    fn mark_expired_if_current(&self, epoch: u64) {
+        let _pending = self
+            .pending_session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if self.session_epoch.load(Ordering::Acquire) == epoch {
+            self.session_expired.store(true, Ordering::Release);
+        }
     }
 
     /// 退避路の TTL を差し替える（テストで縮める・伸ばす）。
@@ -334,6 +369,7 @@ impl MegaFileSystem {
     /// なければ手元のツリーのまま進み、それを過ぎていれば `f` で取り直す。上限まで引いても出し切れ
     /// なかったときも、`strict` なら `f` で取り直す。`-15`（セッション失効）は印を付けて `Unauthorized`。
     fn catch_up(&self, strict: bool) -> Result<(), AppError> {
+        let epoch = self.session_epoch.load(Ordering::Acquire);
         match self.sync_actions(strict) {
             Ok(CatchUp::Done) => Ok(()),
             Ok(CatchUp::Unsettled) if !strict => Ok(()),
@@ -348,7 +384,7 @@ impl MegaFileSystem {
                 self.fetch_tree()
             }
             Err(AppError::Unauthorized) => {
-                self.session_expired.store(true, Ordering::Release);
+                self.mark_expired_if_current(epoch);
                 Err(AppError::Unauthorized)
             }
             Err(e) => {

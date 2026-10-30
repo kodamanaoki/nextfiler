@@ -155,6 +155,67 @@ fn test_releasing_a_connection_retires_the_filesystem_already_handed_out() {
     }
 }
 
+/// #2885: 同じトークンでの繋ぎ直し（接続管理の編集で何も変えずに OK 等。トークンは利用者ごとに
+/// 1 本なのでログインし直しても同じ値）は、配ったインスタンスを置き換えない——retire すると、
+/// それを握って実行中のジョブが次のファイルで `FileSystemRetired` になって途中で落ちる。
+#[test]
+fn test_reconnecting_with_the_same_registration_keeps_the_filesystem_already_handed_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let conns = connections(dir.path());
+    let profile = endpoint_profile(TEST_HOST, 443, "same@example.com", true);
+    let handed_out = conns
+        .register(&profile, api_token_credential("same@example.com"), false)
+        .unwrap();
+    let again = conns
+        .register(&profile, api_token_credential("same@example.com"), false)
+        .unwrap();
+
+    assert!(
+        Arc::ptr_eq(&handed_out, &again),
+        "同じ登録内容の再登録は、配布済みのインスタンスを返す"
+    );
+    let resolved = conns
+        .resolve(TEST_HOST, 443, "same@example.com", true)
+        .unwrap();
+    assert!(
+        Arc::ptr_eq(&resolved, &handed_out),
+        "キャッシュ上のインスタンスも配布済みのまま"
+    );
+}
+
+/// 別のトークンでの再登録（サーバー側でトークンを作り直した後の繋ぎ直し等）は、旧インスタンスを
+/// 置き換えて retire する（古いトークンで通信を続けさせない）。
+#[test]
+fn test_reregistering_with_another_token_retires_the_filesystem_already_handed_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let conns = connections(dir.path());
+    let profile = endpoint_profile(TEST_HOST, 443, "rotated@example.com", true);
+    let handed_out = conns
+        .register(&profile, api_token_credential("rotated@example.com"), false)
+        .unwrap();
+    let rotated = Credential::ApiToken {
+        username: "rotated@example.com".to_string(),
+        token: "fedcba9876543210fedcba9876543210fedcba98".to_string(),
+    };
+    let current = conns.register(&profile, rotated, false).unwrap();
+
+    assert!(
+        matches!(
+            handed_out.get_item(std::path::Path::new("/repo-id/k")),
+            Err(AppError::FileSystemRetired(_))
+        ),
+        "置き換えられた旧インスタンスは、配った先から操作できてはいけない"
+    );
+    assert!(!Arc::ptr_eq(&handed_out, &current));
+    let resolved = conns
+        .resolve(TEST_HOST, 443, "rotated@example.com", true)
+        .unwrap();
+    assert!(
+        Arc::ptr_eq(&resolved, &current),
+        "キャッシュ上の現行インスタンスは再登録で返った FS"
+    );
+}
+
 /// 切断はキャッシュから外すだけで、保存済み接続は残す。
 #[test]
 fn test_registry_disconnect_keeps_the_saved_connection() {

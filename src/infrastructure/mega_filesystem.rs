@@ -44,6 +44,7 @@ pub mod tree;
 mod connections;
 mod repository;
 
+pub(crate) use connections::MEGA_SCHEME;
 pub use connections::{LoginOutcome, MegaConnections, endpoint_profile};
 pub use filesystem::MegaFileSystem;
 pub use repository::MegaConnectionRepository;
