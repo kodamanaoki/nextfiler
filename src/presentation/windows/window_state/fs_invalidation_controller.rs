@@ -18,6 +18,7 @@
 //! 足りない: retire だけだと壊れた場所に居座り続け、掃き出しだけだと実行中ジョブが握った
 //! `Arc` と、転送が返す接続セッションに届かない。
 
+use super::tab::Tab;
 use super::{NavigationController, WindowState};
 use crate::application::removable_drives::drive_letter_of_path;
 use crate::domain::auth::ServiceType;
@@ -281,10 +282,11 @@ impl FsInvalidationController {
     ///   基底を握っているので付け替え自体は要る。アクティブなら検索をやり直すため、**同じ接続に
     ///   対して 2 回呼ばない**（接続管理の「新規」は呼び出し側の `navigate_after_connect` だけが
     ///   呼ぶ）。
-    /// - 捨てる列挙の行き先は見ていない（`in_flight_listing` は `JobId` しか持たない）。現在地が
-    ///   この接続のタブで別の場所への移動が走っていた場合、その移動は取り消されて現在地の再列挙に
-    ///   なる。接続ダイアログはモーダルなので、起こるのはダイアログを開く前に始まった移動が
-    ///   閉じるまで終わらなかったときだけ。
+    /// - 現在地がこの接続のタブで別の場所への移動が走っていた場合、その移動は取り消されて現在地の
+    ///   再列挙になる。逆に**現在地は別の場所でこの接続へ移動中のタブ**も（要求先
+    ///   `in_flight_listing_path` で拾い）列挙を捨てて移動を取り消す——その列挙は旧インスタンスで
+    ///   走っており、後着の完了が retire 済みの FS を現在の FS に据える。接続ダイアログはモーダル
+    ///   なので、どちらも起こるのはダイアログを開く前に始まった移動が閉じるまで終わらなかったときだけ。
     pub fn rebind_reconnected(state: &mut WindowState, reconnected: &[ConnectionProfile]) {
         Self::rebind_in_place(state, reconnected, None);
     }
@@ -327,9 +329,37 @@ impl FsInvalidationController {
                 );
                 Self::discard_listing_on_old_fs(state, pane_index, tab_index);
             }
-            if rebound.contains(&active_index) && navigating_pane != Some(pane_index) {
+            // 別の場所からこの接続先へ移動中のタブ。現在地では拾えないが、列挙は旧インスタンスで
+            // 走っており、後着の完了が `commit_navigation` で retire 済みの FS を据えてしまう。
+            let moving_in: Vec<usize> = state.ui.pane_manager.panes[pane_index]
+                .tabs
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| !rebound.contains(index))
+                .filter(|(_, tab)| Self::listing_heads_into(tab, &target))
+                .map(|(index, _)| index)
+                .collect();
+            for &tab_index in &moving_in {
+                log::info!(
+                    "tab {tab_index} of pane {pane_index} was moving into a re-registered \
+                     endpoint; the move is cancelled"
+                );
+                Self::discard_listing_on_old_fs(state, pane_index, tab_index);
+            }
+            let touched_active =
+                rebound.contains(&active_index) || moving_in.contains(&active_index);
+            if touched_active && navigating_pane != Some(pane_index) {
                 NavigationController::navigate_refresh(state, pane_index, None);
             }
+        }
+    }
+
+    /// 進行中の列挙の要求先が `target` に当たるか（要求先は `JobId` と組で控えてあり、別ジョブの
+    /// 古い控えは見ない）。
+    fn listing_heads_into(tab: &Tab, target: &FsInvalidation) -> bool {
+        match (&tab.in_flight_listing, &tab.in_flight_listing_path) {
+            (Some(job), Some((id, requested))) if job == id => target.matches(requested),
+            _ => false,
         }
     }
 
@@ -678,6 +708,63 @@ mod tests {
         assert!(
             Arc::ptr_eq(&current_fs_of(&state, background), &current),
             "後着の列挙結果で旧インスタンスを掴み直してはいけない"
+        );
+    }
+
+    /// **別の場所からこの接続先へ移動中のタブも、旧インスタンスの列挙を捨てる**（#2877 PR
+    /// レビュー P2）。現在地はまだ移動元なので現在地だけで絞ると漏れ、後着の完了が
+    /// `commit_navigation` で retire 済みの FS を現在の FS に据えてしまう。
+    #[test]
+    fn a_tab_moving_into_a_reconnected_endpoint_drops_the_listing_on_the_old_instance() {
+        use crate::application::job_manager::{JobId, ListDirCompletion};
+        use crate::application::navigator::{NavKind, PreparedListing};
+        use crate::presentation::windows::window_state::DirectoryListingController;
+
+        let mut state = create_test_state();
+        let local = VirtualPath::from_string("C:\\work");
+        let local_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let background = state.ui.pane_manager.panes[0].add_tab(local.clone());
+        open_tab_on(&mut state, background, local.clone(), local_fs.clone());
+        // 旧インスタンスで SFTP への移動の列挙が走っている（要求先は JobId と組で控える）。
+        let job = JobId::from_raw(4242);
+        let tab = &mut state.ui.pane_manager.panes[0].tabs[background];
+        tab.in_flight_listing = Some(job);
+        tab.in_flight_listing_path = Some((job, sftp("nas.local", 22)));
+        let retired: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        reconnect(
+            &mut state,
+            "nas.local",
+            22,
+            Arc::new(MockFileSystem::new(vec![])),
+        );
+
+        FsInvalidationController::rebind_reconnected(&mut state, &[sftp_profile("nas.local", 22)]);
+
+        assert_eq!(
+            state.ui.pane_manager.panes[0].tabs[background].in_flight_listing, None,
+            "移動中の列挙は旧インスタンスで走っているので捨てる"
+        );
+        DirectoryListingController::handle_list_dir_complete(
+            &mut state,
+            HWND::default(),
+            ListDirCompletion {
+                job_id: job,
+                pane_index: 0,
+                path: sftp("nas.local", 22),
+                result: Ok(PreparedListing {
+                    path: sftp("nas.local", 22),
+                    fs: retired.clone(),
+                    items: Vec::new(),
+                    kind: NavKind::Push,
+                    target_name: None,
+                    sorted_natural: None,
+                }),
+            },
+        );
+        assert_eq!(current_path_of(&state, background), local, "移動は取り消す");
+        assert!(
+            Arc::ptr_eq(&current_fs_of(&state, background), &local_fs),
+            "後着の列挙結果で retire 済みの FS を掴んではいけない"
         );
     }
 
