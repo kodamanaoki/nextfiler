@@ -466,7 +466,8 @@ into the folder and `ParentDir` goes up; everything else goes to
   - a folder target enters **the link row itself** through the same entry as a folder row
     (`open_directory_listing_item`), so the address keeps the link's path
     (`/upload/2805link`, not `/upload/2805real`) and *Up* returns to the folder holding the link;
-  - a file target continues to the file route below;
+  - a file target (or a kind the file system cannot tell) continues to the file route below,
+    `open_file_item` — so a link named `.url` / `.lnk` still has its contents resolved;
   - a missing target (`NoSuchFile`) shows `error-symlink-target-not-found`, and any other failure
     `error-symlink-target-unreadable`, both naming the link (the target string is not read).
 - **Any other item** goes to `FileExecuteController::open_file_item`. A link file (`.lnk` / `.url`)

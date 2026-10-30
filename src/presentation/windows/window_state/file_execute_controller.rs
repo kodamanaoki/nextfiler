@@ -1319,13 +1319,23 @@ impl FileExecuteController {
                 );
             }
             LinkOpen::Report(error) => Self::notify_error(window, &error),
-            LinkOpen::OpenDirectly => Self::open_directly(
-                state,
-                payload.pane_index,
-                &payload.link_path,
-                &payload.link_name,
-                window,
-            ),
+            // シンボリックリンクがフォルダーでなかった（または種別を決められなかった）ときは、
+            // 行を**ファイルの入口**へ戻す（#2879）。`open_directly` へ直行すると、リンク自体が
+            // `.url` / `.lnk` という名前のときにリンクファイルの解決（中身を読んで参照先を開く）を
+            // 飛ばしてしまう——`open_file_item` はその解決を前段に持ち、拡張子が無ければ
+            // `open_directly` へ進む。
+            LinkOpen::OpenDirectly => match payload.symlink_item {
+                Some(item) => {
+                    Self::open_file_item(state, payload.pane_index, &item.path, &item.name, window)
+                }
+                None => Self::open_directly(
+                    state,
+                    payload.pane_index,
+                    &payload.link_path,
+                    &payload.link_name,
+                    window,
+                ),
+            },
         }
     }
 
@@ -2189,6 +2199,43 @@ mod tests {
             "フォルダーへのリンクをファイルとして開かないべき: {:?}",
             pane_fs.get_calls()
         );
+    }
+
+    /// ファイルを指すシンボリックリンクの名前が `.url` / `.lnk` なら、たどった後で**リンクファイルの
+    /// 解決へ続ける**（#2879 の PR レビュー P2）。以前はリンク越しに中身を読んで参照先を開けていた。
+    /// `File`（SFTP のファイル）と `Unresolved`（たどれない FTP）のどちらでも同じ。
+    #[test]
+    fn symlink_to_a_file_named_like_a_shortcut_continues_to_link_resolution() {
+        for target in [ShortcutTarget::File, ShortcutTarget::Unresolved] {
+            let pane_fs = Arc::new(MockFileSystem::new(vec![]));
+            let mut state = create_test_state_with_fs(pane_fs.clone());
+            let _requested_paths = attach_job_manager(&mut state);
+            let asked = stub_resolver(&mut state, ShortcutTarget::Unresolved);
+            let row = symlink_row("C:\\upload\\alias.url");
+
+            with_modal_pump(&mut state, |s, w| {
+                FileExecuteController::open_non_directory_item(s, 0, &row, w)
+            });
+            let mut payload = resolved_payload(&state, &row.path, target.clone());
+            payload.symlink_item = Some(row.clone());
+            let first = payload.job_id;
+            with_modal_pump(&mut state, |s, w| {
+                FileExecuteController::handle_shortcut_resolved(s, w, payload)
+            });
+
+            assert!(
+                state
+                    .ui
+                    .in_flight_shortcut
+                    .is_some_and(|(_, id)| id != first),
+                "{target:?}: `.url` という名前のリンクはリンクファイルの解決を新たに投入するべき"
+            );
+            crate::tests::wait::until(
+                || !asked.lock().unwrap().is_empty(),
+                "背景ジョブからのリンクファイル解決の要求",
+            );
+            assert_eq!(*asked.lock().unwrap(), vec![row.path.clone()]);
+        }
     }
 
     /// 参照先の無い／確かめられないシンボリックリンクは、**リンク自体の名前**を添えて知らせる（#2879）。
