@@ -59,8 +59,9 @@ if that server is not registered yet, the same dialog opens with the values fill
 - Only the modified time can be changed (SFTP has no created time), and not through a symbolic
   link. Keyboard-interactive (one-time password) login is not supported.
 - Opening a file with `Enter` or a double-click does not start an app for it (a shortcut, `.lnk` or
-  `.url`, still opens its target); copy the file to a local folder first. A symbolic link to a folder does not open as a folder either; type the folder's path
-  in the address bar.
+  `.url`, still opens its target); copy the file to a local folder first. A symbolic link to a
+  folder opens as the folder (`Enter`, a double-click or `X`); the address shows the link's path.
+  A link whose target is missing shows a notice naming the link.
 
 ### Seafile
 
