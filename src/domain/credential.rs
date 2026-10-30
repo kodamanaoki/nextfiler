@@ -362,7 +362,7 @@ mod tests {
         token.refresh_token = Some("refresh-secret".to_string());
         let cred = Credential::Oauth(token);
         assert_debug_redacts(&cred, "access-secret", &["Oauth", "alice@example.com"]);
-        assert!(!format!("{cred:?}").contains("refresh-secret"));
+        assert_debug_redacts(&cred, "refresh-secret", &["Oauth", "alice@example.com"]);
     }
 
     #[test]
