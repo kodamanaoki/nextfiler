@@ -897,9 +897,8 @@ mod tests {
             user: user.to_string(),
             path: "/AbCd1234".to_string(),
         };
-        let registered = FsInvalidation::Endpoints(vec![mega_filesystem::endpoint_profile(
-            "a@example.com",
-        )]);
+        let registered =
+            FsInvalidation::Endpoints(vec![mega_filesystem::endpoint_profile("a@example.com")]);
         assert!(registered.matches(&mega("a@example.com")));
         assert!(registered.matches(&mega("")));
         assert!(!registered.matches(&mega("b@example.com")));
