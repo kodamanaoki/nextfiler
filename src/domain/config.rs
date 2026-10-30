@@ -1,4 +1,5 @@
 use crate::domain::archive_format::{ArchiveFormat, CompressionLevel};
+use crate::domain::auth::REDACTED;
 use crate::domain::named_presets::NamedPreset;
 use crate::domain::virtual_path::{location_match_key, same_location};
 use serde::{Deserialize, Serialize};
@@ -3908,7 +3909,9 @@ pub struct OneDriveConfig {
 /// native formats out** (#1885). The `[google_drive]` section is the home of the settings related
 /// to Google Drive, so they go in the same table as the credentials (splitting the section in two
 /// would make one page of the settings dialog clone-modify-write two tables).
-#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+///
+/// `Debug` is implemented by hand so that `client_secret` is redacted (#2891).
+#[derive(Serialize, Deserialize, Clone, Default)]
 pub struct GoogleDriveConfig {
     pub client_id: Option<String>,
     /// A read-only field for compatibility with the old config.toml (for migration).
@@ -3935,6 +3938,31 @@ pub struct GoogleDriveConfig {
     /// (`png`).
     #[serde(default)]
     pub export_drawing: Option<String>,
+}
+
+impl std::fmt::Debug for GoogleDriveConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Destructured without `..` so that a new field fails to compile until it is decided
+        // whether it is a secret.
+        let GoogleDriveConfig {
+            client_id,
+            client_secret,
+            enabled,
+            export_document,
+            export_spreadsheet,
+            export_presentation,
+            export_drawing,
+        } = self;
+        f.debug_struct("GoogleDriveConfig")
+            .field("client_id", client_id)
+            .field("client_secret", &client_secret.as_ref().map(|_| REDACTED))
+            .field("enabled", enabled)
+            .field("export_document", export_document)
+            .field("export_spreadsheet", export_spreadsheet)
+            .field("export_presentation", export_presentation)
+            .field("export_drawing", export_drawing)
+            .finish()
+    }
 }
 
 /// The OAuth client information of Dropbox.
@@ -3975,7 +4003,9 @@ pub struct PCloudConfig {
 /// `client_secret` is encrypted with DPAPI and saved in a separate file, and is **not written
 /// out to config.toml** (`skip_serializing`). If a plain-text `client_secret` remains in an old
 /// config.toml, it is accepted only when reading, and migrated to the DPAPI store at startup.
-#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+///
+/// `Debug` is implemented by hand so that `client_secret` is redacted (#2891).
+#[derive(Serialize, Deserialize, Clone, Default)]
 pub struct BoxConfig {
     pub client_id: Option<String>,
     /// A read-only field for compatibility with the old config.toml (for migration).
@@ -3986,6 +4016,23 @@ pub struct BoxConfig {
     /// (false) (off by default).
     #[serde(default)]
     pub enabled: Option<bool>,
+}
+
+impl std::fmt::Debug for BoxConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Destructured without `..` so that a new field fails to compile until it is decided
+        // whether it is a secret.
+        let BoxConfig {
+            client_id,
+            client_secret,
+            enabled,
+        } = self;
+        f.debug_struct("BoxConfig")
+            .field("client_id", client_id)
+            .field("client_secret", &client_secret.as_ref().map(|_| REDACTED))
+            .field("enabled", enabled)
+            .finish()
+    }
 }
 
 /// The tab shown by the right dock's side pane (#796 preview / #1507 details).
@@ -6911,6 +6958,62 @@ auto_fit = true
         let toml_str = toml::to_string(&config).expect("serialize");
         assert!(!toml_str.contains("should-not-appear"));
         assert!(!toml_str.contains("client_secret"));
+    }
+
+    /// #2891: `Debug` of the BYO credential sections prints `client_secret` redacted, and keeps
+    /// whether it is set (`None` stays `None`).
+    #[test]
+    fn test_google_drive_and_box_config_debug_redacts_client_secret() {
+        let gd = GoogleDriveConfig {
+            client_id: Some("gd-client-id".to_string()),
+            client_secret: Some("gd-secret-value".to_string()),
+            ..Default::default()
+        };
+        let box_cfg = BoxConfig {
+            client_id: Some("box-client-id".to_string()),
+            client_secret: Some("box-secret-value".to_string()),
+            enabled: None,
+        };
+        for out in [
+            format!("{gd:?}"),
+            format!("{gd:#?}"),
+            format!("{box_cfg:?}"),
+            format!("{box_cfg:#?}"),
+        ] {
+            assert!(!out.contains("gd-secret-value"), "{out}");
+            assert!(!out.contains("box-secret-value"), "{out}");
+            assert!(out.contains(REDACTED), "{out}");
+            assert!(out.contains("-client-id"), "{out}");
+        }
+
+        for out in [
+            format!("{:?}", GoogleDriveConfig::default()),
+            format!("{:?}", BoxConfig::default()),
+        ] {
+            assert!(out.contains("client_secret: None"), "{out}");
+            assert!(!out.contains(REDACTED), "{out}");
+        }
+    }
+
+    /// #2891: formatting the whole `AppConfig` does not leak the embedded `client_secret`.
+    #[test]
+    fn test_app_config_debug_redacts_cloud_client_secret() {
+        let config = AppConfig {
+            google_drive: Some(GoogleDriveConfig {
+                client_secret: Some("gd-secret-value".to_string()),
+                ..Default::default()
+            }),
+            box_storage: Some(BoxConfig {
+                client_secret: Some("box-secret-value".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        for out in [format!("{config:?}"), format!("{config:#?}")] {
+            assert!(!out.contains("gd-secret-value"), "{out}");
+            assert!(!out.contains("box-secret-value"), "{out}");
+            assert!(out.contains(REDACTED), "{out}");
+        }
     }
 
     /// #1359: `cascade` is false when absent, true remains across a roundtrip, and false is

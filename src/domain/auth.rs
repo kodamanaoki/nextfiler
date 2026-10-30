@@ -134,7 +134,9 @@ impl ServiceType {
 }
 
 /// Authentication settings (independent of the method)
-#[derive(Debug, Clone)]
+///
+/// `Debug` is implemented by hand so that `client_secret` is redacted (#2891).
+#[derive(Clone)]
 pub struct AuthConfig {
     pub client_id: String,
     pub client_secret: Option<String>,
@@ -442,6 +444,27 @@ impl fmt::Debug for AuthToken {
     }
 }
 
+impl fmt::Debug for AuthConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Destructured without `..` so that a new field fails to compile until it is decided
+        // whether it is a secret.
+        let AuthConfig {
+            client_id,
+            client_secret,
+            tenant_id,
+            scopes,
+            service_type,
+        } = self;
+        f.debug_struct("AuthConfig")
+            .field("client_id", client_id)
+            .field("client_secret", &client_secret.as_ref().map(|_| REDACTED))
+            .field("tenant_id", tenant_id)
+            .field("scopes", scopes)
+            .field("service_type", service_type)
+            .finish()
+    }
+}
+
 /// Token provider trait (independent of the method)
 pub trait AuthTokenProvider: Send + Sync {
     /// Interactive sign-in (launching a browser, etc.)
@@ -508,6 +531,24 @@ mod tests {
             assert!(out.contains(REDACTED), "{out}");
             assert!(out.contains("alice@example.com"), "{out}");
         }
+    }
+
+    #[test]
+    fn test_auth_config_debug_redacts_client_secret() {
+        let config = AuthConfig::for_box(
+            Some("box-client-id".to_string()),
+            Some("box-secret-value".to_string()),
+        );
+        for out in [format!("{config:?}"), format!("{config:#?}")] {
+            assert!(!out.contains("box-secret-value"), "{out}");
+            assert!(out.contains(REDACTED), "{out}");
+            assert!(out.contains("box-client-id"), "{out}");
+        }
+
+        let unset = AuthConfig::for_box(Some("box-client-id".to_string()), None);
+        let out = format!("{unset:?}");
+        assert!(out.contains("client_secret: None"), "{out}");
+        assert!(!out.contains(REDACTED), "{out}");
     }
 
     #[test]
