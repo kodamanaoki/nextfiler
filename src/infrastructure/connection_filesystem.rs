@@ -570,6 +570,24 @@ mod tests {
         ))
     }
 
+    /// `Registration` の `Debug`（`assert_eq!` の失敗メッセージにも出る）は、埋め込んだ
+    /// 資格情報のパスワードを伏せる（#2888）。
+    #[test]
+    fn test_registration_debug_redacts_password() {
+        let reg = Registration {
+            username: Some("alice".to_string()),
+            credential: Some(Credential::UsernamePassword {
+                username: "alice".to_string(),
+                domain: None,
+                password: "pw-secret".to_string(),
+            }),
+        };
+        for out in [format!("{reg:?}"), format!("{reg:#?}")] {
+            assert!(!out.contains("pw-secret"), "{out}");
+            assert!(out.contains("alice"), "{out}");
+        }
+    }
+
     /// `canonicalize_path` は provider の実パスを使い、解決できない（`None`）・接続できない
     /// ときは入力のまま返す。
     ///

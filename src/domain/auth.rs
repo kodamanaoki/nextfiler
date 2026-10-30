@@ -1,5 +1,6 @@
 use crate::domain::error::AppError;
 use serde::{Deserialize, Serialize};
+use std::fmt;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// The default Client ID (the official NextFiler one)
@@ -380,8 +381,13 @@ impl Default for AuthConfig {
     }
 }
 
+/// What `Debug` prints in place of a secret value (#2888).
+pub(crate) const REDACTED: &str = "<redacted>";
+
 /// An access token (independent of the method)
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+///
+/// `Debug` is implemented by hand so that the tokens are redacted (#2888).
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct AuthToken {
     pub access_token: String,
     pub refresh_token: Option<String>,
@@ -410,6 +416,29 @@ impl AuthToken {
             }
             None => true,
         }
+    }
+}
+
+impl fmt::Debug for AuthToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Destructured without `..` so that a new field fails to compile until it is decided
+        // whether it is a secret.
+        let AuthToken {
+            access_token: _,
+            refresh_token,
+            expires_at,
+            user_display_name,
+            user_email,
+            organization_name,
+        } = self;
+        f.debug_struct("AuthToken")
+            .field("access_token", &REDACTED)
+            .field("refresh_token", &refresh_token.as_ref().map(|_| REDACTED))
+            .field("expires_at", expires_at)
+            .field("user_display_name", user_display_name)
+            .field("user_email", user_email)
+            .field("organization_name", organization_name)
+            .finish()
     }
 }
 
@@ -462,6 +491,24 @@ mod system_time_serde {
 mod tests {
     use super::*;
     use crate::domain::config::{OneDriveConfig, SharePointConfig};
+
+    #[test]
+    fn test_auth_token_debug_redacts_tokens() {
+        let token = AuthToken {
+            access_token: "access-secret-value".to_string(),
+            refresh_token: Some("refresh-secret-value".to_string()),
+            expires_at: None,
+            user_display_name: Some("Alice".to_string()),
+            user_email: Some("alice@example.com".to_string()),
+            organization_name: None,
+        };
+        for out in [format!("{token:?}"), format!("{token:#?}")] {
+            assert!(!out.contains("access-secret-value"), "{out}");
+            assert!(!out.contains("refresh-secret-value"), "{out}");
+            assert!(out.contains(REDACTED), "{out}");
+            assert!(out.contains("alice@example.com"), "{out}");
+        }
+    }
 
     #[test]
     fn test_service_type_default_is_sharepoint() {

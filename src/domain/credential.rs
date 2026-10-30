@@ -1,6 +1,7 @@
-use crate::domain::auth::AuthToken;
+use crate::domain::auth::{AuthToken, REDACTED};
 use crate::domain::error::AppError;
 use serde::{Deserialize, Serialize};
+use std::fmt;
 use std::path::PathBuf;
 
 /// The kind of credential.
@@ -43,7 +44,13 @@ pub enum CredentialKind {
 /// structure is clearly different (the presence of the `type` field) from the legacy "bare
 /// [`AuthToken`] JSON" (OAuth) and "JSON that stuffs a password into an [`AuthToken`]" (SMB), so
 /// the reading side can tell old from new and migrate lazily.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+///
+/// # Debug
+///
+/// `Debug` is implemented by hand so that the secret parts (password, passphrase, secret key,
+/// token, session, OAuth tokens) are redacted (#2888). Types that embed a credential, such as the
+/// connection holders' `Registration`, derive `Debug` and go through this implementation.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data")]
 pub enum Credential {
     /// User name + password. `domain` is an optional item such as a Windows domain.
@@ -128,6 +135,62 @@ impl Credential {
             | Credential::MegaSession { username, .. } => Some(username.as_str()),
             Credential::AccessKey { access_key_id, .. } => Some(access_key_id.as_str()),
             Credential::Oauth(_) => None,
+        }
+    }
+}
+
+impl fmt::Debug for Credential {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Credential::UsernamePassword {
+                username,
+                domain,
+                password: _,
+            } => f
+                .debug_struct("UsernamePassword")
+                .field("username", username)
+                .field("domain", domain)
+                .field("password", &REDACTED)
+                .finish(),
+            Credential::PrivateKey {
+                username,
+                key_path,
+                passphrase,
+            } => f
+                .debug_struct("PrivateKey")
+                .field("username", username)
+                .field("key_path", key_path)
+                .field("passphrase", &passphrase.as_ref().map(|_| REDACTED))
+                .finish(),
+            Credential::SshAgent { username } => f
+                .debug_struct("SshAgent")
+                .field("username", username)
+                .finish(),
+            Credential::AccessKey {
+                access_key_id,
+                secret_access_key: _,
+                region,
+            } => f
+                .debug_struct("AccessKey")
+                .field("access_key_id", access_key_id)
+                .field("secret_access_key", &REDACTED)
+                .field("region", region)
+                .finish(),
+            Credential::ApiToken { username, token: _ } => f
+                .debug_struct("ApiToken")
+                .field("username", username)
+                .field("token", &REDACTED)
+                .finish(),
+            Credential::MegaSession {
+                username,
+                session: _,
+            } => f
+                .debug_struct("MegaSession")
+                .field("username", username)
+                .field("session", &REDACTED)
+                .finish(),
+            // AuthToken's own Debug redacts the tokens.
+            Credential::Oauth(token) => f.debug_tuple("Oauth").field(token).finish(),
         }
     }
 }
@@ -230,6 +293,76 @@ mod tests {
 
         let oauth = Credential::Oauth(sample_oauth_token());
         assert_eq!(oauth.username(), None);
+    }
+
+    /// Asserts that neither `{:?}` nor `{:#?}` of `cred` contains `secret`, and that both
+    /// contain every string in `visible`.
+    fn assert_debug_redacts(cred: &Credential, secret: &str, visible: &[&str]) {
+        for out in [format!("{cred:?}"), format!("{cred:#?}")] {
+            assert!(!out.contains(secret), "secret leaked: {out}");
+            assert!(out.contains(REDACTED), "{out}");
+            for v in visible {
+                assert!(out.contains(v), "{v} missing: {out}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_debug_redacts_secrets() {
+        let up = Credential::UsernamePassword {
+            username: "alice".to_string(),
+            domain: Some("CORP".to_string()),
+            password: "pw-secret".to_string(),
+        };
+        assert_debug_redacts(&up, "pw-secret", &["UsernamePassword", "alice", "CORP"]);
+
+        let pk = Credential::PrivateKey {
+            username: "bob".to_string(),
+            key_path: PathBuf::from("C:/keys/id_ed25519"),
+            passphrase: Some("pp-secret".to_string()),
+        };
+        assert_debug_redacts(&pk, "pp-secret", &["PrivateKey", "bob", "id_ed25519"]);
+
+        let access_key = Credential::AccessKey {
+            access_key_id: "AKIAEXAMPLE".to_string(),
+            secret_access_key: "sk-secret".to_string(),
+            region: "ap-northeast-1".to_string(),
+        };
+        assert_debug_redacts(
+            &access_key,
+            "sk-secret",
+            &["AccessKey", "AKIAEXAMPLE", "ap-northeast-1"],
+        );
+
+        let api_token = Credential::ApiToken {
+            username: "tester@example.com".to_string(),
+            token: "token-secret".to_string(),
+        };
+        assert_debug_redacts(
+            &api_token,
+            "token-secret",
+            &["ApiToken", "tester@example.com"],
+        );
+
+        let mega = Credential::MegaSession {
+            username: "tester@example.com".to_string(),
+            session: "session-secret".to_string(),
+        };
+        assert_debug_redacts(
+            &mega,
+            "session-secret",
+            &["MegaSession", "tester@example.com"],
+        );
+    }
+
+    #[test]
+    fn test_debug_redacts_oauth_tokens() {
+        let mut token = sample_oauth_token();
+        token.access_token = "access-secret".to_string();
+        token.refresh_token = Some("refresh-secret".to_string());
+        let cred = Credential::Oauth(token);
+        assert_debug_redacts(&cred, "access-secret", &["Oauth", "alice@example.com"]);
+        assert_debug_redacts(&cred, "refresh-secret", &["Oauth", "alice@example.com"]);
     }
 
     #[test]
