@@ -4957,6 +4957,66 @@ fn activating_the_parent_dir_row_moves_even_while_filtering() {
     assert_eq!(requested, VirtualPath::from_string("C:\\"));
 }
 
+/// #2879: シェル能力の無い FS（SFTP 相当）のシンボリックリンク行は、**入口のどれから開いても**
+/// ファイルとして開く前に参照先の確認を背景ジョブへ投入する。活性化（Enter / ダブルクリック）・
+/// `X`（`IDM_FILE_EXECUTE`）・「開く」（`IDM_FILE_OPEN`）のどれかが `open_file_item` へ直接
+/// 戻されると、その入口だけフォルダーへのリンクに「開けません」の通知が出る。
+#[test]
+fn every_entry_defers_a_remote_symlink_row_to_resolution() {
+    use crate::domain::FileItem;
+    use crate::domain::file_system::FileType;
+    use crate::presentation::itemviews::item_list_view::ILVN_ITEM_ACTIVATED;
+
+    type Entry = fn(&mut TestSetup);
+    let entries: [(&str, Entry); 3] = [
+        ("活性化", |setup| {
+            send_list_notification(setup, ILVN_ITEM_ACTIVATED)
+        }),
+        ("X", |setup| {
+            let window = HWND(std::ptr::null_mut());
+            FileOpsHandler::handle(window, &mut setup.state, menu::IDM_FILE_EXECUTE as u32);
+        }),
+        ("開く", |setup| {
+            let window = HWND(std::ptr::null_mut());
+            NavigationHandler::handle(window, &mut setup.state, menu::IDM_FILE_OPEN as u32);
+        }),
+    ];
+    for (name, entry) in entries {
+        let mut setup = TestSetup::new();
+        let _requested_paths = setup.attach_job_manager();
+        let link = FileItem::new(
+            "link".to_string(),
+            std::path::PathBuf::from("C:\\test_dir\\link"),
+            FileType::Symlink,
+            8,
+            None,
+            0,
+        );
+        let view = crate::tests::mocks::MockListView::new();
+        view.set_model(Box::new(FileItemModel::new(vec![link])));
+        setup.state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .list_view = Some(Box::new(view));
+        pane0_list_view(&setup).set_selected_item(0);
+
+        entry(&mut setup);
+
+        assert!(
+            setup.state.ui.in_flight_shortcut.is_some(),
+            "{name}: シンボリックリンク行は参照先の確認を待つべき"
+        );
+        assert!(
+            !setup
+                .fs
+                .get_calls()
+                .iter()
+                .any(|c| matches!(c, CallLog::Execute(_) | CallLog::BrowserUrl(_))),
+            "{name}: 確認前にファイルとして開かないべき: {:?}",
+            setup.fs.get_calls()
+        );
+    }
+}
+
 // ===== 新しいタブで開く（#1418）=====
 
 /// 一覧に `list_dir` をフォーカス、ツリーに `C:\tree_dir` を選択で据えた状態を作る。

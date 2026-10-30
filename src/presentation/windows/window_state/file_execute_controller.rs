@@ -1296,6 +1296,11 @@ impl FileExecuteController {
                 // 行そのものをフォルダー行として流す（行き先の導出はフォルダー行と同じ 1 か所）。
                 // 行はシンボリックリンクの解決なら必ず運ばれている。欠けていれば従来経路へ。
                 let Some(mut item) = payload.symlink_item else {
+                    // 起きないはずの組み合わせ。黙って落とすと #2879 の症状（ファイル扱い）へ戻るので記録する。
+                    log::warn!(
+                        "linked directory without the listing row: {:?}",
+                        payload.link_path
+                    );
                     Self::open_directly(
                         state,
                         payload.pane_index,

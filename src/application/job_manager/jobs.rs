@@ -5064,8 +5064,9 @@ pub enum LinkSubject {
     Symlink(crate::domain::FileItem),
 }
 
-/// リンクファイル（`.lnk` / `.url`）の参照先解決ジョブ。Concurrent レーンで `thread::spawn`
-/// 実行される（各スレッドは `ComScope` で STA COM 初期化済みのため `IShellLinkW` を利用できる）。
+/// リンクファイル（`.lnk` / `.url`）とシンボリックリンク（#2879）の参照先解決ジョブ。シンボリック
+/// リンクは [`ShortcutResolver`] を使わず、置き場所の FS にたどらせる（[`LinkSubject`]）。
+/// Concurrent レーンで `thread::spawn` 実行される（各スレッドは `ComScope` で STA COM 初期化済みのため `IShellLinkW` を利用できる）。
 ///
 /// UI スレッドから外す理由は解決が**止まりうる**こと。`IShellLinkW::Resolve` の追跡・参照先の
 /// 実体確認（`std::fs::metadata`）・`.url` の読み取り・クラウドへの `get_item()` はいずれも
@@ -5083,6 +5084,7 @@ pub struct ShortcutResolveJob {
 
 impl ShortcutResolveJob {
     /// リンクファイルの参照先を、**置き場所の FS に合わせた入口**で解決する（#1062）。
+    /// シンボリックリンク（#2879）は解決器を通さず [`resolve_symlink`](Self::resolve_symlink) へ。
     ///
     /// 分岐の述語は `as_shell_actionable()` で、「開く」の振り分け
     /// （`FileExecuteController::open_file_item`）と**同じもの**を使う。シェルへパスを渡せる FS
@@ -5114,6 +5116,10 @@ impl ShortcutResolveJob {
     ///
     /// 「無い」以外の失敗を `Unresolved` へ落とさないのは、ファイル経路の「開けません」の通知が
     /// フォルダーへのリンクには誤りだから。リンク名を添えた通知にする。
+    ///
+    /// FTP も投入はされる（シェル能力の有無しか見ないので、たどるかどうかは投入前に分からない）。
+    /// 照会（親の LIST）が成功すれば `Symlink` で従来経路へ戻るが、失敗すればここで SFTP と同じく
+    /// リンク名つきの通知になる——照会が失敗している以上、ファイル経路へ進んでも開けない。
     fn resolve_symlink(fs: &dyn FileSystem, link_path: &std::path::Path) -> ShortcutTarget {
         match fs.get_item(link_path) {
             Ok(item) => match item.file_type {

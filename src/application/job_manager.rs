@@ -907,7 +907,7 @@ pub struct ShortcutResolvedPayload {
     pub job_id: JobId,
     pub pane_index: usize,
     pub view_id: crate::application::roles_updater::ViewId,
-    /// 解決を要求したリンクファイル（`.lnk` / `.url`）。従来経路へフォールバックするとき、
+    /// 解決を要求したリンクファイル（`.lnk` / `.url`）またはシンボリックリンク（#2879）。従来経路へフォールバックするとき、
     /// 実行対象になるのは解決後のパスではなく**このファイル自体**。
     pub link_path: PathBuf,
     /// リンクファイルの表示名。従来経路がクラウドの Office URI / ブラウザー URL 振り分けに要る
