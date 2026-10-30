@@ -85,18 +85,27 @@ impl FsInvalidation {
 
 /// 開いている場所 `open` が、手放した／接続し直したエンドポイント `gone` のものか。
 ///
-/// 基本は identity の一致（[`ConnectionProfile::same_endpoint`]）。例外は**アクセスキー ID を
-/// 省いた S3 のパス**（`s3://host/bucket`）で、ホルダーはそれを「その host:port に登録が 1 つ
-/// なら、それ」と読む（`S3Connections::resolve`）。ここで identity だけを比べるとアクセスキー ID
-/// の有無で一致せず、そのタブだけが退避からも付け替えからも漏れる（#2877）。登録が複数あって
-/// どれか決まらない場所も、解決できない場所なので巻き込んでよい。
+/// 基本は identity の一致（[`ConnectionProfile::same_endpoint`]）。例外は**アカウントを省いた
+/// パス**——アクセスキー ID を省いた S3（`s3://host/bucket`、#2877）、ユーザーを省いた Seafile
+/// （`seafile://host/…`）、ログイン名を省いた MEGA（`mega:///…`、#2885）——で、ホルダーはそれを
+/// 「そのエンドポイントに登録が 1 つなら、それ」と読む（各 `resolve`）。ここで identity だけを
+/// 比べるとアカウントの有無で一致せず、そのタブだけが退避からも付け替えからも漏れる。登録が
+/// 複数あってどれか決まらない場所も、解決できない場所なので巻き込んでよい。
 fn opened_on(gone: &ConnectionProfile, open: &ConnectionProfile) -> bool {
-    use crate::infrastructure::s3_filesystem::scheme_str;
+    use crate::infrastructure::{mega_filesystem, s3_filesystem, seafile_filesystem};
     if gone.same_endpoint(open) {
         return true;
     }
-    let s3 = open.scheme == scheme_str(true) || open.scheme == scheme_str(false);
-    s3 && open.path.is_none()
+    let account_optional = [
+        s3_filesystem::scheme_str(true),
+        s3_filesystem::scheme_str(false),
+        seafile_filesystem::scheme_str(true),
+        seafile_filesystem::scheme_str(false),
+        mega_filesystem::MEGA_SCHEME,
+    ]
+    .contains(&open.scheme.as_str());
+    account_optional
+        && open.path.is_none()
         && gone.scheme == open.scheme
         && gone.host == open.host
         && gone.port == open.port
@@ -858,6 +867,42 @@ mod tests {
         assert!(!registered.matches(&s3("s3.local", "AKIA2", true)));
         assert!(!registered.matches(&s3("other.local", "", true)));
         assert!(!registered.matches(&s3("s3.local", "", false)));
+    }
+
+    /// **ユーザーを省いた Seafile・ログイン名を省いた MEGA のパスも、そのエンドポイントの登録の
+    /// 対象になる**（#2885。S3 と同じ理由）。別のアカウント・別の host・別スキームは巻き込まない。
+    #[test]
+    fn seafile_and_mega_paths_without_the_account_match_the_registration_on_their_endpoint() {
+        use crate::infrastructure::{mega_filesystem, seafile_filesystem};
+        let seafile = |host: &str, user: &str, secure: bool| VirtualPath::Seafile {
+            host: host.to_string(),
+            port: 443,
+            user: user.to_string(),
+            path: "/repo".to_string(),
+            secure,
+        };
+        let registered = FsInvalidation::Endpoints(vec![seafile_filesystem::endpoint_profile(
+            "sf.local",
+            443,
+            "a@example.com",
+            true,
+        )]);
+        assert!(registered.matches(&seafile("sf.local", "a@example.com", true)));
+        assert!(registered.matches(&seafile("sf.local", "", true)));
+        assert!(!registered.matches(&seafile("sf.local", "b@example.com", true)));
+        assert!(!registered.matches(&seafile("other.local", "", true)));
+        assert!(!registered.matches(&seafile("sf.local", "", false)));
+
+        let mega = |user: &str| VirtualPath::Mega {
+            user: user.to_string(),
+            path: "/AbCd1234".to_string(),
+        };
+        let registered = FsInvalidation::Endpoints(vec![mega_filesystem::endpoint_profile(
+            "a@example.com",
+        )]);
+        assert!(registered.matches(&mega("a@example.com")));
+        assert!(registered.matches(&mega("")));
+        assert!(!registered.matches(&mega("b@example.com")));
     }
 
     /// **これから移動させるペインのアクティブタブは、付け替えても再列挙しない**（#2877）。

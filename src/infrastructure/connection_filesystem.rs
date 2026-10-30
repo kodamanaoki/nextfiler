@@ -44,6 +44,9 @@ use std::time::SystemTime;
 /// 何も変えない繋ぎ直しでも、そのインスタンスを握って実行中のジョブが次のファイルで
 /// `FileSystemRetired` になって途中で落ちるため。ユーザー名と資格情報（匿名なら `None`）が
 /// インスタンスの通信相手と権限を決めるので、この 2 つで「同じ登録か」を判定する。
+///
+/// MEGA はログインのたびに別のセッションになるので、これを使わずログイン名（キー）だけで
+/// 判定する（`MegaConnections::register`、#2885）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct Registration {
     pub username: Option<String>,
