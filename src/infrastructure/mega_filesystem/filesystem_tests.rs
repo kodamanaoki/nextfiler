@@ -328,6 +328,38 @@ fn sc_esid_marks_the_session_expired() {
     assert!(fs.is_session_expired());
 }
 
+/// #2885: 旧セッションで送った `sc` が、再ログインでセッションを切り替えた後に `-15` で返っても、
+/// 切り替え後の FS を失効扱いにしない——印が付くと、接続ホルダーが次の解決で有効な FS を外して
+/// retire し、タブや実行中のジョブが操作できなくなる。
+#[test]
+fn sc_esid_for_the_session_replaced_while_waiting_does_not_mark_the_new_one() {
+    let m = mega();
+    let fs = Arc::new(fs_of(&m).with_poll_interval(Duration::ZERO));
+    list(&fs, "/");
+    let switching = fs.clone();
+    m.sc.lock().unwrap().before_respond = Some(Arc::new(move || {
+        let mut renewed = session();
+        renewed.sid = crate::infrastructure::mega_filesystem::crypto::b64_encode(&[0x5Au8; 43]);
+        switching.adopt_session(renewed);
+    }));
+    m.push_sc("-15");
+    let mut sink = VecSink::default();
+    assert!(matches!(
+        fs.list_directory(Path::new("/"), &mut sink, None),
+        Err(AppError::Unauthorized)
+    ));
+    assert!(
+        !fs.is_session_expired(),
+        "旧セッションの失効が、切り替えた後のセッションへ写った"
+    );
+    // 切り替えた後の失効は、これまでどおり印を付ける。
+    m.sc.lock().unwrap().before_respond = None;
+    m.push_sc("-15");
+    let mut sink = VecSink::default();
+    assert!(fs.list_directory(Path::new("/"), &mut sink, None).is_err());
+    assert!(fs.is_session_expired());
+}
+
 /// `sc` の応答を待つ間に自分の操作がツリーへ書き込まれたら、続けてもう 1 回引く。待っていた応答は
 /// 操作より前の状態（ここでは他クライアントの古い移動が `docs`(B) をルートへ戻す）なので、そのまま
 /// 返すと操作が巻き戻って見える。操作のエコーが載る次の応答まで取り込む。
