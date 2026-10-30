@@ -1,85 +1,85 @@
-# リリース手順書
+# Release Procedure
 
-NextFiler のリリースフローを記述したドキュメントです。
+A document describing the NextFiler release flow.
 
 ---
 
-## 1. バージョン番号の管理方針
+## 1. Version numbering policy
 
-バージョン番号は [Cargo.toml](../../../Cargo.toml) の `version` フィールドで一元管理します。
+The version number is managed in one place, the `version` field of [Cargo.toml](../../../Cargo.toml).
 
 ```toml
 [package]
 version = "1.2.3"
 ```
 
-バージョン番号は [Semantic Versioning](https://semver.org/lang/ja/) に従います。
+Version numbers follow [Semantic Versioning](https://semver.org/).
 
-| 種別 | 変更内容 | 例 |
+| Kind | Change | Example |
 |------|----------|----|
-| MAJOR | 破壊的変更・互換性のない API 変更 | `1.0.0` → `2.0.0` |
-| MINOR | 後方互換のある機能追加 | `1.0.0` → `1.1.0` |
-| PATCH | 後方互換のあるバグ修正 | `1.0.0` → `1.0.1` |
+| MAJOR | Breaking changes, API changes that are not compatible | `1.0.0` → `2.0.0` |
+| MINOR | Backward-compatible feature additions | `1.0.0` → `1.1.0` |
+| PATCH | Backward-compatible bug fixes | `1.0.0` → `1.0.1` |
 
-> **更新チェックとの関係（#803）**
-> 公開したリリースは、利用者のアプリが起動時に
-> `https://api.github.com/repos/kodamanaoki/nextfiler/releases/latest` を見て検知し、
-> 新版ならトーストでリリースページへ誘導します。判定は `Cargo.toml` の `version` と
-> リリースタグの `major.minor.patch` 比較です。したがって:
+> **Relationship to the update check (#803)**
+> The user's application detects a published release at startup by looking at
+> `https://api.github.com/repos/kodamanaoki/nextfiler/releases/latest`, and if it is a newer version,
+> guides the user to the release page with a toast. The decision compares the `version` in `Cargo.toml` with the
+> `major.minor.patch` of the release tag. Therefore:
 >
-> - タグは `v1.2.3` 形式にし、`Cargo.toml` の `version` と一致させること
->   （不一致だと自分自身を新版として通知しかねません）。
-> - **`MAJOR.MINOR.PATCH` の 3 要素がそろっていないタグ（`v1` / `v1.2`）は通知されません。**
->   欠けた要素を 0 とみなして通知すると、タグ付けミスのたびに利用者を誤ったリリースへ
->   誘導してしまうため、比較側で拒否しています。
-> - **プレリリースタグ（`v1.2.3-rc.1` のように `-` を含むもの）は通知されません**。
->   `/releases/latest` が prerelease を返さないことに加え、比較側でも弾いています。
-> - draft のままでは通知されません（公開して初めて `/releases/latest` に載ります）。
+> - Use the `v1.2.3` form for tags, and make it match the `version` in `Cargo.toml`
+>   (a mismatch could make the app announce itself as a newer version).
+> - **A tag that does not have all three components `MAJOR.MINOR.PATCH` (`v1` / `v1.2`) is not announced.**
+>   If a missing component were treated as 0 and announced, every tagging mistake would
+>   guide users to the wrong release, so the comparison side rejects it.
+> - **A prerelease tag (one that contains a `-`, such as `v1.2.3-rc.1`) is not announced.**
+>   In addition to `/releases/latest` not returning prereleases, the comparison side rejects them too.
+> - A release that is still a draft is not announced (it appears in `/releases/latest` only once published).
 >
-> 通信先・タイミング・オプトアウト設定は
-> [設定・構成 詳細仕様 1.4](../specs/operations/configuration.md#14-更新チェックupdate_check) を参照。
+> For the destination, the timing, and the opt-out setting, see
+> [Settings and Configuration Detailed Specification 1.4](../specs/operations/configuration.md) (section 1.4, update check).
 
 ---
 
-## 2. 通常リリース手順
+## 2. Normal release procedure
 
-### ステップ 1: 事前確認
+### Step 1: Pre-checks
 
-リリース前に `main` ブランチの CI がすべてパスしていることを確認します。
+Before releasing, confirm that all CI on the `main` branch passes.
 
 ```
 https://github.com/kodamanaoki/nextfiler/actions
 ```
 
-### ステップ 2: `Cargo.toml` のバージョン更新
+### Step 2: Update the version in `Cargo.toml`
 
-`main` ブランチに対して PR を作成し、`Cargo.toml` のバージョンを更新します。
+Create a PR against the `main` branch and update the version in `Cargo.toml`.
 
 ```toml
-# 変更前
+# before
 version = "0.1.0"
 
-# 変更後（例: マイナーリリース）
+# after (example: a minor release)
 version = "0.2.0"
 ```
 
-> **注意:** `Cargo.toml` を変更すると `Cargo.lock` も自動更新されます。両ファイルをコミットに含めてください。
+> **Note:** Changing `Cargo.toml` also updates `Cargo.lock` automatically. Include both files in the commit.
 
-### ステップ 3: CHANGELOG の更新
+### Step 3: Update the CHANGELOG
 
-`CHANGELOG.md`（存在する場合）に今回のリリース内容を追記します。記載項目の目安:
+Add the contents of this release to `CHANGELOG.md` (if it exists). A guide to what to include:
 
-- 追加した機能
-- 修正したバグ
-- 破壊的変更（MAJOR バージョンアップ時）
+- Features added
+- Bugs fixed
+- Breaking changes (for a MAJOR version bump)
 
-### ステップ 4: `main` へのマージ
+### Step 4: Merge into `main`
 
-バージョン更新 PR をレビュー後に `main` ブランチへマージします。
+After review, merge the version-update PR into the `main` branch.
 
-### ステップ 5: タグの作成・プッシュ
+### Step 5: Create and push the tag
 
-`main` ブランチがリリース対象のコミットにいる状態で、`v` プレフィックス付きのタグを作成してプッシュします。
+With the `main` branch at the commit to be released, create a tag with the `v` prefix and push it.
 
 ```bash
 git checkout main
@@ -88,74 +88,74 @@ git tag v0.2.0
 git push origin v0.2.0
 ```
 
-タグのプッシュが GitHub Actions のリリースワークフローを自動的にトリガーします。
+Pushing the tag automatically triggers the GitHub Actions release workflow.
 
 ---
 
-## 3. GitHub Actions リリースビルドのフロー
+## 3. Flow of the GitHub Actions release build
 
-`v*` 形式のタグがプッシュされると [.github/workflows/release.yml](../../../.github/workflows/release.yml) が起動します。
+When a tag of the form `v*` is pushed, [.github/workflows/release.yml](../../../.github/workflows/release.yml) starts.
 
 ```
-タグプッシュ (v*)
+Tag push (v*)
     ↓
 [release.yml]
     ↓
-windows-latest ランナーで cargo build --release 実行
+Run cargo build --release on a windows-latest runner
     ↓
-target/release/nextfiler.exe と gen_third_party_licenses.exe を生成
-（gen_app_icon.exe も作られるが、開発時に .ico を作り直す道具で配布物には入らない）
+Produce target/release/nextfiler.exe and gen_third_party_licenses.exe
+(gen_app_icon.exe is also built, but it is a tool for regenerating the .ico during development and is not part of the distribution)
     ↓
 packaging/package_release.ps1
-  ├ nextfiler.exe の import 表を検査（C ランタイムが動的リンクなら失敗）
-  ├ packaging/contents.txt のとおりに詰める
-  ├ gen_third_party_licenses で THIRD-PARTY-LICENSES.md を生成
-  └ zip の中身を列挙して検査（開発者向けが混ざっていれば失敗）
+  ├ Inspect the import table of nextfiler.exe (fail if the C runtime is dynamically linked)
+  ├ Pack as listed in packaging/contents.txt
+  ├ Generate THIRD-PARTY-LICENSES.md with gen_third_party_licenses
+  └ List and inspect the contents of the zip (fail if developer-only files are mixed in)
     ↓
-GitHub Releases に nextfiler-<タグ>-x64.zip と nextfiler.exe を添付
+Attach nextfiler-<tag>-x64.zip and nextfiler.exe to GitHub Releases
 ```
 
-ビルドの進捗・結果は Actions タブで確認できます。
+You can check the progress and result of the build on the Actions tab.
 
-### C ランタイムの静的リンク（#2824）
+### Static linking of the C runtime (#2824)
 
-[.cargo/config.toml](../../../.cargo/config.toml) で `-C target-feature=+crt-static` を指定し、
-MSVC の C ランタイムを exe へ静的リンクしています。そのため配る exe は `VCRUNTIME140.dll` /
-`api-ms-win-crt-*.dll` を import せず、利用者に Visual C++ 再頒布可能パッケージを求めません
-（[利用者向けの要件](../../user/installation.md)の「追加のランタイム：不要」はこれが前提）。
+[.cargo/config.toml](../../../.cargo/config.toml) specifies `-C target-feature=+crt-static`,
+statically linking the MSVC C runtime into the exe. As a result, the distributed exe does not import `VCRUNTIME140.dll` /
+`api-ms-win-crt-*.dll` and does not ask users to install the Visual C++ Redistributable
+(the "Additional runtime: not required" in the [requirements for users](../../user/installation.md) presupposes this).
 
-- 設定はデバッグビルドとテストにも効きます。外れていないことは `tests/crt_static_test.rs`
-  （デバッグ版の `nextfiler.exe` とテスト自身の exe）と梱包スクリプト（配る exe）で検査します。
-- 環境変数 `RUSTFLAGS` / `CARGO_ENCODED_RUSTFLAGS` を設定すると、`.cargo/config.toml` の
-  rustflags は足されずに**丸ごと無視されます**。ローカルでそれらを使ってリリースビルドすると、
-  梱包の検査で止まります。また `.cargo/config.toml` の `[target.…] rustflags` は
-  `[build] rustflags` より優先されるため、ユーザー単位の設定に書いた `[build] rustflags` は効きません。
+- The setting also applies to debug builds and tests. That it has not come off is checked by `tests/crt_static_test.rs`
+  (the debug `nextfiler.exe` and the test's own exe) and by the packaging script (the exe that is distributed).
+- If you set the environment variable `RUSTFLAGS` / `CARGO_ENCODED_RUSTFLAGS`, the rustflags of
+  `.cargo/config.toml` are not added to them but **ignored entirely**. If you make a release build locally with those set,
+  it stops at the packaging check. Also, `[target.…] rustflags` in `.cargo/config.toml` takes precedence over
+  `[build] rustflags`, so a `[build] rustflags` written in a per-user config has no effect.
 
-### 配布物の中身（#1513）
+### Contents of the distribution (#1513)
 
-zip は直下に `nextfiler-<タグ>-x64/` フォルダーが 1 つあり、その中に下の同梱物を詰めます
-（梱包スクリプトが、zip 内のすべてのパスがこのフォルダーの下にあることを検査します）。
+The zip has exactly one `nextfiler-<tag>-x64/` folder at the top level, and the bundled items below are packed into it
+(the packaging script checks that every path in the zip is under this folder).
 
-| 同梱物（`nextfiler-<タグ>-x64/` の中） | もと |
+| Bundled item (inside `nextfiler-<tag>-x64/`) | Source |
 | --- | --- |
 | `nextfiler.exe` | `target/release/nextfiler.exe` |
 | `README.md` | [packaging/README.dist.md](../../../packaging/README.dist.md) |
-| `config.toml.example` | リポジトリ直下 |
-| `docs/` | `docs/user/` の中身 |
-| `LICENSE` | リポジトリ直下 |
-| `THIRD-PARTY-NOTICES.md` | リポジトリ直下（独自条項を持つものと全文掲載が要るもの） |
-| `THIRD-PARTY-LICENSES.md` | リリース時に生成（クレートごとの著作権表示） |
+| `config.toml.example` | The repository root |
+| `docs/` | The contents of `docs/user/` |
+| `LICENSE` | The repository root |
+| `THIRD-PARTY-NOTICES.md` | The repository root (items with their own terms and items that require the full text to be reproduced) |
+| `THIRD-PARTY-LICENSES.md` | Generated at release time (the copyright notice of each crate) |
 
-一覧の出どころは [packaging/contents.txt](../../../packaging/contents.txt) の 1 枚だけで、
-梱包スクリプトと `tests/release_package_test.rs` の両方がそれを読みます。**同梱物を
-変えるときはそのファイルを直す**——スクリプト側に名前を足しても検査が追随しません。
+The list has a single source, [packaging/contents.txt](../../../packaging/contents.txt),
+and both the packaging script and `tests/release_package_test.rs` read it. **When you change
+the bundled items, fix that file** — adding a name on the script side is not followed by the checks.
 
-`THIRD-PARTY-LICENSES.md` はコミットせずリリースのたびに生成します（約 400 KB あり、
-依存を上げるたびに全面が書き換わるため）。生成が壊れていないことは
-`tests/third_party_licenses_test.rs` が PR のたびに測ります——**材料（各クレートのソースに
-置かれたライセンスファイル）が揃っているか**を見るので、リリースを待たずに落ちます。
+`THIRD-PARTY-LICENSES.md` is not committed and is generated at every release (it is about 400 KB, and
+the whole file is rewritten every time dependencies are bumped). That the generation is not broken is
+measured on every PR by `tests/third_party_licenses_test.rs` — it looks at **whether the materials (the license files
+placed in the source of each crate) are all there**, so it fails without waiting for a release.
 
-ローカルでも同じ zip を作れます。タグは要りません。
+You can also build the same zip locally. A tag is not needed.
 
 ```powershell
 cargo build --release
@@ -164,31 +164,30 @@ pwsh packaging/package_release.ps1
 
 ---
 
-## 4. 成果物の確認方法
+## 4. How to check the artifacts
 
-### GitHub Releases から確認する
+### Check from GitHub Releases
 
-1. リポジトリの **Releases** ページを開く
-2. 対象バージョンのリリースを選択
-3. **Assets** セクションに `nextfiler-<タグ>-x64.zip` と `nextfiler.exe` が表示されていることを確認
-4. zip をダウンロードして展開し、`nextfiler.exe` が起動することと、同梱の
-   `config.toml.example` を `config.toml` へコピーすると設定が読まれることを確認する
+1. Open the **Releases** page of the repository
+2. Select the release of the target version
+3. Confirm that `nextfiler-<tag>-x64.zip` and `nextfiler.exe` are shown in the **Assets** section
+4. Download and extract the zip, and confirm that `nextfiler.exe` starts and that copying the bundled
+   `config.toml.example` to `config.toml` makes the settings get read
 
-`nextfiler.exe` 単体を併記しているのは、既に使っている利用者が実行ファイルだけを
-差し替える運用（[インストールと起動](../../user/installation.md#replacing-with-a-newer-version)）を
-壊さないためです。
+`nextfiler.exe` is listed on its own so as not to break the practice in which users who already use the app
+replace only the executable ([Installation and launch](../../user/installation.md#replacing-with-a-newer-version)).
 
-### Actions のログから確認する
+### Check from the Actions log
 
-リリースワークフロー（`.github/workflows/release.yml`）は中間成果物をアーティファクトとして保存しません（`upload-artifact` を使っていない）。リリースへ添付する前の zip の中身は、Actions タブで該当ワークフローを開き、梱包ステップのログで確認します。ログには zip の中身が 1 行ずつ出ます。
+The release workflow (`.github/workflows/release.yml`) does not save intermediate artifacts as artifacts (it does not use `upload-artifact`). To see the contents of the zip before it is attached to the release, open the relevant workflow on the Actions tab and check the log of the packaging step. The log prints the contents of the zip one line at a time.
 
 ---
 
-## 5. ホットフィックスのリリース手順
+## 5. Hotfix release procedure
 
-本番バグを緊急修正する場合は以下の手順で行います。
+To urgently fix a production bug, follow the steps below.
 
-### ステップ 1: ホットフィックスブランチの作成
+### Step 1: Create a hotfix branch
 
 ```bash
 git checkout main
@@ -196,19 +195,19 @@ git pull
 git checkout -b hotfix/v0.2.1
 ```
 
-### ステップ 2: バグ修正とバージョン更新
+### Step 2: Fix the bug and update the version
 
-バグを修正し、`Cargo.toml` の PATCH バージョンをインクリメントします。
+Fix the bug and increment the PATCH version in `Cargo.toml`.
 
 ```toml
-# 変更前
+# before
 version = "0.2.0"
 
-# 変更後
+# after
 version = "0.2.1"
 ```
 
-### ステップ 3: CI の確認
+### Step 3: Check CI
 
 ```bash
 cargo fmt
@@ -217,11 +216,11 @@ cargo clippy --all-targets -- -D warnings
 cargo test --verbose
 ```
 
-### ステップ 4: `main` へのマージ
+### Step 4: Merge into `main`
 
-PR を作成し、レビュー後に `main` へマージします。
+Create a PR and, after review, merge it into `main`.
 
-### ステップ 5: タグのプッシュ
+### Step 5: Push the tag
 
 ```bash
 git checkout main
@@ -230,30 +229,30 @@ git tag v0.2.1
 git push origin v0.2.1
 ```
 
-通常リリースと同様に GitHub Actions が自動起動し、zip と `nextfiler.exe` が Releases に公開されます。
+As with a normal release, GitHub Actions starts automatically, and the zip and `nextfiler.exe` are published to Releases.
 
 ---
 
-## 6. 手動リリース手順（GitHub Actions が使用できない場合）
+## 6. Manual release procedure (when GitHub Actions is unavailable)
 
-GitHub Actions の使用制限などで自動ビルドが失敗した場合は、以下の手順でローカルからリリースします。
+If the automatic build fails because of GitHub Actions usage limits or the like, release from your local machine with the following steps.
 
-> **前提:** `gh` CLI がインストール済みで `gh auth login` 認証が完了していること。
+> **Prerequisite:** the `gh` CLI is installed and `gh auth login` authentication is complete.
 
-### ステップ 1: ローカルでリリースビルドと梱包を実行
+### Step 1: Run the release build and packaging locally
 
-Windows 環境（PowerShell）でビルドし、ワークフローと同じスクリプトで zip を組みます。
+Build on a Windows environment (PowerShell) and assemble the zip with the same script as the workflow.
 
 ```powershell
 cargo build --release
 pwsh packaging/package_release.ps1 -Version v0.2.0
 ```
 
-成功すると `target\release\nextfiler.exe` と
-`target\release\package\nextfiler-v0.2.0-x64.zip` ができます。`-Version` を省略すると
-`Cargo.toml` の version に `v` を付けたものを使います。
+On success you get `target\release\nextfiler.exe` and
+`target\release\package\nextfiler-v0.2.0-x64.zip`. If you omit `-Version`, it uses
+the version in `Cargo.toml` with `v` prepended.
 
-### ステップ 2: タグが存在しない場合は作成
+### Step 2: Create the tag if it does not exist
 
 ```bash
 git checkout main
@@ -262,46 +261,46 @@ git tag v0.2.0
 git push origin v0.2.0
 ```
 
-タグがすでにプッシュ済みの場合（Actions が途中失敗した場合など）はこのステップを省略します。
+If the tag has already been pushed (for example, when Actions failed partway), skip this step.
 
-### ステップ 3: GitHub Release を作成して成果物をアップロード
+### Step 3: Create the GitHub Release and upload the artifacts
 
 ```bash
 gh release create v0.2.0 \
   target/release/package/nextfiler-v0.2.0-x64.zip \
   target/release/nextfiler.exe \
   --title "v0.2.0" \
-  --notes "リリースノートをここに記載"
+  --notes "Write the release notes here"
 ```
 
-リリースがすでに作成済みでアップロードだけ必要な場合は `upload` を使います。
+If the release has already been created and you only need to upload, use `upload`.
 
 ```bash
 gh release upload v0.2.0 target/release/package/nextfiler-v0.2.0-x64.zip target/release/nextfiler.exe
 ```
 
-### ステップ 4: 成果物の確認
+### Step 4: Check the artifacts
 
 ```bash
 gh release view v0.2.0
 ```
 
-zip と `nextfiler.exe` が Assets に表示されていれば完了です。
+You are done when the zip and `nextfiler.exe` are shown in Assets.
 
 ---
 
-## 7. リリースチェックリスト
+## 7. Release checklist
 
 ```
-[ ] main ブランチの CI がすべてパスしている
-[ ] Cargo.toml のバージョンが正しく更新されている
-[ ] Cargo.lock が Cargo.toml の変更に合わせて更新されている
-[ ] CHANGELOG に今回の変更内容が記載されている
-[ ] バージョン更新 PR が main にマージされている
-[ ] タグが v<バージョン番号> 形式で作成・プッシュされている
-[ ] GitHub Actions の release.yml が正常完了している
-[ ] 梱包ステップのログに出た zip の中身に、開発者向けドキュメントが混ざっていない
-[ ] GitHub Releases に nextfiler-<タグ>-x64.zip と nextfiler.exe が添付されている
-[ ] 展開した zip の nextfiler.exe で動作確認が完了している
-[ ] 同梱の config.toml.example を config.toml へコピーすると設定が読まれる
+[ ] CI on the main branch all passes
+[ ] The version in Cargo.toml has been updated correctly
+[ ] Cargo.lock has been updated to match the change to Cargo.toml
+[ ] The CHANGELOG describes the changes in this release
+[ ] The version-update PR has been merged into main
+[ ] The tag has been created and pushed in the v<version number> form
+[ ] release.yml in GitHub Actions completed normally
+[ ] The contents of the zip shown in the packaging step log contain no developer documents
+[ ] nextfiler-<tag>-x64.zip and nextfiler.exe are attached to GitHub Releases
+[ ] Operation has been confirmed with the nextfiler.exe from the extracted zip
+[ ] Copying the bundled config.toml.example to config.toml makes the settings get read
 ```

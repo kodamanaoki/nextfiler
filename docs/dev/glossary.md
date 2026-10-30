@@ -125,3 +125,4 @@ When a concept is missing, add it here in the same PR that first needs it.
 | 実績 | results | | What a job reports it actually did, item by item, as opposed to what was planned. |
 | 完了通知 | completion notification | `CompletePayload` | The message a job sends to the UI thread when it ends. |
 | 不透明な locator | opaque locator | `is_opaque_sharing_location` | A location that is kept exactly as given and has no parent or children, such as a sharing link. |
+| 読み口 | reader | `ArchiveSource` | The one object through which the bytes of an archive file are read (`Read + Seek`), shared by browsing, creating and extracting. |

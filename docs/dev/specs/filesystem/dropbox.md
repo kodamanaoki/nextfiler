@@ -452,7 +452,7 @@ POST /files/move_v2   { "from_path": "...", "to_path": "...", "autorename": fals
 - **両方残す**: `resolve_duplicate_name`（`foo.txt` → `foo~1.txt`）を `to_path` の末尾に載せる。
   空き名は宛先フォルダーの列挙で判定。
 
-詳細は [クラウドストレージ provider の追加手順](../../development/cloud_storage_providers.md#同一アカウント内-copymove-の衝突解決)。
+詳細は [クラウドストレージ provider の追加手順](../../development/cloud_storage_providers.md#conflict-resolution-for-copymove-within-the-same-account)。
 
 ### 5.5 ローカル ↔ Dropbox 間の操作
 

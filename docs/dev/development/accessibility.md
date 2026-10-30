@@ -1,343 +1,334 @@
-# アクセシビリティ（支援技術への公開）
+# Accessibility (Exposure to Assistive Technology)
 
-スクリーンリーダー（ナレーター / NVDA）が NextFiler の中身を読めるようにするための仕組み。
-**ファイル一覧・フォルダーツリーの行**（#802 / #1223）と**自前描画バーの項目**（#1222）、
-**自前ポップアップメニューの項目**（#853）を要素として公開し、各コントロールに名前を付けている。
+The mechanism that lets screen readers (Narrator / NVDA) read the contents of NextFiler.
+It exposes **the rows of the file list and the folder tree** (#802 / #1223), **the items of the owner-drawn bars** (#1222), and
+**the items of the owner-drawn popup menu** (#853) as elements, and gives each control a name.
 
-公開の経路は 2 つあり、`WM_GETOBJECT` の object id で分かれる。
+There are two exposure routes, distinguished by the object id of `WM_GETOBJECT`.
 
-| object id | 実装 | 対象 |
+| object id | Implementation | Target |
 | --- | --- | --- |
-| `OBJID_CLIENT` | MSAA（`IAccessible`） | 一覧・ツリーの行、バー 4 本の項目、詳細ペインのタブとタグ（#2612）、自前ポップアップメニューの項目（#853） |
-| `UiaRootObjectId` | UI Automation ネイティブプロバイダー | 一覧・ツリー（行・列セル・列ヘッダー） |
+| `OBJID_CLIENT` | MSAA (`IAccessible`) | The rows of the list and tree, the items of the four bars, the tabs and tags of the details pane (#2612), and the items of the owner-drawn popup menu (#853) |
+| `UiaRootObjectId` | UI Automation native provider | The list and tree (rows, column cells, column headers) |
 
-両者は**併存**する。バー 4 本・詳細ペイン・ポップアップメニューは MSAA だけを持ち、UIA クライアントからは OS の MSAA-UIA ブリッジ
-越しに見える。
+The two **coexist**. The four bars, the details pane and the popup menu have only MSAA, and UIA clients see them through the OS's MSAA-UIA bridge.
 
-## なぜ独自の対応が要るのか
+## Why dedicated support is needed
 
-NextFiler の主要なコントロールは Win32 の標準コントロールではなく、自前描画の独自ウィンドウ
-クラスである。標準コントロールなら OS が中身（項目・状態）を支援技術へ公開してくれるが、
-独自クラスにはそれが無い。
+NextFiler's main controls are not standard Win32 controls but custom window classes that it draws itself.
+With standard controls, the OS exposes the contents (items and states) to assistive technology; a custom class has no such thing.
 
-| 表示 | 実体 | クラス |
+| Display | What it is | Class |
 | --- | --- | --- |
-| ファイル一覧 / フォルダーツリー | 自前描画・行は子ウィンドウを持たない | `NextFilerItemListView` |
-| コマンドバー | 自前描画・ボタンは子ウィンドウを持たない | `NextFilerCommandBar` |
-| タブバー | 同上 | `NextFilerTabBar` |
-| パンくず | 同上 | `NextFilerBreadcrumbBar` |
-| ドライブバー | 同上（ドロップダウンは自前ポップアップ） | `NextFilerDriveBar` |
-| フォルダーバー（#1431） | 同上 | `NextFilerFolderBar` |
-| 詳細ペイン（プレビューホストの［詳細］タブ） | 同上（タブ帯・タグのチップを自前描画） | `NextFilerPreviewHost` |
-| ポップアップメニュー（#853） | 自前描画・項目は子ウィンドウを持たない。`WS_EX_NOACTIVATE` | `NextFilerPopupMenu` |
-| ホームビュー（#681） | 自前描画のカード。`WM_GETOBJECT` を持たず、カードは公開していない（ウィンドウ名だけ `set_accessible_name`） | `NextFilerHomeView` |
-| アドレスバー | 標準 `COMBOBOX` | — |
-| ステータスバー | 標準 `msctls_statusbar32` | — |
-| ダイアログ | 標準 `BUTTON` / `EDIT` / `STATIC` / `SysListView32` | — |
+| File list / folder tree | Owner-drawn; rows have no child windows | `NextFilerItemListView` |
+| Command bar | Owner-drawn; buttons have no child windows | `NextFilerCommandBar` |
+| Tab bar | Same as above | `NextFilerTabBar` |
+| Breadcrumbs | Same as above | `NextFilerBreadcrumbBar` |
+| Drive bar | Same as above (the dropdown is an owner-drawn popup) | `NextFilerDriveBar` |
+| Folder bar (#1431) | Same as above | `NextFilerFolderBar` |
+| Details pane (the [Details] tab of the preview host) | Same as above (the tab strip and tag chips are owner-drawn) | `NextFilerPreviewHost` |
+| Popup menu (#853) | Owner-drawn; items have no child windows. `WS_EX_NOACTIVATE` | `NextFilerPopupMenu` |
+| Home view (#681) | Owner-drawn cards. It has no `WM_GETOBJECT` and does not expose the cards (only the window name, via `set_accessible_name`) | `NextFilerHomeView` |
+| Address bar | Standard `COMBOBOX` | — |
+| Status bar | Standard `msctls_statusbar32` | — |
+| Dialogs | Standard `BUTTON` / `EDIT` / `STATIC` / `SysListView32` | — |
 
-標準コントロールを使っている箇所（アドレスバー・ステータスバー・ダイアログ）は OS の既定実装で
-中身が公開される。**ダイアログのラベル対応付けも対応不要**で、`ControlBuilder` が
-「STATIC ラベル → 入力欄」の順に生成しているため、MSAA 既定の「直前の兄弟 STATIC を名前にする」
-規則がそのまま成立している。この順序は入力欄の名前を決めているので、崩さないこと。
+Where standard controls are used (the address bar, status bar and dialogs), the contents are exposed by the OS's default implementation.
+**No work is needed for the label association in dialogs either**: `ControlBuilder` generates them in the order
+"STATIC label → input field", so MSAA's default rule of "use the immediately preceding sibling STATIC as the name"
+holds as is. This order decides the name of the input field, so do not break it.
 
-## MSAA と UIA の使い分け
+## MSAA versus UIA
 
-MSAA の `IAccessible` は、子を **整数 ID（child id）** だけで表せる。オブジェクトを 1 つも増やさずに
-行を公開できるので、数万件を全件 materialize せずに描く仮想ビューと噛み合う。#802 で先にこちらを
-実装したのはそのためで、バー 5 本（#1222 の 4 本と、フォルダーバー #1431）と詳細ペイン（#2612）は今もこれだけを持つ。
+MSAA's `IAccessible` can represent a child by an **integer ID (child id)** alone. It can expose rows without adding a single object,
+so it fits a virtual view that draws tens of thousands of items without materializing all of them. That is why #802 implemented this one first, and
+the five bars (the four of #1222, plus the folder bar #1431) and the details pane (#2612) still have only this.
 
-ただし MSAA-UIA ブリッジが運べるのは名前・ロール・状態までで、**選択集合・展開折りたたみ・列と
-いった「パターン」で表される情報は落ちる**。ナレーター / NVDA は UIA クライアントなので、一覧・
-ツリーについては #1223 でネイティブプロバイダーを足した。要素 1 つにつきプロバイダーオブジェクトが
-要るという UIA の前提は、**要求された要素だけをその場で作る**ことで仮想ビューと両立させている
-（下記「UIA ネイティブプロバイダー」）。
+However, what the MSAA-UIA bridge can carry is only the name, role and state, and **information expressed by "patterns", such as the selection set, expand/collapse and columns,
+is lost**. Narrator / NVDA are UIA clients, so for the list and tree we added a native provider in #1223. UIA's premise that one provider object is needed per element is
+reconciled with the virtual view by **creating only the requested element on the spot**
+(see "UIA native provider" below).
 
-## 実装
+## Implementation
 
-### 行の公開（`item_list_view/accessible.rs`）
+### Exposing rows (`item_list_view/accessible.rs`)
 
-`WM_GETOBJECT`（`OBJID_CLIENT`）に応答して `IAccessible` を返す。
+It returns an `IAccessible` in response to `WM_GETOBJECT` (`OBJID_CLIENT`).
 
-- **child id の規約**: `CHILDID_SELF`（0）がビュー自身。子は **行番号 + 1**。グループ表示（#880）
-  していなければ行番号＝表示順インデックスなので、値は「表示順インデックス + 1」と同じ。
-  変換は `target_of` / `child_id_of` が単一の定義元。
-- **ロール**: コンテナは List / Outline、行は ListItem / OutlineItem（`ViewMode` で決まる）、
-  グループ見出しは `Grouping`。
-- **名前**: `ItemRoles.name`（ファイル名）。グループ見出しは画面に描いているのと同じ
-  「ラベル (件数)」で、描画と同じ `group_header_text` を通す。
-- **説明**: 種類・サイズ・更新日時を連結。区切り文字は i18n（`acc-detail-separator`）。
-- **状態**: 選択 / フォーカス / チェック / 展開・折りたたみ / 画面外 / 非表示。
-  グループ見出しは `FOCUSABLE` と `EXPANDED` / `COLLAPSED` を持ち、**`SELECTABLE` は持たない**
-  （選択集合に入らないので、立てると支援技術が「選べる」と誤解する）。
-- **操作**: `accSelect`（フォーカス・選択の変更。一覧ではチェックも連動、#2231）、`accDoDefaultAction`（Enter 相当の「開く」／
-  グループ見出しは折りたたみ状態の反転）。
+- **Child id convention**: `CHILDID_SELF` (0) is the view itself. A child is **row number + 1**. When not in group view (#880),
+  the row number equals the display-order index, so the value is the same as "display-order index + 1".
+  The conversion has a single definition in `target_of` / `child_id_of`.
+- **Role**: the container is List / Outline, a row is ListItem / OutlineItem (decided by `ViewMode`), and
+  a group header is `Grouping`.
+- **Name**: `ItemRoles.name` (the file name). A group header is the same
+  "label (count)" as drawn on screen, passed through the same `group_header_text` as drawing.
+- **Description**: the kind, size and modification time concatenated. The separator is i18n (`acc-detail-separator`).
+- **State**: selected / focused / checked / expanded or collapsed / offscreen / invisible.
+  A group header has `FOCUSABLE` and `EXPANDED` / `COLLAPSED`, and **does not have `SELECTABLE`**
+  (it is not in the selection set, so setting it would make assistive technology misunderstand that it "can be selected").
+- **Operations**: `accSelect` (changing the focus and selection; in the list the check follows too, #2231) and `accDoDefaultAction` (the "open" equivalent to Enter /
+  for a group header, toggling the collapsed state).
 
-**グループ見出しは行の兄弟**（#1292）。MSAA の単純要素（child id で表す子）は自分の子を持てないので、
-見出しを「配下の行を含むコンテナ」にはできない。見出しは行と同じ並びに交ざる。UIA 側も同じ形にして
-ある（同じビューの同じ見出しが支援技術ごとに別の構造で見えないようにする）。
+**A group header is a sibling of the rows** (#1292). A simple MSAA element (a child represented by a child id) cannot have children of its own, so
+a header cannot be made a "container that contains the rows under it". The header is interleaved in the same sequence as the rows. The UIA side is also made the same shape
+(so that the same header in the same view does not look like a different structure depending on the assistive technology).
 
-公開する COM オブジェクトは **HWND だけ**を持ち、呼ばれるたびに `GWLP_USERDATA` から
-`ViewState` を読み直す。`WM_DESTROY` が `ViewState` を解放して `GWLP_USERDATA` を 0 にするため、
-ビュー破棄後に生き残ったオブジェクトへの呼び出しは `E_FAIL` を返せばよく、**ビューの寿命を
-COM 参照カウントに縛られない**。
+The COM object that is exposed holds **only an HWND**, and rereads
+`ViewState` from `GWLP_USERDATA` on every call. `WM_DESTROY` releases `ViewState` and sets `GWLP_USERDATA` to 0, so
+a call to an object that outlived the view only needs to return `E_FAIL`, and **the view's lifetime is not tied to the
+COM reference count**.
 
-### UIA ネイティブプロバイダー（`item_list_view/uia.rs` ＋ `uia/`）
+### UIA native provider (`item_list_view/uia.rs` + `uia/`)
 
-`WM_GETOBJECT`（`UiaRootObjectId`）に応答して `IRawElementProviderSimple` /
-`IRawElementProviderFragment` / `IRawElementProviderFragmentRoot` を返す。公開する木は詳細表示
-（List）だけが表形式になる。
+It returns `IRawElementProviderSimple` / `IRawElementProviderFragment` / `IRawElementProviderFragmentRoot` in response to
+`WM_GETOBJECT` (`UiaRootObjectId`). The tree it exposes is tabular only in details view (List).
 
 ```text
 Root (List / Tree)
-├─ Header            ← 詳細表示のみ
-│  └─ HeaderItem × 列数
-├─ GroupHeader       ← グループ表示中（#880）だけ。行の並びに挟まる
-└─ Row × 件数
-   └─ Cell × 列数     ← 詳細表示のみ
+├─ Header            ← details view only
+│  └─ HeaderItem × number of columns
+├─ GroupHeader       ← only during group view (#880). Interleaved in the sequence of rows
+└─ Row × number of items
+   └─ Cell × number of columns     ← details view only
 ```
 
-| 要素 | コントロール型 | パターン |
+| Element | Control type | Patterns |
 | --- | --- | --- |
-| Root | `List`（ツリーは `Tree`） | Selection / Scroll ＋ Grid・Table（詳細表示のみ） |
-| Header / HeaderItem | `Header` / `HeaderItem` | なし |
+| Root | `List` (`Tree` for the tree) | Selection / Scroll + Grid and Table (details view only) |
+| Header / HeaderItem | `Header` / `HeaderItem` | None |
 | GroupHeader | `Group` | ExpandCollapse / Invoke / ScrollItem |
-| Row | `ListItem`（ツリーは `TreeItem`） | SelectionItem / Invoke / ScrollItem ＋ ExpandCollapse（ツリー）・Toggle（一覧。`..` を除く） |
-| Cell | `Text` | GridItem / TableItem / Value（読み取り専用） |
+| Row | `ListItem` (`TreeItem` for the tree) | SelectionItem / Invoke / ScrollItem + ExpandCollapse (tree) and Toggle (list; excluding `..`) |
+| Cell | `Text` | GridItem / TableItem / Value (read-only) |
 
-- **要素は要求されたぶんだけ作る**。各プロバイダーが持つのは HWND と要素識別子（行番号・列番号）
-  だけで、値は呼ばれるたびに `ViewState` を読み直す。木を保持しないので、30,000 件のフォルダーでも
-  先頭の要素と末尾の要素で 1 要素あたりの費用が変わらない（実測 0.19 ms/要素、末尾行への直接
-  アクセス 2.9 ms）。
-- **世代で古い要素を無効化する**。要素は表示順インデックスと列番号で自分を指すが、その添字が何を
-  指すかは**行の並び**と**列構成**で変わる。生成時の値を焼き込み、呼び出しのたびに突き合わせて
-  食い違えば `UIA_E_ELEMENTNOTAVAILABLE` にする。素通しすると、クライアントが握ったままの要素を
-  操作して**別のファイルを開く**／**別の列の値を読む**。
+- **Elements are created only as many as are requested.** All each provider holds is the HWND and the element identifier (row number, column number),
+  and the values are reread from `ViewState` on every call. The tree is not retained, so even in a folder of 30,000 items
+  the cost per element does not differ between the first and the last element (measured 0.19 ms/element, direct
+  access to the last row 2.9 ms).
+- **Stale elements are invalidated by generation.** An element points to itself by a display-order index and a column number, but what that index
+  points to changes with **the order of rows** and **the column configuration**. The values at creation are baked in and compared on every call, and
+  if they disagree it becomes `UIA_E_ELEMENTNOTAVAILABLE`. If it were passed through, operating an element the client still holds would
+  **open a different file** or **read the value of a different column**.
 
-  | 軸 | 由来 | 動く条件 | 依存する要素 |
+  | Axis | Origin | When it moves | Elements that depend on it |
   | --- | --- | --- | --- |
-  | 行の並び | `SelectionManager::structure_epoch` | 並べ替え・フィルター・差し替え・グループ基準の切替・畳み替え | Row / GroupHeader / Cell |
-  | 列構成 | `column_signature`（`metrics.columns` から導出） | 可視カラムの切替（#836）・「場所」列（#653）の増減・表示モード切替 | Header / HeaderItem / Cell |
+  | Row order | `SelectionManager::structure_epoch` | Sorting, filtering, replacement, switching the group criterion, toggling collapse | Row / GroupHeader / Cell |
+  | Column configuration | `column_signature` (derived from `metrics.columns`) | Switching visible columns (#836), adding or removing the Location column (#653), switching the display mode | Header / HeaderItem / Cell |
 
-  依存しない軸は見ない（列を 1 つ隠しただけで全行が作り直しになるのを避ける）。どの要素がどの軸を
-  見るかは `Element::depends_on` が単一の定義元で、ランタイム ID の作りと突き合わせてテストする。
+  An axis that is not depended on is not looked at (to avoid rebuilding every row just because one column was hidden). Which element looks at which axis is
+  decided by `Element::depends_on`, the single definition, and it is tested against how runtime IDs are built.
 
-  列構成の版数を「変えた側に進めさせる」形にはしない。列を差し替える経路は 7 箇所あり、覚えさせる
-  方式では増えるたびに漏れる。並びの版数と同じく**現在の状態から導出する**。
+  We do not adopt a form in which "the side that changed it advances the column-configuration version". There are seven routes that replace the columns, and
+  a scheme that has people remember them leaks whenever one is added. As with the row-order version, it is **derived from the current state**.
 
-  安定 ID による再解決は採らない——`ItemModel::visible_index_of` は線形走査で、数万件では 1 要素
-  あたり O(n)（走査全体で O(n²)）になるうえ、ツリーモデルは `ItemModel::stable_id` を上書きして
-  いない。
-- **ランタイム ID** は `[UiaAppendRuntimeId, 種別, 世代…, 添字…]`。先頭の予約値を落とすと別
-  ウィンドウの同じ行と衝突する。世代はその要素が依存する軸のぶんだけ混ぜて、指す先が変われば別の
-  要素として扱われるようにする。ルートは自前の ID を持たず、ホストプロバイダー
-  （`UiaHostProviderFromHwnd`）の HWND ベース ID を使う。
-- **列ヘッダーも要素として公開する**。`ITableProvider::GetColumnHeaders` /
-  `ITableItemProvider::GetColumnHeaderItems` はヘッダー**要素そのもの**を返す契約で、ここを空に
-  すると Table パターンを名乗っても支援技術は列に名前を付けられず、「12 KB」がどの列の値か
-  分からないまま読み上げられる。
-- **グループ見出しは配下の行を含まない**（#1292）。UIA の一般的なグループ表現は
-  `List → Group → ListItem` の入れ子だが、このビューの見出しは幾何・入力の両方で「行の一種」
-  でしかなく（#880: 折りたたみは可視 index から項目を落とす射影で、見出しは `Layouter` だけが
-  知る追加行）、入れ子にすると Row の親が「先頭の `..` は Root・それ以外は見出し」と動的に変わる。
-  MSAA 側は単純要素が子を持てないので**そもそも入れ子にできない**——両者で木の形を変えると、
-  同じ見出しが支援技術ごとに別の構造で見えることになる。
-- **行の補足情報（種類・サイズ・更新日時）は、セルの無いモードでだけ** `FullDescription` に載せる。
-  詳細表示では同じ値がセルとしても並ぶので、載せると二重に読み上げられる。
-- **操作は利用者の操作と同じ経路へ流す**。展開はキー操作と同じ `input::on_tree_toggle`（子が未
-  ロードなら遅延ロードが要るため、可視状態だけを変える `expand_node` では中身が空のまま開く）、
-  実行は Enter と同じ `ILVN_ITEM_ACTIVATED`、チェックは `ItemListController::on_toggle_check`、
-  選択（MSAA の `accSelect` も同じ）はクリックと同じ規約でチェックを連動させる
-  `ItemListController::on_accessible_select`（#2231。対応表は listview.md「支援技術からの選択」）。
-  支援技術専用の実行経路は持たない。とくにチェックは、`SelectionManager` を直接触ると
-  `..`（親フォルダー）の保護規約（`controller::is_protected`）を迂回して、支援技術からだけ
-  親フォルダーを操作対象にできてしまう。
-- **公開した契約と操作を食い違わせない**。ツリーはルートの `CanSelectMultiple` が偽なので、他の
-  ノードが選ばれている状態の `AddToSelection` は `UIA_E_INVALIDOPERATION` で断る（結果が単独選択に
-  一致する場合だけ受理する）。素通しすると、単一選択と言いながら `GetSelection` が 2 件返す。
-- **スレッド**: UIA は既定でワーカースレッドからプロバイダーを呼ぶ。`ViewState` は UI スレッド単一・
-  非再入なので、`ProviderOptions_UseComThreading` を立てて COM のアパートメント（UI スレッドの
-  STA）へ寄せてもらう。これを落とすとデータ競合になる。
-- **「該当なし」は失敗 HRESULT で返す**。UIA の規約では「そのパターンは持たない」「その方向に要素は
-  無い」は本来 S_OK ＋ 出力 NULL だが、windows-rs 0.62.2 の `#[implement]` は戻り値が `Result<I>` で
-  NULL を表現できず、`Err` のとき**出力へ何も書かずに**その HRESULT を返す。ここでコード 0 の
-  `Error::empty()` を返すと「S_OK なのに出力が未初期化」になり、[out] は呼び出し元が初期化しない
-  前提の COM 規約に反する（呼び出し元がごみポインタを COM インターフェースとして使い得る）。
-  代わりに `E_NOTIMPL` を返す——失敗時に [out] を読むことは規約で禁じられているので安全側に倒れ、
-  UIAutomationCore から見た結果は S_OK ＋ NULL と同じになる（実測で確認）。
+  We do not adopt re-resolution by stable ID — `ItemModel::visible_index_of` is a linear scan, so for tens of thousands of items it costs O(n) per element
+  (O(n²) over a whole walk), and the tree model does not override
+  `ItemModel::stable_id`.
+- The **runtime ID** is `[UiaAppendRuntimeId, kind, generation…, index…]`. If the leading reserved value is dropped, it collides with the same row in another
+  window. The generations are mixed in only for the axes the element depends on, so that if what it points to changes it is treated as a different
+  element. The root has no ID of its own and uses the HWND-based ID of the host provider
+  (`UiaHostProviderFromHwnd`).
+- **Column headers are also exposed as elements.** `ITableProvider::GetColumnHeaders` /
+  `ITableItemProvider::GetColumnHeaderItems` have a contract to return **the header elements themselves**, and if these are left empty,
+  even though it claims the Table pattern, assistive technology cannot give names to columns, and "12 KB" is read aloud without saying
+  which column the value belongs to.
+- **A group header does not contain the rows under it** (#1292). The general UIA representation of groups is the nesting
+  `List → Group → ListItem`, but in this view a header is, in both geometry and input, merely "a kind of row"
+  (#880: collapsing is a projection that drops items from the visible index, and a header is an additional row known only to `Layouter`), and
+  if nested, a Row's parent would change dynamically as "the leading `..` is Root, and any other is a header".
+  On the MSAA side a simple element cannot have children, so it **cannot be nested at all** — if the shape of the tree differed between the two,
+  the same header would look like a different structure depending on the assistive technology.
+- **Supplementary information for a row (kind, size, modification time) goes into `FullDescription` only in modes without cells.**
+  In details view the same values are also lined up as cells, so including it would make them be read aloud twice.
+- **Operations are routed to the same route as the user's operations.** Expand goes through the same `input::on_tree_toggle` as the key operation (if the children are not
+  loaded yet, lazy loading is needed, and `expand_node`, which changes only the visible state, would open with the contents empty),
+  execute goes through the same `ILVN_ITEM_ACTIVATED` as Enter, check goes through `ItemListController::on_toggle_check`, and
+  selection (MSAA's `accSelect` too) goes through `ItemListController::on_accessible_select`, which makes the check follow by the same convention as a click
+  (#2231; for the correspondence table, see "Selection from assistive technology" in listview.md).
+  There is no execution route dedicated to assistive technology. In particular for checks, touching `SelectionManager` directly would bypass
+  the protection convention for `..` (the parent folder) (`controller::is_protected`) and would make it possible to operate on the parent folder
+  from assistive technology alone.
+- **Do not let the exposed contract and the operations disagree.** The tree's root has `CanSelectMultiple` false, so `AddToSelection` while
+  another node is selected is refused with `UIA_E_INVALIDOPERATION` (it is accepted only when the result
+  matches a single selection). If it were passed through, `GetSelection` would return two items while claiming single selection.
+- **Threads**: UIA by default calls providers from a worker thread. `ViewState` is UI-thread-only and
+  non-reentrant, so we set `ProviderOptions_UseComThreading` and have the calls moved to the COM apartment (the UI thread's
+  STA). If this is dropped, it becomes a data race.
+- **"Not applicable" is returned as a failure HRESULT.** By the UIA convention, "does not have that pattern" and "there is no element in that direction"
+  should properly be S_OK + output NULL, but windows-rs 0.62.2's `#[implement]` has a return value of `Result<I>`, which cannot
+  express NULL, and on `Err` it returns that HRESULT **without writing anything to the output**. If we returned an
+  `Error::empty()` with code 0 here, it would become "S_OK but the output is uninitialized", which violates the COM convention that assumes the caller does not initialize [out]
+  (the caller could use a garbage pointer as a COM interface).
+  Instead we return `E_NOTIMPL` — reading [out] on failure is forbidden by the convention, so this errs on the safe side, and the result as seen from
+  UIAutomationCore is the same as S_OK + NULL (confirmed by measurement).
 
-### バーの項目の公開（`accessibility/bar.rs` ＋ 各バーの `accessible.rs`）
+### Exposing the items of the bars (`accessibility/bar.rs` + each bar's `accessible.rs`)
 
-コマンドバー・タブバー・パンくず・ドライブバー・フォルダーバー、詳細ペイン、自前ポップアップメニューも、行と同じく
-`WM_GETOBJECT` に応答して項目を child id で公開する。技術はどれも同じなので、COM の作法・child id の規約・WinEvent の送出は
-`accessibility/bar.rs` が持ち、各バーの `accessible.rs` は「今どんな項目が、どんな状態で
-並んでいるか」を `BarSnapshot` として数え上げるだけにしてある。
+The command bar, tab bar, breadcrumbs, drive bar, folder bar, details pane and owner-drawn popup menu also respond to
+`WM_GETOBJECT` and expose their items by child id, like the rows. The technique is the same for all of them, so the COM manners, the child id convention and the sending of WinEvents are held in
+`accessibility/bar.rs`, and each bar's `accessible.rs` only counts up "what items are lined up now and in what state" as a
+`BarSnapshot`.
 
-| バー | コンテナ | 項目 | 既定アクション |
+| Bar | Container | Items | Default action |
 | --- | --- | --- | --- |
-| コマンドバー | `TOOLBAR` | `PUSHBUTTON`（「…」は `BUTTONDROPDOWN`） | 押す |
-| タブバー | `PAGETABLIST` | `PAGETAB` | 切り替える |
-| パンくず | `TOOLBAR` | セグメントは `PUSHBUTTON`、シェブロンは `BUTTONMENU`（`HASPOPUP`, #825） | 移動する / 展開する |
-| ドライブバー | `COMBOBOX`（`HASPOPUP`） | `LISTITEM` | 移動する |
-| フォルダーバー（#1431） | `TOOLBAR` | 登録フォルダーは `PUSHBUTTON`、末尾の「»」は `BUTTONMENU`（`HASPOPUP`） | 移動する / 展開する |
-| 詳細ペイン（#2612） | `PANE` | タブは `PAGETAB`、タグのチップ・「×」・「＋」は `PUSHBUTTON` | 切り替える / 開く / 押す |
-| ポップアップメニュー（#853） | `MENUPOPUP` | `MENUITEM`（区切りは `SEPARATOR`、サブメニューを持つ項目は `HASPOPUP`、チェック付きは `CHECKED`） | 押す / 展開する（サブメニューを持つ項目） |
+| Command bar | `TOOLBAR` | `PUSHBUTTON` ("…" is `BUTTONDROPDOWN`) | Press |
+| Tab bar | `PAGETABLIST` | `PAGETAB` | Switch |
+| Breadcrumbs | `TOOLBAR` | A segment is `PUSHBUTTON`, a chevron is `BUTTONMENU` (`HASPOPUP`, #825) | Navigate / expand |
+| Drive bar | `COMBOBOX` (`HASPOPUP`) | `LISTITEM` | Navigate |
+| Folder bar (#1431) | `TOOLBAR` | A bookmark is `PUSHBUTTON`, the trailing "»" is `BUTTONMENU` (`HASPOPUP`) | Navigate / expand |
+| Details pane (#2612) | `PANE` | A tab is `PAGETAB`; tag chips, "×" and "+" are `PUSHBUTTON` | Switch / open / press |
+| Popup menu (#853) | `MENUPOPUP` | `MENUITEM` (a separator is `SEPARATOR`, an item with a submenu is `HASPOPUP`, a checked one is `CHECKED`) | Press / expand (items with a submenu) |
 
-実行は既存の経路（`WM_COMMAND(IDM_*)` / `AppMessage::TabSelected` /
+Execution is just routed to the existing routes (`WM_COMMAND(IDM_*)` / `AppMessage::TabSelected` /
 `AppMessage::BreadcrumbSegmentClicked` / `AppMessage::BreadcrumbFlyoutRequested` /
 `AppMessage::FolderBarActivated` /
-`WM_COMMAND(id, CBN_SELCHANGE)`）へ流すだけで、支援技術専用の実行経路は持たない。
+`WM_COMMAND(id, CBN_SELCHANGE)`), and there is no execution route dedicated to assistive technology.
 
-行と違ってバーの項目は多くて 20 個程度なので、`ViewState` を直接読む代わりに**呼び出しごとに
-スナップショットを作る**。COM オブジェクトへ状態の借用を渡さずに済むぶん、再入で借用が競合する
-余地が消える。
+Unlike rows, the items of a bar number about 20 at most, so instead of reading `ViewState` directly **a snapshot is made on every call**.
+Since no borrow of state is handed to the COM object, the room for borrows to conflict on reentry disappears.
 
-**画面に出ていない項目も並べる**のが要点で、意味は 2 通りある。
+**Items that are not shown on screen are also listed**, which is the key point, and it means two things.
 
-- 幅不足で落ちたコマンドバーのボタンは `OFFSCREEN` ＋ `UNAVAILABLE`。「…」のオーバーフロー
-  メニューに載るのは実効構成の `overflow` 列で、落ちた主ボタンはそこに含まれない
-  ＝**どこからも実行できない**ため、アクションも報告しない。
-- 入りきらず「»」へ回ったフォルダーバーの登録フォルダーも `OFFSCREEN`（実行は登録の index で送るので開ける。「»」は溢れがあるときだけ有効）。
-- 溢れて省略されたパンくずの祖先と、閉じたドロップダウンの中のドライブは `OFFSCREEN` のみ。
-  移動は絶対インデックスで送るので**画面に出ていなくても実行できる**。ここを落とすと「画面が
-  狭いときだけ祖先へ戻れない」という支援技術側の制約になる。
-- **同じ帯でも要素ごとに分かれる**。パンくずのシェブロン（#825）は矩形からフライアウトを開く位置を
-  起こすので、畳まれた祖先のシェブロンは `OFFSCREEN` ＋ `UNAVAILABLE` でアクションも報告しない
-  （祖先そのものはセグメント項目から移動できる）。可否が帯の幅で動くぶん、`BarSignature.states` に
-  可否列を入れて `EVENT_OBJECT_STATECHANGE` を出す必要がある。
+- A command bar button that was dropped for lack of width is `OFFSCREEN` + `UNAVAILABLE`. What goes on the "…" overflow
+  menu is the `overflow` column of the effective configuration, and a dropped main button is not included there
+  = **it cannot be executed from anywhere**, so no action is reported either.
+- A bookmark on the folder bar that did not fit and went to "»" is also `OFFSCREEN` (execution is sent by the bookmark's index, so it can be opened. "»" is enabled only when there is overflow).
+- A breadcrumb ancestor that was omitted due to overflow, and a drive inside a closed dropdown, are `OFFSCREEN` only.
+  Navigation is sent by absolute index, so **it can be executed even when it is not shown on screen**. If this is dropped, it becomes a limitation for assistive technology of
+  "you cannot go back to an ancestor only when the screen is narrow".
+- **Even in the same strip it splits by element.** A breadcrumb chevron (#825) derives the position at which to open the flyout from its rectangle, so
+  the chevron of a collapsed ancestor is `OFFSCREEN` + `UNAVAILABLE` and reports no action
+  (the ancestor itself can be navigated to from the segment item). Availability moves with the width of the strip, so
+  the availability column must be put in `BarSignature.states` and `EVENT_OBJECT_STATECHANGE` sent.
 
-child id はどのバーも表示順 + 1 だが、**コマンドバーだけは「配置順」ではなく「宣言順」**
-（実効構成の主ボタン列＝`state.buttons` の宣言順 + 「…」）で通す。配置（`layouts`）の添字は帯の幅で動くため、それを
-child id にするとウィンドウ幅を変えただけで支援技術のキャッシュが別のボタンを指す。配置との
-対応は `layout_index_of` / `item_index_of` が写し、両者は幅が足りているときしか一致しない
-（`overflow_index` が `buttons.len()` とずれるのと同じ理由）。
+The child id of every bar is display order + 1, but **the command bar alone goes by "declaration order" rather than "placement order"**
+(the order of the main buttons of the effective configuration = the declaration order of `state.buttons` + "…"). The index of the placement (`layouts`) moves with the strip's width, so
+if it were used as the child id, merely changing the window width would make assistive technology's cache point to a different button. The
+correspondence with placement is mapped by `layout_index_of` / `item_index_of`, and the two match only when the width is sufficient
+(the same reason `overflow_index` drifts from `buttons.len()`).
 
-**パンくずは 1 セグメントにつき 2 項目**（セグメント本体とその直後のシェブロン, #825）を、
-`2i` / `2i+1` の順で公開する。写像の定義元は `breadcrumb_bar/accessible.rs` の `item_kind_of` 1 つで、
-数え上げ（`snapshot`）と実行（`do_default_action`）の両方がここを通る。片方だけ直すと「移動する」の
-つもりでフライアウトが開く。
+**Breadcrumbs expose two items per segment** (the segment body and the chevron right after it, #825),
+in the order `2i` / `2i+1`. The definition of the mapping is the single `item_kind_of` in `breadcrumb_bar/accessible.rs`, and
+both counting (`snapshot`) and execution (`do_default_action`) go through it. If only one is fixed, a flyout opens
+when "navigate" was intended.
 
-**詳細ペイン（#2612）はプレビューホストと同じ HWND** に自前描画しているので、自前の provider を
-返すのは**［詳細］タブの間だけ**にしている。［プレビュー］タブのホストは本文の EDIT・検索バー・
-ハンドラーの holder を子ウィンドウに持ち、`OBJID_CLIENT` を自前で返すとそれらが MSAA の木から
-消える。子を自前で継ぎ足すと、ワーカースレッド所有の holder への問い合わせが UI スレッドで走り、
-ハンドラーが固まったときに UI まで止まる（#1363 の隔離が崩れる）。そのため［プレビュー］の間は
-`DefWindowProcW` に任せ、タブの切替時に `EVENT_OBJECT_REORDER` だけを送って木を引き直させる
-（［プレビュー］の間はタブ帯の 2 タブは公開されない。詳細へは `toggle-info-pane` で戻れる）。
+**The details pane (#2612) is drawn on the same HWND as the preview host**, so it returns its own provider
+**only while the [Details] tab is shown**. The host of the [Preview] tab has the body EDIT, the search bar, and the
+handler's holder as child windows, and if it returned `OBJID_CLIENT` itself they would vanish from the MSAA tree. If it appended children itself,
+a query to the holder owned by a worker thread would run on the UI thread, and if the handler froze the UI would stop too (the isolation of #1363 would break). So during [Preview] it leaves it to
+`DefWindowProcW`, and on a tab switch it sends only `EVENT_OBJECT_REORDER` to make the tree be re-fetched
+(during [Preview] the two tabs of the tab strip are not exposed. You can return to Details with `toggle-info-pane`).
 
-ペイン自身の名前は**映しているタブに合わせて切り替える**（#2618）。［詳細］は `acc-name-info-pane`
-（「詳細ペイン」）、［プレビュー］は `acc-name-preview-pane`（「プレビュー」）。［プレビュー］の間は
-タブ帯が公開されないので、どちらを映しているかを伝えるのはこの名前だけになる。生成・`set_tab`・
-ロケール切替（#1667）の 3 本は `PreviewHost::apply_accessible_name_to` の 1 点を通り、名前が実際に
-変わったときだけ `EVENT_OBJECT_NAMECHANGE`（`OBJID_CLIENT` / `CHILDID_SELF`）を送る。ロケール切替で
-固定のキーへ載せ直すと、［詳細］表示中に言語を変えただけで「プレビュー」へ戻る。
+The pane's own name **switches to match the tab it shows** (#2618). [Details] is `acc-name-info-pane`
+("Details Pane") and [Preview] is `acc-name-preview-pane` ("Preview"). During [Preview] the
+tab strip is not exposed, so this name is the only thing that conveys which one is being shown. The three paths — creation, `set_tab`, and
+locale switching (#1667) — go through the single point `PreviewHost::apply_accessible_name_to`, and it sends `EVENT_OBJECT_NAMECHANGE` (`OBJID_CLIENT` / `CHILDID_SELF`) only when the name has actually
+changed. If the locale switch were to reapply a fixed key, merely changing the language while [Details] is shown would flip it back to "Preview".
 
-- child id は**宣言順**（タブ 2 枚 → タグごとにチップ、外せるタグはその直後に「×」 → 「＋」）。
-  チップの配置はペインの幅で折り返しが動くので、配置順にするとコマンドバーと同じずれが起きる。
-- 収まらず配置から落ちたチップと「×」は `OFFSCREEN` のみ。開く・外すはタグ ID で投函するので、
-  画面に出ていなくても実行できる（パンくずの祖先と同じ分類）。
-- `FOCUSABLE` はキーの停止点（チップ本体と「＋」, #2611）だけに立てる。「×」は `Delete` で外す
-  ので停止点ではない。チップの選択を矢印キーで動かすと `EVENT_OBJECT_FOCUS` が出る。
-- 支援技術の `accSelect(SELFLAG_TAKEFOCUS)` は、指定のチップ／「＋」へ選択位置を移してからホストへ
-  フォーカスを渡す（`BarAccess::focus_item`）。停止点でない項目（タブ・「×」・落ちたチップ）は
-  `E_INVALIDARG`。項目単位の選択位置を持たない他のバーは `None` で、従来どおりバーへフォーカスを移すだけ。
+- The child id is in **declaration order** (2 tabs → a chip per tag, with the "×" for a removable tag right after it → "+").
+  The placement of chips wraps with the pane's width, so using placement order would cause the same drift as the command bar.
+- A chip and "×" that did not fit and dropped out of the placement are `OFFSCREEN` only. Opening and removing are posted by tag ID, so
+  they can be executed even when not shown on screen (the same classification as breadcrumb ancestors).
+- `FOCUSABLE` is set only on the key stop points (the chip body and "+", #2611). "×" is removed with `Delete`,
+  so it is not a stop point. Moving the chip selection with the arrow keys emits `EVENT_OBJECT_FOCUS`.
+- Assistive technology's `accSelect(SELFLAG_TAKEFOCUS)` moves the selection position to the specified chip / "+" and then hands
+  the focus to the host (`BarAccess::focus_item`). Items that are not stop points (tabs, "×", dropped chips) give
+  `E_INVALIDARG`. Other bars, which have no per-item selection position, use `None` and, as before, just move the focus to the bar.
 
-**自前ポップアップメニュー（#853）** は `components/popup_menu/accessible.rs`。標準の `TrackPopupMenu` なら
-OS が公開していた中身を、自前描画に替えたことで自分で公開している。コンテナは `MENUPOPUP`、項目は
-`MENUITEM`（区切りは `SEPARATOR`）。サブメニューを持つ項目は `HASPOPUP` ＋「展開する」、チェック付きは
-`CHECKED`、実行できない項目にはアクションを付けない。実行は自分のウィンドウへ `WM_POPUP_INVOKE` を投げ、
-モーダルループに拾わせる。ポップアップは `WS_EX_NOACTIVATE` で Win32 のフォーカスを取らないので
-`bar::has_focus` は常に偽になるが、開いている間の入力を受けているのはこのポップアップなので、
-`focus_authority: Some(true)` でコンテナを「フォーカスを持っている」と報告する（偽のままだと選択中の項目が
-`FOCUSED` を主張できず、読み上げ位置が伝わらない）。
+The **owner-drawn popup menu (#853)** is `components/popup_menu/accessible.rs`. What the OS exposed when it was the standard `TrackPopupMenu`
+is now exposed by ourselves because we replaced it with owner drawing. The container is `MENUPOPUP` and the items are
+`MENUITEM` (a separator is `SEPARATOR`). An item with a submenu gets `HASPOPUP` + "expand", a checked one gets
+`CHECKED`, and an item that cannot be executed is given no action. Execution posts `WM_POPUP_INVOKE` to its own window and has the
+modal loop pick it up. The popup does not take Win32 focus because of `WS_EX_NOACTIVATE`, so
+`bar::has_focus` is always false, but the one receiving input while it is open is this popup, so
+it reports the container as "has focus" with `focus_authority: Some(true)` (if it stayed false, the selected item
+could not claim `FOCUSED`, and the reading position would not be conveyed).
 
-### 変化の通知
+### Notification of changes
 
-公開内容が正しくても、変化したことを通知しなければ読み上げは起きない。行もバーも
-**毎メッセージ後に現在値を導出して前回と比べる**方式でイベントを送る
-（`ILVN_COMMAND_TARGET_CHANGED` と同型）。
+Even if the exposed contents are correct, no reading aloud happens unless the change is notified. Both the rows and the bars send events by
+**deriving the current value after every message and comparing it with the previous one**
+(the same type as `ILVN_COMMAND_TARGET_CHANGED`).
 
-一覧・ツリーは公開経路が 2 つあるので、**差分は 1 度だけ採って両方へ配る**
-（`accessible::pending_events` → `accessible::notify_changes` ＋ `uia::notify_changes`）。
-差分（`PendingEvents`）は「何が変わったか」の記述で、送出手段には依らない。
+The list and tree have two exposure routes, so **the difference is taken only once and distributed to both**
+(`accessible::pending_events` → `accessible::notify_changes` + `uia::notify_changes`).
+The difference (`PendingEvents`) is a description of "what changed" and does not depend on the means of sending.
 
-| 変化 | MSAA（WinEvent） | UIA |
+| Change | MSAA (WinEvent) | UIA |
 | --- | --- | --- |
-| 並び（差し替え・並べ替え・フィルター・ツリー構造／バーの項目列） | `EVENT_OBJECT_REORDER` | `StructureChanged(ChildrenInvalidated)` |
-| 列構成（可視カラムの切替・「場所」列の増減・表示モード切替） | —（MSAA は列を公開しない） | `StructureChanged(ChildrenInvalidated)` |
-| 選択集合（行） | `EVENT_OBJECT_SELECTIONWITHIN` | `Selection_Invalidated` |
-| チェック（一覧の行の操作対象, #2237） | 変わった行ごとに `EVENT_OBJECT_STATECHANGE` | 変わった行ごとに `ToggleState` のプロパティ変化 |
-| 選択（タブ・ドライブ） | `EVENT_OBJECT_SELECTION` | —（バーは MSAA のみ） |
-| 項目の可否（コマンドバーのボタン、パンくずのシェブロン） | `EVENT_OBJECT_STATECHANGE` | 同上 |
-| フォーカス行／項目、またはコントロールがフォーカスを得た | `EVENT_OBJECT_FOCUS`（行はさらに `EVENT_OBJECT_SELECTION`） | `AutomationFocusChanged`（行はさらに `SelectionItem_ElementSelected`） |
+| Order (replacement, sorting, filtering, tree structure / the item sequence of a bar) | `EVENT_OBJECT_REORDER` | `StructureChanged(ChildrenInvalidated)` |
+| Column configuration (switching visible columns, adding or removing the Location column, switching the display mode) | — (MSAA does not expose columns) | `StructureChanged(ChildrenInvalidated)` |
+| Selection set (rows) | `EVENT_OBJECT_SELECTIONWITHIN` | `Selection_Invalidated` |
+| Check (a list row's operation target, #2237) | `EVENT_OBJECT_STATECHANGE` for each changed row | A property change of `ToggleState` for each changed row |
+| Selection (tabs, drives) | `EVENT_OBJECT_SELECTION` | — (the bars are MSAA only) |
+| Availability of an item (command bar buttons, breadcrumb chevrons) | `EVENT_OBJECT_STATECHANGE` | Same as left |
+| The focused row / item, or a control gained focus | `EVENT_OBJECT_FOCUS` (for a row, also `EVENT_OBJECT_SELECTION`) | `AutomationFocusChanged` (for a row, also `SelectionItem_ElementSelected`) |
 
-UIA 側は `UiaClientsAreListening()` が偽なら何も作らずに帰る。行が数万件あるビューでは、毎メッセージ
-ごとに COM オブジェクトを作る費用が無視できない。
+On the UIA side, if `UiaClientsAreListening()` is false it returns without creating anything. In a view with tens of thousands of rows, the cost of creating
+COM objects on every message is not negligible.
 
-バーの選択は**フォーカスと独立に**送る。タブは別ペインの操作でも切り替わり、ドライブは
-ナビゲーションに追随するため、フォーカスと連動させるとその変化が無音になる。
+The selection of a bar is sent **independently of focus**. Tabs also switch through operations in another pane, and the drive follows
+navigation, so tying it to focus would make those changes silent.
 
-コマンドバーの可否は名前も並びも変えずに入れ替わるので、`REORDER` では捉えられない。可否だけを
-別の版数（`BarSignature::states`）で見て `STATECHANGE` を送る。`REORDER` に混ぜると「項目が
-並び替わった」という別の意味になってしまう。
+The availability of command bar buttons swaps without changing the names or the order, so it cannot be captured by `REORDER`. Availability alone is
+watched with a separate version (`BarSignature::states`) and `STATECHANGE` is sent. Mixing it into `REORDER` would give it a different meaning,
+"the items were reordered".
 
-`STATECHANGE` は `CHILDID_SELF` ではなく **child id ごと**に送る。`NotifyWinEvent` の `idChild` は
-イベントを起こした要素を指すので、コンテナを指して送るとクライアントが読み直すのもコンテナに
-なるが、コンテナの `get_accState` に項目の可否は含まれない。既に子の状態をキャッシュした
-スクリーンリーダーには古い「押せる／押せない」が残る。どの項目が変わったかまでは持たず、変化時に
-全項目へ送る——特定するには版数をビットマスクにして「項目は 64 個まで」という前提を作ることに
-なり、バーの項目数（高々 20 個程度）に対して割に合わない。
+`STATECHANGE` is sent **per child id**, not for `CHILDID_SELF`. The `idChild` of `NotifyWinEvent` points to
+the element that caused the event, so sending it pointing at the container makes the client reread the container as well,
+but the container's `get_accState` does not include the availability of its items. A screen reader that has already cached the children's state
+would keep the stale "can press / cannot press". We do not keep which item changed, and send to
+all items on a change — identifying it would require making the version a bitmask and creating the premise "up to 64 items",
+which does not pay off against the number of items on a bar (about 20 at most).
 
-一覧のチェックは選択と別の集合なので、`SELECTIONWITHIN` では伝わらない。**行の状態**
-（`STATE_SYSTEM_CHECKED` / `ToggleState`）が変わったので、行を指して送る（#2237）。判定は
-変わった行を**常時記録するログ**（`SelectionManager::take_check_changes`、上限は #1695 と同じ
-64 件）を使う（`accessible::check_events`）。
+The check of the list is a set separate from selection, so it is not conveyed by `SELECTIONWITHIN`. Since **the state of a row**
+(`STATE_SYSTEM_CHECKED` / `ToggleState`) changed, it is sent pointing at the row (#2237). The decision uses
+the **log that always records** the changed rows (`SelectionManager::take_check_changes`, with the same limit as #1695,
+64 entries) (`accessible::check_events`).
 
-ログは「触れた行」ではなく「**実際に反転した行**」だけを返す。行ごとに**最初に触れた時点の値**
-を控えておき、取り出し時に現在値と差し引く——毎マウス移動で `clear_checks` → `set_checked` を
-やり直すラバーバンドや、`clear_checks` → `extend_checks_over_range` で張り直す Shift 範囲選択の
-ように、同じメッセージ内で何度も触れた末に最終的な値が変わっていない行を、誤って通知しない
-ための設計（版数による縮退には頼らない。記録漏れが構造的に起きないことを、総当たりの操作列と
-突き合わせるテスト `check_changes_are_exact_under_random_ops` で縛っている）。
+The log returns not "the rows that were touched" but only "**the rows that actually flipped**". It keeps **the value at the time of first touch** for each row
+and subtracts the current value when it is taken out — a design to avoid wrongly notifying rows whose final value did not change after being touched many times within the same message, as in
+a rubber band that redoes `clear_checks` → `set_checked` on every mouse move, or a Shift range selection that re-extends with `clear_checks` → `extend_checks_over_range`
+(we do not rely on degrading by version. That recording omissions cannot structurally occur is pinned by the test `check_changes_are_exact_under_random_ops`, which matches against
+exhaustive sequences of operations).
 
-- 並びも変わったときは送らない（`REORDER` / `ChildrenInvalidated` で木ごと引き直させる）。
-- ログに行が載っていれば、`..` のような保護行を除いてその行ごとに送る。UIA の旧値は新値の反転
-  （ログに載る行は必ず反転している）。
-- 上限を超えた（全チェック・パターンマーク・丸ごとの置き換え）ときだけ、**フォーカス行 1 行**
-  （保護行なら送らない）へ縮退する。UIA の旧値は `VT_EMPTY`（不明）。数万件を全チェックしても
-  行ごとのイベントを大量に送らずに済む。
-- UIA は Toggle パターンを名乗らない行（ツリー・`..`）へは送らない。グループ表示で折りたたまれて
-  表示順から消えた行（`accessible::child_id_of` が `None`）も、MSAA 側の絞り込みと揃えて飛ばす。
+- When the order also changed, it is not sent (let the whole tree be re-fetched with `REORDER` / `ChildrenInvalidated`).
+- If rows are in the log, it is sent for each row, excluding protected rows such as `..`. UIA's old value is the inverse of the new value
+  (a row in the log has always flipped).
+- Only when the limit is exceeded (check all, pattern mark, wholesale replacement) does it degrade to **one row, the focused row**
+  (not sent if it is a protected row). UIA's old value is `VT_EMPTY` (unknown). Even when tens of thousands are all checked,
+  it avoids sending a large number of per-row events.
+- UIA does not send to rows that do not claim the Toggle pattern (the tree, `..`). Rows that disappeared from the display order because they were collapsed in group view (`accessible::child_id_of` is `None`)
+  are also skipped, in line with the narrowing on the MSAA side.
 
-**変化させた側に通知を覚えさせない**のが要点。経路が増えるたびに送出漏れが生まれるのを構造的に
-防ぐ。ビューの外から状態を変える経路（`set_model` 等）も再描画のため `invalidate()` を通るので、
-続く `WM_PAINT` でこのフックに乗る。
+The key point is **not making the side that made the change remember to notify**. This structurally prevents omissions in sending from arising whenever a route is added. Routes that change the state from outside the view (`set_model` and so on) also
+go through `invalidate()` for repainting, so
+they ride this hook at the following `WM_PAINT`.
 
-行の並びの変化は**件数ではなく `SelectionManager::structure_epoch`** で見る。件数を比べるだけだと、
-同じ件数のフォルダーへ移動した場合・並べ替えた場合・フィルターで件数が偶然一致した場合を取りこぼし、
-支援技術が child id と項目の対応を古いままキャッシュする。この版数は `set_count` / `remap` だけが
-進める。並びを変える経路は選択を追従させるために必ずどちらかを通るので、**構造を変える側に通知を
-覚えさせずに**取りこぼしを防げる。
+A change in the order of rows is watched with **`SelectionManager::structure_epoch`, not the count**. Merely comparing counts would miss
+the case of moving to a folder with the same count, the case of sorting, and the case where the filter's count happens to match, and
+assistive technology would keep caching the child id-to-item correspondence in a stale state. This version is advanced only by `set_count` / `remap`. Routes that change the order always go through one of the two in order to make the selection follow, so **without
+making the side that changes the structure remember to notify**, omissions are prevented.
 
-フォーカスを**失った**ときは送らない。フォーカス先のコントロールが自分で送るため。
+It is not sent when focus is **lost**, because the control that receives the focus sends it itself.
 
-### 名前付け（`presentation/accessibility.rs`）
+### Naming (`presentation/accessibility.rs`)
 
-名前の載せ方は 2 通りあり、**ウィンドウテキストを画面に描くかどうか**で使い分ける。
+There are two ways to put on a name, used according to **whether the window text is drawn on screen**.
 
-- `set_accessible_name`: 自前描画のコントロール向け。`SetWindowTextW` を呼ぶだけ。これらの
-  ウィンドウプロシージャはウィンドウテキストを描画しないので、見た目は変わらず名前だけが載る。
-- `annotate_accessible_name`: 標準コントロール向け。アドレスバーの `COMBOBOX` はウィンドウ
-  テキストが可視の内容（現在パス）そのものなので `SetWindowTextW` は使えない。動的アノテーション
-  （`IAccPropServices`）で表示に触れず名前プロパティだけを差し替える。
+- `set_accessible_name`: for owner-drawn controls. It just calls `SetWindowTextW`. The
+  window procedures of these do not draw the window text, so the appearance does not change and only the name is added.
+- `annotate_accessible_name`: for standard controls. The address bar's `COMBOBOX` has window
+  text that is the visible content (the current path) itself, so `SetWindowTextW` cannot be used. A dynamic annotation
+  (`IAccPropServices`) replaces only the name property without touching the display.
 
-名前は i18n カタログの `acc-name-*` に置く。画面には出ないが翻訳対象。項目の既定アクション名
-（`acc-action-*`）も同じ扱い。
+Names are placed in the i18n catalog under `acc-name-*`. They do not appear on screen but are subject to translation. The names of items' default actions
+(`acc-action-*`) are treated the same way.
 
-## 検証
+## Verification
 
-公開経路が 2 つあるので、**ツールも 2 つある**。片方だけ見ても回帰は捕まらない。
+There are two exposure routes, so **there are two tools too**. Looking at only one does not catch a regression.
 
-### MSAA（`tools/dump_accessibility_tree.ps1`）
+### MSAA (`tools/dump_accessibility_tree.ps1`)
 
 ```bash
 pwsh -NoProfile -File tools/dump_accessibility_tree.ps1 -Detail
@@ -347,10 +338,10 @@ pwsh -NoProfile -File tools/dump_accessibility_tree.ps1 -Detail
 pwsh -NoProfile -File tools/dump_accessibility_tree.ps1 -WatchEvents 10
 ```
 
-前者は各コントロールの名前・ロール・状態・子要素を、後者は WinEvent の送出を出す。バー 4 本と詳細ペインは
-MSAA だけを持つので、そちらの確認はこれで行う。
+The former prints the name, role, state and children of each control, and the latter prints the sending of WinEvents. The four bars and the details pane have
+only MSAA, so check them with this.
 
-### UIA（`tools/dump_uia_tree.ps1`）
+### UIA (`tools/dump_uia_tree.ps1`)
 
 ```bash
 pwsh -NoProfile -File tools/dump_uia_tree.ps1 -Detail -MaxChildren 3
@@ -360,37 +351,36 @@ pwsh -NoProfile -File tools/dump_uia_tree.ps1 -Detail -MaxChildren 3
 pwsh -NoProfile -File tools/dump_uia_tree.ps1 -Measure
 ```
 
-前者は一覧・ツリーのコントロール型・名前・対応パターンと、Selection / Grid / Table / Scroll
-パターンの実際の値を出す。後者は走査の費用を測る（数万件のフォルダーで実行すること）。
+The former prints the control type, name and supported patterns of the list and tree, and the actual values of the Selection / Grid / Table / Scroll
+patterns. The latter measures the cost of a walk (run it on a folder with tens of thousands of items).
 
-**「UI Automation クライアントでは検証できない」は #802 時点の話**。当時 .NET の
-`UIAutomationClient`（`AutomationElement`）が**本物の `msctls_statusbar32` や `ComboBox` ですら
-`Pane`・子なしに潰した**のは、この環境で MSAA-UIA ブリッジが効かなかったため。ネイティブ
-プロバイダーはブリッジを通らないので、この制約は掛からない（2026-08-02 実測）。逆に言うと、
-**MSAA だけの要素（バー 4 本・詳細ペイン・ポップアップメニュー）は今も UIA クライアントからは正しく見えない**。
+**"It cannot be verified with a UI Automation client" is a statement from the time of #802.** At that time, .NET's
+`UIAutomationClient` (`AutomationElement`) **flattened even a real `msctls_statusbar32` or `ComboBox` into a
+`Pane` with no children**, because the MSAA-UIA bridge did not work in this environment. A native
+provider does not go through the bridge, so this constraint does not apply (measured 2026-08-02). Conversely,
+**MSAA-only elements (the four bars, the details pane and the popup menu) still do not look right from a UIA client**.
 
-## 現状の範囲と未対応
+## Current scope and what is not yet supported
 
-公開しているのは上表のとおり。
+What is exposed is as in the table above.
 
-Tab キーによるフォーカス巡回は「アドレスバー → コマンドバー → フォルダーバー（表示中だけ。#1431） → ツリー → ペイン群 → プレビュー」
-（#827 / #1532 / #1362）で、`Shift+Tab` は逆回り。表示されていない要素は並びから抜けるだけで、
-末尾から先頭へ折り返す。メインループに `IsDialogMessageW` が無いため `WS_TABSTOP` は効かず、
-`keyboard/navigation.rs` の `TabCycle` が独自に巡る。**`FOCUSABLE` を立ててよいのはここに載っている要素だけ**で、立てると支援技術は
-そこへフォーカスを移せると解釈する。
+The focus cycle with the Tab key is "address bar → command bar → folder bar (only while shown; #1431) → tree → pane group → preview"
+(#827 / #1532 / #1362), and `Shift+Tab` goes the reverse way. An element that is not shown is just dropped from the sequence, and
+it wraps from the end to the start. The main loop has no `IsDialogMessageW`, so `WS_TABSTOP` has no effect, and `TabCycle` in
+`keyboard/navigation.rs` does the cycling on its own. **`FOCUSABLE` may be set only on the elements listed here**; if it is set, assistive technology interprets it as
+being able to move the focus there.
 
-以下は**未対応**（後続 Issue）。
+The following are **not yet supported** (follow-up Issues).
 
-- **残りのバー 3 本（パンくず・ドライブ・タブ）はキーボードで到達できない**。そのためパンくずと
-  ドライブ項目には `FOCUSABLE` を立てていない（コマンドバーのボタンは巡回に載ったので立てている）。
-- タブの×ボタンは項目として公開していない（タブ本体のみ）。
-- コマンドバーの「…」とドライブバーのドロップダウンは自前ポップアップ（#853）なので、**開いている間**の
-  項目は OS ではなく自前の MSAA（上記「バーの項目の公開」）が公開する。閉じている間の中身は、
-  ドライブだけ `COMBOBOX` の子として並べている。
-- **ホームビュー（`NextFilerHomeView`, #681）のカードは公開していない**。`WM_GETOBJECT` を持たず、
-  ウィンドウの名前だけを `set_accessible_name` で付けている。
-- **バー 4 本の UIA ネイティブ化**。項目が高々 20 個で遅延生成の動機が無いため #1223 の対象外に
-  した。UIA クライアントからは MSAA ブリッジ越しに見えるので、ブリッジが効かない環境では
-  読めない（上記「検証」）。
-- 列ヘッダーのソート方向は公開していない。UIA の標準プロパティに該当するものが無く、ヘッダーの
-  クリックは「押す」ではなく「昇順・降順の切り替え」なので Invoke パターンも名乗っていない。
+- **The remaining three bars (breadcrumbs, drive, tabs) cannot be reached by keyboard.** For that reason breadcrumb and
+  drive items do not have `FOCUSABLE` (command bar buttons are in the cycle now, so they have it).
+- The tab's × button is not exposed as an item (only the tab body).
+- The command bar's "…" and the drive bar's dropdown are owner-drawn popups (#853), so the items **while they are open** are exposed by our own MSAA (the above "Exposing the items of the bars") rather than by the OS. The contents while closed are
+  lined up as children of the `COMBOBOX` for the drive only.
+- **The cards of the home view (`NextFilerHomeView`, #681) are not exposed.** It has no `WM_GETOBJECT`, and
+  only the window name is given with `set_accessible_name`.
+- **Making the four bars native UIA.** They have at most 20 items and no motivation for lazy creation, so they were excluded from #1223.
+  UIA clients see them through the MSAA bridge, so in an environment where the bridge does not work
+  they cannot be read (see "Verification" above).
+- The sort direction of a column header is not exposed. There is no corresponding standard UIA property, and a click on a header is
+  not "press" but "toggle ascending / descending", so it does not claim the Invoke pattern either.

@@ -7,7 +7,7 @@
 #
 # 既存の checkout はこの宣言を足しただけでは書き直されない。clean なツリーで
 #   git rm -r --cached -q . && git checkout HEAD -- .
-# を 1 回流すと LF で再展開される（docs/dev/development/guide.md の「Git 運用ルール」）。
+# を 1 回流すと LF で再展開される（docs/dev/development/guide.md の「2. Git workflow」）。
 * text=auto eol=lf
 
 # 書庫のフィクスチャ。`text=auto` の自動判定でも binary になるが、明示しておく。

@@ -1,841 +1,809 @@
-# 新しい FileSystem 実装の最低要件と基盤選択ガイド
+# Minimum Requirements for a New FileSystem Implementation and a Foundation Selection Guide
 
-NextFiler に**新しい種類のファイルシステム**（クラウド・接続型プロトコル・疑似ルート等）を
-追加するときの、**最低要件チェックリスト**と、**どの共通基盤に乗せるかの判断フロー**をまとめる。
+When you add a **new kind of file system** to NextFiler (a cloud, a connection-based protocol, a pseudo root, and so on), this document gives
+the **minimum requirements checklist** and the **decision flow for which common foundation to build it on**.
 
-- クラウド（HTTP）を追加する具体手順は
-  [`cloud_storage_providers.md`](cloud_storage_providers.md) を参照（本書はその上位の判断ガイド）。
-- アーカイブ形式の追加は [`archive_providers.md`](archive_providers.md) を参照。
+- For the concrete steps to add a cloud (HTTP), see
+  [`cloud_storage_providers.md`](cloud_storage_providers.md) (this document is the higher-level decision guide).
+- To add an archive format, see [`archive_providers.md`](archive_providers.md).
 
 ---
 
-## 1. どの基盤に乗せるか（判断フロー）
+## 1. Which foundation to build on (decision flow)
 
-新 FS は、まず既存の**汎用基盤**に乗るかを検討する。乗るなら「provider（trait 実装）を差し込む」
-だけで `FileSystem` / `WritableFileSystem` を得られ、列挙・進捗・cancel・エラー整形などの共通ボディを
-再利用できる。3 基盤のいずれにも乗らない場合のみ、`FileSystem` を 1 から実装する。
+A new FS first considers whether it can ride on an existing **generic foundation**. If it can, you only "plug in a provider (a trait implementation)"
+to get `FileSystem` / `WritableFileSystem`, and you can reuse the common body for enumeration, progress, cancel, error formatting and so on.
+Only if it fits none of the three foundations do you implement `FileSystem` from scratch.
 
 ```text
-新しいストレージ/プロトコルを追加したい
+You want to add a new storage/protocol
 │
-├─ HTTP ベースか？
-│   ├─ Yes ─ OAuth + ステートレス REST（件数ベースの逐次 delete/copy/move・
-│   │        cursor / offset / pageToken ページング）か？
+├─ Is it HTTP-based?
+│   ├─ Yes ─ Is it OAuth + stateless REST (count-based sequential delete/copy/move and
+│   │        cursor / offset / pageToken paging)?
 │   │        ├─ Yes → ① RestCloudFileSystem<P> + trait CloudProvider
-│   │        │         （例: Dropbox / Box / Google Drive）
-│   │        └─ Microsoft Graph（root:/{path}・202+monitor ポーリング）か？
+│   │        │         (e.g. Dropbox / Box / Google Drive)
+│   │        └─ Is it Microsoft Graph (root:/{path}, 202 + monitor polling)?
 │   │            └─ Yes → ② GraphFileSystem<P> + trait GraphProvider
-│   │                      （例: OneDrive / SharePoint）
-│   │        ※ WebDAV（PROPFIND/XML マルチステータス）は HTTP だが REST-JSON/cursor と
-│   │           構造が異なり ①② に乗らない → FileSystem を直接実装（§4 の写像を参照）。
-│   │        ※ S3（SigV4 署名 + XML）も同様。認証がリクエストごとの署名で、①の
-│   │           「1 操作 1 トークン」に乗らない → FileSystem を直接実装（§4）。
-│   │        ※ Seafile（Web API + 固定トークン）も同様。OAuth ではなく、衝突時に
-│   │           サーバーが黙って改名するため事前確認を FS が持つ → 直接実装（§4）。
-│   │        ※ MEGA（独自 API + エンドツーエンド暗号）も同様。名前も内容もクライアントで復号し、
-│   │           ツリーを丸ごと持つ必要があるため ①② に乗らない → 直接実装（§4）。
-│   └─ No ── ステートフルな接続型プロトコル（セッション確立・接続維持・再接続が要る）か？
+│   │                      (e.g. OneDrive / SharePoint)
+│   │        * WebDAV (PROPFIND/XML multistatus) is HTTP, but its structure differs from REST-JSON/cursor and
+│   │           it does not ride on ① or ② → implement FileSystem directly (see the mapping in §4).
+│   │        * S3 (SigV4 signatures + XML) likewise. Its authentication is a per-request signature, which does not fit ①'s
+│   │           "one token per operation" → implement FileSystem directly (§4).
+│   │        * Seafile (Web API + fixed token) likewise. It is not OAuth, and because on a conflict the
+│   │           server silently renames, the FS holds the pre-check → direct implementation (§4).
+│   │        * MEGA (its own API + end-to-end encryption) likewise. Names and contents are decrypted on the client,
+│   │           and it has to hold the whole tree, so it does not ride on ① or ② → direct implementation (§4).
+│   └─ No ── Is it a stateful connection-based protocol (needs session establishment, keeping the connection, reconnecting)?
 │            └─ Yes → ③ ConnectionFileSystem<P> + trait ConnectionProvider
-│                      （例: SFTP / FTP・FTPS。ネットワークでなくても、セッションを開いて
-│                        使うデバイス API は乗る——WPD（MTP/PTP）、§4）
+│                      (e.g. SFTP / FTP and FTPS. Even if it is not a network, a device API
+│                        used by opening a session fits — WPD (MTP/PTP), §4)
 │
-└─ いずれの汎用基盤にも当てはまらない
-   （合成/疑似ルート・アーカイブ・OS 委譲など）
-   → FileSystem を直接実装する（§3 の最低要件を満たす）
-      例: SectionRootFileSystem / ArchiveFileSystem（物理書庫の ZIP は `as_writable` も返す。
-          書き込みバッチと `backing_file`、#1477。§3.2 / §3.4）/ LocalFileSystem /
-          ShellFileSystem / SmbConnectionManager（OS の UNC マウントへ委譲）
+└─ It fits none of the generic foundations
+   (synthetic/pseudo roots, archives, delegation to the OS, etc.)
+   → implement FileSystem directly (satisfying the minimum requirements of §3)
+      e.g. SectionRootFileSystem / ArchiveFileSystem (a ZIP that is a physical archive also returns `as_writable`.
+          Write batches and `backing_file`, #1477. §3.2 / §3.4) / LocalFileSystem /
+          ShellFileSystem / SmbConnectionManager (delegates to the OS's UNC mount)
 ```
 
-### 3 つの汎用基盤の要約
+### Summary of the three generic foundations
 
-| 基盤 | trait | 位置 | 適するプロトコル | 特徴 |
+| Foundation | trait | Location | Suitable protocols | Characteristics |
 |------|-------|------|------------------|------|
-| ① `RestCloudFileSystem<P>` | `CloudProvider` | `infrastructure/rest_cloud_filesystem.rs` | Dropbox / Box / Google Drive | OAuth + ステートレス HTTP。async(reqwest) を `block_on_async` で同期橋渡し。cursor ページング。 |
-| ② `GraphFileSystem<P>` | `GraphProvider` | `infrastructure/graph_filesystem.rs` | OneDrive / SharePoint | Microsoft Graph 双子。202+monitor ポーリング。 |
-| ③ `ConnectionFileSystem<P>` | `ConnectionProvider` | `infrastructure/connection_filesystem.rs` | SFTP / FTP・FTPS / WPD | ステートフル接続。セッション/プール/再接続/タイムアウトを共通化。**同期実装**（tokio 不要）。 |
+| ① `RestCloudFileSystem<P>` | `CloudProvider` | `infrastructure/rest_cloud_filesystem.rs` | Dropbox / Box / Google Drive | OAuth + stateless HTTP. Bridges async (reqwest) to synchronous with `block_on_async`. Cursor paging. |
+| ② `GraphFileSystem<P>` | `GraphProvider` | `infrastructure/graph_filesystem.rs` | OneDrive / SharePoint | Microsoft Graph twin. 202 + monitor polling. |
+| ③ `ConnectionFileSystem<P>` | `ConnectionProvider` | `infrastructure/connection_filesystem.rs` | SFTP / FTP and FTPS / WPD | Stateful connection. Shares session/pool/reconnect/timeout handling. **Synchronous implementation** (no tokio needed). |
 
-> **SMB は基盤に乗らない例外**: SMB はファイル操作を Windows の UNC マウント
-> （`WNetAddConnection2W`）経由で `LocalFileSystem` に委譲するため、ユーザー空間で
-> プロトコルを喋る ③ とは別物。接続管理だけを `SmbConnectionManager` が担う。
-
----
-
-## 2. `FileSystem` / `WritableFileSystem` トレイトの全体像
-
-`src/domain/file_system.rs` を参照。`FileSystem` はパスの**読み取り面**、`WritableFileSystem` は
-**変更面**で、書き込み可能な FS は `as_writable()` で後者を返す。
+> **SMB is an exception that does not ride on a foundation**: SMB delegates file operations to `LocalFileSystem` through Windows' UNC mount
+> (`WNetAddConnection2W`), so it is a different thing from ③, which speaks the protocol in user space. Only connection management is handled by
+> `SmbConnectionManager`.
 
 ---
 
-## 3. 最低要件チェックリスト（`FileSystem` を直接実装する場合）
+## 2. Overview of the `FileSystem` / `WritableFileSystem` traits
 
-汎用基盤に乗せる場合は provider trait 側（§1 の表）が大半を肩代わりするため、ここは
-**基盤に乗らず 1 から実装する**ときの必須項目。
+See `src/domain/file_system.rs`. `FileSystem` is the **read side** of a path, and `WritableFileSystem` is the
+**change side**; a writable FS returns the latter from `as_writable()`.
 
-### 3.1 必須メソッド（デフォルト実装なし ＝ 実装必須）
+---
 
-| メソッド | 役割 | 最低限の実装 |
+## 3. Minimum requirements checklist (when implementing `FileSystem` directly)
+
+When building on a generic foundation, the provider trait side (the table in §1) takes over most of this, so this is
+the list of required items for when you **implement from scratch without riding on a foundation**.
+
+### 3.1 Required methods (no default implementation = must implement)
+
+| Method | Role | Minimum implementation |
 |----------|------|--------------|
-| `list_directory(path, sink, cancel)` | ディレクトリ列挙 | 得られた項目を `sink.push_batch()` へ 1 回以上のバッチで渡す。`cancel` がセットされたら `Err(AppError::OperationCancelled)` を返してよい。 |
-| `exists(path)` | 存在判定 | 真偽を返す（`get_item` の成否で代用可）。**失敗の型を持つ FS（通信・認証を伴う）は `try_exists` も上書きし**、`get_item` / `stat` の `Result` を `exists_from_lookup` に通して `PathNotFound` だけ `Ok(false)`、他は `Err` にする（`exists` はその `unwrap_or(false)`、#2139）。既定の `try_exists` は `exists` を `Ok` で包むので、失敗が「確かに無い」に化けてタグ掃除の恒久削除の根拠になる。 |
-| `list_drives()` | ドライブ一覧 | 概念が無ければ `Ok(vec![])`。 |
-| `get_item(path)` | 単一項目のメタデータ | `FileItem`（name/path/file_type/size/last_modified/attributes）を返す。 |
+| `list_directory(path, sink, cancel)` | Directory enumeration | Pass the items obtained to `sink.push_batch()` in one or more batches. When `cancel` is set, it may return `Err(AppError::OperationCancelled)`. |
+| `exists(path)` | Existence check | Return a boolean (it may be substituted by the success or failure of `get_item`). **An FS that has a failure type (one involving communication or authentication) also overrides `try_exists`**, passing the `Result` of `get_item` / `stat` through `exists_from_lookup` so that only `PathNotFound` becomes `Ok(false)` and anything else becomes `Err` (`exists` is the `unwrap_or(false)` of that, #2139). The default `try_exists` wraps `exists` in `Ok`, so a failure turns into "certainly absent" and becomes the basis for permanent deletion in tag cleanup. |
+| `list_drives()` | Drive list | `Ok(vec![])` if there is no such concept. |
+| `get_item(path)` | Metadata of a single item | Return a `FileItem` (name/path/file_type/size/last_modified/attributes). |
 
-**作成日時（`FileItem::created`、#1500）は任意**。`FileItem::new` の引数ではなく後付けの
-`with_created()` で載せる形なので、供給できない FS は**何も書かなくてよい**（`None` が既定で、
-「作成日時」列は `----` になる）。
+**The creation time (`FileItem::created`, #1500) is optional.** It is attached with a later `with_created()` rather than as an argument of `FileItem::new`, so an FS that cannot supply it **need write nothing**
+(`None` is the default, and the "Created" column becomes `----`).
 
-載せる条件は「列挙のコストが目に見えて増えないこと」で、**判断は実測で行う**。ローカル FS は
-`WIN32_FIND_DATAW.ftCreationTime` が既に手元にあり追加コストゼロ。`ShellFileSystem` は既に開いて
-いるプロパティストアへの `GetValue` が 1 回増えるが、547 件の `list_directory` で 19.30ms →
-19.34ms（実行間のばらつき 19.3〜21.4ms に埋もれる。2026-08-17 実測）。逆に、**項目ごとの往復や
-API 呼び出しを新たに増やしてまで載せてはならない**——列は既定非表示なので、払ったコストが
-誰にも使われないフォルダーのほうが多い。
+The condition for attaching it is "the cost of enumeration does not visibly increase", and **the judgment is made by measurement**. The local FS already has
+`WIN32_FIND_DATAW.ftCreationTime` in hand, at zero additional cost. `ShellFileSystem` adds one `GetValue` to the property store it has already opened, but in a
+`list_directory` of 547 items it went from 19.30ms to 19.34ms (buried in the run-to-run variation of 19.3 to 21.4ms; measured 2026-08-17). Conversely, **you must not add
+a per-item round trip or API call just to attach it** — the column is hidden by default, so there are more folders where the cost paid is
+used by no one.
 
-クラウド FS（#1748）は**既に投げている要求のフィールドを 1 つ増やすだけ**なので、この条件を
-満たす。Graph（OneDrive / SharePoint）は `createdDateTime` が driveItem の既定プロパティで、
-`$select` を付けていないため要求すら増えない。Google Drive は `fields=` に `createdTime`、Box は
-`fields=` に `created_at`、WebDAV は PROPFIND の要求プロパティに `DAV:creationdate` を足す。
-往復の回数はどれも変わらない。
+Cloud FSes (#1748) **only add one field to a request they were already sending**, so they satisfy this condition. For Graph (OneDrive / SharePoint), `createdDateTime` is a default property of a driveItem and
+`$select` is not attached, so the request does not even grow. Google Drive adds `createdTime` to `fields=`, Box adds `created_at` to
+`fields=`, and WebDAV adds `DAV:creationdate` to the requested properties of PROPFIND.
+The number of round trips does not change in any of them.
 
-**供給しない FS はそう決まっている理由まで書く。** 「まだ実装していない」と「概念が無い」は
-どちらも列が `----` になるので、コードだけ見ても区別が付かない。
+**For an FS that does not supply it, also write the reason it was decided so.** "Not implemented yet" and "no such concept"
+both make the column `----`, so they cannot be told apart from the code alone.
 
-| FS | 作成日時 | 理由 |
+| FS | Creation time | Reason |
 | --- | --- | --- |
-| ローカル / SMB | ✅ | `WIN32_FIND_DATAW.ftCreationTime`（追加 I/O ゼロ） |
-| シェル名前空間 | ✅ | 既に開いているプロパティストアの `PKEY_DateCreated` |
-| OneDrive / SharePoint | ✅ | `createdDateTime`（driveItem の既定プロパティ） |
+| Local / SMB | ✅ | `WIN32_FIND_DATAW.ftCreationTime` (zero additional I/O) |
+| Shell namespace | ✅ | `PKEY_DateCreated` of the property store that is already open |
+| OneDrive / SharePoint | ✅ | `createdDateTime` (a default property of a driveItem) |
 | Google Drive | ✅ | `createdTime` |
-| Box | ✅ | `created_at`（`content_created_at` ではない。あちらは任意申告） |
-| WebDAV | ✅ | `DAV:creationdate`（RFC 4918 の**任意**プロパティ。未対応サーバーは 404 propstat で返すので `None`。**値に Unix エポックを詰めてくるサーバーがある**——Nextcloud 33 はコレクションがそれで、番兵として捨てないと全フォルダーが「1970/01/01」と表示される） |
-| S3 | ❌ | オブジェクトに作成日時の概念が無い（`LastModified` のみ） |
-| Seafile | ❌ | Web API の一覧・詳細が返すのは `mtime` だけ |
-| MEGA | ✅ | `f` のノードの `ts`（ノードが作られた時刻）。更新日時は属性 `c` があればそれ、無ければ `ts` |
-| SFTP / FTP | ❌ | POSIX に作成日時が無い |
-| 書庫 | ❌ | 大半の形式が格納していない（`ArchiveEntry` にも無い） |
-| Dropbox | ❌ | メタデータに相当する項目が無い（`client_modified` は**クライアント側の更新日時**であって作成日時ではない） |
+| Box | ✅ | `created_at` (not `content_created_at`; that one is a self-declaration and optional) |
+| WebDAV | ✅ | `DAV:creationdate` (an **optional** property of RFC 4918. A server that does not support it returns it in a 404 propstat, so `None`. **Some servers fill in the Unix epoch** — Nextcloud 33 does this for collections, and unless it is discarded as a sentinel every folder is displayed as "1970/01/01") |
+| S3 | ❌ | An object has no concept of creation time (only `LastModified`) |
+| Seafile | ❌ | The listing and detail of the Web API return only `mtime` |
+| MEGA | ✅ | The `ts` of an `f` node (the time the node was created). The modification time is the attribute `c` if present, otherwise `ts` |
+| SFTP / FTP | ❌ | POSIX has no creation time |
+| Archives | ❌ | Most formats do not store it (`ArchiveEntry` does not have it either) |
+| Dropbox | ❌ | There is no equivalent item in the metadata (`client_modified` is **the client-side modification time**, not the creation time) |
 
-**`FileItem::attributes` は Win32 の `FILE_ATTRIBUTE_*` のビット集合**である。相当する概念が無い
-FS は 0 を入れる。**FS 固有のフラグを生で載せてはならない**。シェルの `SFGAO_*` は
-`SFGAO_CANMOVE == FILE_ATTRIBUTE_HIDDEN == 0x2` のようにビット値が衝突しており、生で載せると
-`FileItem::is_hidden()` / `is_reparse_point()` が誤判定する。実際、`ShellFileSystem` が SFGAO を
-そのまま載せていたためにごみ箱の項目が全件「隠しファイル」と判定され、隠しファイル非表示（#835）の
-フィルターで一覧が常に 0 項目になっていた（#1564）。変換は各 FS 実装の責任。
+**`FileItem::attributes` is a set of Win32 `FILE_ATTRIBUTE_*` bits.** An FS with no equivalent concept puts 0.
+**Do not attach an FS-specific flag raw.** The shell's `SFGAO_*` has colliding bit values, such as
+`SFGAO_CANMOVE == FILE_ATTRIBUTE_HIDDEN == 0x2`, and attaching it raw makes `FileItem::is_hidden()` / `is_reparse_point()` misjudge. In fact, because `ShellFileSystem` attached SFGAO
+as is, every item in the Recycle Bin was judged to be a "hidden file", and with the hidden-files-off filter (#835) the list always had 0 items (#1564). Conversion is the responsibility of each FS implementation.
 
-**実属性を別経路から取る FS では、名前空間側の答えと衝突する**（#1571）。`ShellFileSystem` は
-サイズ・更新日時・実ファイル属性を `IShellItem2::GetPropertyStore(GPS_FASTPROPERTIESONLY)` +
-`PKEY_Size` / `PKEY_DateModified` / `PKEY_FileAttributes` から取るが、実属性をそのまま載せては
-ならない。ボリュームのルートの実属性は隠し＋システム（`C:` は実測 `0x16`）で、載せると隠し
-ファイル非表示のときに PC からドライブが消える。取得に失敗したドライブは `0xFFFFFFFF`
-（`INVALID_FILE_ATTRIBUTES`）を返し、載せると全ビットが立つ。`DIRECTORY` / `HIDDEN` / `SYSTEM` は
-名前空間側（`SFGAO_*`）の答えを正とし、実属性からは `READONLY` や `REPARSE_POINT` のように
-`SFGAO_*` では表せないビットだけを取る。
+**An FS that takes the real attributes from another route collides with the namespace side's answer** (#1571). `ShellFileSystem` takes
+the size, modification time and real file attributes from `IShellItem2::GetPropertyStore(GPS_FASTPROPERTIESONLY)` +
+`PKEY_Size` / `PKEY_DateModified` / `PKEY_FileAttributes`, but it must not attach the real attributes
+as they are. The real attributes of a volume root are hidden + system (`C:` is `0x16` by measurement), and attaching them makes drives disappear from This PC when hidden
+files are off. A drive for which retrieval failed returns `0xFFFFFFFF`
+(`INVALID_FILE_ATTRIBUTES`), and attaching it sets every bit. For `DIRECTORY` / `HIDDEN` / `SYSTEM`,
+the namespace side's (`SFGAO_*`) answer is authoritative, and from the real attributes it takes only the bits that `SFGAO_*` cannot express, such as `READONLY` and `REPARSE_POINT`.
 
-> `GPS_DEFAULT` を選んではならない。値を持たない項目に対して実体へ問い合わせに行くため、
-> 到達できないネットワークドライブ 1 件で **513ms** ブロックした（実測）。`get_item` は UI
-> スレッドからも呼ばれる。
+> Do not choose `GPS_DEFAULT`. For an item that has no value it goes to query the real object, and
+> a single unreachable network drive blocked for **513ms** (measured). `get_item` is also called from the UI
+> thread.
 
-### 3.2 よく上書きするデフォルトありメソッド
+### 3.2 Methods with defaults that are often overridden
 
-- `open_read(path)` — 読み取りストリーム。既定は `Unsupported` エラー。**読めるなら実装必須**。
-- `open_read_bounded(path, limit, cancel)` — 先頭 `limit` バイトまでの読み取りストリーム（#1091）。既定は
-  `open_read()` + `take(limit)` で、**遅延ストリームを返す FS はこのままでよい**（途中で drop すれば
-  以降の転送は起きない）。`cancel` は読み口が止められる FS へ届けるための口（#2108）——書庫は
-  `ArchiveProvider::read_entry_bounded()` へ渡して NAS の一過性エラーからの再開待ちと tar 系の
-  エントリ境界で効かせ、provider の失敗はキャンセル済みなら `OperationCancelled` へ畳む
-  （`list_directory` と同じ規則）。既定実装はトークンを見ない。上書きが要るのは次の 2 種類:
-  - **`open_read()` が実体を丸ごと構築してから返す FS** — `ArchiveFileSystem` は
-    `ArchiveProvider::read_entry()` でエントリ全体を `Vec<u8>` へ展開してから `Cursor` を返すため、
-    読み側で打ち切っても戻ってきた時点で手遅れ。`ArchiveProvider::read_entry_bounded()` へ委譲して
-    展開量そのものを抑える。
-  - **`open_read()` を他 FS へ委譲する FS** — `SearchFileSystem` のように委譲するなら
-    `open_read_bounded()` も同じ相手へ `cancel` ごと転送する。既定のままだと委譲先の上書きが呼ばれず、防御が
-    黙って無効になる。
+- `open_read(path)` — a read stream. The default is an `Unsupported` error. **Required if it can be read.**
+- `open_read_bounded(path, limit, cancel)` — a read stream up to the first `limit` bytes (#1091). The default is
+  `open_read()` + `take(limit)`, and **an FS that returns a lazy stream can leave it as is** (if dropped midway,
+  no further transfer happens). `cancel` is an entry point for delivering it to an FS whose reader can be stopped (#2108) — an archive passes it to
+  `ArchiveProvider::read_entry_bounded()` to make it take effect on the wait for resumption after a transient NAS error and on the
+  entry boundaries of tar families, and if the provider's failure occurred after cancellation it is folded into `OperationCancelled`
+  (the same rule as `list_directory`). The default implementation does not look at the token. Overriding is needed in two kinds of cases:
+  - **An FS whose `open_read()` builds the whole entity before returning** — `ArchiveFileSystem` expands the entire entry into a `Vec<u8>` with
+    `ArchiveProvider::read_entry()` and then returns a `Cursor`, so truncating on the reading side
+    is too late once it comes back. Delegate to `ArchiveProvider::read_entry_bounded()` to limit the amount extracted itself.
+  - **An FS that delegates `open_read()` to another FS** — if it delegates like `SearchFileSystem`,
+    forward `open_read_bounded()` to the same party too, together with `cancel`. With the default, the delegate's override is not called and the defense is
+    silently disabled.
 
-  「サイズを見てから読む」形の事前ガードだけでは足りない。`FileItem::size` は FS 由来の**申告値**で、
-  実際に読めるバイト数の上限を保証しない（zip はヘッダーの申告を見ずに読み切り、`.gz` の ISIZE は
-  2^32 の剰余、単体圧縮の `.bz2` / `.xz` / `.zst` / `.lz4` は列挙サイズが `0`）。先頭 N バイトだけ要る
-  呼び出し側（プレビュー・リンクファイル解決・内容検索）は必ずこの入口を使う。
-- `read_many_bounded(paths, limit, cancel, on_entry)` — 複数のパスを先頭 `limit` バイトずつまとめて読み、
-  1 件ずつ `on_entry(添字, 結果)` へ届ける（#2636。各添字にちょうど 1 回、順は任意）。既定は各件
-  `open_read_bounded()` を読み切る繰り返し。`ArchiveFileSystem` は `ArchiveProvider::read_entries_bounded()`
-  へ委譲し、ソリッド 7z を 1 パスで復号する（1 件ずつだと N 件で O(N²)）。使うのは書庫内画像の
-  サムネイル（`thumbnail.rs` の `ArchiveReadCoordinator`）。**他 FS へ委譲する FS は転送しなくても
-  正しい**——既定実装は自分の `open_read_bounded()` を呼ぶので、そちらの転送がそのまま効く。
-- **`open_read()` を他 FS へ委譲する FS（`SearchFileSystem` など）が `open_read_bounded()` と同じく転送すべき
-  読み口が、あと 3 つある**。既定はどれも `open_read()` 相当で、転送しないと委譲先の上書きが呼ばれず黙って
-  無効になる。
-  - `open_read_for_verify(path)`（#1387）— コピー後の検証で、書いたばかりの宛先を読み直す口。キャッシュを
-    迂回できる FS（ローカル）が上書きする。
-  - `open_read_with_password(path, source)`（#2187）— 暗号化書庫の鍵を調達しながら開ける版。尋ねてよいのは
-    利用者が明示的に始めた経路（コピー／移動ジョブ）だけで、プレビュー・内容検索・ネスト進入は呼ばない。
-    転送しないと、検索結果・タグ一覧を出所にしたコピーだけ鍵を尋ねなくなる。
-  - `file_identity(path)` — 実体の識別子（ボリュームのシリアル番号と FileId）。取れなければ `None`
-    （`None` は「別物」の意味ではない）。ハンドルを開くので UI スレッドから呼ばない。
-- `preserves_listing_order()` — 合成リスティングで表示順を固定したいとき `true`。
-- `name_equivalence()` — 名前をどこまで同一視する FS か（#970 / #1162）。パスの大小を区別するなら
-  `NameEquivalence::Exact`。既定は `IgnoreCase`（Windows ローカル FS の挙動）。一括リネームの衝突検出が
-  この宣言でキーの正規化を切り替えるため、区別するサーバー（`sftp://` / `ftp://` / `webdav://`）は
-  必ず宣言する。書庫（`ArchiveFileSystem`、#1477）も `Exact`（provider の照合が厳密一致のため）。宣言し忘れると `readme.txt` → `README.TXT` が「自分自身への改名」と誤認され、既存
-  ファイルとの衝突を検出できない（サーバー次第では黙って上書きになる）。OneDrive / SharePoint /
-  Dropbox は既定のままでよい。Box は大小に加えて分音記号も区別しないので `IgnoreCaseAndAccents`
-  （#1162）。Google Drive は同名共存を許すためパスキーでは扱えず、能力ベースの一意名解決
-  （`resolve_existing`）の領分なので `Exact`。
-  **粗い側へ倒しすぎないこと**: 実態より粗く畳むと別物が衝突と読まれ、クラウド転送の上書きが
-  無関係なファイルを消す。細かすぎる宣言は 409 で止まるだけで実体は失われない。
-- `get_display_name(path)` — この場所の表示名（タブのキャプション）。既定は
-  `Path::file_name()` で、**境界パスの最終セグメントがそのまま見せられる FS だけ**が既定のままで
-  よい。上書きが要るのは 2 種類:
-  - **パスを見ても分からない名前を持つ FS** — シェル（COM 由来の `ごみ箱`）・検索
-    （`検索: report type:image`）・タグ集約（定義表が持つタグ名）・Seafile（ライブラリ `/<repo_id>` は
-    ライブラリ名。控え済みのときだけ答え、それ以外は `None`）・MEGA（区間が常にノードハンドルなので、
-    取得済みのツリーから名前を引く。ルートはログイン名。未取得ならハンドルのまま）。
-    疑似ルート（OneDrive / SharePoint / セクション見出し / サーバー共有のホスト名）やローカル
-    （既知フォルダーのローカライズ名、#2320）も上書きする。書庫も上書きするが、返すのは既定と同じ
-    最終セグメント。上書きする FS の網羅は `fn get_display_name` の grep を正典とする。
-  - **境界パスの綴りが表示名でない FS** — URL 系クラウド（セグメントがパーセントエンコード
-    済み）とフラット ID のクラウド（`to_fs_path()` が返すのは裸の id）。この場合は
-    **`None` を返す**。呼び出し元（`Navigator::get_display_name`）は
-    `FS → VirtualPath::file_name() → address_bar_path()` の順で名前を探すので、`None` で
-    ドメイン側の復号済みの綴り・セグメント表示名へ落ちる。ここで既定のまま放置すると
-    タブだけが `%E6%97%A5%E6%9C%AC%E8%AA%9E` になる（#1791。REST / Graph の両基盤で宣言済み
-    なので、その上に乗る新サービスは何もしなくてよい）。**呼び出し元にサービス名の分岐を
-    足して回らないこと** — 許可リストは次のサービスで必ず取りこぼす。
-- `parent(path)` / `canonicalize_path(path)` / `resolve_canonical_path(path)` — 必要に応じて。
-- `resolve_virtual_path(path)` — **祖先を持たないロケーション表現を持つ FS だけ**（既定は素通し）。
-  フラット ID のクラウド（`gdrive://{id}` / `box://{id}`）がこれで、単一セグメントのパスへ
-  **ルートまでの**チェーンを API で補う。`go_up()` と、タグ集約の「場所」列（#1778）が
-  この 1 つの口を共有する。**部分的なチェーンは返さない**——途中から始まる絶対所在は自己整合して
-  しまい、受け取り側の照合では気付けない。揃わないなら入力のまま返して空欄へ倒す。
-- `unresolved_cause()` — **新しい FS は実装しない**（既定 `None`）。実装するのは
-  `UnresolvedFileSystem` だけで、「まだ解決できていない場所」の埋め草であることを名乗る
-  （#1802）。タブは必ず何らかの `FileSystem` を持つため、ログイン・接続の前に復元された
-  クラウド／接続型のタブを**ローカル FS で埋めていた**のが元の欠陥——そのタブだけ名前が
-  境界パスの綴りになり、列挙・転送は URL をローカルパスとして受けて「無効なファイル名です」に
-  なる。`Navigator::prepare_refresh` はこれを唯一の根拠に FS を引き直すので、ログイン後は
-  タブ切替・再列挙で復帰する。埋め草の `exists` は `false`（一意名の解決が「空いているか」を
-  尋ねる用途）だが、`try_exists` は理由ごと `Err`（#2163）——既定の `Ok(false)` は「確かに
-  無い」の契約に反する。現状の消費側（タグ掃除は resolver 経由・Undo の破棄は
-  `as_shell_actionable` の関門）には埋め草が届かないが、タブの `current_fs` から `try_exists`
-  を引く消費側が増えた時点で未ログインのタブが恒久削除の根拠になるので、先に塞いである。
-- `retire()`（#1593、既定 no-op）— **このインスタンスを以後使わせない**。ホルダーがキャッシュから外すのと
-  同じ場所で呼ぶ。`Arc<dyn FileSystem>` は既にタブ・実行中ジョブへ配られており、外しても配った先には届かない
-  ので、これが配った先ごと無効化する唯一の手段（以後の操作は `AppError::FileSystemRetired` で失敗させる）。
-  **資格情報やセッションを自分で保持している FS は実装が必須**（接続型 FS・WebDAV・S3・Seafile・MEGA）。クラウド FS
-  は資格情報が共有の `AuthService` 側にあり、ログアウトでトークンが消えるので実装しない。retire したインスタンスは
-  復活せず、開き直すとホルダーが保存済みプロファイルから新しいインスタンスを作る。
-- `resource_key(path)`（#1475）— 並列実行の可否を決める資源キー。`None` は「FS インスタンスそのものが
-  キー」（クラウド / 接続型の既定）。**ローカルと書庫だけが上書きする**。
-- `backing_file()`（#1477）— この FS 全体が載っている物理ファイル（物理書庫の書庫 FS なら書庫ファイル）。
-  既定 `None`。書庫 FS はペインごとに別インスタンスで、ポインター比較（`is_same_filesystem`）では同じ書庫を
-  2 つのペインで開いても「別の FS」になるため、`is_same_store`（`backing_file` が一致する別インスタンスも
-  同一とみなす）が自己転送・冗長転送の判定に使う。書庫の自己移動を断る `refuse_archive_self_move`
-  （`application/job_manager/jobs.rs`）と D&D の判定（`domain/drop_target.rs`）がこの口を読む。
-  ネストした書庫（一時コピー）は `None`。
-- `filesystem_location(path)`（#2299）— 場所が実フォルダーに対応するなら、その絶対パス。対応しなければ
-  `None`（Shell の名前空間ルートも `None`）。
-- `namespace_parsing_name(path)`（#2416）— `path` が名前空間の場所の別名なら正規の解析名（Shell の
-  `shell:RecycleBinFolder` → `::{645FF040-…}` など）。正規化が要らなければ `None`。
+  A pre-guard of the "look at the size first and then read" form is not enough. `FileItem::size` is a **declared value** from the FS and
+  does not guarantee an upper bound on the number of bytes that can actually be read (zip reads to the end without looking at the header's declaration, the ISIZE of `.gz` is
+  modulo 2^32, and the enumerated size of single-file compression `.bz2` / `.xz` / `.zst` / `.lz4` is `0`). Callers that need only the first N bytes
+  (preview, link file resolution, content search) must always use this entry point.
+- `read_many_bounded(paths, limit, cancel, on_entry)` — reads multiple paths together, the first `limit` bytes of each, and
+  delivers them one at a time to `on_entry(index, result)` (#2636; exactly once for each index, in any order). The default is a repetition of
+  `open_read_bounded()` read to the end for each item. `ArchiveFileSystem` delegates to `ArchiveProvider::read_entries_bounded()`
+  and decodes a solid 7z in one pass (one at a time would be O(N²) for N items). It is used for thumbnails of images inside archives
+  (`ArchiveReadCoordinator` in `thumbnail.rs`). **An FS that delegates to another FS is correct even without forwarding** — the default implementation calls its own
+  `open_read_bounded()`, so that side's forwarding takes effect as is.
+- **There are three more read entry points that an FS that delegates `open_read()` to another FS (such as `SearchFileSystem`) should forward, just like `open_read_bounded()`.**
+  The defaults of all of them are the equivalent of `open_read()`, and if not forwarded the delegate's override is not called and they are silently
+  disabled.
+  - `open_read_for_verify(path)` (#1387) — in post-copy verification, the entry point that rereads the destination just written. An FS that can
+    bypass the cache (local) overrides it.
+  - `open_read_with_password(path, source)` (#2187) — a version that can open while procuring the key of an encrypted archive. Asking is allowed only on routes
+    the user started explicitly (copy / move jobs), and the preview, content search and nested entry do not call it.
+    If not forwarded, only copies sourced from search results or the tag list would stop asking for the key.
+  - `file_identity(path)` — the identifier of the entity (the volume serial number and FileId). `None` if it cannot be obtained
+    (`None` does not mean "a different thing"). It opens a handle, so do not call it from the UI thread.
+- `preserves_listing_order()` — `true` when you want to fix the display order in a synthetic listing.
+- `name_equivalence()` — how far the FS regards names as identical (#970 / #1162). `NameEquivalence::Exact` if path case is distinguished.
+  The default is `IgnoreCase` (the behavior of the Windows local FS). Conflict detection in batch rename switches the key normalization by
+  this declaration, so servers that distinguish case (`sftp://` / `ftp://` / `webdav://`) must
+  declare it. Archives (`ArchiveFileSystem`, #1477) are also `Exact` (because the provider's matching is exact). If you forget to declare it, `readme.txt` → `README.TXT` is mistaken for "a rename to itself" and a conflict with an existing
+  file cannot be detected (depending on the server, it silently becomes an overwrite). OneDrive / SharePoint /
+  Dropbox can stay at the default. Box does not distinguish diacritics as well as case, so it is `IgnoreCaseAndAccents`
+  (#1162). Google Drive allows same-named items to coexist, so it cannot be handled by a path key, and it is the domain of capability-based unique name resolution
+  (`resolve_existing`), hence `Exact`.
+  **Do not tilt too far to the coarse side**: if folded coarser than reality, different things are read as conflicting, and a cloud transfer's overwrite
+  deletes an unrelated file. A declaration that is too fine just stops with a 409 and no entity is lost.
+- `get_display_name(path)` — the display name of this location (the tab caption). The default is
+  `Path::file_name()`, and **only an FS where the last segment of the boundary path can be shown as is** may
+  leave the default. Overriding is needed in two kinds of cases:
+  - **An FS that has a name you cannot tell from the path** — the shell (the COM-derived `Recycle Bin`), search
+    (`Search: report type:image`), tag aggregation (the tag name held by the definition table), Seafile (a library `/<repo_id>` is
+    the library name. It answers only when it has been noted, and otherwise `None`), and MEGA (the segments are always node handles,
+    so the name is looked up from the already fetched tree. The root is the sign-in name. If not yet fetched, the handle as is).
+    Pseudo roots (OneDrive / SharePoint / section headings / the host name of a server share) and local
+    (the localized names of known folders, #2320) also override it. Archives also override it, but what they return is the same last
+    segment as the default. The exhaustive list of FSes that override is the grep of `fn get_display_name`.
+  - **An FS where the spelling of the boundary path is not the display name** — URL-based clouds (segments are percent-encoded)
+    and flat-ID clouds (what `to_fs_path()` returns is the bare id). In this case
+    **return `None`**. The caller (`Navigator::get_display_name`) looks for a name in the order
+    `FS → VirtualPath::file_name() → address_bar_path()`, so `None` falls to the domain side's decoded spelling / segment display name.
+    If left at the default here, only the tab becomes `%E6%97%A5%E6%9C%AC%E8%AA%9E` (#1791. Both the REST and Graph foundations have already declared it,
+    so a new service riding on them need do nothing). **Do not go around adding branches by service name to the caller** —
+    an allowlist will always miss the next service.
+- `parent(path)` / `canonicalize_path(path)` / `resolve_canonical_path(path)` — as needed.
+- `resolve_virtual_path(path)` — **only for an FS whose location representation has no ancestors** (the default passes through).
+  Flat-ID clouds (`gdrive://{id}` / `box://{id}`) are this, and it fills in a chain **up to the root** for a single-segment path with the API. `go_up()` and the "Location" column of tag aggregation (#1778)
+  share this one entry point. **Do not return a partial chain** — an absolute location that starts midway becomes self-consistent
+  and the matching on the receiving side cannot notice it. If it cannot be completed, return the input as is and fall back to blank.
+- `unresolved_cause()` — **a new FS does not implement it** (default `None`). Only
+  `UnresolvedFileSystem` implements it, to announce that it is a stand-in for "a location not yet resolved"
+  (#1802). A tab always holds some `FileSystem`, so the original defect was that a cloud / connection-based tab restored before sign-in or connection was
+  **filled with the local FS** — only that tab had its name become the spelling of
+  the boundary path, and enumeration and transfer received the URL as a local path and gave "Invalid file name".
+  `Navigator::prepare_refresh` uses this as the sole basis to look up the FS again, so after sign-in
+  it recovers on a tab switch or re-enumeration. The stand-in's `exists` is `false` (for the use of unique name resolution asking "is it free?"), but `try_exists` is an `Err` with its reason (#2163) — the default
+  `Ok(false)` violates the contract of "certainly absent". At present the consumers (tag cleanup goes through the resolver, and the discarding of Undo goes through the
+  gate of `as_shell_actionable`) do not receive the stand-in, but once there is a consumer that pulls `try_exists` from a tab's `current_fs`, a tab that is not signed in becomes
+  the basis for permanent deletion, so it is blocked in advance.
+- `retire()` (#1593, default no-op) — **do not let this instance be used from now on**. Call it in the same place where the holder removes it from the cache.
+  The `Arc<dyn FileSystem>` has already been handed out to tabs and running jobs, and removing it does not reach the recipients, so
+  this is the only means of invalidating it including the recipients (subsequent operations fail with `AppError::FileSystemRetired`).
+  **It is mandatory to implement for an FS that holds credentials or a session itself** (connection-based FSes, WebDAV, S3, Seafile, MEGA). A cloud FS
+  has its credentials on the shared `AuthService` side and the token disappears at sign-out, so it does not implement it. A retired instance
+  is not revived, and on reopening the holder creates a new instance from the saved profile.
+- `resource_key(path)` (#1475) — the resource key that decides whether parallel execution is allowed. `None` means "the FS instance itself is the
+  key" (the default for clouds / connection-based). **Only local and archives override it.**
+- `backing_file()` (#1477) — the physical file on which this whole FS rests (the archive file for the archive FS of a physical archive).
+  Default `None`. An archive FS is a separate instance per pane, and with pointer comparison (`is_same_filesystem`), even the same archive opened in
+  two panes would be "different FSes", so `is_same_store` (which regards another instance with a matching `backing_file` as
+  the same) is used to decide self-transfer and redundant transfer. `refuse_archive_self_move`, which refuses an archive's self-move
+  (`application/job_manager/jobs.rs`), and the drag-and-drop decision (`domain/drop_target.rs`) read this entry point.
+  A nested archive (a temporary copy) is `None`.
+- `filesystem_location(path)` (#2299) — if the location corresponds to a real folder, its absolute path. If it does not,
+  `None` (the shell's namespace root is also `None`).
+- `namespace_parsing_name(path)` (#2416) — if `path` is an alias of a namespace location, the canonical parsing name (the shell's
+  `shell:RecycleBinFolder` → `::{645FF040-…}` and the like). `None` if no normalization is needed.
 
-### 3.3 ケイパビリティ・アクセサ（既定 `None` ＝ 非対応）
+### 3.3 Capability accessors (default `None` = unsupported)
 
-- `as_writable()` → `Option<&dyn WritableFileSystem>`（変更操作に対応するなら `Some(self)`）
-- `as_compressible()` → 圧縮/展開
-- `as_shell_actionable()` → OS シェルの実行/プロパティ
-- `as_web_openable()` → 外部オープン用 Web URL の提供（#857 / #858）
-- `as_watchable()` → 外部変更監視（#693）
-- `as_searchable()` → サーバーサイド検索 API（#1301）。`Some` を返すとバックエンドは 1 リクエストの検索へ
-  切り替える（無ければ `list_directory` の再帰走査）。実装するのはクラウド FS と `ShellFileSystem`（S3 など実装しない FS は走査になる）
-- `as_live_search()` → 検索結果一覧を起点フォルダーの監視イベントで追従させる口（#2250）。`SearchFileSystem` が、
-  走査で結果を集めていて基底 FS が `as_watchable()` を持ち、条件が空でなく、空フォルダー検索（`empty:folders`）でない場合だけ `Some`
-- `as_exportable()` → 本体バイトを持たない項目の**変換書き出し**（#1874）。`Some(self)` は「必ず変換する」ではなく、変換するかは項目ごとに `export_plan` が答える。**見に行くのはコピーと外部への D&D／貼り付けだけ**で、ハッシュ検証・ファイル分割・重複走査は `open_read` を直に呼ぶ
+- `as_writable()` → `Option<&dyn WritableFileSystem>` (`Some(self)` if it supports change operations)
+- `as_compressible()` → compress/extract
+- `as_shell_actionable()` → execute/properties via the OS shell
+- `as_web_openable()` → providing a Web URL for external open (#857 / #858)
+- `as_watchable()` → watching for external changes (#693)
+- `as_searchable()` → a server-side search API (#1301). Returning `Some` makes the backend
+  switch to a one-request search (otherwise a recursive walk of `list_directory`). The implementers are cloud FSes and `ShellFileSystem` (an FS that does not implement it, such as S3, falls back to a walk)
+- `as_live_search()` → an entry point that makes a search result list follow the watch events of the origin folder (#2250). `SearchFileSystem` returns `Some` only when
+  it is collecting results by walking, the base FS has `as_watchable()`, the condition is not empty, and it is not an empty-folder search (`empty:folders`)
+- `as_exportable()` → **conversion export** of items that have no body bytes (#1874). `Some(self)` does not mean "always convert"; whether to convert is answered per item by `export_plan`. **Only copy and drag-and-drop / paste to outside look at it**; hash verification, file splitting and duplicate scanning call `open_read` directly
 
-**これらを別の FS インスタンスへ丸ごと委譲するなら、`delegation_base()` で基底 FS を名乗ること**
-（#1763）。同一性判定（`is_same_filesystem`）はインスタンスの番地で答えるので、名乗らないと
-「読み書きも OS シェル操作も基底が行うのに、基底とは別の FS」という状態になる。冗長（no-op）
-ガード・自己/子孫への move 拒否・D&D の既定 move・ネイティブ転送の振り分けが**その FS を出所に
-した途端に軒並み効かなくなる**——検索結果（`SearchFileSystem`）で実際に起きた。名乗るのは自分の
-1 段下だけでよく、入れ子は `is_same_filesystem` 側が剥がし切る。書き忘れは
-`tests/filesystem_delegation_identity_test.rs` が落とす。
+**If you delegate all of these to another FS instance, announce the base FS with `delegation_base()`**
+(#1763). Identity decisions (`is_same_filesystem`) are answered by the address of the instance, so if you do not announce it,
+you get the state "reading, writing and OS shell operations are all done by the base, yet it is a different FS from the base". The redundant (no-op)
+guard, the refusal of moving into oneself or a descendant, the default move of drag and drop, and the dispatch of native transfer **all stop working
+the moment that FS is made the source** — this actually happened with search results (`SearchFileSystem`). You need to announce only one level below yourself, and nesting is
+peeled off completely by `is_same_filesystem`. Forgetting it fails `tests/filesystem_delegation_identity_test.rs`.
 
-`as_shell_actionable()` と `as_web_openable()` は**実行（Enter / ダブルクリック）の受け皿**で、
-`FileExecuteController::open_file_item` がアクティブペインの FS に対して
-シェル能力 → Web URL 能力 の順に評価する。どちらも `None` の FS では開く先が無いため
-`ExternalOpenUnavailable` をトーストで知らせる（無反応にはしない）。OS シェルで直接開けない
-FS（クラウド）は `as_web_openable()` を実装すること。
+`as_shell_actionable()` and `as_web_openable()` are **the receivers of execution (Enter / double-click)**, and
+`FileExecuteController::open_file_item` evaluates them against the active pane's FS in the order
+shell capability → Web URL capability. For an FS where both are `None` there is nowhere to open it, so
+`ExternalOpenUnavailable` is shown as a toast (it is never left unresponsive). An FS that the OS shell cannot open directly
+(clouds) must implement `as_web_openable()`.
 
-この評価の**前段**に、リンクファイル（`.lnk` / `.url`）の参照先解決が入る（#1054 / #1055 /
-#1062）。投入は FS 種別に依らず、`ShortcutResolveJob` が同じ `as_shell_actionable()` で解決の
-入口を選ぶ:
+**Before** this evaluation comes the resolution of the target of link files (`.lnk` / `.url`) (#1054 / #1055 /
+#1062). Submission does not depend on the FS kind, and `ShortcutResolveJob` chooses the entry point of resolution with the same `as_shell_actionable()`:
 
-| 置き場所の FS | 入口 | 読み方 |
+| FS of the location | Entry point | How it reads |
 | --- | --- | --- |
-| シェル能力あり（ローカル / シェル名前空間 / 検索） | `ShortcutResolver::resolve` | パスをそのままシェル API へ渡す |
-| シェル能力なし（クラウド / WebDAV / S3 / Seafile / MEGA / FTP / SFTP / アーカイブ） | `ShortcutResolver::resolve_remote` | `open_read()` → 一時ファイル → 同じ解釈 |
+| Has shell capability (local / shell namespace / search) | `ShortcutResolver::resolve` | Passes the path as is to the shell API |
+| No shell capability (cloud / WebDAV / S3 / Seafile / MEGA / FTP / SFTP / archive) | `ShortcutResolver::resolve_remote` | `open_read()` → a temporary file → the same interpretation |
 
-そのため**リンクファイルを載せうる FS は `get_item()` と `open_read()` を実装していること**
-（読めない・上限超過なら `Unresolved` として上表の従来経路へフォールバックし、無反応にはしない）。
-サイズ上限は 2 段で効かせる: **`get_item()` のサイズで事前に弾く**（ダウンロードも展開も起こさない
-速い経路）のに加え、実際の読み取りは **`open_read_bounded()` に上限を渡す**（#1091）。申告サイズは
-実際より小さいことがあり（zip の嘘ヘッダー・`.gz` の ISIZE の剰余）、前者だけでは素通りする。
-**サイズ 0（＝「不明」の代用値。単体圧縮の `.bz2` / `.xz` 等は `0` で列挙される）は拒否しない** —
-展開量は後者が抑えるので読みに行ってよい。
+Therefore **an FS that may hold link files must implement `get_item()` and `open_read()`**
+(if it cannot be read or exceeds the limit, it becomes `Unresolved` and falls back to the conventional route in the table above, and is never left unresponsive).
+The size limit is applied in two stages: **reject in advance by the size from `get_item()`** (a fast path that causes neither a download nor an extraction),
+and in addition the actual read **passes the limit to `open_read_bounded()`** (#1091). The declared size can be
+smaller than the real one (a zip with a lying header, the modulo of `.gz`'s ISIZE), and the former alone lets such a file through.
+**Size 0 (a substitute value for "unknown"; single-file compression `.bz2` / `.xz` and the like are enumerated as `0`) is not rejected** —
+the latter limits the amount extracted, so it is fine to go and read.
 
-リモート上のリンクファイルは、参照先の**開き方**も変わる:
+For a link file on a remote, **how the target is opened** also changes:
 
-- `.lnk` の参照先がファイル → リンクファイル自体をシェルへ渡せないので解決後のローカルパスを
-  実行する（`ShortcutTarget::LocalFile`。引数・作業ディレクトリは失われる）
-- `.url` の参照先が一般 Web URL → 解析した URL を `ShortcutTarget::WebUrl` で運びブラウザーへ渡す
-  （ローカルのように `.url` 自体をシェルへ委ねると、リンクファイルその物が開いてしまう）。
-  直接渡すのは `http` / `https` に限る
+- If the target of a `.lnk` is a file → the link file itself cannot be passed to the shell, so the resolved local path is
+  executed (`ShortcutTarget::LocalFile`; arguments and the working directory are lost)
+- If the target of a `.url` is a general Web URL → the parsed URL is carried as `ShortcutTarget::WebUrl` and handed to the browser
+  (if, as with local, the `.url` itself were left to the shell, the link file itself would open).
+  Only `http` / `https` are passed directly
 
-`WebOpenableFileSystem` は用途別に 2 メソッドを持つ（#858）。同じ項目でもデスクトップ
-Office に渡すべき URL とブラウザーに渡すべき URL が別物になるサービスがあるため:
+`WebOpenableFileSystem` has two methods by purpose (#858), because for some services the URL to give to desktop
+Office and the URL to give to the browser are different things even for the same item:
 
-| メソッド | 必須 | 返すもの |
+| Method | Required | What it returns |
 | --- | --- | --- |
-| `browser_url(path)` | ✅ | 既定ブラウザーで表示するための URL |
-| `document_url(path)` | 既定 `Err` | デスクトップ Office で開くための**ドキュメント直リンク** |
+| `browser_url(path)` | ✅ | The URL for displaying in the default browser |
+| `document_url(path)` | Default `Err` | A **direct document link** for opening in desktop Office |
 
-実行時は「Office 対象拡張子かつ `document_url()` が直リンクを返す」ときだけ Office URI
-（`ms-excel:ofe|u|{url}` 等）へ包み、それ以外は `browser_url()` をブラウザーへ渡す。直リンクを
-持たないサービス（Google Drive / Dropbox / Box）は `document_url()` を既定の `Err` のままに
-しておけばよい。
+At run time, only when "the extension is an Office target and `document_url()` returns a direct link" is it wrapped in an Office URI
+(`ms-excel:ofe|u|{url}` and the like), and otherwise `browser_url()` is handed to the browser. A service
+without a direct link (Google Drive / Dropbox / Box) can leave `document_url()` at the default `Err`.
 
-この振り分けは `application/web_open.rs` の `web_open_uri()` に集約してある。ペイン内の実行
-（`FileExecuteController::open_file_item`）と、`.url` のリンク先がクラウド上のファイルだった
-場合（`ShortcutResolveJob`、#1063）の両方がこの関数を通るため、経路によって開き方が
-食い違わない。
+This dispatch is consolidated in `web_open_uri()` in `application/web_open.rs`. Both the in-pane execution
+(`FileExecuteController::open_file_item`) and the case where the target of a `.url` is a file on a cloud
+(`ShortcutResolveJob`, #1063) go through this function, so the way of opening does not diverge between routes.
 
-拡張子の判定（`office_uri::is_office_document`）は `document_url()` を**呼ぶ前**に行う。
-直リンクの取得に API 往復を要する FS があるため、結果を捨てると分かっている呼び出しで
-UI スレッドを待たせないこと。
+The extension check (`office_uri::is_office_document`) is done **before** calling `document_url()`.
+Some FSes need an API round trip to obtain the direct link, so do not make the UI thread wait on a call that is known to discard the result.
 
-### 3.4 `WritableFileSystem`（`as_writable` で `Some` を返すなら）
+### 3.4 `WritableFileSystem` (if you return `Some` from `as_writable`)
 
-`create_dir_impl` / `create_file` / `rename` / `delete_items` / `copy_items` / `move_items` /
-`duplicate_item` / `update_timestamps` / `set_attributes` を実装する
-（`create_dir` は関門つきの提供メソッドで、実装するのは `create_dir_impl` のほう。後述）。
-`open_write` は既定実装（`Unsupported`）があるので必須ではない（書き込める FS は実装する）。
-`requires_create_before_write` / `supports_native_transfer` / `resolve_existing` は
-デフォルトありで、id ベースや非ネイティブ転送の FS が上書きする。
+Implement `create_dir_impl` / `create_file` / `rename` / `delete_items` / `copy_items` / `move_items` /
+`duplicate_item` / `update_timestamps` / `set_attributes`
+(`create_dir` is a provided method with a gate, and what you implement is `create_dir_impl`; see below).
+`open_write` has a default implementation (`Unsupported`), so it is not required (an FS that can be written to implements it).
+`requires_create_before_write` / `supports_native_transfer` / `resolve_existing` have
+defaults, and id-based FSes and FSes without native transfer override them.
 
-**`supports_native_transfer` の既定は `true`**（`WritableFileSystem`）。§4 の
-`ConnectionProvider::supports_native_transfer` の既定は `false` で、**逆**である。ネイティブ転送を
-持たない `WritableFileSystem` は `false` を返して、同一インスタンスの copy / move も
-`cross_fs_copy_items`（ストリーミング）へ流す。
+**The default of `supports_native_transfer` is `true`** (`WritableFileSystem`). The default of `ConnectionProvider::supports_native_transfer` in §4 is `false`, which is **the opposite**. A `WritableFileSystem` without
+native transfer returns `false`, and sends even same-instance copy / move to
+`cross_fs_copy_items` (streaming).
 
-デフォルトありで、必要な FS だけが上書きする宣言・口（網羅は `WritableFileSystem` の定義を正典とする）:
+Declarations and entry points that have defaults and are overridden only by the FSes that need them (the exhaustive list is the definition of `WritableFileSystem`):
 
-- `supports_exclusive_create()`（#1391 / #2627、既定 `false`）— `create_file` が**既存の実体を変えない**
-  ことの宣言。既存に触らず `AlreadyExists` を返すか、既存とは別の新しい実体を作って返せるときだけ `true`。
-  宣言するのは Local / SFTP / WebDAV / S3 / Seafile / MEGA / Graph（OneDrive / SharePoint）/ Box / Dropbox /
-  Google Drive で、FTP と書庫は既定の `false`（2026-10 時点で実装を grep して全数確認）。偽の FS では
-  チェックサムファイルのように「作ったものだけを自分の物として後始末する」処理が成り立たない。
-- `reports_landed_identity()` / `landed_identity(written)`（#2763、既定 `false` / `None`）— 境界パスの
-  区間が表示名でなく同一性（ノードハンドル）の FS の宣言と、書き込みで着いた項目の境界パスを引き直す口。
-  ジョブ層は新規ファイルを `親/名前` の合成パスで `open_write` へ渡すが、その形は一覧の行のキーにならない。
-  真の FS へのストリーミング転送（`copy_one_item`）は、ファイルの着地を `landed_identity` で引き直して
-  実績（頂点・配下）に載せ、配下の着地も控え、`create_dir` の失敗を伝播する（合成パスは親にできない）。
-  `landed_identity` は**通信しない**（書き込みの直後に手元の状態から引く）・**名前では引かない**。宣言するのは
-  MEGA だけ。タグ追従はこの実績から宛先キーを組む。
-- `supports_permanent_delete()`（#862、既定 `false`）— ごみ箱を経由しない恒久削除を保証できるか。
-  通常の削除がサーバー側のごみ箱送りになる FS は `false` のままにする。
-- `supports_trash_restore()` / `restore_trashed(items: &[TrashedItem], names, ..)`（#2712 / #2713 / #2756、既定
-  `false` / 未対応エラー）— 通常削除でサーバー側ごみ箱へ送った項目を Undo で元へ戻せるか。宣言してよい
-  のは、ごみ箱送りの結果から**戻す鍵（`TrashedItem::trash`）を得られる** FS だけ（Google Drive・Box・
-  OneDrive 個人用・Dropbox・MEGA。業務用 OneDrive / SharePoint は `items/{id}/restore` が 400 `notSupported` なので、
-  サイトの recycleBin（Graph beta）で戻す。削除の前後の一覧の差から鍵を取れた削除だけが Undo でき、取れなければ
-  その削除は鍵なし＝Undo 不可。#2750。Dropbox のフォルダーは `files/restore` が rev 必須で削除後は中身を列挙できないため、削除前に
-  控えた配下を鍵にする（#2751）。控えが取れない（大きすぎる・列挙に失敗した）フォルダーは鍵なし）。
-  宣言した FS は `delete_items` が `TrashedItem{src: 元パス, trash: 鍵}` を返す（鍵が元パスと同じとは限らない。
-  **消せた全項目が鍵を持つときだけ**返し、1 件でも鍵が無ければ材料なし）。`restore_trashed` の `src` は
-  復元前に元の場所の衝突を確かめるためのもので、実績（`TrashRestoreOutcome`）は**鍵で**返す。上書きや
-  改名を勝手にするサービスでは、別の項目がいれば復元を呼ばずに `AlreadyExists` で止める。
-  完全削除（`delete_items_permanently`）はこの経路に乗せない。
-  `can_move_to_trash(path)`（#1706、既定は真）は**項目ごと**の宣言で、ローカルでは名前の形
-  （末尾ピリオド / スペース・裸の予約デバイス名）でごみ箱へ送れない項目を偽にする。
-- `native_move_rewrites_data(srcs, dest)`（#2621、既定 `false`）— ネイティブ move が実質
-  「コピーして消す」になるか。真だと検証つき移動は「コピー → 検証 → 一致した出所だけ削除」へ回る。
-  ローカルは出所のどれかが宛先と別ボリュームのとき真。迷うときは真（遅くなるだけで出所は失わない）。
-- `rename_batch(items, intent, owner, cancel, progress)`（#2346）— 一括リネームの口。既定は項目ごとの
-  `rename` を逐次実行し、最初の失敗で止まる（自動ロールバックしない）。
-- `set_attributes_masked(path, attributes, mask)`（#1464）— `mask` のビットだけを変える。既定は
-  `set_attributes` へ委ねる。`set_attributes` の値は全ビットの絶対値で、ローカルでは圧縮 `C` / 暗号化 `E`
-  の差分が実処理（解凍・復号）になるため、一覧や記録の値から書くときはこちらを使う。
-- `open_overwrite_existing(path)`（#1369）— 既存ファイルの中身だけを置き換える書き込み口（作らない・
-  属性を変えない）。既定は `open_write`。
-- `begin_write_batch()` / `commit_write_batch()`（#1477）— 転送ジョブ 1 回ぶんの書き込みを挟む対の口。
-  既定は何もしない。全体を書き直す形式（書庫）だけが、間の書き込みを仮置きして commit でまとめて確定する。
-  `Err` の commit は仮置きが 1 件も確定していない契約で、呼び出し側は成功と報告した項目を失敗へ戻す。
-  `backing_file()` を使う自己転送ガードは §3.2。
-- タイムスタンプ・ゾーン系の宣言と口（`timestamp_change_support` / `read_timestamps` /
-  `supports_attribute_change` / `supports_zone_identifier_removal` / `remove_zone_identifier`）— 既定は
-  いずれも非対応。`timestamp_change_support` に FS 名は並べない（#1862。文書側の表は
-  `docs/dev/specs/ui/dialogs/properties.md` の §4.3 だけ）。
+- `supports_exclusive_create()` (#1391 / #2627, default `false`) — a declaration that `create_file` **does not change an existing entity**.
+  `true` only when it either returns `AlreadyExists` without touching the existing one, or can create and return a new entity separate from the existing one.
+  The ones that declare it are Local / SFTP / WebDAV / S3 / Seafile / MEGA / Graph (OneDrive / SharePoint) / Box / Dropbox /
+  Google Drive, and FTP and archives stay at the default `false` (all confirmed by grepping the implementations as of 2026-10). For an FS where it is false,
+  processing that "cleans up only what it created as its own", such as checksum files, does not hold.
+- `reports_landed_identity()` / `landed_identity(written)` (#2763, default `false` / `None`) — a declaration for an FS whose
+  boundary-path segments are an identity (a node handle) rather than a display name, and an entry point to look up again the boundary path of the item that landed by writing.
+  The job layer passes a new file to `open_write` as a composed path `parent/name`, but that form is not the key of a row in the listing.
+  For streaming transfer to an FS where this is true (`copy_one_item`), the landing of a file is looked up again with `landed_identity` and
+  put into the results (the apex and what is underneath), the landings underneath are also noted, and a failure of `create_dir` is propagated (a composed path cannot be a parent).
+  `landed_identity` **does not communicate** (it looks up from the state at hand right after the write) and **does not look up by name**. Only
+  MEGA declares it. Tag following builds the destination key from these results.
+- `supports_permanent_delete()` (#862, default `false`) — whether permanent deletion that does not go through the Recycle Bin can be guaranteed.
+  An FS where normal deletion goes to a server-side trash stays `false`.
+- `supports_trash_restore()` / `restore_trashed(items: &[TrashedItem], names, ..)` (#2712 / #2713 / #2756, default
+  `false` / unsupported error) — whether an item sent to the server-side trash by normal deletion can be returned to its original place by Undo. Only an FS that **can obtain
+  the key to restore (`TrashedItem::trash`) from the result of sending to the trash** may declare it (Google Drive, Box,
+  OneDrive Personal, Dropbox, MEGA. For OneDrive Business / SharePoint, `items/{id}/restore` gives 400 `notSupported`, so they restore via
+  the site's recycleBin (Graph beta). Only a deletion for which the key could be obtained from the difference between the listings before and after the deletion can be undone, and if it cannot be obtained
+  that deletion has no key = it cannot be undone. #2750. For a Dropbox folder, `files/restore` requires a rev and the contents cannot be enumerated after deletion, so
+  the contents recorded before deletion are used as the key (#2751). A folder for which a record cannot be taken (too large, or enumeration failed) has no key).
+  An FS that declares it has `delete_items` return `TrashedItem{src: original path, trash: key}` (the key is not necessarily the same as the original path.
+  It is returned **only when all the items that could be deleted have a key**, and if even one lacks a key, there is no material). The `src` of `restore_trashed` is
+  for checking the original location for a conflict before restoring, and the results (`TrashRestoreOutcome`) are returned **by key**. For a service that overwrites or
+  renames on its own, if another item is there it stops with `AlreadyExists` without calling the restore.
+  Permanent deletion (`delete_items_permanently`) is not put on this route.
+  `can_move_to_trash(path)` (#1706, default true) is a declaration **per item**, and on local it makes false an item that cannot be sent to the Recycle Bin because of the shape of its name
+  (a trailing period / space, a bare reserved device name).
+- `native_move_rewrites_data(srcs, dest)` (#2621, default `false`) — whether a native move is effectively
+  "copy and delete". If true, a verified move goes the route "copy → verify → delete only the sources that matched".
+  Local is true when any of the sources is on a different volume from the destination. When unsure, true (it only gets slower and the source is not lost).
+- `rename_batch(items, intent, owner, cancel, progress)` (#2346) — the entry point for batch rename. The default runs the per-item
+  `rename` sequentially and stops at the first failure (no automatic rollback).
+- `set_attributes_masked(path, attributes, mask)` (#1464) — changes only the bits of `mask`. The default delegates to
+  `set_attributes`. The value of `set_attributes` is the absolute value of all bits, and on local the difference of compressed `C` / encrypted `E`
+  becomes real processing (decompression, decryption), so use this when writing from a value in the list or in a record.
+- `open_overwrite_existing(path)` (#1369) — a write entry point that replaces only the contents of an existing file (does not create it and
+  does not change attributes). The default is `open_write`.
+- `begin_write_batch()` / `commit_write_batch()` (#1477) — a paired entry point that brackets the writes of one transfer job.
+  The default does nothing. Only formats that rewrite the whole (archives) hold the writes in between provisionally and finalize them together at commit.
+  A commit that is an `Err` has the contract that none of the provisional writes has been finalized, and the caller reverts the items it had reported as successes to failures.
+  The self-transfer guard that uses `backing_file()` is in §3.2.
+- Declarations and entry points for timestamps and zones (`timestamp_change_support` / `read_timestamps` /
+  `supports_attribute_change` / `supports_zone_identifier_removal` / `remove_zone_identifier`) — the defaults are
+  all unsupported. Do not list FS names in `timestamp_change_support` (#1862; the only table on the documentation side is §4.3 of
+  `docs/dev/specs/ui/dialogs/properties.md`).
 
-- **作成・改名は `(親, 名前)` で受ける**（#1855）。`create_dir(parent, name, owner)` /
+- **Creation and rename receive `(parent, name)`** (#1855). `create_dir(parent, name, owner)` /
   `create_file(parent_path, base_name, owner)` / `rename(target, new_name, owner)` /
-  `resolve_existing(dir, name)` はいずれも名前を別引数で取り、**呼び出し側が連結しない**。
-  連結してから `Path::file_name()` / `Path::parent()` で割り戻す形は、**名前に区切りを
-  持てる FS で壊れる**——Google Drive は項目名に `/` と `\` を許すので、`a/b` が名前 `b`・
-  親「存在しない id」に割れる。パスベースの FS は実装側で `join_child`（ローカルは
-  `Path::join`）して構わない。区切りを含む名前を弾くかは**サーバーが決める**ことで、
-  境界の入口で一律に落とさない。
+  `resolve_existing(dir, name)` all take the name as a separate argument, and **the caller does not concatenate**.
+  A form that concatenates and then splits back with `Path::file_name()` / `Path::parent()` **breaks on an FS where names can
+  contain a separator** — Google Drive allows `/` and `\` in item names, so `a/b` splits into the name `b` and
+  the parent "a nonexistent id". A path-based FS may `join_child` on the implementation side (`Path::join` for local).
+  Whether to reject a name containing a separator is **decided by the server**, and it is not uniformly dropped at the entrance of the boundary.
 
-- **`create_dir` の `name` は空でない**（#1871）。実装するのは `create_dir_impl` のほうで、
-  同名の提供メソッド `create_dir` が空を `InvalidPath` で弾いてから委譲する（`resolve_context`
-  と同じ形, #1794）。**`create_dir_impl` を直に呼ばないこと。** 空を素通しすると落ち方が FS
-  ごとに割れるうえ、S3 だけは落ちない——`join_key` が空を吸収してマーカーのキーがバケット
-  直下では `/` だけ・キー配下では**親自身のキー**になり、前者は `/` という名前の実体を残し、
-  後者は何も増えないのに成功として報告される。区切りと違って**空はどの FS にも存在し得ない**
-  ので、受け付けるかをサーバーへ委ねる余地が無い。
+- **The `name` of `create_dir` is not empty** (#1871). What you implement is `create_dir_impl`, and
+  the provided method `create_dir` of the same name rejects an empty one with `InvalidPath` and then delegates (the same form as `resolve_context`, #1794). **Do not call `create_dir_impl` directly.** If an empty name is let through, the way it fails splits
+  by FS, and S3 alone does not fail — `join_key` absorbs the empty name so that the marker's key is just `/` directly under a bucket and
+  **the parent's own key** under a key, and the former leaves an entity named `/` while the
+  latter adds nothing yet is reported as a success. Unlike a separator, **an empty name cannot exist in any FS**,
+  so there is no room to leave the decision of whether to accept it to the server.
 
-- `copy_items` / `move_items` は**トップレベル項目ごと**に `TransferDest`（実宛先・上書き有無）を返す。
-  実宛先を捕捉できない FS（クラウド/接続型）は空 `Vec` を返し、呼び出し側はそれを非可逆
-  （Undo 対象外）として扱う。`delete_items` も同様に `TrashedItem`（ごみ箱内パス）を返す。
-- **`copy_items` / `move_items` の `dest_names` は「宛先で名乗る名前」**（#1479）。`srcs` と同順で、
-  列ごと `None`（改名しない呼び出し）でも要素ごと `None`（この項目は出所の名前のまま）でも従来の
-  挙動になる。集中複写 / 集中移動だけがここを埋める。各要素は `file_name::is_generatable_name` を
-  満たすことが呼び出し側で保証済みなので、**受け取った側で名前を検証し直す必要はない**。
-  `is_plain_child_name` より条件が厳しい——あちらは既にある名前を宛先の 1 段として指せるかだが、
-  こちらは**新しい名前を作る**ので、Windows が許さない綴り（`* ? " < > |`・制御文字・末尾の
-  ドット / スペース・予約デバイス名・255 UTF-16 単位超え）を作らない側へ倒してある。予約名の
-  判定はローカル FS の入力検査（`validate_new_file_name`）と `file_name::is_reserved_device_name`
-  を共有する——別々に持つと、**片方だけが通す綴り**ができる（区切りを `.` にしたときの
-  `CON.txt` が実際にそうだった）。
-  - **改名して置くのはトップレベル項目だけ。** フォルダーを渡しても中身の名前は変わらない。
-  - **宛先の同名検出はこの名前で行うこと。** 出所の名前で探すと、置く名前とは別の項目の有無を
-    尋ねることになり、衝突を見落とす / 無関係な項目の上書き確認を出す。「両方残す」の別名も
-    この名前から採る。読むのは `domain::file_system::dest_name_at` /
-    `dest_rename_at`（3 分岐を 6 つの FS で書き下ろさないための窓口）。
-- **1 回の呼び出しで途中まで進める FS は `*_partial` を上書きすること**（#1720 / #1764）。
+- `copy_items` / `move_items` return a `TransferDest` (the real destination and whether it overwrote) **per top-level item**.
+  An FS that cannot capture the real destination (cloud / connection-based) returns an empty `Vec`, and the caller treats that as irreversible
+  (not a target of Undo). `delete_items` likewise returns a `TrashedItem` (the path inside the trash).
+- **The `dest_names` of `copy_items` / `move_items` are "the names to use at the destination"** (#1479). In the same order as `srcs`, and
+  both `None` for the whole column (a call that does not rename) and `None` per element (this item keeps the source's name) give the conventional
+  behavior. Only centralized copy / centralized move fill it in. Every element is guaranteed on the caller's side to
+  satisfy `file_name::is_generatable_name`, so **the receiving side need not validate the names again**.
+  It is stricter than `is_plain_child_name` — that one is about whether an already existing name can be pointed to as one level of the destination, but
+  this one is about **creating a new name**, so it errs on the side of not producing spellings that Windows does not allow (`* ? " < > |`, control characters, trailing
+  dots / spaces, reserved device names, and over 255 UTF-16 units). The decision for reserved names is
+  shared with the local FS's input validation (`validate_new_file_name`) through `file_name::is_reserved_device_name` — if kept separately, a **spelling that only one of them
+  accepts** appears (`CON.txt` with the separator being `.` was actually such a case).
+  - **Only top-level items are renamed when placed.** Even if you pass a folder, the names of its contents do not change.
+  - **Detect a same name at the destination with this name.** If you search by the source's name, you end up asking about the presence of an item other than the one being placed, and
+    overlook a conflict or show an overwrite confirmation for an unrelated item. The alternative name for "keep both" is also
+    taken from this name. What you read is `domain::file_system::dest_name_at` /
+    `dest_rename_at` (the window so that the three branches are not written out in six FSes).
+- **An FS that can proceed partway in one call should override `*_partial`** (#1720 / #1764).
   `copy_items_partial` / `move_items_partial` / `delete_items_partial` /
-  `delete_items_permanently_partial` は「失敗しても実績を返す」版で、ジョブ層はこちらを呼ぶ。
-  既定は非 partial 版への委譲（成功＝全件・失敗＝実績なし）なので、**1 件ずつ独立に成否が
-  決まる FS だけ**が上書きすればよい。`Result` は「成功」と「実績」を同じ枠に載せているため、
-  `Err` にすると実際に転送/削除できた分がジョブ層へ届かず、履歴に何も載らないまま直後の Undo が
-  **一つ前の無関係な操作**を取り消す。
-  - 転送の実績は `NativeCopyOutcome`（`copy_items_partial` / `move_items_partial` の戻り値は
-    `(NativeCopyOutcome, Result<(), AppError>)`。#1904）。Undo 用の実宛先（`TransferDest`）とは別に、
-    その転送が再現したフォルダーの更新日時（#1854）と運ばれなかった項目も運ぶ。`copy_items_partial` だけが
-    末尾に `collect_verify_pairs: bool` を取り、真のときだけファイル単位の着地
-    （`NativeCopyOutcome::verify_pairs`）を組む（#1387。組むには捕捉した全件の帰属計算が要るので、
-    検証しない転送には払わせない）。
-  - 削除の実績は `DeleteOutcome` で、`trashed`（**復元の材料**）・`deleted`（**消えたものの
-    同一性**）・`deleted_any`（**実変更の印**）を分けて持つ。ごみ箱内パスを捕捉できない FS でも
-    `deleted` と `deleted_any` は埋めること——材料が無いことは「消えなかった」ではない。
-    件数から導くと、成功したクラウド削除が「何も起きなかった」に化ける
-    （`DeleteOutcome::from_progress` が規則を 1 か所に置いている）。
-  - `deleted` は**控えめ**に、`deleted_any` は**強気**に。前者は消費者が「この項目に触って
-    よい」と読む枠（実在する項目を載せるとそのタグが黙って消える）、後者は「履歴を飛び越え
-    させない」ための枠（名指しできないだけで実体は失われていることがある）。**兼ねると
-    どちらかの側で必ず嘘になる。**
-  - `delete_items_permanently_partial` の既定は `delete_items_permanently` へ委譲する。
-    `delete_items_partial` へ委譲してはいけない——恒久削除だけを別実装で持つ FS
-    （ローカルの `FOF_ALLOWUNDO` を外す経路）では、それだとごみ箱送りに化ける。
-- **`supports_native_transfer` が `true` なら、`copy_items` / `move_items` は渡された
-  `ConflictResolver` を必ず使うこと**（#1153）。この経路はジョブ層の `cross_fs_copy_items`
-  （＝競合を尋ねる場所）を通らないので、宛先の同名検出と `Overwrite` / `Skip` / `KeepBoth` /
-  `Cancel` の反映は FS 側の責務になる。無視すると既存を無確認で壊す。OS のネイティブ確認 UI を
-  持つ FS（ローカル）だけが例外だが、その場合も**リゾルバから 2 つの値を読む義務がある**——
-  `ConflictResolver::is_preapproved()` で二重確認を抑止し（#940）、
-  `ConflictResolver::unattended()` で無人モードの既定動作を自前の UI の代わりに適用する
-  （#1448）。どちらも読まないと、応答する者のいない確認ダイアログで操作が止まる。
-  無人モードの 4 方針（上書き / スキップ / 両方残す / 新しい方を残す）は、**既存フォルダーへは
-  マージして衝突したファイル単位で適用する**——`cross_fs_copy_items` がそうしているので、
-  トップレベルごと落としたり別名にしたりすると、同じ設定・同じ操作が宛先の種類で別物になる。
-  OS のシェル任せにすると粒度が揃わないことがある（ローカルの `FOF_RENAMEONCOLLISION` は
-  フォルダーをマージせず丸ごと別名にする。実測）ので、**フラグに預けきりにせず粒度を実 FS で
-  測ること**。
-- **「空のときだけ消す」削除は `remove_empty_dir` で、空でなければ必ず `Err` を返すこと**
-  （#2029）。降下集約（#1984）の移動が運び終えたあとに開いた出所フォルダーを深い順に始末する
-  原語で、サブフォルダー内容の引き上げ（#1439）も同じ原語で器を消す。**子を消す実装は禁止**
-  （`remove_dir_all` 相当）。「空か」を先に列挙して確かめてから再帰削除を呼ぶ形も禁止——確認と
-  削除の間に競争が入り、列挙が返さなかった子・方針どおりスキップした子・運べなかった子が
-  残っていても消える。成立するのは削除そのものが空でないと失敗する原語か、削除が子に一切
-  触れない構造だけで、**既定は「持たない」＝何もしない**（消せないことは失うことではない）。
-  再帰削除しか無い API の FS は override しない（`delete_one` を呼び直す実装を書かない）。
-  対応の現状:
-  - ローカル: `std::fs::remove_dir`（`crud::remove_empty_dir`。reparse point は
-    `symlink_metadata` で見て拒む——ジャンクションはリンク先が空でなくても消える）
-  - SFTP: `SSH_FXP_RMDIR`（空でないと `SSH_FX_FAILURE`）／ FTP: `RMD`（主要サーバーは
-    `rmdir(2)` 相当で空でないと 550）。`ConnectionProvider::remove_empty_dir` の既定は
-    「持たない」
-  - Box: `recursive=true` を**付けない** `DELETE /folders/{id}`（空でないと 409
-    `folder_not_empty`）。`CloudProvider::remove_empty_dir` の既定は「持たない」
-  - pCloud: `deletefolder`（`deletefolderrecursive` でない方。空でないと 2006）
-  - WPD（MTP/PTP）: 子を列挙して 1 つでもあれば拒み、そのうえで再帰の旗を付けない
-    `IPortableDeviceContent::Delete`。列挙のあとに子が増えても削除自体が非再帰なので巻き込まない
-    （先に列挙して再帰削除する禁止形とはここが違う）
-  - S3: フォルダーはマーカーキー + `CommonPrefixes` で、マーカーの `DeleteObject` は子に触れない。
-    契約の「空でなければ失敗する」は配下の列挙 1 往復で満たす（競争があっても失うものが無い
-    構造だから許される例外）
-  - **持たない**: Google Drive（`DELETE /files/{id}` は再帰）／ Dropbox（`files/delete_v2` は
-    再帰）／ Graph = OneDrive・SharePoint（`DELETE driveItem` は再帰）／ WebDAV（RFC 4918 の
-    `DELETE` はコレクションごと）／ Seafile（ディレクトリの `DELETE` は再帰）／ MEGA（`d` もごみ箱への
-    `m` も配下ごと動く。#2785）
-- **リンクを持つ FS では、`delete_items` / `delete_items_permanently` / `update_timestamps` /
-  `read_timestamps` はリンク自体を対象にし、リンク先を辿らないこと**（#1402）。辿るとリンク先の
-  実データを壊す（削除なら中身が消え、タイムスタンプ変更ならリンク先の日時が書き換わる）。
-  Windows ローカル FS では `CreateFileW` に `FILE_FLAG_OPEN_REPARSE_POINT` を渡し、メタデータの
-  読み取りは `symlink_metadata` を使う（`std::fs::metadata` は辿る）。SFTP も同じ理由で
-  `symlink_metadata` の種別判定を経てから削除する（`sftp_filesystem/provider.rs` の
-  `delete_recursive`）。読み書きで対象が食い違うと、Undo がリンク先の旧値をリンク自体へ書く。
-- **改名で昇格の確認・UAC を出しうる FS は `rename_without_elevation` を override し、確認を出さずに
-  権限不足で失敗させること**（#2347）。既定は `rename`（owner なし）で、昇格の UI を持たない FS は
-  override しない。ローカル FS は `rename` がシェル経由（保護された場所で確認と UAC を出す）なので、
-  `MoveFileExW` の直接改名（`crud::rename_without_shell`）で override している。呼び出し側は、後続の
-  書き込みが昇格できない手順（リンクで置き換えるときの退避と戻し）でこちらを使う。
-  恒久削除も同じで、**削除で昇格の確認・UAC を出しうる FS は `delete_permanently_without_elevation` を
-  override すること**（#2368）。既定は `delete_items_permanently`（owner なし）。ローカル FS は
-  アクセス拒否で残った項目を昇格確認つきで再試行する（#1450）ので、その再試行だけを省いた削除
-  （`crud::delete_items_permanently_without_elevation`）で override している。呼び出し側はリンクで
-  置き換えるときの退避の削除と、巻き戻しで作ったリンクの撤去でこちらを使う。
-- **アクセス権（ACL）・所有者を、転送そのものの中で書き換えないこと**（#1476 / #1583）。ローカル
-  FS は `IFileOperation` の `CopyItem` / `MoveItem` へ丸投げし、その最中はセキュリティ記述子に
-  触らない。結果として Explorer と同じ規則になる——コピー / 複製は宛先の継承だけを持つ新しい
-  オブジェクトを作り、同一ボリュームの移動は明示 ACE と `SE_DACL_PROTECTED`（継承の遮断）ごと
-  同じオブジェクトを付け替える。**この差は「見えないところで権限が変わる」形の事故なので、実測を
-  `local_filesystem/acl_tests.rs` で固定してある**。所有者はどの経路でも付け替えない。
-- **DACL を書き直すのは転送が終わったあとの 1 本だけ**（#1583）。入口は
-  `WritableFileSystem::adjust_transfer_acl`（既定は何もしない実装で、ACL を持つ FS だけが
-  override する）で、実体は `local_filesystem/acl.rs`。ジョブ層は FS の種類を判定せず、設定から
-  解いた指示（`crate::domain::acl::AclAction`）をそのまま渡す。新しい FS を足すときにここへ
-  実装を足す必要は無い——ACL を持たない FS（クラウド / 接続型、ACL を保存しない SMB 共有）は
-  既定のままでよい。決めてある扱いは次のとおり:
-  - 触るのは**転送したトップレベル項目**だけで、配下へは降りない（継承 ACE の伝播は OS が行う）。
-    `TransferDest` が捕捉できるのはトップレベルぶんだけなので、配下まで書き換えようとすると
-    フォルダーマージでスキップ / 改名された既存項目を相対パスで引き当ててしまう。
-  - `TransferDest::overwrote` が立った項目は**対象外**。宛先が「この転送が作ったもの」ではない。
-  - **出所と宛先が同一のローカルボリューム**で、そこがアクセス権を保存する場合だけ触る。判定は
-    ボリューム GUID の一致（`GetVolumeNameForVolumeMountPointW`）で、「アクセス権を保存するか」
-    だけを見ると **NTFS を backing に持つ SMB 共有**が素通りする——利用者へ約束した範囲
-    （設定の説明・`commands.md`）より広く動くうえ、別ボリューム間は #1476 の実測範囲の外
-    （#1589）。**範囲を広げるなら UI とユーザー文書の契約を先に合わせること。**
-  - **部分失敗は実績を返す**——`(スナップショット, Result)` の対で返し、途中で失敗しても
-    そこまでに書き換えたぶんは呼び出し側へ届ける（`copy_items_partial` と同じ形）。転送そのものの
-    エラーを優先して伝播し、権限だけの失敗は `AppError::AclNotAdjusted` で「転送は済んでいる」と
-    分かる形にする。
-  - **Undo の整合は移動だけの問題**。移動は同じオブジェクトの付け替えなので、調整前の DACL を
-    `TransferUndoInfo::acl_snapshots` → `OperationRecord::Move` と運び、戻し転送のジョブへ
-    `AclAction::Restore` として渡して書き戻す。コピー / 複製は Undo が宛先ごとごみ箱へ送るので
-    記録しない。
-- `supports_link_creation` / `create_link(dest_dir, name, target, kind)` はデフォルトあり
-  （既定は非対応）。リンクを作れる FS（現状ローカルのみ）が両方を上書きし、`create_link` は
-  `create_dir` と同じく**実際に作った場所**を返す。`LinkKind::Symbolic { relative: true }` の
-  相対形への変換は実装側の責務（`domain::link::relative_link_target`、変換できなければ絶対の
-  まま）。#1342。
+  `delete_items_permanently_partial` are the versions that "return the results even on failure", and the job layer calls these.
+  The default delegates to the non-partial version (success = all, failure = no results), so **only an FS where the success of each item is
+  decided independently** needs to override. A `Result` puts "success" and "results" in the same slot, so
+  making it an `Err` means that what was actually transferred/deleted does not reach the job layer, and with nothing recorded in the history the Undo that follows
+  would cancel **the previous unrelated operation**.
+  - The results of a transfer are `NativeCopyOutcome` (the return value of `copy_items_partial` / `move_items_partial` is
+    `(NativeCopyOutcome, Result<(), AppError>)`; #1904). Separately from the real destination for Undo (`TransferDest`), it also carries
+    the modification times of the folders that the transfer reproduced (#1854) and the items that were not carried. Only `copy_items_partial`
+    takes `collect_verify_pairs: bool` at the end, and only when true does it build the per-file landings
+    (`NativeCopyOutcome::verify_pairs`) (#1387. Building them requires computing the attribution of all the captured items, so a transfer that does not verify is not made to pay for it).
+  - The results of a deletion are `DeleteOutcome`, which separately holds `trashed` (**the material for restoring**), `deleted` (**the identity of what disappeared**), and `deleted_any` (**the mark of a real change**). Even an FS that cannot capture the path inside the trash
+    must fill in `deleted` and `deleted_any` — having no material is not "it did not disappear".
+    If derived from counts, a successful cloud deletion turns into "nothing happened"
+    (`DeleteOutcome::from_progress` holds the rule in one place).
+  - `deleted` should be **conservative** and `deleted_any` **aggressive**. The former is the slot that consumers read as "it is fine to touch this item"
+    (if you put an item that really exists in it, that item's tag silently disappears), and the latter is the slot for "do not let the history be skipped over"
+    (the entity may be lost merely because it cannot be named). **If you combine them,
+    it will be a lie on one side or the other.**
+  - The default of `delete_items_permanently_partial` delegates to `delete_items_permanently`.
+    It must not delegate to `delete_items_partial` — in an FS that holds permanent deletion as a separate implementation
+    (local's route that removes `FOF_ALLOWUNDO`), that would turn it into sending to the Recycle Bin.
+- **If `supports_native_transfer` is `true`, `copy_items` / `move_items` must always use the `ConflictResolver` they are given**
+  (#1153). This route does not go through the job layer's `cross_fs_copy_items`
+  (= the place that asks about conflicts), so detecting the same name at the destination and reflecting `Overwrite` / `Skip` / `KeepBoth` /
+  `Cancel` becomes the FS's responsibility. If ignored, the existing item is broken without confirmation. Only an FS that has the OS's native confirmation UI (local) is an exception, but even then it **has an obligation to read two values from the resolver**
+  — suppress the double confirmation with `ConflictResolver::is_preapproved()` (#940), and
+  apply the unattended mode's default behavior in place of its own UI with `ConflictResolver::unattended()`
+  (#1448). If it reads neither, the operation stops at a confirmation dialog with no one to answer.
+  The four policies of unattended mode (overwrite / skip / keep both / keep the newer) **merge into an existing folder and apply
+  per conflicting file** — `cross_fs_copy_items` does so, so
+  dropping or renaming the whole top-level item would make the same setting and the same operation a different thing depending on the kind of destination.
+  Leaving it to the OS shell may not align the granularity (local's `FOF_RENAMEONCOLLISION` does not
+  merge a folder but renames it wholesale; measured), so **do not leave it entirely to the flag, and measure the granularity on a real FS**.
+- **The deletion that "removes only when empty" is `remove_empty_dir`, and it must always return `Err` if not empty**
+  (#2029). It is the primitive for disposing, in depth order, of source folders that were opened after the descent aggregation (#1984) move has finished carrying, and
+  the lifting up of subfolder contents (#1439) removes the container with the same primitive. **An implementation that deletes children is forbidden**
+  (equivalent to `remove_dir_all`). A form that first enumerates to confirm "is it empty?" and then calls a recursive delete is also forbidden — a race enters between the confirmation and
+  the deletion, and it deletes even when children the enumeration did not return, children skipped by policy, or children that could not be carried remain. What holds is only a primitive where the deletion itself fails if not empty, or a structure where the deletion does not
+  touch the children at all, and **the default is "not provided" = do nothing** (being unable to remove is not losing).
+  An FS whose API has only recursive deletion does not override it (do not write an implementation that calls `delete_one` again).
+  The current state of support:
+  - Local: `std::fs::remove_dir` (`crud::remove_empty_dir`. A reparse point is looked at with
+    `symlink_metadata` and refused — a junction would be removed even if its target is not empty)
+  - SFTP: `SSH_FXP_RMDIR` (`SSH_FX_FAILURE` if not empty) / FTP: `RMD` (major servers are
+    equivalent to `rmdir(2)` and give 550 if not empty). The default of `ConnectionProvider::remove_empty_dir` is
+    "not provided"
+  - Box: `DELETE /folders/{id}` **without** `recursive=true` (409
+    `folder_not_empty` if not empty). The default of `CloudProvider::remove_empty_dir` is "not provided"
+  - pCloud: `deletefolder` (not `deletefolderrecursive`; 2006 if not empty)
+  - WPD (MTP/PTP): enumerate the children and refuse if there is even one, and then `IPortableDeviceContent::Delete` without the recursive flag. Even if children are added after the enumeration, the deletion itself is non-recursive so they are not caught up
+    (this is where it differs from the forbidden form of enumerating first and then deleting recursively)
+  - S3: a folder is a marker key + `CommonPrefixes`, and `DeleteObject` of the marker does not touch the children.
+    The contract's "fails if not empty" is satisfied with one round trip enumerating what is underneath (an exception allowed because it is a structure where nothing is lost even if a race occurs)
+  - **Not provided**: Google Drive (`DELETE /files/{id}` is recursive) / Dropbox (`files/delete_v2` is
+    recursive) / Graph = OneDrive and SharePoint (`DELETE driveItem` is recursive) / WebDAV (RFC 4918's
+    `DELETE` takes the whole collection) / Seafile (`DELETE` of a directory is recursive) / MEGA (both `d` and `m` to the trash move
+    the whole subtree. #2785)
+- **In an FS that has links, `delete_items` / `delete_items_permanently` / `update_timestamps` /
+  `read_timestamps` must target the link itself and not follow the link's target** (#1402). Following it would break the target's
+  real data (for deletion, the contents disappear; for a timestamp change, the target's times are rewritten).
+  On the Windows local FS, pass `FILE_FLAG_OPEN_REPARSE_POINT` to `CreateFileW` and use `symlink_metadata` for reading metadata
+  (`std::fs::metadata` follows). SFTP too, for the same reason, goes through the kind decision of
+  `symlink_metadata` before deleting (`delete_recursive` in `sftp_filesystem/provider.rs`). If the target of reading and writing disagree, Undo would write the target's old value into the link itself.
+- **An FS whose rename can show an elevation confirmation or UAC should override `rename_without_elevation` and fail with insufficient
+  permissions without showing the confirmation** (#2347). The default is `rename` (without owner), and an FS with no elevation UI
+  does not override it. The local FS's `rename` goes through the shell (which shows a confirmation and UAC in a protected location), so
+  it overrides with the direct rename by `MoveFileExW` (`crud::rename_without_shell`). The caller uses this in steps where the subsequent
+  write cannot elevate (setting aside and returning when replacing with a link).
+  Permanent deletion is the same: **an FS whose deletion can show an elevation confirmation or UAC should override `delete_permanently_without_elevation`**
+  (#2368). The default is `delete_items_permanently` (without owner). The local FS retries items left over from access denied with an elevation confirmation
+  (#1450), so it overrides with a deletion that omits only that retry
+  (`crud::delete_items_permanently_without_elevation`). The caller uses this for the deletion of what was set aside when replacing with a link, and for removing the link created during rollback.
+- **Do not rewrite access rights (ACLs) or the owner inside the transfer itself** (#1476 / #1583). The local
+  FS hands everything off to `IFileOperation`'s `CopyItem` / `MoveItem` and does not
+  touch the security descriptor during that. The result is the same rule as Explorer — a copy / duplicate creates a new
+  object that has only the destination's inheritance, and a move within the same volume reattaches the same object including its explicit ACEs and `SE_DACL_PROTECTED` (blocked inheritance).
+  **This difference is the kind of accident where "permissions change where you cannot see", so the measurement is pinned in
+  `local_filesystem/acl_tests.rs`.** The owner is not reassigned on any route.
+- **The DACL is rewritten in only one place, after the transfer has finished** (#1583). The entry point is
+  `WritableFileSystem::adjust_transfer_acl` (the default is a do-nothing implementation, and only an FS that has ACLs
+  overrides it), and the substance is in `local_filesystem/acl.rs`. The job layer does not decide the kind of FS, and passes as is the instruction resolved from settings
+  (`crate::domain::acl::AclAction`). When adding a new FS there is no need to add an implementation here
+  — an FS without ACLs (clouds / connection-based, SMB shares that do not preserve ACLs) can stay at the
+  default. The decided handling is as follows:
+  - It touches **only the top-level items that were transferred** and does not descend underneath (the OS propagates inherited ACEs).
+    What `TransferDest` can capture is only the top-level part, so trying to rewrite what is underneath
+    would match, by relative path, existing items that were skipped / renamed in a folder merge.
+  - An item with `TransferDest::overwrote` set is **out of scope**. The destination is not "something this transfer created".
+  - It touches only when **the source and destination are on the same local volume** and that volume preserves access rights. The decision is
+    a match of the volume GUID (`GetVolumeNameForVolumeMountPointW`), and if it looked only at "does it preserve access rights",
+    **an SMB share backed by NTFS** would slip through — it would act more broadly than the scope promised to the user
+    (the settings description and `commands.md`), and between different volumes is outside the measured scope of #1476
+    (#1589). **If you widen the scope, first align the contract of the UI and the user documentation.**
+  - **A partial failure returns the results** — returned as a pair `(snapshot, Result)`, and even if it fails midway
+    what was rewritten up to that point is delivered to the caller (the same form as `copy_items_partial`). The
+    error of the transfer itself is propagated with priority, and a failure of permissions alone is made into a form from which "the transfer has been done" can be seen, with `AppError::AclNotAdjusted`.
+  - **Undo consistency is a matter of moves only.** A move is the reattachment of the same object, so the DACL before the adjustment is carried as
+    `TransferUndoInfo::acl_snapshots` → `OperationRecord::Move` and passed to the job of the transfer back as
+    `AclAction::Restore` to write it back. For copy / duplicate, Undo sends the destination as a whole to the Recycle Bin, so
+    it is not recorded.
+- `supports_link_creation` / `create_link(dest_dir, name, target, kind)` have defaults
+  (unsupported by default). An FS that can create links (currently only local) overrides both, and `create_link`, like
+  `create_dir`, returns **the place it actually created**. Converting to the relative form of `LinkKind::Symbolic { relative: true }` is the implementation side's responsibility
+  (`domain::link::relative_link_target`; if it cannot be converted, the absolute one is kept). #1342.
 
-### 3.5 配線・横断要件
+### 3.5 Wiring and cross-cutting requirements
 
-- **`VirtualPath` バリアント**（`src/domain/virtual_path.rs`）: 新スキームを表す enum バリアントを追加
-  （ローカル物理パスで表せるなら `Physical` を流用）。
-- **スキーム登録**（`src/application/navigator/scheme_provider.rs`）: `SchemeProvider` を実装し
-  `build_scheme_providers()` に登録する（先頭一致ディスパッチ。キャッチオールの `LocalSchemeProvider`
-  より前に置く）。クラウド/セクションは `scheme_registry.rs` の統合テーブルへも記述子を足す。
-- **エラー**: すべて `AppError`（`src/domain/error.rs`）へ写像し、`?` で伝播する。
-- **i18n**: ユーザー可視文字列は Fluent（`assets/i18n/{en,ja}/nextfiler.ftl`）へ。
-- **モジュール構成**: `module.rs` + `module/` サブディレクトリ（`mod.rs` 禁止）。
-- **テスト**: ドメイン/アプリは `MockFileSystem`、インフラは `tempfile`。CI は `windows-latest` のみ。
+- **`VirtualPath` variant** (`src/domain/virtual_path.rs`): add an enum variant that represents the new scheme
+  (reuse `Physical` if it can be expressed as a local physical path).
+- **Scheme registration** (`src/application/navigator/scheme_provider.rs`): implement `SchemeProvider` and register it in
+  `build_scheme_providers()` (first-match dispatch. Place it before the catch-all `LocalSchemeProvider`). For clouds/sections, also add a descriptor to the unified table in `scheme_registry.rs`.
+- **Errors**: map everything to `AppError` (`src/domain/error.rs`) and propagate with `?`.
+- **i18n**: put user-visible strings in Fluent (`assets/i18n/{en,ja}/nextfiler.ftl`).
+- **Module layout**: `module.rs` + a `module/` subdirectory (`mod.rs` is forbidden).
+- **Tests**: `MockFileSystem` for domain/application, `tempfile` for infrastructure. CI is `windows-latest` only.
 
 ---
 
-## 4. 接続型プロトコルを ③ `ConnectionProvider` へ写像する
+## 4. Mapping a connection-based protocol onto ③ `ConnectionProvider`
 
-`ConnectionFileSystem<P>` は接続ライフサイクル
-（[`ConnectionPool`] が担う遅延接続・セッション再利用・切断検出＋1 回再接続・タイムアウト）と
-`FileSystem` / `WritableFileSystem` ブリッジ（列挙・open_read/open_write・件数ベース進捗・cancel）を
-実装済み。新プロトコルは **`ConnectionProvider` trait の実装 1 つ + スキーム登録**に還元される。
+`ConnectionFileSystem<P>` has already implemented the connection lifecycle
+(lazy connection, session reuse, disconnect detection + one reconnect, and timeouts, handled by [`ConnectionPool`]) and the
+`FileSystem` / `WritableFileSystem` bridge (enumeration, open_read/open_write, count-based progress, cancel).
+A new protocol boils down to **one implementation of the `ConnectionProvider` trait + scheme registration**.
 
-`ConnectionProvider`（`src/domain/connection_provider.rs`）の要点:
+The key points of `ConnectionProvider` (`src/domain/connection_provider.rs`):
 
-- `type Session` — 確立済みライブ接続。プールが `&Session` を貸し出し、転送（read/write）では
-  `SessionLease` で **1 本を占有**する（FTP のようにデータ転送中は制御チャネルへ他コマンドを送れ
-  ないプロトコルでも安全）。
-- `scheme()` / `default_port()` — URL スキーム名と、プロファイルのポートが `None` のときの既定ポート
-  （既定実装なし）。
-- `connect(profile, credential, timeout)` — #885 の [`Credential`] からセッションを確立する。
-- 単位操作 — `list_dir` / `stat` / `create_dir` / `create_file` / `rename` / `delete_one` /
-  `remove_empty_dir`（#2029。既定は「持たない」）/ `copy_one` / `move_one` /
-  `update_modified_time`（既定は `Err`。`timestamp_change_support` の宣言と対にする）/
-  `open_read` / `open_write`。
-- `is_fatal_disconnect(err)` — セッション断の判定。既定の `is_disconnect_io_error`（ソケット由来の
-  `ConnectionReset` / `BrokenPipe` / `UnexpectedEof` / `TimedOut` 等）をそのまま使える。
-- ポリシー hook — `finalize_listing` / `progress_name` / `requires_create_before_write` /
-  `supports_native_transfer` / `name_equivalence` / `timestamp_change_support`（既定 `None`）/
-  `supports_exclusive_create`（既定 `false`。SFTP は `true`、FTP は既定のまま）。
-- `name_equivalence()` — **既定は `Exact`**（接続型プロトコルの相手は POSIX 系サーバーが大半で
-  `readme.txt` と `README.TXT` が共存しうる、#970）。`ConnectionFileSystem` がこの宣言を
-  `FileSystem::name_equivalence` としてそのまま公開する。非区別のサーバー（Windows 上の FTP
-  サーバー等）で宣言がずれても、衝突判定がディレクトリ列挙の実表記と突き合わせる限り
-  （一括リネームの通常経路）大小のみ変える改名は従来どおり通る。誤検出に出るのは 1 件ずつ
-  サーバーへ存在確認するフォールバック経路だけで、見逃して既存ファイルを失う側より安全。
+- `type Session` — an established live connection. The pool lends out `&Session`, and for transfers (read/write)
+  a `SessionLease` **holds one exclusively** (safe even for a protocol like FTP in which other commands cannot be sent on the control channel
+  during a data transfer).
+- `scheme()` / `default_port()` — the URL scheme name, and the default port used when the profile's port is `None`
+  (no default implementation).
+- `connect(profile, credential, timeout)` — establishes a session from the [`Credential`] of #885.
+- Unit operations — `list_dir` / `stat` / `create_dir` / `create_file` / `rename` / `delete_one` /
+  `remove_empty_dir` (#2029; the default is "not provided") / `copy_one` / `move_one` /
+  `update_modified_time` (the default is `Err`; pair it with the declaration of `timestamp_change_support`) /
+  `open_read` / `open_write`.
+- `is_fatal_disconnect(err)` — the decision of a session break. You can use as is the default `is_disconnect_io_error` (socket-derived
+  `ConnectionReset` / `BrokenPipe` / `UnexpectedEof` / `TimedOut` and so on).
+- Policy hooks — `finalize_listing` / `progress_name` / `requires_create_before_write` /
+  `supports_native_transfer` / `name_equivalence` / `timestamp_change_support` (default `None`) /
+  `supports_exclusive_create` (default `false`; SFTP is `true`, FTP stays at the default).
+- `name_equivalence()` — **the default is `Exact`** (the counterpart of a connection-based protocol is mostly a POSIX-family server, where
+  `readme.txt` and `README.TXT` can coexist, #970). `ConnectionFileSystem` exposes this declaration as is as
+  `FileSystem::name_equivalence`. Even if the declaration is off for a case-insensitive server (an FTP server on Windows, etc.), as long as the conflict decision is matched against the actual spelling of the directory listing
+  (the normal route of batch rename), a rename that changes only case goes through as before. The false positives appear only in the fallback route that checks existence
+  against the server one item at a time, which is safer than the side that overlooks it and loses an existing file.
 
-**基盤が保証する契約（provider が前提にしてよい点）:**
+**Contracts the foundation guarantees (points a provider may rely on):**
 
-- **切断時の自動再試行は読み取りのみ**。`ConnectionPool` は冪等な**読み取り**（`list_dir` / `stat`）を
-  切断時に 1 回だけ再接続して再試行するが（`with_session_read`）、**副作用を伴う操作**（`create_*` /
-  `rename` / `delete_one` / `copy_one` / `move_one`）は自動再実行しない（`with_session_write`）。
-  「サーバー側で確定した直後に応答だけ切断」された場合の二重コピー・偽 `AlreadyExists` /
-  `PathNotFound` を避けるため。書き込みの再試行が要る場合は呼び出し側（ジョブ）が明示的に行う。
-- **転送セッションはプールへ返る**。`open_read` / `open_write` は `SessionLease` を受け取り、返した
-  リーダー／ライターがそれを保持する。転送が健全に終わってリースが drop されるとセッションは
-  プールへ戻り、次の転送で再利用される（複数ファイル転送で毎回 SSH/FTP 再接続・再認証しない）。
-  I/O が失敗しセッションが壊れた場合は、リーダー／ライター内で **`SessionLease::poison()` を呼んで
-  返却を抑止する**こと。
-- **`ConnectionProvider::supports_native_transfer` の既定は `false`**（`WritableFileSystem::supports_native_transfer`
-  の既定は `true` で逆。§3.4）。`copy_one` / `move_one` の既定は `Unsupported` で、
-  既定のまま（native 非対応）だと同一 FS の copy/move はクロス FS ストリーミングへフォールバック
-  する。サーバーサイド操作を持つ provider は、**`copy_one` と `move_one` の双方を実装したうえで**
-  `true` を返して opt-in する。
+- **Automatic retry on disconnect is for reads only.** `ConnectionPool` reconnects and retries an idempotent **read** (`list_dir` / `stat`)
+  just once on a disconnect (`with_session_read`), but **operations with side effects** (`create_*` /
+  `rename` / `delete_one` / `copy_one` / `move_one`) are not automatically rerun (`with_session_write`).
+  This is to avoid a double copy or a false `AlreadyExists` /
+  `PathNotFound` when "only the response was disconnected right after the server committed". When a retry of a write is needed, the caller (the job) does it explicitly.
+- **A transfer session returns to the pool.** `open_read` / `open_write` receive a `SessionLease`, and the
+  reader/writer they return holds it. When the transfer finishes healthily and the lease is dropped, the session returns to the
+  pool and is reused by the next transfer (a multi-file transfer does not reconnect and reauthenticate SSH/FTP every time).
+  If I/O fails and the session is broken, **call `SessionLease::poison()` inside the reader/writer to suppress the
+  return**.
+- **The default of `ConnectionProvider::supports_native_transfer` is `false`** (the default of `WritableFileSystem::supports_native_transfer`
+  is `true`, the opposite; §3.4). The default of `copy_one` / `move_one` is `Unsupported`, and
+  if left at the default (no native support), copy/move within the same FS falls back to cross-FS streaming.
+  A provider that has server-side operations opts in by **implementing both `copy_one` and `move_one`** and
+  then returning `true`.
 
-### SFTP（#539）の写像
+### SFTP (#539) mapping
 
-実装済み（`infrastructure/sftp_filesystem/`）。async な `russh` を provider が所有する tokio
-ランタイム上で `block_on` して同期契約へ橋渡しする。下の表は他の接続型と並べた写像の要約で、
-認証・ホスト鍵 TOFU・保存先・タイムアウト・リンクの扱いを含む仕様は
-[SFTP 仕様書](../specs/filesystem/sftp.md)にある。
+Implemented (`infrastructure/sftp_filesystem/`). The async `russh` is bridged to the synchronous contract by `block_on` on the tokio
+runtime that the provider owns. The table below is a summary of the mapping, lined up with the other connection-based ones, and the specification including
+authentication, host key TOFU, where it is stored, timeouts and the handling of links is in the
+[SFTP specification](../specs/filesystem/sftp.md).
 
-| 要素 | 実装 |
+| Element | Implementation |
 |------|----------|
-| クレート | `russh` 0.64.1 + `russh-sftp` 3.0.1（純 Rust・async・既存 `ring` を再利用し新規 C 依存なし） |
-| `Session` | SSH 接続ハンドル + 開いた `SftpSession` サブシステム |
-| `connect` | `Credential::PrivateKey`（鍵+パスフレーズ）/ `UsernamePassword` / `SshAgent`（#949）で認証。ホスト鍵は known_hosts で TOFU 検証。`timeout` を接続確立に適用（SSH トランス層は keepalive で上限化） |
-| エージェント認証（#949） | `sftp_filesystem::agent` が `SSH_AUTH_SOCK` → OpenSSH の既定パイプ `\\.\pipe\openssh-ssh-agent` → Pageant の順に接続。`AgentClient` は russh の `Signer` 実装のため `authenticate_publickey_with` へそのまま渡す。サーバーがどの鍵を受け入れるかは事前に分からないため、`ssh` と同じくエージェントが返す順に 1 本ずつ試す。秘密鍵はプロセスに入らない（署名はエージェント側） |
+| Crate | `russh` 0.64.1 + `russh-sftp` 3.0.1 (pure Rust, async, reuses the existing `ring`, no new C dependency) |
+| `Session` | The SSH connection handle + the opened `SftpSession` subsystem |
+| `connect` | Authenticates with `Credential::PrivateKey` (key + passphrase) / `UsernamePassword` / `SshAgent` (#949). The host key is verified with TOFU against known_hosts. Applies `timeout` to connection establishment (the SSH transport layer is capped by keepalive) |
+| Agent authentication (#949) | `sftp_filesystem::agent` connects in the order `SSH_AUTH_SOCK` → OpenSSH's default pipe `\\.\pipe\openssh-ssh-agent` → Pageant. `AgentClient` is russh's `Signer` implementation, so it is passed as is to `authenticate_publickey_with`. Which key the server will accept is not known in advance, so, as with `ssh`, they are tried one at a time in the order the agent returns them. The private key does not enter the process (signing is on the agent side) |
 | `list_dir` / `stat` | `SftpSession::read_dir` / `metadata` |
-| `open_read` | `SftpSession::open` の `File` を `SftpReader`（`Read`）で包み `SessionLease` で 1 本占有（健全終了でプール返却／I/O 失敗時 `lease.poison()`） |
-| `open_write` | `SftpSession::create`（`CREATE\|TRUNCATE\|WRITE`）の `File` を `SftpWriter`（`Write`）で包む。`flush` は書き込み応答（ack）を待ってサーバー側のエラーを検出するためのもので、データの耐久性はこれに依らない（WRITE は `CLOSE` より前に送信キューへ入る）。キャンセルは `ErrorKind::Other`（`write_all` が再試行する `Interrupted` は不可）で中断し `poison` |
-| `create_dir` / `create_file` / `rename` | `create_dir` / `open_with_flags` の `CREATE\|EXCLUDE\|WRITE`（O_EXCL。空ファイルを残して閉じる。既存は切り詰めず失敗させる、#2627）/ POSIX `rename`（同一ディレクトリ内改名） |
-| `delete_one` | `symlink_metadata` で種別判定。ディレクトリは配下を再帰削除後 `remove_dir`、それ以外は `remove_file`（シンボリックリンクは辿らずリンク自体を削除） |
-| `copy_one` / native | 素の SFTP にサーバーサイド copy は無い。capability フラグは copy/move 一体のため、`supports_native_transfer` は**既定 `false` のまま**にして copy/move をストリーミング（copy=download+upload、move=copy+delete）へ流す。POSIX `rename` を使った同一サーバー move のネイティブ最適化は後続 Issue で検討 |
-| `is_fatal_disconnect` | 既定（ソケット断） |
+| `open_read` | Wraps the `File` of `SftpSession::open` in `SftpReader` (`Read`) and holds one exclusively with a `SessionLease` (returned to the pool on a healthy end / `lease.poison()` on I/O failure) |
+| `open_write` | Wraps the `File` of `SftpSession::create` (`CREATE\|TRUNCATE\|WRITE`) in `SftpWriter` (`Write`). `flush` is for waiting for the write response (ack) to detect a server-side error, and the durability of data does not depend on it (WRITE goes into the send queue before `CLOSE`). Cancellation aborts with `ErrorKind::Other` (`Interrupted`, which `write_all` retries, is not allowed) and `poison`s |
+| `create_dir` / `create_file` / `rename` | `create_dir` / `CREATE\|EXCLUDE\|WRITE` of `open_with_flags` (O_EXCL. Closes leaving an empty file. An existing one is not truncated but made to fail, #2627) / POSIX `rename` (rename within the same directory) |
+| `delete_one` | Decides the kind with `symlink_metadata`. A directory is deleted recursively underneath and then `remove_dir`, anything else is `remove_file` (a symbolic link is not followed; the link itself is deleted) |
+| `copy_one` / native | Plain SFTP has no server-side copy. The capability flag covers copy/move as one, so `supports_native_transfer` is **left at the default `false`** and copy/move go to streaming (copy = download + upload, move = copy + delete). A native optimization of same-server move using POSIX `rename` is to be considered in a follow-up Issue |
+| `is_fatal_disconnect` | The default (socket break) |
 
-### FTP / FTPS（#871）の写像
+### FTP / FTPS (#871) mapping
 
-実装済み（`infrastructure/ftp_filesystem/`）。`suppaftp` の**同期** API を使うため tokio ランタイムは
-挟まず、`&Session` → `&mut FtpStream` は `RefCell` の内部可変性で橋渡しする（プールが 1 セッションを
-同時に 1 スレッド・1 操作しか貸さないため実行時借用は衝突しない）。
+Implemented (`infrastructure/ftp_filesystem/`). It uses `suppaftp`'s **synchronous** API, so no tokio runtime is
+involved, and `&Session` → `&mut FtpStream` is bridged with the interior mutability of `RefCell` (the pool lends one session to only one thread and one operation at a time,
+so runtime borrows do not conflict).
 
-| 要素 | 実装 |
+| Element | Implementation |
 |------|----------|
-| クレート | `suppaftp` 12（純 Rust・同期・`rustls-ring` feature で既存 `ring` を再利用し新規 C 依存なし） |
-| `Session` | 制御コネクション 1 本（`RustlsFtpStream`）。`ftp://`（平文）と `ftps://`（Explicit TLS）を**単一型**で扱う（`into_secure` を呼ばなければ内部 `DataStream::Tcp` で平文動作）。データ転送は都度データコネクションを張る（**2 チャネル**）。既定 **EPSV**（拡張パッシブ、単一ポート・IPv6 対応で NAT 越えが安定） |
-| `connect` | `Credential::UsernamePassword`（匿名は user=`anonymous`）。`ftps://` は AUTH TLS で昇格し、サーバー証明書を**指紋 TOFU**（`infrastructure::cert_tofu`、公的 CA チェーン検証でなく SHA256 指紋を信頼ストアと照合。自己署名・社内 CA サーバーにも接続可能） |
-| `list_dir` / `stat` | `LIST` を `suppaftp::list::ListParser`（POSIX→DOS フォールバック）で解析。単一 stat コマンドが無いため `stat` は親を LIST して名前一致で引く。名前が無いとき、解析できない行が 1 行でもあれば `PathNotFound` に倒さず `Io`（「分からない」）で、全行が解析できたときだけ `PathNotFound`（空行は無視。先頭の `ls -l` 要約 `total N` は同じ一覧に POSIX 行があるときだけ除外し、無ければ裸の名前 `total 12` と区別できないので `Io`。#2162） |
-| `open_read` | `RETR`（`retr_as_stream`）の `TransferStream` を `FtpReader`（`Read`）で包み `SessionLease` で 1 本占有。EOF で `TransferStream::finish`（データ接続を閉じ制御チャネルの 226 を読む）、途中終了は両ソケットを `shutdown` してから捨てて `poison`（`TransferStream` は drop でも応答を待つため、そのまま落とすと `op_timeout` まで止まる。#2767） |
-| `open_write` | `STOR`（`put_with_stream`）の `TransferStream` を `FtpWriter`（`Write`）で包む。`flush`/drop で `TransferStream::finish` により転送確定＋エラー検出。キャンセルは `ErrorKind::Other`（`write_all` が再試行する `Interrupted` は不可）で中断し、`open_read` の途中終了と同じく応答を待たずに捨てて `poison` |
-| `create_dir` / `create_file` / `rename` | `MKD` / 空バイト列を `STOR`（touch 相当）/ `RNFR`+`RNTO`（同一ディレクトリ内改名） |
-| `delete_one` | まず `DELE`（ファイル削除）を試し、失敗したらディレクトリとして配下を再帰削除後 `RMD`。「`LIST <path>` 成功＝ディレクトリ」判定は不可（vsftpd/proftpd は `LIST <file>` にファイル自身の行を返し誤判定するため） |
-| `copy_one` / native | サーバーサイド copy 無し。capability フラグは copy/move 一体のため、`supports_native_transfer` は**既定 `false` のまま**にして copy/move をストリーミング（copy=download+upload、move=copy+delete）へ流す |
-| `is_fatal_disconnect` | 既定（ソケット断） |
+| Crate | `suppaftp` 12 (pure Rust, synchronous, reuses the existing `ring` via the `rustls-ring` feature, no new C dependency) |
+| `Session` | One control connection (`RustlsFtpStream`). It handles `ftp://` (plaintext) and `ftps://` (Explicit TLS) with a **single type** (if `into_secure` is not called, it works in plaintext through the internal `DataStream::Tcp`). A data connection is opened for each data transfer (**two channels**). The default is **EPSV** (extended passive; single port, IPv6-capable, stable across NAT) |
+| `connect` | `Credential::UsernamePassword` (anonymous is user = `anonymous`). `ftps://` upgrades with AUTH TLS and verifies the server certificate by **fingerprint TOFU** (`infrastructure::cert_tofu`; it matches the SHA256 fingerprint against the trust store rather than verifying a public CA chain. It can connect to self-signed and in-house CA servers too) |
+| `list_dir` / `stat` | Parses `LIST` with `suppaftp::list::ListParser` (POSIX → DOS fallback). There is no single stat command, so `stat` does a LIST of the parent and looks up by name match. When the name is absent, if even one line could not be parsed it is not collapsed into `PathNotFound` but is `Io` ("unknown"), and only when all lines could be parsed is it `PathNotFound` (blank lines are ignored. The leading `ls -l` summary `total N` is excluded only when the same listing has POSIX lines, and otherwise it cannot be told from a bare name `total 12`, so it is `Io`. #2162) |
+| `open_read` | Wraps the `TransferStream` of `RETR` (`retr_as_stream`) in `FtpReader` (`Read`) and holds one exclusively with a `SessionLease`. At EOF, `TransferStream::finish` (closes the data connection and reads 226 on the control channel); on an early end, it `shutdown`s both sockets and then discards and `poison`s (`TransferStream` waits for the response even on drop, so dropping it as is would stall until `op_timeout`. #2767) |
+| `open_write` | Wraps the `TransferStream` of `STOR` (`put_with_stream`) in `FtpWriter` (`Write`). On `flush`/drop, `TransferStream::finish` finalizes the transfer + detects errors. Cancellation aborts with `ErrorKind::Other` (`Interrupted`, which `write_all` retries, is not allowed), and, as with an early end of `open_read`, discards without waiting for the response and `poison`s |
+| `create_dir` / `create_file` / `rename` | `MKD` / `STOR` of an empty byte string (equivalent to touch) / `RNFR` + `RNTO` (rename within the same directory) |
+| `delete_one` | First tries `DELE` (file deletion), and if it fails, deletes the contents recursively as a directory and then `RMD`. The decision "`LIST <path>` succeeded = a directory" is not possible (vsftpd/proftpd return the file's own line for `LIST <file>` and would misjudge) |
+| `copy_one` / native | No server-side copy. The capability flag covers copy/move as one, so `supports_native_transfer` is **left at the default `false`** and copy/move go to streaming (copy = download + upload, move = copy + delete) |
+| `is_fatal_disconnect` | The default (socket break) |
 
-証明書 TOFU の資産は SFTP のホスト鍵 TOFU（`sftp_filesystem::host_key`）を証明書向けに写像したもの
-（`infrastructure::cert_tofu`、rustls 非依存で単体テスト可）。公的 CA 検証（webpki-roots 等）は採らず、
-あらゆる FTPS サーバー（自己署名含む）へ TOFU で接続できることを優先した。非 UTF-8 ファイル名・
-アクティブモード（PORT）・FXP・REST レジュームは初回スコープ外（必要時に別 Issue）。
+The assets of certificate TOFU are the mapping of SFTP's host key TOFU (`sftp_filesystem::host_key`) to certificates
+(`infrastructure::cert_tofu`, rustls-independent and unit-testable). We did not adopt public CA verification (webpki-roots and the like), and prioritized
+being able to connect by TOFU to any FTPS server (self-signed included). Non-UTF-8 file names,
+active mode (PORT), FXP and REST resume are outside the initial scope (separate Issues if needed).
 
-### WebDAV（#870）の写像
+### WebDAV (#870) mapping
 
-実装済み（`infrastructure/webdav_filesystem/`）。**3 基盤のいずれにも乗せず `FileSystem` /
-`WritableFileSystem` を直接実装**した。理由は 2 つ:
+Implemented (`infrastructure/webdav_filesystem/`). **It is not put on any of the three foundations, and `FileSystem` /
+`WritableFileSystem` are implemented directly.** There are two reasons:
 
-- ③ の接続型基盤は「非 HTTP のステートフル接続を同期クレートで喋る」前提（**tokio 非依存**が
-  設計原則）で、HTTP の WebDAV を乗せると provider 経由で tokio を持ち込むことになる。
-- ① の `CloudProvider` は「OAuth + REST-JSON + cursor ページング」前提で、`PROPFIND` の
-  XML マルチステータス／パスベース操作とは構造が合わない。
+- The connection-based foundation ③ presupposes "speaking a non-HTTP stateful connection with a synchronous crate" (**no dependence on tokio** is
+  a design principle), and putting HTTP WebDAV on it would bring tokio in via the provider.
+- ①'s `CloudProvider` presupposes "OAuth + REST-JSON + cursor paging", and its structure does not match
+  `PROPFIND`'s XML multistatus and path-based operations.
 
-非同期 reqwest は `block_on_async` で同期契約へ橋渡しする（① と同じ async→sync 方式）。
-HTTP 接続の再利用は reqwest の内部プールが担うため、接続プール層は持たない。
+Async reqwest is bridged to the synchronous contract with `block_on_async` (the same async → sync approach as ①).
+Reuse of HTTP connections is handled by reqwest's internal pool, so there is no connection pool layer.
 
-| 要素 | 実装 |
+| Element | Implementation |
 |------|----------|
-| クレート | 既存の `reqwest`（rustls）+ `quick-xml`（PROPFIND 解析）。WebDAV 高水準クレートは使わない（証明書 TOFU 用のカスタム `ClientConfig` 適用とストリーミング制御の自由度を優先） |
-| 接続単位 | `WebDavClient`（オリジン + 資格情報 + 学習済み Digest チャレンジ）。エンドポイント同一性は **(scheme, host, port)**（`webdav://` と `davs://` は別） |
-| 認証 | Basic / Digest（`Credential::UsernamePassword`）。資格情報なしなら `Authorization` を送らない（匿名）。**方式はサーバーの提示に従って自動選択**する: まず Basic で送り、`401` + `WWW-Authenticate: Digest` を受けたらチャレンジを学習して 1 回だけ再送する（#961）。Digest は MD5 / SHA-256 / SHA-512-256 と各 `-sess`、`qop=auth` と qop 無し（RFC 2069）に対応。`auth-int` はストリーミング `PUT` のボディハッシュを払えないため採用しない |
-| TLS | `davs://` はサーバー証明書を**指紋 TOFU**（`infrastructure::cert_tofu`、FTPS と共用）で検証。`use_preconfigured_tls` で rustls の `ClientConfig` を差し込む |
-| `list_directory` / `get_item` | `PROPFIND`（Depth:1 / Depth:0）。名前空間接頭辞は無視しローカル名で判定、**2xx の propstat のプロパティだけ**採用（404 側の空値で潰さない）。表示名は `displayname` ではなく href から導く（パスの一貫性を優先） |
-| `open_read` | `GET` を共通の `spawn_streaming_download`（クラウドと同じヘルパー）でストリーミング。ストリーミングは 401 を受けても再送できないため、転送前に `OPTIONS` で認証を整える（Digest 利用時は nonce の取り直し、まだ一度も認証を通せていないときは方式の確定。Basic で通ると分かっているサーバーと匿名では往復ゼロ） |
-| `open_write` | `PUT`。素の WebDAV にチャンクアップロードセッションは無い（Nextcloud 固有拡張はスコープ外）ため 1 回の `PUT` で送るが、有界チャンネル + `Body::wrap_stream` で**全体をメモリに載せない**。`size_hint` 既知なら `Content-Length` を明示（chunked 非対応サーバー対策）。`flush` でサーバー応答を検査（FTP のライターと同じ契約）。`open_read` と同じく転送前に認証を整える |
-| `create_dir` / `create_file` / `rename` | `MKCOL` / 空ボディの `PUT` に `If-None-Match: *` を付ける（既存なら 412 → `AlreadyExists`、中身は変わらない、#2627）/ `MOVE`（同一ディレクトリ内） |
-| `delete_one` | `DELETE`。コレクションは RFC 4918 §9.6 によりサーバー側で再帰削除される |
-| `copy_one` / native | **`COPY` / `MOVE` の双方をサーバーサイドで実装**し `supports_native_transfer = true` で opt-in。同一サーバー内のコピー・移動が download+upload なしに完結する（FTP が `false` だった点と対照的） |
-| 往復回数 | 削除・コピー・移動・改名・複製は**対象 1 件につき 1 リクエスト**（#960）。対象がコレクションかは調べない（`Depth` を送らず RFC 4918 §9.8.3 / §9.9.2 の既定 infinity に委ね、末尾 `/` はリダイレクト再試行で補う）。宛先の存在も先に確かめず、`Overwrite: F` の 412 で検出して衝突時だけ上書き再送する |
-| リダイレクト | 自動追従を**無効化**（reqwest 既定はメソッドを GET へ落とし `PROPFIND` が壊れる）。末尾 `/` を補って 1 回だけ再試行する。`DELETE` / `COPY` / `MOVE` はこの再試行に依存する（種別を調べないため） |
-| `name_equivalence` | `Exact`（#970）。リソースパスの大小を区別する前提で、一括リネームが「大小のみ変わる新名」を既存リソースと突き合わせる |
-| 外部オープン | `as_web_openable()` を実装（#1030）。項目 URL `https://{host}[:{port}]/{path}` が**拡張子で終わる直リンク**なので `browser_url` と `document_url` は同じ値（SharePoint と同型）。URL 合成は `domain::cloud_web_url::webdav_web_url`（パスコピー #863 と共用。既定ポートは省き、資格情報は載せない）。**NextFiler の資格情報・TOFU で受理した証明書は Office / ブラウザーへ引き継がれない**うえ、`ShellExecuteW` は URI を渡した時点で成功を返すので**失敗を検出できない**（空の Office が起動して終わる）。そこで `document_url` は**匿名接続のときだけ**返し（HTTPS ではさらに「Windows が検証できる証明書」であることを要求）、他はブラウザーへ倒す（ブラウザーは 401 なら認証を尋ね、証明書が怪しければ警告する）。実機で確かめた表: 平文 + 匿名 = 開く／平文 + Basic・Digest = 401 のまま諦める／HTTPS（検証できる証明書）+ 匿名 = 開く（#1035）／HTTPS（同）+ Basic = TLS は越えるが `Authorization` を一度も送らず諦める（#1035。Windows に資格情報がキャッシュ済みでも同じで、`net use` なら同一サーバーへ Basic で入れるため、原因は Office の `ofe|u|` 経路が資格情報を尋ねないこと）／HTTPS + TOFU でだけ受理した証明書 = TLS ハンドシェイクで切断。HTTPS を判別できるのは、指紋 TOFU とは別に **Windows 証明書ストアでの連鎖検証をハンドシェイク中に**済ませているため（#1035、`infrastructure::cert_tofu::platform_trust`。Office / schannel と同じストアを見るので判定が食い違わない。`CERT_CHAIN_POLICY_SSL` でホスト名も照合する＝TOFU が名前を見ないぶんをここで埋める。AIA 取得・失効確認はハンドシェイクを待たせないため行わず、判定できなければブラウザー経路へ倒す） |
-| タイムアウト | リクエスト全体の上限は置かない（大きな転送を打ち切らないため）。`connect_timeout` と `read_timeout`（無通信時間）のみ |
+| Crate | The existing `reqwest` (rustls) + `quick-xml` (PROPFIND parsing). No high-level WebDAV crate is used (we prioritized applying a custom `ClientConfig` for certificate TOFU and freedom in streaming control) |
+| Connection unit | `WebDavClient` (origin + credentials + learned Digest challenge). Endpoint identity is **(scheme, host, port)** (`webdav://` and `davs://` are separate) |
+| Authentication | Basic / Digest (`Credential::UsernamePassword`). With no credentials, `Authorization` is not sent (anonymous). **The method is chosen automatically following what the server presents**: it first sends with Basic, and on receiving `401` + `WWW-Authenticate: Digest` it learns the challenge and resends just once (#961). Digest supports MD5 / SHA-256 / SHA-512-256 and each `-sess`, `qop=auth` and no qop (RFC 2069). `auth-int` is not adopted because it cannot pay the body hash of a streaming `PUT` |
+| TLS | `davs://` verifies the server certificate with **fingerprint TOFU** (`infrastructure::cert_tofu`, shared with FTPS). A rustls `ClientConfig` is plugged in with `use_preconfigured_tls` |
+| `list_directory` / `get_item` | `PROPFIND` (Depth:1 / Depth:0). Namespace prefixes are ignored and decided by local name, and **only the properties of a 2xx propstat** are adopted (do not crush them with the empty values on the 404 side). The display name is derived from the href, not from `displayname` (prioritizing path consistency) |
+| `open_read` | Streams `GET` with the shared `spawn_streaming_download` (the same helper as the clouds). Streaming cannot resend even on a 401, so authentication is set up with `OPTIONS` before the transfer (refetching the nonce when Digest is in use, and settling the method when authentication has not yet passed even once. Zero round trips for a server known to pass with Basic and for anonymous) |
+| `open_write` | `PUT`. Plain WebDAV has no chunked upload session (Nextcloud's specific extension is out of scope), so it is sent in one `PUT`, but **the whole is not loaded into memory** with a bounded channel + `Body::wrap_stream`. If `size_hint` is known, `Content-Length` is stated explicitly (a measure against servers that do not support chunked). `flush` checks the server response (the same contract as the FTP writer). As with `open_read`, authentication is set up before the transfer |
+| `create_dir` / `create_file` / `rename` | `MKCOL` / `PUT` with an empty body plus `If-None-Match: *` (if it exists, 412 → `AlreadyExists`, and the contents do not change, #2627) / `MOVE` (within the same directory) |
+| `delete_one` | `DELETE`. A collection is deleted recursively on the server side per RFC 4918 §9.6 |
+| `copy_one` / native | **Both `COPY` / `MOVE` are implemented server-side**, and it opts in with `supports_native_transfer = true`. Copy and move within the same server complete without download + upload (in contrast to FTP being `false`) |
+| Number of round trips | Deletion, copy, move, rename and duplicate are **one request per target** (#960). Whether the target is a collection is not checked (no `Depth` is sent, leaving it to the default infinity of RFC 4918 §9.8.3 / §9.9.2, and a trailing `/` is supplied by a redirect retry). The existence of the destination is also not checked beforehand; it is detected by the 412 of `Overwrite: F` and the overwrite is resent only on a conflict |
+| Redirects | Automatic following is **disabled** (reqwest's default drops the method to GET and breaks `PROPFIND`). It supplies a trailing `/` and retries just once. `DELETE` / `COPY` / `MOVE` depend on this retry (because the kind is not checked) |
+| `name_equivalence` | `Exact` (#970). On the premise that the case of resource paths is distinguished, batch rename matches a "new name that differs only in case" against existing resources |
+| External open | Implements `as_web_openable()` (#1030). The item URL `https://{host}[:{port}]/{path}` is a **direct link ending in the extension**, so `browser_url` and `document_url` are the same value (the same type as SharePoint). URL composition is `domain::cloud_web_url::webdav_web_url` (shared with path copy #863. The default port is omitted and credentials are not included). **NextFiler's credentials and certificates accepted by TOFU are not carried over to Office / the browser**, and `ShellExecuteW` returns success the moment the URI is handed over, so **failure cannot be detected** (an empty Office just launches and that is the end). So `document_url` is returned **only for anonymous connections** (for HTTPS it additionally requires "a certificate that Windows can verify"), and everything else falls to the browser (the browser asks for authentication on a 401 and warns if the certificate looks suspicious). The table confirmed in the running application: plaintext + anonymous = opens / plaintext + Basic or Digest = gives up at the 401 / HTTPS (a verifiable certificate) + anonymous = opens (#1035) / HTTPS (same) + Basic = gets past TLS but never sends `Authorization` and gives up (#1035. The same even when Windows has the credentials cached, and `net use` can get into the same server with Basic, so the cause is that Office's `ofe\|u\|` route does not ask for credentials) / HTTPS + a certificate accepted only by TOFU = disconnected in the TLS handshake. HTTPS can be discriminated because, separately from fingerprint TOFU, **chain verification against the Windows certificate store is done during the handshake** (#1035, `infrastructure::cert_tofu::platform_trust`. It looks at the same store as Office / schannel so the decisions do not disagree. It also matches the host name with `CERT_CHAIN_POLICY_SSL` = filling in here what TOFU does not look at, the name. AIA fetching and revocation checks are not done so as not to make the handshake wait, and when it cannot decide it falls to the browser route) |
+| Timeouts | No overall limit on a request is set (so as not to cut off large transfers). Only `connect_timeout` and `read_timeout` (time with no traffic) |
 
-ロック（`LOCK`/`UNLOCK`）・版管理（DeltaV）・Nextcloud 固有拡張（共有 API・チャンクアップロード）・
-サーバー側変更監視は初回スコープ外（必要時に別 Issue）。
+Locking (`LOCK`/`UNLOCK`), versioning (DeltaV), Nextcloud's specific extensions (the sharing API, chunked upload), and
+server-side change watching are outside the initial scope (separate Issues if needed).
 
-### S3 / S3 互換（#407）の写像
+### S3 / S3-compatible (#407) mapping
 
-実装済み（`infrastructure/s3_filesystem/`）。**3 基盤のいずれにも乗せず `FileSystem` /
-`WritableFileSystem` を直接実装**した。理由は WebDAV と同型で、加えて認証方式が決定的:
+Implemented (`infrastructure/s3_filesystem/`). **It is not put on any of the three foundations, and `FileSystem` /
+`WritableFileSystem` are implemented directly.** The reasons are the same type as for WebDAV, and in addition the authentication method is decisive:
 
-- ① の `CloudProvider` は「**OAuth + REST-JSON + cursor ページング**」前提で、`CloudHttp` が
-  1 操作分のベアラートークンを持ち回る。S3 は **AWS Signature Version 4 でリクエストごとに
-  署名**するため、この形に乗らない（`OAuthTokenProvider` も流用できない）。
-- ③ の接続型基盤は tokio 非依存が設計原則で、HTTP の S3 は乗らない。
+- ①'s `CloudProvider` presupposes "**OAuth + REST-JSON + cursor paging**", and `CloudHttp` carries around
+  a bearer token for one operation. S3 **signs every request with AWS Signature Version 4**,
+  so it does not fit this form (`OAuthTokenProvider` cannot be reused either).
+- The connection-based foundation ③ has no dependence on tokio as a design principle, and HTTP S3 does not fit.
 
-AWS SDK（`aws-sdk-s3`）は採らず、既存の reqwest + rustls + quick-xml の上に SigV4 を自前実装した
-（`reqwest_dav` を採らなかった WebDAV と同じ判断）。SDK は独自の HTTP スタックと TLS backend
-（既定は aws-lc-rs 系＝`russh` / `suppaftp` で明示的に避けてきた C 依存）を持ち込むのに対し、
-自前実装は **Cargo.lock に新規クレートを 1 つも増やさない**（`hmac` は `zip`、`hex` は `ssh-key`
-が同じバージョンを既に引いている）。
+We did not adopt the AWS SDK (`aws-sdk-s3`), and implemented SigV4 ourselves on top of the existing reqwest + rustls + quick-xml
+(the same judgment as WebDAV, where we did not adopt `reqwest_dav`). The SDK brings its own HTTP stack and TLS backend
+(by default the aws-lc-rs family = a C dependency that we have explicitly avoided with `russh` / `suppaftp`), whereas
+the own implementation **adds not a single new crate to Cargo.lock** (`hmac` is already pulled in by `zip` and `hex` by `ssh-key`,
+at the same versions).
 
-| 要素 | 実装 |
+| Element | Implementation |
 |------|----------|
-| クレート | 既存の `reqwest`（rustls）+ `quick-xml`（応答 XML）+ `hmac` / `sha2` / `hex`（SigV4） |
-| 接続単位 | `S3Client`（エンドポイント + アクセスキー）。エンドポイント同一性は **(scheme, host, port, アクセスキー ID)** — WebDAV と違いアクセスキーも含めるのは、同じエンドポイントを複数アカウントで使い分けるのが S3 では普通のため |
-| スキーム | **`s3://` が HTTPS**、`s3http://` が平文 HTTP（FTP / WebDAV とは割り当てが逆。`s3://` が AWS のツール群で実サービスを指す綴りとして定着しているため） |
-| 認証 | `Credential::AccessKey`（アクセスキー ID + シークレット + **リージョン**）。リージョンは署名の資格情報スコープに入るので秘密鍵と 1 組で DPAPI 保存する。匿名接続は扱わない（署名なしではバケット一覧すら取れない）。接続時の事前検証は **`ListBuckets` に固定しない** — それは `s3:ListAllMyBuckets` という別アクションで、特定バケットにだけ権限を与えた最小権限キーが登録すらできなくなる。開始パスにバケットがあればそのバケットの列挙で検証する |
-| 署名 | `sigv4.rs`（HTTP 非依存）。期待値は **AWS 公式テストスイート**（`aws-sig-v4-test-suite`）の実ファイルから取った。S3 固有として **URI パスを正規化しない**（キーに `..` を含められるため）・`x-amz-content-sha256` が必須 |
-| アドレス指定 | path-style（`https://host/bucket/key`）と virtual-hosted-style（`https://bucket.host/key`）を**ホスト名から自動判定**（`*.amazonaws.com` と IP 直指定以外は path-style）。どちらを選ぶかは正規 URI と `host` ヘッダーの**両方**に効く。さらに **virtual-hosted は「バケット名が DNS 名にできる」ときだけ**で、そうでなければリクエスト単位で path-style へ落とす — ドットを含むバケット（`logs.example.com`）は `logs.example.com.s3.amazonaws.com` が wildcard 証明書 `*.s3.amazonaws.com` に一致せず HTTPS で繋げないため（落とさないと**一覧には出るのに開けないバケット**ができる）。大文字・アンダースコアのレガシーバケットも同じ扱い。**キーがちょうど `soap` のときも path-style**（AWS の [Naming Amazon S3 objects](https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-keys.html) が virtual-hosted-style 非対応と明記。SOAP API の EOL とは別で、キー値に対するアドレス指定制約）。`host` とパスは**同じ判定から導く**こと（片方だけ落とすと署名と実際の要求が食い違う） |
-| TLS | 通常の証明書検証（FTPS / WebDAV のような指紋 TOFU は持たない）。対象が公的 CA の証明書を持つサービスで、自己署名の開発サーバーは平文 `s3http://` を使えるため |
-| 階層の見せ方 | S3 のキー空間はフラット。`ListObjectsV2` に `delimiter=/` を渡したときの `CommonPrefixes` をフォルダー、`Contents` をファイルとして見せる。ルート（`/`）は **`ListBuckets`** ＝ バケット一覧で、**全ページを取る**（AWS はバケット quota が 10,000 を超えるアカウントで unpaginated 要求を拒否する。継続トークンの要素名は `<ContinuationToken>` で `ListObjectsV2` の `<NextContinuationToken>` とは違う） |
-| object と同名 prefix | S3 は `foo` オブジェクトと `foo/bar.txt` を**同時に持てる**。一覧では両方が出るが FS 境界のパスはどちらも `/バケット/foo` で区別が付かない。表示（`get_item`）はオブジェクトを優先し、**破壊的操作の入口（`expand_source`）は衝突を検出して投げる前に止める** — 「フォルダーを消したつもりでファイルが消える」を防ぐため |
-| キーの前後空白 | 応答 XML の `Key` / `CommonPrefixes/Prefix` は **trim しない**。`" report.txt"` と `"report.txt"` は別オブジェクトで、畳むと一覧から得たパスで別物を操作し本物へ辿り着けなくなる。trim するのは数値・真偽・トークン・エラーコードなど空白が意味を持たない値だけ |
-| フォルダー | 明示（`key/` の 0 バイトマーカー）と暗黙（配下にキーがあるだけ）の 2 種類を同じフォルダーとして扱う。マーカーは一覧では**隠す**（出すと自分自身が子として並ぶ）。`create_dir` はマーカーを `PUT` する |
-| `create_file` | 空の `PutObject` に `If-None-Match: *` を付ける（`put_object_if_absent`）。既存なら 412、同時の条件付き書き込みとの衝突は 409 のうち `ConditionalRequestConflict` のときだけ `AlreadyExists`（#2627） |
-| `get_item` | 最大 2 往復（`HeadObject` → 失敗なら `prefix={key}/` で 1 件だけ列挙）。マーカーはプレフィックス列挙に含まれるので専用の往復は要らない |
-| `open_read` | `GetObject` を共通の `spawn_streaming_download` でストリーミング（WebDAV と同じヘルパー） |
-| `open_write` | **パート単位でバッファしてから実ハッシュを付ける**（`UNSIGNED-PAYLOAD` は使わない。平文 HTTP の互換サーバーで拒否されうるうえ本文が署名で守られない）。1 チャンクに収まれば `PutObject` 1 本、超えたらマルチパートへ切り替え。パートサイズは `ceil(size/10000)` を下限に取り 10,000 パートの上限に当たらないようにする（8 MiB 固定だと 80 GiB で頭打ち）。0 バイトでも実体を作る。**`Drop` では確定せず中断する** — 共通層はキャンセルや読み込み失敗で `flush()` を呼ばずに return するので、そこで確定すると S3 の無条件上書きが既存の宛先を 0 バイトや途中までの内容へ壊す（#1080 と同型） |
-| `copy_one` / native | `CopyObject` があるので `supports_native_transfer = true`。**代償として衝突解決が FS の責務**になる（#1153）。ただし WebDAV の `Overwrite: F` に当たる仕組みが S3 には無く（`PutObject` も `CopyObject` も無条件に上書きする）、**転送前に宛先の存在を確かめる**（1 往復増える）。この確認は**「確認できなかった」を「存在しない」に潰さない** — 403 やタイムアウトを不在と読むと無確認の上書きになるため、判定できないときは転送を止める。フォルダー同士の上書きは投げる前に `OverwriteUnsupported`（#1102 / #1124 と同じ判断）。自分自身・自分の配下への転送も手前で弾く（move は「コピーしてから消す」ので実体を失う） |
-| 大容量コピー | 5 GiB を超えるオブジェクトは単一 `CopyObject` では扱えない（S3 の仕様）。`UploadPartCopy` の連なりへ切り替えて**サーバー内で完結させる**（ダウンロード＋アップロードへ落とさない）。サイズは一覧の応答に元から入っているので判定に追加の往復は要らない |
-| 移動・改名 | S3 に move / rename は無い。**コピーしてから消す**（先に消すと失敗時に実体を失う） |
-| 再帰操作 | フォルダーのコピー・削除は `delimiter` 無しの `ListObjectsV2` で配下のキーを全部集め、1 件ずつ処理する（`DeleteObjects` のバッチ削除は未使用。件数ベースの進捗とキャンセルを他 FS と揃えるため） |
-| `name_equivalence` | `Exact`（S3 のキーはバイト列として比較され大小を区別する） |
-| バケットの作成・削除 | **対象外**。ルート直下の作成・削除・転送は理由の分かるエラーで手前から止める（誤操作でバケットが消えない） |
-| 外部オープン | `as_web_openable()` を実装しない。S3 のオブジェクト URL は既定で非公開なのでブラウザーへ渡しても 403 になる（署名付き URL は別 Issue） |
-| サーバーサイド検索 | 非対応（`as_searchable()` を実装しない）。S3 の一覧はプレフィックス前方一致しかできず、`SearchQuery` を表現できない（#652 の「表現できない条件では偽を返す」に従う） |
+| Crate | The existing `reqwest` (rustls) + `quick-xml` (response XML) + `hmac` / `sha2` / `hex` (SigV4) |
+| Connection unit | `S3Client` (endpoint + access key). Endpoint identity is **(scheme, host, port, access key ID)** — the reason the access key is included, unlike WebDAV, is that using the same endpoint with multiple accounts is normal in S3 |
+| Scheme | **`s3://` is HTTPS** and `s3http://` is plaintext HTTP (the assignment is the reverse of FTP / WebDAV. Because `s3://` has become established as the spelling in AWS's tools that points at the real service) |
+| Authentication | `Credential::AccessKey` (access key ID + secret + **region**). The region goes into the credential scope of the signature, so it is saved in DPAPI as a set with the secret key. Anonymous connections are not handled (without a signature even the bucket list cannot be obtained). The pre-verification at connect time is **not fixed to `ListBuckets`** — that is a separate action, `s3:ListAllMyBuckets`, and a least-privilege key granted permissions only on a specific bucket would not even be registrable. If the start path has a bucket, it is verified by enumerating that bucket |
+| Signature | `sigv4.rs` (HTTP-independent). The expected values were taken from the real files of the **official AWS test suite** (`aws-sig-v4-test-suite`). Specific to S3: **the URI path is not normalized** (because a key can contain `..`) and `x-amz-content-sha256` is required |
+| Addressing | path-style (`https://host/bucket/key`) and virtual-hosted-style (`https://bucket.host/key`) are **automatically decided from the host name** (everything other than `*.amazonaws.com` and direct IP is path-style). Which one is chosen affects **both** the canonical URI and the `host` header. Furthermore **virtual-hosted is used only when "the bucket name can be a DNS name"**, and otherwise it falls to path-style per request — a bucket containing a dot (`logs.example.com`) cannot connect over HTTPS because `logs.example.com.s3.amazonaws.com` does not match the wildcard certificate `*.s3.amazonaws.com` (if not dropped, you get a **bucket that appears in the listing but cannot be opened**). Legacy buckets with uppercase letters or underscores are treated the same. **When the key is exactly `soap`, it is also path-style** (AWS's [Naming Amazon S3 objects](https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-keys.html) states explicitly that virtual-hosted-style is not supported; it is separate from the EOL of the SOAP API, and an addressing constraint on the key value). Derive `host` and the path **from the same decision** (if only one is dropped, the signature and the actual request disagree) |
+| TLS | Normal certificate verification (it has no fingerprint TOFU like FTPS / WebDAV). The targets are services with certificates from public CAs, and a self-signed development server can use plaintext `s3http://` |
+| How the hierarchy is shown | The S3 key space is flat. When `delimiter=/` is passed to `ListObjectsV2`, `CommonPrefixes` is shown as folders and `Contents` as files. The root (`/`) is **`ListBuckets`** = the bucket list, and **all pages are fetched** (AWS rejects unpaginated requests for accounts whose bucket quota exceeds 10,000. The element name of the continuation token is `<ContinuationToken>`, which differs from `ListObjectsV2`'s `<NextContinuationToken>`) |
+| A prefix with the same name as an object | S3 can **hold an object `foo` and `foo/bar.txt` at the same time**. Both appear in the listing, but the paths at the FS boundary are both `/bucket/foo` and cannot be told apart. Display (`get_item`) prefers the object, and **the entry point of a destructive operation (`expand_source`) detects the conflict and stops before sending** — to prevent "you meant to delete a folder and a file is deleted" |
+| Leading and trailing whitespace in keys | The `Key` / `CommonPrefixes/Prefix` of the response XML are **not trimmed**. `" report.txt"` and `"report.txt"` are different objects, and folding them would operate on a different thing with a path obtained from the listing and make the real one unreachable. Only values where whitespace carries no meaning, such as numbers, booleans, tokens and error codes, are trimmed |
+| Folders | Two kinds, explicit (a 0-byte marker of `key/`) and implicit (merely having keys underneath), are treated as the same folder. The marker is **hidden** in the listing (showing it would line it up as its own child). `create_dir` does a `PUT` of the marker |
+| `create_file` | An empty `PutObject` with `If-None-Match: *` attached (`put_object_if_absent`). If it exists, 412, and a conflict with a simultaneous conditional write is `AlreadyExists` only when it is `ConditionalRequestConflict` among the 409s (#2627) |
+| `get_item` | At most 2 round trips (`HeadObject` → on failure, list just one item with `prefix={key}/`). A marker is included in the prefix enumeration, so a dedicated round trip is unnecessary |
+| `open_read` | Streams `GetObject` with the shared `spawn_streaming_download` (the same helper as WebDAV) |
+| `open_write` | **Buffers per part and then attaches the real hash** (`UNSIGNED-PAYLOAD` is not used. It can be rejected by a plaintext-HTTP compatible server, and the body is not protected by the signature). If it fits in one chunk, it is one `PutObject`, and if it exceeds that, it switches to multipart. The part size takes `ceil(size/10000)` as a lower bound so as not to hit the 10,000-part limit (a fixed 8 MiB would cap out at 80 GiB). It creates the entity even for 0 bytes. **On `Drop` it aborts rather than finalizing** — the common layer returns on cancel or read failure without calling `flush()`, so if it finalized there, S3's unconditional overwrite would break the existing destination into 0 bytes or partial content (the same type as #1080) |
+| `copy_one` / native | There is `CopyObject`, so `supports_native_transfer = true`. **The price is that conflict resolution becomes the FS's responsibility** (#1153). However, S3 has no mechanism equivalent to WebDAV's `Overwrite: F` (both `PutObject` and `CopyObject` overwrite unconditionally), so it **checks the existence of the destination before transferring** (one more round trip). This check **does not collapse "could not confirm" into "does not exist"** — reading a 403 or a timeout as absence would result in an unconfirmed overwrite, so when it cannot decide it stops the transfer. An overwrite of a folder onto a folder gives `OverwriteUnsupported` before sending (the same judgment as #1102 / #1124). A transfer onto oneself or into one's own subtree is also rejected beforehand (move is "copy and then delete", so the entity would be lost) |
+| Large copies | An object over 5 GiB cannot be handled by a single `CopyObject` (an S3 specification). It switches to a chain of `UploadPartCopy` and **completes within the server** (it does not fall to download + upload). The size is already in the listing response, so no additional round trip is needed for the decision |
+| Move and rename | S3 has no move / rename. **Copy and then delete** (deleting first would lose the entity on failure) |
+| Recursive operations | Copying and deleting a folder gathers all the keys underneath with `ListObjectsV2` without `delimiter` and processes them one at a time (the batch deletion of `DeleteObjects` is not used, to align count-based progress and cancellation with the other FSes) |
+| `name_equivalence` | `Exact` (S3 keys are compared as byte strings and distinguish case) |
+| Creating and deleting buckets | **Out of scope.** Creation, deletion and transfer directly under the root are stopped up front with an error whose reason is clear (so that a bucket is not deleted by a mistaken operation) |
+| External open | Does not implement `as_web_openable()`. An S3 object URL is private by default, so handing it to the browser would give a 403 (presigned URLs are a separate Issue) |
+| Server-side search | Unsupported (`as_searchable()` is not implemented). S3's listing can do only prefix forward match and cannot express `SearchQuery` (following #652's "return false for conditions that cannot be expressed") |
 
-IAM ロール / STS AssumeRole / インスタンスプロファイル・ストレージクラス操作・バケットポリシー /
-ACL・バージョニング・署名付き URL・自己署名証明書の HTTPS エンドポイントは初回スコープ外
-（必要時に別 Issue）。
+IAM roles / STS AssumeRole / instance profiles, storage class operations, bucket policies /
+ACLs, versioning, presigned URLs, and HTTPS endpoints with self-signed certificates are outside the initial scope
+(separate Issues if needed).
 
-### Seafile（#2537）の写像
+### Seafile (#2537) mapping
 
-実装済み（`infrastructure/seafile_filesystem/`）。WebDAV・S3 と同じく**3 基盤のいずれにも乗せず
-`FileSystem` / `WritableFileSystem` を直接実装**した。① の `CloudProvider` は OAuth 前提で、Seafile の
-認証は**利用者ごとに 1 本の固定 API トークン**（`Authorization: Token …`）。③ は tokio 非依存が原則で
-HTTP は乗らない。新規クレートは無い（reqwest の `json` / `multipart` / `stream` と serde_json）。
+Implemented (`infrastructure/seafile_filesystem/`). As with WebDAV and S3, it is **not put on any of the three foundations, and
+`FileSystem` / `WritableFileSystem` are implemented directly.** ①'s `CloudProvider` presupposes OAuth, and Seafile's
+authentication is **one fixed API token per user** (`Authorization: Token …`). ③ has no dependence on tokio as a principle, and
+HTTP does not fit. There are no new crates (reqwest's `json` / `multipart` / `stream` and serde_json).
 
-挙動はすべて Seafile CE 13.0.28 を Docker で立てて実測した（下表の「実測」）。
+All of the behavior was measured by running Seafile CE 13.0.28 in Docker ("measurement" in the table below).
 
-| 要素 | 実装 |
+| Element | Implementation |
 |------|----------|
-| スキーム | **`seafile://` が HTTPS**、`seafilehttp://` が平文 HTTP（S3 と同じ割り当て） |
-| 接続単位 | `SeafileClient`（オリジン + API トークン）。エンドポイント同一性は **(scheme, host, port, ユーザー名)**。S3 と同じく `ConnectionProfile.path` にもユーザー名を入れる（`credential_key` が path からしか作られないため） |
-| 認証 | `POST /api2/auth-token/` にパスワードを渡してトークンを得る。**保存するのは `Credential::ApiToken` だけ**でパスワードは保存しない（2 段階認証では再利用できない。トークンはログインのたびに同じ値＝実測）。2 段階認証で OTP が無いと **400 + レスポンスヘッダー `X-Seafile-OTP: required`**（実測）→ ダイアログを開き直してコードを求める。接続の削除でトークンは失効させない（他クライアントもログアウトする） |
-| TLS | 通常の証明書検証（TOFU は持たない。自己署名の開発サーバーは平文 `seafilehttp://`） |
-| 階層の見せ方 | ルート `/` はライブラリ一覧（`GET /api2/repos/`、id で重複排除）。境界パスは **`/<repo_id>/<ライブラリ内パス>`**——**同名のライブラリが並ぶ**（自分で同名を作れる・共有された物が同名で出る、実測）ので名前では識別できない。表示名（行名・タブ名）はライブラリ名、アドレスバーには ID が出る |
-| 暗号化ライブラリ | 未解錠のまま列挙すると **200 で空配列**（実測）→ 空のフォルダーに化けるので、ライブラリ情報の `encrypted` で先に拒否する。一覧では `FILE_ATTRIBUTE_ENCRYPTED` を付けて区別する。解錠は対象外 |
-| 読み取り専用 | 共有の permission `r` は `FILE_ATTRIBUTE_READONLY`。書き込みは 403 |
-| `get_item` | 最大 2 往復（`file/detail` → 404 なら `dir/detail`）。`dir/detail` はルート `/` に 400 を返す（実測）のでライブラリ自身はライブラリ情報から作る |
-| `open_read` | `GET /api2/repos/{id}/file/?p=` でダウンロードリンクを得て `spawn_streaming_download`。**リンクは 1 回で失効**（実測）。リンクには Authorization を付けない |
-| `open_write` | アップロードリンク（親フォルダー単位）→ multipart POST（`replace=1`）。長さ不明でも chunked で通る（実測）。**`Drop` では確定しない**——途中で切った POST は既存の中身を壊さない（実測） |
-| 作成・改名 | **衝突しても失敗せず `x (1)` に改名して成功する**（mkdir・作成・改名・コピー・移動すべて、実測）。そこで宛先の存在を先に確かめ（「確認できなかった」を「無い」に潰さない）、送信後に応答の `obj_name` が要求と違えば競争として `AlreadyExists` を返す |
-| `copy_one` / native | `supports_native_transfer = true`。`sync-batch-copy/move-item` は**使わない**（出所が無くても成功を返す・着地名を返さない、実測）。トップレベル 1 件ずつ `POST /api2/repos/{id}/fileops/{copy,move}/`（着地名を返す。ライブラリ跨ぎ可）。**`file_names` は `:` で分割される**（実測）ので `:` を含む名前は送らない。自分自身・配下への転送は手前で弾く（サーバーは `sync-batch-move` で配下へ移動すると 500、`fileops/{copy,move}` では 520。実測） |
-| 衝突解決 | FS の責務（#1153）。KeepBoth と `dest_names` は「着地 → 目的名へ改名」。ファイルの上書きは「別名で着地 → 古い宛先を削除 → 改名」の順（どこで失敗しても中身を失わない）。フォルダーの上書きは `OverwriteUnsupported`（S3 と同じ判断）。実宛先は返さない（Undo 対象外。他のクラウド FS と同じ） |
-| 削除 | `DELETE /api/v2.1/repos/{id}/{file,dir}/`。ライブラリのごみ箱に入る（単一項目の恒久削除 API は無い）ので `supports_permanent_delete` は偽。`remove_empty_dir` は持たない（再帰削除しか無い） |
-| `name_equivalence` | `Exact`（`a.txt` と `A.txt` が共存する、実測） |
-| 外部オープン | `as_web_openable()` の `browser_url`（ファイル `/lib/{id}/file{path}`、フォルダー `/library/{id}/{名前}{path}`。未ログインならログイン画面を経由） |
-| ライブラリの作成・削除・改名 | **対象外**。ルート直下への操作は理由の分かるエラーで止める |
+| Scheme | **`seafile://` is HTTPS** and `seafilehttp://` is plaintext HTTP (the same assignment as S3) |
+| Connection unit | `SeafileClient` (origin + API token). Endpoint identity is **(scheme, host, port, user name)**. As with S3, the user name is also put in `ConnectionProfile.path` (because `credential_key` is built only from the path) |
+| Authentication | Obtains a token by passing the password to `POST /api2/auth-token/`. **What is saved is only `Credential::ApiToken`** and the password is not saved (it cannot be reused with two-step verification. The token is the same value at every sign-in = measured). With two-step verification and no OTP, **400 + the response header `X-Seafile-OTP: required`** (measured) → reopen the dialog and ask for the code. Deleting a connection does not revoke the token (other clients would be signed out too) |
+| TLS | Normal certificate verification (no TOFU. A self-signed development server uses plaintext `seafilehttp://`) |
+| How the hierarchy is shown | The root `/` is the library list (`GET /api2/repos/`, deduplicated by id). The boundary path is **`/<repo_id>/<path inside the library>`** — **libraries with the same name line up** (you can create the same name yourself, and shared ones appear with the same name; measured), so they cannot be identified by name. The display name (row name, tab name) is the library name, and the address bar shows the ID |
+| Encrypted libraries | Enumerating without unlocking gives **an empty array with 200** (measured) → this would turn into an empty folder, so it is rejected first by `encrypted` in the library info. In the listing they are distinguished by attaching `FILE_ATTRIBUTE_ENCRYPTED`. Unlocking is out of scope |
+| Read-only | The share's permission `r` is `FILE_ATTRIBUTE_READONLY`. Writing gives 403 |
+| `get_item` | At most 2 round trips (`file/detail` → on 404, `dir/detail`). `dir/detail` returns 400 for the root `/` (measured), so the library itself is built from the library info |
+| `open_read` | Obtains a download link with `GET /api2/repos/{id}/file/?p=` and uses `spawn_streaming_download`. **The link expires after one use** (measured). Authorization is not attached to the link |
+| `open_write` | An upload link (per parent folder) → multipart POST (`replace=1`). It goes through chunked even if the length is unknown (measured). **It does not finalize on `Drop`** — a POST cut off partway does not break the existing contents (measured) |
+| Creation and rename | **Even on a conflict, it does not fail but renames to `x (1)` and succeeds** (mkdir, create, rename, copy and move, all measured). So the existence of the destination is checked first (not collapsing "could not confirm" into "does not exist"), and after sending, if the `obj_name` of the response differs from the request, it returns `AlreadyExists` as a race |
+| `copy_one` / native | `supports_native_transfer = true`. `sync-batch-copy/move-item` is **not used** (it returns success even when the source does not exist and does not return the landing name; measured). One top-level item at a time with `POST /api2/repos/{id}/fileops/{copy,move}/` (returns the landing name. It can cross libraries). **`file_names` is split on `:`** (measured), so names containing `:` are not sent. A transfer onto oneself or into a subtree is rejected beforehand (the server gives 500 for a move into a subtree with `sync-batch-move` and 520 with `fileops/{copy,move}`; measured) |
+| Conflict resolution | The FS's responsibility (#1153). KeepBoth and `dest_names` are "land → rename to the intended name". An overwrite of a file goes in the order "land under another name → delete the old destination → rename" (the contents are not lost wherever it fails). An overwrite of a folder is `OverwriteUnsupported` (the same judgment as S3). The real destination is not returned (not a target of Undo; the same as the other cloud FSes) |
+| Deletion | `DELETE /api/v2.1/repos/{id}/{file,dir}/`. It goes to the library's trash (there is no permanent-deletion API for a single item), so `supports_permanent_delete` is false. It has no `remove_empty_dir` (only recursive deletion exists) |
+| `name_equivalence` | `Exact` (`a.txt` and `A.txt` coexist; measured) |
+| External open | `browser_url` of `as_web_openable()` (file `/lib/{id}/file{path}`, folder `/library/{id}/{name}{path}`. If not signed in, via the sign-in page) |
+| Creating, deleting and renaming libraries | **Out of scope.** Operations directly under the root are stopped with an error whose reason is clear |
 
-日時の変更（アップロードの `last_modify` はあるが `open_write` が元の日時を受け取らない）・暗号化
-ライブラリの解錠・サブパス配下に置いた Seafile（`SITE_ROOT`）・サーバー検索・名前に `\` を含む項目は
-初回スコープ外。
+Changing modification times (the upload has `last_modify`, but `open_write` does not receive the original time), unlocking encrypted
+libraries, Seafile placed under a subpath (`SITE_ROOT`), server search, and items whose name contains `\` are
+outside the initial scope.
 
-### MEGA（#2536）の写像
+### MEGA (#2536) mapping
 
-実装済み（`infrastructure/mega_filesystem/`）。Seafile・S3・WebDAV と同じく**3 基盤のいずれにも乗せず
-`FileSystem` / `WritableFileSystem` を直接実装**した。MEGA はエンドツーエンド暗号で、サーバーは名前・
-属性・内容のどれも平文で持たない。一覧も転送もクライアントが鍵を解く必要があり、① の `CloudProvider`
-（OAuth + REST-JSON + cursor ページング）の形に乗らない。直接依存に足したのは暗号部品（`aes` / `ctr` / `cbc` / `pbkdf2` / `num-bigint`）だけで、いずれも既存の依存が同じ版を引いており `Cargo.lock` に新しいクレートは増えていない。
-仕様の一次資料は MEGA SDK（C++）で、期待値は SDK の公式単体テストから取った。
+Implemented (`infrastructure/mega_filesystem/`). As with Seafile, S3 and WebDAV, it is **not put on any of the three foundations, and
+`FileSystem` / `WritableFileSystem` are implemented directly.** MEGA is end-to-end encrypted, and the server holds none of the names,
+attributes or contents in plaintext. Both listing and transfer require the client to unlock keys, and it does not fit the form of ①'s `CloudProvider`
+(OAuth + REST-JSON + cursor paging). The only direct dependencies added were the cryptographic parts (`aes` / `ctr` / `cbc` / `pbkdf2` / `num-bigint`), all of which existing dependencies already pull at the same versions, so no new crate was added to `Cargo.lock`.
+The primary source of the specification is the MEGA SDK (C++), and the expected values were taken from the SDK's official unit tests.
 
-挙動は実アカウントで測った（2026-10-21。下表の「実測」）。
+The behavior was measured with a real account (2026-10-21; "measurement" in the table below).
 
-| 要素 | 実装 |
+| Element | Implementation |
 |------|----------|
-| スキーム | **`mega://` のみ**（HTTPS 固定。接続先は `g.api.mega.co.nz` 固定なので host / port を持たない）。**authority 全体がログイン名**（大文字小文字を区別しない正規形＝trim + 小文字） |
-| 接続単位 | `MegaClient`（セッション）+ ノードツリー。エンドポイント同一性は**ログイン名**。`ConnectionProfile.path` にもログイン名を入れる（`credential_key` が path からしか作られないため） |
-| 認証 | `us` でログイン（v1 / v2。RSA 秘密鍵の生復号で `sid` を得る。2 段階認証は `mfa`）。**保存するのは `Credential::MegaSession`（`0x01 \|\| ECB(sek, master) \|\| sid`）だけ**でパスワードは保存しない。保存したセッションは再開しても `sek` は回らない（実測: 8 回再開しても通る）。**セッションはログインごとに別物**なので、接続の削除で `sml` してサーバー側も閉じる（バックグラウンドで送り、待たない）。**スキームの解決（UI スレッド）では再開しない**——保存済みセッションを持つだけの FS を返し、最初の操作（ワーカー）で `us` を送る。最初の操作で**失効**と分かった FS は印を持ち、次の解決でキャッシュから外れて `Unauthorized`（通信しない）＝アドレスバーは接続ダイアログへ案内する。接続ダイアログのログインと直後の確かめは待ちの上限を締めた方針（接続失敗の再送 3 回・PoW 1 ラウンド 30 秒）で、FS が持ち続けるクライアントは既定の方針。ログイン・通常操作のいずれでも 402 / `X-Hashcash` は出なかった（実測。実装は PoW に対応済み） |
-| TLS | 通常の証明書検証（TOFU は持たない） |
-| 階層の見せ方 | ルート `/` は Cloud Drive のルート。境界パスは **`/<ハンドル>/<ハンドル>/…`**——**同じ親に同名のフォルダー・ファイルを作れる**（サーバーは拒まない、実測）ので名前では識別できない。表示名と区間が**全階層で**食い違う（Seafile はルート直下だけ）ので、名前で子の場所を組む合流点（`child_for_listing_item` / `child_location_of` / 補完 / エイリアスの継ぎ足し）は行の境界パスから組む。ごみ箱・Vault の配下は境界パスに載らない |
-| ノードツリー | `f` で全ノードを一度に取って `MegaTree` にする（フォルダー単位の取得 API が無い）。以後は**差分で追う**（#2757）: 最後に追いつこうとしてから 10 秒（`DEFAULT_SC_POLL_INTERVAL`）を過ぎたアクセスで、`f` の応答の `sn` を起点に `POST /sc?sn=<sn>&sid=<sid>`（本文は空）を引き、アクションパケットを適用して `sn` を進める。全量の取り直しは退避路で、`sc` が `-6`（`sn` が古すぎる）を返したときと、通信の失敗が続いて最後に追いついてから TTL（30 秒）を過ぎたときだけ（TTL 内の失敗は手元のツリーで進む）。`-15` はセッション失効の印を付ける。自分の操作は応答でツリーへ直接反映するので、`sc` を待たずに一覧へ出る。**`f` に `ca:1` を付けない**（直前に作ったノードが載らない古いツリーが返る、実測） |
-| `sc` の実測（2026-10-25） | 応答は `{"a":[…],"sn":…}`、出し切ると `{"w":"<待ち URL>"}`（`sn` 無し）が**待たずに**返る（約 0.9 秒。`w` へは行かない）。パケットのある応答に `w` は付かず、`w` は**次の要求**で返る。出し切りの判定は SDK と同じく「`ir: 1` の無い応答を適用し終えた」ことで、通常のアクセスは `w` を待たない。復元の直前の確認（厳格）だけは `w` を受け取るまで引き、上限（8 応答）まで出し切れなければ `f` で取り直す。作成は `t`（`t.f`）、改名は `u`（`at`）、**移動は `d`（`m:1`）の直後に移した部分木全体の `t`**、ごみ箱送りも同じ形、恒久削除は `d`（`m` 無し）。**上書き（`ov`）は旧ノードの `d`（`m:1`, `v`）と、新ノードの `t.f` ＋旧ノードを新ファイルの子にした版の `t.f2`**（旧ハンドルは消えずに版として残る——親がファイルなので一覧にも境界パスの直接一致にも当たらず、後継の表で新ノードへ読み替わる）。**自分の操作もすべてエコーとして届く**（`i` での除外は `m` 以外に効かない。SDK `notself`）ので、適用は冪等: 既知のハンドルの `t` は親の付け替えだけで属性を上書きしない、`d` は一束の終わりまで遅らせて同じ束の `t` で復活させる。応答待ちの間に自分の操作がツリーへ書き込まれたら 1 回だけ引き直す（待っていた応答は操作より前の状態）。`ua` / `fa` / `ph` / `s2` などツリーに関わらないパケットは読み飛ばす |
-| 大規模アカウント（実測 2026-10-25、`--release`） | フォルダー数を変えて `f`（通信と JSON の解釈）と復号を測った: 73 ノードで 1.3 秒 / 0.3〜1 ms、1 万ノードで 3.3 秒 / 14 ms、5 万ノードで 7.6 秒 / 60 ms。**重いのは通信と解釈で、復号は無視できる**。`sc` は変更が無ければ規模によらず約 0.9 秒、1 万件の作成を取り込む応答で 3.5 秒（適用 25 ms）、5 万件で 5.2 秒（適用 105 ms）、5 万件の恒久削除は `d` 1 つで 0.9 秒。以前の TTL 方式は 30 秒ごとに `f` を丸ごと取り直していた（5 万ノードで毎回 7.6 秒） |
-| `get_item` / `resolve_existing` | ツリーだけを引く（通信は取得時のみ）。`resolve_existing` は名前一致の**先頭**（同名が複数ありうる）。`name_equivalence` は `Exact` |
-| `open_read` | `g`（`v` 無しで URL 1 本）→ 範囲 GET `0-(size-1)` を `spawn_streaming_download` し、AES-128-CTR で復号。**読み切ったときだけ condensed MAC をノード鍵と照合**し、不一致は読み出しエラー（実測: 一致）。範囲読みは照合しない。0 バイトは通信しない |
-| `open_write` | `u`（総サイズを先に要求。不明なら一時ファイルへ溜める）→ チャンク（最大 1 MiB。境界は SDK の規則）ごとに MAC + CTR 暗号化して `POST <url>/<offset>`。最後のチャンクの応答（36 文字）が完了トークンで、`flush` が `p` でノード化する。チャンク途中の応答は空・`?d=` 無しで通る（実測）。0 バイトは `u`(s=0) → 空 POST `<url>/0` → `p`。**`p` に `v:4` を付けない**（応答が `{"e":[],"fh":[]}` になり新ノードが返らない、実測）。**`Drop` では確定しない**（完了トークンは `p` でノード化するまで何も現れない） |
-| 上書き | `p` の `ov` で**新ノード**ができ、旧ノードは `f` の一覧から消える（実測）。**上書き後はハンドルが変わる**ので、呼び出し側が書き込み前に組んだ境界パス（ジョブ層の `親の連鎖/名前`・リモート編集が掴んだ旧ハンドル）は無効になりうる。そこで**最後の区間だけはハンドル → 後継（上書きで置き換わった旧ハンドルの表。ツリーを取り直しても引き継ぐ）→ 名前（親の子の完全一致、同名は先頭）の順に解く**（`path::resolve` / `resolve_for_write`。名前一致は既存への上書き。ハンドルの形をした未知の文字列は名前として扱うので、後継の表に無い消えたハンドルは新規作成になりうる）。コピー後検証・Undo・リモート編集の繰り返し書き戻しが同じパスで通る（PR#2754 レビュー） |
-| 作成・改名 | **サーバーは同名を拒まない**ので、宛先の同名を先にツリーで確かめ、あれば `AlreadyExists`。`requires_create_before_write = false`（空ノードを作ってから書けない。ジョブ層が新規ファイルを `親の連鎖/名前` で合成して `open_write` に渡す）。`create_file` は `ov` を使わない 0 バイトのアップロードなので `supports_exclusive_create = true` |
-| `copy_items` / native | `supports_native_transfer = true`。同一アカウント内は**サーバー側のコピー**（`p` に既存 `h` + 付け直した `a` / `k`）・移動（`m`）・改名（`a`）で済む（実測: すべて成功）。衝突は競合ダイアログ（#1153）に委ねる。ファイルの上書きは**先に着地させてから古い宛先をごみ箱へ**移す順（どこで失敗しても内容を失わない）。フォルダーが絡む上書きは `OverwriteUnsupported`。**移動は実宛先を返す**（#2755）: `m` はノードのハンドルを変えないので、実宛先は `/<宛先の連鎖>/<元のハンドル>` と確定する。着地した時点で積むので、後段（改名・古い宛先のごみ箱送り）が失敗しても実績に載る。同一 FS のクラウドの移動なので記録は Undo 対象外のまま（`build_transfer_record`）。コピーは実宛先を返さない（配下まで新しいハンドルになる）。**タグ**: 境界パスがハンドルの連鎖なので MEGA 内の移動でもキーが変わる。同じ FS インスタンス内のネイティブ移動だけ、実宛先から宛先キーを組んで追従する（`natively_moved_identity_key`。配下はハンドルが変わらないので接頭辞の差し替えで移る）。別の FS（別インスタンスを含む）から MEGA へのストリーミング転送も追従する（#2763）: `open_write` は作ったノードのハンドルを控え、ジョブ層が書き込み後に `landed_identity` で `/<連鎖>/<新ハンドル>` へ引き直して実績に載せる（フォルダーは `create_dir` の戻り値）。頂点も配下も新しいハンドルなので、配下は接頭辞の差し替えでなく控えた着地から 1 件ずつ組む。MEGA 内のコピーは追従しない（配下の着地が分からない。既知の制限） |
-| 削除 | 通常は**ごみ箱（Rubbish Bin）への `m`**（実測: 成功）。`delete_items` は `TrashedItem{src: 入力パス, trash: 鍵}` を返す（#2756）。鍵は削除時の正規の境界パス `/<連鎖>/<ハンドル>`で、`m` はハンドルを変えないので末尾がノード、その手前（無ければルート）が元の親。恒久削除（`d`）は鍵を返さない。`supports_trash_restore = true`。`restore_trashed` は**間隔を問わずサーバーに必ず追いついてから**（`sc`。追いつけなければ `f` で取り直す。#2757）項目ごとに判定する（属性 `rr` には依存しない。実測: 素の `m` でごみ箱へ送ったノードの属性は `n` だけで、`rr` は付かない——Web 版などのクライアントが自分で付ける属性）: (1) ノードが無い／ごみ箱の外の別の場所にある／元の親が無い／元の親がごみ箱以外（Vault 等）へ移された → `PathNotFound`（もう戻せない＝記録から外す）、(2) 既に元の場所（鍵と同じ連鎖）にある → 成功（`m` を送らない）、(3) 元の親がごみ箱の配下に居る、または元の親（の祖先）が Cloud Drive の中で別の階層へ移された（現在の連鎖が鍵と食い違う。移動先へ戻すと履歴の元パスとずれて `Y` が解けない、PR#2770 レビュー）→ 失敗で記録は残る（親を戻した後の `Z` で戻せる）、(4) 元の親の直下に同名の別ノード → `AlreadyExists`（`m` を送らない。MEGA は同名を拒まないので事前確認）、(5) それ以外は元の親へ `m`。`supports_permanent_delete = true`（`d`。ごみ箱を経由しない）。`delete_items_partial` と `delete_items_permanently_partial` を対で override（#1764）。`remove_empty_dir`（#2029）は持たない——`d` もごみ箱への `m` も配下ごと動くので、階層を畳んで移動で空になった出所フォルダーは残る（#2785） |
-| ケイパビリティ | 日時の変更は**非対応**（`timestamp_change_support` は既定の `None`）。`as_web_openable()` は持たない（共有リンクの発行は対象外）。`as_searchable()` も持たない（検索は `ConnectionSearchBackend` の再帰走査） |
-| エラー写像 | API の負数コード・HTTP ステータス・reqwest エラーを `AppError` へ（`mega_filesystem/error.rs` の表が正典）。`-3`（EAGAIN）は指数バックオフ、`-4`（ERATELIMIT）は待って再送。リトライでは同じ `id`・同じ本文を再送する（サーバーが `id` で冪等性を保つ） |
+| Scheme | **`mega://` only** (fixed to HTTPS. The destination is fixed to `g.api.mega.co.nz`, so it has no host / port). **The whole authority is the sign-in name** (a canonical form that is case-insensitive = trim + lowercase) |
+| Connection unit | `MegaClient` (session) + a node tree. Endpoint identity is the **sign-in name**. The sign-in name is also put in `ConnectionProfile.path` (because `credential_key` is built only from the path) |
+| Authentication | Signs in with `us` (v1 / v2. Obtains `sid` by raw decryption of the RSA private key. Two-step verification is `mfa`). **What is saved is only `Credential::MegaSession` (`0x01 \|\| ECB(sek, master) \|\| sid`)** and the password is not saved. Even when a saved session is resumed, `sek` is not rotated (measured: it passes even after resuming 8 times). **A session is a separate thing for each sign-in**, so deleting a connection sends `sml` to close it on the server side too (sent in the background without waiting). **It does not resume during scheme resolution (UI thread)** — it returns an FS that only holds the saved session, and sends `us` at the first operation (a worker). An FS that learned at the first operation that it was **expired** carries a mark, is removed from the cache at the next resolution, and gives `Unauthorized` (no communication) = the address bar guides the user to the connect dialog. The sign-in in the connect dialog and the check right after it use a policy with tightened wait limits (3 resends on connection failure, 30 seconds for 1 PoW round), and the client the FS keeps holding uses the default policy. Neither at sign-in nor in normal operation did 402 / `X-Hashcash` appear (measured. The implementation already supports PoW) |
+| TLS | Normal certificate verification (no TOFU) |
+| How the hierarchy is shown | The root `/` is the root of the Cloud Drive. The boundary path is **`/<handle>/<handle>/…`** — **a folder and a file of the same name can be created under the same parent** (the server does not refuse; measured), so they cannot be identified by name. The display name and the segment diverge **at every level** (Seafile only directly under the root), so the merge points that build a child's location by name (`child_for_listing_item` / `child_location_of` / completion / appending an alias) build it from the row's boundary path. What is under the Rubbish Bin and the Vault does not appear in the boundary path |
+| Node tree | Fetches all nodes at once with `f` into a `MegaTree` (there is no per-folder fetch API). After that it **follows by differences** (#2757): on an access after 10 seconds (`DEFAULT_SC_POLL_INTERVAL`) have passed since it last tried to catch up, it issues `POST /sc?sn=<sn>&sid=<sid>` (empty body) starting from the `sn` of the response to `f`, applies the action packets, and advances `sn`. Refetching the whole is the fallback route, only when `sc` returns `-6` (`sn` is too old) and when communication failures continue and the TTL (30 seconds) has passed since it last caught up (a failure within the TTL proceeds with the tree at hand). `-15` marks the session as expired. Its own operations are reflected directly in the tree from the response, so they appear in the listing without waiting for `sc`. **Do not attach `ca:1` to `f`** (a stale tree comes back that lacks the node just created; measured) |
+| Measurements of `sc` (2026-10-25) | The response is `{"a":[…],"sn":…}`, and once it is exhausted `{"w":"<wait URL>"}` (without `sn`) is returned **without waiting** (about 0.9 seconds. It does not go to `w`). A response with packets has no `w` attached, and `w` is returned in the **next request**. As in the SDK, exhaustion is decided by "having finished applying a response without `ir: 1`", and a normal access does not wait for `w`. Only the check right before a restore (strict) keeps pulling until it receives `w`, and if it cannot exhaust within the limit (8 responses) it refetches with `f`. Creation is `t` (`t.f`), rename is `u` (`at`), **move is `d` (`m:1`) followed by a `t` of the whole moved subtree**, sending to the trash has the same form, and permanent deletion is `d` (without `m`). **An overwrite (`ov`) is `d` (`m:1`, `v`) of the old node, plus `t.f` of the new node and a `t.f2` of the version that made the old node a child of the new file** (the old handle does not disappear but remains as a version — its parent is a file, so it hits neither the listing nor a direct match of the boundary path, and is reread as the new node by the successor table). **Its own operations all arrive as echoes too** (the exclusion with `i` works for everything except `m`; SDK `notself`), so application is idempotent: a `t` of a known handle only reassigns the parent and does not overwrite attributes, and a `d` is deferred to the end of a bundle and revived by a `t` in the same bundle. If its own operation was written to the tree while waiting for a response, it re-pulls just once (the response being waited for was the state before the operation). Packets unrelated to the tree, such as `ua` / `fa` / `ph` / `s2`, are skipped |
+| Large accounts (measured 2026-10-25, `--release`) | Varying the number of folders, we measured `f` (communication and JSON interpretation) and decryption: 73 nodes 1.3 seconds / 0.3 to 1 ms, 10,000 nodes 3.3 seconds / 14 ms, 50,000 nodes 7.6 seconds / 60 ms. **What is heavy is communication and interpretation, and decryption is negligible.** `sc` is about 0.9 seconds regardless of scale when there are no changes, 3.5 seconds (application 25 ms) for a response that takes in 10,000 creations, 5.2 seconds (application 105 ms) for 50,000, and the permanent deletion of 50,000 is 0.9 seconds with a single `d`. The former TTL approach refetched the whole `f` every 30 seconds (7.6 seconds each time at 50,000 nodes) |
+| `get_item` / `resolve_existing` | Looks up only the tree (communication only at fetch time). `resolve_existing` takes the **first** name match (there can be multiple of the same name). `name_equivalence` is `Exact` |
+| `open_read` | `g` (one URL without `v`) → `spawn_streaming_download` of a ranged GET `0-(size-1)`, and decrypts with AES-128-CTR. **Only when read to the end is the condensed MAC checked against the node key**, and a mismatch is a read error (measured: matched). A ranged read is not checked. 0 bytes does not communicate |
+| `open_write` | `u` (requests the total size first. If unknown, accumulates in a temporary file) → for each chunk (up to 1 MiB; the boundary follows the SDK's rule), MAC + CTR encryption and `POST <url>/<offset>`. The response to the last chunk (36 characters) is the completion token, and `flush` turns it into a node with `p`. The responses in the middle of chunks pass when empty and without `?d=` (measured). 0 bytes is `u`(s=0) → an empty POST `<url>/0` → `p`. **Do not attach `v:4` to `p`** (the response becomes `{"e":[],"fh":[]}` and the new node is not returned; measured). **It does not finalize on `Drop`** (the completion token shows nothing until it is turned into a node with `p`) |
+| Overwrite | `p` with `ov` creates a **new node**, and the old node disappears from the listing of `f` (measured). **The handle changes after an overwrite**, so the boundary path the caller built before writing (the job layer's `chain of parents/name`, the old handle that a remote edit held) can become invalid. So **only the last segment is resolved in the order handle → successor (the table of old handles replaced by overwrites; it is carried over even when the tree is refetched) → name (an exact match among the parent's children, the first for the same name)** (`path::resolve` / `resolve_for_write`. A name match is an overwrite onto an existing one. An unknown string shaped like a handle is treated as a name, so a vanished handle that is not in the successor table can become a new creation). Verification after copy, Undo, and the repeated write-backs of a remote edit go through with the same path (PR#2754 review) |
+| Creation and rename | **The server does not refuse a same name**, so it checks for a same name at the destination in the tree first, and if there is one, `AlreadyExists`. `requires_create_before_write = false` (an empty node cannot be created and then written. The job layer composes a new file as `chain of parents/name` and passes it to `open_write`). `create_file` is an upload of 0 bytes that does not use `ov`, so `supports_exclusive_create = true` |
+| `copy_items` / native | `supports_native_transfer = true`. Within the same account it completes with **server-side copy** (`p` with the existing `h` + a re-attached `a` / `k`), move (`m`) and rename (`a`) (measured: all succeed). Conflicts are left to the conflict dialog (#1153). An overwrite of a file goes in the order **land first and then move the old destination to the trash** (the contents are not lost wherever it fails). An overwrite involving a folder is `OverwriteUnsupported`. **A move returns the real destination** (#2755): `m` does not change the node's handle, so the real destination is determined as `/<destination's chain>/<original handle>`. It is pushed at the moment of landing, so it appears in the results even if a later stage (rename, sending the old destination to the trash) fails. It is a cloud move within the same FS, so the record remains out of scope of Undo (`build_transfer_record`). A copy does not return the real destination (even what is underneath gets new handles). **Tags**: the boundary path is a chain of handles, so the key changes even for a move within MEGA. Only a native move within the same FS instance follows by building the destination key from the real destination (`natively_moved_identity_key`. What is underneath keeps its handles, so it moves by prefix replacement). Streaming transfers to MEGA from another FS (including another instance) also follow (#2763): `open_write` notes the handle of the node it created, and after the write the job layer looks it up again with `landed_identity` as `/<chain>/<new handle>` and puts it into the results (for a folder, the return value of `create_dir`). Both the apex and what is underneath have new handles, so what is underneath is built one item at a time from the noted landings rather than by prefix replacement. A copy within MEGA does not follow (the landings underneath are unknown; a known limitation) |
+| Deletion | Normally an **`m` to the trash (Rubbish Bin)** (measured: succeeds). `delete_items` returns `TrashedItem{src: input path, trash: key}` (#2756). The key is the canonical boundary path at deletion time, `/<chain>/<handle>`, and `m` does not change the handle, so the end is the node, and what precedes it (the root if none) is the original parent. Permanent deletion (`d`) returns no key. `supports_trash_restore = true`. `restore_trashed` decides per item **after always catching up with the server regardless of the interval** (`sc`; if it cannot catch up, refetch with `f`. #2757) (it does not depend on the attribute `rr`. Measured: the attributes of a node sent to the trash with a plain `m` are only `n`, and `rr` is not attached — an attribute that clients such as the web version attach themselves): (1) the node does not exist / is at a different place outside the trash / the original parent does not exist / the original parent was moved to something other than the trash (Vault, etc.) → `PathNotFound` (it can no longer be restored = removed from the record), (2) it is already at the original place (the same chain as the key) → success (no `m` is sent), (3) the original parent is under the trash, or the original parent (or its ancestor) was moved to a different level inside the Cloud Drive (the current chain disagrees with the key. Restoring to the destination it moved to would deviate from the original path in the history and `Y` could not be resolved, PR#2770 review) → failure with the record kept (it can be restored with `Z` after returning the parent), (4) another node of the same name directly under the original parent → `AlreadyExists` (no `m` is sent. MEGA does not refuse a same name, so it is confirmed beforehand), (5) otherwise `m` to the original parent. `supports_permanent_delete = true` (`d`; does not go through the trash). `delete_items_partial` and `delete_items_permanently_partial` are overridden as a pair (#1764). It has no `remove_empty_dir` (#2029) — both `d` and `m` to the trash move the whole subtree, so a source folder that became empty by collapsing the hierarchy and moving remains (#2785) |
+| Capabilities | Changing modification times is **unsupported** (`timestamp_change_support` is the default `None`). It has no `as_web_openable()` (issuing sharing links is out of scope). It has no `as_searchable()` either (search is a recursive walk by `ConnectionSearchBackend`) |
+| Error mapping | The API's negative codes, HTTP statuses and reqwest errors are mapped to `AppError` (the table in `mega_filesystem/error.rs` is authoritative). `-3` (EAGAIN) uses exponential backoff, and `-4` (ERATELIMIT) waits and resends. Retries resend the same `id` and the same body (the server keeps idempotency by `id`) |
 
-初回スコープ外: ごみ箱・Vault の閲覧（復元は #2756 で `Z` に対応）、共有（フォルダーの共有・リンク）、日時の変更、サーバー検索、
-フォルダーの上書き、他アカウントのノードへの転送。
+Outside the initial scope: browsing the trash and the Vault (restoring is supported with `Z` in #2756), sharing (sharing folders and links), changing modification times, server search,
+overwriting a folder, and transfer to nodes of another account.
 
-### WPD（MTP/PTP、#1401）の写像
+### WPD (MTP/PTP, #1401) mapping
 
-実装済み（`infrastructure/wpd_filesystem/`）。USB でつないだスマホ・デジタルカメラを `wpd://<デバイス名>/<ストレージ>/…` として扱う。
-**③ `ConnectionFileSystem<WpdProvider>` に載せた**——セッション（デバイスを開いたもの）を持ち、プール・切断検出・
-1 回再接続・`SessionLease` をそのまま使える。ネットワークではないが「開いて使う」点が接続型と同じ。
-シェル名前空間経由にしなかったのは、シェル項目から中身を読み書きする経路が `ShellFileSystem` に無く、MTP の解析名（`\\?\usb#…`）が `\` を含んで親の計算も崩れるため。
-詳細: [`specs/filesystem/wpd.md`](../specs/filesystem/wpd.md)。
+Implemented (`infrastructure/wpd_filesystem/`). It handles a smartphone or digital camera connected over USB as `wpd://<device name>/<storage>/…`.
+**It was put on ③ `ConnectionFileSystem<WpdProvider>`** — it has a session (the opened device), and can use the pool, disconnect detection,
+one reconnect and `SessionLease` as they are. It is not a network, but it is the same as a connection-based one in that it is "opened and used".
+It did not go through the shell namespace because `ShellFileSystem` has no route to read and write contents from a shell item, and because MTP's parsing name (`\\?\usb#…`) contains `\`, which would also break the computation of the parent.
+Details: [`specs/filesystem/wpd.md`](../specs/filesystem/wpd.md).
 
-| 要素 | 実装 |
+| Element | Implementation |
 |------|----------|
-| スキーム・パス | `wpd://<デバイス名>/<ストレージ>/…`（`VirtualPath::Wpd { device, path }`）。ポートも認証も無いので **`REMOTE_SCHEMES` には入れない**（`parse_wpd` が独自の接頭辞として解析）。`ConnectionFileSystem::item_location` は `"wpd"` を `Wpd` へ写す |
-| 接続単位 | 1 プロバイダー（`WpdProvider`）＝ 1 デバイス（PnP ID）。資格情報・保存接続は無い（`connect` は `profile` / `credential` を使わない）。共有ホルダー `WpdDevices` が解決のたびにデバイスを列挙して名前で引き、PnP ID ごとに `ConnectionFileSystem` を使い回す。`connect` で開けない（抜かれた後の PnP ID）ときは `AppError::DeviceNotConnected` へ寄せる（`PathNotFound` のままだと `try_exists` が「その場所は無い」と表明してしまう）。占有中・応答なし（`ERROR_BUSY`（やり直しの後） / `ERROR_DEVICE_UNREACHABLE` / `E_WPD_DEVICE_IS_HUNG` / `ERROR_SEM_TIMEOUT`）は `AppError::DeviceUnresponsive`（#2760）。`Open` と読み取り系（一覧・メタデータ・ダウンロード開始）は `ERROR_BUSY`（同時要求）で拒まれたら 200ms × 5 回までやり直す。開いた後の読み取り系がそれでも拒まれれば `AppError::DeviceBusy`（転送中の案内、#2759） |
-| ID 解決 | WPD のオブジェクトは**パスでなく ID で指す**。ルート（`DEVICE`）から 1 段ずつ子を列挙して名前で照合し、結果を `ObjectIdCache`（パス→ID）に溜める。列挙済みフォルダーに無い名前は列挙し直さず `PathNotFound`。`list_dir` は**常に列挙し直して記録を差し替える**。古い ID（`PathNotFound`）は 1 回だけ引き直す（`with_object`）。**`connect`（デバイスを開き直したとき）に記録をすべて捨てる**——MTP のハンドルはセッションをまたいで保たれる保証が無く、古い ID が実在する別のオブジェクトを指しうる（その場合は操作が成功して引き直しの合図が出ない） |
-| 階層 | ルート直下は機能オブジェクト（ストレージ）だけを見せる。ストレージ直下（デバイスのルート）には作成できない（`Unsupported`）。ストレージそのものは削除できない |
-| `open_read` | `IPortableDeviceResources::GetStream`（既定リソース `WPD_RESOURCE_DEFAULT`）のストリームを `WpdReader`（`Read`）で包み `SessionLease` で 1 本占有。切断（`NotConnected`）なら `lease.poison()` |
-| `open_write` | `WpdWriter`。`size_hint` があればその長さで作成を始めて直接書く。無ければ（エクスポート経路）一時ファイルへ溜め、`flush` の時点で長さを確定させてから送る。**`flush` で確定し、`flush` 無しの drop は破棄する**（作りかけを残さない。FTP の `FtpWriter` とは逆） |
-| 上書き | MTP に「中身の差し替え」は無く、端末によっては同名のオブジェクトを作らせない（Android で実測）。**旧オブジェクトを退避名へ改名 → 本来の名前で書いて確定 → 退避を削除**（失敗・キャンセルなら退避を元の名前へ戻す）。改名を拒む端末では「同名で作って確定してから旧を削除」に降りる。どちらの道でも新しい中身の確定前に元を消さない。**同名がフォルダー・ストレージなら書く前に `AlreadyExists`**（旧の削除は再帰削除なので、通すとフォルダーの中身ごと消える） |
-| `create_dir` / `create_file` / `rename` | `create_dir` と `rename` は既存の同名で `AlreadyExists`（MTP は同名を並べて作れるので先に止める）。`create_file` は既存のファイルを空ファイルに置き換え、同名がフォルダーなら `AlreadyExists`。改名は `WPD_OBJECT_ORIGINAL_FILE_NAME` の書き換えで、デバイスが拒めば `Unsupported` |
-| `delete_one` | デバイスにごみ箱は無い（`supports_permanent_delete` は真）。フォルダーは再帰削除。`ConnectionFileSystem` の既定どおり通常の削除は仮想ごみ箱へ退避される。`remove_empty_dir` は子があれば消さない |
-| `copy_one` / native | **opt-in しない**（`supports_native_transfer` は既定 `false`）。`IPortableDeviceContent::Copy` / `Move` に対応するデバイスは少なく Android の MTP は受け付けないため、同一デバイス内も共通層のクロス FS ストリーミング（copy=download+upload、move=copy+delete）に任せる |
-| 日時変更 | 非対応（`timestamp_change_support` は既定の `None`） |
-| `is_fatal_disconnect` | 既定（`NotConnected` は `io_error_of` が切断 HRESULT から付ける。`is_disconnect_io_error` に乗る） |
-| COM | デバイスは **`PortableDeviceFTM`**（free-threaded marshaler 集約）で生成する。`WpdSession` を別スレッドへ貸し出してよい（`PortableDevice` だと作ったアパートメント以外から `RPC_E_WRONG_THREAD`）。オブジェクトは**プロセスの MTA** に住まわせる（`CoIncrementMTAUsage` で保持し、デバイスは MTA のスレッドで開く。入口は `ComScope::new_mta`）。呼び出しごとに STA を取って外す形は、作業スレッドで開いた直後にアパートメントが畳まれ、実機で `E_INVALIDARG` になった |
-| タイムアウト・プール | **WPD の操作に上限は掛かっていない**（`Open` にタイムアウトを渡す口が無く、`connect` はプールの `timeout` を使わない。応答しない端末を待つのはドライバー任せ）。プールに残すセッションは 2 本（MTP は 1 デバイスへの要求を直列に処理する） |
-| テスト | COM に触らない層を fake で回す: `ObjectSource`（偽のツリーで ID 解決・キャッシュ・不在・古い ID の引き直し）と `UploadDevice` / `UploadStream`（偽のデバイスで確定・破棄・上書き・キャンセル）。HRESULT の写像は純関数で検査する。**実機（実際のスマホ・カメラ）の動作は手動検証** |
+| Scheme and path | `wpd://<device name>/<storage>/…` (`VirtualPath::Wpd { device, path }`). It has neither a port nor authentication, so it is **not put into `REMOTE_SCHEMES`** (`parse_wpd` parses it as its own prefix). `ConnectionFileSystem::item_location` maps `"wpd"` to `Wpd` |
+| Connection unit | One provider (`WpdProvider`) = one device (PnP ID). There are no credentials or saved connections (`connect` does not use `profile` / `credential`). The shared holder `WpdDevices` enumerates devices at every resolution and looks one up by name, and reuses a `ConnectionFileSystem` per PnP ID. When `connect` cannot open it (a PnP ID after unplugging), it is mapped to `AppError::DeviceNotConnected` (with `PathNotFound` as is, `try_exists` would assert "that place does not exist"). In use or not responding (`ERROR_BUSY` (after retrying) / `ERROR_DEVICE_UNREACHABLE` / `E_WPD_DEVICE_IS_HUNG` / `ERROR_SEM_TIMEOUT`) is `AppError::DeviceUnresponsive` (#2760). `Open` and the read side (listing, metadata, starting a download) retry up to 5 times at 200ms when refused with `ERROR_BUSY` (a concurrent request). If a read after opening is still refused, it is `AppError::DeviceBusy` (guidance that a transfer is in progress, #2759) |
+| ID resolution | WPD objects are **pointed to by ID, not by path**. From the root (`DEVICE`) it enumerates children one level at a time and matches by name, accumulating the results in `ObjectIdCache` (path → ID). A name that is not in an enumerated folder gives `PathNotFound` without enumerating again. `list_dir` **always enumerates again and replaces the record**. A stale ID (`PathNotFound`) is looked up again just once (`with_object`). **On `connect` (when the device is reopened), all records are discarded** — MTP handles are not guaranteed to be preserved across sessions, and an old ID can point to a different object that really exists (in that case the operation succeeds and no signal for lookup again is raised) |
+| Hierarchy | Directly under the root, only functional objects (storage) are shown. Nothing can be created directly under storage (the device's root) (`Unsupported`). Storage itself cannot be deleted |
+| `open_read` | Wraps the stream of `IPortableDeviceResources::GetStream` (the default resource `WPD_RESOURCE_DEFAULT`) in `WpdReader` (`Read`) and holds one exclusively with a `SessionLease`. On a disconnect (`NotConnected`), `lease.poison()` |
+| `open_write` | `WpdWriter`. If there is a `size_hint`, it starts creation with that length and writes directly. If not (the export route), it accumulates in a temporary file and fixes the length at the time of `flush` before sending. **It is finalized by `flush`, and a drop without `flush` is discarded** (it leaves no half-made object. The opposite of FTP's `FtpWriter`) |
+| Overwrite | MTP has no "swap the contents", and depending on the device it does not let you create an object of the same name (measured on Android). **Rename the old object to a set-aside name → write under the intended name and finalize → delete the set-aside one** (on failure or cancel, restore the set-aside one to the original name). For a device that refuses renaming, it falls back to "create under the same name and finalize and then delete the old one". On either path the original is not deleted before the new contents are finalized. **If the same name is a folder or storage, `AlreadyExists` before writing** (the deletion of the old one is a recursive deletion, so letting it through would delete the folder together with its contents) |
+| `create_dir` / `create_file` / `rename` | `create_dir` and `rename` give `AlreadyExists` for an existing same name (MTP can create same names side by side, so it stops first). `create_file` replaces an existing file with an empty file, and gives `AlreadyExists` if the same name is a folder. Rename is a rewrite of `WPD_OBJECT_ORIGINAL_FILE_NAME`, and gives `Unsupported` if the device refuses |
+| `delete_one` | The device has no Recycle Bin (`supports_permanent_delete` is true). A folder is deleted recursively. As is the default of `ConnectionFileSystem`, normal deletion is set aside to the Virtual Trash. `remove_empty_dir` does not delete if there are children |
+| `copy_one` / native | **It does not opt in** (`supports_native_transfer` is the default `false`). Few devices support `IPortableDeviceContent::Copy` / `Move` and Android's MTP does not accept them, so even within the same device it is left to the common layer's cross-FS streaming (copy = download + upload, move = copy + delete) |
+| Changing modification times | Unsupported (`timestamp_change_support` is the default `None`) |
+| `is_fatal_disconnect` | The default (`NotConnected` is attached by `io_error_of` from the disconnect HRESULT. It rides on `is_disconnect_io_error`) |
+| COM | The device is created with **`PortableDeviceFTM`** (free-threaded marshaler aggregated). A `WpdSession` may be lent to another thread (with `PortableDevice` it gives `RPC_E_WRONG_THREAD` from anywhere other than the apartment that created it). Objects live in the **process's MTA** (held with `CoIncrementMTAUsage`, and the device is opened on an MTA thread. The entry point is `ComScope::new_mta`). The form that takes and releases an STA at every call had the apartment folded up right after opening on a worker thread, and gave `E_INVALIDARG` in the running application |
+| Timeouts and pool | **No limit is applied to WPD operations** (there is no way to pass a timeout to `Open`, and `connect` does not use the pool's `timeout`. Waiting for an unresponsive device is left to the driver). The sessions left in the pool are 2 (MTP processes requests to one device serially) |
+| Tests | The layers that do not touch COM are run with fakes: `ObjectSource` (ID resolution, caching, absence and lookup-again of stale IDs with a fake tree) and `UploadDevice` / `UploadStream` (finalization, discard, overwrite and cancel with a fake device). The mapping of HRESULTs is tested as a pure function. **Behavior on real devices (actual smartphones and cameras) is verified manually** |
 
-接続管理ダイアログ・サムネイル・ネイティブ Copy/Move・日時変更は初回スコープ外。抜き差しの自動反映は #2758 で対応済み（[WPD](../specs/filesystem/wpd.md) §3.1）。
+The connection management dialog, thumbnails, native Copy/Move and changing modification times are outside the initial scope. Automatic reflection of plugging and unplugging was handled in #2758 ([WPD](../specs/filesystem/wpd.md) §3.1).
 
 ---
 
-## 5. 前例（参照するとよい既存コード）
+## 5. Precedents (existing code worth referring to)
 
-| 前例 | 位置 | 何の実例か |
+| Precedent | Location | What it is an example of |
 |------|------|-----------|
-| `ConnectionProvider` | `domain/connection_provider.rs` | 接続型プロトコル固有点の trait |
-| `ConnectionFileSystem<P>` / `ConnectionPool<P>` | `infrastructure/connection_filesystem.rs`, `.../connection_filesystem/pool.rs` | 接続型の汎用本体・接続プール |
-| `MockConnectionProvider` | `infrastructure/connection_filesystem/mock.rs` | provider 実装＋切断注入テストの雛形 |
-| `RestCloudFileSystem<P>` / `CloudProvider` | `infrastructure/rest_cloud_filesystem.rs` | HTTP-REST 汎用本体と trait |
-| `Credential` / `ConnectionProfile` | `domain/credential.rs`, `domain/connection_profile.rs` | 資格情報・接続プロファイルの共通抽象（#885） |
-| `DpapiCredentialStore` / `JsonConnectionProfileStore` | `infrastructure/credential/` | 資格情報の DPAPI 保護保存・プロファイル JSON 永続化 |
-| `SchemeProvider` / `build_scheme_providers()` | `application/navigator/scheme_provider.rs` | スキーム→FS 解決の登録制ディスパッチ |
-| `SeafileFileSystem` | `infrastructure/seafile_filesystem/` | 3 基盤に乗せない Web API 型 FS（衝突を事前確認・表示名≠境界パス区間）。ライブ検証 `live_server_test.rs` の雛形 |
-| `MegaFileSystem` | `infrastructure/mega_filesystem/` | エンドツーエンド暗号の FS（ツリー丸ごと取得・`sc` の差分で追う・TTL は退避路・全階層で区間がハンドル・セッションだけの保存）。ライブ検証は保存済みセッションを再開する |
+| `ConnectionProvider` | `domain/connection_provider.rs` | The trait for the specific points of a connection-based protocol |
+| `ConnectionFileSystem<P>` / `ConnectionPool<P>` | `infrastructure/connection_filesystem.rs`, `.../connection_filesystem/pool.rs` | The generic body and connection pool of the connection-based one |
+| `MockConnectionProvider` | `infrastructure/connection_filesystem/mock.rs` | A template for a provider implementation + disconnect-injection tests |
+| `RestCloudFileSystem<P>` / `CloudProvider` | `infrastructure/rest_cloud_filesystem.rs` | The HTTP-REST generic body and trait |
+| `Credential` / `ConnectionProfile` | `domain/credential.rs`, `domain/connection_profile.rs` | Common abstractions for credentials and connection profiles (#885) |
+| `DpapiCredentialStore` / `JsonConnectionProfileStore` | `infrastructure/credential/` | DPAPI-protected storage of credentials and JSON persistence of profiles |
+| `SchemeProvider` / `build_scheme_providers()` | `application/navigator/scheme_provider.rs` | Registry-based dispatch for scheme → FS resolution |
+| `SeafileFileSystem` | `infrastructure/seafile_filesystem/` | A Web API type FS that does not ride on the three foundations (pre-checks conflicts; display name ≠ boundary path segment). A template for the live verification `live_server_test.rs` |
+| `MegaFileSystem` | `infrastructure/mega_filesystem/` | An end-to-end encrypted FS (fetches the whole tree, follows by `sc` differences, TTL is the fallback route, segments are handles at every level, only the session is saved). Live verification resumes a saved session |
 
 ---
 
-## 6. 検証手順
+## 6. Verification steps
 
-1. `cargo check` — コンパイルエラーがないこと。
-2. `cargo clippy --all-targets -- -D warnings` — テストコードも含めて警告がないこと。
-3. `cargo test` — provider / 基盤の単体テストが通ること。
-4. （実プロトコルを配線した場合）スキームでアクセスし、list / open / copy / move / delete /
-   アップロードと、接続断からの自動再接続が動作すること。
+1. `cargo check` — there are no compile errors.
+2. `cargo clippy --all-targets -- -D warnings` — there are no warnings, including in test code.
+3. `cargo test` — the unit tests of the provider / foundation pass.
+4. (If a real protocol was wired up) access it by its scheme, and confirm that list / open / copy / move / delete /
+   upload and automatic reconnection after a connection break work.
 
 [`ConnectionPool`]: ../../../src/infrastructure/connection_filesystem/pool.rs
 [`Credential`]: ../../../src/domain/credential.rs

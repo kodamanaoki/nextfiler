@@ -24,24 +24,6 @@ use nextfiler::infrastructure::i18n::contains_japanese;
 /// Remove a line when the document is translated; never add one.
 const PENDING_JA: &[&str] = &[
     // D3 #2595 — developer documents
-    "docs/dev/development/accessibility.md",
-    "docs/dev/development/app_icon.md",
-    "docs/dev/development/archive_providers.md",
-    "docs/dev/development/cloud_storage_providers.md",
-    "docs/dev/development/columns_and_roles.md",
-    "docs/dev/development/command_icons.md",
-    "docs/dev/development/config_migration.md",
-    "docs/dev/development/filesystem_requirements.md",
-    "docs/dev/development/guide.md",
-    "docs/dev/development/keybindings_guide.md",
-    "docs/dev/development/migemo_dictionary.md",
-    "docs/dev/development/publishing.md",
-    "docs/dev/development/release.md",
-    "docs/dev/development/search_backends.md",
-    "docs/dev/development/testing_strategy.md",
-    "docs/dev/development/todo.md",
-    "docs/dev/development/ui_thread_stall_measurement.md",
-    "docs/dev/development/view_row_coordinates.md",
     "docs/dev/specs/auth/credentials.md",
     "docs/dev/specs/auth/oauth.md",
     "docs/dev/specs/auth/overview.md",
@@ -82,10 +64,16 @@ const PENDING_JA: &[&str] = &[
 ];
 
 /// Documents that contain Japanese on purpose, with the reason.
-const JAPANESE_BY_DESIGN: &[(&str, &str)] = &[(
-    "docs/dev/glossary.md",
-    "its Japanese column is the point of it",
-)];
+const JAPANESE_BY_DESIGN: &[(&str, &str)] = &[
+    (
+        "docs/dev/glossary.md",
+        "its Japanese column is the point of it",
+    ),
+    (
+        "docs/dev/development/migemo_dictionary.md",
+        "its dictionary-format and matching examples are Japanese data (english_policy.md §2)",
+    ),
+];
 
 fn markdown_files() -> Vec<String> {
     let files: Vec<String> = common::tracked_files()

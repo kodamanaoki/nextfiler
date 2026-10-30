@@ -1,135 +1,134 @@
-# コマンドの独自アイコン
+# In-House Icons for Commands
 
-コマンドバー（#677）のアイコンは原則として Segoe Fluent Icons のフォントグリフで描く。
-Fluent グリフで表せない、または既存の絵と重なるコマンド（#2606 の棚卸し）には、
-独自に描いたアイコンを付けている（#2607）。この文書は、その原本・描き方・出所とライセンス、
-足し方をまとめる。
+The icons of the command bar (#677) are, in principle, drawn with Segoe Fluent Icons font glyphs.
+For commands that cannot be expressed with a Fluent glyph, or whose picture would overlap an existing one (the inventory of #2606),
+we attach icons we drew ourselves (#2607). This document summarizes their originals, how to draw them, their provenance and license,
+and how to add one.
 
 ---
 
-## 原本と描画の経路
+## The originals and the drawing route
 
-| もの | 場所 |
+| Item | Location |
 | --- | --- |
-| 原本（SVG、1 コマンド 1 ファイル） | `assets/icons/commands/<コマンド名>.svg` |
-| 名札（コードポイント）の定数 | `src/presentation/glyph_icon.rs` の `glyph` モジュール末尾「独自アイコン（#2607）」 |
-| 名札と原本の対応表 | `glyph_icon::CUSTOM_ICONS`（`include_bytes!` で exe に埋め込む） |
-| コマンドへの割り当て | `command_registry.rs` の各コマンドの `glyph` |
+| The original (SVG, one file per command) | `assets/icons/commands/<command name>.svg` |
+| The constants of the tags (code points) | The end of the `glyph` module in `src/presentation/glyph_icon.rs`, "Custom icons (#2607)" |
+| The correspondence table of tags and originals | `glyph_icon::CUSTOM_ICONS` (embedded in the exe with `include_bytes!`) |
+| Assignment to commands | The `glyph` of each command in `command_registry.rs` |
 
-**独自アイコンはフォントグリフと同じ `u16` で流す。** Segoe Fluent Icons / Segoe MDL2 Assets の
-どちらにもグリフが無い U+E500〜E57F を予約帯（`glyph_icon::CUSTOM_RANGE`）にして、その番号を
-名札に使う。グリフの描画結果（被覆率＝グレースケール）を作る `draw_glyph_dib` だけが名札を見て
-SVG（`resvg`）へ振り分けるので、その先の着色・無効時の色・ハイコントラストの色・DPI に応じた
-キャンバス寸法は、フォントグリフとまったく同じ式に乗る。
+**A custom icon flows as the same `u16` as a font glyph.** U+E500 to E57F, for which neither Segoe Fluent Icons nor Segoe MDL2 Assets
+has a glyph, is made a reserved band (`glyph_icon::CUSTOM_RANGE`), and those numbers are used as
+tags. Only `draw_glyph_dib`, which produces the glyph's drawing result (coverage = grayscale), looks at the tag and
+dispatches to the SVG (`resvg`), so the coloring after that, the color when disabled, the high-contrast color, and the DPI-dependent
+canvas dimensions all ride on exactly the same formulas as font glyphs.
 
-- コマンドバー（`render_hicon`）と、アイコン付きのメニュー（`render_menu_bitmap`）は
-  `draw_glyph_dib` を通るので、そのまま独自アイコンを描ける。
-- 自前ポップアップメニュー（#853）はグリフを `DrawTextW` で直接描くため、`glyph_icon::is_custom`
-  で振り分けて `HICON` を置く（`popup_menu/render.rs` の `draw_glyph`）。**`icon_font` で
-  グリフを直接描く箇所へコマンドの glyph を流すときは、同じ振り分けが要る**（フォントで描くと
-  空白になる）。
-- SVG はフォントグリフと同じく推奨サイズ（16 / 20 / 24 / 32px、`round_size`）で描いて
-  キャンバスの中央へ置く。描いた被覆率は `(名札, px)` ごとにキャッシュする。
+- The command bar (`render_hicon`) and menus with icons (`render_menu_bitmap`) go through
+  `draw_glyph_dib`, so they can draw custom icons as they are.
+- The owner-drawn popup menu (#853) draws the glyph directly with `DrawTextW`, so it dispatches with `glyph_icon::is_custom`
+  and places an `HICON` (`draw_glyph` in `popup_menu/render.rs`). **When you flow a command's glyph into a place that draws
+  glyphs directly with `icon_font`, the same dispatch is needed** (drawn with the font, it would be blank).
+- As with font glyphs, an SVG is drawn at the recommended sizes (16 / 20 / 24 / 32px, `round_size`) and
+  placed at the center of the canvas. The drawn coverage is cached per `(tag, px)`.
 
-予約帯の空きは 2026-10 に開発機（Windows 11）の両フォントで実測した。描画は対応表を先に引くので、
-将来のフォントがこの帯へグリフを足しても絵は変わらない。
-
----
-
-## 描き方の規約
-
-- `viewBox="0 0 16 16"`、線幅 `1`、`stroke-linecap` / `stroke-linejoin` は `round`、塗りなし。
-  縦横の線は `.5` の座標に置いて 16px で画素に乗せる（20 / 24px では非整数倍になるので、
-  フォントグリフより少し滲む）。
-- **色は使わない。** 描画は被覆率（アルファ）だけを取り、色はテーマから載せる。原本の
-  `stroke="#000"` は見た目の確認用でしかない。
-- Segoe Fluent Icons と並べて違和感の無い単色の線画にする。部品はなるべく共有する
-  （チェックボックス・左右のパネル・ドライブ・タグ・ごみ箱・タブ）。
-- **対になるものは対で描く**（左右の回転、1 ペイン / 2 ペイン表示、ペイン同期の向き、
-  マークの写しの向き、分割 / 結合、マウント / 解除）。
-- 既に使われている絵と見分けが付くこと。ⓘ は右クリックメニューの「属性の変更」、DockLeft は
-  「もう一方のペインで開く」、ごみ箱の絵は「削除」と「ごみ箱を空にする」、フォルダーの絵は
-  「新しいフォルダー」が使っている。
+The free space in the reserved band was measured in 2026-10 on both fonts of the development machine (Windows 11). Drawing looks up the correspondence table first, so
+even if a future font adds a glyph to this band, the picture does not change.
 
 ---
 
-## 一覧
+## Conventions for drawing
 
-「表したい意味」は #2606 の棚卸し（#2607 のコメント）の記述で、描くときのプロンプトに当たる。
+- `viewBox="0 0 16 16"`, stroke width `1`, `stroke-linecap` / `stroke-linejoin` set to `round`, no fill.
+  Put vertical and horizontal lines at `.5` coordinates so they land on pixels at 16px (at 20 / 24px they are non-integer multiples,
+  so they blur slightly more than font glyphs).
+- **Do not use color.** Drawing takes only the coverage (alpha), and the color is applied from the theme. The original's
+  `stroke="#000"` is only for visual checking.
+- Make them monochrome line drawings that look natural lined up next to Segoe Fluent Icons. Share parts where possible
+  (checkbox, left and right panels, drive, tag, Recycle Bin, tab).
+- **Draw pairs as pairs** (left and right rotation, single pane / dual pane display, the direction of pane sync,
+  the direction of copying marks, split / join, mount / unmount).
+- It must be distinguishable from pictures already in use. The ⓘ is used by "Change Attributes" in the right-click menu, DockLeft by
+  "Open in Other Pane", the Recycle Bin picture by "Delete" and "Empty Recycle Bin", and the folder picture by
+  "New Folder".
 
-| コマンド | 定数（`glyph::`） | 名札 | 絵 |
+---
+
+## List
+
+The "meaning to express" is the description in the inventory of #2606 (the comment on #2607), and corresponds to the prompt used when drawing.
+
+| Command | Constant (`glyph::`) | Tag | Picture |
 | --- | --- | --- | --- |
-| `split` | `SPLIT` | U+E500 | 1 枚の文書が 3 片へ切り離される（結合と対） |
-| `information` | `INFORMATION` | U+E501 | タブの付いたシート（シェルのプロパティ。ⓘ は属性の変更が使う） |
-| `sync-to-other` | `SYNC_TO_OTHER` | U+E502 | 2 枚のパネル＋右向き矢印 |
-| `sync-from-other` | `SYNC_FROM_OTHER` | U+E503 | 2 枚のパネル＋左向き矢印 |
-| `mark-invert` | `MARK_INVERT` | U+E504 | チェック済みと空のチェックボックス＋入れ替えの矢印 |
-| `mark-restore` | `MARK_RESTORE` | U+E505 | チェックボックス＋戻る矢印 |
-| `mark-same-extension` | `MARK_SAME_EXTENSION` | U+E506 | チェックボックス＋ワイルドカード（*） |
-| `mark-same-basename` | `MARK_SAME_BASENAME` | U+E507 | チェックボックス＋名前の「A」 |
-| `mark-copy-to-other` | `MARK_COPY_TO_OTHER` | U+E508 | チェックボックス＋右向き矢印 |
-| `mark-copy-from-other` | `MARK_COPY_FROM_OTHER` | U+E509 | チェックボックス＋左向き矢印 |
-| `compare-mark` | `COMPARE_MARK` | U+E50A | 左右のパネルそれぞれにチェック |
-| `find-empty-folders` | `FIND_EMPTY_FOLDERS` | U+E50B | 中身の無いフォルダー＋虫めがね |
-| `rotate-image-left` | `ROTATE_IMAGE_LEFT` | U+E50C | 画像＋反時計回りの矢印（右回転と鏡像） |
-| `rotate-image-right` | `ROTATE_IMAGE_RIGHT` | U+E50D | 画像＋時計回りの矢印（左回転と鏡像） |
-| `sort-similar` | `SORT_SIMILAR` | U+E50E | 1 本が 2 つのフォルダーへ枝分かれ |
-| `compare-files` | `COMPARE_FILES` | U+E50F | 左右に並んだ 2 枚の文書 |
-| `find-duplicates` | `FIND_DUPLICATES` | U+E510 | 重なった 2 枚の文書＋虫めがね |
-| `open-terminal-admin` | `OPEN_TERMINAL_ADMIN` | U+E511 | ターミナル＋盾 |
-| `mount-as-drive` | `MOUNT_AS_DRIVE` | U+E512 | フォルダー＋下向き矢印＋ドライブ |
-| `unmount-drive` | `UNMOUNT_DRIVE` | U+E513 | フォルダー＋×＋ドライブ（マウントと対） |
-| `clear-tags` | `CLEAR_TAGS` | U+E514 | タグ＋× |
-| `new-temporary-tag` | `NEW_TEMPORARY_TAG` | U+E515 | タグ＋＋ |
-| `recycle-bin` | `RECYCLE_BIN` | U+E516 | 箱＋循環矢印（削除のごみ箱と見分ける） |
-| `open-virtual-trash` | `OPEN_VIRTUAL_TRASH` | U+E517 | 箱＋雲 |
-| `undo-history` | `UNDO_HISTORY` | U+E518 | 戻る矢印＋一覧 |
-| `join` | `JOIN` | U+E519 | 継ぎ目の残る 1 枚の文書（分割と対） |
-| `single-pane` | `SINGLE_PANE_VIEW` | U+E51A | 区切りの無い 1 枚のパネル（2 ペインと対） |
-| `dual-pane` | `DUAL_PANE_VIEW` | U+E51B | 離れた左右 2 枚のパネル（1 ペインと対。`DUAL_PANE` は「もう一方のペインで開く」） |
-| `open-in-new-tab` | `OPEN_IN_NEW_TAB` | U+E51C | 2 枚並んだタブ＋本体の中に＋ |
-| `reopen-closed-tab` | `REOPEN_CLOSED_TAB` | U+E51D | 2 枚並んだタブ＋本体の中に戻る矢印 |
-| `toggle-nav-sync` | `TOGGLE_NAV_SYNC` | U+E51E | 2 枚のパネル＋鎖 |
-| `toggle-tree` | `TOGGLE_TREE` | U+E51F | 階層の枝線と節 |
-| `toggle-subfolders` | `TOGGLE_SUBFOLDERS` | U+E520 | 段違いの行→揃った 1 列 |
-| `toggle-global-hide` | `TOGGLE_GLOBAL_HIDE` | U+E521 | 目＋一時停止 |
-| `toggle-held-filter` | `TOGGLE_HELD_FILTER` | U+E522 | 漏斗＋ピン |
-| `toggle-info-pane` | `TOGGLE_INFO_PANE` | U+E523 | 右に区切ったパネル＋ i |
-| `toggle-preview-window` | `TOGGLE_PREVIEW_WINDOW` | U+E524 | 窓＋目 |
+| `split` | `SPLIT` | U+E500 | One document is cut apart into 3 pieces (the pair of join) |
+| `information` | `INFORMATION` | U+E501 | A sheet with tabs (shell properties. The ⓘ is used by changing attributes) |
+| `sync-to-other` | `SYNC_TO_OTHER` | U+E502 | Two panels + a right-pointing arrow |
+| `sync-from-other` | `SYNC_FROM_OTHER` | U+E503 | Two panels + a left-pointing arrow |
+| `mark-invert` | `MARK_INVERT` | U+E504 | A checked and an empty checkbox + a swapping arrow |
+| `mark-restore` | `MARK_RESTORE` | U+E505 | A checkbox + a return arrow |
+| `mark-same-extension` | `MARK_SAME_EXTENSION` | U+E506 | A checkbox + a wildcard (*) |
+| `mark-same-basename` | `MARK_SAME_BASENAME` | U+E507 | A checkbox + the "A" of a name |
+| `mark-copy-to-other` | `MARK_COPY_TO_OTHER` | U+E508 | A checkbox + a right-pointing arrow |
+| `mark-copy-from-other` | `MARK_COPY_FROM_OTHER` | U+E509 | A checkbox + a left-pointing arrow |
+| `compare-mark` | `COMPARE_MARK` | U+E50A | A check in each of the left and right panels |
+| `find-empty-folders` | `FIND_EMPTY_FOLDERS` | U+E50B | An empty folder + a magnifying glass |
+| `rotate-image-left` | `ROTATE_IMAGE_LEFT` | U+E50C | An image + a counterclockwise arrow (the mirror image of rotate right) |
+| `rotate-image-right` | `ROTATE_IMAGE_RIGHT` | U+E50D | An image + a clockwise arrow (the mirror image of rotate left) |
+| `sort-similar` | `SORT_SIMILAR` | U+E50E | One line branching into two folders |
+| `compare-files` | `COMPARE_FILES` | U+E50F | Two documents side by side |
+| `find-duplicates` | `FIND_DUPLICATES` | U+E510 | Two overlapping documents + a magnifying glass |
+| `open-terminal-admin` | `OPEN_TERMINAL_ADMIN` | U+E511 | A terminal + a shield |
+| `mount-as-drive` | `MOUNT_AS_DRIVE` | U+E512 | A folder + a downward arrow + a drive |
+| `unmount-drive` | `UNMOUNT_DRIVE` | U+E513 | A folder + an × + a drive (the pair of mount) |
+| `clear-tags` | `CLEAR_TAGS` | U+E514 | A tag + an × |
+| `new-temporary-tag` | `NEW_TEMPORARY_TAG` | U+E515 | A tag + a plus sign |
+| `recycle-bin` | `RECYCLE_BIN` | U+E516 | A box + a circulating arrow (to tell it apart from the delete Recycle Bin) |
+| `open-virtual-trash` | `OPEN_VIRTUAL_TRASH` | U+E517 | A box + a cloud |
+| `undo-history` | `UNDO_HISTORY` | U+E518 | A return arrow + a list |
+| `join` | `JOIN` | U+E519 | One document with a remaining seam (the pair of split) |
+| `single-pane` | `SINGLE_PANE_VIEW` | U+E51A | One panel with no divider (the pair of dual pane) |
+| `dual-pane` | `DUAL_PANE_VIEW` | U+E51B | Two separated left and right panels (the pair of single pane. `DUAL_PANE` is "Open in Other Pane") |
+| `open-in-new-tab` | `OPEN_IN_NEW_TAB` | U+E51C | Two tabs side by side + a plus inside the body |
+| `reopen-closed-tab` | `REOPEN_CLOSED_TAB` | U+E51D | Two tabs side by side + a return arrow inside the body |
+| `toggle-nav-sync` | `TOGGLE_NAV_SYNC` | U+E51E | Two panels + a chain |
+| `toggle-tree` | `TOGGLE_TREE` | U+E51F | Hierarchy branch lines and nodes |
+| `toggle-subfolders` | `TOGGLE_SUBFOLDERS` | U+E520 | Staggered rows → one aligned column |
+| `toggle-global-hide` | `TOGGLE_GLOBAL_HIDE` | U+E521 | An eye + a pause |
+| `toggle-held-filter` | `TOGGLE_HELD_FILTER` | U+E522 | A funnel + a pin |
+| `toggle-info-pane` | `TOGGLE_INFO_PANE` | U+E523 | A panel divided on the right + an i |
+| `toggle-preview-window` | `TOGGLE_PREVIEW_WINDOW` | U+E524 | A window + an eye |
 
 ---
 
-## 出所とライセンス
+## Provenance and license
 
-- **生成手段:** 2026-10-27、Claude Code 上の Claude Opus 5.5（`claude-opus-5-5`）が、上表の
-  「絵」の指示から SVG のパスデータを直接書いた。ラスター画像の生成モデルは使っていない。
-  Segoe Fluent Icons などの既存フォントやアイコン集の輪郭をなぞったり取り込んだりもしていない
-  （部品の形はすべて 16 の格子に新しく引いた直線・円弧・ベジェ曲線）。
-- **プロンプト:** 上表の「絵」の列（元は #2607 のコメントにある「アイコンで表したい意味」）と、
-  「描き方の規約」の節。
-- **後加工:** アプリと同じ `resvg` で 16 / 20 / 24 / 32px に描いた画像をライト / ダークの両方で
-  見比べ、読み違えの起きる絵を手で描き直した（タブがフォルダーに見える → 2 枚並んだタブへ、
-  2 ペインの隙間を広げる、同期の矢印がパネルに触れないようパネルを上げる、仮想ごみ箱の雲が
-  箱に重ならないよう箱を狭める、など）。長さ 1 以上の縦横の線が整数座標に乗っていたもの（16px で
-  2 画素に淡くにじむ）は、すべて `.5` の座標へ寄せた。描き直しの結果はすべて原本の SVG に反映してあり、
-  生成物と原本の区別は無い（直すときは SVG を直接編集する）。
-- **ライセンス:** リポジトリと同じ MIT License（`LICENSE`）。第三者の素材を含まない。
+- **Means of generation:** on 2026-10-27, Claude Opus 5.5 (`claude-opus-5-5`) on Claude Code wrote the SVG path data directly from the instructions in the
+  "Picture" column of the table above. No raster image generation model was used.
+  We also did not trace or import the outlines of existing fonts or icon sets such as Segoe Fluent Icons
+  (the shapes of all parts are straight lines, arcs and Bézier curves newly drawn on a 16 grid).
+- **Prompt:** the "Picture" column of the table above (originally the "meaning to express with the icon" in the comment on #2607), and
+  the section "Conventions for drawing".
+- **Post-processing:** we compared the images drawn at 16 / 20 / 24 / 32px with the same `resvg` as the app in both light and dark, and
+  redrew by hand the pictures that were prone to being misread (a tab looking like a folder → two tabs side by side,
+  widening the gap between the two panes, raising the panels so the sync arrows do not touch them, narrowing the box so the Virtual Trash cloud does not overlap
+  the box, and so on). Vertical and horizontal lines of length 1 or more that were on integer coordinates (which blur lightly across
+  2 pixels at 16px) were all moved to `.5` coordinates. All the results of redrawing are reflected in the original SVG, and
+  there is no distinction between generated output and original (when fixing, edit the SVG directly).
+- **License:** the same MIT License as the repository (`LICENSE`). It contains no third-party material.
 
 ---
 
-## 足し方
+## How to add one
 
-1. `assets/icons/commands/<コマンド名>.svg` を上の規約で描く。
-2. `glyph_icon.rs` の `glyph` モジュール末尾へ、予約帯の次の番号で定数を足す（名前は意味で
-   付け、既存の Fluent 定数と重ねない）。
-3. `CUSTOM_ICONS` へ `(定数, include_bytes!(..))` の行を足す。
-4. `command_registry.rs` のコマンドの `glyph` に定数を書く。
-5. この文書の一覧へ行を足す。
+1. Draw `assets/icons/commands/<command name>.svg` according to the conventions above.
+2. Add a constant to the end of the `glyph` module in `glyph_icon.rs`, with the next number in the reserved band (name it by
+   meaning, and do not overlap existing Fluent constants).
+3. Add a row `(constant, include_bytes!(..))` to `CUSTOM_ICONS`.
+4. Write the constant in the command's `glyph` in `command_registry.rs`.
+5. Add a row to the list in this document.
 
-テストが見張るもの:
+What the tests watch:
 
-- `custom_icons_are_in_reserved_range_and_unique` — 名札が予約帯の中で重複しない。
-- `custom_icon_codepoints_are_absent_from_icon_fonts` — 名札の番号を、搭載されている両フォントがグリフとして持たない（予約帯が空いているという前提の回帰検査）。
-- `custom_icons_render_nonempty_at_crisp_sizes` — 原本が読めて、推奨サイズのどれでも空にならない。
-- `custom_icons_are_each_used_once` — 1 つの絵をちょうど 1 コマンドが使う（共有も消し忘れも落ちる）。
-- `registry_glyphs_in_custom_range_are_custom_icons` — 予約帯の番号を表に無いまま使っていない。
+- `custom_icons_are_in_reserved_range_and_unique` — the tags are within the reserved band and do not duplicate.
+- `custom_icon_codepoints_are_absent_from_icon_fonts` — neither of the installed fonts has the tag's number as a glyph (a regression check on the premise that the reserved band is free).
+- `custom_icons_render_nonempty_at_crisp_sizes` — the original can be read, and is not empty at any of the recommended sizes.
+- `custom_icons_are_each_used_once` — exactly one command uses each picture (both sharing and forgetting to delete fail).
+- `registry_glyphs_in_custom_range_are_custom_icons` — a number in the reserved band is not used without being in the table.

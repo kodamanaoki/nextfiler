@@ -1,29 +1,27 @@
-# クラウドストレージプロバイダー — アーキテクチャと追加ガイド
+# Cloud Storage Providers — Architecture and Guide to Adding One
 
-> 新しい FileSystem を追加する前に、まず
-> [`filesystem_requirements.md`](filesystem_requirements.md) の**基盤選択フロー**で「どの共通基盤に
-> 乗せるか」を判断すること。本書は HTTP クラウド（① REST / ② Graph 基盤）に乗せる場合の具体手順。
-> 接続型プロトコル（③ SFTP/FTP）は同ガイドと `infrastructure/connection_filesystem.rs` を参照。
+> Before adding a new FileSystem, first decide "which common foundation to build it on" with the **foundation selection flow** in
+> [`filesystem_requirements.md`](filesystem_requirements.md). This document gives the concrete steps for building on an HTTP cloud (foundation ① REST / ② Graph).
+> For connection-based protocols (③ SFTP/FTP), see the same guide and `infrastructure/connection_filesystem.rs`.
 
-## アーキテクチャ概要
+## Architecture overview
 
-NextFiler は SharePoint・OneDrive・Google Drive・Dropbox・Box・pCloud などのクラウドストレージを、
-ローカルファイルシステムと同じ操作体系でナビゲートできる。
+NextFiler can navigate cloud storage such as SharePoint, OneDrive, Google Drive, Dropbox, Box and pCloud
+with the same operations as the local file system.
 
-各サービスは独立した `FileSystem` 実装ではなく、**2 つの汎用ファイルシステム基盤**の
-どちらかに **provider（trait 実装）を差し込んだ型**として提供される（親 #689 のリファクタで
-共通化した）。両基盤は下層の**共通プリミティブ**を土台とする。
+Each service is not an independent `FileSystem` implementation, but is provided as a type that plugs a **provider (a trait implementation)** into one of **two generic file system foundations**
+(consolidated by the refactoring of parent #689). Both foundations are built on a lower layer of **common primitives**.
 
 ```text
                     ┌─────────────────────────────────────────────┐
-                    │  共通プリミティブ下層（#752）                 │
+                    │  Common primitives layer (#752)              │
                     │  cloud_primitives / chunk_uploader /         │
                     │  graph_api_utils                             │
                     └───────────────┬─────────────────────────────┘
              ┌──────────────────────┴───────────────────────┐
              ▼                                               ▼
 ┌──────────────────────────────┐          ┌──────────────────────────────┐
-│  簡易REST クラスタ            │          │  Graph 双子 クラスタ          │
+│  Simple REST cluster          │          │  Graph twin cluster           │
 │  RestCloudFileSystem<P>       │          │  GraphFileSystem<P>           │
 │  + trait CloudProvider        │          │  + trait GraphProvider        │
 │                               │          │                               │
@@ -33,36 +31,36 @@ NextFiler は SharePoint・OneDrive・Google Drive・Dropbox・Box・pCloud な�
 └──────────────────────────────┘          └──────────────────────────────┘
 ```
 
-- **簡易REST クラスタ**（Dropbox / Box / Google Drive / pCloud）: delete/copy/move が「1 件 1 リクエストの
-  件数ベース逐次ループ」で、全ページ収集ループ・件数ベースの進捗構築まで一致する。共通ボディを
-  `RestCloudFileSystem<P>` に集約し、provider 固有点だけを `CloudProvider` トレイトへ切り出す。
-- **Graph 双子 クラスタ**（OneDrive / SharePoint）: いずれも Microsoft Graph API
-  (`graph.microsoft.com`) を使う "ほぼ双子" で、`root:/{path}` 形式の URL・202 Accepted →
-  monitor URL ポーリングによる非同期 copy・百分率代用の進捗を共有する。共通ボディを
-  `GraphFileSystem<P>` に集約し、差分を `GraphProvider` トレイトへ切り出す。
+- **Simple REST cluster** (Dropbox / Box / Google Drive / pCloud): delete/copy/move is a "count-based sequential loop with one request per item", and even the
+  loop that collects all pages and the construction of count-based progress are the same. The common body is consolidated into
+  `RestCloudFileSystem<P>`, and only the provider-specific points are split out into the `CloudProvider` trait.
+- **Graph twin cluster** (OneDrive / SharePoint): both are "near twins" that use the Microsoft Graph API
+  (`graph.microsoft.com`), and share URLs of the form `root:/{path}`, asynchronous copy via 202 Accepted →
+  monitor URL polling, and progress that substitutes a percentage. The common body is consolidated into
+  `GraphFileSystem<P>`, and the differences are split out into the `GraphProvider` trait.
 
-いずれも **静的ディスパッチ**（ジェネリック `P`）で、最終的に `Arc<dyn FileSystem>` へ型消去される
-ため、配線（`scheme_provider` の `make_fs`）は provider 種別に依存せず不変。
+Both use **static dispatch** (a generic `P`) and are finally type-erased into `Arc<dyn FileSystem>`,
+so the wiring (`make_fs` in `scheme_provider`) does not depend on the kind of provider and is unchanged.
 
-### レイヤー構成
+### Layer structure
 
 ```text
 Domain
   FileSystem (trait)                  src/domain/file_system.rs
-  WritableFileSystem (trait)          （copy/move/delete/create/open_write）
+  WritableFileSystem (trait)          (copy/move/delete/create/open_write)
   VirtualPath (enum)                  src/domain/virtual_path.rs
   AppConfig (struct)                  src/domain/config.rs
   AuthConfig / ServiceType            src/domain/auth.rs
 
-Infrastructure（共通プリミティブ下層 #752）
+Infrastructure (common primitives layer #752)
   cloud_primitives.rs                 CloudStreamingReader / spawn_streaming_download /
                                       check_rest_response / display_name_at
   chunk_uploader.rs                   ChunkUploader + trait ChunkUploadStrategy
-                                        （Graph / GoogleDrive / Box の 3 戦略）
-  graph_api_utils.rs                  Graph 双子専用: check_graph_response /
-                                        build_graph_url / GraphItem 等の DTO
+                                        (3 strategies: Graph / GoogleDrive / Box)
+  graph_api_utils.rs                  Graph twin only: check_graph_response /
+                                        build_graph_url / DTOs such as GraphItem
 
-Infrastructure（簡易REST クラスタ）
+Infrastructure (simple REST cluster)
   rest_cloud_filesystem.rs            RestCloudFileSystem<P> + trait CloudProvider + CloudHttp
   dropbox_filesystem.rs               type DropboxFileSystem = RestCloudFileSystem<DropboxProvider>
     └── dropbox_filesystem/           provider.rs / models.rs / reader.rs / writer.rs
@@ -73,316 +71,304 @@ Infrastructure（簡易REST クラスタ）
   pcloud_filesystem.rs                type PCloudFileSystem = RestCloudFileSystem<PCloudProvider>
     └── pcloud_filesystem/            provider.rs / models.rs / reader.rs / writer.rs / tests.rs
 
-Infrastructure（Graph 双子 クラスタ）
+Infrastructure (Graph twin cluster)
   graph_filesystem.rs                 GraphFileSystem<P> + trait GraphProvider
-    └── graph_filesystem/             download.rs / upload.rs / writer.rs（共通）
+    └── graph_filesystem/             download.rs / upload.rs / writer.rs (common)
   onedrive_filesystem.rs              type OneDriveFileSystem = GraphFileSystem<OneDriveProvider>
-                                        （OneDriveProvider 実装はこのファイル内）
+                                        (the OneDriveProvider implementation is in this file)
   sharepoint_filesystem.rs            type SharePointFileSystem = GraphFileSystem<SharePointProvider>
-    └── sharepoint_filesystem/        sharing.rs / models.rs（SharePointProvider 実装は本体ファイル内）
+    └── sharepoint_filesystem/        sharing.rs / models.rs (the SharePointProvider implementation is in the main file)
 
-Infrastructure（疑似ルート／セクション）
-  section_root_filesystem.rs          SectionRootFileSystem — セクション見出しの疑似 FS 本体（共通。
-                                      scheme_registry.rs の make_fs が各セクションの子供給関数を注いで生成する）
-  cloud_root_filesystem.rs            CLOUD_ROOT_PATH 定数（cloud:// 見出し。記述子は scheme_registry へ集約 #777）
-  drives_root_filesystem.rs           「ドライブ」セクション（DRIVES_ROOT_PATH と build_drives_children）
-  pinned_root_filesystem.rs           「ピン留め」セクション（PINNED_ROOT_PATH と build_pinned_children）
-  wsl_root_filesystem.rs              「WSL」セクション（wsl://。Lxss レジストリ列挙 #658。
-                                      WSL_ROOT_PATH と build_wsl_children）
-  home_root_filesystem.rs             「ホーム」セクション（home://。HOME_ROOT_PATH と build_home_children #681）
-  tag_aggregate_filesystem.rs         「タグ」セクション（tag://。TAG_ROOT_PATH と build_tag_children）と、
-                                      タグの横断集約 tag://{id} の疑似 FS（#1318）
-  synced_folders_filesystem.rs        「クラウド同期フォルダー」セクション（sync://。SYNCED_ROOT_PATH と
-                                      build_synced_children #1508）
-  onedrive_root_filesystem.rs         OneDrive トップ（Personal/Business 合成ビュー #608）
-  sharepoint_root_filesystem.rs       SharePoint トップ／サイト（合成ビュー #609）
-  shell_filesystem.rs                 シェルネームスペース（PC / ごみ箱等）
+Infrastructure (pseudo roots / sections)
+  section_root_filesystem.rs          SectionRootFileSystem — the pseudo FS body for section headings (common.
+                                      make_fs in scheme_registry.rs creates it by injecting each section's child supplier function)
+  cloud_root_filesystem.rs            The CLOUD_ROOT_PATH constant (the cloud:// heading. The descriptors are consolidated in scheme_registry #777)
+  drives_root_filesystem.rs           The "Drives" section (DRIVES_ROOT_PATH and build_drives_children)
+  pinned_root_filesystem.rs           The "Pinned" section (PINNED_ROOT_PATH and build_pinned_children)
+  wsl_root_filesystem.rs              The "WSL" section (wsl://. Enumeration of the Lxss registry #658.
+                                      WSL_ROOT_PATH and build_wsl_children)
+  home_root_filesystem.rs             The "Home" section (home://. HOME_ROOT_PATH and build_home_children #681)
+  tag_aggregate_filesystem.rs         The "Tags" section (tag://. TAG_ROOT_PATH and build_tag_children), and
+                                      the pseudo FS for the cross-location tag aggregation tag://{id} (#1318)
+  synced_folders_filesystem.rs        The "Synced Folders" section (sync://. SYNCED_ROOT_PATH and
+                                      build_synced_children #1508)
+  onedrive_root_filesystem.rs         The OneDrive top (a synthetic view of Personal/Business #608)
+  sharepoint_root_filesystem.rs       The SharePoint top / sites (synthetic view #609)
+  shell_filesystem.rs                 The shell namespace (This PC / Recycle Bin, etc.)
 
 Application
-  navigator/filesystem_router.rs      FileSystemRouter — SchemeProvider レジストリへ委譲（#691）
+  navigator/filesystem_router.rs      FileSystemRouter — delegates to the SchemeProvider registry (#691)
   navigator/scheme_provider.rs        SchemeProvider trait + build_scheme_providers + CloudSchemeProvider
-  navigator/scheme_registry.rs        scheme_descriptors() = セクション見出し＋クラウドサービスの統合単一ソース（#777、旧 SectionSpec #664 / CloudServiceSpec #656 を吸収。SectionSpec/CloudServiceSpec は射影ビューとして存続）
-  auth_services.rs                    AuthServices — ServiceType → Arc<AuthService> レジストリ（#688）
-  auth_service.rs                     AuthService — トークン取得・更新
+  navigator/scheme_registry.rs        scheme_descriptors() = the unified single source for section headings + cloud services (#777; absorbs the former SectionSpec #664 / CloudServiceSpec #656. SectionSpec/CloudServiceSpec survive as projection views)
+  auth_services.rs                    AuthServices — the ServiceType → Arc<AuthService> registry (#688)
+  auth_service.rs                     AuthService — token acquisition and refresh
 
 Presentation
-  windows/main_window_initializer.rs  build_tree_roots — クラウド子だけ cloud_services() から、セクション見出しは
-                                      各 `*_ROOT_PATH` 定数で個別に組む（section_specs() は使わない）
-  windows/window_state/tree_controller.rs  ノード展開時にサブフォルダーを動的取得
-  components/cloud_status_icons.rs    ステータスバーの接続状態アイコン
-  command_handler/network.rs          ログイン / ログアウトコマンド
-  command_handler/auth_orchestrator.rs  AuthenticationOrchestrator::run_login（ServiceType 駆動 #687）
+  windows/main_window_initializer.rs  build_tree_roots — only the cloud children come from cloud_services(), and the section headings are
+                                      assembled individually from the `*_ROOT_PATH` constants (section_specs() is not used)
+  windows/window_state/tree_controller.rs  Dynamically fetches subfolders when a node is expanded
+  components/cloud_status_icons.rs    The connection-state icons in the status bar
+  command_handler/network.rs          The sign-in / sign-out commands
+  command_handler/auth_orchestrator.rs  AuthenticationOrchestrator::run_login (ServiceType-driven #687)
 ```
 
-### データフロー
+### Data flow
 
-ツリービューでクラウドサービスのフォルダーを開いたとき:
+When a cloud service folder is opened in the tree view:
 
-1. ノード選択 → `treeview_notify_handler.rs` が `ILVN_TREE_SELECTION_CHANGED`（#480 G-3。ネイティブの
-   `TVN_SELCHANGEDW` 相当）を受け、`item_map` から `VirtualPath` を取得する（未ログインのクラウドは
-   ここでログイン確認に流れる）。
-2. `NavigationController::navigate_to_path()`（`window_state/navigation_controller.rs`）が
-   `Navigator::prepare_set_path()` で FS 解決まで行い、列挙は Concurrent レーンへ非同期に投入する。
-3. `prepare_set_path` の中で `FileSystemRouter::resolve()` が登録済みの `SchemeProvider` を **先頭一致**で
-   評価し、対応する provider に `FileSystem` の生成を委ねる（クラウドは `CloudSchemeProvider` が認証済みかつ
-   未生成のときだけ遅延生成する）。
-4. Concurrent レーンの列挙ジョブが `FileSystem::list_directory()` でファイル一覧を取得し、完了後にペインへ
-   表示する。
-5. アドレスバーは `VirtualPath::address_bar_path()` で人間が読める形式に変換して表示する。
+1. Node selection → `treeview_notify_handler.rs` receives `ILVN_TREE_SELECTION_CHANGED` (#480 G-3; the counterpart of the native
+   `TVN_SELCHANGEDW`) and gets the `VirtualPath` from `item_map` (for a cloud that is not signed in, the flow goes to
+   the sign-in confirmation here).
+2. `NavigationController::navigate_to_path()` (`window_state/navigation_controller.rs`) goes as far as resolving the FS with
+   `Navigator::prepare_set_path()`, and submits the enumeration asynchronously to the Concurrent lane.
+3. Inside `prepare_set_path`, `FileSystemRouter::resolve()` evaluates the registered `SchemeProvider`s by **first match**
+   and entrusts the creation of the `FileSystem` to the corresponding provider (for a cloud, `CloudSchemeProvider` creates it lazily only when it is authenticated and
+   not yet created).
+4. The enumeration job on the Concurrent lane gets the file list with `FileSystem::list_directory()` and, when done, displays it in the
+   pane.
+5. The address bar converts it to a human-readable form with `VirtualPath::address_bar_path()` and displays it.
 
 ---
 
-## 共通プリミティブ下層（#752）
+## Common primitives layer (#752)
 
-両クラスタが土台とする最小プリミティブ。**共通なのはこの層のみ**で、2 つのクラスタは互いに別物。
+The minimal primitives that both clusters are built on. **Only this layer is common**; the two clusters are otherwise separate things.
 
 ### `src/infrastructure/cloud_primitives.rs`
 
-| 要素 | 役割 |
+| Element | Role |
 |------|------|
-| `CloudStreamingReader` | バックグラウンドスレッドが供給するバイト列を同期的に読む `Read` 実装。`mpsc::Receiver` から受信し `read()` でブロックするため、呼び出し側（`cross_fs_copy_items` 等）が実ネットワーク遅延を体感でき正確な進捗を報告できる。 |
-| `spawn_streaming_download<C, Fut, E>` | ダウンロードを専用スレッド＋自前の単一スレッド Tokio ランタイムで走らせ `Result<Box<dyn Read + Send>, AppError>` を返す。レスポンス検証は `check` クロージャで各 FS が差し込む。**両クラスタの `open_read` 実体**。**応答ヘッダーの検査までは待ってから返す**（#1864）——遅延のままだと読めない項目でも `open_read` が成功したように見え、`cross_fs_copy_items` が `open_write` を済ませたあとで落ちて**宛先に 0 バイトの器が残る**。**ただしこれと対で、ジョブ側が `create_file` を `open_read` の後ろへ置いていること**（#1878）まで揃って初めて器が残らない——フラット id 系（Box / Google Drive）の宛先は `open_write` に実 id が要るので、順序が逆だと FS がいくら早く失敗しても器は先にできている。`check` のエラー型は `E: Into<AppError>` で、`io::Error` を組み立てている側（S3 / WebDAV / Graph / Seafile）は `AppError::Io` へ落ち、`AppError` を返す側（簡易REST三種）は種別が保たれる。 |
-| `spawn_streaming_download_sized<C, Fut, E>` | `spawn_streaming_download` に**応答が名乗った本文の長さ**（`Content-Length`）を添えて返す版（#1874）。一覧のメタデータが本体の量を表していないとき（Google Drive のネイティブ形式の書き出し）に、進捗の分母やアップロードのサイズヒントを実バイト数から取るために使う。チャンク転送でヘッダーが無ければ `None`（推測せず「総量不明」を伝える）。 |
-| `relative_location` | サーバーサイド検索が返す所在を、起点からの相対表示パスにする（#1301 / #1303）。セグメント単位で照合し、照合は `NameEquivalence` に委ねる。起点の外の所在は切らずにそのまま返す。詳細は [search_backends.md](search_backends.md) の「場所」列の節。 |
-| `check_rest_response<F, Fut>` | **簡易REST 三種専用**の HTTP レスポンス検証。成功はそのまま返し、401 は `AppError::Unauthorized`、それ以外は `on_error` クロージャで provider 固有メッセージへ整形。 |
-| `display_name_at` | 進捗ダイアログ表示名。`names[i]` があればそれ、無ければ `fallback`（通常 item_id）。Box / Google Drive のフラット id 系が使う（#467）。 |
+| `CloudStreamingReader` | A `Read` implementation that synchronously reads the bytes supplied by a background thread. It receives from an `mpsc::Receiver` and blocks in `read()`, so the caller (`cross_fs_copy_items`, etc.) feels the real network latency and can report accurate progress. |
+| `spawn_streaming_download<C, Fut, E>` | Runs a download on a dedicated thread + its own single-threaded Tokio runtime and returns `Result<Box<dyn Read + Send>, AppError>`. Each FS plugs in the response validation with the `check` closure. **The actual body of `open_read` for both clusters.** **It waits until the response headers have been checked before returning** (#1864) — if left lazy, even an unreadable item makes `open_read` look successful, and `cross_fs_copy_items` fails after it has finished `open_write`, **leaving a 0-byte container at the destination**. **But the paired condition is that the job side places `create_file` after `open_read`** (#1878); only when both hold is no container left — the destination of the flat-id systems (Box / Google Drive) needs the real id for `open_write`, so if the order is reversed the container already exists no matter how early the FS fails. The `check` error type is `E: Into<AppError>`; those that build an `io::Error` (S3 / WebDAV / Graph / Seafile) drop into `AppError::Io`, and those that return an `AppError` (the three simple REST ones) keep the kind. |
+| `spawn_streaming_download_sized<C, Fut, E>` | A version of `spawn_streaming_download` that returns together with **the body length the response claimed** (`Content-Length`) (#1874). It is used when the listing metadata does not represent the amount of the body (the export of Google Drive native formats), to take the progress denominator and the upload size hint from the actual byte count. With chunked transfer and no header it is `None` (it does not guess and conveys "total unknown"). |
+| `relative_location` | Turns the location returned by a server-side search into a display path relative to the origin (#1301 / #1303). It matches segment by segment, and leaves the matching to `NameEquivalence`. A location outside the origin is returned as is without being cut. For details, see the section on the "Location" column in [search_backends.md](search_backends.md). |
+| `check_rest_response<F, Fut>` | HTTP response validation **only for the three simple REST ones**. A success is returned as is, 401 becomes `AppError::Unauthorized`, and anything else is formatted into a provider-specific message by the `on_error` closure. |
+| `display_name_at` | The display name in the progress dialog. `names[i]` if present, otherwise `fallback` (normally item_id). Used by the flat-id systems Box / Google Drive (#467). |
 
-> Graph 側のレスポンス検証は別関数 `graph_api_utils::check_graph_response`。プリミティブ層には無い。
+> Response validation on the Graph side is a separate function, `graph_api_utils::check_graph_response`. It is not in the primitives layer.
 
 ### `src/infrastructure/chunk_uploader.rs`
 
-大容量アップロードのオーケストレーションを provider 非依存で担う汎用基盤。
+A generic foundation that handles the orchestration of large uploads independently of the provider.
 
-- `trait ChunkUploadStrategy`（`pub(crate)`）— provider 固有のチャンク 1 件送信。
-  `upload_chunk(chunk, offset, is_last, total_size)` と `finalize()`（既定 no-op。Box のみ commit で実装）。
-- `struct UploadChunk`（`pub(crate)`）— チャネルの要素型 `{ data, is_last }`。**終端はデータと同じ
-  メッセージに載せる**（チャネルの切断から推測しない。#1553）。writer は `> チャンクサイズ`（厳密大なり）
-  でしか切り出さず、最終チャンクを取り置いて `flush()` で `is_last = true` として送る。
-- `struct ChunkUploader<S>` — チャネル管理・キャンセル・進捗コールバック・ACK バックプレッシャーを担い、
-  HTTP 送信は `S` に委譲する。`is_last` はメッセージの値をそのまま `S` へ渡す。
-- 3 つの戦略実装:
-  - `GraphApiChunkStrategy` — Graph 双子（`graph_filesystem/upload.rs`）が使う。
-  - `GoogleDriveChunkStrategy` — Google Drive（`google_drive_filesystem/writer.rs`）。308 Resume Incomplete を成功扱い。
-  - `BoxChunkStrategy` — Box（`box_filesystem/writer.rs`）。パートごと `Digest: sha=…`、`finalize` で全体 SHA-1 を commit。
+- `trait ChunkUploadStrategy` (`pub(crate)`) — sends one provider-specific chunk.
+  `upload_chunk(chunk, offset, is_last, total_size)` and `finalize()` (default no-op; only Box implements it, for commit).
+- `struct UploadChunk` (`pub(crate)`) — the channel's element type `{ data, is_last }`. **The end is carried in the same
+  message as the data** (it is not inferred from the channel closing; #1553). The writer cuts out a chunk only at `> chunk size` (strictly greater),
+  holds back the last chunk, and sends it with `is_last = true` on `flush()`.
+- `struct ChunkUploader<S>` — handles channel management, cancellation, the progress callback and ACK backpressure, and
+  delegates the HTTP sending to `S`. `is_last` is passed to `S` as the message's value as is.
+- Three strategy implementations:
+  - `GraphApiChunkStrategy` — used by the Graph twin (`graph_filesystem/upload.rs`).
+  - `GoogleDriveChunkStrategy` — Google Drive (`google_drive_filesystem/writer.rs`). Treats 308 Resume Incomplete as a success.
+  - `BoxChunkStrategy` — Box (`box_filesystem/writer.rs`). `Digest: sha=…` for each part, and the overall SHA-1 is committed in `finalize`.
 
-> Dropbox は非チャンク方式（`dropbox_filesystem/writer.rs` が独自実装）。
+> Dropbox is not chunk-based (`dropbox_filesystem/writer.rs` has its own implementation).
 
 ### `src/infrastructure/graph_api_utils.rs`
 
-**Graph 双子専用**の URL 組み立てと DTO 集約。
+URL assembly and DTO consolidation **only for the Graph twin**.
 
-- DTO: `GraphResponse<T>`（`value` + `@odata.nextLink`）/ `GraphItem` / `GraphMonitorResponse`
-- `encode_item_path_for_api` — パスセグメントを個別に URL エンコード
-- `check_graph_response` — Graph 専用のレスポンス検証
-- `build_graph_url` — `url_prefix` + `item_path` から結果 URL を組み立てる
+- DTOs: `GraphResponse<T>` (`value` + `@odata.nextLink`) / `GraphItem` / `GraphMonitorResponse`
+- `encode_item_path_for_api` — URL-encodes path segments individually
+- `check_graph_response` — Graph-specific response validation
+- `build_graph_url` — builds the result URL from `url_prefix` + `item_path`
 
 ---
 
-## 簡易REST クラスタ（Dropbox / Box / Google Drive）
+## Simple REST cluster (Dropbox / Box / Google Drive)
 
-### 汎用本体 — `RestCloudFileSystem<P>`
+### The generic body — `RestCloudFileSystem<P>`
 
-`src/infrastructure/rest_cloud_filesystem.rs`。`FileSystem` / `WritableFileSystem` を実装し、共通ボディ
-（全ページ収集ループ `list_all`・件数ベースの cancel/progress ループ `delete_all` / `copy_all` /
-`move_all`・trait ブリッジ）を一手に担う。基底フィールドは `provider` / `auth_service` / `client` /
-`base_url` / `sharing_url_cache`（共有リンク URL → 解決済みの正規パスの対応。#1806。列挙が埋め、UI スレッドから
-呼ばれる `resolve_canonical_path` が往復なしで読む。`GraphFileSystem::sharing_url_cache` と同じ役割）。
+`src/infrastructure/rest_cloud_filesystem.rs`. It implements `FileSystem` / `WritableFileSystem` and handles the common body
+(the all-pages collection loop `list_all`, the count-based cancel/progress loops `delete_all` / `copy_all` /
+`move_all`, and the trait bridge) in one place. The base fields are `provider` / `auth_service` / `client` /
+`base_url` / `sharing_url_cache` (the mapping of sharing link URL → resolved canonical path; #1806. The enumeration fills it, and `resolve_canonical_path`, called from the UI thread, reads it without a round trip. It has the same role as `GraphFileSystem::sharing_url_cache`).
 
-- `CloudHttp<'a>` — 1 操作分の HTTP コンテキスト（`client` / `base_url` / `token`）。トークンは 1 操作
-  1 回だけ取得し、delete/copy/move の各件ループへ使い回す。
-- `sort_folders_first` — フォルダー優先＋名前順の共通ソート（provider の `finalize_listing` から使う）。
+- `CloudHttp<'a>` — the HTTP context for one operation (`client` / `base_url` / `token`). The token is obtained only once per operation
+  and reused across the per-item loops of delete/copy/move.
+- `sort_folders_first` — the common sort of folders first + by name (used from the provider's `finalize_listing`).
 
 ### `trait CloudProvider`
 
-provider 固有点の最小インターフェース。provider は「1 ページ / 1 件」の単位操作と、わずかなポリシー
-だけを実装すればよい。
+The minimal interface for provider-specific points. A provider only needs to implement the unit operations of "one page / one item" and a few policies.
 
-| 区分 | メソッド | 備考 |
+| Category | Method | Notes |
 |------|---------|------|
-| 生成・設定 | `create()` / `base_url()` | provider インスタンス生成と API ベース URL |
-| データ面 | `list_page(http, parent, cursor)` | 1 ページ取得＋次カーソル返却（cursor+has_more / offset+total / pageToken の差異を吸収） |
-| （1 ページ／1 件） | `get_metadata` / `create_dir` / `create_file` / `rename` / `delete_one` / `copy_one` / `move_one` / `update_modified_time` | 単一操作。`create_dir` / `create_file` は実パス／実 id を返す。**どちらも `(親, 名前)` を分けて受ける**（#1855）——フラット id 系は親 id と名前をそのまま body へ載せること。連結した綴りを割り戻すと、Google Drive が名前に許す `/` `\` で親 id が壊れる。`copy_one` / `move_one` の `new_name` は「両方残す」（#801）で別名にするときだけ `Some`。`copy_one` / `move_one` / `rename` の `modified` は名前を載せた要求で飛ぶ更新日時（#1835 / #1845。下記）。`update_modified_time` だけは既定が `Err(Unsupported)` で、**実装するかどうかを `timestamp_change_support()` の宣言と対にする**（#1846。#1828 が `ConnectionProvider` で採ったのと同じ規約。判定の基準は「API に書き込む口があるか」ではなく「この FS が更新日時として読んでいる値が動くか」） |
-| 衝突検出 | `find_existing(http, dir, name)` | `dir` 直下の同名項目（#1153）。**非同期文脈から呼べることが要点**で、同期の `resolve_existing` は実装が `block_on_async` を使うため copy/move の中からは呼べない（ネストはハングする）。両方を持つ provider は `resolve_existing` をこのメソッドのラッパーにする |
-| I/O 橋渡し | `open_read` / `open_write` | provider の薄い reader/writer へ橋渡し（`spawn_streaming_download` を再利用） |
-| 必須のポリシー | `item_name` / `duplicate_parent` | **既定実装の無い必須メソッド**（`rest_cloud_filesystem.rs`。階層パス系の Dropbox も自前で実装する）。`item_name` は進捗表示名かつ `find_existing` へ渡す衝突検出のキー。`duplicate_parent` は複製先フォルダー（階層パスは `src.parent()`、フラット id は `dest_dir`） |
-| ポリシー hook（既定あり） | `finalize_listing` / `requires_create_before_write` / `copies_folders` / `set_attributes` / `resolve_existing` / `resolve_virtual_path` | 既定値は Dropbox 系（＝階層パスの挙動）。フラット id 系は override する。`copies_folders` は `copy_one` がフォルダーを受け付けるかで、偽なら共通層が階層再現へ置き換える（#1844。下記） |
-| 同一性・衝突 | `name_equivalence()` / `is_same_item(a, b)` | `name_equivalence` は既定 `IgnoreCase`（Box `IgnoreCaseAndAccents`・Google Drive `Exact`。下記「名前の同一性」）。`is_same_item`（#1153）は既定がパスの一致で、「同じフォルダーへの転送」で宛先に見つかった同名項目が転送元自身でないかの判定に使う。スキーム付きと裸 id が混在するフラット id 系（Box / Google Drive）が override する |
-| 削除の性質 | `deletes_permanently()` / `trashes_restorably()` / `trash_one` / `untrash_one` / `remove_empty_dir` | `deletes_permanently`（#862）は既定 `false` で、`true` を返すのは Google Drive だけ（`WritableFileSystem::supports_permanent_delete` としてそのまま UI へ伝わる）。`trashes_restorably`（#2712 / #2713）は既定 `false` で、`true` を返すのは Google Drive・Box・Dropbox（Graph 系は `GraphProvider::trashes_restorably` で OneDrive 個人用・業務用・SharePoint。戻し方は `GraphProvider::restores_via_site_recycle_bin` で分かれ、これが真を返す業務用 OneDrive・SharePoint は `items/{id}/restore` が 400 `notSupported` なので、サイトの recycleBin（Graph **beta**）で戻す。recycleBin の項目は driveItem の id を持たないため、削除の前後の一覧の差から id を取って鍵に足す。取れなければ鍵なし＝その削除は `Z` で戻せない。#2750）。真なら `delete_items`（通常削除）が `delete_one` ではなく `trash_one` を呼ぶ。`trash_one` は `Result<Option<PathBuf>>` で、`Some(key)` は「ごみ箱へ送った。この鍵で戻せる」、`None` は「送ったが戻す鍵が無い」（控えの取れない Dropbox のフォルダー）。鍵は provider ごとに不透明（Google Drive / Box は入力パス、Dropbox はファイルなら `id:...`、フォルダーなら削除前に `list_folder {recursive}` で控えた配下 `dbxtree:{JSON}`。#2751）で、**1 件でも `None` があれば、その削除全体が取り消せない記録になる**（一部だけ記録すると戻せない項目が履歴から黙って消えるため）。復元は `WritableFileSystem::supports_trash_restore` / `restore_trashed(items: &[TrashedItem], ..)`（= `untrash_one(http, src, trash)`。`src` は削除前の元パスで衝突の事前確認用、`trash` は `trash_one` が返した鍵。実績は鍵で返す）で行う。**上書き・改名を勝手にする API（Dropbox は黙って上書き）は `untrash_one` が先に元のパスを確かめ、別の項目がいれば呼ばずに `AlreadyExists` を返す**。`trash_one` / `untrash_one` は宣言と対で実装する（既定は `Err(Unsupported)`）。完全削除（`delete_items_permanently`）と上書き・書き出し後始末の `delete_one` は宣言にかかわらず完全削除のまま。`remove_empty_dir`（#2029）は既定「持たない」で、実装するのは Box だけ（`recursive=true` を付けない `DELETE /folders/{id}`） |
-| 排他的作成 | `supports_exclusive_create()` | 既定 `false`。`create_file` が既存の実体を変えないと保証できるときだけ `true`（#2627）。3 provider とも `true`（Dropbox は `strict_conflict: true` で 409 `path/conflict`、Box は 409 `item_name_in_use`、Google Drive は同名でも別 id の実体を作る）。実測は #2627 |
-| 検索（#1301） | `supports_search(base, query)` / `search_page(http, base, query, cursor)` | 既定は `false` / 未実装エラー。真を返す provider は `RestCloudFileSystem` の `as_searchable()` 経由でサーバーサイド検索を引き受ける。詳細は [search_backends.md](search_backends.md) |
-| 書き出し（#1874） | `export_plan(name, subkind)` / `open_export` | 既定は変換しない（`None`）/ `Err`。**対で実装する**。実装するのは Google Drive だけ（ネイティブ形式を変換して持ち出す） |
-| 更新日時の宣言 | `timestamp_change_support()` / `server_side_ops_preserve_modified_time()` | 既定は `None` / `false`。`update_modified_time` の実装と対（下記「同一アカウント内 copy/move の衝突解決」の更新日時の節） |
-| 外部オープン | `browser_url(fs, path)` | 実行（Enter / ダブルクリック）でブラウザーへ渡す URL（#858）。既定は「開く先が無い」。3 provider とも実装するが、デスクトップ Office 用の直リンクは持たないため実行は必ずブラウザー経路へ落ちる |
-| 共有リンク | `is_sharing_url(url)` / `resolve_sharing_url(http, url)` | 既定は「共有リンクという概念を持たない」（#1806）。真を返す provider（Dropbox）では、列挙の入口（`list_all_on`）が**正規パスへの列挙へ差し替え**、対応を `sharing_url_cache` へ記録して `resolve_canonical_path` が往復なしで返せるようにする。**綴りの判定はドメイン側（`VirtualPath::is_dropbox_sharing_url`）と同じ 1 本を引くこと**——別に持つと、ドメインが「通常の項目」と読む URL を FS が共有リンク解決へ投げる食い違いになる |
+| Creation and configuration | `create()` / `base_url()` | Creating the provider instance and the API base URL |
+| Data side | `list_page(http, parent, cursor)` | Fetches one page + returns the next cursor (absorbs the differences among cursor+has_more / offset+total / pageToken) |
+| (One page / one item) | `get_metadata` / `create_dir` / `create_file` / `rename` / `delete_one` / `copy_one` / `move_one` / `update_modified_time` | Single operations. `create_dir` / `create_file` return the real path / real id. **Both take `(parent, name)` separately** (#1855) — flat-id systems must put the parent id and the name into the body as they are. If you split a concatenated spelling back apart, the parent id breaks on the `/` `\` that Google Drive allows in names. The `new_name` of `copy_one` / `move_one` is `Some` only when giving a different name for "keep both" (#801). The `modified` of `copy_one` / `move_one` / `rename` is the modification time sent in the request that carries a name (#1835 / #1845; below). Only `update_modified_time` defaults to `Err(Unsupported)`, and **whether to implement it is paired with the declaration of `timestamp_change_support()`** (#1846. The same convention that #1828 adopted for `ConnectionProvider`. The criterion is not "does the API have an entry point for writing" but "does the value this FS reads as the modification time move") |
+| Conflict detection | `find_existing(http, dir, name)` | The item with the same name directly under `dir` (#1153). **The key point is that it can be called from an async context**: the synchronous `resolve_existing` cannot be called from inside copy/move, because its implementation uses `block_on_async` (nesting hangs). A provider that has both makes `resolve_existing` a wrapper of this method |
+| I/O bridge | `open_read` / `open_write` | Bridges to the provider's thin reader/writer (reusing `spawn_streaming_download`) |
+| Required policy | `item_name` / `duplicate_parent` | **Required methods with no default implementation** (`rest_cloud_filesystem.rs`; Dropbox, a hierarchical-path system, also implements them itself). `item_name` is the progress display name and also the key of conflict detection passed to `find_existing`. `duplicate_parent` is the destination folder of a duplicate (`src.parent()` for hierarchical paths, `dest_dir` for flat ids) |
+| Policy hooks (with defaults) | `finalize_listing` / `requires_create_before_write` / `copies_folders` / `set_attributes` / `resolve_existing` / `resolve_virtual_path` | The defaults are those of the Dropbox family (= the behavior of hierarchical paths). Flat-id systems override them. `copies_folders` is whether `copy_one` accepts a folder, and if false the common layer replaces it with a hierarchy reproduction (#1844; below) |
+| Identity and conflicts | `name_equivalence()` / `is_same_item(a, b)` | `name_equivalence` defaults to `IgnoreCase` (Box `IgnoreCaseAndAccents`, Google Drive `Exact`; see "Identity of names" below). `is_same_item` (#1153) defaults to path equality, and is used in a "transfer to the same folder" to judge whether the same-named item found at the destination is not the transfer source itself. Flat-id systems that mix scheme-prefixed and bare ids (Box / Google Drive) override it |
+| Nature of deletion | `deletes_permanently()` / `trashes_restorably()` / `trash_one` / `untrash_one` / `remove_empty_dir` | `deletes_permanently` (#862) defaults to `false`, and only Google Drive returns `true` (it reaches the UI as is as `WritableFileSystem::supports_permanent_delete`). `trashes_restorably` (#2712 / #2713) defaults to `false`, and Google Drive, Box and Dropbox return `true` (for the Graph family, it is `GraphProvider::trashes_restorably`, covering OneDrive Personal and Business and SharePoint. How to restore splits by `GraphProvider::restores_via_site_recycle_bin`; Business OneDrive and SharePoint, where it returns true, get 400 `notSupported` from `items/{id}/restore`, so they restore via the site's recycleBin (Graph **beta**). Items in the recycleBin do not have a driveItem id, so the id is taken from the difference between the listings before and after the deletion and added to the key. If it cannot be taken, there is no key = that deletion cannot be restored with `Z`. #2750). If true, `delete_items` (normal deletion) calls `trash_one` instead of `delete_one`. `trash_one` is `Result<Option<PathBuf>>`, where `Some(key)` means "sent to the trash; it can be restored with this key" and `None` means "sent, but there is no key to restore it" (a Dropbox folder for which a record cannot be taken). The key is opaque per provider (Google Drive / Box use the input path; Dropbox uses `id:...` for a file, and for a folder `dbxtree:{JSON}` of the contents recorded before deletion with `list_folder {recursive}`; #2751), and **if even one is `None`, the whole deletion becomes a record that cannot be undone** (recording only part would silently drop the items that cannot be restored from the history). Restoring is done with `WritableFileSystem::supports_trash_restore` / `restore_trashed(items: &[TrashedItem], ..)` (= `untrash_one(http, src, trash)`; `src` is the original path before deletion, for the pre-check of conflicts, `trash` is the key `trash_one` returned; the results are returned by key). **For an API that overwrites or renames on its own (Dropbox silently overwrites), `untrash_one` first checks the original path, and if another item is there it returns `AlreadyExists` without calling.** `trash_one` / `untrash_one` are implemented paired with the declaration (the default is `Err(Unsupported)`). Permanent deletion (`delete_items_permanently`) and the `delete_one` for overwrite and export cleanup remain permanent deletion regardless of the declaration. `remove_empty_dir` (#2029) defaults to "not provided", and only Box implements it (`DELETE /folders/{id}` without `recursive=true`) |
+| Exclusive creation | `supports_exclusive_create()` | Defaults to `false`. `true` only when it can be guaranteed that `create_file` does not change an existing entity (#2627). All three providers are `true` (Dropbox gets 409 `path/conflict` with `strict_conflict: true`, Box gets 409 `item_name_in_use`, and Google Drive creates a separate entity with a different id even for the same name). Measured in #2627 |
+| Search (#1301) | `supports_search(base, query)` / `search_page(http, base, query, cursor)` | Defaults to `false` / an unimplemented error. A provider that returns true takes on server-side search via `as_searchable()` of `RestCloudFileSystem`. For details, see [search_backends.md](search_backends.md) |
+| Export (#1874) | `export_plan(name, subkind)` / `open_export` | Defaults to no conversion (`None`) / `Err`. **Implement them as a pair.** Only Google Drive implements them (convert native formats and take them out) |
+| Declaration of modification time | `timestamp_change_support()` / `server_side_ops_preserve_modified_time()` | Defaults to `None` / `false`. Paired with the implementation of `update_modified_time` (see the modification time section of "Conflict resolution for copy/move within the same account" below) |
+| External open | `browser_url(fs, path)` | The URL handed to the browser on execution (Enter / double-click) (#858). The default is "nowhere to open". All three providers implement it, but they have no direct link for desktop Office, so execution always falls to the browser route |
+| Sharing links | `is_sharing_url(url)` / `resolve_sharing_url(http, url)` | The default is "no concept of a sharing link" (#1806). For a provider that returns true (Dropbox), the entry point of enumeration (`list_all_on`) **replaces it with an enumeration of the canonical path**, and records the mapping in `sharing_url_cache` so that `resolve_canonical_path` can return it without a round trip. **Use the same single spelling check as the domain side (`VirtualPath::is_dropbox_sharing_url`)** — if you keep a separate one, you get a mismatch in which the FS sends to sharing-link resolution a URL that the domain reads as a "normal item" |
 
-### 3 provider の固有点
+### Provider-specific points of the three
 
-| provider | パス表現 | 固有点 |
+| provider | Path representation | Specific points |
 |----------|---------|--------|
-| `DropboxProvider` | 階層パス（`https://www.dropbox.com/home/…` → API パスへ変換） | `list_page` は cursor+has_more。`finalize_listing` で `sort_folders_first`。`duplicate_parent` は `src.parent()`。content API 用の追加ベース URL を保持。共有リンク（`/scl/fo/…` 等）を `resolve_sharing_url` で自分の正規パスへ解決する（#1806。`sharing/get_shared_link_metadata` → `files/get_metadata` の 2 往復。`path_lower` が無い＝他人のリンクは `SharingLinkNotInAccount`。要 `sharing.read` スコープ）。`supports_search` は共有リンク基点を降りる。 |
-| `BoxProvider` | フラット id（`box://{id}`、ルート `"0"`） | id 単体で file/folder 判別不可 → `/folders`↔`/files` の 404 フォールバック。`requires_create_before_write` = `true`。`resolve_existing`（子列挙で実 id）/ `resolve_virtual_path`（`path_collection` で祖先チェーン、深さに依らず 1 往復）を override。ページングは offset+total_count。 |
-| `PCloudProvider` | フラット id（`pcloud://d{folderid}` / `pcloud://f{fileid}`、ルート `d0`。**id は種別の接頭辞込み**で、`d`/`f` から file/folder が判る） | エラーは**常に HTTP 200**で本文の `result` が成否（`api_call` / `api_request` が唯一の口で 2094/1000 → `Unauthorized`、2009/2005 → `PathNotFound`、2004 → `AlreadyExists`、他 → `PCloudError`）。**リージョン（`api` / `eapi`）はトークンに持たせず**、未解決なら候補を順に実要求で試し 2094 なら次へ、解決後はトークン単位でキャッシュして以後そのホストだけへ。`list_page` はページング無し（カーソル常に `None`）。`requires_create_before_write` = `true`・`supports_exclusive_create` = `true`（`renameifexists=1` で別名に逃がし、別名になったら片付けて断る）・`copies_folders` = `false`（`copyfolder` は `toname` を無視して中身を混ぜる）。改名・移動・コピーは必ず `noover=1`（無いと黙って上書き）。`timestamp_change_support` = `ModifiedOnly`（自分自身への `copyfile` + `mtime`）。詳細は [pCloud 仕様](../specs/filesystem/pcloud.md)。 |
-| `GoogleDriveProvider` | フラット id（`gdrive://{id}`、ルート `"root"`） | `mimeType == FOLDER_MIME` で判別可 → 取得は単一 `/files/{id}`。ページングは nextPageToken。move は複数親モデル（`addParents`/`removeParents` PATCH）。`copies_folders` = `false`（`files.copy` がフォルダーを 403 `cannotCopyFile` で拒む, #1844）。`size` は JSON 文字列。ネイティブ形式（`application/vnd.google-apps.*`）は本体バイトを持たず `?alt=media` が 403 `fileNotDownloadable` → `check_drive_response` が `AppError::GoogleDriveNotDownloadable` へ落とす（#1868。**種別を確かめる往復は要らない**——Box の `web_link` と違い、サーバーが理由を名乗る。ただし落ちたときだけ `fields=name` を 1 本撃って項目名を添える・PR#1876 レビュー P2）。書き出せる種別（document / spreadsheet / presentation / drawing / script / video）は `open_export`（`GET /files/{id}/export?mimeType=…`）で変換して持ち出せる（#1874。**通るのはコピーと外部への D&D／貼り付けだけ**で、ハッシュ検証・分割・重複走査は `open_read` の診断のまま）。書き出す形式は種別ごとに設定で選べ、選択は `ExportFormatCell` を FS が持つ形で 2 経路へ同時に届く（#1885）。`resolve_virtual_path` は `parents` が直親 id しか返さないため段の数だけ往復し、祖先を 60 秒覚える。 |
+| `DropboxProvider` | Hierarchical path (`https://www.dropbox.com/home/…` → converted to an API path) | `list_page` uses cursor+has_more. `finalize_listing` uses `sort_folders_first`. `duplicate_parent` is `src.parent()`. Holds an additional base URL for the content API. Resolves a sharing link (`/scl/fo/…`, etc.) to its own canonical path with `resolve_sharing_url` (#1806. Two round trips, `sharing/get_shared_link_metadata` → `files/get_metadata`. No `path_lower` = someone else's link gives `SharingLinkNotInAccount`. Requires the `sharing.read` scope). `supports_search` descends from a sharing link base. |
+| `BoxProvider` | Flat id (`box://{id}`, root `"0"`) | A single id cannot tell file from folder → 404 fallback between `/folders` ↔ `/files`. `requires_create_before_write` = `true`. Overrides `resolve_existing` (the real id from enumerating children) and `resolve_virtual_path` (the ancestor chain via `path_collection`, one round trip regardless of depth). Paging is offset+total_count. |
+| `PCloudProvider` | Flat id (`pcloud://d{folderid}` / `pcloud://f{fileid}`, root `d0`. **The id includes the kind prefix**, so `d`/`f` tells file from folder) | Errors are **always HTTP 200**, with the `result` in the body deciding success (`api_call` / `api_request` is the only entry point, and 2094/1000 → `Unauthorized`, 2009/2005 → `PathNotFound`, 2004 → `AlreadyExists`, others → `PCloudError`). **The region (`api` / `eapi`) is not held in the token**; if unresolved, the candidates are tried in order with real requests, moving to the next on 2094, and after resolution it is cached per token and only that host is used from then on. `list_page` has no paging (the cursor is always `None`). `requires_create_before_write` = `true`, `supports_exclusive_create` = `true` (it escapes to another name with `renameifexists=1`, and if it became another name it cleans up and refuses), `copies_folders` = `false` (`copyfolder` ignores `toname` and mixes the contents). Rename, move and copy always use `noover=1` (without it they silently overwrite). `timestamp_change_support` = `ModifiedOnly` (`copyfile` onto itself + `mtime`). For details, see the [pCloud specification](../specs/filesystem/pcloud.md). |
+| `GoogleDriveProvider` | Flat id (`gdrive://{id}`, root `"root"`) | Can be told apart by `mimeType == FOLDER_MIME` → a single `/files/{id}` is enough to fetch. Paging is nextPageToken. Move uses the multiple-parents model (`addParents`/`removeParents` PATCH). `copies_folders` = `false` (`files.copy` rejects a folder with 403 `cannotCopyFile`, #1844). `size` is a JSON string. Native formats (`application/vnd.google-apps.*`) have no body bytes and `?alt=media` gives 403 `fileNotDownloadable` → `check_drive_response` drops it into `AppError::GoogleDriveNotDownloadable` (#1868. **No round trip to check the kind is needed** — unlike Box's `web_link`, the server states the reason. However, only when it fails, one `fields=name` is fired to attach the item name; PR#1876 review P2). The kinds that can be exported (document / spreadsheet / presentation / drawing / script / video) can be converted and taken out with `open_export` (`GET /files/{id}/export?mimeType=…`) (#1874. **Only copy and drag-and-drop / paste to outside go through it**; hash verification, splitting and duplicate scanning remain the diagnostics of `open_read`). The format to export can be chosen per kind in the settings, and the choice reaches two routes at once with the FS holding an `ExportFormatCell` (#1885). `resolve_virtual_path` makes as many round trips as there are levels, because `parents` returns only the immediate parent id, and remembers the ancestors for 60 seconds. |
 
-#### 祖先チェーンの補完（`resolve_virtual_path`, #1778）
+#### Completing the ancestor chain (`resolve_virtual_path`, #1778)
 
-単一セグメントのパス（アドレスバー直接入力・タグの付与キー `gdrive://{id}`）へ**ルートまでの祖先**を
-API で補い、`go_up()` とタグ集約の「場所」列（`docs/dev/specs/ui/tags.md`）を成立させる。フラット id 系の
-2 provider が override する。契約は 3 つ:
+For a single-segment path (a direct entry in the address bar, or the tag assignment key `gdrive://{id}`), it fills in **the ancestors up to the root**
+with the API, so that `go_up()` and the "Location" column of tag aggregation (`docs/dev/specs/ui/tags.md`) work. The two
+flat-id providers override it. There are three contracts:
 
-- **ルートまで揃うか、入力のまま返すか。** 部分的なチェーンは返さない——途中から始まる絶対所在は
-  自己整合してしまい、受け取り側の照合では気付けない。失敗・上限（GD は 64 段）はどちらも素通しへ倒す。
-  **「祖先が返ってきたこと」を「ルートまで揃ったこと」と読まない**（#1821）——Box の構造上の擬似ルートは
-  `0` だけでなく**ごみ箱が id `1`** で、そちらを頭に持つ `path_collection` が同じ形で返る
-  （`GET /{folders|files}/{id}/trash`）。判定はまさにその頭で行う。
-- **ルートの表示名はアプリ側の綴りへ正規化する**（`Box` / `Google Drive`）。Box が `path_collection` で
-  返すのは `All Files` で、そのまま載せるとツリー・アドレス欄と綴りが割れる。**ルート以外の擬似ルートには
-  揃える相手が無い**ので、表示専用の頭（検索結果の絶対所在 `RelativeLocation::root`）では Box が返した
-  名前をそのまま出す——ごみ箱を見せる UI がまだ無い以上、ここで綴りを決めると存在しない機能の文言を
-  先に決めることになる（#1821）。
-- **要求フィールドは一覧と分ける。** 祖先の材料（Box の `path_collection`）を一覧の fields に足すと、
-  1 ページ 1000 件の応答が丸ごと膨らむ。
+- **Either everything up to the root is present, or the input is returned as is.** A partial chain is not returned — an absolute location that starts
+  midway becomes self-consistent, and the matching on the receiving side cannot notice it. Failure and the limit (64 levels for GD) both fall to passing through.
+  **Do not read "ancestors came back" as "everything up to the root is present"** (#1821) — Box's structural pseudo roots are not only
+  `0`: **the trash is id `1`**, and a `path_collection` headed by it comes back in the same shape
+  (`GET /{folders|files}/{id}/trash`). The decision is made on exactly that head.
+- **The root's display name is normalized to the application's spelling** (`Box` / `Google Drive`). What Box returns in `path_collection` is
+  `All Files`, and putting it in as is would make the spelling differ from the tree and the address field. **Pseudo roots other than the root have
+  nothing to align with**, so for display-only heads (the absolute location of search results, `RelativeLocation::root`) the name Box returned is shown
+  as is — as long as there is no UI that shows the trash yet, deciding the spelling here would be deciding in advance the wording of a feature that does not exist (#1821).
+- **Keep the requested fields separate from the listing's.** Adding the material for ancestors (Box's `path_collection`) to the listing's fields
+  would bloat the response of a 1000-item page as a whole.
 
-### 同一アカウント内 copy/move の衝突解決
+### Conflict resolution for copy/move within the same account
 
-`WritableFileSystem::supports_native_transfer()` の既定は `true` で `RestCloudFileSystem` はこれを
-override しない。したがって**同一アカウント内**の copy/move はサーバーサイド転送（`copy_items` /
-`move_items`）に乗り、共通層の `cross_fs_copy_items`（＝競合を尋ねる場所）を通らない。宛先の同名検出と
-`ConflictResolver` の反映は `RestCloudFileSystem::prepare_transfer` の責務になる（`GraphFileSystem` /
-`WebDavFileSystem` と同じ責務分担・#1153）。
+The default of `WritableFileSystem::supports_native_transfer()` is `true`, and `RestCloudFileSystem` does not
+override it. Therefore copy/move **within the same account** rides on server-side transfer (`copy_items` /
+`move_items`) and does not go through the common layer's `cross_fs_copy_items` (= the place that asks about conflicts). Detecting the same name at the destination and reflecting the
+`ConflictResolver` become the responsibility of `RestCloudFileSystem::prepare_transfer` (the same division of responsibility as
+`GraphFileSystem` / `WebDavFileSystem`; #1153).
 
-| ユーザーの選択 | 実際の動き |
+| User's choice | Actual behavior |
 |---------------|-----------|
-| 上書き | **①一時名（`foo.txt.nextfiler-replacing`）で転送 → ②置けたことを確認 → ③既存を `delete_one` → ④目的の名前へ `rename`（出所の更新日時を同じ要求に載せる。#1835 / #1845）** の 4 手。3 provider とも Graph の `@microsoft.graph.conflictBehavior=replace` に相当する指定を持たないための遠回りだが、**既存を消すのは転送が成功してから**でなければならない（下記）。削除は Dropbox / Box が trash 行き（復元可）、Google Drive は `delete_one` による完全削除（#862。通常削除の trash 送り〔#2712〕は通らない） |
-| 上書き（フォルダー同士） | 投げる前に `AppError::OverwriteUnsupported`。既存フォルダーを中身ごと消すことになり、Explorer やクロス FS コピーの「マージして中のファイルごとに尋ねる」と結果が別物になるため（#1102 / #1124 と同じ判断） |
-| スキップ | その項目を飛ばす（1 リクエストも投げない） |
-| 両方残す | `application::unique_name::resolve_duplicate_name`（`foo.txt` → `foo~1.txt`）で決めた名前を `copy_one` / `move_one` の `new_name` に載せる。空き名の判定は宛先フォルダーを 1 度だけ列挙して行い、同一性は `provider.name_equivalence()` に従う（`rest_cloud_filesystem.rs` の `keep_both_name` / `replacement_name` / `taken_names`。Dropbox は `IgnoreCase`、Box は `IgnoreCaseAndAccents`、Google Drive は `Exact`） |
-| キャンセル | `AppError::OperationCancelled` |
+| Overwrite | **① transfer under a temporary name (`foo.txt.nextfiler-replacing`) → ② confirm it was placed → ③ `delete_one` the existing one → ④ `rename` to the intended name (carrying the source's modification time in the same request; #1835 / #1845)** — four steps. It is a detour because none of the three providers has a specification equivalent to Graph's `@microsoft.graph.conflictBehavior=replace`, but **the existing one must be deleted only after the transfer has succeeded** (below). Deletion goes to the trash for Dropbox / Box (restorable), and for Google Drive it is the permanent deletion by `delete_one` (#862; it does not go through the trash move of normal deletion [#2712]) |
+| Overwrite (folder onto folder) | `AppError::OverwriteUnsupported` before sending. It would delete the existing folder together with its contents, and the result would differ from Explorer's and the cross-FS copy's "merge and ask for each file inside" (the same judgment as #1102 / #1124) |
+| Skip | Skip that item (not a single request is sent) |
+| Keep both | The name decided with `application::unique_name::resolve_duplicate_name` (`foo.txt` → `foo~1.txt`) is put into the `new_name` of `copy_one` / `move_one`. Whether a name is free is decided by enumerating the destination folder just once, and identity follows `provider.name_equivalence()` (`keep_both_name` / `replacement_name` / `taken_names` in `rest_cloud_filesystem.rs`. Dropbox is `IgnoreCase`, Box is `IgnoreCaseAndAccents`, Google Drive is `Exact`) |
+| Cancel | `AppError::OperationCancelled` |
 
-**上書きで既存を消す順序**は「転送が成功してから」で固定する。先に消すと、転送が認証切れ・通信
-障害・quota で落ちたときに既存だけが失われる——上書きの承認は「転送に失敗したら消えてよい」の承認
-ではない。とくに Google Drive の `delete_one` は trash を経由しない完全削除なので取り返しがつかない。この順序なら途中の
-どの段階で失敗しても実体は残る（削除に失敗すれば新旧 2 つ、改名に失敗すれば新しい実体が一時名の
-まま）。一時名から実体を引き直すのは、`copy_one` / `move_one` が生成物のパス / id を返さず、フラット
-id 系では合成もできないため。
+**The order of deleting the existing one in an overwrite** is fixed as "after the transfer has succeeded". If it were deleted first, when the transfer fails because of expired authentication, a communication
+failure or quota, only the existing one would be lost — approving an overwrite is not approving "it's fine to lose it if the transfer fails". In particular, Google Drive's `delete_one` is a permanent deletion that does not go through the trash, so it cannot be taken back. With this order, the entity remains
+whichever step fails (if the deletion fails there are two, old and new; if the rename fails, the new entity
+stays under the temporary name). The reason the entity is looked up again from the temporary name is that `copy_one` / `move_one` do not return the path / id of the product, and for flat
+id systems it cannot be composed either.
 
-**サーバーサイドのコピーは新しいオブジェクトを作る**ので、指定しなければ宛先の更新日時はコピー時刻に
-なる（#1835）。同一アカウント内の copy はネイティブ転送でストリーミングを通らず、#1827 の書き戻し
-（`transfer_timestamps`）が走らない——ここで載せなければ日時は失われる。共通層（`copy_all` /
-`duplicate_item`）が出所の更新日時を `copy_one` の `modified` へ渡し、**`timestamp_change_support()` が
-`None` 以外の provider はそれを反映する**。`update_modified_time` で「変えられる」と宣言しながらコピー
-でだけ黙って転送時刻になるのは、宣言と振る舞いが割れている状態（#1828 と同じ形）。
+**A server-side copy creates a new object**, so unless specified, the destination's modification time becomes the time of the copy (#1835). A copy within the same account
+is a native transfer that does not go through streaming, and the write-back of #1827 (`transfer_timestamps`) does not run — unless we carry it here, the time is lost. The common layer (`copy_all` /
+`duplicate_item`) passes the source's modification time to the `modified` of `copy_one`, and **a provider whose `timestamp_change_support()` is
+other than `None` reflects it**. Declaring with `update_modified_time` that "it can be changed" while only copy silently becomes the transfer time
+is a state in which the declaration and the behavior are split (the same shape as #1828).
 
-- 引くのは**日時を載せ直す必要があるときだけ**。判定は `needs_source_modified()` の 1 本に集め、
-  値を集める腕（`declared_metadata` の往復・既に手元にある値を載せる `declared_modified`・
-  コピーの `copy_source`）はすべてそこを通す。中で 2 つの宣言を見る——
-  `timestamp_change_support()` と `server_side_ops_preserve_modified_time()`（#1847）。
-  **この 2 つは別の軸**で、前者は「明示的に日時を変えられるか」、後者は「転送・改名が日時を壊すか」。
-  - **`accepts_timestamps()` 側へ畳んではいけない。** あちらはクロス FS の書き戻し（#1827・
-    `transfer_timestamps::dest_accepts_timestamps` と同じ規則）が見る宣言で、Box でも `true` で
-    ある必要がある——ローカルから運んだバイトの日時は `update_timestamps` で書き戻すしかない。
-  - **往復を払う provider は現状 Google Drive だけ。** `name` を載せた PATCH が `modifiedTime` を
-    現在時刻へ進めるので、同じ body に載せ直す必要がある（#1835 / #1845）。
-  - **Box は宣言が `ModifiedOnly` でも往復を払わない**（#1847）。`content_modified_at` は copy で元の値が
-    自動継承され（body に別の日時を載せても無視される）、`PUT {name}` / `PUT {parent, name}` でも
-    保たれる（実測 2026-08-24）。**渡しても反映されないのではなく、渡す必要が無い。**
-  - **Dropbox は宣言が `None`。** `client_modified` を送れるのはアップロード時だけで、
-    `update_modified_time` そのものが無い（#1846）。
-  - `server_side_ops_preserve_modified_time()` に `true` を返すなら、**`copy_one` / `move_one` /
-    `rename` が日時を載せないことまで含めて対**にすること。載せる実装を残したまま宣言だけ立てると、
-    往復を省いた結果 `None` が送られて日時が消える。
-- **フォルダーには渡さない。** 運んだフォルダーの更新日時は #1486 の `preserve_dir_timestamps` が扱う
-  別の話で、そちらはサーバーサイド転送では宛先の実 id を持てないため意図的に外してある。
-- **ベストエフォート。** 出所が読めない・日時を持たない場合は `None` を渡し、**現在時刻では埋めない**。
-  日時の材料が揃わないことを理由に転送そのものを失敗させない。
-- **移動も `modified` を受け取る。** 親の付け替えだけなら日時は動かない（実測: Drive の
-  `addParents` / `removeParents` は `modifiedTime` を保つ）が、**`new_name` を伴う移動は改名でも
-  ある**——「両方残す」の別名と、上書きが使う一時名がこれ。実測 2026-08-23: `name` を足した途端
-  `modifiedTime` が現在時刻になり、同じ body に `modifiedTime` を足せば保たれた。だから
-  `move_one` は `copy_one` と同じ契約で、**往復は増えない**。名前を変えない移動には `None` が渡り、
-  出所を引く往復も走らない（`renamed_move_modified`）。
-- **`rename` も同じ契約**（#1845）。名前を載せた要求で日時が動くなら、それは転送の中の改名でも
-  利用者の F2 でも同じこと。共通層は改名の前に現在の値を引き、`rename` の `modified` へ渡す。
-  - **上書きの後始末の改名でもう一度動く。** 上書きは「一時名で転送 → 既存を削除 → 目的の名前へ
-    改名」の 3 手なので、最後の改名が**コピーで揃えた日時も、移動で運んできた日時も**上書きして
-    しまう。`commit_replace` は出所の値を `rename` へそのまま渡す（#1845 より前は改名のあとに
-    `update_modified_time` を撃つ 2 往復だった）。
-  - **渡す値は転送より前に採ること。** 「改名の直前に置かれている実体を観測すればよい」は
-    **移動では成り立たない**——一時名での移動は `move_one` が `name` を同じリクエストに載せる
-    ＝改名でもあるので、**運び終えた時点でもう日時は飛んでいる**。実アカウントでの検証で上書き
-    移動だけが転送時刻になって分かった（モックは自分が書いた日時を返すので、この食い違いは
-    原理的に出ない）。移動そのものが日時を保つこととは別の話。
-  - **利用者の改名（F2 / 一括リネーム）ではフォルダーも対象**（`rename_modified`）。転送側が
-    フォルダーを外すのは宛先の実 id を持てないからで、改名は既存の実体をそのまま指すのでその
-    制約が無い。実測 2026-08-23: フォルダーの `PATCH {name}` も日時を進め、`modifiedTime` を
-    足せば保たれた。**転送の「フォルダーは対象外」をそのまま流用すると、この経路だけ直らない。**
-  - 往復が増えるのは**現在値を引く GET 1 本**だけ（宣言が `None` 以外の provider のみ）。改名
-    そのものは 1 リクエストのまま——**名前を据えてから日時を戻す 2 往復にはしない。**
+- Pull it **only when the time needs to be carried over again**. The decision is gathered into the single `needs_source_modified()`, and
+  all the arms that gather the value (the round trip of `declared_metadata`, `declared_modified` that carries a value already at hand, and
+  the `copy_source` of copy) go through it. Inside, it looks at two declarations —
+  `timestamp_change_support()` and `server_side_ops_preserve_modified_time()` (#1847).
+  **These two are on different axes**: the former is "can the time be changed explicitly", and the latter is "does a transfer or rename break the time".
+  - **Do not fold it into the `accepts_timestamps()` side.** That is the declaration that the cross-FS write-back (#1827,
+    the same rule as `transfer_timestamps::dest_accepts_timestamps`) looks at, and it must be `true` for Box as well
+    — the time of bytes brought from local can only be written back with `update_timestamps`.
+  - **The only provider that pays for the round trip is currently Google Drive.** A PATCH that carries `name` advances `modifiedTime` to the
+    current time, so it has to be carried again in the same body (#1835 / #1845).
+  - **Box does not pay for the round trip even though its declaration is `ModifiedOnly`** (#1847). `content_modified_at` is
+    inherited automatically from the original on copy (even if a different time is put in the body, it is ignored), and it is also kept by `PUT {name}` / `PUT {parent, name}`
+    (measured 2026-08-24). **It is not that passing it has no effect; there is no need to pass it.**
+  - **Dropbox's declaration is `None`.** `client_modified` can be sent only at upload time, and
+    there is no `update_modified_time` itself (#1846).
+  - If you return `true` from `server_side_ops_preserve_modified_time()`, pair it **with `copy_one` / `move_one` /
+    `rename` not carrying the time, as part of the same change**. If you leave the implementation that carries it and only set the declaration, the round trip is skipped and
+    `None` is sent, so the time is lost.
+- **Do not pass it for folders.** The modification time of a transferred folder is a different matter, handled by `preserve_dir_timestamps` of #1486, which is
+  intentionally excluded for server-side transfer because the real id of the destination cannot be held.
+- **Best effort.** If the source cannot be read or has no modification time, pass `None` and **do not fill in the current time**.
+  Do not fail the transfer itself on the grounds that the material for the time is not available.
+- **Move also receives `modified`.** If only the parent is reassigned, the time does not move (measured: Drive's
+  `addParents` / `removeParents` keep `modifiedTime`), but **a move that accompanies `new_name` is also a rename**
+  — the "keep both" alternative name and the temporary name that overwrite uses are these. Measured 2026-08-23: the moment `name` was added,
+  `modifiedTime` became the current time, and adding `modifiedTime` to the same body kept it. That is why
+  `move_one` has the same contract as `copy_one`, and **the round trips do not increase**. `None` is passed to a move that does not change the name,
+  and the round trip to pull the source does not run either (`renamed_move_modified`).
+- **`rename` has the same contract** (#1845). If a request that carries a name moves the time, that is the same whether it is a rename inside a transfer or
+  the user's F2. The common layer pulls the current value before the rename and passes it to the `modified` of `rename`.
+  - **It moves again in the cleanup rename of an overwrite.** An overwrite is the three steps "transfer under a temporary name → delete the existing one → rename to the intended name", so the last rename **overwrites both the time aligned by the copy and the time carried over by the move**.
+    `commit_replace` passes the source's value to `rename` as is (before #1845 it was two round trips that fired `update_modified_time` after the rename).
+  - **Take the value to pass before the transfer.** "Observe the entity placed right before the rename" **does not hold for a move** — a move under the temporary name has `move_one` put `name` in the same request
+    = it is also a rename, so **the time is already gone by the time the carrying is done**. This was found because, in verification with a real account, only the overwrite
+    move became the transfer time (a mock returns the time it wrote itself, so this mismatch cannot appear in principle). It is a separate matter from the fact that the move itself keeps the time.
+  - **A user's rename (F2 / batch rename) also covers folders** (`rename_modified`). The transfer side excludes
+    folders because it cannot hold the destination's real id, and a rename points at the existing entity as it is, so that
+    constraint does not exist. Measured 2026-08-23: `PATCH {name}` on a folder also advanced the time, and adding `modifiedTime` kept it. **If you reuse the transfer's "folders are out of scope" as is, only this route is not fixed.**
+  - The only increase in round trips is **one GET to pull the current value** (only for providers whose declaration is other than `None`). The rename
+    itself remains one request — **do not make it two round trips of setting the name and then restoring the time.**
 
-#### フォルダーのコピー（#1844）
+#### Copying a folder (#1844)
 
-`copy_one` にフォルダーが渡らない provider がある。Google Drive の `POST /files/{id}/copy` は
-**フォルダーを 403 `cannotCopyFile` で拒む**（実測 2026-08-23・実アカウント）。Box の
-`/folders/{id}/copy` と Dropbox の `files/copy_v2` は受けるので、これは Google Drive 固有。
+Some providers cannot receive a folder in `copy_one`. Google Drive's `POST /files/{id}/copy`
+**rejects a folder with 403 `cannotCopyFile`** (measured 2026-08-23 with a real account). Box's
+`/folders/{id}/copy` and Dropbox's `files/copy_v2` accept it, so this is specific to Google Drive.
 
-`CloudProvider::copies_folders()`（既定 `true`）を偽にすると、共通層がフォルダーのコピーを
-**器の作成（`create_dir`）＋配下 1 件ずつのコピー**へ置き換える（`RestCloudFileSystem::copy_tree`）。
-バイトはサーバー側に留まるので、ストリーミング経路（`cross_fs_copy_items`）へ落とすより速い。
+When `CloudProvider::copies_folders()` (default `true`) is false, the common layer replaces the copy of a folder with
+**creating the container (`create_dir`) + copying the contents one item at a time** (`RestCloudFileSystem::copy_tree`).
+The bytes stay on the server side, so it is faster than falling to the streaming route (`cross_fs_copy_items`).
 
-- **既定が `true` なので、この本文を持たないこと自体が「受け付ける」の表明**になる。
-- **移動は関係ない。** 3 者ともフォルダーの移動（Drive なら親の付け替え PATCH）は受け付ける。
-  「転送」で一括りにして両方を置き換えると、動く経路まで往復の多い形へ落ちる。
-- **`copy_one` にフォルダーが渡る経路は 3 つ**——コピー、上書きの一時名での転送、そして
-  `duplicate_item`（複製）。**動詞で数えると 2 つに見える**ので、置き換えは 3 つが共有する
-  `copy_item` の 1 か所に置く。
-- 配下ファイルの更新日時は**列挙が返した値をそのまま載せる**ので、#1835 の契約を往復ゼロで満たす。
-  **作った器自身には載せない**——それは #1486 の `preserve_dir_timestamps` の担当で、設定を見ずに
-  ここで復元すると設定 OFF でも日時が戻る経路が 1 つだけできる。
-- **器の `(実 id, 出所の更新日時)` は控えて返す**（#1854）。復元するかどうかは設定を見るジョブ層が
-  決めるので、FS が返すのは**事実だけ**（`NativeCopyOutcome::reproduced_dir_times`）。返す先は
-  `copy_items_partial` で、`copy_items` のほうは変えていない——ジョブ層が呼ぶのは前者だけ。
-  往復は増えない（器を作るために元から引いているメタデータと、配下の列挙が返した値を使う）。
-  **前走査（`transfer_timestamps::collect_source_dir_times`）とは併用にならない**——フラット id 系は
-  `requires_create_before_write()` が真なので、そちらの関門で最初から弾かれている。
-- **自分の配下へのコピーが終わるようにする。** アプリの規約では copy を自分の配下へ落とすのは
-  許されている（`domain::drop_target::evaluate_drop` の self/child 制約は move 限定）。素朴に
-  再帰すると、配下を列挙した時点でさっき作った複製が現れて**際限なくフォルダーが増え続ける**。
-  フラット id 系ではパスの包含関係を持てず S3 のように入口で弾けないので、**この操作で作った器を
-  控えて列挙から外す**（結果は開始時点のスナップショットになる）。
-- 途中で失敗しても**巻き戻さない**。作った器と運べたぶんは残してエラーを返す——後始末のつもりの
-  削除が、ごみ箱を経由しない FS では取り返しのつかない消失になる。
-- **キャンセルはページ境界まで届ける。** フォルダー 1 つの列挙は 1 往復とは限らない（Drive の
-  `pageSize` は 1,000）ので、子 1 件ごとに見るだけでは**その 1 回の列挙が終わるまで戻ってこない**
-  ——押した「キャンセル」が進捗ダイアログの中で無反応になる。#1486 の `collect_source_dir_times`
-  が同じ理由でトークンをバッチ境界まで渡しているのと同じ規則。
-- 進捗は**宛先に作った項目**を数える（`total_items` はトップレベル件数のままで、超えうる）。
-  「何件目の項目か」に固定すると、フォルダー 1 個のコピーが最後まで `processed_items == 0` の
-  ままになり**進捗ダイアログが最後まで現れない**——表示の条件は
-  `processed_items > 0 || total_bytes > 0` で、サーバーサイド転送にはバイトが無い。数え方は
-  ストリーミング経路（`job_manager::copy_one_item`）が既に採っているものと同じ。
+- **Because the default is `true`, not having this body is itself the declaration that it "accepts".**
+- **Move is not involved.** All three accept moving a folder (for Drive, the PATCH that reassigns the parent).
+  If you lump it together as "transfer" and replace both, even the route that works falls to a form with more round trips.
+- **There are three routes by which a folder reaches `copy_one`** — copy, the transfer under the temporary name for an overwrite, and
+  `duplicate_item` (duplicate). **Counting by verbs makes it look like two**, so the replacement is placed in the single spot, `copy_item`, that the three share.
+- The modification time of the files underneath **is carried as the value the enumeration returned, as is**, so the contract of #1835 is satisfied with zero round trips.
+  **It is not carried onto the container we created ourselves** — that is the job of #1486's `preserve_dir_timestamps`, and if we restored it
+  here without looking at the setting, there would be exactly one route where the time comes back even with the setting OFF.
+- **The container's `(real id, source modification time)` is noted and returned** (#1854). Whether to restore is decided by the job layer, which looks at the setting,
+  so what the FS returns is **only the fact** (`NativeCopyOutcome::reproduced_dir_times`). It is returned to
+  `copy_items_partial`, and `copy_items` is unchanged — the job layer calls only the former.
+  Round trips do not increase (it uses the metadata that is pulled anyway to create the container, and the values the enumeration of the contents returned).
+  **It is not used together with the pre-scan (`transfer_timestamps::collect_source_dir_times`)** — flat-id systems have
+  `requires_create_before_write()` true, so they are rejected from the start by that gate.
+- **Make the copy into one's own subtree terminate.** The application's convention allows dropping a copy into its own subtree
+  (the self/child constraint of `domain::drop_target::evaluate_drop` is for move only). If you recurse naively,
+  the duplicate we just created appears when the contents are enumerated, and **folders keep increasing without end**.
+  Flat-id systems cannot hold path containment and cannot reject it at the entrance as S3 does, so **we note the containers created by this operation
+  and exclude them from the enumeration** (the result is a snapshot at the start).
+- Even if it fails partway, **it does not roll back**. It leaves the containers it created and what it could carry, and returns the error — a
+  deletion meant as cleanup becomes an irrecoverable loss on a FS that does not go through the Recycle Bin.
+- **Deliver cancellation as far as the page boundary.** Enumerating one folder is not necessarily one round trip (Drive's
+  `pageSize` is 1,000), so just looking per child **does not come back until that one enumeration finishes**
+  — the "Cancel" that was pressed gets no response in the progress dialog. The same rule as `collect_source_dir_times` of #1486
+  passing the token down to the batch boundary for the same reason.
+- Progress counts **the items created at the destination** (`total_items` stays the top-level count and can be exceeded).
+  If it were fixed to "which item number it is", the copy of a single folder would stay at `processed_items == 0` until the end and
+  **the progress dialog would not appear until the end** — the display condition is
+  `processed_items > 0 || total_bytes > 0`, and a server-side transfer has no bytes. The way of counting is
+  the same as what the streaming route (`job_manager::copy_one_item`) already adopts.
 
-**名前の同一性**（どこまで同じ名前とみなすか）は `CloudProvider::name_equivalence()` の 1 箇所で決め、
-衝突検出・「両方残す」の空き名判定・一時名の空き判定が共有する。ずれると片方が衝突を見落とし、確認を
-出さないまま API の 409 で失敗する。Dropbox は既定の `IgnoreCase`、Box は大小に加えて分音記号も
-区別しないので `IgnoreCaseAndAccents`（#1162。`Test.txt` と `tèst.txt` は共存できない）、Google Drive は
-同一フォルダー内に同名を共存させられるので `Exact`。
+**Identity of names** (how far two names are considered the same) is decided in the single place `CloudProvider::name_equivalence()`,
+and conflict detection, the free-name check of "keep both", and the free-name check of the temporary name share it. If they drift apart, one side overlooks a conflict and fails with the API's 409
+without showing a confirmation. Dropbox is the default `IgnoreCase`, Box does not distinguish diacritics as well as case, so it is `IgnoreCaseAndAccents` (#1162; `Test.txt` and `tèst.txt` cannot coexist), and Google Drive
+lets same-named items coexist in one folder, so it is `Exact`.
 
-**宣言を粗い側へ倒しすぎないこと。** 実態より粗く畳むと別物どうしが衝突と読まれ、上書きの後始末
-（`commit_replace`）が**無関係なファイルを消す**。細かすぎる宣言の行き着く先は API の 409 で、実体は
-失われない。迷ったら細かい側が安全。
+**Do not tilt the declaration too far to the coarse side.** If it is folded coarser than reality, different things are read as conflicting, and the cleanup of an overwrite
+(`commit_replace`) **deletes an unrelated file**. Where an overly fine declaration ends up is the API's 409, and no entity
+is lost. When in doubt, the fine side is safe.
 
-比較材料（`ConflictInfo`、#801）は **`ConflictResolver::needs_conflict_info()`（`domain/job_ui.rs`）が真の
-ときだけ**集める。宛先側は検出でもう手にしているので増えるのはコピー元の 1 往復だけだが、材料が要らない
-ときにも集めると多数選択でその往復を件数ぶん無駄に払う。この述語は「尋ねるか」ではなく「材料が要るか」で、
-無人モードの「新しい方を残す」（`KeepNewer`）は尋ねなくても両側の更新日時を比べるので集める。
+The comparison material (`ConflictInfo`, #801) is gathered **only when `ConflictResolver::needs_conflict_info()` (`domain/job_ui.rs`) is true**.
+The destination side is already in hand from detection, so what increases is only one round trip for the copy source, but gathering it even when the material is not needed
+wastes that round trip per item on a multiple selection. This predicate is not "do we ask" but "is the material needed", and
+the unattended mode's "keep the newer" (`KeepNewer`) compares the modification times of both sides without asking, so it gathers.
 
-衝突が無いときの追加コストは `find_existing` の 1 往復。Dropbox は `get_metadata`（合成パス）、
-Box は子の列挙、Google Drive は name フィルタークエリ。**Google Drive は同一フォルダー内の同名を許す**
-ため、検出しないと衝突はエラーにすらならず黙って同名が 2 つできる点に注意。
+The additional cost when there is no conflict is one round trip of `find_existing`. For Dropbox it is `get_metadata` (a composed path),
+for Box it is an enumeration of the children, and for Google Drive a name filter query. Note that **Google Drive allows the same name in one folder**,
+so unless it is detected, a conflict does not even become an error and two items of the same name are silently created.
 
-### メインファイル（型エイリアス）
+### Main file (type alias)
 
-各サービスのメインファイルは **型エイリアス + モジュール宣言**が中心:
+The main file of each service is centered on a **type alias + module declarations**:
 
 ```rust
 // src/infrastructure/dropbox_filesystem.rs
@@ -395,55 +381,54 @@ pub type BoxFileSystem = RestCloudFileSystem<BoxProvider>;
 pub type GoogleDriveFileSystem = RestCloudFileSystem<GoogleDriveProvider>;
 ```
 
-これにより既存の呼び出し（`DropboxFileSystem::new(auth)`）はそのまま維持される。
+This keeps existing calls (`DropboxFileSystem::new(auth)`) as they are.
 
-ただし **Google Drive の本番経路は `google_drive_filesystem(auth, export_formats)`**
-（`google_drive_filesystem.rs`）で、書き出し形式のセル（#1885）を差し込んで FS を作る。素の
-`GoogleDriveFileSystem::new(auth)` はテスト用で、既定の形式で固まるので設定を反映したい経路から呼んではいけない。
-provider が共有状態を持つ場合は、このように型エイリアスの `new(auth)` とは別に構築関数が要る。
+However, **Google Drive's production route is `google_drive_filesystem(auth, export_formats)`**
+(`google_drive_filesystem.rs`), which plugs in the export-format cell (#1885) when building the FS. The bare
+`GoogleDriveFileSystem::new(auth)` is for tests and is fixed to the default formats, so it must not be called from routes that want the settings reflected.
+When a provider holds shared state, a construction function separate from the type alias's `new(auth)` is needed like this.
 
 ---
 
-## Graph 双子 クラスタ（OneDrive / SharePoint）
+## Graph twin cluster (OneDrive / SharePoint)
 
-### 汎用本体 — `GraphFileSystem<P>`
+### The generic body — `GraphFileSystem<P>`
 
-`src/infrastructure/graph_filesystem.rs`。`FileSystem` / `WritableFileSystem` を実装し、
-list/get/exists/create/rename/delete と **copy（202 Accepted → monitor URL ポーリング、百分率代用
-進捗）**・move の汎用ボディを担う。基底フィールドは `auth_service` / `client` / `base_url`（Graph v1.0
-既定）/ `sharing_url_cache`（共有リンク → 正規 URL のキャッシュ、BackSpace ナビ用）/ `provider`。
+`src/infrastructure/graph_filesystem.rs`. It implements `FileSystem` / `WritableFileSystem` and handles the generic body of
+list/get/exists/create/rename/delete and **copy (202 Accepted → monitor URL polling, progress substituting a percentage)** and move. The base fields are `auth_service` / `client` / `base_url` (Graph v1.0
+by default) / `sharing_url_cache` (a cache of sharing link → canonical URL, for BackSpace navigation) / `provider`.
 
-サブモジュール（`graph_filesystem/`）:
+Submodules (`graph_filesystem/`):
 
-| ファイル | 役割 |
+| File | Role |
 |---------|------|
-| `download.rs` | `open_read` — context 解決後 `cloud_primitives::spawn_streaming_download` へ委譲。 |
-| `upload.rs` | アップロードの実体だけ——一括 PUT（`do_simple_put`）と、`create_upload_session` → `GraphApiChunkStrategy` + `ChunkUploader`。どちらを使うかの分岐はここではなく `graph_filesystem.rs` の `open_write`（`size_hint.is_none_or(...)`）にあり、`size_hint` が `SIMPLE_UPLOAD_LIMIT`（`upload_config.rs`、4 MiB）以下なら一括 PUT、超えるかサイズ不明ならセッション。 |
-| `writer.rs` | `GraphUploadMode`（`SimplePut` / `UploadSession`）と `GraphWriter`（`impl Write`）。セッションは ACK バックプレッシャー。 |
+| `download.rs` | `open_read` — after resolving the context, delegates to `cloud_primitives::spawn_streaming_download`. |
+| `upload.rs` | Only the substance of uploading — a single PUT (`do_simple_put`), and `create_upload_session` → `GraphApiChunkStrategy` + `ChunkUploader`. The branch that decides which to use is not here but in `open_write` of `graph_filesystem.rs` (`size_hint.is_none_or(...)`): if `size_hint` is at or below `SIMPLE_UPLOAD_LIMIT` (`upload_config.rs`, 4 MiB) it is a single PUT, and if it exceeds that or the size is unknown it is a session. |
+| `writer.rs` | `GraphUploadMode` (`SimplePut` / `UploadSession`) and `GraphWriter` (`impl Write`). A session uses ACK backpressure. |
 
 ### `trait GraphProvider`
 
-OneDrive / SharePoint の差分を最小フックに切り出す。
+Splits out the OneDrive / SharePoint differences as minimal hooks.
 
-| 種別 | 項目 |
+| Kind | Item |
 |------|------|
-| 関連型・定数 | `type Ctx`（パス解決済みコンテキスト）/ `const SERVICE_NAME` |
-| フック | `make_error` / `should_refresh_on_unauthorized` / `is_sharing_url` / `resolve_context_impl` / `item_path` / `content_root` / `build_result_path` / `dest_parent_reference` / `list_sharing_url` / `supports_conflict_behavior` |
-| 提供メソッド | `resolve_context` | **上書きしない唯一の入口**。全ての動詞が通り、名前に `/` を含むセグメントを弾く関門（`reject_name_containing_a_separator`、#1794）を通してから、プロバイダーが実装するフック `resolve_context_impl` へ委ねる。`resolve_context_impl` を直に呼ぶと関門を飛ばす |
-| conflictBehavior（#1102 / #1124） | `supports_conflict_behavior()` | copy / move の `@microsoft.graph.conflictBehavior`（`replace`）を受け付けるか。既定 `true`。個人用 OneDrive は非対応（Graph のドキュメントが明記）で、OneDrive は Business のときだけ `true`（`onedrive_filesystem.rs`）。content PUT（`create_file`）の `conflictBehavior=fail` は個人用でも効くので、`create_file` はこの宣言を見ずに常に付ける（#2627） |
-| 外部オープン（#858） | `document_url(fs, path)` / `browser_url(fs, path)` — 既定はどちらも項目パスそのもの（SharePoint / OneDrive for Business はこれで足りる）。個人用 OneDrive だけが両方を override する |
+| Associated types and constants | `type Ctx` (the path-resolved context) / `const SERVICE_NAME` |
+| Hooks | `make_error` / `should_refresh_on_unauthorized` / `is_sharing_url` / `resolve_context_impl` / `item_path` / `content_root` / `build_result_path` / `dest_parent_reference` / `list_sharing_url` / `supports_conflict_behavior` |
+| Provided method | `resolve_context` | **The only entry point that is not overridden.** Every verb goes through it, and it passes through the gate that rejects segments whose name contains `/` (`reject_name_containing_a_separator`, #1794) before handing over to the hook `resolve_context_impl` that the provider implements. Calling `resolve_context_impl` directly skips the gate |
+| conflictBehavior (#1102 / #1124) | `supports_conflict_behavior()` | Whether it accepts `@microsoft.graph.conflictBehavior` (`replace`) for copy / move. Default `true`. Personal OneDrive does not support it (the Graph documentation states this explicitly), and OneDrive is `true` only for Business (`onedrive_filesystem.rs`). `conflictBehavior=fail` on the content PUT (`create_file`) works even for Personal, so `create_file` always attaches it without looking at this declaration (#2627) |
+| External open (#858) | `document_url(fs, path)` / `browser_url(fs, path)` — by default both are the item path itself (enough for SharePoint / OneDrive for Business). Only Personal OneDrive overrides both |
 
-### 2 provider の固有点と定義場所
+### Provider-specific points and where they are defined
 
-Graph 双子は provider を**メインファイル内に直接実装**しており、簡易REST 側の `provider.rs` に相当する
-ファイルは無い（このクラスタは非対称）。
+The Graph twin implements providers **directly inside the main file**, and there is no file corresponding to
+the simple REST side's `provider.rs` (this cluster is asymmetric).
 
-| provider | 定義場所 | 固有点 |
+| provider | Where defined | Specific points |
 |----------|---------|--------|
-| `OneDriveProvider` | `onedrive_filesystem.rs`（本体内 `impl GraphProvider`） | `/me/drive` ルート・3 系統のパス分解（Personal / Business / ポータル URL）・`1drv.ms` 共有リンク・`items/{id}` 正規化。`should_refresh_on_unauthorized` = `false`。種別（Personal/Business）を保持し、`supports_conflict_behavior` は Business のときだけ `true`。個人用は外部オープン URL を override し、CID（`GET /me/drive` から解決してキャッシュ）で `d.docs.live.net` の直リンクを組む（#858）。 |
-| `SharePointProvider` | `sharepoint_filesystem.rs`（本体内 `impl GraphProvider`）＋ `sharepoint_filesystem/sharing.rs`（パス解析・drive 解決・共有リンク） | 全操作前に **site → drive の解決**（追加状態＋非同期 I/O）を要し `resolve_context` に吸収。`drive_id_cache` を **provider 内状態**として保持。`/drives/{drive_id}` ルート・parentReference の `{driveId, id}`・ドライブ跨ぎ copy/move 禁止。`should_refresh_on_unauthorized` = `true`。 |
+| `OneDriveProvider` | `onedrive_filesystem.rs` (`impl GraphProvider` inside the main file) | The `/me/drive` root, three systems of path decomposition (Personal / Business / portal URL), `1drv.ms` sharing links, and `items/{id}` normalization. `should_refresh_on_unauthorized` = `false`. It holds the kind (Personal/Business), and `supports_conflict_behavior` is `true` only for Business. Personal overrides the external open URL and builds a direct link to `d.docs.live.net` with the CID (resolved from `GET /me/drive` and cached) (#858). |
+| `SharePointProvider` | `sharepoint_filesystem.rs` (`impl GraphProvider` inside the main file) + `sharepoint_filesystem/sharing.rs` (path parsing, drive resolution, sharing links) | Requires **site → drive resolution** (additional state + asynchronous I/O) before every operation, absorbed in `resolve_context`. Holds `drive_id_cache` as **state inside the provider**. The `/drives/{drive_id}` root, `{driveId, id}` in parentReference, and a ban on copy/move across drives. `should_refresh_on_unauthorized` = `true`. |
 
-型エイリアスは簡易REST と同様:
+The type aliases are the same as for simple REST:
 
 ```rust
 pub type OneDriveFileSystem = GraphFileSystem<OneDriveProvider>;
@@ -452,11 +437,11 @@ pub type SharePointFileSystem = GraphFileSystem<SharePointProvider>;
 
 ---
 
-## スキーム解決（#691）— `SchemeProvider` レジストリ
+## Scheme resolution (#691) — the `SchemeProvider` registry
 
-`src/application/navigator/scheme_provider.rs`。`VirtualPath` バリアント → `FileSystem` の解決を
-**登録制**にする（旧: `FileSystemRouter::resolve()` の巨大 match）。アーカイブの `ArchiveProvider` で
-実証済みの「`Vec<Arc<dyn _>>` + `supports()` で先頭一致ディスパッチ」を横展開したもの。
+`src/application/navigator/scheme_provider.rs`. It makes the resolution of a `VirtualPath` variant → `FileSystem` a
+**registry** (formerly the huge match in `FileSystemRouter::resolve()`). It is a lateral extension of the "`Vec<Arc<dyn _>>` + first-match dispatch by `supports()`" that was
+proven with the archive `ArchiveProvider`.
 
 ```rust
 pub(super) trait SchemeProvider: Send + Sync {
@@ -466,22 +451,22 @@ pub(super) trait SchemeProvider: Send + Sync {
 }
 ```
 
-`FileSystemRouter` は `build_scheme_providers` が構築したベクタを保持し、`resolve()` はそれを
-**先頭一致**で走査して最初に `supports` が真になった provider へ委ねるだけ。旧来の「各クラウド用
-フィールド追加・resolve への分岐追加」は撤廃済み。
+`FileSystemRouter` holds the vector that `build_scheme_providers` built, and `resolve()` just scans it
+by **first match** and hands over to the first provider whose `supports` becomes true. The former "add a field for each cloud and
+add a branch to resolve" has been abolished.
 
-### クラウドの遅延生成 — `CloudSchemeProvider`
+### Lazy creation of clouds — `CloudSchemeProvider`
 
-クラウド 7 インスタンス（SharePoint / Google Drive / Dropbox / Box / pCloud / OneDrive Personal / Business）は
-同型の解決「slot が未投入かつ認証済みなら `make_fs` で生成して set、最後に slot を返す」を、スロット
-get/set・FS 生成・エラー生成を**クロージャで注入**することで 1 実装に集約している。
+The seven cloud instances (SharePoint / Google Drive / Dropbox / Box / pCloud / OneDrive Personal / Business) have
+the same kind of resolution — "if the slot is not yet filled and it is authenticated, create it with `make_fs`, set it, and finally return the slot" — and it is consolidated into one implementation by **injecting through closures** the slot
+get/set, the FS creation, and the error creation.
 
 ```rust
-// build_scheme_providers 内の登録（Dropbox の例）
+// Registration inside build_scheme_providers (Dropbox as an example)
 Arc::new(CloudSchemeProvider {
     matches: Box::new(|p| matches!(p, VirtualPath::Dropbox { .. })),
     cloud_fs: cloud_fs.clone(),
-    auth_service: auth_services.get(ServiceType::Dropbox),  // AuthServices レジストリから引く
+    auth_service: auth_services.get(ServiceType::Dropbox),  // Looked up from the AuthServices registry
     get_slot: Box::new(|c| c.dropbox()),
     set_slot: Box::new(|c, fs| c.set_dropbox(fs)),
     make_fs: Box::new(|auth| Arc::new(DropboxFileSystem::new(auth))),
@@ -491,21 +476,21 @@ Arc::new(CloudSchemeProvider {
 }),
 ```
 
-OneDrive は同じ `VirtualPath::OneDrive` バリアントを URL（`is_personal_onedrive_url`）で Personal /
-Business に振り分ける 2 エントリを登録する。各クラウドの `AuthService` は `AuthServices` レジストリ
-から `ServiceType` で引く（旧: 6 個の `Option<Arc<AuthService>>` 引数）。
+OneDrive registers two entries that sort the same `VirtualPath::OneDrive` variant into Personal /
+Business by URL (`is_personal_onedrive_url`). Each cloud's `AuthService` is looked up from the `AuthServices` registry
+by `ServiceType` (formerly six `Option<Arc<AuthService>>` arguments).
 
-> 評価は先頭一致のため、任意の `Physical` を受けるキャッチオール `LocalSchemeProvider` は、`Physical`
-> を受けるものの中で末尾。直前に未対応スキームを止める `UnsupportedSchemeProvider`（#1302）が入り、
-> 後ろに `Search` / `TagQuery` だけに一致する `SearchSchemeProvider` / `TagQuerySchemeProvider` が積まれる
-> （`build_scheme_providers`）。疑似ルート（`onedrive-root://` 等の `://` 入り `Physical`）はそれより前で
-> 先取りされる。
+> Evaluation is first match, so `LocalSchemeProvider`, the catch-all that accepts any `Physical`, is last among
+> those that accept `Physical`. Immediately before it is `UnsupportedSchemeProvider` (#1302), which stops unsupported schemes, and
+> after it are stacked `SearchSchemeProvider` / `TagQuerySchemeProvider`, which match only `Search` / `TagQuery`
+> (`build_scheme_providers`). Pseudo roots (`Physical` containing `://`, such as `onedrive-root://`) are
+> taken earlier than that.
 
 ---
 
-## 認証（#687 / #688）
+## Authentication (#687 / #688)
 
-### `ServiceType` と `AuthConfig`（`src/domain/auth.rs`）
+### `ServiceType` and `AuthConfig` (`src/domain/auth.rs`)
 
 ```rust
 pub enum ServiceType {
@@ -513,121 +498,121 @@ pub enum ServiceType {
 }
 ```
 
-`AuthConfig`（`client_id` / `client_secret` / `tenant_id` / `scopes` / `service_type`）は
-サービスごとのファクトリで生成する: `from_sharepoint_config` / `from_onedrive_business_config` /
+`AuthConfig` (`client_id` / `client_secret` / `tenant_id` / `scopes` / `service_type`) is
+created by a per-service factory: `from_sharepoint_config` / `from_onedrive_business_config` /
 `from_microsoft_business_config` / `from_onedrive_personal_config` / `for_google_drive` / `for_box` /
-`from_dropbox_config` / `for_pcloud`。
-スコープは `*_SCOPES` 定数として定義する。
+`from_dropbox_config` / `for_pcloud`.
+Scopes are defined as `*_SCOPES` constants.
 
 > [!NOTE]
-> **OAuth クライアント種別の分岐**。`OAuthTokenProvider` は PKCE の有無・`client_secret` の有無を
-> サービスごとに切り替える。
+> **Branching by OAuth client type.** `OAuthTokenProvider` switches the presence of PKCE and the presence of `client_secret`
+> per service.
 >
-> | サービス | PKCE | client_secret | リダイレクト | 備考 |
+> | Service | PKCE | client_secret | Redirect | Notes |
 > | --- | --- | --- | --- | --- |
-> | SharePoint / OneDrive | あり | 不要 | `127.0.0.1:0`（任意ポート） | `DEFAULT_CLIENT_ID` ＋ PKCE のパブリッククライアント |
-> | Dropbox | あり | 不要 | `127.0.0.1:48484`（固定） | PKCE のパブリッククライアント。redirect 完全一致のため固定ポート |
-> | Google Drive | あり | **必須** | `127.0.0.1:0`（任意ポート） | デスクトップアプリ型で PKCE 併用でも secret 必須。BYO credentials |
-> | Box | **なし** | **必須** | `127.0.0.1:48485`（固定） | confidential client。PKCE 非対応で信頼を secret で担保。BYO credentials |
-> | pCloud | **なし**（トークンフロー） | **不要** | `127.0.0.1:48486`（固定） | 埋め込みの公開 `client_id` だけで動く。リフレッシュトークン無し |
+> | SharePoint / OneDrive | Yes | Not needed | `127.0.0.1:0` (any port) | A public client with `DEFAULT_CLIENT_ID` + PKCE |
+> | Dropbox | Yes | Not needed | `127.0.0.1:48484` (fixed) | A PKCE public client. Fixed port because the redirect must match exactly |
+> | Google Drive | Yes | **Required** | `127.0.0.1:0` (any port) | A desktop-app type where the secret is required even with PKCE. BYO credentials |
+> | Box | **No** | **Required** | `127.0.0.1:48485` (fixed) | A confidential client. No PKCE support, so trust is secured by the secret. BYO credentials |
+> | pCloud | **No** (token flow) | **Not needed** | `127.0.0.1:48486` (fixed) | Works with only the embedded public `client_id`. No refresh token |
 >
-> `is_ready()` は Google Drive / Box のみ `client_id` ＋ `client_secret` の両方を要求する。
-> BYO credentials 方式では公式 `client_secret` を同梱せず、各ユーザーが設定ダイアログから登録し
-> DPAPI で保護する。詳細は [`docs/dev/specs/filesystem/box.md`](../specs/filesystem/box.md) を参照。
+> `is_ready()` requires both `client_id` and `client_secret` only for Google Drive / Box.
+> With the BYO credentials approach, the official `client_secret` is not bundled; each user registers it from the settings dialog and
+> it is protected with DPAPI. For details, see [`docs/dev/specs/filesystem/box.md`](../specs/filesystem/box.md).
 >
-> **pCloud はトークン（implicit）フロー**という第 3 の形を取る。認可コードの交換（`oauth2_token`）が
-> `client_secret` 必須で PKCE も無いため、`response_type=token` で `client_id` だけで完結させる。
-> トークンは URL フラグメントで返るので、`127.0.0.1:48486` の受け口が中継ページでフラグメントを
-> `/cb` のクエリへ移して受け取り、`state` が一致しないトークンは受け取らない。リフレッシュトークンは無く、
-> 保存時の有効期限は 1 年の仮置き（失効は 2094 → `Unauthorized` → 再ログイン）。
-> 詳細は [`docs/dev/specs/filesystem/pcloud.md`](../specs/filesystem/pcloud.md) と
-> [`docs/dev/specs/auth/oauth.md`](../specs/auth/oauth.md)。
+> **pCloud takes a third form, the token (implicit) flow.** Exchanging the authorization code (`oauth2_token`) requires
+> `client_secret` and has no PKCE either, so it completes with only `client_id` using `response_type=token`.
+> The token comes back in the URL fragment, so the receiver at `127.0.0.1:48486` moves the fragment into the query of `/cb` with a relay page and receives it, and
+> a token whose `state` does not match is not accepted. There is no refresh token, and
+> the expiry at save time is a provisional one year (expiry is 2094 → `Unauthorized` → sign in again).
+> For details, see [`docs/dev/specs/filesystem/pcloud.md`](../specs/filesystem/pcloud.md) and
+> [`docs/dev/specs/auth/oauth.md`](../specs/auth/oauth.md).
 
-### `AuthServices` レジストリ（#688）— `src/application/auth_services.rs`
+### The `AuthServices` registry (#688) — `src/application/auth_services.rs`
 
-`ServiceType` をキーに各サービスの `AuthService` を保持する読み取り専用マップ
-（`HashMap<ServiceType, Arc<AuthService>>`）。全層（ルーター／ペイン／タブ／ナビゲーター／
-`WindowServices`）が単一の `Arc<AuthServices>` を共有するため、依存を 1 つ増やしても各層の
-コンストラクタを貫通修正する必要がない（旧: 6 個の `Option<Arc<AuthService>>` を全層でバケツリレー）。
+A read-only map that holds each service's `AuthService` keyed by `ServiceType`
+(`HashMap<ServiceType, Arc<AuthService>>`). All layers (router / pane / tab / navigator /
+`WindowServices`) share a single `Arc<AuthServices>`, so adding one more dependency does not require fixing the constructor of every layer all the way through
+(formerly six `Option<Arc<AuthService>>` were passed hand to hand through all layers).
 
-> SharePoint と OneDrive for Business は同一の Azure AD テナントで認証できるため、**単一の
-> `AuthService` インスタンスを 2 キー（`ServiceType::SharePoint` と `OneDriveBusiness`）へ共有登録**する。
+> SharePoint and OneDrive for Business can authenticate against the same Azure AD tenant, so **a single
+> `AuthService` instance is registered shared under two keys (`ServiceType::SharePoint` and `OneDriveBusiness`)**.
 
-`src/main.rs` で構築する:
+It is built in `src/main.rs`:
 
 ```rust
 let mut auth_services = AuthServices::new();
 auth_services.insert(ServiceType::SharePoint, ms_business_auth_service.clone());
-auth_services.insert(ServiceType::OneDriveBusiness, ms_business_auth_service); // 同一 Arc を共有
+auth_services.insert(ServiceType::OneDriveBusiness, ms_business_auth_service); // Share the same Arc
 auth_services.insert(ServiceType::OneDrivePersonal, odp_auth_service);
 auth_services.insert(ServiceType::GoogleDrive, gd_auth_service);
 auth_services.insert(ServiceType::Dropbox, db_auth_service);
 auth_services.insert(ServiceType::Box, box_auth_service);
 auth_services.insert(ServiceType::PCloud, pcloud_auth_service);
-// 以降 auth_services.get(ServiceType::X).try_restore_session() でセッション復元
+// From here on, restore the session with auth_services.get(ServiceType::X).try_restore_session()
 ```
 
-### 認証結果の通知（#687）
+### Notification of authentication results (#687)
 
-ログインフローは `AuthenticationOrchestrator::run_login(..., service: ServiceType)`
-（`command_handler/auth_orchestrator.rs`）が担う。結果は `ServiceType` をペイロードに内包した
-**4 バリアント**の `AppMessage`（`LoginSuccess` / `LoginError` / `TokenRefreshed` /
-`TokenRefreshFailed`）へ集約されており、単一の `WM_APP_DISPATCH` で搬送される（旧: サービスごとに
-個別の WM_APP メッセージ計 22 個へコピー展開していた）。
+The sign-in flow is handled by `AuthenticationOrchestrator::run_login(..., service: ServiceType)`
+(`command_handler/auth_orchestrator.rs`). The results are consolidated into **four variants** of `AppMessage`
+(`LoginSuccess` / `LoginError` / `TokenRefreshed` /
+`TokenRefreshFailed`) that carry the `ServiceType` in their payload, and are carried by the single `WM_APP_DISPATCH` (formerly they were copy-expanded into
+22 separate WM_APP messages in total, one per service).
 
 ---
 
-## 新プロバイダー追加ガイド
+## Guide to adding a new provider
 
-新しいクラウドサービスを追加する手順。まず**どちらのクラスタに属するか**を
-判断し、該当 trait を実装した **provider を 1 ファイル**書いてレジストリへ登録するのが中核で、残りは
-認証・VirtualPath・ツリー等の定型ステップ。
+The steps for adding a new cloud service. First decide **which cluster it belongs to**; the core is
+to write **one provider file** that implements the corresponding trait and register it in the registry, and the rest is the routine steps of
+authentication, VirtualPath, the tree, and so on.
 
-> **このガイドに乗らなかった実例**（乗る前提は「OAuth + ステートレス REST-JSON」）:
+> **Real examples that did not ride on this guide** (the premise for riding on it is "OAuth + stateless REST-JSON"):
 >
-> - **S3（#407）**: 認証が OAuth ではなく **リクエストごとの SigV4 署名**で、`CloudHttp` の
->   「1 操作 1 トークン」に乗らない。3 基盤のいずれにも乗せず `FileSystem` を直接実装した
->   （[`filesystem_requirements.md`](filesystem_requirements.md) の「S3 / S3 互換の写像」）。
-> - **WebDAV（#870）**: HTTP だが `PROPFIND` の XML マルチステータス／パスベース操作で、REST-JSON +
->   cursor ページングの `CloudProvider` と構造が合わない。3 基盤のいずれにも乗せず `FileSystem` を
->   直接実装した（[`filesystem_requirements.md`](filesystem_requirements.md#webdav870の写像)）。
-> - **Seafile（#2537）**: REST-JSON だが OAuth ではなく、ユーザー名＋パスワード（＋2 段階認証）から
->   API トークンを得る方式で、同じく直接実装した
->   （[`filesystem_requirements.md`](filesystem_requirements.md#seafile2537の写像)）。
-> - **iCloud Drive（#408・検討クローズ）**: サードパーティが使える**公開 API が存在しない**
->   （WebDAV / FTP は非公開、CloudKit は開発者自身のコンテナ限定、`icloud.com` の Web サービスは
->   リバースエンジニアリング品で Apple の変更で壊れる）。iCloud for Windows の同期フォルダー
->   （Cloud Files API の sync root）をローカル FS として扱う。自動検出は #1508。
+> - **S3 (#407)**: Authentication is not OAuth but **a SigV4 signature on every request**, which does not fit `CloudHttp`'s
+>   "one token per operation". It was not put on any of the three foundations, and `FileSystem` was implemented directly
+>   (the "S3 / S3-compatible mapping" in [`filesystem_requirements.md`](filesystem_requirements.md)).
+> - **WebDAV (#870)**: It is HTTP, but with `PROPFIND` XML multistatus and path-based operations, and the structure does not fit `CloudProvider`, which is REST-JSON +
+>   cursor paging. It was not put on any of the three foundations, and `FileSystem` was
+>   implemented directly ([`filesystem_requirements.md`](filesystem_requirements.md#webdav-870-mapping)).
+> - **Seafile (#2537)**: It is REST-JSON but not OAuth; it is a scheme that obtains an
+>   API token from username + password (+ two-step verification), and it too was implemented directly
+>   ([`filesystem_requirements.md`](filesystem_requirements.md#seafile-2537-mapping)).
+> - **iCloud Drive (#408, study closed)**: There is **no public API** that third parties can use
+>   (WebDAV / FTP are not public, CloudKit is limited to the developer's own container, and `icloud.com`'s web services
+>   are reverse-engineered and break whenever Apple changes them). The synced folder of iCloud for Windows
+>   (the sync root of the Cloud Files API) is treated as the local FS. Automatic detection is #1508.
 
-### Step 0: クラスタを判断する
+### Step 0: Decide the cluster
 
-| 判断軸 | 簡易REST クラスタ | Graph 双子 クラスタ |
+| Criterion | Simple REST cluster | Graph twin cluster |
 |--------|------------------|---------------------|
-| API | サービス固有の REST | Microsoft Graph (`graph.microsoft.com`) |
-| copy | 1 件 1 リクエストの件数ベース逐次 | **202 Accepted → monitor URL ポーリング**（`copy_item_async` のみ） |
-| move / delete | 1 件 1 リクエストの件数ベース逐次 | 逐次（move=PATCH の応答をその場で検証、delete=DELETE を 1 件ずつ実行）。monitor ポーリングは使わない |
-| 実装する trait | `CloudProvider` | `GraphProvider` |
-| 差し込む本体 | `RestCloudFileSystem<P>` | `GraphFileSystem<P>` |
+| API | Service-specific REST | Microsoft Graph (`graph.microsoft.com`) |
+| copy | Count-based sequential, one request per item | **202 Accepted → monitor URL polling** (`copy_item_async` only) |
+| move / delete | Count-based sequential, one request per item | Sequential (move = verify the PATCH response on the spot, delete = run DELETE one item at a time). Monitor polling is not used |
+| Trait to implement | `CloudProvider` | `GraphProvider` |
+| Body to plug into | `RestCloudFileSystem<P>` | `GraphFileSystem<P>` |
 
-Microsoft Graph 以外のサービスは、認証が OAuth でステートレスな REST-JSON なら**簡易REST クラスタ**
-（`CloudProvider`）で実装する（認証形態がこれと違うなら上の注記のとおり本ガイドの対象外）。
-以下は簡易REST を例に説明する（Graph 双子の場合は Step 1 で `GraphProvider` を実装し、provider は
-メインファイル内に置く）。
+A service other than Microsoft Graph is implemented in the **simple REST cluster**
+(`CloudProvider`) if its authentication is OAuth and it is stateless REST-JSON (if the authentication form differs from this, it is outside the scope of this guide, as the note above says).
+The following explains using simple REST as the example (for the Graph twin, implement `GraphProvider` in Step 1 and put the provider in
+the main file).
 
-### Step 1: provider を実装する（1 ファイル + サブモジュール）
+### Step 1: Implement the provider (1 file + submodules)
 
 ```text
 src/infrastructure/
-  my_service_filesystem.rs           # 型エイリアス + provider 構造体宣言 + モジュール宣言
+  my_service_filesystem.rs           # type alias + provider struct declaration + module declarations
   my_service_filesystem/
-    provider.rs                      # impl CloudProvider for MyServiceProvider（中核）
-    models.rs                        # レスポンスの JSON デシリアライズ構造体
-    reader.rs                        # ダウンロード（open_read。spawn_streaming_download を再利用）
-    writer.rs                        # アップロード（open_write。大容量は ChunkUploader を再利用）
-    tests.rs                         # provider 単体テスト
+    provider.rs                      # impl CloudProvider for MyServiceProvider (the core)
+    models.rs                        # JSON deserialization structs for responses
+    reader.rs                        # download (open_read; reuses spawn_streaming_download)
+    writer.rs                        # upload (open_write; reuses ChunkUploader for large files)
+    tests.rs                         # provider unit tests
 ```
 
-メインファイル:
+The main file:
 
 ```rust
 // src/infrastructure/my_service_filesystem.rs
@@ -643,187 +628,187 @@ mod tests;
 
 pub use provider::MyServiceProvider;
 
-/// 既存の呼び出し（`MyServiceFileSystem::new(auth)`）を維持するための型エイリアス。
+/// A type alias to keep existing calls (`MyServiceFileSystem::new(auth)`).
 pub type MyServiceFileSystem = RestCloudFileSystem<MyServiceProvider>;
 ```
 
-provider は [`CloudProvider`](#trait-cloudprovider) のデータ面・I/O 橋渡し・ポリシー hook を実装する。
-既定値は Dropbox 系（階層パス）なので、フラット id 系なら `requires_create_before_write` /
-`resolve_existing` / `resolve_virtual_path` / `is_same_item`（スキーム付きと裸 id が混在するため）を
-override する（Box / Google Drive の provider が実例）。`item_name` / `duplicate_parent` は既定実装の無い
-必須メソッドなので、階層パス系も含めて**必ず実装する**（階層パス系の Dropbox も自前で実装している）。
-`find_existing`（衝突検出）も既定を持たないので**必ず実装する**——実装しないと同一アカウント内 copy/move が既存を無確認で壊す（[衝突解決](#同一アカウント内-copymove-の衝突解決) 参照）。`src/infrastructure.rs` に `pub mod my_service_filesystem;`
-を追加する（本プロジェクトは `mod.rs` を使わない）。
+The provider implements the data side, the I/O bridge and the policy hooks of [`CloudProvider`](#trait-cloudprovider).
+The defaults are those of the Dropbox family (hierarchical paths), so for a flat-id system, override `requires_create_before_write` /
+`resolve_existing` / `resolve_virtual_path` / `is_same_item` (because scheme-prefixed and bare ids are mixed)
+(the Box / Google Drive providers are real examples). `item_name` / `duplicate_parent` are required methods with no default implementation,
+so **always implement them**, hierarchical-path systems included (Dropbox, a hierarchical-path system, implements them itself too).
+`find_existing` (conflict detection) also has no default, so **always implement it** — if you do not, copy/move within the same account breaks the existing item without confirmation (see [conflict resolution](#conflict-resolution-for-copymove-within-the-same-account)). Add `pub mod my_service_filesystem;` to `src/infrastructure.rs`
+(this project does not use `mod.rs`).
 
-### Step 2: `scheme_provider.rs` へ登録する
+### Step 2: Register it in `scheme_provider.rs`
 
-`build_scheme_providers` のクラウド節に [`CloudSchemeProvider`](#クラウドの遅延生成--cloudschemeprovider)
-を 1 つ追加する。`matches` で自バリアントを判定し、`get_slot`/`set_slot` は `CloudFileSystems` の
-スロット（下記 Step 5 で追加）、`make_fs` は `Arc::new(MyServiceFileSystem::new(auth))`
-（provider が共有状態を持つなら、Google Drive の `google_drive_filesystem(auth, export_formats)` のように
-構築関数を別に用意して、構築点すべてから同じものを渡す）。
+Add one [`CloudSchemeProvider`](#lazy-creation-of-clouds--cloudschemeprovider)
+to the cloud section of `build_scheme_providers`. `matches` decides its own variant, `get_slot`/`set_slot` are the slots of `CloudFileSystems`
+(added in Step 5 below), and `make_fs` is `Arc::new(MyServiceFileSystem::new(auth))`
+(if the provider holds shared state, prepare a separate construction function, like Google Drive's `google_drive_filesystem(auth, export_formats)`, and
+pass the same thing from every construction point).
 
-### Step 3: 設定構造体を追加する（`src/domain/config.rs`）
+### Step 3: Add the settings struct (`src/domain/config.rs`)
 
 ```rust
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct MyServiceConfig {
-    pub client_id: Option<String>,      // 公開識別子。config.toml に平文で保存
-    /// BYO credentials で必要なサービスのみ。DPAPI 保護のため config.toml へは
-    /// 書き出さず（`skip_serializing`）、旧 toml の平文は読み取り時のみ受け取り起動時に移行する。
+    pub client_id: Option<String>,      // Public identifier. Stored in plaintext in config.toml
+    /// Only for services that need BYO credentials. For DPAPI protection it is not
+    /// written out to config.toml (`skip_serializing`); plaintext in an old toml is accepted only when reading and migrated at startup.
     #[serde(skip_serializing, default)]
     pub client_secret: Option<String>,
     #[serde(default)]
-    pub enabled: Option<bool>,           // 左ペイン表示トグル（#639。未設定は無効）
+    pub enabled: Option<bool>,           // Left-pane display toggle (#639; unset means disabled)
 }
 
-// AppConfig に追加
+// Add to AppConfig
 pub struct AppConfig {
     // ...
     pub my_service: Option<MyServiceConfig>,
 }
 
 impl AppConfig {
-    /// 未設定は無効扱い（既定オフ）。
+    /// Unset is treated as disabled (off by default).
     pub fn my_service_enabled(&self) -> bool {
         self.my_service.as_ref().and_then(|c| c.enabled).unwrap_or(false)
     }
 }
 ```
 
-さらに、この `enabled` トグルを**設定ダイアログから操作できるよう UI を配線する**。
-`cloud_services()` は `enabled` でフィルターするため、UI 配線を怠ると新サービスは設定画面から有効化
-できず、ユーザーが手で `config.toml` を編集しない限りツリーにも一覧にも現れない。
+Furthermore, **wire up the UI so that this `enabled` toggle can be operated from the settings dialog**.
+`cloud_services()` filters by `enabled`, so if you neglect the UI wiring, the new service cannot be enabled from the settings screen,
+and it appears in neither the tree nor the list unless the user edits `config.toml` by hand.
 
-- **`src/presentation/dialogs/settings_dialog/category/panel_cloud.rs`** — サービス数が随所に固定で埋まっているため、
-  次をすべて新サービス分だけ拡張する:
-  - `ID_CHECK_*`（チェックボックスのコントロール ID）に定数を 1 つ追加
-  - `CloudPanel` 構造体（`HWND` のフィールドをサービスごとに持つ）にフィールドを 1 つ追加
-  - `create`（チェックボックス生成・`config.*_enabled()` での初期化）
-  - `SettingsPanel::write_to_config`（各 `*Config.enabled` を直接書く。`config.my_service` を
-    `unwrap_or_default()` で生成してから `enabled` を設定する）
-  - `ALL_IDS`（現状 `[i32; 6]`。フォント適用対象の ID 配列）
-  - `const ROW_Y: [i32; 5]`（各行の Y 座標。要素を 1 つ追加）
-  - `reposition()` 内の `ids` 配列（`ROW_Y` と zip して DPI 変更時に再配置する。ここを拡張しないと
-    新チェックボックスの配置・再配置がずれる）
-  チェックボックスのラベルはツリー表示名（`tree-my-service`。Step 6 で追加）を流用する。
-  `settings_dialog.rs` 側に `enabled` の適用処理は無い（パネルの `write_to_config` が書く）。
+- **`src/presentation/dialogs/settings_dialog/category/panel_cloud.rs`** — the number of services is hard-coded in various places, so
+  extend all of the following by one service:
+  - Add one constant to `ID_CHECK_*` (the control IDs of the checkboxes)
+  - Add one field to the `CloudPanel` struct (which has an `HWND` field per service)
+  - `create` (creating the checkbox and initializing it with `config.*_enabled()`)
+  - `SettingsPanel::write_to_config` (writes each `*Config.enabled` directly. Generate `config.my_service` with
+    `unwrap_or_default()` and then set `enabled`)
+  - `ALL_IDS` (currently `[i32; 6]`; the ID array to which the font is applied)
+  - `const ROW_Y: [i32; 5]` (the Y coordinate of each row. Add one element)
+  - The `ids` array inside `reposition()` (zipped with `ROW_Y` to reposition on a DPI change. If you do not extend it,
+    the placement and repositioning of the new checkbox go wrong)
+  The checkbox label reuses the tree display name (`tree-my-service`; added in Step 6).
+  `settings_dialog.rs` has no processing that applies `enabled` (the panel's `write_to_config` writes it).
 
-### Step 4: 認証を配線する
+### Step 4: Wire up authentication
 
-1. **`src/domain/auth.rs`** — `ServiceType` にバリアントを追加し、`AuthConfig::from_my_service_config`
-   ファクトリと `MY_SERVICE_SCOPES` 定数を定義する。BYO credentials なら `is_ready()` に分岐を足す。
-2. **`src/infrastructure/auth/dpapi_token_storage.rs`** — `STORAGE_KEY_MY_SERVICE` 定数を追加する
-   （**トークン**の永続化キー）。
-3. **`src/main.rs`** — `AuthConfig` → `AuthService` を生成し、`auth_services.insert(ServiceType::MyService, …)`
-   で `AuthServices` レジストリへ登録、`try_restore_session()` でセッション復元する。
+1. **`src/domain/auth.rs`** — add a variant to `ServiceType`, and define the `AuthConfig::from_my_service_config`
+   factory and the `MY_SERVICE_SCOPES` constant. For BYO credentials, add a branch to `is_ready()`.
+2. **`src/infrastructure/auth/dpapi_token_storage.rs`** — add the `STORAGE_KEY_MY_SERVICE` constant
+   (the persistence key for **tokens**).
+3. **`src/main.rs`** — create the `AuthService` from the `AuthConfig`, register it in the `AuthServices` registry with `auth_services.insert(ServiceType::MyService, …)`,
+   and restore the session with `try_restore_session()`.
 
 > [!IMPORTANT]
-> **BYO credentials（`client_secret` 必須）のサービスは、secret 専用の DPAPI 配線も要る**。
-> Step 2 の `STORAGE_KEY_*` は**トークン**用であり、`client_secret` はそれとは別に扱う。これを怠ると
-> secret を取得できないか、`config.toml` へ平文で書く退行になる。Google Drive / Box が実例:
+> **A service with BYO credentials (`client_secret` required) also needs DPAPI wiring dedicated to the secret.**
+> The `STORAGE_KEY_*` of Step 2 is for **tokens**, and `client_secret` is handled separately from it. If you neglect this,
+> either the secret cannot be obtained or it regresses to writing plaintext into `config.toml`. Google Drive / Box are real examples:
 >
-> - **`src/infrastructure/auth/dpapi_secret_store.rs`** — `SECRET_KEY_MY_SERVICE_CLIENT_SECRET` 定数と、
->   起動時に「DPAPI 優先・未保存なら旧 `config.toml` 平文 secret を DPAPI へ移行」する
->   `resolve_or_migrate_my_service_secret`（`resolve_or_migrate_google_drive_secret` に倣う）を追加。
-> - **`src/main.rs`** — 起動時に `resolve_or_migrate_*` で secret を解決し（移行が起きたら config を
->   再保存して toml の平文を除去）、`AuthConfig::for_my_service(client_id, secret)` を組む。
-> - **`src/presentation/dialogs/settings_dialog/category/panel_my_service.rs`** — `panel_box.rs` /
->   `panel_google_drive.rs` に倣った専用パネル（`client_id` と `client_secret` 入力欄。secret 欄は DPAPI
->   ストアの値で初期化）を新設する（`enabled` チェックボックスの `panel_cloud.rs` とは別）。
-> - **`src/presentation/dialogs/settings_dialog/category.rs`** — 上のパネルを `pub mod panel_my_service;`
->   で宣言し、`CATEGORIES` へ `parent: Some("cloud")` のエントリを 1 つ足す。**これを怠るとパネルは
->   コンパイルされるがツリーに現れず、設定画面から資格情報を入力できない**（詳細は
->   [`specs/operations/configuration.md` 3.1](../specs/operations/configuration.md#31-全体構成)）。
-> - 入力 secret の保存（`DpapiSecretStore` へ `save` / 空なら `clear`）は、この専用パネルの
->   `write_to_config` が行う（`panel_box.rs` / `panel_google_drive.rs` が実例）。`settings_dialog.rs` に
->   `DpapiSecretStore` の処理は無い。
-> - **実行中 `AuthService` への反映** — `src/presentation/windows/main_window/app_messages.rs` は表駆動で、
->   `byo_credentials_specs()` の配列に `ByoCredentialsSpec`（`service` / `client_id_from_config` /
->   `secret_key` / `make_config`）を 1 件足す（戻り値 `[ByoCredentialsSpec; N]` の配列長も更新する）。
->   設定適用後、`apply_byo_credentials` が `client_id` と DPAPI の secret を読み直して
->   `auth.update_config(...)` を呼び、再起動なしで新しい資格情報を反映する（Google Drive / Box が実例）。
+> - **`src/infrastructure/auth/dpapi_secret_store.rs`** — add the `SECRET_KEY_MY_SERVICE_CLIENT_SECRET` constant, and
+>   `resolve_or_migrate_my_service_secret`, which at startup "prefers DPAPI, and if nothing is stored migrates the old plaintext secret in `config.toml` to DPAPI"
+>   (modeled on `resolve_or_migrate_google_drive_secret`).
+> - **`src/main.rs`** — at startup, resolve the secret with `resolve_or_migrate_*` (if a migration occurred, resave the config to
+>   remove the plaintext in the toml), and assemble `AuthConfig::for_my_service(client_id, secret)`.
+> - **`src/presentation/dialogs/settings_dialog/category/panel_my_service.rs`** — create a dedicated panel modeled on `panel_box.rs` /
+>   `panel_google_drive.rs` (input fields for `client_id` and `client_secret`; the secret field is initialized from the DPAPI
+>   store value) (separate from `panel_cloud.rs` with its `enabled` checkboxes).
+> - **`src/presentation/dialogs/settings_dialog/category.rs`** — declare the panel above with `pub mod panel_my_service;`
+>   and add one entry with `parent: Some("cloud")` to `CATEGORIES`. **If you neglect this, the panel
+>   is compiled but does not appear in the tree, and credentials cannot be entered from the settings screen** (for details, see
+>   [`specs/operations/configuration.md` 3.1](../specs/operations/configuration.md) (the section on the overall structure)).
+> - Saving the entered secret (`save` to `DpapiSecretStore`, or `clear` if empty) is done by this dedicated panel's
+>   `write_to_config` (`panel_box.rs` / `panel_google_drive.rs` are real examples). `settings_dialog.rs` has no
+>   `DpapiSecretStore` processing.
+> - **Reflecting it in the running `AuthService`** — `src/presentation/windows/main_window/app_messages.rs` is table-driven, and
+>   you add one `ByoCredentialsSpec` (`service` / `client_id_from_config` /
+>   `secret_key` / `make_config`) to the array of `byo_credentials_specs()` (also update the array length in the return value `[ByoCredentialsSpec; N]`).
+>   After the settings are applied, `apply_byo_credentials` rereads `client_id` and the DPAPI secret and
+>   calls `auth.update_config(...)`, reflecting the new credentials without a restart (Google Drive / Box are real examples).
 
-### Step 5: VirtualPath を追加する
+### Step 5: Add the VirtualPath
 
-1. **`src/domain/virtual_path.rs`** — バリアントと `is_my_service()` を追加する。パス表現は
-   **URL ベース**（SharePoint/OneDrive/Dropbox 方式、`url: String`）か **ID チェーン**
-   （Google Drive/Box 方式、`segments: Vec<(String, String)>`）を選ぶ（[パス形式の設計指針](#パス形式の設計指針)）。
-   判別子 `is_cloud` / `is_connection` / `service_type` / `is_id_based` は `_ =>` を使わない網羅 `match`
-   なので、新バリアントには**全部に腕が要る**（足し忘れるとコンパイルエラーになる）。
-2. **`src/domain/virtual_path/display.rs`** — `to_canonical_url()`（永続化用の一意 URL）と
-   `address_bar_path()`（人間が読める形式）に case を追加する。
-3. **`src/domain/virtual_path/parser.rs`** — `from_string` にスキーム分岐を追加し、永続化文字列から
-   バリアントを復元できるようにする（登録フォルダー・履歴の復元に必須）。
-4. **`src/application/navigator/cloud_file_systems.rs`** — 遅延生成 FS のスロットを追加する（Step 2 の
-   `get_slot`/`set_slot` が参照する）。3 か所に足す: `Slots` のフィールド、`cloud_slot_accessors!` の 1 行
-   （`my_service()` / `set_my_service()` を生成する）、`fs_for_service` の `match` 腕（`ServiceType` の
-   網羅 `match`）。
+1. **`src/domain/virtual_path.rs`** — add a variant and `is_my_service()`. For the path representation, choose
+   **URL-based** (the SharePoint/OneDrive/Dropbox approach, `url: String`) or an **ID chain**
+   (the Google Drive/Box approach, `segments: Vec<(String, String)>`) ([Path format design guidelines](#path-format-design-guidelines)).
+   The discriminators `is_cloud` / `is_connection` / `service_type` / `is_id_based` are exhaustive `match`es that do not use `_ =>`,
+   so a new variant **needs an arm in all of them** (forgetting one is a compile error).
+2. **`src/domain/virtual_path/display.rs`** — add a case to `to_canonical_url()` (the unique URL for persistence) and
+   `address_bar_path()` (the human-readable form).
+3. **`src/domain/virtual_path/parser.rs`** — add a scheme branch to `from_string` so that the
+   variant can be restored from a persisted string (essential for restoring bookmarks and history).
+4. **`src/application/navigator/cloud_file_systems.rs`** — add the slot for the lazily created FS (referenced by the
+   `get_slot`/`set_slot` of Step 2). Add to three places: the field of `Slots`, one line of `cloud_slot_accessors!`
+   (which generates `my_service()` / `set_my_service()`), and the `match` arm of `fs_for_service` (an
+   exhaustive `match` on `ServiceType`).
 
-### Step 6: ツリー／一覧に出す（`scheme_registry.rs` 統合レジストリ #777）
+### Step 6: Show it in the tree and list (`scheme_registry.rs`, the unified registry #777)
 
-`src/application/navigator/scheme_registry.rs` の `scheme_descriptors()` に `SchemeDescriptor` を 1 件
-足すだけで、ツリーのクラウドセクション子・`cloud://` の合成リスティング・一覧アイコン適用・有効判定が
-すべて揃う。射影ビュー `cloud_services()`（旧 `CloudServiceSpec` 単一ソース #656）はこのテーブルから
-自動的に導出されるため、直接 `CloudServiceSpec` を書き足すのではなく統合テーブルへ記述子を足す。
+Just adding one `SchemeDescriptor` to `scheme_descriptors()` in `src/application/navigator/scheme_registry.rs` completes
+the cloud section children in the tree, the synthetic listing of `cloud://`, the application of list icons, and the enabled check.
+The projection view `cloud_services()` (formerly the `CloudServiceSpec` single source, #656) is derived automatically from this table, so
+rather than adding a `CloudServiceSpec` directly, add a descriptor to the unified table.
 
 ```rust
-// src/application/navigator/scheme_registry.rs の scheme_descriptors() クラウド節へ 1 件追加
+// Add one entry to the cloud section of scheme_descriptors() in src/application/navigator/scheme_registry.rs
 SchemeDescriptor {
     root_path: "myservice://root",
     display_name: || crate::fl!("tree-my-service"),
     kind: SchemeKind::Cloud,
-    service_type: Some(ServiceType::MyService), // Step 4 で追加するバリアント
-    svg_res_id: Some(118),                      // resources.rc の ID（下記 Step 8。107-117 は使用済み）
-    root_vpath: Some(|| VirtualPath::MyService { /* ルートの正規形 */ }),
-    enabled: Some(AppConfig::my_service_enabled), // Step 3 のトグル
-    make_fs: None,                              // クラウドは None（疑似 FS ファクトリはセクションのみ）
-    // ─── ケイパビリティ列（消費側の分岐がここを引く）───
+    service_type: Some(ServiceType::MyService), // The variant added in Step 4
+    svg_res_id: Some(118),                      // The ID in resources.rc (Step 8 below; 107-117 are already used)
+    root_vpath: Some(|| VirtualPath::MyService { /* the canonical form of the root */ }),
+    enabled: Some(AppConfig::my_service_enabled), // The toggle from Step 3
+    make_fs: None,                              // None for clouds (pseudo FS factories are for sections only)
+    // ─── Capability columns (the branches on the consuming side look these up) ───
     is_cloud: true,
     is_section: false,
-    id_based: false,       // ID チェーン方式（Google Drive / Box 方式）なら true
-    requires_login: true,  // クラウドは全て要ログイン
+    id_based: false,       // true for the ID chain approach (the Google Drive / Box approach)
+    requires_login: true,  // All clouds require sign-in
 },
 ```
 
-**同じファイルのテストも更新する**（記述子を足すと赤になる／赤にならず古い期待が残る）:
+**Also update the tests in the same file** (adding a descriptor turns them red / or they do not turn red and stale expectations remain):
 
-- `test_cloud_services_are_five_in_order` — `cloud_services()` のルートパスを件数と順序で固定している。
-  新サービスのルートパスを足す。
-- `test_service_display_label_covers_all_service_types` — 全 `ServiceType` が表示ラベルを引けることの確認。
-  `all` 配列と網羅 `match` に新バリアントを足す。
-- `test_id_based_only_gdrive_and_box` — `id_based` の記述子がフラット id 系の 2 つだけであることを固定している。
-  新サービスが ID チェーン方式（`id_based: true`）なら期待値に足す。
+- `test_cloud_services_are_five_in_order` — pins the root paths of `cloud_services()` by count and order.
+  Add the new service's root path.
+- `test_service_display_label_covers_all_service_types` — confirms that every `ServiceType` can look up a display label.
+  Add the new variant to the `all` array and the exhaustive `match`.
+- `test_id_based_only_gdrive_and_box` — pins that the descriptors with `id_based` are only the two flat-id systems.
+  If the new service uses the ID chain approach (`id_based: true`), add it to the expected value.
 
-`main_window_initializer.rs` の `build_tree_roots` はこの記述子から導出した `cloud_services()` を
-単一ソースとして読むため、ツリーノードを手書きで追加する必要はない。新しい**セクション見出し**そのものを
-増やす場合は、同じ `scheme_descriptors()` に `kind: SchemeKind::Section` の記述子（疑似 FS ファクトリを
-`make_fs: Some(...)` で与え、`svg_res_id` / `root_vpath` / `enabled` は `None`）を追加する（通常のサービス
-追加では不要）。直近の実例は「WSL」セクション（#658）で、記述子のほかに必要だったのは
-`icon_helper::section_header_icon` の見出しアイコン・`build_tree_roots` の子ノード投入・
-`display.rs` の英語フォールバック名・i18n キーの 4 点だけ（ルート解決・ツリー展開・折りたたみ永続化・
-一括適用の除外はレジストリ駆動なので無変更）。
+`build_tree_roots` in `main_window_initializer.rs` reads `cloud_services()`, derived from these descriptors, as the
+single source, so there is no need to add tree nodes by hand. To add a new **section heading** itself,
+add to the same `scheme_descriptors()` a descriptor with `kind: SchemeKind::Section` (give the pseudo FS factory with
+`make_fs: Some(...)`, and `None` for `svg_res_id` / `root_vpath` / `enabled`) (not needed for ordinary service
+addition). The most recent real example is the "WSL" section (#658), and apart from the descriptor, only four things were needed: the heading icon in
+`icon_helper::section_header_icon`, the child-node injection in `build_tree_roots`, the English fallback name in
+`display.rs`, and the i18n key (root resolution, tree expansion, collapse persistence, and exclusion from
+bulk application are registry-driven, so unchanged).
 
-### Step 7: ログイン / ログアウトのコマンドハンドラー
+### Step 7: Sign-in / sign-out command handlers
 
-1. **`src/presentation/components/menu.rs`** — `define_menu_ids!` ブロック内に
-   `IDM_NET_MYSERVICE_LOGIN` / `…_LOGOUT` を定義する（**値は書かない**。マクロが宣言順に
-   採番する。#1158）。
-2. **`src/presentation/command_handler/network.rs`** — ハンドラーを追加し、
-   `state.services.auth_services.get(ServiceType::MyService)` で `AuthService` を引いて
-   `AuthenticationOrchestrator::run_login(…, ServiceType::MyService)` を呼ぶ（既存サービスの
-   `handle_*_login` / `handle_*_logout` が実例）。
-3. **`src/presentation/components/cloud_status_icons.rs`** — ステータスバーのアイコンと接続状態
-   チェックに新サービスを追加する。
+1. **`src/presentation/components/menu.rs`** — define
+   `IDM_NET_MYSERVICE_LOGIN` / `…_LOGOUT` inside the `define_menu_ids!` block (**do not write the values**; the macro
+   numbers them in declaration order. #1158).
+2. **`src/presentation/command_handler/network.rs`** — add a handler, look up the `AuthService` with
+   `state.services.auth_services.get(ServiceType::MyService)`, and call
+   `AuthenticationOrchestrator::run_login(…, ServiceType::MyService)` (the existing services'
+   `handle_*_login` / `handle_*_logout` are real examples).
+3. **`src/presentation/components/cloud_status_icons.rs`** — add the new service to the status bar icon and the connection state
+   check.
 
-### Step 8: i18n とアイコンリソース
+### Step 8: i18n and icon resources
 
-1. **`assets/i18n/ja/nextfiler.ftl` / `en/nextfiler.ftl`** — `tree-my-service` / `menu-my-service-login` /
-   `menu-my-service-logout` / `error-my-service` / `status-my-service-*` を追加する。
-2. **`assets/icons/my_service.svg`** を配置し、**`resources.rc`** に登録する（クラウドロゴは 107〜 の
-   連番。現在 107=SharePoint / 108=OneDrive / 109=Google Drive / 110=Microsoft 365 / 111=Dropbox /
-   112=Box / 113=cloud / 114=pin / 115=linux / 116=tag / 117=cloud_sync / 118=pCloud を使用済み。空き番号は
-   `resources.rc` を読んで確かめること）:
+1. **`assets/i18n/ja/nextfiler.ftl` / `en/nextfiler.ftl`** — add `tree-my-service` / `menu-my-service-login` /
+   `menu-my-service-logout` / `error-my-service` / `status-my-service-*`.
+2. Place **`assets/icons/my_service.svg`** and register it in **`resources.rc`** (cloud logos are
+   numbered consecutively from 107. Currently 107=SharePoint / 108=OneDrive / 109=Google Drive / 110=Microsoft 365 / 111=Dropbox /
+   112=Box / 113=cloud / 114=pin / 115=linux / 116=tag / 117=cloud_sync / 118=pCloud are used. Check the free numbers by
+   reading `resources.rc`):
 
 ```rc
 119 RCDATA "assets/icons/my_service.svg"
@@ -831,106 +816,105 @@ SchemeDescriptor {
 
 ---
 
-## 変更箇所チェックリスト
+## Checklist of what to change
 
-| Step | ファイル | 変更内容 |
+| Step | File | Change |
 |------|---------|---------|
-| 1 | `src/infrastructure/my_service_filesystem.rs` + `my_service_filesystem/` | 型エイリアス + `provider.rs`（`CloudProvider` または `GraphProvider` 実装）+ models/reader/writer |
-| 1 | `src/infrastructure.rs` | `pub mod my_service_filesystem;` を追加 |
-| 2 | `src/application/navigator/scheme_provider.rs` | `build_scheme_providers` に `CloudSchemeProvider` を 1 件追加 |
-| 3 | `src/domain/config.rs` | `MyServiceConfig`（`client_secret` に `#[serde(skip_serializing, default)]`・`enabled` 含む）+ `AppConfig` フィールド + `my_service_enabled()` |
-| 3 | `src/presentation/dialogs/settings_dialog/category/panel_cloud.rs` | `ID_CHECK_*` / `CloudPanel` のフィールド / `create` / `write_to_config` / `ALL_IDS` / `ROW_Y` / `reposition()` の `ids` 配列を新サービス分拡張（有効トグルの UI。適用は `write_to_config` が `*Config.enabled` を直接書く） |
-| 4 | `src/domain/auth.rs` | `ServiceType` バリアント + `from_my_service_config`（BYO なら `for_my_service`）+ `*_SCOPES`（BYO なら `is_ready()`） |
-| 4 | `src/infrastructure/auth/dpapi_token_storage.rs` | `STORAGE_KEY_MY_SERVICE`（トークン用） |
-| 4 | `src/main.rs` | `AuthService` 生成 + `auth_services.insert(ServiceType::…)` + `try_restore_session()`（BYO なら secret の `resolve_or_migrate_*` も） |
-| 4（BYO のみ） | `src/infrastructure/auth/dpapi_secret_store.rs` | `SECRET_KEY_MY_SERVICE_CLIENT_SECRET` + `resolve_or_migrate_my_service_secret` |
-| 4（BYO のみ） | `src/presentation/dialogs/settings_dialog/category/panel_my_service.rs` | 専用資格情報パネル（`client_id`/`client_secret`。secret は DPAPI ストアで初期化し、`write_to_config` で `save`／空なら `clear`） |
-| 4（BYO のみ） | `src/presentation/dialogs/settings_dialog/category.rs` | 上のパネルの `pub mod` 宣言 + `CATEGORIES` へ `parent: Some("cloud")` のエントリを 1 件（**無いとツリーに現れない**） |
-| 4（BYO のみ） | `src/presentation/windows/main_window/app_messages.rs` | `byo_credentials_specs()` に `ByoCredentialsSpec` を 1 件追加（配列長も更新）。`apply_byo_credentials` が設定適用後に `auth.update_config(for_my_service(...))` で実行中反映 |
-| 5 | `src/domain/virtual_path.rs` | バリアント + `is_my_service()` + 網羅 `match` の判別子（`is_cloud` / `is_connection` / `service_type` / `is_id_based`）の腕 |
-| 5 | `src/domain/virtual_path/display.rs` | `to_canonical_url()` / `address_bar_path()` に case |
-| 5 | `src/domain/virtual_path/parser.rs` | `from_string` にスキーム分岐 |
-| 5 | `src/application/navigator/cloud_file_systems.rs` | 遅延生成 FS のスロット get/set（`Slots` のフィールド・`cloud_slot_accessors!` の 1 行・`fs_for_service` の `match` 腕の 3 か所） |
-| 6 | `src/application/navigator/scheme_registry.rs` | `scheme_descriptors()` に `SchemeDescriptor` を 1 件追加（ケイパビリティ列 `is_cloud`/`is_section`/`id_based`/`requires_login` 含む）+ 同ファイルのテスト（`test_cloud_services_are_five_in_order` / `test_service_display_label_covers_all_service_types` / `test_id_based_only_gdrive_and_box`）を更新 |
-| 7 | `src/presentation/components/menu.rs` | ログイン/ログアウトのメニュー ID |
-| 7 | `src/presentation/command_handler/network.rs` | ログイン/ログアウトハンドラー（`run_login` へ委譲） |
-| 7 | `src/presentation/components/cloud_status_icons.rs` | ステータスバーのアイコン/接続状態 |
-| 8 | `assets/i18n/ja/nextfiler.ftl`, `en/nextfiler.ftl` | i18n 文字列 |
-| 8 | `assets/icons/`, `resources.rc` | SVG アイコンとリソース ID |
+| 1 | `src/infrastructure/my_service_filesystem.rs` + `my_service_filesystem/` | Type alias + `provider.rs` (a `CloudProvider` or `GraphProvider` implementation) + models/reader/writer |
+| 1 | `src/infrastructure.rs` | Add `pub mod my_service_filesystem;` |
+| 2 | `src/application/navigator/scheme_provider.rs` | Add one `CloudSchemeProvider` to `build_scheme_providers` |
+| 3 | `src/domain/config.rs` | `MyServiceConfig` (`#[serde(skip_serializing, default)]` on `client_secret`, including `enabled`) + an `AppConfig` field + `my_service_enabled()` |
+| 3 | `src/presentation/dialogs/settings_dialog/category/panel_cloud.rs` | Extend `ID_CHECK_*` / the `CloudPanel` field / `create` / `write_to_config` / `ALL_IDS` / `ROW_Y` / the `ids` array of `reposition()` by one service (the UI of the enable toggle. It is applied by `write_to_config` writing `*Config.enabled` directly) |
+| 4 | `src/domain/auth.rs` | A `ServiceType` variant + `from_my_service_config` (`for_my_service` for BYO) + `*_SCOPES` (`is_ready()` for BYO) |
+| 4 | `src/infrastructure/auth/dpapi_token_storage.rs` | `STORAGE_KEY_MY_SERVICE` (for tokens) |
+| 4 | `src/main.rs` | Create the `AuthService` + `auth_services.insert(ServiceType::…)` + `try_restore_session()` (and `resolve_or_migrate_*` for the secret if BYO) |
+| 4 (BYO only) | `src/infrastructure/auth/dpapi_secret_store.rs` | `SECRET_KEY_MY_SERVICE_CLIENT_SECRET` + `resolve_or_migrate_my_service_secret` |
+| 4 (BYO only) | `src/presentation/dialogs/settings_dialog/category/panel_my_service.rs` | A dedicated credentials panel (`client_id`/`client_secret`. The secret is initialized from the DPAPI store, and `write_to_config` does `save`, or `clear` if empty) |
+| 4 (BYO only) | `src/presentation/dialogs/settings_dialog/category.rs` | The `pub mod` declaration of the panel above + one entry with `parent: Some("cloud")` in `CATEGORIES` (**it does not appear in the tree without it**) |
+| 4 (BYO only) | `src/presentation/windows/main_window/app_messages.rs` | Add one `ByoCredentialsSpec` to `byo_credentials_specs()` (also update the array length). After the settings are applied, `apply_byo_credentials` reflects it in the running service with `auth.update_config(for_my_service(...))` |
+| 5 | `src/domain/virtual_path.rs` | A variant + `is_my_service()` + arms of the discriminators of the exhaustive `match` (`is_cloud` / `is_connection` / `service_type` / `is_id_based`) |
+| 5 | `src/domain/virtual_path/display.rs` | Cases in `to_canonical_url()` / `address_bar_path()` |
+| 5 | `src/domain/virtual_path/parser.rs` | A scheme branch in `from_string` |
+| 5 | `src/application/navigator/cloud_file_systems.rs` | The get/set of the slot for the lazily created FS (three places: the field of `Slots`, one line of `cloud_slot_accessors!`, and the `match` arm of `fs_for_service`) |
+| 6 | `src/application/navigator/scheme_registry.rs` | Add one `SchemeDescriptor` to `scheme_descriptors()` (including the capability columns `is_cloud`/`is_section`/`id_based`/`requires_login`) + update the tests in the same file (`test_cloud_services_are_five_in_order` / `test_service_display_label_covers_all_service_types` / `test_id_based_only_gdrive_and_box`) |
+| 7 | `src/presentation/components/menu.rs` | Menu IDs for sign-in/sign-out |
+| 7 | `src/presentation/command_handler/network.rs` | Sign-in/sign-out handlers (delegating to `run_login`) |
+| 7 | `src/presentation/components/cloud_status_icons.rs` | Status bar icon/connection state |
+| 8 | `assets/i18n/ja/nextfiler.ftl`, `en/nextfiler.ftl` | i18n strings |
+| 8 | `assets/icons/`, `resources.rc` | SVG icon and resource ID |
 
 ---
 
-## パス形式の設計指針
+## Path format design guidelines
 
-### `to_canonical_url()` と `address_bar_path()` の役割
+### The roles of `to_canonical_url()` and `address_bar_path()`
 
-| メソッド | 用途 | 形式 |
+| Method | Purpose | Format |
 |---------|------|------|
-| `to_canonical_url()` | 履歴保存、登録フォルダー、内部比較 | `scheme://path` 形式の一意な正規 URL |
-| `address_bar_path()` | アドレスバー、ユーザー向け表示 | 人間が読める形式 |
+| `to_canonical_url()` | History storage, bookmarks, internal comparison | A unique canonical URL of the form `scheme://path` |
+| `address_bar_path()` | The address bar, display to the user | A human-readable form |
 
-`to_canonical_url()` の形式はパース可能で一意でなければならないが、ユーザーが直接目にする必要はない。
-`address_bar_path()` は必ず人間が読める形式にする（`gdrive://id:Name/…` のような形式をアドレスバーに
-出すとユーザーが混乱する）。
+The format of `to_canonical_url()` must be parseable and unique, but the user does not need to see it directly.
+`address_bar_path()` must always be in a human-readable form (showing a form such as `gdrive://id:Name/…` in the address bar
+confuses the user).
 
-### URL ベース vs. ID チェーン方式
+### URL-based vs. ID chain
 
-| 方式 | 採用サービス | 特徴 |
+| Approach | Services that adopt it | Characteristics |
 |------|------------|------|
-| URL ベース | SharePoint, OneDrive, Dropbox | API の URL がそのままパスになるため直感的。パーセントエンコードの扱いに注意。 |
-| ID チェーン | Google Drive, Box, pCloud | `(item_id, display_name)` のペアをルートから順に保持。ID ベースなのでリネームに強く、表示名を別途保持できる。pCloud は **id が種別の接頭辞込み**（フォルダー `d<folderid>`・ファイル `f<fileid>`、ルート `d0`）で、id だけで file/folder が判る（[pCloud 仕様](../specs/filesystem/pcloud.md#2-virtualpathpcloud)）。 |
+| URL-based | SharePoint, OneDrive, Dropbox | The API URL is the path as it is, so it is intuitive. Be careful with percent-encoding. |
+| ID chain | Google Drive, Box, pCloud | Holds pairs of `(item_id, display_name)` in order from the root. Being ID-based, it is robust against renames, and the display name can be held separately. In pCloud the **id includes the kind prefix** (folder `d<folderid>`, file `f<fileid>`, root `d0`), so the id alone tells file from folder ([pCloud specification](../specs/filesystem/pcloud.md#2-virtualpathpcloud)). |
 
-Google Drive は `id:encodedName` の形式でルートからのチェーンを `gdrive://` スキームで表現する:
-
-```text
-内部 (to_canonical_url): gdrive://root:Google%20Drive/abc123:%E3%83%95%E3%82%A9%E3%83%AB%E3%83%80%E3%83%BC1
-表示 (address_bar_path): Google Drive/フォルダー1
-```
-
-SharePoint は API の URL をそのまま使用する:
+Google Drive expresses the chain from the root in the `id:encodedName` form with the `gdrive://` scheme:
 
 ```text
-内部 (to_canonical_url): https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Reports
-表示 (address_bar_path): https://contoso.sharepoint.com/sites/Team/Shared Documents/Reports
+Internal (to_canonical_url): gdrive://root:Google%20Drive/abc123:Caf%C3%A9%201
+Display (address_bar_path):  Google Drive/Café 1
 ```
 
-ローカル（`file://`）/ アーカイブ（`archive://`）/ シェル（`shell://`）も同様に、正規 URL は
-`scheme://` 形式、`address_bar_path()` はネイティブ表記（`C:\...` 等）を返す。
+SharePoint uses the API URL as it is:
 
-### 登録フォルダーと履歴の保存形式
+```text
+Internal (to_canonical_url): https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Reports
+Display (address_bar_path):  https://contoso.sharepoint.com/sites/Team/Shared Documents/Reports
+```
 
-登録フォルダー（`src/domain/config.rs`）と履歴（`src/application/history_manager.rs`）は
-`to_canonical_url()` の形式で文字列として保存される。起動時に `VirtualPath` へ復元するパーサーが
-`src/domain/virtual_path/parser.rs` にある。新しい `VirtualPath` バリアントを追加したら、このパーサーにも
-case を追加すること。
+Local (`file://`) / archive (`archive://`) / shell (`shell://`) are likewise: the canonical URL is in
+the `scheme://` form, and `address_bar_path()` returns the native notation (`C:\...`, etc.).
+
+### Storage format of bookmarks and history
+
+Bookmarks (`src/domain/config.rs`) and history (`src/application/history_manager.rs`) are
+stored as strings in the form of `to_canonical_url()`. The parser that restores them to `VirtualPath` at startup is in
+`src/domain/virtual_path/parser.rs`. When you add a new `VirtualPath` variant, also add a
+case to this parser.
 
 ---
 
-## 前例
+## Precedents
 
-新プロバイダー実装時に参照するとよい既存コード:
+Existing code worth referring to when implementing a new provider:
 
-| 前例 | 位置 | 何の実例か |
+| Precedent | Location | What it is an example of |
 |------|------|-----------|
-| `RestCloudFileSystem<P>` / `CloudProvider` | `infrastructure/rest_cloud_filesystem.rs` | 簡易REST クラスタの汎用本体と trait |
-| `GraphFileSystem<P>` / `GraphProvider` | `infrastructure/graph_filesystem.rs` | Graph 双子クラスタの汎用本体と trait |
-| `DropboxProvider` / `BoxProvider` / `GoogleDriveProvider` / `PCloudProvider` | 各 `*_filesystem/provider.rs` | 階層パス系 / フラット id 系の provider 実装 |
-| `oauth_token_provider.rs` | `infrastructure/auth/` | PKCE・client_secret・リダイレクトのサービス別分岐 |
-| `chunk_uploader.rs` | `infrastructure/` | 大容量アップロードの `ChunkUploadStrategy` 実装（Graph/GDrive/Box） |
-| `SchemeDescriptor` / `scheme_descriptors()` | `application/navigator/scheme_registry.rs` | セクション見出し＋クラウドの統合単一ソース定義（ツリー/一覧/有効判定/アイコン/ケイパビリティ） |
-| `CloudSchemeProvider` | `application/navigator/scheme_provider.rs` | 遅延生成クラウド FS のレジストリ登録 |
+| `RestCloudFileSystem<P>` / `CloudProvider` | `infrastructure/rest_cloud_filesystem.rs` | The generic body and trait of the simple REST cluster |
+| `GraphFileSystem<P>` / `GraphProvider` | `infrastructure/graph_filesystem.rs` | The generic body and trait of the Graph twin cluster |
+| `DropboxProvider` / `BoxProvider` / `GoogleDriveProvider` / `PCloudProvider` | each `*_filesystem/provider.rs` | Provider implementations for hierarchical-path systems / flat-id systems |
+| `oauth_token_provider.rs` | `infrastructure/auth/` | Per-service branching of PKCE, client_secret and redirect |
+| `chunk_uploader.rs` | `infrastructure/` | `ChunkUploadStrategy` implementations for large uploads (Graph/GDrive/Box) |
+| `SchemeDescriptor` / `scheme_descriptors()` | `application/navigator/scheme_registry.rs` | The unified single-source definition of section headings + clouds (tree/list/enabled check/icon/capabilities) |
+| `CloudSchemeProvider` | `application/navigator/scheme_provider.rs` | Registry registration of lazily created cloud FSes |
 
 ---
 
-## 検証手順
+## Verification steps
 
-1. `cargo check` — コンパイルエラーがないことを確認する。
-2. `cargo clippy --all-targets -- -D warnings` — テストコードも含めて警告がないことを確認する。
-3. `cargo test` — provider 単体テスト（`*_filesystem/tests.rs`）が通ることを確認する。
-4. 設定で新サービスを `enabled = true` にし、アプリを起動してツリーの「クラウドドライブ」セクションに
-   親ノードが表示されることを確認する。
-5. ログイン → ノード展開でサブフォルダーが表示されることを確認する。
-6. サブフォルダーを選択して、アドレスバーに人間が読める形式でパスが表示されることを確認する
-   （ID や URL エンコード文字列が出ないこと）。
-7. ファイルの list / open / copy / move / delete / アップロードが動作することを確認する。
-8. ログアウト → ステータスバーのアイコンが消え、再ログインで表示されることを確認する。
+1. `cargo check` — confirm there are no compile errors.
+2. `cargo clippy --all-targets -- -D warnings` — confirm there are no warnings, including in test code.
+3. `cargo test` — confirm the provider unit tests (`*_filesystem/tests.rs`) pass.
+4. Set the new service to `enabled = true` in the settings, start the app, and confirm that the parent node is displayed in the "Cloud Drives" section of the tree.
+5. Sign in → expand the node and confirm that subfolders are displayed.
+6. Select a subfolder and confirm that the path is displayed in the address bar in a human-readable form
+   (no ID or URL-encoded string appears).
+7. Confirm that list / open / copy / move / delete / upload of files work.
+8. Sign out → confirm that the status bar icon disappears, and appears again on signing in again.

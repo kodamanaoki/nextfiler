@@ -958,7 +958,7 @@ dark = "#A5D364"
 ### 1.9 アイテム状態オーバーレイ（overlays）
 
 一覧のアイコン枠の隅に、そのアイテムの状態を小さな丸で重ねる（#479）。状態の提供元は
-[`OverlayProvider`](../../development/columns_and_roles.md#アイテム状態オーバーレイの提供元479) で、
+[`OverlayProvider`](../../development/columns_and_roles.md#providers-of-item-state-overlays-479) で、
 現在の実装は Git 作業ツリーの状態のみ。セクションごと無い設定ファイルは既定（有効）として扱う。
 
 | フィールド | 型 | 意味 |
@@ -985,7 +985,7 @@ enabled = true
 - 反映は色分け（#865）と同じくテーマ再適用（`LayoutController::apply_theme_all`）に相乗りする。
   設定で後から有効にしたときは、そこで全ペインの走査も起こすため次のフォルダー移動を待たない。
 
-[`OverlayProvider::begin`]: ../../development/columns_and_roles.md#アイテム状態オーバーレイの提供元479
+[`OverlayProvider::begin`]: ../../development/columns_and_roles.md#providers-of-item-state-overlays-479
 
 実装: `src/domain/overlay_state.rs`（状態の意味）・`src/application/overlay_provider.rs`
 （提供口とレジストリ）・`src/infrastructure/overlay/git_status.rs`（Git の提供元）・
@@ -2638,7 +2638,7 @@ everything = true
   自動的に走査へ切り替わります（`*.docx` のような単純なマスクは索引から答えます、#2217）。
 - 設定ダイアログの「検索 > 索引」からも切り替えられ、そちらには常駐している Everything の版が
   表示されます。
-- 詳細は `docs/dev/development/search_backends.md` の「Everything バックエンド（#651）」を
+- 詳細は `docs/dev/development/search_backends.md` の「Everything backend (#651)」を
   参照してください。
 
 実装: `src/domain/config.rs`（`SearchConfig`・`AppConfig::everything_search_enabled`）・

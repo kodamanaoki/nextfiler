@@ -1,98 +1,97 @@
-# アプリアイコン
+# App Icon
 
-主窓のタイトルバー・タスクバー・Alt+Tab、ダイアログのタイトルバー、通知領域（トレイ）、
-そして exe ファイル自身（Explorer・ジャンプリスト・スタートアップ登録）に出るアイコンは、
-すべて 1 つの原本 SVG から生成した `.ico` を共有している（#2193）。
-この文書は、原本と生成物の関係・作り直し方・各窓が引く経路をまとめる。
+The icons that appear in the main window's title bar, the taskbar and Alt+Tab, in dialog title bars, in the notification area (tray),
+and on the exe file itself (Explorer, the jump list, the startup registration)
+all share a `.ico` generated from one original SVG (#2193).
+This document summarizes the relationship between the original and the generated file, how to regenerate it, and the route each window uses to fetch it.
 
 ---
 
-## 原本と生成物
+## The original and the generated file
 
-| ファイル | 役割 |
+| File | Role |
 | --- | --- |
-| `assets/icons/nextfiler.svg` | 原本。`viewBox` は `256` |
-| `assets/icons/nextfiler.ico` | 生成物。`cargo run --bin gen_app_icon` の出力をコミットしたもの |
+| `assets/icons/nextfiler.svg` | The original. Its `viewBox` is `256` |
+| `assets/icons/nextfiler.ico` | The generated file. The committed output of `cargo run --bin gen_app_icon` |
 
-**`.ico` を手で置かない。** 原本を直すのは SVG だけで、`.ico` は必ず生成器の出力で置き換える。
-この規約の門番は `tests/app_icon_test.rs` の一致検査
-（`the_committed_ico_is_what_the_generator_writes_from_the_svg`）——コミット済みの `.ico` を
-今の SVG から生成し直した結果とバイト単位で比較しており、手描きの `.ico` へ差し替えるとここが
-落ちる。もう 1 本の `the_committed_ico_holds_every_size_the_shell_asks_for` は、`.ico` が
-下記「サイズの根拠」の全サイズを備え、ビット深度が揃っているかを検査する。
+**Do not place a `.ico` by hand.** The only thing you edit is the SVG, and the `.ico` is always replaced with the generator's output.
+The gate for this convention is the match check in `tests/app_icon_test.rs`
+(`the_committed_ico_is_what_the_generator_writes_from_the_svg`) — it compares the committed `.ico` byte for byte with
+the result of regenerating it from the current SVG, so swapping in a hand-drawn `.ico` fails here.
+The other test, `the_committed_ico_holds_every_size_the_shell_asks_for`, checks that the `.ico` has
+every size in "Basis for the sizes" below and that the bit depth is consistent.
 
 ---
 
-## 作り直し方
+## How to regenerate
 
-SVG を直したら、リポジトリのルートで生成器を実行する。
+After fixing the SVG, run the generator at the repository root.
 
 ```text
 cargo run --bin gen_app_icon -- [SVG] [ICO]
 ```
 
-引数は省略できる。省略時は `assets/icons/nextfiler.svg` → `assets/icons/nextfiler.ico`
-（カレントディレクトリ相対）。生成後は必ず一致テストを回して確認する。
+The arguments can be omitted. When omitted, it is `assets/icons/nextfiler.svg` → `assets/icons/nextfiler.ico`
+(relative to the current directory). After generating, always run the match test to confirm.
 
 ```text
 cargo test --test app_icon_test
 ```
 
-外部ツール（ImageMagick 等）は不要。ラスタライズは本体が既に依存している
-`resvg` / `tiny-skia` で行っており、`.ico` のディレクトリ構造の組み立てもこのリポジトリの
-コード（`src/app_icon.rs` の `build_ico`）で完結する。
+No external tool (ImageMagick, etc.) is needed. Rasterization is done with `resvg` / `tiny-skia`, which the main program already depends on, and the assembly of the `.ico` directory structure is also
+completed by this repository's code (`build_ico` in `src/app_icon.rs`).
 
 ---
 
-## サイズの根拠
+## Basis for the sizes
 
-`.ico` に含めるサイズは `src/app_icon.rs` の `SIZES` の 6 つ。
+The sizes included in the `.ico` are the six in `SIZES` of `src/app_icon.rs`.
 
-| サイズ | 用途 |
+| Size | Use |
 | --- | --- |
-| 16px | `SM_CXSMICON` の 100%（96 DPI）。タイトルバー・トレイ・エクスプローラーの小アイコン |
-| 20px | `SM_CXSMICON` の 125%（120 DPI） |
-| 24px | `SM_CXSMICON` の 150%（144 DPI） |
-| 32px | `SM_CXICON` の 100%。タスクバー・Alt+Tab・「大アイコン」表示 |
-| 48px | `SM_CXICON` の 150% |
-| 256px | エクスプローラーの特大アイコン表示。Vista 以降の慣例でこのサイズだけ PNG 圧縮のエントリ（`src/app_icon.rs` の `PNG_THRESHOLD`）にし、それ未満は 32bpp の BMP エントリにする |
+| 16px | 100% of `SM_CXSMICON` (96 DPI). The small icon of the title bar, tray and Explorer |
+| 20px | 125% of `SM_CXSMICON` (120 DPI) |
+| 24px | 150% of `SM_CXSMICON` (144 DPI) |
+| 32px | 100% of `SM_CXICON`. The taskbar, Alt+Tab and the "large icons" view |
+| 48px | 150% of `SM_CXICON` |
+| 256px | Explorer's extra-large icon view. By the convention since Vista, only this size is a PNG-compressed entry (`PNG_THRESHOLD` in `src/app_icon.rs`), and anything smaller is a 32bpp BMP entry |
 
-`.ico` に無いサイズを引こうとすると（後述の `LoadImageW` の `LR_SHARED`）、近いエントリから
-拡縮された絵になる。新しい DPI 倍率や表示箇所を足すときは、対応する `SM_CXSMICON` /
-`SM_CXICON` の値を確認したうえで `SIZES` へ足す。
+If you request a size that is not in the `.ico` (`LR_SHARED` of `LoadImageW`, described below), the picture is
+scaled from a nearby entry. When adding a new DPI scale or display location, check the corresponding `SM_CXSMICON` /
+`SM_CXICON` value and then add it to `SIZES`.
 
 ---
 
-## 埋め込みと取得の経路
+## Embedding and fetch routes
 
-1. `resources.rc` の `1 ICON "assets/icons/nextfiler.ico"`。`RT_GROUP_ICON` の最小 ID なので
-   exe の既定アイコンにもなる。
-2. `build.rs` の `embed_resource::compile_for_everything` がこれをリンクへ埋め込む。
-   テストバイナリにも同じリソースが載る。
-3. 実行時に引く入口は `src/presentation/icon_helper.rs` の
-   `app_icon(size_px) -> Option<HICON>` の**1 点**。`LoadImageW` を `LR_SHARED` で呼ぶため
-   (リソース, サイズ) ごとに OS がキャッシュし、呼び出し側は `DestroyIcon` しない
-   （共有ハンドルを壊すと次の呼び出しが壊れる）。
-4. 各窓はここから引く。
+1. `1 ICON "assets/icons/nextfiler.ico"` in `resources.rc`. It is the smallest ID of `RT_GROUP_ICON`, so
+   it also becomes the exe's default icon.
+2. `embed_resource::compile_for_everything` in `build.rs` embeds this into the link.
+   The same resource is also carried in test binaries.
+3. The entry point for fetching at run time is **the single point**
+   `app_icon(size_px) -> Option<HICON>` in `src/presentation/icon_helper.rs`. It calls `LoadImageW` with `LR_SHARED`,
+   so the OS caches per (resource, size), and the caller does not call `DestroyIcon`
+   (destroying a shared handle would break the next call).
+4. Each window fetches from here.
 
-| 入口 | 経路 |
+| Entry point | Route |
 | --- | --- |
-| 主窓 | `main_window.rs` の `WNDCLASSEXW.hIcon` / `hIconSm`（システム DPI）。生成直後と `main_window/layout.rs` の `WM_DPICHANGED` で `apply_app_icon` が窓のモニター DPI へ付け直す |
-| ダイアログ | `dialogs/dialog_helper.rs::register_and_create_window` の `WNDCLASSW.hIcon`。生成直後（同関数）と `dialogs/handler.rs` の `WM_DPICHANGED`（#2193）で `apply_app_icon` が窓の DPI へ付け直す |
-| トレイ | `windows/resident/host.rs::tray_icon()` が主モニターの実効 DPI（`GetDpiForMonitor`。ホスト窓は表示しないので窓の DPI は使わない）での `SM_CXSMICON` サイズを引く。主モニターの拡大率が変わった後の差し替えは `refresh_tray_icon` の `NIM_MODIFY` で、引き金はホスト窓への `WM_DPICHANGED` と、全トップレベル窓へブロードキャストされる `WM_DISPLAYCHANGE` の 2 つ（一度も表示しない窓へ前者が配達される保証を文書から取れなかったため。実機では `WM_DISPLAYCHANGE` の投函で経路を確認した——OS の拡大率変更そのものは手動確認）。引けなければ `IDI_APPLICATION` へフォールバックする |
+| Main window | `WNDCLASSEXW.hIcon` / `hIconSm` in `main_window.rs` (system DPI). Right after creation and on `WM_DPICHANGED` in `main_window/layout.rs`, `apply_app_icon` reattaches it at the window's monitor DPI |
+| Dialogs | `WNDCLASSW.hIcon` in `dialogs/dialog_helper.rs::register_and_create_window`. Right after creation (the same function) and on `WM_DPICHANGED` in `dialogs/handler.rs` (#2193), `apply_app_icon` reattaches it at the window's DPI |
+| Tray | `windows/resident/host.rs::tray_icon()` fetches the `SM_CXSMICON` size at the primary monitor's effective DPI (`GetDpiForMonitor`; the host window is never shown, so the window's DPI is not used). Replacement after the primary monitor's scale changes is done by `NIM_MODIFY` in `refresh_tray_icon`, triggered by two things: `WM_DPICHANGED` to the host window, and `WM_DISPLAYCHANGE`, which is broadcast to all top-level windows (because we could not obtain from the documentation a guarantee that the former is delivered to a window that is never shown. In the running application we confirmed the route by posting `WM_DISPLAYCHANGE` — the OS scale change itself is a manual check). If it cannot be fetched, it falls back to `IDI_APPLICATION` |
 
-`apply_app_icon(hwnd, dpi)` はトップレベル窓のタイトルバー（`ICON_SMALL`）とタスクバー・
-Alt+Tab（`ICON_BIG`）を `WM_SETICON` で付け直す共通ヘルパー。クラス登録時の `hIcon` /
-`hIconSm` はシステム DPI の大きさで固定なので、別 DPI のモニターに建った窓や
-`WM_DPICHANGED` で移った窓では拡縮されてぼける——それを直すために生成直後と
-`WM_DPICHANGED` の 2 か所から呼ぶ（主窓とダイアログのどちらも同じ）。
+`apply_app_icon(hwnd, dpi)` is a common helper that reattaches, with `WM_SETICON`, the title bar (`ICON_SMALL`) and the taskbar and
+Alt+Tab (`ICON_BIG`) of a top-level window. The `hIcon` / `hIconSm` at class registration time
+are fixed at the system DPI size, so a window created on a monitor with a different DPI, or one moved by
+`WM_DPICHANGED`, is scaled and blurry — to fix that, it is called from the two places, right after creation and
+`WM_DPICHANGED` (the same for both the main window and dialogs).
 
 ---
 
-## 依存を更新したとき
+## When you update dependencies
 
-`resvg` / `tiny-skia` はピクセル単位のアンチエイリアス結果を保証しない。また 256px の
-エントリは `Pixmap::encode_png` の出力そのものなので、ラスタが同じでも `png` とその deflate
-実装（tiny-skia の `png-format` 経由の推移依存）の更新で圧縮結果が変わりうる。どちらでも
-上記の一致テストが落ちる。そのときは `cargo run --bin gen_app_icon` で `.ico` を作り直して
-コミットし直す（依存更新の PR で落ちたら原因探しをせずに作り直してよい）。
+`resvg` / `tiny-skia` do not guarantee the pixel-level anti-aliasing result. Also, the 256px
+entry is the output of `Pixmap::encode_png` itself, so even with the same raster, an update of `png` and its deflate
+implementation (a transitive dependency via tiny-skia's `png-format`) can change the compression result. In either case
+the match test above fails. When that happens, regenerate the `.ico` with `cargo run --bin gen_app_icon` and
+commit it again (if it fails in a dependency-update PR, you may regenerate without hunting for the cause).

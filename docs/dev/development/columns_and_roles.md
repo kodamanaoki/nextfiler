@@ -1,234 +1,230 @@
-# 列・ロールシステム — 拡張ガイド（#887）
+# Columns and Roles System — Extension Guide (#887)
 
-アイテム一覧（`ItemListView`）の**列**・**表示ロール**・**行の描画属性**（色・オーバーレイ）を、
-固定スキーマではなくデータ駆動の拡張点として持つための基盤。列を 1 種足す／拡張子別に色を付ける／
-状態バッジを重ねる、といった追加が「レジストリへ 1 行」「デコレータを 1 つ差し込む」で完結する。
+The foundation for making the **columns**, **display roles** and **row drawing attributes** (colors and overlays) of the item list (`ItemListView`)
+data-driven extension points rather than a fixed schema. Additions such as adding one kind of column, coloring by extension, or
+overlaying a status badge are completed with "one line in the registry" or "plugging in one decorator".
 
-対象となる下流機能: タグ（#641 / #1317）／拡張子別色分け（#865）／状態オーバーレイ（#479）／
-フォルダー比較マーク（#861）／可視カラム（#836）／クラウド同期状態の「状態」列（#1105）／
-`Zone.Identifier` の「ゾーン」列（#1373）／メタデータ列（#1385）。
+Downstream features this targets: tags (#641 / #1317), per-extension coloring (#865), status overlays (#479),
+folder comparison marks (#861), visible columns (#836), the cloud sync "Status" column (#1105),
+the `Zone.Identifier` "Zone" column (#1373), and metadata columns (#1385).
 
-## 全体像
+## Overview
 
 ```text
-Application（ビュー非依存のデータ層）
+Application (the view-independent data layer)
   ItemRoles (struct)               src/application/item_model.rs
-    └── 1 アイテムの表示ロール一式（主なもの: 名前/サイズ/種別/更新日時/場所テキスト・アイコン・
-        text_color・overlays。ほかに created_text / tags_text / modified_color / created_color /
-        dimmed / level / expandable など。網羅は `ItemRoles` の定義を正典とする）。
-        **FileItem から同期的に導ける値だけ**を持つ。
+    └── The full set of display roles of one item (mainly: name/size/kind/modification time/location text, icon,
+        text_color, overlays. Also created_text / tags_text / modified_color / created_color /
+        dimmed / level / expandable and others. The definition of `ItemRoles` is authoritative for the full list).
+        It holds **only values that can be derived synchronously from FileItem**.
   RowOverlay / OverlayKind / OverlayCorner
-    └── 行に重ねるバッジの純粋な描画記述子（Win32 非依存）。
+    └── A pure drawing descriptor of a badge overlaid on a row (independent of Win32).
   RowDecorator (trait)             src/application/item_model.rs
-    └── decorate(&FileItem, &mut ItemRoles)。色・オーバーレイを後付けで解決する拡張点。
+    └── decorate(&FileItem, &mut ItemRoles). An extension point that resolves color and overlays afterwards.
   FileItemModel                    src/application/item_model.rs
-    └── set_decorators(Vec<Arc<dyn RowDecorator>>) で装飾器を差し込む（複数可・渡した順）。
-        data() が基本ロールを組んだ後に順に decorate を通す。
+    └── Plugs in decorators with set_decorators(Vec<Arc<dyn RowDecorator>>) (multiple allowed, in the order passed).
+        After data() assembles the base roles, it passes them through decorate in order.
   roles_updater                    src/application/roles_updater.rs
-    └── RoleKind / RoleValue / RoleResolver と可視範囲ベースの投入管理。
-        1 アイテム単位の I/O が要る値（アイコン #898・サムネイル #534・
-        クラウド同期状態 #1105）はここを通って非同期に解決される。
+    └── RoleKind / RoleValue / RoleResolver and the visible-range-based submission management.
+        Values that need per-item I/O (icons #898, thumbnails #534,
+        cloud sync state #1105) are resolved asynchronously through here.
   icon_tuning                      src/application/icon_tuning.rs
-    └── アイコンを実体から引くか簡易（属性ベース）で済ませるかの判定（#1374）。
-        取得は system_icon::resolve_icon の 1 本だけで、実パスをシェルへ渡す
-        get_file_icon はモジュール外から呼べない（判定の迂回を可視性で止める）。
+    └── The decision of whether to fetch an icon from the real object or settle with a simple (attribute-based) one (#1374).
+        Fetching is only through the single system_icon::resolve_icon, and
+        get_file_icon, which passes a real path to the shell, cannot be called from outside the module (bypassing the decision is stopped by visibility).
   overlay_provider                 src/application/overlay_provider.rs
-    └── OverlayProvider / OverlaySession / OverlayProviderRegistry（★状態バッジの提供元）。
-        1 ディレクトリ単位で状態を集める（#479）。実行は背景スレッド。
+    └── OverlayProvider / OverlaySession / OverlayProviderRegistry (* the provider of status badges).
+        Collects state per directory (#479). Execution is on a background thread.
 
-Presentation（ピクセル幾何・Win32 描画）
+Presentation (pixel geometry and Win32 drawing)
   columns (module)                 src/presentation/itemviews/columns.rs
-    └── ColumnId / ColumnDef / BUILTIN_COLUMNS レジストリ（★列追加はここに 1 行）。
+    └── ColumnId / ColumnDef / the BUILTIN_COLUMNS registry (* add a column with one line here).
   ColumnSpec                       src/presentation/itemviews/layouter.rs
-    └── 幾何用の 1 列定義（column: ColumnId + 幅 + 右寄せ）。
-  ViewState の解決済みサイドテーブル  src/presentation/itemviews/item_list_view.rs
-    └── icon_overrides: HashMap<安定ID, IconRef>            （アイコン）
-        cell_overrides: HashMap<(安定ID, ColumnId), String> （非同期解決のセルテキスト）
-        どちらも set_model でクリアし、差分適用（apply_diff）で該当アイテム分を無効化する。
+    └── One column definition for geometry (column: ColumnId + width + right alignment).
+  ViewState's resolved side tables  src/presentation/itemviews/item_list_view.rs
+    └── icon_overrides: HashMap<stable ID, IconRef>            (icons)
+        cell_overrides: HashMap<(stable ID, ColumnId), String> (asynchronously resolved cell text)
+        Both are cleared by set_model, and invalidated for the relevant items by diff application (apply_diff).
   renderer                         src/presentation/itemviews/item_list_view/renderer.rs
-    └── draw_rows / draw_grid_cell が text_color を尊重し、draw_overlays でバッジを描く。
-        セルテキストは effective_cell_text() が列種別で引き分ける（同期値は ItemRoles、
-        非同期値は cell_overrides）。アイコンの effective_icon() と対をなす。
+    └── draw_rows / draw_grid_cell respect text_color, and draw_overlays draws the badges.
+        Cell text is chosen by effective_cell_text() by column kind (synchronous values from ItemRoles,
+        asynchronous values from cell_overrides). It is the pair of the icon's effective_icon().
 ```
 
-## 列レジストリ（列種の拡張軸）
+## Column registry (the extension axis for column kinds)
 
-列は `columns::ColumnDef` の静的テーブル [`BUILTIN_COLUMNS`] で定義する。各列は次を 1 レコードに持つ:
+Columns are defined in the static table [`BUILTIN_COLUMNS`] of `columns::ColumnDef`. Each column holds the following in one record:
 
-| フィールド | 意味 |
+| Field | Meaning |
 | --- | --- |
-| `id: ColumnId` | 安定 ID。`&'static str` を包む。config 永続化文字列・列幅マップキーを兼ねる。 |
-| `label_key` | i18n メッセージ ID。動的キーのため `fl!` ではなく `tr()` で解決する。 |
-| `default_width` | 既定幅（96dpi 論理 px）。DPI スケールは呼び出し側。 |
-| `right_aligned` | テキスト右寄せ（サイズ列など）。 |
-| `sort_role` | クリックソートのロール。ソート不可（状態列・ゾーン列・タグ列・場所列の 4 列）は `None`。 |
-| `value: fn(&ItemRoles) -> &str` | 行データから当該列のセルテキストを引く。`resolved_role` が `Some` の列では使われないため `\|_\| ""` にしておく。 |
-| `toggleable` | ヘッダーメニューでトグルできる基本列か（#836）。場所列は自動軸のため `false`。 |
-| `default_visible` | 保存済み設定が無いフォルダーで最初から表示するか（#1105）。`toggleable` が真でもこれが偽なら、ユーザーがメニューで足すまで出ない。 |
-| `resolved_role: Option<RoleKind>` | 値を非同期のロール解決で埋める列か（#1105）。`None` は `value` が同期的に供給する従来の列。`Some(kind)` はビュー側 `cell_overrides` から引く。 |
-| `hide_priority: Option<u8>` | ペインの幅が足りないときに隠す順序（#1422）。**値が小さいほど先に隠す**。`None` は隠さない列（名前列のみ）。値は列間で重複させない（`every_hideable_column_has_a_priority_except_name` が書き忘れと重複を落とす）。 |
+| `id: ColumnId` | A stable ID. Wraps a `&'static str`. Doubles as the config persistence string and the column-width map key. |
+| `label_key` | The i18n message ID. It is a dynamic key, so it is resolved with `tr()` rather than `fl!`. |
+| `default_width` | The default width (96dpi logical px). DPI scaling is up to the caller. |
+| `right_aligned` | Right-align the text (the Size column, etc.). |
+| `sort_role` | The role for click sorting. Columns that cannot be sorted (the four columns Status, Zone, Tags and Location) are `None`. |
+| `value: fn(&ItemRoles) -> &str` | Looks up that column's cell text from the row data. It is not used for a column whose `resolved_role` is `Some`, so make it `\|_\| ""`. |
+| `toggleable` | Whether it is a basic column that can be toggled in the header menu (#836). The Location column is an automatic axis, so `false`. |
+| `default_visible` | Whether to show it from the start in a folder with no saved settings (#1105). Even if `toggleable` is true, if this is false it does not appear until the user adds it from the menu. |
+| `resolved_role: Option<RoleKind>` | Whether it is a column whose value is filled by asynchronous role resolution (#1105). `None` is a conventional column whose `value` supplies synchronously. `Some(kind)` is looked up from the view-side `cell_overrides`. |
+| `hide_priority: Option<u8>` | The order in which to hide when the pane's width is insufficient (#1422). **The smaller the value, the earlier it is hidden.** `None` is a column that is not hidden (the Name column only). Do not duplicate values across columns (`every_hideable_column_has_a_priority_except_name` fails on omissions and duplicates). |
 
-`ColumnId` は `&'static str` ラッパーのため `Copy`/`Hash`/`Eq` を満たし、そのまま `HashMap` キー・
-config 文字列（`as_str()`）として使える。旧 `Column` enum は撤廃した。列の識別・ラベル・値供給・
-ソート・幅は**すべてこのレジストリが単一の真実源**で、散在する `match` は無い。
+`ColumnId` is a `&'static str` wrapper, so it satisfies `Copy`/`Hash`/`Eq` and can be used as is as a `HashMap` key and
+config string (`as_str()`). The old `Column` enum has been abolished. For the identity, label, value supply,
+sorting and width of a column, **this registry is the single source of truth for all of them**, and there are no scattered `match`es.
 
-### トグル可否と既定表示は別軸（#1105）
+### Toggleability and default display are separate axes (#1105)
 
-`toggleable` と `default_visible` を分けているのは、「メニューには並ぶが既定では出さない」列を
-持てるようにするため（「状態」列は 1 アイテムごとにシェルのプロパティストアを開くので既定 OFF）。
-参照関数も 2 つに分かれる:
+`toggleable` and `default_visible` are separated so that a column can be
+"lined up in the menu but not shown by default" (the "Status" column opens the shell's property store for every item, so it is OFF by default).
+The reference functions are also split into two:
 
-- `columns::toggleable_columns()` — ヘッダーの列選択メニューに並ぶ集合
-- `columns::default_columns()` — 保存済み設定が無いときの可視集合
+- `columns::toggleable_columns()` — the set that lines up in the header's column selection menu
+- `columns::default_columns()` — the visible set when there are no saved settings
 
-**`normalize_visible_columns`（`item_list_view.rs`）の 2 分岐で走査元が違う点に注意**:
-`None`（未設定）は既定集合を返し、`Some(set)` は**トグル可能列全体**を走査元にして絞る。
-後者を既定集合にすると、既定非表示の列はユーザーが選んでも一生出てこない。
+**Note that the two branches of `normalize_visible_columns` (`item_list_view.rs`) have different source sets to scan**:
+`None` (unset) returns the default set, and `Some(set)` narrows with **the whole set of toggleable columns** as the source.
+If the latter were the default set, a column that is hidden by default would never appear even if the user chose it.
 
-### 列を 1 種追加する手順（値が同期的に引ける場合）
+### Steps to add one kind of column (when the value can be looked up synchronously)
 
-1. `columns.rs` の [`BUILTIN_COLUMNS`] へ `ColumnDef` を 1 行足す（並び順がトグル可能列の正準順）。
-   必要なら公開定数（`pub const FOO: ColumnId = ColumnId("foo");`）も足す。`hide_priority` は
-   既存の列と重ならない値を選び、[一覧ビュー仕様の優先度表](../specs/ui/listview.md#列の自動非表示1422)
-   も更新する。
-2. `value` クロージャが参照する値が `ItemRoles` に無ければ、`ItemRoles` にフィールドを 1 つ足し、
-   `file_item_roles`（`item_model.rs`）でそれを埋める。**列挙で得られない（＝ FS 外の）値なら
-   この手順ではなく次節の非同期解決経路を使う**。後述の「FileItem メタデータの拡張方針」も参照。
-3. i18n: `assets/i18n/{en,ja}/nextfiler.ftl` に `label_key` のメッセージを足す。
-4. トグル可能にするなら、メニュー ID（`menu.rs`）・`columns::toggle_command_id` の 1 アーム・
-   コマンド分岐（`command_handler/view.rs`。`dispatch_commands!` がリテラル id を要求する）を足す。
-   ヘッダーメニュー自体は `toggleable_columns()` を走査して組むので（#1317）手で並べる必要はない。
-5. 新しい `SortRole` を伴うなら、`as_config_str` / `from_config_str` と `SortKey`（比較用の
-   事前計算値）、`grouping.rs` の `group_key_of` / `group_label`、`tree_item_model` の
-   `compare_items` も足す。**`SortRole` は `_ =>` を持たない enum なので、これらの `match` は
-   コンパイルエラーで漏れが出る**。ロールをグループ化のポップアップ（#2570）へ載せる分だけは
-   `match` で守れないため、`command_registry` の `every_sort_role_has_a_group_menu_command` と
-   `group_menu` の `every_sort_role_has_an_entry_in_the_group_popup`（テスト内の網羅 `match` の
-   `group_command_for` がコンパイルエラーで漏れを出す）が受け持つ。
-   主キー・副キーとして選ぶコマンド（`sort-by-*` #1480 / `sort-then-by-*` #1462）も同じで、
-   `sort_role_radios_match_the_exhaustive_mapping` と `every_sort_role_has_a_then_by_command`
-   が受け持つ（テスト内の網羅 `match` の `sort_command_for` / `then_command_for` がコンパイル
-   エラーで漏れを出す）。並べ替えポップアップ（`sort_menu.rs` の `LAYOUT` / `THEN_LAYOUT`）への
-   掲載は手で足す。
+1. Add one `ColumnDef` line to [`BUILTIN_COLUMNS`] in `columns.rs` (the order is the canonical order of toggleable columns).
+   Add a public constant too if needed (`pub const FOO: ColumnId = ColumnId("foo");`). For `hide_priority`, choose
+   a value that does not overlap the existing columns, and also update [the priority table of the list view specification](../specs/ui/listview.md) (the automatic column hiding section, #1422).
+2. If the value referenced by the `value` closure is not in `ItemRoles`, add one field to `ItemRoles` and fill it in
+   `file_item_roles` (`item_model.rs`). **For a value that cannot be obtained by enumeration (= outside the FS),
+   use the asynchronous resolution route in the next section instead of this procedure.** See also "Policy for extending FileItem metadata" below.
+3. i18n: add the message for `label_key` to `assets/i18n/{en,ja}/nextfiler.ftl`.
+4. To make it toggleable, add a menu ID (`menu.rs`), one arm of `columns::toggle_command_id`, and
+   a command branch (`command_handler/view.rs`; `dispatch_commands!` requires a literal id). The header menu itself is assembled by walking `toggleable_columns()` (#1317),
+   so there is no need to line it up by hand.
+5. If it comes with a new `SortRole`, also add `as_config_str` / `from_config_str`, `SortKey` (the
+   precomputed values for comparison), `group_key_of` / `group_label` in `grouping.rs`, and `compare_items` of
+   `tree_item_model`. **`SortRole` is an enum without a `_ =>`, so omissions in these `match`es
+   show up as compile errors.** Only the part of putting a role on the grouping popup (#2570) cannot be guarded by a
+   `match`, and it is covered by `every_sort_role_has_a_group_menu_command` in `command_registry` and
+   `every_sort_role_has_an_entry_in_the_group_popup` in `group_menu` (the exhaustive `match`
+   `group_command_for` inside the test gives a compile error on omissions).
+   The commands chosen as primary and secondary keys (`sort-by-*` #1480 / `sort-then-by-*` #1462) are the same:
+   `sort_role_radios_match_the_exhaustive_mapping` and `every_sort_role_has_a_then_by_command`
+   cover them (the exhaustive `match`es `sort_command_for` / `then_command_for` inside the test give a compile
+   error on omissions). Listing in the sort popup (`LAYOUT` / `THEN_LAYOUT` in `sort_menu.rs`) is added by hand.
 
-renderer・layouter・config 永続化・ソートインジケータは**変更不要**（レジストリ経由で自動追従）。
+The renderer, layouter, config persistence and sort indicator need **no change** (they follow automatically via the registry).
 
-**実例（#1500「作成日時」列）**: レジストリ 1 行 + `toggle_command_id` 1 アーム + メニュー ID +
-コマンド分岐 + i18n 1 キーで列が出る。手間が掛かったのは列側ではなく**値の供給**で、
-`FileItem` に `created` を足し（次節の方式 A）、値を出せる FS だけが `with_created()` を呼ぶ形にした。
+**Real example (the #1500 "Created" column)**: the column appears with one registry line + one arm of `toggle_command_id` + a menu ID +
+a command branch + one i18n key. What took effort was not the column side but **supplying the value**:
+we added `created` to `FileItem` (approach A in the next section), and made only FSes that can produce the value call `with_created()`.
 
-### 値が非同期解決になる列を足す手順（#1105）
+### Steps to add a column whose value is resolved asynchronously (#1105)
 
-1 アイテムごとに I/O（シェル API・ネットワーク等）が要る値は `ItemRoles` に載せられない。
-`ItemRoles` は `data()` が描画のたびに `FileItem` から組み直すため、そこへ I/O を挟めないし、
-組んだ結果を保持もしない。この場合は**アイコン解決と同じ経路**に載せる:
+A value that needs I/O per item (shell API, network, etc.) cannot be put in `ItemRoles`.
+`ItemRoles` is reassembled from `FileItem` by `data()` at every draw, so I/O cannot be inserted there, and
+the assembled result is not retained either. In this case put it on **the same route as icon resolution**:
 
-1. `columns.rs` へ `ColumnDef` を 1 行（`resolved_role: Some(RoleKind::Xxx)` / `value: |_| ""`）。
-   既定表示にするかは `default_visible` で決める（I/O を伴う列は既定 OFF が既定方針）。
-2. `roles_updater.rs` に `RoleKind::Xxx`（`ALL_ROLE_KINDS` にも追加）と `RoleValue::Xxx` を足す。
-   `ALL_ROLE_KINDS` への追加漏れは、差分削除時に古いキーが残る形でバグになる。
-3. `RoleResolver` の実装を infrastructure に置き、`WindowServices` へ登録して
-   `roles_controller.rs` の `RoleResolvers::for_kind` の分岐に足す。
-4. **投入ゲート**: 列側で `resolved_role: Some(kind)` を書けば、ゲートは
-   `roles_controller::column_roles_wanted` が可視列の `resolved_role` から自動で導き、
-   `roles_updater::set_column_roles` へ置く（#1373）。**追随箇所への追加は不要**——ゲートは
-   `ViewState.column_roles: Vec<RoleKind>` という汎用の集合で、`active_kinds()` が `Icon` 常時 +
-   （サムネイルゲート ON なら）`Thumbnail` + `column_roles` の各要素を返す。ただし
-   `column_roles_wanted` の**呼び出し側**（可視列を読んで `set_column_roles` を呼ぶ経路）自体は
-   ロール種別が増えても変わらない。追随している経路は 5 か所ある: ナビ完了
-   （`seed_roles_updater_for_pane`）／**ストリーミング列挙の初回バッチ**（`handle_list_dir_partial`）
-   ／列トグル（`toggle_column`）／表示モード切替（`toggle_content_view_mode`）／表示段の適用
-   （`set_display_ladder`）。**初回バッチを忘れると、旧フォルダーのゲートが列挙完了まで残る**
-   （列が無いのに I/O が走り続ける／列があるのに空セルのまま）。
-5. `RolesController::handle_role_resolved` で `lv.apply_resolved_cell_text(index, COLUMN, text)` を
-   呼ぶ。キーは**安定 ID**（表示 index ではない。ソート・差分で行が動いても正しい行へ載せるため）。
-   空文字は「値なし」＝エントリを作らない扱いで、空セルになる。
-6. i18n（列ラベル＋値のラベル）。値のラベルも動的キー解決のため、ftl の定義漏れはビルドを
-   通ってしまう。ftl 本文にキーがあることを直接見るテストを添える。
+1. One `ColumnDef` line in `columns.rs` (`resolved_role: Some(RoleKind::Xxx)` / `value: |_| ""`).
+   Decide whether to show it by default with `default_visible` (the default policy is OFF for a column involving I/O).
+2. Add `RoleKind::Xxx` (and add it to `ALL_ROLE_KINDS` too) and `RoleValue::Xxx` to `roles_updater.rs`.
+   Forgetting to add to `ALL_ROLE_KINDS` becomes a bug in the form of stale keys remaining on diff deletion.
+3. Put the `RoleResolver` implementation in infrastructure, register it in `WindowServices`, and add it to the branch of
+   `RoleResolvers::for_kind` in `roles_controller.rs`.
+4. **Submission gate**: if you write `resolved_role: Some(kind)` on the column side, the gate is
+   derived automatically from the visible columns' `resolved_role` by `roles_controller::column_roles_wanted`,
+   and placed with `roles_updater::set_column_roles` (#1373). **No addition to the following places is needed** — the gate is
+   a generic set, `ViewState.column_roles: Vec<RoleKind>`, and `active_kinds()` returns `Icon` always +
+   (if the thumbnail gate is ON) `Thumbnail` + each element of `column_roles`. However, the **caller side** of
+   `column_roles_wanted` (the route that reads the visible columns and calls `set_column_roles`) itself
+   does not change even if role kinds increase. There are five routes that follow: navigation completion
+   (`seed_roles_updater_for_pane`) / **the first batch of streaming enumeration** (`handle_list_dir_partial`)
+   / column toggle (`toggle_column`) / display mode switch (`toggle_content_view_mode`) / application of the display ladder
+   (`set_display_ladder`). **If you forget the first batch, the old folder's gate remains until enumeration completes**
+   (I/O keeps running though there is no column / the cells stay empty though there is a column).
+5. In `RolesController::handle_role_resolved`, call `lv.apply_resolved_cell_text(index, COLUMN, text)`.
+   The key is the **stable ID** (not the display index; so that it lands on the correct row even if rows move due to sorting or diffs).
+   An empty string means "no value" = no entry is created, and the cell is empty.
+6. i18n (the column label + the value labels). The value labels are also dynamic key resolution, so an omission of the ftl definition
+   passes the build. Add a test that directly looks at the key being in the ftl body.
 
-2 例目はゾーン列（#1373。`RoleKind::ZoneId`・`infrastructure::zone_identifier::ZoneIdResolver`）。
-本節手順 4 の汎用ゲート化（同 Issue）の後に足した最初の非同期解決列で、上記手順 4 が言うとおり
-**ゲート追随箇所への変更はゼロだった**——`ColumnDef.resolved_role: Some(RoleKind::ZoneId)` を
-書いただけで、5 か所の呼び出し側（`seed_roles_updater_for_pane` ／ストリーミング初回バッチ／
-`toggle_column` ／ `toggle_content_view_mode` ／ `set_display_ladder`）は無改修のまま追随した。
+The second example is the Zone column (#1373; `RoleKind::ZoneId`, `infrastructure::zone_identifier::ZoneIdResolver`).
+It was the first asynchronously resolved column added after step 4 of this section was made a generic gate (the same Issue), and as step 4 above says,
+**there was zero change to the places that follow the gate** — merely writing `ColumnDef.resolved_role: Some(RoleKind::ZoneId)`
+made the five call sides (`seed_roles_updater_for_pane` / the streaming first batch /
+`toggle_column` / `toggle_content_view_mode` / `set_display_ladder`) follow without modification.
 
-3 例目はメタデータ列（#1385。`RoleKind::Metadata`・`infrastructure::item_metadata::MetadataResolver`）。
-**6 列が 1 つのロール種別を共有する**最初の例で、プロパティストアを開くコスト（値の数ではなく開く回数で
-決まる）を 1 項目 1 回に抑えるため、1 回の解決で読んだ `ItemMetadata` を
-`roles_controller::apply_metadata_cells` が 6 列すべてのセルへ配る。複数の列が同じ種別を要求するので、
-`column_roles_wanted` は重複を除く（除かないと可視列の数だけ同じ種別が並ぶ）。
-並べ替えもできる非同期解決列はこれが最初で、次節の「表示と並べ替えは別の入れ物へ配る」の 2 例目になる。
+The third example is the metadata columns (#1385; `RoleKind::Metadata`, `infrastructure::item_metadata::MetadataResolver`).
+It is the first example in which **six columns share one role kind**, and to keep the cost of opening the property store (which depends on the number of times it is opened rather than the number of values)
+to once per item, `roles_controller::apply_metadata_cells` distributes the `ItemMetadata` read in one resolution to
+the cells of all six columns. Multiple columns request the same kind, so
+`column_roles_wanted` removes duplicates (otherwise the same kind would line up as many times as there are visible columns).
+It is also the first asynchronously resolved column that can be sorted, and the second example of "Distribute display and sorting to separate containers" in the next section.
 
-renderer は `effective_cell_text()` が引き分ける汎用実装のため**変更不要**。
-無効化（`set_model` でのクリア、差分適用時の該当アイテム破棄）も `cell_overrides` 側で共通に効く。
+The renderer is a generic implementation that `effective_cell_text()` dispatches, so it needs **no change**.
+Invalidation (clearing at `set_model`, discarding the relevant items at diff application) also works commonly on the `cell_overrides` side.
 
-### 引き分けの規則（#1105 / #39）
+### Rules for dispatching (#1105 / #39)
 
-`effective_cell_text()` の優先順は次のとおりで、**`cell_overrides` に値があればどの列でも勝つ**。
+The priority order of `effective_cell_text()` is as follows, and **if `cell_overrides` has a value it wins in any column**.
 
-1. `cell_overrides` に `(安定 ID, 列)` のエントリがある → その値
-2. 無く、`resolved_role` が `Some` の列 → 空セル（解決前は無表示。仮の文字列は「同期していない」と読める）
-3. 無く、`resolved_role` が `None` の列 → `ItemRoles` から同期的に引く
+1. There is an entry for `(stable ID, column)` in `cell_overrides` → that value
+2. There is none, and the column's `resolved_role` is `Some` → an empty cell (nothing shown before resolution; a provisional string could be read as "not synced")
+3. There is none, and the column's `resolved_role` is `None` → look it up synchronously from `ItemRoles`
 
-`cell_overrides` を「状態」列専用にしていないのは、**行データから同期的に導ける値を後から上書きしたい列**が
-あるためです（#39）。フォルダーサイズ計算はサイズ列の ` <dir>` を求めた値へ差し替えます。行データ優先の
-ままだと、フォルダー行の `size_text` は常に ` <dir>` なので計算結果を出す先がありません。上書きは意図して
-書いたときにだけ載り、再列挙と差分適用で消えるので、行データと食い違ったまま残ることはありません。
+The reason `cell_overrides` is not made dedicated to the "Status" column is that there are columns for which **a value that can be derived synchronously from row data is to be overwritten later**
+(#39). Folder size calculation replaces the ` <dir>` of the Size column with the computed value. If row data
+kept priority, the `size_text` of a folder row is always ` <dir>`, so there would be nowhere to put the calculation result. An overwrite is placed only when
+written intentionally, and disappears at re-enumeration and diff application, so it never remains in disagreement with the row data.
 
-### 表示と並べ替えは別の入れ物へ配る（#1426）
+### Distribute display and sorting to separate containers (#1426)
 
-**並べ替えは `cell_overrides` を見ません。** サイドテーブルが持つのは書式化済みの文字列（`"12,345"`）で、
-比較に使える値ではないためです。計算結果を並べ替えへ届けるには、同じ 1 回の走査から**もう一方の入れ物**
-——モデル側の比較キー `SortKey.measured_size`（`FileItem::size` の代わりに `SortRole::Size` が見る値）——
-へも配ります（`ItemListView::apply_measured_sizes`）。片方だけでは、文字列は並べ替えられず、数値だけでは
-フォルダー行の ` <dir>` が残ります。
+**Sorting does not look at `cell_overrides`.** What the side table holds is a formatted string (`"12,345"`), which is
+not a value usable for comparison. To deliver the calculation result to sorting, the same single walk distributes it also to **the other container**
+— the model side's comparison key `SortKey.measured_size` (the value `SortRole::Size` looks at in place of `FileItem::size`)
+(`ItemListView::apply_measured_sizes`). With only one of them, a string cannot be sorted, and with only the number
+the folder row's ` <dir>` remains.
 
-比較キーへ載せる（サイドテーブルにしない）のは、背景ソート（#540 経路B）が `SortSnapshot` として持ち出すのが
-`keys` だからです。別のテーブルに置くと、ワーカーだけが計算前の順序を返します。載せる側の作法は 2 つ:
+The reason it is put on the comparison key (not made a side table) is that what background sorting (#540 route B) carries out as a `SortSnapshot` is
+the `keys`. If it were put in a separate table, only the worker would return the order from before the calculation. There are two manners for the putting side:
 
-- **並べ替えはモデル自身が行う**（`FileItemModel::set_measured_sizes`）。キーだけ書き換えて呼び出し側の
-  再ソートに委ねると、忘れた経路で「`order` は現在のロールで整列済み」という不変条件が黙って破れ、次に
-  届いた監視差分の二分探索が誤った位置へ挿入します。戻り値は**並べ替えた事実ではなく結果の差**
-  （旧 `order` との比較）です——動いていないのに真を返すと、ビューが後始末（インラインリネームの
-  取り消しを含む）へ進んでしまいます。
-- **反映のたびにタブの `sort_generation` を進める**。飛行中の背景ソートは計算前のキーで並べており、
-  据え置くと完了通知が世代一致と見なされて計算を反映しない `order` が被さります（自然順切替と同じ扱い）。
+- **The model itself does the sorting** (`FileItemModel::set_measured_sizes`). If it rewrites only the keys and leaves
+  re-sorting to the caller, then on a route that forgets it the invariant that "`order` is sorted by the current role" silently breaks, and the binary search of the next
+  watch diff to arrive inserts at a wrong position. The return value is **not the fact of having sorted but the difference of the result**
+  (comparison with the old `order`) — returning true when nothing moved would make the view proceed to cleanup (including canceling inline rename).
+- **Advance the tab's `sort_generation` at every reflection.** A background sort in flight sorts with the keys from before the calculation, and
+  if left as is, the completion notification would be regarded as a generation match and an `order` that does not reflect the calculation would be laid over it (handled the same as the natural-sort switch).
 
-無効化は両者で揃えます。`cell_overrides` は差分適用で捨て、比較キーは `SortKey` を作り直すことで落ちる
-（`update_item` / `rename_item` は `SortKey::from_item` で作り直し、そこでは必ず `None`）ので、
-「列は空なのに並びだけが古い合計を主張する」状態にはなりません。
+Invalidation is aligned on both. `cell_overrides` is discarded at diff application, and the comparison key drops by rebuilding the `SortKey`
+(`update_item` / `rename_item` rebuild with `SortKey::from_item`, which is always `None` there), so
+the state "the column is empty but only the order claims the old total" never arises.
 
-**2 例目はメタデータ列（#1385）。** 違いは値の集め方で、フォルダーサイズは利用者が押した対象だけを
-測るのに対し、メタデータは**ソート指定にメタデータのロールが入ったときに未走査の全ファイルを読む**
-（可視範囲の解決だけでは画面外の行に値が無く、並べられない）。比較キー `SortKey.metadata` は
-「未走査」と「走査済みで値なし」を区別し（`MetadataKey`）、差分で作り直すと未走査へ戻る。走査結果は
-`set_item_metadata` で比較キーへ、`apply_metadata_cells` でセル表示へ、同じ 1 回の結果から配る。
-入口・取り消し・値の無い項目を末尾に置く規則は [一覧ビュー仕様](../specs/ui/listview.md#メタデータ列の並べ替え1385)。
+**The second example is the metadata columns (#1385).** The difference is how values are gathered: folder size measures only the targets the user pressed,
+whereas metadata **reads all unscanned files when a metadata role enters the sort specification**
+(resolution of only the visible range leaves rows off screen without values, so they cannot be ordered). The comparison key `SortKey.metadata`
+distinguishes "not scanned" from "scanned and no value" (`MetadataKey`), and rebuilding on a diff returns it to not scanned. The scan result is distributed from the same single result with
+`set_item_metadata` to the comparison key and `apply_metadata_cells` to the cell display.
+The entry points, cancellation and the rule of placing items with no value at the end are in the [list view specification](../specs/ui/listview.md) (the section on sorting by metadata columns, #1385).
 
-## 行の描画属性（色・オーバーレイの拡張軸）
+## Row drawing attributes (the extension axis for colors and overlays)
 
-`ItemRoles` は表示テキスト・アイコンに加えて次の描画属性を持つ:
+In addition to the display text and icon, `ItemRoles` has the following drawing attributes:
 
-- `text_color: Option<u32>` — 行テキスト色の上書き（`0x00BB_GGRR` の `COLORREF` 生値）。`None` は
-  既定パレット。List/Grid 双方の renderer が尊重する。
-- `modified_color: Option<u32>` — **更新日時列だけ**の文字色の上書き（#1416）。`None` は他の列と
-  同じ既定色。列を持たないグリッド表示では使われない。`text_color` と別フィールドなのは、経過時間の
-  色分けが拡張子別色分け・偽装名の警告と**同じ行で同時に出る**ため（1 つの `text_color` を共有すると
-  どちらかが静かに消える）。どの列がどのロールを使うかは `renderer::cell_text_color` が 1 か所で決める。
-- `created_color: Option<u32>` — **作成日時列だけ**の文字色の上書き（#1438）。帯の色表は
-  `modified_color` と共用するが、フィールドは分ける。同じ行で更新と作成の帯が違うのは普通で、
-  1 つのフィールドを共有すると後から入れたほうが前を消す。設定でも別々に切り替えられる。
-- `overlays: Vec<RowOverlay>` — アイコン枠の隅へ重ねるバッジのリスト。既定は空。
+- `text_color: Option<u32>` — an override of the row text color (the raw `COLORREF` value in `0x00BB_GGRR`). `None` is the
+  default palette. The renderers of both List/Grid respect it.
+- `modified_color: Option<u32>` — an override of the text color of **the Modified column only** (#1416). `None` is the same default color as
+  other columns. It is not used in grid view, which has no columns. The reason it is a separate field from `text_color` is that the
+  elapsed-time coloring **appears at the same time in the same row** as per-extension coloring and the warning for disguised names (if they shared one `text_color`,
+  one of them would silently disappear). Which column uses which role is decided in one place by `renderer::cell_text_color`.
+- `created_color: Option<u32>` — an override of the text color of **the Created column only** (#1438). The band color table is
+  shared with `modified_color`, but the fields are separate. It is normal for the Modified and Created bands to differ in the same row, and
+  if they shared one field, whichever was put in later would erase the earlier. They can also be switched separately in the settings.
+- `overlays: Vec<RowOverlay>` — a list of badges overlaid on a corner of the icon frame. The default is empty.
 
-> **`ItemRoles::name` は「表示用の文字列」ではなく実名**（#1987）。この値はインラインリネームの
-> 原本（`state.inline.original`）・即時フィルターの照合対象（`MarkPatternSpec::matches`）・
-> D&D の判定材料を兼ねている。表示の都合で加工したくなったら——双方向制御文字の可視化が
-> まさにそれ——**装飾器ではなく描く直前で行う**（`item_list_view::display_name`）。ここへ
-> 引き上げると F2 で開いた名前をそのまま確定した瞬間にファイルが別名になり、フィルターは
-> 画面に無い綴りで照合する。門番は `item_model.rs` の
-> `roles_keep_the_real_name_even_when_it_carries_bidi_controls`。
+> **`ItemRoles::name` is the real name, not "a string for display"** (#1987). This value doubles as the
+> original of inline rename (`state.inline.original`), the matching target of the instant filter (`MarkPatternSpec::matches`) and
+> the material for drag-and-drop decisions. If you want to process it for display reasons — the visualization of bidirectional control characters is
+> exactly that — **do it right before drawing, not in a decorator** (`item_list_view::display_name`). If it were lifted
+> into here, the moment you confirm a name opened with F2 as it is, the file would get a different name, and the filter would match against a spelling that is not on screen. The gate is
+> `roles_keep_the_real_name_even_when_it_carries_bidi_controls` in `item_model.rs`.
 
-既定（無装飾）では現行描画と**完全に一致**する（回帰なし）。装飾は `RowDecorator` が後付けで解決する:
+By default (no decoration) it **exactly matches** the current drawing (no regression). Decoration is resolved afterwards by a `RowDecorator`:
 
 ```rust
 pub trait RowDecorator: Send + Sync {
@@ -236,91 +232,86 @@ pub trait RowDecorator: Send + Sync {
 }
 ```
 
-`FileItemModel::set_decorators(vec![Arc::new(MyDecorator)])` で差し込むと、`data()` が返す各
-`ItemRoles` は基本ロールを組んだ後に各装飾器の `decorate` を**渡した順に**通る。装飾器の実装は
-presentation 層に置いてテーマ色を参照してよい（trait は application、実装はどの層でもよい）。
+When plugged in with `FileItemModel::set_decorators(vec![Arc::new(MyDecorator)])`, each `ItemRoles` that `data()` returns passes through each decorator's `decorate`
+**in the order passed**, after the base roles are assembled. A decorator's implementation may be placed in the
+presentation layer and reference theme colors (the trait is in application, and the implementation may be in any layer).
 
-> **装飾器は複数差せる**（#865 で `Option<Arc<_>>` から `Vec<Arc<_>>` へ広げた）。現在は
-> 拡張子別色分けと経過時間の色分け（#865 / #1416 の `FileColorDecorator`）・切り取り薄表示（#872 の `CutDecorator`）・
-> ファイルタグ（#1317 の `TagDecorator`）・状態オーバーレイ（#479 の `OverlayDecorator`）の
-> 4 つが載っている。束ねているのは
-> `directory_listing_controller.rs` の `RowDecorators` で、**装飾器を足すときはそこだけを直せば**
-> `build_list_model` の全呼び出しに行き渡る。
+> **Multiple decorators can be plugged in** (widened from `Option<Arc<_>>` to `Vec<Arc<_>>` in #865). Currently four are mounted:
+> per-extension coloring and elapsed-time coloring (`FileColorDecorator` of #865 / #1416), the dimmed display of cut items (`CutDecorator` of #872),
+> file tags (`TagDecorator` of #1317), and status overlays (`OverlayDecorator` of #479).
+> What bundles them is `RowDecorators` in `directory_listing_controller.rs`, and **when adding a decorator, fixing only there**
+> reaches all the calls of `build_list_model`.
 >
-> `decorate` は同期呼び出しなので、値の取得に I/O が要るものはここでは解決できない。
-> 列のセル値なら非同期解決経路（`roles_updater`）へ、状態バッジなら次節の
-> `OverlayProvider` へ載せ、`decorate` は**組み終わった表を引くだけ**にする。
+> `decorate` is a synchronous call, so anything that needs I/O to obtain its value cannot be resolved here.
+> Put a column's cell value on the asynchronous resolution route (`roles_updater`), and a status badge on the next section's
+> `OverlayProvider`, and let `decorate` **only look up an already assembled table**.
 >
-> **同じフィールドを奪い合う装飾は、装飾器を分けずに 1 つの中で解決する**。偽装ファイル名の
-> 警告色（#1372）と属性による色分け（#1438）は拡張子別色分けと同じ `text_color` を上書きするため、
-> `FileColorDecorator` の中で優先度（警告 > 属性 > 拡張子）を付けてある。別の装飾器に切り出すと
-> 「警告が後」という不変条件が `RowDecorators::into_vec` の並び順に埋もれ、並べ替えた瞬間に
-> 警告が静かに消える。
-> 逆に、触るフィールドが重ならない装飾（`overlays` だけ・`dimmed` だけ）は分けてよい。
-> 経過時間の色分け（#1416 / #1438）は同じ `FileColorDecorator` の中にあるが
-> `modified_color` / `created_color` を触るので、拡張子色・警告色・属性色とは**優先度という関係を
-> 持たない**（乗る列が違い、同じ行に両方出る）。
-> 「同じ装飾器の中にある」ことと「優先度がある」ことは別。
+> **For decorations that fight over the same field, resolve them inside a single decorator without splitting the decorator.** The
+> warning color for disguised file names (#1372) and attribute-based coloring (#1438) overwrite the same `text_color` as per-extension coloring,
+> so inside `FileColorDecorator` a priority (warning > attribute > extension) is set. If split out into a separate decorator,
+> the invariant "the warning comes later" would be buried in the order of `RowDecorators::into_vec`, and the moment you reordered, the
+> warning would silently disappear.
+> Conversely, decorations whose touched fields do not overlap (only `overlays`, only `dimmed`) may be split.
+> The elapsed-time coloring (#1416 / #1438) is in the same `FileColorDecorator`, but since it touches
+> `modified_color` / `created_color`, it has **no relationship of priority** with the extension color, warning color and attribute color (the columns they ride on are different, and both appear in the same row).
+> "Being in the same decorator" and "having a priority" are different things.
 >
-> **同じ列を奪い合う軸を増やすと、使える色相が先に尽きる**（#1438）。名前列には既に 6 つの
-> 拡張子グループ + 警告の 7 色相が乗っており、どの既存色からも 40°（`MIN_WARNING_HUE_DISTANCE`）
-> 離せる隙間は**実測で 1 本しか残っていない**。属性ごとに色相を割り当てる設計はここで詰むので、
-> 属性の規則は順序付きの表にして**色は 1 つの枠**に載せてある（既定の 2 規則は同じ色。分けたい
-> 利用者は規則ごとに色を書く）。新しい色の軸を名前列へ足すときは、先に色相の隙間を測ること。
+> **If you increase the axes that fight over the same column, the usable hues run out first** (#1438). On the Name column there are already
+> seven hues riding: 6 extension groups + the warning, and the gaps that can be kept 40° (`MIN_WARNING_HUE_DISTANCE`) away from every existing color
+> are **measured to be only one left**. A design that assigns a hue to each attribute gets stuck here, so
+> the attribute rules are made an ordered table and **the color goes in a single slot** (the two default rules are the same color; a user who wants them separated writes a color per rule).
+> When adding a new color axis to the Name column, first measure the hue gaps.
 
-### 下流機能をこの基盤で実装するには
+### To implement downstream features on this foundation
 
-- **拡張子別色分け（#865）**: `decorate` で `item.path.extension()` を見て `roles.text_color` を
-  設定する `RowDecorator` を 1 つ実装し、モデル構築時に差し込むだけ。
-- **経過時間の色分け（#1416 / #1438）**: 上と同じ装飾器の中で `item.last_modified` /
-  `item.created` から帯を決め、`roles.modified_color` / `roles.created_color` を設定する。
-  **表に「今」を畳み込まない**——色表はテーマ再適用でしか
-  作り直されないので、時刻を持たせると開きっぱなしのウィンドウで凍る。判定は `decorate` の中で
-  現在時刻から行い、無効なときは `SystemTime::now()` すら呼ばない（`decorate` は可視行ごと・
-  再描画ごとに走る）。2 つの列は色表を共用するが**門は別に持つ**（片方だけ有効にできる）ので、
-  色表を組むのは `FileColorTable::build` で 1 回だけ——列ごとに組み直すと、壊れた上書きの
-  警告ログが 2 度出る。
-- **属性による色分け（#1438）**: 同じ装飾器の中で `item.attributes`（Win32 の
-  `FILE_ATTRIBUTE_*`）を順序付きの規則表と突き合わせ、最初に当たった規則の色を
-  `roles.text_color` へ入れる。規則を順序付きの表にしてあるのは、#1474 の評価式基盤が入ったとき
-  `attr = "readonly"` を `when = "<式>"` へ置き換えるだけで伸ばせるようにするため。
-  **`attributes == 0` に当たらない形で書く**——属性を持たない FS（クラウド・書庫・SFTP / FTP）は
-  0 を入れるので、`&` の結果が 0 でないことで判定しないと一覧が丸ごと染まる。
-  **ビットが立っている＝その言葉の意味とは限らない**。`FILE_ATTRIBUTE_READONLY` はフォルダーでは
-  「カスタム表示あり（`desktop.ini`）」の印で、実測でユーザープロファイル直下の 62 フォルダー中
-  13（Desktop / Documents / Downloads ほか）に立っている。属性を材料にする機能を足すときは、
-  **その属性がディレクトリでも同じ意味かを先に測る**（#1571 / #1564 と同じ形の取り違え）。
-- **状態オーバーレイ（#479）／フォルダー比較マーク（#861）**: `decorate` で `roles.overlays` に
-  `RowOverlay { kind: OverlayKind::Dot { color }, corner, label_key }` を積む。renderer が
-  List/Grid ともアイコン枠の隅へ描く。新しい見た目が要るときは `OverlayKind` にバリアントを足し、
-  `draw_overlays` の `match` に 1 アーム加える。**`label_key` は省略しない**——色だけで意味を
-  伝えると、色を区別しづらい利用者に手掛かりが残らない（インフォチップ #896 がここを読む）。
-  値そのものを集める側は次節。
+- **Per-extension coloring (#865)**: just implement one `RowDecorator` that looks at `item.path.extension()` in `decorate` and
+  sets `roles.text_color`, and plug it in when building the model.
+- **Elapsed-time coloring (#1416 / #1438)**: inside the same decorator, decide the band from `item.last_modified` /
+  `item.created` and set `roles.modified_color` / `roles.created_color`.
+  **Do not fold "now" into the table** — the color table is rebuilt only on theme reapplication,
+  so holding the time in it would freeze in a window left open. The decision is made from the current time inside `decorate`, and when disabled
+  it does not even call `SystemTime::now()` (`decorate` runs per visible row and per repaint). The two columns share the color table but **have separate gates**
+  (each can be enabled on its own), so the color table is built only once by `FileColorTable::build` — rebuilding per column
+  would emit the warning log for a broken override twice.
+- **Attribute-based coloring (#1438)**: inside the same decorator, match `item.attributes` (Win32
+  `FILE_ATTRIBUTE_*`) against an ordered rule table, and put the color of the first rule that hits into
+  `roles.text_color`. The rules are an ordered table so that, when the expression evaluation foundation of #1474 comes in,
+  it can be extended just by replacing `attr = "readonly"` with `when = "<expression>"`.
+  **Write it in a form that does not hit `attributes == 0`** — an FS with no attributes (clouds, archives, SFTP / FTP)
+  puts 0, so unless you decide by the result of `&` being non-zero, the whole list gets colored.
+  **A bit being set does not always mean what the word says.** `FILE_ATTRIBUTE_READONLY` on a folder is
+  the mark of "has custom display (`desktop.ini`)", and by measurement it is set on 13 of the 62 folders directly under the user profile (Desktop / Documents / Downloads and others).
+  When adding a feature that uses an attribute as material, **first measure whether that attribute means the same on a directory** (the same kind of mix-up as #1571 / #1564).
+- **Status overlays (#479) / folder comparison marks (#861)**: in `decorate`, push
+  `RowOverlay { kind: OverlayKind::Dot { color }, corner, label_key }` onto `roles.overlays`. The renderer draws it at the corner of the icon frame in both
+  List/Grid. When a new appearance is needed, add a variant to `OverlayKind` and
+  add one arm to the `match` of `draw_overlays`. **Do not omit `label_key`** — conveying meaning by color alone
+  leaves no cue for users who have difficulty distinguishing colors (the info chip #896 reads it).
+  The side that gathers the values themselves is the next section.
 
-  **`label_key` を持てないバッジは、別の口で文字を残す**（#1317）。タグの名前は利用者が付ける
-  ので静的なメッセージ ID では表せず、`label_key` は `None` になる。代わりに `tags_text` を
-  埋め、インフォチップがそこから 1 行出す。色だけで終わらせないという規則は同じで、
-  満たし方が違うだけ。
+  **For a badge that cannot have a `label_key`, leave the text through another entry point** (#1317). A tag's name is given by the user,
+  so it cannot be expressed by a static message ID, and `label_key` is `None`. Instead `tags_text` is
+  filled and the info chip emits one line from it. The rule of not ending with color alone is the same, and only how it is satisfied differs.
 
-  **同じ隅に複数のバッジが来たら、renderer が少しずつずらして重ねる**（#1317。Finder の
-  リスト表示と同じ見え方）。ただしアイコン枠に収まる個数までしか描かない——詳細表示の枠は
-  16 論理 px しかなく、横に並べると隣の領域へはみ出す。全体を伝える責任は列とチップにある。
-  隅は提供元どうしでぶつけないこと（Git 状態は右下、タグは右上）。
-- **クラウド同期状態（#1105）はここではなく列で実装した**。#898 の実測で、Windows 11 の
-  OneDrive 同期状態は**シェルのアイコンオーバーレイとして提供されない**ことが確定している
-  （オーバーレイハンドラーの `IsMemberOf` は S_OK を返すが `SHGetFileInfoW` / `IShellIconOverlay` は
-  いずれも overlay 0）。Explorer 自身も「状態」列に描いている。#479 のオーバーレイ基盤は
-  VCS 状態など**アプリ側が値を持つ**バッジ向けで、シェル由来の同期状態はそこに載らない。
+  **When multiple badges come to the same corner, the renderer overlaps them, shifting each slightly** (#1317; the same look as Finder's
+  list view). However, it draws only as many as fit in the icon frame — the frame in details view is only
+  16 logical px, and lining them up sideways would spill into the neighboring area. The responsibility to convey the whole lies with the column and the chip.
+  Providers must not collide at a corner (Git state is lower right, tags are upper right).
+- **Cloud sync state (#1105) was implemented not here but as a column.** By the measurement of #898 it is settled that Windows 11's
+  OneDrive sync state is **not provided as a shell icon overlay**
+  (the overlay handler's `IsMemberOf` returns S_OK, but `SHGetFileInfoW` / `IShellIconOverlay` both
+  give overlay 0). Explorer itself draws it in the "Status" column. The overlay foundation of #479 is for badges
+  such as VCS state for which **the app holds the value**, and shell-derived sync state does not go there.
 
-## アイテム状態オーバーレイの提供元（#479）
+## Providers of item state overlays (#479)
 
-VCS の作業ツリー状態やファイルロックのように、**FS の列挙では得られない 1 ディレクトリ分の状態**を
-集める拡張点。Dolphin の `KVersionControlPlugin` に対応する。
+An extension point that gathers **state for one directory that cannot be obtained by FS enumeration**, such as the VCS working tree state or file locks.
+It corresponds to Dolphin's `KVersionControlPlugin`.
 
 ```rust
 pub trait OverlayProvider: Send + Sync {
     fn id(&self) -> &'static str;
-    fn corner(&self) -> OverlayCorner;              // 既定は右下
+    fn corner(&self) -> OverlayCorner;              // The default is lower right
     fn begin(&self, dir: &VirtualPath) -> Result<Option<Box<dyn OverlaySession>>, AppError>;
 }
 pub trait OverlaySession {
@@ -328,152 +319,150 @@ pub trait OverlaySession {
 }
 ```
 
-Dolphin の 3 メソッド契約との対応は `beginRetrieval`→`begin` / `itemVersion`→`OverlaySession::state`
-/ `endRetrieval`→`OverlaySession` の `Drop`。3 番目を型の寿命へ写しているのは、`&self` のまま
-`begin` で内部状態を書き換える形にすると内部可変性が要り、1 つのプロバイダーを複数ディレクトリへ
-同時に使ったときに壊れるため。セッション型に分けると「begin が返したものだけが state に答えられる」
-ことが型で保証され、後始末の呼び忘れも起こらない。
+The correspondence with Dolphin's three-method contract is `beginRetrieval`→`begin` / `itemVersion`→`OverlaySession::state`
+/ `endRetrieval`→the `Drop` of `OverlaySession`. The reason the third is mapped to the type's lifetime is that a form that rewrites internal state in
+`begin` while staying `&self` would need interior mutability and break when one provider is used for multiple directories
+at the same time. Splitting out a session type guarantees by type that "only what begin returned can answer state", and
+forgetting to call cleanup cannot happen.
 
-### 実行と反映の経路
+### The route of execution and reflection
 
 ```text
-ナビ/再列挙の完了（apply_items_to_pane）
-  → OverlayController::refresh_for_pane      … 進行中の同一フォルダーは押さえる
-  → 背景スレッドで OverlayProviderRegistry::scan(dir, items)
-       各 provider: begin(dir) → 各 item に state() → Drop（= endRetrieval）
+Completion of navigation/re-enumeration (apply_items_to_pane)
+  → OverlayController::refresh_for_pane      … holds back an in-progress same folder
+  → On a background thread OverlayProviderRegistry::scan(dir, items)
+       each provider: begin(dir) → state() for each item → Drop (= endRetrieval)
   → AppMessage::OverlayStatesScanned
-  → OverlayController::handle_scanned         … 表示中でないフォルダーの結果は捨てる
-  → OverlayBadgeState（ディレクトリ → 結果）
-  → OverlayDecorator が ItemRoles.overlays を埋める → renderer が隅へ描く
+  → OverlayController::handle_scanned         … discards the results of a folder that is not being displayed
+  → OverlayBadgeState (directory → result)
+  → OverlayDecorator fills ItemRoles.overlays → the renderer draws it at the corner
 ```
 
-### プロバイダーを 1 つ足す手順
+### Steps to add one provider
 
-1. `src/infrastructure/overlay/` に `OverlayProvider` の実装を置く（OS・外部コマンド・
-   ネットワークへ触るため infrastructure）。対象外のディレクトリは `Ok(None)` を返す——
-   **`Err` にしない**。非対象フォルダーを開くたびに警告ログが出て、本物の失敗が埋もれる。
-2. `initialization.rs` の `build_overlay_providers()` へ登録する。**登録順が優先順**で、
-   同じ隅を要求した 2 つ目は無視される。既存と別の隅を選ぶこと。
-3. 新しい意味の状態が要るなら `domain/overlay_state.rs` に `OverlayState` のバリアントを、
-   `label_key` に 1 行、`overlay_badges.rs` の `DEFAULT_COLORS` に 1 行（ライト/ダーク）、
-   i18n カタログの en/ja 両方に 1 メッセージを足す。**産出者のいないバリアントは置かない**
-   （表示口の検証ができない）。
+1. Put the `OverlayProvider` implementation in `src/infrastructure/overlay/` (it touches the OS, external commands and
+   the network, hence infrastructure). For a directory that is out of scope, return `Ok(None)` —
+   **do not make it an `Err`**. A warning log would come out every time a non-target folder is opened, and real failures would be buried.
+2. Register it in `build_overlay_providers()` in `initialization.rs`. **The registration order is the priority order**, and
+   a second one requesting the same corner is ignored. Choose a corner different from the existing ones.
+3. If a state with a new meaning is needed, add a variant of `OverlayState` to `domain/overlay_state.rs`,
+   one line to `label_key`, one line to `DEFAULT_COLORS` in `overlay_badges.rs` (light/dark), and
+   one message to both en/ja of the i18n catalog. **Do not place a variant that has no producer**
+   (the display entry point cannot be verified).
 
-### 決めごと
+### Decisions
 
-- **UI スレッドから呼ばない。** `begin` は外部プロセスの起動やネットワーク I/O を行ってよい
-  （`Path::exists()` ひとつで SMB が 47 秒ブロックした #1198 と同じ理由）。
-- **1 ディレクトリ 1 回。** アイテムごとの I/O は禁止。`state` は `begin` が組んだ表を引くだけ。
-- **走査は中断しない。** 重い部分が `begin` の 1 回に閉じていて、それは外部プロセスの中なので
-  どのみち割り込めない。移動した後に返った結果は受け取る側が捨てる。
-- **同じフォルダーへ 2 本目は起こさないが、要求は覚える。** 走査中に同じフォルダーが再列挙
-  されたら（F5・ファイル操作の完了は全ペインを再列挙する）、走り終えた結果は再列挙より前の
-  状態なので**取り込まずに集め直す**。覚えずに捨てると、走り終えた側は「今もこのフォルダーを
-  表示している」としか見ないため、古いバッジが次の更新まで残る（新規作成したファイルに未追跡
-  バッジが付かない、など）。ホームの読み込み（#681）の `pending` と同じ形。
-- **投入の単位はペインではなくフォルダー。** 結果は `dir_key` キーでペインに依らないので、
-  同じフォルダーを何ペインが表示していても投入は 1 本。そのぶん**対象の項目はそのフォルダーを
-  表示している全ペインぶんを合併する**——どれか 1 ペインの一覧だけを見ると、別のペインだけが
-  再列挙されて新しい項目を持っている場合（片方だけ F5 した直後など）にその項目が走査対象から
-  外れ、そのペインの行にだけバッジが出ない。畳まない側の失敗も対称で、2 本目が毎回 `pending`
-  を立てて結果を捨てて走らせ直す往復が終わらなくなる。
-- 結果の置き場所は**ディレクトリ単位の 2 段**（`dir → パス → バッジ`）。1 段の平坦なパス表に
-  すると、タブを渡り歩くたびに古いフォルダーの結果が残って際限なく育つ。
-- シェル由来のアイコンオーバーレイ（#898）とは**表示口が別**。あちらは `IconRef.overlay` として
-  ベースアイコンへ合成され、こちらは隅のバッジ。両方出ても衝突しない。
+- **Do not call from the UI thread.** `begin` may launch external processes and do network I/O
+  (the same reason as #1198, where a single `Path::exists()` blocked SMB for 47 seconds).
+- **Once per directory.** Per-item I/O is forbidden. `state` only looks up the table `begin` assembled.
+- **The scan is not interrupted.** The heavy part is confined to one call of `begin`, and since that is inside an external process
+  it cannot be interrupted anyway. Results that return after navigating away are discarded by the receiving side.
+- **Do not start a second scan for the same folder, but remember the request.** If the same folder is re-enumerated during a scan
+  (F5, and the completion of a file operation re-enumerates all panes), the finished result is a state from before the re-enumeration, so
+  **do not take it in but gather again**. If it were discarded without remembering, the finished side would see only that "this folder is still being displayed",
+  and a stale badge would remain until the next update (e.g. a newly created file would not get the untracked
+  badge). The same form as `pending` of the Home load (#681).
+- **The unit of submission is the folder, not the pane.** Results are keyed by `dir_key` and independent of the pane, so
+  however many panes display the same folder, the submission is one. In exchange, **the target items are merged across all panes
+  displaying that folder** — looking at only one pane's list would, when only another pane was re-enumerated and has a new item
+  (right after F5 on only one side, etc.), leave that item out of the scan target, and the badge would fail to appear only in that pane's row. The failure of the side that does not fold is symmetric too:
+  a round trip in which a second submission sets `pending` every time, discards the result and reruns would never end.
+- The place to put results is **two levels per directory** (`dir → path → badge`). With a single-level flat path table,
+  the results of old folders would remain as you move among tabs and it would grow without bound.
+- It has a **separate display entry point** from the shell-derived icon overlay (#898). That one is composited onto the base icon as `IconRef.overlay`, and this one is
+  a corner badge. They do not collide even if both appear.
 
-## FileItem メタデータの拡張方針（設計判断）
+## Policy for extending FileItem metadata (design decision)
 
-`FileItem`（`src/domain/file_system.rs`）は name / path / file_type / size / last_modified /
-created / attributes / reparse_tag / relative_dir / subkind の固定フィールドを持つ。追加のメタデータをどこへ置くか、2 方式を比較する。
+`FileItem` (`src/domain/file_system.rs`) has the fixed fields name / path / file_type / size / last_modified /
+created / attributes / reparse_tag / relative_dir / subkind. We compare two approaches for where to put additional metadata.
 
-### 方式 A: `FileItem` へフィールドを追加する
+### Approach A: add fields to `FileItem`
 
-- 長所: アクセスが単純。FS 列挙が値を直接埋められる。
-- 短所: 全 FS 実装・全 `FileItem` 構築点に波及する。列挙で取得できない（＝ FS 外の）データには
-  空値を持たせるだけになり、`FileItem` が肥大化する。
+- Pros: simple access. FS enumeration can fill the values directly.
+- Cons: it spreads to all FS implementations and all `FileItem` construction points. For data that cannot be obtained by enumeration (= outside the FS),
+  it only gives them empty values, and `FileItem` bloats.
 
-### 方式 B: サイドテーブル（安定 ID キーの別マップ）
+### Approach B: a side table (a separate map keyed by stable ID)
 
-- 安定 ID（`FileItemModel` の source index、または path 等の安定キー）→ メタデータの `HashMap` を
-  モデル外に持ち、`RowDecorator` がそれを参照して `ItemRoles` を装飾する。
-- 長所: `FileItem` と全 FS 実装に触れない。データソースが FS 外（タグ DB、比較結果、状態監視）で
-  あるものを疎結合に載せられる。差分更新（#548）の安定 ID 機構をそのまま流用できる。
-- 短所: ルックアップが 1 段増える。
+- Holds a `HashMap` of stable ID (the source index of `FileItemModel`, or a stable key such as the path) → metadata
+  outside the model, and a `RowDecorator` references it to decorate `ItemRoles`.
+- Pros: does not touch `FileItem` or any FS implementation. Items whose data source is outside the FS (the tag DB, comparison results, state watching)
+  can be loaded loosely coupled. The stable ID mechanism of diff updates (#548) can be reused as is.
+- Cons: one more level of lookup.
 
-### 判断
+### Decision
 
-- **列挙で自然に得られる属性**（サイズ・更新日時・作成日時 #1500・属性ビット等）は方式 A
-  （`FileItem` フィールド）。**構築点への波及は `FileItem::new` のシグネチャを据え置き、供給できる
-  FS だけが呼ぶ後付けビルダー（`with_created()` / `with_relative_dir()`）にすれば避けられる**
-  ——`FileItem::new` は非常に多くの箇所から呼ばれており（件数は変わるので `grep` で数え直すこと）、
-  その大半はその属性を持たない FS・合成項目・テスト補助で、引数に足すと全箇所へ `None` を書いて
-  回ることになる。**呼ばない = 既定値**が正しい。
-  供給できない FS が残る点は方式 A の欠点ではなく前提で、列は `----` として出る。
-  **列に出さない値でも同じ**——Box のブックマーク（`FileItem::subkind` / #1873）は列を持たず、
-  読むのはパスコピーの URL 合成 1 か所だけだが、出所が列挙の応答なので方式 A に載る。
-  当時の実測: `FileItem { .. }` の構造体リテラルは全体で **4 か所**（Box / Google Drive / Dropbox の
-  `to_file_item` と `FileItem::new` 本体）で、残りはすべて `FileItem::new` 経由だった（件数は
-  変わるので `grep` で数え直すこと）。
-  「全構築点に波及する」という見立ては後付けビルダーを前提にすると当たらない。
-  **既にあるフィールドを後から広げるのも同じ形**——所在（`relative_dir` / #1303）は「場所」列の
-  ための名前の列だったが、フラット ID のクラウドで祖先を復元する材料が足りず、所在フォルダーの
-  正規ロケーションを併せて運ぶようになった（#1947）。触るのは値を組める producer だけで、
-  組めない producer は `None` のまま——**供給できない FS が残るのは前提**という上と同じ判断。
-- **データソースが FS 外にある属性**（タグ #641、フォルダー比較結果 #861、状態オーバーレイ #479、
-  クラウド同期状態 #1105）は **方式 B（サイドテーブル）を既定とする**。`FileItem` を汚さず、
-  全 FS 実装に触れずに載せられる。
+- **Attributes naturally obtained by enumeration** (size, modification time, creation time #1500, attribute bits, etc.) use approach A
+  (`FileItem` fields). **The spread to construction points can be avoided by keeping the signature of `FileItem::new` as it is and using
+  add-on builders (`with_created()` / `with_relative_dir()`) that only FSes that can supply the value call**
+  — `FileItem::new` is called from a very large number of places (the count changes, so recount with `grep`),
+  and most of them are FSes, synthetic items and test helpers that do not have that attribute; adding it as an argument would mean writing `None` at
+  every one of them. **Not calling = the default value** is correct.
+  That some FSes remain that cannot supply it is not a drawback of approach A but a premise, and the column shows as `----`.
+  **The same holds for values that are not shown in a column** — Box's bookmark (`FileItem::subkind` / #1873) has no column and
+  is read in only one place, the URL composition of path copy, but its origin is the enumeration response, so it rides on approach A.
+  The measurement at the time: struct literals `FileItem { .. }` numbered **4 places** in total (`to_file_item` of Box / Google Drive / Dropbox
+  and the body of `FileItem::new`), and all the rest went through `FileItem::new` (the count changes,
+  so recount with `grep`).
+  The estimate that "it spreads to all construction points" does not hold if you assume add-on builders.
+  **Widening an existing field later is the same form** — the location (`relative_dir` / #1303) was a list of names for the
+  "Location" column, but for flat-id clouds the material for restoring ancestors was insufficient, so it came to also carry the canonical location of the location folder
+  (#1947). Only the producers that can build the value are touched, and producers that cannot stay `None` — **that some FSes remain that cannot supply it is a premise**, the same judgment as above.
+- **Attributes whose data source is outside the FS** (tags #641, folder comparison results #861, status overlays #479,
+  cloud sync state #1105) **default to approach B (side table)**. They can be loaded without polluting `FileItem` and
+  without touching any FS implementation.
 
-方式 B の**サイドテーブルの置き場所は、その値が何に効くかで 2 通り**ある（#1105 で確定）:
+**Where to put the side table of approach B comes in two kinds depending on what the value affects** (settled in #1105):
 
-| 何に効くか | 置き場所 | 反映経路 |
+| What it affects | Where it is placed | Reflection route |
 | --- | --- | --- |
-| 行の色・オーバーレイ | 装飾器が持つ任意のマップ | `RowDecorator::decorate` が `ItemRoles` を装飾 |
-| **列のセル値** | ビュー側 `ViewState.cell_overrides`（安定 ID × 列） | `apply_resolved_cell_text` → renderer が直接引く |
+| Row color / overlays | An optional map held by the decorator | `RowDecorator::decorate` decorates `ItemRoles` |
+| **A column's cell value** | The view-side `ViewState.cell_overrides` (stable ID × column) | `apply_resolved_cell_text` → the renderer looks it up directly |
 
-セル値に `RowDecorator` を使わないのは、`decorate` が同期呼び出しで I/O を伴う値をそこで
-解決できないため（装飾器を複数差せるようになった #865 以降も、この理由は変わらない）。値の取得
-自体は `roles_updater` の非同期解決に載せ、結果だけをビュー側サイドテーブルへ格納する
-（前節「値が非同期解決になる列を足す手順」）。
+The reason `RowDecorator` is not used for cell values is that `decorate` is a synchronous call and cannot resolve there a value that involves I/O
+(this reason does not change even after multiple decorators became pluggable with #865). The acquisition of the value
+itself is put on the asynchronous resolution of `roles_updater`, and only the result is stored in the view-side side table
+(the previous section, "Steps to add a column whose value is resolved asynchronously").
 
-行の色・オーバーレイ側も同じで、**取得は装飾器の外**で行う。1 アイテム単位なら `roles_updater`、
-1 ディレクトリ単位なら `OverlayProvider`（#479）へ載せ、装飾器は組み終わった表を引くだけにする。
+The same goes for the row color / overlay side: **acquisition is outside the decorator**. Per item, put it on `roles_updater`; per directory, on
+`OverlayProvider` (#479), and let the decorator only look up the assembled table.
 
-タグ（#641 / #1317）は**この方針どおりに実装済み**。タグストア（正規 URL → タグ集合）は
-`TagManager`（application）がメモリ上に持ち、`TagDecorator`
-（`src/presentation/itemviews/tag_badges.rs`）が `roles.overlays` と `roles.tags_text` の両方を
-埋める。値はメモリから同期で引けるので、非同期解決経路（`roles_updater`）は通らない。
+Tags (#641 / #1317) are **already implemented according to this policy**. The tag store (canonical URL → set of tags) is held in memory by
+`TagManager` (application), and `TagDecorator`
+(`src/presentation/itemviews/tag_badges.rs`) fills both `roles.overlays` and `roles.tags_text`. The values can be looked up synchronously from memory,
+so it does not go through the asynchronous resolution route (`roles_updater`).
 
-**バッジと列を同じ装飾器が同じ表から埋めている**のが要点で、「バッジは出ているのに列は空」
-という食い違いが起こらない。
+**The key point is that the same decorator fills the badge and the column from the same table**, so the mismatch
+"the badge appears but the column is empty" does not occur.
 
-ただし**可否の軸は 2 つに分けてある**（#479 の `is_active` を 1 つに寄せたのとは違う）。
-ハイコントラストで止めるべきなのは独自色の丸だけで、タグ名・列・チップ・付与メニューまで
-止めると、色を区別しづらい利用者だけが非色覚的な手掛かりを失って機能ごと使えなくなるため
-——`TagState::is_active`（設定由来。ハイコントラストで落ちない）と、色表が空でないか
-（ハイコントラストで落ちる）を別に持つ。詳細は [tags.md](../specs/ui/tags.md)。
+However, **the axes of enablement are split into two** (unlike #479, where `is_active` was merged into one).
+What should be stopped in high contrast is only the dots of custom colors, and if the tag names, the column, the chips and the assignment menu were also stopped,
+only users who have difficulty distinguishing colors would lose their non-color cues and be unable to use the feature at all
+— so `TagState::is_active` (derived from settings; it does not drop in high contrast) and whether the color table is non-empty
+(it drops in high contrast) are held separately. For details, see [tags.md](../specs/ui/tags.md).
 
-行のキーは `item_canonical_url`（`src/application/navigator/item_location.rs`）が導出する。
-**付与側（コンテキストメニュー）と表示側（装飾器）が同じ関数を通る**——別々に導出すると、
-フラット ID のクラウド（Google Drive / Box）で「付けたのに出ない」になる（#774 と同じ罠）。
+A row's key is derived by `item_canonical_url` (`src/application/navigator/item_location.rs`).
+**The assigning side (the context menu) and the displaying side (the decorator) go through the same function** — if derived separately,
+for flat-id clouds (Google Drive / Box) it becomes "assigned but doesn't appear" (the same trap as #774).
 
-## 関連
+## Related
 
-- 可視カラム切替と永続化（#836）: `ViewProperties.visible_columns` は `ColumnId::as_str()` の
-  文字列列で保存する。詳細は [ListView の列定義](../specs/ui/listview.md#5-列定義) と
-  [設定・構成](../specs/operations/configuration.md) の `ViewProperties` の項。
-- 列幅ドラッグ／永続化（#834）・オートフィット（#1499）: `ColumnState.widths` は `ColumnId` キー。
-  オートフィットの対象列も並び順 index ではなく `ColumnId` で運ぶ（#1440）。
-- ソートパイプライン（#540 / #1480）: 列ヘッダークリック → `columns::sort_role(id)` → `SortRole`、
-  または並べ替えコマンド → `SortRole`。どちらも `SortSpec`（主キー＋副キー、#1462）に組んで
-  `ViewSettingsController::request_sort` へ合流する。ロールを足すと、ヘッダーの `Ctrl`+クリックでは
-  そのまま副キーに使える（`sort-then-by-*` コマンドは上の手順 5 で足す）。
-- 可視範囲ベースのロール解決（#534 / #1104 / #1116 / #1121）: 非同期解決列の投入単位・
-  ストリーミング中の再 seed 規則は `src/application/roles_updater.rs` と
-  [../specs/ui/listview.md](../specs/ui/listview.md)「解決を投入するタイミング」節。
-- クラウド同期状態の「状態」列（#1105）: 非同期解決列（`resolved_role`）と既定非表示
-  （`default_visible`）の最初の実例。値は `System.StorageProviderState`
-  （`src/infrastructure/sync_status.rs`）。プロパティが空の Cloud Files 項目
-  （iCloud for Windows の利用者ファイル / フォルダー）はプレースホルダーの属性ビットと
-  reparse tag から 3 区分（オンライン時のみ / このデバイス / 常にこのデバイス）へ
-  フォールバックする（#2092。`SyncStatus::from_cloud_file_attributes`）。
+- Visible column switching and persistence (#836): `ViewProperties.visible_columns` is saved as a sequence of strings of `ColumnId::as_str()`.
+  For details, see [ListView column definitions](../specs/ui/listview.md) (the column definitions section) and the `ViewProperties` item of
+  [Settings and configuration](../specs/operations/configuration.md).
+- Column width dragging / persistence (#834) and auto-fit (#1499): `ColumnState.widths` is keyed by `ColumnId`.
+  The target columns of auto-fit are also carried by `ColumnId` rather than by order index (#1440).
+- Sort pipeline (#540 / #1480): column header click → `columns::sort_role(id)` → `SortRole`,
+  or a sort command → `SortRole`. Both are assembled into a `SortSpec` (primary key + secondary key, #1462) and
+  merge into `ViewSettingsController::request_sort`. Once you add a role, a header `Ctrl`+click can
+  use it as a secondary key as is (the `sort-then-by-*` command is added in step 5 above).
+- Visible-range-based role resolution (#534 / #1104 / #1116 / #1121): the unit of submission of asynchronously resolved columns and the
+  re-seed rule during streaming are in `src/application/roles_updater.rs` and
+  the "When resolution is submitted" section of [../specs/ui/listview.md](../specs/ui/listview.md).
+- The cloud sync state "Status" column (#1105): the first example of an asynchronously resolved column (`resolved_role`) and default-hidden
+  (`default_visible`). The value is `System.StorageProviderState`
+  (`src/infrastructure/sync_status.rs`). For Cloud Files items whose property is empty
+  (iCloud for Windows user files / folders), it falls back from the placeholder's attribute bits and
+  reparse tag to three categories (online only / this device / always this device)
+  (#2092; `SyncStatus::from_cloud_file_attributes`).

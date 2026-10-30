@@ -1,16 +1,16 @@
-# テスト戦略ガイド
+# Testing Strategy Guide
 
-## テスト種別の使い分け
+## Choosing a test type
 
-### ユニットテスト (`src/` 内 `#[cfg(test)]`)
+### Unit tests (`#[cfg(test)]` inside `src/`)
 
-**対象:** domain 層・application 層のビジネスロジック
+**Target:** business logic in the domain and application layers
 
-`MockFileSystem` を依存として注入し、外部 I/O を一切使わずにロジックのみを検証する。
+Inject `MockFileSystem` as the dependency and verify only the logic, without any external I/O.
 
-`JobManager::new(notifier)` は完了通知の受け口（`FileOperationNotifier`）だけを受け取る。ジョブは `request_*` で投入し、
-`CapturingFileOperationNotifier::wait_for_completion` で完了通知を待ってから、`MockFileSystem` の呼び出し履歴と通知を検証する
-（`src/application/job_manager_test/basic_ops_tests.rs` の `test_request_create_dir` の要約）。
+`JobManager::new(notifier)` receives only the sink for completion notifications (`FileOperationNotifier`). Submit a job with `request_*`,
+wait for its completion notification with `CapturingFileOperationNotifier::wait_for_completion`, and then verify the `MockFileSystem` call history and the notifications
+(an abridged version of `test_request_create_dir` in `src/application/job_manager_test/basic_ops_tests.rs`).
 
 ```rust
 use crate::tests::mocks::{CallLog, CapturingFileOperationNotifier, MockFileSystem};
@@ -36,22 +36,22 @@ fn test_request_create_dir() {
 }
 ```
 
-**書くべき場面:** エラーハンドリング分岐、境界値、ユースケースの正常系・異常系
+**When to write them:** error-handling branches, boundary values, the normal and abnormal paths of a use case
 
-**書かなくてよい場面:** Win32 API の動作確認、ファイルシステムの副作用確認
+**When not to write them:** checking how a Win32 API behaves, checking file system side effects
 
 ---
 
-### インフラテスト (`tempfile` 使用)
+### Infrastructure tests (using `tempfile`)
 
-**対象:** `LocalFileSystem` など infrastructure 層の実装
+**Target:** implementations in the infrastructure layer such as `LocalFileSystem`
 
-`tempfile::tempdir()` で一時ディレクトリを作成し、実際のファイルシステム操作を通じて Win32 API の呼び出し結果を検証する。
+Create a temporary directory with `tempfile::tempdir()` and verify the results of Win32 API calls through real file system operations.
 
-**置き場所:** 個々の振る舞いの検証は被テストのそばの `src/` 内 `#[cfg(test)]` に置く
-（`src/infrastructure/local_filesystem/tests.rs` のほか `abnormal_name_tests.rs` / `long_path_tests.rs` / `reparse_point_tests.rs` など）。
-`tests/` に置くのは、クレート外部から公開 API だけで駆動できることの確認（`tests/local_filesystem_test.rs`、#713）と、
-ソースやリポジトリを走査して規約を縛るテスト（下の「自分のソースを読むテスト」）が主。
+**Where to put them:** tests of individual behavior go in `#[cfg(test)]` inside `src/`, next to the code under test
+(`src/infrastructure/local_filesystem/tests.rs`, and also `abnormal_name_tests.rs` / `long_path_tests.rs` / `reparse_point_tests.rs` and so on).
+What goes in `tests/` is mainly the confirmation that the public API alone can drive things from outside the crate (`tests/local_filesystem_test.rs`, #713), and
+the tests that scan the source or the repository to pin conventions (see "Tests that read their own source" below).
 
 ```rust
 use tempfile::tempdir;
@@ -66,266 +66,265 @@ fn test_create_dir_creates_directory() {
 }
 ```
 
-`LocalFileSystem` を使う場合は COM の初期化が必要。初期化は `ComScope` に集約してあるので、
-自前のガードを書かずにテストの先頭で 1 行置く:
+Using `LocalFileSystem` requires COM initialization. Initialization is consolidated in `ComScope`, so
+do not write your own guard; put one line at the top of the test:
 
 ```rust
 let _com = ComScope::new();
 ```
 
-#### 被テストへ渡すパスは、テストが所有するディレクトリの中に置く
+#### Put the paths you pass to the code under test inside a directory the test owns
 
-一時ファイルを `tempfile::NamedTempFile::new()` で作らない。`Drop` が消すのは**そのファイル
-1 個だけ**で、しかも `%TEMP%` 直下に置かれるため、被テストが同じ場所へ別の名前で書いたものは
-誰の所有でもなく残る。実際に `ConfigRepository` の兄弟（`<path>.bak` / `.bak.tmp` /
-`.invalid`）が `cargo test` 1 回につき 6 個ずつ溜まっていた（#1708）。**テストは赤くならない**
-ので、緑を何回回しても気付けない。
+Do not create temporary files with `tempfile::NamedTempFile::new()`. `Drop` removes **only that one
+file**, and since it sits directly under `%TEMP%`, anything the code under test writes next to it under another name
+is owned by nobody and stays behind. In fact the siblings of `ConfigRepository` (`<path>.bak` / `.bak.tmp` /
+`.invalid`) had been piling up, six per `cargo test` run (#1708). **The test does not turn red**,
+so no number of green runs makes you notice.
 
-渡した先が兄弟を書くかどうかは渡す側からは見えないので、いま作らない被テストでも同じ形で書く:
+Whether the code you pass the path to writes siblings is not visible from the passing side, so write it in the same form even for code that does not create them now:
 
 ```rust
 use nextfiler::tests::temp_files::{TempConfig, TempFile};
 
 let dict = TempFile::with_contents("migemo-dict.txt", b"\xe3\x81\x8b\tka\n");
-let config = TempConfig::new(); // 一時ディレクトリ内の空 config.toml + ConfigRepository
+let config = TempConfig::new(); // An empty config.toml in a temporary directory + ConfigRepository
 ```
 
-`tests/temp_file_ownership_test.rs` が走査で縛っている（除外なし）。置き換え先を呼び出し側が
-決める `NamedTempFile::new_in(dir)` は対象外——本番コードの原子的な書き込みはこの形でよい。
+`tests/temp_file_ownership_test.rs` pins this with a scan (no exclusions). `NamedTempFile::new_in(dir)`,
+where the caller decides the destination, is out of scope — production code's atomic writes may use this form.
 
-**書くべき場面:** Win32 API 依存の操作（ファイル作成・削除・コピー・属性変更）の動作確認
+**When to write them:** checking operations that depend on Win32 APIs (creating, deleting and copying files, changing attributes)
 
-**書かなくてよい場面:** ビジネスロジックの分岐検証（それはユニットテストで行う）
-
----
-
-### 統合テスト (外部サービス接続)
-
-**対象:** SFTP / S3 / WebDAV / Seafile / FTP などの外部サービスとの結合
-
-実際のサーバーへの接続が必要なライブテストは、被テストのそばの
-`src/infrastructure/{sftp,s3,webdav,seafile,ftp}_filesystem/live_server_test.rs` に置き、`#[ignore]` で CI から外す。
-実行方法（`cargo test --lib <モジュール>::live_server_test -- --ignored`）と期待するサーバーは各ファイル冒頭のモジュール doc にある。
-`tests/smb_integration_test.rs` は `MockFileSystem` を使うテストで、実接続はしない。
-
-**書くべき場面:** 外部サービスの疎通確認、エンドツーエンドの動作検証
-
-**書かなくてよい場面:** ローカルで完結する処理
+**When not to write them:** verifying branches of business logic (do that with unit tests)
 
 ---
 
-## MockFileSystem の使い方
+### Integration tests (connecting to external services)
 
-`src/tests/mocks/file_system_mock.rs` で定義されている。
+**Target:** integration with external services such as SFTP / S3 / WebDAV / Seafile / FTP
 
-### 基本的な構築
+Live tests that need a connection to a real server go next to the code under test, in
+`src/infrastructure/{sftp,s3,webdav,seafile,ftp}_filesystem/live_server_test.rs`, and are excluded from CI with `#[ignore]`.
+How to run them (`cargo test --lib <module>::live_server_test -- --ignored`) and the server each one expects are in the module doc at the top of each file.
+`tests/smb_integration_test.rs` is a test that uses `MockFileSystem` and makes no real connection.
+
+**When to write them:** checking connectivity to an external service, end-to-end verification
+
+**When not to write them:** processing that completes locally
+
+---
+
+## How to use MockFileSystem
+
+It is defined in `src/tests/mocks/file_system_mock.rs`.
+
+### Basic construction
 
 ```rust
-// 存在するパスを宣言して初期化
+// Initialize by declaring the paths that exist
 let fs = MockFileSystem::new(vec!["C:\\foo", "C:\\foo\\bar.txt"]);
 ```
 
-### 呼び出し履歴の検証
+### Verifying the call history
 
 ```rust
 let calls = fs.get_calls();
 assert!(calls.contains(&CallLog::ListDirectory(PathBuf::from("C:\\foo"))));
 ```
 
-### エラーの注入
+### Injecting errors
 
 ```rust
-// 全オペレーションを失敗させる
+// Make every operation fail
 fs.set_should_fail(true);
 
-// 特定パスの操作のみ失敗させる
+// Make only operations on a specific path fail
 fs.set_error(PathBuf::from("C:\\locked.txt"), "Access denied".to_string());
 ```
 
-### ファイル内容の設定と取得
+### Setting and getting file contents
 
 ```rust
-// 読み込みデータを設定
+// Set the data to be read
 fs.set_read_data(PathBuf::from("C:\\file.txt"), b"hello".to_vec());
 
-// 書き込まれたデータを取得
+// Get the data that was written
 let written = fs.get_write_data(&PathBuf::from("C:\\out.txt"));
 ```
 
-### ディレクトリ一覧のカスタマイズ
+### Customizing directory listings
 
 ```rust
 let items = vec![FileItem::new("child.txt", ...)];
 fs.set_directory_listing(PathBuf::from("C:\\dir"), items);
 ```
 
-### 読み取り専用ファイルシステム
+### A read-only file system
 
-`as_writable()` と `as_compressible()` が `None` を返す `MockReadOnlyFs` で書き込み非対応パスのテストができる:
+`MockReadOnlyFs`, whose `as_writable()` and `as_compressible()` return `None`, lets you test paths that do not support writing:
 
 ```rust
 let fs = MockReadOnlyFs(MockFileSystem::new(vec!["C:\\foo"]));
 ```
 
-### MockFileSystem の拡張
+### Extending MockFileSystem
 
-新しい `FileSystem` トレイトのメソッドを追加した場合は、以下の手順で拡張する:
+When you add a method to the `FileSystem` trait, extend the mock with the following steps:
 
-1. `CallLog` enum に新しいバリアントを追加する
-2. `MockFileSystem` の `impl FileSystem` に該当メソッドを実装し、`CallLog` を記録する
-3. `WritableFileSystem` や `CompressibleFileSystem` に追加した場合は対応する `impl` ブロックに追加する
+1. Add a new variant to the `CallLog` enum
+2. Implement the method in the `impl FileSystem` of `MockFileSystem` and record it in `CallLog`
+3. If you added it to `WritableFileSystem` or `CompressibleFileSystem`, add it to the corresponding `impl` block
 
 ---
 
-## テスト補助（`src/tests/`）
+## Test helpers (`src/tests/`)
 
-`nextfiler::tests` は cfg なしで公開されており、lib のユニットテストからも `tests/` の統合テストからも使える。
+`nextfiler::tests` is public without any cfg, so it can be used from the lib's unit tests and from the integration tests in `tests/`.
 
-| モジュール | 用途 |
+| Module | Purpose |
 | --- | --- |
-| `mocks`（`mocks/`） | `MockFileSystem` ほかテスト用モック |
-| `temp_files` | 被テストへ渡す一時ファイルを兄弟ごと回収できる形で作る（`TempFile` / `TempConfig`、#1708） |
-| `wait` | 非同期の結果を待つ共通の上限とポーリング（#1689） |
-| `i18n` | テストの i18n 初期化（`init_i18n`、#2404） |
-| `recycle_bin` | 実ごみ箱へ送った項目の回収（`temp_dir()`、#1786） |
-| `source`（`source_of!`） | 自分のソースを LF に均して読む（#2039） |
-| `abnormal_names` | 異常名（末尾ピリオド・スペース、予約デバイス名）の材料づくり（#1706） |
-| `long_paths` | `MAX_PATH` を超えるパスの材料づくり（#1327） |
-| `links` | ジャンクション／シンボリックリンクの材料づくり（#1402 / #1516） |
-| `zip_fixtures` | UTF-8 フラグを持たない ZIP（CP932 のエントリ名）の生成 |
-| `modal_pump` | モーダルの「投函→配送」をウィンドウ無しで同期に回す（#1942） |
+| `mocks` (`mocks/`) | `MockFileSystem` and other mocks for tests |
+| `temp_files` | Create the temporary files passed to the code under test in a form that can be reclaimed together with their siblings (`TempFile` / `TempConfig`, #1708) |
+| `wait` | The common limit and polling for waiting on asynchronous results (#1689) |
+| `i18n` | i18n initialization for tests (`init_i18n`, #2404) |
+| `recycle_bin` | Reclaiming items sent to the real Recycle Bin (`temp_dir()`, #1786) |
+| `source` (`source_of!`) | Read your own source with line endings normalized to LF (#2039) |
+| `abnormal_names` | Build material for abnormal names (trailing periods and spaces, reserved device names) (#1706) |
+| `long_paths` | Build material for paths longer than `MAX_PATH` (#1327) |
+| `links` | Build material for junctions and symbolic links (#1402 / #1516) |
+| `zip_fixtures` | Generate ZIPs without the UTF-8 flag (CP932 entry names) |
+| `modal_pump` | Run a modal's "post → dispatch" synchronously without a window (#1942) |
 
 ---
 
-## 非同期の結果を待つ
+## Waiting for asynchronous results
 
-ワーカースレッドが返す結果（ジョブの完了通知・チャネル送信・監視の立ち上がり）を待つときは、
-**固定 `sleep` ではなく観測点でポーリングする**（#1076 / #1143）。その待ちに付ける上限は
-`nextfiler::tests::wait` の共通値を使う（#1689）。
+When you wait for a result that a worker thread returns (a job completion notification, a channel send, a watcher coming up),
+**poll at an observation point instead of using a fixed `sleep`** (#1076 / #1143). For the limit on that wait, use the common value in
+`nextfiler::tests::wait` (#1689).
 
 ```rust
-// 完了通知を待つ（notifier モックのメソッド）
+// Wait for the completion notification (a method of the notifier mock)
 notifier.wait_for_completion(file_op::HASH_FILES);
 
-// 任意の条件を待つ
-crate::tests::wait::until(|| !asked.lock().unwrap().is_empty(), "背景ジョブからの解決要求");
+// Wait for an arbitrary condition
+crate::tests::wait::until(|| !asked.lock().unwrap().is_empty(), "resolution request from a background job");
 
-// チャネル受信の上限
-rx.recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT).expect("結果が届くべき");
+// The limit for receiving on a channel
+rx.recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT).expect("the result should arrive");
 ```
 
-**上限は「速さの検査」ではない。** 壊れたとき（通知を発行しない・スレッドを起こさない）に永久に
-待たないためだけに置くので、**短く取ってはいけない**。20 コア機の実測で、完了通知が届くまでの
-時間は無負荷なら最大 92ms、CPU を飽和させると 2.3s まで伸び、さらに負荷を上げると
-**5 秒を超えて実際にテストが落ちた**（落ちる顔ぶれは実行ごとに変わり、単独実行では必ず緑になる）。
+**The limit is not a "speed check".** It exists only so that, when something is broken (the notification is never issued, the thread is never woken),
+the test does not wait forever, so **it must not be set short**. Measured on a 20-core machine, the time until a completion notification arrived was
+at most 92ms with no load, stretched to 2.3s when the CPU was saturated, and under still more load
+**exceeded 5 seconds and the test actually failed** (the set of failing tests changed from run to run, and it was always green when run alone).
 
-**「来ないこと」を見る負の確認は別。** `recv_timeout(Duration::from_millis(200))` で
-`Err(Timeout)` を期待する形は、待ち時間そのものが検査の中身なので延ばさない。
+**A negative check that looks for something "not coming" is different.** A form that expects
+`Err(Timeout)` from `recv_timeout(Duration::from_millis(200))` has the wait time itself as the content of the check, so do not lengthen it.
 
-秒単位のリテラルを締切に直書きしていないことは `tests/test_wait_budget_test.rs` が走査で押さえる。
-
----
-
-## i18n の文言を見るテスト
-
-lib のユニットテスト（`src/` 内）と統合テスト（`tests/`）の両方の規約（#2656）。統合テストは
-別バイナリで別のローダーを持つが、`nextfiler::tests` は cfg なしで公開されているので同じ補助を
-`nextfiler::tests::i18n::init_i18n()` として呼べる。
-
-未初期化の `fl!` は**メッセージキーをそのまま返す**。登録名・件数の差し込みや訳文の中身を
-見るテストは、先頭で `crate::tests::i18n::init_i18n()` を呼ぶ（#2404）。呼ばないと、同じ
-テストバイナリの他のテストが先に初期化した順でだけ通る実行順依存になり、単独実行で落ちる
-（#2401）。
-
-- **直接 `i18n::init` を呼ばない。** 言語の引数や事後条件がばらつくので、1 か所に寄せてある。
-  `tests/test_i18n_init_test.rs` が走査で縛る。
-- **最初の `fl!` / `tr` より前に初期化する。** 期待値と製品側の解決の合間に並行テストが初期化
-  すると片側だけ訳文になる（#2652）。本体で直接呼ぶか、初期化を持つ同じファイルの関数
-  （`setup()` など。何段包んでもよい）を呼ぶ。`tests/i18n_test_init_order_test.rs` が縛る。
-- **ロケールは切り替えない。** ローダーはプロセス全体で 1 つで、並行に走る他のテストへ波及する。
-  言語ごとの値は ftl を直接読む（`layout_constants.rs` の `ftl_message`）。
-  例外は `change_language` そのものを検査する統合テストで、**1 ファイルに `#[test]` を 1 本だけ**
-  置いてプロセスを専有させる（統合テストはファイルごとに別プロセス）。本数は
-  `tests/i18n_test_init_order_test.rs` が縛り、このファイルは初期化順の検査から外れる。
-- **期待値にキーを直書きしない。** `fl!` / `i18n::tr` / `i18n::resolved_like` で期待値を作る
-  （`tests/i18n_key_expectation_test.rs`）。
-- **単独実行で落ちるテストは `tools/audit_test_isolation.ps1` で洗い出せる。** lib テストを
-  1 本ずつ別プロセスで流す手動の監査（CI では回さない。導入時は全件約 9,500 本・20 並列で 2 分弱だった）。#2401 の実行順依存は
-  これで検出できる。
+`tests/test_wait_budget_test.rs` ensures with a scan that no literal in seconds is hard-coded as a deadline.
 
 ---
 
-## 自分のソースを読むテスト
+## Tests that look at i18n text
 
-「書き方」を縛るテスト（関数本体を切り出して禁止語を探す・定義がマクロの外に無いことを見る）は
-`include_str!` で自分のソースを読む。**直に `include_str!("自分.rs")` と書かず、
-`crate::source_of!` を通す**（#2039）。
+The conventions for both the lib's unit tests (inside `src/`) and the integration tests (`tests/`) (#2656). An integration test is a
+separate binary with a separate loader, but `nextfiler::tests` is public without any cfg, so the same helper can be called as
+`nextfiler::tests::i18n::init_i18n()`.
+
+An uninitialized `fl!` **returns the message key as is**. A test that looks at a registered name, the insertion of a count or the contents of a translated string
+calls `crate::tests::i18n::init_i18n()` at the top (#2404). If it does not, the test passes only in the order in which
+other tests in the same test binary happened to initialize first — an execution-order dependency — and fails when run alone
+(#2401).
+
+- **Do not call `i18n::init` directly.** The language argument and the postconditions vary, so it is consolidated in one place.
+  `tests/test_i18n_init_test.rs` pins this with a scan.
+- **Initialize before the first `fl!` / `tr`.** If a concurrent test initializes between the expected value and the product's own resolution,
+  only one side becomes the translated string (#2652). Call it directly in the body, or call a function in the same file that does the initialization
+  (such as `setup()`; any number of wrapping levels is fine). `tests/i18n_test_init_order_test.rs` pins this.
+- **Do not switch the locale.** There is one loader per process, and it spills over into other tests running concurrently.
+  Read the per-language values directly from the ftl (`ftl_message` in `layout_constants.rs`).
+  The exception is an integration test that checks `change_language` itself, which **has exactly one `#[test]` per file**
+  so that it has the process to itself (each integration test file is a separate process). The count is
+  pinned by `tests/i18n_test_init_order_test.rs`, and this file is excluded from the initialization-order check.
+- **Do not hard-code keys in expected values.** Build the expected values with `fl!` / `i18n::tr` / `i18n::resolved_like`
+  (`tests/i18n_key_expectation_test.rs`).
+- **Tests that fail when run alone can be found with `tools/audit_test_isolation.ps1`.** It is a manual audit that runs the lib tests
+  one at a time, each in its own process (not run in CI; when introduced, all of about 9,500 tests at 20 in parallel took just under 2 minutes). The execution-order dependency of #2401 can be
+  detected with it.
+
+---
+
+## Tests that read their own source
+
+Tests that pin "how things are written" (cutting out a function body and looking for forbidden words, checking that a definition does not exist outside a macro)
+read their own source with `include_str!`. **Do not write `include_str!("<own file>.rs")` directly;
+go through `crate::source_of!`** (#2039).
 
 ```rust
-let source = crate::source_of!("job_list.rs");   // String。改行は LF に均してある
+let source = crate::source_of!("job_list.rs");   // A String. Line endings are normalized to LF
 let body = &source[start..];
-let end = body.find("\n}\n").expect("本体の終わりが見つからない");
+let end = body.find("\n}\n").expect("end of the body not found");
 ```
 
-`include_str!` はバイト列をそのまま渡すので、作業ツリーが CRLF の機械では `"\n}\n"` のような
-LF を含むパターンが何にも当たらない。そのとき落ちるのは検査対象ではなく `expect` のほうで、
-「壊れていることには気付けるが理由が分からない」赤になる。しかも CI のチェックアウトは LF
-なので **CI は緑のまま開発機だけが赤くなる**（#2019 の 2 本がこの形で main に入った）。
-作業ツリー自体は `.gitattributes` で LF に固定してある（→ [開発者ガイド 2. Git 運用ルール](guide.md#2-git-運用ルール)）が、
-宣言より前の checkout やエディターが CRLF で作った新規ファイルでは効かないので、読む側でも均す。
+`include_str!` passes the bytes as they are, so on a machine whose working tree is CRLF, a pattern that contains an LF such as `"\n}\n"` matches nothing.
+What fails then is the `expect`, not the thing under inspection, which makes a red of the kind
+"you can tell something is broken but not why". Moreover, since CI's checkout is LF,
+**CI stays green and only the development machine turns red** (two tests of #2019 got into main in this form).
+The working tree itself is pinned to LF by `.gitattributes` (→ [Developer Guide 2. Git workflow](guide.md#2-git-workflow)), but
+it does not take effect for a checkout made before the declaration or for a new file an editor created with CRLF, so the reading side normalizes as well.
 
-直に `include_str!("….rs")` していないことは `tests/source_reading_eol_test.rs` が走査で押さえる。
-`source_of!` が実際に CRLF を均していることは、CRLF のまま保つフィクスチャ
-（`src/tests/fixtures/crlf_sample.txt`、`.gitattributes` で `-text`）を読む単体テストが測る——
-作業ツリーが LF に揃ったあとは、この 1 本が無いと正規化を消しても永久に緑のままになる。
+`tests/source_reading_eol_test.rs` ensures with a scan that nothing reads `include_str!("….rs")` directly.
+That `source_of!` actually normalizes CRLF is measured by a unit test that reads a fixture kept as CRLF
+(`src/tests/fixtures/crlf_sample.txt`, `-text` in `.gitattributes`) —
+once the working tree is uniformly LF, without this one test the result stays green forever even if you delete the normalization.
 
-リポジトリ全体を読んで「書き方」を縛る走査は `tests/` の結合テストに置く
-（`tests/common/mod.rs` の `rust_files` / `lex`）。`tests/temp_file_ownership_test.rs`（#1708。
-上記「被テストへ渡すパス」）と `tests/archive_source_open_scan_test.rs`（#2122。書庫の読み口が
-素の `File::open` へ戻らないことを、対象を glob で導出したうえで非テスト行だけ検査する）が
-その型で、**禁じた形を検出すること**と**許す形を検出しないこと**を組み立てた入力で固定する
-テストを走査本体とは別に持つ（走査本体は「違反ゼロ」しか主張しないので、目印の作り方を壊しても
-緑のまま通る）。
+Scans that read the whole repository and pin "how things are written" go in the integration tests in `tests/`
+(`rust_files` / `lex` in `tests/common/mod.rs`). `tests/temp_file_ownership_test.rs` (#1708;
+"the paths passed to the code under test" above) and `tests/archive_source_open_scan_test.rs` (#2122; checks only non-test lines,
+with the targets derived by glob, so that the archive reading path does not go back to a bare `File::open`) are of that kind, and
+they have, separately from the scan body, tests that fix **detecting the forbidden form** and **not detecting the allowed form** with constructed inputs
+(the scan body asserts only "zero violations", so it would pass green even if the way the marker is built were broken).
 
 ---
 
-## Win32 API テストの CI 制約
+## CI constraints on Win32 API tests
 
-CI は `windows-latest` ランナーのみで実行される（`.github/workflows/` 参照）。
+CI runs only on the `windows-latest` runner (see `.github/workflows/`).
 
-クレート全体が Windows 専用で、他プラットフォームではコンパイルすら通らないため、この制約は意図的なものである。
+The whole crate is Windows-only and does not even compile on other platforms, so this constraint is intentional.
 
-**Win32 API を使うテストのチェックリスト:**
-- 置き場所は上の「インフラテスト」の規約に従う（被テストのそばの `src/` 内 `#[cfg(test)]`、公開 API 経由の確認と走査は `tests/`）
-- **シェルの verb（`IContextMenu::InvokeCommand`）を実行するテストは `#[ignore]` にする**（#2683）。ごみ箱の `undelete` / `delete` はシェルの進捗窓を開発者の画面に出し、抑止する手段が無い。`tests/shell_verb_test_ignored_test.rs` が、verb に届く関数の呼び出しを含む非 `#[ignore]` のテストを禁じる
-- `use windows::...` のインポートが必要な場合は `Cargo.toml` の `dev-dependencies` を確認する
-- COM を使う場合は各テスト関数の先頭で `let _com = ComScope::new();`（初期化 API を直接呼ばない）
-- `tempfile` で一時**ディレクトリ**を作成し、被テストへ渡すパスはその中に置く（`NamedTempFile::new()` は使わない、#1708）
-- **ごみ箱へ送りうる材料は `nextfiler::tests::recycle_bin::temp_dir()` の下に作る**（#1786 / #1920 / #1929 / #1935）。素の `tempfile::tempdir()` だと、送った項目も**被テストの内部で送られた項目**（FS 跨ぎ move の出所削除など）も実ごみ箱に残り続ける。**この漏れはテストを赤くしない**ので、気付くのは人がごみ箱を覗いたときになる。判断に迷うなら `recycle_bin::temp_dir()` を選んでよい（費用はごみ箱の件数に比例する列挙 1 回）
-  - 回収は 3 段（#1935）。`Recycled` がテスト自身の送りぶんを、`SweptTempDir` が被テスト内部の送りぶんを、どちらも `Drop` で片付ける。**`Drop` はプロセスごと落ちた回には届かない**ので、`temp_dir()` はプロセスにつき 1 回、`%TEMP%` に残った「もう走っていない回」の一時ディレクトリをごみ箱ごと片付ける
-  - 回収は**シェルの `undelete` verb を通さない**（#1922）。元の場所へ戻すのではなく `$R` と対の `$I` を直接消す——verb は進捗集約（「N 件の実行中のアクション」）へ登録され、それを抑止する手段が無いため。`IFileOperation` 側（copy/move/delete）は `FOF_SILENT` で抑止しているので、**実シェルを叩くテストを足すときは UI を抑止できる経路か確かめる**
-  - 回収できなかった分は標準エラーへ `[recycle-bin-residue]` を付けて出る。**`cargo test` の出力にこの目印があれば、ごみ箱か `%TEMP%` に残骸が残っている**（テストは赤くならない）
-  - **消せなかった `$I` は書き留めて次の実行が拾い直す**（#1969）。`$R` を消したあとで対の `$I` を消せなかった回（別プロセスが削除共有なしで開いている）、その孤立 `$I` は**どの列挙にも出ない**ので、その場で名指ししておく以外に拾う手が無い。書き留め先は `%TEMP%` の目印付きディレクトリ（失敗した回にしか作られない）で、次の実行の `reap_orphans` がそのまま拾って消し直し、記録が空になれば書き留め先ごと片付く
-  - **テストが自分で復元しても回収は要る**（#1964）。復元（`undelete` verb）が消すのは `$R` だけで、対の `$I` はごみ箱に残る——Explorer の「元に戻す」でも同じ Windows の挙動である。**孤立 `$I` はシェルの列挙に出ない**ので `SweptTempDir` の掃き出しにも利用者のごみ箱にも現れず、`SHQueryRecycleBin` に数えられないため容量上限の自動削除も「ごみ箱を空にする」も効かない。`$R` パスを握る `Recycled` だけが対を求められるので、**復元済みの項目もガードの回収対象に残す**（自分で `restore_items` を呼ぶテストでもガードを手放さない。ただし verb を叩くそのようなテストは上の規約（#2683）で `#[ignore]` の手動実行になる）
+**Checklist for tests that use the Win32 API:**
+- Follow the conventions of "Infrastructure tests" above for where to put them (`#[cfg(test)]` inside `src/` next to the code under test; checks through the public API and scans go in `tests/`)
+- **Mark a test that executes a shell verb (`IContextMenu::InvokeCommand`) with `#[ignore]`** (#2683). The Recycle Bin's `undelete` / `delete` show the shell's progress window on the developer's screen, and there is no way to suppress it. `tests/shell_verb_test_ignored_test.rs` forbids a non-`#[ignore]` test that contains a call to a function that reaches a verb
+- If you need a `use windows::...` import, check `dev-dependencies` in `Cargo.toml`
+- When you use COM, put `let _com = ComScope::new();` at the top of each test function (do not call the initialization API directly)
+- Create a temporary **directory** with `tempfile`, and put the paths you pass to the code under test inside it (do not use `NamedTempFile::new()`, #1708)
+- **Create material that could be sent to the Recycle Bin under `nextfiler::tests::recycle_bin::temp_dir()`** (#1786 / #1920 / #1929 / #1935). With a plain `tempfile::tempdir()`, both the items you sent and **the items sent inside the code under test** (such as the source deletion of a cross-FS move) stay in the real Recycle Bin. **This leak does not turn the test red**, so you only notice when someone looks into the Recycle Bin. When in doubt, you may choose `recycle_bin::temp_dir()` (the cost is one enumeration proportional to the number of items in the Recycle Bin)
+  - Reclamation has three stages (#1935). `Recycled` clears what the test itself sent, and `SweptTempDir` clears what was sent inside the code under test, both on `Drop`. **`Drop` does not reach a run where the whole process went down**, so `temp_dir()` cleans up, once per process, the temporary directories in `%TEMP%` left by "runs that are no longer running", Recycle Bin entries included
+  - Reclamation **does not go through the shell's `undelete` verb** (#1922). Instead of returning items to their original location, it directly deletes the `$I` that pairs with the `$R` — because a verb registers with the progress aggregation ("N actions in progress") and there is no way to suppress that. The `IFileOperation` side (copy/move/delete) is suppressed with `FOF_SILENT`, so **when you add a test that hits the real shell, check that it uses a route where the UI can be suppressed**
+  - What could not be reclaimed is printed to standard error with `[recycle-bin-residue]` attached. **If this marker appears in the output of `cargo test`, leftovers remain in the Recycle Bin or `%TEMP%`** (the test does not turn red)
+  - **A `$I` that could not be deleted is written down and picked up again by the next run** (#1969). When the paired `$I` could not be deleted after the `$R` was deleted (another process has it open without delete sharing), that orphaned `$I` **appears in no enumeration**, so the only way to pick it up is to name it on the spot. The place it is written down is a marked directory in `%TEMP%` (created only by a run that failed), and `reap_orphans` of the next run picks it up as is and deletes it again, and once the record is empty, the place is cleaned up too
+  - **Reclamation is needed even when the test restores by itself** (#1964). A restore (the `undelete` verb) deletes only the `$R`, and the paired `$I` stays in the Recycle Bin — Explorer's "Undo" behaves the same, this being Windows behavior. **An orphaned `$I` does not appear in the shell's enumeration**, so it appears neither in the sweep of `SweptTempDir` nor in the user's Recycle Bin, and since `SHQueryRecycleBin` does not count it, neither the automatic deletion at the capacity limit nor "Empty Recycle Bin" is effective. Only `Recycled`, which holds the `$R` path, can find the pair, so **keep restored items as targets of the guard's reclamation too** (even a test that calls `restore_items` itself does not let go of the guard. However, such a test that hits a verb is a manual run with `#[ignore]` under the convention above (#2683))
 
 ---
 
-## テストを書くべきか判断するフロー
+## Flow for deciding whether to write a test
 
 ```
-新しいコードを書いた
+You wrote new code
         │
-        ├─ domain / application 層のロジック？
-        │         └─ Yes → ユニットテストを書く（MockFileSystem 使用）
+        ├─ Logic in the domain / application layer?
+        │         └─ Yes → write a unit test (using MockFileSystem)
         │
-        ├─ Win32 API を直接呼び出す infrastructure の実装？
-        │         └─ Yes → インフラテストを書く（tempfile 使用）
+        ├─ An infrastructure implementation that calls the Win32 API directly?
+        │         └─ Yes → write an infrastructure test (using tempfile)
         │
-        ├─ 外部サービス（SFTP / S3 / WebDAV など）との結合？
-        │         └─ Yes → ライブテストを書く（#[ignore] で通常 CI はスキップ）
+        ├─ Integration with an external service (SFTP / S3 / WebDAV, etc.)?
+        │         └─ Yes → write a live test (normal CI skips it with #[ignore])
         │
-        └─ UI（presentation）？
-                  ├─ 状態遷移・コマンド処理など → ユニットテストを書く
-                  │    （モーダルは src/tests/modal_pump.rs でウィンドウ無しに回せる）
-                  └─ 実ウィンドウでの見た目・操作感 → 手動確認
+        └─ UI (presentation)?
+                  ├─ State transitions, command handling, etc. → write a unit test
+                  │    (a modal can be run without a window with src/tests/modal_pump.rs)
+                  └─ Look and feel in a real window → manual check
 ```
