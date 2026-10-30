@@ -460,25 +460,40 @@ cannot answer this, because it returns the spelling it was given.
 
 Opening an item from the file list (`Enter`, a double-click: `listview_notify_handler.rs`
 `handle_item_activated`; *Open*: `NavigationHandler::open_focused_item`; `X`:
-`FileExecuteController::handle_execute_file`) branches on `item.file_type` only. `Directory`
-navigates into the folder and `ParentDir` goes up; everything else, `Symlink` included, goes to
-`FileExecuteController::open_file_item`. A link file (`.lnk` / `.url`) is resolved there first by a
-background job, whatever the file system (`request_link_resolution`), and its target is opened. For
-any other item the SFTP file system has neither `as_shell_actionable` nor `as_web_openable`, and its items
-are not OS paths that `[[open_rules]]` could pass on, so the result is the
-`ExternalOpenUnavailable` notice. Consequences:
+`FileExecuteController::handle_execute_file`) branches on `item.file_type`. `Directory` navigates
+into the folder and `ParentDir` goes up; everything else goes to
+`FileExecuteController::open_non_directory_item`.
 
-- **A link to a folder does not open as a folder**; enter its target by typing the path in the
-  address bar.
-- **A file on SFTP other than a link file is not opened by `Enter` either**: nothing downloads it to
-  a temporary file for an external app.
+- **A symbolic link** (`Symlink`, on a file system that cannot hand paths to the shell) is resolved
+  first by a background job (#2879, `request_symlink_resolution` → `ShortcutResolveJob` with
+  `LinkSubject::Symlink`). The job calls `get_item`, which follows the link (`STAT`):
+  - a folder target enters **the link row itself** through the same entry as a folder row
+    (`open_directory_listing_item`), so the address keeps the link's path
+    (`/upload/2805link`, not `/upload/2805real`) and *Up* returns to the folder holding the link;
+  - a file target (or a kind the file system cannot tell) continues to the file route below,
+    `open_file_item` — so a link named `.url` / `.lnk` still has its contents resolved;
+  - a missing target (`NoSuchFile`) shows `error-symlink-target-not-found`, and any other failure
+    `error-symlink-target-unreadable`, both naming the link (the target string is not read).
+- **Any other item** goes to `FileExecuteController::open_file_item`. A link file (`.lnk` / `.url`)
+  is resolved there first by a background job, whatever the file system
+  (`request_link_resolution`), and its target is opened. Otherwise the SFTP file system has neither
+  `as_shell_actionable` nor `as_web_openable`, and its items are not OS paths that
+  `[[open_rules]]` could pass on, so the result is the `ExternalOpenUnavailable` notice: **a file
+  on SFTP other than a link file is not opened by `Enter`** — nothing downloads it to a temporary
+  file for an external app (#2880).
 
-Measured against OpenSSH (`atmoz/sftp`) for #2879 and #2880: a link to a folder is listed among the
-files (type *File*, the size is the length of the link target), and `Enter` and the `execute`
-command (`X`) on it or on a regular file each show the `error-external-open-unavailable` toast and
-start no process. Double-click was not driven; it reaches the same `handle_item_activated`.
-Typing the link's path in the address bar does open the target folder. The fixes are tracked in
-#2879 (enter a link to a folder) and #2880 (open a file through a temporary copy).
+The listing is unchanged: a link to a folder is still listed among the files (type *File*, the size
+is the length of the link target), because knowing the target kind would cost one `STAT` per link.
+The middle-click "open in a new tab" acts on `Directory` rows only and does nothing on a link.
+
+FTP also lists links as `Symlink`, and the job is submitted for them too (only the shell capability
+is checked). Its `stat` reads the parent's `LIST` and does not follow the link, so on success the
+job cannot tell the target kind and the row keeps the file route after one `LIST` round trip; a
+failed lookup is reported naming the link, as on SFTP.
+
+Measured against OpenSSH (`atmoz/sftp`) before #2879: `Enter` and the `execute` command (`X`) on a
+link to a folder each showed the `error-external-open-unavailable` toast and started no process;
+typing the link's path in the address bar opened the target folder.
 
 ---
 

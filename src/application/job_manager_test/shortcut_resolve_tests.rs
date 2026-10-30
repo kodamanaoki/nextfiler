@@ -7,8 +7,8 @@
 //! どちらも確定できなければ `Unresolved`（＝`.url` 自体をシェルへ委譲＝ブラウザー）へ落とす。
 
 use crate::application::job_manager::{
-    JobManager, NoopShortcutResolvedNotifier, ShortcutResolveJob, ShortcutResolveRequest,
-    ShortcutResolvedNotifier, ShortcutResolvedPayload,
+    JobManager, LinkSubject, NoopShortcutResolvedNotifier, ShortcutResolveJob,
+    ShortcutResolveRequest, ShortcutResolvedNotifier, ShortcutResolvedPayload,
 };
 use crate::application::navigator::CloudFileSystems;
 use crate::domain::file_system::FileSystem;
@@ -101,7 +101,7 @@ fn run_job_on(
             view_id: crate::application::roles_updater::ViewId(1),
             link_path: std::path::PathBuf::from("C:\\link.url"),
             link_name: "link.url".to_string(),
-            kind: LinkKind::Internet,
+            subject: LinkSubject::File(LinkKind::Internet),
             source_fs,
         },
         resolver: resolver.clone(),
@@ -317,6 +317,115 @@ fn leaves_remote_shortcut_file_results_untouched() {
         run_job_on(ShortcutTarget::LocalFile(target.clone()), None, cloud).0,
         ShortcutTarget::LocalFile(target)
     );
+}
+
+/// SFTP 上のシンボリックリンクの行を解決ジョブへ通し、`(確定結果, 解決器が呼ばれたか, 運ばれた行)`
+/// を返す（#2879）。`fs` はリンクの置き場所（シェル能力なし）。
+fn run_symlink_job(
+    fs: Arc<MockFileSystem>,
+    link: &str,
+) -> (
+    ShortcutTarget,
+    Option<ResolveEntry>,
+    Option<crate::domain::FileItem>,
+) {
+    let (tx, rx) = mpsc::channel();
+    struct PayloadNotifier(Mutex<mpsc::Sender<ShortcutResolvedPayload>>);
+    impl ShortcutResolvedNotifier for PayloadNotifier {
+        fn notify_shortcut_resolved(&self, payload: ShortcutResolvedPayload) {
+            let _ = self.0.lock().unwrap().send(payload);
+        }
+    }
+    let jm = JobManager::new(Arc::new(
+        crate::tests::mocks::CapturingFileOperationNotifier::new(),
+    ));
+    let resolver = Arc::new(StubResolver::new(ShortcutTarget::Unresolved));
+    let row = crate::domain::FileItem::new(
+        "link".to_string(),
+        std::path::PathBuf::from(link),
+        crate::domain::FileType::Symlink,
+        8,
+        None,
+        0,
+    );
+    jm.submit(Box::new(ShortcutResolveJob {
+        request: ShortcutResolveRequest {
+            pane_index: 0,
+            view_id: crate::application::roles_updater::ViewId(1),
+            link_path: std::path::PathBuf::from(link),
+            link_name: "link".to_string(),
+            subject: LinkSubject::Symlink(row),
+            source_fs: fs,
+        },
+        resolver: resolver.clone(),
+        cloud_fs: Arc::new(CloudFileSystems::new()),
+        shortcut_notifier: Arc::new(PayloadNotifier(Mutex::new(tx))),
+    }));
+    let payload = rx
+        .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
+        .expect("解決完了が通知されるべき");
+    let entry = *resolver.entry.lock().unwrap();
+    (payload.target, entry, payload.symlink_item)
+}
+
+/// シンボリックリンクは**置き場所の FS にたどらせて**種別を決める（#2879）。参照先がフォルダーなら
+/// リンク行そのものへ入る指示（`LinkedDirectory`）を返し、行を UI へ持ち帰る。リンクファイル用の
+/// 解決器（中身を読む）は呼ばない——SFTP のリンクには読む中身が無い。
+#[test]
+fn symlink_to_directory_resolves_to_linked_directory() {
+    let link = "/upload/link";
+    let fs = Arc::new(MockFileSystem::new(vec![link]));
+    fs.mark_as_dir(std::path::PathBuf::from(link));
+
+    let (target, entry, row) = run_symlink_job(fs, link);
+    assert_eq!(target, ShortcutTarget::LinkedDirectory);
+    assert_eq!(
+        entry, None,
+        "シンボリックリンクにリンクファイルの解決器を使わない"
+    );
+    let row = row.expect("フォルダー行と同じ入口へ流すため、行を持ち帰るべき");
+    assert_eq!(row.path, std::path::PathBuf::from(link));
+    assert_eq!(row.file_type, crate::domain::FileType::Symlink);
+}
+
+/// 参照先がファイルなら従来のファイル経路（`File` → 項目自体を FS の能力どおりに開く）。
+#[test]
+fn symlink_to_file_resolves_to_file_route() {
+    let link = "/upload/flink";
+    let fs = Arc::new(MockFileSystem::new(vec![link]));
+    assert_eq!(run_symlink_job(fs, link).0, ShortcutTarget::File);
+}
+
+/// 参照先が無い（たどった先が `PathNotFound`）ならリンク切れ。
+#[test]
+fn dangling_symlink_resolves_to_broken_link() {
+    let link = "/upload/dangling";
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    fs.script_get_item(
+        std::path::PathBuf::from(link),
+        vec![crate::tests::mocks::file_system_mock::GetItemStep::NotFound],
+    );
+    assert_eq!(run_symlink_job(fs, link).0, ShortcutTarget::BrokenLink);
+}
+
+/// 「無い」以外の失敗は確かめられなかったことを返す。ファイル経路へ落とすと、フォルダーへの
+/// リンクに「このファイルを開けない」の通知が出る。
+#[test]
+fn unreadable_symlink_target_is_reported_not_opened_as_file() {
+    let link = "/upload/denied";
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    fs.set_get_item_error(std::path::PathBuf::from(link), "permission denied".into());
+    assert_eq!(run_symlink_job(fs, link).0, ShortcutTarget::UnreadableLink);
+}
+
+/// リンクをたどらない FS（FTP の `stat` は親の LIST から引くので `Symlink` のまま返る）では
+/// 種別を決められないので従来経路（`Unresolved`）へ落とす。フォルダーと決めつけて入らない。
+#[test]
+fn symlink_on_non_following_filesystem_falls_back() {
+    let link = "/pub/link";
+    let fs = Arc::new(MockFileSystem::new(vec![link]));
+    fs.mark_as_symlink(std::path::PathBuf::from(link));
+    assert_eq!(run_symlink_job(fs, link).0, ShortcutTarget::Unresolved);
 }
 
 /// no-op 通知先が公開されていることの確認（ヘッドレス構成の回帰）。

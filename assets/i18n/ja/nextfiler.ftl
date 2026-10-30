@@ -1439,6 +1439,8 @@ error-external-open-unavailable = このファイルを開くための URL を�
 # カーソル行の 1 件だから（#1886）。
 error-edit-action-unavailable = このファイルを編集できるアプリが関連付けられていません。
 error-shortcut-target-not-found = ショートカットの参照先が見つかりません: {$path}
+error-symlink-target-not-found = シンボリックリンク「{$name}」のリンク先が見つかりません。
+error-symlink-target-unreadable = シンボリックリンク「{$name}」のリンク先を確認できませんでした。
 error-link-privilege-required = シンボリックリンクの作成には開発者モードの有効化か管理者権限が必要です。
 error-hardlink-across-volumes = ハードリンクは元のファイルと同じボリューム内でのみ作成できます。
 error-link-replaces-source = リンク先そのものをリンクで置き換えることはできません: {$name}

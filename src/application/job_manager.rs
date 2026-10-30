@@ -39,11 +39,11 @@ pub use jobs::{
     DuplicateNameResolveJob, DuplicateNameResolveRequest, DuplicateReference, DuplicateScanJob,
     DuplicateScanRoot, DuplicateSeries, ExportListJob, ExportOutcome, ExportTarget, ExtractJob,
     FileHashJob, FileJob, FilteredDeleteScan, FilteredDeleteScanJob, FolderSizeJob,
-    InfoMetadataJob, JobContext, JobLane, JoinFilesJob, ListDirectoryJob, MetadataScanJob,
-    MetadataScanTarget, MoveJob, PreviewJob, RenameJob, RestoreAllItemsJob, RestoreItemsJob,
-    RoleResolveJob, ShortcutResolveJob, ShortcutResolveRequest, SortJob, SplitFileJob,
-    SyncApplyJob, SyncScanJob, TreeExpansionJob, TreeExpansionProducer, UnblockJob, UndoLinksJob,
-    UpdateTimestampsJob,
+    InfoMetadataJob, JobContext, JobLane, JoinFilesJob, LinkSubject, ListDirectoryJob,
+    MetadataScanJob, MetadataScanTarget, MoveJob, PreviewJob, RenameJob, RestoreAllItemsJob,
+    RestoreItemsJob, RoleResolveJob, ShortcutResolveJob, ShortcutResolveRequest, SortJob,
+    SplitFileJob, SyncApplyJob, SyncScanJob, TreeExpansionJob, TreeExpansionProducer, UnblockJob,
+    UndoLinksJob, UpdateTimestampsJob,
 };
 pub use text_convert_jobs::{
     AnalyzeTextJob, AnalyzedText, ConvertItem, ConvertTextJob, ConvertTextOutcome,
@@ -907,12 +907,15 @@ pub struct ShortcutResolvedPayload {
     pub job_id: JobId,
     pub pane_index: usize,
     pub view_id: crate::application::roles_updater::ViewId,
-    /// 解決を要求したリンクファイル（`.lnk` / `.url`）。従来経路へフォールバックするとき、
+    /// 解決を要求したリンクファイル（`.lnk` / `.url`）またはシンボリックリンク（#2879）。従来経路へフォールバックするとき、
     /// 実行対象になるのは解決後のパスではなく**このファイル自体**。
     pub link_path: PathBuf,
     /// リンクファイルの表示名。従来経路がクラウドの Office URI / ブラウザー URL 振り分けに要る
     /// （パスが不透明 ID の FS では `link_path` から実名を復元できない、#1062）。
     pub link_name: String,
+    /// シンボリックリンクの解決（#2879）なら投入時の一覧の行。参照先がフォルダーだったとき、
+    /// UI 側がこの行をフォルダー行として同じ入口へ流す。リンクファイルの解決では `None`。
+    pub symlink_item: Option<crate::domain::FileItem>,
     pub target: crate::domain::shortcut::ShortcutTarget,
 }
 

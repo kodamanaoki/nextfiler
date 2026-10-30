@@ -146,6 +146,9 @@ pub struct MockFileSystem {
     pub directory_listings: Arc<Mutex<HashMap<PathBuf, Vec<FileItem>>>>,
     /// Paths that `get_item()` should report as `FileType::Dir`.
     pub dir_paths: Arc<Mutex<Vec<PathBuf>>>,
+    /// `get_item()` が `FileType::Symlink` を返すパス（#2879）。リンクをたどらない FS
+    /// （FTP の `stat` は親の LIST から引く）を再現する。
+    pub symlink_paths: Arc<Mutex<Vec<PathBuf>>>,
     /// `get_item()` が返す**表示名**の上書き（#1855）。
     ///
     /// 既定は `path.file_name()` だが、それでは**パスの綴りに書けない名前**を持つ FS を模せない
@@ -493,6 +496,7 @@ impl MockFileSystem {
             commit_batch_fail: Arc::new(Mutex::new(false)),
             directory_listings: Arc::new(Mutex::new(HashMap::new())),
             dir_paths: Arc::new(Mutex::new(Vec::new())),
+            symlink_paths: Arc::new(Mutex::new(Vec::new())),
             item_names: Arc::new(Mutex::new(HashMap::new())),
             file_identities: Arc::new(Mutex::new(HashMap::new())),
             shell_actionable: false,
@@ -897,6 +901,11 @@ impl MockFileSystem {
         self.dir_paths.lock().unwrap().push(path);
     }
 
+    /// `get_item()` が `path` に対して `FileType::Symlink` を返すようにする（#2879）。
+    pub fn mark_as_symlink(&self, path: PathBuf) {
+        self.symlink_paths.lock().unwrap().push(path);
+    }
+
     /// `get_item()` が `path` に対して返す名前を `name` にする（#1855）。
     ///
     /// 詳細は [`item_names`](Self::item_names)。
@@ -1082,6 +1091,13 @@ impl FileSystem for MockFileSystem {
             path.to_path_buf(),
             if is_dir {
                 FileType::Directory
+            } else if self
+                .symlink_paths
+                .lock()
+                .unwrap()
+                .contains(&path.to_path_buf())
+            {
+                FileType::Symlink
             } else {
                 FileType::File
             },

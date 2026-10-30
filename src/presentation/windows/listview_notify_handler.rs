@@ -598,8 +598,8 @@ fn handle_item_activated(state: &mut WindowState, window: HWND, pane_index: usiz
         _ => {
             // ファイルの実行。Enter キー経路（`handle_execute_file`）と同じ能力ベースの
             // 分岐へ合流する（ローカルはシェル、クラウドは Office URI / Web URL、#857）。
-            crate::presentation::windows::window_state::FileExecuteController::open_file_item(
-                state, active_idx, &item.path, &item.name, window,
+            crate::presentation::windows::window_state::FileExecuteController::open_non_directory_item(
+                state, active_idx, &item, window,
             );
         }
     }
