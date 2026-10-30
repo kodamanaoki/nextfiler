@@ -1,37 +1,42 @@
 use std::path::{Component, Path, PathBuf, Prefix};
 
-/// https:// URL を **(クエリを除いた本体, `?` を含むクエリ)** に割る（#1795）。
+/// Splits an https:// URL into **(the body without the query, the query including the `?`)**
+/// (#1795).
 ///
-/// 「どこからがクエリか」を決める**唯一の規則**。入力の正規化
-/// （[`normalize_https_url_for_input`]）・表示の復号
-/// （[`decode_https_url_path_for_display`]）・名前と `join`
-/// （[`VirtualPathOps`](super::ops::VirtualPathOps)）・**FS 境界パスの連結と分解**
-/// （[`join_child`] / [`split_child`]）が同じ答えを返すために共有する。
+/// The **only rule** that decides "where the query starts". It is shared so that the
+/// normalization of input ([`normalize_https_url_for_input`]), the decoding for display
+/// ([`decode_https_url_path_for_display`]), the name and `join`
+/// ([`VirtualPathOps`](super::ops::VirtualPathOps)) and the **joining and splitting of FS
+/// boundary paths** ([`join_child`] / [`split_child`]) all give the same answer.
 ///
-/// 境界パスまで同じ規則を通すのが #1804。ドメインの `join` だけ直しても、FS 境界の連結は
-/// `VirtualPath` を通らない別の関数なので取り残される（#1753 と同型）。
+/// #1804 is what runs the boundary paths through the same rule. Fixing only the domain's `join`
+/// would leave the joining at the FS boundary behind, because that is a separate function that
+/// does not go through `VirtualPath` (the same shape as #1753).
 ///
 /// [`join_child`]: crate::domain::fs_boundary_path::join_child
 /// [`split_child`]: crate::domain::fs_boundary_path::split_child
 ///
-/// # 規則
+/// # Rules
 ///
-/// - **最初の生の `?` が境界**。名前の中の `?` は格納形でも表示形でも `%3F` のまま残る規約
-///   （#1779 / #1793）があるので、裸の `?` は必ずクエリ境界。
-/// - **`#` では割らない**。SharePoint / OneDrive / Dropbox はフォルダー名に `#` を置けるため、
-///   `#` はパスの一部として扱い `%23` へエンコードする。フラグメントは扱わない。
+/// - **The first raw `?` is the boundary.** There is a convention (#1779 / #1793) that a `?` in a
+///   name stays `%3F` in both the stored form and the display form, so a bare `?` is always the
+///   query boundary.
+/// - **It does not split at `#`.** SharePoint / OneDrive / Dropbox allow `#` in a folder name, so
+///   `#` is treated as part of the path and encoded as `%23`. Fragments are not handled.
 ///
-/// # クエリはセグメントではない
+/// # The query is not a segment
 ///
-/// OneDrive / SharePoint の格納 URL は**クエリを持ちうる**——共有リンク
-/// （`/:f:/s/…?e=…`・`1drv.ms/f/s!…?e=…`）はトークンをクエリに持ち、Graph の
-/// `GET /shares/{id}` は URL 全体を base64 したものを取るので落とせない（#1793 / #1795）。
-/// そのぶん、パスとして読む側は**クエリを場所の接尾辞として扱い、最終セグメントの一部に
-/// しない**。素で `rsplit('/')` すると名前が `Ec12345?e=abcd` になり、素で連結すると
-/// `…?e=abcd/a.txt` というクエリの後ろに子が付いた URL ができる（#1795）。
+/// The stored URL of OneDrive / SharePoint **can have a query** — a sharing link
+/// (`/:f:/s/…?e=…`, `1drv.ms/f/s!…?e=…`) carries its token in the query, and Graph's
+/// `GET /shares/{id}` takes the whole URL base64-encoded, so it cannot be dropped (#1793 /
+/// #1795). For that reason, the code that reads the URL as a path **treats the query as a suffix
+/// of the location and does not make it part of the last segment**. A plain `rsplit('/')` gives
+/// the name `Ec12345?e=abcd`, and a plain join produces a URL with a child after the query,
+/// `…?e=abcd/a.txt` (#1795).
 ///
-/// Dropbox は格納時にクエリを落とす（#1788）ので本体しか来ないが、同じ規則を通す——
-/// 3 バリアントで割り方を分けると、片方を直したときにもう片方が取り残される（#1753）。
+/// Dropbox drops the query when storing (#1788), so only the body arrives, but it goes through
+/// the same rule — if the 3 variants split differently, fixing one would leave another behind
+/// (#1753).
 pub(crate) fn split_https_url_query(url: &str) -> (&str, &str) {
     match url.find('?') {
         Some(pos) => (&url[..pos], &url[pos..]),
@@ -39,34 +44,36 @@ pub(crate) fn split_https_url_query(url: &str) -> (&str, &str) {
     }
 }
 
-/// ユーザー入力の https:// URL を正規化する。
-/// エンコード済み・未エンコードのどちらの入力も受け入れ、
-/// 各パスセグメントをデコードしてから再エンコードする（冪等性を保つ）。
-/// クエリ文字列 (? 以降) はそのまま保持する。
-/// `#` はパス内のフォルダー名の一部として扱い、`%23` にエンコードする。
+/// Normalizes an https:// URL typed by the user.
+/// Accepts both encoded and unencoded input, and decodes each path segment and then re-encodes it
+/// (which keeps it idempotent).
+/// The query string (from `?` on) is kept as it is.
+/// `#` is treated as part of a folder name in the path and encoded as `%23`.
 ///
-/// **[`decode_https_url_path_for_display`] と対で使う。** あちらが表示（復号）、こちらが入力
-/// （再エンコード）で、片方だけ変えると同じ場所の綴りが 2 通りに増え、別物として扱われる
-/// （#1779）。
+/// **Use it as a pair with [`decode_https_url_path_for_display`].** That one is for display
+/// (decoding) and this one is for input (re-encoding); changing only one of them makes the
+/// spelling of the same location come in two forms, which are then treated as different places
+/// (#1779).
 pub(super) fn normalize_https_url_for_input(url_str: &str) -> String {
-    // **クエリを先に落としてから** host を切る（#1795）。逆順だと、クエリの中の `/` が
-    // host / path の区切りに使われ、クエリの一部がパスとして書き換わる——実測で
-    // `https://contoso.sharepoint.com?a=/x%20y` が `…?a=/x y` になっていた（パスを持たない
-    // URL でのみ起きる。パスがあれば host 側の `/` が先に当たるため差は出ない）。
-    // この順なら**クエリは一切書き換わらない**。
+    // **Drop the query first** and then cut out the host (#1795). In the reverse order, a `/`
+    // inside the query is used as the host / path separator, and part of the query is rewritten
+    // as a path — measured: `https://contoso.sharepoint.com?a=/x%20y` became `…?a=/x y` (this
+    // happens only for a URL that has no path; when there is a path, the `/` on the host side is
+    // hit first, so there is no difference).
+    // In this order, **the query is never rewritten**.
     let (body, query) = split_https_url_query(url_str);
     let rest = match body.strip_prefix("https://") {
         Some(r) => r,
         None => return url_str.to_string(),
     };
-    // host と path を分離（最初の '/' で区切る）
+    // Separate the host and the path (split at the first '/')
     let (host, path_str) = if let Some(pos) = rest.find('/') {
         (&rest[..pos], &rest[pos..])
     } else {
-        // パスなし（ホストのみ）
+        // No path (host only)
         return url_str.to_string();
     };
-    // パスセグメントをデコードして再エンコード（decode→encode で冪等になる）
+    // Decode the path segments and re-encode them (decode → encode makes it idempotent)
     let encoded_path = path_str
         .split('/')
         .map(|seg| {
@@ -84,47 +91,56 @@ pub(super) fn normalize_https_url_for_input(url_str: &str) -> String {
     format!("https://{}{}{}", host, encoded_path, query)
 }
 
-/// 格納済みの https:// URL を、アドレスバー・パンくずへ出す人間可読な綴りへ直す（#1779）。
-/// 各パスセグメントをデコードし、ホストとクエリ文字列 (? 以降) はそのまま保持する。
+/// Turns a stored https:// URL into the human-readable spelling shown in the address bar and the
+/// breadcrumbs (#1779).
+/// Each path segment is decoded, and the host and the query string (from `?` on) are kept as
+/// they are.
 ///
-/// **[`normalize_https_url_for_input`] の逆向きで、対で使う。** 表示だけを復号して入力側を
-/// 揃えないと、アドレスバーの編集初期値（＝この戻り値）を無変更で Enter したときに別の値が
-/// 生まれ、同じ場所が別物として扱われる。
+/// **It is the reverse of [`normalize_https_url_for_input`] and is used as a pair with it.** If
+/// only the display is decoded and the input side is not aligned, pressing Enter on the initial
+/// edit value of the address bar (= the return value of this function) without changing it
+/// produces a different value, and the same location is treated as a different place.
 ///
-/// クエリを落とさないのも同じ理由——落とすと打ち直しが別の場所を指す。**共有リンクは
-/// トークンをクエリに持つ**（SharePoint の `/:f:/s/…?e=…`・`1drv.ms/f/s!…?e=…`）ので、
-/// ここが落とすとトークンごと失われる（#1793）。
+/// The query is not dropped for the same reason — dropping it makes the retyped address point at
+/// a different location. **A sharing link carries its token in the query** (SharePoint's
+/// `/:f:/s/…?e=…`, `1drv.ms/f/s!…?e=…`), so if this function dropped it, the token would be lost
+/// with it (#1793).
 ///
-/// Dropbox・SharePoint・OneDrive の 3 つがこの関数を共有する。以前は SharePoint / OneDrive
-/// だけ [`url::Url`] で組み直しており、素通しの復号とクエリ落ちを両方抱えていた（#1793）。
+/// Dropbox, SharePoint and OneDrive share this function. Previously only SharePoint / OneDrive
+/// were rebuilt with [`url::Url`], and they had both a pass-through decode and a dropped query
+/// (#1793).
 ///
-/// # 構造の区切りに化ける 3 文字はエスケープしたまま残す
+/// # The 3 characters that would pose as structural separators stay escaped
 ///
-/// デコードを素通しにすると変換が**全単射でなくなる**。読み手
-/// （[`normalize_https_url_for_input`]）が特別扱いするのは `%`（エスケープの導入子）・
-/// `/`（セグメント区切り）・`?`（クエリ境界）の 3 つで、名前の中のこれらを裸にすると
-/// 打ち直しが**別の場所**を指す（PR #1792 レビュー P2）:
+/// Passing the decode straight through makes the conversion **no longer a bijection**. The reader
+/// ([`normalize_https_url_for_input`]) gives special treatment to 3 characters: `%` (the
+/// introducer of an escape), `/` (the segment separator) and `?` (the query boundary). If these
+/// appear bare inside a name, the retyped address points at a **different location** (PR #1792
+/// review P2):
 ///
-/// - `…/What%3Fnext` → 表示 `…/What?next` → 打ち直すと `next` がクエリになる。
-/// - `…/a%2Fb` → 表示 `…/a/b` → 打ち直すと**存在しない階層が 1 段増える**。
-/// - `…/a%2541b`（名前は `a%41b`）→ 表示 `…/a%41b` → 打ち直すと `aAb` になる。
+/// - `…/What%3Fnext` → displayed as `…/What?next` → retyping it makes `next` the query.
+/// - `…/a%2Fb` → displayed as `…/a/b` → retyping it **adds one level that does not exist**.
+/// - `…/a%2541b` (the name is `a%41b`) → displayed as `…/a%41b` → retyping it gives `aAb`.
 ///
-/// そこでデコード後にこの 3 文字だけを `%XX` へ戻す。`%` を先に戻すのが要点で、後回しにすると
-/// ここで足した `%3F` / `%2F` の `%` まで二重にエスケープしてしまう。
+/// So after decoding, only these 3 characters are turned back into `%XX`. The key point is to
+/// restore `%` first; if it were done later, the `%` of the `%3F` / `%2F` added here would be
+/// escaped twice.
 ///
-/// 代償は「名前に `%` `/` `?` を含むフォルダーだけアドレスバーの綴りが読みにくくなる」こと。
-/// 空白・非 ASCII——つまり日常的に効く側——は素のまま出るので、可読性の目的は損なわれない。
-/// パンくずは [`VirtualPath::file_name`](super::ops::VirtualPathOps::file_name) 由来なので
-/// これらの名前でもデコード済みのまま出る（そちらは打ち直しの入口ではない）。
+/// The cost is that "only a folder whose name contains `%` `/` `?` gets an address-bar spelling
+/// that is harder to read". Whitespace and non-ASCII — the characters that matter day to day —
+/// come out as they are, so the goal of readability is not lost. The breadcrumbs come from
+/// [`VirtualPath::file_name`](super::ops::VirtualPathOps::file_name), so even for these names they
+/// stay decoded (they are not an entry point for retyping).
 pub(super) fn decode_https_url_path_for_display(url_str: &str) -> String {
-    // 切り方は `normalize_https_url_for_input` と同じ——クエリを先に落としてから host を切る。
+    // The cut is the same as `normalize_https_url_for_input` — drop the query first and then cut
+    // out the host.
     let (body, query) = split_https_url_query(url_str);
     let rest = match body.strip_prefix("https://") {
         Some(r) => r,
         None => return url_str.to_string(),
     };
     let Some(pos) = rest.find('/') else {
-        // パスなし（ホストのみ）＝復号するものが無い。
+        // No path (host only) = nothing to decode.
         return url_str.to_string();
     };
     let (host, path_str) = (&rest[..pos], &rest[pos..]);
@@ -134,7 +150,8 @@ pub(super) fn decode_https_url_path_for_display(url_str: &str) -> String {
             let decoded = urlencoding::decode(seg)
                 .map(|c| c.into_owned())
                 .unwrap_or_else(|_| seg.to_string());
-            // `%` を最初に戻す（順序を変えると足した `%3F` / `%2F` を二重にエスケープする）。
+            // Restore `%` first (in any other order, the added `%3F` / `%2F` would be escaped
+            // twice).
             decoded
                 .replace('%', "%25")
                 .replace('?', "%3F")
@@ -145,24 +162,25 @@ pub(super) fn decode_https_url_path_for_display(url_str: &str) -> String {
     format!("https://{}{}{}", host, decoded_path, query)
 }
 
-/// OneDrive/SharePoint ポータルURLの `?id=` / `?viewid=` クエリパラメーターを解決して正規のURLを返す。
+/// Resolves the `?id=` / `?viewid=` query parameters of an OneDrive/SharePoint portal URL and
+/// returns the canonical URL.
 ///
-/// onedrive.live.com の場合:
-///   `viewid` パラメーターは Graph API のアイテム ID であるため、
-///   `https://onedrive.live.com/items/{viewid}` 形式の URL を返す。
-///   `viewid` がない場合は `id` パラメーターからパスを構築する（フォールバック）。
+/// For onedrive.live.com:
+///   The `viewid` parameter is an item ID of the Graph API, so a URL of the form
+///   `https://onedrive.live.com/items/{viewid}` is returned.
+///   If there is no `viewid`, the path is built from the `id` parameter (a fallback).
 ///
-/// その他の OneDrive/SharePoint URL:
-///   `id` パラメーターのサーバー相対パスからパス形式 URL を構築する。
-///   例: "https://tenant-my.sharepoint.com/my?id=%2Fpersonal%2Fuser%2FDocuments%2FFolder1"
+/// For other OneDrive/SharePoint URLs:
+///   A path-form URL is built from the server-relative path in the `id` parameter.
+///   Example: "https://tenant-my.sharepoint.com/my?id=%2Fpersonal%2Fuser%2FDocuments%2FFolder1"
 ///       → Some("https://tenant-my.sharepoint.com/personal/user/Documents/Folder1")
 ///
-/// `id` / `viewid` パラメーターがない場合は None を返す。
+/// Returns None if there is no `id` / `viewid` parameter.
 pub(super) fn resolve_onedrive_id_query(url_str: &str) -> Option<String> {
     let parsed = url::Url::parse(url_str).ok()?;
     let host = parsed.host_str()?;
 
-    // onedrive.live.com: viewid はアイテム ID → items/{id} 形式で格納する
+    // onedrive.live.com: viewid is an item ID → store it in the items/{id} form
     if host == "onedrive.live.com" {
         let viewid = parsed
             .query_pairs()
@@ -173,15 +191,16 @@ pub(super) fn resolve_onedrive_id_query(url_str: &str) -> Option<String> {
         }
     }
 
-    // それ以外: id パラメーターからパスを構築する
-    // query_pairs() は自動的にパーセントデコードする
+    // Otherwise: build the path from the id parameter
+    // query_pairs() percent-decodes automatically
     let id_value = parsed
         .query_pairs()
         .find(|(k, _)| k == "id")
         .map(|(_, v)| v.into_owned())?;
-    // デコードされたパスをセグメント単位で再エンコードして URL を組み立てる。
-    // デコードされた値をそのまま URL に埋め込むと、フォルダー名中の `#` や `?`
-    // などが URL 構造文字として誤解釈される（例: `#` → フラグメント区切り）。
+    // Re-encode the decoded path segment by segment and assemble the URL.
+    // If the decoded value were embedded in the URL as it is, characters such as `#` and `?`
+    // inside a folder name would be misread as URL structure characters (for example,
+    // `#` → the fragment separator).
     let encoded_path = id_value
         .trim_start_matches('/')
         .split('/')
@@ -196,19 +215,22 @@ pub(super) fn resolve_onedrive_id_query(url_str: &str) -> Option<String> {
     }
 }
 
-/// **デコード済みセグメント列**の `.` / `..` を解決する（#1794）。
+/// Resolves `.` / `..` in a **sequence of decoded segments** (#1794).
 ///
-/// `.` と空セグメントを落とし、`..` は 1 つ手前を取り除く（列の先頭を超える `..` は捨てる）。
+/// Drops `.` and empty segments, and `..` removes the one before it (a `..` that goes beyond the
+/// start of the sequence is discarded).
 ///
-/// # 判定はセグメント 1 個の全体で行う
+/// # The test is made on each whole segment
 ///
-/// 名前に `/` を含むセグメント（SharePoint / OneDrive の URL に `%2F` として現れうる）を
-/// **ここで割ってはいけない**。割ると `a/b` という 1 つの名前が `a` + `b` の 2 段に化け、
-/// 呼び出し元が書き戻すときに割り戻せない。列を受け取るのはそのため——`/` 連結の文字列を
-/// 受け取る形にしたままだと、引数を作る側で既に潰れている。
+/// A segment whose name contains `/` (which can appear as `%2F` in a SharePoint / OneDrive URL)
+/// **must not be split here**. Splitting turns the single name `a/b` into the two levels `a` +
+/// `b`, and the caller cannot split them back when it writes the result back. That is why it
+/// takes a sequence — if it kept taking a `/`-joined string, the argument would already have
+/// been flattened by whoever built it.
 ///
-/// `/` 区切りの文字列を持つ側（SFTP / FTP / WebDAV のサーバー絶対パスなど、`/` が本当に
-/// 区切りである場所）は [`normalize_url_path`] を使う。規則そのものはここが単一ソース。
+/// Callers that hold a `/`-separated string (such as the absolute server paths of SFTP / FTP /
+/// WebDAV, where `/` really is the separator) use [`normalize_url_path`]. The rule itself has
+/// its single source here.
 pub(super) fn normalize_url_segments<S: AsRef<str>>(segments: &[S]) -> Vec<String> {
     let mut result: Vec<String> = Vec::new();
     for seg in segments {
@@ -223,29 +245,35 @@ pub(super) fn normalize_url_segments<S: AsRef<str>>(segments: &[S]) -> Vec<Strin
     result
 }
 
-/// `/` 区切りのパス文字列の `.` / `..` を解決する（`/` が本当に区切りである場所むけ）。
+/// Resolves `.` / `..` in a `/`-separated path string (for places where `/` really is the
+/// separator).
 ///
-/// 規則は [`normalize_url_segments`] が単一ソースで、ここは割って解決して連結し直すだけ。
+/// The rule has its single source in [`normalize_url_segments`]; this function only splits,
+/// resolves and joins again.
 pub(super) fn normalize_url_path(path: &str) -> String {
     normalize_url_segments(&path.split('/').collect::<Vec<_>>()).join("/")
 }
 
-/// スキーム付き URL（`archive://` / `box://` / `sftp://` 等）のボディから、冗長な末尾 `/` を
-/// 取り除く。`scheme_prefix` は `://` までを含むスキーム部（`"archive://"` など）。
+/// Removes redundant trailing `/` from the body of a URL with a scheme (`archive://` / `box://` /
+/// `sftp://` and so on). `scheme_prefix` is the scheme part including the `://` (such as
+/// `"archive://"`).
 ///
-/// ユーザーが入力の末尾に付けた区切りは意味を持たないので削る。ただし **`archive://` に限り**、
-/// 階層境界 `!/` を構成する `/` は境界そのものの一部なので 1 個だけ残す。削ると `!` が孤立し、
-/// [`VirtualPath::from_string`](super::VirtualPath::from_string) の `split("!/")` が境界を
-/// 見失って、アーカイブの中身ではなくアーカイブファイル自身の物理パスへ落ちる（#1203）。
+/// A separator the user typed at the end of the input has no meaning, so it is trimmed. **Only
+/// for `archive://`**, however, the `/` that forms the hierarchy boundary `!/` is part of the
+/// boundary itself, so exactly one is kept. Trimming it would leave the `!` stranded, and the
+/// `split("!/")` of [`VirtualPath::from_string`](super::VirtualPath::from_string) would lose the
+/// boundary and fall to the physical path of the archive file itself instead of the contents of
+/// the archive (#1203).
 ///
-/// `archive://` のボディ中の生の `!` が必ず境界であることは書き出し側の保証による。セグメント名に
-/// 含まれる `!` は `%21` へパーセントエンコードして書き出す（`physical_to_url_body` /
-/// `decode_segment`）。**この保証は `archive://` のボディにしか無い**ため、スキームを見ずに `!`
-/// だけで判定してはいけない。たとえば `sftp://user@host/dir!/` の `!` はサーバー上のディレクトリ名の
-/// 一部であり、末尾 `/` を残すと `parse_sftp` が `/dir!/` を保持して別のパスになる。
+/// That a raw `!` in the body of `archive://` is always a boundary is guaranteed by the writing
+/// side. A `!` contained in a segment name is percent-encoded to `%21` when written
+/// (`physical_to_url_body` / `decode_segment`). **This guarantee exists only for the body of
+/// `archive://`**, so the test must not be made on `!` alone without looking at the scheme. For
+/// example, the `!` of `sftp://user@host/dir!/` is part of a directory name on the server, and
+/// keeping the trailing `/` would make `parse_sftp` retain `/dir!/`, a different path.
 pub fn trim_url_body_trailing_slashes<'a>(scheme_prefix: &str, body: &'a str) -> &'a str {
     let trimmed = body.trim_end_matches('/');
-    // 削った結果 `!` が末尾に露出したときだけ、境界の `/` を 1 個戻す。
+    // Only when trimming leaves a `!` exposed at the end, put back one boundary `/`.
     if scheme_prefix == super::ARCHIVE_URL_PREFIX
         && trimmed.len() < body.len()
         && trimmed.ends_with('!')
@@ -256,21 +284,22 @@ pub fn trim_url_body_trailing_slashes<'a>(scheme_prefix: &str, body: &'a str) ->
     }
 }
 
-/// 文字列が `scheme://` 形式で始まるなら、そのスキーム名（`://` を含まない）を返す。
+/// If the string starts in the `scheme://` form, returns that scheme name (without the `://`).
 ///
-/// 「URL の形をしているか」を判定する**唯一の規則**。アドレスバー入力の正規化
-/// （`normalize_address_input`）・疑似ルート判定（[`is_pseudo_root_path`]）・未知スキームの
-/// 切り分け（`UnsupportedSchemeProvider`, #1302）が同じ答えを返すために共有する。判定が
-/// 場所ごとに割れると、「入力としては URL 扱いなのに解決では物理パス扱い」のような食い違いが
-/// そのままバグになる。
+/// The **only rule** that decides "does it have the shape of a URL". It is shared so that the
+/// normalization of address-bar input (`normalize_address_input`), the pseudo-root test
+/// ([`is_pseudo_root_path`]) and the sorting out of unknown schemes (`UnsupportedSchemeProvider`,
+/// #1302) all give the same answer. If the test split depending on the place, a mismatch such as
+/// "treated as a URL as input but as a physical path in resolution" would become a bug as it
+/// stands.
 ///
-/// スキームは `[A-Za-z][A-Za-z0-9+.-]+` に一致し、**2 文字以上**でなければならない。
-/// 1 文字を除くのはドライブレターと分けるためで、`C://Windows` は二重スラッシュの物理パス
-/// （`C:\Windows`）であって `C` スキームの URL ではない。物理パスで `:` が現れるのは先頭の
-/// ドライブレターだけなので、この 1 点で両者を分けられる。
+/// The scheme must match `[A-Za-z][A-Za-z0-9+.-]+` and be **2 or more characters** long.
+/// One character is excluded to tell it apart from a drive letter: `C://Windows` is a physical
+/// path with a double slash (`C:\Windows`), not a URL with the scheme `C`. In a physical path the
+/// only `:` is the one after the leading drive letter, so this single point separates the two.
 ///
-/// 先頭からの一致になる（`\\server\share://x` のようにスキーム位置に `\` を含むものは
-/// 文字種で弾かれる）。
+/// It matches from the start (something with a `\` in the scheme position, such as
+/// `\\server\share://x`, is rejected by the character class).
 pub fn url_scheme(s: &str) -> Option<&str> {
     let sep = s.find("://")?;
     let scheme = &s[..sep];
@@ -287,36 +316,40 @@ pub fn url_scheme(s: &str) -> Option<&str> {
     Some(scheme)
 }
 
-/// `VirtualPath::Physical` に載るクラウド疑似ルート（`onedrive-root://` / `drives://` /
-/// `cloud://` / `pinned://` / `sharepoint-root://` / `sharepoint-site://`）かどうか。
+/// Whether this is a cloud pseudo root carried by `VirtualPath::Physical` (`onedrive-root://` /
+/// `drives://` / `cloud://` / `pinned://` / `sharepoint-root://` / `sharepoint-site://`).
 ///
-/// 判定は [`url_scheme`] に委ねる（`C://Windows` がドライブレター + 二重スラッシュの
-/// 物理パスとして除かれる理由もそちら）。
+/// The test is delegated to [`url_scheme`] (which is also where the reason is that `C://Windows`
+/// is excluded as a physical path made of a drive letter plus a double slash).
 pub fn is_pseudo_root_path(path: &Path) -> bool {
     url_scheme(&path.to_string_lossy()).is_some()
 }
 
-/// PathBuf を正規化するヘルパー関数。
+/// A helper function that normalizes a PathBuf.
 ///
-/// - `.` を除去し、`..` を解決する（ルートを超える `..` はルートで止まる）
-/// - ドライブ相対パス（`X:` / `X:foo` のようにルート区切り `\` を欠く形）を
-///   ドライブルート基準の絶対パスへ揃える（`X:\` / `X:\foo`）
+/// - Removes `.` and resolves `..` (a `..` that goes above the root stops at the root)
+/// - Aligns a drive-relative path (a form that lacks the root separator `\`, such as `X:` /
+///   `X:foo`) to an absolute path based on the drive root (`X:\` / `X:\foo`)
 ///
-/// ドライブ相対パスは本来「そのドライブのカレントディレクトリ」を指すが、ファイラーは
-/// ドライブごとのカレントを持たないためルートと解釈する。Explorer のアドレスバーと同じ
-/// 挙動であり、`normalize_drive_letter_input` によるアドレスバー入力の補完とも一致する。
-/// これを怠ると `X:` から `join` したパスが `X:name`（区切り無し）になり、一覧は正しく
-/// 表示されるのに、そこから取ったパスを使う操作がすべて失敗する（#958）。
+/// A drive-relative path properly points at "the current directory of that drive", but the file
+/// manager does not keep a current directory per drive, so it is read as the root. This is the
+/// same behavior as the Explorer address bar, and it also matches the completion that
+/// `normalize_drive_letter_input` applies to address-bar input. Neglecting this makes a path
+/// joined from `X:` become `X:name` (with no separator); the list is displayed correctly, yet
+/// every operation that uses a path taken from it fails (#958).
 ///
-/// `onedrive-root://` 等のクラウド疑似ルート（[`is_pseudo_root_path`]）は、そのまま
-/// components をたどると区切りが畳まれて `onedrive-root:` に壊れるため素通しする。
+/// A cloud pseudo root such as `onedrive-root://` ([`is_pseudo_root_path`]) is passed through
+/// untouched, because walking its components as they are collapses the separators and breaks it
+/// into `onedrive-root:`.
 pub fn normalize_path_buf(path: &Path) -> PathBuf {
     if is_pseudo_root_path(path) {
         return path.to_path_buf();
     }
-    // サーバーだけの UNC（`\\server`, #1489）は components だとルート + 1 名前に分解され、
-    // 下の組み立てが `\server` へ畳んでしまう（先頭の `\\` を失い別の場所になる）。
-    // `\\server` の綴りに揃えて返す（末尾区切り・`//` の表記ゆれもここで畳む）。
+    // A server-only UNC path (`\\server`, #1489) is decomposed by components into a root plus one
+    // name, and the assembly below would collapse it to `\server` (losing the leading `\\`, so
+    // it becomes a different place).
+    // Return it aligned to the `\\server` spelling (a trailing separator and the `//` notation
+    // variant are also folded here).
     if let Some(host) = super::unc_server_root(path) {
         return PathBuf::from(format!(r"\\{host}"));
     }
@@ -329,13 +362,15 @@ pub fn normalize_path_buf(path: &Path) -> PathBuf {
             }
             Component::Prefix(prefix) => {
                 normalized.push(component);
-                // ドライブレター（`X:`）はルート区切りを含まないため、ここで補う。
-                // 続く components に RootDir があっても push は冪等（`X:\` のまま）。
+                // A drive letter (`X:`) does not include the root separator, so it is added here.
+                // Even if the following components contain a RootDir, the push is idempotent
+                // (it stays `X:\`).
                 //
-                // 対象を `Prefix::Disk` に限るのは、区切りを省く `Path::join` の特例が
-                // ドライブレター固有だから。`\\?\C:` や `\\?\UNC\server\share` も
-                // components に `RootDir` を持たないが、`join` は区切りを入れるので
-                // 補完は不要（足すと verbatim パスの表記を変えてしまう）。
+                // The target is limited to `Prefix::Disk` because the special case of
+                // `Path::join` that omits the separator is specific to drive letters. `\\?\C:`
+                // and `\\?\UNC\server\share` also have no `RootDir` in their components, but
+                // `join` inserts a separator for them, so no completion is needed (adding one
+                // would change the notation of a verbatim path).
                 if matches!(prefix.kind(), Prefix::Disk(_)) {
                     normalized.push(Component::RootDir);
                 }

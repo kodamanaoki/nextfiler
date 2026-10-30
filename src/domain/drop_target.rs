@@ -1,78 +1,91 @@
-//! ドロップ可否判定。
+//! Drop eligibility judgment.
 //!
-//! ドラッグ&ドロップ（#585）と、メニュー経由のコピー/移動の双方で再利用できる、
-//! 「宛先へ転送を投入してよいか」の純粋な判定ロジックを提供する。Win32 非依存で
-//! 単体テスト可能。実際のジョブ投入や UI 反映は呼び出し側が行う。
+//! Provides pure judgment logic for "may a transfer be submitted to the destination", reusable for
+//! both drag & drop (#585) and copy/move via menus. It is independent of Win32 and unit-testable.
+//! The actual job submission and UI reflection are done by the caller.
 
 use super::file_system::{FileSystem, TransferSource, is_same_store, physical_path_contains};
 use super::fs_boundary_path::join_child;
 use std::path::{Path, PathBuf};
 
-/// 宛先へコピー/移動を投入してよいかの判定結果。
+/// The judgment result of whether a copy/move may be submitted to the destination.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DropEligibility {
-    /// 投入してよい。
+    /// It may be submitted.
     Eligible,
-    /// 同一 FS かつ全 source の親が宛先と一致するため、実質何も起きない（no-op）。
+    /// Because the FS is the same and the parents of all sources match the destination, effectively
+    /// nothing happens (a no-op).
     Redundant,
-    /// 宛先 FS が書き込み不可（アーカイブ等の読み取り専用）。
+    /// The destination FS is not writable (read-only, such as an archive).
     DestReadOnly,
-    /// move なのに出所 FS が書き込み不可（アーカイブ等）で、出所の削除ができない。
+    /// Although it is a move, the source FS is not writable (an archive, etc.), so the source cannot
+    /// be deleted.
     SrcReadOnly,
-    /// move で、自分自身または自分の子孫フォルダーを宛先にしている。
+    /// In a move, the destination is itself or one of its own descendant folders.
     IntoSelfOrChild,
 }
 
-/// 全 source が宛先と同一 FS なら `true`（#1644）。
+/// `true` if all sources are on the same FS as the destination (#1644).
 ///
-/// 合成一覧（`pinned://`）の選択は FS 混在でありうるので、代表 1 つでは答えられない。
-/// 「同一ボリュームなら move」の既定（`default_is_move`）や冗長判定の前提になる値で、
-/// **1 つでも別 FS が混ざれば偽**——混在をまとめて「同一 FS」と見なすと、別 FS の項目に
-/// 対してパスの包含関係だけで自己/子孫判定をしてしまう。
+/// The selection of a synthetic list (`pinned://`) may mix FSes, so a single representative cannot
+/// answer. It is the premise of the "move if on the same volume" default (`default_is_move`) and of
+/// the redundancy judgment, and **if even one different FS is mixed in, it is false** — if a mix
+/// were lumped together and regarded as "the same FS", the self/descendant judgment would be made on
+/// the path containment alone for items of a different FS.
 ///
-/// 空の選択は真（判定の対象が無いので「混ざっていない」）。呼び出し側は空を先に弾く。
+/// An empty selection is true (there is no target of judgment, so "nothing is mixed"). The caller
+/// rejects an empty one first.
 ///
-/// **同じ物理書庫の別インスタンスも同一**（#1477）。書庫 FS はペインごとに別インスタンスなので、
-/// インスタンス比較だけだと両ペインで同じ書庫を開いたときの自己転送ガードが効かない
-/// （[`is_same_store`]）。
+/// **A different instance of the same physical archive is also the same** (#1477). The archive FS is
+/// a separate instance per pane, so with an instance comparison alone the self-transfer guard would
+/// not work when the same archive is opened in both panes ([`is_same_store`]).
 pub fn all_same_filesystem(sources: &[TransferSource], dest_fs: &dyn FileSystem) -> bool {
     sources
         .iter()
         .all(|s| is_same_store(s.fs.as_ref(), dest_fs))
 }
 
-/// 全 source が宛先と同一 FS で、かつ全 source の親ディレクトリが**実効宛先**と一致するなら
-/// `true`（投入しても無意味）。
+/// `true` if all sources are on the same FS as the destination and the parent directories of all
+/// sources match the **effective destination** (submitting would be pointless).
 ///
-/// `submit_transfer` 前段の早期終了ガードと完全に同値。
+/// It is exactly equivalent to the early-exit guard before `submit_transfer`.
 ///
-/// **見るのは `target_dir` ではなく実効宛先**（[`effective_dest`], #1645）。階層再現では項目が
-/// `target_dir/rel_dir` へ入るので、`target_dir` と比べると 2 方向に間違える——
+/// **What it looks at is the effective destination, not `target_dir`** ([`effective_dest`], #1645).
+/// With hierarchy-preserving copy, an item goes into `target_dir/rel_dir`, so comparing with
+/// `target_dir` goes wrong in two directions —
 ///
-/// - `rel_dir` を無視すると、`dest/rel/名前` という**別の場所へ運ぶ**操作を no-op と判定して
-///   黙って捨てる（早期 return はメッセージを出さない）。
-/// - 逆に「`rel_dir` があれば常に非 no-op」とすると、**検索起点そのものを宛先に選んだとき**の
-///   自己転送が素通りする。`C:\src` の検索結果 `C:\src\a\x.txt`（`rel_dir = ["a"]`）を `C:\src`
-///   へ階層再現すると実効宛先は `C:\src\a` ＝ 元の親で、通常転送ではこのガードが防いでいる
-///   自己転送（複製・上書き確認・失敗）が階層再現でだけ再発する。
+/// - If `rel_dir` is ignored, an operation that **carries to a different place**, `dest/rel/name`,
+///   is judged a no-op and silently discarded (the early return shows no message).
+/// - Conversely, if "whenever there is a `rel_dir` it is never a no-op", the self-transfer **when
+///   the search origin itself is chosen as the destination** slips through. If the search result
+///   `C:\src\a\x.txt` of `C:\src` (`rel_dir = ["a"]`) is reproduced hierarchically into `C:\src`,
+///   the effective destination is `C:\src\a` = the original parent, and the self-transfer
+///   (duplication, overwrite confirmation, failure) that this guard prevents in normal transfers
+///   recurs only with hierarchy-preserving copy.
 ///
-/// `rel_dir` が空なら実効宛先は `target_dir` そのものなので、従来の判定と同値のまま。
+/// If `rel_dir` is empty, the effective destination is `target_dir` itself, so the judgment stays
+/// equivalent to the conventional one.
 ///
-/// **名前を畳む項目（集中複写 / 集中移動, #1479）も no-op ではない。** 実効宛先は `target_dir`
-/// のままだが、置く名前が違う——検索結果 `C:\src\a\x.txt` を `C:\src\a` へ集中複写すると
-/// `C:\src\a\src_a_x.txt` ができる（移動なら同じ場所での改名になる）。`rel_dir` だけを見る判定は
-/// これを no-op と読んで**黙って捨てる**（早期 return はメッセージを出さない）。上の 1 つめの
-/// 誤りと同じ形が、サブフォルダーではなく名前の側で起きる。
+/// **An item whose name is folded (flatten copy / flatten move, #1479) is also not a
+/// no-op.** The effective destination remains `target_dir`, but the name it is placed under
+/// differs — flatten-copying the search result `C:\src\a\x.txt` into `C:\src\a` makes
+/// `C:\src\a\src_a_x.txt` (for a move it becomes a rename in the same place). A judgment that looks
+/// only at `rel_dir` reads this as a no-op and **silently discards it** (the early return shows no
+/// message). The same shape as the first error above occurs on the name side instead of the
+/// subfolder.
 ///
-/// 実効宛先は**パスの合成**なので、ID ベース FS（`gdrive://{id}`）では意味を持たない
-/// ——が、それは `s.path.parent()` を見る従来の判定でも同じで、[`all_same_filesystem`] を
-/// 先に要求していることと合わせて、危険側（no-op と誤判定して捨てる）へは倒れない。
+/// The effective destination is a **composition of paths**, so it has no meaning for ID-based FSes
+/// (`gdrive://{id}`) — but that is the same for the conventional judgment that looks at
+/// `s.path.parent()`, and together with requiring [`all_same_filesystem`] first, it does not fall
+/// to the dangerous side (misjudging as a no-op and discarding).
 ///
-/// **配下を降りる項目（#1984）は決して冗長でない。** マークしたフォルダーの親をそのまま
-/// 宛先にする集中複写 / 集中移動は、配下のファイルを 1 段上へ引き上げる意味のある操作なのに、
-/// 「出所の親 == 宛先」だけで見ると冗長に見えて黙って何も起きない。フォルダー自身は動かない
-/// ので `renames_on_arrival` でも捕まらない。**引き上げ（#1439）も同じ**——出所の親が宛先
-/// そのものだが、直下の子を親へ運ぶ意味のある操作。
+/// **An item that descends into its contents (#1984) is never redundant.** A flatten copy /
+/// flatten move that takes the parent of a marked folder as the destination as it is an
+/// operation that lifts the files under it up one level, and yet when looked at only as "the
+/// source's parent == the destination" it looks redundant and silently nothing happens. The folder
+/// itself does not move, so `renames_on_arrival` does not catch it either. **A lift (#1439) is the
+/// same** — the source's parent is the destination itself, but it is a meaningful operation that
+/// carries the direct children to the parent.
 pub fn is_redundant_transfer(
     sources: &[TransferSource],
     target_dir: &Path,
@@ -86,11 +99,11 @@ pub fn is_redundant_transfer(
         })
 }
 
-/// 宛先で別の名前を名乗る項目か（#1479）。
+/// Whether the item goes by a different name at the destination (#1479).
 ///
-/// 比べる相手は `path.file_name()` ではなく [`TransferSource::name`]——フラット id の FS
-/// （`gdrive://{id}`）ではパスの末尾が id で、名前と一致しない。`dest_name` を組んだのも同じ
-/// `name` からなので、こちらが唯一正しい相手になる。
+/// What it compares against is [`TransferSource::name`], not `path.file_name()` — in a flat-id FS
+/// (`gdrive://{id}`) the end of the path is the id and does not match the name. `dest_name` was
+/// also built from the same `name`, so this is the only correct counterpart.
 fn renames_on_arrival(source: &TransferSource) -> bool {
     source
         .dest_name
@@ -98,10 +111,11 @@ fn renames_on_arrival(source: &TransferSource) -> bool {
         .is_some_and(|dest_name| dest_name != source.name)
 }
 
-/// 項目が実際に入る場所 ＝ 宛先ディレクトリに相対階層を継ぎ足したもの（#1645）。
+/// The place the item actually goes into = the destination directory with the relative hierarchy
+/// appended (#1645).
 ///
-/// 継ぎ方はジョブ側の `ensure_dest_subdir` と同じ [`join_child`]。空の `rel_dir` では
-/// `target_dir` をそのまま返す。
+/// The way of appending is [`join_child`], the same as `ensure_dest_subdir` on the job side. For an
+/// empty `rel_dir` it returns `target_dir` as is.
 fn effective_dest(target_dir: &Path, rel_dir: &[String]) -> PathBuf {
     rel_dir
         .iter()
@@ -110,31 +124,34 @@ fn effective_dest(target_dir: &Path, rel_dir: &[String]) -> PathBuf {
         })
 }
 
-/// ドロップ可否を判定する。`sources` は転送対象（項目ごとに出所 FS を持つ）、`target_dir` は
-/// 宛先ディレクトリ。
+/// Judges drop eligibility. `sources` are the transfer targets (each item has its source FS), and
+/// `target_dir` is the destination directory.
 ///
-/// 判定順は「読み取り専用宛先 → 読み取り専用出所での move → 冗長（no-op）→ 自己/子孫への move → 投入可」。
+/// The judgment order is "read-only destination → move from a read-only source → redundant (no-op)
+/// → move into itself/a descendant → eligible".
 ///
-/// 出所が複数 FS にまたがる場合（合成一覧, #1644）の規則:
+/// The rules when the sources span multiple FSes (synthetic list, #1644):
 ///
-/// - `SrcReadOnly` は **1 つでも**書き込み不可があれば返す。move は出所の削除を伴うので、
-///   消せない項目が 1 件でも混ざっていれば選択全体として成立しない。
-/// - 自己/子孫（`IntoSelfOrChild`）は**宛先と同一 FS の項目についてだけ**見る。別 FS の
-///   パスと宛先パスの包含関係には意味が無く（`gdrive://abc` と `C:\work`）、見ると偶然の
-///   前方一致で無関係な転送を弾く。
+/// - `SrcReadOnly` is returned if **even one** is not writable. A move involves deleting the
+///   source, so if even one item that cannot be deleted is mixed in, the selection as a whole does
+///   not hold.
+/// - Self/descendant (`IntoSelfOrChild`) is checked **only for items on the same FS as the
+///   destination**. The containment relation between a path of a different FS and the destination
+///   path has no meaning (`gdrive://abc` and `C:\work`), and checking it would reject an unrelated
+///   transfer by an accidental prefix match.
 pub fn evaluate_drop(
     is_move: bool,
     sources: &[TransferSource],
     target_dir: &Path,
     dest_fs: &dyn FileSystem,
 ) -> DropEligibility {
-    // 宛先が書き込み不可（アーカイブ等）なら投入できない。
+    // If the destination is not writable (an archive, etc.), it cannot be submitted.
     if dest_fs.as_writable().is_none() {
         return DropEligibility::DestReadOnly;
     }
 
-    // move は copy 後に出所を削除する。出所 FS が書き込み不可（アーカイブ等）だと削除できず
-    // 入出力エラーになるため、move は禁止する（copy は許可）。
+    // A move deletes the source after the copy. If the source FS is not writable (an archive,
+    // etc.), it cannot delete and gives an I/O error, so a move is prohibited (a copy is allowed).
     if is_move && sources.iter().any(|s| s.fs.as_writable().is_none()) {
         return DropEligibility::SrcReadOnly;
     }
@@ -143,10 +160,11 @@ pub fn evaluate_drop(
         return DropEligibility::Redundant;
     }
 
-    // move で書庫ファイル自身（またはそれを含むフォルダー）をその書庫の中へ入れると、書庫を
-    // エントリとして書き込んだ後に出所（＝物理書庫）を消して、書庫ごと失う（#1477）。出所と
-    // 宛先は FS が別（ローカルと書庫）なので下の同一 FS 前提の判定には掛からない。copy は
-    // 書庫の中に古い写しが入るだけでデータは失われないので許す。
+    // If a move puts the archive file itself (or a folder containing it) into that archive, then
+    // after writing the archive as an entry the source (= the physical archive) is deleted, and the
+    // archive is lost along with it (#1477). The source and the destination are on different FSes
+    // (local and archive), so the same-FS-premised judgment below does not catch it. A copy only
+    // leaves an old copy inside the archive and no data is lost, so it is allowed.
     if is_move
         && let Some(archive) = dest_fs.backing_file()
         && sources
@@ -156,16 +174,18 @@ pub fn evaluate_drop(
         return DropEligibility::IntoSelfOrChild;
     }
 
-    // move では自分自身/子孫フォルダーを宛先にできない。パスの包含関係でしか判定できないため
-    // 宛先と同一 FS の項目についてのみ評価する（`starts_with` は宛先＝source 自身のケースも含む）。
+    // A move cannot take itself/a descendant folder as the destination. This can be judged only by
+    // path containment, so it is evaluated only for items on the same FS as the destination
+    // (`starts_with` also covers the case destination = the source itself).
     //
-    // **配下の絞り込み付き項目（包含マスク #2229 / 除外パターン #1406）は copy でも同じ
-    // 制約を掛ける**（[`masked_into_self`] で判定を共有する）。絞り込みなしの copy は
-    // 「フォルダーそのもの」を運ぶので、シェル/FS 側が「宛先が出所のサブフォルダー」を
-    // 拒否する（子孫を無限に作る）。絞り込み付きはフォルダーを作らずファイルへ分解して
-    // 運ぶため、その保護が働かず `A\A\…` を黙って作ってしまう——自分自身への絞り込み付き
-    // 転送だけを特別扱いで許すと壊れた形になるので、`subtree` が付いた項目は `is_move` と
-    // 同じ扱いに揃える。
+    // **An item with a narrowing under it (include mask #2229 / exclude patterns #1406) gets the
+    // same restriction even for a copy** (the judgment is shared by [`masked_into_self`]). A copy
+    // without narrowing carries "the folder itself", so the shell/FS side rejects "the destination
+    // is a subfolder of the source" (it would create descendants endlessly). A narrowed one breaks
+    // the folder apart into files and carries them without creating the folder, so that protection
+    // does not work and it silently creates `A\A\…` — allowing only the narrowed transfer to itself
+    // as a special case would be a broken shape, so an item with `subtree` is aligned to be treated
+    // the same as `is_move`.
     if sources.iter().any(|s| {
         is_same_store(s.fs.as_ref(), dest_fs)
             && target_dir.starts_with(&s.path)
@@ -177,9 +197,10 @@ pub fn evaluate_drop(
     DropEligibility::Eligible
 }
 
-/// 配下の絞り込み付き（包含マスク #2229 / 除外パターン #1406）項目のうち、宛先が自分自身
-/// または自分の子孫フォルダーに当たるものがあるか。転送の投入前（確認より前）に断るための
-/// 判定——[`evaluate_drop`] の自己/子孫判定と同じ規則を共有する。
+/// Whether, among the items with a narrowing under them (include mask #2229 / exclude patterns
+/// #1406), there is one whose destination is itself or one of its own descendant folders. A
+/// judgment for refusing before the transfer is submitted (before the confirmation) — it shares the
+/// same rule as the self/descendant judgment of [`evaluate_drop`].
 pub fn masked_into_self(
     sources: &[TransferSource],
     target_dir: &Path,
@@ -208,17 +229,17 @@ mod tests {
         Arc::new(MockReadOnlyFs(MockFileSystem::new(vec![])))
     }
 
-    /// 一覧が載せた所在（ローカル検索の区切りは `\`）。
+    /// The location the listing carried (the separator of a local search is `\`).
     fn rel(joined: &str) -> RelativeLocation {
-        RelativeLocation::from_joined(joined, '\\').expect("空でない所在")
+        RelativeLocation::from_joined(joined, '\\').expect("a non-empty location")
     }
 
-    /// 全項目が同一 FS の source 列。
+    /// A source sequence in which all items are on the same FS.
     fn srcs(paths: &[&str], fs: &Arc<dyn FileSystem>) -> Vec<TransferSource> {
         TransferSource::all_from(paths.iter().map(PathBuf::from).collect(), Vec::new(), fs)
     }
 
-    /// `(パス, その項目の FS)` を並べた混在 source 列（合成一覧, #1644）。
+    /// A mixed source sequence listing `(path, the FS of that item)` (synthetic list, #1644).
     fn mixed(items: &[(&str, &Arc<dyn FileSystem>)]) -> Vec<TransferSource> {
         items
             .iter()
@@ -238,8 +259,9 @@ mod tests {
         Arc::new(MockBackedFs::new(archive))
     }
 
-    /// 同じ物理書庫の別インスタンスは、自己転送・冗長転送の判定では同じ保存先（#1477）。
-    /// 書庫が違えば別（従来どおり投入してよい）。
+    /// A different instance of the same physical archive is the same store for the judgment of
+    /// self-transfer and redundant transfer (#1477). A different archive is different (it may be
+    /// submitted as before).
     #[test]
     fn two_instances_of_the_same_archive_are_the_same_store_for_redundancy() {
         let left = backed_fs("C:\\work\\a.zip");
@@ -303,7 +325,7 @@ mod tests {
                     archive.as_ref()
                 ),
                 DropEligibility::Eligible,
-                "copy は許す: {src}"
+                "copy is allowed: {src}"
             );
         }
         assert_eq!(
@@ -348,12 +370,14 @@ mod tests {
         ));
     }
 
-    /// 検索結果（`search://`）を出所とする自己転送は冗長（no-op）である（#1763）。
+    /// A self-transfer whose source is a search result (`search://`) is redundant (a no-op)
+    /// (#1763).
     ///
-    /// 出所 FS はペインが持つ `SearchFileSystem` ＝ **基底 FS へ能力を委譲するラッパー**で、
-    /// 実際に読み書きするのは基底そのもの。ラッパーの番地で同一性を答えていたため
-    /// `all_same_filesystem` が最初の条件から落ち、**検索の起点をそのまま宛先に選んだ転送が
-    /// 早期終了せず、自分自身への上書き確認ダイアログになっていた**。
+    /// The source FS is the `SearchFileSystem` that the pane holds = **a wrapper that delegates
+    /// capabilities to the base FS**, and what actually reads and writes is the base itself. Because
+    /// identity was answered by the address of the wrapper, `all_same_filesystem` fell at the first
+    /// condition, and **a transfer that chose the search origin itself as the destination did not
+    /// exit early and turned into an overwrite confirmation dialog onto itself**.
     #[test]
     fn redundant_when_the_source_is_a_search_over_the_dest_fs() {
         let base = mock_fs();
@@ -362,7 +386,7 @@ mod tests {
 
         assert!(
             all_same_filesystem(&sources, base.as_ref()),
-            "検索の出所は基底 FS と同一 FS"
+            "the source of a search is the same FS as the base FS"
         );
         assert!(is_redundant_transfer(
             &sources,
@@ -371,9 +395,11 @@ mod tests {
         ));
     }
 
-    /// 階層再現（#1645）で検索の起点そのものを宛先に選んだ場合も同じ（#1763）。
+    /// The same applies when the search origin itself is chosen as the destination with hierarchy
+    /// reproduction (#1645) (#1763).
     ///
-    /// 実効宛先は `宛先 + 所在` ＝ 元の親なので、運ぶ先は元の場所そのものになる。
+    /// The effective destination is `destination + location` = the original parent, so the place
+    /// carried to is the original place itself.
     #[test]
     fn redundant_when_a_search_result_keeps_folders_back_onto_its_own_base() {
         let base = mock_fs();
@@ -390,11 +416,13 @@ mod tests {
         ));
     }
 
-    /// 剥がすのは委譲の層だけで、**基底が違えば別 FS のまま**（#1763）。
+    /// What is peeled off is only the delegation layer, and **if the base differs it remains a
+    /// different FS** (#1763).
     ///
-    /// ごみ箱基点の検索（#1586）がこれに当たる——項目パスは `C:\$Recycle.Bin\…` という
-    /// ローカルの物理パスに見えるが、基底は `ShellFileSystem` である。ここが緩むと、
-    /// パスの前方一致だけで無関係な転送を no-op と誤判定して黙って捨てることになる。
+    /// A search based at the Recycle Bin (#1586) is a case of this — the item path looks like a
+    /// local physical path, `C:\$Recycle.Bin\…`, but the base is `ShellFileSystem`. If this is
+    /// loosened, an unrelated transfer would be misjudged as a no-op and silently discarded on a
+    /// path prefix match alone.
     #[test]
     fn not_redundant_when_the_search_base_is_a_different_fs() {
         let other_base = mock_fs();
@@ -408,10 +436,12 @@ mod tests {
         ));
     }
 
-    /// 検索結果を出所とする move でも、自分自身/子孫を宛先にする組は弾く（#1763）。
+    /// Even for a move whose source is a search result, a combination that takes itself/a
+    /// descendant as the destination is rejected (#1763).
     ///
-    /// 判定は**宛先と同一 FS の項目についてだけ**見るので（別 FS のパスの包含関係には意味が
-    /// 無い, #1644）、同一 FS と判定されない限りこの門番は素通りしていた。
+    /// The judgment looks **only at items on the same FS as the destination** (the containment
+    /// relation of paths on a different FS has no meaning, #1644), so unless it was judged to be the
+    /// same FS this gate was passed through.
     #[test]
     fn a_search_sourced_move_into_its_own_subtree_is_rejected() {
         let base = mock_fs();
@@ -426,7 +456,7 @@ mod tests {
             ),
             DropEligibility::IntoSelfOrChild
         );
-        // copy は自分の子孫へでも成立する（従来どおり）。
+        // A copy holds even into its own descendant (as before).
         assert_eq!(
             evaluate_drop(
                 false,
@@ -438,8 +468,9 @@ mod tests {
         );
     }
 
-    /// 冗長（no-op）は**全項目**が宛先と同一 FS のときだけ。1 件でも別 FS が混ざれば、
-    /// パスの親が宛先と一致していても実際には転送が起きる（#1644）。
+    /// Redundant (a no-op) only when **all items** are on the same FS as the destination. If even one
+    /// different FS is mixed in, a transfer actually happens even when the path's parent matches the
+    /// destination (#1644).
     #[test]
     fn not_redundant_when_only_some_sources_share_the_dest_fs() {
         let dest = mock_fs();
@@ -453,9 +484,10 @@ mod tests {
         assert!(!all_same_filesystem(&sources, dest.as_ref()));
     }
 
-    /// 宛先の下にサブフォルダーを切る項目は、親が宛先と一致していても no-op ではない（#1645）。
-    /// `dest/rel/名前` という別の場所へ運ぶ操作なので、ここで冗長と判定すると階層再現が
-    /// **黙って何も起きない**（早期 return はメッセージを出さない）。
+    /// An item that cuts a subfolder under the destination is not a no-op even when its parent
+    /// matches the destination (#1645). It is an operation that carries to a different place,
+    /// `dest/rel/name`, so judging it redundant here would make hierarchy-preserving copy
+    /// **silently do nothing** (the early return shows no message).
     #[test]
     fn not_redundant_when_the_item_gets_its_own_subfolder() {
         let fs = mock_fs();
@@ -471,11 +503,13 @@ mod tests {
         ));
     }
 
-    /// 名前を畳む項目は、親が宛先と一致していても no-op ではない（#1479）。
+    /// An item whose name is folded is not a no-op even when its parent matches the destination
+    /// (#1479).
     ///
-    /// 検索結果 `C:\foo\a.txt` を `C:\foo` へ集中複写すると `C:\foo\src_a_a.txt` ができる
-    /// ——`rel_dir` だけを見る判定はこれを no-op と読んで**黙って捨てる**（早期 return は
-    /// メッセージを出さない）。サブフォルダー側の同じ誤りと対になる。
+    /// Flatten-copying the search result `C:\foo\a.txt` into `C:\foo` makes
+    /// `C:\foo\src_a_a.txt` — a judgment that looks only at `rel_dir` reads this as a no-op and
+    /// **silently discards it** (the early return shows no message). It pairs with the same error
+    /// on the subfolder side.
     #[test]
     fn not_redundant_when_the_item_is_renamed_on_arrival() {
         let fs = mock_fs();
@@ -492,12 +526,14 @@ mod tests {
         ));
     }
 
-    /// 配下を降りる項目（#1984）は、親が宛先と一致し名前も畳んでいなくても no-op ではない。
+    /// An item that descends into its contents (#1984) is not a no-op even when its parent matches
+    /// the destination and its name is not folded.
     ///
-    /// マークしたフォルダーの親をそのまま宛先にする集中複写 / 集中移動は、配下のファイルを
-    /// 1 段上へ引き上げる意味のある操作——フォルダー自身は動かないので `dest_name` は付かず
-    /// `renames_on_arrival` では捕まらない。`descend` を見落とすと、この組み合わせが
-    /// また「出所の親 == 宛先」だけで冗長と判定されて黙って何も起きなくなる。
+    /// A flatten copy / flatten move that takes the parent of a marked folder as the
+    /// destination as it is is a meaningful operation that lifts the files under it up one level —
+    /// the folder itself does not move, so no `dest_name` is attached and `renames_on_arrival` does
+    /// not catch it. If `descend` is overlooked, this combination would again be judged redundant on
+    /// "the source's parent == the destination" alone and silently do nothing.
     #[test]
     fn a_descending_source_is_never_a_redundant_transfer() {
         let fs = mock_fs();
@@ -516,8 +552,9 @@ mod tests {
         ));
     }
 
-    /// 引き上げ（#1439）も同じ——出所の親が宛先そのものだが、直下の子を親へ運ぶ意味のある
-    /// 操作なので冗長と判定されてはいけない。
+    /// A lift (#1439) is the same — the source's parent is the destination itself, but it is a
+    /// meaningful operation that carries the direct children to the parent, so it must not be
+    /// judged redundant.
     #[test]
     fn a_lifting_source_is_never_a_redundant_transfer() {
         let fs = mock_fs();
@@ -532,11 +569,14 @@ mod tests {
         ));
     }
 
-    /// **検索起点そのものを宛先に選ぶと、階層再現は元の場所へ戻す no-op になる**（#1645 レビュー）。
+    /// **If the search origin itself is chosen as the destination, hierarchy-preserving copy becomes
+    /// a no-op that puts things back in the original place** (#1645 review).
     ///
-    /// `C:\src` の検索結果 `C:\src\a\x.txt`（`rel_dir = ["a"]`）を `C:\src` へ階層再現すると、
-    /// 実効宛先は `C:\src\a` ＝ 元の親。`target_dir` とだけ比べる実装はここを素通りさせ、
-    /// 通常転送ではこのガードが防いでいる自己転送（複製・上書き確認・失敗）が階層再現でだけ再発する。
+    /// If the search result `C:\src\a\x.txt` of `C:\src` (`rel_dir = ["a"]`) is reproduced
+    /// hierarchically into `C:\src`, the effective destination is `C:\src\a` = the original parent.
+    /// An implementation that compares only with `target_dir` lets this through, and the
+    /// self-transfer (duplication, overwrite confirmation, failure) that this guard prevents in
+    /// normal transfers recurs only with hierarchy-preserving copy.
     #[test]
     fn redundant_when_the_subfolder_lands_back_on_the_original_parent() {
         let fs = mock_fs();
@@ -551,8 +591,9 @@ mod tests {
         ));
     }
 
-    /// 相対階層を持つ項目と持たない項目が混ざると、**全部が実効宛先と一致したときだけ** no-op。
-    /// 1 件でも実際に動く項目があれば投入する。
+    /// When items with a relative hierarchy and items without are mixed, it is a no-op **only when
+    /// all of them match the effective destination**. If even one item actually moves, it is
+    /// submitted.
     #[test]
     fn not_redundant_when_only_some_items_land_back_on_their_parent() {
         let fs = mock_fs();
@@ -560,7 +601,8 @@ mod tests {
             .into_iter()
             .map(|s| s.with_rel_dir(Some(&rel("a"))))
             .collect();
-        // 起点直下の項目は宛先直下へ入るので、こちらは実際に動く（親は `C:\src\b`）。
+        // An item directly under the origin goes directly under the destination, so this one
+        // actually moves (its parent is `C:\src\b`).
         sources.extend(srcs(&["C:\\src\\b\\y.txt"], &fs));
         assert!(!is_redundant_transfer(
             &sources,
@@ -586,7 +628,8 @@ mod tests {
 
     #[test]
     fn move_from_read_only_source_is_rejected() {
-        // 出所がアーカイブ等の読み取り専用 FS のとき、move は禁止（出所を削除できないため）。
+        // When the source is a read-only FS such as an archive, a move is prohibited (because the
+        // source cannot be deleted).
         let src = read_only_fs();
         let dest = mock_fs();
         assert_eq!(
@@ -600,15 +643,17 @@ mod tests {
         );
     }
 
-    /// 混在では**1 件でも**読み取り専用があれば move 不可（#1644）。move は出所の削除を
-    /// 伴うので、消せない項目が混ざった選択は全体として成立しない。代表 1 つ（先頭）を見る
-    /// 実装だと、書き込み可の項目が先頭に来た瞬間に素通りする。
+    /// In a mix, if **even one** is read-only, a move is not allowed (#1644). A move involves
+    /// deleting the source, so a selection with an item that cannot be deleted does not hold as a
+    /// whole. An implementation that looks at one representative (the first) passes through the
+    /// moment a writable item comes first.
     #[test]
     fn move_is_rejected_when_any_source_is_read_only() {
         let writable = mock_fs();
         let read_only = read_only_fs();
         let dest = mock_fs();
-        // 書き込み可を先頭に置く（代表 1 つを見る実装が素通りする並び）。
+        // Put the writable one first (an order that an implementation looking at one representative
+        // passes through).
         let sources = mixed(&[
             ("C:\\foo\\a.txt", &writable),
             ("archive/sub/b.txt", &read_only),
@@ -617,7 +662,7 @@ mod tests {
             evaluate_drop(true, &sources, Path::new("C:\\bar"), dest.as_ref()),
             DropEligibility::SrcReadOnly
         );
-        // copy は出所削除を伴わないので同じ選択でも可。
+        // A copy does not involve deleting the source, so the same selection is allowed.
         assert_eq!(
             evaluate_drop(false, &sources, Path::new("C:\\bar"), dest.as_ref()),
             DropEligibility::Eligible
@@ -626,7 +671,7 @@ mod tests {
 
     #[test]
     fn copy_from_read_only_source_is_eligible() {
-        // copy は出所削除を伴わないため、読み取り専用 FS からでも許可する。
+        // A copy does not involve deleting the source, so it is allowed even from a read-only FS.
         let src = read_only_fs();
         let dest = mock_fs();
         assert_eq!(
@@ -682,9 +727,11 @@ mod tests {
         );
     }
 
-    /// 自己/子孫は**宛先と同一 FS の項目についてだけ**見る（#1644）。別 FS の項目とは
-    /// パスの包含関係に意味が無く、見ると偶然の前方一致で正当な転送を弾く——ここでは
-    /// 別 FS 側の項目が宛先の祖先の綴りを持つ（`C:\foo\sub`）が、実体は別の場所にある。
+    /// Self/descendant is checked **only for items on the same FS as the destination** (#1644). The
+    /// containment relation of paths with an item of a different FS has no meaning, and checking it
+    /// would reject a legitimate transfer by an accidental prefix match — here the item on the
+    /// different FS has the spelling of an ancestor of the destination (`C:\foo\sub`), but the
+    /// entity is in a different place.
     #[test]
     fn self_or_child_ignores_sources_on_another_fs() {
         let dest_fs = mock_fs();
@@ -699,7 +746,8 @@ mod tests {
             ),
             DropEligibility::Eligible
         );
-        // 同じパスでも、その項目が宛先と同一 FS なら従来どおり弾く（対照）。
+        // Even with the same path, if that item is on the same FS as the destination it is rejected
+        // as before (control).
         let same_fs_sources = mixed(&[("C:\\foo\\sub", &dest_fs)]);
         assert_eq!(
             evaluate_drop(
@@ -728,7 +776,7 @@ mod tests {
 
     #[test]
     fn copy_into_self_is_eligible() {
-        // self/child 制約は move 限定。copy はフォルダー内へのコピーを許容する。
+        // The self/child restriction is for moves only. A copy tolerates copying into the folder.
         let fs = mock_fs();
         assert_eq!(
             evaluate_drop(
@@ -741,12 +789,12 @@ mod tests {
         );
     }
 
-    /// マスク付き（保持フィルター、#2229）の copy は、`copy_into_self_is_eligible` と違って
-    /// 自己/子孫への転送を拒否する——マスクなしの copy はシェル/FS 側が「宛先が出所の
-    /// サブフォルダー」を拒むが、マスク付きはフォルダーを作らずファイルへ分解するので
-    /// その保護が働かず `A\A\…` を作ってしまう。
+    /// A copy with a mask (held filter, #2229), unlike `copy_into_self_is_eligible`, refuses a
+    /// transfer to itself/a descendant — a copy without a mask has the shell/FS side reject "the
+    /// destination is a subfolder of the source", but a masked one breaks the folder into files
+    /// without creating the folder, so that protection does not work and it creates `A\A\…`.
     ///
-    /// 落ちる条件: マスク付きでも copy を無条件に `Eligible` にする。
+    /// Fails when: a copy is unconditionally made `Eligible` even with a mask.
     #[test]
     fn masked_copy_into_self_is_rejected() {
         let fs = mock_fs();
@@ -765,11 +813,12 @@ mod tests {
         );
     }
 
-    /// 除外パターン（#1406）付きの copy も、包含マスクと同じ理由で自己/子孫への転送を拒否する
-    /// ——除外もフォルダーを作らずファイルへ分解して運ぶため。
+    /// A copy with exclude patterns (#1406) also refuses a transfer to itself/a descendant, for the
+    /// same reason as the include mask — an exclusion also breaks the folder into files and carries
+    /// them without creating the folder.
     ///
-    /// 落ちる条件: `SubtreeFilter::Exclude` を `s.subtree.is_some()` の判定から漏らし、
-    /// 無条件に `Eligible` にする。
+    /// Fails when: `SubtreeFilter::Exclude` is left out of the `s.subtree.is_some()` judgment and
+    /// made unconditionally `Eligible`.
     #[test]
     fn excluded_into_self_is_refused() {
         let fs = mock_fs();

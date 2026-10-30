@@ -1,24 +1,25 @@
-//! ジョブ完了時アクション（#1460）。
+//! The action on job completion (#1460).
 //!
-//! 進捗ダイアログで予約し、**プロセス内の全ファイル操作ジョブが終わった**ときに 1 回だけ
-//! 実行する電源操作。予約は 1 回きりで config には残さない（夜間の転送のたびに選び直す）。
+//! A power operation that is reserved in the progress dialog and executed only once, when **all
+//! file operation jobs in the process have finished**. The reservation is one-shot and is not left
+//! in config (it is chosen again for each overnight transfer).
 
-/// 全ジョブ完了時に行う電源操作。
+/// The power operation performed when all jobs complete.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum FinishAction {
-    /// 何もしない（既定）。
+    /// Do nothing (the default).
     #[default]
     None,
-    /// スリープ（S3 / モダンスタンバイ）。
+    /// Sleep (S3 / Modern Standby).
     Sleep,
-    /// 休止状態（S4）。
+    /// Hibernate (S4).
     Hibernate,
-    /// シャットダウン（電源断）。
+    /// Shut down (power off).
     Shutdown,
 }
 
 impl FinishAction {
-    /// 選択肢の並び（進捗ダイアログのコンボの項目順）。
+    /// The order of the choices (the item order of the combo in the progress dialog).
     pub const ALL: [FinishAction; 4] = [
         FinishAction::None,
         FinishAction::Sleep,
@@ -26,7 +27,7 @@ impl FinishAction {
         FinishAction::Shutdown,
     ];
 
-    /// [`Self::ALL`] での位置。
+    /// The position in [`Self::ALL`].
     pub fn index(self) -> usize {
         Self::ALL
             .iter()
@@ -34,12 +35,12 @@ impl FinishAction {
             .expect("ALL covers every variant")
     }
 
-    /// [`Self::ALL`] の位置から引く。範囲外は `None`。
+    /// Looks up from a position in [`Self::ALL`]. `None` when out of range.
     pub fn from_index(index: usize) -> Option<Self> {
         Self::ALL.get(index).copied()
     }
 
-    /// 予約されているか（`None` 以外）。
+    /// Whether it is reserved (anything other than `None`).
     pub fn is_reserved(self) -> bool {
         self != FinishAction::None
     }

@@ -25,90 +25,102 @@ impl FileType {
     }
 }
 
-/// [`FileType`] の 2 値（`File` / `Directory`）へ丸めると失われる、FS 固有の項目種別（#1873）。
+/// An FS-specific item kind that is lost when an item is rounded to the two values of [`FileType`]
+/// (`File` / `Directory`) (#1873).
 ///
-/// **[`FileType`] に variant を足さない。** `FileType::` の参照は `src` だけで 766 か所あるが、
-/// 種別で分岐する `match` はそのうち数本で、**大半は等値比較と
-/// [`is_dir`](FileType::is_dir)**（実測 2026-08-26）。つまり variant を足しても
-/// コンパイラは漏れを教えず、`matches!(file_type, FileType::File | FileType::Archive)`
-/// のような既存の比較が**静かに false 側へ倒れる**——ブックマークは「ファイルとして扱うのが
-/// 正しい」項目なので、それは退行にしかならない。細分はこの独立した軸へ載せ、
-/// **知りたい 1 か所だけが見る**。
+/// **Do not add a variant to [`FileType`].** There are 766 references to `FileType::` in `src`
+/// alone, but only a handful of `match`es branch on the kind; **most are equality comparisons and
+/// [`is_dir`](FileType::is_dir)** (measured 2026-08-26). So adding a variant would not make the
+/// compiler point out what was missed, and existing comparisons such as
+/// `matches!(file_type, FileType::File | FileType::Archive)` would **silently fall to the false
+/// side** — a bookmark is an item that is "correctly treated as a file", so that can only be a
+/// regression. The subdivision is put on this independent axis, and **only the one place that
+/// wants to know looks at it**.
 ///
-/// **[`FileType::Symlink`] も再利用しない。** あちらは「参照先を辿る前に止まるべき項目」という
-/// 意味で読まれており（重複検索の走査除外・D&D 収集の除外）、そこへブックマークを混ぜると
-/// #1858 で届くようにしたコピー・移動・削除が黙って対象外になる。
+/// **Do not reuse [`FileType::Symlink`] either.** It is read as "an item that must stop before
+/// following its target" (excluded from the duplicate-search walk and from D&D collection), and
+/// mixing bookmarks into it would silently exclude the copy, move and delete that #1858 made
+/// reach them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ItemSubkind {
-    /// 外部 URL を指すブックマーク（Box の `web_link`、#1858）。
+    /// A bookmark that points to an external URL (Box's `web_link`, #1858).
     ///
-    /// 中身はファイルの実体ではなく URL で、Box Web の経路も `/web_link/{id}` と別
-    /// （#1859。取り違えると Box 内の 404 ページになる）。
+    /// The content is a URL, not the substance of a file, and the Box Web route is also separate,
+    /// `/web_link/{id}` (#1859; mixing them up lands on a 404 page inside Box).
     Bookmark,
-    /// Drive 上でしか実体を持たない Google ネイティブ形式（#1874）。
+    /// A Google-native format that has substance only on Drive (#1874).
     ///
-    /// 中身はバイト列として存在せず、`?alt=media` は 403 を返す（#1868）。外へ運ぶには
-    /// `export` で**別の形式へ変換する**しかなく、そのとき宛先には拡張子の付いた別の名前が
-    /// できる。**その名前を決めるのはコピーを組み立てる側**（`copy_one_item` / D&D の記述子）
-    /// なので、種別を一覧が運んでこないと決めようがない——`gdrive://{id}` は不透明 id で、
-    /// 名前も mime も含まない。
+    /// The content does not exist as a byte sequence, and `?alt=media` returns 403 (#1868). The only
+    /// way to carry it out is to **convert it to another format** with `export`, and then the
+    /// destination gets a different name with an extension. **The side that assembles the copy
+    /// decides that name** (`copy_one_item` / the D&D descriptor), so it cannot be decided unless
+    /// the listing carries the kind — `gdrive://{id}` is an opaque id and contains neither the name
+    /// nor the mime type.
     ///
-    /// [`GoogleNativeKind`] を内側に持つのは、種別ごとに書き出す形式が違うため
-    /// （ドキュメント→docx / スプレッドシート→xlsx / …）。**書き出せない**ネイティブ形式
-    /// （フォーム・サイト等）はこの subkind を持たず、#1868 の診断へ落ちたままになる。
+    /// [`GoogleNativeKind`] is held inside because the format to write out differs per kind
+    /// (Docs → docx / Sheets → xlsx / …). A native format that **cannot be exported** (Forms, Sites,
+    /// etc.) does not have this subkind and stays falling to the diagnosis of #1868.
     GoogleNative(GoogleNativeKind),
 }
 
-/// 「この項目は変換して書き出す」と決まったときの、宛先の名前と要求する形式（#1874）。
+/// The destination name and the requested format once it is decided that "this item is converted
+/// on export" (#1874).
 ///
-/// [`ExportableFileSystem::export_plan`] だけが作る。**計画を作れる＝その FS が
-/// [`open_export`](ExportableFileSystem::open_export) を実装している**、という対で読むこと
-/// ——計画だけ返して開けない FS は、宛先の名前を変えてから失敗する形になる（#1846 で
-/// 「宣言と実装が割れると黙って成功する」を見たのと同じ穴の裏返し）。
+/// Only [`ExportableFileSystem::export_plan`] creates it. Read it as a pair: **being able to make a
+/// plan = that FS implements [`open_export`](ExportableFileSystem::open_export)** — an FS that
+/// returns a plan but cannot open it would fail after changing the destination name (the flip side
+/// of the hole seen in #1846, "when the declaration and the implementation split, it silently
+/// succeeds").
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExportPlan {
-    /// 宛先に作る名前。元の名前に拡張子を足したもの（`メモ` → `メモ.docx`）。
+    /// The name to create at the destination. The original name plus an extension (`メモ` →
+    /// `メモ.docx`).
     ///
-    /// **衝突判定・別名採番・`create_file` はすべてこの名前で行う。** 元の名前で判定すると、
-    /// 宛先に既に `メモ.docx` が在っても衝突として拾えず、上書きの確認を出さないまま
-    /// 上書きしてしまう。
+    /// **Conflict detection, alternate-name numbering and `create_file` all use this name.** If the
+    /// check used the original name, an existing `メモ.docx` at the destination would not be
+    /// caught as a conflict, and it would be overwritten without showing the overwrite
+    /// confirmation.
     pub file_name: String,
-    /// 要求する形式（`export?mimeType=` の値）。
+    /// The requested format (the value of `export?mimeType=`).
     pub mime_type: &'static str,
 }
 
-/// ファイルシステムが名前をどこまで同一視するか（#970 / #1162）。
+/// How far a file system treats names as the same (#970 / #1162).
 ///
-/// [`FileSystem::name_equivalence`] が宣言し、名前やパスの同一性を判定する側
-/// （一括リネームの衝突検出、クラウド転送の宛先衝突検出など）が [`key`](Self::key) /
-/// [`name_key`](Self::name_key) で比較キーを作る。判定側が独自に小文字化すると FS の実態と
-/// ずれるため、正規化はこの型に集約する。
+/// [`FileSystem::name_equivalence`] declares it, and the side that decides the identity of names or
+/// paths (conflict detection in batch rename, destination-conflict detection in cloud transfers,
+/// etc.) builds comparison keys with [`key`](Self::key) / [`name_key`](Self::name_key). If the
+/// deciding side lowercases on its own it drifts from what the FS really does, so normalization is
+/// concentrated in this type.
 ///
-/// **宣言は「区別しない」側へ倒しすぎないこと。** 実態より粗く畳むと、別物どうしが衝突と
-/// 読まれて上書きの後始末が**無関係なファイルを消す**（[`RestCloudFileSystem`] の
-/// `commit_replace` は「既存」を削除する）。逆に細かすぎる宣言は衝突の見落としで、行き着く先は
-/// API の 409 エラー——実体は失われない。迷ったら細かい側が安全。
+/// **Do not lean the declaration too far toward "does not distinguish".** If it folds more
+/// coarsely than reality, items that are different are read as conflicting, and the cleanup after
+/// an overwrite **deletes an unrelated file** (`commit_replace` of [`RestCloudFileSystem`] deletes
+/// the "existing" one). A declaration that is too fine, on the other hand, misses a conflict, and
+/// the outcome is an API 409 error — the data is not lost. When in doubt, the finer side is safe.
 ///
 /// [`RestCloudFileSystem`]: crate::infrastructure::rest_cloud_filesystem::RestCloudFileSystem
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NameEquivalence {
-    /// 表記どおりに区別する（`sftp://` / `ftp://` / `webdav://` のサーバー側、Google Drive）。
-    /// `readme.txt` と `README.TXT` は別々に共存できる。
+    /// Distinguishes exactly as written (the server side of `sftp://` / `ftp://` / `webdav://`,
+    /// Google Drive). `readme.txt` and `README.TXT` can coexist as separate files.
     Exact,
-    /// 大小を区別しない（Windows ローカル、OneDrive / SharePoint / Dropbox）。
-    /// `readme.txt` と `README.TXT` は同一の名前を指す。
+    /// Does not distinguish case (Windows local, OneDrive / SharePoint / Dropbox).
+    /// `readme.txt` and `README.TXT` refer to the same name.
     IgnoreCase,
-    /// 大小に加えて分音記号も区別しない（Box）。
-    /// `Test.txt` と `tèst.txt` は同一フォルダーに共存できない。
+    /// Distinguishes neither case nor diacritics (Box).
+    /// `Test.txt` and `tèst.txt` cannot coexist in the same folder.
     IgnoreCaseAndAccents,
 }
 
 impl NameEquivalence {
-    /// 2 つの FS の規則を突き合わせ、**区別が細かいほう**を返す（フォルダー比較 / 同期）。
+    /// Compares the rules of two FSs and returns the **finer-grained one** (folder comparison /
+    /// sync).
     ///
-    /// 区別する FS（`sftp://` / `ftp://` / `webdav://`）では `README` と `readme` が別ファイルと
-    /// して共存でき、畳んで索引を作ると片方が上書きで消えて残りが「欠落」に見えてしまう。
-    /// 粗いほうへ倒すと実在する差分を取りこぼすため、常に細かい側を採る。
+    /// On an FS that distinguishes (`sftp://` / `ftp://` / `webdav://`), `README` and `readme` can
+    /// coexist as separate files, and if an index is built after folding, one of them is lost to an
+    /// overwrite and the other looks "missing". Leaning to the coarser side would miss a difference
+    /// that really exists, so the finer side is always taken.
     pub fn stricter(self, other: Self) -> Self {
         if self.granularity() >= other.granularity() {
             self
@@ -117,7 +129,8 @@ impl NameEquivalence {
         }
     }
 
-    /// 区別の細かさ。大きいほど多くの名前を別物として扱う（[`stricter`](Self::stricter) 用）。
+    /// The fineness of distinction. The larger it is, the more names are treated as different
+    /// (for [`stricter`](Self::stricter)).
     fn granularity(self) -> u8 {
         match self {
             Self::Exact => 2,
@@ -126,25 +139,27 @@ impl NameEquivalence {
         }
     }
 
-    /// パスを同一性比較用のキーへ正規化する。
+    /// Normalizes a path into a key for identity comparison.
     ///
-    /// 区切りを `/` に揃えてから [`name_key`](Self::name_key) と同じ規則で畳む。同じ集合を
-    /// 作る側と引く側が別々に正規化するとキーがずれて既存パスを取りこぼすため、双方が必ずこの
-    /// メソッドを通ること。
+    /// Aligns the separators to `/` and then folds with the same rule as
+    /// [`name_key`](Self::name_key). If the side that builds a set and the side that looks it up
+    /// normalize separately, the keys drift apart and existing paths are missed, so both must go
+    /// through this method.
     ///
-    /// **区切りを揃えるのは必須**: リモート FS（`sftp://` / `ftp://` / `webdav://`）のパスは
-    /// `/` 区切りだが、`Path::join` は Windows の区切り `\` を挿入する
-    /// （`/d/a.txt` の親へ `B.TXT` を足すと `/d\B.TXT`）。`Path` 同士の比較は区切りを同一視
-    /// するので気づきにくいが、**文字列キーはこれで必ず食い違う**。揃えないと、リモート FS
-    /// では既存ファイル衝突をどのキーでも引けない。
+    /// **Aligning the separators is mandatory**: the paths of remote FSs (`sftp://` / `ftp://` /
+    /// `webdav://`) use `/` as the separator, but `Path::join` inserts the Windows separator `\`
+    /// (adding `B.TXT` to the parent of `/d/a.txt` gives `/d\B.TXT`). Comparing `Path`s treats the
+    /// separators as the same, so this is easy to miss, but **string keys always disagree on it**.
+    /// Without aligning, a remote FS cannot find an existing-file conflict under any key.
     pub fn key(self, path: &Path) -> String {
         self.name_key(&path.to_string_lossy().replace('\\', "/"))
     }
 
-    /// **1 セグメントの実名**を同一性比較用のキーへ正規化する（#1153）。
+    /// Normalizes **the real name of one segment** into a key for identity comparison (#1153).
     ///
-    /// [`key`](Self::key) と違い区切りの正規化は行わない。名前の中の `/` `\` は
-    /// （そもそも大半の FS が受け付けないが）区切りではなく実文字として扱う。
+    /// Unlike [`key`](Self::key), it does not normalize separators. A `/` or `\` inside a name is
+    /// treated as a real character, not a separator (though most FSs do not accept them in the
+    /// first place).
     pub fn name_key(self, name: &str) -> String {
         match self {
             Self::Exact => name.to_string(),
@@ -154,14 +169,15 @@ impl NameEquivalence {
     }
 }
 
-/// NFD 展開して結合分音記号（U+0300–U+036F）を落とす（#1162）。
+/// Expands to NFD and drops the combining diacritical marks (U+0300–U+036F) (#1162).
 ///
-/// **この 1 ブロックしか落とさないのは意図的。** ここは Box の「アクセント非区別」に追随する
-/// ためのもので、`è` → `e`・`ă` → `a`（ピンイン声調も同じブロック）が対象。畳む範囲を広げると
-/// 別物を衝突と読む危険が増し、上書きが無関係なファイルを消しうる（[`NameEquivalence`] の注記）。
+/// **Dropping only this one block is intentional.** This follows Box's "accent-insensitive"
+/// behavior, and the targets are `è` → `e` and `ă` → `a` (pinyin tone marks are in the same block).
+/// Widening the folded range raises the risk of reading different items as conflicting, and an
+/// overwrite could delete an unrelated file (see the note on [`NameEquivalence`]).
 ///
-/// 特に**日本語の濁点・半濁点は落とさない**: NFD で `が` は `か` + U+3099 になるが、U+3099 は
-/// このブロックの外なので `か.txt` と `が.txt` は別名のまま残る。
+/// In particular, **Japanese dakuten and handakuten are not dropped**: under NFD `が` becomes `か`
+/// + U+3099, but U+3099 is outside this block, so `か.txt` and `が.txt` remain different names.
 fn strip_diacritics(s: &str) -> String {
     icu_normalizer::DecomposingNormalizer::new_nfd()
         .normalize(s)
@@ -170,37 +186,42 @@ fn strip_diacritics(s: &str) -> String {
         .collect()
 }
 
-/// `ProgressInfo` のバイト値が何を表すか（#904）。
+/// What the byte values of `ProgressInfo` represent (#904).
 ///
-/// 転送速度・残り時間を出せるかはこの区別で決まる。バーの割合表示だけならどれでも同じに
-/// 見えるが、**`Ratio` を実バイトとして読むと「3 B/秒」のような無意味な速度になる**ため、
-/// 進捗を出す側が必ず明示する。
+/// Whether a transfer speed and the remaining time can be shown is decided by this distinction.
+/// For the bar's percentage alone they all look the same, but **reading `Ratio` as real bytes
+/// gives a meaningless speed such as "3 B/s"**, so the side that reports progress must always
+/// state it explicitly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ByteProgressScope {
-    /// ジョブ全体の総量／処理済み量。残り時間をそのまま算出できる。
+    /// The total / processed amount of the whole job. The remaining time can be computed as is.
     Job,
-    /// 処理中の 1 項目分。ジョブが単一項目のときだけ残り時間を算出できる
-    /// （複数項目では「残りの項目が何バイトあるか」を知る手段がない）。
+    /// One item being processed. The remaining time can be computed only when the job has a single
+    /// item (with several items there is no way to know "how many bytes the remaining items have").
     Item,
-    /// バイトではない代用スケール（Graph サーバーサイドコピーの百分率など）。
-    /// バーの割合表示にだけ使い、速度・残り時間には使わない。
+    /// A substitute scale that is not bytes (such as the percentage of a Graph server-side copy).
+    /// Used only for the bar's percentage, not for speed or remaining time.
     Ratio,
-    /// 総量を算出中で、バイト値はまだ無い（両方 0）。フォルダーを含むローカル転送は
-    /// 分母の確定に再帰走査が要り、それを待たずに転送を始めるため（#1234）。
-    /// バーは動かせないが、**空欄のまま黙るのとは違う**ことを UI が示せるよう
-    /// [`Item`](Self::Item) と区別する。走査が終われば [`Job`](Self::Job) へ、
-    /// 諦めれば [`Item`](Self::Item) の 0 へ落ちる。
+    /// The total is being computed and there is no byte value yet (both 0). A local transfer that
+    /// includes folders needs a recursive walk to fix the denominator, and the transfer starts
+    /// without waiting for it (#1234). The bar cannot move, but this is distinguished from
+    /// [`Item`](Self::Item) so that the UI can show that it is **not the same as staying silent with
+    /// a blank**. When the walk finishes it falls to [`Job`](Self::Job); if it gives up, to 0 of
+    /// [`Item`](Self::Item).
     Calculating,
-    /// 運ぶ対象を集めている最中（降下・マスクの展開、`flatten_descend`）。バイト値は 0 で、
-    /// `total_items` はそれまでに見つかった件数。展開がメタデータを 1 件ずつ読む（#2577）などで
-    /// 長引いたときだけ送られ、UI はこれで進捗ダイアログを出す——処理件数が 0 のままでは
-    /// ダイアログが出ず、キャンセルの手段も見えないため。
+    /// Gathering the targets to carry (descent and mask expansion, `flatten_descend`). The byte
+    /// values are 0, and `total_items` is the count found so far. It is sent only when the expansion
+    /// takes long, for example because it reads metadata one item at a time (#2577), and the UI
+    /// uses it to show the progress dialog — with the processed count staying at 0 the dialog would
+    /// not appear, and the means of canceling would not be visible either.
     Collecting,
-    /// コピー後の検証段階（#1387）。バイト値は**検証段階の**ジョブ全体の総量／処理済み量
-    /// （出所と宛先の両方を読むので、対象ファイルの合計の 2 倍）で、[`Job`](Self::Job) と同じく
-    /// 残り時間を出せる。`Job` と分けるのは、UI が段階の切り替わり（操作名に「検証中」を添え、
-    /// 速度の推定をやり直す）を知るため——コピー段階の値と同じ顔で届くと、総量が急に
-    /// 変わった進捗として読まれる。
+    /// The verification phase after a copy (#1387). The byte values are the total / processed
+    /// amount of the whole job **of the verification phase** (twice the sum of the target files,
+    /// since both the source and the destination are read), and like [`Job`](Self::Job) the
+    /// remaining time can be shown. It is separated from `Job` so that the UI learns of the phase
+    /// change (appending "verifying" to the operation name and restarting the speed estimate) — if
+    /// it arrived looking the same as the values of the copy phase, it would be read as progress
+    /// whose total suddenly changed.
     Verify,
 }
 
@@ -211,88 +232,97 @@ pub struct ProgressInfo {
     pub total_bytes: u64,
     pub processed_bytes: u64,
     pub current_item_name: String,
-    /// `total_bytes` / `processed_bytes` の意味づけ（#904）。バイト進捗を持たない
-    /// （両方 0 の）通知では [`ByteProgressScope::Item`] を入れておけばよい。
+    /// What `total_bytes` / `processed_bytes` mean (#904). For a notification that has no byte
+    /// progress (both 0), putting [`ByteProgressScope::Item`] is enough.
     pub byte_scope: ByteProgressScope,
 }
 
-/// 再帰列挙の起点から見た、その項目の所在フォルダー（#1303）。
+/// The folder that holds an item, seen from the start of a recursive enumeration (#1303).
 ///
-/// # なぜセグメント列を正にするのか（#1645）
+/// # Why the segment list is the source of truth (#1645)
 ///
-/// 表示だけなら区切りで連結した 1 本の文字列で足りるが、**階層再現コピーはこの値で宛先に
-/// フォルダーを作る**ので、境界がどこだったかを後から復元できなければならない。連結した
-/// 文字列を区切りで割り直す形は、**名前に区切りを含められる FS で壊れる**——Google Drive は
-/// フォルダー名に `/` を置けるので、`2024/Q1` という 1 つのフォルダーが `2024` → `Q1` の
-/// 2 段として作られ、しかも割った各片は実名として妥当なので検査でも気付けない。
+/// For display alone a single string joined with separators would be enough, but **the
+/// hierarchy-preserving copy creates folders at the destination from this value**, so it must be
+/// possible to recover afterward where the boundaries were. Splitting the joined string again at
+/// the separator **breaks on an FS whose names can contain the separator** — Google Drive allows
+/// `/` in a folder name, so one folder `2024/Q1` would be created as two levels `2024` → `Q1`, and
+/// since each split piece is valid as a real name, even a check cannot notice it.
 ///
-/// そこで**セグメント列を正**とし、表示用の文字列はそこから導く。2 つを別々に持たせないのは、
-/// 片方だけ更新される形を作らないため（#1727 の「対を数える」）。
+/// So **the segment list is the source of truth**, and the display string is derived from it. The
+/// two are not held separately so that no form arises in which only one of them is updated (#1727's
+/// "count the pairs").
 ///
-/// # 割り戻せない頭を持つ「絶対所在」（#1772）
+/// # The "absolute location" with a head that cannot be split back (#1772)
 ///
-/// タグ集約（`tag://{id}`）のように**起点を持たない**一覧では、所在は絶対になる。その頭
-/// ——ドライブルート `C:\`・サーバールート `sftp://alice@host:22/`・SharePoint のライブラリ
-/// ルート——は区切りで割り戻せない。`://` は区切りの 2 連なので、割ると空セグメントが落ちて
-/// `sftp:/host/…` に化ける。
+/// In a listing that **has no start**, such as tag aggregation (`tag://{id}`), the location is
+/// absolute. Its head — a drive root `C:\`, a server root `sftp://alice@host:22/`, the library root
+/// of SharePoint — cannot be split back at the separator. `://` is two consecutive separators, so
+/// splitting drops an empty segment and turns it into `sftp:/host/…`.
 ///
-/// そこで頭だけを [`root`](Self::root) として**セグメントの外**へ置き、名前の列はそのまま
-/// 保つ。表示は `(root, segments)` から [`compose`] 1 か所で導くので、2 つが別々に更新される
-/// 形（#1727 の「対を数える」）にはならない。
+/// So only the head is put **outside the segments** as [`root`](Self::root), and the list of names
+/// is kept as it is. The display is derived from `(root, segments)` in one place, [`compose`], so
+/// the two are not updated separately (#1727's "count the pairs").
 ///
-/// **`root` を持つ所在は表示専用**で、階層再現コピー（#1645）の配置には使わない
-/// （[`placement_segments`] が明示的に落とす）。絶対所在を宛先の下へ再現しても意味が無い。
+/// **A location with a `root` is display-only** and is not used for the placement of the
+/// hierarchy-preserving copy (#1645) ([`placement_segments`] explicitly drops it). Reproducing an
+/// absolute location under the destination would be meaningless.
 ///
-/// # 名前の列だけでは足りない場所がある（#1947）
+/// # Some places need more than a list of names (#1947)
 ///
-/// セグメントは**名前の列**なので、Google Drive / Box の正規 URL が要求する `id:name` の対を
-/// 表せない。フラット ID のクラウドを基点にした検索では、これが「行から祖先を復元できない」
-/// という形で効いてくる——自動付与ルールの場所の限定（#1455）が基点でしか判定できず、
-/// 基点より深い限定が一致しなくなる。
+/// The segments are **a list of names**, so they cannot express the `id:name` pair that the
+/// canonical URL of Google Drive / Box requires. In a search based at a flat-ID cloud this shows up
+/// as "the ancestors cannot be recovered from a row" — restricting the place of an auto-assign rule
+/// (#1455) can be decided only at the base, and a restriction deeper than the base no longer
+/// matches.
 ///
-/// そこで**所在フォルダーそのものの正規ロケーション**を [`location`](Self::location) として
-/// 併せて運ぶ。フォルダー単位で 1 つ作って `Arc` で共有するので、項目ごとの費用は増えない。
-/// **表示にも階層再現（#1645）にも使わない**——あちらの材料は今までどおりセグメント列で、
-/// ここは「この所在はどこか」を後段が正確に言えるようにするためだけの値である。
+/// So **the canonical location of the containing folder itself** is carried along as
+/// [`location`](Self::location). One is made per folder and shared with `Arc`, so the cost per item
+/// does not grow. It is **used neither for display nor for the hierarchy-preserving copy
+/// (#1645)** — the material for those is the segment list as before, and this is a value only so
+/// that later stages can say exactly "where this location is".
 #[derive(Debug, Clone)]
 pub struct RelativeLocation {
-    /// 区切りで割り戻せない**表示専用の頭**（#1772）。`Some` なら絶対所在で、相対所在
-    /// （検索結果）は `None`。
+    /// The **display-only head** that cannot be split back at the separator (#1772). `Some` means
+    /// an absolute location; a relative location (a search result) is `None`.
     root: Option<Arc<str>>,
     segments: Arc<[Arc<str>]>,
-    /// [`root`](Self::root) と [`segments`](Self::segments) を区切りで連結した表示用の値。
-    /// 「場所」列（#653）が 1 行ごとに組み直さずに済むよう保持する。
+    /// The display value made by joining [`root`](Self::root) and [`segments`](Self::segments) with
+    /// the separator. Kept so that the "Location" column (#653) does not have to rebuild it for
+    /// every row.
     display: Arc<str>,
-    /// この所在フォルダーの**正規ロケーション**（#1947）。組めない場所では `None`。
+    /// The **canonical location** of this containing folder (#1947). `None` for a place that cannot
+    /// be built.
     location: Option<Arc<VirtualPath>>,
-    /// 組み立てに使った区切り文字（#1400）。[`under`](Self::under) が別の所在と連結して
-    /// [`display`](Self::display) を組み直すときに要る。
+    /// The separator used for the assembly (#1400). Needed when [`under`](Self::under) joins it
+    /// with another location and rebuilds [`display`](Self::display).
     separator: char,
 }
 
 impl RelativeLocation {
-    /// 起点から降りてきた**名前の列**から作る。空なら `None`（＝所在は起点そのもの）。
+    /// Builds it from the **list of names** that came down from the start. `None` if empty (= the
+    /// location is the start itself).
     ///
-    /// 走査で階層を降りる列挙（[`SearchFileSystem`] / Box の祖先チェーン）はこちらを使う。
-    /// 名前がそのまま届くので、区切りを含む名前でも境界を失わない。
+    /// Enumerations that descend a hierarchy by walking ([`SearchFileSystem`] / Box's ancestor
+    /// chain) use this. The names arrive as they are, so the boundaries are not lost even for a name
+    /// that contains the separator.
     ///
     /// [`SearchFileSystem`]: crate::infrastructure::search_filesystem::SearchFileSystem
     pub fn new(segments: Vec<Arc<str>>, separator: char) -> Option<Self> {
         Self::build(None, segments, separator)
     }
 
-    /// 起点を持たない一覧（タグ集約, #1772）の**絶対所在**を作る。
+    /// Builds the **absolute location** for a listing that has no start (tag aggregation, #1772).
     ///
-    /// `root` は区切りで割り戻せない頭（ドライブルート・サーバールート・ライブラリルート）。
-    /// `segments` はその下の名前の列で、**空でもよい**——所在が `root` そのもの
-    /// （ドライブ直下・サーバールート直下）のときに空になる。`root` が空文字なら
-    /// [`new`](Self::new) と同じ相対所在になる。
+    /// `root` is a head that cannot be split back at the separator (a drive root, a server root, a
+    /// library root). `segments` is the list of names under it and **may be empty** — it is empty
+    /// when the location is `root` itself (directly under a drive, directly under a server root).
+    /// If `root` is an empty string it becomes the same relative location as [`new`](Self::new).
     pub fn absolute(root: &str, segments: Vec<Arc<str>>, separator: char) -> Option<Self> {
         let root = (!root.is_empty()).then(|| Arc::from(root));
         Self::build(root, segments, separator)
     }
 
-    /// 唯一の実体。`root` も `segments` も空なら `None`（＝所在なし）。
+    /// The single implementation. `None` (= no location) if both `root` and `segments` are empty.
     fn build(root: Option<Arc<str>>, segments: Vec<Arc<str>>, separator: char) -> Option<Self> {
         if root.is_none() && segments.is_empty() {
             return None;
@@ -307,13 +337,16 @@ impl RelativeLocation {
         })
     }
 
-    /// この所在の下へ 1 段降りた所在を作る（走査が階層を降りるときに使う）。
+    /// Builds the location one level down from this location (used when a walk descends the
+    /// hierarchy).
     ///
-    /// `location` は**降りた先のフォルダー**の正規ロケーション（#1947）。引数で受け取るのは
-    /// 導出が application 層（`child_location_of`）にあって domain から呼べないからだが、
-    /// **既定値を置かずに毎回書かせる**意図もある——再帰の 1 段で黙って落ちると、そこから
-    /// 下だけが所在を失い、深い階層でだけ場所の限定が外れる（#1947 そのもの）。導出できない
-    /// 場所では `None` を渡す。親の `location` を引き継いではならない（1 段ずれる）。
+    /// `location` is the canonical location of **the folder it descended into** (#1947). It is
+    /// received as an argument because the derivation lives in the application layer
+    /// (`child_location_of`) and cannot be called from the domain, but it is also meant to **have no
+    /// default and make every caller write it** — if it is silently dropped at one level of the
+    /// recursion, only what is below loses the location, and the place restriction comes off only in
+    /// deep hierarchies (#1947 itself). Pass `None` for a place that cannot be derived. The parent's
+    /// `location` must not be inherited (it would be off by one level).
     pub fn child(
         parent: Option<&Self>,
         name: &str,
@@ -325,22 +358,24 @@ impl RelativeLocation {
         Some(Self::new(segments, separator)?.with_location(location))
     }
 
-    /// この所在フォルダーの正規ロケーション（#1947）を載せる。
+    /// Attaches the canonical location of this containing folder (#1947).
     ///
-    /// [`child`](Self::child) 以外の producer（Box のサーバーサイド検索）はこちらを使う。
-    /// 載せなければ `None` のままで、後段は今までどおり基点で代表する側へ倒れる。
+    /// Producers other than [`child`](Self::child) (Box's server-side search) use this. If it is not
+    /// attached it stays `None`, and later stages fall to the side that represents it by the base,
+    /// as before.
     pub fn with_location(mut self, location: Option<VirtualPath>) -> Self {
         self.location = location.map(Arc::new);
         self
     }
 
-    /// **区切りで連結済みの文字列**から作る。空（または区切りだけ）なら `None`。
+    /// Builds it from a **string already joined with the separator**. `None` if empty (or only
+    /// separators).
     ///
-    /// 使ってよいのは、**名前にその区切りを含められないと分かっている FS だけ**——サーバーが
-    /// 返すパス（Dropbox の `path_display` / Graph の item path）由来の経路がこれに当たる。
-    /// どちらの API も名前に `/` を許さないので、`/` で割るのは可逆である。名前に区切りを
-    /// 置ける FS（Google Drive）でこれを使ってはならない。境界を復元できず、
-    /// [`new`](Self::new) が防いでいる取り違えがそのまま戻る。
+    /// Use it only on **an FS known not to allow the separator in a name** — the routes derived from
+    /// a path the server returns (Dropbox's `path_display` / Graph's item path) are this case.
+    /// Neither API allows `/` in a name, so splitting at `/` is reversible. Do not use this on an FS
+    /// that can put the separator in a name (Google Drive). The boundaries cannot be recovered, and
+    /// the mix-up that [`new`](Self::new) prevents comes straight back.
     pub fn from_joined(joined: &str, separator: char) -> Option<Self> {
         let segments: Vec<Arc<str>> = joined
             .split(separator)
@@ -350,47 +385,52 @@ impl RelativeLocation {
         Self::new(segments, separator)
     }
 
-    /// 所在を構成するフォルダー名の列（起点／[`root`](Self::root) に近い順）。
+    /// The list of folder names that make up the location (nearest the start / [`root`](Self::root)
+    /// first).
     ///
-    /// 相対所在（`root` が `None`）では**空にならない**。絶対所在（#1772）では、所在が
-    /// `root` そのものであるとき空になる。
+    /// For a relative location (`root` is `None`) it is **never empty**. For an absolute location
+    /// (#1772) it is empty when the location is `root` itself.
     pub fn segments(&self) -> &[Arc<str>] {
         &self.segments
     }
 
-    /// 区切りで割り戻せない頭（#1772）。`Some` なら**絶対所在**＝表示専用で、
-    /// 階層再現（#1645）の配置には使わない。
+    /// The head that cannot be split back at the separator (#1772). `Some` means an **absolute
+    /// location** = display-only, and it is not used for the placement of the hierarchy-preserving
+    /// copy (#1645).
     pub fn root(&self) -> Option<&str> {
         self.root.as_deref()
     }
 
-    /// 「場所」列（#653）へ出す表示用の値。
+    /// The display value shown in the "Location" column (#653).
     pub fn display(&self) -> &str {
         &self.display
     }
 
-    /// この所在フォルダーの**正規ロケーション**（#1947）。列挙が運べなかったなら `None`。
+    /// The **canonical location** of this containing folder (#1947). `None` if the enumeration could
+    /// not carry it.
     ///
-    /// 読むのは、行だけでは祖先を復元できない場所で「その項目がどこにあるか」を正確に
-    /// 言う必要がある側——自動付与ルールの場所の限定を判定する
-    /// [`scope_witness`](crate::application::navigator::scope_witness)。表示（`display`）と
-    /// 階層再現（#1645）はこの値を見ない。
+    /// It is read by the side that must say exactly "where that item is" in a place where the
+    /// ancestors cannot be recovered from a row alone — [`scope_witness`](crate::application::navigator::scope_witness),
+    /// which decides the place restriction of an auto-assign rule. The display (`display`) and the
+    /// hierarchy-preserving copy (#1645) do not look at this value.
     pub fn location(&self) -> Option<&VirtualPath> {
         self.location.as_deref()
     }
 
-    /// `prefix` の下にこの所在を連結する（複数フォルダー基点検索 #1400）。
+    /// Joins this location under `prefix` (multi-folder base search, #1400).
     ///
-    /// `prefix` は基点（`in:` の 1 要素）が検索の宛先から見てどこにあるかを表す所在、
-    /// `self` はその基点を起点にした走査で得た所在。組んだ結果の segments は
-    /// `prefix` のセグメント列に `self` のセグメント列を続けたもの。表示専用の頭
-    /// （[`root`](Self::root)）は `prefix` のものを引き継ぐ——`self` は `prefix` を起点にした
-    /// 走査で作られるため、絶対所在の頭を持つとしても `prefix` 側にしか無い。
+    /// `prefix` is the location that says where a base (one element of `in:`) is as seen from the
+    /// destination of the search, and `self` is the location obtained by a walk started at that
+    /// base. The resulting segments are the segment list of `prefix` followed by the segment list of
+    /// `self`. The display-only head ([`root`](Self::root)) is inherited from `prefix` — `self` is
+    /// made by a walk started at `prefix`, so even if there is an absolute-location head, it exists
+    /// only on the `prefix` side.
     ///
-    /// [`location`](Self::location) は `self` のものだけを使う。`self` が持たないときに
-    /// `prefix`（起点フォルダー）の値へ落とすと、`self` の段数ぶん浅い所在を名乗ることになる
-    /// ——[`child`](Self::child) が親の値を引き継がないのと同じ理由で、深い項目を場所の限定
-    /// （#1455）の内側だと誤って言う。導出できなかったことは `None` のまま伝える。
+    /// [`location`](Self::location) uses only that of `self`. If it fell back to the value of
+    /// `prefix` (the start folder) when `self` has none, it would claim a location shallower by the
+    /// number of levels of `self` — for the same reason that [`child`](Self::child) does not
+    /// inherit the parent's value, it would wrongly say a deep item is inside the place restriction
+    /// (#1455). The fact that it could not be derived is passed on as `None`.
     pub fn under(&self, prefix: &RelativeLocation) -> RelativeLocation {
         let mut segments: Vec<Arc<str>> = prefix.segments.to_vec();
         segments.extend(self.segments.iter().cloned());
@@ -406,12 +446,13 @@ impl RelativeLocation {
     }
 }
 
-/// 表示用の値を `(root, segments)` から組む。**[`RelativeLocation::display`] を作る唯一の
-/// 場所**（#1772）——ここが 2 か所に割れると、片方だけ直した時点で表示と実体がずれる。
+/// Builds the display value from `(root, segments)`. **The only place that makes
+/// [`RelativeLocation::display`]** (#1772) — if this splits into two places, the display and the
+/// substance drift apart as soon as only one of them is fixed.
 ///
-/// `root` が既に区切りで終わっている（ドライブルート `C:\`・サーバールート `…:22/`）ときに
-/// 区切りを二重に置かない。セグメントが無ければ `root` 単独になり、その末尾の区切りは落とす
-/// ——「場所」列に出すのは `C:\` ではなく `C:`。
+/// When `root` already ends with the separator (a drive root `C:\`, a server root `…:22/`), the
+/// separator is not doubled. With no segments it is `root` alone, and its trailing separator is
+/// dropped — what the "Location" column shows is `C:`, not `C:\`.
 fn compose(root: Option<&str>, segments: &[Arc<str>], separator: char) -> String {
     let joined = segments
         .iter()
@@ -433,58 +474,62 @@ pub struct FileItem {
     pub file_type: FileType,
     pub size: u64,
     pub last_modified: Option<SystemTime>,
-    /// 作成日時（#1500）。**持たない FS は `None`**。
+    /// The creation time (#1500). **`None` on an FS that has none.**
     ///
-    /// 列挙で自然に得られる属性なので `FileItem` のフィールドとして持つ（方式 A。
-    /// `docs/dev/development/columns_and_roles.md` の「FileItem メタデータの拡張方針」）。
-    /// ローカル FS は `WIN32_FIND_DATAW.ftCreationTime` から**追加 I/O ゼロ**で埋め、シェル
-    /// 名前空間は既に開いているプロパティストアの `PKEY_DateCreated` から埋める。クラウドは
-    /// 既に投げている要求のフィールドを 1 つ増やすだけで埋まる（#1748。Graph は
-    /// `createdDateTime`・Google Drive は `createdTime`・Box は `created_at`・WebDAV は
-    /// `DAV:creationdate`）。
+    /// It is an attribute obtained naturally by enumeration, so it is held as a field of `FileItem`
+    /// (approach A; "the extension policy for FileItem metadata" in
+    /// `docs/dev/development/columns_and_roles.md`). The local FS fills it from
+    /// `WIN32_FIND_DATAW.ftCreationTime` with **zero extra I/O**, and the shell namespace fills it
+    /// from `PKEY_DateCreated` of the property store that is already open. Clouds fill it by adding
+    /// just one field to the request already being sent (#1748. `createdDateTime` for Graph,
+    /// `createdTime` for Google Drive, `created_at` for Box, `DAV:creationdate` for WebDAV).
     ///
-    /// `None` になるのは**概念を持たない FS**（S3・SFTP/FTP・書庫・Dropbox・合成項目）と、
-    /// **値を持たない個々の項目**（WebDAV の任意プロパティを返さないサーバー等）。供給する/しない
-    /// の一覧と理由は `docs/dev/development/filesystem_requirements.md` にある。
+    /// It is `None` for **an FS that has no such concept** (S3, SFTP/FTP, archives, Dropbox,
+    /// synthetic items) and for **individual items without a value** (such as a WebDAV server that
+    /// does not return the optional property). The list of which supply it and which do not, with
+    /// the reasons, is in `docs/dev/development/filesystem_requirements.md`.
     pub created: Option<SystemTime>,
-    /// **Win32 の `FILE_ATTRIBUTE_*` のビット集合**。持たない FS は 0 を入れる。
+    /// **The bit set of Win32 `FILE_ATTRIBUTE_*`.** An FS that has none puts 0.
     ///
-    /// FS 固有のフラグを生で載せてはならない。シェルの `SFGAO_*` は
-    /// `SFGAO_CANMOVE == FILE_ATTRIBUTE_HIDDEN == 0x2` のように**ビット値が衝突する**ため、
-    /// 生で載せると [`is_hidden`](Self::is_hidden) が誤判定してごみ箱の一覧が丸ごと消えた
-    /// （#1564）。変換は各 FS 実装の責任。
+    /// FS-specific flags must not be put in raw. The shell's `SFGAO_*` has **bit values that
+    /// collide**, as in `SFGAO_CANMOVE == FILE_ATTRIBUTE_HIDDEN == 0x2`, so putting them in raw made
+    /// [`is_hidden`](Self::is_hidden) misjudge, and the whole Recycle Bin list disappeared (#1564).
+    /// The conversion is the responsibility of each FS implementation.
     pub attributes: u32,
-    /// `FILE_ATTRIBUTE_REPARSE_POINT` が立っているときだけ意味を持つ reparse tag。
-    /// 持たない FS／不明は 0。ローカル FS は `WIN32_FIND_DATAW.dwReserved0` から追加 I/O
-    /// ゼロで埋める（#1481）。
+    /// The reparse tag, meaningful only when `FILE_ATTRIBUTE_REPARSE_POINT` is set. 0 for an FS that
+    /// has none / unknown. The local FS fills it from `WIN32_FIND_DATAW.dwReserved0` with zero extra
+    /// I/O (#1481).
     pub reparse_tag: u32,
-    /// **再帰列挙の起点から見た、この項目の所在フォルダー**（#1303）。
+    /// **The folder that holds this item, seen from the start of a recursive enumeration** (#1303).
     ///
-    /// 起点直下の項目と、起点＝表示フォルダーである通常の一覧では `None`。検索結果
-    /// （`search://`）の「場所」列（#653）は
-    /// [`RelativeLocation::display`] を表示し、階層再現コピー（#1645）は
-    /// [`RelativeLocation::segments`] で宛先にフォルダーを作る。
+    /// `None` for an item directly under the start and for an ordinary listing where the start =
+    /// the displayed folder. The "Location" column (#653) of search results (`search://`) shows
+    /// [`RelativeLocation::display`], and the hierarchy-preserving copy (#1645) creates folders at
+    /// the destination with [`RelativeLocation::segments`].
     ///
-    /// **所在を決めるのは列挙する側**という契約にしてある。項目の `path` から親を辿る
-    /// 復元は、フラット id のクラウド FS（`gdrive://{id}` / `box://{id}`）では原理的に
-    /// できない——id から親へ遡る手段が無い。走査は降りてきた道を知っているので、そこで
-    /// 名前チェーンを組むほうが全 FS で同じ 1 本の経路になる。
+    /// The contract is that **the enumerating side decides the location**. Recovering it by
+    /// following the parent from the item's `path` is impossible in principle on a flat-id cloud FS
+    /// (`gdrive://{id}` / `box://{id}`) — there is no way to go from an id back up to the parent.
+    /// The walk knows the way it came down, so building the name chain there makes one and the same
+    /// route for every FS.
     ///
-    /// フォルダー単位で 1 本作って同じフォルダーの全項目で共有できるよう内部を `Arc` にして
-    /// ある（大量ヒットでも確保がヒット件数でなくフォルダー数で済む）。
+    /// The inside is an `Arc` so that one can be made per folder and shared by all items of the
+    /// same folder (even with a large number of hits, the allocation is per folder rather than per
+    /// hit).
     pub relative_dir: Option<RelativeLocation>,
-    /// [`file_type`](Self::file_type) の 2 値へ丸めると失われる種別（#1873）。**持たない FS は
-    /// `None`**。
+    /// The kind that is lost when rounded to the two values of [`file_type`](Self::file_type)
+    /// (#1873). **`None` on an FS that has none.**
     ///
-    /// 列挙の応答に最初から入っている属性なので `FileItem` のフィールドとして持つ（方式 A。
-    /// `docs/dev/development/columns_and_roles.md` の「FileItem メタデータの拡張方針」）。
-    /// 供給するのは今のところ Box だけで、`type == "web_link"` に
-    /// [`ItemSubkind::Bookmark`] を載せる。
+    /// It is an attribute that is in the enumeration response from the start, so it is held as a
+    /// field of `FileItem` (approach A; "the extension policy for FileItem metadata" in
+    /// `docs/dev/development/columns_and_roles.md`). Only Box supplies it at present, putting
+    /// [`ItemSubkind::Bookmark`] on `type == "web_link"`.
     ///
-    /// **これが無いと presentation 側で種別を復元する手が無い。** パスコピー（#863）は `V`
-    /// 押下から同期で走る UI スレッドの処理で、複数選択なら 1 件ごとに API 往復することに
-    /// なるため、列挙のときに一緒に運ぶしかない（#1859 が実行経路だけ直せて
-    /// パスコピーを直せなかったのがこの形）。
+    /// **Without this, the presentation side has no means of recovering the kind.** Path copy (#863)
+    /// is UI-thread processing that runs synchronously from the `V` press, and with a multiple
+    /// selection it would make one API round trip per item, so the kind has to be carried along at
+    /// enumeration time (this is the form in which #1859 could fix only the execution route and not
+    /// path copy).
     pub subkind: Option<ItemSubkind>,
 }
 
@@ -511,36 +556,41 @@ impl FileItem {
         }
     }
 
-    /// 所在フォルダー [`relative_dir`](Self::relative_dir) を載せる（#1303）。再帰列挙
-    /// （`SearchFileSystem` の走査）と、サーバーサイド検索を持つ FS だけが呼ぶ。
-    /// `rel` は同じフォルダーの全項目で使い回す。
+    /// Attaches the containing folder [`relative_dir`](Self::relative_dir) (#1303). Only recursive
+    /// enumeration (the walk of `SearchFileSystem`) and an FS with server-side search call it.
+    /// `rel` is reused for all items of the same folder.
     pub fn with_relative_dir(mut self, rel: Option<RelativeLocation>) -> Self {
         self.relative_dir = rel;
         self
     }
 
-    /// 作成日時 [`created`](Self::created) を載せる（#1500）。供給できる FS だけが呼ぶ。
+    /// Attaches the creation time [`created`](Self::created) (#1500). Only an FS that can supply it
+    /// calls it.
     ///
-    /// [`new`](Self::new) の引数にせず後付けのビルダーにしてあるのは、`FileItem::new` の
-    /// 呼び出しが 240 か所あり、その大半（作成日時の概念を持たない FS・合成項目・テスト補助）が
-    /// `None` を渡すだけになるため。**呼ばない = `None`** が既定で正しい。
+    /// It is an after-the-fact builder rather than an argument of [`new`](Self::new) because there
+    /// are 240 call sites of `FileItem::new`, and most of them (FSs with no concept of a creation
+    /// time, synthetic items, test helpers) would only pass `None`. **Not calling it = `None`** is
+    /// the correct default.
     pub fn with_created(mut self, created: Option<SystemTime>) -> Self {
         self.created = created;
         self
     }
 
-    /// reparse tag [`reparse_tag`](Self::reparse_tag) を載せる（#1481）。供給できる FS だけが呼ぶ。
-    /// [`with_created`](Self::with_created) と同じく、呼ばない = 0（不明）が既定。
+    /// Attaches the reparse tag [`reparse_tag`](Self::reparse_tag) (#1481). Only an FS that can
+    /// supply it calls it. As with [`with_created`](Self::with_created), not calling it = 0
+    /// (unknown) is the default.
     pub fn with_reparse_tag(mut self, tag: u32) -> Self {
         self.reparse_tag = tag;
         self
     }
 
-    /// 細分種別 [`subkind`](Self::subkind) を載せる（#1873）。表せる FS だけが呼ぶ。
+    /// Attaches the subdivided kind [`subkind`](Self::subkind) (#1873). Only an FS that can express
+    /// it calls it.
     ///
-    /// [`with_created`](Self::with_created) と同じく後付けのビルダーにしてあるのは、
-    /// **呼ばない = `None`** が全 FS の既定として正しいため。`FileItem` を作り直す層
-    /// （タグ集約ビュー）は、落とすとその一覧からのパスコピーだけが壊れるので明示的に運ぶ。
+    /// As with [`with_created`](Self::with_created), it is an after-the-fact builder because **not
+    /// calling it = `None`** is correct as the default for every FS. A layer that rebuilds
+    /// `FileItem` (the tag aggregation view) carries it explicitly, since dropping it would break
+    /// only path copy from that listing.
     pub fn with_subkind(mut self, subkind: Option<ItemSubkind>) -> Self {
         self.subkind = subkind;
         self
@@ -550,175 +600,185 @@ impl FileItem {
         self.file_type == FileType::Directory
     }
 
-    /// 拡張子（先頭のドットを含まない。大文字小文字は元のまま）。持たなければ `None`。
+    /// The extension (without the leading dot; case as it was). `None` if there is none.
     ///
-    /// **判定は `path` ではなく [`name`](Self::name) から行う。** Google Drive / Box のような
-    /// フラット ID の FS では `path` が `gdrive://{id}` / `box://{id}` という不透明な識別子で、
-    /// 拡張子を持たない（あるいは ID に紛れ込んだ `.` を拡張子と誤読する）。実名は `name` にしか
-    /// 無いため、拡張子で振る舞いを変える判定（拡張子別色分け #865・検索の `type=` フィルター #650）は
-    /// すべてここを通す。
+    /// **It is decided from [`name`](Self::name), not from `path`.** On a flat-ID FS such as Google
+    /// Drive / Box, `path` is an opaque identifier like `gdrive://{id}` / `box://{id}`, which has no
+    /// extension (or has a `.` that slipped into the ID and is misread as an extension). The real
+    /// name exists only in `name`, so every decision that changes behavior by extension (coloring by
+    /// extension, #865; the `type=` filter of search, #650) goes through here.
     ///
-    /// 大文字小文字は畳まない。呼び出し側の照合方法（そのまま引く / 小文字化して引く）に委ねる
-    /// ことで、行ごとに走る経路が無駄な確保を避けられるようにしてある。
+    /// Case is not folded. It is left to the caller's matching method (look up as is / look up
+    /// lowercased), so that routes that run per row can avoid needless allocations.
     pub fn extension_str(&self) -> Option<&str> {
         std::path::Path::new(&self.name)
             .extension()
             .and_then(|e| e.to_str())
     }
 
-    /// 隠しファイル（`FILE_ATTRIBUTE_HIDDEN`）か（#835）。ローカル FS とシェル名前空間
-    /// （`ShellFileSystem`）が属性ビットを立て、クラウド/アーカイブは `attributes == 0` のため
-    /// 常に false。`..`（`ParentDir`）は合成時にディレクトリ属性のみを持つため false。
-    /// domain 層を windows crate へ依存させないため、定数値
-    /// （`FILE_ATTRIBUTE_HIDDEN == 0x2`）を直接照合する。
+    /// Whether this is a hidden file (`FILE_ATTRIBUTE_HIDDEN`) (#835). The local FS and the shell
+    /// namespace (`ShellFileSystem`) set the attribute bit; clouds and archives have
+    /// `attributes == 0`, so it is always false. `..` (`ParentDir`) has only the directory attribute
+    /// when synthesized, so it is false. To keep the domain layer from depending on the windows
+    /// crate, the constant value (`FILE_ATTRIBUTE_HIDDEN == 0x2`) is compared directly.
     pub fn is_hidden(&self) -> bool {
         const FILE_ATTRIBUTE_HIDDEN: u32 = 0x0000_0002;
         self.attributes & FILE_ATTRIBUTE_HIDDEN != 0
     }
 
-    /// reparse point（ディレクトリジャンクション / シンボリックリンク / ボリュームマウント
-    /// ポイント）か。
+    /// Whether this is a reparse point (a directory junction / symbolic link / volume mount point).
     ///
-    /// `LocalFileSystem` はジャンクションも通常の `Directory` として返すため、再帰走査は
-    /// これで弾かないと junction cycle（例: `C:\Users\...\Application Data`）に入って
-    /// 終わらなくなる。`is_hidden` と同じ理由で定数値
-    /// （`FILE_ATTRIBUTE_REPARSE_POINT == 0x400`）を直接照合する。
+    /// `LocalFileSystem` also returns a junction as an ordinary `Directory`, so unless a recursive
+    /// walk rejects it with this, it enters a junction cycle (e.g. `C:\Users\...\Application Data`)
+    /// and never ends. For the same reason as `is_hidden`, the constant value
+    /// (`FILE_ATTRIBUTE_REPARSE_POINT == 0x400`) is compared directly.
     ///
-    /// **再帰走査が reparse を属性で「降りない／飛ばす」のは、Cloud Files（OneDrive / iCloud）と
-    /// WOF を取りこぼさないことを確かめたうえでの判断である（#2397）。** ただし走査ごとに使う
-    /// 判定は下の 3 分類のとおりで、子を運ぶ走査は透過 tag を飛ばさない
-    /// [`Self::is_opaque_reparse_point`] で判定する（#2402）。本アプリのプロセス既定の
-    /// プレースホルダー互換モードは `PHCM_DISGUISE_PLACEHOLDER` で、`list_directory`
-    /// （`FindFirstFileW`）では次のように見える（2026-10-03 実測。Everything 経由の検索結果も同じ）。
+    /// **That a recursive walk "does not descend into / skips" a reparse point by attribute is a
+    /// decision made after confirming that it does not miss Cloud Files (OneDrive / iCloud) and WOF
+    /// (#2397).** However, the check used by each walk follows the three categories below, and a
+    /// walk that carries children is decided by [`Self::is_opaque_reparse_point`], which does not
+    /// skip a transparent tag (#2402). The app's process-default placeholder compatibility mode is
+    /// `PHCM_DISGUISE_PLACEHOLDER`, and in `list_directory` (`FindFirstFileW`) it looks like this
+    /// (measured 2026-10-03; search results via Everything are the same).
     ///
-    /// | 項目 | 既定モードの属性 | reparse |
+    /// | Item | Attributes in the default mode | reparse |
     /// |---|---|---|
-    /// | OneDrive のフォルダー（ピン留め含む） | `0x10` / `0x31` | 無し |
-    /// | ハイドレート済みファイル | `0x20` | 無し |
-    /// | 未ハイドレート（クラウドのみ）ファイル | `0x400020`（`RECALL_ON_DATA_ACCESS`） | 無し |
-    /// | 常にこのデバイスに保持（ピン留め）ファイル | `0x180020` | 無し |
-    /// | WOF 圧縮（`compact`）ファイル | `0x20` | 無し |
-    /// | AppExecLink（`WindowsApps` の `*.exe`） | `0x420`・tag `0x8000001B` | 有り |
+    /// | OneDrive folder (pinned included) | `0x10` / `0x31` | none |
+    /// | Hydrated file | `0x20` | none |
+    /// | Dehydrated (cloud-only) file | `0x400020` (`RECALL_ON_DATA_ACCESS`) | none |
+    /// | File kept on this device always (pinned) | `0x180020` | none |
+    /// | WOF-compressed (`compact`) file | `0x20` | none |
+    /// | AppExecLink (`*.exe` in `WindowsApps`) | `0x420`, tag `0x8000001B` | present |
     ///
-    /// Cloud Files（OneDrive / iCloud）と WOF は reparse に見えないので、ここで止めても中身は
-    /// 落ちない。AppExecLink（0 バイトのスタブで、読むと 1920）は既定モードでも見えるが、
-    /// 中身を読めないのでコピー系が飛ばすのは正しい（フォルダーサイズは数える。下の混合型）。
-    /// pwsh / `fsutil` で `0x9000601A` が
-    /// 見えるのは expose モードだからで、根拠にしない。expose へ切り替えるのは `sync_status.rs`
-    /// の中だけで、それ以外のファイルへ広げないことを `tests/placeholder_mode_test.rs` が縛る。
+    /// Cloud Files (OneDrive / iCloud) and WOF do not look like reparse points, so stopping here does
+    /// not drop their content. AppExecLink (a 0-byte stub; reading it gives 1920) is visible even in
+    /// the default mode, but its content cannot be read, so it is correct for the copy family to skip
+    /// it (the folder size still counts it; see the mixed type below). That pwsh / `fsutil` show
+    /// `0x9000601A` is because of the expose mode, so it is not evidence. Switching to expose happens
+    /// only inside `sync_status.rs`, and `tests/placeholder_mode_test.rs` pins that it is not
+    /// extended to any other file.
     ///
-    /// **Cloud Files 以外の名前代理でない tag は、既定モードでもそのまま見える（#2402）。**
-    /// 既定モードで reparse を隠すのは cldflt の互換モードだけで、アプリの API は NTFS の
-    /// 属性と tag を加工しない。tag を `FSCTL_SET_REPARSE_POINT` で合成して `list_directory` で
-    /// 測った（2026-10-03。`\\localhost\C$` 越しの SMB でも、tag が EaSize に載って同じだった）。
+    /// **Tags that are not name surrogates and are not Cloud Files are visible as they are even in
+    /// the default mode (#2402).** What hides a reparse point in the default mode is only cldflt's
+    /// compatibility mode; the app's API does not process NTFS attributes and tags. I synthesized
+    /// tags with `FSCTL_SET_REPARSE_POINT` and measured them with `list_directory` (2026-10-03; over
+    /// SMB through `\\localhost\C$` the tag was carried in EaSize and it was the same).
     ///
-    /// | tag | ファイル | フォルダー | 読む |
+    /// | tag | File | Folder | Reading |
     /// |---|---|---|---|
-    /// | 重複除去 `0x80000013`・DFS `0x8000000A`・DFSR・HSM・HSM2・SIS・StorageSync・WCI・ProjFS | `0x420`＋tag | `0x410`＋tag | 担当フィルターが無いと 1920 |
-    /// | AF_UNIX `0x80000023`（実物のソケット） | `0x420`＋tag | — | 1920 |
+    /// | Dedup `0x80000013`, DFS `0x8000000A`, DFSR, HSM, HSM2, SIS, StorageSync, WCI, ProjFS | `0x420` + tag | `0x410` + tag | 1920 unless the responsible filter is present |
+    /// | AF_UNIX `0x80000023` (a real socket) | `0x420` + tag | — | 1920 |
     ///
-    /// 本物の重複除去 / DFS はこの環境（Windows 11 Home）に無く未実測だが、フィルターも
-    /// 隠さないことは外部の報告が裏付ける（hashdeep が Server 2012 の重複除去ファイルを
-    /// `0x80000013` の reparse として飛ばした。Windows の SMB サーバーは DFS link の tag を
-    /// EaSize に入れて返す）。そこで、**子をファイル・フォルダーを問わず飛ばす走査**
-    /// （コピー・降下集約・同期・重複検索・D&D の収集）は、中身を透過的に読める tag
-    /// （[`is_transparent_reparse_tag`]）を飛ばさない [`Self::is_opaque_reparse_point`] で判定する。
+    /// Real Dedup / DFS are not in this environment (Windows 11 Home) and are unmeasured, but outside
+    /// reports back that the filters do not hide them either (hashdeep skipped Server 2012 Dedup
+    /// files as `0x80000013` reparse points; a Windows SMB server returns the tag of a DFS link in
+    /// EaSize). So **a walk that skips children regardless of whether they are files or folders**
+    /// (copy, descent aggregation, sync, duplicate search, D&D collection) decides with
+    /// [`Self::is_opaque_reparse_point`], which does not skip a tag whose content can be read
+    /// transparently ([`is_transparent_reparse_tag`]).
     ///
-    /// **フォルダーへ降りるかだけを決める走査**（属性一括変更・表示プロパティ・エクスポート・
-    /// 検索・タイムスタンプ転写・空フォルダー検索）と、起点の後始末の安全策は、この判定のまま
-    /// でよい。透過 tag のうちフォルダーに付くのは Cloud Files だけで（重複除去・WOF はファイル
-    /// 専用）、それは既定モードでは上の表のとおり reparse に見えないからである。
+    /// **A walk that only decides whether to descend into a folder** (bulk attribute change, view
+    /// properties, export, search, timestamp transfer, empty-folder search) and the safeguard for
+    /// cleanup of the start can stay with this check as is. Of the transparent tags, only Cloud Files
+    /// attaches to folders (Dedup and WOF are file-only), and it does not look like a reparse point
+    /// in the default mode, as in the table above.
     ///
-    /// **フォルダーサイズはこの 2 分類のどちらでもない混合型**（#2409）。フォルダーは
-    /// [`Self::is_opaque_reparse_point`] で降りるかを決め、ファイルは名前代理だけを
-    /// [`Self::is_link_reparse_point`] で飛ばす（数えるだけで中身を読まないので、AppExecLink 等も
-    /// 0 バイトとして数えてよい）。
+    /// **The folder size is a mixed type that is neither of these two categories** (#2409). For a
+    /// folder, [`Self::is_opaque_reparse_point`] decides whether to descend; for a file, only a name
+    /// surrogate is skipped by [`Self::is_link_reparse_point`] (it only counts and does not read the
+    /// content, so AppExecLink etc. may be counted as 0 bytes).
     pub fn is_reparse_point(&self) -> bool {
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
         self.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
     }
 
-    /// 名前代理の reparse point（リンク。tag 不明を含む）か。フォルダーサイズがファイルを数えずに
-    /// 飛ばす判定（#1481）。
+    /// Whether this is a name-surrogate reparse point (a link; including an unknown tag). The check
+    /// by which the folder size skips a file without counting it (#1481).
     ///
-    /// ジャンクション（0xA0000003）・シンボリックリンク（0xA000000C）・WSL（0xA000001D）等の
-    /// 名前代理（`IsReparseTagNameSurrogate`: tag の bit 29）だけが対象。名前代理でない
-    /// reparse point（クラウドのプレースホルダー 0x9000601A 等・WOF・重複除去・DFS 0x8000000A・
-    /// AppExecLink 0x8000001B 等）はここでは false。
-    /// tag が 0（不明。tag を持たない FS を
-    /// 含む）は従来どおりリンクとみなす保守側に倒す。
+    /// Only name surrogates (`IsReparseTagNameSurrogate`: bit 29 of the tag) such as a junction
+    /// (0xA0000003), a symbolic link (0xA000000C) and WSL (0xA000001D) are targeted. Reparse points
+    /// that are not name surrogates (a cloud placeholder 0x9000601A etc., WOF, Dedup, DFS
+    /// 0x8000000A, AppExecLink 0x8000001B etc.) are false here. A tag of 0 (unknown; including an FS
+    /// that has no tag) leans to the conservative side of being regarded as a link, as before.
     ///
-    /// 使うのはフォルダーサイズの**ファイル**の判定だけ（数えるだけで中身を読まないので、
-    /// AppExecLink を 0 バイトとして数えてよい）。フォルダーへ降りるかは、フォルダーサイズも
-    /// [`Self::is_opaque_reparse_point`] で決める（#2409。DFS link へ降りると別の共有を数える）。
+    /// It is used only for the decision on a **file** in the folder size (it only counts and does not
+    /// read the content, so AppExecLink may be counted as 0 bytes). Whether to descend into a folder
+    /// is also decided by [`Self::is_opaque_reparse_point`] for the folder size (#2409; descending
+    /// into a DFS link would count another share).
     ///
-    /// ただし本アプリの既定モードでは Cloud Files と WOF はそもそも reparse に見えない
-    /// （[`Self::is_reparse_point`] の表）。この判定と `is_reparse_point()` で結果が分かれるのは、
-    /// 既定モードでも見える名前代理でない tag（実測で確かめたのは AppExecLink だけ）である。
+    /// However, in this app's default mode Cloud Files and WOF do not look like reparse points in the
+    /// first place (the table of [`Self::is_reparse_point`]). What makes the result of this check
+    /// differ from `is_reparse_point()` is a tag that is not a name surrogate and is visible even in
+    /// the default mode (only AppExecLink was confirmed by measurement).
     pub fn is_link_reparse_point(&self) -> bool {
         const NAME_SURROGATE: u32 = 0x2000_0000;
         self.is_reparse_point() && (self.reparse_tag == 0 || self.reparse_tag & NAME_SURROGATE != 0)
     }
 
-    /// 再帰走査が**降りない／運ばない** reparse point か（#2402）。中身を透過的に読める tag
-    /// （[`is_transparent_reparse_tag`]）以外のすべてで、[`Self::is_link_reparse_point`] を含む。
+    /// Whether this is a reparse point that a recursive walk **does not descend into / does not
+    /// carry** (#2402). Everything except a tag whose content can be read transparently
+    /// ([`is_transparent_reparse_tag`]), including [`Self::is_link_reparse_point`].
     ///
-    /// 名前代理でない tag でも、DFS・HSM・AppExecLink・AF_UNIX・WSL の特殊ファイル・未知の
-    /// tag はここで true（飛ばす側）。担当フィルターが無ければ読むと 1920 になり、DFS は別の
-    /// 共有へのマウントに相当し、HSM は読むとテープやクラウドからの取り戻しが走る。tag が 0
-    /// （不明。tag を持たない FS を含む）も保守側で true。
+    /// Even for tags that are not name surrogates, DFS, HSM, AppExecLink, AF_UNIX, WSL special files
+    /// and unknown tags are true here (the skipped side). Without the responsible filter, reading
+    /// gives 1920; DFS amounts to a mount of another share, and reading HSM triggers a recall from
+    /// tape or the cloud. A tag of 0 (unknown; including an FS that has no tag) is also true, on the
+    /// conservative side.
     pub fn is_opaque_reparse_point(&self) -> bool {
         self.is_reparse_point() && !is_transparent_reparse_tag(self.reparse_tag)
     }
 }
 
-/// 中身を透過的に読める（担当フィルターが実体として見せる）reparse tag か（#2402）。
+/// Whether this is a reparse tag whose content can be read transparently (the responsible filter
+/// presents it as substance) (#2402).
 ///
-/// 重複除去 `0x80000013`（ファイルの中身はチャンクストアから dedup.sys が組み立てる）・WOF
-/// `0x80000017`（wof.sys はどの Windows にもある）・Cloud Files の 16 種
-/// （`IO_REPARSE_TAG_CLOUD`〜`CLOUD_F` = `0x9000_X01A`）だけ。本アプリの既定モードでは
-/// WOF と Cloud Files は reparse に見えない（[`FileItem::is_reparse_point`] の表）ので、
-/// 実際に効くのは重複除去で、残り 2 つは expose へ切り替わったときの保険。
+/// Only Dedup `0x80000013` (a file's content is assembled by dedup.sys from the chunk store), WOF
+/// `0x80000017` (wof.sys is on every Windows) and the 16 kinds of Cloud Files
+/// (`IO_REPARSE_TAG_CLOUD` to `CLOUD_F` = `0x9000_X01A`). In this app's default mode WOF and Cloud
+/// Files do not look like reparse points (the table of [`FileItem::is_reparse_point`]), so what
+/// actually takes effect is Dedup, and the other two are insurance for when it switches to expose.
 ///
-/// 足してよいのは、読めば実体の中身が返る tag だけ。重複除去と WOF は読む以上の副作用が無い。
-/// Cloud Files は未ダウンロードのプレースホルダーを読むとクラウドから取り戻しが走るが、
-/// 既定モードでは reparse に見えず、**走査は今も普通のファイルとして読んで取り戻している**
-/// ので、expose になってもそれと同じ扱いに揃えるために入れてある。取り戻しの副作用がある
-/// tag で入れてよいのはこの Cloud Files だけで、既定モードで reparse に見える HSM / Azure
-/// File Sync は入れない（走査がテープやクラウドからの取り戻しを新たに起こす）。DFS
-/// （`0x8000000A`。別の共有へ入る）も入れない。
+/// Only a tag whose substance is returned when read may be added. Dedup and WOF have no side effect
+/// beyond reading. Reading a not-yet-downloaded placeholder of Cloud Files triggers a recall from
+/// the cloud, but it does not look like a reparse point in the default mode, and **the walk today
+/// still reads it as an ordinary file and triggers the recall**, so it is included to keep the same
+/// treatment when it becomes expose. Of the tags with a recall side effect, only this Cloud Files
+/// may be included; HSM / Azure File Sync, which look like reparse points in the default mode, are
+/// not included (the walk would newly trigger a recall from tape or the cloud). DFS (`0x8000000A`;
+/// it enters another share) is not included either.
 ///
-/// 担当フィルターが無い環境の重複除去 tag（重複除去ボリュームを Windows 11 へ付け替えた等）は
-/// 読むと 1920 になる。コピーではその子で失敗として止まる（以前は黙って Skipped だった）。
-/// 黙って落とすより見える失敗を選んでいる。
+/// A Dedup tag in an environment without the responsible filter (such as a Dedup volume moved to
+/// Windows 11) gives 1920 when read. A copy stops at that child as a failure (it used to be
+/// silently Skipped). A visible failure is chosen over silently dropping it.
 pub fn is_transparent_reparse_tag(tag: u32) -> bool {
     const DEDUP: u32 = 0x8000_0013;
     const WOF: u32 = 0x8000_0017;
-    // CLOUD〜CLOUD_F は bit 12〜15 だけが違う。
+    // CLOUD to CLOUD_F differ only in bits 12 to 15.
     const CLOUD_MASK: u32 = 0xFFFF_0FFF;
     const CLOUD: u32 = 0x9000_001A;
     tag == DEDUP || tag == WOF || tag & CLOUD_MASK == CLOUD
 }
 
-/// FS がタイムスタンプ変更をどこまで受け付けるか（#939）。
+/// How far an FS accepts timestamp changes (#939).
 ///
-/// 一括タイムスタンプ変更ダイアログは、この能力で各日時フィールドの有効/無効を切り替える。
-/// ローカルは 3 種すべて、Google Drive は更新日時のみ、その他クラウド/アーカイブは非対応。
+/// The bulk timestamp change dialog switches each date field between enabled and disabled by this
+/// capability. The local FS supports all three kinds, Google Drive only the modified time, and
+/// other clouds / archives do not support it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TimestampSupport {
-    /// タイムスタンプ変更に非対応（該当フィールドはすべて無効化）。
+    /// Does not support timestamp changes (all the corresponding fields are disabled).
     None,
-    /// 更新日時（modified）のみ変更可能。作成/アクセス日時は無効化。
+    /// Only the modified time can be changed. The created / accessed times are disabled.
     ModifiedOnly,
-    /// 作成/更新/アクセスの 3 種すべて変更可能。
+    /// All three of created / modified / accessed can be changed.
     All,
 }
 
-/// ファイルの 3 種タイムスタンプ（#939）。
+/// The three kinds of timestamps of a file (#939).
 ///
-/// `FileItem` は列挙で得られる `last_modified` / `created`（#1500）しか持たないため、
-/// アクセス日時を含む全種を取得する用途（ダイアログの初期値・Undo の旧値捕捉）に使う。
-/// 取得できない種別は `None`。
+/// `FileItem` has only `last_modified` / `created` (#1500) obtained by enumeration, so this is used
+/// for purposes that fetch all kinds including the access time (the initial values of the dialog,
+/// capturing old values for Undo). A kind that cannot be obtained is `None`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FileTimestamps {
     pub created: Option<SystemTime>,
@@ -727,8 +787,9 @@ pub struct FileTimestamps {
 }
 
 impl FileTimestamps {
-    /// 値を持つ種別の集合。絶対指定では「新しい値がある種別」＝「変更する種別」なので、
-    /// [`TimestampKinds`] を要求する側へはここから渡す（判定を呼び出し側で書き直さない）。
+    /// The set of kinds that have a value. In an absolute specification, "the kinds that have a new
+    /// value" = "the kinds to change", so it is passed from here to the side that requires
+    /// [`TimestampKinds`] (callers do not rewrite the check).
     pub fn kinds(&self) -> TimestampKinds {
         TimestampKinds {
             created: self.created.is_some(),
@@ -738,12 +799,13 @@ impl FileTimestamps {
     }
 }
 
-/// **どの日時を変更するか**の集合（#1465）。
+/// The set of **which timestamps to change** (#1465).
 ///
-/// [`FileTimestamps`] の `Option` は「入れる値」なので、値が決まる前——相対シフトのように
-/// 項目ごとに新日時が変わる指定——では変更対象を表せない。「変えるかどうか」と「何を入れるか」
-/// を別の型に分けておくと、旧日時の捕捉（Undo 用）のように**どちらのモードでも同じ**処理が
-/// 1 つで済む。
+/// The `Option` of [`FileTimestamps`] is "the value to put in", so it cannot express the targets
+/// before the values are decided — a specification such as a relative shift, where the new date
+/// differs per item. If "whether to change" and "what to put in" are split into separate types,
+/// processing that is **the same in both modes**, such as capturing old timestamps (for Undo), is
+/// needed only once.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TimestampKinds {
     pub created: bool,
@@ -752,30 +814,31 @@ pub struct TimestampKinds {
 }
 
 impl TimestampKinds {
-    /// 1 つでも変更する種別があるか。1 つも無ければ操作そのものが no-op になる。
+    /// Whether any kind is to be changed. If there is none, the operation itself is a no-op.
     pub fn any(&self) -> bool {
         self.created || self.modified || self.accessed
     }
 }
 
-/// 列挙された項目のバッチ受け取り先。
+/// The recipient of batches of enumerated items.
 ///
-/// `list_directory` は走査を進めながら、得られた項目を 1 回以上の
-/// `push_batch` 呼び出しに分けて渡す。実装は呼ばれるたびに追記する。
-/// 全件を 1 つの `Vec` で受け取りたい呼び出し側は [`collect_directory`] を使う。
+/// While advancing the walk, `list_directory` hands over the items it obtains split into one or
+/// more `push_batch` calls. The implementation appends on every call. A caller that wants to
+/// receive everything in one `Vec` uses [`collect_directory`].
 pub trait ListingSink {
     fn push_batch(&mut self, items: Vec<FileItem>);
 
-    /// この列挙の表示の規則（#2338）。再帰する列挙（検索・平坦化）は、これが落とす
-    /// フォルダーの配下へ降りない——行を落とすだけでは、隠しフォルダーの中身が一覧に出る。
-    /// 規則を持たない受け取り先（既定）は `None`＝降下を絞らない。
+    /// The display rule of this enumeration (#2338). A recursive enumeration (search, flattening)
+    /// does not descend under folders that this drops — merely dropping the row would show the
+    /// contents of a hidden folder in the list. A recipient with no rule (the default) returns
+    /// `None` = does not narrow the descent.
     fn visibility(&self) -> Option<&VisibilityFilter> {
         None
     }
 }
 
-/// 受け取った項目をすべて 1 つの `Vec` に蓄積する [`ListingSink`]。
-/// [`collect_directory`] の内部実装に使う。
+/// A [`ListingSink`] that accumulates all received items into one `Vec`.
+/// Used for the internal implementation of [`collect_directory`].
 #[derive(Default)]
 pub struct VecSink {
     pub items: Vec<FileItem>,
@@ -787,25 +850,29 @@ impl ListingSink for VecSink {
     }
 }
 
-/// `list_directory` をストリーミングではなく従来どおり全件 `Vec` で受け取るヘルパー。
-/// 内部で [`VecSink`] を使い、キャンセルトークンは渡さない。
+/// A helper that receives everything from `list_directory` in a `Vec` as before, not as a stream.
+/// It uses [`VecSink`] internally and passes no cancel token.
 pub fn collect_directory(fs: &dyn FileSystem, path: &Path) -> Result<Vec<FileItem>, AppError> {
     let mut sink = VecSink::default();
     fs.list_directory(path, &mut sink, None)?;
     Ok(sink.items)
 }
 
-/// 委譲ラッパー（[`FileSystem::delegation_base`]）を剥がす段数の上限。
+/// The upper limit on the number of levels to peel delegation wrappers
+/// ([`FileSystem::delegation_base`]).
 ///
-/// 実際の入れ子は 1 段（`search://` の基底が実 FS）で、手打ちの `search://search://…` でも
-/// せいぜい数段。自分自身を基底として返す実装を書いてしまっても回り続けないよう蓋をする。
+/// The actual nesting is one level (the base of `search://` is a real FS), and even a hand-typed
+/// `search://search://…` is a few levels at most. It is capped so that it does not loop forever even
+/// if an implementation that returns itself as its base is written.
 const MAX_DELEGATION_DEPTH: usize = 8;
 
-/// 同一性判定で実際に見る FS ＝ [`FileSystem::delegation_base`] を辿り切った先（#1763）。
+/// The FS actually looked at for identity decisions = where [`FileSystem::delegation_base`] ends up
+/// after being followed to the end (#1763).
 ///
-/// 上限に当たったら**辿り切れていない**ので、返す値は「基底」ではなく途中のラッパーになる
-/// ＝ 同一性の答えが黙って狂う。実装の誤り（循環する `delegation_base`）でしか起きないため、
-/// リリースでは打ち切って進みつつ、デバッグでは落として気付けるようにする。
+/// If the limit is hit it **has not been followed to the end**, so the returned value is an
+/// intermediate wrapper rather than the "base" = the answer on identity silently goes wrong. This
+/// happens only through an implementation error (a circular `delegation_base`), so in release it
+/// cuts off and carries on, while in debug it fails so that the error is noticed.
 fn identity_base(fs: &dyn FileSystem) -> &dyn FileSystem {
     let mut current = fs;
     for _ in 0..MAX_DELEGATION_DEPTH {
@@ -816,42 +883,48 @@ fn identity_base(fs: &dyn FileSystem) -> &dyn FileSystem {
     }
     debug_assert!(
         false,
-        "delegation_base が {MAX_DELEGATION_DEPTH} 段で終わらない（循環している疑い）"
+        "delegation_base does not end within {MAX_DELEGATION_DEPTH} levels (suspected cycle)"
     );
     current
 }
 
-/// 並列実行の可否を決める資源キー（#1475）。
+/// The resource key that decides whether jobs can run in parallel (#1475).
 ///
-/// キーが交わらないジョブどうしは並走できる（並走させるかどうかの判断は `JobManager` の
-/// ディスパッチャの仕事）。ここが決めるのは「どのキーになるか」だけ。
+/// Jobs whose keys do not intersect can run side by side (whether to actually run them side by side
+/// is the job of `JobManager`'s dispatcher). All this decides is "which key it becomes".
 ///
-/// **この型は比較器を持たない。** `PartialEq` / `Hash` を derive していないので、素の等値
-/// 比較には使えない。文字列で表すキー（[`Volume`](Self::Volume) / [`Share`](Self::Share)）は
-/// 大文字小文字を区別せずに比べる契約（`\\SERVER\Share` と `\\server\share` は同じ共有）で、
-/// 比較器（ordinal な大小無視比較）は `JobManager` 側（application 層）が
-/// `infrastructure::path_identity::same_wide` で持つ。素の `Vec<u16>` の等値で比べる形にすると、
-/// 綴りの大小だけが違う別名を誤って別キーと判定し、同一デバイスへの同時書き込みが起きる。
+/// **This type has no comparator.** It does not derive `PartialEq` / `Hash`, so it cannot be used
+/// with a plain equality comparison. The keys expressed as strings ([`Volume`](Self::Volume) /
+/// [`Share`](Self::Share)) follow a contract of being compared case-insensitively (`\\SERVER\Share`
+/// and `\\server\share` are the same share), and the comparator (an ordinal case-insensitive
+/// comparison) is held on the `JobManager` side (application layer) as
+/// `infrastructure::path_identity::same_wide`. If they were compared by the equality of a plain
+/// `Vec<u16>`, aliases that differ only in the case of the spelling would be wrongly judged as
+/// different keys, and simultaneous writes to the same device would happen.
 #[derive(Clone)]
 pub enum ResourceKey {
-    /// ローカルボリューム。`\\?\Volume{GUID}\` 形式の UTF-16 列（NUL 終端なし）。
+    /// A local volume. A UTF-16 sequence of the form `\\?\Volume{GUID}\` (without NUL termination).
     Volume(Vec<u16>),
-    /// ネットワーク共有。`\\server\share` 形式の UTF-16 列（NUL 終端なし）。サーバー名だけでは
-    /// 共有ごとの帯域を区別できず、フルパスでは同じ共有が割れるため、この粒度で持つ。
+    /// A network share. A UTF-16 sequence of the form `\\server\share` (without NUL termination).
+    /// The server name alone cannot distinguish the bandwidth per share, and a full path would split
+    /// the same share, so it is held at this granularity.
     Share(Vec<u16>),
-    /// FS インスタンス（＝アカウント）そのものがキー。クラウド / 接続型 FS の既定
-    /// （[`FileSystem::resource_key`] の既定 `None` から [`resource_key_of`] が組み立てる）。
-    /// 値は [`identity_base`] で委譲ラッパーを剥がした後の基底の番地
-    /// （[`is_same_filesystem`] と同じ取り方）。
+    /// The FS instance (= account) itself is the key. The default for cloud / connection FSs
+    /// ([`resource_key_of`] builds it from the default `None` of [`FileSystem::resource_key`]). The
+    /// value is the address of the base after peeling delegation wrappers with [`identity_base`]
+    /// (taken the same way as [`is_same_filesystem`]).
     Instance(usize),
-    /// 解決に失敗した、または宣言しない FS の既定値。**他のあらゆるキー（`All` 自身も含む）と
-    /// 競合する**——空のキーやパス文字列の代用より安全側（常に直列）に倒す。同じ実体を別キーと
-    /// 誤認して同時実行させるより、無関係なジョブを直列化してしまう方がまだ安全である。
+    /// The default for an FS whose resolution failed or that does not declare one. **It conflicts
+    /// with every other key (including `All` itself)** — it leans to the safe side (always serial)
+    /// rather than substituting an empty key or a path string. It is still safer to serialize
+    /// unrelated jobs than to mistake the same substance for different keys and run them
+    /// concurrently.
     All,
 }
 
-/// 文字列のキーは綴りで出す（UTF-16 のコードユニット列のままでは、ログでもテストの失敗
-/// メッセージでも読めない）。表示用なので lossy でよい——同一性の判定には使わない。
+/// A string key is printed as its spelling (as a UTF-16 code unit sequence it can be read neither in
+/// logs nor in the failure messages of tests). It is for display, so lossy is fine — it is not used
+/// for identity decisions.
 impl std::fmt::Debug for ResourceKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -871,10 +944,11 @@ impl std::fmt::Debug for ResourceKey {
 /// cross-account copies fall back to streaming via `cross_fs_copy_items`
 /// instead of attempting a server-side copy across accounts.
 ///
-/// **委譲ラッパーは先に剥がす**（#1763）。[`FileSystem::delegation_base`] を名乗る FS
-/// （検索結果の `SearchFileSystem`）は読み書きも OS シェル操作も基底へそのまま流すので、
-/// ラッパー自身の番地で答えると「基底が同じなのに別の FS」になる。剥がすのは委譲の層だけで、
-/// 上の「別インスタンスは別 FS」は剥がした後の基底どうしにそのまま効く。
+/// **Delegation wrappers are peeled first** (#1763). An FS that claims
+/// [`FileSystem::delegation_base`] (`SearchFileSystem` of search results) passes both reads/writes
+/// and OS shell operations straight to its base, so answering with the wrapper's own address would
+/// give "a different FS although the base is the same". Only the delegation layer is peeled, and
+/// the "different instances are different FSs" above applies as is to the bases after peeling.
 pub fn is_same_filesystem(a: &dyn FileSystem, b: &dyn FileSystem) -> bool {
     let (a, b) = (identity_base(a), identity_base(b));
     std::ptr::eq(
@@ -883,9 +957,10 @@ pub fn is_same_filesystem(a: &dyn FileSystem, b: &dyn FileSystem) -> bool {
     )
 }
 
-/// `a` と `b` が**同じ保存先**を指すか（#1477）。[`is_same_filesystem`] に加えて、同じ物理書庫を
-/// 背負う別インスタンスも同一とみなす。**自己転送・冗長転送の判定にだけ使う**（ネイティブ転送の
-/// 判定は従来どおりインスタンス同一性）。
+/// Whether `a` and `b` point to **the same storage** (#1477). In addition to
+/// [`is_same_filesystem`], different instances backed by the same physical archive are also
+/// regarded as the same. **Used only for deciding self-transfers and redundant transfers** (the
+/// decision for native transfers remains instance identity, as before).
 pub fn is_same_store(a: &dyn FileSystem, b: &dyn FileSystem) -> bool {
     if is_same_filesystem(a, b) {
         return true;
@@ -896,14 +971,16 @@ pub fn is_same_store(a: &dyn FileSystem, b: &dyn FileSystem) -> bool {
     }
 }
 
-/// `fs` が背負う物理ファイル。名乗るのは委譲ラッパー自身でも基底でもよい——検索結果の
-/// `SearchFileSystem` は書庫 FS を包んでも自分では名乗らない（基底が答える）。
+/// The physical file that `fs` is backed by. Either the delegation wrapper itself or the base may
+/// claim it — `SearchFileSystem` of search results does not claim it itself even when it wraps an
+/// archive FS (the base answers).
 fn backing_file_of(fs: &dyn FileSystem) -> Option<&Path> {
     fs.backing_file()
         .or_else(|| identity_base(fs).backing_file())
 }
 
-/// 物理パスをコンポーネント列へ割る（区切りは `/` `\` の両方、大小無視、空要素は捨てる）。
+/// Splits a physical path into a component list (both `/` and `\` are separators, case is ignored,
+/// empty elements are discarded).
 fn physical_components(path: &Path) -> Vec<String> {
     path.to_string_lossy()
         .split(['/', '\\'])
@@ -912,31 +989,34 @@ fn physical_components(path: &Path) -> Vec<String> {
         .collect()
 }
 
-/// 2 つの物理パスが同じか（区切り `/` と `\` を同一視、大小無視, #1477）。
+/// Whether two physical paths are the same (`/` and `\` are treated as the same separator, case is
+/// ignored, #1477).
 pub fn same_physical_path(a: &Path, b: &Path) -> bool {
     physical_components(a) == physical_components(b)
 }
 
-/// `path` が `ancestor` そのもの、またはその配下か（コンポーネント単位・大小無視, #1477）。
-/// `C:\work` は `C:\workspace\a.zip` を含まない。
+/// Whether `path` is `ancestor` itself or under it (per component, case ignored, #1477).
+/// `C:\work` does not contain `C:\workspace\a.zip`.
 pub fn physical_path_contains(ancestor: &Path, path: &Path) -> bool {
     let (anc, p) = (physical_components(ancestor), physical_components(path));
     !anc.is_empty() && p.starts_with(&anc)
 }
 
-/// 項目の照会（`stat` / `HEAD` / `get_metadata`）の結果を [`FileSystem::try_exists`] の形へ
-/// 畳む（#2139）。
+/// Folds the result of an item query (`stat` / `HEAD` / `get_metadata`) into the form of
+/// [`FileSystem::try_exists`] (#2139).
 ///
-/// 「確かに無い」と言えるのは [`AppError::PathNotFound`] だけ——404 / `NoSuchKey` /
-/// `NoSuchFile` を各 FS がそこへ写している。それ以外の `Err`（通信断・認証切れ・権限・
-/// サーバー障害）は「分からない」なので理由ごと上げる。ここで `is_ok()` に畳むと、掃除
-/// （`is_confirmed_missing`）が瞬断の瞬間に `sftp://` 等のキーを「実体なし」に数える。
+/// Only [`AppError::PathNotFound`] can say "it is certainly not there" — each FS maps 404 /
+/// `NoSuchKey` / `NoSuchFile` onto it. Any other `Err` (connection loss, expired authentication,
+/// permission, server failure) is "unknown", so it is raised together with its reason. If it were
+/// folded into `is_ok()` here, the cleanup (`is_confirmed_missing`) would count a key such as
+/// `sftp://` as "no substance" at the moment of a brief disconnection.
 ///
-/// 包み（[`AppError::Unresolved`]）は**剥がさない**（#2163）。[`AppError::root_cause`] で
-/// 剥がす判定（`presence_from_app_error`、#1310）と違い、ここは「照会した結果」を畳む
-/// 関数で、`Unresolved` を作る唯一の FS（`UnresolvedFileSystem`）は照会をしていない——
-/// 抱えているのは解決時に掴んだ理由で、今の実在を測っていない。剥がすと、起動時に書庫
-/// ファイルが無かったタブの埋め草が `Ok(false)`＝恒久削除の根拠に化ける。
+/// The wrapper ([`AppError::Unresolved`]) is **not peeled** (#2163). Unlike the check that peels
+/// with [`AppError::root_cause`] (`presence_from_app_error`, #1310), this is a function that folds
+/// "the result of a query", and the only FS that makes `Unresolved` (`UnresolvedFileSystem`) does
+/// not query — what it holds is the reason caught at resolution time, and it has not measured
+/// current existence. If peeled, the placeholder for a tab whose archive file was missing at
+/// startup would turn into `Ok(false)` = grounds for permanent deletion.
 pub fn exists_from_lookup<T>(lookup: Result<T, AppError>) -> Result<bool, AppError> {
     match lookup {
         Ok(_) => Ok(true),
@@ -945,13 +1025,14 @@ pub fn exists_from_lookup<T>(lookup: Result<T, AppError>) -> Result<bool, AppErr
     }
 }
 
-/// [`FileSystem::resource_key`] を委譲ラッパー越しに解決する（#1475）。
+/// Resolves [`FileSystem::resource_key`] through delegation wrappers (#1475).
 ///
-/// 委譲ラッパー（[`FileSystem::delegation_base`]）は [`identity_base`] で剥がしてから引く
-/// ——[`is_same_filesystem`] と同じ理由で、基底が答えるべきキーをラッパー自身の番地で
-/// 代用すると「基底が同じなのに別のキー」になる。基底が `resource_key` を宣言しなければ
-/// （クラウド / 接続型の既定）、基底自身の番地を [`is_same_filesystem`] と同じ取り方で
-/// [`ResourceKey::Instance`] にする。
+/// A delegation wrapper ([`FileSystem::delegation_base`]) is peeled with [`identity_base`] before
+/// the lookup — for the same reason as [`is_same_filesystem`], substituting the wrapper's own
+/// address for the key the base should answer gives "a different key although the base is the
+/// same". If the base does not declare `resource_key` (the default for cloud / connection FSs), the
+/// base's own address becomes [`ResourceKey::Instance`], taken the same way as
+/// [`is_same_filesystem`].
 pub fn resource_key_of(fs: &dyn FileSystem, path: &Path) -> ResourceKey {
     let base = identity_base(fs);
     base.resource_key(path).unwrap_or(ResourceKey::Instance(
@@ -959,16 +1040,18 @@ pub fn resource_key_of(fs: &dyn FileSystem, path: &Path) -> ResourceKey {
     ))
 }
 
-/// `a` と `b` が **同じ OS シェルバックエンド**へ項目を渡すか（#1278）。
+/// Whether `a` and `b` hand items to **the same OS shell backend** (#1278).
 ///
-/// [`is_same_filesystem`] では足りない場面がある。[`FileSystem::as_shell_actionable`] を
-/// **委譲する** FS があるためで、検索結果（`search://`）の `SearchFileSystem` は
-/// 基底 FS の能力をそのまま返す。FS 自身の同一性で見ると、基底がローカル実体 FS
-/// であっても「別の FS」と判定され、項目が OS のパスを持つのに弾かれてしまう。
+/// [`is_same_filesystem`] is not enough in some cases. That is because some FSs **delegate**
+/// [`FileSystem::as_shell_actionable`], and `SearchFileSystem` of search results (`search://`)
+/// returns the capability of its base FS as is. Judging by the FS's own identity, even if the base
+/// is a local substantive FS it would be judged "a different FS", and items would be rejected
+/// although they have OS paths.
 ///
-/// 逆に「どちらも `as_shell_actionable` を持つ」だけでは緩すぎる。ごみ箱の
-/// `ShellFileSystem` もこの能力を持つが、項目のパスはシェルの解析名で
-/// 外部プロセスへ渡せる OS のパスではない。**同一インスタンスまで**見て区別する。
+/// Conversely, "both have `as_shell_actionable`" alone is too loose. The Recycle Bin's
+/// `ShellFileSystem` also has this capability, but its item paths are shell parsing names, not OS
+/// paths that can be passed to an external process. They are distinguished by looking **as far as
+/// the same instance**.
 pub fn is_same_shell_backend(a: &dyn FileSystem, b: &dyn FileSystem) -> bool {
     match (a.as_shell_actionable(), b.as_shell_actionable()) {
         (Some(x), Some(y)) => std::ptr::eq(
@@ -979,13 +1062,13 @@ pub fn is_same_shell_backend(a: &dyn FileSystem, b: &dyn FileSystem) -> bool {
     }
 }
 
-/// ファイル実体の識別子（[`FileSystem::file_identity`]）。同じ値なら同じ実体——パスが違っても
-/// （junction・ドライブ割り当てと UNC・ハードリンク）同じ。
+/// The identifier of a file's substance ([`FileSystem::file_identity`]). The same value means the
+/// same substance — even if the paths differ (a junction, a drive assignment vs. UNC, a hard link).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FileIdentity {
-    /// ボリュームのシリアル番号。FileId はボリュームの中でしか一意でない。
+    /// The volume serial number. A FileId is unique only within a volume.
     pub volume_serial: u64,
-    /// ボリューム内の FileId（128 ビット）。
+    /// The FileId within the volume (128 bits).
     pub file_id: u128,
 }
 
@@ -993,9 +1076,9 @@ pub struct FileIdentity {
 pub trait FileSystem: Send + Sync {
     /// List items in the directory.
     ///
-    /// 走査中の項目は `sink` に 1 回以上のバッチで渡す。`cancel` がセットされた場合は
-    /// 走査を中断し `Err(AppError::OperationCancelled)` を返してよい（細粒度キャンセル）。
-    /// 全件を `Vec` で得たい場合は [`collect_directory`] を使う。
+    /// Items found during the walk are handed to `sink` in one or more batches. If `cancel` is set,
+    /// the walk may be aborted and `Err(AppError::OperationCancelled)` returned (fine-grained
+    /// cancellation). To get everything as a `Vec`, use [`collect_directory`].
     fn list_directory(
         &self,
         path: &Path,
@@ -1006,26 +1089,29 @@ pub trait FileSystem: Send + Sync {
     /// Check if path exists
     fn exists(&self, path: &Path) -> bool;
 
-    /// `path` が在るかを、**分からなかった場合を `Err` で返す**形で確かめる（#2127）。
+    /// Checks whether `path` exists, in a form that **returns `Err` when it could not be
+    /// determined** (#2127).
     ///
-    /// [`exists`](Self::exists) はこの `Err` を `false` へ畳んだ互換形。「無い」を根拠に
-    /// 後戻りできない動作（表示中フォルダーの消滅判定・タグの掃除）をする側はこちらを使い、
-    /// `Err` を「分からない」＝在る側に倒す。既定は `exists` の結果を `Ok` で包むだけで、
-    /// 上書きしているのは失敗を `Err` で答えられる FS——書庫（provider の
-    /// `exists` が `Result`、#2127）・ローカル（`GetFileAttributesW` の 3 値振り分け、#2140）・
-    /// 接続型 / REST / S3 / WebDAV（`stat` / `HEAD` の `Result` を [`exists_from_lookup`] に
-    /// 通す、#2139）・Graph（`exists_async` が項目 GET の 404 だけを `Ok(false)` に写す）——と、
-    /// 委譲先の答えをそのまま通す横断ラッパー（`search://` / `tag://`）、そして解決の失敗を
-    /// 理由ごと `Err` で返す未解決の埋め草（`UnresolvedFileSystem`、#2163）。
+    /// [`exists`](Self::exists) is the compatible form that folds this `Err` into `false`. The side
+    /// that takes an irreversible action on the grounds of "it is not there" (deciding that the
+    /// displayed folder has disappeared, cleaning up tags) uses this one and leans `Err` to the
+    /// "unknown" = exists side. The default just wraps the result of `exists` in `Ok`, and what
+    /// overrides it is an FS that can answer a failure with `Err` — archives (the provider's
+    /// `exists` is a `Result`, #2127), local (the three-way split of `GetFileAttributesW`, #2140),
+    /// connection / REST / S3 / WebDAV (the `Result` of `stat` / `HEAD` is passed through
+    /// [`exists_from_lookup`], #2139), Graph (`exists_async` maps only the 404 of an item GET to
+    /// `Ok(false)`) — plus cross-cutting wrappers that pass through the answer of the delegate
+    /// as is (`search://` / `tag://`), and the unresolved placeholder that returns a resolution
+    /// failure as `Err` with its reason (`UnresolvedFileSystem`, #2163).
     fn try_exists(&self, path: &Path) -> Result<bool, AppError> {
         Ok(self.exists(path))
     }
 
-    /// `list_directory` が返した並び順をそのまま表示すべきか（#656）。
+    /// Whether the order returned by `list_directory` should be displayed as is (#656).
     ///
-    /// 既定は `false`（表示順ソートを適用）。クラウドセクション（`cloud://`）のような
-    /// 固定配置の合成リスティングだけが `true` を返し、呼び出し側は
-    /// `sort_in_display_order` を省略する。
+    /// The default is `false` (the display-order sort is applied). Only a synthetic listing with a
+    /// fixed arrangement, such as the cloud section (`cloud://`), returns `true`, and the caller
+    /// skips `sort_in_display_order`.
     fn preserves_listing_order(&self) -> bool {
         false
     }
@@ -1055,70 +1141,79 @@ pub trait FileSystem: Send + Sync {
             })
     }
 
-    /// 共有リンク等を正規 URL に解決する。解決不要な場合は None を返す。
-    /// SharePoint の共有リンク（/:f:/s/ 等）を実際のフォルダー URL に変換するために使う。
+    /// Resolves a sharing link etc. to a canonical URL. Returns None when no resolution is needed.
+    /// Used to convert a SharePoint sharing link (/:f:/s/ etc.) into the actual folder URL.
     fn resolve_canonical_path(&self, _path: &Path) -> Option<PathBuf> {
         None
     }
 
-    /// パスをファイルシステム上の実際の表記（大文字小文字含む）に正規化して返す。
-    /// 対応していないファイルシステムでは入力をそのまま返す。
+    /// Normalizes a path to its actual spelling on the file system (case included) and returns it.
+    /// A file system that does not support this returns the input as is.
     ///
-    /// 接続型 FS（SFTP）はサーバーの `realpath` を呼ぶ。realpath がリンクを解決するサーバー
-    /// （OpenSSH 等。SFTP v3 の仕様が保証するのは `.`/`..` の正規化だけ）では**シンボリックリンクも
-    /// 解決する**（#2805）。その FS では 1 往復かかるので、接続型 FS に対しては UI スレッドから呼ばないこと。解決
-    /// できないときは入力をそのまま返す。
+    /// A connection FS (SFTP) calls the server's `realpath`. On a server whose realpath resolves
+    /// links (OpenSSH etc.; what the SFTP v3 specification guarantees is only the normalization of
+    /// `.`/`..`) it **also resolves symbolic links** (#2805). On such an FS it costs one round trip,
+    /// so do not call it from the UI thread for a connection FS. When it cannot be resolved, the
+    /// input is returned as is.
     fn canonicalize_path(&self, path: &Path) -> PathBuf {
         path.to_path_buf()
     }
 
-    /// 綴りの違う 2 つのパス `a` / `b` が、この FS 上の**同じ項目**を指すかを確かめる（#2804）。
-    /// [`canonicalize_path`](Self::canonicalize_path) どうしの比較が外れたときだけ呼ぶ追加の判定で、
-    /// 呼び出し側は「衝突の相手が出所自身か」（`copy_one_item`）。両方とも実在する前提で呼ぶ。
+    /// Checks whether two paths `a` / `b` with different spellings point to **the same item** on
+    /// this FS (#2804). An additional check called only when the comparison of two
+    /// [`canonicalize_path`](Self::canonicalize_path) results missed; the caller asks "is the
+    /// conflicting counterpart the source itself?" (`copy_one_item`). Call it on the premise that
+    /// both exist.
     ///
-    /// 大小を区別しないサーバー（Windows ホストの SFTP 等）は大小だけ違う綴りを同じ項目へ解決するが、
-    /// 宣言（[`name_equivalence`](Self::name_equivalence)）は接続前に決まり、`realpath` も
-    /// 入力どおりの綴りを返す（実測）。実表記を返すのは列挙だけなので、通信して確かめる FS が
-    /// override する。**往復を払うのは衝突した項目だけ**——UI スレッドから呼ばない。
+    /// A case-insensitive server (SFTP on a Windows host, etc.) resolves spellings that differ only
+    /// in case to the same item, but the declaration ([`name_equivalence`](Self::name_equivalence))
+    /// is decided before connecting, and `realpath` also returns the spelling as given (measured).
+    /// Only enumeration returns the actual spelling, so an FS that checks by communicating overrides
+    /// it. **Only the conflicting item pays the round trip** — do not call it from the UI thread.
     ///
-    /// 既定は `Ok(false)`（判定できない＝従来どおり別物として扱う）。
+    /// The default is `Ok(false)` (cannot be determined = treated as different items, as before).
     fn aliases_same_entry(&self, _a: &Path, _b: &Path) -> Result<bool, AppError> {
         Ok(false)
     }
 
-    /// `path` の場所がファイルシステム上の実フォルダーに対応するなら、その絶対パスを返す
-    /// （#2299）。対応しない場所は `None`。Shell では名前空間のルート（デスクトップ。
-    /// `SFGAO_FILESYSTEM` は立つが親を持たず、一覧に PC・ごみ箱等が並ぶ）も `None`。
+    /// If the place of `path` corresponds to a real folder on the file system, returns its absolute
+    /// path (#2299). `None` for a place that does not correspond. In Shell, the root of the
+    /// namespace (the desktop. `SFGAO_FILESYSTEM` is set but it has no parent, and the list holds PC,
+    /// Recycle Bin, etc.) is also `None`.
     fn filesystem_location(&self, _path: &Path) -> Option<PathBuf> {
         None
     }
 
-    /// FS 境界パス `path` の**正規ロケーション**を返す（#2714）。仮想ごみ箱の manifest が元の場所を
-    /// 再起動後に引き当てるために使う。返す値は `Navigator::resolve_fs` / `SchemeProvider::resolve` が
-    /// 同じ FS へ解決できる identity（host / port / secure / user）を持つこと。
-    /// 仮想ごみ箱を使わない（または場所を表せない）FS は `None`。
+    /// Returns the **canonical location** of the FS-boundary path `path` (#2714). Used so that the
+    /// manifest of the Virtual Trash can look up the original place after a restart. The returned
+    /// value must carry an identity (host / port / secure / user) with which
+    /// `Navigator::resolve_fs` / `SchemeProvider::resolve` can resolve to the same FS. An FS that
+    /// does not use the Virtual Trash (or cannot express a place) returns `None`.
     fn item_location(&self, _path: &Path) -> Option<VirtualPath> {
         None
     }
 
-    /// `path` が名前空間の場所の**別名**なら、その正規の解析名を返す（#2416）。正規化が要らない
-    /// 場所は `None`。Shell では `shell:RecycleBinFolder` → `::{645FF040-…}` のように、
-    /// [`filesystem_location`](Self::filesystem_location) が `None` の場所を `::{CLSID}` 形へ写す。
+    /// If `path` is an **alias** of a namespace place, returns its canonical parsing name (#2416).
+    /// `None` for a place that needs no normalization. In Shell, it maps a place for which
+    /// [`filesystem_location`](Self::filesystem_location) is `None` to the `::{CLSID}` form, as in
+    /// `shell:RecycleBinFolder` → `::{645FF040-…}`.
     fn namespace_parsing_name(&self, _path: &Path) -> Option<PathBuf> {
         None
     }
 
-    /// 名前をどこまで同一視する FS か（#970 / #1162）。
+    /// How far this FS treats names as the same (#970 / #1162).
     ///
-    /// 既定は [`NameEquivalence::IgnoreCase`]（Windows ローカル FS の挙動）。大小を区別する
-    /// サーバー（`sftp://` / `ftp://` / `webdav://`）が [`NameEquivalence::Exact`] を返し、
-    /// パス同一性を判定する側（一括リネームの衝突検出）が判定を切り替える。これが実態と
-    /// ずれると、大小のみ変わる改名で既存ファイルとの衝突を検出できない。
+    /// The default is [`NameEquivalence::IgnoreCase`] (the behavior of the Windows local FS). A
+    /// case-sensitive server (`sftp://` / `ftp://` / `webdav://`) returns
+    /// [`NameEquivalence::Exact`], and the side that decides path identity (conflict detection of
+    /// batch rename) switches its decision. If this drifts from reality, a conflict with an existing
+    /// file cannot be detected in a rename that changes only the case.
     ///
-    /// OneDrive / SharePoint / Dropbox は既定のままでよい。Box は大小に加えて分音記号も
-    /// 区別しないため [`NameEquivalence::IgnoreCaseAndAccents`]（#1162）。Google Drive は
-    /// 同名ファイルの共存自体を許すため、パスキーによる衝突検出では扱えず能力ベースの
-    /// 一意名解決（#774）の領分となる——畳まない [`NameEquivalence::Exact`] を返す。
+    /// OneDrive / SharePoint / Dropbox can stay with the default. Box ignores diacritics in addition
+    /// to case, so it is [`NameEquivalence::IgnoreCaseAndAccents`] (#1162). Google Drive allows files
+    /// with the same name to coexist in the first place, so conflict detection by path key cannot
+    /// handle it, and it falls under the capability-based unique-name resolution (#774) — it
+    /// returns [`NameEquivalence::Exact`], which does not fold.
     fn name_equivalence(&self) -> NameEquivalence {
         NameEquivalence::IgnoreCase
     }
@@ -1131,25 +1226,27 @@ pub trait FileSystem: Send + Sync {
         )))
     }
 
-    /// 先頭 `limit` バイトまでを読む読み取りストリームを返す（#1091）。
+    /// Returns a read stream that reads up to the first `limit` bytes (#1091).
     ///
-    /// 「先頭 N バイトだけ欲しい」用途（プレビュー・リンクファイルの解決・内容検索）はこちらを
-    /// 使う。`limit` を超えるバイトは**転送も展開もしない**のが契約で、返るストリームが
-    /// `limit` バイトを超えて読めてはならない。
+    /// Uses that want "only the first N bytes" (preview, resolving link files, content search) use
+    /// this. The contract is that bytes beyond `limit` are **neither transferred nor extracted**,
+    /// and the returned stream must not be able to read more than `limit` bytes.
     ///
-    /// 既定実装は [`open_read`](Self::open_read) + [`take`](std::io::Read::take)。これで足りるのは
-    /// `open_read` が**遅延ストリーム**を返す FS（ローカル・クラウド・接続型）だけで、途中で
-    /// drop すれば以降の転送は起きない。`open_read` が実体を丸ごと構築してから返す FS
-    /// （[`ArchiveFileSystem`](crate::infrastructure::archive_filesystem::ArchiveFileSystem) は
-    /// エントリ全体を `Vec<u8>` へ展開してから `Cursor` を返す）は、戻ってきた時点で手遅れなので
-    /// **このメソッドを上書きすること**。他 FS へ `open_read` を委譲する FS
-    /// （[`SearchFileSystem`](crate::infrastructure::search_filesystem::SearchFileSystem)）も、
-    /// 委譲先の上書きを殺さないよう同じく転送すること。
+    /// The default implementation is [`open_read`](Self::open_read) +
+    /// [`take`](std::io::Read::take). This suffices only for an FS whose `open_read` returns a
+    /// **lazy stream** (local, cloud, connection), where dropping midway stops any further transfer.
+    /// An FS whose `open_read` builds the whole substance before returning
+    /// ([`ArchiveFileSystem`](crate::infrastructure::archive_filesystem::ArchiveFileSystem) extracts
+    /// the whole entry into a `Vec<u8>` and then returns a `Cursor`) is too late once it returns, so
+    /// **override this method**. An FS that delegates `open_read` to another FS
+    /// ([`SearchFileSystem`](crate::infrastructure::search_filesystem::SearchFileSystem)) must also
+    /// forward it in the same way so as not to kill the delegate's override.
     ///
-    /// `cancel` は読み口が止められる FS（書庫: NAS の一過性エラーからの再開待ち・tar 系の
-    /// エントリ境界）へ届ける（#2108）。既定実装は見ない——遅延ストリームを返す FS は途中で
-    /// drop すれば止まる。呼び出し側は持っているトークンを必ず渡し、無い経路（UI スレッドの
-    /// ネスト進入・プレビュー・リンク解決）だけ `None`。
+    /// `cancel` is delivered to an FS whose reading end can be stopped (archives: waiting to resume
+    /// after a transient NAS error, entry boundaries of tar-family formats) (#2108). The default
+    /// implementation does not look at it — an FS that returns a lazy stream stops when dropped
+    /// midway. Callers always pass the token they hold, and only routes that have none (nested entry
+    /// on the UI thread, preview, link resolution) pass `None`.
     fn open_read_bounded(
         &self,
         path: &Path,
@@ -1159,18 +1256,22 @@ pub trait FileSystem: Send + Sync {
         Ok(Box::new(std::io::Read::take(self.open_read(path)?, limit)))
     }
 
-    /// `paths` の各エントリを**先頭 `limit` バイトまで**まとめて読み、`on_entry` へ届ける（#2636）。
+    /// Reads each entry of `paths` **up to the first `limit` bytes** in bulk and delivers it to
+    /// `on_entry` (#2636).
     ///
-    /// `index` は `paths` の添字で、**各添字にちょうど 1 回**届ける（順は任意）。`limit` と
-    /// `cancel` の意味は [`open_read_bounded`](Self::open_read_bounded) と同じ。
+    /// `index` is the subscript into `paths`, and it is delivered **exactly once per subscript**
+    /// (in any order). The meanings of `limit` and `cancel` are the same as for
+    /// [`open_read_bounded`](Self::open_read_bounded).
     ///
-    /// 既定実装は各件 `self.open_read_bounded(path, limit, cancel)` を読み切る（読みの失敗は
-    /// [`AppError::Io`]）。各件の前に `cancel` が立っていれば、残りすべてへ
-    /// [`AppError::OperationCancelled`] を届けて終える。
+    /// The default implementation reads each one to the end with
+    /// `self.open_read_bounded(path, limit, cancel)` (a read failure is [`AppError::Io`]). If
+    /// `cancel` is set before an entry, it delivers [`AppError::OperationCancelled`] to all the
+    /// remaining ones and finishes.
     ///
-    /// ソリッド書庫は 1 件ずつ開くと N 件で O(N²) になるので、書庫 FS は上書きして 1 パスで
-    /// 復号する。他 FS へ委譲する FS（検索結果・タグ一覧）は、既定実装が**自分の**
-    /// `open_read_bounded` を呼ぶので転送しなくても正しい。
+    /// Opening a solid archive one entry at a time costs O(N²) for N entries, so an archive FS
+    /// overrides this and decrypts in a single pass. An FS that delegates to another FS (search
+    /// results, tag listing) is correct without forwarding, because the default implementation calls
+    /// **its own** `open_read_bounded`.
     fn read_many_bounded(
         &self,
         paths: &[&Path],
@@ -1196,33 +1297,39 @@ pub trait FileSystem: Send + Sync {
         }
     }
 
-    /// コピー後の検証（#1387）で、**書いたばかりの宛先**を読み直す読み取りストリーム。
+    /// A read stream for re-reading **the destination just written** in the verification after a
+    /// copy (#1387).
     ///
-    /// 書いた直後に普通に開くと、読みは書き込みで載ったキャッシュから返り、記憶装置へ届いた
-    /// バイト列ではなく**書いたつもりのバイト列**を照合することになる。キャッシュを迂回できる
-    /// FS（ローカル）はこれを上書きする。既定実装は [`open_read`](Self::open_read)——クラウド・
-    /// 接続型はサーバーから読み直すので、それで記憶装置側の値になる。
+    /// If it is opened normally right after writing, the read returns from the cache loaded by the
+    /// write, and what is compared is **the bytes that were meant to be written**, not the bytes that
+    /// reached the storage device. An FS that can bypass the cache (local) overrides this. The default
+    /// implementation is [`open_read`](Self::open_read) — clouds and connection FSs re-read from the
+    /// server, so that is the value on the storage side.
     ///
-    /// 他 FS へ `open_read` を委譲する FS は、委譲先の上書きを殺さないよう同じく転送すること
-    /// （`open_read_bounded` と同じ注意）。
+    /// An FS that delegates `open_read` to another FS must forward this in the same way so as not to
+    /// kill the delegate's override (the same caution as for `open_read_bounded`).
     fn open_read_for_verify(&self, path: &Path) -> Result<Box<dyn std::io::Read + Send>, AppError> {
         self.open_read(path)
     }
 
-    /// [`open_read`](Self::open_read) の、暗号化書庫の鍵を調達しながら開ける版（#2187）。
+    /// The version of [`open_read`](Self::open_read) that opens while procuring the key of an
+    /// encrypted archive (#2187).
     ///
-    /// `source` は [`PasswordSource`]。`None` を渡した経路は尋ねない——既定実装は `source` を
-    /// 見ずに `open_read` へ落ちる（鍵の要らない FS はこれで足りる）。
+    /// `source` is a [`PasswordSource`]. A route that passes `None` does not ask — the default
+    /// implementation falls to `open_read` without looking at `source` (an FS that needs no key
+    /// suffices with this).
     ///
-    /// **尋ねてよいのは利用者が明示的に始めた経路（コピー／移動ジョブ）だけ。** プレビュー・
-    /// 内容検索・ネスト進入は従来どおり `open_read` / `open_read_bounded` を使い、この入口を
-    /// 呼ばない——理由は [`ArchivePasswordSource`] の doc を参照（利用者が始めていない走査から
-    /// モーダルが飛び出す）。
+    /// **Asking is allowed only on a route the user explicitly started (a copy / move job).**
+    /// Preview, content search and nested entry use `open_read` / `open_read_bounded` as before and
+    /// do not call this entry — for the reason, see the doc of [`ArchivePasswordSource`] (a modal
+    /// would pop up from a walk the user did not start).
     ///
-    /// 他 FS へ `open_read` を委譲する FS（[`SearchFileSystem`](crate::infrastructure::search_filesystem::SearchFileSystem)・
-    /// [`TagAggregateFileSystem`](crate::infrastructure::tag_aggregate_filesystem::TagAggregateFileSystem)）
-    /// も、委譲先の上書きを殺さないよう同じく転送すること（`open_read_bounded` と同じ注意）
-    /// ——既定のままだと、検索結果・タグ一覧を出所にしたコピーだけ鍵を尋ねなくなる。
+    /// An FS that delegates `open_read` to another FS
+    /// ([`SearchFileSystem`](crate::infrastructure::search_filesystem::SearchFileSystem),
+    /// [`TagAggregateFileSystem`](crate::infrastructure::tag_aggregate_filesystem::TagAggregateFileSystem))
+    /// must also forward this in the same way so as not to kill the delegate's override (the same
+    /// caution as for `open_read_bounded`) — left at the default, only a copy whose source is a
+    /// search result or tag listing would stop asking for the key.
     fn open_read_with_password(
         &self,
         path: &Path,
@@ -1231,48 +1338,56 @@ pub trait FileSystem: Send + Sync {
         self.open_read(path)
     }
 
-    /// `path` の実体の識別子（ボリュームのシリアル番号と FileId）。取れない FS・取れないとき
-    /// （一覧に載るだけの疑似パス・クラウド・失敗・FileId が全ゼロ）は `None`。
+    /// The identifier of the substance of `path` (the volume serial number and FileId). `None` for
+    /// an FS that cannot obtain it and when it cannot be obtained (a pseudo path that only appears in
+    /// a listing, a cloud, a failure, an all-zero FileId).
     ///
-    /// パスが違っても同じ実体に届く別名（junction・ディレクトリ symlink 経由、ドライブ割り当てと
-    /// UNC、ハードリンク）を見分けるためのもの。**`None` は「別物」の意味ではない**——呼び出し側は
-    /// `None` どうしを同一視も区別もせず、パスの比較だけに頼る。ハンドルを開くので UI スレッドから
-    /// 呼ばないこと（到達不能な NAS で長くブロックしうる）。
+    /// It is for telling apart aliases that reach the same substance even though the paths differ
+    /// (via a junction or directory symlink, a drive assignment vs. UNC, a hard link). **`None` does
+    /// not mean "different"** — the caller neither equates nor distinguishes `None`s and relies only
+    /// on comparing the paths. It opens a handle, so do not call it from the UI thread (it can block
+    /// for a long time on an unreachable NAS).
     fn file_identity(&self, _path: &Path) -> Option<FileIdentity> {
         None
     }
 
     // ========== Capabilities (Accessors) ==========
 
-    /// この FS が**能力を丸ごと委譲するラッパー**なら、その基底 FS（#1763）。既定は `None`。
+    /// If this FS is a **wrapper that delegates its capabilities wholesale**, its base FS (#1763).
+    /// The default is `None`.
     ///
-    /// 下の `as_*` を「別の FS インスタンスへそのまま転送する」FS——現状は検索結果の
-    /// `SearchFileSystem` だけ——がここで基底を名乗る。読み書きも OS シェル操作も実際には
-    /// 基底が行うのに、[`is_same_filesystem`] の同一性だけがラッパー自身の番地で答えると、
-    /// **基底がまったく同じでも「別の FS」になる**。冗長（no-op）ガード・自己/子孫への move
-    /// 拒否・D&D の既定 move・ネイティブ転送の振り分けが、検索結果を出所にした途端に軒並み
-    /// 効かなくなっていたのがその実害（#1763）。
+    /// An FS that "forwards the `as_*` below as they are to another FS instance" — at present only
+    /// `SearchFileSystem` of search results — claims its base here. Reads/writes and OS shell
+    /// operations are actually done by the base, but if only the identity of [`is_same_filesystem`]
+    /// answered with the wrapper's own address, **it would be "a different FS" even though the base
+    /// is exactly the same**. The actual harm (#1763) was that the redundant (no-op) guard, the
+    /// rejection of a move into itself / its descendants, the default move of D&D and the dispatch of
+    /// native transfers all stopped working as soon as the source was a search result.
     ///
-    /// 名乗るのは**委譲の層だけ**で、[`is_same_filesystem`] の「別インスタンスは別 FS」という
-    /// 規約（別アカウント間のサーバーサイド copy を防ぐための意図的な設計）はそのまま残る
-    /// ——個人 OneDrive を基底にした検索は職場 OneDrive とは依然として別 FS になる。
+    /// Only **the delegation layer** is claimed, and the rule of [`is_same_filesystem`] that
+    /// "different instances are different FSs" (an intentional design to prevent a server-side copy
+    /// between different accounts) remains as is — a search based on a personal OneDrive is still a
+    /// different FS from a work OneDrive.
     ///
-    /// 入れ子（手打ちでのみ到達する `search://search://…`）は
-    /// [`is_same_filesystem`] 側が繰り返し剥がすので、実装は**自分の 1 段下**を返せばよい。
+    /// Nesting (`search://search://…`, reachable only by hand-typing) is peeled repeatedly on the
+    /// [`is_same_filesystem`] side, so an implementation only has to return **the one level below
+    /// itself**.
     fn delegation_base(&self) -> Option<&dyn FileSystem> {
         None
     }
 
-    /// この FS 全体が載っている**物理ファイル**（物理書庫の書庫 FS なら書庫ファイルのパス）。#1477。
-    /// 書庫 FS はペインごとに別インスタンスなので、ポインター比較（[`is_same_filesystem`]）では
-    /// 同じ書庫を 2 つのペインで開いたときに「別の FS」になり、自己転送ガードが効かない。
-    /// 既定は `None`。ネストした書庫（一時コピー）は `None`。
+    /// The **physical file** that this whole FS sits on (the path of the archive file for the archive
+    /// FS of a physical archive). #1477. An archive FS is a separate instance per pane, so with a
+    /// pointer comparison ([`is_same_filesystem`]) the same archive opened in two panes would be "a
+    /// different FS", and the self-transfer guard would not work. The default is `None`. A nested
+    /// archive (a temporary copy) is `None`.
     fn backing_file(&self) -> Option<&Path> {
         None
     }
 
-    /// 並列実行の可否を決める資源キー（#1475）。`None` は「FS インスタンスそのものがキー」
-    /// （クラウド / 接続型の既定）。ローカル実体と書庫だけが上書きする。
+    /// The resource key that decides whether jobs can run in parallel (#1475). `None` means "the FS
+    /// instance itself is the key" (the default for cloud / connection FSs). Only the local
+    /// substantive FS and archives override it.
     fn resource_key(&self, _path: &Path) -> Option<ResourceKey> {
         None
     }
@@ -1292,92 +1407,101 @@ pub trait FileSystem: Send + Sync {
         None
     }
 
-    /// 外部アプリ／ブラウザーで開くための Web URL を提供できる FS を返す（#857 / #858）。既定 `None`
-    /// （＝ローカル実体を持たず Web URL も持たない FS）。OS シェルで直接実行できない
-    /// クラウド FS が `Some` を返し、実行経路は `as_shell_actionable()` が `None` のときの
-    /// フォールバックとしてここを使う。
+    /// Returns an FS that can provide a Web URL for opening in an external app / browser (#857 /
+    /// #858). The default is `None` (= an FS that has neither a local substance nor a Web URL). A
+    /// cloud FS that cannot be executed directly by the OS shell returns `Some`, and the execution
+    /// route uses this as the fallback when `as_shell_actionable()` is `None`.
     fn as_web_openable(&self) -> Option<&dyn WebOpenableFileSystem> {
         None
     }
 
-    /// 本体バイトを持たない項目を変換して書き出せる FS を返す（#1874）。既定 `None`
-    /// （＝どの項目もそのまま [`open_read`](Self::open_read) で運べる FS）。
+    /// Returns an FS that can convert and export items that have no body bytes (#1874). The default
+    /// is `None` (= an FS where every item can be carried as is with
+    /// [`open_read`](Self::open_read)).
     ///
-    /// **`Some` を返すことは「必ず変換する」ではない。** 変換するかは項目ごとに
-    /// [`ExportableFileSystem::export_plan`] が答える（Drive でも通常のファイルは `None`）。
-    /// 見に行くのは変換が意味を持つ経路——コピーと外部への D&D／貼り付け——だけで、
-    /// ハッシュ検証・ファイル分割・重複走査は `open_read` を直に呼び、
-    /// 書き出せない項目は #1868 の診断のまま止まる。
+    /// **Returning `Some` does not mean "always convert".** Whether to convert is answered per item
+    /// by [`ExportableFileSystem::export_plan`] (even on Drive, an ordinary file is `None`). The
+    /// only routes that look are those where conversion is meaningful — copy and D&D / paste to the
+    /// outside — while hash verification, file splitting and duplicate scans call `open_read`
+    /// directly, and an item that cannot be exported stays stopped at the diagnosis of #1868.
     fn as_exportable(&self) -> Option<&dyn ExportableFileSystem> {
         None
     }
 
-    /// サーバーサイド検索 API を持つ FS を返す（#1301）。既定 `None`（＝配下を自前で走査
-    /// するしかない FS）。クラウド FS が `Some` を返し、検索バックエンドはこれがあるときだけ
-    /// 1 リクエストの検索へ切り替える（無ければ従来どおり `list_directory` の再帰走査）。
+    /// Returns an FS that has a server-side search API (#1301). The default is `None` (= an FS that
+    /// has no choice but to walk the contents itself). A cloud FS returns `Some`, and the search
+    /// backend switches to a one-request search only when this is present (otherwise, the recursive
+    /// walk of `list_directory` as before).
     fn as_searchable(&self) -> Option<&dyn SearchableFileSystem> {
         None
     }
 
-    /// フォルダーの外部変更を監視できる FS を返す（#693）。監視の受け皿（ケイパビリティ）で、
-    /// presentation はこれ経由で監視を張る（Win32 watcher への直接依存を排除）。既定 `None`
-    /// （監視不可＝呼び出し側は監視なしへフォールバック）。ローカル FS のみ Some を返し、
-    /// クラウドは将来 delta/longpoll 実装をここに差し込める。
+    /// Returns an FS that can watch a folder for external changes (#693). It is the receptacle
+    /// (capability) for watching, and the presentation sets up watching through it (eliminating a
+    /// direct dependency on the Win32 watcher). The default is `None` (not watchable = the caller
+    /// falls back to no watching). Only the local FS returns Some, and clouds can plug a future
+    /// delta/longpoll implementation in here.
     fn as_watchable(&self) -> Option<&dyn crate::domain::watcher::WatchableFileSystem> {
         None
     }
 
-    /// 検索結果一覧を起点フォルダーの監視イベントで追従させられる FS を返す（#2250）。既定
-    /// `None`（＝この検索は追従不可。呼び出し側は監視なし＝手動 F5 へフォールバックする）。
+    /// Returns an FS whose search-result list can be kept up to date by the watch events of the start
+    /// folder (#2250). The default is `None` (= this search cannot follow; the caller falls back to
+    /// no watching = manual F5).
     ///
-    /// `Some` を返すのは `SearchFileSystem` のうち、走査（再帰 walk・外部索引）で結果を
-    /// 集めており、かつ基底 FS が [`as_watchable`](Self::as_watchable) を持つ場合のみ。
-    /// サーバーサイド検索（`Server` 戦略）や空フォルダー条件（`empty=folders`）の検索は
-    /// 対象外（各実装の doc を参照）。
+    /// `Some` is returned only for a `SearchFileSystem` that gathers its results by a walk (a
+    /// recursive walk, an external index) and whose base FS has [`as_watchable`](Self::as_watchable).
+    /// Server-side search (the `Server` strategy) and searches with the empty-folder condition
+    /// (`empty=folders`) are out of scope (see the doc of each implementation).
     fn as_live_search(&self) -> Option<&dyn crate::domain::live_search::LiveSearchFileSystem> {
         None
     }
 
-    /// VirtualPath を補完して返す。デフォルトはそのまま返す。
-    /// Google Drive など、パスに親情報が必要な FS がオーバーライドする。
+    /// Completes a VirtualPath and returns it. The default returns it as is.
+    /// An FS whose paths need parent information, such as Google Drive, overrides it.
     fn resolve_virtual_path(&self, path: VirtualPath) -> VirtualPath {
         path
     }
 
-    /// **このインスタンスを以後使わせない**（#1593）。既定は no-op。
+    /// **Stops this instance from being used from now on** (#1593). The default is a no-op.
     ///
-    /// 接続の切断・削除やクラウドのログアウトで、ホルダーがキャッシュから外す**のと同じ場所**で
-    /// 呼ぶ。`Arc<dyn FileSystem>` は既にタブ・実行中ジョブへ配られており、ホルダーから外しても
-    /// 配った先には届かない。retire は配った先ごと無効化するための唯一の手段で、以後この
-    /// インスタンス経由の操作は [`AppError::FileSystemRetired`] で失敗しなければならない。
+    /// Call it at **the same place** where the holder removes it from the cache, on disconnecting or
+    /// deleting a connection or on a cloud sign-out. An `Arc<dyn FileSystem>` has already been handed
+    /// to tabs and running jobs, and removing it from the holder does not reach where it was
+    /// handed. retire is the only means of invalidating it together with where it was handed, and
+    /// from then on operations through this instance must fail with
+    /// [`AppError::FileSystemRetired`].
     ///
-    /// **retire したインスタンスは復活しない。** 切断後に同じエンドポイントを開き直すと、
-    /// ホルダーが保存済みプロファイルから**新しい**インスタンスを作る（`resolve`）。
+    /// **A retired instance does not come back.** When the same endpoint is opened again after
+    /// disconnecting, the holder creates a **new** instance from the saved profile (`resolve`).
     ///
-    /// # 実装が要るのはどれか
+    /// # Which FSs need to implement it
     ///
-    /// **資格情報やセッションを自分で保持している FS だけ**が実装する。接続型 FS
-    /// （SFTP / FTP / WebDAV / S3）がそれで、キャッシュから外しても HTTP クライアントが
-    /// 資格情報ごと、プールがセッションごと生き残るため、ここで塞がないと手放したはずの
-    /// 接続で操作が通ってしまう。
+    /// Only **an FS that holds credentials or a session itself** implements it. Connection FSs
+    /// (SFTP / FTP / WebDAV / S3) are such, since even after removal from the cache the HTTP client
+    /// survives together with the credentials and the pool together with the session, so unless it
+    /// is blocked here, operations would go through on a connection that was supposed to be let go.
     ///
-    /// クラウド FS（SharePoint / OneDrive / Google Drive / Dropbox / Box）は実装しない。
-    /// 資格情報を持つのは共有の `AuthService` の側で、`logout()` がメモリ上のトークンと保存
-    /// 領域の両方を消すため、旧 `Arc` からの操作はトークン取得の時点で認証エラーになる
-    /// （`cloud_logged_out_filesystem_cannot_reach_the_service` が固定している）。
-    /// ローカル・アーカイブ・疑似 FS は無効化される概念そのものを持たない。
+    /// Cloud FSs (SharePoint / OneDrive / Google Drive / Dropbox / Box) do not implement it. What
+    /// holds the credentials is the shared `AuthService`, and `logout()` clears both the in-memory
+    /// token and the storage, so an operation from the old `Arc` becomes an authentication error at
+    /// the time of token acquisition (pinned by
+    /// `cloud_logged_out_filesystem_cannot_reach_the_service`). Local, archive and pseudo FSs have no
+    /// concept of being invalidated in the first place.
     fn retire(&self) {}
 
-    /// この FS が「まだ解決できていない場所」の埋め草なら、解決が失敗した理由（#1802）。
+    /// If this FS is a placeholder for a "place that could not be resolved yet", the reason the
+    /// resolution failed (#1802).
     ///
-    /// 前回終了時に開いていたクラウド／接続型のタブは、ログイン・接続の前に復元されうる。
-    /// そのときスキーム解決は失敗するが、タブは何らかの `FileSystem` を持たなければ成立
-    /// しない。ローカル FS で埋めると**そのタブだけ別の場所を見に行く**（タブ名は境界パスの
-    /// 綴りになり、列挙は URL をローカルパスとして受けて「無効なファイル名です」になる）ので、
-    /// 代わりに理由を抱えた埋め草を挟む。
+    /// A cloud / connection tab that was open at the last exit can be restored before sign-in /
+    /// connection. Scheme resolution fails then, but a tab cannot exist without some `FileSystem`.
+    /// Filling it with the local FS would make **only that tab look at a different place** (the tab
+    /// name becomes the spelling of the boundary path, and the enumeration receives the URL as a
+    /// local path and gives `無効なファイル名です`, "invalid file name"), so a placeholder that holds
+    /// the reason is inserted instead.
     ///
-    /// 実装するのは `UnresolvedFileSystem` だけ。呼ぶ側は「引き直すべきか」の判定に使う
-    /// （[`Navigator::prepare_refresh`] がログイン後の復帰のために引き直す）。
+    /// Only `UnresolvedFileSystem` implements it. The caller uses it to decide "whether to resolve
+    /// again" ([`Navigator::prepare_refresh`] resolves again to recover after sign-in).
     ///
     /// [`Navigator::prepare_refresh`]: crate::application::navigator::Navigator::prepare_refresh
     fn unresolved_cause(&self) -> Option<Arc<AppError>> {
@@ -1385,15 +1509,16 @@ pub trait FileSystem: Send + Sync {
     }
 }
 
-/// ネイティブ copy/move で実際に作られたトップレベル宛先 1 件の捕捉結果（#560）。
+/// The capture result of one top-level destination actually created by a native copy/move (#560).
 ///
-/// `src` は出所のトップレベルパス、`dest` は OS が実際に作成した宛先パス
-/// （競合で自動リネームされた場合はリネーム後の実パス）。`overwrote` は既存ファイルを
-/// 上書きしたか（上書きが起きた操作は逆操作で旧内容を失うため Undo 対象外。#576）。
+/// `src` is the top-level path of the source, and `dest` is the destination path the OS actually
+/// created (the real path after renaming if it was automatically renamed on a conflict).
+/// `overwrote` is whether an existing file was overwritten (an operation in which an overwrite
+/// happened is excluded from Undo because the reverse operation would lose the old content; #576).
 ///
-/// [`WritableFileSystem::copy_items`] / [`move_items`](WritableFileSystem::move_items) が
-/// トップレベル項目ごとに返す。実宛先を捕捉できない FS（クラウド等）は空 `Vec` を返し、
-/// 呼び出し側はそれを非可逆（Undo 対象外）として扱う。
+/// [`WritableFileSystem::copy_items`] / [`move_items`](WritableFileSystem::move_items) return it
+/// per top-level item. An FS that cannot capture the real destination (clouds etc.) returns an
+/// empty `Vec`, and the caller treats that as irreversible (excluded from Undo).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransferDest {
     pub src: PathBuf,
@@ -1401,90 +1526,102 @@ pub struct TransferDest {
     pub overwrote: bool,
 }
 
-/// 転送で**宛先に届かなかった** 1 項目（#1904）。
+/// One item in a transfer that **did not reach the destination** (#1904).
 ///
-/// トップレベルとは限らない——シェルの `IFileOperationProgressSink` は配下の葉にも
-/// イベントを寄越すので（実測。`transfer_outcome_probe`）、フォルダーの中で 1 件だけ
-/// 失敗した場合はその葉が入る。利用者が見たいのは「どのファイルが運ばれなかったか」で、
-/// トップレベルへ畳むと 900 件のうち 1 件という情報が消える。
+/// It is not necessarily top-level — the shell's `IFileOperationProgressSink` also sends events for
+/// the leaves underneath (measured; `transfer_outcome_probe`), so when just one item inside a
+/// folder fails, that leaf goes in. What the user wants to see is "which file was not carried", and
+/// folding it to the top level would lose the information that it was 1 of 900.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnfinishedItem {
-    /// 出所のパス（その項目の出所 FS 上）。再試行の材料。
+    /// The source path (on the source FS of that item). Material for a retry.
     pub src: PathBuf,
-    /// 一覧に出す**表示名**。
+    /// The **display name** shown in the list.
     ///
-    /// **`src` から導いてはいけない**。フラット id 系（Google Drive の `gdrive://{id}`、Box）
-    /// では `file_name()` が id を返すので、一覧の名前欄に `1A2b3C…` が並ぶ。名前を知って
-    /// いるのは列挙した側（`FileItem::name`）なので、そこから運ぶ。
+    /// **It must not be derived from `src`.** On flat-id FSs (Google Drive's `gdrive://{id}`, Box),
+    /// `file_name()` returns the id, so `1A2b3C…` would line up in the name column of the list. The
+    /// one that knows the name is the enumerating side (`FileItem::name`), so it is carried from
+    /// there.
     ///
-    /// 実パスがそのまま名前になる FS（ローカル）では `file_name()` と一致する。
+    /// On an FS where the real path is the name as it is (local), it matches `file_name()`.
     pub name: String,
-    /// この項目が属していた**投入時トップレベル項目**の出所パス。
+    /// The source path of the **top-level item at submission** to which this item belonged.
     ///
-    /// **`src` から辿ってはいけない。** フラット id 系ではフォルダー `gdrive://PARENT` の子が
-    /// `gdrive://CHILD` になり、パスの包含関係が成立しない——`starts_with` で親を探すと
-    /// 1 件も見つからず、一覧から「再試行」を押しても**何も起きないボタン**になる。
-    /// 関係を知っているのは走査した側なので、そこから運ぶ。
+    /// **It must not be traced from `src`.** On flat-id FSs the child of the folder
+    /// `gdrive://PARENT` is `gdrive://CHILD`, and path containment does not hold — looking for the
+    /// parent with `starts_with` would find none, and pressing "Retry" from the list would be a
+    /// **button that does nothing**. The one that knows the relation is the side that walked, so it
+    /// is carried from there.
     ///
-    /// トップレベル項目自身なら `src` と同じ。
+    /// For a top-level item itself, it is the same as `src`.
     pub top_src: PathBuf,
-    /// 宛先の下に切るサブフォルダーのセグメント列（[`TransferSource::rel_dir`] と同じ意味）。
+    /// The segment list of the subfolder cut under the destination (the same meaning as
+    /// [`TransferSource::rel_dir`]).
     ///
-    /// **トップレベル項目が宛先で名乗る名前から始まる**——`dest_name` があればそれ、無ければ
-    /// 実名。`box` を運んで `box/inner/b.txt` が残ったなら `["box", "inner"]`——再試行の
-    /// 着地点が `宛先/box/inner/b.txt` になる。`box` を別名 `renamed`（#1473）で運んだなら
-    /// `["renamed", "inner"]`（実名を積むと、別名で作った器ではなく存在しない `宛先/box/` へ
-    /// 落ちる。#2246）。空 ＝ 宛先直下（トップレベル項目そのもの）。
+    /// **It starts with the name the top-level item takes at the destination** — `dest_name` if
+    /// present, otherwise the real name. If `box` was carried and `box/inner/b.txt` remains, it is
+    /// `["box", "inner"]` — the landing of the retry becomes `dest/box/inner/b.txt`. If `box` was
+    /// carried under the alias `renamed` (#1473), it is `["renamed", "inner"]` (stacking the real
+    /// name would drop into a nonexistent `dest/box/` rather than the container made under the alias;
+    /// #2246). Empty = directly under the destination (the top-level item itself).
     ///
-    /// **名乗る名前は要求した名前ではなく、宛先に実際に作られた名前。** 無人モードの「両方
-    /// 残す」ではシェルが器ごと別名（`box - コピー` 等。綴りは OS とロケール次第）で作ることが
-    /// あり（出所フォルダー × 宛先ファイル、出所がジャンクション）、そのときの配下の行は
-    /// `["box - コピー", "inner"]`——`box` を積むと再試行が利用者の既存 `宛先/box/` へ混ざる
-    /// （#2257）。途中の段が改名された場合も同じで、ローカルのネイティブ転送は捕捉した実宛先
-    /// から組む。
+    /// **The name it takes is not the requested name but the name actually created at the
+    /// destination.** With "Keep both" in unattended mode, the shell may create the container under
+    /// an alias (`box - コピー` etc.; the spelling depends on the OS and locale) (source folder ×
+    /// destination file, source is a junction), and the rows under it then are
+    /// `["box - コピー", "inner"]` — stacking `box` would make the retry mix into the user's
+    /// existing `dest/box/` (#2257). The same holds when an intermediate level was renamed, and the
+    /// local native transfer builds it from the captured real destination.
     ///
-    /// 記録する経路はこの規約でそろえてある: ストリーミング転送の `copy_one_item`
-    /// （`placed_name`）、ローカル同士のネイティブ転送の `attribute_to_top_level`
-    /// （投入時の `dest_names` と対にしたトップレベル列）、集中複写 / 保持フィルター /
-    /// 除外の分解を行う `flatten_descend`（`base`）。
+    /// The routes that record it are aligned to this convention: `copy_one_item` of the streaming
+    /// transfer (`placed_name`), `attribute_to_top_level` of the native transfer between locals (the
+    /// top-level list paired with the `dest_names` at submission), and `flatten_descend` (`base`),
+    /// which does the decomposition for flatten copy / held filter / exclusion.
     ///
-    /// # 読み方は引き当てた owner の `descend` が決める
+    /// # How to read it is decided by the `descend` of the owner it is matched to
     ///
-    /// 列の形は同じでも、**意味は行ではなく [`top_src`](Self::top_src) で引き当てた owner
-    /// （`TransferSource`。展開後の項目 → 投入時の項目の順に探す）の `descend` で決まる**。
-    /// 上の「サブフォルダー」は `descend` が [`Descend::Flatten`] 以外のとき。
+    /// Even if the shape of the list is the same, **the meaning is decided not by the row but by the
+    /// `descend` of the owner matched by [`top_src`](Self::top_src) (`TransferSource`; searched in
+    /// the order of the expanded item → the item at submission)**. The "subfolder" above applies when
+    /// `descend` is other than [`Descend::Flatten`].
     ///
-    /// owner が [`Descend::Flatten`] になる行——集中複写 / 集中移動（#1984）で**展開の段階**に
-    /// 出た行と、その起点そのものの行——では、同じ列が**畳み済み接頭辞**になる。先頭は器の
-    /// 宛先名、続きは降りた枝のフォルダー名で、宛先にサブフォルダーは切らずに**名前の頭へ
-    /// 畳む**——`["img", "broken"]` の `x.png` は `宛先/img_broken_x.png` へ戻る
-    /// （サブフォルダーとして読んで `宛先/img/broken/` を作ると、この機能が避けている形に
-    /// なる）。空は**起点そのもの**（引けなかった / 列挙できなかった起点のフォルダー
-    /// ——PR#2027 / #2233）で、器の宛先名は owner のものを採る。`Flatten` が載るのは
-    /// フォルダーだけなので、集中複写で直接マークしたファイルの行はこの読み方に入らない
-    /// （owner は `descend` なしで、通常の分岐が `dest_name` を引き継ぐ）。
+    /// For a row whose owner is [`Descend::Flatten`] — a row that came out in the **expansion phase**
+    /// of flatten copy / flatten move (#1984), and the row of the start itself — the same list
+    /// becomes the **folded prefix**. The first is the destination name of the container, and the
+    /// rest are the folder names of the branch descended, and **it is folded into the head of the
+    /// name** without cutting a subfolder at the destination — `x.png` of `["img", "broken"]` goes
+    /// back to `dest/img_broken_x.png` (reading it as subfolders and creating `dest/img/broken/`
+    /// would produce the form this feature avoids). Empty is **the start itself** (a start folder
+    /// that could not be fetched / could not be enumerated; PR#2027 / #2233), and the destination
+    /// name of the container is taken from the owner. `Flatten` is attached only to folders, so the
+    /// row of a file directly marked in flatten copy does not fall under this reading (the owner has
+    /// no `descend`, and the normal branch inherits `dest_name`).
     ///
-    /// 同じジョブでも、展開で畳んだファイルが**転送の段階**で失敗・スキップした行は別の形で、
-    /// `top_src` がそのファイル自身なので展開後の項目（`descend` なし・畳んだ `dest_name`）に
-    /// 引き当たる。`rel_dir` は空で、畳んだ名前は owner の `dest_name` の側にある——ここに
-    /// 接頭辞を積むとサブフォルダーとして読まれ、名前も二重に畳まれる。
+    /// Even in the same job, a row where a file folded in the expansion failed or was skipped in the
+    /// **transfer phase** has a different shape: `top_src` is that file itself, so it is matched to
+    /// the expanded item (no `descend`, the folded `dest_name`). `rel_dir` is empty, and the folded
+    /// name is on the owner's `dest_name` side — stacking a prefix here would make it be read as a
+    /// subfolder, and the name would be folded twice.
     ///
-    /// - 読み替える箇所: `transfer_report_controller::retry_sources` が `descend` で分岐し、
-    ///   畳む側は `descended_retry`。
-    /// - 記録する箇所: `flatten_descend::folded_prefix` / `failed_listing_prefix`。
-    ///   名前に反して集中複写専用ではなく、保持フィルター（#2229）と除外（#1406）の展開も
-    ///   同じ関数で積む——そちらは `descend` を持たないので、サブフォルダーとして読まれる。
+    /// - Where it is read differently: `transfer_report_controller::retry_sources` branches on
+    ///   `descend`, and the folding side is `descended_retry`.
+    /// - Where it is recorded: `flatten_descend::folded_prefix` / `failed_listing_prefix`. Contrary
+    ///   to the name, it is not exclusive to flatten copy; the expansion of the held filter (#2229)
+    ///   and exclusion (#1406) are stacked in the same function — those have no `descend`, so they
+    ///   are read as subfolders.
     pub rel_dir: Vec<String>,
-    /// 運べたが検証で問題になった項目（#1387）が宛先で実際に名乗っている名前。出所の名前と
-    /// 違うときだけ `Some`。再試行はこの名前の宛先へ書き直す——元の名前で再投入すると、
-    /// 「両方残す」で残した既存のほうを上書きしうる。
+    /// The name that an item that was carried but became a problem in verification (#1387) actually
+    /// takes at the destination. `Some` only when it differs from the source name. The retry
+    /// rewrites to the destination of this name — resubmitting under the original name could
+    /// overwrite the existing one kept by "Keep both".
     pub landed_name: Option<String>,
     pub kind: UnfinishedKind,
 }
 
 impl UnfinishedItem {
-    /// **トップレベル項目**をパスから組む。名前はパスの末尾なので、実パス系の FS でだけ使う
-    /// （フラット id 系は [`name`](Self::name) の規約どおり列挙側の名前を渡すこと）。
+    /// Builds a **top-level item** from a path. The name is the end of the path, so use it only on
+    /// real-path FSs (for flat-id FSs, pass the enumerating side's name, following the convention of
+    /// [`name`](Self::name)).
     pub fn from_path(src: PathBuf, kind: UnfinishedKind) -> Self {
         let name = src
             .file_name()
@@ -1502,32 +1639,36 @@ impl UnfinishedItem {
     }
 }
 
-/// コピー後の検証（#1387）で読み直す 1 ファイルの対。転送が**実際に書いた**ものだけを表す。
+/// A pair for one file re-read in the verification after a copy (#1387). It represents only what
+/// the transfer **actually wrote**.
 ///
-/// 一覧（[`UnfinishedItem`]）へ載せうるので、再試行の材料（`top_src` / `rel_dir`）も同じ意味で
-/// 持つ。**パスから導かない**——フラット id 系では親子が包含関係に無く、ローカルでも配下の
-/// ファイルを `from_paths` で組むと再試行が宛先の直下へ置き直してしまう。関係を知っている
-/// 転送側（シェルの捕捉なら `attribute_to_top_level`、ストリーミングなら降りている側）が組む。
+/// It can go into the list ([`UnfinishedItem`]), so it also holds the material for a retry
+/// (`top_src` / `rel_dir`) with the same meaning. **It is not derived from the path** — on flat-id
+/// FSs parent and child are not in a containment relation, and even locally, building a file
+/// underneath with `from_paths` would make the retry put it back directly under the destination.
+/// The transfer side that knows the relation builds it (`attribute_to_top_level` for a shell
+/// capture, the side that is descending for streaming).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifyPair {
-    /// 出所の境界パス（出所 FS 上）。
+    /// The boundary path of the source (on the source FS).
     pub src: PathBuf,
-    /// 実際の着地（宛先 FS 上。ID ベース FS では実 ID）。
+    /// The actual landing (on the destination FS; the real ID on an ID-based FS).
     pub dest: PathBuf,
-    /// 一覧に出す表示名（[`UnfinishedItem::name`] と同じ規約）。
+    /// The display name shown in the list (the same convention as [`UnfinishedItem::name`]).
     pub name: String,
-    /// 宛先で実際に名乗っている名前。フラット id の FS では `dest` のパス末尾が id なので、
-    /// パスから導かない。
+    /// The name actually taken at the destination. On a flat-id FS the end of the `dest` path is an
+    /// id, so it is not derived from the path.
     pub dest_name: String,
-    /// [`UnfinishedItem::top_src`] と同じ意味。
+    /// The same meaning as [`UnfinishedItem::top_src`].
     pub top_src: PathBuf,
-    /// [`UnfinishedItem::rel_dir`] と同じ意味。
+    /// The same meaning as [`UnfinishedItem::rel_dir`].
     pub rel_dir: Vec<String>,
 }
 
 impl VerifyPair {
-    /// トップレベル項目そのものの対から組む（名前は出所の末尾・`top_src` は出所・`rel_dir` は空）。
-    /// 配下の項目には使わない（型の doc を参照）。
+    /// Builds it from a pair of the top-level item itself (the name is the end of the source,
+    /// `top_src` is the source, `rel_dir` is empty). Not used for items underneath (see the doc of
+    /// the type).
     pub fn from_paths(src: PathBuf, dest: PathBuf) -> Self {
         let name = src
             .file_name()
@@ -1549,7 +1690,7 @@ impl VerifyPair {
         }
     }
 
-    /// 一覧の行へ落とす。
+    /// Drops it into a row of the list.
     pub fn into_unfinished(self, kind: UnfinishedKind) -> UnfinishedItem {
         let landed_name = (self.dest_name != self.name).then_some(self.dest_name);
         UnfinishedItem {
@@ -1563,64 +1704,75 @@ impl VerifyPair {
     }
 }
 
-/// [`UnfinishedItem`] の理由の種別（#1904）。
+/// The kind of reason for an [`UnfinishedItem`] (#1904).
 ///
-/// **「意図して運ばなかった」と「運ぶつもりで運べなかった」を畳まない。** 前者は利用者が
-/// 選んだ方針どおりの結果で、再試行の既定も後者とは違う（前者は「今度は個別に決めたい」、
-/// 後者は「もう一度試したい」）。同じ一覧に並べても理由の列で見分けが付く形にしておく。
+/// **Do not fold "intentionally not carried" and "meant to carry but could not".** The former is a
+/// result in line with the policy the user chose, and the default of the retry differs from the
+/// latter (for the former, "this time I want to decide individually"; for the latter, "I want to
+/// try again"). Even when they line up in the same list, they are kept distinguishable by the
+/// reason column.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UnfinishedKind {
-    /// 方針どおり**意図して**運ばなかった。無人モードのスキップ・「新しい方を残す」で既存が
-    /// 新しかった項目・利用者が確認ダイアログでスキップを選んだ項目。
+    /// Not carried, **intentionally**, in line with the policy. An item skipped in unattended mode,
+    /// an item whose existing one was newer under "Keep the newer one", and an item for which the
+    /// user chose skip in the confirmation dialog.
     Skipped,
-    /// 運ぶつもりで運べなかった。`detail` は原因（[`FailureDetail`] 参照）。
+    /// Meant to carry but could not. `detail` is the cause (see [`FailureDetail`]).
     Failed { detail: FailureDetail },
-    /// 運ばれたかどうかが**分からない**。捕捉そのものを取り逃がした場合に入る。
+    /// It is **unknown** whether it was carried. Used when the capture itself was missed.
     ///
-    /// 「無事だった」側へ畳まないのは、在ること≠届くことだから（#1659 と同じ規約）。
-    /// 空の一覧を出して「全部運べました」と読ませるより、取れないことが分かる形で残す。
+    /// It is not folded to the "it was fine" side because existing ≠ arriving (the same convention
+    /// as #1659). Rather than showing an empty list and letting the user read "everything was
+    /// carried", it is left in a form that shows it could not be obtained.
     Unknown,
-    /// 運ぶ前に転送が止まり、**一度も試していない**。入るのは次の 3 種:
+    /// The transfer stopped before carrying it, and it was **never tried**. The following three kinds
+    /// go in:
     ///
-    /// - FS 跨ぎの転送が同じトップレベル項目の中の別の項目で失敗したとき、まだ取り出して
-    ///   いなかった配下（#2632。`src != top_src`）。
-    /// - FS 跨ぎの転送が失敗したとき、それより後ろのトップレベル項目（#2638。`src == top_src`）。
-    /// - 転送がどの経路で失敗しても（ネイティブ・宛先の中間フォルダーの作成を含む）、まだ着手して
-    ///   いなかった出所グループの項目（#2638。`src == top_src`）。この場合、一覧に「失敗」の行が
-    ///   無いまま未試行の行だけが並ぶことがある（失敗したグループが項目別の顛末を返さないとき）。
+    /// - When a cross-FS transfer failed on another item within the same top-level item, the items
+    ///   underneath that had not been taken out yet (#2632; `src != top_src`).
+    /// - When a cross-FS transfer failed, the top-level items after it (#2638; `src == top_src`).
+    /// - Whatever route the transfer failed on (including native, and the creation of intermediate
+    ///   folders at the destination), the items of source groups not yet started (#2638;
+    ///   `src == top_src`). In this case, the list may show only not-attempted rows with no "failed"
+    ///   row (when the failed group does not return a per-item outcome).
     ///
-    /// `Failed` と畳まないのは、この項目自体には何の問題も無いから。`Unknown` と畳まないのは、
-    /// 運ばれていないことが確かだから。失敗した葉の行だけを再試行すると木が欠けるので、
-    /// これを並べて一緒に選べるようにする。
+    /// It is not folded into `Failed` because there is nothing wrong with this item itself. It is
+    /// not folded into `Unknown` because it is certain that it was not carried. Retrying only the
+    /// rows of failed leaves would leave the tree incomplete, so these are lined up so that they can
+    /// be selected together.
     NotAttempted,
-    /// 運べたが、コピー後の検証（#1387）で出所と宛先の中身が**一致しなかった**。
+    /// Carried, but the contents of the source and the destination did **not match** in the
+    /// verification after the copy (#1387).
     ///
-    /// 改ざん・破損を疑わせる強い主張なので、両側を最後まで読めて比べた結果にだけ使う
-    /// （読めなかったものは [`VerifyUnreadable`](Self::VerifyUnreadable)。#879 の教訓）。
+    /// It is a strong claim that suggests tampering or corruption, so it is used only for a result
+    /// where both sides could be read to the end and compared (what could not be read is
+    /// [`VerifyUnreadable`](Self::VerifyUnreadable); the lesson of #879).
     VerifyMismatch,
-    /// 運べたが、コピー後の検証で出所か宛先を**読めず**、比べられなかった。
+    /// Carried, but in the verification after the copy the source or the destination **could not be
+    /// read**, so they could not be compared.
     VerifyUnreadable { detail: FailureDetail },
-    /// 運べたが、ファイル単位の着地を名指せない転送（サーバー内コピー）だったので検証して
-    /// いない。黙って飛ばすと「検証を選んだのに検証されていない」が見えなくなる。
+    /// Carried, but it was a transfer that cannot name the per-file landing (a copy within the
+    /// server), so it was not verified. If silently skipped, "I chose verification but it was not
+    /// verified" would become invisible.
     NotVerified,
 }
 
-/// 失敗の原因（#1904）。**訳せるものと訳せないものを分ける。**
+/// The cause of a failure (#1904). **Separates what can be translated from what cannot.**
 ///
-/// 一覧の理由の列には両方が並ぶ——ローカル経路は OS が名乗った文言、FS 跨ぎは
-/// [`AppError`](crate::domain::error::AppError) が理由を持つ。後者を
-/// `to_string()` で潰すと、`Display` が返す**英語固定の開発者向け文字列**
-/// （`#[error("Permission denied: {0}")]`）がそのまま画面へ出る。表示は
-/// `ErrorPresenter::localize_parts` を通す規約（#1652）なので、解決に必要な
-/// `(キー, 引数)` のまま運ぶ。
+/// Both line up in the reason column of the list — on the local route the wording the OS gave, and
+/// on cross-FS the [`AppError`](crate::domain::error::AppError) holds the reason. If the latter is
+/// crushed with `to_string()`, the **fixed-English developer-facing string** that `Display` returns
+/// (`#[error("Permission denied: {0}")]`) would appear on the screen as is. The convention is that
+/// display goes through `ErrorPresenter::localize_parts` (#1652), so it is carried as the
+/// `(key, args)` needed for resolution.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FailureDetail {
-    /// 訳せない文言（OS が返したメッセージ）。そのまま出す。
+    /// Wording that cannot be translated (a message the OS returned). Shown as is.
     Raw(String),
-    /// アプリのエラー。表示のたびに現在のロケールで解決する。
+    /// An application error. Resolved with the current locale at every display.
     ///
-    /// 文字列へ潰さず `(キー, 引数)` で持つのは、**結果を持ち回ると言語切り替えに
-    /// 追随しない**から（`ViewPlaceholder` と同じ理由）。
+    /// It is held as `(key, args)` rather than crushed into a string because **carrying the result
+    /// around does not follow a language switch** (the same reason as `ViewPlaceholder`).
     Localized {
         key: &'static str,
         args: Vec<(&'static str, crate::domain::error::ErrorDetail)>,
@@ -1628,8 +1780,8 @@ pub enum FailureDetail {
 }
 
 impl FailureDetail {
-    /// [`AppError`](crate::domain::error::AppError) から組む。写像の源は
-    /// `message_key()` / `message_args()` の 1 か所だけ（ここで再列挙しない）。
+    /// Builds it from an [`AppError`](crate::domain::error::AppError). The only source of the
+    /// mapping is `message_key()` / `message_args()` (not re-enumerated here).
     pub fn of(error: &crate::domain::error::AppError) -> Self {
         Self::Localized {
             key: error.message_key(),
@@ -1637,29 +1789,31 @@ impl FailureDetail {
         }
     }
 
-    /// 説明を持たない失敗（原因を名乗れなかったもの）。
+    /// A failure that has no explanation (one that could not name its cause).
     pub fn none() -> Self {
         Self::Raw(String::new())
     }
 }
 
-/// 削除・上書き失敗の原因になり得る、ファイルを掴んでいるプロセス 1 件（#1348）。
+/// One process holding a file that can be the cause of a deletion / overwrite failure (#1348).
 ///
-/// infrastructure の Restart Manager 照会が引く。名前が取れないケース（サービス等）もある
-/// ため `name` は空になり得る——表示側は [`format_lock_holders`] で `"PID n"` に落とす。
+/// Queried by the Restart Manager query in infrastructure. There are cases where the name cannot be
+/// obtained (services etc.), so `name` can be empty — the display side drops it to `"PID n"` with
+/// [`format_lock_holders`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LockHolder {
     pub pid: u32,
     pub name: String,
 }
 
-/// [`LockHolder`] の一覧を、利用者への一言で表示できる形へ畳む。
+/// Folds a list of [`LockHolder`] into a form that can be shown to the user in one line.
 ///
-/// 各要素は `"名前 (PID n)"`。名前が空（前後の空白を落として空）なら `"PID n"` だけにする
-/// ——Restart Manager がサービスやシステムプロセスに空文字列を返すことがあるため。
-/// 5 件を超えたら先頭 5 件までにして `", …"` を付ける。ロックしているプロセスは Explorer の
-/// 複数タブや常駐ツールで簡単に 2 桁になり得るので、一言に収まらない一覧をそのまま並べると
-/// 本来伝えたい「開いているものを閉じてほしい」が読めなくなる。
+/// Each element is `"name (PID n)"`. If the name is empty (empty after trimming surrounding
+/// whitespace), only `"PID n"` is used — because the Restart Manager may return an empty string for
+/// services and system processes. Beyond 5 entries it is cut to the first 5 and `", …"` is added.
+/// The locking processes can easily reach two digits with multiple Explorer tabs and resident
+/// tools, so lining up a list that does not fit in one line would make the message that is really
+/// meant to be conveyed, "please close what is open", unreadable.
 pub fn format_lock_holders(holders: &[LockHolder]) -> String {
     const MAX_SHOWN: usize = 5;
     let truncated = holders.len() > MAX_SHOWN;
@@ -1681,69 +1835,82 @@ pub fn format_lock_holders(holders: &[LockHolder]) -> String {
     parts.join(", ")
 }
 
-/// ネイティブコピー 1 回ぶんの実績（#1720 / #1854 / #1904）。
+/// The results of one native copy (#1720 / #1854 / #1904).
 ///
-/// [`WritableFileSystem::copy_items_partial`] が返す。**方針は載せない**——ここに在るのは
-/// 「この転送で何が起きたか」だけで、それを使うかどうかはジョブ層が設定を見て決める。
-/// 設定（`file_operations.preserve_dir_timestamps`）を FS 境界の向こうへ渡すと、宛先 FS の
-/// 中に「設定 OFF でも日時が戻る」経路を作りかねない。
+/// Returned by [`WritableFileSystem::copy_items_partial`]. **It carries no policy** — what is here
+/// is only "what happened in this transfer", and whether to use it is decided by the job layer
+/// looking at the setting. Handing the setting (`file_operations.preserve_dir_timestamps`) across
+/// the FS boundary could create, inside the destination FS, a route where "timestamps are restored
+/// even with the setting OFF".
 ///
-/// **移動も同じ型を返す**（#1904）。[`reproduced_dir_times`](Self::reproduced_dir_times) が
-/// 埋まるのは宛先 FS が階層を作り直したときだけで、移動は既存オブジェクトの親を付け替える
-/// ——Google Drive のサーバーサイド移動もフォルダー id をそのまま動かすので、器が新しく
-/// 作られることが無い。かつては「常に空の欄を `move_items_partial` へ足しても意味を持たない」
-/// として型を分けていたが、[`unfinished`](Self::unfinished) は移動でも同じだけ意味を持つ
-/// ——**運ばれなかった項目は、コピーより移動でこそ知りたい**（出所が消えたのか残ったのかが
-/// そこで決まる）。空の欄 1 つと引き換えに、同じ問いへの答えを 2 つの型に割らない。
+/// **A move returns the same type** (#1904). [`reproduced_dir_times`](Self::reproduced_dir_times)
+/// is filled only when the destination FS rebuilt the hierarchy, while a move re-parents an
+/// existing object — the server-side move of Google Drive also moves the folder id as it is, so no
+/// container is newly created. It used to be a separate type on the grounds that "adding an always
+/// empty field to `move_items_partial` has no meaning", but [`unfinished`](Self::unfinished) has the
+/// same meaning for a move — **an item that was not carried is something to know more for a move
+/// than for a copy** (whether the source was removed or remained is decided there). In exchange for
+/// one empty field, the answers to the same question are not split into two types.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NativeCopyOutcome {
-    /// トップレベル項目ごとの実宛先（#560 / #1720）。実宛先を捕捉できない FS では空。
+    /// The real destination per top-level item (#560 / #1720). Empty on an FS that cannot capture
+    /// the real destination.
     pub dests: Vec<TransferDest>,
-    /// この転送が**再現した**フォルダーの `(実宛先, 出所の更新日時)`（#1854）。
+    /// The `(real destination, source modification time)` of the folders this transfer
+    /// **reproduced** (#1854).
     ///
-    /// **親が必ず子より先**に並ぶ（[`transfer_timestamps::apply_modified`] が逆順に適用する
-    /// ための前提）。埋めるのは、サーバーサイド転送でフォルダーを受け付けず
-    /// **器の作成＋配下のコピー**で階層を再現する FS（Google Drive。#1844）だけ。器を作った
-    /// のは FS 自身なので、`create_dir` が返した実 id をそのまま持てる——転送前に採った相対
-    /// セグメント列から指す形（[`transfer_timestamps::collect_source_dir_times`]）は、フラット
-    /// id 系では合成したパスが無効な id になるため成立しない。
+    /// **Parents are always lined up before children** (the premise for
+    /// [`transfer_timestamps::apply_modified`] to apply them in reverse order). Only an FS that does
+    /// not accept folders in a server-side transfer and reproduces the hierarchy by **creating a
+    /// container + copying what is underneath** (Google Drive; #1844) fills it. The FS itself
+    /// created the container, so it can hold the real id that `create_dir` returned as it is — the
+    /// form that points from the relative segment list taken before the transfer
+    /// ([`transfer_timestamps::collect_source_dir_times`]) does not hold on flat-id FSs, because the
+    /// synthesized path becomes an invalid id.
     ///
-    /// 収集に往復は増えない。出所の更新日時は、器を作るために元から引いているメタデータと
-    /// 配下の列挙が返した値をそのまま使う。
+    /// Collection adds no round trips. For the source modification time, the metadata already
+    /// fetched to create the container and the values returned by the enumeration underneath are
+    /// used as they are.
     ///
     /// [`transfer_timestamps::apply_modified`]:
     ///     crate::application::job_manager::transfer_timestamps::apply_modified
     /// [`transfer_timestamps::collect_source_dir_times`]:
     ///     crate::application::job_manager::transfer_timestamps::collect_source_dir_times
     pub reproduced_dir_times: Vec<(PathBuf, SystemTime)>,
-    /// **宛先に届かなかった項目**（#1904）。スキップ・失敗を区別して持つ。
+    /// **Items that did not reach the destination** (#1904). Skips and failures are held distinctly.
     ///
-    /// `dests` の裏返しではない——`dests` はトップレベル項目ごとの実宛先（Undo の材料）で、
-    /// こちらは配下の葉も含む「運ばれなかったもの」の列。捕捉に対応しない FS は空を返し、
-    /// 呼び出し側は「取れなかった」として扱う（空＝全部運べた、ではない）。
+    /// It is not the flip side of `dests` — `dests` is the real destination per top-level item
+    /// (material for Undo), while this is the list of "what was not carried", including the leaves
+    /// underneath. An FS that does not support capture returns empty, and the caller treats it as
+    /// "could not be obtained" (empty does not mean everything was carried).
     pub unfinished: Vec<UnfinishedItem>,
-    /// シェルが実際に書いた `(出所, 実宛先)` の対（#1387。コピー後の検証の材料）。
+    /// The pairs of `(source, real destination)` the shell actually wrote (#1387; material for the
+    /// verification after a copy).
     ///
-    /// 配下を含み、**フォルダーも含む**（ファイルだけへの絞り込みはジョブ層の仕事）。
-    /// `None` は、この FS がファイル単位の着地を名指せないこと（サーバー内コピーなど）と、
-    /// 呼び出し側が要求しなかったこと（`copy_items_partial` の `collect_verify_pairs` が偽）を表す。
-    /// `Some(空)` は「1 件も書かなかった」を表し、`None` とは別の意味を持つ。
+    /// It includes what is underneath and **also includes folders** (narrowing to files only is the
+    /// job layer's work). `None` represents that this FS cannot name the per-file landing (such as a
+    /// copy within the server) and that the caller did not request it (`collect_verify_pairs` of
+    /// `copy_items_partial` is false). `Some(empty)` represents "nothing was written" and has a
+    /// different meaning from `None`.
     pub verify_pairs: Option<Vec<VerifyPair>>,
-    /// 着地をファイル単位で名指せない転送（サーバー内コピー）が、**実際に送った**トップレベル
-    /// 項目の出所（投入した `srcs` の要素そのもの。#1387）。
+    /// The sources of the top-level items that a transfer that cannot name the per-file landing (a
+    /// copy within the server) **actually sent** (the elements of the submitted `srcs` themselves;
+    /// #1387).
     ///
-    /// コピー後の検証が「未検証」として報せる材料。
+    /// Material for the verification after a copy to report as "not verified".
     ///
-    /// - `Some(list)`: FS が実際に送った項目を控えた（衝突でスキップした項目は入らない）。
-    /// - `None`: この FS は控えていない。呼び出し側は安全側に倒し、転送が成功したなら
-    ///   投入した項目の全件を「未検証」として扱う（控えない FS を黙って成功させない）。
+    /// - `Some(list)`: the FS kept a note of the items it actually sent (an item skipped on a
+    ///   conflict is not included).
+    /// - `None`: this FS does not keep a note. The caller leans to the safe side and, if the transfer
+    ///   succeeded, treats all the submitted items as "not verified" (an FS that keeps no note is not
+    ///   silently let through as a success).
     ///
-    /// `Default` は `None`。
+    /// `Default` is `None`.
     pub server_copied: Option<Vec<PathBuf>>,
 }
 
 impl NativeCopyOutcome {
-    /// 階層を再現しない FS の実績（`dests` だけを持つ）。
+    /// The results of an FS that does not reproduce the hierarchy (holds only `dests`).
     pub fn from_dests(dests: Vec<TransferDest>) -> Self {
         Self {
             dests,
@@ -1755,11 +1922,12 @@ impl NativeCopyOutcome {
     }
 }
 
-/// `Result<Vec<TransferDest>, _>` を「実績」と「結果」の対へ開く（#1720）。
+/// Unpacks a `Result<Vec<TransferDest>, _>` into a pair of "results" and "outcome" (#1720).
 ///
-/// `Err` は実績を持てないので空の実績になる。部分成功を返せる FS が
-/// [`WritableFileSystem::copy_items_partial`] を override するときの**既定側**の意味を
-/// 1 か所に置くための関数で、既定実装 2 つが同じ変換を書き写さないようにする。
+/// An `Err` cannot hold results, so it becomes empty results. This function puts the meaning of the
+/// **default side**, for when an FS that can return a partial success overrides
+/// [`WritableFileSystem::copy_items_partial`], in one place, so that the two default implementations
+/// do not copy the same conversion.
 pub fn split_transfer_result(
     result: Result<Vec<TransferDest>, AppError>,
 ) -> (Vec<TransferDest>, Result<(), AppError>) {
@@ -1769,73 +1937,85 @@ pub fn split_transfer_result(
     }
 }
 
-/// 削除でごみ箱に送られたトップレベル項目 1 件の捕捉結果（#563）。
+/// The capture result of one top-level item sent to the Recycle Bin by a deletion (#563).
 ///
-/// `src` は削除した元パス（Redo の再削除・進捗表示に使う）、`trash` は OS がごみ箱内に
-/// 作成したシェルパス（Undo の復元に使う。`restore_items` が再パースできる形式）。
+/// `src` is the original path that was deleted (used for the re-deletion on Redo and for progress
+/// display), and `trash` is the shell path the OS created inside the Recycle Bin (used for the
+/// restore on Undo; a form that `restore_items` can re-parse).
 ///
-/// [`WritableFileSystem::delete_items`] がトップレベル項目ごとに返す。ごみ箱内パスを
-/// 捕捉できない FS（クラウド等）は空 `Vec` を返し、呼び出し側はそれを非可逆
-/// （Undo 対象外）として扱う。
+/// [`WritableFileSystem::delete_items`] returns it per top-level item. An FS that cannot capture the
+/// path inside the Recycle Bin (clouds etc.) returns an empty `Vec`, and the caller treats that as
+/// irreversible (excluded from Undo).
 ///
-/// ID ベースでごみ箱送りが ID を変えない FS（Google Drive）は `trash == src` を返す。
-/// 復元は [`WritableFileSystem::restore_trashed`]（#2712）。
+/// An ID-based FS whose move to the trash does not change the ID (Google Drive) returns
+/// `trash == src`. Restoring is [`WritableFileSystem::restore_trashed`] (#2712).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrashedItem {
     pub src: PathBuf,
     pub trash: PathBuf,
 }
 
-/// 削除が**実際に何をしたか**（#1764）。
+/// **What a deletion actually did** (#1764).
 ///
-/// `Result` は「成功」と「実績」を同じ枠に載せているので、`Err` にすると消えた分が
-/// ジョブ層へ届かない——履歴に何も載らず、直後の Undo が**一つ前の無関係な操作**を
-/// 取り消す（#1720 と同じ失敗条件）。実績はこちらへ分けて必ず返す。
+/// `Result` puts "success" and "results" in the same slot, so making it an `Err` keeps what
+/// disappeared from reaching the job layer — nothing is recorded in the history, and the Undo right
+/// after cancels **the previous, unrelated operation** (the same failure condition as #1720). The
+/// results are split off into this and always returned.
 ///
-/// **3 つの枠は役割が違う。**
+/// **The three slots have different roles.**
 ///
-/// - [`trashed`](Self::trashed) … **復元の材料**。捕捉できたごみ箱内パスで、Undo の鍵になる。
-/// - [`deleted`](Self::deleted) … **消えたものの同一性**。材料を持たない FS でも埋まる。
-/// - [`deleted_any`](Self::deleted_any) … **実変更の印**。同一性を名指しできない実変更でも真。
+/// - [`trashed`](Self::trashed) … **material for restoring**. The paths inside the Recycle Bin that
+///   could be captured; the key to Undo.
+/// - [`deleted`](Self::deleted) … **the identity of what disappeared**. Filled even on an FS with
+///   no material.
+/// - [`deleted_any`](Self::deleted_any) … **the mark of a real change**. True even for a real change
+///   whose identity cannot be named.
 ///
-/// 件数で「消えたか」を測ってはいけないのはこのため（#1757）——空の `trashed` は「何も
-/// 起きなかった」ではなく「材料が無い」を意味することがある（恒久削除はごみ箱内パスが
-/// そもそも生まれず、捕捉非対応の FS は成功しても空を返す）。
+/// This is why "did it disappear?" must not be measured by count (#1757) — an empty `trashed` can
+/// mean "there is no material" rather than "nothing happened" (a permanent deletion produces no path
+/// inside the Recycle Bin in the first place, and an FS that does not support capture returns empty
+/// even on success).
 ///
-/// # なぜ `deleted` と `deleted_any` を兼ねないか
+/// # Why `deleted` and `deleted_any` are not combined
 ///
-/// 兼ねると**どちらかの側で必ず嘘になる**。`deleted` は消費者（履歴の絞り込み・タグ追従）が
-/// 「この項目に触ってよい」と読む枠なので**控えめ**でなければならない——実際には残っている
-/// 項目を載せると、実在するファイルのタグが黙って消える。一方 `deleted_any` は「履歴を
-/// 飛び越えさせない」ための枠なので**強気**でなければならない——名指しできないだけで実体が
-/// 失われていることがある（フォルダーの配下だけ消えた／捕捉そのものが立たなかった）。
+/// Combining them would **necessarily lie on one side or the other**. `deleted` is the slot that
+/// consumers (narrowing the history, following tags) read as "this item may be touched", so it must
+/// be **conservative** — if an item that actually remains is put in, the tags of a file that really
+/// exists silently disappear. `deleted_any`, on the other hand, is the slot for "not letting the
+/// history be jumped over", so it must be **assertive** — substance may have been lost just without
+/// being nameable (only what is under a folder disappeared / the capture itself did not take place).
 ///
-/// したがって `deleted_any == true && deleted.is_empty()` は正常な状態で、「何かは失われたが
-/// どれとは言えない」を表す。
+/// Therefore `deleted_any == true && deleted.is_empty()` is a normal state, and means "something was
+/// lost but we cannot say which".
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DeleteOutcome {
-    /// 捕捉できたトップレベル項目の `(元パス, ごみ箱内パス)`。捕捉非対応の FS・恒久削除は空。
+    /// The `(original path, path inside the Recycle Bin)` of the top-level items that could be
+    /// captured. Empty for an FS that does not support capture and for permanent deletion.
     pub trashed: Vec<TrashedItem>,
-    /// **消えたと確かに言えるトップレベル項目**（呼び出し側が渡したパスのまま）。
+    /// **Top-level items that can be said for certain to have disappeared** (as the paths the caller
+    /// passed).
     pub deleted: Vec<PathBuf>,
-    /// この削除で実体が 1 件以上消えたか。[`deleted`](Self::deleted) が空でも真になりうる。
+    /// Whether one or more pieces of substance disappeared in this deletion. It can be true even if
+    /// [`deleted`](Self::deleted) is empty.
     pub deleted_any: bool,
 }
 
 impl DeleteOutcome {
-    /// 何も起きなかった（実績なし）。
+    /// Nothing happened (no results).
     pub fn none() -> Self {
         Self::default()
     }
 
-    /// 削除の実績を組む。**この規則は 1 か所にしか置かない**（各 FS が書き写すと片方だけ
-    /// 直し忘れる。#1645 の教訓）。
+    /// Builds the results of a deletion. **This rule is placed in only one place** (if each FS
+    /// copies it, one of them is forgotten when fixing; the lesson of #1645).
     ///
-    /// - `Ok` は**そのグループの全件を消した**という [`WritableFileSystem::delete_items`] の
-    ///   契約なので、捕捉の有無を問わず `requested` 全件が実績になる。件数から導くと、
-    ///   捕捉非対応の FS の成功した削除が「何も起きなかった」に化ける（#1757）。
-    /// - `Err` のときだけ実際の材料を見る。`deleted` は**名指しできたものだけ**、`destroyed`
-    ///   は**名指しできない実変更があったか**（フォルダーの配下だけ消えた等）。
+    /// - `Ok` is the contract of [`WritableFileSystem::delete_items`] that **all items of that group
+    ///   were deleted**, so all of `requested` becomes the results regardless of whether there was a
+    ///   capture. Deriving it from counts would turn a successful deletion on an FS that does not
+    ///   support capture into "nothing happened" (#1757).
+    /// - Only on `Err` is the actual material looked at. `deleted` is **only what could be named**,
+    ///   and `destroyed` is **whether there was a real change that cannot be named** (only what is
+    ///   under a folder disappeared, etc.).
     pub fn from_progress(
         requested: &[PathBuf],
         deleted: Vec<PathBuf>,
@@ -1857,8 +2037,9 @@ impl DeleteOutcome {
         }
     }
 
-    /// **復元の材料を持たない FS**（クラウド・接続型）の実績を組む。
-    /// 意味は [`from_progress`](Self::from_progress) と同じで、材料が無い分だけ短い。
+    /// Builds the results for an **FS that has no material for restoring** (cloud, connection).
+    /// The meaning is the same as [`from_progress`](Self::from_progress), shorter by the missing
+    /// material.
     pub fn without_material(
         requested: &[PathBuf],
         deleted: Vec<PathBuf>,
@@ -1869,40 +2050,47 @@ impl DeleteOutcome {
     }
 }
 
-/// ごみ箱からの復元の実績（#1784）。
+/// The results of a restore from the Recycle Bin (#1784).
 ///
-/// # なぜ `Result` と別に返すか
+/// # Why it is returned separately from `Result`
 ///
-/// 復元はシェルの `undelete` verb に委ねるので、**戻り値が「やったか」を表さない**。ごみ箱が
-/// 空でも、衝突ダイアログをキャンセルされても `Ok` が返る（#1765 で `SHEmptyRecycleBin` /
-/// `delete` verb について実測したのと同じ形）。`Result` だけを見て履歴へ積むと、何もして
-/// いない操作で `Z` が塞がれる——`Opaque` は取り消せないので `perform_undo` が消費せず、
-/// **その手前の Undo へ永久に届かなくなる**。
+/// A restore is delegated to the shell's `undelete` verb, so **the return value does not represent
+/// "whether it was done"**. `Ok` is returned even if the Recycle Bin is empty and even if the
+/// conflict dialog was canceled (the same form as what was measured for `SHEmptyRecycleBin` / the
+/// `delete` verb in #1765). If one looks only at `Result` and pushes onto the history, `Z` gets
+/// blocked by an operation that did nothing — an `Opaque` cannot be undone, so `perform_undo` does
+/// not consume it, and **the Undo before it can never be reached again**.
 ///
-/// # なぜ枠が 1 つだけか
+/// # Why there is only one slot
 ///
-/// 復元は逆操作を持たない `Opaque` として積む（元の場所を取り出す機構を持たないし、
-/// 「すべて元に戻す」は対象がシェルの列挙結果で逆操作の対象集合を持てない）。記録に要るのは
-/// **1 件でも実際に戻ったか**だけなので、削除の [`DeleteOutcome`] のような「材料」「同一性」は
-/// 要らない。印は**強気に**立てる——確認そのものに失敗したものを「何も起きなかった」へ
-/// 畳むと、直後の `Z` が一つ前の無関係な操作を取り消す（#1764 と同じ規則）。
+/// A restore is pushed as an `Opaque` that has no reverse operation (there is no mechanism to take
+/// out the original place, and "restore all" has the shell's enumeration result as its target and so
+/// cannot hold the target set of a reverse operation). All the record needs is **whether even one
+/// item actually came back**, so the "material" and "identity" of [`DeleteOutcome`] for deletion are
+/// not needed. The mark is set **assertively** — folding something whose confirmation itself failed
+/// into "nothing happened" would make the `Z` right after cancel the previous, unrelated operation
+/// (the same rule as #1764).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RestoreOutcome {
-    /// この復元で 1 件でも実体が元の場所へ戻ったか。
+    /// Whether even one piece of substance went back to its original place in this restore.
     pub restored_any: bool,
 }
 
-/// サーバー側ごみ箱からの復元（[`WritableFileSystem::restore_trashed`]、#2712）の項目別の実績。
+/// The per-item results of a restore from the server-side trash
+/// ([`WritableFileSystem::restore_trashed`], #2712).
 ///
-/// [`RestoreOutcome`] の「1 件でも」では足りない——Undo は**項目ごとの結末**で履歴を動かす。
-/// - `restored`: 戻せた項目（渡されたパスのまま）。Redo 側の記録へ移す（A 失敗・B 成功で
-///   記録全体を Undo 側へ戻すと、戻った B が Redo に載らない）。
-/// - `gone`: [`AppError::PathNotFound`] で返った項目＝ごみ箱からも確かに無い（もう戻せない）。
-///   記録から外す。外さないと同じ記録が Undo スタックの先頭に居座り、`Z` が永久に同じ
-///   エラーを返して、それより古い履歴へ届かない。
+/// The "even one" of [`RestoreOutcome`] is not enough — Undo moves the history by **the outcome of
+/// each item**.
+/// - `restored`: the items that could be restored (as the paths passed in). They are moved to the
+///   Redo-side record (if the whole record were returned to the Undo side with A failing and B
+///   succeeding, the B that came back would not be on Redo).
+/// - `gone`: items returned with [`AppError::PathNotFound`] = certainly not in the trash either (can
+///   no longer be restored). They are removed from the record. If they were not, the same record
+///   would sit at the top of the Undo stack, and `Z` would return the same error forever and never
+///   reach the older history.
 ///
-/// それ以外の失敗・キャンセルで未処理の項目はどちらにも入らない（一時的な失敗かもしれないので、
-/// 記録に残して再試行できるようにする）。
+/// Items left unprocessed by any other failure or cancellation go into neither (they may be a
+/// transient failure, so they are left in the record so that a retry is possible).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TrashRestoreOutcome {
     pub restored: Vec<PathBuf>,
@@ -1910,22 +2098,23 @@ pub struct TrashRestoreOutcome {
 }
 
 impl RestoreOutcome {
-    /// 何も起きなかった（実績なし）。
+    /// Nothing happened (no results).
     pub fn none() -> Self {
         Self::default()
     }
 
-    /// 1 件以上戻った。
+    /// One or more came back.
     pub fn restored() -> Self {
         Self { restored_any: true }
     }
 }
 
-/// 恒久削除を保証できない FS へ恒久削除を要求されたときのエラー（#862）。
+/// The error when permanent deletion is requested of an FS that cannot guarantee it (#862).
 ///
-/// [`WritableFileSystem::delete_items_permanently`] と
-/// [`delete_items_permanently_partial`](WritableFileSystem::delete_items_permanently_partial)
-/// の両方が返すので 1 か所に置く——文言が割れると、呼び出し側が経路によって別の理由を見る。
+/// Both [`WritableFileSystem::delete_items_permanently`] and
+/// [`delete_items_permanently_partial`](WritableFileSystem::delete_items_permanently_partial) return
+/// it, so it is placed in one place — if the wording split, the caller would see a different reason
+/// depending on the route.
 pub fn unsupported_permanent_delete_err() -> AppError {
     AppError::Io(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
@@ -1933,8 +2122,8 @@ pub fn unsupported_permanent_delete_err() -> AppError {
     ))
 }
 
-/// ごみ箱からの復元に対応しない FS へ [`WritableFileSystem::restore_trashed`] を要求された
-/// ときのエラー（#2712）。
+/// The error when [`WritableFileSystem::restore_trashed`] is requested of an FS that does not
+/// support restoring from the Recycle Bin (#2712).
 pub fn unsupported_trash_restore_err() -> AppError {
     AppError::Io(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
@@ -1942,12 +2131,13 @@ pub fn unsupported_trash_restore_err() -> AppError {
     ))
 }
 
-/// `Result<Vec<TrashedItem>, _>` を「実績」と「結果」の対へ開く（#1764）。
+/// Unpacks a `Result<Vec<TrashedItem>, _>` into a pair of "results" and "outcome" (#1764).
 ///
-/// 部分成功を返せる FS が [`WritableFileSystem::delete_items_partial`] を override するときの
-/// **既定側**の意味を 1 か所に置くための関数で、既定実装 2 つが同じ変換を書き写さないように
-/// する（[`split_transfer_result`] と同じ役割）。既定は部分成功を表せないので、`Err` の実績は
-/// 空になる。
+/// A function to put the meaning of the **default side**, for when an FS that can return a partial
+/// success overrides [`WritableFileSystem::delete_items_partial`], in one place, so that the two
+/// default implementations do not copy the same conversion (the same role as
+/// [`split_transfer_result`]). The default cannot express a partial success, so the results of an
+/// `Err` are empty.
 pub fn split_delete_result(
     requested: &[PathBuf],
     result: Result<Vec<TrashedItem>, AppError>,
@@ -1961,139 +2151,159 @@ pub fn split_delete_result(
     }
 }
 
-/// 転送した項目を宛先のどこへ置くか（#1645 / #1479）。
+/// Where in the destination a transferred item is placed (#1645 / #1479).
 ///
-/// 選択を [`TransferSource`] へ組み立てるときに 1 回だけ効き、以降はジョブ層が
-/// [`TransferSource::rel_dir`] と [`TransferSource::dest_name`] だけを見る。
+/// It takes effect only once, when the selection is assembled into [`TransferSource`], and from
+/// then on the job layer looks only at [`TransferSource::rel_dir`] and
+/// [`TransferSource::dest_name`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum TransferPlacement {
-    /// 宛先ディレクトリの直下へ置く（従来の配置）。
+    /// Place directly under the destination directory (the conventional placement).
     #[default]
     Flat,
-    /// 一覧が載せた所在（[`FileItem::relative_dir`]）を**名前へ畳んで**宛先の直下へ置く
-    /// （集中複写 / 集中移動。あふw 相当。#1479）。
+    /// **Fold** the location the list carries ([`FileItem::relative_dir`]) **into the name** and
+    /// place directly under the destination (flatten copy / flatten move; equivalent to AFxW; #1479).
     ///
-    /// [`KeepFolders`](Self::KeepFolders) と対の向きで、**収集は同じ・配置だけが違う**。
-    /// あちらは所在をサブフォルダーとして切り、こちらは所在を区切り文字で連結して名前の頭に
-    /// 付ける（`2024\a.txt` → `2024_a.txt`）。散在した項目を 1 か所へ集めつつ、由来の階層を
-    /// 名前として残し、別フォルダーの同名ファイル同士が衝突しないようにする。
+    /// It is the counterpart of [`KeepFolders`](Self::KeepFolders), and **the collection is the same;
+    /// only the placement differs**. That one cuts the location as subfolders, while this one joins
+    /// the location with the separator and prefixes the name with it (`2024\a.txt` → `2024_a.txt`).
+    /// While gathering scattered items in one place, it keeps the hierarchy of origin as a name, so
+    /// that files with the same name from different folders do not conflict.
     ///
-    /// 所在を載せていない一覧（通常のフォルダー・`pinned://`）では [`Flat`](Self::Flat) と
-    /// 同じ結果になる。区切り文字は設定で変えられる（`AppConfig::flatten_separator`）。
+    /// For a list that carries no location (an ordinary folder, `pinned://`) the result is the same
+    /// as [`Flat`](Self::Flat). The separator can be changed in settings
+    /// (`AppConfig::flatten_separator`).
     Flatten,
-    /// 一覧が載せた所在（[`FileItem::relative_dir`]）を宛先の下に再現する
-    /// （階層再現コピー / 移動。PPx `-keepdir` 相当）。
+    /// Reproduce the location the list carries ([`FileItem::relative_dir`]) under the destination
+    /// (hierarchy-preserving copy / move; equivalent to PPx `-keepdir`).
     ///
-    /// **所在を決めるのは列挙する側**という [`FileItem::relative_dir`] の契約にそのまま乗る。
-    /// 選択のパスから共通祖先を割り出す形は採らない——フラット ID のクラウド FS
-    /// （`gdrive://{id}` / `box://{id}`）では親を辿れず、ドライブや FS が混ざれば祖先自体が
-    /// 存在しない。所在を載せていない一覧（通常のフォルダー・`pinned://`）では
-    /// [`Flat`](Self::Flat) と同じ配置になる。
+    /// It rides directly on the contract of [`FileItem::relative_dir`] that **the enumerating side
+    /// decides the location**. It does not take the form of working out a common ancestor from the
+    /// paths of the selection — on a flat-ID cloud FS (`gdrive://{id}` / `box://{id}`) the parent
+    /// cannot be followed, and if drives or FSs are mixed, the ancestor itself does not exist. For a
+    /// list that carries no location (an ordinary folder, `pinned://`), the placement is the same as
+    /// [`Flat`](Self::Flat).
     KeepFolders,
 }
 
-/// 転送の入口でフォルダーを展開する指示（#1984 / #1439）。ジョブ層が `group_transfer_items` の
-/// 前で行う。
+/// An instruction to expand folders at the entrance of a transfer (#1984 / #1439). The job layer
+/// does it before `group_transfer_items`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Descend {
-    /// 配下全階層のファイルを 1 件 1 項目へ展開し、宛先で名乗る名前を `separator` で畳む
-    /// （#1984 集中複写 / 集中移動）。
+    /// Expand the files of all levels underneath into one item each, and fold the name taken at the
+    /// destination with `separator` (#1984 flatten copy / flatten move).
     Flatten { separator: char },
-    /// 直下の子（ファイルもフォルダーも）をそのまま 1 件 1 項目にして親へ運び、空になった器を
-    /// 消す（#1439 引き上げ）。名前は畳まない。
+    /// Carry the direct children (both files and folders) as they are, one item each, to the
+    /// parent, and remove the container that became empty (#1439 lift). The names are not folded.
     Lift,
 }
 
-/// フォルダーの配下を絞る条件（#2229 / #1451 / #1406）。[`TransferSource::subtree`] に載る。
+/// A condition that narrows what is under a folder (#2229 / #1451 / #1406). Carried by
+/// [`TransferSource::subtree`].
 #[derive(Clone, Debug)]
 pub enum SubtreeFilter {
-    /// 保持フィルター（#2229）/ 条件付きコピー・移動（#1451）の包含マスク。照合語に
-    /// **一致するものだけ**を配下から運ぶ。
+    /// The inclusion mask of the held filter (#2229) / conditional copy and move (#1451). Carries
+    /// from underneath **only what matches** the matching term.
     Include(String),
-    /// 除外パターン（#1406）。配下のうち一致する項目を運ばない。
+    /// An exclusion pattern (#1406). Does not carry the items underneath that match.
     Exclude(crate::domain::exclude_patterns::ExcludePatterns),
 }
 
-/// コピー/移動の対象 1 件（#1644）。
+/// One target of a copy/move (#1644).
 ///
-/// `path` は**その項目を持つ FS の境界形**、`name` は進捗ダイアログ用の表示名（#467。
-/// `gdrive://{id}` のようにパスから実名を導けない FS で使う）、`fs` はその項目の**出所 FS**。
+/// `path` is the **boundary form on the FS that holds the item**, `name` is the display name for the
+/// progress dialog (#467; used on an FS such as `gdrive://{id}` where the real name cannot be
+/// derived from the path), and `fs` is the item's **source FS**.
 ///
-/// # なぜ FS を項目ごとに持つのか
+/// # Why the FS is held per item
 ///
-/// 合成一覧（`pinned://`、将来の `tag://`）の項目は**それぞれ別の場所の実体**を指しており、
-/// 1 回の選択がローカルとクラウドにまたがりうる。ジョブ側は
-/// `group_transfer_items` で FS ごとに束ね直して実行するので、
-/// 転送の可否判定（[`evaluate_drop`](crate::domain::drop_target::evaluate_drop)）も
-/// **項目ごとの FS** を見なければ答えを間違える——「いずれか 1 つが読み取り専用なら move 不可」
-/// と「宛先と同じ FS の項目についてだけ自己/子孫を見る」は、代表 1 つでは表せない。
+/// The items of a synthetic list (`pinned://`, a future `tag://`) point to **substances in different
+/// places each**, and one selection can span local and cloud. The job side re-bundles per FS with
+/// `group_transfer_items` and executes, so the decision on whether a transfer is possible
+/// ([`evaluate_drop`](crate::domain::drop_target::evaluate_drop)) would also give the wrong answer
+/// unless it looks at the **FS per item** — "no move if any one is read-only" and "check
+/// self/descendant only for items on the same FS as the destination" cannot be expressed by a single
+/// representative.
 ///
-/// 単一 FS の呼び出し元（通常の一覧・ツリー・`CF_HDROP`）は [`Self::all_from`] で作る。
+/// Callers with a single FS (an ordinary list, the tree, `CF_HDROP`) build it with
+/// [`Self::all_from`].
 ///
-/// # 宛先の下で切るサブフォルダー（#1645）
+/// # The subfolder cut under the destination (#1645)
 ///
-/// `rel_dir` は宛先ディレクトリの下に切るサブフォルダーの**セグメント列**で、空なら宛先直下
-/// （従来の平坦な配置）。階層再現コピー（PPx `-keepdir` 相当）だけがここを埋める。
-/// ジョブ側は `(出所 FS, rel_dir)` で束ね直し、グループごとに `dest/rel_dir` を作ってから
-/// 既存の一括転送へ渡す。
+/// `rel_dir` is the **segment list** of the subfolder cut under the destination directory, and if
+/// empty it is directly under the destination (the conventional flat placement). Only the
+/// hierarchy-preserving copy (equivalent to PPx `-keepdir`) fills it. The job side re-bundles by
+/// `(source FS, rel_dir)`, creates `dest/rel_dir` per group, and then hands it to the existing bulk
+/// transfer.
 ///
-/// # 宛先で名乗る名前（#1479）
+/// # The name taken at the destination (#1479)
 ///
-/// `dest_name` は宛先に置くときの名前で、`None` なら出所の名前のまま（従来）。集中複写 /
-/// 集中移動（[`TransferPlacement::Flatten`]）だけがここを埋める。
+/// `dest_name` is the name when placing at the destination, and if `None` it stays the source's name
+/// (as before). Only flatten copy / flatten move ([`TransferPlacement::Flatten`]) fills it.
 #[derive(Clone)]
 pub struct TransferSource {
     pub path: PathBuf,
     pub name: String,
     pub fs: Arc<dyn FileSystem>,
-    /// 宛先の下に切るサブフォルダーのセグメント列（#1645）。空 ＝ 宛先直下。
+    /// The segment list of the subfolder cut under the destination (#1645). Empty = directly under
+    /// the destination.
     ///
-    /// 各セグメントは [`is_plain_child_name`](crate::domain::fs_boundary_path::is_plain_child_name)
-    /// を満たす実名でなければならない。作るのは [`Self::with_rel_dir`] だけにしてあり、
-    /// そこで満たさない綴りを落とす。
+    /// Each segment must be a real name that satisfies
+    /// [`is_plain_child_name`](crate::domain::fs_boundary_path::is_plain_child_name). Only
+    /// [`Self::with_rel_dir`] creates it, and it drops spellings that do not satisfy this.
     pub rel_dir: Vec<String>,
-    /// 宛先で名乗る名前（#1479）。`None` ＝ 出所の名前のまま。
+    /// The name taken at the destination (#1479). `None` = stays the source's name.
     ///
-    /// [`is_generatable_name`](crate::domain::file_name::is_generatable_name) を満たす名前で
-    /// なければならない。作るのは [`Self::with_flattened_name`] と [`Self::with_new_name`]
-    /// （#1473 別名でコピー / 移動）の 2 つだけにしてあり、そこで満たさない綴りを落とす
-    /// （[`rel_dir`](Self::rel_dir) と同じ構え）。**`rel_dir` より条件が厳しい**
-    /// ——あちらは既にある名前を宛先の 1 段として指すだけだが、こちらは**新しい名前を作る**ので、
-    /// Windows が許さない綴り（`* ? " < > |` 等）を作らない側へ倒す（レビュー P2）。
+    /// It must be a name that satisfies
+    /// [`is_generatable_name`](crate::domain::file_name::is_generatable_name). Only two create it,
+    /// [`Self::with_flattened_name`] and [`Self::with_new_name`] (#1473 copy / move under an alias),
+    /// and they drop spellings that do not satisfy this (the same stance as
+    /// [`rel_dir`](Self::rel_dir)). **The condition is stricter than for `rel_dir`** — that only
+    /// points to an already existing name as one level of the destination, but this **creates a new
+    /// name**, so it leans to the side of not creating spellings that Windows does not allow
+    /// (`* ? " < > |` etc.) (review P2).
     pub dest_name: Option<String>,
-    /// 転送の入口でフォルダーを展開する指示（#1984 / #1439）。`None` ＝ 展開しない。
+    /// An instruction to expand folders at the entrance of a transfer (#1984 / #1439). `None` = do
+    /// not expand.
     ///
-    /// [`Descend::Flatten`] は「配下全階層のファイルを 1 件 1 項目へ展開し、宛先で名乗る名前を
-    /// `separator` で畳む」（集中複写 / 集中移動）。[`Descend::Lift`] は「直下の子をそのまま
-    /// 1 段上へ運ぶ」（#1439 引き上げ）——1 段だけで名前は畳まない。どちらも展開そのものは
-    /// ジョブ層が `group_transfer_items` の**前**で行う——ローカル同士のネイティブ転送
-    /// （`copy_items_partial`）はトップレベル項目のままシェルへ渡るので、`copy_one_item` の
-    /// 中で降りる形ではその経路を通らない。
+    /// [`Descend::Flatten`] is "expand the files of all levels underneath into one item each, and
+    /// fold the name taken at the destination with `separator`" (flatten copy / flatten move).
+    /// [`Descend::Lift`] is "carry the direct children as they are one level up" (#1439 lift) — only
+    /// one level, and the names are not folded. For both, the expansion itself is done by the job
+    /// layer **before** `group_transfer_items` — the native transfer between locals
+    /// (`copy_items_partial`) is handed to the shell as top-level items, so a form that descends
+    /// inside `copy_one_item` would not go through that route.
     ///
-    /// 載せるのは `apply_placement`（[`TransferPlacement::Flatten`] かつディレクトリの項目）
-    /// だけ。ファイルへ載せないのは、`is_redundant_transfer` が降下対象を「決して冗長でない」
-    /// と扱うため——ファイルにも載せると、出所の親を宛先にした素の転送が門番を素通りする。
+    /// It is attached only by `apply_placement` ([`TransferPlacement::Flatten`] and a directory
+    /// item). It is not attached to files because `is_redundant_transfer` treats a descent target as
+    /// "never redundant" — if it were attached to files too, a plain transfer with the source's
+    /// parent as the destination would slip past the gatekeeper.
     pub descend: Option<Descend>,
-    /// フォルダーの配下を絞る条件（[`SubtreeFilter`]）。`Some` ならこの条件で配下を絞って
-    /// 展開する——[`SubtreeFilter::Include`] は保持フィルター（#2229）/ 条件付きコピー・
-    /// 移動（#1451）の照合語、[`SubtreeFilter::Exclude`] は除外パターン（#1406。配下で
-    /// 一致する項目を運ばない。展開は `flatten_descend` が行う）。
+    /// A condition that narrows what is under a folder ([`SubtreeFilter`]). If `Some`, what is under
+    /// it is narrowed by this condition and expanded — [`SubtreeFilter::Include`] is the matching
+    /// term of the held filter (#2229) / conditional copy and move (#1451), and
+    /// [`SubtreeFilter::Exclude`] is an exclusion pattern (#1406; does not carry the items underneath
+    /// that match. `flatten_descend` does the expansion).
     ///
-    /// トップレベルでファイルそのものに付いていても絞らない——利用者が明示的に選んだ項目は
-    /// 条件の有無に関わらず運ぶ。載せるのはフォルダーの項目だけ（UI 側の規約）。
-    /// **例外（#2577）**: 条件付きの操作（#1451 / #2240）の条件がメタデータ条件（`width:` 等）を
-    /// 含むときは、UI スレッドで値を読めないため直接選んだファイルにも包含マスクを載せ、展開
-    /// （`flatten_descend::expand_descended`）がそのマスクを評価して不一致のファイルを落とす。
-    /// メタデータ条件を読まないマスクがファイルに付いていても従来どおり絞らない。
-    /// [`Descend::Lift`] と併用しても無視される（引き上げは配下を列挙する操作ではない）。
+    /// Even if attached to a file itself at the top level, it does not narrow — an item the user
+    /// explicitly selected is carried regardless of the condition. It is attached only to folder
+    /// items (a convention on the UI side). **Exception (#2577)**: when the condition of a
+    /// conditional operation (#1451 / #2240) includes a metadata condition (`width:` etc.), the
+    /// values cannot be read on the UI thread, so the inclusion mask is attached to directly selected
+    /// files too, and the expansion (`flatten_descend::expand_descended`) evaluates that mask and
+    /// drops non-matching files. A mask that does not read metadata conditions does not narrow even
+    /// if attached to a file, as before. Even if combined with [`Descend::Lift`] it is ignored (a
+    /// lift is not an operation that enumerates what is underneath).
     pub subtree: Option<SubtreeFilter>,
 }
 
 impl TransferSource {
-    /// 全項目が同一 FS の `(パス列, 表示名列)` から項目列を作る。
+    /// Builds a list of items from `(path list, display-name list)` where all items are on the same
+    /// FS.
     ///
-    /// 表示名が足りない分はパスの `file_name()` で埋める（呼び出し元が名前を持たない
-    /// `CF_HDROP` 経路のため）。配置は宛先直下（`rel_dir` は空）。
+    /// Missing display names are filled with the path's `file_name()` (for the `CF_HDROP` route,
+    /// where the caller has no names). The placement is directly under the destination (`rel_dir` is
+    /// empty).
     pub fn all_from(
         paths: Vec<PathBuf>,
         mut names: Vec<String>,
@@ -2124,47 +2334,52 @@ impl TransferSource {
             .collect()
     }
 
-    /// 一覧が載せた所在（[`FileItem::relative_dir`]）を、宛先の下に切るサブフォルダーとして
-    /// 載せる（#1645）。`None` なら宛先直下のまま。
+    /// Attaches the location the list carries ([`FileItem::relative_dir`]) as the subfolder cut under
+    /// the destination (#1645). If `None`, it stays directly under the destination.
     ///
-    /// **受け取るのは [`RelativeLocation`] であって表示用の文字列ではない。** 連結済みの文字列を
-    /// 区切りで割り直すと、名前に区切りを置ける FS（Google Drive）で境界を取り違える
-    /// ——理由は [`RelativeLocation`] の説明にある。
+    /// **What it receives is a [`RelativeLocation`], not a display string.** Splitting a joined string
+    /// again at the separator mistakes the boundaries on an FS that can put the separator in a name
+    /// (Google Drive) — the reason is in the description of [`RelativeLocation`].
     ///
-    /// セグメントに [`is_plain_child_name`](crate::domain::fs_boundary_path::is_plain_child_name)
-    /// を満たさない綴りが 1 つでもあれば**所在ごと捨てて宛先直下へ置く**。名前に `:` や区切りを
-    /// 許す FS から来た所在は、宛先ではフォルダー名にできない（`report.pdf:x` は代替データ
-    /// ストリーム、`a/b` は 2 段）。半端に整形して**別の場所へ書く**より、従来どおりの配置へ
-    /// 倒して同名衝突を上書き確認へ委ねるほうが安全側になる。
+    /// If even one segment has a spelling that does not satisfy
+    /// [`is_plain_child_name`](crate::domain::fs_boundary_path::is_plain_child_name), **the whole
+    /// location is discarded and placed directly under the destination**. A location from an FS that
+    /// allows `:` or the separator in names cannot be made a folder name at the destination
+    /// (`report.pdf:x` is an alternate data stream, `a/b` is two levels). Rather than formatting it
+    /// halfway and **writing to a different place**, leaning to the conventional placement and
+    /// leaving the same-name conflict to the overwrite confirmation is the safe side.
     pub fn with_rel_dir(mut self, rel: Option<&RelativeLocation>) -> Self {
         self.rel_dir = rel.map(placement_segments).unwrap_or_default();
         self
     }
 
-    /// **検証済みの**セグメント列をそのまま写す（#1645）。
+    /// Copies a **verified** segment list as it is (#1645).
     ///
-    /// 使うのは次の 2 つだけ:
+    /// Used only in these two:
     ///
-    /// - Undo/Redo が記録から前向き転送を組み直す経路。記録に載っている列は
-    ///   [`Self::with_rel_dir`] を通っており、実名としての検査は済んでいる。所在の文字列は
-    ///   記録に残らない（FS ごとの区切りを含む表示用の形なので、往復させる価値が無い）ため、
-    ///   そこへ `with_rel_dir` を通す形にはできない。
-    /// - 自動仕分け（#1368）。列は宛先の直下にある仕分け先フォルダーの名前 1 段で、照合
-    ///   （`similar_name`）と投入元の両方が
-    ///   [`is_plain_child_name`](crate::domain::fs_boundary_path::is_plain_child_name) で絞っている。
+    /// - The route where Undo/Redo rebuilds a forward transfer from a record. The list in the record
+    ///   has been through [`Self::with_rel_dir`], and the check as a real name is done. The location
+    ///   string is not kept in the record (it is a display form containing the separator of each FS,
+    ///   so there is no value in round-tripping it), so it cannot take the form of passing it through
+    ///   `with_rel_dir` there.
+    /// - Auto-sorting (#1368). The list is one level, the name of the sorting-destination folder
+    ///   directly under the destination, and both the matching (`similar_name`) and the submission
+    ///   source narrow it with
+    ///   [`is_plain_child_name`](crate::domain::fs_boundary_path::is_plain_child_name).
     pub fn with_rel_segments(mut self, rel_dir: Vec<String>) -> Self {
         self.rel_dir = rel_dir;
         self
     }
 
-    /// 一覧が載せた所在（[`FileItem::relative_dir`]）を**名前へ畳んで**載せる（#1479）。
-    /// `None`（所在なし）や畳めない所在なら出所の名前のまま。
+    /// Attaches the location the list carries ([`FileItem::relative_dir`]) **folded into the name**
+    /// (#1479). With `None` (no location) or a location that cannot be folded, it stays the source's
+    /// name.
     ///
-    /// 名前は [`Self::name`] ではなく引数の `name` から組む——[`Self::name`] は進捗ダイアログ用の
-    /// 表示名で、フラット id の FS では実名と一致しない保証が無い。呼び出し側が一覧の項目名を
-    /// 渡す。
+    /// The name is built from the argument `name`, not [`Self::name`] — [`Self::name`] is the display
+    /// name for the progress dialog, and on a flat-id FS there is no guarantee that it matches the
+    /// real name. The caller passes the item name of the list.
     ///
-    /// 判断の実体は [`flatten_name`]。
+    /// The substance of the decision is [`flatten_name`].
     pub fn with_flattened_name(
         mut self,
         rel: Option<&RelativeLocation>,
@@ -2175,43 +2390,46 @@ impl TransferSource {
         self
     }
 
-    /// **検証済みの**宛先名をそのまま写す（#1479）。使うのは Undo/Redo が記録から前向き転送を
-    /// 組み直す経路だけで、理由は [`Self::with_rel_segments`] と同じ。
+    /// Copies a **verified** destination name as it is (#1479). Used only by the route where Undo/Redo
+    /// rebuilds a forward transfer from a record, for the same reason as [`Self::with_rel_segments`].
     pub fn with_dest_name(mut self, dest_name: Option<String>) -> Self {
         self.dest_name = dest_name;
         self
     }
 
-    /// 利用者が打った**新しい名前**を宛先名として載せる（#1473 別名でコピー / 移動）。
+    /// Attaches a **new name** the user typed as the destination name (#1473 copy / move under an
+    /// alias).
     ///
-    /// [`is_generatable_name`](crate::domain::file_name::is_generatable_name) を満たさなければ
-    /// `None`——集中複写（[`Self::with_flattened_name`]）が満たさない綴りを「出所の名前のまま」
-    /// へ倒すのに対し、こちらは**利用者が名指しした名前**なので黙って元の名前で運ぶわけには
-    /// いかず、呼び出し側が断って知らせる。検査を 1 か所に置くのは `dest_name` の契約
-    /// （検証済みの名前しか載らない）を守るため。
+    /// `None` unless it satisfies [`is_generatable_name`](crate::domain::file_name::is_generatable_name)
+    /// — whereas flatten copy ([`Self::with_flattened_name`]) leans a spelling it does not satisfy to
+    /// "stays the source's name", this is a **name the user specified**, so it cannot silently carry
+    /// under the original name, and the caller declines and notifies. The check is placed in one
+    /// place to keep the contract of `dest_name` (only verified names are attached).
     pub fn with_new_name(self, name: &str) -> Option<Self> {
         crate::domain::file_name::is_generatable_name(name)
             .then(|| self.with_dest_name(Some(name.to_string())))
     }
 
-    /// 転送の入口で展開する指示を載せる（#1984 / #1439）。`None` なら展開しない（従来）。
+    /// Attaches an instruction to expand at the entrance of a transfer (#1984 / #1439). If `None`, it
+    /// does not expand (as before).
     ///
-    /// 載せるのは `apply_placement` 1 か所。指示であって材料ではないので、検証は無い
-    /// ——区切りの綴りは `AppConfig::flatten_separator` が 1 か所で解いた後の値が来る。
+    /// It is attached in one place, `apply_placement`. It is an instruction, not material, so there is
+    /// no verification — the spelling of the separator arrives as the value after
+    /// `AppConfig::flatten_separator` resolved it in one place.
     pub fn with_descend(mut self, descend: Option<Descend>) -> Self {
         self.descend = descend;
         self
     }
 
-    /// フォルダーの配下を絞る条件を載せる（[`SubtreeFilter`]、#2229 / #1451 / #1406）。
-    /// `None` なら絞らない（従来）。
+    /// Attaches a condition that narrows what is under a folder ([`SubtreeFilter`], #2229 / #1451 /
+    /// #1406). If `None`, it does not narrow (as before).
     pub fn with_subtree(mut self, subtree: Option<SubtreeFilter>) -> Self {
         self.subtree = subtree;
         self
     }
 
-    /// 保持フィルター（#2229）/ 条件付きコピー・移動（#1451）の照合語。[`SubtreeFilter::Include`]
-    /// のときだけ `Some`（[`SubtreeFilter::Exclude`] や未設定なら `None`）。
+    /// The matching term of the held filter (#2229) / conditional copy and move (#1451).
+    /// `Some` only for [`SubtreeFilter::Include`] (`None` for [`SubtreeFilter::Exclude`] or unset).
     pub fn include_mask(&self) -> Option<&str> {
         match &self.subtree {
             Some(SubtreeFilter::Include(mask)) => Some(mask.as_str()),
@@ -2219,26 +2437,31 @@ impl TransferSource {
         }
     }
 
-    /// 項目列からパスだけを取り出す（宛先判定・進捗表示など、FS を要さない用途）。
+    /// Takes out only the paths from a list of items (for uses that do not need the FS, such as
+    /// destination checks and progress display).
     pub fn paths(sources: &[Self]) -> Vec<PathBuf> {
         sources.iter().map(|s| s.path.clone()).collect()
     }
 }
 
-/// 所在を宛先で切るサブフォルダー列へ直す（[`TransferSource::with_rel_dir`] の実体）。
+/// Converts a location into the subfolder list cut at the destination (the substance of
+/// [`TransferSource::with_rel_dir`]).
 ///
-/// 1 つでも宛先で実名にできないセグメントがあれば空を返す（＝宛先直下）。
+/// If even one segment cannot be made a real name at the destination, it returns empty (= directly
+/// under the destination).
 ///
-/// # 絶対所在は配置に使わない（#1772）
+/// # An absolute location is not used for placement (#1772)
 ///
-/// 起点を持たない一覧（タグ集約 `tag://{id}`）の所在は絶対で、宛先の下に再現しても意味が
-/// 無い——一覧は素のコピー / 移動へ倒す（`docs/dev/specs/ui/tags.md`）。
+/// The location of a list that has no start (tag aggregation `tag://{id}`) is absolute, and
+/// reproducing it under the destination is meaningless — the list leans to a plain copy / move
+/// (`docs/dev/specs/ui/tags.md`).
 ///
-/// **これを「`C:` が実名にならないこと」に頼らない。** 以前はセグメント列の先頭が `C:` に
-/// なるおかげで下の実名検査が落としていたが、それは偶然であって規則ではなかった——
-/// 割り戻せない頭を [`RelativeLocation::root`] へ移した時点で残りは `work` / `docs` と
-/// いう実名として通ってしまう（#1757 の「ガードとして効いていたのが偶然なら、形を変えた
-/// 時点でその偶然は消える」）。だから所在の側の宣言で落とす。
+/// **Do not rely on "`C:` not being a real name" for this.** It used to be that the real-name check
+/// below rejected it thanks to the head of the segment list being `C:`, but that was a coincidence,
+/// not a rule — as soon as the head that cannot be split back was moved to
+/// [`RelativeLocation::root`], the rest passes as real names such as `work` / `docs` (#1757's "if
+/// it was working as a guard by coincidence, the coincidence disappears as soon as the form
+/// changes"). So it is rejected by the declaration on the location side.
 fn placement_segments(rel: &RelativeLocation) -> Vec<String> {
     if rel.root().is_some() {
         return Vec::new();
@@ -2249,7 +2472,7 @@ fn placement_segments(rel: &RelativeLocation) -> Vec<String> {
         .any(|s| !crate::domain::fs_boundary_path::is_plain_child_name(s))
     {
         log::warn!(
-            "所在 {:?} に宛先で実名にできないセグメントがあるため宛先直下へ置く",
+            "location {:?} has a segment that cannot be a real name at the destination, so it is placed directly under the destination",
             rel.display()
         );
         return Vec::new();
@@ -2257,14 +2480,16 @@ fn placement_segments(rel: &RelativeLocation) -> Vec<String> {
     rel.segments().iter().map(|s| s.to_string()).collect()
 }
 
-/// `srcs` の `index` 番目が**宛先で名乗る名前**を返す（#1479）。
+/// Returns **the name the `index`-th of `srcs` takes at the destination** (#1479).
 ///
-/// `dest_names` を受け取る FS 実装が「この項目は改名するのか」を決める唯一の場所。列ごと
-/// `None`（改名しない呼び出し）・要素ごと `None`（この項目は出所の名前のまま）・範囲外
-/// （呼び出し元が短い列を渡した）のいずれも `fallback` へ倒す。
+/// The only place where an FS implementation that receives `dest_names` decides "is this item
+/// renamed?". The whole list being `None` (a call that does not rename), an element being `None`
+/// (this item stays the source's name), and out of range (the caller passed a short list) all lean to
+/// `fallback`.
 ///
-/// **各実装が `get` と 2 段の `Option` を書き下ろさない**ためにここへ出してある——同じ 3 分岐を
-/// 6 つの FS で書くと、1 つだけ範囲外を `panic` にする実装が混ざる。
+/// It is put out here so that **each implementation does not write out `get` and the two-level
+/// `Option`** — if the same three branches were written in six FSs, one implementation that
+/// `panic`s on out of range would get mixed in.
 pub fn dest_name_at(dest_names: Option<&[Option<String>]>, index: usize, fallback: &str) -> String {
     dest_names
         .and_then(|names| names.get(index))
@@ -2272,12 +2497,13 @@ pub fn dest_name_at(dest_names: Option<&[Option<String>]>, index: usize, fallbac
         .unwrap_or_else(|| fallback.to_string())
 }
 
-/// [`dest_name_at`] の「**付け直す名前**」版（#1479）。出所と同じ名前なら `None`。
+/// The "**name to reassign**" version of [`dest_name_at`] (#1479). `None` if it is the same name as
+/// the source.
 ///
-/// `new_name: Option<&str>`（`None` ＝ 名前を変えない要求）という形で改名を受ける provider
-/// 経路——クラウドの `copy_one` / `move_one`、WebDAV の `Destination`、S3 のキー——はこちらを
-/// 使う。「両方残す」の別名（衝突解決）と同じ引数へ合流するので、**先に衝突解決の別名を見て、
-/// 無いときだけこちらへ倒す**こと。
+/// Provider routes that receive a rename in the form `new_name: Option<&str>` (`None` = a request not
+/// to change the name) — the cloud `copy_one` / `move_one`, WebDAV's `Destination`, S3 keys — use
+/// this. It merges into the same argument as the alias of "Keep both" (conflict resolution), so
+/// **look at the conflict-resolution alias first, and lean to this only when there is none**.
 pub fn dest_rename_at(
     dest_names: Option<&[Option<String>]>,
     index: usize,
@@ -2290,32 +2516,36 @@ pub fn dest_rename_at(
         .map(str::to_string)
 }
 
-/// 所在を名前の頭へ畳んだ宛先名を組む（[`TransferSource::with_flattened_name`] の実体、#1479）。
+/// Builds the destination name with the location folded into the head of the name (the substance of
+/// [`TransferSource::with_flattened_name`], #1479).
 ///
-/// `2024\Q1` に在る `a.txt` は、区切りが `_` なら `2024_Q1_a.txt` になる。畳めないときは
-/// `None` ＝ 出所の名前のまま。
+/// `a.txt` in `2024\Q1` becomes `2024_Q1_a.txt` if the separator is `_`. When it cannot be folded,
+/// `None` = stays the source's name.
 ///
-/// # 組むのはセグメント列から
+/// # It is built from the segment list
 ///
-/// [`RelativeLocation::display`] を使わない。あちらは FS ごとの区切りで連結した**表示用**の値
-/// で、名前に区切りを置ける FS（Google Drive）では `2024/Q1` という 1 つのフォルダーが 2 段に
-/// 見える（#1772 / #1645 レビュー P2）。セグメント列が正。
+/// [`RelativeLocation::display`] is not used. That is a **display** value joined with the separator
+/// of each FS, and on an FS that can put the separator in a name (Google Drive), one folder `2024/Q1`
+/// looks like two levels (#1772 / #1645 review P2). The segment list is the source of truth.
 ///
-/// # 畳まない 3 つの場合
+/// # The three cases where it does not fold
 ///
-/// 1. **絶対所在**（[`RelativeLocation::root`] を持つ。タグ集約 `tag://{id}`, #1772）。
-///    ドライブレターやサーバー URL を名前の頭に付けても意味が無い。[`placement_segments`] が
-///    階層再現で落とすのと同じ判断で、**同じ理由なので同じ場所では書かない**——あちらは
-///    セグメント列を返す関数で、こちらは名前を組む関数。
-/// 2. **所在が空**（起点直下）。畳むものが無いので出所の名前のまま。
-/// 3. **組んだ名前が宛先でファイル名にならない**。判定は
-///    [`is_generatable_name`](crate::domain::file_name::is_generatable_name) の 1 か所で、
-///    `/` `\` `:` だけでなく `* ? " < > |`・制御文字・末尾のドット / スペース・255 UTF-16 単位
-///    超えまで見る（#1479 レビュー P2）。**`is_plain_child_name` では足りない**——Google Drive
-///    はフォルダー名に `*` を置けるので、`a*b` に在る `x.txt` を畳んだ `a*b_x.txt` があちらの
-///    検査を通ってしまい、ローカルへの転送が新名の時点で失敗する。半端に整形して**別の名前で
-///    書く**より、従来どおりの名前へ倒して衝突を上書き確認へ委ねるほうが安全側
-///    （[`TransferSource::with_rel_dir`] と同じ構え）。
+/// 1. **An absolute location** (has [`RelativeLocation::root`]; tag aggregation `tag://{id}`, #1772).
+///    There is no meaning in prefixing a name with a drive letter or a server URL. It is the same
+///    judgment that [`placement_segments`] drops in the hierarchy-preserving copy, and **since the
+///    reason is the same, it is not written in the same place** — that one is a function that returns
+///    a segment list, and this one is a function that builds a name.
+/// 2. **The location is empty** (directly under the start). There is nothing to fold, so it stays the
+///    source's name.
+/// 3. **The built name does not become a file name at the destination**. The decision is in one
+///    place, [`is_generatable_name`](crate::domain::file_name::is_generatable_name), and it looks not
+///    only at `/` `\` `:` but also at `* ? " < > |`, control characters, a trailing dot / space, and
+///    exceeding 255 UTF-16 units (#1479 review P2). **`is_plain_child_name` is not enough** — Google
+///    Drive can put `*` in a folder name, so `a*b_x.txt`, made by folding `x.txt` in `a*b`, would pass
+///    that check and the transfer to local would fail at the new name. Rather than formatting it
+///    halfway and **writing under a different name**, leaning to the conventional name and leaving the
+///    conflict to the overwrite confirmation is the safe side (the same stance as
+///    [`TransferSource::with_rel_dir`]).
 fn flatten_name(rel: &RelativeLocation, name: &str, separator: char) -> Option<String> {
     if rel.root().is_some() || rel.segments().is_empty() {
         return None;
@@ -2324,18 +2554,20 @@ fn flatten_name(rel: &RelativeLocation, name: &str, separator: char) -> Option<S
     let flattened = join_flattened(&parts, name, separator);
     if flattened.is_none() {
         log::warn!(
-            "所在 {:?} と名前 {name:?} を区切り {separator:?} で畳むと宛先で名前にならないため出所の名前のまま置く",
+            "folding location {:?} and name {name:?} with separator {separator:?} does not make a name at the destination, so the source's name is kept",
             rel.display()
         );
     }
     flattened
 }
 
-/// 頭の列と名前を区切りで連結し、**宛先で名前にできる綴りのときだけ**返す（#1479 / #1984）。
+/// Joins the head list and the name with the separator, and returns it **only when the spelling can
+/// be a name at the destination** (#1479 / #1984).
 ///
-/// 畳んだ名前を作る経路は 2 つ（一覧が載せた所在から畳む #1479 と、マークしたフォルダーの
-/// 配下から畳む #1984）あるが、**綴りの検査はここ 1 か所**にしてある。2 か所に置くと、
-/// 片方だけ検査を緩めたときに Windows が許さない名前が黙って作られる。
+/// There are two routes that build a folded name (folding from the location the list carries, #1479,
+/// and folding from under a marked folder, #1984), but the **spelling check is in this one place**.
+/// If it were in two places, loosening the check in only one would silently create names that Windows
+/// does not allow.
 fn join_flattened(parts: &[&str], name: &str, separator: char) -> Option<String> {
     let mut flattened = String::new();
     for part in parts {
@@ -2349,21 +2581,25 @@ fn join_flattened(parts: &[&str], name: &str, separator: char) -> Option<String>
     Some(flattened)
 }
 
-/// 降下集約（#1984）で、マークしたフォルダーの配下のファイルが**宛先で名乗る名前**を組む。
+/// In descent aggregation (#1984), builds **the name the files under a marked folder take at the
+/// destination**.
 ///
-/// - `base` … マークしたフォルダーが宛先で名乗る名前。畳んだ名前
-///   （[`TransferSource::dest_name`]。検索結果のように一覧が所在を載せている場合）か、
-///   載せていなければ**FS が返した実名**。呼び出し側（ジョブ層）が決める。
-/// - `sub_dirs` … そのフォルダーから見た、そのファイルの所在の名前の列。直下なら空。
-/// - `name` … ファイルの実名。
+/// - `base` … the name the marked folder takes at the destination. Either the folded name
+///   ([`TransferSource::dest_name`]; when the list carries a location, as with search results) or,
+///   if it does not, **the real name the FS returned**. The caller (the job layer) decides.
+/// - `sub_dirs` … the list of names of the file's location as seen from that folder. Empty if
+///   directly under it.
+/// - `name` … the real name of the file.
 ///
-/// 起点は**マークしたフォルダーの親**（＝一覧の起点）に取る。フォルダー自身の名前を
-/// 頭に残すのは、別々のフォルダーの同じ相対位置にある同名ファイルを割るため——
-/// `img/a/x.png` と `doc/a/x.png` を両方マークして 1 つの宛先へ集めても衝突しない。
+/// The start is taken at **the parent of the marked folder** (= the start of the list). The folder's
+/// own name is kept at the head in order to separate same-named files at the same relative position
+/// in different folders — marking both `img/a/x.png` and `doc/a/x.png` and gathering them into one
+/// destination does not conflict.
 ///
-/// `None` は「畳めない＝出所の名前のまま宛先直下へ置く」。半端に整形して別の名前で書くより、
-/// 従来どおりの配置へ倒して同名衝突を上書き確認へ委ねるほうが安全側になる
-/// （[`TransferSource::with_rel_dir`] と同じ構え）。
+/// `None` means "cannot be folded = placed directly under the destination under the source's name".
+/// Rather than formatting it halfway and writing under a different name, leaning to the conventional
+/// placement and leaving the same-name conflict to the overwrite confirmation is the safe side (the
+/// same stance as [`TransferSource::with_rel_dir`]).
 pub fn descended_flatten_name(
     base: &str,
     sub_dirs: &[String],
@@ -2376,47 +2612,54 @@ pub fn descended_flatten_name(
     let flattened = join_flattened(&parts, name, separator);
     if flattened.is_none() {
         log::warn!(
-            "器 {base:?} と所在 {sub_dirs:?} と名前 {name:?} を区切り {separator:?} で畳むと宛先で名前にならないため出所の名前のまま置く"
+            "folding container {base:?}, location {sub_dirs:?} and name {name:?} with separator {separator:?} does not make a name at the destination, so the source's name is kept"
         );
     }
     flattened
 }
 
-/// 降下集約（#1984）の転送で、ジョブが実際にトップレベルとして扱った項目 1 件の配置（#2033）。
+/// The placement of one item that the job actually treated as top-level in a transfer by descent
+/// aggregation (#1984) (#2033).
 ///
-/// 記録側（`build_transfer_record`）が Undo / Redo の配置をここから写す。**綴りを割って導く形の
-/// 置き換え**——#2030 は実績パスの `strip_prefix` で導いていたが、それが成立するのは境界パスの
-/// セグメントが復号済みの実名である FS だけだった。展開時（`expand_descended`）に FS が返した
-/// 実名をそのまま運べば、パーセントエンコード済みの URL（SharePoint / OneDrive / Dropbox）でも
-/// 親子に包含関係の無いフラット id（Google Drive / Box）でも同じ経路で扱える。
+/// The recording side (`build_transfer_record`) copies the Undo / Redo placement from here. **A
+/// replacement for the form that derives by splitting a spelling** — #2030 derived it with
+/// `strip_prefix` of the results path, but that held only on FSs whose boundary-path segments are
+/// decoded real names. If the real name the FS returned at expansion time (`expand_descended`) is
+/// carried as it is, it can be handled by the same route both for percent-encoded URLs (SharePoint /
+/// OneDrive / Dropbox) and for flat ids with no containment between parent and child (Google Drive /
+/// Box).
 #[derive(Debug, Clone)]
 pub struct DescendedPlacement {
-    /// 宛先で名乗った名前（[`TransferSource::dest_name`]）。`None` ＝ 出所の名前のまま。Redo が使う。
+    /// The name taken at the destination ([`TransferSource::dest_name`]). `None` = stays the source's
+    /// name. Used by Redo.
     pub dest_name: Option<String>,
-    /// 宛先の下に切ったサブフォルダー（[`TransferSource::rel_dir`]）。Redo が使う。
+    /// The subfolder cut under the destination ([`TransferSource::rel_dir`]). Used by Redo.
     pub dest_rel_dir: Vec<String>,
-    /// 出所での居場所。**`None` ＝ 導けない**で、記録側はそれを見て転送ごと非可逆へ倒す。
+    /// Where it was at the source. **`None` = cannot be derived**, and the recording side sees that
+    /// and leans the whole transfer to irreversible.
     pub origin: Option<DescendOrigin>,
-    /// 投入したトップレベル項目の FS 境界パス（[`TransferSource::path`]）。展開しなかった
-    /// 項目では自分自身。タグ追従（#1319）が投入時の表（キーはトップレベルの出所パス）から
-    /// 子のキーを組むための結び。
+    /// The FS boundary path of the top-level item that was submitted ([`TransferSource::path`]). For
+    /// an item that was not expanded, itself. The link for tag following (#1319) to build the key of a
+    /// child from the table at submission time (the key is the top-level source path).
     pub top_src: PathBuf,
 }
 
-/// 降下集約で運ばれた項目が**出所でどこに居たか**（#2033）。move の Undo の戻し先になる。
+/// **Where an item carried by descent aggregation was at the source** (#2033). It becomes the
+/// restore destination of the Undo of a move.
 #[derive(Debug, Clone)]
 pub struct DescendOrigin {
-    /// **投入したトップレベル項目の親**（＝ move の戻し先 `src_parent`）から見た、その項目の親
-    /// までの実名セグメント列。空 ＝ 戻し先の直下。
+    /// The real-name segment list from **the parent of the submitted top-level item** (= the move's
+    /// restore destination `src_parent`) to the parent of that item. Empty = directly under the
+    /// restore destination.
     pub rel_dir: Vec<String>,
-    /// 出所での実名。`TransferSource::name`（進捗ダイアログ用の表示名）ではなく、列挙 /
-    /// `get_item` が返した名前を使う。
+    /// The real name at the source. Uses the name that the enumeration / `get_item` returned, not
+    /// `TransferSource::name` (the display name for the progress dialog).
     pub name: String,
 }
 
 impl std::fmt::Debug for TransferSource {
-    /// `fs` はトレイトオブジェクトで `Debug` を持たないため、インスタンス同一性の代わりに
-    /// ポインタを出す（グループ分けの検証でどの FS だったかを追えるようにする）。
+    /// `fs` is a trait object and has no `Debug`, so the pointer is printed instead of the instance
+    /// identity (so that which FS it was can be followed when verifying the grouping).
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TransferSource")
             .field("path", &self.path)
@@ -2428,76 +2671,85 @@ impl std::fmt::Debug for TransferSource {
     }
 }
 
-/// OS シェルのアクション（実行、プロパティ表示など）を実行するための能力
+/// The capability to execute OS shell actions (execute, show properties, etc.)
 pub trait ShellActionFileSystem: Send + Sync {
-    /// デフォルトのアクション（通常は「開く」）でアイテムを実行します
+    /// Executes the item with the default action (normally "open")
     fn execute(&self, path: &Path, window: Option<isize>) -> Result<(), AppError>;
 
-    /// 「編集」アクションでアイテムを開きます
+    /// Opens the item with the "edit" action
     fn edit(&self, path: &Path, window: Option<isize>) -> Result<(), AppError>;
 
-    /// OSのプロパティダイアログを表示します
+    /// Shows the OS properties dialog
     fn show_properties(&self, path: &Path, window: Option<isize>) -> Result<(), AppError>;
 
-    /// ごみ箱内のアイテムを元のパスへ復元します（IContextMenu 経由）
+    /// Restores an item in the Recycle Bin to its original path (via IContextMenu)
     ///
-    /// **実績を [`RestoreOutcome`] で別に返す**（#1784）。理由はそちらのドキュメントのとおりで、
-    /// `Result` は「やったか」を表さない。Undo 由来の復元は実績を要さない（pending 文脈が
-    /// 履歴を決める）ので捨ててよい。
+    /// **The results are returned separately as [`RestoreOutcome`]** (#1784). The reason is as in its
+    /// documentation: `Result` does not represent "whether it was done". A restore originating from
+    /// Undo does not need the results (the pending context decides the history), so they may be
+    /// discarded.
     fn restore_items(
         &self,
         paths: &[PathBuf],
         window: Option<isize>,
     ) -> (RestoreOutcome, Result<(), AppError>);
 
-    /// ごみ箱の**全項目**を元のパスへ復元します（#1326）。
+    /// Restores **all items** in the Recycle Bin to their original paths (#1326).
     ///
-    /// [`restore_items`](Self::restore_items) と違い復元対象のパスを受け取らない。ごみ箱の
-    /// 列挙そのものが対象の決定なので、一覧ビューに見えている項目（表示フィルターで減りうる）
-    /// ではなく**シェルの列挙結果**を使う。実績を別に返す理由は
-    /// [`restore_items`](Self::restore_items) と同じ。
+    /// Unlike [`restore_items`](Self::restore_items) it does not receive the paths to restore. The
+    /// enumeration of the Recycle Bin itself decides the targets, so it uses **the shell's enumeration
+    /// result** rather than the items visible in the list view (which the display filter can reduce).
+    /// The reason for returning the results separately is the same as for
+    /// [`restore_items`](Self::restore_items).
     fn restore_all_items(&self, window: Option<isize>) -> (RestoreOutcome, Result<(), AppError>);
 
-    /// ごみ箱を空にします（#1326）。
+    /// Empties the Recycle Bin (#1326).
     ///
-    /// 恒久削除だがアプリ側では確認しない。シェルが件数入りの確認ダイアログと進捗表示を
-    /// 出すため、自前の確認を重ねると同じ問いを 2 回することになる。
+    /// It is a permanent deletion, but the app does not confirm. The shell shows a confirmation
+    /// dialog with the count and a progress display, so adding our own confirmation would ask the same
+    /// question twice.
     ///
-    /// **実績を [`DeleteOutcome`] で別に返す**（#1765）。この経路はジョブを起こさない同期実行で
-    /// 完了通知を持たないため、履歴へ積むかどうかはここで返す実績だけが決める。シェルの確認を
-    /// キャンセルしても `Ok` が返る（`SHEmptyRecycleBin` は
-    /// `HRESULT_FROM_WIN32(ERROR_CANCELLED)` を返し、実装がそれを成功として畳む）ので、
-    /// **`Result` だけを見ると「何もしていない操作」で `Z` が塞がれる**。
+    /// **The results are returned separately as [`DeleteOutcome`]** (#1765). This route is synchronous
+    /// execution that raises no job and has no completion notification, so only the results returned
+    /// here decide whether to push onto the history. `Ok` is returned even if the shell's confirmation
+    /// is canceled (`SHEmptyRecycleBin` returns `HRESULT_FROM_WIN32(ERROR_CANCELLED)`, and the
+    /// implementation folds that into success), so **looking only at `Result` blocks `Z` with an
+    /// "operation that did nothing"**.
     ///
-    /// 返る実績のうち意味があるのは [`DeleteOutcome::deleted_any`] だけ——対象を名指ししない
-    /// 操作なので [`deleted`](DeleteOutcome::deleted) は常に空になる。
+    /// Of the returned results, only [`DeleteOutcome::deleted_any`] is meaningful — it is an operation
+    /// that does not name its targets, so [`deleted`](DeleteOutcome::deleted) is always empty.
     fn empty_recycle_bin(&self, window: Option<isize>) -> (DeleteOutcome, Result<(), AppError>);
 
-    /// ごみ箱内の**選択項目**を恒久削除します（シェルの `delete` verb, #1600）。
+    /// Permanently deletes the **selected items** in the Recycle Bin (the shell's `delete` verb,
+    /// #1600).
     ///
-    /// 名前を [`WritableFileSystem::delete_items_permanently`] と揃えないのは、**別物だから**。
-    /// あちらは任意の FS の項目をごみ箱を経由せず消す操作で、ごみ箱の中では成立しない
-    /// （`ShellFileSystem` は `as_writable()` を持たない）。同名にすると、どちらを指しているか
-    /// 呼び出し側の型を追わないと分からなくなる。
+    /// The name is not aligned with [`WritableFileSystem::delete_items_permanently`] because **they are
+    /// different things**. That one is an operation that deletes items of any FS without going through
+    /// the Recycle Bin, and does not hold inside the Recycle Bin (`ShellFileSystem` has no
+    /// `as_writable()`). With the same name, it would be impossible to tell which is meant without
+    /// following the caller's types.
     ///
-    /// [`WritableFileSystem::delete_items`](WritableFileSystem::delete_items) ではなくここに
-    /// あるのは、ごみ箱の項目を消せるのがシェル名前空間の verb 経由だけだから。項目の
-    /// 実体パス（`C:\$Recycle.Bin\…\$R…`）をローカル FS で消すと、対になる `$I…`
-    /// （元のパスと削除日時のメタデータ）が取り残される。`ShellFileSystem` に
-    /// `WritableFileSystem` を実装しないのはこの理由に加え、**ごみ箱項目に `rename` verb が
-    /// 無い**ため（実測の verb は `undelete` / `cut` / `delete` / `properties` の 4 つだけ）。
+    /// It is here rather than in [`WritableFileSystem::delete_items`](WritableFileSystem::delete_items)
+    /// because the items of the Recycle Bin can be deleted only via a verb of the shell namespace. If
+    /// the item's substance path (`C:\$Recycle.Bin\…\$R…`) is deleted with the local FS, the paired
+    /// `$I…` (the metadata of the original path and deletion time) is left behind. `ShellFileSystem`
+    /// does not implement `WritableFileSystem` for this reason, and also because **Recycle Bin items
+    /// have no `rename` verb** (the verbs measured are only four: `undelete` / `cut` / `delete` /
+    /// `properties`).
     ///
-    /// **確認はシェルが出すのでアプリ側では重ねない**（[`empty_recycle_bin`](Self::empty_recycle_bin)
-    /// と同じ扱い）。`CMIC_MASK_FLAG_NO_UI` を立てても確認ダイアログは抑止されない（実測）。
-    /// そのダイアログは「はい」でも「いいえ」でも `InvokeCommand` が `Ok` を返すため、
-    /// **戻り値からキャンセルと成功は区別できない**。`Err` になるのは verb の実行自体に
-    /// 失敗したとき、および `paths` の一部がごみ箱に見つからなかったときだけ。
+    /// **The shell shows the confirmation, so the app does not add one** (the same treatment as
+    /// [`empty_recycle_bin`](Self::empty_recycle_bin)). Setting `CMIC_MASK_FLAG_NO_UI` does not suppress
+    /// the confirmation dialog (measured). For that dialog `InvokeCommand` returns `Ok` whether "Yes"
+    /// or "No" is chosen, so **a cancel and a success cannot be told apart from the return value**.
+    /// `Err` results only when executing the verb itself failed, and when some of `paths` were not
+    /// found in the Recycle Bin.
     ///
-    /// だから**実績は戻り値ではなく実体を見て決める**（#1765）。`InvokeCommand` は同期で、
-    /// 返った時点で消えた項目の実体（`C:\$Recycle.Bin\…\$R…`）は既に無い（実測）。
-    /// [`DeleteOutcome`] を `Result` と**別枠で**返すのは、一部がごみ箱に見つからず `Err` に
-    /// なるときでも、消えた分の実績が呼び出し側へ届かなければならないため（#1764 と同じ理由。
-    /// 届かないと直後の Undo が一つ前の無関係な操作を取り消す）。
+    /// So **the results are decided by looking at the substance, not the return value** (#1765).
+    /// `InvokeCommand` is synchronous, and by the time it returns, the substance of the deleted items
+    /// (`C:\$Recycle.Bin\…\$R…`) is already gone (measured). [`DeleteOutcome`] is returned in a
+    /// **separate slot** from `Result` because, even when `Err` results from some not being found in
+    /// the Recycle Bin, the results for what disappeared must reach the caller (the same reason as
+    /// #1764; if they do not, the Undo right after cancels the previous, unrelated operation).
     fn delete_recycle_bin_items(
         &self,
         paths: &[PathBuf],
@@ -2505,88 +2757,96 @@ pub trait ShellActionFileSystem: Send + Sync {
     ) -> (DeleteOutcome, Result<(), AppError>);
 }
 
-/// ファイルを外部アプリ／ブラウザーで開くための Web URL を提供する能力（#857 / #858）。
+/// The capability to provide a Web URL for opening a file in an external app / browser (#857 / #858).
 ///
-/// OS シェルで直接実行できない FS（クラウド）が実装する。実行（Enter / ダブルクリック）は
-/// まず [`ShellActionFileSystem`] を試し、無ければこの能力へフォールバックする。
+/// Implemented by FSs that cannot be executed directly by the OS shell (clouds). Execution (Enter /
+/// double-click) first tries [`ShellActionFileSystem`], and falls back to this capability if there is
+/// none.
 ///
-/// **URL は用途ごとに 2 本に分かれる**（#858）。同じ項目でもデスクトップ Office に渡すべき
-/// URL とブラウザーに渡すべき URL が別物になるサービスがあるため:
+/// **The URL splits into two by purpose** (#858). Because for some services the URL to give to
+/// desktop Office and the URL to give to the browser are different even for the same item:
 ///
-/// - 個人用 OneDrive: Office 用は WebDAV エンドポイント `https://d.docs.live.net/{CID}/{path}`
-///   （ブラウザーで開くと認証を求められるかダウンロードになる）、ブラウザー用は Graph の `webUrl`
-/// - Google Drive / Dropbox / Box: ブラウザー用しか存在しない（`document_url` は既定の `Err`）
-/// - SharePoint / OneDrive for Business: 項目パス自体が両方を兼ねる
+/// - Personal OneDrive: for Office it is the WebDAV endpoint `https://d.docs.live.net/{CID}/{path}`
+///   (opened in a browser it asks for authentication or becomes a download), and for the browser it
+///   is the Graph `webUrl`
+/// - Google Drive / Dropbox / Box: only the browser one exists (`document_url` is the default `Err`)
+/// - SharePoint / OneDrive for Business: the item path itself serves as both
 ///
-/// どちらも「取得に API 呼び出しを要する FS がある」ため失敗しうる同期メソッドとする。
-/// URL を持たない項目は `Err` を返す（`Ok("")` は返さない）。
+/// Both are synchronous methods that can fail, because "some FSs need an API call to obtain it". An
+/// item without a URL returns `Err` (it does not return `Ok("")`).
 pub trait WebOpenableFileSystem: Send + Sync {
-    /// `path`（FS 境界のパス）を **既定ブラウザーで表示する**ための `https://` URL を返す。
+    /// Returns the `https://` URL for **showing `path` (an FS-boundary path) in the default
+    /// browser**.
     ///
-    /// この能力を公開する FS は必ず実装する（ブラウザー表示は最後のフォールバック先であり、
-    /// これが無いと実行が無反応になるため）。
+    /// An FS that exposes this capability must implement it (browser display is the last fallback,
+    /// and without it execution would be unresponsive).
     fn browser_url(&self, path: &Path) -> Result<String, AppError>;
 
-    /// `path` を **デスクトップ Office で開く**ための直リンク（`https://`）を返す。
+    /// Returns the direct link (`https://`) for **opening `path` in desktop Office**.
     ///
-    /// [`crate::domain::office_uri::office_open_uri`] が `ms-excel:ofe|u|<url>` 等に包む前提の
-    /// URL で、ドキュメント実体を指していなければならない（Web ビューアー URL は不可）。
-    /// 直リンクを持たないサービスは既定のまま（`Err`）にしておけば、実行はブラウザー経路へ
-    /// フォールバックする。
+    /// It is a URL on the premise that [`crate::domain::office_uri::office_open_uri`] wraps it into
+    /// `ms-excel:ofe|u|<url>` etc., and it must point to the document substance (a Web viewer URL is
+    /// not acceptable). A service with no direct link can be left at the default (`Err`), and
+    /// execution then falls back to the browser route.
     fn document_url(&self, _path: &Path) -> Result<String, AppError> {
         Err(AppError::ExternalOpenUnavailable)
     }
 }
 
-/// 本体バイトを持たない項目を、**別の形式へ変換して**書き出す能力（#1874）。
+/// The capability to **convert to another format** and export items that have no body bytes (#1874).
 ///
-/// Google Drive のネイティブ形式（`application/vnd.google-apps.*`）だけが実際に引き受ける。
-/// Drive 上でしか実体を持たないため [`FileSystem::open_read`] は 403 になり（#1868）、
-/// 中身を外へ運ぶには `files/{id}/export?mimeType=…` を撃つしかない。
+/// Only the native formats of Google Drive (`application/vnd.google-apps.*`) actually take it on.
+/// They have substance only on Drive, so [`FileSystem::open_read`] gives 403 (#1868), and the only
+/// way to carry the content out is to fire `files/{id}/export?mimeType=…`.
 ///
-/// # `open_read` に混ぜない理由
+/// # Why it is not mixed into `open_read`
 ///
-/// 変換は**コピーの意味論を「同じものを運ぶ」から「変換して書き出す」へ変える**。宛先には
-/// 拡張子の付いた別の名前ができ、バイト列は出所と一致しない。これが意味を持つのは
-/// [`FileSystem::open_read`] を通る 5 経路のうち**コピーと外部への D&D／貼り付けだけ**で、
-/// 残る 3 つ——ハッシュ検証（変換後のバイト列を検証しても出所の同一性を言えない）・
-/// ファイル分割（分割したいのは持っていないバイト列ではない）・重複走査（変換結果どうしを
-/// 比べても Drive 上の重複は分からない）——は**変換されないほうが正しい**。
+/// Conversion **changes the semantics of copy from "carry the same thing" to "convert and export"**.
+/// The destination gets a different name with an extension, and the bytes do not match the source.
+/// Of the 5 routes that go through [`FileSystem::open_read`], this is meaningful for **only copy and
+/// D&D / paste to the outside**, and for the remaining 3 — hash verification (verifying the converted
+/// bytes cannot say anything about the identity of the source), file splitting (what one wants to
+/// split is not bytes it does not have), and duplicate scanning (comparing conversion results with
+/// each other does not reveal duplicates on Drive) — **it is correct not to convert**.
 ///
-/// `open_read` を書き換えると 5 経路が一律に変換へ倒れる。能力を別に立てて
-/// [`FileSystem::as_exportable`] を見に行った経路だけが変換する形にすれば、どの経路が
-/// 変換するかが**分岐ではなく型で**決まる。
+/// If `open_read` were rewritten, the 5 routes would uniformly lean to conversion. If the capability
+/// is set up separately and only the routes that look at [`FileSystem::as_exportable`] convert, which
+/// routes convert is decided **by the type, not by a branch**.
 ///
-/// # 2 つのメソッドは対で読む
+/// # Read the two methods as a pair
 ///
-/// [`export_plan`](Self::export_plan) が `Some` を返す項目は、必ず
-/// [`open_export`](Self::open_export) で開けなければならない。計画だけ返して開けない実装は、
-/// **宛先の名前を変えてから失敗する**——利用者から見ると「拡張子の付いた名前で失敗した」に
-/// なり、何が起きたのか分からない。
+/// An item for which [`export_plan`](Self::export_plan) returns `Some` must always be openable with
+/// [`open_export`](Self::open_export). An implementation that returns a plan but cannot open it
+/// **fails after changing the destination name** — from the user's side it becomes "it failed under a
+/// name with an extension", and it is not clear what happened.
 pub trait ExportableFileSystem: Send + Sync {
-    /// `name` の項目が変換して書き出すものなら、その計画。**そのまま運べる項目は `None`**。
+    /// If the item `name` is one that is converted and exported, its plan. **`None` for an item that
+    /// can be carried as is.**
     ///
-    /// 判定材料は**列挙が既に運んできた 2 つだけ**——往復を足さない。呼ぶのは
-    /// `copy_one_item`（`get_item` の直後）と D&D の記述子収集（`list_directory` が返した値を
-    /// そのまま）で、どちらも項目のメタデータを手にしている。ここで 1 往復増やすと、
-    /// **変換の対象でないファイル 1 件ごとにも**その往復が乗る。
+    /// The material for the decision is **only the two things the enumeration has already carried** —
+    /// no round trip is added. It is called by `copy_one_item` (right after `get_item`) and the D&D
+    /// descriptor collection (using the values `list_directory` returned as they are), and both hold
+    /// the item's metadata. If one round trip were added here, that round trip would be added **for
+    /// every file that is not a target of conversion as well**.
     ///
-    /// [`FileItem`] ではなく 2 つの材料で受けるのは、D&D の収集が [`FileItem`] を保持して
-    /// いないため（相対表示名へ畳んだ軽い型で持ち回る）。**呼び出し側に材料を答えさせる**のは
-    /// [`BoxItemKind::from_item`](crate::domain::cloud_web_url::BoxItemKind::from_item) と
-    /// 同じ形（#1873）。
+    /// It takes two materials rather than a [`FileItem`] because the D&D collection does not hold a
+    /// [`FileItem`] (it carries a light type folded into a relative display name). **Having the caller
+    /// answer the materials** is the same form as
+    /// [`BoxItemKind::from_item`](crate::domain::cloud_web_url::BoxItemKind::from_item) (#1873).
     ///
-    /// 種別は [`FileItem::subkind`] が運んでくる。`gdrive://{id}` は不透明 id で mime を
-    /// 含まないため、パスから引き直すことはできない。
+    /// The kind is carried by [`FileItem::subkind`]. `gdrive://{id}` is an opaque id and contains no
+    /// mime type, so it cannot be looked up again from the path.
     fn export_plan(&self, name: &str, subkind: Option<ItemSubkind>) -> Option<ExportPlan>;
 
-    /// [`export_plan`](Self::export_plan) が返した計画に沿って本体を開く。
+    /// Opens the body following the plan that [`export_plan`](Self::export_plan) returned.
     ///
-    /// 戻り値の `Option<u64>` は**応答が名乗った実バイト数**（`Content-Length`）。
-    /// 一覧の [`FileItem::size`] は使えない——Drive はネイティブ形式にも `size` を返すが、
-    /// それは本体バイトの量ではなく、`export` の実バイト数とは桁が違う（実測 2026-08-26:
-    /// document の一覧値 25,403 に対し docx は 3,032,344 ＝約 119 倍）。ここで採れなければ
-    /// `None` を返し、呼び出し側は「総量不明」として扱う——**推測した値で埋めない**。
+    /// The `Option<u64>` of the return value is the **actual byte count the response declared**
+    /// (`Content-Length`). The list's [`FileItem::size`] cannot be used — Drive also returns a `size`
+    /// for native formats, but it is not the amount of body bytes and differs in order of magnitude
+    /// from the actual bytes of `export` (measured 2026-08-26: for a document, the list value is
+    /// 25,403 against 3,032,344 for the docx = about 119 times). If it cannot be obtained here,
+    /// return `None`, and the caller treats it as "total unknown" — **do not fill it with a guessed
+    /// value**.
     fn open_export(
         &self,
         path: &Path,
@@ -2594,47 +2854,54 @@ pub trait ExportableFileSystem: Send + Sync {
     ) -> Result<(Box<dyn std::io::Read + Send>, Option<u64>), AppError>;
 }
 
-/// サーバーサイドの検索 API で配下を検索する能力（#1301）。
+/// The capability to search underneath with a server-side search API (#1301).
 ///
-/// クラウド（OneDrive / SharePoint / Dropbox / Box / Google Drive）は自前の検索エンドポイントを
-/// 持ち、多くは本文も索引している。これを使えば `search://` の再帰走査（1 フォルダーにつき
-/// 1 往復）が 1 リクエストのページングに変わり、同時に内容検索（`content:`, #800）も成立する。
+/// Clouds (OneDrive / SharePoint / Dropbox / Box / Google Drive) have their own search endpoints, and
+/// many index the body text too. Using this turns the recursive walk of `search://` (one round trip
+/// per folder) into the paging of a single request, and at the same time makes content search
+/// (`content:`, #800) possible.
 ///
-/// **能力の宣言はこの trait だけが持つ。** 検索バックエンド側に「どのサービスが何に対応して
-/// いるか」の表を置くと、実装の宣言と二重管理になって必ずドリフトする。バックエンドは
-/// [`FileSystem::as_searchable`] と [`supports_search`](Self::supports_search) の答えにのみ従い、
-/// 偽なら再帰走査へフォールバックする。
+/// **Only this trait holds the declaration of the capability.** If a table of "which service supports
+/// what" were put on the search backend side, it would be managed twice together with the
+/// implementation's declaration and would certainly drift. The backend follows only the answers of
+/// [`FileSystem::as_searchable`] and [`supports_search`](Self::supports_search), and falls back to the
+/// recursive walk when false.
 pub trait SearchableFileSystem: Send + Sync {
-    /// `base`（FS 境界の表記）を起点に `query` をサーバーサイド検索で引き受けられるか。
+    /// Whether the server-side search can take on `query` starting from `base` (FS-boundary
+    /// notation).
     ///
-    /// **`base` も見る**のは、配下限定検索の可否がサービスによっては起点に依存するため。
-    /// Google Drive の `q` は `'{id}' in parents`（直下のみ）しか書けず、サブツリー限定に
-    /// できない——ドライブルートが起点のときだけ「限定不要」として成立する。
+    /// **`base` is also looked at** because whether a restricted-to-underneath search is possible
+    /// depends on the start for some services. The `q` of Google Drive can only write
+    /// `'{id}' in parents` (direct children only) and cannot restrict to a subtree — it holds as "no
+    /// restriction needed" only when the start is the drive root.
     ///
-    /// 表現できない条件は偽を返すこと（黙って落とさない）。空フォルダー条件
-    /// （`empty:folders`, #941）は配下の再帰的な構成を見ないと決まらず、どのサービスの
-    /// 検索 API でも表現できない。
+    /// A condition that cannot be expressed must return false (do not silently drop it). The
+    /// empty-folder condition (`empty:folders`, #941) cannot be decided without looking at the
+    /// recursive structure underneath, and cannot be expressed by the search API of any service.
     ///
-    /// **認証状態を見てはならない**（[`SearchBackendProvider::supports`] と同じ理由）。
-    /// 未ログインは検索を実行する時点で通常のナビゲーションと同じエラーとして現れる。
+    /// **It must not look at the authentication state** (the same reason as
+    /// [`SearchBackendProvider::supports`]). Not being signed in appears, at the time the search is
+    /// executed, as the same error as in ordinary navigation.
     ///
     /// [`SearchBackendProvider::supports`]: crate::domain::search_backend::SearchBackendProvider::supports
     fn supports_search(&self, base: &Path, query: &SearchQuery) -> bool;
 
-    /// `base` 配下を検索し、一致した項目を `sink` へ流す。
+    /// Searches under `base` and streams matching items into `sink`.
     ///
-    /// 呼び出し元は [`supports_search`](Self::supports_search) が真のときのみ呼ぶ。契約は
-    /// [`FileSystem::list_directory`] と同じで、結果は 1 回以上のバッチで渡し、`cancel` が
-    /// セットされたら `Err(AppError::OperationCancelled)` を返してよい。**ページごとに
-    /// push しキャンセルを見ること**——検索は全ページ揃うまで待つと逐次表示にならない。
+    /// The caller calls it only when [`supports_search`](Self::supports_search) is true. The contract
+    /// is the same as [`FileSystem::list_directory`]: the results are handed over in one or more
+    /// batches, and if `cancel` is set it may return `Err(AppError::OperationCancelled)`. **Push per
+    /// page and watch for cancellation** — if the search waited until all pages were in, it would not
+    /// display progressively.
     ///
-    /// 返す `FileItem.path` は、その FS が `list_directory` / `open_read` へそのまま渡せる
-    /// 形でなければならない（検索結果からの操作はすべて基底 FS へ委譲されるため）。
+    /// The returned `FileItem.path` must be in a form that the FS can pass as is to `list_directory` /
+    /// `open_read` (because all operations from search results are delegated to the base FS).
     ///
-    /// サーバーの語義は [`SearchQuery`] と一致しない（`type:` や `after:` を正確に表現
-    /// できない、語の分かち書きが違う 等）。**メタデータ条件の最終判定は呼び出し元の
-    /// [`SearchMatcher`](crate::domain::virtual_path::SearchMatcher) が行う**ので、実装は
-    /// 「サーバーで絞れるだけ絞る」でよく、絞り切れなくてもよい。
+    /// The semantics of the server do not match [`SearchQuery`] (`type:` and `after:` cannot be
+    /// expressed exactly, the word segmentation differs, etc.). **The final decision on metadata
+    /// conditions is made by the caller's
+    /// [`SearchMatcher`](crate::domain::virtual_path::SearchMatcher)**, so an implementation may
+    /// "narrow as much as the server can", and need not narrow completely.
     fn search(
         &self,
         base: &Path,
@@ -2644,61 +2911,67 @@ pub trait SearchableFileSystem: Send + Sync {
     ) -> Result<(), AppError>;
 }
 
-/// [`WritableFileSystem::remove_empty_dir`] の結果（#2029）。
+/// The result of [`WritableFileSystem::remove_empty_dir`] (#2029).
 ///
-/// `Removed` = 消した。`Unsupported` = この FS はこの原語を持たない（何もしていない）。
+/// `Removed` = removed. `Unsupported` = this FS does not have this primitive (nothing was done).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EmptyDirRemoval {
-    /// 空のディレクトリを実際に消した。
+    /// An empty directory was actually removed.
     Removed,
-    /// この FS はこの原語を持たない。呼び出し側は「消せなかった」ではなく「対応していない」
-    /// として扱う（何もしていないので状態は変わっていない）。
+    /// This FS does not have this primitive. The caller treats it as "not supported" rather than
+    /// "could not be removed" (nothing was done, so the state has not changed).
     Unsupported,
 }
 
-/// [`WritableFileSystem::rename_batch`] の結果（#2346）。
+/// The result of [`WritableFileSystem::rename_batch`] (#2346).
 ///
-/// `Result` と分けてあるのは、**エラーで終わっても一部は改名されている**から。`?` で抜けると
-/// 改名できた分が履歴（Undo）へ載らない。
+/// It is separate from `Result` because **even if it ends with an error, some were renamed**. If one
+/// leaves with `?`, what was renamed does not get onto the history (Undo).
 #[derive(Debug)]
 pub struct RenameBatchOutcome {
-    /// 実際に改名できた項目の添字（`items` 内。昇順）。
+    /// The indices (within `items`; ascending) of the items that were actually renamed.
     pub renamed: Vec<usize>,
-    /// 改名できた項目のうち、**FS が実際の宛先を知っている**ものの宛先（添字 → パス。#2353）。
+    /// Of the renamed items, the destinations of those for which **the FS knows the actual
+    /// destination** (index → path; #2353).
     ///
-    /// 計画上の名前（親 + 新しい名前）と違うことがある——ローカルのシェル経路は
-    /// `FOF_RENAMEONCOLLISION` で、既存の `b.txt` へ改名すると `b (2).txt` を作る。Undo が
-    /// 計画上の `b.txt` を戻すと、**衝突した他人のファイル**を改名してしまう（実測）。
+    /// It can differ from the planned name (parent + new name) — the local shell route uses
+    /// `FOF_RENAMEONCOLLISION`, and renaming to an existing `b.txt` makes `b (2).txt`. If Undo
+    /// restored the planned `b.txt`, it would rename **someone else's file that was in the conflict**
+    /// (measured).
     ///
-    /// 載っていない項目は「計画どおり」とみなす。実宛先を報告できない FS（既定の逐次実装）で
-    /// 計画上のパスを埋めないのは、ID ベースの FS では計画上のパスの組み方が呼び出し側ごとに
-    /// 違い、ここで決め打ちすると呼び出し側の組み方を上書きしてしまうため。
+    /// An item not listed is regarded as "as planned". The reason the planned path is not filled in on
+    /// an FS that cannot report the actual destination (the default sequential implementation) is that
+    /// on ID-based FSs the way to build the planned path differs per caller, and deciding it here
+    /// would overwrite the caller's way of building it.
     pub actual_paths: std::collections::HashMap<usize, PathBuf>,
-    /// 最初の失敗またはキャンセル。全件成功なら `None`。
+    /// The first failure or cancellation. `None` if all succeeded.
     pub error: Option<AppError>,
 }
 
-/// [`WritableFileSystem::rename_batch`] の新しい名前が何かの意図（#2366）。
+/// The intent of what the new names of [`WritableFileSystem::rename_batch`] are (#2366).
 ///
-/// 名前の検証をどこまで厳しくするかを決める。異常名（末尾ピリオド / スペース、裸の予約名）は
-/// 「作らせない」が「実在するなら戻せる」でなければならず、同じ検証では両立しない。
+/// It decides how strict the name validation is. Abnormal names (a trailing period / space, a bare
+/// reserved name) must be "not allowed to be created" but "restorable if they exist", and the same
+/// validation cannot satisfy both.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RenameIntent {
-    /// 利用者がこれから作る名前。作成時の検証で弾く。
+    /// A name the user is about to create. Rejected by the validation at creation.
     NewName,
-    /// Undo で改名前に実在した名前へ戻す。実在した以上、名前の形では弾かない（#2366）。
+    /// Restoring in Undo to a name that existed before the rename. Since it existed, it is not
+    /// rejected by the shape of the name (#2366).
     RestoreName,
 }
 
-/// [`WritableFileSystem::rename_batch`] の既定実装の本体（#2346）。項目ごとに `rename` を呼ぶ
-/// 逐次実行で、各項目の前に `cancel` を見て、最初の失敗で停止する。
+/// The body of the default implementation of [`WritableFileSystem::rename_batch`] (#2346). A
+/// sequential run that calls `rename` per item, looks at `cancel` before each item, and stops at the
+/// first failure.
 ///
-/// 関数に出してあるのは、`rename_batch` を上書きする FS（テスト用モックを含む）が
-/// **上書きしない分の挙動をここへ委ねられる**ようにするため（既定の挙動を写して持つと、
-/// 既定実装を直したときに片方だけ取り残される）。
+/// It is put out as a function so that an FS that overrides `rename_batch` (including test mocks) can
+/// **delegate the behavior of the parts it does not override to here** (if the default behavior were
+/// copied and kept, fixing the default implementation would leave only one of them behind).
 ///
-/// `intent` を受け取らないのは、異常名の規則（[`RenameIntent`]）がローカル FS 固有で、
-/// 既定の `rename` にはそれを緩める手段が無いため。
+/// `intent` is not received because the rule for abnormal names ([`RenameIntent`]) is specific to the
+/// local FS, and the default `rename` has no means of relaxing it.
 pub fn rename_batch_sequentially<F: WritableFileSystem + ?Sized>(
     fs: &F,
     items: &[(PathBuf, String)],
@@ -2749,18 +3022,19 @@ pub fn rename_batch_sequentially<F: WritableFileSystem + ?Sized>(
 pub trait WritableFileSystem: Send + Sync {
     /// Create a directory named `name` directly under `parent_path`.
     ///
-    /// **`name` は連結せずに渡すこと**（#1855）。以前はここが「作るフォルダー自身のフルパス」
-    /// 1 本で、実装側が `Path::file_name()` / `Path::parent()` で名前と親へ割り戻していた。
-    /// **フラット id 系の FS では、その割り戻しが名前の中の区切りで壊れる**——Google Drive は
-    /// 項目名に `/` と `\` を許すので、`join_child("PARENT_ID", "a/b")` が組んだ
-    /// `PARENT_ID/a/b` は名前 `b`・親 `PARENT_ID/a`（実在しない id）に割れ、`POST /files` が
-    /// 404 になる。同じトレイトの [`create_file`](Self::create_file) /
-    /// [`rename`](Self::rename) / [`resolve_existing`](Self::resolve_existing) は最初から
-    /// 名前を別引数で受けており、`create_dir` だけがこの形から外れていた。
+    /// **Pass `name` without joining it** (#1855). Previously this was one "full path of the folder to
+    /// create", and the implementation split it back into the name and the parent with
+    /// `Path::file_name()` / `Path::parent()`. **On flat-id FSs, that splitting back breaks on a
+    /// separator inside the name** — Google Drive allows `/` and `\` in item names, so
+    /// `PARENT_ID/a/b` built by `join_child("PARENT_ID", "a/b")` splits into the name `b` and the
+    /// parent `PARENT_ID/a` (a nonexistent id), and `POST /files` gives 404. The
+    /// [`create_file`](Self::create_file) / [`rename`](Self::rename) /
+    /// [`resolve_existing`](Self::resolve_existing) of the same trait have received the name as a
+    /// separate argument from the start, and only `create_dir` deviated from this form.
     ///
-    /// パスベースの FS（ローカル・SFTP / FTP / WebDAV・S3・Graph・Dropbox）では `/` `\` が
-    /// 本物の区切りなので、実装側が [`join_child`] で連結し直してよい。区切りを含む名前を
-    /// 弾くのはここの仕事ではない——**受け付けるかはサーバーが決める**。
+    /// On path-based FSs (local, SFTP / FTP / WebDAV, S3, Graph, Dropbox) `/` and `\` are real
+    /// separators, so the implementation may join them again with [`join_child`]. Rejecting names
+    /// that contain a separator is not the job here — **the server decides whether to accept it**.
     ///
     /// Returns the **real path / id** of the created directory — the location that was
     /// actually created, which may or may not equal `{parent_path}/{name}`. Path-based
@@ -2770,8 +3044,8 @@ pub trait WritableFileSystem: Send + Sync {
     /// synthesized `{parent}/{name}` (that would be an invalid id there, and an
     /// un-normalized path would carry a broken separator).
     ///
-    /// **呼ぶのは [`create_dir`](Self::create_dir) だけ。** 直に呼ぶと空の名前を弾く関門を
-    /// 飛ばすことになる。
+    /// **Only [`create_dir`](Self::create_dir) calls this.** Calling it directly would skip the gate
+    /// that rejects empty names.
     ///
     /// [`join_child`]: crate::domain::fs_boundary_path::join_child
     fn create_dir_impl(
@@ -2781,25 +3055,29 @@ pub trait WritableFileSystem: Send + Sync {
         owner: Option<isize>,
     ) -> Result<PathBuf, AppError>;
 
-    /// [`create_dir_impl`](Self::create_dir_impl) の唯一の入口。**空の名前をここで弾く**
-    /// （#1871）。
+    /// The only entrance to [`create_dir_impl`](Self::create_dir_impl). **An empty name is rejected
+    /// here** (#1871).
     ///
-    /// 空はどの FS にも存在し得ない名前なので、受け付けるかをサーバーに委ねる余地が無い
-    /// （区切りを含む名前とはそこが違う——あちらは Drive では正当な実名なので、境界で一律に
-    /// 落としてはいけない）。にもかかわらず素通しすると、**落ち方が FS ごとに割れる**うえに
-    /// 一部は落ちすらしない:
+    /// An empty string is a name that cannot exist on any FS, so there is no room to leave the
+    /// decision of whether to accept it to the server (that is where it differs from a name containing
+    /// a separator — that is a legitimate real name on Drive, so it must not be uniformly dropped at
+    /// the boundary). Yet if it passes straight through, **how it fails splits per FS**, and some do
+    /// not even fail:
     ///
-    /// - **S3 は黙って別のものを作る。** `join_key` が空の名前を吸収するため、マーカーの
-    ///   キーがバケット直下では `/` だけ・キー配下では**親自身のキー**になる。前者は `/` と
-    ///   いう名前の実体を残し、後者は何も増えないのに成功として報告される
-    /// - ローカルは `C:\a`.join("") が `C:\a\` になり、`file_name()` が `a` へ化けて
-    ///   **利用者が打っていない名前**で `AlreadyExists("a")` を出す
-    /// - WebDAV は親を `MKCOL` して 405、SFTP / FTP は親を `mkdir` して EEXIST
+    /// - **S3 silently creates something else.** `join_key` absorbs the empty name, so the marker key
+    ///   becomes just `/` directly under the bucket, and **the parent's own key** under a key. The
+    ///   former leaves a substance named `/`, and the latter is reported as a success although
+    ///   nothing was added
+    /// - Locally, `C:\a`.join("") becomes `C:\a\`, `file_name()` turns into `a`, and
+    ///   `AlreadyExists("a")` is raised for a **name the user did not type**
+    /// - WebDAV does `MKCOL` on the parent and gets 405, and SFTP / FTP do `mkdir` on the parent and
+    ///   get EEXIST
     ///
-    /// 関門を提供メソッドへ置くのは、実装が 7 本あり、各所へ書き写すと 1 か所直した時点で
-    /// 残りが取り残されるから（#1753 / #1794 の `resolve_context` と同型）。
+    /// The gate is placed in a provided method because there are 7 implementations, and copying it to
+    /// each would leave the rest behind as soon as one is fixed (the same type as `resolve_context`
+    /// of #1753 / #1794).
     ///
-    /// **オーバーライドしないこと。**
+    /// **Do not override it.**
     fn create_dir(
         &self,
         parent_path: &Path,
@@ -2824,21 +3102,25 @@ pub trait WritableFileSystem: Send + Sync {
         false
     }
 
-    /// 境界パスの区間が表示名でなく項目の同一性（MEGA のノードハンドル）で、書き込みで着いた項目の
-    /// 境界パスを [`landed_identity`](Self::landed_identity) で引き直せる FS か（#2763）。
+    /// Whether this is an FS where a segment of the boundary path is not a display name but the
+    /// identity of the item (a MEGA node handle), and the boundary path of an item that arrived through
+    /// a write can be looked up again with [`landed_identity`](Self::landed_identity) (#2763).
     ///
-    /// 真なら、跨 FS のストリーミング転送（`copy_one_item`）は実績（頂点と配下の着地）を必ず同一性の
-    /// 形で記録し、配下の着地も控える。タグ追従はその実績から宛先キーを組む——ジョブ層が書き込み前に
-    /// 組む `親/名前` の合成パスは、この FS では一覧の行のキーにならない。
+    /// If true, the cross-FS streaming transfer (`copy_one_item`) always records the results (the
+    /// landing of the apex and what is underneath) in the identity form, and also keeps a note of the
+    /// landings underneath. Tag following builds the destination keys from those results — the
+    /// synthesized `parent/name` path that the job layer builds before writing does not become the key
+    /// of a list row on this FS.
     fn reports_landed_identity(&self) -> bool {
         false
     }
 
-    /// `written`（`open_write` に渡したパス）へ書いて着いた項目の、同一性の形の境界パス（#2763）。
-    /// 導けなければ `None`。[`reports_landed_identity`](Self::reports_landed_identity) が真の FS だけが
-    /// 実装する。**書き込みを終えた同じスレッドで、次の書き込みの前に**呼ぶ（その書き込みを指す）。
-    /// **通信しない**（書き込みの直後に手元の状態から引く）。フォルダーは `create_dir` の戻り値が
-    /// 既に同一性の形なので呼ばない。
+    /// The identity-form boundary path of the item that arrived by writing to `written` (the path
+    /// passed to `open_write`) (#2763). `None` if it cannot be derived. Only an FS for which
+    /// [`reports_landed_identity`](Self::reports_landed_identity) is true implements it. Call it **on
+    /// the same thread that finished the write, before the next write** (it points to that write).
+    /// **It does not communicate** (it looks up from local state right after the write). It is not
+    /// called for folders, because the return value of `create_dir` is already in the identity form.
     fn landed_identity(&self, _written: &Path) -> Option<PathBuf> {
         None
     }
@@ -2914,36 +3196,41 @@ pub trait WritableFileSystem: Send + Sync {
     /// Rename an item
     fn rename(&self, target: &Path, new_name: &str, owner: Option<isize>) -> Result<(), AppError>;
 
-    /// 管理者の権限の確認・UAC を**出さずに**改名する（#2347）。権限が足りなければ昇格を
-    /// 提案せずアクセス拒否で失敗する。
+    /// Renames **without** showing the administrator-permission confirmation / UAC (#2347). If the
+    /// permission is insufficient, it fails with access denied without offering elevation.
     ///
-    /// 用途は「後続の書き込みが昇格できない」と分かっている手順の前段——リンクで置き換える
-    /// ときの退避（`job_manager::jobs::replace_existing_with_link`）。リンクの作成は直接 API で
-    /// 昇格できないので、退避だけ昇格させると利用者が承認しても作成で止まり、巻き戻しでもう一度
-    /// 承認を求めることになる。
+    /// It is for the stage before a procedure where it is known that "the subsequent write cannot
+    /// elevate" — the set-aside when replacing with a link
+    /// (`job_manager::jobs::replace_existing_with_link`). Creating a link cannot be elevated through
+    /// the direct API, so if only the set-aside were elevated, it would stop at the creation even
+    /// after the user approves, and the rollback would ask for approval once more.
     ///
-    /// 既定は [`rename`](Self::rename)（owner なし）。昇格の UI を出すのはシェル経由で改名する
-    /// ローカル FS だけで、そこだけが override する。
+    /// The default is [`rename`](Self::rename) (without an owner). Only the local FS, which renames
+    /// through the shell, shows the elevation UI, and only it overrides this.
     fn rename_without_elevation(&self, target: &Path, new_name: &str) -> Result<(), AppError> {
         self.rename(target, new_name, None)
     }
 
-    /// 複数項目を改名する（一括リネーム。#2346）。`items` は `(対象, 新しい名前)`。
+    /// Renames multiple items (batch rename; #2346). `items` is `(target, new name)`.
     ///
-    /// 戻り値は**実際に改名できた項目の添字**と最初のエラー（[`RenameBatchOutcome`]）。
+    /// The return value is the **indices of the items that were actually renamed** and the first error
+    /// ([`RenameBatchOutcome`]).
     ///
-    /// 既定実装は項目ごとに [`rename`](Self::rename) を呼ぶ逐次実行で、各項目の前に `cancel` を
-    /// 見て、**最初の失敗で停止**する（成功分は `renamed` に残る。自動ロールバックはしない）。
-    /// 成功するたびに `progress` へ完了件数を送る。
+    /// The default implementation is a sequential run that calls [`rename`](Self::rename) per item,
+    /// looks at `cancel` before each item, and **stops at the first failure** (what succeeded remains
+    /// in `renamed`; there is no automatic rollback). On each success it sends the completed count to
+    /// `progress`.
     ///
-    /// `intent` は新しい名前の検証の厳しさ（[`RenameIntent`]）。既定実装は使わない（異常名の
-    /// 規則はローカル FS 固有）。
+    /// `intent` is the strictness of the validation of the new name ([`RenameIntent`]). The default
+    /// implementation does not use it (the rule for abnormal names is specific to the local FS).
     ///
-    /// ローカル FS は 1 回のシェル操作にまとめて上書きする（#2346）。項目ごとに操作を分けると、
-    /// 管理者の権限が要る場所では「名前を変更するには管理者の権限が必要です」の確認と UAC が
-    /// 項目数だけ出る。まとめると確認は 1 回（「すべてに適用」つき）で済む。その代わり
-    /// 「1 件目の失敗で止まる」は**この既定実装だけの性質**になり、ローカル FS は失敗があっても
-    /// 利用者の選択（スキップ / 続行）でシェルが残りを続ける。
+    /// The local FS overrides this with a single shell operation (#2346). If the operation were split
+    /// per item, in a place that needs administrator permission the confirmation
+    /// `名前を変更するには管理者の権限が必要です` ("administrator permission is needed to rename")
+    /// and the UAC would appear as many times as there are items. Bundled, the confirmation is needed only once (with "Apply to all"). In exchange,
+    /// "stops at the first failure" becomes a **property of this default implementation only**, and on
+    /// the local FS, even when there is a failure, the shell continues with the rest according to the
+    /// user's choice (skip / continue).
     fn rename_batch(
         &self,
         items: &[(PathBuf, String)],
@@ -2957,17 +3244,20 @@ pub trait WritableFileSystem: Send + Sync {
 
     /// batch delete
     ///
-    /// `names` は `paths` と同順の表示名（`names[i]` が `paths[i]` の実名）。進捗ダイアログに
-    /// 出す名前として使う。階層パスの FS は `paths` から `file_name()` で実名を導けるため無視
-    /// してよいが、Google Drive はフラットな `gdrive://{id}` パスから実名を復元できないため、
-    /// 選択時点で保持していた実名をここで受け取り進捗に表示する（#467）。
+    /// `names` are the display names in the same order as `paths` (`names[i]` is the real name of
+    /// `paths[i]`). They are used as the names shown in the progress dialog. A hierarchical-path FS can
+    /// derive the real name from `paths` with `file_name()` and may ignore them, but Google Drive
+    /// cannot recover the real name from a flat `gdrive://{id}` path, so it receives here the real
+    /// name held at selection time and displays it in the progress (#467).
     ///
-    /// 削除したトップレベル項目ごとに `(元パス, ごみ箱内パス)`（[`TrashedItem`]）を返す。ごみ箱内
-    /// パスは Delete の Undo（復元）の鍵になる（#563）。ごみ箱内パスを捕捉できない FS（恒久削除・
-    /// クラウド等）は空 `Vec` を返し、呼び出し側はその削除を非可逆（Undo 対象外）として扱う。
+    /// Returns `(original path, path inside the Recycle Bin)` ([`TrashedItem`]) for each deleted
+    /// top-level item. The path inside the Recycle Bin is the key to Undo (restore) of Delete (#563).
+    /// An FS that cannot capture the path inside the Recycle Bin (permanent deletion, clouds, etc.)
+    /// returns an empty `Vec`, and the caller treats that deletion as irreversible (excluded from
+    /// Undo).
     ///
-    /// ID ベースでごみ箱送りが ID を変えない FS（Google Drive）は `trash == src` を返し、
-    /// 復元は [`restore_trashed`](Self::restore_trashed)（#2712）。
+    /// An ID-based FS whose move to the trash does not change the ID (Google Drive) returns
+    /// `trash == src`, and restoring is [`restore_trashed`](Self::restore_trashed) (#2712).
     fn delete_items(
         &self,
         paths: &[PathBuf],
@@ -2977,16 +3267,20 @@ pub trait WritableFileSystem: Send + Sync {
         cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<Vec<TrashedItem>, AppError>;
 
-    /// [`delete_items`](Self::delete_items) の「**失敗しても実績を返す**」版（#1764）。
+    /// The "**return results even on failure**" version of [`delete_items`](Self::delete_items)
+    /// (#1764).
     ///
-    /// 削除は 1 回で全項目を扱うため、**エラーで終わっても一部は消えている**でありうる
-    /// （シェルは 1 件でも積めれば `PerformOperations()` が成功し、積めなかった項目だけが
-    /// 取りこぼしとして返る。クラウドは 1 件ずつ消していく途中で落ちる）。`Err` にすると
-    /// 消えた項目が [`DeleteOutcome`] ごとジョブ層へ届かず、履歴に何も載らないまま
-    /// 直後の Undo が**一つ前の無関係な操作**を取り消す（#1720 / #1758 と同じ失敗条件）。
+    /// A deletion handles all items at once, so **even if it ends with an error, some may have
+    /// disappeared** (the shell's `PerformOperations()` succeeds if even one item could be queued, and
+    /// only the items that could not be queued are returned as missed; a cloud fails partway through
+    /// deleting one by one). Making it an `Err` keeps the items that disappeared from reaching the job
+    /// layer together with [`DeleteOutcome`], and with nothing recorded in the history, the Undo right
+    /// after cancels **the previous, unrelated operation** (the same failure condition as #1720 /
+    /// #1758).
     ///
-    /// 既定は [`delete_items`](Self::delete_items) への委譲（成功＝全件・失敗＝実績なし）。
-    /// **部分成功を返せる FS だけが override する**。ジョブ層はこちらを呼ぶこと。
+    /// The default delegates to [`delete_items`](Self::delete_items) (success = all, failure = no
+    /// results). **Only an FS that can return a partial success overrides it.** The job layer calls
+    /// this.
     fn delete_items_partial(
         &self,
         paths: &[PathBuf],
@@ -3001,97 +3295,107 @@ pub trait WritableFileSystem: Send + Sync {
         )
     }
 
-    /// [`create_file`](Self::create_file) が**既存の実体を変えない**と保証できるか（#1391 / #2627）。
+    /// Whether it can be guaranteed that [`create_file`](Self::create_file) **does not change an
+    /// existing substance** (#1391 / #2627).
     ///
-    /// 同じ名前が既にあるとき、次のどちらかで返せるなら真:
+    /// When the same name already exists, true if it can return in either of these ways:
     ///
-    /// - (a) 既存に触らず `AppError::AlreadyExists` を返す。
-    /// - (b) 既存とは**別の新しい実体**を作ってそのハンドルを返す（Google Drive: 同名でも別 id に
-    ///   なる。既存は変わらず、後始末は返した id だけを消すので他者の物に触れない。同名が並ぶ点は
-    ///   検証側が `Ambiguous` で扱う）。
+    /// - (a) Return `AppError::AlreadyExists` without touching the existing one.
+    /// - (b) Create a **new substance separate from** the existing one and return its handle (Google
+    ///   Drive: even with the same name it becomes a different id. The existing one does not change,
+    ///   and the cleanup deletes only the returned id, so it does not touch anyone else's. The point
+    ///   that same names line up is handled by the verification side as `Ambiguous`).
     ///
-    /// **既存を空にする・既存のハンドルを返す**実装は不可。
+    /// An implementation that **empties the existing one or returns the existing one's handle** is not
+    /// allowed.
     ///
-    /// **既定は `false`（保証できない）**。`create_file` の契約は「作る」だけで、既存の実体の
-    /// 扱いは FS ごとに違う。条件を付けない作成（SFTP の `CREATE | TRUNCATE`、FTP の空の STOR、
-    /// WebDAV / S3 の空の PUT）は**既存のファイルを空にして成功を返す**。各 FS は条件付き
-    /// 作成（SFTP の `O_EXCL`・WebDAV / S3 の `If-None-Match: *`・Graph の `conflictBehavior=fail`・
-    /// Dropbox の `strict_conflict`）で既存を拒否することを実装と実測で確かめた場合だけ `true` を
-    /// 宣言する（#2627）。FTP は標準の排他的作成が無いので `false` のまま。
+    /// **The default is `false` (cannot be guaranteed).** The contract of `create_file` is only
+    /// "create", and the handling of an existing substance differs per FS. An unconditional creation
+    /// (SFTP's `CREATE | TRUNCATE`, FTP's empty STOR, WebDAV / S3's empty PUT) **empties the existing
+    /// file and returns success**. Each FS declares `true` only when it has confirmed, by
+    /// implementation and measurement, that it rejects the existing one with a conditional creation
+    /// (SFTP's `O_EXCL`, WebDAV / S3's `If-None-Match: *`, Graph's `conflictBehavior=fail`, Dropbox's
+    /// `strict_conflict`) (#2627). FTP has no standard exclusive creation, so it stays `false`.
     ///
-    /// WebDAV / S3 / SFTP の保証は、**サーバーが条件付き要求（`If-None-Match` / `O_EXCL`）を
-    /// 正しく扱う**ことが前提。条件を無視するサーバーでは既存を上書きしうる（確認したのは
-    /// wsgidav / Nextcloud / MinIO / OpenSSH。#2627）。
+    /// The guarantee for WebDAV / S3 / SFTP presupposes that **the server handles conditional requests
+    /// (`If-None-Match` / `O_EXCL`) correctly**. A server that ignores the condition can overwrite the
+    /// existing one (what was confirmed: wsgidav / Nextcloud / MinIO / OpenSSH; #2627).
     ///
-    /// 「作ったものだけを自分の物として後始末する」処理（チェックサムファイルの作成）はこれが
-    /// 真の FS でしか成り立たない。偽の FS で同じことをすると、確認と作成の間に現れた他者の
-    /// ファイルを切り詰め、失敗時には消す。
+    /// Processing that "cleans up only what it created as its own" (creating a checksum file) holds
+    /// only on an FS for which this is true. Doing the same on an FS where it is false would truncate
+    /// someone else's file that appeared between the check and the creation, and delete it on failure.
     fn supports_exclusive_create(&self) -> bool {
         false
     }
 
-    /// この FS が「ごみ箱を経由しない恒久削除」を保証できるか（#862）。
+    /// Whether this FS can guarantee "permanent deletion that does not go through the Recycle Bin"
+    /// (#862).
     ///
-    /// **既定は `false`（保証できない）**。`true` を宣言してよいのは、
-    /// [`delete_items_permanently`](Self::delete_items_permanently) が確実に復元不能な削除に
-    /// なる FS だけ:
+    /// **The default is `false` (cannot be guaranteed).** `true` may be declared only by an FS where
+    /// [`delete_items_permanently`](Self::delete_items_permanently) is certain to be a deletion that
+    /// cannot be restored:
     ///
-    /// - `LocalFileSystem`: `FOF_ALLOWUNDO` を外して削除する（override 済み）
-    /// - WebDAV / SFTP / FTP: プロトコルにごみ箱の概念が無く、削除は常に恒久
-    /// - Google Drive: `DELETE /files/{id}`（完全削除用。通常削除は trash へ送る、#2712）は
-    ///   trash をバイパスして完全削除する
+    /// - `LocalFileSystem`: deletes with `FOF_ALLOWUNDO` removed (already overridden)
+    /// - WebDAV / SFTP / FTP: the protocol has no concept of a trash, and deletion is always permanent
+    /// - Google Drive: `DELETE /files/{id}` (for complete deletion; the ordinary deletion sends to
+    ///   trash, #2712) bypasses the trash and deletes completely
     ///
-    /// 逆に、通常の削除がサーバー側のごみ箱送りになる FS は `false` のままにすること
-    /// （OneDrive / SharePoint の `DELETE driveItem` は recycle bin 行き、Box の
-    /// `DELETE /files|folders/{id}` と Dropbox の `files/delete_v2` は trash 行き）。
-    /// ここで嘘をつくと、UI が「元に戻せません」と断言し Undo 文脈も捨てる一方で実際には
-    /// 復元可能、というズレが生じる。呼び出し側（UI）はこの宣言が `false` の FS では
-    /// 恒久削除を要求せず、通常削除へ倒す。
+    /// Conversely, an FS whose ordinary deletion is a move to a server-side trash must stay `false`
+    /// (`DELETE driveItem` of OneDrive / SharePoint goes to its trash, and Box's
+    /// `DELETE /files|folders/{id}` and Dropbox's `files/delete_v2` go to trash). If it lies here, a
+    /// mismatch arises where the UI asserts "cannot be undone" and discards the Undo context while it
+    /// is actually restorable. The caller (UI) does not request permanent deletion on an FS whose
+    /// declaration is `false`, and leans to ordinary deletion.
     fn supports_permanent_delete(&self) -> bool {
         false
     }
 
-    /// `path` の項目の通常削除を**仮想ごみ箱**（ローカルの退避フォルダーへの移動。#1434）に
-    /// 置き換えてよいか。既定は `false`＝opt-in。
+    /// Whether the ordinary deletion of the item at `path` may be replaced with the **Virtual Trash**
+    /// (a move to a local set-aside folder; #1434). The default is `false` = opt-in.
     ///
-    /// 真を宣言してよいのは、(1) 通常削除が恒久で、サーバー / OS 側に NextFiler が戻せる
-    /// ごみ箱が無く、かつ (2) パスから元の親を導ける（パス型の）FS だけ。ID ベースの FS
-    /// （Google Drive 等。サーバー側ごみ箱で戻す、#2712）や、削除がサーバー側のごみ箱送りになる FS は
-    /// 偽のままにする。
+    /// True may be declared only by an FS (1) whose ordinary deletion is permanent, with no trash on
+    /// the server / OS side that NextFiler can restore from, and (2) whose original parent can be
+    /// derived from the path (a path-type FS). An ID-based FS (Google Drive etc.; restored from the
+    /// server-side trash, #2712) and an FS whose deletion is a move to a server-side trash stay false.
     ///
-    /// 項目ごとに変わりうる（`LocalFileSystem` は場所＝UNC・ネットワークドライブ・リムーバブルか
-    /// で決まる）ので、FS 全体の宣言である `supports_permanent_delete` と違い `path` を取る。
+    /// It can vary per item (`LocalFileSystem` decides by the place = UNC, network drive, removable),
+    /// so unlike `supports_permanent_delete`, which is a declaration for the whole FS, it takes `path`.
     fn supports_virtual_trash(&self, _path: &Path) -> bool {
         false
     }
 
-    /// `delete_items` がサーバー側ごみ箱へ送り、返した [`TrashedItem::trash`] を
-    /// [`restore_trashed`](Self::restore_trashed) で元へ戻せるか（#2712）。**既定は `false`**。
+    /// Whether `delete_items` sends to the server-side trash and the returned
+    /// [`TrashedItem::trash`] can be restored with [`restore_trashed`](Self::restore_trashed)
+    /// (#2712). **The default is `false`.**
     ///
-    /// 真を宣言してよいのは、ごみ箱送りの結果から復元の鍵（[`TrashedItem::trash`]）を得られる FS
-    /// だけ。Google Drive は trash してもファイル ID が変わらないので鍵が元パスと同じになる。
-    /// 復元 API を持たない FS や、鍵を得られない FS は偽のままにする。
-    /// 嘘をつくと、Undo が復元できない項目を「戻せる」と履歴に積む。
+    /// True may be declared only by an FS that can obtain the restore key ([`TrashedItem::trash`])
+    /// from the result of the move to the trash. Google Drive's file ID does not change when trashed,
+    /// so the key is the same as the original path. An FS with no restore API and an FS that cannot
+    /// obtain the key stay false. If it lies, Undo pushes onto the history an item it cannot restore
+    /// as "restorable".
     fn supports_trash_restore(&self) -> bool {
         false
     }
 
-    /// サーバー側ごみ箱の項目を元へ戻す（#2712）。`items` は [`delete_items`](Self::delete_items) が
-    /// 返した [`TrashedItem`]。`src` は削除前の元パス（復元前に元の場所の衝突を確かめるため）、
-    /// `trash` は復元の鍵（FS が項目を指すのに使う）。Google Drive のように `trash == src` の FS
-    /// もあれば、鍵が元パスと別物になる FS もある。
+    /// Restores items in the server-side trash (#2712). `items` are the [`TrashedItem`]s that
+    /// [`delete_items`](Self::delete_items) returned. `src` is the original path before deletion (to
+    /// check for a conflict at the original place before restoring), and `trash` is the restore key
+    /// (what the FS uses to point at the item). Some FSs have `trash == src`, like Google Drive, while
+    /// on others the key is different from the original path.
     ///
-    /// 戻り値の [`TrashRestoreOutcome`] は**鍵（`trash`）で**返す（履歴の照合が鍵で行われるため）。
+    /// The returned [`TrashRestoreOutcome`] is by **key (`trash`)** (because matching against the
+    /// history is done by key).
     ///
-    /// **途中で失敗しても残りを続ける**。項目別の実績を [`TrashRestoreOutcome`] で返し、
-    /// 失敗があれば**最初の失敗**を `Err` で返す（実績は `Result` と別に返す。#1784）。
-    /// キャンセルは各項目の前に確認する。
+    /// **Even if it fails partway, it continues with the rest.** It returns per-item results as
+    /// [`TrashRestoreOutcome`], and if there was a failure returns the **first failure** as `Err` (the
+    /// results are returned separately from `Result`; #1784). Cancellation is checked before each
+    /// item.
     ///
-    /// `names` は [`delete_items`](Self::delete_items) と同じ意味（`paths` と同順の表示名）。
-    /// ID がフラットな FS が進捗に実名を出すために使う（#467）。
+    /// `names` has the same meaning as in [`delete_items`](Self::delete_items) (display names in the
+    /// same order as `paths`). Used by flat-ID FSs to show real names in the progress (#467).
     ///
-    /// 既定は未対応エラー（[`supports_trash_restore`](Self::supports_trash_restore) を宣言した
-    /// FS だけが override する）。
+    /// The default is an unsupported error (only an FS that declared
+    /// [`supports_trash_restore`](Self::supports_trash_restore) overrides it).
     fn restore_trashed(
         &self,
         _items: &[TrashedItem],
@@ -3105,30 +3409,32 @@ pub trait WritableFileSystem: Send + Sync {
         )
     }
 
-    /// この項目をごみ箱へ送れるか（#1706）。既定は真。
+    /// Whether this item can be sent to the Recycle Bin (#1706). The default is true.
     ///
-    /// `supports_permanent_delete` が **FS 全体**の性質を宣言するのに対し、こちらは
-    /// **項目ごと**に変わる。`LocalFileSystem` では名前の形で決まる——ごみ箱はシェルの機能で、
-    /// 末尾ピリオド / スペースの名前と裸の予約デバイス名はシェルに渡す `IShellItem` を
-    /// 作れないため、その項目だけごみ箱へ送れない。
+    /// Whereas `supports_permanent_delete` declares a property of the **whole FS**, this varies **per
+    /// item**. On `LocalFileSystem` it is decided by the shape of the name — the Recycle Bin is a shell
+    /// feature, and names with a trailing period / space and bare reserved device names cannot produce
+    /// the `IShellItem` passed to the shell, so only that item cannot be sent to the Recycle Bin.
     ///
-    /// 呼び出し側（UI）はこれが偽の項目を**ごみ箱送りの対象から外す**。外さずに投げても
-    /// [`AppError::UntrashableName`] で止まるだけで恒久削除には化けないが、それだと選択に
-    /// 1 件混ざっただけで残り全部が消せなくなる。
+    /// The caller (UI) **excludes items for which this is false from the targets of the move to the
+    /// Recycle Bin**. If they were thrown in without excluding, it would only stop with
+    /// [`AppError::UntrashableName`] and would not turn into a permanent deletion, but then a single
+    /// such item mixed into the selection would make all the rest undeletable.
     fn can_move_to_trash(&self, _path: &Path) -> bool {
         true
     }
 
-    /// ごみ箱を経由しない恒久削除（#862）。引数の意味は
-    /// [`delete_items`](Self::delete_items) と同じ。
+    /// Permanent deletion that does not go through the Recycle Bin (#862). The meaning of the
+    /// arguments is the same as [`delete_items`](Self::delete_items).
     ///
-    /// 復元手段が残らないため [`TrashedItem`] は返さない。戻り値が `()` であること自体が
-    /// 「この削除は Undo 対象外」を表す。
+    /// No means of restoring remains, so no [`TrashedItem`] is returned. The return value being `()`
+    /// itself represents "this deletion is excluded from Undo".
     ///
-    /// 既定実装は [`supports_permanent_delete`](Self::supports_permanent_delete) を宣言済みの
-    /// FS についてのみ `delete_items` へ委譲する（それらは通常の削除が元から恒久削除のため）。
-    /// 未宣言の FS では未対応エラーを返し、ごみ箱送りを恒久削除として通してしまうことを防ぐ。
-    /// `LocalFileSystem` は `FOF_ALLOWUNDO` を外すためこれを override する。
+    /// The default implementation delegates to `delete_items` only for FSs that have declared
+    /// [`supports_permanent_delete`](Self::supports_permanent_delete) (because for them the ordinary
+    /// deletion is already permanent). For FSs that have not declared it, it returns an unsupported
+    /// error, which prevents a move to the Recycle Bin from being passed off as a permanent deletion.
+    /// `LocalFileSystem` overrides this because it removes `FOF_ALLOWUNDO`.
     fn delete_items_permanently(
         &self,
         paths: &[PathBuf],
@@ -3144,18 +3450,20 @@ pub trait WritableFileSystem: Send + Sync {
             .map(|_| ())
     }
 
-    /// [`delete_items_permanently`](Self::delete_items_permanently) の「失敗しても実績を返す」版
-    /// （#1764）。意味は [`delete_items_partial`](Self::delete_items_partial) と同じ。
+    /// The "return results even on failure" version of
+    /// [`delete_items_permanently`](Self::delete_items_permanently) (#1764). The meaning is the same
+    /// as [`delete_items_partial`](Self::delete_items_partial).
     ///
-    /// 恒久削除は復元の材料を持たない（ごみ箱内パスが生まれない）ので、
-    /// [`DeleteOutcome::trashed`] は常に空——返る意味があるのは
-    /// [`DeleteOutcome::deleted_any`] だけ。それでも返す価値があるのは、**戻せない形で
-    /// 実体が失われたこと自体を履歴へ載せる**ため（#1758 / #541 の柱）。
+    /// A permanent deletion has no material for restoring (no path inside the Recycle Bin is born), so
+    /// [`DeleteOutcome::trashed`] is always empty — only [`DeleteOutcome::deleted_any`] is meaningful
+    /// to return. It is still worth returning, in order to **put on the history the very fact that
+    /// substance was lost in an unrestorable form** (a pillar of #1758 / #541).
     ///
-    /// 既定は [`delete_items_permanently`](Self::delete_items_permanently) への委譲
-    /// （成功＝全件・失敗＝実績なし）。**`delete_items_partial` へ委譲してはいけない**——
-    /// `LocalFileSystem` のように恒久削除だけを別実装で持つ FS では、それだとごみ箱送りに
-    /// 化ける。部分成功を返せる FS は**両方**を override すること。
+    /// The default delegates to [`delete_items_permanently`](Self::delete_items_permanently) (success
+    /// = all, failure = no results). **It must not delegate to `delete_items_partial`** — on an FS
+    /// like `LocalFileSystem` that has a separate implementation for permanent deletion only, that
+    /// would turn into a move to the Recycle Bin. An FS that can return a partial success must
+    /// override **both**.
     fn delete_items_permanently_partial(
         &self,
         paths: &[PathBuf],
@@ -3171,7 +3479,8 @@ pub trait WritableFileSystem: Send + Sync {
             progress_callback,
             cancellation_token,
         ) {
-            // 復元の材料は無いので `trashed` は空のまま。同一性と実変更の印だけを返す。
+            // There is no material for restoring, so `trashed` stays empty. Only the identity and the
+            // mark of a real change are returned.
             Ok(()) => (
                 DeleteOutcome::without_material(paths, Vec::new(), false, &Ok(())),
                 Ok(()),
@@ -3180,41 +3489,49 @@ pub trait WritableFileSystem: Send + Sync {
         }
     }
 
-    /// 確認と UAC を**出さずに**恒久削除する（#2368）。権限が足りなければ昇格を提案せず
-    /// 失敗する。[`rename_without_elevation`](Self::rename_without_elevation) と対。
+    /// Permanently deletes **without** showing a confirmation or UAC (#2368). If the permission is
+    /// insufficient, it fails without offering elevation. The counterpart of
+    /// [`rename_without_elevation`](Self::rename_without_elevation).
     ///
-    /// 用途はリンク置き換えの退避の削除と巻き戻しのリンク撤去
-    /// （`job_manager::jobs::replace_existing_with_link`）。リンクの作成は直接 API で昇格
-    /// できないので、削除だけ昇格させても利用者が承認する意味が無い。
+    /// It is for deleting the set-aside of a link replacement and removing the link on rollback
+    /// (`job_manager::jobs::replace_existing_with_link`). Creating a link cannot be elevated through
+    /// the direct API, so there is no point in the user approving an elevation for the deletion alone.
     ///
-    /// 既定は [`delete_items_permanently`](Self::delete_items_permanently)（owner・進捗・
-    /// キャンセルなし）への委譲。昇格の UI を出すローカル FS だけが override する。
+    /// The default delegates to [`delete_items_permanently`](Self::delete_items_permanently) (without
+    /// owner, progress, or cancellation). Only the local FS, which shows the elevation UI, overrides
+    /// it.
     fn delete_permanently_without_elevation(&self, paths: &[PathBuf]) -> Result<(), AppError> {
         self.delete_items_permanently(paths, None, None, None, None)
     }
 
     /// batch copy
     ///
-    /// `owner` はネイティブ操作（Win32 `IFileOperation` 等）へ渡す親ウィンドウハンドル。
-    /// `conflict` はコピー先に同名ファイルが存在したときの上書き確認を委譲する先（クラウド FS で
-    /// 使用。ネイティブ FS は自前の競合 UI を持つため無視してよい）。ジョブ側で 1 つ生成した
-    /// `ConflictResolver` を注入することで、「すべて上書き/スキップ」状態をジョブ横断で共有する。
+    /// `owner` is the parent window handle passed to native operations (Win32 `IFileOperation` etc.).
+    /// `conflict` is where to delegate the overwrite confirmation when a file with the same name
+    /// exists at the copy destination (used on cloud FSs; a native FS has its own conflict UI and may
+    /// ignore it). By injecting the one `ConflictResolver` created on the job side, the "overwrite
+    /// all / skip all" state is shared across the job.
     ///
-    /// `names` は `srcs` と同順の表示名。意味は [`delete_items`](Self::delete_items) と同じ（#467）。
+    /// `names` are the display names in the same order as `srcs`. The meaning is the same as
+    /// [`delete_items`](Self::delete_items) (#467).
     ///
-    /// `dest_names` は `srcs` と同順の**宛先で名乗る名前**（#1479）。`None`（列ごと / 要素ごとの
-    /// どちらでも）なら出所の名前のまま置く＝従来の挙動。集中複写 / 集中移動
-    /// （[`TransferPlacement::Flatten`]）だけがここを埋める。各要素は
-    /// [`is_generatable_name`](crate::domain::file_name::is_generatable_name) を満たすことが
-    /// 保証されている（[`TransferSource::with_flattened_name`] が落とす）ので、**受け取った側で
-    /// 名前を検証し直す必要はない**。
+    /// `dest_names` are the **names taken at the destination**, in the same order as `srcs` (#1479).
+    /// If `None` (whether the whole list or an element), it is placed under the source's name = the
+    /// conventional behavior. Only flatten copy / flatten move ([`TransferPlacement::Flatten`]) fills
+    /// it. Each element is guaranteed to satisfy
+    /// [`is_generatable_name`](crate::domain::file_name::is_generatable_name)
+    /// ([`TransferSource::with_flattened_name`] drops those that do not), so **the receiving side
+    /// need not validate the name again**.
     ///
-    /// **改名して置くのはトップレベル項目だけ**。フォルダーを渡したときに中身の名前は変わらない。
+    /// **Only top-level items are placed under a new name.** When a folder is passed, the names of its
+    /// contents do not change.
     ///
-    /// コピーしたトップレベル項目ごとに実宛先と上書き有無（[`TransferDest`]）を返す。Undo 基盤が
-    /// この結果から逆操作（宛先の削除）を構築する（#560）。競合（同名宛先）は OS のネイティブ確認
-    /// （置換/スキップ/比較）とフォルダーマージに委ねる（Explorer 準拠, #576）。実宛先を捕捉できない
-    /// FS（クラウド等）は空 `Vec` を返し、呼び出し側はそのコピーを非可逆（Undo 対象外）として扱う。
+    /// Returns the real destination and whether it was overwritten ([`TransferDest`]) for each copied
+    /// top-level item. The Undo foundation builds the reverse operation (deleting the destination)
+    /// from this result (#560). Conflicts (a destination with the same name) are left to the OS's
+    /// native confirmation (replace / skip / compare) and folder merge (following Explorer, #576). An
+    /// FS that cannot capture the real destination (clouds etc.) returns an empty `Vec`, and the
+    /// caller treats that copy as irreversible (excluded from Undo).
     #[allow(clippy::too_many_arguments)]
     fn copy_items(
         &self,
@@ -3230,7 +3547,7 @@ pub trait WritableFileSystem: Send + Sync {
 
     /// batch move
     ///
-    /// 引数・戻り値の意味は [`copy_items`](Self::copy_items) と同じ。
+    /// The meaning of the arguments and return value is the same as [`copy_items`](Self::copy_items).
     #[allow(clippy::too_many_arguments)]
     fn move_items(
         &self,
@@ -3244,25 +3561,28 @@ pub trait WritableFileSystem: Send + Sync {
         cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<Vec<TransferDest>, AppError>;
 
-    /// [`copy_items`](Self::copy_items) の「**失敗しても実績を返す**」版（#1720）。
+    /// The "**return results even on failure**" version of [`copy_items`](Self::copy_items) (#1720).
     ///
-    /// 転送は 1 回で全項目を扱うため、**エラーで終わっても一部は転送済み**でありうる
-    /// （シェルは 1 件でも積めれば `PerformOperations()` が成功し、積めなかった項目だけが
-    /// 取りこぼしとして返る）。`Result` は成功と実績を同じ枠に載せているので、`Err` にすると
-    /// 転送済み項目の [`TransferDest`] がジョブ層へ届かない——履歴に何も載らず、直後の Undo が
-    /// **一つ前の無関係な操作**を取り消す（#544 が FS 跨ぎ経路で
-    /// `cross_fs_copy_items` の `(outcomes, result)` を返しているのと同じ理由）。
+    /// A transfer handles all items at once, so **even if it ends with an error, some may have already
+    /// been transferred** (the shell's `PerformOperations()` succeeds if even one item could be
+    /// queued, and only the items that could not be queued are returned as missed). `Result` puts
+    /// success and results in the same slot, so making it an `Err` keeps the [`TransferDest`] of the
+    /// transferred items from reaching the job layer — nothing is recorded in the history, and the
+    /// Undo right after cancels **the previous, unrelated operation** (the same reason that #544
+    /// returns the `(outcomes, result)` of `cross_fs_copy_items` on the cross-FS route).
     ///
-    /// 既定は [`copy_items`](Self::copy_items) への委譲（失敗＝実績なし）。**部分成功を返せる FS
-    /// だけが override する**。ジョブ層はこちらを呼ぶこと。
+    /// The default delegates to [`copy_items`](Self::copy_items) (failure = no results). **Only an FS
+    /// that can return a partial success overrides it.** The job layer calls this.
     ///
-    /// 戻り値が [`NativeCopyOutcome`] なのは、Undo 用の実宛先とは**別に**、この転送が再現した
-    /// フォルダーの更新日時をジョブ層へ渡すため（#1854）。`copy_items` のほうは変えていない
-    /// ——階層を再現する FS はここを override するので、両方に同じ欄を足す必要が無い。
+    /// The return value is [`NativeCopyOutcome`] so that, **separately** from the real destinations
+    /// for Undo, the modification times of the folders this transfer reproduced are handed to the job
+    /// layer (#1854). `copy_items` is not changed — an FS that reproduces the hierarchy overrides this
+    /// one, so the same field need not be added to both.
     ///
-    /// `collect_verify_pairs` が `true` のときだけ、ファイル単位の着地
-    /// （[`NativeCopyOutcome::verify_pairs`]）を組む（#1387）。組むには捕捉した全件の帰属計算が
-    /// 要るので、検証しない転送には払わせない。
+    /// Only when `collect_verify_pairs` is `true` are the per-file landings
+    /// ([`NativeCopyOutcome::verify_pairs`]) built (#1387). Building them needs the attribution
+    /// computation of all captured items, so a transfer that does not verify is not made to pay for
+    /// it.
     #[allow(clippy::too_many_arguments)]
     fn copy_items_partial(
         &self,
@@ -3289,13 +3609,13 @@ pub trait WritableFileSystem: Send + Sync {
         (NativeCopyOutcome::from_dests(dests), result)
     }
 
-    /// [`move_items`](Self::move_items) の「失敗しても実績を返す」版（#1720）。
-    /// 意味は [`copy_items_partial`](Self::copy_items_partial) と同じ。
+    /// The "return results even on failure" version of [`move_items`](Self::move_items) (#1720). The
+    /// meaning is the same as [`copy_items_partial`](Self::copy_items_partial).
     ///
-    /// **戻り値が [`NativeCopyOutcome`] になったのは #1904 から。** それまでは
-    /// `Vec<TransferDest>` で、理由は「[`reproduced_dir_times`] が移動では常に空だから」
-    /// だった。運ばれなかった項目（[`unfinished`]）は移動でも同じだけ意味を持つので、
-    /// 空の欄 1 つを避けるために型を分けておく理由が無くなった。
+    /// **The return value became [`NativeCopyOutcome`] from #1904.** Until then it was
+    /// `Vec<TransferDest>`, for the reason that "[`reproduced_dir_times`] is always empty for a move".
+    /// The items that were not carried ([`unfinished`]) have the same meaning for a move, so there was
+    /// no longer a reason to keep the types separate just to avoid one empty field.
     ///
     /// [`reproduced_dir_times`]: NativeCopyOutcome::reproduced_dir_times
     /// [`unfinished`]: NativeCopyOutcome::unfinished
@@ -3324,29 +3644,34 @@ pub trait WritableFileSystem: Send + Sync {
         (NativeCopyOutcome::from_dests(dests), result)
     }
 
-    /// 転送し終えた宛先のアクセス権を `action` に従って調整する（#1583）。
+    /// Adjusts the access rights of destinations that have finished transferring, according to
+    /// `action` (#1583).
     ///
-    /// **既定はアクセス権を持たない FS の答え**——何もせず空のスナップショットを返す。ローカル
-    /// FS だけが override する。呼び出し側（ジョブ層）は FS の種類を判定しない。
+    /// **The default is the answer for an FS that has no access rights** — it does nothing and returns
+    /// an empty snapshot. Only the local FS overrides it. The caller (the job layer) does not decide
+    /// the kind of FS.
     ///
-    /// 対象は `dests`（この転送で実際に作られた / 動いたトップレベル項目）だけで、**配下へは
-    /// 降りない**。継承 ACE の伝播は OS が行い、閉じたい事故——コピーで継承の遮断が外れる /
-    /// 移動で移動先の権限が付いてこない——はどちらもトップレベルの遮断と明示 ACE で決まる。
-    /// 配下まで書き換えようとすると、フォルダーマージでスキップされた既存項目や「両方残す」で
-    /// 改名された項目を相対パスで引き当ててしまい、**この操作が触っていないファイルの権限を
-    /// 書き換える**——[`TransferDest`] が捕捉できるのはトップレベルぶんだけなので、対を数えて
-    /// 除外することができない。
+    /// The targets are only `dests` (the top-level items actually created / moved by this transfer),
+    /// and it **does not descend underneath**. Propagation of inherited ACEs is done by the OS, and
+    /// the accidents to be closed — the inheritance block coming off on a copy / the destination's
+    /// permissions not coming along on a move — are both decided by the top-level block and the
+    /// explicit ACE. If it tried to rewrite underneath too, it would match, by relative path, existing
+    /// items skipped in a folder merge and items renamed by "Keep both", and **rewrite the permissions
+    /// of files this operation did not touch** — [`TransferDest`] can capture only the top-level
+    /// portion, so the pairs cannot be counted and excluded.
     ///
-    /// [`TransferDest::overwrote`] が立った項目は**対象外**。既存オブジェクトを上書きした側で、
-    /// そこに元からあった権限を利用者の指示なく書き換えることになるため。
+    /// Items with [`TransferDest::overwrote`] set are **excluded**. They are on the side that
+    /// overwrote an existing object, and would have the permissions that were originally there
+    /// rewritten without the user's instruction.
     ///
-    /// 第 1 要素は書き換えた項目の**調整前**のアクセス権。移動の Undo が
-    /// [`AclAction::Restore`](crate::domain::acl::AclAction::Restore) で書き戻すのに使う。
-    /// コピーは Undo で宛先ごと消えるので呼び出し側が捨ててよい。
+    /// The first element is the access rights of the rewritten items **before adjustment**. Used by
+    /// the Undo of a move to write them back with
+    /// [`AclAction::Restore`](crate::domain::acl::AclAction::Restore). A copy disappears together with
+    /// its destination on Undo, so the caller may discard it.
     ///
-    /// **失敗しても、そこまでに書き換えたぶんのスナップショットを返す**（#1720 と同じ形）。
-    /// `Result` へ畳むと、途中で失敗した調整の「もう書き換えてしまった項目」が呼び出し側へ
-    /// 届かず、Undo が戻せなくなる。
+    /// **Even on failure, it returns the snapshot of what was rewritten up to that point** (the same
+    /// form as #1720). If folded into `Result`, "the items already rewritten" of an adjustment that
+    /// failed partway would not reach the caller, and Undo could not restore them.
     fn adjust_transfer_acl(
         &self,
         dests: &[TransferDest],
@@ -3356,25 +3681,28 @@ pub trait WritableFileSystem: Send + Sync {
         (Vec::new(), Ok(()))
     }
 
-    /// 空のディレクトリを 1 つ消す（#2029）。**空でなければ必ず `Err`**。
+    /// Removes one empty directory (#2029). **Always `Err` if it is not empty.**
     ///
-    /// 子を消す実装は禁止（`remove_dir_all` 相当を書いてはならない）。「空か」を先に列挙して
-    /// 確かめてから再帰削除を呼ぶ形も禁止——確認と削除の間に競争が入り、列挙が返さなかった子・
-    /// 方針どおりスキップした子・運べなかった子が残っていても消えてしまう。成立するのは
-    /// 削除そのものが空でないと失敗する原語（ローカルの `remove_dir`、SFTP の `RMDIR`、FTP の
-    /// `RMD`、Box の非再帰 `DELETE /folders/{id}`）か、削除が子に一切触れない構造（S3 の
-    /// マーカーキー）だけ。
+    /// An implementation that deletes children is forbidden (do not write the equivalent of
+    /// `remove_dir_all`). The form of enumerating first to confirm "is it empty?" and then calling a
+    /// recursive deletion is also forbidden — a race enters between the check and the deletion, and
+    /// even if there remain children the enumeration did not return, children skipped according to
+    /// policy, or children that could not be carried, they would be deleted. The only things that hold
+    /// are a primitive whose deletion itself fails unless the directory is empty (local `remove_dir`,
+    /// SFTP's `RMDIR`, FTP's `RMD`, Box's non-recursive `DELETE /folders/{id}`) or a structure where
+    /// the deletion never touches children (S3's marker key).
     ///
-    /// **既定は「持たない」＝何もしない。** 消せないことは失うことではない（#2029）。再帰削除
-    /// しか持たない FS は override しない。対応 FS の一覧はここには書かない
-    /// （`docs/dev/development/filesystem_requirements.md` が持つ。#1862 と同じ理由）。
+    /// **The default is "does not have it" = does nothing.** Not being able to remove is not losing
+    /// anything (#2029). An FS that has only recursive deletion does not override it. The list of
+    /// supporting FSs is not written here (`docs/dev/development/filesystem_requirements.md` holds it;
+    /// the same reason as #1862).
     ///
-    /// 用途: 降下集約（#1984）の移動が運び終えたあとに開いた出所フォルダーを深い順に消す
-    /// （`job_manager::flatten_descend::remove_emptied_sources`）。#1439（サブフォルダー内容の
-    /// 引き上げ）も同じ原語に乗る。
+    /// Use: after a move by descent aggregation (#1984) has finished carrying, remove the emptied
+    /// source folders in order from the deepest (`job_manager::flatten_descend::remove_emptied_sources`).
+    /// #1439 (lifting the contents of subfolders) also rides on the same primitive.
     ///
-    /// reparse point（ジャンクション / シンボリックリンク）はリンク先が空でなくても消えてしまう
-    /// ので、**リンクを持つ FS はリンクに対して `Err` を返すこと**。
+    /// A reparse point (junction / symbolic link) would be removed even if its target is not empty, so
+    /// **an FS that has links must return `Err` for a link**.
     fn remove_empty_dir(&self, path: &Path) -> Result<EmptyDirRemoval, AppError> {
         let _ = path;
         Ok(EmptyDirRemoval::Unsupported)
@@ -3382,21 +3710,24 @@ pub trait WritableFileSystem: Send + Sync {
 
     /// duplicate item
     ///
-    /// `dest_dir` は複製を配置するフォルダー。階層パスの FS は `src.parent()` から
-    /// 導出できるが、Google Drive はフラットな `gdrive://{id}` パスを使い `src.parent()`
-    /// が意味を持たないため、複製先フォルダーを明示的に渡す必要がある。
+    /// `dest_dir` is the folder where the duplicate is placed. A hierarchical-path FS can derive it
+    /// from `src.parent()`, but Google Drive uses flat `gdrive://{id}` paths for which `src.parent()`
+    /// has no meaning, so the destination folder has to be passed explicitly.
     ///
-    /// `cancellation_token` は中止の旗（#2066）。ローカルはシェル転送の
-    /// `IFileOperationProgressSink` で見るので**項目 1 件の内部**で止まる。子を 1 つずつ運ぶ
-    /// FS（REST クラウド／S3）は子の間で見る。1 往復で終わる FS（接続型・WebDAV）は見ない
-    /// ——止める手段が無い。**サーバー側で運ぶ FS（Graph）も見ない**——旗で監視を打ち切っても
-    /// コピーは向こうで進み、「中止」と言った後に宛先が現れて実績にも載らない。止められない
-    /// ものを中止と言わない。呼び出し側（`DuplicateJob`）は項目の間でも自分で旗を見る。
+    /// `cancellation_token` is the flag for aborting (#2066). Local looks at it in the shell
+    /// transfer's `IFileOperationProgressSink`, so it stops **inside a single item**. An FS that
+    /// carries children one by one (REST clouds / S3) looks between children. An FS that finishes in
+    /// one round trip (connection FSs, WebDAV) does not look — there is no means of stopping. **An FS
+    /// that carries on the server side (Graph) does not look either** — even if monitoring is cut off
+    /// with the flag, the copy proceeds over there, and after saying "aborted" the destination appears
+    /// and is not in the results either. Do not say aborted about something that cannot be stopped.
+    /// The caller (`DuplicateJob`) also looks at the flag itself between items.
     ///
-    /// 戻り値の `.0` は**この呼び出しが宛先に作った項目**の FS 境界形のパス（フラット ID の FS
-    /// は実 id を含む形）。成功なら生成物（`Ok` のとき必ず `Some`）で、中止・失敗なら途中まで
-    /// 作られた部分生成物、何も作っていなければ `None`。**呼ぶ前から在った項目を返してはならない**
-    /// （Undo がそれをごみ箱へ送る）。`.1` は従来どおりの結果（PR#2067 レビュー P1）。
+    /// The `.0` of the return value is the FS-boundary-form path of **the item this call created at
+    /// the destination** (for a flat-ID FS, a form that includes the real id). On success it is the
+    /// product (always `Some` when `Ok`), on abort or failure the partial product created so far, and
+    /// `None` if nothing was created. **It must not return an item that existed before the call**
+    /// (Undo would send it to the Recycle Bin). `.1` is the result as before (PR#2067 review P1).
     fn duplicate_item(
         &self,
         src: &Path,
@@ -3408,9 +3739,9 @@ pub trait WritableFileSystem: Send + Sync {
 
     /// Update timestamps of a file or directory
     ///
-    /// リンク（Windows のリパースポイント等）を持つ FS では、リンク自体の日時を変更し、
-    /// リンク先の実体には触れないこと（#1402）。読み取り側の
-    /// [`read_timestamps`](Self::read_timestamps) と対象を揃える必要がある。
+    /// On an FS that has links (Windows reparse points etc.), change the timestamps of the link itself
+    /// and do not touch the substance of the link target (#1402). The target must be aligned with the
+    /// reading side, [`read_timestamps`](Self::read_timestamps).
     fn update_timestamps(
         &self,
         path: &Path,
@@ -3422,18 +3753,21 @@ pub trait WritableFileSystem: Send + Sync {
 
     /// Set file attributes
     ///
-    /// **`attributes` は全ビットの絶対値**として扱われる。ローカル FS では圧縮 `C` / 暗号化 `E` の
-    /// 差分で実処理（解凍・復号を含む）が走るので、`C` / `E` を落とした値を渡すと黙って解凍・復号
-    /// する（#1464）。一覧や記録の値から書くなら、変えるビットだけを指定できる
-    /// [`set_attributes_masked`](Self::set_attributes_masked) を使う。
+    /// **`attributes` is treated as the absolute value of all bits.** On the local FS, a difference in
+    /// compression `C` / encryption `E` triggers real processing (including decompression and
+    /// decryption), so passing a value with `C` / `E` dropped silently decompresses / decrypts
+    /// (#1464). When writing from a value in the list or a record, use
+    /// [`set_attributes_masked`](Self::set_attributes_masked), which can specify only the bits to
+    /// change.
     fn set_attributes(&self, path: &Path, attributes: u32) -> Result<(), AppError>;
 
-    /// `mask` に立っているビットだけを `attributes` の値にし、それ以外のビットは呼んだ時点の
-    /// 実際の属性を保つ。一覧や Undo 記録の値が古くても、操作が触らなかった属性
-    /// （圧縮・暗号化など、変えると実処理が走るもの）を書き換えないため（#1464）。
+    /// Makes only the bits set in `mask` take the value of `attributes`, and keeps the actual
+    /// attributes at the time of the call for the other bits. So that even if the value in the list or
+    /// the Undo record is stale, attributes the operation did not touch (compression, encryption, and
+    /// others that trigger real processing when changed) are not rewritten (#1464).
     ///
-    /// 既定は [`set_attributes`](Self::set_attributes) へ委ねる。属性ビットを持たない FS は
-    /// 今までどおり。
+    /// The default defers to [`set_attributes`](Self::set_attributes). An FS that has no attribute
+    /// bits is as before.
     fn set_attributes_masked(
         &self,
         path: &Path,
@@ -3444,52 +3778,55 @@ pub trait WritableFileSystem: Send + Sync {
         self.set_attributes(path, attributes)
     }
 
-    /// この FS がタイムスタンプ変更をどこまで受け付けるか（#939）。
+    /// How far this FS accepts timestamp changes (#939).
     ///
-    /// 既定は [`TimestampSupport::None`]（非対応）。一括タイムスタンプ変更ダイアログの
-    /// フィールド活性制御に使う。
+    /// The default is [`TimestampSupport::None`] (unsupported). Used to control which fields are
+    /// enabled in the bulk timestamp change dialog.
     ///
-    /// **ここに FS 名を並べない**（#1862）。宣言を持つのは各実装で、文書側の一覧は
-    /// `docs/dev/specs/ui/dialogs/properties.md` の §4.3 の表だけにしてある——散らした
-    /// 写しは #1828（SFTP / FTP）・#1847（Box）で 2 回続けて取り残され、利用者向けの
-    /// 文書は実装と逆のことを書いていた。表と宣言の一致は
-    /// `tests/timestamp_support_doc_test.rs` が測る。
+    /// **Do not list FS names here** (#1862). The declaration is held by each implementation, and the
+    /// only list on the document side is the table in §4.3 of
+    /// `docs/dev/specs/ui/dialogs/properties.md` — scattered copies were left behind twice in a row,
+    /// in #1828 (SFTP / FTP) and #1847 (Box), and the user-facing document said the opposite of the
+    /// implementation. The agreement between the table and the declarations is measured by
+    /// `tests/timestamp_support_doc_test.rs`.
     fn timestamp_change_support(&self) -> TimestampSupport {
         TimestampSupport::None
     }
 
-    /// この FS が属性（読み取り専用/隠し/システム/アーカイブ）の変更を受け付けるか（#939）。
+    /// Whether this FS accepts changes to attributes (read-only / hidden / system / archive) (#939).
     ///
-    /// 既定 `false`。ローカル FS のみ `true`。クラウド/アーカイブは属性ビットを持たないため非対応。
+    /// The default is `false`. Only the local FS is `true`. Clouds / archives have no attribute bits,
+    /// so they are unsupported.
     fn supports_attribute_change(&self) -> bool {
         false
     }
 
-    /// この FS が `Zone.Identifier`（Mark of the Web）の除去を受け付けるか（#1373）。
+    /// Whether this FS accepts removing `Zone.Identifier` (Mark of the Web) (#1373).
     ///
-    /// 既定 `false`。**ここに FS 名を並べない**（[`timestamp_change_support`](Self::timestamp_change_support)
-    /// の doc と同じ規約）。
+    /// The default is `false`. **Do not list FS names here** (the same convention as the doc of
+    /// [`timestamp_change_support`](Self::timestamp_change_support)).
     fn supports_zone_identifier_removal(&self) -> bool {
         false
     }
 
-    /// `path` の `Zone.Identifier` ストリームを削除する（#1373）。消したら `Ok(true)`、
-    /// 元から無ければ `Ok(false)`。既定は非対応。
+    /// Deletes the `Zone.Identifier` stream of `path` (#1373). `Ok(true)` if removed, `Ok(false)` if
+    /// there was none to begin with. The default is unsupported.
     fn remove_zone_identifier(&self, _path: &Path) -> Result<bool, AppError> {
         Err(AppError::Unsupported)
     }
 
-    /// リンク（シンボリックリンク / ハードリンク / ジャンクション）を作れるか（#1342）。
-    /// 既定は偽。真を返す FS は [`create_link`](Self::create_link) を実装する。
+    /// Whether links (symbolic links / hard links / junctions) can be created (#1342). The default is
+    /// false. An FS that returns true implements [`create_link`](Self::create_link).
     fn supports_link_creation(&self) -> bool {
         false
     }
 
-    /// `dest_dir` 直下に `name` という名前で `target` を指すリンクを作り、**実際に作った場所**を
-    /// 返す（`create_dir` と同じ規約: 呼び出し側は合成した `{dest_dir}/{name}` ではなく戻り値を
-    /// 使う）。`target` は絶対パス。`LinkKind::Symbolic { relative: true }` のときは実装側が
-    /// 相対形へ変換して保存する（変換できない＝別ドライブ等なら絶対のまま）。既定は
-    /// `ErrorKind::Unsupported` の `AppError::Io`。
+    /// Creates a link named `name` directly under `dest_dir` that points to `target`, and returns
+    /// **the place actually created** (the same convention as `create_dir`: the caller uses the return
+    /// value, not the synthesized `{dest_dir}/{name}`). `target` is an absolute path. For
+    /// `LinkKind::Symbolic { relative: true }` the implementation converts it to a relative form and
+    /// stores it (if it cannot be converted = a different drive etc., it stays absolute). The default
+    /// is an `AppError::Io` of `ErrorKind::Unsupported`.
     fn create_link(
         &self,
         _dest_dir: &Path,
@@ -3503,13 +3840,14 @@ pub trait WritableFileSystem: Send + Sync {
         )))
     }
 
-    /// 指定パスの 3 種タイムスタンプを読み取る（#939）。
+    /// Reads the three kinds of timestamps of the given path (#939).
     ///
-    /// ダイアログの初期値表示と Undo の旧値捕捉に使う。`FileItem` が持たない作成/アクセス日時を
-    /// 得る唯一の経路。既定は [`AppError::Unsupported`]。ローカル FS のみ実装し、
-    /// [`timestamp_change_support`](Self::timestamp_change_support) が `None` 以外を返す FS は
-    /// 該当種別を `Some` で返すべき。リンクを持つ FS では
-    /// [`update_timestamps`](Self::update_timestamps) と同じくリンク自体の日時を返す（#1402）。
+    /// Used for showing the initial values of the dialog and for capturing old values for Undo. The
+    /// only route to obtain the created / accessed times that `FileItem` does not have. The default is
+    /// [`AppError::Unsupported`]. Only the local FS implements it, and an FS for which
+    /// [`timestamp_change_support`](Self::timestamp_change_support) returns something other than
+    /// `None` should return the corresponding kinds as `Some`. On an FS that has links, it returns the
+    /// timestamps of the link itself, as [`update_timestamps`](Self::update_timestamps) does (#1402).
     fn read_timestamps(&self, _path: &Path) -> Result<FileTimestamps, AppError> {
         Err(AppError::Unsupported)
     }
@@ -3534,12 +3872,14 @@ pub trait WritableFileSystem: Send + Sync {
         )))
     }
 
-    /// 既存ファイルの中身を置き換える書き込み口（#1369）。作らない・属性を変えない。
+    /// A write entry that replaces the contents of an existing file (#1369). It does not create and
+    /// does not change attributes.
     ///
-    /// ローカルの [`open_write`](Self::open_write) は `File::create`（CREATE_ALWAYS）で、隠し属性の
-    /// ファイルにはアクセス拒否で失敗し、成功しても既存の属性をクリアする。テキストの文字コード
-    /// 変換のように「同じファイルの中身だけ」を書き換える用途はこちらを使う。既定は
-    /// `open_write` と同じ（属性を保つ保証が要る FS は上書きする）。
+    /// Local [`open_write`](Self::open_write) is `File::create` (CREATE_ALWAYS), which fails with
+    /// access denied on a file with the hidden attribute, and even when it succeeds clears the
+    /// existing attributes. Uses that rewrite "only the contents of the same file", such as text
+    /// encoding conversion, use this. The default is the same as `open_write` (an FS that needs a
+    /// guarantee of keeping attributes overrides it).
     fn open_overwrite_existing(
         &self,
         path: &Path,
@@ -3547,58 +3887,66 @@ pub trait WritableFileSystem: Send + Sync {
         self.open_write(path, None, None, None)
     }
 
-    /// 一連の書き込み（転送ジョブ 1 回ぶん）を始める（#1477）。`commit_write_batch` と**必ず対で**呼ぶ。
-    /// 入れ子にしてよい（実装は深さを数え、最外の commit で確定する）。
-    /// 既定は何もしない。全体を書き直す形式（書庫）だけが、間の書き込みを仮置きして commit でまとめて確定する。
-    /// `Err` を返したら、呼び出し側はこの一連の書き込みを始めない（commit も呼ばない）。
+    /// Starts a series of writes (one transfer job's worth) (#1477). **Always call it as a pair** with
+    /// `commit_write_batch`. It may be nested (the implementation counts the depth and finalizes at
+    /// the outermost commit). The default does nothing. Only formats that rewrite the whole (archives)
+    /// hold the writes in between provisionally and finalize them together at commit. If it returns
+    /// `Err`, the caller does not start this series of writes (and does not call commit either).
     fn begin_write_batch(&self) -> Result<(), AppError> {
         Ok(())
     }
 
-    /// [`begin_write_batch`](Self::begin_write_batch) 以降の書き込みを確定する（#1477）。`Err` なら**仮置きした書き込みは
-    /// 1 件も確定していない**のが契約（呼び出し側は、その間に成功したと報告していた項目を失敗へ戻す）。
-    /// キャンセル・途中失敗で一連の書き込みを打ち切ったときも呼ぶ（書き終えた分は確定する。自動ロールバックしない方針）。
+    /// Finalizes the writes since [`begin_write_batch`](Self::begin_write_batch) (#1477). On `Err`, the
+    /// contract is that **not one provisional write has been finalized** (the caller turns the items
+    /// it had reported as successful in the meantime back into failures). It is also called when the
+    /// series of writes is cut off by cancellation or a failure partway (what was finished writing is
+    /// finalized; the policy is no automatic rollback).
     fn commit_write_batch(&self) -> Result<(), AppError> {
         Ok(())
     }
 }
 
-/// 暗号化された書庫の鍵を、展開の途中で調達する先（#1397）。
+/// Where to procure the key of an encrypted archive during extraction (#1397).
 ///
-/// 実装は「預かっている鍵を返す」と「利用者へ尋ねる」の両方を担う。展開側（infrastructure）は
-/// **鍵をどこから得ているかを知らない**——覚えている値なのか、いま入力された値なのかで
-/// 展開の手順は変わらないため。
+/// The implementation takes on both "returns the key it holds" and "asks the user". The extracting
+/// side (infrastructure) **does not know where the key comes from** — because the extraction
+/// procedure does not change whether it is a remembered value or a value just entered.
 ///
-/// この型を渡された経路だけがプロンプトを出せる。**渡さない経路（provider の `read_entry` 等）は
-/// 尋ねずに失敗する**のが分担で、理由は
-/// [`ArchivePassword`](crate::application::archive_password::ArchivePassword) の説明にある。
+/// Only a route that is handed this type can show a prompt. The division of labor is that **a route
+/// not handed it (the provider's `read_entry` etc.) fails without asking**, for the reason described
+/// in [`ArchivePassword`](crate::application::archive_password::ArchivePassword).
 pub trait ArchivePasswordSource: Send + Sync {
-    /// `archive_path` を開くのに使う鍵。`None` なら調達できなかった（利用者がキャンセルした）。
+    /// The key used to open `archive_path`. `None` means it could not be procured (the user
+    /// canceled).
     ///
-    /// `retry` は**直前に返した鍵が拒否された**ことを表す。真のときは覚えている値をそのまま
-    /// 返してはいけない（同じ値で無限に往復する）。
+    /// `retry` represents that **the key returned just before was rejected**. When true, the
+    /// remembered value must not be returned as it is (it would go back and forth forever with the
+    /// same value).
     fn password(&self, archive_path: &Path, retry: bool) -> Option<String>;
 
-    /// `password` が実際に通ったことを伝える。
+    /// Reports that `password` actually passed.
     ///
-    /// **覚えてよい値が確定するのはここだけ。** 入力された時点で覚えると、打ち間違いが
-    /// そのまま次の一覧・プレビューへ引き継がれ、その書庫が開けないままになる。
+    /// **This is the only place where a value that may be remembered is settled.** If it were
+    /// remembered at the time of entry, a typo would be carried straight into the next listing /
+    /// preview, and that archive would stay unopenable.
     fn accept(&self, archive_path: &Path, password: &str);
 }
 
-/// 展開へ渡すパスワード調達先（省略可）。`None` の経路は暗号化書庫を開けない。
+/// Where to procure the password passed to extraction (optional). A route with `None` cannot open an
+/// encrypted archive.
 pub type PasswordSource<'a> = Option<&'a dyn ArchivePasswordSource>;
 
 /// Operations for compression and extraction
 pub trait CompressibleFileSystem: Send + Sync {
     /// Compress items into a single archive
     ///
-    /// `options` は UI で選ばれた指定（形式 #866 / パスワード #1650）で、`dest` の拡張子とは
-    /// 独立に効く。宛先名から推測しないのは、`backup.old` のように形式を表さない名前を
-    /// 付けても選んだ形式で書けるようにするため。
+    /// `options` is the specification chosen in the UI (format #866 / password #1650), and takes
+    /// effect independently of the extension of `dest`. It is not inferred from the destination name
+    /// so that, even with a name that does not indicate a format such as `backup.old`, it can be
+    /// written in the chosen format.
     ///
-    /// [`CompressOptions::password`] が `Some` のとき、実装は**必ず暗号化して書くか失敗する**。
-    /// 鍵を無視して平文で書いてはいけない——利用者は暗号化したつもりでいる。
+    /// When [`CompressOptions::password`] is `Some`, the implementation **must write it encrypted or
+    /// fail**. It must not ignore the key and write plain text — the user believes it is encrypted.
     fn compress_items(
         &self,
         srcs: &[PathBuf],
@@ -3611,12 +3959,13 @@ pub trait CompressibleFileSystem: Send + Sync {
 
     /// Extract an archive to a destination
     ///
-    /// `password_source` は暗号化書庫（#1397）の鍵の調達先。`None` を渡した経路では、
-    /// 暗号化された書庫は [`AppError::ArchivePasswordRequired`] で終わる。
+    /// `password_source` is where to procure the key of an encrypted archive (#1397). On a route that
+    /// passes `None`, an encrypted archive ends with [`AppError::ArchivePasswordRequired`].
     ///
-    /// `options` は UI で選ばれた展開の指定（#1364）。
-    /// [`ExtractOptions::skip_single_root`] が真でも**剥がせる書庫かどうかは実装が決める**
-    /// ——「中身が単一のフォルダーだけ」を判定できるのは書庫を開いた側だけである。
+    /// `options` is the extraction specification chosen in the UI (#1364). Even when
+    /// [`ExtractOptions::skip_single_root`] is true, **the implementation decides whether the archive
+    /// is one whose root can be stripped** — only the side that opened the archive can judge that
+    /// "the contents are only a single folder".
     #[allow(clippy::too_many_arguments)]
     fn extract_items(
         &self,
@@ -3635,10 +3984,11 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
-    // ---- is_link_reparse_point（#1481）----
+    // ---- is_link_reparse_point (#1481) ----
 
-    /// 名前代理の tag だけがリンク。クラウド・WOF などの実体 reparse は false、tag 不明（0）は
-    /// 保守側でリンク、属性なしは tag があっても false。
+    /// Only a name-surrogate tag is a link. A substantive reparse such as cloud or WOF is false, an
+    /// unknown tag (0) is a link on the conservative side, and with no attribute it is false even if
+    /// there is a tag.
     #[test]
     fn is_link_reparse_point_checks_name_surrogate_bit() {
         const REPARSE: u32 = 0x400;
@@ -3654,22 +4004,25 @@ mod tests {
         assert!(!item(0, 0xA000_0003).is_link_reparse_point());
     }
 
-    // ---- is_transparent_reparse_tag / is_opaque_reparse_point（#2402）----
+    // ---- is_transparent_reparse_tag / is_opaque_reparse_point (#2402) ----
 
-    /// 透過扱いは重複除去・WOF・Cloud Files の 16 種だけ。DFS・HSM・取り戻し系・読めない
-    /// スタブ・名前代理・不明（0）は飛ばす側。
+    /// Only Dedup, WOF and the 16 kinds of Cloud Files are treated as transparent. DFS, HSM,
+    /// recall-type tags, unreadable stubs, name surrogates and unknown (0) are on the skipped side.
     ///
-    /// 落ちる条件: 許可リストを広げる（DFS / HSM を入れる等）、Cloud のマスクを崩す。
+    /// Fails when: the allow list is widened (adding DFS / HSM, etc.), or the Cloud mask is broken.
     #[test]
     fn transparent_reparse_tags_are_dedup_wof_and_cloud_only() {
         for tag in [
-            0x8000_0013, // 重複除去
+            0x8000_0013, // Dedup
             0x8000_0017, // WOF
             0x9000_001A, // CLOUD
-            0x9000_601A, // CLOUD_6（OneDrive）
+            0x9000_601A, // CLOUD_6 (OneDrive)
             0x9000_F01A, // CLOUD_F
         ] {
-            assert!(is_transparent_reparse_tag(tag), "{tag:#x} は透過のはず");
+            assert!(
+                is_transparent_reparse_tag(tag),
+                "{tag:#x} should be transparent"
+            );
         }
         for tag in [
             0,
@@ -3680,19 +4033,20 @@ mod tests {
             0x8000_001B, // AppExecLink
             0x8000_0023, // AF_UNIX
             0x9000_001C, // ProjFS
-            0xA000_0003, // ジャンクション
-            0xA000_000C, // シンボリックリンク
-            0x9001_601A, // Cloud に似た別 tag
+            0xA000_0003, // junction
+            0xA000_000C, // symbolic link
+            0x9001_601A, // another tag that resembles Cloud
         ] {
             assert!(
                 !is_transparent_reparse_tag(tag),
-                "{tag:#x} は透過でないはず"
+                "{tag:#x} should not be transparent"
             );
         }
     }
 
-    /// 走査が飛ばすのは「reparse かつ透過でない」もの。属性なしは tag があっても false、tag 不明
-    /// （0）は保守側で true、リンクはすべて含む。
+    /// What a walk skips is "a reparse point that is not transparent". With no attribute it is false
+    /// even if there is a tag, an unknown tag (0) is true on the conservative side, and all links are
+    /// included.
     #[test]
     fn is_opaque_reparse_point_skips_all_but_transparent_tags() {
         const REPARSE: u32 = 0x400;
@@ -3709,18 +4063,19 @@ mod tests {
         assert!(!item(0, 0x8000_001B).is_opaque_reparse_point());
     }
 
-    // ---- exists_from_lookup（#2139）----
+    // ---- exists_from_lookup (#2139) ----
 
-    /// `false` に畳んでよいのは `PathNotFound` だけ。通信断・認証切れを `Ok(false)` にすると
-    /// タグ掃除が瞬断で「実体なし」に数える（#2127 / #2140 と同型）。
+    /// Only `PathNotFound` may be folded to `false`. If a connection loss or expired authentication
+    /// became `Ok(false)`, the tag cleanup would count it as "no substance" on a brief disconnection
+    /// (the same type as #2127 / #2140).
     #[test]
     fn exists_from_lookup_folds_only_path_not_found_to_false() {
         assert!(exists_from_lookup(Ok(())).unwrap());
         assert!(
             !exists_from_lookup::<()>(Err(AppError::PathNotFound("sftp://h/x".into()))).unwrap()
         );
-        // 包みは剥がさない（#2163）。`Unresolved` を作る埋め草は照会をしていないので、内側が
-        // `PathNotFound` でも「確かに無い」ではない。
+        // The wrapper is not peeled (#2163). The placeholder that makes `Unresolved` does not query, so
+        // even if the inside is `PathNotFound`, it is not "certainly not there".
         let unknown = [
             AppError::Unresolved(Arc::new(AppError::PathNotFound("sftp://h/x".into()))),
             AppError::Io(std::io::Error::new(
@@ -3735,44 +4090,46 @@ mod tests {
             let kind = format!("{e:?}");
             assert!(
                 exists_from_lookup::<()>(Err(e)).is_err(),
-                "{kind} は「分からない」なので Err のまま"
+                "{kind} is \"unknown\", so it stays Err"
             );
         }
     }
 
-    // ---- create_dir の関門（#1871）----
+    // ---- the gate of create_dir (#1871) ----
 
-    /// 空の名前は**フックへ届く前に**弾く（#1871）。
+    /// An empty name is rejected **before it reaches the hook** (#1871).
     ///
-    /// 届いてしまうと FS ごとにばらばらの落ち方をする——S3 は `join_key` が空を吸収して
-    /// `/` だけのオブジェクトを置き、ローカルは親の名前で `AlreadyExists` を出す。関門は
-    /// この提供メソッド 1 本なので、測るのも「`create_dir_impl` へ委譲しないこと」の 1 点でよい。
+    /// If it got through, it would fail in a different way on each FS — S3 has `join_key` absorb the
+    /// empty string and puts an object of just `/`, and local raises `AlreadyExists` with the parent's
+    /// name. The gate is this one provided method, so what is measured can be the single point of "it
+    /// does not delegate to `create_dir_impl`".
     #[test]
     fn create_dir_rejects_an_empty_name_before_reaching_the_implementation() {
         let fs = crate::tests::mocks::MockFileSystem::new(vec![]);
         let err = fs
             .create_dir(Path::new("/parent"), "", None)
-            .expect_err("空の名前は失敗すること");
+            .expect_err("an empty name must fail");
         assert!(
             matches!(err, AppError::InvalidPath(_)),
-            "InvalidPath で返ること: {err:?}"
+            "must be returned as InvalidPath: {err:?}"
         );
         assert_eq!(
             *fs.calls.lock().unwrap(),
             Vec::new(),
-            "実装まで届いていないこと"
+            "must not have reached the implementation"
         );
     }
 
-    /// 空でなければ **`(親, 名前)` をそのまま**委譲する（#1871）。
+    /// If not empty, it delegates **`(parent, name)` as is** (#1871).
     ///
-    /// 区切りを含む名前も素通しする——受け付けるかはサーバーが決めることで、境界で一律に
-    /// 落とすと Google Drive の正当な実名（`2024/Q1`）が作れなくなる（#1855）。
+    /// A name containing a separator also passes straight through — whether to accept it is for the
+    /// server to decide, and rejecting it uniformly at the boundary would make a legitimate real name
+    /// on Google Drive (`2024/Q1`) impossible to create (#1855).
     #[test]
     fn create_dir_passes_a_non_empty_name_through_verbatim() {
         let fs = crate::tests::mocks::MockFileSystem::new(vec![]);
         fs.create_dir(Path::new("/parent"), "2024/Q1", None)
-            .expect("空でなければ通ること");
+            .expect("a non-empty name must pass");
         assert_eq!(
             *fs.calls.lock().unwrap(),
             vec![crate::tests::mocks::CallLog::CreateDir(
@@ -3782,22 +4139,24 @@ mod tests {
         );
     }
 
-    // ---- 所在（RelativeLocation, #1303 / #1645）----
+    // ---- location (RelativeLocation, #1303 / #1645) ----
 
-    /// 表示用の値はセグメント列から導く。区切りは基底で決まる（ローカル `\` / クラウド `/`）。
+    /// The display value is derived from the segment list. The separator is decided by the base
+    /// (local `\` / cloud `/`).
     #[test]
     fn a_location_renders_its_segments_with_the_separator() {
         let local = RelativeLocation::new(vec![Arc::from("src"), Arc::from("a")], '\\')
-            .expect("空でない所在");
+            .expect("a non-empty location");
         assert_eq!(local.display(), "src\\a");
         assert_eq!(local.segments(), [Arc::from("src"), Arc::from("a")]);
 
         let cloud = RelativeLocation::new(vec![Arc::from("Work"), Arc::from("Sub")], '/')
-            .expect("空でない");
+            .expect("non-empty");
         assert_eq!(cloud.display(), "Work/Sub");
     }
 
-    /// 空のセグメント列は「所在＝起点そのもの」。`None` で表す（「場所」列は空欄）。
+    /// An empty segment list means "the location = the start itself". It is expressed as `None` (the
+    /// "Location" column is blank).
     #[test]
     fn an_empty_location_is_none() {
         assert!(RelativeLocation::new(Vec::new(), '/').is_none());
@@ -3805,36 +4164,41 @@ mod tests {
         assert!(RelativeLocation::from_joined("///", '/').is_none());
     }
 
-    /// **名前に区切りが入っていても境界を失わない**（#1645 レビュー）。
+    /// **The boundary is not lost even if a name contains the separator** (#1645 review).
     ///
-    /// Google Drive はフォルダー名に `/` を置ける。`new` は名前を 1 セグメントとして受け取るので
-    /// `segments()` は 1 件のまま——ここが 2 件になると、階層再現が元と別の場所へ書く。
-    /// 表示用の値だけは区切りと見分けが付かなくなるが、それは表示の限界であって配置には効かない。
+    /// Google Drive can put `/` in a folder name. `new` receives a name as one segment, so
+    /// `segments()` stays at 1 — if this became 2, the hierarchy-preserving copy would write to a
+    /// place different from the original. Only the display value becomes indistinguishable from a
+    /// separator, but that is a limit of display and does not affect placement.
     #[test]
     fn a_segment_may_contain_the_separator_without_splitting() {
         let location =
-            RelativeLocation::new(vec![Arc::from("2024/Q1")], '/').expect("空でない所在");
+            RelativeLocation::new(vec![Arc::from("2024/Q1")], '/').expect("a non-empty location");
         assert_eq!(location.segments().len(), 1);
         assert_eq!(location.segments()[0].as_ref(), "2024/Q1");
         assert_eq!(location.display(), "2024/Q1");
     }
 
-    /// [`RelativeLocation::child`] は 1 段だけ足す。走査が階層を降りるときの唯一の作り方。
+    /// [`RelativeLocation::child`] adds just one level. The only way to build one when a walk
+    /// descends the hierarchy.
     #[test]
     fn child_appends_one_segment() {
-        let root = RelativeLocation::child(None, "src", '\\', None).expect("空でない所在");
+        let root = RelativeLocation::child(None, "src", '\\', None).expect("a non-empty location");
         assert_eq!(root.segments(), [Arc::from("src")]);
-        let nested = RelativeLocation::child(Some(&root), "a", '\\', None).expect("空でない所在");
+        let nested =
+            RelativeLocation::child(Some(&root), "a", '\\', None).expect("a non-empty location");
         assert_eq!(nested.segments(), [Arc::from("src"), Arc::from("a")]);
         assert_eq!(nested.display(), "src\\a");
-        // 親は変わらない（フォルダーごとに 1 本作って共有する使い方の前提）。
+        // The parent does not change (the premise of the usage of building one per folder and
+        // sharing it).
         assert_eq!(root.segments().len(), 1);
     }
 
-    /// 正規ロケーション（#1947）は**その段のもの**で、親から引き継がない。
+    /// The canonical location (#1947) belongs to **that level** and is not inherited from the parent.
     ///
-    /// 引き継ぐと 1 段ずれた場所を指し、しかも実在するロケーションなので受け取り側では
-    /// 気付けない。段ごとに渡させる形（[`RelativeLocation::child`] の第 4 引数）が答え。
+    /// If inherited, it would point to a place one level off, and since it is a location that really
+    /// exists, the receiving side cannot notice. The answer is the form that makes every level pass it
+    /// (the 4th argument of [`RelativeLocation::child`]).
     #[test]
     fn a_child_carries_its_own_canonical_location() {
         let root = RelativeLocation::child(
@@ -3843,25 +4207,31 @@ mod tests {
             '\\',
             Some(VirtualPath::from_string(r"C:\work\src")),
         )
-        .expect("空でない所在");
+        .expect("a non-empty location");
         assert_eq!(
             root.location().map(|l| l.to_canonical_url()),
             Some("file:///C:/work/src".to_string())
         );
 
-        // 渡さなければ載らない（従来どおりの倒し方へ落ちる）。
-        let bare = RelativeLocation::child(Some(&root), "a", '\\', None).expect("空でない所在");
-        assert!(bare.location().is_none(), "親の値を引き継いではならない");
+        // If not passed, it is not attached (it falls to the conventional way of leaning).
+        let bare =
+            RelativeLocation::child(Some(&root), "a", '\\', None).expect("a non-empty location");
+        assert!(
+            bare.location().is_none(),
+            "the parent's value must not be inherited"
+        );
 
-        // 所在そのもの（セグメント列）は載せ方に依らない。
+        // The location itself (the segment list) does not depend on how it is attached.
         assert_eq!(bare.segments(), [Arc::from("src"), Arc::from("a")]);
     }
 
-    /// [`RelativeLocation::with_location`] は [`RelativeLocation::child`] を通らない producer
-    /// （Box のサーバーサイド検索）の口。セグメント列と表示は変えない。
+    /// [`RelativeLocation::with_location`] is the entrance for producers that do not go through
+    /// [`RelativeLocation::child`] (Box's server-side search). It does not change the segment list or
+    /// the display.
     #[test]
     fn with_location_attaches_without_touching_the_segments() {
-        let base = RelativeLocation::new(vec![Arc::from("報告")], '/').expect("空でない所在");
+        let base =
+            RelativeLocation::new(vec![Arc::from("報告")], '/').expect("a non-empty location");
         let located = base
             .clone()
             .with_location(Some(VirtualPath::from_string("box://0:Box/1:報告")));
@@ -3871,16 +4241,19 @@ mod tests {
             located.location().map(|l| l.to_canonical_url()),
             Some(VirtualPath::from_string("box://0:Box/1:報告").to_canonical_url())
         );
-        assert!(base.location().is_none(), "元の値は変わらない");
+        assert!(
+            base.location().is_none(),
+            "the original value must not change"
+        );
     }
 
-    /// [`RelativeLocation::under`] は `prefix` のセグメント列の下へ `self` を続け、
-    /// 表示は連結し直す（複数フォルダー基点検索 #1400）。
+    /// [`RelativeLocation::under`] continues `self` under the segment list of `prefix` and rebuilds
+    /// the display by joining (multi-folder base search, #1400).
     #[test]
     fn relative_location_under_prefixes_segments_and_keeps_location() {
-        let prefix = RelativeLocation::new(vec![Arc::from("Documents")], '\\').expect("空でない");
+        let prefix = RelativeLocation::new(vec![Arc::from("Documents")], '\\').expect("non-empty");
         let inner = RelativeLocation::new(vec![Arc::from("sub"), Arc::from("file.txt")], '\\')
-            .expect("空でない");
+            .expect("non-empty");
         let combined = inner.under(&prefix);
         assert_eq!(
             combined.segments(),
@@ -3892,7 +4265,7 @@ mod tests {
         );
         assert_eq!(combined.display(), "Documents\\sub\\file.txt");
 
-        // self の location があればそちらを優先する。
+        // If self has a location, that one takes precedence.
         let inner_with_location = inner
             .clone()
             .with_location(Some(VirtualPath::from_string(r"C:\work\sub\file.txt")));
@@ -3902,39 +4275,42 @@ mod tests {
             Some(VirtualPath::from_string(r"C:\work\sub\file.txt").to_canonical_url())
         );
 
-        // self に location が無ければ None のまま。prefix（起点）の値へ落とすと、`sub` の段ぶん
-        // 浅い所在を名乗り、場所の限定（#1455）を誤って満たす。
+        // If self has no location, it stays None. If it fell to the value of prefix (the start), it
+        // would claim a location shallower by the `sub` level and wrongly satisfy the place
+        // restriction (#1455).
         let prefix_with_location = prefix
             .clone()
             .with_location(Some(VirtualPath::from_string(r"C:\work\Documents")));
         let combined = inner.under(&prefix_with_location);
         assert!(
             combined.location().is_none(),
-            "導出できなかった所在は起点へ落とさない"
+            "a location that could not be derived must not fall to the start"
         );
     }
 
-    /// [`RelativeLocation::from_joined`] は連結済みの文字列を割る。**区切りを名前に含められない
-    /// FS 専用**（Dropbox の `path_display` / Graph の item path）で、そこでは可逆。
+    /// [`RelativeLocation::from_joined`] splits a joined string. **Only for FSs whose names cannot
+    /// contain the separator** (Dropbox's `path_display` / Graph's item path), where it is
+    /// reversible.
     #[test]
     fn from_joined_splits_a_server_path() {
-        let location = RelativeLocation::from_joined("Work/Sub", '/').expect("空でない所在");
+        let location =
+            RelativeLocation::from_joined("Work/Sub", '/').expect("a non-empty location");
         assert_eq!(location.segments(), [Arc::from("Work"), Arc::from("Sub")]);
         assert_eq!(location.display(), "Work/Sub");
     }
 
-    // ---- 絶対所在（root 付き, #1772）----
+    // ---- absolute location (with root, #1772) ----
 
-    /// **割り戻せない頭は root に載せ、表示はそこから導く。**
+    /// **A head that cannot be split back is put in root, and the display is derived from it.**
     ///
-    /// 頭が区切りで終わっているかで連結の仕方が変わる（ドライブルート `C:\` は持ち、
-    /// SharePoint のライブラリルートは持たない）。ここを 1 か所に閉じていないと、
-    /// 片方だけ `C:\\work` / `…Documents Reports` のように崩れる。
+    /// How to join changes depending on whether the head ends with a separator (a drive root `C:\`
+    /// does, a SharePoint library root does not). Unless this is closed in one place, only one of
+    /// them breaks, like `C:\\work` / `…Documents Reports`.
     #[test]
     fn an_absolute_location_composes_its_root_with_the_segments() {
         let drive =
             RelativeLocation::absolute(r"C:\", vec![Arc::from("work"), Arc::from("docs")], '\\')
-                .expect("空でない所在");
+                .expect("a non-empty location");
         assert_eq!(drive.display(), r"C:\work\docs");
         assert_eq!(drive.root(), Some(r"C:\"));
         assert_eq!(drive.segments(), [Arc::from("work"), Arc::from("docs")]);
@@ -3944,76 +4320,84 @@ mod tests {
             vec![Arc::from("home"), Arc::from("alice")],
             '/',
         )
-        .expect("空でない所在");
+        .expect("a non-empty location");
         assert_eq!(server.display(), "sftp://alice@example.com:22/home/alice");
 
-        // 区切りで終わらない頭（SharePoint のライブラリルート / UNC 共有ルート）には足す。
+        // Add one to a head that does not end with a separator (a SharePoint library root / a UNC
+        // share root).
         let library = RelativeLocation::absolute(
             "https://contoso.sharepoint.com/sites/Team/Shared Documents",
             vec![Arc::from("Reports")],
             '/',
         )
-        .expect("空でない所在");
+        .expect("a non-empty location");
         assert_eq!(
             library.display(),
             "https://contoso.sharepoint.com/sites/Team/Shared Documents/Reports"
         );
     }
 
-    /// **セグメントが空でも所在になる**（#1772）。所在が root そのもののとき——ドライブ直下・
-    /// サーバールート直下——で、末尾の区切りは表示から落とす（`C:\` ではなく `C:`）。
+    /// **It is a location even if the segments are empty** (#1772). When the location is root itself
+    /// — directly under a drive, directly under a server root — the trailing separator is dropped
+    /// from the display (`C:`, not `C:\`).
     ///
-    /// `root` を持たない相対所在（検索結果）は従来どおり空なら `None`。
+    /// A relative location without a `root` (a search result) is `None` if empty, as before.
     #[test]
     fn a_root_only_location_drops_its_trailing_separator() {
-        let drive = RelativeLocation::absolute(r"C:\", Vec::new(), '\\').expect("空でない所在");
+        let drive =
+            RelativeLocation::absolute(r"C:\", Vec::new(), '\\').expect("a non-empty location");
         assert_eq!(drive.display(), "C:");
         assert!(drive.segments().is_empty());
 
         let server = RelativeLocation::absolute("sftp://alice@example.com:22/", Vec::new(), '/')
-            .expect("空でない所在");
+            .expect("a non-empty location");
         assert_eq!(server.display(), "sftp://alice@example.com:22");
 
-        // 頭も名前も無ければ所在は無い。
+        // With neither a head nor names there is no location.
         assert!(RelativeLocation::absolute("", Vec::new(), '/').is_none());
-        // 頭が空なら相対所在（`new` と同じ）。
-        let relative =
-            RelativeLocation::absolute("", vec![Arc::from("Work")], '/').expect("空でない所在");
+        // If the head is empty it is a relative location (the same as `new`).
+        let relative = RelativeLocation::absolute("", vec![Arc::from("Work")], '/')
+            .expect("a non-empty location");
         assert_eq!(relative.root(), None);
         assert_eq!(relative.display(), "Work");
     }
 
-    /// **絶対所在は階層再現（#1645）の配置に使わない。**
+    /// **An absolute location is not used for the placement of the hierarchy-preserving copy
+    /// (#1645).**
     ///
-    /// タグ集約の一覧は素のコピー / 移動へ倒す（`docs/dev/specs/ui/tags.md`）。以前これを
-    /// 成立させていたのは「セグメント先頭が `C:` で実名検査に落ちる」という偶然で、割り戻せない
-    /// 頭を root へ移した時点で残りは `work` / `docs` という実名として通ってしまう
-    /// （#1757）。**下の相対所在と対で見るのが要点**——`root` の判定ごと外すと、
-    /// タグ集約からのコピーが宛先に `work\docs` を作り始める。
+    /// The list of tag aggregation leans to a plain copy / move (`docs/dev/specs/ui/tags.md`). What
+    /// used to make this hold was the coincidence that "the head of the segments is `C:`, which fails
+    /// the real-name check", and as soon as the head that cannot be split back was moved to root, the
+    /// rest passes as real names `work` / `docs` (#1757). **The point is to see it as a pair with the
+    /// relative location below** — if the `root` check were removed, a copy from tag aggregation would
+    /// start creating `work\docs` at the destination.
     #[test]
     fn an_absolute_location_never_becomes_placement_folders() {
         let absolute =
             RelativeLocation::absolute(r"C:\", vec![Arc::from("work"), Arc::from("docs")], '\\')
-                .expect("空でない所在");
+                .expect("a non-empty location");
         assert!(
             placement_segments(&absolute).is_empty(),
-            "絶対所在は宛先直下へ倒す"
+            "an absolute location must lean to directly under the destination"
         );
 
-        // 同じセグメント列でも、起点からの相対所在（検索結果）なら配置に使う。
+        // Even with the same segment list, a location relative to the start (a search result) is used
+        // for placement.
         let relative = RelativeLocation::new(vec![Arc::from("work"), Arc::from("docs")], '\\')
-            .expect("空でない所在");
+            .expect("a non-empty location");
         assert_eq!(
             placement_segments(&relative),
             vec!["work".to_string(), "docs".to_string()]
         );
     }
 
-    // ---- 降下集約が組む宛先名（descended_flatten_name, #1984）----
+    // ---- the destination name built by descent aggregation (descended_flatten_name, #1984) ----
 
-    /// マークしたフォルダーの名前・配下の所在・ファイル名を、この順で区切って連結する。
+    /// Joins the marked folder's name, the location underneath and the file name with the separator,
+    /// in this order.
     ///
-    /// 落ちる条件: 連結の順を間違える（器の名前が頭に来ない）／区切りを 1 つ落とす。
+    /// Fails when: the order of joining is wrong (the container's name does not come first) / one
+    /// separator is dropped.
     #[test]
     fn descended_flatten_name_joins_the_base_the_subdirs_and_the_name() {
         assert_eq!(
@@ -4022,9 +4406,11 @@ mod tests {
         );
     }
 
-    /// 直下のファイル（`sub_dirs` が空）は、器の名前とファイル名だけを 1 つの区切りで繋ぐ。
+    /// For a file directly under it (`sub_dirs` is empty), only the container's name and the file name
+    /// are connected with one separator.
     ///
-    /// 落ちる条件: 空の `sub_dirs` でも区切りをもう 1 つ入れてしまい `img__x.png` になる。
+    /// Fails when: even with an empty `sub_dirs` one more separator is inserted and it becomes
+    /// `img__x.png`.
     #[test]
     fn descended_flatten_name_with_no_subdirs_is_the_base_and_the_name() {
         assert_eq!(
@@ -4033,11 +4419,14 @@ mod tests {
         );
     }
 
-    /// 連結した綴りが宛先で名前にできなければ `None`（畳めない＝出所の名前のまま置く）。
+    /// If the joined spelling cannot be a name at the destination, `None` (cannot be folded = placed
+    /// under the source's name).
     ///
-    /// `?` は `is_usable_in_name` が Windows の禁止文字として落とす綴り（`file_name.rs`）。
+    /// `?` is a spelling that `is_usable_in_name` rejects as a character Windows forbids
+    /// (`file_name.rs`).
     ///
-    /// 落ちる条件: `is_generatable_name` を通さずに組み、Windows が許さない名前を作ってしまう。
+    /// Fails when: it is built without going through `is_generatable_name`, producing a name Windows
+    /// does not allow.
     #[test]
     fn descended_flatten_name_rejects_a_spelling_the_destination_cannot_name() {
         assert_eq!(
@@ -4046,53 +4435,60 @@ mod tests {
         );
     }
 
-    /// 別名でコピー / 移動の名前は生成規則を通ったものだけ `dest_name` に載る（#1473）。
+    /// The name of a copy / move under an alias is put in `dest_name` only if it passed the generation
+    /// rule (#1473).
     ///
-    /// 落ちる条件: `is_generatable_name` を通さずに載せ、Windows が許さない綴り（`*`）・
-    /// 予約デバイス名（`CON`）・末尾ドットが「検証済みの宛先名」としてジョブへ渡る。
+    /// Fails when: it is attached without going through `is_generatable_name`, and a spelling Windows
+    /// does not allow (`*`), a reserved device name (`CON`) or a trailing dot is passed to the job as a
+    /// "verified destination name".
     #[test]
     fn with_new_name_refuses_ungeneratable_names() {
         let fs: Arc<dyn FileSystem> = Arc::new(crate::tests::mocks::MockFileSystem::new(vec![]));
         let source = || {
             TransferSource::all_from(vec![PathBuf::from("C:\\src\\a.txt")], vec![], &fs)
                 .pop()
-                .expect("1 件")
+                .expect("one item")
         };
-        let renamed = source().with_new_name("b.txt").expect("普通の名前は通る");
+        let renamed = source()
+            .with_new_name("b.txt")
+            .expect("an ordinary name must pass");
         assert_eq!(renamed.dest_name.as_deref(), Some("b.txt"));
-        assert_eq!(renamed.name, "a.txt", "表示名は出所のまま");
+        assert_eq!(renamed.name, "a.txt", "the display name stays the source's");
         for bad in ["a*b.txt", "CON", "a.", "a ", "", "..", "x/y"] {
             assert!(
                 source().with_new_name(bad).is_none(),
-                "{bad:?} は宛先名にできない"
+                "{bad:?} cannot be a destination name"
             );
         }
     }
 
     #[test]
     fn file_item_is_hidden_reflects_attribute_bit() {
-        // #835: FILE_ATTRIBUTE_HIDDEN(0x2) ビットの有無で判定する。
+        // #835: decided by the presence of the FILE_ATTRIBUTE_HIDDEN (0x2) bit.
         let mk = |attrs: u32, ft: FileType| {
             FileItem::new("x".into(), PathBuf::from("x"), ft, 0, None, attrs)
         };
-        assert!(mk(0x2, FileType::File).is_hidden(), "隠しビットあり");
+        assert!(mk(0x2, FileType::File).is_hidden(), "hidden bit present");
         assert!(
             mk(0x2 | 0x20, FileType::File).is_hidden(),
-            "他ビットと併存しても隠し"
+            "hidden even when coexisting with other bits"
         );
-        assert!(!mk(0, FileType::File).is_hidden(), "属性なしは非隠し");
+        assert!(
+            !mk(0, FileType::File).is_hidden(),
+            "no attributes is not hidden"
+        );
         assert!(
             !mk(0x20, FileType::File).is_hidden(),
-            "ARCHIVE のみは非隠し"
+            "ARCHIVE alone is not hidden"
         );
-        // `..`（ParentDir）はディレクトリ属性のみで合成されるため非隠し。
+        // `..` (ParentDir) is synthesized with only the directory attribute, so it is not hidden.
         assert!(!mk(0x10, FileType::ParentDir).is_hidden());
     }
 
     #[test]
     fn file_item_extension_comes_from_the_display_name() {
-        // #865 / PR#1285 レビュー P2: フラット ID の FS（`gdrive://` / `box://`）は `path` に
-        // 拡張子を持たない。実名から取ることで、パスの形に関係なく同じ答えになる。
+        // #865 / PR#1285 review P2: flat-ID FSs (`gdrive://` / `box://`) have no extension in `path`.
+        // Taking it from the real name gives the same answer regardless of the shape of the path.
         let mk = |name: &str, path: &str| {
             FileItem::new(name.into(), PathBuf::from(path), FileType::File, 0, None, 0)
         };
@@ -4105,14 +4501,14 @@ mod tests {
             Some("pdf")
         );
         assert_eq!(mk("report.pdf", "box://123").extension_str(), Some("pdf"));
-        // ID 側の `.` は拡張子ではない。
+        // A `.` on the ID side is not an extension.
         assert_eq!(mk("README", "gdrive://abc.pdf").extension_str(), None);
-        // 大文字小文字は畳まない（照合方法は呼び出し側に委ねる）。
+        // Case is not folded (the matching method is left to the caller).
         assert_eq!(
             mk("SETUP.EXE", "C:\\d\\SETUP.EXE").extension_str(),
             Some("EXE")
         );
-        // 多段拡張子は最後の 1 つ。ドットで始まる名前は拡張子なし。
+        // With multiple extensions, the last one. A name starting with a dot has no extension.
         assert_eq!(
             mk("a.tar.gz", "C:\\d\\a.tar.gz").extension_str(),
             Some("gz")
@@ -4124,36 +4520,39 @@ mod tests {
 
     #[test]
     fn name_equivalence_key_normalizes_only_when_insensitive() {
-        // #970: 区別しない FS は小文字化、区別する FS は表記をそのまま比較キーにする。
+        // #970: an FS that does not distinguish lowercases, and an FS that distinguishes uses the
+        // spelling as is for the comparison key.
         let upper = Path::new("C:\\d\\README.TXT");
         let lower = Path::new("C:\\d\\readme.txt");
         assert_eq!(
             NameEquivalence::IgnoreCase.key(upper),
             NameEquivalence::IgnoreCase.key(lower),
-            "非区別では大小違いは同一キー"
+            "when not distinguishing, a case difference is the same key"
         );
         assert_ne!(
             NameEquivalence::Exact.key(upper),
             NameEquivalence::Exact.key(lower),
-            "区別する FS では別キー"
+            "an FS that distinguishes has different keys"
         );
         assert_eq!(
             NameEquivalence::Exact.key(upper),
             "C:/d/README.TXT",
-            "区別する FS は大小を変えない（区切りだけ揃える）"
+            "an FS that distinguishes does not change case (only aligns the separators)"
         );
     }
 
-    /// #970: 区切りは `/` に揃える。`Path::join` は `/` 区切りのリモートパスにも Windows の
-    /// `\` を挿入するため、揃えないと同じ位置を指すパスが別キーになり衝突を引けない。
+    /// #970: Separators are aligned to `/`. `Path::join` inserts the Windows `\` even into a remote
+    /// path that uses `/` as the separator, so without aligning, paths that point to the same place
+    /// become different keys and the conflict cannot be found.
     #[test]
     fn name_equivalence_key_normalizes_separators() {
-        // `Path::join` が実際に作る形（`/d` + `B.TXT` → `/d\B.TXT`）と、列挙が返す形。
+        // The form `Path::join` actually makes (`/d` + `B.TXT` → `/d\B.TXT`), and the form the
+        // enumeration returns.
         let joined = Path::new("/d").join("B.TXT");
         assert_eq!(
             joined.to_string_lossy(),
             "/d\\B.TXT",
-            "Windows の join は `\\` を挿入する（この前提が崩れたら本テストを見直す）"
+            "the Windows join inserts `\\` (if this premise breaks, revisit this test)"
         );
         for case in [
             NameEquivalence::Exact,
@@ -4163,65 +4562,67 @@ mod tests {
             assert_eq!(
                 case.key(&joined),
                 case.key(Path::new("/d/B.TXT")),
-                "区切り違いは同一キー: {case:?}"
+                "a separator difference is the same key: {case:?}"
             );
         }
     }
 
-    /// #1162: Box の同値規則は大小に加えて分音記号も畳む。
+    /// #1162: Box's equivalence rule folds diacritics in addition to case.
     #[test]
     fn ignore_case_and_accents_folds_diacritics() {
         let box_rule = NameEquivalence::IgnoreCaseAndAccents;
         assert_eq!(
             box_rule.name_key("Test.txt"),
             box_rule.name_key("tèst.txt"),
-            "大小と分音記号の両方を無視して同一キー"
+            "the same key, ignoring both case and diacritics"
         );
         assert_eq!(
             box_rule.name_key("ă.txt"),
             box_rule.name_key("A.txt"),
-            "Box スタッフの挙動説明にある a / ă も同一"
+            "a / ă in the description of Box staff's behavior are also the same"
         );
         assert_ne!(
             NameEquivalence::IgnoreCase.name_key("Test.txt"),
             NameEquivalence::IgnoreCase.name_key("tèst.txt"),
-            "大小だけ畳む規則では別キーのまま（#1153 時点の挙動＝この Issue のバグ）"
+            "a rule that folds only case keeps them different keys (the behavior as of #1153 = the bug of this Issue)"
         );
     }
 
-    /// #1162: 合成済み（NFC）と分解済み（NFD）の同じ名前は同じキーになる。
+    /// #1162: The same name in composed (NFC) and decomposed (NFD) forms gives the same key.
     ///
-    /// 宛先の一覧が返す表記と、こちらが送ろうとする名前の正規化形が揃っている保証は無い。
-    /// ずれると衝突を取りこぼす。
+    /// There is no guarantee that the spelling the destination's listing returns and the normalization
+    /// form of the name we are about to send are aligned. If they drift, a conflict is missed.
     #[test]
     fn ignore_case_and_accents_matches_across_nfc_and_nfd() {
         let box_rule = NameEquivalence::IgnoreCaseAndAccents;
         let nfc = "tèst.txt"; // U+00E8
         let nfd = "te\u{0300}st.txt"; // e + U+0300
-        assert_ne!(nfc, nfd, "前提: 文字列としては別物");
+        assert_ne!(nfc, nfd, "premise: they are different as strings");
         assert_eq!(box_rule.name_key(nfc), box_rule.name_key(nfd));
     }
 
-    /// #1162: 畳むのは結合分音記号（U+0300–U+036F）だけ。**日本語の濁点は落とさない。**
+    /// #1162: Only combining diacritical marks (U+0300–U+036F) are folded. **Japanese dakuten are not
+    /// dropped.**
     ///
-    /// 粗く畳みすぎると別物が衝突と読まれ、クラウド転送の上書きが無関係なファイルを消す。
+    /// If folded too coarsely, different items are read as conflicting, and an overwrite in a cloud
+    /// transfer deletes an unrelated file.
     #[test]
     fn ignore_case_and_accents_keeps_japanese_voiced_marks_distinct() {
         let box_rule = NameEquivalence::IgnoreCaseAndAccents;
         assert_ne!(
             box_rule.name_key("か.txt"),
             box_rule.name_key("が.txt"),
-            "NFD の濁点 U+3099 は畳む対象外"
+            "the dakuten U+3099 of NFD is outside the folding"
         );
         assert_ne!(
             box_rule.name_key("ハ.txt"),
             box_rule.name_key("パ.txt"),
-            "半濁点 U+309A も同じく対象外"
+            "the handakuten U+309A is likewise outside it"
         );
     }
 
-    /// #1153: `name_key` は 1 セグメントの実名が対象で、区切りの正規化は行わない
-    /// （パス用の `key` との役割分担）。
+    /// #1153: `name_key` targets the real name of one segment and does not normalize separators (the
+    /// division of roles with `key` for paths).
     #[test]
     fn name_key_does_not_normalize_separators() {
         let case = NameEquivalence::IgnoreCase;
@@ -4275,7 +4676,8 @@ mod tests {
 
     #[test]
     fn name_equivalence_defaults_to_insensitive() {
-        // #970: 既定は Windows ローカル FS の挙動。宣言しない FS は従来どおり非区別。
+        // #970: The default is the behavior of the Windows local FS. An FS that does not declare is
+        // non-distinguishing, as before.
         let fs: Arc<dyn FileSystem> = Arc::new(FsA);
         assert_eq!(fs.name_equivalence(), NameEquivalence::IgnoreCase);
     }
@@ -4289,9 +4691,9 @@ mod tests {
 
     #[test]
     fn different_instances_of_same_type_are_not_same_filesystem() {
-        // 同じ具象型でも独立に構築されたインスタンスは別 FS として扱う
-        // （例: 個人 OneDrive と職場 OneDrive）。これにより別アカウント間コピーが
-        // 誤ったサーバーサイド copy ではなくストリーミング経路へフォールバックする。
+        // Even with the same concrete type, independently constructed instances are treated as
+        // different FSs (e.g. a personal OneDrive and a work OneDrive). This makes a copy between
+        // different accounts fall back to the streaming route rather than a wrong server-side copy.
         let fs1: Arc<dyn FileSystem> = Arc::new(FsA);
         let fs2: Arc<dyn FileSystem> = Arc::new(FsA);
         assert!(!is_same_filesystem(fs1.as_ref(), fs2.as_ref()));
@@ -4304,7 +4706,7 @@ mod tests {
         assert!(!is_same_filesystem(local.as_ref(), remote.as_ref()));
     }
 
-    /// 委譲ラッパー（#1763）。基底を名乗るだけで、他は何も持たない。
+    /// A delegation wrapper (#1763). It only claims a base and holds nothing else.
     struct Wrapper(Arc<dyn FileSystem>);
 
     impl FileSystem for Wrapper {
@@ -4330,11 +4732,13 @@ mod tests {
         }
     }
 
-    /// 能力を基底へ委譲するラッパーは、同一性でも基底で答える（#1763）。
+    /// A wrapper that delegates capabilities to its base answers by the base for identity too (#1763).
     ///
-    /// 検索結果（`search://`）の `SearchFileSystem` がこの形。ラッパー自身の番地で答えると、
-    /// 基底がまったく同じローカル FS でも「別の FS」になり、冗長（no-op）ガード・自己/子孫への
-    /// move 拒否・D&D の既定 move・ネイティブ転送の振り分けが軒並み効かなくなる。
+    /// `SearchFileSystem` of search results (`search://`) is this form. If it answered with the
+    /// wrapper's own address, it would be "a different FS" even when the base is exactly the same
+    /// local FS, and the redundant (no-op) guard, the rejection of a move into itself / its
+    /// descendants, the default move of D&D and the dispatch of native transfers would all stop
+    /// working.
     #[test]
     fn a_delegating_wrapper_is_the_same_filesystem_as_its_base() {
         let base: Arc<dyn FileSystem> = Arc::new(FsA);
@@ -4342,18 +4746,19 @@ mod tests {
 
         assert!(
             is_same_filesystem(wrapper.as_ref(), base.as_ref()),
-            "委譲ラッパーは基底と同一 FS"
+            "a delegation wrapper is the same FS as its base"
         );
         assert!(
             is_same_filesystem(base.as_ref(), wrapper.as_ref()),
-            "向きを変えても同じ"
+            "the same even with the direction reversed"
         );
     }
 
-    /// 剥がすのは**委譲の層だけ**で、「別インスタンスは別 FS」の規約は残る（#1763）。
+    /// Only **the delegation layer** is peeled, and the rule "different instances are different FSs"
+    /// remains (#1763).
     ///
-    /// この歯が抜けると、個人 OneDrive を基点にした検索の結果を職場 OneDrive へ運ぶときに
-    /// 別アカウント間のサーバーサイド copy を試みることになる。
+    /// If this tooth falls out, carrying the results of a search based on a personal OneDrive to a
+    /// work OneDrive would attempt a server-side copy between different accounts.
     #[test]
     fn wrappers_over_different_bases_are_still_different_filesystems() {
         let base1: Arc<dyn FileSystem> = Arc::new(FsA);
@@ -4365,16 +4770,18 @@ mod tests {
         assert!(!is_same_filesystem(wrapper1.as_ref(), base2_ref(&wrapper2)));
         assert!(
             is_same_filesystem(wrapper1.as_ref(), base1.as_ref()),
-            "自分の基底とだけ一致する"
+            "matches only its own base"
         );
     }
 
-    /// 上のテストで「相手の基底」を取り出すヘルパー（剥がした先を直接比べるため）。
+    /// A helper that takes out "the other side's base" in the test above (to compare directly what is
+    /// left after peeling).
     fn base2_ref(wrapper: &Arc<dyn FileSystem>) -> &dyn FileSystem {
-        wrapper.delegation_base().expect("委譲ラッパー")
+        wrapper.delegation_base().expect("a delegation wrapper")
     }
 
-    /// 入れ子の委譲も剥がし切る（手打ちでのみ到達する `search://search://…`, #1763）。
+    /// Nested delegation is also peeled all the way (`search://search://…`, reachable only by
+    /// hand-typing, #1763).
     #[test]
     fn nested_delegation_unwraps_all_the_way_down() {
         let base: Arc<dyn FileSystem> = Arc::new(FsA);
@@ -4384,8 +4791,8 @@ mod tests {
         assert!(is_same_filesystem(outer.as_ref(), base.as_ref()));
     }
 
-    /// 委譲ラッパー越しの資源キーは基底のキーと一致する（#1475）。ラッパー自身の番地を
-    /// 使うと `resource_key_of` が同じ実体を別キーとして扱ってしまう。
+    /// The resource key through a delegation wrapper matches the base's key (#1475). If the wrapper's
+    /// own address were used, `resource_key_of` would treat the same substance as a different key.
     #[test]
     fn resource_key_of_unwraps_delegation_wrappers() {
         let base: Arc<dyn FileSystem> = Arc::new(FsA);
@@ -4396,11 +4803,12 @@ mod tests {
 
         match (base_key, wrapper_key) {
             (ResourceKey::Instance(a), ResourceKey::Instance(b)) => assert_eq!(a, b),
-            other => panic!("Instance キーが一致するはず: {other:?}"),
+            other => panic!("the Instance keys should match: {other:?}"),
         }
     }
 
-    /// `resource_key` を宣言しない FS どうしは、別インスタンスなら別キー（#1475）。
+    /// FSs that do not declare `resource_key` get different keys if they are different instances
+    /// (#1475).
     #[test]
     fn two_instances_get_two_keys() {
         let fs1: Arc<dyn FileSystem> = Arc::new(FsA);
@@ -4411,11 +4819,11 @@ mod tests {
 
         match (key1, key2) {
             (ResourceKey::Instance(a), ResourceKey::Instance(b)) => assert_ne!(a, b),
-            other => panic!("Instance キーが得られるはず: {other:?}"),
+            other => panic!("Instance keys should be obtained: {other:?}"),
         }
     }
 
-    // ---- format_lock_holders（#1348）----
+    // ---- format_lock_holders (#1348) ----
 
     fn holder(pid: u32, name: &str) -> LockHolder {
         LockHolder {
@@ -4432,14 +4840,14 @@ mod tests {
         );
     }
 
-    /// 名前が空（空白のみ含む）なら PID だけにする。
+    /// If the name is empty (including whitespace only), only the PID is used.
     #[test]
     fn format_lock_holders_falls_back_to_pid_when_name_is_empty() {
         assert_eq!(format_lock_holders(&[holder(42, "")]), "PID 42");
         assert_eq!(format_lock_holders(&[holder(42, "   ")]), "PID 42");
     }
 
-    /// 5 件を超えたら先頭 5 件までにして打ち切りを示す。
+    /// Beyond 5 entries it is cut to the first 5 and the truncation is indicated.
     #[test]
     fn format_lock_holders_truncates_after_five() {
         let holders: Vec<LockHolder> = (1..=6).map(|i| holder(i, &format!("proc{i}"))).collect();

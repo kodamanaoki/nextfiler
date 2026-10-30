@@ -1,20 +1,23 @@
-//! 一括フォルダー作成（#1365）の入力解釈。
+//! Input interpretation for bulk folder creation (#1365).
 //!
-//! 「新規フォルダー」ダイアログの 1 本の入力欄から、作るフォルダーの階層列を取り出す純粋関数群。
-//! 項目は `|` と改行で区切り、階層は `\` と `/` で区切る。絶対パス・`.` / `..`・ドライブ指定・
-//! 作れない名前は入力の段階で拒否し、親の外へ出る作成や意図しない場所への作成を起こさない。
-//! 複数行の貼り付けは [`join_pasted_lines`] で `|` 区切りの 1 行へ畳む。
+//! A group of pure functions that extract the hierarchy lists of the folders to create from the
+//! single input field of the "New Folder" dialog. Items are separated by `|` and line breaks, and
+//! hierarchy levels by `\` and `/`. Absolute paths, `.` / `..`, drive specifications and names that
+//! cannot be created are rejected at the input stage, so that no creation outside the parent or in
+//! an unintended place can occur. A multi-line paste is folded into a single `|`-separated line by
+//! [`join_pasted_lines`].
 
 use crate::domain::file_name::is_generatable_name;
 
-/// 入力解釈の失敗。
+/// A failure of input interpretation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BulkDirInputError {
-    /// 作るべき項目が 1 つも無い。
+    /// There is not a single item to create.
     Empty,
-    /// 区切りで始まる絶対パス（`\a`、`/a`、`\\server`）。項目の原文（trim 後）。
+    /// An absolute path that starts with a separator (`\a`, `/a`, `\\server`). The original text of
+    /// the item (after trim).
     AbsolutePath(String),
-    /// `.` / `..`・ドライブ指定・作れない名前のセグメント。
+    /// A segment that is `.` / `..`, a drive specification, or a name that cannot be created.
     InvalidSegment(String),
 }
 
@@ -26,10 +29,11 @@ fn is_hierarchy_separator(c: char) -> bool {
     c == '\\' || c == '/'
 }
 
-/// 入力を、項目ごとのセグメント列へ解釈する。
+/// Interprets the input into a sequence of segments per item.
 ///
-/// 前後の空白と空の項目・空のセグメントは捨て、大文字小文字を区別せず重複した項目は
-/// 最初に出た綴りを残して捨てる（順序は入力順）。
+/// Leading and trailing whitespace, empty items and empty segments are discarded, and items that
+/// are duplicates when compared case-insensitively are discarded, keeping the spelling that came
+/// first (the order is the input order).
 pub fn parse_bulk_dir_input(input: &str) -> Result<Vec<Vec<String>>, BulkDirInputError> {
     let mut result: Vec<Vec<String>> = Vec::new();
     let mut seen: std::collections::HashSet<Vec<String>> = std::collections::HashSet::new();
@@ -68,18 +72,19 @@ pub fn parse_bulk_dir_input(input: &str) -> Result<Vec<Vec<String>>, BulkDirInpu
     }
 }
 
-/// 解釈結果が「階層の無い 1 項目」だけか（従来の単一フォルダー作成と同じ扱いにできるか）。
+/// Whether the interpretation result is only "one item with no hierarchy" (whether it can be
+/// treated the same as the conventional single-folder creation).
 pub fn is_single_plain(entries: &[Vec<String>]) -> bool {
     entries.len() == 1 && entries[0].len() == 1
 }
 
-/// `text` が改行（CRLF / LF / CR）を含むか。
+/// Whether `text` contains a line break (CRLF / LF / CR).
 pub fn contains_line_break(text: &str) -> bool {
     text.contains(is_line_break)
 }
 
-/// 複数行の貼り付けを `" | "` 区切りの 1 行へ畳む。各行は trim し、空行は捨てる。
-/// 改行を含まない入力はそのまま返す（trim もしない）。
+/// Folds a multi-line paste into a single line separated by `" | "`. Each line is trimmed and empty
+/// lines are discarded. Input that contains no line break is returned as is (not even trimmed).
 pub fn join_pasted_lines(text: &str) -> String {
     if !contains_line_break(text) {
         return text.to_string();

@@ -1,30 +1,32 @@
-//! 列挙時の可視性の規則（#835 隠し属性 + #1457 常時非表示パターン）。
+//! The rules of visibility at enumeration time (#835 hidden attribute + #1457 always-hidden
+//! patterns).
 //!
-//! domain に置くのは、再帰する列挙（検索・平坦化、#2338）が [`ListingSink`](crate::domain::file_system::ListingSink)
-//! 経由で同じ規則を受け取るため——行を表示から落とすだけでは、規則を知らない FS が
-//! 隠しフォルダーの配下へ降りて中身を一覧に出してしまう。適用口・解決材料
-//! （[`VisibilitySource`](crate::application::visibility_filter::VisibilitySource)）は
-//! application 層に残す。
+//! It lives in domain because recursive enumerations (search, flattening; #2338) receive the same
+//! rules via [`ListingSink`](crate::domain::file_system::ListingSink) — merely dropping rows from the
+//! display would let a file system that does not know the rules descend under a hidden folder and
+//! show its contents in the list. The application point and the resolving material
+//! ([`VisibilitySource`](crate::application::visibility_filter::VisibilitySource)) stay in the
+//! application layer.
 
 use crate::domain::FileItem;
 use crate::domain::file_system::FileType;
 use crate::domain::name_matcher::NameMatcher;
 use std::sync::Arc;
 
-/// 列挙フィルタ一式。
+/// The set of enumeration filters.
 #[derive(Clone, Default)]
 pub struct VisibilityFilter {
-    /// 隠し属性（`FILE_ATTRIBUTE_HIDDEN`）の項目を表示するか（#835）。
+    /// Whether to show items with the hidden attribute (`FILE_ATTRIBUTE_HIDDEN`) (#835).
     pub show_hidden: bool,
-    /// 常時非表示パターン（#1457）。`None` は「パターン無し／一時解除中」。
+    /// The always-hidden patterns (#1457). `None` means "no patterns / temporarily lifted".
     pub hide: Option<Arc<NameMatcher>>,
 }
 
 impl VisibilityFilter {
-    /// `item` を一覧に含めるか。
+    /// Whether to include `item` in the list.
     pub fn admits(&self, item: &FileItem) -> bool {
         if item.file_type == FileType::ParentDir {
-            // `..` は移動導線なので消さない。
+            // `..` is the navigation route, so it is not removed.
             return true;
         }
         if !self.show_hidden && item.is_hidden() {
@@ -71,18 +73,18 @@ mod tests {
     fn hidden_attribute_and_patterns_are_independent() {
         let hide = NameMatcher::parse_masks("thumbs.db").map(Arc::new);
 
-        // show_hidden = true でも hide パターン一致は落ちる。
+        // Even with show_hidden = true, a match of the hide pattern is dropped.
         let filter = VisibilityFilter {
             show_hidden: true,
             hide: hide.clone(),
         };
         assert!(
             !filter.admits(&mk("Thumbs.db", FileType::File, 0)),
-            "大小文字を無視して一致するはず"
+            "it should match ignoring case"
         );
         assert!(filter.admits(&mk("secret.txt", FileType::File, HIDDEN)));
 
-        // hide = None かつ show_hidden = false なら隠し属性だけ落ちる。
+        // With hide = None and show_hidden = false, only the hidden attribute is dropped.
         let filter = VisibilityFilter {
             show_hidden: false,
             hide: None,

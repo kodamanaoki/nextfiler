@@ -1,80 +1,93 @@
-//! ユーザー定義外部コマンド（ランチャー）の引数テンプレート（#867）。
+//! Argument template of user-defined external commands (launcher) (#867).
 //!
-//! 利用者が設定に登録した外部ツールを、選択中のファイルを引数にして起動する
-//! （だいなファイラーの「外部コマンド」・あふw の `B` ランチャ相当）。ここが持つのは
-//! **テンプレートの読み方**だけで、実際の値の差し込みとプロセス起動は
-//! [`user_command_launch`](crate::infrastructure::user_command_launch) が行う。
+//! Launches an external tool that the user registered in the settings, passing the selected files
+//! as arguments (equivalent to the "external command" of Daina Filer and the `B` launcher of
+//! AFxW). This module owns **how the template is read** only; substituting the actual values and
+//! starting the process is done by
+//! [`user_command_launch`](crate::infrastructure::user_command_launch).
 //!
-//! 分けているのは、差し込む値が Windows のパス（妥当な UTF-16 とは限らない `OsStr`）で、
-//! コマンドラインを `String` を経由せず UTF-16 のまま組み立てる必要があるため（#877）。
-//! テンプレートの解釈自体は文字列操作なのでここへ置き、表として検証できるようにする。
+//! The split exists because the values to substitute are Windows paths (an `OsStr`, which is not
+//! necessarily valid UTF-16), and the command line has to be assembled as UTF-16 without going
+//! through a `String` (#877). Interpreting the template itself is string manipulation, so it lives
+//! here, where it can be verified with a table.
 //!
-//! # マクロ
+//! # Macros
 //!
-//! `$` で始まる綴りが差し込み位置を表す。`$$` は `$` そのもの。未知の綴り（`$Z` など）は
-//! 差し込まずリテラルとして通す——外部ツールのオプションに `$` が現れることがあり、
-//! そこでエラーにすると「NextFiler が知らない綴りは書けない」ことになるため。
+//! A spelling that starts with `$` marks a substitution position. `$$` is a literal `$`. An unknown
+//! spelling (such as `$Z`) is passed through as a literal without substitution — a `$` can appear
+//! in the options of an external tool, and making it an error would mean "you cannot write a
+//! spelling that NextFiler does not know".
 //!
-//! `%NAME%` は環境変数参照（#1537）。展開は**テンプレートのリテラル部分だけ**で、マクロで
-//! 差し込んだ値には掛けない——ファイル名に `%` を含むパスを壊さないため。`NAME` は `%` を
-//! 含まない非空・空白と `$` なしの文字列で、満たさない `%`（`100%`・`50% off`）はリテラルのまま通す。
-//! 未定義の変数は `%NAME%` のまま出る。
+//! `%NAME%` is an environment variable reference (#1537). Expansion applies to **the literal parts
+//! of the template only** and is not applied to values substituted by a macro — so that paths
+//! containing `%` in a file name are not broken. `NAME` is a non-empty string that contains no `%`,
+//! no whitespace and no `$`; a `%` that does not satisfy this (`100%`, `50% off`) is passed through
+//! as a literal. An undefined variable comes out as `%NAME%` unchanged.
 //!
-//! # 右クリックメニューへの露出（#1440）
+//! # Exposure in context menus (#1440)
 //!
-//! 登録ごとに「どの右クリックメニューへ出すか」を [`ContextMenuScope`] で持つ。ここが持つのは
-//! **スコープの語彙と設定文字列の読み方**だけで、実際の掲載はメニューを組む側が行う。
+//! Each registration holds, as a [`ContextMenuScope`], which context menus it is shown in. This
+//! module owns **the vocabulary of scopes and how the settings strings are read** only; the actual
+//! listing is done by the side that builds the menus.
 
-/// マクロの綴り・意味の説明キー・多値かどうかを **1 か所** から生成する。
+/// Generates the spelling of each macro, the key of its description, and whether it is
+/// multi-valued from **one place**.
 ///
-/// 一覧（[`CommandMacro::ALL`]）と綴りを別々に書くと、マクロを足したときに片方だけ更新して
-/// も型検査を通ってしまう。ここに 1 行足せば、パーサー・設定ダイアログのマクロ凡例・
-/// ドキュメント検査テストがすべて追随する。
+/// If the list ([`CommandMacro::ALL`]) and the spellings were written separately, adding a macro
+/// and updating only one of them would still pass type checking. Adding one line here makes the
+/// parser, the macro legend of the settings dialog and the documentation check test all follow.
 macro_rules! command_macros {
     ($( $variant:ident => $spelling:literal, $desc_key:literal, $multi:literal, $per_item:literal, $doc:literal );* $(;)?) => {
-        /// 引数テンプレートに書けるマクロ。
+        /// A macro that can be written in the argument template.
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
         pub enum CommandMacro {
             $( #[doc = $doc] $variant, )*
         }
 
         impl CommandMacro {
-            /// 全マクロ（宣言順）。設定ダイアログの凡例もこの順で並べる。
+            /// All macros (in declaration order). The legend of the settings dialog is also listed
+            /// in this order.
             pub const ALL: &'static [CommandMacro] = &[ $( CommandMacro::$variant, )* ];
 
-            /// テンプレートに書く綴り（`$` を含む）。
+            /// The spelling written in the template (including the `$`).
             pub const fn spelling(self) -> &'static str {
                 match self { $( CommandMacro::$variant => $spelling, )* }
             }
 
-            /// 意味の説明に使う i18n キー（`user-command-macro-*`）。
+            /// The i18n key used for the description of the meaning (`user-command-macro-*`).
             ///
-            /// domain は i18n を引かない（層の依存方向）ので、ここが持つのはキー文字列だけ。
-            /// 実際の解決は表示側（設定ダイアログの凡例）が行う。
+            /// The domain does not look up i18n (the dependency direction of the layers), so all it
+            /// holds is the key string. The actual resolution is done by the display side (the
+            /// legend of the settings dialog).
             pub const fn description_key(self) -> &'static str {
                 match self { $( CommandMacro::$variant => $desc_key, )* }
             }
 
-            /// 1 回の展開で**複数の値**へ広がるか（チェック項目の一覧）。
+            /// Whether one expansion spreads into **multiple values** (the list of checked items).
             ///
-            /// 作業ディレクトリのように 1 つの値しか受け取れない場所では、**実際に 2 件以上へ
-            /// 広がったとき**だけ使えない（#2395）。1 件に落ちる場面（チェックが 1 件以下の
-            /// とき。`$MF` は `per_item` の各回・ツリー起点も）では正当な 1 つのパスになるので、
-            /// 検査はこの属性ではなく値の件数で行う（`user_command_launch::working_dir_conflict`）。
+            /// Where only a single value can be accepted, such as the working directory, it is
+            /// unusable only **when it actually spreads into two or more** (#2395). In the cases
+            /// that fall to one value (when one or fewer items are checked; each round of `$MF`
+            /// under `per_item`; a tree origin too) it is a legitimate single path, so the check is
+            /// done on the number of values, not on this attribute
+            /// (`user_command_launch::working_dir_conflict`).
             pub const fn is_multi_valued(self) -> bool {
                 match self { $( CommandMacro::$variant => $multi, )* }
             }
 
-            /// **一覧の項目**を指すマクロか（#1345）。場所（フォルダー）を指すものは偽。
+            /// Whether this macro points at **an item of the list** (#1345). Macros that point at a
+            /// place (a folder) are false.
             ///
-            /// `per_item`（チェック項目ごとに 1 回ずつ起動する登録）が実際に反復するかは
-            /// これで決まる。項目を指すマクロを 1 つも使っていない登録を N 回起動しても、
-            /// どの起動もその項目と無関係で、同じプロセスが N 個並ぶだけになる。
+            /// This decides whether `per_item` (a registration that launches once per checked item)
+            /// actually iterates. Even if a registration that uses no item-pointing macro is
+            /// launched N times, every launch is unrelated to the item, and the result is just N
+            /// identical processes side by side.
             ///
-            /// [`is_multi_valued`](Self::is_multi_valued) とは別の軸である。`$MF` は
-            /// 「複数値へ広がる」かつ「項目を指す」、`$F` は「単一値」かつ「項目を指す」、
-            /// `$D` はどちらでもない。片方を他方の言い換えとして使うと、`$MF` を書いた登録
-            /// だけが反復しない（あるいは `$D` だけの登録が反復する）形で静かにずれる。
+            /// This is a separate axis from [`is_multi_valued`](Self::is_multi_valued). `$MF` is
+            /// "spreads into multiple values" and "points at an item", `$F` is "a single value" and
+            /// "points at an item", and `$D` is neither. If one is used as a paraphrase of the
+            /// other, it drifts silently in the form that only the registration that writes `$MF`
+            /// does not iterate (or the registration with only `$D` iterates).
             pub const fn is_per_item(self) -> bool {
                 match self { $( CommandMacro::$variant => $per_item, )* }
             }
@@ -83,61 +96,68 @@ macro_rules! command_macros {
 }
 
 command_macros! {
-    FullPath  => "$F",  "user-command-macro-full-path",  false, true,  "カーソル項目のフルパス。";
-    Name      => "$N",  "user-command-macro-name",       false, true,  "カーソル項目の名前（拡張子込み）。";
-    Dir       => "$D",  "user-command-macro-dir",        false, false, "アクティブペインのカレントフォルダー。";
-    Marked    => "$MF", "user-command-macro-marked",     true,  true,  "チェック項目すべて（未チェックならカーソル項目）。";
-    OtherPane => "$O",  "user-command-macro-other-pane", false, false, "逆ペインのカレントフォルダー。";
-    // 逆ペイン側の項目・入力・アプリ位置は per_item を全部偽にする。per_item が反復するのは
-    // アクティブペインのチェック項目だけで、これらの値は反復しても据え置きのため。
-    OtherFullPath => "$OF", "user-command-macro-other-full-path", false, false, "逆ペインのカーソル項目のフルパス（#1537）。";
-    OtherName => "$OC", "user-command-macro-other-name", false, false, "逆ペインのカーソル項目の名前（拡張子込み, #1537）。";
-    OtherStem => "$OX", "user-command-macro-other-stem", false, false, "逆ペインのカーソル項目の拡張子を除いた名前（#1537）。";
-    OtherMarked => "$MO", "user-command-macro-other-marked", true, false, "逆ペインのチェック項目すべて（未チェックならカーソル項目, #1537）。";
-    Input => "$I", "user-command-macro-input", false, false, "実行時に入力ダイアログで尋ねた文字列（#1537）。";
-    AppDir => "$~", "user-command-macro-app-dir", false, false, "NextFiler の実行ファイルがあるフォルダー（#1537）。";
+    FullPath  => "$F",  "user-command-macro-full-path",  false, true,  "Full path of the cursor item.";
+    Name      => "$N",  "user-command-macro-name",       false, true,  "Name of the cursor item (including the extension).";
+    Dir       => "$D",  "user-command-macro-dir",        false, false, "Current folder of the active pane.";
+    Marked    => "$MF", "user-command-macro-marked",     true,  true,  "All checked items (the cursor item if none is checked).";
+    OtherPane => "$O",  "user-command-macro-other-pane", false, false, "Current folder of the opposite pane.";
+    // The item, input and app location of the opposite pane all make per_item false. per_item
+    // iterates only over the checked items of the active pane, and these values stay fixed even
+    // when iterating.
+    OtherFullPath => "$OF", "user-command-macro-other-full-path", false, false, "Full path of the cursor item of the opposite pane (#1537).";
+    OtherName => "$OC", "user-command-macro-other-name", false, false, "Name of the cursor item of the opposite pane (including the extension, #1537).";
+    OtherStem => "$OX", "user-command-macro-other-stem", false, false, "Name of the cursor item of the opposite pane without the extension (#1537).";
+    OtherMarked => "$MO", "user-command-macro-other-marked", true, false, "All checked items of the opposite pane (the cursor item if none is checked, #1537).";
+    Input => "$I", "user-command-macro-input", false, false, "String asked for in the input dialog at run time (#1537).";
+    AppDir => "$~", "user-command-macro-app-dir", false, false, "Folder that contains the NextFiler executable (#1537).";
 }
 
 impl CommandMacro {
-    /// 値が選択状態から来ず、**起動直前に利用者へ尋ねる**マクロか（#1537）。
+    /// Whether this macro's value does not come from the selection state and is **asked of the
+    /// user right before launch** (#1537).
     ///
-    /// 尋ねる前は値が存在しないので、「値があるか」の可否判定（`has_value`）の対象から
-    /// 外さなければならない。外さないと `$I` だけの登録が常に起動不可になる。
+    /// The value does not exist before asking, so it has to be excluded from the availability
+    /// check "is there a value" (`has_value`). Otherwise a registration with only `$I` would
+    /// always be unlaunchable.
     pub const fn is_prompted(self) -> bool {
         matches!(self, CommandMacro::Input)
     }
 }
 
-/// 右クリックメニューのスコープを **1 か所** から生成する（#1440）。
+/// Generates the scopes of the context menus from **one place** (#1440).
 ///
-/// マクロ（[`command_macros!`]）と同じ理由でマクロにしてある。設定に書く綴り・設定ダイアログの
-/// チェックボックス・ドキュメント検査が、ここへ 1 行足すだけで追随する。別々に書くと
-/// 「設定には書けるのにダイアログで選べない」スコープができる。
+/// It is a macro for the same reason as the macro (`command_macros!`). The spelling written in the
+/// settings, the checkboxes of the settings dialog and the documentation check follow just by
+/// adding one line here. If they were written separately, there would be a scope that "can be
+/// written in the settings but cannot be chosen in the dialog".
 macro_rules! context_menu_scopes {
     ($( $variant:ident => $key:literal, $label_key:literal, $doc:literal );* $(;)?) => {
-        /// ユーザーコマンドを出せる右クリックメニュー（#1440）。
+        /// A context menu in which user commands can be shown (#1440).
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
         pub enum ContextMenuScope {
             $( #[doc = $doc] $variant, )*
         }
 
         impl ContextMenuScope {
-            /// 全スコープ（宣言順）。設定ダイアログのチェックボックスもこの順で並べる。
+            /// All scopes (in declaration order). The checkboxes of the settings dialog are also
+            /// listed in this order.
             pub const ALL: &'static [ContextMenuScope] = &[ $( ContextMenuScope::$variant, )* ];
 
-            /// 設定（`context_menus`）に書く綴り。
+            /// The spelling written in the settings (`context_menus`).
             pub const fn config_key(self) -> &'static str {
                 match self { $( ContextMenuScope::$variant => $key, )* }
             }
 
-            /// 設定ダイアログのチェックボックスに出す i18n キー（`user-command-scope-*`）。
+            /// The i18n key shown on the checkbox of the settings dialog (`user-command-scope-*`).
             ///
-            /// domain は i18n を引かない（層の依存方向）ので、ここが持つのはキー文字列だけ。
+            /// The domain does not look up i18n (the dependency direction of the layers), so all it
+            /// holds is the key string.
             pub const fn label_key(self) -> &'static str {
                 match self { $( ContextMenuScope::$variant => $label_key, )* }
             }
 
-            /// 設定の綴りからスコープを引く。大文字小文字と前後の空白は無視する。
+            /// Looks up the scope from the spelling in the settings. Case and surrounding
+            /// whitespace are ignored.
             pub fn from_config_key(value: &str) -> Option<ContextMenuScope> {
                 let value = value.trim();
                 ContextMenuScope::ALL
@@ -150,18 +170,21 @@ macro_rules! context_menu_scopes {
 }
 
 context_menu_scopes! {
-    Item       => "item",       "user-command-scope-item",       "一覧の**項目**を右クリックしたときのメニュー。";
-    Background => "background", "user-command-scope-background", "一覧の**余白**を右クリックしたときのメニュー。";
-    Tree       => "tree",       "user-command-scope-tree",       "フォルダー**ツリー**を右クリックしたときのメニュー（#1735）。マクロの対象は一覧ではなく選択ノードになる。";
-    Tab        => "tab",        "user-command-scope-tab",        "**タブ**を右クリックしたときのメニュー（#1734）。マクロの対象は押したタブのフォルダーで、アクティブタブとは限らない。";
+    Item       => "item",       "user-command-scope-item",       "Menu shown when right-clicking an **item** of the list.";
+    Background => "background", "user-command-scope-background", "Menu shown when right-clicking the **blank area** of the list.";
+    Tree       => "tree",       "user-command-scope-tree",       "Menu shown when right-clicking the folder **tree** (#1735). The target of the macros is the selected node, not the list.";
+    Tab        => "tab",        "user-command-scope-tab",        "Menu shown when right-clicking a **tab** (#1734). The target of the macros is the folder of the tab that was clicked, which is not necessarily the active tab.";
 }
 
-/// 設定に書かれた綴りの列を、スコープの集合（宣言順・重複なし）へ読み替える（#1440）。
+/// Reads a sequence of spellings written in the settings as a set of scopes (in declaration order,
+/// without duplicates) (#1440).
 ///
-/// **未知の綴りは黙って落とす。** 設定の型を `Vec<ContextMenuScope>` にして serde に判定させる
-/// と、綴りを 1 つ間違えただけで `config.toml` 全体の解析が落ち、既定へ落ちた設定が次の保存で
-/// 原本を上書きする（#1446）。露出先が 1 つ減るのと設定が丸ごと消えるのでは重さが違う。
-/// 綴りを覚えずに済ませる導線として設定ダイアログのチェックボックスがある。
+/// **Unknown spellings are dropped silently.** If the type of the setting were
+/// `Vec<ContextMenuScope>` and serde decided, a single misspelling would make the parse of the
+/// whole `config.toml` fail, and the settings that fell back to the default would overwrite the
+/// original at the next save (#1446). Losing one place to expose a command is far lighter than
+/// losing the entire settings. The checkboxes of the settings dialog are the route that spares
+/// users from memorizing the spellings.
 pub fn parse_context_menus(values: &[String]) -> Vec<ContextMenuScope> {
     ContextMenuScope::ALL
         .iter()
@@ -174,26 +197,29 @@ pub fn parse_context_menus(values: &[String]) -> Vec<ContextMenuScope> {
         .collect()
 }
 
-/// 引数テンプレートを読み解いた結果の 1 要素。
+/// One element of the result of reading an argument template.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Token {
-    /// そのまま出す文字列（`$$` を `$` へ畳んだ後の形）。
+    /// A string emitted as is (the form after `$$` is folded into `$`).
     Literal(String),
-    /// 値を差し込む位置。
+    /// A position where a value is substituted.
     Macro(CommandMacro),
-    /// 環境変数参照 `%NAME%`（#1537）。NAME は `%` を含まない非空文字列。
+    /// An environment variable reference `%NAME%` (#1537). NAME is a non-empty string that does not
+    /// contain `%`.
     ///
-    /// 定義されているかはここでは判断しない。解決は infrastructure が行い、未定義なら
-    /// `%NAME%` をそのまま出す。
+    /// Whether it is defined is not judged here. The infrastructure resolves it, and if it is
+    /// undefined `%NAME%` is emitted unchanged.
     Env(String),
 }
 
-/// `%` の直後の文字列から環境変数名を切り出す（`%NAME%` の `NAME`）。
+/// Cuts the environment variable name out of the string right after a `%` (the `NAME` of
+/// `%NAME%`).
 ///
-/// 対の `%` までを NAME 候補にする。対が無い・空・空白入りなら環境変数とみなさない
-/// （呼び出し側は先頭の `%` だけをリテラルにして次の `%` から走査し直す。`50% %PATH%` で
-/// PATH を拾うため）。`$` 入りも環境変数とみなさない。`%$F%` の `$F` を NAME として
-/// 飲み込まないため。
+/// Everything up to the paired `%` is the NAME candidate. If there is no pair, or it is empty or
+/// contains whitespace, it is not regarded as an environment variable (the caller makes only the
+/// leading `%` a literal and rescans from the next `%`, so as to pick up PATH in `50% %PATH%`). A
+/// name containing `$` is not regarded as an environment variable either, so that `$F` in `%$F%`
+/// is not swallowed as a NAME.
 fn env_name(after_percent: &str) -> Option<&str> {
     after_percent
         .find('%')
@@ -203,8 +229,9 @@ fn env_name(after_percent: &str) -> Option<&str> {
         })
 }
 
-/// `%NAME%` だけを切り出す（`$` は解釈しない）。実行ファイルの欄のように、マクロを持たない
-/// 文字列へ環境変数展開を掛けるために使う。切り出し規則は [`parse_template`] と同じ。
+/// Cuts out only `%NAME%` (`$` is not interpreted). Used to apply environment variable expansion
+/// to a string that has no macros, such as the executable field. The cutting rule is the same as
+/// [`parse_template`].
 pub fn parse_env_only(text: &str) -> Vec<Token> {
     let mut tokens: Vec<Token> = Vec::new();
     let mut literal = String::new();
@@ -235,16 +262,18 @@ pub fn parse_env_only(text: &str) -> Vec<Token> {
     tokens
 }
 
-/// 引数テンプレートをトークン列へ分解する。
+/// Decomposes an argument template into a sequence of tokens.
 ///
-/// `%NAME%` は環境変数参照（[`Token::Env`]）として切り出す。
-/// マクロの照合は**綴りが長いものを優先**する。`$O` と `$OF` / `$OC` / `$OX`（#1537）のように
-/// 一方が他方の接頭辞になる綴りがあり、短いほうで確定すると `$OF` が `$O` + `F` に割れる
-/// （実際には直後が識別子の続きなら不一致にする規則も効くので、どちらか一方が崩れても
-/// もう一方が守る。[`ArchiveFormat::matched_extension`] と同じ理由）。
+/// `%NAME%` is cut out as an environment variable reference ([`Token::Env`]).
+/// Macro matching **prefers the longer spelling**. As with `$O` and `$OF` / `$OC` / `$OX` (#1537),
+/// there are spellings where one is a prefix of another, and settling on the shorter one would
+/// split `$OF` into `$O` + `F` (in practice the rule that rejects a match when an identifier
+/// continues right after it also applies, so if either one breaks the other still protects; the
+/// same reason as [`ArchiveFormat::matched_extension`]).
 ///
-/// 綴りの大文字小文字は区別しない。登録は利用者が手で書くもので、`$f` と打ったときに
-/// 静かにリテラルとして外部ツールへ渡るより、意図どおり差し込むほうが驚きが少ない。
+/// Spellings are case-insensitive. A registration is written by hand by the user, and when `$f` is
+/// typed, substituting as intended is less surprising than silently passing it to the external
+/// tool as a literal.
 ///
 /// [`ArchiveFormat::matched_extension`]: crate::domain::archive_format::ArchiveFormat::matched_extension
 pub fn parse_template(template: &str) -> Vec<Token> {
@@ -289,7 +318,8 @@ pub fn parse_template(template: &str) -> Vec<Token> {
                 rest = &after[matched_len..];
             }
             None => {
-                // 未知の綴りはリテラル。`$` 1 文字ぶんだけ進めて走査を続ける。
+                // An unknown spelling is a literal. Advance by just the one `$` character and
+                // continue scanning.
                 literal.push('$');
                 rest = &after[1..];
             }
@@ -303,13 +333,14 @@ pub fn parse_template(template: &str) -> Vec<Token> {
     tokens
 }
 
-/// `text` の先頭に一致するマクロと、その綴りのバイト長。
+/// The macro that matches the head of `text`, and the byte length of its spelling.
 ///
-/// **綴りの直後が識別子の続き（ASCII 英数字か `_`）なら一致とみなさない**（PR #1286 レビュー
-/// P2）。接頭辞だけで確定すると、リテラルであるはずの `$FOO` が `$F` + `OO` に割れ、
-/// `-D$FOO` が選択パスを含む別の引数へ静かに化ける（外部ツールが意図しない対象で動く）。
-/// 逆に `$D$N` の連続や `$F.txt` のような区切りは、`$` も `.` も識別子の続きではないので
-/// これまでどおり展開される。
+/// **It is not regarded as a match if an identifier continues right after the spelling (an ASCII
+/// alphanumeric or `_`)** (PR #1286 review P2). If it settled on the prefix alone, `$FOO`, which
+/// should be a literal, would split into `$F` + `OO`, and `-D$FOO` would silently turn into a
+/// different argument that contains the selected path (the external tool would run on an
+/// unintended target). Conversely, a run like `$D$N` or a separator like `$F.txt` is expanded as
+/// before, because neither `$` nor `.` continues an identifier.
 fn matched_macro(text: &str) -> Option<(CommandMacro, usize)> {
     CommandMacro::ALL
         .iter()
@@ -329,10 +360,11 @@ fn matched_macro(text: &str) -> Option<(CommandMacro, usize)> {
         .max_by_key(|(_, len)| *len)
 }
 
-/// トークン列が使っているマクロ（宣言順・重複なし）。
+/// The macros that a token sequence uses (in declaration order, without duplicates).
 ///
-/// 起動前に「その値が今あるか」を確かめるために使う。使っていないマクロの値が無いことは
-/// 妨げにならない（`$D` だけのコマンドはカーソル行が無くても実行できる）。
+/// Used to check before launch "whether that value exists right now". The absence of the value of
+/// a macro that is not used is no obstacle (a command with only `$D` can run even without a cursor
+/// row).
 pub fn macros_used(tokens: &[Token]) -> Vec<CommandMacro> {
     CommandMacro::ALL
         .iter()
@@ -353,28 +385,29 @@ mod tests {
         Token::Literal(text.to_string())
     }
 
-    /// テンプレートの読み方を 1 つの表で押さえる（#867）。
+    /// Pins down how templates are read in one table (#867).
     ///
-    /// リテラルとマクロの境界・`$$` のエスケープ・未知の綴りの扱いは、どれか 1 つ壊れても
-    /// 「外部ツールへ渡る引数が静かに変わる」形でしか現れない（起動自体は成功する）。
+    /// The boundary between literals and macros, the escape of `$$` and the handling of unknown
+    /// spellings show up, whichever one breaks, only in the form of "the arguments passed to the
+    /// external tool silently change" (the launch itself succeeds).
     #[test]
     fn templates_split_into_literals_and_macros() {
-        // (説明, テンプレート, 期待するトークン列)
+        // (description, template, expected token sequence)
         let cases: Vec<(&str, &str, Vec<Token>)> = vec![
-            ("空テンプレートは空", "", vec![]),
+            ("an empty template is empty", "", vec![]),
             (
-                "マクロだけ",
+                "a macro only",
                 "$F",
                 vec![Token::Macro(CommandMacro::FullPath)],
             ),
-            ("リテラルだけ", "--diff", vec![literal("--diff")]),
+            ("a literal only", "--diff", vec![literal("--diff")]),
             (
-                "オプションとマクロの組み合わせ",
+                "a combination of an option and a macro",
                 "-n $F",
                 vec![literal("-n "), Token::Macro(CommandMacro::FullPath)],
             ),
             (
-                "マクロが連続しても分かれる",
+                "consecutive macros are still split",
                 "$D$N",
                 vec![
                     Token::Macro(CommandMacro::Dir),
@@ -382,67 +415,67 @@ mod tests {
                 ],
             ),
             (
-                "複数値マクロも 1 トークン",
+                "a multi-valued macro is also one token",
                 "$MF",
                 vec![Token::Macro(CommandMacro::Marked)],
             ),
             (
-                "$OF は逆ペインのフルパス",
+                "$OF is the full path in the opposite pane",
                 "$OF",
                 vec![Token::Macro(CommandMacro::OtherFullPath)],
             ),
             (
-                "小文字でも照合する",
+                "lowercase is matched too",
                 "$oc",
                 vec![Token::Macro(CommandMacro::OtherName)],
             ),
             (
-                "$OX は逆ペインの拡張子なし名",
+                "$OX is the name without the extension in the opposite pane",
                 "$OX",
                 vec![Token::Macro(CommandMacro::OtherStem)],
             ),
             (
-                "$MO は逆ペインのチェック項目",
+                "$MO is the checked items of the opposite pane",
                 "$MO",
                 vec![Token::Macro(CommandMacro::OtherMarked)],
             ),
-            ("$I は入力", "$I", vec![Token::Macro(CommandMacro::Input)]),
+            ("$I: input", "$I", vec![Token::Macro(CommandMacro::Input)]),
             (
-                "$~ はアプリのフォルダー",
+                "$~ is the folder of the app",
                 "$~",
                 vec![Token::Macro(CommandMacro::AppDir)],
             ),
             (
-                "$~ の後ろのリテラルは続く",
+                "a literal after $~ continues",
                 "$~\\tools",
                 vec![Token::Macro(CommandMacro::AppDir), literal("\\tools")],
             ),
             (
-                "$O の直後が空白なら $O 止まり",
+                "if whitespace follows $O right after it, it stops at $O",
                 "$O F",
                 vec![Token::Macro(CommandMacro::OtherPane), literal(" F")],
             ),
-            ("$OFX は未知語", "$OFX", vec![literal("$OFX")]),
-            ("$IN は未知語", "$IN", vec![literal("$IN")]),
+            ("$OFX is an unknown word", "$OFX", vec![literal("$OFX")]),
+            ("$IN is an unknown word", "$IN", vec![literal("$IN")]),
             (
-                "環境変数参照",
+                "an environment variable reference",
                 "%PATH%",
                 vec![Token::Env("PATH".to_string())],
             ),
             (
-                "環境変数の前後のリテラル",
+                "literals before and after an environment variable",
                 "a%X%b",
                 vec![literal("a"), Token::Env("X".to_string()), literal("b")],
             ),
             (
-                "空白入りは環境変数でなく次の % から読み直す",
+                "a name with whitespace is not an environment variable; rescan from the next %",
                 "50% %PATH%",
                 vec![literal("50% "), Token::Env("PATH".to_string())],
             ),
-            ("%% は空の NAME でリテラル", "%%", vec![literal("%%")]),
-            ("対の無い % はリテラル", "100%", vec![literal("100%")]),
+            ("%% is a literal (empty NAME)", "%%", vec![literal("%%")]),
+            ("an unpaired % is a literal", "100%", vec![literal("100%")]),
             (
-                "マクロの直後の % は識別子の続きでない",
+                "a % right after a macro does not continue an identifier",
                 "$F%X%",
                 vec![
                     Token::Macro(CommandMacro::FullPath),
@@ -450,12 +483,12 @@ mod tests {
                 ],
             ),
             (
-                "括弧入りの名前も拾う",
+                "a name with parentheses is picked up too",
                 "%ProgramFiles(x86)%",
                 vec![Token::Env("ProgramFiles(x86)".to_string())],
             ),
             (
-                "$ 入りは環境変数でなくマクロを生かす",
+                "a name containing $ is not an environment variable; the macro stays alive",
                 "%$F%",
                 vec![
                     literal("%"),
@@ -464,56 +497,65 @@ mod tests {
                 ],
             ),
             (
-                "$$ の後の環境変数は生きる",
+                "an environment variable after $$ stays alive",
                 "$$%X%",
                 vec![literal("$"), Token::Env("X".to_string())],
             ),
-            ("$$ は $ 1 文字へ畳む", "$$F", vec![literal("$F")]),
+            ("$$ folds into one $ character", "$$F", vec![literal("$F")]),
             (
-                "$$ の直後のマクロは生きる",
+                "a macro right after $$ stays alive",
                 "$$ $F",
                 vec![literal("$ "), Token::Macro(CommandMacro::FullPath)],
             ),
             (
-                "未知の綴りはリテラルとして通す",
+                "an unknown spelling is passed through as a literal",
                 "-D$JAVA_HOME",
                 vec![literal("-D$JAVA_HOME")],
             ),
-            // 既知マクロの綴りで**始まる**未知語（PR #1286 レビュー P2）。接頭辞だけで
-            // 確定すると `$F` + `OO` に割れ、`-D$FOO` が選択パス入りの別の引数に化ける。
+            // An unknown word that **starts with** the spelling of a known macro (PR #1286 review
+            // P2). If it settled on the prefix alone, it would split into `$F` + `OO`, and
+            // `-D$FOO` would turn into a different argument containing the selected path.
             (
-                "既知マクロで始まる未知語も丸ごとリテラル",
+                "an unknown word starting with a known macro is a literal as a whole",
                 "$FOO",
                 vec![literal("$FOO")],
             ),
-            ("$FILE も同じ", "-D$FILE", vec![literal("-D$FILE")]),
-            ("$DIR も同じ", "$DIR", vec![literal("$DIR")]),
-            ("複数文字綴りの続きも同じ", "$MFX", vec![literal("$MFX")]),
-            ("数字が続く場合も未知語", "$F1", vec![literal("$F1")]),
-            ("`_` も識別子の続き", "$D_TMP", vec![literal("$D_TMP")]),
+            ("$FILE is the same", "-D$FILE", vec![literal("-D$FILE")]),
+            ("$DIR is the same", "$DIR", vec![literal("$DIR")]),
             (
-                "未知語の後ろのマクロは生きる",
+                "a longer spelling continues the same way",
+                "$MFX",
+                vec![literal("$MFX")],
+            ),
+            ("digits make an unknown word", "$F1", vec![literal("$F1")]),
+            ("`_` continues a name", "$D_TMP", vec![literal("$D_TMP")]),
+            (
+                "a macro after an unknown word stays alive",
                 "$FOO $D",
                 vec![literal("$FOO "), Token::Macro(CommandMacro::Dir)],
             ),
             (
-                "識別子でない文字が続けば展開する（拡張子の付与）",
+                "expands when a non-identifier character follows (appending an extension)",
                 "$F.bak",
                 vec![Token::Macro(CommandMacro::FullPath), literal(".bak")],
             ),
             (
-                "日本語が続く場合も展開する",
+                "expands when Japanese follows",
                 "$F を開く",
                 vec![Token::Macro(CommandMacro::FullPath), literal(" を開く")],
             ),
-            ("末尾の裸の $ もリテラル", "a$", vec![literal("a$")]),
             (
-                "小文字綴りも同じマクロ",
+                "a bare $ at the end is also a literal",
+                "a$",
+                vec![literal("a$")],
+            ),
+            (
+                "a lowercase spelling is the same macro",
                 "$f",
                 vec![Token::Macro(CommandMacro::FullPath)],
             ),
             (
-                "リテラルは連結して 1 トークンにまとめる",
+                "literals are concatenated into one token",
                 "a$$b$F",
                 vec![literal("a$b"), Token::Macro(CommandMacro::FullPath)],
             ),
@@ -524,10 +566,11 @@ mod tests {
         }
     }
 
-    /// マルチバイト文字を含むテンプレートでも境界を壊さない。
+    /// Boundaries are not broken even by a template that contains multibyte characters.
     ///
-    /// `$` の位置をバイト単位で扱うため、直前が日本語だと `&rest[..dollar]` が文字境界を
-    /// 割りうる（割れば panic するので、静かな誤りではなく落ちる形で現れる）。
+    /// Because the position of `$` is handled in bytes, when Japanese comes right before it
+    /// `&rest[..dollar]` could split a character boundary (a split panics, so it shows up as a
+    /// failure rather than a silent error).
     #[test]
     fn multibyte_literals_survive() {
         assert_eq!(
@@ -540,10 +583,11 @@ mod tests {
         );
     }
 
-    /// 綴りが接頭辞で重なっても長いほうが勝つ（`$OF` が `$O` + `F` に割れない, #1537）。
+    /// The longer one wins even when spellings overlap as prefixes (`$OF` does not split into `$O`
+    /// + `F`, #1537).
     ///
-    /// 各マクロの綴りを「他のどれかの接頭辞になっていないか」ではなく、**実際に最長一致で
-    /// 引けるか**で見る。
+    /// The spelling of each macro is checked not by "whether it is a prefix of any other" but by
+    /// **whether it can actually be looked up by the longest match**.
     #[test]
     fn the_longest_spelling_wins() {
         for command_macro in CommandMacro::ALL {
@@ -551,77 +595,84 @@ mod tests {
             assert_eq!(
                 matched.map(|(m, _)| m),
                 Some(*command_macro),
-                "{} が自分自身として引けるべき",
+                "{} should be looked up as itself",
                 command_macro.spelling()
             );
         }
     }
 
-    /// 綴りは重複せず、必ず `$` で始まる。
+    /// Spellings are unique and always start with `$`.
     #[test]
     fn spellings_are_unique_and_prefixed() {
         let mut seen: Vec<&str> = Vec::new();
         for command_macro in CommandMacro::ALL {
             let spelling = command_macro.spelling();
-            assert!(spelling.starts_with('$'), "{spelling} は $ で始まるべき");
-            assert!(!seen.contains(&spelling), "綴り {spelling} が重複している");
+            assert!(spelling.starts_with('$'), "{spelling} should start with $");
+            assert!(
+                !seen.contains(&spelling),
+                "the spelling {spelling} is duplicated"
+            );
             seen.push(spelling);
         }
     }
 
-    // ===== 右クリックメニューのスコープ（#1440）=====
+    // ===== Scopes of the context menus (#1440) =====
 
     fn keys(values: &[&str]) -> Vec<String> {
         values.iter().map(|v| v.to_string()).collect()
     }
 
-    /// 設定の綴りをスコープへ読み替える（#1440）。
+    /// Reads the spellings in the settings as scopes (#1440).
     ///
-    /// **未設定・空配列は「どこにも出さない」**——従来の登録（`context_menus` を書いていない
-    /// 設定ファイル）が右クリックメニューへ勝手に現れないことが、この既定の意味である。
+    /// **Unset or an empty array means "show nowhere"** — the meaning of this default is that a
+    /// conventional registration (a settings file that does not write `context_menus`) does not
+    /// appear in a context menu on its own.
     #[test]
     fn context_menu_keys_map_to_scopes() {
         use ContextMenuScope::{Background, Item, Tab, Tree};
 
-        // (説明, 設定に書かれた綴り, 期待するスコープ)
+        // (description, spellings written in the settings, expected scopes)
         let cases: Vec<(&str, Vec<String>, Vec<ContextMenuScope>)> = vec![
-            ("空配列はどこにも出さない", keys(&[]), vec![]),
-            ("項目だけ", keys(&["item"]), vec![Item]),
-            ("背景だけ", keys(&["background"]), vec![Background]),
-            ("ツリーだけ", keys(&["tree"]), vec![Tree]),
-            ("タブだけ", keys(&["tab"]), vec![Tab]),
+            ("an empty array shows nowhere", keys(&[]), vec![]),
+            ("item only", keys(&["item"]), vec![Item]),
+            ("background only", keys(&["background"]), vec![Background]),
+            ("tree only", keys(&["tree"]), vec![Tree]),
+            ("tab only", keys(&["tab"]), vec![Tab]),
             (
-                "両方",
+                "both",
                 keys(&["item", "background"]),
                 vec![Item, Background],
             ),
-            // 並びは書いた順ではなく**宣言順**。掲載順が設定の書き方で揺れない。
+            // The order is **declaration order**, not the written order. The listing order does
+            // not fluctuate with how the settings are written.
             (
-                "書いた順に依らず宣言順",
+                "declaration order regardless of the written order",
                 keys(&["tab", "tree", "background", "item"]),
                 vec![Item, Background, Tree, Tab],
             ),
-            ("重複は畳む", keys(&["item", "item"]), vec![Item]),
-            // 手書きの設定を受けるので、綴りの揺れは吸収する。
+            ("duplicates are folded", keys(&["item", "item"]), vec![Item]),
+            // Settings are accepted by hand-writing, so variation in spelling is absorbed.
             (
-                "大文字小文字は無視",
+                "case is ignored",
                 keys(&["Item", "BACKGROUND", "Tree", "TAB"]),
                 vec![Item, Background, Tree, Tab],
             ),
-            ("前後の空白は落とす", keys(&["  item  "]), vec![Item]),
-            // 未知の綴りだけを落とし、残りは生かす。ここで解析ごと落とすと設定が丸ごと
-            // 既定へ落ち、次の保存で原本を消す（#1446）。**綴りは今どこにも無いものを
-            // 選ぶこと**——以前ここに置いていた `"tab"` は #1734 で既知になった
-            // （未知の例が知らぬ間に既知へ変わると、この行は「未知を落とす」を測らなく
-            // なる）。今の例は既知の `"tab"` の複数形で、綴りの規約が単数である限り
-            // キーにならない。**照合が前方一致や曖昧一致に緩んでいないか**も同時に測る。
-            ("未知の綴りは落とす", keys(&["tabs"]), vec![]),
+            ("whitespace is trimmed", keys(&["  item  "]), vec![Item]),
+            // Drop only the unknown spelling and keep the rest. If the whole parse fell here, the
+            // settings would fall back to the default entirely and the next save would erase the
+            // original (#1446). **Choose a spelling that exists nowhere right now** — the `"tab"`
+            // that used to be placed here became known in #1734 (if an unknown example silently
+            // becomes known, this row stops measuring "drop the unknown"). The present example is
+            // the plural of the known `"tab"`, and as long as the spelling convention is singular
+            // it cannot become a key. It also measures **whether the matching has loosened into
+            // prefix matching or fuzzy matching**.
+            ("an unknown spelling is dropped", keys(&["tabs"]), vec![]),
             (
-                "未知が混ざっても残りは生きる",
+                "the rest stays alive even when an unknown one is mixed in",
                 keys(&["tabs", "item", "tree"]),
                 vec![Item, Tree],
             ),
-            ("空文字も落とす", keys(&["", "item"]), vec![Item]),
+            ("empty string is dropped", keys(&["", "item"]), vec![Item]),
         ];
 
         for (desc, values, expected) in cases {
@@ -629,9 +680,10 @@ mod tests {
         }
     }
 
-    /// 綴りは重複せず、語形の規約（英小文字とハイフン）に沿う。
+    /// Spellings are unique and follow the word-form convention (lowercase letters and hyphens).
     ///
-    /// スコープを足したときに、TOML へ書きにくい綴り（空白・大文字）が紛れ込むのを防ぐ。
+    /// Prevents a spelling that is hard to write in TOML (whitespace, uppercase) from slipping in
+    /// when a scope is added.
     #[test]
     fn scope_keys_are_unique_and_well_formed() {
         let mut seen: Vec<&str> = Vec::new();
@@ -642,16 +694,17 @@ mod tests {
                     && key
                         .chars()
                         .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'),
-                "{key} は英小文字・数字・ハイフンで書くべき"
+                "{key} should be written with lowercase letters, digits and hyphens"
             );
-            assert!(!seen.contains(&key), "綴り {key} が重複している");
+            assert!(!seen.contains(&key), "the spelling {key} is duplicated");
             seen.push(key);
-            // 自分自身の綴りで引けること（`from_config_key` と `config_key` の往復）。
+            // It can be looked up by its own spelling (the round trip of `from_config_key` and
+            // `config_key`).
             assert_eq!(ContextMenuScope::from_config_key(key), Some(*scope));
         }
     }
 
-    /// 使っているマクロだけを宣言順で返す（重複は畳む）。
+    /// Returns only the macros in use, in declaration order (duplicates are folded).
     #[test]
     fn macros_used_lists_each_macro_once_in_declaration_order() {
         let tokens = parse_template("$O $F $F $D");
@@ -666,19 +719,21 @@ mod tests {
         assert!(macros_used(&parse_template("--all")).is_empty());
     }
 
-    /// 「項目を指すマクロ」の分類を全マクロぶん名指しで押さえる（#1345）。
+    /// Pins down the classification of "macros that point at an item" by naming every macro
+    /// (#1345).
     ///
-    /// この値が `per_item` の反復の有無を決めるので、間違えると症状が両方向に出る——
-    /// `$MF` を偽にすれば「`per_item` を書いたのに 1 回しか起動しない」、`$D` を真にすれば
-    /// 「フォルダーを渡すだけの登録が N 回起動する」。どちらも起動自体は成功するので、
-    /// 実機では「そういう仕様なのか」と区別が付かない。
+    /// This value decides whether `per_item` iterates, so a mistake shows symptoms in both
+    /// directions — making `$MF` false gives "launches only once even though `per_item` is
+    /// written", and making `$D` true gives "a registration that just passes a folder is launched
+    /// N times". Both launch successfully, so in the running app they cannot be told apart from
+    /// "maybe that is the spec".
     ///
-    /// **`is_multi_valued` の言い換えではない**ことも同時に押さえる（`$F` は単一値だが
-    /// 項目を指し、`$MF` は両方が真）。片方をもう片方で代用すると、`$F` だけを書いた
-    /// 登録が黙って反復しなくなる。
+    /// It also pins down that this is **not a paraphrase of `is_multi_valued`** (`$F` is a single
+    /// value but points at an item, and `$MF` is true for both). If one is substituted for the
+    /// other, a registration that writes only `$F` silently stops iterating.
     #[test]
     fn per_item_macros_are_the_ones_that_point_at_a_list_item() {
-        // (マクロ, 項目を指すか, 複数値へ広がるか)
+        // (macro, whether it points at an item, whether it spreads into multiple values)
         let cases = [
             (CommandMacro::FullPath, true, false),
             (CommandMacro::Name, true, false),
@@ -695,28 +750,28 @@ mod tests {
         assert_eq!(
             cases.len(),
             CommandMacro::ALL.len(),
-            "マクロを足したらこの表にも足すこと"
+            "when a macro is added, add it to this table too"
         );
 
         for (command_macro, per_item, multi) in cases {
             assert_eq!(
                 command_macro.is_per_item(),
                 per_item,
-                "{} の is_per_item",
+                "is_per_item of {}",
                 command_macro.spelling()
             );
             assert_eq!(
                 command_macro.is_multi_valued(),
                 multi,
-                "{} の is_multi_valued",
+                "is_multi_valued of {}",
                 command_macro.spelling()
             );
         }
     }
 
-    /// 実行ファイル欄用の `parse_env_only` は、`$` を含まない入力について `parse_template` と
-    /// **同じ切り出し**をする（#1537）。`%` 1 個ぶんの判定は `env_name` を共有しているが、
-    /// トークンの積み方は 2 か所にあるので、ここで両者の一致を押さえる。
+    /// `parse_env_only`, for the executable field, makes **the same cuts** as `parse_template` for
+    /// input that contains no `$` (#1537). The judgment for one `%` shares `env_name`, but the way
+    /// tokens are accumulated exists in two places, so the agreement of the two is pinned here.
     #[test]
     fn env_only_parsing_matches_the_template_parser_without_dollars() {
         for text in [
@@ -742,7 +797,7 @@ mod tests {
             assert_eq!(
                 command_macro.is_prompted(),
                 *command_macro == CommandMacro::Input,
-                "{} の is_prompted",
+                "is_prompted of {}",
                 command_macro.spelling()
             );
         }

@@ -1,29 +1,32 @@
-//! 共有名を持たない UNC パス（`\\HOST`、サーバーだけ）の形の判別（#1489）。
+//! Recognizing the shape of a UNC path that has no share name (`\\HOST`, the server only) (#1489).
 //!
-//! Rust の `std::path` は `\\HOST` を `Prefix::UNC` にしない（サーバー名と共有名の両方が
-//! 空でないときだけ UNC として解釈する）。そのため `\\HOST` は `is_smb()` が偽で、
-//! `Path::parent()` も `\` 相当を返してしまう。ここが「サーバーちょうど」の判定の単一ソース。
+//! Rust's `std::path` does not turn `\\HOST` into a `Prefix::UNC` (it reads a path as UNC only
+//! when both the server name and the share name are non-empty). So `is_smb()` is false for
+//! `\\HOST`, and `Path::parent()` returns something equivalent to `\`. This module is the single
+//! source of the "exactly a server" test.
 //!
-//! 共有の列挙（WNet）は infrastructure
-//! （[`server_share_filesystem`](crate::infrastructure::server_share_filesystem)）の仕事で、
-//! ここに置くのは形の知識だけ。
+//! Enumerating the shares (WNet) is the job of the infrastructure side
+//! ([`server_share_filesystem`](crate::infrastructure::server_share_filesystem)); all that lives
+//! here is the knowledge of the shape.
 
 use std::path::Path;
 
-/// ツリー末尾にあるシェルの「ネットワーク」ノードの解析名。
-/// `\\HOST` の親はこのノードになる（ツリー階層と一致させる）。
+/// The parsing name of the shell's "Network" node at the end of the tree.
+/// The parent of `\\HOST` is this node (to match the tree hierarchy).
 pub const NETWORK_SHELL_PARSING_NAME: &str = "::{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}";
 
 fn is_sep(c: char) -> bool {
     c == '\\' || c == '/'
 }
 
-/// `path` が共有名の無いサーバー **ちょうど**（`\\HOST` / `\\HOST\` / `//HOST` / `//HOST/`）
-/// ならホスト名を返す。共有以下（`\\HOST\share`）・区切りだけ（`\\` / `\\\\`）・
-/// ドライブ・verbatim（`\\?\UNC\...` / `\\.\`）・相対は `None`。
+/// Returns the host name if `path` is **exactly** a server with no share name (`\\HOST` /
+/// `\\HOST\` / `//HOST` / `//HOST/`). A path at or below a share (`\\HOST\share`), separators
+/// alone (`\\` / `\\\\`), a drive, a verbatim path (`\\?\UNC\...` / `\\.\`) and a relative path
+/// give `None`.
 ///
-/// 非 ASCII のホスト名（`\\サーバー`）でも panic しない。先頭 2 文字は ASCII の区切りと
-/// 確認してから残りを切るので、文字境界を跨がない。
+/// It does not panic on a non-ASCII host name (`\\サーバー`) either. It confirms that the first
+/// 2 characters are ASCII separators before cutting the rest, so it never straddles a character
+/// boundary.
 pub fn unc_server_root(path: &Path) -> Option<String> {
     let s = path.to_string_lossy();
     let mut chars = s.chars();
@@ -31,19 +34,20 @@ pub fn unc_server_root(path: &Path) -> Option<String> {
         return None;
     }
     let rest = chars.as_str();
-    // 末尾の区切りは 1 個だけ表記ゆれとして許容する（`\\HOST\`）。
+    // A single trailing separator is tolerated as a notation variant (`\\HOST\`).
     let host = rest.strip_suffix(is_sep).unwrap_or(rest);
-    // `\\?\` / `\\.\` はデバイス名前空間でありホストではない。
+    // `\\?\` / `\\.\` are device namespaces, not hosts.
     if host.is_empty() || host.contains(is_sep) || host == "?" || host == "." {
         return None;
     }
     Some(host.to_string())
 }
 
-/// 先頭が UNC（`\\server\share` / `\\?\UNC\server\share`）なら `(server, share)` を返す。
-/// `Prefix::UNC | VerbatimUNC` で見るので、`//server/share` も非 ASCII も同じ枝に乗る
-/// （`is_smb()` と同じ判定）。配下のパスでも返る点に注意——共有ルート**ちょうど**かは
-/// 呼び出し側が `Path::parent()` の `None` などで判断する。
+/// Returns `(server, share)` if the path starts with a UNC prefix (`\\server\share` /
+/// `\\?\UNC\server\share`). It looks at `Prefix::UNC | VerbatimUNC`, so `//server/share` and
+/// non-ASCII names take the same branch (the same test as `is_smb()`). Note that it also returns
+/// for a path below the share — whether it is **exactly** a share root is for the caller to
+/// decide, for example by `Path::parent()` being `None`.
 pub fn unc_share_parts(path: &Path) -> Option<(String, String)> {
     use std::path::{Component, Prefix};
     match path.components().next()? {
@@ -58,11 +62,13 @@ pub fn unc_share_parts(path: &Path) -> Option<(String, String)> {
     }
 }
 
-/// `path` が一般の UNC 共有ルート**ちょうど**（`\\server\share`）なら `(server, share)` を返す。
-/// 配下（`\\server\share\sub`）と WSL のディストリビューション（`\\wsl.localhost\Ubuntu`。
-/// SMB ではなく 9P で、接続も資格情報も要らない）は `None`。
+/// Returns `(server, share)` if `path` is **exactly** an ordinary UNC share root
+/// (`\\server\share`). A path below it (`\\server\share\sub`) and a WSL distribution
+/// (`\\wsl.localhost\Ubuntu`, which is 9P rather than SMB and needs neither a connection nor
+/// credentials) give `None`.
 ///
-/// 共有を開く前の SMB 接続（資格情報の要求）を掛ける対象の判定に使う（#1489）。
+/// Used to decide which paths get an SMB connection (a credentials prompt) before the share is
+/// opened (#1489).
 pub fn unc_share_root(path: &Path) -> Option<(String, String)> {
     if path.parent().is_some() || super::is_wsl_distro_root(path) {
         return None;

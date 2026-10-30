@@ -1,40 +1,40 @@
-//! 項目メタデータ（EXIF 撮影日時・画像サイズ・音声タグ・文書のページ数, #1385）。
+//! Item metadata (EXIF date taken, image dimensions, audio tags, document page count; #1385).
 //!
-//! 値の読み取りは OS のプロパティシステムに任せる（infrastructure の `item_metadata`）。
-//! ここは読んだ結果の入れ物と、フィールドごとの比較規則だけを持つ。`windows` クレートには
-//! 触れない。
+//! Reading the values is left to the OS property system (`item_metadata` in infrastructure).
+//! This module holds only the container for the result that was read and the per-field comparison
+//! rules. It does not touch the `windows` crate.
 
 use std::cmp::Ordering;
 use std::sync::Arc;
 use std::time::SystemTime;
 
-/// 1 項目から読めたメタデータ。値が無いフィールドは `None` / 空。
+/// Metadata read from one item. A field without a value is `None` / empty.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct ItemMetadata {
-    /// 撮影日時（`System.Photo.DateTaken`。UTC の時刻点）。
+    /// Date taken (`System.Photo.DateTaken`; a point in time in UTC).
     pub date_taken: Option<SystemTime>,
-    /// 画像の幅（画素）。
+    /// Image width (pixels).
     pub width: Option<u32>,
-    /// 画像の高さ（画素）。
+    /// Image height (pixels).
     pub height: Option<u32>,
-    /// タイトル（`System.Title`）。
+    /// Title (`System.Title`).
     pub title: Option<String>,
-    /// アーティスト（`System.Music.Artist`。複数値を持ちうる）。
+    /// Artist (`System.Music.Artist`; can have multiple values).
     pub artists: Vec<String>,
-    /// アルバム名（`System.Music.AlbumTitle`）。
+    /// Album name (`System.Music.AlbumTitle`).
     pub album: Option<String>,
-    /// ページ数（`System.Document.PageCount`）。
+    /// Page count (`System.Document.PageCount`).
     pub page_count: Option<u32>,
 }
 
 impl ItemMetadata {
-    /// どのフィールドにも値が無いか。
+    /// Whether no field has a value.
     pub fn is_empty(&self) -> bool {
         *self == ItemMetadata::default()
     }
 }
 
-/// メタデータ列が表す 1 フィールド。列と 1 対 1 に対応する。
+/// One field that a metadata column represents. It corresponds one to one with a column.
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub enum MetadataField {
     DateTaken,
@@ -46,7 +46,7 @@ pub enum MetadataField {
 }
 
 impl MetadataField {
-    /// 全フィールド（列の正準順）。
+    /// All fields (in the canonical column order).
     pub const ALL: [MetadataField; 6] = [
         MetadataField::DateTaken,
         MetadataField::Dimensions,
@@ -57,12 +57,14 @@ impl MetadataField {
     ];
 }
 
-/// 比較用に前処理した値（#1385）。文字列フィールドは小文字化（アーティストは `"; "` で連ねてから
-/// 小文字化）した文字列を**値を載せる時点で 1 回だけ**作って持つ。比較のたびに確保しないため
-/// （並べ替えは UI スレッドで走り、比較回数は項目数の数倍になる）。
+/// Values preprocessed for comparison (#1385). For string fields it holds a lowercased string
+/// (for the artist, joined with `"; "` and then lowercased), built **only once, when the value is
+/// loaded**, so that nothing is allocated at every comparison (sorting runs on the UI thread, and
+/// the number of comparisons is several times the number of items).
 #[derive(Clone, Debug)]
 pub struct MetadataSortValues {
-    /// 元の値（数値・日時フィールドの比較と、表示側の参照に使う）。
+    /// The original value (used to compare numeric and date-time fields, and for the display side
+    /// to refer to).
     pub meta: Arc<ItemMetadata>,
     title: Option<String>,
     artist: Option<String>,
@@ -85,7 +87,7 @@ impl From<Arc<ItemMetadata>> for MetadataSortValues {
     }
 }
 
-/// 画素数（幅 × 高さ）。両方あるときだけ。
+/// Pixel count (width × height). Only when both are present.
 fn pixels(m: &ItemMetadata) -> Option<(u64, u32)> {
     Some((u64::from(m.width?) * u64::from(m.height?), m.width?))
 }
@@ -94,11 +96,12 @@ fn cmp_opt(a: &Option<String>, b: &Option<String>) -> Option<Ordering> {
     Some(a.as_ref()?.cmp(b.as_ref()?))
 }
 
-/// 2 項目の `field` を比べる。**両方に値があるときだけ** `Some`。片側でも値が無ければ `None`
-/// （値なしを先頭・末尾のどちらへ置くかは呼び出し側が決める）。
+/// Compares `field` of two items. `Some` **only when both have a value**; `None` if either side
+/// has no value (the caller decides whether a missing value goes first or last).
 ///
-/// 画像サイズは画素数、同数なら幅の順。文字列は小文字化して比べる。アーティストは複数値を
-/// `"; "` で連ねた文字列の小文字化で比べる。小文字化は [`MetadataSortValues`] の構築時に済んでいる。
+/// Image dimensions compare by pixel count, then by width for equal counts. Strings compare
+/// lowercased. The artist compares by the lowercased string of the multiple values joined with
+/// `"; "`. The lowercasing was already done when [`MetadataSortValues`] was built.
 pub fn cmp_field(
     field: MetadataField,
     a: &MetadataSortValues,
@@ -108,9 +111,10 @@ pub fn cmp_field(
 }
 
 impl MetadataSortValues {
-    /// `field` に値があるか。**値の有無はフィールド単位**で決まる——タイトルだけを持つ MP3 は
-    /// 撮影日時では「値なし」。項目が何かしらのメタデータを持つかで判定すると、撮影日時で
-    /// 並べたときに MP3 や DOCX が写真の間へ混ざる（実機で観測した欠陥）。
+    /// Whether `field` has a value. **Whether a value exists is decided per field** — an MP3 that
+    /// has only a title has "no value" for the date taken. If it were decided by whether the item
+    /// has any metadata at all, MP3 and DOCX files would get mixed in among the photos when sorting
+    /// by date taken (a defect observed in the running app).
     pub fn has(&self, field: MetadataField) -> bool {
         match field {
             MetadataField::DateTaken => self.meta.date_taken.is_some(),
@@ -124,8 +128,8 @@ impl MetadataSortValues {
 }
 
 impl MetadataSortValues {
-    /// 小文字化済みの比較用文字列（タイトル・アーティスト・アルバム）。他のフィールドは `None`。
-    /// グループ化（#2570）のキーに使う。
+    /// The lowercased string for comparison (title, artist, album). `None` for other fields.
+    /// Used as the key for grouping (#2570).
     pub fn lowered_text(&self, field: MetadataField) -> Option<&str> {
         match field {
             MetadataField::Title => self.title.as_deref(),
@@ -135,9 +139,10 @@ impl MetadataSortValues {
         }
     }
 
-    /// 見出し用の元表記（小文字化していない）。アーティストは複数値を `"; "` で連ねる。
-    /// 値そのものを見出しにするアーティスト・アルバムだけが対象で、他は `None`（タイトルは
-    /// 頭文字で見出しを作る）。グループ化（#2570）の見出しに使う。
+    /// The original spelling for a heading (not lowercased). The artist joins multiple values with
+    /// `"; "`. Only the artist and album, whose value itself becomes the heading, are covered;
+    /// others are `None` (a title makes its heading from the initial). Used for the headings of
+    /// grouping (#2570).
     pub fn display_text(&self, field: MetadataField) -> Option<String> {
         match field {
             MetadataField::Artist => {
@@ -199,12 +204,12 @@ mod tests {
 
     #[test]
     fn dimensions_compare_by_pixel_count_then_width() {
-        // 幅だけで比べると 100x1 > 20x20 になるが、画素数では 100 < 400。
+        // Comparing by width alone gives 100x1 > 20x20, but by pixel count 100 < 400.
         assert_eq!(
             cmp(MetadataField::Dimensions, &dims(100, 1), &dims(20, 20)),
             Some(Ordering::Less)
         );
-        // 同じ画素数（12）は幅の順。
+        // The same pixel count (12) goes by width.
         assert_eq!(
             cmp(MetadataField::Dimensions, &dims(3, 4), &dims(4, 3)),
             Some(Ordering::Less)
@@ -232,7 +237,7 @@ mod tests {
             assert_eq!(cmp(field, &empty, &full), None, "{field:?}");
             assert_eq!(cmp(field, &empty, &empty), None, "{field:?}");
         }
-        // 幅だけ・高さだけでは画像サイズとして比べられない。
+        // A width alone or a height alone cannot be compared as an image size.
         let width_only = ItemMetadata {
             width: Some(5),
             ..Default::default()
@@ -278,7 +283,7 @@ mod tests {
             cmp(MetadataField::DateTaken, &early, &late),
             Some(Ordering::Less)
         );
-        // 文字列比較なら "9" > "10" になるが、数値で比べる。
+        // A string comparison would give "9" > "10", but it compares numerically.
         assert_eq!(
             cmp(MetadataField::PageCount, &early, &late),
             Some(Ordering::Less)

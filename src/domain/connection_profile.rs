@@ -2,59 +2,65 @@ use crate::domain::credential::CredentialKind;
 use crate::domain::error::AppError;
 use serde::{Deserialize, Serialize};
 
-/// 接続先の非秘匿メタデータ（ホスト・ポート・ユーザー名等 + 資格情報種別への参照）。
+/// Non-secret metadata of a connection target (host, port, user name, etc. + a reference to the
+/// credential kind).
 ///
-/// 秘匿部（パスワード・パスフレーズ・トークン）は含まず、[`crate::domain::credential::Credential`]
-/// として [`crate::domain::credential::CredentialStore`] に別途 DPAPI 暗号化保存する。プロファイル
-/// 自体は平文 JSON で永続化してよい（接続一覧を復号なしに表示できる）。
+/// It does not contain the secret parts (password, passphrase, token), which are stored separately
+/// as a [`crate::domain::credential::Credential`] in the
+/// [`crate::domain::credential::CredentialStore`], encrypted with DPAPI. The profile itself may be
+/// persisted as plain JSON (the connection list can be displayed without decryption).
 ///
-/// スキーム横断で共通のため、SMB のアドホックな `SmbConnectionConfig` を置き換え、SFTP / FTP /
-/// WebDAV など今後のプロトコル FS でもそのまま流用できる。
+/// Because it is common across schemes, it replaces SMB's ad-hoc `SmbConnectionConfig` and can be
+/// reused as is by future protocol FSes such as SFTP / FTP / WebDAV.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ConnectionProfile {
-    /// URL スキーム（`"smb"` / `"sftp"` / `"ftp"` / `"webdav"` 等）。
+    /// The URL scheme (`"smb"` / `"sftp"` / `"ftp"` / `"webdav"`, etc.).
     pub scheme: String,
-    /// ホスト名（SMB のサーバー名など）。
+    /// The host name (such as the server name of SMB).
     pub host: String,
-    /// ポート番号（既定ポートを使う場合は `None`）。
+    /// The port number (`None` when the default port is used).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
-    /// スキーム固有のパス要素（SMB の共有名など）。
+    /// A scheme-specific path element (such as the share name of SMB).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
-    /// ユーザー名（無ければ `None`）。**この値が `None` かどうかは匿名接続と対応しない**。匿名の
-    /// 決まり方はプロトコルごとに違う:
-    /// - FTP: 匿名接続も資格情報を持つ。`anonymous` ログイン用の `UsernamePassword` で、
-    ///   この値は `Some("anonymous")`、[`credential_kind`](Self::credential_kind) も通常の
-    ///   接続と同じ。匿名かどうかは資格情報の内容（`anonymous` でログインするか）で決まる。
-    /// - WebDAV: 資格情報の有無で決まる。匿名接続は資格情報を持たず（`credential_kind` が
-    ///   `None`）、この値も `None`。
-    /// - SMB: `None` は匿名を意味しない——保存済みの資格情報があればそれを使い、無ければ
-    ///   資格情報を渡さない（`docs/dev/specs/filesystem/smb.md` §3.1）。
+    /// The user name (`None` if there is none). **Whether this value is `None` does not correspond
+    /// to an anonymous connection.** How anonymity is decided differs per protocol:
+    /// - FTP: an anonymous connection also has a credential. It is a `UsernamePassword` for the
+    ///   `anonymous` sign-in, this value is `Some("anonymous")`, and
+    ///   [`credential_kind`](Self::credential_kind) is also the same as for a normal connection.
+    ///   Whether it is anonymous is decided by the content of the credential (whether it logs in as
+    ///   `anonymous`).
+    /// - WebDAV: decided by the presence of a credential. An anonymous connection has no credential
+    ///   (`credential_kind` is `None`), and this value is also `None`.
+    /// - SMB: `None` does not mean anonymous — if a saved credential exists it is used, and if not,
+    ///   no credential is passed (`docs/dev/specs/filesystem/smb.md` §3.1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub username: Option<String>,
-    /// ドメイン（Windows ドメイン等、任意）。
+    /// The domain (such as a Windows domain, optional).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub domain: Option<String>,
-    /// 表示名（UI 用、任意）。
+    /// The display name (for the UI, optional).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
-    /// 紐づく資格情報の種別（資格情報を保存していなければ `None`）。
+    /// The kind of the associated credential (`None` if no credential is saved).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_kind: Option<CredentialKind>,
 }
 
 impl ConnectionProfile {
-    /// 資格情報ストアのキー（DPAPI ファイル名の基）を導出する。
+    /// Derives the key of the credential store (the basis of the DPAPI file name).
     ///
-    /// `<scheme>_<host>[_p<port>][_<path>]` を、ファイル名に使えない文字をアンダースコアへ
-    /// 置換して生成する。`port` は接続先 identity の一部であり、異なるポートは異なる資格情報を
-    /// 指すため必ずキーに含める（例: `sftp://host:22` と `sftp://host:2222` を区別し、資格情報の
-    /// 取り違え・上書きを防ぐ）。ポートセグメントは `path` との衝突を避けるため `p` を接頭する。
+    /// Generates `<scheme>_<host>[_p<port>][_<path>]`, replacing characters that cannot be used in a
+    /// file name with underscores. `port` is part of the identity of the connection target, and
+    /// different ports point at different credentials, so it is always included in the key (for
+    /// example, `sftp://host:22` and `sftp://host:2222` are distinguished, preventing the credential
+    /// from being mixed up or overwritten). The port segment is prefixed with `p` to avoid a
+    /// collision with `path`.
     ///
-    /// `port=None` のときはポートセグメントを省くため、SMB（`scheme="smb"` / `host=server` /
-    /// `port=None` / `path=Some(share)`）では旧実装の `smb_<server>_<share>` と完全一致する
-    /// （既存 DPAPI ファイルをそのまま解決できる）。
+    /// When `port=None` the port segment is omitted, so for SMB (`scheme="smb"` / `host=server` /
+    /// `port=None` / `path=Some(share)`) it matches `smb_<server>_<share>` of the old implementation
+    /// exactly (existing DPAPI files can be resolved as they are).
     pub fn credential_key(&self) -> String {
         let sanitize = |s: &str| {
             s.chars()
@@ -78,11 +84,11 @@ impl ConnectionProfile {
         key
     }
 
-    /// `scheme://host[:port]` 形式のエンドポイント表記を返す（#1593）。
+    /// Returns the endpoint notation in the form `scheme://host[:port]` (#1593).
     ///
-    /// 無効化済みエラー（[`AppError::FileSystemRetired`]）が「どこを手放したのか」を伝えるための
-    /// 表示用。ユーザー名は含めない——エンドポイントの identity は (scheme, host, port) で、
-    /// 資格情報の断片をエラーメッセージやログへ載せないため。
+    /// For display, so that the retired error ([`AppError::FileSystemRetired`]) can tell "what was
+    /// let go of". The user name is not included — the identity of an endpoint is (scheme, host,
+    /// port), and this keeps fragments of credentials out of error messages and logs.
     pub fn endpoint_url(&self) -> String {
         match self.port {
             Some(port) => format!("{}://{}:{}", self.scheme, self.host, port),
@@ -90,9 +96,11 @@ impl ConnectionProfile {
         }
     }
 
-    /// 同一の接続先（scheme / host / port / path）を指すかを返す。重複エントリの判定に使う。
+    /// Returns whether this points at the same connection target (scheme / host / port / path). Used
+    /// to judge duplicate entries.
     ///
-    /// `port` も identity に含める。異なるポートは別サービスであり、資格情報を共有させない。
+    /// `port` is also included in the identity. Different ports are different services, and
+    /// credentials must not be shared between them.
     pub fn same_endpoint(&self, other: &ConnectionProfile) -> bool {
         self.scheme == other.scheme
             && self.host == other.host
@@ -101,13 +109,14 @@ impl ConnectionProfile {
     }
 }
 
-/// 接続プロファイル（非秘匿メタデータ）の永続化 trait。
+/// The persistence trait of connection profiles (non-secret metadata).
 ///
-/// 具体実装は infrastructure 層（JSON ファイル）に置く。秘匿部を含まないため暗号化は不要。
+/// The concrete implementation is placed in the infrastructure layer (a JSON file). It contains no
+/// secret part, so encryption is unnecessary.
 pub trait ConnectionProfileStore: Send + Sync {
-    /// 保存済みプロファイルの一覧を返す。未保存なら空リスト。
+    /// Returns the list of saved profiles. An empty list if nothing is saved.
     fn load_all(&self) -> Vec<ConnectionProfile>;
-    /// プロファイル一覧を上書き保存する。
+    /// Overwrites and saves the profile list.
     fn save_all(&self, profiles: &[ConnectionProfile]) -> Result<(), AppError>;
 }
 
@@ -130,7 +139,7 @@ mod tests {
 
     #[test]
     fn test_credential_key_matches_legacy_smb_format() {
-        // 旧実装 `smb_<sanitize(server)>_<sanitize(share)>` と一致すること。
+        // Must match the old implementation `smb_<sanitize(server)>_<sanitize(share)>`.
         let profile = smb_profile("my-server.local", "share name");
         assert_eq!(profile.credential_key(), "smb_my-server_local_share_name");
     }
@@ -163,7 +172,8 @@ mod tests {
 
     #[test]
     fn test_credential_key_includes_port() {
-        // port は identity の一部。異なるポートは異なるキーになること（資格情報の取り違え防止）。
+        // port is part of the identity. Different ports must give different keys (to prevent mixing
+        // up credentials).
         let a = sftp_profile("host", Some(22));
         let b = sftp_profile("host", Some(2222));
         assert_eq!(a.credential_key(), "sftp_host_p22");
@@ -173,14 +183,15 @@ mod tests {
 
     #[test]
     fn test_credential_key_port_none_omits_segment() {
-        // port=None ならポートセグメントを省く（SMB の旧キー互換を維持する要件）。
+        // With port=None the port segment is omitted (a requirement to keep compatibility with the
+        // old SMB keys).
         let profile = sftp_profile("host", None);
         assert_eq!(profile.credential_key(), "sftp_host");
     }
 
     #[test]
     fn test_credential_key_port_disambiguated_from_path() {
-        // `p` 接頭により、port=22 と path="22" が衝突しないこと。
+        // Thanks to the `p` prefix, port=22 and path="22" must not collide.
         let with_port = sftp_profile("host", Some(22));
         let mut with_path = sftp_profile("host", None);
         with_path.path = Some("22".to_string());
@@ -194,7 +205,10 @@ mod tests {
         let a = smb_profile("srv", "docs");
         let mut b = smb_profile("srv", "docs");
         b.username = Some("different".to_string());
-        assert!(a.same_endpoint(&b), "username 違いでも接続先は同一");
+        assert!(
+            a.same_endpoint(&b),
+            "the connection target is the same even if username differs"
+        );
 
         let c = smb_profile("srv", "other");
         assert!(!a.same_endpoint(&c));
@@ -202,15 +216,18 @@ mod tests {
 
     #[test]
     fn test_same_endpoint_distinguishes_port() {
-        // 異なるポートは別接続先として扱い、資格情報を共有させない。
+        // Different ports are treated as different connection targets and must not share credentials.
         let a = sftp_profile("host", Some(22));
         let b = sftp_profile("host", Some(2222));
-        assert!(!a.same_endpoint(&b), "ポート違いは別接続先");
+        assert!(
+            !a.same_endpoint(&b),
+            "a different port is a different connection target"
+        );
 
         let c = sftp_profile("host", Some(22));
         assert!(a.same_endpoint(&c));
 
-        // port=None と port=Some も区別する。
+        // port=None and port=Some are also distinguished.
         let d = sftp_profile("host", None);
         assert!(!a.same_endpoint(&d));
     }

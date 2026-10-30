@@ -1,62 +1,66 @@
-//! 表示名の照合規則（#642 / #859 / #860 / #1444）。
+//! Matching rules for display names (#642 / #859 / #860 / #1444).
 //!
-//! 即時フィルター（#642 / #859）とパターン一括マーク（#860 / #1444）、検索の `term`（#2217、
-//! `SearchMatcher` が委ねる）が共用する。判別の順序は 1 つ:
+//! Shared by the instant filter (#642 / #859), the bulk marking by pattern (#860 / #1444), and the
+//! `term` of search (#2217, which `SearchMatcher` delegates to). There is a single order of
+//! discrimination:
 //!
-//! 1. `m/…/` の形なら**正規表現**（#1444, あふw 由来）。部分一致が既定・大小文字は無視・
-//!    `(?-i)` で区別させられる。
-//! 2. それ以外で `*` / `?` を含めば**ワイルドカードマスクの全体一致**（#859）。
-//! 3. どちらでもなければ**部分一致**（#642, 従来）。
+//! 1. A `m/…/` form is a **regular expression** (#1444, from AFxW). A partial match is the
+//!    default, case is ignored, and `(?-i)` can make it case-sensitive.
+//! 2. Otherwise, if it contains `*` / `?`, it is a **whole-name match of a wildcard mask** (#859).
+//! 3. If it is neither, it is a **partial match** (#642, as before).
 //!
-//! `;` 区切りの複数マスクは OR で判定する。
+//! Multiple masks separated by `;` are judged with OR.
 //!
-//! フィルターとマークで別々に持つと、同じ `img[0-9]?.txt` が「絞り込みでは残るのにマークは
-//! 付かない」といった食い違いを生む。読み方をこの 1 か所に固定して、利用者から見た
-//! パターンの意味をアプリ全体で 1 つに保つ（個々のワイルドカードの解釈自体は、一括リネーム
-//! （#936）とも共通の [`wildcard_to_regex`] が持つ）。
+//! If the filter and the marking each held their own, the same `img[0-9]?.txt` would produce
+//! mismatches such as "it stays under the filter but is not marked". Fixing the reading in this one
+//! place keeps the meaning of a pattern, as the user sees it, single across the whole app (the
+//! interpretation of each wildcard itself is held by [`wildcard_to_regex`], shared with batch
+//! rename (#936)).
 //!
 //! [`parse_masks`](NameMatcher::parse_masks) / [`from_masks`](NameMatcher::from_masks)
-//! （常時非表示パターン・要素ごとの全体一致）は**正規表現を読まない**——設定の各行は
-//! 名前そのものとして書かれる器なので、`m/` で始まる名前をこれらで隠せなくなる方が困る。
+//! (always-hidden patterns, whole-name match per element) **do not read regular expressions** —
+//! each line of the settings is a container written as the name itself, so it would be worse if a
+//! name starting with `m/` could no longer be hidden with them.
 
 use crate::domain::wildcard::wildcard_to_regex;
 use regex::{Regex, RegexBuilder};
 
-/// 正規表現指定の前置き（あふw の `m/…/`、#1444）。
+/// The prefix of a regular-expression specification (`m/…/` of AFxW, #1444).
 const REGEX_PREFIX: &str = "m/";
-/// 正規表現指定の閉じ。
+/// The closing of a regular-expression specification.
 const REGEX_SUFFIX: char = '/';
 
-/// 照合方法（#642 / #859 / #1444）。入力の形で自動的に切り替わる
-/// （[判別の順序はモジュール冒頭](self)）。
+/// The matching method (#642 / #859 / #1444). It switches automatically by the shape of the input
+/// ([the order of discrimination is at the head of the module](self)).
 enum Matcher {
-    /// 部分一致（#642, 従来）。照合語は [`NameMatcher::query`] をそのまま使う。
-    /// `report` と打てば `monthly_report.txt` も該当する。
+    /// Partial match (#642, as before). The matching term uses [`NameMatcher::query`] as is.
+    /// Typing `report` also matches `monthly_report.txt`.
     Substring,
-    /// ワイルドカードマスクの**全体一致**（#859）。`*.txt` は拡張子 txt のみに絞る。
-    /// `*.jpg;*.png` のようにセミコロンで区切った複数マスクは OR で、いずれかに
-    /// 一致すれば該当する。
+    /// **Whole-name match** of wildcard masks (#859). `*.txt` narrows to the extension txt only.
+    /// Multiple masks separated by semicolons, like `*.jpg;*.png`, are ORed, and a name matches if
+    /// any of them matches.
     Mask(Vec<Regex>),
-    /// 正規表現（`m/…/`, #1444）。**元の綴りの名前**（小文字化する前）に対して照合する
-    /// ——[`NameMatcher::matches`] を見よ。
+    /// A regular expression (`m/…/`, #1444). It is matched against the **name in its original
+    /// spelling** (before lowercasing) — see [`NameMatcher::matches`].
     Regex(Regex),
 }
 
-/// 入力を [`NameMatcher::parse`] / [`try_parse`](NameMatcher::try_parse) で解釈できなかった理由。
+/// The reason the input could not be interpreted by [`NameMatcher::parse`] /
+/// [`try_parse`](NameMatcher::try_parse).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NamePatternError {
-    /// `m/` で始まるのに閉じの `/` が無い。
+    /// It starts with `m/` but has no closing `/`.
     UnterminatedRegex,
-    /// `m//` のように本文が空。
+    /// The body is empty, like `m//`.
     EmptyRegex,
-    /// 正規表現としてコンパイルできない。中身は regex クレートのメッセージから取り出した 1 行
-    /// （[`reason_of`]）。
+    /// It cannot be compiled as a regular expression. The content is one line extracted from the
+    /// message of the regex crate ([`reason_of`]).
     InvalidRegex(String),
 }
 
-/// regex クレートのエラーから、**利用者に見せる 1 行**を取り出す。
+/// Extracts **the one line to show the user** from an error of the regex crate.
 ///
-/// あちらのメッセージは複数行で、肝心の理由は最終行にある:
+/// That message spans several lines, and the reason that matters is on the last line:
 ///
 /// ```text
 /// regex parse error:
@@ -65,9 +69,10 @@ pub enum NamePatternError {
 /// error: unclosed character class
 /// ```
 ///
-/// これをそのままトーストへ渡すと、見出し（`regex parse error:`）・パターン・キャレット行が
-/// 理由の前に並び、肝心の理由が埋もれる（#2772 より前のトーストは固定幅 1 行・末尾省略で、
-/// `regex parse error:…` で切れて**理由だけが消えた**）。理由の行そのものを選び直す。
+/// Passing this to a toast as is lines up the heading (`regex parse error:`), the pattern and the
+/// caret line before the reason, and the reason that matters gets buried (before #2772 a toast was
+/// one fixed-width line with the tail elided, so it was cut at `regex parse error:…` and **only
+/// the reason disappeared**). Pick the reason's line itself instead.
 fn reason_of(message: &str) -> String {
     message
         .lines()
@@ -77,49 +82,54 @@ fn reason_of(message: &str) -> String {
         .to_string()
 }
 
-/// マスクとして解釈する目印。`*` / `?` のどちらかを含めばマスク（全体一致）、含まなければ
-/// 部分一致。角括弧だけでは切り替えない（理由は [`NameMatcher::new`]）。
+/// The marker for interpreting as a mask. If it contains either `*` or `?` it is a mask
+/// (whole-name match), otherwise a partial match. Square brackets alone do not switch (the reason
+/// is in [`NameMatcher::new`]).
 const MASK_TRIGGERS: [char; 2] = ['*', '?'];
 
-/// 入力がマスクとして読まれるか（[`MASK_TRIGGERS`] を含むか）。検索側
-/// （`SearchQuery::server_search_needle` / Everything の `supports_query`）も
-/// 「マスクかどうか」をこの 1 か所で判断する（#2217）。
+/// Whether the input is read as a mask (whether it contains [`MASK_TRIGGERS`]). The search side
+/// (`SearchQuery::server_search_needle` / `supports_query` of Everything) also decides "is it a
+/// mask" in this one place (#2217).
 pub fn is_mask(input: &str) -> bool {
     input.contains(MASK_TRIGGERS)
 }
 
-/// 入力が `m/…/` の正規表現として読まれるか（#1444）。[`is_mask`] と並ぶ、**照合以外で
-/// term を読む入口**（`SearchQuery::server_search_needle` と Everything の `supports_query`）
-/// が「索引・サーバーへ送れない語」を判断するための 1 か所。
+/// Whether the input is read as a `m/…/` regular expression (#1444). Together with [`is_mask`],
+/// the one place for **the entry points that read the term other than for matching**
+/// (`SearchQuery::server_search_needle` and `supports_query` of Everything) to decide "a term that
+/// cannot be sent to the index / server".
 pub fn is_regex(input: &str) -> bool {
     input.trim().starts_with(REGEX_PREFIX)
 }
 
-/// 表示名に対する照合器（#642 / #859 / #860）。
+/// A matcher for display names (#642 / #859 / #860).
 pub struct NameMatcher {
-    /// trim 済みの入力そのもの。部分一致とマスクでは小文字化してあり、照合相手の表示名も
-    /// 小文字化済みを前提としてこの形のまま突き合わせる。正規表現（`m/…/`, #1444）だけは
-    /// **小文字化しない**——照合が元の綴りに対して行われるので、ここも書かれたとおりに持つ。
+    /// The trimmed input itself. For partial match and mask it is lowercased, and it is compared
+    /// in this form on the premise that the display name being matched is also already lowercased.
+    /// Only a regular expression (`m/…/`, #1444) is **not lowercased** — matching is done against
+    /// the original spelling, so it is held here exactly as written.
     query: String,
     matcher: Matcher,
 }
 
 impl NameMatcher {
-    /// 生の入力から照合器を作る。trim して空（空白のみを含む）なら `None`。
+    /// Builds a matcher from raw input. `None` if it is empty after trimming (including
+    /// whitespace only).
     ///
-    /// [`try_parse`](Self::try_parse) が `Err` を返す入力（`m/` の閉じ忘れ・空の本文・
-    /// コンパイルできない正規表現）は、**条件なし（`None`）へは倒さず**、小文字化した
-    /// trimmed 入力そのものの部分一致へフォールバックする。`None` へ倒すと、検索の
-    /// `SearchQuery::is_empty` が「条件あり」のまま抜けて全件走査になる——打ち間違いの
-    /// 正規表現が全件一致に化けるより、書いたとおりの文字列の部分一致（ローカルの名前には
-    /// まず現れないので事実上 0 件）へ倒すほうが安全。
+    /// Input for which [`try_parse`](Self::try_parse) returns `Err` (an unclosed `m/`, an empty
+    /// body, a regular expression that cannot be compiled) is **not turned into no condition
+    /// (`None`)**; it falls back to a partial match of the lowercased trimmed input itself. If it
+    /// were turned into `None`, `SearchQuery::is_empty` of search would slip through still as "has
+    /// a condition" and become a scan of everything — falling back to a partial match of the string
+    /// as written (which hardly ever appears in local names, so effectively 0 hits) is safer than
+    /// having a mistyped regular expression turn into a match of everything.
     pub fn parse(input: &str) -> Option<Self> {
         match Self::try_parse(input) {
             Ok(matcher) => matcher,
-            // ここで [`Self::new`] を通さないのは、壊れた正規表現が `*` / `?` を含むとき
-            // （`m/*.txt` など）にあちらがマスク＝**全体一致**へ倒してしまうため。上で
-            // 約束している「書いたとおりの文字列の部分一致」と読み方が変わるので、
-            // フォールバックは常に部分一致で組む。
+            // The reason we do not go through [`Self::new`] here is that when a broken regular
+            // expression contains `*` / `?` (such as `m/*.txt`), that would turn it into a mask =
+            // **whole-name match**. That changes the reading from the "partial match of the string
+            // as written" promised above, so the fallback is always built as a partial match.
             Err(_) => {
                 let trimmed = input.trim();
                 (!trimmed.is_empty()).then(|| Self {
@@ -130,12 +140,12 @@ impl NameMatcher {
         }
     }
 
-    /// 生の入力から照合器を作る。**`m/…/` と `*` / `?` を判別する唯一の解析点**
-    /// （[判別の順序はモジュール冒頭](self)）。
+    /// Builds a matcher from raw input. **The only parsing point that discriminates `m/…/` and
+    /// `*` / `?`** ([the order of discrimination is at the head of the module](self)).
     ///
-    /// trim して空なら `Ok(None)`。`m/` で始まる入力は正規表現として読み、失敗の理由を
-    /// [`NamePatternError`] で返す（呼び出し側は理由を利用者へ見せられる）。それ以外は
-    /// 従来どおりマスク／部分一致へ回る。
+    /// `Ok(None)` if it is empty after trimming. Input starting with `m/` is read as a regular
+    /// expression, and the reason for a failure is returned as [`NamePatternError`] (the caller can
+    /// show the reason to the user). Anything else goes to mask / partial match as before.
     pub fn try_parse(input: &str) -> Result<Option<Self>, NamePatternError> {
         let trimmed = input.trim();
         if trimmed.is_empty() {
@@ -144,9 +154,9 @@ impl NameMatcher {
         let Some(body) = trimmed.strip_prefix(REGEX_PREFIX) else {
             return Ok(Some(Self::new(trimmed.to_lowercase())));
         };
-        // 本文は小文字化する前の trimmed から取る——小文字化すると `\D` `\S` `\W` や
-        // `(?-i)` の意味が壊れる。閉じは末尾 1 文字だけを見る（文字集合の中の `/` を
-        // エスケープさせないため）。
+        // Take the body from the trimmed input before lowercasing — lowercasing would break the
+        // meaning of `\D` `\S` `\W` and `(?-i)`. The closing looks at only the last character (so
+        // that a `/` inside a character class need not be escaped).
         let Some(body) = body.strip_suffix(REGEX_SUFFIX) else {
             return Err(NamePatternError::UnterminatedRegex);
         };
@@ -158,17 +168,18 @@ impl NameMatcher {
             .build()
             .map_err(|e| NamePatternError::InvalidRegex(reason_of(&e.to_string())))?;
         Ok(Some(Self {
-            // `m/…/` の形のまま、小文字化していない trimmed 入力そのもの。
+            // The trimmed input itself in the `m/…/` form, not lowercased.
             query: trimmed.to_string(),
             matcher: Matcher::Regex(regex),
         }))
     }
 
-    /// trim + 小文字化済みの空でない `query` から照合器を組む。
+    /// Builds a matcher from a non-empty `query` that is already trimmed and lowercased.
     ///
-    /// マスクとして解釈するのは `*` / `?` を含むときだけ。角括弧しか含まない入力
-    /// （`[2024]report` 等）を勝手に文字集合と読むと、そういう名前のファイルを部分一致で
-    /// 探せなくなるため、モード切替の目印は伝統的ファイラーのマスクと同じ `*` / `?` に限る。
+    /// It is interpreted as a mask only when it contains `*` / `?`. If input containing only square
+    /// brackets (such as `[2024]report`) were arbitrarily read as a character class, files with
+    /// such names could no longer be found by partial match, so the marker for switching modes is
+    /// limited to `*` / `?`, the same as the masks of traditional file managers.
     fn new(query: String) -> Self {
         let masks = is_mask(&query)
             .then(|| compile_masks(&query))
@@ -180,22 +191,24 @@ impl NameMatcher {
         Self { query, matcher }
     }
 
-    /// `;` 区切りのマスクを常に**全体一致**として解釈する（`*` / `?` を含まなくてもマスクの
-    /// まま扱い、[`parse`](Self::parse) のように部分一致へは倒さない）。1 本の入力欄から
-    /// 読む形。要素の境界が既に決まっているなら [`from_masks`](Self::from_masks) を使う。
+    /// Always interprets `;`-separated masks as a **whole-name match** (even without `*` / `?` it
+    /// is still treated as a mask, and does not fall back to a partial match as
+    /// [`parse`](Self::parse) does). The form for reading from a single input field. If the element
+    /// boundaries are already decided, use [`from_masks`](Self::from_masks).
     pub fn parse_masks(input: &str) -> Option<Self> {
         Self::from_masks(&input.split(';').collect::<Vec<_>>())
     }
 
-    /// 常時非表示パターン（#1457）用。**要素ごとに 1 つの全体一致マスク**として解釈する
-    /// （`*` / `?` を含まなくてもマスクのまま扱い、[`parse`](Self::parse) のように部分一致へは
-    /// 倒さない）。要素の中の `;` は区切りではなく文字そのもの——Windows では `a;b` が有効な
-    /// ファイル名なので、`['a;b']` を `;` で再分割すると `a;b` を隠せずに無関係な `a` と `b` を
-    /// 隠す（PR#2158 レビュー P2）。
+    /// For always-hidden patterns (#1457). Interprets **each element as one whole-name match
+    /// mask** (even without `*` / `?` it is still treated as a mask, and does not fall back to a
+    /// partial match as [`parse`](Self::parse) does). A `;` inside an element is the character
+    /// itself, not a separator — on Windows `a;b` is a valid file name, so re-splitting `['a;b']`
+    /// at `;` would fail to hide `a;b` and hide the unrelated `a` and `b` (PR#2158 review P2).
     ///
-    /// 非表示は「消えたことに気付けない」操作なので、`desktop.ini` という入力が
-    /// `xdesktop.ini.bak` のような無関係な名前まで部分一致で拾ってしまうのは避ける。
-    /// 各要素を trim + 小文字化し、空要素を捨てて 1 つも残らなければ `None`。
+    /// Hiding is an operation where "you cannot notice that it disappeared", so we avoid having the
+    /// input `desktop.ini` pick up an unrelated name such as `xdesktop.ini.bak` by partial match.
+    /// Each element is trimmed and lowercased, empty elements are discarded, and if none is left,
+    /// `None`.
     pub fn from_masks<S: AsRef<str>>(masks: &[S]) -> Option<Self> {
         let masks: Vec<String> = masks
             .iter()
@@ -207,21 +220,22 @@ impl NameMatcher {
             .filter_map(|mask| Regex::new(&wildcard_to_regex(mask).0).ok())
             .collect();
         (!compiled.is_empty()).then(|| Self {
-            // 表示用。要素の境界は `compiled` 側が持つ（ここを `;` で再分割することは無い）。
+            // For display. The element boundaries are held by `compiled` (this is never re-split at `;`).
             query: masks.join(";"),
             matcher: Matcher::Mask(compiled),
         })
     }
 
-    /// trim 済みの入力そのもの（正規表現以外は小文字化済み。[`query`](Self::query) の
-    /// フィールド注記を見よ）。
+    /// The trimmed input itself (lowercased except for a regular expression; see the field note of
+    /// [`query`](Self::query)).
     pub fn query(&self) -> &str {
         &self.query
     }
 
-    /// 表示名が該当するか。`name` は元の綴り、`name_lower` は小文字化済み——
-    /// Substring / Mask は `name_lower` を見るが、Regex だけは元の綴りの `name` を見る
-    /// （小文字化すると `(?-i)` と `[A-Z]` が死ぬ）。呼び出し側は**両方**渡すこと。
+    /// Whether the display name matches. `name` is the original spelling and `name_lower` is
+    /// lowercased — Substring / Mask look at `name_lower`, but only Regex looks at `name` in its
+    /// original spelling (lowercasing would kill `(?-i)` and `[A-Z]`). The caller must pass
+    /// **both**.
     pub fn matches(&self, name: &str, name_lower: &str) -> bool {
         match &self.matcher {
             Matcher::Substring => name_lower.contains(&self.query),
@@ -231,12 +245,13 @@ impl NameMatcher {
     }
 }
 
-/// セミコロン区切りのマスク群を全体一致の正規表現へコンパイルする（#859）。
+/// Compiles a group of semicolon-separated masks into whole-name-match regular expressions (#859).
 ///
-/// 空要素（`*.jpg;` の末尾や区切りの重複）は読み飛ばす。個々のマスクの解釈は一括リネームの
-/// ワイルドカードモード（#936）と共通（[`wildcard_to_regex`]）。同変換は不正な文字集合を
-/// リテラルへ倒すので `Regex::new` は事実上失敗しないが、万一失敗したマスクは無視する
-/// （全滅した場合は [`NameMatcher::new`] が部分一致へフォールバックする）。
+/// Empty elements (the tail of `*.jpg;` or a doubled separator) are skipped. The interpretation of
+/// each mask is shared with the wildcard mode of batch rename (#936) ([`wildcard_to_regex`]). That
+/// conversion turns an invalid character class into a literal, so `Regex::new` effectively never
+/// fails, but a mask that does fail is ignored (if all of them fail, [`NameMatcher::new`] falls
+/// back to a partial match).
 fn compile_masks(query: &str) -> Vec<Regex> {
     query
         .split(';')
@@ -250,11 +265,12 @@ fn compile_masks(query: &str) -> Vec<Regex> {
 mod tests {
     use super::*;
 
-    /// 生入力から照合器を作り、元の綴りの名前に対して判定する（小文字化は内部で行う）。
+    /// Builds a matcher from raw input and judges against a name in its original spelling
+    /// (lowercasing is done internally).
     fn matches(input: &str, name: &str) -> bool {
         let lower = name.to_lowercase();
         NameMatcher::parse(input)
-            .expect("空でない入力")
+            .expect("non-empty input")
             .matches(name, &lower)
     }
 
@@ -275,20 +291,20 @@ mod tests {
 
     #[test]
     fn query_is_trimmed_and_lowercased() {
-        let m = NameMatcher::parse("  *.TXT  ").expect("空でない入力");
+        let m = NameMatcher::parse("  *.TXT  ").expect("non-empty input");
         assert_eq!(m.query(), "*.txt");
     }
 
     #[test]
     fn plain_input_matches_as_substring() {
-        // `*` / `?` を含まない入力は部分一致（#642 の従来挙動）。
+        // Input without `*` / `?` is a partial match (the previous behavior of #642).
         assert!(matches("report", "monthly_report.txt"));
         assert!(!matches("report", "notes.txt"));
     }
 
     #[test]
     fn wildcard_input_matches_whole_name() {
-        // `*` / `?` を含めばマスクの全体一致（#859）。
+        // Containing `*` / `?` makes it a whole-name match of a mask (#859).
         assert!(matches("*.txt", "notes.txt"));
         assert!(!matches("*.txt", "notes.txt.bak"));
         assert!(matches("?.txt", "a.txt"));
@@ -300,30 +316,32 @@ mod tests {
         assert!(matches("*.jpg;*.png", "photo.jpg"));
         assert!(matches("*.jpg;*.png", "photo.png"));
         assert!(!matches("*.jpg;*.png", "photo.gif"));
-        // 空要素・前後の空白は読み飛ばす。
+        // Empty elements and surrounding whitespace are skipped.
         assert!(matches(" *.jpg ; ; *.png ;", "photo.png"));
     }
 
     #[test]
     fn matching_is_case_insensitive() {
-        // 照合語は小文字化され、照合相手も小文字化済みの名前を受け取る前提。
+        // The matching term is lowercased, on the premise that the other side receives an already
+        // lowercased name.
         assert!(matches("*.TXT", "notes.txt"));
         assert!(matches("REPORT", "monthly_report.txt"));
     }
 
     #[test]
     fn brackets_alone_stay_substring() {
-        // 角括弧だけの入力を文字集合と読むと、そういう名前のファイルを探せなくなる。
+        // If input of square brackets alone were read as a character class, files with such names
+        // could no longer be found.
         assert!(matches("[2024]report", "x[2024]report.txt"));
     }
 
     #[test]
     fn parse_masks_forces_whole_name_match() {
-        let m = NameMatcher::parse_masks("desktop.ini").expect("空でない入力");
+        let m = NameMatcher::parse_masks("desktop.ini").expect("non-empty input");
         assert!(m.matches("desktop.ini", "desktop.ini"));
         assert!(!m.matches("xdesktop.ini.bak", "xdesktop.ini.bak"));
 
-        let m = NameMatcher::parse_masks("Thumbs.db;*.tmp").expect("空でない入力");
+        let m = NameMatcher::parse_masks("Thumbs.db;*.tmp").expect("non-empty input");
         assert!(m.matches("thumbs.db", "thumbs.db"));
         assert!(m.matches("a.tmp", "a.tmp"));
         assert!(!m.matches("thumbs.db.bak", "thumbs.db.bak"));
@@ -334,9 +352,9 @@ mod tests {
 
     #[test]
     fn from_masks_keeps_element_boundaries() {
-        // `a;b` は Windows で有効なファイル名。要素の中の `;` を区切りに読むと、その名前を
-        // 隠せずに無関係な `a` と `b` を隠す（PR#2158 レビュー P2）。
-        let m = NameMatcher::from_masks(&["a;b", " *.TMP "]).expect("空でない入力");
+        // `a;b` is a valid file name on Windows. Reading a `;` inside an element as a separator would
+        // fail to hide that name and hide the unrelated `a` and `b` (PR#2158 review P2).
+        let m = NameMatcher::from_masks(&["a;b", " *.TMP "]).expect("non-empty input");
         assert!(m.matches("a;b", "a;b"));
         assert!(!m.matches("a", "a"));
         assert!(!m.matches("b", "b"));
@@ -347,22 +365,22 @@ mod tests {
 
     #[test]
     fn regex_form_matches_the_original_name_anywhere() {
-        // 固定していない限り部分一致だが、`^` は効く（大小混在の名前にも既定で当たる）。
+        // It is a partial match unless anchored, but `^` works (it hits mixed-case names by default too).
         assert!(matches(r"m/^img\d+/", "IMG12.jpg"));
         assert!(!matches(r"m/^img\d+/", "x_img1.jpg"));
     }
 
     #[test]
     fn a_regex_can_opt_out_of_case_insensitivity() {
-        // 小文字化済みの名前しか渡していなければ落ちるテスト（2 引数化を守る）。
+        // A test that fails if only lowercased names are passed (it guards the two-argument form).
         assert!(matches("m/(?-i)^IMG/", "IMG12.jpg"));
         assert!(!matches("m/(?-i)^IMG/", "img02.png"));
     }
 
     #[test]
     fn the_regex_form_wins_over_the_mask_triggers() {
-        // `m/.*\.txt/` は `*` を含むが、マスクとして読まれない
-        // （マスクなら全体一致で `a_report.txt.bak` には当たらないはず）。
+        // `m/.*\.txt/` contains `*` but is not read as a mask
+        // (as a mask it would be a whole-name match and should not hit `a_report.txt.bak`).
         assert!(matches(r"m/.*\.txt/", "report.txt"));
         assert!(matches(r"m/.*\.txt/", "a_report.txt.bak"));
     }
@@ -373,17 +391,18 @@ mod tests {
             NameMatcher::try_parse("m/[a-/"),
             Err(NamePatternError::InvalidRegex(_))
         ));
-        // 全件一致にも条件なしにもならず、書いたとおりの文字列の部分一致へ倒れる
-        // （`matches` ヘルパーは `NameMatcher::parse` が `Some` を返すことを前提にしている）。
+        // It becomes neither a match of everything nor no condition; it falls back to a partial match
+        // of the string as written (the `matches` helper assumes that `NameMatcher::parse` returns
+        // `Some`).
         assert!(matches("m/[a-/", "x m/[a-/ y"));
         assert!(!matches("m/[a-/", "report.txt"));
     }
 
     #[test]
     fn an_unterminated_regex_falls_back_too() {
-        // `NameMatcher` は `Debug` を持たないので `unwrap_err` は使えない
-        // （`Ok` 側の値を表示できず要求を満たせない）。`.err()` で `Option<NamePatternError>`
-        // へ落としてから比べる。
+        // `NameMatcher` does not implement `Debug`, so `unwrap_err` cannot be used (it cannot display
+        // the `Ok` side's value and fails to meet the requirement). Convert to
+        // `Option<NamePatternError>` with `.err()` and then compare.
         assert_eq!(
             NameMatcher::try_parse("m/^img").err(),
             Some(NamePatternError::UnterminatedRegex)
@@ -396,15 +415,16 @@ mod tests {
             NameMatcher::try_parse("m//").err(),
             Some(NamePatternError::EmptyRegex)
         );
-        // 部分一致へ倒れる（`m/^img` という文字列そのものを探す）。
+        // It falls back to a partial match (searching for the string `m/^img` itself).
         assert!(matches("m/^img", "x m/^img y"));
         assert!(!matches("m/^img", "image.jpg"));
     }
 
     #[test]
     fn a_broken_regex_with_a_mask_trigger_still_falls_back_to_a_substring() {
-        // `m/*.txt` は閉じが無く、しかも `*` を含む。フォールバックを `NameMatcher::new`
-        // 経由で組むとマスク（全体一致）に読まれ、`m/a.txt` のような無関係な名前に当たる。
+        // `m/*.txt` has no closing and also contains `*`. If the fallback were built via
+        // `NameMatcher::new`, it would be read as a mask (whole-name match) and hit an unrelated
+        // name such as `m/a.txt`.
         assert!(matches("m/*.txt", "x m/*.txt y"));
         assert!(!matches("m/*.txt", "m/a.txt"));
         assert!(!matches("m/*.txt", "a.txt"));
@@ -413,7 +433,7 @@ mod tests {
     #[test]
     fn is_regex_is_the_routing_trigger() {
         assert!(is_regex("m/^r/"));
-        assert!(is_regex("  m/^r/  "), "trim してから判定する");
+        assert!(is_regex("  m/^r/  "), "it is judged after trimming");
         assert!(!is_regex("m"));
         assert!(!is_regex("*.txt"));
         assert!(!is_regex(""));
@@ -421,24 +441,26 @@ mod tests {
 
     #[test]
     fn mask_only_parsers_do_not_read_the_regex_form() {
-        // 設定の器（常時非表示パターン）は `m/` で始まる名前そのものを隠せる必要がある。
-        let m = NameMatcher::parse_masks("m/^img/").expect("空でない入力");
+        // The settings container (always-hidden patterns) must be able to hide a name that itself
+        // starts with `m/`.
+        let m = NameMatcher::parse_masks("m/^img/").expect("non-empty input");
         assert!(m.matches("m/^img/", "m/^img/"));
         assert!(!m.matches("img1.jpg", "img1.jpg"));
 
-        let m = NameMatcher::from_masks(&["m/^img/"]).expect("空でない入力");
+        let m = NameMatcher::from_masks(&["m/^img/"]).expect("non-empty input");
         assert!(m.matches("m/^img/", "m/^img/"));
         assert!(!m.matches("img1.jpg", "img1.jpg"));
     }
 
     #[test]
     fn the_reason_line_is_taken_from_the_regex_error() {
-        // regex クレートの書式そのもの（理由は最終行にある）。
+        // The format of the regex crate itself (the reason is on the last line).
         let raw = "regex parse error:\n    [a-\n    ^^\nerror: unclosed character class\n";
         assert_eq!(reason_of(raw), "error: unclosed character class");
-        // 1 行しか無いメッセージはそのまま。
+        // A message of only one line stays as is.
         assert_eq!(reason_of("boom"), "boom");
-        // 空なら元の文字列へ落ちる（理由を失って空文字を出さない）。
+        // If empty, it falls back to the original string (it does not lose the reason and output an
+        // empty string).
         assert_eq!(reason_of("   "), "   ");
     }
 }

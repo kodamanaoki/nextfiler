@@ -1,37 +1,39 @@
-//! コピー/移動から除外するパターン（`*.tmp;node_modules/`、#1406）。
+//! Patterns excluded from a copy/move (`*.tmp;node_modules/`, #1406).
 //!
-//! `;` 区切りの複数要素を OR で判定する点は [`NameMatcher`](crate::domain::name_matcher)
-//! のマスクと同じだが、こちらは要素ごとに「フォルダーだけに一致」を末尾 `/`（または `\`）で
-//! 指定できる——`node_modules/` は同名のファイルを除外しないが、`*.tmp` はファイルにも
-//! フォルダーにも一致する（`*.tmp` という名前のフォルダーも除ける）。
+//! Multiple `;`-separated elements are judged with OR, which is the same as the mask of
+//! [`NameMatcher`](crate::domain::name_matcher), but here "match folders only" can be specified per
+//! element with a trailing `/` (or `\`) — `node_modules/` does not exclude a file of the same name,
+//! whereas `*.tmp` matches both files and folders (a folder named `*.tmp` can also be excluded).
 //!
-//! ワイルドカードの読み方自体は一括リネーム・フィルター・検索と共通の
-//! [`wildcard_to_regex`] に委ねる（アプリ全体で 1 つに保つ）。
+//! How wildcards are read is delegated to [`wildcard_to_regex`], shared with batch rename, filters
+//! and search (keeping it single across the whole app).
 //!
-//! 照合は**名前 1 段**だけ（パスの階層は書けない）。転送では
-//! [`SubtreeFilter::Exclude`](crate::domain::file_system::SubtreeFilter::Exclude) として
-//! [`TransferSource::subtree`](crate::domain::file_system::TransferSource::subtree) に載り、
-//! 展開は `flatten_descend::expand_excluded` が行う。検索の `exclude:` トークン（#1400）も
-//! この型を値の解析に使える形にしてある。
+//! Matching is on **one name level** only (a path hierarchy cannot be written). In a transfer it is
+//! carried as [`SubtreeFilter::Exclude`](crate::domain::file_system::SubtreeFilter::Exclude) in
+//! [`TransferSource::subtree`](crate::domain::file_system::TransferSource::subtree), and the
+//! expansion is done by `flatten_descend::expand_excluded`. The `exclude:` token of search (#1400)
+//! is also made so that it can use this type to parse the value.
 
 use regex::RegexBuilder;
 
-/// 除外パターンの解析に失敗した理由。
+/// The reason parsing exclude patterns failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExcludePatternError {
-    /// 要素の中に区切り文字（`/` や `\`）が、末尾の「フォルダー限定」指定以外の位置にある。
-    /// 除外パターンは名前 1 段だけを表し、パスの階層を指定する形には対応しない。
+    /// An element has a separator character (`/` or `\`) at a position other than the trailing
+    /// "folders only" specification. An exclude pattern represents only one name level and does not
+    /// support the form that specifies a path hierarchy.
     PathSeparator(String),
 }
 
-/// 除外パターンの 1 要素。
+/// One element of the exclude patterns.
 #[derive(Clone, Debug)]
 struct ExcludeElement {
-    /// 元の綴り（trim 済み、フォルダー限定の末尾区切りを含む）。比較・表示用。
+    /// The original spelling (trimmed, including the trailing separator of folders-only). For
+    /// comparison and display.
     source: String,
-    /// 全体一致の正規表現（大小文字無視）。
+    /// A full-match regular expression (case-insensitive).
     regex: regex::Regex,
-    /// 末尾 `/` または `\` を剥がして作った要素か（フォルダーにだけ一致）。
+    /// Whether it is an element made by stripping a trailing `/` or `\` (matches folders only).
     dir_only: bool,
 }
 
@@ -41,25 +43,25 @@ impl PartialEq for ExcludeElement {
     }
 }
 
-/// 除外パターン（`;` 区切りの複数要素、#1406）。
+/// Exclude patterns (multiple `;`-separated elements, #1406).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ExcludePatterns {
     elements: Vec<ExcludeElement>,
-    /// 入力の原文（trim 済み）。履歴保存と表示用。
+    /// The original text of the input (trimmed). For history storage and display.
     source: String,
 }
 
 impl ExcludePatterns {
-    /// 生の入力から除外パターンを組み立てる。
+    /// Builds exclude patterns from raw input.
     ///
-    /// `;` 区切りの各要素は前後の空白を trim し、空要素は無視する。全要素が空、または入力が
-    /// 空白のみなら `Ok(None)`。
+    /// Each `;`-separated element is trimmed of leading and trailing whitespace, and empty elements
+    /// are ignored. `Ok(None)` if all elements are empty or the input is only whitespace.
     ///
-    /// 要素の末尾が `/` または `\` 1 個なら、それを剥がした残りが「フォルダーだけに一致」する
-    /// 名前になる。末尾に区切りが無ければファイル・フォルダー両方に一致する。剥がした後の
-    /// 残りに区切り文字が含まれる（`a/b` のように途中に区切りがある）、または残りが空
-    /// （`/` 単独）なら [`ExcludePatternError::PathSeparator`] を返す——除外パターンは名前
-    /// 1 段だけを表す。
+    /// If an element ends with a single `/` or `\`, what remains after stripping it becomes a name
+    /// that "matches folders only". Without a trailing separator it matches both files and folders.
+    /// If what remains after stripping contains a separator character (a separator in the middle,
+    /// as in `a/b`), or what remains is empty (`/` alone), it returns
+    /// [`ExcludePatternError::PathSeparator`] — an exclude pattern represents only one name level.
     pub fn parse(input: &str) -> Result<Option<Self>, ExcludePatternError> {
         let source = input.trim().to_string();
         let mut elements = Vec::new();
@@ -79,8 +81,8 @@ impl ExcludePatterns {
             let regex = RegexBuilder::new(&pattern)
                 .case_insensitive(true)
                 .build()
-                // wildcard_to_regex は常にコンパイル可能な正規表現を返す
-                // （リテラルは regex::escape 済み、文字集合は試験コンパイル済み）。
+                // wildcard_to_regex always returns a compilable regular expression (literals are
+                // already regex::escape'd, and character sets are already trial-compiled).
                 .expect("wildcard_to_regex must produce a compilable pattern");
             elements.push(ExcludeElement {
                 source: raw.to_string(),
@@ -94,15 +96,15 @@ impl ExcludePatterns {
         Ok(Some(Self { elements, source }))
     }
 
-    /// `name` がこの除外パターンのいずれかに一致するか。フォルダー限定の要素は `is_dir` が
-    /// 真のときだけ効く。
+    /// Whether `name` matches any of these exclude patterns. A folders-only element takes effect
+    /// only when `is_dir` is true.
     pub fn excludes(&self, name: &str, is_dir: bool) -> bool {
         self.elements
             .iter()
             .any(|e| (!e.dir_only || is_dir) && e.regex.is_match(name))
     }
 
-    /// 入力の原文（trim 済み）。履歴保存と表示用。
+    /// The original text of the input (trimmed). For history storage and display.
     pub fn source(&self) -> &str {
         &self.source
     }

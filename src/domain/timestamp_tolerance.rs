@@ -1,74 +1,85 @@
-//! 更新日時の許容誤差（#1485）。**どこまでの差を「同時刻」とみなすか**を設定から解いた形。
+//! The tolerance of modification times (#1485). The form, resolved from settings, of **how large a
+//! difference is regarded as "the same time"**.
 //!
-//! FAT/exFAT の更新日時は 2 秒粒度で、クラウド FS も往復で秒未満が丸められることがある。
-//! アーカイブの DOS 時刻も同じく 2 秒粒度。厳密比較にすると、同一内容のファイルが往復した
-//! というだけで恒久的に「新しい / 古い」と判定され続ける。
+//! The modification time of FAT/exFAT has 2-second granularity, and cloud file systems can also have
+//! sub-second parts rounded off by a round trip. The DOS time of archives likewise has 2-second
+//! granularity. With strict comparison, a file of identical content would be judged permanently
+//! "newer / older" merely because it made a round trip.
 //!
-//! # 適用する判定
+//! # Judgments it applies to
 //!
-//! - [フォルダー比較でマーク](crate::application::folder_compare)（#861）の「逆ペインより新しい」
-//! - [フォルダー同期](crate::application::folder_sync)（#940）の差分判定（同じ索引を通る）
-//! - [上書き確認ダイアログ](crate::presentation::dialogs::overwrite_confirm_dialog)の「新しい」印
+//! - "Newer than the opposite pane" of [marking by folder comparison](crate::application::folder_compare)
+//!   (#861)
+//! - The difference judgment of [folder sync](crate::application::folder_sync) (#940) (it goes
+//!   through the same index)
+//! - The "newer" mark of the [overwrite confirmation dialog](crate::presentation::dialogs::overwrite_confirm_dialog)
 //!
-//! # 適用しない判定
+//! # Judgments it does not apply to
 //!
-//! **無人モードの「新しい方を残す」**（#1448）は据え置き＝厳密比較のまま。ローカルのネイティブ
-//! 転送はこの方針を Windows シェルの `FOFX_KEEPNEWERFILE` に預けており、許容差を渡す手段が
-//! 無い。クロス FS 側だけ緩めると、**同じ設定・同じ操作が宛先の種類で別物になる**——
-//! `local_filesystem::transfer` が `expand_colliding_folders` でわざわざ粒度を揃えているのと
-//! 同じ理由で、ここは割らない。
+//! **"Keep the newer" in unattended mode** (#1448) is left as is = strict comparison. Local native
+//! transfer entrusts this policy to the Windows shell's `FOFX_KEEPNEWERFILE`, and there is no way to
+//! pass a tolerance. If only the cross-file-system side were loosened, **the same setting and the
+//! same operation would become different things depending on the kind of destination** — for the
+//! same reason that `local_filesystem::transfer` goes out of its way to align granularity with
+//! `expand_colliding_folders`, this is not split here.
 //!
-//! # 単一ソース
+//! # Single source
 //!
-//! 比較そのものは [`TimestampTolerance::is_newer`] だけが持つ。判定側が各々 `>` を書くと、
-//! 許容差を足した層と足していない層が混ざり、同じ 2 つのファイルが画面のどこを見るかで
-//! 「新しい」だったり「同じ」だったりする。設定から解くのは
-//! [`AppConfig::timestamp_tolerance`](crate::domain::config::AppConfig::timestamp_tolerance)
-//! の 1 か所（#1448 の `unattended_policy` と同じ規約）。
+//! The comparison itself is held only by [`TimestampTolerance::is_newer`]. If each judging side
+//! wrote its own `>`, layers with the tolerance added and layers without it would get mixed, and the
+//! same two files would be "newer" or "the same" depending on where on the screen one looks.
+//! Resolving from settings is done in one place,
+//! [`AppConfig::timestamp_tolerance`](crate::domain::config::AppConfig::timestamp_tolerance) (the
+//! same convention as the `unattended_policy` of #1448).
 
 use std::time::{Duration, SystemTime};
 
-/// 未設定のときの許容差（秒）。
+/// The tolerance (seconds) when unset.
 ///
-/// FAT/exFAT・DOS 時刻の粒度に合わせた 2 秒。#1485 以前は
-/// [`folder_compare`](crate::application::folder_compare) が同じ値を定数で持っていたので、
-/// 比較マークとフォルダー同期にとっては**既定のままなら挙動が変わらない**。上書き確認ダイアログの
-/// 「新しい」印だけは厳密比較だったため、既定でも印の出方が変わる（それが #1485 の狙い）。
+/// 2 seconds, matching the granularity of FAT/exFAT and DOS time. Before #1485,
+/// [`folder_compare`](crate::application::folder_compare) held the same value as a constant, so for
+/// comparison marking and folder sync **the behavior does not change if left at the default**. Only
+/// the "newer" mark of the overwrite confirmation dialog used strict comparison, so how the mark
+/// appears changes even at the default (that is the aim of #1485).
 pub const DEFAULT_TOLERANCE_SECS: u32 = 2;
 
-/// 設定で受け付ける上限（秒）＝ 1 日。
+/// The upper limit (seconds) accepted in settings = 1 day.
 ///
-/// 夏時間の 1 時間差（3600）を吸収したい運用が実在するので秒単位では足りないが、無制限にすると
-/// 「何もかも同時刻」になり比較機能そのものが黙って死ぬ。読み出し時にここへクランプする
-/// （`watch.debounce_ms` / `icons.timeout_ms` と同じ規約——**クランプは解決側が持つ**）。
+/// There are real operations that want to absorb the 1-hour difference of daylight saving time
+/// (3600), so seconds alone are not enough, but if it were unlimited it would become "everything is
+/// the same time" and the comparison feature itself would silently die. It is clamped here when read
+/// (the same convention as `watch.debounce_ms` / `icons.timeout_ms` — **the resolving side owns the
+/// clamp**).
 pub const MAX_TOLERANCE_SECS: u32 = 24 * 60 * 60;
 
-/// 更新日時の比較で「同時刻」とみなす差（#1485）。
+/// The difference regarded as "the same time" when comparing modification times (#1485).
 ///
-/// `Duration::ZERO` は厳密比較（1ns でも差があれば新旧が付く）。
+/// `Duration::ZERO` is strict comparison (a new/old order is assigned if there is even a 1 ns
+/// difference).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct TimestampTolerance(Duration);
 
 impl Default for TimestampTolerance {
-    /// 未設定＝[`DEFAULT_TOLERANCE_SECS`]。
+    /// Unset = [`DEFAULT_TOLERANCE_SECS`].
     fn default() -> Self {
         Self::from_secs(DEFAULT_TOLERANCE_SECS)
     }
 }
 
 impl TimestampTolerance {
-    /// 厳密比較（許容差なし）。
+    /// Strict comparison (no tolerance).
     pub const STRICT: Self = Self(Duration::ZERO);
 
-    /// 秒から作る。[`MAX_TOLERANCE_SECS`] を超える値はそこへクランプする。
+    /// Builds from seconds. A value above [`MAX_TOLERANCE_SECS`] is clamped to it.
     pub fn from_secs(secs: u32) -> Self {
         Self(Duration::from_secs(secs.min(MAX_TOLERANCE_SECS) as u64))
     }
 
-    /// 設定に書かれた値から解く。`None`（未設定）は [`DEFAULT_TOLERANCE_SECS`]。
+    /// Resolves from the value written in settings. `None` (unset) is [`DEFAULT_TOLERANCE_SECS`].
     ///
-    /// **`Some(0)` は厳密比較**で、未設定とは別物。「既定に戻す」と「誤差を許さない」を
-    /// 同じ値へ畳むと、厳密比較を選べなくなる。
+    /// **`Some(0)` is strict comparison** and is a different thing from unset. If "return to the
+    /// default" and "allow no error" were folded into the same value, strict comparison could no
+    /// longer be chosen.
     pub fn from_config_secs(secs: Option<u32>) -> Self {
         match secs {
             Some(secs) => Self::from_secs(secs),
@@ -76,19 +87,22 @@ impl TimestampTolerance {
         }
     }
 
-    /// 解決後の秒数。設定パネルは保存済みの生値（`Option<u32>`）をそのまま出すので、これを
-    /// 読むのは**クランプと既定の解決結果を確かめる側**（テスト・診断）になる。
+    /// The number of seconds after resolution. The settings panel shows the saved raw value
+    /// (`Option<u32>`) as is, so the one that reads this is **the side that confirms the result of
+    /// clamping and default resolution** (tests, diagnostics).
     pub fn as_secs(self) -> u32 {
         self.0.as_secs() as u32
     }
 
-    /// `a` が `b` より許容差を**超えて**新しいか。
+    /// Whether `a` is newer than `b` by **more than** the tolerance.
     ///
-    /// どちらかが不明なら `false`。判定できないものを「新しい」と扱うと、差分コピーの対象が
-    /// 「本当に新しいもの」より広がってしまうため、不明側は差分なしへ倒す（#861 からの規約）。
+    /// `false` if either is unknown. Treating something that cannot be judged as "newer" would
+    /// widen the targets of differential copy beyond "what is really newer", so the unknown side
+    /// falls to "no difference" (a convention since #861).
     ///
-    /// 境界は**超えたときだけ**真——許容差 2 秒でちょうど 2 秒の差は「同時刻」。FAT の粒度が
-    /// 2 秒なので、丸めで生じうる最大の差がちょうど 2 秒になる。
+    /// The boundary is true **only when exceeded** — with a tolerance of 2 seconds, a difference of
+    /// exactly 2 seconds is "the same time". The granularity of FAT is 2 seconds, so the largest
+    /// difference that rounding can produce is exactly 2 seconds.
     pub fn is_newer(self, a: Option<SystemTime>, b: Option<SystemTime>) -> bool {
         let (Some(a), Some(b)) = (a, b) else {
             return false;
@@ -115,7 +129,8 @@ mod tests {
         assert_eq!(TimestampTolerance::STRICT.as_secs(), 0);
     }
 
-    /// 未設定と `0` は別物。畳むと厳密比較を選べなくなる。
+    /// Unset and `0` are different things. Folding them would make strict comparison impossible to
+    /// choose.
     #[test]
     fn an_explicit_zero_is_strict_but_absent_is_the_default() {
         assert_eq!(
@@ -140,20 +155,27 @@ mod tests {
         );
     }
 
-    /// ちょうど許容差ぶんの差は「同時刻」で、そこを少しでも超えると「新しい」。
+    /// A difference of exactly the tolerance is "the same time", and exceeding it even slightly is
+    /// "newer".
     ///
-    /// 刻みに 1µs を使うのは、`SystemTime` の分解能が OS で違うため（Windows は FILETIME の
-    /// 100ns 刻み）。1ns を足しても丸められて同じ時刻になり、**境界を測れていないのに
-    /// 緑になる**テストができてしまう。
+    /// 1 µs is used as the step because the resolution of `SystemTime` differs by OS (Windows uses
+    /// the 100 ns steps of FILETIME). Adding 1 ns would be rounded to the same time, and a test that
+    /// **goes green without measuring the boundary** would result.
     #[test]
     fn the_boundary_is_exclusive() {
         let two = TimestampTolerance::from_secs(2);
-        assert!(!two.is_newer(at(102), at(100)), "ちょうど 2 秒差は同時刻");
+        assert!(
+            !two.is_newer(at(102), at(100)),
+            "a difference of exactly 2 seconds is the same time"
+        );
         let just_over = Some(UNIX_EPOCH + Duration::from_secs(102) + Duration::from_micros(1));
-        assert!(two.is_newer(just_over, at(100)), "2 秒を超えたら新しい");
+        assert!(
+            two.is_newer(just_over, at(100)),
+            "beyond 2 seconds is newer"
+        );
     }
 
-    /// 厳密比較では秒未満の差でも新旧が付く。
+    /// With strict comparison, even a sub-second difference assigns new/old.
     #[test]
     fn strict_separates_the_smallest_difference() {
         let strict = TimestampTolerance::STRICT;
@@ -162,7 +184,7 @@ mod tests {
         assert!(strict.is_newer(epsilon, at(100)));
     }
 
-    /// 古い側・欠測はどちらも `false`。
+    /// The older side and a missing value are both `false`.
     #[test]
     fn older_or_unknown_is_not_newer() {
         let two = TimestampTolerance::from_secs(2);

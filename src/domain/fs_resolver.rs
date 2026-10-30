@@ -1,101 +1,117 @@
-//! ロケーション（[`VirtualPath`]）を、その場所を実際に読める [`FileSystem`] へ解決する
-//! 一方向の入口（#652 / #1318）。
+//! A one-way entry point that resolves a location ([`VirtualPath`]) into a [`FileSystem`] that can
+//! actually read that place (#652 / #1318).
 //!
-//! ローカルしか読まない実装は `local_fs` を直接持てば済むが、クラウド
-//! （Google Drive / OneDrive / SharePoint / Dropbox / Box）や接続型 FS を読むには、認証済み
-//! トークン・接続キャッシュを抱えたその FS が要る。生成は遅延・認証依存で、その配線は
-//! `SchemeProvider` レジストリ（application 層）が既に持っている。**そこへ戻って解決する
-//! ための入口**がこのトレイトで、infrastructure 側の疑似 FS が application 層の具体
-//! レジストリに依存しないようにする。
+//! An implementation that reads only local files can just hold `local_fs` directly, but to read the
+//! cloud (Google Drive / OneDrive / SharePoint / Dropbox / Box) or a connection file system, it needs
+//! that FS with its authenticated token and connection cache. Creation is lazy and
+//! authentication-dependent, and the `SchemeProvider` registry (application layer) already holds
+//! that wiring. This trait is **the entry point for going back there to resolve**, so that the
+//! pseudo FSes on the infrastructure side do not depend on the concrete registry of the application
+//! layer.
 //!
-//! # 使う側は 3 つある
+//! # There are three users
 //!
-//! - **検索の起点**（`search://` のバックエンド, #652）… 1 回だけ解決し、以後はその 1 つの
-//!   基底 FS を走査・委譲に使う。
-//! - **タグ集約の項目**（`tag://{id}`, #1318）… **項目ごとに**解決する。付与されたアイテムは
-//!   あらゆる場所にあるので、1 つの基底では表せない。実体は続く `get_item` が引くので、
-//!   門番を持たない [`resolve_location_unverified`](
-//!   LocationFileSystemResolver::resolve_location_unverified) を使う（#2142）。
-//! - **タグ掃除**（#1319 / #2138）… 付与キーごとに背景スレッドで解決し、`try_exists` で
-//!   実体を確かめる。集約の項目と同じ理由で門番なしの `resolve_location_unverified` を使う。
+//! - **The origin of a search** (the backend of `search://`, #652) ... resolved only once, and
+//!   afterwards that one base FS is used for traversal and delegation.
+//! - **Items of tag aggregation** (`tag://{id}`, #1318) ... resolved **per item**. The attached
+//!   items are everywhere, so a single base cannot represent them. The entity is looked up by the
+//!   following `get_item`, so it uses
+//!   [`resolve_location_unverified`](LocationFileSystemResolver::resolve_location_unverified),
+//!   which has no gatekeeper (#2142).
+//! - **Tag cleanup** (#1319 / #2138) ... resolved per attachment key on a background thread, and
+//!   the entity is confirmed with `try_exists`. For the same reason as the aggregation items, it
+//!   uses `resolve_location_unverified` without a gatekeeper.
 //!
-//! 門番つきの [`resolve_location`](LocationFileSystemResolver::resolve_location) を引くのは
-//! 検索の起点だけ。
+//! Only the origin of a search calls the gatekeeper-equipped
+//! [`resolve_location`](LocationFileSystemResolver::resolve_location).
 //!
-//! 使う側ごとに別々のトレイトを持たせない（かつては `SearchBaseResolver` という検索専用の
-//! 名前だった）のは、**同じ 1 つの実装**（`SchemeLocationResolver`）が全部に答えるため。
-//! 名前とメソッドを分けると、片方の契約だけを直したときにもう片方が取り残される。
+//! The reason a separate trait is not given to each user (it was once named `SearchBaseResolver`,
+//! dedicated to search) is that **the same single implementation** (`SchemeLocationResolver`)
+//! answers all of them. If the names and methods were split, fixing the contract of one would leave
+//! the other behind.
 //!
-//! # 1 回の走査の中では同じ書庫の FS を共有する（#2146）
+//! # Within one traversal, the FS of the same archive is shared (#2146)
 //!
-//! トレイト自身は現在地の文脈を渡さない（下記）が、タグ集約の列挙とタグ掃除は**付与キーを
-//! まとめて走査する**ので、同じ書庫（`archive_path`）を指すキーが N 件あれば書庫 FS を N 回
-//! 作ることになる。走査する側は [`ScopedLocationResolver`] で包み、**その走査の中だけ**
-//! `archive_path` ごとに FS を共有する。
+//! The trait itself does not pass the context of the current location (see below), but the
+//! enumeration of tag aggregation and tag cleanup **traverse the attachment keys in bulk**, so if
+//! there are N keys that point at the same archive (`archive_path`), the archive FS would be created
+//! N times. The traversing side wraps with [`ScopedLocationResolver`], and **only within that
+//! traversal** shares the FS per `archive_path`.
 //!
-//! 効くのは**ネスト書庫**——共有しないと項目ごとに親を開いて内側を一時ファイルへ書き出す
-//! （`spill_to_temp`）。物理書庫の FS 生成は provider を選んで構造体を組むだけで I/O が無く、
-//! 続く `get_item` / `try_exists` が項目ごとに書庫を開いて親を列挙するのは**共有しても変わらない**
-//! （`ArchiveFileSystem` はエントリの記憶を持たない）。物理書庫の再オープンを減らすのは別の話。
+//! What it helps is **nested archives** — without sharing, the parent is opened for each item and
+//! the inner one is written out to a temporary file (`spill_to_temp`). Creating the FS of a physical
+//! archive only selects a provider and assembles a struct, with no I/O, and the following
+//! `get_item` / `try_exists` opening the archive for each item and enumerating the parent **does not
+//! change even with sharing** (`ArchiveFileSystem` has no memory of entries). Reducing the reopening
+//! of physical archives is a separate matter.
 
 use crate::domain::FileSystem;
 use crate::domain::error::AppError;
 use crate::domain::virtual_path::VirtualPath;
 use std::sync::Arc;
 
-/// ロケーションを、そこを読める [`FileSystem`] へ解決する。
+/// Resolves a location into a [`FileSystem`] that can read it.
 ///
-/// 解決は「まだどこにも居ない時点」の解決と同じ扱いで、**現在地の文脈は渡さない**。対象は
-/// 現在地と無関係に URL から復元されるためで、アーカイブ FS の再利用のような文脈依存の
-/// 最適化を効かせる根拠が無い（#1199 と同じ理由）。
+/// Resolution is treated the same as resolution "at a time when we are nowhere yet", and **the
+/// context of the current location is not passed**. This is because the target is restored from a
+/// URL regardless of the current location, and there is no basis for applying a context-dependent
+/// optimization such as reusing an archive FS (the same reason as #1199).
 pub trait LocationFileSystemResolver: Send + Sync {
-    /// `location` を読める `FileSystem` を返す。未ログイン・未設定のクラウドでは、その
-    /// 場所へ直接ナビゲートしたときと**同じエラー**を返す。
+    /// Returns an `FileSystem` that can read `location`. For a cloud that is not signed in or not
+    /// configured, it returns **the same error** as when navigating directly to that place.
     fn resolve_location(&self, location: &VirtualPath) -> Result<Arc<dyn FileSystem>, AppError>;
 
-    /// `location` の**場所**を読める `FileSystem` を返すが、`location` 自身の実在は確かめない
-    /// （#2138）。[`resolve_location`](Self::resolve_location) は書庫（`archive://`）と
-    /// シェル（`shell://`）で「そのパスが在るか」の門番を持ち、無ければ `PathNotFound` を
-    /// 返す。呼ぶ側が自分で実在を引くとき（タグ集約の項目は `get_item`、タグ掃除は
-    /// `try_exists`。#2142 / #2138）はその門番が二重になり、
-    /// 書庫では同じ書庫を 2 回開くうえ、門番の `Err` と「確かに無い」の区別が呼ぶ側に
-    /// 届かない。エラーの契約は `resolve_location` と同じ（未ログイン・未設定は同じ `Err`）。
+    /// Returns an `FileSystem` that can read the **place** of `location`, but does not confirm the
+    /// existence of `location` itself (#2138). [`resolve_location`](Self::resolve_location) has a
+    /// gatekeeper for "does that path exist" for archives (`archive://`) and the shell
+    /// (`shell://`), and returns `PathNotFound` if it does not. When the caller looks up existence
+    /// itself (`get_item` for tag aggregation items, `try_exists` for tag cleanup. #2142 / #2138),
+    /// that gatekeeper is doubled, and for an archive the same archive is opened twice, and the
+    /// distinction between the gatekeeper's `Err` and "certainly does not exist" does not reach the
+    /// caller. The error contract is the same as `resolve_location` (not signed in / not configured
+    /// give the same `Err`).
     fn resolve_location_unverified(
         &self,
         location: &VirtualPath,
     ) -> Result<Arc<dyn FileSystem>, AppError>;
 }
 
-/// 1 回の走査（タグ集約の列挙・タグ掃除）の範囲で、同じ書庫を指すキーの書庫 FS を共有する
-/// 解決口（#2146）。
+/// A resolution entry that shares the archive FS for keys pointing at the same archive within the
+/// scope of one traversal (tag aggregation enumeration, tag cleanup) (#2146).
 ///
-/// [`LocationFileSystemResolver`] は現在地の文脈を持たないので、`archive://` のキーを解決する
-/// たびに `ArchiveSchemeProvider` が書庫 FS を作り直す。走査の 1 回ぶんをこの型で包むと、
-/// `VirtualPath::Archive` の `archive_path` が **`==` で等しい**（navigator が同一書庫内の
-/// 移動で FS を再利用するときと同じ比較）キーは、最初に解決した FS をそのまま返す。
+/// [`LocationFileSystemResolver`] has no context of the current location, so every time an
+/// `archive://` key is resolved, `ArchiveSchemeProvider` recreates the archive FS. If one
+/// traversal's worth is wrapped with this type, keys whose `archive_path` of `VirtualPath::Archive`
+/// is **equal under `==`** (the same comparison the navigator uses when it reuses an FS for movement
+/// within the same archive) get the FS resolved first, as is.
 ///
-/// # `ResolveContext::current` を埋める形にしない理由（#1199 との違い）
+/// # Why `ResolveContext::current` is not filled in (the difference from #1199)
 ///
-/// #1199 の事故は「解決対象自身を現在地として渡す」形で、パスだけを見る再利用条件が真になり
-/// **その書庫の FS ではない FS** が返った。ここで表に入る FS は、その `archive_path` を持つ
-/// キーを実際に解決して得たものだけなので、返るのは必ずその書庫の FS である。
+/// The accident of #1199 was the shape of "passing the resolution target itself as the current
+/// location", where the reuse condition that looks only at the path became true and **an FS that is
+/// not the FS of that archive** was returned. The FSes that enter the table here are only those
+/// obtained by actually resolving a key having that `archive_path`, so what is returned is always
+/// the FS of that archive.
 ///
-/// # 走査をまたいでは持たない
+/// # It is not kept across traversals
 ///
-/// 表の寿命はこの値の寿命＝走査 1 回。列挙のたびに作り直すのは、書庫ファイルが差し替わっても
-/// 古い FS を返し続けないため（navigator が「現在地なし」を同じパスとして扱わないのと同じ
-/// 理由）。解決の失敗は表に入れない——次のキーで改めて解決し、その `Err` を呼ぶ側へ返す。
+/// The lifetime of the table is the lifetime of this value = one traversal. It is recreated at every
+/// enumeration so that it does not keep returning an old FS even if the archive file is replaced
+/// (the same reason the navigator does not treat "no current location" as the same path). A failure
+/// of resolution is not put into the table — the next key is resolved again, and its `Err` is
+/// returned to the caller.
 ///
-/// 裏返しに、走査のあいだは解決したすべての書庫 FS（ネストなら一時ディレクトリごと）が
-/// 生き続ける。キーごとに drop していた以前より一時ファイルの同時滞留は増えるが、書庫の
-/// 種類ぶん（キーの件数ではない）で、走査が終われば全部消える。
+/// Conversely, during a traversal all the resolved archive FSes (together with the temporary
+/// directories, for nested ones) stay alive. The simultaneous residence of temporary files increases
+/// compared to before, when each was dropped per key, but it is by the number of archive kinds (not
+/// the number of keys), and all of it disappears when the traversal ends.
 ///
-/// 書庫以外のバリアントは素通し。クラウド・接続型の FS は provider 側が接続ごとに保持して
-/// おり、解決は表引きなので共有する意味が無い。
+/// Variants other than archives pass through. For cloud and connection file systems, the provider side
+/// holds them per connection, and resolution is a table lookup, so there is no point in sharing.
 pub struct ScopedLocationResolver<'a> {
     inner: &'a dyn LocationFileSystemResolver,
-    /// `archive_path` → その書庫の FS。`VirtualPath` は `Hash` を持たないので線形探索
-    /// （走査 1 回に現れる書庫の種類は少ない）。
+    /// `archive_path` → the FS of that archive. `VirtualPath` has no `Hash`, so a linear search is
+    /// used (few kinds of archives appear in one traversal).
     archives: Vec<(VirtualPath, Arc<dyn FileSystem>)>,
 }
 
@@ -107,8 +123,8 @@ impl<'a> ScopedLocationResolver<'a> {
         }
     }
 
-    /// [`LocationFileSystemResolver::resolve_location_unverified`] と同じ契約で、書庫の
-    /// キーだけはこの走査の中で解決済みの FS を共有する。
+    /// The same contract as [`LocationFileSystemResolver::resolve_location_unverified`], except that
+    /// only archive keys share the FS already resolved within this traversal.
     pub fn resolve_unverified(
         &mut self,
         location: &VirtualPath,
@@ -137,8 +153,8 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::Mutex;
 
-    /// 解決のたびに新しい FS を作って返し、呼び出しを記録する解決口。`fail` に前方一致する
-    /// キーは `Err` を返す。
+    /// A resolution entry that creates and returns a new FS on every resolution and records the
+    /// calls. A key that prefix-matches `fail` returns `Err`.
     struct FreshEveryTime {
         calls: Mutex<Vec<String>>,
         fail: Vec<String>,
@@ -162,7 +178,7 @@ mod tests {
             location: &VirtualPath,
         ) -> Result<Arc<dyn FileSystem>, AppError> {
             panic!(
-                "走査は門番つきの resolve_location を通らない: {}",
+                "a traversal does not go through the gatekeeper-equipped resolve_location: {}",
                 location.to_canonical_url()
             );
         }
@@ -187,10 +203,12 @@ mod tests {
         VirtualPath::from_archive(PathBuf::from(zip), PathBuf::from(name))
     }
 
-    /// 同じ書庫のキーは 1 スコープの中で 1 回だけ解決し、同じ FS を返す（#2146）。
+    /// Keys of the same archive are resolved only once within one scope and return the same FS
+    /// (#2146).
     ///
-    /// 表を引かずに毎回 inner を呼ぶ変異（呼び出し 5 回）と、`archive_path` でなくキー全体で
-    /// 比較する変異（同じく 5 回）で落ちる。書庫が違えば別の FS を作り、物理のキーは素通し。
+    /// It fails under the mutation that calls inner every time without consulting the table (5
+    /// calls), and under the mutation that compares by the whole key rather than `archive_path` (also
+    /// 5 calls). A different archive creates a different FS, and physical keys pass through.
     #[test]
     fn keys_in_the_same_archive_share_one_fs_within_a_scope() {
         let inner = FreshEveryTime::new();
@@ -208,9 +226,9 @@ mod tests {
 
         assert!(
             Arc::ptr_eq(&x, &y) && Arc::ptr_eq(&x, &z),
-            "a.zip の 3 件は同じ FS"
+            "the 3 items of a.zip are the same FS"
         );
-        assert!(!Arc::ptr_eq(&x, &w), "b.zip は別の FS");
+        assert!(!Arc::ptr_eq(&x, &w), "b.zip is a different FS");
         assert_eq!(
             inner.calls(),
             vec![
@@ -218,11 +236,12 @@ mod tests {
                 "archive:///C:/x/b.zip!/w.txt".to_string(),
                 "file:///C:/x/plain.txt".to_string(),
             ],
-            "書庫ごとに最初のキーで 1 回だけ解決し、物理は素通し"
+            "each archive is resolved only once with its first key, and physical ones pass through"
         );
     }
 
-    /// スコープをまたいでは共有しない。書庫ファイルが差し替わっても、次の列挙は開き直す。
+    /// It is not shared across scopes. Even if the archive file is replaced, the next enumeration
+    /// opens it again.
     #[test]
     fn a_new_scope_opens_the_archive_again() {
         let inner = FreshEveryTime::new();
@@ -239,7 +258,8 @@ mod tests {
         assert_eq!(inner.calls().len(), 2);
     }
 
-    /// 解決の失敗は表に入れない。同じ書庫の次のキーは改めて解決し、その `Err` を返す。
+    /// A failure of resolution is not put into the table. The next key of the same archive is
+    /// resolved again and returns its `Err`.
     #[test]
     fn a_failed_resolution_is_not_shared() {
         let mut inner = FreshEveryTime::new();
@@ -252,7 +272,7 @@ mod tests {
         assert_eq!(
             inner.calls().len(),
             2,
-            "失敗した書庫は次のキーでも解決を試みる"
+            "an archive that failed is attempted to be resolved again with the next key"
         );
     }
 }

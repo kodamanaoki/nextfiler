@@ -1,28 +1,28 @@
-//! Mark of the Web（MotW）の URL セキュリティゾーン（#1373）。
+//! The URL security zone of Mark of the Web (MotW) (#1373).
 //!
-//! ブラウザーやメールクライアントなどインターネット越しに取得したことを知っているアプリは、
-//! ダウンロードしたファイルに NTFS の代替データストリーム `Zone.Identifier` を書く。中身は
-//! INI 形式で、`[ZoneTransfer]` セクションの `ZoneId=<n>` が取得元のセキュリティゾーンを表す
-//! （このモジュールが扱うのはこの `ZoneId` の解釈だけ。ストリームの読み書き自体は
-//! [`crate::infrastructure::zone_identifier`]）。
+//! Apps that know a file was obtained over the Internet, such as browsers and mail clients, write
+//! the NTFS alternate data stream `Zone.Identifier` to the downloaded file. The content is in INI
+//! format, and `ZoneId=<n>` in the `[ZoneTransfer]` section represents the security zone of the
+//! origin (all this module handles is the interpretation of this `ZoneId`. Reading and writing the
+//! stream itself is in [`crate::infrastructure::zone_identifier`]).
 //!
-//! Explorer のファイルのプロパティにある「セキュリティ: このファイルは他のコンピューターから
-//! 取得したものです。このコンピューターを保護するため、このファイルへのアクセスはブロックされる
-//! 可能性があります。」の「ブロックの解除」チェックボックスは、このストリーム自体の削除に等しい
-//! （#1373 のブロック解除機能もこれを行う）。
+//! The "Unblock" checkbox (`ブロックの解除`) in Explorer's file properties, under the message
+//! "Security: This file came from another computer and might be blocked to help protect this
+//! computer." (`セキュリティ: このファイルは他のコンピューターから取得したものです。このコンピューターを保護するため、このファイルへのアクセスはブロックされる可能性があります。`),
+//! is equivalent to deleting this stream itself (the unblock feature of #1373 also does this).
 //!
-//! # 実測（2026-09-20, Windows 11 26200, NTFS）
+//! # Measurement (2026-09-20, Windows 11 26200, NTFS)
 //!
-//! - `\\?\<path>:Zone.Identifier` は `GetFileAttributesW` / `CreateFileW`（読み）/
-//!   `DeleteFileW` にそのまま渡せる。存在しないストリームは `ERROR_FILE_NOT_FOUND`。
-//! - 読み取り専用ファイルのストリームを `DeleteFileW` すると `ERROR_ACCESS_DENIED`。
-//!   `FILE_ATTRIBUTE_READONLY` を外せば消せる。
-//! - ストリーム削除後もファイル本文と `LastWriteTime` は変わらない。
-//! - ディレクトリにも付けられ、同じ `DeleteFileW` で消せる。
-//! - 非 NTFS（FAT 等）では `path:stream` の形自体が `ERROR_INVALID_NAME` になる（未実測。
-//!   「無い」扱いにする）。
+//! - `\\?\<path>:Zone.Identifier` can be passed as is to `GetFileAttributesW` / `CreateFileW`
+//!   (read) / `DeleteFileW`. A stream that does not exist gives `ERROR_FILE_NOT_FOUND`.
+//! - `DeleteFileW` on the stream of a read-only file gives `ERROR_ACCESS_DENIED`. It can be deleted
+//!   once `FILE_ATTRIBUTE_READONLY` is removed.
+//! - After the stream is deleted, the file body and `LastWriteTime` do not change.
+//! - It can also be attached to a directory, and deleted with the same `DeleteFileW`.
+//! - On non-NTFS (FAT and the like), the form `path:stream` itself gives `ERROR_INVALID_NAME`
+//!   (not measured. It is treated as "absent").
 
-/// `Zone.Identifier` の `ZoneId=` が指す URL セキュリティゾーン。
+/// The URL security zone that `ZoneId=` of `Zone.Identifier` points at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ZoneId {
     LocalMachine,
@@ -30,12 +30,13 @@ pub enum ZoneId {
     Trusted,
     Internet,
     Restricted,
-    /// 値が無い・数値でない・0..=4 の範囲外。
+    /// No value, not numeric, or outside the range 0..=4.
     Unknown,
 }
 
 impl ZoneId {
-    /// 全バリアント（`roles_controller` の `every_zone_label_key_exists_in_both_catalogs` が走査に使う）。
+    /// All variants (used for iteration by `every_zone_label_key_exists_in_both_catalogs` of
+    /// `roles_controller`).
     pub const ALL: &'static [ZoneId] = &[
         ZoneId::LocalMachine,
         ZoneId::Intranet,
@@ -45,7 +46,7 @@ impl ZoneId {
         ZoneId::Unknown,
     ];
 
-    /// `URLZONE_*`（0..=4）を対応させる。範囲外は [`ZoneId::Unknown`]。
+    /// Maps `URLZONE_*` (0..=4). Out of range is [`ZoneId::Unknown`].
     pub fn from_id(id: u32) -> Self {
         match id {
             0 => ZoneId::LocalMachine,
@@ -57,11 +58,12 @@ impl ZoneId {
         }
     }
 
-    /// `Zone.Identifier` ストリーム本文（INI 形式）から `ZoneId=<n>` を読む。
+    /// Reads `ZoneId=<n>` from the body of the `Zone.Identifier` stream (INI format).
     ///
-    /// 大小文字は無視し、`=` の前後の空白・行頭の空白は許す。CRLF / LF どちらでも `lines()` が
-    /// 吸収する。`[ZoneTransfer]` 節見出しの有無は問わない（キーの一致だけで探す）。
-    /// 見つからない・数値として解釈できない場合は [`ZoneId::Unknown`]。
+    /// Case is ignored, and whitespace around the `=` and at the start of a line is allowed. Both
+    /// CRLF and LF are absorbed by `lines()`. The presence of the `[ZoneTransfer]` section heading
+    /// does not matter (it searches only by matching the key). If it is not found or cannot be
+    /// interpreted as a number, [`ZoneId::Unknown`].
     pub fn parse(text: &str) -> Self {
         for line in text.lines() {
             let line = line.trim_start();
@@ -79,7 +81,8 @@ impl ZoneId {
         ZoneId::Unknown
     }
 
-    /// 列のセル文言の i18n キー（動的キー解決用。en/ja の ftl に実在することは上のテストが縛る）。
+    /// The i18n key of the column's cell text (for dynamic key resolution. That it really exists in
+    /// the en/ja ftl is bound by the test above).
     pub fn label_key(self) -> &'static str {
         match self {
             ZoneId::LocalMachine => "zone-local-machine",

@@ -1,65 +1,72 @@
-//! 偽装を狙って組まれたファイル名の検出（#1372）。
+//! Detection of file names put together with the aim of disguise (#1372).
 //!
-//! 「拡張子が実際とは違って見えるように**作り込まれた**名前」だけを拾う。判定は名前の
-//! 文字列走査だけで完結し、FS への問い合わせも属性の参照も行わない（呼び出し元の
-//! [`RowDecorator`] は可視行ごと・再描画ごとに走るため）。
+//! Picks up only names that were **crafted** so that the extension looks different from what it
+//! really is. The judgment is completed by scanning the name string alone, and makes neither a query
+//! to the file system nor a lookup of attributes (because the caller, [`RowDecorator`], runs for
+//! every visible row and every repaint).
 //!
 //! [`RowDecorator`]: crate::application::item_model::RowDecorator
 //!
-//! # 拾うもの・拾わないもの
+//! # What it picks up and what it does not
 //!
-//! 3 つの規則はいずれも「うっかり生まれた名前」ではなく「**騙すために組んだ名前**」に
-//! 当たるよう、意図的に狭く書いてある。誤検出を出すと利用者が警告色を無視するようになり、
-//! 本当に危ないファイルが埋もれる——網を広げるより、外さないことを優先する。
+//! All three rules are deliberately written narrowly so that they hit "**names built to deceive**"
+//! and not "names that came about by accident". If false positives were produced, users would start
+//! ignoring the warning color and the files that are really dangerous would be buried — not missing
+//! one takes priority over casting a wider net.
 //!
-//! | 規則 | 例（拾う） | 例（拾わない） |
+//! | Rule | Example (picked up) | Example (not picked up) |
 //! | --- | --- | --- |
 //! | [`BidiControl`](SuspicionKind::BidiControl) | `photo\u{202E}gnp.exe` | — |
-//! | [`PaddedExtension`](SuspicionKind::PaddedExtension) | `document.txt          .exe` | `my file .txt`（空白 1 個） |
+//! | [`PaddedExtension`](SuspicionKind::PaddedExtension) | `document.txt          .exe` | `my file .txt` (one space) |
 //! | [`DoubleExtension`](SuspicionKind::DoubleExtension) | `invoice.pdf.exe` / `invoice.pdf.lnk` | `setup.v1.exe` / `data.tar.gz` |
 //!
-//! 2 つの拡張子規則は**隙間を作らないよう組んである**。拡張子の周りの空白は
-//! [`normalized`] が落とすので、`invoice.pdf .exe`（空白 1 個＝詰め物の閾値未満）も
-//! 二重拡張子として拾う。ここを繋がないと、`invoice.pdf.exe` に空白を 1 つ足すだけで
-//! 両方の規則をすり抜けられる。
+//! The two extension rules are **built so as to leave no gap**. Whitespace around the extension is
+//! dropped by [`normalized`], so `invoice.pdf .exe` (one space = below the padding threshold) is
+//! also picked up as a double extension. If this were not connected, merely adding one space to
+//! `invoice.pdf.exe` would slip past both rules.
 //!
-//! # 名前は「パス」ではない
+//! # A name is not a "path"
 //!
-//! 拡張子の切り出しに [`std::path::Path`] を通さない。`Path` は `/` と `\` をセパレーターと
-//! 解釈するが、ここへ来るのは 1 項目の**表示名**で、フラット ID の FS（Google Drive / Box）では
-//! 名前にセパレーター相当の文字が入り得る。`Path` に食わせると名前の一部が「親ディレクトリ」
-//! として捨てられ、その項目だけ判定が静かに変わる。
+//! [`std::path::Path`] is not used to cut out the extension. `Path` interprets `/` and `\` as
+//! separators, but what arrives here is the **display name** of one item, and on flat-ID file
+//! systems (Google Drive / Box) a name can contain characters equivalent to separators. Feeding it
+//! to `Path` would throw away part of the name as a "parent directory", and the judgment for that
+//! item alone would silently change.
 
 use std::borrow::Cow;
 
 use crate::domain::file_type_group::FileTypeGroup;
 
-/// 拡張子の直前にこれだけ空白が連なっていたら偽装とみなす。
+/// If this many whitespace characters run right before the extension, it is regarded as a
+/// disguise.
 ///
-/// 1〜3 個は「`report .txt`」のように手で打った名前にも現れる。4 個以上を拡張子の直前に
-/// 置く理由は、**一覧の幅から本当の拡張子を押し出す**以外に無い。値を下げると誤検出が、
-/// 上げると `document.txt   .exe` のような短い詰め物が漏れる。
+/// One to three also appear in hand-typed names such as `report .txt`. The only reason to place four
+/// or more right before the extension is to **push the real extension out of the list width**.
+/// Lowering the value causes false positives, and raising it lets short padding such as
+/// `document.txt   .exe` leak through.
 const MIN_PADDING: usize = 4;
 
-/// 二重拡張子の**外側**に来たら危険とみなす拡張子（小文字・ドットなし）。
+/// Extensions regarded as dangerous when they come on the **outside** of a double extension
+/// (lowercase, without the dot).
 ///
-/// # なぜ [`FileTypeGroup::Executable`] をそのまま使わないか
+/// # Why [`FileTypeGroup::Executable`] is not used as is
 ///
-/// あちらは**色分けと `type=` 検索のための見た目のグループ**で、`lnk` / `js` / `hta` のような
-/// 「実行はされるがファイル種別としては実行ファイルに見せたくないもの」を持たない。
-/// そこへ相乗りすると 2 方向に壊れる——(1) 最も多い手口である `invoice.pdf.lnk` /
-/// `請求書.pdf.js` を丸ごと取り逃がす、(2) 誰かが色分けの都合で `Executable` から語を抜いた
-/// 瞬間に、**セキュリティ規則が静かに狭まる**。表を分けたうえで
-/// `risky_extensions_cover_every_executable_group_extension` が包含を門にしてある
-/// （`Executable` に語を足すとここで落ちる）。
+/// That is **a visual group for color coding and `type=` search**, and it does not hold things like
+/// `lnk` / `js` / `hta` — "things that run but that we do not want to present as executable files
+/// in terms of file kind". Riding on it breaks in two directions — (1) it misses wholesale the most
+/// common trick, `invoice.pdf.lnk` / `請求書.pdf.js`, and (2) the moment someone removes a word from
+/// `Executable` for color-coding reasons, **the security rule silently narrows**. With the tables
+/// separated, `risky_extensions_cover_every_executable_group_extension` makes the inclusion a gate
+/// (adding a word to `Executable` fails there).
 ///
-/// # 収録の基準
+/// # Criteria for inclusion
 ///
-/// 「Windows でダブルクリックすると実行され、かつ `<無害な拡張子>.<これ>` という綴りに
-/// 正当な用途が無い」もの。`py` / `sh` のように関連付け次第で実行される拡張子は入れない
-/// （関連付けの有無を名前からは知り得ないため、誤検出が誤実行より確実に増える）。
+/// Things that "run when double-clicked on Windows, and for which the spelling
+/// `<harmless extension>.<this>` has no legitimate use". Extensions that run depending on the file
+/// association, like `py` / `sh`, are not included (the presence of an association cannot be known
+/// from the name, so false positives would certainly increase more than false executions).
 const RISKY_FINAL_EXTENSIONS: &[&str] = &[
-    // FileTypeGroup::Executable と同じ 12 語（包含は門番テストが守る）。
+    // The same 12 words as FileTypeGroup::Executable (the gatekeeper test guards the inclusion).
     "exe",
     "com",
     "bat",
@@ -72,7 +79,7 @@ const RISKY_FINAL_EXTENSIONS: &[&str] = &[
     "vbs",
     "vbe",
     "wsf",
-    // ショートカット・スクリプト・システム設定——見た目の「実行ファイル」ではないが実行される。
+    // Shortcuts, scripts and system settings — not "executable files" by appearance, but they run.
     "lnk",
     "pif",
     "scf",
@@ -86,37 +93,41 @@ const RISKY_FINAL_EXTENSIONS: &[&str] = &[
     "reg",
     "msp",
     "jar",
-    // ClickOnce。`application` は配置マニフェスト、`appref-ms` はインストール済みアプリの
-    // 起動用ファイルで、どちらもダブルクリックで `dfshim` 経由の起動になる。拡張子に
-    // ハイフンを含む唯一の組で、`rsplit_once('.')` で切る限りは他と同じに扱える。
+    // ClickOnce. `application` is the deployment manifest and `appref-ms` is the launch file of an
+    // installed app; both launch via `dfshim` on double-click. This is the only pair with a hyphen
+    // in the extension, and as long as it is cut with `rsplit_once('.')` it can be handled the same
+    // as the others.
     "application",
     "appref-ms",
 ];
 
-/// 偽装の種類。1 つの名前が複数に当たり得るため、[`suspicion`] は**欺瞞の強い順**
-/// （この enum の定義順）に 1 つだけ返す。
+/// The kind of disguise. One name can hit several, so [`suspicion`] returns only one, in **order of
+/// strength of deception** (the definition order of this enum).
 ///
-/// 現在の用途（警告色を 1 色だけ塗る #1372）では種類を区別しないが、どの規則が当たったかを
-/// 返すことで**テストが規則ごとに落ちる**ようになる。将来ツールチップで理由を出すときも
-/// ここが供給元になる。
+/// The current use (painting a single warning color, #1372) does not distinguish the kinds, but
+/// returning which rule hit makes **the tests fail per rule**. It will also be the supplier when a
+/// tooltip shows the reason in the future.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SuspicionKind {
-    /// Unicode の双方向制御文字を含む。表示順を反転させて拡張子そのものを化けさせるため、
-    /// 3 つの中で最も強い欺瞞であり、**フォルダー名でも成立する**。
+    /// Contains a Unicode bidirectional control character. It reverses the display order and garbles
+    /// the extension itself, so it is the strongest deception of the three, and **it applies to
+    /// folder names too**.
     BidiControl,
-    /// 最終拡張子の直前が [`MIN_PADDING`] 個以上の空白。本当の拡張子を一覧の右端の外へ
-    /// 押し出す手口。
+    /// [`MIN_PADDING`] or more whitespace characters right before the final extension. A trick to
+    /// push the real extension out past the right edge of the list.
     PaddedExtension,
-    /// 「無害に見える拡張子 + 実行系拡張子」の二重拡張子（`invoice.pdf.exe`）。
+    /// A double extension of "a harmless-looking extension + an executable extension"
+    /// (`invoice.pdf.exe`).
     DoubleExtension,
 }
 
-/// `name` が偽装を狙って組まれているか。無害なら `None`。
+/// Whether `name` is put together with the aim of disguise. `None` if harmless.
 ///
-/// `is_dir` が真のときは拡張子由来の 2 規則を見ない。フォルダーの `.` 以降は中身の種別を
-/// 表さないため（拡張子別色分けが `is_dir` を除くのと同じ判断）。双方向制御文字だけは
-/// フォルダーでも判定する——`重要な資料\u{202E}` のようなフォルダー名は、それだけで
-/// 同じ階層の他の行の表示順まで壊す。
+/// When `is_dir` is true, the two rules derived from the extension are not examined. What follows
+/// the `.` of a folder does not represent the kind of its contents (the same judgment as the
+/// per-extension coloring excluding `is_dir`). Only bidirectional control characters are judged for
+/// folders too — a folder name like `重要な資料\u{202E}` breaks even the display order of the other
+/// rows at the same level by itself.
 pub fn suspicion(name: &str, is_dir: bool) -> Option<SuspicionKind> {
     if name.chars().any(is_bidi_control) {
         return Some(SuspicionKind::BidiControl);
@@ -128,10 +139,12 @@ pub fn suspicion(name: &str, is_dir: bool) -> Option<SuspicionKind> {
     if trailing_whitespace(stem) >= MIN_PADDING {
         return Some(SuspicionKind::PaddedExtension);
     }
-    // 判定は**必ず最終拡張子から**行う。外側は [`RISKY_FINAL_EXTENSIONS`] の 27 語を引くだけで
-    // 済み、ここで外れれば内側のグループ引き（`FileTypeGroup::for_extension` は表全体＝約 90 語の
-    // 線形走査）へ進まない。逆順にすると、ごく普通の `report.2026.pdf` でも表を丸ごと舐める
-    // ことになる——`decorate` は可視行ごと・再描画ごとに走るので、その差がそのまま効く。
+    // Judge **always starting from the final extension**. The outside only needs to look up the 27
+    // words of [`RISKY_FINAL_EXTENSIONS`], and if it misses here, it does not proceed to the inner
+    // group lookup (`FileTypeGroup::for_extension` is a linear scan of the whole table = about 90
+    // words). In the reverse order, even a perfectly ordinary `report.2026.pdf` would sweep the whole
+    // table — `decorate` runs for every visible row and every repaint, so that difference counts as
+    // is.
     if is_risky_final(ext)
         && let Some(inner) = inner_extension(stem)
         && group_of(inner).is_some()
@@ -142,37 +155,42 @@ pub fn suspicion(name: &str, is_dir: bool) -> Option<SuspicionKind> {
     None
 }
 
-/// Unicode の Bidi_Control 特性を持つ文字か。
+/// Whether the character has the Unicode Bidi_Control property.
 ///
-/// 表示順を変える力を持つのはこの 12 文字だけで、Unicode 側でも固定された集合（新しい
-/// 双方向制御文字は追加されない）。「見えない文字すべて」へ広げないのは、結合文字や
-/// ゼロ幅接合子まで拾うと日本語・絵文字を含む正当な名前が大量に警告色になるため。
+/// Only these 12 characters have the power to change the display order, and the set is fixed on the
+/// Unicode side too (no new bidirectional control characters are added). It is not widened to "all
+/// invisible characters" because picking up even combining marks and zero-width joiners would turn a
+/// large number of legitimate names containing Japanese and emoji into the warning color.
 fn is_bidi_control(c: char) -> bool {
     matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
 }
 
-/// 表示専用に、双方向制御文字を `<U+202E>` のような見える綴りへ置き換える（#1987）。
+/// For display only, replaces bidirectional control characters with a visible spelling such as
+/// `<U+202E>` (#1987).
 ///
-/// 制御文字を含まない名前——ほぼすべて——は借用のまま返るので、可視行ごと・再描画ごとに
-/// 呼んでも確保は起きない。
+/// A name that contains no control characters — nearly all of them — is returned as a borrow, so
+/// calling it for every visible row and every repaint causes no allocation.
 ///
-/// # 「実名」へ流してはいけない
+/// # Do not let it flow into the "real name"
 ///
-/// 戻り値は**画面へ出す文字列**であって名前ではない。インラインリネームの原本
-/// （`state.inline.original`）・即時フィルターの照合対象・D&D の判定材料へ混ぜると、
-/// F2 で開いた名前をそのまま確定した瞬間にファイルが `photo<U+202E>gnp.exe` という
-/// 別名になる。#1372 が色分けだけで止めたのはこれが理由で、無害化は**描く直前**にだけ効かせる。
+/// The return value is **a string to put on the screen**, not a name. If it were mixed into the
+/// original of inline rename (`state.inline.original`), the matching target of the instant filter,
+/// or the material for the D&D decision, then the moment the name opened with F2 is confirmed as is,
+/// the file would get another name, `photo<U+202E>gnp.exe`. This is the reason #1372 stopped at
+/// color coding, and the neutralization takes effect only **right before drawing**.
 ///
-/// # なぜ省略名（`<RLO>`）ではないか
+/// # Why not an abbreviation (`<RLO>`)
 ///
-/// 12 文字の標準略号のうち `U+202C` は **`PDF`**（Pop Directional Formatting）で、
-/// ファイル一覧に `photo<PDF>gnp.exe` と出す。拡張子の偽装を伝えるための表示が
-/// 別の拡張子を騙る形になるため、綴りは符号位置へ統一する。
+/// Among the standard abbreviations of the 12 characters, `U+202C` is **`PDF`** (Pop Directional
+/// Formatting), and the file list would show `photo<PDF>gnp.exe`. A display meant to convey a
+/// disguised extension would take the form of impersonating another extension, so the spelling is
+/// unified to the code point.
 ///
-/// # なぜ除去ではないか
+/// # Why not removal
 ///
-/// 落とすと表示名と実名が黙って食い違い、「見えているとおりの名前」を打ち込んだ利用者が
-/// 存在しないファイルを探すことになる。埋まっているものは埋まっていると見せる。
+/// If they were dropped, the display name and the real name would silently disagree, and a user who
+/// types "the name exactly as it looks" would end up looking for a file that does not exist. What is
+/// buried is shown as buried.
 pub fn display_safe(name: &str) -> Cow<'_, str> {
     if !name.chars().any(is_bidi_control) {
         return Cow::Borrowed(name);
@@ -180,8 +198,9 @@ pub fn display_safe(name: &str) -> Cow<'_, str> {
     let mut out = String::with_capacity(name.len());
     for c in name.chars() {
         if is_bidi_control(c) {
-            // `{:04X}` は U+10000 以上でも桁を切らない（最小幅の指定）。Bidi_Control は
-            // すべて BMP だが、書式の性質としてここへ依存を作らない。
+            // `{:04X}` does not cut digits even for U+10000 and above (it specifies a minimum width).
+            // All of Bidi_Control is in the BMP, but we do not create a dependency on that here, given
+            // the nature of the format.
             out.push_str(&format!("<U+{:04X}>", c as u32));
         } else {
             out.push(c);
@@ -190,14 +209,16 @@ pub fn display_safe(name: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-/// `name` を「最終拡張子より前」と「最終拡張子」へ割る。拡張子が無ければ `None`。
+/// Splits `name` into "before the final extension" and "the final extension". `None` if there is no
+/// extension.
 ///
-/// `.gitignore`（先頭のドット＝拡張子ではない）と `foo.`（空の拡張子）はどちらも `None`。
-/// **先頭ドット・末尾ドットの扱いだけ**は [`std::path::Path::extension`] と同じ規約に
-/// 揃えてある（色分けが使う
-/// [`FileItem::extension_str`](crate::domain::file_system::FileItem::extension_str) が
-/// `Path` 経由なので、そこだけは食い違わせない）。セパレーターの扱いは**意図的に違う**
-/// ——モジュール冒頭のとおり、ここは名前を 1 つの文字列として扱う。
+/// `.gitignore` (a leading dot = not an extension) and `foo.` (an empty extension) are both `None`.
+/// **Only the handling of the leading dot and the trailing dot** is aligned with the same convention
+/// as [`std::path::Path::extension`] (the
+/// [`FileItem::extension_str`](crate::domain::file_system::FileItem::extension_str) that color
+/// coding uses goes through `Path`, so only there must they not disagree). The handling of
+/// separators **intentionally differs** — as the head of the module says, here a name is treated as
+/// a single string.
 fn split_extension(name: &str) -> Option<(&str, &str)> {
     let (stem, ext) = name.rsplit_once('.')?;
     if stem.is_empty() || ext.is_empty() {
@@ -206,33 +227,37 @@ fn split_extension(name: &str) -> Option<(&str, &str)> {
     Some((stem, ext))
 }
 
-/// 最終拡張子を落とした残り `stem` から、**内側の**拡張子を取る。無ければ `None`。
+/// Takes the **inner** extension from `stem`, the remainder after dropping the final extension.
+/// `None` if there is none.
 ///
-/// [`split_extension`] と違い「先頭ドットは拡張子ではない」を**当てない**。`.gitignore` を
-/// 拾わないための規約は最終拡張子にだけ意味があり、内側へ持ち込むと `.pdf.exe` が
-/// 「内側が取れない」で無警告になる——先頭ドット付きの二重拡張子は正当な名前ではない。
+/// Unlike [`split_extension`], it does **not** apply "a leading dot is not an extension". The
+/// convention for not picking up `.gitignore` has meaning only for the final extension, and carrying
+/// it into the inner one would make `.pdf.exe` pass without a warning because "the inner cannot be
+/// taken" — a double extension with a leading dot is not a legitimate name.
 fn inner_extension(stem: &str) -> Option<&str> {
     let (_, inner) = stem.rsplit_once('.')?;
     (!inner.is_empty()).then_some(inner)
 }
 
-/// `s` の末尾に連なる空白の文字数。
+/// The number of whitespace characters running at the end of `s`.
 ///
-/// 半角スペースだけでなく Unicode の White_Space すべてを数える。詰め物に使えるのは
-/// U+00A0（NBSP）や U+3000（全角空白）も同じで、半角に限ると同じ手口をそのまま素通しする。
+/// It counts all Unicode White_Space, not only the half-width space. U+00A0 (NBSP) and U+3000
+/// (full-width space) can be used for padding just the same, and limiting it to the half-width one
+/// would let the same trick pass straight through.
 fn trailing_whitespace(s: &str) -> usize {
     s.chars().rev().take_while(|c| c.is_whitespace()).count()
 }
 
-/// 拡張子を照合用に正規化する（前後の空白を落とし、ASCII 大文字を畳む）。
+/// Normalizes an extension for matching (drops surrounding whitespace and folds ASCII uppercase).
 ///
-/// **空白を落とすのが要**。落とさないと `invoice.pdf .exe` の内側が `"pdf "` になって表に
-/// 当たらず、`invoice.pdf.exe` に空白を 1 つ足すだけで二重拡張子の検出をすり抜ける
-/// （空白 1〜3 個は [`MIN_PADDING`] にも届かないので、2 つの規則の隙間になる）。
-/// 拡張子の周りの空白は**それ自体が偽装の一部**であって、無視してよい飾りではない。
+/// **Dropping the whitespace is the key.** If it were not dropped, the inner part of
+/// `invoice.pdf .exe` would be `"pdf "` and would not hit the table, and merely adding one space to
+/// `invoice.pdf.exe` would slip past the detection of double extensions (one to three spaces do not
+/// reach [`MIN_PADDING`] either, so it would become a gap between the two rules). The whitespace
+/// around an extension is **itself part of the disguise**, not decoration that may be ignored.
 ///
-/// 静的表は ASCII 小文字なので、大文字を含むときだけ確保する（`FileColorTable` と同じ、
-/// 1 行ごとの確保を避ける引き方）。
+/// The static table is ASCII lowercase, so it allocates only when uppercase is present (the same
+/// way of looking up as `FileColorTable`, avoiding an allocation per row).
 fn normalized(ext: &str) -> Cow<'_, str> {
     let trimmed = ext.trim();
     if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
@@ -242,12 +267,13 @@ fn normalized(ext: &str) -> Cow<'_, str> {
     }
 }
 
-/// 二重拡張子の外側に来たら危険な拡張子か（[`RISKY_FINAL_EXTENSIONS`]）。
+/// Whether it is an extension that is dangerous when it comes on the outside of a double extension
+/// ([`RISKY_FINAL_EXTENSIONS`]).
 fn is_risky_final(ext: &str) -> bool {
     RISKY_FINAL_EXTENSIONS.contains(&normalized(ext).as_ref())
 }
 
-/// 拡張子（ドットなし・大小任意）が属するグループ。表に無ければ `None`。
+/// The group an extension (without the dot, any case) belongs to. `None` if it is not in the table.
 fn group_of(ext: &str) -> Option<FileTypeGroup> {
     FileTypeGroup::for_extension(&normalized(ext))
 }
@@ -256,15 +282,15 @@ fn group_of(ext: &str) -> Option<FileTypeGroup> {
 mod tests {
     use super::*;
 
-    /// ファイルとして判定する（大半のケース）。
+    /// Judge as a file (most cases).
     fn file(name: &str) -> Option<SuspicionKind> {
         suspicion(name, false)
     }
 
     #[test]
     fn bidi_controls_are_flagged_everywhere() {
-        // 12 文字すべてが単独で当たること。1 つでも漏らすと、その文字だけを使った偽装が
-        // 素通りする。
+        // All 12 characters must hit on their own. If even one is missed, a disguise using only that
+        // character passes straight through.
         for c in [
             '\u{061C}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}',
             '\u{202E}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
@@ -273,7 +299,7 @@ mod tests {
             assert_eq!(
                 file(&name),
                 Some(SuspicionKind::BidiControl),
-                "U+{:04X} が検出されない",
+                "U+{:04X} is not detected",
                 c as u32
             );
         }
@@ -281,8 +307,9 @@ mod tests {
 
     #[test]
     fn display_safe_opens_every_bidi_control() {
-        // 検出（`suspicion`）と無害化（`display_safe`）が同じ 12 文字を見ていること。片方だけに
-        // 語を足すと「警告色は付くのに反転したまま」「開かれるのに無警告」のどちらかになる。
+        // Detection (`suspicion`) and neutralization (`display_safe`) must look at the same 12
+        // characters. Adding a word to only one would result in either "the warning color is applied
+        // but it stays reversed" or "it is opened but without a warning".
         for c in [
             '\u{061C}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}',
             '\u{202E}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
@@ -291,12 +318,12 @@ mod tests {
             let safe = display_safe(&name);
             assert!(
                 !safe.chars().any(is_bidi_control),
-                "U+{:04X} が残っている",
+                "U+{:04X} remains",
                 c as u32
             );
             assert!(
                 safe.contains(&format!("<U+{:04X}>", c as u32)),
-                "U+{:04X} の綴りが出ていない: {safe}",
+                "the spelling of U+{:04X} does not appear: {safe}",
                 c as u32
             );
         }
@@ -304,39 +331,45 @@ mod tests {
 
     #[test]
     fn display_safe_keeps_the_rest_of_the_name_in_place() {
-        // 開くのは制御文字だけ。前後の文字と**実際の拡張子**がそのまま並んで見えることが
-        // この機能の目的（実体 `photo\u{202E}gnp.exe` が `photoexe.png` に化けるのを止める）。
+        // Only the control characters are opened. The purpose of this feature is that the characters
+        // before and after, and the **real extension**, are seen lined up as they are (stopping the
+        // actual `photo\u{202E}gnp.exe` from being garbled into `photoexe.png`).
         assert_eq!(display_safe("photo\u{202E}gnp.exe"), "photo<U+202E>gnp.exe");
         assert_eq!(display_safe("資料\u{202E}"), "資料<U+202E>");
-        // 1 つの名前に複数入っていても全部開く。
+        // Even if one name contains several, all are opened.
         assert_eq!(display_safe("\u{202B}a\u{202C}b"), "<U+202B>a<U+202C>b");
     }
 
     #[test]
     fn display_safe_does_not_allocate_for_ordinary_names() {
-        // 可視行ごと・再描画ごとに呼ぶ（`item_list_view::display_name`）。ほぼすべての名前が
-        // 通る枝で確保すると、そのまま `WM_PAINT` の代償になる。
+        // It is called for every visible row and every repaint (`item_list_view::display_name`).
+        // Allocating on the branch that nearly all names pass through would be paid for directly in
+        // `WM_PAINT`.
         for name in ["報告書.pdf", "写真📷.jpg", "a\u{200B}b.txt", ""] {
             assert!(
                 matches!(display_safe(name), Cow::Borrowed(_)),
-                "{name} で確保している"
+                "it allocates for {name}"
             );
         }
     }
 
     #[test]
     fn display_safe_does_not_spell_a_control_as_a_file_extension() {
-        // Unicode の標準略号では U+202C が `PDF`（Pop Directional Formatting）で、一覧に
-        // `photo<PDF>gnp.exe` と出る。拡張子の偽装を伝える表示が別の拡張子を騙るので、
-        // 綴りは符号位置へ統一してある。
+        // In the Unicode standard abbreviations, U+202C is `PDF` (Pop Directional Formatting), and the
+        // list would show `photo<PDF>gnp.exe`. A display conveying a disguised extension would
+        // impersonate another extension, so the spelling is unified to the code point.
         let safe = display_safe("photo\u{202C}gnp.exe");
-        assert!(!safe.contains("PDF"), "{safe} が拡張子らしい語を含む");
+        assert!(
+            !safe.contains("PDF"),
+            "{safe} contains a word that looks like an extension"
+        );
     }
 
     #[test]
     fn bidi_controls_are_flagged_on_directories_too() {
-        // フォルダーは拡張子由来の規則から外すが、双方向制御文字だけは別（表示順そのものを
-        // 壊すため）。`is_dir` の早期 return をこの規則より前に置くと落ちる。
+        // Folders are excluded from the rules derived from the extension, but bidirectional control
+        // characters alone are different (because they break the display order itself). This fails if
+        // the early return on `is_dir` is placed before this rule.
         assert_eq!(
             suspicion("資料\u{202E}", true),
             Some(SuspicionKind::BidiControl)
@@ -345,15 +378,15 @@ mod tests {
 
     #[test]
     fn ordinary_names_are_not_bidi_flagged() {
-        // 日本語・絵文字・結合文字は制御文字ではない。「見えない文字すべて」へ広げると
-        // ここが落ちる。
+        // Japanese, emoji and combining marks are not control characters. Widening it to "all
+        // invisible characters" makes this fail.
         for name in [
             "報告書.pdf",
             "写真📷.jpg",
-            "cafe\u{0301}.txt", // e + 結合アクセント
-            "a\u{200B}b.txt",   // ZWSP（White_Space でも Bidi_Control でもない）
+            "cafe\u{0301}.txt", // e + combining accent
+            "a\u{200B}b.txt",   // ZWSP (neither White_Space nor Bidi_Control)
         ] {
-            assert_eq!(file(name), None, "{name} を誤検出した");
+            assert_eq!(file(name), None, "{name} was falsely detected");
         }
     }
 
@@ -363,9 +396,9 @@ mod tests {
             file("document.txt          .exe"),
             Some(SuspicionKind::PaddedExtension)
         );
-        // 実行系でなくても、詰め物そのものが偽装の意図を表す。
+        // Even if it is not executable, the padding itself shows the intent to disguise.
         assert_eq!(file("readme    .pdf"), Some(SuspicionKind::PaddedExtension));
-        // 全角空白・NBSP でも同じ手口が成立する。
+        // The same trick works with full-width spaces and NBSP.
         assert_eq!(
             file("請求書\u{3000}\u{3000}\u{3000}\u{3000}.exe"),
             Some(SuspicionKind::PaddedExtension)
@@ -378,20 +411,20 @@ mod tests {
 
     #[test]
     fn padding_below_the_threshold_is_not_flagged() {
-        // 閾値ちょうど手前まではうっかり打ち得る名前として通す。`MIN_PADDING` を下げると
-        // ここが落ちる。
+        // Up to just below the threshold passes as names that could be typed by accident. Lowering
+        // `MIN_PADDING` makes this fail.
         assert_eq!(file("my file .txt"), None);
         assert_eq!(file("my file   .txt"), None);
         assert_eq!(
             file("my file    .txt"),
             Some(SuspicionKind::PaddedExtension),
-            "閾値ちょうどで当たらない"
+            "it does not hit exactly at the threshold"
         );
     }
 
     #[test]
     fn padding_without_an_extension_is_not_flagged() {
-        // 拡張子が無ければ「拡張子を押し出す」偽装は成立しない。
+        // Without an extension, the disguise of "pushing the extension out" does not hold.
         assert_eq!(file("spaces          "), None);
         assert_eq!(file("          "), None);
     }
@@ -407,10 +440,10 @@ mod tests {
             assert_eq!(
                 file(name),
                 Some(SuspicionKind::DoubleExtension),
-                "{name} が検出されない"
+                "{name} is not detected"
             );
         }
-        // 大小は畳む。
+        // Case is folded.
         assert_eq!(
             file("INVOICE.PDF.EXE"),
             Some(SuspicionKind::DoubleExtension)
@@ -419,34 +452,35 @@ mod tests {
 
     #[test]
     fn risky_extensions_cover_every_executable_group_extension() {
-        // 表を分けた代償として、`FileTypeGroup::Executable` に語を足したときに
-        // セキュリティ規則が追随しない、という食い違いが起こり得る。ここが門になる。
+        // As the price of separating the tables, a mismatch can occur where the security rule does
+        // not follow when a word is added to `FileTypeGroup::Executable`. This is the gate.
         for ext in FileTypeGroup::Executable.extensions() {
             assert!(
                 RISKY_FINAL_EXTENSIONS.contains(ext),
-                "{ext} が RISKY_FINAL_EXTENSIONS に無い（Executable から漏れている）"
+                "{ext} is not in RISKY_FINAL_EXTENSIONS (it leaks from Executable)"
             );
         }
     }
 
     #[test]
     fn risky_extensions_are_lowercase_and_unique() {
-        // 引く側は小文字へ畳んでから照合するので、表に大文字が混じるとその行だけ
-        // 永久に一致しない（`FileTypeGroup` の同型テストと同じ狙い）。
+        // The lookup side folds to lowercase before matching, so if uppercase is mixed into the table,
+        // only that row never matches (the same aim as the similar test of `FileTypeGroup`).
         let mut seen = std::collections::HashSet::new();
         for ext in RISKY_FINAL_EXTENSIONS {
             assert!(
                 !ext.is_empty() && !ext.starts_with('.') && ext.to_ascii_lowercase() == **ext,
-                "{ext} は小文字・ドットなしでない"
+                "{ext} is not lowercase without a dot"
             );
-            assert!(seen.insert(*ext), "{ext} が重複している");
+            assert!(seen.insert(*ext), "{ext} is duplicated");
         }
     }
 
     #[test]
     fn shortcut_and_script_extensions_are_flagged() {
-        // `FileTypeGroup::Executable` に無い（＝色分けでは実行ファイル扱いされない）が、
-        // ダブルクリックで実行される拡張子。実際に最も多い手口がここに集まっている。
+        // Extensions that are not in `FileTypeGroup::Executable` (= not treated as executable files
+        // by color coding) but run on double-click. The most common tricks in practice are gathered
+        // here.
         for name in [
             "invoice.pdf.lnk",
             "invoice.pdf.js",
@@ -458,37 +492,37 @@ mod tests {
             assert_eq!(
                 file(name),
                 Some(SuspicionKind::DoubleExtension),
-                "{name} が検出されない"
+                "{name} is not detected"
             );
         }
     }
 
     #[test]
     fn clickonce_launch_extensions_are_flagged() {
-        // ClickOnce は「ダブルクリックで実行される」のに拡張子が実行ファイルらしく見えない
-        // 典型（PR#1986 レビュー P1）。`appref-ms` はハイフンを含むので、正規化や切り出しで
-        // 落ちていないことも同時に見る。
+        // ClickOnce is the typical case that "runs on double-click" although the extension does not
+        // look like an executable file (PR#1986 review P1). `appref-ms` contains a hyphen, so this
+        // also checks that it is not dropped by normalization or by the cutting.
         for name in [
             "invoice.pdf.application",
             "invoice.pdf.appref-ms",
             "photo.jpg.APPLICATION",
             "photo.jpg.Appref-MS",
-            // 拡張子の前後に空白を挟む回避も塞がっていること。
+            // The evasion of putting whitespace before and after the extension must also be blocked.
             "invoice.pdf .appref-ms",
         ] {
             assert_eq!(
                 file(name),
                 Some(SuspicionKind::DoubleExtension),
-                "{name} が検出されない"
+                "{name} is not detected"
             );
         }
     }
 
     #[test]
     fn a_single_space_between_extensions_does_not_open_a_gap() {
-        // 空白 1〜3 個は詰め物の閾値（4）に届かない。拡張子の周りの空白を落とさないと、
-        // ここが 2 つの規則の隙間になり `invoice.pdf.exe` に空白を 1 つ足すだけで
-        // 完全に無警告になる。
+        // One to three spaces do not reach the padding threshold (4). If the whitespace around the
+        // extension were not dropped, this would become a gap between the two rules, and merely
+        // adding one space to `invoice.pdf.exe` would make it completely free of warnings.
         for name in [
             "invoice.pdf .exe",
             "invoice.pdf  .exe",
@@ -500,10 +534,10 @@ mod tests {
             assert_eq!(
                 file(name),
                 Some(SuspicionKind::DoubleExtension),
-                "{name} が検出されない（規則の隙間）"
+                "{name} is not detected (a gap between the rules)"
             );
         }
-        // 空白 4 個以上は詰め物のほうが先に当たる（どちらでも警告される）。
+        // Four or more spaces hit the padding rule first (a warning is given either way).
         assert_eq!(
             file("invoice.pdf    .exe"),
             Some(SuspicionKind::PaddedExtension)
@@ -512,46 +546,49 @@ mod tests {
 
     #[test]
     fn a_leading_dot_does_not_hide_a_double_extension() {
-        // 先頭ドットを「拡張子ではない」とみなす規約は最終拡張子にだけ意味がある。
-        // 内側へ持ち込むと `.pdf.exe` が無警告になる（正当な名前ではない）。
+        // The convention that regards a leading dot as "not an extension" has meaning only for the
+        // final extension. Carrying it into the inner one would make `.pdf.exe` pass without a warning
+        // (it is not a legitimate name).
         assert_eq!(file(".pdf.exe"), Some(SuspicionKind::DoubleExtension));
         assert_eq!(file(".jpg.scr"), Some(SuspicionKind::DoubleExtension));
     }
 
     #[test]
     fn double_extension_needs_a_known_inner_extension() {
-        // 版番号やドット区切りの命名を実行ファイルに使うのは普通のことで、これを拾うと
-        // 誤検出だらけになる。内側が**既知の拡張子**のときだけ「隠している」と読む。
+        // Using version numbers or dot-separated naming for executables is ordinary, and picking it
+        // up would produce false positives everywhere. It is read as "hiding" only when the inner part
+        // is a **known extension**.
         for name in ["setup.v1.exe", "python3.11.exe", "node.20.bat"] {
-            assert_eq!(file(name), None, "{name} を誤検出した");
+            assert_eq!(file(name), None, "{name} was falsely detected");
         }
     }
 
     #[test]
     fn double_extension_needs_an_executable_outer_extension() {
-        // 最終拡張子が実行系でなければ、二重拡張子そのものは危険ではない。
+        // If the final extension is not executable, the double extension itself is not dangerous.
         for name in ["data.tar.gz", "archive.zip.001", "report.pdf", "photo.jpg"] {
-            assert_eq!(file(name), None, "{name} を誤検出した");
+            assert_eq!(file(name), None, "{name} was falsely detected");
         }
     }
 
     #[test]
     fn executable_hiding_an_executable_is_not_flagged() {
-        // 内側も実行系なら「無害に見せかける」構図になっていない。
+        // If the inner is also executable, it is not the setup of "making it look harmless".
         assert_eq!(file("installer.msi.exe"), None);
     }
 
     #[test]
     fn directories_skip_extension_rules() {
-        // フォルダーの `.` 以降は中身の種別を表さない（拡張子別色分けと同じ判断）。
+        // What follows the `.` of a folder does not represent the kind of its contents (the same
+        // judgment as the per-extension coloring).
         assert_eq!(suspicion("invoice.pdf.exe", true), None);
         assert_eq!(suspicion("backup.txt          .exe", true), None);
     }
 
     #[test]
     fn dotfiles_and_trailing_dots_have_no_extension() {
-        // `Path::extension` と同じ規約。ここがずれると、色分けが見る拡張子と
-        // 警告が見る拡張子が食い違う。
+        // The same convention as `Path::extension`. If this drifts, the extension that color coding
+        // sees and the extension that the warning sees will disagree.
         assert_eq!(file(".gitignore"), None);
         assert_eq!(file("foo."), None);
         assert_eq!(file("."), None);
@@ -560,10 +597,10 @@ mod tests {
 
     #[test]
     fn separators_in_the_name_are_not_treated_as_a_path() {
-        // フラット ID の FS では名前にセパレーター相当の文字が入り得る。`Path` へ通すと
-        // `a/b` の `a/` が親として捨てられ、`b.pdf.exe` として見えなくなる……のではなく、
-        // 逆に「拡張子より前」が変わって規則の当たり方が静かに変わる。ここは名前を
-        // 1 つの文字列として扱う。
+        // On a flat-ID file system, a name can contain characters equivalent to separators. Passing it
+        // through `Path` would throw away the `a/` of `a/b` as a parent and it would no longer be seen
+        // as `b.pdf.exe`... or rather, conversely, "the part before the extension" changes and the way
+        // the rules hit changes silently. Here the name is treated as a single string.
         assert_eq!(
             file("2026/01\\invoice.pdf.exe"),
             Some(SuspicionKind::DoubleExtension)
@@ -572,12 +609,12 @@ mod tests {
 
     #[test]
     fn the_strongest_deception_wins() {
-        // 3 つ全部に当たる名前。返るのは定義順の先頭（`BidiControl`）。
+        // A name that hits all three. What is returned is the first in definition order (`BidiControl`).
         assert_eq!(
             file("photo\u{202E}gnp.pdf          .exe"),
             Some(SuspicionKind::BidiControl)
         );
-        // 双方向制御文字を抜くと、次に強い `PaddedExtension`。
+        // Remove the bidirectional control character, and the next strongest is `PaddedExtension`.
         assert_eq!(
             file("photognp.pdf          .exe"),
             Some(SuspicionKind::PaddedExtension)

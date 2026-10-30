@@ -1,28 +1,31 @@
-//! FS 境界のディレクトリパスへ子の名前を連結する規約（#1079）。
+//! The convention for appending a child's name to a directory path at the FS boundary (#1079).
 //!
-//! [`VirtualPath::fs_boundary_path()`] が返すディレクトリパスは 2 種類しかない:
+//! The directory paths returned by [`VirtualPath::fs_boundary_path()`] are of only two kinds:
 //!
-//! - **ローカル物理パス**（`C:\dir` / UNC `\\server\share`）— 区切りは OS の `\`。
-//! - **それ以外はすべて `/` 区切りの文字列** — SharePoint / OneDrive / Dropbox の URL、
-//!   SFTP / FTP / WebDAV のサーバー絶対パス（`/dav/docs`）、`gdrive://` / `box://` の ID チェーン。
+//! - **Local physical paths** (`C:\dir` / UNC `\\server\share`) — the separator is the OS's `\`.
+//! - **Everything else is a `/`-separated string** — URLs of SharePoint / OneDrive / Dropbox, the
+//!   absolute server paths of SFTP / FTP / WebDAV (`/dav/docs`), and the ID chains of `gdrive://` /
+//!   `box://`.
 //!
-//! ここへ [`Path::join`] を使うと Windows では後者にも `\` が挿さり、FS 境界の規約
-//! （#963 / #970）を破る。実際に SharePoint へ次が渡っていた（#1079）:
+//! If [`Path::join`] is used here, on Windows a `\` is inserted into the latter too, breaking the FS
+//! boundary convention (#963 / #970). In fact the following was passed to SharePoint (#1079):
 //!
 //! ```text
 //! [SharePoint::parse_drive_path] input path: ".../Shared%20Documents/Folder1\New File"
 //! ```
 //!
-//! SharePoint の変換関数は区切りを `/` へ均すので結果的に通っていたが、区切りを均さない FS
-//! では壊れる。組み立て側で規約を守るのが [`join_child`]、渡された側で規約違反を鳴らすのが
-//! [`infrastructure::fs_boundary`] で、対になっている。
+//! SharePoint's conversion function evens out the separator to `/`, so it happened to go through,
+//! but it breaks on an FS that does not even it out. [`join_child`] keeps the convention on the
+//! assembling side, and [`infrastructure::fs_boundary`] sounds the alarm on a convention violation
+//! on the receiving side; the two are a pair.
 //!
-//! # 割り戻しも同じ規則で（#1804）
+//! # Splitting back uses the same rule (#1804)
 //!
-//! 組み立てた綴りを「親 + 名前」へ割り戻す側（Graph の `create_dir`）は [`split_child`] を使う。
-//! `Path::file_name()` / `Path::parent()` で割ると、https:// URL が持ちうる**クエリ**
-//! （`?role=personal`・共有リンクの `?e=…`）が名前へ混ざり、親からは落ちる。連結と分解を
-//! 同じ規則の対にしておかないと、片方だけ直したときにもう片方が壊れる。
+//! The side that splits an assembled spelling back into "parent + name" (Graph's `create_dir`) uses
+//! [`split_child`]. If it were split with `Path::file_name()` / `Path::parent()`, the **query** that
+//! an https:// URL may carry (`?role=personal`, the `?e=…` of a shared link) would be mixed into the
+//! name and dropped from the parent. Unless joining and splitting are made a pair of the same rule,
+//! fixing only one of them breaks the other.
 //!
 //! [`VirtualPath::fs_boundary_path()`]: crate::domain::virtual_path::VirtualPath::fs_boundary_path
 //! [`infrastructure::fs_boundary`]: crate::infrastructure::fs_boundary
@@ -30,47 +33,54 @@
 use crate::domain::virtual_path::split_https_url_query;
 use std::path::{Path, PathBuf};
 
-/// FS 境界パスが https:// URL のクラウド（SharePoint / OneDrive / Dropbox）か（#1804）。
+/// Whether an FS boundary path is a cloud https:// URL (SharePoint / OneDrive / Dropbox) (#1804).
 ///
-/// **クエリを持ちうるのはこの形だけ**。`fs_boundary_path()` が返す残りは、SFTP / FTP /
-/// WebDAV / S3 のサーバー絶対パス（`/dav/docs`）・Google Drive / Box の ID チェーン
-/// （`gdrive://root/0B1a`）・ローカル物理パスで、いずれも `https://` では始まらない。
+/// **Only this form can carry a query.** The rest that `fs_boundary_path()` returns are the absolute
+/// server paths of SFTP / FTP / WebDAV / S3 (`/dav/docs`), the ID chains of Google Drive / Box
+/// (`gdrive://root/0B1a`), and local physical paths, none of which start with `https://`.
 ///
-/// 判別を**綴りの形**で行うのが要点で、「`?` があるか」では決められない——サーバー絶対パスの
-/// セグメントは**復号済みの実名**なので、そこでの `?` は名前の一文字（`Report?.txt`）であって
-/// クエリ境界ではない。`VirtualPath` の 3 バリアントで割り方を分けるのと同じ discrimination
-/// を、境界パスでは 1 本の文字列に対して行う（#1795）。
+/// The point is to make the discrimination by **the shape of the spelling**, and it cannot be
+/// decided by "is there a `?`" — the segments of an absolute server path are **decoded real
+/// names**, so a `?` there is one character of a name (`Report?.txt`), not a query boundary. The
+/// same discrimination that splits the way of dividing among the 3 variants of `VirtualPath` is
+/// performed here on a single string for boundary paths (#1795).
 fn is_https_url(s: &str) -> bool {
     s.starts_with("https://")
 }
 
-/// FS 境界のディレクトリ `dir` の直下に名前 `name` を持つパスを組み立てる。
+/// Assembles the path that has the name `name` directly under the FS boundary directory `dir`.
 ///
-/// ローカル物理パス（Windows で [`Path::is_absolute`] が真＝ドライブ文字か UNC の
-/// プレフィックスを持つ）だけ [`Path::join`] を使い、それ以外は `/` で連結する。
-/// `/dav/docs` のようなサーバー絶対パスは Windows では**プレフィックスが無いので
-/// `is_absolute()` が偽**になり、意図どおり `/` 側へ落ちる。
+/// Only for local physical paths (on Windows, where [`Path::is_absolute`] is true = they have a
+/// drive letter or a UNC prefix) is [`Path::join`] used; everything else is joined with `/`.
+/// Absolute server paths such as `/dav/docs` have **no prefix on Windows, so `is_absolute()` is
+/// false**, and they fall to the `/` side as intended.
 ///
-/// # クエリの後ろへ足さない（#1804）
+/// # Do not append after the query (#1804)
 ///
-/// OneDrive / SharePoint の境界パスは**クエリを持ちうる**（`?role=personal`・共有リンクの
-/// `?e=…`）。素で末尾へ足すと `…/My%20Work?role=personal/NewFolder` になり、読む側
-/// （`url::Url::path_segments()`）から見ると `role=personal/NewFolder` がまるごとクエリの値
-/// なので**子が消える**——存在確認が宛先フォルダー自身を見る（copy / move の上書き可否 #1102）、
-/// 一意名解決が常に「既にある」と答える（[`resolve_unique_name`] は上限の無いループ）。
-/// クエリは場所の接尾辞なので、子は**本体の末尾**へ足してクエリを付け直す。
+/// The boundary paths of OneDrive / SharePoint **may carry a query** (`?role=personal`, the `?e=…`
+/// of a shared link). Appending naively to the end gives `…/My%20Work?role=personal/NewFolder`, and
+/// from the reading side (`url::Url::path_segments()`) `role=personal/NewFolder` is entirely the
+/// value of the query, so **the child disappears** — the existence check ends up looking at the
+/// destination folder itself (whether copy / move may overwrite, #1102), and unique-name resolution
+/// always answers "already exists" ([`resolve_unique_name`] is a loop with no upper bound). The
+/// query is a suffix of the location, so the child is appended to the **end of the body** and the
+/// query is attached again.
 ///
-/// 分解する側は [`split_child`]。**対で使うこと**——連結だけ直すと、壊れた綴りから
-/// `Path::file_name()` / `Path::parent()` で偶然正しく読めていた側が壊れる（#1772 / #1757 と同型）。
+/// The decomposing side is [`split_child`]. **Use them as a pair** — fixing only the joining would
+/// break the side that happened to read correctly with `Path::file_name()` / `Path::parent()` from
+/// the broken spelling (the same shape as #1772 / #1757).
 ///
-/// ただし**ここへクエリが届く入口は限られる**。ペインの現在パスはナビゲーションのたびに
-/// `PathResolver::normalize()` を通り、非トークンのクエリはそこで落ちる（#1795 の意図した
-/// 非対称）。届くのは共有リンク（トークンは保持される）とタブ復元（`left_tabs` は
-/// `from_string` だけで normalize を通さない）の 2 経路。ここで定めるのは「境界の綴りとして
-/// 正しい形」だけで、**その綴りが解決可能なロケーションかは別の話**——共有リンクの配下は
-/// 綴りが正しくても解決できない。ロケーションとしての子はドメイン側の [`VirtualPath::join`]
-/// が `None` を返して作らせない（#1808）。ここへ共有リンクが来るのは、それを通らない経路
-/// （カレント自身を境界パスとして渡す `create_dir` など）で、その先は FS が失敗を返す。
+/// However, **the entry points by which a query reaches here are limited**. The current path of a
+/// pane passes through `PathResolver::normalize()` at every navigation, and a non-token query is
+/// dropped there (the intended asymmetry of #1795). What does arrive are shared links (the token is
+/// kept) and tab restoration (`left_tabs` goes through `from_string` only and does not pass
+/// normalize) — two routes. What is decided here is only "the form that is correct as a boundary
+/// spelling", and **whether that spelling is a resolvable location is a separate matter** — what is
+/// under a shared link cannot be resolved even if the spelling is correct. A child as a location is
+/// not allowed to be made, because [`VirtualPath::join`] on the domain side returns `None` (#1808).
+/// A shared link comes here by routes that do not pass through that (such as `create_dir`, which
+/// passes the current location itself as a boundary path), and beyond that the FS returns the
+/// failure.
 ///
 /// [`VirtualPath::join`]: crate::domain::virtual_path::VirtualPath::join
 ///
@@ -87,21 +97,24 @@ pub fn join_child(dir: &Path, name: &str) -> PathBuf {
     PathBuf::from(format!("{}/{}", s.trim_end_matches('/'), name))
 }
 
-/// [`join_child`] の逆。FS 境界パスを **(親ディレクトリ, 最終セグメントの名前)** へ割る（#1804）。
+/// The inverse of [`join_child`]. Splits an FS boundary path into **(parent directory, name of the
+/// last segment)** (#1804).
 ///
-/// https:// URL はクエリを本体から外してから最終セグメントを取り、**クエリは親へ戻す**。
-/// 親に戻すのは、クエリが「その場所を指すための接尾辞」だから——共有リンクはトークンをクエリに
-/// 持ち、落とすと親が解決できなくなる（#1793 / #1795）。それ以外（ローカル物理パス・サーバー
-/// 絶対パス・ID チェーン）は [`Path::parent`] / [`Path::file_name`] のまま。
+/// For an https:// URL, the query is removed from the body before taking the last segment, and
+/// **the query is put back on the parent**. It goes back to the parent because the query is "a
+/// suffix for pointing at that location" — a shared link carries its token in the query, and if
+/// dropped the parent could not be resolved (#1793 / #1795). Everything else (local physical paths,
+/// absolute server paths, ID chains) stays as [`Path::parent`] / [`Path::file_name`].
 ///
-/// 名前も親も取れない綴り（ルート自身など）では、それぞれ空を返す——`file_name()` を
-/// `unwrap_or_default()` していた従来の呼び出し側と同じ扱い。
+/// For a spelling from which neither a name nor a parent can be taken (such as the root itself), it
+/// returns empty for each — the same treatment as the conventional callers that did
+/// `unwrap_or_default()` on `file_name()`.
 pub fn split_child(path: &Path) -> (PathBuf, String) {
     let s = path.to_string_lossy();
     if is_https_url(&s) {
         let (body, query) = split_https_url_query(&s);
-        // ホストより後ろで割る。`https://host` のようにパスを持たない URL は「最終セグメント」を
-        // 持たない＝ホスト名を名前として切り出してはいけないので、両方空を返す。
+        // Split after the host. A URL with no path, like `https://host`, has no "last segment" = the
+        // host name must not be cut out as a name, so both are returned empty.
         let rest = body
             .trim_end_matches('/')
             .strip_prefix("https://")
@@ -123,21 +136,23 @@ pub fn split_child(path: &Path) -> (PathBuf, String) {
     )
 }
 
-/// `name` が [`join_child`] に渡してよい「1 セグメントの実名」か。
+/// Whether `name` is a "one-segment real name" that may be passed to [`join_child`].
 ///
-/// [`join_child`] は渡された綴りをそのまま連結するだけなので、**`dir` の直下を指す保証は
-/// 呼び出し側にある**。ユーザーが打った名前をそのまま渡す経路（#868 の分割・結合の出力名）は、
-/// 先にこれで弾く。素通しすると `..\important` や `C:\Windows\x` がカレント外を指し、
-/// 「同じフォルダーに同名が無いか」を先に確かめていても検出できないまま、書き込みが既存の
-/// ファイルを切り詰める。
+/// [`join_child`] only joins the spelling it is given as is, so **the guarantee that it points
+/// directly under `dir` lies with the caller**. Routes that pass a name the user typed as it is (the
+/// output names of the split and join of #868) reject with this first. If let through, `..\important`
+/// or `C:\Windows\x` would point outside the current folder, and even if it was checked beforehand
+/// that "the same name does not exist in the same folder", it goes undetected and the write
+/// truncates an existing file.
 ///
-/// 弾くもの:
+/// What it rejects:
 ///
-/// - 空、`.`、`..` — 名前ではなくフォルダーそのものを指す
-/// - 区切り（`/` `\`）を含む — どの FS でもパスの階層を跨ぐ
-/// - `:` を含む — Windows ではドライブ指定（`C:x` はそのドライブのカレント基準）と代替
-///   データストリーム（`report.pdf:x`）の両方になる。パスを合成する FS のどれでも実名に
-///   使えない文字なので、一律で弾いて構わない
+/// - Empty, `.`, `..` — they point at a folder itself, not a name
+/// - Containing a separator (`/` `\`) — it crosses the path hierarchy on any FS
+/// - Containing `:` — on Windows it can be both a drive specification (`C:x` is relative to that
+///   drive's current directory) and an alternate data stream (`report.pdf:x`). It is a character
+///   that cannot be used in a real name on any FS that composes paths, so it is fine to reject it
+///   uniformly
 pub fn is_plain_child_name(name: &str) -> bool {
     !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', ':'])
 }
@@ -146,7 +161,7 @@ pub fn is_plain_child_name(name: &str) -> bool {
 mod tests {
     use super::*;
 
-    /// ローカル物理パスは OS 区切り（`\`）で連結する。
+    /// A local physical path is joined with the OS separator (`\`).
     #[test]
     fn local_physical_path_uses_os_separator() {
         assert_eq!(
@@ -155,7 +170,7 @@ mod tests {
         );
     }
 
-    /// UNC 共有もローカル物理パス扱い（プレフィックスを持つので `is_absolute()`）。
+    /// A UNC share is also treated as a local physical path (it has a prefix, so `is_absolute()`).
     #[test]
     fn unc_share_uses_os_separator() {
         assert_eq!(
@@ -164,7 +179,8 @@ mod tests {
         );
     }
 
-    /// SharePoint / OneDrive / Dropbox の URL はスラッシュ連結（#1079 の実害箇所）。
+    /// URLs of SharePoint / OneDrive / Dropbox are joined with a slash (where #1079 did real
+    /// harm).
     #[test]
     fn https_url_uses_slash() {
         assert_eq!(
@@ -176,13 +192,13 @@ mod tests {
         );
     }
 
-    /// SFTP / FTP / WebDAV のサーバー絶対パスもスラッシュ連結（#963 の規約）。
-    /// Windows では `/dav/docs` は `is_absolute()` が偽である点に依存している。
+    /// The absolute server paths of SFTP / FTP / WebDAV are also joined with a slash (the convention
+    /// of #963). This depends on `is_absolute()` being false for `/dav/docs` on Windows.
     #[test]
     fn server_absolute_path_uses_slash() {
         assert!(
             !Path::new("/dav/docs").is_absolute(),
-            "Windows ではプレフィックスの無いパスは is_absolute() が偽であることに依存している"
+            "this depends on is_absolute() being false for a path without a prefix on Windows"
         );
         assert_eq!(
             join_child(Path::new("/dav/docs"), "New File"),
@@ -190,7 +206,7 @@ mod tests {
         );
     }
 
-    /// ID チェーン系（Google Drive / Box）もスラッシュ連結。
+    /// ID-chain types (Google Drive / Box) are also joined with a slash.
     #[test]
     fn id_chain_scheme_uses_slash() {
         assert_eq!(
@@ -199,8 +215,9 @@ mod tests {
         );
     }
 
-    /// カレント外を指し得る綴りは「1 セグメントの実名」ではない（#868 レビュー P1）。
-    /// ここが緩むと、同じフォルダーの衝突検査を素通りして別の場所の既存ファイルを潰す。
+    /// A spelling that can point outside the current folder is not a "one-segment real name" (#868
+    /// review P1). If this loosens, it slips past the collision check of the same folder and
+    /// destroys an existing file in a different place.
     #[test]
     fn names_that_can_escape_the_directory_are_not_plain_child_names() {
         for name in [
@@ -211,17 +228,17 @@ mod tests {
             "../important",
             "sub/child.txt",
             "sub\\child.txt",
-            // ドライブ指定（絶対・ドライブ相対の両方）。
+            // Drive specifications (both absolute and drive-relative).
             "C:\\Windows\\x",
             "C:x",
-            // 代替データストリーム。
+            // Alternate data stream.
             "report.pdf:evil",
         ] {
-            assert!(!is_plain_child_name(name), "弾けていない: {name:?}");
+            assert!(!is_plain_child_name(name), "not rejected: {name:?}");
         }
     }
 
-    /// 普通の名前は通す（弾きすぎない）。
+    /// Ordinary names pass (it does not reject too much).
     #[test]
     fn ordinary_names_are_plain_child_names() {
         for name in [
@@ -229,15 +246,16 @@ mod tests {
             "report.pdf.001",
             "dotted.name.tar.gz",
             "日本語 の 名前.txt",
-            // 先頭のドットや連続ドットは名前として正当（`.` `..` そのものだけが特別）。
+            // A leading dot or consecutive dots are legitimate as a name (only `.` and `..`
+            // themselves are special).
             ".gitignore",
             "...three",
         ] {
-            assert!(is_plain_child_name(name), "弾いてしまった: {name:?}");
+            assert!(is_plain_child_name(name), "rejected it: {name:?}");
         }
     }
 
-    /// 末尾スラッシュがあっても二重にしない。
+    /// A trailing slash is not doubled.
     #[test]
     fn trailing_slash_is_not_doubled() {
         assert_eq!(
@@ -246,14 +264,15 @@ mod tests {
         );
     }
 
-    /// https:// URL の**クエリの後ろへ子を足さない**（#1804）。
+    /// **Do not append the child after the query** of an https:// URL (#1804).
     ///
-    /// 素で末尾へ足すと、読む側（`url::Url::path_segments()`）から見て子がまるごとクエリの値に
-    /// なり消える。ここが戻ると copy / move の存在確認は宛先フォルダー自身を見て、新規作成の
-    /// 一意名解決は「常に既にある」と答える（上限の無いループ）。
+    /// Appending naively to the end makes the child entirely the value of the query from the reading
+    /// side (`url::Url::path_segments()`) and it disappears. If this regresses, the existence check
+    /// of copy / move looks at the destination folder itself, and the unique-name resolution of new
+    /// creation answers "always already exists" (a loop with no upper bound).
     #[test]
     fn https_url_child_goes_before_the_query() {
-        // OneDrive 個人用サイト（`?role=personal`）。
+        // A OneDrive personal site (`?role=personal`).
         assert_eq!(
             join_child(
                 Path::new(
@@ -265,7 +284,7 @@ mod tests {
                 "https://contoso-my.sharepoint.com/personal/u/Documents/My%20Work/NewFolder?role=personal"
             )
         );
-        // SharePoint の共有リンク（トークンがクエリにある）。
+        // A SharePoint shared link (the token is in the query).
         assert_eq!(
             join_child(
                 Path::new("https://contoso.sharepoint.com/:f:/s/Team/Ec12345?e=abcd"),
@@ -275,42 +294,46 @@ mod tests {
         );
     }
 
-    /// **https:// 以外の境界パスでは `?` は名前の一文字**（#1804 の直しの罠）。
+    /// **In boundary paths other than https://, `?` is one character of a name** (the trap of the
+    /// fix for #1804).
     ///
-    /// SFTP / FTP / WebDAV / S3 の境界パスはセグメントが**復号済み**なので、`?` をクエリ境界と
-    /// 読んで割ると実名が壊れる。ディレクトリ側・子側のどちらに `?` があっても素通しすること。
+    /// The segments of the boundary paths of SFTP / FTP / WebDAV / S3 are **decoded**, so reading
+    /// `?` as a query boundary and splitting would break the real name. Pass it through whether the
+    /// `?` is on the directory side or the child side.
     #[test]
     fn question_mark_is_a_name_character_outside_https_urls() {
-        // ディレクトリ名に `?` を含むサーバー絶対パス（SFTP / FTP / WebDAV）。
+        // An absolute server path whose directory name contains `?` (SFTP / FTP / WebDAV).
         assert_eq!(
             join_child(Path::new("/home/alice/Q?A"), "note.txt"),
             PathBuf::from("/home/alice/Q?A/note.txt")
         );
-        // S3 の `/バケット/キー`。
+        // S3's `/bucket/key`.
         assert_eq!(
             join_child(Path::new("/bucket/a?b"), "c.txt"),
             PathBuf::from("/bucket/a?b/c.txt")
         );
-        // 子の名前に `?` を含む場合も、そのまま 1 セグメントとして足す。
+        // Even when the child's name contains `?`, it is appended as is as one segment.
         assert_eq!(
             join_child(Path::new("/dav/docs"), "Report?.txt"),
             PathBuf::from("/dav/docs/Report?.txt")
         );
-        // ID チェーン（`gdrive://` は https:// ではない）。
+        // An ID chain (`gdrive://` is not https://).
         assert_eq!(
             join_child(Path::new("gdrive://root/0B1a?x"), "child"),
             PathBuf::from("gdrive://root/0B1a?x/child")
         );
     }
 
-    /// [`split_child`] は [`join_child`] の逆——**全系統で往復する**（#1804）。
+    /// [`split_child`] is the inverse of [`join_child`] — **it round-trips in every family**
+    /// (#1804).
     ///
-    /// 連結と分解が同じ規則を通っていることをここで固定する。片方だけ直すと、壊れた綴りから
-    /// 偶然正しく読めていた側が壊れる（#1772 / #1757 と同型）ので、対で守る。
+    /// This pins that joining and splitting go through the same rule. Fixing only one of them would
+    /// break the side that happened to read correctly from the broken spelling (the same shape as
+    /// #1772 / #1757), so they are guarded as a pair.
     #[test]
     fn split_child_is_the_inverse_of_join_child() {
         for (dir, name) in [
-            // https:// URL（クエリ無し / OneDrive のクエリ / 共有リンクのトークン）。
+            // https:// URLs (no query / a OneDrive query / the token of a shared link).
             (
                 "https://example.sharepoint.com/Shared%20Documents/F1",
                 "New File",
@@ -323,7 +346,7 @@ mod tests {
                 "https://contoso.sharepoint.com/:f:/s/Team/Ec12345?e=abcd",
                 "a.txt",
             ),
-            // サーバー絶対パス・ID チェーン・ローカル物理パス・UNC。
+            // Absolute server paths, ID chains, local physical paths, UNC.
             ("/home/alice/Q?A", "note.txt"),
             ("/bucket/key", "c.txt"),
             ("gdrive://root/0B1a", "child"),
@@ -334,16 +357,17 @@ mod tests {
             assert_eq!(
                 split_child(&joined),
                 (PathBuf::from(dir), name.to_string()),
-                "往復しない: {dir:?} + {name:?} → {joined:?}"
+                "does not round-trip: {dir:?} + {name:?} → {joined:?}"
             );
         }
     }
 
-    /// パスを持たない https:// URL からは名前を切り出さない（#1804）。
+    /// No name is cut out of an https:// URL that has no path (#1804).
     ///
-    /// `https://onedrive.live.com` の最終セグメントはホスト名であって項目名ではない。`Path` で
-    /// 割ると名前が `onedrive.live.com`・親が `https:` という無意味な組になるので、無いことを
-    /// 空で返す（呼び出し側は従来から `unwrap_or_default()` 相当で受けている）。
+    /// The last segment of `https://onedrive.live.com` is the host name, not an item name. Splitting
+    /// with `Path` would give the meaningless pair of the name `onedrive.live.com` and the parent
+    /// `https:`, so the absence is returned as empty (callers have conventionally received it as the
+    /// equivalent of `unwrap_or_default()`).
     #[test]
     fn split_child_of_a_host_only_url_yields_nothing() {
         for url in [
@@ -354,7 +378,7 @@ mod tests {
             assert_eq!(
                 split_child(Path::new(url)),
                 (PathBuf::new(), String::new()),
-                "ホストを名前として切り出している: {url:?}"
+                "the host is cut out as a name: {url:?}"
             );
         }
     }

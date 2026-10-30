@@ -1,33 +1,38 @@
 use std::io;
 use thiserror::Error;
 
-/// [`AppError`] が運ぶ詳細文（#1652）。
+/// The detail text carried by [`AppError`] (#1652).
 ///
-/// **エラーを生成した時点でローカライズしない。** 言語変更は再起動なしで即時適用され
-/// （`i18n::change_language`）、ジョブはワーカースレッドで走るので、生成と表示の間に切り替えが
-/// 挟まる窓がある。生成時に解決すると、外側のメッセージだけが新しい言語になり詳細文が古い言語
-/// のまま残る（PR #1655 のレビュー指摘）。そこで**キーと引数のまま運び、解決は表示時**に行う。
+/// **Do not localize at the moment the error is created.** A language change is applied
+/// immediately without a restart (`i18n::change_language`), and a job runs on a worker thread, so
+/// there is a window in which a switch happens between creation and display. If it is resolved at
+/// creation, only the outer message ends up in the new language while the detail text stays in the
+/// old language (a review finding on PR #1655). So it is **carried as the key and arguments, and
+/// resolved at display time**.
 ///
-/// 解決するのは presentation 層（`ErrorPresenter::localize`）。domain は他のどの層にも
-/// 依存しないので、ここから i18n は呼べない（`guide.md` 1.4）。
+/// The presentation layer resolves it (`ErrorPresenter::localize`). The domain depends on no other
+/// layer, so it cannot call i18n from here (`guide.md` 1.4).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ErrorDetail {
-    /// 開発者が書いた文言。カタログのキーと、そこへ差し込む引数だけを持つ。
+    /// A message written by a developer. It holds only the catalog key and the arguments
+    /// substituted into it.
     ///
-    /// **引数も [`ErrorDetail`]**（#2363）。別のエラーの文言を差し込む包み型（`cause` を持つ
-    /// 部分失敗など、[`AppError::as_detail`]）では引数そのものが訳す文言になりうるので、解決済みの
-    /// 文字列で持つと入れ子の側を表示時に解決できない。
+    /// **The arguments are [`ErrorDetail`] too** (#2363). In a wrapper type that substitutes the
+    /// message of another error (a partial failure that has a `cause`, and so on,
+    /// [`AppError::as_detail`]), the argument itself can be a message to translate, so holding it
+    /// as an already resolved string would leave the nested side unresolvable at display time.
     Localized {
         key: &'static str,
         args: Vec<(&'static str, ErrorDetail)>,
     },
-    /// 翻訳できない文字列。OS / 外部 API 由来のメッセージ（`e.to_string()`、エラー JSON）や、
-    /// パス・項目名のようにそもそも訳す対象でないもの。
+    /// A string that cannot be translated. A message that comes from the OS or an external API
+    /// (`e.to_string()`, an error JSON), or something that is not a target of translation in the
+    /// first place, such as a path or an item name.
     Raw(String),
 }
 
 impl ErrorDetail {
-    /// 引数を取らないカタログのキー。
+    /// A catalog key that takes no arguments.
     pub fn key(key: &'static str) -> Self {
         Self::Localized {
             key,
@@ -35,8 +40,9 @@ impl ErrorDetail {
         }
     }
 
-    /// 引数付きのカタログのキー。可変部（OS 由来のメッセージなど）はここへ渡す。引数は訳す
-    /// 対象でないので [`ErrorDetail::Raw`] として運ぶ。
+    /// A catalog key with arguments. Pass the variable parts (such as a message from the OS) here.
+    /// The arguments are not a target of translation, so they are carried as
+    /// [`ErrorDetail::Raw`].
     pub fn key_with(key: &'static str, args: Vec<(&'static str, String)>) -> Self {
         Self::Localized {
             key,
@@ -60,17 +66,19 @@ impl From<&str> for ErrorDetail {
     }
 }
 
-/// `thiserror` が生成する [`AppError`] の `Display` から呼ばれる。ここでは**解決しない**
-/// ——domain から i18n を呼べないうえ、`Display` はログ用だから。
+/// Called from the `Display` of [`AppError`] that `thiserror` generates. It does **not resolve**
+/// here — the domain cannot call i18n, and `Display` is for logs.
 ///
-/// したがって `Localized` はキーを出す。**`e.to_string()` を利用者へ見せてはいけない**
-/// （生のキーが画面に出る）。ユーザー向けの文言は必ず `ErrorPresenter::localize` を通すこと。
+/// Therefore `Localized` prints the key. **Never show `e.to_string()` to a user** (the raw key
+/// would appear on screen). Text meant for users must always go through
+/// `ErrorPresenter::localize`.
 ///
-/// **引数も一緒に出す**（`key [name=value, …]`）。捨てると、失敗をログにしか出さない経路で
-/// 診断情報が消える——`jump_list` はジャンプリストの更新失敗を `log::debug!("… {error}")` の
-/// 1 行だけで扱うので、`("message", <Win32 のエラー>)` を落とすと**何が起きたのか追えなくなる**
-/// （PR #1655 のレビュー指摘）。`fl!` で解決していた頃はこの値が本文に入っていたので、
-/// 遅延解決で生じた診断上の退行だった。
+/// **The arguments are printed together** (`key [name=value, …]`). If they were dropped, the
+/// diagnostic information would vanish on routes that report a failure only in a log —
+/// `jump_list` handles a jump-list update failure with the single line
+/// `log::debug!("… {error}")`, so dropping `("message", <Win32 error>)` would leave **no way to
+/// trace what happened** (a review finding on PR #1655). Back when it was resolved with `fl!`,
+/// this value was in the body, so this was a diagnostic regression caused by lazy resolution.
 impl std::fmt::Display for ErrorDetail {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -109,274 +117,315 @@ pub enum AppError {
     AuthenticationError(ErrorDetail),
     #[error("Authentication cancelled")]
     AuthenticationCancelled,
-    /// 認証に必要な資格情報（client_id / client_secret 等）が未登録。
-    /// `0` は対象サービス名（例: "Google Drive"）。
+    /// The credentials needed for authentication (client_id / client_secret and so on) are not
+    /// registered. `0` is the target service name (e.g. "Google Drive").
     ///
-    /// クラウド（OAuth）の client_id / client_secret 用。接続型 FS は
-    /// [`AppError::ConnectionNotRegistered`] を使う（#2720）。
+    /// This is for the client_id / client_secret of a cloud service (OAuth). A connection file
+    /// system uses [`AppError::ConnectionNotRegistered`] (#2720).
     #[error("Credentials not configured: {0}")]
     CredentialsNotConfigured(String),
-    /// 接続型 FS（SFTP/FTP/WebDAV/S3/Seafile）で、そのエンドポイントの接続プロファイルが無い、
-    /// または資格情報が保存されていない（#2720）。`0` はエンドポイント表記 `scheme://host:port`
-    /// （ユーザー名は含めない）。
+    /// In a connection file system (SFTP/FTP/WebDAV/S3/Seafile), there is no connection profile
+    /// for that endpoint, or no credentials are saved (#2720). `0` is the endpoint notation
+    /// `scheme://host:port` (the user name is not included).
     ///
-    /// 「プロファイル無し」と「資格情報無し」は利用者の次の一手（ネットワークメニューから接続）が
-    /// 同じなので 1 つにまとめる。
+    /// "No profile" and "no credentials" are merged into one because the user's next step
+    /// (connect from the Network menu) is the same.
     #[error("Connection not registered: {0}")]
     ConnectionNotRegistered(String),
-    /// 同じエンドポイントに接続が複数保存されていて、アドレスからどれか決められない
-    /// （S3 / Seafile。#2720）。
+    /// Several connections are saved for the same endpoint, and the address cannot decide which
+    /// one (S3 / Seafile; #2720).
     #[error("Ambiguous connection: {endpoint} has {count} saved connections")]
     ConnectionAmbiguous { endpoint: String, count: usize },
-    /// `wpd://` のデバイス（スマホ・カメラ）が今つながっていない（#1401）。`0` はデバイス名。
+    /// The `wpd://` device (a phone or camera) is not connected right now (#1401). `0` is the
+    /// device name.
     ///
-    /// [`AppError::ConnectionNotRegistered`] と分けるのは、**利用者の次の一手が違う**から。
-    /// あちらは接続ダイアログへ誘導するが、WPD に保存する接続は無く、ケーブルをつなぎ直す
-    /// （端末側で「ファイル転送」を選び直す）しかない。つなげば再試行で通るので
-    /// トースト（`Recoverable`）。
+    /// It is separate from [`AppError::ConnectionNotRegistered`] because **the user's next step
+    /// differs**. That one leads to the connection dialog, but WPD has no saved connection, so the
+    /// only thing to do is reconnect the cable (and choose "File transfer" again on the device).
+    /// Once connected, a retry succeeds, so it is a toast (`Recoverable`).
     #[error("Device not connected: {0}")]
     DeviceNotConnected(String),
-    /// `wpd://` のデバイスがつながってはいるが開けない（#2760）。占有中（`ERROR_BUSY`）か
-    /// 応答しない（`ERROR_DEVICE_UNREACHABLE`・`E_WPD_DEVICE_IS_HUNG`・`ERROR_SEM_TIMEOUT`）。
-    /// `0` はデバイス名。画面ロックではこれにならない（開く処理は成功する。実機で実測）。
+    /// The `wpd://` device is connected but cannot be opened (#2760). It is occupied
+    /// (`ERROR_BUSY`) or not responding (`ERROR_DEVICE_UNREACHABLE`, `E_WPD_DEVICE_IS_HUNG`,
+    /// `ERROR_SEM_TIMEOUT`). `0` is the device name. A screen lock does not cause this (the open
+    /// succeeds; measured on a real device).
     ///
-    /// [`AppError::DeviceNotConnected`] と分けるのは、**利用者の次の一手が違う**から。
-    /// ケーブルはつながっている。他アプリを閉じる・それでもだめならロック解除と抜き差し。
-    /// 再試行で通りうるのでトースト（`Recoverable`）。
+    /// It is separate from [`AppError::DeviceNotConnected`] because **the user's next step
+    /// differs**. The cable is connected. Close other apps; if that does not help, unlock the
+    /// device and replug it. A retry can succeed, so it is a toast (`Recoverable`).
     #[error("Device not responding: {0}")]
     DeviceUnresponsive(String),
-    /// `wpd://` のデバイスが別の転送の途中で、読み取り（一覧・メタデータ・ダウンロード開始）を
-    /// `ERROR_BUSY` で拒み、短い待ちのやり直しでも通らなかった（#2759）。`0` はデバイス名。
-    /// 実機で拒まれ続けたのは、読むのを止めたダウンロードのストリームがあるときの、別セッションの
-    /// ダウンロード開始（wpd.md §7.1）。
+    /// The `wpd://` device is in the middle of another transfer and refused a read (listing,
+    /// metadata, starting a download) with `ERROR_BUSY`, and retrying after a short wait did not
+    /// get through either (#2759). `0` is the device name. What kept being refused on a real
+    /// device was starting a download in another session while there was a download stream whose
+    /// reading had been stopped (wpd.md §7.1).
     ///
-    /// [`AppError::DeviceUnresponsive`] と分けるのは、**利用者の次の一手が違う**から。
-    /// 端末は正常で、転送が終われば通る（抜き差しは要らない）。トースト（`Recoverable`）。
-    /// 切断ではないので [`is_connection_lost`](crate::domain::connection_provider::is_connection_lost)
-    /// には乗せない。
+    /// It is separate from [`AppError::DeviceUnresponsive`] because **the user's next step
+    /// differs**. The device is healthy and it gets through once the transfer ends (no replugging
+    /// needed). It is a toast (`Recoverable`). It is not a disconnection, so it is not put under
+    /// [`is_connection_lost`](crate::domain::connection_provider::is_connection_lost).
     #[error("Device busy: {0}")]
     DeviceBusy(String),
     #[error("Unauthorized: token is invalid or expired")]
     Unauthorized,
-    /// このファイルシステムは切断／削除で無効化済み（#1593）。`0` は対象エンドポイント
-    /// （例: `"davs://nas.local:5006"`）。
+    /// This file system has already been invalidated by a disconnect or removal (#1593). `0` is
+    /// the target endpoint (e.g. `"davs://nas.local:5006"`).
     ///
-    /// [`AppError::ConnectionNotRegistered`] と分けるのは、**利用者の次の一手が違う**から。
-    /// あちらは「まだ繋いでいない」＝接続ダイアログへ誘導すべき状態で、ナビゲーションは
-    /// それを見て接続フローへフォールバックする。こちらは「たった今そこを手放した」＝
-    /// 誘導すべき先は無く、既に配られた `Arc` を掴んだままの実行中ジョブが後始末で
-    /// 触りにきたときに出る。フォールバックが誤発火して**切断した直後に接続ダイアログが
-    /// 開く**のを避けるため、型で区別する。
+    /// It is separate from [`AppError::ConnectionNotRegistered`] because **the user's next step
+    /// differs**. That one is "not connected yet" = a state that should lead to the connection
+    /// dialog, and navigation sees it and falls back to the connection flow. This one is "just
+    /// let go of it" = there is nowhere to lead to, and it appears when a running job that still
+    /// holds an already distributed `Arc` comes to touch it during cleanup. To avoid the fallback
+    /// misfiring and **opening the connection dialog right after a disconnect**, the two are
+    /// distinguished by type.
     #[error("File system retired: {0}")]
     FileSystemRetired(String),
-    /// その場所の [`FileSystem`](crate::domain::FileSystem) をまだ解決できていない（#1802）。
-    /// `0` は解決が失敗した理由（未ログイン・未接続など）。
+    /// The [`FileSystem`](crate::domain::FileSystem) of that location has not been resolved yet
+    /// (#1802). `0` is the reason resolution failed (not signed in, not connected, and so on).
     ///
-    /// [`AppError::FileSystemRetired`] と違い、**一度も繋がっていない**状態を表す。前回終了時に
-    /// 開いていたクラウド／接続型のタブを、ログインしないまま復元したときがこれ。
+    /// Unlike [`AppError::FileSystemRetired`], it represents a state that **has never been
+    /// connected**. This is what happens when a cloud / connection tab that was open at the last
+    /// exit is restored without signing in.
     ///
-    /// # 利用者から見た振る舞いは内側と同じ
+    /// # The behavior seen by the user is the same as the inner one
     ///
     /// [`message_key`](Self::message_key) / [`message_args`](Self::message_args) /
-    /// [`severity`](Self::severity) は**内側へ委譲する**。同じ場所をアドレス欄に直接打った
-    /// ときと文言が変わってしまうと、「タブから開いたときだけ違うことを言う」という
-    /// 本件（#1802）と同じ形の食い違いを作ることになる。バリアントで振り分ける判定
-    /// （`presence_from_app_error` など）も [`root_cause`](Self::root_cause) 越しに見ること。
+    /// [`severity`](Self::severity) **delegate to the inner error**. If the wording differed from
+    /// typing the same location directly into the address bar, it would create the same kind of
+    /// mismatch as this very case (#1802): "it says something different only when opened from a
+    /// tab". A decision that branches on the variant (`presence_from_app_error` and the like) must
+    /// also look through [`root_cause`](Self::root_cause).
     ///
-    /// この包みが在るのは、埋め草の FS が**同じ失敗を何度も所有権つきで返す**必要があるため
-    /// （`AppError` は `Io(io::Error)` を持つので `Clone` できない）。ログには
-    /// `Unresolved(...)` として残り、「解決を経ずに掴んでいた」ことが後から分かる。
+    /// This wrapper exists because the placeholder FS must **return the same failure many times
+    /// with ownership** (`AppError` holds `Io(io::Error)`, so it cannot be `Clone`d). It remains
+    /// in the log as `Unresolved(...)`, so it can be told afterwards that "it was held without
+    /// going through resolution".
     #[error("Location is unresolved: {0}")]
     Unresolved(std::sync::Arc<AppError>),
-    /// 認可されたアクセストークンのスコープ（権限）が不足している。
-    /// サイレントリフレッシュでは解消せず、強制再同意（ログアウト→再ログイン）を要する。
-    /// `0` は対象サービス名（例: "Google Drive"）。
+    /// The scope (permissions) of the authorized access token is insufficient.
+    /// A silent refresh does not resolve it; it requires forced re-consent (sign out → sign in
+    /// again). `0` is the target service name (e.g. "Google Drive").
     #[error("Authorization scope insufficient: {0}")]
     AuthorizationScopeInsufficient(String),
 
     #[error("Invalid path: {0}")]
     InvalidPath(ErrorDetail),
 
-    /// `scheme://` の形をしているが、どのスキームにも対応していない場所（#1302）。
-    /// `0` は `://` まで含めたスキーム部（例: `"dropbox://"`）。
+    /// A location shaped like `scheme://` but not supported by any scheme (#1302).
+    /// `0` is the scheme part including the `://` (e.g. `"dropbox://"`).
     ///
-    /// これを [`AppError::InvalidPath`] や、ローカル FS まで届いた結果の
-    /// [`AppError::InvalidFileName`] と分けるのは、**利用者の次の一手が違う**から。
-    /// 「パスの綴りが悪い」のではなく「その入り口が存在しない」ので、綴りを直しても
-    /// 直らない。入力が URL だったことに触れないメッセージを出さないための型。
+    /// It is separate from [`AppError::InvalidPath`], and from [`AppError::InvalidFileName`] (the
+    /// result of reaching the local FS), because **the user's next step differs**. It is not that
+    /// "the spelling of the path is bad" but that "that entry point does not exist", so fixing the
+    /// spelling does not help. It is a type so that no message is shown that ignores the fact the
+    /// input was a URL.
     #[error("Unsupported scheme: {0}")]
     UnsupportedScheme(String),
 
-    /// `http://` / `https://` だが、対応クラウド（SharePoint / OneDrive / Dropbox）の
-    /// いずれとしても解釈できない URL（#1302）。`0` は入力された URL 全体。
+    /// A URL that is `http://` / `https://` but cannot be interpreted as any of the supported
+    /// clouds (SharePoint / OneDrive / Dropbox) (#1302). `0` is the whole URL entered.
     ///
-    /// [`AppError::UnsupportedScheme`] と分けるのは、https 自体は対応しているためで、
-    /// 「このスキームには対応していません: https://」と言うと事実に反する。対応可否は
-    /// スキームではなく URL（ホスト）で決まる、という違いをそのまま型にする。
+    /// It is separate from [`AppError::UnsupportedScheme`] because https itself is supported, so
+    /// saying "This scheme is not supported: https://" would be contrary to fact. The difference
+    /// that support is decided by the URL (the host), not by the scheme, is made into the type
+    /// as is.
     #[error("Unsupported URL: {0}")]
     UnsupportedUrl(String),
 
-    /// 不透明な共有リンク（`/:f:/s/…` / `/:f:/g/…` / `1drv.ms/…`）の配下を、**名前で**
-    /// 指そうとした（#1808）。`0` は入力された子の綴り。
+    /// An attempt was made to refer, **by name**, to something under an opaque sharing link
+    /// (`/:f:/s/…` / `/:f:/g/…` / `1drv.ms/…`) (#1808). `0` is the spelling of the child that was
+    /// entered.
     ///
-    /// 共有リンクは「その 1 個の項目への locator」であって、子を連結できるパス URL では
-    /// ない。連結した値は綴りが何であれ共有リンクと判定され続けるため、FS は解決済みの
-    /// item ではなく**「別の共有 URL」**として `/shares/{id}` へ投げる（`parent()` が
-    /// `None` を返すのと対、#1796）。
+    /// A sharing link is "a locator to that one item", not a path URL to which children can be
+    /// appended. A concatenated value keeps being judged a sharing link whatever its spelling, so
+    /// the FS sends it to `/shares/{id}` as **"another sharing URL"** rather than as a resolved
+    /// item (the counterpart of `parent()` returning `None`, #1796).
     ///
-    /// [`AppError::UnsupportedUrl`] や [`AppError::PathNotFound`] と分けるのは、**利用者の
-    /// 次の一手が違う**から。URL や名前の綴りが悪いのではないので、打ち直しても直らない。
-    /// 案内すべきは「共有リンクをまず開いて、一覧から項目を選ぶ」——一覧の行は Graph の
-    /// `webUrl` を持っており、そこからなら配下へ入れる。
+    /// It is separate from [`AppError::UnsupportedUrl`] and [`AppError::PathNotFound`] because
+    /// **the user's next step differs**. The spelling of the URL or the name is not bad, so
+    /// retyping does not help. What to guide the user to is "open the sharing link first, then
+    /// choose an item from the list" — a row in the list has Graph's `webUrl`, and from there you
+    /// can enter what is under it.
     #[error("Sharing links have no addressable children: {0}")]
     SharingLinkHasNoChildren(String),
 
-    /// `/$ラベル` で指されたボリュームラベルのドライブが無い（#1461）。`0` はラベル。
+    /// There is no drive with the volume label pointed to by `/$label` (#1461). `0` is the label.
     #[error("No drive has the volume label: {0}")]
     VolumeLabelNotFound(String),
 
-    /// `/$ラベル` に一致するドライブが複数ある（#1461）。どれを指すか決められないので
-    /// 先頭を黙って選ばず、候補のルート（`"E:\\"` 形式）を添えて利用者に選ばせる。
+    /// Several drives match `/$label` (#1461). Which one is meant cannot be decided, so the first
+    /// one is not silently picked; the candidate roots (in the `"E:\\"` form) are attached and
+    /// the user chooses.
     #[error("Several drives have the volume label {label}: {roots:?}")]
     VolumeLabelAmbiguous { label: String, roots: Vec<String> },
 
-    /// 後続パスを付けられない場所（URL 型クラウドなど）へのエイリアスに、続くパスが
-    /// 付いていた（#1461）。`0` はエイリアス名。
+    /// A path followed an alias to a location that cannot take a trailing path (a URL-type cloud
+    /// and the like) (#1461). `0` is the alias name.
     #[error("Alias target cannot take a sub path: {0}")]
     AliasSubpathUnsupported(String),
 
-    /// エイリアスの形をした入力に一致する登録・内蔵名が無い（#2706）。書き込みを伴う
-    /// 宛先ダイアログでは、ルート相対へ落とさずこれで止める。`0` はエイリアス名（`~` を含む）。
+    /// No registration or built-in name matches an input shaped like an alias (#2706). In a
+    /// destination dialog that involves writing, it stops here instead of falling to root-relative.
+    /// `0` is the alias name (including the `~`).
     #[error("No folder alias matches: {0}")]
     LocationAliasNotFound(String),
 
-    /// 共有リンクが指す項目が**自分のアカウントの中に無い**（#1806）。`0` は共有リンクの URL。
+    /// The item the sharing link points to is **not in your own account** (#1806). `0` is the
+    /// URL of the sharing link.
     ///
-    /// Dropbox の `sharing/get_shared_link_metadata` が返す `path_lower` は、「リンク先が
-    /// 認証中の利用者の Dropbox にあり、**かつ**リンクの作成者がその利用者である」ときだけ
-    /// 現れる。他人が作った共有リンクは自分のパス空間に居場所を持たないので、
-    /// `…/home/{パス}` へ翻訳する経路がそもそも存在しない。
+    /// The `path_lower` returned by Dropbox's `sharing/get_shared_link_metadata` appears only when
+    /// "the link target is in the authenticated user's Dropbox **and** the creator of the link is
+    /// that user". A sharing link created by someone else has no place in your own path space, so
+    /// there is no route at all to translate it into `…/home/{path}`.
     ///
-    /// [`AppError::UnsupportedUrl`] と分けるのは、**URL の綴りは正しい**から。打ち直しても
-    /// 直らないので、案内すべきは「ブラウザーで開く」であって「URL を確かめる」ではない。
+    /// It is separate from [`AppError::UnsupportedUrl`] because **the spelling of the URL is
+    /// correct**. Retyping does not help, so what to guide the user to is "open it in the
+    /// browser", not "check the URL".
     #[error("Shared link is not in your account: {0}")]
     SharingLinkNotInAccount(String),
 
     #[error("Invalid file name: {0}")]
     InvalidFileName(String),
 
-    /// ごみ箱へ送れない名前の項目を、ごみ箱送りとして削除しようとした（#1706）。
-    /// `0` は対象の名前（[`summarize_names`] で組む）。
+    /// An item whose name cannot be sent to the Recycle Bin was about to be deleted as a
+    /// Recycle Bin delete (#1706). `0` is the name of the target (built with
+    /// [`summarize_names`]).
     ///
-    /// ごみ箱はシェルの機能で、末尾ピリオド / スペースの名前と裸の予約デバイス名は
-    /// `IShellItem` を作れない＝シェルに渡せない（実測）。**恒久削除へ黙って倒さない**ために
-    /// 型で返す——「ごみ箱へ移動します」と尋ねた後で戻せない削除をするのは、利用者が
-    /// 答えた問いと違うことをすることになる。
+    /// The Recycle Bin is a shell feature, and a name with a trailing period / space and a bare
+    /// reserved device name cannot make an `IShellItem` = cannot be handed to the shell
+    /// (measured). It is returned as a type so as **not to silently fall back to permanent
+    /// deletion** — doing an irreversible deletion after asking "Move to the Recycle Bin?" would
+    /// be doing something different from the question the user answered.
     ///
-    /// # トーストではなくモーダル（`Blocking`）
+    /// # A modal (`Blocking`), not a toast
     ///
-    /// 「次の一手がある＝トースト」の分類に当てはまりそうに見えるが、**トーストには入らない**。
-    /// 当時のトーストは幅 320 論理 px の単一行・`DT_END_ELLIPSIS` で、実機では
-    /// 「ごみ箱へ送れません（Shift+Delete」までで切れ、**肝心の次の一手と対象名が読めなかった**
-    /// （#1706 の実機検証で確認。トーストは #2772 で折り返すようになった）。しかも症状は「選んだうち何件かが消えない」で、気付かれずに
-    /// 同じ操作を繰り返させる。伝えるべき情報が入る器で出す。
+    /// It may look as if it fits the classification "has a next step = toast", but **it does not
+    /// go in a toast**. The toast at the time was a single line 320 logical px wide with
+    /// `DT_END_ELLIPSIS`, and on a real device it was cut off at "Cannot send to the Recycle Bin
+    /// (Shift+Delete", so **the all-important next step and the target name could not be read**
+    /// (confirmed in the in-app verification of #1706; the toast has wrapped since #2772). Worse,
+    /// the symptom is "some of the selected items do not disappear", which makes the user repeat
+    /// the same operation without noticing. It is shown in a container that fits the information
+    /// to be conveyed.
     #[error("Cannot move to the recycle bin: {0}")]
     UntrashableName(String),
 
-    /// 仮想ごみ箱（#1434）へ退避する項目の合計サイズが上限を超えるため、**何も消さずに**止めた。
-    /// `names` は対象の名前（[`summarize_names`] で組む）、`limit` は上限の表示文字列。
-    /// 次の一手（Shift+Delete）が本文に入るので [`AppError::UntrashableName`] と同じくモーダル。
+    /// Stopped **without deleting anything** because the total size of the items to be set aside
+    /// into the Virtual Trash (#1434) exceeds the limit. `names` is the names of the targets
+    /// (built with [`summarize_names`]) and `limit` is the display string of the limit. The next
+    /// step (Shift+Delete) goes in the body, so it is a modal, like
+    /// [`AppError::UntrashableName`].
     #[error("Items exceed the virtual trash limit ({limit}): {names}")]
     VirtualTrashTooLarge { names: String, limit: String },
 
-    /// 削除を要求した項目のうち、**消えないまま残ったもの**がある（#1706 / PR#1721 のレビュー
-    /// 指摘）。`0` は残った項目の名前（[`summarize_names`] で組む）。
+    /// Some of the items requested for deletion **remained undeleted** (#1706 / a review finding
+    /// on PR#1721). `0` is the names of the remaining items (built with [`summarize_names`]).
     ///
-    /// シェルの削除は 1 回の `IFileOperation` に複数項目を積むため、**1 件でも積めていれば
-    /// `PerformOperations()` は成功する**。積めなかった項目を捨てると、呼び出し側は全件消えた
-    /// ものとして扱い（履歴にも載る）、利用者には「消したのに残っている」だけが残る。
+    /// A shell delete stacks several items into a single `IFileOperation`, so **if even one item
+    /// was stacked, `PerformOperations()` succeeds**. If the items that could not be stacked are
+    /// discarded, the caller treats everything as deleted (and it goes into the history too), and
+    /// all the user is left with is "I deleted it but it is still there".
     ///
-    /// 原因を名乗らないのは、積めない理由が 1 つに決まらないから——削除するまでの間に実体が
-    /// 消えた（[`AppError::PathNotFound`] 相当）ことも、ロックや権限で `DeleteItem` が拒まれた
-    /// ことも同じ形で届く。**確かなのは「これは消えていない」だけ**なので、そこだけを言う。
+    /// The cause is not stated because the reason an item could not be stacked is not a single
+    /// one — the entity vanishing before the delete (equivalent to [`AppError::PathNotFound`]) and
+    /// `DeleteItem` being refused by a lock or permissions arrive in the same form. **All that is
+    /// certain is "this was not deleted"**, so only that is said.
     ///
-    /// 部分的にでも消えている以上、利用者が次に何をするかは一覧を見て決める。器に入る文言で
-    /// 確実に届ける必要があるので [`AppError::UntrashableName`] と同じくモーダル。
+    /// Since the items are at least partly deleted, what the user does next is decided by looking
+    /// at the list. The wording must reliably reach the user in a container that can hold it, so
+    /// it is a modal, like [`AppError::UntrashableName`].
     #[error("Some items were not deleted: {0}")]
     ItemsNotDeleted(String),
 
-    /// [`AppError::ItemsNotDeleted`] のうち、シェルがアクセス拒否を返し、昇格の再試行（Windows の
-    /// 「管理者の権限が必要です」の確認）でも消えなかった場合（#1450）。昇格の不足とは限らない
-    /// （管理者にも拒否を与える ACL もある）ので、文言は原因を断定しない。保持者を名指しできたときは
-    /// [`AppError::ItemsNotDeletedInUse`] を優先する。
+    /// The case of [`AppError::ItemsNotDeleted`] where the shell returned access denied and the
+    /// items were not deleted even after the elevation retry (Windows' "Administrator permission
+    /// is required" prompt) (#1450). It is not necessarily a lack of elevation (some ACLs deny
+    /// even administrators), so the wording does not assert the cause. When the holder could be
+    /// named, [`AppError::ItemsNotDeletedInUse`] takes precedence.
     #[error("Some items were not deleted (administrator permission required): {0}")]
     ItemsNotDeletedAccessDenied(String),
 
-    /// シェルを通らない書き込み（`docs/dev/specs/operations/elevation.md` §6）で、ローカルの場所が
-    /// アクセス拒否になった（#2343）。中身は対象パスの表示文字列。NextFiler は昇格できない。
-    /// 原因は昇格の不足とは限らない（管理者にも拒否を与える ACL もある）ので、文言は断定しない。
-    /// ネットワークの場所では使わない（昇格しても直らない）。読み取りの拒否には使わない——
-    /// 書き込み箇所でだけ infrastructure の `local_filesystem::write_denied` が作る。
+    /// In a write that does not go through the shell (`docs/dev/specs/operations/elevation.md`
+    /// §6), a local location was access denied (#2343). The content is the display string of the
+    /// target path. NextFiler cannot elevate. The cause is not necessarily a lack of elevation
+    /// (some ACLs deny even administrators), so the wording does not assert it. It is not used for
+    /// network locations (elevating would not fix it). It is not used for denied reads — only at
+    /// write sites does infrastructure's `local_filesystem::write_denied` create it.
     #[error("Write access denied: {0}")]
     WriteAccessDenied(String),
 
-    /// [`AppError::ItemsNotDeleted`] と同じ「消えなかった」欠陥のうち、Restart Manager が
-    /// **誰が掴んでいるかを名指しできた**場合（#1348）。`names` は消えなかった項目名
-    /// （[`summarize_names`]）、`apps` は「ファイル名: 保持者一覧」を項目ごとに改行で
-    /// 連結した文字列（[`crate::domain::file_system::format_lock_holders`] で 1 項目分を畳む）。
+    /// Among the same "was not deleted" defects as [`AppError::ItemsNotDeleted`], the case where
+    /// the Restart Manager **could name who is holding it** (#1348). `names` is the names of the
+    /// items that were not deleted ([`summarize_names`]), and `apps` is a string made by joining
+    /// "file name: list of holders" per item with newlines (one item's worth is folded by
+    /// [`crate::domain::file_system::format_lock_holders`]).
     ///
-    /// 名指しできなければ（照会失敗・対応コードでない・保持者ゼロ）この型は使わず、従来どおり
-    /// [`AppError::ItemsNotDeleted`] へ落ちる——原因を言えないのに専用の文言だけ出すと、
-    /// 「使用中のはずのアプリ名」が空欄のまま来て逆に不親切になる。
+    /// If the holder cannot be named (the query failed, the code does not apply, or there are
+    /// zero holders), this type is not used and, as before, it falls to
+    /// [`AppError::ItemsNotDeleted`] — showing only the dedicated wording without being able to
+    /// state the cause would arrive with the "name of the app that should be using it" left
+    /// blank, which is rather unhelpful.
     #[error("Some items were not deleted because they are in use: {names}")]
     ItemsNotDeletedInUse { names: String, apps: String },
 
-    /// 自前 Win32 経路（`LocalFileSystem::open_write` / `rename_without_shell` /
-    /// `delete_without_shell`）で、単一の項目の作成・改名・削除が**共有違反**コードで失敗し、
-    /// Restart Manager が保持者を名指しできた場合（#1348）。`name` は対象の名前、`apps` は
-    /// 保持者一覧（[`crate::domain::file_system::format_lock_holders`] で畳んだもの）。
+    /// On the in-house Win32 routes (`LocalFileSystem::open_write` / `rename_without_shell` /
+    /// `delete_without_shell`), creating, renaming or deleting a single item failed with a
+    /// **sharing violation** code and the Restart Manager could name the holder (#1348). `name`
+    /// is the name of the target and `apps` is the list of holders (folded by
+    /// [`crate::domain::file_system::format_lock_holders`]).
     ///
-    /// [`AppError::ItemsNotDeletedInUse`] は**複数項目・シェル経由**の削除に対する型
-    /// （`names` は複数名の要約、判定は共有違反とアクセス拒否の両方を含む広義の使用中）
-    /// なのに対し、[`AppError::FileInUse`] は**単一項目・シェルを通らない**経路（異常名の
-    /// 削除・改名、`std::fs::File::create` での上書き）に対する型で、判定は共有違反だけに
-    /// 絞る（`restart_manager::is_sharing_code`）——アクセス拒否は ACL 起因のこともあり、
-    /// 保持者が見つかっても「このアプリが原因」と断定できないため（#1348 self-review M2）。
-    /// 名指しできなければ（共有違反でない・照会失敗・保持者ゼロ）この型は使わず、従来どおり
-    /// [`AppError::Io`] へ落ちる。
+    /// [`AppError::ItemsNotDeletedInUse`] is a type for deletions of **several items via the
+    /// shell** (`names` is a summary of several names, and the judgment is "in use" in the broad
+    /// sense that includes both sharing violations and access denial), whereas
+    /// [`AppError::FileInUse`] is a type for routes that are **a single item and do not go
+    /// through the shell** (deleting or renaming an abnormal name, overwriting with
+    /// `std::fs::File::create`), and its judgment is narrowed to sharing violations only
+    /// (`restart_manager::is_sharing_code`) — access denial can also be caused by an ACL, so even
+    /// if a holder is found it cannot be asserted that "this app is the cause" (#1348 self-review
+    /// M2). If the holder cannot be named (not a sharing violation, the query failed, or zero
+    /// holders), this type is not used and, as before, it falls to [`AppError::Io`].
     ///
-    /// # severity は [`AppError::Io`] と同じ（`Blocking`。明示の分岐ではなく既定へ委譲）
+    /// # The severity is the same as [`AppError::Io`] (`Blocking`; delegated to the default rather than an explicit branch)
     ///
-    /// 置き換え元がそのまま `AppError::Io` だった経路なので、深刻度の分類を変える理由が無い
-    /// ——単一項目の I/O エラーは利用者の確認/対応を要する（`ErrorSeverity` の定義）。
+    /// These are routes that were `AppError::Io` as they were before the replacement, so there is
+    /// no reason to change the severity classification — an I/O error on a single item needs the
+    /// user's confirmation or action (the definition of `ErrorSeverity`).
     #[error("{name} is in use: {apps}")]
     FileInUse { name: String, apps: String },
 
-    /// コピー / 移動 / 複製で、**転送できなかった項目**がある（#1720）。`0` は対象の名前
-    /// （[`summarize_names`] で組む）。
+    /// In a copy / move / duplicate, there are **items that could not be transferred** (#1720).
+    /// `0` is the name of the target (built with [`summarize_names`]).
     ///
-    /// [`AppError::ItemsNotDeleted`] と同じ形の欠陥に対する型で、シェルの転送も 1 回の
-    /// `IFileOperation` に複数項目を積むため、**1 件でも積めていれば `PerformOperations()` は
-    /// 成功する**。積めなかった項目を捨てると「コピーしたのに宛先に無い」「移動したつもりが
-    /// 元のまま」が無言で起きる。
+    /// A type for the same kind of defect as [`AppError::ItemsNotDeleted`]: a shell transfer also
+    /// stacks several items into a single `IFileOperation`, so **if even one item was stacked,
+    /// `PerformOperations()` succeeds**. If the items that could not be stacked are discarded,
+    /// "I copied it but it is not at the destination" and "I thought I moved it but it is still
+    /// at the source" happen silently.
     ///
-    /// 原因を名乗らないのは、積めない理由が 1 つに決まらないから——シェルで指せない名前
-    /// （末尾ピリオド / スペース・裸の予約デバイス名）も、転送するまでの間に実体が消えたことも、
-    /// ロックで拒まれたことも同じ形で届く。**確かなのは「これは転送されていない」だけ**。
+    /// The cause is not stated because the reason an item could not be stacked is not a single
+    /// one — a name the shell cannot address (a trailing period / space, a bare reserved device
+    /// name), the entity vanishing before the transfer, and a refusal by a lock all arrive in the
+    /// same form. **All that is certain is "this was not transferred"**.
     ///
-    /// 文言が操作の動詞（コピー / 移動 / 複製）を名乗らないのは、この 3 つの入口が同じ型を返す
-    /// ため。動詞はタイトル（`error-title-with-op`）が既に持っている。
+    /// The wording does not name the verb of the operation (copy / move / duplicate) because
+    /// those 3 entry points return the same type. The verb is already held by the title
+    /// (`error-title-with-op`).
     ///
-    /// [`AppError::ItemsNotDeleted`] と同じくモーダル（`Blocking`）。症状が「選んだうち何件かが
-    /// 宛先に無い」で、気付かれずに同じ操作を繰り返させるうえ、次の一手（名前を変更する）まで
-    /// 含めると当時のトーストの 1 行には入らなかった（#1706 の実機検証。トーストは #2772 で折り返すようになった）。
+    /// Like [`AppError::ItemsNotDeleted`], it is a modal (`Blocking`). The symptom is "some of the
+    /// selected items are not at the destination", which makes the user repeat the same
+    /// operation without noticing, and once the next step (rename it) is included it did not fit
+    /// in one line of the toast at the time (the in-app verification of #1706; the toast has
+    /// wrapped since #2772).
     #[error("Some items were not transferred: {0}")]
     ItemsNotTransferred(String),
 
-    /// 属性変更の部分失敗（#2668）。`names` は失敗した項目名（[`summarize_names`]）、`cause` は
-    /// 最初の失敗、`mixed` は失敗の原因（`as_detail()`）が揃わないとき true。原因が複数ありうるので
-    /// 最初の失敗の原因だけを添え、`mixed` で文言を切り替える。名前一覧はトーストに入らない
-    /// のでモーダル（既定の `Blocking`、#1706 と同じ理由）。
+    /// A partial failure of an attribute change (#2668). `names` is the names of the items that
+    /// failed ([`summarize_names`]), `cause` is the first failure, and `mixed` is true when the
+    /// causes of the failures (`as_detail()`) are not all the same. Since there can be several
+    /// causes, only the cause of the first failure is attached and `mixed` switches the wording.
+    /// A name list does not fit in a toast, so it is a modal (the default `Blocking`, for the same
+    /// reason as #1706).
     #[error("Attributes were not changed: {names} (cause: {cause})")]
     AttributesNotChanged {
         names: String,
@@ -384,8 +433,9 @@ pub enum AppError {
         mixed: bool,
     },
 
-    /// タイムスタンプ変更の部分失敗（#2672）。`names` / `cause` / `mixed` の意味と、モーダルである
-    /// 理由は [`AppError::AttributesNotChanged`] と同じ。
+    /// A partial failure of a timestamp change (#2672). The meaning of `names` / `cause` /
+    /// `mixed`, and the reason it is a modal, are the same as for
+    /// [`AppError::AttributesNotChanged`].
     #[error("Timestamps were not changed: {names} (cause: {cause})")]
     TimestampsNotChanged {
         names: String,
@@ -393,22 +443,26 @@ pub enum AppError {
         mixed: bool,
     },
 
-    /// テキストの文字コード変換（#1369）: 変換元の文字コードとして欠けなく読めないバイト列を含む。
-    /// `encoding` は変換元の文字コードの表示名（固有名詞なので訳さない）。
+    /// Text encoding conversion (#1369): contains a byte sequence that cannot be read without
+    /// loss as the source encoding. `encoding` is the display name of the source encoding (a
+    /// proper noun, so it is not translated).
     #[error("The text is not valid {encoding}")]
     TextUndecodable { encoding: String },
 
-    /// テキストの文字コード変換（#1369）: 変換先の文字コードで表せない文字を含む。`ch` は最初の
-    /// 1 文字、`target` は変換先の表示名（固有名詞なので訳さない）。
+    /// Text encoding conversion (#1369): contains a character that cannot be represented in the
+    /// target encoding. `ch` is the first such character and `target` is the display name of the
+    /// target (a proper noun, so it is not translated).
     #[error("Cannot represent '{ch}' in {target}")]
     TextUnmappable { ch: String, target: String },
 
-    /// テキストの文字コード変換（#1369）: 変換できる上限（`limit_mib` MiB）を超えている。
+    /// Text encoding conversion (#1369): exceeds the upper limit that can be converted
+    /// (`limit_mib` MiB).
     #[error("The file is larger than {limit_mib} MiB")]
     TextFileTooLarge { limit_mib: u64 },
 
-    /// テキスト変換の部分失敗（#1369）。`names` / `cause` / `mixed` の意味と、モーダルである
-    /// 理由は [`AppError::AttributesNotChanged`] と同じ。
+    /// A partial failure of a text conversion (#1369). The meaning of `names` / `cause` /
+    /// `mixed`, and the reason it is a modal, are the same as for
+    /// [`AppError::AttributesNotChanged`].
     #[error("Text files were not converted: {names} (cause: {cause})")]
     TextNotConverted {
         names: String,
@@ -416,8 +470,9 @@ pub enum AppError {
         mixed: bool,
     },
 
-    /// 画像回転の部分失敗（#2016）。`names` / `cause` / `mixed` の意味と、モーダルである
-    /// 理由は [`AppError::AttributesNotChanged`] と同じ。
+    /// A partial failure of an image rotation (#2016). The meaning of `names` / `cause` /
+    /// `mixed`, and the reason it is a modal, are the same as for
+    /// [`AppError::AttributesNotChanged`].
     #[error("Images were not rotated: {names} (cause: {cause})")]
     ImageNotRotated {
         names: String,
@@ -425,50 +480,59 @@ pub enum AppError {
         mixed: bool,
     },
 
-    /// 画像を回せなかった（#2016）。WIC が読めない・書けない（壊れた画像・中身と拡張子の
-    /// 食い違いなど）か、置き換えの段階で他のプログラムが使用中だった。元のファイルは変わらない。
+    /// The image could not be rotated (#2016). WIC cannot read or write it (a broken image, a
+    /// mismatch between the content and the extension, and so on), or another program was using
+    /// it at the replacement stage. The original file is unchanged.
     #[error("Could not rotate the image: {0}")]
     ImageRotateFailed(String),
 
-    /// 回そうとした画像がリンク（シンボリックリンク・不透明なリパースポイント）だった（#2016）。
-    /// 書き戻しの `ReplaceFileW` はリンクそのものを通常のファイルへ置き換えてしまうので、触らずに
-    /// 断る。選択時の判定（コマンドの入口）を通らない Undo / Redo・再エンコードの確認からの
-    /// 頼み直しもここで止まる。
+    /// The image about to be rotated was a link (a symbolic link or an opaque reparse point)
+    /// (#2016). The `ReplaceFileW` used for writing back replaces the link itself with a regular
+    /// file, so it is refused without touching it. A request redone from Undo / Redo or from the
+    /// re-encode confirmation, which do not go through the selection-time check (the command's
+    /// entry point), also stops here.
     #[error("Links cannot be rotated: {0}")]
     ImageRotateLink(String),
 
-    /// 暗号化の解除（`DecryptFileW`）がアクセス拒否で失敗した（#2668）。他ユーザーが暗号化した
-    /// 項目では EFS の鍵（証明書）が無いので、管理者として実行しても解除できない。
-    /// [`AppError::WriteAccessDenied`] の昇格案内は誤誘導になるため分ける。ACL による書き込み
-    /// 拒否も同じコードで届き区別できないので、文言は原因を断定しない。開発機（Home）では
-    /// EFS が使えず実機未実測。
+    /// Removing encryption (`DecryptFileW`) failed with access denied (#2668). For an item
+    /// encrypted by another user, the EFS key (certificate) is not available, so it cannot be
+    /// decrypted even when running as an administrator. It is kept separate because the
+    /// elevation guidance of [`AppError::WriteAccessDenied`] would mislead. A write denial by an
+    /// ACL arrives with the same code and cannot be told apart, so the wording does not assert
+    /// the cause. EFS is unavailable on the development machine (Home), so this has not been
+    /// measured on a real device.
     #[error("Cannot decrypt: the encryption key is not available or write access is denied")]
     DecryptKeyUnavailable,
 
-    /// **転送そのものは終わったのに、アクセス権の調整だけが失敗した**（#1583）。`0` は対象の
-    /// 名前（[`summarize_names`] で組む）。
+    /// **The transfer itself finished, but only the adjustment of access permissions failed**
+    /// (#1583). `0` is the name of the target (built with [`summarize_names`]).
     ///
-    /// [`AppError::ItemsNotTransferred`] と分けるのは、**起きたことが正反対**だから。あちらは
-    /// 「宛先に無い」で、こちらは「宛先にあるが権限が意図と違う」。同じ型に畳むと、運べている
-    /// ものを運べなかったと言うことになり、利用者は転送をやり直す——やり直しても権限は直らない。
+    /// It is separate from [`AppError::ItemsNotTransferred`] because **what happened is the exact
+    /// opposite**. That one is "not at the destination"; this one is "at the destination but the
+    /// permissions differ from what was intended". Folding them into one type would say that
+    /// something that was carried over was not carried over, and the user would redo the transfer
+    /// — redoing it does not fix the permissions.
     ///
-    /// 次の一手も違う。名前を変えても解決せず、直すのは Windows のプロパティか、設定を戻して
-    /// から運び直すか。**モーダル**（既定の `Blocking`）にしてあるのは、症状が
-    /// 「見た目は成功しているのに権限だけ食い違う」で、気付かれないまま私的なフォルダーが
-    /// 読める状態や、共有側の権限が付かない状態が残るため（#1476 の実測が示した両方向の事故）。
+    /// The next step differs too. Renaming does not solve it; what fixes it is Windows
+    /// properties, or restoring the setting and then transferring again. It is a **modal** (the
+    /// default `Blocking`) because the symptom is "it looks successful but only the permissions
+    /// mismatch", which leaves a private folder readable, or the permissions on the shared side
+    /// unapplied, without anyone noticing (the accidents in both directions that the measurements
+    /// of #1476 showed).
     #[error("Access control was not adjusted: {0}")]
     AclNotAdjusted(String),
 
-    /// 転送の**宛先**がシェルで指せない名前を含んでいる（#1720）。`0` は原因になっている
-    /// フォルダー名（パス中で最初に該当したセグメント）。
+    /// The **destination** of a transfer contains a name the shell cannot address (#1720). `0` is
+    /// the name of the folder that is the cause (the first segment in the path that matched).
     ///
-    /// [`AppError::ItemsNotTransferred`] と分けるのは、**直す対象が違う**から。転送元なら
-    /// 「その項目の名前」を変えればよいが、宛先が原因のときに同じ案内を出すと、利用者は
-    /// 転送しようとしているファイルの名前を見て——そこは何ともないので——**何度でも同じ操作を
-    /// 繰り返す**。名指しするのは宛先のフォルダー名にする。
+    /// It is separate from [`AppError::ItemsNotTransferred`] because **what needs fixing
+    /// differs**. For a source, renaming "that item" is enough, but if the same guidance is shown
+    /// when the destination is the cause, the user looks at the name of the file they are trying
+    /// to transfer — there is nothing wrong there — and **repeats the same operation over and
+    /// over**. What is named is the name of the destination folder.
     ///
-    /// 起きるのは祖先だけが異常名の宛先（`dotdir.\sub`）。葉が異常名なら
-    /// [`AppError::InvalidFileName`] が先に止める。
+    /// It occurs for a destination where only an ancestor has an abnormal name (`dotdir.\sub`).
+    /// If the leaf has the abnormal name, [`AppError::InvalidFileName`] stops it first.
     #[error("Destination cannot be addressed: {0}")]
     UnaddressableDestination(String),
 
@@ -478,91 +542,107 @@ pub enum AppError {
     #[error("Archive error: {0}")]
     ArchiveError(ErrorDetail),
 
-    /// 上限付き読み取り（[`ArchiveProvider::read_entry_bounded`]）で、エントリが上限を
-    /// 超えていて先頭だけを取り出せなかった（#1094）。逐次読みできない形式（RAR）で発生する。
-    /// `0` はエントリのアーカイブ内パス。
+    /// In a bounded read ([`ArchiveProvider::read_entry_bounded`]), the entry exceeded the limit
+    /// and only its beginning could not be extracted (#1094). It occurs for formats that cannot be
+    /// read sequentially (RAR). `0` is the path of the entry inside the archive.
     ///
-    /// 「上限超過」であることを型で伝えるためだけの区別で、汎用の
-    /// [`AppError::ArchiveError`] とは分ける。呼び出し側は用途に応じた文言
-    /// （ネストしたアーカイブなら `archive-nested-too-large`）へ変換できる。
+    /// The distinction exists only to convey "limit exceeded" by type, and it is kept separate
+    /// from the generic [`AppError::ArchiveError`]. The caller can convert it into wording suited
+    /// to its use (`archive-nested-too-large` for a nested archive).
     ///
     /// [`ArchiveProvider::read_entry_bounded`]: crate::domain::archive_provider::ArchiveProvider::read_entry_bounded
     #[error("Archive entry exceeds the read limit: {0}")]
     ArchiveEntryTooLarge(String),
 
-    /// 展開コマンドが対象書庫の形式を扱えない（#1275）。`0` は書庫のファイル名。
+    /// The extract command cannot handle the format of the target archive (#1275). `0` is the
+    /// file name of the archive.
     ///
-    /// 展開できるのは作成できる 7 形式（[`ArchiveFormat`]）だけで、閲覧だけできる
-    /// `.rar` / `.iso` / `.lzh` / `.cab` / 単体圧縮はここへ落ちる。汎用の
-    /// [`AppError::ArchiveError`] と分けるのは、これが**破損ではなく未対応**であり
-    /// 「`archive://` として開けば中身は取り出せる」と案内すべき唯一のケースだから。
+    /// Only the 7 formats that can be created ([`ArchiveFormat`]) can be extracted, and `.rar` /
+    /// `.iso` / `.lzh` / `.cab` / single-file compression, which can only be browsed, fall here.
+    /// It is separate from the generic [`AppError::ArchiveError`] because this is **not
+    /// corruption but lack of support**, and it is the only case where the user should be guided
+    /// with "if you open it as `archive://`, the contents can be taken out".
     ///
     /// [`ArchiveFormat`]: crate::domain::archive_format::ArchiveFormat
     #[error("Unsupported archive format for extraction: {0}")]
     UnsupportedArchiveFormat(String),
 
-    /// 暗号化された書庫を鍵なしで開こうとした（#1397）。`0` は書庫のファイル名。
+    /// An attempt was made to open an encrypted archive without a key (#1397). `0` is the file
+    /// name of the archive.
     ///
-    /// 「鍵が要る」ことを型で伝えるためだけの区別で、汎用の [`AppError::ArchiveError`] とは
-    /// 分ける。**呼び出し側がプロンプトを出して再試行できる唯一の合図**だからで、破損
-    /// （`ArchiveError`）に混ぜると再試行の可否を判断できない。利用者がプロンプトを
-    /// キャンセルした場合もここへ落ちる（何も書かずに終わった、という結果は同じ）。
+    /// The distinction exists only to convey "a key is needed" by type, and it is kept separate
+    /// from the generic [`AppError::ArchiveError`]. This is **the only signal on which the caller
+    /// can show a prompt and retry**; mixed into corruption (`ArchiveError`), whether to retry
+    /// cannot be judged. It also falls here when the user cancels the prompt (the result, that it
+    /// ended without writing anything, is the same).
     #[error("Archive requires a password: {0}")]
     ArchivePasswordRequired(String),
 
-    /// 渡した鍵では書庫を復号できなかった（#1397）。`0` は書庫のファイル名。
+    /// The archive could not be decrypted with the key supplied (#1397). `0` is the file name of
+    /// the archive.
     ///
-    /// [`AppError::ArchivePasswordRequired`] と分けるのは文言のためだけではない——
-    /// 「まだ尋ねていない」と「尋ねた答えが違った」では、次に出すプロンプトの文言も、
-    /// 預かっている鍵を捨てるべきかどうかも変わる。
+    /// It is separate from [`AppError::ArchivePasswordRequired`] not only for the wording —
+    /// between "has not been asked yet" and "asked, and the answer was wrong", both the wording
+    /// of the next prompt and whether the key held should be discarded change.
     #[error("Incorrect password for archive: {0}")]
     ArchivePasswordIncorrect(String),
 
-    /// 復号はできたのに、中身が整合性検査を通らなかった（#1397）。`0` は書庫のファイル名。
+    /// Decryption succeeded, but the contents did not pass the integrity check (#1397). `0` is the
+    /// file name of the archive.
     ///
-    /// [`AppError::ArchivePasswordIncorrect`] と**分けるのが要点**。鍵が既に認証されている
-    /// （ZIP のパスワード検証値、7z のヘッダー暗号化）状態で内容の照合に失敗するのは、
-    /// 正しい鍵で書庫が壊れているか、実 I/O エラーのどちらか。これを「パスワードが違います」に
-    /// 倒すと、**同じ正しい鍵を入れ続ける限り再入力を促され続ける**。
+    /// **Keeping it separate from** [`AppError::ArchivePasswordIncorrect`] **is the point.** When
+    /// the key has already been authenticated (the ZIP password verification value, the 7z header
+    /// encryption) and the verification of the contents still fails, it is either that the
+    /// archive is broken even with the correct key, or a real I/O error. If this were folded into
+    /// "the password is wrong", **the user would keep being asked to re-enter it as long as they
+    /// kept entering the same correct key**.
     #[error("Archive contents failed the integrity check: {0}")]
     ArchiveIntegrityFailed(String),
 
-    /// パスワードを掛けられない形式で書庫を作ろうとした（#1650）。`0` は形式の表示ラベル。
+    /// An attempt was made to create an archive in a format that cannot be password-protected
+    /// (#1650). `0` is the display label of the format.
     ///
-    /// tar 系には形式そのものに暗号化が無い。UI は
-    /// [`ArchiveFormat::supports_password`](crate::domain::archive_format::ArchiveFormat::supports_password)
-    /// を見てパスワード欄を無効化するが、**名前欄へ直接打った拡張子は形式の選択より優先される**
-    /// （`ArchiveFormat::resolve_for_name`）ため、鍵を入れたまま `backup.tar` と打つ経路が残る。
-    /// そこで黙って平文の書庫を書くのは、利用者が暗号化したつもりでいる以上、実害のある失敗。
+    /// The tar family has no encryption in the format itself. The UI disables the password field
+    /// by looking at
+    /// [`ArchiveFormat::supports_password`](crate::domain::archive_format::ArchiveFormat::supports_password),
+    /// but **an extension typed directly into the name field takes precedence over the format
+    /// choice** (`ArchiveFormat::resolve_for_name`), so there remains a route where the user
+    /// types `backup.tar` with a key already entered. Silently writing a plaintext archive there
+    /// is a failure with real harm, since the user believes it is encrypted.
     #[error("Archive format does not support passwords: {0}")]
     ArchivePasswordUnsupportedFormat(String),
 
-    /// 指定した分割サイズでは 1 回の分割で作るパートが多すぎる（#868）。
-    /// `0` は指定されたサイズの表示（`10` / `10 MB` など、ユーザーが打った綴りそのもの）。
+    /// With the specified split size, a single split would create too many parts (#868).
+    /// `0` is the display of the size specified (`10` / `10 MB` and the like, exactly the
+    /// spelling the user typed).
     ///
-    /// 上限（[`MAX_PARTS`]）そのものが目的ではなく、**単位の打ち間違いを事故にしない**ため
-    /// のもの。「10 MB」のつもりで `10` と打つと 10 バイト刻みになり、桁違いの数のファイルが
-    /// 生まれる。サイズを打ち直せば進めるためトースト（Recoverable）。
+    /// The limit ([`MAX_PARTS`]) itself is not the goal; it exists **so that a mistyped unit does
+    /// not become an accident**. Typing `10` when meaning "10 MB" splits in 10-byte steps and
+    /// produces files by an order of magnitude too many. Retyping the size lets the user proceed,
+    /// so it is a toast (Recoverable).
     ///
     /// [`MAX_PARTS`]: crate::domain::split_size::MAX_PARTS
     #[error("Too many parts for the given split size: {0}")]
     SplitTooManyParts(String),
 
-    /// 結合しようとした連番の途中が欠けている（#868）。`0` は**最初に見つからなかった**
-    /// パート名（`report.pdf.003` 等）。
+    /// A part in the middle of the sequence to be joined is missing (#868). `0` is the name of the
+    /// part that was **first not found** (`report.pdf.003` and so on).
     ///
-    /// 欠けたところで打ち切って結合すると、**エラーも出さずに中身が途中までのファイル**が
-    /// できる。それが起きないよう、先頭から最大番号までが揃っていなければ 1 バイトも書かない。
-    /// 足りないパートを揃えれば進めるためトースト（Recoverable）。
+    /// If joining were cut off at the gap, **a file whose content stops partway would be produced
+    /// without any error**. To prevent that, not a single byte is written unless everything from
+    /// the first part to the highest number is present. Supplying the missing parts lets the user
+    /// proceed, so it is a toast (Recoverable).
     #[error("Missing part in the sequence: {0}")]
     SplitPartsMissing(String),
 
-    /// 結合しようとした連番に**同じ名前のパートが複数ある**（#868）。`0` は重複しているパート名。
+    /// The sequence to be joined has **several parts with the same name** (#868). `0` is the name
+    /// of the duplicated part.
     ///
-    /// Google Drive は同じフォルダーに完全に同じ名前の項目を複数置ける（#466 / #774）。列挙順で
-    /// 片方を選ぶと、別々の分割のパートが混ざった「成功したように見える壊れた出力」ができる。
-    /// どちらを読むべきか決められない以上、書き始めない。重複を解消すれば進めるためトースト
-    /// （Recoverable）。
+    /// Google Drive can hold several items with exactly the same name in the same folder
+    /// (#466 / #774). Picking one by enumeration order would produce a "broken output that looks
+    /// successful", mixing parts of different splits. Since which one to read cannot be decided,
+    /// writing is not started. Resolving the duplicate lets the user proceed, so it is a toast
+    /// (Recoverable).
     #[error("Ambiguous duplicate part in the sequence: {0}")]
     SplitPartsAmbiguous(String),
 
@@ -581,239 +661,276 @@ pub enum AppError {
     OneDriveError(String),
     #[error("Google Drive error: {0}")]
     GoogleDriveError(String),
-    /// Google Drive の項目にダウンロードできる本体データが無い（#1868）。
+    /// A Google Drive item has no body data that can be downloaded (#1868).
     ///
-    /// Google ドキュメント / スプレッドシート / スライド等（`application/vnd.google-apps.*`）は
-    /// Drive 上でのみ編集でき、バイト列としては存在しない。それでも一覧では通常のファイルと
-    /// 同じように並ぶ（`to_file_item` は folder 以外を一律 `FileType::File` にする）ため、
-    /// クロス FS コピー・外部への D&D／貼り付け・ハッシュ検証・ファイル分割・重複走査が
-    /// そのまま `open_read` を通る。
+    /// Google Docs / Sheets / Slides and the like (`application/vnd.google-apps.*`) can be edited
+    /// only on Drive and do not exist as a byte sequence. Even so, they line up in the list like
+    /// ordinary files (`to_file_item` makes everything other than a folder `FileType::File`), so
+    /// cross-FS copy, D&D / paste to the outside, hash verification, file splitting and duplicate
+    /// scans all go through `open_read` as they are.
     ///
-    /// **止まるのは「Drive の外へ持ち出す」操作だけ。** 同じアカウント内のコピー・移動・改名は
-    /// サーバーサイドの API（`files.copy` / `addParents` の PATCH）で成立し、本体バイトを
-    /// 読まないのでここへ来ない。文言もそう書くこと——「コピーできません」と言い切ると、
-    /// Drive 内のフォルダー間で動かせないという**事実と違うこと**を伝える。
+    /// **Only operations that "take it out of Drive" stop.** Copy, move and rename within the
+    /// same account are achieved with server-side APIs (`files.copy` / the `addParents` PATCH)
+    /// and do not read the body bytes, so they do not come here. The wording must say so too —
+    /// flatly saying "cannot copy" would convey **something contrary to fact**: that it cannot
+    /// be moved between folders within Drive.
     ///
-    /// **[`AppError::GoogleDriveError`] と分けるのは、利用者の次の一手が違うから。** Drive は
-    /// この拒否を 403 で返す（実測 2026-08-26: `reason: fileNotDownloadable`）が、
-    /// [`AppError::AuthorizationScopeInsufficient`] も 403 で、生 JSON のまま出すと
-    /// **再ログインすれば直るように読める**。何度ログインし直しても直らない。
+    /// **It is separate from [`AppError::GoogleDriveError`] because the user's next step
+    /// differs.** Drive returns this refusal as 403 (measured 2026-08-26:
+    /// `reason: fileNotDownloadable`), but [`AppError::AuthorizationScopeInsufficient`] is also
+    /// 403, and if the raw JSON were shown it would **read as if signing in again would fix it**.
+    /// It does not, however many times you sign in again.
     ///
-    /// 出し方は**モーダル**（`Blocking`）。理由は
-    /// [`severity`](Self::severity) の test（`google_drive_not_downloadable_is_blocking_…`）に
-    /// 実測ごと書いてある。
+    /// It is shown as a **modal** (`Blocking`). The reason is written, with the measurements, in
+    /// the test of [`severity`](Self::severity) (`google_drive_not_downloadable_is_blocking_…`).
     ///
-    /// `0` は**利用者へ示す項目の名前**（PR#1876 レビュー P2）。名前が要るのは、この文言が
-    /// 「その項目をブラウザーで開いて書き出せ」と指示するものだから——フォルダー配下や複数
-    /// 選択でネイティブ形式に当たると、**どれを書き出せばいいのか分からない**まま止まる。
+    /// `0` is **the name of the item shown to the user** (PR#1876 review P2). The name is needed
+    /// because this wording instructs "open that item in the browser and export it" — when a
+    /// native format is hit under a folder or in a multi-selection, it stops with **no way to
+    /// tell which one to export**.
     ///
-    /// **`None` は「名前を解決できなかった」。** Drive の FS 境界パスは `gdrive://{id}` の
-    /// 不透明 id なので、名前は別に引くしかない（[`check_drive_response`] は id を知らない
-    /// ので `None` で組み、名前を引ける `open_read` が入れ替える）。**id を埋めて代用しない**
-    /// ——`1a2B3c…` を見せるのは利用者にとって雑音でしかない（#1427 と同じ理由）ので、
-    /// 引けなかったときは名前に触れない文言へ倒す。
+    /// **`None` means "the name could not be resolved".** The FS boundary path of Drive is the
+    /// opaque id of `gdrive://{id}`, so the name has to be looked up separately
+    /// ([`check_drive_response`] does not know the id, so it builds with `None`, and `open_read`,
+    /// which can look up the name, swaps it in). **Do not substitute the id** — showing
+    /// `1a2B3c…` is just noise to the user (the same reason as #1427), so when it could not be
+    /// looked up, it falls back to wording that does not mention the name.
     ///
     /// [`check_drive_response`]: crate::infrastructure::google_drive_filesystem::provider::check_drive_response
     #[error("Google Drive item has no binary content to download: {0:?}")]
     GoogleDriveNotDownloadable(Option<String>),
-    /// Google ネイティブ形式の書き出し（`files/{id}/export`）が上限を超えた（#1874）。
+    /// The export of a Google native format (`files/{id}/export`) exceeded the limit (#1874).
     ///
-    /// Drive は `export` を 10 MB までに制限しており、超えると 403 `exportSizeLimitExceeded`
-    /// を返す。**[`AppError::GoogleDriveNotDownloadable`] と同じ 403 だが、利用者の次の一手が
-    /// 違う**——あちらは「Drive の外へは持ち出せない種別」で何度試しても変わらないが、こちらは
-    /// 「大きすぎて変換できない」であって、その項目自体はブラウザーからダウンロードできる。
-    /// 分けずに生 JSON へ落とすと、#1868 が閉じた「403 を再ログインで直ると読ませる」穴を
-    /// もう一度開けることになる。
+    /// Drive limits `export` to 10 MB, and above that it returns 403
+    /// `exportSizeLimitExceeded`. **It is the same 403 as
+    /// [`AppError::GoogleDriveNotDownloadable`], but the user's next step differs** — that one is
+    /// a kind that "cannot be taken out of Drive" and does not change however many times you try,
+    /// whereas this one is "too large to convert", and the item itself can be downloaded from the
+    /// browser. If they were not separated and fell to the raw JSON, it would reopen the hole
+    /// that #1868 closed: "making a 403 read as fixable by signing in again".
     ///
-    /// `0` は利用者へ示す項目の名前。`None` は解決できなかった場合で、規約は
-    /// [`AppError::GoogleDriveNotDownloadable`] と同じ（**id では代用しない**）。
+    /// `0` is the name of the item shown to the user. `None` is the case where it could not be
+    /// resolved, and the convention is the same as for [`AppError::GoogleDriveNotDownloadable`]
+    /// (**do not substitute the id**).
     #[error("Google Drive export exceeds the size limit: {0:?}")]
     GoogleDriveExportTooLarge(Option<String>),
     #[error("Dropbox error: {0}")]
     DropboxError(String),
     #[error("Box error: {0}")]
     BoxError(String),
-    /// pCloud API のエラー（#2534）。pCloud は失敗でも HTTP 200 を返し、本文の `result` で
-    /// 成否を伝える。ここに載せるのは認証切れ（→ `Unauthorized`）・不在（→ `PathNotFound`）に
-    /// 写像できなかった残りの失敗。
+    /// An error of the pCloud API (#2534). pCloud returns HTTP 200 even on failure and conveys
+    /// success or failure with the `result` in the body. What goes here is the remaining failures
+    /// that could not be mapped to an expired authentication (→ `Unauthorized`) or a missing item
+    /// (→ `PathNotFound`).
     #[error("pCloud error: {0}")]
     PCloudError(String),
-    /// MEGA API のエラー（#2536）。MEGA の API は失敗でも HTTP 200 を返し、本文の負数コードで
-    /// 成否を伝える。ここに載せるのは不在（→ `PathNotFound`）・権限（→ `PermissionDenied`）・
-    /// 既存（→ `AlreadyExists`）・セッション切れ（→ `Unauthorized`）に写像できなかった残りの失敗
-    /// （容量・転送クォータ、整合性、アカウント凍結など）。
+    /// An error of the MEGA API (#2536). The MEGA API returns HTTP 200 even on failure and
+    /// conveys success or failure with a negative code in the body. What goes here is the
+    /// remaining failures that could not be mapped to a missing item (→ `PathNotFound`),
+    /// permissions (→ `PermissionDenied`), an existing item (→ `AlreadyExists`) or an expired
+    /// session (→ `Unauthorized`) (storage and transfer quotas, integrity, account suspension,
+    /// and so on).
     #[error("MEGA error: {0}")]
     MegaError(String),
     #[error("Unsupported operation")]
     Unsupported,
 
-    /// `search://` の検索を、その基底と条件の組では実行できない（#652 / #1301）。
-    /// `0` は**表示用にローカライズ済みの理由文**（「クラウドでは内容検索を使えません」等）。
-    /// 他の多くのバリアントが英語の内部メッセージを差し込むのと違い、これはそのままユーザーへ
-    /// 見せる文になる。
+    /// A `search://` search cannot be run with that combination of base and conditions
+    /// (#652 / #1301). `0` is **a reason sentence already localized for display** (such as
+    /// "Content search is not available on the cloud"). Unlike many other variants, which
+    /// substitute an English internal message, this becomes a sentence shown to the user as is.
     ///
-    /// 生成元は 2 つあり、区別は「何が使えないか」に対応する:
+    /// There are 2 sources, and the distinction corresponds to "what cannot be used":
     ///
-    /// - **場所**: 検索スキームの解決（`SearchSchemeProvider`）。どのバックエンドも基底を
-    ///   引き受けなかったときの出口。
-    /// - **条件**: 検索バックエンドの `create`（`CloudSearchBackend`）。条件の可否は基底 FS の
-    ///   能力宣言に尋ねないと分からず、その解決には認証が要るため、レジストリの段階では
-    ///   決められない（#1301）。
+    /// - **Location**: the resolution of the search scheme (`SearchSchemeProvider`). The exit for
+    ///   when no backend took over the base.
+    /// - **Conditions**: the `create` of the search backend (`CloudSearchBackend`). Whether the
+    ///   conditions are allowed cannot be known without asking the capability declaration of the
+    ///   base FS, and resolving that requires authentication, so it cannot be decided at the
+    ///   registry stage (#1301).
     ///
-    /// 検索語や条件を変えれば進めるため、操作をブロックしないトースト（`Recoverable`）にする。
+    /// Changing the search term or conditions lets the user proceed, so it is a toast that does
+    /// not block the operation (`Recoverable`).
     #[error("Search is not supported here: {0}")]
     SearchUnsupported(ErrorDetail),
 
-    /// 宛先に同名項目があり上書きを選んだが、その保存先が上書きに対応していない
-    /// （コピー #1102 / 移動 #1124）。`0` は対象の項目名。
+    /// An item with the same name exists at the destination and overwrite was chosen, but the
+    /// storage location does not support overwriting (copy #1102 / move #1124). `0` is the name of
+    /// the target item.
     ///
-    /// Microsoft Graph の `@microsoft.graph.conflictBehavior=replace` は
-    /// **ファイルにしか効かず**（フォルダーの衝突は `fail` 扱い）、**OneDrive Consumer
-    /// では パラメーター自体が非対応**。どちらも「上書きを頼んだのに Graph 側で必ず失敗する」
-    /// 組み合わせなので、無駄な往復と生の API エラーを見せる代わりに、投げる前にこの
-    /// エラーで止める。スキップ・別名へ切り替えれば進めるためトースト（Recoverable）。
+    /// Microsoft Graph's `@microsoft.graph.conflictBehavior=replace` **works only for files**
+    /// (a folder conflict is treated as `fail`), and **OneDrive Consumer does not support the
+    /// parameter at all**. Both are combinations in which "overwrite was requested but it always
+    /// fails on the Graph side", so instead of showing a wasted round trip and a raw API error,
+    /// it is stopped with this error before sending. Switching to skip or to a different name
+    /// lets the user proceed, so it is a toast (Recoverable).
     #[error("Overwrite is not supported for: {0}")]
     OverwriteUnsupported(String),
 
-    /// シェル名前空間の項目が**列挙に対応していない**（#1572）。`0` は表示名（取れなければ解析名）。
+    /// A shell namespace item is **not enumerable** (#1572). `0` is the display name (the parsing
+    /// name if it cannot be obtained).
     ///
-    /// シェルには「解析名としては解決できるのに、列挙ハンドラーへバインドできない」項目がある。
-    /// 実測（開発機・2026-08-12）:
+    /// The shell has items that "can be resolved as a parsing name but cannot be bound to an
+    /// enumeration handler". Measured (development machine, 2026-08-12):
     ///
-    /// - `::{5399E694-6CE5-4D6C-8FCE-1D8870FDCBA0}`（スタートメニュー用の「コントロール パネル」）
-    ///   と一部のコントロールパネルアプレット（「インターネット オプション」等） → `0x80070490`
-    /// - `.lnk` / `.url` などのファイル項目 → `0x80004005`
+    /// - `::{5399E694-6CE5-4D6C-8FCE-1D8870FDCBA0}` (the Control Panel for the Start menu) and some
+    ///   Control Panel applets (such as Internet Options) → `0x80070490`
+    /// - File items such as `.lnk` / `.url` → `0x80004005`
     ///
-    /// [`AppError::Io`] と分けるのは、**これが入出力の失敗ではなく非対応**だから。生の COM
-    /// メッセージ（"Failed to bind to enum handler: 要素が見つかりません。 (0x80070490)"）を
-    /// モーダルで見せても利用者の次の一手にはつながらない。戻れば済むのでトースト
-    /// （`Recoverable`）にし、HRESULT は診断用にログへ残す。
+    /// It is separate from [`AppError::Io`] because **this is not an I/O failure but lack of
+    /// support**. Showing the raw COM message
+    /// (`"Failed to bind to enum handler: 要素が見つかりません。 (0x80070490)"`) in a modal does
+    /// not lead to the user's next step. Going back is enough, so it is a toast (`Recoverable`),
+    /// and the HRESULT is left in the log for diagnosis.
     ///
-    /// なお `BHID_SFObject` → `IShellFolder::EnumObjects` の別経路でも結果は変わらない
-    /// （実測でデスクトップ配下 120 件超の可否・件数が両経路で完全一致）。
+    /// Note that the result does not change with the other route, `BHID_SFObject` →
+    /// `IShellFolder::EnumObjects` (measured: for over 120 items under the desktop, whether each
+    /// could be enumerated and the counts matched exactly on both routes).
     #[error("Shell location cannot be listed: {0}")]
     ShellEnumUnsupported(String),
 
-    /// ごみ箱の項目を開こうとした（#1672）。ごみ箱の項目は**開く対象ではない**——Explorer も
-    /// 中へ降りず、削除済みファイルを実行もしない。
+    /// An attempt was made to open a Recycle Bin item (#1672). A Recycle Bin item is **not
+    /// something to open** — Explorer does not descend into it either, and does not run deleted
+    /// files.
     ///
-    /// 引数を持たないのは、**利用者に見せられる名前がこの経路には無い**ため。遷移先として
-    /// 渡ってくるのは `C:\$Recycle.Bin\{SID}\$R02NTE6` の内部表現で、`file_name()` を取っても
-    /// `$R02NTE6` という難読名にしかならない（元の名前はシェルの `SIGDN_PARENTRELATIVEFORUI`
-    /// にしか無い, #1564）。内部表現を文言に出さないこと自体が本 Issue の主旨なので、
-    /// 名前は載せずに次の一手（元に戻す）だけを伝える。
+    /// It takes no arguments because **this route has no name that can be shown to the user**.
+    /// What arrives as the navigation target is the internal representation
+    /// `C:\$Recycle.Bin\{SID}\$R02NTE6`, and taking `file_name()` gives only the obscure name
+    /// `$R02NTE6` (the original name exists only in the shell's `SIGDN_PARENTRELATIVEFORUI`,
+    /// #1564). Keeping the internal representation out of the wording is itself the point of this
+    /// Issue, so the name is not included and only the next step (Restore) is conveyed.
     ///
-    /// 止めるだけで復帰は不要なのでトースト（`Recoverable`）。
+    /// It only stops and no recovery is needed, so it is a toast (`Recoverable`).
     #[error("Recycle Bin items cannot be opened")]
     RecycleBinItemNotOpenable,
 
-    /// ごみ箱からの復元で、対象の一部（または全部）を戻せなかった（#563 / #1326）。
-    /// `0` は戻せなかった件数。
+    /// In a restore from the Recycle Bin, some (or all) of the targets could not be restored
+    /// (#563 / #1326). `0` is the number that could not be restored.
     ///
-    /// 元の場所が失われている項目は Explorer でも復元できず、複数選択のうち一部だけが
-    /// この状態になりうる。件数を型で運ぶのは、**メッセージを組む側を i18n の内側に置く**
-    /// ため——以前は日本語の文を [`AppError::PathNotFound`] へ入れており、英語ロケールでは
-    /// 「Path not found: ごみ箱内に復元対象が…」と混ざったうえ、パスでないものをパスとして
-    /// 提示していた。
+    /// An item whose original location is lost cannot be restored even in Explorer, and only some
+    /// of a multi-selection can end up in this state. The count is carried by type in order to
+    /// **place the side that builds the message inside i18n** — formerly a Japanese sentence was
+    /// put into [`AppError::PathNotFound`], which on an English locale was mixed into
+    /// `Path not found: ごみ箱内に復元対象が…` (the Japanese part means "no restore targets in
+    /// the Recycle Bin") and also presented something that is not a path as a path.
     #[error("Failed to restore {0} item(s) from the Recycle Bin")]
     RestoreFailed(usize),
 
-    /// ごみ箱の項目の恒久削除で、対象の一部（または全部）が**ごみ箱に見つからなかった**
-    /// （#1600）。`0` は見つからなかった件数。
+    /// In the permanent deletion of Recycle Bin items, some (or all) of the targets were **not
+    /// found in the Recycle Bin** (#1600). `0` is the number not found.
     ///
-    /// 一覧を開いてから実行するまでの間に、Explorer 等が先に消していると起きる。
-    /// **シェルの確認ダイアログで「いいえ」を選んだ場合はここに来ない**——その選択でも
-    /// `IContextMenu::InvokeCommand` は成功を返し、消えたかどうかは戻り値に出ない（実測）。
-    /// キャンセルは失敗ではないので、区別できない以上「見つからなかった」だけを数える。
+    /// It happens when Explorer or the like deleted them first, between opening the list and
+    /// executing. **Choosing "No" in the shell's confirmation dialog does not come here** — even
+    /// that choice makes `IContextMenu::InvokeCommand` return success, and whether anything was
+    /// deleted does not show in the return value (measured). A cancel is not a failure, so since
+    /// the two cannot be told apart, only "not found" is counted.
     #[error("Failed to permanently delete {0} item(s) from the Recycle Bin")]
     RecycleBinDeleteFailed(usize),
 
-    /// 外部アプリ（デスクトップ Office / 既定ブラウザー）の起動に失敗した（#857）。
-    /// 文字列は起動しようとした URI スキーム（`ms-excel` 等）。スキーム未登録＝
-    /// 対象アプリ未インストールが主因のため、操作はブロックせずトーストで知らせる。
+    /// Launching an external app (desktop Office / the default browser) failed (#857).
+    /// The string is the URI scheme that was about to be launched (`ms-excel` and so on). The
+    /// main cause is an unregistered scheme = the target app not being installed, so the user is
+    /// told with a toast without blocking the operation.
     #[error("Failed to open externally: {0}")]
     ExternalOpenFailed(String),
 
-    /// 管理者として起動しようとして、UAC の同意以外の理由で失敗した（#1360）。
-    /// 文字列は Win32 の失敗理由（表示用）。
+    /// Launching as an administrator failed for a reason other than UAC consent (#1360).
+    /// The string is the Win32 failure reason (for display).
     ///
-    /// [`AppError::ExternalOpenFailed`] と分けるのは、あちらの文言が
-    /// 「対応するアプリがインストールされているか確認してください」だから——**未インストール
-    /// ではない**（グループポリシーで昇格が禁止されている等）失敗にこれを出すと、
-    /// 利用者を存在しない原因の調査へ送ってしまう。未インストールで全候補が尽きたときは
-    /// あちらのまま。
+    /// It is separate from [`AppError::ExternalOpenFailed`] because the wording of that one is
+    /// "Check that the corresponding app is installed" — showing it for a failure that is **not a
+    /// missing installation** (elevation prohibited by group policy, for example) would send the
+    /// user to investigate a cause that does not exist. When every candidate is exhausted because
+    /// nothing is installed, it stays that one.
     ///
-    /// UAC で「いいえ」を選んだ場合はここに来ない——利用者の意思であって失敗ではないので、
-    /// 起動側が `TerminalLaunch::Cancelled` として通知せずに終える。
+    /// Choosing "No" at UAC does not come here — it is the user's intent, not a failure, so the
+    /// launching side ends without notifying, as `TerminalLaunch::Cancelled`.
     #[error("Failed to launch elevated: {0}")]
     ElevationFailed(String),
 
-    /// 管理者として起動できる**信頼できる実体**が無かった（#1360 / PR #1629）。
+    /// There was no **trustworthy executable** that could be launched as an administrator
+    /// (#1360 / PR #1629).
     ///
-    /// 候補は見つかったが、実体を非管理者が差し替えられる場所にあったため昇格に使わなかった、
-    /// という状態。[`AppError::ExternalOpenFailed`] の「インストールされているか確認して
-    /// ください」では**実体は在ったのに使わなかった**ことが伝わらず、利用者を存在しない
-    /// 原因の調査へ送ってしまう。
+    /// A candidate was found, but it was not used for elevation because the executable was in a
+    /// place a non-administrator could replace. The "Check that it is installed" of
+    /// [`AppError::ExternalOpenFailed`] does not convey that **the executable existed but was not
+    /// used**, and would send the user to investigate a cause that does not exist.
     #[error("No trustworthy program to launch elevated")]
     ElevationUntrusted,
 
-    /// 外部アプリ／ブラウザーで開くための URL をそもそも用意できない（#858）。
-    /// アーカイブ内など Web URL を持たない場所の項目や、URL を解決できなかった項目。
-    /// 「起動を試みて失敗した」[`AppError::ExternalOpenFailed`] とは区別する。
-    /// 実行が無反応に見えるのを防ぐための通知専用で、操作自体はブロックしない。
+    /// The URL for opening in an external app / browser could not be prepared in the first place
+    /// (#858). An item in a place that has no Web URL, such as inside an archive, or an item whose
+    /// URL could not be resolved. It is distinguished from [`AppError::ExternalOpenFailed`],
+    /// "a launch was attempted and failed". It is for notification only, to keep the execution
+    /// from looking unresponsive, and does not block the operation itself.
     #[error("No external open target available")]
     ExternalOpenUnavailable,
 
-    /// `edit` 動詞（`E`）に応えるアプリが拡張子へ関連付けられていない（#1886）。
+    /// No app that answers the `edit` verb (`E`) is associated with the extension (#1886).
     ///
-    /// [`AppError::Io`] と**分けるのは、これが入出力の失敗ではなく関連付けの不在**だから。
-    /// `ShellExecuteW` は `edit` を持たない拡張子に対して 31（`SE_ERR_NOASSOC`）を返す
-    /// （同一環境の実測。関連付けの無い拡張子でモーダルは出ない）。畳んだままにすると
-    /// トーストが「入出力エラーが発生しました: ShellExecuteW failed with error code: 31」に
-    /// なり、利用者が次に取れる行動（関連付けを設定する）へ結び付かない。
+    /// It is **kept separate from [`AppError::Io`] because this is not an I/O failure but the
+    /// absence of an association**. `ShellExecuteW` returns 31 (`SE_ERR_NOASSOC`) for an
+    /// extension that has no `edit` (measured in the same environment; no modal appears for an
+    /// extension without an association). If it were folded in, the toast would become "An I/O
+    /// error occurred: ShellExecuteW failed with error code: 31", which does not connect to the
+    /// action the user can take next (set up an association).
     ///
-    /// 引数を持たない。**拡張子を載せても次の一手は変わらない**うえ、対象は常にカーソル行の
-    /// 1 件で、利用者はどのファイルに対して押したかを見ている。
+    /// It takes no arguments. **Adding the extension would not change the next step**, and the
+    /// target is always the single item at the cursor row, so the user can see which file they
+    /// pressed it on.
     ///
-    /// 開かなかっただけで操作はブロックしないのでトースト（`Recoverable`）。
+    /// It only failed to open and does not block the operation, so it is a toast
+    /// (`Recoverable`).
     #[error("No application is associated with the edit action")]
     EditActionUnavailable,
 
-    /// ショートカット（`.lnk`）の参照先に到達できない（リンク切れ、#1054）。
-    /// `0` は表示用の参照先パス。シェルへ委ねると修復ダイアログが出てしまうため、
-    /// 自前で通知する。開けなかっただけで操作はブロックしないのでトースト。
+    /// The target of a shortcut (`.lnk`) cannot be reached (a broken link, #1054).
+    /// `0` is the target path for display. Delegating to the shell would bring up a repair
+    /// dialog, so the notification is done in-house. It only failed to open and does not block
+    /// the operation, so it is a toast.
     #[error("Shortcut target not found: {0}")]
     ShortcutTargetNotFound(String),
 
-    /// シンボリックリンクの作成に必要な特権が無い（#1342。os error 1314 = ERROR_PRIVILEGE_NOT_HELD）。
-    /// 開発者モードを有効にするか管理者で起動すれば作れる。操作をブロックしないのでトースト。
+    /// The privilege needed to create a symbolic link is missing (#1342; os error 1314 =
+    /// ERROR_PRIVILEGE_NOT_HELD). It can be created by enabling developer mode or launching as an
+    /// administrator. It does not block the operation, so it is a toast.
     #[error("Creating a symbolic link requires developer mode or elevation")]
     LinkPrivilegeRequired,
-    /// ハードリンクの出所と宛先が別ボリューム（#1342。os error 17 = ERROR_NOT_SAME_DEVICE）。
+    /// The source and destination of a hard link are on different volumes (#1342; os error 17 =
+    /// ERROR_NOT_SAME_DEVICE).
     #[error("Hard links can only be created within the same volume")]
     HardLinkAcrossVolumes,
-    /// リンクの宛先で「上書き」した既存がリンク先そのもの（#1342、PR#2095 レビュー P1）。
-    /// 1 ペインの宛先初期値は出所のフォルダー自身なので、既定のまま上書きを選ぶと起きる。
-    /// 置き換えると元データを失う（ハードリンクなら元を消して作成失敗、シンボリックなら
-    /// 自己参照）ので断る。`0` は項目名。スキップ・別名で進めるのでトースト。
+    /// The existing item that would be "overwritten" at the link's destination is the link target
+    /// itself (#1342, PR#2095 review P1). The initial destination in single-pane mode is the
+    /// source folder itself, so this happens when overwrite is chosen with the default. Replacing
+    /// it would lose the original data (for a hard link, the original is deleted and creation
+    /// fails; for a symbolic link, it becomes self-referential), so it is refused. `0` is the
+    /// item name. The user can proceed with skip or a different name, so it is a toast.
     #[error("Cannot replace the link target with a link to itself: {0}")]
     LinkReplacesSource(String),
-    /// リンクの「上書き」が失敗し、退避した既存を元の名前 `name` へ戻せなかった（#2359）。
-    /// 既存は `kept_as` という名前で宛先に残っている。`cause` は置き換えを止めた元の失敗。
+    /// The "overwrite" of a link failed, and the existing item that had been set aside could not
+    /// be put back under its original name `name` (#2359). The existing item remains at the
+    /// destination under the name `kept_as`. `cause` is the original failure that stopped the
+    /// replacement.
     ///
-    /// 戻せないのは、戻し先が埋まっている（ジャンクションの器を消せずに残した——実測——、
-    /// 他のプロセスが同じ名前を作った）か、改名そのものが拒まれたとき。`kept_as` は退避名
-    /// （`名前.replaced`）。包まずに `cause` だけを返すと、利用者は自分のファイルの名前が
-    /// 変わったことを知る手段が無い（以前は戻しの失敗がログにしか出なかった）。
+    /// It cannot be put back when the place to put it back is occupied (a junction's container
+    /// that could not be removed was left behind — measured — or another process created the same
+    /// name), or when the rename itself is refused. `kept_as` is the set-aside name
+    /// (`name.replaced`). If only `cause` were returned without wrapping, the user would have no
+    /// way to learn that the name of their own file changed (previously the failure to put it
+    /// back appeared only in the log).
     ///
-    /// 利用者のファイルの名前が変わっているので、読ませるためにモーダル（`Blocking`）。
-    /// [`root_cause`](Self::root_cause) は剥がさない——振り分けは原因でなくこの状態で行う。
+    /// The name of the user's file has changed, so it is a modal (`Blocking`) to make sure it is
+    /// read. [`root_cause`](Self::root_cause) is not stripped — dispatching is done by this state,
+    /// not by the cause.
     ///
-    /// `link_left` は、巻き戻しで作ったリンク自体も消せず、それが元の名前に残っている（または
-    /// 残っているかもしれない）として実績に載せたとき（#2362・#2369）だけ `Some`（#2365）。
-    /// 文言で「元の名前にあるのは作ったリンク」であることと消せなかった理由を知らせる。
-    /// 照合できたなら `confirmed`、照会が失敗して確かめられなかったなら「残っている可能性」
-    /// として知らせる。別の項目に入れ替わっていた・確かに無いときは実績に載らないので `None`。
+    /// `link_left` is `Some` (#2365) only when the link created could not be removed in the
+    /// rollback either and was recorded in the results as remaining (or possibly remaining) under
+    /// the original name (#2362, #2369). The wording tells the user that "what is at the original
+    /// name is the link that was created" and why it could not be removed. If it could be
+    /// matched, it is `confirmed`; if the query failed and could not be verified, it is conveyed
+    /// as "may remain". If it had been replaced by another item, or is certainly gone, it does
+    /// not appear in the results, so it is `None`.
     #[error(
         "Could not put {name} back; it was kept as {kept_as}: {cause}{}",
         link_left_suffix(.link_left.as_ref())
@@ -825,23 +942,26 @@ pub enum AppError {
         link_left: Option<LeftLink>,
     },
 
-    /// リンク作成の「元に戻す」で、消さずに残したリンクがある（#2369）。
+    /// The "Undo" of a link creation left some links undeleted (#2369).
     ///
-    /// Undo は作成直後の控え（`LinkIdentity`）と今の項目を照合し、**同じ項目だと確かめられた
-    /// ものだけ**をごみ箱へ送る。残すのは 2 種類:
+    /// Undo matches the record taken right after creation (`LinkIdentity`) against the current
+    /// item and sends to the Recycle Bin **only those it could verify to be the same item**.
+    /// There are 2 kinds that are left:
     ///
-    /// - `replaced` … 別の項目に入れ替わっていた。消すと利用者の（他のプロセスが作った）項目を
-    ///   消してしまう。Undo としては片付いた扱い（再実行しても同じ結果）。
-    /// - `held` … 照会が失敗して同一性を確かめられなかった。消さずに Undo 側へ残すので、接続が
-    ///   戻ってから再度「元に戻す」で消せる。
+    /// - `replaced` … it had been replaced by another item. Deleting it would delete the user's
+    ///   item (created by another process). It is treated as settled as far as Undo is concerned
+    ///   (running it again gives the same result).
+    /// - `held` … the query failed and identity could not be verified. It is left on the Undo side
+    ///   without deleting, so it can be deleted by "Undo" again after the connection returns.
     ///
-    /// どちらも空文字列なら無い（両方空では作らない）。値は名前を [`summarize_names`] で
-    /// 畳んだ文字列。
+    /// An empty string for either means none (it is not created with both empty). The value is
+    /// the names folded with [`summarize_names`].
     ///
-    /// 操作は続行できるが**モーダル**（`Blocking`）。どのリンクを残したかと、`held` の次の一手
-    /// （接続が戻ってから再度「元に戻す」）を読ませる通知で、トーストには入りきらない——実機で
-    /// 測ると（2026-10-03）「元に戻すで、次のリンクは別の項目に置き換わっていたた…」で切れ、
-    /// 名前が読めなかった（#1706 / #1868 と同じ理由）。
+    /// The operation can continue, but it is a **modal** (`Blocking`). It is a notification that
+    /// must be read, telling which links were left and the next step for `held` ("Undo" again
+    /// after the connection returns), and it does not fit in a toast — measured on a real device
+    /// (2026-10-03), it was cut off at "In Undo, the following link had been replaced by anoth…"
+    /// and the names could not be read (the same reason as #1706 / #1868).
     #[error("Some links were not removed by undo{}{}", link_undo_part("replaced by another item", .replaced), link_undo_part("could not be checked", .held))]
     LinkUndoIncomplete { replaced: String, held: String },
 
@@ -857,31 +977,37 @@ pub enum AppError {
     #[error("SMB timeout: {server}")]
     SmbTimeout { server: String },
 
-    /// 列挙の前の到達性プローブで、サーバーから応答が無いと分かった（#1376）。
-    /// OS の長いタイムアウトを待たずに失敗させるためのもので、再試行で直りうる。
+    /// The reachability probe before enumeration found that the server does not respond (#1376).
+    /// It exists to fail without waiting for the OS's long timeout, and a retry can fix it.
     #[error("Network unreachable: {server}")]
     NetworkUnreachable { server: String },
 }
 
-/// エラーの深刻度（回復可能性）。UI 側の通知経路（トースト vs モーダルダイアログ）を
-/// 決定する単一の基準として使う。`ErrorPresenter::notify_parts` が本値で分岐する。
+/// The severity of an error (recoverability). It is used as the single criterion that decides
+/// the notification route on the UI side (toast vs. modal dialog). `ErrorPresenter::notify_parts`
+/// branches on this value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErrorSeverity {
-    /// ユーザー起因のキャンセル等、失敗ではない情報的通知。→ 情報トースト（非ブロッキング）。
+    /// An informational notice that is not a failure, such as a user-initiated cancel.
+    /// → an info toast (non-blocking).
     Notice,
-    /// 別名での再試行・非対応の通知など、操作をブロックしない回復可能なエラー。→ エラートースト。
+    /// A recoverable error that does not block the operation, such as a retry under a different
+    /// name or a notice of non-support. → an error toast.
     Recoverable,
-    /// 操作が続行不能で、ユーザーの確認/対応を要するエラー。→ モーダルダイアログ。
+    /// An error after which the operation cannot continue and that needs the user's confirmation
+    /// or action. → a modal dialog.
     Blocking,
 }
 
-/// エラーメッセージに載せる名前の並びを組む（#1706）。
+/// Builds the list of names to put in an error message (#1706).
 ///
-/// **上限を持たせるのはメッセージの器に上限があるから。** 選択は何百件にもなりうるので、
-/// そのまま `join` するとモーダルが画面外まで伸びる。先頭 [`NAME_LIST_LIMIT`] 件までを挙げ、
-/// 残りは `…` で示す（`…` は訳が要らないので、件数を訳文へ差し込む形にしない）。
+/// **The limit exists because the container of the message has a limit.** A selection can be
+/// hundreds of items, and a plain `join` would stretch the modal off the screen. Up to the first
+/// [`NAME_LIST_LIMIT`] names are listed and the rest are shown as `…` (`…` needs no translation,
+/// so the count is not substituted into the translated text).
 ///
-/// 作る側が複数あると片方だけ上限を持つことになるので、ここを唯一の作り方にする。
+/// If there were several builders, only one of them would have the limit, so this is made the
+/// only way to build it.
 pub fn summarize_names<I, S>(names: I) -> String
 where
     I: IntoIterator<Item = S>,
@@ -904,27 +1030,30 @@ where
     }
 }
 
-/// [`summarize_names`] が挙げる名前の上限。
+/// The limit on the names listed by [`summarize_names`].
 const NAME_LIST_LIMIT: usize = 5;
 
-/// リンクの置き換えの巻き戻しで消せずに元の名前に残ったリンク（#2365。
-/// [`AppError::LinkReplaceKeptAside`] の `link_left`）。
+/// A link that could not be removed in the rollback of a link replacement and remained under the
+/// original name (#2365; the `link_left` of [`AppError::LinkReplaceKeptAside`]).
 #[derive(Debug)]
 pub struct LeftLink {
-    /// リンクを消せなかった理由。
+    /// The reason the link could not be removed.
     pub cause: std::sync::Arc<AppError>,
-    /// 「元に戻す」でこのリンクを消せるか。実績には載っていても、失敗した Redo はそもそも
-    /// Undo 履歴に載らない（`split_history_outcome`）ので、Redo の失敗だけが `false` にする
-    /// （同じジョブで先に置き換えが成功していても、残ったリンクは置き換えたリンクとは別に
-    /// 履歴へ載る。#2380）。
-    /// 載っただけで「元に戻すで消せる」と書くと、利用者は効かない Undo を探すことになる。
+    /// Whether this link can be removed with "Undo". Even if it appears in the results, a failed
+    /// Redo does not appear in the Undo history in the first place (`split_history_outcome`), so
+    /// only the failure of a Redo makes it `false` (even if the replacement had succeeded earlier
+    /// in the same job, the link that remained goes into the history separately from the link
+    /// that was replaced; #2380).
+    /// If it were written as "Undo can remove it" merely because it appeared there, the user
+    /// would go looking for an Undo that has no effect.
     pub undoable: bool,
-    /// 元の名前にあるのが作ったリンクだと照合できたか。`false` は照会が失敗して確かめられ
-    /// なかった——残っていない可能性もある（#2369）。
+    /// Whether it could be verified that what is at the original name is the link that was
+    /// created. `false` means the query failed and could not be verified — it may not remain
+    /// (#2369).
     pub confirmed: bool,
 }
 
-/// [`AppError::LinkUndoIncomplete`] の `Display` の 1 区画。空なら空文字列。
+/// One section of the `Display` of [`AppError::LinkUndoIncomplete`]. An empty string if empty.
 fn link_undo_part(reason: &str, names: &str) -> String {
     if names.is_empty() {
         String::new()
@@ -933,8 +1062,9 @@ fn link_undo_part(reason: &str, names: &str) -> String {
     }
 }
 
-/// [`AppError::LinkReplaceKeptAside`] の `Display`（ログ・完了通知の生文言）で、巻き戻しで
-/// 消せずに残ったリンクを添える接尾辞（#2365）。残っていなければ空。
+/// The suffix, in the `Display` of [`AppError::LinkReplaceKeptAside`] (the raw wording of logs
+/// and completion notifications), that attaches the link which could not be removed in the
+/// rollback and remained (#2365). Empty if nothing remained.
 fn link_left_suffix(link_left: Option<&LeftLink>) -> String {
     match link_left {
         Some(left) if left.confirmed => format!(
@@ -960,34 +1090,39 @@ fn link_left_suffix(link_left: Option<&LeftLink>) -> String {
 }
 
 impl AppError {
-    /// `io::Error` を `AppError` へ戻す。**書き込み手段（`Write`）越しに運ばれた `AppError` は
-    /// 包みを外して元へ戻す**（#1477）。
+    /// Turns an `io::Error` back into an `AppError`. **An `AppError` carried through a writer
+    /// (`Write`) has its wrapper removed and is restored** (#1477).
     ///
-    /// `Write::flush` は `io::Error` しか返せないので、flush で確定する書き込み手段（書庫の
-    /// `StagedWriter`）は `io::Error::other(AppError)` に包んで返す。flush を受ける側が
-    /// `AppError::Io` で包み直すと、文言は `Display`（ログ用、i18n キーがそのまま出る）を通って
-    /// 利用者へ届く。**flush の失敗はここを通すこと**。
+    /// `Write::flush` can return only an `io::Error`, so a writer that commits on flush (the
+    /// archive's `StagedWriter`) returns the error wrapped in `io::Error::other(AppError)`. If the
+    /// side receiving the flush wraps it again with `AppError::Io`, the wording reaches the user
+    /// through `Display` (for logs; the i18n key appears as is). **Route flush failures through
+    /// here.**
     pub fn from_io(e: io::Error) -> Self {
         if !e.get_ref().is_some_and(|inner| inner.is::<AppError>()) {
             return AppError::Io(e);
         }
         match e.into_inner().map(|inner| inner.downcast::<AppError>()) {
             Some(Ok(app)) => *app,
-            // 直前に型を確かめているので来ない。来ても失敗を捨てない。
+            // This cannot happen because the type was checked just before. Even if it did, the
+            // failure is not discarded.
             Some(Err(other)) => AppError::Io(io::Error::other(other)),
             None => AppError::Io(io::Error::other("I/O error")),
         }
     }
 
-    /// 包みを剥がした**本当の失敗理由**を返す（#1802）。包んでいなければ自分自身。
+    /// Returns the **real failure reason** with the wrapper stripped (#1802). If it is not
+    /// wrapped, it is itself.
     ///
-    /// [`AppError::Unresolved`] は「解決を経ずに掴んでいた」という素性を運ぶだけの包みなので、
-    /// **バリアントで振り分ける判定はすべてここを通す**。素通しにすると、同じ理由でも
-    /// タブ経由かアドレス欄経由かで分岐が変わる——`presence_from_app_error` がその実例で、
-    /// 包んだままだと「確かに無い」が「判定不能」に化ける。
+    /// [`AppError::Unresolved`] is a wrapper that only carries the provenance "it was held
+    /// without going through resolution", so **every decision that dispatches on the variant goes
+    /// through here**. If it is passed through as is, the branch would differ for the same reason
+    /// depending on whether it came via a tab or via the address bar — `presence_from_app_error`
+    /// is an example, and left wrapped, "certainly absent" turns into "undeterminable".
     ///
-    /// 例外は「照会した結果」を畳む `exists_from_lookup`（#2163）。包みを作る埋め草は照会を
-    /// していないので、そこでは素性そのものが「分からない」の根拠になる。
+    /// The exception is `exists_from_lookup` (#2163), which folds "the result of a query". The
+    /// placeholder that creates the wrapper has not performed a query, so there the provenance
+    /// itself is the basis for "unknown".
     pub fn root_cause(&self) -> &AppError {
         match self {
             AppError::Unresolved(inner) => inner.root_cause(),
@@ -995,12 +1130,14 @@ impl AppError {
         }
     }
 
-    /// このエラーの文言を、**別のエラーの文言へ差し込む詳細文**として返す（#2359）。
+    /// Returns the wording of this error as **detail text to substitute into the wording of
+    /// another error** (#2359).
     ///
-    /// 解決は表示時に行う（[`ErrorDetail`] の規約）。引数に訳す文言（`AuthenticationError` の
-    /// 詳細文、包まれた部分失敗の `cause` など）が入れ子になっていても、キーのまま運ぶ——
-    /// 以前（#2359）は引数が解決済みの文字列しか持てず、その場合はログ用の `Display` へ落として
-    /// 生のキーが画面に出ていた（#2363）。
+    /// Resolution is done at display time (the convention of [`ErrorDetail`]). Even when the
+    /// arguments are nested with wording to translate (the detail text of `AuthenticationError`,
+    /// the `cause` of a wrapped partial failure, and so on), it is carried as the key — formerly
+    /// (#2359) an argument could hold only an already resolved string, and in that case it fell
+    /// to the `Display` meant for logs, so the raw key appeared on screen (#2363).
     pub fn as_detail(&self) -> ErrorDetail {
         ErrorDetail::Localized {
             key: self.message_key(),
@@ -1008,11 +1145,12 @@ impl AppError {
         }
     }
 
-    /// i18n メッセージキーを返します。バリアント→キーの写像はここを唯一の源とし、
-    /// 通知側（`ErrorPresenter`）で再列挙しないこと。
+    /// Returns the i18n message key. This is the single source of the variant → key mapping, and
+    /// it must not be re-enumerated on the notification side (`ErrorPresenter`).
     pub fn message_key(&self) -> &'static str {
         match self {
-            // 包みは利用者に見せない。同じ場所をアドレス欄へ直接打ったときと同じ文言にする。
+            // The wrapper is not shown to the user. The wording is the same as when the same
+            // location is typed directly into the address bar.
             AppError::Unresolved(inner) => inner.message_key(),
             AppError::Io(_) => "error-io",
             AppError::PermissionDenied(_) => "error-permission-denied",
@@ -1020,8 +1158,9 @@ impl AppError {
             AppError::AlreadyExists(_) => "error-already-exists",
             AppError::AuthenticationError(_) => "error-authentication",
             AppError::AuthenticationCancelled => "error-authentication-cancelled",
-            // Dropbox は secret を持たず（PKCE）、登録先も設定一覧の `dropbox.client_id` なので、
-            // 「client_id / client_secret を設定ダイアログの「{service}」で」という共通の文言が当たらない（#2821）。
+            // Dropbox has no secret (PKCE) and its registration target is `dropbox.client_id` in the
+            // settings list, so the common wording "client_id / client_secret in the settings
+            // dialog under "{service}"" does not apply (#2821).
             AppError::CredentialsNotConfigured(service)
                 if service == crate::domain::auth::ServiceType::Dropbox.brand_name() =>
             {
@@ -1043,8 +1182,9 @@ impl AppError {
             AppError::VolumeLabelNotFound(_) => "error-volume-label-not-found",
             AppError::VolumeLabelAmbiguous { .. } => "error-volume-label-ambiguous",
             AppError::AliasSubpathUnsupported(_) => "error-alias-subpath-unsupported",
-            // `~` に「`\` で始めて」は当てはまらない（`\~` にしても意味が無い）。比較を文字で
-            // 書くのは、この関数の文字列リテラルがすべてカタログのキーとして検査されるため。
+            // "Start with `\`" does not apply to `~` (`\~` would be meaningless). The comparison is
+            // written with a character because every string literal in this function is checked as
+            // a catalog key.
             AppError::LocationAliasNotFound(alias) if alias.starts_with('~') => {
                 "error-location-alias-not-found"
             }
@@ -1170,9 +1310,10 @@ impl AppError {
                     (false, true) => "error-link-undo-replaced",
                     (true, false) => "error-link-undo-held",
                     (false, false) => "error-link-undo-replaced-and-held",
-                    // 作り手（`UndoLinksJob`）は両方空では作らない（作ると文言の引数が欠ける）。
+                    // The creator (`UndoLinksJob`) does not create it with both empty (the arguments
+                    // of the wording would be missing).
                     (true, true) => {
-                        debug_assert!(false, "LinkUndoIncomplete は replaced か held を持つ");
+                        debug_assert!(false, "LinkUndoIncomplete has replaced or held");
                         "error-link-undo-replaced-and-held"
                     }
                 }
@@ -1184,17 +1325,20 @@ impl AppError {
         }
     }
 
-    /// i18n メッセージへ差し込む名前付き引数（`{$name}` プレースホルダ）を返します。
-    /// `message_key()` と対を成し、`ErrorPresenter::localize` が現在のロケールで解決する。
-    /// 引数を取らないメッセージは空スライス相当（空 `Vec`）を返す。
+    /// Returns the named arguments (the `{$name}` placeholders) to substitute into the i18n
+    /// message. It pairs with `message_key()`, and `ErrorPresenter::localize` resolves it in the
+    /// current locale. A message that takes no arguments returns the equivalent of an empty slice
+    /// (an empty `Vec`).
     ///
-    /// **値は [`ErrorDetail`] であって解決済みの文字列ではない**（#1652）。開発者が書いた
-    /// 文言はキーのまま運び、解決は表示時に行う——生成時に解決すると、言語切り替えを
-    /// またいだときに外側だけが新しい言語になって混在する。パス・項目名のように訳す対象で
-    /// ないものは [`ErrorDetail::Raw`]。
+    /// **The values are [`ErrorDetail`], not already resolved strings** (#1652). Wording written
+    /// by a developer is carried as the key and resolved at display time — if it were resolved at
+    /// creation, then across a language switch only the outer part would become the new language
+    /// and the two would be mixed. Things that are not a target of translation, such as paths and
+    /// item names, are [`ErrorDetail::Raw`].
     pub fn message_args(&self) -> Vec<(&'static str, ErrorDetail)> {
         match self {
-            // キーを内側から取る以上、引数も内側から取らないと差し込みが噛み合わない。
+            // Since the key is taken from the inner error, the arguments must also be taken from
+            // the inner one, or the substitution does not match up.
             AppError::Unresolved(inner) => inner.message_args(),
             AppError::Io(e) => vec![("message", e.to_string().into())],
             AppError::PermissionDenied(p) => vec![("message", p.clone().into())],
@@ -1215,9 +1359,10 @@ impl AppError {
             AppError::DeviceNotConnected(name) => vec![("name", name.clone().into())],
             AppError::DeviceUnresponsive(name) => vec![("name", name.clone().into())],
             AppError::DeviceBusy(name) => vec![("name", name.clone().into())],
-            // 専用キー `error-unauthorized` を持つので差し込む引数は無い（#1652）。以前は
-            // `error-authentication` に固定文言 "Unauthorized" を差し込んでおり、ja でも
-            // 「認証エラー: Unauthorized」と英語が漏れていた。
+            // It has the dedicated key `error-unauthorized`, so there are no arguments to
+            // substitute (#1652). Formerly the fixed text "Unauthorized" was substituted into
+            // `error-authentication`, and English leaked even in ja as
+            // `認証エラー: Unauthorized` ("authentication error: Unauthorized").
             AppError::Unauthorized => vec![],
             AppError::FileSystemRetired(endpoint) => vec![("endpoint", endpoint.clone().into())],
             AppError::AuthorizationScopeInsufficient(service) => {
@@ -1296,12 +1441,12 @@ impl AppError {
             AppError::ArchiveError(m) => vec![("message", m.clone())],
             AppError::ArchiveEntryTooLarge(name) => vec![("name", name.clone().into())],
             AppError::UnsupportedArchiveFormat(name) => vec![("name", name.clone().into())],
-            // #1397 の 3 バリアントは書庫のファイル名を `{$name}` へ差し込むだけなので
-            // `Raw` のまま（訳す対象ではない）。
+            // The 3 variants of #1397 only substitute the file name of the archive into `{$name}`,
+            // so they stay `Raw` (not a target of translation).
             AppError::ArchivePasswordRequired(name) => vec![("name", name.clone().into())],
             AppError::ArchivePasswordIncorrect(name) => vec![("name", name.clone().into())],
             AppError::ArchiveIntegrityFailed(name) => vec![("name", name.clone().into())],
-            // 形式ラベル（"TAR (.tar)"）は固有名詞なので訳さない＝`Raw`。
+            // The format label ("TAR (.tar)") is a proper noun, so it is not translated = `Raw`.
             AppError::ArchivePasswordUnsupportedFormat(format) => {
                 vec![("format", format.clone().into())]
             }
@@ -1375,15 +1520,19 @@ impl AppError {
         }
     }
 
-    /// エラーの深刻度（回復可能性）を返します。UI の通知経路選択の単一基準。
+    /// Returns the severity of the error (recoverability). The single criterion for choosing the
+    /// UI's notification route.
     ///
-    /// - `Notice`: ユーザー起因のキャンセル。失敗ではないため情報トースト。
-    /// - `Recoverable`: 別名再試行や非対応通知など、操作をブロックしないエラー。エラートースト。
-    /// - `Blocking`: それ以外の続行不能エラー。モーダルダイアログで確認を促す。
+    /// - `Notice`: a user-initiated cancel. It is not a failure, so an info toast.
+    /// - `Recoverable`: an error that does not block the operation, such as a retry under a
+    ///   different name or a notice of non-support. An error toast.
+    /// - `Blocking`: every other error after which the operation cannot continue. A modal dialog
+    ///   prompts for confirmation.
     pub fn severity(&self) -> ErrorSeverity {
         match self {
-            // 出し方も内側に合わせる。包みで一律 `Blocking` にすると、キャンセル由来の理由が
-            // タブ経由のときだけモーダルになる。
+            // How it is shown is also matched to the inner error. If the wrapper made everything
+            // `Blocking`, a cancel-derived reason would become a modal only when it came via a
+            // tab.
             AppError::Unresolved(inner) => inner.severity(),
             AppError::OperationCancelled | AppError::AuthenticationCancelled => {
                 ErrorSeverity::Notice
@@ -1405,17 +1554,20 @@ impl AppError {
             | AppError::LinkReplacesSource(_)
             | AppError::SplitTooManyParts(_)
             | AppError::SplitPartsMissing(_)
-            // 無効化済み FS への操作は、利用者が自分で切断・削除した結果なので確認を求めない
-            // （#1593）。モーダルにすると、接続を消した直後に実行中ジョブの数だけダイアログが
-            // 積み上がる。
+            // An operation on an invalidated FS is the result of the user disconnecting or
+            // deleting it themselves, so no confirmation is requested (#1593). A modal would stack
+            // up as many dialogs as there are running jobs right after the connection is removed.
             | AppError::FileSystemRetired(_)
-            // 応答の無いサーバーは利用者が電源やケーブルを直せば再試行で通る。モーダルで止めない。
+            // A server that does not respond works on retry once the user fixes the power or the
+            // cable. It is not stopped with a modal.
             | AppError::NetworkUnreachable { .. }
-            // デバイスはケーブルをつなぎ直せば再試行で通る（#1401）。
+            // A device works on retry once the cable is reconnected (#1401).
             | AppError::DeviceNotConnected(_)
-            // 占有中・応答なしのデバイスも、ロック解除や他アプリを閉じれば再試行で通る（#2760）。
+            // A device that is occupied or not responding also works on retry after unlocking it
+            // or closing other apps (#2760).
             | AppError::DeviceUnresponsive(_)
-            // 別の転送の途中のデバイスは、転送が終われば再試行で通る（#2759）。
+            // A device in the middle of another transfer works on retry once the transfer ends
+            // (#2759).
             | AppError::DeviceBusy(_)
             | AppError::SplitPartsAmbiguous(_) => ErrorSeverity::Recoverable,
             _ => ErrorSeverity::Blocking,
@@ -1427,29 +1579,33 @@ impl AppError {
 mod tests {
     use super::*;
 
-    /// `Write::flush` 越しに運ばれた `AppError` は元の形へ戻る（#1477）。`Io` に包んだままだと
-    /// 書庫の書き換え失敗が i18n キーの生文字列で利用者へ出る。
+    /// An `AppError` carried through `Write::flush` is restored to its original form (#1477). If
+    /// it stayed wrapped in `Io`, a failure to rewrite an archive would reach the user as the raw
+    /// string of an i18n key.
     #[test]
     fn from_io_unwraps_an_app_error_carried_through_a_writer() {
-        // 比べるのは「包む前と同じ詳細が戻るか」で、キーの文言そのものではない。
+        // What is compared is "whether the same detail as before wrapping comes back", not the
+        // wording of the key itself.
         let detail = ErrorDetail::key("error-detail-archive-write-replace-failed");
         let carried = io::Error::other(AppError::ArchiveError(detail.clone()));
         match AppError::from_io(carried) {
             AppError::ArchiveError(back) => assert_eq!(back, detail),
-            other => panic!("ArchiveError のキーが戻るべき: {other:?}"),
+            other => panic!("the ArchiveError key should come back: {other:?}"),
         }
-        // ふつうの I/O 失敗は従来どおり `Io`。
+        // An ordinary I/O failure stays `Io` as before.
         let plain = io::Error::from(io::ErrorKind::PermissionDenied);
         assert!(
             matches!(AppError::from_io(plain), AppError::Io(e) if e.kind() == io::ErrorKind::PermissionDenied)
         );
     }
 
-    /// ログ用の `Display` が**引数まで**出すこと（#1652 / PR #1655 のレビュー指摘）。
+    /// The `Display` for logs prints **the arguments too** (#1652 / a review finding on
+    /// PR #1655).
     ///
-    /// 失敗をログにしか出さない経路がある——`jump_list` の更新失敗は
-    /// `log::debug!("… {error}")` の 1 行だけで、`("message", <Win32 のエラー>)` を落とすと
-    /// 何が起きたのか追えなくなる。ロケールに依存しない形（キー + `name=value`）で残す。
+    /// There are routes that report a failure only in a log — a `jump_list` update failure is
+    /// just the single line `log::debug!("… {error}")`, and dropping `("message", <Win32 error>)`
+    /// would leave no way to trace what happened. It is kept in a locale-independent form (the
+    /// key + `name=value`).
     #[test]
     fn display_keeps_the_detail_arguments_for_logs() {
         let err = AppError::InternalError(ErrorDetail::key_with(
@@ -1465,7 +1621,8 @@ mod tests {
              [message=The system cannot find the file (0x2)]"
         );
 
-        // 引数が複数あるときは `, ` 区切り。順序は `message_args()` の並びのまま。
+        // With several arguments they are separated by `, `. The order stays that of
+        // `message_args()`.
         let smb = ErrorDetail::key_with(
             "error-detail-smb-other",
             vec![
@@ -1478,12 +1635,13 @@ mod tests {
             r"error-detail-smb-other [code=53, path=\\srv\share]"
         );
 
-        // 引数を取らないキーは余計な括弧を付けない。
+        // A key that takes no arguments gets no superfluous brackets.
         assert_eq!(
             ErrorDetail::key("error-detail-not-signed-in").to_string(),
             "error-detail-not-signed-in"
         );
-        // `Raw` はそのまま（訳す対象でない OS／外部由来の文字列）。
+        // `Raw` stays as is (a string from the OS or an external source that is not a target of
+        // translation).
         assert_eq!(
             ErrorDetail::Raw("exit status 128".into()).to_string(),
             "exit status 128"
@@ -1509,23 +1667,26 @@ mod tests {
             ErrorSeverity::Recoverable
         );
         assert_eq!(AppError::Unsupported.severity(), ErrorSeverity::Recoverable);
-        // 列挙に対応しないシェル項目（#1572）。戻れば済むのでモーダルで止めない。
-        // 実測で該当したシェル項目（日本語環境の「コントロール パネル」等）は
-        // `ShellEnumUnsupported` の doc コメントに挙げてある。ここは表示名の中身に依らないので
-        // ASCII の値で足りる（`AppError::*` の引数に日本語リテラルを置かない、#1652）。
+        // A shell item that does not support enumeration (#1572). Going back is enough, so it is
+        // not stopped with a modal. The shell items that matched in measurement (such as the
+        // "Control Panel" in a Japanese environment) are listed in the doc comment of
+        // `ShellEnumUnsupported`. This does not depend on the content of the display name, so an
+        // ASCII value is enough (no Japanese literal is placed in the arguments of `AppError::*`,
+        // #1652).
         assert_eq!(
             AppError::ShellEnumUnsupported("Control Panel".into()).severity(),
             ErrorSeverity::Recoverable
         );
-        // ごみ箱の項目を開こうとした（#1672）。操作を止めるだけで復帰は不要なのでトースト。
-        // モーダルにすると、削除済み項目が並ぶ一覧で Enter を押すたびに OK を押す羽目になる。
+        // An attempt to open a Recycle Bin item (#1672). It only stops the operation and no
+        // recovery is needed, so it is a toast. With a modal, every press of Enter in a list of
+        // deleted items would force the user to press OK.
         assert_eq!(
             AppError::RecycleBinItemNotOpenable.severity(),
             ErrorSeverity::Recoverable
         );
     }
 
-    /// リンク作成の失敗は操作をブロックしないのでトースト（#1342）。
+    /// A failure to create a link does not block the operation, so it is a toast (#1342).
     #[test]
     fn severity_classifies_link_failures_as_recoverable() {
         assert_eq!(
@@ -1542,8 +1703,9 @@ mod tests {
         );
     }
 
-    /// 既存を元の名前へ戻せなかった通知は**モーダル**で、原因が回復可能な種類でも変わらない
-    /// （#2359）。利用者のファイルの名前が変わっているので、トーストで流すと気付けない。
+    /// The notice that the existing item could not be put back under its original name is a
+    /// **modal**, and this does not change even when the cause is of a recoverable kind (#2359).
+    /// The name of the user's file has changed, so a toast would go unnoticed.
     #[test]
     fn link_replace_kept_aside_is_blocking_even_for_a_recoverable_cause() {
         let err = AppError::LinkReplaceKeptAside {
@@ -1555,12 +1717,12 @@ mod tests {
         assert_eq!(err.severity(), ErrorSeverity::Blocking);
         assert!(
             matches!(err.root_cause(), AppError::LinkReplaceKeptAside { .. }),
-            "原因へ剥がさない"
+            "do not strip down to the cause"
         );
     }
 
-    /// 原因の文言はキーのまま運ばれ、表示時に解決される（#2359。#1652 の規約）。
-    /// 原因の引数（OS のメッセージ）も落とさない。
+    /// The wording of the cause is carried as the key and resolved at display time (#2359; the
+    /// convention of #1652). The arguments of the cause (the OS message) are not dropped either.
     #[test]
     fn link_replace_kept_aside_carries_the_cause_as_a_key() {
         let err = AppError::LinkReplaceKeptAside {
@@ -1574,22 +1736,24 @@ mod tests {
             .iter()
             .find(|(name, _)| *name == "cause")
             .map(|(_, d)| d.clone())
-            .expect("cause 引数があること");
+            .expect("there must be a cause argument");
         assert_eq!(
             cause,
             ErrorDetail::key_with("error-io", vec![("message", "denied".to_string())])
         );
         assert!(args.contains(&("kept_as", ErrorDetail::Raw("j.replaced".into()))));
         assert!(args.contains(&("name", ErrorDetail::Raw("j".into()))));
-        // リンクが残っていないときは、リンクに触れない文言のまま（#2365）。
+        // When no link remains, the wording stays one that does not mention the link (#2365).
         assert_eq!(err.message_key(), "error-link-replace-kept-aside");
         assert!(!args.iter().any(|(name, _)| *name == "link_cause"));
         assert!(!err.to_string().contains("link is left"));
     }
 
-    /// 巻き戻しで作ったリンクも消せずに残ったときは、それを知らせる文言へ切り替え、リンクを
-    /// 消せなかった理由もキーのまま運ぶ（#2365）。元の失敗の引数は変わらない。
-    /// Undo で消せないとき（`undoable == false`）は、それを約束しない文言へ分ける。
+    /// When the link created in the rollback also could not be removed and remained, the wording
+    /// switches to one that tells the user so, and the reason the link could not be removed is
+    /// also carried as a key (#2365). The arguments of the original failure do not change.
+    /// When Undo cannot remove it (`undoable == false`), the wording is split into one that does
+    /// not promise it.
     #[test]
     fn link_replace_kept_aside_with_a_left_link_names_the_link_and_why() {
         let kept_aside = |undoable| AppError::LinkReplaceKeptAside {
@@ -1643,19 +1807,21 @@ mod tests {
                 && display.contains("in use")
                 && display.contains("the created link is left under the original name")
                 && display.ends_with("access denied"),
-            "ログ用の文言にもリンクの残存と理由を添えること: {display}"
+            "the wording for logs must also state that the link remains and why: {display}"
         );
     }
 
-    /// 両言語の文言が、`LinkReplaceKeptAside` の渡す引数をすべて参照していること（#2365）。
-    /// キーの書き漏れや引数名の誤記（`{$link_cause}` が解決されずに出る）で落ちる。
+    /// The wording in both languages references every argument that `LinkReplaceKeptAside`
+    /// passes (#2365). It fails on an omitted key or a mistyped argument name (`{$link_cause}`
+    /// appearing unresolved).
     #[test]
     fn link_replace_kept_aside_messages_use_every_arg_in_both_locales() {
         let sources = [
             ("en", include_str!("../../assets/i18n/en/nextfiler.ftl")),
             ("ja", include_str!("../../assets/i18n/ja/nextfiler.ftl")),
         ];
-        // (キー, 残ったリンクの (Undo 可否, 照合済みか)（None は残っていない）)
+        // (key, the remaining link's (whether Undo can remove it, whether it was verified) (None
+        // means nothing remains))
         let cases = [
             ("error-link-replace-kept-aside", None),
             (
@@ -1692,29 +1858,30 @@ mod tests {
                 let line = src
                     .lines()
                     .find(|l| l.starts_with(&prefix))
-                    .unwrap_or_else(|| panic!("{locale} に {key} があること"));
+                    .unwrap_or_else(|| panic!("{locale} must have {key}"));
                 for (arg, _) in err.message_args() {
                     assert!(
                         line.contains(&format!("{{${arg}}}")),
-                        "{locale} の {key} が {arg} を参照すること: {line}"
+                        "{key} in {locale} must reference {arg}: {line}"
                     );
                 }
-                // 「元に戻す」で消せると書くのは、消せるときだけ。
+                // It says "Undo can remove it" only when it can.
                 let promises_undo = line.contains("元に戻す") || line.contains("Undo");
                 assert_eq!(
                     promises_undo,
                     undoable.is_some_and(|(undoable, _)| undoable),
-                    "{locale} の {key}: {line}"
+                    "{key} in {locale}: {line}"
                 );
             }
         }
     }
 
-    /// `LinkUndoIncomplete` が残した種類で文言を選び、両言語の文言がその引数をすべて参照して
-    /// いること（#2369）。キーの取り違え・引数名の誤記で落ちる。重大度は**モーダル**——残した
-    /// リンクの名前と次の一手が当時のトーストでは切れて読めなかった（実機で測った。バリアントの doc。
-    /// #2772 でトーストは折り返すようになったが、判断はモーダルのまま）。
-    /// トーストへ戻す退行で落ちる。
+    /// The wording is chosen by the kind that `LinkUndoIncomplete` left, and the wording in both
+    /// languages references all of its arguments (#2369). It fails on a mixed-up key or a
+    /// mistyped argument name. The severity is a **modal** — the names of the links left and the
+    /// next step were cut off and unreadable in the toast at the time (measured on a real device;
+    /// see the doc of the variant. The toast has wrapped since #2772, but the decision stays a
+    /// modal). It fails on a regression back to a toast.
     #[test]
     fn link_undo_incomplete_picks_a_key_and_both_locales_use_its_args() {
         let sources = [
@@ -1742,19 +1909,20 @@ mod tests {
                 let line = src
                     .lines()
                     .find(|l| l.starts_with(&prefix))
-                    .unwrap_or_else(|| panic!("{locale} に {key} があること"));
+                    .unwrap_or_else(|| panic!("{locale} must have {key}"));
                 for (arg, _) in err.message_args() {
                     assert!(
                         line.contains(&format!("{{${arg}}}")),
-                        "{locale} の {key} が {arg} を参照すること: {line}"
+                        "{key} in {locale} must reference {arg}: {line}"
                     );
                 }
             }
         }
     }
 
-    /// 原因の引数に訳す文言が入れ子になっていても、`as_detail` はキーのまま運ぶ（#2363）。
-    /// 以前はログ用の `Display` へ落としており、利用者には生のキーが出ていた。
+    /// Even when wording to translate is nested in the arguments of the cause, `as_detail`
+    /// carries it as the key (#2363). Formerly it fell to the `Display` meant for logs, and the
+    /// raw key appeared to the user.
     #[test]
     fn as_detail_keeps_nested_localized_args() {
         let inner = AppError::AuthenticationError(ErrorDetail::key("error-detail-not-signed-in"));
@@ -1766,14 +1934,14 @@ mod tests {
             }
         );
 
-        // 包み型の中の包み型でも、入れ子はそのまま辿れる。
+        // Even a wrapper type inside a wrapper type can be followed through the nesting as is.
         let wrapped = AppError::TextNotConverted {
             names: "a.txt".into(),
             cause: std::sync::Arc::new(inner),
             mixed: false,
         };
         let ErrorDetail::Localized { key, args } = wrapped.as_detail() else {
-            panic!("包み型の文言が Raw へ潰れている");
+            panic!("the wording of the wrapper type has collapsed into Raw");
         };
         assert_eq!(key, wrapped.message_key());
         assert!(args.contains(&(
@@ -1785,7 +1953,8 @@ mod tests {
         )));
     }
 
-    /// ログ用の `Display` は入れ子の引数も落とさずに出す（診断情報を残す, PR #1655 と同じ理由）。
+    /// The `Display` for logs prints nested arguments without dropping them (to keep the
+    /// diagnostic information, for the same reason as PR #1655).
     #[test]
     fn display_renders_nested_detail_args() {
         let inner = AppError::InternalError(ErrorDetail::key_with(
@@ -1797,7 +1966,7 @@ mod tests {
             "error-internal [message=error-detail-jump-list-update-failed [message=denied]]"
         );
 
-        // 包み型の `cause` も、内側の引数まで出る。
+        // The `cause` of a wrapper type also prints down to the inner arguments.
         let wrapped = AppError::TextNotConverted {
             names: "a.txt".into(),
             cause: std::sync::Arc::new(inner),
@@ -1810,11 +1979,13 @@ mod tests {
         );
     }
 
-    /// ごみ箱へ送れない項目の通知は**モーダル**（#1706）。
+    /// The notice for an item that cannot be sent to the Recycle Bin is a **modal** (#1706).
     ///
-    /// 「次の一手があるからトースト」に見えるが、その次の一手（`Shift+Delete`）が本文に
-    /// 入りきらなかった。当時のトーストは幅 320 論理 px の単一行・`DT_END_ELLIPSIS` で、実機では
-    /// 「ごみ箱へ送れません（Shift+Delete」までで切れた（#2772 でトーストは折り返すようになった）。**器に入らない案内は案内にならない。**
+    /// It may look like "a toast because there is a next step", but that next step
+    /// (`Shift+Delete`) did not fit in the body. The toast at the time was a single line 320
+    /// logical px wide with `DT_END_ELLIPSIS`, and on a real device it was cut off at
+    /// `ごみ箱へ送れません（Shift+Delete` (the toast has wrapped since #2772). **Guidance that
+    /// does not fit in its container is not guidance.**
     #[test]
     fn untrashable_name_is_blocking_because_the_hint_must_be_readable() {
         assert_eq!(
@@ -1831,18 +2002,18 @@ mod tests {
         );
     }
 
-    /// Drive のネイティブ形式の通知も**モーダル**（#1868）。
+    /// The notice for a Drive native format is also a **modal** (#1868).
     ///
-    /// 「ブラウザーで書き出せば持ち出せる＝次の一手があるからトースト」に見えるが、#1706 と
-    /// 同じ理由で入りきらない。**実機で測った**（2026-08-26。実 Google Drive の
-    /// `EU5 オスマン序盤戦略解説` をローカルへコピー）ところ、`NextFilerToast` は
-    /// 「この項目はダウンロードできる本体データ」で切れ、**何のファイルの話かも次の一手も
-    /// 読めなかった**。
+    /// It may look like "it can be taken out by exporting in the browser = a toast because there
+    /// is a next step", but it does not fit, for the same reason as #1706. **Measured on a real
+    /// device** (2026-08-26; copying `EU5 オスマン序盤戦略解説` on a real Google Drive to the
+    /// local disk), `NextFilerToast` was cut off at `この項目はダウンロードできる本体データ`, and
+    /// **neither which file it was about nor the next step could be read**.
     ///
-    /// **モーダルにしても積み上がらない。** `cross_fs_copy_items` は最初のエラーで打ち切って
-    /// 返すので、ネイティブ形式が何件混ざったフォルダーでもエラーは 1 回きり。「一覧に混ざる
-    /// ぶんだけダイアログが出る」というのは（この test を書いた最初の版で書いた）思い込みで、
-    /// コードを読むまで確かめていなかった。
+    /// **A modal does not pile up either.** `cross_fs_copy_items` aborts at the first error and
+    /// returns, so however many native-format items are mixed into a folder, the error occurs
+    /// only once. "As many dialogs appear as there are such items in the list" (written in the
+    /// first version of this test) was an assumption, not verified until the code was read.
     #[test]
     fn google_drive_not_downloadable_is_blocking_because_the_hint_must_be_readable() {
         assert_eq!(
@@ -1855,11 +2026,12 @@ mod tests {
         );
     }
 
-    /// 名前が在るかどうかで**文言そのものを切り替える**（PR#1876 レビュー P2）。
+    /// **The wording itself is switched** depending on whether a name exists (PR#1876 review P2).
     ///
-    /// 名前を差し込む口を 1 つ用意して空文字を流す形にはしない——「「」はダウンロード
-    /// できません」という壊れた文が出る。引けなかったときは名前に触れない文言へ倒すので、
-    /// キーごと分ける。
+    /// It is not done by providing a single slot for the name and passing an empty string — that
+    /// would produce the broken sentence `「」はダウンロードできません`. When the name could not be
+    /// looked up, it falls back to wording that does not mention the name, so the keys are
+    /// separated.
     #[test]
     fn google_drive_not_downloadable_names_the_item_when_it_is_known() {
         let named = AppError::GoogleDriveNotDownloadable(Some("EU5".into()));
@@ -1874,8 +2046,9 @@ mod tests {
         assert!(unnamed.message_args().is_empty());
     }
 
-    /// 属性変更の部分失敗（#2668）。原因は内側の `as_detail()` で運び、`mixed` でキーが
-    /// 切り替わる。名前一覧はトーストに入らないのでモーダル。
+    /// A partial failure of an attribute change (#2668). The cause is carried by the inner
+    /// `as_detail()`, and the key switches on `mixed`. A name list does not fit in a toast, so it
+    /// is a modal.
     #[test]
     fn attributes_not_changed_carries_cause_and_switches_key_on_mixed() {
         let make = |mixed| AppError::AttributesNotChanged {
@@ -1900,7 +2073,8 @@ mod tests {
         assert_eq!(make(true).severity(), ErrorSeverity::Blocking);
     }
 
-    /// タイムスタンプ変更の部分失敗（#2672）。形は `AttributesNotChanged` と同じ。
+    /// A partial failure of a timestamp change (#2672). The shape is the same as
+    /// `AttributesNotChanged`.
     #[test]
     fn timestamps_not_changed_carries_cause_and_switches_key_on_mixed() {
         let make = |mixed| AppError::TimestampsNotChanged {
@@ -1925,7 +2099,8 @@ mod tests {
         assert_eq!(make(true).severity(), ErrorSeverity::Blocking);
     }
 
-    /// テキスト変換の部分失敗（#1369）。形は `TimestampsNotChanged` と同じ。
+    /// A partial failure of a text conversion (#1369). The shape is the same as
+    /// `TimestampsNotChanged`.
     #[test]
     fn text_not_converted_carries_cause_and_switches_key_on_mixed() {
         let make = |mixed| AppError::TextNotConverted {
@@ -1947,7 +2122,8 @@ mod tests {
         assert_eq!(make(true).severity(), ErrorSeverity::Blocking);
     }
 
-    /// 画像回転の部分失敗（#2016）。形は `TextNotConverted` と同じ。
+    /// A partial failure of an image rotation (#2016). The shape is the same as
+    /// `TextNotConverted`.
     #[test]
     fn image_not_rotated_carries_cause_and_switches_key_on_mixed() {
         let make = |mixed| AppError::ImageNotRotated {
@@ -1969,7 +2145,7 @@ mod tests {
         assert_eq!(make(true).severity(), ErrorSeverity::Blocking);
     }
 
-    /// 暗号化の解除の拒否は引数なし・モーダル（#2668）。
+    /// A refusal to remove encryption takes no arguments and is a modal (#2668).
     #[test]
     fn decrypt_key_unavailable_has_no_args_and_is_blocking() {
         let e = AppError::DecryptKeyUnavailable;
@@ -1978,11 +2154,14 @@ mod tests {
         assert_eq!(e.severity(), ErrorSeverity::Blocking);
     }
 
-    /// 転送できなかった項目の通知も**モーダル**（#1720）。
+    /// The notice for items that could not be transferred is also a **modal** (#1720).
     ///
-    /// 症状が「選んだうち何件かが宛先に無い」で、気付かれないまま同じ操作を繰り返させる。
-    /// 次の一手（名前を変更する）まで含めると当時のトーストの単一行には入らなかった（#1706 の実機検証。トーストは #2772 で折り返すようになった）。
-    /// 文言は ja / en の両方に要る——片方だけだと、そのロケールでキーがそのまま出る。
+    /// The symptom is "some of the selected items are not at the destination", which makes the
+    /// user repeat the same operation without noticing. Once the next step (rename it) is
+    /// included, it did not fit in the single line of the toast at the time (the in-app
+    /// verification of #1706; the toast has wrapped since #2772).
+    /// The wording is needed in both ja and en — with only one, the key appears as is in the
+    /// other locale.
     #[test]
     fn items_not_transferred_is_blocking_and_localized() {
         assert_eq!(
@@ -1995,8 +2174,9 @@ mod tests {
             err.message_args(),
             vec![("names", ErrorDetail::Raw("dot., CON".into()))]
         );
-        // 宛先が原因のときは**別の文言**（直す対象がフォルダー名なので、転送元の案内では
-        // 何ともない名前へ利用者を向かわせる）。
+        // When the destination is the cause, the wording is **different** (what needs fixing is the
+        // folder name, so guidance for a source would send the user to a name that has nothing
+        // wrong with it).
         let dest_err = AppError::UnaddressableDestination("dotdir.".into());
         assert_eq!(dest_err.severity(), ErrorSeverity::Blocking);
         assert_eq!(dest_err.message_key(), "error-unaddressable-destination");
@@ -2015,18 +2195,18 @@ mod tests {
             ] {
                 assert!(
                     ftl.lines().any(|line| line.starts_with(key)),
-                    "{locale} に {key} が無い"
+                    "{locale} lacks {key}"
                 );
             }
         }
     }
 
-    /// 名前の並びは上限つきで組む（#1706）。選択は何百件にもなりうる。
+    /// The list of names is built with a limit (#1706). A selection can be hundreds of items.
     #[test]
     fn summarize_names_caps_the_list() {
         assert_eq!(summarize_names(Vec::<String>::new()), "");
         assert_eq!(summarize_names(["a", "b"]), "a, b");
-        // 上限ちょうどは `…` を付けない（付けると「まだ在る」と嘘になる）。
+        // Exactly at the limit, no `…` is added (adding it would falsely say "there are more").
         assert_eq!(summarize_names(["a", "b", "c", "d", "e"]), "a, b, c, d, e");
         assert_eq!(
             summarize_names(["a", "b", "c", "d", "e", "f"]),
@@ -2034,11 +2214,13 @@ mod tests {
         );
     }
 
-    /// ごみ箱の項目を開けない旨の文言に**差し込む値は無い**（#1672）。
+    /// The wording saying a Recycle Bin item cannot be opened has **no value to substitute**
+    /// (#1672).
     ///
-    /// 渡ってくるのは `C:\$Recycle.Bin\{SID}\$R02NTE6` という内部表現で、そこから取れる名前は
-    /// 難読名にしかならない。内部表現を見せないことが本 Issue の主旨なので、引数を持たせない
-    /// こと自体が仕様。
+    /// What arrives is the internal representation `C:\$Recycle.Bin\{SID}\$R02NTE6`, and the name
+    /// that can be taken from it is only an obscure name. Keeping the internal representation
+    /// out of sight is the point of this Issue, so not giving it arguments is itself the
+    /// specification.
     #[test]
     fn recycle_bin_item_not_openable_carries_no_arguments() {
         assert_eq!(AppError::RecycleBinItemNotOpenable.message_args(), vec![]);
@@ -2053,8 +2235,9 @@ mod tests {
         for err in [
             AppError::PermissionDenied("p".into()),
             AppError::PathNotFound("p".into()),
-            // 未対応スキーム／URL は入力し直しを促すためモーダルで止める（#1302）。現行の
-            // 「無効なファイル名です」ダイアログと同じ出方のまま、文言だけを直す位置づけ。
+            // An unsupported scheme / URL is stopped with a modal to prompt re-entry (#1302). It
+            // keeps appearing the same way as the current "Invalid file name" dialog; only the
+            // wording is being corrected.
             AppError::UnsupportedScheme("dropbox://".into()),
             AppError::UnsupportedUrl("https://example.com/".into()),
             AppError::AuthenticationError("a".into()),
@@ -2076,7 +2259,7 @@ mod tests {
     fn ftl_line(ftl: &'static str, key: &str) -> &'static str {
         ftl.lines()
             .find(|l| l.starts_with(&format!("{key} =")))
-            .unwrap_or_else(|| panic!("{key} が ftl に無い"))
+            .unwrap_or_else(|| panic!("{key} is missing from the ftl"))
     }
 
     const LOCALES: [(&str, &str); 2] = [
@@ -2084,7 +2267,8 @@ mod tests {
         ("en", include_str!("../../assets/i18n/en/nextfiler.ftl")),
     ];
 
-    /// 未接続のデバイスは接続ダイアログへ誘導しない専用の文言で、名前を差し込んでトーストで出す。
+    /// A device that is not connected gets its own wording that does not lead to the connection
+    /// dialog, with the name substituted in and shown as a toast.
     #[test]
     fn device_not_connected_has_its_own_key_and_name_arg() {
         let err = AppError::DeviceNotConnected("Pixel 8".into());
@@ -2100,7 +2284,8 @@ mod tests {
         }
     }
 
-    /// 占有中・応答なしのデバイスは未接続とは別の文言で、名前を差し込んでトーストで出す。
+    /// A device that is occupied or not responding gets wording separate from "not connected",
+    /// with the name substituted in and shown as a toast.
     #[test]
     fn device_unresponsive_has_its_own_key_and_name_arg() {
         let err = AppError::DeviceUnresponsive("Pixel 8".into());
@@ -2116,7 +2301,8 @@ mod tests {
         }
     }
 
-    /// 転送中で読めないデバイスは応答なしとも別の文言で、名前を差し込んでトーストで出す（#2759）。
+    /// A device that cannot be read because it is mid-transfer gets wording separate from "not
+    /// responding" too, with the name substituted in and shown as a toast (#2759).
     #[test]
     fn device_busy_has_its_own_key_and_name_arg() {
         let err = AppError::DeviceBusy("Pixel 8".into());
@@ -2171,16 +2357,18 @@ mod tests {
         }
     }
 
-    /// クラウド（OAuth）向けの文言を接続型の分離で変えていないことの固定（#2720）。
+    /// Pins that the wording for clouds (OAuth) was not changed by the separation of connection
+    /// file systems (#2720).
     #[test]
     fn credentials_not_configured_wording_is_unchanged() {
-        // キーは `message_key()` から取り、比べるのは値だけ（期待値にキーを直書きしない）。
+        // The key is taken from `message_key()` and only the value is compared (the key is not
+        // hard-coded in the expected value).
         let key = AppError::CredentialsNotConfigured("Box".into()).message_key();
         let value = |ftl: &'static str| {
             ftl_line(ftl, key)
                 .split_once(" = ")
                 .map(|(_, v)| v)
-                .expect("`key = value` の形")
+                .expect("the `key = value` form")
         };
         assert_eq!(
             value(LOCALES[0].1),
@@ -2192,8 +2380,9 @@ mod tests {
         );
     }
 
-    /// 未構成の Dropbox は専用の文言へ振り分ける（#2821）。共通の文言は「client_secret」と
-    /// 「設定ダイアログの「Dropbox」」を案内するが、Dropbox には secret も専用ページも無い。
+    /// An unconfigured Dropbox is routed to its own wording (#2821). The common wording guides the
+    /// user to "client_secret" and to `設定ダイアログの「Dropbox」` (the "Dropbox" page of the
+    /// settings dialog), but Dropbox has neither a secret nor a dedicated page.
     #[test]
     fn credentials_not_configured_dropbox_uses_app_key_wording() {
         let key = AppError::CredentialsNotConfigured("Dropbox".into()).message_key();
@@ -2221,7 +2410,7 @@ mod tests {
 
     #[test]
     fn message_args_match_placeholder_names() {
-        // プレースホルダを持つ代表バリアントは対応する引数名を返す。
+        // A representative variant that has a placeholder returns the corresponding argument name.
         assert_eq!(
             AppError::InvalidFileName("bad".into()).message_args(),
             vec![("name", ErrorDetail::Raw("bad".to_string()))]
@@ -2237,13 +2426,14 @@ mod tests {
             .message_args(),
             vec![("server", ErrorDetail::Raw("srv".to_string()))]
         );
-        // スコープ不足はサービス名を service 引数へ差し込む。
+        // An insufficient scope substitutes the service name into the service argument.
         assert_eq!(
             AppError::AuthorizationScopeInsufficient("Google Drive".into()).message_args(),
             vec![("service", ErrorDetail::Raw("Google Drive".to_string()))]
         );
-        // 未対応スキームは `scheme`、未対応 URL は `url`（#1302）。差し込み先が違うので
-        // 片方の引数名でもう片方のメッセージを埋めると `{$...}` が生のまま出る。
+        // An unsupported scheme uses `scheme` and an unsupported URL uses `url` (#1302). The
+        // substitution targets differ, so filling one message with the other's argument name
+        // leaves `{$...}` appearing raw.
         assert_eq!(
             AppError::UnsupportedScheme("dropbox://".into()).message_args(),
             vec![("scheme", ErrorDetail::Raw("dropbox://".to_string()))]
@@ -2252,42 +2442,47 @@ mod tests {
             AppError::UnsupportedUrl("https://example.com/x".into()).message_args(),
             vec![("url", ErrorDetail::Raw("https://example.com/x".to_string()))]
         );
-        // 列挙非対応のシェル項目は表示名を `name` へ差し込む（#1572）。
+        // A shell item that does not support enumeration substitutes its display name into `name`
+        // (#1572).
         assert_eq!(
             AppError::ShellEnumUnsupported("Control Panel".into()).message_args(),
             vec![("name", ErrorDetail::Raw("Control Panel".to_string()))]
         );
-        // 復元できなかった件数は `count`（#1326）。文そのものを載せる型（`PathNotFound`）を
-        // 流用していた頃は、英語ロケールでも日本語の文が「パス」として出ていた。
+        // The number that could not be restored is `count` (#1326). Back when the type that
+        // carries a sentence itself (`PathNotFound`) was reused, a Japanese sentence appeared as a
+        // "path" even on an English locale.
         assert_eq!(
             AppError::RestoreFailed(3).message_args(),
             vec![("count", ErrorDetail::Raw("3".to_string()))]
         );
-        // 引数を取らないバリアントは空。
+        // A variant that takes no arguments is empty.
         assert!(AppError::OperationCancelled.message_args().is_empty());
-        // Unauthorized は専用キーを持つので引数を取らない（#1652）。`error-authentication` へ
-        // 固定文言 "Unauthorized" を差し込んでいた頃は ja でも英語が本文へ出ていた。
+        // Unauthorized has its own key, so it takes no arguments (#1652). Back when the fixed text
+        // "Unauthorized" was substituted into `error-authentication`, English appeared in the body
+        // even in ja.
         assert_eq!(AppError::Unauthorized.message_key(), "error-unauthorized");
         assert!(AppError::Unauthorized.message_args().is_empty());
     }
 
-    // ─── 解決を経ずに掴んでいた場所の包み — #1802 ────────────────────────────
+    // ─── Wrapper for a location held without going through resolution — #1802 ────────────────────────────
 
-    /// **利用者から見た振る舞いは内側と完全に同じ。**
+    /// **The behavior seen by the user is exactly the same as the inner one.**
     ///
-    /// 同じ場所をアドレス欄へ直接打ったときと文言が変わると、「タブから開いたときだけ違うことを
-    /// 言う」という #1802 と同じ形の食い違いを新しく作ることになる。キー・引数・出し方の 3 つは
-    /// 別々に潰せるので、3 つとも見る。
+    /// If the wording differed from typing the same location directly into the address bar, it
+    /// would create anew the same kind of mismatch as #1802: "it says something different only
+    /// when opened from a tab". The key, the arguments and how it is shown can each be broken
+    /// separately, so all 3 are checked.
     #[test]
     fn unresolved_speaks_with_the_voice_of_the_reason_it_wraps() {
-        // `AppError` は `Io(io::Error)` を持つので `Clone` できない。同じ値を 2 つ作るために
-        // ファクトリで持つ（この不便さが `Unresolved` が `Arc` を包む理由そのもの）。
+        // `AppError` holds `Io(io::Error)`, so it cannot be `Clone`d. To make 2 identical values it
+        // is held as a factory (this inconvenience is the very reason `Unresolved` wraps an
+        // `Arc`).
         let reasons: [fn() -> AppError; 4] = [
             || AppError::DropboxError("Dropbox is not configured or not logged in".to_string()),
             || AppError::ConnectionNotRegistered("sftp://nas.local:22".to_string()),
             || AppError::PathNotFound("gdrive://id3".to_string()),
-            // キャンセル由来は `Notice`。包みで一律 `Blocking` にすると、ここだけ
-            // モーダルダイアログに化ける。
+            // A cancel-derived error is `Notice`. If the wrapper made everything `Blocking`, only
+            // this one would turn into a modal dialog.
             || AppError::OperationCancelled,
         ];
         for make in reasons {
@@ -2296,23 +2491,24 @@ mod tests {
             assert_eq!(
                 wrapped.message_key(),
                 inner.message_key(),
-                "キーが内側と違う: {inner:?}"
+                "the key differs from the inner one: {inner:?}"
             );
             assert_eq!(
                 wrapped.message_args(),
                 inner.message_args(),
-                "引数が内側と違う: {inner:?}"
+                "the arguments differ from the inner ones: {inner:?}"
             );
             assert_eq!(
                 wrapped.severity(),
                 inner.severity(),
-                "出し方が内側と違う: {inner:?}"
+                "how it is shown differs from the inner one: {inner:?}"
             );
         }
     }
 
-    /// バリアントで振り分ける判定は [`AppError::root_cause`] を通す。包みは何重でも剥がれる
-    /// （`prepare_refresh` が引き直しに失敗すると、包みを作り直す形になるため）。
+    /// A decision that dispatches on the variant goes through [`AppError::root_cause`]. The
+    /// wrapper is stripped however many layers deep it is (because when `prepare_refresh` fails
+    /// to look it up again, it ends up rebuilding the wrapper).
     #[test]
     fn root_cause_peels_every_wrapper() {
         let bare = AppError::PathNotFound("gdrive://id3".to_string());
@@ -2327,8 +2523,8 @@ mod tests {
         assert!(matches!(twice.root_cause(), AppError::PathNotFound(_)));
     }
 
-    /// ログには包みが見える。「解決を経ずに掴んでいた」ことは診断の手がかりなので、
-    /// 利用者向けの文言と違って畳まない。
+    /// The wrapper is visible in the log. That "it was held without going through resolution" is
+    /// a diagnostic clue, so unlike the wording for users it is not folded away.
     #[test]
     fn display_keeps_the_unresolved_provenance_for_logs() {
         let err = AppError::Unresolved(std::sync::Arc::new(AppError::DropboxError(

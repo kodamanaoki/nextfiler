@@ -1,25 +1,28 @@
-//! 接続型（非HTTP）プロトコル FS のプロトコル固有点を切り出すトレイト（#890）。
+//! A trait that factors out the protocol-specific points of connection-type (non-HTTP) protocol
+//! FSes (#890).
 //!
-//! クラウド FS の共通化（親 #689）で得た [`CloudProvider`] /
-//! `GraphProvider` は「OAuth + reqwest によるステートレス HTTP」前提であり、
-//! FTP（#871）・SFTP（#539）のような**ステートフル接続型プロトコル**は乗らない。
-//! FTP はコマンド／データの 2 チャネル、SFTP は SSH セッション上のチャネルで、
-//! **接続の確立・維持・再接続・プール**という HTTP に無いライフサイクル管理を要する。
+//! The [`CloudProvider`] / `GraphProvider` obtained from the unification of cloud FSes (parent
+//! #689) presuppose "stateless HTTP through OAuth + reqwest", and **stateful connection-type
+//! protocols** such as FTP (#871) and SFTP (#539) do not fit on them. FTP has two channels
+//! (command / data) and SFTP uses channels on an SSH session, and both require lifecycle
+//! management that HTTP does not have: **establishing, maintaining, reconnecting and pooling
+//! connections**.
 //!
-//! そこで、接続確立（#885 の [`Credential`] 使用）・接続プール／再利用・切断検出と
-//! 再接続・タイムアウトを共通層
-//! （[`ConnectionPool`](crate::infrastructure::connection_filesystem::ConnectionPool) /
-//! [`ConnectionFileSystem`](crate::infrastructure::connection_filesystem::ConnectionFileSystem)）
-//! が担い、プロトコル固有点だけを本トレイトへ切り出す。新しい接続型プロトコルは、
-//! 本トレイトを実装しスキームを登録するだけで、`FileSystem` /
-//! [`WritableFileSystem`](crate::domain::file_system::WritableFileSystem) を得られる。
+//! So the common layer
+//! ([`ConnectionPool`](crate::infrastructure::connection_filesystem::ConnectionPool) /
+//! [`ConnectionFileSystem`](crate::infrastructure::connection_filesystem::ConnectionFileSystem))
+//! takes on establishing a connection (using the [`Credential`] of #885), connection pooling /
+//! reuse, disconnect detection and reconnection, and timeouts, and only the protocol-specific
+//! points are factored out into this trait. A new connection-type protocol obtains `FileSystem` /
+//! [`WritableFileSystem`](crate::domain::file_system::WritableFileSystem) just by implementing this
+//! trait and registering its scheme.
 //!
-//! # クラウド基盤との違い
+//! # Difference from the cloud foundation
 //!
-//! クラウド基盤が async（reqwest）を `block_on_async` で同期橋渡しするのに対し、SFTP/FTP の
-//! 代表的な Rust クレート（`ssh2` / `suppaftp` の sync API）は**同期**であり、`FileSystem`
-//! トレイト自体も同期のため、本基盤は tokio を挟まず**同期**で完結する
-//! （共有セッションは `Mutex` で保護する）。
+//! Whereas the cloud foundation bridges async (reqwest) synchronously with `block_on_async`, the
+//! typical Rust crates for SFTP/FTP (the sync APIs of `ssh2` / `suppaftp`) are **synchronous**, and
+//! the `FileSystem` trait itself is also synchronous, so this foundation completes **synchronously**
+//! without involving tokio (the shared session is protected by a `Mutex`).
 //!
 //! [`CloudProvider`]: crate::infrastructure::rest_cloud_filesystem::CloudProvider
 
@@ -33,12 +36,14 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-/// エラーが「セッション断（再接続で回復しうる）」を示すかの既定判定。
+/// The default judgment of whether an error indicates "a session break (recoverable by
+/// reconnecting)".
 ///
-/// ソケット由来の切断（`ConnectionReset` / `ConnectionAborted` / `BrokenPipe` /
-/// `UnexpectedEof` / `TimedOut` / `NotConnected`）を再接続対象とみなす。SFTP/FTP の
-/// クレートは下層ソケットのエラーをこれらの [`ErrorKind`] に写像するため、多くの provider は
-/// [`ConnectionProvider::is_fatal_disconnect`] の実装として本関数をそのまま使える。
+/// Disconnections that originate from the socket (`ConnectionReset` / `ConnectionAborted` /
+/// `BrokenPipe` / `UnexpectedEof` / `TimedOut` / `NotConnected`) are regarded as targets for
+/// reconnection. The SFTP/FTP crates map the errors of the underlying socket onto these
+/// [`ErrorKind`]s, so many providers can use this function as is as the implementation of
+/// [`ConnectionProvider::is_fatal_disconnect`].
 pub fn is_disconnect_io_error(error: &AppError) -> bool {
     matches!(
         error,
@@ -54,12 +59,15 @@ pub fn is_disconnect_io_error(error: &AppError) -> bool {
     )
 }
 
-/// 接続型の基底 FS が返したエラーが、そのフォルダー固有でなく**接続そのものの喪失**か（#1388）。
+/// Whether an error returned by the base FS of a connection type is **a loss of the connection
+/// itself** rather than something specific to that folder (#1388).
 ///
-/// 4 プロトコルとも切断・タイムアウトは切断系の [`ErrorKind`](std::io::ErrorKind) を保った
-/// `AppError::Io` へ写像している（プールの自動再接続と同じ基準、[`is_disconnect_io_error`]）。
-/// 再接続そのものの失敗（接続拒否・到達不能）、認証の失敗、プールの無効化（#1593）も同じく、
-/// 以降のどのフォルダーも読めないことを意味する。権限不足・不在はフォルダー固有なので含めない。
+/// In all four protocols, disconnections and timeouts are mapped to an `AppError::Io` that keeps a
+/// disconnect-type [`ErrorKind`](std::io::ErrorKind) (the same criterion as the automatic
+/// reconnection of the pool, [`is_disconnect_io_error`]). A failure of reconnecting itself
+/// (connection refused, unreachable), an authentication failure, and invalidation of the pool
+/// (#1593) likewise mean that no later folder can be read. Insufficient permission and absence are
+/// specific to a folder, so they are not included.
 pub fn is_connection_lost(error: &AppError) -> bool {
     is_disconnect_io_error(error)
         || matches!(
@@ -84,26 +92,29 @@ pub fn is_connection_lost(error: &AppError) -> bool {
         )
 }
 
-/// 転送（read/write）の間だけ 1 本のセッションを占有し、**転送完了後にプールへ返す**ための
-/// RAII リース。
+/// An RAII lease that occupies one session only for the duration of a transfer (read/write) and
+/// **returns it to the pool after the transfer completes**.
 ///
-/// `open_read` / `open_write` が返すリーダー／ライターがこれを保持し、セッションへは
-/// [`get`](Self::get) / [`get_mut`](Self::get_mut) 経由でアクセスする。リーダー／ライターが
-/// drop されると、リースも drop され、**健全なら**保持していたセッションを返却コールバック経由で
-/// プールへ戻す（次の転送で再利用され、SSH/FTP の再接続・再認証を避けられる）。
+/// The reader / writer returned by `open_read` / `open_write` holds this, and the session is
+/// accessed through [`get`](Self::get) / [`get_mut`](Self::get_mut). When the reader / writer is
+/// dropped, the lease is dropped too, and **if healthy** the held session is returned to the pool
+/// through the return callback (it is reused by the next transfer, avoiding SSH/FTP reconnection
+/// and re-authentication).
 ///
-/// I/O が失敗しセッションが壊れた場合は、返す前に [`poison`](Self::poison) を呼ぶこと。返却
-/// コールバックが破棄され、壊れたセッションがプールへ戻って再利用されるのを防ぐ。
+/// If I/O fails and the session is broken, call [`poison`](Self::poison) before returning. The
+/// return callback is discarded, which prevents the broken session from going back to the pool and
+/// being reused.
 ///
-/// 返却先（プール）に依存しないよう、返却手段は `FnOnce` として注入する（domain は infra の
-/// プール型に依存しない）。
+/// So as not to depend on the destination of the return (the pool), the means of returning is
+/// injected as an `FnOnce` (domain does not depend on the pool type of infra).
 pub struct SessionLease<S: Send> {
     session: Option<S>,
     on_release: Option<Box<dyn FnOnce(S) + Send>>,
 }
 
 impl<S: Send> SessionLease<S> {
-    /// セッションと「健全終了時にプールへ返す」コールバックからリースを作る。
+    /// Creates a lease from a session and a callback that "returns it to the pool on healthy
+    /// completion".
     pub fn new(session: S, on_release: Box<dyn FnOnce(S) + Send>) -> Self {
         Self {
             session: Some(session),
@@ -111,8 +122,9 @@ impl<S: Send> SessionLease<S> {
         }
     }
 
-    /// リースが管理する（返却手段を持たない）セッションを作る。テストや、返却先が無い
-    /// 単発転送のための簡便コンストラクタ。drop 時はセッションを閉じるだけ。
+    /// Creates a session managed by the lease (with no means of returning). A convenience
+    /// constructor for tests and for one-off transfers that have no destination for the return.
+    /// On drop it just closes the session.
     pub fn detached(session: S) -> Self {
         Self {
             session: Some(session),
@@ -120,22 +132,22 @@ impl<S: Send> SessionLease<S> {
         }
     }
 
-    /// 保持中のセッションを借用する。
+    /// Borrows the held session.
     pub fn get(&self) -> &S {
         self.session
             .as_ref()
             .expect("session is present until drop")
     }
 
-    /// 保持中のセッションを可変借用する（データチャネルの読み書きに使う）。
+    /// Mutably borrows the held session (used for reading and writing the data channel).
     pub fn get_mut(&mut self) -> &mut S {
         self.session
             .as_mut()
             .expect("session is present until drop")
     }
 
-    /// セッションを壊れたものとして印を付け、drop 時にプールへ返さない（破棄する）。
-    /// I/O エラーを伝播する前に呼ぶこと。
+    /// Marks the session as broken so that it is not returned to the pool on drop (it is
+    /// discarded). Call this before propagating an I/O error.
     pub fn poison(&mut self) {
         self.on_release = None;
     }
@@ -146,48 +158,53 @@ impl<S: Send> Drop for SessionLease<S> {
         if let (Some(session), Some(on_release)) = (self.session.take(), self.on_release.take()) {
             on_release(session);
         }
-        // poison 済み（on_release=None）ならセッションは drop され接続が閉じる。
+        // If poisoned (on_release=None), the session is dropped and the connection is closed.
     }
 }
 
-/// 接続型プロトコル FS の固有点を切り出すトレイト（[`CloudProvider`] に相当）。
+/// A trait that factors out the specific points of connection-type protocol FSes (corresponds to
+/// [`CloudProvider`]).
 ///
-/// 接続プール・再接続・件数ベース進捗・`FileSystem` /
-/// [`WritableFileSystem`] ブリッジは共通層が実装するため、provider は「1 本のセッション確立」と
-/// 「セッションを借用した単位操作」、わずかなポリシーだけを実装すればよい。
+/// Connection pooling, reconnection, count-based progress and the `FileSystem` /
+/// [`WritableFileSystem`] bridge are implemented by the common layer, so a provider only has to
+/// implement "establishing one session", "unit operations that borrow a session", and a few
+/// policies.
 ///
-/// 静的ディスパッチ（ジェネリック `P: ConnectionProvider`）で使い、最終的に
-/// `Arc<dyn FileSystem>` へ型消去される。そのためトレイトオブジェクト化は不要で、
-/// 関連型 [`Session`](Self::Session) を持てる。
+/// It is used with static dispatch (generic `P: ConnectionProvider`) and is finally type-erased
+/// into `Arc<dyn FileSystem>`. So there is no need to make the trait an object, and it can have the
+/// associated type [`Session`](Self::Session).
 ///
 /// [`CloudProvider`]: crate::infrastructure::rest_cloud_filesystem::CloudProvider
 /// [`WritableFileSystem`]: crate::domain::file_system::WritableFileSystem
 pub trait ConnectionProvider: Send + Sync + 'static {
-    /// 確立済みのライブ接続セッション。
-    /// [`ConnectionPool`](crate::infrastructure::connection_filesystem::ConnectionPool) が保持し、
-    /// 単位操作へ `&Session` として貸し出す。転送（read/write）では所有権ごと 1 本を貸し出す。
+    /// An established live connection session.
+    /// Held by the [`ConnectionPool`](crate::infrastructure::connection_filesystem::ConnectionPool)
+    /// and lent to unit operations as `&Session`. For a transfer (read/write), one is lent with its
+    /// ownership.
     ///
-    /// `Send` を要求するのは、プール（`Mutex<Vec<Session>>`）を跨いで別スレッドの
-    /// バックグラウンドジョブへ渡り得るため。
+    /// `Send` is required because it may be passed across the pool (`Mutex<Vec<Session>>`) to a
+    /// background job on another thread.
     type Session: Send;
 
-    /// URL スキーム名（`"sftp"` / `"ftp"` 等）。
+    /// The URL scheme name (`"sftp"` / `"ftp"`, etc.).
     fn scheme(&self) -> &str;
 
-    /// 既定ポート番号（[`ConnectionProfile::port`] が `None` のとき使う）。
+    /// The default port number (used when [`ConnectionProfile::port`] is `None`).
     fn default_port(&self) -> u16;
 
-    /// `profile` + `credential` から 1 本のセッションを確立する（#885 の Credential を使用）。
+    /// Establishes one session from `profile` + `credential` (using the Credential of #885).
     ///
-    /// `timeout` は接続確立および以後の各操作へ適用する上限。実装は下層ソケットの
-    /// read/write タイムアウトへ設定し、無応答サーバーでのハングを防ぐ。
+    /// `timeout` is the upper limit applied to establishing the connection and to each later
+    /// operation. The implementation sets it to the read/write timeouts of the underlying socket to
+    /// prevent hangs on an unresponsive server.
     ///
-    /// `credential` が `None` のときは匿名接続を試みる（対応しない provider は `Err` を返す）。
-    /// FTP はパスワード `anonymous@nextfiler` でログインし（ユーザー名はプロファイルの値、空なら
-    /// `anonymous`）、SFTP は資格情報必須なので
-    /// [`AppError::AuthenticationError`] を返す（エージェントへも落ちない）。この規約はこの trait
-    /// の中だけのもの: SMB はこの trait に乗らず、SMB で資格情報を渡さない接続は匿名ではなく
-    /// ログオンセッションの既定の資格情報で接続する（`docs/dev/specs/filesystem/smb.md` §3.1）。
+    /// When `credential` is `None`, an anonymous connection is attempted (a provider that does not
+    /// support it returns `Err`). FTP logs in with the password `anonymous@nextfiler` (the user name
+    /// is the value of the profile, `anonymous` if empty), and SFTP requires a credential, so it
+    /// returns [`AppError::AuthenticationError`] (it does not fall back to the agent either). This
+    /// convention belongs to this trait only: SMB does not ride on this trait, and an SMB connection
+    /// that passes no credential connects with the default credentials of the logon session rather
+    /// than anonymously (`docs/dev/specs/filesystem/smb.md` §3.1).
     fn connect(
         &self,
         profile: &ConnectionProfile,
@@ -195,49 +212,53 @@ pub trait ConnectionProvider: Send + Sync + 'static {
         timeout: Duration,
     ) -> Result<Self::Session, AppError>;
 
-    /// このエラーがセッション断（再接続で回復しうる）を示すか。
+    /// Whether this error indicates a session break (recoverable by reconnecting).
     ///
-    /// `true` のとき、[`ConnectionPool`](crate::infrastructure::connection_filesystem::ConnectionPool)
-    /// はそのセッションを捨て、1 回だけ再接続して操作を再試行する。多くの provider は
-    /// [`is_disconnect_io_error`] をそのまま使える。
+    /// When `true`, the [`ConnectionPool`](crate::infrastructure::connection_filesystem::ConnectionPool)
+    /// discards that session, reconnects once, and retries the operation. Many providers can use
+    /// [`is_disconnect_io_error`] as is.
     fn is_fatal_disconnect(&self, error: &AppError) -> bool {
         is_disconnect_io_error(error)
     }
 
-    /// サーバー側のパスが大文字小文字を区別するか（#970）。
+    /// Whether paths on the server side are case-sensitive (#970).
     /// [`ConnectionFileSystem`](crate::infrastructure::connection_filesystem::ConnectionFileSystem)
-    /// が [`FileSystem::name_equivalence`](crate::domain::file_system::FileSystem::name_equivalence)
-    /// としてそのまま公開する。
+    /// exposes it as is as
+    /// [`FileSystem::name_equivalence`](crate::domain::file_system::FileSystem::name_equivalence).
     ///
-    /// 既定は [`NameEquivalence::Exact`]。接続型プロトコルの相手は POSIX 系サーバーが
-    /// 大半で、`readme.txt` と `README.TXT` が共存しうるため。
+    /// The default is [`NameEquivalence::Exact`]. The peers of connection-type protocols are mostly
+    /// POSIX-family servers, where `readme.txt` and `README.TXT` can coexist.
     ///
-    /// 非区別のサーバー（Windows 上の FTP サーバー等）を相手に宣言がずれても、衝突判定が
-    /// ディレクトリ列挙の実表記と突き合わせる限り（一括リネームの通常経路）大小のみ変える改名は
-    /// 従来どおり通る。ずれが誤検出（実行できるはずの改名を衝突として弾く）に出るのは、
-    /// サーバーへ 1 件ずつ存在確認するフォールバック経路だけ。見逃して既存ファイルを失う側より
-    /// 安全なため、既定は区別ありとする。
+    /// Even if the declaration is off against a case-insensitive server (such as an FTP server on
+    /// Windows), as long as the collision check is matched against the actual spelling of the
+    /// directory listing (the normal route of batch rename), a rename that changes only the case
+    /// goes through as before. The mismatch shows up as a false detection (rejecting as a collision
+    /// a rename that should be executable) only in the fallback route that checks existence on the
+    /// server one item at a time. This is safer than the side that misses it and loses an existing
+    /// file, so the default is case-sensitive.
     fn name_equivalence(&self) -> NameEquivalence {
         NameEquivalence::Exact
     }
 
-    // ─── データ面（`&Session` を借用する単位操作）─────────────────────────────
+    // ─── Data plane (unit operations that borrow `&Session`) ──────────────────────────
 
-    /// ディレクトリ直下の項目を列挙する。
+    /// Enumerates the items directly under a directory.
     ///
-    /// 接続型プロトコル（SFTP `readdir` / FTP `LIST`）はクラウドのようなカーソルページングを
-    /// 持たず 1 回で全件返すため、`Vec` で返す。表示順整形は [`finalize_listing`](Self::finalize_listing)
-    /// が担う。
+    /// Connection-type protocols (SFTP `readdir` / FTP `LIST`) have no cursor paging like the cloud
+    /// and return everything at once, so it is returned as a `Vec`. Shaping the display order is
+    /// the job of [`finalize_listing`](Self::finalize_listing).
     fn list_dir(&self, session: &Self::Session, path: &Path) -> Result<Vec<FileItem>, AppError>;
 
-    /// 単一項目のメタデータを取得する。
+    /// Gets the metadata of a single item.
     fn stat(&self, session: &Self::Session, path: &Path) -> Result<FileItem, AppError>;
 
-    /// `path` のシンボリックリンク・`.` / `..` を解決した、サーバー上の実パスを返す（#2805）。
+    /// Returns the real path on the server, with the symbolic links and `.` / `..` of `path`
+    /// resolved (#2805).
     ///
-    /// `Ok(None)` は解決する手段が無い（FTP）こと。`Err` は通信の失敗（切断はプールが分類して
-    /// 再接続する）。呼び出し側は解決できなければ入力のまま比べる。
-    /// 1 往復かかるので、要る項目（衝突した項目）だけに使う。
+    /// `Ok(None)` means there is no means of resolving (FTP). `Err` is a communication failure (the
+    /// pool classifies a disconnect and reconnects). If the caller cannot resolve, it compares the
+    /// input as is. It costs one round trip, so use it only for the items that need it (the items
+    /// that collided).
     fn canonicalize(
         &self,
         _session: &Self::Session,
@@ -246,14 +267,14 @@ pub trait ConnectionProvider: Send + Sync + 'static {
         Ok(None)
     }
 
-    /// ディレクトリを `path` に作成し、実パスを返す。
+    /// Creates a directory at `path` and returns the real path.
     fn create_dir(
         &self,
         session: &Self::Session,
         path: &Path,
     ) -> Result<std::path::PathBuf, AppError>;
 
-    /// 空ファイルを `parent` 配下に `base_name` で作成し、実パスを返す。
+    /// Creates an empty file named `base_name` under `parent` and returns the real path.
     fn create_file(
         &self,
         session: &Self::Session,
@@ -261,7 +282,7 @@ pub trait ConnectionProvider: Send + Sync + 'static {
         base_name: &str,
     ) -> Result<std::path::PathBuf, AppError>;
 
-    /// `target` を同一ディレクトリ内で `new_name` へ改名する。
+    /// Renames `target` to `new_name` within the same directory.
     fn rename(
         &self,
         session: &Self::Session,
@@ -269,12 +290,13 @@ pub trait ConnectionProvider: Send + Sync + 'static {
         new_name: &str,
     ) -> Result<(), AppError>;
 
-    /// 単一項目を削除する（ディレクトリ／ファイルの別は provider が判定する）。
+    /// Deletes a single item (the provider decides whether it is a directory or a file).
     fn delete_one(&self, session: &Self::Session, path: &Path) -> Result<(), AppError>;
 
-    /// 空のディレクトリを 1 つ消す（#2029）。契約は
+    /// Removes one empty directory (#2029). The contract is the same as
     /// [`WritableFileSystem::remove_empty_dir`](crate::domain::file_system::WritableFileSystem::remove_empty_dir)
-    /// と同じ——**空でなければ必ず `Err`**。既定は「持たない」（何もしない）。
+    /// — **it is always `Err` if the directory is not empty**. The default is "not supported" (does
+    /// nothing).
     fn remove_empty_dir(
         &self,
         _session: &Self::Session,
@@ -283,12 +305,11 @@ pub trait ConnectionProvider: Send + Sync + 'static {
         Ok(EmptyDirRemoval::Unsupported)
     }
 
-    /// 単一項目を `dest_parent` 配下へコピーする（`new_name` があれば改名）。
+    /// Copies a single item under `dest_parent` (renaming it if `new_name` is given).
     ///
-    /// 素の SFTP/FTP にはサーバーサイド copy が無く、多くの provider は
-    /// [`supports_native_transfer`](Self::supports_native_transfer) を `false` にして
-    /// クロス FS ストリーミング（download+upload）へ委ねる。既定は
-    /// [`AppError::Unsupported`]。
+    /// Plain SFTP/FTP have no server-side copy, and many providers set
+    /// [`supports_native_transfer`](Self::supports_native_transfer) to `false` and leave it to
+    /// cross-FS streaming (download+upload). The default is [`AppError::Unsupported`].
     fn copy_one(
         &self,
         _session: &Self::Session,
@@ -299,14 +320,16 @@ pub trait ConnectionProvider: Send + Sync + 'static {
         Err(AppError::Unsupported)
     }
 
-    /// 単一項目を `dest_parent` 配下へ移動する（`new_name` があれば改名）。
+    /// Moves a single item under `dest_parent` (renaming it if `new_name` is given).
     ///
-    /// POSIX `rename` を持つ SFTP は別ディレクトリへの移動をサーバーサイドで行える。既定は
-    /// [`AppError::Unsupported`]（[`supports_native_transfer`](Self::supports_native_transfer)
-    /// を `false` にすればクロス FS の copy+delete へフォールバックする）。
+    /// SFTP, which has POSIX `rename`, can do a move to another directory on the server side. The
+    /// default is [`AppError::Unsupported`] (setting
+    /// [`supports_native_transfer`](Self::supports_native_transfer) to `false` falls back to the
+    /// cross-FS copy+delete).
     ///
-    /// `new_name` は [`copy_one`](Self::copy_one) と同じ意味（#1479）。**片方だけに持たせない**
-    /// ——集中複写だけ名前が畳まれて集中移動は畳まれない、という割れ方をする。
+    /// `new_name` has the same meaning as in [`copy_one`](Self::copy_one) (#1479). **Do not give it
+    /// to only one of them** — it would split so that the name is folded only in a flatten
+    /// copy and not in a flatten move.
     fn move_one(
         &self,
         _session: &Self::Session,
@@ -317,13 +340,14 @@ pub trait ConnectionProvider: Send + Sync + 'static {
         Err(AppError::Unsupported)
     }
 
-    /// 更新日時を書き換える。既定は [`AppError::Unsupported`]（#1828）。
+    /// Rewrites the modified time. The default is [`AppError::Unsupported`] (#1828).
     ///
-    /// 実装するかどうかは
-    /// [`timestamp_change_support`](Self::timestamp_change_support) の宣言と**対**にすること。
-    /// 既定が `Ok(())` ではなく `Err` なのは、宣言だけして実装を忘れた provider が
-    /// 「変更しましたが値は変わっていません」を返さないようにするため——共通層は宣言を見て
-    /// 呼ぶか決めるので、宣言と実装が割れたときに黙って成功されるのが最も分かりにくい。
+    /// Whether to implement it must be **paired** with the declaration of
+    /// [`timestamp_change_support`](Self::timestamp_change_support). The default is `Err` rather
+    /// than `Ok(())` so that a provider that only made the declaration and forgot to implement does
+    /// not return "changed, but the value has not changed" — the common layer looks at the
+    /// declaration to decide whether to call, so when the declaration and the implementation split,
+    /// a silent success is the hardest to understand.
     fn update_modified_time(
         &self,
         _session: &Self::Session,
@@ -333,40 +357,44 @@ pub trait ConnectionProvider: Send + Sync + 'static {
         Err(AppError::Unsupported)
     }
 
-    /// タイムスタンプ変更の対応範囲（#1828）。既定は [`TimestampSupport::None`]（非対応）。
+    /// The range of support for changing timestamps (#1828). The default is
+    /// [`TimestampSupport::None`] (not supported).
     ///
-    /// 接続型は**プロトコルごとに機構が違う**（SFTP は `SSH_FXP_SETSTAT`、FTP は任意拡張の
-    /// `MFMT`）ため、共通層
-    /// （[`ConnectionFileSystem`](crate::infrastructure::connection_filesystem::ConnectionFileSystem)）
-    /// で一律に宣言できない。宣言はここ＝provider 側に置き、共通層はそれを素通しする
-    /// （[`CloudProvider`] と同じ形）。
+    /// Connection types have **a different mechanism per protocol** (SFTP uses `SSH_FXP_SETSTAT`,
+    /// FTP the optional extension `MFMT`), so it cannot be declared uniformly in the common layer
+    /// ([`ConnectionFileSystem`](crate::infrastructure::connection_filesystem::ConnectionFileSystem)).
+    /// The declaration is placed here = on the provider side, and the common layer passes it
+    /// through (the same shape as [`CloudProvider`]).
     ///
-    /// `None` 以外を返す provider は
-    /// [`update_modified_time`](Self::update_modified_time) を実装すること。
+    /// A provider that returns anything other than `None` must implement
+    /// [`update_modified_time`](Self::update_modified_time).
     fn timestamp_change_support(&self) -> crate::domain::file_system::TimestampSupport {
         crate::domain::file_system::TimestampSupport::None
     }
 
-    // ─── I/O（リースで 1 本のセッションを占有する転送）─────────────────────────
+    // ─── I/O (transfers that occupy one session with a lease) ────────────────────────
 
-    /// ダウンロード用のストリーミングリーダーを返す。
+    /// Returns a streaming reader for download.
     ///
-    /// [`SessionLease`] で 1 本の接続を占有し、返すリーダーがそれを保持する。FTP のように
-    /// データ転送中は制御チャネルへ他コマンドを送れないプロトコルでも安全にストリーミングできる。
-    /// リーダーが drop されるとリースも drop され、**健全なら**セッションはプールへ返却されて
-    /// 次の転送で再利用される。I/O が失敗しセッションが壊れた場合は、リーダー内で
-    /// [`SessionLease::poison`] を呼んで返却を抑止すること。
+    /// One connection is occupied with a [`SessionLease`], and the returned reader holds it. Even a
+    /// protocol such as FTP, which cannot send other commands to the control channel during a data
+    /// transfer, can stream safely. When the reader is dropped the lease is dropped too, and **if
+    /// healthy** the session is returned to the pool and reused by the next transfer. If I/O fails
+    /// and the session is broken, call [`SessionLease::poison`] inside the reader to suppress the
+    /// return.
     fn open_read(
         &self,
         lease: SessionLease<Self::Session>,
         path: &Path,
     ) -> Result<Box<dyn Read + Send>, AppError>;
 
-    /// アップロード用のライターを返す。`lease` の扱いは
-    /// [`open_read`](Self::open_read) と同じ（1 本を占有し、健全終了でプールへ返す）。
+    /// Returns a writer for upload. The handling of `lease` is the same as
+    /// [`open_read`](Self::open_read) (it occupies one and returns it to the pool on healthy
+    /// completion).
     ///
-    /// `size_hint` はアップロード予定の総バイト数。`progress_callback` はサーバーへ確定した
-    /// 累積バイト数で呼ばれ、`cancellation_token` はチャンク間での中断に使う。
+    /// `size_hint` is the total number of bytes planned to be uploaded. `progress_callback` is
+    /// called with the cumulative number of bytes confirmed to the server, and `cancellation_token`
+    /// is used for interruption between chunks.
     fn open_write(
         &self,
         lease: SessionLease<Self::Session>,
@@ -376,49 +404,52 @@ pub trait ConnectionProvider: Send + Sync + 'static {
         cancellation_token: Option<Arc<AtomicBool>>,
     ) -> Result<Box<dyn Write + Send>, AppError>;
 
-    // ─── ポリシー hook（既定値あり）──────────────────────────────────────────
+    // ─── Policy hooks (with default values) ──────────────────────────────────────────
 
-    /// 全件取得後の一覧整形（既定は無整形）。フォルダー優先＋名前順などをここで適用する。
+    /// Shaping of the listing after everything is fetched (the default is no shaping). Folders
+    /// first + name order and the like are applied here.
     fn finalize_listing(&self, _items: &mut Vec<FileItem>) {}
 
-    /// 進捗ダイアログ用の表示名（既定はパスの末尾要素）。
+    /// The display name for the progress dialog (the default is the last element of the path).
     fn progress_name(&self, path: &Path) -> String {
         path.file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.to_string_lossy().into_owned())
     }
 
-    /// 書き込み前に実体（実ファイル）の作成が必要か（既定 `false`）。
+    /// Whether the entity (the real file) must be created before writing (default `false`).
     fn requires_create_before_write(&self) -> bool {
         false
     }
 
-    /// `create_file` が既存の実体を変えないと保証できるか（既定 `false`）。
-    /// 意味は `WritableFileSystem::supports_exclusive_create` と同じで、
-    /// `ConnectionFileSystem` がそのまま委譲する。
+    /// Whether it can be guaranteed that `create_file` does not change an existing entity (default
+    /// `false`). The meaning is the same as `WritableFileSystem::supports_exclusive_create`, and
+    /// `ConnectionFileSystem` delegates it as is.
     fn supports_exclusive_create(&self) -> bool {
         false
     }
 
-    /// 同一インスタンス内でサーバーサイド copy/move（[`copy_one`](Self::copy_one) /
-    /// [`move_one`](Self::move_one)）を行えるか。
+    /// Whether server-side copy/move ([`copy_one`](Self::copy_one) /
+    /// [`move_one`](Self::move_one)) can be done within the same instance.
     ///
-    /// **既定 `false`**。[`copy_one`](Self::copy_one) / [`move_one`](Self::move_one) の既定実装が
-    /// [`AppError::Unsupported`] のため、既定のままだと同一 FS の copy/move はクロス FS
-    /// ストリーミング経路（copy=download+upload、move=copy+delete）へフォールバックする。
-    /// サーバーサイド操作を持つ provider は、**`copy_one` と `move_one` の双方を実装したうえで**
-    /// `true` を返して opt-in する（片方だけ実装して `true` を返すと、未実装側が native 経路で
-    /// 必ず失敗するため不可）。
+    /// **Default `false`.** Because the default implementations of [`copy_one`](Self::copy_one) /
+    /// [`move_one`](Self::move_one) are [`AppError::Unsupported`], left at the default, a copy/move
+    /// within the same FS falls back to the cross-FS streaming route (copy=download+upload,
+    /// move=copy+delete). A provider that has server-side operations opts in by returning `true`
+    /// **after implementing both `copy_one` and `move_one`** (implementing only one and returning
+    /// `true` is not allowed, because the unimplemented side always fails on the native route).
     fn supports_native_transfer(&self) -> bool {
         false
     }
 
-    /// 同一インスタンスの中で運ぶとき、出所の読み取りを閉じてからでないと書き込みを
-    /// 始められないか（#2796）。
+    /// Whether, when carrying within the same instance, writing cannot start until the read of the
+    /// source is closed (#2796).
     ///
-    /// **既定 `false`**。真を返すと、共通層のストリーミング転送は出所を一時ファイルへ読み切り、
-    /// 読み取りを閉じてから宛先を開く。1 台への要求を 1 本ずつしか受けない端末（WPD）が、
-    /// ダウンロードを開いたままの書き込み開始・改名（上書きの退避）を `ERROR_BUSY` で拒むため。
+    /// **Default `false`.** When it returns true, the streaming transfer of the common layer reads
+    /// the source to the end into a temporary file and opens the destination after closing the
+    /// read. This is because a device that accepts requests to one unit only one at a time (WPD)
+    /// rejects with `ERROR_BUSY` the start of a write and a rename (setting aside an overwrite)
+    /// while a download is left open.
     fn needs_source_closed_before_write(&self) -> bool {
         false
     }
@@ -428,9 +459,11 @@ pub trait ConnectionProvider: Send + Sync + 'static {
 mod tests {
     use super::*;
 
-    /// 接続そのものが無い・失われた状態は、検索やジョブの「残りを打ち切る」判定に入る。
-    /// 未登録を表すバリアントを `CredentialsNotConfigured` から分けたとき（#2720）に、
-    /// 新しい側が判定から漏れて、未接続の場所へ 1 件ずつ失敗を積む挙動へ戻らないように固定する。
+    /// A state in which the connection itself does not exist or has been lost falls under the
+    /// judgment "abort the rest" of searches and jobs. This pins it so that, when the variant
+    /// representing unregistered was split from `CredentialsNotConfigured` (#2720), the new side
+    /// does not slip out of the judgment and revert to the behavior of piling up failures one by one
+    /// at an unconnected place.
     #[test]
     fn unconnected_and_lost_connections_stop_the_rest() {
         for err in [
@@ -451,8 +484,9 @@ mod tests {
         }
     }
 
-    /// 権限不足・不在はそのフォルダー固有なので打ち切らない。転送中で読めないデバイス
-    /// （#2759）も、接続は生きていて転送が終われば通るので打ち切らない。
+    /// Insufficient permission and absence are specific to that folder, so they do not abort. A
+    /// device that cannot be read during a transfer (#2759) also does not abort, because the
+    /// connection is alive and it goes through once the transfer ends.
     #[test]
     fn folder_specific_errors_do_not_stop_the_rest() {
         for err in [

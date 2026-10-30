@@ -1,91 +1,106 @@
-//! ショートカット（`.lnk` / `.url`）のリンク先解決の抽象（#1054 / #1055 / #1062）。
+//! Abstraction for resolving the link target of a shortcut (`.lnk` / `.url`) (#1054 / #1055 / #1062).
 //!
-//! 解決は `IShellLinkW` + ファイルシステム走査（`.lnk`）やリンクファイルの読み取り（`.url`）を
-//! 伴い、応答しないネットワーク共有では長時間ブロックしうる。そのため UI スレッドでは実行せず、
-//! [`ShortcutResolver`] を背景ジョブ（`ShortcutResolveJob`）から呼ぶ。実装は infrastructure 層に置く。
+//! Resolution involves `IShellLinkW` + file system traversal (`.lnk`) or reading the link file
+//! (`.url`), and can block for a long time on an unresponsive network share. So it is not run on the
+//! UI thread; [`ShortcutResolver`] is called from a background job (`ShortcutResolveJob`). The
+//! implementation lives in the infrastructure layer.
 //!
-//! リンクファイルは**どの FS 上にも置かれうる**（#1062）。ローカル物理パスは
-//! [`ShortcutResolver::resolve`] がそのまま読めるが、クラウド／アーカイブ／リモートの実体は
-//! シェル API へパスを渡せないため [`ShortcutResolver::resolve_remote`] が担当する。
+//! A link file **can be placed on any file system** (#1062). A local physical path can be read as is
+//! by [`ShortcutResolver::resolve`], but the actual files on cloud / archive / remote cannot have
+//! their path passed to the shell API, so [`ShortcutResolver::resolve_remote`] handles them.
 
 use crate::domain::file_system::FileSystem;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
-/// リンクファイルの参照先を解決した結果。
+/// The result of resolving the target of a link file.
 ///
-/// 「開く」の分岐は呼び出し側（`FileExecuteController`）が行う。解決側は判定材料だけを返す。
-/// `Unresolved`（＝判定できないので従来どおりシェルへ委ねるべき）と `Broken`（＝参照先は判るが
-/// 実体が無い）を明確に分ける。両者を混ぜるとリンク切れをシェルへ渡してしまい、抑止したい
-/// 修復ダイアログが出る。
+/// The branching for "open" is done by the caller (`FileExecuteController`). The resolving side
+/// returns only the material for the decision. `Unresolved` (= it cannot be determined, so it
+/// should be left to the shell as before) and `Broken` (= the target is known but the actual item
+/// does not exist) are clearly separated. Mixing the two would hand a broken link to the shell,
+/// and the repair dialog that we want to suppress would appear.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ShortcutTarget {
-    /// 参照先がディレクトリ。ファイラーとしてはペイン内で遷移する対象。
+    /// The target is a directory. For a file manager, it is something to navigate to within the
+    /// pane.
     Directory(PathBuf),
-    /// 参照先がファイル。`.lnk` は引数・作業ディレクトリ・表示状態を保持しているため、
-    /// 解決後のパスではなく **`.lnk` 自体**をシェルで実行するのが正しい（＝パスは返さない）。
+    /// The target is a file. A `.lnk` holds arguments, a working directory and a show state, so
+    /// the right thing is to run **the `.lnk` itself** with the shell, not the resolved path
+    /// (= no path is returned).
     File,
-    /// 参照先がファイルで、**リンクファイル自体はシェルへ渡せない**ため解決後のパスを直接
-    /// 実行する（#1062）。クラウド／アーカイブ／リモート上の `.lnk` 専用。
+    /// The target is a file, and since **the link file itself cannot be passed to the shell**, the
+    /// resolved path is run directly (#1062). Dedicated to a `.lnk` on cloud / archive / remote.
     ///
-    /// [`File`](Self::File) と分けるのは、そちらが「`.lnk` 自体を実行する」指示だから。
-    /// リモート上の `.lnk` はシェルが開けないパス（`https://…` 等）に置かれており、同じ扱いを
-    /// すると無反応になる。`.lnk` が保持する引数・作業ディレクトリ・表示状態は失われるが、
-    /// リモートのリンクファイル由来のコマンドラインをそのまま走らせないという意味でもある。
+    /// It is separate from [`File`](Self::File) because that one is the instruction to "run the
+    /// `.lnk` itself". A `.lnk` on a remote sits at a path the shell cannot open (`https://…` and
+    /// the like), and treating it the same way would produce no reaction. The arguments, working
+    /// directory and show state that the `.lnk` holds are lost, but that also means a command line
+    /// that originates from a remote link file is not run as is.
     ///
-    /// `.lnk` が保持する参照先は常にローカル物理パス（`C:\…` / UNC）なので、実行は
-    /// ペインの FS ではなくローカル FS のシェル経路で行う。
+    /// The target that a `.lnk` holds is always a local physical path (`C:\…` / UNC), so execution
+    /// goes through the shell route of the local file system, not the pane's file system.
     LocalFile(PathBuf),
-    /// 参照先パスは読めたが実体が存在しない（リンク切れ）。`0` は表示用の参照先パス。
+    /// The target path could be read but the actual item does not exist (a broken link). `0` is
+    /// the target path for display.
     Broken(String),
-    /// 参照先が NextFiler でブラウズできる場所（クラウドのフォルダー）。`.url` 由来（#1055）。
+    /// The target is a location NextFiler can browse (a cloud folder). From a `.url` (#1055).
     ///
-    /// ローカル参照先（`Directory`）と分けるのは、遷移の可否が**設定と認証状態に依存する**ため。
-    /// 対象サービスが無効／未ログインなら遷移できないので、呼び出し側がその判定を行ったうえで
-    /// 遷移かシェル委譲（＝ブラウザー）かを決める。
+    /// It is separate from a local target (`Directory`) because whether navigation is possible
+    /// **depends on settings and the authentication state**. If the target service is disabled /
+    /// not signed in, navigation is impossible, so the caller makes that judgment and then decides
+    /// between navigation and delegating to the shell (= the browser).
     Location(crate::domain::virtual_path::VirtualPath),
-    /// 参照先がクラウド上の**ファイル**で、外部で開くための URI が確定した。`.url` 由来（#1063）。
+    /// The target is a **file** on the cloud, and the URI to open it externally has been
+    /// determined. From a `.url` (#1063).
     ///
-    /// `uri` はデスクトップ Office の URI（`ms-excel:ofe|u|<url>` 等）かブラウザー URL の
-    /// どちらかで、**振り分けは解決側で済んでいる**。個人用 OneDrive の直リンク取得は API 往復を
-    /// 伴い UI スレッドで呼べないため、URI の組み立てまで背景ジョブで行う
-    /// （[`web_open_uri`](crate::application::web_open::web_open_uri) が唯一の判断箇所）。
+    /// `uri` is either a desktop Office URI (`ms-excel:ofe|u|<url>` and so on) or a browser URL,
+    /// and **the sorting is already done on the resolving side**. Obtaining a direct link for
+    /// personal OneDrive involves an API round trip and cannot be called on the UI thread, so even
+    /// building the URI is done in the background job
+    /// ([`web_open_uri`](crate::application::web_open::web_open_uri) is the single place of
+    /// decision).
     ///
-    /// `location` を併せて運ぶのは、呼び出し側が [`Location`](Self::Location) と**同じ条件**
-    /// （設定で有効かつログイン済み）で可否を判定するため。無効なサービスはペイン内で開いても
-    /// 到達できないので、`.url` だけを特別扱いしない。
+    /// `location` is carried along because the caller judges whether it is possible under **the
+    /// same conditions** as [`Location`](Self::Location) (enabled in settings and signed in). A
+    /// disabled service cannot be reached even by opening within the pane, so only `.url` is not
+    /// treated specially.
     CloudFile {
         location: crate::domain::virtual_path::VirtualPath,
         uri: String,
     },
-    /// 参照先が一般 Web URL で、そのままブラウザーへ渡す。リモート FS 上の `.url` 由来（#1062）。
+    /// The target is a general web URL, passed to the browser as is. From a `.url` on a remote
+    /// file system (#1062).
     ///
-    /// ローカルの `.url` がこれを持たないのは、[`Unresolved`](Self::Unresolved) から `.url` 自体を
-    /// シェルへ渡せば埋め込み URL がブラウザーで開くため。リモートでは `.url` 自体をシェルへ
-    /// 渡せず、従来経路が開くのは**リンクファイルその物**（クラウドならその `browser_url()`、
-    /// アーカイブなら「開く先が無い」）になってしまうので、解析した URL をここまで運ぶ。
+    /// A local `.url` does not have this because passing the `.url` itself to the shell from
+    /// [`Unresolved`](Self::Unresolved) opens the embedded URL in the browser. On a remote, the
+    /// `.url` itself cannot be passed to the shell, and what the previous route would open is
+    /// **the link file itself** (for the cloud, its `browser_url()`; for an archive, "there is
+    /// nothing to open"), so the parsed URL is carried this far.
     WebUrl(String),
-    /// リンクファイルとして読めない、またはシェル名前空間項目／一般 Web URL を指していて
-    /// ペイン内で開く先が得られない。呼び出し側は従来経路（リンク項目をそのままシェルへ
-    /// 委譲）へフォールバックする。
+    /// It cannot be read as a link file, or it points to a shell namespace item / a general web
+    /// URL and no destination to open within the pane is obtained. The caller falls back to the
+    /// previous route (delegating the link item to the shell as is).
     Unresolved,
 }
 
-/// リンクファイルの種類（#1054 / #1055）。読み方が根本的に違うので型で分ける。
+/// The kind of link file (#1054 / #1055). They are read in fundamentally different ways, so they
+/// are separated by type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinkKind {
-    /// Windows ショートカット（`.lnk`）。`IShellLinkW` で読む。
+    /// A Windows shortcut (`.lnk`). Read with `IShellLinkW`.
     Shell,
-    /// インターネットショートカット（`.url`）。INI テキストとして読む。
+    /// An internet shortcut (`.url`). Read as INI text.
     Internet,
 }
 
 impl LinkKind {
-    /// 拡張子（ドット無し・小文字）。
+    /// The extension (without the dot, lowercase).
     ///
-    /// リモートの実体を一時ファイルへ書き出すとき（#1062）の名前もここから採る。表示名や
-    /// エントリ名のような**外から来た文字列を使わない**ため、`..\\..\\` のようなパス成分で
-    /// 一時ディレクトリの外へ書き出される余地が無い。
+    /// The name used when writing the actual remote item out to a temporary file (#1062) is also
+    /// taken from here. Because **no string from outside is used**, such as a display name or an
+    /// entry name, there is no room for a path component like `..\\..\\` to make it write outside
+    /// the temporary directory.
     pub fn extension(self) -> &'static str {
         match self {
             Self::Shell => "lnk",
@@ -104,47 +119,51 @@ impl LinkKind {
     }
 }
 
-/// パスの拡張子からリンクファイルの種類を判定する。リンクファイルでなければ `None`。
+/// Determines the kind of link file from the extension of the path. `None` if it is not a link file.
 pub fn link_kind_of_path(path: &Path) -> Option<LinkKind> {
     path.extension().and_then(LinkKind::from_extension)
 }
 
-/// 項目が参照先解決の対象となるリンクファイル（`.lnk` / `.url`）かを、**パスと表示名の両方**から
-/// 判定する（#1062）。
+/// Determines, from **both the path and the display name**, whether an item is a link file
+/// (`.lnk` / `.url`) subject to target resolution (#1062).
 ///
-/// 「開く」時に解決を挟むかを決める [`FileExecuteController`](crate::presentation) 側の判定と、
-/// 実際にどう読むかを決める [`ShortcutResolver`] 実装側の振り分けが、同じ拡張子集合を見るための
-/// 単一ソース。片方だけに拡張子を足すと、解決ジョブへ投げたのに `Unresolved` しか返らない
-/// （＝無駄な往復）か、逆に解決されないまま従来経路へ落ちる。ここで判定した [`LinkKind`] は
-/// そのまま解決側へ渡し、拡張子を見直させない。
+/// The single source so that the judgment on the [`FileExecuteController`](crate::presentation)
+/// side, which decides whether to insert resolution when "opening", and the sorting on the
+/// [`ShortcutResolver`] implementation side, which decides how to actually read it, look at the same
+/// set of extensions. If an extension were added to only one of them, either the resolve job would
+/// be launched and return only `Unresolved` (= a wasted round trip), or conversely it would fall to
+/// the previous route without being resolved. The [`LinkKind`] decided here is passed as is to the
+/// resolving side, which is not made to re-examine the extension.
 ///
-/// パスだけでは足りないのは、Google Drive / Box のようにパスが不透明 ID
-/// （`gdrive://<id>`）でファイル名を含まない FS があるため。項目の表示名は必ず実名なので、
-/// そちらを先に見てからパスへフォールバックする（プレビューの `logical_extension` と同じ順）。
+/// The path alone is not enough because some file systems, like Google Drive / Box, have an opaque
+/// ID as the path (`gdrive://<id>`) that does not contain the file name. The display name of an item
+/// is always the real name, so look at that first and then fall back to the path (the same order as
+/// `logical_extension` of the preview).
 pub fn link_kind(path: &Path, display_name: &str) -> Option<LinkKind> {
     link_kind_of_path(Path::new(display_name)).or_else(|| link_kind_of_path(path))
 }
 
-/// リンクファイル（`.lnk` / `.url`）の参照先解決バックエンド。背景ジョブ（Concurrent レーン）
-/// から呼ばれる。
+/// The backend that resolves the target of a link file (`.lnk` / `.url`). Called from a background
+/// job (Concurrent lane).
 ///
-/// 実装は COM（アパートメントスレッド）初期化済みのスレッドで動く前提でよい
-/// （ジョブ実行スレッドは `ComScope` で初期化済み）。
+/// The implementation may assume it runs on a thread where COM (apartment thread) is already
+/// initialized (the job execution thread is initialized by `ComScope`).
 pub trait ShortcutResolver: Send + Sync {
-    /// **ローカル物理パス**上のリンクファイルを解決する。シェル API へパスをそのまま渡せる
-    /// FS（ローカル／シェル名前空間／検索結果）専用。
+    /// Resolves a link file on a **local physical path**. Dedicated to file systems whose path can
+    /// be passed as is to the shell API (local / shell namespace / search results).
     fn resolve(&self, link_path: &Path) -> ShortcutTarget;
 
-    /// **シェルへパスを渡せない FS**（クラウド／WebDAV／FTP／SFTP／アーカイブ）上のリンク
-    /// ファイルを解決する（#1062）。
+    /// Resolves a link file on a **file system whose path cannot be passed to the shell**
+    /// (cloud / WebDAV / FTP / SFTP / archive) (#1062).
     ///
-    /// 実装は `fs.open_read()` で実体を読み、一時ファイルへ書き出してから
-    /// [`resolve`](Self::resolve) と同じ解釈にかける。読めない・大きすぎる場合は
-    /// [`ShortcutTarget::Unresolved`] を返し、呼び出し側が従来経路（クラウドならブラウザー）へ
-    /// フォールバックできるようにする。無反応にはしない。
+    /// The implementation reads the actual item with `fs.open_read()`, writes it out to a temporary
+    /// file, and then subjects it to the same interpretation as [`resolve`](Self::resolve). If it
+    /// cannot be read or is too large, it returns [`ShortcutTarget::Unresolved`] so that the caller
+    /// can fall back to the previous route (the browser for the cloud). It is not left unresponsive.
     ///
-    /// `kind` は投入側（`FileExecuteController`）が判定した種類をそのまま受け取る。ここで
-    /// 拡張子を見直すと、パスが不透明 ID の FS で判定が食い違う。
+    /// `kind` is received as is, the kind the submitting side (`FileExecuteController`) decided.
+    /// If the extension were re-examined here, the judgment would disagree on a file system whose
+    /// path is an opaque ID.
     fn resolve_remote(
         &self,
         fs: &dyn FileSystem,
@@ -157,7 +176,7 @@ pub trait ShortcutResolver: Send + Sync {
 mod tests {
     use super::*;
 
-    /// 解決対象の拡張子は大小を問わない。それ以外は素通しする。
+    /// The extension subject to resolution is case-insensitive. Anything else passes through.
     #[test]
     fn detects_link_files_case_insensitively() {
         let is_link = |p: &str| link_kind_of_path(Path::new(p)).is_some();
@@ -167,12 +186,13 @@ mod tests {
         assert!(is_link("C:\\A.Url"));
         assert!(!is_link("C:\\a.txt"));
         assert!(!is_link("C:\\a"));
-        // 拡張子ではなく名前に含むだけのものを拾わない。
+        // Do not pick up something that merely contains it in the name rather than as the extension.
         assert!(!is_link("C:\\url"));
         assert!(!is_link("C:\\a.url.txt"));
     }
 
-    /// 種類は `.lnk` / `.url` で分かれる。読み方が違うので混同すると必ず解決に失敗する。
+    /// The kind is split into `.lnk` / `.url`. They are read differently, so confusing them always
+    /// makes resolution fail.
     #[test]
     fn classifies_link_kind_by_extension() {
         assert_eq!(
@@ -188,8 +208,9 @@ mod tests {
         assert_eq!(LinkKind::Internet.extension(), "url");
     }
 
-    /// パスが不透明 ID の FS（Google Drive / Box）では**表示名**で判定する（#1062）。
-    /// パスだけを見ると `gdrive://<id>` に拡張子が無く、`.lnk` が素通りしてしまう。
+    /// On a file system whose path is an opaque ID (Google Drive / Box), the judgment uses the
+    /// **display name** (#1062). Looking at the path alone, `gdrive://<id>` has no extension, and a
+    /// `.lnk` would slip through.
     #[test]
     fn classifies_link_kind_by_display_name_for_opaque_paths() {
         assert_eq!(
@@ -201,7 +222,7 @@ mod tests {
             Some(LinkKind::Internet)
         );
         assert_eq!(link_kind(Path::new("gdrive://abc123"), "notes.txt"), None);
-        // 表示名に拡張子が無ければパスへフォールバックする。
+        // If the display name has no extension, fall back to the path.
         assert_eq!(
             link_kind(Path::new("C:\\a.lnk"), "a"),
             Some(LinkKind::Shell)

@@ -1,19 +1,25 @@
-//! ワイルドカードパターン（`*` / `?` / `[...]`）を正規表現へ変換する共通処理。
+//! Shared processing that converts a wildcard pattern (`*` / `?` / `[...]`) into a regular
+//! expression.
 //!
-//! 一括リネームの検索モード（#936）と即時フィルターのファイルマスク（#859）、検索語（#2217）が
-//! 共用し、ワイルドカードの読み方をアプリ全体で 1 つに保つ（同じ `img[0-9]?.txt` がリネームと
-//! フィルターで違う意味になると利用者が混乱するため）。
+//! Shared by the search mode of batch rename (#936), the file mask of the instant filter (#859) and
+//! the search term (#2217), keeping the way wildcards are read single across the whole app (because
+//! users would be confused if the same `img[0-9]?.txt` meant different things in rename and in the
+//! filter).
 
-/// ワイルドカードパターンを正規表現へ変換し、`(正規表現, ワイルドカードの個数)` を返す。
+/// Converts a wildcard pattern into a regular expression and returns `(regular expression, number
+/// of wildcards)`.
 ///
-/// - `*` → `(.*)`、`?` → `(.)`：置換側から位置参照できるようキャプチャにする。
-///   一致判定だけの用途（フィルター）はキャプチャを使わず個数も無視してよい。
-/// - `[...]` → 文字集合（非キャプチャ）。先頭の `!` / `^` は否定。閉じ `]` が無い場合と、
-///   中身が正規表現の文字集合として成立しない場合（`[9-0]` のような逆順レンジ）は
-///   `[` をリテラルとして扱う（利用者がエラーで詰まるより、素直に literal 検索にする）。
-/// - それ以外の文字は [`regex::escape`] でリテラル化する。
-/// - 全体を `^...$` でアンカーし、**対象文字列の全体一致**とする。部分一致にすると `*` が
-///   空文字にも一致して末尾に余分な置換が入る等、直感に反する結果になるため。
+/// - `*` → `(.*)`, `?` → `(.)`: made into captures so that the replacement side can refer to
+///   positions. A use that only judges a match (the filter) need not use the captures and may ignore
+///   the count.
+/// - `[...]` → a character class (non-capturing). A leading `!` / `^` negates. When there is no
+///   closing `]`, and when the content does not hold up as a regex character class (a reversed range
+///   such as `[9-0]`), the `[` is treated as a literal (rather than leaving the user stuck on an
+///   error, it falls back to a plain literal search).
+/// - Any other character is made literal with [`regex::escape`].
+/// - The whole is anchored with `^...$` to make it a **whole-string match against the target**. With
+///   a partial match, `*` would also match the empty string and add an extra replacement at the
+///   end, giving counterintuitive results.
 pub fn wildcard_to_regex(pattern: &str) -> (String, usize) {
     let mut out = String::from("^");
     let mut groups = 0usize;
@@ -51,17 +57,19 @@ pub fn wildcard_to_regex(pattern: &str) -> (String, usize) {
     (out, groups)
 }
 
-/// `chars[start]` が `[` のとき、対応する `]` までを正規表現の文字集合へ変換し、
-/// `(変換結果, 次に読む位置)` を返す。閉じられていない場合と、変換結果が正規表現として
-/// 成立しない場合は `None`（呼び出し側は `[` をリテラルへフォールバックする）。
+/// When `chars[start]` is `[`, converts everything up to the matching `]` into a regex character
+/// class and returns `(the converted result, the next position to read)`. `None` when it is not
+/// closed and when the converted result does not hold up as a regular expression (the caller falls
+/// back to treating `[` as a literal).
 ///
-/// 集合内では `*` / `?` はワイルドカードではなくその文字自身を意味する（glob 慣習）。
-/// `\` と `^` と `]` は正規表現側で意味を持つためエスケープする。
+/// Inside a class, `*` / `?` mean the characters themselves, not wildcards (the glob convention).
+/// `\`, `^` and `]` are escaped because they have meaning on the regex side.
 ///
-/// 中身は素通しなので `[9-0]` のような**逆順レンジ**は正規表現としてコンパイルに失敗する。
-/// ワイルドカードしか知らない利用者に `invalid character class range` のような正規表現の
-/// 内部用語を見せないため、ここで試験コンパイルして弾き、未閉じ `[` と同じリテラル扱いに
-/// 揃える。パターンは常に短くコンパイル自体は軽いので、入力ごとに実行して問題ない。
+/// The content passes straight through, so a **reversed range** such as `[9-0]` fails to compile as
+/// a regular expression. To avoid showing a user who knows only wildcards an internal regex term
+/// like `invalid character class range`, it is trial-compiled here and rejected, aligning it with
+/// the same literal treatment as an unclosed `[`. The pattern is always short and compiling itself
+/// is light, so running it for every input is fine.
 fn parse_char_class(chars: &[char], start: usize) -> Option<(String, usize)> {
     let mut i = start + 1;
     let mut negated = false;
@@ -70,7 +78,7 @@ fn parse_char_class(chars: &[char], start: usize) -> Option<(String, usize)> {
         i += 1;
     }
     let body_start = i;
-    // 先頭の `]` は文字として扱う（glob 慣習）。
+    // A leading `]` is treated as a character (the glob convention).
     if chars.get(i) == Some(&']') {
         i += 1;
     }
@@ -78,7 +86,7 @@ fn parse_char_class(chars: &[char], start: usize) -> Option<(String, usize)> {
         i += 1;
     }
     if i >= chars.len() {
-        return None; // 閉じていない
+        return None; // not closed
     }
     let mut class = String::from("[");
     if negated {
@@ -94,7 +102,7 @@ fn parse_char_class(chars: &[char], start: usize) -> Option<(String, usize)> {
         }
     }
     class.push(']');
-    // 文字集合単体でコンパイルできなければ、この `[` は集合として使えない。
+    // If the character class cannot be compiled on its own, this `[` cannot be used as a class.
     if regex::Regex::new(&class).is_err() {
         return None;
     }
@@ -105,7 +113,7 @@ fn parse_char_class(chars: &[char], start: usize) -> Option<(String, usize)> {
 mod tests {
     use super::*;
 
-    /// パターンを組み立てて `input` に一致するかを見る（キャプチャ個数は無視）。
+    /// Builds the pattern and checks whether it matches `input` (the number of captures is ignored).
     fn matches(pattern: &str, input: &str) -> bool {
         let (re, _) = wildcard_to_regex(pattern);
         regex::Regex::new(&re).unwrap().is_match(input)
@@ -164,7 +172,7 @@ mod tests {
         assert_eq!(wildcard_to_regex("plain").1, 0);
         assert_eq!(wildcard_to_regex("*_*").1, 2);
         assert_eq!(wildcard_to_regex("?*?").1, 3);
-        // 文字集合はキャプチャにしない。
+        // A character class is not made into a capture.
         assert_eq!(wildcard_to_regex("[0-9]*").1, 1);
     }
 }

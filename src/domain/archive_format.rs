@@ -1,48 +1,55 @@
-//! 作成できるアーカイブ形式（#866）。
+//! Archive formats that can be created (#866).
 //!
-//! 閲覧（`ArchiveProvider`）は形式ごとに独立したプロバイダーを持ち、「どの形式か」は
-//! 「どのプロバイダーが `supports()` を返したか」でしか表現されていない。作成側は
-//! 逆に、UI で選ばれた形式をジョブまで運ぶ必要があるため、ここで**形式そのものを表す型**
-//! を定義する。読み側の拡張子リストとは目的が違う（あちらは「開けるか」、こちらは
-//! 「書けるか」）ので統合しない。実際、閲覧できる `.rar` / `.iso` / `.lzh` などは
-//! 書き込み手段が無くここには載らない。
+//! Browsing (`ArchiveProvider`) has an independent provider per format, and "which format it is" is
+//! expressed only by "which provider returned `supports()`". The creation side, on the contrary,
+//! has to carry the format chosen in the UI to the job, so a **type that represents the format
+//! itself** is defined here. The purpose differs from the extension list on the reading side (that
+//! one is "can it be opened", this one is "can it be written"), so they are not unified. In fact,
+//! `.rar` / `.iso` / `.lzh` and the like, which can be browsed, have no means of being written and
+//! are not listed here.
 
 use crate::domain::error::AppError;
 use crate::domain::file_system::NameEquivalence;
 
-/// 形式の一覧・拡張子・表示ラベルを **1 か所** から生成する。
+/// Generates the list of formats, the extensions and the display labels from **one place**.
 ///
-/// `ALL` と `extension()` / `label()` を別々に書くと、形式を足したときに片方だけ更新して
-/// も型検査を通ってしまう（`ALL` は単なる配列リテラルなので網羅を強制できない）。マクロで
-/// 同じ定義から展開することで、ここに 1 行足せば一覧・拡張子・ラベル・それらを回す
-/// テストがすべて追随する。
+/// If `ALL` and `extension()` / `label()` were written separately, adding a format and updating
+/// only one of them would still pass type checking (`ALL` is a mere array literal, so
+/// exhaustiveness cannot be enforced). By expanding from the same definition with a macro, adding
+/// one line here makes the list, the extensions, the labels and the tests that iterate over them
+/// all follow.
 ///
-/// `| "別名"` を続けると**判定にだけ使う別名拡張子**になる（`.tar.gz` に対する `.tgz` など）。
-/// 作成時に付ける名前と形式コンボの表示は常に主拡張子（先頭）で、別名は
-/// [`from_file_name`](ArchiveFormat::from_file_name) の入力側だけに効く。
+/// Continuing with `| "alias"` makes an **alias extension used for detection only** (such as `.tgz`
+/// for `.tar.gz`). The name given at creation and the display of the format combo are always the
+/// primary extension (the first one), and an alias only takes effect on the input side of
+/// [`from_file_name`](ArchiveFormat::from_file_name).
 macro_rules! archive_formats {
     ($( $variant:ident => $ext:literal $(| $alias:literal)* , $label:literal );* $(;)?) => {
-        /// 圧縮コマンドで作成できるアーカイブ形式。
+        /// An archive format that the compress command can create.
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
         pub enum ArchiveFormat {
             $( #[doc = $label] $variant, )*
         }
 
         impl ArchiveFormat {
-            /// UI の選択肢および走査対象の全形式（宣言順）。
+            /// All formats, as the choices in the UI and the targets of iteration (in declaration
+            /// order).
             pub const ALL: &'static [ArchiveFormat] = &[ $( ArchiveFormat::$variant, )* ];
 
-            /// ファイル名に付ける拡張子（先頭の `.` は含まない。複合拡張子は `tar.gz` の形）。
+            /// The extension attached to the file name (without the leading `.`; a compound
+            /// extension has the form `tar.gz`).
             pub const fn extension(self) -> &'static str {
                 match self { $( ArchiveFormat::$variant => $ext, )* }
             }
 
-            /// この形式として受け付ける拡張子すべて。**先頭が主拡張子**で、以降は別名。
+            /// All extensions accepted as this format. **The first is the primary extension**, and
+            /// the rest are aliases.
             pub const fn extensions(self) -> &'static [&'static str] {
                 match self { $( ArchiveFormat::$variant => &[$ext $(, $alias)*], )* }
             }
 
-            /// 形式選択コンボボックスに出す表示名。形式名は固有名詞なので翻訳しない。
+            /// The display name shown in the format selection combo box. Format names are proper
+            /// nouns, so they are not translated.
             pub const fn label(self) -> &'static str {
                 match self { $( ArchiveFormat::$variant => $label, )* }
             }
@@ -50,9 +57,10 @@ macro_rules! archive_formats {
     };
 }
 
-// 別名は**閲覧側プロバイダーが引き受ける綴りだけ**を載せる（`tar_provider` の
-// `supported_extensions` と同じ集合）。片側にしか無い綴りを足すと「作れるのに開けない」
-// あるいはその逆が生まれる。`.tar.zst` に別名が無いのは閲覧側に `.tzst` が無いため。
+// List **only the spellings that the browsing-side provider accepts** as aliases (the same set as
+// `supported_extensions` of `tar_provider`). Adding a spelling that exists on only one side
+// produces "can be created but cannot be opened" or the reverse. `.tar.zst` has no alias because
+// the browsing side has no `.tzst`.
 archive_formats! {
     Zip    => "zip",               "ZIP (.zip)";
     SevenZ => "7z",                "7z (.7z)";
@@ -64,37 +72,43 @@ archive_formats! {
 }
 
 impl Default for ArchiveFormat {
-    /// 既定は ZIP（#866 以前の唯一の形式）。設定に前回値が無いときの初期選択でもある。
+    /// The default is ZIP (the only format before #866). It is also the initial selection when the
+    /// settings hold no previous value.
     fn default() -> Self {
         ArchiveFormat::Zip
     }
 }
 
 impl ArchiveFormat {
-    /// 設定ファイルへ保存する文字列。拡張子と同一にして、config を人が読んで分かるようにする。
+    /// The string saved to the settings file. It is made identical to the extension so that a
+    /// person reading the config can understand it.
     pub const fn config_key(self) -> &'static str {
         self.extension()
     }
 
-    /// 設定文字列から復元する。未知の値は `None`（呼び出し側が既定へフォールバックする）。
+    /// Restores from the settings string. An unknown value is `None` (the caller falls back to the
+    /// default).
     ///
-    /// 設定側が `Option<String>` で持つのは、未知の値で `AppConfig` 全体のデシリアライズが
-    /// 失敗して**設定がまるごと既定へ戻る**のを避けるため（`ConfigRepository::load` は
-    /// 変換失敗時に `AppConfig::default()` へ落ちる）。
+    /// The settings side holds it as an `Option<String>` to avoid an unknown value making the
+    /// deserialization of the whole `AppConfig` fail and **the settings reverting entirely to the
+    /// default** (`ConfigRepository::load` falls to `AppConfig::default()` on a conversion
+    /// failure).
     pub fn from_config_key(key: &str) -> Option<Self> {
         Self::ALL.iter().copied().find(|f| f.config_key() == key)
     }
 
-    /// ファイル名の拡張子から形式と、**実際に一致した拡張子**を返す。大文字小文字は区別しない。
+    /// Returns the format from the extension of the file name, together with **the extension that
+    /// actually matched**. Case is not distinguished.
     ///
-    /// `.tar.gz` と `.tar` のように一方が他方の接尾辞になる組み合わせがあるため、
-    /// **一致した中で最も長い拡張子**を採る。`foo.tar.gz` は `.tar` では終わらないので
-    /// 現在の一覧では実際には競合しないが、`.gz` 単体を将来足したときに黙って壊れないよう
-    /// 長さで決めておく。
+    /// There are combinations where one is a suffix of the other, like `.tar.gz` and `.tar`, so
+    /// **the longest extension among the matches** is taken. `foo.tar.gz` does not end with `.tar`,
+    /// so with the current list they do not actually conflict, but the decision is made by length so
+    /// that nothing breaks silently when `.gz` alone is added in the future.
     ///
-    /// 主拡張子ではなく一致した綴りを返すのは、`data.tgz` のような別名から
-    /// [`replace_extension`](Self::replace_extension) が剥がす長さを決めるため。主拡張子の
-    /// 長さ（`tar.gz` = 6）で切ると別名（`tgz` = 3）では名前本体まで削れる。
+    /// The matched spelling is returned instead of the primary extension so that
+    /// [`replace_extension`](Self::replace_extension) can decide the length to strip from an alias
+    /// such as `data.tgz`. Cutting by the length of the primary extension (`tar.gz` = 6) would eat
+    /// into the name body for an alias (`tgz` = 3).
     pub fn matched_extension(name: &str) -> Option<(Self, &'static str)> {
         let lower = name.to_lowercase();
         Self::ALL
@@ -103,45 +117,49 @@ impl ArchiveFormat {
             .flat_map(|f| f.extensions().iter().map(move |ext| (f, *ext)))
             .filter(|(_, ext)| {
                 let suffix = format!(".{ext}");
-                // 拡張子だけのファイル名（`.zip`）は「名前が空」なので形式とみなさない。
+                // A file name that is only an extension (`.zip`) has "an empty name", so it is not
+                // regarded as a format.
                 lower.len() > suffix.len() && lower.ends_with(&suffix)
             })
             .max_by_key(|(_, ext)| ext.len())
     }
 
-    /// ファイル名の拡張子から形式を判定する。大文字小文字は区別しない。
+    /// Determines the format from the extension of the file name. Case is not distinguished.
     pub fn from_file_name(name: &str) -> Option<Self> {
         Self::matched_extension(name).map(|(format, _)| format)
     }
 
-    /// 圧縮ダイアログの確定時に、実際に使う形式を決める（#866）。
+    /// Decides the format actually used when the compress dialog is confirmed (#866).
     ///
-    /// 入力された名前の拡張子が既知の作成可能形式なら**そちらを優先**する。コンボを触らずに
-    /// 名前欄へ直接 `backup.7z` と打つ操作を素直に通すため。名前が形式を名乗っていないとき
-    /// （`backup.old` / 拡張子なし）だけコンボの選択を使う。
+    /// If the extension of the entered name is a known creatable format, **it takes precedence**.
+    /// This is to let the operation of typing `backup.7z` straight into the name field, without
+    /// touching the combo, go through naturally. The combo selection is used only when the name
+    /// does not claim a format (`backup.old` / no extension).
     ///
-    /// コンボを変えると名前欄の拡張子も追従するので、通常はこの 2 つが食い違わない。
-    /// 食い違うのは手入力したときだけで、そのときはユーザーが最後に書いた拡張子が意図に近い。
+    /// Changing the combo makes the extension in the name field follow, so normally the two do not
+    /// disagree. They disagree only when typed by hand, and then the extension the user wrote last
+    /// is closer to the intent.
     pub fn resolve_for_name(name: &str, chosen: ArchiveFormat) -> ArchiveFormat {
         Self::from_file_name(name).unwrap_or(chosen)
     }
 
-    /// この形式で選べる圧縮レベル（#1454）。**強い順ではなく弱い順**（`ALL` の宣言順）で、
-    /// UI のドロップダウンはこの並びをそのまま出す。空を返す形式ではレベルを選べない。
+    /// The compression levels selectable with this format (#1454). In **weakest-first order, not
+    /// strongest-first** (the declaration order of `ALL`), and the dropdown of the UI shows this
+    /// order as is. For a format that returns empty, the level cannot be chosen.
     ///
-    /// ワイルドカードを使わない網羅 `match` にしてあるので、形式を 1 つ足すとここで必ず
-    /// 「どのレベルを出すか」の判断を迫られる。
+    /// It is an exhaustive `match` without a wildcard, so adding one format necessarily forces a
+    /// decision here about "which levels to offer".
     ///
-    /// 3 通りに分かれる理由は形式ごとの事情そのものである。
+    /// The reason it splits three ways is the circumstances of each format themselves.
     ///
-    /// - **ZIP / 7z は 6 段階**。無圧縮を「格納」（ZIP は `Stored`、7z は `COPY`）として
-    ///   本当に表現できる。
-    /// - **tar + 圧縮の 4 形式は無圧縮を除いた 5 段階**。ここでの「無圧縮」は
-    ///   *tar をそのまま置く*ことに他ならず、それは **TAR 形式を選ぶこと**で得られる。
-    ///   同じことを 2 通りに書けるようにすると、`.tar.gz` という名前の中身が tar と
-    ///   区別できない書庫を作れてしまう。
-    /// - **TAR は空**。器だけで圧縮を持たないので、レベルという概念が無い（UI では欄ごと
-    ///   無効化する）。
+    /// - **ZIP / 7z have 6 levels.** No compression can be genuinely expressed as "store" (`Stored`
+    ///   for ZIP, `COPY` for 7z).
+    /// - **The 4 tar + compression formats have 5 levels, excluding no compression.** "No
+    ///   compression" here is nothing other than *placing the tar as is*, and that is obtained by
+    ///   **choosing the TAR format**. If the same thing could be written in two ways, an archive
+    ///   named `.tar.gz` whose contents cannot be distinguished from a tar could be created.
+    /// - **TAR is empty.** It is only a container and has no compression, so the concept of a level
+    ///   does not exist (the UI disables the whole field).
     pub const fn compression_levels(self) -> &'static [CompressionLevel] {
         match self {
             ArchiveFormat::Zip | ArchiveFormat::SevenZ => CompressionLevel::ALL,
@@ -153,17 +171,18 @@ impl ArchiveFormat {
         }
     }
 
-    /// この形式で `level` をそのまま選べるか（[`compression_levels`](Self::compression_levels)
-    /// に含まれるか）。
+    /// Whether `level` can be chosen as is with this format (whether it is contained in
+    /// [`compression_levels`](Self::compression_levels)).
     pub fn offers_level(self, level: CompressionLevel) -> bool {
         self.compression_levels().contains(&level)
     }
 
-    /// この形式で選べるレベルのうち `level` に最も近いもの。選べるレベルが無い形式では `None`。
+    /// The level closest to `level` among the levels selectable with this format. `None` for a
+    /// format with no selectable level.
     ///
-    /// 形式を変えたときに、それまで選んでいたレベルを**できるだけ保つ**ために使う
-    /// （`.zip` で「無圧縮」を選んでから `.tar.gz` へ切り替えたら「最速」になる）。
-    /// 距離は宣言順（弱い順）の添字差で測る。
+    /// Used to **keep the previously chosen level as far as possible** when the format is changed
+    /// (choosing "no compression" with `.zip` and then switching to `.tar.gz` gives "fastest"). The
+    /// distance is measured by the difference of indices in declaration order (weakest first).
     pub fn nearest_level(self, level: CompressionLevel) -> Option<CompressionLevel> {
         let target = level.order();
         self.compression_levels()
@@ -172,20 +191,21 @@ impl ArchiveFormat {
             .min_by_key(|candidate| candidate.order().abs_diff(target))
     }
 
-    /// この形式でパスワード付きの書庫を**作成**できるか（#1650）。
+    /// Whether a password-protected archive can be **created** with this format (#1650).
     ///
-    /// ワイルドカードを使わない網羅 `match` にしてあるので、形式を 1 つ足すと
-    /// ここで必ず可否の判断を迫られる。`true` を返す形式は
-    /// [`compress_items`](crate::domain::file_system::CompressibleFileSystem::compress_items)
-    /// が実際に暗号化して書ける形式と一致していなければならない
-    /// （UI はこの述語だけを見てパスワード欄の可否を決めるため、片方だけ増えると
-    /// 「入力できるのに平文で書かれる」か「対応しているのに入力できない」になる）。
+    /// It is an exhaustive `match` without a wildcard, so adding one format necessarily forces a
+    /// decision on availability here. The formats that return `true` must match the formats that
+    /// [`compress_items`](crate::domain::file_system::CompressibleFileSystem::compress_items) can
+    /// actually encrypt and write (the UI decides the availability of the password field from this
+    /// predicate alone, so if only one side grows it becomes "can be entered but is written in
+    /// plain text" or "supported but cannot be entered").
     ///
-    /// tar 系が `false` なのは実装の都合ではなく**形式そのものに暗号化が無い**ため。
-    /// tar は書庫の器で、`.gz` / `.bz2` / `.xz` / `.zst` はいずれも圧縮のみを担う。
+    /// The tar family is `false` not because of implementation convenience but because **the format
+    /// itself has no encryption**. tar is a container of archives, and `.gz` / `.bz2` / `.xz` /
+    /// `.zst` all handle compression only.
     pub const fn supports_password(self) -> bool {
         match self {
-            // ZIP は AES-256、7z は AES-256（いずれも各クレートが持つ機能）。
+            // ZIP is AES-256, and 7z is AES-256 (both are features of their respective crates).
             ArchiveFormat::Zip | ArchiveFormat::SevenZ => true,
             ArchiveFormat::Tar
             | ArchiveFormat::TarGz
@@ -195,14 +215,16 @@ impl ArchiveFormat {
         }
     }
 
-    /// `name` の拡張子を `self` のものへ置き換える。
+    /// Replaces the extension of `name` with that of `self`.
     ///
-    /// 既知の作成可能形式の拡張子で終わっているときだけ剥がし、それ以外は末尾へ足す。
-    /// `report.2026` のような「拡張子に見えるが形式ではない」末尾を削らないための規則で、
-    /// 形式コンボの選択変更で名前欄を書き換えるときに使う。
+    /// It strips only when the name ends with the extension of a known creatable format, and
+    /// otherwise appends to the end. This is a rule so as not to cut a tail that "looks like an
+    /// extension but is not a format", such as `report.2026`, and is used when the name field is
+    /// rewritten by a change of the format combo selection.
     ///
-    /// 剥がす長さは**一致した綴り**から決める。別名（`data.tgz`）を主拡張子の長さで切ると
-    /// 名前本体まで削れる。付け直すのは常に主拡張子なので `data.tgz` → `data.tar.gz`。
+    /// The length to strip is decided from **the matched spelling**. Cutting an alias (`data.tgz`)
+    /// by the length of the primary extension would eat into the name body. What is reattached is
+    /// always the primary extension, so `data.tgz` → `data.tar.gz`.
     pub fn replace_extension(self, name: &str) -> String {
         let stem = match Self::matched_extension(name) {
             Some((_, matched)) => &name[..name.len() - matched.len() - 1],
@@ -212,35 +234,41 @@ impl ArchiveFormat {
     }
 }
 
-/// 圧縮レベルの一覧・設定キー・ラベルのキーを **1 か所** から生成する（#1454）。
+/// Generates the list of compression levels, the settings keys and the label keys from **one
+/// place** (#1454).
 ///
-/// 理由は `archive_formats!` と同じ——`ALL` を別に書くと、レベルを足したときに片方だけ
-/// 更新しても型検査を通ってしまう。並びは**弱い順**（先頭が無圧縮、末尾が最高圧縮）で、
-/// [`CompressionLevel::order`] と「近いレベル」の計算がこの順序に依存する。
+/// The reason is the same as `archive_formats!` — if `ALL` were written separately, adding a level
+/// and updating only one of them would still pass type checking. The order is **weakest first**
+/// (the first is no compression, the last is the highest compression), and [`CompressionLevel::order`]
+/// and the computation of the "nearest level" depend on this order.
 macro_rules! compression_levels {
     ($( $variant:ident => $key:literal, $label_key:literal );* $(;)?) => {
-        /// 圧縮の強さ（#1454）。**どの形式でも同じ 6 段階**で、実際の数値への読み替えは
-        /// 書き出し側（`infrastructure::local_filesystem::archive`）が形式ごとに行う。
+        /// The strength of compression (#1454). **The same 6 levels for every format**, and the
+        /// translation into actual numbers is done per format by the writing side
+        /// (`infrastructure::local_filesystem::archive`).
         ///
-        /// クレートごとの生の数値（gzip の 0-9・zstd の 1-22 …）をそのまま運ばないのは、
-        /// 範囲も既定値も形式ごとにばらばらで、UI から運ぶ 1 つの値としては意味が定まらない
-        /// ため。段階だけを運び、読み替えを 1 か所に集める。
+        /// The raw numbers of each crate (0-9 for gzip, 1-22 for zstd, …) are not carried as is
+        /// because both the range and the default differ for each format, and the meaning of a
+        /// single value carried from the UI would not be settled. Only the level is carried, and
+        /// the translation is gathered in one place.
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
         pub enum CompressionLevel {
             $( #[doc = $label_key] $variant, )*
         }
 
         impl CompressionLevel {
-            /// 全レベル（**弱い順**）。UI のドロップダウンもこの順で並べる。
+            /// All levels (**weakest first**). The dropdown of the UI is also listed in this order.
             pub const ALL: &'static [CompressionLevel] = &[ $( CompressionLevel::$variant, )* ];
 
-            /// 設定ファイルへ保存する文字列。
+            /// The string saved to the settings file.
             pub const fn config_key(self) -> &'static str {
                 match self { $( CompressionLevel::$variant => $key, )* }
             }
 
-            /// 表示名の i18n キー。形式名（[`ArchiveFormat::label`]）と違い固有名詞ではないので
-            /// 翻訳する。解決は表示側（`i18n::tr`）が行い、ここではキーだけを返す。
+            /// The i18n key of the display name. Unlike the format name
+            /// ([`ArchiveFormat::label`]) it is not a proper noun, so it is translated. The
+            /// resolution is done by the display side (`i18n::tr`), and only the key is returned
+            /// here.
             pub const fn label_key(self) -> &'static str {
                 match self { $( CompressionLevel::$variant => $label_key, )* }
             }
@@ -258,18 +286,20 @@ compression_levels! {
 }
 
 impl Default for CompressionLevel {
-    /// 既定は「標準」。#1454 以前は各クレートの既定に任せていたので、その位置に最も近い。
+    /// The default is "normal". Before #1454 it was left to the default of each crate, so this is
+    /// the closest to that position.
     fn default() -> Self {
         CompressionLevel::Normal
     }
 }
 
 impl CompressionLevel {
-    /// 無圧縮を除いた全レベル。tar + 圧縮の形式が出す選択肢
-    /// （[`ArchiveFormat::compression_levels`] を参照）。
+    /// All levels excluding no compression. The choices offered by the tar + compression formats
+    /// (see [`ArchiveFormat::compression_levels`]).
     ///
-    /// `ALL` から導かず並べ直しているのは const で絞り込めないため。取り残されないよう
-    /// 「`ALL` から `Store` を除いたものと一致する」ことをテストで縛ってある。
+    /// It is listed again instead of being derived from `ALL` because it cannot be narrowed down in
+    /// a const context. To keep it from being left behind, a test binds that it "matches `ALL` minus
+    /// `Store`".
     pub const WITHOUT_STORE: &'static [CompressionLevel] = &[
         CompressionLevel::Fastest,
         CompressionLevel::Fast,
@@ -278,55 +308,62 @@ impl CompressionLevel {
         CompressionLevel::Best,
     ];
 
-    /// 設定文字列から復元する。未知の値は `None`（呼び出し側が既定へフォールバックする）。
-    /// 文字列で持つ理由は [`ArchiveFormat::from_config_key`] と同じ。
+    /// Restores from the settings string. An unknown value is `None` (the caller falls back to the
+    /// default). The reason for holding it as a string is the same as
+    /// [`ArchiveFormat::from_config_key`].
     pub fn from_config_key(key: &str) -> Option<Self> {
         Self::ALL.iter().copied().find(|l| l.config_key() == key)
     }
 
-    /// 弱い順の位置。0 が無圧縮で、大きいほど強い。段階どうしの距離を測るのに使う。
+    /// The position in weakest-first order. 0 is no compression, and the larger, the stronger. Used
+    /// to measure the distance between levels.
     pub fn order(self) -> usize {
         Self::ALL
             .iter()
             .position(|l| *l == self)
-            .expect("CompressionLevel::ALL は全バリアントを含む（マクロが生成している）")
+            .expect("CompressionLevel::ALL contains every variant (the macro generates it)")
     }
 }
 
-/// 書庫を 1 つ作るときの指定をまとめたもの（#866 の形式 + #1650 のパスワード
-/// + #1454 の圧縮レベル）。
+/// The specification gathered for creating one archive (the format of #866 + the password of #1650
+/// + the compression level of #1454).
 ///
-/// 形式だけを引数で運んでいたのを束ねたのは、圧縮ダイアログへ載る指定が増えるため。増える
-/// たびに
-/// [`compress_items`](crate::domain::file_system::CompressibleFileSystem::compress_items) の
-/// 引数を足すと、UI からジョブまでの 5 層すべての呼び出しを書き換えることになる
-/// （#1454 の圧縮レベルは実際にここへ足すだけで済んだ）。
+/// The format that used to be carried alone as an argument was bundled because the specifications
+/// placed on the compress dialog grow. Adding an argument to
+/// [`compress_items`](crate::domain::file_system::CompressibleFileSystem::compress_items) every
+/// time they grow would mean rewriting the calls of all 5 layers from the UI to the job (the
+/// compression level of #1454 actually needed only an addition here).
 ///
-/// **不正な組み合わせを作れないようにしてある。** パスワードは
-/// [`ArchiveFormat::supports_password`] が真の形式にしか付けられず、[`new`](Self::new) が
-/// 唯一の作り方（`password` は非公開）。「検査を通す」ではなく「検査を通ったものしか
-/// 存在しない」形にしないと、検査を呼び忘れた経路が黙って平文の書庫を書く。
+/// **It is made so that an invalid combination cannot be built.** A password can be attached only
+/// to a format for which [`ArchiveFormat::supports_password`] is true, and [`new`](Self::new) is
+/// the only way to build one (`password` is private). Unless it takes the form "only what passed
+/// the check exists" rather than "run it through the check", a route that forgot to call the check
+/// silently writes a plain-text archive.
 ///
-/// [`Debug`] は実装しない（鍵がログへ落ちる経路を作らないため。#1397 と同じ規約）。
+/// [`Debug`] is not implemented (so as not to create a route by which the key falls into logs; the
+/// same convention as #1397).
 #[derive(Clone)]
 pub struct CompressOptions {
     format: ArchiveFormat,
-    /// 書庫全体に掛ける鍵。`None` は暗号化しない。**空文字は `None` へ正規化される**
-    /// ——ダイアログのパスワード欄は既定で空なので、空を「長さ 0 の鍵」と解釈すると
-    /// 何も入力しなかった利用者の書庫が暗号化されてしまう。
+    /// The key applied to the whole archive. `None` means no encryption. **An empty string is
+    /// normalized to `None`** — the password field of the dialog is empty by default, so
+    /// interpreting empty as "a key of length 0" would encrypt the archive of a user who entered
+    /// nothing.
     password: Option<String>,
-    /// 圧縮の強さ（#1454）。**形式が選択肢として出さないレベルもここへ入りうる**——
-    /// 名前欄へ直接打った拡張子は形式コンボより優先される（[`ArchiveFormat::resolve_for_name`]）
-    /// ので、`.zip` で「無圧縮」を選んでから名前を `backup.tar.bz2` に打ち替える経路が残る。
-    /// 鍵（[`ArchiveFormat::supports_password`]）と違って**この食い違いに実害が無い**
-    /// ——利用者の期待より強く圧縮されるだけで、意図しない平文の書庫のような事故にならない
-    /// ——ので、拒否せず書き出し側が形式ごとに読み替える（そこは全レベルを網羅した `match`）。
+    /// The strength of compression (#1454). **A level that the format does not offer as a choice
+    /// can also get in here** — an extension typed directly into the name field takes precedence
+    /// over the format combo ([`ArchiveFormat::resolve_for_name`]), so the route remains of
+    /// choosing "no compression" with `.zip` and then retyping the name to `backup.tar.bz2`.
+    /// Unlike the key ([`ArchiveFormat::supports_password`]), **this mismatch does no real harm**
+    /// — the result is merely compressed more strongly than the user expected, and it does not
+    /// become an accident like an unintended plain-text archive — so it is not rejected, and the
+    /// writing side translates it per format (that is a `match` covering all levels).
     level: CompressionLevel,
 }
 
 impl CompressOptions {
-    /// 形式・鍵・圧縮レベルから作る。鍵に対応しない形式へ鍵を渡すと
-    /// [`AppError::ArchivePasswordUnsupportedFormat`] で失敗する。
+    /// Builds from the format, the key and the compression level. Passing a key to a format that
+    /// does not support keys fails with [`AppError::ArchivePasswordUnsupportedFormat`].
     pub fn new(
         format: ArchiveFormat,
         password: Option<String>,
@@ -345,7 +382,8 @@ impl CompressOptions {
         })
     }
 
-    /// 鍵なし・標準レベルで作る。形式だけを指定していた #866 当時と同じ指定。
+    /// Builds with no key and the normal level. The same specification as in the days of #866, when
+    /// only the format was specified.
     pub const fn plain(format: ArchiveFormat) -> Self {
         Self {
             format,
@@ -358,48 +396,56 @@ impl CompressOptions {
         self.format
     }
 
-    /// 圧縮の強さ。形式ごとの数値への読み替えは書き出し側が行う。
+    /// The strength of compression. The translation into numbers per format is done by the writing
+    /// side.
     pub const fn level(&self) -> CompressionLevel {
         self.level
     }
 
-    /// 書庫へ掛ける鍵。`None` なら暗号化しない。
+    /// The key applied to the archive. `None` means no encryption.
     pub fn password(&self) -> Option<&str> {
         self.password.as_deref()
     }
 }
 
-/// 書庫を 1 つ展開するときの指定をまとめたもの（#1364）。
+/// The specification gathered for extracting one archive (#1364).
 ///
-/// [`CompressOptions`] と対になる器で、束ねる理由も同じ——展開ダイアログへ載る指定が増える
-/// たびに [`extract_items`](crate::domain::file_system::CompressibleFileSystem::extract_items)
-/// の引数を足すと、UI からジョブまでの層すべての呼び出しを書き換えることになる。
+/// A container paired with [`CompressOptions`], bundled for the same reason — adding an argument to
+/// [`extract_items`](crate::domain::file_system::CompressibleFileSystem::extract_items) every time
+/// the specifications placed on the extract dialog grow would mean rewriting the calls of all
+/// layers from the UI to the job.
 ///
-/// 作成側と違って**不正な組み合わせが無い**ので、素の [`Default`] と公開フィールドで足りる。
+/// Unlike the creation side, there is **no invalid combination**, so a plain [`Default`] and public
+/// fields are enough.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ExtractOptions {
-    /// 書庫の中身が単一のフォルダーだけなら、その 1 階層を剥がして展開先直下へ広げる（#1364）。
+    /// If the archive's contents are only a single folder, strip that one level and spread the
+    /// contents directly under the extraction destination (#1364).
     ///
-    /// 偽なら書庫が持つ名前をそのまま使う（従来の挙動）。**どの書庫で剥がせるかの判定は展開側**
-    /// が持つ——ここは利用者の意思だけを運ぶ。
+    /// When false, the names the archive holds are used as they are (the previous behavior). **The
+    /// judgment of which archives can be stripped belongs to the extraction side** — this only
+    /// carries the user's intent.
     pub skip_single_root: bool,
 }
 
-/// 圧縮の既定アーカイブ名を決める（#866 / PR#1273 レビュー P1）。
+/// Decides the default archive name for compression (#866 / PR#1273 review P1).
 ///
-/// 基本は `<base_stem>.<形式の拡張子>` だが、それが**選択項目のいずれかと同名になる**ときは
-/// 拡張子の手前へ `~1` を挟んで避ける。
+/// Basically it is `<base_stem>.<extension of the format>`, but when that **has the same name as
+/// any of the selected items**, it is avoided by inserting `~1` before the extension.
 ///
-/// 避けないと実害が出る: `backup.7z` を選んだ状態で 7z を選ぶと既定名がその `backup.7z` 自身に
-/// なる。書き出し側は走査より先に `File::create(dest)` で宛先を truncate するため、**そのまま
-/// 確定すると入力書庫が空になってから読まれる**（＝中身が消える）。既定値のまま Enter を押す
-/// のが最も自然な操作なので、既定値の側で衝突しないようにする。
+/// There is real harm if it is not avoided: when 7z is chosen with `backup.7z` selected, the
+/// default name becomes that very `backup.7z`. The writing side truncates the destination with
+/// `File::create(dest)` before scanning, so **if it is confirmed as is, the input archive is read
+/// after it has become empty** (= the contents vanish). Pressing Enter with the default value is
+/// the most natural operation, so collisions are avoided on the side of the default value.
 ///
-/// 連番は**衝突しなくなるまで進める**。`backup.7z` と `backup~1.7z` を同時に選んでいると
-/// `~1` も別の入力そのものになり、既定値のまま Enter が毎回拒否される（PR#1273 レビュー P2）。
+/// The sequence number is **advanced until it no longer collides**. If `backup.7z` and
+/// `backup~1.7z` are selected at the same time, `~1` also becomes another input itself, and Enter
+/// with the default value would be rejected every time (PR#1273 review P2).
 ///
-/// これは「うっかり」を減らすだけで、保証は呼び出し側の宛先チェックが担う（手入力で同名を
-/// 打つ経路が残るため）。`~N` は複製（`resolve_duplicate_name`）と同じ表記に揃えている。
+/// This only reduces "carelessness", and the guarantee is borne by the caller's destination check
+/// (because the route of typing the same name by hand remains). `~N` is aligned with the same
+/// notation as duplication (`resolve_duplicate_name`).
 pub fn default_archive_name(
     base_stem: &str,
     format: ArchiveFormat,
@@ -418,34 +464,38 @@ pub fn default_archive_name(
         return plain;
     }
 
-    // 鳩の巣原理: 候補を選択件数 + 1 個ぶん試せば、必ず 1 つは空いている
-    // （選択項目は高々 `selected_names.len()` 個しか塞げない）。`unwrap_or` は到達しない。
+    // Pigeonhole principle: if as many candidates as the selection count + 1 are tried, one is
+    // always free (the selected items can block at most `selected_names.len()` of them). The
+    // `unwrap_or` is never reached.
     (1..=selected_names.len() + 1)
         .map(|n| format!("{base_stem}~{n}.{ext}"))
         .find(|candidate| !collides(candidate))
         .unwrap_or(plain)
 }
 
-/// 個別圧縮モードで、選択項目それぞれに与えるアーカイブ名を決める（#1478）。
+/// Decides the archive name given to each selected item in separate compression mode (#1478).
 ///
-/// 1 項目 = 1 書庫にするとき、名前は各項目名から拡張子を除いた部分で作る
-/// （`report.txt` → `report.zip`、フォルダー `sub` → `sub.zip`）。基底の組み立て方は、
-/// 既定名（[`default_archive_name`]）が先頭項目に対して行うのと同じ規則である。
+/// When making 1 item = 1 archive, the name is built from each item's name without the extension
+/// (`report.txt` → `report.zip`, folder `sub` → `sub.zip`). The way the base is assembled follows
+/// the same rule that the default name ([`default_archive_name`]) applies to the first item.
 ///
-/// **避ける相手は選択項目だけでは足りない。** ここで作る名前どうしも衝突しうる——`a.zip` と
-/// `a.txt` を選んで ZIP で個別に固めると、素朴に組めば両方が `a~1.zip` になり、後の書き出しが
-/// 先に作った書庫を truncate して消す（宛先＝入力と同じ事故が、選択項目ではなく**このモードが
-/// 自分で作った出力**との間で起きる形）。決めた名前をそのまま次の呼び出しの「塞がっている
-/// 名前」へ畳み込み、全体で一意にする。
+/// **The things to avoid are not only the selected items.** The names built here can collide with
+/// each other too — if `a.zip` and `a.txt` are selected and compressed separately to ZIP, building
+/// naively makes both `a~1.zip`, and the later write truncates and erases the archive created
+/// earlier (the same accident as destination = input, occurring not with a selected item but with
+/// **the output this mode created itself**). The decided name is folded as is into the "blocked
+/// names" of the next call, making them unique overall.
 ///
-/// 戻り値は入力と同じ順序・同じ長さ。実在するかどうかは見ない——同名のファイルが既にある
-/// 場合の扱いは単一モードと同じくジョブ側の責任である。
+/// The return value has the same order and the same length as the input. Whether they exist is not
+/// looked at — how to handle a file with the same name that already exists is the job side's
+/// responsibility, as in single mode.
 pub fn separate_archive_names(
     item_names: &[String],
     format: ArchiveFormat,
     case: NameEquivalence,
 ) -> Vec<String> {
-    // 選択項目に加えて、**ここまでに決めた出力名**も塞がっている扱いにする。
+    // In addition to the selected items, **the output names decided so far** are also treated as
+    // blocked.
     let mut taken: Vec<String> = item_names.to_vec();
     let mut names = Vec::with_capacity(item_names.len());
     for item in item_names {
@@ -471,29 +521,34 @@ mod tests {
                 assert_ne!(
                     a.extension(),
                     b.extension(),
-                    "{a:?} と {b:?} の拡張子が重複"
+                    "the extensions of {a:?} and {b:?} are duplicated"
                 );
-                assert_ne!(a.label(), b.label(), "{a:?} と {b:?} のラベルが重複");
+                assert_ne!(
+                    a.label(),
+                    b.label(),
+                    "the labels of {a:?} and {b:?} are duplicated"
+                );
                 for ext in a.extensions() {
                     assert!(
                         !b.extensions().contains(ext),
-                        "{a:?} と {b:?} が拡張子 {ext} を取り合う（別名を含めて一意でないと \
-                         from_file_name の判定が宣言順に依存する）"
+                        "{a:?} and {b:?} compete for the extension {ext} (unless they are unique \
+                         including aliases, the judgment of from_file_name depends on declaration \
+                         order)"
                     );
                 }
             }
         }
     }
 
-    /// 主拡張子は必ず `extensions()` の先頭。別名を足したときにここが入れ替わると、
-    /// 作成時に付く名前が黙って別名側になる。
+    /// The primary extension is always the first of `extensions()`. If it were swapped here when
+    /// an alias is added, the name given at creation would silently become the alias side.
     #[test]
     fn extensions_start_with_the_primary_extension() {
         for f in ArchiveFormat::ALL {
             assert_eq!(
                 f.extensions().first().copied(),
                 Some(f.extension()),
-                "{f:?}: extensions() の先頭が主拡張子でない"
+                "{f:?}: the first of extensions() is not the primary extension"
             );
         }
     }
@@ -503,7 +558,7 @@ mod tests {
         for f in ArchiveFormat::ALL {
             assert!(
                 !f.extension().starts_with('.'),
-                "{f:?}: 拡張子は先頭の `.` を含まない規約"
+                "{f:?}: the convention is that an extension does not include the leading `.`"
             );
         }
     }
@@ -514,7 +569,7 @@ mod tests {
             assert_eq!(
                 ArchiveFormat::from_config_key(f.config_key()),
                 Some(*f),
-                "{f:?}: config_key の往復に失敗"
+                "{f:?}: the round trip of config_key failed"
             );
         }
     }
@@ -523,7 +578,11 @@ mod tests {
     fn unknown_config_key_falls_back_to_none() {
         assert_eq!(ArchiveFormat::from_config_key("rar"), None);
         assert_eq!(ArchiveFormat::from_config_key(""), None);
-        assert_eq!(ArchiveFormat::from_config_key("ZIP"), None, "大文字は別値");
+        assert_eq!(
+            ArchiveFormat::from_config_key("ZIP"),
+            None,
+            "uppercase is a different value"
+        );
     }
 
     #[test]
@@ -533,17 +592,18 @@ mod tests {
             assert_eq!(
                 ArchiveFormat::from_file_name(&name),
                 Some(*f),
-                "{name}: 形式を判定できない"
+                "{name}: the format cannot be determined"
             );
             assert_eq!(
                 ArchiveFormat::from_file_name(&name.to_uppercase()),
                 Some(*f),
-                "{name}: 大文字でも同じ形式になるべき"
+                "{name}: the same format should result in uppercase too"
             );
         }
     }
 
-    /// 別名拡張子（`.tgz` など）も同じ形式として判定される。宣言に別名を足せば自動で広がる。
+    /// Alias extensions (such as `.tgz`) are also determined as the same format. It spreads
+    /// automatically when an alias is added to the declaration.
     #[test]
     fn from_file_name_detects_alias_extensions() {
         let mut checked = 0;
@@ -553,24 +613,25 @@ mod tests {
                 assert_eq!(
                     ArchiveFormat::from_file_name(&name),
                     Some(*f),
-                    "{name}: 別名から形式を判定できない"
+                    "{name}: the format cannot be determined from the alias"
                 );
                 assert_eq!(
                     ArchiveFormat::from_file_name(&name.to_uppercase()),
                     Some(*f),
-                    "{name}: 別名でも大文字小文字は区別しない"
+                    "{name}: case is not distinguished for an alias either"
                 );
                 checked += 1;
             }
         }
         assert!(
             checked > 0,
-            "別名を持つ形式が 1 つも無い（この検査が空回りする）"
+            "no format has an alias (this check would be vacuous)"
         );
     }
 
-    /// 別名で終わる名前は、剥がす長さを**一致した綴り**から決める。主拡張子の長さで切ると
-    /// `data.tgz`（別名 3 文字）から 6 文字削って名前本体を壊す。
+    /// For a name ending with an alias, the length to strip is decided from **the matched
+    /// spelling**. Cutting by the length of the primary extension would strip 6 characters from
+    /// `data.tgz` (3-character alias) and destroy the name body.
     #[test]
     fn replace_extension_strips_the_matched_alias_not_the_primary() {
         for f in ArchiveFormat::ALL {
@@ -579,12 +640,12 @@ mod tests {
                 assert_eq!(
                     f.replace_extension(&name),
                     format!("data.{}", f.extension()),
-                    "{name}: 別名から主拡張子へ正規化されるべき"
+                    "{name}: should be normalized from the alias to the primary extension"
                 );
                 assert_eq!(
                     ArchiveFormat::Zip.replace_extension(&name),
                     "data.zip",
-                    "{name}: 別名を剥がして別形式の拡張子を付けるべき"
+                    "{name}: should strip the alias and attach the extension of another format"
                 );
             }
         }
@@ -592,7 +653,7 @@ mod tests {
 
     #[test]
     fn from_file_name_prefers_the_longest_extension() {
-        // `.tar.gz` を `.tar` や（将来足しうる）`.gz` に取られない。
+        // `.tar.gz` is not taken by `.tar` or by `.gz` (which may be added in the future).
         assert_eq!(
             ArchiveFormat::from_file_name("backup.tar.gz"),
             Some(ArchiveFormat::TarGz)
@@ -607,9 +668,9 @@ mod tests {
     fn from_file_name_rejects_non_archive_names() {
         assert_eq!(ArchiveFormat::from_file_name("readme.txt"), None);
         assert_eq!(ArchiveFormat::from_file_name("archive"), None);
-        // 拡張子だけの名前は「名前が空」なので形式扱いしない。
+        // A name that is only an extension has "an empty name", so it is not treated as a format.
         assert_eq!(ArchiveFormat::from_file_name(".zip"), None);
-        // 区切りの `.` が無ければ拡張子ではない。
+        // Without the separating `.` it is not an extension.
         assert_eq!(ArchiveFormat::from_file_name("myzip"), None);
     }
 
@@ -621,7 +682,7 @@ mod tests {
                 assert_eq!(
                     to.replace_extension(&name),
                     format!("data.{}", to.extension()),
-                    "{from:?} → {to:?} の置換に失敗"
+                    "the replacement {from:?} → {to:?} failed"
                 );
             }
         }
@@ -632,7 +693,7 @@ mod tests {
         assert_eq!(
             ArchiveFormat::Zip.replace_extension("report.2026"),
             "report.2026.zip",
-            "形式でない末尾は削らない"
+            "a tail that is not a format is not cut"
         );
         assert_eq!(
             ArchiveFormat::Zip.replace_extension("archive"),
@@ -649,24 +710,27 @@ mod tests {
         assert_eq!(ArchiveFormat::default(), ArchiveFormat::Zip);
     }
 
-    /// 既定名が選択項目と衝突しないこと。全形式で確かめる（形式を足すと自動で広がる）。
+    /// The default name does not collide with the selected items. Checked for every format (it
+    /// spreads automatically when a format is added).
     ///
-    /// 衝突したまま確定すると、書き出し側が読む前に宛先を truncate するので入力が消える。
+    /// If it is confirmed while colliding, the writing side truncates the destination before
+    /// reading, so the input vanishes.
     #[test]
     fn default_archive_name_avoids_colliding_with_the_selection() {
         for format in ArchiveFormat::ALL {
             let ext = format.extension();
-            // 選択項目そのものが `backup.<ext>` ＝ 素直に組むと同名になるケース。
+            // The case where the selected item itself is `backup.<ext>` = building naively gives the
+            // same name.
             let selected = vec![format!("backup.{ext}")];
             assert_eq!(
                 default_archive_name("backup", *format, &selected, NameEquivalence::IgnoreCase),
                 format!("backup~1.{ext}"),
-                "{format:?}: 選択項目と同名の既定値を出してはいけない"
+                "{format:?}: must not produce a default with the same name as a selected item"
             );
         }
     }
 
-    /// 衝突しないなら素直な名前のまま（`~1` を無条件に付けない）。
+    /// If there is no collision, the plain name stays (`~1` is not attached unconditionally).
     #[test]
     fn default_archive_name_stays_plain_when_there_is_no_collision() {
         let selected = vec!["report.txt".to_string(), "sub".to_string()];
@@ -681,10 +745,12 @@ mod tests {
         );
     }
 
-    /// `~1` 自体が別の選択項目と衝突するなら、空くまで連番を進める（PR#1273 レビュー P2）。
+    /// If `~1` itself collides with another selected item, the sequence number is advanced until it
+    /// is free (PR#1273 review P2).
     ///
-    /// 進めないと `backup.7z` と `backup~1.7z` を同時に選んだとき、既定値のまま Enter が
-    /// 宛先チェックに毎回弾かれ、「既定値の側で衝突を避ける」契約が成立しない。
+    /// Without advancing, when `backup.7z` and `backup~1.7z` are selected at the same time, Enter
+    /// with the default value is rejected by the destination check every time, and the contract
+    /// "avoid collisions on the side of the default value" does not hold.
     #[test]
     fn default_archive_name_advances_the_suffix_until_it_is_free() {
         for format in ArchiveFormat::ALL {
@@ -693,11 +759,11 @@ mod tests {
             assert_eq!(
                 default_archive_name("backup", *format, &selected, NameEquivalence::IgnoreCase),
                 format!("backup~2.{ext}"),
-                "{format:?}: `~1` も選択項目なら `~2` へ進むべき"
+                "{format:?}: if `~1` is also a selected item it should advance to `~2`"
             );
         }
 
-        // 連続して埋まっていても空きまで進む。
+        // Even if consecutive ones are filled, it advances to the free one.
         let selected: Vec<String> = ["backup.zip", "backup~1.zip", "backup~2.zip", "backup~3.zip"]
             .iter()
             .map(|s| s.to_string())
@@ -713,7 +779,8 @@ mod tests {
         );
     }
 
-    /// 個別圧縮の名前は各項目の拡張子を除いた部分から作る（#1478）。
+    /// The names for separate compression are built from each item's name without the extension
+    /// (#1478).
     #[test]
     fn separate_archive_names_are_built_from_each_item() {
         let items = vec![
@@ -726,22 +793,25 @@ mod tests {
             vec![
                 "report.zip".to_string(),
                 "sub.zip".to_string(),
-                // 既定名と同じ `file_stem` の規則なので、二重拡張子は最後の 1 つだけ落ちる。
+                // It is the same `file_stem` rule as the default name, so for a double extension only
+                // the last one is dropped.
                 "notes.tar.zip".to_string(),
             ]
         );
     }
 
-    /// 出力名が**選択項目のどれとも**衝突しない（#1478）。
+    /// An output name collides with **none of the selected items** (#1478).
     ///
-    /// `backup.zip` を選んで個別に ZIP へ固めると、素直に組めば宛先が入力自身になる。
-    /// 単一モードの既定名と同じ理由でここでも避ける必要がある——通すと書き出しが走査より
-    /// 先に宛先を truncate し、選んだ書庫の中身が消える。
+    /// If `backup.zip` is selected and compressed separately to ZIP, building naively makes the
+    /// destination the input itself. It has to be avoided here too, for the same reason as the
+    /// default name in single mode — letting it through makes the write truncate the destination
+    /// before the scan, and the contents of the selected archive vanish.
     ///
-    /// 基底が同じ 2 項目（`backup.txt` と `backup.<ext>`）を並べてあるのは、**複合拡張子の
-    /// 形式では自己衝突が原理的に起きない**ため。`file_stem` は最後の 1 つしか落とさないので
-    /// `backup.tar.gz` の基底は `backup.tar` で、出力は `backup.tar.tar.gz` になる。
-    /// 衝突を全形式で作るには、基底 `backup` を持つ別の項目が要る。
+    /// Two items with the same base (`backup.txt` and `backup.<ext>`) are lined up because **a
+    /// self-collision cannot occur in principle with a compound-extension format**. `file_stem`
+    /// drops only the last one, so the base of `backup.tar.gz` is `backup.tar` and the output is
+    /// `backup.tar.tar.gz`. To create a collision in every format, another item with the base
+    /// `backup` is needed.
     #[test]
     fn separate_archive_names_never_collide_with_the_selection() {
         for format in ArchiveFormat::ALL {
@@ -752,23 +822,27 @@ mod tests {
             assert_eq!(
                 names[0],
                 format!("backup~1.{ext}"),
-                "{format:?}: 出力が選択項目 backup.{ext} と同名になってはいけない"
+                "{format:?}: the output must not have the same name as the selected item backup.{ext}"
             );
             for name in &names {
                 assert!(
                     !items.iter().any(|s| s.eq_ignore_ascii_case(name)),
-                    "{format:?}: 出力 {name} が選択項目と衝突している"
+                    "{format:?}: the output {name} collides with a selected item"
                 );
             }
-            assert_ne!(names[0], names[1], "{format:?}: 出力どうしも重ねない");
+            assert_ne!(
+                names[0], names[1],
+                "{format:?}: the outputs must not overlap each other either"
+            );
         }
     }
 
-    /// 出力名どうしも衝突しない（#1478）。
+    /// The output names do not collide with each other either (#1478).
     ///
-    /// `a.zip` と `a.txt` はどちらも基底が `a` なので、避ける相手を選択項目だけにすると
-    /// **両方が `a~1.zip`** になる。2 本目のジョブが 1 本目の作った書庫を truncate して
-    /// 上書きするため、利用者から見ると「2 つ選んだのに 1 つしかできない」になる。
+    /// `a.zip` and `a.txt` both have the base `a`, so if only the selected items were avoided,
+    /// **both would become `a~1.zip`**. The second job would truncate and overwrite the archive the
+    /// first one created, so from the user's point of view "two were selected but only one was
+    /// made".
     #[test]
     fn separate_archive_names_are_unique_among_themselves() {
         let items = vec!["a.zip".to_string(), "a.txt".to_string()];
@@ -776,32 +850,34 @@ mod tests {
         assert_eq!(
             names,
             vec!["a~1.zip".to_string(), "a~2.zip".to_string()],
-            "同じ基底の項目が並ぶと出力名が重なってはいけない"
+            "output names must not overlap when items with the same base are lined up"
         );
     }
 
-    /// 出力名どうしの衝突判定も FS の名前規則に従う（#1478）。
+    /// The collision judgment between output names also follows the name rule of the FS (#1478).
     ///
-    /// Windows ローカル（`IgnoreCase`）では `A.ZIP` と `a.zip` が同じ 1 つのファイルを指すので、
-    /// 大小だけ違う基底を別物と見ると片方が消える。
+    /// On Windows local (`IgnoreCase`), `A.ZIP` and `a.zip` point to the same single file, so
+    /// treating bases that differ only in case as different things would make one of them vanish.
     #[test]
     fn separate_archive_names_follow_the_filesystem_name_rule() {
         let items = vec!["A.TXT".to_string(), "a.md".to_string()];
         let names = separate_archive_names(&items, ArchiveFormat::Zip, NameEquivalence::IgnoreCase);
         assert_eq!(names, vec!["A.zip".to_string(), "a~1.zip".to_string()]);
 
-        // 区別する FS（`sftp://` など）では両方が素の名前のまま共存できる。
+        // On an FS that distinguishes case (such as `sftp://`), both can coexist with their plain
+        // names.
         let names = separate_archive_names(&items, ArchiveFormat::Zip, NameEquivalence::Exact);
         assert_eq!(names, vec!["A.zip".to_string(), "a.zip".to_string()]);
     }
 
-    /// 選択件数 + 1 個ぶん試せば必ず空きがある（鳩の巣原理）ことを、全形式で
-    /// 「返り値が選択項目のどれとも一致しない」形で固定する。
+    /// That one is always free if as many candidates as the selection count + 1 are tried
+    /// (the pigeonhole principle) is pinned for every format in the form "the return value matches
+    /// none of the selected items".
     #[test]
     fn default_archive_name_never_returns_a_selected_name() {
         for format in ArchiveFormat::ALL {
             let ext = format.extension();
-            // 素の名前と `~1`..`~3` を全部埋めておく。
+            // Fill the plain name and `~1`..`~3` entirely.
             let mut selected = vec![format!("backup.{ext}")];
             selected.extend((1..=3).map(|n| format!("backup~{n}.{ext}")));
 
@@ -809,12 +885,13 @@ mod tests {
                 default_archive_name("backup", *format, &selected, NameEquivalence::IgnoreCase);
             assert!(
                 !selected.iter().any(|s| s.eq_ignore_ascii_case(&name)),
-                "{format:?}: 既定名 {name} が選択項目と衝突している"
+                "{format:?}: the default name {name} collides with a selected item"
             );
         }
     }
 
-    /// 衝突判定は FS の名前規則に従う。Windows ローカル（`IgnoreCase`）では大小違いも同名。
+    /// The collision judgment follows the name rule of the FS. On Windows local (`IgnoreCase`),
+    /// names differing only in case are also the same name.
     #[test]
     fn default_archive_name_follows_the_filesystem_name_rule() {
         let selected = vec!["BACKUP.ZIP".to_string()];
@@ -826,7 +903,7 @@ mod tests {
                 NameEquivalence::IgnoreCase
             ),
             "backup~1.zip",
-            "大小を区別しない FS では BACKUP.ZIP と backup.zip は同名"
+            "on an FS that does not distinguish case, BACKUP.ZIP and backup.zip are the same name"
         );
         assert_eq!(
             default_archive_name(
@@ -836,14 +913,15 @@ mod tests {
                 NameEquivalence::Exact
             ),
             "backup.zip",
-            "区別する FS では別名なので避ける必要がない"
+            "on an FS that distinguishes case they are different names, so there is no need to avoid"
         );
     }
 
-    /// `WITHOUT_STORE` は「`ALL` から無圧縮を除いたもの」でなければならない（#1454）。
+    /// `WITHOUT_STORE` must be "`ALL` minus no compression" (#1454).
     ///
-    /// const では絞り込めないので手で並べてある。レベルを 1 つ足したときに片方だけ更新すると、
-    /// tar 系のドロップダウンからその段階が黙って消える（あるいは無圧縮が復活する）。
+    /// It is listed by hand because it cannot be narrowed down in a const context. If only one side
+    /// is updated when a level is added, that level silently disappears from the dropdown of the
+    /// tar family (or no compression comes back).
     #[test]
     fn levels_without_store_are_all_levels_minus_store() {
         let derived: Vec<CompressionLevel> = CompressionLevel::ALL
@@ -854,8 +932,9 @@ mod tests {
         assert_eq!(CompressionLevel::WITHOUT_STORE, derived);
     }
 
-    /// 段階名も設定キーも重複しない。設定キーが重なると
-    /// [`CompressionLevel::from_config_key`] が宣言順に依存して復元する。
+    /// Neither the level names nor the settings keys are duplicated. If the settings keys
+    /// overlapped, [`CompressionLevel::from_config_key`] would restore depending on declaration
+    /// order.
     #[test]
     fn all_levels_have_unique_config_keys_and_label_keys() {
         for (i, a) in CompressionLevel::ALL.iter().enumerate() {
@@ -863,18 +942,19 @@ mod tests {
                 assert_ne!(
                     a.config_key(),
                     b.config_key(),
-                    "{a:?} と {b:?} の設定キーが重複"
+                    "the settings keys of {a:?} and {b:?} are duplicated"
                 );
                 assert_ne!(
                     a.label_key(),
                     b.label_key(),
-                    "{a:?} と {b:?} のラベルキーが重複"
+                    "the label keys of {a:?} and {b:?} are duplicated"
                 );
             }
         }
     }
 
-    /// 設定キーは往復する（#1454）。未知の値は `None`（呼び出し側が既定へ倒す）。
+    /// The settings keys round-trip (#1454). An unknown value is `None` (the caller falls back to
+    /// the default).
     #[test]
     fn level_config_keys_round_trip() {
         for level in CompressionLevel::ALL {
@@ -887,8 +967,8 @@ mod tests {
         assert_eq!(CompressionLevel::from_config_key(""), None);
     }
 
-    /// `order` は宣言順（弱い順）で、無圧縮が先頭・最高圧縮が末尾。
-    /// 「近いレベル」の計算がこの並びに依存する。
+    /// `order` is the declaration order (weakest first), with no compression first and the highest
+    /// compression last. The computation of the "nearest level" depends on this order.
     #[test]
     fn level_order_follows_the_declaration_from_weakest_to_strongest() {
         let orders: Vec<usize> = CompressionLevel::ALL.iter().map(|l| l.order()).collect();
@@ -897,9 +977,10 @@ mod tests {
         assert!(CompressionLevel::Best.order() > CompressionLevel::Good.order());
     }
 
-    /// 形式ごとの選択肢は 3 通りに分かれる（#1454）。`compression_levels` はワイルドカード
-    /// 無しの網羅 `match` なので形式を足すとコンパイルが通らなくなるが、この検査は
-    /// **どちらへ倒したか**を明示的に固定する側（`only_zip_and_7z_support_passwords` と同じ対）。
+    /// The choices per format split three ways (#1454). `compression_levels` is an exhaustive
+    /// `match` without a wildcard, so adding a format stops it from compiling, but this check is
+    /// the side that explicitly pins **which way it was leaned** (the same pair as
+    /// `only_zip_and_7z_support_passwords`).
     #[test]
     fn compression_levels_are_offered_per_format() {
         for format in ArchiveFormat::ALL {
@@ -908,10 +989,14 @@ mod tests {
                 ArchiveFormat::Tar => &[],
                 _ => CompressionLevel::WITHOUT_STORE,
             };
-            assert_eq!(format.compression_levels(), expected, "{format:?} の選択肢");
+            assert_eq!(
+                format.compression_levels(),
+                expected,
+                "choices of {format:?}"
+            );
         }
 
-        // 無圧縮を出すのは「格納」を本当に表せる形式だけ。
+        // Only a format that can genuinely express "store" offers no compression.
         let with_store: Vec<ArchiveFormat> = ArchiveFormat::ALL
             .iter()
             .copied()
@@ -920,8 +1005,9 @@ mod tests {
         assert_eq!(with_store, vec![ArchiveFormat::Zip, ArchiveFormat::SevenZ]);
     }
 
-    /// **既定のレベルはどの圧縮形式でもそのまま選べる。** ここが崩れると、圧縮ダイアログを
-    /// 開いた瞬間に選択が別の段階へ寄る（利用者は何も触っていないのに）。
+    /// **The default level can be chosen as is in every compressing format.** If this breaks, the
+    /// selection moves to a different level the moment the compress dialog opens (even though the
+    /// user touched nothing).
     #[test]
     fn the_default_level_is_offered_by_every_format_that_compresses() {
         for format in ArchiveFormat::ALL
@@ -930,33 +1016,39 @@ mod tests {
         {
             assert!(
                 format.offers_level(CompressionLevel::default()),
-                "{format:?} が既定のレベルを出さない"
+                "{format:?} does not offer the default level"
             );
         }
     }
 
-    /// 形式を変えたときの寄せ先（#1454）。選べるなら動かさず、選べないなら最も近い段階へ。
+    /// Where the selection moves when the format is changed (#1454). If it can be chosen it is not
+    /// moved, and if it cannot, it goes to the nearest level.
     #[test]
     fn nearest_level_keeps_the_choice_when_it_is_offered() {
         for format in ArchiveFormat::ALL {
             for level in CompressionLevel::ALL {
                 let nearest = format.nearest_level(*level);
                 if format.compression_levels().is_empty() {
-                    assert_eq!(nearest, None, "{format:?} はレベルを持たない");
+                    assert_eq!(nearest, None, "{format:?} has no level");
                     continue;
                 }
-                let nearest = nearest.unwrap_or_else(|| panic!("{format:?} は寄せ先を持つべき"));
+                let nearest =
+                    nearest.unwrap_or_else(|| panic!("{format:?} should have a destination"));
                 assert!(
                     format.offers_level(nearest),
-                    "{format:?}: 寄せた先 {nearest:?} が選択肢に無い"
+                    "{format:?}: the destination {nearest:?} is not among the choices"
                 );
                 if format.offers_level(*level) {
-                    assert_eq!(nearest, *level, "{format:?}: 選べるレベルは動かさない");
+                    assert_eq!(
+                        nearest, *level,
+                        "{format:?}: a selectable level is not moved"
+                    );
                 }
             }
         }
 
-        // tar 系で無圧縮を指定したときだけ寄る。寄り先は最も近い「最速」。
+        // It moves only when no compression is specified for the tar family. The destination is the
+        // nearest, "fastest".
         assert_eq!(
             ArchiveFormat::TarGz.nearest_level(CompressionLevel::Store),
             Some(CompressionLevel::Fastest)
@@ -967,21 +1059,23 @@ mod tests {
         );
     }
 
-    /// 圧縮レベルは `CompressOptions` にそのまま入る。鍵と違い、形式が出さないレベルでも
-    /// 拒否しない（実害が無く、書き出し側が形式ごとに読み替える）。
+    /// The compression level goes into `CompressOptions` as is. Unlike the key, even a level the
+    /// format does not offer is not rejected (no real harm, and the writing side translates it per
+    /// format).
     #[test]
     fn compress_options_carries_the_level_even_when_the_format_does_not_offer_it() {
         for format in ArchiveFormat::ALL {
             for level in CompressionLevel::ALL {
-                let options = CompressOptions::new(*format, None, *level)
-                    .unwrap_or_else(|_| panic!("{format:?}/{level:?}: 鍵なしなら作れるべき"));
+                let options = CompressOptions::new(*format, None, *level).unwrap_or_else(|_| {
+                    panic!("{format:?}/{level:?}: should be buildable without a key")
+                });
                 assert_eq!(options.level(), *level);
             }
         }
     }
 
-    /// `plain` は「鍵なし・既定のレベル」。`const fn` なので `Default` を呼べず値を直接
-    /// 書いてあり、既定を変えたときに取り残されうる。
+    /// `plain` is "no key, the default level". It is a `const fn`, so it cannot call `Default` and
+    /// has the value written directly, which may be left behind when the default is changed.
     #[test]
     fn plain_options_use_the_default_level() {
         assert_eq!(CompressionLevel::default(), CompressionLevel::Normal);
@@ -991,11 +1085,12 @@ mod tests {
         );
     }
 
-    /// パスワードを掛けられるのは ZIP と 7z だけ（#1650）。tar 系は形式そのものに暗号化が無い。
+    /// Only ZIP and 7z can be password-protected (#1650). The tar family has no encryption in the
+    /// format itself.
     ///
-    /// `supports_password` はワイルドカード無しの網羅 `match` なので、形式を足すと
-    /// **コンパイルが通らなくなる**。この検査は「どちらへ倒したか」を明示的に固定する側で、
-    /// 増えた形式を暗黙に `false` へ流し込めないようにする対になっている。
+    /// `supports_password` is an exhaustive `match` without a wildcard, so adding a format **stops
+    /// it from compiling**. This check is the side that explicitly pins "which way it was leaned",
+    /// and forms a pair that keeps an added format from being silently funneled into `false`.
     #[test]
     fn only_zip_and_7z_support_passwords() {
         let with_password: Vec<ArchiveFormat> = ArchiveFormat::ALL
@@ -1009,7 +1104,7 @@ mod tests {
         );
     }
 
-    /// 鍵に対応する形式では、鍵がそのまま保たれる。
+    /// For a format that supports keys, the key is kept as is.
     #[test]
     fn compress_options_keeps_the_password_for_supported_formats() {
         for format in ArchiveFormat::ALL.iter().filter(|f| f.supports_password()) {
@@ -1018,14 +1113,15 @@ mod tests {
                 Some("hunter2".to_string()),
                 CompressionLevel::default(),
             )
-            .expect("鍵に対応する形式では作れるべき");
+            .expect("should be buildable for a format that supports keys");
             assert_eq!(options.format(), *format);
             assert_eq!(options.password(), Some("hunter2"));
         }
     }
 
-    /// **鍵に対応しない形式へ鍵を渡すと作れない。** ここを `Ok` にして呼び出し側の検査に
-    /// 任せると、検査を呼び忘れた経路が黙って平文の書庫を書く。
+    /// **Passing a key to a format that does not support keys cannot be built.** If this were made
+    /// `Ok` and left to the caller's check, a route that forgot to call the check would silently
+    /// write a plain-text archive.
     #[test]
     fn compress_options_rejects_a_password_on_formats_without_encryption() {
         for format in ArchiveFormat::ALL.iter().filter(|f| !f.supports_password()) {
@@ -1035,23 +1131,24 @@ mod tests {
                 CompressionLevel::default(),
             )
             .err()
-            .unwrap_or_else(|| panic!("{format:?}: 鍵付きで作れてはいけない"));
+            .unwrap_or_else(|| panic!("{format:?}: must not be buildable with a key"));
             assert!(
                 matches!(err, AppError::ArchivePasswordUnsupportedFormat(ref label) if label == format.label()),
-                "{format:?}: 形式ラベルを添えた専用のエラーであるべき（実際は {err:?}）"
+                "{format:?}: should be a dedicated error carrying the format label (actually {err:?})"
             );
         }
     }
 
-    /// **空文字は「鍵なし」**。ダイアログのパスワード欄は既定で空なので、ここを長さ 0 の鍵と
-    /// 解釈すると、何も入力しなかった利用者の書庫まで暗号化されてしまう。tar 系でも
-    /// 「空の鍵」で弾かれない（欄に触れずに tar を選ぶのは普通の操作）。
+    /// **An empty string means "no key".** The password field of the dialog is empty by default,
+    /// so interpreting it here as a key of length 0 would encrypt even the archive of a user who
+    /// entered nothing. The tar family is not rejected for an "empty key" either (choosing tar
+    /// without touching the field is a normal operation).
     #[test]
     fn compress_options_treats_an_empty_password_as_no_password() {
         for format in ArchiveFormat::ALL {
             let options =
                 CompressOptions::new(*format, Some(String::new()), CompressionLevel::default())
-                    .unwrap_or_else(|_| panic!("{format:?}: 空欄で拒否してはいけない"));
+                    .unwrap_or_else(|_| panic!("{format:?}: must not reject an empty field"));
             assert_eq!(options.password(), None);
 
             let omitted = CompressOptions::new(*format, None, CompressionLevel::default()).unwrap();
@@ -1062,7 +1159,7 @@ mod tests {
 
     #[test]
     fn resolve_for_name_prefers_the_typed_extension() {
-        // コンボは ZIP のまま、名前欄に `.7z` と打った場合。
+        // The case where the combo stays ZIP and `.7z` is typed into the name field.
         assert_eq!(
             ArchiveFormat::resolve_for_name("backup.7z", ArchiveFormat::Zip),
             ArchiveFormat::SevenZ
@@ -1076,7 +1173,7 @@ mod tests {
     #[test]
     fn resolve_for_name_falls_back_to_the_combo_selection() {
         for chosen in ArchiveFormat::ALL {
-            // 形式を名乗らない名前ではコンボの選択がそのまま通る。
+            // For a name that does not claim a format, the combo selection goes through as is.
             assert_eq!(
                 ArchiveFormat::resolve_for_name("backup.old", *chosen),
                 *chosen
@@ -1085,8 +1182,9 @@ mod tests {
         }
     }
 
-    /// コンボを操作した直後の名前（`replace_extension` の結果）を `resolve_for_name` へ
-    /// 通すと、必ずそのコンボの形式へ戻る。UI の 2 つの入力が定常状態で矛盾しないことの確認。
+    /// Passing the name right after the combo is operated (the result of `replace_extension`) to
+    /// `resolve_for_name` always returns the format of that combo. A check that the two inputs of
+    /// the UI do not contradict each other in the steady state.
     #[test]
     fn replace_extension_and_resolve_for_name_agree() {
         for chosen in ArchiveFormat::ALL {
@@ -1095,7 +1193,7 @@ mod tests {
                 assert_eq!(
                     ArchiveFormat::resolve_for_name(&name, *chosen),
                     *chosen,
-                    "{start:?} → {chosen:?}: 名前 {name} が選択と食い違う"
+                    "{start:?} → {chosen:?}: the name {name} disagrees with the selection"
                 );
             }
         }

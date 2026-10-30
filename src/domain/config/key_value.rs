@@ -1,28 +1,33 @@
-//! `config.toml` のキーを `section.key` の形で読み書きする（#2809「詳細設定 › 設定一覧」）。
+//! Reads and writes `config.toml` keys in the form `section.key` (#2809 "Advanced settings ›
+//! Settings list").
 //!
-//! 一覧は [`AppConfig`] を TOML の値へ写し、ドット区切りのキーで 1 つの値を差し替えてから
-//! [`AppConfig`] へ戻す。**戻せることが保存前の検証**になる——型の合わない値は `try_into` が
-//! 弾く。
+//! The list maps [`AppConfig`] to a TOML value, replaces one value by a dot-separated key, and
+//! converts the result back into [`AppConfig`]. **Being able to convert it back is the validation
+//! before saving** — `try_into` rejects a value whose type does not fit.
 //!
-//! ただし serde は知らないキーを黙って捨てる（`AppConfig` は `deny_unknown_fields` を付けない。
-//! 古い・新しい config を読めるようにするため）。キーの綴りを誤っても `try_into` は成功し、
-//! 書いたはずの値が消えるだけになる。そこで戻した結果をもう一度写し、**値がそのまま残って
-//! いること**まで確かめる（[`KeyValueError::Dropped`]）。
+//! However, serde silently drops keys it does not know (`AppConfig` does not carry
+//! `deny_unknown_fields`, so that older and newer configs can be read). Even with a misspelled
+//! key, `try_into` succeeds and the value that was supposed to be written just disappears. So the
+//! converted result is mapped once more, and the check goes as far as confirming **that the value
+//! is still there unchanged** ([`KeyValueError::Dropped`]).
 
 use super::AppConfig;
 
-/// [`set`] が値を受け付けなかった理由。
+/// The reason [`set`] did not accept a value.
 #[derive(Debug, Clone, PartialEq)]
 pub enum KeyValueError {
-    /// キーが空、または空の区切りを含む（`a..b`）。
+    /// The key is empty or contains an empty segment (`a..b`).
     InvalidKey,
-    /// キーの途中の段が表ではない（`network.reachability_timeout_ms.x` のように値の下を指した）。
+    /// An intermediate segment of the key is not a table (it pointed below a value, as in
+    /// `network.reachability_timeout_ms.x`).
     NotATable(String),
-    /// [`AppConfig`] を TOML の値へ写せなかった。
+    /// [`AppConfig`] could not be mapped to a TOML value.
     Serialize(String),
-    /// 差し替えた結果を [`AppConfig`] へ戻せなかった（型が合わないなど）。原文は serde の文面。
+    /// The replaced result could not be converted back into [`AppConfig`] (a type mismatch, for
+    /// example). The message is serde's own text.
     Deserialize(String),
-    /// 戻せたが値が残らなかった——`AppConfig` が知らないキーか、解釈の途中で捨てられた。
+    /// The conversion back succeeded but the value did not stay — `AppConfig` does not know the
+    /// key, or it was dropped part-way through interpretation.
     Dropped,
 }
 
@@ -39,26 +44,29 @@ impl std::fmt::Display for KeyValueError {
 
 impl std::error::Error for KeyValueError {}
 
-/// `config` を TOML の値（ルートは表）へ写す。
+/// Maps `config` to a TOML value (the root is a table).
 pub fn to_value(config: &AppConfig) -> Result<toml::Value, KeyValueError> {
     toml::Value::try_from(config).map_err(|e| KeyValueError::Serialize(e.to_string()))
 }
 
-/// ドット区切りの `key` が指す値。途中の段が無い・表でないときは `None`。
+/// The value that the dot-separated `key` points to. `None` when an intermediate segment is
+/// missing or is not a table.
 pub fn get<'a>(root: &'a toml::Value, key: &str) -> Option<&'a toml::Value> {
     key.split('.')
         .try_fold(root, |value, segment| value.as_table()?.get(segment))
 }
 
-/// `config` の `key` を `value` に差し替えた [`AppConfig`] を返す。`None` はキーを取り除く
-/// （＝未設定に戻す。既定値はアクセサーが決める）。
+/// Returns the [`AppConfig`] with `key` of `config` replaced by `value`. `None` removes the key
+/// (i.e. returns it to unset; the accessor decides the default value).
 ///
-/// 往復は TOML を経由するので、**TOML に書かれないフィールドは戻り値で `None` になる**
-/// （`#[serde(skip_serializing)]` の `google_drive.client_secret` / `box.client_secret`。どちらも
-/// DPAPI 側が持つ値で、保存する TOML にも元から出ない）。戻り値を保存以外に使うときは注意。
+/// The round trip goes through TOML, so **a field that is not written to TOML comes back as
+/// `None`** (`google_drive.client_secret` / `box.client_secret`, which are
+/// `#[serde(skip_serializing)]`; both are values held on the DPAPI side and never appear in the
+/// saved TOML to begin with). Be careful when using the return value for anything but saving.
 ///
-/// 取り除いた結果、途中の表が空になっても表は残す——空の `[network]` は `None` の節と同じに
-/// 読める（各節の struct は `Default`）ので害が無く、残した方が他のキーの並びを動かさない。
+/// Even if removing a key leaves an intermediate table empty, the table is kept — an empty
+/// `[network]` reads the same as a `None` section (each section's struct is `Default`), so it does
+/// no harm, and keeping it does not shift the order of the other keys.
 pub fn set(
     config: &AppConfig,
     key: &str,
@@ -76,7 +84,7 @@ pub fn set(
         .ok_or_else(|| KeyValueError::NotATable(String::new()))?;
     for (depth, segment) in parents.iter().enumerate() {
         if value.is_none() && !table.contains_key(*segment) {
-            // 取り除く対象の親が無い＝もともと未設定。
+            // The parent of the key to remove is missing, i.e. it was unset to begin with.
             return Ok(config.clone());
         }
         let entry = table
@@ -120,7 +128,7 @@ mod tests {
             TIMEOUT,
             Some(toml::Value::Integer(1500)),
         )
-        .expect("数値は受け付ける");
+        .expect("a number is accepted");
 
         assert_eq!(
             updated
@@ -135,8 +143,8 @@ mod tests {
         );
     }
 
-    /// 綴りを誤ったキーは serde が黙って捨てる。`try_into` の成功だけを見ると、書いたはずの
-    /// 値が消えたまま保存される。
+    /// serde silently drops a misspelled key. If only the success of `try_into` is checked, the
+    /// value that was supposed to be written is saved as gone.
     #[test]
     fn an_unknown_key_is_rejected() {
         assert_eq!(
@@ -202,7 +210,7 @@ mod tests {
             ..Default::default()
         };
 
-        let updated = set(&config, TIMEOUT, None).expect("取り除ける");
+        let updated = set(&config, TIMEOUT, None).expect("the key can be removed");
         assert_eq!(
             updated
                 .network
@@ -211,13 +219,14 @@ mod tests {
             None
         );
 
-        // 節ごと無いキーを取り除くのは何もしない。
-        let untouched = set(&AppConfig::default(), TIMEOUT, None).expect("未設定のまま");
+        // Removing a key whose whole section is missing does nothing.
+        let untouched = set(&AppConfig::default(), TIMEOUT, None).expect("stays unset");
         assert!(untouched.network.is_none());
     }
 
-    /// 1 つのキーの差し替えで、ほかの節（独自の `deserialize_with` を通るものを含む）が
-    /// 落ちない。落ちると一覧で 1 か所直しただけで登録フォルダーが消える。
+    /// Replacing one key does not drop the other sections (including those that go through their
+    /// own `deserialize_with`). If they were dropped, fixing a single place in the list would
+    /// erase the bookmarks.
     #[test]
     fn other_sections_survive_a_set() {
         let config = AppConfig {

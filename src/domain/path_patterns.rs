@@ -1,23 +1,26 @@
-//! 場所を指すワイルドカードパターン（`\\server\*`・`Z:\*`・`C:\work`）の照合（#1375 / #1471）。
+//! Matching of wildcard patterns that point at locations (`\\server\*`, `Z:\*`, `C:\work`)
+//! (#1375 / #1471).
 //!
-//! 自動更新の除外（`[watch] excludes`, #1375）とプレビューの自動読み込みの除外
-//! （`[preview] excludes`, #1471）が共用する。**同じ `\\server\share` が監視とプレビューで
-//! 違う範囲を指すと、利用者は片方の効き方からもう片方を推測できない**ので、正規化と遡り方は
-//! ここ 1 か所に置く（元は `WatchTuning` が持っていたものをそのまま移した）。
+//! Shared by the exclusion of automatic refresh (`[watch] excludes`, #1375) and the exclusion of
+//! automatic loading of the preview (`[preview] excludes`, #1471). **If the same `\\server\share`
+//! pointed at a different range in watching and in the preview, the user could not infer how one
+//! works from how the other works**, so normalization and the way of walking up are placed in this
+//! one place (moved as is from what `WatchTuning` used to hold).
 //!
-//! ワイルドカードの読み方自体は [`wildcard_to_regex`] に委ねる（アプリ全体で 1 つ）。
+//! How a wildcard is read is itself left to [`wildcard_to_regex`] (one for the whole app).
 
 use crate::domain::wildcard::wildcard_to_regex;
 use regex::Regex;
 use std::path::Path;
 
-/// 照合に使う正規形（パターン側・パス側の両方に掛ける）。
+/// The normal form used for matching (applied to both the pattern side and the path side).
 ///
-/// - 前後の空白を落とし、小文字化する（Windows のパスは大文字小文字を区別しない）。
-/// - **末尾の区切りを落とす。** `Path::parent()` で祖先を遡ると、ルートだけは区切り付きで
-///   返る（`\\server\share\deep` の親は `\\server\share\`、`C:\work` の親は `C:\`）。
-///   落とさないと、利用者が自然に書く `\\server\share` がその共有の配下に当たらない
-///   ——**サーバーを丸ごと外したつもりで外れていない**、という最も痛い外し方をする。
+/// - Drops surrounding whitespace and lowercases (Windows paths do not distinguish case).
+/// - **Drops the trailing separator.** When walking up ancestors with `Path::parent()`, only the
+///   root comes back with a separator (the parent of `\\server\share\deep` is `\\server\share\`,
+///   and the parent of `C:\work` is `C:\`). If it were not dropped, the `\\server\share` that a
+///   user writes naturally would not hit what is under that share — it misses in the most painful
+///   way: **the user thinks the whole server is excluded, but it is not**.
 fn normalize_for_match(text: &str) -> String {
     text.trim()
         .trim_end_matches(['\\', '/'])
@@ -25,15 +28,16 @@ fn normalize_for_match(text: &str) -> String {
         .to_lowercase()
 }
 
-/// 場所を指すパターンの集合。
+/// A set of patterns that point at locations.
 #[derive(Debug, Clone, Default)]
 pub struct PathPatterns {
-    /// 正規化済み原文（trim + 小文字化、空要素を除いたもの）。
+    /// The normalized original text (trimmed and lowercased, with empty elements removed).
     ///
-    /// [`regexes`](Self::regexes) と 1 対 1 で、[`PartialEq`] はこちらで比べる。[`Regex`] は
-    /// 等価比較を持たないため、コンパイル結果ではなく**入力**を同一性の根拠にする。
+    /// One-to-one with [`regexes`](Self::regexes), and [`PartialEq`] compares this. [`Regex`] has
+    /// no equality comparison, so the **input**, not the compiled result, is the basis of identity.
     patterns: Vec<String>,
-    /// `patterns` を全体一致の正規表現へコンパイルしたもの。照合相手のパスも小文字化して使う。
+    /// `patterns` compiled into whole-match regular expressions. The path being matched is also
+    /// lowercased before use.
     regexes: Vec<Regex>,
 }
 
@@ -46,15 +50,15 @@ impl PartialEq for PathPatterns {
 impl Eq for PathPatterns {}
 
 impl PathPatterns {
-    /// 生のパターン列から組む。空白だけの要素は捨てる。
+    /// Builds from a raw list of patterns. Elements of only whitespace are discarded.
     pub fn new<S: AsRef<str>>(raw: &[S]) -> Self {
         let patterns: Vec<String> = raw
             .iter()
             .map(|p| normalize_for_match(p.as_ref()))
             .filter(|p| !p.is_empty())
             .collect();
-        // `wildcard_to_regex` は不正な文字集合をリテラルへ倒すので `Regex::new` は事実上
-        // 失敗しないが、万一失敗したパターンは「一致しない」側へ落とす。
+        // `wildcard_to_regex` turns an invalid character class into a literal, so `Regex::new`
+        // effectively never fails, but a pattern that does fail falls to the "does not match" side.
         let regexes = patterns
             .iter()
             .filter_map(|p| Regex::new(&wildcard_to_regex(p).0).ok())
@@ -62,35 +66,39 @@ impl PathPatterns {
         Self { patterns, regexes }
     }
 
-    /// パターンが 1 つも無いか。
+    /// Whether there is no pattern at all.
     pub fn is_empty(&self) -> bool {
         self.regexes.is_empty()
     }
 
-    /// `path` 自身か、その祖先のどれかがパターンに一致するか。
+    /// Whether `path` itself, or any of its ancestors, matches a pattern.
     ///
-    /// **パターンはフォルダーを指し、そのフォルダー自身と配下すべてに当たる。** `path` 自身から
-    /// 根まで遡って照合するので、`\\server\share` と 1 行書けば配下のどこにでも当たる。
-    /// `path` 自身にも当たるので、`C:\work\*.log` のようにファイルを直接指す書き方も効く。
+    /// **A pattern points at a folder and hits that folder itself and everything under it.**
+    /// Because matching walks from `path` itself up to the root, writing a single line
+    /// `\\server\share` hits anywhere under it. It also hits `path` itself, so a way of writing
+    /// that points directly at files, such as `C:\work\*.log`, works as well.
     ///
-    /// UNC はサーバー名だけでは遡り切れない（`\\server\share` が根）ため、サーバー単位で
-    /// 指すときは `\\server\*` と書く（このパターンはパス自身に直接一致する）。
+    /// A UNC path cannot be walked all the way up by the server name alone (`\\server\share` is
+    /// the root), so to point per server, write `\\server\*` (this pattern matches the path itself
+    /// directly).
     ///
-    /// 照合は小文字化した文字列同士で行う（Windows のパスは大文字小文字を区別しない）。
-    /// 対を成さないサロゲートを含む名前は `to_string_lossy` で置換文字になるが、ここが決めるのは
-    /// 「触るかどうか」だけで同一性の判定ではないため、#1563 の照合キーとは扱いが違う。
+    /// Matching is done between lowercased strings (Windows paths do not distinguish case). A name
+    /// containing an unpaired surrogate becomes a replacement character through `to_string_lossy`,
+    /// but what is decided here is only "whether to touch it" and not a judgment of identity, so it
+    /// is handled differently from the matching key of #1563.
     pub fn matches_at_or_under(&self, path: &Path) -> bool {
         if self.regexes.is_empty() {
             return false;
         }
         let mut current = Some(path);
         while let Some(p) = current {
-            // 区切り付きと区切り無しの**両方**で照合する。ルートの表し方が経路で変わるため、
-            // どちらか一方だけでは自然な書き方が外れる:
+            // Match with **both** the separator-terminated and the separator-less form. How the root
+            // is represented changes by route, so with only one of them a natural way of writing
+            // would be missed:
             //
-            // - 区切り無しだけ … `Z:\*`（ドライブ丸ごと）がドライブルート自身に当たらない。
-            // - 区切り付きだけ … `\\server\share` が配下に当たらない（`Path::parent()` は
-            //   ルートを `\\server\share\` と区切り付きで返す）。
+            // - Separator-less only … `Z:\*` (the whole drive) does not hit the drive root itself.
+            // - Separator-terminated only … `\\server\share` does not hit what is under it
+            //   (`Path::parent()` returns the root with a separator, as `\\server\share\`).
             let raw = p.to_string_lossy().trim().to_lowercase();
             let trimmed = normalize_for_match(&raw);
             if self
@@ -114,8 +122,9 @@ mod tests {
         PathPatterns::new(raw)
     }
 
-    /// 共有を指すパターンは、`Path::parent()` が区切り付きで返すルート（`\\server\share\`）を
-    /// 経由しても配下に当たる。末尾の区切りを落とさないと、サーバーを外したつもりで外れない。
+    /// A pattern that points at a share hits what is under it even via the root that
+    /// `Path::parent()` returns with a separator (`\\server\share\`). If the trailing separator were
+    /// not dropped, the user would think the server is excluded but it would not be.
     #[test]
     fn a_share_pattern_covers_its_subtree() {
         let p = patterns(&[r"\\server\share"]);
@@ -123,7 +132,7 @@ mod tests {
         assert!(!p.matches_at_or_under(Path::new(r"\\server\other\a.txt")));
     }
 
-    /// `Z:\*` はドライブのルート自身（区切り付きでしか表せない）にも当たる。
+    /// `Z:\*` also hits the drive root itself (which can only be represented with a separator).
     #[test]
     fn a_drive_pattern_covers_the_root_itself() {
         let p = patterns(&[r"Z:\*"]);
@@ -131,7 +140,8 @@ mod tests {
         assert!(!p.matches_at_or_under(Path::new(r"C:\")));
     }
 
-    /// 大文字小文字・前後の空白・末尾の区切りは同一性にも照合にも効かない。空要素は捨てる。
+    /// Case, surrounding whitespace and a trailing separator affect neither identity nor matching.
+    /// Empty elements are discarded.
     #[test]
     fn spelling_variants_are_normalized() {
         assert_eq!(patterns(&[r" C:\Work\ "]), patterns(&[r"c:\work"]));

@@ -16,11 +16,12 @@ impl VirtualPathExt for VirtualPath {
             .unwrap_or_else(|| panic!("{}: path={:?}", msg, self))
     }
 
-    /// 配下を持つ場所であることを前提に `join` する（#1808 で `Option` になった）。
-    /// 共有リンクを渡すと落ちるので、そちらは `join` を直に呼んで `None` を見ること。
+    /// Performs `join` on the premise that this is a location that has children (it became an
+    /// `Option` in #1808). Passing a sharing link makes it panic, so for those call `join`
+    /// directly and look at the `None`.
     fn expect_join(&self, child: &str) -> VirtualPath {
         self.join(child)
-            .unwrap_or_else(|| panic!("配下を持つ場所のはず: path={:?}, child={:?}", self, child))
+            .unwrap_or_else(|| panic!("expected children: path={:?}, child={:?}", self, child))
     }
 }
 
@@ -209,8 +210,8 @@ fn test_unc_paths() {
 fn test_special_characters() {
     let path_str = "C:\\temp\\!@#$%^&()_+-=[]{};',.~.txt";
     let p = VirtualPath::Physical(PathBuf::from(path_str));
-    // canonical URL ではセグメントがパーセントエンコードされるため、正確な
-    // エンコード結果ではなく往復で元のパスが復元できることを検証する。
+    // In a canonical URL the segments are percent-encoded, so verify that the original path is
+    // restored by a round trip, not the exact encoded result.
     assert_eq!(VirtualPath::from_string(&p.to_canonical_url()), p);
     assert_eq!(
         p.file_name(),
@@ -239,18 +240,19 @@ fn test_archive_internal_normalization() {
         archive_path: Box::new(VirtualPath::Physical(PathBuf::from("C:\\data.zip"))),
         internal_path: PathBuf::from("a\\b\\..\\c"),
     };
-    // Normalize 実行
+    // Run normalize
     let normalized = a.normalize();
     assert_eq!(normalized.to_canonical_url(), "archive:///C:/data.zip!/a/c");
 
-    // joinの挙動確認
+    // Check the behavior of join
     let joined = a
         .expect_parent("archive parent")
         .expect_join("d")
         .normalize();
 
-    // internal_path: "a\\b" の親は "a"、それに "d" を結合 -> "a\\d"
-    // 実際には PathBuf の parent() は Lexical ではないため "a\\b\\.." の親は "a\\b" になる（注意が必要）
+    // internal_path: the parent of "a\\b" is "a", and joining "d" to it gives "a\\d"
+    // In practice, PathBuf's parent() is not lexical, so the parent of "a\\b\\.." is "a\\b" (care
+    // is needed)
     assert_eq!(
         joined,
         VirtualPath::Archive {
@@ -262,7 +264,7 @@ fn test_archive_internal_normalization() {
 
 #[test]
 fn test_normalization_physical() {
-    // ".." や "." を含む物理パスの正規化テスト
+    // Normalization test of a physical path containing ".." and "."
     let p = VirtualPath::Physical(PathBuf::from("C:\\foo\\bar\\..\\baz"));
     let normalized = p.normalize();
     assert_eq!(normalized.to_canonical_url(), "file:///C:/foo/baz");
@@ -274,77 +276,79 @@ fn test_normalization_physical() {
 
 #[test]
 fn test_normalization_archive() {
-    // アーカイブ内パスの正規化
+    // Normalization of a path inside an archive
     let a = VirtualPath::Archive {
         archive_path: Box::new(VirtualPath::Physical(PathBuf::from("C:\\data.zip"))),
         internal_path: PathBuf::from("foo/bar/../baz"),
     };
 
-    // 正規化を実行
+    // Run the normalization
     let normalized = a.normalize();
 
-    // Windows環境では \ に統一されることを期待
+    // On Windows, unification to \ is expected
     let display = normalized.to_canonical_url();
     assert_eq!(display, "archive:///C:/data.zip!/foo/baz");
 }
 
 #[test]
 fn test_mixed_separators() {
-    // セパレータの混在
+    // Mixed separators
     let p = VirtualPath::Physical(PathBuf::from("C:\\foo/bar\\baz"));
     let normalized = p.normalize();
-    // 正規化によりセパレータが統一されることを期待
+    // Expect the separators to be unified by normalization
     assert_eq!(normalized.to_canonical_url(), "file:///C:/foo/bar/baz");
 }
 
 #[test]
 fn test_extended_unc_path() {
-    // \\?\ プレフィックス
+    // The \\?\ prefix
     let path_str = "\\\\?\\C:\\Very\\Long\\Path\\...";
     let p = VirtualPath::Physical(PathBuf::from(path_str));
-    // canonical URL からの往復で元の物理パスが復元できること
+    // The original physical path can be restored by a round trip through the canonical URL
     assert_eq!(VirtualPath::from_string(&p.to_canonical_url()), p);
 }
 
 #[test]
 fn test_complex_relative_paths() {
-    // 複雑な相対パス解決
+    // Complex relative path resolution
     let p = VirtualPath::Physical(PathBuf::from("C:\\a\\b\\..\\..\\c"));
     let normalized = p.normalize();
     assert_eq!(normalized.to_canonical_url(), "file:///C:/c");
 
-    // ルートを超えて遡ろうとするケース (C:\..\a -> C:\a となるべきかはPathBufの仕様依存だが、通常はルートで止まるかそのまま残る)
-    // RustのPathBuf::pushで ".." を処理する場合、ルートを超えるとそのまま ".." が残ることがあるが、
-    // 今回の normalize_path_buf 実装では pop() を使っているので、ルートで止まる挙動になるはず。
+    // A case that tries to go back up past the root (whether C:\..\a -> C:\a is correct depends on
+    // the PathBuf spec, but normally it either stops at the root or is left as is)
+    // When ".." is handled with Rust's PathBuf::push, ".." may be left as is once past the root,
+    // but the current normalize_path_buf implementation uses pop(), so it should stop at the root.
     let p2 = VirtualPath::Physical(PathBuf::from("C:\\..\\a"));
     let normalized2 = p2.normalize();
-    // C:\ から pop しても C:\ のまま等の挙動を確認
-    // WindowsのPathBufの挙動: PathBuf::from("C:\\").pop() は false (親がない)
-    // C:\.. -> C:\ となることを期待
+    // Check behavior such as C:\ staying C:\ even after pop
+    // Behavior of Windows PathBuf: PathBuf::from("C:\\").pop() is false (no parent)
+    // Expect C:\.. -> C:\
     assert_eq!(normalized2.to_canonical_url(), "file:///C:/a");
 }
 
 #[test]
 fn test_boundary_conditions() {
-    // 空パスの物理パス
+    // A physical path that is empty
     let p_empty = VirtualPath::Physical(PathBuf::from(""));
     let normalized = p_empty.normalize();
     assert_eq!(normalized.to_canonical_url(), "file:///");
 
-    // ドライブレターのみ（`C:` はドライブ相対パスなので `C:\` へ補完される）
+    // A drive letter only (`C:` is a drive-relative path, so it is completed to `C:\`)
     let p_drive = VirtualPath::Physical(PathBuf::from("C:"));
     let normalized_drive = p_drive.normalize();
     assert_eq!(normalized_drive.to_canonical_url(), "file:///C:/");
 
-    // カレントディレクトリのみ
+    // The current directory only
     let p_dot = VirtualPath::Physical(PathBuf::from("."));
     let normalized_dot = p_dot.normalize();
     assert_eq!(normalized_dot.to_canonical_url(), "file:///");
 }
 
-// #958: ドライブ相対パス（ルート区切り `\` を欠く `X:` / `X:foo`）を
-// ドライブルート基準の絶対パスへ揃える。
-/// #1489: サーバーだけの UNC は `\server`（先頭の `\` を 1 つ失った別の場所）へ畳まれない。
+// #958: Align drive-relative paths (`X:` / `X:foo`, which lack the root separator `\`) to absolute
+// paths based on the drive root.
+/// #1489: A server-only UNC is not folded into `\server` (a different location that lost one
+/// leading `\`).
 #[test]
 fn normalize_path_buf_keeps_bare_server_unc() {
     for raw in [r"\\server", r"\\server\", "//server", "//server/"] {
@@ -354,7 +358,7 @@ fn normalize_path_buf_keeps_bare_server_unc() {
             "{raw}"
         );
     }
-    // 共有以下は従来どおり。
+    // Below the share it is as before.
     assert_eq!(
         normalize_path_buf(Path::new(r"\\server\share\a\..\b")),
         PathBuf::from(r"\\server\share\b"),
@@ -363,11 +367,12 @@ fn normalize_path_buf_keeps_bare_server_unc() {
 
 #[test]
 fn test_normalize_path_buf_drive_relative() {
-    // ドライブレター単独 → ドライブルート
+    // A drive letter alone → the drive root
     assert_eq!(normalize_path_buf(Path::new("W:")), PathBuf::from(r"W:\"));
-    // 既にルートならそのまま（冪等）
+    // If it is already the root, it stays as is (idempotent)
     assert_eq!(normalize_path_buf(Path::new(r"W:\")), PathBuf::from(r"W:\"));
-    // ドライブ直下の項目パス（一覧生成で `join` した結果に相当）
+    // The path of an item directly under the drive (equivalent to the result of `join` in list
+    // generation)
     assert_eq!(
         normalize_path_buf(Path::new("W:img_01.txt")),
         PathBuf::from(r"W:\img_01.txt")
@@ -376,44 +381,47 @@ fn test_normalize_path_buf_drive_relative() {
         normalize_path_buf(Path::new(r"W:foo\bar")),
         PathBuf::from(r"W:\foo\bar")
     );
-    // ドライブ相対の `..` もルート基準で解決する
+    // A drive-relative `..` is also resolved against the root
     assert_eq!(
         normalize_path_buf(Path::new(r"W:..\x")),
         PathBuf::from(r"W:\x")
     );
 }
 
-/// #1712: 「同じ場所を指しているか」の判定キーは **`normalize()` を通した `VirtualPath`
-/// 同士の `==`**。正規 URL 文字列（`to_canonical_url()`）では判定しない。
+/// #1712: The key for judging "do these point to the same location" is **`==` between
+/// `VirtualPath`s that have passed through `normalize()`**. It is not judged by the canonical URL
+/// string (`to_canonical_url()`).
 ///
-/// 正規 URL は**両方向に外す**:
+/// The canonical URL **misses in both directions**:
 ///
-/// - ドライブ相対（#958）を揃えない。`W:` と `W:\` は `file:///W:` / `file:///W:/` に
-///   分かれたままで、揃えるのは [`normalize_path_buf`] の側。
-/// - Google Drive / Box は綴りに `file_id:表示名` を含むため、**同じフォルダーでも表示名の
-///   解決が違う経路で別文字列**になる（`gdrive://` URL から復元した形は表示名が空）。
-///   [`VirtualPath`] の `PartialEq` は file_id チェーンだけを見るのでここを取りこぼさない。
+/// - It does not align drive-relative paths (#958). `W:` and `W:\` stay split as `file:///W:` /
+///   `file:///W:/`, and the aligning is on the side of [`normalize_path_buf`].
+/// - Google Drive / Box include `file_id:display name` in the spelling, so **even for the same
+///   folder, a route whose display name resolution differs gives a different string** (the form
+///   restored from a `gdrive://` URL has an empty display name). The `PartialEq` of [`VirtualPath`]
+///   looks only at the file_id chain, so it does not miss this.
 #[test]
 fn test_same_location_identity_uses_normalized_eq() {
-    // ドライブ相対と絶対は同じ場所を指す。
+    // A drive-relative path and an absolute path point to the same location.
     let relative = VirtualPath::Physical(PathBuf::from("W:"));
     let absolute = VirtualPath::Physical(PathBuf::from(r"W:\"));
     assert_ne!(
         relative, absolute,
-        "正規化前に一致してしまうなら、そもそも正規化を挟む理由が無い"
+        "if they match before normalization, there is no reason to insert normalization at all"
     );
     assert_ne!(
         relative.to_canonical_url(),
         absolute.to_canonical_url(),
-        "正規 URL はドライブ相対を揃えない（同一性キーに使うと同じ場所を別物と見る）"
+        "the canonical URL does not align drive-relative paths (used as an identity key it sees the same location as different)"
     );
     assert_eq!(
         relative.normalize(),
         absolute.normalize(),
-        "正規化した `VirtualPath` 同士は一致すべき"
+        "normalized `VirtualPath`s should match each other"
     );
 
-    // GD は file_id チェーンが同じなら同じ場所。表示名は綴りに出るので正規 URL は割れる。
+    // For GD, the same file_id chain means the same location. The display name appears in the
+    // spelling, so the canonical URL splits.
     let named = VirtualPath::GoogleDrive {
         segments: vec![
             ("root".to_string(), "マイドライブ".to_string()),
@@ -429,19 +437,19 @@ fn test_same_location_identity_uses_normalized_eq() {
     assert_ne!(
         named.to_canonical_url(),
         unnamed.to_canonical_url(),
-        "正規 URL は表示名込み（同一性キーに使うと経路違いで別物と見る）"
+        "the canonical URL includes the display name (used as an identity key it sees different routes as different)"
     );
     assert_eq!(
         named.normalize(),
         unnamed.normalize(),
-        "file_id チェーンが同じなら同じ場所"
+        "the same file_id chain means the same location"
     );
 }
 
-// #958: `C://Windows`（ドライブレター + 二重スラッシュ）は疑似ルートではなく物理パス。
-// 判定は `normalize_path_buf` と `parent()` で共有しているので、両方で物理パスとして
-// 扱われる。単純な `contains("://")` に戻すと `parent()` がセクション見出し扱いで
-// `None` を返すようになる。
+// #958: `C://Windows` (a drive letter + a double slash) is a physical path, not a pseudo root.
+// The judgment is shared by `normalize_path_buf` and `parent()`, so it is treated as a physical
+// path by both. If it is reverted to a plain `contains("://")`, `parent()` treats it as a section
+// heading and starts returning `None`.
 #[test]
 fn test_drive_letter_with_double_slash_is_not_pseudo_root() {
     assert!(super::is_pseudo_root_path(Path::new("onedrive-root://")));
@@ -453,26 +461,31 @@ fn test_drive_letter_with_double_slash_is_not_pseudo_root() {
 
     let parent = VirtualPath::Physical(PathBuf::from("C://Windows"))
         .parent()
-        .expect("`C://Windows` の親が疑似ルート扱いで失われた");
+        .expect("the parent of `C://Windows` was lost by being treated as a pseudo root");
     match parent {
         VirtualPath::Physical(p) => {
             assert_eq!(normalize_path_buf(&p).as_os_str(), r"C:\");
         }
-        other => panic!("物理パス以外の親が返った: {:?}", other),
+        other => panic!(
+            "a parent other than a physical path was returned: {:?}",
+            other
+        ),
     }
 }
 
-/// #1302: 「URL の形か」の唯一の規則。アドレスバー入力の正規化・疑似ルート判定・未対応
-/// スキームの切り分けがこの 1 つを共有するので、ここが崩れると 3 者が同時に食い違う。
+/// #1302: The single rule for "is it the form of a URL". The normalization of address bar input,
+/// the pseudo root judgment and the separation of unsupported schemes share this one, so if it
+/// breaks, the three diverge at the same time.
 ///
-/// 表で持つのは、真の側だけを並べても**偽であるべき入力を巻き込んでいない**ことが言えない
-/// ため。ローカルパスの各形（ドライブレター / UNC / 相対 / アーカイブ成分 / シェル名）を
-/// 同じ表に入れて、片側だけの緩和・厳格化が必ずどちらかの行を割るようにしてある。
+/// It is held as a table because listing only the true side cannot show that **inputs that should
+/// be false are not swept in**. The forms of local paths (drive letter / UNC / relative / archive
+/// component / shell name) are put in the same table so that loosening or tightening on one side
+/// only always breaks one of the rows.
 #[test]
 fn test_url_scheme_accepts_only_real_schemes() {
     use super::url_scheme;
 
-    // スキームとして受けるもの（`://` を含まないスキーム名を返す）
+    // Those accepted as a scheme (returns the scheme name, which does not contain `://`)
     for (input, expected) in [
         ("dropbox://home", "dropbox"),
         ("foo://bar", "foo"),
@@ -490,8 +503,8 @@ fn test_url_scheme_accepts_only_real_schemes() {
         assert_eq!(url_scheme(input), Some(expected), "input={input:?}");
     }
 
-    // スキームではないもの。ドライブレター（1 文字）・UNC・相対・シェル名前空間・
-    // ネイティブ表記のアーカイブ内パスは、今までどおり物理パスとして通す。
+    // Those that are not schemes. A drive letter (1 character), UNC, relative, shell namespace and
+    // a native-notation path inside an archive are passed as physical paths, as before.
     for input in [
         r"C:\Users",
         "C://Windows",
@@ -511,15 +524,16 @@ fn test_url_scheme_accepts_only_real_schemes() {
     }
 }
 
-// #958: ドライブ相対の補完が他のパス形を壊さないこと。
+// #958: The completion of drive-relative paths does not break other path forms.
 #[test]
 fn test_normalize_path_buf_preserves_other_forms() {
-    // 通常の絶対パス（`.` / `..` の解決は従来どおり）
+    // A normal absolute path (the resolution of `.` / `..` is as before)
     assert_eq!(
         normalize_path_buf(Path::new(r"C:\a\b\..\.\c")),
         PathBuf::from(r"C:\a\c")
     );
-    // UNC / `\\?\` プレフィックスは補完対象外（判定が `Prefix::Disk` 限定であるため）
+    // UNC / the `\\?\` prefix are outside the completion (because the judgment is limited to
+    // `Prefix::Disk`)
     assert_eq!(
         normalize_path_buf(Path::new(r"\\server\share\foo")),
         PathBuf::from(r"\\server\share\foo")
@@ -528,30 +542,31 @@ fn test_normalize_path_buf_preserves_other_forms() {
         normalize_path_buf(Path::new(r"\\?\C:\Very\Long")),
         PathBuf::from(r"\\?\C:\Very\Long")
     );
-    // verbatim ドライブ単独形。判定を `VerbatimDisk` へ広げると `\\?\C:\` になって
-    // verbatim パスの表記が変わる。`PathBuf` の `==` は components 比較で末尾区切りの
-    // 差を吸収してしまうので、ここは文字列として比較する。
+    // The verbatim drive-only form. If the judgment is widened to `VerbatimDisk`, it becomes
+    // `\\?\C:\` and the notation of the verbatim path changes. `==` of `PathBuf` compares
+    // components and absorbs the difference of a trailing separator, so here it is compared as a
+    // string.
     assert_eq!(
         normalize_path_buf(Path::new(r"\\?\C:")).as_os_str(),
         r"\\?\C:"
     );
-    // ドライブレター + 二重スラッシュは物理パス。疑似ルートの素通しに巻き込まれず、
-    // 通常どおり `\` 区切りへ直る（`SHCreateItemFromParsingName` は `/` 混じりを拒否する）。
-    // ここも `PathBuf` の `==` では `C://Windows` と `C:\Windows` が等しくなるため
-    // 文字列として比較する。
+    // A drive letter + a double slash is a physical path. It is not swept into the pass-through of
+    // pseudo roots, and is fixed to `\` separators as usual (`SHCreateItemFromParsingName` rejects
+    // a mix with `/`). Here too, `==` of `PathBuf` makes `C://Windows` and `C:\Windows` equal, so
+    // it is compared as a string.
     assert_eq!(
         normalize_path_buf(Path::new("C://Windows")).as_os_str(),
         r"C:\Windows"
     );
-    // ルート相対（`\foo`）はドライブを持たない。PathResolver によるドライブ補完に
-    // 委ねるため、ここでは絶対パス化しない。
+    // A root-relative path (`\foo`) has no drive. It is left to the drive completion by
+    // PathResolver, so it is not made absolute here.
     assert_eq!(
         normalize_path_buf(Path::new(r"\foo\bar")),
         PathBuf::from(r"\foo\bar")
     );
-    // 疑似ルートは素通し（components を通すと `://` が `:` に畳まれて壊れる）。
-    // `PathBuf` 同士の `==` は components の比較なので `drives://` と `drives:` が
-    // 等しくなってしまう。素通しが壊れたことを検出するため文字列として比較する。
+    // Pseudo roots pass through (going through components folds `://` into `:` and breaks it).
+    // `==` between `PathBuf`s compares components, so `drives://` and `drives:` would become
+    // equal. To detect that the pass-through broke, it is compared as a string.
     for pseudo in [
         "onedrive-root://",
         "sharepoint-root://",
@@ -576,32 +591,35 @@ fn test_shell_path_creation_and_display() {
     );
 }
 
-/// ごみ箱判定（#1326）。復元系コマンドの有効条件がこれ 1 つに乗るので、**ごみ箱そのもの**を
-/// 指す表記のゆれ（大小文字・末尾の区切り）で落ちないことを固定する。
+/// The Recycle Bin judgment (#1326). The enabling condition of the restore commands rides on this
+/// one, so this pins that variation in the notation that points at **the Recycle Bin itself**
+/// (case, a trailing separator) does not break it.
 #[test]
 fn is_recycle_bin_covers_the_bin_itself() {
     let bin = VirtualPath::from_shell(RECYCLE_BIN_PARSING_NAME.to_string());
     assert!(bin.is_recycle_bin());
-    // config から読み戻したパスは小文字で来ることがある。
+    // A path read back from config can come in lowercase.
     assert!(
         VirtualPath::from_shell(RECYCLE_BIN_PARSING_NAME.to_lowercase()).is_recycle_bin(),
-        "GUID の大小文字で判定が変わってはいけない"
+        "the judgment must not change with the case of the GUID"
     );
-    // 末尾の区切りだけの違いも同じ場所。
+    // A difference of only a trailing separator is the same location too.
     assert!(VirtualPath::from_shell(format!(r"{RECYCLE_BIN_PARSING_NAME}\")).is_recycle_bin());
 }
 
-/// ごみ箱**以外**は偽。ここが緩いと、通常フォルダーでも復元がパレットに載る（#1326 の症状）。
+/// **Anything other than** the Recycle Bin is false. If this is loose, restore appears in the
+/// palette even for ordinary folders (the symptom of #1326).
 #[test]
 fn is_recycle_bin_rejects_other_locations() {
-    // 別のシェル名前空間（PC）。
+    // Another shell namespace (PC).
     assert!(
         !VirtualPath::from_shell("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}".to_string())
             .is_recycle_bin()
     );
-    // ローカルの実体パス。`$Recycle.Bin` の実体を開いていてもシェル名前空間ではない
-    // （`undelete` verb を持たないので復元はできない）。**ごみ箱の中のフォルダーへ入った
-    // ときのカレントがまさにこの形**（下の `descending_into_a_deleted_folder_lands_on_a_physical_path`）。
+    // A local real path. Even when the real `$Recycle.Bin` is open, it is not the shell namespace
+    // (it has no `undelete` verb, so restore is impossible). **The current location when entering
+    // a folder inside the Recycle Bin is exactly this form** (`descending_into_a_deleted_folder_lands_on_a_physical_path`
+    // below).
     assert!(!VirtualPath::Physical(PathBuf::from(r"C:\$Recycle.Bin\S-1-5-21")).is_recycle_bin());
     assert!(
         !VirtualPath::Physical(PathBuf::from(
@@ -612,69 +630,78 @@ fn is_recycle_bin_rejects_other_locations() {
     assert!(!VirtualPath::Physical(PathBuf::from(r"C:\work")).is_recycle_bin());
 }
 
-/// ごみ箱の中のフォルダーへ入った先は [`VirtualPath::Physical`]（#1564 / #1604 の実測）。
+/// The destination of entering a folder inside the Recycle Bin is [`VirtualPath::Physical`]
+/// (measurement of #1564 / #1604).
 ///
-/// **ここが「配下を含むで見なくてよい」根拠**。ごみ箱を列挙して得る子の解析名は
-/// `C:\$Recycle.Bin\{SID}\$R…` という絶対パス（`SIGDN_DESKTOPABSOLUTEPARSING`）なので、
-/// 一覧のダブルクリックと同じ導出（`child_for_listing_item`）を通すと `Shell` ではなく
-/// `Physical` になる。`::{645FF040-…}\<名前>` という形はここでも作られないし、シェル自身も
-/// 解決しない（`shell_filesystem.rs` の `the_shell_does_not_resolve_a_path_below_the_bin`）。
+/// **This is the grounds for "no need to look at it as including descendants".** The parsing name
+/// of a child obtained by enumerating the Recycle Bin is an absolute path of the form
+/// `C:\$Recycle.Bin\{SID}\$R…` (`SIGDN_DESKTOPABSOLUTEPARSING`), so going through the same
+/// derivation as a double-click in the list (`child_for_listing_item`) gives `Physical`, not
+/// `Shell`. The form `::{645FF040-…}\<name>` is not produced here either, and the shell itself
+/// does not resolve it (`the_shell_does_not_resolve_a_path_below_the_bin` in
+/// `shell_filesystem.rs`).
 #[test]
 fn descending_into_a_deleted_folder_lands_on_a_physical_path() {
     let bin = VirtualPath::from_shell(RECYCLE_BIN_PARSING_NAME.to_string());
-    // 実測した解析名の形（SID と `$R…` 名は環境ごとに変わるが、絶対パスであることが要点）。
+    // The form of the measured parsing name (the SID and the `$R…` name change per environment,
+    // but the point is that it is an absolute path).
     let child = bin.child_for_listing_item(
         r"C:\$Recycle.Bin\S-1-5-21-1-1-1-1000\$R1MRPYA",
         "DeletedFolder",
     );
     assert!(
         matches!(child, VirtualPath::Physical(_)),
-        "ごみ箱の子は絶対パスなので Physical になる（実際は {child:?}）"
+        "a child of the Recycle Bin is an absolute path, so it becomes Physical (actually {child:?})"
     );
     assert!(
         !child.is_recycle_bin(),
-        "降りた先はシェル名前空間ではない＝個別の「元に戻す」を出してはいけない"
+        "the destination is not the shell namespace = the individual \"Restore\" must not be shown"
     );
-    // 導出はこの形のままだが、**この形へは遷移しない**（#1672）。作られたパスを開く側
-    // （`Navigator::prepare_set_path`）が下の述語で落とす。
+    // The derivation stays in this form, but **there is no transition to this form** (#1672). The
+    // side that opens the built path (`Navigator::prepare_set_path`) rejects it with the predicate
+    // below.
     assert!(child.is_recycle_bin_internal());
 }
 
-/// ごみ箱の**内部表現**の真理値表（#1672）。ここが唯一の根拠なので、真になる形と偽になる形を
-/// 1 か所に並べて固定する。
+/// The truth table of the **internal representation** of the Recycle Bin (#1672). This is the
+/// only grounds, so the forms that are true and the forms that are false are lined up in one place
+/// and pinned.
 #[test]
 fn is_recycle_bin_internal_covers_every_shape_that_opening_a_bin_item_produces() {
-    // 一覧・ツリーが持つ子のパス（#1564 の実測形。SID と `$R…` 名は環境ごとに変わる）。
+    // The path of a child held by the list and the tree (the measured form of #1564. The SID and
+    // the `$R…` name change per environment).
     assert!(
         VirtualPath::Physical(PathBuf::from(
             r"C:\$Recycle.Bin\S-1-5-21-1-1-1-1000\$R1MRPYA"
         ))
         .is_recycle_bin_internal()
     );
-    // 深さは問わない（削除済みフォルダーの中まで降りた形）。
+    // The depth does not matter (the form that descended into a deleted folder).
     assert!(
         VirtualPath::Physical(PathBuf::from(
             r"C:\$Recycle.Bin\S-1-5-21-1-1-1-1000\$R1MRPYA\sub\deep.txt"
         ))
         .is_recycle_bin_internal()
     );
-    // ごみ箱フォルダーそのものと SID 層も内部表現（アドレスバー直打ちで到達しうる）。
+    // The Recycle Bin folder itself and the SID layer are internal representations too (they can be
+    // reached by typing directly into the address bar).
     assert!(VirtualPath::Physical(PathBuf::from(r"C:\$Recycle.Bin")).is_recycle_bin_internal());
     assert!(
         VirtualPath::Physical(PathBuf::from(r"D:\$Recycle.Bin\S-1-5-21")).is_recycle_bin_internal(),
-        "ボリュームごとに実体があるので C: 限定にしてはいけない"
+        "there is a real one per volume, so it must not be limited to C:"
     );
-    // 綴りの大小はボリュームによって割れる（FAT32 は `$RECYCLE.BIN`）。
+    // The case of the spelling differs by volume (FAT32 uses `$RECYCLE.BIN`).
     assert!(
         VirtualPath::Physical(PathBuf::from(r"E:\$RECYCLE.BIN\S-1-5-21\$RABCDEF"))
             .is_recycle_bin_internal()
     );
-    // verbatim（`\\?\C:`）もドライブなので同じ扱い（長いパスの正規化で現れる）。
+    // verbatim (`\\?\C:`) is also a drive, so it is treated the same (it appears in the
+    // normalization of long paths).
     assert!(
         VirtualPath::Physical(PathBuf::from(r"\\?\C:\$Recycle.Bin\S-1-5-21\$RABCDEF"))
             .is_recycle_bin_internal()
     );
-    // `current.join(name)` が組み立てるシェル配下形（`IDM_FILE_OPEN` / パレット Open）。
+    // The form under the shell that `current.join(name)` builds (`IDM_FILE_OPEN` / palette Open).
     assert!(
         VirtualPath::from_shell(format!(r"{RECYCLE_BIN_PARSING_NAME}\DeletedFolder"))
             .is_recycle_bin_internal()
@@ -685,25 +712,28 @@ fn is_recycle_bin_internal_covers_every_shape_that_opening_a_bin_item_produces()
             RECYCLE_BIN_PARSING_NAME.to_lowercase()
         ))
         .is_recycle_bin_internal(),
-        "GUID の大小文字と区切りの向きで判定が変わってはいけない"
+        "the judgment must not change with the case of the GUID and the direction of the separator"
     );
 
-    // ── ここから偽 ──
-    // ごみ箱そのものは開ける場所（ここを真にすると、ごみ箱自体が開けなくなる）。
+    // ── False from here ──
+    // The Recycle Bin itself is a location that can be opened (making this true would make the
+    // Recycle Bin itself unopenable).
     assert!(
         !VirtualPath::from_shell(RECYCLE_BIN_PARSING_NAME.to_string()).is_recycle_bin_internal()
     );
     assert!(
         !VirtualPath::from_shell(format!(r"{RECYCLE_BIN_PARSING_NAME}\")).is_recycle_bin_internal(),
-        "末尾の区切りだけの違いはルート"
+        "a difference of only a trailing separator is the root"
     );
-    // 名前が似ているだけの普通のファイル・フォルダー（前方一致で見ると巻き込む）。
+    // An ordinary file or folder whose name merely looks similar (a prefix match would sweep it
+    // in).
     assert!(
         !VirtualPath::Physical(PathBuf::from(r"C:\$Recycle.Bin.bak")).is_recycle_bin_internal()
     );
     assert!(!VirtualPath::Physical(PathBuf::from(r"C:\work\report.txt")).is_recycle_bin_internal());
-    // **ボリューム直下でない同名フォルダー**（PR#1685 レビュー P2）。`$Recycle.Bin` は一般の
-    // ディレクトリ名として作れるので、深さを問わず照合すると利用者のフォルダーが開けなくなる。
+    // **A folder with the same name that is not directly under the volume** (PR#1685 review P2).
+    // `$Recycle.Bin` can be created as an ordinary directory name, so matching regardless of depth
+    // would make the user's folder unopenable.
     assert!(
         !VirtualPath::Physical(PathBuf::from(r"C:\work\$Recycle.Bin")).is_recycle_bin_internal()
     );
@@ -715,9 +745,10 @@ fn is_recycle_bin_internal_covers_every_shape_that_opening_a_bin_item_produces()
         !VirtualPath::Physical(PathBuf::from(r"\\server\share\docs\$Recycle.Bin\notes.txt"))
             .is_recycle_bin_internal()
     );
-    // **UNC は共有のルート直下でも偽**（PR#1685 再レビュー）。ごみ箱の列挙が返すのは
-    // `SIGDN_DESKTOPABSOLUTEPARSING`＝ローカルドライブの絶対パスだけで、この形は出てこない。
-    // 一方 `\\server\share\$Recycle.Bin` は利用者が共有のルートに作れる普通のディレクトリ。
+    // **UNC is false even directly under the share root** (PR#1685 re-review). What the Recycle Bin
+    // enumeration returns is only `SIGDN_DESKTOPABSOLUTEPARSING` = the absolute path of a local
+    // drive, and this form does not appear. On the other hand, `\\server\share\$Recycle.Bin` is an
+    // ordinary directory that a user can create at the share root.
     assert!(
         !VirtualPath::Physical(PathBuf::from(r"\\server\share\$Recycle.Bin\notes.txt"))
             .is_recycle_bin_internal()
@@ -728,23 +759,25 @@ fn is_recycle_bin_internal_covers_every_shape_that_opening_a_bin_item_produces()
         ))
         .is_recycle_bin_internal()
     );
-    // ルートを持たないパス（ドライブ相対・相対）は「ボリューム直下」だと言えない。
+    // A path without a root (drive-relative, relative) cannot be said to be "directly under the
+    // volume".
     assert!(!VirtualPath::Physical(PathBuf::from(r"C:$Recycle.Bin")).is_recycle_bin_internal());
     assert!(
         !VirtualPath::Physical(PathBuf::from(r"$Recycle.Bin\$R1MRPYA")).is_recycle_bin_internal()
     );
-    // 別のシェル名前空間。
+    // Another shell namespace.
     assert!(
         !VirtualPath::from_shell("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}".to_string())
             .is_recycle_bin_internal()
     );
 }
 
-/// **ごみ箱を基点にした検索そのものは開ける**（#1586 と両立する, #1672）。
+/// **A search based on the Recycle Bin itself can be opened** (compatible with #1586, #1672).
 ///
-/// `Search` は基底へ再帰するので、基底がごみ箱ルートなら偽（検索結果の一覧は出る）、
-/// 基底が内部表現なら真（その項目を開く操作は止まる）。ここを一律に真へ倒すと、
-/// #1586 で通した「ごみ箱を検索して復元する」導線が丸ごと消える。
+/// `Search` recurses into the base, so if the base is the Recycle Bin root it is false (the list of
+/// search results is shown), and if the base is an internal representation it is true (the
+/// operation of opening that item is stopped). Leaning this uniformly to true would erase the whole
+/// "search the Recycle Bin and restore" route that was opened in #1586.
 #[test]
 fn is_recycle_bin_internal_passes_a_search_over_the_bin_but_not_its_results() {
     let over_bin = VirtualPath::Search {
@@ -753,20 +786,25 @@ fn is_recycle_bin_internal_passes_a_search_over_the_bin_but_not_its_results() {
         )),
         query: Box::new(SearchQuery::new("report")),
     };
-    assert!(!over_bin.is_recycle_bin_internal(), "検索の一覧は開ける");
+    assert!(
+        !over_bin.is_recycle_bin_internal(),
+        "the list of the search can be opened"
+    );
     assert!(
         over_bin.is_recycle_bin(),
-        "文脈としてはごみ箱のまま（#1586）"
+        "as a context it is still the Recycle Bin (#1586)"
     );
 
-    // 検索結果の項目を開いたとき（`child_for_listing_item` は行のロケーションをそのまま使う）。
+    // When an item of the search results is opened (`child_for_listing_item` uses the row's
+    // location as is).
     let hit = over_bin.child_for_listing_item(
         r"C:\$Recycle.Bin\S-1-5-21-1-1-1-1000\$R1MRPYA",
         "DeletedFolder",
     );
     assert!(hit.is_recycle_bin_internal());
 
-    // 入れ子アーカイブ（`archive://C:\$Recycle.Bin\…\$R….zip` を手打ちする経路）も基底で見る。
+    // A nested archive (the route of typing `archive://C:\$Recycle.Bin\…\$R….zip` by hand) is also
+    // judged by the base.
     let in_archive = VirtualPath::Archive {
         archive_path: Box::new(VirtualPath::Physical(PathBuf::from(
             r"C:\$Recycle.Bin\S-1-5-21-1-1-1-1000\$R1MRPYA.zip",
@@ -776,36 +814,41 @@ fn is_recycle_bin_internal_passes_a_search_over_the_bin_but_not_its_results() {
     assert!(in_archive.is_recycle_bin_internal());
 }
 
-/// 「ごみ箱の文脈にいるか」と「解析名がごみ箱そのものか」は別の述語（#1586 / #1604）。
+/// "Is the context the Recycle Bin" and "is the parsing name the Recycle Bin itself" are separate
+/// predicates (#1586 / #1604).
 ///
-/// **比較の中身は同じで、違うのは入力の型と `Search` の扱い。** 検索の基点として引き受けて
-/// よいかを文脈の側で判定してはいけない——透過した結果、解析名ではない `search://…` を
-/// `SHCreateItemFromParsingName` へ渡すことになる（PR#1603 レビュー P2）。
+/// **The content of the comparison is the same; what differs is the type of the input and the
+/// handling of `Search`.** Whether it may be accepted as the base of a search must not be decided
+/// on the context side — as a result of seeing through, a `search://…` that is not a parsing name
+/// would be passed to `SHCreateItemFromParsingName` (PR#1603 review P2).
 ///
-/// 配下の形（`::{645FF040-…}\<名前>`）はどちらも偽。シェルが解決せず、生成もされない
-/// （#1604 の実測。以前は文脈の側だけ真にしていたが、その形は存在しなかった）。
+/// The form below it (`::{645FF040-…}\<name>`) is false for both. The shell does not resolve it,
+/// and it is not generated either (measurement of #1604. Previously only the context side was made
+/// true, but that form did not exist).
 #[test]
 fn the_context_predicate_differs_from_the_parsing_name_one_only_in_search_transparency() {
     use super::is_recycle_bin_root_parsing_name;
 
     let root = RECYCLE_BIN_PARSING_NAME;
     assert!(is_recycle_bin_root_parsing_name(root));
-    // GUID の大小文字では変わらない（config から小文字で戻る経路がある）。
+    // It does not change with the case of the GUID (there is a route that comes back from config in
+    // lowercase).
     assert!(is_recycle_bin_root_parsing_name(&root.to_lowercase()));
-    // 末尾の区切りだけの違いはルートとして扱う。
+    // A difference of only a trailing separator is treated as the root.
     assert!(is_recycle_bin_root_parsing_name(&format!("{root}\\")));
-    // 別のシェル名前空間は偽。
+    // Another shell namespace is false.
     assert!(!is_recycle_bin_root_parsing_name(
         "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"
     ));
 
-    // 配下の形は両方とも偽。
+    // The form below it is false for both.
     let below = format!(r"{root}\DeletedFolder");
     assert!(!is_recycle_bin_root_parsing_name(&below));
     assert!(!VirtualPath::from_shell(below).is_recycle_bin());
 
-    // 唯一の違いは `Search`。文脈の側だけが基点まで透過し、生の解析名を見る側は
-    // 透過しない——`to_fs_path()` が返すのは解析名ではなく `search://…` の URL。
+    // The only difference is `Search`. Only the context side sees through to the base, and the side
+    // that looks at the raw parsing name does not — what `to_fs_path()` returns is not a parsing
+    // name but a `search://…` URL.
     let over_bin = VirtualPath::Search {
         base: Box::new(VirtualPath::from_shell(root.to_string())),
         query: Box::new(SearchQuery::new("report")),
@@ -816,11 +859,12 @@ fn the_context_predicate_differs_from_the_parsing_name_one_only_in_search_transp
     ));
 }
 
-/// ごみ箱を基点にした検索結果も「ごみ箱の文脈」（#1586）。
+/// Search results based on the Recycle Bin are also a "Recycle Bin context" (#1586).
 ///
-/// 検索結果のカレントは [`VirtualPath::Search`] で、**項目の実体パスは
-/// `C:\$Recycle.Bin\…\$R…` というローカルの物理パス**（`SIGDN_DESKTOPABSOLUTEPARSING`, #1564）。
-/// つまり項目側からはごみ箱だと判定できず、基点を透過する以外に判定の手がかりが無い。
+/// The current location of search results is [`VirtualPath::Search`], and **the real path of an
+/// item is a local physical path of the form `C:\$Recycle.Bin\…\$R…`**
+/// (`SIGDN_DESKTOPABSOLUTEPARSING`, #1564). That is, it cannot be judged to be the Recycle Bin from
+/// the item side, and there is no clue for the judgment other than seeing through to the base.
 #[test]
 fn is_recycle_bin_sees_through_a_search_over_the_bin() {
     let query = SearchQuery::new("report");
@@ -832,18 +876,18 @@ fn is_recycle_bin_sees_through_a_search_over_the_bin() {
     };
     assert!(
         over_bin.is_recycle_bin(),
-        "ごみ箱を基点にした検索結果から復元へ到達できなければならない"
+        "restore must be reachable from search results based on the Recycle Bin"
     );
 
-    // 通常フォルダーを基点にした検索結果は偽。ここが緩いと、どこで検索しても
-    // 復元がパレットに載る（#1326 が潰した症状の再来）。
+    // Search results based on an ordinary folder are false. If this is loose, restore appears in
+    // the palette wherever one searches (the return of the symptom #1326 eliminated).
     let over_folder = VirtualPath::Search {
         base: Box::new(VirtualPath::from_physical(PathBuf::from(r"C:\work"))),
         query: Box::new(query.clone()),
     };
     assert!(!over_folder.is_recycle_bin());
 
-    // 別のシェル名前空間（PC）を基点にした検索も偽。
+    // A search based on another shell namespace (PC) is also false.
     let over_pc = VirtualPath::Search {
         base: Box::new(VirtualPath::from_shell(
             "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}".to_string(),
@@ -853,8 +897,9 @@ fn is_recycle_bin_sees_through_a_search_over_the_bin() {
     assert!(!over_pc.is_recycle_bin());
 }
 
-/// ごみ箱基点の検索 URL が往復すること（#1586）。往復が壊れると、タブの復元・履歴・
-/// 登録フォルダーから戻ったときだけ基点が失われ、復元の導線が静かに消える。
+/// The search URL based on the Recycle Bin round-trips (#1586). If the round trip breaks, the base
+/// is lost only when coming back from tab restoration, history or bookmarks, and the restore route
+/// silently disappears.
 #[test]
 fn search_over_the_recycle_bin_round_trips_through_its_url() {
     let original = VirtualPath::Search {
@@ -957,16 +1002,16 @@ fn test_from_string() {
 
 #[test]
 fn test_normalize_reserved_names() {
-    // Windows 予約デバイス名がパニックせずに正規化されることを確認
+    // Confirm that Windows reserved device names are normalized without panicking
     let reserved = vec!["CON", "PRN", "AUX", "NUL", "COM1", "LPT1"];
     for name in reserved {
         let p = VirtualPath::Physical(PathBuf::from(name));
         let normalized = p.normalize();
-        // 予約名はそのまま維持されるべき
+        // Reserved names should be kept as they are
         assert_eq!(normalized.to_canonical_url(), format!("file:///{}", name));
     }
 
-    // 親ディレクトリ解決との組み合わせ
+    // Combination with parent directory resolution
     let p = VirtualPath::Physical(PathBuf::from("C:\\foo\\..\\CON"));
     let normalized = p.normalize();
     assert_eq!(normalized.to_canonical_url(), "file:///C:/CON");
@@ -974,7 +1019,7 @@ fn test_normalize_reserved_names() {
 
 #[test]
 fn test_sharepoint_path_creation_and_display() {
-    // SharePoint URL はエンコード済みで格納・表示される
+    // A SharePoint URL is stored and displayed already encoded
     let sp = VirtualPath::SharePoint {
         url: "https://contoso.sharepoint.com/sites/team/Shared%20Documents/folder/file.txt"
             .to_string(),
@@ -996,7 +1041,7 @@ fn test_sharepoint_path_creation_and_display() {
 
 #[test]
 fn test_address_bar_path_decodes_url() {
-    // SharePoint: パーセントエンコードされたセグメントがデコードされる
+    // SharePoint: percent-encoded segments are decoded
     let sp = VirtualPath::SharePoint {
         url: "https://contoso.sharepoint.com/sites/team/Shared%20Documents/folder%23name"
             .to_string(),
@@ -1006,7 +1051,7 @@ fn test_address_bar_path_decodes_url() {
         "https://contoso.sharepoint.com/sites/team/Shared Documents/folder#name"
     );
 
-    // OneDrive: 同様にデコードされる
+    // OneDrive: decoded in the same way
     let od = VirtualPath::OneDrive {
         url: "https://contoso-my.sharepoint.com/personal/user/Documents/My%20Folder".to_string(),
     };
@@ -1015,19 +1060,19 @@ fn test_address_bar_path_decodes_url() {
         "https://contoso-my.sharepoint.com/personal/user/Documents/My Folder"
     );
 
-    // 物理パスはそのまま
+    // A physical path is returned as is
     let phys = VirtualPath::Physical(PathBuf::from("C:\\foo\\bar"));
     assert_eq!(phys.address_bar_path(), "C:\\foo\\bar");
 
-    // 末尾 \ は除去される
+    // A trailing \ is removed
     let phys_trailing = VirtualPath::Physical(PathBuf::from("C:\\foo\\bar\\"));
     assert_eq!(phys_trailing.address_bar_path(), "C:\\foo\\bar");
 
-    // ドライブルートの末尾 \ は保持される
+    // The trailing \ of a drive root is kept
     let drive_root = VirtualPath::Physical(PathBuf::from("C:\\"));
     assert_eq!(drive_root.address_bar_path(), "C:\\");
 
-    // エンコードなしのURLはそのまま返る（冪等）
+    // A URL without encoding is returned as is (idempotent)
     let sp_plain = VirtualPath::SharePoint {
         url: "https://contoso.sharepoint.com/sites/team/Library".to_string(),
     };
@@ -1036,7 +1081,7 @@ fn test_address_bar_path_decodes_url() {
         "https://contoso.sharepoint.com/sites/team/Library"
     );
 
-    // Google Drive: スラッシュ区切り（スペースなし）
+    // Google Drive: slash-separated (without spaces)
     let gd = VirtualPath::GoogleDrive {
         segments: vec![
             ("root".to_string(), "Google Drive".to_string()),
@@ -1046,7 +1091,7 @@ fn test_address_bar_path_decodes_url() {
     };
     assert_eq!(gd.address_bar_path(), "Google Drive/My Folder/Sub Folder");
 
-    // Google Drive ルートのみ
+    // Google Drive root only
     let gd_root = VirtualPath::GoogleDrive {
         segments: vec![("root".to_string(), "Google Drive".to_string())],
     };
@@ -1055,13 +1100,13 @@ fn test_address_bar_path_decodes_url() {
 
 #[test]
 fn test_to_input_default_local_is_native_and_roundtrips() {
-    // ローカルパスはネイティブ表記（file:// にならない）
+    // A local path uses the native notation (it does not become file://)
     let phys = VirtualPath::Physical(PathBuf::from("C:\\foo\\My Docs"));
     assert_eq!(phys.to_input_default(), "C:\\foo\\My Docs");
-    // from_string で Physical に復元できる（round-trip）
+    // It can be restored to Physical with from_string (round-trip)
     assert_eq!(VirtualPath::from_string(&phys.to_input_default()), phys);
 
-    // UNC パスもネイティブ表記で round-trip する
+    // A UNC path also round-trips in the native notation
     let unc = VirtualPath::Physical(PathBuf::from("\\\\server\\share\\folder"));
     assert_eq!(unc.to_input_default(), "\\\\server\\share\\folder");
     assert_eq!(VirtualPath::from_string(&unc.to_input_default()), unc);
@@ -1069,7 +1114,7 @@ fn test_to_input_default_local_is_native_and_roundtrips() {
 
 #[test]
 fn test_to_input_default_cloud_keeps_canonical_url() {
-    // Google Drive は正規 URL（gdrive://）を保持し round-trip する
+    // Google Drive keeps the canonical URL (gdrive://) and round-trips
     let gd = VirtualPath::GoogleDrive {
         segments: vec![
             ("root".to_string(), "Google Drive".to_string()),
@@ -1080,7 +1125,7 @@ fn test_to_input_default_cloud_keeps_canonical_url() {
     assert!(gd.to_input_default().starts_with("gdrive://"));
     assert_eq!(VirtualPath::from_string(&gd.to_input_default()), gd);
 
-    // アーカイブは archive:// を保持する（address_bar_path だと Physical に誤判定される）
+    // An archive keeps archive:// (with address_bar_path it would be misjudged as Physical)
     let archive = VirtualPath::Archive {
         archive_path: Box::new(VirtualPath::Physical(PathBuf::from("C:\\data.zip"))),
         internal_path: PathBuf::from("images\\pic.jpg"),
@@ -1095,8 +1140,9 @@ fn test_to_input_default_cloud_keeps_canonical_url() {
 
 #[test]
 fn test_from_string_empty_body_scheme_resolves_to_root() {
-    // #773: 空ボディのクラウドスキームがそれぞれのルートへ解決されることを固定する。
-    // アドレスバー正規化（navigation.rs）が `://` を保護した後、from_string がルートを返す。
+    // #773: Pins that cloud schemes with an empty body are resolved to their respective roots.
+    // After the address bar normalization (navigation.rs) protects `://`, from_string returns the
+    // root.
     assert_eq!(
         VirtualPath::from_string("box://"),
         VirtualPath::Box {
@@ -1115,7 +1161,7 @@ fn test_from_string_empty_body_scheme_resolves_to_root() {
             segments: vec![("d0".to_string(), "pCloud".to_string())],
         }
     );
-    // ルートは各々の canonical URL と round-trip する。
+    // Each root round-trips with its own canonical URL.
     let box_root = VirtualPath::Box {
         segments: vec![("0".to_string(), "Box".to_string())],
     };
@@ -1127,7 +1173,7 @@ fn test_from_string_empty_body_scheme_resolves_to_root() {
 
 #[test]
 fn test_normalize_https_url_for_input() {
-    // 未エンコードのスペースをエンコードする
+    // Encode an unencoded space
     let result = super::url_normalizer::normalize_https_url_for_input(
         "https://contoso.sharepoint.com/sites/Team/Shared Documents",
     );
@@ -1136,7 +1182,7 @@ fn test_normalize_https_url_for_input() {
         "https://contoso.sharepoint.com/sites/Team/Shared%20Documents"
     );
 
-    // エンコード済みはそのまま（冪等）
+    // An already-encoded one stays as is (idempotent)
     let result2 = super::url_normalizer::normalize_https_url_for_input(
         "https://contoso.sharepoint.com/sites/Team/Shared%20Documents",
     );
@@ -1145,7 +1191,7 @@ fn test_normalize_https_url_for_input() {
         "https://contoso.sharepoint.com/sites/Team/Shared%20Documents"
     );
 
-    // # をパス内のフォルダー名として扱い %23 にエンコード
+    // Treat # as a folder name inside the path and encode it as %23
     let result3 = super::url_normalizer::normalize_https_url_for_input(
         "https://contoso.sharepoint.com/sites/Team/Docs/Q#A",
     );
@@ -1154,7 +1200,7 @@ fn test_normalize_https_url_for_input() {
         "https://contoso.sharepoint.com/sites/Team/Docs/Q%23A"
     );
 
-    // クエリ文字列は保持される（OneDrive ポータル URL 用）
+    // The query string is kept (for OneDrive portal URLs)
     let result4 = super::url_normalizer::normalize_https_url_for_input(
         "https://tenant-my.sharepoint.com/my?id=%2Fpersonal%2Fuser%2FDocuments",
     );
@@ -1166,7 +1212,7 @@ fn test_normalize_https_url_for_input() {
 
 #[test]
 fn test_from_string_decoded_url() {
-    // 未エンコード入力 → 内部はエンコード済み形式
+    // Unencoded input → the internal form is encoded
     let sp = VirtualPath::from_string(
         "https://contoso.sharepoint.com/sites/Team/Shared Documents/My Folder",
     );
@@ -1178,7 +1224,7 @@ fn test_from_string_decoded_url() {
         }
     );
 
-    // # を含む入力 → %23 にエンコード
+    // Input containing # → encoded as %23
     let sp2 = VirtualPath::from_string("https://contoso.sharepoint.com/sites/Team/Docs/Q#A");
     assert_eq!(
         sp2,
@@ -1190,8 +1236,8 @@ fn test_from_string_decoded_url() {
 
 #[test]
 fn test_sharepoint_path_parent() {
-    // SharePoint URL はエンコード済みで格納されるため、
-    // テスト用 URL も正規形（エンコード済み）で構築する。
+    // A SharePoint URL is stored already encoded, so the test URL is also built in the canonical
+    // (encoded) form.
     let sp = VirtualPath::from_string(
         "https://contoso.sharepoint.com/sites/team/Shared%20Documents/folder/file.txt",
     );
@@ -1213,7 +1259,7 @@ fn test_sharepoint_path_parent() {
         }
     );
 
-    // ライブラリルートには親がない
+    // The library root has no parent
     let root_parent = parent_of_parent.parent();
     assert_eq!(root_parent, None);
 }
@@ -1239,7 +1285,7 @@ fn test_sharepoint_path_file_name() {
     };
     assert_eq!(sp.file_name(), Some("file.txt".to_string()));
 
-    // エンコード済みで格納された URL から file_name() はデコードして返す
+    // file_name() decodes and returns from a URL stored encoded
     let sp_root = VirtualPath::SharePoint {
         url: "https://contoso.sharepoint.com/sites/test/Shared%20Documents".to_string(),
     };
@@ -1248,7 +1294,7 @@ fn test_sharepoint_path_file_name() {
 
 #[test]
 fn test_sharepoint_from_string() {
-    // スペースを含む URL を入力しても、格納時はエンコード済み形式になる
+    // Even if a URL containing a space is entered, it becomes the encoded form when stored
     let path_str = "https://contoso.sharepoint.com/sites/test/Shared Documents/folder/child";
     let parsed = VirtualPath::from_string(path_str);
     assert_eq!(
@@ -1268,7 +1314,7 @@ fn test_sharepoint_from_string() {
         }
     );
 
-    // sp:// は Physical として扱われる（旧スキームは非サポート）
+    // sp:// is treated as Physical (the old scheme is unsupported)
     assert!(matches!(
         VirtualPath::from_string("sp://contoso.com/sites/test/drive_id/folder"),
         VirtualPath::Physical(_)
@@ -1282,14 +1328,14 @@ fn test_parse_sharepoint_https_url() {
     let VirtualPath::SharePoint { url: parsed_url } = parsed else {
         panic!("Should be parsed as SharePoint");
     };
-    // SharePoint URL はエンコード済みで格納される（OneDrive と同じ設計）
+    // A SharePoint URL is stored encoded (the same design as OneDrive)
     assert_eq!(
         parsed_url,
         "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Folder1"
     );
 }
 
-// ─── OneDrive テスト ───────────────────────────────────────────
+// ─── OneDrive tests ────────────────────────────────────────────
 
 #[test]
 fn test_is_onedrive_url() {
@@ -1305,17 +1351,17 @@ fn test_is_onedrive_url() {
         ),
         VirtualPath::OneDrive { .. }
     ));
-    // 通常の SharePoint は OneDrive にならない
+    // An ordinary SharePoint does not become OneDrive
     assert!(matches!(
         VirtualPath::from_string("https://contoso.sharepoint.com/sites/Team/Shared Documents"),
         VirtualPath::SharePoint { .. }
     ));
-    // -my.sharepoint.com でも /sites/ があれば SharePoint
+    // Even on -my.sharepoint.com, it is SharePoint if there is /sites/
     assert!(matches!(
         VirtualPath::from_string("https://contoso-my.sharepoint.com/sites/Team/Docs"),
         VirtualPath::SharePoint { .. }
     ));
-    // -my.sharepoint.com のルートURL は OneDrive として扱う
+    // The root URL of -my.sharepoint.com is treated as OneDrive
     assert!(matches!(
         VirtualPath::from_string("https://contoso-my.sharepoint.com/"),
         VirtualPath::OneDrive { .. }
@@ -1378,8 +1424,8 @@ fn test_onedrive_parent_consumer() {
             url: "https://onedrive.live.com/Documents".to_string(),
         }
     );
-    // `Documents` はルート直下の普通のフォルダーで、親はドライブルート（0 段, #2790）。
-    // ドライブルートからは上に行けない。
+    // `Documents` is an ordinary folder directly under the root, and its parent is the drive root
+    // (0 levels, #2790). You cannot go up from the drive root.
     let drive_root = od
         .expect_parent("onedrive consumer folder")
         .expect_parent("onedrive consumer documents")
@@ -1415,7 +1461,7 @@ fn test_onedrive_parent_business() {
                 .to_string(),
         }
     );
-    // Documents がルート → None
+    // Documents is the root → None
     assert_eq!(
         od.expect_parent("onedrive business folder")
             .expect_parent("onedrive business documents")
@@ -1451,7 +1497,7 @@ fn test_onedrive_is_onedrive() {
 
 #[test]
 fn test_onedrive_from_string_precedence() {
-    // -my.sharepoint.com/personal/ は SharePoint ではなく OneDrive として分類される
+    // -my.sharepoint.com/personal/ is classified as OneDrive, not SharePoint
     let url = "https://contoso-my.sharepoint.com/personal/user_contoso_com/Documents/report.xlsx";
     let parsed = VirtualPath::from_string(url);
     assert!(
@@ -1460,11 +1506,11 @@ fn test_onedrive_from_string_precedence() {
     );
 }
 
-// ─── アドレスバー入力フローのテスト（issue #66）────────────────────────
+// ─── Tests of the address bar input flow (issue #66) ──────────────────
 
 #[test]
 fn test_address_bar_consumer_onedrive_url() {
-    // ユーザーがアドレスバーに Consumer OneDrive URL を入力した場合
+    // When the user enters a Consumer OneDrive URL in the address bar
     let url = "https://onedrive.live.com/Documents/MyFolder";
     let result = VirtualPath::from_string(url);
     assert!(
@@ -1479,7 +1525,7 @@ fn test_address_bar_consumer_onedrive_url() {
 
 #[test]
 fn test_address_bar_business_onedrive_url() {
-    // ユーザーがアドレスバーに OneDrive for Business URL を入力した場合
+    // When the user enters a OneDrive for Business URL in the address bar
     let url = "https://contoso-my.sharepoint.com/personal/user_contoso_com/Documents/folder";
     let result = VirtualPath::from_string(url);
     assert!(
@@ -1491,7 +1537,7 @@ fn test_address_bar_business_onedrive_url() {
 
 #[test]
 fn test_onedrive_live_browser_url_uses_viewid_as_item_id() {
-    // onedrive.live.com のブラウザー URL は viewid (アイテム ID) で items/{id} 形式に変換される
+    // A browser URL of onedrive.live.com is converted to the items/{id} form using viewid (the item ID)
     let url = "https://onedrive.live.com/?id=%2Fpersonal%2F351b05e83ae50a44%2FDocuments%2FTemp&viewid=ac138648%2D6f91%2D469f%2D943e%2D65bdee723b46&view=0";
     let result = VirtualPath::from_string(url);
     assert!(matches!(result, VirtualPath::OneDrive { .. }));
@@ -1506,7 +1552,7 @@ fn test_onedrive_live_browser_url_uses_viewid_as_item_id() {
 
 #[test]
 fn test_onedrive_live_browser_url_fallback_to_id_when_no_viewid() {
-    // viewid がない場合は id パラメーターからパス構築（フォールバック）
+    // When there is no viewid, the path is built from the id parameter (fallback)
     let url = "https://onedrive.live.com/?id=%2Fpersonal%2F351b05e83ae50a44%2FDocuments%2FTemp";
     let result = VirtualPath::from_string(url);
     assert!(matches!(result, VirtualPath::OneDrive { .. }));
@@ -1521,8 +1567,8 @@ fn test_onedrive_live_browser_url_fallback_to_id_when_no_viewid() {
 
 #[test]
 fn test_onedrive_portal_url_with_id_query() {
-    // ブラウザーのポータルURL（?id= クエリパラメーター付き）を正規のパスに変換する
-    // 例: SharePoint のフォルダーを開いたときのURLを L コマンドで貼り付けた場合
+    // Convert a browser portal URL (with the ?id= query parameter) to a canonical path
+    // Example: when the URL of an opened SharePoint folder is pasted with the L command
     let url = "https://contoso-my.sharepoint.com/my?id=%2Fpersonal%2Fuser%5Fcontoso%5Fonmicrosoft%5Fcom%2FDocuments%2FFolder1&ga=1";
     let result = VirtualPath::from_string(url);
     assert!(
@@ -1533,7 +1579,7 @@ fn test_onedrive_portal_url_with_id_query() {
     let VirtualPath::OneDrive { ref url } = result else {
         panic!("Should be OneDrive");
     };
-    // ?id= が展開されて正規のパスになっていること
+    // ?id= has been expanded into a canonical path
     assert_eq!(
         url,
         "https://contoso-my.sharepoint.com/personal/user_contoso_onmicrosoft_com/Documents/Folder1"
@@ -1542,7 +1588,7 @@ fn test_onedrive_portal_url_with_id_query() {
 
 #[test]
 fn test_onedrive_portal_url_id_root() {
-    // ?id= がルートを指している場合はホストのみのURLになること
+    // When ?id= points at the root, the result is a host-only URL
     let url = "https://contoso-my.sharepoint.com/my?id=%2F";
     let result = VirtualPath::from_string(url);
     assert!(matches!(result, VirtualPath::OneDrive { .. }));
@@ -1554,7 +1600,7 @@ fn test_onedrive_portal_url_id_root() {
 
 #[test]
 fn test_address_bar_sharepoint_not_classified_as_onedrive() {
-    // -my.sharepoint.com でも /personal/ がなければ SharePoint のまま
+    // Even on -my.sharepoint.com, without /personal/ it stays SharePoint
     let url = "https://contoso-my.sharepoint.com/sites/Team/Shared Documents";
     let result = VirtualPath::from_string(url);
     assert!(
@@ -1566,7 +1612,7 @@ fn test_address_bar_sharepoint_not_classified_as_onedrive() {
 
 #[test]
 fn test_address_bar_regular_sharepoint_url() {
-    // 通常の SharePoint サイト URL
+    // An ordinary SharePoint site URL
     let url = "https://contoso.sharepoint.com/sites/Team/Shared Documents";
     let result = VirtualPath::from_string(url);
     assert!(
@@ -1578,10 +1624,10 @@ fn test_address_bar_regular_sharepoint_url() {
 
 #[test]
 fn test_address_bar_onedrive_url_decoded() {
-    // URL エンコードされた Consumer OneDrive URL は normalize() 後も
-    // パスセグメントが正しくエンコードされた形で保持されること。
-    // RFC 3986 に従い、URL 内のパスセグメントは常にパーセントエンコードされた
-    // 形で格納する（スペース → %20、# → %23 など）。
+    // A URL-encoded Consumer OneDrive URL keeps its path segments in a correctly encoded form even
+    // after normalize().
+    // Following RFC 3986, path segments inside a URL are always stored in percent-encoded form
+    // (space → %20, # → %23, and so on).
     let url = "https://onedrive.live.com/Documents/My%20Folder";
     let result = VirtualPath::from_string(url);
     assert!(
@@ -1597,8 +1643,9 @@ fn test_address_bar_onedrive_url_decoded() {
 
 #[test]
 fn test_onedrive_portal_url_with_special_chars_in_folder_name() {
-    // フォルダー名に URL 構造文字（#, %, スペース等）を含む場合でも正しく処理されること
-    // # はフラグメント区切り文字として誤解釈されてはならない
+    // Folder names containing URL structural characters (#, %, space, and so on) are still handled
+    // correctly
+    // # must not be misinterpreted as the fragment delimiter
     let url = "https://contoso-my.sharepoint.com/my?id=%2Fpersonal%2Fuser%5Fcontoso%5Fonmicrosoft%5Fcom%2FDocuments%2FFolder%231&viewid=8a7402a5%2Da843%2D4398%2D8f44%2Dd3d81f8da978";
     let result = VirtualPath::from_string(url);
     assert!(matches!(result, VirtualPath::OneDrive { .. }));
@@ -1609,7 +1656,7 @@ fn test_onedrive_portal_url_with_special_chars_in_folder_name() {
         url,
         "https://contoso-my.sharepoint.com/personal/user_contoso_onmicrosoft_com/Documents/Folder%231"
     );
-    // normalize() 後も # が %23 のままであること（フラグメントとして消えないこと）
+    // # stays %23 even after normalize() (it must not vanish as a fragment)
     let normalized = result.normalize();
     let VirtualPath::OneDrive { url: stored } = normalized else {
         panic!("normalize() must preserve VirtualPath::OneDrive variant");
@@ -1623,7 +1670,7 @@ fn test_onedrive_portal_url_with_special_chars_in_folder_name() {
 
 #[test]
 fn test_onedrive_personal_vs_business() {
-    // Consumer (個人) は onedrive.live.com を含む
+    // Consumer (personal) contains onedrive.live.com
     let consumer_url = "https://onedrive.live.com/Documents/folder";
     let consumer = VirtualPath::from_string(consumer_url);
     assert!(matches!(consumer, VirtualPath::OneDrive { .. }));
@@ -1639,7 +1686,7 @@ fn test_onedrive_personal_vs_business() {
         "Consumer URL must not contain -my.sharepoint.com"
     );
 
-    // Business は {tenant}-my.sharepoint.com/personal/ を含む
+    // Business contains {tenant}-my.sharepoint.com/personal/
     let business_url =
         "https://contoso-my.sharepoint.com/personal/user_contoso_com/Documents/folder";
     let business = VirtualPath::from_string(business_url);
@@ -1656,8 +1703,8 @@ fn test_onedrive_personal_vs_business() {
         "Business URL must contain /personal/"
     );
 
-    // Consumer のドライブルート（0 セグメント）は parent() が None を返す（#2790。
-    // 1 セグメントはルート直下の項目）
+    // The drive root of Consumer (0 segments) makes parent() return None (#2790. One segment is an
+    // item directly under the root)
     let consumer_root = VirtualPath::OneDrive {
         url: "https://onedrive.live.com".to_string(),
     };
@@ -1667,7 +1714,7 @@ fn test_onedrive_personal_vs_business() {
         "Consumer zero-segment path has no parent"
     );
 
-    // Business のルート（/personal/username/Documents まで）は parent() が None を返す
+    // The root of Business (up to /personal/username/Documents) makes parent() return None
     let business_root = VirtualPath::OneDrive {
         url: "https://contoso-my.sharepoint.com/personal/user_contoso_com/Documents".to_string(),
     };
@@ -1677,7 +1724,7 @@ fn test_onedrive_personal_vs_business() {
         "Business 3-segment path has no parent"
     );
 
-    // Consumer の深いパスは parent() が正常に機能する
+    // A deep path of Consumer works normally with parent()
     let consumer_deep = VirtualPath::OneDrive {
         url: "https://onedrive.live.com/root/sub".to_string(),
     };
@@ -1686,7 +1733,7 @@ fn test_onedrive_personal_vs_business() {
         "Consumer deeper path should have a parent"
     );
 
-    // Business の深いパスは parent() が正常に機能する
+    // A deep path of Business works normally with parent()
     let business_deep = VirtualPath::OneDrive {
         url: "https://contoso-my.sharepoint.com/personal/user_contoso_com/Documents/sub"
             .to_string(),
@@ -1698,15 +1745,16 @@ fn test_onedrive_personal_vs_business() {
 }
 
 // ─────────────────────────────────────────────────────────────────────
-// OneDrive パス適正化テスト（特殊文字を含むフォルダー名）
+// OneDrive path hardening tests (folder names containing special characters)
 // ─────────────────────────────────────────────────────────────────────
 
 #[test]
 fn test_onedrive_parent_preserves_encoding() {
-    // parent() はデコード後に再エンコードして URL を構築する。
-    // `#` 等の URL 構造文字がフラグメント区切りとして誤解釈されないことを確認する。
+    // parent() decodes and then re-encodes to build the URL.
+    // Confirm that URL structural characters such as `#` are not misinterpreted as the fragment
+    // delimiter.
 
-    // Consumer: Folder#1/SubFile → parent は Folder%231
+    // Consumer: Folder#1/SubFile → the parent is Folder%231
     let consumer = VirtualPath::OneDrive {
         url: "https://onedrive.live.com/Documents/Folder%231/SubFile.txt".to_string(),
     };
@@ -1718,7 +1766,7 @@ fn test_onedrive_parent_preserves_encoding() {
         "Consumer parent() must preserve %23 encoding"
     );
 
-    // Business: Documents/Folder#1/SubFile → parent は Documents/Folder%231
+    // Business: Documents/Folder#1/SubFile → the parent is Documents/Folder%231
     let business = VirtualPath::OneDrive {
         url: "https://contoso-my.sharepoint.com/personal/user_contoso_com/Documents/Folder%231/SubFile.txt".to_string(),
     };
@@ -1734,7 +1782,7 @@ fn test_onedrive_parent_preserves_encoding() {
 
 #[test]
 fn test_onedrive_file_name_decodes_percent_encoding() {
-    // file_name() はエンコードされた最終セグメントをデコードして返す（表示用）。
+    // file_name() decodes and returns the encoded last segment (for display).
 
     let path = VirtualPath::OneDrive {
         url: "https://onedrive.live.com/Documents/Folder%231".to_string(),
@@ -1757,7 +1805,7 @@ fn test_onedrive_file_name_decodes_percent_encoding() {
 
 #[test]
 fn test_onedrive_join_encodes_child_name() {
-    // join() は子名（デコード済みファイル名）をエンコードして URL に連結する。
+    // join() encodes the child name (a decoded file name) and concatenates it to the URL.
 
     let parent = VirtualPath::OneDrive {
         url: "https://onedrive.live.com/Documents".to_string(),
@@ -1785,13 +1833,13 @@ fn test_onedrive_join_encodes_child_name() {
 }
 
 // ─────────────────────────────────────────────────────────────────────
-// SharePoint URL 適正化テスト（特殊文字を含むフォルダー名）
+// SharePoint URL hardening tests (folder names containing special characters)
 // ─────────────────────────────────────────────────────────────────────
 
 #[test]
 fn test_sharepoint_url_with_special_chars_stored_encoded() {
-    // SharePoint URL は解析後にエンコードされた形で格納される（OneDrive と同じ設計）。
-    // # を含む URL を入力した場合でも、%23 として正しく保持されることを確認する。
+    // A SharePoint URL is stored in encoded form after parsing (the same design as OneDrive).
+    // Confirm that even when a URL containing # is entered, it is correctly kept as %23.
     let url = "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Folder%231";
     let result = VirtualPath::from_string(url);
     let VirtualPath::SharePoint { url: stored } = result else {
@@ -1805,8 +1853,8 @@ fn test_sharepoint_url_with_special_chars_stored_encoded() {
 
 #[test]
 fn test_sharepoint_file_name_is_decoded() {
-    // SharePoint URL はエンコード済みで格納されるため、
-    // file_name() はデコードして表示名を返す。
+    // A SharePoint URL is stored already encoded, so file_name() decodes and returns the display
+    // name.
     let sp = VirtualPath::SharePoint {
         url: "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Folder%231".to_string(),
     };
@@ -1818,29 +1866,31 @@ fn test_sharepoint_file_name_is_decoded() {
 }
 
 // ─────────────────────────────────────────────────────────────────────
-// to_canonical_url → from_string 往復変換テスト（表駆動, #712）
+// to_canonical_url → from_string round-trip conversion test (table-driven, #712)
 //
-// canonical URL は RegisteredFolder の保存・復元や履歴・タブの永続化で使う
-// シリアライズ経路で、全バリアントが「値 → URL → 値」で元へ戻る必要がある。
-// スキームごとに個別テストをコピペで増やすと検証の粒度がばらつくため、
-// 1 行 = 1 ケースの表へ集約する。
+// The canonical URL is the serialization route used for saving and restoring a RegisteredFolder
+// and for persisting history and tabs, and every variant must come back to the original through
+// "value → URL → value". Adding individual tests per scheme by copy and paste would make the
+// granularity of verification uneven, so they are gathered into a table with 1 row = 1 case.
 //
-// 各行は期待 canonical 文字列を必ず持つ。往復だけを見る検証は生成側と解析側が
-// 同時に変われば緑のままで、永続化フォーマットの破壊的変更（＝既存の設定
-// ファイルが読めなくなる）を素通しするため、文字列そのものも固定する。
+// Every row must have the expected canonical string. A check that looks only at the round trip
+// stays green when the generating side and the parsing side change at the same time, and lets a
+// breaking change of the persistence format (= existing settings files become unreadable) slip
+// through, so the string itself is also pinned.
 //
-// 表はバリアントごとのグループで宣言する。新しいスキームを足すと、この表の定義が
-// 非網羅の `match` としてコンパイルエラーになり、グループ（＝最低 1 ケース）を
-// 足さない限り直せない。詳細は `round_trip_table!` のコメントを参照。
+// The table is declared in groups per variant. Adding a new scheme makes the definition of this
+// table a compile error as a non-exhaustive `match`, which cannot be fixed unless a group (= at
+// least 1 case) is added. See the comment of `round_trip_table!` for details.
 // ─────────────────────────────────────────────────────────────────────
 
-/// canonical URL 往復の 1 ケース。
+/// One case of the canonical URL round trip.
 struct RoundTripCase {
-    /// どの行で落ちたかを失敗メッセージに出すための名前。
+    /// A name so that the failure message shows which row failed.
     name: &'static str,
-    /// 検証対象の値。
+    /// The value under test.
     path: VirtualPath,
-    /// `path.to_canonical_url()` が返すべき文字列。`from_string()` の入力も兼ねる。
+    /// The string that `path.to_canonical_url()` must return. It doubles as the input of
+    /// `from_string()`.
     canonical: &'static str,
 }
 
@@ -1852,20 +1902,22 @@ fn rt(name: &'static str, path: VirtualPath, canonical: &'static str) -> RoundTr
     }
 }
 
-/// バリアントごとにまとめた往復ケースの表を宣言し、次の 3 つを **同じ 1 つの定義から**
-/// 生成する。
+/// Declares the table of round-trip cases grouped per variant, and generates the following three
+/// **from the same single definition**.
 ///
-/// - `round_trip_cases()` … 全グループを平坦化したケース一覧
-/// - `variant_key()` … 値 → バリアント名。ワイルドカードを含まない `match` になる
-/// - `DECLARED_VARIANT_KEYS` … 表が宣言しているバリアント名の一覧
+/// - `round_trip_cases()` … the list of cases with all groups flattened
+/// - `variant_key()` … value → variant name. It is a `match` without a wildcard
+/// - `DECLARED_VARIANT_KEYS` … the list of variant names the table declares
 ///
-/// `VirtualPath` にバリアントが増えると `variant_key()` の `match` が非網羅になり、
-/// **この表の定義そのものがコンパイルエラーになる**。直すには
-/// `キー: パターン => [ ケース… ]` のグループを足すしかなく、グループは最低 1 ケースを
-/// 要求する（`$(),+`）ので「`match` の arm だけ足して表は据え置く」ができない。
-/// 網羅の強制と代表ケースが 1 つの定義から出るため、片方だけ更新して緑になる余地がない。
+/// When a variant is added to `VirtualPath`, the `match` of `variant_key()` becomes non-exhaustive
+/// and **the definition of this table itself becomes a compile error**. The only way to fix it is
+/// to add a group of the form `key: pattern => [ case… ]`, and a group requires at least 1 case
+/// (`$(),+`), so "adding only the `match` arm and leaving the table as is" is impossible. The
+/// enforcement of exhaustiveness and the representative cases come out of one definition, so there
+/// is no room to update only one of them and stay green.
 ///
-/// パターンに `_` を書くと網羅性の検査が効かなくなるので、必ず具体的なバリアントを書く。
+/// Writing `_` in the pattern would disable the exhaustiveness check, so always write a concrete
+/// variant.
 macro_rules! round_trip_table {
     ($($key:ident: $pattern:pat => [$($case:expr),+ $(,)?]),+ $(,)?) => {
         fn round_trip_cases() -> Vec<RoundTripCase> {
@@ -1889,13 +1941,13 @@ round_trip_table! {
             VirtualPath::Physical(PathBuf::from(r"C:\Users\foo\Documents")),
             "file:///C:/Users/foo/Documents",
         ),
-        // スペースは %20 になり、ドライブレターのコロンは保持される。
+        // A space becomes %20, and the colon of the drive letter is kept.
         rt(
             "physical_space_in_segment",
             VirtualPath::Physical(PathBuf::from(r"C:\Users\foo\My Documents")),
             "file:///C:/Users/foo/My%20Documents",
         ),
-        // UNC は authority 形式（`file://server/share`）で表す。
+        // UNC is expressed in the authority form (`file://server/share`).
         rt(
             "physical_unc_share",
             VirtualPath::Physical(PathBuf::from(r"\\server\share\folder")),
@@ -1911,7 +1963,7 @@ round_trip_table! {
             },
             "archive:///C:/data.zip!/folder/file.txt",
         ),
-        // ルートは末尾の `/` まで含めて `!/` 境界（#1203）。
+        // The root includes the trailing `/` up to the `!/` boundary (#1203).
         rt(
             "archive_root",
             VirtualPath::Archive {
@@ -1920,8 +1972,8 @@ round_trip_table! {
             },
             "archive:///C:/data.zip!/",
         ),
-        // 親ディレクトリ名が `!` で終わる合法 Windows パスでも、archive_path 側が
-        // percent-encode されるため `!/` 区切りと衝突しない。
+        // Even for a legal Windows path whose parent directory name ends with `!`, the archive_path
+        // side is percent-encoded, so it does not collide with the `!/` separator.
         rt(
             "archive_bang_in_parent_dir",
             VirtualPath::Archive {
@@ -1954,7 +2006,7 @@ round_trip_table! {
             },
             "https://contoso.sharepoint.com/sites/Team",
         ),
-        // `/:f:/s/` 形式の共有リンクは正規化をスキップして格納される。
+        // A sharing link of the `/:f:/s/` form is stored with normalization skipped.
         rt(
             "sharepoint_sharing_link",
             VirtualPath::SharePoint {
@@ -1981,7 +2033,7 @@ round_trip_table! {
         ),
     ],
     GoogleDrive: VirtualPath::GoogleDrive { .. } => [
-        // id:表示名 のチェーン。表示名だけがエンコードされる（PartialEq は id で比較）。
+        // A chain of id:display name. Only the display name is encoded (PartialEq compares by id).
         rt(
             "gdrive_id_name_chain",
             VirtualPath::GoogleDrive {
@@ -2059,8 +2111,9 @@ round_trip_table! {
             sample_sftp("/home/alice/My Docs/資料"),
             "sftp://alice@example.com:22/home/alice/My%20Docs/%E8%B3%87%E6%96%99",
         ),
-        // user@ 省略時は空ユーザー。canonical でも `@` を出さない（ユーザー名を書かない入口。
-        // 匿名を意味しない）。FTP / WebDAV および `address_bar_path` と同じ扱い（#1232）。
+        // When user@ is omitted, the user is empty. The canonical URL does not emit `@` either (an
+        // entry point where no user name is written. It does not mean anonymous). The same
+        // handling as FTP / WebDAV and `address_bar_path` (#1232).
         rt(
             "sftp_empty_user",
             VirtualPath::Sftp {
@@ -2088,8 +2141,9 @@ round_trip_table! {
             sample_ftp("/", false),
             "ftp://alice@example.com:21/",
         ),
-        // user@ 省略時は空ユーザー。canonical でも `@` を出さない（ユーザー名を書かない入口。
-        // 匿名を意味しない。匿名 FTP は `anonymous@` を持つ）。
+        // When user@ is omitted, the user is empty. The canonical URL does not emit `@` either (an
+        // entry point where no user name is written. It does not mean anonymous. Anonymous FTP
+        // has `anonymous@`).
         rt(
             "ftp_empty_user",
             VirtualPath::Ftp {
@@ -2140,7 +2194,7 @@ round_trip_table! {
             },
             "davs://nas.local:5006/dav",
         ),
-        // Nextcloud の深いベースパス（/remote.php/dav/files/USER）もそのまま保持する。
+        // The deep base path of Nextcloud (/remote.php/dav/files/USER) is kept as is too.
         rt(
             "davs_nextcloud_base_path_and_multibyte",
             VirtualPath::WebDav {
@@ -2154,7 +2208,8 @@ round_trip_table! {
         ),
     ],
     S3: VirtualPath::S3 { .. } => [
-        // **短い `s3://` が HTTPS**、平文 HTTP が `s3http://`（FTP / WebDAV とは逆）。
+        // **The short `s3://` is HTTPS**, and plain HTTP is `s3http://` (the opposite of FTP /
+        // WebDAV).
         rt(
             "s3_secure_key",
             sample_s3("/my-bucket/reports/2026", true),
@@ -2165,14 +2220,14 @@ round_trip_table! {
             sample_s3("/my-bucket", false),
             "s3http://AKIAEXAMPLE@s3.ap-northeast-1.amazonaws.com:80/my-bucket",
         ),
-        // ルート `/` はバケット一覧。
+        // The root `/` is the bucket list.
         rt(
             "s3_root_is_bucket_list",
             sample_s3("/", true),
             "s3://AKIAEXAMPLE@s3.ap-northeast-1.amazonaws.com:443/",
         ),
-        // アクセスキー ID 省略（接続時にプロファイルから補完する入口）。
-        // MinIO の非既定ポートもそのまま保持する。
+        // Access key ID omitted (an entry point completed from the profile at connect time).
+        // MinIO's non-default port is kept as is too.
         rt(
             "s3_empty_access_key_and_custom_port",
             VirtualPath::S3 {
@@ -2184,7 +2239,7 @@ round_trip_table! {
             },
             "s3http://localhost:9000/bucket",
         ),
-        // キーのスペース・マルチバイトはパーセントエンコードされる。
+        // Spaces and multibyte characters in the key are percent-encoded.
         rt(
             "s3_space_and_multibyte_key",
             sample_s3("/my-bucket/My Docs/資料.txt", true),
@@ -2192,14 +2247,15 @@ round_trip_table! {
         ),
     ],
     Seafile: VirtualPath::Seafile { .. } => [
-        // **短い `seafile://` が HTTPS**、平文 HTTP が `seafilehttp://`（S3 と同じ割り当て）。
-        // ルート `/` はライブラリ一覧。user はログイン名（メールアドレス）で `@` を含む。
+        // **The short `seafile://` is HTTPS**, and plain HTTP is `seafilehttp://` (the same
+        // assignment as S3). The root `/` is the library list. The user is the account name (an email
+        // address) and contains `@`.
         rt(
             "seafile_root_is_library_list",
             sample_seafile("/", true),
             "seafile://tester@example.com@seafile.example.com:443/",
         ),
-        // ライブラリは名前でなく repo_id で識別する。
+        // A library is identified by repo_id, not by name.
         rt(
             "seafile_library",
             sample_seafile("/0f3c1a2e-5b6d-4e7f-8a9b-0c1d2e3f4a5b", true),
@@ -2215,7 +2271,8 @@ round_trip_table! {
             sample_seafile("/0f3c1a2e-5b6d-4e7f-8a9b-0c1d2e3f4a5b/docs", false),
             "seafilehttp://tester@example.com@seafile.example.com:80/0f3c1a2e-5b6d-4e7f-8a9b-0c1d2e3f4a5b/docs",
         ),
-        // user 省略（接続時にプロファイルから補完する入口）と非既定ポート。
+        // user omitted (an entry point completed from the profile at connect time) and a
+        // non-default port.
         rt(
             "seafile_empty_user_and_custom_port",
             VirtualPath::Seafile {
@@ -2229,19 +2286,20 @@ round_trip_table! {
         ),
     ],
     Mega: VirtualPath::Mega { .. } => [
-        // ホストを持たず、authority 全体がログイン名（`@` を含む）。ルートは `/`。
+        // It has no host, and the whole authority is the account name (containing `@`). The root is
+        // `/`.
         rt(
             "mega_root",
             sample_mega("/"),
             "mega://alice@example.com/",
         ),
-        // 区間はノードハンドル（base64url 8 文字）。名前ではない。
+        // A segment is a node handle (8 base64url characters). It is not a name.
         rt(
             "mega_handle_chain",
             sample_mega("/AbCd1234/EfGh5678"),
             "mega://alice@example.com/AbCd1234/EfGh5678",
         ),
-        // user 省略（登録が 1 つならそれを使う入口）。
+        // user omitted (an entry point that uses the registration if there is only one).
         rt(
             "mega_empty_user",
             VirtualPath::Mega {
@@ -2252,13 +2310,14 @@ round_trip_table! {
         ),
     ],
     Wpd: VirtualPath::Wpd { .. } => [
-        // ルートは `/`。デバイス名の空白はセグメントとして符号化される。
+        // The root is `/`. Whitespace in the device name is encoded as a segment.
         rt(
             "wpd_device_root",
             sample_wpd("Pixel 8", "/"),
             "wpd://Pixel%208/",
         ),
-        // 空白・括弧（連番付きの名前）・日本語を含む名前とパス。
+        // A name and a path containing whitespace, parentheses (a name with a sequence number) and
+        // Japanese.
         rt(
             "wpd_space_paren_and_multibyte",
             sample_wpd("Pixel 8 (2)", "/内部共有ストレージ/DCIM/写真 1.jpg"),
@@ -2274,7 +2333,7 @@ round_trip_table! {
             ),
             "search://file:///C:/Users/foo?q=report",
         ),
-        // 検索語のスペース・マルチバイトはパーセントエンコードされる。
+        // Spaces and multibyte characters in the search term are percent-encoded.
         rt(
             "search_term_space_and_multibyte",
             search_of(
@@ -2291,7 +2350,7 @@ round_trip_table! {
             ),
             "search://file:///C:/Users/foo?q=report&type=image&modified_since=2026-01-01",
         ),
-        // 検索語なし・種類だけの条件でも往復する（`q=` は空で残る）。
+        // A condition with no search term and only a type also round-trips (`q=` is left empty).
         rt(
             "search_type_only",
             search_of(
@@ -2341,7 +2400,8 @@ round_trip_table! {
             ),
             "search://file:///C:/work?q=tmp&modified_since=2026-01-01&empty=folders",
         ),
-        // タグ絞り込み（#1319）。群ごとに同じキーを繰り返して AND、群の中はカンマで OR。
+        // Tag filtering (#1319). The same key is repeated per group for AND, and within a group
+        // commas mean OR.
         rt(
             "search_tag_groups",
             search_of(
@@ -2350,7 +2410,8 @@ round_trip_table! {
             ),
             "search://file:///C:/work?q=%E5%A0%B1%E5%91%8A&tag=%E4%BD%9C%E6%A5%AD%E4%B8%AD%2C%E3%81%82%E3%81%A8%E3%81%A7%E8%AA%AD%E3%82%80&tag=%E9%87%8D%E8%A6%81",
         ),
-        // サイズ・更新日時の上限・属性（#1356）。群ごとに同じキーを繰り返して AND、群の中はカンマで OR。
+        // Size, the upper limit of the modification time, and attributes (#1356). The same key is
+        // repeated per group for AND, and within a group commas mean OR.
         rt(
             "search_size_before_attr",
             search_of(
@@ -2361,8 +2422,8 @@ round_trip_table! {
             ),
             "search://file:///C:/Users/foo?q=report&modified_before=2026-02-01&size=%3E10MB&attr=hidden%2Csystem&attr=readonly",
         ),
-        // 複数フォルダー基点（in）・除外パターン（exclude, #1400）。in は要素ごとに
-        // 同じキーを繰り返す（タグと同じ形）。
+        // Multiple folder bases (in) and exclude patterns (exclude, #1400). `in` repeats the same
+        // key per element (the same form as tags).
         rt(
             "search_in_and_exclude",
             search_of(
@@ -2373,7 +2434,8 @@ round_trip_table! {
             ),
             "search://file:///C:/Users/foo?q=report&in=src&in=D%3A%5Cdata&exclude=node_modules%2F%3B%2A.tmp",
         ),
-        // base 自身がクエリを持つ場合は `base=` へ退避して境界の衝突を避ける（#1026）。
+        // When the base itself has a query, it is set aside into `base=` to avoid a collision of
+        // the boundary (#1026).
         rt(
             "search_sharepoint_sharing_link_base",
             search_of(
@@ -2384,7 +2446,7 @@ round_trip_table! {
             ),
             "search://?base=https%3A%2F%2Fcontoso.sharepoint.com%2F%3Af%3A%2Fs%2FTeam%2FXXXX%3Fe%3Dabcd&q=report",
         ),
-        // 退避形式でも詳細フィルター（#650 / #800）が後続する。
+        // The detailed filters (#650 / #800) follow in the set-aside form too.
         rt(
             "search_sharing_link_base_with_all_filters",
             search_of(
@@ -2397,9 +2459,10 @@ round_trip_table! {
             ),
             "search://?base=https%3A%2F%2Fcontoso.sharepoint.com%2F%3Af%3A%2Fs%2FTeam%2FXXXX%3Fe%3Dabcd&q=report&type=pdf&modified_since=2026-01-01&content=VirtualPath",
         ),
-        // Dropbox はクエリを**格納時に落とす**ようになったので（#1788）、base 自身が `?` を持つ
-        // 実例にはならない。退避形式の縛りは上の共有リンクと下の入れ子 search:// が引き継ぐ。
-        // Dropbox の base はクエリ無しで位置指定形式のまま往復する。
+        // Dropbox now **drops the query when storing** (#1788), so it is no longer a real example
+        // of a base that itself has a `?`. The binding of the set-aside form is taken over by the
+        // sharing link above and the nested search:// below. The Dropbox base round-trips in the
+        // location-specified form without a query.
         rt(
             "search_dropbox_base",
             search_of(
@@ -2410,7 +2473,8 @@ round_trip_table! {
             ),
             "search://https://www.dropbox.com/home/Work?q=%E5%A0%B1%E5%91%8A%20%E6%9B%B8",
         ),
-        // 入れ子の search:// も base が必ず `?q=` を含むため退避形式になる。
+        // A nested search:// always has a base that contains `?q=`, so it also takes the set-aside
+        // form.
         rt(
             "search_nested_search_base",
             search_of(
@@ -2429,9 +2493,9 @@ round_trip_table! {
             VirtualPath::TagQuery { id: "t1".into() },
             "tag://t1",
         ),
-        // 手編集された `tags.toml` 由来の任意の id も往復する。**エンコードしない**のが
-        // 要点で、書き出し側でエスケープすると `from_string`（生の rest をそのまま id に
-        // する）と食い違って戻らなくなる（#1318）。
+        // An arbitrary id that comes from a hand-edited `tags.toml` also round-trips. The point is
+        // that it is **not encoded**; if the writing side escaped it, it would disagree with
+        // `from_string` (which uses the raw rest as the id as is) and would not come back (#1318).
         rt(
             "tag_query_non_ascii_id",
             VirtualPath::TagQuery {
@@ -2451,36 +2515,38 @@ fn search_of(base: VirtualPath, query: super::SearchQuery) -> VirtualPath {
 
 #[test]
 fn canonical_url_round_trips_for_every_case() {
-    // 最初の 1 行で panic すると、URL 形式を変えたときに「直す → 再実行 → 次の行が落ちる」
-    // を行数だけ繰り返すことになるため、全行を評価してからまとめて報告する。
+    // If it panicked at the first row, changing the URL format would repeat "fix → rerun → the
+    // next row fails" as many times as there are rows, so all rows are evaluated and reported
+    // together.
     let mut failures = Vec::new();
     for case in round_trip_cases() {
         let canonical = case.path.to_canonical_url();
         if canonical != case.canonical {
             failures.push(format!(
-                "{}: to_canonical_url() が {:?}／期待 {:?}（path={:?}）",
+                "{}: to_canonical_url() returned {:?} / expected {:?} (path={:?})",
                 case.name, canonical, case.canonical, case.path
             ));
         }
         let parsed = VirtualPath::from_string(case.canonical);
         if parsed != case.path {
             failures.push(format!(
-                "{}: from_string({:?}) が {:?}／期待 {:?}",
+                "{}: from_string({:?}) returned {:?} / expected {:?}",
                 case.name, case.canonical, parsed, case.path
             ));
         }
     }
     assert!(
         failures.is_empty(),
-        "canonical URL の往復に失敗した行 ({} 件):\n{}",
+        "rows where the canonical URL round trip failed ({} rows):\n{}",
         failures.len(),
         failures.join("\n")
     );
 }
 
-// 表が全バリアントのグループを持つことはコンパイル時に保証される（`round_trip_table!`）。
-// ここで見るのは「宣言したグループに実際のケースが入っているか」＝グループを空でなく
-// 正しいバリアントの値で埋めたか。行を別グループへ置き違えるとどちらかの集合がずれる。
+// That the table has a group for every variant is guaranteed at compile time
+// (`round_trip_table!`). What is checked here is "whether the declared groups actually contain
+// cases" = whether each group was filled with values of the right variant rather than left empty.
+// If a row is put in the wrong group, one of the two sets drifts.
 #[test]
 fn round_trip_cases_cover_every_declared_variant() {
     let covered: std::collections::BTreeSet<&str> = round_trip_cases()
@@ -2491,26 +2557,26 @@ fn round_trip_cases_cover_every_declared_variant() {
         DECLARED_VARIANT_KEYS.iter().copied().collect();
     assert_eq!(
         covered, declared,
-        "表のケースが覆うバリアントと宣言したグループが一致しないこと\
-         （左＝ケースの実値から求めたバリアント／右＝表が宣言したグループ）"
+        "the variants covered by the table's cases must match the declared groups \
+         (left = the variants derived from the actual values of the cases / right = the groups the table declared)"
     );
 }
 
 #[test]
 fn round_trip_case_names_are_unique() {
-    // 名前が重複すると失敗メッセージから行を特定できなくなる。
+    // If names are duplicated, the row cannot be identified from the failure message.
     let cases = round_trip_cases();
     let unique: std::collections::BTreeSet<&str> = cases.iter().map(|case| case.name).collect();
     assert_eq!(
         unique.len(),
         cases.len(),
-        "round_trip_cases() の name が重複している"
+        "the name in round_trip_cases() is duplicated"
     );
 }
 
 #[test]
 fn test_from_string_file_url_decodes_percent_encoding() {
-    // 標準的な percent-encode された file:// URL がデコードされて Physical になる
+    // A standard percent-encoded file:// URL is decoded and becomes Physical
     assert_eq!(
         VirtualPath::from_string("file:///C:/My%20Docs"),
         VirtualPath::Physical(std::path::PathBuf::from("C:\\My Docs"))
@@ -2519,22 +2585,22 @@ fn test_from_string_file_url_decodes_percent_encoding() {
 
 #[test]
 fn test_from_string_accepts_scheme_and_native_forms() {
-    // ネイティブパスは引き続き Physical へ解決される（入力 UX）
+    // A native path continues to be resolved to Physical (input UX)
     assert!(matches!(
         VirtualPath::from_string("C:\\Users\\foo"),
         VirtualPath::Physical(_)
     ));
-    // file:// canonical も Physical へ解決される
+    // A file:// canonical is also resolved to Physical
     assert_eq!(
         VirtualPath::from_string("file:///C:/Users/foo"),
         VirtualPath::Physical(std::path::PathBuf::from("C:\\Users\\foo"))
     );
-    // shell:// canonical は Shell へ解決される
+    // A shell:// canonical is resolved to Shell
     assert!(matches!(
         VirtualPath::from_string("shell://::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"),
         VirtualPath::Shell(_)
     ));
-    // archive:// canonical は Archive へ解決される
+    // An archive:// canonical is resolved to Archive
     assert!(matches!(
         VirtualPath::from_string("archive:///C:/data.zip!/folder"),
         VirtualPath::Archive { .. }
@@ -2543,22 +2609,22 @@ fn test_from_string_accepts_scheme_and_native_forms() {
 
 #[test]
 fn test_is_smb() {
-    // UNCパスは is_smb() == true
+    // A UNC path gives is_smb() == true
     let unc = VirtualPath::Physical(PathBuf::from("\\\\server\\share"));
     assert!(unc.is_smb());
 
     let unc_sub = VirtualPath::Physical(PathBuf::from("\\\\server\\share\\folder"));
     assert!(unc_sub.is_smb());
 
-    // ローカルパスは false
+    // A local path is false
     let local = VirtualPath::Physical(PathBuf::from("C:\\Users\\foo"));
     assert!(!local.is_smb());
 
-    // ローカルルートは false
+    // A local root is false
     let root = VirtualPath::Physical(PathBuf::from("C:\\"));
     assert!(!root.is_smb());
 
-    // Physical 以外は false
+    // Anything other than Physical is false
     let shell = VirtualPath::Shell("::{GUID}".to_string());
     assert!(!shell.is_smb());
 
@@ -2569,23 +2635,24 @@ fn test_is_smb() {
 }
 
 // ─────────────────────────────────────────────────────────────────────
-// Issue #278: from_string / is_sharepoint_sharing_url の
-// 異常系・特殊文字テスト
+// Issue #278: error-case and special-character tests for from_string /
+// is_sharepoint_sharing_url
 // ─────────────────────────────────────────────────────────────────────
 
-// --- パーセントエンコード ---
+// --- Percent-encoding ---
 
 #[test]
 fn test_from_string_encoded_slash_in_item_segment_stays_one_segment() {
-    // セグメント内の `%2F` は**名前の一部**であって区切りではない。以前は
-    // `parse_sharepoint_url_parts` が item_path を `/` 連結の 1 本の文字列で返し、
-    // `build_sharepoint_url` が `split('/')` で割り直していたため、格納した時点で
-    // `File/Name.txt` という 1 つの名前が `File` + `Name.txt` の 2 段へ潰れていた（#1794）。
+    // A `%2F` inside a segment is **part of the name**, not a separator. Previously
+    // `parse_sharepoint_url_parts` returned item_path as one string joined with `/`, and
+    // `build_sharepoint_url` split it again with `split('/')`, so the moment it was stored, the one
+    // name `File/Name.txt` was crushed into the two levels `File` + `Name.txt` (#1794).
     //
-    // このテストは以前**潰れた綴りのほうを契約として固定していた**（「`%2F` は本物の
-    // 区切りになる」を assert していた）。SharePoint がファイル名に `/` を許さないことは
-    // 「格納値が入力 URL と別の場所を指してよい」理由にならない——実在しない中間フォルダーが
-    // 親になり、`file_name()` が名前の後半だけを返す。
+    // This test used to **pin the crushed spelling as the contract** (it asserted "`%2F` becomes a
+    // real separator"). That SharePoint does not allow `/` in file names is not a reason for "the
+    // stored value may point to a different location than the input URL" — a nonexistent
+    // intermediate folder becomes the parent, and `file_name()` returns only the latter half of the
+    // name.
     let url = "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/File%2FName.txt";
     let result = VirtualPath::from_string(url);
     let VirtualPath::SharePoint { url: stored } = result.clone() else {
@@ -2593,26 +2660,26 @@ fn test_from_string_encoded_slash_in_item_segment_stays_one_segment() {
     };
     assert_eq!(
         stored, "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/File%2FName.txt",
-        "`%2F` は 1 セグメントの中に留まること（階層を増やさない）"
+        "`%2F` stays within one segment (it does not add a level)"
     );
     assert_eq!(
         result.file_name(),
         Some("File/Name.txt".to_string()),
-        "名前は `/` を含む 1 つの名前として復号されること"
+        "the name is decoded as one name that contains `/`"
     );
     assert_eq!(
         result.parent(),
         Some(VirtualPath::SharePoint {
             url: "https://contoso.sharepoint.com/sites/Team/Shared%20Documents".to_string(),
         }),
-        "親はライブラリルート——実在しない中間フォルダーを挟まないこと"
+        "the parent is the library root — no nonexistent intermediate folder is inserted"
     );
 }
 
 #[test]
 fn test_from_string_double_percent_encoding_idempotent() {
-    // %25 (エンコードされた %) は decode→encode サイクルで二重エンコードにならない（冪等）。
-    // %2520 → decode → %20 → encode → %2520 のサイクルで保持される。
+    // %25 (an encoded %) is not double-encoded by the decode→encode cycle (idempotent).
+    // It is kept through the cycle %2520 → decode → %20 → encode → %2520.
     let url = "https://contoso.sharepoint.com/sites/Team/Docs/Report%2520Q1.xlsx";
     let result = VirtualPath::from_string(url);
     let VirtualPath::SharePoint { url: stored } = result else {
@@ -2626,7 +2693,7 @@ fn test_from_string_double_percent_encoding_idempotent() {
 
 #[test]
 fn test_normalize_https_url_encoded_slash_idempotent() {
-    // normalize_https_url_for_input 自体は %2F を保持する（split は '/' のみで行う）
+    // normalize_https_url_for_input itself keeps %2F (the split is done on '/' only)
     let result = super::url_normalizer::normalize_https_url_for_input(
         "https://contoso.sharepoint.com/sites/Team/File%2FName.txt",
     );
@@ -2636,11 +2703,11 @@ fn test_normalize_https_url_encoded_slash_idempotent() {
     );
 }
 
-// --- 日本語・CJK文字 ---
+// --- Japanese and CJK characters ---
 
 #[test]
 fn test_from_string_unencoded_japanese_in_sharepoint_url() {
-    // 未エンコードの日本語文字を含む SharePoint URL は格納時にパーセントエンコードされる
+    // A SharePoint URL containing unencoded Japanese characters is percent-encoded when stored
     let url = "https://contoso.sharepoint.com/sites/Team/共有ドキュメント";
     let result = VirtualPath::from_string(url);
     let VirtualPath::SharePoint { url: stored } = result else {
@@ -2651,17 +2718,17 @@ fn test_from_string_unencoded_japanese_in_sharepoint_url() {
         "Unencoded Japanese chars must be percent-encoded in stored URL, got: {}",
         stored
     );
-    // 「共」= U+5171, UTF-8: E5 85 B1
+    // `共` = U+5171, UTF-8: E5 85 B1
     assert!(
         stored.contains("%E5%85%B1"),
-        "「共」must be encoded as %E5%85%B1, got: {}",
+        "'共' must be encoded as %E5%85%B1, got: {}",
         stored
     );
 }
 
 #[test]
 fn test_from_string_already_encoded_cjk_is_idempotent() {
-    // エンコード済み日本語（%E3%83%89 = ド）は decode→encode サイクルで二重エンコードされない
+    // Already-encoded Japanese (%E3%83%89 = `ド`) is not double-encoded by the decode→encode cycle
     let url = "https://contoso.sharepoint.com/sites/Team/%E3%83%89%E3%82%AD%E3%83%A5%E3%83%A1%E3%83%B3%E3%83%88";
     let result = VirtualPath::from_string(url);
     let VirtualPath::SharePoint { url: stored } = result else {
@@ -2675,7 +2742,7 @@ fn test_from_string_already_encoded_cjk_is_idempotent() {
 
 #[test]
 fn test_from_string_unencoded_japanese_in_onedrive_url() {
-    // 未エンコードの日本語を含む OneDrive URL → 格納時にパーセントエンコードされる
+    // A OneDrive URL containing unencoded Japanese → percent-encoded when stored
     let url = "https://onedrive.live.com/ドキュメント/フォルダー";
     let result = VirtualPath::from_string(url);
     let VirtualPath::OneDrive { url: stored } = result else {
@@ -2688,11 +2755,11 @@ fn test_from_string_unencoded_japanese_in_onedrive_url() {
     );
 }
 
-// --- 複数クエリパラメーター ---
+// --- Multiple query parameters ---
 
 #[test]
 fn test_from_string_multiple_query_params_id_not_first() {
-    // `id` パラメーターが先頭以外にある場合も正しく解析される
+    // It is parsed correctly even when the `id` parameter is not at the head
     let url = "https://contoso-my.sharepoint.com/my?ga=1&id=%2Fpersonal%2Fuser%2FDocuments%2FFolder1&view=0";
     let result = VirtualPath::from_string(url);
     let VirtualPath::OneDrive { url: stored } = result else {
@@ -2706,8 +2773,8 @@ fn test_from_string_multiple_query_params_id_not_first() {
 
 #[test]
 fn test_from_string_query_params_no_id_preserved() {
-    // OneDrive URL に `id` 以外のクエリパラメーターのみある場合は
-    // normalize 後もクエリが保持されたまま OneDrive として格納される
+    // When a OneDrive URL has only query parameters other than `id`, it is stored as OneDrive with
+    // the query kept even after normalize
     let url = "https://contoso-my.sharepoint.com/?foo=bar&baz=qux";
     let result = VirtualPath::from_string(url);
     assert!(
@@ -2715,7 +2782,7 @@ fn test_from_string_query_params_no_id_preserved() {
         "Must be OneDrive, got: {:?}",
         result
     );
-    // id がない場合は id 解決せずクエリを保持
+    // Without an id, the id is not resolved and the query is kept
     let VirtualPath::OneDrive { url: stored } = result else {
         panic!("Must be OneDrive");
     };
@@ -2729,7 +2796,7 @@ fn test_from_string_query_params_no_id_preserved() {
         "Query param baz=qux must be preserved, got: {}",
         stored
     );
-    // `id` がないため path へ変換されず、クエリ文字列がそのまま残る
+    // Without `id` it is not converted to a path, and the query string is left as is
     assert!(
         !stored.ends_with("foo") && !stored.ends_with("bar"),
         "URL must not be incorrectly path-resolved, got: {}",
@@ -2737,11 +2804,11 @@ fn test_from_string_query_params_no_id_preserved() {
     );
 }
 
-// --- スキームなし・不完全なURL ---
+// --- URLs without a scheme and incomplete URLs ---
 
 #[test]
 fn test_from_string_no_scheme_is_physical() {
-    // https:// スキームなしの SharePoint ドメインは Physical として扱われる
+    // A SharePoint domain without the https:// scheme is treated as Physical
     assert!(
         matches!(
             VirtualPath::from_string("contoso.sharepoint.com/sites/Team/Docs"),
@@ -2749,7 +2816,7 @@ fn test_from_string_no_scheme_is_physical() {
         ),
         "No-scheme URL must be Physical"
     );
-    // http:// (非 https) も Physical として扱われる
+    // http:// (non-https) is also treated as Physical
     assert!(
         matches!(
             VirtualPath::from_string("http://contoso.sharepoint.com/sites/Team/Docs"),
@@ -2759,15 +2826,15 @@ fn test_from_string_no_scheme_is_physical() {
     );
 }
 
-/// 不完全な `https://` URL（スキームだけでホストが無い）でも panic せず、**何になるか**
-/// まで固定する（#894）。
+/// An incomplete `https://` URL (a scheme only, without a host) does not panic, and **what it
+/// becomes** is also pinned (#894).
 ///
-/// 旧テスト（`test_from_string_incomplete_url_does_not_panic`）は戻り値を捨てていたため、
-/// スキームだけの入力が別のクラウド variant へ falls through する退行も緑のままだった。
-/// ホストのみの入力は `test_from_string_sharepoint_host_only_is_sharepoint` が押さえている。
+/// The old test (`test_from_string_incomplete_url_does_not_panic`) discarded the return value, so a
+/// regression in which a scheme-only input falls through to another cloud variant stayed green.
+/// The host-only input is covered by `test_from_string_sharepoint_host_only_is_sharepoint`.
 #[test]
 fn test_from_string_scheme_only_url_is_physical() {
-    // スキームだけでホストが無い ＝ どのクラウドにも一致しないので Physical へ落ちる。
+    // A scheme only without a host = it matches no cloud, so it falls to Physical.
     let scheme_only = VirtualPath::from_string("https://");
     assert!(
         matches!(scheme_only, VirtualPath::Physical(_)),
@@ -2777,7 +2844,7 @@ fn test_from_string_scheme_only_url_is_physical() {
 
 #[test]
 fn test_from_string_sharepoint_host_only_is_sharepoint() {
-    // ホストのみ（パスなし）の SharePoint URL は SharePoint として扱われる
+    // A SharePoint URL with only a host (no path) is treated as SharePoint
     let result = VirtualPath::from_string("https://contoso.sharepoint.com");
     assert!(
         matches!(result, VirtualPath::SharePoint { .. }),
@@ -2787,12 +2854,14 @@ fn test_from_string_sharepoint_host_only_is_sharepoint() {
 }
 
 // ─────────────────────────────────────────────────────────────────────
-// Issue #279: parent() の Archive内ルート・OneDrive共有リンク境界値テスト
+// Issue #279: boundary-value tests of parent() for the root inside an Archive and OneDrive sharing
+// links
 // ─────────────────────────────────────────────────────────────────────
 
 #[test]
 fn test_parent_archive_root_level_file() {
-    // ルート直下のファイルから parent() → Archive ルート（internal_path が空）が返る
+    // From a file directly under the root, parent() returns the Archive root (internal_path is
+    // empty)
     let a = VirtualPath::Archive {
         archive_path: Box::new(VirtualPath::Physical(PathBuf::from("C:\\data.zip"))),
         internal_path: PathBuf::from("file.txt"),
@@ -2803,13 +2872,13 @@ fn test_parent_archive_root_level_file() {
             archive_path: Box::new(VirtualPath::Physical(PathBuf::from("C:\\data.zip"))),
             internal_path: PathBuf::new(),
         }),
-        "ルート直下ファイルの parent() は Archive ルートを返す"
+        "parent() of a file directly under the root returns the Archive root"
     );
 }
 
 #[test]
 fn test_parent_archive_dot_internal_path() {
-    // internal_path = "." はルートと同様に扱われ、Physical 親フォルダーが返る
+    // internal_path = "." is treated like the root, and the Physical parent folder is returned
     let a = VirtualPath::Archive {
         archive_path: Box::new(VirtualPath::Physical(PathBuf::from("C:\\data.zip"))),
         internal_path: PathBuf::from("."),
@@ -2817,17 +2886,18 @@ fn test_parent_archive_dot_internal_path() {
     assert_eq!(
         a.parent(),
         Some(VirtualPath::Physical(PathBuf::from("C:\\"))),
-        "internal_path='.' は空と同様に Archive ルートとして扱い、Physical 親を返す"
+        "internal_path='.' is treated as the Archive root just like empty, and returns the Physical parent"
     );
 }
 
-/// 書庫ルートの述語は `internal_path` が空か `"."` のときだけ真（#2174）。
-/// `Physical` や書庫内のサブフォルダー、ネスト書庫の内側書庫を指す `"x/in.zip"` は偽。
+/// The archive root predicate is true only when `internal_path` is empty or `"."` (#2174).
+/// `Physical`, a subfolder inside an archive, and `"x/in.zip"`, which points at the inner archive
+/// of a nested archive, are false.
 #[test]
 fn is_archive_root_is_true_only_for_the_empty_or_dot_internal_path() {
     let outer = || Box::new(VirtualPath::Physical(PathBuf::from("C:\\o.zip")));
 
-    // 真: 書庫ルート（空 / "."）
+    // True: the archive root (empty / ".")
     assert!(
         VirtualPath::Archive {
             archive_path: Box::new(VirtualPath::Physical(PathBuf::from("C:\\data.zip"))),
@@ -2842,7 +2912,7 @@ fn is_archive_root_is_true_only_for_the_empty_or_dot_internal_path() {
         }
         .is_archive_root()
     );
-    // ネスト書庫のルートも真
+    // The root of a nested archive is also true
     assert!(
         VirtualPath::Archive {
             archive_path: Box::new(VirtualPath::Archive {
@@ -2854,7 +2924,7 @@ fn is_archive_root_is_true_only_for_the_empty_or_dot_internal_path() {
         .is_archive_root()
     );
 
-    // 偽: 書庫内のサブフォルダー
+    // False: a subfolder inside an archive
     assert!(
         !VirtualPath::Archive {
             archive_path: Box::new(VirtualPath::Physical(PathBuf::from("C:\\data.zip"))),
@@ -2862,7 +2932,8 @@ fn is_archive_root_is_true_only_for_the_empty_or_dot_internal_path() {
         }
         .is_archive_root()
     );
-    // 偽: 内側書庫を「項目として」指す外側のパス（internal_path が空でも "." でもない）
+    // False: the outer path that points at the inner archive "as an item" (internal_path is
+    // neither empty nor ".")
     assert!(
         !VirtualPath::Archive {
             archive_path: outer(),
@@ -2870,12 +2941,13 @@ fn is_archive_root_is_true_only_for_the_empty_or_dot_internal_path() {
         }
         .is_archive_root()
     );
-    // 偽: Archive でない
+    // False: not an Archive
     assert!(!VirtualPath::Physical(PathBuf::from("C:\\data.zip")).is_archive_root());
 }
 
-/// `parent()` が書庫の外へ抜けるのは `is_archive_root()` が真の場所だけ（#2174）。
-/// 述語と `parent()` の Archive 枝が別々の判定を持つ変異——片方だけ `"."` を見なくなる等——で落ちる。
+/// `parent()` leaves the archive only at a place where `is_archive_root()` is true (#2174).
+/// It fails under a mutation in which the predicate and the Archive branch of `parent()` hold
+/// separate judgments — for example only one of them stops looking at `"."`.
 #[test]
 fn parent_leaves_the_archive_exactly_where_is_archive_root_says() {
     fn leaves_archive(p: &VirtualPath) -> bool {
@@ -2892,7 +2964,7 @@ fn parent_leaves_the_archive_exactly_where_is_archive_root_says() {
         }
     }
 
-    // 物理書庫の系列
+    // The series of a physical archive
     let physical_archive = || Box::new(VirtualPath::Physical(PathBuf::from("C:\\data.zip")));
     for internal in ["a/b.txt", "a", "", "."] {
         let p = VirtualPath::Archive {
@@ -2902,11 +2974,11 @@ fn parent_leaves_the_archive_exactly_where_is_archive_root_says() {
         assert_eq!(
             p.is_archive_root(),
             leaves_archive(&p),
-            "internal_path={internal:?} で is_archive_root() と parent() の脱出判定が食い違う"
+            "with internal_path={internal:?}, is_archive_root() and the escape judgment of parent() disagree"
         );
     }
 
-    // ネスト書庫の系列
+    // The series of a nested archive
     let nested_archive = || {
         Box::new(VirtualPath::Archive {
             archive_path: Box::new(VirtualPath::Physical(PathBuf::from("C:\\o.zip"))),
@@ -2921,11 +2993,11 @@ fn parent_leaves_the_archive_exactly_where_is_archive_root_says() {
         assert_eq!(
             p.is_archive_root(),
             leaves_archive(&p),
-            "ネスト書庫内 internal_path={internal:?} で is_archive_root() と parent() の脱出判定が食い違う"
+            "inside a nested archive with internal_path={internal:?}, is_archive_root() and the escape judgment of parent() disagree"
         );
     }
 
-    // 値の固定: 書庫ルートの parent() は物理親フォルダーへ抜ける
+    // Pinning the value: parent() of the archive root exits to the physical parent folder
     assert_eq!(
         VirtualPath::Archive {
             archive_path: physical_archive(),
@@ -2934,7 +3006,8 @@ fn parent_leaves_the_archive_exactly_where_is_archive_root_says() {
         .parent(),
         Some(VirtualPath::Physical(PathBuf::from("C:\\"))),
     );
-    // 値の固定: ネスト書庫のルートの parent() は親書庫内のフォルダーへ抜ける
+    // Pinning the value: parent() of the root of a nested archive exits to a folder inside the
+    // parent archive
     assert_eq!(
         VirtualPath::Archive {
             archive_path: nested_archive(),
@@ -2950,37 +3023,40 @@ fn parent_leaves_the_archive_exactly_where_is_archive_root_says() {
 
 #[test]
 fn test_parent_physical_drive_root() {
-    // C:\ の parent() は None ではなく「ドライブ」セクション（drives://, #656）が返る
-    // → バックナビゲーションがドライブルートで止まらずドライブ一覧へ遷移できることを保証
+    // parent() of C:\ returns the "drives" section (drives://, #656), not None
+    // → guarantees that back navigation does not stop at the drive root and can move to the drive
+    // list
     let drive_root = VirtualPath::Physical(PathBuf::from("C:\\"));
     let parent = drive_root.parent();
     assert_eq!(
         parent,
         Some(VirtualPath::Physical(PathBuf::from("drives://"))),
-        "C:\\ の parent() は drives:// セクションを返す"
+        "parent() of C:\\ returns the drives:// section"
     );
-    // drives:// からは上に行けない（無限ループしない）
+    // You cannot go up from drives:// (no infinite loop)
     assert_eq!(
         parent.unwrap().parent(),
         None,
-        "drives:// の parent() は None"
+        "parent() of drives:// is None"
     );
 }
 
-// #658: WSL ディストリビューションの共有ルートの parent() は「WSL」セクション。
+// #658: parent() of the share root of a WSL distribution is the "WSL" section.
 #[test]
 fn test_parent_wsl_distribution_share_root() {
     let wsl_section = VirtualPath::Physical(PathBuf::from("wsl://"));
-    // UNC 共有ルートは `Path::parent()` が None を返すため、対策が無いとドライブ直下と
-    // 同じ枝に落ちて `drives://` が返る。新旧どちらの接頭辞でも WSL セクションへ繋ぐ。
+    // `Path::parent()` returns None for a UNC share root, so without a countermeasure it would fall
+    // into the same branch as directly under a drive and `drives://` would be returned. With either
+    // the new or the old prefix, it connects to the WSL section.
     for raw in [r"\\wsl.localhost\Ubuntu", r"\\wsl$\Ubuntu-24.04"] {
         assert_eq!(
             VirtualPath::Physical(PathBuf::from(raw)).parent(),
             Some(wsl_section.clone()),
-            "{raw} の parent() は wsl:// セクション"
+            "parent() of {raw} is the wsl:// section"
         );
     }
-    // 共有ルート配下は通常どおり 1 段上のディレクトリ（セクションへ飛ばさない）。
+    // Below the share root it is the directory one level up as usual (it does not jump to the
+    // section).
     assert_eq!(
         VirtualPath::Physical(PathBuf::from(r"\\wsl.localhost\Ubuntu\home")).parent(),
         Some(VirtualPath::Physical(PathBuf::from(
@@ -2989,12 +3065,13 @@ fn test_parent_wsl_distribution_share_root() {
     );
 }
 
-/// #1489（#2107 を置き換え）: 一般の UNC 共有ルート（`\\server\share`）の親は、その共有を
-/// 持つサーバー `\\server`。
+/// #1489 (replaces #2107): The parent of a general UNC share root (`\\server\share`) is the server
+/// `\\server` that holds that share.
 ///
-/// #2107 では `Path::parent()` が `None` を返す絶対パスをドライブ直下とみなして `drives://`
-/// （ドライブレターしか含まない「偽の階層」）を返す退行を避けるため親なしにしていた。
-/// サーバーの共有一覧ができたので、親は `drives://` ではなくサーバーになる。
+/// In #2107 there was no parent, to avoid the regression of treating an absolute path for which
+/// `Path::parent()` returns `None` as directly under a drive and returning `drives://` (a "false
+/// hierarchy" that contains only drive letters). Now that the share list of a server exists, the
+/// parent is the server, not `drives://`.
 #[test]
 fn parent_of_unc_share_root_is_its_server() {
     for (raw, server) in [
@@ -3007,24 +3084,25 @@ fn parent_of_unc_share_root_is_its_server() {
         assert_eq!(
             VirtualPath::Physical(PathBuf::from(raw)).parent(),
             Some(VirtualPath::Physical(PathBuf::from(server))),
-            "{raw} の parent() はサーバー {server}（drives:// ではない）"
+            "parent() of {raw} is the server {server} (not drives://)"
         );
     }
-    // 共有ルート配下は通常どおり 1 段上のディレクトリ。
+    // Below the share root it is the directory one level up as usual.
     assert_eq!(
         VirtualPath::Physical(PathBuf::from(r"\\server\share\folder")).parent(),
         Some(VirtualPath::Physical(PathBuf::from(r"\\server\share\"))),
-        "共有ルート配下の parent() は共有ルート自身"
+        "parent() below the share root is the share root itself"
     );
-    // 退行確認: ドライブ直下は従来どおり drives:// セクション。
+    // Regression check: directly under a drive it is the drives:// section as before.
     assert_eq!(
         VirtualPath::Physical(PathBuf::from(r"C:\")).parent(),
         Some(VirtualPath::Physical(PathBuf::from("drives://"))),
-        "C:\\ の parent() は従来どおり drives:// セクション"
+        "parent() of C:\\ is the drives:// section as before"
     );
 }
 
-/// #1489: サーバーだけの `\\server` の親はツリー末尾のシェル「ネットワーク」ノード。
+/// #1489: The parent of a server-only `\\server` is the shell "Network" node at the end of the
+/// tree.
 #[test]
 fn parent_of_server_root_is_network_node() {
     for raw in [r"\\server", r"\\server\", "//server", r"\\サーバー"] {
@@ -3033,23 +3111,25 @@ fn parent_of_server_root_is_network_node() {
             Some(VirtualPath::Shell(
                 super::NETWORK_SHELL_PARSING_NAME.to_string()
             )),
-            "{raw} の parent() はネットワークノード"
+            "parent() of {raw} is the Network node"
         );
     }
 }
 
-/// #1489: WSL ディストリビューション共有ルートの親は、一般の UNC 共有ルートの新しい親
-/// （サーバー）に奪われず `wsl://` セクションのまま（判定順の退行検出）。
+/// #1489: The parent of a WSL distribution share root is not taken over by the new parent (the
+/// server) of a general UNC share root and stays the `wsl://` section (detecting a regression in
+/// the order of judgments).
 #[test]
 fn wsl_distro_root_parent_still_wsl_section() {
     assert_eq!(
         VirtualPath::Physical(PathBuf::from(r"\\wsl.localhost\Ubuntu")).parent(),
         Some(VirtualPath::Physical(PathBuf::from("wsl://"))),
-        "WSL ディストリビューション共有ルートの parent() は wsl:// セクション"
+        "parent() of a WSL distribution share root is the wsl:// section"
     );
 }
 
-/// #1489: `\\server` の `file_name()` はホスト名（`Path::file_name()` が既に返す）。
+/// #1489: `file_name()` of `\\server` is the host name (which `Path::file_name()` already
+/// returns).
 #[test]
 fn file_name_of_server_root_is_host() {
     for (raw, host) in [(r"\\server", "server"), (r"\\サーバー", "サーバー")] {
@@ -3063,37 +3143,38 @@ fn file_name_of_server_root_is_host() {
     }
 }
 
-/// #2107: 一般の UNC 共有ルートの `file_name()` は `C:\` と同じく `None`。
+/// #2107: `file_name()` of a general UNC share root is `None`, the same as `C:\`.
 ///
-/// 消費側は `None` のとき `address_bar_path()` へフォールバックするので、ここで
-/// `server\share` のような別綴りを作らない。
+/// The consuming side falls back to `address_bar_path()` when it is `None`, so a different spelling
+/// such as `server\share` is not created here.
 #[test]
 fn test_file_name_unc_share_root_is_none_like_a_drive_root() {
     for raw in [r"\\server\share", r"\\server\share\"] {
         let vp = VirtualPath::Physical(PathBuf::from(raw));
-        assert_eq!(vp.file_name(), None, "{raw} の file_name() は None");
+        assert_eq!(vp.file_name(), None, "file_name() of {raw} is None");
         assert_eq!(
             vp.address_bar_path(),
             r"\\server\share",
-            "{raw} の address_bar_path() は末尾 \\ を落として \\\\server\\share"
+            "address_bar_path() of {raw} drops the trailing \\ and gives \\\\server\\share"
         );
     }
-    // 対比: ドライブルートも同じく file_name() は None、address_bar_path() は末尾 \ を保持。
+    // Contrast: for a drive root too, file_name() is None, and address_bar_path() keeps the
+    // trailing \.
     let drive_root = VirtualPath::Physical(PathBuf::from(r"C:\"));
-    assert_eq!(drive_root.file_name(), None, "C:\\ の file_name() は None");
+    assert_eq!(drive_root.file_name(), None, "file_name() of C:\\ is None");
     assert_eq!(
         drive_root.address_bar_path(),
         r"C:\",
-        "C:\\ の address_bar_path() は末尾 \\ を保持する"
+        "address_bar_path() of C:\\ keeps the trailing \\"
     );
 }
 
-/// Business 形式の共有リンク（`/:f:/g/`）に**親は無い**（#1796）。
+/// A Business-form sharing link (`/:f:/g/`) has **no parent** (#1796).
 ///
-/// このテストは以前、`parent()` が `%3Af%3A/g/personal/user_contoso_com` を返すことを
-/// 「完全一致で」固定していた。**それは欠陥を契約として書き写したもの**で、返る値は
-/// 開くことも共有リンクと判別することもできない URL だった（`:f:` はライブラリ名でも
-/// フォルダー名でもなく、`?e=…` トークンも落ちる）。
+/// This test used to pin, "by exact match", that `parent()` returns
+/// `%3Af%3A/g/personal/user_contoso_com`. **That copied a defect down as a contract**, and the
+/// returned value was a URL that could neither be opened nor distinguished from a sharing link
+/// (`:f:` is neither a library name nor a folder name, and the `?e=…` token is also dropped).
 #[test]
 fn test_parent_onedrive_business_sharing_link_nested() {
     let od = VirtualPath::OneDrive {
@@ -3103,48 +3184,48 @@ fn test_parent_onedrive_business_sharing_link_nested() {
     assert_eq!(
         od.parent(),
         None,
-        "Business 共有リンクは不透明な locator なので上位階層を持たない"
+        "a Business sharing link is an opaque locator, so it has no upper level"
     );
 }
 
 #[test]
 fn test_parent_onedrive_business_sharing_link_boundary() {
-    // Business 形式で segments.len() == 3 のとき parent() は None を返す
-    // （Business のルート閾値 = 3）
+    // In the Business form, when segments.len() == 3, parent() returns None
+    // (the Business root threshold = 3)
     let od_at_threshold = VirtualPath::OneDrive {
         url: "https://contoso-my.sharepoint.com/personal/user_contoso_com/Documents".to_string(),
     };
     assert_eq!(
         od_at_threshold.parent(),
         None,
-        "Business OneDrive: 3セグメントは parent() が None（ルート）"
+        "Business OneDrive: with 3 segments parent() is None (the root)"
     );
 
-    // 4セグメントはまだ親がある
+    // With 4 segments there is still a parent
     let od_above_threshold = VirtualPath::OneDrive {
         url: "https://contoso-my.sharepoint.com/personal/user_contoso_com/Documents/Folder"
             .to_string(),
     };
     assert!(
         od_above_threshold.parent().is_some(),
-        "Business OneDrive: 4セグメントは parent() が Some"
+        "Business OneDrive: with 4 segments parent() is Some"
     );
 }
 
-// --- is_sharepoint_sharing_url: 境界値 ---
+// --- is_sharepoint_sharing_url: boundary values ---
 
 #[test]
 fn test_is_sharepoint_sharing_url_various_type_prefixes() {
-    // 各種ファイルタイプのプレフィックス（:u:, :w:, :x:, :p:, :b:）はすべて共有リンクと判定される
+    // The prefixes of the various file types (:u:, :w:, :x:, :p:, :b:) are all judged to be sharing links
     let sharing_urls = [
-        "https://contoso.sharepoint.com/:f:/s/Team/AbCdEfGhIj?e=xxxx", // フォルダー
-        "https://contoso.sharepoint.com/:u:/s/Team/AbCdEfGhIj?e=xxxx", // ファイル
+        "https://contoso.sharepoint.com/:f:/s/Team/AbCdEfGhIj?e=xxxx", // folder
+        "https://contoso.sharepoint.com/:u:/s/Team/AbCdEfGhIj?e=xxxx", // file
         "https://contoso.sharepoint.com/:b:/s/Team/AbCdEfGhIj?e=xxxx", // OneNote
         "https://contoso.sharepoint.com/:w:/s/Team/AbCdEfGhIj?e=xxxx", // Word
         "https://contoso.sharepoint.com/:x:/s/Team/AbCdEfGhIj?e=xxxx", // Excel
         "https://contoso.sharepoint.com/:p:/s/Team/AbCdEfGhIj?e=xxxx", // PowerPoint
-        "https://contoso-my.sharepoint.com/:f:/g/personal/user/AbCd",  // 個人用 OneDrive
-        "https://1drv.ms/f/c/abc123def456",                            // 短縮リンク
+        "https://contoso-my.sharepoint.com/:f:/g/personal/user/AbCd",  // personal OneDrive
+        "https://1drv.ms/f/c/abc123def456",                            // short link
     ];
     for url in &sharing_urls {
         assert!(
@@ -3157,11 +3238,11 @@ fn test_is_sharepoint_sharing_url_various_type_prefixes() {
 
 #[test]
 fn test_is_sharepoint_sharing_url_false_cases() {
-    // 共有リンクではない URL は false を返す
+    // A URL that is not a sharing link returns false
     let non_sharing = [
         "https://contoso.sharepoint.com/sites/Team/Shared%20Documents",
-        "https://contoso.sharepoint.com/sites/:Team/Docs", // /: はあるが :/s/ がない
-        "https://contoso.sharepoint.com/:f:/r/Team/AbCdEf", // :/r/ は未対応
+        "https://contoso.sharepoint.com/sites/:Team/Docs", // has /: but no :/s/
+        "https://contoso.sharepoint.com/:f:/r/Team/AbCdEf", // :/r/ is unsupported
         "https://contoso-my.sharepoint.com/personal/user/Documents",
         "C:\\local\\path",
         "",
@@ -3175,56 +3256,58 @@ fn test_is_sharepoint_sharing_url_false_cases() {
     }
 }
 
-/// **短縮リンクはホストで判定する**（PR #1814 レビュー P2）。
+/// **A short link is judged by the host** (PR #1814 review P2).
 ///
-/// `1drv.ms` は OneDrive / SharePoint の**項目名として実在しうる綴り**なので、部分文字列で
-/// 拾うと通常のフォルダーが共有リンク扱いになる。実測では `parent()` が `None`・
-/// `is_root_location()` が真になり、パンくずが途中で切れて「上へ」が消え、#1164 の転送元
-/// ルートガードにも掛かっていた。
+/// `1drv.ms` is a **spelling that can really exist as an item name** in OneDrive / SharePoint, so
+/// picking it up by substring would treat an ordinary folder as a sharing link. In measurement,
+/// `parent()` became `None` and `is_root_location()` became true, the breadcrumbs were cut off
+/// halfway and "Up" disappeared, and the source root guard of #1164 was also triggered.
 ///
-/// 構造マーカー側（`/:f:/s/`）に同じ穴は無い——`:` は項目名に使えない文字なので、名前と
-/// 衝突しない。ここで縛るのはホスト判定の側だけ。
+/// The structural marker side (`/:f:/s/`) has no such hole — `:` is a character that cannot be
+/// used in an item name, so it does not collide with names. What is bound here is only the host
+/// judgment side.
 #[test]
 fn only_the_1drv_ms_host_is_a_short_sharing_link() {
     for url in [
         "https://1drv.ms/f/s!abcd?e=xyz",
         "https://1drv.ms/f/c/abc123def456",
-        // ホストの大小は URL の規約どおり無視する。
+        // The case of the host is ignored, following the URL convention.
         "https://1DRV.MS/f/s!abcd",
     ] {
         assert!(
             VirtualPath::is_onedrive_short_link(url),
-            "短縮リンク: {url}"
+            "short link: {url}"
         );
         assert!(
             VirtualPath::is_sharepoint_sharing_url(url),
-            "共有リンク: {url}"
+            "sharing link: {url}"
         );
     }
 
     for url in [
-        // `1drv.ms` という名前のフォルダー。ここが本来の欠陥。
+        // A folder named `1drv.ms`. This is the original defect.
         "https://contoso-my.sharepoint.com/personal/u/Documents/1drv.ms/Sub",
         "https://contoso-my.sharepoint.com/personal/u/Documents/1drv.ms",
         "https://contoso.sharepoint.com/sites/Team/Docs/1drv.ms/Sub",
-        // クエリの値に出てくる場合も同じ。
+        // The same when it appears in a query value.
         "https://contoso-my.sharepoint.com/personal/u/Documents/Sub?src=1drv.ms",
-        // 別ホストのサブドメイン・接尾辞は短縮リンクではない。
+        // A subdomain or a suffix of another host is not a short link.
         "https://evil.example.com/1drv.ms/x",
         "https://not1drv.ms/f/abc",
     ] {
         assert!(
             !VirtualPath::is_onedrive_short_link(url),
-            "短縮リンクではない: {url}"
+            "not a short link: {url}"
         );
         assert!(
             !VirtualPath::is_sharepoint_sharing_url(url),
-            "共有リンクではない: {url}"
+            "not a sharing link: {url}"
         );
     }
 
-    // **動詞まで見て初めて欠陥が閉じたと言える。** 述語だけ直して合流点の挙動を見ないと、
-    // `parent()` / `is_root_location()` の取り違えを取りこぼす。
+    // **The defect can be called closed only once the verbs are looked at too.** If only the
+    // predicate is fixed and the behavior at the merge point is not looked at, a mix-up of
+    // `parent()` / `is_root_location()` is missed.
     let named = VirtualPath::from_string(
         "https://contoso-my.sharepoint.com/personal/u/Documents/1drv.ms/Sub",
     );
@@ -3232,17 +3315,17 @@ fn only_the_1drv_ms_host_is_a_short_sharing_link() {
     assert_eq!(
         named.parent().map(|p| p.to_canonical_url()),
         Some("https://contoso-my.sharepoint.com/personal/u/Documents/1drv.ms".to_string()),
-        "`1drv.ms` という名前のフォルダーの親は従来どおり 1 段上"
+        "the parent of a folder named `1drv.ms` is one level up as before"
     );
     assert!(
         !named.is_root_location(),
-        "通常の項目がルート扱い（＝転送元ガードの対象）になってはいけない"
+        "an ordinary item must not be treated as a root (= a target of the source guard)"
     );
 }
 
 #[test]
 fn test_from_string_sharing_link_various_prefixes_stored_as_is() {
-    // 各種プレフィックスの共有リンクは正規化をスキップしてそのまま格納される
+    // Sharing links with various prefixes are stored as is, with normalization skipped
     let urls = [
         "https://contoso.sharepoint.com/:u:/s/Team/AbCdEfGhIj?e=xxxx",
         "https://contoso.sharepoint.com/:w:/s/Team/AbCdEfGhIj?e=xxxx",
@@ -3260,11 +3343,11 @@ fn test_from_string_sharing_link_various_prefixes_stored_as_is() {
     }
 }
 
-// ─── parse_sharepoint_url_parts デコードテスト ─────────────────────────────
+// ─── parse_sharepoint_url_parts decoding tests ─────────────────────────────
 
 #[test]
 fn test_parse_sharepoint_url_parts_decodes_default_site_library() {
-    // デフォルトサイト（/sites/ なし）のライブラリ名がデコードされること
+    // The library name of the default site (without /sites/) is decoded
     let (site_url, library, item_segments) =
         VirtualPath::parse_sharepoint_url_parts("https://tenant.sharepoint.com/Shared%20Documents")
             .expect("Should parse");
@@ -3275,7 +3358,7 @@ fn test_parse_sharepoint_url_parts_decodes_default_site_library() {
 
 #[test]
 fn test_parse_sharepoint_url_parts_decodes_normal_site_library() {
-    // 通常サイトのライブラリ名がデコードされること
+    // The library name of an ordinary site is decoded
     let (site_url, library, item_segments) = VirtualPath::parse_sharepoint_url_parts(
         "https://contoso.sharepoint.com/sites/Team/Shared%20Documents",
     )
@@ -3287,7 +3370,7 @@ fn test_parse_sharepoint_url_parts_decodes_normal_site_library() {
 
 #[test]
 fn test_parse_sharepoint_url_parts_decodes_item_path() {
-    // アイテムパスのセグメントもデコードされること
+    // The segments of the item path are decoded too
     let (_, library, item_segments) = VirtualPath::parse_sharepoint_url_parts(
         "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/My%20Report.xlsx",
     )
@@ -3302,7 +3385,7 @@ fn test_parse_sharepoint_url_parts_decodes_item_path() {
 
 #[test]
 fn test_parse_sharepoint_url_parts_decodes_site_name() {
-    // サイト名にスペースが含まれる場合もデコードされること
+    // It is decoded when the site name contains a space too
     let (site_url, _, _) = VirtualPath::parse_sharepoint_url_parts(
         "https://contoso.sharepoint.com/sites/Team%20Site/Documents",
     )
@@ -3313,33 +3396,37 @@ fn test_parse_sharepoint_url_parts_decodes_site_name() {
     );
 }
 
-// ─── #1794: アイテム名に含まれる `/`（`%2F`）は階層に化けない ──────────────────
+// ─── #1794: a `/` (`%2F`) contained in an item name does not turn into a hierarchy ──────────
 //
-// 所在は「セグメント列が正」。`/` 連結の 1 本の文字列にした時点で、`a/b` という 1 つの名前と
-// `a` + `b` の 2 段が同じ文字列に潰れ、書き戻すときに割り戻せない（#1645 と同型）。
+// The location treats "the segment sequence as the truth". The moment it is made into one string
+// joined with `/`, the one name `a/b` and the two levels `a` + `b` are crushed into the same
+// string, and cannot be split back when written back (the same type as #1645).
 //
-// SharePoint / OneDrive は名前に `/` を許さないので、この綴りが現れる入口は URL の手打ち・
-// 貼り付けと外部からコピーした webUrl に限られる。それでも**格納値が入力 URL と別の場所を
-// 指す**のは欠陥で、実在しない中間フォルダーが親になり `file_name()` が名前の後半だけを返す。
+// SharePoint / OneDrive do not allow `/` in names, so the entry points where this spelling appears
+// are limited to typing or pasting a URL by hand and a webUrl copied from outside. Even so, **the
+// stored value pointing to a different location than the input URL** is a defect: a nonexistent
+// intermediate folder becomes the parent, and `file_name()` returns only the latter half of the
+// name.
 
-/// SharePoint の 3 つのサイト形式すべてで、アイテム位置の `%2F` が 1 セグメントに留まること。
+/// In all 3 site forms of SharePoint, a `%2F` at the item position stays within one segment.
 ///
-/// ライブラリ名の位置は `urlencoding::encode(library)` が単一の値に効くので以前から保たれて
-/// いた——**壊れていたのはアイテム位置だけ**という対照を、同じ 1 本のテストで押さえる。
+/// The library name position had been kept all along, because `urlencoding::encode(library)` works
+/// on a single value — the contrast that **only the item position was broken** is pinned in this
+/// same single test.
 #[test]
 fn test_sharepoint_encoded_slash_stays_in_one_item_segment_for_all_site_forms() {
     for (url, expected_parent) in [
-        // 通常サイト（/sites/）
+        // Ordinary site (/sites/)
         (
             "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/a%2Fb",
             "https://contoso.sharepoint.com/sites/Team/Shared%20Documents",
         ),
-        // チームサイト（/teams/）
+        // Team site (/teams/)
         (
             "https://contoso.sharepoint.com/teams/Group/Docs/a%2Fb",
             "https://contoso.sharepoint.com/teams/Group/Docs",
         ),
-        // 既定サイト（構造セグメントなし）
+        // Default site (no structural segment)
         (
             "https://contoso.sharepoint.com/Shared%20Documents/a%2Fb",
             "https://contoso.sharepoint.com/Shared%20Documents",
@@ -3351,25 +3438,25 @@ fn test_sharepoint_encoded_slash_stays_in_one_item_segment_for_all_site_forms() 
             VirtualPath::SharePoint {
                 url: url.to_string()
             },
-            "格納値が入力 URL と同じ場所を指すこと: {url}"
+            "the stored value points to the same location as the input URL: {url}"
         );
         assert_eq!(
             vp.file_name(),
             Some("a/b".to_string()),
-            "名前は `a/b` 全体であること: {url}"
+            "the name is the whole `a/b`: {url}"
         );
         assert_eq!(
             vp.parent(),
             Some(VirtualPath::SharePoint {
                 url: expected_parent.to_string()
             }),
-            "親に実在しない中間フォルダーを挟まないこと: {url}"
+            "no nonexistent intermediate folder is inserted in the parent: {url}"
         );
     }
 }
 
-/// ライブラリ位置の `%2F` は以前から保たれていた（対照）。アイテム側を直しても、
-/// こちらが巻き添えで変わらないことを固定する。
+/// A `%2F` at the library position had been kept all along (the contrast). This pins that even
+/// when the item side is fixed, this one does not change as collateral.
 #[test]
 fn test_sharepoint_encoded_slash_in_library_position_is_unchanged() {
     let vp = VirtualPath::from_string("https://contoso.sharepoint.com/sites/Team/a%2Fb");
@@ -3380,17 +3467,17 @@ fn test_sharepoint_encoded_slash_in_library_position_is_unchanged() {
         }
     );
     assert_eq!(vp.file_name(), Some("a/b".to_string()));
-    assert_eq!(vp.parent(), None, "ライブラリルートからは上に行けない");
+    assert_eq!(vp.parent(), None, "cannot go up from the library root");
 }
 
-/// `parent()` は 1 段ずつしか上がらない。`%2F` を含む名前が深い位置にあっても、
-/// 親は「その 1 段上のフォルダー」であって名前の途中ではないこと。
+/// `parent()` goes up only one level at a time. Even when a name containing `%2F` is at a deep
+/// position, the parent is "the folder one level above it", not the middle of the name.
 #[test]
 fn test_sharepoint_parent_pops_exactly_one_segment() {
     let vp = VirtualPath::from_string(
         "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Dir/a%2Fb",
     );
-    let parent = vp.parent().expect("親があること");
+    let parent = vp.parent().expect("there is a parent");
     assert_eq!(
         parent,
         VirtualPath::SharePoint {
@@ -3402,24 +3489,25 @@ fn test_sharepoint_parent_pops_exactly_one_segment() {
         Some(VirtualPath::SharePoint {
             url: "https://contoso.sharepoint.com/sites/Team/Shared%20Documents".to_string()
         }),
-        "さらに上はライブラリルート"
+        "above that is the library root"
     );
     assert_eq!(
         parent.parent().and_then(|p| p.parent()),
         None,
-        "ライブラリルートより上は無い"
+        "there is nothing above the library root"
     );
 }
 
-/// `normalize()`（`.` / `..` の解決）が名前を割らないこと。
+/// `normalize()` (the resolution of `.` / `..`) does not split a name.
 ///
-/// **OneDrive にも同じ欠陥があった**——`path_segs.join("/")` してから割り直していたので、
-/// `from_string` / `parent()` は無傷なのに `normalize()` だけが `a%2Fb` を 2 段へ潰していた。
-/// Issue が挙げたのは SharePoint だけだが、規則を 2 か所に持つと片方だけ直る（#1753）。
+/// **OneDrive had the same defect** — it did `path_segs.join("/")` and then split again, so
+/// `from_string` / `parent()` were unharmed but only `normalize()` crushed `a%2Fb` into 2 levels.
+/// The Issue named only SharePoint, but holding the rule in 2 places means only one gets fixed
+/// (#1753).
 #[test]
 fn test_normalize_keeps_encoded_slash_in_one_segment() {
     for url in [
-        // SharePoint（通常サイト / 既定サイト）
+        // SharePoint (ordinary site / default site)
         "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/a%2Fb",
         "https://contoso.sharepoint.com/Shared%20Documents/a%2Fb",
         // OneDrive for Business / Consumer
@@ -3430,16 +3518,16 @@ fn test_normalize_keeps_encoded_slash_in_one_segment() {
         assert_eq!(
             vp.normalize(),
             vp,
-            "normalize() が場所を変えないこと: {url}"
+            "normalize() does not change the location: {url}"
         );
     }
 }
 
-/// `..` は**セグメント 1 個の全体**で判定する。名前の中の `/` を区切りとして割ると、
-/// `a%2F..` のような名前が「`a` の親へ上がる指示」に化ける。
+/// `..` is judged on **the whole of one segment**. If a `/` inside a name were split as a
+/// separator, a name like `a%2F..` would turn into an "instruction to go up to the parent of `a`".
 #[test]
 fn test_normalize_resolves_dotdot_without_splitting_names() {
-    // 素直な `..`（1 セグメントとして現れたもの）は解決される。
+    // A plain `..` (one that appears as a segment) is resolved.
     let vp = VirtualPath::from_string(
         "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Dir/../Other",
     );
@@ -3450,7 +3538,7 @@ fn test_normalize_resolves_dotdot_without_splitting_names() {
         }
     );
 
-    // 名前の中の `/..` は解決の対象ではない——1 つの名前として残ること。
+    // A `/..` inside a name is not subject to resolution — it remains as one name.
     let vp = VirtualPath::from_string(
         "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Dir/a%2F..",
     );
@@ -3460,51 +3548,54 @@ fn test_normalize_resolves_dotdot_without_splitting_names() {
             url: "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Dir/a%2F.."
                 .to_string()
         },
-        "`a/..` は 1 つの名前であって上へ上がる指示ではない"
+        "`a/..` is one name, not an instruction to go up"
     );
 }
 
-/// FS 境界の連結／分解の 1 対（[`VirtualPath::join_sharepoint_item_path`] /
-/// [`VirtualPath::split_sharepoint_item_path`]）。
+/// The pair of join / split at the FS boundary ([`VirtualPath::join_sharepoint_item_path`] /
+/// [`VirtualPath::split_sharepoint_item_path`]).
 ///
-/// **境界は連結表記が正**（Graph の API パスが `/` 区切り）。そのぶんここは全単射でない
-/// ——`/` を含む名前は境界で割れる。それを「うっかり」でなく契約として固定し、ドメイン側
-/// （セグメント列が正）と混ぜないようにする。
+/// **At the boundary, the joined notation is the truth** (the API path of Graph is separated by
+/// `/`). Accordingly, this is not a bijection — a name containing `/` is split at the boundary.
+/// That is pinned as a contract, not as an oversight, so that it is not mixed up with the domain
+/// side (where the segment sequence is the truth).
 ///
-/// なお `/` を含む名前が実際に境界へ届くことは無い。
-/// `graph_filesystem::reject_name_containing_a_separator` が `Ctx` を得る入口で弾いており、
-/// それが無いと `…/a%2Fb` が実在する `a/b` 階層の**別名**になる（PR #1816 レビュー P1）。
-/// ここで固定しているのは「関門が無ければどう壊れるか」＝関門が要る理由のほう。
+/// Note that a name containing `/` never actually reaches the boundary.
+/// `graph_filesystem::reject_name_containing_a_separator` rejects it at the entry that obtains the
+/// `Ctx`, and without it `…/a%2Fb` would become an **alias** of an existing `a/b` hierarchy (PR
+/// #1816 review P1). What is pinned here is "how it breaks without the gate" = the reason the gate
+/// is needed.
 #[test]
 fn test_sharepoint_item_path_boundary_join_split_pair() {
-    // `/` を含まない名前は往復する。
+    // A name that does not contain `/` round-trips.
     let segments = vec!["Dir".to_string(), "My Report.xlsx".to_string()];
     let joined = VirtualPath::join_sharepoint_item_path(&segments);
     assert_eq!(joined, "Dir/My Report.xlsx");
     assert_eq!(VirtualPath::split_sharepoint_item_path(&joined), segments);
 
-    // 空の列は空文字列（＝ライブラリルート）へ、その逆も。
+    // An empty sequence goes to an empty string (= the library root), and the reverse too.
     assert_eq!(VirtualPath::join_sharepoint_item_path(&[]), "");
     assert!(VirtualPath::split_sharepoint_item_path("").is_empty());
 
-    // 空セグメントは落とす（先頭に `/` が付いた連結を受けても同じ列になる）。
+    // Empty segments are dropped (even a join with a leading `/` yields the same sequence).
     assert_eq!(
         VirtualPath::split_sharepoint_item_path("/Dir//Sub/"),
         vec!["Dir".to_string(), "Sub".to_string()]
     );
 
-    // `/` を含む名前は境界で割れる——**ここだけがそう**であることを明示的に固定する。
+    // A name containing `/` is split at the boundary — this explicitly pins that **only here is it
+    // so**.
     assert_eq!(
         VirtualPath::split_sharepoint_item_path(&VirtualPath::join_sharepoint_item_path(&[
             "a/b".to_string()
         ])),
         vec!["a".to_string(), "b".to_string()],
-        "境界の連結表記は `/` を含む名前を表せない（サーバーがその名前を返せないため許容）"
+        "the joined notation at the boundary cannot express a name containing `/` (accepted because the server cannot return such a name)"
     );
 }
 
-/// `build_sharepoint_url` はセグメント列を受け取り、名前の中の `/` を `%2F` として
-/// 1 セグメントに収めること。
+/// `build_sharepoint_url` accepts a segment sequence and keeps a `/` inside a name as `%2F` within
+/// one segment.
 #[test]
 fn test_build_sharepoint_url_encodes_slash_inside_a_segment() {
     assert_eq!(
@@ -3522,26 +3613,28 @@ fn test_build_sharepoint_url_encodes_slash_inside_a_segment() {
             &["a".to_string(), "b".to_string()]
         ),
         "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/a/b",
-        "2 段は 2 段のまま——上の 1 セグメントと別の URL になること"
+        "2 levels stay 2 levels — it becomes a different URL from the 1 segment above"
     );
 }
 
-// 疑似パス（`scheme://` を値に持つ `Physical`）は正規化・表示・round-trip が同型なので
-// 1 つの表にまとめる。セクションルート（#656/#657/#658）とクラウドサービスのルート
-// （#608/#609）とサイトノードで、canonical は入力そのままになる。
+// Pseudo paths (`Physical` holding a `scheme://` value) have the same shape in normalization,
+// display and round-trip, so they are gathered into one table. For section roots
+// (#656/#657/#658), cloud service roots (#608/#609) and site nodes, the canonical form is the input
+// as is.
 #[test]
 fn pseudo_paths_normalize_display_and_round_trip() {
     for (raw, display) in [
-        // セクションルート。表示名は英語フォールバック（presentation 層で fl! 上書き）。
+        // Section roots. The display name is the English fallback (overridden with fl! in the
+        // presentation layer).
         ("pinned://", "Pinned"),
         ("drives://", "Drives"),
         ("cloud://", "Cloud Drives"),
         ("sync://", "Synced folders"),
         ("wsl://", "WSL"),
-        // クラウドサービスのルート。表示はフレンドリ名。
+        // Cloud service roots. The display is a friendly name.
         ("onedrive-root://", "OneDrive"),
         ("sharepoint-root://", "SharePoint"),
-        // SharePoint サイトノードは末尾セグメント（サイト名）を表示する。
+        // A SharePoint site node displays the last segment (the site name).
         (
             "sharepoint-site://contoso.sharepoint.com/sites/Team",
             "Team",
@@ -3549,7 +3642,7 @@ fn pseudo_paths_normalize_display_and_round_trip() {
     ] {
         let root = VirtualPath::Physical(PathBuf::from(raw));
 
-        // normalize は `//` を畳まず疑似パスを保持する。
+        // normalize does not fold `//` and keeps the pseudo path.
         assert_eq!(root.normalize(), root, "normalize: raw={}", raw);
 
         assert_eq!(
@@ -3559,7 +3652,8 @@ fn pseudo_paths_normalize_display_and_round_trip() {
             raw
         );
 
-        // to_canonical_url は file:// 化せず素通しし、from_string で復元できる（履歴 round-trip）。
+        // to_canonical_url passes through without turning it into file://, and from_string can
+        // restore it (history round-trip).
         let canonical = root.to_canonical_url();
         assert_eq!(canonical, raw, "to_canonical_url: raw={}", raw);
         assert_eq!(
@@ -3571,8 +3665,9 @@ fn pseudo_paths_normalize_display_and_round_trip() {
     }
 }
 
-// #656/#657/#658: セクションルートに親はない（`PathBuf::parent()` の `Some("")` に落ちない）。
-// サービスルート／サイトノードの親は test_service_root_parents_point_to_cloud_section が見る。
+// #656/#657/#658: A section root has no parent (it does not fall to the `Some("")` of
+// `PathBuf::parent()`). The parent of a service root / site node is checked by
+// test_service_root_parents_point_to_cloud_section.
 #[test]
 fn section_pseudo_roots_have_no_parent() {
     for raw in ["pinned://", "drives://", "cloud://", "sync://", "wsl://"] {
@@ -3581,7 +3676,7 @@ fn section_pseudo_roots_have_no_parent() {
     }
 }
 
-// #656: 各クラウドサービスのルートの parent() はセクション階層（ツリー）と一致する。
+// #656: parent() of the root of each cloud service matches the section hierarchy (the tree).
 #[test]
 fn test_service_root_parents_point_to_cloud_section() {
     let cloud = VirtualPath::Physical(PathBuf::from("cloud://"));
@@ -3616,14 +3711,15 @@ fn test_service_root_parents_point_to_cloud_section() {
     );
 }
 
-// ─── Dropbox の綴り（表示は復号 / 入力は再エンコード、#1779）───────────────────
+// ─── Dropbox spelling (display is decoded / input is re-encoded, #1779) ───────────────────
 
-/// アドレスバーは**セグメントを復号して**出す。符号化のまま出すと、日本語のフォルダーが
-/// `%E6%97%A5%E6%9C%AC%E8%AA%9E` として並ぶ。
+/// The address bar shows **decoded segments**. If shown encoded, a folder with a Japanese name
+/// would line up as `%E6%97%A5%E6%9C%AC%E8%AA%9E`.
 ///
-/// 正規 URL（永続化・API 側が読む形）は**符号化のまま**であることを同時に固定する。
-/// 表示のために正規形まで復号すると、`to_canonical_url()` → `from_string()` の往復と
-/// FS 境界のパス（`path_display_to_url` が各セグメントをエンコードする契約）が崩れる。
+/// This also pins that the canonical URL (the form that persistence and the API side read) stays
+/// **encoded**. If the canonical form were decoded for display, the round trip of
+/// `to_canonical_url()` → `from_string()` and the path at the FS boundary (the contract that
+/// `path_display_to_url` encodes each segment) would break.
 #[test]
 fn dropbox_address_bar_decodes_segments_while_the_canonical_url_stays_encoded() {
     for (url, display) in [
@@ -3635,7 +3731,7 @@ fn dropbox_address_bar_decodes_segments_while_the_canonical_url_stays_encoded() 
             "https://www.dropbox.com/home/%E6%97%A5%E6%9C%AC%E8%AA%9E/%E8%B3%87%E6%96%99.txt",
             "https://www.dropbox.com/home/日本語/資料.txt",
         ),
-        // ルートと符号化の要らない名前は素通し。
+        // The root and names that need no encoding pass through.
         (
             "https://www.dropbox.com/home",
             "https://www.dropbox.com/home",
@@ -3648,17 +3744,23 @@ fn dropbox_address_bar_decodes_segments_while_the_canonical_url_stays_encoded() 
         let vp = VirtualPath::Dropbox {
             url: url.to_string(),
         };
-        assert_eq!(vp.address_bar_path(), display, "アドレスバー表示: {url}");
-        assert_eq!(vp.to_canonical_url(), url, "正規 URL は符号化のまま: {url}");
+        assert_eq!(vp.address_bar_path(), display, "address bar display: {url}");
+        assert_eq!(
+            vp.to_canonical_url(),
+            url,
+            "the canonical URL stays encoded: {url}"
+        );
     }
 }
 
-/// **同じ場所の綴りは 1 通り。** `address_bar_path()` の末尾と `file_name()` が一致する。
+/// **There is one spelling for the same location.** The tail of `address_bar_path()` and
+/// `file_name()` match.
 ///
-/// #1779 の欠陥そのもので、パンくず（`file_name()` 由来）が `My Work` を出しているのに
-/// アドレス欄（`address_bar_path()` 由来）だけが `My%20Work` を出していた。片側だけ直しても
-/// 綴りは 2 通りのままなので、**対で**縛る。`tag://` の「場所」列が空欄になっていたのも
-/// この食い違いが原因（`tag_aggregate_filesystem` の照合ガードが落としていた）。
+/// This is the defect of #1779 itself: the breadcrumbs (derived from `file_name()`) showed
+/// `My Work`, but only the address field (derived from `address_bar_path()`) showed `My%20Work`.
+/// Fixing only one side would leave two spellings, so they are bound **as a pair**. The "location"
+/// column of `tag://` being blank was also caused by this mismatch (the matching guard of
+/// `tag_aggregate_filesystem` was dropping it).
 #[test]
 fn dropbox_address_bar_and_file_name_spell_the_name_the_same_way() {
     for url in [
@@ -3670,46 +3772,50 @@ fn dropbox_address_bar_and_file_name_spell_the_name_the_same_way() {
             url: url.to_string(),
         };
         let display = vp.address_bar_path();
-        let name = vp.file_name().expect("名前が取れる");
+        let name = vp.file_name().expect("a name can be obtained");
         assert!(
             display.ends_with(&name),
-            "アドレスバー {display:?} の末尾が名前 {name:?} と綴りが違う"
+            "the tail of the address bar {display:?} is spelled differently from the name {name:?}"
         );
     }
 }
 
-/// **表示値を打ち直すと同じ場所へ戻る。**
+/// **Retyping the displayed value returns to the same location.**
 ///
-/// アドレスバーの編集初期値は `address_bar_path()` そのもの（`status_ui_controller`）なので、
-/// 無変更の Enter は「表示値の打ち直し」と同じ経路を通る。表示を復号したのに入力側を
-/// 揃えないと、ここで `Dropbox { "…/My Work" }` という**別の値**が生まれ、タブ合流（#1712）・
-/// 履歴の重複排除・現在パスとの一致判定が揃って外れる。表示と入力は対で塞ぐ。
+/// The initial value for editing the address bar is `address_bar_path()` itself
+/// (`status_ui_controller`), so an unchanged Enter goes through the same route as "retyping the
+/// displayed value". If the display is decoded but the input side is not aligned, a **different
+/// value** `Dropbox { "…/My Work" }` is born here, and tab merging (#1712), deduplication of
+/// history and the match judgment against the current path all go wrong together. The display and
+/// the input are closed as a pair.
 ///
-/// エンコード済みを打ち直す経路（「パスをコピー」が返す webUrl、保存済みの履歴）も
-/// 同じ値へ落ちることを併せて見る。
+/// It also checks that the route of retyping an encoded one (the webUrl that "Copy path" returns,
+/// and saved history) falls to the same value.
 #[test]
 fn dropbox_input_normalizes_both_spellings_to_the_canonical_url() {
     let canonical = VirtualPath::Dropbox {
         url: "https://www.dropbox.com/home/My%20Work".to_string(),
     };
 
-    // 表示値の打ち直し（復号形）
+    // Retyping the displayed value (decoded form)
     assert_eq!(
         VirtualPath::from_string(&canonical.address_bar_path()),
         canonical
     );
-    // 正規 URL の打ち直し（符号化形）
+    // Retyping the canonical URL (encoded form)
     assert_eq!(
         VirtualPath::from_string(&canonical.to_canonical_url()),
         canonical
     );
-    // 入力の既定値（アドレスバー履歴・Goto ダイアログ）も同じ場所へ戻る
+    // The default value of the input (address bar history, Goto dialog) also returns to the same
+    // location
     assert_eq!(
         VirtualPath::from_string(&canonical.to_input_default()),
         canonical
     );
 
-    // 日本語も同じ。復号形で打っても正規形（`%E6%…`）へ揃う。
+    // The same for Japanese. Even when typed in the decoded form, it aligns to the canonical form
+    // (`%E6%…`).
     let ja = VirtualPath::from_string("https://www.dropbox.com/home/日本語");
     assert_eq!(
         ja,
@@ -3719,25 +3825,26 @@ fn dropbox_input_normalizes_both_spellings_to_the_canonical_url() {
     );
 }
 
-/// **構造の区切りに化ける 3 文字（`%` / `/` / `?`）は名前の中では `%XX` のまま残す**
-/// （PR #1792 レビュー P2）。
+/// **The 3 characters that turn into structural delimiters (`%` / `/` / `?`) are left as `%XX`
+/// inside a name** (PR #1792 review P2).
 ///
-/// 素通しでデコードすると変換が全単射でなくなり、打ち直しが別の場所を指す。Dropbox は
-/// Windows と違ってこれらを名前に置ける（`/` はパス区切りなので実際には現れないが、
-/// 手打ち・貼り付けの URL には現れうる）。
+/// Decoding them straight through makes the conversion non-bijective, and retyping points to a
+/// different location. Unlike Windows, Dropbox allows these in names (`/` is the path separator so
+/// it does not actually appear, but it can appear in a URL typed or pasted by hand).
 ///
-/// **実クエリを足した形でも見る**のが要点——貼り付けた URL には裸の `?` が 2 個
-/// （名前由来のものとクエリ境界）現れうる。クエリだけが落ち（#1788）、名前のエスケープは
-/// 残らなければならない。
+/// The point is that **the form with a real query added is also checked** — a pasted URL can have
+/// 2 bare `?` (the one from the name and the query boundary). Only the query is dropped (#1788),
+/// and the escape of the name must remain.
 #[test]
 fn dropbox_keeps_structural_delimiters_escaped_in_the_displayed_name() {
-    // (名前の正規形, 期待する表示セグメント, その名前が表す実際の文字列)
+    // (the canonical form of the name, the expected display segment, the actual string the name
+    // represents)
     for (encoded_name, displayed_name) in [
-        // `?` … 裸にするとクエリ境界に化ける
+        // `?` … left bare, it turns into the query boundary
         ("What%3Fnext", "What%3Fnext"),
-        // `/` … 裸にすると存在しない階層が 1 段増える
+        // `/` … left bare, a nonexistent level is added
         ("a%2Fb", "a%2Fb"),
-        // `%` … 裸にすると後続の 2 桁が別のエスケープとして読み直される（`a%41b` → `aAb`）
+        // `%` … left bare, the following 2 digits are reread as another escape (`a%41b` → `aAb`)
         ("a%2541b", "a%2541b"),
     ] {
         let url = format!("https://www.dropbox.com/home/{encoded_name}");
@@ -3745,27 +3852,28 @@ fn dropbox_keeps_structural_delimiters_escaped_in_the_displayed_name() {
         assert_eq!(
             vp.address_bar_path(),
             format!("https://www.dropbox.com/home/{displayed_name}"),
-            "表示: {url}"
+            "display: {url}"
         );
         assert_eq!(
             VirtualPath::from_string(&vp.address_bar_path()),
             vp,
-            "表示値を打ち直すと同じ場所へ戻ること: {url}"
+            "retyping the displayed value returns to the same location: {url}"
         );
-        // 裸の `?` が 2 個になる形でも、割れるのはクエリ境界の側だけ。
+        // Even in the form with 2 bare `?`, only the query boundary side is split.
         assert_eq!(
             VirtualPath::from_string(&format!("{url}?role=personal")),
             vp,
-            "クエリだけが落ち、名前のエスケープは残ること: {url}"
+            "only the query is dropped and the escape of the name remains: {url}"
         );
         assert_eq!(
             VirtualPath::from_string(&format!("{}?role=personal", vp.address_bar_path())),
             vp,
-            "表示形 + クエリでも同じ場所へ戻ること: {url}"
+            "the display form + query also returns to the same location: {url}"
         );
     }
 
-    // 日常的に効く側（空白・非 ASCII）は素のまま出る——読みやすさの目的は損なわれない。
+    // The side that matters in daily use (whitespace, non-ASCII) is shown as is — the goal of
+    // readability is not harmed.
     let ja = VirtualPath::Dropbox {
         url: "https://www.dropbox.com/home/%E6%97%A5%E6%9C%AC%E8%AA%9E%3Fx".to_string(),
     };
@@ -3776,42 +3884,44 @@ fn dropbox_keeps_structural_delimiters_escaped_in_the_displayed_name() {
     assert_eq!(VirtualPath::from_string(&ja.address_bar_path()), ja);
 }
 
-/// クエリ（`?role=…` / `?preview=…`）は Dropbox Web UI の表示切り替えであって**場所ではない**
-/// ので、格納時に落とす（#1788）。
+/// A query (`?role=…` / `?preview=…`) is a display switch of the Dropbox Web UI and **not a
+/// location**, so it is dropped when stored (#1788).
 ///
-/// 保持していた頃は名前の一部として読まれ、`file_name()` が `Work?role=personal` になっていた。
-/// #1779 が「落とすと打ち直しが別の場所を指す」としたのは**表示側だけ**落とす非対称な形の話で、
-/// 格納時に落とせば表示にも最初からクエリが無く、打ち直しは同じ値へ戻る。
+/// While it was kept, it was read as part of the name, and `file_name()` became
+/// `Work?role=personal`. What #1779 said, "if dropped, retyping points to a different location",
+/// was about the asymmetric form that drops **only on the display side**; if it is dropped when
+/// stored, the display has no query from the start either, and retyping returns to the same value.
 #[test]
 fn dropbox_drops_the_query_string_when_stored() {
     let bare = VirtualPath::Dropbox {
         url: "https://www.dropbox.com/home/My%20Work".to_string(),
     };
     for pasted in [
-        // ブラウザーの Dropbox Business URL。
+        // A Dropbox Business URL from the browser.
         "https://www.dropbox.com/home/My%20Work?role=personal",
-        // 自前で組むプレビュー deep link（#858）を貼り直した形。
+        // The form of re-pasting a preview deep link (#858) that we build ourselves.
         "https://www.dropbox.com/home/My%20Work?preview=a.txt",
-        // 複数パラメーター。
+        // Multiple parameters.
         "https://www.dropbox.com/home/My%20Work?role=personal&_tk=web",
-        // 復号済みの綴り（アドレスバーの表示値）＋クエリ。
+        // The decoded spelling (the displayed value of the address bar) + a query.
         "https://www.dropbox.com/home/My Work?role=personal",
     ] {
         assert_eq!(
             VirtualPath::from_string(pasted),
             bare,
-            "クエリを落として格納されること: {pasted}"
+            "stored with the query dropped: {pasted}"
         );
     }
 
-    // 表示にもクエリは出ず、その綴りを打ち直すと同じ値へ戻る（#1779 の対を保つ）。
+    // The query does not appear in the display either, and retyping that spelling returns to the
+    // same value (keeping the pair of #1779).
     assert_eq!(
         bare.address_bar_path(),
         "https://www.dropbox.com/home/My Work"
     );
     assert_eq!(VirtualPath::from_string(&bare.address_bar_path()), bare);
 
-    // ルート（`/home?role=…`）も同じ。
+    // The root (`/home?role=…`) is the same.
     assert_eq!(
         VirtualPath::from_string("https://www.dropbox.com/home?role=personal"),
         VirtualPath::Dropbox {
@@ -3820,38 +3930,42 @@ fn dropbox_drops_the_query_string_when_stored() {
     );
 }
 
-/// クエリを落とすまで、名前・API パス・ルート判定・`join` が揃ってクエリを名前として読んでいた
-/// （#1788 の実測 4 点）。落とす側を外すと 4 つ同時に赤くなる。
+/// Until the query was dropped, the name, the API path, the root judgment and `join` all read the
+/// query as a name (the 4 points measured in #1788). If the dropping side is removed, all 4 turn
+/// red at once.
 #[test]
 fn dropbox_query_does_not_leak_into_name_root_or_children() {
     let vp = VirtualPath::from_string("https://www.dropbox.com/home/Work?role=personal");
 
-    // 一覧・タブ・パンくずに出る名前。
+    // The name shown in the list, tabs and breadcrumbs.
     assert_eq!(vp.file_name().as_deref(), Some("Work"));
-    // Dropbox API へ送るパス（FS 側の `url_to_api_path` が見る格納形）。
+    // The path sent to the Dropbox API (the stored form that `url_to_api_path` on the FS side
+    // looks at).
     assert_eq!(vp.to_canonical_url(), "https://www.dropbox.com/home/Work");
-    // 子は名前の後ろに付く（クエリの後ろではない）。
+    // A child is attached after the name (not after the query).
     assert_eq!(
         vp.expect_join("a.txt").to_canonical_url(),
         "https://www.dropbox.com/home/Work/a.txt"
     );
-    // 親はルートへ戻る。
+    // The parent returns to the root.
     assert_eq!(
         vp.parent().map(|p| p.to_canonical_url()),
         Some("https://www.dropbox.com/home".to_string())
     );
-    assert!(!vp.is_root_location(), "`/home/Work` は 1 項目");
+    assert!(!vp.is_root_location(), "`/home/Work` is 1 item");
 
-    // ルートは転送元にできない（#1164）。クエリ付きで貼っても判定が外れないこと。
+    // The root cannot be a transfer source (#1164). The judgment must not slip even when pasted
+    // with a query.
     let root = VirtualPath::from_string("https://www.dropbox.com/home?role=personal");
-    assert!(root.is_root_location(), "`/home?role=…` もルート");
+    assert!(root.is_root_location(), "`/home?role=…` is also the root");
     assert_eq!(root.file_name().as_deref(), Some("Dropbox"));
 }
 
-/// ホスト部とルート URL は同じ 1 つのホストを指す（#1800）。
+/// The host part and the root URL point to the same single host (#1800).
 ///
-/// 入口はホストのみの URL をルートへ潰すためにこの 2 つを別々に見る。片方だけ書き換えると、
-/// 「ルートへ潰す判定」と「`/home` 配下かの判定」が別のホストを見ることになる。
+/// The entry point looks at these two separately to fold a host-only URL into the root. If only one
+/// is rewritten, "the judgment that folds into the root" and "the judgment of whether it is under
+/// `/home`" would look at different hosts.
 #[test]
 fn dropbox_home_url_is_the_host_plus_home() {
     assert_eq!(
@@ -3860,26 +3974,29 @@ fn dropbox_home_url_is_the_host_plus_home() {
     );
 }
 
-/// Dropbox の共有リンクは**貼られた綴りのまま**受ける（#1806）。
+/// A Dropbox sharing link is accepted **as the spelling that was pasted** (#1806).
 ///
-/// `rlkey` は「リンクの一部」——落とすと Dropbox 側でリンクが成立しない。`/home` 配下の
-/// クエリ（`?role=…` / `?preview=…`）は場所を表さないので格納時に落とす（#1788）のと
-/// **正反対の扱い**で、同じ `dropbox.com` のホストの下で経路を分けている。SharePoint /
-/// OneDrive の共有リンクを `normalize_https_url_for_input` に通さないのと同じ理由。
+/// `rlkey` is "part of the link" — if dropped, the link does not hold on the Dropbox side. This is
+/// the **exact opposite treatment** of dropping, when stored, the query under `/home` (`?role=…` /
+/// `?preview=…`), which does not represent a location (#1788), and the routes are split under the
+/// same `dropbox.com` host. It is the same reason that the sharing links of SharePoint / OneDrive
+/// are not passed through `normalize_https_url_for_input`.
 ///
-/// 表示（アドレスバー）も対で恒等写像でなければ往復しない。復号すると `A%23B` が `A#B` に
-/// なり、打ち直すと `#` がフラグメント境界になって `rlkey` ごとクエリでなくなる。
+/// The display (address bar) must also be an identity mapping as a pair, or it does not
+/// round-trip. Decoding turns `A%23B` into `A#B`, and retyping makes `#` a fragment boundary, so
+/// the query including `rlkey` is no longer a query.
 #[test]
 fn dropbox_sharing_links_are_stored_verbatim() {
     for url in [
-        // ブラウザーの「リンクをコピー」で得られる現行形式（フォルダー / ファイル）。
+        // The current format obtained with the browser's "Copy link" (folder / file).
         "https://www.dropbox.com/scl/fo/def456/AAA?rlkey=k1&dl=0",
         "https://www.dropbox.com/scl/fi/abc123/report.xlsx?rlkey=k2&dl=0",
-        // 旧形式（ファイル / フォルダー）。
+        // The old format (file / folder).
         "https://www.dropbox.com/s/xyz789/notes.txt?dl=0",
         "https://www.dropbox.com/sh/hij012/AAB?dl=0",
-        // クエリ無し・**符号化済みの通常文字を含む形**。末尾が不透明なトークンだけの例は、
-        // 割り方や復号を間違えていても素通しする（#1793 の教訓）。
+        // No query, and **a form containing already-encoded ordinary characters**. An example whose
+        // tail is only an opaque token passes through even if the splitting or decoding is wrong
+        // (the lesson of #1793).
         "https://www.dropbox.com/scl/fo/def456/A%23B",
     ] {
         let vp = VirtualPath::from_string(url);
@@ -3888,20 +4005,29 @@ fn dropbox_sharing_links_are_stored_verbatim() {
             VirtualPath::Dropbox {
                 url: url.to_string()
             },
-            "共有リンクは 1 文字も変えずに格納すること: {url}"
+            "a sharing link is stored without changing even one character: {url}"
         );
-        assert!(vp.is_opaque_sharing_location(), "不透明な locator: {url}");
-        // 表示 → 打ち直しで同じ値へ戻る（往復）。
-        assert_eq!(vp.address_bar_path(), url, "表示も恒等写像: {url}");
+        assert!(vp.is_opaque_sharing_location(), "opaque locator: {url}");
+        // Display → retyping returns to the same value (round trip).
+        assert_eq!(
+            vp.address_bar_path(),
+            url,
+            "the display is also an identity mapping: {url}"
+        );
         assert_eq!(VirtualPath::from_string(&vp.address_bar_path()), vp);
-        assert_eq!(vp.to_canonical_url(), url, "正規 URL も恒等: {url}");
+        assert_eq!(
+            vp.to_canonical_url(),
+            url,
+            "the canonical URL is also identity: {url}"
+        );
     }
 }
 
-/// どの綴りを Dropbox の共有リンクと呼ぶか（#1806）。
+/// Which spellings are called a Dropbox sharing link (#1806).
 ///
-/// **ドメインと FS 境界がこの 1 本を共有する。** 別に持つと、ドメインが「通常の項目」と
-/// 読む URL を FS が共有リンク解決へ投げる食い違いになる（PR #1814 レビュー P2 と同型）。
+/// **The domain and the FS boundary share this one.** If held separately, there would be a mismatch
+/// where the FS throws a URL that the domain reads as an "ordinary item" into sharing link
+/// resolution (the same type as PR #1814 review P2).
 #[test]
 fn dropbox_sharing_link_spellings() {
     for url in [
@@ -3913,24 +4039,25 @@ fn dropbox_sharing_link_spellings() {
     ] {
         assert!(
             VirtualPath::is_dropbox_sharing_url(url),
-            "共有リンクとして受けること: {url}"
+            "accepted as a sharing link: {url}"
         );
     }
     for url in [
-        // 通常の場所。**`s` / `scl` という名前のフォルダーが実在しても衝突しない**——
-        // 利用者のフォルダーは必ず `/home` の下に来る。
+        // An ordinary location. **It does not collide even if a folder named `s` / `scl` really
+        // exists** — the user's folders always come under `/home`.
         "https://www.dropbox.com/home/Work",
         "https://www.dropbox.com/home/s/x.txt",
         "https://www.dropbox.com/home/scl/fo/AAA",
         "https://www.dropbox.com/home",
-        // `/scl/` の下でも `fi` / `fo` 以外は開ける場所ではない（Paper など）。
+        // Even under `/scl/`, anything other than `fi` / `fo` is not a location that can be opened
+        // (Paper and the like).
         "https://www.dropbox.com/scl/pr/abc/paper",
         "https://www.dropbox.com/scl",
-        // 先頭セグメントが**似ているだけ**の綴り。
+        // A spelling whose first segment is **merely similar**.
         "https://www.dropbox.com/scloud/abc",
         "https://www.dropbox.com/shared/abc",
         "https://www.dropbox.com/login",
-        // ホストのみ / 別ホスト。
+        // A host only / another host.
         "https://www.dropbox.com",
         "https://www.dropbox.com/",
         "https://dropbox.com/s/abc/x.txt",
@@ -3938,62 +4065,66 @@ fn dropbox_sharing_link_spellings() {
     ] {
         assert!(
             !VirtualPath::is_dropbox_sharing_url(url),
-            "共有リンクではない: {url}"
+            "not a sharing link: {url}"
         );
     }
 }
 
-/// dropbox.com の URL でも **`/home` 配下でも共有リンクでもないものは Dropbox の場所ではない**
-/// （#1800 / #1806）。
+/// Even for a dropbox.com URL, **anything that is neither under `/home` nor a sharing link is not
+/// a Dropbox location** (#1800 / #1806).
 ///
-/// 前方一致だけで受けていた頃は、共有リンクを貼るとエラーも警告も出さずに**アカウントの
-/// ルートの中身**が一覧に出た（FS 側の `url_to_api_path` が `/home` を剥がせないと空文字列
-/// ＝ Dropbox API のルート指定を返していたため）。実機の対照ビルドでは**ルートを開いたのと
-/// 区別が付かない**——一覧・パンくず・タブのいずれも「Dropbox のルート」そのもので、警告は
-/// 出ない。つまり利用者からは共有リンクの中身が開けたようにしか見えなかった。
+/// When it was accepted by a prefix match alone, pasting a sharing link showed **the contents of
+/// the account root** in the list with neither an error nor a warning (because `url_to_api_path`
+/// on the FS side returned an empty string = the root specification of the Dropbox API when it
+/// could not strip `/home`). In the control build on the real machine it was **indistinguishable
+/// from having opened the root** — the list, the breadcrumbs and the tab were all "the Dropbox
+/// root" itself, and no warning appeared. That is, to the user it looked as if the contents of the
+/// sharing link had been opened.
 ///
-/// #1806 で共有リンクは**解決して開く**ようになったので、そちらは
-/// [`dropbox_sharing_links_are_stored_verbatim`] の担当。ここに残るのは「解決先を持たない
-/// dropbox.com のページ」で、受けないと `Physical` のまま末尾の fallback へ落ち、
-/// `UnsupportedSchemeProvider` が「この URL は開けません」で止める（#1302）。
+/// Since #1806, sharing links are **resolved and opened**, so those are the responsibility of
+/// [`dropbox_sharing_links_are_stored_verbatim`]. What remains here is "dropbox.com pages that have
+/// no resolution target"; if not accepted, they stay `Physical`, fall to the fallback at the end,
+/// and `UnsupportedSchemeProvider` stops with "this URL cannot be opened" (#1302).
 #[test]
 fn dropbox_urls_outside_home_are_not_dropbox_locations() {
     for url in [
-        // dropbox.com 上の任意のページ。
+        // An arbitrary page on dropbox.com.
         "https://www.dropbox.com/login",
         "https://www.dropbox.com/h",
-        // 共有リンクに**似た**綴り。`/scl/` の下は `fi` / `fo` だけが共有リンクで、Paper
-        // （`/scl/pr/`）などは開ける場所ではない（#1806）。ここを緩めると、解決できない
-        // 綴りが `Dropbox` として受け付けられてしまう。
+        // A spelling **similar to** a sharing link. Under `/scl/`, only `fi` / `fo` are sharing
+        // links, and Paper (`/scl/pr/`) and the like are not locations that can be opened (#1806).
+        // If this is loosened, a spelling that cannot be resolved would be accepted as `Dropbox`.
         "https://www.dropbox.com/scl/pr/abc123/paper",
-        // `/home` の**隣**。前置に境界が無いと `work/x` という先頭スラッシュ無しの API パスに
-        // なる（`/home` を剥がした残りがそのまま送られる）。
+        // **Next to** `/home`. Without a boundary on the prefix, it becomes an API path without a
+        // leading slash, `work/x` (what remains after stripping `/home` is sent as is).
         "https://www.dropbox.com/homework/x",
     ] {
         let vp = VirtualPath::from_string(url);
         assert_eq!(
             vp,
             VirtualPath::Physical(std::path::PathBuf::from(url)),
-            "`/home` 配下でない dropbox.com の URL は Dropbox にしないこと: {url}"
+            "a dropbox.com URL that is not under `/home` must not become Dropbox: {url}"
         );
-        // #1164 の転送元ガードは**安全な側**へ倒れる。受けていた頃は「実質ルートを指す
-        // `Dropbox` なのに `…/home` と一致しないので 1 項目」と判定され、アカウントのルートを
-        // 転送元にできてしまった。`Physical` の `scheme://` はまとめて疑似ルート扱いなので、
-        // 弾いた先では「項目ではない」＝転送元にできない、に落ち着く。
+        // The transfer source guard of #1164 leans toward **the safe side**. While it was accepted,
+        // it was judged as "a `Dropbox` that effectively points to the root but does not match
+        // `…/home`, so 1 item", and the account root could be made a transfer source. A
+        // `scheme://` of `Physical` is treated wholesale as a pseudo root, so where it is rejected
+        // it settles on "not an item" = cannot be made a transfer source.
         assert!(
             vp.is_root_location(),
-            "実質ルートを指す値が 1 項目として転送元になれないこと: {url}"
+            "a value that effectively points to the root must not become a transfer source as 1 item: {url}"
         );
     }
 }
 
-/// ルートの綴りは**格納時に 1 つへ潰す**（#1800）。
+/// The spellings of the root are **folded into one when stored** (#1800).
 ///
-/// `…/home/`（末尾スラッシュ）とホストのみの URL は「ルートを指しているのに `…/home` と
-/// 一致しない」値で、値として読む側が軒並み外れていた——API パスが `/`（Dropbox はルートを
-/// 空文字列でしか受けない）、`file_name()` が `"home"`、`is_root_location()` が偽で #1164 の
-/// 転送元ガードが素通り。読む側を個別に直すと入口の数だけ取りこぼしが再発するので、#1788 の
-/// クエリ落としと同じく入口の 1 点で潰す。
+/// `…/home/` (a trailing slash) and a host-only URL are values that "point to the root but do not
+/// match `…/home`", and the sides reading them as values all went wrong — the API path was `/`
+/// (Dropbox accepts the root only as an empty string), `file_name()` was `"home"`, and
+/// `is_root_location()` was false so the transfer source guard of #1164 was bypassed. Fixing the
+/// reading sides individually would bring back misses as many times as there are entry points, so,
+/// like the query dropping of #1788, it is folded at the one point of the entry.
 #[test]
 fn dropbox_root_spellings_collapse_to_the_home_url() {
     let root = VirtualPath::Dropbox {
@@ -4001,63 +4132,74 @@ fn dropbox_root_spellings_collapse_to_the_home_url() {
     };
     for spelling in [
         "https://www.dropbox.com/home",
-        // 末尾スラッシュ。
+        // A trailing slash.
         "https://www.dropbox.com/home/",
-        // ホストのみ（`.url` ショートカットに保存された Dropbox のブックマークはこの形）。
+        // A host only (a Dropbox bookmark saved in a `.url` shortcut has this form).
         "https://www.dropbox.com/",
         "https://www.dropbox.com",
-        // クエリ付き（#1788）との合わせ技。
+        // A combination with a query (#1788).
         "https://www.dropbox.com/home/?role=personal",
     ] {
         let vp = VirtualPath::from_string(spelling);
-        assert_eq!(vp, root, "ルートの別綴りは `…/home` へ潰すこと: {spelling}");
-        assert!(vp.is_root_location(), "ルート判定が効くこと: {spelling}");
+        assert_eq!(
+            vp, root,
+            "other spellings of the root fold into `…/home`: {spelling}"
+        );
+        assert!(
+            vp.is_root_location(),
+            "the root judgment takes effect: {spelling}"
+        );
         assert_eq!(
             vp.file_name().as_deref(),
             Some("Dropbox"),
-            "タブ名が「home」に化けないこと: {spelling}"
+            "the tab name must not turn into \"home\": {spelling}"
         );
     }
 
-    // 項目側の末尾スラッシュも同じ場所へ揃う（`…/Work/` と `…/Work` を別物にしない）。
+    // A trailing slash on an item also aligns to the same location (`…/Work/` and `…/Work` are not
+    // treated as different things).
     assert_eq!(
         VirtualPath::from_string("https://www.dropbox.com/home/Work/"),
         VirtualPath::from_string("https://www.dropbox.com/home/Work")
     );
 }
 
-/// **SharePoint / OneDrive も構造の区切りに化ける 3 文字（`%` / `/` / `?`）を `%XX` のまま
-/// 残す**（#1793。Dropbox の #1779 と同じ規則）。
+/// **SharePoint / OneDrive also leave the 3 characters that turn into structural delimiters (`%` /
+/// `/` / `?`) as `%XX`** (#1793. The same rule as #1779 of Dropbox).
 ///
-/// 以前はこの 2 バリアントだけ `url::Url` で組み直しており、復号が素通しだった。読み手
-/// （`normalize_https_url_for_input`）はこの 3 文字を構造の区切りとして読むので、裸にすると
-/// **表示値の打ち直しが別の場所を指す**。アドレスバーの編集初期値は `address_bar_path()`
-/// そのもの（`status_ui_controller`）なので、利用者が何も編集しなくても無変更の Enter で踏む。
+/// Previously only these 2 variants were rebuilt with `url::Url`, and decoding passed straight
+/// through. The reader (`normalize_https_url_for_input`) reads these 3 characters as structural
+/// delimiters, so left bare, **retyping the displayed value points to a different location**. The
+/// initial value for editing the address bar is `address_bar_path()` itself
+/// (`status_ui_controller`), so a user steps on it with an unchanged Enter without editing
+/// anything.
 ///
-/// `%2F` は `path_segments()` がセグメントを割らないので安全に見えるが、**割らないだけで復号は
-/// 裸にする**——修正前は `a%2Fb` が `a/b` と表示され、打ち直すと存在しない階層が 1 段増えていた。
+/// `%2F` looks safe because `path_segments()` does not split the segment, but **it only does not
+/// split; the decoding still leaves it bare** — before the fix `a%2Fb` was displayed as `a/b`, and
+/// retyping added a nonexistent level.
 #[test]
 fn onedrive_and_sharepoint_keep_structural_delimiters_escaped_in_the_displayed_name() {
-    // (格納値, 期待する表示)。表示は「3 文字だけ `%XX`、他は復号」。
+    // (stored value, expected display). The display is "only the 3 characters as `%XX`, the rest
+    // decoded".
     for (url, display) in [
-        // ── OneDrive（個人用サイト）
-        // `?` … 裸にすると `next` がクエリに化ける
+        // ── OneDrive (personal site)
+        // `?` … left bare, `next` turns into a query
         (
             "https://contoso-my.sharepoint.com/personal/u/Documents/What%3Fnext",
             "https://contoso-my.sharepoint.com/personal/u/Documents/What%3Fnext",
         ),
-        // `%` … 裸にすると後続 2 桁が別のエスケープとして読み直される（`a%41b` → `aAb`）
+        // `%` … left bare, the following 2 digits are reread as another escape (`a%41b` → `aAb`)
         (
             "https://contoso-my.sharepoint.com/personal/u/Documents/a%2541b",
             "https://contoso-my.sharepoint.com/personal/u/Documents/a%2541b",
         ),
-        // `/` … 裸にすると存在しない階層が 1 段増える
+        // `/` … left bare, a nonexistent level is added
         (
             "https://contoso-my.sharepoint.com/personal/u/Documents/a%2Fb",
             "https://contoso-my.sharepoint.com/personal/u/Documents/a%2Fb",
         ),
-        // ── SharePoint（サイト + ライブラリ）。ライブラリ名の空白は復号され、名前側の
-        //    3 文字だけが `%XX` で残る。
+        // ── SharePoint (site + library). Whitespace in the library name is decoded, and only
+        //    the 3 characters on the name side remain as `%XX`.
         (
             "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/What%3Fnext",
             "https://contoso.sharepoint.com/sites/Team/Shared Documents/What%3Fnext",
@@ -4066,9 +4208,10 @@ fn onedrive_and_sharepoint_keep_structural_delimiters_escaped_in_the_displayed_n
             "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/a%2541b",
             "https://contoso.sharepoint.com/sites/Team/Shared Documents/a%2541b",
         ),
-        // SharePoint の `%2F` はライブラリ名の位置とアイテムの位置の両方で見る。以前は
-        // アイテム側だけ `from_string` の時点で `a/b` へ平坦化されていて、ここは
-        // ライブラリ名の位置しか置けなかった（#1794 で解消）。
+        // The `%2F` of SharePoint is checked at both the library name position and the item
+        // position. Previously only the item side was flattened into `a/b` at the time of
+        // `from_string`, so only the library name position could be placed here (resolved in
+        // #1794).
         (
             "https://contoso.sharepoint.com/sites/Team/a%2Fb",
             "https://contoso.sharepoint.com/sites/Team/a%2Fb",
@@ -4079,15 +4222,16 @@ fn onedrive_and_sharepoint_keep_structural_delimiters_escaped_in_the_displayed_n
         ),
     ] {
         let vp = VirtualPath::from_string(url);
-        assert_eq!(vp.address_bar_path(), display, "アドレスバー表示: {url}");
+        assert_eq!(vp.address_bar_path(), display, "address bar display: {url}");
         assert_eq!(
             VirtualPath::from_string(&vp.address_bar_path()),
             vp,
-            "表示値を打ち直すと同じ場所へ戻ること: {url}"
+            "retyping the displayed value returns to the same location: {url}"
         );
     }
 
-    // 日常的に効く側（空白・非 ASCII・`#`）は素のまま出る——読みやすさの目的は損なわれない。
+    // The side that matters in daily use (whitespace, non-ASCII, `#`) is shown as is — the goal of
+    // readability is not harmed.
     for (url, display) in [
         (
             "https://contoso-my.sharepoint.com/personal/u/Documents/%E6%97%A5%E6%9C%AC%E8%AA%9E",
@@ -4103,151 +4247,167 @@ fn onedrive_and_sharepoint_keep_structural_delimiters_escaped_in_the_displayed_n
         ),
     ] {
         let vp = VirtualPath::from_string(url);
-        assert_eq!(vp.address_bar_path(), display, "アドレスバー表示: {url}");
+        assert_eq!(vp.address_bar_path(), display, "address bar display: {url}");
         assert_eq!(
             VirtualPath::from_string(&vp.address_bar_path()),
             vp,
-            "表示値を打ち直すと同じ場所へ戻ること: {url}"
+            "retyping the displayed value returns to the same location: {url}"
         );
     }
 }
 
-/// **クエリは名前ではないので表示でも落とさない**（#1793）。
+/// **A query is not a name, so it is not dropped in the display either** (#1793).
 ///
-/// 修正前は SharePoint / OneDrive だけ `url::Url` で組み直しており、クエリごと消えていた。
-/// **共有リンクはトークンをクエリに持つ**（`/:f:/s/…?e=…`・`1drv.ms/f/s!…?e=…`）ので、
-/// 表示値を打ち直すとトークンを失ったリンクになる。共有リンクは `from_string` の正規化を
-/// 飛ばして生のまま格納される（`:f:` を壊さないため）ので、**表示だけが往復を壊していた**。
-/// 共有リンクの表示が復号もしない（恒等写像である）ことは
-/// [`sharepoint_sharing_links_are_displayed_verbatim`] が対で縛る。
+/// Before the fix, only SharePoint / OneDrive were rebuilt with `url::Url`, and the query vanished
+/// along with it. **A sharing link has its token in the query** (`/:f:/s/…?e=…`,
+/// `1drv.ms/f/s!…?e=…`), so retyping the displayed value yields a link that lost its token. A
+/// sharing link is stored raw, skipping the normalization of `from_string` (so as not to break
+/// `:f:`), so **only the display was breaking the round trip**. That the display of a sharing link
+/// does not even decode (is an identity mapping) is bound as a pair by
+/// [`sharepoint_sharing_links_are_displayed_verbatim`].
 ///
-/// すべて `from_string` から作る＝**到達しうる格納値だけを見る**。ライブラリ配下の
-/// SharePoint URL は `from_string` の時点でクエリが落ちるため、そもそもこの形にならない。
+/// Everything is built from `from_string` = **only stored values that can be reached are looked
+/// at**. A SharePoint URL under a library has its query dropped at the time of `from_string`, so
+/// it never takes this form in the first place.
 ///
-/// クエリを**名前**として扱ってしまう側（`file_name()` がタブ名へ `?e=…` ごと出す・
-/// `join()` がクエリの後ろへ子を付ける）は別系統の欠陥で、#1795 で塞いだ
-/// （[`onedrive_and_sharepoint_do_not_read_the_query_as_part_of_the_name`]）。
+/// The side that treats the query as a **name** (`file_name()` putting `?e=…` and all into the tab
+/// name, `join()` attaching a child after the query) is a defect of a different line, which was
+/// closed in #1795
+/// ([`onedrive_and_sharepoint_do_not_read_the_query_as_part_of_the_name`]).
 #[test]
 fn onedrive_and_sharepoint_keep_the_query_string_through_display_and_input() {
     for (url, display) in [
-        // OneDrive（個人用サイト）は正規化後もクエリを保持する。
+        // OneDrive (personal site) keeps the query even after normalization.
         (
             "https://contoso-my.sharepoint.com/personal/u/Documents/My%20Work?role=personal",
             "https://contoso-my.sharepoint.com/personal/u/Documents/My Work?role=personal",
         ),
-        // SharePoint 共有リンク（`?e=` がトークン）。生のまま格納され、表示も生のまま。
+        // A SharePoint sharing link (`?e=` is the token). Stored raw, and displayed raw.
         (
             "https://contoso.sharepoint.com/:f:/s/Team/Ec12345?e=abcd",
             "https://contoso.sharepoint.com/:f:/s/Team/Ec12345?e=abcd",
         ),
-        // 個人用 OneDrive の短縮共有リンク。
+        // A short sharing link of personal OneDrive.
         (
             "https://1drv.ms/f/s!abcd?e=xyz",
             "https://1drv.ms/f/s!abcd?e=xyz",
         ),
-        // サイト直下（ライブラリ名が無い）はライブラリ再構築を通らないのでクエリが残る。
+        // Directly under a site (no library name) does not go through the library rebuild, so the
+        // query remains.
         (
             "https://contoso.sharepoint.com/sites/Team?x=1",
             "https://contoso.sharepoint.com/sites/Team?x=1",
         ),
     ] {
         let vp = VirtualPath::from_string(url);
-        assert_eq!(vp.address_bar_path(), display, "アドレスバー表示: {url}");
+        assert_eq!(vp.address_bar_path(), display, "address bar display: {url}");
         assert_eq!(
             VirtualPath::from_string(&vp.address_bar_path()),
             vp,
-            "表示値を打ち直すと同じ場所へ戻ること: {url}"
+            "retyping the displayed value returns to the same location: {url}"
         );
     }
 }
 
-/// **共有リンクは表示も恒等写像**（PR #1797 レビュー P2）。
+/// **The display of a sharing link is also an identity mapping** (PR #1797 review P2).
 ///
-/// `from_string` は共有リンク（`/:f:/s/…`・`/:f:/g/…`・`1drv.ms/…`）を
-/// `normalize_https_url_for_input` に通さず**貼られた綴りのまま格納する**——通すと `:f:` が
-/// `%3Af%3A` に壊れ、以後 `is_sharepoint_sharing_url` が判別できなくなるため。
+/// `from_string` does not pass sharing links (`/:f:/s/…`, `/:f:/g/…`, `1drv.ms/…`) through
+/// `normalize_https_url_for_input` and **stores them as the spelling that was pasted** — passing
+/// them would break `:f:` into `%3Af%3A`, and `is_sharepoint_sharing_url` could no longer tell them
+/// apart.
 ///
-/// **入力側が恒等写像なら、対になる表示側も恒等写像でなければ往復しない。** 構造の 3 文字
-/// （`%` / `/` / `?`）を戻すだけでは足りず、`A%23B` が `A#B` として表示され、無変更 Enter で
-/// 別の値になる（さらに URL として読み直すと `#` がフラグメント境界になり `?e=` トークンが
-/// クエリでなくなる）。**符号化済みの通常文字を含む共有リンクでしか露見しない**ので、
-/// トークンだけの共有リンクを見るテストでは検出できない。
+/// **If the input side is an identity mapping, the paired display side must also be an identity
+/// mapping, or it does not round-trip.** Restoring the 3 structural characters (`%` / `/` / `?`)
+/// is not enough: `A%23B` would be displayed as `A#B` and become a different value with an
+/// unchanged Enter (and moreover, when reread as a URL, `#` becomes a fragment boundary and the
+/// `?e=` token is no longer a query). It is **exposed only by a sharing link that contains
+/// already-encoded ordinary characters**, so a test that looks at a sharing link made only of a
+/// token cannot detect it.
 ///
-/// 復号で失うものは無い——共有リンクの末尾は不透明なトークンで、人間可読な名前ではない。
+/// Nothing is lost by decoding — the tail of a sharing link is an opaque token, not a
+/// human-readable name.
 #[test]
 fn sharepoint_sharing_links_are_displayed_verbatim() {
     for url in [
-        // `%23`（`#`）… 裸にするとフラグメント境界に化ける
+        // `%23` (`#`) … left bare, it turns into a fragment boundary
         "https://contoso.sharepoint.com/:f:/s/Team/A%23B?e=abcd",
-        // `%20`（空白）… 構造文字ではないが、裸にすると格納値と綴りが変わる
+        // `%20` (whitespace) … not a structural character, but left bare the spelling differs from
+        // the stored value
         "https://contoso.sharepoint.com/:f:/s/Team/A%20B?e=abcd",
-        // 非 ASCII も同じ。読みやすさより往復を優先する枝。
+        // Non-ASCII is the same. A branch that prioritizes the round trip over readability.
         "https://contoso.sharepoint.com/:f:/s/Team/%E6%97%A5%E6%9C%AC%E8%AA%9E?e=abcd",
-        // クエリ無しの共有リンク。
+        // A sharing link without a query.
         "https://contoso.sharepoint.com/:f:/s/Team/A%23B",
-        // `/:f:/g/` 形式（個人共有）も同じ枝。
+        // The `/:f:/g/` form (personal sharing) takes the same branch.
         "https://contoso-my.sharepoint.com/:f:/g/personal/u/A%23B?e=abcd",
-        // 短縮共有リンク。
+        // A short sharing link.
         "https://1drv.ms/f/A%20B?e=xyz",
     ] {
         let vp = VirtualPath::from_string(url);
         assert_eq!(
             vp.address_bar_path(),
             url,
-            "共有リンクは生のまま表示する: {url}"
+            "a sharing link is displayed raw: {url}"
         );
         assert_eq!(
             VirtualPath::from_string(&vp.address_bar_path()),
             vp,
-            "表示値を打ち直すと同じ場所へ戻ること: {url}"
+            "retyping the displayed value returns to the same location: {url}"
         );
     }
 }
 
-/// **クエリは場所の接尾辞であって最終セグメントの一部ではない**（#1795）。
+/// **A query is a suffix of the location and not part of the last segment** (#1795).
 ///
-/// クエリは落とせない——OneDrive / SharePoint の共有リンクは**トークンをクエリに持ち**
-/// （`/:f:/s/…?e=…`・`1drv.ms/f/s!…?e=…`）、Graph の `GET /shares/{id}` は URL 全体を base64 した
-/// ものを取る。#1788（Dropbox）が採った「格納時に 1 点で落とす」形はここでは使えない。
+/// The query cannot be dropped — sharing links of OneDrive / SharePoint **have their token in the
+/// query** (`/:f:/s/…?e=…`, `1drv.ms/f/s!…?e=…`), and `GET /shares/{id}` of Graph takes the whole
+/// URL in base64. The form that #1788 (Dropbox) adopted, "drop at one point when storing", cannot
+/// be used here.
 ///
-/// そこで**読む側を 1 つの規則に寄せる**。パスとして読む操作は
-/// [`split_https_url_query`](super::url_normalizer::split_https_url_query) で本体とクエリに割り、
-/// 名前は本体の最終セグメント、`join` は本体へ足してクエリを付け直す。修正前は素の
-/// `rsplit('/')` と素の連結で、タブ・パンくずに `Ec12345?e=abcd` が出て、`join` は
-/// `…?e=abcd/a.txt` という**クエリの後ろに子が付いた** URL を作っていた。
+/// So **the reading side is brought to a single rule**. Operations that read it as a path split it
+/// into the body and the query with
+/// [`split_https_url_query`](super::url_normalizer::split_https_url_query); the name is the last
+/// segment of the body, and `join` adds to the body and reattaches the query. Before the fix, with
+/// a plain `rsplit('/')` and a plain concatenation, `Ec12345?e=abcd` appeared in the tab and
+/// breadcrumbs, and `join` built a URL `…?e=abcd/a.txt` with **the child attached after the
+/// query**.
 ///
-/// 共有リンクは [`SharingUrlResolver`](crate::application::navigator::SharingUrlResolver) が
-/// 正規 URL へ解決するが、その解決は**キャッシュ参照のみ**でキャッシュを埋めるのは一覧の後
-/// （`resolve_canonical_path`）。つまり**共有リンクを開いた初回は必ずこの形を通る**——
-/// 未ログインなら常時。#1788 より到達性が高い。
+/// A sharing link is resolved to a canonical URL by
+/// [`SharingUrlResolver`](crate::application::navigator::SharingUrlResolver), but that resolution
+/// is **a cache lookup only**, and the cache is filled after the listing
+/// (`resolve_canonical_path`). That is, **the first time a sharing link is opened it always goes
+/// through this form** — always, when not signed in. It is more reachable than #1788.
 ///
-/// 表示側の契約（#1793）は変えない。クエリはアドレスバーに残り、打ち直しは往復する。
+/// The contract on the display side (#1793) is not changed. The query remains in the address bar,
+/// and retyping round-trips.
 #[test]
 fn onedrive_and_sharepoint_do_not_read_the_query_as_part_of_the_name() {
-    // **パス URL**（子を連結できる形）。(格納へ渡す URL, 期待する名前, `join("a.txt")` の期待値)
+    // **Path URLs** (a form to which a child can be joined). (the URL passed to storage, the
+    // expected name, the expected value of `join("a.txt")`)
     for (url, name, joined) in [
-        // OneDrive 個人用サイト。`?role=` は場所ではないが落とせない（#1793）ので、
-        // 名前と `join` の側が見ない。
+        // OneDrive personal site. `?role=` is not a location but cannot be dropped (#1793), so the
+        // name and `join` sides do not look at it.
         (
             "https://contoso-my.sharepoint.com/personal/u/Documents/My%20Work?role=personal",
             "My Work",
             "https://contoso-my.sharepoint.com/personal/u/Documents/My%20Work/a.txt?role=personal",
         ),
-        // サイト直下（ライブラリ名が無い）＝ライブラリ再構築を通らずクエリが残る形。
+        // Directly under a site (no library name) = the form where the query remains without going
+        // through the library rebuild.
         (
             "https://contoso.sharepoint.com/sites/Team?x=1",
             "Team",
             "https://contoso.sharepoint.com/sites/Team/a.txt?x=1",
         ),
-        // OneDrive for Business のドライブルート。
+        // The drive root of OneDrive for Business.
         (
             "https://contoso-my.sharepoint.com/personal/u/Documents?x=1",
             "Documents",
             "https://contoso-my.sharepoint.com/personal/u/Documents/a.txt?x=1",
         ),
-        // Dropbox は格納時にクエリを落とす（#1788）ので本体しか来ないが、**同じ規則を通る**
-        // ことを対で縛る。3 バリアントで割り方を分けると、片方を直したときにもう片方が
-        // 取り残される（#1753）。
+        // Dropbox drops the query when storing (#1788), so only the body arrives, but it is bound
+        // as a pair that it **goes through the same rule**. If the splitting were separated across
+        // the 3 variants, fixing one would leave another behind (#1753).
         (
             "https://www.dropbox.com/home/My%20Work?role=personal",
             "My Work",
@@ -4255,145 +4415,172 @@ fn onedrive_and_sharepoint_do_not_read_the_query_as_part_of_the_name() {
         ),
     ] {
         let vp = VirtualPath::from_string(url);
-        assert_eq!(vp.file_name().as_deref(), Some(name), "名前: {url}");
+        assert_eq!(vp.file_name().as_deref(), Some(name), "name: {url}");
         assert_eq!(
             vp.expect_join("a.txt").to_canonical_url(),
             joined,
             "join: {url}"
         );
-        // 表示の契約（#1793）は据え置き——クエリは表示に残り、打ち直しで同じ場所へ戻る。
+        // The display contract (#1793) is left as is — the query remains in the display, and
+        // retyping returns to the same location.
         assert_eq!(
             VirtualPath::from_string(&vp.address_bar_path()),
             vp,
-            "表示値を打ち直すと同じ場所へ戻ること: {url}"
+            "retyping the displayed value returns to the same location: {url}"
         );
     }
 
-    // **共有リンク**は名前だけを見る。配下を持たないので `join` は `None` を返す（#1808）
-    // ——その契約は [`a_sharing_link_has_no_children`] が持つ。タブ・パンくずに出る名前が
-    // `?e=…` を含まないこと、が共有リンクで #1795 が担う分。
+    // A **sharing link** is looked at for its name only. It has no children, so `join` returns
+    // `None` (#1808) — that contract is held by [`a_sharing_link_has_no_children`]. That the name
+    // shown in the tab and breadcrumbs does not contain `?e=…` is the part of sharing links that
+    // #1795 covers.
     for (url, name) in [
-        // SharePoint 共有リンク。`?e=` はトークン＝落とせない。
+        // A SharePoint sharing link. `?e=` is the token = cannot be dropped.
         (
             "https://contoso.sharepoint.com/:f:/s/Team/Ec12345?e=abcd",
             "Ec12345",
         ),
-        // OneDrive for Business の共有リンク（`/:f:/g/`）。
+        // A sharing link of OneDrive for Business (`/:f:/g/`).
         (
             "https://contoso-my.sharepoint.com/:f:/g/personal/u/Ec999?e=zz",
             "Ec999",
         ),
-        // 個人用 OneDrive の短縮共有リンク。
+        // A short sharing link of personal OneDrive.
         ("https://1drv.ms/f/s!abcd?e=xyz", "s!abcd"),
     ] {
         let vp = VirtualPath::from_string(url);
-        assert_eq!(vp.file_name().as_deref(), Some(name), "名前: {url}");
+        assert_eq!(vp.file_name().as_deref(), Some(name), "name: {url}");
         assert_eq!(
             VirtualPath::from_string(&vp.address_bar_path()),
             vp,
-            "表示値を打ち直すと同じ場所へ戻ること: {url}"
+            "retyping the displayed value returns to the same location: {url}"
         );
     }
 }
 
-/// **共有リンクに配下は無い**（#1808）。`join` は `None` を返す。
+/// **A sharing link has no children** (#1808). `join` returns `None`.
 ///
-/// 直前の綴り（#1795 まで）は `…/:f:/s/Team/Ec12345/a.txt?e=abcd`——URL としては整っているのに
-/// **解決可能なロケーションではない**値だった。共有リンクは不透明な locator であって、子を
-/// 連結できるパス URL ではないため、連結した値は綴りが何であれ `is_sharepoint_sharing_url` に
-/// 一致し続け、FS は解決済みの item ではなく**「別の共有 URL」**として `/shares/{id}` へ投げる。
-/// Graph の契約でも `/shares/{id}` に渡すのは元の共有 URL そのもので、配下は解決後の item を
-/// 基点に辿る。
+/// The previous spelling (up to #1795) was `…/:f:/s/Team/Ec12345/a.txt?e=abcd` — a value that was
+/// well-formed as a URL but **not a resolvable location**. A sharing link is an opaque locator and
+/// not a path URL to which a child can be joined, so whatever the spelling, the joined value keeps
+/// matching `is_sharepoint_sharing_url`, and the FS throws it to `/shares/{id}` as **"another
+/// sharing URL"**, not as a resolved item. Under the contract of Graph too, what is passed to
+/// `/shares/{id}` is the original sharing URL itself, and descendants are traced from the resolved
+/// item as the base.
 ///
-/// **トークンを落とす綴りに変えるのは解ではない**——判定が偽になり、解決できない URL が
-/// 「解決できる通常の項目パス」として API へ行く。直しは綴りを変えることではなく、綴りを
-/// 作らないこと。`parent()` が同じ理由で `None` を返すのと対（#1796）。
+/// **Changing to a spelling that drops the token is not the solution** — the judgment becomes
+/// false, and a URL that cannot be resolved goes to the API as "an ordinary item path that can be
+/// resolved". The fix is not to change the spelling but not to create one. It is the pair of
+/// `parent()` returning `None` for the same reason (#1796).
 ///
-/// 「先に canonical な item へ解決してから連結する」も採れない。一覧が成功したタブのパスは
-/// `SharingUrlResolver` が正規 URL へ差し替える（#772）ので、`join` に共有リンクが渡るのは
-/// **一覧が成功していないとき**だけ——`resolve_canonical_path` のキャッシュを埋めるのは
-/// `list_sharing_url` だけなので、そのとき解決材料は存在しない。
+/// "Resolve to a canonical item first and then join" cannot be adopted either. The path of a tab
+/// whose listing succeeded is replaced by `SharingUrlResolver` with the canonical URL (#772), so a
+/// sharing link is passed to `join` only **when the listing has not succeeded** — only
+/// `list_sharing_url` fills the cache of `resolve_canonical_path`, so at that point the material
+/// for resolution does not exist.
 #[test]
 fn a_sharing_link_has_no_children() {
     for url in [
-        // SharePoint 共有リンク（`/:f:/s/`）。`?e=` はトークン。
+        // A SharePoint sharing link (`/:f:/s/`). `?e=` is the token.
         "https://contoso.sharepoint.com/:f:/s/Team/Ec12345?e=abcd",
-        // OneDrive for Business の共有リンク（`/:f:/g/`）。
+        // A sharing link of OneDrive for Business (`/:f:/g/`).
         "https://contoso-my.sharepoint.com/:f:/g/personal/u/Ec999?e=zz",
-        // 個人用 OneDrive の短縮共有リンク。ホストだけで構造を持たない。
+        // A short sharing link of personal OneDrive. It is only a host and has no structure.
         "https://1drv.ms/f/s!abcd?e=xyz",
-        // トークンの無い共有リンク。**符号化済みの通常文字を含む形**を必ず入れる——末尾が
-        // 不透明なトークンだけの例は、割り方を間違えていても素通しする（#1793 の教訓）。
+        // A sharing link without a token. Always include **a form containing already-encoded
+        // ordinary characters** — an example whose tail is only an opaque token passes through even
+        // if the splitting is wrong (the lesson of #1793).
         "https://contoso.sharepoint.com/:f:/s/Team/A%23B",
-        // Dropbox の共有リンク（#1806）。`https_url_join` はクエリの手前へ子を差し込むので、
-        // 素通しすると `…/AAA/a.txt?rlkey=k` という**綴りは整っているのに解決できない**値が
-        // でき、しかも `is_dropbox_sharing_url` に一致し続けて共有リンクとして再解決される。
+        // A Dropbox sharing link (#1806). `https_url_join` inserts the child just before the query,
+        // so passing it through would produce a value `…/AAA/a.txt?rlkey=k` that is **well-formed
+        // in spelling but cannot be resolved**, and which keeps matching `is_dropbox_sharing_url`
+        // and is resolved again as a sharing link.
         "https://www.dropbox.com/scl/fo/def456/AAA?rlkey=k&dl=0",
         "https://www.dropbox.com/s/xyz789/notes.txt?dl=0",
     ] {
         let vp = VirtualPath::from_string(url);
-        assert!(vp.is_opaque_sharing_location(), "前提: {url}");
-        assert_eq!(vp.join("a.txt"), None, "共有リンクに配下は無い: {url}");
-        // 綴りを作らないこと自体が本体。何かを返していたら、それは中身が何であれ
-        // 「開ける場所」として履歴・タブ・タグのキーへ流れていく。
-        assert_eq!(vp.parent(), None, "対になる `parent()` も `None`: {url}");
-        // 検索結果の子は基点へ落ちる（`Search::join`）ので、基点が共有リンクなら**そこでも**
-        // `None`。共有リンク起点の検索はサーバー検索を引き受けられず（`supports_search` が
-        // 偽）走査へ倒れるため、この `Search { base: 共有リンク }` は実際に作られる。
+        assert!(vp.is_opaque_sharing_location(), "precondition: {url}");
+        assert_eq!(
+            vp.join("a.txt"),
+            None,
+            "a sharing link has no children: {url}"
+        );
+        // Not creating a spelling is the whole point. If anything were returned, whatever its
+        // contents, it would flow into the keys of history, tabs and tags as a "location that can
+        // be opened".
+        assert_eq!(
+            vp.parent(),
+            None,
+            "the paired `parent()` is also `None`: {url}"
+        );
+        // A child of search results falls to the base (`Search::join`), so if the base is a sharing
+        // link it is `None` **there too**. A search based on a sharing link cannot be taken over by
+        // a server search (`supports_search` is false) and falls to a scan, so this
+        // `Search { base: sharing link }` is actually created.
         let searched = VirtualPath::Search {
             base: Box::new(vp.clone()),
             query: Box::new(SearchQuery::new("report")),
         };
-        assert_eq!(searched.join("a.txt"), None, "検索の基点越しでも: {url}");
+        assert_eq!(
+            searched.join("a.txt"),
+            None,
+            "even through the search base: {url}"
+        );
     }
 }
 
-/// **共有リンク一覧の行は `join` を通らない**（#1808）。
+/// **The rows of a sharing link listing do not go through `join`** (#1808).
 ///
-/// `join` が `None` を返すようになった以上、共有リンクを表示中のタブでダブルクリック /
-/// 中クリック / `IDM_FILE_OPEN` が行の場所を導けなくなっては困る。共有リンク経由の一覧
-/// （`list_sharing_url`）の行は Graph の `webUrl` を持っており、**行の値がそれ自体で完全な
-/// ロケーション**なので、[`VirtualPath::child_for_listing_item`] はそちらを使う。
+/// Now that `join` returns `None`, it would be a problem if double-click / middle-click /
+/// `IDM_FILE_OPEN` in a tab that is showing a sharing link could no longer derive the location of
+/// a row. The rows of the listing via a sharing link (`list_sharing_url`) have the Graph `webUrl`,
+/// and **the row's value is itself a complete location**, so
+/// [`VirtualPath::child_for_listing_item`] uses that.
 ///
-/// 分岐 1（`Path::is_absolute()` ならそのまま）で拾えないのが要点——Windows のパス判定なので
-/// `https://…` に偽を返す（#1715 / #1774 と同じ取りこぼし方）。
+/// The point is that it is not caught by branch 1 (`Path::is_absolute()` returns it as is) —
+/// it is a Windows path judgment, so it returns false for `https://…` (the same way of missing as
+/// #1715 / #1774).
 #[test]
 fn a_listing_under_a_sharing_link_uses_the_row_location() {
     let share =
         VirtualPath::from_string("https://contoso.sharepoint.com/:f:/s/Team/Ec12345?e=abcd");
-    // 行が持つのは Graph の `webUrl`＝解決済みの正規 URL。
+    // What the row holds is the Graph `webUrl` = a resolved canonical URL.
     let row = "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Reports/Q1.xlsx";
     let child = share.child_for_listing_item(row, "Q1.xlsx");
     assert_eq!(child, VirtualPath::from_string(row));
-    // 共有リンクへ名前を連ねた値になっていないこと。等値比較だけだと、期待値を書き換えれば
-    // 通ってしまう形なので、共有リンク判定が外れていることも見る。
+    // It must not be a value made by chaining a name onto the sharing link. An equality comparison
+    // alone would pass if the expected value were rewritten, so it also checks that the sharing
+    // link judgment is false.
     assert!(
         !child.is_opaque_sharing_location(),
-        "行の場所は解決済みで、共有リンクではない: {child:?}"
+        "the location of the row is resolved and is not a sharing link: {child:?}"
     );
 }
 
-/// **裸の `?` だけがクエリ境界**（#1795）。
+/// **Only a bare `?` is the query boundary** (#1795).
 ///
-/// 名前の中の `?` は格納形でも表示形でも `%3F` のまま残る規約（#1779 / #1793）があるので、
-/// 符号化された `?` は最後まで名前として読まれる。
+/// There is a convention that a `?` inside a name stays `%3F` in both the stored form and the
+/// display form (#1779 / #1793), so an encoded `?` is read as a name to the end.
 ///
-/// **符号化済みの通常文字を含む例を必ず入れる**のが要点——末尾が不透明なトークンの共有リンク
-/// （`Ec12345?e=abcd`）だけを見るテストは、割り方を間違えていても素通しする（#1793 の教訓）。
-/// ここでは実クエリの有無で**裸の `?` が 0 個と 1 個**になり、割れ方まで変わる形を対で見る。
+/// The point is to **always include an example containing already-encoded ordinary characters** —
+/// a test that looks only at sharing links whose tail is an opaque token (`Ec12345?e=abcd`) passes
+/// through even if the splitting is wrong (the lesson of #1793). Here, depending on whether a real
+/// query exists, **the number of bare `?` becomes 0 or 1**, and the pair that even changes how it
+/// is split is examined.
 #[test]
 fn onedrive_and_sharepoint_split_the_query_at_the_bare_question_mark_only() {
-    // (格納へ渡す URL, 期待する名前, `join("a.txt")` の期待値)。`join` が `None` なのは
-    // 共有リンク——結果が解決可能なロケーションにならないので期待値に置かない
-    // （[`joining_under_a_sharing_link_does_not_produce_a_resolvable_location`]）。
+    // (the URL passed to storage, the expected name, the expected value of `join("a.txt")`). A
+    // `join` that is `None` is a sharing link — the result is not a resolvable location, so no
+    // expected value is placed
+    // ([`joining_under_a_sharing_link_does_not_produce_a_resolvable_location`]).
     for (url, name, joined) in [
-        // 裸の `?` は 0 個。`%3F` は名前の一部として最後まで残る。
+        // 0 bare `?`. `%3F` remains to the end as part of the name.
         (
             "https://contoso-my.sharepoint.com/personal/u/Documents/What%3Fnext",
             "What?next",
             Some("https://contoso-my.sharepoint.com/personal/u/Documents/What%3Fnext/a.txt"),
         ),
-        // 裸の `?` が 1 個。割れるのはそちらだけ。
+        // 1 bare `?`. Only that one splits.
         (
             "https://contoso-my.sharepoint.com/personal/u/Documents/What%3Fnext?role=personal",
             "What?next",
@@ -4401,15 +4588,17 @@ fn onedrive_and_sharepoint_split_the_query_at_the_bare_question_mark_only() {
                 "https://contoso-my.sharepoint.com/personal/u/Documents/What%3Fnext/a.txt?role=personal",
             ),
         ),
-        // 共有リンクは生格納なので符号化がそのまま残り、`%3F` は名前の一部として読まれる。
+        // A sharing link is stored raw, so the encoding remains as is, and `%3F` is read as part of
+        // the name.
         (
             "https://contoso.sharepoint.com/:f:/s/Team/A%3FB?e=abcd",
             "A?B",
             None,
         ),
-        // 境界は**最初の**裸の `?`。`?` はクエリの値の中では生のまま置ける（RFC 3986）ので、
-        // 裸の `?` が 2 個ある URL が作れる。末尾から探すと本体側にクエリの前半が残り、
-        // 名前が `My Work?role=personal&note=a` になる。
+        // The boundary is **the first** bare `?`. A `?` can be placed raw inside a query value (RFC
+        // 3986), so a URL with 2 bare `?` can be built. Searching from the end would leave the first
+        // half of the query on the body side, and the name would become
+        // `My Work?role=personal&note=a`.
         (
             "https://contoso-my.sharepoint.com/personal/u/Documents/My%20Work?role=personal&note=a?b",
             "My Work",
@@ -4419,9 +4608,10 @@ fn onedrive_and_sharepoint_split_the_query_at_the_bare_question_mark_only() {
         ),
     ] {
         let vp = VirtualPath::from_string(url);
-        assert_eq!(vp.file_name().as_deref(), Some(name), "名前: {url}");
-        // `None` は共有リンク——配下を持たないので `join` 自体が `None`（#1808）。以前は
-        // 期待値を置けず**この行を読み飛ばしていた**ので、割り方を間違えても素通りしていた。
+        assert_eq!(vp.file_name().as_deref(), Some(name), "name: {url}");
+        // `None` is a sharing link — it has no children, so `join` itself is `None` (#1808).
+        // Previously no expected value could be placed and **this row was skipped**, so a wrong
+        // splitting passed through.
         assert_eq!(
             vp.join("a.txt").map(|c| c.to_canonical_url()).as_deref(),
             joined,
@@ -4429,23 +4619,25 @@ fn onedrive_and_sharepoint_split_the_query_at_the_bare_question_mark_only() {
         );
     }
 
-    // クエリは**表示でも一切書き換えない**。割る順が「host が先・クエリが後」だと、パスを
-    // 持たない URL でクエリの中の `/` が host / path の区切りに使われ、そこから先が
-    // パスセグメントとして復号される——実測で `?a=/x%20y` が `?a=/x y` になっていた。
+    // The query is **not rewritten at all in the display either**. If the order of splitting is
+    // "host first, query after", then for a URL without a path the `/` inside the query is used as
+    // the host / path delimiter, and what follows is decoded as path segments — in measurement,
+    // `?a=/x%20y` became `?a=/x y`.
     let vp = VirtualPath::from_string("https://contoso.sharepoint.com?a=/x%20y");
     assert_eq!(
         vp.address_bar_path(),
         "https://contoso.sharepoint.com?a=/x%20y",
-        "クエリの中身は復号しない"
+        "the contents of the query are not decoded"
     );
 }
 
-/// クエリ付きのルートを**ルートと判定し続ける**（#1795 で壊さないこと）。
+/// A root with a query **continues to be judged a root** (do not break it in #1795).
 ///
-/// #1788（Dropbox）と違い、OneDrive / SharePoint のルート判定は元から壊れていない——
-/// `is_root_location` は `parent()` に乗り、そちらは `parse_sharepoint_url_parts` /
-/// [`url::Url`] を通るので `path_segments()` がクエリを含まないため。#1164 の転送元ガードが
-/// この判定に乗っているので、名前と `join` を直した副作用で外れないことを縛る。
+/// Unlike #1788 (Dropbox), the root judgment of OneDrive / SharePoint was not broken to begin with
+/// — `is_root_location` rides on `parent()`, which goes through `parse_sharepoint_url_parts` /
+/// [`url::Url`], so `path_segments()` does not include the query. The transfer source guard of
+/// #1164 rides on this judgment, so this binds that it does not slip as a side effect of fixing
+/// the name and `join`.
 #[test]
 fn onedrive_and_sharepoint_roots_stay_roots_with_a_query() {
     for url in [
@@ -4453,65 +4645,75 @@ fn onedrive_and_sharepoint_roots_stay_roots_with_a_query() {
         "https://contoso-my.sharepoint.com/personal/u/Documents?x=1",
     ] {
         let vp = VirtualPath::from_string(url);
-        assert!(vp.is_root_location(), "ルート判定: {url}");
-        assert!(vp.parent().is_none(), "ルートに親は無い: {url}");
+        assert!(vp.is_root_location(), "root judgment: {url}");
+        assert!(vp.parent().is_none(), "the root has no parent: {url}");
     }
-    // 判定が常に真になっていないことの対。1 段下はルートではない。
+    // The pair showing that the judgment is not always true. One level below is not a root.
     for url in [
         "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Sub?x=1",
         "https://contoso-my.sharepoint.com/personal/u/Documents/Sub?x=1",
     ] {
         assert!(
             !VirtualPath::from_string(url).is_root_location(),
-            "1 段下はルートではない: {url}"
+            "one level below is not a root: {url}"
         );
     }
 }
 
-/// 共有リンクで使う全形。SharePoint（`/:f:/s/`）・OneDrive Business（`/:f:/g/`）・
-/// 短縮リンク（`1drv.ms`）・Dropbox（`/scl/fo/` `/scl/fi/` と旧形式の `/s/` `/sh/`）を、
-/// クエリ（`?e=…` / `?rlkey=…` トークン）の有無ごと並べたもの。
+/// Every form used by sharing links. SharePoint (`/:f:/s/`), OneDrive Business (`/:f:/g/`), short
+/// links (`1drv.ms`), and Dropbox (`/scl/fo/` `/scl/fi/` and the old-format `/s/` `/sh/`), lined
+/// up with and without a query (a `?e=…` / `?rlkey=…` token).
 ///
-/// **共有リンクの性質を問うテストはこの 1 本のリストを引く**（#1806）。サービスを足したときに
-/// 「親は無い」「ルート扱い」「`normalize` は恒等」のどれかだけ確かめ忘れる、を構造で防ぐ。
+/// **Tests that ask about the properties of sharing links draw on this one list** (#1806). It
+/// prevents, by structure, forgetting to check just one of "has no parent", "is treated as a
+/// root" and "`normalize` is identity" when a service is added.
 const SHARING_LINKS: [&str; 10] = [
     "https://contoso.sharepoint.com/:f:/s/Team/Ec12345?e=abcd",
     "https://contoso.sharepoint.com/:f:/s/Team/Ec12345",
     "https://contoso-my.sharepoint.com/:f:/g/personal/u/Ec999?e=zz",
     "https://contoso-my.sharepoint.com/:f:/g/personal/u/Ec999",
     "https://1drv.ms/f/s!abcd?e=xyz",
-    // Dropbox。`rlkey` は**リンクの一部**で、落とすとリンクが機能しない（#1806）。
+    // Dropbox. `rlkey` is **part of the link**, and if dropped the link does not work (#1806).
     "https://www.dropbox.com/scl/fo/def456/AAA?rlkey=k1&dl=0",
     "https://www.dropbox.com/scl/fi/abc123/report.xlsx?rlkey=k2&dl=0",
     "https://www.dropbox.com/scl/fo/def456/AAA",
-    // 旧形式（ファイル / フォルダー）。
+    // The old format (file / folder).
     "https://www.dropbox.com/s/xyz789/notes.txt?dl=0",
     "https://www.dropbox.com/sh/hij012/AAB?dl=0",
 ];
 
-/// **共有リンクに親は無い**（#1796）。
+/// **A sharing link has no parent** (#1796).
 ///
-/// `/:f:/s/Team/Ec12345?e=abcd` は不透明な locator で、`:f:` はライブラリ名でも `s` /
-/// `Team` はフォルダーでもない。構造として割って書き戻していたため、`parent()` は
-/// `…/%3Af%3A/s/Team`——**開くことも [`VirtualPath::is_sharepoint_sharing_url`] で
-/// 判別することもできない値**——を返し、`?e=` トークンまで落としていた。
+/// `/:f:/s/Team/Ec12345?e=abcd` is an opaque locator; `:f:` is not a library name, and `s` /
+/// `Team` are not folders. Because it was split as a structure and written back, `parent()`
+/// returned `…/%3Af%3A/s/Team` — **a value that could neither be opened nor distinguished by
+/// [`VirtualPath::is_sharepoint_sharing_url`]** — and even dropped the `?e=` token.
 ///
-/// Issue が挙げた「サイトルートへ落とす」は採らない。`/:f:/s/Team/` の `Team` がサイト名に
-/// 見えるのは SharePoint の一形式にすぎず、`/:f:/g/` は別構造・`1drv.ms` に至っては構造が
-/// 無い。招待された相手が上位を見られる保証も無い（#1795 の「不透明な識別子に子を連結しても
-/// 場所にならない」と同型で、向きが逆なだけ）。
+/// The "fall back to the site root" that the Issue named is not adopted. That `Team` of
+/// `/:f:/s/Team/` looks like a site name is merely one form of SharePoint, `/:f:/g/` has a
+/// different structure, and `1drv.ms` has no structure at all. There is also no guarantee that the
+/// invited party can see the upper levels (the same type as #1795's "joining a child to an opaque
+/// identifier does not make a location", only the direction is reversed).
 ///
-/// **対照が要る**——「常に `None`」にする変異は共有リンクだけ見ていても通ってしまう。
+/// **A contrast is needed** — a mutation that makes it "always `None`" would pass if only sharing
+/// links were looked at.
 #[test]
 fn sharing_links_have_no_parent() {
     for url in SHARING_LINKS {
         let vp = VirtualPath::from_string(url);
-        assert!(vp.is_opaque_sharing_location(), "前提: 共有リンク: {url}");
-        assert_eq!(vp.parent(), None, "共有リンクに上位階層は無い: {url}");
+        assert!(
+            vp.is_opaque_sharing_location(),
+            "precondition: sharing link: {url}"
+        );
+        assert_eq!(
+            vp.parent(),
+            None,
+            "a sharing link has no upper level: {url}"
+        );
     }
 
-    // 対照。共有リンクでない SharePoint / OneDrive の 1 段下は従来どおり親を返す
-    // （＝ガードが SharePoint / OneDrive 全体を潰していない）。
+    // Contrast. One level below a SharePoint / OneDrive that is not a sharing link returns a parent
+    // as before (= the guard does not knock out SharePoint / OneDrive as a whole).
     for (url, parent) in [
         (
             "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Sub",
@@ -4527,47 +4729,49 @@ fn sharing_links_have_no_parent() {
                 .parent()
                 .map(|p| p.to_canonical_url()),
             Some(parent.to_string()),
-            "共有リンクでない場所の親は従来どおり: {url}"
+            "the parent of a location that is not a sharing link is as before: {url}"
         );
     }
 }
 
-/// 親を持たない以上、共有リンクは**ルート扱い**になる（#1796 の帰結）。
+/// Since it has no parent, a sharing link is **treated as a root** (a consequence of #1796).
 ///
-/// SharePoint / OneDrive の [`VirtualPath::is_root_location`] は `parent().is_none()` で
-/// 定義されているので、上の変更がそのままここへ伝わる。意味としても正しい——共有リンクは
-/// 「リンク 1 本で開いた入れ物そのもの」で、上位から見た 1 項目ではない。
+/// [`VirtualPath::is_root_location`] of SharePoint / OneDrive is defined as `parent().is_none()`,
+/// so the change above propagates here as is. It is also correct in meaning — a sharing link is
+/// "the container itself opened with one link", not one item seen from above.
 ///
-/// 影響先は 2 つとも安全側に倒れる:
-/// - #1164 の転送元ガード（`selection_contains_root`）は**選択項目**のパスを見る。共有リンク
-///   一覧の子は Graph の `webUrl` 由来の解決済みパスなので、そちらは変わらない。
-/// - フォルダー存在プローブ（`dir_watcher_controller`）はルートで打ち切る。解決前／失敗時の
-///   共有リンクに遡れる祖先は無いので、打ち切りが正しい。
+/// Both affected places lean toward the safe side:
+/// - The transfer source guard of #1164 (`selection_contains_root`) looks at the paths of the
+///   **selected items**. The children of a sharing link listing are resolved paths derived from the
+///   Graph `webUrl`, so those do not change.
+/// - The folder existence probe (`dir_watcher_controller`) stops at the root. A sharing link before
+///   resolution / on failure has no ancestors to trace back to, so stopping is correct.
 #[test]
 fn sharing_links_are_root_locations() {
     for url in SHARING_LINKS {
         assert!(
             VirtualPath::from_string(url).is_root_location(),
-            "共有リンクはルート扱い: {url}"
+            "a sharing link is treated as a root: {url}"
         );
     }
-    // 対照。共有リンクでない 1 段下はルートではない。
+    // Contrast. One level below that is not a sharing link is not a root.
     for url in [
         "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Sub",
         "https://contoso-my.sharepoint.com/personal/u/Documents/Sub",
     ] {
         assert!(
             !VirtualPath::from_string(url).is_root_location(),
-            "共有リンクでない 1 段下はルートではない: {url}"
+            "one level below that is not a sharing link is not a root: {url}"
         );
     }
 }
 
-/// `normalize()` も共有リンクを**恒等写像**で返す（#1793 で入れた規約を #1796 の合流点へ
-/// 畳んだ後も保つこと）。
+/// `normalize()` also returns a sharing link as an **identity mapping** (the convention put in by
+/// #1793 must be kept after being folded into the merge point of #1796).
 ///
-/// SharePoint と OneDrive を**両方**見るのが要点——ガードは元々バリアントごとに 2 か所へ
-/// 書き写されていたので、片方だけ畳む変異は片側しか見ないテストを素通りする。
+/// The point is to look at **both** SharePoint and OneDrive — the guard was originally copied into
+/// 2 places per variant, so a mutation that folds only one passes through a test that looks at
+/// only one side.
 #[test]
 fn normalize_leaves_sharing_links_verbatim() {
     for url in SHARING_LINKS {
@@ -4575,15 +4779,15 @@ fn normalize_leaves_sharing_links_verbatim() {
         assert_eq!(
             vp.normalize(),
             vp,
-            "normalize は共有リンクを触らない: {url}"
+            "normalize does not touch a sharing link: {url}"
         );
         assert_eq!(
             vp.normalize().to_canonical_url(),
             url,
-            "綴りが 1 文字も変わらない（`:f:` も `?e=` も残る）: {url}"
+            "the spelling does not change even by one character (`:f:` and `?e=` both remain): {url}"
         );
     }
-    // 対照。共有リンクでない側は従来どおり `.` / `..` を解決して正規化する。
+    // Contrast. The side that is not a sharing link resolves `.` / `..` and normalizes as before.
     assert_eq!(
         VirtualPath::from_string("https://contoso.sharepoint.com/sites/Team/Docs/a/../b")
             .normalize()
@@ -4602,7 +4806,7 @@ fn normalize_leaves_sharing_links_verbatim() {
 
 #[test]
 fn test_box_empty_scheme_is_root() {
-    // box:// 単独はルート（id "0", 表示名 "Box"）にパースされる
+    // A bare box:// is parsed as the root (id "0", display name "Box")
     let root = VirtualPath::from_string("box://");
     assert_eq!(
         root,
@@ -4614,7 +4818,7 @@ fn test_box_empty_scheme_is_root() {
 
 #[test]
 fn test_box_id_only_back_compat() {
-    // 後方互換: id のみ（表示名なし）。ルート id "0" は "Box" に補完される
+    // Backward compatibility: id only (no display name). The root id "0" is completed to "Box"
     let parsed = VirtualPath::from_string("box://0/12345");
     match parsed {
         VirtualPath::Box { segments } => {
@@ -4634,7 +4838,7 @@ fn test_box_address_bar_shows_display_names() {
             ("12345".to_string(), "フォルダー1".to_string()),
         ],
     };
-    // アドレスバーは人間可読の表示名のみ（id/URL エンコードを出さない）
+    // The address bar shows only human-readable display names (no id / URL encoding)
     assert_eq!(bx.address_bar_path(), "Box/フォルダー1");
 }
 
@@ -4654,7 +4858,7 @@ fn test_box_parent_and_file_name() {
             segments: vec![("0".to_string(), "Box".to_string())]
         }
     );
-    // ルートの親は「クラウドドライブ」セクション（#656、ツリー階層と一致）
+    // The parent of the root is the "cloud drives" section (#656, matching the tree hierarchy)
     assert_eq!(
         parent.parent(),
         Some(VirtualPath::Physical(PathBuf::from("cloud://")))
@@ -4671,12 +4875,13 @@ fn test_box_to_input_default_keeps_canonical_url() {
     assert_eq!(VirtualPath::from_string(&bx.to_input_default()), bx);
 }
 
-// ─── pCloud（#2534）─────────────────────────────────────────────────────────
+// ─── pCloud (#2534) ─────────────────────────────────────────────────────────
 
 #[test]
 fn test_pcloud_id_only_back_compat() {
-    // 後方互換: id のみ（表示名なし）。ルート id "d0" は "pCloud" に補完される。
-    // id は種別の接頭辞込み（フォルダー d / ファイル f）。
+    // Backward compatibility: id only (no display name). The root id "d0" is completed to
+    // "pCloud".
+    // The id includes the kind prefix (folder d / file f).
     let parsed = VirtualPath::from_string("pcloud://d0/d12345/f678");
     match parsed {
         VirtualPath::PCloud { segments } => {
@@ -4692,9 +4897,9 @@ fn test_pcloud_id_only_back_compat() {
 #[test]
 fn test_pcloud_address_bar_shows_display_names() {
     let pc = sample_pcloud();
-    // アドレスバーは人間可読の表示名のみ（id/URL エンコードを出さない）
+    // The address bar shows only human-readable display names (no id / URL encoding)
     assert_eq!(pc.address_bar_path(), "pCloud/Folder");
-    // 正規 URL は id:名前 の往復形。
+    // The canonical URL is the round-trip form of id:name.
     assert_eq!(pc.to_canonical_url(), "pcloud://d0:pCloud/d123:Folder");
     assert_eq!(VirtualPath::from_string(&pc.to_canonical_url()), pc);
 }
@@ -4710,14 +4915,15 @@ fn test_pcloud_parent_and_file_name() {
             segments: vec![("d0".to_string(), "pCloud".to_string())]
         }
     );
-    // ルートの親は「クラウドドライブ」セクション（#656、ツリー階層と一致）
+    // The parent of the root is the "cloud drives" section (#656, matching the tree hierarchy)
     assert_eq!(
         parent.parent(),
         Some(VirtualPath::Physical(PathBuf::from("cloud://")))
     );
 }
 
-/// 同一性は id チェーンだけで決まり、表示名は無視される（Box / Google Drive と同じ）。
+/// Identity is decided by the id chain alone, and the display name is ignored (the same as Box /
+/// Google Drive).
 #[test]
 fn test_pcloud_equality_ignores_display_names() {
     let a = VirtualPath::PCloud {
@@ -4743,8 +4949,8 @@ fn test_pcloud_to_input_default_keeps_canonical_url() {
     assert_eq!(VirtualPath::from_string(&pc.to_input_default()), pc);
 }
 
-/// 子の追加は種別接頭辞込みの id を積む（`join` は表示名なしの id、`id_based_child` は
-/// `pcloud://` を剥がして名前を持つ）。
+/// Adding a child pushes an id that includes the kind prefix (`join` uses an id without a display
+/// name, and `id_based_child` strips `pcloud://` and carries the name).
 #[test]
 fn test_pcloud_child_and_join() {
     let child = sample_pcloud()
@@ -4767,12 +4973,12 @@ fn test_pcloud_child_and_join() {
 }
 
 // ─────────────────────────────────────────────────────────────────────
-// Search（`search://`, #482）のテスト
+// Tests of Search (`search://`, #482)
 // ─────────────────────────────────────────────────────────────────────
 
 #[test]
 fn test_from_string_search_native_base_path() {
-    // ユーザーがネイティブ表記の base を直接入力しても受け付ける
+    // It is accepted even when the user directly enters a base in native notation
     let vp = VirtualPath::from_string("search://C:\\Users\\foo?q=report");
     assert_eq!(
         vp,
@@ -4785,7 +4991,7 @@ fn test_from_string_search_native_base_path() {
 
 #[test]
 fn test_from_string_search_without_query() {
-    // クエリなしは条件なしとして扱う
+    // No query is treated as no condition
     let vp = VirtualPath::from_string("search://file:///C:/Users/foo");
     assert_eq!(
         vp,
@@ -4817,7 +5023,7 @@ fn test_search_file_name_is_term() {
 
 #[test]
 fn test_search_file_name_shows_filters_when_term_is_empty() {
-    // 検索語なし・種類だけの条件（#650）でも名前が空にならない
+    // The name is not empty even for a condition with no search term and only a type (#650)
     let vp = VirtualPath::from_string("search://file:///C:/Users/foo?q=&type=image");
     assert_eq!(vp.file_name().as_deref(), Some("type:image"));
 }
@@ -4837,7 +5043,7 @@ fn test_search_normalize_normalizes_base() {
 
 #[test]
 fn test_search_address_bar_path_roundtrips() {
-    // アドレスバー表示は正規 URL そのもの（Enter で同じ検索を再実行できる）
+    // The address bar display is the canonical URL itself (Enter can rerun the same search)
     let vp = VirtualPath::Search {
         base: Box::new(VirtualPath::Physical(PathBuf::from("C:\\Users\\foo"))),
         query: Box::new(super::SearchQuery::new("report")),
@@ -4846,8 +5052,8 @@ fn test_search_address_bar_path_roundtrips() {
     assert_eq!(VirtualPath::from_string(&vp.address_bar_path()), vp);
 }
 
-/// ワイルドカードマスク（#2217）の検索語は `q=` にパーセントエンコードされて往復する
-/// （`*` `?` `;` `[` を含む文字列表現は入力のまま）。
+/// The search term of a wildcard mask (#2217) is percent-encoded into `q=` and round-trips (the
+/// string representation containing `*` `?` `;` `[` stays as input).
 #[test]
 fn test_search_url_round_trips_wildcard_term() {
     let vp = VirtualPath::Search {
@@ -4855,7 +5061,7 @@ fn test_search_url_round_trips_wildcard_term() {
         query: Box::new(super::SearchQuery::new("*.docx;re?ort[1]")),
     };
     let url = vp.to_canonical_url();
-    // `?` はクエリの区切りとして 1 つだけ。語の中の `*` `?` `;` `[` はエンコードされている。
+    // Only one `?`, as the query delimiter. The `*` `?` `;` `[` inside the term are encoded.
     assert_eq!(
         url,
         "search://file:///C:/Users/foo?q=%2A.docx%3Bre%3Fort%5B1%5D"
@@ -4864,11 +5070,12 @@ fn test_search_url_round_trips_wildcard_term() {
     assert_eq!(VirtualPath::from_string(&vp.address_bar_path()), vp);
 }
 
-// ─── 詳細フィルター（type / modified_since, #650） ───────────────────────
+// ─── Detailed filters (type / modified_since, #650) ───────────────────────
 
 #[test]
 fn test_search_url_omits_unset_filters() {
-    // 未指定のフィルターはキーごと省くため、term だけの URL は #482 当時と同一のまま。
+    // An unspecified filter is omitted along with its key, so a term-only URL stays identical to
+    // the days of #482.
     let vp = VirtualPath::Search {
         base: Box::new(VirtualPath::Physical(PathBuf::from("C:\\Users\\foo"))),
         query: Box::new(super::SearchQuery::new("report")),
@@ -4881,7 +5088,7 @@ fn test_search_url_omits_unset_filters() {
 
 #[test]
 fn test_from_string_search_normalizes_type_value() {
-    // `.PDF` は `pdf` へ正規化されるため、書き戻した URL は正規表記になる
+    // `.PDF` is normalized to `pdf`, so the URL written back is in canonical notation
     let vp = VirtualPath::from_string("search://file:///C:/foo?q=a&type=.PDF");
     assert_eq!(
         vp.to_canonical_url(),
@@ -4891,7 +5098,8 @@ fn test_from_string_search_normalizes_type_value() {
 
 #[test]
 fn test_from_string_search_ignores_unknown_and_invalid_query_keys() {
-    // 手打ち URL の未知キー・不正な日付は黙って捨て、解決を止めない
+    // Unknown keys and invalid dates in a hand-typed URL are dropped silently and do not stop the
+    // resolution
     let vp = VirtualPath::from_string(
         "search://file:///C:/foo?q=a&bogus=1&modified_since=32-13-9999&type=",
     );
@@ -4904,11 +5112,11 @@ fn test_from_string_search_ignores_unknown_and_invalid_query_keys() {
     );
 }
 
-// ─── 内容検索（content, #800） ─────────────────────────────────────────
+// ─── Content search (content, #800) ───────────────────────────────────
 
 #[test]
 fn test_from_string_search_decodes_encoded_content_value() {
-    // 空白を含む内容語はパーセントエンコードで往復する。
+    // A content term containing whitespace round-trips with percent-encoding.
     let vp = VirtualPath::from_string("search://file:///C:/src?q=&content=hello%20world");
     let super::VirtualPath::Search { query, .. } = &vp else {
         panic!("expected Search");
@@ -4920,11 +5128,12 @@ fn test_from_string_search_decodes_encoded_content_value() {
     );
 }
 
-// ─── 空フォルダー検索（empty, #941） ───────────────────────────────────
+// ─── Empty folder search (empty, #941) ─────────────────────────────────
 
 #[test]
 fn test_from_string_search_ignores_unknown_empty_value() {
-    // `folders` 以外の値は条件なし扱い（URL からもキーごと消える）。
+    // A value other than `folders` is treated as no condition (it also disappears from the URL
+    // along with the key).
     let vp = VirtualPath::from_string("search://file:///C:/work?q=a&empty=files");
     let super::VirtualPath::Search { query, .. } = &vp else {
         panic!("expected Search");
@@ -4933,9 +5142,9 @@ fn test_from_string_search_ignores_unknown_empty_value() {
     assert_eq!(vp.to_canonical_url(), "search://file:///C:/work?q=a");
 }
 
-// ─── サブフォルダー平坦化（flatten, #1424） ────────────────────────────
+// ─── Subfolder flattening (flatten, #1424) ─────────────────────────────
 
-/// `flatten=1` の往復。
+/// The round trip of `flatten=1`.
 #[test]
 fn search_flatten_url_round_trip() {
     let vp = VirtualPath::from_string(r"search://C:\x?flatten=1");
@@ -4948,7 +5157,8 @@ fn search_flatten_url_round_trip() {
     assert_eq!(VirtualPath::from_string(&url), vp);
 }
 
-/// `flatten` の値が `1` 以外なら未指定と同じ扱い（偽）。
+/// If the value of `flatten` is anything other than `1`, it is treated the same as unspecified
+/// (false).
 #[test]
 fn search_flatten_ignores_other_values() {
     let vp = VirtualPath::from_string("search://file:///C:/work?q=a&flatten=0");
@@ -4964,8 +5174,9 @@ fn search_flatten_ignores_other_values() {
     assert!(!query.flatten);
 }
 
-/// 平坦化表示の判定はフラグだけを見る。他の条件が付いていても平坦化で、フラグの無い検索・
-/// 通常のフォルダーは平坦化でない（メニューのチェックとトグルの向きが共有する判定）。
+/// The flattened display judgment looks only at the flag. Even with other conditions attached it is
+/// flattened, and a search without the flag and an ordinary folder are not flattened (the
+/// judgment shared by the menu check and the direction of the toggle).
 #[test]
 fn is_flattened_search_sees_only_the_flatten_flag() {
     let base = VirtualPath::Physical(PathBuf::from(r"C:\Users\foo"));
@@ -4990,9 +5201,10 @@ fn is_flattened_search_sees_only_the_flatten_flag() {
     assert!(!base.is_flattened_search());
 }
 
-// ─── 複数フォルダー基点（in） / 除外パターン（exclude, #1400） ─────────
+// ─── Multiple folder bases (in) / exclude patterns (exclude, #1400) ───
 
-/// `in` を複数、`exclude` を持つ URL の往復（`round_trip_cases()` の代表ケースの補完）。
+/// The round trip of a URL with multiple `in` and an `exclude` (a supplement to the representative
+/// cases of `round_trip_cases()`).
 #[test]
 fn search_url_round_trips_in_and_exclude() {
     let vp = VirtualPath::Search {
@@ -5005,7 +5217,8 @@ fn search_url_round_trips_in_and_exclude() {
     assert_eq!(VirtualPath::from_string(&url), vp);
 }
 
-/// `in` / `exclude` を含まない URL は従来（#482〜#1356）と一字一句同じ。
+/// A URL that contains neither `in` nor `exclude` is identical, character for character, to the
+/// conventional one (#482 to #1356).
 #[test]
 fn search_url_without_in_or_exclude_is_unchanged() {
     let vp = VirtualPath::Search {
@@ -5022,7 +5235,8 @@ fn search_url_without_in_or_exclude_is_unchanged() {
 
 #[test]
 fn test_from_string_search_ignores_unreadable_exclude_value() {
-    // `/` が末尾以外にある値は不正（#1400 / #1406）。条件なし扱いで URL からも消える。
+    // A value with `/` anywhere other than the end is invalid (#1400 / #1406). It is treated as no
+    // condition and also disappears from the URL.
     let vp = VirtualPath::from_string("search://file:///C:/work?q=a&exclude=a%2Fb");
     let super::VirtualPath::Search { query, .. } = &vp else {
         panic!("expected Search");
@@ -5031,27 +5245,29 @@ fn test_from_string_search_ignores_unreadable_exclude_value() {
     assert_eq!(vp.to_canonical_url(), "search://file:///C:/work?q=a");
 }
 
-// ─── base 自身がクエリを持つ場合（#1026） ──────────────────────────────
+// ─── When the base itself has a query (#1026) ──────────────────────────
 
-// base が自分のクエリを持つケースの往復そのものは round_trip_cases() の
-// search_sharepoint_sharing_link_base / search_nested_search_base が見る。
-// ここでは表が前提にしている 2 点だけを固定する。
+// The round trip itself of the case where the base has its own query is covered by
+// search_sharepoint_sharing_link_base / search_nested_search_base of round_trip_cases().
+// Here only the 2 points that the table presupposes are pinned.
 //
-// Dropbox は #1788 でクエリを格納時に落とすようになったため、この形の実例ではなくなった
-// （退避形式そのものは共有リンクと入れ子 search:// が引き続き縛る）。
+// Dropbox now drops the query when storing, since #1788, so it is no longer a real example of this
+// form (the set-aside form itself continues to be bound by sharing links and the nested
+// search://).
 #[test]
 fn test_search_base_with_own_query_is_escaped_into_base_param() {
-    // (1) 表の行が直に組み立てている base の値が、パーサーの出力と一致すること。
-    //     共有リンクは正規化されず入力文字列のまま保持される。
+    // (1) The base value that the table rows build directly matches the output of the parser.
+    //     A sharing link is not normalized and is kept as the input string.
     let url = "https://contoso.sharepoint.com/:f:/s/Team/XXXX?e=abcd";
     let base = VirtualPath::from_string(url);
     let VirtualPath::SharePoint { url: stored } = &base else {
-        panic!("SharePoint として保持されること: {:?}", base);
+        panic!("must be kept as SharePoint: {:?}", base);
     };
-    assert_eq!(stored, url, "base は入力文字列のまま格納されること");
+    assert_eq!(stored, url, "the base is stored as the input string");
 
-    // (2) base を `base=` へ退避するので、生の `?` は検索条件の境界の 1 個だけになる
-    //     （位置指定のままだと base のクエリが境界と衝突する）。
+    // (2) The base is set aside into `base=`, so the raw `?` is only the one at the boundary of
+    //     the search conditions (with positional specification the query of the base would
+    //     collide with the boundary).
     let vp = VirtualPath::Search {
         base: Box::new(VirtualPath::from_string(
             "https://contoso.sharepoint.com/:f:/s/Team/XXXX?e=abcd",
@@ -5062,26 +5278,31 @@ fn test_search_base_with_own_query_is_escaped_into_base_param() {
     assert_eq!(
         url.matches('?').count(),
         1,
-        "生の `?` は境界の 1 個だけ: {}",
+        "the raw `?` is only the one at the boundary: {}",
         url
     );
 }
 
 #[test]
 fn test_search_url_keeps_positional_form_for_query_free_base() {
-    // base にクエリが無ければ従来の位置指定形式のまま（#482 当時の URL と一字一句同じ）。
+    // If the base has no query, the conventional positional form stays (identical, character for
+    // character, to the URL of the days of #482).
     let vp = VirtualPath::Search {
         base: Box::new(VirtualPath::Physical(PathBuf::from("C:\\Users\\foo"))),
         query: Box::new(super::SearchQuery::parse_omnibar_text("report type:pdf")),
     };
     let url = vp.to_canonical_url();
     assert_eq!(url, "search://file:///C:/Users/foo?q=report&type=pdf");
-    assert!(!url.contains("base="), "退避形式に切り替わっていないこと");
+    assert!(
+        !url.contains("base="),
+        "must not have switched to the set-aside form"
+    );
 }
 
 #[test]
 fn test_from_string_search_ignores_base_key_when_positional_base_present() {
-    // 手打ち URL の `base=` は位置指定の base を乗っ取らない（未知キーとして捨てる）。
+    // A `base=` in a hand-typed URL does not hijack the positional base (it is dropped as an
+    // unknown key).
     let vp =
         VirtualPath::from_string("search://file:///C:/foo?base=file%3A%2F%2F%2FC%3A%2Fbar&q=a");
     assert_eq!(
@@ -5093,7 +5314,7 @@ fn test_from_string_search_ignores_base_key_when_positional_base_present() {
     );
 }
 
-// ─── 構造的判別子・ケイパビリティ（#777） ───────────────────────────────
+// ─── Structural discriminators and capabilities (#777) ────────────────
 
 use crate::domain::auth::ServiceType;
 
@@ -5148,7 +5369,7 @@ fn test_is_cloud_covers_all_cloud_variants() {
     assert!(sample_dropbox().is_cloud());
     assert!(sample_box().is_cloud());
     assert!(sample_pcloud().is_cloud());
-    // 非クラウド
+    // Non-cloud
     assert!(!VirtualPath::Physical(PathBuf::from(r"C:\tmp")).is_cloud());
     assert!(!VirtualPath::Shell("::{GUID}".to_string()).is_cloud());
     assert!(!VirtualPath::from_archive(PathBuf::from("a.zip"), PathBuf::from("x")).is_cloud());
@@ -5162,7 +5383,8 @@ fn is_connection_covers_exactly_connection_variants() {
     assert!(sample_ftp("/home/alice", true).is_connection());
     assert!(sample_webdav("/dav", true).is_connection());
     assert!(sample_s3("/my-bucket", true).is_connection());
-    // 接続型でないもの。クラウドとは別系統で、どちらも真になるバリアントは無い。
+    // Those that are not connection types. A different line from the clouds, and there is no
+    // variant for which both are true.
     assert!(!sample_dropbox().is_connection());
     assert!(!sample_pcloud().is_connection());
     assert!(!sample_google_drive().is_connection());
@@ -5173,7 +5395,7 @@ fn is_connection_covers_exactly_connection_variants() {
     assert!(!sample_sftp("/home/alice").is_cloud());
 }
 
-/// 接続型を基点にした検索 URL が、基点を保ったまま往復する（#1388）。
+/// A search URL based on a connection type round-trips with the base preserved (#1388).
 #[test]
 fn search_url_round_trips_with_sftp_base() {
     let url = "search://sftp://alice@example.com:22/home/alice?q=report";
@@ -5183,7 +5405,7 @@ fn search_url_round_trips_with_sftp_base() {
             assert_eq!(**base, sample_sftp("/home/alice"));
             assert_eq!(query.term, "report");
         }
-        other => panic!("search バリアントになるべき: {other:?}"),
+        other => panic!("should become the search variant: {other:?}"),
     }
     assert_eq!(parsed.to_canonical_url(), url);
 }
@@ -5209,7 +5431,7 @@ fn test_service_type_maps_each_variant() {
     assert_eq!(sample_dropbox().service_type(), Some(ServiceType::Dropbox));
     assert_eq!(sample_box().service_type(), Some(ServiceType::Box));
     assert_eq!(sample_pcloud().service_type(), Some(ServiceType::PCloud));
-    // 非クラウドは None
+    // Non-cloud is None
     assert_eq!(
         VirtualPath::Physical(PathBuf::from(r"C:\tmp")).service_type(),
         None
@@ -5241,7 +5463,7 @@ fn test_is_id_based_only_gdrive_box_and_pcloud() {
 
 #[test]
 fn test_id_based_child_appends_segment_and_strips_scheme() {
-    // Google Drive: gdrive:// 接頭辞を除去し file_id + 表示名を末尾に足す。
+    // Google Drive: strip the gdrive:// prefix and append file_id + display name at the end.
     let gd_child = sample_google_drive()
         .id_based_child("gdrive://xyz", "Child")
         .expect("gdrive parent yields child");
@@ -5255,7 +5477,7 @@ fn test_id_based_child_appends_segment_and_strips_scheme() {
             ],
         }
     );
-    // Box: box:// 接頭辞を除去。
+    // Box: strip the box:// prefix.
     let box_child = sample_box()
         .id_based_child("box://789", "Child")
         .expect("box parent yields child");
@@ -5269,12 +5491,12 @@ fn test_id_based_child_appends_segment_and_strips_scheme() {
             ],
         }
     );
-    // 接頭辞なしの生 file_id もそのまま採用する（unwrap_or フォールバック）。
+    // A raw file_id without a prefix is adopted as is (the unwrap_or fallback).
     let raw = sample_box()
         .id_based_child("456", "Raw")
         .expect("raw id accepted");
     assert!(matches!(raw, VirtualPath::Box { segments } if segments.last().unwrap().0 == "456"));
-    // 非 ID ベース（Dropbox / SharePoint / Physical）は None。
+    // Non-ID-based (Dropbox / SharePoint / Physical) is None.
     assert!(sample_dropbox().id_based_child("box://1", "x").is_none());
     assert!(
         sample_sharepoint()
@@ -5290,41 +5512,41 @@ fn test_id_based_child_appends_segment_and_strips_scheme() {
 
 #[test]
 fn test_fs_boundary_path_matches_variant_rules() {
-    // Physical はそのまま
+    // Physical as is
     assert_eq!(
         VirtualPath::Physical(PathBuf::from(r"C:\tmp\a")).fs_boundary_path(),
         PathBuf::from(r"C:\tmp\a")
     );
-    // SharePoint は生 URL
+    // SharePoint is the raw URL
     assert_eq!(
         sample_sharepoint().fs_boundary_path(),
         PathBuf::from("https://contoso.sharepoint.com/sites/Team/Shared%20Documents")
     );
-    // Archive は internal_path のみ
+    // Archive is the internal_path only
     assert_eq!(
         VirtualPath::from_archive(PathBuf::from("a.zip"), PathBuf::from(r"dir\x"))
             .fs_boundary_path(),
         PathBuf::from(r"dir\x")
     );
-    // ID ベースは最終セグメントの file_id
+    // ID-based is the file_id of the last segment
     assert_eq!(
         sample_google_drive().fs_boundary_path(),
         PathBuf::from("abc")
     );
     assert_eq!(sample_box().fs_boundary_path(), PathBuf::from("123"));
     assert_eq!(sample_pcloud().fs_boundary_path(), PathBuf::from("d123"));
-    // その他（Dropbox）は正規 URL
+    // Others (Dropbox) are the canonical URL
     assert_eq!(
         sample_dropbox().fs_boundary_path(),
         sample_dropbox().to_path_buf()
     );
 }
 
-// ─── child_for_listing_item（#485 サブツリー走査のキー導出） ─────────────────
+// ─── child_for_listing_item (#485 key derivation for subtree traversal) ─────────
 
 #[test]
 fn test_child_for_listing_item_physical_absolute() {
-    // 物理項目の path は絶対パス。そのまま Physical として復元する。
+    // The path of a physical item is an absolute path. Restore it as is as Physical.
     let parent = VirtualPath::Physical(PathBuf::from(r"C:\pics"));
     let child = parent.child_for_listing_item(r"C:\pics\sub", "sub");
     assert_eq!(child, VirtualPath::Physical(PathBuf::from(r"C:\pics\sub")));
@@ -5332,7 +5554,8 @@ fn test_child_for_listing_item_physical_absolute() {
 
 #[test]
 fn test_child_for_listing_item_google_drive_uses_file_id() {
-    // GDrive は ID ベース。生パス `gdrive://<id>` から file_id を取り出し child チェーンへ。
+    // GDrive is ID-based. Take the file_id out of the raw path `gdrive://<id>` and put it into the
+    // child chain.
     let parent = sample_google_drive();
     let child = parent.child_for_listing_item("gdrive://xyz789", "子フォルダー");
     match child {
@@ -5340,40 +5563,41 @@ fn test_child_for_listing_item_google_drive_uses_file_id() {
             assert_eq!(segments.last().unwrap().0, "xyz789");
             assert_eq!(segments.last().unwrap().1, "子フォルダー");
         }
-        other => panic!("GoogleDrive を期待: {other:?}"),
+        other => panic!("expected GoogleDrive: {other:?}"),
     }
 }
 
 #[test]
 fn test_child_for_listing_item_box_uses_file_id() {
-    // Box も ID ベース。生パス `box://<id>` から folder_id を取り出す。
+    // Box is also ID-based. Take the folder_id out of the raw path `box://<id>`.
     let parent = sample_box();
     let child = parent.child_for_listing_item("box://456", "子");
     match child {
         VirtualPath::Box { segments } => {
             assert_eq!(segments.last().unwrap().0, "456");
         }
-        other => panic!("Box を期待: {other:?}"),
+        other => panic!("expected Box: {other:?}"),
     }
 }
 
 #[test]
 fn test_child_for_listing_item_pcloud_uses_prefixed_id() {
-    // pCloud も ID ベース。生パス `pcloud://<id>` から種別接頭辞込みの id を取り出す。
+    // pCloud is also ID-based. Take the id including the kind prefix out of the raw path
+    // `pcloud://<id>`.
     let parent = sample_pcloud();
     let child = parent.child_for_listing_item("pcloud://f456", "子");
     match child {
         VirtualPath::PCloud { segments } => {
             assert_eq!(segments.last().unwrap().0, "f456");
         }
-        other => panic!("PCloud を期待: {other:?}"),
+        other => panic!("expected PCloud: {other:?}"),
     }
 }
 
 #[test]
 fn test_child_for_listing_item_url_chain_joins_by_name() {
-    // SharePoint / OneDrive / Dropbox は URL チェーン系。表示名で join する
-    // （生パスが絶対でも ID ベースでもないため）。
+    // SharePoint / OneDrive / Dropbox are URL-chain types. They join by display name (because the
+    // raw path is neither absolute nor ID-based).
     let parent = sample_dropbox();
     let child =
         parent.child_for_listing_item("https://www.dropbox.com/home/Work/Projects", "Projects");
@@ -5382,7 +5606,7 @@ fn test_child_for_listing_item_url_chain_joins_by_name() {
 
 #[test]
 fn test_child_for_listing_item_shell_parsing_name() {
-    // シェルパス（`::{...}`）はそのまま from_string で復元。
+    // A shell path (`::{...}`) is restored as is with from_string.
     let parent = VirtualPath::Physical(PathBuf::from(r"C:\"));
     let child = parent.child_for_listing_item("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", "PC");
     assert_eq!(
@@ -5391,12 +5615,13 @@ fn test_child_for_listing_item_shell_parsing_name() {
     );
 }
 
-/// 検索結果（`search://`）の行は**基点の子ではない**（#1715）。
+/// The rows of search results (`search://`) are **not children of the base** (#1715).
 ///
-/// クラウド基底の検索（#652）で行が持つのは URL やフラット ID で、`Path::is_absolute()`
-/// （Windows のパス判定）は偽になる。ここを分岐 1 で拾えるつもりにしておくと `Search::join`
-/// ＝ `base.join(表示名)` へ落ち、`/Work` を基点に `/Work/Sub/Hit` を見つけても `/Work/Hit`
-/// を開く。**ローカル基底では分岐 1 でも通ってしまうので、そちらだけを見ても気付けない。**
+/// In a search based on a cloud (#652), what a row holds is a URL or a flat ID, and
+/// `Path::is_absolute()` (the Windows path judgment) is false. If one assumes this can be caught by
+/// branch 1, it falls to `Search::join` = `base.join(display name)`, and even if `/Work/Sub/Hit` is
+/// found with `/Work` as the base, `/Work/Hit` is opened. **With a local base it passes through
+/// branch 1 as well, so looking only at that would not reveal it.**
 #[test]
 fn child_for_listing_item_of_a_search_hit_is_the_row_location() {
     let search_over = |base: VirtualPath| VirtualPath::Search {
@@ -5404,27 +5629,27 @@ fn child_for_listing_item_of_a_search_hit_is_the_row_location() {
         query: Box::new(SearchQuery::new("Hit")),
     };
 
-    // URL 形式のクラウド（Dropbox / OneDrive / SharePoint）。
+    // Clouds of the URL form (Dropbox / OneDrive / SharePoint).
     let dropbox = search_over(sample_dropbox());
     let hit = dropbox.child_for_listing_item("https://www.dropbox.com/home/Work/Sub/Hit", "Hit");
     assert_eq!(
         hit,
         VirtualPath::from_string("https://www.dropbox.com/home/Work/Sub/Hit"),
-        "サブフォルダー配下の実体を指すべき"
+        "should point to the entity under the subfolder"
     );
     assert_ne!(
         hit,
         sample_dropbox().expect_join("Hit"),
-        "基点への連結（`Search::join`）に落ちている"
+        "it has fallen to the concatenation onto the base (`Search::join`)"
     );
 
-    // フラット ID のクラウド（Google Drive / Box）。表示名を file_id として積んではならない。
+    // Clouds with flat IDs (Google Drive / Box). The display name must not be pushed as a file_id.
     let gdrive = search_over(sample_google_drive());
     let hit = gdrive.child_for_listing_item("gdrive://xyz789", "子フォルダー");
     assert_eq!(hit, VirtualPath::from_string("gdrive://xyz789"));
     assert_ne!(hit, sample_google_drive().expect_join("子フォルダー"));
 
-    // ローカル基底は従来（分岐 1）と同じ値になる。
+    // A local base gives the same value as before (branch 1).
     let local = search_over(VirtualPath::Physical(PathBuf::from(r"C:\Work")));
     assert_eq!(
         local.child_for_listing_item(r"C:\Work\Sub\Hit", "Hit"),
@@ -5432,8 +5657,9 @@ fn child_for_listing_item_of_a_search_hit_is_the_row_location() {
     );
 }
 
-/// サーバーだけの `\\HOST`（#1489）は共有ルートと同じく「ルートの場所」——削除・改名・転送の
-/// 対象にしない。std では相対扱いなので、`is_absolute()` 前提の判定だけだと抜ける。
+/// A server-only `\\HOST` (#1489) is a "root location" just like a share root — it is not made a
+/// target of delete, rename or transfer. std treats it as relative, so a judgment that presupposes
+/// `is_absolute()` alone lets it slip through.
 #[test]
 fn bare_server_is_a_root_location() {
     for s in [r"\\h", r"\\h\", "//h"] {
@@ -5446,8 +5672,9 @@ fn bare_server_is_a_root_location() {
     assert!(!VirtualPath::Physical(PathBuf::from(r"\\h\s\sub")).is_root_location());
 }
 
-/// シェルの「ネットワーク」一覧の行（`\\HOST`, #1489）は、名前で join せず行の値そのものへ入る。
-/// join に落ちるとネットワークノードの下のシェルパスになり、サーバーの共有一覧へ届かない。
+/// A row of the shell "Network" listing (`\\HOST`, #1489) is not joined by name but enters the
+/// row's value itself. If it fell to a join, it would become a shell path under the Network node
+/// and would not reach the share list of the server.
 #[test]
 fn child_for_listing_item_of_a_network_host_is_the_bare_server() {
     let network = VirtualPath::Shell(super::NETWORK_SHELL_PARSING_NAME.to_string());
@@ -5457,12 +5684,14 @@ fn child_for_listing_item_of_a_network_host_is_the_bare_server() {
     );
 }
 
-/// 検索ビューの `join` は**名前を基点の直下に置く**だけで、行の所在は組まない（#2249）。
+/// `join` of the search view only **places the name directly under the base** and does not build
+/// the location of a row (#2249).
 ///
-/// 前者は移動先ダイアログの相対名・新規フォルダーの予定パスが頼る契約（`parent()` が基点を
-/// 返すのと対）。後者を取り違えて `current.join(&item.name)` で行を開くと、基点より深い行が
-/// 基点直下に化ける（#1715）。行は `child_for_listing_item` を通すこと——その値は
-/// `child_for_listing_item_of_a_search_hit_is_the_row_location` が縛る。
+/// The former is a contract that the relative name in the destination dialog and the planned path
+/// of a new folder rely on (the pair of `parent()` returning the base). If the latter is mixed up
+/// and a row is opened with `current.join(&item.name)`, a row deeper than the base turns into one
+/// directly under the base (#1715). A row must go through `child_for_listing_item` — that value is
+/// bound by `child_for_listing_item_of_a_search_hit_is_the_row_location`.
 #[test]
 fn joining_under_a_search_places_the_name_directly_under_the_base() {
     let base = VirtualPath::Physical(PathBuf::from(r"C:\Work"));
@@ -5474,20 +5703,22 @@ fn joining_under_a_search_places_the_name_directly_under_the_base() {
     assert_eq!(
         search.expect_join("Hit"),
         base.expect_join("Hit"),
-        "基点直下の名前になる"
+        "becomes a name directly under the base"
     );
     assert_eq!(
-        search.expect_parent("検索の親"),
+        search.expect_parent("parent of the search"),
         base,
-        "親も基点（join と対）"
+        "the parent is also the base (the pair of join)"
     );
 }
 
-/// 検索結果の行を**開く**とき、基底 FS の境界パスからロケーションを復元する（#1774）。
+/// When **opening** a row of search results, the location is restored from the boundary path of
+/// the base FS (#1774).
 ///
-/// SFTP / FTP / WebDAV / S3 / アーカイブの行が持つのはスキームを含まない境界パスなので、
-/// `from_string` するだけだと `Physical` に化ける——**実在しないローカルパスを開こうとする**。
-/// 通常閲覧で同じ項目を開いたときと同じ値になることを、両者の比較で固定する。
+/// A row of SFTP / FTP / WebDAV / S3 / archive holds a boundary path that does not include the
+/// scheme, so merely doing `from_string` turns it into `Physical` — **it would try to open a local
+/// path that does not exist**. That it gives the same value as when the same item is opened in
+/// normal browsing is pinned by comparing the two.
 #[test]
 fn child_for_listing_item_of_a_search_hit_restores_the_scheme_from_the_base() {
     let search_over = |base: VirtualPath| VirtualPath::Search {
@@ -5495,7 +5726,7 @@ fn child_for_listing_item_of_a_search_hit_restores_the_scheme_from_the_base() {
         query: Box::new(SearchQuery::new("Hit")),
     };
 
-    // 接続型 FS。境界は `/home/alice/Sub/Hit` というサーバー上の絶対パス。
+    // A connection FS. The boundary is an absolute path on the server, `/home/alice/Sub/Hit`.
     let base = sample_sftp("/home/alice");
     let browsing = base
         .expect_join("Sub")
@@ -5508,10 +5739,10 @@ fn child_for_listing_item_of_a_search_hit_restores_the_scheme_from_the_base() {
             VirtualPath::from_string("/home/alice/Sub/Hit"),
             VirtualPath::Physical(_)
         ),
-        "素の解釈はローカルパスに化ける（この差が復元の必要性そのもの）"
+        "the plain interpretation turns into a local path (this difference is the very need for restoration)"
     );
 
-    // アーカイブ。境界は書庫内の内部パス。
+    // An archive. The boundary is the internal path inside the archive.
     let archive = VirtualPath::Archive {
         archive_path: Box::new(VirtualPath::Physical(PathBuf::from(r"C:\docs.zip"))),
         internal_path: PathBuf::new(),
@@ -5520,7 +5751,7 @@ fn child_for_listing_item_of_a_search_hit_restores_the_scheme_from_the_base() {
     assert_eq!(hit, archive.expect_join("Sub").expect_join("Hit"));
 }
 
-// ─── SFTP（#539） ─────────────────────────────────────────────────────────
+// ─── SFTP (#539) ──────────────────────────────────────────────────────────
 
 fn sample_sftp(path: &str) -> VirtualPath {
     VirtualPath::Sftp {
@@ -5533,21 +5764,21 @@ fn sample_sftp(path: &str) -> VirtualPath {
 
 #[test]
 fn test_sftp_parse_default_port_when_omitted() {
-    // :port 省略時は既定 22。
+    // When :port is omitted, the default is 22.
     let parsed = VirtualPath::from_string("sftp://alice@example.com/home");
     assert_eq!(parsed, sample_sftp("/home"));
 }
 
 #[test]
 fn test_sftp_parse_no_path_is_root() {
-    // /path 省略時はサーバールート `/`。
+    // When /path is omitted, it is the server root `/`.
     let parsed = VirtualPath::from_string("sftp://alice@example.com:22");
     assert_eq!(parsed, sample_sftp("/"));
 }
 
 #[test]
 fn test_sftp_parse_no_user() {
-    // user@ 省略時は空ユーザー（接続時に補完する）。
+    // When user@ is omitted, the user is empty (completed at connect time).
     let parsed = VirtualPath::from_string("sftp://example.com:22/home");
     assert_eq!(
         parsed,
@@ -5565,20 +5796,20 @@ fn test_sftp_parent() {
     let vp = sample_sftp("/home/alice/docs");
     let parent = vp.expect_parent("sftp parent");
     assert_eq!(parent, sample_sftp("/home/alice"));
-    // さらに遡る。
+    // Go back further.
     assert_eq!(parent.expect_parent("sftp parent2"), sample_sftp("/home"));
-    // 直下 `/home` の親はルート `/`。
+    // The parent of the direct child `/home` is the root `/`.
     assert_eq!(
         sample_sftp("/home").expect_parent("sftp parent3"),
         sample_sftp("/")
     );
-    // ルート `/` に親は無い。
+    // The root `/` has no parent.
     assert_eq!(sample_sftp("/").parent(), None);
 }
 
 #[test]
 fn test_sftp_join() {
-    // ルートからの join は二重スラッシュを作らない。
+    // A join from the root does not create a double slash.
     assert_eq!(sample_sftp("/").expect_join("home"), sample_sftp("/home"));
     assert_eq!(
         sample_sftp("/home/alice").expect_join("docs"),
@@ -5592,7 +5823,7 @@ fn test_sftp_file_name() {
         sample_sftp("/home/alice/docs").file_name().as_deref(),
         Some("docs")
     );
-    // ルート `/` の表示名はホスト名（タブ名等に使う）。
+    // The display name of the root `/` is the host name (used for tab names and the like).
     assert_eq!(sample_sftp("/").file_name().as_deref(), Some("example.com"));
 }
 
@@ -5600,7 +5831,7 @@ fn test_sftp_file_name() {
 fn test_sftp_normalize_resolves_dot_dot() {
     let vp = sample_sftp("/home/alice/../bob/./docs");
     assert_eq!(vp.normalize(), sample_sftp("/home/bob/docs"));
-    // ルートは維持。
+    // The root is kept.
     assert_eq!(sample_sftp("/").normalize(), sample_sftp("/"));
 }
 
@@ -5608,7 +5839,7 @@ fn test_sftp_normalize_resolves_dot_dot() {
 fn test_sftp_predicates_and_classification() {
     let vp = sample_sftp("/home");
     assert!(vp.is_sftp());
-    // SFTP はクラウドでも ID ベースでもなく、OAuth ServiceType も持たない。
+    // SFTP is neither a cloud nor ID-based, and has no OAuth ServiceType.
     assert!(!vp.is_cloud());
     assert!(!vp.is_id_based());
     assert_eq!(vp.service_type(), None);
@@ -5617,7 +5848,8 @@ fn test_sftp_predicates_and_classification() {
 
 #[test]
 fn test_sftp_fs_boundary_and_to_fs_path_are_server_path() {
-    // FS 操作・転送境界にはサーバー上の絶対パスを渡す（canonical URL ではない）。
+    // The absolute path on the server is passed to the FS operations and the transfer boundary
+    // (not the canonical URL).
     let vp = sample_sftp("/home/alice/docs");
     assert_eq!(vp.to_fs_path(), PathBuf::from("/home/alice/docs"));
     assert_eq!(vp.fs_boundary_path(), PathBuf::from("/home/alice/docs"));
@@ -5625,7 +5857,7 @@ fn test_sftp_fs_boundary_and_to_fs_path_are_server_path() {
 
 #[test]
 fn test_sftp_to_input_default_keeps_canonical_url() {
-    // 非 Physical は round-trip 可能な正規 URL を初期値にする。
+    // A non-Physical path uses a round-trippable canonical URL as the initial value.
     let vp = sample_sftp("/home/alice");
     assert_eq!(
         vp.to_input_default(),
@@ -5635,7 +5867,7 @@ fn test_sftp_to_input_default_keeps_canonical_url() {
 
 #[test]
 fn test_sftp_partial_eq_distinguishes_endpoint() {
-    // host / port / user / path のいずれか違えば別パス。
+    // If any of host / port / user / path differs, it is a different path.
     let base = sample_sftp("/home");
     assert_ne!(
         base,
@@ -5649,7 +5881,7 @@ fn test_sftp_partial_eq_distinguishes_endpoint() {
     assert_ne!(base, sample_sftp("/home/alice"));
 }
 
-// ─── FTP / FTPS（#871） ────────────────────────────────────────────────────
+// ─── FTP / FTPS (#871) ─────────────────────────────────────────────────────
 
 fn sample_ftp(path: &str, secure: bool) -> VirtualPath {
     VirtualPath::Ftp {
@@ -5663,7 +5895,7 @@ fn sample_ftp(path: &str, secure: bool) -> VirtualPath {
 
 #[test]
 fn test_ftp_parse_default_port_when_omitted() {
-    // :port 省略時は FTP 既定 21。
+    // When :port is omitted, it is the FTP default 21.
     assert_eq!(
         VirtualPath::from_string("ftp://alice@example.com/pub/files"),
         sample_ftp("/pub/files", false)
@@ -5699,7 +5931,7 @@ fn test_ftp_parent_join_file_name() {
         sample_ftp("/pub/files", false).file_name().as_deref(),
         Some("files")
     );
-    // ルート `/` の表示名はホスト名。
+    // The display name of the root `/` is the host name.
     assert_eq!(
         sample_ftp("/", false).file_name().as_deref(),
         Some("example.com")
@@ -5721,16 +5953,16 @@ fn test_ftp_predicates_and_boundary() {
     assert!(!vp.is_id_based());
     assert_eq!(vp.service_type(), None);
     assert_eq!(vp.as_physical_path(), None);
-    // FS 操作・転送境界にはサーバー上の絶対パスを渡す。
+    // The absolute path on the server is passed to the FS operations and the transfer boundary.
     assert_eq!(vp.to_fs_path(), PathBuf::from("/pub"));
     assert_eq!(vp.fs_boundary_path(), PathBuf::from("/pub"));
 }
 
 #[test]
 fn test_ftp_partial_eq_distinguishes_secure_and_endpoint() {
-    // secure（ftp vs ftps）違いは別パス（別エンドポイント）。
+    // A difference in secure (ftp vs ftps) is a different path (a different endpoint).
     assert_ne!(sample_ftp("/pub", false), sample_ftp("/pub", true));
-    // host / port / user / path 違いも別パス。
+    // A difference in host / port / user / path is also a different path.
     assert_ne!(
         sample_ftp("/pub", false),
         VirtualPath::Ftp {
@@ -5744,9 +5976,9 @@ fn test_ftp_partial_eq_distinguishes_secure_and_endpoint() {
     assert_ne!(sample_ftp("/pub", false), sample_ftp("/pub/x", false));
 }
 
-// ─── WebDAV（#870）────────────────────────────────────────────────────────
+// ─── WebDAV (#870) ────────────────────────────────────────────────────────
 
-/// `davs://alice@cloud.example.com:443{path}` 相当のサンプルを作る。
+/// Builds a sample equivalent to `davs://alice@cloud.example.com:443{path}`.
 fn sample_webdav(path: &str, secure: bool) -> VirtualPath {
     VirtualPath::WebDav {
         host: "cloud.example.com".to_string(),
@@ -5757,7 +5989,7 @@ fn sample_webdav(path: &str, secure: bool) -> VirtualPath {
     }
 }
 
-/// 往復表用の S3 サンプル。`user` はアクセスキー ID。
+/// An S3 sample for the round-trip table. `user` is the access key ID.
 fn sample_s3(path: &str, secure: bool) -> VirtualPath {
     VirtualPath::S3 {
         host: "s3.ap-northeast-1.amazonaws.com".to_string(),
@@ -5768,7 +6000,8 @@ fn sample_s3(path: &str, secure: bool) -> VirtualPath {
     }
 }
 
-/// 往復表用の Seafile サンプル。`user` はログイン名（メールアドレス＝`@` を含む）。
+/// A Seafile sample for the round-trip table. `user` is the account name (an email address = it
+/// contains `@`).
 fn sample_seafile(path: &str, secure: bool) -> VirtualPath {
     VirtualPath::Seafile {
         host: "seafile.example.com".to_string(),
@@ -5786,11 +6019,12 @@ fn sample_wpd(device: &str, path: &str) -> VirtualPath {
     }
 }
 
-// ─── Seafile（#2537）─────────────────────────────────────────────────
+// ─── Seafile (#2537) ──────────────────────────────────────────────────
 
-/// ルート（ライブラリ一覧）の行を開くと、**表示名でなく行の境界パス（repo_id）**へ入る。
-/// 名前で join すると `/probe-lib` を repo_id として API を叩き 404 になった（実機検証で検出）。
-/// 同名ライブラリが別の場所へ入ることも、ライブラリ内の行が従来どおり入ることも見る。
+/// Opening a row of the root (the library list) enters **the boundary path of the row (repo_id),
+/// not the display name**. Joining by name hit the API with `/probe-lib` as the repo_id and got a
+/// 404 (detected in in-app verification). It checks both that libraries with the same name enter
+/// different locations and that rows inside a library enter as before.
 #[test]
 fn test_seafile_child_for_listing_item_follows_the_row_path() {
     let root = sample_seafile("/", false);
@@ -5804,7 +6038,7 @@ fn test_seafile_child_for_listing_item_follows_the_row_path() {
         b,
         sample_seafile("/f49b15df-fa2a-48fb-8a88-c16fc2134248", false)
     );
-    assert_ne!(a, b, "同名ライブラリは別の場所");
+    assert_ne!(a, b, "libraries with the same name are different locations");
 
     let lib = sample_seafile("/92d6b725-ac7d-4183-ab14-715cd3f882cd/docs", false);
     let child = lib.child_for_listing_item(
@@ -5819,7 +6053,7 @@ fn test_seafile_child_for_listing_item_follows_the_row_path() {
 
 #[test]
 fn test_seafile_parse_default_port_when_omitted() {
-    // :port 省略時は seafile=443（HTTPS）/ seafilehttp=80（平文 HTTP）。
+    // When :port is omitted, seafile=443 (HTTPS) / seafilehttp=80 (plain HTTP).
     assert_eq!(
         VirtualPath::from_string("seafile://tester@example.com@seafile.example.com/REPO/a"),
         sample_seafile("/REPO/a", true)
@@ -5832,7 +6066,8 @@ fn test_seafile_parse_default_port_when_omitted() {
 
 #[test]
 fn test_seafile_parse_splits_user_at_last_at_sign() {
-    // user はメールアドレスで `@` を含む。最後の `@` を user/host の境界にする。
+    // The user is an email address and contains `@`. The last `@` is the boundary between user and
+    // host.
     let VirtualPath::Seafile { user, host, .. } =
         VirtualPath::from_string("seafile://tester@example.com@seafile.example.com:443/")
     else {
@@ -5861,7 +6096,7 @@ fn test_seafile_parent_join_file_name() {
         sample_seafile("/REPO/a/b", true).expect_parent("seafile parent"),
         sample_seafile("/REPO/a", true)
     );
-    // ライブラリ直下の親はルート（ライブラリ一覧）。
+    // The parent of a library's direct child is the root (the library list).
     assert_eq!(
         sample_seafile("/REPO", true).expect_parent("seafile parent to root"),
         sample_seafile("/", true)
@@ -5879,7 +6114,7 @@ fn test_seafile_parent_join_file_name() {
         sample_seafile("/REPO/a", true).file_name().as_deref(),
         Some("a")
     );
-    // ルートの表示名はホスト名。
+    // The display name of the root is the host name.
     assert_eq!(
         sample_seafile("/", true).file_name().as_deref(),
         Some("seafile.example.com")
@@ -5889,7 +6124,7 @@ fn test_seafile_parent_join_file_name() {
 #[test]
 fn test_seafile_is_root_location_only_for_library_list() {
     assert!(sample_seafile("/", true).is_root_location());
-    // ライブラリは一覧の中の 1 項目（ローカルへのダウンロードは通してよい）。
+    // A library is one item in the list (downloading to local may be allowed through).
     assert!(!sample_seafile("/REPO", true).is_root_location());
     assert!(!sample_seafile("/REPO/a", true).is_root_location());
 }
@@ -5909,13 +6144,14 @@ fn test_seafile_predicates_and_boundary() {
     assert!(!vp.is_s3());
     assert!(!vp.is_webdav());
     assert!(vp.is_connection());
-    // 接続型ファミリーなので OAuth 前提の「クラウド」判定には入らない。
+    // It belongs to the connection family, so it does not enter the OAuth-based "cloud" judgment.
     assert!(!vp.is_cloud());
     assert!(!vp.is_id_based());
     assert!(!vp.is_synthetic_view());
     assert_eq!(vp.service_type(), None);
     assert_eq!(vp.as_physical_path(), None);
-    // FS 操作・転送境界には `/<repo_id>/<パス>` を渡す（正規 URL ではない）。
+    // `/<repo_id>/<path>` is passed to the FS operations and the transfer boundary (not the
+    // canonical URL).
     assert_eq!(vp.to_fs_path(), PathBuf::from("/REPO/docs"));
     assert_eq!(vp.fs_boundary_path(), PathBuf::from("/REPO/docs"));
     assert_eq!(
@@ -5938,7 +6174,7 @@ fn test_seafile_partial_eq_distinguishes_user_secure_port_and_path() {
             secure: true,
         }
     );
-    // user（ログイン名）違いは別の接続。
+    // A difference in user (the account name) is a different connection.
     assert_ne!(
         sample_seafile("/R", true),
         VirtualPath::Seafile {
@@ -5949,7 +6185,7 @@ fn test_seafile_partial_eq_distinguishes_user_secure_port_and_path() {
             secure: true,
         }
     );
-    // S3 とは同一フィールドでも等しくない。
+    // It is not equal to S3 even with identical fields.
     assert_ne!(
         sample_seafile("/R", true),
         VirtualPath::S3 {
@@ -5980,9 +6216,10 @@ fn test_seafile_address_bar_path_is_human_readable() {
     );
 }
 
-// ─── MEGA（#2536）────────────────────────────────────────────────────
+// ─── MEGA (#2536) ─────────────────────────────────────────────────────
 
-/// 往復表用の MEGA サンプル。`user` はログイン名（メールアドレス＝`@` を含む、小文字の正規形）。
+/// A MEGA sample for the round-trip table. `user` is the account name (an email address = it
+/// contains `@`, in lowercase canonical form).
 fn sample_mega(path: &str) -> VirtualPath {
     VirtualPath::Mega {
         user: "alice@example.com".to_string(),
@@ -5990,8 +6227,8 @@ fn sample_mega(path: &str) -> VirtualPath {
     }
 }
 
-/// `mega://<ログイン名>/<h>/<h>` ⇄ バリアント。ログイン名は `@` を含み、大文字は小文字に揃う。
-/// ログイン名だけ・末尾 `/` はルート。
+/// `mega://<account name>/<h>/<h>` ⇄ the variant. The account name contains `@`, and uppercase is
+/// aligned to lowercase. A account name alone, or with a trailing `/`, is the root.
 #[test]
 fn mega_url_roundtrip() {
     let vp = VirtualPath::from_string("mega://alice@example.com/AbCd1234/EfGh5678");
@@ -6005,14 +6242,14 @@ fn mega_url_roundtrip() {
         "mega://alice@example.com/AbCd1234/EfGh5678"
     );
 
-    // ログイン名は MegaConnections::endpoint_profile と同じ正規形（trim + 小文字）。
-    // ハンドルは大小を区別するので、パスは小文字にしない。
+    // The account name is in the same canonical form as MegaConnections::endpoint_profile (trim +
+    // lowercase). Handles are case-sensitive, so the path is not lowercased.
     assert_eq!(
         VirtualPath::from_string("mega://Alice@Example.COM/AbCd1234"),
         sample_mega("/AbCd1234")
     );
 
-    // ログイン名だけ・末尾 `/` はルート。
+    // A account name alone, or with a trailing `/`, is the root.
     assert_eq!(
         VirtualPath::from_string("mega://alice@example.com"),
         sample_mega("/")
@@ -6021,16 +6258,17 @@ fn mega_url_roundtrip() {
         VirtualPath::from_string("mega://alice@example.com/"),
         sample_mega("/")
     );
-    // 末尾 `/` は落ちて、同じ場所は同じ値になる。
+    // A trailing `/` is dropped, and the same location gives the same value.
     assert_eq!(
         VirtualPath::from_string("mega://alice@example.com/AbCd1234/"),
         sample_mega("/AbCd1234")
     );
 
-    // ログイン名が空なら user は空（登録が 1 つならそれ、複数なら曖昧として扱う）。
+    // If the account name is empty, the user is empty (if there is one registration, that one; if
+    // several, it is treated as ambiguous).
     for url in ["mega://", "mega:///", "mega:///AbCd1234"] {
         let VirtualPath::Mega { user, .. } = VirtualPath::from_string(url) else {
-            panic!("{url} は Mega に解析されるべき");
+            panic!("{url} should be parsed as Mega");
         };
         assert_eq!(user, "", "{url}");
     }
@@ -6049,8 +6287,9 @@ fn mega_parent_and_is_root() {
     assert!(!sample_mega("/AbCd1234/EfGh5678").is_root_location());
 }
 
-/// 表示名 "report.txt" の行が持つのは `/<h>` の境界パス。組まれるのが `/<h>` であって、
-/// 名前を join した `/report.txt` ではない（MEGA は全階層で表示名≠区間）。
+/// A row with the display name "report.txt" holds the boundary path `/<h>`. What is built is
+/// `/<h>`, not `/report.txt` with the name joined (in MEGA, display name ≠ segment at every
+/// level).
 #[test]
 fn mega_child_for_listing_item_uses_the_row_path_not_the_name() {
     let root = sample_mega("/");
@@ -6058,13 +6297,13 @@ fn mega_child_for_listing_item_uses_the_row_path_not_the_name() {
         root.child_for_listing_item("/AbCd1234", "report.txt"),
         sample_mega("/AbCd1234")
     );
-    // 深い階層でも同じ（Seafile はルート直下だけだった）。
+    // The same at deep levels (Seafile was only directly under the root).
     let dir = sample_mega("/AbCd1234");
     assert_eq!(
         dir.child_for_listing_item("/AbCd1234/EfGh5678", "report.txt"),
         sample_mega("/AbCd1234/EfGh5678")
     );
-    // 同名の行が並んでも、行ごとに別の場所になる。
+    // Even when rows with the same name line up, each row is a different location.
     assert_ne!(
         dir.child_for_listing_item("/AbCd1234/EfGh5678", "dup"),
         dir.child_for_listing_item("/AbCd1234/IjKl9012", "dup")
@@ -6092,11 +6331,11 @@ fn mega_sibling_from_fs_path_keeps_the_login() {
     );
 }
 
-// ─── S3 / S3 互換（#407）─────────────────────────────────────────────
+// ─── S3 / S3-compatible (#407) ────────────────────────────────────────
 
 #[test]
 fn test_s3_parse_default_port_when_omitted() {
-    // :port 省略時は s3=443（HTTPS）/ s3http=80（平文 HTTP）。
+    // When :port is omitted, s3=443 (HTTPS) / s3http=80 (plain HTTP).
     assert_eq!(
         VirtualPath::from_string("s3://AKIAEXAMPLE@s3.ap-northeast-1.amazonaws.com/my-bucket"),
         sample_s3("/my-bucket", true)
@@ -6109,8 +6348,9 @@ fn test_s3_parse_default_port_when_omitted() {
 
 #[test]
 fn test_s3_short_scheme_is_https() {
-    // `s3://` を平文へ割り当てると、AWS の実エンドポイントへ平文で繋ごうとして
-    // 黙って失敗する。短い綴りが HTTPS であることを固定する（FTP / WebDAV とは逆）。
+    // If `s3://` were assigned to plain text, it would try to connect to the real AWS endpoint in
+    // plain text and fail silently. This pins that the short spelling is HTTPS (the opposite of
+    // FTP / WebDAV).
     let VirtualPath::S3 { secure, .. } = VirtualPath::from_string("s3://s3.amazonaws.com/b") else {
         panic!("s3:// must parse into the S3 variant");
     };
@@ -6133,7 +6373,7 @@ fn test_s3_parse_no_path_is_bucket_list_root() {
 
 #[test]
 fn test_s3_parent_join_file_name() {
-    // キー階層 → バケット → バケット一覧（ルート）の順に遡る。
+    // It goes back in the order of key hierarchy → bucket → bucket list (the root).
     assert_eq!(
         sample_s3("/my-bucket/reports/2026", true).expect_parent("s3 parent"),
         sample_s3("/my-bucket/reports", true)
@@ -6151,7 +6391,7 @@ fn test_s3_parent_join_file_name() {
         sample_s3("/my-bucket/reports", true).file_name().as_deref(),
         Some("reports")
     );
-    // ルート（バケット一覧）の表示名はエンドポイントのホスト名。
+    // The display name of the root (the bucket list) is the host name of the endpoint.
     assert_eq!(
         sample_s3("/", true).file_name().as_deref(),
         Some("s3.ap-northeast-1.amazonaws.com")
@@ -6160,10 +6400,10 @@ fn test_s3_parent_join_file_name() {
 
 #[test]
 fn test_s3_is_root_location_only_for_bucket_list() {
-    // ルート（バケット一覧）は転送元にできない（#1164 のガード）。
+    // The root (the bucket list) cannot be a transfer source (the guard of #1164).
     assert!(sample_s3("/", true).is_root_location());
-    // バケットは一覧の中の 1 項目なので**ここでは弾かない**（ローカルへのダウンロードは
-    // 通してよい）。S3 内へのコピーはバケット作成が要るので FS 側が止める。
+    // A bucket is one item in the list, so it is **not rejected here** (downloading to local may be
+    // allowed through). Copying within S3 needs bucket creation, so the FS side stops it.
     assert!(!sample_s3("/my-bucket", true).is_root_location());
     assert!(!sample_s3("/my-bucket/key", true).is_root_location());
 }
@@ -6175,21 +6415,22 @@ fn test_s3_predicates_and_boundary() {
     assert!(!vp.is_webdav());
     assert!(!vp.is_ftp());
     assert!(!vp.is_sftp());
-    // 接続型ファミリーなので OAuth 前提の「クラウド」判定には入らない。
+    // It belongs to the connection family, so it does not enter the OAuth-based "cloud" judgment.
     assert!(!vp.is_cloud());
     assert!(!vp.is_id_based());
     assert_eq!(vp.service_type(), None);
     assert_eq!(vp.as_physical_path(), None);
-    // FS 操作・転送境界には `/バケット/キー` を渡す。
+    // `/<bucket>/<key>` is passed to the FS operations and the transfer boundary.
     assert_eq!(vp.to_fs_path(), PathBuf::from("/my-bucket/reports"));
     assert_eq!(vp.fs_boundary_path(), PathBuf::from("/my-bucket/reports"));
 }
 
 #[test]
 fn test_s3_fs_boundary_differs_from_to_path_buf() {
-    // WebDAV と同じ回帰防止（#870 で実サーバー検証中に発覚した型）。FS へ渡すのは
-    // `fs_boundary_path()`（`/バケット/キー`）で、`to_path_buf()` の正規 URL を渡すと
-    // `PUT /s3://AKIA...@host:443/bucket/key` のような不正な要求になる。
+    // The same regression prevention as WebDAV (the type discovered during real-server
+    // verification in #870). What is passed to the FS is `fs_boundary_path()`
+    // (`/<bucket>/<key>`), and passing the canonical URL of `to_path_buf()` would produce an
+    // invalid request like `PUT /s3://AKIA...@host:443/bucket/key`.
     let vp = sample_s3("/my-bucket/reports", true);
     assert_eq!(vp.fs_boundary_path(), PathBuf::from("/my-bucket/reports"));
     assert_eq!(
@@ -6200,9 +6441,9 @@ fn test_s3_fs_boundary_differs_from_to_path_buf() {
 
 #[test]
 fn test_s3_partial_eq_distinguishes_secure_endpoint_and_access_key() {
-    // secure 違いは別エンドポイント。
+    // A difference in secure is a different endpoint.
     assert_ne!(sample_s3("/b", false), sample_s3("/b", true));
-    // ポート違いも別エンドポイント。
+    // A difference in port is also a different endpoint.
     assert_ne!(
         sample_s3("/b", true),
         VirtualPath::S3 {
@@ -6213,7 +6454,8 @@ fn test_s3_partial_eq_distinguishes_secure_endpoint_and_access_key() {
             secure: true,
         }
     );
-    // **アクセスキー ID 違いも別**（同じエンドポイントを別アカウントで使い分ける）。
+    // **A difference in access key ID is also different** (the same endpoint is used with
+    // different accounts).
     assert_ne!(
         sample_s3("/b", true),
         VirtualPath::S3 {
@@ -6224,7 +6466,7 @@ fn test_s3_partial_eq_distinguishes_secure_endpoint_and_access_key() {
             secure: true,
         }
     );
-    // 他プロトコルとは同一パスでも等しくない。
+    // It is not equal to other protocols even with the same path.
     assert_ne!(
         sample_s3("/b", true),
         VirtualPath::WebDav {
@@ -6248,7 +6490,7 @@ fn test_s3_address_bar_path_is_human_readable() {
 
 #[test]
 fn test_webdav_parse_default_port_when_omitted() {
-    // :port 省略時は davs=443 / webdav=80（HTTPS / HTTP の既定）。
+    // When :port is omitted, davs=443 / webdav=80 (the defaults of HTTPS / HTTP).
     assert_eq!(
         VirtualPath::from_string("davs://alice@cloud.example.com/dav/files"),
         sample_webdav("/dav/files", true)
@@ -6287,7 +6529,7 @@ fn test_webdav_parent_join_file_name() {
         sample_webdav("/dav/files", true).file_name().as_deref(),
         Some("files")
     );
-    // ルート `/` の表示名はホスト名。
+    // The display name of the root `/` is the host name.
     assert_eq!(
         sample_webdav("/", true).file_name().as_deref(),
         Some("cloud.example.com")
@@ -6310,16 +6552,17 @@ fn test_webdav_predicates_and_boundary() {
     assert!(!vp.is_id_based());
     assert_eq!(vp.service_type(), None);
     assert_eq!(vp.as_physical_path(), None);
-    // FS 操作・転送境界にはサーバー上の絶対パスを渡す。
+    // The absolute path on the server is passed to the FS operations and the transfer boundary.
     assert_eq!(vp.to_fs_path(), PathBuf::from("/dav"));
     assert_eq!(vp.fs_boundary_path(), PathBuf::from("/dav"));
 }
 
 #[test]
 fn test_webdav_partial_eq_distinguishes_secure_and_endpoint() {
-    // secure（webdav vs davs）違いは別パス（別エンドポイント）。既定ポートも異なる。
+    // A difference in secure (webdav vs davs) is a different path (a different endpoint). The
+    // default port also differs.
     assert_ne!(sample_webdav("/dav", false), sample_webdav("/dav", true));
-    // port 違いも別パス。
+    // A difference in port is also a different path.
     assert_ne!(
         sample_webdav("/dav", true),
         VirtualPath::WebDav {
@@ -6331,7 +6574,7 @@ fn test_webdav_partial_eq_distinguishes_secure_and_endpoint() {
         }
     );
     assert_ne!(sample_webdav("/dav", true), sample_webdav("/dav/x", true));
-    // 他プロトコルとは同一パスでも等しくない。
+    // It is not equal to other protocols even with the same path.
     assert_ne!(
         sample_webdav("/dav", true),
         VirtualPath::Ftp {
@@ -6346,7 +6589,7 @@ fn test_webdav_partial_eq_distinguishes_secure_and_endpoint() {
 
 #[test]
 fn test_webdav_address_bar_path_is_human_readable() {
-    // アドレスバーはデコード済みの人間可読 URL を表示し、Enter で同じパスへ復元できる。
+    // The address bar shows a decoded, human-readable URL, and Enter can restore the same path.
     let vp = VirtualPath::WebDav {
         host: "cloud.example.com".to_string(),
         port: 443,
@@ -6362,13 +6605,14 @@ fn test_webdav_address_bar_path_is_human_readable() {
 
 #[test]
 fn test_webdav_fs_boundary_differs_from_to_path_buf() {
-    // 回帰防止（#870 GUI 検証で発覚）: 接続型（sftp/ftp/webdav）は
-    // `to_path_buf()` が**正規 URL**、`fs_boundary_path()` が**サーバー上の絶対パス**を返す。
+    // Regression prevention (discovered in the #870 GUI verification): for connection types
+    // (sftp/ftp/webdav), `to_path_buf()` returns the **canonical URL** and `fs_boundary_path()`
+    // returns the **absolute path on the server**.
     //
-    // FS 操作へ渡すのは後者でなければならない。前者を渡すと WebDAV では
-    // `MKCOL /webdav://user@host:port/new` のような不正パスになり 409 で失敗する
-    // （実サーバーのログで確認済み）。両者が同一だと取り違えても顕在化しないため、
-    // **異なること**をここで固定する。
+    // What is passed to the FS operations must be the latter. Passing the former gives, for WebDAV,
+    // an invalid path like `MKCOL /webdav://user@host:port/new` and fails with 409 (confirmed in
+    // the log of a real server). If the two were identical, a mix-up would not surface, so that
+    // they **differ** is pinned here.
     let vp = sample_webdav("/dav/docs", true);
     assert_eq!(vp.fs_boundary_path(), PathBuf::from("/dav/docs"));
     assert_eq!(
@@ -6378,102 +6622,102 @@ fn test_webdav_fs_boundary_differs_from_to_path_buf() {
     assert_ne!(
         vp.fs_boundary_path(),
         vp.to_path_buf(),
-        "FS 境界のパスと表示用の正規 URL は別物である必要がある"
+        "the path at the FS boundary and the canonical URL for display must be different things"
     );
 
-    // FTP / SFTP も同じ性質（同じ取り違えが起こり得る）。
+    // FTP / SFTP have the same property (the same mix-up can occur).
     let ftp = sample_ftp("/pub", false);
     assert_eq!(ftp.fs_boundary_path(), PathBuf::from("/pub"));
     assert_ne!(ftp.fs_boundary_path(), ftp.to_path_buf());
 }
 
-// ─── ルート判定（#1164）─────────────────────────────────────────────────────
+// ─── Root judgment (#1164) ────────────────────────────────────────────────
 
-/// ルートは「それ自体が入れ物」で、コピー/移動の転送元にできない（#1164）。
-/// ローカルのドライブ/UNC 共有ルートだけでなく、**クラウドサービスのルート**と
-/// **セクション/クラウドの疑似ルート**も対象になる。
+/// A root is "a container in itself" and cannot be the source of a copy/move (#1164). Not only the
+/// local drive / UNC share roots but also **the roots of cloud services** and **the pseudo roots
+/// of sections / clouds** are covered.
 #[test]
 fn root_locations_cover_every_scheme() {
     let roots: Vec<(VirtualPath, &str)> = vec![
-        // ローカル（従来のガードが唯一捕まえていた形）。
+        // Local (the form that the conventional guard alone caught).
         (
             VirtualPath::Physical(PathBuf::from("C:\\")),
-            "ドライブルート",
+            "local drive root",
         ),
         (
             VirtualPath::Physical(PathBuf::from("\\\\server\\share")),
-            "UNC 共有ルート",
+            "UNC share root",
         ),
         (
             VirtualPath::Physical(PathBuf::from("\\\\wsl.localhost\\Ubuntu")),
-            "WSL ディストロの共有ルート",
+            "share root of a WSL distribution",
         ),
-        // セクション見出し（#656）。
+        // Section headings (#656).
         (
             VirtualPath::Physical(PathBuf::from("drives://")),
-            "ドライブセクション",
+            "drives section",
         ),
         (
             VirtualPath::Physical(PathBuf::from("cloud://")),
-            "クラウドドライブセクション",
+            "cloud drives section",
         ),
         (
             VirtualPath::Physical(PathBuf::from("pinned://")),
-            "ピン留めセクション",
+            "Pinned section",
         ),
         (
             VirtualPath::Physical(PathBuf::from("wsl://")),
-            "WSL セクション",
+            "WSL section",
         ),
-        // クラウドの疑似ルート。
+        // Pseudo roots of the clouds.
         (
             VirtualPath::Physical(PathBuf::from("sharepoint-root://")),
-            "SharePoint トップ",
+            "SharePoint top",
         ),
         (
             VirtualPath::Physical(PathBuf::from(
                 "sharepoint-site://contoso.sharepoint.com/sites/team",
             )),
-            "SharePoint サイトノード",
+            "SharePoint site node",
         ),
         (
             VirtualPath::Physical(PathBuf::from("onedrive-root://")),
-            "OneDrive トップ",
+            "OneDrive top",
         ),
-        // クラウドサービスのルート（本 Issue の実害元）。
+        // Roots of cloud services (the source of real harm in this Issue).
         (
             VirtualPath::from_string("https://www.dropbox.com/home"),
-            "Dropbox ルート（実測で copy_v2 が HTTP 400 になった形）",
+            "Dropbox root (the form where copy_v2 became HTTP 400 in measurement)",
         ),
         (
             VirtualPath::from_string("gdrive://root"),
-            "Google Drive ルート",
+            "Google Drive root",
         ),
-        (VirtualPath::from_string("box://0"), "Box ルート"),
-        (VirtualPath::from_string("pcloud://d0"), "pCloud ルート"),
+        (VirtualPath::from_string("box://0"), "Box root"),
+        (VirtualPath::from_string("pcloud://d0"), "pCloud root"),
         (
             VirtualPath::SharePoint {
                 url: "https://contoso.sharepoint.com/sites/team/Shared%20Documents".to_string(),
             },
-            "SharePoint ライブラリルート",
+            "SharePoint library root",
         ),
         (
             VirtualPath::OneDrive {
                 url: "https://contoso-my.sharepoint.com/personal/user_contoso_com/Documents"
                     .to_string(),
             },
-            "OneDrive Business ドライブルート",
+            "OneDrive Business drive root",
         ),
         (
             VirtualPath::OneDrive {
                 url: "https://onedrive.live.com".to_string(),
             },
-            "OneDrive Consumer ドライブルート（0 段。`/Documents` は直下の 1 項目, #2790）",
+            "OneDrive Consumer drive root (0 levels. `/Documents` is 1 item directly under it, #2790)",
         ),
-        // 接続型 FS のサーバールート。
-        (sample_sftp("/"), "SFTP のサーバールート"),
-        (sample_ftp("/", false), "FTP のサーバールート"),
-        (sample_webdav("/", true), "WebDAV のサーバールート"),
+        // Server roots of connection FSs.
+        (sample_sftp("/"), "SFTP server root"),
+        (sample_ftp("/", false), "FTP server root"),
+        (sample_webdav("/", true), "WebDAV server root"),
     ];
 
     for (vp, why) in roots {
@@ -6481,68 +6725,69 @@ fn root_locations_cover_every_scheme() {
     }
 }
 
-/// ルートの配下（＝親の中の 1 項目）は転送できる。ここを取りこぼすと**通常のコピーが
-/// 全滅する**ので、ルート判定より事故が大きい。
+/// What is under a root (= 1 item inside a parent) can be transferred. Missing this would
+/// **wipe out ordinary copies entirely**, so the accident is larger than that of the root
+/// judgment.
 #[test]
 fn non_root_locations_are_transferable() {
     let non_roots: Vec<(VirtualPath, &str)> = vec![
         (
             VirtualPath::Physical(PathBuf::from("C:\\Users\\me")),
-            "ドライブ配下のフォルダー",
+            "folder under a drive",
         ),
         (
             VirtualPath::Physical(PathBuf::from("\\\\server\\share\\dir")),
-            "UNC 共有配下のフォルダー",
+            "folder under a UNC share",
         ),
         (
             VirtualPath::from_string("https://www.dropbox.com/home/Work"),
-            "Dropbox のフォルダー",
+            "Dropbox folder",
         ),
         (
             VirtualPath::from_string("gdrive://root/abc123"),
-            "Google Drive のフォルダー（親チェーンあり）",
+            "Google Drive folder (with a parent chain)",
         ),
         (
             VirtualPath::from_string("box://0/12345"),
-            "Box のフォルダー（親チェーンあり）",
+            "Box folder (with a parent chain)",
         ),
         (
             VirtualPath::from_string("pcloud://d0/d12345"),
-            "pCloud のフォルダー（親チェーンあり）",
+            "pCloud folder (with a parent chain)",
         ),
         (
             VirtualPath::SharePoint {
                 url: "https://contoso.sharepoint.com/sites/team/Shared%20Documents/Reports"
                     .to_string(),
             },
-            "SharePoint のフォルダー",
+            "SharePoint folder",
         ),
         (
             VirtualPath::OneDrive {
                 url: "https://contoso-my.sharepoint.com/personal/user_contoso_com/Documents/folder"
                     .to_string(),
             },
-            "OneDrive のフォルダー",
+            "OneDrive folder",
         ),
         (
             VirtualPath::OneDrive {
                 url: "https://onedrive.live.com/Documents".to_string(),
             },
-            "OneDrive Consumer のルート直下のフォルダー（#2790）",
+            "folder directly under the root of OneDrive Consumer (#2790)",
         ),
-        (sample_sftp("/home/alice"), "SFTP のフォルダー"),
-        (sample_ftp("/pub", false), "FTP のフォルダー"),
-        (sample_webdav("/dav/docs", true), "WebDAV のフォルダー"),
+        (sample_sftp("/home/alice"), "SFTP folder"),
+        (sample_ftp("/pub", false), "FTP folder"),
+        (sample_webdav("/dav/docs", true), "WebDAV folder"),
         (
             VirtualPath::Archive {
                 archive_path: Box::new(VirtualPath::Physical(PathBuf::from("C:\\data.zip"))),
                 internal_path: PathBuf::new(),
             },
-            "アーカイブのルートは圧縮ファイルそのもの＝親フォルダーの中の 1 項目",
+            "the archive root is the archive file itself = 1 item inside the parent folder",
         ),
         (
             VirtualPath::Shell("::{645FF040-5081-101B-9F08-00AA002F954E}".to_string()),
-            "シェル名前空間",
+            "shell namespace",
         ),
     ];
 
@@ -6551,15 +6796,20 @@ fn non_root_locations_are_transferable() {
     }
 }
 
-/// 個人用 OneDrive のドライブルートは `https://onedrive.live.com`（**0 段**）で、ルート直下は
-/// 親の中の 1 項目（#2790）。`parent()` が Consumer のルートを 1 段と仮定していたため、
-/// ルート直下の項目が親なし＝ルート扱いになり、削除・コピー・移動が「ルートは削除できません」で
-/// 止まっていた。綴りは一覧の行と同じく `from_string` で組む（`selection_contains_root` の経路）。
+/// The drive root of personal OneDrive is `https://onedrive.live.com` (**0 levels**), and what is
+/// directly under the root is 1 item inside the parent (#2790). `parent()` had assumed the root of
+/// Consumer to be 1 level, so an item directly under the root had no parent = was treated as a
+/// root, and delete, copy and move stopped with "the root cannot be deleted". The spelling is
+/// built with `from_string`, the same as a row of the list (the route of
+/// `selection_contains_root`).
 #[test]
 fn onedrive_consumer_root_children_are_not_roots() {
     let root = VirtualPath::from_string("https://onedrive.live.com");
-    assert!(root.is_root_location(), "ドライブルートはルート: {root:?}");
-    assert_eq!(root.parent(), None, "ドライブルートに親は無い");
+    assert!(
+        root.is_root_location(),
+        "the drive root is a root: {root:?}"
+    );
+    assert_eq!(root.parent(), None, "the drive root has no parent");
     assert!(VirtualPath::from_string("https://onedrive.live.com/").is_root_location());
 
     for url in [
@@ -6568,18 +6818,21 @@ fn onedrive_consumer_root_children_are_not_roots() {
         "https://onedrive.live.com/photo.jpg",
     ] {
         let vp = VirtualPath::from_string(url);
-        assert!(!vp.is_root_location(), "ルート直下は 1 項目: {url}");
+        assert!(
+            !vp.is_root_location(),
+            "directly under the root is 1 item: {url}"
+        );
         assert_eq!(
             vp.parent(),
             Some(VirtualPath::OneDrive {
                 url: "https://onedrive.live.com".to_string(),
             }),
-            "ルート直下の親はドライブルート: {url}"
+            "the parent of what is directly under the root is the drive root: {url}"
         );
     }
 
-    // ブラウザーの `?id=` を展開した形は `personal/{cid}` がドライブの入れ物（FS 側の
-    // `url_prefix` 解決と同じ境界）。
+    // In the form where the browser's `?id=` is expanded, `personal/{cid}` is the container of the
+    // drive (the same boundary as the `url_prefix` resolution on the FS side).
     let personal_root =
         VirtualPath::from_string("https://onedrive.live.com/personal/351b05e83ae50a44");
     assert!(personal_root.is_root_location(), "{personal_root:?}");
@@ -6589,9 +6842,9 @@ fn onedrive_consumer_root_children_are_not_roots() {
     assert_eq!(personal_child.parent(), Some(personal_root));
 }
 
-/// ルート直下の 1 項目はどのサービスでもルートではない（#2790 の対照）。#2787 の実機検証で
-/// 片付けに使った `nf-verify-2781` の綴りそのもので、OneDrive 個人用以外は元から正しいことを
-/// 固定する。
+/// The 1 item directly under a root is not a root in any service (the contrast of #2790). With the
+/// very spelling `nf-verify-2781` that was used for cleanup in the in-app verification of #2787,
+/// this pins that everything other than personal OneDrive was correct from the start.
 #[test]
 fn root_children_are_not_roots_across_services() {
     for url in [
@@ -6604,100 +6857,107 @@ fn root_children_are_not_roots_across_services() {
         let vp = VirtualPath::from_string(url);
         assert!(
             !vp.is_root_location(),
-            "ルート直下は 1 項目: {url} → {vp:?}"
+            "directly under the root is 1 item: {url} → {vp:?}"
         );
-        let parent = vp.parent().unwrap_or_else(|| panic!("親がある: {url}"));
-        assert!(parent.is_root_location(), "親はルート: {url} → {parent:?}");
+        let parent = vp
+            .parent()
+            .unwrap_or_else(|| panic!("there is a parent: {url}"));
+        assert!(
+            parent.is_root_location(),
+            "the parent is a root: {url} → {parent:?}"
+        );
     }
 }
 
-/// ID ベース（Google Drive / Box）は**ルート ID との一致**で判定しなければならない（#1164）。
+/// An ID-based path (Google Drive / Box) must be judged by **a match with the root ID** (#1164).
 ///
-/// 一覧の項目パスは `gdrive://{id}` / `box://{id}` の単段で、`from_string` で復元しても
-/// 親チェーンを持たない。`segments.len() <= 1` でルートと見なすと**あらゆる GD / Box 項目**が
-/// 転送不可になる（`parent()` の実装がこの段数判定なので、そのまま流用すると踏む）。
+/// The item paths of the list are the single level `gdrive://{id}` / `box://{id}`, and even when
+/// restored with `from_string` they have no parent chain. If `segments.len() <= 1` were regarded as
+/// the root, **every GD / Box item** would become untransferable (the implementation of `parent()`
+/// uses this level-count judgment, so it is stepped on if reused as is).
 #[test]
 fn id_based_single_segment_is_root_only_for_root_id() {
     for (url, expected, why) in [
-        ("gdrive://root", true, "GD のルート ID"),
+        ("gdrive://root", true, "GD root ID"),
         (
             "gdrive://abc123",
             false,
-            "GD の一覧項目（単段だが子。段数判定だと誤ってルート扱いになる）",
+            "GD list item (a single level but a child. A level-count judgment would wrongly treat it as a root)",
         ),
-        ("box://0", true, "Box のルート ID"),
+        ("box://0", true, "Box root ID"),
         (
             "box://12345",
             false,
-            "Box の一覧項目（単段だが子。段数判定だと誤ってルート扱いになる）",
+            "Box list item (a single level but a child. A level-count judgment would wrongly treat it as a root)",
         ),
-        ("pcloud://d0", true, "pCloud のルート ID"),
+        ("pcloud://d0", true, "pCloud root ID"),
         (
             "pcloud://f456",
             false,
-            "pCloud の一覧項目（単段だが子。段数判定だと誤ってルート扱いになる）",
+            "pCloud list item (a single level but a child. A level-count judgment would wrongly treat it as a root)",
         ),
     ] {
         let vp = VirtualPath::from_string(url);
         assert_eq!(vp.is_root_location(), expected, "{why}: {url}");
-        // 段数判定では区別できないことを固定する（誤用への警告）。
+        // Pin that they cannot be told apart by a level-count judgment (a warning against misuse).
         assert!(
             vp.parent().is_some(),
-            "{url}: ID ベースのルートの親はセクション見出しなので parent() では判定できない"
+            "{url}: the parent of an ID-based root is a section heading, so it cannot be judged by parent()"
         );
     }
 }
 
-/// `parent().is_none()` はルート判定の代用にならない（#1164）。GD / Box / Dropbox の
-/// ルートと `sharepoint-site://` は**ツリー階層に合わせて**上位ノードを親に返すため、
-/// 「親がない＝ルート」では取りこぼす。
+/// `parent().is_none()` is no substitute for the root judgment (#1164). The roots of GD / Box /
+/// Dropbox and `sharepoint-site://` return an upper node as the parent **to match the tree
+/// hierarchy**, so "no parent = root" misses them.
 #[test]
 fn parent_is_none_is_not_a_root_test() {
     for (vp, why) in [
         (
             VirtualPath::from_string("https://www.dropbox.com/home"),
-            "Dropbox ルートの親は cloud://",
+            "the parent of the Dropbox root is cloud://",
         ),
         (
             VirtualPath::from_string("gdrive://root"),
-            "GD ルートの親は cloud://",
+            "the parent of the GD root is cloud://",
         ),
         (
             VirtualPath::from_string("box://0"),
-            "Box ルートの親は cloud://",
+            "the parent of the Box root is cloud://",
         ),
         (
             VirtualPath::from_string("pcloud://d0"),
-            "pCloud ルートの親は cloud://",
+            "the parent of the pCloud root is cloud://",
         ),
         (
             VirtualPath::Physical(PathBuf::from("C:\\")),
-            "ドライブルートの親は drives://",
+            "the parent of the drive root is drives://",
         ),
         (
             VirtualPath::Physical(PathBuf::from(
                 "sharepoint-site://contoso.sharepoint.com/sites/team",
             )),
-            "SharePoint サイトノードの親は sharepoint-root://",
+            "the parent of the SharePoint site node is sharepoint-root://",
         ),
     ] {
         assert!(vp.is_root_location(), "{why}");
         assert!(
             vp.parent().is_some(),
-            "{why}（親を持つのに転送不可であることが本判定の存在理由）"
+            "{why} (the reason this judgment exists is that it is untransferable despite having a parent)"
         );
     }
 }
 
-// ─── from_physical_resolving_archives（argv / IPC のアーカイブ内部パス、#1199） ──────────
-// 判定述語は注入なので、実ファイルシステムに触らず純粋にテストできる。実在確認を伴う
-// 本番の配線（`virtual_path_from_arg`）側は `infrastructure::single_instance` のテストで見る。
+// ─── from_physical_resolving_archives (internal paths inside archives for argv / IPC, #1199) ──────────
+// The judgment predicate is injected, so it can be tested purely without touching the real file
+// system. The production wiring that involves an existence check (`virtual_path_from_arg`) is
+// covered by the tests of `infrastructure::single_instance`.
 
-/// 「実体としてアーカイブファイル」とみなす候補を並べたテスト用述語。
+/// A predicate for tests that lists the candidates regarded as "really an archive file".
 ///
-/// `physical` は最外の物理アーカイブ、`internal` は**親アーカイブ内のエントリ**（ネストの
-/// 内側）を `internal_path` で指定する。ここに無いものは「アーカイブ拡張子だが実体は
-/// ディレクトリ」として扱われる。
+/// `physical` is the outermost physical archive, and `internal` specifies, with `internal_path`,
+/// **an entry inside the parent archive** (the inner side of a nest). Anything not here is treated
+/// as "has an archive extension but is really a directory".
 fn archive_files(
     physical: &'static [&'static str],
     internal: &'static [&'static str],
@@ -6711,8 +6971,8 @@ fn archive_files(
     }
 }
 
-/// アーカイブファイルの先にコンポーネントが続く形は `Archive` になる。ここが `Physical` の
-/// ままだと `LocalFileSystem` がアーカイブをディレクトリとして列挙して失敗する（#1199）。
+/// A form where components continue past an archive file becomes `Archive`. If this stayed
+/// `Physical`, `LocalFileSystem` would enumerate the archive as a directory and fail (#1199).
 #[test]
 fn resolving_archives_builds_archive_for_internal_path() {
     let resolved = VirtualPath::from_physical_resolving_archives(
@@ -6728,7 +6988,8 @@ fn resolving_archives_builds_archive_for_internal_path() {
     );
 }
 
-/// アーカイブ内のサブディレクトリ配下も同じ規則で `internal_path` へ積む。
+/// What is under a subdirectory inside an archive is also pushed into `internal_path` by the same
+/// rule.
 #[test]
 fn resolving_archives_keeps_internal_subdirectories() {
     let resolved = VirtualPath::from_physical_resolving_archives(
@@ -6744,8 +7005,9 @@ fn resolving_archives_keeps_internal_subdirectories() {
     );
 }
 
-/// ネスト（アーカイブ内アーカイブ、#526 / #1094）も多段に組み立てる。内側のエントリも
-/// 実体で確かめてから昇格する。結果は `archive://` の解析と同形。
+/// Nests (an archive inside an archive, #526 / #1094) are also assembled in multiple levels. The
+/// inner entry is also checked against the real entity before being promoted. The result has the
+/// same shape as the parse of `archive://`.
 #[test]
 fn resolving_archives_handles_nested_archives() {
     let resolved = VirtualPath::from_physical_resolving_archives(
@@ -6765,11 +7027,12 @@ fn resolving_archives_handles_nested_archives() {
     assert_eq!(
         resolved,
         VirtualPath::from_string("archive:///C:/work/outer.zip!/dir/inner.zip!/foo.txt"),
-        "`archive://` を解析した形と一致すべき（経路によって別物になってはいけない）"
+        "should match the form parsed from `archive://` (it must not become a different thing depending on the route)"
     );
 }
 
-/// 内側のアーカイブが末尾のときは、それ自体が「外側アーカイブ内の 1 項目」。中へは降りない。
+/// When the inner archive is at the end, it is itself "1 item inside the outer archive". It is
+/// not descended into.
 #[test]
 fn resolving_archives_treats_trailing_nested_archive_as_an_entry() {
     let resolved = VirtualPath::from_physical_resolving_archives(
@@ -6785,8 +7048,9 @@ fn resolving_archives_treats_trailing_nested_archive_as_an_entry() {
     );
 }
 
-/// アーカイブファイル自身を渡した形は分割しない（`Physical` のまま）。これは「アーカイブと
-/// いう 1 項目」を指しており、親フォルダーを開いて選択する従来の扱いが正しい。
+/// A form that passes the archive file itself is not split (it stays `Physical`). This points at
+/// "the single item that is the archive", and the conventional handling of opening the parent
+/// folder and selecting it is correct.
 #[test]
 fn resolving_archives_keeps_archive_file_itself_physical() {
     let path = PathBuf::from(r"C:\work\src.zip");
@@ -6799,19 +7063,20 @@ fn resolving_archives_keeps_archive_file_itself_physical() {
     );
 }
 
-/// **実在しない（＝ファイルでない）ものはアーカイブ扱いしない。** `foo.zip` という名前の
-/// ディレクトリは作れるので、拡張子だけで判定すると今まで開けていた場所が開けなくなる。
+/// **Anything that does not exist (= is not a file) is not treated as an archive.** A directory
+/// named `foo.zip` can be created, so judging by the extension alone would make a place that could
+/// be opened until now unopenable.
 #[test]
 fn resolving_archives_ignores_directories_named_like_archives() {
     let path = PathBuf::from(r"C:\work\src.zip\Report.txt");
     assert_eq!(
         VirtualPath::from_physical_resolving_archives(path.clone(), |_| false),
         VirtualPath::Physical(path),
-        "実在するアーカイブファイルでなければ Physical のまま通すべき"
+        "unless it is a real archive file, it should pass through as Physical"
     );
 }
 
-/// アーカイブ成分を含まない通常のパスは素通し。
+/// An ordinary path that contains no archive component passes through.
 #[test]
 fn resolving_archives_keeps_plain_paths_physical() {
     for p in [
@@ -6824,12 +7089,13 @@ fn resolving_archives_keeps_plain_paths_physical() {
         assert_eq!(
             VirtualPath::from_physical_resolving_archives(path.clone(), |_| true),
             VirtualPath::Physical(path),
-            "{p} は Physical のままであるべき"
+            "{p} should stay Physical"
         );
     }
 }
 
-/// 拡張子の判定は大小非区別（`is_archive_extension` と同じ基準）。UNC 配下でも分割できる。
+/// The extension judgment is case-insensitive (the same criterion as `is_archive_extension`).
+/// Splitting works under UNC too.
 #[test]
 fn resolving_archives_is_case_insensitive_and_handles_unc() {
     let resolved = VirtualPath::from_physical_resolving_archives(
@@ -6847,15 +7113,17 @@ fn resolving_archives_is_case_insensitive_and_handles_unc() {
     );
 }
 
-/// **アーカイブ内の「アーカイブ拡張子を持つディレクトリ」をネストへ昇格しない**
-/// （PR#1205 レビュー指摘）。ZIP の中に `assets.zip/` というディレクトリは作れる。一覧経路は
-/// `entry.is_dir` を拡張子より先に見て `Directory` として扱うので、ここで拡張子だけを見ると
-/// **一覧では開けるパスが argv からだけ開けなくなる**。
+/// **A "directory with an archive extension" inside an archive is not promoted to a nest** (PR#1205
+/// review finding). A directory named `assets.zip/` can be created inside a ZIP. The listing route
+/// looks at `entry.is_dir` before the extension and treats it as a `Directory`, so looking only at
+/// the extension here would make **a path that can be opened in the list unopenable only from
+/// argv**.
 #[test]
 fn resolving_archives_does_not_promote_directories_inside_an_archive() {
     let resolved = VirtualPath::from_physical_resolving_archives(
         PathBuf::from(r"C:\work\outer.zip\assets.zip\Report.txt"),
-        // 最外だけがアーカイブファイル。`assets.zip` は外側アーカイブ内のディレクトリ。
+        // Only the outermost is an archive file. `assets.zip` is a directory inside the outer
+        // archive.
         archive_files(&[r"C:\work\outer.zip"], &[]),
     );
     assert_eq!(
@@ -6864,18 +7132,19 @@ fn resolving_archives_does_not_promote_directories_inside_an_archive() {
             archive_path: Box::new(VirtualPath::Physical(PathBuf::from(r"C:\work\outer.zip"))),
             internal_path: PathBuf::from(r"assets.zip\Report.txt"),
         },
-        "ディレクトリはネストアーカイブへ昇格せず、内部パスとして積み続けるべき"
+        "a directory should not be promoted to a nested archive and should keep being pushed as an internal path"
     );
 }
 
-// ─── from_physical_entering_archives（アドレスバーのネイティブ表記、#1212） ──────────
-// アドレスバーの編集初期値は address_bar_path() のネイティブ表記なので、Enter 側は
-// 「その場所へ行く」規則で再解釈する。argv / IPC 向け（末尾は 1 項目として扱う）との違いは
-// 末尾コンポーネントの扱いだけ。
+// ─── from_physical_entering_archives (native notation of the address bar, #1212) ──────────
+// The initial value for editing the address bar is the native notation of address_bar_path(), so
+// the Enter side reinterprets it with the rule "go to that location". The only difference from the
+// one for argv / IPC (where the tail is treated as 1 item) is the handling of the last component.
 
-/// 末尾がアーカイブファイル自身（アーカイブのルートを表示中の初期値）なら中身ルートへ入る。
-/// `from_physical_resolving_archives` はここを `Physical` のまま返す（親を開いて選択する
-/// argv の扱い）ので、アドレスバー経路でそちらを使うと同じエラーが残る。
+/// If the tail is the archive file itself (the initial value while the root of an archive is
+/// displayed), it enters the contents root. `from_physical_resolving_archives` returns this as
+/// `Physical` (the argv handling of opening the parent and selecting it), so using that one on the
+/// address bar route would leave the same error.
 #[test]
 fn entering_archives_enters_trailing_archive_root() {
     let resolved = VirtualPath::from_physical_entering_archives(
@@ -6892,11 +7161,12 @@ fn entering_archives_enters_trailing_archive_root() {
     assert_eq!(
         resolved,
         VirtualPath::from_string("archive:///C:/work/src.zip!/"),
-        "`archive://` ルート URL を解析した形と一致すべき（経路によって別物になってはいけない）"
+        "should match the form parsed from the `archive://` root URL (it must not become a different thing depending on the route)"
     );
 }
 
-/// 内部パスが続く形（`C:\work\src.zip\docs`）は `from_physical_resolving_archives` と同じ規則。
+/// A form where an internal path continues (`C:\work\src.zip\docs`) follows the same rule as
+/// `from_physical_resolving_archives`.
 #[test]
 fn entering_archives_builds_archive_for_internal_path() {
     let resolved = VirtualPath::from_physical_entering_archives(
@@ -6912,8 +7182,9 @@ fn entering_archives_builds_archive_for_internal_path() {
     );
 }
 
-/// 末尾がネストアーカイブ（アーカイブ内アーカイブのルートを表示中の初期値）でも、実体が
-/// アーカイブファイルなら 1 段深い中身ルートへ入る。
+/// Even when the tail is a nested archive (the initial value while the root of an archive inside
+/// an archive is displayed), if the entity is an archive file it enters the contents root one
+/// level deeper.
 #[test]
 fn entering_archives_enters_trailing_nested_archive() {
     let resolved = VirtualPath::from_physical_entering_archives(
@@ -6932,19 +7203,20 @@ fn entering_archives_enters_trailing_nested_archive() {
     );
 }
 
-/// **`foo.zip` という名前のディレクトリは昇格しない**（#1199 レビュー指摘 P2 と同じ罠）。
-/// 実体がアーカイブファイルでなければ `Physical` のままローカル FS がディレクトリとして開く。
+/// **A directory named `foo.zip` is not promoted** (the same trap as the #1199 review finding P2).
+/// If the entity is not an archive file, it stays `Physical` and the local FS opens it as a
+/// directory.
 #[test]
 fn entering_archives_ignores_directories_named_like_archives() {
     let path = PathBuf::from(r"C:\work\src.zip");
     assert_eq!(
         VirtualPath::from_physical_entering_archives(path.clone(), |_| false),
         VirtualPath::Physical(path),
-        "実在するアーカイブファイルでなければ Physical のまま通すべき"
+        "unless it is a real archive file, it should pass through as Physical"
     );
 }
 
-/// アーカイブ成分を含まない通常のパス・疑似ルート文字列は素通し。
+/// An ordinary path and pseudo root strings that contain no archive component pass through.
 #[test]
 fn entering_archives_keeps_plain_paths_physical() {
     for p in [
@@ -6957,37 +7229,38 @@ fn entering_archives_keeps_plain_paths_physical() {
         assert_eq!(
             VirtualPath::from_physical_entering_archives(path.clone(), |_| true),
             VirtualPath::Physical(path),
-            "{p} は Physical のままであるべき"
+            "{p} should stay Physical"
         );
     }
 }
 
-/// URL ボディの末尾スラッシュ除去が `archive://` の階層境界 `!/` を壊さない（#1203）。
-/// アーカイブルートの正規形は末尾が `!/` で、この `/` は冗長な区切りではなく境界の一部。
+/// Removing the trailing slashes of a URL body does not break the hierarchy boundary `!/` of
+/// `archive://` (#1203). The canonical form of an archive root ends with `!/`, and this `/` is not
+/// a redundant separator but part of the boundary.
 #[test]
 fn trim_url_body_keeps_the_archive_boundary_slash() {
     const AR: &str = "archive://";
-    // アーカイブルート: 境界の `/` は残す。
+    // Archive root: the boundary `/` is kept.
     assert_eq!(
         trim_url_body_trailing_slashes(AR, "/C:/work/src.zip!/"),
         "/C:/work/src.zip!/"
     );
-    // 余分に付けた分だけ削り、境界の 1 個は残す。
+    // Only the extra ones are removed, and the 1 of the boundary is kept.
     assert_eq!(
         trim_url_body_trailing_slashes(AR, "/C:/work/src.zip!///"),
         "/C:/work/src.zip!/"
     );
-    // ネストアーカイブのルートも同じ（最も内側の境界が末尾に来る）。
+    // The root of a nested archive is the same (the innermost boundary comes at the end).
     assert_eq!(
         trim_url_body_trailing_slashes(AR, "/C:/work/outer.zip!/dir/inner.zip!//"),
         "/C:/work/outer.zip!/dir/inner.zip!/"
     );
-    // サブディレクトリ形の末尾スラッシュは従来どおり削る。
+    // The trailing slash of the subdirectory form is removed as before.
     assert_eq!(
         trim_url_body_trailing_slashes(AR, "/C:/work/src.zip!/docs/"),
         "/C:/work/src.zip!/docs"
     );
-    // 末尾に `/` が無ければ何もしない（`!` を補って境界を作りはしない）。
+    // If there is no trailing `/`, nothing is done (a boundary is not created by supplying `!`).
     assert_eq!(
         trim_url_body_trailing_slashes(AR, "/C:/work/src.zip!"),
         "/C:/work/src.zip!"
@@ -6996,11 +7269,12 @@ fn trim_url_body_keeps_the_archive_boundary_slash() {
     assert_eq!(trim_url_body_trailing_slashes(AR, ""), "");
 }
 
-/// `!/` の保持は `archive://` 限定（PR#1208 レビュー指摘 P2）。
-/// **`!` を境界とみなせるのは `archive://` のボディだけ** — 書き出し側がセグメント名の `!` を
-/// `%21` へ逃がすのは archive の URL 化だけで、他スキームの `!` はただのディレクトリ名の文字。
-/// スキームを見ずに `!` だけで判定すると、`sftp://user@host/dir!/` の path が `/dir!` ではなく
-/// `/dir!/` になり、別のリモートパスを指す。
+/// Keeping `!/` is limited to `archive://` (PR#1208 review finding P2).
+/// **Only the body of `archive://` can regard `!` as a boundary** — the writing side escapes a `!`
+/// in a segment name to `%21` only in the URL-ization of archives, and a `!` in other schemes is
+/// just a character of a directory name. If judged by `!` alone without looking at the scheme, the
+/// path of `sftp://user@host/dir!/` would be `/dir!/` instead of `/dir!`, and point to a different
+/// remote path.
 #[test]
 fn trim_url_body_strips_every_trailing_slash_for_non_archive_schemes() {
     for scheme in [
@@ -7029,7 +7303,7 @@ fn trim_url_body_strips_every_trailing_slash_for_non_archive_schemes() {
         "root:Google%20Drive!"
     );
 
-    // 実害の形: 末尾 `/` が残ると `parse_sftp` が別のパスを持つ。
+    // The form of the real harm: if the trailing `/` remains, `parse_sftp` holds a different path.
     assert_eq!(
         VirtualPath::from_string("sftp://user@host/dir!"),
         VirtualPath::Sftp {
@@ -7045,8 +7319,9 @@ fn trim_url_body_strips_every_trailing_slash_for_non_archive_schemes() {
     );
 }
 
-/// 境界を保った URL がパーサーでアーカイブルートへ戻ること（#1203 の実害の裏返し）。
-/// 孤立した `!` はアーカイブの中身ではなく物理パスへ落ちる、という対照も併せて固定する。
+/// A URL that kept the boundary returns to the archive root in the parser (the flip side of the
+/// real harm of #1203). It also pins the contrast that an isolated `!` falls to a physical path
+/// rather than the contents of an archive.
 #[test]
 fn archive_root_url_round_trips_only_with_the_boundary_slash() {
     let root = VirtualPath::Archive {
@@ -7057,17 +7332,19 @@ fn archive_root_url_round_trips_only_with_the_boundary_slash() {
     assert_eq!(url, "archive:///C:/work/src.zip!/");
     assert_eq!(VirtualPath::from_string(&url), root);
 
-    // 境界の `/` を落とすと `split("!/")` が階層を見失う（修正前の症状）。
+    // If the boundary `/` is dropped, `split("!/")` loses the hierarchy (the symptom before the
+    // fix).
     assert_eq!(
         VirtualPath::from_string("archive:///C:/work/src.zip!"),
         VirtualPath::Physical(PathBuf::from(r"C:\work\src.zip!"))
     );
 }
 
-// ─── WPD（#1401）─────────────────────────────────────────────────────
+// ─── WPD (#1401) ──────────────────────────────────────────────────────
 
-/// 空白・括弧・日本語を含むデバイス名とパスが、正規 URL を経由して元に戻る。
-/// ルートは末尾の `/` があってもなくても同じ場所。
+/// A device name and path containing whitespace, parentheses and Japanese come back to the
+/// original through the canonical URL. The root is the same location with or without the trailing
+/// `/`.
 #[test]
 fn test_wpd_roundtrip() {
     for (device, path) in [
@@ -7078,15 +7355,15 @@ fn test_wpd_roundtrip() {
         let original = sample_wpd(device, path);
         let url = original.to_canonical_url();
         assert!(url.starts_with("wpd://"), "{url}");
-        assert!(!url.contains(' '), "空白は符号化される: {url}");
+        assert!(!url.contains(' '), "whitespace is encoded: {url}");
         assert_eq!(VirtualPath::from_string(&url), original, "{url}");
     }
-    // 生の空白・日本語を手で打った入力もそのまま読める。
+    // Input typed by hand with raw whitespace and Japanese can be read as is as well.
     assert_eq!(
         VirtualPath::from_string("wpd://Pixel 8 (2)/内部共有ストレージ/DCIM/写真 1.jpg"),
         sample_wpd("Pixel 8 (2)", "/内部共有ストレージ/DCIM/写真 1.jpg"),
     );
-    // ルートの綴りゆれ。
+    // Variation in the spelling of the root.
     assert_eq!(
         VirtualPath::from_string("wpd://Pixel/"),
         VirtualPath::from_string("wpd://Pixel")
@@ -7095,17 +7372,19 @@ fn test_wpd_roundtrip() {
         VirtualPath::from_string("wpd://Pixel"),
         sample_wpd("Pixel", "/")
     );
-    // 区切りは `\` でもよく、空の区間は畳まれる。スキームの綴りは大文字小文字を区別しない。
+    // The separator may be `\` too, and empty segments are folded. The spelling of the scheme is
+    // case-insensitive.
     assert_eq!(
         VirtualPath::from_string(r"WPD://Pixel\a\\b/"),
         sample_wpd("Pixel", "/a/b")
     );
-    // デバイス名が空の `wpd://` は Wpd にならない。
+    // A `wpd://` with an empty device name does not become Wpd.
     assert!(!VirtualPath::from_string("wpd://").is_wpd());
     assert!(!VirtualPath::from_string("wpd:///a").is_wpd());
 }
 
-/// アドレスバーには符号化しない表記が出て、手で打ち直しても同じ場所に戻る。
+/// The address bar shows an unencoded notation, and retyping it by hand returns to the same
+/// location.
 #[test]
 fn test_wpd_address_bar_path() {
     let p = sample_wpd("Pixel 8", "/内部共有ストレージ/DCIM");
@@ -7116,7 +7395,7 @@ fn test_wpd_address_bar_path() {
     assert_eq!(VirtualPath::from_string(&p.address_bar_path()), p);
 }
 
-/// 親の鎖は `wpd://dev/a/b` → `wpd://dev/a` → `wpd://dev/` → `devices://` → なし。
+/// The parent chain is `wpd://dev/a/b` → `wpd://dev/a` → `wpd://dev/` → `devices://` → none.
 #[test]
 fn test_wpd_parent_chain() {
     let mut chain = Vec::new();
@@ -7134,12 +7413,13 @@ fn test_wpd_parent_chain() {
             VirtualPath::Physical(PathBuf::from("devices://")),
         ]
     );
-    // ルートだけが「ルート」で、ストレージ直下は一覧の中の 1 項目。
+    // Only the root is a "root", and what is directly under a storage is 1 item in the list.
     assert!(VirtualPath::from_string("wpd://dev/").is_root_location());
     assert!(!VirtualPath::from_string("wpd://dev/storage").is_root_location());
 }
 
-/// デバイス名は大文字小文字を区別しない（`WpdDevices::resolve` の照合と同じ）。パスは区別する。
+/// The device name is case-insensitive (the same as the matching of `WpdDevices::resolve`). The
+/// path is case-sensitive.
 #[test]
 fn test_wpd_device_case_insensitive_eq() {
     assert_eq!(
@@ -7156,7 +7436,8 @@ fn test_wpd_device_case_insensitive_eq() {
     );
 }
 
-/// 子の結合は `/` 区切り。ルートでも二重の `/` にならない。表示名はルートがデバイス名。
+/// Joining a child is `/`-separated. Even at the root it does not become a double `/`. The display
+/// name of the root is the device name.
 #[test]
 fn test_wpd_join_child() {
     let root = VirtualPath::from_string("wpd://Pixel 8/");
@@ -7166,13 +7447,13 @@ fn test_wpd_join_child() {
     assert_eq!(leaf, sample_wpd("Pixel 8", "/内部共有ストレージ/DCIM"));
     assert_eq!(root.file_name().as_deref(), Some("Pixel 8"));
     assert_eq!(leaf.file_name().as_deref(), Some("DCIM"));
-    // 一覧の行（`devices://` の子）は行の値がそのままロケーションになる。
+    // A row of the list (a child of `devices://`) has its value become the location as is.
     let section = VirtualPath::Physical(PathBuf::from("devices://"));
     assert_eq!(
         section.child_for_listing_item("wpd://Pixel%208/", "Pixel 8"),
         root
     );
-    // FS 境界のパスはデバイス内パス。
+    // The path at the FS boundary is the path inside the device.
     assert_eq!(leaf.to_fs_path(), PathBuf::from("/内部共有ストレージ/DCIM"));
     assert_eq!(
         leaf.sibling_from_fs_path(Path::new("/内部共有ストレージ/DCIM/a.jpg")),

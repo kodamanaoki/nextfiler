@@ -1,24 +1,28 @@
-//! リンク作成コマンド（シンボリックリンク / ハードリンク / ジャンクション）の基盤型（#1342）。
+//! Foundation types of the link-creation commands (symbolic link / hard link / junction) (#1342).
 //!
-//! 利用者が選ぶのは [`LinkMode`] の 2 択（シンボリックリンクは特権が要る／ハードリンクか
-//! ジャンクションかは対象がフォルダーかどうかで自動的に決まる）。FS 層が実際に受け取るのは
-//! [`LinkKind`] の 3 種別で、[`LinkMode::kind_for`] が対象の種別から落とす。
+//! The user chooses between the two options of [`LinkMode`] (a symbolic link needs a privilege /
+//! whether it is a hard link or a junction is decided automatically by whether the target is a
+//! folder). What the file system layer actually receives is the three kinds of [`LinkKind`], and
+//! [`LinkMode::kind_for`] lowers to them from the kind of the target.
 
 use std::path::{Path, PathBuf};
 
 use crate::domain::file_system::{FileItem, FileType};
 
-/// 作ったリンクの同一性の控え（#2369）。作成直後の `get_item` から取り、あとで同じ名前に
-/// あるものが作ったリンク自身かを照合する。
+/// A record of the identity of a link that was created (#2369). It is taken from `get_item`
+/// right after creation, and later used to check whether what sits under the same name is the link
+/// we created.
 ///
-/// 照合の日時は作成日時（無ければ更新日時）。ローカルの `get_item` は `FindFirstFileW` で
-/// リンク自身の属性と日時を返す（辿らない）。ハードリンクは実体と日時を共有するが、他の
-/// プロセスが新しく作った項目なら作成日時が違う。
+/// The timestamp used for matching is the creation time (or the modification time if there is
+/// none). The local `get_item` returns the link's own attributes and timestamps with
+/// `FindFirstFileW` (it does not follow the link). A hard link shares its timestamps with the
+/// underlying file, but an item that another process newly created has a different creation time.
 ///
-/// 割り切り: ハードリンクは実体の作成日時を共有するので、作った後に実体の作成日時を書き換える
-/// と（タイムスタンプの一括変更・日時を保つツール）、同じリンクでも一致しなくなる。Undo は
-/// 「入れ替わった」と判定して消さない側へ倒れる（他人の項目を消すより安全）。ファイル ID を
-/// 控えに加えれば区別できる。
+/// Trade-off: a hard link shares the creation time of the underlying file, so if the creation time
+/// of the file is rewritten after the link was made (a bulk timestamp change, a tool that preserves
+/// timestamps), even the same link no longer matches. Undo judges it as "swapped" and falls on the
+/// side of not deleting (safer than deleting someone else's item). Adding the file ID to the
+/// record would tell them apart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LinkIdentity {
     file_type: FileType,
@@ -27,8 +31,8 @@ pub struct LinkIdentity {
 }
 
 impl LinkIdentity {
-    /// 項目から控えを取る。日時（作成日時、無ければ更新日時）が無い項目は同一性の根拠に
-    /// ならないので `None`。
+    /// Takes the record from an item. An item without a timestamp (the creation time, or the
+    /// modification time if there is none) is no basis for identity, so `None`.
     pub fn of(item: &FileItem) -> Option<Self> {
         Some(Self {
             file_type: item.file_type,
@@ -37,23 +41,23 @@ impl LinkIdentity {
         })
     }
 
-    /// 今の項目がこの控えと同じ項目か。
+    /// Whether the current item is the same item as this record.
     pub fn matches(&self, item: &FileItem) -> bool {
         Self::of(item) == Some(*self)
     }
 }
 
-/// 利用者が選ぶ作り方（#1342）。
+/// The way of creating that the user chooses (#1342).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinkMode {
-    /// シンボリックリンク。`relative` が真なら相対形で保存を試みる
-    /// （[`relative_link_target`] を参照。変換できなければ絶対のまま）。
+    /// A symbolic link. If `relative` is true, it tries to store the target in relative form
+    /// (see [`relative_link_target`]; if it cannot be converted, it stays absolute).
     Symbolic { relative: bool },
-    /// ハードリンク（ファイル）かジャンクション（フォルダー）。どちらも特権不要。
+    /// A hard link (file) or a junction (folder). Neither needs a privilege.
     HardOrJunction,
 }
 
-/// FS に頼む実際の種別。
+/// The actual kind requested of the file system.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinkKind {
     Symbolic { relative: bool },
@@ -62,8 +66,8 @@ pub enum LinkKind {
 }
 
 impl LinkMode {
-    /// 対象がフォルダーかどうかで種別へ落とす。`Symbolic` はそのまま、`HardOrJunction` は
-    /// `is_dir` なら `Junction`・でなければ `Hard`。
+    /// Lowers to a kind by whether the target is a folder. `Symbolic` stays as is, and
+    /// `HardOrJunction` becomes `Junction` if `is_dir`, otherwise `Hard`.
     pub fn kind_for(self, is_dir: bool) -> LinkKind {
         match self {
             LinkMode::Symbolic { relative } => LinkKind::Symbolic { relative },
@@ -78,19 +82,20 @@ impl LinkMode {
     }
 }
 
-/// `link_dir`（リンクを置くフォルダー）から `target` への相対形。両者が絶対パスで同じ
-/// プレフィックス（ドライブ文字は大小無視・UNC は server/share まで一致）のときだけ `Some`。
-/// 違えば `None`（呼び出し側が絶対へ倒す）。
+/// The relative form from `link_dir` (the folder where the link is placed) to `target`. `Some`
+/// only when both are absolute paths with the same prefix (drive letters compare ignoring case; for
+/// UNC, up to server/share must match). Otherwise `None` (the caller falls back to absolute).
 ///
-/// 共通の祖先まで `..` を並べ、その先の `target` の残りを連結する。`link_dir` の直下なら
-/// `..` は 0 個。実装は `Path::components()` の比較だけで行い、ディスクには触らない。
+/// Lines up `..` up to the common ancestor and then appends the rest of `target`. Directly under
+/// `link_dir` there are 0 `..`. The implementation relies only on comparing `Path::components()`
+/// and does not touch the disk.
 pub fn relative_link_target(link_dir: &Path, target: &Path) -> Option<PathBuf> {
     use std::path::Component;
 
     let link_components: Vec<Component> = link_dir.components().collect();
     let target_components: Vec<Component> = target.components().collect();
 
-    // プレフィックス（ドライブ文字 / UNC の server\share）が一致するか。
+    // Whether the prefix (drive letter / server\share of UNC) matches.
     fn same_prefix(a: Component, b: Component) -> bool {
         match (a, b) {
             (Component::Prefix(pa), Component::Prefix(pb)) => {
@@ -124,11 +129,12 @@ pub fn relative_link_target(link_dir: &Path, target: &Path) -> Option<PathBuf> {
         return None;
     }
 
-    // 共通の祖先までの一致数を数える（プレフィックスも通常の比較でよい: 同じキーなら
-    // 大小の綴りが違っても `Component` の等値比較は失敗するため、先頭はここではなく
-    // `same_prefix` で判定済みとして扱い、2 要素目以降だけを通常比較する）。
-    let mut common = 1usize; // プレフィックスは一致確認済み。
-    // RootDir が両方に続くのが通常（絶対パス前提）。
+    // Count how many components match up to the common ancestor (the prefix could be compared
+    // normally too: but even with the same key, `Component` equality fails if the case of the
+    // spelling differs, so the first component is treated as already decided by `same_prefix`
+    // instead of here, and only the second and later elements are compared normally).
+    let mut common = 1usize; // The prefix is already confirmed to match.
+    // Normally RootDir follows in both (absolute paths are assumed).
     while common < link_components.len()
         && common < target_components.len()
         && link_components[common] == target_components[common]

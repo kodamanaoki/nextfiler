@@ -1,36 +1,47 @@
-//! 場所ごとの設定を引くための照合キー（#2302）。
+//! The match key used to look up per-location settings (#2302).
 //!
-//! タブの装飾（#1437）・フォルダー別ビュー（`folder_views`, #478）・カーソル位置の記憶（#1405）は、
-//! 場所を [`VirtualPath::to_canonical_url`] の文字列で持つ。正規 URL は綴りを保つ（保存・表示の
-//! ため）が、ローカルのパスは大文字小文字を区別しないので、**照合**は綴りの大小を畳んで行う。
+//! Tab decorations (#1437), per-folder views (`folder_views`, #478) and the remembered cursor
+//! position (#1405) hold a location as the string of [`VirtualPath::to_canonical_url`]. The
+//! canonical URL keeps the spelling (for saving and display), but local paths are
+//! case-insensitive, so **matching** folds the case of the spelling.
 //!
-//! 開いた経路で綴りが割れる場所は、実表記への補正（#2264 の `real_case_path`）を通っても残る:
+//! A location whose spelling splits depending on the route it was opened by stays split even
+//! after the correction to the real notation (`real_case_path` of #2264):
 //!
-//! - UNC のサーバー名・共有名（`real_case_path` は Prefix に触らず、`GetLongPathNameW` も入力の
-//!   綴りを返す。実測: `\\LOCALHOST\c$\…` と `\\localhost\C$\…`）。
-//! - 書庫の外側パス（アドレスバー・argv・IPC は `from_physical_*_archives` で組み、補正を通らない）。
-//! - #2264 より前に入力どおりの綴りで保存されたキーと、手で書いたキー。
+//! - UNC server names and share names (`real_case_path` does not touch the prefix, and
+//!   `GetLongPathNameW` also returns the spelling of the input. Measured: `\\LOCALHOST\c$\…` and
+//!   `\\localhost\C$\…`).
+//! - The outer path of an archive (the address bar, argv and IPC build it with
+//!   `from_physical_*_archives` and do not go through the correction).
+//! - Keys saved before #2264 with the spelling as typed, and keys written by hand.
 //!
-//! 入口で綴りを揃える形（案 B）では UNC と保存済みキーが直らないので、照合の側で畳む。
+//! Aligning the spelling at the entry point (option B) would not fix UNC paths and saved keys, so
+//! the folding is done on the matching side.
 //!
-//! # 文字列のまま畳む
+//! # Folding the string as it is
 //!
-//! キーは `folder_views` の全件走査（UI スレッドの一覧確定・サブツリー適用）で数千回引かれる
-//! ので、`VirtualPath::from_string` で解釈し直さない（解析のたびにログも出る）。正規 URL の形
-//! （[`display`](super::display) が作る `file://` / `archive://` の本体）だけを見て、パーセント
-//! エンコードを戻してから大小を畳む。エンコードを戻すのは、非 ASCII が `%C3%A4` の形で埋まって
-//! いて、そのままでは `Ä` と `ä` を同じにできないため。
+//! A key is looked up thousands of times in a full scan of `folder_views` (committing a list on
+//! the UI thread, applying to a subtree), so it is not re-interpreted with
+//! `VirtualPath::from_string` (that would also log on every parse). It looks only at the shape of
+//! the canonical URL (the body of the `file://` / `archive://` that [`display`](super::display)
+//! builds), undoes the percent-encoding, and then folds the case. The encoding is undone because
+//! a non-ASCII character is embedded as `%C3%A4`, and as it stands `Ä` and `ä` could not be made
+//! equal.
 
-/// `url`（`VirtualPath::to_canonical_url()`）の照合キー。2 つの正規 URL が同じ場所を指すなら
-/// 同じキーになる。**キーは比較にだけ使い、保存・表示には使わない**（綴りが崩れる）。
+/// The match key of `url` (`VirtualPath::to_canonical_url()`). Two canonical URLs that point at
+/// the same location give the same key. **Use a key only for comparison, never for saving or
+/// display** (the spelling is lost).
 ///
-/// - ローカル（`file://`）はパス全体の大小を畳む。UNC のサーバー名・共有名も含む。
-/// - 書庫（`archive://`）は外側の物理パスだけ畳み、書庫内のパス（最初の `!/` 以降）はそのまま
-///   （書庫の中の名前は大小を区別する）。書庫内の `!` は `%21` へエンコードされるので、最初の
-///   `!/` が外側パスの終わりになる。
-/// - それ以外（クラウド・接続型・`shell://`・検索、`onedrive-root://` 等の疑似ルート）は
-///   区別する FS なので `url` をそのまま返す。
-/// - WSL（`\\wsl.localhost\<distro>\…`）は中身が Linux の FS で大小を区別するので畳まない。
+/// - A local path (`file://`) has the case of the whole path folded, including the UNC server
+///   name and share name.
+/// - An archive (`archive://`) has only the outer physical path folded; the path inside the
+///   archive (from the first `!/` on) is left as it is (names inside an archive are
+///   case-sensitive). A `!` inside the archive is encoded as `%21`, so the first `!/` marks the
+///   end of the outer path.
+/// - Everything else (cloud, connection types, `shell://`, search, and pseudo roots such as
+///   `onedrive-root://`) is a file system that distinguishes case, so `url` is returned as it is.
+/// - WSL (`\\wsl.localhost\<distro>\…`) is not folded, because its contents are a Linux file
+///   system, which is case-sensitive.
 pub fn location_match_key(url: &str) -> String {
     if let Some(body) = url.strip_prefix("file://") {
         return match fold_physical_body(body) {
@@ -48,14 +59,15 @@ pub fn location_match_key(url: &str) -> String {
     url.to_string()
 }
 
-/// 2 つの正規 URL が同じ場所を指すか（[`location_match_key`] が一致するか）。
-/// 片側を何度も比べるなら、その側のキーは先に 1 回だけ作って使い回すこと。
+/// Whether two canonical URLs point at the same location (whether their [`location_match_key`]
+/// values are equal). If one side is compared many times, build that side's key once beforehand
+/// and reuse it.
 pub fn same_location(left: &str, right: &str) -> bool {
     left == right || location_match_key(left) == location_match_key(right)
 }
 
-/// 物理パスの URL 本体（`/C:/Work` / `server/share/dir`）のエンコードを戻して大小を畳む。
-/// WSL の共有なら `None`（畳まない）。
+/// Undoes the encoding of the URL body of a physical path (`/C:/Work` / `server/share/dir`) and
+/// folds its case. Gives `None` (no folding) for a WSL share.
 fn fold_physical_body(body: &str) -> Option<String> {
     let decoded = urlencoding::decode_binary(body.as_bytes());
     let decoded = String::from_utf8_lossy(&decoded);
@@ -65,8 +77,9 @@ fn fold_physical_body(body: &str) -> Option<String> {
     Some(fold_case(&decoded))
 }
 
-/// URL 本体が WSL の共有（ルートとその配下）か。UNC の `\\wsl.localhost\Ubuntu` は本体では
-/// `wsl.localhost/Ubuntu`（authority 形式）になる。サーバー名は大小を区別しない。
+/// Whether the URL body is a WSL share (the root or anything below it). The UNC
+/// `\\wsl.localhost\Ubuntu` becomes `wsl.localhost/Ubuntu` (authority form) in the body. The
+/// server name is case-insensitive.
 fn is_under_wsl(body: &str) -> bool {
     [super::WSL_UNC_PREFIX, super::WSL_UNC_PREFIX_LEGACY]
         .iter()
@@ -79,8 +92,9 @@ fn is_under_wsl(body: &str) -> bool {
         })
 }
 
-/// 1 文字ずつ大文字へ写す。写像が 1 文字にならない文字（`ß` → `SS` 等）はそのまま残す——
-/// NTFS の大小の同一視（upcase テーブル）は 1 文字対 1 文字なので、展開すると別の名前と重なる。
+/// Maps each character to uppercase. A character whose mapping is not a single character (`ß` →
+/// `SS` and the like) is left as it is — NTFS's case equivalence (the upcase table) is one
+/// character to one character, so expanding it would collide with a different name.
 fn fold_case(s: &str) -> String {
     s.chars()
         .map(|c| {
@@ -103,21 +117,23 @@ mod tests {
         VirtualPath::Physical(PathBuf::from(path)).to_canonical_url()
     }
 
-    /// ローカルのパスは大小の綴り違い（非 ASCII を含む）を同じ場所として扱う。
-    /// 正規 URL は非 ASCII をパーセントエンコードするので、URL 文字列のまま ASCII だけ畳む
-    /// 実装では `Ä` と `ä` が別のキーになる。
+    /// A local path treats spellings that differ only in case (non-ASCII included) as the same
+    /// location. The canonical URL percent-encodes non-ASCII characters, so an implementation
+    /// that folds only ASCII on the URL string as it is would give `Ä` and `ä` different keys.
     #[test]
     fn location_match_key_folds_physical_case() {
         assert_eq!(
             location_match_key(&physical_url(r"C:\Work\Ärchiv")),
             location_match_key(&physical_url(r"C:\work\ärchiv")),
         );
-        // UNC のサーバー名・共有名（`real_case_path` が直さない部分）も畳む。
+        // The UNC server name and share name (the part `real_case_path` does not correct) are
+        // folded too.
         assert!(same_location(
             &physical_url(r"\\LOCALHOST\c$\Windows"),
             &physical_url(r"\\localhost\C$\windows"),
         ));
-        // 書庫の外側パス（補正を通らない。ドライブ文字も小文字のまま残る）。
+        // The outer path of an archive (it does not go through the correction; the drive letter
+        // also stays lowercase).
         let upper =
             VirtualPath::from_archive(PathBuf::from(r"C:\Data\A.zip"), PathBuf::from("dir"));
         let lower =
@@ -126,14 +142,14 @@ mod tests {
             &upper.to_canonical_url(),
             &lower.to_canonical_url()
         ));
-        // 別の場所は別のまま。
+        // Different locations stay different.
         assert!(!same_location(
             &physical_url(r"C:\Work\a"),
             &physical_url(r"C:\Work\b"),
         ));
     }
 
-    /// 大小を区別する場所は畳まない。
+    /// A location that distinguishes case is not folded.
     #[test]
     fn location_match_key_keeps_case_sensitive_schemes() {
         for (left, right) in [
@@ -143,13 +159,13 @@ mod tests {
                 "sftp://alice@example.com:22/home",
             ),
         ] {
-            assert!(!same_location(left, right), "{left} と {right}");
+            assert!(!same_location(left, right), "{left} and {right}");
         }
-        // 書庫内のパスは区別する（外側だけ畳む）。
+        // Paths inside an archive are distinguished (only the outer part is folded).
         let a = VirtualPath::from_archive(PathBuf::from(r"C:\a.zip"), PathBuf::from("Dir"));
         let b = VirtualPath::from_archive(PathBuf::from(r"C:\a.zip"), PathBuf::from("dir"));
         assert!(!same_location(&a.to_canonical_url(), &b.to_canonical_url()));
-        // WSL の中身は Linux の FS。
+        // The contents of WSL are a Linux file system.
         assert!(!same_location(
             &physical_url(r"\\wsl.localhost\Ubuntu\home\A"),
             &physical_url(r"\\wsl.localhost\Ubuntu\home\a"),
@@ -160,8 +176,9 @@ mod tests {
         ));
     }
 
-    /// 入れ子の書庫は最外の物理パスだけ畳み、内側の書庫名（書庫の中の名前）は区別する。
-    /// 書庫内の名前の `!` は `%21` になるので、外側パスの終わりを取り違えない。
+    /// A nested archive folds only the outermost physical path, and distinguishes the inner
+    /// archive name (a name inside an archive). A `!` in a name inside an archive becomes `%21`,
+    /// so the end of the outer path is not mistaken.
     #[test]
     fn nested_archive_folds_only_the_outermost_path() {
         let nested = |outer: &str, inner: &str| {
@@ -181,8 +198,8 @@ mod tests {
         ));
     }
 
-    /// 疑似ルート（`onedrive-root://` 等。`Physical` だが `file://` にならない）と、`wsl` で
-    /// 始まるだけの別サーバーの扱い。
+    /// How a pseudo root (`onedrive-root://` and the like; it is `Physical` but does not become
+    /// `file://`) and a different server whose name merely starts with `wsl` are handled.
     #[test]
     fn pseudo_roots_and_wsl_boundary() {
         assert_eq!(
@@ -195,7 +212,8 @@ mod tests {
         ));
     }
 
-    /// `ß` のように大文字化で文字数が増える文字は畳まない（`SS` と重ねない）。
+    /// A character whose uppercase form is longer, such as `ß`, is not folded (it is not made to
+    /// coincide with `SS`).
     #[test]
     fn fold_case_does_not_expand() {
         assert_ne!(

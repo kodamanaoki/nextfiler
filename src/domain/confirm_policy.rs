@@ -1,52 +1,60 @@
-//! 操作確認ポリシー（#1484）。**どこで手を止めるか**を設定から解いた形。
+//! The operation confirmation policy (#1484). The form, resolved from settings, of **where to stop
+//! and ask**.
 //!
-//! 3 つの独立した話を 1 つの型に載せている。
+//! It puts three independent matters on one type.
 //!
-//! 1. **操作前の確認**（[`ConfirmationPolicy::before`]）——コピー / 移動 / 削除 / 恒久削除の
-//!    それぞれについて、実行する前に確認を出すか。
-//! 2. **マークが無いときの既定動作**（[`UnmarkedAction`]）——チェックを 1 つも付けずに操作を
-//!    起こしたときに、カーソル行をそのまま対象にするか・マークするだけにするか・何もしないか。
-//! 3. **宛先の確認**（[`ConfirmationPolicy::asks_transfer_destination`], #1403）——2 ペインの
-//!    コピー / 移動でも、反対ペインを初期値にした宛先入力ダイアログを挟むか。1 と違って
-//!    「はい / いいえ」ではなく宛先そのものを書き換えられる。
+//! 1. **Confirmation before an operation** ([`ConfirmationPolicy::before`]) — for each of copy /
+//!    move / delete / permanent delete, whether to show a confirmation before executing.
+//! 2. **The default action when nothing is marked** ([`UnmarkedAction`]) — when an operation is
+//!    triggered without any check mark, whether to take the cursor row as the target as it is, to
+//!    only mark it, or to do nothing.
+//! 3. **Confirmation of the destination** ([`ConfirmationPolicy::asks_transfer_destination`],
+//!    #1403) — whether, even for a two-pane copy / move, to insert a destination input dialog with
+//!    the opposite pane as the initial value. Unlike 1, it is not "Yes / No" but lets the
+//!    destination itself be rewritten.
 //!
-//! **既定はどれも現行挙動**。#1448（無人モード＝確認を減らす）と対になる設定なので、
-//! 既定が現行からずれると「設定を触っていない利用者の操作が黙って変わる」が両方向で起きる。
-//! 削除の 2 つだけ既定が `true` なのは、削除の確認が**もともと常に出ている**から——ここを
-//! `false` にすると、設定を触っていない利用者の削除が無確認になる。
+//! **Every default is the current behavior.** These are settings paired with #1448 (unattended
+//! mode = fewer confirmations), so if a default drifts from the current behavior, "the operations
+//! of a user who has not touched the settings silently change" happens in both directions. Only the
+//! two deletes default to `true` because the delete confirmation was **always shown from the
+//! start** — setting it to `false` here would make the deletes of a user who has not touched the
+//! settings unconfirmed.
 //!
-//! [`AppConfig`](crate::domain::config::AppConfig) から解くのは
-//! [`ConfirmationPolicy::from_config`] の 1 か所で、`WindowState` を組まずに写像を測れる
-//! （#1448 の `TransferPolicy::from_config` と同じ規約——設定が届いていないことは、届いた先を
-//! 見るテストでは分からない）。
+//! Resolving from [`AppConfig`](crate::domain::config::AppConfig) happens in one place,
+//! [`ConfirmationPolicy::from_config`], and the mapping can be measured without assembling a
+//! `WindowState` (the same convention as `TransferPolicy::from_config` of #1448 — that a setting
+//! has not arrived cannot be seen by a test that looks at where it arrived).
 
 use crate::domain::config::AppConfig;
 
-/// 確認を出す操作の種別（#1484）。
+/// The kind of operation that shows a confirmation (#1484).
 ///
-/// **列挙をここに置くのが単一ソース**。設定パネルの並び・config のフィールド・門番の呼び出しを
-/// 別々に書き並べると、種別を 1 つ足したときに 3 か所のどれかが取り残される。
+/// **Placing the enumeration here is the single source.** If the order of the settings panel, the
+/// fields of config and the calls of the gatekeeper were written out separately, adding one kind
+/// would leave one of the three places behind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfirmableOp {
-    /// コピー（`C` / ドロップ / 貼り付け）。
+    /// Copy (`C` / drop / paste).
     Copy,
-    /// 移動（`M` / ドロップ / 切り取り貼り付け）。
+    /// Move (`M` / drop / cut-and-paste).
     Move,
-    /// ごみ箱へ送る削除。
+    /// Delete that sends to the Recycle Bin.
     Delete,
-    /// ごみ箱を経由しない恒久削除（#862）。
+    /// Permanent deletion that does not go through the Recycle Bin (#862).
     PermanentDelete,
 }
 
 impl ConfirmableOp {
-    /// 全種別（設定パネルの並び順）。破壊の小さい順ではなく**操作の並び順**にしてある。
+    /// All kinds (the order of the settings panel). It is the **order of operations**, not ordered
+    /// from least to most destructive.
     pub const ALL: &'static [ConfirmableOp] =
         &[Self::Copy, Self::Move, Self::Delete, Self::PermanentDelete];
 
-    /// この種別の**現行挙動**。`true` は「いま既に確認が出ている」。
+    /// The **current behavior** of this kind. `true` means "a confirmation is already shown now".
     ///
-    /// 既定値をここに置くのは、config の `None`（未設定）と設定パネルの初期チェックが
-    /// **同じ値から**決まるようにするため。片方に書くと、既定を変えたときにもう片方が残る。
+    /// The default values are placed here so that the `None` (unset) of config and the initial
+    /// check of the settings panel are decided **from the same value**. If it were written in only
+    /// one of them, changing the default would leave the other behind.
     pub fn default_enabled(self) -> bool {
         match self {
             Self::Copy | Self::Move => false,
@@ -55,25 +63,29 @@ impl ConfirmableOp {
     }
 }
 
-/// マークが 1 件も無いまま操作を起こしたときの既定動作（#1484）。
+/// The default action when an operation is triggered with no mark at all (#1484).
 ///
-/// あふw の 3 択に対応する。既定は [`Operate`](Self::Operate)＝現行挙動で、
-/// カーソル行をそのまま対象にする。
+/// It corresponds to the three choices of AFxW. The default is [`Operate`](Self::Operate) = the
+/// current behavior, which takes the cursor row as the target as it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum UnmarkedAction {
-    /// カーソル行をそのまま操作の対象にする（**既定・現行挙動**）。
+    /// Take the cursor row as the target of the operation as it is (**the default, the current
+    /// behavior**).
     #[default]
     Operate,
-    /// カーソル行をマークするだけで、操作は始めない。もう一度押せばマーク済みとして流れる。
+    /// Only mark the cursor row and do not start the operation. Pressing again flows it as already
+    /// marked.
     Mark,
-    /// 何もしない。
+    /// Do nothing.
     Nothing,
 }
 
 impl UnmarkedAction {
-    /// 設定の綴りから解く。**未設定・未知の綴りは既定＝現行挙動**
-    /// （[`UnattendedPolicy::from_config_str`](crate::domain::job_ui::UnattendedPolicy::from_config_str)
-    /// と同じ規約）。誤記が「操作キーが効かない」に化けない側へ倒す。
+    /// Resolves from the spelling in the settings. **An unset or unknown spelling is the default =
+    /// the current behavior**
+    /// (the same convention as
+    /// [`UnattendedPolicy::from_config_str`](crate::domain::job_ui::UnattendedPolicy::from_config_str)).
+    /// A typo falls to the side where it does not turn into "the operation key does not work".
     pub fn from_config_str(value: Option<&str>) -> Self {
         match value.map(str::trim) {
             Some("mark") => Self::Mark,
@@ -82,7 +94,7 @@ impl UnmarkedAction {
         }
     }
 
-    /// 保存する綴り。[`from_config_str`](Self::from_config_str) と対にする。
+    /// The spelling to save. Paired with [`from_config_str`](Self::from_config_str).
     pub fn as_config_str(self) -> &'static str {
         match self {
             Self::Operate => "operate",
@@ -92,21 +104,21 @@ impl UnmarkedAction {
     }
 }
 
-/// 設定から解いた操作確認ポリシー（#1484）。
+/// The operation confirmation policy resolved from settings (#1484).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ConfirmationPolicy {
     before_copy: bool,
     before_move: bool,
     before_delete: bool,
     before_permanent_delete: bool,
-    /// マークが無いまま操作を起こしたときの既定動作。
+    /// The default action when an operation is triggered with nothing marked.
     pub unmarked: UnmarkedAction,
-    /// 2 ペインのコピー / 移動でも宛先入力ダイアログを挟むか（#1403）。
+    /// Whether to insert the destination input dialog even for a two-pane copy / move (#1403).
     ask_transfer_destination: bool,
 }
 
 impl Default for ConfirmationPolicy {
-    /// 現行挙動（削除だけ確認する）。
+    /// The current behavior (confirm only deletes).
     fn default() -> Self {
         Self {
             before_copy: ConfirmableOp::Copy.default_enabled(),
@@ -120,7 +132,8 @@ impl Default for ConfirmationPolicy {
 }
 
 impl ConfirmationPolicy {
-    /// 設定から解く。**セクションごと無い設定ファイルは全部既定＝現行挙動**。
+    /// Resolves from settings. **A config file with no such section at all gets every default = the
+    /// current behavior.**
     pub fn from_config(config: &AppConfig) -> Self {
         let section = config.confirmations.as_ref();
         let flag = |pick: fn(&crate::domain::config::ConfirmationsConfig) -> Option<bool>,
@@ -140,25 +153,28 @@ impl ConfirmationPolicy {
             unmarked: UnmarkedAction::from_config_str(
                 section.and_then(|c| c.unmarked_action.as_deref()),
             ),
-            // 既定オフ＝現行挙動（2 ペインなら反対ペインへ即投入）。
+            // Off by default = the current behavior (with two panes, submit straight to the opposite
+            // pane).
             ask_transfer_destination: section
                 .and_then(|c| c.ask_transfer_destination)
                 .unwrap_or(false),
         }
     }
 
-    /// 2 ペインのコピー / 移動でも、宛先入力ダイアログを挟むか（#1403）。
+    /// Whether to insert the destination input dialog even for a two-pane copy / move (#1403).
     ///
-    /// 引くのは転送の入口（`FileOperationController::handle_transfer_paths`）1 か所。
-    /// 合流点（`submit_transfer`）ではない——宛先が決まる前の話で、ドラッグ＆ドロップや
-    /// 貼り付けのように宛先が操作そのもので決まる経路には意味が無い。
-    /// [`before_transfer`](Self::before_transfer) とは独立で、両方オンなら宛先を入力した後に
-    /// 「N 件を『宛先』へコピーします」も出る（1 ペインの現行挙動と同じ重なり方）。
+    /// It is looked up in one place, the entry point of a transfer
+    /// (`FileOperationController::handle_transfer_paths`). Not at the merge point
+    /// (`submit_transfer`) — this concerns the time before the destination is decided, and it is
+    /// meaningless for routes where the destination is decided by the operation itself, such as
+    /// drag and drop or paste. It is independent of [`before_transfer`](Self::before_transfer), and
+    /// if both are on, after the destination is entered "Copy N items to 'destination'" is also
+    /// shown (the same way of stacking as the current behavior with one pane).
     pub fn asks_transfer_destination(&self) -> bool {
         self.ask_transfer_destination
     }
 
-    /// `op` の実行前に確認を出すか。
+    /// Whether to show a confirmation before executing `op`.
     pub fn before(&self, op: ConfirmableOp) -> bool {
         match op {
             ConfirmableOp::Copy => self.before_copy,
@@ -168,11 +184,11 @@ impl ConfirmationPolicy {
         }
     }
 
-    /// 転送の向きから種別を選んで [`before`](Self::before) を引く。
+    /// Picks the kind from the direction of the transfer and looks up [`before`](Self::before).
     ///
-    /// 呼び出し側が `if is_move { .. } else { .. }` を書かずに済むようにする——同じ分岐を
-    /// 転送の合流点（`submit_transfer`）と確認文言の組み立てで 2 度書くと、片方だけ
-    /// 取り残される。
+    /// This spares the caller from writing `if is_move { .. } else { .. }` — if the same branch
+    /// were written twice, in the merge point of the transfer (`submit_transfer`) and in the
+    /// assembly of the confirmation wording, only one of them would be left behind.
     pub fn before_transfer(&self, is_move: bool) -> bool {
         self.before(if is_move {
             ConfirmableOp::Move
@@ -187,10 +203,11 @@ mod tests {
     use super::*;
     use crate::domain::config::ConfirmationsConfig;
 
-    /// 設定が無いときは現行挙動——削除だけ確認し、マーク無しはカーソル行を対象にする。
+    /// With no settings it is the current behavior — only deletes are confirmed, and with nothing
+    /// marked the cursor row is the target.
     ///
-    /// **既定そのものを固定する**。ここが崩れると、設定を触っていない利用者の削除が無確認に
-    /// なる（あるいはコピーが毎回止まる）。
+    /// **This pins the defaults themselves.** If this breaks, the deletes of a user who has not
+    /// touched the settings become unconfirmed (or copies stop every time).
     #[test]
     fn an_absent_section_is_the_current_behaviour() {
         let policy = ConfirmationPolicy::from_config(&AppConfig::default());
@@ -203,8 +220,8 @@ mod tests {
         assert_eq!(policy, ConfirmationPolicy::default());
     }
 
-    /// 種別ごとに**独立して**効く。1 つのフィールドを 2 つの種別が読んでいると、
-    /// 「コピーだけ確認する」設定が移動まで止める。
+    /// Each kind takes effect **independently**. If two kinds read one field, a setting "confirm
+    /// only copies" would stop moves as well.
     #[test]
     fn each_operation_reads_its_own_field() {
         for op in ConfirmableOp::ALL {
@@ -231,13 +248,14 @@ mod tests {
                 assert_eq!(
                     policy.before(*other),
                     expected,
-                    "{op:?} を変えたら {other:?}"
+                    "{other:?} when {op:?} is changed"
                 );
             }
         }
     }
 
-    /// `is_move` の写像。転送の合流点はこれ 1 本で種別を選ぶ。
+    /// The mapping of `is_move`. The merge point of the transfer picks the kind with this one
+    /// alone.
     #[test]
     fn transfer_direction_picks_its_own_toggle() {
         let config = AppConfig {
@@ -252,15 +270,16 @@ mod tests {
             ..Default::default()
         };
         let policy = ConfirmationPolicy::from_config(&config);
-        assert!(policy.before_transfer(false), "コピー");
-        assert!(!policy.before_transfer(true), "移動");
+        assert!(policy.before_transfer(false), "copy");
+        assert!(!policy.before_transfer(true), "move");
     }
 
-    /// 宛先の確認（#1403）は**訊かれない限りオフ**で、`before_*` とは独立に読む。
+    /// The destination confirmation (#1403) is **off unless asked for**, and is read independently
+    /// of `before_*`.
     ///
-    /// 未設定で真になると、設定を触っていない利用者の `C` が毎回ダイアログで止まる。
-    /// `before_copy` と同じフィールドを読んでいると、「コピー前に確認する」を入れただけで
-    /// 宛先入力まで出る。
+    /// If it were true when unset, the `C` of a user who has not touched the settings would stop at
+    /// a dialog every time. If it read the same field as `before_copy`, merely turning on "confirm
+    /// before copying" would also bring up the destination input.
     #[test]
     fn the_destination_prompt_is_off_unless_asked() {
         let with = |value: Option<bool>| {
@@ -274,16 +293,22 @@ mod tests {
                 ..Default::default()
             })
         };
-        assert!(!with(None).asks_transfer_destination(), "未設定");
-        assert!(!with(Some(false)).asks_transfer_destination(), "明示オフ");
-        assert!(with(Some(true)).asks_transfer_destination(), "明示オン");
+        assert!(!with(None).asks_transfer_destination(), "unset");
+        assert!(
+            !with(Some(false)).asks_transfer_destination(),
+            "explicitly off"
+        );
+        assert!(
+            with(Some(true)).asks_transfer_destination(),
+            "explicitly on"
+        );
         assert!(
             with(None).before_transfer(false),
-            "対照: before_copy は入っている"
+            "control: before_copy is on"
         );
     }
 
-    /// 綴りの往復。保存した値がそのまま読み戻る。
+    /// The round trip of the spelling. The saved value is read back as is.
     #[test]
     fn the_unmarked_action_spelling_round_trips() {
         for action in [
@@ -298,7 +323,8 @@ mod tests {
         }
     }
 
-    /// 未設定・未知の綴り・空白は既定（現行挙動）へ倒れる。**誤記で操作キーが死なない**。
+    /// An unset value, an unknown spelling and whitespace fall to the default (the current
+    /// behavior). **A typo does not kill the operation key.**
     #[test]
     fn unknown_unmarked_spellings_fall_back_to_the_current_behaviour() {
         for value in [None, Some(""), Some("bogus"), Some("Mark"), Some("no")] {
@@ -308,7 +334,8 @@ mod tests {
                 "{value:?}"
             );
         }
-        // 前後の空白は許す（他の設定と同じく `trim` してから引く）。
+        // Leading and trailing whitespace is tolerated (it is looked up after a `trim`, like the
+        // other settings).
         assert_eq!(
             UnmarkedAction::from_config_str(Some("  mark  ")),
             UnmarkedAction::Mark

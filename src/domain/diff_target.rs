@@ -1,26 +1,29 @@
-//! 「差分ツールで比較」の対象選定（#1382）。UI 型に依存しない純関数。
+//! Selecting the targets of "Compare with the diff tool" (#1382). Pure functions that do not depend
+//! on UI types.
 //!
-//! # 規則（この順に評価する）
+//! # Rules (evaluated in this order)
 //!
-//! 1. アクティブペインのマークがちょうど 2 件 → その 2 件（一覧の順）をそのまま使う。
-//! 2. アクティブペインのマークが 3 件以上 → [`DiffPairError::TooManyMarked`]。
-//! 3. 逆ペインが無い（1 ペイン表示）→ [`DiffPairError::NeedsTwo`]。
-//! 4. 逆ペインのマークが 2 件以上 → [`DiffPairError::OtherTooManyMarked`]（どれか決められない）。
-//! 5. 各ペインの 1 件 = マークがちょうど 1 件ならそれ、0 件ならカーソル項目。
-//!    どちらかが得られなければ [`DiffPairError::NeedsTwo`]。
-//! 6. 左右は画面上の位置（`active_is_left`）で決める。アクティブが右なら逆ペインが左。
-//! 7. 最後に 2 件の種別（ファイル / フォルダー）が食い違えば [`DiffPairError::KindMismatch`]
-//!    （1 の場合にも適用する）。
+//! 1. If the active pane has exactly 2 marks → use those 2 (in list order) as they are.
+//! 2. If the active pane has 3 or more marks → [`DiffPairError::TooManyMarked`].
+//! 3. If there is no opposite pane (single-pane display) → [`DiffPairError::NeedsTwo`].
+//! 4. If the opposite pane has 2 or more marks → [`DiffPairError::OtherTooManyMarked`] (it cannot
+//!    be decided which).
+//! 5. The one item of each pane = the mark if there is exactly 1 mark, the cursor item if 0.
+//!    If either cannot be obtained → [`DiffPairError::NeedsTwo`].
+//! 6. Left and right are decided by the position on the screen (`active_is_left`). If the active
+//!    one is on the right, the opposite pane is on the left.
+//! 7. Finally, if the kinds (file / folder) of the 2 items disagree →
+//!    [`DiffPairError::KindMismatch`] (also applied in the case of 1).
 //!
-//! Total Commander の「Compare by content」の選び方に準拠する（2 件マークならそれ、
-//! 無ければ両ペインのカーソル項目）。
+//! It follows the way Total Commander's "Compare by content" selects (the 2 marked items if there
+//! are 2 marks, otherwise the cursor items of both panes).
 //!
-//! **`..`（親フォルダー行）は呼び出し側で除く。** カーソルが `..` にあるときは
-//! [`PaneSelection::cursor`] を `None` にして渡す。ここは `..` を知らない。
+//! **`..` (the parent folder row) is removed by the caller.** When the cursor is on `..`,
+//! [`PaneSelection::cursor`] is passed as `None`. This module does not know `..`.
 
 use crate::domain::file_system::FileItem;
 
-/// 選定の入力に使える項目。
+/// An item that can be used as input to the selection.
 pub trait DiffCandidate {
     fn is_dir(&self) -> bool;
 }
@@ -31,29 +34,29 @@ impl DiffCandidate for FileItem {
     }
 }
 
-/// 1 ペイン分の選択状態。
+/// The selection state of one pane.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PaneSelection<T> {
-    /// マーク済み項目（一覧の順）。
+    /// Marked items (in list order).
     pub marked: Vec<T>,
-    /// カーソル項目。`..` や空の一覧では `None`（呼び出し側で除いた後の値）。
+    /// The cursor item. `None` for `..` or an empty list (the value after the caller removed it).
     pub cursor: Option<T>,
 }
 
-/// 比較対象を決められない理由。
+/// The reason the comparison targets cannot be decided.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiffPairError {
-    /// アクティブペインのマークが 3 件以上。
+    /// The active pane has 3 or more marks.
     TooManyMarked,
-    /// 逆ペインのマークが 2 件以上。
+    /// The opposite pane has 2 or more marks.
     OtherTooManyMarked,
-    /// 2 件そろわない。
+    /// Two items cannot be gathered.
     NeedsTwo,
-    /// ファイルとフォルダーの組み合わせ。
+    /// A combination of a file and a folder.
     KindMismatch,
 }
 
-/// 比較する 2 件を `(左, 右)` で返す。規則はモジュール doc。
+/// Returns the 2 items to compare as `(left, right)`. The rules are in the module doc.
 pub fn select_pair<T: DiffCandidate + Clone>(
     active: &PaneSelection<T>,
     other: Option<&PaneSelection<T>>,
@@ -63,19 +66,20 @@ pub fn select_pair<T: DiffCandidate + Clone>(
         .map(|(left, right)| (left.item, right.item))
 }
 
-/// 選んだ 1 件と、それがどちらのペインから来たか。
+/// One selected item, and which pane it came from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Picked<T> {
     pub item: T,
-    /// アクティブペインの項目なら真、反対側のペインの項目なら偽。
+    /// True if it is an item of the active pane, false if it is an item of the opposite pane.
     pub from_active: bool,
 }
 
-/// [`select_pair`] と同じ規則で選び、各項目の出所も返す。
+/// Selects with the same rules as [`select_pair`] and also returns the source of each item.
 ///
-/// 呼び出し側は項目を**出所のペインの FS** で解決する必要がある（左右の FS が違うことがある）。
-/// 出所を呼び出し側で規則から再導出すると、規則を変えたときに食い違い、クラウドの項目を
-/// ローカルのペインで解いてしまう。出所はここで決め、ここから返す。
+/// The caller must resolve an item with **the FS of the pane it came from** (the left and right
+/// FSes may differ). If the caller re-derived the source from the rules, it would disagree when the
+/// rules change, and a cloud item would be resolved with the local pane. The source is decided
+/// here and returned from here.
 pub fn select_pair_with_origin<T: DiffCandidate + Clone>(
     active: &PaneSelection<T>,
     other: Option<&PaneSelection<T>>,
@@ -114,7 +118,7 @@ pub fn select_pair_with_origin<T: DiffCandidate + Clone>(
     Ok(pair)
 }
 
-/// ペインの 1 件 = マークがちょうど 1 件ならそれ、0 件ならカーソル。
+/// The one item of a pane = the mark if there is exactly 1 mark, the cursor if 0.
 fn single<T: Clone>(pane: &PaneSelection<T>) -> Option<T> {
     match pane.marked.as_slice() {
         [one] => Some(one.clone()),
@@ -250,7 +254,7 @@ mod tests {
             select_pair(&active, Some(&other), true),
             Err(DiffPairError::KindMismatch)
         );
-        // 2 件マークの経路にも種別検査は掛かる。
+        // The kind check also applies on the route with 2 marks.
         let marked = pane(&[f("a"), Item("d", true)], None);
         assert_eq!(
             select_pair(&marked, None, true),
@@ -268,8 +272,8 @@ mod tests {
         );
     }
 
-    /// 出所は規則と一致する: 2 件マークなら両方アクティブ、そうでなければ左右それぞれの
-    /// ペインから（アクティブが右なら左は反対側のペイン）。
+    /// The source matches the rules: with 2 marks both are active, otherwise each comes from its
+    /// left or right pane (if the active one is on the right, the left is the opposite pane).
     #[test]
     fn origin_follows_the_pane_each_item_came_from() {
         let two = pane(&[f("a"), f("b")], None);
@@ -282,7 +286,8 @@ mod tests {
         assert_eq!((l.item, l.from_active), (f("act"), true));
         assert_eq!((r.item, r.from_active), (f("oth"), false));
 
-        // アクティブが右ペイン。マーク 1 件のアクティブ側は右、カーソルの反対側は左。
+        // The active one is the right pane. The active side with 1 mark is on the right, and the
+        // opposite side with the cursor is on the left.
         let active = pane(&[f("mark")], Some(f("cur")));
         let (l, r) = select_pair_with_origin(&active, Some(&other), false).unwrap();
         assert_eq!((l.item, l.from_active), (f("oth"), false));

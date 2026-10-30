@@ -1,37 +1,39 @@
 use super::{RemoteFamily, VirtualPath, remote_scheme_name};
 use std::path::Path;
 
-/// 表示文字列生成の責務を定義するtrait
+/// A trait that defines the responsibility of producing display strings.
 pub trait VirtualPathDisplay {
-    /// 永続化・シリアライズ用の正規 URL 文字列を返す。
-    /// すべてのバリアントを `scheme://path` 形式で表現する。
-    /// `to_canonical_url()` → `from_string()` の往復で元と同じ `VirtualPath` が復元できる。
+    /// Returns the canonical URL string used for persistence and serialization.
+    /// Every variant is expressed in the `scheme://path` form.
+    /// A round trip `to_canonical_url()` → `from_string()` restores the same `VirtualPath`.
     fn to_canonical_url(&self) -> String;
 
-    /// アドレスバー表示用のパス文字列を返す。
-    /// ローカル/アーカイブ/シェルはネイティブ表記、リモートは人間が読める URL を返す。
+    /// Returns the path string for display in the address bar.
+    /// Local, archive and shell paths use their native notation; remote ones return a
+    /// human-readable URL.
     fn address_bar_path(&self) -> String;
 }
 
-/// パスセグメントをパーセントエンコードする（スペースや `!` など URL/区切りで
-/// 問題になる文字を `%XX` 化する）。
+/// Percent-encodes a path segment (turns characters that are a problem in a URL or as separators,
+/// such as spaces and `!`, into `%XX`).
 ///
-/// URL 型のパス（SFTP / FTP / WebDAV / S3）へ名前を 1 つ継ぎ足す側（#1377 のパス補完）も、
-/// 表示形の書き出しと同じ規則で符号化するためにこれを使う。
+/// The code that appends one name to a URL-type path (SFTP / FTP / WebDAV / S3) — the path
+/// completion of #1377 — also uses this, so that it encodes with the same rule as the writing of
+/// the display form.
 pub fn encode_segment(seg: &str) -> String {
     urlencoding::encode(seg).into_owned()
 }
 
-/// `C:` のようなドライブレター（英字 + `:`）かどうか。
+/// Whether this is a drive letter such as `C:` (a letter + `:`).
 fn is_drive_letter(seg: &str) -> bool {
     let b = seg.as_bytes();
     b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
 }
 
-/// 物理パスを `scheme://` の後ろに置く URL ボディへ変換する。
-/// 各セグメントをパーセントエンコードし、ドライブレターのコロンのみ保持する。
-/// - ドライブパス: `C:\Users\My Docs` → `/C:/Users/My%20Docs`
-/// - UNC パス: `\\server\share\folder` → `server/share/folder`（authority 形式）
+/// Converts a physical path into a URL body to be placed after `scheme://`.
+/// Each segment is percent-encoded, and only the colon of a drive letter is kept.
+/// - Drive path: `C:\Users\My Docs` → `/C:/Users/My%20Docs`
+/// - UNC path: `\\server\share\folder` → `server/share/folder` (authority form)
 fn physical_to_url_body(p: &Path) -> String {
     let s = p.to_string_lossy();
     if let Some(rest) = s.strip_prefix(r"\\") {
@@ -56,9 +58,10 @@ fn physical_to_url_body(p: &Path) -> String {
     }
 }
 
-/// `Archive` の archive_path チェーンを最外物理パスまで辿り、
-/// `(物理パスの URL ボディ, 浅い順に並べた各階層 internal のリスト)` を返す。
-/// 各 internal はセグメント単位でパーセントエンコード済み（`!`→`%21`）。
+/// Follows the archive_path chain of an `Archive` out to the outermost physical path, and returns
+/// `(the URL body of the physical path, the list of the internal of each level, ordered from the
+/// shallowest)`.
+/// Each internal is already percent-encoded per segment (`!` → `%21`).
 fn archive_url_parts(vp: &VirtualPath) -> (String, Vec<String>) {
     match vp {
         VirtualPath::Archive {
@@ -76,7 +79,7 @@ fn archive_url_parts(vp: &VirtualPath) -> (String, Vec<String>) {
             internals.push(internal);
             (body, internals)
         }
-        // archive_path チェーンの末端は必ず Physical。
+        // The end of the archive_path chain is always Physical.
         other => (physical_to_url_body(&other.to_path_buf()), Vec::new()),
     }
 }
@@ -85,9 +88,9 @@ impl VirtualPathDisplay for VirtualPath {
     fn to_canonical_url(&self) -> String {
         match self {
             Self::Physical(p) => {
-                // クラウド疑似ルート（`onedrive-root://` 等）は `file://` 化せず、
-                // そのまま保持して `from_string` で復元できるようにする（履歴の
-                // 永続化・アドレスバー履歴で round-trip させるため）。
+                // A cloud pseudo root (`onedrive-root://` and the like) is not turned into
+                // `file://`; it is kept as it is so that `from_string` can restore it (so that it
+                // round-trips through the persisted history and the address-bar history).
                 let s = p.to_string_lossy();
                 if s.contains("://") {
                     return s.to_string();
@@ -95,8 +98,9 @@ impl VirtualPathDisplay for VirtualPath {
                 format!("file://{}", physical_to_url_body(p))
             }
             Self::Archive { .. } => {
-                // ネストチェーンを最外物理パスまで辿り、各階層の internal を `!/` で連結する。
-                // 例: outer.zip 内 dir/inner.zip 内 foo
+                // Follow the nesting chain out to the outermost physical path, and join the
+                // internal of each level with `!/`.
+                // Example: foo inside dir/inner.zip inside outer.zip
                 //     → archive:///C:/outer.zip!/dir/inner.zip!/foo
                 let (body, internals) = archive_url_parts(self);
                 format!("archive://{}!/{}", body, internals.join("!/"))
@@ -150,8 +154,9 @@ impl VirtualPathDisplay for VirtualPath {
                 user,
                 path,
             } => {
-                // path の各セグメントをパーセントエンコードする（スペース等に備える）。
-                // 先頭の空セグメント（絶対パスの `/`）は空のまま保ち、`/foo/bar` を維持する。
+                // Percent-encode each segment of path (to cope with spaces and the like).
+                // The leading empty segment (the `/` of an absolute path) is kept empty, which
+                // preserves `/foo/bar`.
                 let encoded_path = path
                     .split('/')
                     .map(|seg| {
@@ -163,8 +168,9 @@ impl VirtualPathDisplay for VirtualPath {
                     })
                     .collect::<Vec<_>>()
                     .join("/");
-                // user@ 省略時（ユーザー名を書かない入口。匿名を意味しない）は `@` を出さない。FTP / WebDAV の
-                // canonical、および同バリアントの `address_bar_path` と揃える（#1232）。
+                // When `user@` is omitted (an entry point where the user name is not written; it
+                // does not mean anonymous), no `@` is emitted. This matches the canonical form of
+                // FTP / WebDAV and the `address_bar_path` of the same variant (#1232).
                 if user.is_empty() {
                     format!("sftp://{}:{}{}", host, port, encoded_path)
                 } else {
@@ -178,7 +184,7 @@ impl VirtualPathDisplay for VirtualPath {
                 path,
                 secure,
             } => {
-                // SFTP と同じくセグメントをパーセントエンコードする。scheme は secure で分岐。
+                // Percent-encode the segments as with SFTP. The scheme branches on secure.
                 let encoded_path = path
                     .split('/')
                     .map(|seg| {
@@ -204,8 +210,8 @@ impl VirtualPathDisplay for VirtualPath {
                 path,
                 secure,
             } => {
-                // FTP と同じくセグメントをパーセントエンコードする。scheme は secure で分岐
-                // （HTTPS が `davs`、平文 HTTP が `webdav`）。
+                // Percent-encode the segments as with FTP. The scheme branches on secure
+                // (HTTPS is `davs`, plain HTTP is `webdav`).
                 let encoded_path = path
                     .split('/')
                     .map(|seg| {
@@ -231,9 +237,9 @@ impl VirtualPathDisplay for VirtualPath {
                 path,
                 secure,
             } => {
-                // WebDAV と同じくセグメントをパーセントエンコードする。scheme は secure で
-                // 分岐するが割り当ては逆で、**短い `s3://` が HTTPS**（AWS のツール群での
-                // 綴りに合わせる）、平文 HTTP が `s3http://`。
+                // Percent-encode the segments as with WebDAV. The scheme branches on secure, but
+                // the assignment is the other way around: **the short `s3://` is HTTPS** (to match
+                // the spelling in AWS tooling), and plain HTTP is `s3http://`.
                 let encoded_path = path
                     .split('/')
                     .map(|seg| {
@@ -259,9 +265,10 @@ impl VirtualPathDisplay for VirtualPath {
                 path,
                 secure,
             } => {
-                // WebDAV と同じくセグメントをパーセントエンコードする。scheme は secure で
-                // 分岐し、S3 と同じく**短い `seafile://` が HTTPS**、平文 HTTP が `seafilehttp://`。
-                // user（メールアドレス）の `@` は生のまま書く——parser が最後の `@` で分けるので往復する。
+                // Percent-encode the segments as with WebDAV. The scheme branches on secure, and as
+                // with S3 **the short `seafile://` is HTTPS** and plain HTTP is `seafilehttp://`.
+                // The `@` of the user (an email address) is written raw — the parser splits at the
+                // last `@`, so it round-trips.
                 let encoded_path = path
                     .split('/')
                     .map(|seg| {
@@ -281,10 +288,11 @@ impl VirtualPathDisplay for VirtualPath {
                 }
             }
             Self::Mega { user, path } => {
-                // 正規 URL は `mega://<ログイン名>/<h>/<h>`。ホスト・ポートは無く、authority
-                // 全体がログイン名（`@` は生のまま書く。parser が authority を丸ごとログイン名に
-                // するので往復する）。区間はノードハンドル（base64url）なので符号化しても
-                // 変わらないが、他の接続型と揃えて区間エンコードを通す。
+                // The canonical URL is `mega://<account name>/<h>/<h>`. There is no host or port, and
+                // the whole authority is the account name (`@` is written raw; the parser takes the
+                // whole authority as the account name, so it round-trips). The segments are node
+                // handles (base64url), so encoding does not change them, but they go through the
+                // segment encoding to match the other connection types.
                 let encoded_path = path
                     .split('/')
                     .map(|seg| {
@@ -300,8 +308,9 @@ impl VirtualPathDisplay for VirtualPath {
                 format!("{}://{}{}", scheme, user, encoded_path)
             }
             Self::Wpd { device, path } => {
-                // デバイス名もセグメントとして符号化する（空白・日本語・括弧を含みうる）。
-                // パスは WebDAV / Seafile と同じくセグメントごとにエンコードする。
+                // The device name is also encoded as a segment (it can contain whitespace,
+                // Japanese characters and parentheses).
+                // The path is encoded per segment, as with WebDAV / Seafile.
                 let encoded_path = path
                     .split('/')
                     .map(|seg| {
@@ -316,14 +325,17 @@ impl VirtualPathDisplay for VirtualPath {
                 format!("wpd://{}{}", encode_segment(device), encoded_path)
             }
             Self::Search { base, query } => {
-                // base 自身がクエリを持つ（`?e=xxxx` を保持する SharePoint / OneDrive の
-                // 共有リンク、クエリ付き Dropbox URL、入れ子の search://）と、生の `?` が
-                // クエリ境界と衝突して往復が壊れる（#1026）。その場合だけ base を丸ごと
-                // パーセントエンコードして `base=` キーへ退避し、URL 中の `?` を 1 個に保つ。
-                // base に `?` が無い通常のケースは従来の位置指定形式のままにする（後述）。
+                // If base itself has a query (a SharePoint / OneDrive sharing link that keeps its
+                // `?e=xxxx`, a Dropbox URL with a query, a nested search://), the raw `?` collides
+                // with the query boundary and the round trip breaks (#1026). Only in that case is
+                // the whole base percent-encoded and set aside under the `base=` key, which keeps
+                // the `?` in the URL to exactly one.
+                // The ordinary case, where base has no `?`, keeps the earlier positional form
+                // (see below).
                 let base_url = base.to_canonical_url();
-                // 未指定のフィルターはキーごと省く。条件が term だけなら #482 当時の
-                // URL と一字一句同じになり、保存済みの search:// がそのまま通る。
+                // A filter that is not specified is omitted together with its key. If the only
+                // condition is term, the URL is character for character the same as at the time
+                // of #482, and a saved search:// still goes through as it is.
                 let mut url = if base_url.contains('?') {
                     format!(
                         "search://?base={}&q={}",
@@ -355,9 +367,9 @@ impl VirtualPathDisplay for VirtualPath {
                 if let Some(size) = &query.size {
                     url.push_str(&format!("&size={}", urlencoding::encode(&size.as_value())));
                 }
-                // メタデータ条件（#2572）。
+                // Metadata conditions (#2572).
                 query.metadata.write_query(&mut url);
-                // 属性（#1356）はタグと同じく群ごとに同じキーを繰り返す。
+                // Attributes (#1356) repeat the same key per group, like tags.
                 for group in &query.attributes {
                     let value = group
                         .iter()
@@ -372,12 +384,14 @@ impl VirtualPathDisplay for VirtualPath {
                 if query.empty_folders {
                     url.push_str("&empty=folders");
                 }
-                // タグ（#1319）は群ごとに同じキーを繰り返す。カンマまで含めてエンコードし、
-                // 読む側は復号してから割る（名前に `&` や `=` が入っても境界が壊れない）。
+                // Tags (#1319) repeat the same key per group. The commas are encoded too, and the
+                // reading side decodes before splitting (so a `&` or `=` in a name does not break
+                // the boundary).
                 for group in &query.tags {
                     url.push_str(&format!("&tag={}", urlencoding::encode(&group.join(","))));
                 }
-                // 複数フォルダー基点（#1400）は要素ごとに同じキーを繰り返す（タグと同じ形）。
+                // Multiple folder roots (#1400) repeat the same key per element (the same form as
+                // tags).
                 for root in &query.roots {
                     url.push_str(&format!("&in={}", urlencoding::encode(root)));
                 }
@@ -389,10 +403,11 @@ impl VirtualPathDisplay for VirtualPath {
                 }
                 url
             }
-            // タグ集約（#1318）。id は `t1` 形式の ASCII なのでエンコードは要らないが、
-            // 手編集された `tags.toml` 由来の任意の文字列も id になり得るため通しておく
-            // （`from_string` 側は生の rest をそのまま id にするので、ここでエンコードすると
-            // 往復が壊れる——だから**エンコードしない**のが正しい）。
+            // Tag aggregation (#1318). The id is ASCII of the form `t1`, so no encoding is needed,
+            // but an arbitrary string that comes from a hand-edited `tags.toml` can also be an id,
+            // so it is passed through (the `from_string` side takes the raw rest as the id as it
+            // is, so encoding here would break the round trip — which is why **not encoding** is
+            // correct).
             Self::TagQuery { id } => format!("{}{}", super::TAG_URL_PREFIX, id),
         }
     }
@@ -401,21 +416,22 @@ impl VirtualPathDisplay for VirtualPath {
         match self {
             Self::Physical(p) => {
                 let s = p.to_string_lossy().to_string();
-                // クラウド疑似ルートはフレンドリ名を表示する（生の `onedrive-root://`
-                // をアドレスバーに出さない）。
+                // A cloud pseudo root shows a friendly name (the raw `onedrive-root://` is not put
+                // in the address bar).
                 if s == "onedrive-root://" {
                     return "OneDrive".to_string();
                 }
-                // SharePoint 疑似ルート／サイトノード（#609）も同様にフレンドリ名を表示する。
+                // The SharePoint pseudo root and site node (#609) likewise show a friendly name.
                 if s == "sharepoint-root://" {
                     return "SharePoint".to_string();
                 }
                 if let Some(site_url) = s.strip_prefix("sharepoint-site://") {
                     return site_url.rsplit('/').next().unwrap_or(site_url).to_string();
                 }
-                // セクション疑似ルート（#656 / #657）。presentation 層がローカライズ名で
-                // 上書きするため、ここは英語フォールバックのみ返す。層をまたぐ section_spec
-                // レジストリは domain から参照できないため、対応はここに集約する（#664）。
+                // Section pseudo roots (#656 / #657). The presentation layer overrides them with
+                // the localized name, so only an English fallback is returned here. The
+                // section_spec registry that spans layers cannot be referenced from domain, so the
+                // mapping is gathered here (#664).
                 let section_english = match s.as_str() {
                     "pinned://" => Some("Pinned"),
                     "drives://" => Some("Drives"),
@@ -429,7 +445,7 @@ impl VirtualPathDisplay for VirtualPath {
                 if let Some(name) = section_english {
                     return name.to_string();
                 }
-                // ドライブルート "C:\" (len==3) は末尾 \ を保持する
+                // The drive root "C:\" (len==3) keeps its trailing \
                 if s.len() > 3 && s.ends_with('\\') {
                     s.trim_end_matches('\\').to_string()
                 } else {
@@ -440,7 +456,7 @@ impl VirtualPathDisplay for VirtualPath {
                 archive_path,
                 internal_path,
             } => {
-                // ネストしたアーカイブも再帰的にネイティブ表記で連結する。
+                // A nested archive is likewise joined recursively in the native notation.
                 let archive_str = archive_path.address_bar_path();
                 let internal_str = internal_path.to_string_lossy();
                 if internal_str.is_empty() {
@@ -477,54 +493,64 @@ impl VirtualPathDisplay for VirtualPath {
                     joined
                 }
             }
-            // SharePoint / OneDrive も Dropbox と**同じ関数**で復号する（#1793）。
+            // SharePoint / OneDrive are decoded by the **same function** as Dropbox (#1793).
             //
-            // 以前はここだけ [`url::Url`] で組み直しており、2 つの欠陥を持っていた。
+            // Previously only these were rebuilt with [`url::Url`], and that had 2 defects.
             //
-            // 1. 復号が素通しで、名前の中の `%` / `/` / `?` を裸にしていた。読み手
-            //    （`normalize_https_url_for_input`）はこの 3 文字を構造の区切りとして読むので、
-            //    **表示値を打ち直すと別の場所を指す**（`What%3Fnext` → `next` がクエリ /
-            //    `a%2541b` → `aAb` / `a%2Fb` → 階層が 1 段増える）。`path_segments()` は `%2F`
-            //    でセグメントを割らないが、**割らないだけで復号は裸にする**ので `/` も対象。
-            // 2. `url::Url` で組み直すと**クエリが落ちる**。共有リンク（`/:f:/s/…?e=…`・
-            //    `1drv.ms/f/s!…?e=…`）はトークンをクエリに持つため、表示値の打ち直しで
-            //    トークンごと失われていた。
+            // 1. The decoding passed straight through and exposed a bare `%` / `/` / `?` inside a
+            //    name. The reader (`normalize_https_url_for_input`) reads these 3 characters as
+            //    structural separators, so **retyping the displayed value pointed at a different
+            //    location** (`What%3Fnext` → `next` became the query / `a%2541b` → `aAb` /
+            //    `a%2Fb` → one more level appeared). `path_segments()` does not split a segment
+            //    at `%2F`, but **it only declines to split and still decodes it bare**, so `/` is
+            //    affected too.
+            // 2. Rebuilding with `url::Url` **drops the query**. A sharing link (`/:f:/s/…?e=…`,
+            //    `1drv.ms/f/s!…?e=…`) carries its token in the query, so retyping the displayed
+            //    value lost the token along with it.
             //
-            // ホストの小文字化・`..` の解決・空セグメントの畳み込みという `url::Url` 由来の
-            // 暗黙の書き換えもここで消える。格納値（`from_string` が決める綴り）と表示を
-            // 1 対 1 にするのが目的なので、表示側だけが勝手に整えてはいけない。
+            // The implicit rewrites that come from `url::Url` — lowercasing the host, resolving
+            // `..`, and folding empty segments — also disappear here. The aim is to keep the
+            // stored value (the spelling that `from_string` decides) and the display one to one,
+            // so the display side must not tidy things up on its own.
             Self::SharePoint { url } | Self::OneDrive { url } => {
-                // 共有リンク（`/:f:/s/…`・`1drv.ms/…`）だけは**何も変換せず生のまま出す**
-                // （PR #1797 レビュー P2）。`from_string` はこれらを
-                // `normalize_https_url_for_input` に通さず**貼られた綴りのまま格納する**
-                // （通すと `:f:` が `%3Af%3A` に壊れて共有リンクと判別できなくなる）。
-                // 入力側が恒等写像なのだから、対になる表示側も恒等写像でなければ往復しない
-                // ——3 文字を戻すだけでは足りず、`A%23B` が `A#B` として表示され、打ち直すと
-                // 別の値になる（さらに URL として読み直すと `#` がフラグメント境界になり
-                // `?e=` トークンがクエリでなくなる）。
+                // Only a sharing link (`/:f:/s/…`, `1drv.ms/…`) is **emitted raw, with no
+                // conversion at all** (PR #1797 review P2). `from_string` does not pass these
+                // through `normalize_https_url_for_input` and **stores them with the spelling
+                // that was pasted** (passing them through would break `:f:` into `%3Af%3A`, and
+                // they could no longer be told apart as sharing links). Since the input side is
+                // an identity mapping, the display side that pairs with it must be an identity
+                // mapping too, or the round trip fails — restoring the 3 characters is not
+                // enough: `A%23B` would be displayed as `A#B`, and retyping it gives a different
+                // value (and when it is read again as a URL, the `#` becomes the fragment
+                // boundary and the `?e=` token stops being a query).
                 //
-                // 復号で失うものも無い。共有リンクの末尾は不透明なトークン（`Ec12345`）で、
-                // 人間可読なフォルダー名ではないため、読みやすさの目的がそもそも無い。
-                // 判定は `parent()` / `normalize()` と同じ合流点の述語 1 本（#1796）。
+                // Nothing is lost by decoding either. The end of a sharing link is an opaque
+                // token (`Ec12345`), not a human-readable folder name, so there is no goal of
+                // readability to begin with.
+                // The test is the single predicate at the same merge point as `parent()` /
+                // `normalize()` (#1796).
                 if self.is_opaque_sharing_location() {
                     return url.clone();
                 }
                 super::url_normalizer::decode_https_url_path_for_display(url)
             }
-            // Dropbox も SharePoint / OneDrive と同じく**セグメントを復号して**表示する（#1779）。
-            // 符号化のまま出すと同じ場所の綴りが 2 通りになる——`file_name()` は復号済みの名前を
-            // 返すので、パンくずが `My Work` でアドレスバーだけ `My%20Work` になっていた。
-            // 日本語のフォルダーはほぼ全部が `%E6%…` として出る。
+            // Dropbox, like SharePoint / OneDrive, is displayed with **the segments decoded**
+            // (#1779). Emitting it still encoded makes the spelling of the same location come in
+            // two forms — `file_name()` returns the decoded name, so the breadcrumbs showed
+            // `My Work` while only the address bar showed `My%20Work`.
+            // Almost every Japanese folder comes out as `%E6%…`.
             //
-            // 共有リンク（`…/scl/fo/…?rlkey=…`）だけは SharePoint / OneDrive と同じく
-            // **何も変換せず生のまま出す**（#1806）。`from_string` が貼られた綴りのまま
-            // 格納する以上、対になる表示側も恒等写像でなければ往復しない——復号は
-            // `A%23B` を `A#B` にし、打ち直すと `#` がフラグメント境界になって `rlkey`
-            // ごとクエリでなくなる。判定は `parent()` と同じ合流点の述語 1 本。
+            // Only a sharing link (`…/scl/fo/…?rlkey=…`) is, as with SharePoint / OneDrive,
+            // **emitted raw, with no conversion at all** (#1806). Since `from_string` stores it
+            // with the spelling that was pasted, the display side that pairs with it must be an
+            // identity mapping too, or the round trip fails — decoding turns `A%23B` into `A#B`,
+            // and retyping it makes the `#` the fragment boundary, so `rlkey` stops being a query
+            // along with the rest. The test is the single predicate at the same merge point as
+            // `parent()`.
             Self::Dropbox { url } if self.is_opaque_sharing_location() => url.clone(),
             Self::Dropbox { url } => super::url_normalizer::decode_https_url_path_for_display(url),
-            // SFTP は path が既にデコード済みのため、そのまま人間可読の URL を表示する。
-            // アドレスバーで Enter したとき from_string が同じ VirtualPath を復元する。
+            // For SFTP, path is already decoded, so the human-readable URL is displayed as it is.
+            // When Enter is pressed in the address bar, from_string restores the same VirtualPath.
             Self::Sftp {
                 host,
                 port,
@@ -537,7 +563,8 @@ impl VirtualPathDisplay for VirtualPath {
                     format!("sftp://{}@{}:{}{}", user, host, port, path)
                 }
             }
-            // FTP / FTPS も path はデコード済みのため人間可読の URL をそのまま表示する。
+            // For FTP / FTPS too, path is already decoded, so the human-readable URL is displayed
+            // as it is.
             Self::Ftp {
                 host,
                 port,
@@ -552,7 +579,8 @@ impl VirtualPathDisplay for VirtualPath {
                     format!("{}://{}@{}:{}{}", scheme, user, host, port, path)
                 }
             }
-            // WebDAV も path はデコード済みのため人間可読の URL をそのまま表示する。
+            // For WebDAV too, path is already decoded, so the human-readable URL is displayed as it
+            // is.
             Self::WebDav {
                 host,
                 port,
@@ -567,7 +595,7 @@ impl VirtualPathDisplay for VirtualPath {
                     format!("{}://{}@{}:{}{}", scheme, user, host, port, path)
                 }
             }
-            // S3 も path（`/バケット/キー`）はデコード済みのためそのまま表示する。
+            // For S3 too, path (`/bucket/key`) is already decoded, so it is displayed as it is.
             Self::S3 {
                 host,
                 port,
@@ -582,7 +610,8 @@ impl VirtualPathDisplay for VirtualPath {
                     format!("{}://{}@{}:{}{}", scheme, user, host, port, path)
                 }
             }
-            // Seafile も path（`/repo_id/パス`）はデコード済みのためそのまま表示する。
+            // For Seafile too, path (`/repo_id/path`) is already decoded, so it is displayed as it
+            // is.
             Self::Seafile {
                 host,
                 port,
@@ -597,20 +626,23 @@ impl VirtualPathDisplay for VirtualPath {
                     format!("{}://{}@{}:{}{}", scheme, user, host, port, path)
                 }
             }
-            // MEGA も path（`/<h>/<h>`）はデコード済みのためそのまま表示する。
+            // For MEGA too, path (`/<h>/<h>`) is already decoded, so it is displayed as it is.
             Self::Mega { user, path } => {
                 let scheme = remote_scheme_name(RemoteFamily::Mega, true);
                 format!("{}://{}{}", scheme, user, path)
             }
-            // WPD も path はデコード済みのためそのまま表示する（デバイス名も生のまま）。
+            // For WPD too, path is already decoded, so it is displayed as it is (the device name
+            // is also raw).
             Self::Wpd { device, path } => format!("wpd://{}{}", device, path),
-            // 検索ロケーションは正規 URL をそのまま表示する。アドレスバーで Enter
-            // したとき from_string で復元して同じ検索を再実行できる（round-trip 保証）。
+            // A search location displays its canonical URL as it is. When Enter is pressed in the
+            // address bar, it is restored with from_string and the same search can be run again
+            // (the round trip is guaranteed).
             Self::Search { .. } => self.to_canonical_url(),
-            // タグ集約も同じ扱い（`tag://t1` をそのまま出す）。**タグ名へは置き換えない**——
-            // 名前は改名で変わるので、アドレスバーの表示から `from_string` で戻したときに
-            // 同じ場所へ行けなくなる。名前で見せるのはタブ名（FS の `get_display_name`）と
-            // ツリーのノードで、そちらは復元の経路に載っていない（#1318）。
+            // Tag aggregation is treated the same way (`tag://t1` is emitted as it is). **It is not
+            // replaced with the tag name** — a name changes when the tag is renamed, so a value
+            // taken back from the address-bar display with `from_string` could no longer reach the
+            // same location. What shows the name is the tab name (the FS's `get_display_name`) and
+            // the tree node, and those are not on the restore route (#1318).
             Self::TagQuery { .. } => self.to_canonical_url(),
         }
     }

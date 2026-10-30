@@ -1,47 +1,55 @@
-//! 検索・即時フィルターのメタデータ条件（`width:` `height:` `pages:` `taken:` `title:` `artist:`
-//! `album:`、#2572）。
+//! Metadata conditions for search and the instant filter (`width:` `height:` `pages:` `taken:`
+//! `title:` `artist:` `album:`, #2572).
 //!
-//! 照合の対象は [`MetadataSortValues`]（#1385 の列・#2570 のグループ化と同じ入れ物）で、
-//! このモジュールは**I/O をしない**。値の読み取りは呼び出し側が担う（即時フィルターは全件走査
-//! `MetadataScanJob` の結果、検索は `SearchFileSystem`）。
+//! What is matched is [`MetadataSortValues`] (the same container as the columns of #1385 and the
+//! grouping of #2570), and this module does **no I/O**. Reading the values is the caller's job
+//! (for the instant filter, the result of the full scan `MetadataScanJob`; for search,
+//! `SearchFileSystem`).
 //!
-//! # 文法
+//! # Grammar
 //!
-//! | キー | 値 | 意味 |
+//! | Key | Value | Meaning |
 //! | --- | --- | --- |
-//! | `width:` `height:` `pages:` | `1920` / `>1920` / `>=1920` / `<1920` / `<=1920` / `800..1920`（両端含む） | 画像の幅・高さ・ページ数の u32 比較。下限 > 上限の範囲は読めない値 |
-//! | `taken:` | 期間 `YYYY` / `YYYY-MM` / `YYYY-MM-DD`、その前に `>` `>=` `<` `<=`、または `期間..期間` | 撮影日時の期間 |
-//! | `title:` `artist:` `album:` | 空白を含まない 1 トークン | 大文字小文字を区別しない部分一致（アーティストは複数値を `"; "` で連ねた文字列に対して） |
+//! | `width:` `height:` `pages:` | `1920` / `>1920` / `>=1920` / `<1920` / `<=1920` / `800..1920` (both ends inclusive) | A u32 comparison of the image's width, height or page count. A range with lower bound > upper bound is an unreadable value |
+//! | `taken:` | A period `YYYY` / `YYYY-MM` / `YYYY-MM-DD`, optionally preceded by `>` `>=` `<` `<=`, or `period..period` | The period of the date taken |
+//! | `title:` `artist:` `album:` | One token containing no whitespace | A case-insensitive partial match (for the artist, against the string in which multiple values are joined with `"; "`) |
 //!
-//! 空白は `size:` と同じく前後と演算子・数値の間に許す（URL 側。Omnibar は空白でトークンが割れる）。
-//! 重複したトークンは後勝ち。読めない値は条件なし（`size:` / `before:` と同じ）。
+//! As with `size:`, whitespace is allowed around the value and between the operator and the
+//! number (on the URL side; the Omnibar splits tokens at whitespace).
+//! A duplicated token is last-wins. An unreadable value means no condition (the same as `size:` /
+//! `before:`).
 //!
-//! # `taken:` の期間とタイムゾーン
+//! # Periods of `taken:` and the time zone
 //!
-//! 撮影日時は UTC の時刻点（`System.Photo.DateTaken`）だが、期間は**ローカル時刻**で解く
-//! （`after:` と同じ `local_start_of_day` の解決で、DST で 00:00 が二つあれば earliest）。
-//! 期間は [その期間の開始 00:00, 次の期間の開始 00:00) の半開区間になる。
+//! The date taken is a point in UTC (`System.Photo.DateTaken`), but a period is resolved in
+//! **local time** (with the same `local_start_of_day` resolution as `after:`; if DST makes 00:00
+//! occur twice, the earliest). A period becomes the half-open interval [00:00 at the start of the
+//! period, 00:00 at the start of the next period).
 //!
-//! - 裸 `taken:2024-05` ＝ その期間内
-//! - `>` ＝ 次の期間の開始以降、`>=` ＝ 期間の開始以降
-//! - `<` ＝ 期間の開始より前、`<=` ＝ 次の期間の開始より前
-//! - `a..b` ＝ [a の開始, b の次の期間の開始)。a の開始が b の次の期間の開始以降なら（区間が空になるなら）読めない値。
-//!   `2024-06..2024` は [2024-06-01, 2025-01-01) として読める
+//! - A bare `taken:2024-05` = within that period
+//! - `>` = at or after the start of the next period, `>=` = at or after the start of the period
+//! - `<` = before the start of the period, `<=` = before the start of the next period
+//! - `a..b` = [the start of a, the start of the period after b). If the start of a is at or after
+//!   the start of the period after b (that is, the interval would be empty), it is an unreadable
+//!   value. `2024-06..2024` reads as [2024-06-01, 2025-01-01)
 //!
-//! 粒度は往復のために保持する（`2024-05` は `2024-05` のまま書き戻す）。月は 01-12、日は実在日のみ。
-//! 年は 1900-9999（`SystemTime` に載せられる範囲に収める）。
+//! The granularity is kept so that a value round-trips (`2024-05` is written back as `2024-05`).
+//! The month is 01-12 and the day must be a real day. The year is 1900-9999 (kept within the
+//! range that fits in a `SystemTime`).
 //!
-//! # 値なしは不一致
+//! # No value means no match
 //!
-//! 条件を満たすと確認できない項目は除外する（`after:` と同じ倒し方）。**値の有無はフィールド単位**
-//! ——タイトルだけを持つ MP3 は `width:` の条件に不一致。複数条件は AND。
+//! An item that cannot be confirmed to satisfy a condition is excluded (the same way `after:`
+//! falls). **Whether a value exists is decided per field** — an MP3 that has only a title does
+//! not match a `width:` condition. Multiple conditions are ANDed.
 //!
-//! # キーを足すとき
+//! # When adding a key
 //!
-//! Omnibar パーサー・`unreadable_condition_tokens`・`to_omnibar_text`・`search://` の読み書きは
-//! [`MetadataConditions::apply_token`] / [`MetadataConditions::unreadable`] /
-//! [`MetadataConditions::write_tokens`] / [`MetadataConditions::write_query`] に 1 行で委ねている。
-//! 新しいキーはこのファイルだけに足せばよい。
+//! The Omnibar parser, `unreadable_condition_tokens`, `to_omnibar_text` and the reading and
+//! writing of `search://` delegate to [`MetadataConditions::apply_token`] /
+//! [`MetadataConditions::unreadable`] / [`MetadataConditions::write_tokens`] /
+//! [`MetadataConditions::write_query`] in one line each. A new key only needs to be added in
+//! this file.
 
 use super::search_query::local_start_of_day;
 use crate::domain::item_metadata::{MetadataField, MetadataSortValues};
@@ -56,29 +64,29 @@ const KEY_TITLE: &str = "title";
 const KEY_ARTIST: &str = "artist";
 const KEY_ALBUM: &str = "album";
 
-/// 年の下限・上限。`SystemTime`（Windows は 1601 年起点）へローカル時刻の差を含めて載せても
-/// あふれない範囲。
+/// The lower and upper bounds of the year. A range that does not overflow when placed in a
+/// `SystemTime` (Windows counts from the year 1601), local-time offsets included.
 const YEAR_MIN: i32 = 1900;
 const YEAR_MAX: i32 = 9999;
 
-/// 件数・寸法の比較条件（`width:` `height:` `pages:`）。
+/// A comparison condition on a count or dimension (`width:` `height:` `pages:`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CountFilter {
-    /// 裸の値。その値ちょうど。
+    /// A bare value. Exactly that value.
     Exact(u32),
-    /// `>`。
+    /// `>`.
     Greater(u32),
-    /// `>=`。
+    /// `>=`.
     AtLeast(u32),
-    /// `<`。
+    /// `<`.
     Less(u32),
-    /// `<=`。
+    /// `<=`.
     AtMost(u32),
-    /// `a..b`（両端含む）。
+    /// `a..b` (both ends inclusive).
     Between(u32, u32),
 }
 
-/// 10 進数字だけの u32。符号・小数・単位は読めない値。
+/// A u32 made only of decimal digits. A sign, a fraction or a unit is an unreadable value.
 fn parse_count(s: &str) -> Option<u32> {
     let s = s.trim();
     if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
@@ -88,7 +96,7 @@ fn parse_count(s: &str) -> Option<u32> {
 }
 
 impl CountFilter {
-    /// 値を解釈する。読めなければ `None`（条件なし）。
+    /// Interprets a value. `None` (no condition) if it cannot be read.
     pub fn parse(value: &str) -> Option<Self> {
         let v = value.trim();
         if let Some(rest) = v.strip_prefix(">=") {
@@ -111,7 +119,7 @@ impl CountFilter {
         parse_count(v).map(Self::Exact)
     }
 
-    /// URL / Omnibar での表記。[`Self::parse`] で元の値へ戻る。
+    /// The notation in the URL / Omnibar. [`Self::parse`] turns it back into the original value.
     pub fn as_value(&self) -> String {
         match self {
             Self::Exact(n) => n.to_string(),
@@ -123,7 +131,7 @@ impl CountFilter {
         }
     }
 
-    /// `n` がこの条件を満たすか。
+    /// Whether `n` satisfies this condition.
     pub fn matches(&self, n: u32) -> bool {
         match self {
             Self::Exact(x) => n == *x,
@@ -136,7 +144,7 @@ impl CountFilter {
     }
 }
 
-/// `taken:` の期間。粒度（年・月・日）を保持する。
+/// A period of `taken:`. It keeps the granularity (year, month, day).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TakenPeriod {
     year: i32,
@@ -145,7 +153,7 @@ pub struct TakenPeriod {
 }
 
 impl TakenPeriod {
-    /// `YYYY` / `YYYY-MM` / `YYYY-MM-DD`（各桁は固定幅）。
+    /// `YYYY` / `YYYY-MM` / `YYYY-MM-DD` (each part has a fixed width).
     fn parse(s: &str) -> Option<Self> {
         let s = s.trim();
         let mut parts = s.split('-');
@@ -176,7 +184,7 @@ impl TakenPeriod {
             Some(_) => return None,
         };
         let period = Self { year, month, day };
-        // 日は実在日だけ（2024-02-30 は読めない）。
+        // Only real days (2024-02-30 is unreadable).
         period.start_date()?;
         Some(period)
     }
@@ -189,12 +197,12 @@ impl TakenPeriod {
         }
     }
 
-    /// 期間の最初の日。
+    /// The first day of the period.
     fn start_date(&self) -> Option<NaiveDate> {
         NaiveDate::from_ymd_opt(self.year, self.month.unwrap_or(1), self.day.unwrap_or(1))
     }
 
-    /// 次の期間の最初の日。
+    /// The first day of the next period.
     fn next_start_date(&self) -> Option<NaiveDate> {
         let start = self.start_date()?;
         match (self.month, self.day) {
@@ -211,25 +219,25 @@ impl TakenPeriod {
     }
 }
 
-/// `taken:` の条件。演算子の形は [`CountFilter`] と同じ。
+/// A `taken:` condition. The forms of the operators are the same as [`CountFilter`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TakenFilter {
-    /// 裸。その期間内。
+    /// Bare. Within that period.
     Exact(TakenPeriod),
-    /// `>`。次の期間の開始以降。
+    /// `>`. At or after the start of the next period.
     Greater(TakenPeriod),
-    /// `>=`。期間の開始以降。
+    /// `>=`. At or after the start of the period.
     AtLeast(TakenPeriod),
-    /// `<`。期間の開始より前。
+    /// `<`. Before the start of the period.
     Less(TakenPeriod),
-    /// `<=`。次の期間の開始より前。
+    /// `<=`. Before the start of the next period.
     AtMost(TakenPeriod),
-    /// `a..b`。a の開始から b の期間の終わりまで。
+    /// `a..b`. From the start of a to the end of the period b.
     Between(TakenPeriod, TakenPeriod),
 }
 
 impl TakenFilter {
-    /// 値を解釈する。読めなければ `None`（条件なし）。
+    /// Interprets a value. `None` (no condition) if it cannot be read.
     pub fn parse(value: &str) -> Option<Self> {
         let v = value.trim();
         if let Some(rest) = v.strip_prefix(">=") {
@@ -252,7 +260,8 @@ impl TakenFilter {
         TakenPeriod::parse(v).map(Self::Exact)
     }
 
-    /// URL / Omnibar での表記。[`Self::parse`] で元の値（粒度ごと）へ戻る。
+    /// The notation in the URL / Omnibar. [`Self::parse`] turns it back into the original value
+    /// (granularity included).
     pub fn as_value(&self) -> String {
         match self {
             Self::Exact(p) => p.as_value(),
@@ -264,8 +273,8 @@ impl TakenFilter {
         }
     }
 
-    /// 半開区間 [下端, 上端) へ解決する（`None` の端は無限）。ローカル時刻の 00:00 が解決できない
-    /// （存在しない）ときは全体が `None`。
+    /// Resolves to a half-open interval [lower, upper) (an end that is `None` is unbounded). If
+    /// 00:00 in local time cannot be resolved (it does not exist), the whole result is `None`.
     fn resolve(&self) -> Option<TakenRange> {
         let start = |p: &TakenPeriod| local_start_of_day(p.start_date()?);
         let next = |p: &TakenPeriod| local_start_of_day(p.next_start_date()?);
@@ -280,7 +289,7 @@ impl TakenFilter {
     }
 }
 
-/// 解決済みの半開区間。
+/// A resolved half-open interval.
 #[derive(Debug, Clone, Copy)]
 struct TakenRange {
     lo: Option<SystemTime>,
@@ -297,7 +306,7 @@ impl TakenRange {
     }
 }
 
-/// メタデータ条件の集合。`SearchQuery::metadata`。
+/// The set of metadata conditions. `SearchQuery::metadata`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct MetadataConditions {
     pub width: Option<CountFilter>,
@@ -309,20 +318,23 @@ pub struct MetadataConditions {
     pub album: Option<String>,
 }
 
-/// テキスト条件の値。前後の空白は落とし、空（空白のみを含む）は条件なし。URL 側は空白を含みうる
-/// （`title=%20foo`）が、Omnibar は空白でトークンが割れるので `foo` と同じ条件にそろえる。
+/// The value of a text condition. Surrounding whitespace is dropped, and an empty value (one
+/// that holds only whitespace included) means no condition. The URL side can contain whitespace
+/// (`title=%20foo`), but the Omnibar splits tokens at whitespace, so it is made the same
+/// condition as `foo`.
 fn text_value(value: &str) -> Option<String> {
     let v = value.trim();
     (!v.is_empty()).then(|| v.to_string())
 }
 
 impl MetadataConditions {
-    /// 条件が 1 つも無いか。
+    /// Whether there is no condition at all.
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
     }
 
-    /// 条件があるキー名（`width` `height` `pages` `taken` `title` `artist` `album` の順）。
+    /// The names of the keys that have a condition (in the order `width` `height` `pages` `taken`
+    /// `title` `artist` `album`).
     pub fn present_keys(&self) -> Vec<&'static str> {
         [
             (KEY_WIDTH, self.width.is_some()),
@@ -338,9 +350,10 @@ impl MetadataConditions {
         .collect()
     }
 
-    /// 既知キー（小文字）なら値を解釈して条件へ入れ、`true`（消費した）を返す。読めない値は
-    /// 条件なしになる（後勝ちなので、前の条件も消える）。未知キーは `false`。
-    /// Omnibar のトークンと `search://` のクエリで共用する（キー名が同一）。
+    /// If the key is a known one (lowercase), interprets the value, stores it as the condition,
+    /// and returns `true` (consumed). An unreadable value means no condition (it is last-wins, so
+    /// an earlier condition is cleared too). An unknown key gives `false`.
+    /// Shared by Omnibar tokens and `search://` queries (the key names are identical).
     pub fn apply_token(&mut self, key_lower: &str, value: &str) -> bool {
         match key_lower {
             KEY_WIDTH => self.width = CountFilter::parse(value),
@@ -355,7 +368,8 @@ impl MetadataConditions {
         true
     }
 
-    /// 既知キー（小文字）なら、その値が読めないか（`Some(true)` = 読めない）。未知キーは `None`。
+    /// If the key is a known one (lowercase), whether its value is unreadable (`Some(true)` =
+    /// unreadable). An unknown key gives `None`.
     pub fn unreadable(key_lower: &str, value: &str) -> Option<bool> {
         Some(match key_lower {
             KEY_WIDTH | KEY_HEIGHT | KEY_PAGES => CountFilter::parse(value).is_none(),
@@ -365,7 +379,8 @@ impl MetadataConditions {
         })
     }
 
-    /// 各条件の（キー, 書き戻す値）。キーの順は [`Self::present_keys`] と同じ。
+    /// The (key, value to write back) of each condition. The order of the keys is the same as
+    /// [`Self::present_keys`].
     fn entries(&self) -> Vec<(&'static str, String)> {
         let mut out = Vec::new();
         if let Some(f) = &self.width {
@@ -392,28 +407,31 @@ impl MetadataConditions {
         out
     }
 
-    /// Omnibar のトークン（`width:>1920`）を `parts` へ足す。
+    /// Appends the Omnibar tokens (`width:>1920`) to `parts`.
     pub fn write_tokens(&self, parts: &mut Vec<String>) {
         for (key, value) in self.entries() {
             parts.push(format!("{key}:{value}"));
         }
     }
 
-    /// `search://` のクエリ（`&width=%3E1920`）を `url` へ足す。値は `urlencoding::encode`。
+    /// Appends the `search://` query (`&width=%3E1920`) to `url`. Values go through
+    /// `urlencoding::encode`.
     pub fn write_query(&self, url: &mut String) {
         for (key, value) in self.entries() {
             url.push_str(&format!("&{key}={}", urlencoding::encode(&value)));
         }
     }
 
-    /// 走査用の照合器。期間の解決・テキストの小文字化は 1 回だけ行う。
+    /// The matcher for scanning. Resolving the period and lowercasing the text are done only
+    /// once.
     pub fn matcher(&self) -> MetadataMatcher {
         let lower = |t: &Option<String>| t.as_ref().map(|s| s.to_lowercase());
         MetadataMatcher {
             width: self.width,
             height: self.height,
             pages: self.pages,
-            // 期間を解決できないときは「満たすと確認できない」ので全項目を除外する。
+            // When the period cannot be resolved, nothing "can be confirmed to satisfy" it, so
+            // every item is excluded.
             taken: self.taken.as_ref().map(TakenFilter::resolve),
             title: lower(&self.title),
             artist: lower(&self.artist),
@@ -422,13 +440,14 @@ impl MetadataConditions {
     }
 }
 
-/// 前処理済みのメタデータ照合器（[`MetadataConditions::matcher`]）。
+/// A preprocessed metadata matcher ([`MetadataConditions::matcher`]).
 #[derive(Debug, Clone)]
 pub struct MetadataMatcher {
     width: Option<CountFilter>,
     height: Option<CountFilter>,
     pages: Option<CountFilter>,
-    /// 外側 `Some` = 条件あり、内側 `None` = 期間を解決できず常に不一致。
+    /// Outer `Some` = there is a condition; inner `None` = the period could not be resolved, so
+    /// it never matches.
     taken: Option<Option<TakenRange>>,
     title: Option<String>,
     artist: Option<String>,
@@ -436,7 +455,7 @@ pub struct MetadataMatcher {
 }
 
 impl MetadataMatcher {
-    /// 全条件（AND）を満たすか。値の無いフィールドは不一致。
+    /// Whether all conditions (ANDed) are satisfied. A field with no value does not match.
     pub fn matches(&self, values: &MetadataSortValues) -> bool {
         let meta = &values.meta;
         let count_ok = |filter: &Option<CountFilter>, value: Option<u32>| match filter {
@@ -612,7 +631,7 @@ mod tests {
                 Some(ok)
             );
         }
-        // 日付なしは不一致。
+        // No date means no match.
         assert!(!taken_matcher("2024").matches(&values(ItemMetadata::default())));
     }
 
@@ -629,7 +648,7 @@ mod tests {
         let mut c = MetadataConditions::default();
         assert!(c.apply_token(KEY_TITLE, "ALPHA"));
         assert!(c.matcher().matches(&title_only));
-        // 複数条件は AND。
+        // Multiple conditions are ANDed.
         assert!(c.apply_token(KEY_PAGES, "1"));
         assert!(!c.matcher().matches(&title_only));
 

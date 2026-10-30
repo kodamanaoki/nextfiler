@@ -1,49 +1,60 @@
-//! 転送（コピー / 移動）後のアクセス権（ACL）の扱い（#1583）。
+//! How access rights (ACLs) are handled after a transfer (copy / move) (#1583).
 //!
-//! NextFiler の既定は Windows の既定そのままで、セキュリティ記述子には触らない（#1476 で
-//! 実測し `local_filesystem/acl_tests.rs` に固定してある）。その既定は**両方向に事故を持つ**——
-//! コピーは継承の遮断が外れて私的フォルダーが公開され、同一ボリュームの移動は明示 ACE と遮断が
-//! そのまま運ばれて共有側の権限が付いてこない。ここはその 2 つを利用者が選んで打ち消せるように
-//! するための、**設定値と FS への指示の型**だけを持つ。実際に DACL を書くのは FS の実装
-//! （[`WritableFileSystem::adjust_transfer_acl`]）で、アクセス権を持たない FS は何もしない。
+//! NextFiler's default is the Windows default as is, and it does not touch the security descriptor
+//! (measured in #1476 and pinned in `local_filesystem/acl_tests.rs`). That default **goes wrong in
+//! both directions** — a copy loses the inheritance block, so a private folder becomes public, and
+//! a move within the same volume carries the explicit ACEs and the block over unchanged, so the
+//! permissions of the shared side do not apply. This module holds only **the setting values and the
+//! types of the instructions to the FS** that let the user choose to cancel those two. The FS
+//! implementation ([`WritableFileSystem::adjust_transfer_acl`]) is what actually writes the DACL; a
+//! FS without access rights does nothing.
 //!
 //! [`WritableFileSystem::adjust_transfer_acl`]:
 //!     crate::domain::file_system::WritableFileSystem::adjust_transfer_acl
 
 use std::path::PathBuf;
 
-/// `[file_operations] copy_acl` の綴り。宛先の継承だけを付ける＝Windows の既定（現行挙動）。
+/// The spelling of `[file_operations] copy_acl`. Applies only the destination's inheritance = the
+/// Windows default (current behavior).
 pub const COPY_ACL_INHERIT: &str = "inherit";
-/// `[file_operations] copy_acl` の綴り。コピー元の明示 ACE と遮断を持ち込む。
+/// The spelling of `[file_operations] copy_acl`. Brings over the source's explicit ACEs and the
+/// block.
 pub const COPY_ACL_PRESERVE: &str = "preserve";
-/// `[file_operations] move_acl` の綴り。運ばれてきた明示 ACE と遮断を保つ＝Windows の既定（現行挙動）。
+/// The spelling of `[file_operations] move_acl`. Keeps the explicit ACEs and the block that were
+/// carried over = the Windows default (current behavior).
 pub const MOVE_ACL_KEEP: &str = "keep";
-/// `[file_operations] move_acl` の綴り。遮断を解除し明示 ACE を落として移動先の継承へ揃える。
+/// The spelling of `[file_operations] move_acl`. Lifts the block, drops the explicit ACEs and
+/// aligns with the inheritance of the move destination.
 pub const MOVE_ACL_REINHERIT: &str = "reinherit";
 
-/// 転送後に宛先のアクセス権へ加える調整（#1583）。
+/// The adjustment applied to the destination's access rights after a transfer (#1583).
 ///
-/// 前向きの 2 つ（[`PreserveFromSource`](Self::PreserveFromSource) /
-/// [`ReinheritAtDest`](Self::ReinheritAtDest)）はそれぞれコピー / 移動の設定から決まり、
-/// [`Restore`](Self::Restore) は**移動の Undo だけ**が使う——移動は同じオブジェクトを付け替える
-/// 操作なので、調整した権限は逆操作で戻ってこない。前向きのときに取ったスナップショットを
-/// 戻し転送のジョブへ載せ、同じ 1 本の経路で書き戻す（調整のための別経路を作らない）。
+/// The two forward ones ([`PreserveFromSource`](Self::PreserveFromSource) /
+/// [`ReinheritAtDest`](Self::ReinheritAtDest)) are decided by the copy / move settings
+/// respectively, and [`Restore`](Self::Restore) is used by **the Undo of a move only** — a move
+/// re-parents the same object, so the adjusted permissions do not come back through the reverse
+/// operation. The snapshot taken during the forward operation is put on the job of the
+/// transfer-back and written back through the same single route (no separate route is created for
+/// the adjustment).
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub enum AclAction {
-    /// 何もしない＝OS の既定のまま。設定が既定値のときと、アクセス権を持たない FS のときの値。
+    /// Do nothing = leave the OS default as is. The value when the setting has its default value
+    /// and when the FS has no access rights.
     #[default]
     SystemDefault,
-    /// コピー元の明示（非継承）ACE と継承の遮断を、コピー先へ持ち込む。
+    /// Bring the source's explicit (non-inherited) ACEs and the inheritance block over to the copy.
     PreserveFromSource,
-    /// 継承の遮断を解除し、明示（非継承）ACE を落として移動先の継承へ揃える。
+    /// Lift the inheritance block, drop the explicit (non-inherited) ACEs and align with the
+    /// inheritance of the move destination.
     ReinheritAtDest,
-    /// 記録しておいたアクセス権を書き戻す（移動の Undo）。
+    /// Write back the access rights that were recorded (the Undo of a move).
     Restore(Vec<AclSnapshot>),
 }
 
 impl AclAction {
-    /// 何もしないか。**空の [`Restore`](Self::Restore) もここに入る**——調整した項目が 1 件も
-    /// 無かった移動を戻すときに、書き戻す材料が空のまま FS を呼ぶ意味はない。
+    /// Whether this does nothing. **An empty [`Restore`](Self::Restore) also falls here** — when
+    /// undoing a move that had no adjusted item at all, there is no point in calling the FS with
+    /// empty material to write back.
     pub fn is_noop(&self) -> bool {
         match self {
             Self::SystemDefault => true,
@@ -53,43 +64,49 @@ impl AclAction {
     }
 }
 
-/// 調整する前のアクセス権のスナップショット（#1583）。
+/// A snapshot of the access rights before the adjustment (#1583).
 ///
-/// [`acl`](Self::acl) は **FS だけが解釈する不透明な値**で、ローカル FS では「継承していない
-/// ACE だけを集めた DACL」の生バイト列が入る。継承 ACE を含めないのは、書き戻す先で親から
-/// 降ってくるぶんを二重に持たせないため——含めると、戻した先で継承 ACE が明示 ACE に化けて
-/// 親の権限変更が届かなくなる。
+/// [`acl`](Self::acl) is **an opaque value that only the FS interprets**; on the local FS it holds
+/// the raw bytes of "a DACL that gathers only the non-inherited ACEs". Inherited ACEs are left out
+/// so that the part that comes down from the parent at the write-back target is not held twice —
+/// if they were included, the inherited ACEs would turn into explicit ACEs at the restored location
+/// and permission changes of the parent would no longer reach it.
 ///
-/// `u8` ではなく `u32` の列なのは、Win32 の `ACL` が DWORD 境界に置かれている必要があるため
-/// （`Vec<u8>` の確保はバイト境界しか約束しない）。ACL 全体も個々の ACE も 4 の倍数の大きさを
-/// 持つので、端数は出ない。
+/// It is a sequence of `u32` rather than `u8` because the Win32 `ACL` must be placed on a DWORD
+/// boundary (an allocation of `Vec<u8>` promises only byte alignment). The whole ACL and each ACE
+/// have a size that is a multiple of 4, so no remainder arises.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AclSnapshot {
-    /// 書き戻す先のパス。前向きの転送では**出所**（＝移動を戻したときに項目が着地する場所）。
+    /// The path to write back to. In a forward transfer it is the **source** (= the place where the
+    /// item lands when the move is undone).
     pub path: PathBuf,
-    /// 継承していない ACE だけの DACL。空（`AceCount == 0`）でも「明示 ACE が 1 つも無かった」
-    /// という情報なので、省略せずに持つ。
+    /// A DACL of the non-inherited ACEs only. Even when it is empty (`AceCount == 0`) it is kept
+    /// rather than omitted, because it carries the information that "there was no explicit ACE at
+    /// all".
     pub acl: Vec<u32>,
-    /// スナップショットを取った時点で継承を遮断していたか（`SE_DACL_PROTECTED`）。
+    /// Whether inheritance was blocked when the snapshot was taken (`SE_DACL_PROTECTED`).
     pub protected: bool,
 }
 
-/// コピー / 複製先のアクセス権の選択肢（`[file_operations] copy_acl`）。
+/// The choices for the access rights of a copy / duplicate destination (`[file_operations]
+/// copy_acl`).
 ///
-/// 綴り・表示・調整内容を**この 1 つの型から導く**。設定ダイアログのコンボは並び順ではなく
-/// この型で分岐し、保存値は [`as_config_str`](Self::as_config_str) が書く——並び順と綴りを
-/// 別々に持つと、選択肢を 1 つ挟んだ瞬間に別の設定が保存される（#1344 / #1374 と同じ形）。
+/// The spelling, the display and the adjustment are **all derived from this one type**. The combo
+/// in the settings dialog branches on this type rather than on the order, and the saved value is
+/// written by [`as_config_str`](Self::as_config_str) — if the order and the spelling were held
+/// separately, inserting one choice would save a different setting (the same shape as #1344 /
+/// #1374).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum CopyAclChoice {
-    /// コピー先フォルダーからの継承だけ＝Windows の既定（現行挙動）。
+    /// Only inherit from the copy destination folder = the Windows default (current behavior).
     #[default]
     Inherit,
-    /// コピー元の明示 ACE と継承の遮断を持ち込む。
+    /// Bring over the source's explicit ACEs and the inheritance block.
     Preserve,
 }
 
 impl CopyAclChoice {
-    /// 設定ファイルへ書く綴り。
+    /// The spelling written to the config file.
     pub fn as_config_str(self) -> &'static str {
         match self {
             Self::Inherit => COPY_ACL_INHERIT,
@@ -97,9 +114,9 @@ impl CopyAclChoice {
         }
     }
 
-    /// 設定ファイルの値から解く。未設定と**未知の綴りは既定へ倒す**（#1421 と同じ規約）。
-    /// 設定ファイルは手書きできるので、打ち間違いが「知らないうちに権限を書き換える」側へ
-    /// 倒れてはいけない。
+    /// Parses the value of the config file. An unset value and **an unknown spelling fall back to
+    /// the default** (the same convention as #1421). The config file can be written by hand, so a
+    /// typo must not fall to the side of "rewriting permissions without the user knowing".
     pub fn from_config_str(value: Option<&str>) -> Self {
         match value {
             Some(COPY_ACL_PRESERVE) => Self::Preserve,
@@ -107,7 +124,7 @@ impl CopyAclChoice {
         }
     }
 
-    /// 転送後に加える調整。
+    /// The adjustment applied after the transfer.
     pub fn action(self) -> AclAction {
         match self {
             Self::Inherit => AclAction::SystemDefault,
@@ -116,18 +133,21 @@ impl CopyAclChoice {
     }
 }
 
-/// 移動先のアクセス権の選択肢（`[file_operations] move_acl`）。規約は [`CopyAclChoice`] と同じ。
+/// The choices for the access rights of a move destination (`[file_operations] move_acl`). The
+/// convention is the same as [`CopyAclChoice`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum MoveAclChoice {
-    /// 運ばれてきた明示 ACE と遮断をそのまま＝Windows の既定（現行挙動）。
+    /// Keep the explicit ACEs and the block that were carried over as they are = the Windows default
+    /// (current behavior).
     #[default]
     Keep,
-    /// 遮断を解除し、明示 ACE を落として移動先の継承へ揃える。
+    /// Lift the block, drop the explicit ACEs and align with the inheritance of the move
+    /// destination.
     Reinherit,
 }
 
 impl MoveAclChoice {
-    /// 設定ファイルへ書く綴り。
+    /// The spelling written to the config file.
     pub fn as_config_str(self) -> &'static str {
         match self {
             Self::Keep => MOVE_ACL_KEEP,
@@ -135,7 +155,8 @@ impl MoveAclChoice {
         }
     }
 
-    /// 設定ファイルの値から解く。規約は [`CopyAclChoice::from_config_str`] と同じ。
+    /// Parses the value of the config file. The convention is the same as
+    /// [`CopyAclChoice::from_config_str`].
     pub fn from_config_str(value: Option<&str>) -> Self {
         match value {
             Some(MOVE_ACL_REINHERIT) => Self::Reinherit,
@@ -143,7 +164,7 @@ impl MoveAclChoice {
         }
     }
 
-    /// 転送後に加える調整。
+    /// The adjustment applied after the transfer.
     pub fn action(self) -> AclAction {
         match self {
             Self::Keep => AclAction::SystemDefault,
@@ -152,12 +173,12 @@ impl MoveAclChoice {
     }
 }
 
-/// `[file_operations] copy_acl` の値を [`AclAction`] へ解く。
+/// Parses the value of `[file_operations] copy_acl` into an [`AclAction`].
 pub fn copy_acl_action(value: Option<&str>) -> AclAction {
     CopyAclChoice::from_config_str(value).action()
 }
 
-/// `[file_operations] move_acl` の値を [`AclAction`] へ解く。
+/// Parses the value of `[file_operations] move_acl` into an [`AclAction`].
 pub fn move_acl_action(value: Option<&str>) -> AclAction {
     MoveAclChoice::from_config_str(value).action()
 }
@@ -176,7 +197,8 @@ mod tests {
             copy_acl_action(Some(COPY_ACL_INHERIT)),
             AclAction::SystemDefault
         );
-        // 未設定・未知の綴り・大文字違いはすべて既定（現行挙動）へ倒す。
+        // An unset value, an unknown spelling and a difference in case all fall back to the default
+        // (current behavior).
         assert_eq!(copy_acl_action(None), AclAction::SystemDefault);
         assert_eq!(copy_acl_action(Some("Preserve")), AclAction::SystemDefault);
         assert_eq!(copy_acl_action(Some("reinherit")), AclAction::SystemDefault);
@@ -213,8 +235,9 @@ mod tests {
         assert!(!AclAction::ReinheritAtDest.is_noop());
     }
 
-    /// 選択肢の型と設定の綴りが 1 対 1 で往復する。**綴りを型と別に持つと、選択肢を挟んだ
-    /// 瞬間に別の設定が保存される**（#1344 と同じ形）。
+    /// The type of the choices and the spelling of the setting round-trip one to one. **If the
+    /// spelling is held separately from the type, inserting a choice saves a different setting**
+    /// (the same shape as #1344).
     #[test]
     fn choices_round_trip_through_the_config_spelling() {
         for choice in [CopyAclChoice::Inherit, CopyAclChoice::Preserve] {
@@ -229,7 +252,7 @@ mod tests {
                 choice
             );
         }
-        // 既定は現行挙動（何もしない）側。
+        // The default is on the side of the current behavior (do nothing).
         assert_eq!(CopyAclChoice::default(), CopyAclChoice::Inherit);
         assert_eq!(MoveAclChoice::default(), MoveAclChoice::Keep);
         assert!(CopyAclChoice::default().action().is_noop());

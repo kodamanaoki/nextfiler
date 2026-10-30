@@ -1,17 +1,19 @@
-//! Office URI スキーム（`ms-excel:` / `ms-word:` / `ms-powerpoint:`）の組み立て（#857）。
+//! Building Office URI schemes (`ms-excel:` / `ms-word:` / `ms-powerpoint:`) (#857).
 //!
-//! SharePoint / OneDrive 上の Office ファイルを、ブラウザー経由ではなく**デスクトップ Office で
-//! 直接開いて編集・保存**するための URI を作る。認証・保存同期は Office クライアント側が
-//! 担うため、NextFiler のトークンは渡さない（渡せない）。
+//! Makes a URI for **opening an Office file on SharePoint / OneDrive directly in desktop Office to
+//! edit and save it**, instead of going through the browser. Authentication and save sync are
+//! handled by the Office client, so NextFiler's token is not passed (and cannot be).
 //!
-//! 形式は `ms-<app>:ofe|u|<web_url>`。`ofe` は "open for edit"（読み取り専用で開く `ofv` は
-//! 使わない。編集できることが本機能の目的のため）。`web_url` は Graph の `webUrl` を
-//! **そのまま**連結する（既にパーセントエンコード済みで、二重エンコードすると開けない）。
+//! The format is `ms-<app>:ofe|u|<web_url>`. `ofe` is "open for edit" (`ofv`, which opens
+//! read-only, is not used, because being able to edit is the purpose of this feature). `web_url`
+//! concatenates Graph's `webUrl` **as is** (it is already percent-encoded, and double-encoding
+//! would make it fail to open).
 
-/// 拡張子 → Office URI スキーム名の対応表。
+/// The table from extension to Office URI scheme name.
 ///
-/// 拡張子は小文字・ドットなしで並べる（判定側で小文字化する）。ここに無い拡張子は
-/// Office 対象外として `None` になり、呼び出し側はブラウザー表示などへフォールバックする。
+/// Extensions are listed in lowercase without the dot (the checking side lowercases). An extension
+/// not here is out of scope for Office and yields `None`, and the caller falls back to showing it
+/// in the browser and so on.
 const SCHEME_BY_EXTENSION: &[(&str, &str)] = &[
     // Excel
     ("xls", "ms-excel"),
@@ -34,8 +36,8 @@ const SCHEME_BY_EXTENSION: &[(&str, &str)] = &[
     ("ppsx", "ms-powerpoint"),
 ];
 
-/// ファイル名の拡張子に対応する Office URI スキーム名（`ms-excel` 等）を返す。
-/// Office 対象外の拡張子・拡張子なしは `None`。
+/// Returns the Office URI scheme name (`ms-excel` and so on) that corresponds to the extension of
+/// the file name. `None` for an extension out of scope for Office, or no extension.
 fn scheme_for(file_name: &str) -> Option<&'static str> {
     let ext = file_name.rsplit_once('.')?.1.to_ascii_lowercase();
     SCHEME_BY_EXTENSION
@@ -44,27 +46,28 @@ fn scheme_for(file_name: &str) -> Option<&'static str> {
         .map(|(_, scheme)| *scheme)
 }
 
-/// `file_name` がデスクトップ Office で開ける拡張子か（#858）。
+/// Whether `file_name` has an extension that desktop Office can open (#858).
 ///
-/// URL を用意する**前**に呼ぶための軽い判定。直リンクの取得に API 往復を要する FS
-/// （個人用 OneDrive）があるため、Office 対象外のファイルでその往復を発生させないよう
-/// 呼び出し側が先にこれで振り分ける。実際に Office URI へ包めるかは、URL も見る
-/// [`office_open_uri`] が最終判定する。
+/// A light check meant to be called **before** preparing the URL. Some file systems (personal
+/// OneDrive) need an API round trip to obtain a direct link, so the caller sorts with this first so
+/// that the round trip does not occur for a file out of scope for Office. Whether it can really be
+/// wrapped into an Office URI is finally decided by [`office_open_uri`], which also looks at the
+/// URL.
 pub fn is_office_document(file_name: &str) -> bool {
     scheme_for(file_name).is_some()
 }
 
-/// `file_name` が Office ファイルで、かつ `web_url` が**そのファイルの直リンク**なら、
-/// デスクトップ Office で編集用に開く URI（`ms-excel:ofe|u|<web_url>` 等）を返す。
-/// 条件を満たさなければ `None`（呼び出し側はブラウザー表示などへフォールバックする）。
+/// If `file_name` is an Office file and `web_url` is a **direct link to that file**, returns the
+/// URI that opens it for editing in desktop Office (`ms-excel:ofe|u|<web_url>` and so on). If the
+/// conditions are not met, `None` (the caller falls back to showing it in the browser and so on).
 ///
-/// 直リンクの判定は「クエリ／フラグメントを除いた URL の末尾が `.{拡張子}` で終わること」。
-/// Office URI は**ファイルを直接指す URL しか受け付けない**ため、SharePoint が返す
-/// Web ビューアーの URL
-/// （`…/_layouts/15/Doc.aspx?sourcedoc={GUID}&file=Book.xlsx&action=default`）を
-/// そのまま包むと「Office は指定されたコマンドを認識できなかった」で失敗する。この形式は
-/// 共有リンク経由の一覧で項目パスに現れうるため（項目パスが Graph の `webUrl` 由来）、
-/// 拡張子だけで包まずここで弾いてブラウザー経路へ流す。
+/// The direct-link check is "the end of the URL, with the query / fragment removed, ends with
+/// `.{extension}`". An Office URI **accepts only a URL that points directly at the file**, so
+/// wrapping as is the URL of the web viewer that SharePoint returns
+/// (`…/_layouts/15/Doc.aspx?sourcedoc={GUID}&file=Book.xlsx&action=default`) fails with "Office
+/// could not recognize the specified command". This form can appear as an item path in a listing through a sharing link
+/// (because the item path comes from Graph's `webUrl`), so we do not wrap based on the extension
+/// alone; we reject it here and send it to the browser route.
 pub fn office_open_uri(file_name: &str, web_url: &str) -> Option<String> {
     if !(web_url.starts_with("https://") || web_url.starts_with("http://")) {
         return None;
@@ -76,8 +79,8 @@ pub fn office_open_uri(file_name: &str, web_url: &str) -> Option<String> {
     Some(format!("{scheme}:ofe|u|{web_url}"))
 }
 
-/// `web_url` が `file_name` の拡張子で終わる直リンクか。
-/// クエリ（`?`）・フラグメント（`#`）は除いてから判定する。
+/// Whether `web_url` is a direct link ending with the extension of `file_name`.
+/// The query (`?`) and fragment (`#`) are removed before judging.
 fn is_direct_link_to(web_url: &str, file_name: &str) -> bool {
     let Some((_, ext)) = file_name.rsplit_once('.') else {
         return false;
@@ -95,7 +98,7 @@ mod tests {
 
     const URL: &str = "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/a.xlsx";
 
-    /// その名前のファイルを直接指す SharePoint URL。
+    /// A SharePoint URL that points directly at the file of that name.
     fn direct_url(name: &str) -> String {
         format!("https://contoso.sharepoint.com/sites/Team/Shared%20Documents/{name}")
     }
@@ -113,7 +116,7 @@ mod tests {
         ] {
             let url = direct_url(name);
             let uri =
-                office_open_uri(name, &url).unwrap_or_else(|| panic!("{name} は Office 対象"));
+                office_open_uri(name, &url).unwrap_or_else(|| panic!("{name} is an Office target"));
             assert_eq!(uri, format!("{expected}:ofe|u|{url}"), "name={name}");
         }
     }
@@ -129,14 +132,14 @@ mod tests {
         ] {
             assert!(
                 office_open_uri(name, &direct_url(name)).is_none(),
-                "{name} は Office 対象外のはず"
+                "{name} should be out of scope for Office"
             );
         }
     }
 
-    /// SharePoint の Web ビューアー URL（共有リンク経由の一覧で項目パスに現れる）は
-    /// Office URI に包まない。包むと Office が「コマンドを認識できなかった」で失敗するため、
-    /// `None` を返してブラウザー経路へ流す。
+    /// A SharePoint web-viewer URL (it appears as an item path in a listing through a sharing link)
+    /// is not wrapped into an Office URI. Wrapping it makes Office fail with "could not recognize
+    /// the command", so it returns `None` and sends it to the browser route.
     #[test]
     fn web_viewer_url_is_not_wrapped() {
         let viewer = "https://contoso.sharepoint.com/sites/Team/_layouts/15/Doc.aspx\
@@ -144,28 +147,33 @@ mod tests {
              &file=Book.xlsx&action=default&mobileredirect=true";
         assert!(
             office_open_uri("Book.xlsx", viewer).is_none(),
-            "Doc.aspx 形式は直リンクではない"
+            "the Doc.aspx form is not a direct link"
         );
     }
 
-    /// 拡張子が URL 末尾と食い違う（別ファイルを指している）場合も包まない。
+    /// It is not wrapped either when the extension disagrees with the end of the URL (it points at
+    /// another file).
     #[test]
     fn mismatched_extension_is_not_wrapped() {
         assert!(office_open_uri("memo.docx", &direct_url("a.xlsx")).is_none());
-        // クエリ／フラグメントは除いてから判定するため、直リンク＋クエリは通す。
+        // The query / fragment is removed before judging, so a direct link + query passes.
         let with_query = format!("{}?web=1", direct_url("a.xlsx"));
         assert!(office_open_uri("a.xlsx", &with_query).is_some());
     }
 
-    /// webUrl は再エンコードせずそのまま連結する（二重エンコードすると Office が開けない）。
+    /// webUrl is concatenated as is without re-encoding (double-encoding would stop Office from
+    /// opening it).
     #[test]
     fn web_url_is_embedded_verbatim() {
         let uri = office_open_uri("a.xlsx", URL).unwrap();
-        assert!(uri.ends_with(URL), "URL がそのまま埋め込まれるべき: {uri}");
-        assert!(!uri.contains("%2520"), "二重エンコードされている: {uri}");
+        assert!(
+            uri.ends_with(URL),
+            "the URL should be embedded as is: {uri}"
+        );
+        assert!(!uri.contains("%2520"), "it is double-encoded: {uri}");
     }
 
-    /// http(s) 以外（ID ベースのクラウドパス等）は Office へ渡さない。
+    /// Anything other than http(s) (such as ID-based cloud paths) is not passed to Office.
     #[test]
     fn non_http_url_is_rejected() {
         assert!(office_open_uri("a.xlsx", "gdrive://abc123").is_none());
