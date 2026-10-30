@@ -113,10 +113,13 @@ impl FingerprintStore {
     /// write succeeded.
     pub fn remove(&self, host: &str, port: u16) -> Result<(), AppError> {
         let key = endpoint_key(host, port);
-        self.state.lock().unwrap().session_only.remove(&key);
-        // Refuse before touching memory when NotWritable (otherwise a second removal would pass silently).
-        self.refuse_if_not_writable()?;
+        // One lock for the whole removal, so a concurrent `trust_for_session` cannot slip in
+        // between dropping the session-only record and updating the saved one.
         let mut state = self.state.lock().unwrap();
+        state.session_only.remove(&key);
+        // Refuse before touching the saved records when NotWritable (otherwise a second removal
+        // would pass silently).
+        self.refuse_if_not_writable()?;
         if !state.saved.contains_key(&key) {
             return Ok(());
         }
@@ -169,6 +172,8 @@ mod tests {
     #[test]
     fn failed_insert_leaves_no_trust_in_memory() {
         let (_d, _p, store) = failing_store();
+        // The write itself must fail, not the NotWritable refusal.
+        assert_eq!(store.load_problem(), None);
         assert!(store.insert("h", 22, "SHA256:a").is_err());
         assert_eq!(store.get("h", 22), None);
     }

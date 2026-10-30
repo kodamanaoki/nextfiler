@@ -218,7 +218,8 @@ writes the file first and updates the in-memory table only after the write succe
 `known_hosts.json` fails, the dialog tells the user that the key could not be saved and that it is
 trusted for this session only (the server is asked about again after a restart), and the connection
 continues with the key trusted through a session-only slot that never touches the file
-(`trust_for_session`, #2876).
+(`trust_for_session`, #2876). When the store already refuses writes because the file could not be
+read (see below), the prompt has said so in advance, and no second message follows.
 
 Every other connection — the credential check, the pool, a restart — uses `Strict`. A key that
 changes after the dialog therefore makes listings fail until the user connects through the dialog
