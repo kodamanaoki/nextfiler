@@ -1890,11 +1890,16 @@ mod tests {
         attach_job_manager(&mut state);
         let temp = tempfile::tempdir().unwrap();
         state.ui.remote_opens.root = temp.path().to_path_buf();
+        let since = state.services.job_manager.as_ref().unwrap().next_job_id();
 
         let path = PathBuf::from("archive://a.zip/a.xlsx");
         with_modal_pump(&mut state, |s, w| {
             FileExecuteController::open_file_item(s, 0, &path, "a.xlsx", w)
         });
+        // ジョブは別スレッドで取得先のフォルダーを作る。終わる前に `temp` を捨てると、捨てた後に
+        // 作り直されて実際の %TEMP% に残る（セルフレビュー指摘）。
+        let jm = state.services.job_manager.as_ref().unwrap();
+        crate::tests::wait::until(|| !jm.has_pending_since(since), "取得ジョブの終了");
 
         let pending = state.ui.remote_opens.pending_locals();
         assert_eq!(pending.len(), 1, "取得ジョブを投入するべき");

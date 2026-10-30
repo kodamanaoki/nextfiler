@@ -23,6 +23,13 @@
 //! (`RemoteEditController`). Watching every opened file for saves would ask about write-back for
 //! images, videos and the like, which the user only meant to look at.
 //!
+//! # Programs and scripts
+//!
+//! The copy is opened with the default action whatever its kind, as a local file is: a program or
+//! a script on the server or inside an archive starts at once. The copy carries **no Mark of the
+//! Web** (`Zone.Identifier`), so SmartScreen and the "open this file?" prompt do not appear.
+//! This was decided for #2880; marking the copy is a separate Issue.
+//!
 //! # Cleanup
 //!
 //! When the app closes the copy is unknown (many apps read the file and close it at once, some
@@ -52,6 +59,9 @@ pub struct PendingOpenFetch {
     session_dir: PathBuf,
     /// The display name, for the toast.
     name: String,
+    /// Whether *Edit* (`E`) can write the item back (`as_writable`). A nested archive or an
+    /// archive other than ZIP cannot, and pointing the user at `E` there only gets a refusal.
+    editable: bool,
 }
 
 /// The per-window state of opening remote files (`state.ui.remote_opens`).
@@ -118,6 +128,7 @@ impl RemoteOpenController {
         }
         let session_dir = diff_temp::new_session_dir(&root);
         let local = session_dir.join(diff_temp::sanitize_file_name(name));
+        let editable = fs.as_writable().is_some();
         let target = DiffFetchTarget {
             fs,
             path,
@@ -146,6 +157,7 @@ impl RemoteOpenController {
                         local,
                         session_dir,
                         name: name.to_string(),
+                        editable,
                     },
                 );
             }
@@ -176,9 +188,9 @@ impl RemoteOpenController {
         match launched {
             Ok(()) => {
                 if let Some(toast) = &mut state.ui.toast_manager {
-                    toast.show(ToastOptions::info(crate::fl!(
-                        "toast-remote-open-read-only",
-                        name = pending.name.as_str()
+                    toast.show(ToastOptions::info(Self::opened_message(
+                        &pending.name,
+                        pending.editable,
                     )));
                 }
             }
@@ -186,6 +198,15 @@ impl RemoteOpenController {
                 Self::remove_session(&pending.session_dir);
                 FileExecuteController::notify_error(window, &error);
             }
+        }
+    }
+
+    /// The toast after opening: it points at *Edit* only where *Edit* can write the item back.
+    fn opened_message(name: &str, editable: bool) -> String {
+        if editable {
+            crate::fl!("toast-remote-open-read-only", name = name)
+        } else {
+            crate::fl!("toast-remote-open-read-only-no-write-back", name = name)
         }
     }
 
@@ -218,7 +239,37 @@ mod tests {
             local,
             session_dir,
             name: "notes.txt".to_string(),
+            editable: true,
         }
+    }
+
+    /// A launch that fails removes the session (nothing has the copy open) — here the local file
+    /// system has no shell capability, so there is nothing to open the copy with.
+    #[test]
+    fn failed_launch_removes_the_session() {
+        let local_fs = Arc::new(MockFileSystem::new(vec![]));
+        let mut state = create_test_state_with_fs(local_fs);
+        let temp = tempfile::tempdir().unwrap();
+        let pending = fetched(temp.path());
+        let session_dir = pending.session_dir.clone();
+
+        crate::tests::modal_pump::with_modal_pump(&mut state, |s, w| {
+            RemoteOpenController::on_fetch_complete(s, w, pending, &Ok(()))
+        });
+
+        assert!(
+            !session_dir.exists(),
+            "the session of a copy that could not be opened is left behind"
+        );
+    }
+
+    /// Where *Edit* cannot write the item back, the toast does not point at it.
+    #[test]
+    fn the_toast_points_at_edit_only_where_it_can_write_back() {
+        assert_ne!(
+            RemoteOpenController::opened_message("a.txt", true),
+            RemoteOpenController::opened_message("a.txt", false)
+        );
     }
 
     /// A failed or cancelled fetch removes its session: nothing has the copy open.

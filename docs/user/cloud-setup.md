@@ -60,9 +60,11 @@ if that server is not registered yet, the same dialog opens with the values fill
   link. Keyboard-interactive (one-time password) login is not supported.
 - Opening a file with `Enter`, a double-click or `X` fetches it to a temporary copy and opens that
   in the associated app (a shortcut, `.lnk` or `.url`, still opens its target). The copy is
-  read-only: to change the file and send it back, use *Edit* (`E`). Temporary copies are kept in
-  `%TEMP%` and removed after a day. The same applies to FTP, S3, MEGA, devices (MTP/PTP) and files
-  inside an archive.
+  read-only: to change the file and send it back, use *Edit* (`E`) (not possible inside a nested
+  archive or an archive other than ZIP). Temporary copies are kept in `%TEMP%` and removed after a
+  day. The same applies to FTP, S3, MEGA, devices (MTP/PTP) and files inside an archive. A program
+  or a script opened this way starts at once, as a local one does, without a security warning, so
+  open only what you trust.
 - A symbolic link to a folder opens as the folder (`Enter`, a double-click or `X`); the address
   shows the link's path.
   A link whose target is missing shows a notice naming the link.

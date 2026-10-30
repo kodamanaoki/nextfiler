@@ -162,6 +162,7 @@ toast-edit-remote-multiple = リモートのファイルは 1 件ずつ編集し
 toast-edit-not-writable = 書き戻せないファイルは編集できません
 toast-remote-edit-started = 「{ $name }」を編集中です。保存すると書き戻すかを確認します
 toast-remote-open-read-only = 「{ $name }」を読み取り専用のコピーで開きました。編集して書き戻すには編集（E）を使ってください。
+toast-remote-open-read-only-no-write-back = 「{ $name }」を読み取り専用のコピーで開きました。この場所へは変更を書き戻せません。
 toast-remote-edit-kept = 書き戻していない編集を残しました: { $path }
 toast-diff-not-configured = 設定の「差分ツール」で登録してください
 toast-diff-too-many = 比較するマークは 2 件までです

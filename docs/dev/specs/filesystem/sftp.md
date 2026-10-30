@@ -488,10 +488,14 @@ into the folder and `ParentDir` goes up; everything else goes to
   `diff_temp::sanitize_file_name`). The total for progress comes from one `get_item` on the source.
   When the fetch succeeds the copy is made **read-only** and opened with the local shell default
   (the associated app), and the `toast-remote-open-read-only` info toast says it is a read-only
-  copy and that *Edit* (`E`, #1458) is what writes changes back; nothing is written back from the
-  opened copy. A failed, cancelled or unlaunchable open removes its session at once; a successful
-  session is kept, and sessions older than 24 hours (`diff_temp::OPEN_STALE_AFTER`) are removed at
-  startup and on every open.
+  copy and that *Edit* (`E`, #1458) is what writes changes back (where *Edit* cannot write back —
+  a nested archive, an archive other than ZIP — `toast-remote-open-read-only-no-write-back` says
+  so instead); nothing is written back from the opened copy. The copy is opened with the default
+  action whatever its kind, as a local file is, and carries no Mark of the Web
+  (`Zone.Identifier`): a program or a script starts without SmartScreen or a prompt. A failed,
+  cancelled or unlaunchable open removes its session at once; a successful session is kept, and
+  sessions older than 24 hours (`diff_temp::OPEN_STALE_AFTER`) are removed at startup and on every
+  open.
 
 The listing is unchanged: a link to a folder is still listed among the files (type *File*, the size
 is the length of the link target), because knowing the target kind would cost one `STAT` per link.

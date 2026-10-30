@@ -162,6 +162,7 @@ toast-edit-remote-multiple = Edit remote files one at a time
 toast-edit-not-writable = Files that can't be uploaded back can't be edited
 toast-remote-edit-started = Editing "{ $name }". You'll be asked to upload each save
 toast-remote-open-read-only = Opened a read-only copy of "{ $name }". To edit and save it back, use Edit (E).
+toast-remote-open-read-only-no-write-back = Opened a read-only copy of "{ $name }". Changes can't be saved back to this location.
 toast-remote-edit-kept = Kept edits that weren't uploaded: { $path }
 toast-diff-not-configured = No diff tool set (Settings > Diff tool)
 toast-diff-too-many = Mark at most two items to compare
