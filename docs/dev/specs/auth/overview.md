@@ -92,8 +92,9 @@ A `storage.save()` failure at sign-in is propagated to the caller as an error (i
 failure at refresh, which is ignored).
 
 `AuthConfig::is_ready()` requires both `client_id` and `client_secret` only for services that use
-Bring-your-own credentials (Google Drive / Box). The other services work with `DEFAULT_CLIENT_ID`
-plus PKCE, so it is always `true`. The UI side can anticipate the same check with
+Bring-your-own credentials (Google Drive / Box). Dropbox is also Bring-your-own but uses PKCE and
+has no secret, so it requires only `client_id` (#2821). The other services work with
+`DEFAULT_CLIENT_ID` plus PKCE, so it is always `true`. The UI side can anticipate the same check with
 `AuthService::credentials_ready()`.
 
 `AuthConfig` is held behind an `RwLock` for interior mutability, so credentials registered in the
