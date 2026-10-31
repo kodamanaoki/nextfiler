@@ -468,7 +468,7 @@ always returns `None`. `test_read_only_operations_return_none` guards "formats w
 Write commands (delete, rename, new folder, paste, and so on) are blocked **before they run** when this `as_writable()` is
 `None` (the menu is grayed out, and running one from a key binding gives a warning toast).
 The rule and the list of target commands are in
-[the "Read-only locations" section of commands.md](../specs/operations/commands.md#read-only-locations).
+[the "Read-Only Locations" section of commands.md](../specs/operations/commands.md#read-only-locations).
 The decision looks only at the capability (`as_writable()`) and does not branch on "is it an archive?", so when ZIP became
 writable, the write commands went through without any change on the UI side.
 

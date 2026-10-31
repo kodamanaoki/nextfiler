@@ -452,7 +452,7 @@ A feature that separates the tree's selection from the pane's navigation. It is 
 When `/` (or the command `tree-filter`, or the tree margin menu) is pressed with the tree focused,
 the address bar changes to `OmnibarMode::TreeFilter` and the tree is narrowed down with every
 keystroke. It is the same input field and the same matching rules (`ItemCondition`. Substring match,
-the `*` / `?` mask, `m/…/`) as the list's [quick filter](../operations/commands.md#instant-filter).
+the `*` / `?` mask, `m/…/`) as the list's [instant filter](../operations/commands.md#instant-filter).
 
 ### What appears
 

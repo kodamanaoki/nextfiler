@@ -230,7 +230,7 @@ As an example, we assign a command that "shows the hash value of the selected it
 confirm that it is free).
 
 > **This is an example for explaining the procedure.** Choosing default key bindings follows the principle of "choose by frequency of use, and do not hand out keys just because they are free"
-> (#1379. See the `swap-panes` item of the [command specification](../specs/operations/commands.md), and
+> (#1379. See the `swap-panes` item of the [command specification](../specs/operations/commands.md#swap-pane-contents), and
 > "[Conclusion of the review of reserved keys (#1351)](../specs/operations/keyboard.md#conclusion-of-the-review-of-reserved-keys-1351)" in the keyboard specification).
 > Whether to add a default key to a real command is decided by this principle, not by whether a key is free. A command given no default key
 > can be assigned by the user from `[keybindings]` just by being registered in the registry (the end of step 3).

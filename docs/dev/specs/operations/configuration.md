@@ -44,7 +44,7 @@ application. It is serialized to and deserialized from TOML directly.
 | `zip_filename_encoding` | `Option<u32>` | The Windows code page number used to decode entry names of an archive (the default unless the format declares its own default). See [1.3](#13-initial-determination-of-zip_filename_encoding) |
 | `last_compress_format` | `Option<String>` | The archive format chosen last in the compress command (`"zip"` / `"7z"` / `"tar"` / `"tar.gz"` / `"tar.bz2"` / `"tar.xz"` / `"tar.zst"`). Used for the next initial selection. Unset and unknown values are treated as ZIP. It is not shown in the settings dialog, and is updated each time a compression is run. See [the Compress section of commands.md](commands.md#compress) |
 | `last_compress_level` | `Option<String>` | The compression level chosen last in the compress command (`"store"` / `"fastest"` / `"fast"` / `"normal"` / `"good"` / `"best"`). Used for the next initial selection. Unset and unknown values are treated as "Normal". It is not remembered separately for each format. It is not shown in the settings dialog, and is updated each time a compression is run in a format that offers a level. See [the Compress section of commands.md](commands.md#compress) |
-| `last_create_dir_enter_created` | `Option<bool>` | Whether the check box was checked last time in the new folder command ("Open this folder after creating it"). Used for the next initial value. Unset is false = stay where the folder was created, as before. It is not shown in the settings dialog, and is updated only when the value changes as a result of creating a folder. See [the "Enter the created folder" section of commands.md](commands.md#enter-the-created-folder) |
+| `last_create_dir_enter_created` | `Option<bool>` | Whether the check box was checked last time in the new folder command ("Open this folder after creating it"). Used for the next initial value. Unset is false = stay where the folder was created, as before. It is not shown in the settings dialog, and is updated only when the value changes as a result of creating a folder. See [the "Enter the Created Folder" section of commands.md](commands.md#enter-the-created-folder) |
 | `last_extract_skip_single_root` | `Option<bool>` | Whether the check box was checked last time in the extract command ("If the contents are a single folder, do not create that level"). Used for the next initial value. Unset is false = create the level, as before. It is not shown in the settings dialog, and is updated only when the value changes as a result of an extraction. **Whether an archive can be stripped is decided on the extraction side**, so what is stored here is only the user's intent. See [the Extract section of commands.md](commands.md#extract) |
 | `batch_rename_presets` | `Option<Vec<BatchRenamePresetConfig>>` | The named presets of the batch rename dialog (array order = drop-down order = saved order). It is not shown in the settings dialog, and is updated only when a preset is saved or deleted in the dialog. See [1.22](#122-batch-rename-presets-batch_rename_presets) |
 | `mark_pattern_presets` | `Option<Vec<MarkPatternPresetConfig>>` | The named presets of Mark by Pattern (`G`) (array order = popup order = saved order). See [1.25](#125-mark-pattern-presets-mark_pattern_presets) |
@@ -314,7 +314,7 @@ hard-coded default**. `AppConfig` has resolve / update helpers for each item.
   `apply_view_properties_to` replaces the whole entry (in a subtree-wide application, so that an item
   unset = `None` in the starting folder is also made `None` in the descendants, bringing them to the
   same upper fallback).
-- `clear_folder_view` **deletes the whole entry** of one folder ([the "Reset view settings to default" section of commands.md](commands.md#reset-view-settings-for-this-folder)).
+- `clear_folder_view` **deletes the whole entry** of one folder ([the "Reset View Settings for This Folder" section of commands.md](commands.md#reset-view-settings-for-this-folder)).
   It does not write `None` back item by item because the sentinel `"none"` of `group_role` is a
   state different from "no key", and leaving the key would not return it to the global default. An
   empty `folder_views` is collapsed to `None` — unlike `pinned_folders`, "not yet seeded" and
@@ -360,7 +360,7 @@ physical path of the target archive on each call and look up this one place by t
 answers always agree.
 
 This setting is **the default when there is no override**. An override for a single archive can be
-set from [the "Specify the archive character encoding" section of commands.md](commands.md#pick-archive-file-name-encoding), and it
+set from [the "Pick Archive File Name Encoding" section of commands.md](commands.md#pick-archive-file-name-encoding), and it
 lasts only for the session and is not left in this file.
 
 **When a format declares its own default, that takes priority over this setting** (#1633). The
@@ -527,7 +527,7 @@ commands = ['"C:\tools\binviewer.exe"']
 - When it does not launch (not registered, a folder, non-local, no matching row, command line length
   exceeded), instead of doing nothing it tells the reason with a toast. **The wording differs for each
   reason** — the place to go to fix it is different, so folding them would give guidance that does
-  not match the facts. For details see [the "View" section of the command specification](commands.md#open-in-viewer).
+  not match the facts. For details see [the "Open in Viewer" section of the command specification](commands.md#open-in-viewer).
 
 #### Why the container of the dispatch is `[viewer]` (#1384 / #1358)
 
@@ -566,7 +566,7 @@ settings dialog.
 | `when` | `Option<String>` | The condition of the targets for which this registration is listed (#1736). The search token grammar of `ItemCondition` (`type:image` / `size:>1MB` / `attr:hidden` / `after:` and so on). A separate field from `patterns`, combined with AND. Unset or blank means always listed |
 | `context_menus` | `Option<Vec<String>>` | The right-click menus in which this registration is listed (#1440 / #1735). `"item"` (on an item of the list) / `"background"` (the blank area of the list) / `"tree"` (the folder tree). Unset or an empty array means launcher only |
 | `per_item` | `Option<bool>` | Launch once for each checked item (#1345). Unset or `false` launches only once, as before |
-| `steps` | `Option<Vec<String>>` | A sequence of built-in command names to run in order instead of an external program (#1536). Exactly one of this and `program`. The names are resolved all at once at launch, and if even one cannot be found, nothing is started. See [the "Sequence of built-in commands (#1536)" section of the command specification](commands.md#sequences-of-built-in-commands-1536) |
+| `steps` | `Option<Vec<String>>` | A sequence of built-in command names to run in order instead of an external program (#1536). Exactly one of this and `program`. The names are resolved all at once at launch, and if even one cannot be found, nothing is started. See [the "Sequences of Built-in Commands (#1536)" section of the command specification](commands.md#sequences-of-built-in-commands-1536) |
 
 ```toml
 [[user_commands]]
@@ -605,7 +605,7 @@ when = "type:image size:<10MB"
   commands, and a key can be assigned to it from `[keybindings]` (#1344). For the convention of the
   word form, the priority when it collides with a built-in command, and the mechanism by which key
   bindings follow reordering, see
-  [the "User-defined commands (#1344)" section of the command specification](commands.md#user-defined-commands-1344).
+  [the "User-Defined Commands (#1344)" section of the command specification](commands.md#user-defined-commands-1344).
   A value whose word form is outside the convention, or one that collides with a built-in, is not
   adopted and falls to `log::warn!` (the settings dialog gives the reason when typing and refuses
   it).
@@ -1237,7 +1237,7 @@ Implementation: `src/application/name_sort.rs` (the rule and the run-time flag),
 
 ### 1.13 Quick filter and always hidden (filter)
 
-The handling of "Up" during the [quick filter](commands.md#instant-filter) (`/`) (#1442), and the always-hidden patterns shared by all folders (#1457). A settings file with
+The handling of "Up" during the [instant filter](commands.md#instant-filter) (`/`) (#1442), and the always-hidden patterns shared by all folders (#1457). A settings file with
 no such section is treated as the default for both (a single press moves to the parent folder, as
 before, and no always-hidden patterns).
 
@@ -1297,7 +1297,7 @@ held_scopes_operations = true
   the new filter the next time they are collapsed and opened (re-fetching all visible nodes would
   collapse the tree up to the top).
 - **The temporary suspension is session-only and is not saved** (`GlobalHideState::suspended`). For
-  the command that toggles it, see [commands.md](commands.md).
+  the command that toggles it, see [commands.md](commands.md#suspend-always-hidden-patterns).
 - **`held_scopes_operations` is off by default.** It is an opt-in that makes the matching word of a
   held filter also apply to a copy / move with a folder selected and to the descendant computation of
   folder size (#2229). When turned on, in a transfer made while a held filter is still applied, files
@@ -2745,9 +2745,9 @@ testing).
 ### 1.25 Mark pattern presets (mark_pattern_presets)
 
 Register the input of Mark by pattern (`G`;
-[the "Mark by pattern" section of commands.md](commands.md#mark-by-pattern)) under a name so that it can be
+[the "Mark by Pattern" section of commands.md](commands.md#mark-by-pattern)) under a name so that it can be
 recalled from the popup of Mark by preset
-([the "Mark by preset" section of commands.md](commands.md#mark-by-preset)) (#1487).
+([the "Mark by Preset" section of commands.md](commands.md#mark-by-preset)) (#1487).
 
 ```toml
 [[mark_pattern_presets]]
@@ -2762,7 +2762,7 @@ pattern = 'm/^img\d+\.jpg$/'
 | Key | Type | Meaning |
 | --- | --- | --- |
 | `name` | `Option<String>` | The name shown in the list. **An entry with a blank name is not shown in the list** (it would be an item that cannot be chosen) |
-| `pattern` | `Option<String>` | The same one line (switches included) as typed into the input field of `G`. For the syntax, see [the "Mark by pattern" section of commands.md](commands.md#mark-by-pattern) |
+| `pattern` | `Option<String>` | The same one line (switches included) as typed into the input field of `G`. For the syntax, see [the "Mark by Pattern" section of commands.md](commands.md#mark-by-pattern) |
 
 **Conventions**
 
@@ -2964,9 +2964,9 @@ Implementation: `src/domain/config.rs` (`NewTabPosition` and `AppConfig::new_tab
 ### 1.30 Preview (preview)
 
 When the file stepping of the preview
-([the "Preview file stepping" section of commands.md](commands.md#advance-preview-through-files); #1408) reaches the edge of the
+([the "Advance Preview Through Files" section of commands.md](commands.md#advance-preview-through-files); #1408) reaches the edge of the
 folder: whether to continue browsing into the neighboring folder; the auto-advance interval of the
-slideshow ([the "Preview slideshow" section of commands.md](commands.md#preview-slideshow); #2015); and the exclusion
+slideshow ([the "Preview Slideshow" section of commands.md](commands.md#preview-slideshow); #2015); and the exclusion
 patterns for automatic loading (#1471). A config file that lacks the whole section is treated as
 the default (stop at the edge of the folder, 5-second interval, no exclusions).
 
@@ -3290,7 +3290,7 @@ chip, and posting the execution).
 ### 1.35 Diff tool (diff)
 
 The explicit specification of the external tool to which "Compare with diff tool" (`compare-files`,
-[the "Compare with diff tool" section of commands.md](commands.md#compare-with-diff-tool)) passes 2 items (#1382). A
+[the "Compare with Diff Tool" section of commands.md](commands.md#compare-with-diff-tool)) passes 2 items (#1382). A
 config that lacks the whole section means "no explicit specification" and falls to automatic
 detection of WinMerge.
 
@@ -3725,7 +3725,7 @@ For the details of the mechanism and the procedure for adding a new migration, s
 
 ### 2.4 Tab sets (tab_sets.toml)
 
-Named tab configurations ([the "Tab sets" section of commands.md](commands.md#tab-sets); #1396) are placed
+Named tab configurations ([the "Tab Sets" section of commands.md](commands.md#tab-sets); #1396) are placed
 in `tab_sets.toml` (next to the exe, `app_paths::tab_sets_file()`), separate from `config.toml`. The settings are
 written back as a whole at exit, so if they lived in the same file, a save in which the settings
 fell to the defaults would erase the tab sets too — the same reason as `tags.toml`.

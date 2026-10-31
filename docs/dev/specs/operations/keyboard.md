@@ -14,29 +14,29 @@ their background (the fallback rules and the breakdown of what happens in the tr
 | **F1** | Open the keyboard shortcuts list (close it with `Esc`). **Works even while typing in the address bar** (the only command derived from the binding table that does not depend on focus). However, **it does not work during in-place editing in the view (`F2`)**, because moving the focus to a dialog would commit the rename with the half-typed name. It can also be opened from the menu bar's "Help > Keyboard Shortcuts" and from the command palette |
 | **Space** | Toggle the selection state |
 | **Enter** | Open the item on the cursor row (navigate into a folder, run a file) |
-| **Backspace** | Go to the parent folder. When the setting `[filter] clear_on_go_up` (default off) is on, while the list is narrowed by a quick filter the key is spent on **clearing the filter first**, and pressing it again goes to the parent folder. **A held filter (#1347) is not cleared**: the held matching term stays in effect when you change folders. When the setting `[navigation] root_backspace_drives` (default off, #1482) is on, in a place that has no parent (the root of a UNC share, the root of a cloud, `cloud://`, and so on) it goes to `drives://` (the drive list). For details see [commands.md § Go to parent folder](commands.md#go-to-parent-directory) |
+| **Backspace** | Go to the parent folder. When the setting `[filter] clear_on_go_up` (default off) is on, while the list is narrowed by a quick filter the key is spent on **clearing the filter first**, and pressing it again goes to the parent folder. **A held filter (#1347) is not cleared**: the held matching term stays in effect when you change folders. When the setting `[navigation] root_backspace_drives` (default off, #1482) is on, in a place that has no parent (the root of a UNC share, the root of a cloud, `cloud://`, and so on) it goes to `drives://` (the drive list). For details see [commands.md § Go to Parent Directory](commands.md#go-to-parent-directory) |
 | **↑ / ↓** | Move the cursor up and down. It stops at the ends. When the setting `[navigation] wrap_cursor` (default off, #1482) is on, pressing `↑` at the top or `↓` at the bottom wraps to the opposite end (it does not wrap with `Shift` or with `PageUp` / `PageDown`) |
 | **← / →** | In the details view they do nothing by default (they collapse / expand while the groups are shown, and move horizontally in the grid). When the setting `[navigation] side_arrow_go_up` (default off, #1482) is on, in a details view that is not showing groups **`←` in the left pane and `→` in the right pane** go to the parent folder. For details see [configuration.md, 1.17](configuration.md#117-default-navigation-behavior-navigation) |
 | **F5** | Refresh to the latest information (re-enumerates the active pane; the active pane is the target even when the tree has the focus) |
 | **Alt+←** | Go back in the history (active pane; the same command as the mouse's back button) |
 | **Alt+→** | Go forward in the history (active pane; the same command as the mouse's forward button) |
-| **Alt+↓** | Open the history list in a popup and go directly to the point you pick (active pane; the digit keys `1` to `9` choose immediately). For details see [commands.md § History list](commands.md#history-list) |
+| **Alt+↓** | Open the history list in a popup and go directly to the point you pick (active pane; the digit keys `1` to `9` choose immediately). For details see [commands.md § History List](commands.md#history-list) |
 | **\\ (backslash)** | Go to the root of the drive |
-| **Ctrl+←** | Go to the root of the previous available drive (in drive-letter order; pressed at the first one it wraps around to the last). For details see [commands.md § Go to previous / next drive](commands.md#go-to-previous--next-drive) |
+| **Ctrl+←** | Go to the root of the previous available drive (in drive-letter order; pressed at the first one it wraps around to the last). For details see [commands.md § Go to Previous / Next Drive](commands.md#go-to-previous--next-drive) |
 | **Ctrl+→** | Go to the root of the next available drive (pressed at the last one it wraps around to the first) |
 | **Home** | Mark all / unmark all |
 | **Shift+Home** | Invert the marks (every item except `..` is inverted individually) |
-| **Ctrl+Home** / **Ctrl+End** | Move the cursor to the first / last item (#1390; marks are not touched). When the tree has the focus, it moves to the first / last node. For details see [commands.md § Go to first / last](commands.md#go-to-first--last) |
+| **Ctrl+Home** / **Ctrl+End** | Move the cursor to the first / last item (#1390; marks are not touched). When the tree has the focus, it moves to the first / last node. For details see [commands.md § Go to First / Last](commands.md#go-to-first--last) |
 | **Ctrl+Shift+Home** / **Ctrl+Shift+End** | Move to the first / last item while extending a range selection (the checks along the way follow; existing marks outside the range are kept). In the tree it only moves, without a range selection |
 | **G** | Mark by pattern. Enter a pattern in the address bar and press Enter to mark the matching items (by default this adds to the existing marks). `-D` / `-F` limit the kind, `-U` unmarks, `-!` inverts, and `m/…/` is a regular expression. The previous pattern is restored in the input field. Registered presets are called from "Mark by Preset" (menu / command palette). For details see [the command specification](commands.md#mark-by-pattern) |
-| **Tab** / **Shift+Tab** | Cycle the focus (address bar → command bar → folder bar (only while shown; #1431) → tree view → Pane 0 → Pane 1 → preview → address bar). `Shift+Tab` goes the other way round. When the tree view is hidden, the tree view is skipped (likewise the preview drops out of the order while it is closed; #1362). Stopping at the address bar puts it in path edit mode (the current path is fully selected), and leaving it returns to the breadcrumb display. Only during the filter / command palette / search / mark input modes does `Tab` return to the calling view. **While the subfolder completion candidates are open in the address bar, `Tab` confirms a candidate** (#1377; it is consumed before the focus cycle). For details see [commands.md § Switching panes](commands.md#switch-pane) |
-| **F6** | Move the focus to the opposite pane (#1404). It does not change the displayed paths, and goes back and forth between the panes only, without passing through the bar, the tree or the preview. Because the "other" pane is decided relative to the active pane, it works even while you are in the tree or the address bar. **It also works while typing in the address bar and while in the preview body** (the same focus-independent allow list as `F1` / `F3`). In single-pane display there is nowhere to go, so it does nothing but show a toast. The absolute left / right commands `focus-left-pane` / `focus-right-pane` have no default keys; use the command palette or `[keybindings]`. For details see [commands.md § Focus the opposite pane](commands.md#focus-the-opposite-pane) |
+| **Tab** / **Shift+Tab** | Cycle the focus (address bar → command bar → folder bar (only while shown; #1431) → tree view → Pane 0 → Pane 1 → preview → address bar). `Shift+Tab` goes the other way round. When the tree view is hidden, the tree view is skipped (likewise the preview drops out of the order while it is closed; #1362). Stopping at the address bar puts it in path edit mode (the current path is fully selected), and leaving it returns to the breadcrumb display. Only during the filter / command palette / search / mark input modes does `Tab` return to the calling view. **While the subfolder completion candidates are open in the address bar, `Tab` confirms a candidate** (#1377; it is consumed before the focus cycle). For details see [commands.md § Switch Pane](commands.md#switch-pane) |
+| **F6** | Move the focus to the opposite pane (#1404). It does not change the displayed paths, and goes back and forth between the panes only, without passing through the bar, the tree or the preview. Because the "other" pane is decided relative to the active pane, it works even while you are in the tree or the address bar. **It also works while typing in the address bar and while in the preview body** (the same focus-independent allow list as `F1` / `F3`). In single-pane display there is nowhere to go, so it does nothing but show a toast. The absolute left / right commands `focus-left-pane` / `focus-right-pane` have no default keys; use the command palette or `[keybindings]`. For details see [commands.md § Focus Other Pane](commands.md#focus-other-pane) |
 | **L** | Go to a specified location (Go to Location) |
 | **Ctrl+B** | Open the bookmarks dialog (moved from `Shift+L` in #2585) |
-| **Escape** | Show the exit confirmation dialog, and exit on "Yes". However, while any mode (path edit / quick filter / tree filter / search / command palette / mark / tab list), incremental search (#2276), a drag and drop or a rectangle selection is in progress, it only cancels that and no confirmation appears. **While a held filter (#1347) is active, an `Escape` with no mode releases the hold first** (no exit confirmation appears). For details see [commands.md § Exit the application](commands.md#exit-application) |
+| **Escape** | Show the exit confirmation dialog, and exit on "Yes". However, while any mode (path edit / quick filter / tree filter / search / command palette / mark / tab list), incremental search (#2276), a drag and drop or a rectangle selection is in progress, it only cancels that and no confirmation appears. **While a held filter (#1347) is active, an `Escape` with no mode releases the hold first** (no exit confirmation appears). For details see [commands.md § Exit Application](commands.md#exit-application) |
 | **Shift+A-Z** | Start an incremental search (the same letter moves to the next match). For details see [incremental_search.md](incremental_search.md). The modifier key can be changed in `[incremental_search]` (#1380). Only during a search, `↑`/`↓` (previous / next match), `Ctrl+Space` (mark all matches), `Tab` (prefix match / substring match) and `Shift+Space` (restrict the target to the marked items) work (#2293; [Operations during a search](incremental_search.md#operations-while-searching-2293)) |
 | **Ctrl+Shift+A-Z** | Reverse incremental search (move to the previous match). The modifier key can be changed independently of the forward direction |
-| **/** | Quick filter. Narrows the current list by the entered term (`Enter` returns to the list and keeps the narrowing, `Escape` clears it; depending on the setting, `Backspace` can also clear it). While typing, **Shift+Enter** moves the current matching term to the held filter (pressing it with the input empty releases the hold). While a filter is held, `/` starts the input with the held term already in it (#1347). **`/` while the tree has the focus is `tree-filter`, which narrows the tree rather than the list** (#1447. `Enter` / `Shift+Enter` move the focus to the tree while keeping the narrowing, and `Escape` clears it. For details see [commands.md § Quick filter](commands.md#instant-filter)) |
+| **/** | Quick filter. Narrows the current list by the entered term (`Enter` returns to the list and keeps the narrowing, `Escape` clears it; depending on the setting, `Backspace` can also clear it). While typing, **Shift+Enter** moves the current matching term to the held filter (pressing it with the input empty releases the hold). While a filter is held, `/` starts the input with the held term already in it (#1347). **`/` while the tree has the focus is `tree-filter`, which narrows the tree rather than the list** (#1447. `Enter` / `Shift+Enter` move the focus to the tree while keeping the narrowing, and `Escape` clears it. For details see [commands.md § Instant Filter](commands.md#instant-filter)) |
 | **S** / **Ctrl+F** | Search mode. Enter a search term and press `Enter` to go to the `search://` result list (`Ctrl+F` is from #2587) |
 | **Ctrl+L** | Focus the address bar and enter path edit mode (#2587; it can also be reached by cycling with `Tab`) |
 | **Ctrl+A** | Select all (#2587; list only. In the tree it is only intercepted and nothing happens) |
@@ -92,7 +92,7 @@ symmetrically as **Ctrl+Home** / **Ctrl+End** (a range selection with `Shift`) (
 | **N** | Create a new file |
 | **P** | Compress |
 | **R** | Rename dialog (the batch rename dialog with multiple selection) |
-| **F2** | Rename (in-place editing in the view: list / grid / tree. When it cannot start, for example with multiple selection, it goes to the same dialog as **R**). **During editing, `F2` = cycle the selection through stem → extension → whole name / `Tab`, `Shift+Tab` = confirm and go to the next / previous item (list / grid only) / `Esc` = cancel and keep the original name / `Enter` = confirm**. For details see [commands.md § In-place editing](commands.md#rename-edit-in-place) |
+| **F2** | Rename (in-place editing in the view: list / grid / tree. When it cannot start, for example with multiple selection, it goes to the same dialog as **R**). **During editing, `F2` = cycle the selection through stem → extension → whole name / `Tab`, `Shift+Tab` = confirm and go to the next / previous item (list / grid only) / `Esc` = cancel and keep the original name / `Enter` = confirm**. For details see [commands.md § Rename (edit in place)](commands.md#rename-edit-in-place) |
 | **T** | Change timestamps (with multiple selection, in bulk / specify the creation, modification and access times individually, and choose between absolute values and a relative shift) |
 | **U** | Extract |
 | **X** | Run by specifying a file name |
@@ -114,7 +114,7 @@ tier", and **the bare `F4` stays free** ([§ Keys that are free by default](#key
 table 1). The target is the current folder of the active pane, so the behavior is the same even when
 the tree has the focus. When there is no real path that can be handed to a terminal (cloud /
 archive / pseudo file system), a toast is shown by the same decision that grays out the menu
-([commands.md § Open Terminal Here](commands.md#open-terminal-here)).
+([commands.md § Open terminal here](commands.md#open-terminal-here)).
 
 **Note**: **V** (viewer) is a "view-only app" slot that is independent of **X** (execute), which
 follows the Windows association, and of **E** (edit), which uses the edit verb. It is registered in
@@ -151,7 +151,7 @@ the opposite pane (`$OF` / `$OC` / `$OX` / `$MO`), input at run time (`$I`), the
 registration an `alias` (an English-word name), you can also run it directly by name from the command
 palette (`:`), or assign it to an individual key in `[keybindings]` (#1344). For details see
 [the "User commands" section of the command specification](commands.md#user-commands) and
-[§ User-defined commands](commands.md#user-defined-commands-1344).
+[§ User-Defined Commands (#1344)](commands.md#user-defined-commands-1344).
 
 **Note**: In #2587 clipboard copy / cut / paste got **`Ctrl+C` / `Ctrl+X` / `Ctrl+V`** as their
 defaults (the same spelling as Explorer, but an assignment chosen because of how frequently they are
@@ -293,11 +293,11 @@ details see [listview.md § Group display](../ui/listview.md#group-display-880).
 **Note**: `Ctrl+mouse wheel` is not handled by the binding table (`BINDINGS`) but directly by the
 `WM_MOUSEWHEEL` of the file list view (because it is a mouse operation, not a key). It cannot be
 changed in `[keybindings]` of `config.toml`. For details see
-[commands.md § Change the icon size](commands.md#change-icon-size).
+[commands.md § Change Icon Size](commands.md#change-icon-size).
 
 **Note**: Path synchronization moves neither the focus nor the active pane. It is added to the
 history of the synchronized pane as an ordinary navigation. Run in single-pane display, it notifies
-with a toast and does nothing. For details see [commands.md § Pane path synchronization](commands.md#sync-panes-by-path).
+with a toast and does nothing. For details see [commands.md § Sync Panes by Path](commands.md#sync-panes-by-path).
 Path synchronization happens once, on the spot; what keeps following later navigation is
 [navigation synchronization](commands.md#navigation-sync) (no default key).
 
@@ -309,14 +309,14 @@ Path synchronization happens once, on the spot; what keeps following later navig
 | **Ctrl+F4** / **Ctrl+W** | Close the current tab (`Ctrl+W` is from #2587) |
 | **Ctrl+PageUp** | Switch to the previous tab |
 | **Ctrl+PageDown** | Switch to the next tab |
-| **Ctrl+↓** | Open the tab list in the address bar, and switch to the tab you narrowed down to and picked (closed tabs can be chosen too). For details see [commands.md § Tab list](commands.md#tab-list) |
+| **Ctrl+↓** | Open the tab list in the address bar, and switch to the tab you narrowed down to and picked (closed tabs can be chosen too). For details see [commands.md § Tab List](commands.md#tab-list) |
 
 **Note**: The other tab operations (duplicate / close others, to the left, to the right / select a
 tab by number / move a tab left or right (#1428) / reopen a closed tab (#1343)) **have no default
 key**. They are run from the command palette and `[keybindings]` (selecting by number is not listed
 in the palette, so only through `[keybindings]`). For the reason `Ctrl+1` to `Ctrl+9` cannot be made
 the default see [§ `Ctrl` tier and `Alt` tier](#ctrl-tier-and-alt-tier), and for the command names see
-[commands.md § Tab operation commands](commands.md#5-tab-commands).
+[commands.md § 5. Tab Commands](commands.md#5-tab-commands).
 
 ## Folder tree operations
 
@@ -497,7 +497,7 @@ restart).
   `Enter` / `Esc` / `Tab` / `Backspace`, `Alt+F4` (close the window) and `Alt+Space` (system menu).
   `Enter` / `Esc` / `Tab` also have a meaning in in-place editing in the view (`F2`), but that is
   before the binding table (a stage that the overlaid `EDIT` receives directly), so it is a layer
-  separate from this reservation ([commands.md § In-place editing](commands.md#rename-edit-in-place)).
+  separate from this reservation ([commands.md § Rename (edit in place)](commands.md#rename-edit-in-place)).
   `F11` used to be the reserved key for the preview toggle, but when the preview was unified onto
   `F3` in #1531 it left the reservation and is **unassigned** by default (`Shift+F11` / `Ctrl+F11`
   had also been blocked as collateral because the decision at the time did not look at modifiers,
@@ -511,11 +511,11 @@ restart).
   `new_folder` are the same). Aliases (`cp` / `info` and so on) can also be written as they are
   (#1528). The spellings from before #1355 (`nav_back` / `tab_new` / `view_tree` / `tree_info` and so
   on) are still accepted. For the naming convention and the list of all commands see
-  [the command specification § Command naming system](commands.md#command-name-system-command-name--alias--feature-name).
+  [the command specification § Command Name System (Command Name / Alias / Feature Name)](commands.md#command-name-system-command-name--alias--feature-name).
 - **User-defined commands can also be assigned** (#1344). For a registration in `[[user_commands]]`
   that has an `alias`, you can write that alias as the value as it is (`"Shift+F8" = "win-merge"`).
   Even if you reorder the registrations, the same key keeps starting the same registration. For
-  details see [the command specification § User-defined commands](commands.md#user-defined-commands-1344).
+  details see [the command specification § User-Defined Commands (#1344)](commands.md#user-defined-commands-1344).
 - **Part of the defaults changes with the keyboard layout** (#1529). At first launch (when
   `config.toml` has no `keyboard_layout`), the character that `VK_OEM_7` types in the current input
   layout is examined, and `"us"` is saved if it is `'`, and `"jis"` otherwise (the JIS `^`, a layout

@@ -112,7 +112,7 @@ automatically.
 - Attention (#2669): when a job completes, and when an operation stops midway waiting for an answer (an overwrite confirmation, an archive password and so on), the taskbar button flashes if the window is not in front, and the window is restored to its previous size if it is minimized. Each is enabled separately with `attention_flash_taskbar` / `attention_restore_minimized` in the `[file_operations]` settings (both are off by default). For details see [Configuration 1.18](operations/configuration.md#118-copy--move-behavior-file_operations)
 - Job list and completion history (#2019 / #2020): the command `jobs` (Tools menu) lists the running and waiting jobs and cancels each one individually, and lets you look back at the results and error text of finished jobs for the length of the session. For details see [progress.md](ui/dialogs/progress.md)
 - The progress dialog appears once per job, and the second and later ones are cascaded (#2021).
-- Items that failed or were skipped in a transfer are listed together on completion, and you can retry from that list (#1904; a retry is submitted with unattended mode removed). For details see the [command specification](operations/commands.md)
+- Items that failed or were skipped in a transfer are listed together on completion, and you can retry from that list (#1904; a retry is submitted with unattended mode removed). For details see the [command specification](operations/commands.md#copy)
 
 ---
 

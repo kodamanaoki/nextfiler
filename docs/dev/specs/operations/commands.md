@@ -609,7 +609,7 @@ The implementation is `window_state::command_sequence_controller`.
 | [Cursor movement](#move-cursor) | Arrow keys | Moves the cursor in the list |
 | [Move to first / last](#go-to-first--last) | `Ctrl+Home` / `Ctrl+End` (range selection with `Shift`) | Moves the cursor of the list / tree to the first / last item |
 | [Switch panes](#switch-pane) | `Tab` / `Shift+Tab` | Switches the focus among the address bar, the command bar, the tree view and the panes |
-| [Focus Other Pane](#focus-the-opposite-pane) | `F6` | Moves only the focus to the other pane without going through the bars or the tree (absolute left / right specification is in the palette) |
+| [Focus Other Pane](#focus-other-pane) | `F6` | Moves only the focus to the other pane without going through the bars or the tree (absolute left / right specification is in the palette) |
 | [Exit the application](#exit-application) | `Escape` | Shows the exit confirmation dialog and exits the application |
 
 ---
@@ -2573,7 +2573,7 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
 - **Entry point**: **Right-click on the margin of the file list (a place with no row)** → the "New"
   submenu. The same submenu also lists "Folder" (`K`) and "Empty File" (`N`), and at the end lists
   [Create Multiple Files](#create-multiple-files) (#2678). A right-click on a row is the item-oriented menu
-  as before, and on a column header it is the "Columns to Show" menu.
+  as before, and on a column header it is the "Visible Columns" menu.
 - **Details**:
   - The list is built from the registry `HKCR\<extension>\ShellNew` and
     `HKCR\<extension>\<ProgID>\ShellNew` (Office products register only in the latter). By the type
@@ -5445,12 +5445,12 @@ local side is passed as it is.
     usual. The instant filter / search / mark are tied to the list where they were started, so even if
     cycling moves to the opposite pane, the mode remains ([Instant filter](#instant-filter)).
 
-#### Focus the Opposite Pane
+#### Focus Other Pane
 
 - **Behavior**: Moves the focus to the content view of **the other pane** in one stroke (#1404.
   Equivalent to Dyna's "move to the opposite window"). It does not move the displayed path — a command
-  that moves **only the focus**, as the counterpart of [Sync Panes by Path](#sync-panes-by-path) and [Swap
-  Panes](#swap-pane-contents), which move the contents and keep the focus.
+  that moves **only the focus**, as the counterpart of [Sync Panes by Path](#sync-panes-by-path) and [Swap Pane
+  Contents](#swap-pane-contents), which move the contents and keep the focus.
 - **Trigger**: `F6` and the command palette (`focus-other-pane` / `switch-pane` / `other-pane-focus`). It
   is not put in the menu bar (keyboard / palette only, the same as sync and swap).
 - **Details**:
@@ -7100,7 +7100,7 @@ Detailed specification: [incremental_search.md](incremental_search.md)
     is holding, it returns not to all items but to the narrowing by the held word. `Shift+Enter` moves the
     current matching word into the held state (if empty, it releases the hold).
   - **The mode is tied to the list where it was started (the pane and the tab)** (#2216). Even if one
-    moves to the opposite pane with `Tab` / [`F6`](#focus-the-opposite-pane) / the mouse while narrowed,
+    moves to the opposite pane with `Tab` / [`F6`](#focus-other-pane) / the mouse while narrowed,
     the narrowing remains, and the `Escape` afterward releases **the side where it was started**
     wherever the focus is (the list on the opposite side is not touched). A re-enumeration of the
     opposite side (`F5`, file watching) is independent of the mode, and even if the same folder is open,

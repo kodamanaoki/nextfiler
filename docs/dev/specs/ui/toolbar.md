@@ -248,7 +248,7 @@ The command is executed only when released over the button that was pressed (the
 
 It takes focus wherever in the band it is pressed. If it focused only on a button, the only means of entering keyboard operation would be "first execute one command".
 
-It is included in the Tab cycling as the app's own order (#827). The main window does not go through `IsDialogMessage`, so `WS_TABSTOP` has no effect, and the cycling is defined solely by `TabCycle` in `keyboard/navigation.rs`. The order follows the screen layout: **command bar → folder bar (only while shown. #1431) → tree → each pane → (wrap around to the head)**, and entering with `Tab` makes `WM_SETFOCUS` start from the first enabled button. For details see [commands.md § Switching panes](../operations/commands.md#switch-pane).
+It is included in the Tab cycling as the app's own order (#827). The main window does not go through `IsDialogMessage`, so `WS_TABSTOP` has no effect, and the cycling is defined solely by `TabCycle` in `keyboard/navigation.rs`. The order follows the screen layout: **command bar → folder bar (only while shown. #1431) → tree → each pane → (wrap around to the head)**, and entering with `Tab` makes `WM_SETFOCUS` start from the first enabled button. For details see [commands.md § Switch Pane](../operations/commands.md#switch-pane).
 
 #### Discarding `WM_CHAR`
 

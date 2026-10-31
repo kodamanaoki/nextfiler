@@ -202,9 +202,8 @@ macro_rules! fl {
 
 /// 画面に出る日本語の表記を揃える用語 `(正しい形, 誤って書かれやすい接頭辞)`。
 ///
-/// Terms that never reached the catalog used to live in a second table, `JA_DOC_TERMS` (#1637),
-/// which only the Markdown check read. #2858 removed it together with that check; see
-/// "Who reads it" below.
+/// カタログに表示文字列を持たない用語は、かつて第 2 の表 `JA_DOC_TERMS`（#1637）にあり、
+/// Markdown 検査だけが読んでいた。#2858 でその検査ごと外した（下の「誰が読むか」）。
 ///
 /// #1595 では「登録フォルダー」13 か所のうち `dialog-settings-category-bookmarks` と
 /// `error-mutex-poison-registered` の 2 件だけが長音符を落としており、**設定ダイアログの中で**
@@ -247,26 +246,25 @@ macro_rules! fl {
 /// 「フィルター処理」「絞り込み」へ言い換えてあり、除外は 1 つも持たない。ファイル
 /// ダイアログの種別やキーイベントの一般名詞も同じ表記へ揃える（語ごとの取り決めではない）。
 ///
-/// # Who reads it
+/// # 誰が読むか
 ///
-/// - `ja_catalog_uses_consistent_terminology` (this file): the display strings of the ja catalog.
+/// - `ja_catalog_uses_consistent_terminology`（このファイル）: ja カタログの表示文字列。
 ///
-/// Until #2858, `markdown_uses_consistent_terminology` (`tests/user_docs_test.rs`) also checked
-/// every Markdown file in the repository against this table and `JA_DOC_TERMS` (#1607). The
-/// English migration (D2/D3, `docs/dev/development/english_policy.md` §2) left no Japanese
-/// prose in Markdown: the only Japanese spellings of these terms that remain are in the Japanese
-/// column of `docs/dev/glossary.md`, and `tests/glossary_test.rs` already requires each of them to
-/// appear in the ja catalog value it names, which this table checks. The Markdown check would have
-/// only guarded that column twice, and its vacuous-check guard failed as soon as a term left
-/// Markdown, so it was dropped with `JA_DOC_TERMS` rather than narrowed.
+/// #2858 までは `markdown_uses_consistent_terminology`（`tests/user_docs_test.rs`）もリポジトリ内の
+/// すべての Markdown をこの表と `JA_DOC_TERMS` で見ていた（#1607）。英語化（D2/D3、
+/// `docs/dev/development/english_policy.md` §2）で Markdown に日本語の文章が無くなり、残る
+/// 日本語の表記は `docs/dev/glossary.md` の日本語列だけになった。その列は `tests/glossary_test.rs`
+/// が「名指しした ja カタログの値に含まれること」を既に縛っており、カタログの表記はこの表が
+/// 見ている。Markdown 検査はその列を二重に見るだけになり、しかも用語が Markdown から消えた
+/// 時点で空回りガードが赤になるので、絞り込むのではなく `JA_DOC_TERMS` ごと外した。
 ///
 /// `src/` のコメントは検査しない。長音符を落とせない箇所——`term_usage` の説明が誤形を
 /// **例として引用**しているこの doc コメント自身と、CP932 のバイト列から復号された期待値
 /// （`local_filesystem/archive.rs`）——を通すには allowlist が要り、それは検査を弱める。
 /// コメントは画面にも文書にも出ないので、#1595 / #1598 の実害（画面と文書の食い違い）は
-/// 上の 2 つで押さえられる。
+/// 上のカタログ検査で押さえられる（文書側は英語化で対象が無くなった）。
 ///
-/// ただし**カタログに載っていない表示文字列にはどちらのテストも届かない**。#1636 で
+/// ただし**カタログに載っていない表示文字列にはこのテストは届かない**。#1636 で
 /// `auth/oauth_token_provider.rs` の `"ブラウザーの起動に失敗しました"`（`AppError` に
 /// 直書き）が該当し、手で揃えた。
 ///
@@ -282,7 +280,8 @@ macro_rules! fl {
 /// 効く。したがって現在、`src/` の日本語リテラルのうち検査の対象になるのは
 /// 「`AppError` / `ErrorDetail` の payload」と「ブラウザーへ渡るもの」の 2 つで、残り
 /// （テストの assert 文言など、画面に出ないもの）はどの検査の対象でもない。
-pub const JA_TERMS: &[(&str, &str)] = &[
+#[cfg(test)]
+pub(crate) const JA_TERMS: &[(&str, &str)] = &[
     ("フォルダー", "フォルダ"),
     ("フィルター", "フィルタ"),
     ("ビューアー", "ビューア"),
@@ -301,7 +300,8 @@ pub const JA_TERMS: &[(&str, &str)] = &[
 ///
 /// 表の書き間違い（接頭辞になっていない・両者が同じ）はここで落とす。呼び出し側に置くと、
 /// 呼び出し側が増えたときに片方で書き忘れて検査が素通りする。
-pub fn term_usage(text: &str, canonical: &str, prefix: &str) -> (usize, usize) {
+#[cfg(test)]
+pub(crate) fn term_usage(text: &str, canonical: &str, prefix: &str) -> (usize, usize) {
     assert!(
         canonical.starts_with(prefix) && canonical != prefix,
         "JA_TERMS の `{prefix}` は `{canonical}` の真の接頭辞でなければならない"

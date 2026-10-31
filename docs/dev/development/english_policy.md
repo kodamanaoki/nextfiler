@@ -237,7 +237,9 @@ unless it is listed in `PENDING_JA` — the documents that D2/D3 have not transl
 file that no longer contains Japanese also fails, so the list can only shrink, and D2/D3 remove
 entries as they go; it has been empty since D3 finished (#2858). The glossary is exempt because its
 Japanese column is the point of it, and so are the documents listed in `JAPANESE_BY_DESIGN` with
-the reason their Japanese is data (§2).
+the reason their Japanese is data (§2). A document that is English except for a few Japanese
+literals (such as the shell text quoted in `commands.md`) is listed in `JAPANESE_LITERALS`
+instead, which allows only those literals and keeps the rest of the file under the check.
 
 The same test also checks the GitHub Issue templates under `.github/ISSUE_TEMPLATE/`, which are
 not Markdown: from D5 (#2597) on they must not contain Japanese, with no pending list.

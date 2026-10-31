@@ -1,6 +1,6 @@
 //! `docs/user/` がユーザー向けであり続けることと、リポジトリ全体の Markdown のリンクが
 //! 解決することを担保する（#1512）。
-//! The Markdown half of the Japanese spelling check (#1607) was dropped in #2858; see `JA_TERMS`.
+//! 表示用語の表記の検査（#1607）は #2858 で外した（`JA_TERMS` の doc を参照）。
 //!
 //! どれも「人が書いて人が古くする」種類の性質なので、機械で押さえる。
 //!

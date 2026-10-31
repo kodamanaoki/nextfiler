@@ -43,17 +43,23 @@ const JAPANESE_BY_DESIGN: &[(&str, &str)] = &[
          Japanese Windows gives copies (english_policy.md §2)",
     ),
     (
-        "docs/dev/specs/operations/commands.md",
-        "its examples are Japanese data: the shell's permanent-deletion prompt and the copy suffix \
-         that Japanese Windows appends, which the rename suffix removal matches \
-         (english_policy.md §2)",
-    ),
-    (
         "docs/dev/specs/operations/incremental_search.md",
         "its migemo examples and the Japanese catalog's status-bar text are Japanese data \
          (english_policy.md §2)",
     ),
 ];
+
+/// Documents that are English except for a few Japanese literals, with the reason.
+///
+/// Unlike [`JAPANESE_BY_DESIGN`], the file stays under the check: only the listed literals are
+/// allowed, so Japanese prose added anywhere else in it still fails. Each literal must still occur
+/// in the file (`every_pending_document_still_needs_translation`).
+const JAPANESE_LITERALS: &[(&str, &[&str], &str)] = &[(
+    "docs/dev/specs/operations/commands.md",
+    &["完全に削除しますか?", " - コピー"],
+    "the permanent-deletion prompt of the Japanese shell, and the copy suffix that Japanese \
+     Windows appends, which the rename suffix removal matches (english_policy.md §2)",
+)];
 
 fn markdown_files() -> Vec<String> {
     let files: Vec<String> = common::tracked_files()
@@ -79,7 +85,19 @@ fn markdown_outside_the_pending_list_is_english() {
         }
         let text = fs::read_to_string(common::repo_root().join(&rel))
             .unwrap_or_else(|e| panic!("cannot read {rel}: {e}"));
-        match text.lines().position(contains_japanese) {
+        let allowed: &[&str] = JAPANESE_LITERALS
+            .iter()
+            .find(|(f, _, _)| *f == rel)
+            .map_or(&[], |(_, literals, _)| literals);
+        let without_literals = |line: &str| {
+            allowed
+                .iter()
+                .fold(line.to_string(), |acc, literal| acc.replace(literal, ""))
+        };
+        match text
+            .lines()
+            .position(|line| contains_japanese(&without_literals(line)))
+        {
             Some(line) => japanese.push(format!("{rel}:{}", line + 1)),
             None => english += 1,
         }
@@ -143,10 +161,19 @@ fn every_pending_document_still_needs_translation() {
             stale.push(format!("{rel}: has no Japanese left"));
         }
     }
+    for (rel, literals, _) in JAPANESE_LITERALS {
+        let text = fs::read_to_string(common::repo_root().join(rel))
+            .unwrap_or_else(|e| panic!("cannot read {rel}: {e}"));
+        for literal in *literals {
+            if !text.contains(literal) {
+                stale.push(format!("{rel}: `{literal}` no longer occurs"));
+            }
+        }
+    }
     assert!(
         stale.is_empty(),
-        "remove these lines from PENDING_JA / JAPANESE_BY_DESIGN in tests/english_docs_test.rs, \
-         so that the file stays English from now on:\n{}",
+        "remove these lines from PENDING_JA / JAPANESE_BY_DESIGN / JAPANESE_LITERALS in \
+         tests/english_docs_test.rs, so that the file stays English from now on:\n{}",
         stale.join("\n")
     );
 }
