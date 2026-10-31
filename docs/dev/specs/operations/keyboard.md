@@ -288,7 +288,7 @@ breadcrumb. You can also reassign it to any key as `focus-address-bar` in `[keyb
 the focused row belongs to and moves the focus to its heading. While the heading has the focus, `→` /
 `Enter` / `Space` expand it, and `↑` / `↓` move out to the neighboring item row. In a list that is
 not shown grouped, both do nothing as before (`←` / `→` in the grid display move horizontally). For
-details see [listview.md § Group display](../ui/listview.md) (section "Group display").
+details see [listview.md § Group display](../ui/listview.md#group-display-880).
 
 **Note**: `Ctrl+mouse wheel` is not handled by the binding table (`BINDINGS`) but directly by the
 `WM_MOUSEWHEEL` of the file list view (because it is a mouse operation, not a key). It cannot be
@@ -693,7 +693,7 @@ Keys that do not look up a command by default. If you assign one, it works as is
 | Editing keys | `Insert` / `End` | `End` moves to the end (control default). `Insert` is passed through, but there is no default so nothing happens (it was swallowed until #1576) |
 | `Shift`+editing keys | `Shift+Insert` / `Shift+End` | Same as above |
 | Arrows | `Left` / `Right` / `Up` / `Down` | Control default (cursor movement, horizontal movement in the grid, expanding / collapsing in the tree, collapsing a group heading). **In the details view `←` / `→` have no reaction to begin with** |
-| `Shift`+arrows | `Shift+Left` / `Shift+Right` / `Shift+Up` / `Shift+Down` | Range selection (`Shift+↑` / `Shift+↓`; in the grid also `Shift+←` / `Shift+→`). Along with the highlight, the checks (operation targets) follow through the passed range (#1423. For the convention see [chapter 6 of the list specification](../ui/listview.md) (section "Range selection with the keyboard")) |
+| `Shift`+arrows | `Shift+Left` / `Shift+Right` / `Shift+Up` / `Shift+Down` | Range selection (`Shift+↑` / `Shift+↓`; in the grid also `Shift+←` / `Shift+→`). Along with the highlight, the checks (operation targets) follow through the passed range (#1423. For the convention see [the list specification](../ui/listview.md#range-selection-with-the-keyboard-1423)) |
 | Page | `PageUp` / `PageDown` / `Shift+PageUp` / `Shift+PageDown` | Moves the focus by one page (control default; #878) |
 
 <!-- /free-keys:free -->
@@ -887,13 +887,11 @@ free.
 ---
 **Supplement**: Pressing **Enter** while the address bar has the focus navigates to the entered path.
 **Ctrl+Backspace** deletes the previous path segment (only the selected part if there is a
-selection). For details see [address_bar.md § Word deletion](../ui/address_bar.md) (section 4,
-"Word deletion (Ctrl+Backspace)").
+selection). For details see [address_bar.md § Word deletion](../ui/address_bar.md#4-word-deletion-ctrlbackspace).
 
 **Supplement**: While the subfolder completion candidates are open during path editing, the meaning of
 the keys changes. **↑** / **↓** select a candidate (merely selecting does not navigate to that place;
 **Enter** navigates), **Tab** confirms the selected candidate (the first one if none is selected), and
 **Escape** closes only the candidates and continues the path editing (pressing it once more ends the
 path editing itself as before). For details see
-[address_bar.md § 11 Subfolder completion](../ui/address_bar.md) (section 11, "Subfolder input
-completion").
+[address_bar.md § 11 Subfolder completion](../ui/address_bar.md#11-subfolder-input-completion-1377).

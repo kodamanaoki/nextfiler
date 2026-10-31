@@ -162,7 +162,7 @@ impl TreeController {
 
     /// ツリー選択がロック中か（#1898）。
     ///
-    /// ロック中の規約（`docs/dev/specs/ui/treeview.md`「選択のロック」）:
+    /// ロック中の規約（`docs/dev/specs/ui/treeview.md`「Selection lock」）:
     /// - 選択は動くがアクティブペインは移動しない。移動は Enter（`ILVN_ITEM_ACTIVATED`）。
     /// - ペインの移動にツリーは追随しない（`TreeViewPanel::on_url_changed` が止まる）。
     /// - BackSpace はツリー上の親ノードへ選択を移すだけ。

@@ -25,23 +25,6 @@ use nextfiler::infrastructure::i18n::contains_japanese;
 const PENDING_JA: &[&str] = &[
     // D3 #2595 — developer documents
     "docs/dev/specs/operations/commands.md",
-    "docs/dev/specs/ui/address_bar.md",
-    "docs/dev/specs/ui/components.md",
-    "docs/dev/specs/ui/dialogs/progress.md",
-    "docs/dev/specs/ui/dialogs/properties.md",
-    "docs/dev/specs/ui/drive_bar.md",
-    "docs/dev/specs/ui/folder_bar.md",
-    "docs/dev/specs/ui/home_view.md",
-    "docs/dev/specs/ui/layout.md",
-    "docs/dev/specs/ui/listview.md",
-    "docs/dev/specs/ui/popup_menu.md",
-    "docs/dev/specs/ui/status_bar.md",
-    "docs/dev/specs/ui/tab_control.md",
-    "docs/dev/specs/ui/tags.md",
-    "docs/dev/specs/ui/theme.md",
-    "docs/dev/specs/ui/toast_notification.md",
-    "docs/dev/specs/ui/toolbar.md",
-    "docs/dev/specs/ui/treeview.md",
 ];
 
 /// Documents that contain Japanese on purpose, with the reason.

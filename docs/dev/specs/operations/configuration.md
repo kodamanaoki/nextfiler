@@ -94,7 +94,7 @@ written by saves during a run, such as when a bookmark or a connection is confir
 
 | Field | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `x` / `y` | `i32` | `100` / `100` | The upper-left coordinates of the window. **Workspace coordinates** (real pixels) derived from `rcNormalPosition` of `GetWindowPlacement`, and restoring is also done with `SetWindowPlacement`. **At startup it is verified that the window is not off screen**, and if it is not on any monitor it returns to the center of the primary monitor (the settings are not rewritten; [UI specification](../ui/layout.md) (section "Restoring the window position and returning from off screen", #1419)) |
+| `x` / `y` | `i32` | `100` / `100` | The upper-left coordinates of the window. **Workspace coordinates** (real pixels) derived from `rcNormalPosition` of `GetWindowPlacement`, and restoring is also done with `SetWindowPlacement`. **At startup it is verified that the window is not off screen**, and if it is not on any monitor it returns to the center of the primary monitor (the settings are not rewritten; [UI specification](../ui/layout.md#restoring-the-window-position-and-returning-from-off-screen-1419)) |
 | `width` / `height` | `i32` | `1024` / `768` | The window size |
 | `is_maximized` | `bool` | `false` | The maximized state |
 | `is_dual_pane` | `bool` | `false` | Whether the view is split into two panes |
@@ -692,8 +692,8 @@ scope of the right-click menu),
 The text color of the **name** in the list is changed per extension group, and items with the hidden
 attribute are shown in a faded color (#865). In addition, a file name built to disguise itself is
 shown with the highest priority in a warning color (#1372). The color of the name reaches only the
-name; the Size, Type and Created columns stay in the default color (for details see "Rendering" in
-the [ListView specification](../ui/listview.md)). **Only the Modified column** is on a separate axis
+name; the Size, Type and Created columns stay in the default color (for details see "Drawing" in
+the [ListView specification](../ui/listview.md#9-drawing)). **Only the Modified column** is on a separate axis
 and can change its color per band of the time elapsed since the last modification (#1416; off by
 default). A settings file with no such section is treated as the default (coloring with the built-in
 palette, hidden items faded, disguised names in the warning color, and no coloring by elapsed time).
@@ -1223,7 +1223,7 @@ natural = true
 - When enabled the order is `img1 / img2 / img10`; when disabled it is plain lexicographic order,
   `img1 / img10 / img2`. For the details of the rule (the handling of leading zeros, and the range
   where it does not match Explorer) see
-  [the "Natural sort" section of listview.md](../ui/listview.md).
+  [the "Natural-order sort" section of listview.md](../ui/listview.md#natural-order-sort-1357).
 - It is switched from "View > File list" of the settings dialog. At the moment OK is pressed, the
   lists and trees of all open panes and all tabs are re-sorted **immediately** (no restart and no
   re-enumeration are needed).
@@ -1803,8 +1803,7 @@ clipboard_history_size = 15
 - **Clouds / connection destinations are best effort.** It is written back only when
   `WritableFileSystem::timestamp_change_support()` of the destination FS returns something other than
   `None` (the declaration is in
-  [the table of section 4.3](../ui/dialogs/properties.md) (section 4.3, "Capability query on the
-  FileSystem side")). Even if the write-back fails, **the transfer itself is not made to fail** (the
+  [the table of section 4.3](../ui/dialogs/properties.md#43-filesystem-support-capability-query)). Even if the write-back fails, **the transfer itself is not made to fail** (the
   bytes have already been carried, and calling the failure to align the times "the copy failed"
   would be contrary to the facts). The failure is left in the warn log.
 - **Under a reparse point (junction / symbolic link) is out of scope.** The scan of the source does
@@ -2720,7 +2719,7 @@ alternating_row_dark  = "#353535"
   reversed. #1937 resolved it by putting a lower bound of hue into `accent_wash`. The lower bound
   applies to every accent whose HSV saturation falls below 60%, so even with a hue the actual
   value of the tint moves).
-  For details and measured values, see [the "Rendering" section of the ListView spec](../ui/listview.md).
+  For details and measured values, see [the "Drawing" section of the ListView spec](../ui/listview.md#9-drawing).
 - The color is held as a string, and **an unreadable spelling discards only that key** and falls
   back to the derived color (the same reason as `file_colors` — if it were held as a type, an
   error in one value would make the deserialization of the whole `AppConfig` fail, and
@@ -2742,7 +2741,7 @@ alternating_row_dark  = "#353535"
   rebuilt) and the high contrast switch are all covered automatically. Distributing the value by
   another route would leave newly created tabs alone without the setting.
 - For the priority of overlap (the relationship with selection, hover and the cursor row), see
-  [the "Rendering" section of the ListView spec](../ui/listview.md).
+  [the "Drawing" section of the ListView spec](../ui/listview.md#9-drawing).
 
 Implementation: `src/domain/config.rs` (the 3 keys of `ThemeConfig`) ·
 `src/presentation/theme/color_tokens.rs` (the derivation of `list_alternating_fill`) ·
@@ -2813,7 +2812,7 @@ auto_hide = false
   `filter`. There is an ON/OFF checkbox in "View › File list" of the settings dialog.
 - It is **application-wide, not per folder (`folder_views`)**. The value of this setting is that
   "it fits every time at the place opened", so if it had to be turned on folder by folder, the
-  [auto-fit on explicit operation](../ui/listview.md) (the "Auto-fit (#1499)" section of the list view spec;
+  [auto-fit on explicit operation](../ui/listview.md#autofit-1499) (in the list view spec;
   double-click on a column boundary / right-click on the header; #1499) would be enough, and the
   point of separating it as a setting would be lost. It is a decision of the same shape as the
   reason `sort` of sorting is application-wide.
@@ -2825,12 +2824,11 @@ auto_hide = false
   they are when it returns to off (the moment it is turned off in the settings dialog, the resolved
   saved widths are fetched again for all open tabs).
 - The trigger for refitting and the measured load are in the [list view
-  spec](../ui/listview.md) (the "Always-on auto-fit (#1829)" section).
+  spec](../ui/listview.md#always-autofit-1829).
 - **`auto_hide` is on by default.** What is hidden is only the drawing, and the manual
   show/hide of columns (`visible_columns` of `folder_views`) is not rewritten. When it is turned
   off, the columns at the right edge are cut off outside the pane, as before. The decision rule and
-  the priority are in the [list view spec](../ui/listview.md) (the "Automatic hiding of columns
-  (#1422)" section).
+  the priority are in the [list view spec](../ui/listview.md#automatic-hiding-of-columns-1422).
 
 Implementation: `src/presentation/itemviews/item_list_view/autofit.rs` (flag, mark, debounce,
 execution) ·

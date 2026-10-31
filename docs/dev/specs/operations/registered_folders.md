@@ -29,7 +29,7 @@ pub struct RegisteredFolder {
 
 - `alias` (#1461) is an alias for opening with `/alias`. For the spelling rules, the handling of
   duplicates and the resolution order (takes precedence over built-in folder names), see
-  [address bar specification §12](../ui/address_bar.md) (section 12, "Folder aliases").
+  [address bar specification §12](../ui/address_bar.md#12-folder-aliases-1461).
 
 - An entry that lacks `path` (or has only whitespace) causes **only that entry** to be discarded at load
   time (#1289). The whole config file and the other entries are not dragged along. For the details, see

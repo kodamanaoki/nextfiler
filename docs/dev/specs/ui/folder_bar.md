@@ -1,44 +1,44 @@
-# フォルダーバー（登録フォルダー常設バー）仕様
+# Folder Bar (the permanent bookmark bar) Specification
 
-## 1. 概要
+## 1. Overview
 
-`FolderBar` は登録フォルダー（[登録フォルダー](../operations/registered_folders.md)）を **1 件 1 ボタン**で常時並べる自前描画コントロールです（#1431）。ヘッダー帯（Mica、#822）の**コマンドバー行の下に足す 3 行目**で、クリックでアクティブペインを移動し、ファイルのドロップでそのフォルダーへコピー / 移動します。
+`FolderBar` is an owner-draw control that always lays out the bookmarks ([bookmarks](../operations/registered_folders.md)) as **one button per bookmark** (#1431). It is the **third row added below the command bar row** of the header band (Mica, #822); clicking moves the active pane, and dropping files copies / moves them to that folder.
 
-- **ウィンドウクラス:** 自前登録 `NextFilerFolderBar`（`WS_CHILD | WS_CLIPSIBLINGS`。既定は非表示で、`layout_header` が表示状態を見て可視にする）
-- **親:** メインウィンドウの**直接の子**。ドロップの受け口（`ExternalDropTarget`）が `GetParent` の `GWLP_USERDATA` から `WindowState` を引くため、帯の内側の子にしない
-- **実装ファイル:** `src/presentation/components/folder_bar.rs` ＋ `folder_bar/{state,renderer,event_handler,accessible}.rs`（`accessible.rs` は支援技術への公開。[アクセシビリティ](../../development/accessibility.md)）
-- **コントローラー:** `src/presentation/windows/window_state/folder_bar_controller.rs`（`FolderBarController`。一覧の同期とバーからの要求の処理）
+- **Window class:** its own registered `NextFilerFolderBar` (`WS_CHILD | WS_CLIPSIBLINGS`. Hidden by default; `layout_header` looks at the visibility state and makes it visible)
+- **Parent:** a **direct child** of the main window. It is not made a child inside the band, because the drop target (`ExternalDropTarget`) looks up `WindowState` from the `GWLP_USERDATA` of `GetParent`
+- **Implementation files:** `src/presentation/components/folder_bar.rs` + `folder_bar/{state,renderer,event_handler,accessible}.rs` (`accessible.rs` is the exposure to assistive technology. [Accessibility](../../development/accessibility.md))
+- **Controller:** `src/presentation/windows/window_state/folder_bar_controller.rs` (`FolderBarController`. Synchronizes the list and handles requests from the bar)
 
-描画・hover・親への通知はパンくず（#676）とコマンドバー（#677）の流儀に揃えてあります。
+Drawing, hover and notification to the parent follow the manner of the breadcrumb (#676) and the command bar (#677).
 
-| 操作 | 結果 |
+| Operation | Result |
 | --- | --- |
-| 左クリック | アクティブペインでそのフォルダーへ移動 |
-| 中クリック | 新しいタブで開く（`open_path_in_background_tab`。設定 `new_tab_find_existing` も効く） |
-| 右クリック / `Shift+F10` / アプリケーションキー | ポップアップ［開く・新しいタブで開く・もう一方のペインで開く］ |
-| 「»」のクリック | 入りきらなかった登録フォルダーのポップアップ一覧。選ぶとアクティブペインで移動 |
-| ファイルのドロップ | そのフォルダーへコピー / 移動（§7） |
+| Left click | Move to that folder in the active pane |
+| Middle click | Open in a new tab (`open_path_in_background_tab`. The setting `new_tab_find_existing` also applies) |
+| Right click / `Shift+F10` / Application key | Popup [Open, Open in New Tab, Open in Other Pane] |
+| Click on "»" | A popup list of the bookmarks that did not fit. Choosing one moves to it in the active pane |
+| Drop of files | Copy / move to that folder (§7) |
 
 ---
 
-## 2. 表示・非表示
+## 2. Showing and hiding
 
-既定は**非表示**です（`window.show_folder_bar = false`）。入口は 3 つです。
+It is **hidden** by default (`window.show_folder_bar = false`). There are 3 entry points.
 
-| 入口 | 内容 |
+| Entry point | Content |
 | --- | --- |
-| 表示メニュー「フォルダーバー(&6)」 | `IDM_VIEW_FOLDER_BAR`。チェック付き。表示メニューの英字キーは尽きているので、空いていた数字の `6` をニーモニックにしている |
-| コマンドパレット | `toggle-folder-bar`（別名 `folder-bar` / `bookmark-bar`）。既定キーは配らない（`[keybindings]` で割り当て可能。[コマンド仕様](../operations/commands.md)） |
-| 設定ダイアログ「表示 › レイアウト」パネル | 「フォルダーバーを表示する」チェックボックス（`ID_CHECK_FOLDER_BAR`、`panel_layout.rs`） |
+| View menu "Folder Bar(&6)" | `IDM_VIEW_FOLDER_BAR`. With a check mark. The letter keys of the View menu are used up, so the free digit `6` is made the mnemonic |
+| Command palette | `toggle-folder-bar` (aliases `folder-bar` / `bookmark-bar`). No default key is assigned (it can be assigned in `[keybindings]`. [Command specification](../operations/commands.md)) |
+| Settings dialog "View › Layout" panel | The "Show folder bar" checkbox (`ID_CHECK_FOLDER_BAR`, `panel_layout.rs`) |
 
-状態は `LayoutState::show_folder_bar` が持ち、`window.show_folder_bar` へ永続化します（[設定・構成](../operations/configuration.md)）。切り替えの入口は必ず `LayoutController::apply_bar_visibility` を通します（Mica の延長量・トーストの下端余白・レイアウトの引き直しをまとめた合流点。[レイアウト 2.3](layout.md#23-ヘッダー帯omnibar-行--コマンドバー行--フォルダーバー行)）。
+The state is held by `LayoutState::show_folder_bar` and persisted to `window.show_folder_bar` ([Settings and configuration](../operations/configuration.md)). The entry point of switching always goes through `LayoutController::apply_bar_visibility` (the merge point that gathers the Mica extension amount, the toast's bottom margin and the re-layout. [Layout 2.3](layout.md#23-header-band-address-bar-row--command-bar-row--folder-bar-row)).
 
-- 隠すと `Tab` 巡回の立ち寄り先からも外れます（`TabCycle::of` が `show_folder_bar` を見る）。隠す時点で帯にフォーカスがあれば、`rescue_focus_from_hidden_bar` がアクティブペインへ戻します。
-- 帯の高さは行の高さと行間の 2 項がまとめて足し引きされます。コマンドバーを隠していても、フォルダーバーだけを出せます（アドレスバー行の直下に詰まる）。
+- Hiding it also removes it from the stops of the `Tab` cycle (`TabCycle::of` looks at `show_folder_bar`). If the band has the focus at the moment of hiding, `rescue_focus_from_hidden_bar` returns it to the active pane.
+- For the height of the band, the 2 terms, the row height and the row gap, are added or subtracted together. Even with the command bar hidden, only the folder bar can be shown (it is packed directly below the address bar row).
 
 ---
 
-## 3. 構造体
+## 3. Structures
 
 ```rust
 pub struct FolderBar {
@@ -50,220 +50,220 @@ pub struct FolderBar {
 }
 ```
 
-| フィールド | 型 | 説明 |
+| Field | Type | Description |
 | --- | --- | --- |
-| `handle` | `HWND` | 自前ウィンドウクラス `NextFilerFolderBar` のハンドル |
-| `state` | `Box<FolderBarState>` | `GWLP_USERDATA` 経由で `wnd_proc` と共有する可変状態 |
-| `tooltip` | `Option<Tooltip>` | ボタン + 「»」ぶんのツールを持つツールチップ（§9） |
+| `handle` | `HWND` | The handle of its own window class `NextFilerFolderBar` |
+| `state` | `Box<FolderBarState>` | Mutable state shared with `wnd_proc` via `GWLP_USERDATA` |
+| `tooltip` | `Option<Tooltip>` | A tooltip that holds tools for the buttons + "»" (§9) |
 
-`FolderBarState` は登録の一覧（`items`）と**その世代**（`generation: Option<u64>`。まだ一度も受け取っていなければ `None`）、並べたボタンの矩形（`layouts`）、「»」の矩形（`chevron_rect`）、0 件のヒント文の矩形（`hint_rect`）、hover フェード（`hover`）、左 / 中 / 右ボタンの押下位置（`pressed` / `middle_pressed` / `right_pressed`。別々に持つ）、キーボードフォーカス（`focused`）、ファイルのドラッグが指しているボタン（`drag_hover`）、配色・フォント・DPI・Mica 可否を保持します。
+`FolderBarState` holds the list of registrations (`items`) and **its generation** (`generation: Option<u64>`. `None` if it has never received one), the rectangles of the laid-out buttons (`layouts`), the rectangle of "»" (`chevron_rect`), the rectangle of the hint text for 0 items (`hint_rect`), the hover fade (`hover`), the press positions of the left / middle / right buttons (`pressed` / `middle_pressed` / `right_pressed`. Held separately), the keyboard focus (`focused`), the button that a file drag is pointing at (`drag_hover`), and the colors, font, DPI and whether Mica is usable.
 
-`HitZone` は `Button(index)`（値は**登録の index**で配置の添字ではない）と `Chevron` の 2 種です。
+`HitZone` has 2 kinds, `Button(index)` (the value is **the index of the registration**, not the subscript of the layout) and `Chevron`.
 
-### トレイト `FolderBarOperation`（`components/specs.rs`）
+### Trait `FolderBarOperation` (`components/specs.rs`)
 
-`WindowState` は `Option<Box<dyn FolderBarOperation>>`（`UiComponents::folder_bar`）として持ち、テストでは `MockFolderBar` に差し替えます。
+`WindowState` holds it as `Option<Box<dyn FolderBarOperation>>` (`UiComponents::folder_bar`), and tests replace it with `MockFolderBar`.
 
-| メソッド | 説明 |
+| Method | Description |
 | --- | --- |
-| `set_folders(generation, folders)` | 並べる登録フォルダー（`FolderBarItem { label, path }`）とその世代を渡す。世代も中身も同じなら何もしない。項目が入れ替わったら押下・hover・ドラッグの指し先を捨てる |
-| `generation()` | いま並べている一覧の世代 |
-| `hidden_indices()` | 入りきらず「»」へ回った登録の index |
-| `resize(x, y, w, h)` / `set_visible(visible)` | 配置と表示 |
-| `apply_theme(theme, font, dpi)` / `set_mica_active(active)` | 配色・フォント・DPI と Mica 可否の反映 |
-| `apply_accessible_name()` | 支援技術向けの名前を現在のロケールで載せ直す（`acc-name-folder-bar`） |
-| `invalidate()` | 再描画 |
+| `set_folders(generation, folders)` | Passes the bookmarks to lay out (`FolderBarItem { label, path }`) and their generation. Does nothing if both the generation and the content are the same. When the items are replaced, discards the press, the hover and the target of the drag |
+| `generation()` | The generation of the list currently laid out |
+| `hidden_indices()` | The indices of the registrations that did not fit and went to "»" |
+| `resize(x, y, w, h)` / `set_visible(visible)` | Placement and visibility |
+| `apply_theme(theme, font, dpi)` / `set_mica_active(active)` | Reflect the colors, font, DPI and whether Mica is usable |
+| `apply_accessible_name()` | Puts the name for assistive technology on again in the current locale (`acc-name-folder-bar`) |
+| `invalidate()` | Redraw |
 
 ---
 
-## 4. レイアウト
+## 4. Layout
 
-行の高さは `constants::layout::FOLDER_BAR_HEIGHT`（28、96dpi）、上の行との間は `HEADER_ROW_GAP`。配置は `MainWindowLayout::layout_header` が決めます（コマンドバーを出していないときはその行ごと詰める）。ウィンドウ ID は `constants::id::FOLDER_BAR`。
+The row height is `constants::layout::FOLDER_BAR_HEIGHT` (28, at 96dpi), and the gap to the row above is `HEADER_ROW_GAP`. The placement is decided by `MainWindowLayout::layout_header` (when the command bar is not shown, the row is packed up together with it). The window ID is `constants::id::FOLDER_BAR`.
 
-ボタン列は `recompute_layout` が組み直します（幅・登録・フォント・DPI が変わるたび）。
+The button row is rebuilt by `recompute_layout` (every time the width, the registrations, the font or the DPI changes).
 
-| 項目 | 値（96dpi） |
+| Item | Value (96dpi) |
 | --- | --- |
-| 左右余白 `SIDE_PADDING` | 4 |
-| ボタン間 `BUTTON_GAP` | 2 |
-| ボタン内余白 `BUTTON_PADDING` | 6 |
-| グリフ `ICON_SIZE` ＋ 文字との間 `ICON_TEXT_GAP` | 16 ＋ 4 |
-| ボタンの最大幅 `BUTTON_MAX_WIDTH` | 200（超えるラベルは省略記号で切る） |
-| 「»」の幅 `CHEVRON_WIDTH` | 28 |
-| 縦の内側余白 `VERTICAL_INSET` / 角丸 `CORNER_RADIUS` | 2 / 4 |
+| Left and right margin `SIDE_PADDING` | 4 |
+| Between buttons `BUTTON_GAP` | 2 |
+| Padding inside a button `BUTTON_PADDING` | 6 |
+| Glyph `ICON_SIZE` + gap to the text `ICON_TEXT_GAP` | 16 + 4 |
+| Maximum width of a button `BUTTON_MAX_WIDTH` | 200 (a label that exceeds it is cut with an ellipsis) |
+| Width of "»" `CHEVRON_WIDTH` | 28 |
+| Vertical inner margin `VERTICAL_INSET` / corner radius `CORNER_RADIUS` | 2 / 4 |
 
-1 ボタンの幅は「余白 + グリフ + 間 + ラベルの実測幅 + 余白」を最大幅で頭打ちにしたものです。
+The width of one button is "padding + glyph + gap + measured width of the label + padding", capped at the maximum width.
 
-### 入りきらないとき（`fit_count`）
+### When they do not fit (`fit_count`)
 
-純関数 `fit_count(widths, avail, gap, chevron_w)` が「何個置けるか」と「『»』を置くか」を返します。
+The pure function `fit_count(widths, avail, gap, chevron_w)` returns "how many can be placed" and "whether to place '»'".
 
-- 全部入るなら「»」は置かない。
-- 入らないときは「»」の幅（と手前の間隔）を**先に確保**して、残りに入るところまで先頭から並べる（はみ出して描くより落とす。コマンドバーと同じ規則）。
-- 1 個も入らなくても「»」は置く（入りきらなかった全部への入口になる）。
-- 登録順は利用者が並べ替えた優先順位なので、**後ろから溢れさせる**。
+- If everything fits, "»" is not placed.
+- If they do not fit, the width of "»" (and the gap before it) is **reserved first**, and the rest are lined up from the head as far as they fit (dropping is preferred to drawing them overflowing. The same rule as the command bar).
+- Even if not even one fits, "»" is placed (it becomes the entrance to everything that did not fit).
+- The registration order is a priority the user has arranged, so they **overflow from the back**.
 
-「»」は `FolderBarController::on_overflow_requested` でポップアップを開き、`hidden_indices()` の項目だけを並べます。
+"»" opens a popup with `FolderBarController::on_overflow_requested` and lists only the items of `hidden_indices()`.
 
-### 0 件のとき
+### When there are 0 items
 
-ボタンも「»」も置かず、淡色のヒント文 `folder-bar-empty-hint`（「登録フォルダーはありません。フォルダーを登録するとここに並びます。」）を左寄せで描きます。キー名は書きません（`register-folder` は `[keybindings]` で付け替えられるので、固定のキーを案内すると付け替えた利用者に誤った案内になる）。
+Neither buttons nor "»" are placed, and the pale hint text `folder-bar-empty-hint` ("No bookmarks. Bookmarked folders appear here.") is drawn left-aligned. No key name is written (`register-folder` can be reassigned in `[keybindings]`, so announcing a fixed key would be wrong guidance for a user who reassigned it).
 
 ---
 
-## 5. 描画
+## 5. Drawing
 
-`renderer.rs` の `paint` がダブルバッファで描きます。通常時はボタンの枠も塗りも描かず帯と一体にし、hover / pressed / ドラッグの指し先のときだけ角丸バックプレートを敷きます（コマンドバーの `draw_button` と同じ規則）。
+`paint` in `renderer.rs` draws with a double buffer. Normally neither the frame nor the fill of a button is drawn, so it is one with the band, and the rounded backplate is laid only on hover / pressed / when it is the target of a drag (the same rule as `draw_button` of the command bar).
 
-- **Mica 有効時（#822）:** 32bpp DIB（`GlassBuffer`）へ描き、ラベルは `TextTheme`（`DrawThemeTextEx` の `DTT_COMPOSITED`）でアルファ付きに載せる。GDI の `DrawTextW` はアルファ 0 で消える。バックプレートは `AaCanvas`（GDI+）、グリフは 32bpp の `DrawIconEx`。帯の地は塗らず Mica を透かす（背景は親の `WM_PAINT` が**アルファ 0 へ塗り戻す**。[レイアウト 2.3](layout.md#23-ヘッダー帯omnibar-行--コマンドバー行--フォルダーバー行)・[テーマ](theme.md)）。
-- **Mica 無効時:** DDB ＋ 不透明の帯地 `bar_bg` へフォールバックする。
-- **グリフ:** フォルダーのグリフ（`glyph::FOLDER`）を現在の色・DPI で `HICON` に焼いて持つ（`rebuild_icon`。テーマ・DPI 変更で焼き直す）。
-- **配色:** コマンドバーの `CommandBarColors` を借り、ラベル色はパンくずの文字色、ヒント文はパンくずのシェブロン色（一段弱い）。
-- **hover:** フェード（#682、入場 167ms / 退場 83ms）。`WM_TIMER`（ID 1）でコマ送り。
-- **ハイコントラスト（#905）:** 塗らずに 1px 枠、角丸 0。
-- **ドラッグの指し先:** 押下と同じ濃さのバックプレートで強調する（`drag_hover`）。フォーカス枠は状態に依らず描く。
-- 「»」は UI フォントで `»` を描く（コマンドバーの「…」はコマンドの溢れで意味が違うので形を分けている）。
+- **With Mica enabled (#822):** draws into a 32bpp DIB (`GlassBuffer`), and puts the label on with alpha by `TextTheme` (`DTT_COMPOSITED` of `DrawThemeTextEx`). GDI's `DrawTextW` disappears at alpha 0. The backplate is `AaCanvas` (GDI+), and the glyph is a 32bpp `DrawIconEx`. The ground of the band is not painted, and Mica shows through (the background is **painted back to alpha 0** by the parent's `WM_PAINT`. [Layout 2.3](layout.md#23-header-band-address-bar-row--command-bar-row--folder-bar-row) and [Theme](theme.md)).
+- **With Mica disabled:** falls back to a DDB + the opaque band ground `bar_bg`.
+- **Glyph:** the folder glyph (`glyph::FOLDER`) is baked into an `HICON` in the current color and DPI and kept (`rebuild_icon`. Re-baked on a theme or DPI change).
+- **Colors:** borrows the `CommandBarColors` of the command bar; the label color is the text color of the breadcrumb, and the hint text is the chevron color of the breadcrumb (one step weaker).
+- **hover:** a fade (#682, 167ms in / 83ms out). Stepped by `WM_TIMER` (ID 1).
+- **High contrast (#905):** a 1px frame without fill, corner radius 0.
+- **Target of a drag:** emphasized with a backplate of the same strength as pressed (`drag_hover`). The focus frame is drawn regardless of the state.
+- "»" draws `»` in the UI font (the "…" of the command bar means something different, the overflow of commands, so the shapes are kept apart).
 
 ---
 
-## 6. 入力
+## 6. Input
 
-`event_handler.rs`。動作はすべて親への**投函**（`post_app_message`）で渡します。移動やポップアップは親の `WindowState` を書き換え、ポップアップはモーダルループを回すので、`wnd_proc` が握っている `&mut FolderBarState` の内側で走らせないためです（パンくずのフライアウトと同じ理由、#825 / #1714）。
+`event_handler.rs`. Every action is handed to the parent by **posting** (`post_app_message`). Moving and popups rewrite the parent's `WindowState`, and popups run a modal loop, so they must not run inside the `&mut FolderBarState` that `wnd_proc` is holding (the same reason as the breadcrumb's flyout, #825 / #1714).
 
-| 入力 | 動作 |
+| Input | Action |
 | --- | --- |
-| 左ボタン | 押下でフォーカスを取りキャプチャ。押下と離上が**同じ項目**だったときだけ `activate`（`same_zone`） |
-| 中ボタン | 同上で新しいタブ（`new_tab = true`）。「»」では何もしない |
-| 右ボタン | 押下と離上が同じ**ボタン**のときだけコンテキストメニュー（`context_menu_target`。「»」は対象のフォルダーを持たない） |
-| `←` `→` | フォーカス移動。端で止まる（巡回しない）。順序は「ボタン群 → 『»』」（`focus_order`） |
-| `Space` / `Enter` | フォーカス項目を開く（対になる `WM_CHAR` を捨てる。ポップアップのニーモニック不一致の警告音を防ぐ） |
-| `Shift+F10` / アプリケーションキー | フォーカス中のボタンのコンテキストメニュー（ボタンの左下から開く） |
-| `Tab` | 巡回の立ち寄り先: コマンドバー → **フォルダーバー** → ツリー（表示中だけ。`TabStop::FolderBar`）。着いたら `WM_SETFOCUS` が先頭の項目にフォーカス枠を出す。`WM_KILLFOCUS` で枠を消す |
+| Left button | On press, takes the focus and captures. `activate` only when the press and the release were on **the same item** (`same_zone`) |
+| Middle button | Same as above, with a new tab (`new_tab = true`). Does nothing on "»" |
+| Right button | A context menu only when the press and the release were on the same **button** (`context_menu_target`. "»" has no target folder) |
+| `←` `→` | Move the focus. Stops at the ends (does not cycle). The order is "the group of buttons → '»'" (`focus_order`) |
+| `Space` / `Enter` | Open the focused item (discards the paired `WM_CHAR`. Prevents the warning beep for a mismatched mnemonic of a popup) |
+| `Shift+F10` / Application key | The context menu of the focused button (opened from the lower left of the button) |
+| `Tab` | A stop of the cycle: command bar → **folder bar** → tree (only while shown. `TabStop::FolderBar`). On arrival, `WM_SETFOCUS` shows the focus frame on the first item. `WM_KILLFOCUS` removes the frame |
 
-ヒットテストの縦は矩形でなく帯全体で見ます（上下の余白でのクリックを落とさず、キャプチャ中に帯の外で離したクリックは項目扱いにしない）。
+The vertical hit test looks at the whole band, not the rectangle (a click on the upper or lower margin is not dropped, and a click released outside the band during capture is not treated as an item).
 
-### 親へ渡すメッセージ
+### Messages passed to the parent
 
-| `AppMessage` | 送るとき | 受け手 |
+| `AppMessage` | Sent when | Receiver |
 | --- | --- | --- |
-| `FolderBarActivated { index, generation, new_tab }` | ボタンの左 / 中クリック・`Space` / `Enter` | `FolderBarController::on_activated` |
-| `FolderBarContextMenuRequested { index, generation, x, y }` | ボタンの右クリック・`Shift+F10` | `FolderBarController::on_context_menu_requested`（ポップアップを開く。`&mut WindowState` を握らずに呼ぶ） |
-| `FolderBarOverflowRequested { generation, x, y }` | 「»」 | `FolderBarController::on_overflow_requested`（同上） |
+| `FolderBarActivated { index, generation, new_tab }` | Left / middle click of a button, `Space` / `Enter` | `FolderBarController::on_activated` |
+| `FolderBarContextMenuRequested { index, generation, x, y }` | Right click of a button, `Shift+F10` | `FolderBarController::on_context_menu_requested` (opens a popup. Called without holding `&mut WindowState`) |
+| `FolderBarOverflowRequested { generation, x, y }` | "»" | `FolderBarController::on_overflow_requested` (same as above) |
 
-**宛先は登録の index と、その index を数えた世代の組**で渡します。投函から処理までの間に一覧が変わると、同じ index が別のフォルダーを指しうるためです。`FolderBarController::resolve(state, index, generation)` は世代が一致するときだけパスを返し、食い違えば要求を捨ててバーを張り替えます（別のフォルダーへ移動するより 1 回空振りするほうが害が小さい）。
+**The destination is passed as a pair of the registration's index and the generation that counted that index.** This is because, if the list changes between the posting and the handling, the same index can point at a different folder. `FolderBarController::resolve(state, index, generation)` returns the path only when the generation matches, and if it mismatches, discards the request and re-lays the bar (a single no-op does less harm than moving to a different folder).
 
-移動は `NavigationController::navigate_to_path`（アクティブペイン）、新しいタブは `open_path_in_background_tab`（#1418）、もう一方のペインは `NavigationController::open_path_in_other_pane`（#1496）に合流します。
-
----
-
-## 7. ドロップ（#1431）
-
-ファイルをボタンへドロップすると、そのフォルダーへコピー / 移動します。一覧・ツリー・タブバーと同じ COM 実装 `ExternalDropTarget` に**面を 1 つ足しただけ**で、可否カーソル・修飾キー・右ドラッグメニュー・仮想ドラッグ・move の二重削除抑止は共有です。
-
-- 面: `DropSurface::FolderBar(HWND)`（`ExternalDropTarget::for_folder_bar`）。`FolderBar::new` が `RegisterDragDrop` し、`Drop` で `RevokeDragDrop` する。
-- 宛先: `DropDestination::RegisteredFolder { index, generation }`（[リストビュー](listview.md)「宛先の指し方」）。`folder_bar::drop_destination_at` が、バーへ `NFFB_DRAG_OVER` を送って「指しているボタンの index + 1」を受け、世代を同じ状態から読んで組む。ファイルのドラッグでないときは問い合わせない（hover を出さない）。
-- 解決: `FileOperationController::resolve_drop_target` → `resolve_registered_folder_drop_target`。`FolderBarController::resolve` で世代を確かめ、**世代の不一致・範囲外・合成ビュー（`is_synthetic_view`。検索結果・タグの一覧）は拒否**する。FS は登録フォルダーへの転送・ツリーのノードと同じく、アクティブペインのナビゲーターで解決する（`resolve_fs`）。
-- 「»」はドロップ先にならない。
-- 以降の可否（`evaluate_drop`）・修飾キー・右ドラッグメニュー・投入（`submit_transfer`）は既存と共通。
-- **手動内部 D&D（`drop_view_at`）は届かない**（タブバーと同じ）。
-- **スプリング（滞留で移動）は無い。** タブバーのような滞留タイマーを持たない。指しているボタンの強調はメニュー中も残す（`cancel_dwell_before_modal` が何もしない）。
-- **ドロップ説明（カーソル脇の「dstA へ移動」）を出す。** 背の低いバーのボタンは、シェルが描くドラッグ画像（大きなサムネイル）にちょうど覆われ、指しているボタンの強調が見えない（実機で確認）。そこでエクスプローラーと同じ `CFSTR_DROPDESCRIPTION` をドラッグ中の `IDataObject` へ書き、宛先の名前と効果を文字で出す（`itemviews/drop_description.rs`。文言は `drop-desc-move` / `drop-desc-copy` / `drop-desc-link`、`%1` はシェルが `display_label()` に置き換える）。出すのは**ボタンを可で指しているときだけ**（`description_target`）で、外れたら・離れたら・ドロップしたら外す。#2745 でタブバー・一覧・ツリーへ広げた（同じ受け口 `ExternalDropTarget` なので規則は共通。宛先名の引き方と文言の出し分けは下）。`IDataObject` は `DragOver` に渡らないので `DragEnter` で控える。
-  - 書き込むだけでは出ない（実機で確認）。2 つ要る: ①説明を出している間は `DragOver` のたびに、ドラッグ画像の窓（データの `DragWindow` 形式に窓ハンドルがある）へ `DDWM_UPDATEWINDOW`（`WM_USER + 3`）を投函して描き直させる（`drop_description::post_update`。窓はドラッグごとに 1 回だけ `drag_window` で引いて控える）。書き換えた直後に 1 回送るだけでは、続く `IDropTargetHelper::DragOver` が表示を作り直して説明を落とし、次に書き換えるまで出ない（実機で確認）。**外した後も、そのドラッグで一度でも書いていれば送り続ける**——外した直後の 1 回だけでは、効果が可のまま（右ドラッグでタグノードから通常のフォルダーへ移る等）だと前の文言が残る（#2745 で実機確認。禁止へ変わる外し方は印ごと消えるので出ない）②ドラッグ元が `IDragSourceHelper2::SetFlags(DSH_ALLOWDROPDESCRIPTIONTEXT)` を立てて画像を初期化している。NextFiler 自身のドラッグ（`drag_source::run_file_drag`）は `SHDoDragDrop` の前に同じ窓・同じデータで `InitializeFromWindow` をフラグ付きで済ませる。エクスプローラーからのドラッグは元から立っている。このフラグはどのドロップ先にも効くので、NextFiler から**外部**（エクスプローラー・デスクトップ）へドラッグしたときも相手の説明（「移動先: …」）が出るようになった。
-  - 宛先名と文言は `FileOperationController::drop_label_at` が決める。種類分けは可否カーソル・投入と同じ `resolve_drop_target` を通す（別々に導くと「移動」と出したのにタグ付与になる、といった食い違いになる）。
-    - フォルダーバーのボタン → 登録フォルダーの `display_label()`
-    - タブ → 帯が今表示している見出し（`TabControlOperation::caption`）
-    - 一覧のフォルダー行 → その行の名前。余白・ファイル行 → そのペインのアクティブタブの見出し
-    - ツリーのノード → ノードの表示文字列
-    - タグノード（#1770）→ 「タグ「X」を付ける」（`drop-desc-tag`。画像はリンク）
-    - ピン留めセクション内の並べ替え（#1899）→ 「ここへ並べ替え」（`drop-desc-reorder`）。転送ではないので「移動」と書かない
-    - 名前はどれも**シェルへ問い合わせずに**引く（`Tab::get_name` の表示名問い合わせは到達不能な NAS で固まる。`DragOver` のたびに呼ばれる）。見出しが無いときはパスだけから作る
-    - **列挙中のタブは見出しを使わない。** 見出しは列挙完了まで更新されないのに、現在地（＝宛先）は最初のバッチで進むので、旧フォルダー名を出すと転送先と食い違う。列挙中はカスタム名（#1437）→ パスだけから作った名前
-  - 書くのは**宛先か効果が変わったときだけ**（`description_step`。`DragOver` はマウスが止まっていても繰り返し来るうえ、エクスプローラーからのデータはプロセス越しのプロキシ）。外すのは自分が書いたときだけ（他の面やドラッグ元の説明を消さない）。
-  - **右ドラッグの間は出さない。** 離すとメニューで効果を選ぶので、修飾キーから求めた「移動」「コピー」はまだ決まっていない。タグノードだけは右ドラッグでもメニューを出さず付与する（#1770）ので出す。
-  - **クラウド・書庫が元の仮想ドラッグ（#597）では出ない。** `run_virtual_file_drag` はドラッグ画像そのものを作らず（`DoDragDrop` を画像なしで呼ぶ）、自前のデータオブジェクトは `SetData` を受けて捨てる。説明はドラッグ画像の窓が描くので、画像の無いドラッグでは書いても出ない。手動内部 D&D（`drop_view_at`）は OLE を通らないので書く先が無い。
+Moving merges into `NavigationController::navigate_to_path` (the active pane), a new tab into `open_path_in_background_tab` (#1418), and the other pane into `NavigationController::open_path_in_other_pane` (#1496).
 
 ---
 
-## 8. 一覧の同期
+## 7. Drop (#1431)
 
-登録フォルダーは全窓で 1 つの `RegisteredFolderManager` を共有し（#798）、変更の経路は多くあります。各経路にバーの更新を覚えさせる代わりに、**manager が中身の変わるたびに世代を進め**、バー側が世代を照合して食い違ったときだけ張り替えます。
+Dropping files on a button copies / moves them to that folder. It is **only one surface added** to `ExternalDropTarget`, the same COM implementation as the list, the tree and the tab bar, so the permission cursor, the modifier keys, the right-drag menu, the virtual drag and the suppression of the double deletion of move are shared.
 
-- `RegisteredFolderManager::generation()` / `snapshot()`（[登録フォルダー §2](../operations/registered_folders.md)）。中身が実際に変わった変更でだけ進み、何も変えない呼び出しでは進まない。
-- `FolderBarController::sync(state)`: バーの世代と manager の世代を比べ、違えば `snapshot()` から `FolderBarItem { label: display_label(), path }` を組んで `set_folders`。照合は安いので、呼び出しが重なっても害は無い。
-- `FolderBarController::notify_changed()`: 変更した側が呼ぶ。全窓へ `AppMessage::RegisteredFoldersChanged` を broadcast し、各窓が `sync` する（自窓も投函で受ける——呼び出し元は `&mut WindowState` を握った途中のことが多いため）。
+- Surface: `DropSurface::FolderBar(HWND)` (`ExternalDropTarget::for_folder_bar`). `FolderBar::new` calls `RegisterDragDrop`, and `Drop` calls `RevokeDragDrop`.
+- Destination: `DropDestination::RegisteredFolder { index, generation }` ([ListView](listview.md), "How the destination is pointed at"). `folder_bar::drop_destination_at` sends `NFFB_DRAG_OVER` to the bar, receives "the index of the button being pointed at + 1", and reads the generation from the same state to build it. It does not query when it is not a file drag (no hover is shown).
+- Resolution: `FileOperationController::resolve_drop_target` → `resolve_registered_folder_drop_target`. It checks the generation with `FolderBarController::resolve`, and **rejects a generation mismatch, out of range, and a synthetic view (`is_synthetic_view`. A list of search results or tags)**. The FS is resolved with the active pane's navigator, the same as for the transfer to a bookmark and the tree node (`resolve_fs`).
+- "»" does not become a drop target.
+- From here on, the permission (`evaluate_drop`), the modifier keys, the right-drag menu and the submission (`submit_transfer`) are common with the existing ones.
+- **The manual internal D&D (`drop_view_at`) does not reach it** (the same as the tab bar).
+- **There is no spring (move by dwelling).** It has no dwell timer like the tab bar. The emphasis of the button being pointed at is kept even during a menu (`cancel_dwell_before_modal` does nothing).
+- **It shows a drop description ("Move to dstA" beside the cursor).** The buttons of a short bar are exactly covered by the drag image the shell draws (a large thumbnail), and the emphasis of the button being pointed at cannot be seen (confirmed in-app). So it writes `CFSTR_DROPDESCRIPTION`, the same as Explorer, into the `IDataObject` during the drag, and shows the name and the effect of the destination in text (`itemviews/drop_description.rs`. The wording is `drop-desc-move` / `drop-desc-copy` / `drop-desc-link`, and `%1` is replaced by the shell with `display_label()`). It is shown **only while a button is pointed at as permitted** (`description_target`), and is removed when it leaves, when it is dropped away, or when it is dropped. #2745 extended it to the tab bar, the list and the tree (it is the same receiving port `ExternalDropTarget`, so the rules are common. How the destination name is drawn and how the wording is chosen are below). The `IDataObject` is not passed to `DragOver`, so it is kept at `DragEnter`.
+  - Writing alone does not show it (confirmed in-app). Two things are needed: (1) while a description is shown, at every `DragOver`, post `DDWM_UPDATEWINDOW` (`WM_USER + 3`) to the window of the drag image (the window handle is in the data's `DragWindow` format) to have it redrawn (`drop_description::post_update`. The window is looked up once per drag with `drag_window` and kept). Sending it just once right after rewriting is not enough, because the following `IDropTargetHelper::DragOver` rebuilds the display and drops the description, and it does not appear until the next rewrite (confirmed in-app). **Keep sending even after it leaves, if it was written even once in that drag**—only once right after it leaves would leave the previous wording when the effect stays permitted (moving from a tag node to an ordinary folder by right drag, etc.) (confirmed in-app in #2745. A leaving that changes to forbidden erases the mark together, so it is not shown). (2) The drag source sets `IDragSourceHelper2::SetFlags(DSH_ALLOWDROPDESCRIPTIONTEXT)` and has initialized the image. NextFiler's own drag (`drag_source::run_file_drag`) completes `InitializeFromWindow` with the flag, with the same window and the same data, before `SHDoDragDrop`. A drag from Explorer has it set from the start. This flag works for every drop target, so when NextFiler is dragged to the **outside** (Explorer, the desktop), the other side's description ("Move to: …") now appears too.
+  - The destination name and the wording are decided by `FileOperationController::drop_label_at`. The classification goes through the same `resolve_drop_target` as the permission cursor and the submission (if they were derived separately, there would be a discrepancy such as showing "Move" but doing a tag assignment).
+    - A button of the folder bar → the `display_label()` of the bookmark
+    - A tab → the heading the band is currently displaying (`TabControlOperation::caption`)
+    - A folder row of the list → the name of that row. A margin / a file row → the heading of the active tab of that pane
+    - A node of the tree → the display string of the node
+    - A tag node (#1770) → "Add tag "X"" (`drop-desc-tag`. The image is a link)
+    - Reordering within the Pinned section (#1899) → "Reorder here" (`drop-desc-reorder`). It is not a transfer, so "Move" is not written
+    - Every name is looked up **without querying the shell** (the display-name query of `Tab::get_name` freezes on an unreachable NAS. It is called at every `DragOver`). When there is no heading, it is built from the path alone
+    - **An enumerating tab does not use its heading.** The heading is not updated until the enumeration completes, but the current location (= the destination) advances at the first batch, so showing the old folder name would disagree with the transfer destination. During enumeration: the custom name (#1437) → a name built from the path alone
+  - It writes **only when the destination or the effect changes** (`description_step`. `DragOver` comes repeatedly even when the mouse is still, and the data from Explorer is a proxy across processes). It removes only what it wrote itself (it does not erase the descriptions of other surfaces or of the drag source).
+  - **It is not shown during a right drag.** On release a menu chooses the effect, so the "Move" / "Copy" obtained from the modifier keys is not yet decided. Only a tag node assigns without showing a menu even on a right drag (#1770), so it is shown there.
+  - **It is not shown in the virtual drag whose source is the cloud or an archive (#597).** `run_virtual_file_drag` does not make the drag image itself (it calls `DoDragDrop` without an image), and its own data object receives `SetData` and discards it. The description is drawn by the window of the drag image, so writing it does not make it appear in a drag without an image. The manual internal D&D (`drop_view_at`) does not go through OLE, so there is nowhere to write to.
 
-`notify_changed` を呼ぶ経路:
+---
 
-| 経路 | 場所 |
+## 8. Synchronizing the list
+
+The bookmarks share a single `RegisteredFolderManager` across all windows (#798), and there are many routes of change. Instead of making every route remember to update the bar, **the manager advances the generation every time the content changes**, and the bar side checks the generation and re-lays only when it mismatches.
+
+- `RegisteredFolderManager::generation()` / `snapshot()` ([Bookmarks §2](../operations/registered_folders.md)). It advances only on a change that actually changed the content, and does not advance on a call that changes nothing.
+- `FolderBarController::sync(state)`: compares the bar's generation with the manager's generation, and if they differ, builds `FolderBarItem { label: display_label(), path }` from `snapshot()` and calls `set_folders`. The check is cheap, so overlapping calls do no harm.
+- `FolderBarController::notify_changed()`: called by the side that made the change. It broadcasts `AppMessage::RegisteredFoldersChanged` to all windows, and each window calls `sync` (its own window receives it by posting too—the caller is often in the middle of holding `&mut WindowState`).
+
+The routes that call `notify_changed`:
+
+| Route | Place |
 | --- | --- |
-| `Q`（`register-folder`）によるトグル | `file_operation_controller/folder_registration.rs` の `handle_toggle_registered_folder` |
-| 項目の右クリックのトグル | 同 `handle_toggle_registered_folder_item` |
-| クラウド接続ダイアログ | `command_handler/network.rs` |
-| SharePoint の追加（3 か所） | `directory_listing_controller.rs`・`tree_controller.rs`・`main_window/app_messages.rs` |
-| 設定のインポート（config の読み直し） | `LayoutController::reload_from_config`（登録フォルダーの `load_state` の直後） |
+| Toggle by `Q` (`register-folder`) | `handle_toggle_registered_folder` in `file_operation_controller/folder_registration.rs` |
+| Toggle by right-clicking an item | `handle_toggle_registered_folder_item` in the same file |
+| Cloud connection dialog | `command_handler/network.rs` |
+| Adding a SharePoint (3 places) | `directory_listing_controller.rs`, `tree_controller.rs` and `main_window/app_messages.rs` |
+| Importing settings (re-reading the config) | `LayoutController::reload_from_config` (right after the bookmarks' `load_state`) |
 
-加えて、設定ダイアログは共有の manager を直接書き換えます。OK で全窓へ届く `on_settings_changed` が `show_folder_bar` を写したうえで `sync` します。**Cancel してもメモリ上の変更は残り通知は飛ばない**ので、`WM_ACTIVATE` でも自窓へ `RegisteredFoldersChanged` を投函して取りこぼしを拾います（モーダルを閉じた直後の `WM_ACTIVATE` は、そのモーダルを開いたハンドラーが `&mut WindowState` を握ったまま届くため、同期でなく投函にしている）。
+In addition, the settings dialog rewrites the shared manager directly. `on_settings_changed`, which reaches all windows on OK, copies `show_folder_bar` and then calls `sync`. **Even on Cancel the in-memory change remains and no notification is sent**, so `WM_ACTIVATE` also posts `RegisteredFoldersChanged` to its own window to pick up what was missed (the `WM_ACTIVATE` right after a modal is closed arrives while the handler that opened that modal is holding `&mut WindowState`, so it is posted rather than synchronous).
 
-起動時は `main_window_initializer` がバーを作った直後に一度 `sync` します。ロケール切替では `LocaleController` が `apply_accessible_name` を呼び直します。
-
----
-
-## 9. ツールチップ
-
-`components/tooltip.rs` の `Tooltip`（矩形単位のツール）を使い、**ボタン 1 個につき 1 ツール**でフルパス（`FolderBarItem::path`）を出します。「»」のツールは `folder-bar-overflow`（「その他の登録フォルダー」）。ツール数は登録数 + 「»」ぶんを確保し（最小 `TOOLTIP_MIN_CAPACITY` = 16）、足りなくなったら作り直します。使わないツールは空矩形・空文字で潰します。
+At startup, `main_window_initializer` calls `sync` once right after creating the bar. On a locale switch, `LocaleController` calls `apply_accessible_name` again.
 
 ---
 
-## 10. アクセシビリティ
+## 9. Tooltips
 
-`accessible.rs`（MSAA、#1222 の `accessibility/bar.rs` の共通部品）。詳細は [アクセシビリティ](../../development/accessibility.md)。
-
-- コンテナは `TOOLBAR`、名前は `acc-name-folder-bar`（「登録フォルダー」）。項目は `PUSHBUTTON`（名前は `display_label()`）、末尾に「»」（`BUTTONMENU` ＋ `HASPOPUP`）。既定アクションは「移動する」/「展開する」。
-- 公開順は「登録フォルダー全件 → 『»』」。child id は登録の index 由来。
-- **入りきらず「»」へ回ったボタンも `OFFSCREEN` で並べ、実行もできる**。実行は登録の index で送る（`do_default_action` → `activate`）ので画面に出ていなくても開ける（パンくずの省略された祖先と同じ考え方）。「»」は溢れがあるときだけ有効。
-- 状態の変化は `notify_changes`（`wnd_proc` の処理後）が WinEvent で通知する。
+It uses `Tooltip` of `components/tooltip.rs` (a tool per rectangle), and shows the full path (`FolderBarItem::path`) with **one tool per button**. The tool of "»" is `folder-bar-overflow` ("More bookmarks"). The number of tools is reserved as the number of registrations + the part for "»" (at least `TOOLTIP_MIN_CAPACITY` = 16), and it is rebuilt when it runs short. Tools not in use are crushed with an empty rectangle and an empty string.
 
 ---
 
-## 11. Win32 メッセージ
+## 10. Accessibility
 
-| メッセージ | 用途 |
+`accessible.rs` (MSAA, the common part of `accessibility/bar.rs` from #1222). For details, see [Accessibility](../../development/accessibility.md).
+
+- The container is `TOOLBAR`, and the name is `acc-name-folder-bar` ("Bookmarks"). The items are `PUSHBUTTON` (the name is `display_label()`), with "»" at the end (`BUTTONMENU` + `HASPOPUP`). The default action is "Jump" / "Expand".
+- The exposure order is "all the bookmarks → '»'". The child id derives from the index of the registration.
+- **The buttons that did not fit and went to "»" are also lined up as `OFFSCREEN`, and can be executed.** Execution is sent by the registration's index (`do_default_action` → `activate`), so they can be opened even when not on screen (the same idea as the omitted ancestors of the breadcrumb). "»" is enabled only when there is an overflow.
+- Changes of state are notified by WinEvent by `notify_changes` (after the processing of `wnd_proc`).
+
+---
+
+## 11. Win32 messages
+
+| Message | Use |
 | --- | --- |
-| `WM_PAINT` / `WM_ERASEBKGND` | 自前描画（背景消去は抑止） |
-| `WM_MOUSEMOVE` / `WM_MOUSELEAVE` | hover 追跡（`TrackMouseEvent`） |
-| `WM_TIMER`（ID 1） | hover フェードのコマ送り。進行中だけ張る |
-| `WM_LBUTTONDOWN` / `WM_LBUTTONUP` | 左クリック（移動 / 「»」のポップアップ） |
-| `WM_MBUTTONDOWN` / `WM_MBUTTONUP` | 中クリック（新しいタブ） |
-| `WM_RBUTTONDOWN` / `WM_RBUTTONUP` | 右クリック（コンテキストメニュー） |
+| `WM_PAINT` / `WM_ERASEBKGND` | Own drawing (background erasure is suppressed) |
+| `WM_MOUSEMOVE` / `WM_MOUSELEAVE` | hover tracking (`TrackMouseEvent`) |
+| `WM_TIMER` (ID 1) | Frame stepping of the hover fade. Set only while in progress |
+| `WM_LBUTTONDOWN` / `WM_LBUTTONUP` | Left click (move / popup of "»") |
+| `WM_MBUTTONDOWN` / `WM_MBUTTONUP` | Middle click (new tab) |
+| `WM_RBUTTONDOWN` / `WM_RBUTTONUP` | Right click (context menu) |
 | `WM_GETDLGCODE` / `WM_KEYDOWN` | `←` `→` `Space` `Enter` |
-| `WM_CONTEXTMENU` | キーボード由来（`lparam` が `(-1, -1)`）のときだけ、フォーカス中のボタンのコンテキストメニュー。`Shift+F10` は `WM_SYSKEYDOWN` で届くので `WM_KEYDOWN` では拾えず、`DefWindowProc` が `Shift+F10` とアプリケーションキーの両方をこれに変えて送ってくる（ドライブバーと同じ受け方）。マウスの右クリックは `WM_RBUTTONUP` が扱い `DefWindowProc` へ渡さないので、ここには来ない |
-| `WM_SETFOCUS` / `WM_KILLFOCUS` | フォーカス枠の表示 / 消去 |
-| `WM_GETOBJECT` | 支援技術（MSAA）への公開。`OBJID_CLIENT` のときだけ `accessible::on_get_object` が答える |
-| `NFFB_DRAG_OVER`（`WM_USER + 0x31`） | ファイルのドラッグ位置の問い合わせ。`lparam` はクライアント座標（`MAKELPARAM(x, y)`）。戻り値は「指している登録の index + 1」（0 = どこも指していない）。hover の表示も兼ねる（タブバーの `NFTB_DRAG_OVER` と同じ形） |
-| `NFFB_DRAG_LEAVE`（`WM_USER + 0x32`） | ドラッグがバーを離れた・終わった（`drag_hover` を消す） |
+| `WM_CONTEXTMENU` | Only when it comes from the keyboard (`lparam` is `(-1, -1)`), the context menu of the focused button. `Shift+F10` arrives as `WM_SYSKEYDOWN`, so it cannot be caught by `WM_KEYDOWN`, and `DefWindowProc` converts both `Shift+F10` and the Application key into this and sends it (received the same way as the drive bar). A mouse right click is handled by `WM_RBUTTONUP` and not passed to `DefWindowProc`, so it does not come here |
+| `WM_SETFOCUS` / `WM_KILLFOCUS` | Show / erase the focus frame |
+| `WM_GETOBJECT` | Exposure to assistive technology (MSAA). `accessible::on_get_object` answers only for `OBJID_CLIENT` |
+| `NFFB_DRAG_OVER` (`WM_USER + 0x31`) | A query of the position of a file drag. `lparam` is client coordinates (`MAKELPARAM(x, y)`). The return value is "the index of the pointed-at registration + 1" (0 = not pointing anywhere). It also serves for showing hover (the same form as `NFTB_DRAG_OVER` of the tab bar) |
+| `NFFB_DRAG_LEAVE` (`WM_USER + 0x32`) | The drag left the bar / ended (erases `drag_hover`) |
 
 ---
 
-## 12. 依存関係
+## 12. Dependencies
 
-| 依存先 | 用途 |
+| Dependency | Use |
 | --- | --- |
-| `constants::layout`（`FOLDER_BAR_HEIGHT` / `header_band_height`） | 行の高さと帯の高さ |
-| `windows/main_window_layout.rs` | `layout_header` が配置・表示を決める |
-| `window_state/folder_bar_controller.rs` | 一覧の同期・世代照合・移動 / ポップアップの処理 |
-| `application/registered_folder_manager.rs` | 一覧の単一ソース（`generation` / `snapshot`） |
-| `itemviews/external_drop_target.rs` | ドロップの受け口（`DropSurface::FolderBar`） |
-| `glass_buffer::{GlassBuffer, TextTheme}` / `gdiplus::AaCanvas` | Mica 面への描画 |
-| `components/tooltip.rs` | フルパスのツールチップ |
-| `components/menu_builder.rs` / `window_state/popup_host.rs` | コンテキストメニューと「»」の一覧（自前ポップアップ。[popup_menu.md](popup_menu.md)） |
-| `accessibility/bar.rs` | MSAA の共通部品 |
-| `presentation/glyph_icon.rs` | フォルダーのグリフ |
-| `keyboard/navigation.rs` | `TabStop::FolderBar`（`Tab` 巡回） |
+| `constants::layout` (`FOLDER_BAR_HEIGHT` / `header_band_height`) | The row height and the band height |
+| `windows/main_window_layout.rs` | `layout_header` decides the placement and visibility |
+| `window_state/folder_bar_controller.rs` | Synchronizing the list, checking the generation, handling the move / popup |
+| `application/registered_folder_manager.rs` | The single source of the list (`generation` / `snapshot`) |
+| `itemviews/external_drop_target.rs` | The receiving port of drops (`DropSurface::FolderBar`) |
+| `glass_buffer::{GlassBuffer, TextTheme}` / `gdiplus::AaCanvas` | Drawing onto the Mica surface |
+| `components/tooltip.rs` | The tooltip of the full path |
+| `components/menu_builder.rs` / `window_state/popup_host.rs` | The context menu and the list of "»" (own popup. [popup_menu.md](popup_menu.md)) |
+| `accessibility/bar.rs` | The common part of MSAA |
+| `presentation/glyph_icon.rs` | The folder glyph |
+| `keyboard/navigation.rs` | `TabStop::FolderBar` (the `Tab` cycle) |
 
 ---
 
-## 13. リソース管理
+## 13. Resource management
 
-- `state` は `GWLP_USERDATA` へ生ポインタで登録し、`Drop` で切り離してから `DestroyWindow` する（破棄後に `wnd_proc` が dangling を触らないため）。
-- `Drop` は hover タイマーを止め、`RevokeDragDrop` してから破棄する。フォルダーのグリフ `HICON` は `DestroyIcon` で解放する（テーマ・DPI 変更の焼き直しでも旧アイコンを先に破棄）。
-- ツールチップは `FolderBar` が持つ。親を共有する別のトップレベル窓なので破棄順に依存しない。
+- `state` is registered as a raw pointer in `GWLP_USERDATA`, and `Drop` detaches it before `DestroyWindow` (so that `wnd_proc` does not touch a dangling pointer after destruction).
+- `Drop` stops the hover timer, calls `RevokeDragDrop`, and then destroys. The `HICON` of the folder glyph is released with `DestroyIcon` (even on a re-bake for a theme or DPI change, the old icon is destroyed first).
+- The tooltip is held by `FolderBar`. It is a separate top-level window that shares the parent, so it does not depend on the order of destruction.

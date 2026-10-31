@@ -123,7 +123,7 @@ automatically.
 | --- | --- | --- |
 | Incremental search | `Shift+[A-Z]` | In the list on display, jumps the cursor to the item that starts with the typed characters. The modifier key can be changed with `[incremental_search]` (#1380). If you set a migemo dictionary, romaji also matches Japanese file names (the dictionary is not bundled). The matched part is highlighted in the list (#1469), and a marker for the match positions appears beside the scroll bar (#2294). While searching, `↑` / `↓` go to the previous / next match, `Ctrl+Space` marks all the matches, and you can also switch between prefix match and partial match and restrict the target to marked items only (#2293) |
 | Quick filter | `/` | Narrows the list on display in real time by the typed words (does not enumerate again) |
-| Tree filter | `/` (while the tree has focus; the command `tree-filter`) | Narrows the nodes of the tree in real time by the typed words. Only the matching folders and their ancestors are shown, and only nodes that are already loaded are searched (#1447; [tree view specification](ui/treeview.md) (the "Tree filter (#1447)" section)) |
+| Tree filter | `/` (while the tree has focus; the command `tree-filter`) | Narrows the nodes of the tree in real time by the typed words. Only the matching folders and their ancestors are shown, and only nodes that are already loaded are searched (#1447; [tree view specification](ui/treeview.md#tree-filtering-1447)) |
 | Held filter | `Shift+Enter` (while typing a filter) | Moves the current matching words into the held state. While held, the same matching words are applied again at every rebuild even when you move to another folder (per tab; not carried over to a new tab, a duplicate, a restore or a restart, #1347). **While held, folders are exempt from matching and are always shown** (the temporary quick filter being typed narrows folders as before, #2229). A held filter works across folder moves, so if folders were not visible you could not walk down into them. It is independent of the setting that applies it to operations |
 | Search mode | `S` | Enter search words and open the result as a `search://` location |
 | Empty folder search | Menu | Opens only the "effectively empty folders" below as the search result |
@@ -465,7 +465,7 @@ Detailed specification: [Incremental search](operations/incremental_search.md) /
 - **Group display**: in the details view (#880) and the grid view (#1291), divides the list into groups
   with heading bands and folding by Name / Type / Modified / Size. Metadata columns (date taken,
   artist, album and so on) can also be the criterion (#2570). The commands are `group-*`
-  (`group-none` and others) and `group-menu`. For details see [ListView group display](ui/listview.md) (the "Group display (#880)" section).
+  (`group-none` and others) and `group-menu`. For details see [ListView group display](ui/listview.md#group-display-880).
 - **Visual aids**: alternating row colors in the details view (opt-in, the setting
   `theme.alternating_rows`, #1430), dimming of the inactive pane (opt-in, the setting `[panes]`, #1429), stepwise icon size changes (View menu and `Ctrl`+wheel; saved per folder, #883), and
   rectangular (rubber-band) selection by mouse drag (list / grid, #838).
@@ -555,7 +555,7 @@ Detailed specifications: [ListView](ui/listview.md) / [TreeView](ui/treeview.md)
 - **Folder aliases**: in path editing in the address bar, the go-to (`L`) dialog, and the destination
   dialogs of copy / move / extract / link (#2706), `/name` (the alias of a bookmark, or a built-in
   folder name), `/$volume label` and `~` (home) are expanded before opening (#1461;
-  [address_bar.md §12](ui/address_bar.md) (the "Folder aliases (#1461)" section)).
+  [address_bar.md §12](ui/address_bar.md#12-folder-aliases-1461)).
 - **Move to the start / end** (`Ctrl+Home` / `Ctrl+End`): moves the cursor to the start / end of the
   list or tree. Together with `Ctrl+Shift` it becomes range selection (#1390).
 - **Per-modifier assignment of double-click** (`[navigation.double_click]`): you can assign a command

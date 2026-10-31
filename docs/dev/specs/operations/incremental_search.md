@@ -108,7 +108,7 @@ en: substring) and `status-search-tag-marked` (ja: マークのみ / en: marked 
 joined with `status-search-tag-separator` (ja: `・` / en: `, `) (`SearchController::search_status_text`). When search mode ends, it returns to the normal display (item count and so on).
 
 - **The query is shown for the whole search** (#2315). Even when the status bar is rewritten from a route unrelated to keystrokes — the selection-change notification when the cursor moves to a matching item, the completion of a disk-space query, the completion of a background job, a language change — it stays on the query display. Even when the selection is moved during a search with `Shift+↓` and the like, the query is shown instead of the selection count (the count display returns when the search ends). It takes precedence over the count display while processing (`status-processing`).
-- Implementation: the composition of status bar Part 0 (`StatusUiController::status_part0_text`) returns `SearchController::search_status_text` while searching. The search side does not write directly but calls `update_status_info`, and `end_search` also calls `update_status_info` itself to return to the count display (for the details, see [status_bar.md](../ui/status_bar.md), "Display during incremental search").
+- Implementation: the composition of status bar Part 0 (`StatusUiController::status_part0_text`) returns `SearchController::search_status_text` while searching. The search side does not write directly but calls `update_status_info`, and `end_search` also calls `update_status_info` itself to return to the count display (for the details, see [status_bar.md](../ui/status_bar.md#display-during-an-incremental-search-2315)).
 
 ### Highlighting the matched part (#1469)
 
