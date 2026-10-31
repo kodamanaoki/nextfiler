@@ -1,17 +1,20 @@
-//! FTP / FTPS ファイルシステム（#871）。
+//! FTP / FTPS file system (#871).
 //!
-//! 接続型 FS 基盤（#890、[`crate::infrastructure::connection_filesystem`]）の
-//! [`ConnectionProvider`](crate::domain::connection_provider::ConnectionProvider) を suppaftp
-//! （同期・rustls-ring）で実装する。`FtpProvider` を [`ConnectionPool`] +
-//! [`ConnectionFileSystem`] と組み合わせて `Arc<dyn FileSystem>` を得る。`ftp://`（平文）と
-//! `ftps://`（Explicit TLS）を単一プロバイダーで扱い、FTPS の証明書は指紋 TOFU で検証する。
+//! Implements the [`ConnectionProvider`](crate::domain::connection_provider::ConnectionProvider)
+//! of the connection file system base (#890, [`crate::infrastructure::connection_filesystem`])
+//! with suppaftp (synchronous, rustls-ring). Combining `FtpProvider` with [`ConnectionPool`] +
+//! [`ConnectionFileSystem`] yields an `Arc<dyn FileSystem>`. A single provider handles `ftp://`
+//! (plain text) and `ftps://` (Explicit TLS), and the FTPS certificate is verified by fingerprint
+//! TOFU.
 //!
-//! - [`provider`] — `ConnectionProvider` の FTP/FTPS 実装（接続・列挙・読み書き）。
-//! - [`session`] — 接続確立・TLS 昇格・証明書 TOFU 検証・エラー写像。
-//! - [`transfer`] — データ接続を同期 `Read`/`Write` へ橋渡しする転送ストリーム。
+//! - [`provider`] — the FTP/FTPS implementation of `ConnectionProvider` (connect, list, read,
+//!   write).
+//! - [`session`] — connection setup, TLS upgrade, certificate TOFU verification and error mapping.
+//! - [`transfer`] — the transfer stream that bridges a data connection to a synchronous
+//!   `Read`/`Write`.
 //!
-//! 証明書 TOFU（信頼ストア・rustls 検証器）は WebDAV over HTTPS（#870）と共用するため
-//! [`crate::infrastructure::cert_tofu`] に置く。
+//! The certificate TOFU (trust store and rustls verifier) is shared with WebDAV over HTTPS (#870),
+//! so it lives in [`crate::infrastructure::cert_tofu`].
 //!
 //! [`ConnectionPool`]: crate::infrastructure::connection_filesystem::ConnectionPool
 //! [`ConnectionFileSystem`]: crate::infrastructure::connection_filesystem::ConnectionFileSystem
@@ -22,7 +25,7 @@ mod repository;
 mod session;
 mod transfer;
 
-// 外部の実 FTP/FTPS サーバーに依存するライブ検証（`#[ignore]`、CI 非対象）。
+// Live verification that depends on an external real FTP/FTPS server (`#[ignore]`, not part of CI).
 #[cfg(test)]
 mod live_server_test;
 

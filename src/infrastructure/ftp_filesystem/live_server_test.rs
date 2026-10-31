@@ -1,27 +1,30 @@
-//! 実 FTP / FTPS サーバーに対するライブ検証（#871、`#[ignore]`・CI 非対象）。
+//! Live verification against a real FTP / FTPS server (#871, `#[ignore]`, not part of CI).
 //!
-//! 公開テストサーバー `test.rebex.net`（読み取り専用、user=demo / pass=password）に対して
-//! [`FtpConnections`] ホルダー経由の end-to-end フロー（プロファイル/資格情報登録 → 遅延接続 →
-//! 列挙 → ダウンロード）を検証する。plain FTP と Explicit FTPS（証明書 TOFU）の双方を確認する。
+//! Against the public test server `test.rebex.net` (read-only, user=demo / pass=password), it
+//! verifies the end-to-end flow through the [`FtpConnections`] holder (profile / credential
+//! registration → lazy connection → listing → download). It checks both plain FTP and Explicit
+//! FTPS (certificate TOFU).
 //!
-//! 外部ネットワーク・第三者サーバーに依存するため既定では実行しない。手動実行:
+//! It depends on an external network and a third-party server, so it is not run by default.
+//! Manual run:
 //! `cargo test --lib ftp_filesystem::live_server_test -- --ignored --nocapture`
 //!
-//! # 書き込み可能サーバー向け（#1828）
+//! # For a writable server (#1828)
 //!
-//! `MFMT`（更新日時の書き換え）は rebex では測れない（読み取り専用）。**書き込める FTP
-//! サーバー**を環境変数で指定したときだけ走るテストを別に置く（WebDAV(#870) / S3(#407) と
-//! 同じ方式）:
+//! `MFMT` (rewriting the modified time) cannot be measured on rebex (read-only). Separate tests are
+//! provided that run only when a **writable FTP server** is specified through environment
+//! variables (the same approach as WebDAV (#870) / S3 (#407)):
 //!
 //! ```text
 //! $env:NEXTFILER_FTP_HOST="127.0.0.1"; $env:NEXTFILER_FTP_PORT="21"
 //! $env:NEXTFILER_FTP_USER="tester";    $env:NEXTFILER_FTP_PASS="testpass"
-//! $env:NEXTFILER_FTP_DIR="/upload"     # 書き込めるディレクトリ（既定 "/"）
+//! $env:NEXTFILER_FTP_DIR="/upload"     # a writable directory (default "/")
 //! cargo test --lib ftp_filesystem::live_server_test -- --ignored --nocapture --test-threads=1
 //! ```
 //!
-//! 同じサーバーが Explicit FTPS なら `$env:NEXTFILER_FTP_SECURE="1"` も足すと、FTPS 専用の
-//! テスト（#2901 の 0 バイト `STOR`）も走る（平文前提のテストは FTPS 必須のサーバーでは落ちる）。
+//! If the same server is Explicit FTPS, adding `$env:NEXTFILER_FTP_SECURE="1"` as well also runs
+//! the FTPS-only test (the 0-byte `STOR` of #2901) (tests that assume plain text fail on a server
+//! that requires FTPS).
 
 use crate::domain::credential::Credential;
 use crate::domain::file_system::collect_directory;
@@ -36,7 +39,7 @@ const PORT: u16 = 21;
 const USER: &str = "demo";
 const PASS: &str = "password";
 
-/// 一時パスのホルダー（実データディレクトリを汚さない）。
+/// A holder at temporary paths (the real data directory is not polluted).
 fn temp_holder() -> (tempfile::TempDir, FtpConnections) {
     let dir = tempfile::tempdir().unwrap();
     let trusted = Arc::new(TrustedCertsStore::with_path(
@@ -59,12 +62,12 @@ fn creds() -> Credential {
 fn live_plain_ftp_register_list_and_download() {
     let (_d, h) = temp_holder();
 
-    // 平文 FTP は証明書手順なし。register → 遅延接続の FS を得る。
+    // Plain FTP has no certificate step. register → obtain the lazily connecting FS.
     let fs = h
         .register(HOST, PORT, USER, false, creds(), false)
         .expect("register plain ftp");
 
-    // ルート直下に pub ディレクトリがある。
+    // There is a pub directory directly under the root.
     let root = collect_directory(fs.as_ref(), Path::new("/")).expect("list root");
     let names: std::collections::BTreeSet<_> = root.iter().map(|i| i.name.as_str()).collect();
     assert!(
@@ -72,7 +75,7 @@ fn live_plain_ftp_register_list_and_download() {
         "root should contain 'pub'; got {names:?}"
     );
 
-    // /pub/example に readme.txt がある。
+    // There is a readme.txt in /pub/example.
     let example = collect_directory(fs.as_ref(), Path::new("/pub/example")).expect("list example");
     let ex_names: std::collections::BTreeSet<_> = example.iter().map(|i| i.name.as_str()).collect();
     assert!(
@@ -80,8 +83,9 @@ fn live_plain_ftp_register_list_and_download() {
         "expected readme.txt; got {ex_names:?}"
     );
 
-    // 親の LIST を名前で引く `stat`（#2162）: 実在は `Ok(true)`、不在は「全行が解析できて
-    // 名前が無い」ので `Ok(false)`。`Err` なら実サーバーの LIST 行に解析できないものがある。
+    // `stat` that looks up the parent's LIST by name (#2162): an existing item is `Ok(true)`, and
+    // an absent one is `Ok(false)` because "every line parsed and the name is absent". An `Err`
+    // means the real server's LIST has a line that cannot be parsed.
     assert!(
         fs.try_exists(Path::new("/pub/example/readme.txt"))
             .expect("stat readme")
@@ -91,7 +95,7 @@ fn live_plain_ftp_register_list_and_download() {
             .expect("stat missing: every LIST line should parse on rebex")
     );
 
-    // readme.txt をダウンロードして中身を読む。
+    // Download readme.txt and read its contents.
     use std::io::Read;
     let mut reader = fs
         .open_read(Path::new("/pub/example/readme.txt"))
@@ -102,16 +106,18 @@ fn live_plain_ftp_register_list_and_download() {
     println!("plain FTP readme.txt: {} bytes", buf.len());
 }
 
-/// 書き込み可能な実 FTP サーバーで `MFMT`（#1828）を測る。
+/// Measures `MFMT` (#1828) on a writable real FTP server.
 ///
-/// **モックでは原理的に測れないことを 2 つ見る**: ①サーバーが `MFMT` を受け付けるか
-/// （任意拡張なので実装していないサーバーが実在する）②**ディレクトリにも効くか**
-/// （#1486 のフォルダー日時保持が実際に使う対象。ファイルだけ許すサーバーがある）。
+/// **It looks at two things that a mock cannot measure in principle**: (1) whether the server
+/// accepts `MFMT` (it is an optional extension, so servers that do not implement it really exist),
+/// and (2) **whether it also works on directories** (the target that the folder time preservation
+/// of #1486 actually uses; some servers allow only files).
 ///
-/// 書き戻した値の確認は `LIST` 由来の一覧を通す——つまりアプリが実際に見る経路で突き合わせる。
-/// ただし **`LIST` は 6 か月より古いエントリの時刻を落として年に置き換える**（`May 17  2023`）
-/// ので、突き合わせは**日単位**で行う。「6 か月以内の日時」を定数で置くと、その定数が古く
-/// なった日からテストが落ちる時限装置になるため、精度ではなく固定できるほうを採る。
+/// The written-back value is confirmed through the listing derived from `LIST` — that is, matched
+/// along the route the app actually sees. However, **`LIST` drops the time of entries older than 6
+/// months and replaces it with the year** (`May 17  2023`), so the matching is done **by day**.
+/// Putting "a date-time within 6 months" in a constant would make a time bomb that fails the test
+/// from the day that constant gets old, so it takes what can be pinned rather than precision.
 #[test]
 #[ignore = "requires a writable FTP server (set NEXTFILER_FTP_* env vars)"]
 fn live_update_modified_time_over_ftp() {
@@ -142,10 +148,10 @@ fn live_update_modified_time_over_ftp() {
         "FTP declares MFMT support"
     );
 
-    // 2023-05-17T09:41:00Z。分単位で比較するため秒は 0 にしておく。
+    // 2023-05-17T09:41:00Z. Seconds are set to 0 because the comparison is by minute.
     let wanted = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_684_316_460);
 
-    // ── ファイル ────────────────────────────────────────────────────────
+    // ── File ────────────────────────────────────────────────────────────
     let file = join(&env.dir, "nextfiler-mfmt-test.txt");
     writable
         .create_file(Path::new(&env.dir), "nextfiler-mfmt-test.txt", None)
@@ -165,7 +171,7 @@ fn live_update_modified_time_over_ftp() {
         );
     }
 
-    // ── ディレクトリ ────────────────────────────────────────────────────
+    // ── Directory ───────────────────────────────────────────────────────
     let dir = join(&env.dir, "nextfiler-mfmt-test-dir");
     writable
         .create_dir(Path::new(&env.dir), "nextfiler-mfmt-test-dir", None)
@@ -180,11 +186,12 @@ fn live_update_modified_time_over_ftp() {
         println!("  read back: {got:?} (wanted {wanted:?})");
     }
 
-    // 後始末（失敗しても本体の結果は出し切ってから）。
+    // Cleanup (after the main results have been produced, even on failure).
     let _ = writable.delete_items(&[std::path::PathBuf::from(&file)], None, None, None, None);
     let _ = writable.delete_items(&[std::path::PathBuf::from(&dir)], None, None, None, None);
 
-    // ファイルへ効かないサーバーは `Unsupported` を返すはず（黙って成功してはならない）。
+    // A server that does not work on files should return `Unsupported` (it must not silently
+    // succeed).
     if let Err(e) = file_result {
         assert!(
             matches!(e, crate::domain::error::AppError::Unsupported),
@@ -193,13 +200,14 @@ fn live_update_modified_time_over_ftp() {
     }
 }
 
-/// `remove_empty_dir`（#2029）は `RMD` に乗る——子を持つディレクトリは `Err` で子を残し、空の
-/// ディレクトリは `Ok(Removed)` で消える。
+/// `remove_empty_dir` (#2029) rides on `RMD` — a directory with children gets `Err` and keeps its
+/// children, and an empty directory is removed with `Ok(Removed)`.
 ///
-/// `RMD` が空でないディレクトリを拒むのは RFC 959 が定めているのではなく、主要サーバー
-/// （vsftpd / ProFTPD / pyftpdlib / IIS）が `rmdir(2)` 相当で実装している性質なので、**実サーバーで
-/// 測る**（プロセス内の FTP サーバーは無い）。実測 2026-09-12: pyftpdlib 2.2.0 は子ありで
-/// `550 Directory not empty.` を返し、空にしたあとの `RMD` は 250 で通った。
+/// `RMD` refusing a non-empty directory is not laid down by RFC 959 but a property that the major
+/// servers (vsftpd / ProFTPD / pyftpdlib / IIS) implement as equivalent to `rmdir(2)`, so it is
+/// **measured on a real server** (there is no in-process FTP server). Measured 2026-09-12:
+/// pyftpdlib 2.2.0 returned `550 Directory not empty.` with children, and the `RMD` after emptying
+/// it went through with 250.
 #[test]
 #[ignore = "requires a writable FTP server (set NEXTFILER_FTP_* env vars)"]
 fn live_remove_empty_dir_over_ftp() {
@@ -233,18 +241,18 @@ fn live_remove_empty_dir_over_ftp() {
         .create_file(Path::new(&dir), "child.txt", None)
         .expect("create child file");
 
-    // 子を持つディレクトリは拒む。子は残る。
+    // A directory with children is refused. The child remains.
     let refused = writable.remove_empty_dir(Path::new(&dir));
     println!("RMD on non-empty dir -> {refused:?}");
     let child_survived = fs.exists(Path::new(&child));
 
-    // 空にしてから消す。
+    // Empty it, then remove it.
     let _ = writable.delete_items(&[std::path::PathBuf::from(&child)], None, None, None, None);
     let removed = writable.remove_empty_dir(Path::new(&dir));
     println!("RMD on empty dir     -> {removed:?}");
     let dir_gone = !fs.exists(Path::new(&dir));
 
-    // 後始末（拒まれずに残った場合）。
+    // Cleanup (in case it remained without being refused).
     let _ = writable.delete_items(&[std::path::PathBuf::from(&dir)], None, None, None, None);
 
     assert!(
@@ -259,7 +267,7 @@ fn live_remove_empty_dir_over_ftp() {
     assert!(dir_gone, "the emptied directory must be gone");
 }
 
-/// 書き込み可能サーバーの接続情報（環境変数）。
+/// Connection information of a writable server (environment variables).
 struct LiveFtpEnv {
     host: String,
     port: u16,
@@ -288,7 +296,7 @@ fn join(dir: &str, name: &str) -> String {
     format!("{}/{name}", dir.trim_end_matches('/'))
 }
 
-/// `LIST` は古いエントリの時刻を持たないため、比較は日に丸めて行う。
+/// `LIST` has no time for old entries, so the comparison is done rounded to days.
 fn to_days(t: std::time::SystemTime) -> u64 {
     t.duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() / 86_400)
@@ -300,7 +308,7 @@ fn to_days(t: std::time::SystemTime) -> u64 {
 fn live_ftps_tofu_probe_trust_and_list() {
     let (_d, h) = temp_holder();
 
-    // 証明書 TOFU: プローブ → 未登録なので New → 信頼登録。
+    // Certificate TOFU: probe → not yet registered so New → register trust.
     let captured = h.probe_cert(HOST, PORT).expect("probe cert");
     println!(
         "FTPS cert fingerprint: {} (status {:?})",
@@ -309,7 +317,7 @@ fn live_ftps_tofu_probe_trust_and_list() {
     h.trust_cert(HOST, PORT, &captured.fingerprint)
         .expect("trust cert");
 
-    // FTPS で register → 遅延接続の FS を得る。
+    // register over FTPS → obtain the lazily connecting FS.
     let fs = h
         .register(HOST, PORT, USER, true, creds(), false)
         .expect("register ftps");
@@ -321,7 +329,7 @@ fn live_ftps_tofu_probe_trust_and_list() {
         "ftps root should contain 'pub'; got {names:?}"
     );
 
-    // 2 回目のプローブは Match になる（信頼登録済み）。
+    // The second probe becomes Match (trust already registered).
     let again = h.probe_cert(HOST, PORT).expect("probe cert again");
     assert_eq!(
         again.status,
@@ -330,13 +338,13 @@ fn live_ftps_tofu_probe_trust_and_list() {
     );
 }
 
-/// 書き込み可能な実 FTPS サーバーで、0 バイトの `STOR` がすぐ確定することを測る（#2901）。
+/// Measures, on a writable real FTPS server, that a 0-byte `STOR` is finalized promptly (#2901).
 ///
-/// `NEXTFILER_FTP_SECURE=1` を足したときだけ走る（証明書は TOFU のプローブで信頼する）。
-/// 修正前は `create_file` と 0 バイトの `open_write` が、pyftpdlib 2.2.0（`TLS_FTPHandler`・
-/// `tls_data_required=True`）に対して 30 秒止まって `TimedOut` で失敗した（実測 2026-10-31）。
-/// モック（`transfer.rs` の `ftps_server`）は RST を 426 として返すだけなので、実サーバーが
-/// 本当に待たないことはここで確かめる。
+/// Runs only when `NEXTFILER_FTP_SECURE=1` is added (the certificate is trusted through the TOFU
+/// probe). Before the fix, `create_file` and a 0-byte `open_write` stalled for 30 seconds against
+/// pyftpdlib 2.2.0 (`TLS_FTPHandler`, `tls_data_required=True`) and failed with `TimedOut`
+/// (measured 2026-10-31). The mock (`ftps_server` in `transfer.rs`) only returns the RST as a 426,
+/// so that a real server really does not wait is confirmed here.
 #[test]
 #[ignore = "requires a writable FTPS server (set NEXTFILER_FTP_* env vars and NEXTFILER_FTP_SECURE=1)"]
 fn live_empty_upload_over_ftps() {
@@ -388,7 +396,7 @@ fn live_empty_upload_over_ftps() {
     println!("open_write(0 bytes)+flush -> {result:?} in {write_elapsed:?}");
     result.expect("0-byte upload over FTPS");
 
-    // 検証より先に片付ける（失敗してもサーバーに残さない）。
+    // Clean up before verifying (so nothing is left on the server even on failure).
     let sizes: Vec<_> = [&created, &written]
         .into_iter()
         .map(|path| (path, fs.get_item(Path::new(path)).map(|item| item.size)))

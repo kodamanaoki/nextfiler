@@ -1,26 +1,32 @@
-//! FTP / FTPS 転送ストリーム（#871）。
+//! FTP / FTPS transfer streams (#871).
 //!
-//! suppaftp の `retr_as_stream` / `put_with_stream` が返すデータ接続
-//! （[`TransferStream`]）を、同期の [`std::io::Read`] / [`std::io::Write`] へ橋渡しする。転送の間は
-//! [`SessionLease`] で 1 本の制御接続を占有し、ストリームが drop されると健全なら
-//! セッションはプールへ返る（I/O 失敗・中途終了時は [`SessionLease::poison`] で返却を抑止）。
+//! Bridges the data connection ([`TransferStream`]) returned by suppaftp's `retr_as_stream` /
+//! `put_with_stream` to the synchronous [`std::io::Read`] / [`std::io::Write`]. During the transfer
+//! one control connection is occupied through a [`SessionLease`], and when the stream is dropped
+//! the session returns to the pool if it is healthy (on an I/O failure or an early end, the return
+//! is suppressed with [`SessionLease::poison`]).
 //!
-//! # データ接続の finalize
+//! # Finalizing the data connection
 //!
-//! FTP はデータ接続とは別に制御接続へ転送完了応答（226）を返す。suppaftp では転送後に
-//! [`TransferStream::finish`] を呼んでデータ接続を閉じ、この応答を読む。応答の成否が転送の
-//! 成否そのものなので、本モジュールは **EOF（ダウンロード）／flush・drop（アップロード）で必ず
-//! finish** してエラーを伝播し、未完了のまま drop された場合は poison して中途セッションを
-//! プールへ返さない（転送が途中で切れたかどうかを応答だけでは区別しきれないため）。
+//! FTP returns the transfer completion reply (226) on the control connection, separately from the
+//! data connection. With suppaftp, [`TransferStream::finish`] is called after the transfer to close
+//! the data connection and read this reply. The success of the reply is the success of the
+//! transfer itself, so this module **always calls finish at EOF (download) / flush or drop
+//! (upload)** and propagates the error, and when dropped unfinished it poisons the session so that
+//! the halfway session is not returned to the pool (because the reply alone cannot fully tell
+//! whether the transfer was cut midway).
 //!
-//! suppaftp 12 から `TransferStream` は **drop でも自分で完了処理をする**（データ接続を閉じ、
-//! 制御接続で応答を待つ。失敗はログだけ）。中断（キャンセル・I/O 失敗）でそのまま drop すると、
-//! どうせ捨てるセッションの応答を `op_timeout`（既定 30 秒）まで待ってしまう。そこで中断の経路は
-//! [`discard`] を通し、**先に制御とデータの両ソケットを `shutdown` してから drop する**——応答の
-//! 読み取りは即座に失敗し、待ちは入らない（suppaftp 10 の「データ接続を閉じるだけ」と同じ速さ）。
+//! Since suppaftp 12, `TransferStream` **also finalizes by itself on drop** (closes the data
+//! connection and waits for the reply on the control connection; a failure only goes to the log).
+//! If it were dropped as is on an abort (cancel or I/O failure), it would wait up to `op_timeout`
+//! (30 seconds by default) for the reply of a session that is thrown away anyway. So the abort
+//! route goes through [`discard`], which **first `shutdown`s both the control and the data sockets
+//! and then drops** — reading the reply fails immediately and no wait occurs (as fast as the
+//! "just close the data connection" of suppaftp 10).
 //!
-//! ストリーム型パラメーター `T`（実体は crate 非公開の `RustlsStream`）は名指しできないため、
-//! [`TlsStream`] 境界のジェネリックにして型推論に委ねる（`RustlsFtpStream` 由来の 1 種のみ）。
+//! The stream type parameter `T` (really the crate-private `RustlsStream`) cannot be named, so it
+//! is made generic over the [`TlsStream`] bound and left to type inference (there is only the one
+//! kind that comes from `RustlsFtpStream`).
 
 use crate::domain::connection_provider::SessionLease;
 use crate::infrastructure::ftp_filesystem::session::FtpSession;
@@ -30,11 +36,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use suppaftp::{TlsStream, TransferStream};
 
-/// 中途の転送を、完了応答を待たずに捨てる（キャンセル・I/O 失敗・途中 drop）。
+/// Throws away a halfway transfer without waiting for the completion reply (cancel, I/O failure,
+/// drop midway).
 ///
-/// `TransferStream` の drop は制御接続で完了応答を読むので、そのまま落とすと応答の遅い
-/// （または返さない）サーバーで `op_timeout` まで止まる。セッションは poison して捨てるので
-/// 応答は要らない——両ソケットを先に閉じ、読み取りを即座に失敗させてから drop する。
+/// Dropping a `TransferStream` reads the completion reply on the control connection, so dropping it
+/// as is stalls up to `op_timeout` on a server that is slow to reply (or does not reply). The
+/// session is poisoned and thrown away, so the reply is not needed — close both sockets first,
+/// make the read fail immediately, and then drop.
 fn discard<T: TlsStream>(data: Option<TransferStream<T>>, lease: &mut SessionLease<FtpSession>) {
     if let Some(data) = data {
         let _ = data.get_ref().get_ref().shutdown(Shutdown::Both);
@@ -44,18 +52,22 @@ fn discard<T: TlsStream>(data: Option<TransferStream<T>>, lease: &mut SessionLea
     lease.poison();
 }
 
-/// アップロードのデータ接続を閉じ、完了応答（226）を読む。0 バイトでも待ちが入らない（#2901）。
+/// Closes the data connection of an upload and reads the completion reply (226). No wait occurs
+/// even for 0 bytes (#2901).
 ///
-/// suppaftp 12.2.1 の `TransferStream::finish` は、TLS のデータ接続を閉じる前に受信の残り
-/// （TLS 1.3 の session ticket）を読み捨てる drain を、**`write` が 1 度でも呼ばれたときだけ**行う。
-/// 1 バイトも書かないと drain が飛び、drop の `flush` で済んだハンドシェイクの受信の残りを
-/// 抱えたまま閉じるので OS が RST を送る。pyftpdlib はこの RST で SSL の shutdown を空回りさせて
-/// 226 を返さず、クライアントは `op_timeout`（既定 30 秒）まで止まる（実測 2026-10-31）。
+/// Before closing a TLS data connection, `TransferStream::finish` of suppaftp 12.2.1 does a drain
+/// that reads away and discards the remainder of the receive (the TLS 1.3 session ticket)
+/// **only when `write` has been called at least once**. If not a single byte is written, the drain
+/// is skipped, and the connection is closed still holding the receive remainder of the handshake
+/// that the `flush` at drop would have taken care of, so the OS sends an RST. With this RST,
+/// pyftpdlib idles its SSL shutdown and does not return 226, and the client stalls up to
+/// `op_timeout` (30 seconds by default) (measured 2026-10-31).
 ///
-/// 空の `write` を先に 1 回呼ぶと、rustls の `Stream::write` がハンドシェイクを完了させ、
-/// `TransferStream` も drain の経路に乗る。書き込み済みでも平文でも害は無い（0 バイトを送るだけ）。
-/// その失敗は記録だけして `finish` の結果を成否とする——ここで返すと `finish` を経ずに drop され、
-/// drop が同じ応答待ちをするため。
+/// Calling an empty `write` once first makes rustls's `Stream::write` complete the handshake, and
+/// `TransferStream` also gets on the drain route. It does no harm even if data was already written
+/// or the connection is plain text (it just sends 0 bytes). Its failure is only logged, and the
+/// result of `finish` decides success — returning here would drop it without going through
+/// `finish`, and the drop does the same wait for the reply.
 pub(crate) fn finish_upload<T: TlsStream>(mut data: TransferStream<T>) -> suppaftp::FtpResult<()> {
     if let Err(e) = data.write(&[]) {
         log::debug!("FTP upload: empty write before finish failed: {e}");
@@ -63,13 +75,14 @@ pub(crate) fn finish_upload<T: TlsStream>(mut data: TransferStream<T>) -> suppaf
     data.finish()
 }
 
-/// FTP ファイルのダウンロード用リーダー。
+/// Reader for downloading an FTP file.
 ///
-/// `data`（データ接続）を読み切る（EOF）と `finish` で制御応答を読み、健全なら
-/// リースがセッションをプールへ返す。途中で drop された場合は制御チャネルの同期がずれるため
-/// poison して再利用させない。
+/// When `data` (the data connection) is read to the end (EOF), it reads the control reply with
+/// `finish`, and if healthy the lease returns the session to the pool. If dropped midway, the
+/// synchronization of the control channel goes out of step, so it poisons the session to prevent
+/// reuse.
 pub(crate) struct FtpReader<T: TlsStream> {
-    /// データ接続。finalize でムーブして消費するため `Option`。
+    /// The data connection. An `Option` because finalize moves it out and consumes it.
     data: Option<TransferStream<T>>,
     lease: SessionLease<FtpSession>,
     finalized: bool,
@@ -84,11 +97,13 @@ impl<T: TlsStream> FtpReader<T> {
         }
     }
 
-    /// 転送完了応答（226/250）を読み、データ接続を閉じる。健全ならリースはそのままプールへ返る。
+    /// Reads the transfer completion reply (226/250) and closes the data connection. If healthy,
+    /// the lease returns to the pool as is.
     ///
-    /// `finish` の戻り値は**転送の成否そのもの**（426 Transfer aborted / 550 等なら
-    /// Err）。エラーは握り潰さず呼び出し側（`read`）へ伝播し、切り詰め・中断したダウンロードを
-    /// 「成功」と誤認させない（アップロード側 `FtpWriter::finalize`／`flush` と対称）。
+    /// The return value of `finish` is **the success of the transfer itself** (Err for 426
+    /// Transfer aborted / 550, etc.). The error is not swallowed but propagated to the caller
+    /// (`read`), so a truncated or aborted download is not mistaken for "success" (symmetric with
+    /// `FtpWriter::finalize` / `flush` on the upload side).
     fn finalize(&mut self) -> io::Result<()> {
         if self.finalized {
             return Ok(());
@@ -97,7 +112,8 @@ impl<T: TlsStream> FtpReader<T> {
         if let Some(data) = self.data.take()
             && let Err(e) = data.finish()
         {
-            // 転送異常。セッションを壊してプールへ返さず、エラーを伝播する。
+            // Transfer abnormality. Break the session so it is not returned to the pool, and
+            // propagate the error.
             self.lease.poison();
             return Err(io::Error::other(format!("FTP retr finish failed: {e}")));
         }
@@ -112,13 +128,15 @@ impl<T: TlsStream> Read for FtpReader<T> {
         };
         match data.read(buf) {
             Ok(0) => {
-                // データを読み切った → 制御応答（226）を読む。転送異常なら EOF でなくエラーを返す。
+                // The data was read to the end → read the control reply (226). On a transfer
+                // abnormality, return an error rather than EOF.
                 self.finalize()?;
                 Ok(0)
             }
             Ok(n) => Ok(n),
             Err(e) => {
-                // I/O 失敗はセッションを壊す。プールへ返さない（次の転送で再接続させる）。
+                // An I/O failure breaks the session. Do not return it to the pool (make the next
+                // transfer reconnect).
                 self.finalized = true;
                 discard(self.data.take(), &mut self.lease);
                 Err(e)
@@ -130,32 +148,35 @@ impl<T: TlsStream> Read for FtpReader<T> {
 impl<T: TlsStream> Drop for FtpReader<T> {
     fn drop(&mut self) {
         if !self.finalized {
-            // 途中で drop された（部分読み・キャンセル等）。データ接続を閉じ、制御チャネルの
-            // 同期ずれを避けるため poison して中途セッションをプールへ返さない。
+            // Dropped midway (partial read, cancel, etc.). Close the data connection, and to avoid
+            // the control channel going out of step, poison the session so the halfway session is
+            // not returned to the pool.
             discard(self.data.take(), &mut self.lease);
         }
     }
 }
 
-/// FTP ファイルのアップロード用ライター。
+/// Writer for uploading an FTP file.
 ///
-/// `put_with_stream` で開いたデータ接続へ書き込み、`flush`（共通層が転送後に必ず呼ぶ）または
-/// drop 時に `finish` で確定応答（226）を読む。`write` は毎回キャンセルを確認し、
-/// 要求されていれば中途セッションを poison してから中断エラーを返す。
+/// Writes to the data connection opened with `put_with_stream`, and reads the confirmation reply
+/// (226) with `finish` at `flush` (which the common layer always calls after the transfer) or at
+/// drop. `write` checks for cancellation every time, and if requested it poisons the halfway
+/// session and then returns an abort error.
 ///
-/// # `flush` の役割はエラー検出＋転送確定
+/// # The role of `flush` is error detection + transfer confirmation
 ///
-/// SFTP と異なり FTP のアップロードは finalize で初めてサーバーが確定応答を返す。共通層の
-/// クロス FS ループは転送後に必ず `flush` を呼ぶため、そこで finalize してサーバー側エラーを
-/// 伝播する。保険として drop 時にも未 finalize なら finalize を試みる（best-effort）。
+/// Unlike SFTP, an FTP upload gets its confirmation reply from the server only at finalize. The
+/// cross-FS loop of the common layer always calls `flush` after the transfer, so it finalizes
+/// there and propagates server-side errors. As a safety net, on drop too it tries to finalize if
+/// not yet finalized (best-effort).
 pub(crate) struct FtpWriter<T: TlsStream> {
     data: Option<TransferStream<T>>,
     lease: SessionLease<FtpSession>,
-    /// これまでに書き込んだ累積バイト数（進捗コールバック用）。
+    /// Cumulative number of bytes written so far (for the progress callback).
     written: u64,
-    /// 確定バイト数を通知する進捗コールバック（`None` なら通知しない）。
+    /// Progress callback that reports the confirmed byte count (`None` means no reporting).
     progress: Option<Arc<dyn Fn(u64) + Send + Sync>>,
-    /// チャンク間での中断に使うキャンセルトークン（`None` なら中断しない）。
+    /// Cancel token used to abort between chunks (`None` means no abort).
     cancel: Option<Arc<AtomicBool>>,
     finalized: bool,
 }
@@ -184,7 +205,8 @@ impl<T: TlsStream> FtpWriter<T> {
             .unwrap_or(false)
     }
 
-    /// データ接続を閉じ確定応答（226）を読む。成功でセッション健全（プールへ返る）。
+    /// Closes the data connection and reads the confirmation reply (226). On success the session
+    /// is healthy (returns to the pool).
     fn finalize(&mut self) -> io::Result<()> {
         if self.finalized {
             return Ok(());
@@ -202,7 +224,7 @@ impl<T: TlsStream> FtpWriter<T> {
         }
     }
 
-    /// 中途アップロードを破棄する（キャンセル・I/O 失敗時）。セッションを再利用させない。
+    /// Discards a halfway upload (on cancel or I/O failure). Does not let the session be reused.
     fn abort(&mut self) {
         self.finalized = true;
         discard(self.data.take(), &mut self.lease);
@@ -213,8 +235,9 @@ impl<T: TlsStream> Write for FtpWriter<T> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         if self.is_cancelled() {
             self.abort();
-            // `ErrorKind::Interrupted` は `write_all` が再試行の合図として扱い無限ループになるため
-            // 使わない。切断系（ConnectionReset 等）も避け、プールの自動再接続を誤誘発しない。
+            // Do not use `ErrorKind::Interrupted`: `write_all` treats it as a signal to retry and
+            // loops forever. Also avoid disconnect kinds (ConnectionReset, etc.) so as not to
+            // wrongly trigger the pool's automatic reconnection.
             return Err(io::Error::other("upload cancelled"));
         }
         let Some(data) = self.data.as_mut() else {
@@ -236,7 +259,8 @@ impl<T: TlsStream> Write for FtpWriter<T> {
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        // 共通層は転送後にここを呼ぶ。finalize してサーバー側エラーを伝播する。
+        // The common layer calls this after the transfer. Finalize and propagate server-side
+        // errors.
         self.finalize()
     }
 }
@@ -244,10 +268,10 @@ impl<T: TlsStream> Write for FtpWriter<T> {
 impl<T: TlsStream> Drop for FtpWriter<T> {
     fn drop(&mut self) {
         if !self.finalized {
-            // flush されずに drop された（保険）。finalize を試みる。失敗すれば finalize が
-            // poison する。成功すればセッションは健全のままプールへ返る。Drop からはエラーを
-            // 伝播できないため、少なくともログに残して観測性を確保する（通常は共通層が flush
-            // 済みでここは no-op）。
+            // Dropped without being flushed (safety net). Try to finalize. If it fails, finalize
+            // poisons the session. If it succeeds, the session returns to the pool still healthy.
+            // An error cannot be propagated from Drop, so at least leave it in the log to secure
+            // observability (normally the common layer has already flushed and this is a no-op).
             if let Err(e) = self.finalize() {
                 log::warn!("FTP upload finalize on drop failed: {e}");
             }
@@ -266,16 +290,18 @@ mod tests {
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
-    /// 制御ソケットの読み取り上限。これより十分短く終われば「応答を待っていない」。
+    /// Read limit of the control socket. If it finishes well within this, it is "not waiting for
+    /// the reply".
     const OP_TIMEOUT: Duration = Duration::from_secs(20);
-    /// 中断がこれ以上かかったら、捨てるセッションの完了応答を待っている。
+    /// If an abort takes this long or more, it is waiting for the completion reply of the session
+    /// being thrown away.
     const ABORT_BUDGET: Duration = Duration::from_secs(5);
 
-    /// 転送を始めたきり**完了応答（226）を返さない** FTP サーバー。
+    /// An FTP server that, once a transfer starts, **never returns the completion reply (226)**.
     ///
-    /// ログインと EPSV・`RETR` / `STOR` の 150 までは普通に答え、ダウンロードなら本文の一部を
-    /// 送ってデータ接続を開けたままにする。`stop` が送られるまで両ソケットを持ち続けるので、
-    /// クライアントが応答を待てば `OP_TIMEOUT` まで止まる。
+    /// It answers normally through login, EPSV and the 150 of `RETR` / `STOR`; for a download it
+    /// sends part of the body and leaves the data connection open. It keeps holding both sockets
+    /// until `stop` is sent, so if the client waits for the reply it stalls up to `OP_TIMEOUT`.
     fn silent_server() -> (u16, mpsc::Sender<()>, std::thread::JoinHandle<()>) {
         let control = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = control.local_addr().unwrap().port();
@@ -316,7 +342,7 @@ mod tests {
                             data.write_all(b"partial").unwrap();
                         }
                         held.push(data);
-                        // 完了応答は返さない。止めの合図まで黙って待つ。
+                        // Do not return the completion reply. Wait silently until the stop signal.
                         let _ = stop_rx.recv();
                         break;
                     }
@@ -349,14 +375,14 @@ mod tests {
             CertMode::Strict,
             true,
         )
-        .expect("フェイクサーバーへ接続できる");
+        .expect("can connect to the fake server");
         SessionLease::detached(session)
     }
 
-    /// 途中まで読んだダウンロードを drop しても、完了応答を待たない（#2767）。
+    /// Dropping a download that was read partway does not wait for the completion reply (#2767).
     ///
-    /// suppaftp 12 の `TransferStream` は drop で応答を読むので、[`discard`] を通さずに
-    /// 落とすと `OP_TIMEOUT`（20 秒）止まってこのテストが落ちる。
+    /// The `TransferStream` of suppaftp 12 reads the reply on drop, so dropping it without going
+    /// through [`discard`] stalls for `OP_TIMEOUT` (20 seconds) and this test fails.
     #[test]
     fn dropping_a_partial_download_does_not_wait_for_the_reply() {
         let (port, stop, server) = silent_server();
@@ -364,11 +390,14 @@ mod tests {
         let data = lease
             .get()
             .run(|ftp| ftp.retr_as_stream("file.bin"))
-            .expect("RETR が 150 で始まる");
+            .expect("RETR starts with a 150");
         let mut reader = FtpReader::new(data, lease);
         let mut buf = [0u8; 7];
         reader.read_exact(&mut buf).unwrap();
-        assert_eq!(&buf, b"partial", "前提: 本文の一部を受け取ってから中断する");
+        assert_eq!(
+            &buf, b"partial",
+            "premise: abort after receiving part of the body"
+        );
 
         let started = Instant::now();
         drop(reader);
@@ -377,11 +406,12 @@ mod tests {
         server.join().unwrap();
         assert!(
             elapsed < ABORT_BUDGET,
-            "ダウンロードの中断に {elapsed:?} かかった（完了応答を待っている）"
+            "aborting the download took {elapsed:?} (waiting for the completion reply)"
         );
     }
 
-    /// キャンセルしたアップロードも、完了応答を待たずに中断エラーを返す（#2767）。
+    /// A canceled upload also returns an abort error without waiting for the completion reply
+    /// (#2767).
     #[test]
     fn cancelling_an_upload_does_not_wait_for_the_reply() {
         let (port, stop, server) = silent_server();
@@ -389,7 +419,7 @@ mod tests {
         let data = lease
             .get()
             .run(|ftp| ftp.put_with_stream("file.bin"))
-            .expect("STOR が 150 で始まる");
+            .expect("STOR starts with a 150");
         let cancel = Arc::new(AtomicBool::new(false));
         let mut writer = FtpWriter::new(data, lease, None, Some(cancel.clone()));
         writer.write_all(b"partial").unwrap();
@@ -401,14 +431,18 @@ mod tests {
         let elapsed = started.elapsed();
         let _ = stop.send(());
         server.join().unwrap();
-        assert!(result.is_err(), "キャンセル後の write は中断エラーになる");
+        assert!(
+            result.is_err(),
+            "a write after cancel becomes an abort error"
+        );
         assert!(
             elapsed < ABORT_BUDGET,
-            "アップロードの中断に {elapsed:?} かかった（完了応答を待っている）"
+            "aborting the upload took {elapsed:?} (waiting for the completion reply)"
         );
     }
 
-    /// FTPS モック専用の自己署名証明書（P-256・127.0.0.1・2126 年まで）。テスト以外では使わない。
+    /// Self-signed certificate dedicated to the FTPS mock (P-256, 127.0.0.1, until the year 2126).
+    /// Not used outside tests.
     const TEST_CERT_PEM: &str = "-----BEGIN CERTIFICATE-----
 MIIBPzCB5aADAgECAhQMkdIeZwGz2m43Bdvt/Mcc6/QDYzAKBggqhkjOPQQDAjAU
 MRIwEAYDVQQDDAkxMjcuMC4wLjEwIBcNMjYwMTAxMDAwMDAwWhgPMjEyNjAxMDEw
@@ -426,7 +460,8 @@ St9cGG6ZV5XDthtu2gF/t4r0FWD/QiIIHaNam5slQUJSZ9gN5GGcDFOP
 -----END PRIVATE KEY-----
 ";
 
-    /// 受信を始める前に待つ時間。この間に session ticket がクライアントへ届く。
+    /// Time to wait before starting to receive. The session ticket reaches the client during this
+    /// time.
     const TICKET_GRACE: Duration = Duration::from_millis(200);
 
     fn tls_server_config() -> Arc<rustls::ServerConfig> {
@@ -445,14 +480,16 @@ St9cGG6ZV5XDthtu2gF/t4r0FWD/QiIIHaNam5slQUJSZ9gN5GGcDFOP
         Arc::new(config)
     }
 
-    /// TLS のデータ接続の閉じ方で完了応答を変える FTPS サーバー（explicit TLS、1 接続・STOR 1 回）。
+    /// An FTPS server that changes the completion reply depending on how the TLS data connection is
+    /// closed (explicit TLS, one connection, one STOR).
     ///
-    /// データ接続ではハンドシェイクを済ませると rustls が TLS 1.3 の session ticket を送る。
-    /// [`TICKET_GRACE`] だけ待ってから受信し、close_notify で閉じられたときだけ 226、
-    /// RST・close_notify の無い EOF なら 426 を返す。ticket を読まずに閉じたクライアントには
-    /// OS が RST を返すので、drain をせずに閉じた 0 バイトのアップロードは 426 で失敗する（#2901。
-    /// pyftpdlib は同じ RST で 226 を返さなくなり 30 秒の待ちになる——モックは待たずに失敗させる）。
-    /// 戻り値の受信側には、受け取った本文のバイト数が届く。
+    /// On the data connection, once the handshake is done rustls sends the TLS 1.3 session ticket.
+    /// It waits [`TICKET_GRACE`] before receiving, and returns 226 only when closed with
+    /// close_notify, and 426 for an RST or an EOF without close_notify. To a client that closes
+    /// without reading the ticket the OS returns an RST, so a 0-byte upload closed without the
+    /// drain fails with 426 (#2901. With the same RST pyftpdlib stops returning 226 and the wait
+    /// becomes 30 seconds — the mock fails without waiting). The receiver in the return value gets
+    /// the byte count of the body received.
     fn ftps_server() -> (u16, mpsc::Receiver<usize>, std::thread::JoinHandle<()>) {
         let control = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = control.local_addr().unwrap().port();
@@ -461,14 +498,18 @@ St9cGG6ZV5XDthtu2gF/t4r0FWD/QiIIHaNam5slQUJSZ9gN5GGcDFOP
         let handle = std::thread::spawn(move || {
             let (mut socket, _) = control.accept().unwrap();
             socket.write_all(b"220 ready\r\n").unwrap();
-            // AUTH TLS までは平文。1 行ずつ読む（TLS の ClientHello を先読みしないよう 1 バイトずつ）。
+            // Plain text up to AUTH TLS. Read one line at a time (byte by byte, so as not to read
+            // ahead into the TLS ClientHello).
             let mut line = Vec::new();
             let mut byte = [0u8; 1];
             while !line.ends_with(b"\r\n") {
                 socket.read_exact(&mut byte).unwrap();
                 line.push(byte[0]);
             }
-            assert!(line.starts_with(b"AUTH TLS"), "前提: 最初の命令は AUTH TLS");
+            assert!(
+                line.starts_with(b"AUTH TLS"),
+                "premise: the first command is AUTH TLS"
+            );
             socket.write_all(b"234 AUTH TLS ok\r\n").unwrap();
             let conn = rustls::ServerConnection::new(config.clone()).unwrap();
             let mut control = BufReader::new(rustls::StreamOwned::new(conn, socket));
@@ -506,7 +547,7 @@ St9cGG6ZV5XDthtu2gF/t4r0FWD/QiIIHaNam5slQUJSZ9gN5GGcDFOP
                             while data.conn.is_handshaking() {
                                 data.conn.complete_io(&mut data.sock)?;
                             }
-                            // 送り残しの ticket を出し切ってから、クライアントが閉じるのを待つ。
+                            // Send out any unsent ticket, then wait for the client to close.
                             data.conn.complete_io(&mut data.sock)?;
                             std::thread::sleep(TICKET_GRACE);
                             data.read_to_end(&mut body).map(|_| ())
@@ -540,7 +581,8 @@ St9cGG6ZV5XDthtu2gF/t4r0FWD/QiIIHaNam5slQUJSZ9gN5GGcDFOP
             domain: None,
             password: "secret".to_string(),
         };
-        // 証明書の検証は TOFU の領分でこのテストの対象ではないので、CaptureOnly で受理する。
+        // Certificate verification is the domain of TOFU and not the subject of this test, so
+        // accept with CaptureOnly.
         let (session, _) = establish(
             "127.0.0.1",
             port,
@@ -553,14 +595,15 @@ St9cGG6ZV5XDthtu2gF/t4r0FWD/QiIIHaNam5slQUJSZ9gN5GGcDFOP
             CertMode::CaptureOnly,
             true,
         )
-        .expect("FTPS のモックへ接続できる");
+        .expect("can connect to the FTPS mock");
         SessionLease::detached(session)
     }
 
-    /// 1 バイトも書かずに確定した FTPS のアップロードが成功する（#2901）。
+    /// An FTPS upload finalized without writing a single byte succeeds (#2901).
     ///
-    /// [`finish_upload`] の空の `write` が無いと、drain をせずに閉じたデータ接続へモックが
-    /// 426 を返してこのテストが落ちる（実サーバーの pyftpdlib では 30 秒止まる）。
+    /// Without the empty `write` of [`finish_upload`], the mock returns 426 to the data connection
+    /// closed without the drain and this test fails (with the real server pyftpdlib it stalls for
+    /// 30 seconds).
     #[test]
     fn empty_ftps_upload_finishes_cleanly() {
         let (port, stored, server) = ftps_server();
@@ -568,16 +611,16 @@ St9cGG6ZV5XDthtu2gF/t4r0FWD/QiIIHaNam5slQUJSZ9gN5GGcDFOP
         let data = lease
             .get()
             .run(|ftp| ftp.put_with_stream("empty.bin"))
-            .expect("STOR が 150 で始まる");
+            .expect("STOR starts with a 150");
         let mut writer = FtpWriter::new(data, lease, None, None);
         let result = writer.flush();
         drop(writer);
         server.join().unwrap();
-        result.expect("0 バイトのアップロードは close_notify で閉じて 226 で確定する");
+        result.expect("a 0-byte upload closes with close_notify and finalizes with 226");
         assert_eq!(stored.recv().unwrap(), 0);
     }
 
-    /// FTPS の `create_file`（空の STOR）が成功する（#2901）。`put_file` へ戻すと落ちる。
+    /// `create_file` over FTPS (an empty STOR) succeeds (#2901). Going back to `put_file` fails it.
     #[test]
     fn create_file_over_ftps_finishes_cleanly() {
         use crate::domain::connection_provider::ConnectionProvider;
@@ -593,11 +636,12 @@ St9cGG6ZV5XDthtu2gF/t4r0FWD/QiIIHaNam5slQUJSZ9gN5GGcDFOP
         let result = provider.create_file(lease.get(), std::path::Path::new("/"), "new.txt");
         drop(lease);
         server.join().unwrap();
-        result.expect("空ファイルの作成は close_notify で閉じて 226 で確定する");
+        result.expect("creating an empty file closes with close_notify and finalizes with 226");
         assert_eq!(stored.recv().unwrap(), 0);
     }
 
-    /// 書き込んだアップロードは従来どおり確定する（[`finish_upload`] の空の `write` が本文を壊さない）。
+    /// An upload with data written still finalizes as before (the empty `write` of
+    /// [`finish_upload`] does not corrupt the body).
     #[test]
     fn non_empty_ftps_upload_still_finishes_cleanly() {
         let (port, stored, server) = ftps_server();
@@ -605,13 +649,13 @@ St9cGG6ZV5XDthtu2gF/t4r0FWD/QiIIHaNam5slQUJSZ9gN5GGcDFOP
         let data = lease
             .get()
             .run(|ftp| ftp.put_with_stream("data.bin"))
-            .expect("STOR が 150 で始まる");
+            .expect("STOR starts with a 150");
         let mut writer = FtpWriter::new(data, lease, None, None);
         writer.write_all(b"hello").unwrap();
         let result = writer.flush();
         drop(writer);
         server.join().unwrap();
-        result.expect("書き込んだアップロードは 226 で確定する");
+        result.expect("an upload with data written finalizes with 226");
         assert_eq!(stored.recv().unwrap(), 5);
     }
 }
