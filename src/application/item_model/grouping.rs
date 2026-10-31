@@ -1,25 +1,25 @@
-//! グループ表示（#880）のバケット算出とグループ境界の構築。
+//! Bucket computation and group-boundary construction for group display (#880).
 //!
-//! 表示順（[`FileItemModel`](super::FileItemModel) の `order` → 即時フィルター射影）を入力に、
-//! 各アイテムを [`SortRole`] 別のバケットへ振り分け、**バケットごとに連続する区間**へ並べ替えた
-//! 可視 index 列と、その区間の一覧（[`GroupSpan`]）を返す。
+//! Takes the display order (the `order` of [`FileItemModel`](super::FileItemModel) -> the immediate-filter projection) as input,
+//! distributes each item into a bucket per [`SortRole`], and returns the visible index list reordered into
+//! **runs contiguous per bucket** together with the list of those runs ([`GroupSpan`]).
 //!
-//! 設計上の要点:
+//! Key points of the design:
 //!
-//! - **ソート本体（`key_cmp` / `order`）には触らない。** `order` は「現在のソートロールで整列済み」
-//!   という不変条件を持ち、差分挿入の二分探索（[`FileItemModel::insert_item`](super::FileItemModel::insert_item)）
-//!   と背景ソート（#540）がそれに依存している。グループ化はその後段の**安定な再分配**として
-//!   行うため、グループ内の並びは元のソート順がそのまま残る。
-//! - **`..`（`ParentDir`）はどのグループにも属さない。** 常に可視 index 0 の単独行として先頭に
-//!   残す。`..` をチェック対象から外す規約（`controller::is_protected`）が「index 0 かつ名前が
-//!   `..`」で判定しているため、ここを崩すと `..` をチェックできてしまう。
-//! - **バケット順は昇順で定義し、降順ソート時はグループの並びごと反転する。** そうしないと
-//!   「グループの見出しは A→Z なのに中身は Z→A」という非単調な並びになる。
-//! - **メタデータ（#2570）の値なしグループは昇順・降順どちらでも末尾**に置く。ソートが値なしを
-//!   両方向で末尾へ置く（#1385）のと揃えるため、降順でグループの並びを反転したあとで
-//!   [`METADATA_ORDER_NONE`] のグループだけ末尾へ戻す。値の有無は**フィールド単位**で決める。
-//! - **[`GroupKey`] はロケール非依存**（並び順の番号と小文字テキスト）で、表示ラベルだけが
-//!   ロケール依存。折りたたみ状態はキーで同定するため、言語を切り替えても畳んだままになる。
+//! - **The sort body (`key_cmp` / `order`) is not touched.** `order` has the invariant "already sorted by the current sort role",
+//!   and the binary search of differential insertion ([`FileItemModel::insert_item`](super::FileItemModel::insert_item))
+//!   and the background sort (#540) depend on it. Grouping is done as a **stable redistribution** after that stage,
+//!   so the order within a group keeps the original sort order as it is.
+//! - **`..` (`ParentDir`) belongs to no group.** It is always left at the head as a single row at visible index 0.
+//!   The convention that excludes `..` from being checked (`controller::is_protected`) judges by "index 0 and the name is
+//!   `..`", so breaking this would make `..` checkable.
+//! - **The bucket order is defined ascending, and for a descending sort the order of the groups is reversed as a whole.** Otherwise
+//!   we would get a non-monotonic order such as "the group headings go A->Z but the contents go Z->A".
+//! - **The no-value group of metadata (#2570) is placed at the end in both ascending and descending order.** To match the sort,
+//!   which places no-value at the end in both directions (#1385), after reversing the order of the groups for descending
+//!   only the group of [`METADATA_ORDER_NONE`] is put back at the end. Whether a value exists is decided **per field**.
+//! - **[`GroupKey`] is locale-independent** (the order number and lowercase text), and only the display label
+//!   is locale-dependent. The collapsed state is identified by the key, so switching the language keeps the groups collapsed.
 
 use super::SortRole;
 use crate::domain::file_system::{FileItem, FileType};
@@ -28,16 +28,16 @@ use chrono::{DateTime, Datelike, Duration, Local};
 use std::collections::HashSet;
 use std::time::SystemTime;
 
-/// グループの安定キー。折りたたみ状態の同定と、グループ同士の並び順を担う。
+/// The stable key of a group. Responsible for identifying the collapsed state and for the order of groups relative to each other.
 ///
-/// `order` はバケットの昇順位置（小さいほど先頭）、`text` は同一 `order` 内で細分する
-/// ロケール非依存の小文字テキスト（名前の頭文字・拡張子）。表示ラベル（[`GroupSpan::label`]）は
-/// ロケール依存なのでキーには含めない。
+/// `order` is the ascending position of the bucket (smaller is earlier), and `text` is the locale-independent lowercase text
+/// that subdivides within the same `order` (the first letter of a name, an extension). The display label ([`GroupSpan::label`]) is
+/// locale-dependent and so is not included in the key.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct GroupKey {
-    /// バケットの昇順位置。
+    /// The ascending position of the bucket.
     pub order: u32,
-    /// 同一 `order` 内の細分キー（小文字・ロケール非依存）。不要なバケットは空文字。
+    /// The subdivision key within the same `order` (lowercase, locale-independent). An empty string for buckets that need none.
     pub text: String,
 }
 
@@ -49,45 +49,45 @@ impl GroupKey {
         }
     }
 
-    /// 細分キーを持たないバケット（日時帯・サイズ帯）。
+    /// Buckets that have no subdivision key (date bands, size bands).
     fn plain(order: u32) -> Self {
         Self::new(order, "")
     }
 }
 
-/// グループ 1 個の可視情報。ビュー（`Layouter` / `renderer`）が幾何とヘッダー描画に使う。
+/// The visible information of one group. The view (`Layouter` / `renderer`) uses it for geometry and header drawing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GroupSpan {
-    /// 安定キー。折りたたみのトグル対象を同定する。
+    /// The stable key. Identifies the target of the collapse toggle.
     pub key: GroupKey,
-    /// 表示ラベル（ロケール依存の整形済みテキスト）。
+    /// The display label (formatted, locale-dependent text).
     pub label: String,
-    /// このグループに属するアイテム総数。折りたたみ中でもヘッダーに出す件数はこちら。
+    /// The total number of items that belong to this group. The count shown in the header, even while collapsed, is this one.
     pub total: usize,
-    /// 折りたたみ中か。`true` のとき、このグループのアイテムは可視 index 列に現れない。
+    /// Whether it is collapsed. When `true`, the items of this group do not appear in the visible index list.
     pub collapsed: bool,
 }
 
 impl GroupSpan {
-    /// 可視 index 列に現れるアイテム数（折りたたみ中は 0）。
+    /// The number of items that appear in the visible index list (0 while collapsed).
     pub fn visible_len(&self) -> usize {
         if self.collapsed { 0 } else { self.total }
     }
 }
 
-/// 名前グループのバケット順（昇順）。`name_lower` の文字順（記号 < 数字 < 英字 < かな/漢字）と
-/// 一致させ、グループの並びとグループ内の並びが食い違わないようにする。
+/// The bucket order of the name group (ascending). Matches the character order of `name_lower` (symbols < digits < Latin letters < kana/kanji)
+/// so that the order of the groups and the order within a group do not contradict each other.
 const NAME_ORDER_SYMBOL: u32 = 0;
 const NAME_ORDER_DIGIT: u32 = 1;
 const NAME_ORDER_ASCII_ALPHA: u32 = 2;
 const NAME_ORDER_OTHER: u32 = 3;
 
-/// 種別グループのバケット順（昇順）。ディレクトリを先、次に拡張子（無しが先）。
-/// `key_cmp` が `ext_lower` の `None` < `Some` で並べるのと同じ順序。
+/// The bucket order of the kind group (ascending). Directories first, then the extension (none first).
+/// The same order as `key_cmp` sorting by `None` < `Some` of `ext_lower`.
 const TYPE_ORDER_DIR: u32 = 0;
 const TYPE_ORDER_FILE: u32 = 1;
 
-/// 日時グループのバケット順（**昇順＝古い順**）。降順ソート時は呼び出し側が並びごと反転する。
+/// The bucket order of the date group (**ascending = oldest first**). For a descending sort the caller reverses it as a whole.
 const DATE_ORDER_UNKNOWN: u32 = 0;
 const DATE_ORDER_OLDER: u32 = 1;
 const DATE_ORDER_THIS_YEAR: u32 = 2;
@@ -97,7 +97,7 @@ const DATE_ORDER_THIS_WEEK: u32 = 5;
 const DATE_ORDER_YESTERDAY: u32 = 6;
 const DATE_ORDER_TODAY: u32 = 7;
 
-/// サイズグループのバケット順（昇順＝小さい順）。ディレクトリはサイズを持たない別枠。
+/// The bucket order of the size group (ascending = smallest first). Directories have no size and form a separate slot.
 const SIZE_ORDER_FOLDER: u32 = 0;
 const SIZE_ORDER_EMPTY: u32 = 1;
 const SIZE_ORDER_SMALL: u32 = 2;
@@ -105,47 +105,47 @@ const SIZE_ORDER_MEDIUM: u32 = 3;
 const SIZE_ORDER_LARGE: u32 = 4;
 const SIZE_ORDER_HUGE: u32 = 5;
 
-/// サイズ帯の境界（バイト）。上限は排他。
+/// The boundaries of the size bands (bytes). The upper limit is exclusive.
 const SIZE_SMALL_MAX: u64 = 1024 * 1024; // 1 MiB
 const SIZE_MEDIUM_MAX: u64 = 128 * 1024 * 1024; // 128 MiB
 const SIZE_LARGE_MAX: u64 = 1024 * 1024 * 1024; // 1 GiB
 
-/// メタデータグループのバケット順。値を持つグループは 0 始まり（アーティスト・アルバムは
-/// 全て [`METADATA_ORDER_VALUE`] で `text` が細分）、値なしは常に末尾の [`METADATA_ORDER_NONE`]。
-/// フォルダーは [`METADATA_ORDER_FOLDER`] で、昇順・降順どちらでも先頭（[`group_items`] が固定する）。
+/// The bucket order of the metadata group. Groups that have a value start at 0 (artist and album all
+/// use [`METADATA_ORDER_VALUE`] with `text` subdividing), and no-value is always [`METADATA_ORDER_NONE`] at the end.
+/// Folders use [`METADATA_ORDER_FOLDER`], which is at the head in both ascending and descending order ([`group_items`] pins it).
 const METADATA_ORDER_VALUE: u32 = 0;
 const METADATA_ORDER_FOLDER: u32 = u32::MAX - 1;
 const METADATA_ORDER_NONE: u32 = u32::MAX;
 
-/// 画像サイズ帯のバケット順（昇順＝小さい順）。
+/// The bucket order of the image-size band (ascending = smallest first).
 const DIMENSIONS_ORDER_SMALL: u32 = 0;
 const DIMENSIONS_ORDER_MEDIUM: u32 = 1;
 const DIMENSIONS_ORDER_LARGE: u32 = 2;
 const DIMENSIONS_ORDER_HUGE: u32 = 3;
 
-/// 画像サイズ帯の境界（画素数 = 幅 × 高さ）。上限は**含む**（1920×1080 ちょうどは「中」）。
+/// The boundaries of the image-size bands (pixel count = width x height). The upper limit is **inclusive** (exactly 1920x1080 is "Medium").
 const DIMENSIONS_SMALL_MAX: u64 = 640 * 480; // VGA
-const DIMENSIONS_MEDIUM_MAX: u64 = 1920 * 1080; // フル HD
+const DIMENSIONS_MEDIUM_MAX: u64 = 1920 * 1080; // Full HD
 const DIMENSIONS_LARGE_MAX: u64 = 3840 * 2160; // 4K
 
-/// ページ数帯のバケット順（昇順＝少ない順）。
+/// The bucket order of the page-count band (ascending = fewest first).
 const PAGES_ORDER_ONE: u32 = 0;
 const PAGES_ORDER_FEW: u32 = 1;
 const PAGES_ORDER_MANY: u32 = 2;
 const PAGES_ORDER_LOTS: u32 = 3;
 
-/// ページ数帯の境界。上限は含む（10 ページちょうどは「2〜10」）。
+/// The boundaries of the page-count bands. The upper limit is inclusive (exactly 10 pages is "2–10 pages").
 const PAGES_FEW_MAX: u32 = 10;
 const PAGES_MANY_MAX: u32 = 100;
 
-/// `item` が属するグループの安定キーを返す。`..`（`ParentDir`）はどのグループにも属さないため
-/// `None`。`now` は日時バケットの基準時刻で、呼び出し側が 1 回だけ捕まえて全件へ渡す
-/// （1 件ずつ現在時刻を取ると、境界（真夜中）をまたいだ瞬間に同じ再構築の中で
-/// 「今日」と「昨日」へ分かれる）。
+/// Returns the stable key of the group that `item` belongs to. `..` (`ParentDir`) belongs to no group, so it gives
+/// `None`. `now` is the reference time of the date buckets, and the caller captures it only once and passes it to all items
+/// (if the current time were taken for each item, the moment it crossed a boundary (midnight) the items would split into
+/// "Today" and "Yesterday" within the same rebuild).
 ///
-/// `metadata` はメタデータロール（#2570）のときだけ見る。フォルダーは専用グループ
-/// （[`METADATA_ORDER_FOLDER`]）。ファイルで `None`（未走査・走査済みで値なし）か、そのフィールドに
-/// 値が無い場合は、専用の値なしグループ（[`METADATA_ORDER_NONE`]）。
+/// `metadata` is looked at only for the metadata role (#2570). A folder gets its dedicated group
+/// ([`METADATA_ORDER_FOLDER`]). A file whose `metadata` is `None` (not scanned, or scanned with no value) or that has
+/// no value in that field gets the dedicated no-value group ([`METADATA_ORDER_NONE`]).
 pub(crate) fn group_key_of(
     item: &FileItem,
     metadata: Option<&MetadataSortValues>,
@@ -161,20 +161,20 @@ pub(crate) fn group_key_of(
         SortRole::ModifiedTime => GroupKey::plain(date_order(item.last_modified, now)),
         SortRole::CreatedTime => GroupKey::plain(date_order(item.created, now)),
         SortRole::Size => GroupKey::plain(size_order(item)),
-        // フォルダーは値を持たないが「値なし」へ混ぜず、専用グループで先頭に置く（ソートの
-        // ディレクトリ優先・サイズのフォルダー枠と揃える）。
+        // A folder has no value, but it is not mixed into "no value"; it is placed at the head in a dedicated group (matching the sort's
+        // directories-first and the folder slot of size).
         SortRole::Metadata(_) if item.file_type.is_dir() => GroupKey::plain(METADATA_ORDER_FOLDER),
         SortRole::Metadata(field) => metadata_key(field, metadata, now),
     })
 }
 
-/// メタデータ（#2570）によるバケット。値の有無は**フィールド単位**で見る。
+/// The bucket by metadata (#2570). Whether a value exists is looked at **per field**.
 fn metadata_key(
     field: MetadataField,
     metadata: Option<&MetadataSortValues>,
     now: DateTime<Local>,
 ) -> GroupKey {
-    // 0 ページ（壊れた・空の文書）は値なし扱い。「1 ページ」の帯へ入れると見出しが偽りになる。
+    // 0 pages (a broken or empty document) is treated as no value. Putting it in the "1 page" band would make the heading false.
     let Some(values) = metadata
         .filter(|m| m.has(field))
         .filter(|m| field != MetadataField::PageCount || m.meta.page_count != Some(0))
@@ -207,10 +207,10 @@ fn metadata_key(
     }
 }
 
-/// 表示名の頭文字によるバケット。比較は小文字化した文字で行い、`name_lower` の並びと揃える。
+/// The bucket by the first letter of the display name. The comparison is done on the lowercased character, matching the order of `name_lower`.
 fn name_key(name: &str) -> GroupKey {
-    // 頭文字は小文字化して 1 文字だけ見る。`to_lowercase` が複数文字へ展開する文字
-    // （例: 'İ'）でも先頭 1 文字で代表させれば十分。
+    // Look at only 1 character, the first letter, lowercased. Even for a character for which `to_lowercase` expands into multiple characters
+    // (e.g. 'İ'), representing it by the first 1 character is enough.
     let Some(first) = name.chars().next() else {
         return GroupKey::new(NAME_ORDER_OTHER, "");
     };
@@ -220,14 +220,14 @@ fn name_key(name: &str) -> GroupKey {
     } else if lower.is_ascii_alphabetic() {
         GroupKey::new(NAME_ORDER_ASCII_ALPHA, lower.to_string())
     } else if lower.is_alphanumeric() {
-        // かな・漢字・非 ASCII 英字など。頭文字そのものを 1 グループにする。
+        // Kana, kanji, non-ASCII Latin letters, and so on. The first letter itself becomes 1 group.
         GroupKey::new(NAME_ORDER_OTHER, lower.to_string())
     } else {
         GroupKey::plain(NAME_ORDER_SYMBOL)
     }
 }
 
-/// 種別（拡張子）によるバケット。ディレクトリは拡張子を持たない独立グループ。
+/// The bucket by kind (extension). Directories are an independent group with no extension.
 fn type_key(item: &FileItem) -> GroupKey {
     if item.file_type.is_dir() {
         return GroupKey::plain(TYPE_ORDER_DIR);
@@ -240,8 +240,8 @@ fn type_key(item: &FileItem) -> GroupKey {
     GroupKey::new(TYPE_ORDER_FILE, ext)
 }
 
-/// 日時によるバケット順（昇順＝古い順）。更新日時（#880）と作成日時（#1500）で共用するため、
-/// `FileItem` ではなく日時そのものを受け取る。値を持たない項目は `DATE_ORDER_UNKNOWN`。
+/// The bucket order by date (ascending = oldest first). Shared by the modified time (#880) and the created time (#1500),
+/// so it receives the date itself rather than a `FileItem`. An item with no value gets `DATE_ORDER_UNKNOWN`.
 fn date_order(at: Option<SystemTime>, now: DateTime<Local>) -> u32 {
     let Some(at) = at else {
         return DATE_ORDER_UNKNOWN;
@@ -249,14 +249,14 @@ fn date_order(at: Option<SystemTime>, now: DateTime<Local>) -> u32 {
     let dt: DateTime<Local> = at.into();
     let date = dt.date_naive();
     let today = now.date_naive();
-    // 未来日時（時計ずれ・アーカイブの壊れた時刻）は「今日」へ寄せる。
+    // A future date (clock skew, a broken time in an archive) is pulled into "Today".
     if date >= today {
         return DATE_ORDER_TODAY;
     }
     if today.pred_opt() == Some(date) {
         return DATE_ORDER_YESTERDAY;
     }
-    // ISO 週は年を含むため、年をまたいでも「今週」「先週」が混ざらない。
+    // The ISO week includes the year, so "This week" and "Last week" do not get mixed even across a year boundary.
     if date.iso_week() == today.iso_week() {
         return DATE_ORDER_THIS_WEEK;
     }
@@ -272,7 +272,7 @@ fn date_order(at: Option<SystemTime>, now: DateTime<Local>) -> u32 {
     DATE_ORDER_OLDER
 }
 
-/// サイズによるバケット順（昇順＝小さい順）。ディレクトリはサイズを持たないため独立グループ。
+/// The bucket order by size (ascending = smallest first). Directories have no size and so are an independent group.
 fn size_order(item: &FileItem) -> u32 {
     if item.file_type.is_dir() {
         return SIZE_ORDER_FOLDER;
@@ -286,10 +286,10 @@ fn size_order(item: &FileItem) -> u32 {
     }
 }
 
-/// グループの表示ラベル（ロケール依存）。`key` はロケール非依存なので、ここでだけ翻訳する。
+/// The display label of a group (locale-dependent). `key` is locale-independent, so only here it is translated.
 ///
-/// `first` はグループ先頭メンバーのメタデータ（#2570）。アーティスト・アルバムの見出しは
-/// 小文字化したキーでなく元表記で出すために使う。
+/// `first` is the metadata of the first member of the group (#2570). Used so that the headings of artist and album
+/// are shown in the original spelling rather than the lowercased key.
 fn group_label(key: &GroupKey, role: SortRole, first: Option<&MetadataSortValues>) -> String {
     match role {
         SortRole::Name => name_label(key),
@@ -303,8 +303,8 @@ fn group_label(key: &GroupKey, role: SortRole, first: Option<&MetadataSortValues
                 crate::fl!("file-type-file", ext = key.text.to_uppercase())
             }
         }
-        // 日時ロール（更新日時 #880 / 作成日時 #1500）はバケットの意味が同じなので、
-        // 見出しラベルも同じものを共有する。
+        // The date roles (modified time #880 / created time #1500) have the same bucket meaning,
+        // so they share the same heading labels.
         SortRole::ModifiedTime | SortRole::CreatedTime => date_label(key),
         SortRole::Size => match key.order {
             SIZE_ORDER_FOLDER => crate::fl!("file-type-dir"),
@@ -317,18 +317,18 @@ fn group_label(key: &GroupKey, role: SortRole, first: Option<&MetadataSortValues
     }
 }
 
-/// 名前ロールのラベル。タイトルグループ（#2570）も同じ規則。
+/// The label of the name role. The title group (#2570) follows the same rule.
 fn name_label(key: &GroupKey) -> String {
     match key.order {
         NAME_ORDER_DIGIT => crate::fl!("group-name-digits"),
         NAME_ORDER_SYMBOL => crate::fl!("group-name-symbols"),
-        // 英字・かな漢字は頭文字そのもの（ASCII は大文字で見せる）。空なら「その他」。
+        // Latin letters and kana/kanji are the first letter itself (ASCII is shown in uppercase). If empty, `Other`.
         _ if key.text.is_empty() => crate::fl!("group-name-other"),
         _ => key.text.to_uppercase(),
     }
 }
 
-/// 日時ロールのラベル。撮影日時（#2570）も同じバケットなので共有する。
+/// The label of the date role. The shooting date and time (#2570) is the same bucket, so it is shared.
 fn date_label(key: &GroupKey) -> String {
     match key.order {
         DATE_ORDER_TODAY => crate::fl!("group-date-today"),
@@ -342,7 +342,7 @@ fn date_label(key: &GroupKey) -> String {
     }
 }
 
-/// メタデータロール（#2570）のラベル。
+/// The label of the metadata role (#2570).
 fn metadata_label(
     key: &GroupKey,
     field: MetadataField,
@@ -357,7 +357,7 @@ fn metadata_label(
     match field {
         MetadataField::DateTaken => date_label(key),
         MetadataField::Title => name_label(key),
-        // 同じキー（小文字化）に属する先頭メンバーの元表記で見せる。取れなければキーのテキスト。
+        // Show the original spelling of the first member that belongs to the same key (lowercased). If it cannot be taken, the key's text.
         MetadataField::Artist | MetadataField::Album => first
             .and_then(|m| m.display_text(field))
             .unwrap_or_else(|| key.text.clone()),
@@ -376,29 +376,29 @@ fn metadata_label(
     }
 }
 
-/// グループ化の結果。可視 index 列（`view`）とグループ境界（`groups`）の対。
+/// The result of grouping. A pair of the visible index list (`view`) and the group boundaries (`groups`).
 ///
-/// `view` は「`..`（あれば）→ グループ順に並べたアイテム」で、**折りたたみ中のグループの
-/// アイテムは含まない**。畳んだ項目をモデルの可視 index 空間から消すことで、選択・チェック・
-/// キー移動・矩形選択・インクリメンタルサーチといった index を扱う全ての消費側が
-/// 「隠れた index が混ざる」状態を見ずに済む。
+/// `view` is "`..` (if any) -> the items arranged in group order", and **does not include the items of
+/// collapsed groups**. By removing the collapsed items from the model's visible index space, all consumers that handle indexes --
+/// selection, checking, key movement, rectangle selection and incremental search --
+/// need not see a state where "hidden indexes are mixed in".
 pub(crate) struct Grouped {
-    /// 可視 index 列（source index）。
+    /// The visible index list (source index).
     pub view: Vec<usize>,
-    /// グループ境界。`view` の先頭の `..` はどのグループにも含まれない。
+    /// The group boundaries. The `..` at the head of `view` is included in no group.
     pub groups: Vec<GroupSpan>,
-    /// `view` 先頭にある非グループ行（`..`）の数。0 か 1。
+    /// The number of non-group rows at the head of `view` (`..`). 0 or 1.
     pub leading: usize,
 }
 
-/// `base`（表示順の source index 列）をバケットごとの連続区間へ安定に再分配する。
+/// Stably redistributes `base` (the source index list in display order) into contiguous runs per bucket.
 ///
-/// `descending` が真のときはグループの並びを反転する（グループ内の並びは `base` のまま＝
-/// 既にソート済みの降順が保たれる）。`collapsed` に含まれるキーのグループは `view` から
-/// 除外されるが、[`GroupSpan`] としては残るのでヘッダーは描かれ続ける。
+/// When `descending` is true the order of the groups is reversed (the order within a group stays that of `base` =
+/// the already sorted descending order is kept). The groups whose keys are in `collapsed` are
+/// excluded from `view`, but remain as a [`GroupSpan`], so the header continues to be drawn.
 ///
-/// `metadata_of` は source index からその項目の走査済みメタデータを返す（#2570。メタデータ
-/// ロール以外では見ない）。
+/// `metadata_of` returns the scanned metadata of the item from a source index (#2570. Not looked at
+/// for roles other than the metadata role).
 pub(crate) fn group_items<'a>(
     items: &[FileItem],
     metadata_of: impl Fn(usize) -> Option<&'a MetadataSortValues>,
@@ -408,8 +408,8 @@ pub(crate) fn group_items<'a>(
     collapsed: &HashSet<GroupKey>,
     now: DateTime<Local>,
 ) -> Grouped {
-    // `..` はどのグループにも属さない先頭行。ここで分離しておかないと、降順でグループの
-    // 並びを反転したときに末尾へ回ってしまう。
+    // `..` is the head row that belongs to no group. Unless it is separated here, reversing the order of the groups
+    // for descending would send it to the end.
     let mut leading = Vec::new();
     let mut keyed: Vec<(GroupKey, usize)> = Vec::with_capacity(base.len());
     for &src in base {
@@ -419,10 +419,10 @@ pub(crate) fn group_items<'a>(
         }
     }
 
-    // 安定ソートなので、同じバケット内の並びは `base`（＝現在のソート順）のまま残る。
+    // It is a stable sort, so the order within the same bucket stays that of `base` (= the current sort order).
     keyed.sort_by(|a, b| a.0.cmp(&b.0));
 
-    // 連続する同一キーの走りを 1 グループにまとめる。
+    // Merge consecutive runs of the same key into 1 group.
     let mut groups: Vec<GroupSpan> = Vec::new();
     let mut members: Vec<Vec<usize>> = Vec::new();
     for (key, src) in keyed {
@@ -431,9 +431,9 @@ pub(crate) fn group_items<'a>(
                 let idx = groups.len() - 1;
                 groups[idx].total += 1;
                 members[idx].push(src);
-                // 値そのものの見出し（アーティスト・アルバム）は、大文字小文字だけ違う表記が
-                // 混ざると先頭メンバー次第で昇降を切り替えるたびに揺れる。並び順に依らない
-                // 「元表記の最小値」に決める。
+                // For headings of the value itself (artist, album), if spellings that differ only in case
+                // are mixed, the heading would flicker each time ascending/descending is switched, depending on the first member. Decide on
+                // the "minimum of the original spellings", which does not depend on the order.
                 if let SortRole::Metadata(field @ (MetadataField::Artist | MetadataField::Album)) =
                     role
                     && let Some(text) = metadata_of(src).and_then(|m| m.display_text(field))
@@ -460,9 +460,9 @@ pub(crate) fn group_items<'a>(
         groups.reverse();
         members.reverse();
     }
-    // メタデータのグループは、フォルダーを昇降どちらでも先頭、値なしを末尾に固定する
-    // （ソートのディレクトリ優先と「値なしは両方向で末尾」に揃える）。昇順ではキー順のままで
-    // 値グループの後ろに FOLDER → NONE と並んでいるので、向きによらず置き直す。
+    // For metadata groups, pin folders at the head in both ascending and descending, and no-value at the end
+    // (matching the sort's directories-first and "no-value at the end in both directions"). In ascending order they are already lined up
+    // after the value groups as FOLDER -> NONE in key order, so put them back regardless of direction.
     if matches!(role, SortRole::Metadata(_)) {
         if let Some(i) = groups
             .iter()
@@ -506,14 +506,14 @@ mod tests {
     use std::path::PathBuf;
     use std::time::{Duration as StdDuration, SystemTime, UNIX_EPOCH};
 
-    /// 基準時刻（ローカル）。日時バケットのテストは実時刻を使わず、必ずこれを渡す。
-    /// 実時刻を使うと「テストを走らせた曜日」で今週/先週の判定が変わり、日をまたいだ
-    /// CI で落ちる。2026-08-05 は水曜。
+    /// The reference time (local). Tests of the date buckets do not use the real time and always pass this.
+    /// Using the real time would change the this-week/last-week judgment by "the day of the week the test was run" and fail on
+    /// CI across a day boundary. 2026-08-05 is a Wednesday.
     fn now() -> DateTime<Local> {
         Local.with_ymd_and_hms(2026, 8, 5, 12, 0, 0).unwrap()
     }
 
-    /// ローカル日付 `y-m-d` の正午を `SystemTime` で返す。
+    /// Returns noon of the local date `y-m-d` as a `SystemTime`.
     fn at(y: i32, m: u32, d: u32) -> Option<SystemTime> {
         let dt = Local.with_ymd_and_hms(y, m, d, 12, 0, 0).unwrap();
         let secs = dt.timestamp();
@@ -553,7 +553,7 @@ mod tests {
         )
     }
 
-    /// `items` 全件を `base = 0..n` の順で分配する。
+    /// Distributes all of `items` in the order `base = 0..n`.
     fn group_all(items: &[FileItem], role: SortRole, descending: bool) -> Grouped {
         let base: Vec<usize> = (0..items.len()).collect();
         group_items(
@@ -573,33 +573,37 @@ mod tests {
 
     #[test]
     fn parent_dir_never_joins_a_group() {
-        // `..` をグループへ入れると、可視 index 0 から外れて `is_protected`（index 0 かつ
-        // 名前が `..`）が効かなくなり、`..` をチェックできてしまう。
+        // If `..` were put into a group, it would move off visible index 0 and `is_protected` (index 0 and
+        // the name is `..`) would stop working, making `..` checkable.
         assert_eq!(group_key_of(&parent(), None, SortRole::Name, now()), None);
         let items = vec![parent(), file("b.txt", 1, None), file("a.txt", 1, None)];
         let g = group_all(&items, SortRole::Name, false);
-        assert_eq!(g.leading, 1, "`..` は非グループの先頭行");
-        assert_eq!(g.view[0], 0, "`..` は可視 index 0 のまま");
+        assert_eq!(g.leading, 1, "`..` is the head row outside the groups");
+        assert_eq!(g.view[0], 0, "`..` stays at visible index 0");
         assert_eq!(
             g.groups.iter().map(|s| s.total).sum::<usize>(),
             2,
-            "グループ総数に `..` は含まれない"
+            "The `..` is not included in the total number of groups"
         );
     }
 
     #[test]
     fn parent_dir_stays_first_even_when_groups_are_reversed() {
-        // 降順ではグループの並びを反転するが、`..` は反転対象の外にある。
+        // For descending the order of the groups is reversed, but `..` is outside the reversal.
         let items = vec![parent(), file("a.txt", 1, None), file("b.txt", 1, None)];
         let g = group_all(&items, SortRole::Name, true);
-        assert_eq!(g.view[0], 0, "降順でも `..` が先頭");
-        assert_eq!(labels(&g), vec!["B", "A"], "グループの並びは反転する");
+        assert_eq!(g.view[0], 0, "`..` is first even in descending order");
+        assert_eq!(
+            labels(&g),
+            vec!["B", "A"],
+            "The order of the groups is reversed"
+        );
     }
 
     #[test]
     fn name_buckets_follow_the_ascending_name_order() {
-        // 記号 < 数字 < 英字 < かな漢字。`name_lower` の文字順と一致していないと、
-        // グループの見出し順と中身の並びが食い違う。
+        // Symbols < digits < Latin letters < kana/kanji. Unless this matches the character order of `name_lower`,
+        // the order of the group headings and the order of the contents contradict each other.
         let items = vec![
             file("あいうえお.txt", 1, None),
             file("apple.txt", 1, None),
@@ -608,7 +612,7 @@ mod tests {
             file("Avocado.txt", 1, None),
         ];
         let g = group_all(&items, SortRole::Name, false);
-        // ラベルは翻訳カタログ依存（単体テストでは初期化されない）なので、順序はキーで見る。
+        // The label depends on the translation catalog (not initialized in unit tests), so look at the order by key.
         assert_eq!(
             g.groups.iter().map(|s| s.key.clone()).collect::<Vec<_>>(),
             vec![
@@ -618,16 +622,16 @@ mod tests {
                 GroupKey::new(NAME_ORDER_OTHER, "あ"),
             ]
         );
-        // 大文字小文字は同じグループへまとまる。
+        // Differences in case go into the same group.
         assert_eq!(g.groups[2].total, 2);
-        // 英字・かな漢字のラベルは翻訳を経ずに頭文字そのもの（ASCII は大文字）で出す。
+        // The labels of Latin letters and kana/kanji come out as the first letter itself without going through translation (ASCII in uppercase).
         assert_eq!(labels(&g)[2], "A");
         assert_eq!(labels(&g)[3], "あ");
     }
 
     #[test]
     fn name_grouping_preserves_the_order_within_a_group() {
-        // 安定分配なので、グループ内はソート済みの `base` の並びがそのまま残る。
+        // It is a stable distribution, so within a group the order of the sorted `base` stays as it is.
         let items = vec![
             file("ant.txt", 1, None),
             file("apple.txt", 1, None),
@@ -647,12 +651,15 @@ mod tests {
             file("b.TXT", 1, None),
         ];
         let g = group_all(&items, SortRole::Type, false);
-        // ディレクトリ → 拡張子無し → 拡張子あり（昇順）。
-        assert_eq!(g.groups[0].total, 1, "フォルダーは独立グループ");
-        assert_eq!(g.groups[1].total, 1, "拡張子なしは拡張子ありより前");
+        // Directory -> no extension -> with extension (ascending).
+        assert_eq!(g.groups[0].total, 1, "A folder is an independent group");
+        assert_eq!(
+            g.groups[1].total, 1,
+            "No extension comes before having an extension"
+        );
         assert_eq!(
             g.groups[2].total, 2,
-            "大文字小文字違いの拡張子は同じグループ"
+            "Extensions that differ only in case are the same group"
         );
     }
 
@@ -672,25 +679,25 @@ mod tests {
             g.groups.iter().map(|s| s.total).collect::<Vec<_>>(),
             vec![1, 1, 1, 1, 1, 1]
         );
-        // 境界値は上限排他。1 MiB ちょうどは「小」ではなく「中」。
+        // Boundary values have an exclusive upper limit. Exactly 1 MiB is "Medium", not "Small".
         let boundary = vec![
             file("a", SIZE_SMALL_MAX - 1, None),
             file("b", SIZE_SMALL_MAX, None),
         ];
         let g = group_all(&boundary, SortRole::Size, false);
-        assert_eq!(g.groups.len(), 2, "1 MiB ちょうどは別バケット");
+        assert_eq!(g.groups.len(), 2, "Exactly 1 MiB is a different bucket");
     }
 
     #[test]
     fn date_buckets_use_the_injected_now() {
-        // 2026-08-05（水）を基準に、各バケットへ 1 件ずつ。実時刻を使うと曜日によって
-        // 今週/先週の判定が動き、CI が日替わりで落ちる。
+        // Based on 2026-08-05 (Wed), 1 item per bucket. Using the real time would move the
+        // this-week/last-week judgment by the day of the week, and CI would fail depending on the day.
         let items = [
             file("today", 1, at(2026, 8, 5)),
             file("yesterday", 1, at(2026, 8, 4)),
-            file("this-week", 1, at(2026, 8, 3)), // 同じ ISO 週の月曜
+            file("this-week", 1, at(2026, 8, 3)), // Monday of the same ISO week
             file("last-week", 1, at(2026, 7, 30)),
-            file("this-month", 1, at(2026, 7, 2)), // 8月ではないので「今月」ではない
+            file("this-month", 1, at(2026, 7, 2)), // Not August, so not "This month"
             file("this-year", 1, at(2026, 2, 1)),
             file("older", 1, at(2020, 1, 1)),
             file("unknown", 1, None),
@@ -710,17 +717,17 @@ mod tests {
 
     #[test]
     fn a_future_timestamp_falls_into_today() {
-        // 時計ずれや壊れたアーカイブ時刻で未来日時が来ても、専用バケットを作らず「今日」へ寄せる。
+        // Even if a future date comes from clock skew or a broken archive time, no dedicated bucket is made; it is pulled into "Today".
         let f = file("future", 1, at(2030, 1, 1));
         assert_eq!(date_order(f.last_modified, now()), DATE_ORDER_TODAY);
     }
 
-    /// 作成日時でのグループ化（#1500）は `created` を見ること。更新日時と別の値を持たせて、
-    /// 取り違えたらバケットが変わるようにしてある。
+    /// Grouping by created time (#1500) must look at `created`. They are given values different from the modified time, so that
+    /// mixing them up would change the bucket.
     #[test]
     fn created_grouping_uses_created_not_modified() {
         crate::tests::i18n::init_i18n();
-        // 更新日時は「今日」、作成日時は「昨日」。
+        // The modified time is "Today", the created time is "Yesterday".
         let item = file("a.txt", 1, at(2026, 8, 5)).with_created(at(2026, 8, 4));
         assert_eq!(
             group_key_of(&item, None, SortRole::CreatedTime, now()),
@@ -731,7 +738,7 @@ mod tests {
             Some(GroupKey::plain(DATE_ORDER_TODAY))
         );
 
-        // 見出しラベルは更新日時と同じ表を共有する。
+        // The heading labels share the same table as the modified time.
         let by_created = group_all(&[item], SortRole::CreatedTime, false);
         assert_eq!(
             labels(&by_created),
@@ -739,7 +746,7 @@ mod tests {
         );
     }
 
-    /// 作成日時を供給しない FS では、全件が「不明」の 1 グループになること（#1500）。
+    /// For a FS that does not supply the created time, all items form 1 "Unknown" group (#1500).
     #[test]
     fn created_grouping_falls_into_unknown_when_unsupplied() {
         crate::tests::i18n::init_i18n();
@@ -757,9 +764,13 @@ mod tests {
             file("today", 1, at(2026, 8, 5)),
         ];
         let asc = group_all(&items, SortRole::ModifiedTime, false);
-        assert_eq!(asc.view, vec![0, 1], "昇順は古い順");
+        assert_eq!(asc.view, vec![0, 1], "Ascending is oldest first");
         let desc = group_all(&items, SortRole::ModifiedTime, true);
-        assert_eq!(desc.view, vec![1, 0], "降順はグループの並びごと反転");
+        assert_eq!(
+            desc.view,
+            vec![1, 0],
+            "Descending reverses the order of the groups as a whole"
+        );
     }
 
     #[test]
@@ -784,26 +795,29 @@ mod tests {
         assert_eq!(
             g.view,
             vec![0, 2],
-            "畳んだグループの項目は可視 index から消える"
+            "The items of a collapsed group disappear from the visible index"
         );
-        assert_eq!(g.groups.len(), 3, "ヘッダーは残る");
+        assert_eq!(g.groups.len(), 3, "The headers remain");
         assert!(g.groups[1].collapsed);
-        assert_eq!(g.groups[1].total, 1, "件数は畳んでも実件数");
+        assert_eq!(
+            g.groups[1].total, 1,
+            "The count is the real count even if collapsed"
+        );
         assert_eq!(g.groups[1].visible_len(), 0);
     }
 
     #[test]
     fn group_keys_are_locale_independent() {
-        // ラベルはロケール依存だがキーは不変。言語を切り替えても畳んだグループが
-        // 畳まれたままになる（キー一致で同定するため）。
+        // The label is locale-dependent but the key does not change. Even if the language is switched, a collapsed group
+        // stays collapsed (because it is identified by key match).
         let a = group_key_of(&file("apple.txt", 1, None), None, SortRole::Name, now()).unwrap();
         let b = group_key_of(&file("Apricot.txt", 1, None), None, SortRole::Name, now()).unwrap();
         assert_eq!(a, b);
-        assert_eq!(a.text, "a", "キーは小文字テキスト");
+        assert_eq!(a.text, "a", "The key is lowercase text");
     }
 
     // ============================================================
-    // メタデータ列でのグループ化（#2570）
+    // Grouping by metadata column (#2570)
     // ============================================================
 
     use crate::domain::item_metadata::ItemMetadata;
@@ -842,7 +856,7 @@ mod tests {
         }
     }
 
-    /// `metas[i]` を `items[i]` のメタデータとして、`base = 0..n` の順で分配する。
+    /// Distributes in the order `base = 0..n`, taking `metas[i]` as the metadata of `items[i]`.
     fn group_meta(
         items: &[FileItem],
         metas: &[Option<MetadataSortValues>],
@@ -869,7 +883,7 @@ mod tests {
         g.groups.iter().map(|s| s.key.order).collect()
     }
 
-    /// 降順でグループの並びを反転しても、値なしグループは末尾に残る。
+    /// Even if reversing the order of the groups for descending, the no-value group stays at the end.
     #[test]
     fn metadata_none_group_stays_last_in_both_directions() {
         crate::tests::i18n::init_i18n();
@@ -884,13 +898,13 @@ mod tests {
         assert_eq!(
             orders(&desc),
             vec![PAGES_ORDER_LOTS, PAGES_ORDER_ONE, METADATA_ORDER_NONE],
-            "降順でも値なしは末尾"
+            "No-value is at the end even in descending order"
         );
-        assert_eq!(desc.view, vec![2, 0, 1], "view も同じ並び");
+        assert_eq!(desc.view, vec![2, 0, 1], "The view has the same order");
         assert_eq!(labels(&desc)[2], crate::fl!("group-metadata-none"));
     }
 
-    /// 値の有無はフィールド単位。タイトルだけの項目は撮影日時では値なし。
+    /// Whether a value exists is per field. An item with only a title has no value for the shooting date and time.
     #[test]
     fn date_taken_grouping_is_per_field() {
         crate::tests::i18n::init_i18n();
@@ -908,7 +922,7 @@ mod tests {
         assert_eq!(labels(&g)[1], crate::fl!("group-metadata-none"));
     }
 
-    /// 大文字小文字違いは同じグループ。見出しは元表記（先頭メンバー）。
+    /// Differences in case form the same group. The heading is the original spelling (the first member).
     #[test]
     fn artist_groups_merge_case_and_keep_original_label() {
         let items = files(3);
@@ -923,7 +937,7 @@ mod tests {
             g.groups[0].key,
             GroupKey::new(METADATA_ORDER_VALUE, "alice")
         );
-        assert_eq!(g.groups[1].total, 2, "Bob と bob は同じグループ");
+        assert_eq!(g.groups[1].total, 2, "Bob and bob are the same group");
         assert_eq!(labels(&g), vec!["Alice", "Bob"]);
     }
 
@@ -949,7 +963,7 @@ mod tests {
         assert_eq!(labels(&g)[1], "A");
     }
 
-    /// 帯の上限は含む。
+    /// The upper limit of a band is inclusive.
     #[test]
     fn dimensions_bands_include_upper_bound() {
         crate::tests::i18n::init_i18n();
@@ -969,7 +983,7 @@ mod tests {
                 "{w}x{h}"
             );
         }
-        // 幅だけ・高さだけは値なし。
+        // Only the width or only the height means no value.
         let half = sv(ItemMetadata {
             width: Some(10),
             ..Default::default()
@@ -1017,7 +1031,7 @@ mod tests {
         assert_eq!(labels(&g), vec![crate::fl!("group-pages-many")]);
     }
 
-    /// メタデータ無し（未走査・走査済みで値なし）のファイルは値なしグループへ入る。
+    /// A file with no metadata (not scanned, or scanned with no value) goes into the no-value group.
     #[test]
     fn unscanned_items_fall_into_none_group() {
         crate::tests::i18n::init_i18n();
@@ -1030,11 +1044,11 @@ mod tests {
         }
     }
 
-    /// フォルダーは「値なし」へ混ぜず、専用グループで昇降どちらでも先頭（ソートのディレクトリ
-    /// 優先と揃える。セルフレビュー指摘）。
+    /// A folder is not mixed into "no value"; in a dedicated group it is at the head in both ascending and descending (matching the sort's
+    /// directories-first. A self-review finding).
     ///
-    /// 落ちる条件: フォルダーが値なしグループに入って末尾へ沈む／降順の反転でフォルダーが
-    /// 値グループの後ろへ回る。
+    /// Failing conditions: the folder goes into the no-value group and sinks to the end / the reversal of descending sends the folder
+    /// behind the value groups.
     #[test]
     fn folders_get_their_own_group_first_in_both_directions() {
         crate::tests::i18n::init_i18n();
@@ -1052,7 +1066,7 @@ mod tests {
         }
     }
 
-    /// 0 ページは「1 ページ」の帯に入れず値なし（見出しが偽りになるため）。
+    /// 0 pages does not go into the "1 page" band and is no value (because the heading would be false).
     #[test]
     fn zero_pages_fall_into_none_group() {
         let m = sv(paged(0));
@@ -1062,9 +1076,9 @@ mod tests {
         );
     }
 
-    /// 大文字小文字だけ違う表記が混ざっても、見出しは並び（昇降）に依らず同じ。
+    /// Even if spellings that differ only in case are mixed, the heading is the same regardless of the order (ascending/descending).
     ///
-    /// 落ちる条件: 見出しを先頭メンバーの表記で決める——並び（`base`）が逆になると "bob" に揺れる。
+    /// Failing condition: deciding the heading by the spelling of the first member -- if the order (`base`) is reversed it flickers to "bob".
     #[test]
     fn value_group_label_does_not_depend_on_member_order() {
         let items = files(2);
