@@ -125,7 +125,7 @@ mod tests {
         );
     }
 
-    /// A source that returns a fixed key just once when asked.
+    /// A source that returns the same fixed key every time it is asked.
     struct FixedKeySource(&'static str);
 
     impl crate::domain::file_system::ArchivePasswordSource for FixedKeySource {
