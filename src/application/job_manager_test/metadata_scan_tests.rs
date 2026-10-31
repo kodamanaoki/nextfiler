@@ -3,7 +3,7 @@
 //! What is checked is **behavior as a job** — notifying the results exactly once on completion,
 //! putting items that failed to resolve into the results as "no value" too (otherwise they remain
 //! unscanned and a rescan keeps being submitted at every completion), and **notifying nothing if
-//! cancelled**.
+//! canceled**.
 
 use super::super::*;
 use crate::application::roles_updater::{RoleItem, RoleKind, RoleResolver, RoleValue, ViewId};
@@ -160,7 +160,7 @@ fn scan_job_notifies_once_with_every_target_in_order() {
     );
 }
 
-/// If cancelled midway through the scan, nothing is notified. Cancellation is checked **per item**,
+/// If canceled midway through the scan, nothing is notified. Cancellation is checked **per item**,
 /// so items after the cancellation are not even resolved.
 #[test]
 fn a_cancelled_scan_notifies_nothing_and_stops_resolving() {
@@ -171,7 +171,7 @@ fn a_cancelled_scan_notifies_nothing_and_stops_resolving() {
 
     assert!(
         notifier.seen.lock().unwrap().is_empty(),
-        "distributing the results of a cancelled scan would put values onto the listing after navigation"
+        "distributing the results of a canceled scan would put values onto the listing after navigation"
     );
     let asked: Vec<String> = resolver
         .asked
@@ -187,8 +187,8 @@ fn a_cancelled_scan_notifies_nothing_and_stops_resolving() {
     );
 }
 
-/// Nothing is notified even if cancelled during the resolution of the last item (the check after
-/// leaving the loop). A scan cancelled before execution resolves not a single item.
+/// Nothing is notified even if canceled during the resolution of the last item (the check after
+/// leaving the loop). A scan canceled before execution resolves not a single item.
 #[test]
 fn a_scan_cancelled_during_the_last_item_or_before_start_notifies_nothing() {
     let token = Arc::new(AtomicBool::new(false));
@@ -279,7 +279,7 @@ fn info_metadata_completion_route_is_dedicated() {
     );
 }
 
-/// Nothing is notified if cancelled before execution or during resolution.
+/// Nothing is notified if canceled before execution or during resolution.
 #[test]
 fn a_cancelled_info_metadata_job_notifies_nothing() {
     let token = Arc::new(AtomicBool::new(true));
@@ -292,6 +292,6 @@ fn a_cancelled_info_metadata_job_notifies_nothing() {
     assert!(run(&job, &token).is_ok());
     assert!(
         notifier.seen.lock().unwrap().is_empty(),
-        "a result cancelled during resolution is discarded"
+        "a result canceled during resolution is discarded"
     );
 }

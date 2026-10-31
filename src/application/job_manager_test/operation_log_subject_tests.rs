@@ -380,7 +380,7 @@ fn run_job_carries_subjects_to_the_completion() {
     assert_eq!(s.destination.as_deref(), Some("C:\\dest"));
 }
 
-/// A job cancelled while waiting is not executed either, but its subjects are carried in the
+/// A job canceled while waiting is not executed either, but its subjects are carried in the
 /// completion notification (what it was about to do and stopped becomes material for the operation
 /// log).
 #[test]
@@ -437,7 +437,7 @@ fn cancelled_before_start_still_carries_subjects() {
         .find(|(op, _)| *op == file_op::COPY_ITEMS)
         .expect("completion of the copy");
     assert_eq!(res, &Err(AppError::OperationCancelled.to_string()));
-    // The preceding job (not recorded) comes first, the cancelled copy after.
+    // The preceding job (not recorded) comes first, the canceled copy after.
     let carried = notifier.subjects.lock().unwrap();
     assert_eq!(carried.len(), 2);
     assert!(

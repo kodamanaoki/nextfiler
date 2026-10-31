@@ -248,7 +248,7 @@ fn move_verify_keeps_the_whole_folder_when_one_child_mismatches() {
     assert!(ran.move_source_retained);
 }
 
-/// If cancelled midway through matching, not a single source of an item whose matching has not
+/// If canceled midway through matching, not a single source of an item whose matching has not
 /// finished is deleted.
 ///
 /// Under a mutation that reads cancellation as "no problem" (not looking at `verified`), sources

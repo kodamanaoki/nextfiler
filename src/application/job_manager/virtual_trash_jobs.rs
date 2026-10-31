@@ -27,8 +27,8 @@
 //!   The same when it could not be measured — a tree that cannot be measured would also stop at
 //!   the same place midway while being carried.
 //! - **Cleanup deletes only things whose name has the shape of a set-aside unit**
-//!   ([`is_expired`]). Things the user put in the set-aside folder have names that cannot be read,
-//!   so they remain.
+//!   ([`is_expired`]). Things the user put in the set-aside folder have names that do not parse as
+//!   a set-aside unit, so they remain.
 //! - A failure of the cleanup does not stop the delete (log only). The cleanup is not an operation
 //!   the user asked for.
 //!
@@ -583,7 +583,7 @@ fn remove_empty_entry_dirs(local_fs: &Arc<dyn FileSystem>, entries: &[PathBuf]) 
 }
 
 /// The job that permanently deletes what was set aside in the Virtual Trash (the restore screen of
-/// #2714; "Permanently delete" and "Empty all").
+/// #2714; "Delete" and "Empty all").
 ///
 /// `targets` are items inside a set-aside unit (`<entry>\<group>\<name>`) or the folder of a
 /// set-aside unit. **Before deleting anything it inspects all of them** ([`is_discardable`]), and

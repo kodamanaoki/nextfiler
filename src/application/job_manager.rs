@@ -1298,18 +1298,19 @@ pub struct JobDescriptor {
     pub op_type: usize,
     /// The submission time (the moment `submit()` assigned the number).
     pub submitted_at: std::time::SystemTime,
-    /// Whether a stop has been requested (#2019).
+    /// Whether a cancel has been requested (#2019).
     ///
-    /// **`status` alone does not show that a stop was requested.** What [`request_cancel`] sets is
-    /// only the token, and the registry entry of a waiting job stays `Queued` — **nothing changes
-    /// until a worker picks up that job** (at the start of `run_job` it looks at the token, and if
-    /// set, completes as `Cancelled` without running). If a 1-hour transfer is running at the head,
-    /// a job for which a stop was requested sits there as `Queued` for that 1 hour.
+    /// **`status` alone does not show that a cancel was requested.** What [`request_cancel`] sets
+    /// is only the token, and the registry entry of a waiting job stays `Queued` — **nothing
+    /// changes until a worker picks up that job** (at the start of `run_job` it looks at the token,
+    /// and if set, completes as `Cancelled` without running). If a 1-hour transfer is running at the
+    /// head, a job for which a cancel was requested sits there as `Queued` for that 1 hour.
     ///
-    /// The list looks at this flag and shows "Stopping". Without it, a stop on a waiting row would
-    /// become **a button that does nothing when pressed** (the same way of breaking as #1183; it
-    /// actually looked that way in the in-app verification of 2026-09-09). The same holds for a
-    /// running job: the flag is set right after the stop button of the progress dialog is pressed.
+    /// The list looks at this flag and shows "Cancelling". Without it, a cancel on a waiting row
+    /// would become **a button that does nothing when pressed** (the same way of breaking as #1183;
+    /// it actually looked that way in the in-app verification of 2026-09-09). The same holds for a
+    /// running job: the flag is set right after the cancel button of the progress dialog is
+    /// pressed.
     ///
     /// [`request_cancel`]: JobManager::request_cancel
     pub cancel_requested: bool,

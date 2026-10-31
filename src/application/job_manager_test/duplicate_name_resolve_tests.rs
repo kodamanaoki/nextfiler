@@ -7,7 +7,7 @@
 //!
 //! - numbers names with the decision matching the FS capability (`exists` for hierarchical ones,
 //!   `resolve_existing` for flat-ID ones)
-//! - does not notify for a stale (already cancelled) request
+//! - does not notify for a stale (already canceled) request
 //!
 //! The name generation rules themselves are covered by the tests of `application::unique_name`.
 
@@ -47,7 +47,7 @@ fn run_job(
 }
 
 /// Runs the job with a cancellation token prepared by the caller (to create the situation where it
-/// is cancelled **midway through** the resolution). Multiple targets can be passed (#1427). A thin
+/// is canceled **midway through** the resolution). Multiple targets can be passed (#1427). A thin
 /// wrapper for the case where all items share the same `dest_dir`.
 fn run_job_with_token(
     fs: Arc<dyn crate::domain::FileSystem>,
@@ -352,7 +352,7 @@ fn cancelled_request_notifies_nothing() {
     let payloads = run_job(fs, "C:\\dir", "foo.txt", true);
     assert!(
         payloads.is_empty(),
-        "a cancelled request should not be notified"
+        "a canceled request should not be notified"
     );
 }
 

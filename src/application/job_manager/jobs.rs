@@ -954,20 +954,20 @@ fn transfer_subjects(
 /// (= the share) in the answer of `WNetGetUniversalNameW` — this is not an inference but follows
 /// from the letter mapping being unique. Sending a selection of thousands of items through
 /// `WNetGetUniversalNameW` per item (0.3–3 ms each on this development machine's NAS) would block
-/// the dispatcher in the meantime, so only this one point is folded. Resolving a local volume
+/// the dispatcher in the meantime, so only this one point is deduplicated. Resolving a local volume
 /// (the `GetVolumePathNameW` family) involves no real I/O, so it is paid per item.
 ///
-/// The returned set has duplicates folded (what `scheduler::conflicts` regards as the same
-/// resource becomes one). Correctness does not change if they are not folded, but linear
+/// The returned set has its duplicates removed (what `scheduler::conflicts` regards as the same
+/// resource becomes one). Correctness does not change if they are not removed, but linear
 /// comparisons against the held keys grow by the number of items.
 ///
-/// **`All` swallows everything on the side being folded, rather than being the folding side.** If
+/// **`All` is never the key that deduplication drops; it swallows every key it would drop.** If
 /// even one place cannot be resolved, the whole job must "conflict with everything else" (the
 /// convention is that a resolution failure tips to the safe side). If "already present" is judged
 /// with `conflicts`, `All` conflicts with anything, so when another key is already in, **`All` is
-/// the one that gets discarded** — in the in-app verification of 2026-09-13, the destination on a
-/// `subst` drive vanished in exactly this way and the job ran side by side as a job holding only
-/// `Share`.
+/// the one that gets discarded** — in the in-app verification of 2026-09-13, the key of a
+/// destination on a `subst` drive was dropped in exactly this way and the job ran side by side as
+/// a job holding only `Share`.
 fn transfer_keys<'a>(
     items: impl Iterator<Item = (&'a dyn FileSystem, &'a std::path::Path)>,
     dest_fs: &'a dyn FileSystem,
@@ -1268,8 +1268,8 @@ pub struct CreateDirsOutcome {
     pub failed: Vec<(String, String)>,
     /// When there is only one item and it could be resolved down to the end, **the real path of
     /// each level** (in order of closeness to the parent; whether created or already existing).
-    /// The "Open" and "Move selected items" that follow a hierarchy input of one item (`a\b\c`)
-    /// use it as the destination — the Undo root (`transfer_undo`) is the topmost new level, so it
+    /// Opening the new folder and moving the selected items into it, which follow a hierarchy
+    /// input of one item (`a\b\c`), use it as the destination — the Undo root (`transfer_undo`) is the topmost new level, so it
     /// cannot be used as the destination.
     ///
     /// It holds not only the end but also the intermediate levels because the locations on an
@@ -4354,9 +4354,9 @@ impl FileJob for DuplicateJob {
 
     /// Both the source and the destination live inside `fs` (the same FS), so the per-item
     /// destination alone is enough (#2261). Even if several items are duplicated into the same
-    /// folder, the destination keys are folded into one.
+    /// folder, the destination keys are merged into one.
     ///
-    /// **`All` is not the one that gets folded away; it swallows everything** (the same convention
+    /// **`All` is not the one that deduplication drops; it swallows everything** (the same convention
     /// as [`transfer_keys`]). `conflicts` is always true against `All`, so if another key went in
     /// first, `All` would be discarded as "already present", and the job would run concurrently
     /// with another job that uses a destination that could not be resolved.
@@ -4408,7 +4408,7 @@ impl FileJob for DuplicateJob {
     ///
     /// The cancel flag is checked both **between items** (this loop) and **inside an item**
     /// (`ctx.cancellation_token` passed to `duplicate_item`; #2066). With only the check between
-    /// items, "cancel the job" would never take effect, because the user usually selects just
+    /// items, "Cancel Job" would never take effect, because the user usually selects just
     /// one item.
     ///
     /// # The **partial products** of an item that stopped midway are also put into the results (#2066 PR review P1)

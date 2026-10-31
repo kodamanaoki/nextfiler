@@ -22,7 +22,7 @@ fn target(src: PathBuf, dest: PathBuf, size: u64) -> DiffFetchTarget {
 }
 
 /// Runs the job on its own. `on_progress` is called each time progress arrives (used for
-/// cancelling midway).
+/// canceling midway).
 fn run(
     job: &DiffFetchJob,
     token: &AtomicBool,
@@ -110,7 +110,7 @@ fn diff_fetch_unreadable_source_fails_without_leftover() {
     assert!(!dest.exists());
 }
 
-/// If cancelled midway, it ends with `OperationCancelled` and removes the partially written file.
+/// If canceled midway, it ends with `OperationCancelled` and removes the partially written file.
 #[test]
 fn diff_fetch_cancel_midway_removes_partial_file() {
     let temp = tempfile::tempdir().unwrap();

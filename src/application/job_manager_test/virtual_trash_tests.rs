@@ -269,7 +269,7 @@ fn delete_job_purges_expired_entries() {
     ));
     res.expect("setting aside succeeds");
     assert!(!old.exists(), "the expired one is deleted");
-    assert!(notes.exists(), "a name that cannot be read is not deleted");
+    assert!(notes.exists(), "an unparsable name is not deleted");
     assert!(fresh.exists(), "one within its time is not deleted");
     assert_eq!(
         entries(&root).len(),

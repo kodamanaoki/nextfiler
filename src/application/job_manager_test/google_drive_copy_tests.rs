@@ -2,7 +2,7 @@
 //!
 //! Checks that small files use `uploadType=media` (simple upload) and large files switch to
 //! resumable upload, that the resumable chunk response `308 Resume Incomplete` is accepted
-//! correctly (#448), and that no upload fires when cancelled beforehand.
+//! correctly (#448), and that no upload fires when canceled beforehand.
 
 use super::super::cross_fs_copy_items;
 use crate::domain::auth::ServiceType;
@@ -209,7 +209,7 @@ fn test_cross_fs_copy_large_file_resumable() {
     );
 }
 
-// ---- Test 3: no upload fires when cancelled beforehand ----
+// ---- Test 3: no upload fires when canceled beforehand ----
 
 #[test]
 fn test_cross_fs_copy_cancellation_before_upload() {
@@ -237,7 +237,7 @@ fn test_cross_fs_copy_cancellation_before_upload() {
     let src_file = dir.path().join("cancel.txt");
     std::fs::write(&src_file, b"should not upload").unwrap();
 
-    let token = AtomicBool::new(true); // already cancelled
+    let token = AtomicBool::new(true); // already canceled
 
     let src_fs: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::new());
     let dest_fs: Arc<dyn FileSystem> = Arc::new(create_gd_fs(&base_url));

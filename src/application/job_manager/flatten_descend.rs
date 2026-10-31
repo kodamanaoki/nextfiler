@@ -33,7 +33,7 @@
 //!   after `MoveJob` has finished carrying, it tries them in deepest-first order. A folder that is
 //!   not empty (a child the enumeration did not return, a skipped child, or a child that could not
 //!   be carried remains) is left because the primitive fails. A folder whose enumeration failed and
-//!   the origin of a reparse point are not targets. For a copy, the source correctly remains, so it
+//!   an origin that is a reparse point are not targets. For a copy, the source correctly remains, so it
 //!   is not called. Undo is unaffected because `ensure_dest_subdir` recreates the intermediate
 //!   folders.
 //! - **A move with descent is also reversible** (#2030 / #2033). The decision moved from the
@@ -95,7 +95,7 @@
 //!   mask, folders that "were empty from the start" and "stayed empty with zero matches" are mixed
 //!   in, so if those too were passed to `remove_emptied_sources`, **a branch with no files, which
 //!   the user presumably left on purpose, would be deleted just because it happened to be empty**
-//!   — a branch that was not carried correctly remains as it was.
+//!   — the correct outcome is that a branch that was not carried stays as it was.
 //! - **The Undo of a copy leaves the folders created at the destination (a known limitation).**
 //!   What Undo handles is only the expanded files (it sends the products to the Recycle Bin), and
 //!   the subfolders that `ensure_dest_subdir` created at the destination are not in the record —
