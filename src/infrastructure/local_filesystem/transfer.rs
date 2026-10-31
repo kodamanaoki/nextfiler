@@ -513,7 +513,7 @@ pub fn move_items(
 /// The "**return the results of what was transferred even on failure**" version of copy (#1720).
 ///
 /// Even with a miss, the other items were actually transferred, so discarding the results leaves
-/// nothing in the history and the Undo right after cancels the unrelated operation before it. For
+/// nothing in the history and the Undo right after undoes the unrelated operation before it. For
 /// details see
 /// [`WritableFileSystem::copy_items_partial`](crate::domain::file_system::WritableFileSystem::copy_items_partial).
 #[allow(clippy::too_many_arguments)]
@@ -1060,7 +1060,7 @@ fn transfer_items(
 
     // Match the captured actual destinations against the pre-existence snapshot to build the
     // TransferDest. **Return the results even on failure** (#1720) — discarding the items already
-    // transferred would leave nothing in the history, and the Undo right after would cancel the
+    // transferred would leave nothing in the history, and the Undo right after would undo the
     // unrelated operation before it. However, a missed capture on failure is treated as
     // [`Uncaptured::Drop`] = "not transferred" (the safe-side inference on success holds only
     // because it is known that all items could be queued).
@@ -1662,7 +1662,7 @@ fn query_lock_holders(
 /// # Where two requirements collide
 ///
 /// - #578: **an unexplained abort must not be made a success**. If it were recorded in the
-///   history as a success, the cancellation right after would cancel the unrelated operation
+///   history as a success, the Undo right after would undo the unrelated operation
 ///   before it.
 /// - #1904: **even an explainable abort must not be made a failure**. The abort mark is raised
 ///   even when just one item is skipped / failed, so treating it uniformly as a cancel makes
@@ -1892,7 +1892,7 @@ fn duplicate_flags(owner_hwnd: HWND) -> FILEOPERATION_FLAGS {
 /// If the duplicate of a folder is stopped midway, the shell does not delete the children it has
 /// finished carrying (measurement: 89 of 20000 items remained. For a single file, the partial
 /// file is deleted). Unless the remaining destination is put into the results, no history is
-/// recorded and the next `Z` cancels the unrelated operation before it. But **it must not return
+/// recorded and the next `Z` undoes the unrelated operation before it. But **it must not return
 /// someone else's item** (Undo would send it to the Recycle Bin). The shell does not notify the
 /// `PostCopyItem` of an aborted top level as a success, so the entity of the destination cannot be
 /// found by the capture either.

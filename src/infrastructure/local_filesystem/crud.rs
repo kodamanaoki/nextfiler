@@ -155,7 +155,7 @@ pub fn remove_zone_identifier(path: &Path) -> Result<bool, AppError> {
 /// **the `create_dir_all` below creates only the parent and the leaf is missing**.
 ///
 /// What the replacement loses is only **the shell's own Undo stack** (`FOF_ALLOWUNDO`). The app's
-/// cancellation is the own history of `OperationRecord::Create`, so it is not affected. The
+/// Undo is its own history of `OperationRecord::Create`, so it is not affected. The
 /// intermediate directories were already created by the `create_dir_all` below = `std::fs`, so the
 /// mismatch of "only the leaf goes through the shell" also disappears here. [`create_file`], which
 /// creates an empty file, is also `std::fs`, so the creation operations line up in one system.
@@ -355,7 +355,7 @@ enum NewItemOutcome {
     Created(std::ffi::OsString),
     /// The shell returned success, but the created item could not be identified. It cannot be put
     /// into the history, so the caller returns the original error (even if it was created, it is
-    /// not a target of cancellation).
+    /// not a target of Undo).
     Unconfirmed,
     Cancelled,
     Failed,
@@ -1121,7 +1121,7 @@ type CapturedTrash = Vec<(PathBuf, PathBuf)>;
 ///
 /// It is kept apart from the `Result` because **even when it ends in an error, part of it has
 /// been deleted**. If `?` exits first, the deleted items do not reach the history, and the `Z`
-/// right after cancels the unrelated operation before it (the same shape as #1720).
+/// right after undoes the unrelated operation before it (the same shape as #1720).
 struct DeleteReport {
     /// The top-level items snapshotted before the deletion.
     src_keys: DeleteSrcKeys,
