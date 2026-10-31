@@ -1,291 +1,310 @@
-# OAuth 2.0 認証仕様
+# OAuth 2.0 Authentication Specification
 
-NextFiler が対応する全クラウドサービス（SharePoint / OneDrive for Business / OneDrive Personal /
-Google Drive / Dropbox / Box）に共通の OAuth 2.0 認可コードフローの実装仕様。
-pCloud だけは認可コードフローを使えないため、トークン（implicit）フローという別経路を持つ（[§1 の pCloud](#pcloud-のトークンフロー)）。
-共通アーキテクチャは [overview.md](overview.md) を参照。
+The implementation specification of the OAuth 2.0 authorization code flow shared by all the cloud
+services NextFiler supports (SharePoint / OneDrive for Business / OneDrive Personal / Google Drive /
+Dropbox / Box). Only pCloud cannot use the authorization code flow, so it has a separate route, the
+token (implicit) flow ([pCloud in §1](#pcloud-token-flow)). For the shared architecture, see
+[overview.md](overview.md).
 
-実装: [src/infrastructure/auth/oauth_token_provider.rs](../../../../src/infrastructure/auth/oauth_token_provider.rs)
+Implementation: [src/infrastructure/auth/oauth_token_provider.rs](../../../../src/infrastructure/auth/oauth_token_provider.rs)
 
-`OAuthTokenProvider` はサービスごとに実装を分けず、単一のフローを `AuthConfig::service_type` で
-分岐させる。分岐点は「エンドポイント」「PKCE の有無」「`client_secret` の有無」「redirect ポート」
-「認可リクエストの追加パラメーター」「ユーザー情報エンドポイント」の 6 つだけで、それ以外の手順は
-全サービスで共通。
+`OAuthTokenProvider` does not split the implementation per service; it branches a single flow on
+`AuthConfig::service_type`. There are only 6 branch points: "endpoints", "whether PKCE is used",
+"whether `client_secret` is sent", "redirect port", "additional parameters of the authorization
+request", and "user information endpoint". Every other step is shared by all services.
 
 ---
 
-## 1. 認可コードフロー
+## 1. Authorization code flow
 
 ```
-ユーザー操作
+User action
     │
     ▼
-[1] code_verifier 生成 (32バイトランダム → Base64URL)          ※PKCE 使用時のみ利用
-[2] code_challenge 生成 (SHA-256(verifier) → Base64URL)        ※PKCE 使用時のみ利用
-[3] TCP リスナー起動（ランダムポート or サービス固定ポート）
-[4] 認証URL構築 → ShellExecuteW でブラウザーを開く
-        {authorize エンドポイント}
+[1] Generate code_verifier (32 random bytes → Base64URL)          * used only with PKCE
+[2] Generate code_challenge (SHA-256(verifier) → Base64URL)       * used only with PKCE
+[3] Start a TCP listener (random port, or a fixed port per service)
+[4] Build the auth URL → open the browser with ShellExecuteW
+        {authorize endpoint}
         ?client_id=...&response_type=code&redirect_uri=http://localhost:{port}
-        &scope=...[&code_challenge={challenge}&code_challenge_method=S256][&追加パラメーター]
-[5] コールバック待機（タイムアウト: 120 秒）
-        GET /?code=AUTH_CODE          → 成功ページを返し、1.5 秒後に自動でタブを閉じる
-        GET /?error=access_denied     → キャンセルのページを返す（タブは閉じない）
-        GET /（コードも error も無い） → 失敗のページを返す（タブは閉じない）
-[6] トークンエンドポイントへ POST
+        &scope=...[&code_challenge={challenge}&code_challenge_method=S256][&additional parameters]
+[5] Wait for the callback (timeout: 120 seconds)
+        GET /?code=AUTH_CODE          → return the success page, which closes the tab automatically after 1.5 seconds
+        GET /?error=access_denied     → return the canceled page (the tab is not closed)
+        GET / (neither code nor error) → return the failure page (the tab is not closed)
+[6] POST to the token endpoint
         grant_type=authorization_code, client_id, scope, code, redirect_uri
         [, code_verifier][, client_secret]
-[7] ユーザー情報取得（失敗しても無視し、トークンはそのまま返す）
-[8] AuthToken を返す
+[7] Fetch the user information (ignored on failure; the token is returned as it is)
+[8] Return the AuthToken
 ```
 
-redirect_uri は `http://localhost:{port}` の固定形式で、`[3]` で確保したポート番号をそのまま埋める。
-`[6]` の応答に `error` が含まれる場合は `error: error_description` を `AppError::AuthenticationError`
-として返す。
+The redirect_uri has the fixed form `http://localhost:{port}`, with the port number secured in `[3]`
+filled in as it is. If the response of `[6]` contains `error`, `error: error_description` is
+returned as `AppError::AuthenticationError`.
 
-### コールバックのページ
+### The callback page
 
-`[5]` でブラウザーへ返す HTML は
-[oauth_callback_page.rs](../../../../src/infrastructure/auth/oauth_callback_page.rs) が組み立てる。
+The HTML returned to the browser in `[5]` is built by
+[oauth_callback_page.rs](../../../../src/infrastructure/auth/oauth_callback_page.rs).
 
-**結果ごとに 1 枚ある**（#1659）。`interpret_callback` はリクエストを `CallbackOutcome`
-（`Success` / `Denied` / `Failed`）へ**全域で**写し、`response_for` の網羅 `match` がそれぞれに
-ページを返す。起票時は成功ページしか無く、認可コードを取り出せないと `?` で早期 `return` して
-`write_all` に到達しないまま接続が切れていたため、**利用者が同意を拒否するとブラウザーの
-エラー画面が出ていた**。「答えを返さない経路」を型で消してあるので、結果を増やしたらページを
-書くまでコンパイルが通らない。
+**There is one page per outcome** (#1659). `interpret_callback` maps a request to a
+`CallbackOutcome` (`Success` / `Denied` / `Failed`) **totally**, and the exhaustive `match` in
+`response_for` returns a page for each. When the Issue was filed there was only a success page; if
+the authorization code could not be extracted, `?` made an early `return` and the connection was closed
+without reaching `write_all`, so **when the user refused consent, the browser showed its error
+screen**. The "route that returns no answer" is eliminated by the type: if an outcome is added, the
+code does not compile until its page is written.
 
-| 結果 | 判定 | ページ | アプリ側 |
+| Outcome | Determination | Page | App side |
 |---|---|---|---|
-| `Success` | `code` がある | ✓ 緑・1.5 秒後に自動で閉じる | 認可コードでトークン交換へ |
-| `Denied` | `error=access_denied`（RFC 6749 §4.1.2.1） | ✕ 灰・閉じない | `AuthenticationCancelled`（`Notice` ＝情報トースト） |
-| `Failed` | それ以外（`error` あり／コードが無い／解析不能） | ! 赤・閉じない | `AuthenticationError`（`Blocking` ＝モーダル） |
+| `Success` | `code` is present | ✓ green; closes automatically after 1.5 seconds | Proceeds to the token exchange with the authorization code |
+| `Denied` | `error=access_denied` (RFC 6749 §4.1.2.1) | ✕ gray; does not close | `AuthenticationCancelled` (`Notice` = informational toast) |
+| `Failed` | Anything else (`error` present / no code / unparsable) | ! red; does not close | `AuthenticationError` (`Blocking` = modal) |
 
-- **拒否を失敗と分ける**のは、利用者自身の意思による正常な操作にブロッキングのモーダルを出す
-  のが筋が悪いから。`AppError` 側は元から型で分かれていたのに生成箇所が無く、`Notice` の分岐が
-  死んでいた。
-- **失敗側でタブを自動で閉じない。** 何が起きたのかを伝えるのがこのページの目的なので、読む前に
-  消えたら意味が無い。成功は伝えることが無いので閉じてよい。
-- **結果は色だけでなく字形でも分ける**（✓ / ✕ / !）。色が落ちる環境でも読み分けられるように。
-- **どの結果でもステータス行は `200 OK`。** 失敗したのは認可であって HTTP ではなく、`4xx` に
-  しても利用者に見えるのは同じ本文で、分岐が増えるだけ。`Content-Length`（**バイト長**。文字数で
-  数えると日本語のページが途中で切れる）と `Connection: close` を明示し、本文の終端を接続の
-  クローズ任せにしない。
-- **`Failed` の詳細（サービスが返した `error_description`）はページに出さない。** 訳せない外部
-  由来の文字列で、出しても利用者の次の一手は変わらない。原因はアプリ側の通知が
-  `AppError::AuthenticationError` として持つので、同じ文字列を 2 か所に出さずに済む。
-- **文言はカタログ**（`auth-callback-*`）から `fl!` で引く。ロケールはアプリの設定言語で、
-  リクエストの `Accept-Language` は見ない——利用者がアプリで「ログイン」を押した続きに出る画面
-  なので、アプリと同じ言語で揃える。`<html lang>` も同じ源（`i18n::with_loader` の中で引く
-  `i18n::language_code`）から出す。
-- **マークアップはこのファイルにしか無い。** カタログの値はプレーンテキストで、`<br>` すら持たず
-  2 文を別のキーに分ける。値は HTML エスケープしてから差し込むので、翻訳に `<` や `&` が入っても
-  ページは壊れない（「値にマークアップを書かない」という規約は機械で守れない）。
-- `<title>` と本文の見出しは**同じキー**を引く。別のキーにすると、片方だけ訳し忘れたときに 1 枚の
-  中でロケールが割れる——#1658 の起票時がまさにその状態で、本文は日本語直書き・`<title>` だけが
-  英語だった。
+- **A refusal is separated from a failure** because showing a blocking modal for a normal action
+  that the user took of their own will is poor design. The `AppError` side had been separated by
+  type from the start, but nothing produced it, so the `Notice` branch was dead.
+- **On the failure side the tab is not closed automatically.** The purpose of this page is to tell
+  the user what happened, so it is pointless if it disappears before it is read. Success has nothing
+  to tell, so it may close.
+- **The outcomes are told apart by glyph as well as color** (✓ / ✕ / !), so they can still be
+  distinguished in environments where color is lost.
+- **The status line is `200 OK` for every outcome.** What failed was the authorization, not HTTP,
+  and even with a `4xx` the user would see the same body, so it would only add branches. `Content-Length`
+  (the **byte length**; counting characters would cut off a page with multibyte text partway) and
+  `Connection: close` are stated explicitly, and the end of the body is not left to the connection
+  closing.
+- **The details of `Failed` (the `error_description` the service returned) are not shown on the
+  page.** It is an externally supplied string that cannot be translated, and showing it would not
+  change the user's next step. The cause is held by the app-side notification as
+  `AppError::AuthenticationError`, so the same string does not have to be shown in 2 places.
+- **The wording comes from the catalog** (`auth-callback-*`), looked up with `fl!`. The locale is the
+  app's language setting, and the request's `Accept-Language` is not consulted: this screen appears
+  as the continuation of the user pressing "Sign in" in the app, so it is kept in the same language
+  as the app. `<html lang>` also comes from the same source (`i18n::language_code`, looked up inside
+  `i18n::with_loader`).
+- **The markup exists only in this file.** Catalog values are plain text; they do not even contain
+  `<br>`, and 2 sentences are split into separate keys. The values are HTML-escaped before being
+  inserted, so a `<` or `&` in a translation does not break the page (the convention "do not write
+  markup in values" cannot be enforced by machine).
+- `<title>` and the heading in the body look up **the same key**. With different keys, forgetting to
+  translate only one would split the locale within a single page, which is exactly the state when
+  #1658 was filed: the body was hard-coded Japanese and only `<title>` was English.
 
-縛りは 3 本ある。文言については
-[`tests/browser_page_i18n_test.rs`](../../../../tests/browser_page_i18n_test.rs) が
-「ブラウザーへ渡る文字列リテラルに日本語が無いこと」をリポジトリ全体で静的に見て、
-[`tests/auth_callback_page_locale_test.rs`](../../../../tests/auth_callback_page_locale_test.rs) が
-3 枚とも実際に描いてロケールごとに見る。前者だけだと、マークアップと文言を別々のリテラルへ割った
-形が素通りする。
+There are 3 guards. For the wording,
+[`tests/browser_page_i18n_test.rs`](../../../../tests/browser_page_i18n_test.rs) statically checks
+the whole repository that "string literals passed to the browser contain no Japanese", and
+[`tests/auth_callback_page_locale_test.rs`](../../../../tests/auth_callback_page_locale_test.rs)
+actually renders all 3 pages and checks them per locale. With only the former, a form that splits
+the markup and the wording into separate literals would slip through.
 
-3 本目は**ページがソケットへ書かれること**を見る
-（`oauth_token_provider` の `every_outcome_reaches_the_browser_over_the_socket`）。ページが在ることと、
-それが実際にブラウザーへ届くことは別の話で、#1659 の退行はまさに後者だった——読み側を実際に置いて
-確かめないと捕まらない。`serve_callback` に**書き込みより前の早期 `return` を足すとここが赤くなる**
-（変異で確認済み。応答が空文字列になる）。
+The third checks **that the page is written to the socket**
+(`every_outcome_reaches_the_browser_over_the_socket` in `oauth_token_provider`). That a page exists
+and that it actually reaches the browser are separate matters, and the #1659 regression was exactly
+the latter; it is not caught unless a reader is actually placed on the receiving side.
+**Adding an early `return` before the write to `serve_callback` turns this test red** (confirmed by
+mutation: the response becomes an empty string).
 
-### サービス別の分岐
+### Per-service branches
 
-| サービス | authorize エンドポイント | token エンドポイント |
+| Service | authorize endpoint | token endpoint |
 |---|---|---|
 | SharePoint / OneDrive for Business | `https://login.microsoftonline.com/{tenant}/oauth2/v2.0/authorize` | `https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token` |
-| OneDrive Personal (MSA) | 同上（`{tenant}` は `consumers` 固定） | 同上 |
+| OneDrive Personal (MSA) | Same as above (`{tenant}` is fixed to `consumers`) | Same as above |
 | Google Drive | `https://accounts.google.com/o/oauth2/v2/auth` | `https://oauth2.googleapis.com/token` |
 | Dropbox | `https://www.dropbox.com/oauth2/authorize` | `https://api.dropboxapi.com/oauth2/token` |
 | Box | `https://account.box.com/api/oauth2/authorize` | `https://api.box.com/oauth2/token` |
-| pCloud | `https://my.pcloud.com/oauth2/authorize`（`response_type=token`） | **なし**（トークンフロー。認可応答でトークンが直接返る） |
+| pCloud | `https://my.pcloud.com/oauth2/authorize` (`response_type=token`) | **None** (token flow; the token is returned directly in the authorization response) |
 
-`{tenant}` は `AuthConfig::tenant_segment()` が返す値（後述）。Microsoft 以外は URL にテナントを
-含まないため `tenant_segment()` は空文字を返す。
+`{tenant}` is the value returned by `AuthConfig::tenant_segment()` (described later). Services other
+than Microsoft do not put a tenant in the URL, so `tenant_segment()` returns an empty string.
 
-| サービス | PKCE | `client_secret` | redirect ポート | 認可リクエストの追加パラメーター |
+| Service | PKCE | `client_secret` | Redirect port | Additional parameters of the authorization request |
 |---|---|---|---|---|
-| SharePoint / OneDrive（Business・Personal） | あり | 送らない | ランダム（`127.0.0.1:0`）| なし |
-| Google Drive | あり | **必須**（BYO）| ランダム（`127.0.0.1:0`）| `access_type=offline` / `prompt=consent` |
-| Dropbox | あり | 送らない | **固定 48484** | `token_access_type=offline` |
-| Box | **なし** | **必須**（BYO）| **固定 48485** | なし |
-| pCloud | **なし**（トークンフロー） | 送らない（持たない） | **固定 48486** | `response_type=token`・`state` |
+| SharePoint / OneDrive (Business and Personal) | Yes | Not sent | Random (`127.0.0.1:0`) | None |
+| Google Drive | Yes | **Required** (BYO) | Random (`127.0.0.1:0`) | `access_type=offline` / `prompt=consent` |
+| Dropbox | Yes | Not sent | **Fixed 48484** | `token_access_type=offline` |
+| Box | **No** | **Required** (BYO) | **Fixed 48485** | None |
+| pCloud | **No** (token flow) | Not sent (has none) | **Fixed 48486** | `response_type=token`, `state` |
 
-- **PKCE**: `code_challenge` / `code_verifier` の送信可否。Box のみ非対応（authorize に
-  `code_challenge` パラメーターが定義されておらず、confidential client として `client_secret` で
-  信頼を担保する）。判定は `OAuthTokenProvider::uses_pkce()`。
-- **`client_secret`**: `AuthConfig::client_secret` が `Some` のときだけトークンリクエストへ付加する。
-  Google Drive / Box は Bring-your-own credentials 方式で必須、それ以外は常に `None`。
-  未登録のままログインを開始しようとした場合の扱いは [overview.md](overview.md) の
-  「対話的ログイン」を参照。
-- **redirect ポート**: Dropbox / Box は redirect_uri をポートを含む完全一致で照合し、localhost の
-  「ポート任意」特例が無いため固定ポートを使う。利用者は各 Developer Console に同じ URI
-  （`http://localhost:48484` / `http://localhost:48485`）を登録する必要がある。
-- **pCloud**: 認可コードの交換（`oauth2_token`）が `client_secret` 必須で PKCE も無いため認可コードフローは使わない。
-  埋め込みの公開 `client_id` でトークンフローを走らせる（次節）。リダイレクトは Dropbox / Box と同じく完全一致なので
-  固定ポート 48486（アプリ登録の Redirect URI `http://localhost:48486`）。
-- **追加パラメーター**: `refresh_token` を発行させるための指定。Microsoft は `offline_access`
-  スコープ、Google / Dropbox はクエリパラメーターで要求する（後述のスコープ表を参照）。
+- **PKCE**: whether `code_challenge` / `code_verifier` are sent. Only Box does not support it (its
+  authorize endpoint defines no `code_challenge` parameter, and as a confidential client it secures
+  trust with `client_secret`). The determination is `OAuthTokenProvider::uses_pkce()`.
+- **`client_secret`**: added to the token request only when `AuthConfig::client_secret` is `Some`.
+  It is required for Google Drive and Box, which use Bring-your-own credentials, and always `None`
+  otherwise. For what happens when sign-in is started without registering it, see "Interactive
+  sign-in" in [overview.md](overview.md).
+- **Redirect port**: Dropbox and Box match the redirect_uri exactly, port included, and have no
+  localhost "any port" exception, so a fixed port is used. The user must register the same URI
+  (`http://localhost:48484` / `http://localhost:48485`) in each Developer Console.
+- **pCloud**: it does not use the authorization code flow, because exchanging the authorization code
+  (`oauth2_token`) requires `client_secret` and there is no PKCE. It runs the token flow with the
+  embedded public `client_id` (next section). The redirect is matched exactly, as with Dropbox and
+  Box, so the port is fixed at 48486 (the app registration's Redirect URI is `http://localhost:48486`).
+- **Additional parameters**: settings to get a `refresh_token` issued. Microsoft requests it with
+  the `offline_access` scope, and Google and Dropbox with query parameters (see the scope table
+  later).
 
-### ユーザー情報の取得
+### Fetching the user information
 
-`[7]` はサービス別のエンドポイントを叩き、`AuthToken` の `user_display_name` / `user_email` /
-`organization_name` を埋める。応答が非 200 の場合は 3 つとも `None` のまま継続する。
+`[7]` calls the per-service endpoint and fills in `user_display_name`, `user_email`, and
+`organization_name` of the `AuthToken`. If the response is not 200, all 3 stay `None` and the flow continues.
 
-| サービス | エンドポイント | 表示名 | メール | 組織名 |
+| Service | Endpoint | Display name | Email | Organization name |
 |---|---|---|---|---|
-| Microsoft 全般 | `GET https://graph.microsoft.com/v1.0/me?$select=displayName,mail,userPrincipalName,companyName` | `displayName` | `mail` →（無ければ）`userPrincipalName` | `companyName` |
+| All Microsoft | `GET https://graph.microsoft.com/v1.0/me?$select=displayName,mail,userPrincipalName,companyName` | `displayName` | `mail`, or `userPrincipalName` if absent | `companyName` |
 | Google Drive | `GET https://www.googleapis.com/oauth2/v2/userinfo` | `name` | `email` | — |
 | Dropbox | `POST https://api.dropboxapi.com/2/users/get_current_account` | `name.display_name` | `email` | — |
 | Box | `GET https://api.box.com/2.0/users/me?fields=name,login` | `name` | `login` | — |
-| pCloud | `GET https://{api,eapi}.pcloud.com/userinfo`（両ホストへ順に試し、`result: 0` のほうを採る） | — | `email` | — |
+| pCloud | `GET https://{api,eapi}.pcloud.com/userinfo` (tries both hosts in turn and takes the one with `result: 0`) | — | `email` | — |
 
-`organization_name` を返すのは Microsoft Graph のみ。Box は `login` がプライマリメールアドレス。
+Only Microsoft Graph returns `organization_name`. For Box, `login` is the primary email address.
 
-### pCloud のトークンフロー
+### pCloud token flow
 
-`login_pcloud`（`oauth_token_provider.rs`）。認可コードフローの `serve_callback` とは別の受け口を持つ。
+`login_pcloud` (`oauth_token_provider.rs`). It has a receiver separate from the authorization code
+flow's `serve_callback`.
 
-1. `https://my.pcloud.com/oauth2/authorize?client_id=…&response_type=token&redirect_uri=http://localhost:48486&state=…` をブラウザーで開く。
-2. トークンは **URL フラグメント**（`#access_token=…`）で返りサーバーへは届かない。クエリの無い `GET /`（リダイレクト直後）には
-   **中継ページ**を返し、ページのスクリプトがフラグメントを `/cb?…` のクエリへ移して読み直させる。
-3. `/cb`（またはクエリ付きの `/`）で認可応答が決まる。`/favicon.ico` など認可応答でない接続は受け付けを続ける
-   （接続 1 本で終わる認可コードフローと違い、2 本以上を受けるため、`accept` を認可応答が来るまで繰り返す。締切は 120 秒）。
-4. **`state` が一致しないトークンは失敗にする**（待ち受け中のポートへ別の誰かがトークンを送り込む CSRF。RFC 6749 §10.12）。
-   拒否（`access_denied`）・エラー応答は何も保存しないので `state` を問わない。
-5. 応答の `hostname`（`api` / `eapi`）は保存しない。リージョンは FS 側が要求で決める（[pCloud 仕様 §4](../filesystem/pcloud.md#4-リージョンの解決)）。
+1. Open `https://my.pcloud.com/oauth2/authorize?client_id=…&response_type=token&redirect_uri=http://localhost:48486&state=…` in the browser.
+2. The token comes back in the **URL fragment** (`#access_token=…`) and never reaches the server. To a `GET /` with no query (right after the redirect) it returns a
+   **relay page**, and the page's script moves the fragment into the query of `/cb?…` and makes the browser read it again.
+3. The authorization response is determined at `/cb` (or at `/` with a query). Connections that are not the authorization response, such as `/favicon.ico`, are ignored and the listener keeps accepting
+   (unlike the authorization code flow, which ends after 1 connection, this receives 2 or more, so `accept` is repeated until the authorization response arrives. The deadline is 120 seconds).
+4. **A token whose `state` does not match is treated as a failure** (a CSRF in which someone else sends a token to the port that is being listened on; RFC 6749 §10.12).
+   A refusal (`access_denied`) or an error response saves nothing, so `state` is not checked for it.
+5. The response's `hostname` (`api` / `eapi`) is not saved. The FS side decides the region per request ([pCloud specification §4](../filesystem/pcloud.md#4-region-resolution)).
 
-### 同期呼び出しからの駆動
+### Driving from a synchronous call
 
-`login` / `refresh` は同期の `AuthTokenProvider` trait メソッドだが、内部は非同期 HTTP を使う。
-これらは同期 FS 呼び出しの深部（ambient なランタイムが current-thread とは限らない文脈）からも
-呼ばれるため、`tokio::task::block_in_place`（multi-thread ランタイム前提）は使えない。
-専用 OS スレッド上に独立した current-thread ランタイムを立てて `block_on` する
-`block_on_dedicated` で駆動する（`async_utils::block_on_async` と同型のパターン）。
+`login` and `refresh` are synchronous `AuthTokenProvider` trait methods, but internally they use
+asynchronous HTTP. They are also called from deep inside synchronous FS calls (a context where the
+ambient runtime is not necessarily current-thread), so `tokio::task::block_in_place` (which assumes
+a multi-thread runtime) cannot be used. They are driven by `block_on_dedicated`, which starts an
+independent current-thread runtime on a dedicated OS thread and runs `block_on` (the same pattern as
+`async_utils::block_on_async`).
 
 ---
 
-## 2. リフレッシュフロー
+## 2. Refresh flow
 
 ```
 refresh(config, refresh_token)
     │
     ▼
-token エンドポイントへ POST
+POST to the token endpoint
     grant_type=refresh_token, client_id, scope, refresh_token [, client_secret]
     │
-    ├─ 応答に error あり ──────────→ Err(AuthenticationError)
+    ├─ response has error ──────────→ Err(AuthenticationError)
     │
-    └─ 応答に access_token あり
+    └─ response has access_token
             │
-            ├─ 応答に refresh_token あり ──→ その値を採用
+            ├─ response has refresh_token ──→ adopt that value
             │
-            └─ 応答に refresh_token なし ──→ 呼び出し時の refresh_token を引き継ぐ
+            └─ response has no refresh_token ──→ carry over the refresh_token from the call
 ```
 
-いずれの場合もこの後にユーザー情報を再取得し（失敗しても無視）、新しい `AuthToken` を返す。
+In either case, the user information is then fetched again (ignored on failure) and a new `AuthToken` is returned.
 
-PKCE は認可コードフローのみで使うため、リフレッシュでは `code_verifier` を送らない。
-`client_secret` は認可コードフローと同じく `Some` のときだけ付加する。
+PKCE is used only in the authorization code flow, so refresh does not send `code_verifier`.
+`client_secret` is added only when it is `Some`, as in the authorization code flow.
 
-> **`refresh_token` の引き継ぎ**。Dropbox の refresh token grant は応答に `refresh_token` を
-> 再返却しない。ここで `None` にしてしまうと次回のリフレッシュと次回起動時のセッション復元が
-> 不可能になるため、応答に無い場合は既存の値をそのまま持ち越す。
+> **Carrying over `refresh_token`.** Dropbox's refresh token grant does not return the
+> `refresh_token` again in its response. If it were set to `None` here, the next refresh and the
+> session restore at the next startup would be impossible, so when the response has none, the
+> existing value is carried over as it is.
 
-`expires_in` が応答に無い場合は 3600 秒を仮定する（認可コードフローも同じ）。
+If the response has no `expires_in`, 3600 seconds is assumed (the authorization code flow does the same).
 
-> **pCloud はリフレッシュしない。** トークンフローにリフレッシュトークンは無く（`AuthToken.refresh_token = None`）、
-> 応答に有効期限も無いため、保存時の有効期限は **1 年の仮置き**（`PCLOUD_TOKEN_LIFETIME`）にしてある。実際の失効はサーバーが決め、
-> 失効したトークンは 2094 → `AppError::Unauthorized` になって再ログインを促す。
+> **pCloud does not refresh.** The token flow has no refresh token (`AuthToken.refresh_token = None`)
+> and the response has no expiry either, so the expiry at save time is a **provisional 1 year**
+> (`PCLOUD_TOKEN_LIFETIME`). The actual expiry is decided by the server, and an expired token
+> becomes 2094 → `AppError::Unauthorized`, which prompts the user to sign in again.
 
 ---
 
-## 3. Microsoft 固有の仕様
+## 3. Microsoft-specific specification
 
-### ServiceType と tenant_segment
+### ServiceType and tenant_segment
 
 ```
-ServiceType::SharePoint        → tenant_segment() = tenant_id (例: "contoso")
+ServiceType::SharePoint        → tenant_segment() = tenant_id (e.g. "contoso")
 ServiceType::OneDriveBusiness  → tenant_segment() = tenant_id
-ServiceType::OneDrivePersonal  → tenant_segment() = "consumers" (固定)
-ServiceType::GoogleDrive       → tenant_segment() = ""  (エンドポイントに現れない)
-ServiceType::Dropbox           → tenant_segment() = ""  (同上)
-ServiceType::Box               → tenant_segment() = ""  (同上)
-ServiceType::PCloud            → tenant_segment() = ""  (同上)
+ServiceType::OneDrivePersonal  → tenant_segment() = "consumers" (fixed)
+ServiceType::GoogleDrive       → tenant_segment() = ""  (does not appear in the endpoint)
+ServiceType::Dropbox           → tenant_segment() = ""  (same as above)
+ServiceType::Box               → tenant_segment() = ""  (same as above)
+ServiceType::PCloud            → tenant_segment() = ""  (same as above)
 ```
 
-Personal (MSA) は設定ファイルの `tenant_id` を無視し、常に `consumers` エンドポイントを使用する。
+Personal (MSA) ignores the `tenant_id` in the config file and always uses the `consumers` endpoint.
 
-### tenant_id の解決と配布既定
+### Resolving tenant_id and the shipped default
 
-`tenant_id` は**環境依存値**（特定テナントの GUID）であり、ソース既定や配布する設定に
-埋め込まない。`config.toml` に `tenant_id` が無い・空文字・空白のみの場合は
-`DEFAULT_TENANT_ID = "common"`（[src/domain/auth.rs](../../../../src/domain/auth.rs) の
-`resolve_tenant_id`）へフォールバックし、マルチテナントの `common` エンドポイントで動作する。
-過去のテナント GUID を消した跡で `tenant_id = ""` が残っても壊れたエンドポイントにならない。
+`tenant_id` is an **environment-dependent value** (the GUID of a specific tenant), and it is not
+embedded in the source defaults or the shipped settings. When `config.toml` has no `tenant_id`, or it
+is an empty string or only whitespace, it falls back to `DEFAULT_TENANT_ID = "common"`
+(`resolve_tenant_id` in [src/domain/auth.rs](../../../../src/domain/auth.rs)) and works with the
+multi-tenant `common` endpoint. Even if `tenant_id = ""` is left behind after a former tenant GUID
+was erased, it does not turn into a broken endpoint.
 
-特定テナントへ固定したい場合のみ `config.toml` の `[sharepoint]` に `tenant_id` を明示する。
-SharePoint と OneDrive for Business は同一 Azure AD テナントで認証するため、`main.rs` は
-`config.sharepoint` から作った単一の AuthService を両サービスで共有する
-（[from_microsoft_business_config](../../../../src/domain/auth.rs)）。したがって OneDrive for
-Business の tenant も `[sharepoint].tenant_id` で決まり、`[onedrive].tenant_id` は実経路では
-使われない。OneDrive Personal (MSA) は前述のとおり tenant を `consumers` に固定する。
+Only when you want to pin a specific tenant, state `tenant_id` explicitly in `[sharepoint]` of
+`config.toml`. SharePoint and OneDrive for Business authenticate against the same Azure AD tenant,
+so `main.rs` shares the single AuthService built from `config.sharepoint` between both services
+([from_microsoft_business_config](../../../../src/domain/auth.rs)). The tenant of OneDrive for
+Business is therefore also decided by `[sharepoint].tenant_id`, and `[onedrive].tenant_id` is not
+used on the real route. OneDrive Personal (MSA) fixes the tenant to `consumers`, as described above.
 
-一方 `client_id` は公開識別子のため埋め込み可で、Microsoft 系は未設定・空文字・空白のみの
-ときに `DEFAULT_CLIENT_ID` へフォールバックする（`resolve_client_id`）。
-Google Drive / Box / Dropbox は BYO 方式のため `DEFAULT_CLIENT_ID`（Microsoft のアプリ登録 GUID）へは
-フォールバックせず、未設定・空文字・空白のみなら「未構成」として扱う（`is_ready()` が `false`）。
-Dropbox は secret を持たない（PKCE）ので、`is_ready()` が見るのは `client_id` だけ。NextFiler は
-Dropbox 用の app key を同梱しない。以前は Dropbox も `DEFAULT_CLIENT_ID` へ倒していたが、Dropbox は
-これを `unknown_client_id` で拒否する（#2821、2026-10-27 実測）。
+`client_id`, on the other hand, is a public identifier and may be embedded: the Microsoft services
+fall back to `DEFAULT_CLIENT_ID` when it is unset, an empty string, or only whitespace
+(`resolve_client_id`). Google Drive, Box, and Dropbox use the BYO method, so they do not fall back to
+`DEFAULT_CLIENT_ID` (Microsoft's app registration GUID); when it is unset, an empty string, or only
+whitespace, they are treated as "not configured" (`is_ready()` is `false`). Dropbox has no secret
+(PKCE), so `is_ready()` looks only at `client_id`. NextFiler does not bundle an app key for Dropbox.
+Dropbox used to fall back to `DEFAULT_CLIENT_ID` as well, but Dropbox rejects it with
+`unknown_client_id` (#2821, measured on 2026-10-27).
 
 ---
 
-## 4. スコープ
+## 4. Scopes
 
-| サービス | スコープ定数 | 内容 |
+| Service | Scope constant | Contents |
 |---|---|---|
-| Microsoft Business（統合）| `MICROSOFT_BUSINESS_SCOPES` | `Files.ReadWrite` / `Files.ReadWrite.All` / `Sites.ReadWrite.All` / `User.Read` / `offline_access` |
+| Microsoft Business (unified) | `MICROSOFT_BUSINESS_SCOPES` | `Files.ReadWrite` / `Files.ReadWrite.All` / `Sites.ReadWrite.All` / `User.Read` / `offline_access` |
 | OneDrive Personal | `ONEDRIVE_PERSONAL_SCOPES` | `Files.ReadWrite` / `User.Read` / `offline_access` |
-| Google Drive | `GOOGLE_DRIVE_SCOPES` | `https://www.googleapis.com/auth/` 配下の `drive` / `userinfo.email` / `userinfo.profile` |
-| Dropbox | `DROPBOX_SCOPES` | `files.content.read` / `files.content.write` / `files.metadata.read` / `sharing.read`（共有リンクの解決、#1806） |
+| Google Drive | `GOOGLE_DRIVE_SCOPES` | `drive` / `userinfo.email` / `userinfo.profile` under `https://www.googleapis.com/auth/` |
+| Dropbox | `DROPBOX_SCOPES` | `files.content.read` / `files.content.write` / `files.metadata.read` / `sharing.read` (resolving shared links, #1806) |
 | Box | `BOX_SCOPES` | `root_readwrite` |
 
-Microsoft 系は `User.Read`（ユーザー情報取得）と `offline_access`（`refresh_token` 発行）を要求する。
-`offline_access` に相当する要求は、Google が `access_type=offline`、Dropbox が
-`token_access_type=offline` というクエリパラメーターで行う。Box はスコープ・パラメーターの
-どちらでも `refresh_token` を明示要求しない。ユーザー情報取得も Google は `userinfo.*` スコープが
-必要な一方、Dropbox / Box は上記スコープに含まれる（Box の `root_readwrite` は認証ユーザーに対する
-読み書きアクセス全般）。
+The Microsoft services request `User.Read` (fetching the user information) and `offline_access`
+(issuing `refresh_token`). The counterpart of `offline_access` is requested by Google with the
+`access_type=offline` query parameter and by Dropbox with `token_access_type=offline`. Box does not
+explicitly request a `refresh_token`, either by scope or by parameter. For fetching the user
+information, Google needs the `userinfo.*` scopes, whereas for Dropbox and Box it is covered by the
+scopes above (Box's `root_readwrite` is read and write access to everything of the authenticated user).
 
-> `SHAREPOINT_SCOPES`（`Files.ReadWrite` / `Sites.ReadWrite.All` / `User.Read` / `offline_access`）と
-> `ONEDRIVE_BUSINESS_SCOPES`（`Files.ReadWrite` / `Files.ReadWrite.All` / `User.Read` /
-> `offline_access`）は、SharePoint と OneDrive for Business を別々の `AuthService` で扱っていた頃の
-> 定義。生成元の `from_sharepoint_config` / `from_onedrive_business_config` は `main.rs` から呼ばれず、
-> 現行の実経路は常に統合スコープ（`MICROSOFT_BUSINESS_SCOPES`）を要求する。
+> `SHAREPOINT_SCOPES` (`Files.ReadWrite` / `Sites.ReadWrite.All` / `User.Read` / `offline_access`) and
+> `ONEDRIVE_BUSINESS_SCOPES` (`Files.ReadWrite` / `Files.ReadWrite.All` / `User.Read` /
+> `offline_access`) are definitions from when SharePoint and OneDrive for Business were handled by
+> separate `AuthService` instances. Their producers, `from_sharepoint_config` and
+> `from_onedrive_business_config`, are not called from `main.rs`, and the current real route always
+> requests the unified scopes (`MICROSOFT_BUSINESS_SCOPES`).
 
-Microsoft 系で `offline_access` を落とすと `refresh_token` が発行されず、`AuthToken.refresh_token` が
-`None` になってセッション復元が不可能になる。
+If `offline_access` is dropped for a Microsoft service, no `refresh_token` is issued,
+`AuthToken.refresh_token` becomes `None`, and restoring the session becomes impossible.
 
 ---
 
-## 5. インスタンスの独立性
+## 5. Instance independence
 
-`AuthService` はサービスごとにインスタンスを持ち、トークンは独立したファイルで管理される。
-Google Drive へのログインは Dropbox のセッションに影響しない。
+`AuthService` has an instance per service, and tokens are managed in independent files.
+Signing in to Google Drive does not affect the Dropbox session.
 
-例外は SharePoint と OneDrive for Business で、同一 Azure AD テナントで認証できるため**単一の
-`AuthService` インスタンス**を `AuthServices` レジストリの 2 キーへ共有登録する。両者は単一の
-ログイン・単一のトークンファイルを共有し、ログイン状態は常に一致する。
+The exception is SharePoint and OneDrive for Business, which can authenticate against the same
+Azure AD tenant, so a **single `AuthService` instance** is registered under both of the 2 keys of
+the `AuthServices` registry. They share a single sign-in and a single token file, and their sign-in
+states always match.
 
-保存先ファイルの一覧は [overview.md](overview.md) の「DPAPI によるトークン永続化」を参照。
-サービスを追加する際の手順は
-[cloud_storage_providers.md](../../development/cloud_storage_providers.md) を参照。
+For the list of storage files, see "Token persistence with DPAPI" in [overview.md](overview.md).
+For the steps to add a service, see
+[cloud_storage_providers.md](../../development/cloud_storage_providers.md).

@@ -1,180 +1,180 @@
-# パス文字列の扱い
+# Handling of Path Strings
 
-NextFiler におけるパス文字列の表現・正規化・操作ルールの仕様。
+The specification of how NextFiler represents, normalizes, and manipulates path strings.
 
 ---
 
-## 1. VirtualPath — パスの統一表現
+## 1. VirtualPath — the unified representation of paths
 
-`src/domain/virtual_path.rs` で定義される `VirtualPath` 列挙型が、すべてのパスを統一的に扱う中心的な型。`std::path::PathBuf` を直接使うのではなく、必ず `VirtualPath` を通じてパスを扱う。
+The `VirtualPath` enum defined in `src/domain/virtual_path.rs` is the central type that handles every path uniformly. Do not use `std::path::PathBuf` directly; always handle paths through `VirtualPath`.
 
 ```rust
 pub enum VirtualPath {
-    Physical(PathBuf),                              // ローカル/UNC パス
-    Archive { archive_path, internal_path },        // ZIP等の圧縮ファイル内パス（archive_path は Box<VirtualPath>。ネスト対応）
-    Shell(String),                                  // Windowsシェルネームスペース
+    Physical(PathBuf),                              // Local / UNC path
+    Archive { archive_path, internal_path },        // Path inside an archive such as ZIP (archive_path is a Box<VirtualPath>. Supports nesting)
+    Shell(String),                                  // Windows shell namespace
     SharePoint { url: String },                     // SharePoint Online URL
     OneDrive { url: String },                       // OneDrive (Consumer/Business) URL
-    GoogleDrive { segments: Vec<(String, String)> },// Google Drive（(folder_id, 表示名) のチェーン）
+    GoogleDrive { segments: Vec<(String, String)> },// Google Drive (a chain of (folder_id, display name))
     Dropbox { url: String },                        // Dropbox URL
-    Box { segments: Vec<(String, String)> },        // Box（(folder_id, 表示名) のチェーン。ルート id は "0"）
-    Sftp { host, port, user, path },                // SFTP サーバー上の絶対パス（#539）
-    Ftp { host, port, user, path, secure },         // FTP / FTPS（secure で分岐、#871）
-    WebDav { host, port, user, path, secure },      // WebDAV（secure で davs:// / webdav:// を分岐、#870）
-    S3 { host, port, user, path, secure },          // S3 / S3 互換（secure で s3:// / s3http:// を分岐、#407）
-    Seafile { host, port, user, path, secure },     // Seafile（secure で seafile:// / seafilehttp:// を分岐、#2537）
-    Search { base: Box<VirtualPath>, query },       // 検索結果ロケーション（#482）
-    TagQuery { id: String },                        // タグの横断集約ロケーション（#1318）
+    Box { segments: Vec<(String, String)> },        // Box (a chain of (folder_id, display name). The root id is "0")
+    Sftp { host, port, user, path },                // Absolute path on an SFTP server (#539)
+    Ftp { host, port, user, path, secure },         // FTP / FTPS (branches on secure, #871)
+    WebDav { host, port, user, path, secure },      // WebDAV (secure branches between davs:// and webdav://, #870)
+    S3 { host, port, user, path, secure },          // S3 / S3-compatible (secure branches between s3:// and s3http://, #407)
+    Seafile { host, port, user, path, secure },     // Seafile (secure branches between seafile:// and seafilehttp://, #2537)
+    Search { base: Box<VirtualPath>, query },       // Search-result location (#482)
+    TagQuery { id: String },                        // Location that aggregates a tag across folders (#1318)
 }
 ```
 
 ---
 
-## 2. パスの種類と内部表現
+## 2. Kinds of paths and their internal representation
 
-### 2.1 Physical（ローカルパス）
+### 2.1 Physical (local paths)
 
-Windows の `PathBuf` で表現する。セパレータはバックスラッシュ (`\`)。
+Represented by a Windows `PathBuf`. The separator is the backslash (`\`).
 
-| 例 | 説明 |
+| Example | Description |
 | -- | ---- |
-| `C:\Users\user\Documents` | 通常のドライブパス |
-| `\\server\share\folder` | UNC パス |
+| `C:\Users\user\Documents` | An ordinary drive path |
+| `\\server\share\folder` | A UNC path |
 
-- ドライブレターのみの入力（`C:`）は `C:\` と補完される（Issue #102）。
-- ローカルのファイル名は大文字小文字を区別せずに比較する（Issue #101 / #970。§4.2）。
+- An input that is only a drive letter (`C:`) is completed to `C:\` (Issue #102).
+- Local file names are compared ignoring case (Issue #101 / #970. §4.2).
 
-### 2.2 Archive（圧縮ファイル内パス）
+### 2.2 Archive (path inside an archive)
 
 ```text
 archive_path: C:\data.zip
 internal_path: images\pic.jpg
 ```
 
-- `to_canonical_url()` は `archive:///C:/data.zip!/images/pic.jpg`、`address_bar_path()` は `C:\data.zip\images\pic.jpg` を返す。
-- アーカイブルート（`internal_path` が空）の親は、アーカイブファイルのあるフォルダー（`Physical`）になる。
-- 生成は、一覧から侵入する経路が `VirtualPath::enter_archive()`、argv / IPC のような外部入口が `from_physical_resolving_archives()`（§3.3）。どちらも同じ形を作る。
+- `to_canonical_url()` returns `archive:///C:/data.zip!/images/pic.jpg`, and `address_bar_path()` returns `C:\data.zip\images\pic.jpg`.
+- The parent of the archive root (`internal_path` is empty) is the folder that holds the archive file (`Physical`).
+- Creation: the route that enters from a listing is `VirtualPath::enter_archive()`, and the external entry points such as argv / IPC use `from_physical_resolving_archives()` (§3.3). Both build the same shape.
 
-### 2.3 Shell（シェルネームスペース）
+### 2.3 Shell (shell namespace)
 
-Windows シェルの仮想フォルダーを CLSID またはシェルパス文字列で表現する。
+A virtual folder of the Windows shell is represented by a CLSID or a shell path string.
 
-| 形式 | 例 |
+| Form | Example |
 | ---- | -- |
-| CLSID | `::{20D04FE0-3AEA-1069-A2D8-08002B30309D}` （PC） |
-| シェルパス | `shell:Desktop` |
+| CLSID | `::{20D04FE0-3AEA-1069-A2D8-08002B30309D}` (This PC) |
+| Shell path | `shell:Desktop` |
 
-- `Physical` ドライブ直下 (`C:\`) の親は、自動的に PC の Shell パスになる。
+- The parent of a `Physical` drive root (`C:\`) automatically becomes the Shell path of This PC.
 
-### 2.4 SharePoint（SharePoint Online）
+### 2.4 SharePoint (SharePoint Online)
 
-`https://` URL をパーセントエンコードした形式で格納する。
+Stored as a percent-encoded `https://` URL.
 
 ```text
 https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Reports
 ```
 
-**判定条件**: `https://` で始まり `.sharepoint.com` を含む。ただし判定は OneDrive が先（§3.1）なので、`-my.sharepoint.com` は OneDrive for Business になる。`-my.sharepoint.com` でも `/sites/` か `/teams/` を含むものは OneDrive にならず、SharePoint 側で受ける（§2.5）。
+**Detection condition**: it starts with `https://` and contains `.sharepoint.com`. However, the detection tries OneDrive first (§3.1), so `-my.sharepoint.com` becomes OneDrive for Business. A `-my.sharepoint.com` URL that contains `/sites/` or `/teams/` does not become OneDrive and is taken by the SharePoint side (§2.5).
 
-**内部分解**: `parse_sharepoint_url_parts()` でオンデマンドに `(site_url, library_name, item_segments)` に分割する。戻り値は `Option<(String, String, Vec<String>)>`。
+**Internal decomposition**: `parse_sharepoint_url_parts()` splits it on demand into `(site_url, library_name, item_segments)`. The return value is `Option<(String, String, Vec<String>)>`.
 
 ```text
 site_url:       "contoso.sharepoint.com/sites/Team"
-library:        "Shared Documents"        (URLデコード済み)
-item_segments:  ["Reports", "Q1.xlsx"]    (URLデコード済み、1 セグメント 1 要素 — #1794)
+library:        "Shared Documents"        (URL-decoded)
+item_segments:  ["Reports", "Q1.xlsx"]    (URL-decoded, one element per segment — #1794)
 ```
 
-アイテム側を `/` 連結の 1 本の文字列にすると、名前に含まれる `/`（`a%2Fb`）が階層に化けるので、ドメインではセグメント列のまま持つ。`/` 連結の `item_path` が要るのは FS 境界だけで、`join_sharepoint_item_path()` / `split_sharepoint_item_path()` を通す。
+If the item side were a single `/`-joined string, a `/` inside a name (`a%2Fb`) would turn into a hierarchy level, so the domain keeps it as a list of segments. The `/`-joined `item_path` is needed only at the FS boundary, and it goes through `join_sharepoint_item_path()` / `split_sharepoint_item_path()`.
 
-### 2.5 OneDrive（OneDrive Consumer / Business）
+### 2.5 OneDrive (OneDrive Consumer / Business)
 
-`https://` URL をパーセントエンコードした形式で格納する。
+Stored as a percent-encoded `https://` URL.
 
-| 種別 | ホスト例 |
+| Kind | Example host |
 | ---- | -------- |
 | Consumer | `onedrive.live.com` |
-| 短縮共有リンク | `1drv.ms` |
-| Business | `contoso-my.sharepoint.com` (`/sites/` `/teams/` を含まないもの) |
+| Short sharing link | `1drv.ms` |
+| Business | `contoso-my.sharepoint.com` (one that contains neither `/sites/` nor `/teams/`) |
 
-判定は OneDrive が先で（§3.1）、`-my.sharepoint.com` を含んでいても `/sites/` か `/teams/` を含む URL は OneDrive ではなく SharePoint 側になる。
+The detection tries OneDrive first (§3.1), and even if it contains `-my.sharepoint.com`, a URL that contains `/sites/` or `/teams/` goes to the SharePoint side rather than OneDrive.
 
-OneDrive Business のパス構造:
+The path structure of OneDrive Business:
 
 ```text
 https://contoso-my.sharepoint.com/personal/user_contoso_com/Documents/Folder
 segments: ["personal", "user_contoso_com", "Documents", "Folder"]
 ```
 
-`segments.len() <= 3`（Documents フォルダーまで）がルートとなり、それ以上は `parent()` が `None` を返す。
+`segments.len() <= 3` (up to the Documents folder) is the root, and beyond that `parent()` returns `None`.
 
-#### SharePoint / OneDrive はクエリを持ちうる（#1795）
+#### SharePoint / OneDrive can carry a query (#1795)
 
-Dropbox（§2.7）と違い、`SharePoint { url }` / `OneDrive { url }` は**クエリを持ったまま格納される**
-——共有リンクは**トークンをクエリに持ち**（`/:f:/s/…?e=…`・`1drv.ms/f/s!…?e=…`）、Graph の
-`GET /shares/{id}` が URL 全体を base64 したものを取るため、落とすとリンクを解決できなくなる。
-クエリが残るのは次の 3 経路（他はライブラリ再構築 §7 や `resolve_onedrive_id_query()` §4.7 の
-過程で落ちる）:
+Unlike Dropbox (§2.7), `SharePoint { url }` / `OneDrive { url }` are **stored with the query kept**
+— a sharing link **carries its token in the query** (`/:f:/s/…?e=…`, `1drv.ms/f/s!…?e=…`), and Graph's
+`GET /shares/{id}` takes the base64 of the whole URL, so dropping it would make the link unresolvable.
+The query remains on the following 3 routes (elsewhere it is dropped in the course of rebuilding a library, §7, or
+`resolve_onedrive_id_query()`, §4.7):
 
-| 経路 | 例 |
+| Route | Example |
 | ---- | -- |
-| 共有リンク | `https://contoso.sharepoint.com/:f:/s/Team/Ec12345?e=abcd` |
-| OneDrive 個人用サイト | `https://contoso-my.sharepoint.com/personal/u/Documents/My%20Work?role=personal` |
-| サイト直下（ライブラリ名なし） | `https://contoso.sharepoint.com/sites/Team?x=1` |
+| Sharing link | `https://contoso.sharepoint.com/:f:/s/Team/Ec12345?e=abcd` |
+| OneDrive personal site | `https://contoso-my.sharepoint.com/personal/u/Documents/My%20Work?role=personal` |
+| Directly under a site (no library name) | `https://contoso.sharepoint.com/sites/Team?x=1` |
 
-代わりに、**クエリは場所の接尾辞であって最終セグメントの一部ではない**という不変条件を置く。
-パスとして読む操作は `split_https_url_query()`（§4.4）で本体とクエリに割り、`file_name()` は
-本体の最終セグメント、`join()` は本体へ足してクエリを付け直す。素で `rsplit('/')` / 連結すると
-タブ・パンくずに `Ec12345?e=abcd` が出て、`join()` が `…?e=abcd/a.txt` という**クエリの後ろに
-子が付いた** URL を作る（#1795）。
+Instead, the invariant is set that **the query is a suffix of the location and not part of the last segment**.
+An operation that reads it as a path splits it into the body and the query with `split_https_url_query()` (§4.4); `file_name()` is
+the last segment of the body, and `join()` appends to the body and reattaches the query. A bare `rsplit('/')` / concatenation
+would put `Ec12345?e=abcd` in the tab and breadcrumb, and `join()` would build a URL like `…?e=abcd/a.txt` with **the child attached after the query**
+(#1795).
 
-同じ不変条件は **FS 境界パス**（§6.1 の `join_child()` / `split_child()`）にも要る。ドメインの
-`join()` を直しても、境界での連結は `VirtualPath` を通らない別の関数なので取り残される
-（#1804）。
+The same invariant is needed for **FS boundary paths** (`join_child()` / `split_child()` in §6.1) as well. Fixing the domain's
+`join()` leaves the boundary behind, because concatenation at the boundary is a separate function that does not go through `VirtualPath`
+(#1804).
 
 > [!IMPORTANT]
-> **この不変条件は `normalize()` がクエリを落とすことと両立する。** `normalize()` は「同じ場所か」の
-> 判定キー（#1712）なので、**非トークンのクエリ（`?role=` / `?x=`）はそこで落ちる**——
-> `…/My Work?role=personal` と `…/My Work` は同じ場所であり、残すと同じフォルダーが 2 枚のタブに
-> 分かれる。**共有リンクのトークンは落ちない**（`normalize()` の共有リンクガードが素通しする）。
+> **This invariant is compatible with `normalize()` dropping the query.** `normalize()` is the
+> decision key for "is this the same place" (#1712), so **a non-token query (`?role=` / `?x=`) is dropped there**
+> — `…/My Work?role=personal` and `…/My Work` are the same place, and keeping it would
+> split the same folder across 2 tabs. **The token of a sharing link is not dropped** (the sharing-link guard of `normalize()` lets it through).
 >
-> `join()` の結果はナビゲーションで必ず `PathResolver::normalize()` を通るため、そこまで通した
-> 形を `path_resolver.rs` のテストが対で縛っている。#1795 以前はこの境界で**子ごと消えていた**
-> ——`…/My Work?role=personal` + `a.txt` が `…/My Work` になり、元居たフォルダー自身へ戻っていた。
+> The result of `join()` always goes through `PathResolver::normalize()` in navigation, so the
+> shape taken through that point is pinned as a pair by the tests in `path_resolver.rs`. Before #1795 the **child was lost** at this boundary
+> — `…/My Work?role=personal` + `a.txt` became `…/My Work`, returning to the very folder it came from.
 
-### 2.6 GoogleDrive / Box（ID ベースのクラウド）
+### 2.6 GoogleDrive / Box (ID-based cloud)
 
-フォルダーをパスではなく不透明な ID で特定するサービス。ルートからの `(id, 表示名)` を順に保持する。
+Services that identify a folder not by a path but by an opaque ID. It holds `(id, display name)` in order from the root.
 
-| バリアント | 正規 URL | ルート ID | 詳細 |
+| Variant | Canonical URL | Root ID | Details |
 | ---------- | -------- | --------- | ---- |
-| `GoogleDrive` | `gdrive://root:Google%20Drive/abc123:Folder1` | `"root"` | [Google Drive 仕様](google_drive.md) |
-| `Box` | `box://0:Box/12345:Folder1` | `"0"` | [Box 仕様](box.md) |
+| `GoogleDrive` | `gdrive://root:Google%20Drive/abc123:Folder1` | `"root"` | [Google Drive specification](google_drive.md) |
+| `Box` | `box://0:Box/12345:Folder1` | `"0"` | [Box specification](box.md) |
 
-- `segments` の表示名はデコード済みで保持し、正規 URL に書き出すときだけパーセントエンコードする。
-  `:` を含まない `{id}` のみの形式も後方互換で受理する。
-- 等価比較（`PartialEq`）は **ID チェーンのみ**で行い、表示名は無視する。
-- `is_id_based()` が真になるバリアントで、FS 境界へは末尾セグメントの ID を渡す。
+- The display names in `segments` are held decoded, and are percent-encoded only when written out to the canonical URL.
+  A form with only the `{id}` and no `:` is also accepted for backward compatibility.
+- Equality comparison (`PartialEq`) is done **on the ID chain only**, and the display names are ignored.
+- For a variant for which `is_id_based()` is true, the ID of the last segment is passed to the FS boundary.
 
 ### 2.7 Dropbox
 
-Dropbox の Web URL（`https://www.dropbox.com/home/...`）をパーセントエンコードした形式で格納する
-（SharePoint / OneDrive と同じ扱い。#1779）。ルートは `https://www.dropbox.com/home` で、その親は
-「クラウドドライブ」セクション（`cloud://`）になる。**クエリ（`?role=…` / `?preview=…`）は
-格納時に落とす**ので、`/home` 配下の `Dropbox { url }` はクエリを持たない（#1788）。
-**共有リンク**（`/scl/fo/…`・`/scl/fi/…`・`/sh/…`・`/s/…`）は #1806 以降 `Dropbox` として**貼られた綴りのまま**
-格納する（`rlkey` はリンクの一部なのでクエリを落とさない。判定は `is_dropbox_sharing_url()`）。
-**共有リンク以外で `/home` 配下でない dropbox.com の URL はこのバリアントにならない**——ルートの別綴り
-（ホストのみ・末尾スラッシュ）だけがルートへ潰され、残りは `Physical` として `UnsupportedUrl` になる
-（#1800）。詳細は [Dropbox 仕様](dropbox.md)。
+Stored as a percent-encoded Dropbox web URL (`https://www.dropbox.com/home/...`)
+(the same handling as SharePoint / OneDrive. #1779). The root is `https://www.dropbox.com/home`, and its parent is
+the "Cloud Drives" section (`cloud://`). **The query (`?role=…` / `?preview=…`) is
+dropped at storage time**, so a `Dropbox { url }` under `/home` carries no query (#1788).
+Since #1806, a **sharing link** (`/scl/fo/…`, `/scl/fi/…`, `/sh/…`, `/s/…`) is stored as `Dropbox` **in the spelling in which it was pasted**
+(`rlkey` is part of the link, so the query is not dropped. Detected by `is_dropbox_sharing_url()`).
+**A dropbox.com URL that is not a sharing link and is not under `/home` does not become this variant** — only alternative spellings of the root
+(host only, trailing slash) are collapsed to the root, and the rest becomes `Physical` and then `UnsupportedUrl`
+(#1800). See the [Dropbox specification](dropbox.md) for details.
 
-### 2.8 Sftp / Ftp / WebDav / S3 / Seafile（接続型サーバー）
+### 2.8 Sftp / Ftp / WebDav / S3 / Seafile (connection servers)
 
-OAuth ではなく接続プロファイル + 資格情報（DPAPI 暗号化して保存）で認証するサーバー。5 バリアントは
-`host` / `port` / `user` でサーバー identity を表し、`path` に**サーバー上の絶対パス**
-（`/` 区切り、ルートは `/`、**デコード済み**で保持）を持つ同じモデルを共有する。`is_connection()` が
-この 5 バリアントで真になる。
+Servers that authenticate with a connection profile + credentials (saved encrypted with DPAPI) rather than OAuth. The 5 variants
+express the server identity with `host` / `port` / `user`, and share the same model in which `path` holds the **absolute path on the server**
+(`/`-separated, the root is `/`, held **decoded**). `is_connection()` is true for
+these 5 variants.
 
-| バリアント | スキーム | 既定ポート |
+| Variant | Scheme | Default port |
 | ---------- | -------- | ---------- |
 | `Sftp` | `sftp://` | 22 |
 | `Ftp { secure: false }` / `{ secure: true }` | `ftp://` / `ftps://` | 21 |
@@ -182,472 +182,472 @@ OAuth ではなく接続プロファイル + 資格情報（DPAPI 暗号化し�
 | `S3 { secure: false }` / `{ secure: true }` | `s3http://` / `s3://` | 80 / 443 |
 | `Seafile { secure: false }` / `{ secure: true }` | `seafilehttp://` / `seafile://` | 80 / 443 |
 
-- **S3 / Seafile は `secure` の割り当てが FTP / WebDAV と逆**——短い綴り（`s3://` / `seafile://`）が HTTPS、`http` を足した綴りが平文 HTTP。
-  FTP / WebDAV は短い綴り（`ftp://` / `webdav://`）が平文で、TLS 側が別綴り（`ftps://` / `davs://`）。
-- `S3` の `user` はアクセスキー ID、`path` は `/バケット名/キー`（ルート `/` がバケット一覧）。`Seafile` の `user` はログイン名（メールアドレス）、`path` は `/<repo_id>/<ライブラリ内パス>`（ルート `/` がライブラリ一覧）。詳細は [virtual_path.md](../../architecture/virtual_path.md)。
+- **S3 / Seafile assign `secure` the opposite way to FTP / WebDAV** — the short spelling (`s3://` / `seafile://`) is HTTPS, and the spelling with `http` added is plaintext HTTP.
+  For FTP / WebDAV the short spelling (`ftp://` / `webdav://`) is plaintext, and the TLS side has a separate spelling (`ftps://` / `davs://`).
+- The `user` of `S3` is the access key ID, and `path` is `/bucket name/key` (the root `/` is the bucket list). The `user` of `Seafile` is the sign-in name (an email address), and `path` is `/<repo_id>/<path inside the library>` (the root `/` is the library list). See [virtual_path.md](../../architecture/virtual_path.md) for details.
 
-- パスワード・秘密鍵パスフレーズは `VirtualPath` に含めない（正規 URL にも出さない）。
-- `ftps://` / `davs://` のサーバー証明書は指紋 TOFU（`infrastructure::cert_tofu`）で検証する。
-- Nextcloud/ownCloud の `/remote.php/dav/files/USER` のような深いベースパスも、そのまま `path` に持つ。
-- 各プロトコルの FS 側要件は [filesystem_requirements.md](../../development/filesystem_requirements.md)。
+- Passwords and private key passphrases are not included in `VirtualPath` (nor shown in the canonical URL).
+- The server certificate of `ftps://` / `davs://` is verified by fingerprint TOFU (`infrastructure::cert_tofu`).
+- A deep base path such as Nextcloud/ownCloud's `/remote.php/dav/files/USER` is also held in `path` as it is.
+- The FS-side requirements of each protocol are in [filesystem_requirements.md](../../development/filesystem_requirements.md).
 
-### 2.9 Search（検索結果ロケーション）
+### 2.9 Search (search-result location)
 
-検索結果を 1 つのロケーションとして表す (#482)。`base`（検索を開始したフォルダー。任意の
-`VirtualPath`）と `query`（`SearchQuery`）を持つ。
+Represents search results as a single location (#482). It holds `base` (the folder where the search started; any
+`VirtualPath`) and `query` (`SearchQuery`).
 
 ```text
 search://file:///C:/Users/foo?q=report&type=pdf&modified_since=2026-01-01&content=VirtualPath
 ```
 
-- 条件は名前（部分一致・ワイルドカードマスク・正規表現 `m/…/`、#2217 / #1444）`q` / 種類 `type` / 更新日時
-  `modified_since` / 内容の部分一致 `content` の 4 つ。
-  Omnibar のトークン文法（`report type:pdf after:2026-01-01 content:VirtualPath`）と相互変換できる。
-- `flatten=1`（#1424）は「サブフォルダーを含めて表示」の全件一致フラグで、URL にだけ現れる
-  （Omnibar のトークンは無い）。`search://file:///C:/Users/foo?q=&flatten=1`（正規形。`q=` を
-  省いた `?flatten=1` も読める）は配下の全項目を返す。値が `1` 以外なら未指定と同じ。
-- 読み取り専用のビュー。`parent()` は `base` へ戻り、`join()` した子は `base` 配下の実体を指す。
-- base の正規 URL 自身が `?` を含むとき（`?e=xxxx` を保持する SharePoint / OneDrive の共有リンク、
-  入れ子の `search://`）だけ、base を丸ごとパーセントエンコードして `base=` キーへ退避する
-  （#1026）。生の `?` がクエリ境界と衝突して往復が壊れるのを防ぐため。Dropbox はクエリを
-  格納時に落とすようになったので（#1788）この形の実例ではなくなった。
+- There are 4 conditions: the name (partial match, wildcard mask, regular expression `m/…/`, #2217 / #1444) `q`, the kind `type`, the modification date
+  `modified_since`, and a partial match on the contents `content`.
+  They can be converted to and from the address bar's token grammar (`report type:pdf after:2026-01-01 content:VirtualPath`).
+- `flatten=1` (#1424) is the match-everything flag for "show including subfolders", and appears only in the URL
+  (the address bar has no token for it). `search://file:///C:/Users/foo?q=&flatten=1` (the canonical form; `?flatten=1` with the `q=`
+  omitted can also be read) returns all the items underneath. A value other than `1` is the same as unspecified.
+- A read-only view. `parent()` goes back to `base`, and a child made with `join()` points to the real object under `base`.
+- Only when the canonical URL of the base itself contains `?` (a SharePoint / OneDrive sharing link that keeps `?e=xxxx`, and
+  a nested `search://`), the whole base is percent-encoded and set aside into the `base=` key
+  (#1026). This is to prevent a raw `?` from colliding with the query boundary and breaking the round trip. Since Dropbox now drops the query at
+  storage time (#1788), it is no longer a real example of this shape.
 
   ```text
   search://?base=https%3A%2F%2Fcontoso.sharepoint.com%2F%3Af%3A%2Fs%2FTeam%2FXXXX%3Fe%3Dabcd&q=report
   ```
 
-  復元側は**位置指定の base が空のときだけ** `base=` を base として採用する（非空なら未知キーとして
-  捨てる）ため、`search://file:///C:/foo?base=x&q=a` のような手打ち URL が乗っ取られることはない。
-- 検索の実行側は [search_backends.md](../../development/search_backends.md)。
+  The restoring side adopts `base=` as the base **only when the positional base is empty** (a non-empty one is
+  discarded as an unknown key), so a hand-typed URL such as `search://file:///C:/foo?base=x&q=a` cannot be hijacked.
+- The execution side of search is in [search_backends.md](../../development/search_backends.md).
 
 ---
 
-## 3. パスの生成
+## 3. Generating paths
 
-### 3.1 ユーザー入力からの生成 — `from_string()`
+### 3.1 Generating from user input — `from_string()`
 
-アドレスバーへの入力など、文字列からの生成には `VirtualPath::from_string()` を使う。判定の優先順位は以下の通り:
+To generate from a string, such as input to the address bar, use `VirtualPath::from_string()`. The priority of detection is as follows:
 
-1. 正規 URL スキーム → `gdrive://` / `box://` / `sftp://` / `ftps://` / `ftp://` / `davs://` / `webdav://` /
+1. The canonical URL schemes → `gdrive://` / `box://` / `sftp://` / `ftps://` / `ftp://` / `davs://` / `webdav://` /
    `s3http://` / `s3://` / `seafilehttp://` / `seafile://` / `file://` / `archive://` / `shell://` /
-   `tag://`（id が非空のときだけ `TagQuery`。`tag://` だけは「タグ」セクション見出しで `Physical` へ落ちる）/
-   `search://` を最優先で判定
-2. Dropbox → 共有リンク（`is_dropbox_sharing_url()`）は綴りのまま、`/home` 配下とルートの別綴り（ホストのみ・末尾スラッシュ）は `dropbox_location_url()` を通して `Dropbox`。それ以外の dropbox.com の URL は受けず、後続の判定を経て `Physical` に落ちる
-3. `::{` または `shell:` で始まる → `Shell`
-4. OneDrive URL に該当 → `OneDrive`
-5. SharePoint URL に該当 → `SharePoint`
-6. それ以外（ネイティブパス・UNC 等） → `Physical`
+   `tag://` (it becomes `TagQuery` only when the id is non-empty. Only a bare `tag://` falls to `Physical` as the "Tags" section heading) /
+   `search://` are detected first
+2. Dropbox → a sharing link (`is_dropbox_sharing_url()`) keeps its spelling, and anything under `/home` and alternative spellings of the root (host only, trailing slash) go through `dropbox_location_url()` to become `Dropbox`. Other dropbox.com URLs are not accepted and fall to `Physical` after the later detections
+3. Starts with `::{` or `shell:` → `Shell`
+4. Matches a OneDrive URL → `OneDrive`
+5. Matches a SharePoint URL → `SharePoint`
+6. Anything else (native paths, UNC, etc.) → `Physical`
 
-`from_string()` は `shell:` の別名を**そのまま** `Shell` にする。実際に開く場所への揃えは遷移の合流点
-（`Navigator::prepare_set_path` / `set_path`。内部の `resolve_location`）が行う:
+`from_string()` turns an alias of `shell:` into `Shell` **as it is**. Aligning it to the place that is actually opened is done by the merge point of navigation
+(`Navigator::prepare_set_path` / `set_path`; internally `resolve_location`):
 
-- 実フォルダーへ解決する場所（`shell:Downloads` 等）は `Physical` へ正規化する（#2299）。
-- 名前空間の場所を指す別名（`shell:RecycleBinFolder` / `shell:MyComputerFolder` 等）は、シェルが返す
-  `::{CLSID}` 形の解析名の `Shell` へ揃える（#2416）。ごみ箱の文脈（復元・ごみ箱内の削除・ごみ箱基点の
-  検索）は解析名で判定するため、別名のままでは一覧が同じでも効かない。
-- `shell:Desktop` のような名前空間のルートは実パスを返すが、どちらの対象にもならず `Shell` のまま開く。
-- 戻る・進む・履歴ジャンプ・再読込は正規化しない（履歴の値と現在地を一致させるため）。別名を受けた新規
-  タブ（argv 等）の初回列挙が失敗すると現在地と履歴が別名のまま残り、その後の再読込は別名のまま開く。
+- A place that resolves to a real folder (`shell:Downloads`, etc.) is normalized to `Physical` (#2299).
+- An alias that points to a namespace place (`shell:RecycleBinFolder` / `shell:MyComputerFolder`, etc.) is aligned to the `Shell` of the parsing name in the
+  `::{CLSID}` form that the shell returns (#2416). The Recycle Bin context (restore, delete inside the Recycle Bin, search based at the Recycle Bin)
+  is decided by the parsing name, so with the alias left as it is, it would not take effect even though the listing is the same.
+- A namespace root such as `shell:Desktop` returns a real path, but it is the target of neither, and is opened as `Shell` as it is.
+- Back, forward, history jumps, and reload do not normalize (to keep the value in the history equal to the current location). If the first enumeration of a new
+  tab that received an alias (argv, etc.) fails, the current location and the history stay as the alias, and a later reload opens it as the alias.
 
-正規 URL スキーム（`scheme://`）と従来形式（ネイティブパス `C:\...`、実 https URL、`::{GUID}`）の双方を受理する。後者は後方互換ではなくアドレスバー入力 UX のため。OneDrive / SharePoint / Dropbox の URL は、エンコード済み・未エンコードのどちらの入力も受け付ける（`normalize_https_url_for_input()` で冪等正規化。共有リンクは除く）。3 者とも `address_bar_path()` がデコード済みの綴りを出すため、**アドレスバーの表示値をそのまま打ち直しても同じ値へ戻る**（#1779。表示と入力は対で塞ぐ）。
+Both the canonical URL scheme (`scheme://`) and the legacy forms (native paths `C:\...`, real https URLs, `::{GUID}`) are accepted. The latter is not for backward compatibility but for the address bar input UX. OneDrive / SharePoint / Dropbox URLs accept both encoded and unencoded input (idempotent normalization by `normalize_https_url_for_input()`; sharing links excepted). For all three, `address_bar_path()` produces the decoded spelling, so **retyping the address bar's displayed value as it is returns to the same value** (#1779. Display and input are closed as a pair).
 
-スキーム別の分解規則:
+Decomposition rules by scheme:
 
-| スキーム | 分解 |
+| Scheme | Decomposition |
 | -------- | ---- |
-| `gdrive://` / `box://` | `/` でセグメント分割し、各セグメントを `id:name`（`name` はパーセントデコード）または `id` のみとして解釈する。空（`gdrive://` / `box://`）はルート扱い |
-| `sftp://` / `ftp://` / `ftps://` / `webdav://` / `davs://` / `s3://` / `s3http://` / `seafile://` / `seafilehttp://` | 最初の `/` までを authority、以降を path とする。authority は**最後の** `@` で `user`、**最後の** `:` で `port` を切る（最後の `@` で切るので、メールアドレス形のユーザー名のように `@` を含むユーザー名も通る。IPv6 角括弧表記は非対応）。`user@` / `:port` / `/path` はすべて省略可（省略時は空ユーザー・スキーム既定ポート・ルート `/`）。path の各セグメントはパーセントデコードして格納する |
-| `search://` | **最初の** `?` をクエリ境界とし、base を再帰的に `from_string()` で復元する。未知のキーと不正な値は黙って捨てる（手打ち URL でも解決を止めない）。境界より前が空（`search://?...`）のときだけ `base=` キーの値をパーセントデコードして base とする（§2.9 の退避形式、#1026） |
+| `gdrive://` / `box://` | Split into segments on `/`, and interpret each segment as `id:name` (`name` is percent-decoded) or as `id` alone. Empty (`gdrive://` / `box://`) is treated as the root |
+| `sftp://` / `ftp://` / `ftps://` / `webdav://` / `davs://` / `s3://` / `s3http://` / `seafile://` / `seafilehttp://` | Up to the first `/` is the authority, and the rest is the path. The authority is split at the **last** `@` for `user` and at the **last** `:` for `port` (since it splits at the last `@`, a user name containing `@`, such as an email-address-style one, also passes. IPv6 bracket notation is not supported). `user@` / `:port` / `/path` are all optional (when omitted: empty user, the scheme's default port, root `/`). Each segment of the path is percent-decoded and stored |
+| `search://` | The **first** `?` is the query boundary, and the base is restored recursively with `from_string()`. Unknown keys and invalid values are silently discarded (so even a hand-typed URL does not stop resolution). Only when what precedes the boundary is empty (`search://?...`) is the value of the `base=` key percent-decoded and used as the base (the set-aside form in §2.9, #1026) |
 
 > [!NOTE]
-> `search://` の base を最初の `?` までとして切り出す規則は、**base 自身がクエリを持つ場合**に衝突する。
-> 該当するのは SharePoint / OneDrive の共有リンク（正規化をスキップして `?e=xxxx` を保持する）、
-> クエリを含んだまま格納された Dropbox URL、入れ子の `search://`。例えば
-> `Search { base: SharePoint(".../:f:/s/Team/XXXX?e=abcd"), term: "report" }` を素直に並べた
-> `search://https://.../XXXX?e=abcd?q=report` からは、base が `?e=abcd` 抜きで復元され、`e` が
-> 未知キーとして捨てられて検索語まで失われていた（#1026）。現在は書き出し側がこのケースだけ
-> base を `base=` へエンコードして退避するため往復できる。base に `?` が無い通常のケースは
-> 従来の位置指定形式のままで、保存済み URL もそのまま通る。
+> The rule of cutting out the base of `search://` up to the first `?` collides **when the base itself has a query**.
+> The cases are SharePoint / OneDrive sharing links (which skip normalization and keep `?e=xxxx`),
+> Dropbox URLs stored with their query, and a nested `search://`. For example, from
+> `search://https://.../XXXX?e=abcd?q=report`, which naively lines up
+> `Search { base: SharePoint(".../:f:/s/Team/XXXX?e=abcd"), term: "report" }`, the base was restored without the `?e=abcd`, `e` was
+> discarded as an unknown key, and even the search term was lost (#1026). Now the writing side encodes the base into `base=` and sets it aside for this case only,
+> so it round-trips. The ordinary case where the base has no `?` stays in the
+> positional form as before, and saved URLs pass as they are.
 
-### 3.2 コード内での直接生成
+### 3.2 Direct generation in code
 
-| ファクトリ | 用途 |
+| Factory | Purpose |
 | ---------- | ---- |
-| `VirtualPath::from_physical(path)` | `PathBuf` から生成 |
-| `VirtualPath::from_archive(archive, internal)` | 圧縮ファイル内パスを生成 |
-| `VirtualPath::from_physical_resolving_archives(path, is_archive_file)` | 物理パスに含まれるアーカイブ成分を解決して生成（§3.3） |
-| `VirtualPath::from_physical_entering_archives(path, is_archive_file)` | 同上＋末尾のアーカイブファイルはその中身ルートへ入る（§3.3） |
-| `VirtualPath::from_shell(parsing_name)` | シェルパスを生成 |
+| `VirtualPath::from_physical(path)` | Generate from a `PathBuf` |
+| `VirtualPath::from_archive(archive, internal)` | Generate a path inside an archive |
+| `VirtualPath::from_physical_resolving_archives(path, is_archive_file)` | Resolve the archive components contained in a physical path and generate (§3.3) |
+| `VirtualPath::from_physical_entering_archives(path, is_archive_file)` | The same, plus a trailing archive file enters its contents root (§3.3) |
+| `VirtualPath::from_shell(parsing_name)` | Generate a shell path |
 
-### 3.3 物理パスからのアーカイブ成分の解決 — `from_physical_resolving_archives()` (Issue #1199)
+### 3.3 Resolving archive components from a physical path — `from_physical_resolving_archives()` (Issue #1199)
 
-`C:\work\src.zip\Report.txt` のように**アーカイブファイルの先にコンポーネントが続く**物理パスを `Archive` へ組み立てる。
+Assembles into an `Archive` a physical path such as `C:\work\src.zip\Report.txt` in which **components follow an archive file**.
 
 ```text
 C:\work\src.zip\Report.txt            →  Archive { Physical(C:\work\src.zip), "Report.txt" }
 C:\work\outer.zip\dir\inner.zip\foo   →  Archive { Archive { Physical(C:\work\outer.zip), "dir\inner.zip" }, "foo" }
-C:\work\src.zip                       →  Physical(C:\work\src.zip)（分割しない）
+C:\work\src.zip                       →  Physical(C:\work\src.zip) (not split)
 ```
 
-一覧から Enter で入る経路は `VirtualPath::enter_archive()` を通るので `Archive` になるが、**外から来たパスはこの関数を通さないと `Physical` のまま `LocalFileSystem` へ落ちる**（アーカイブファイルをディレクトリとして列挙し `ERROR_DIRECTORY_INVALID` で失敗する）。現在の入口は argv / シングルインスタンス IPC（`single_instance` の `virtual_path_from_arg()`）。ネスト（§2.2、#526 / #1094）も同じ規則で多段に組み立て、`archive://` の解析結果と一致する形になる。
+The route that enters with Enter from a listing goes through `VirtualPath::enter_archive()` and so becomes an `Archive`, but **a path that comes from outside falls to `LocalFileSystem` still as `Physical` unless it goes through this function** (it enumerates the archive file as a directory and fails with `ERROR_DIRECTORY_INVALID`). The current entry points are argv and the single-instance IPC (`virtual_path_from_arg()` in `single_instance`). Nesting (§2.2, #526 / #1094) is assembled in multiple levels by the same rule, producing a shape that matches the result of parsing `archive://`.
 
-- **末尾コンポーネントがアーカイブの場合は分割しない。** 「アーカイブファイルという 1 項目」を指しているので、`ShowItems` が親フォルダーを開いてそれを選択する従来の扱いが正しい。
-  - 末尾も「場所」として扱う入口には変種 **`from_physical_entering_archives()`**（#1212）を使う。アドレスバーの編集初期値は `address_bar_path()` のネイティブ表記で、アーカイブのルートを表示中は**アーカイブファイル自身のパス**（`C:\work\src.zip`）になる。Enter 側（`KeyboardHandler::handle_return_key`）はこちらを通し、その中身ルート `Archive { Physical(...), "" }` へ入る（`archive://` ルート URL の解析結果と同形）。判定規則は共通で、末尾の扱いだけが違う。
-  - **「その場所へ行く」入口はすべてこちらを通す。** アドレスバー Enter に加えて移動先（Goto）ダイアログ（`KeyboardHandler::open_goto`、#1217。要求を出すのは `request_goto_dialog` で、開くのは投函後の配送先, #1940）も対象で、両者は `KeyboardHandler::resolve_native_archive_path()` を共有する。Goto は初期値が `to_input_default()` の正規 `archive://` URL なので穴が開くのは**手入力時だけ**だった。クラウド表示パスの逆解決（`Physical` にならない）は素通りし、相対パス入力を現在パスへ `join` した結果も同じ解決を通る。
-- `is_archive_file` は「その候補が**実体としてアーカイブファイル**か」の判定を呼び出し側から注入する（本番は `FileSystemRouter::is_archive_file`。物理は `local_fs`、アーカイブ内は親アーカイブのエントリ種別を引く）。**拡張子だけで判定してはいけない。**
-  - 物理側: `foo.zip` という名前の**ディレクトリ**は作れる。
-  - アーカイブ内側: ZIP の中に `assets.zip/` という**ディレクトリ**があり得る。
-  - どちらも一覧経路は「ディレクトリ判定 → 拡張子」の順で見る（`local_filesystem` / `ArchiveFileSystem`）ので、ここで拡張子を先に見ると**一覧では開けるパスが argv からだけ開けなくなる**。判定順は `is_enterable_archive_item()`（`scheme_provider.rs`）に一本化してある。
+- **If the trailing component is an archive, it is not split.** It points to "a single item that is an archive file", so the existing handling, in which `ShowItems` opens the parent folder and selects it, is correct.
+  - For entry points that treat the trailing component as a "place" too, use the variant **`from_physical_entering_archives()`** (#1212). The initial value of editing in the address bar is the native notation of `address_bar_path()`, which, while an archive root is shown, is **the path of the archive file itself** (`C:\work\src.zip`). The Enter side (`KeyboardHandler::handle_return_key`) goes through this one and enters its contents root `Archive { Physical(...), "" }` (the same shape as the parse result of an `archive://` root URL). The decision rule is shared; only the handling of the trailing component differs.
+  - **Every entry point that "goes to that place" goes through this one.** In addition to Enter in the address bar, the Go to Location dialog (`KeyboardHandler::open_goto`, #1217. The request is issued by `request_goto_dialog`, and the opening is at the destination of the post, #1940) is also covered, and the two share `KeyboardHandler::resolve_native_archive_path()`. The initial value of Goto is the canonical `archive://` URL of `to_input_default()`, so the hole was open **only for manual input**. The reverse resolution of cloud display paths (which do not become `Physical`) passes through, and the result of `join`ing a relative-path input onto the current path goes through the same resolution.
+- `is_archive_file` has the caller inject the decision of "is that candidate **really an archive file as an entity**" (in production `FileSystemRouter::is_archive_file`. For physical it is `local_fs`; for inside an archive it looks up the entry kind in the parent archive). **It must not be decided by the extension alone.**
+  - Physical side: a **directory** named `foo.zip` can be created.
+  - Inside an archive: a ZIP can contain a **directory** `assets.zip/`.
+  - In both cases the listing route looks in the order "directory check → extension" (`local_filesystem` / `ArchiveFileSystem`), so looking at the extension first here would make **a path that opens in the listing no longer open from argv alone**. The decision order is unified in `is_enterable_archive_item()` (`scheme_provider.rs`).
 
 ---
 
-## 4. 正規化ルール
+## 4. Normalization rules
 
-### 4.1 Physical パスの正規化 — `normalize_path_buf()`
+### 4.1 Normalizing a Physical path — `normalize_path_buf()`
 
-`.`（カレントディレクトリ）の除去と `..`（親ディレクトリ）の解決を行う。
+Removes `.` (the current directory) and resolves `..` (the parent directory).
 
 ```text
 C:\a\b\..\c  →  C:\a\c
 C:\.\foo     →  C:\foo
 ```
 
-ルートを超える `..` は、スタックが空になった時点で止まる（`PathBuf::pop()` の動作に従う）。
+A `..` that goes beyond the root stops when the stack becomes empty (following the behavior of `PathBuf::pop()`).
 
-あわせて、**ドライブ相対パス**（ルート区切り `\` を欠く `X:` / `X:foo`）をドライブルート基準の絶対パスへ揃える (Issue #958)。
+In addition, **drive-relative paths** (`X:` / `X:foo` that lack the root separator `\`) are aligned to absolute paths based on the drive root (Issue #958).
 
 ```text
 X:          →  X:\
 X:foo\bar   →  X:\foo\bar
 ```
 
-Windows のドライブ相対パスは本来「そのドライブのカレントディレクトリ」を指すが、ファイラーはドライブごとのカレントを持たないためルートと解釈する。Explorer のアドレスバーと同じ挙動であり、§4.3 のアドレスバー入力補完とも一致する。
+A Windows drive-relative path originally points to "the current directory of that drive", but the file manager has no per-drive current directory, so it is interpreted as the root. This is the same behavior as Explorer's address bar, and it also matches the address bar input completion of §4.3.
 
-補完しないと `X:` から `Path::join()` したパスが `X:name`（区切り無し）になり、一覧は正しく表示されるのに、そこから取った `FileItem::path` を使う操作（リネーム・削除・コピー/移動）がすべて失敗する。
+Without the completion, a path that `Path::join()` makes from `X:` becomes `X:name` (no separator), and although the listing displays correctly, every operation that uses the `FileItem::path` taken from it (rename, delete, copy/move) fails.
 
-判定は components ベースで、`Component::Prefix` が `Prefix::Disk` のとき直後に `RootDir` を push する（すでにルートがある場合も `PathBuf::push` は冪等なので二重にはならない）。`Prefix::Disk` だけを対象にするのは、区切りを省く `Path::join()` の特例がドライブレター固有だから。`\\?\C:` や `\\?\UNC\server\share` も components に `RootDir` を持たないが、`join()` は区切りを入れるため補完は不要（足すと verbatim パスの表記を変えてしまう）。UNC（`\\server\share`）とルート相対（`\foo`。ドライブレターは `PathResolver`（`src/application/navigator/path_resolver.rs`）がカレントパスから補完する）も影響を受けない。
+The decision is based on components: when `Component::Prefix` is a `Prefix::Disk`, a `RootDir` is pushed right after it (`PathBuf::push` is idempotent when a root is already there, so it is not doubled). Only `Prefix::Disk` is targeted because the special case of `Path::join()` that omits the separator is specific to drive letters. `\\?\C:` and `\\?\UNC\server\share` also lack a `RootDir` in their components, but `join()` inserts a separator, so no completion is needed (adding one would change the notation of a verbatim path). UNC (`\\server\share`) and root-relative (`\foo`; the drive letter is completed from the current path by `PathResolver` (`src/application/navigator/path_resolver.rs`)) are also unaffected.
 
-クラウド疑似ルート（`onedrive-root://` 等）は `://` を含み、`Path::components()` を通すと区切りが畳まれて `onedrive-root:` に壊れるため、正規化せず素通しする。このガードは `normalize_path_buf()` 自身が持つので、`VirtualPath::normalize()` を経由しない infrastructure からの直接呼び出しでも保たれる。
+Cloud pseudo roots (`onedrive-root://`, etc.) contain `://`, and passing them through `Path::components()` would fold the separator and break them into `onedrive-root:`, so they pass through without normalization. This guard is held by `normalize_path_buf()` itself, so it is kept even for a direct call from infrastructure that does not go through `VirtualPath::normalize()`.
 
-疑似ルートかどうかの判定は `is_pseudo_root_path()` として公開し、`normalize_path_buf()` と `VirtualPath::parent()` のほか、argv / IPC 入口（`single_instance` の `classify_paths()` / `needs_full_qualification()` / `virtual_path_from_arg()`）が共有する。後者はスキーム付き文字列全般（`https://` や `sftp://` を含む）を「物理パスとして扱ってはいけないもの」として見分けるために使っており、判定式が同じなので実装を共有している。判定は **`://` の前が 2 文字以上か** で行う。`C://Windows` はドライブレター + 二重スラッシュの物理パスであり、単純な「`://` を含むか」では疑似ルートと誤判定してしまう（素通しすると `SHCreateItemFromParsingName` が `/` 混じりを拒否してリネーム・削除が失敗する）。物理パスで `:` が現れるのは先頭のドライブレターだけなので、この条件で両者を分けられる。
+The decision of whether something is a pseudo root is published as `is_pseudo_root_path()`, and it is shared by `normalize_path_buf()`, `VirtualPath::parent()`, and the argv / IPC entry points (`classify_paths()` / `needs_full_qualification()` / `virtual_path_from_arg()` in `single_instance`). The latter uses it to recognize strings with any scheme (including `https://` and `sftp://`) as "things that must not be treated as physical paths", and since the decision expression is the same, the implementation is shared. The decision is made by **whether there are 2 or more characters before `://`**. `C://Windows` is a physical path with a drive letter + double slash, and a simple "does it contain `://`" would misjudge it as a pseudo root (passing it through would make `SHCreateItemFromParsingName` reject the `/`-mixed form and make rename and delete fail). The only place `:` appears in a physical path is the leading drive letter, so this condition separates the two.
 
-### 4.2 ローカルファイルシステムの大文字小文字統一 (Issue #101)
+### 4.2 Unifying case in the local file system (Issue #101)
 
-NTFS は大文字小文字を区別しないが、Rust の `PathBuf` による文字列比較では区別されるため、名前を比べる側で正規化が要る。
-この正規化は `LocalFileSystem` 自身ではなく、FS が宣言する `FileSystem::name_equivalence()` に従って**比べる側**が行う
-（#970）。既定値は `NameEquivalence::IgnoreCase`（Windows ローカル FS の挙動）で、`LocalFileSystem` は既定のまま。
-比較キーは `NameEquivalence::key` が作り、`IgnoreCase` なら区切りを揃えたうえで小文字化する。大小を区別する FS
-（書庫・Google Drive 等）は `Exact` を、Box は `IgnoreCaseAndAccents` を宣言する（宣言の一覧は
-[FS 実装の要件](../../development/filesystem_requirements.md) を参照）。
+NTFS is case-insensitive, but string comparison by Rust's `PathBuf` is case-sensitive, so the side that compares names needs normalization.
+This normalization is done not by `LocalFileSystem` itself but by **the comparing side**, following the `FileSystem::name_equivalence()` that the FS declares
+(#970). The default is `NameEquivalence::IgnoreCase` (the behavior of the Windows local FS), and `LocalFileSystem` stays at the default.
+The comparison key is made by `NameEquivalence::key`, and for `IgnoreCase` it lowercases after aligning the separators. File systems that distinguish case
+(archives, Google Drive, etc.) declare `Exact`, and Box declares `IgnoreCaseAndAccents` (see
+[Requirements for an FS implementation](../../development/filesystem_requirements.md) for the list of declarations).
 
-### 4.3 ドライブレター補完 (Issue #102)
+### 4.3 Drive letter completion (Issue #102)
 
-ユーザーが `C:` と入力した場合、`C:\` と補完される。バックスラッシュなしのドライブレター入力は無効なパスになるため、アドレスバー入力時に自動補完する（`normalize_drive_letter_input()`）。単独の英字入力（`C`）も `C:\` に補完する点がドメイン側の正規化と異なるため、この入口固有の補完として残している。
+When the user types `C:`, it is completed to `C:\`. A drive letter input without a backslash is an invalid path, so it is completed automatically at address bar input (`normalize_drive_letter_input()`). It differs from the domain-side normalization in that a bare letter input (`C`) is also completed to `C:\`, so it remains as a completion specific to this entry point.
 
-ドライブ相対パスはアドレスバー以外の入口（コマンドライン引数、シングルインスタンス IPC の `ShowItems` が返す `path.parent()`、外部アプリからの起動）からも入り得る。それらは §4.1 の `normalize_path_buf()` が最終防衛線として受け止める。
+Drive-relative paths can also enter from entry points other than the address bar (command-line arguments, the `path.parent()` returned by the single-instance IPC's `ShowItems`, launches from external apps). Those are caught by `normalize_path_buf()` of §4.1 as the last line of defense.
 
-**前後の空白の扱いは入口で分かれる** (Issue #1894)。URL を貼り付けると先頭へ空白が入ることがあり、残したままだと「URL の形か」の唯一の規則である `url_scheme()`（#1302）が `" https"` の先頭を英字でないと読んで `None` を返す。すると URL が物理パス扱いになり、移動先ダイアログでは現在地の子の名前として `join` され（#1892 の再発）、アドレスバーではスキーム用の分岐を通らず `" home://"` が `" home:"` へ化け、argv では `GetFullPathNameW` が `C:\<cwd>\ https:\host\x` を作る。`url_scheme()` 側を空白に耐えさせるのは採らない——**domain の唯一の規則**を緩めると、入力の正規化・疑似ルート判定・未対応スキーム判定の意味が同時に変わる。
+**The handling of leading and trailing whitespace differs by entry point** (Issue #1894). Pasting a URL can put whitespace at the start, and if it is left, `url_scheme()` (#1302), the only rule for "is it in URL form", reads the head of `" https"` as not a letter and returns `None`. Then the URL is treated as a physical path: in the Go to Location dialog it is `join`ed as the name of a child of the current location (a recurrence of #1892), in the address bar it does not go through the scheme branch and `" home://"` turns into `" home:"`, and in argv `GetFullPathNameW` makes `C:\<cwd>\ https:\host\x`. Making `url_scheme()` tolerant of whitespace is not adopted — loosening **the domain's only rule** would change at once the meaning of input normalization, pseudo root detection, and unsupported scheme detection.
 
-| 入口 | 落とすもの | 理由 |
+| Entry point | What is dropped | Reason |
 | --- | --- | --- |
-| アドレスバー Enter / 移動先ダイアログ（`KeyboardHandler::trim_location_input`） | **一律**に前後の空白（タブ・全角空白を含む） | 人が打つ・貼る文字列を受ける入口。先頭に空白を持つ名前は相対名としては入力できなくなるが、絶対パス（`C:\dir\ foo`）の空白は文字列の途中なので落ちない |
-| argv / IPC（`single_instance::trim_non_physical_arg`） | 落とした結果が**物理パスでない形**（`is_non_physical_arg`）になるものだけ | シェルが渡す引数を受ける入口。先頭の空白はファイル名の一部という `repair_shell_quoted_paths` の契約（#1641）を壊さないため |
+| Address bar Enter / Go to Location dialog (`KeyboardHandler::trim_location_input`) | Leading and trailing whitespace, **uniformly** (including tabs and full-width spaces) | An entry point that receives strings people type or paste. A name with leading whitespace can no longer be entered as a relative name, but whitespace in an absolute path (`C:\dir\ foo`) is in the middle of the string and so is not dropped |
+| argv / IPC (`single_instance::trim_non_physical_arg`) | Only what, once dropped, becomes a **form that is not a physical path** (`is_non_physical_arg`) | An entry point that receives arguments the shell passes. So as not to break the contract of `repair_shell_quoted_paths` that leading whitespace is part of the file name (#1641) |
 
-アドレスバーでは、落とすのが**ユーザー定義コマンドの打鍵即実行（#1538）の判定より後**である点も要件。詳細は [address_bar.md §10](../ui/address_bar.md#102-順序と入口)。
+In the address bar, it is also a requirement that the dropping happens **after the decision of the instant execution of a user-defined command on keystroke (#1538)**. See [address bar specification](../ui/address_bar.md) (§10.2, the order and the entry points) for details.
 
-### 4.4 https:// URL のクエリ境界 — `split_https_url_query()`
+### 4.4 The query boundary of an https:// URL — `split_https_url_query()`
 
-「どこからがクエリか」を決める**唯一の規則**（#1795）。入力の正規化（§4.5 の
-`normalize_https_url_for_input()`）・表示の復号（`decode_https_url_path_for_display()`）・
-`file_name()` / `join()`・FS 境界パスの `join_child()` / `split_child()`（§6.1、#1804）が
-これを共有する。
+The **only rule** that decides "where the query begins" (#1795). Input normalization (`normalize_https_url_for_input()` of §4.5),
+display decoding (`decode_https_url_path_for_display()`),
+`file_name()` / `join()`, and `join_child()` / `split_child()` of the FS boundary path (§6.1, #1804) share
+it.
 
-- **最初の生の `?` が境界**。名前の中の `?` は格納形でも表示形でも `%3F` のまま残る規約
-  （#1779 / #1793）があるので、裸の `?` は必ずクエリ境界。末尾から探してはいけない
-  （`?` はクエリの値の中に生のまま置ける）。
-- **`#` では割らない**。3 サービスともフォルダー名に `#` を置けるため、`#` はパスの一部として
-  扱い `%23` へエンコードする。フラグメントは扱わない。
-- **クエリより先に割る**。host / path の分離より前にクエリを落とすので、クエリの中身は
-  一切書き換わらない。
+- **The first raw `?` is the boundary**. There is a convention (#1779 / #1793) that a `?` inside a name stays as `%3F` in both the stored and the displayed form,
+  so a bare `?` is always the query boundary. It must not be searched for from the end
+  (a `?` can be placed raw inside the value of a query).
+- **It does not split at `#`**. All three services can put `#` in a folder name, so `#` is
+  treated as part of the path and encoded to `%23`. Fragments are not handled.
+- **The query is split off first**. The query is dropped before the host / path separation, so the contents of the query are
+  never rewritten.
 
-割り方を 3 バリアントで分けると、片方を直したときにもう片方が取り残される（#1753）。Dropbox は
-格納時にクエリを落とす（#1788）ので本体しか来ないが、同じ規則を通す。
+If the way of splitting were divided across the 3 variants, fixing one would leave the other behind (#1753). Dropbox drops the query at
+storage time (#1788), so only the body arrives, but it goes through the same rule.
 
-### 4.5 https:// URL の入力正規化 — `normalize_https_url_for_input()`
+### 4.5 Input normalization of an https:// URL — `normalize_https_url_for_input()`
 
-エンコード済み・未エンコードのどちらの入力も受け入れ、各パスセグメントを `decode → encode` の冪等変換で統一する。
+Accepts both encoded and unencoded input, and unifies each path segment with the idempotent `decode → encode` conversion.
 
 ```text
-入力: "https://tenant.sharepoint.com/sites/Team/Shared Documents/Reports"
-出力: "https://tenant.sharepoint.com/sites/Team/Shared%20Documents/Reports"
+Input:  "https://tenant.sharepoint.com/sites/Team/Shared Documents/Reports"
+Output: "https://tenant.sharepoint.com/sites/Team/Shared%20Documents/Reports"
 
-入力: "https://tenant.sharepoint.com/sites/Team/Shared%20Documents/Reports"
-出力: (変化なし)
+Input:  "https://tenant.sharepoint.com/sites/Team/Shared%20Documents/Reports"
+Output: (no change)
 ```
 
-- クエリ文字列 (`?` 以降) はそのまま保持する。
-- `#` はパス内フォルダー名として扱い `%23` にエンコードする（URLフラグメントとして分割しない）。
+- The query string (from `?` on) is kept as it is.
+- `#` is treated as a folder name in the path and encoded to `%23` (it is not split off as a URL fragment).
 
-### 4.6 URL パスの `.` / `..` 正規化 — `normalize_url_path()`
+### 4.6 `.` / `..` normalization of a URL path — `normalize_url_path()`
 
-SharePoint / OneDrive URL の item_path 部分に対して `.` と `..` を解決する。
+Resolves `.` and `..` for the item_path part of a SharePoint / OneDrive URL.
 
 ```text
 "Reports/./Q1"   →  "Reports/Q1"
 "a/b/../c"       →  "a/c"
 ```
 
-接続型サーバー（`Sftp` / `Ftp` / `WebDav` / `S3` / `Seafile`）の `path` も同じ関数で正規化する。こちらは戻り値が
-相対形になるため、`normalize()` 側で先頭 `/` を復元して絶対パスに戻す。
+The `path` of connection servers (`Sftp` / `Ftp` / `WebDav` / `S3` / `Seafile`) is normalized by the same function. Its return value is
+in relative form, so `normalize()` restores the leading `/` to return it to an absolute path.
 
-### 4.7 ポータル URL のクエリ解決 — `resolve_onedrive_id_query()`
+### 4.7 Query resolution of portal URLs — `resolve_onedrive_id_query()`
 
-OneDrive ポータルの `?id=` / `?viewid=` クエリパラメーターを正規のパス形式 URL に変換する。
+Converts the `?id=` / `?viewid=` query parameters of the OneDrive portal into a canonical path-form URL.
 
 ```text
-入力: "https://tenant-my.sharepoint.com/my?id=%2Fpersonal%2Fuser%2FDocuments%2FFolder1"
-出力: "https://tenant-my.sharepoint.com/personal/user/Documents/Folder1"
+Input:  "https://tenant-my.sharepoint.com/my?id=%2Fpersonal%2Fuser%2FDocuments%2FFolder1"
+Output: "https://tenant-my.sharepoint.com/personal/user/Documents/Folder1"
 ```
 
-`onedrive.live.com` の `viewid` パラメーターは Graph API アイテム ID のため、`https://onedrive.live.com/items/{viewid}` 形式に変換する。
+The `viewid` parameter of `onedrive.live.com` is a Graph API item ID, so it is converted to the form `https://onedrive.live.com/items/{viewid}`.
 
-### 4.8 Win32 へ渡す形 — `\\?\` 変換 (Issue #1198 / #1327)
+### 4.8 The form passed to Win32 — `\\?\` conversion (Issue #1198 / #1327)
 
-ローカルパスを Win32 へ渡すとき、**API の系統によって扱いが正反対**になる。変換は `infrastructure::win32_path` に集約し、そこ以外では行わない。
+When a local path is passed to Win32, **the handling is exactly opposite depending on the API family**. The conversion is gathered in `infrastructure::win32_path` and is not done anywhere else.
 
-| API 系統 | 例 | `MAX_PATH`(260) 超 | `\\?\` を付けると |
+| API family | Examples | Beyond `MAX_PATH` (260) | When `\\?\` is added |
 | --- | --- | --- | --- |
-| kernel32 のファイル API | `FindFirstFileW` / `CreateFileW` / `GetFileAttributesW` / `SetFileAttributesW` / `GetLongPathNameW` | 通常形式では `ERROR_PATH_NOT_FOUND` | **通る**（マニフェスト・レジストリに依存しない） |
-| シェル API | `SHCreateItemFromParsingName` / `SHParseDisplayName` / `ShellExecuteW` | マニフェスト宣言とレジストリ次第 | **長さに関係なく `E_INVALIDARG`** |
-| `std::fs` | `File::open` / `read_dir` / `metadata` | std が内部で変換するので通る | （呼び出し側では何もしない） |
+| kernel32 file APIs | `FindFirstFileW` / `CreateFileW` / `GetFileAttributesW` / `SetFileAttributesW` / `GetLongPathNameW` | `ERROR_PATH_NOT_FOUND` in the ordinary form | **It works** (independent of the manifest and the registry) |
+| Shell APIs | `SHCreateItemFromParsingName` / `SHParseDisplayName` / `ShellExecuteW` | Depends on the manifest declaration and the registry | **`E_INVALIDARG` regardless of length** |
+| `std::fs` | `File::open` / `read_dir` / `metadata` | Works, since std converts internally | (the caller does nothing) |
 
-- ファイル API へは `win32_path::file_api_wide()`（アプリが手にしている実在項目なら `existing_item_wide()`、その列挙パターンは `existing_dir_enum_pattern()`。入口の選び分けは後述の §4.8）を通す。
-- シェル API へは**通常形式のまま**渡す。「揃えよう」と変換を足すと短いパスの操作まで壊れる。この境界は `local_filesystem::long_path_tests::shell_api_rejects_verbatim_paths_at_any_length` が実測ごと固定している。
-- `nextfiler.exe.manifest` の `<longPathAware>true</longPathAware>` はシェル API 側のためにある。効くのは OS 側の `HKLM\SYSTEM\CurrentControlSet\Control\FileSystem\LongPathsEnabled` が 1 のときだけで、**既定は 0**。何が壊れるかは次項。
+- To file APIs, pass through `win32_path::file_api_wide()` (for an existing item the app holds, `existing_item_wide()`, whose enumeration pattern is `existing_dir_enum_pattern()`. The choice of entry points is in §4.8 below).
+- To shell APIs, pass the **ordinary form as it is**. Adding a conversion in order to "align" them would break operations on short paths too. This boundary is pinned together with its measurement by `local_filesystem::long_path_tests::shell_api_rejects_verbatim_paths_at_any_length`.
+- The `<longPathAware>true</longPathAware>` in `nextfiler.exe.manifest` is for the shell API side. It takes effect only when the OS-side `HKLM\SYSTEM\CurrentControlSet\Control\FileSystem\LongPathsEnabled` is 1, and **the default is 0**. What breaks is in the next section.
 
-#### 宣言が効かない機械で壊れるのは「作成」だけ (Issue #1705)
+#### On a machine where the declaration has no effect, only "creation" breaks (Issue #1705)
 
-宣言を外したプローブ（＝レジストリ 0 の機械の再現。`RtlAreLongPathsEnabled()` が `false`、通常形式の `GetFileAttributesW` が `ERROR_PATH_NOT_FOUND` になることで対照を取った）で、ローカル NTFS の 260 超のパスを実測した（Windows 11 26200, 2026-08-16）。
+With a probe that removed the declaration (= reproducing a machine with the registry at 0; the control was taken by `RtlAreLongPathsEnabled()` being `false` and the ordinary-form `GetFileAttributesW` giving `ERROR_PATH_NOT_FOUND`), paths over 260 on local NTFS were measured (Windows 11 26200, 2026-08-16).
 
-| シェル経由の機能 | 呼び出し | 長パス非対応プロセスでの結果 |
+| Shell-based feature | Call | Result in a process that is not long-path aware |
 | --- | --- | --- |
-| リネーム / 削除（ごみ箱送りを含む）/ コピー / 移動 | `IFileOperation` の `RenameItem` / `DeleteItem` / `CopyItem` | 通る（実際に動く） |
-| プロパティ・既定動作・コンテキストメニュー | `SHParseDisplayName` / `ILCreateFromPathW` / `IContextMenu` | 通る |
-| アイコン・サムネイル・同期状態列 | `SHGetFileInfoW` / `IShellItemImageFactory` / `SHGetPropertyStoreFromParsingName` | 通る |
-| **フォルダーの新規作成** | `IFileOperation::NewItem` | **`PerformOperations()` が `Ok` を返すのに作られない** |
+| Rename / delete (including sending to the Recycle Bin) / copy / move | `RenameItem` / `DeleteItem` / `CopyItem` of `IFileOperation` | Works (really works) |
+| Properties, default actions, context menu | `SHParseDisplayName` / `ILCreateFromPathW` / `IContextMenu` | Works |
+| Icons, thumbnails, sync status column | `SHGetFileInfoW` / `IShellItemImageFactory` / `SHGetPropertyStoreFromParsingName` | Works |
+| **Creating a new folder** | `IFileOperation::NewItem` | **`PerformOperations()` returns `Ok` but nothing is created** |
 
-そのため `local_filesystem::crud::create_dir` だけが `std::fs::create_dir` を使う（理由は同関数のドキュメントコメント）。作成系はこれで `create_file` と同じ系統に揃う。管理者の権限が要る場所でアクセス拒否になったときだけ `NewItem` で作り直して昇格させるが（#2344。[UAC 昇格 §7](../operations/elevation.md#7-新規フォルダー--新規ファイル)）、`MAX_PATH` 以上のパスはその経路へ回さない。
+So only `local_filesystem::crud::create_dir` uses `std::fs::create_dir` (the reason is in that function's doc comment). With this, creation is aligned to the same family as `create_file`. Only when access is denied in a place that needs administrator privileges is it redone with `NewItem` to elevate (#2344. [UAC elevation](../operations/elevation.md) (§7, new folder / new file)), but a path of `MAX_PATH` or more is not routed to that path.
 
-読み取り・リネーム・削除・転送が通るのは**実測であって契約ではない**。「8.3 短縮名へ退避しているから通る」でもない——8.3 短縮形が 314 文字になる（＝退避しても 260 を超える）深い木でも通り、シェルは長形のまま解決した。ドキュメントされた挙動ではないので**「長パス対応済み」とは書かない**。同時に、これを理由に `MoveFileExW` などの非シェル経路へ落とす改修（Undo #563・上書き確認 #576・シェル通知を失う）も**行わない**——支払う対価に見合う症状が実測で出ていない。
+That read, rename, delete, and transfer work is **a measurement, not a contract**. Nor is it "works because it is set aside to an 8.3 short name" — it worked even in a deep tree where the 8.3 short form is 314 characters (= over 260 even after setting aside), and the shell resolved it in the long form. It is not documented behavior, so **we do not write "long paths supported"**. At the same time, **we also do not** carry out a rework that falls back to a non-shell route such as `MoveFileExW` on this ground (Undo #563, overwrite confirmation #576, and losing shell notification) — no symptom worth the price has been measured.
 
-**変換した形は呼び出し口の中で閉じる。** `GetLongPathNameW` のようにパスを返す API は `\\?\` 付きのまま返してくるので、`win32_path::strip_verbatim_prefix()` で戻してから外へ出す。漏らすとアプリが持つパスの形が経路ごとに変わり、`transfer::match_key`（アプリ側のパス）とシェルの `SIGDN_FILESYSPATH`（通常形式）の突き合わせが 1 件も一致しなくなる。
+**The converted form is closed inside the call site.** An API that returns a path, like `GetLongPathNameW`, returns it with `\\?\` still attached, so it is restored with `win32_path::strip_verbatim_prefix()` before going out. If it leaked, the shape of the paths the app holds would change per route, and the matching of `transfer::match_key` (the app-side path) against the shell's `SIGDN_FILESYSPATH` (ordinary form) would not match a single item.
 
-**変換しないパスがある。** `\\?\` を付けると OS は一切正規化しないため、通常名前空間の解決に依存したパス——セグメントが `.` / `..` そのもの、または末尾がピリオド / スペース——は変換すると別のものを指す（`C:\foo.\bar` は通常なら `C:\foo\bar` に解決される）。これらは通常形式のまま渡す（`file_api_wide` の既定）。失うのはその種の名前での長パス対応だけ。
+**Some paths are not converted.** Adding `\\?\` makes the OS perform no normalization at all, so a path that depends on ordinary-namespace resolution — a segment that is `.` / `..` itself, or one that ends in a period / space — points to something else when converted (`C:\foo.\bar` normally resolves to `C:\foo\bar`). These are passed in the ordinary form (the default of `file_api_wide`). What is lost is only long path support for names of that kind.
 
-#### 異常名だけは「名前そのもの」を指す入口を使う (Issue #1706)
+#### Only abnormal names use an entry point that points to "the name itself" (Issue #1706)
 
-上の既定は**通常のパスを扱うためのもの**で、`foo.` という名前の項目そのものを操作したい呼び出しには合わない。両立はパス文字列だけでは決められない（`C:\dir\foo.` が「`foo`」なのか「`foo.`」なのかは文字列に書いていない）ので、**呼び出し側が意図として入口を選ぶ**。
+The default above is **for handling ordinary paths**, and does not suit a call that wants to operate on the item literally named `foo.`. Reconciling the two cannot be decided by the path string alone (the string does not say whether `C:\dir\foo.` is "`foo`" or "`foo.`"), so **the caller chooses the entry point as an intent**.
 
-| 入口 | 解決 | 使う場所 |
+| Entry point | Resolution | Where used |
 | --- | --- | --- |
-| `win32_path::file_api_wide()` | 通常名前空間の解決を保つ | 既定。利用者が打った文字列をそのまま解決する経路 |
-| `win32_path::existing_item_wide()` / `existing_dir_enum_pattern()` / `existing_item_path()` | アプリが手にしている**その項目**（異常名なら自動で exact へ倒す） | 一覧・照会・監視・容量・表示パスの正規化 (#1719)、属性 / 日時 / 署名検証 (#1727)。`existing_item_path()` は `std::fs` へ渡す `PathBuf` 版 |
-| `win32_path::exact_wide()` / `exact_path()` | 名前そのものを指す（必ず verbatim 化） | `is_shell_addressable()` が偽の項目に対する操作だけ |
+| `win32_path::file_api_wide()` | Keeps ordinary-namespace resolution | The default. Routes that resolve the string the user typed as it is |
+| `win32_path::existing_item_wide()` / `existing_dir_enum_pattern()` / `existing_item_path()` | **That item** the app holds (automatically falls to exact for an abnormal name) | Listing, queries, watching, capacity, normalization of the displayed path (#1719), attributes / timestamps / signature verification (#1727). `existing_item_path()` is the `PathBuf` version to pass to `std::fs` |
+| `win32_path::exact_wide()` / `exact_path()` | Points to the name itself (always made verbatim) | Only operations on items for which `is_shell_addressable()` is false |
 
-どの名前がその「異常名」かは実測で決まっている（Windows 11 26200 / ローカル NTFS, 2026-08-16）。
+Which names count as such "abnormal names" has been decided by measurement (Windows 11 26200 / local NTFS, 2026-08-16).
 
-| 名前 | 一覧 (`FindFirstFileW`) | kernel32 通常形式 | kernel32 `\\?\` | シェル解析名 | 親のシェル列挙 + `IFileOperation` |
+| Name | Listing (`FindFirstFileW`) | kernel32 ordinary form | kernel32 `\\?\` | Shell parsing name | Parent's shell enumeration + `IFileOperation` |
 | --- | --- | --- | --- | --- | --- |
-| `foo.` / `foo ` | 実表記で返る | `ERROR_FILE_NOT_FOUND` | OK | `0x80070002` | 子は列挙されるが **`aborted=true` で何もしない** |
-| `CON` / `AUX` / `COM1`（裸） | 実表記で返る | OK（実体を指す） | OK | `0x800704B0` | リネーム・ごみ箱削除とも通る |
-| `CON.txt` / `PRN.txt` | 実表記で返る | OK | OK | **OK** | OK |
+| `foo.` / `foo ` | Returned in the real notation | `ERROR_FILE_NOT_FOUND` | OK | `0x80070002` | The child is enumerated but **does nothing with `aborted=true`** |
+| `CON` / `AUX` / `COM1` (bare) | Returned in the real notation | OK (points to the real object) | OK | `0x800704B0` | Both rename and Recycle Bin delete work |
+| `CON.txt` / `PRN.txt` | Returned in the real notation | OK | OK | **OK** | OK |
 
-読み方が 3 つある。
+There are 3 ways to read it.
 
-1. **拡張子が付くと普通のファイル。** `CON.txt` はどの API でも通る。判定を「語幹が予約名」で書くと、普通に扱える項目まで非シェル経路へ落ちて、ごみ箱送りもシェル通知も理由なく失われる。弾くのは**裸の**予約名だけ。
-2. **シェルには他の入口も無い。** `ILCreateFromPathW` は `NULL`、`SHCreateItemFromRelativeName` は解析名と同じエラー、旧 `SHFileOperationW` は `rc=2`。`IShellItem` を作れるのは親フォルダーの列挙（`BHID_EnumItems`）経由だけで、そこから作った項目でも末尾ピリオド / スペースは動かない。よって**リネームも削除も非シェル経路で実装するしかない**。
-3. **通常形式は「失敗する」とは限らず、別のものを指す。** `CON.` の通常形式は末尾を落として実在する `CON` に解決される。救済に失敗した実装はエラーにならず**利用者が選んでいない項目**を消す。検査は「狙った側が消えた」と「隣が残っている」を対で置くこと（`local_filesystem::abnormal_name_tests`）。
+1. **With an extension it is an ordinary file.** `CON.txt` works with every API. If the decision were written as "the stem is a reserved name", even items that can be handled normally would fall to the non-shell route, and Recycle Bin delete and shell notification would be lost for no reason. Only **bare** reserved names are rejected.
+2. **The shell has no other entry points either.** `ILCreateFromPathW` is `NULL`, `SHCreateItemFromRelativeName` gives the same error as the parsing name, and the old `SHFileOperationW` gives `rc=2`. `IShellItem` can be made only via the parent folder's enumeration (`BHID_EnumItems`), and even an item made that way does not work for a trailing period / space. So **rename and delete can only be implemented on a non-shell route**.
+3. **The ordinary form does not necessarily "fail"; it points to something else.** The ordinary form of `CON.` drops the trailing period and resolves to the existing `CON`. An implementation whose rescue failed would not error but would delete **an item the user did not choose**. The check is to put "the intended side is gone" and "the neighbor remains" as a pair (`local_filesystem::abnormal_name_tests`).
 
-これを踏まえた実装:
+The implementation based on this:
 
-- **リネーム**: 対象が異常名なら `MoveFileExW`（`MOVEFILE_REPLACE_EXISTING` は付けない＝衝突は `AlreadyExists`）。新しい名前の検証は緩めない——救済するのは「実在する異常名を直す」方向だけで、異常名を**作る**のは引き続き弾く。
-- **削除**: ごみ箱はシェルの機能なので**原理的に送れない**。`DeleteMode::Trash` で来たら `AppError::UntrashableName` で返し、恒久削除へ黙って倒さない。UI はごみ箱送りの対象から外して残りを消し、外した分を `Shift+Delete` の案内ごとモーダルで知らせる（案内が当時のトーストの単一行に入らなかった。トーストは #2772 で折り返すようになったが、判断はモーダルのまま）。恒久削除は `std::fs`（リパースポイントは辿らない）。
-- **コピー / 移動 / 複製** (Issue #1720): 救済はしないが、**シェルへ渡す前に外す**。`transfer_items` は `has_shell_unaddressable_component` で src を分け、外した分と実行時に落ちた分（`SHCreateItemFromParsingName` / `CopyItem` / `MoveItem` の失敗）をまとめて `AppError::ItemsNotTransferred` で返す。1 件も積めないときは `PerformOperations()` を呼ばない（空で呼ぶと `E_UNEXPECTED` になり理由が伝わらない）。複製（`duplicate_item`）も同じ判定を入口に置く。**宛先も同じ判定を通す**——葉は `validate_new_file_name` が止めるが、`dotdir.\sub` のように祖先だけが異常名だとそこを通り抜け、隣の `dotdir\sub` へ着地して `Ok` を返す（#1719 で入れるようになったため到達可能）。失敗しても**転送済みの実績は返す**（`copy_items_partial` / `move_items_partial`）——捨てるとジョブが履歴に何も載せられず、直後の Undo が一つ前の無関係な操作を取り消す。
-- **検証**: `local_filesystem::validation` を「作成時」（`validate_new_file_name`）と「既存項目」（`validate_existing_path_component`）に分ける。実在する項目を名前の形で弾くと、一覧に見えているのに照会も操作もできない状態になる。
-- **Undo の戻しだけは異常名へ改名できる**（#2366）。異常名を直した改名を Undo すると、戻し先は改名前に実在した異常名になる。`rename_batch` は `RenameIntent::RestoreName` のとき構文だけを検証し、戻し先がシェルで指せない名前なら `rename_without_shell` で戻す（シェルへ積むと末尾ピリオドが落ちて隣の名前に化けうる）。前向きの改名（`NewName`）は従来どおり異常名を作らせない。
+- **Rename**: if the target is an abnormal name, `MoveFileExW` (without `MOVEFILE_REPLACE_EXISTING` = a conflict is `AlreadyExists`). The validation of the new name is not relaxed — the rescue is only in the direction of "fixing an existing abnormal name", and **creating** an abnormal name continues to be rejected.
+- **Delete**: the Recycle Bin is a shell feature, so **in principle it cannot be sent there**. If it arrives with `DeleteMode::Trash`, it returns `AppError::UntrashableName` and does not silently fall to permanent deletion. The UI removes them from the Recycle Bin targets, deletes the rest, and tells the user of the ones removed in a modal together with the `Shift+Delete` guidance (the guidance did not fit in the single line of the toast at that time. The toast now wraps as of #2772, but the decision stays modal). Permanent deletion uses `std::fs` (it does not follow reparse points).
+- **Copy / move / duplicate** (Issue #1720): no rescue, but they are **removed before being passed to the shell**. `transfer_items` separates src with `has_shell_unaddressable_component`, and returns the ones removed together with those that dropped at run time (failures of `SHCreateItemFromParsingName` / `CopyItem` / `MoveItem`) in a single `AppError::ItemsNotTransferred`. When not even one can be loaded, `PerformOperations()` is not called (calling it empty gives `E_UNEXPECTED`, and the reason is not conveyed). Duplicate (`duplicate_item`) also puts the same decision at its entry. **The destination goes through the same decision too** — the leaf is stopped by `validate_new_file_name`, but if only an ancestor is an abnormal name, as in `dotdir.\sub`, it slips through there, lands in the neighboring `dotdir\sub`, and returns `Ok` (reachable because #1719 made entering them possible). Even on failure, **the results of what was already transferred are returned** (`copy_items_partial` / `move_items_partial`) — if they were discarded, the job could record nothing in the history, and an Undo right after would cancel the previous unrelated operation.
+- **Validation**: `local_filesystem::validation` is divided into "at creation" (`validate_new_file_name`) and "existing item" (`validate_existing_path_component`). Rejecting an existing item by the shape of its name leaves a state in which it is visible in the listing but can be neither queried nor operated on.
+- **Only the restoring of an Undo can rename to an abnormal name** (#2366). Undoing a rename that fixed an abnormal name makes the restore target an abnormal name that actually existed before the rename. `rename_batch` validates only the syntax when it is `RenameIntent::RestoreName`, and if the restore target is a name the shell cannot point to, restores it with `rename_without_shell` (loading it into the shell would drop the trailing period and could turn it into a neighboring name). The forward rename (`NewName`) does not let an abnormal name be created, as before.
 
-`std::fs` も既定では通常名前空間を通る。`File::create(r"C:\dir\dot.")` は**成功する**が、できるのは `dot.` ではなく `dot`（実測）。`std::fs` へ渡す前に `exact_path()` を通すこと。
+`std::fs` also goes through the ordinary namespace by default. `File::create(r"C:\dir\dot.")` **succeeds**, but what is created is not `dot.` but `dot` (measured). Pass through `exact_path()` before handing a path to `std::fs`.
 
-#### 異常名のフォルダーへ入る (Issue #1719)
+#### Entering a folder with an abnormal name (Issue #1719)
 
-**症状は「入れない」ではなく「隣の中身を見せる」だった。** 通常名前空間はセグメント末尾のピリオドを**途中のセグメントでも**落とすため、`C:\dir\dotdir.\*` の列挙は `C:\dir\dotdir\*` になる。隣に普通の `dotdir` が在れば `FindFirstFileW` は成功して**隣の中身を返し**、存在確認も「健在」と答える——エラーが出ないので、アプリからは正しく開けたようにしか見えない（実測, 2026-08-16）。
+**The symptom was not "cannot enter" but "shows the neighbor's contents".** The ordinary namespace drops the trailing period of a segment **even in a middle segment**, so the enumeration of `C:\dir\dotdir.\*` becomes `C:\dir\dotdir\*`. If an ordinary `dotdir` exists next to it, `FindFirstFileW` succeeds and **returns the neighbor's contents**, and the existence check also answers "alive" — no error comes out, so from the app it looks only as if it had opened correctly (measured, 2026-08-16).
 
-| 実在するもの | 既定の変換で `dotdir.` を一覧 | `existing_dir_enum_pattern()` |
+| What actually exists | Listing `dotdir.` with the default conversion | `existing_dir_enum_pattern()` |
 | --- | --- | --- |
-| `dotdir.` だけ | `ERROR_PATH_NOT_FOUND` | 自分の子 |
-| `dotdir.` と `dotdir` | **`dotdir` の子**（無言） | 自分の子 |
+| `dotdir.` only | `ERROR_PATH_NOT_FOUND` | Its own children |
+| `dotdir.` and `dotdir` | **The children of `dotdir`** (silently) | Its own children |
 
-**末尾スペースは途中のセグメントでは落ちない。** `C:\dir\spacedir \child.txt` は通常形式でも実体に届き、シェル解析名・アイコン・プロパティストアもすべて通る（実測）。壊れるのはパス末尾のセグメントだけ——つまり `spacedir ` の**一覧は元から通っていて**、入れなかったのは 1 秒周期の存在確認 (#552 / #1198) が `Missing` と答えて祖先へ飛ばしていたから。列挙だけ直しても入れない。
+**A trailing space is not dropped in a middle segment.** `C:\dir\spacedir \child.txt` reaches the real object even in the ordinary form, and the shell parsing name, the icon, and the property store all work (measured). Only the last segment of the path breaks — that is, the **listing of `spacedir ` worked all along**, and the reason it could not be entered was that the existence check on a 1-second cycle (#552 / #1198) answered `Missing` and jumped to the ancestor. Fixing only the enumeration would still not allow entering.
 
-そのため #1719 は「実在する項目を指す」呼び出しを 5 か所まとめて `existing_item_wide()` へ載せ替えた: 列挙パターン・`path_presence()`・監視ハンドル (`ReadDirectoryChangesW` の `CreateFileW`)・`disk_free_total()`・`get_long_path_name()`。`get_item()` が #1706 で open-code していた同じ分岐もここへ畳んである。
+So #1719 moved the 5 calls that "point to an existing item" to `existing_item_wide()` together: the enumeration pattern, `path_presence()`, the watch handle (`CreateFileW` for `ReadDirectoryChangesW`), `disk_free_total()`, and `get_long_path_name()`. The same branch that `get_item()` had open-coded in #1706 is also folded in here.
 
-**中に入った先で何が効かないか**（実測）。祖先が末尾ピリオドまたは裸の予約名だと、配下の項目はシェル API で指せない。
+**What does not work once inside** (measured). If an ancestor is a trailing period or a bare reserved name, the items under it cannot be pointed to by shell APIs.
 
-| 祖先 | 子への kernel32 通常形式 | 子へのシェル解析名 |
+| Ancestor | kernel32 ordinary form to the child | Shell parsing name to the child |
 | --- | --- | --- |
 | `dotdir.` | `ERROR_PATH_NOT_FOUND` | `0x80070002` |
 | `spacedir ` | OK | **OK** |
-| `AUX`（裸の予約名） | OK | `0x800704B0` |
+| `AUX` (a bare reserved name) | OK | `0x800704B0` |
 
-- **アイコン / サムネイル**: `resolves_as_virtual()` が異常名を含むパスを virtual 扱いにし、種別＋拡張子ベースへ落とす。`SHGetFileInfoW` は失敗しても戻り値を見ない実装なのでゼロ値から**索引 0 のアイコンが一律に並ぶ**——`AUX` フォルダーの中身が実際にそうなっていた（#1706 で入れるようになった時点から）。末尾スペースの祖先を持つ項目だけは実アイコンも引けるが、同じ一覧の中で行によって経路が変わらないよう判定は 1 通りにしてある。
-- **同期状態列**: `SHGetPropertyStoreFromParsingName` が失敗し「状態なし」（空セル）になる。0ms で返るのでブロックはしない。
-- **開く / プロパティ / コンテキストメニュー / コピー / 移動**: シェル依存なので効かない（エラーで返る）。#1706 で `AUX` の配下について既に出荷済みの状態と同じ。
-- **リネーム / 恒久削除は中からも通る**（#1706 の非シェル経路。`has_shell_unaddressable_component()` は祖先も見るため）。**入れるようにした目的はここ**——中の名前を直せば、そのフォルダーは普通のフォルダーに戻る。ごみ箱送りだけは原理的に不可で `UntrashableName` になる。
+- **Icons / thumbnails**: `resolves_as_virtual()` treats a path containing an abnormal name as virtual and falls to a kind + extension basis. `SHGetFileInfoW` is implemented not to look at the return value even on failure, so from the zero value **icons of index 0 line up uniformly** — this is what the contents of an `AUX` folder actually looked like (since the point at which #1706 made entering them possible). Only an item whose ancestor has a trailing space can also fetch the real icon, but the decision is kept to one way so that the route does not vary by row within the same listing.
+- **Sync status column**: `SHGetPropertyStoreFromParsingName` fails and it becomes "no status" (an empty cell). It returns in 0ms so it does not block.
+- **Open / properties / context menu / copy / move**: shell-dependent, so they do not work (they return an error). The same as the state already shipped in #1706 for the contents under `AUX`.
+- **Rename / permanent delete also work from inside** (the non-shell route of #1706. `has_shell_unaddressable_component()` also looks at ancestors). **This is the purpose of making them enterable** — if you fix the name inside, that folder returns to being an ordinary folder. Only sending to the Recycle Bin is impossible in principle and becomes `UntrashableName`.
 
-**転送では「解決に失敗する」を当てにできない** (Issue #1720)。上の読み方3 はコピー / 移動 / 複製でもそのまま出て、同じ親に `dot` が在れば `dot.` の転送要求は**隣の `dot`** を掴む——実測（2026-08-16）では copy が隣を宛先へ複製し、move は**利用者が選んでいない隣を移動し**、複製は `Ok` を返してできたファイルの中身が隣のものだった。隣が居ないときだけ `SHCreateItemFromParsingName` が失敗する（`0x80070002`）ので、「エラーになるか」で判別する実装は成り立たない。**名前の形で渡す前に外す**のが唯一の防ぎ方。
+**In transfers, "resolution fails" cannot be relied on** (Issue #1720). Reading 3 above appears as it is in copy / move / duplicate too, and if `dot` exists in the same parent, a transfer request for `dot.` grabs **the neighboring `dot`** — in the measurement (2026-08-16) copy duplicated the neighbor to the destination, move **moved the neighbor the user had not chosen**, and duplicate returned `Ok` while the file it made had the neighbor's contents. Only when the neighbor is absent does `SHCreateItemFromParsingName` fail (`0x80070002`), so an implementation that discriminates by "does it error" does not hold. **Removing them before passing, by the shape of the name,** is the only defense.
 
-**項目単位の書き込みも「その項目」の入口を通す** (Issue #1727)。属性変更・日時変更・署名検証は #1719 の対象外として既定のまま残っていたが、これらも**アプリが一覧から手にしている実在項目**に対する呼び出しなので `existing_item_wide()` へ載せ替えた（`SetFileAttributesW` / `CreateFileW`+`SetFileTime` / `CreateFileW`+`WinVerifyTrust`）。既定のままだと隣が在るとき `Ok(())` を返して**隣の属性・日時を書き換え**、署名は**隣の署名をこの項目のものとして報告する**（実測: `set_attributes("dot.", HIDDEN)` で `dot=0x20→0x2`、`dot.` は `0x20` のまま）。削除・リネーム (#1706) と同型だが、**消えないぶん変わったことに気付けない**。
+**Per-item writes also go through the "that item" entry point** (Issue #1727). Attribute change, timestamp change, and signature verification had been left at the default as outside the scope of #1719, but they too are calls against **an existing item the app holds from the listing**, so they were moved to `existing_item_wide()` (`SetFileAttributesW` / `CreateFileW`+`SetFileTime` / `CreateFileW`+`WinVerifyTrust`). Left at the default, when a neighbor exists it returns `Ok(())` and **rewrites the neighbor's attributes and timestamps**, and for the signature **reports the neighbor's signature as this item's** (measured: `set_attributes("dot.", HIDDEN)` gave `dot=0x20→0x2` while `dot.` stayed `0x20`). It is the same type as delete and rename (#1706), but **because nothing disappears, you cannot notice that something changed**.
 
-日時は**読み側 (`read_timestamps`) も対で載せ替える**。ここはダイアログの初期値と **Undo の旧値**の供給元なので、書き側だけ直すと「隣の旧日時を狙った項目へ書き戻す」新しい経路ができる（直す前は読み書きとも隣で往復だけは辻褄が合っていた）。`std::fs` へ渡す形は `existing_item_path()`。`WinVerifyTrust` が verbatim + 異常名で署名を読めることは `authenticode::tests::signature_verification_does_not_look_at_the_normalized_neighbour` が実測ごと固定している（署名済みの側を異常名に置く材料でないと、開けなかった場合も「未署名」に見えて合格する）。
+For timestamps, the **read side (`read_timestamps`) is moved as a pair**. This is the source of the dialog's initial values and of the **old values for Undo**, so fixing only the write side creates a new route that "writes the neighbor's old timestamps back to the intended item" (before the fix, both reads and writes went to the neighbor, so at least the round trip was consistent). The form passed to `std::fs` is `existing_item_path()`. That `WinVerifyTrust` can read a signature with verbatim + an abnormal name is pinned together with its measurement by `authenticode::tests::signature_verification_does_not_look_at_the_normalized_neighbour` (unless the material puts the signed side on the abnormal name, even a failure to open would look "unsigned" and pass).
 
-**ストリーム (`open_read` / `open_write`) も同じ入口へ揃える** (Issue #1728)。ファイル検証の 1 行はハッシュを `open_read` から、署名と実体の目印を `SignatureVerifier` から取って並べる（`FileHashJob::hash_one`）。片方だけ載せ替えると、その行は**隣のハッシュとこの項目の署名**という、どのファイルにも対応しない行になる（`identity` は前後とも異常名側で一致するので、検証中の差し替えを見張るガードも素通りする）。書き側も同様で、宛先が `dot.` のとき通常形式のままだと**隣の `dot` を truncate して書く**。
+**Streams (`open_read` / `open_write`) are also aligned to the same entry point** (Issue #1728). One row of file verification takes the hash from `open_read`, and the signature and the entity marker from `SignatureVerifier`, and lines them up (`FileHashJob::hash_one`). If only one is moved, that row becomes a row that corresponds to no file — **the neighbor's hash and this item's signature** (the `identity` refers to the abnormal-name item both before and after, so it matches and the guard that watches for a swap during verification also passes through). The same goes for the write side: when the destination is `dot.`, in the ordinary form it would **truncate and write the neighboring `dot`**.
 
-**相対パスは cwd へアンカーしてから正規化する**（`crud::resolved_target`）。一覧はプレフィックスを持たない相対パス（`..\name`）をそのまま `FileItem.path` に載せる（`.` / `..` は cwd 基準という意味を持つため `list_directory` は正規化しない）。この形を `normalize_path_buf` へ通すと**先頭の `..` は空のバッファに対する `pop()` で黙って消え**、`..\name` が cwd 直下の `name` に化ける。一方 `exact_wide` は `.` / `..` を解決しない（verbatim では OS が正規化しない）ので、正規化を省くこともできない。cwd へアンカーしてから正規化すると両立し、相対パスでも異常名の救済が効く。
+**A relative path is anchored to the cwd and then normalized** (`crud::resolved_target`). The listing puts a relative path without a prefix (`..\name`) as it is in `FileItem.path` (`.` / `..` mean relative to the cwd, so `list_directory` does not normalize). Passing this form through `normalize_path_buf` makes **the leading `..` silently vanish through a `pop()` on an empty buffer**, and `..\name` turns into `name` directly under the cwd. On the other hand `exact_wide` does not resolve `.` / `..` (the OS performs no normalization on verbatim), so normalization cannot be skipped either. Anchoring to the cwd and then normalizing reconciles both, and the rescue of abnormal names works for relative paths too.
 
-**まだ救済していないもの**: コピー / 移動 / 複製で異常名の項目**そのものを転送する**こと——非シェル経路（`CopyFileExW` / `MoveFileExW`）へ落とすと上書き確認（#576）・進捗・シェル通知・Undo の捕捉を自前で持ち直すことになるため、#1720 は取りこぼしを報告するところまで（シェル経由の転送に限る。FS 跨ぎのストリーミングコピーは上記の `open_read()` / `open_write()` で実体に届く）。
+**What is not yet rescued**: **transferring the abnormal-name item itself** in copy / move / duplicate — falling to a non-shell route (`CopyFileExW` / `MoveFileExW`) would mean rebuilding overwrite confirmation (#576), progress, shell notification, and Undo capture ourselves, so #1720 goes only as far as reporting what was missed (limited to shell-based transfers. Cross-FS streaming copy reaches the real object via the `open_read()` / `open_write()` above).
 
 ---
 
-## 5. 共有リンクの扱い
+## 5. Handling of sharing links
 
-SharePoint / OneDrive の共有リンクは通常の URL と構造が異なるため、特別扱いする。
+SharePoint / OneDrive sharing links differ in structure from ordinary URLs, so they are given special handling.
 
-**共有リンクの判定** — `is_sharepoint_sharing_url()`:
+**Detecting a sharing link** — `is_sharepoint_sharing_url()`:
 
-- ホストが `1drv.ms`（`is_onedrive_short_link()`。**部分文字列ではなくホストで判定する**——`1drv.ms` は項目名として実在しうる綴りのため）
-- `/:X:/s/` または `/:X:/g/` のパスパターンを含む
+- The host is `1drv.ms` (`is_onedrive_short_link()`. **It is decided by the host, not by a substring** — because `1drv.ms` is a spelling that can really exist as an item name)
+- It contains the path pattern `/:X:/s/` or `/:X:/g/`
 
-**特別扱いの内容**:
+**What the special handling consists of**:
 
-- `from_string()` での URL 正規化（`normalize_https_url_for_input`）をスキップ。
-- `normalize()` での `.`/`..` 解決をスキップ。
-- クエリ文字列（`?e=xxx`）を保持する。トークンがそこに入っており、Graph の `GET /shares/{id}` が
-  URL 全体を base64 したものを取るため落とせない。
-- 表示（`address_bar_path()`）も**恒等写像**にする。入力側が恒等写像である以上、表示側も
-  そうでないと無変更 Enter の往復が壊れる（#1793）。
-- **名前はクエリを見ない**（§2.5、#1795）。`file_name()` はクエリを除いた本体の最終セグメントで、
-  タブ・パンくずに `?e=…` が出ない。共有リンクの解決（`SharingUrlResolver`）はキャッシュ参照のみで
-  キャッシュを埋めるのは一覧の後なので、**共有リンクを開いた初回は必ずこの形を通る**
-  （未ログインなら常時）。
+- It skips the URL normalization in `from_string()` (`normalize_https_url_for_input`).
+- It skips the `.`/`..` resolution in `normalize()`.
+- It keeps the query string (`?e=xxx`). The token is in it, and Graph's `GET /shares/{id}` takes the base64 of the
+  whole URL, so it cannot be dropped.
+- The display (`address_bar_path()`) is also made the **identity mapping**. Since the input side is the identity mapping, if the display side
+  is not as well, the round trip of pressing Enter without change breaks (#1793).
+- **The name does not look at the query** (§2.5, #1795). `file_name()` is the last segment of the body with the query removed, and
+  `?e=…` does not appear in the tab or breadcrumb. The resolution of a sharing link (`SharingUrlResolver`) only consults the cache, and
+  the cache is filled after the listing, so **the first time a sharing link is opened it always goes through this form**
+  (always, if not signed in).
 
-- **親も子も無い**（#1796 / #1808）。共有リンクは「その 1 個の項目への不透明な locator」で
-  あって、階層のあるパスではない。`parent()` と `join()` はともに `None` を返す。判定は
-  `is_opaque_sharing_location()`（`is_sharepoint_sharing_url()` のバリアント持ち上げ）を、
-  構造を読む動詞の合流点で 1 回だけ引く。
+- **It has neither parent nor child** (#1796 / #1808). A sharing link is "an opaque locator to that one item" and
+  not a hierarchical path. `parent()` and `join()` both return `None`. The decision is
+  `is_opaque_sharing_location()` (a variant-lifting of `is_sharepoint_sharing_url()`), consulted once at
+  the merge point of the verbs that read the structure.
 
 > [!WARNING]
-> **共有リンクの下へ子を連結してはいけない。** 連結した値は綴りが何であれ `is_sharing_url` の
-> 判定に一致し続けるため、`list_directory` は**その文字列全体**を base64url 化して
-> `/shares/{id}` へ渡す——つまり「別の共有 URL」として解決を試みる。Graph の契約でも
-> `/shares/{id}` に渡すのは元の共有 URL そのもので、配下は解決後の item を基点に辿る。
+> **Never concatenate a child under a sharing link.** The concatenated value keeps matching the decision of `is_sharing_url`
+> whatever its spelling, so `list_directory` base64url-encodes **that whole string**
+> and passes it to `/shares/{id}` — that is, it tries to resolve it as "a different sharing URL". Even by Graph's contract, what is passed to
+> `/shares/{id}` is the original sharing URL itself, and what lies beneath is followed from the resolved item.
 >
-> **トークンを落とす綴りへ変えるのは解ではない。** 判定が偽になり、解決できない URL が
-> 「解決できる通常の項目パス」として API へ行く。直しは綴りを変えることではなく、**綴りを
-> 作らないこと**——`join()` が `None` を返す（#1808）。#1795 以前の
-> `…?e=abcd/a.txt`、#1795 の `…/a.txt?e=abcd` は、どちらも「綴りだけ変えた」段階の値だった。
+> **Changing to a spelling that drops the token is not the solution.** The decision becomes false, and a URL that cannot be resolved goes to the API as
+> "an ordinary item path that can be resolved". The fix is not to change the spelling but **not to make a
+> spelling** — `join()` returns `None` (#1808). `…?e=abcd/a.txt` before #1795 and `…/a.txt?e=abcd` in #1795 were
+> both values from the stage of "only the spelling was changed".
 >
-> **「先に canonical な item へ解決してから連結する」も採れない。** 一覧が成功したタブのパスは
-> `SharingUrlResolver` が正規 URL へ差し替える（#772）ので、`join()` に共有リンクが渡るのは
-> **一覧が成功していないとき**だけ——`resolve_canonical_path` のキャッシュを埋めるのは
-> `list_sharing_url` だけなので、そのとき解決材料は存在しない。
+> **"Resolve to a canonical item first and then concatenate" cannot be adopted either.** The tab path of a successful listing is
+> replaced with the canonical URL by `SharingUrlResolver` (#772), so a sharing link reaches `join()` only
+> **when the listing has not succeeded** — and the only thing that fills the cache of `resolve_canonical_path` is
+> `list_sharing_url`, so at that point there is no material to resolve with.
 >
-> `None` を受けた側の形は 2 通り:
+> The shapes on the side that receives `None` are of 2 kinds:
 >
-> - **一覧の行から子を導く経路**（`child_for_listing_item` / `child_location_of`）は、
->   **行のパスをそのまま**ロケーションとして使う。共有リンク経由の一覧の行は Graph の
->   `webUrl`＝解決済みの正規 URL を持っており、それ自体が完全なロケーションになっている。
-> - **名前だけから子を作る経路**は**拒否する**。当てはまるのは 2 つ——移動先（Goto）ダイアログ
->   （`L` / `IDM_NAV_GOTO`）へ相対名を入れたときと、「新規フォルダーへ選択を移動」（#1412）の
->   宛先合成。前者は `AppError::SharingLinkHasNoChildren` を出す——綴りが悪いのではないので
->   打ち直しても直らず、案内すべきは「共有リンクをまず開いて一覧から項目を選ぶ」。
->   （アドレスバーの Enter は相対名を `join` しない。`Physical` の相対パスのままローカル FS へ
->   落ちる別の経路で、そこは #1808 の対象外。）
+> - **The route that derives a child from a listing row** (`child_for_listing_item` / `child_location_of`)
+>   uses **the row's path as it is** as the location. A row of a listing that came through a sharing link carries Graph's
+>   `webUrl` = the resolved canonical URL, and that itself is a complete location.
+> - **The route that makes a child from a name alone** is **rejected**. It applies to 2 cases — when a relative name is entered into the Go to Location dialog
+>   (`L` / `IDM_NAV_GOTO`), and the composition of the destination for "Move Selection to New Folder" (#1412). The former
+>   raises `AppError::SharingLinkHasNoChildren` — the spelling is not wrong, so retyping does not fix it, and what to
+>   guide the user toward is "open the sharing link first and pick an item from the listing".
+>   (Enter in the address bar does not `join` a relative name. That is a separate route that falls to the local FS as a relative `Physical` path,
+>   and it is outside the scope of #1808.)
 
 > [!NOTE]
-> 共有リンクの一覧は、`GraphFileSystem::list_directory_async` が `resolve_context`（ライブラリ名からのドライブ解決）より**先に**共有リンクを検出し、`GraphProvider::list_sharing_url`（`/shares/{id}/driveItem` で解決）へ振る。このため一覧の経路ではドライブ解決の「Drive not found」は出ない。解決結果は `sharing_url_cache` に載り、`resolve_canonical_path` が `SharingUrlResolver` へ正規 URL を返す。詳細は [SharePoint 仕様](sharepoint.md) の § 2.2「共有リンクへのアクセス」および § 3.6「共有リンクの正規パス解決」を参照。
+> For the listing of a sharing link, `GraphFileSystem::list_directory_async` detects the sharing link **before** `resolve_context` (drive resolution from the library name) and routes it to `GraphProvider::list_sharing_url` (resolved with `/shares/{id}/driveItem`). For this reason the drive resolution's "Drive not found" does not appear on the listing route. The resolution result goes into `sharing_url_cache`, and `resolve_canonical_path` returns the canonical URL to `SharingUrlResolver`. See § 2.2 "Access via a sharing link" and § 3.6 "Canonical path resolution of a sharing link" of the [SharePoint specification](sharepoint.md) for details.
 
 ---
 
-## 6. パス操作 API
+## 6. Path operation API
 
-| メソッド | 動作 |
+| Method | Behavior |
 | -------- | ---- |
-| `to_canonical_url()` | 永続化・シリアライズ用の正規 URL（`scheme://path`）を返す。`file://` / `archive://` / `shell://` / `https://` / `gdrive://` / `box://` / `sftp://` / `ftp://` / `ftps://` / `webdav://` / `davs://` / `s3://` / `s3http://` / `seafile://` / `seafilehttp://` / `tag://` / `search://`。`from_string()` との往復が保証される（base がクエリを持つ `search://` は `base=` への退避形式を使う — §2.9 / §3.1 と #1026） |
-| `address_bar_path()` | アドレスバー表示用。ローカル/アーカイブ/シェルはネイティブ表記、リモートはデコード済み実 URL |
-| `parent()` | 親パスを返す。ルートの場合は `None` またはシェルパス |
-| `join(child)` | 子パスを連結。URL 系は `child` をエンコードしてから連結。**クエリを持つ URL（SharePoint / OneDrive）は本体へ足してクエリを末尾へ付け直す**（§2.5、#1795）。**配下を持たない場所（不透明な共有リンク）では `None`**（§5、#1808） |
-| `file_name()` | 最後のパスセグメントを返す。URL 系はデコードして返す。**クエリは名前に含めない**（同上） |
-| `normalize()` | `.` / `..` を解決して正規化した新インスタンスを返す |
-| `is_in_archive()` / `is_shell()` / `is_sharepoint()` / `is_onedrive()` / `is_google_drive()` / `is_dropbox()` / `is_box()` / `is_sftp()` / `is_ftp()` / `is_webdav()` / `is_s3()` / `is_seafile()` / `is_tag_query()` / `is_search()` | バリアント単位の種別判定（`is_smb()` は `Physical` の UNC プレフィックス判定） |
-| `is_connection()` | 接続型サーバー（`Sftp` / `Ftp` / `WebDav` / `S3` / `Seafile`）か。`is_cloud()` と排他で、どちらも真になるバリアントは無い |
-| `is_archive_root()` | `Archive` で `internal_path` が空か `"."`＝書庫ルート（圧縮ファイル自身）。`is_in_archive()` が「書庫の中」なら、こちらはその**天井**。`parent()` が FS 境界を跨ぐ（書庫ファイルの置き場所へ抜ける）唯一の場所で、判定は `parent()` の Archive 枝と共有する（#2174） |
-| `is_cloud()` / `is_id_based()` / `service_type()` | 複数バリアントをまとめた構造的判別子 (#777)。「クラウドか」= SharePoint / OneDrive / GoogleDrive / Dropbox / Box、「ID ベースか」= GoogleDrive / Box の単一定義。いずれも全バリアント網羅 `match` で書かれており、新バリアント追加時に漏れがコンパイルエラーになる |
-| `search_base()` | `Search` の場合のみ検索起点 `base` を返す。検索結果の「場所」列 (#653) が実体パスを base 基準の相対パスへ変換するのに使う |
-| `as_physical_path()` | `Physical` の場合のみ `&PathBuf` を返す。それ以外は `None` |
-| `to_path_buf()` | `PathBuf` への変換。`Physical` 以外はロッシー（URL 系クラウド・接続型・`Search` は `to_canonical_url()` 文字列、ID ベースは末尾セグメントの ID、`Shell` は parsing name、`Archive` は archive_path と internal_path の単純連結） |
-| `fs_boundary_path()` | FS 境界へパス文字列として渡す形を返す。`SharePoint` は生 URL、`Archive` は `internal_path`、接続型（`Sftp` / `Ftp` / `WebDav` / `S3` / `Seafile`）はサーバー上の絶対パス（`S3` は `/バケット/キー`、`Seafile` は `/<repo_id>/…`）、それ以外は `to_path_buf()` に委譲（ID ベースは末尾セグメントの ID、`Shell` は parsing name、`OneDrive` / `Dropbox` / `Search` / `TagQuery` は正規 URL） |
+| `to_canonical_url()` | Returns the canonical URL (`scheme://path`) for persistence and serialization. `file://` / `archive://` / `shell://` / `https://` / `gdrive://` / `box://` / `sftp://` / `ftp://` / `ftps://` / `webdav://` / `davs://` / `s3://` / `s3http://` / `seafile://` / `seafilehttp://` / `tag://` / `search://`. The round trip with `from_string()` is guaranteed (a `search://` whose base has a query uses the set-aside form into `base=` — §2.9 / §3.1 and #1026) |
+| `address_bar_path()` | For address bar display. Local / archive / shell use the native notation, and remote uses the decoded real URL |
+| `parent()` | Returns the parent path. For a root, `None` or a shell path |
+| `join(child)` | Concatenates a child path. URL kinds encode `child` before concatenating. **A URL with a query (SharePoint / OneDrive) appends to the body and reattaches the query at the end** (§2.5, #1795). **`None` for a place that has nothing beneath it (an opaque sharing link)** (§5, #1808) |
+| `file_name()` | Returns the last path segment. URL kinds return it decoded. **The query is not included in the name** (same as above) |
+| `normalize()` | Returns a new instance normalized by resolving `.` / `..` |
+| `is_in_archive()` / `is_shell()` / `is_sharepoint()` / `is_onedrive()` / `is_google_drive()` / `is_dropbox()` / `is_box()` / `is_sftp()` / `is_ftp()` / `is_webdav()` / `is_s3()` / `is_seafile()` / `is_tag_query()` / `is_search()` | Per-variant kind checks (`is_smb()` is the UNC prefix check on `Physical`) |
+| `is_connection()` | Whether it is a connection server (`Sftp` / `Ftp` / `WebDav` / `S3` / `Seafile`). Exclusive with `is_cloud()`; no variant makes both true |
+| `is_archive_root()` | Whether it is an `Archive` whose `internal_path` is empty or `"."` = the archive root (the archive file itself). If `is_in_archive()` is "inside the archive", this is its **ceiling**. It is the only place where `parent()` crosses the FS boundary (exits to the location of the archive file), and the decision is shared with the Archive branch of `parent()` (#2174) |
+| `is_cloud()` / `is_id_based()` / `service_type()` | Structural discriminators that group several variants (#777). "Is it cloud" = SharePoint / OneDrive / GoogleDrive / Dropbox / Box, and "is it ID-based" = the single definition of GoogleDrive / Box. Both are written as `match`es exhaustive over all variants, so an omission when adding a new variant becomes a compile error |
+| `search_base()` | Returns the search origin `base` only for `Search`. The search results' "Location" column (#653) uses it to convert the real path into a path relative to the base |
+| `as_physical_path()` | Returns `&PathBuf` only for `Physical`. `None` otherwise |
+| `to_path_buf()` | Conversion to `PathBuf`. Lossy for anything other than `Physical` (URL-kind cloud, connection kinds, and `Search` give the `to_canonical_url()` string; ID-based gives the ID of the last segment; `Shell` gives the parsing name; `Archive` gives a plain concatenation of archive_path and internal_path) |
+| `fs_boundary_path()` | Returns the form to pass to the FS boundary as a path string. `SharePoint` is the raw URL, `Archive` is `internal_path`, connection kinds (`Sftp` / `Ftp` / `WebDav` / `S3` / `Seafile`) are the absolute path on the server (`S3` is `/bucket/key`, `Seafile` is `/<repo_id>/…`), and anything else delegates to `to_path_buf()` (ID-based is the ID of the last segment, `Shell` is the parsing name, and `OneDrive` / `Dropbox` / `Search` / `TagQuery` are the canonical URL) |
 
 > [!WARNING]
-> `to_path_buf()` は `Physical` 以外のすべてのバリアントでロッシーな変換となる。FileSystem 操作で物理パスが必要な場合は `as_physical_path()` を使い、`None` の場合は適切にエラー処理すること。
+> `to_path_buf()` is a lossy conversion for every variant other than `Physical`. When a FileSystem operation needs a physical path, use `as_physical_path()` and handle the `None` case with proper error handling.
 
-### 6.1 FS 境界パスの連結と分解 — `join_child()` / `split_child()`
+### 6.1 Joining and decomposing FS boundary paths — `join_child()` / `split_child()`
 
-`fs_boundary_path()` が返した綴りに子を足す / 親と名前へ割り戻すのは `domain::fs_boundary_path`
-の対（#1079 / #1804）。`VirtualPath` を通らない層なので、`join()` / `file_name()`（§6）とは
-**別の関数**である点に注意。
+Appending a child to the spelling that `fs_boundary_path()` returned, and splitting it back into a parent and a name, is the pair in `domain::fs_boundary_path`
+(#1079 / #1804). Note that this is a layer that does not go through `VirtualPath`, so it is a
+**separate function** from `join()` / `file_name()` (§6).
 
-| 関数 | 動作 |
+| Function | Behavior |
 | ---- | ---- |
-| `join_child(dir, name)` | ローカル物理パス（`is_absolute()` が真）だけ `Path::join`、それ以外は `/` 連結。**https:// URL はクエリの手前へ足してクエリを付け直す** |
-| `split_child(path)` | `join_child` の逆。https:// URL はクエリを外して最終セグメントを取り、**クエリは親へ戻す**。それ以外は `Path::parent()` / `Path::file_name()` |
-| `is_plain_child_name(name)` | 渡してよい「1 セグメントの実名」か（空 / `.` / `..` / 区切り / `:` を弾く、#868） |
+| `join_child(dir, name)` | `Path::join` only for a local physical path (`is_absolute()` is true), otherwise `/` concatenation. **An https:// URL is appended before the query and the query is reattached** |
+| `split_child(path)` | The inverse of `join_child`. For an https:// URL it removes the query and takes the last segment, and **returns the query to the parent**. Otherwise `Path::parent()` / `Path::file_name()` |
+| `is_plain_child_name(name)` | Whether it is a "one-segment real name" that may be passed (rejects empty / `.` / `..` / separators / `:`, #868) |
 
-- **判別は「`https://` で始まるか」という形で行う**。「`?` を含むか」では決められない——SFTP /
-  FTP / WebDAV / S3 の境界パスはセグメントが**復号済み**なので、そこでの `?` は名前の一文字
-  （`Report?.txt`）であってクエリ境界ではない。クエリを持ちうるのは https:// URL の 3 サービス
-  （SharePoint / OneDrive / Dropbox）だけで、残りは `/` 区切りのサーバー絶対パス・ID チェーン・
-  ローカル物理パス。
-- **連結と分解は対で使う。** 素で末尾へ足していたころは `…/My%20Work?role=personal/NewFolder`
-  という綴りができ、`url::Url::path_segments()` から見て子がまるごとクエリの値になるので
-  **item_path から子が消えていた**——copy / move の存在確認が宛先フォルダー自身を見て上書き
-  可否（#1102）がそこで決まり、クロス FS コピーは書き込み先にフォルダー自身の URL を使い、
-  新規作成の一意名解決（`resolve_unique_name`）は上限の無いループでどの候補にも「既にある」と
-  答え続けた。一方 Graph の `create_dir` はその壊れた綴りから `Path::file_name()` /
-  `Path::parent()` で**偶然正しく**名前と親を読めていたので、連結側だけ直すと今度はそちらが
-  壊れる（#1804）。
-- **そもそも割り戻さずに済むなら、そちらを選ぶ**（#1855）。`create_dir` は
-  `(親, 名前)` を分けて受ける形になり、`split_child` を通らなくなった。連結してから割り戻す
-  往復は、区切りが名前に現れうる FS では**規則を対にしても閉じない**——Google Drive は項目名に
-  `/` と `\` を許すので、`join_child("PARENT_ID", "a/b")` の結果からは「名前が `a/b` だった」
-  のか「`a` の下の `b` だった」のかを誰も復元できない。`split_child` が要るのは、境界パスを
-  1 本しか持っていないところから親と名前を取り出す場合に限る。
+- **The discrimination is made by the shape "does it start with `https://`"**. It cannot be decided by "does it contain `?`" — the boundary paths of SFTP /
+  FTP / WebDAV / S3 have their segments **already decoded**, so a `?` there is a character of the name
+  (`Report?.txt`) and not a query boundary. Only the 3 services with https:// URLs (SharePoint / OneDrive / Dropbox)
+  can have a query; the rest are `/`-separated absolute paths on the server, ID chains, and
+  local physical paths.
+- **Use join and split as a pair.** When the child was simply appended at the end, a spelling like `…/My%20Work?role=personal/NewFolder`
+  was made, and from the point of view of `url::Url::path_segments()` the child becomes entirely the value of the query, so
+  **the child vanished from the item_path** — the existence check of copy / move looked at the destination folder itself and the overwrite
+  decision (#1102) was made there, the cross-FS copy used the folder's own URL as the write target, and
+  the unique-name resolution for new creation (`resolve_unique_name`), an unbounded loop, kept answering "already exists" for every candidate.
+  Meanwhile Graph's `create_dir` could read the name and parent **by coincidence correctly** from that broken spelling with `Path::file_name()` /
+  `Path::parent()`, so fixing only the joining side would break that one in turn
+  (#1804).
+- **If you can avoid splitting back at all, choose that** (#1855). `create_dir` now
+  takes `(parent, name)` separately and no longer goes through `split_child`. The round trip of joining and then splitting back
+  **does not close even if the rules are paired** for an FS where the separator can appear in names — Google Drive allows
+  `/` and `\` in item names, so from the result of `join_child("PARENT_ID", "a/b")` nobody can restore whether
+  "the name was `a/b`" or "it was `b` under `a`". `split_child` is needed only where
+  a parent and a name must be taken out of a single boundary path that is all we hold.
 
 > [!NOTE]
-> **`join_child` にクエリが届く入口は限られる。** ペインの現在パスはナビゲーションのたびに
-> `PathResolver::normalize()` を通り、非トークンのクエリ（`?role=` / `?x=`）はそこで落ちる
-> （§2.5 の非対称）。届くのは **(a) 共有リンク**（`normalize()` がトークンを保持する）と
-> **(b) `left_tabs` からのタブ復元**（`VirtualPath::from_string()` だけで normalize を通さない
-> ため、一度設定に入ったクエリは以後のセッションでも残る）の 2 つ。(a) の配下は綴りが正しく
-> なっても**まだ解決可能なロケーションにはならない**（不透明な識別子に子を連結しても場所に
-> ならない、#1808）。上の規則が定めるのは「境界の綴りとして正しい形」だけで、**その綴りが
-> 解決可能なロケーションかは別の話**。ロケーションとしての子は、ドメイン側の `join()` が
-> `None` を返して作らせない（§5）。
+> **The entry points through which a query reaches `join_child` are limited.** The pane's current path goes through
+> `PathResolver::normalize()` at every navigation, and a non-token query (`?role=` / `?x=`) is dropped there
+> (the asymmetry of §2.5). What reaches it is **(a) a sharing link** (`normalize()` keeps the token) and
+> **(b) tab restoration from `left_tabs`** (it goes only through `VirtualPath::from_string()` and not normalize,
+> so a query that has once entered the settings remains in later sessions). The children of (a) **still do not become a resolvable location**
+> even when the spelling is correct (concatenating a child onto an opaque identifier does not make a
+> place, #1808). What the rule above fixes is only "the form that is correct as a boundary spelling"; **whether that spelling is
+> a resolvable location is a separate matter**. A child as a location is not allowed to be made, because the domain-side `join()` returns
+> `None` (§5).
 
 ---
 
-## 7. SharePoint URL のビルド / 分解
+## 7. Building / decomposing a SharePoint URL
 
-### 7.1 分解 — `parse_sharepoint_url_parts(url)`
+### 7.1 Decomposition — `parse_sharepoint_url_parts(url)`
 
 ```rust
 VirtualPath::parse_sharepoint_url_parts(url)
@@ -655,13 +655,13 @@ VirtualPath::parse_sharepoint_url_parts(url)
 //          site_url                              library_name         item_segments
 ```
 
-戻り値は `Option<(String, String, Vec<String>)>`。パスセグメントは URLデコードして返し、アイテム側は 1 セグメント 1 要素の `Vec<String>`（#1794）。`sites` / `teams` / `personal` の接頭辞が無い URL は `(host, 先頭セグメント, 残り)` に分かれる。FS 境界で `/` 連結の `item_path` が要るときは `join_sharepoint_item_path()` で連結する（逆は `split_sharepoint_item_path()`）。
+The return value is `Option<(String, String, Vec<String>)>`. Path segments are returned URL-decoded, and the item side is a `Vec<String>` with one element per segment (#1794). A URL without a `sites` / `teams` / `personal` prefix is split into `(host, first segment, rest)`. When a `/`-joined `item_path` is needed at the FS boundary, join it with `join_sharepoint_item_path()` (the inverse is `split_sharepoint_item_path()`).
 
-### 7.2 組み立て — `build_sharepoint_url(site_url, library, item_segments)`
+### 7.2 Assembly — `build_sharepoint_url(site_url, library, item_segments)`
 
 ```rust
 VirtualPath::build_sharepoint_url("contoso.sharepoint.com/sites/Team", "Shared Documents", &["Reports".to_string()])
 // → "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Reports"
 ```
 
-第 3 引数は `&[String]`（デコード済みのセグメント列）。`library` と各セグメントはパーセントエンコードして格納する。名前に含まれる `/` は `%2F` として 1 セグメントの中に収まり、階層に化けない（#1794）。
+The third argument is `&[String]` (a list of decoded segments). `library` and each segment are percent-encoded and stored. A `/` contained in a name fits inside one segment as `%2F` and does not turn into a hierarchy level (#1794).
