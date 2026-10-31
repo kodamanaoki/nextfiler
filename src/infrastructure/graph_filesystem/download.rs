@@ -6,11 +6,11 @@ use crate::infrastructure::graph_api_utils;
 use std::io;
 use std::path::Path;
 
-/// ストリーミングダウンロード（バックグラウンドスレッド方式）。
+/// Streaming download (background-thread approach).
 ///
-/// メタデータ解決（context）は同期的に済ませ、実 HTTP ストリーミングは
-/// バックグラウンドスレッドへ委ねる。これにより `cross_fs_copy_items` が
-/// チャンク毎の実ネットワーク遅延を体感でき、正確な進捗を報告できる。
+/// The metadata resolution (context) is finished synchronously, and the actual HTTP streaming
+/// is left to a background thread. This lets `cross_fs_copy_items` experience the real network
+/// latency of each chunk, so it can report accurate progress.
 pub(crate) fn open_read<P: GraphProvider>(
     fs: &GraphFileSystem<P>,
     path: &Path,

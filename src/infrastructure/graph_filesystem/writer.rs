@@ -1,25 +1,27 @@
 use crate::infrastructure::chunk_uploader::UploadChunk;
 use crate::infrastructure::upload_config::SESSION_CHUNK_SIZE;
 
-/// Graph 双子共通のアップロードライター。4 MB 以下はバックグラウンド一括 PUT、
-/// 4 MB 超はアップロードセッションへチャンク送信し ACK でバックプレッシャーをかける。
+/// The upload writer shared by the Graph twins. Files of 4 MB or less are PUT in one go in the
+/// background; files over 4 MB are sent in chunks to an upload session, with backpressure applied
+/// through the ACK.
 pub enum GraphUploadMode {
-    /// 4 MB 以下: バッファリングして flush 時にバックグラウンドタスクへ一括送信。
+    /// 4 MB or less: buffered, and on flush sent in one go to the background task.
     SimplePut {
         buffer: Vec<u8>,
-        /// flush 時にバッファ全体を一度だけ送信する oneshot チャンネル。
-        /// 初回 flush 後は None になる。None の状態で write() するとエラー。
+        /// A oneshot channel that sends the whole buffer exactly once on flush.
+        /// It becomes None after the first flush. Calling write() while it is None is an error.
         tx: Option<tokio::sync::oneshot::Sender<Vec<u8>>>,
-        /// バックグラウンドタスクの PUT 結果を受け取る。
-        /// 初回 flush 後は None になり、以降の flush() は Ok(()) を即座に返す。
+        /// Receives the PUT result of the background task.
+        /// It becomes None after the first flush, and later flush() calls return Ok(())
+        /// immediately.
         result_rx: Option<std::sync::mpsc::Receiver<std::io::Result<()>>>,
-        /// Tokio コンテキストがなかった場合に生成したランタイム（タスク完了まで保持）
+        /// The runtime created when there was no Tokio context (kept until the task completes)
         _runtime: Option<tokio::runtime::Runtime>,
     },
-    /// 4 MB 超: バックグラウンドタスクへチャンク送信し ACK でバックプレッシャーをかける。
+    /// Over 4 MB: sent in chunks to the background task, with backpressure applied through the ACK.
     UploadSession {
-        /// `SESSION_CHUNK_SIZE` を **超える** まで溜める。最終チャンクは常にここに残り、
-        /// `flush()` が `is_last = true` で送る（#1553）。
+        /// Accumulates until it **exceeds** `SESSION_CHUNK_SIZE`. The final chunk always stays
+        /// here, and `flush()` sends it with `is_last = true` (#1553).
         chunk_buf: Vec<u8>,
         tx: Option<tokio::sync::mpsc::Sender<UploadChunk>>,
         ack_rx: std::sync::mpsc::Receiver<()>,
@@ -36,7 +38,7 @@ impl std::io::Write for GraphWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         match &mut self.mode {
             GraphUploadMode::SimplePut { buffer, tx, .. } => {
-                // flush() 後は送信経路がないためエラーを返す。
+                // After flush() there is no send route, so an error is returned.
                 if tx.is_none() {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::BrokenPipe,
@@ -54,8 +56,9 @@ impl std::io::Write for GraphWriter {
                 ..
             } => {
                 chunk_buf.extend_from_slice(buf);
-                // 厳密大なりで切り出すため、バッファには常に 1..=SESSION_CHUNK_SIZE バイトが
-                // 残る。ここから送るチャンクは末尾ではあり得ない（#1553）。
+                // Chunks are cut out with a strict greater-than, so the buffer always keeps
+                // 1..=SESSION_CHUNK_SIZE bytes. A chunk sent from here can never be the last
+                // one (#1553).
                 while chunk_buf.len() > SESSION_CHUNK_SIZE {
                     let data: Vec<u8> = chunk_buf.drain(..SESSION_CHUNK_SIZE).collect();
                     if let Some(sender) = tx.as_ref() {
@@ -70,8 +73,9 @@ impl std::io::Write for GraphWriter {
                                     e
                                 ))
                             })?;
-                        // ACK が切れた＝バックグラウンドが先に終了した。切断そのものは症状
-                        // なので、残された本当の失敗理由（HTTP ステータス等）を返す。
+                        // The ACK was cut off, i.e. the background finished first. The
+                        // disconnection itself is only a symptom, so the real reason for the
+                        // failure that was left behind (HTTP status, etc.) is returned.
                         if ack_rx.recv().is_err() {
                             return Err(crate::infrastructure::chunk_uploader::upload_failure(
                                 result_rx,
@@ -92,13 +96,14 @@ impl std::io::Write for GraphWriter {
                 result_rx,
                 ..
             } => {
-                // 初回 flush 後は result_rx が None になるため即座に Ok(()) を返す（冪等）。
+                // After the first flush result_rx is None, so Ok(()) is returned immediately
+                // (idempotent).
                 let Some(rx) = result_rx.take() else {
                     return Ok(());
                 };
                 let bytes = std::mem::take(buffer);
-                // sender を消費してバックグラウンドタスクへバッファを送信する。
-                // bytes が空でも送信してタスクを正常終了させる。
+                // Consume the sender and send the buffer to the background task.
+                // Even if bytes is empty it is sent, so that the task ends normally.
                 if let Some(sender) = tx.take() {
                     let _ = sender.send(bytes);
                 }
@@ -112,8 +117,9 @@ impl std::io::Write for GraphWriter {
                 result_rx,
                 ..
             } => {
-                // 取り置いた残りが最終チャンク。終端は `is_last` として同じメッセージに
-                // 載せる（Sender の drop で推測させない。#1553）。
+                // What was held back is the final chunk. The end is carried in the same message
+                // as `is_last` (it is not left to be inferred from the Sender being dropped.
+                // #1553).
                 let remaining = std::mem::take(chunk_buf);
                 if !remaining.is_empty()
                     && let Some(sender) = tx.as_ref()

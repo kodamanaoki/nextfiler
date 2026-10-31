@@ -1,18 +1,21 @@
-//! Graph 双子共通の転送層（`open_write` の振り分け・[`writer`]・[`download`]）のテスト（#891）。
+//! Tests of the transfer layer shared by the Graph twins (the dispatch of `open_write`,
+//! [`writer`] and [`download`]) (#891).
 //!
-//! [`GraphProvider`] を最小実装した [`TestProvider`] 経由で検証する。OneDrive /
-//! SharePoint の実プロバイダーはパス解析（`Documents` を url_prefix 側へ寄せる、
-//! `site|drive|path` のパイプ形式など）が挟まるため、期待 URL がプロバイダー固有の
-//! 事情に引きずられる。ここで検証したいのは**プロバイダー非依存の転送層**なので、
-//! `item_path` をそのまま返すプロバイダーで直結させる。
+//! They are verified through [`TestProvider`], a minimal implementation of [`GraphProvider`].
+//! The actual providers of OneDrive / SharePoint involve path parsing (moving `Documents` to the
+//! url_prefix side, the pipe form `site|drive|path`, etc.), so the expected URLs would get
+//! dragged along by provider-specific circumstances. What is to be verified here is **the
+//! provider-independent transfer layer**, so it is wired directly to a provider that returns
+//! `item_path` as it is.
 //!
-//! チャンク 1 件の HTTP 仕様（Content-Range の境界計算・5xx リトライ・4xx 即失敗）は
-//! `chunk_uploader` 側の [`crate::infrastructure::chunk_uploader::GraphApiChunkStrategy`]
-//! のテスト（#700）が持つ。こちらは writer → バックグラウンドタスク → HTTP の**接続**を見る。
+//! The HTTP specification of a single chunk (the boundary calculation of Content-Range, 5xx
+//! retries, immediate failure on 4xx) belongs to the tests (#700) of
+//! [`crate::infrastructure::chunk_uploader::GraphApiChunkStrategy`] on the `chunk_uploader`
+//! side. These look at the **connection** of writer → background task → HTTP.
 //!
-//! 注: `open_write` / `open_read` は内部が `block_on_async` のため、`#[tokio::test]` の中で
-//! 呼ぶとランタイムの二重駆動でハングする。同期 `#[test]` ＋同期 `Server::new()` で書くこと
-//! （#705 で実測）。
+//! Note: `open_write` / `open_read` use `block_on_async` internally, so calling them inside a
+//! `#[tokio::test]` hangs through double driving of the runtime. Write them as a synchronous
+//! `#[test]` + a synchronous `Server::new()` (measured in #705).
 
 use super::*;
 use crate::domain::file_system::VecSink;
@@ -21,12 +24,12 @@ use crate::tests::mocks::cloud_auth_mock::auth_service_with_token;
 use mockito::{Matcher, Server};
 use std::io::{Read, Write};
 
-// ─── 最小プロバイダー ─────────────────────────────────────────────────────
+// ─── Minimal provider ─────────────────────────────────────────────────────
 
-/// `item_path` をパス文字列そのものとして扱う最小の [`GraphProvider`]。
+/// A minimal [`GraphProvider`] that treats `item_path` as the path string itself.
 ///
-/// content_root は `{base_url}/drives/testdrive` なので、転送層が組み立てる URL は
-/// `/drives/testdrive/root:/{item_path}:/content` のように一目で追える形になる。
+/// content_root is `{base_url}/drives/testdrive`, so the URLs built by the transfer layer take a
+/// form that can be followed at a glance, like `/drives/testdrive/root:/{item_path}:/content`.
 struct TestProvider;
 
 const TEST_TOKEN: &str = "test_token";
@@ -73,7 +76,8 @@ impl GraphProvider for TestProvider {
         _src_ctx: &Self::Ctx,
         _dest_ctx: &Self::Ctx,
     ) -> Result<serde_json::Value, AppError> {
-        // コピーの要求ボディに載せるだけ（#1387 のテストが使う）。移動は検証しない。
+        // It is only put in the request body of the copy (used by the tests of #1387). Move is
+        // not verified.
         Ok(serde_json::json!({ "parentReference": { "path": "dst" } }))
     }
 
@@ -81,7 +85,7 @@ impl GraphProvider for TestProvider {
         _fs: &GraphFileSystem<Self>,
         _url: &str,
     ) -> Result<Vec<FileItem>, AppError> {
-        unreachable!("TestProvider は共有リンクを検証しない")
+        unreachable!("TestProvider does not verify sharing links")
     }
 }
 
@@ -90,7 +94,7 @@ fn test_fs(base_url: &str) -> GraphFileSystem<TestProvider> {
     GraphFileSystem::with_provider(auth_service, TestProvider).with_base_url(base_url)
 }
 
-/// 転送対象のパス。`item_path` がそのまま URL に載る。
+/// The path to be transferred. `item_path` goes into the URL as it is.
 fn target() -> PathBuf {
     PathBuf::from("folder/a.txt")
 }
@@ -98,10 +102,10 @@ fn target() -> PathBuf {
 const CONTENT_PATH: &str = "/drives/testdrive/root:/folder/a.txt:/content";
 const SESSION_PATH: &str = "/drives/testdrive/root:/folder/a.txt:/createUploadSession";
 
-// ─── open_write: 4 MB 閾値の振り分け ──────────────────────────────────────
+// ─── open_write: dispatch at the 4 MB threshold ───────────────────────────
 
-/// ちょうど 4 MB（`SIMPLE_UPLOAD_LIMIT`）は一括 PUT 側。判定が `>=` に転ぶと
-/// 無駄なアップロードセッションを張るため境界値で押さえる。
+/// Exactly 4 MB (`SIMPLE_UPLOAD_LIMIT`) goes to the single-PUT side. If the check slipped to
+/// `>=`, a needless upload session would be opened, so it is pinned at the boundary value.
 #[test]
 fn open_write_uses_simple_put_at_threshold() {
     let mut server = Server::new();
@@ -117,16 +121,16 @@ fn open_write_uses_simple_put_at_threshold() {
     let fs = test_fs(&server.url());
     let mut writer = fs
         .open_write(&target(), Some(SIMPLE_UPLOAD_LIMIT as u64), None, None)
-        .expect("4 MB ちょうどは一括 PUT 経路で開けるべき");
+        .expect("exactly 4 MB should open on the single-PUT route");
     writer.write_all(b"hello").unwrap();
-    writer.flush().expect("flush で PUT が完了するべき");
+    writer.flush().expect("the PUT should complete on flush");
 
     put.assert();
     no_session.assert();
 }
 
-/// 4 MB 超はアップロードセッション。作成リクエストは `:/content` を
-/// `:/createUploadSession` へ書き換えた URL に、`conflictBehavior: replace` を載せて送る。
+/// Over 4 MB uses an upload session. The creation request is sent to the URL with `:/content`
+/// rewritten to `:/createUploadSession`, carrying `conflictBehavior: replace`.
 #[test]
 fn open_write_uses_upload_session_above_threshold() {
     let mut server = Server::new();
@@ -146,20 +150,20 @@ fn open_write_uses_upload_session_above_threshold() {
     let fs = test_fs(&base);
     let mut writer = fs
         .open_write(&target(), Some(SIMPLE_UPLOAD_LIMIT as u64 + 1), None, None)
-        .expect("4 MB 超はアップロードセッション経路で開けるべき");
-    // 中身を書かずに閉じる。セッションは張られるが 1 バイトも送っていないため、
-    // アップロードは完了していない＝ flush は失敗として返す（#1553）。
-    // 成功を返すと「書けた」と嘘をつくことになる（サーバー上にファイルは無い）。
+        .expect("over 4 MB should open on the upload-session route");
+    // Close without writing anything. The session is opened but not a single byte has been
+    // sent, so the upload is not complete, i.e. flush returns a failure (#1553).
+    // Returning success would falsely claim "it was written" (there is no file on the server).
     writer
         .flush()
-        .expect_err("1 バイトも送っていないなら成功を返してはならない");
+        .expect_err("success must not be returned if not a single byte was sent");
 
     session.assert();
     no_put.assert();
 }
 
-/// サイズ不明（`size_hint = None`）は「4 MB を超えるかもしれない」側に倒し、
-/// アップロードセッションを使う。一括 PUT に倒すと大きなファイルで必ず失敗する。
+/// An unknown size (`size_hint = None`) falls to the "might exceed 4 MB" side and uses an upload
+/// session. If it fell to the single PUT, a large file would always fail.
 #[test]
 fn open_write_uses_upload_session_when_size_is_unknown() {
     let mut server = Server::new();
@@ -174,19 +178,21 @@ fn open_write_uses_upload_session_when_size_is_unknown() {
     let fs = test_fs(&base);
     let mut writer = fs
         .open_write(&target(), None, None, None)
-        .expect("サイズ不明でも開けるべき");
-    // ここで見たいのは経路の選択（POST が飛ぶこと）。中身が空なので flush 自体は
-    // 失敗する（上のテストと同じ理由。#1553）。
+        .expect("it should open even with an unknown size");
+    // What is to be seen here is the choice of route (that a POST is sent). The content is empty,
+    // so flush itself fails (the same reason as the test above, #1553).
     let _ = writer.flush();
 
     session.assert();
 }
 
-/// ドライブルート自身にはコンテンツを書けない。HTTP を投げる前にエラーにする。
+/// Content cannot be written to the drive root itself. It becomes an error before any HTTP is
+/// sent.
 ///
-/// `size_hint` を `None`（＝アップロードセッション分岐）にするのが要点。一括 PUT 分岐は
-/// そもそも open 時に HTTP を投げないため、`Some(1)` で書くと 0 回アサートがガード無しでも
-/// 通ってしまい、「投げる前に止めた」ことを何も検証しない。
+/// The point is to make `size_hint` `None` (i.e. the upload-session branch). The single-PUT
+/// branch does not send HTTP at open time in the first place, so with `Some(1)` the 0-call
+/// assertion would pass even without the guard and would verify nothing about "stopped before
+/// sending".
 #[test]
 fn open_write_rejects_drive_root_before_any_request() {
     let mut server = Server::new();
@@ -196,16 +202,13 @@ fn open_write_rejects_drive_root_before_any_request() {
     let fs = test_fs(&server.url());
     let result = fs.open_write(Path::new(""), None, None, None);
 
-    assert!(
-        result.is_err(),
-        "ドライブルートへの open_write は失敗するべき"
-    );
+    assert!(result.is_err(), "open_write to the drive root should fail");
     no_request.assert();
     no_put.assert();
 }
 
-/// アップロードセッションの作成が失敗したら、その場で `open_write` が失敗する。
-/// ライターを返してしまうと、書き込み側は行き先の無いチャンクを送り続けることになる。
+/// If creating the upload session fails, `open_write` fails on the spot. If a writer were
+/// returned, the writing side would keep sending chunks that have nowhere to go.
 #[test]
 fn open_write_propagates_upload_session_failure() {
     let mut server = Server::new();
@@ -218,20 +221,20 @@ fn open_write_propagates_upload_session_failure() {
     let fs = test_fs(&server.url());
     let result = fs.open_write(&target(), None, None, None);
 
-    // `Box<dyn Write + Send>` は Debug を実装しないため `expect_err` は使えない。
+    // `Box<dyn Write + Send>` does not implement Debug, so `expect_err` cannot be used.
     let Err(err) = result else {
-        panic!("セッション作成失敗は open_write の失敗になるべき");
+        panic!("a session creation failure should be a failure of open_write");
     };
     assert!(
         err.to_string().contains("accessDenied"),
-        "サーバーの応答本文がエラーに載るべき: {}",
+        "the response body of the server should be in the error: {}",
         err
     );
 }
 
-// ─── GraphWriter: 一括 PUT モード ─────────────────────────────────────────
+// ─── GraphWriter: single-PUT mode ─────────────────────────────────────────
 
-/// 複数回の `write()` はバッファに溜まり、`flush()` で 1 回だけ送られる。
+/// Multiple `write()` calls accumulate in the buffer and are sent just once by `flush()`.
 #[test]
 fn simple_put_writer_buffers_writes_and_sends_once_on_flush() {
     let mut server = Server::new();
@@ -251,7 +254,8 @@ fn simple_put_writer_buffers_writes_and_sends_once_on_flush() {
     put.assert();
 }
 
-/// 2 回目以降の `flush()` は何も送らず即 `Ok`（`BufWriter` の drop 等で二重に呼ばれる）。
+/// From the second time on, `flush()` sends nothing and returns `Ok` immediately (it is called
+/// twice by the drop of a `BufWriter` and the like).
 #[test]
 fn simple_put_writer_flush_is_idempotent() {
     let mut server = Server::new();
@@ -265,13 +269,13 @@ fn simple_put_writer_flush_is_idempotent() {
     let mut writer = fs.open_write(&target(), Some(5), None, None).unwrap();
     writer.write_all(b"hello").unwrap();
     writer.flush().unwrap();
-    writer.flush().expect("2 回目の flush は Ok を返すべき");
+    writer.flush().expect("the second flush should return Ok");
 
-    put.assert(); // 送信は 1 回だけ
+    put.assert(); // sent exactly once
 }
 
-/// `flush()` 後の `write()` は送信経路が無いので `BrokenPipe`。
-/// 黙って `Ok` を返すと、書いたはずのバイトが消える。
+/// A `write()` after `flush()` has no send route, so it is `BrokenPipe`.
+/// If it silently returned `Ok`, the bytes that were supposed to be written would vanish.
 #[test]
 fn simple_put_writer_rejects_write_after_flush() {
     let mut server = Server::new();
@@ -284,11 +288,11 @@ fn simple_put_writer_rejects_write_after_flush() {
 
     let err = writer
         .write(b"more")
-        .expect_err("flush 後の write は失敗するべき");
+        .expect_err("a write after flush should fail");
     assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
 }
 
-/// PUT が失敗したら `flush()` がエラーになり、応答本文が伝わる。
+/// If the PUT fails, `flush()` becomes an error and the response body is conveyed.
 #[test]
 fn simple_put_writer_propagates_http_failure_on_flush() {
     let mut server = Server::new();
@@ -304,21 +308,21 @@ fn simple_put_writer_propagates_http_failure_on_flush() {
 
     let err = writer
         .flush()
-        .expect_err("PUT 失敗は flush の失敗になるべき");
+        .expect_err("a PUT failure should be a failure of flush");
     assert!(
         err.to_string().contains("quotaExceeded"),
-        "サーバーの応答本文がエラーに載るべき: {}",
+        "the response body of the server should be in the error: {}",
         err
     );
 }
 
-// ─── GraphWriter: アップロードセッションモード ────────────────────────────
+// ─── GraphWriter: upload-session mode ─────────────────────────────────────
 
-/// セッションを張り、`uploadUrl` を `{server}/session` にしたライターを返す。
+/// Opens a session and returns a writer whose `uploadUrl` is `{server}/session`.
 ///
-/// `size_hint` が 4 MB 以下だと `open_write` は**一括 PUT 側へ振り分ける**。それに
-/// 気付かないまま「セッションのテスト」を書くと、実際には別経路を通ったまま緑になる。
-/// ここで前提を表明して取り違えを止める。
+/// If `size_hint` is 4 MB or less, `open_write` **dispatches to the single-PUT side**. If a
+/// "session test" were written without noticing that, it would go green while actually
+/// passing through a different route. The premise is asserted here to stop the mix-up.
 fn open_session_writer(
     server: &mut Server,
     fs: &GraphFileSystem<TestProvider>,
@@ -326,7 +330,7 @@ fn open_session_writer(
 ) -> Box<dyn Write + Send> {
     assert!(
         size_hint.is_none_or(|s| s as usize > SIMPLE_UPLOAD_LIMIT),
-        "この size_hint ではアップロードセッションではなく一括 PUT が選ばれる"
+        "with this size_hint a single PUT is chosen instead of an upload session"
     );
     let base = server.url();
     server
@@ -335,21 +339,21 @@ fn open_session_writer(
         .with_body(format!(r#"{{"uploadUrl": "{}/session"}}"#, base))
         .create();
     fs.open_write(&target(), size_hint, None, None)
-        .expect("アップロードセッションを開けるべき")
+        .expect("the upload session should open")
 }
 
-/// `SESSION_CHUNK_SIZE` を跨ぐ書き込みが境界どおりに分割され、端数は `flush()` で送られる。
-/// 各チャンクの `Content-Range` を個別のモックで待ち受けるので、境界がずれると
-/// 対応するモックが呼ばれず `assert()` が落ちる。
+/// A write that spans `SESSION_CHUNK_SIZE` is split exactly at the boundary, and the remainder
+/// is sent by `flush()`. The `Content-Range` of each chunk is awaited by an individual mock, so
+/// if the boundary is off, the corresponding mock is not called and `assert()` fails.
 #[test]
 fn upload_session_splits_at_chunk_boundary_and_flushes_remainder() {
-    // セッション経路に載せるには `SIMPLE_UPLOAD_LIMIT`（4 MB）を超える必要がある。
-    // `SESSION_CHUNK_SIZE` は 1.25 MiB なので、フルチャンクは 4 本が最小
-    // （3 本 = 3.75 MiB では一括 PUT 側へ振り分けられてしまう）。
+    // To get onto the session route it must exceed `SIMPLE_UPLOAD_LIMIT` (4 MB).
+    // `SESSION_CHUNK_SIZE` is 1.25 MiB, so the minimum is 4 full chunks
+    // (3 chunks = 3.75 MiB would be dispatched to the single-PUT side).
     const FULL_CHUNKS: usize = 4;
     const REMAINDER: usize = 100;
     let total = SESSION_CHUNK_SIZE * FULL_CHUNKS + REMAINDER;
-    assert!(total > SIMPLE_UPLOAD_LIMIT, "セッション経路の前提");
+    assert!(total > SIMPLE_UPLOAD_LIMIT, "premise of the session route");
 
     let mut server = Server::new();
     let chunk_range =
@@ -367,7 +371,7 @@ fn upload_session_splits_at_chunk_boundary_and_flushes_remainder() {
                 .create()
         })
         .collect();
-    // 端数は `flush()` で送られる最終チャンク。
+    // The remainder is the final chunk sent by `flush()`.
     chunk_mocks.push(
         server
             .mock("PUT", "/session")
@@ -390,8 +394,9 @@ fn upload_session_splits_at_chunk_boundary_and_flushes_remainder() {
     }
 }
 
-/// サイズ不明のまま `SESSION_CHUNK_SIZE` 未満を書いた場合、`flush()` で 1 チャンクだけ
-/// 送られ、最終チャンクなので総サイズが `offset + len` で確定する（`*` のままにしない）。
+/// If less than `SESSION_CHUNK_SIZE` is written with the size still unknown, just one chunk is
+/// sent by `flush()`, and since it is the final chunk the total size is settled as
+/// `offset + len` (it is not left as `*`).
 #[test]
 fn upload_session_finalizes_total_size_when_size_is_unknown() {
     let mut server = Server::new();
@@ -410,16 +415,17 @@ fn upload_session_finalizes_total_size_when_size_is_unknown() {
     chunk.assert();
 }
 
-/// サイズ既知 × 倍数 × 実アプリと同じ 8 KiB 刻みの `write_all` で駆動したとき、
-/// 4 チャンクが順序どおり・境界どおりに送られる（実機再現条件のモック化）。
+/// When driven with a known size × a multiple × `write_all` in the same 8 KiB steps as the
+/// real app, the 4 chunks are sent in order and exactly at the boundaries (mocking the
+/// conditions that reproduce on a real machine).
 ///
-/// 実サーバーに寄せて中間チャンクは 202 Accepted、最終チャンクだけ 201 Created を返す。
-/// 想定外の `Content-Range` が飛べば一致するモックが無く mockito が 501 を返すため、
-/// 「余計なチャンクを送っていない」ことまで込みで検証できる。
+/// To resemble the real server, the intermediate chunks return 202 Accepted and only the final
+/// chunk returns 201 Created. If an unexpected `Content-Range` is sent, no mock matches and
+/// mockito returns 501, so it also verifies that "no extra chunk was sent".
 #[test]
 fn upload_session_sends_exact_chunks_when_driven_in_small_writes() {
     const CHUNKS: usize = 4;
-    const WRITE_UNIT: usize = 8192; // job_manager のコピーループと同じ刻み
+    const WRITE_UNIT: usize = 8192; // the same step as the copy loop of job_manager
     let total = SESSION_CHUNK_SIZE * CHUNKS;
 
     let mut server = Server::new();
@@ -457,19 +463,20 @@ fn upload_session_sends_exact_chunks_when_driven_in_small_writes() {
     }
 }
 
-/// サイズ不明 × 書き込み量が `SESSION_CHUNK_SIZE` の倍数でも、最終チャンクで総サイズが
-/// 確定する（#1553 の回帰防止）。
+/// Even with an unknown size × a write amount that is a multiple of `SESSION_CHUNK_SIZE`, the
+/// total size is settled by the final chunk (preventing a regression of #1553).
 ///
-/// 旧実装は終端をチャネル切断から推測していたため、倍数のときは writer が最終チャンクを
-/// 送った時点でまだ Sender を保持しており、ピークが必ず `Empty` を返して `is_last` が
-/// **決定的に** false になった（＝総サイズが `*` のまま送られる）。
+/// The old implementation inferred the end from the channel being disconnected, so for a
+/// multiple, the writer still held the Sender at the moment it sent the final chunk, the peek
+/// always returned `Empty`, and `is_last` became false **deterministically** (i.e. the total
+/// size was sent still as `*`).
 #[test]
 fn upload_session_finalizes_total_size_on_exact_chunk_multiple() {
     const CHUNKS: usize = 2;
     let total = SESSION_CHUNK_SIZE * CHUNKS;
 
     let mut server = Server::new();
-    // 中間チャンクは総サイズ未確定なので `*`。
+    // The intermediate chunk does not yet know the total size, so it is `*`.
     let first = server
         .mock("PUT", "/session")
         .match_header(
@@ -479,7 +486,7 @@ fn upload_session_finalizes_total_size_on_exact_chunk_multiple() {
         .with_status(202)
         .expect(1)
         .create();
-    // 最終チャンクで総サイズが offset + len に確定する。
+    // The final chunk settles the total size as offset + len.
     let last = server
         .mock("PUT", "/session")
         .match_header(
@@ -499,8 +506,8 @@ fn upload_session_finalizes_total_size_on_exact_chunk_multiple() {
     last.assert();
 }
 
-/// チャンク送信が失敗したら書き込み側へ伝わる。バックグラウンドタスクが break して
-/// ACK チャンネルが閉じるため、`write()` の ACK 待ちがエラーで戻る。
+/// If sending a chunk fails, it is conveyed to the writing side. The background task breaks and
+/// the ACK channel closes, so the ACK wait of `write()` returns with an error.
 #[test]
 fn upload_session_propagates_chunk_failure_to_writer() {
     let mut server = Server::new();
@@ -513,21 +520,23 @@ fn upload_session_propagates_chunk_failure_to_writer() {
     let fs = test_fs(&server.url());
     let mut writer = open_session_writer(&mut server, &fs, None);
 
-    // 1 チャンク分を書き切った時点で送信され、その ACK 待ちで失敗が返る。
-    // 送信タイミングの取り違えで write が Ok になる場合に備え、flush まで含めて判定する。
+    // It is sent the moment one chunk's worth has been written, and the failure is returned at
+    // that ACK wait. In case write becomes Ok because of a mix-up in the send timing, the
+    // judgment includes flush.
     let result = writer
         .write_all(&vec![b'x'; SESSION_CHUNK_SIZE])
         .and_then(|()| writer.flush());
 
     assert!(
         result.is_err(),
-        "チャンク送信の失敗は書き込み側へ伝わるべき"
+        "a chunk send failure should be conveyed to the writing side"
     );
 }
 
 // ─── download: open_read ──────────────────────────────────────────────────
 
-/// 通常のファイルは `…/root:/{item_path}:/content` から取得し、本文がそのまま読める。
+/// An ordinary file is fetched from `…/root:/{item_path}:/content`, and the body can be read as
+/// it is.
 #[test]
 fn open_read_streams_content_from_item_url() {
     let mut server = Server::new();
@@ -548,8 +557,9 @@ fn open_read_streams_content_from_item_url() {
     get.assert();
 }
 
-/// ドライブルート（`item_path` が空）は `root:/…:/content` ではなく `root/content`。
-/// 空の item_path をそのまま埋めると `root:/:/content` という不正な URL になる。
+/// The drive root (`item_path` is empty) uses `root/content` rather than `root:/…:/content`.
+/// If the empty item_path were filled in as it is, it would give the invalid URL
+/// `root:/:/content`.
 #[test]
 fn open_read_uses_root_content_at_drive_root() {
     let mut server = Server::new();
@@ -569,7 +579,7 @@ fn open_read_uses_root_content_at_drive_root() {
     get.assert();
 }
 
-/// item_path はセグメントごとにパーセントエンコードされる（`/` は区切りとして残る）。
+/// item_path is percent-encoded segment by segment (`/` remains as the separator).
 #[test]
 fn open_read_percent_encodes_item_path_segments() {
     let mut server = Server::new();
@@ -592,13 +602,13 @@ fn open_read_percent_encodes_item_path_segments() {
     get.assert();
 }
 
-/// ダウンロードのエラーは **`open_read` の戻り**で表面化する（#1864）。
+/// A download error surfaces **in the return of `open_read`** (#1864).
 ///
-/// 以前はバックグラウンドスレッドを起こすだけで `open_read` が成功し、失敗は最初の
-/// `read()` まで遅れていた。その間に `cross_fs_copy_items` は `open_write` を済ませて
-/// しまうので、**1 バイトも運べていないのに宛先に 0 バイトの器が残る**——この test の
-/// 元の doc が「空ファイルをコピーできたように見えてしまう」と書いていたのは、まさに
-/// その状態を指していた。
+/// Previously `open_read` succeeded by merely starting a background thread, and the failure was
+/// delayed until the first `read()`. In the meantime `cross_fs_copy_items` had already finished
+/// `open_write`, so **a 0-byte container was left at the destination even though not a single
+/// byte had been carried** — the original doc of this test, which said "it looks as if an empty
+/// file could be copied", was pointing at exactly that state.
 #[test]
 fn open_read_surfaces_error_status_before_returning_reader() {
     let mut server = Server::new();
@@ -612,20 +622,21 @@ fn open_read_surfaces_error_status_before_returning_reader() {
     let err = fs
         .open_read(&target())
         .err()
-        .expect("エラー応答は open_read の戻りで失敗になるべき");
+        .expect("an error response should fail in the return of open_read");
 
     let msg = err.to_string();
     assert!(
         msg.contains(TestProvider::SERVICE_NAME) && msg.contains("itemNotFound"),
-        "サービス名と応答本文がエラーに載るべき: {}",
+        "the service name and the response body should be in the error: {}",
         msg
     );
 }
 
-// ─── 作成日時（#1748）─────────────────────────────────────────────────────
+// ─── Creation time (#1748) ────────────────────────────────────────────────
 
-/// 単一項目取得も `createdDateTime` を載せること。一覧・検索と 3 経路そろえないと、
-/// プロパティ表示やナビゲーション直後の 1 件だけ作成日時が欠ける。
+/// A single-item fetch also carries `createdDateTime`. Unless all 3 routes are aligned with
+/// listing and search, the creation time is missing for the one item right after the
+/// properties display or navigation.
 #[tokio::test]
 async fn get_item_supplies_created_time_separately_from_modified() {
     let mut server = Server::new_async().await;
@@ -644,7 +655,7 @@ async fn get_item_supplies_created_time_separately_from_modified() {
     let item = fs
         .get_item_async(&target())
         .await
-        .expect("単一項目取得は成功するべき");
+        .expect("a single-item fetch should succeed");
 
     assert_eq!(
         item.created,
@@ -656,16 +667,16 @@ async fn get_item_supplies_created_time_separately_from_modified() {
     );
     assert_ne!(
         item.created, item.last_modified,
-        "作成日時と更新日時は別々に解決すべき"
+        "the creation time and modification time should be resolved separately"
     );
 }
 
-// ─── サーバーサイド検索（#1301）──────────────────────────────────────────
+// ─── Server-side search (#1301) ───────────────────────────────────────────
 
-/// フィクスチャが申告する更新時刻（`2026-01-02T03:04:05Z`）の UNIX 秒。
+/// The UNIX seconds of the modification time reported by the fixture (`2026-01-02T03:04:05Z`).
 const HIT_MODIFIED_EPOCH: u64 = 1_767_323_045;
 
-/// 検索結果 1 件分の driveItem。`parent` は `parentReference.path` にそのまま載る。
+/// The driveItem for one search result. `parent` goes into `parentReference.path` as it is.
 fn search_hit(name: &str, parent: &str) -> String {
     format!(
         r#"{{"id": "1", "name": "{name}", "size": 7,
@@ -675,15 +686,16 @@ fn search_hit(name: &str, parent: &str) -> String {
     )
 }
 
-/// [`search_hit`] が申告する作成時刻（`2025-11-05T09:02:03Z`）の UNIX 秒（#1748）。
-/// [`HIT_MODIFIED_EPOCH`] とは**別の時刻**にしてある。
+/// The UNIX seconds of the creation time reported by [`search_hit`] (`2025-11-05T09:02:03Z`)
+/// (#1748). It is deliberately **a different time** from [`HIT_MODIFIED_EPOCH`].
 const HIT_CREATED_EPOCH: u64 = 1_762_333_323;
 
-/// 検索は `…/root:/{item_path}:/search(q='…')` を叩く。
+/// Search hits `…/root:/{item_path}:/search(q='…')`.
 ///
-/// **`$select` は付けない。** 結果パスの材料（`parentReference.path` / `webUrl`）はサービスに
-/// よって返る側が違うので、絞ると返らなかった側で全件が捨てられる。実測では
-/// `$select=parentReference` を明示しても SharePoint は `path` を返さなかった。
+/// **`$select` is not attached.** Which side supplies the material for the result path
+/// (`parentReference.path` / `webUrl`) differs by service, so narrowing would discard every
+/// item on the side that is not returned. In the measurement SharePoint did not return `path`
+/// even when `$select=parentReference` was specified explicitly.
 #[test]
 fn search_requests_the_subtree_endpoint() {
     let mut server = Server::new();
@@ -711,13 +723,13 @@ fn search_requests_the_subtree_endpoint() {
         &mut sink,
         None,
     )
-    .expect("検索は成功するべき");
+    .expect("the search should succeed");
 
     m.assert();
     assert_eq!(sink.items.len(), 1);
     assert_eq!(sink.items[0].name, "report.txt");
-    // 結果のパスは `parentReference.path` から復元した item_path。ここを取り違えると
-    // 型は通るのに開けない項目になる。
+    // The path of the result is the item_path restored from `parentReference.path`. If this is
+    // mixed up, it type-checks but becomes an item that cannot be opened.
     assert_eq!(sink.items[0].path, PathBuf::from("folder/Sub/report.txt"));
     assert_eq!(sink.items[0].size, 7);
     assert_eq!(sink.items[0].file_type, FileType::File);
@@ -725,19 +737,21 @@ fn search_requests_the_subtree_endpoint() {
         sink.items[0].last_modified,
         Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(HIT_MODIFIED_EPOCH))
     );
-    // 作成日時（#1748）。`$select` を付けていないので既定プロパティとして返る。
+    // The creation time (#1748). `$select` is not attached, so it is returned as a default
+    // property.
     assert_eq!(
         sink.items[0].created,
         Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(HIT_CREATED_EPOCH))
     );
     assert_ne!(
         sink.items[0].created, sink.items[0].last_modified,
-        "作成日時と更新日時は別々に解決すべき"
+        "the creation time and modification time should be resolved separately"
     );
 }
 
-/// ドライブルート起点では `…/root/search(q='…')`（`root:` 形式ではない）。
-/// ルート直下の項目は `parentReference.path` が `root:` で終わり、item_path は名前だけになる。
+/// From the drive root as the origin it is `…/root/search(q='…')` (not the `root:` form).
+/// For an item directly under the root, `parentReference.path` ends with `root:` and the
+/// item_path is just the name.
 #[test]
 fn search_from_drive_root_uses_the_root_endpoint() {
     let mut server = Server::new();
@@ -757,17 +771,19 @@ fn search_from_drive_root_uses_the_root_endpoint() {
     let fs = test_fs(&server.url());
     let mut sink = VecSink::default();
     fs.search(Path::new(""), &SearchQuery::new("memo"), &mut sink, None)
-        .expect("ルート起点の検索も成功するべき");
+        .expect("a search from the root as the origin should succeed too");
 
     m.assert();
     assert_eq!(sink.items[0].path, PathBuf::from("memo.txt"));
 }
 
-/// `@odata.nextLink` があれば続きを取りに行き、**ページごとに** sink へ流す。
-/// 全ページ揃うまで溜めると逐次表示にならない。
+/// If there is an `@odata.nextLink`, it goes to fetch the rest and streams **page by page** to
+/// the sink. If everything were accumulated until all the pages are in, it would not be a
+/// progressive display.
 #[test]
 fn search_follows_next_link_and_pushes_each_page() {
-    /// バッチの区切りを保持する sink。1 回で全部来たのか、ページごとに来たのかを見る。
+    /// A sink that keeps the batch boundaries. It shows whether everything arrived at once or
+    /// page by page.
     #[derive(Default)]
     struct BatchSink {
         batches: Vec<Vec<String>>,
@@ -793,8 +809,8 @@ fn search_follows_next_link_and_pushes_each_page() {
             base
         ))
         .create();
-    // nextLink には `$select` が補われる（`next_link_keeps_the_parent_reference_select`）ため、
-    // パス完全一致ではなく前方一致で受ける。
+    // `$select` is supplemented onto the nextLink (`next_link_keeps_the_parent_reference_select`),
+    // so it is matched by prefix rather than by exact path.
     let _p2 = server
         .mock("GET", Matcher::Regex(r"^/page2".to_string()))
         .with_status(200)
@@ -812,12 +828,13 @@ fn search_follows_next_link_and_pushes_each_page() {
     assert_eq!(
         sink.batches,
         vec![vec!["a.txt".to_string()], vec!["b.txt".to_string()]],
-        "ページごとに push するべき"
+        "it should push page by page"
     );
 }
 
-/// 親が分からない項目は捨てる。`parentReference` を欠く応答（他ドライブの `remoteItem` 等）で
-/// パスを推測すると、開けも消せもしない項目が結果に並ぶ。
+/// Items whose parent is unknown are discarded. If a path were guessed for a response that lacks
+/// `parentReference` (a `remoteItem` of another drive, etc.), items that can neither be opened
+/// nor deleted would line up in the results.
 #[test]
 fn search_drops_items_without_a_resolvable_parent() {
     let mut server = Server::new();
@@ -849,8 +866,9 @@ fn search_drops_items_without_a_resolvable_parent() {
     assert_eq!(names, vec!["ok.txt"]);
 }
 
-/// `parentReference.path` はパーセントエンコードされて返る。デコードせずに繋ぐと
-/// `My%20Docs/a.txt` という実在しないパスになり、開くことも消すこともできない。
+/// `parentReference.path` is returned percent-encoded. If it were joined without decoding, it
+/// would become the non-existent path `My%20Docs/a.txt`, which can neither be opened nor
+/// deleted.
 #[test]
 fn search_decodes_percent_encoded_parent_paths() {
     let mut server = Server::new();
@@ -874,11 +892,13 @@ fn search_decodes_percent_encoded_parent_paths() {
     assert_eq!(sink.items[0].path, PathBuf::from("My Docs/a.txt"));
 }
 
-/// **`webUrl` は結果パスに使わない**（#1301）。
+/// **`webUrl` is not used for the result path** (#1301).
 ///
-/// SharePoint はそのまま使える実 URL を返すこともあるが、拡張子を持たない項目などでは
-/// `…/Forms/AllItems.aspx?ID=137` というフォーム URL を返す。これを結果パスにすると、開けない
-/// うえに種類列が `ASPX?ID=137` になる（実機で確認）。親を辿れない項目は捨てる。
+/// SharePoint sometimes returns an actual URL that can be used as it is, but for an item
+/// without an extension and the like it returns a form URL such as
+/// `…/Forms/AllItems.aspx?ID=137`. If this were made the result path, it could not be opened
+/// and the kind column would become `ASPX?ID=137` (confirmed in-app). Items whose parent cannot
+/// be traced are discarded.
 #[test]
 fn search_never_falls_back_to_the_web_url() {
     let mut server = Server::new();
@@ -908,8 +928,8 @@ fn search_never_falls_back_to_the_web_url() {
     assert_eq!(names, vec!["ok.txt"]);
 }
 
-/// 検索語のシングルクォートは OData のリテラル境界。素通しにするとクエリが壊れるので
-/// 2 個続けてエスケープしてから URL エンコードする。
+/// A single quote in the search term is the literal boundary of OData. Passing it through would
+/// break the query, so it is escaped by doubling it and then URL-encoded.
 #[test]
 fn search_escapes_single_quotes_in_the_needle() {
     assert_eq!(
@@ -918,9 +938,10 @@ fn search_escapes_single_quotes_in_the_needle() {
     );
 }
 
-/// `content:` はそのまま検索語としてサーバーへ渡る（`q` は本文も対象にする）。
-/// 名前条件と併記されたときは**内容語を優先**する——名前は結果に対して正確に効かせられるが、
-/// 内容はサーバーに聞くしか確かめる術が無い。
+/// `content:` is passed to the server as it is as the search term (`q` also covers the file
+/// body). When written alongside a name condition, **the content term takes priority** — the
+/// name can be applied accurately to the results, but the content can be verified only by
+/// asking the server.
 #[test]
 fn search_sends_the_content_needle_when_both_are_given() {
     let mut server = Server::new();
@@ -944,12 +965,12 @@ fn search_sends_the_content_needle_when_both_are_given() {
     m.assert();
 }
 
-/// 表示名は出せないと表明する（#1791）。
+/// It declares that it cannot give a display name (#1791).
 ///
-/// Graph 双子の境界パスは `https://{site}/{library}/{item_path}` という URL で、セグメントは
-/// パーセントエンコードされている。トレイト既定の `Path::file_name()` はそれをそのまま返すため、
-/// 呼び出し元が個別に復号して回る形になっていた。実名を持つドメイン側
-/// （`VirtualPath::file_name()`）へ落とすため、ここは `None`。
+/// The boundary path of a Graph twin is a URL of the form `https://{site}/{library}/{item_path}`,
+/// and its segments are percent-encoded. The trait default `Path::file_name()` returns that as
+/// it is, so callers had ended up decoding it individually. To fall through to the domain side
+/// that holds the actual name (`VirtualPath::file_name()`), this is `None`.
 #[test]
 fn display_name_is_not_taken_from_the_encoded_boundary_path() {
     let fs = test_fs("http://localhost");
@@ -965,35 +986,37 @@ fn display_name_is_not_taken_from_the_encoded_boundary_path() {
     );
 }
 
-/// 能力宣言の境界。検索語が 1 語も無い条件と空フォルダー条件は引き受けない
-/// （前者は `q=''` の扱いがサービス仕様であいまい、後者は検索 API で表現できない）。
+/// The boundary of the capability declaration. A condition with not a single search term and the
+/// empty-folder condition are not taken on (for the former the service specification is
+/// ambiguous about how `q=''` is handled, and the latter cannot be expressed by the search API).
 #[test]
 fn search_capability_declines_queries_it_cannot_express() {
     let fs = test_fs("http://localhost");
     let base = Path::new("folder");
     assert!(fs.supports_search(base, &SearchQuery::new("report")));
     assert!(fs.supports_search(base, &SearchQuery::parse_omnibar_text("content:needle")));
-    // 種類・更新日時だけでは送る語が無い。
+    // With only the kind and modification time there is no term to send.
     assert!(!fs.supports_search(base, &SearchQuery::parse_omnibar_text("type:image")));
     assert!(!fs.supports_search(base, &SearchQuery::parse_omnibar_text("after:2026-01-01")));
-    // 空フォルダーは配下の再帰的な構成を見ないと決まらない。
+    // An empty folder cannot be decided without looking at the recursive structure underneath.
     assert!(!fs.supports_search(
         base,
         &SearchQuery::parse_omnibar_text("report empty:folders")
     ));
 }
-// ─── #1794 / PR #1816 レビュー P1: `/` を含む名前は境界で拒否する ────────────────
+// ─── #1794 / PR #1816 review P1: a name containing `/` is rejected at the boundary ──
 
-/// `Ctx` を得る入口が、名前の中に `/` を持つセグメントを拒否すること。
+/// The entry point that yields a `Ctx` rejects a segment that has `/` inside its name.
 ///
-/// ドメイン側でセグメント境界を保っても、Graph の API パスは `/` 区切りなので、境界より
-/// 内側では `["a/b"]` と `["a", "b"]` が同じ `a/b` に均される。`a/b` という階層が**実在
-/// する**と `…/a%2Fb` はその別階層を指し、一覧だけでなく rename / delete / copy / move が
-/// 利用者の意図と違う実体を触る。「サーバーは名前に `/` を置けない」は衝突を排除しない
-/// ——衝突するのは入力側の綴りのほうだから。
+/// Even if the domain side keeps the segment boundaries, Graph's API paths are separated by
+/// `/`, so on the inner side of the boundary `["a/b"]` and `["a", "b"]` are flattened into the
+/// same `a/b`. If a hierarchy `a/b` **actually exists**, `…/a%2Fb` points at that different
+/// hierarchy, and not only the listing but also rename / delete / copy / move touch an item
+/// other than the one the user intended. "The server cannot put `/` in a name" does not rule
+/// out the collision — because what collides is the spelling on the input side.
 #[test]
 fn a_name_containing_a_separator_is_rejected_at_the_boundary() {
-    // 拒否される: アイテム位置・ライブラリ位置のどちらでも。
+    // Rejected: in both the item position and the library position.
     for path in [
         "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/a%2Fb",
         "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Dir/a%2Fb",
@@ -1002,39 +1025,43 @@ fn a_name_containing_a_separator_is_rejected_at_the_boundary() {
         "https://onedrive.live.com/Documents/a%2Fb",
     ] {
         let err = reject_name_containing_a_separator::<TestProvider>(Path::new(path))
-            .expect_err(&format!("`/` を含む名前は拒否されること: {path}"));
+            .expect_err(&format!("a name containing `/` should be rejected: {path}"));
         assert!(
             err.to_string().contains("a/b"),
-            "どの名前が問題かをメッセージに出すこと: {err}"
+            "the message should show which name is the problem: {err}"
         );
     }
 
-    // 通る: 普通の名前・エスケープが要る他の文字・空白・非 ASCII。
+    // Allowed: ordinary names, other characters that need escaping, spaces, non-ASCII.
     for path in [
         "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Dir/Q1.xlsx",
         "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/What%3Fnext",
         "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/a%23b",
         "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/My%20Work",
         "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/%E6%97%A5%E6%9C%AC%E8%AA%9E",
-        // 境界パスは子を素のまま連結することがある（#1079 の形）。`/` を含まなければ通る。
+        // A boundary path may join a child as it is (the form of #1079). It passes as long as it
+        // contains no `/`.
         "https://contoso.sharepoint.com/Shared%20Documents/Folder1/New File",
-        // 共有リンク（`:f:` は `/` を含まないので素通し。解決は別経路 #772）。
+        // A sharing link (`:f:` contains no `/`, so it passes. Resolution is on a separate route,
+        // #772).
         "https://contoso.sharepoint.com/:f:/s/Team/Ec12345?e=abcd",
-        // SharePoint の旧パイプ区切り形式は URL ではないので素通し。
+        // The old pipe-separated form of SharePoint is not a URL, so it passes.
         "testsite|testdrive|folder/file.txt",
     ] {
         assert!(
             reject_name_containing_a_separator::<TestProvider>(Path::new(path)).is_ok(),
-            "通常のパスは通ること: {path}"
+            "an ordinary path should pass: {path}"
         );
     }
 }
 
-/// 関門が `resolve_context` に載っていること——**フックを直に呼ばない限り迂回できない**。
+/// The gate sits on `resolve_context` — **it cannot be bypassed unless the hook is called
+/// directly**.
 ///
-/// 関門を各動詞へ書き写すと 1 か所直した時点で残りが取り残される（#1753）ので、`Ctx` を
-/// 得る唯一の入口に置いてある。この対比（`resolve_context` は落ち、`resolve_context_impl`
-/// は素通し）が、関門が「入口」に載っていることの証明になる。
+/// If the gate were copied into each verb, the rest would be left behind as soon as one was
+/// fixed (#1753), so it is placed at the single entry point that yields a `Ctx`. This contrast
+/// (`resolve_context` fails and `resolve_context_impl` passes through) proves that the gate sits
+/// on the "entry point".
 #[test]
 fn the_gate_sits_on_the_only_entry_that_yields_a_ctx() {
     let server = Server::new();
@@ -1045,7 +1072,7 @@ fn the_gate_sits_on_the_only_entry_that_yields_a_ctx() {
         crate::infrastructure::async_utils::block_on_async(fs.provider.resolve_context(&fs, path));
     assert!(
         matches!(gated, Ok(Err(_))),
-        "resolve_context は関門を通すので失敗すること: {gated:?}"
+        "resolve_context goes through the gate, so it should fail: {gated:?}"
     );
 
     let ungated = crate::infrastructure::async_utils::block_on_async(
@@ -1053,23 +1080,25 @@ fn the_gate_sits_on_the_only_entry_that_yields_a_ctx() {
     );
     assert!(
         matches!(ungated, Ok(Ok(_))),
-        "フックそのものは関門を持たない（＝関門は resolve_context 側にある）: {ungated:?}"
+        "the hook itself has no gate (i.e. the gate is on the resolve_context side): {ungated:?}"
     );
 }
 
-// ─── コピー後の検証の材料（#1387）────────────────────────────────────────
+// ─── Material for the verification after copy (#1387) ─────────────────────
 
-/// コピー後の検証（#1387）の「未検証」の材料は、**実際に送った項目だけ**。衝突でスキップした
-/// 項目まで入れると、運んでいないものが問題の行になる。
+/// The material for "unverified" in the verification after copy (#1387) is **only the items
+/// that were actually sent**. If items skipped because of a conflict were included, things that
+/// were not carried would become the problem rows.
 ///
-/// 全件を入れる変異で落ちる（`a.txt` がスキップされても `server_copied` に載る）。
+/// It fails against a mutation that includes everything (even if `a.txt` is skipped, it would be
+/// listed in `server_copied`).
 #[test]
 fn copied_items_exclude_skipped_conflicts() {
     use crate::domain::file_system::WritableFileSystem;
     use crate::domain::job_ui::{ConflictResolver, OverwriteChoice};
 
     let mut server = Server::new();
-    // a.txt は宛先に居る＝スキップ。b.txt は居ない＝送る。
+    // a.txt is at the destination, so it is skipped. b.txt is not, so it is sent.
     let item_json = r#"{"id": "1", "name": "a.txt", "size": 7,
                  "lastModifiedDateTime": "2026-01-02T03:04:05Z"}"#;
     let _a_dest = server
@@ -1116,12 +1145,13 @@ fn copied_items_exclude_skipped_conflicts() {
     );
 }
 
-// ─── create_file: 排他的作成（#2627）────────────────────────────────────────
+// ─── create_file: exclusive creation (#2627) ──────────────────────────────
 
 const CREATE_PATH: &str = "/drives/testdrive/root:/folder/a.txt:/content";
 
-/// 空 PUT に `@microsoft.graph.conflictBehavior=fail` が載ること。無いと同名の既存を空で
-/// 上書きしてしまうため、クエリが無ければモックに一致せず（501）落ちる。
+/// The empty PUT carries `@microsoft.graph.conflictBehavior=fail`. Without it an existing item of
+/// the same name would be overwritten with an empty one, so if the query is missing it does not
+/// match the mock (501) and the test fails.
 #[test]
 fn create_file_sends_conflict_behavior_fail() {
     let mut server = Server::new();
@@ -1139,12 +1169,12 @@ fn create_file_sends_conflict_behavior_fail() {
     let fs = test_fs(&server.url());
     let created = fs
         .create_file(Path::new("folder"), "a.txt", None)
-        .expect("新規名は作れる");
+        .expect("a new name can be created");
     put.assert();
     assert_eq!(created, PathBuf::from("folder/a.txt"));
 }
 
-/// 409 + `nameAlreadyExists` は `AlreadyExists`。
+/// 409 + `nameAlreadyExists` is `AlreadyExists`.
 #[test]
 fn create_file_maps_name_already_exists_to_already_exists() {
     let mut server = Server::new();
@@ -1162,7 +1192,7 @@ fn create_file_maps_name_already_exists_to_already_exists() {
     assert!(matches!(err, AppError::AlreadyExists(_)), "{err:?}");
 }
 
-/// 409 でも別のコードは `AlreadyExists` にしない（例: `resourceLocked`）。
+/// Even for a 409, a different code is not made `AlreadyExists` (e.g. `resourceLocked`).
 #[test]
 fn create_file_does_not_map_other_409_to_already_exists() {
     let mut server = Server::new();
@@ -1187,10 +1217,11 @@ fn declares_exclusive_create() {
     assert!(test_fs(&server.url()).supports_exclusive_create());
 }
 
-// ─── recycleBin の鍵と照合の純関数（#2750）──────────────────────────────────
+// ─── Pure functions for the recycleBin key and matching (#2750) ───────────
 
-/// 3 欄（個人用・永続履歴に残る旧形式）と 5 欄の鍵を読み分ける。落ちる条件: 5 欄目を読まない、
-/// または 3 欄の鍵に bin を捏造する実装。
+/// Reads keys with 3 fields (Personal; the old form remaining in the persistent history) and
+/// with 5 fields apart. Fails against: an implementation that does not read the 5th field, or
+/// one that fabricates a bin for a 3-field key.
 #[test]
 fn split_trash_key_reads_three_and_five_fields() {
     let three = split_trash_key(Path::new("ID1|ROOT|a/b.txt"));
@@ -1211,9 +1242,10 @@ fn split_trash_key_reads_three_and_five_fields() {
     );
 }
 
-/// drive の webUrl と item_path から `deletedFromLocation` と同じ形（復号済み・先頭 `/` なし）の
-/// 元の親を組む。落ちる条件: `%20` を復号しない、先頭に `/` を残す、項目名を含める、ルート直下で
-/// ライブラリ名の後ろに `/` を足す実装。
+/// Builds the original parent in the same form as `deletedFromLocation` (decoded, no leading
+/// `/`) from the drive's webUrl and the item_path. Fails against: an implementation that does
+/// not decode `%20`, leaves a leading `/`, includes the item name, or adds a `/` after the
+/// library name for an item directly under the root.
 #[test]
 fn deleted_from_location_joins_library_and_parent() {
     let lib = "https://h/sites/S/Shared%20Documents";
@@ -1228,8 +1260,10 @@ fn deleted_from_location_joins_library_and_parent() {
     assert_eq!(deleted_from_location("https://h/", "a.txt"), None);
 }
 
-/// 削除前に無く、かつ元の親の場所の行だけを返す。落ちる条件: 場所を見ずに新しい行を返す、
-/// 前からある行を場所が一致するだけで返す実装。
+/// Returns only the rows that were not there before the deletion and that are at the original
+/// parent's location. Fails against: an implementation that returns a new row without looking at
+/// the location, or one that returns a row that was already there just because the location
+/// matches.
 #[test]
 fn new_bin_items_at_requires_matching_location() {
     let probe = SiteBinProbe {
@@ -1239,9 +1273,9 @@ fn new_bin_items_at_requires_matching_location() {
         before: ["X".to_string()].into_iter().collect(),
     };
     let row = |id: &str, loc: &str| (id.to_string(), Some(loc.to_string()));
-    // 前からある行は場所が一致しても除く。
+    // A row that was already there is excluded even if the location matches.
     assert!(new_bin_items_at(&probe, &[row("X", "p")]).is_empty());
-    // 新しい行でも場所が違う（または無い）なら除く。
+    // Even a new row is excluded if the location differs (or is absent).
     assert!(new_bin_items_at(&probe, &[row("R1", "q")]).is_empty());
     assert!(new_bin_items_at(&probe, &[("R1".to_string(), None)]).is_empty());
     assert_eq!(

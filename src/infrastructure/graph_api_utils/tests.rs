@@ -1,16 +1,17 @@
-//! Graph API 共通ユーティリティのテスト（#891）。
+//! Tests of the common Graph API utilities (#891).
 //!
-//! `build_graph_url` の基本形（ルート / 通常パス / Business）は
-//! `onedrive_filesystem/tests.rs` が押さえているため、ここでは重複を避け
-//! **エンコードと空セグメントの扱い**だけを補う。
+//! The basic forms of `build_graph_url` (root / ordinary path / Business) are pinned by
+//! `onedrive_filesystem/tests.rs`, so to avoid duplication this file only adds
+//! **the handling of encoding and of empty segments**.
 
 use super::*;
 use mockito::Server;
 
 // ─── encode_item_path_for_api ─────────────────────────────────────────────
 
-// セグメント区切りの `/` はエンコードせず残す。丸ごと `urlencoding::encode` すると
-// `%2F` になり、Graph 側では 1 個の名前として扱われて必ず 404 になる。
+// The `/` that separates segments is left unencoded. If the whole path were passed to
+// `urlencoding::encode` it would become `%2F`, which Graph treats as part of a single name, and
+// that always gives a 404.
 #[test]
 fn encode_item_path_keeps_separators() {
     assert_eq!(
@@ -19,7 +20,7 @@ fn encode_item_path_keeps_separators() {
     );
 }
 
-// 空白・非 ASCII はパーセントエンコードする。
+// Spaces and non-ASCII characters are percent-encoded.
 #[test]
 fn encode_item_path_escapes_spaces_and_non_ascii() {
     assert_eq!(encode_item_path_for_api("my folder"), "my%20folder");
@@ -29,7 +30,8 @@ fn encode_item_path_escapes_spaces_and_non_ascii() {
     );
 }
 
-// URL で意味を持つ記号もセグメント内ならエスケープする（`#` 以降が落ちない）。
+// Symbols that have a meaning in a URL are also escaped inside a segment (what follows `#` is not
+// dropped).
 #[test]
 fn encode_item_path_escapes_url_delimiters() {
     assert_eq!(encode_item_path_for_api("a#b?c.txt"), "a%23b%3Fc.txt");
@@ -42,8 +44,8 @@ fn encode_item_path_of_empty_string_is_empty() {
 
 // ─── build_graph_url ──────────────────────────────────────────────────────
 
-// 連続スラッシュや末尾スラッシュで生じる空セグメントは落とす。残すと
-// `https://host//Documents` のような URL になる。
+// Empty segments produced by consecutive slashes or a trailing slash are dropped. If kept, they
+// would give a URL like `https://host//Documents`.
 #[test]
 fn build_graph_url_skips_empty_segments() {
     assert_eq!(
@@ -52,7 +54,7 @@ fn build_graph_url_skips_empty_segments() {
     );
 }
 
-// prefix 側の末尾スラッシュも二重にしない。
+// A trailing slash on the prefix side is not doubled either.
 #[test]
 fn build_graph_url_trims_trailing_slash_of_prefix() {
     assert_eq!(
@@ -61,7 +63,8 @@ fn build_graph_url_trims_trailing_slash_of_prefix() {
     );
 }
 
-// 項目パス側もパーセントエンコードする（RFC 3986 準拠の URL を返す契約）。
+// The item path side is percent-encoded too (the contract is to return an RFC 3986-compliant
+// URL).
 #[test]
 fn build_graph_url_percent_encodes_segments() {
     assert_eq!(
@@ -72,7 +75,7 @@ fn build_graph_url_percent_encodes_segments() {
 
 // ─── check_graph_response ─────────────────────────────────────────────────
 
-// 成功時はレスポンスをそのまま通す（後続の `.json()` が読めること）。
+// On success the response is passed through as is (a following `.json()` must be readable).
 #[tokio::test]
 async fn check_graph_response_passes_success_through() {
     let mut server = Server::new_async().await;
@@ -91,13 +94,17 @@ async fn check_graph_response_passes_success_through() {
         .unwrap();
     let passed = check_graph_response(response, "Graph API error", AppError::OneDriveError)
         .await
-        .expect("2xx は通すべき");
+        .expect("2xx should be passed through");
 
     let json: serde_json::Value = passed.json().await.unwrap();
-    assert_eq!(json["id"], "abc", "ボディは未消費のまま渡るべき");
+    assert_eq!(
+        json["id"], "abc",
+        "the body should be handed over unconsumed"
+    );
 }
 
-// エラー時は `{context}: {body}` に整形し、呼び出し元が指定した variant で返す。
+// On an error it is formatted as `{context}: {body}` and returned in the variant the caller
+// specified.
 #[tokio::test]
 async fn check_graph_response_wraps_error_body_with_context() {
     let mut server = Server::new_async().await;
@@ -120,22 +127,27 @@ async fn check_graph_response_wraps_error_body_with_context() {
         AppError::SharePointError,
     )
     .await
-    .expect_err("404 はエラーになるべき");
+    .expect_err("404 should be an error");
 
     match err {
         AppError::SharePointError(msg) => {
             assert_eq!(msg, "Failed to resolve item ID: itemNotFound");
         }
-        other => panic!("make_err が指定した variant で返るべき: {:?}", other),
+        other => panic!(
+            "should return in the variant make_err specified: {:?}",
+            other
+        ),
     }
 }
 
-// ─── driveItem の日時（#1748）────────────────────────────────────────────
+// ─── driveItem date and time (#1748) ────────────────────────────────────────────
 
-/// `createdDateTime` を JSON から復元し、`lastModifiedDateTime` と**別々に**解釈すること。
+/// `createdDateTime` is restored from JSON and interpreted **separately** from
+/// `lastModifiedDateTime`.
 ///
-/// 2 つを取り違えた実装（`created := last_modified`）は、同じ時刻を申告する応答では
-/// 値の一致で緑になってしまう。フィクスチャは意図的に別の時刻にしてある。
+/// An implementation that mixes the two up (`created := last_modified`) would turn green on a
+/// response that reports the same time, because the values coincide. The fixture deliberately
+/// uses different times.
 #[test]
 fn graph_item_parses_created_and_modified_independently() {
     let gi: GraphItem = serde_json::from_str(
@@ -143,10 +155,14 @@ fn graph_item_parses_created_and_modified_independently() {
              "lastModifiedDateTime":"2026-01-02T03:04:05Z",
              "createdDateTime":"2025-11-05T09:02:03Z"}"#,
     )
-    .expect("driveItem を復元できるべき");
+    .expect("driveItem should be restorable");
 
-    let created = gi.created_time().expect("作成日時を解釈できるべき");
-    let modified = gi.last_modified_time().expect("更新日時を解釈できるべき");
+    let created = gi
+        .created_time()
+        .expect("the creation time should be interpretable");
+    let modified = gi
+        .last_modified_time()
+        .expect("the modification time should be interpretable");
     assert_eq!(
         created,
         SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_762_333_323)
@@ -155,32 +171,36 @@ fn graph_item_parses_created_and_modified_independently() {
         modified,
         SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_767_323_045)
     );
-    assert_ne!(created, modified, "作成日時と更新日時は別々に解決すべき");
+    assert_ne!(
+        created, modified,
+        "the creation time and modification time should be resolved separately"
+    );
 }
 
-/// `createdDateTime` を返さない応答でもデシリアライズは通り、作成日時は `None` になる。
+/// Deserialization succeeds even for a response that does not return `createdDateTime`, and the
+/// creation time becomes `None`.
 ///
-/// アップロードや copy の応答は最小限のフィールドしか返さない。ここで必須にすると、
-/// 作成日時とは無関係の経路が丸ごと壊れる。
+/// The response of an upload or a copy returns only the minimal fields. If it were required here,
+/// routes unrelated to the creation time would break wholesale.
 #[test]
 fn graph_item_without_created_date_time_deserializes_to_none() {
     let gi: GraphItem = serde_json::from_str(
         r#"{"name":"a.txt","size":1,"lastModifiedDateTime":"2026-01-02T03:04:05Z"}"#,
     )
-    .expect("createdDateTime が無くても復元できるべき");
+    .expect("should be restorable even without createdDateTime");
 
     assert_eq!(gi.created_time(), None);
     assert!(gi.last_modified_time().is_some());
 }
 
-/// 解釈できない日時文字列は `None`（項目ごと捨てたりはしない）。
+/// A date-time string that cannot be interpreted gives `None` (the whole item is not discarded).
 #[test]
 fn graph_item_rejects_unparsable_created_date_time() {
     let gi: GraphItem = serde_json::from_str(
         r#"{"name":"a.txt","size":1,"lastModifiedDateTime":"2026-01-02T03:04:05Z",
              "createdDateTime":"not a date"}"#,
     )
-    .expect("復元自体は通るべき");
+    .expect("the restoration itself should succeed");
 
     assert_eq!(gi.created_time(), None);
 }

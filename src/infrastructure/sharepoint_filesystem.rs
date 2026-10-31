@@ -1,16 +1,18 @@
-//! SharePoint（ドキュメントライブラリ）の [`GraphProvider`] 実装。
+//! The [`GraphProvider`] implementation for SharePoint (document libraries).
 //!
-//! Graph 双子の汎用 body は [`crate::infrastructure::graph_filesystem`] に集約され、
-//! ここは SharePoint 固有の差分だけを担う。OneDrive との最大の違いは、全操作の前に
-//! **site → drive の解決という追加状態と非同期 I/O** を要する点で、これを
-//! [`GraphProvider::resolve_context`] に吸収し、解決結果の [`SharePointCtx`] に
-//! `drive_id` まで含める。`drive_id` の解決キャッシュ（`drive_id_cache`）は
-//! provider 内状態として保持する（汎用 body は provider 非依存フィールドのみ）。
+//! The generic body of the Graph twins is gathered in [`crate::infrastructure::graph_filesystem`],
+//! and this file takes on only the SharePoint-specific differences. The biggest difference from
+//! OneDrive is that every operation first needs **the extra state and asynchronous I/O of
+//! resolving site → drive**; this is absorbed into [`GraphProvider::resolve_context`], and the
+//! resolved [`SharePointCtx`] includes even the `drive_id`. The resolution cache of `drive_id`
+//! (`drive_id_cache`) is kept as state inside the provider (the generic body has only
+//! provider-independent fields).
 //!
-//! そのほかの固有点は URL 基底（`/drives/{drive_id}`）・parentReference の
-//! `{driveId, id}`・ドライブ跨ぎコピー/移動の禁止・401 再試行・共有リンク解決で、
-//! いずれも [`GraphProvider`] の最小フックへ切り出す。`SharePointFileSystem` は
-//! `GraphFileSystem<SharePointProvider>` の型エイリアスで、既存の呼び出し元は不変。
+//! The other specific points are the URL base (`/drives/{drive_id}`), the `{driveId, id}` of the
+//! parentReference, the prohibition of cross-drive copy/move, the 401 retry and the sharing link
+//! resolution, all of which are cut out into the minimal hooks of [`GraphProvider`].
+//! `SharePointFileSystem` is a type alias of `GraphFileSystem<SharePointProvider>`, so the
+//! existing callers are unchanged.
 
 use crate::application::auth_service::AuthService;
 use crate::domain::error::AppError;
@@ -29,40 +31,40 @@ pub mod sharing;
 #[path = "sharepoint_filesystem/tests.rs"]
 mod tests;
 
-/// SharePoint の [`GraphProvider`]。site/drive 解決キャッシュを保持する。
+/// The [`GraphProvider`] of SharePoint. It holds the site/drive resolution cache.
 ///
-/// キー `(site_url, library_name_or_drive_id)` → 解決済み `drive_id`。
-/// 汎用 body の `GraphFileSystem<P>` は provider 非依存のフィールドのみを持つため、
-/// SharePoint 固有の状態はここに集約する。
+/// Key `(site_url, library_name_or_drive_id)` → resolved `drive_id`.
+/// The generic body `GraphFileSystem<P>` has only provider-independent fields, so the
+/// SharePoint-specific state is gathered here.
 #[derive(Default)]
 pub struct SharePointProvider {
     drive_id_cache: RwLock<HashMap<(String, String), String>>,
 }
 
-/// SharePoint のパス解決コンテキスト。`parse_drive_path` の結果に `drive_id` の
-/// 解決結果を加えたもの。`build_sharepoint_url` 用に元の `drive_id_or_name` も保持する。
+/// The path resolution context of SharePoint. It is the result of `parse_drive_path` plus the
+/// resolved `drive_id`. It also keeps the original `drive_id_or_name` for `build_sharepoint_url`.
 pub struct SharePointCtx {
     site_url: String,
-    /// パスに現れるライブラリ名または drive_id（結果 URL 構築用）。
+    /// The library name or drive_id that appears in the path (for building the result URL).
     drive_id_or_name: String,
-    /// site/drive 解決後の実 drive_id（`/drives/{drive_id}` 用）。
+    /// The actual drive_id after the site/drive resolution (for `/drives/{drive_id}`).
     drive_id: String,
     item_path: String,
 }
 
-/// `SharePointFileSystem` は Graph 双子汎用 body を SharePoint で単特殊化したもの。
+/// `SharePointFileSystem` is the generic body of the Graph twins specialized for SharePoint.
 pub type SharePointFileSystem = GraphFileSystem<SharePointProvider>;
 
-// ─── SharePoint 固有の具象メソッド ───────────────────────────────────────
+// ─── SharePoint-specific concrete methods ────────────────────────────────
 
 impl GraphFileSystem<SharePointProvider> {
-    /// 認証サービスから SharePoint FS を構築する。
+    /// Builds a SharePoint FS from the authentication service.
     pub fn new(auth_service: Arc<AuthService>) -> Self {
         GraphFileSystem::with_provider(auth_service, SharePointProvider::default())
     }
 }
 
-// ─── GraphProvider 実装 ──────────────────────────────────────────────────
+// ─── GraphProvider implementation ──────────────────────────────────────────────────
 
 impl GraphProvider for SharePointProvider {
     type Ctx = SharePointCtx;
@@ -81,15 +83,17 @@ impl GraphProvider for SharePointProvider {
         sharing::is_sharing_url(url)
     }
 
-    // trait は `block_on_async` の Send 制約のため `-> impl Future + Send` で宣言する。
-    // impl 側は `async fn` で書けば Send は自動検証され、記述も簡潔になる。
+    // The trait declares it as `-> impl Future + Send` because of the Send constraint of
+    // `block_on_async`. If the impl side is written as an `async fn`, Send is verified
+    // automatically and the description is also more concise.
     async fn resolve_context_impl(
         &self,
         fs: &GraphFileSystem<Self>,
         path: &Path,
     ) -> Result<Self::Ctx, AppError> {
         let (site_url, drive_id_or_name, item_path) = sharing::parse_drive_path(path);
-        // drive_id は provider 内キャッシュ（`fs.provider.drive_id_cache`）付きで解決する。
+        // The drive_id is resolved with the cache inside the provider
+        // (`fs.provider.drive_id_cache`).
         let drive_id = sharing::resolve_drive_id_cached(fs, &site_url, &drive_id_or_name).await?;
         Ok(SharePointCtx {
             site_url,
@@ -103,7 +107,8 @@ impl GraphProvider for SharePointProvider {
         &ctx.item_path
     }
 
-    /// サイトの recycleBin（beta）で戻す（#2750。`items/{id}/restore` は 400 `notSupported`）。
+    /// Restores through the recycleBin of the site (beta) (#2750. `items/{id}/restore` gives 400
+    /// `notSupported`).
     fn trashes_restorably(&self) -> bool {
         true
     }
@@ -117,9 +122,11 @@ impl GraphProvider for SharePointProvider {
     }
 
     fn build_result_path(ctx: &Self::Ctx, item_path: &str) -> PathBuf {
-        // Graph から来る item_path は `/` 連結表記なので、URL を組む前にセグメント列へ戻す
-        // （#1794）。こちらは Graph の応答から組む向きで、名前はサーバー由来＝`/` を含まない
-        // ため分解は忠実（逆向きの入口は `reject_name_containing_a_separator` が守る）。
+        // The item_path coming from Graph is written joined with `/`, so it is turned back into a
+        // list of segments before the URL is built (#1794). This is the direction that builds
+        // from a Graph response, where the name comes from the server, i.e. it contains no `/`,
+        // so the decomposition is faithful (the entry point in the opposite direction is guarded
+        // by `reject_name_containing_a_separator`).
         PathBuf::from(VirtualPath::build_sharepoint_url(
             &ctx.site_url,
             &ctx.drive_id_or_name,
@@ -127,9 +134,9 @@ impl GraphProvider for SharePointProvider {
         ))
     }
 
-    // copy/move のリクエストボディ。parentReference は `{driveId, id}` で、
-    // ドライブ跨ぎ（`src_drive_id != dest_drive_id`）は SharePoint API 側でも
-    // 不可のためここで拒否する。
+    // The request body of copy/move. The parentReference is `{driveId, id}`, and a cross-drive
+    // operation (`src_drive_id != dest_drive_id`) is not possible on the SharePoint API side
+    // either, so it is rejected here.
     async fn dest_parent_reference(
         fs: &GraphFileSystem<Self>,
         src_ctx: &Self::Ctx,

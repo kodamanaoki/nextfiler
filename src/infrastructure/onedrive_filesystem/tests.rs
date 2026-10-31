@@ -28,17 +28,18 @@ fn test_parse_consumer_onedrive_subfolder() {
 
 #[test]
 fn test_parse_consumer_onedrive_with_personal_user_id() {
-    // ブラウザーの ?id= から展開された personal/{user_id}/{path} 形式
+    // The personal/{user_id}/{path} form expanded from the browser's ?id=
     let path = PathBuf::from("https://onedrive.live.com/personal/351b05e83ae50a44/Documents/Temp");
     let (prefix, item_path) = OneDriveFileSystem::parse_onedrive_path(&path);
     assert_eq!(prefix, "https://onedrive.live.com");
-    // personal/{user_id} はドライブコンテナのため除外し、Documents/Temp のみが item_path になる
+    // personal/{user_id} is a drive container and is excluded, so only Documents/Temp becomes the
+    // item_path
     assert_eq!(item_path, "Documents/Temp");
 }
 
 #[test]
 fn test_parse_consumer_onedrive_personal_root() {
-    // personal/{user_id} のみ（アイテムなし）→ ドライブルート
+    // Only personal/{user_id} (no item) → the drive root
     let path = PathBuf::from("https://onedrive.live.com/personal/351b05e83ae50a44");
     let (prefix, item_path) = OneDriveFileSystem::parse_onedrive_path(&path);
     assert_eq!(prefix, "https://onedrive.live.com");
@@ -58,11 +59,12 @@ fn test_parse_business_onedrive_root() {
 
 #[test]
 fn test_parse_business_onedrive_library_root() {
-    // ライブラリルート（Documents フォルダー）のみの場合
+    // The case of only the library root (the Documents folder)
     let path =
         PathBuf::from("https://contoso-my.sharepoint.com/personal/user_contoso_com/Documents");
     let (prefix, item_path) = OneDriveFileSystem::parse_onedrive_path(&path);
-    // "Documents" はドライブルートに相当するため url_prefix に含まれ、item_path は空
+    // "Documents" corresponds to the drive root, so it is included in url_prefix and item_path is
+    // empty
     assert_eq!(
         prefix,
         "https://contoso-my.sharepoint.com/personal/user_contoso_com/Documents"
@@ -76,7 +78,8 @@ fn test_parse_business_onedrive_subfolder() {
         "https://contoso-my.sharepoint.com/personal/user_contoso_com/Documents/folder",
     );
     let (prefix, item_path) = OneDriveFileSystem::parse_onedrive_path(&path);
-    // "Documents" はドライブルートに相当するため url_prefix に含め、item_path から除外する
+    // "Documents" corresponds to the drive root, so it is included in url_prefix and excluded from
+    // item_path
     assert_eq!(
         prefix,
         "https://contoso-my.sharepoint.com/personal/user_contoso_com/Documents"
@@ -86,7 +89,7 @@ fn test_parse_business_onedrive_subfolder() {
 
 #[test]
 fn test_parse_business_onedrive_nested_subfolder() {
-    // ネストしたサブフォルダーの場合
+    // The case of a nested subfolder
     let path = PathBuf::from(
         "https://contoso-my.sharepoint.com/personal/user_contoso_com/Documents/folder/sub",
     );
@@ -124,24 +127,24 @@ fn test_build_onedrive_url_business() {
 
 #[test]
 fn test_parse_business_portal_url_my() {
-    // ブラウザーのポータル URL (https://tenant-my.sharepoint.com/my) はルートとして扱う
+    // The browser's portal URL (https://tenant-my.sharepoint.com/my) is treated as the root
     let path = PathBuf::from("https://contoso-my.sharepoint.com/my");
     let (prefix, item_path) = OneDriveFileSystem::parse_onedrive_path(&path);
     assert_eq!(prefix, "https://contoso-my.sharepoint.com");
     assert_eq!(item_path, "");
 }
 
-// ─── テスト用スタブ ───────────────────────────────────────────────────────
+// ─── Stubs for the tests ──────────────────────────────────────────────────
 
 fn create_test_fs(url: &str, drive_type: OneDriveType) -> OneDriveFileSystem {
     let auth_service = auth_service_with_token("dummy_token", ServiceType::OneDrivePersonal);
     OneDriveFileSystem::new(auth_service, drive_type).with_base_url(url)
 }
 
-// ─── Consumer エンドポイントテスト ────────────────────────────────────────
+// ─── Consumer endpoint tests ──────────────────────────────────────────────
 
-// Consumer OneDrive のルートを一覧すると /me/drive/root/children を呼び、
-// 戻り値アイテムのパスが onedrive.live.com ドメインになること
+// Listing the root of Consumer OneDrive calls /me/drive/root/children, and the paths of the
+// returned items are in the onedrive.live.com domain
 #[tokio::test]
 async fn test_list_directory_consumer_root() {
     let mut server = Server::new_async().await;
@@ -176,32 +179,32 @@ async fn test_list_directory_consumer_root() {
     let path = PathBuf::from("https://onedrive.live.com");
     let items = fs.list_directory_async(&path).await.unwrap();
 
-    // ルートなので ".." なし
+    // It is the root, so there is no ".."
     assert_eq!(items.len(), 2);
     assert_eq!(items[0].name, "Documents");
-    assert!(items[0].is_dir(), "folder フィールドあり → Directory");
+    assert!(items[0].is_dir(), "with a folder field → Directory");
     assert!(
         items[0]
             .path
             .to_string_lossy()
             .contains("onedrive.live.com"),
-        "Consumer アイテムのパスは onedrive.live.com ドメイン: {:?}",
+        "the path of a Consumer item is in the onedrive.live.com domain: {:?}",
         items[0].path
     );
     assert_eq!(items[1].name, "photo.jpg");
-    assert!(!items[1].is_dir(), "folder フィールドなし → File");
+    assert!(!items[1].is_dir(), "without a folder field → File");
     _mock.assert_async().await;
 }
 
-// ─── Business エンドポイントテスト ───────────────────────────────────────
+// ─── Business endpoint tests ──────────────────────────────────────────────
 
-// Business OneDrive のサブフォルダーを一覧すると /me/drive/root:/path:/children を呼び、
-// 戻り値アイテムのパスが sharepoint.com ドメインになること
+// Listing a subfolder of Business OneDrive calls /me/drive/root:/path:/children, and the paths
+// of the returned items are in the sharepoint.com domain
 #[tokio::test]
 async fn test_list_directory_business_subfolder() {
     let mut server = Server::new_async().await;
 
-    // parse_onedrive_path の結果: url_prefix = ".../Documents", item_path = "work"
+    // The result of parse_onedrive_path: url_prefix = ".../Documents", item_path = "work"
     // → API URL: /me/drive/root:/work:/children
     let _mock = server
         .mock("GET", "/me/drive/root:/work:/children")
@@ -228,7 +231,7 @@ async fn test_list_directory_business_subfolder() {
     let items = fs.list_directory_async(&path).await.unwrap();
 
     // ".." + report.xlsx
-    assert_eq!(items.len(), 2, "親ディレクトリエントリ + 1ファイル");
+    assert_eq!(items.len(), 2, "parent directory entry + 1 file");
     assert_eq!(items[0].name, "..");
     assert_eq!(items[1].name, "report.xlsx");
     assert!(
@@ -236,16 +239,17 @@ async fn test_list_directory_business_subfolder() {
             .path
             .to_string_lossy()
             .contains("contoso-my.sharepoint.com"),
-        "Business アイテムのパスは sharepoint.com ドメイン: {:?}",
+        "the path of a Business item is in the sharepoint.com domain: {:?}",
         items[1].path
     );
     _mock.assert_async().await;
 }
 
-// ─── トークン自動リフレッシュテスト ─────────────────────────────────────
+// ─── Automatic token refresh test ─────────────────────────────────────────
 
-/// 初期トークンの有効期限を 5 分後にして `needs_refresh()` を true にする。これで
-/// 最初の HTTP 送信の前に自動リフレッシュが走り、`refreshed_token` で要求が出る。
+/// Sets the expiry of the initial token to 5 minutes from now so that `needs_refresh()` becomes
+/// true. This makes the automatic refresh run before the first HTTP send, and the request goes
+/// out with `refreshed_token`.
 fn create_test_fs_refreshable(url: &str) -> OneDriveFileSystem {
     let auth_service = auth_service_refreshing(
         "initial_token",
@@ -256,13 +260,14 @@ fn create_test_fs_refreshable(url: &str) -> OneDriveFileSystem {
     OneDriveFileSystem::new(auth_service, OneDriveType::Personal).with_base_url(url)
 }
 
-// アクセストークンが有効期限切れ近い（needs_refresh=true）場合、
-// AuthService が自動リフレッシュし、新しいトークンで HTTP リクエストすること
+// When the access token is close to expiring (needs_refresh=true), the AuthService refreshes
+// automatically and the HTTP request is made with the new token
 #[tokio::test]
 async fn test_list_directory_auto_token_refresh() {
     let mut server = Server::new_async().await;
 
-    // 期限切れ近いトークン（initial_token）では呼ばれず、リフレッシュ後のトークンで呼ばれる
+    // It is not called with the token close to expiring (initial_token), but with the token
+    // after the refresh
     let _mock = server
         .mock("GET", "/me/drive/root/children")
         .match_header("authorization", "Bearer refreshed_token")
@@ -275,11 +280,14 @@ async fn test_list_directory_auto_token_refresh() {
     let path = PathBuf::from("https://onedrive.live.com");
     let result = fs.list_directory_async(&path).await;
 
-    assert!(result.is_ok(), "リフレッシュ後のトークンで成功するべき");
+    assert!(
+        result.is_ok(),
+        "it should succeed with the token after the refresh"
+    );
     _mock.assert_async().await;
 }
 
-// ─── リフレッシュトークンなし → 認証エラーテスト ──────────────────────
+// ─── No refresh token → authentication error test ─────────────────────────
 
 struct NoRefreshTokenProvider;
 impl AuthTokenProvider for NoRefreshTokenProvider {
@@ -290,7 +298,7 @@ impl AuthTokenProvider for NoRefreshTokenProvider {
     ) -> Result<AuthToken, AppError> {
         Ok(AuthToken {
             access_token: "expiring_token".to_string(),
-            refresh_token: None, // リフレッシュトークンなし
+            refresh_token: None, // no refresh token
             expires_at: Some(SystemTime::now() + Duration::from_secs(300)),
             user_email: None,
             organization_name: None,
@@ -298,12 +306,12 @@ impl AuthTokenProvider for NoRefreshTokenProvider {
         })
     }
     fn refresh(&self, _config: &AuthConfig, _refresh_token: &str) -> Result<AuthToken, AppError> {
-        unreachable!("refresh_token が None のため呼ばれるべきでない")
+        unreachable!("it should not be called because refresh_token is None")
     }
 }
 
-// リフレッシュトークンが存在しない状態でトークン期限切れ近い場合、
-// AuthenticationError が返ること
+// When the token is close to expiring and no refresh token exists, an AuthenticationError is
+// returned
 #[tokio::test]
 async fn test_list_directory_no_refresh_token_returns_auth_error() {
     let auth_service = auth_service_with_provider(
@@ -319,19 +327,16 @@ async fn test_list_directory_no_refresh_token_returns_auth_error() {
     assert!(result.is_err());
     match result {
         Err(AppError::AuthenticationError(msg)) => {
-            assert!(
-                !msg.to_string().is_empty(),
-                "エラーメッセージが存在するべき"
-            );
+            assert!(!msg.to_string().is_empty(), "an error message should exist");
         }
-        other => panic!("AuthenticationError を期待したが: {:?}", other),
+        other => panic!("expected AuthenticationError but got: {:?}", other),
     }
 }
 
-// ─── アイテム型変換テスト ─────────────────────────────────────────────────
+// ─── Item type conversion test ────────────────────────────────────────────
 
-// folder フィールドあり → Directory、なし → File、
-// package フィールドのみ（OneNote 等）→ folder なしのため File として扱われること
+// With a folder field → Directory, without → File, and with only a package field (OneNote, etc.)
+// → treated as a File because there is no folder
 #[tokio::test]
 async fn test_list_directory_item_type_conversion() {
     let mut server = Server::new_async().await;
@@ -372,28 +377,29 @@ async fn test_list_directory_item_type_conversion() {
     assert_eq!(items.len(), 3);
 
     assert_eq!(items[0].name, "MyFolder");
-    assert!(items[0].is_dir(), "folder フィールドあり → Directory");
+    assert!(items[0].is_dir(), "with a folder field → Directory");
 
     assert_eq!(items[1].name, "document.docx");
-    assert!(!items[1].is_dir(), "folder フィールドなし → File");
+    assert!(!items[1].is_dir(), "without a folder field → File");
 
-    // package のみで folder フィールドなし → 現在の実装では File として扱われる
+    // Only package and no folder field → treated as a File in the current implementation
     assert_eq!(items[2].name, "Notebook.one");
     assert!(
         !items[2].is_dir(),
-        "package のみ → folder フィールドなしのため File として扱われる（現在の実装の動作）"
+        "only package → treated as a File because there is no folder field (the behavior of the current implementation)"
     );
 
     _mock.assert_async().await;
 }
 
-// ─── 作成日時（#1748）─────────────────────────────────────────────────────
+// ─── Creation time (#1748) ────────────────────────────────────────────────
 
-/// 一覧が `createdDateTime` を `FileItem::created` へ載せ、**更新日時とは別々に**解決すること。
+/// The listing puts `createdDateTime` into `FileItem::created`, resolved **separately from the
+/// modification time**.
 ///
-/// `$select` を付けていないため driveItem の既定プロパティとして返る。フィクスチャは
-/// 作成日時 ≠ 更新日時にしてある——同値だと `created := last_modified` の取り違えが
-/// 値の一致で緑になる。
+/// `$select` is not attached, so it is returned as a default property of the driveItem. The
+/// fixture makes the creation time ≠ the modification time — with equal values, a mix-up
+/// `created := last_modified` would turn green because the values coincide.
 #[tokio::test]
 async fn list_directory_supplies_created_time_separately_from_modified() {
     let mut server = Server::new_async().await;
@@ -430,29 +436,29 @@ async fn list_directory_supplies_created_time_separately_from_modified() {
     assert_eq!(
         items[0].created,
         Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1_762_333_323)),
-        "createdDateTime を作成日時として載せるべき"
+        "createdDateTime should be carried as the creation time"
     );
     assert_eq!(
         items[0].last_modified,
         Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1_767_323_045)),
-        "更新日時は従来どおり lastModifiedDateTime"
+        "the modification time is lastModifiedDateTime as before"
     );
     assert_ne!(
         items[0].created, items[0].last_modified,
-        "作成日時と更新日時は別々に解決すべき"
+        "the creation time and modification time should be resolved separately"
     );
     assert_eq!(
         items[1].created, None,
-        "createdDateTime を返さない項目は None のまま（列は `----`）"
+        "an item that does not return createdDateTime stays None (the column is `----`)"
     );
 
     _mock.assert_async().await;
 }
 
-// ─── 429 レート制限テスト ─────────────────────────────────────────────────
+// ─── 429 rate limit test ──────────────────────────────────────────────────
 
-// 429 Too Many Requests レスポンス時はエラーを返すこと
-// （現在の実装には Retry-After を尊重した自動リトライは未実装）
+// A 429 Too Many Requests response returns an error
+// (the current implementation does not yet implement an automatic retry that honors Retry-After)
 #[tokio::test]
 async fn test_list_directory_429_returns_error() {
     let mut server = Server::new_async().await;
@@ -469,31 +475,32 @@ async fn test_list_directory_429_returns_error() {
     let path = PathBuf::from("https://onedrive.live.com");
     let result = fs.list_directory_async(&path).await;
 
-    assert!(result.is_err(), "429 はエラーを返すべき");
+    assert!(result.is_err(), "429 should return an error");
     match result {
         Err(AppError::OneDriveError(msg)) => {
             assert!(
                 msg.contains("Graph API error"),
-                "エラーメッセージに 'Graph API error' を含むべき: {}",
+                "the error message should contain 'Graph API error': {}",
                 msg
             );
         }
-        other => panic!("OneDriveError を期待したが: {:?}", other),
+        other => panic!("expected OneDriveError but got: {:?}", other),
     }
     _mock.assert_async().await;
 }
 
-// ─── 新規ファイル作成（#1077）─────────────────────────────────────────────
+// ─── Creating a new file (#1077) ──────────────────────────────────────────
 
-// 空ファイル作成の PUT に `Content-Length: 0` が付くこと。
+// The PUT that creates an empty file carries `Content-Length: 0`.
 //
-// reqwest 0.13 / hyper 1.9 は長さ 0 のボディに `Content-Length` も
-// `Transfer-Encoding: chunked` も付けないため、明示しないと Graph の前段（IIS）が
-// 411 Length Required で拒否し、新規ファイル作成が必ず失敗する（#1077）。
-// ヘッダーが欠けると mock が不一致になり `assert_async()` が落ちる＝回帰を検出できる。
+// reqwest 0.13 / hyper 1.9 attach neither `Content-Length` nor `Transfer-Encoding: chunked` to a
+// body of length 0, so unless it is set explicitly the front end of Graph (IIS) rejects it with
+// 411 Length Required and creating a new file always fails (#1077).
+// If the header is missing, the mock does not match and `assert_async()` fails, i.e. the
+// regression can be detected.
 //
-// `create_file_async` は `GraphFileSystem` の汎用 body なので、この検証は
-// OneDrive と SharePoint の両方をカバーする。
+// `create_file_async` is the generic body of `GraphFileSystem`, so this verification covers both
+// OneDrive and SharePoint.
 #[tokio::test]
 async fn test_create_file_sends_content_length_zero() {
     let mut server = Server::new_async().await;
@@ -525,14 +532,15 @@ async fn test_create_file_sends_content_length_zero() {
     assert_eq!(
         created,
         PathBuf::from("https://onedrive.live.com/Documents/New%20File"),
-        "作成した項目のパスを返すこと"
+        "it should return the path of the created item"
     );
     _mock.assert_async().await;
 }
 
-/// #2627: content PUT の `conflictBehavior=fail` は個人用でも 409 `nameAlreadyExists` になる
-/// （実測 2026-10-13）。`supports_conflict_behavior` が false の Personal でも `create_file` が
-/// fail を付け、409 を `AlreadyExists` にすること（宣言を見て付けなくなる退行で落ちる）。
+/// #2627: the `conflictBehavior=fail` of the content PUT gives 409 `nameAlreadyExists` even for
+/// Personal (measured 2026-10-13). Even for a Personal where `supports_conflict_behavior` is
+/// false, `create_file` attaches fail and maps the 409 to `AlreadyExists` (this fails against a
+/// regression where it stops attaching it by looking at the declaration).
 #[tokio::test]
 async fn create_file_on_personal_maps_name_already_exists() {
     let mut server = Server::new_async().await;
@@ -557,31 +565,35 @@ async fn create_file_on_personal_maps_name_already_exists() {
     mock.assert_async().await;
 }
 
-// ─── クエリ付きロケーションの直下（#1804）─────────────────────────────────
+// ─── Directly under a location with a query (#1804) ───────────────────────
 
-/// OneDrive 個人用サイトのクエリ付き URL。`?role=personal` は場所の接尾辞で、名前でも
-/// セグメントでもない（#1795）。共有リンク（`?e=…`）でも同じ形になる。
+/// A URL with a query for a OneDrive Personal site. `?role=personal` is a suffix of the
+/// location and is neither a name nor a segment (#1795). The same form appears for a sharing
+/// link (`?e=…`).
 const QUERY_BEARING_DIR: &str =
     "https://contoso-my.sharepoint.com/personal/u/Documents/My%20Work?role=personal";
 
-/// 直下の項目の存在確認が、**その項目**を見に行くこと（#1804）。
+/// The existence check of an item directly underneath looks at **that item** (#1804).
 ///
-/// `join_child` がクエリの後ろへ子を足していたころは、`url::Url` から見て
-/// `role=personal/New File` がまるごとクエリの値だったので item_path から子が消え、Graph へは
-/// **宛先フォルダー自身**の URL が飛んでいた。フォルダーは実在しディレクトリなので:
+/// When `join_child` appended the child after the query, then from the viewpoint of `url::Url`
+/// `role=personal/New File` was entirely the value of the query, so the child vanished from the
+/// item_path and the URL of **the destination folder itself** was sent to Graph. Since the
+/// folder exists and is a directory:
 ///
-/// - copy / move の上書き可否（#1102）が、実際の宛先ファイルではなく親フォルダーの状態で決まる。
-/// - 新規作成の一意名解決（`resolve_unique_name`）は `New File`, `New File (2)`, … の**どの
-///   候補でも「既にある」**と答える。あのループには上限が無いので、1 周ごとに Graph へ 1 往復
-///   しながら永遠に回る。
+/// - The overwrite check of copy / move (#1102) is decided by the state of the parent folder,
+///   not of the actual destination file.
+/// - The unique-name resolution of a new creation (`resolve_unique_name`) answers **"already
+///   exists" for every candidate** of `New File`, `New File (2)`, …. That loop has no upper
+///   limit, so it spins forever, costing one round trip to Graph per iteration.
 ///
-/// フォルダー自身のモックを `expect(0)` で置いてあるのが要点——「子の URL を叩いたか」だけでなく
-/// **「フォルダーを見に行っていないか」**を測る。
+/// The point is that a mock for the folder itself is placed with `expect(0)` — it measures not
+/// only "whether the URL of the child was hit" but **"whether the folder was looked at"**.
 ///
-/// 2 つの消費者を両方通す。`get_item_async` は copy / move が上書き可否のために呼ぶ入口
-/// （`join_child(dest, &item_name)` の結果をそのまま渡す）、`exists_async` は
-/// `unique_name::name_exists` が最後に落ちる先。同じ `resolve_context` を通るが、**どちらが
-/// 壊れていたかを言えるように別々に測る**。
+/// Both consumers are put through it. `get_item_async` is the entry point that copy / move call
+/// for the overwrite check (the result of `join_child(dest, &item_name)` is passed in as it is),
+/// and `exists_async` is where `unique_name::name_exists` finally lands. Both go through the
+/// same `resolve_context`, but **they are measured separately so that it can be said which one
+/// was broken**.
 #[tokio::test]
 async fn existence_check_under_a_query_bearing_dir_looks_at_the_child() {
     let mut server = Server::new_async().await;
@@ -592,9 +604,10 @@ async fn existence_check_under_a_query_bearing_dir_looks_at_the_child() {
         .expect(2)
         .create_async()
         .await;
-    // 子が消えると叩かれる URL（フォルダー自身）。**実在するディレクトリとして完全な応答**を
-    // 返すことが要点——欠けた JSON にすると、壊れていても「デシリアライズ失敗」で `Err` になり、
-    // 「子を見ている」と区別が付かないまま緑になる。
+    // The URL that is hit when the child vanishes (the folder itself). The point is to return a
+    // **complete response as an existing directory** — with a deficient JSON, even if it were
+    // broken it would become an `Err` through "deserialization failure", and it would turn green
+    // without being distinguishable from "looking at the child".
     let mock_dir = server
         .mock("GET", "/me/drive/root:/My%20Work")
         .with_status(200)
@@ -614,26 +627,28 @@ async fn existence_check_under_a_query_bearing_dir_looks_at_the_child() {
     let fs = create_test_fs(&server.url(), OneDriveType::Business);
     let target = join_child(Path::new(QUERY_BEARING_DIR), "New File");
 
-    // copy / move の上書き可否（#1102）はこの戻り値で決まる。フォルダー自身を見ていると
-    // 「実在するディレクトリ」が返り、宛先ファイルの有無と無関係に判定される。
+    // The overwrite check of copy / move (#1102) is decided by this return value. If it looks at
+    // the folder itself, "an existing directory" is returned and the judgment is made regardless
+    // of whether the destination file exists.
     assert!(
         fs.get_item_async(&target).await.is_err(),
-        "存在しない子の項目情報が取れている（宛先フォルダー自身を見ている）: {target:?}"
+        "the item information of a non-existent child was obtained (it is looking at the destination folder itself): {target:?}"
     );
-    // 一意名解決（`unique_name::name_exists`）が最後に落ちる先。
+    // Where the unique-name resolution (`unique_name::name_exists`) finally lands.
     assert!(
         !fs.exists_async(&target).await.unwrap(),
-        "存在しない子を「ある」と答えている（宛先フォルダー自身を見ている）: {target:?}"
+        "a non-existent child is answered as \"exists\" (it is looking at the destination folder itself): {target:?}"
     );
     mock_child.assert_async().await;
     mock_dir.assert_async().await;
 }
 
-/// `try_exists` は `exists_async` 同様 404 を「確かに無い」に写す（#2139）。
+/// Like `exists_async`, `try_exists` maps a 404 to "definitely does not exist" (#2139).
 ///
-/// `try_exists` / `exists` は同期メソッドで内部が `block_on_async` のため、`#[tokio::test]`
-/// の current-thread ランタイム上で直接呼ぶとドライバを塞ぐ。同期テスト＋同期 `Server::new()`
-/// で書く（本ファイル `test_personal_document_url_uses_docs_live_net` 付近のコメントを参照）。
+/// `try_exists` / `exists` are synchronous methods that use `block_on_async` internally, so
+/// calling them directly on the current-thread runtime of `#[tokio::test]` blocks the driver.
+/// Write them as a synchronous test + a synchronous `Server::new()` (see the comment near
+/// `test_personal_document_url_uses_docs_live_net` in this file).
 #[test]
 fn try_exists_reports_404_as_false() {
     let mut server = Server::new();
@@ -650,7 +665,8 @@ fn try_exists_reports_404_as_false() {
     mock.assert();
 }
 
-/// 404 以外の失敗は `Err` のまま上げ、`exists` はそれを `false` に畳む（#2139）。
+/// A failure other than 404 is raised as an `Err` as it is, and `exists` folds it into `false`
+/// (#2139).
 #[test]
 fn try_exists_propagates_a_500_and_exists_folds_it() {
     let mut server = Server::new();
@@ -668,19 +684,22 @@ fn try_exists_propagates_a_500_and_exists_folds_it() {
     mock.assert();
 }
 
-/// クエリ付きロケーションの直下にフォルダーを作ると、**そのフォルダーの下**へ作られること
-/// （#1804 / #1855）。
+/// Creating a folder directly under a location with a query creates it **under that folder**
+/// (#1804 / #1855).
 ///
-/// `create_dir` は親と名前を**分かれたまま**受ける（#1855）ので、`split_child` による割り戻しは
-/// もう通らない。それでもこのテストを残すのは、クエリを持つ親がそのまま `resolve_context` へ
-/// 渡ることを固定するため——ここが素の `Path` 経由に戻ると、`?role=personal` が項目パスへ
-/// 紛れ込んで Graph が別の場所を見る（#1793 の共有リンクではトークンごと落ちる）。
+/// `create_dir` receives the parent and the name **already separated** (#1855), so the splitting
+/// back by `split_child` no longer happens. The reason this test is kept anyway is to pin that
+/// a parent carrying a query is passed as it is to `resolve_context` — if this goes back through
+/// a plain `Path`, `?role=personal` gets mixed into the item path and Graph looks at a different
+/// place (for the sharing link of #1793, even the token is dropped).
 ///
-/// 測るのは綴りではなく**実体がどこにできるか**＝POST の URL とボディの `name`。戻り値のほうは
-/// `join_child` と同じ規則で組まれること（子はクエリの**手前**）を併せて見る。
+/// What is measured is not the spelling but **where the actual item ends up**, i.e. the URL of
+/// the POST and the `name` in the body. As for the return value, it is also checked that it is
+/// built by the same rule as `join_child` (the child goes **before** the query).
 ///
-/// `create_dir` は同期メソッドで内部が `block_on_async` なので、current-thread ランタイム上で
-/// 直接呼ぶとドライバを塞ぐ。本番同様に `spawn_blocking` から実行する。
+/// `create_dir` is a synchronous method that uses `block_on_async` internally, so calling it
+/// directly on a current-thread runtime blocks the driver. As in production, run it from
+/// `spawn_blocking`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn create_dir_under_a_query_bearing_dir_targets_that_dir() {
     let mut server = Server::new_async().await;
@@ -708,19 +727,19 @@ async fn create_dir_under_a_query_bearing_dir_targets_that_dir() {
     assert_eq!(
         created,
         join_child(Path::new(QUERY_BEARING_DIR), "NewFolder"),
-        "作成した項目のパス（Undo の `created`）は `join_child` の規則で組まれる＝子はクエリの手前"
+        "the path of the created item (the `created` of Undo) is built by the rule of `join_child`, i.e. the child goes before the query"
     );
     mock_create.assert_async().await;
 }
 
-// ─── 外部オープン用 URL（#857 / #858）─────────────────────────────────────
+// ─── URL for external opening (#857 / #858) ───────────────────────────────
 
-// Business の外部オープン用 URL は API 往復なしで**項目パスそのもの**（ドキュメントの直リンク）。
-// Office 用・ブラウザー用とも同じ URL でよい。
+// The URL for external opening of Business is **the item path itself** (the direct link of the
+// document) without an API round trip. The same URL is fine for both Office and the browser.
 //
-// Graph の `webUrl` フィールドは使わない。テナント設定次第で
-// `…/_layouts/15/Doc.aspx?sourcedoc={GUID}&…` という Web ビューアー URL を返すことがあり、
-// Office URI（`ofe|u|`）は直リンクしか受け付けないため実機で開けなかった。
+// The Graph `webUrl` field is not used. Depending on the tenant settings it can return a web
+// viewer URL such as `…/_layouts/15/Doc.aspx?sourcedoc={GUID}&…`, and the Office URI
+// (`ofe|u|`) accepts only a direct link, so it could not be opened on a real machine.
 #[test]
 fn test_business_urls_are_the_item_path_itself() {
     let fs = create_test_fs("https://graph.microsoft.com/v1.0", OneDriveType::Business);
@@ -729,25 +748,26 @@ fn test_business_urls_are_the_item_path_itself() {
     assert_eq!(fs.browser_url(&PathBuf::from(url)).unwrap(), url);
 }
 
-// http(s) でないパスは外部オープンに使えないためエラーにする
-// （空文字や内部表現を Office URI へ埋め込むと不可解な起動失敗になる）。
+// A path that is not http(s) cannot be used for external opening, so it becomes an error
+// (embedding an empty string or an internal representation in an Office URI would cause an
+// inexplicable launch failure).
 #[test]
 fn test_business_urls_reject_non_http_path() {
     let fs = create_test_fs("https://graph.microsoft.com/v1.0", OneDriveType::Business);
     for p in ["", r"C:\tmp\a.xlsx", "onedrive-root://"] {
         assert!(
             fs.document_url(&PathBuf::from(p)).is_err(),
-            "{p} は Web URL ではない"
+            "{p} is not a web URL"
         );
         assert!(
             fs.browser_url(&PathBuf::from(p)).is_err(),
-            "{p} は Web URL ではない"
+            "{p} is not a web URL"
         );
     }
 }
 
-// Business は項目パスが実在の SharePoint URL なので外部オープン能力（#857）を宣言する。
-// これが None だと実行（Enter / ダブルクリック）が無反応になる。
+// Business's item path is an actual SharePoint URL, so it declares the external-open capability
+// (#857). If this is None, executing (Enter / double click) does nothing.
 #[test]
 fn test_business_declares_web_openable_capability() {
     use crate::domain::FileSystem;
@@ -755,15 +775,16 @@ fn test_business_declares_web_openable_capability() {
     assert!(fs.as_web_openable().is_some());
     assert!(
         fs.as_shell_actionable().is_none(),
-        "OS シェルでは直接実行できないため None のままであるべき"
+        "it cannot be executed directly by the OS shell, so it should stay None"
     );
 }
 
-// ─── 個人用 OneDrive の直リンク（#858）───────────────────────────────────
+// ─── The direct link of a Personal OneDrive (#858) ────────────────────────
 
-// CID は実機で確定した**小文字 16 進**へ揃える。アイテム ID 由来だと
-// `155619F8C0A76AC3!123` のように大文字＋サフィックス付きで来るため、`!` 以降を落として
-// 小文字化する。16 進以外（Business のドライブ ID 等）は CID ではないので弾く。
+// The CID is aligned to the **lowercase hexadecimal** confirmed on a real machine. If it comes
+// from an item ID, it arrives uppercase with a suffix like `155619F8C0A76AC3!123`, so everything
+// from `!` onward is dropped and it is lowercased. Anything that is not hexadecimal (the drive
+// ID of Business, etc.) is not a CID and is rejected.
 #[test]
 fn test_normalize_cid() {
     assert_eq!(
@@ -774,13 +795,13 @@ fn test_normalize_cid() {
         normalize_cid("155619f8c0a76ac3").as_deref(),
         Some("155619f8c0a76ac3")
     );
-    // Business のドライブ ID。`!` で切るだけだと "b" が 16 進として通ってしまうため、
-    // 長さでも弾いていることを押さえる。
+    // The drive ID of Business. If it were only cut at `!`, "b" would pass as hexadecimal, so
+    // this pins that it is also rejected by length.
     assert_eq!(normalize_cid("b!x-9Zk2QWEQ").as_deref(), None);
     assert_eq!(normalize_cid("").as_deref(), None);
 }
 
-// `/me/drive` の `id` が CID として読めないときのフォールバック経路。
+// The fallback route for when the `id` of `/me/drive` cannot be read as a CID.
 #[test]
 fn test_cid_from_web_url() {
     assert_eq!(
@@ -793,14 +814,14 @@ fn test_cid_from_web_url() {
     );
 }
 
-// 個人用の Office 直リンクは `https://d.docs.live.net/{CID}/{item_path}`。
+// The Office direct link of a Personal OneDrive is `https://d.docs.live.net/{CID}/{item_path}`.
 //
-// パス部の組み立ては項目パスと同じ `build_graph_url` なので、非 ASCII のフォルダー名は
-// Excel の「パスのコピー」が返す URL とバイト単位で一致する（"ドキュメント" →
-// `%E3%83%89%E3%82%AD%E3%83%A5%E3%83%A1%E3%83%B3%E3%83%88`）。
-// 注: `document_url` / `browser_url` は同期メソッドで内部が `block_on_async` のため、
-// `#[tokio::test]` の中で呼ぶとランタイムの二重駆動でハングする。同期テスト＋同期
-// `Server::new()` で書くこと。
+// The path part is built with the same `build_graph_url` as the item path, so a non-ASCII folder
+// name matches byte for byte the URL that Excel's "Copy Path" returns (`ドキュメント` →
+// `%E3%83%89%E3%82%AD%E3%83%A5%E3%83%A1%E3%83%B3%E3%83%88`).
+// Note: `document_url` / `browser_url` are synchronous methods that use `block_on_async`
+// internally, so calling them inside a `#[tokio::test]` hangs through double driving of the
+// runtime. Write them as a synchronous test + a synchronous `Server::new()`.
 #[test]
 fn test_personal_document_url_uses_docs_live_net() {
     let mut server = Server::new();
@@ -825,8 +846,9 @@ fn test_personal_document_url_uses_docs_live_net() {
     drive.assert();
 }
 
-// CID はログイン中不変なので、2 回目以降は `/me/drive` を叩き直さない。
-// 実行のたびに往復すると UI スレッドが毎回待たされる。
+// The CID does not change while signed in, so from the second time on `/me/drive` is not hit
+// again. If it made a round trip on every execution, the UI thread would be made to wait every
+// time.
 #[test]
 fn test_personal_cid_is_cached_across_calls() {
     let mut server = Server::new();
@@ -847,7 +869,8 @@ fn test_personal_cid_is_cached_across_calls() {
     drive.assert();
 }
 
-// `/me/drive` の `id` が CID として読めなければ、同じ応答の `webUrl` の `cid=` を使う。
+// If the `id` of `/me/drive` cannot be read as a CID, the `cid=` of the `webUrl` in the same
+// response is used.
 #[test]
 fn test_personal_cid_falls_back_to_web_url() {
     let mut server = Server::new();
@@ -869,7 +892,7 @@ fn test_personal_cid_falls_back_to_web_url() {
     drive.assert();
 }
 
-// ドライブルート自身には開くべきドキュメントが無い。CID を取りに行く前に弾く。
+// The drive root itself has no document to open. It is rejected before going to fetch the CID.
 #[test]
 fn test_personal_document_url_rejects_drive_root() {
     let fs = create_test_fs("https://graph.microsoft.com/v1.0", OneDriveType::Personal);
@@ -879,8 +902,8 @@ fn test_personal_document_url_rejects_drive_root() {
     );
 }
 
-// ブラウザー用は Graph の `webUrl`（実 URL）。`d.docs.live.net` の直リンクはブラウザーで
-// 開くと認証を求められるため流用できない。
+// For the browser, the Graph `webUrl` (the actual URL) is used. The direct link of
+// `d.docs.live.net` asks for authentication when opened in a browser, so it cannot be reused.
 #[test]
 fn test_personal_browser_url_uses_graph_web_url() {
     let mut server = Server::new();
@@ -911,11 +934,12 @@ fn test_personal_browser_url_uses_graph_web_url() {
     item.assert();
 }
 
-// 個人用 OneDrive も能力を宣言する（#858）。
+// A Personal OneDrive declares the capability too (#858).
 //
-// #857 では項目パス `https://onedrive.live.com/{path}` が内部 locator でしかないため
-// 能力ごと非公開にして実行を無反応にしていた。#858 で CID から `d.docs.live.net` の
-// 直リンクを、ブラウザー用には Graph の `webUrl` を用意したのでガードを外す。
+// In #857 the item path `https://onedrive.live.com/{path}` was only an internal locator, so the
+// whole capability was kept undeclared and executing did nothing. #858 prepared the direct link
+// of `d.docs.live.net` from the CID and, for the browser, the Graph `webUrl`, so the guard is
+// removed.
 #[test]
 fn test_personal_declares_web_openable_capability() {
     use crate::domain::FileSystem;
@@ -924,11 +948,12 @@ fn test_personal_declares_web_openable_capability() {
 }
 
 // -----------------------------------------------------------------------
-// #1102: `@microsoft.graph.conflictBehavior` は OneDrive Consumer では非対応
+// #1102: `@microsoft.graph.conflictBehavior` is not supported on OneDrive Consumer
 //
-// Graph のドキュメントに「The conflictBehavior parameter isn't supported for
-// OneDrive Consumer.」と明記されている。上書きを選ばれても `replace` を渡す意味が
-// 無く、投げれば `nameAlreadyExists` になるので、手前で理由の分かるエラーにする。
+// The Graph documentation states explicitly "The conflictBehavior parameter isn't supported for
+// OneDrive Consumer.". There is no point in passing `replace` even when overwriting is chosen,
+// and sending it would give `nameAlreadyExists`, so it is turned into an error whose reason is
+// understandable, earlier.
 // -----------------------------------------------------------------------
 
 #[test]
@@ -947,7 +972,8 @@ fn test_personal_overwrite_copy_is_unsupported() {
     let src = PathBuf::from("https://onedrive.live.com/Documents/a.txt");
     let dest = PathBuf::from("https://onedrive.live.com/Backup");
 
-    // 宛先に同名ファイルがある（フォルダーではない＝落ちる理由は Personal である一点）
+    // A file of the same name exists at the destination (not a folder, so the only reason it
+    // is rejected is that it is Personal)
     let _target = server
         .mock("GET", "/me/drive/root:/Backup/a.txt")
         .with_status(200)
@@ -982,8 +1008,9 @@ fn test_personal_overwrite_copy_is_unsupported() {
     no_copy.assert();
 }
 
-/// 移動も同じ判定を通る（#1124）。個人用 OneDrive では `conflictBehavior` 自体が
-/// 使えないので、上書きを選ばれても PATCH を投げる前に止める。
+/// A move goes through the same determination (#1124). On a Personal OneDrive
+/// `conflictBehavior` itself cannot be used, so even when overwriting is chosen it is stopped
+/// before the PATCH is sent.
 #[test]
 fn test_personal_overwrite_move_is_unsupported() {
     use crate::domain::FileSystem;
@@ -994,7 +1021,8 @@ fn test_personal_overwrite_move_is_unsupported() {
     let src = PathBuf::from("https://onedrive.live.com/Documents/a.txt");
     let dest = PathBuf::from("https://onedrive.live.com/Backup");
 
-    // 宛先に同名ファイルがある（フォルダーではない＝落ちる理由は Personal である一点）
+    // A file of the same name exists at the destination (not a folder, so the only reason it
+    // is rejected is that it is Personal)
     let _target = server
         .mock("GET", "/me/drive/root:/Backup/a.txt")
         .with_status(200)
@@ -1002,8 +1030,8 @@ fn test_personal_overwrite_move_is_unsupported() {
             r#"{"id":"existing","name":"a.txt","size":1,"lastModifiedDateTime":"2026-01-01T00:00:00Z"}"#,
         )
         .create();
-    // 宛先 id も引けるようにしておく（ガードを外すと PATCH まで到達する状態にして
-    // はじめて `no_patch` が証拠になる）。
+    // The destination id is also made resolvable (only when the state is such that, with the
+    // guard removed, it would reach the PATCH does `no_patch` become evidence).
     let _dest_id = server
         .mock("GET", "/me/drive/root:/Backup")
         .with_status(200)
@@ -1036,13 +1064,14 @@ fn test_personal_overwrite_move_is_unsupported() {
     no_patch.assert();
 }
 
-// ─── サーバーサイド検索の能力境界（#1301）────────────────────────────────
+// ─── The capability boundary of server-side search (#1301) ────────────────
 
-/// **共有リンクを起点にした検索は引き受けない。**
+/// **A search with a sharing link as the origin is not taken on.**
 ///
-/// 共有リンク（`1drv.ms` / `/:f:/g/`）の列挙は `list_sharing_url` という別経路で解決して
-/// いて、`resolve_context` はこれらの URL を site/drive へ解けない。引き受けてしまうと、
-/// 列挙は開けるのに検索だけがエラーになる。走査へ譲れば列挙側の解決がそのまま効く。
+/// The enumeration of a sharing link (`1drv.ms` / `/:f:/g/`) is resolved by the separate route
+/// `list_sharing_url`, and `resolve_context` cannot resolve these URLs to a site/drive. If it
+/// were taken on, the enumeration would open but only the search would give an error. If it is
+/// left to the traversal, the resolution on the enumeration side takes effect as it is.
 #[test]
 fn search_capability_declines_sharing_link_bases() {
     use crate::domain::file_system::SearchableFileSystem;
@@ -1052,36 +1081,39 @@ fn search_capability_declines_sharing_link_bases() {
     let q = SearchQuery::new("report");
     assert!(
         fs.supports_search(Path::new("https://onedrive.live.com/Documents/Work"), &q),
-        "通常のフォルダー起点は引き受けるべき"
+        "an ordinary folder origin should be taken on"
     );
     assert!(
         !fs.supports_search(Path::new("https://1drv.ms/f/c/abc123"), &q),
-        "個人用の短縮共有リンクは引き受けないべき"
+        "a Personal short sharing link should not be taken on"
     );
     assert!(
         !fs.supports_search(
             Path::new("https://contoso-my.sharepoint.com/:f:/g/personal/u/AbC"),
             &q
         ),
-        "Business の共有リンクも引き受けないべき"
+        "a Business sharing link should not be taken on either"
     );
     assert!(
         fs.supports_search(
             Path::new("https://onedrive.live.com/Documents/1drv.ms/Sub"),
             &q
         ),
-        "`1drv.ms` という名前のフォルダーは短縮共有リンクではない（PR #1814 レビュー P2）"
+        "a folder named `1drv.ms` is not a short sharing link (PR #1814 review P2)"
     );
 }
 
-/// **FS 境界の共有リンク判定はドメインと同じ綴りを指す**（PR #1814 レビュー P2）。
+/// **The sharing link determination at the FS boundary points at the same spellings as the
+/// domain** (PR #1814 review P2).
 ///
-/// この述語は `list_directory` を `/shares/{id}` 経路へ振り分け、`resolve_canonical_path` と
-/// `supports_search` も決める。ドメインの [`VirtualPath::is_sharepoint_sharing_url`] と食い違うと、
-/// ドメインが「通常の項目」と読む URL を FS が共有リンクとして API へ投げる——`1drv.ms` は
-/// 項目名として実在しうる綴りなので、部分文字列判定のままだとその食い違いが起きる。
+/// This predicate dispatches `list_directory` to the `/shares/{id}` route and also decides
+/// `resolve_canonical_path` and `supports_search`. If it disagrees with the domain's
+/// [`VirtualPath::is_sharepoint_sharing_url`], the FS throws a URL that the domain reads as an
+/// "ordinary item" at the API as a sharing link — `1drv.ms` is a spelling that can actually exist
+/// as an item name, so with a substring test that mismatch would occur.
 ///
-/// **両者が一致することを直に固定する**（片方だけ直したときに落ちるのがこのテスト）。
+/// **It pins directly that the two agree** (this test is what fails when only one of them is
+/// fixed).
 #[test]
 fn the_fs_sharing_url_predicate_agrees_with_the_domain_one() {
     use crate::domain::virtual_path::VirtualPath;
@@ -1092,7 +1124,7 @@ fn the_fs_sharing_url_predicate_agrees_with_the_domain_one() {
             "https://contoso-my.sharepoint.com/:f:/g/personal/u/AbC?e=z",
             true,
         ),
-        // `1drv.ms` という名前のフォルダー / クエリの値は共有リンクではない。
+        // A folder named `1drv.ms` / a query value is not a sharing link.
         ("https://onedrive.live.com/Documents/1drv.ms/Sub", false),
         ("https://onedrive.live.com/Documents/Sub?src=1drv.ms", false),
         ("https://onedrive.live.com/Documents/Work", false),
@@ -1100,17 +1132,17 @@ fn the_fs_sharing_url_predicate_agrees_with_the_domain_one() {
         assert_eq!(
             super::is_sharing_url_impl(url),
             expected,
-            "FS 境界の判定: {url}"
+            "the determination at the FS boundary: {url}"
         );
         assert_eq!(
             VirtualPath::is_sharepoint_sharing_url(url),
             expected,
-            "ドメインの判定（FS と一致すること）: {url}"
+            "the determination of the domain (it must agree with the FS): {url}"
         );
     }
 }
 
-// ─── 削除の失敗とごみ箱からの復元（#2713）────────────────────────────────
+// ─── Deletion failures and restoring from the trash (#2713) ───────────────
 
 fn od_path(rel: &str) -> PathBuf {
     PathBuf::from(format!("https://onedrive.live.com/{rel}"))
@@ -1133,10 +1165,11 @@ fn mock_id_get(server: &mut Server, item: &str, id: Option<&str>, expect: usize)
     }
 }
 
-/// 個人用の削除が返す鍵（`{id}|{元の親の id}|{削除時の item_path}`）。
+/// The key returned by a Personal deletion (`{id}|{id of the original parent}|{item_path at the
+/// time of deletion}`).
 const KEY_A: &str = "ID1|ROOT|a.txt";
 
-/// 元の親（ドライブのルート `ROOT`）が元の場所（ルート）に居る。
+/// The original parent (the drive root `ROOT`) is at the original location (the root).
 fn mock_root_live(server: &mut Server) -> mockito::Mock {
     server
         .mock("GET", "/me/drive/root")
@@ -1163,7 +1196,8 @@ fn restore_item(
     )
 }
 
-/// DELETE の非成功は成功扱いにしない。落ちる条件: 失敗をログに出すだけで `Ok` を返す旧実装。
+/// A non-success of DELETE is not treated as success. Fails against: the old implementation that
+/// only logs the failure and returns `Ok`.
 #[test]
 fn delete_failure_is_reported() {
     let mut server = Server::new();
@@ -1198,7 +1232,8 @@ fn delete_stops_at_first_failure_keeps_progress() {
         .with_status(204)
         .expect(0)
         .create();
-    // 業務用も鍵を取りに GET する（#2750）。sharepointIds が無いので recycleBin は引かない。
+    // Business also does a GET to obtain the key (#2750). There are no sharepointIds, so the
+    // recycleBin is not fetched.
     let _g = server
         .mock(
             "GET",
@@ -1219,7 +1254,8 @@ fn delete_stops_at_first_failure_keeps_progress() {
 #[test]
 fn personal_delete_returns_id_keys() {
     let mut server = Server::new();
-    // 鍵には元の親の id も載る（親が未復元の子を、親のパスでなく id で見分けるため）。
+    // The key also carries the id of the original parent (to tell a child whose parent is not yet
+    // restored by id rather than by the parent's path).
     let _g = server
         .mock("GET", "/me/drive/root:/a.txt")
         .match_query(Matcher::Any)
@@ -1246,9 +1282,10 @@ fn personal_delete_returns_id_keys() {
     );
 }
 
-/// 業務用で site を組めない（`sharepointIds` が無い）ときは recycleBin を引かず、削除は成功・
-/// 材料なし（#2750）。落ちる条件: 鍵を組めないのに削除を失敗させる、または 3 欄の鍵を返して
-/// `items/{id}/restore`（業務用は 400）で戻せるかのように記録する実装。
+/// When Business cannot build the site (there are no `sharepointIds`), the recycleBin is not
+/// fetched, and the deletion succeeds with no material (#2750). Fails against: an implementation
+/// that fails the deletion because the key cannot be built, or that returns a 3-field key and
+/// records it as if it could be restored with `items/{id}/restore` (400 for Business).
 #[test]
 fn business_delete_without_site_ids_has_no_material() {
     let mut server = Server::new();
@@ -1273,7 +1310,8 @@ fn business_delete_without_site_ids_has_no_material() {
     assert_eq!(outcome.deleted, vec![od_path("a.txt")]);
 }
 
-/// 元の場所に別の項目がいれば restore を呼ばない（呼ぶと既存の方が `a(1).txt` に改名される）。
+/// If a different item is at the original location, restore is not called (calling it would
+/// rename the existing one to `a(1).txt`).
 #[test]
 fn restore_conflict_other_item_does_not_call_restore() {
     let mut server = Server::new();
@@ -1324,7 +1362,8 @@ fn restore_calls_restore_when_origin_missing() {
     assert_eq!(outcome.restored, vec![PathBuf::from(KEY_A)]);
 }
 
-/// 元の親（ドライブのルート）が元の場所に居るのに 404 なら、ごみ箱からも消えている（gone）。
+/// If the original parent (the drive root) is at the original location and it is still 404, the
+/// item is gone from the trash too (gone).
 #[test]
 fn restore_404_is_gone() {
     let mut server = Server::new();
@@ -1359,9 +1398,11 @@ fn restore_with_origin(
     )
 }
 
-/// `items/{id}` 形式の元パス（viewid 経由で開いた項目）は消えた後に解決できないが、鍵に残した
-/// 削除時の item_path で元の場所を確かめてから restore へ届く。`items/ID1` の解決は呼ばない。
-/// 落ちる条件: 元パスの解決で止める実装（`Z` が毎回同じエラーで詰まる）。
+/// An original path of the `items/{id}` form (an item opened via viewid) cannot be resolved once
+/// it is gone, but the original location is checked with the item_path at the time of deletion
+/// that was left in the key, and then restore is reached. The resolution of `items/ID1` is not
+/// called. Fails against: an implementation that stops at resolving the original path (`Z` gets
+/// stuck on the same error every time).
 #[test]
 fn restore_with_item_id_origin_checks_via_key_path() {
     let mut server = Server::new();
@@ -1387,8 +1428,10 @@ fn restore_with_item_id_origin_checks_via_key_path() {
     assert_eq!(outcome.restored, vec![PathBuf::from(KEY_A)]);
 }
 
-/// `items/{id}` 形式の元パスでも衝突確認を省かない（PR#2752 の P2）。元の場所に別の項目が
-/// いれば restore を呼ばない。落ちる条件: この形の元パスで確認を飛ばす実装（既存が改名される）。
+/// The conflict check is not skipped even for an original path of the `items/{id}` form (P2 of
+/// PR#2752). If a different item is at the original location, restore is not called. Fails
+/// against: an implementation that skips the check for an original path of this form (the
+/// existing item gets renamed).
 #[test]
 fn restore_with_item_id_origin_still_detects_conflict() {
     let mut server = Server::new();
@@ -1407,13 +1450,16 @@ fn restore_with_item_id_origin_still_detects_conflict() {
 
 const KEY_SUB_A: &str = "ID1|SUB|sub/a.txt";
 
-/// 元の親 `SUB` の下の子 `sub/a.txt` を戻す。親の**旧パス**（`root:/sub`）に居る項目の id を
-/// `at_parent_path`、元の親 `SUB` の生死を `parent_live` で決める。
+/// Restores the child `sub/a.txt` under the original parent `SUB`. The id of the item at the
+/// **old path** of the parent (`root:/sub`) is decided by `at_parent_path`, and whether the
+/// original parent `SUB` is alive by `parent_live`.
 ///
-/// restore はパス宛てで、元の親が動いた後は 404、旧パスに同名の別フォルダーが居ればその中へ
-/// 200 で戻る（実測 2026-10-24、#2775）。だから restore を呼ぶのは旧パスに元の親が居るとき
-/// だけで、ここでは 404（ごみ箱からも消えた）を返させる。それ以外は `items/SUB` で「まだ戻って
-/// いない」と「動いた」を分け、どちらも restore を呼ばない（`expect(0)`）。
+/// restore is addressed to a path: after the original parent has moved it is 404, and if a
+/// different folder of the same name is at the old path it goes back into that with 200
+/// (measured 2026-10-24, #2775). So restore is called only when the original parent is at the
+/// old path, and here it is made to return 404 (gone from the trash too). In the other cases
+/// `items/SUB` is used to tell "not restored yet" from "moved", and in neither is restore
+/// called (`expect(0)`).
 fn restore_child(
     at_parent_path: Option<&str>,
     parent_live: bool,
@@ -1424,8 +1470,8 @@ fn restore_child(
     restore_child_answering(at_parent_path, parent_live, 404)
 }
 
-/// [`restore_child`] の restore の応答を `restore_status` にしたもの（呼ばれるのは旧パスに元の
-/// 親が居るときだけ）。
+/// [`restore_child`] with the response of restore set to `restore_status` (it is called only when
+/// the original parent is at the old path).
 fn restore_child_answering(
     at_parent_path: Option<&str>,
     parent_live: bool,
@@ -1467,7 +1513,8 @@ fn restore_child_answering(
     out
 }
 
-/// restore を呼ばずに記録へ残したか（`gone` にも `restored` にも載らない）。残した理由のエラーを返す。
+/// Whether the record was kept without calling restore (it is in neither `gone` nor
+/// `restored`). Returns the error giving the reason it was kept.
 fn assert_kept(
     (outcome, result): (
         crate::domain::file_system::TrashRestoreOutcome,
@@ -1480,24 +1527,30 @@ fn assert_kept(
     err
 }
 
-/// 元の親がまだ戻っていない子は、restore を呼ばずに記録へ残す（PR#2752 の P2）。落ちる条件:
-/// restore を呼んで 404 を `PathNotFound`（gone）にする実装、または呼んでしまう実装。
+/// A child whose original parent has not been restored yet is kept in the record without calling
+/// restore (P2 of PR#2752). Fails against: an implementation that calls restore and makes the 404
+/// a `PathNotFound` (gone), or one that calls it at all.
 #[test]
 fn restore_404_with_parent_missing_is_not_gone() {
     assert_kept(restore_child(None, false));
 }
 
-/// 元の親の復元が同名の別フォルダーとの衝突で止まった回（親のパスには別フォルダー `OTHER` が
-/// 居るが、元の親 `SUB` はまだごみ箱）でも、子を捨てず、別フォルダーの中へも戻さない（PR#2752 の
-/// P2 の再指摘。実測では restore を呼ぶと子は別の `sub` の中へ 200 で戻った）。落ちる条件: 親の
-/// **パス**に何かが在ることで「親は戻った」と読む実装、または restore を呼んでしまう実装。
+/// Even in the case where the restore of the original parent stopped because of a conflict with a
+/// different folder of the same name (a different folder `OTHER` is at the parent's path, but the
+/// original parent `SUB` is still in the trash), the child is neither discarded nor put back into
+/// the different folder (the P2 of PR#2752 pointed out again; in the measurement, calling restore
+/// put the child back into a different `sub` with 200). Fails against: an implementation that
+/// reads "the parent has been restored" from something merely existing at the parent's **path**,
+/// or one that calls restore.
 #[test]
 fn restore_404_with_same_named_other_parent_is_not_gone() {
     assert_kept(restore_child(Some("OTHER"), false));
 }
 
-/// 元の親が旧パスに居れば、子を restore で戻す（`items/SUB` は引かない）。落ちる条件: 旧パスとの
-/// 照合を反転させるなど、親が元の場所に居る子まで止めてしまう実装（Z が一切効かない）。
+/// If the original parent is at the old path, the child is restored with restore (`items/SUB` is
+/// not fetched). Fails against: an implementation that, for example by inverting the match with
+/// the old path, stops even children whose parent is at the original location (`Z` has no effect
+/// at all).
 #[test]
 fn restore_with_parent_in_place_restores_child() {
     let (outcome, result) = restore_child_answering(Some("SUB"), true, 200);
@@ -1505,7 +1558,8 @@ fn restore_with_parent_in_place_restores_child() {
     assert_eq!(outcome.restored, vec![PathBuf::from(KEY_SUB_A)]);
 }
 
-/// 元の親が生きていて旧パスに居るのに 404 なら、ごみ箱からも消えている（gone）。
+/// If the original parent is alive and at the old path and it is still 404, the item is gone from
+/// the trash too (gone).
 #[test]
 fn restore_404_with_parent_live_is_gone() {
     let (outcome, result) = restore_child(Some("SUB"), true);
@@ -1513,9 +1567,12 @@ fn restore_404_with_parent_live_is_gone() {
     assert_eq!(outcome.gone, vec![PathBuf::from(KEY_SUB_A)]);
 }
 
-/// 元の親が削除の後に移動・改名された（生きているが旧パスに居ない）なら、restore を呼ばずに記録へ
-/// 残す（#2775）。restore はパス宛てで 404 になり、親を元へ戻せば 200 で戻る（実測）。落ちる条件:
-/// 親の id の生死だけを見て restore を呼び、404 を gone にして記録を捨てる実装（Z が二度と効かない）。
+/// If the original parent was moved or renamed after the deletion (alive but not at the old
+/// path), the record is kept without calling restore (#2775). restore is addressed to a path and
+/// gives 404, and if the parent is put back to its original place it is restored with 200
+/// (measured). Fails against: an implementation that looks only at whether the id of the parent
+/// is alive, calls restore, makes the 404 gone, and discards the record (`Z` never works
+/// again).
 #[test]
 fn restore_with_parent_moved_keeps_record() {
     let err = assert_kept(restore_child(None, true));
@@ -1525,9 +1582,10 @@ fn restore_with_parent_moved_keeps_record() {
     );
 }
 
-/// 元の親が移動され、旧パスに同名の別フォルダー `OTHER` が居るなら、その中へ戻さない（#2775）。
-/// 実測では restore は別フォルダーの中へ 200 で戻った。落ちる条件: 親の id の生死だけを見て
-/// restore を呼ぶ実装。
+/// If the original parent was moved and a different folder `OTHER` of the same name is at the old
+/// path, the child is not put back into it (#2775). In the measurement, restore put it back into
+/// the different folder with 200. Fails against: an implementation that looks only at whether the
+/// id of the parent is alive and calls restore.
 #[test]
 fn restore_with_other_folder_at_parent_path_keeps_record() {
     let err = assert_kept(restore_child(Some("OTHER"), true));
@@ -1544,11 +1602,11 @@ fn supports_trash_restore_for_personal_and_business() {
     assert!(create_test_fs(url, OneDriveType::Business).supports_trash_restore());
 }
 
-// ─── 業務用 OneDrive の recycleBin（beta）での Z（#2750）─────────────────────
+// ─── Z through the recycleBin (beta) of Business OneDrive (#2750) ─────────
 
 const BIN_LIST_PATH: &str = "/beta/sites/host.sharepoint.com,SID,WID/recycleBin/items";
 const BIN_RESTORE_PATH: &str = "/beta/sites/host.sharepoint.com,SID,WID/recycleBin/items/restore";
-/// 業務用の削除が返す鍵（`{id}|{親 id}|{item_path}|{site}|{recycleBin id}`）。
+/// The key returned by a Business deletion (`{id}|{parent id}|{item_path}|{site}|{recycleBin id}`).
 const KEY_BIN: &str = "ID1|ROOT|a.txt|host.sharepoint.com,SID,WID|R1";
 const ITEM_LOCATION: &str = "personal/u/Documents";
 
@@ -1560,8 +1618,9 @@ fn bin_list(entries: &[(&str, &str)]) -> String {
     format!(r#"{{"value":[{}]}}"#, values.join(","))
 }
 
-/// recycleBin の一覧を、n 回目（0 始まり）の要求には `body(n)` で答える mock と、要求回数の
-/// カウンタ。前後の一覧を 1 本の mock で区別するために回数で出し分ける。
+/// A mock that answers the n-th (0-based) request for the recycleBin listing with `body(n)`, and
+/// a counter of the number of requests. The listings before and after are told apart with a
+/// single mock by answering differently according to the count.
 fn mock_bin_list_by_call(
     server: &mut Server,
     body: impl Fn(usize) -> String + Send + Sync + 'static,
@@ -1580,7 +1639,7 @@ fn mock_bin_list_by_call(
     (m, calls)
 }
 
-/// 削除前の GET（`sharepointIds` と `webUrl` つき）。
+/// The GET before a deletion (with `sharepointIds` and `webUrl`).
 fn mock_business_item_get(server: &mut Server) -> mockito::Mock {
     server
         .mock("GET", "/me/drive/root:/a.txt")
@@ -1594,8 +1653,9 @@ fn mock_business_item_get(server: &mut Server) -> mockito::Mock {
         .create()
 }
 
-/// 元の親の場所を組む drive の webUrl（`status` が 200 以外なら取得失敗）。a.txt はルート直下
-/// なので場所は `personal/u/Documents`（[`ITEM_LOCATION`]）。
+/// The webUrl of the drive from which the original parent's location is built (if `status` is not
+/// 200, the fetch fails). a.txt is directly under the root, so the location is
+/// `personal/u/Documents` ([`ITEM_LOCATION`]).
 fn mock_business_drive(server: &mut Server, status: usize) -> mockito::Mock {
     server
         .mock("GET", "/me/drive")
@@ -1623,8 +1683,10 @@ fn delete_a(
     fs.delete_items_partial(&[od_path("a.txt")], None, None, None, None)
 }
 
-/// 削除の前後の一覧の差が recycleBin の id になる。落ちる条件: 前後の差を取らず後の一覧の
-/// 先頭（削除前からある X）を拾う実装、鍵の欄順・site の組み方が違う実装。
+/// The difference between the listings before and after the deletion becomes the id of the
+/// recycleBin. Fails against: an implementation that does not take the difference and picks the
+/// first of the later listing (the X that was there before the deletion), or one with a different
+/// field order of the key or a different way of building the site.
 #[test]
 fn business_delete_records_recycle_bin_key() {
     let mut server = Server::new();
@@ -1647,8 +1709,10 @@ fn business_delete_records_recycle_bin_key() {
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
 }
 
-/// 後の一覧に新しい行が無ければ材料なし（前 1 回 + 後 4 回の計 5 回引く）。落ちる条件:
-/// 新しい行が無いのに鍵を作る実装、引き直しをしない実装（実測では載るまで遅れうる）。
+/// If there is no new row in the later listing, there is no material (it is fetched 5 times in
+/// total: 1 before + 4 after). Fails against: an implementation that builds a key although there
+/// is no new row, or one that does not fetch again (in the measurement, it can be delayed until it
+/// is listed).
 #[test]
 fn business_delete_without_new_bin_entry_has_no_material() {
     let mut server = Server::new();
@@ -1664,8 +1728,9 @@ fn business_delete_without_new_bin_entry_has_no_material() {
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 5);
 }
 
-/// 新しい行が 2 件なら、webUrl から組んだ元の親の場所と `deletedFromLocation` が一致する方を
-/// 取る。落ちる条件: 先頭を取る実装、絞り込まず材料なしにする実装。
+/// If there are 2 new rows, the one whose `deletedFromLocation` matches the original parent's
+/// location built from the webUrl is taken. Fails against: an implementation that takes the
+/// first, or one that does not narrow down and gives no material.
 #[test]
 fn business_delete_two_new_entries_narrow_by_location() {
     let mut server = Server::new();
@@ -1686,8 +1751,9 @@ fn business_delete_two_new_entries_narrow_by_location() {
     assert_eq!(outcome.trashed[0].trash, PathBuf::from(KEY_BIN));
 }
 
-/// 新しい 2 件が同じ場所なら 1 件に定まらないので材料なし（削除は成功）。落ちる条件: 曖昧なのに
-/// どちらかを選ぶ実装（別の項目を戻してしまう）。
+/// If the 2 new rows are at the same location, it cannot be narrowed to one, so there is no
+/// material (the deletion succeeds). Fails against: an implementation that picks one of them
+/// although it is ambiguous (it would restore a different item).
 #[test]
 fn business_delete_two_new_entries_same_location_has_no_material() {
     let mut server = Server::new();
@@ -1708,8 +1774,9 @@ fn business_delete_two_new_entries_same_location_has_no_material() {
     assert_eq!(outcome.deleted, vec![od_path("a.txt")]);
 }
 
-/// 前の一覧が失敗しても削除は行い、成功・材料なし。落ちる条件: beta の失敗で削除を止める、
-/// または失敗を握りつぶして鍵を作る実装。
+/// Even if the earlier listing fails, the deletion is performed, with success and no material.
+/// Fails against: an implementation that stops the deletion because of a beta failure, or one
+/// that swallows the failure and builds a key.
 #[test]
 fn business_delete_bin_list_failure_still_deletes() {
     let mut server = Server::new();
@@ -1731,8 +1798,9 @@ fn business_delete_bin_list_failure_still_deletes() {
     assert_eq!(outcome.deleted, vec![od_path("a.txt")]);
 }
 
-/// 一覧の nextLink を辿る。1 ページ目は空で 2 ページ目に X があり、削除後も同じ。落ちる条件:
-/// ページを辿らない実装（前に X を控えそこね、後の一覧で X を新しい行と取り違える）。
+/// The nextLink of the listing is followed. The first page is empty and X is on the second page,
+/// and the same after the deletion. Fails against: an implementation that does not follow the
+/// pages (it fails to note X beforehand and mistakes X for a new row in the later listing).
 #[test]
 fn business_delete_follows_bin_next_link() {
     let mut server = Server::new();
@@ -1754,8 +1822,10 @@ fn business_delete_follows_bin_next_link() {
     assert_eq!(outcome.deleted, vec![od_path("a.txt")]);
 }
 
-/// 新しい行が 1 件でも場所が違えば採らない（共有サイトで他人の同名を鍵にしない）。引き直しても
-/// 現れないので材料なし・一覧は計 5 回。落ちる条件: 場所を見ずに 1 件を採る旧実装。
+/// Even if there is one new row, it is not taken if the location differs (on a shared site
+/// another person's item of the same name is not made the key). It does not appear even after
+/// fetching again, so there is no material and the listing is fetched 5 times in total. Fails
+/// against: the old implementation that takes one row without looking at the location.
 #[test]
 fn business_delete_single_new_entry_at_other_location_has_no_material() {
     let mut server = Server::new();
@@ -1777,8 +1847,10 @@ fn business_delete_single_new_entry_at_other_location_has_no_material() {
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 5);
 }
 
-/// drive の webUrl を取れなければ場所を組めず、材料なし（削除は成功・DELETE は 1 回）。落ちる
-/// 条件: 場所なしで差分だけから鍵を作る実装、drive の失敗で削除を止める実装。
+/// If the webUrl of the drive cannot be obtained, the location cannot be built and there is no
+/// material (the deletion succeeds and DELETE is called once). Fails against: an implementation
+/// that builds a key from the difference alone without a location, or one that stops the
+/// deletion because of the drive failure.
 #[test]
 fn business_delete_drive_web_url_failure_has_no_material() {
     let mut server = Server::new();
@@ -1793,8 +1865,10 @@ fn business_delete_drive_web_url_failure_has_no_material() {
     assert_eq!(outcome.deleted, vec![od_path("a.txt")]);
 }
 
-/// 在否確認は nextLink を辿る。1 ページ目が空で 2 ページ目に R1 があっても在る扱いで restore へ
-/// 進む。落ちる条件: 1 ページ目しか見ず、在る項目を「無い」（gone）と読む実装。
+/// The existence check follows the nextLink. Even if the first page is empty and R1 is on the
+/// second page, it is treated as existing and proceeds to restore. Fails against: an
+/// implementation that looks only at the first page and reads an item that exists as "absent"
+/// (gone).
 #[test]
 fn business_restore_finds_bin_item_on_second_page() {
     let mut server = Server::new();
@@ -1816,7 +1890,7 @@ fn business_restore_finds_bin_item_on_second_page() {
     assert!(outcome.gone.is_empty());
 }
 
-/// bin の項目が `bin_has` のとき（`None` なら空）の一覧 mock。
+/// The listing mock for when the bin item is `bin_has` (empty if `None`).
 fn mock_bin_filter(server: &mut Server, bin_has: Option<&str>) -> mockito::Mock {
     let body = match bin_has {
         Some(id) => bin_list(&[(id, ITEM_LOCATION)]),
@@ -1856,8 +1930,10 @@ fn restore_bin(
     restore_with_origin(&fs, "https://onedrive.live.com/a.txt", KEY_BIN)
 }
 
-/// 元の場所が空き、bin に居て、親も元の場所なら beta の restore を bin の id で 1 回呼ぶ。落ちる
-/// 条件: `items/{id}/restore`（業務用は 400）を呼ぶ実装、driveItem の id を送る実装。
+/// If the original location is free, the item is in the bin, and the parent is at the original
+/// location too, the beta restore is called once with the id of the bin. Fails against: an
+/// implementation that calls `items/{id}/restore` (400 for Business), or one that sends the id of
+/// the driveItem.
 #[test]
 fn business_restore_posts_beta_restore_with_bin_id() {
     let mut server = Server::new();
@@ -1873,8 +1949,8 @@ fn business_restore_posts_beta_restore_with_bin_id() {
     assert!(outcome.gone.is_empty());
 }
 
-/// 元の場所に別の項目がいれば restore を呼ばない。落ちる条件: 衝突確認を省く実装（既存が
-/// 改名される）。
+/// If a different item is at the original location, restore is not called. Fails against: an
+/// implementation that skips the conflict check (the existing item gets renamed).
 #[test]
 fn business_restore_conflict_does_not_call_restore() {
     let mut server = Server::new();
@@ -1886,8 +1962,10 @@ fn business_restore_conflict_does_not_call_restore() {
     assert!(outcome.restored.is_empty() && outcome.gone.is_empty());
 }
 
-/// bin の filter が空ならごみ箱から消えている（gone）。restore は呼ばない（無い id は要求全体の
-/// 400 になる）。落ちる条件: 確認せず restore を呼ぶ実装、空を gone でなくエラーにする実装。
+/// If the filter of the bin is empty, the item is gone from the trash (gone). restore is not
+/// called (an id that does not exist makes the whole request a 400). Fails against: an
+/// implementation that calls restore without checking, or one that makes empty an error instead
+/// of gone.
 #[test]
 fn business_restore_absent_from_bin_is_gone() {
     let mut server = Server::new();
@@ -1903,8 +1981,10 @@ fn business_restore_absent_from_bin_is_gone() {
     assert!(outcome.restored.is_empty());
 }
 
-/// 親のパスに別の項目が居れば restore を呼ばず記録に残す（restore は削除時のパス宛て）。落ちる
-/// 条件: 親の照合を省く実装（別フォルダーの中へ戻る）、gone にして記録を捨てる実装。
+/// If a different item is at the parent's path, restore is not called and the record is kept
+/// (restore is addressed to the path at the time of deletion). Fails against: an implementation
+/// that skips the parent check (the item goes back into a different folder), or one that makes it
+/// gone and discards the record.
 #[test]
 fn business_restore_parent_moved_keeps_record() {
     let mut server = Server::new();
@@ -1931,8 +2011,9 @@ fn business_restore_parent_moved_keeps_record() {
     );
 }
 
-/// 207 の `value[0].error` は項目別の失敗で、エラーにする（gone にも restored にもしない）。落ちる
-/// 条件: 207 を成功と読む実装（戻っていないのに記録が消える）、gone に倒す実装。
+/// The `value[0].error` of a 207 is a per-item failure and becomes an error (neither gone nor
+/// restored). Fails against: an implementation that reads 207 as success (the record vanishes
+/// although nothing was restored), or one that falls to gone.
 #[test]
 fn business_restore_item_error_in_207_is_error_not_gone() {
     let mut server = Server::new();
@@ -1953,7 +2034,8 @@ fn business_restore_item_error_in_207_is_error_not_gone() {
     );
 }
 
-/// 400 はエラー（gone でも成功でもない）。落ちる条件: 400 を成功・gone に読む実装。
+/// A 400 is an error (neither gone nor success). Fails against: an implementation that reads 400
+/// as success or gone.
 #[test]
 fn business_restore_400_is_error() {
     let mut server = Server::new();
@@ -1970,8 +2052,9 @@ fn business_restore_400_is_error() {
     r.assert();
 }
 
-/// 個人用の restore は beta でなく `items/{id}/restore` のまま（#2750 の経路は業務用だけ）。落ちる
-/// 条件: 個人用まで recycleBin の経路へ振る実装。
+/// The restore of Personal stays `items/{id}/restore` rather than beta (the route of #2750 is for
+/// Business only). Fails against: an implementation that sends even Personal down the recycleBin
+/// route.
 #[test]
 fn personal_restore_still_uses_items_restore() {
     let mut server = Server::new();

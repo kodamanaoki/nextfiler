@@ -1,6 +1,6 @@
-//! Microsoft Graph API の URL 組み立てに共通して使うユーティリティ関数群。
-//! OneDrive / SharePoint どちらも Graph API (`graph.microsoft.com`) を使うため、
-//! パーセントエンコードや URL 組み立てロジックをここに集約する。
+//! Utility functions shared by the URL construction for the Microsoft Graph API.
+//! Both OneDrive and SharePoint use the Graph API (`graph.microsoft.com`), so the
+//! percent-encoding and URL construction logic is gathered here.
 
 use crate::domain::error::AppError;
 use serde::Deserialize;
@@ -9,8 +9,8 @@ use std::time::SystemTime;
 #[cfg(test)]
 mod tests;
 
-/// Graph API のコレクション応答（`value` 配列 + `@odata.nextLink` ページング）。
-/// OneDrive / SharePoint 双方が使うため単一定義に集約する。
+/// A Graph API collection response (a `value` array + `@odata.nextLink` paging).
+/// Both OneDrive and SharePoint use it, so it is gathered into a single definition.
 #[derive(Deserialize, Debug)]
 pub(crate) struct GraphResponse<T> {
     pub(crate) value: Vec<T>,
@@ -18,7 +18,7 @@ pub(crate) struct GraphResponse<T> {
     pub(crate) next_link: Option<String>,
 }
 
-/// Graph API の driveItem（一覧・メタデータ取得で使う共通フィールド）。
+/// A Graph API driveItem (the common fields used when listing and fetching metadata).
 #[derive(Deserialize, Debug)]
 pub(crate) struct GraphItem {
     pub(crate) name: String,
@@ -26,68 +26,74 @@ pub(crate) struct GraphItem {
     pub(crate) folder: Option<serde_json::Value>,
     #[serde(rename = "lastModifiedDateTime")]
     pub(crate) last_modified: String,
-    /// 作成日時（#1748）。driveItem の既定プロパティなので、**`$select` を付けない限り
-    /// 一覧・検索・単一取得のどれでも返る**（本 FS はどの経路でも `$select` を使わない）。
+    /// The creation time (#1748). It is a default property of a driveItem, so **it is returned by
+    /// listing, search and single fetch alike unless `$select` is attached** (this FS uses
+    /// `$select` on no route).
     ///
-    /// `Option` にしてあるのは、driveItem を返す応答がすべてこの型で受かるため——
-    /// アップロードや copy の応答のように最小限のフィールドしか返らない経路でも
-    /// デシリアライズを落とさない。返らなければ作成日時列が `----` になるだけで済む。
+    /// It is an `Option` because every response that returns a driveItem is accepted by this
+    /// type — a route that returns only the minimal fields, such as the response of an upload or
+    /// a copy, does not fail deserialization either. If it is not returned, the only effect is
+    /// that the creation-time column shows `----`.
     #[serde(rename = "createdDateTime", default)]
     pub(crate) created: Option<String>,
     #[serde(rename = "webUrl")]
     pub(crate) web_url: Option<String>,
-    /// 親フォルダーの参照（#1301）。
+    /// The reference to the parent folder (#1301).
     ///
-    /// 一覧（`/children`）では親が呼び出し側の文脈で分かっているため要らないが、検索
-    /// （`/search(q=…)`）はドライブ内の任意の深さから項目を返すため、これが無いと結果の
-    /// パスを組み立てられない。**`$select` で明示的に要求しないと返らない**。
+    /// Listing (`/children`) does not need it because the caller knows the parent from its own
+    /// context, but search (`/search(q=…)`) returns items from any depth in the drive, so
+    /// without it the path of a result cannot be built. **It is not returned unless explicitly
+    /// requested with `$select`**.
     #[serde(rename = "parentReference")]
     pub(crate) parent_reference: Option<GraphParentReference>,
 }
 
 impl GraphItem {
-    /// `lastModifiedDateTime` を [`SystemTime`] へ解釈する。解釈できなければ `None`。
+    /// Interprets `lastModifiedDateTime` as a [`SystemTime`]. `None` if it cannot be interpreted.
     pub(crate) fn last_modified_time(&self) -> Option<SystemTime> {
         parse_graph_time(Some(self.last_modified.as_str()))
     }
 
-    /// `createdDateTime` を [`SystemTime`] へ解釈する（#1748）。無いか解釈できなければ `None`。
+    /// Interprets `createdDateTime` as a [`SystemTime`] (#1748). `None` if it is missing or cannot
+    /// be interpreted.
     pub(crate) fn created_time(&self) -> Option<SystemTime> {
         parse_graph_time(self.created.as_deref())
     }
 }
 
-/// Graph が返す ISO 8601 の日時を [`SystemTime`] へ変換する。
+/// Converts an ISO 8601 date and time returned by Graph into a [`SystemTime`].
 ///
-/// 更新日時と作成日時で**同じ 1 つの関数**を通す。片方だけ別の書き方をすると、綴りを
-/// 取り違えても値の形が同じで気付けない（#1748）。
+/// The modification time and the creation time go through **the same single function**. If only
+/// one of them were written differently, a mix-up of the field names would go unnoticed because
+/// the shape of the value is the same (#1748).
 fn parse_graph_time(text: Option<&str>) -> Option<SystemTime> {
     chrono::DateTime::parse_from_rfc3339(text?)
         .ok()
         .map(SystemTime::from)
 }
 
-/// driveItem の `parentReference`（#1301）。
+/// The `parentReference` of a driveItem (#1301).
 #[derive(Deserialize, Debug)]
 pub(crate) struct GraphParentReference {
-    /// `/drive/root:/Docs/Sub` や `/drives/{drive-id}/root:/Docs/Sub` 形式の親パス。
-    /// ドライブルート直下の項目では `/drive/root:` のように `root:` で終わる。
+    /// The parent path in the form `/drive/root:/Docs/Sub` or `/drives/{drive-id}/root:/Docs/Sub`.
+    /// For an item directly under the drive root it ends with `root:`, as in `/drive/root:`.
     ///
-    /// **検索応答では返らないことがある**（実測 2026-08-08: SharePoint は返さない）。
-    /// その場合は [`id`](Self::id) から解決する。
+    /// **It may not be returned in a search response** (measurement 2026-08-08: SharePoint does
+    /// not return it). In that case it is resolved from [`id`](Self::id).
     pub(crate) path: Option<String>,
-    /// 親フォルダーの driveItem id。`path` が無いときの手掛かり。
+    /// The driveItem id of the parent folder. A clue for when `path` is absent.
     pub(crate) id: Option<String>,
 }
 
-/// `parentReference.path` から、ドライブルート起点の item_path を取り出す（#1301）。
+/// Extracts the item_path relative to the drive root from `parentReference.path` (#1301).
 ///
-/// `/drives/{id}/root:/Docs/Sub` → `Docs/Sub`、`/drive/root:` → `""`（ルート直下）。
-/// パスは**パーセントエンコードされて返る**ため、セグメントごとにデコードして
-/// `build_result_path` が期待する生の item_path に戻す。
+/// `/drives/{id}/root:/Docs/Sub` → `Docs/Sub`, `/drive/root:` → `""` (directly under the root).
+/// The path is **returned percent-encoded**, so each segment is decoded to restore the raw
+/// item_path that `build_result_path` expects.
 ///
-/// `root:` を含まない形（`remoteItem` 由来など、このドライブ外の項目）は `None`。呼び出し側は
-/// その項目を捨てる——推測でパスを組み立てると、開けも消せもしない項目が結果に並ぶ。
+/// A form that does not contain `root:` (an item outside this drive, such as one that comes from
+/// a `remoteItem`) gives `None`. The caller discards that item — if a path were built by guesswork,
+/// items that can neither be opened nor deleted would line up in the results.
 pub(crate) fn item_path_from_parent_reference(parent_path: &str) -> Option<String> {
     let rest = parent_path.split_once("root:")?.1;
     let trimmed = rest.trim_start_matches('/');
@@ -105,7 +111,7 @@ pub(crate) fn item_path_from_parent_reference(parent_path: &str) -> Option<Strin
     )
 }
 
-/// 非同期 copy 等の進捗モニター応答。
+/// The progress monitor response of an asynchronous copy and the like.
 #[derive(Deserialize, Debug)]
 pub(crate) struct GraphMonitorResponse {
     #[serde(rename = "percentageComplete")]
@@ -114,9 +120,9 @@ pub(crate) struct GraphMonitorResponse {
     pub(crate) error: Option<serde_json::Value>,
 }
 
-/// Graph API URL の `/drives/{id}/root:/{path}` 等で使う item_path を
-/// パーセントエンコードする。パスセグメントを `/` で分割し、各セグメントを
-/// 個別にエンコードしてから `/` で再結合する。
+/// Percent-encodes an item_path used in a Graph API URL such as `/drives/{id}/root:/{path}`.
+/// The path is split into segments at `/`, each segment is encoded individually, and the
+/// segments are joined again with `/`.
 pub fn encode_item_path_for_api(item_path: &str) -> String {
     item_path
         .split('/')
@@ -125,15 +131,16 @@ pub fn encode_item_path_for_api(item_path: &str) -> String {
         .join("/")
 }
 
-/// Graph API レスポンスのステータスを確認し、エラーの場合はエラーを返す。
+/// Checks the status of a Graph API response and returns an error if it is one.
 ///
-/// 成功時は元のレスポンスをそのまま返す（後続の `.json()` やヘッダ参照が可能）。
-/// エラー時はレスポンスボディを読んで `make_err("{context}: {body}")` を返す。
+/// On success it returns the original response as is (so a following `.json()` or header lookup
+/// is possible). On an error it reads the response body and returns
+/// `make_err("{context}: {body}")`.
 ///
-/// # 引数
-/// - `response`: `reqwest::Client` が返した HTTP レスポンス
-/// - `context`: エラーメッセージの前置詞（例: `"Graph API error"`, `"Failed to copy item"`）
-/// - `make_err`: `AppError::OneDriveError` や `AppError::SharePointError` など
+/// # Arguments
+/// - `response`: the HTTP response returned by `reqwest::Client`
+/// - `context`: the prefix of the error message (e.g. `"Graph API error"`, `"Failed to copy item"`)
+/// - `make_err`: `AppError::OneDriveError`, `AppError::SharePointError`, etc.
 pub async fn check_graph_response<F>(
     response: reqwest::Response,
     context: &str,
@@ -152,9 +159,9 @@ where
     Ok(response)
 }
 
-/// `url_prefix` と `item_path`（デコード済み）から VirtualPath URL を組み立てる。
-/// パスセグメントをパーセントエンコードして RFC 3986 準拠の URL を返す。
-/// 空セグメントはスキップする。
+/// Builds a VirtualPath URL from `url_prefix` and `item_path` (already decoded).
+/// The path segments are percent-encoded and an RFC 3986-compliant URL is returned.
+/// Empty segments are skipped.
 pub fn build_graph_url(url_prefix: &str, item_path: &str) -> String {
     if item_path.is_empty() {
         url_prefix.to_string()
