@@ -1199,7 +1199,7 @@ fn test_duplicate_item_omits_conflict_behavior() {
 /// follows the monitor URL to completion and returns `Ok`.
 ///
 /// A Graph copy is carried out on the server side, and all that can be cut off from here after
-/// the 202 is the monitoring. If `OperationCanceled` were returned because of the flag, the copy
+/// the 202 is the monitoring. If `OperationCancelled` were returned because of the flag, the copy
 /// that is progressing on the server would be recorded as "canceled", and the destination that
 /// shows up late would not be listed in the results of `DuplicateJob` and could not be undone
 /// (review P2 of PR#2067). An implementation that passes the flag to `copy_item_async` makes

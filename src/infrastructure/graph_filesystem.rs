@@ -2722,7 +2722,7 @@ impl<P: GraphProvider> WritableFileSystem for GraphFileSystem<P> {
         // **The flag is not passed** (#2066 PR review). A Graph copy is carried out on the server
         // side by a single POST for the whole folder, and all that can be watched from here after
         // the 202 is the monitoring of the monitor URL. If the monitoring were cut off by the
-        // flag, the copy would keep progressing on the server even after `OperationCanceled` is
+        // flag, the copy would keep progressing on the server even after `OperationCancelled` is
         // returned, and the destination would show up late without being listed in the results
         // of `DuplicateJob` (so it could not be undone). Do not say "canceled" about something
         // that cannot be stopped — cancellation takes effect only between items (the loop of
