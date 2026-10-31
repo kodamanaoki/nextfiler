@@ -180,7 +180,9 @@ anonymous access):
 
 - **Endpoint** — the host name of the service. You can paste the whole endpoint URL from the
   service's console: the `https://` and anything after the host name are dropped, and a `:port` is
-  taken into the port.
+  taken into the port. The `http://` or `https://` you paste does not change "Use HTTPS
+  (recommended)": for a server without HTTPS (often MinIO), turn the box off yourself, or the
+  connection fails with a connection error.
 - **Port** — 443 with "Use HTTPS (recommended)", or 80 without it, if left empty.
 - **Region** — `us-east-1` if left empty.
 - **Bucket / path** — where to start. Leave it empty to start from the list of buckets.
@@ -194,7 +196,7 @@ anonymous access):
 | MinIO or your own server | its host name and port | as the server requires; for a server without HTTPS, turn off "Use HTTPS (recommended)" |
 
 On Amazon S3 the region must be the one the bucket is in: with a wrong region every operation
-fails, with an authentication error that tells you to check the region.
+fails, and connecting shows an error that tells you to check the region.
 
 You can also type an address such as `s3://AKIAEXAMPLE@s3.ap-northeast-1.amazonaws.com/my-bucket`
 (or `s3http://` for plain HTTP) in the address bar. **`s3://` is the HTTPS one**, the other way
@@ -222,7 +224,9 @@ address to choose one (with only one registered, it can be left out).
   send it back from NextFiler, use *Edit* (`E`).
 - A file and a folder with the same name (an object `foo` and objects under `foo/`) are both shown,
   but copying, moving and deleting them is refused.
-- A cancelled upload leaves nothing behind and does not damage a file that was already there.
+- When an upload is cancelled, the file that was being sent is not left half-written, and a file of
+  the same name that was already there is not damaged. Files that had finished before the cancel
+  stay.
 
 ### Seafile
 
