@@ -109,8 +109,6 @@ in.
   Undo, as for SFTP.
 - Creating a new file replaces a file of the same name if one appears at the same moment, so
   creating checksum files and converting text files are not available on FTP.
-- Over FTPS, creating a new empty file or copying a file of 0 bytes fails with an error after about
-  30 seconds (the empty file is created on the server anyway).
 - Only the modified time can be changed, and only on servers that support it (vsftpd, for example,
   does not). The server reports times in its own time zone without saying which, and NextFiler
   reads them as UTC, so on a server that does not run in UTC the times are off by the server's

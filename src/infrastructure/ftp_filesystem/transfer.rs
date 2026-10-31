@@ -46,6 +46,25 @@ fn discard<T: TlsStream>(data: Option<TransferStream<T>>, lease: &mut SessionLea
     lease.poison();
 }
 
+/// アップロードのデータ接続を閉じ、完了応答（226）を読む。0 バイトでも待ちが入らない（#2901）。
+///
+/// suppaftp 12.2.1 の `TransferStream::finish` は、TLS のデータ接続を閉じる前に受信の残り
+/// （TLS 1.3 の session ticket）を読み捨てる drain を、**`write` が 1 度でも呼ばれたときだけ**行う。
+/// 1 バイトも書かないと drain が飛び、drop の `flush` で済んだハンドシェイクの受信の残りを
+/// 抱えたまま閉じるので OS が RST を送る。pyftpdlib はこの RST で SSL の shutdown を空回りさせて
+/// 226 を返さず、クライアントは `op_timeout`（既定 30 秒）まで止まる（実測 2026-10-31）。
+///
+/// 空の `write` を先に 1 回呼ぶと、rustls の `Stream::write` がハンドシェイクを完了させ、
+/// `TransferStream` も drain の経路に乗る。書き込み済みでも平文でも害は無い（0 バイトを送るだけ）。
+/// その失敗は記録だけして `finish` の結果を成否とする——ここで返すと `finish` を経ずに drop され、
+/// drop が同じ応答待ちをするため。
+pub(crate) fn finish_upload<T: TlsStream>(mut data: TransferStream<T>) -> suppaftp::FtpResult<()> {
+    if let Err(e) = data.write(&[]) {
+        log::debug!("FTP upload: empty write before finish failed: {e}");
+    }
+    data.finish()
+}
+
 /// FTP ファイルのダウンロード用リーダー。
 ///
 /// `data`（データ接続）を読み切る（EOF）と `finish` で制御応答を読み、健全なら
@@ -176,8 +195,7 @@ impl<T: TlsStream> FtpWriter<T> {
         let Some(data) = self.data.take() else {
             return Ok(());
         };
-        let result = data.finish();
-        match result {
+        match finish_upload(data) {
             Ok(()) => Ok(()),
             Err(e) => {
                 self.lease.poison();
@@ -390,5 +408,212 @@ mod tests {
             elapsed < ABORT_BUDGET,
             "アップロードの中断に {elapsed:?} かかった（完了応答を待っている）"
         );
+    }
+
+    /// FTPS モック専用の自己署名証明書（P-256・127.0.0.1・2126 年まで）。テスト以外では使わない。
+    const TEST_CERT_PEM: &str = "-----BEGIN CERTIFICATE-----
+MIIBPzCB5aADAgECAhQMkdIeZwGz2m43Bdvt/Mcc6/QDYzAKBggqhkjOPQQDAjAU
+MRIwEAYDVQQDDAkxMjcuMC4wLjEwIBcNMjYwMTAxMDAwMDAwWhgPMjEyNjAxMDEw
+MDAwMDBaMBQxEjAQBgNVBAMMCTEyNy4wLjAuMTBZMBMGByqGSM49AgEGCCqGSM49
+AwEHA0IABF/Anbg/TXc6grzcy2ghsidis/0eGfVK31wYbplXlcO2G27aAX+3ivQV
+YP9CIggdo1qbmyVBQlJn2A3kYZwMU4+jEzARMA8GA1UdEQQIMAaHBH8AAAEwCgYI
+KoZIzj0EAwIDSQAwRgIhAIoaBSE0g30cDCRjnvXd5SaTbaFfV3RIKXFp6r/zJuPm
+AiEAryfGm+aS3EMgfssrVBldo3m71Fl/Rl5Zilda+uyMnjg=
+-----END CERTIFICATE-----
+";
+    const TEST_KEY_PEM: &str = "-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg5B50WojZ4l+x9FQQ
+fGdnN9OXLetFjIVmjWmR75mXZfyhRANCAARfwJ24P013OoK83MtoIbInYrP9Hhn1
+St9cGG6ZV5XDthtu2gF/t4r0FWD/QiIIHaNam5slQUJSZ9gN5GGcDFOP
+-----END PRIVATE KEY-----
+";
+
+    /// 受信を始める前に待つ時間。この間に session ticket がクライアントへ届く。
+    const TICKET_GRACE: Duration = Duration::from_millis(200);
+
+    fn tls_server_config() -> Arc<rustls::ServerConfig> {
+        use rustls::pki_types::pem::PemObject;
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+        let cert = CertificateDer::from_pem_slice(TEST_CERT_PEM.as_bytes()).unwrap();
+        let key = PrivateKeyDer::from_pem_slice(TEST_KEY_PEM.as_bytes()).unwrap();
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert], key)
+        .unwrap();
+        Arc::new(config)
+    }
+
+    /// TLS のデータ接続の閉じ方で完了応答を変える FTPS サーバー（explicit TLS、1 接続・STOR 1 回）。
+    ///
+    /// データ接続ではハンドシェイクを済ませると rustls が TLS 1.3 の session ticket を送る。
+    /// [`TICKET_GRACE`] だけ待ってから受信し、close_notify で閉じられたときだけ 226、
+    /// RST・close_notify の無い EOF なら 426 を返す。ticket を読まずに閉じたクライアントには
+    /// OS が RST を返すので、drain をせずに閉じた 0 バイトのアップロードは 426 で失敗する（#2901。
+    /// pyftpdlib は同じ RST で 226 を返さなくなり 30 秒の待ちになる——モックは待たずに失敗させる）。
+    /// 戻り値の受信側には、受け取った本文のバイト数が届く。
+    fn ftps_server() -> (u16, mpsc::Receiver<usize>, std::thread::JoinHandle<()>) {
+        let control = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = control.local_addr().unwrap().port();
+        let (stored_tx, stored_rx) = mpsc::channel::<usize>();
+        let config = tls_server_config();
+        let handle = std::thread::spawn(move || {
+            let (mut socket, _) = control.accept().unwrap();
+            socket.write_all(b"220 ready\r\n").unwrap();
+            // AUTH TLS までは平文。1 行ずつ読む（TLS の ClientHello を先読みしないよう 1 バイトずつ）。
+            let mut line = Vec::new();
+            let mut byte = [0u8; 1];
+            while !line.ends_with(b"\r\n") {
+                socket.read_exact(&mut byte).unwrap();
+                line.push(byte[0]);
+            }
+            assert!(line.starts_with(b"AUTH TLS"), "前提: 最初の命令は AUTH TLS");
+            socket.write_all(b"234 AUTH TLS ok\r\n").unwrap();
+            let conn = rustls::ServerConnection::new(config.clone()).unwrap();
+            let mut control = BufReader::new(rustls::StreamOwned::new(conn, socket));
+            let mut data_listener: Option<TcpListener> = None;
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if control.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let verb = line
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_uppercase();
+                let reply = match verb.as_str() {
+                    "USER" => "331 password\r\n".to_string(),
+                    "PASS" => "230 logged in\r\n".to_string(),
+                    "EPSV" => {
+                        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                        let dport = listener.local_addr().unwrap().port();
+                        data_listener = Some(listener);
+                        format!("229 Entering Extended Passive Mode (|||{dport}|)\r\n")
+                    }
+                    "STOR" => {
+                        control
+                            .get_mut()
+                            .write_all(b"150 opening data connection\r\n")
+                            .unwrap();
+                        let (socket, _) = data_listener.take().unwrap().accept().unwrap();
+                        let conn = rustls::ServerConnection::new(config.clone()).unwrap();
+                        let mut data = rustls::StreamOwned::new(conn, socket);
+                        let mut body = Vec::new();
+                        let clean = (|| -> io::Result<()> {
+                            while data.conn.is_handshaking() {
+                                data.conn.complete_io(&mut data.sock)?;
+                            }
+                            // 送り残しの ticket を出し切ってから、クライアントが閉じるのを待つ。
+                            data.conn.complete_io(&mut data.sock)?;
+                            std::thread::sleep(TICKET_GRACE);
+                            data.read_to_end(&mut body).map(|_| ())
+                        })()
+                        .is_ok();
+                        let _ = stored_tx.send(body.len());
+                        drop(data);
+                        if clean {
+                            "226 transfer complete\r\n".to_string()
+                        } else {
+                            "426 connection closed; transfer aborted\r\n".to_string()
+                        }
+                    }
+                    "QUIT" => {
+                        let _ = control.get_mut().write_all(b"221 bye\r\n");
+                        break;
+                    }
+                    _ => "200 ok\r\n".to_string(),
+                };
+                control.get_mut().write_all(reply.as_bytes()).unwrap();
+            }
+        });
+        (port, stored_rx, handle)
+    }
+
+    fn connect_ftps(port: u16) -> SessionLease<FtpSession> {
+        let dir = tempfile::tempdir().unwrap();
+        let trusted = Arc::new(TrustedCertsStore::with_path(dir.path().join("certs.json")));
+        let credential = Credential::UsernamePassword {
+            username: "tester".to_string(),
+            domain: None,
+            password: "secret".to_string(),
+        };
+        // 証明書の検証は TOFU の領分でこのテストの対象ではないので、CaptureOnly で受理する。
+        let (session, _) = establish(
+            "127.0.0.1",
+            port,
+            "tester",
+            Some(&credential),
+            true,
+            trusted,
+            Duration::from_secs(5),
+            OP_TIMEOUT,
+            CertMode::CaptureOnly,
+            true,
+        )
+        .expect("FTPS のモックへ接続できる");
+        SessionLease::detached(session)
+    }
+
+    /// 1 バイトも書かずに確定した FTPS のアップロードが成功する（#2901）。
+    ///
+    /// [`finish_upload`] の空の `write` が無いと、drain をせずに閉じたデータ接続へモックが
+    /// 426 を返してこのテストが落ちる（実サーバーの pyftpdlib では 30 秒止まる）。
+    #[test]
+    fn empty_ftps_upload_finishes_cleanly() {
+        let (port, stored, server) = ftps_server();
+        let lease = connect_ftps(port);
+        let data = lease
+            .get()
+            .with(|ftp| ftp.put_with_stream("empty.bin"))
+            .expect("STOR が 150 で始まる");
+        let mut writer = FtpWriter::new(data, lease, None, None);
+        let result = writer.flush();
+        drop(writer);
+        server.join().unwrap();
+        result.expect("0 バイトのアップロードは close_notify で閉じて 226 で確定する");
+        assert_eq!(stored.recv().unwrap(), 0);
+    }
+
+    /// FTPS の `create_file`（空の STOR）が成功する（#2901）。`put_file` へ戻すと落ちる。
+    #[test]
+    fn create_file_over_ftps_finishes_cleanly() {
+        use crate::domain::connection_provider::ConnectionProvider;
+        use crate::infrastructure::ftp_filesystem::provider::FtpProvider;
+        let (port, stored, server) = ftps_server();
+        let lease = connect_ftps(port);
+        let dir = tempfile::tempdir().unwrap();
+        let provider = FtpProvider::new(
+            Arc::new(TrustedCertsStore::with_path(dir.path().join("certs.json"))),
+            Duration::from_secs(5),
+            OP_TIMEOUT,
+        );
+        let result = provider.create_file(lease.get(), std::path::Path::new("/"), "new.txt");
+        drop(lease);
+        server.join().unwrap();
+        result.expect("空ファイルの作成は close_notify で閉じて 226 で確定する");
+        assert_eq!(stored.recv().unwrap(), 0);
+    }
+
+    /// 書き込んだアップロードは従来どおり確定する（[`finish_upload`] の空の `write` が本文を壊さない）。
+    #[test]
+    fn non_empty_ftps_upload_still_finishes_cleanly() {
+        let (port, stored, server) = ftps_server();
+        let lease = connect_ftps(port);
+        let data = lease
+            .get()
+            .with(|ftp| ftp.put_with_stream("data.bin"))
+            .expect("STOR が 150 で始まる");
+        let mut writer = FtpWriter::new(data, lease, None, None);
+        writer.write_all(b"hello").unwrap();
+        let result = writer.flush();
+        drop(writer);
+        server.join().unwrap();
+        result.expect("書き込んだアップロードは 226 で確定する");
+        assert_eq!(stored.recv().unwrap(), 5);
     }
 }

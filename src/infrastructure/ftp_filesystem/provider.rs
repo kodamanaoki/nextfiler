@@ -25,7 +25,7 @@ use crate::infrastructure::fs_boundary::debug_assert_server_path;
 use crate::infrastructure::ftp_filesystem::session::{
     FtpSession, establish, map_ftp_error, probe_cert,
 };
-use crate::infrastructure::ftp_filesystem::transfer::{FtpReader, FtpWriter};
+use crate::infrastructure::ftp_filesystem::transfer::{FtpReader, FtpWriter, finish_upload};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -280,11 +280,9 @@ impl ConnectionProvider for FtpProvider {
     ) -> Result<PathBuf, AppError> {
         let full = join_remote(&to_remote_path(parent), base_name);
         // FTP に touch は無いため、空バイト列を STOR して空ファイルを作る（既存なら切り詰め）。
+        // `put_file` は空のリーダーだと 1 度も書かず、FTPS で完了応答を 30 秒待つ（#2901）。
         session
-            .with(|ftp| {
-                let mut empty: &[u8] = &[];
-                ftp.put_file(&full, &mut empty)
-            })
+            .with(|ftp| ftp.put_with_stream(&full).and_then(finish_upload))
             .map_err(map_ftp_error)?;
         Ok(PathBuf::from(full))
     }
