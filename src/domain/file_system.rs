@@ -1397,6 +1397,14 @@ pub trait FileSystem: Send + Sync {
         None
     }
 
+    /// The Mark of the Web zone to put on a temporary copy of `path` fetched locally to be opened by
+    /// association (#2896). `None` puts no mark. The default is Internet (the origin of a remote
+    /// cannot be trusted). **Do not list FS names here** (the same convention as the doc of
+    /// [`timestamp_change_support`](Self::timestamp_change_support)).
+    fn fetched_copy_zone(&self, _path: &Path) -> Option<crate::domain::zone_identifier::ZoneId> {
+        Some(crate::domain::zone_identifier::ZoneId::Internet)
+    }
+
     /// Get as compressible file system if supported
     fn as_compressible(&self) -> Option<&dyn CompressibleFileSystem> {
         None

@@ -1418,6 +1418,11 @@ impl FileSystem for SearchFileSystem {
         self.base_fs.as_writable()
     }
 
+    /// 取得コピーのゾーンも基底 FS の答えに従う（#2896）。
+    fn fetched_copy_zone(&self, path: &Path) -> Option<crate::domain::zone_identifier::ZoneId> {
+        self.base_fs.fetched_copy_zone(path)
+    }
+
     fn as_shell_actionable(&self) -> Option<&dyn ShellActionFileSystem> {
         self.base_fs.as_shell_actionable()
     }
@@ -1950,6 +1955,28 @@ mod tests {
     use crate::infrastructure::local_filesystem::LocalFileSystem;
     use crate::tests::mocks::file_system_mock::{CallLog, MockFileSystem};
     use std::fs;
+
+    /// 取得コピーのゾーンは基底 FS の答えに従う（#2896）。
+    #[test]
+    fn fetched_copy_zone_delegates_to_the_base_fs() {
+        use crate::domain::zone_identifier::ZoneId;
+
+        let search = |base: MockFileSystem| {
+            SearchFileSystem::new(
+                Arc::new(base),
+                VirtualPath::Physical(PathBuf::from("/base")),
+                SearchQuery::new("a"),
+            )
+        };
+        let none = search(MockFileSystem::new(vec![]).with_fetched_copy_zone(None));
+        assert_eq!(none.fetched_copy_zone(Path::new("/base/a.txt")), None);
+        let trusted =
+            search(MockFileSystem::new(vec![]).with_fetched_copy_zone(Some(ZoneId::Trusted)));
+        assert_eq!(
+            trusted.fetched_copy_zone(Path::new("/base/a.txt")),
+            Some(ZoneId::Trusted)
+        );
+    }
 
     /// 名前の部分一致だけで検索する FS。
     fn make_search_fs(base: &Path, term: &str) -> SearchFileSystem {

@@ -220,6 +220,11 @@ impl FileSystem for LocalFileSystem {
         Some(self)
     }
 
+    fn fetched_copy_zone(&self, path: &Path) -> Option<crate::domain::zone_identifier::ZoneId> {
+        // コピーが元の ADS を持つのと同じく、ファイル自身のマークをそのまま引き継ぐ（#2896）。
+        crate::infrastructure::zone_identifier::read(path)
+    }
+
     fn as_compressible(&self) -> Option<&dyn CompressibleFileSystem> {
         Some(self)
     }

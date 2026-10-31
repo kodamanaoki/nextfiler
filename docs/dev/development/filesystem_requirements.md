@@ -253,7 +253,11 @@ peeled off completely by `is_same_filesystem`. Forgetting it fails `tests/filesy
 `FileExecuteController::open_file_item` evaluates them against the active pane's FS in the order
 shell capability → Web URL capability. An FS where both are `None` has its file fetched with `open_read` into a
 temporary copy and opened from there (#2880, `RemoteOpenController`; the copy is read-only and
-writing back is *Edit*), so implementing `open_read` is enough to be openable. An FS that the OS
+writing back is *Edit*), so implementing `open_read` is enough to be openable. The copy is marked
+with the Mark of the Web zone that `fetched_copy_zone()` answers (#2896): the default is the
+Internet zone, which is right for any remote origin; override it only when the origin has a mark
+of its own to carry over (the archive FS answers with the mark of its physical archive, the local FS
+with the file's own), and a wrapper FS delegates it to its base. An FS that the OS
 shell cannot open directly and that wants the browser / Office to open it (clouds) implements
 `as_web_openable()`; without it the file is fetched and opened instead.
 `ExternalOpenUnavailable` is shown only when the URL cannot be prepared or the source FS of the row cannot be resolved.

@@ -282,7 +282,7 @@ src/
 │   ├── diff_temp.rs               # Temporary storage for remote files handed to the diff tool (#1382)
 │   ├── elevation_trust.rs         # DACL check of whether a path may be launched as administrator (#1360)
 │   ├── authenticode.rs            # Verifying Authenticode signatures (`WinVerifyTrust`, #1240)
-│   ├── zone_identifier.rs         # Reading and deleting `Zone.Identifier` (Mark of the Web, #1373)
+│   ├── zone_identifier.rs         # Reading, writing and deleting `Zone.Identifier` (Mark of the Web, #1373, #2896)
 │   ├── restart_manager.rs         # Querying the processes that hold a file (Restart Manager, #1348)
 │   ├── power.rs                   # Power operations (sleep / hibernate / shutdown, #1460)
 │   ├── startup_registration.rs    # Automatic start at sign-in (startup registration, #1441)
@@ -766,7 +766,7 @@ For the details of the lanes, the list of `FileJob`s, and the condition for show
 | `process_launch.rs` / `external_app_launch.rs` / `explorer_launch.rs` / `user_command_launch.rs` | The common part of launching external processes (a direct `CreateProcessW` call), and the launches that ride on it—registered external apps (viewer #855, editor #1490), Explorer (#1360), and user-defined external commands (#867) |
 | `process_exit_wait.rs`                      | Waits on another thread for a launched external process to exit and notifies (to close a remote edit session, #1458) |
 | `diff_tool.rs` / `diff_temp.rs`             | Detecting and launching the external diff tool (WinMerge is the default candidate) (#1382), and the temporary storage for remote files fetched to hand to it |
-| `elevation_trust.rs` / `authenticode.rs` / `zone_identifier.rs` | The DACL check of whether a path may be launched as administrator (#1360), verifying Authenticode signatures (`WinVerifyTrust`, #1240), and reading and deleting `Zone.Identifier` (Mark of the Web) (#1373) |
+| `elevation_trust.rs` / `authenticode.rs` / `zone_identifier.rs` | The DACL check of whether a path may be launched as administrator (#1360), verifying Authenticode signatures (`WinVerifyTrust`, #1240), and reading, writing and deleting `Zone.Identifier` (Mark of the Web) (#1373; writing marks the copies fetched for opening, #2896) |
 | `restart_manager.rs` / `power.rs` / `startup_registration.rs` | Querying the processes that hold a file (Restart Manager, #1348), power operations (sleep / hibernate / shutdown, #1460), and automatic start at sign-in (`Run` under HKCU, #1441) |
 | `keyboard_layout.rs` / `wic_image.rs`       | Determining the installed keyboard layout (once at first launch, #1529), and the shared image decoding through WIC (full-size preview #795, thumbnails of images in archives #1445) |
 | `image_rotate.rs` / `replace_file.rs`       | Rotating the image file itself (#2016. JPEG is rotated as DCT coefficients with `BitmapTransform`, and dimensions that cannot be rotated losslessly are returned untouched. PNG/BMP use `IWICBitmapFlipRotator`. EXIF is carried over, the embedded thumbnail is removed, and the pixel dimensions are swapped), and the common handling that atomically replaces an existing file with the contents of a temporary file via `ReplaceFileW` (on failure it restores from the backup name. Shared with `zip_edit`) |

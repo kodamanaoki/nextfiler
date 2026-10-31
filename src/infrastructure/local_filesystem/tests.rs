@@ -4094,3 +4094,22 @@ fn item_location_matches_resolver_identity() {
         );
     }
 }
+
+/// 取得コピーのゾーンはファイル自身のマークをそのまま返す（#2896）。
+#[test]
+fn fetched_copy_zone_reads_the_file_itself() {
+    use crate::domain::zone_identifier::ZoneId;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.txt");
+    std::fs::write(&path, b"x").unwrap();
+    let fs = LocalFileSystem::new();
+    assert_eq!(fs.fetched_copy_zone(&path), None);
+
+    std::fs::write(
+        format!("{}:Zone.Identifier", path.display()),
+        "[ZoneTransfer]\r\nZoneId=3\r\n",
+    )
+    .unwrap();
+    assert_eq!(fs.fetched_copy_zone(&path), Some(ZoneId::Internet));
+}

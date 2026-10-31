@@ -58,6 +58,21 @@ impl ZoneId {
         }
     }
 
+    /// The `ZoneId=<n>` number written to the stream (`URLZONE_*`, `LocalMachine` = 0 ..
+    /// `Restricted` = 4). The inverse of [`ZoneId::from_id`].
+    ///
+    /// [`ZoneId::Unknown`] (an origin that cannot be told) is written as 3, the same as
+    /// [`ZoneId::Internet`]: an unknown origin is treated as untrusted (#2896).
+    pub fn id(self) -> u32 {
+        match self {
+            ZoneId::LocalMachine => 0,
+            ZoneId::Intranet => 1,
+            ZoneId::Trusted => 2,
+            ZoneId::Internet | ZoneId::Unknown => 3,
+            ZoneId::Restricted => 4,
+        }
+    }
+
     /// Reads `ZoneId=<n>` from the body of the `Zone.Identifier` stream (INI format).
     ///
     /// Case is ignored, and whitespace around the `=` and at the start of a line is allowed. Both
@@ -138,6 +153,20 @@ mod tests {
         assert_eq!(ZoneId::from_id(4), ZoneId::Restricted);
         assert_eq!(ZoneId::from_id(5), ZoneId::Unknown);
         assert_eq!(ZoneId::from_id(u32::MAX), ZoneId::Unknown);
+    }
+
+    #[test]
+    fn id_round_trips_with_from_id_and_unknown_is_internet() {
+        for zone in ZoneId::ALL
+            .iter()
+            .copied()
+            .filter(|z| *z != ZoneId::Unknown)
+        {
+            assert_eq!(ZoneId::from_id(zone.id()), zone);
+        }
+        assert_eq!(ZoneId::LocalMachine.id(), 0);
+        assert_eq!(ZoneId::Restricted.id(), 4);
+        assert_eq!(ZoneId::Unknown.id(), 3);
     }
 
     #[test]
