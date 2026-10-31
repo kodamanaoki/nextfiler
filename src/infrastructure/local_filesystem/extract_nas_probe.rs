@@ -1,28 +1,34 @@
-//! 展開先が NAS のときの書き出しを実際に測るライブ検証（#2081。`#[ignore]`・CI 非対象）。
+//! A live check that actually measures the output when the extraction destination is a NAS
+//! (#2081; `#[ignore]`, not run in CI).
 //!
-//! # なぜ残すのか
+//! # Why it is kept
 //!
-//! `extract_output.rs` の再開規則は「NO_BUFFERING で開いた `write` の `Ok` はサーバーの ack」
-//! という **SMB リダイレクタの挙動に乗った規約**で、単体テストはモックでその規約を前提に
-//! している。規約そのものが成り立っているか（＝一過性のネットワークエラーが出ても展開が完走し、
-//! 出力がバイト一致するか）は、瞬断を起こす実機の NAS でしか測れない。#2074 の時点で
-//! `L:`→`L:` は 2/6 だった（`shell_action_delete_probe` / `transfer_outcome_probe` と同じ構え）。
+//! The resume rule of `extract_output.rs` is a **convention that rides on the behavior of the SMB
+//! redirector**: "the `Ok` of a `write` on a file opened with NO_BUFFERING is the server's ack".
+//! The unit tests assume that convention through mocks. Whether the convention itself holds (i.e.
+//! whether extraction completes and the output is byte-identical even when a transient network
+//! error occurs) can be measured only on a real NAS that causes momentary drops. At the time of
+//! #2074, `L:`→`L:` was 2/6 (the same stance as `shell_action_delete_probe` /
+//! `transfer_outcome_probe`).
 //!
-//! # 測っていること
+//! # What it measures
 //!
-//! 1. 40 × 1 MiB（格納）の zip を NAS 上に作り、同じ NAS 上へ N 回展開して**成功数**
-//! 2. 展開された 40 件の **SHA-256 が元データと一致**すること（再開が穴・重複を作っていない）
-//! 3. 失敗した run で**書きかけが残っていない**こと
-//! 4. 書き出し側の再開ログ（`extract_output` の `warn`）の件数と、1 run の所要時間
+//! 1. Create a zip of 40 × 1 MiB (stored) on the NAS, extract it N times onto the same NAS, and
+//!    count the **successes**
+//! 2. The **SHA-256 of the 40 extracted files matches the original data** (resuming created no
+//!    holes or duplicates)
+//! 3. **No half-written output is left** by a failed run
+//! 4. The number of resume logs on the output side (the `warn` of `extract_output`) and the time
+//!    of one run
 //!
-//! 実行（`NF_NAS_PROBE_DIR` は NAS 上の作業ディレクトリ。無ければ何もせず終わる）:
+//! To run it (`NF_NAS_PROBE_DIR` is a working directory on the NAS; without it nothing happens):
 //!
 //! ```text
 //! $env:NF_NAS_PROBE_DIR = 'L:\nf2081_probe'
 //! cargo test --lib extract_nas_probe -- --ignored --nocapture --test-threads=1
 //! ```
 //!
-//! 回数は `NF_NAS_PROBE_RUNS`（既定 6）。
+//! The number of runs is `NF_NAS_PROBE_RUNS` (default 6).
 
 use crate::infrastructure::code_page::CP_UTF8;
 use crate::infrastructure::local_filesystem::archive::extract_items;
@@ -38,7 +44,7 @@ use zip::write::SimpleFileOptions;
 const FILES: usize = 40;
 const FILE_LEN: usize = 1024 * 1024;
 
-/// `extract_output` / `archive` の `warn` を数える（再開が実際に起きた run を見分ける）。
+/// Counts the `warn` of `extract_output` / `archive` (to tell which runs actually resumed).
 struct CountingLogger {
     resumes: AtomicUsize,
     lines: Mutex<Vec<String>>,
@@ -54,7 +60,7 @@ impl log::Log for CountingLogger {
             return;
         }
         let text = format!("{}", record.args());
-        if text.contains("一過性のネットワークエラー") {
+        if text.contains("transient network error") {
             self.resumes.fetch_add(1, Ordering::Relaxed);
         }
         self.lines.lock().unwrap().push(text);
@@ -84,24 +90,32 @@ fn sha256(data: &[u8]) -> [u8; 32] {
     Sha256::digest(data).into()
 }
 
-/// 検証のための読み戻し。NAS の瞬断は検証読みにも掛かる（実際に `fs::read` が 59 で落ちた）
-/// ので、被テストと同じ規則で 3 回までやり直す——検証器の失敗を被テストの失敗に数えない。
+/// A read-back for verification. A momentary NAS drop also hits the verification read (`fs::read`
+/// actually failed with 59), so it is retried up to 3 times by the same rule as the code under
+/// test — a failure of the verifier is not counted as a failure of the code under test.
 fn read_with_retry(path: &Path) -> Vec<u8> {
     let mut last = None;
     for _ in 0..4 {
         match fs::read(path) {
             Ok(data) => return data,
             Err(e) => {
-                eprintln!("  検証読みが失敗（やり直す）: {} ({e})", path.display());
+                eprintln!(
+                    "  verification read failed (retrying): {} ({e})",
+                    path.display()
+                );
                 last = Some(e);
                 std::thread::sleep(std::time::Duration::from_secs(1));
             }
         }
     }
-    panic!("検証読みが 4 回とも失敗: {} ({:?})", path.display(), last);
+    panic!(
+        "verification read failed all 4 times: {} ({:?})",
+        path.display(),
+        last
+    );
 }
 
-/// 40 × 1 MiB の格納 zip を `path` に作り、各エントリの SHA-256 を返す。
+/// Creates a stored zip of 40 × 1 MiB at `path` and returns the SHA-256 of each entry.
 fn make_archive(path: &Path) -> Vec<(String, [u8; 32])> {
     let file = fs::File::create(path).unwrap();
     let mut writer = zip::ZipWriter::new(file);
@@ -122,7 +136,7 @@ fn make_archive(path: &Path) -> Vec<(String, [u8; 32])> {
 #[ignore]
 fn extract_to_nas_completes_despite_transient_network_errors() {
     let Ok(root) = std::env::var("NF_NAS_PROBE_DIR") else {
-        eprintln!("NF_NAS_PROBE_DIR が無いので何もしない");
+        eprintln!("NF_NAS_PROBE_DIR is not set, so nothing is done");
         return;
     };
     let runs: usize = std::env::var("NF_NAS_PROBE_RUNS")
@@ -137,7 +151,7 @@ fn extract_to_nas_completes_despite_transient_network_errors() {
     let archive = root.join("nf2081_probe.zip");
     let expected = make_archive(&archive);
     eprintln!(
-        "書庫を作成: {} ({} × {} bytes)",
+        "created archive: {} ({} × {} bytes)",
         archive.display(),
         FILES,
         FILE_LEN
@@ -170,30 +184,30 @@ fn extract_to_nas_completes_despite_transient_network_errors() {
                     let actual = read_with_retry(&dest.join(name));
                     if sha256(&actual) != *digest {
                         mismatches += 1;
-                        eprintln!("  内容不一致: {name} ({} bytes)", actual.len());
+                        eprintln!("  content mismatch: {name} ({} bytes)", actual.len());
                     }
                 }
             }
             Err(e) => {
-                // 失敗した run では書きかけが残っていないこと（完成したファイルは残ってよいので、
-                // 長さが 1 MiB でないものを数える）。
+                // A failed run must leave no half-written output (finished files may remain, so
+                // count the ones whose length is not 1 MiB).
                 if let Ok(entries) = fs::read_dir(&dest) {
                     for entry in entries.flatten() {
                         let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
                         if len != FILE_LEN as u64 {
                             leftovers += 1;
                             eprintln!(
-                                "  書きかけが残った: {} ({len} bytes)",
+                                "  half-written output left: {} ({len} bytes)",
                                 entry.path().display()
                             );
                         }
                     }
                 }
-                eprintln!("  失敗: {e}");
+                eprintln!("  failed: {e}");
             }
         }
         eprintln!(
-            "run {run}: {} in {:.2}s ({:.1} MiB/s), 再開ログ {resumes} 件",
+            "run {run}: {} in {:.2}s ({:.1} MiB/s), {resumes} resume logs",
             if result.is_ok() { "ok" } else { "FAILED" },
             elapsed.as_secs_f64(),
             (FILES * FILE_LEN) as f64 / 1024.0 / 1024.0 / elapsed.as_secs_f64(),
@@ -202,17 +216,21 @@ fn extract_to_nas_completes_despite_transient_network_errors() {
     }
     let _ = fs::remove_file(&archive);
 
-    eprintln!("--- warn ログ ---");
+    eprintln!("--- warn logs ---");
     for line in LOGGER.lines.lock().unwrap().iter() {
         eprintln!("{line}");
     }
     eprintln!(
-        "結果: 成功 {successes}/{runs}, 内容不一致 {mismatches}, 書きかけの残骸 {leftovers}, 再開ログ合計 {}",
+        "result: {successes}/{runs} succeeded, {mismatches} content mismatches, {leftovers} half-written leftovers, {} resume logs in total",
         LOGGER.resumes.load(Ordering::Relaxed)
     );
-    assert_eq!(mismatches, 0, "再開後の出力が元データと一致しない");
-    assert_eq!(leftovers, 0, "失敗した run に書きかけが残った");
-    // 「一過性エラーがあっても完走する」が主題なので、完走数そのものを関門にする
-    // （PR#2123 レビュー P2。表示だけだと全 run が失敗しても残骸 0 で緑になる）。
-    assert_eq!(successes, runs, "完走しなかった run がある");
+    assert_eq!(
+        mismatches, 0,
+        "the output after resuming does not match the original data"
+    );
+    assert_eq!(leftovers, 0, "a failed run left half-written output");
+    // The subject is "completes even with transient errors", so the number of completed runs
+    // itself is the gate (PR#2123 review P2; with display only, the run would stay green with 0
+    // leftovers even if every run failed).
+    assert_eq!(successes, runs, "some run did not complete");
 }

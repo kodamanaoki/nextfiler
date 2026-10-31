@@ -26,33 +26,40 @@ struct SinkState {
     current_item_name: String,
 }
 
-/// ネイティブ copy/move で実宛先を捕捉する設定（#560 / #1904）。
+/// The setting for capturing the actual destination in a native copy/move (#560 / #1904).
 ///
-/// `captured` は成功した PostCopy/PostMove ごとに `(src, 実宛先)` を貯める共有バッファ。
-/// トップレベルの絞り込みと src 照合（短縮名↔長形のロングパス正規化を含む）は transfer 側が行う。
+/// `captured` is a shared buffer that collects `(src, actual destination)` for each successful
+/// PostCopy/PostMove. Narrowing to the top level and the check of src (including the long-path
+/// normalization between the short name and the long form) are done by the transfer side.
 ///
-/// `verdicts` は**届かなかった項目**を貯める共有バッファ（#1904）。`(src, 顛末, hr)` を
-/// 到着順にそのまま積む——**畳むのは transfer 側**。同じ項目に複数のイベントが来る
-/// （`COPYENGINE_S_PENDING` の後に本当の結末が来る。実測）ので、ここで上書きすると
-/// 「最後のイベントで判定する」という規約を sink 側とバッファ側に割ってしまう。
+/// `verdicts` is a shared buffer that collects **the items that did not arrive** (#1904). It
+/// stacks `(src, outcome, hr)` as they are in arrival order — **the transfer side does the
+/// folding**. Several events come for the same item (the real outcome comes after
+/// `COPYENGINE_S_PENDING`; measurement), so overwriting here would split the convention "decide
+/// by the last event" between the sink side and the buffer side.
 pub struct TransferCapture {
     pub captured: Rc<RefCell<Vec<(PathBuf, PathBuf)>>>,
-    /// 届かなかった項目の顛末（#1904）。到着順・重複あり。
+    /// The outcomes of the items that did not arrive (#1904). In arrival order, with duplicates.
     pub verdicts: Rc<RefCell<Vec<(PathBuf, PostItemVerdict, u32)>>>,
 }
 
 impl TransferCapture {
-    /// Post イベント 1 件を振り分ける。**COM に触れないので単体で測れる**——
-    /// `capture_event` はパスの取り出しだけを担い、規約はこちらに置く。
+    /// Sorts one Post event. **It does not touch COM, so it can be measured on its own** —
+    /// `capture_event` is responsible only for extracting the path, and the convention is placed
+    /// here.
     ///
-    /// **すべてのイベントを顛末バッファへ入れる**（運べた項目も）。畳み込みは
-    /// 「項目ごとの最後のイベントが本当の結末」という規約に乗っており、1 種類でも
-    /// 入れ損ねるとその規約が壊れる。実際、成功だけを `captured` へ回して顛末を記録
-    /// しなかったとき、OS の上書き確認を経て**「コピーして置き換える」で運べた項目が
-    /// 理由「不明」で一覧に並んだ**——`COPYENGINE_S_PENDING`（確認 UI の表示中）が残った
-    /// まま、後から来た成功がそれを上書きしなかったため（PR#1915 の実機検証で発覚）。
+    /// **Every event goes into the outcome buffer** (including the items that were transferred).
+    /// The folding rides on the convention "the last event of each item is the real outcome", and
+    /// failing to put in even one kind breaks that convention. In fact, when only successes were
+    /// sent to `captured` and the outcome was not recorded, an item that was carried by
+    /// [Copy and Replace] after the OS's overwrite confirmation **was listed with the reason
+    /// "Unknown"** —
+    /// because `COPYENGINE_S_PENDING` (while the confirmation UI was shown) stayed, and the
+    /// success that came later did not overwrite it (found in the in-app verification of
+    /// PR#1915).
     ///
-    /// 運べた項目を一覧から外すのは、畳んだ**後**（`unfinished_from_verdicts`）。
+    /// The items that were transferred are removed from the list **after** folding
+    /// (`unfinished_from_verdicts`).
     pub fn record(&self, src: PathBuf, dest: PathBuf, hr: u32) {
         let verdict = win32_error_codes::classify_post_item(hr, !dest.as_os_str().is_empty());
         if verdict == PostItemVerdict::Transferred {
@@ -62,12 +69,14 @@ impl TransferCapture {
     }
 }
 
-/// `PostNewItem` の実宛先（#2344）。COM に触れない純粋関数。
+/// The actual destination of `PostNewItem` (#2344). A pure function that does not touch COM.
 ///
-/// 新しい項目（`psinewitem`）のパスが取れればそれ。取れないのに成功（`S_OK`）なら、シェルが
-/// **実際に付けた名前**（`psznewname`。衝突なら `名前 (2)`。実測）から組む——要求した名前の
-/// 実在から推定すると、確認の表示中に他のプロセスが作った同名を自分の生成物として履歴に載せ、
-/// Undo がそれを消す（PR#2371 レビュー P2）。どちらも無ければ空（＝生成物を特定できない）。
+/// If the path of the new item (`psinewitem`) can be obtained, that is it. If it cannot but the
+/// event is a success (`S_OK`), build it from **the name the shell actually gave** (`psznewname`;
+/// on a collision, `name (2)`; measurement) — inferring from the existence of the requested name
+/// would record in the history, as our own created item, a same-named item that another process
+/// created while a confirmation was shown, and Undo would delete it (review P2 of PR#2371). If
+/// neither is available, empty (= the created item cannot be identified).
 fn new_item_dest(
     folder: &std::path::Path,
     item_path: OsString,
@@ -89,7 +98,8 @@ pub struct ProgressSink {
     progress_callback: Option<*const (dyn Fn(ProgressInfo) + Send + Sync)>,
     state: RefCell<SinkState>,
     capture: Option<TransferCapture>,
-    /// 転送対象の実バイト総量の算出（#904 / #1234）。転送を伴わない操作（削除）は `None`。
+    /// The computation of the real total byte count of the transfer targets (#904 / #1234). `None`
+    /// for an operation that involves no transfer (delete).
     total_bytes_scan: Option<Arc<TotalBytesScan>>,
 }
 
@@ -120,12 +130,14 @@ impl ProgressSink {
         }
     }
 
-    /// PostCopyItem/PostMoveItem 共通: `(src, 実宛先)` と**届かなかった項目の顛末**を捕捉する。
-    /// トップレベル絞り込みは transfer 側が src 照合で行う（ここでは全件貯める）。
+    /// Common to PostCopyItem/PostMoveItem: captures `(src, actual destination)` and **the outcome
+    /// of the items that did not arrive**. Narrowing to the top level is done by the transfer side
+    /// with the src check (everything is collected here).
     ///
-    /// **判定は [`classify_post_item`] の 1 本に預ける**（#1904）。ここで `hr.is_err()` を
-    /// 書き直すと、成功コードのスキップ（`COPYENGINE_S_USER_IGNORED`）を「運べた」側へ
-    /// 落とす現行の穴が sink 側だけに戻る。
+    /// **The decision is entrusted to the single function [`classify_post_item`]** (#1904). If
+    /// `hr.is_err()` were written again here, the existing hole that drops the skip with a
+    /// success code (`COPYENGINE_S_USER_IGNORED`) to the "transferred" side would come back on the
+    /// sink side alone.
     fn capture_event(
         &self,
         src_item: windows::core::Result<&IShellItem>,
@@ -134,11 +146,13 @@ impl ProgressSink {
     ) {
         let Some(cap) = &self.capture else { return };
         let src_path = Self::get_item_path(src_item);
-        // src が取れないイベントはどちらのバッファにも入れられない（照合キーが無い）。
+        // An event whose src cannot be obtained cannot go into either buffer (there is no check
+        // key).
         if src_path.is_empty() {
             return;
         }
-        // 振り分けの規約は [`TransferCapture::record`] に置いてある（COM 抜きで測れるように）。
+        // The sorting convention is placed in [`TransferCapture::record`] (so that it can be
+        // measured without COM).
         cap.record(
             PathBuf::from(src_path),
             PathBuf::from(Self::get_item_path(new_item)),
@@ -146,20 +160,24 @@ impl ProgressSink {
         );
     }
 
-    /// PostDeleteItem 用: 成功削除の `(元パス, ごみ箱内パス)` を捕捉する（#563）。
-    /// 元パスは `SIGDN_FILESYSPATH`、ごみ箱内アイテムは `restore_items` が再パースして
-    /// undelete verb を実行できる `SIGDN_DESKTOPABSOLUTEPARSING`（ごみ箱内の正規パース名）で取得する。
-    /// トップレベル絞り込みは crud 側が元パスの照合で行う（ここでは全件貯める）。
+    /// For PostDeleteItem: captures `(original path, path in the Recycle Bin)` of a successful
+    /// delete (#563). The original path is obtained with `SIGDN_FILESYSPATH`, and the item in the
+    /// Recycle Bin with `SIGDN_DESKTOPABSOLUTEPARSING` (the canonical parsing name inside the
+    /// Recycle Bin), which `restore_items` can parse again to run the undelete verb. Narrowing to
+    /// the top level is done by the crud side by checking the original path (everything is
+    /// collected here).
     ///
-    /// **ごみ箱内パスが取れなくても、消えたこと自体は捕捉する**（#1764）。恒久削除では
-    /// `psinewlycreated` が来ないので 2 要素目は空パスになる——「復元の材料」は無いが
-    /// 「実体が消えた」という印は要る（戻せない削除ほど履歴から落としてはいけない）。
-    /// 材料として使えないものを落とすのは受け取り側（`build_trashed_items`）の仕事。
+    /// **Even if the path in the Recycle Bin cannot be obtained, the fact that the item
+    /// disappeared is captured** (#1764). For a permanent deletion `psinewlycreated` does not
+    /// come, so the second element is an empty path — there is no "material for restoring", but
+    /// the mark "the real item is gone" is needed (the less a deletion can be undone, the less it
+    /// must be dropped from the history). Dropping what is unusable as material is the job of the
+    /// receiving side (`build_trashed_items`).
     ///
-    /// **失敗も記録する（#1348）**。`FOF_NOERRORUI` は 1 件でも運べれば
-    /// `PerformOperations` を成功で返すため、ここで失敗を捨てると呼び出し側は
-    /// 「ロック中のファイルが黙って削除されなかった」ことに気付けない。キャンセルは
-    /// 別の経路（`check_cancel` / 呼び出し側の判定）で扱うのでここでは除く。
+    /// **Failures are recorded too (#1348).** `FOF_NOERRORUI` returns success from
+    /// `PerformOperations` if even one item was carried, so if failures were discarded here the
+    /// caller could not notice that "a locked file was silently not deleted". A cancel is handled
+    /// on another route (`check_cancel` / the caller's decision), so it is excluded here.
     fn capture_delete(
         &self,
         src_item: windows::core::Result<&IShellItem>,
@@ -208,10 +226,11 @@ impl ProgressSink {
         Ok(())
     }
 
-    /// 進捗を 1 件分マージして通知する。
+    /// Merges and notifies one piece of progress.
     ///
-    /// `work_total` / `work_done` は `UpdateProgress` の作業単位（`None` は「今回は
-    /// 更新しない」＝Pre\*Item のようにファイル名だけが分かる通知）。`item_name` も同様。
+    /// `work_total` / `work_done` are the work units of `UpdateProgress` (`None` means "do not
+    /// update this time" = a notification like Pre\*Item where only the file name is known).
+    /// The same goes for `item_name`.
     fn notify_progress(
         &self,
         work_total: Option<usize>,
@@ -250,17 +269,20 @@ impl ProgressSink {
         }
     }
 
-    /// 作業単位の進み具合を実バイト量へ写す（#904）。
+    /// Maps the progress of the work units to a real byte count (#904).
     ///
-    /// `IFileOperation` はバイト数を教えてくれないが、`UpdateProgress` の作業単位は
-    /// **バイトに比例する**（実測: 1 単位 = 32 KiB ＋ ファイルあたり 2 単位の固定費）。
-    /// そこで単位そのものではなく **比率**を実バイト総量へ掛け戻す。比率を使うので
-    /// 32 KiB という粒度に依存せず、固定費のぶんだけ途中経過が僅かに先行するだけで済む。
+    /// `IFileOperation` does not tell us the byte count, but the work units of `UpdateProgress`
+    /// are **proportional to bytes** (measurement: 1 unit = 32 KiB plus a fixed cost of 2 units
+    /// per file). So not the unit itself but the **ratio** is multiplied back by the real total
+    /// byte count. Because the ratio is used, it does not depend on the 32 KiB granularity, and
+    /// the progress merely runs slightly ahead by the amount of the fixed cost.
     ///
-    /// フォルダーを含む転送は総量の確定に再帰走査が要り、それを待つと転送開始が遅れる
-    /// （#1198）。走査中は [`ByteProgressScope::Calculating`] を返して「まだ分母が無い」
-    /// ことを示し、確定した時点から `Job` へ切り替わる（#1234）。走査を諦めた場合と、
-    /// そもそも総量を持たない操作（削除）は従来どおり `Item` の 0＝バイト進捗なし。
+    /// A transfer that includes folders needs a recursive scan to settle the total, and waiting
+    /// for it would delay the start of the transfer (#1198). During the scan it returns
+    /// [`ByteProgressScope::Calculating`] to indicate that "there is no denominator yet", and
+    /// switches to `Job` from the moment it is settled (#1234). When the scan is given up, and for
+    /// an operation that has no total in the first place (delete), it is 0 of `Item` = no byte
+    /// progress, as before.
     fn bytes_for(&self, work_total: usize, work_done: usize) -> (u64, u64, ByteProgressScope) {
         let Some(scan) = &self.total_bytes_scan else {
             return (0, 0, ByteProgressScope::Item);
@@ -271,30 +293,32 @@ impl ProgressSink {
                     / work_total as u128) as u64;
                 (total_bytes, done, ByteProgressScope::Job)
             }
-            // 総量は分かっているが作業単位がまだ来ていない（Pre*Item だけの段階）。
+            // The total is known but no work units have come yet (the stage with only Pre*Item).
             ScanStatus::Ready(_) => (0, 0, ByteProgressScope::Item),
             ScanStatus::Scanning => (0, 0, ByteProgressScope::Calculating),
             ScanStatus::Unavailable => (0, 0, ByteProgressScope::Item),
         }
     }
 
-    // ファイルシステムパス（`SIGDN_FILESYSPATH`）を取得するヘルパー
+    // A helper that obtains the file system path (`SIGDN_FILESYSPATH`)
     fn get_item_path(item: windows::core::Result<&IShellItem>) -> OsString {
         Self::get_display_name_of(item, SIGDN_FILESYSPATH)
     }
 
-    /// 進捗表示用のファイル名。表示だけなので lossy でよい（パスの捕捉には使わない）。
+    /// The file name for progress display. It is display only, so lossy is fine (it is not used
+    /// for capturing paths).
     fn get_item_display(item: windows::core::Result<&IShellItem>) -> String {
         Self::get_item_path(item).to_string_lossy().into_owned()
     }
 
-    /// 指定した `SIGDN` 形式でアイテムの表示名を取得する。ごみ箱内アイテムは
-    /// `SIGDN_FILESYSPATH` が空を返すことがあるため、復元用には parsing 名を使う（#563）。
+    /// Obtains the display name of an item in the specified `SIGDN` form. For an item in the
+    /// Recycle Bin, `SIGDN_FILESYSPATH` can return empty, so the parsing name is used for
+    /// restoring (#563).
     ///
-    /// 戻り値が `OsString` なのは、この値が Undo 用の捕捉パス（`TrashedItem` / `TransferDest`）
-    /// になるため（#1563）。`PWSTR::to_string()` は**厳密な** UTF-16 デコードで、Windows では
-    /// 有効な未対サロゲートを含む名前だと `Err` になり、`unwrap_or_default()` で空文字へ落ちる
-    /// ＝その項目の Undo が黙って消える。
+    /// The return value is an `OsString` because this value becomes the captured path for Undo
+    /// (`TrashedItem` / `TransferDest`) (#1563). `PWSTR::to_string()` is a **strict** UTF-16
+    /// decode, and on Windows a name that contains a valid lone surrogate gives `Err` and falls to
+    /// an empty string with `unwrap_or_default()` = the Undo of that item silently disappears.
     fn get_display_name_of(
         item: windows::core::Result<&IShellItem>,
         kind: windows::Win32::UI::Shell::SIGDN,
@@ -305,9 +329,10 @@ impl ProgressSink {
             if name_pwstr.is_null() {
                 return OsString::new();
             }
-            // SAFETY: `name_pwstr` は GetDisplayName が CoTaskMemAlloc で確保した null 終端
-            //         ワイド文字列（非 null は直前に確認済み）。`as_wide` の借用は
-            //         `from_wide` のコピーが終わった時点で切れるので、その後に解放する。
+            // SAFETY: `name_pwstr` is a null-terminated wide string that GetDisplayName allocated
+            //         with CoTaskMemAlloc (non-null was confirmed just before). The borrow of
+            //         `as_wide` ends once the copy by `from_wide` is done, so it is freed after
+            //         that.
             let name = unsafe { OsString::from_wide(name_pwstr.as_wide()) };
             unsafe { CoTaskMemFree(Some(name_pwstr.as_ptr() as *const _)) };
             return name;
@@ -348,8 +373,9 @@ impl IFileOperationProgressSink_Impl for ProgressSink_Impl {
         hrrename: HRESULT,
         psinewlycreated: Ref<'_, IShellItem>,
     ) -> Result<()> {
-        // リネーム（単独・一括とも `crud::rename_batch`。#2346）は項目ごとの結末をここで捕捉する。
-        // ［スキップ］は成功コードで届くが新しい項目が無いので、改名済みには数えない。
+        // Rename (both single and batch go through `crud::rename_batch`; #2346) captures the
+        // outcome of each item here. [Skip] arrives with a success code but there is no new item,
+        // so it is not counted as renamed.
         self.capture_event(psiitem.ok(), psinewlycreated.ok(), hrrename);
         self.check_cancel()
     }
@@ -429,7 +455,8 @@ impl IFileOperationProgressSink_Impl for ProgressSink_Impl {
         hrdelete: HRESULT,
         psinewlycreated: Ref<'_, IShellItem>,
     ) -> Result<()> {
-        // ごみ箱送りで作られた新パス（`psinewlycreated`）を捕捉する（Delete の Undo, #563）。
+        // Captures the new path created by sending to the Recycle Bin (`psinewlycreated`) (Undo of
+        // Delete, #563).
         self.capture_delete(psiitem.ok(), psinewlycreated.ok(), hrdelete);
         self.check_cancel()
     }
@@ -453,12 +480,13 @@ impl IFileOperationProgressSink_Impl for ProgressSink_Impl {
         hrnew: HRESULT,
         psinewitem: Ref<'_, IShellItem>,
     ) -> Result<()> {
-        // 新規作成（#2344）: 1 操作 1 件なので照合キーは作成先のフォルダーで足りる。
-        // 新しい名前（`psznewname`）は衝突で `名前 (2)` に変わる（実測）ので鍵にしない。
+        // New creation (#2344): one operation is one item, so the folder of the creation target is
+        // enough for the check key. The new name (`psznewname`) changes to `name (2)` on a
+        // collision (measurement), so it is not used as the key.
         if let Some(cap) = &self.capture {
             let folder = PathBuf::from(ProgressSink::get_item_path(psidestinationfolder.ok()));
             if !folder.as_os_str().is_empty() {
-                // SAFETY: シェルが渡した null 終端文字列（null なら None）。
+                // SAFETY: A null-terminated string passed by the shell (None if null).
                 let new_name = (!psznewname.is_null())
                     .then(|| unsafe { psznewname.to_string() }.ok())
                     .flatten();
@@ -476,10 +504,11 @@ impl IFileOperationProgressSink_Impl for ProgressSink_Impl {
 
     fn UpdateProgress(&self, iworktotal: u32, iworksofar: u32) -> Result<()> {
         self.check_cancel()?;
-        // IFileOperation は PerformOperations() 開始直後に UpdateProgress(0,0) を発火する。
-        // この通知は「スキャン完了前」を表す初期化コールであり、実際の進捗情報を持たない。
-        // ここで PostMessage すると 100ms スロットルが更新され、直後の UpdateProgress(N,0) が
-        // スロットルで破棄されてしまうため、(0,0) の場合はスキップする。
+        // IFileOperation fires UpdateProgress(0,0) right after PerformOperations() starts. This
+        // notification is an initialization call that means "before the scan is complete" and
+        // carries no actual progress information. If PostMessage were done here, the 100ms
+        // throttle would be updated and the UpdateProgress(N,0) right after would be discarded by
+        // the throttle, so (0,0) is skipped.
         if iworktotal == 0 && iworksofar == 0 {
             return Ok(());
         }
@@ -500,22 +529,27 @@ impl IFileOperationProgressSink_Impl for ProgressSink_Impl {
     }
 }
 
-/// 削除の Post イベントを「消えた」と数えてよいか（PR#2349 レビュー P2）。
+/// Whether a Post event of a delete may be counted as "gone" (review P2 of PR#2349).
 ///
-/// **成功 HRESULT は「消えた」を意味しない。** シェルは利用者が［スキップ］を選んだ項目を
-/// `COPYENGINE_S_USER_IGNORED`、確認 UI の表示中を `COPYENGINE_S_PENDING` という**成功コード**で
-/// 通知する。削除の確認 UI は `FOF_NOERRORUI` で出ないので以前は届かなかったが、昇格の再試行
-/// （#1450。エラー UI を許す 2 パス目）で［スキップ］を選ぶと届く。成功だけで数えると、残って
-/// いる項目が削除実績（Undo 履歴・タグの付け替え）に載り、消していない項目のタグが失われる。
+/// **A success HRESULT does not mean "gone".** The shell notifies an item for which the user chose
+/// [Skip] as `COPYENGINE_S_USER_IGNORED`, and the time while a confirmation UI is shown as
+/// `COPYENGINE_S_PENDING`, both as **success codes**. The confirmation UI of a delete is not shown
+/// because of `FOF_NOERRORUI`, so these did not arrive before, but they do arrive when [Skip] is
+/// chosen in the retry after elevation (#1450; the second pass that allows the error UI). If
+/// counted by success alone, an item that remains would be listed in the delete results (Undo
+/// history, re-attaching tags), and the tags of an item that was not deleted would be lost.
 ///
-/// 成功コードを列挙して当てにいかない（`classify_post_item` と同じ理由——表に無い綴りが来た日に
-/// 黙って誤分類する）。代わりに**結果そのもの**を見る: ごみ箱内の項目が返ったか、そうでなければ
-/// 元の場所から実体が無くなっているか。
+/// Success codes are not enumerated and matched (the same reason as `classify_post_item` — a
+/// spelling not in the table would be silently misclassified the day it arrives). Instead **the
+/// result itself** is looked at: whether an item in the Recycle Bin was returned, or otherwise
+/// whether the real item is gone from the original place.
 ///
-/// **「無い」と数えるのは照会で確かめた不在だけ**（PR#2349 再レビュー P2）。照会が失敗した
-/// （アクセス拒否・NAS の瞬断など）ときは「在る」側へ倒す——ここで数えた項目はタグの付け替え・
-/// 履歴という後戻りできない判断へ渡るので、`query::try_exists` の契約どおり判定不能を在る側に
-/// 置く。`query::exists`（判定不能を「無い」へ畳む互換形）は使わない。
+/// **Only an absence confirmed by a query is counted as "gone"** (re-review P2 of PR#2349). When
+/// the query fails (access denial, a momentary NAS drop, and so on), it falls to the "exists"
+/// side — an item counted here is passed on to irreversible decisions (re-attaching tags, the
+/// history), so, as the contract of `query::try_exists` says, an undecidable result is placed on
+/// the exists side. `query::exists` (the compatibility form that folds an undecidable result into
+/// "gone") is not used.
 pub(crate) fn delete_post_is_done(
     hr: u32,
     has_trash: bool,
@@ -531,8 +565,9 @@ pub(crate) fn delete_post_is_done(
 mod tests {
     use super::*;
 
-    /// #2344（PR#2371 レビュー P2）: 新しい項目のパスが取れなければ、シェルが実際に付けた名前
-    /// （衝突なら `名前 (2)`）から組む。要求した名前（`folder`）へは決して戻らない。
+    /// #2344 (review P2 of PR#2371): if the path of the new item cannot be obtained, build it from
+    /// the name the shell actually gave (`name (2)` on a collision). It never goes back to the
+    /// requested name (`folder`).
     #[test]
     fn new_item_dest_prefers_the_item_then_the_actual_name() {
         let folder = std::path::Path::new(r"C:\p");
@@ -544,7 +579,8 @@ mod tests {
             new_item_dest(folder, OsString::new(), Some("folder (2)"), 0),
             PathBuf::from(r"C:\p\folder (2)")
         );
-        // 成功でない（「昇格が必要」など）イベントの名前は生成物を表さない。
+        // The name of an event that is not a success (such as "elevation required") does not
+        // represent a created item.
         assert_eq!(
             new_item_dest(folder, OsString::new(), Some("folder"), 0x8027_0002),
             PathBuf::new()
@@ -555,10 +591,11 @@ mod tests {
         );
     }
 
-    /// ［スキップ］（`COPYENGINE_S_USER_IGNORED`）と表示中（`COPYENGINE_S_PENDING`）は、実体が
-    /// 残っている限り「消えた」と数えない。ごみ箱内の項目が返った／実体が無くなった成功は数える
-    /// （恒久削除はごみ箱内の項目が無いので実体の有無で決まる）。**存在の照会が失敗したときも
-    /// 数えない**。PR#2349 レビュー P2 と再レビュー P2。
+    /// [Skip] (`COPYENGINE_S_USER_IGNORED`) and while shown (`COPYENGINE_S_PENDING`) are not
+    /// counted as "gone" as long as the real item remains. A success where an item in the Recycle
+    /// Bin was returned / the real item is gone is counted (a permanent deletion has no item in
+    /// the Recycle Bin, so it is decided by whether the real item exists). **It is not counted
+    /// when the existence query fails, either.** Review P2 and re-review P2 of PR#2349.
     #[test]
     fn delete_post_is_done_only_when_the_item_is_actually_gone() {
         use crate::domain::error::AppError;
@@ -567,25 +604,28 @@ mod tests {
         let present = || Ok(true);
         let gone = || Ok(false);
         let unknown = || Err(AppError::Io(std::io::Error::from_raw_os_error(5)));
+        assert!(!delete_post_is_done(USER_IGNORED, false, present), "skip");
         assert!(
-            !delete_post_is_done(USER_IGNORED, false, present),
-            "スキップ"
+            !delete_post_is_done(PENDING, false, present),
+            "confirmation UI shown"
         );
-        assert!(!delete_post_is_done(PENDING, false, present), "表示中");
-        assert!(!delete_post_is_done(0x8027_0021, false, present), "失敗");
-        assert!(delete_post_is_done(0, true, present), "ごみ箱送り");
-        assert!(delete_post_is_done(0, false, gone), "恒久削除");
+        assert!(!delete_post_is_done(0x8027_0021, false, present), "failure");
+        assert!(
+            delete_post_is_done(0, true, present),
+            "sent to the Recycle Bin"
+        );
+        assert!(delete_post_is_done(0, false, gone), "permanent deletion");
         assert!(
             !delete_post_is_done(0, false, present),
-            "S_OK でも残っていれば数えない"
+            "not counted if it remains even with S_OK"
         );
         assert!(
             !delete_post_is_done(USER_IGNORED, false, unknown),
-            "照会できないスキップを消えたと数えない"
+            "a skip that cannot be queried is not counted as gone"
         );
         assert!(
             !delete_post_is_done(0, false, unknown),
-            "照会できない恒久削除も確かめた不在ではない"
+            "a permanent deletion that cannot be queried is not a confirmed absence either"
         );
     }
     use crate::infrastructure::local_filesystem::total_bytes::{scanning_handle, settled_handle};
@@ -597,11 +637,13 @@ mod tests {
         }
     }
 
-    /// **運べた項目も顛末バッファへ入る**（#1904 / PR#1915 の実機検証で見つかった穴の回帰）。
+    /// **An item that was transferred also goes into the outcome buffer** (#1904 / regression of
+    /// the hole found in the in-app verification of PR#1915).
     ///
-    /// 畳み込みは「項目ごとの最後のイベントが本当の結末」で判定する。成功を `captured` へ
-    /// 回すだけで顛末を記録しないと、確認 UI 表示中の `COPYENGINE_S_PENDING` が最後のまま
-    /// 残り、**上書きできた項目が理由「不明」で一覧に並ぶ**。
+    /// The folding decides by "the last event of each item is the real outcome". If a success is
+    /// only sent to `captured` and the outcome is not recorded, the `COPYENGINE_S_PENDING` from
+    /// while the confirmation UI was shown stays as the last one, and **an item that could be
+    /// overwritten is listed with the reason "Unknown"**.
     #[test]
     fn a_transferred_event_is_recorded_in_both_buffers() {
         let cap = capture();
@@ -613,44 +655,47 @@ mod tests {
         assert_eq!(
             cap.captured.borrow().len(),
             1,
-            "実宛先の捕捉（Undo の材料）が落ちている"
+            "the capture of the actual destination (material for Undo) is missing"
         );
         let verdicts = cap.verdicts.borrow();
         assert_eq!(
             verdicts.len(),
             1,
-            "運べた項目の顛末が記録されていない（`Pending` を上書きできなくなる）"
+            "the outcome of the transferred item is not recorded (`Pending` can no longer be overwritten)"
         );
         assert_eq!(verdicts[0].1, PostItemVerdict::Transferred);
     }
 
-    /// 上書き確認を経た項目の並び。**保留 → 成功**の順で 2 件記録され、後から畳めば
-    /// 結末は成功になる。ここが 1 件（保留だけ）だと一覧に「不明」が出る。
+    /// The sequence for an item that went through the overwrite confirmation. Two are recorded in
+    /// the order **pending → success**, and if folded afterwards the outcome is success. If this
+    /// is one (pending only), "Unknown" appears in the list.
     #[test]
     fn a_pending_event_is_followed_by_its_real_outcome() {
         let cap = capture();
         let src = PathBuf::from("C:\\s\\dup.txt");
-        // 確認 UI の表示中（COPYENGINE_S_PENDING）。実宛先はまだ無い。
+        // While the confirmation UI is shown (COPYENGINE_S_PENDING). There is no actual
+        // destination yet.
         cap.record(src.clone(), PathBuf::new(), 0x0027_000B);
-        // 「コピーして置き換える」を選んだ後の成功。
+        // The success after choosing [Copy and Replace].
         cap.record(src.clone(), PathBuf::from("C:\\d\\dup.txt"), 0);
 
         let verdicts = cap.verdicts.borrow();
         assert_eq!(
             verdicts.len(),
             2,
-            "保留と結末の両方が残ること: {verdicts:?}"
+            "both the pending and the outcome must remain: {verdicts:?}"
         );
         assert_eq!(verdicts[0].1, PostItemVerdict::Pending);
         assert_eq!(
             verdicts[1].1,
             PostItemVerdict::Transferred,
-            "結末が顛末バッファへ入っていない（保留が最後のまま残る）"
+            "the outcome did not go into the outcome buffer (pending stays as the last one)"
         );
     }
 
-    /// 届かなかった項目は `captured` に入らない。**両方へ入れる変異**を検出する
-    /// ——入ると、運べていない項目が Undo の材料（実宛先）として履歴へ載る。
+    /// An item that did not arrive does not go into `captured`. This detects **the mutation that
+    /// puts it into both** — if it went in, an item that was not transferred would be recorded in
+    /// the history as material for Undo (the actual destination).
     #[test]
     fn a_skipped_event_never_reaches_the_destination_buffer() {
         let cap = capture();
@@ -661,7 +706,7 @@ mod tests {
         );
         assert!(
             cap.captured.borrow().is_empty(),
-            "運べていない項目が実宛先の捕捉に混ざっている"
+            "an item that was not transferred is mixed into the capture of the actual destination"
         );
         assert_eq!(cap.verdicts.borrow()[0].1, PostItemVerdict::Skipped);
     }
@@ -672,47 +717,50 @@ mod tests {
 
     #[test]
     fn ready_total_is_scaled_by_the_work_ratio() {
-        // 作業単位の比率（1/4）を実バイト総量へ掛け戻す（#904）。
+        // Multiply the ratio of the work units (1/4) back by the real total byte count (#904).
         let sink = sink(Some(settled_handle(Some(1000))));
         assert_eq!(
             sink.bytes_for(4, 1),
             (1000, 250, ByteProgressScope::Job),
-            "確定済みの総量から Job スコープのバイト進捗を出すべき"
+            "the byte progress of the Job scope should be produced from the settled total"
         );
     }
 
     #[test]
     fn scanning_is_reported_as_calculating_not_as_no_progress() {
-        // ここが `Item` に落ちると、値の出ない転送と見分けが付かず UI は黙るしかない。
-        // 走査中であることを通知するのが #1234 の要点。
+        // If this falls to `Item`, it cannot be told apart from a transfer that yields no values,
+        // and the UI has no choice but to stay silent. Notifying that a scan is in progress is the
+        // point of #1234.
         let sink = sink(Some(scanning_handle()));
         assert_eq!(sink.bytes_for(4, 1), (0, 0, ByteProgressScope::Calculating));
     }
 
     #[test]
     fn giving_up_on_the_scan_falls_back_to_no_byte_progress() {
-        // 時間予算切れ・中止・合計 0 バイト。#904 以前と同じ「速度も残り時間も出ない」。
+        // Time budget overrun, abort, a total of 0 bytes. The same as before #904: "neither speed
+        // nor remaining time is shown".
         let sink = sink(Some(settled_handle(None)));
         assert_eq!(sink.bytes_for(4, 1), (0, 0, ByteProgressScope::Item));
     }
 
     #[test]
     fn a_known_total_without_work_units_yet_is_not_job_scoped() {
-        // Pre*Item だけが届いた段階（作業単位ゼロ）。比率が無いので割合を作れない。
+        // The stage where only Pre*Item has arrived (zero work units). There is no ratio, so no
+        // percentage can be made.
         let sink = sink(Some(settled_handle(Some(1000))));
         assert_eq!(sink.bytes_for(0, 0), (0, 0, ByteProgressScope::Item));
     }
 
     #[test]
     fn operations_without_a_scan_report_no_byte_progress() {
-        // 削除（`crud`）はバイトを運ばないので走査を持たない。
+        // A delete (`crud`) carries no bytes, so it has no scan.
         let sink = sink(None);
         assert_eq!(sink.bytes_for(4, 1), (0, 0, ByteProgressScope::Item));
     }
 
     #[test]
     fn processed_never_exceeds_the_total() {
-        // `UpdateProgress` は完了時に work_done > work_total を送ってくることがある。
+        // `UpdateProgress` can send work_done > work_total on completion.
         let sink = sink(Some(settled_handle(Some(1000))));
         assert_eq!(sink.bytes_for(4, 9), (1000, 1000, ByteProgressScope::Job));
     }
