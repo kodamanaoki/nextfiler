@@ -196,6 +196,10 @@ impl RemoteOpenController {
                     )));
                 }
             }
+            // The user pressed Cancel on the security warning the shell shows before running a
+            // copy with the Mark of the Web (#2904). Nothing failed, so nothing is reported; the
+            // copy was not opened, so the session goes as for a failure.
+            Err(AppError::OperationCancelled) => Self::remove_session(&pending.session_dir),
             Err(error) => {
                 Self::remove_session(&pending.session_dir);
                 FileExecuteController::notify_error(window, &error);
@@ -226,7 +230,9 @@ impl RemoteOpenController {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::presentation::windows::window_state::pane_test_support::create_test_state_with_fs;
+    use crate::presentation::windows::window_state::pane_test_support::{
+        create_test_state_observing_dialogs, create_test_state_with_fs,
+    };
     use crate::tests::mocks::MockFileSystem;
     use crate::tests::mocks::file_system_mock::CallLog;
 
@@ -262,6 +268,67 @@ mod tests {
         assert!(
             !session_dir.exists(),
             "the session of a copy that could not be opened is left behind"
+        );
+    }
+
+    /// A launch the user cancelled at the security warning removes the session **without an
+    /// error** (#2904). Before, the cancel came back as "ShellExecuteW failed with error code: 5".
+    #[test]
+    fn cancelled_launch_removes_the_session_silently() {
+        let local_fs = Arc::new(MockFileSystem::new(vec![]).shell_actionable());
+        let (mut state, dialog) = create_test_state_observing_dialogs(local_fs.clone());
+        let temp = tempfile::tempdir().unwrap();
+        let pending = fetched(temp.path());
+        let session_dir = pending.session_dir.clone();
+        local_fs
+            .execute_errors
+            .lock()
+            .unwrap()
+            .insert(pending.local.clone(), || AppError::OperationCancelled);
+
+        crate::tests::modal_pump::with_modal_pump(&mut state, |s, w| {
+            RemoteOpenController::on_fetch_complete(s, w, pending, &Ok(()))
+        });
+
+        assert!(
+            !session_dir.exists(),
+            "the session of a copy whose launch was cancelled is left behind"
+        );
+        assert!(
+            dialog.error_calls.lock().unwrap().is_empty(),
+            "a cancel at the security warning is not an error: {:?}",
+            dialog.error_calls.lock().unwrap()
+        );
+    }
+
+    /// A launch that really fails still reports it — the cancel above must not swallow failures.
+    #[test]
+    fn failed_launch_still_reports() {
+        let local_fs = Arc::new(MockFileSystem::new(vec![]).shell_actionable());
+        let (mut state, dialog) = create_test_state_observing_dialogs(local_fs.clone());
+        let temp = tempfile::tempdir().unwrap();
+        let pending = fetched(temp.path());
+        let session_dir = pending.session_dir.clone();
+        local_fs
+            .execute_errors
+            .lock()
+            .unwrap()
+            .insert(pending.local.clone(), || {
+                AppError::Io(std::io::Error::other("ShellExecuteExW failed"))
+            });
+
+        crate::tests::modal_pump::with_modal_pump(&mut state, |s, w| {
+            RemoteOpenController::on_fetch_complete(s, w, pending, &Ok(()))
+        });
+
+        assert!(
+            !session_dir.exists(),
+            "the failed copy's session is left behind"
+        );
+        assert_eq!(
+            dialog.error_calls.lock().unwrap().len(),
+            1,
+            "a real launch failure must be reported"
         );
     }
 

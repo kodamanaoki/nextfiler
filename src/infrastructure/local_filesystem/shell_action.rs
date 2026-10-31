@@ -33,8 +33,58 @@ const UNDELETE_VERB: &[u8] = b"undelete\0";
 /// can be fixed.
 const DELETE_VERB: &[u8] = b"delete\0";
 
+/// Opens `path` with its default action.
+///
+/// **It goes through `ShellExecuteExW`, not `ShellExecuteW`, to tell a cancel apart (#2904).** A
+/// file carrying the Mark of the Web of the Internet zone (a program or a script) shows the
+/// "Open File - Security Warning" first. When the user presses Cancel there, `ShellExecuteW`
+/// returns 5 (`SE_ERR_ACCESSDENIED`), the same value as a real access denial, and the user saw an
+/// error for a file they chose not to run. `ShellExecuteExW` returns `ERROR_CANCELLED` (1223) as
+/// its last error, which [`execute_error`] maps to [`AppError::OperationCancelled`].
+///
+/// **`SEE_MASK_FLAG_NO_UI` is required, not cosmetic.** Measured on 2026-10-31: without it, a
+/// missing file makes the shell show its own error box, and closing that box also returns 1223 —
+/// a real failure would be read as the user's cancel. With it, a missing file returns 2 with no
+/// box (what `ShellExecuteW` did), and the security warning still appears (it is a consent prompt,
+/// not an error UI) and returns 1223 on Cancel — for a marked `.bat` and a marked `.exe` alike.
+/// An extension with no association behaves as with `ShellExecuteW` too: the call succeeds and
+/// the "How do you want to open this file?" chooser opens (measured the same day on both routes).
 pub(crate) fn execute(path: &Path, window: Option<isize>) -> Result<(), AppError> {
-    shell_execute(path, None, window, SW_SHOWNORMAL)
+    let path_wide = crate::infrastructure::process_launch::to_wide(path.as_os_str());
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_FLAG_NO_UI,
+        // The parent window owns the security warning and the association-choice UI.
+        hwnd: window.map_or(HWND::default(), |w| HWND(w as *mut _)),
+        lpFile: PCWSTR(path_wide.as_ptr()),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+
+    // SAFETY: `info` is a valid `SHELLEXECUTEINFOW` with `cbSize` filled in. `lpFile` is
+    //         NUL-terminated and stays alive for the duration of the call; `lpVerb` is null (the
+    //         default verb).
+    unsafe { ShellExecuteExW(&mut info) }
+        .map_err(|error| execute_error((error.code().0 as u32) & 0xFFFF, info.hInstApp.0 as usize))
+}
+
+/// Folds a failure of [`execute`] from the last error (`win32`) and the old-style code carried by
+/// `hInstApp` (`instance`). A pure function, so the mapping is verified by code values alone
+/// (calling the shell would depend on the machine's zone policy and registry).
+///
+/// Only `ERROR_CANCELLED` is given a kind of its own; everything else keeps the text it had when
+/// this went through `ShellExecuteW` (the `hInstApp` code), with the last error appended.
+fn execute_error(win32: u32, instance: usize) -> AppError {
+    /// The user cancelled a prompt the shell showed before running (the security warning).
+    const ERROR_CANCELLED: u32 = 1223;
+
+    if win32 == ERROR_CANCELLED {
+        AppError::OperationCancelled
+    } else {
+        AppError::Io(std::io::Error::other(format!(
+            "ShellExecuteExW failed with error code: {instance} (last error: {win32})"
+        )))
+    }
 }
 
 /// Restores items in the Recycle Bin to their original paths (the `undelete` verb of
@@ -1280,19 +1330,10 @@ pub(crate) fn show_properties(path: &Path, window: Option<isize>) -> Result<(), 
     })
 }
 
-fn shell_execute(
-    path: &Path,
-    verb: Option<PCWSTR>,
-    window: Option<isize>,
-    show_cmd: windows::Win32::UI::WindowsAndMessaging::SHOW_WINDOW_CMD,
-) -> Result<(), AppError> {
-    shell_execute_code(path, verb, window, show_cmd).map_err(shell_execute_error)
-}
-
 /// Calls `ShellExecuteW` and on failure **returns the raw code without folding** (#1886).
 ///
-/// A split so that the caller can treat each verb differently; [`shell_execute`], which does not
-/// look at the code, folds into [`AppError::Io`] as before.
+/// Only [`edit`] uses it now ([`execute`] moved to `ShellExecuteExW` to see a cancel, #2904);
+/// [`edit_error`] decides how the `edit` verb folds the code.
 fn shell_execute_code(
     path: &Path,
     verb: Option<PCWSTR>,
@@ -1386,6 +1427,57 @@ mod edit_verb_tests {
         assert!(
             matches!(result, Err(AppError::EditActionUnavailable)),
             "an unregistered extension should return SE_ERR_NOASSOC: {result:?}"
+        );
+    }
+}
+
+/// How a failure of the default action is folded (#2904). **It does not raise the shell**, except
+/// for the ignored test at the end.
+#[cfg(test)]
+mod execute_tests {
+    use super::*;
+
+    /// A cancel of the security warning (`ERROR_CANCELLED`) is a cancel, not an I/O error.
+    ///
+    /// Folded into [`AppError::Io`], the user who pressed Cancel was shown
+    /// "ShellExecuteW failed with error code: 5" for a file they chose not to run.
+    #[test]
+    fn execute_error_maps_a_cancel_to_operation_cancelled() {
+        assert!(
+            matches!(execute_error(1223, 5), AppError::OperationCancelled),
+            "ERROR_CANCELLED should be a cancel"
+        );
+    }
+
+    /// **Real failures are not read as a cancel.** `hInstApp` is 5 on a cancel too, so a mapping
+    /// keyed on it would turn a real access denial (last error 5) into silence.
+    #[test]
+    fn execute_error_leaves_real_failures_alone() {
+        for (win32, instance) in [(5u32, 5usize), (2, 2), (3, 3), (1155, 31)] {
+            assert!(
+                matches!(execute_error(win32, instance), AppError::Io(_)),
+                "last error {win32} must stay an I/O error"
+            );
+        }
+    }
+
+    /// Pins the **environment fact** that a missing file fails with its own code and no shell UI
+    /// under `SEE_MASK_FLAG_NO_UI` — without the flag the shell shows an error box, and closing it
+    /// returns `ERROR_CANCELLED`, which would be read as the user's cancel (measured 2026-10-31).
+    ///
+    /// Ignored by default: should the flag be lost, the box waits for a person and the run hangs.
+    /// To run: `cargo test --lib execute_tests::a_missing_file -- --ignored`
+    #[test]
+    #[ignore = "raises the real shell; a regression shows a modal box that waits for a person"]
+    fn a_missing_file_is_a_failure_not_a_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing-2904.bat");
+
+        let result = execute(&missing, None);
+
+        assert!(
+            matches!(result, Err(AppError::Io(_))),
+            "a missing file should be an I/O error: {result:?}"
         );
     }
 }

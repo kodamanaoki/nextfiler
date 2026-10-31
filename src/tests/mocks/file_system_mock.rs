@@ -90,6 +90,10 @@ pub struct MockFileSystem {
     /// `update_timestamps` を項目別に失敗させる（#2672）。`attribute_errors` と同じ形で、
     /// 呼び出しの記録の後に `Err` を返す。型を持てるので `Io` の種別などを注入できる。
     pub timestamp_errors: Arc<Mutex<HashMap<PathBuf, MakeError>>>,
+    /// `execute`（既定の動作で開く）を項目別に失敗させる（#2904）。`attribute_errors` と同じ形で、
+    /// 呼び出しの記録の後に `Err` を返す。型を持てるので、セキュリティ警告のキャンセル
+    /// （`OperationCancelled`）と本物の起動失敗（`Io`）を打ち分けられる。
+    pub execute_errors: Arc<Mutex<HashMap<PathBuf, MakeError>>>,
     /// `get_item(path)` を失敗させるパス（#1984）。
     ///
     /// [`errors`](Self::errors) と**別の枠**にしてあるのは、あちらを `get_item` にも効かせると
@@ -482,6 +486,7 @@ impl MockFileSystem {
             attribute_masks: Arc::new(Mutex::new(Vec::new())),
             attribute_errors: Arc::new(Mutex::new(HashMap::new())),
             timestamp_errors: Arc::new(Mutex::new(HashMap::new())),
+            execute_errors: Arc::new(Mutex::new(HashMap::new())),
             get_item_errors: Arc::new(Mutex::new(HashMap::new())),
             permanent_delete_errors: Arc::new(Mutex::new(HashMap::new())),
             get_item_script: Arc::new(Mutex::new(HashMap::new())),
@@ -1387,7 +1392,10 @@ impl ShellActionFileSystem for MockFileSystem {
             .lock()
             .unwrap()
             .push(CallLog::Execute(path.to_path_buf()));
-        Ok(())
+        match self.execute_errors.lock().unwrap().get(path).copied() {
+            Some(make) => Err(make()),
+            None => Ok(()),
+        }
     }
 
     fn edit(&self, path: &Path, _window: Option<isize>) -> Result<(), AppError> {
