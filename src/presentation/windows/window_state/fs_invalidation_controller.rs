@@ -163,11 +163,18 @@ impl FsInvalidationController {
     /// 交差する。
     ///
     /// **現在地は別の場所で、無効化した対象へ移動中のタブ**も（要求先 `in_flight_listing_path`
-    /// で拾い）列挙を捨てて移動を取り消す（#2889）。その列挙は手放した FS で走っており、
+    /// で拾い）列挙を捨てて移動を取り消し、**種別を問わず移動元に留める**（#2889）。移動元は
+    /// まだ有効な場所なので退避はしない。解除したドライブ（#1414）でも移動先を実体のパスへ
+    /// 読み替えて続けはしない——留めるだけで、手放した場所に着地する穴は塞がる。
+    ///
+    /// 実害が確かめられているのは接続（切断・削除）で、その列挙は手放した FS で走っており、
     /// `retire` は貸出中のセッションを奪わないので完走しうる——後着の完了が retire 済みの FS を
     /// 現在の FS に据える。接続管理ダイアログはモーダルだが、ダイアログを開く前に始まった大きな
-    /// フォルダーの列挙は閉じた後まで走る（SFTP の 6 万件で実測）。移動元はまだ有効な場所なので
-    /// 退避はせず、そこに留める。
+    /// フォルダーの列挙は閉じた後まで走る（SFTP の 6 万件で実測）。
+    ///
+    /// 取り消したタブがアクティブなら現在地を列挙し直す。現在地が検索結果（`search://`）なら
+    /// 検索の走査をやり直すことになる（「読み込み中」を出したまま列挙を失っており、残った
+    /// モデルを据え直す経路は無い）。
     ///
     /// [`Navigator::relocate_without_listing`]:
     ///     crate::application::navigator::Navigator::relocate_without_listing
@@ -181,9 +188,9 @@ impl FsInvalidationController {
                 .filter(|(_, tab)| invalidation.matches(tab.navigator.get_current_path()))
                 .map(|(index, _)| index)
                 .collect();
-            // 別の場所からこの対象へ移動中のタブ。列挙は手放した FS で走っており、後着の完了が
-            // `commit_navigation` でそれを現在の FS に据える（retire 済みなら以後の操作はすべて
-            // `FileSystemRetired`）。移動は取り消して現在地に留める——移動元はまだ有効な場所。
+            // 別の場所からこの対象へ移動中のタブ。後着の完了が `commit_navigation` で手放した
+            // 場所と FS を据える（接続なら retire 済みで、以後の操作はすべて `FileSystemRetired`）。
+            // 移動は取り消して現在地に留める——移動元はまだ有効な場所。
             let moving_in = Self::tabs_moving_into(state, pane_index, invalidation, &hits);
             for &tab_index in &moving_in {
                 log::info!(
