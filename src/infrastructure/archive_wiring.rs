@@ -1,13 +1,15 @@
-//! 書庫まわりの配線（#1972）。
+//! Wiring around archives (#1972).
 //!
-//! 書庫ごとの値——エンコーディング（#1502 / #1633）と鍵（#1397）——は、**閲覧側の provider と
-//! 書庫 FS の生成器へ同じ `Arc` を配る**ことで成り立っている。ネストした書庫の鍵はとくに
-//! 脆い: 生成器が一時パスを同一性の別名として登録し（[`ArchivePassword::alias`]）、provider が
-//! その一時パスで引き当てるので、**両者が別の `Arc` を持っていると鍵は届かない**。
+//! The per-archive values — the encoding (#1502 / #1633) and the key (#1397) — work by
+//! **handing the same `Arc` to the browsing-side provider and to the archive file system
+//! factory**. The key of a nested archive is especially fragile: the factory registers the
+//! temporary path as an alias of the identity ([`ArchivePassword::alias`]), and the provider looks
+//! it up by that temporary path, so **if the two hold different `Arc`s, the key never arrives**.
 //!
-//! 違う `Arc` を渡してもコンパイルは通り、テストも緑のままで、症状は「ネストした書庫で鍵を
-//! 入れても開かない」＝#1972 そのものへ静かに戻る。配線を組み立てる場所をここ 1 か所にして、
-//! **本番（`main`）とテストが同じ関数を通る**ようにしてある。
+//! Passing a different `Arc` still compiles and the tests stay green, and the symptom quietly goes
+//! back to "entering a key for a nested archive does not open it" = #1972 itself. The place where
+//! the wiring is assembled is made this single spot, so that **production (`main`) and the tests
+//! go through the same function**.
 //!
 //! [`ArchivePassword::alias`]: crate::application::archive_password::ArchivePassword::alias
 
@@ -16,11 +18,12 @@ use crate::application::archive_password::ArchivePassword;
 use crate::domain::archive_provider::{ArchiveFileSystemFactory, ArchiveProvider};
 use std::sync::Arc;
 
-/// 対応する全形式の provider と、書庫 FS の生成器を**同じ預かり所から**組む。
+/// Builds the providers of all supported formats and the archive file system factory **from the
+/// same custodian**.
 ///
-/// 並びは `FileSystemRouter` が先頭一致で評価する順序だが、各 provider の `supports()` は
-/// 互いに排他（単体圧縮の側が `.tar.gz` などの複合拡張子を除外する）なので、結果は順序に
-/// 依存しない。
+/// The order is the one in which `FileSystemRouter` evaluates by first match, but the `supports()`
+/// of the providers are mutually exclusive (the single-file compression side excludes compound
+/// extensions such as `.tar.gz`), so the result does not depend on the order.
 pub fn archive_wiring(
     encoding: Arc<ArchiveEncoding>,
     password: Arc<ArchivePassword>,
@@ -51,12 +54,14 @@ pub fn archive_wiring(
         Arc::new(Lz4ArchiveProvider),
         Arc::new(CabArchiveProvider),
         Arc::new(IsoArchiveProvider),
-        // LZH もエントリ名の文字コードを書庫の中に持たないので、同じ解決器を配る（#1633）。
-        // 既定は設定値ではなく provider が申告する CP932（`LZH_DEFAULT_CODE_PAGE`）。
+        // LZH also does not carry the character encoding of entry names inside the archive, so
+        // it is handed the same resolver (#1633). The default is not a setting value but the
+        // CP932 the provider declares (`LZH_DEFAULT_CODE_PAGE`).
         Arc::new(LzhArchiveProvider::new(encoding)),
     ];
-    // 生成器も同じ預かり所を持つ。ネストした書庫の一時パスを同一性の別名として登録するのは
-    // 生成の 1 点だけなので（#1972）、ここへ配らないと内側の書庫へ鍵が届かない。
+    // The factory holds the same custodian too. Registering the temporary path of a nested
+    // archive as an alias of the identity happens at the single point of creation (#1972), so
+    // unless the custodian is handed here, the key never reaches the inner archive.
     let factory: Box<dyn ArchiveFileSystemFactory> = Box::new(
         crate::infrastructure::archive_filesystem::ArchiveFileSystemFactoryImpl::new(password),
     );
@@ -77,11 +82,12 @@ mod tests {
             .join(name)
     }
 
-    /// **配線が rar の provider へ渡す預かり所は、呼び出し側が渡したものと同じ `Arc` である**
-    /// （#2151）。provider 単体のテストは自分で作った預かり所を渡すので、ここで別の `Arc`
-    /// （`RarArchiveProvider::default()`）を配ってもそちらは緑のまま——症状は「プロンプトで
-    /// 鍵を入れても rar が開かない」で、#1972 が zip / 7z で踏んだ穴と同じ。配線後に預けた鍵で
-    /// ヘッダー暗号化 rar が一覧できることで、同じ預かり所を見ていることを固定する。
+    /// **The custodian the wiring hands to the rar provider is the same `Arc` the caller passed**
+    /// (#2151). The provider's own tests pass a custodian they made themselves, so even if a
+    /// different `Arc` (`RarArchiveProvider::default()`) were handed out here, those would stay
+    /// green — the symptom is "rar does not open even after entering the key at the prompt", the
+    /// same hole #1972 stepped into with zip / 7z. That a header-encrypted rar can be listed with
+    /// a key stored after the wiring pins down that it looks at the same custodian.
     #[test]
     fn the_wiring_hands_the_rar_provider_the_shared_password_store() {
         let store = Arc::new(ArchivePassword::new());
@@ -90,24 +96,25 @@ mod tests {
         let rar = providers
             .iter()
             .find(|p| p.supported_extensions() == ["rar"])
-            .expect("rar の provider が配線に無い");
+            .expect("the rar provider is missing from the wiring");
         let archive_path = fixture_path("rar5_encrypted_headers.rar");
 
-        // 前提: 預ける前は鍵が要る（材料と配線が狙った形になっている）。
+        // Precondition: a key is needed before storing one (the material and the wiring have the
+        // intended shape).
         assert!(matches!(
             rar.list_entries(&archive_path, None),
             Err(AppError::ArchivePasswordRequired(_))
         ));
 
-        // 配線の後に、呼び出し側が持つ `Arc` へ預ける——provider が別の預かり所を見ていれば
-        // 届かない。
+        // After the wiring, store into the `Arc` the caller holds — if the provider looked at a
+        // different custodian, it would not arrive.
         store.set(
             &ArchiveIdentity::physical(archive_path.clone()),
             Some("password".to_string()),
         );
         let entries = rar
             .list_entries(&archive_path, None)
-            .expect("配線後に預けた鍵で一覧できるべき");
+            .expect("should be listable with the key stored after wiring");
         assert_eq!(
             entries.iter().map(|e| e.path.as_str()).collect::<Vec<_>>(),
             vec![".gitignore"]
@@ -118,7 +125,7 @@ mod tests {
         );
     }
 
-    /// 尋ねられたら固定の鍵を 1 度だけ返す source。
+    /// A source that returns a fixed key just once when asked.
     struct FixedKeySource(&'static str);
 
     impl crate::domain::file_system::ArchivePasswordSource for FixedKeySource {
@@ -128,14 +135,14 @@ mod tests {
         fn accept(&self, _archive_path: &Path, _password: &str) {}
     }
 
-    /// **`archive_wiring` が組み立てる factory は、呼び出し側が渡した `store` と同じ `Arc` を
-    /// `ArchiveFileSystem` へ持たせる**（#2187）。ここで別の `Arc` を持たせると、
-    /// `open_read_with_password` が呼び出し側の預かり所を見ずに毎回尋ね続ける
-    /// （#2151 / #1972 と同型の配線ミス）。
+    /// **The factory `archive_wiring` builds gives the `ArchiveFileSystem` the same `Arc` as the
+    /// `store` the caller passed** (#2187). If it held a different `Arc` here,
+    /// `open_read_with_password` would keep asking every time without looking at the caller's
+    /// custodian (a wiring mistake of the same type as #2151 / #1972).
     ///
-    /// 材料は rar4（`-p`、ヘッダー平文）——一覧までは鍵なしで通り、本文を読む
-    /// `open_read_with_password` だけが鍵を要求するので、この入口が実際に呼び出し側の預かり所を
-    /// 引いていることを固定できる。
+    /// The material is rar4 (`-p`, plain-text headers) — listing passes without a key, and only
+    /// `open_read_with_password`, which reads the body, demands one, so it can pin down that this
+    /// entry point really consults the caller's custodian.
     #[test]
     fn factory_hands_the_shared_store_to_the_archive_fs() {
         let store = Arc::new(ArchivePassword::new());
@@ -144,7 +151,7 @@ mod tests {
         let rar_provider = providers
             .iter()
             .find(|p| p.supported_extensions() == ["rar"])
-            .expect("rar の provider が配線に無い")
+            .expect("the rar provider is missing from the wiring")
             .clone();
         let archive_path = fixture_path("rar4_encrypted_files.rar");
 
@@ -155,7 +162,7 @@ mod tests {
         std::io::Read::read_to_end(
             &mut fs
                 .open_read_with_password(Path::new(".gitignore"), Some(&source))
-                .expect("鍵を尋ねて読めるはず"),
+                .expect("should ask for the key and be able to read"),
             &mut buf,
         )
         .expect("read failed");
@@ -164,20 +171,22 @@ mod tests {
         assert_eq!(
             store.password_for_identity(&ArchiveIdentity::physical(archive_path)),
             Some("unrar".to_string()),
-            "呼び出し側が渡した store へ鍵が預かられていない"
+            "the key was not stored in the store the caller passed"
         );
     }
 
-    /// **鍵の導線（`accepts_password`）を申告する形式の顔ぶれを固定する**（#2177）——
-    /// 本番の配線で `ArchivePassword` を受け取っている zip / 7z / rar の 3 つと過不足なく一致
-    /// すること。
+    /// **Pins down the lineup of formats that declare the key route (`accepts_password`)** (#2177)
+    /// — it must match, with nothing missing or extra, the 3 of zip / 7z / rar that receive an
+    /// `ArchivePassword` in the production wiring.
     ///
-    /// 見ているのは**申告**であって、配線が実際に預かり所を渡したかではない（そちらは rar を
-    /// 上の `the_wiring_hands_the_rar_provider_the_shared_password_store` が実測している）。
-    /// 対応形式が増えたときに `accepts_password` の上書きだけ書き忘れると、鍵を入れる導線
-    /// （明示コマンド／プレビューの案内）が出し分けの根拠を失って黙って出なくなる。逆に、
-    /// 鍵を引かない形式が誤って `true` を申告すると、開けない書庫に導線だけ出る。どちらも
-    /// この固定値との食い違いで赤になる。
+    /// What it looks at is the **declaration**, not whether the wiring actually handed over the
+    /// custodian (that is measured for rar by
+    /// `the_wiring_hands_the_rar_provider_the_shared_password_store` above). If a format is added
+    /// and only the `accepts_password` override is forgotten, the route for entering a key (the
+    /// explicit command / the preview guidance) loses the basis for showing or hiding it and
+    /// silently stops appearing. Conversely, if a format that does not consult a key wrongly
+    /// declares `true`, the route appears for an archive that cannot be opened. Either turns red
+    /// by the mismatch with this pinned value.
     #[test]
     fn every_provider_that_reads_the_password_store_accepts_a_password() {
         let (providers, _factory) = archive_wiring(
@@ -192,7 +201,7 @@ mod tests {
         assert_eq!(
             accepting,
             std::collections::BTreeSet::from(["zip", "7z", "rar"]),
-            "鍵を引く provider の申告が過不足している: {accepting:?}"
+            "the declarations of the providers that consult a key are off: {accepting:?}"
         );
     }
 }

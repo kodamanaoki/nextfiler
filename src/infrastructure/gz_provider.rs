@@ -9,12 +9,13 @@ use std::io::Read;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
-/// 単体 .gz / .bz2 ファイル用プロバイダー。
-/// アーカイブとして開くと、圧縮前のファイル（拡張子を除いた名前）1エントリを返す。
+/// A provider for standalone .gz / .bz2 files.
+/// When opened as an archive, it returns one entry: the file before compression (the name without
+/// the extension).
 #[derive(Default)]
 pub struct GzArchiveProvider;
 
-/// `.gz` / `.bz2` 拡張子を除いた内部ファイル名を返す。
+/// Returns the inner file name with the `.gz` / `.bz2` extension removed.
 fn inner_name(path: &Path) -> String {
     let file_name = path
         .file_name()
@@ -35,7 +36,7 @@ impl ArchiveProvider for GzArchiveProvider {
         &["gz", "bz2"]
     }
 
-    // .tar.gz / .tar.bz2 は TarArchiveProvider が担当するため除外する
+    // .tar.gz / .tar.bz2 are handled by TarArchiveProvider, so they are excluded
     fn supports(&self, path: &Path) -> bool {
         let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
             return false;
@@ -62,11 +63,11 @@ impl ArchiveProvider for GzArchiveProvider {
         let (size, last_modified) = match ext.as_str() {
             "gz" => {
                 let mut file = ArchiveSource::open(archive_path, cancel).map_err(AppError::Io)?;
-                // gzip ヘッダー: bytes 4-7 = MTIME (little-endian u32, Unix timestamp)
+                // gzip header: bytes 4-7 = MTIME (little-endian u32, Unix timestamp)
                 let mut buf = [0u8; 8];
                 file.read_exact(&mut buf).map_err(AppError::Io)?;
                 let mtime = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
-                // gzip トレーラー末尾 4 バイト = ISIZE (元ファイルサイズ mod 2^32)
+                // gzip trailer, last 4 bytes = ISIZE (original file size mod 2^32)
                 file.seek(SeekFrom::End(-4)).map_err(AppError::Io)?;
                 let mut isize_buf = [0u8; 4];
                 file.read_exact(&mut isize_buf).map_err(AppError::Io)?;
@@ -80,8 +81,8 @@ impl ArchiveProvider for GzArchiveProvider {
                 (size, last_modified)
             }
             _ => {
-                // bz2 はフォーマット上サイズ情報を持たないため size=0、
-                // last_modified は xz/zst/lz4 と同様に fs メタデータから取得
+                // bz2 has no size information in the format, so size=0, and
+                // last_modified is taken from the fs metadata, as with xz/zst/lz4
                 let last_modified = std::fs::metadata(archive_path)
                     .ok()
                     .and_then(|m| m.modified().ok());
@@ -135,8 +136,9 @@ impl ArchiveProvider for GzArchiveProvider {
         read_entry_limited(archive_path, entry_path, u64::MAX, cancel)
     }
 
-    /// 列挙時のサイズは当てにならない（`.bz2` は `0`、`.gz` の ISIZE は 2^32 の剰余）ため、
-    /// 展開するバイト数そのものを `limit` で抑える（#1091）。
+    /// The size at listing time cannot be relied on (`.bz2` gives `0`, and the ISIZE of `.gz` is
+    /// a remainder modulo 2^32), so the number of bytes actually extracted is bounded by `limit`
+    /// (#1091).
     fn read_entry_bounded(
         &self,
         archive_path: &Path,
@@ -148,7 +150,8 @@ impl ArchiveProvider for GzArchiveProvider {
     }
 }
 
-/// エントリ内容を先頭 `limit` バイトまで読む。`read_entry` / `read_entry_bounded` の実体。
+/// Reads the entry contents up to the first `limit` bytes. The body of `read_entry` /
+/// `read_entry_bounded`.
 fn read_entry_limited(
     archive_path: &Path,
     entry_path: &Path,
@@ -171,9 +174,10 @@ fn read_entry_limited(
     decode_prefix(source, &ext, limit)
 }
 
-/// `ext` に応じた復号器を通して先頭 `limit` バイトを読む。**読み口の記録は先に見る**（#2088）。
-/// 復号中に `ArchiveSource` が再開を使い切ると、`read_prefix` は復号器が包み直した失敗を
-/// 返すが、読み口が自分の失敗を記録していれば出所は環境側で、原因をそのまま返す。
+/// Reads the first `limit` bytes through the decoder chosen by `ext`. **Look at the reader's
+/// record first** (#2088). When `ArchiveSource` runs out of resumes during decoding,
+/// `read_prefix` returns a failure re-wrapped by the decoder, but if the reader has recorded its
+/// own failure, the source is on the environment's side and the cause is returned as it is.
 fn decode_prefix<'a, O: SourceOpener + 'a>(
     source: ArchiveSource<'a, O>,
     ext: &str,
@@ -203,8 +207,8 @@ mod tests {
     use std::fs::File;
     use std::io::Write;
 
-    /// 契約ハーネス用の gzip タイムスタンプ。`0`（= 日時なし）だと
-    /// 「last_modified を取得できる」という共通契約を確かめられないため、明示的に埋める。
+    /// The gzip timestamp for the contract harness. With `0` (= no date-time), the shared contract
+    /// "last_modified is obtainable" cannot be checked, so it is filled in explicitly.
     const HARNESS_MTIME: u32 = 1_700_000_000;
 
     fn create_gz(path: &Path, content: &[u8]) {
@@ -237,7 +241,7 @@ mod tests {
         create_gz_with_mtime(path, content, HARNESS_MTIME);
     }
 
-    /// `.gz` は展開後サイズ（ISIZE）を持つが、圧縮後サイズは申告しない。
+    /// `.gz` has the extracted size (ISIZE), but does not report the compressed size.
     #[test]
     fn gz_satisfies_the_single_file_archive_contract() {
         assert_single_file_archive_provider(
@@ -254,7 +258,8 @@ mod tests {
         );
     }
 
-    /// `.bz2` はフォーマット上サイズ情報を持たないため、展開後・圧縮後とも `0`。
+    /// `.bz2` has no size information in the format, so both the extracted and the compressed
+    /// size are `0`.
     #[test]
     fn bz2_satisfies_the_single_file_archive_contract() {
         assert_single_file_archive_provider(
@@ -271,12 +276,14 @@ mod tests {
         );
     }
 
-    /// `read_entry_bounded()` がストリームの末尾まで復号していないことを、**読み取りの境界**で
-    /// 検証する（#1091）。
+    /// Verifies, at the **read boundary**, that `read_entry_bounded()` does not decode to the end
+    /// of the stream (#1091).
     ///
-    /// gzip の末尾を削った（CRC32 + ISIZE を欠いた）ファイルを作る。最後まで読む実装は
-    /// トレーラーに達して失敗するので、先頭だけ取る実装との違いがバイト数ではなく成否として
-    /// 現れる。単体圧縮は列挙サイズが当てにならないため、この経路の防御は上限のみが頼り。
+    /// Creates a gzip file with its tail cut off (lacking the CRC32 + ISIZE). An implementation
+    /// that reads to the end reaches the trailer and fails, so the difference from an
+    /// implementation that takes only the head shows up as success or failure rather than as a byte
+    /// count. A standalone compression cannot rely on the listed size, so the only defense on this
+    /// route is the limit.
     #[test]
     fn bounded_read_stops_before_the_end_of_the_stream() {
         let dir = tempfile::tempdir().unwrap();
@@ -284,7 +291,7 @@ mod tests {
         let content: Vec<u8> = std::iter::repeat_n(b'q', 64 * 1024).collect();
         create_gz(&gz_path, &content);
 
-        // gzip トレーラー（CRC32 + ISIZE の 8 バイト）を落として「最後まで読めない」状態にする。
+        // Drop the gzip trailer (8 bytes of CRC32 + ISIZE) to make it "unreadable to the end".
         let raw = std::fs::read(&gz_path).unwrap();
         std::fs::write(&gz_path, &raw[..raw.len() - 8]).unwrap();
 
@@ -293,12 +300,12 @@ mod tests {
             provider
                 .read_entry(&gz_path, Path::new("data.txt"), None)
                 .is_err(),
-            "末尾まで復号する実装は失敗するはず（テストの前提の確認）"
+            "an implementation that decodes to the end should fail (checking the premise of the test)"
         );
 
         let prefix = provider
             .read_entry_bounded(&gz_path, Path::new("data.txt"), 32, None)
-            .expect("上限まで復号するだけなら末尾に達しないので成功するはず");
+            .expect("decoding only up to the limit does not reach the end, so it should succeed");
         assert_eq!(prefix, &content[..32]);
     }
 
@@ -324,7 +331,7 @@ mod tests {
     fn test_gz_mtime_zero_gives_none() {
         let temp_dir = tempfile::tempdir().unwrap();
         let archive_path = temp_dir.path().join("data.txt.gz");
-        // GzEncoder::new はデフォルトで mtime=0
+        // GzEncoder::new defaults to mtime=0
         create_gz(&archive_path, b"data");
 
         let provider = GzArchiveProvider;
@@ -332,9 +339,10 @@ mod tests {
         assert_eq!(entries[0].last_modified, None);
     }
 
-    // ── 読み口の記録（#2088）────────────────────────────────────────────────
+    // ── The reader's record (#2088) ─────────────────────────────────────────
 
-    /// 決定的な擬似乱数列（LCG）。`archive_source::tests::pseudo_random_bytes` と同じ生成式。
+    /// A deterministic pseudo-random sequence (LCG). The same generator formula as
+    /// `archive_source::tests::pseudo_random_bytes`.
     fn pseudo_random_bytes(len: usize) -> Vec<u8> {
         let mut state: u64 = 0x1234_5678_9abc_def0;
         (0..len)
@@ -347,9 +355,10 @@ mod tests {
             .collect()
     }
 
-    /// **復号中に読み口が再開し切れなければ、`ArchiveError` ではなく `Io` として返る**
-    /// （#2088）。`GzDecoder` は読み口の I/O 失敗を自分のエラーへ包むため、`decode_prefix` が
-    /// 読み口の記録を先に見ていないと環境側の失敗が別の分類に化ける。
+    /// **If the reader cannot resume during decoding, it comes back as `Io`, not as
+    /// `ArchiveError`** (#2088). `GzDecoder` wraps the reader's I/O failure into its own error, so
+    /// unless `decode_prefix` looks at the reader's record first, a failure on the environment's
+    /// side turns into a different classification.
     #[test]
     fn a_source_failure_while_decoding_is_reported_as_io() {
         use crate::infrastructure::local_filesystem::archive_source::testing::Script;
@@ -361,24 +370,25 @@ mod tests {
         let bytes = std::fs::read(&gz_path).unwrap();
 
         let script = Script::new(bytes);
-        // MAX_RETRIES (3) を超える回数——再開し続けても最後には諦める。
+        // More times than MAX_RETRIES (3) — even if it keeps resuming, it gives up in the end.
         for _ in 0..10 {
             script.schedule_read_failure(0, ERROR_UNEXP_NET_ERR.0 as i32);
         }
         let source = ArchiveSource::with_opener(script, std::time::Duration::ZERO, None)
-            .expect("open は成功する");
+            .expect("open succeeds");
 
         let err = match decode_prefix(source, "gz", u64::MAX) {
-            Ok(_) => panic!("読み口が失敗し続けているのに復号できてしまった"),
+            Ok(_) => panic!("it decoded even though the reader keeps failing"),
             Err(e) => e,
         };
         assert!(
             matches!(&err, AppError::Io(e) if e.raw_os_error() == Some(ERROR_UNEXP_NET_ERR.0 as i32)),
-            "Io ではなく別の分類で戻った: {err:?}"
+            "came back with a different classification instead of Io: {err:?}"
         );
     }
 
-    /// **復号中の一過性の失敗は、開き直して再開すれば普通に復号できる**（#2088）。
+    /// **A transient failure during decoding decodes normally once reopened and resumed**
+    /// (#2088).
     #[test]
     fn a_transient_source_failure_is_retried_while_decoding() {
         use crate::infrastructure::local_filesystem::archive_source::testing::Script;
@@ -394,11 +404,11 @@ mod tests {
         script.schedule_read_failure(bytes.len() as u64 / 2, ERROR_UNEXP_NET_ERR.0 as i32);
         let opens = script.opens.clone();
         let source = ArchiveSource::with_opener(script, std::time::Duration::ZERO, None)
-            .expect("open は成功する");
+            .expect("open succeeds");
 
-        let decoded =
-            decode_prefix(source, "gz", u64::MAX).expect("一過性の失敗は再開して復号できるべき");
+        let decoded = decode_prefix(source, "gz", u64::MAX)
+            .expect("a transient failure should be resumed and decoded");
         assert_eq!(decoded, content);
-        assert_eq!(opens.get(), 2, "初回 + 再開 1 回のはず");
+        assert_eq!(opens.get(), 2, "should be the first open + 1 resume");
     }
 }

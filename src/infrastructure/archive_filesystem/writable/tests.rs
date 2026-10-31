@@ -23,7 +23,8 @@ fn make_zip(path: &Path, entries: &[(&str, Option<&[u8]>)]) {
     writer.finish().unwrap();
 }
 
-/// 書庫の (名前, 中身) を名前順で返す。ディレクトリの名前は末尾 `/` つき。
+/// Returns the (name, contents) pairs of the archive in name order. Directory names have a
+/// trailing `/`.
 fn read_all(path: &Path) -> Vec<(String, Vec<u8>)> {
     use std::io::Read;
     let mut archive = zip::ZipArchive::new(File::open(path).unwrap()).unwrap();
@@ -77,7 +78,7 @@ fn a_physical_zip_is_writable_and_nested_or_non_zip_archives_are_not() {
     let f = fixture(&[("a.txt", Some(b"a"))]);
     assert!(f.fs.as_writable().is_some());
 
-    // ネスト（一時コピー）: guard 付きは ZIP でも読み取り専用。
+    // Nested (a temporary copy): one with a guard is read-only even if it is a ZIP.
     let nested = ArchiveFileSystem::with_temp_guards(
         f.zip.clone(),
         Arc::new(ZipArchiveProvider::default()),
@@ -85,7 +86,7 @@ fn a_physical_zip_is_writable_and_nested_or_non_zip_archives_are_not() {
     );
     assert!(nested.as_writable().is_none());
 
-    // 編集口を持たない形式。
+    // A format that has no editor.
     let other = ArchiveFileSystem::new(f.zip.clone(), Arc::new(MockArchiveProvider));
     assert!(other.as_writable().is_none());
 }
@@ -96,12 +97,13 @@ fn leading_slash_paths_are_normalized() {
     assert!(f.fs.exists(Path::new("/a.txt")));
     assert!(f.fs.exists(Path::new("d\\b.txt")));
     assert_eq!(f.fs.get_item(Path::new("\\a.txt")).unwrap().name, "a.txt");
-    // 返すパスは `list_directory` と同じ形（先頭 `/` なし）。
+    // The returned path has the same form as `list_directory` (no leading `/`).
     assert_eq!(
         f.fs.get_item(Path::new("/d/b.txt")).unwrap().path,
         PathBuf::from("d/b.txt")
     );
-    // 作る側も同じ入口を通る: 先頭 `/` つきの親でも衝突を見つける。
+    // The creating side goes through the same entry point: it finds a collision even with a
+    // parent that has a leading `/`.
     let w = writable(&f);
     assert!(matches!(
         w.create_file(Path::new("/"), "a.txt", None),
@@ -109,9 +111,10 @@ fn leading_slash_paths_are_normalized() {
     ));
 }
 
-/// 読み出し側も先頭 `/` つきのパスで引ける（#1477 の実機検証で発見）。転送の宛先は
-/// `join_child("", name)` が `"/name"` に組み、その形のまま移動の Undo 記録に残る——Undo は
-/// それを出所として読むので、読み出し側が落とさないと `entry not found: /y.txt` で失敗した。
+/// The reading side can also look up a path with a leading `/` (found in the real-machine
+/// verification of #1477). The destination of a transfer is assembled as `"/name"` by
+/// `join_child("", name)`, and stays in that form in the Undo record of a move — Undo reads it as
+/// the source, so unless the reading side strips it, it failed with `entry not found: /y.txt`.
 #[test]
 fn reads_accept_the_leading_slash_form_recorded_by_transfers() {
     use std::io::Read;
@@ -150,7 +153,7 @@ fn a_writer_dropped_without_flush_changes_nothing() {
     assert_eq!(replace_count(&f.zip), 0);
     assert_eq!(std::fs::read(&f.zip).unwrap(), before);
 
-    // バッチ中でも、flush されなかった書き込みは commit に載らない。
+    // Even during a batch, a write that was not flushed does not go into the commit.
     let w = writable(&f);
     w.begin_write_batch().unwrap();
     write_through(w, "new.txt", b"partial", false);
@@ -167,19 +170,20 @@ fn flush_outside_a_batch_commits_immediately() {
         .open_write(Path::new("new.txt"), None, None, None)
         .unwrap();
     writer.write_all(b"hello").unwrap();
-    assert_eq!(replace_count(&f.zip), 0, "flush 前は変わらない");
+    assert_eq!(replace_count(&f.zip), 0, "nothing changes before flush");
     writer.flush().unwrap();
     assert_eq!(replace_count(&f.zip), 1);
     assert!(read_all(&f.zip).contains(&("new.txt".to_string(), b"hello".to_vec())));
     drop(writer);
-    assert_eq!(replace_count(&f.zip), 1, "drop では書き直さない");
+    assert_eq!(replace_count(&f.zip), 1, "drop does not rewrite");
 }
 
 #[test]
 fn flush_error_outside_a_batch_is_returned_from_flush() {
     let f = fixture(&[("a.txt", Some(b"a"))]);
     let w = writable(&f);
-    // 種類の食い違いを開く前に確かめる（書庫を読む）ので、排他で握るのは writer を開いたあと。
+    // A kind mismatch is checked before opening (it reads the archive), so the exclusive hold
+    // comes after the writer is opened.
     let mut writer = w
         .open_write(Path::new("new.txt"), None, None, None)
         .unwrap();
@@ -212,7 +216,7 @@ fn delete_rename_duplicate_create_dir_create_file_apply_once_each() {
         w.create_dir(Path::new(""), "newdir", None),
         Err(AppError::AlreadyExists(_))
     ));
-    assert_eq!(replace_count(&f.zip), 1, "失敗は書き直さない");
+    assert_eq!(replace_count(&f.zip), 1, "a failure does not rewrite");
 
     assert_eq!(
         w.create_file(Path::new("newdir"), "e.txt", None).unwrap(),
@@ -228,7 +232,7 @@ fn delete_rename_duplicate_create_dir_create_file_apply_once_each() {
     assert_eq!(dup, Some(PathBuf::from("a2.txt")));
     assert_eq!(replace_count(&f.zip), 4);
 
-    // 2 件を 1 回の書き直しで消す。
+    // Delete 2 items in a single rewrite.
     w.delete_items(
         &[PathBuf::from("a.txt"), PathBuf::from("/d")],
         None,
@@ -245,7 +249,7 @@ fn delete_rename_duplicate_create_dir_create_file_apply_once_each() {
     assert!(listed.contains(&"newdir/e.txt"));
     assert!(!listed.contains(&"a.txt") && !listed.iter().any(|n| n.starts_with("d/")));
     assert!(!listed.contains(&"old.txt"));
-    // 複製の中身は出所のまま。
+    // The contents of the duplicate stay the same as the source.
     assert!(after.contains(&("a2.txt".to_string(), b"a".to_vec())));
 }
 
@@ -260,7 +264,7 @@ fn delete_items_returns_no_trash_and_declares_permanent() {
     let trashed = w
         .delete_items(&[PathBuf::from("a.txt")], None, None, Some(&progress), None)
         .unwrap();
-    assert!(trashed.is_empty(), "Undo の材料は無い");
+    assert!(trashed.is_empty(), "there is no material for Undo");
     assert_eq!(*calls.lock().unwrap(), vec![1]);
     w.delete_items_permanently(&[PathBuf::from("b.txt")], None, None, None, None)
         .unwrap();
@@ -281,7 +285,7 @@ fn exists_sees_staged_additions_during_a_batch() {
 
     assert!(f.fs.exists(Path::new("d")));
     assert!(f.fs.exists(Path::new("/d/x.txt")));
-    // 祖先ディレクトリも在る（書庫に明示エントリが無くても）。
+    // The ancestor directories exist too (even if the archive has no explicit entry).
     assert!(f.fs.exists(Path::new("deep/er")));
     assert_eq!(
         f.fs.get_item(Path::new("d")).unwrap().file_type,
@@ -291,15 +295,15 @@ fn exists_sees_staged_additions_during_a_batch() {
     assert_eq!((file.file_type, file.size), (FileType::File, 3));
     assert!(file.last_modified.is_some());
     assert!(!f.fs.exists(Path::new("nothing")));
-    // 既存はそのまま見える。
+    // Existing ones remain visible as they are.
     assert!(f.fs.exists(Path::new("a.txt")));
-    // 重複作成も仮置きを見て断る。
+    // A duplicate creation is also refused by looking at the staged ones.
     assert!(matches!(
         w.create_dir(Path::new(""), "d", None),
         Err(AppError::AlreadyExists(_))
     ));
 
-    // 書庫は commit まで変わらない。
+    // The archive does not change until commit.
     assert_eq!(replace_count(&f.zip), 0);
     assert_eq!(names(&f.zip), vec!["a.txt"]);
     let provider = ZipArchiveProvider::with_code_page(932);
@@ -312,11 +316,11 @@ fn exists_sees_staged_additions_during_a_batch() {
     );
 
     w.commit_write_batch().unwrap();
-    assert_eq!(replace_count(&f.zip), 1, "バッチ全体で 1 回");
+    assert_eq!(replace_count(&f.zip), 1, "once for the whole batch");
     let listed = names(&f.zip);
     assert!(listed.contains(&"d/x.txt".to_string()));
     assert!(listed.contains(&"deep/er/y.txt".to_string()));
-    // commit 後は仮置きでなく書庫が答える。
+    // After commit, the archive answers, not the staged ones.
     assert!(f.fs.exists(Path::new("d/x.txt")));
 }
 
@@ -350,7 +354,7 @@ fn update_timestamps_in_a_batch_amends_the_staged_entry_or_retimes_an_existing_o
             .duration_since(want)
             .unwrap_or_else(|e| e.duration())
             .as_secs();
-        // DOS 日時は 2 秒精度・現地壁時計。
+        // A DOS date-time has 2-second precision and is a local wall clock.
         assert!(diff <= 3, "{name}: {diff}s");
     };
     within("n.txt", t1);
@@ -374,7 +378,7 @@ fn a_failed_commit_discards_the_staged_writes() {
     write_through(w, "n.txt", b"n", true);
     w.create_dir(Path::new(""), "d", None).unwrap();
 
-    // 書庫を共有なしで開いておき、書き換えを失敗させる。
+    // Hold the archive open with no sharing, to make the rewrite fail.
     let hold = File::options()
         .read(true)
         .share_mode(0)
@@ -385,11 +389,11 @@ fn a_failed_commit_discards_the_staged_writes() {
     assert_eq!(std::fs::read(&f.zip).unwrap(), before);
     assert_eq!(replace_count(&f.zip), 0);
 
-    // 仮置きは捨てられ、バッチは閉じている: 次の commit は何も確定しない。
+    // The staged files are discarded and the batch is closed: the next commit settles nothing.
     assert!(!f.fs.exists(Path::new("n.txt")));
     w.commit_write_batch().unwrap();
     assert_eq!(std::fs::read(&f.zip).unwrap(), before);
-    // 次のバッチは前のバッチの追加を持ち越さない。
+    // The next batch does not carry over the additions of the previous batch.
     w.begin_write_batch().unwrap();
     write_through(w, "m.txt", b"m", true);
     w.commit_write_batch().unwrap();
@@ -404,10 +408,10 @@ fn nested_batches_commit_once_at_the_outermost() {
     w.begin_write_batch().unwrap();
     write_through(w, "n.txt", b"n", true);
     w.commit_write_batch().unwrap();
-    assert_eq!(replace_count(&f.zip), 0, "内側の commit では確定しない");
+    assert_eq!(replace_count(&f.zip), 0, "an inner commit does not settle");
     w.commit_write_batch().unwrap();
     assert_eq!(replace_count(&f.zip), 1);
-    // 対でない commit は何もしない。
+    // An unpaired commit does nothing.
     w.commit_write_batch().unwrap();
     assert_eq!(replace_count(&f.zip), 1);
 }
@@ -441,11 +445,11 @@ fn open_write_refuses_a_path_whose_kind_conflicts() {
     let w = writable(&f);
     let before = std::fs::read(&f.zip).unwrap();
     let refused = |r: Result<Box<dyn Write + Send>, AppError>| {
-        let err = r.err().expect("断られるはず");
+        let err = r.err().expect("should be refused");
         assert!(matches!(err, AppError::AlreadyExists(_)), "{err:?}");
     };
 
-    // バッチの外: 既存のフォルダーの上へファイル、既存のファイルの下へ書く。
+    // Outside a batch: a file on top of an existing folder, writing under an existing file.
     refused(w.open_write(Path::new("d"), None, None, None));
     refused(w.open_write(Path::new("f/y"), None, None, None));
     refused(w.open_write(Path::new("d/x/z"), None, None, None));
@@ -458,7 +462,7 @@ fn open_write_refuses_a_path_whose_kind_conflicts() {
         Err(AppError::AlreadyExists(_))
     ));
 
-    // バッチ中: 仮置きしたファイルの下 / 仮置きしたフォルダーの上も同じ。
+    // During a batch: under a staged file / on top of a staged folder is the same.
     w.begin_write_batch().unwrap();
     write_through(w, "n", b"n", true);
     write_through(w, "m/k", b"k", true);
@@ -468,7 +472,7 @@ fn open_write_refuses_a_path_whose_kind_conflicts() {
         w.create_dir_impl(Path::new("n"), "q", None),
         Err(AppError::AlreadyExists(_))
     ));
-    // 断られても、バッチの他の項目は生きている。
+    // Even when refused, the other items of the batch stay alive.
     w.commit_write_batch().unwrap();
     assert_eq!(replace_count(&f.zip), 1);
     assert!(f.fs.exists(Path::new("n")));
@@ -487,7 +491,7 @@ fn update_timestamps_on_a_missing_path_fails_now_not_at_commit() {
         .update_timestamps(Path::new("nope.txt"), None, Some(t), None, None)
         .unwrap_err();
     assert!(matches!(err, AppError::PathNotFound(_)), "{err:?}");
-    // 失敗はその場で返り、バッチ全体は落ちない。
+    // The failure is returned on the spot, and the whole batch does not fail.
     w.commit_write_batch().unwrap();
     assert_eq!(replace_count(&f.zip), 1);
     assert!(f.fs.exists(Path::new("n.txt")));
@@ -506,12 +510,13 @@ fn a_write_from_another_thread_during_a_batch_is_applied_immediately() {
             .any(|e| e.name == name)
     };
 
-    // スレッド A がバッチを開いて 1 件積む。
+    // Thread A opens a batch and queues one item.
     w.begin_write_batch().unwrap();
     write_through(w, "from_a.txt", b"a", true);
     assert_eq!(replace_count(&f.zip), 0);
 
-    // スレッド B の書き込みは A のバッチへ取り込まれず、flush でその場で書庫へ入る。
+    // Thread B's write is not taken into A's batch; on flush it goes into the archive on the
+    // spot.
     std::thread::scope(|scope| {
         scope
             .spawn(|| write_through(w, "from_b.txt", b"b", true))
@@ -519,10 +524,10 @@ fn a_write_from_another_thread_during_a_batch_is_applied_immediately() {
             .unwrap();
     });
     assert_eq!(replace_count(&f.zip), 1);
-    assert!(listed("from_b.txt"), "A の commit 前に見える");
-    assert!(!listed("from_a.txt"), "A の分はまだ確定していない");
+    assert!(listed("from_b.txt"), "visible before A's commit");
+    assert!(!listed("from_a.txt"), "A's part is not settled yet");
 
-    // A の commit は A の分だけを足す。
+    // A's commit adds only A's part.
     w.commit_write_batch().unwrap();
     assert_eq!(replace_count(&f.zip), 2);
     assert!(listed("from_a.txt"));
