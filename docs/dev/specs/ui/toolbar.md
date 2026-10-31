@@ -69,7 +69,7 @@ pub struct Toolbar {
 
 ## 3. 掲載コマンド
 
-id・表示名・グリフ・ショートカット表記・有効条件は [`command_registry`](../../../../src/presentation/command_registry.rs)（#876）が単一ソースとして持ちます。`toolbar/commands.rs` は**どのコマンドをどこにどの順で並べるか**（レイアウト）だけを持ち、その実効構成は**既定構成に `config.toml` の `[command_bar]`（#2604、[configuration.md §1.38](../operations/configuration.md#138-コマンドバーcommand_bar)）を重ねたもの**です。
+id・表示名・グリフ・ショートカット表記・有効条件は [`command_registry`](../../../../src/presentation/command_registry.rs)（#876）が単一ソースとして持ちます。`toolbar/commands.rs` は**どのコマンドをどこにどの順で並べるか**（レイアウト）だけを持ち、その実効構成は**既定構成に `config.toml` の `[command_bar]`（#2604、[configuration.md §1.38](../operations/configuration.md#138-command-bar-command_bar)）を重ねたもの**です。
 
 ### 実効構成
 

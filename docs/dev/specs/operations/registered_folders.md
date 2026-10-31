@@ -33,7 +33,7 @@ pub struct RegisteredFolder {
 
 - An entry that lacks `path` (or has only whitespace) causes **only that entry** to be discarded at load
   time (#1289). The whole config file and the other entries are not dragged along. For the details, see
-  [configuration specification](configuration.md#エラーハンドリング方針).
+  [configuration specification](configuration.md#error-handling-policy).
 - `display_label()` returns `label` if there is one, otherwise the last component of `path`. When `path`
   starts with `https://` / `file://` / `archive://`, the last component is URL-decoded into a form that
   is easy for people to read (native paths are not decoded, so that a `%` in the name of an existing
@@ -98,7 +98,7 @@ pub struct RegisteredFolderManager {
 | `to_vec()` | Returns the current state as `Vec<RegisteredFolder>` (for saving the settings) |
 | `generation() -> u64` | The generation of the list (#1431). Advances only for those of `add` / `add_with_label` / `remove` / `rename` / `set_cascade` / `set_alias` / `move_up` / `move_down` / `load_state` **that actually changed the contents** (re-adding the same path, removing a nonexistent path, setting the same value and the like do not advance it. Only `load_state` takes no diff and always advances it) |
 | `snapshot() -> (u64, Vec<RegisteredFolder>)` | Reads the generation and the list **under the same lock**. The generation is advanced while holding the `folders` lock, so a pair of "a new list with an old generation" is never made |
-| `next_registered()` / `prev_registered()` | Advances/moves back the cursor and returns the corresponding path (wraps around at the ends). `None` when there are 0 registrations. **A remnant that the current build does not use** (the only references are the tests in this file. The address bar's stepping (stops at the ends and does not wrap) is done by `AddressBarMode::RegisteredFolder` of [§ 3.1](#31-アドレスバーからの呼び出し) with its own `cursor`) |
+| `next_registered()` / `prev_registered()` | Advances/moves back the cursor and returns the corresponding path (wraps around at the ends). `None` when there are 0 registrations. **A remnant that the current build does not use** (the only references are the tests in this file. The address bar's stepping (stops at the ends and does not wrap) is done by `AddressBarMode::RegisteredFolder` of [§ 3.1](#31-calling-from-the-address-bar) with its own `cursor`) |
 
 ---
 

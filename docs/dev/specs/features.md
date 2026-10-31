@@ -110,7 +110,7 @@ automatically.
 - Whether a progress dialog appears is decided by `op_type`, not by the lane (read-type work shows none)
 - Detailed specification: [progress.md](ui/dialogs/progress.md) / [file operation jobs and JobManager](../architecture/file_operation_jobs.md)
 - Finish action (#1460): the "When done" combo of the progress dialog can schedule sleep / hibernate / shutdown, which runs only once after a 60-second countdown that can be canceled, when the jobs of all windows have finished (the schedule is not saved). For details see [progress.md §12](ui/dialogs/progress.md)
-- Attention (#2669): when a job completes, and when an operation stops midway waiting for an answer (an overwrite confirmation, an archive password and so on), the taskbar button flashes if the window is not in front, and the window is restored to its previous size if it is minimized. Each is enabled separately with `attention_flash_taskbar` / `attention_restore_minimized` in the `[file_operations]` settings (both are off by default). For details see [Configuration 1.18](operations/configuration.md#118-コピー--移動の振る舞いfile_operations)
+- Attention (#2669): when a job completes, and when an operation stops midway waiting for an answer (an overwrite confirmation, an archive password and so on), the taskbar button flashes if the window is not in front, and the window is restored to its previous size if it is minimized. Each is enabled separately with `attention_flash_taskbar` / `attention_restore_minimized` in the `[file_operations]` settings (both are off by default). For details see [Configuration 1.18](operations/configuration.md#118-copy--move-behavior-file_operations)
 - Job list and completion history (#2019 / #2020): the command `jobs` (Tools menu) lists the running and waiting jobs and cancels each one individually, and lets you look back at the results and error text of finished jobs for the length of the session. For details see [progress.md](ui/dialogs/progress.md)
 - The progress dialog appears once per job, and the second and later ones are cascaded (#2021).
 - Items that failed or were skipped in a transfer are listed together on completion, and you can retry from that list (#1904; a retry is submitted with unattended mode removed). For details see the [command specification](operations/commands.md)
@@ -156,7 +156,7 @@ automatically.
 - **Items that match the always-hidden patterns common to all folders** (the setting
   `[filter] hide_patterns`, which also has an entry in the settings dialog) are dropped from the list
   at the time of enumeration. There is also a toggle to lift them temporarily (#1457;
-  [Configuration 1.13](operations/configuration.md#113-即時フィルターと常時非表示filter)).
+  [Configuration 1.13](operations/configuration.md#113-quick-filter-and-always-hidden-filter)).
 - **Filtered delete** (the command `delete-filtered`, #2240): sends to the Recycle Bin only the files,
   within the selection, that match the conditions of a saved filter (`[[saved_filters]]`). The
   confirmation shows the number of target files and a list.
@@ -456,7 +456,7 @@ Detailed specification: [Incremental search](operations/incremental_search.md) /
 - **Automatic hiding of columns and constant auto-fit**: when the pane is not wide enough, columns are
   hidden automatically starting from the lowest priority (enabled by default, #1422). With the setting
   `[columns] auto_fit` you can also keep all the displayed columns fitted to their contents at all
-  times (off by default, #1829). For details see [Configuration 1.26](operations/configuration.md#126-詳細表示の列columns).
+  times (off by default, #1829). For details see [Configuration 1.26](operations/configuration.md#126-columns-of-the-details-view-columns).
 - **Sorting**: multi-level sorting that adds a second and third criterion with `Ctrl`+click on a column
   heading and the commands (`sort-then-by-*`, #1462); commands that change the sort criterion and the
   direction from keys and the command palette (`sort-by-*` / `sort-ascending` / `sort-descending` /
@@ -471,7 +471,7 @@ Detailed specification: [Incremental search](operations/incremental_search.md) /
   rectangular (rubber-band) selection by mouse drag (list / grid, #838).
 - **Manually turning off drawing effects**: Mica / Acrylic (backdrop) and animations can be turned off
   by hand with the settings `theme.backdrop` / `theme.animations` (#1421;
-  [Configuration 1.15](operations/configuration.md#115-描画効果の手動制御themebackdrop--themeanimations)).
+  [Configuration 1.15](operations/configuration.md#115-manual-control-of-rendering-effects-themebackdrop--themeanimations)).
 - **Toggling the toolbar / status bar**: they can be shown and hidden with "Toolbar" and "Status Bar"
   in the View menu (the commands `toggle-toolbar` / `toggle-status-bar`), and the state is saved
   (#1505).
@@ -547,7 +547,7 @@ Detailed specifications: [ListView](ui/listview.md) / [TreeView](ui/treeview.md)
 - **Last visited directory per drive** (#1350): when you enter a drive by selecting in the drive bar,
   cycling drives, the drive cards of Home and so on, you move to the folder last open on that drive (if
   it is gone, it falls back to the root; the setting `[navigation] remember_drive_dirs`, on by
-  default). For details see [Configuration 1.17](operations/configuration.md#117-移動の既定動作navigation).
+  default). For details see [Configuration 1.17](operations/configuration.md#117-default-navigation-behavior-navigation).
 - **Completion of subfolders**: while editing a path in the address bar, subfolder candidates are shown
   in a drop-down and confirmed with `Tab` (#1377). The same completion is in the dialogs for the
   go-to destination (`L`) and for destinations (copy / move, extract, create link) (#2317; the target is
@@ -723,7 +723,7 @@ Detailed specifications: [bookmarks](operations/registered_folders.md) / [Home v
   systems and volumes, compares by hash before deleting the source and deletes the source only for the
   items that matched (#2621). Both are off by default, and can be enabled for just that one transfer by
   a check in the destination input dialog. For details see
-  [Configuration 1.18](operations/configuration.md#118-コピー--移動の振る舞いfile_operations).
+  [Configuration 1.18](operations/configuration.md#118-copy--move-behavior-file_operations).
 - **What a transfer keeps and tolerates**: keeping the modified time of folders on copy / move
   (`preserve_dir_timestamps`, #1486), and a timestamp tolerance that absorbs sub-second error in the
   overwrite decision and the folder comparison (`timestamp_tolerance_secs`, #1485).
@@ -950,7 +950,7 @@ Detailed specification: [directory watching](../architecture/directory_watcher.m
   auto-start at sign-in attaches) starts with the first window kept hidden if putting into the tray is
   in effect, and exits doing nothing if an existing instance exists (when a path is attached, it is the
   same as without the switch; for details see
-  [Configuration 1.32](operations/configuration.md#132-常駐運用resident)).
+  [Configuration 1.32](operations/configuration.md#132-resident-operation-resident)).
 - **Multiple windows**: the menu bar's "File > New Window" opens a new window with the current
   location as its first tab. Each window has its own tabs, navigation and job progress independently,
   and a settings change is reflected in all windows. The state of the last closed window becomes the
@@ -964,23 +964,23 @@ Detailed specification: [directory watching](../architecture/directory_watcher.m
   as before). The tray right-click menu lists "Open", "New Window", "Pinned", "Recent" and "Exit", and
   the only ways to end the process are the menu bar's "Exit" and the tray menu's "Exit". All 3 are off by
   default, and are enabled individually from the settings dialog's "General > Startup".
-  Detailed specification: [Configuration 1.32](operations/configuration.md#132-常駐運用resident)
+  Detailed specification: [Configuration 1.32](operations/configuration.md#132-resident-operation-resident)
 - **Taskbar jump list**: right-clicking the taskbar button lists "Pinned" and "Recent", and choosing
   one opens that folder in a new tab (starting the application if it is not running). Places inside a
   cloud or an archive are listed in the same way. `[jump_list] recent_enabled = false` turns off only
   "Recent" (enabled by default; Pinned remains).
-  Detailed specification: [Configuration 1.5](operations/configuration.md#15-ジャンプリストjump_list)
+  Detailed specification: [Configuration 1.5](operations/configuration.md#15-jump-list-jump_list)
 - **Update check**: at startup (if 24 hours or more have passed since the last time) it checks the
   latest release on GitHub Releases in the background, and announces a new version with a toast.
   Clicking opens the release page in the default browser. It does no downloading or automatic update.
   Offline or under rate limiting it shows nothing, and startup does not become slower. It can be stopped
   with `[update_check] enabled = false` (enabled by default).
-  Detailed specification: [Configuration 1.4](operations/configuration.md#14-更新チェックupdate_check)
+  Detailed specification: [Configuration 1.4](operations/configuration.md#14-update-check-update_check)
 - **Exporting / importing settings**: bundles `config.toml` and the file tags (`tags.toml`) into one zip
   to take out, and import it on another machine or at recovery. Credentials are tied to this machine
   by DPAPI, so they are not included. Before replacing, the import leaves 1 generation as `.preimport`,
   and everything except key bindings is reflected without a restart.
-  Detailed specification: [Configuration 3.4](operations/configuration.md#34-設定の書き出しと読み込み)
+  Detailed specification: [Configuration 3.4](operations/configuration.md#34-exporting-and-importing-settings)
 
 ---
 

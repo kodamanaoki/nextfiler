@@ -11,7 +11,7 @@ A feature that searches the currently displayed list for items that start with t
 ## Operations
 
 The "forward modifier" and "backward modifier" below are by default `Shift` / `Ctrl+Shift` respectively (the forward one was moved from `Ctrl` in #2585).
-They can be changed in `[incremental_search]` of `config.toml` (below, "[Setting the start modifier keys](#起動修飾キーの設定1380)").
+They can be changed in `[incremental_search]` of `config.toml` (below, "[Setting the start modifier keys](#setting-the-start-modifier-keys-1380)").
 
 - **Start**: forward modifier + `[A-Z]` (default `Shift+[A-Z]`. With focus on the list / tree)
 - **Extend the query**: keep typing `[A-Z]` keys (no modifier) during a search (a `Shift`-only combination does not add, because with the default where the forward modifier is `Shift` it is the start key itself)
@@ -19,7 +19,7 @@ They can be changed in `[incremental_search]` of `config.toml` (below, "[Setting
 - **Next-item search**: during a search, type again the same character as the end of the query with the forward modifier
 - **Previous-item search**: during a search, type again the same character as the end of the query with the backward modifier (default `Ctrl+Shift`)
 - **New backward search**: when not searching, or when typing a different character with the backward modifier (searches backward from before the current cursor)
-- **Operations only while searching** (#2293. Below, "[Operations while searching](#検索中の操作2293)"): `↓` / `↑` go to the next / previous match,
+- **Operations only while searching** (#2293. Below, "[Operations while searching](#operations-while-searching-2293)"): `↓` / `↑` go to the next / previous match,
   `Ctrl+Space` marks all matching items, `Tab` switches the match mode (prefix match / substring match),
   and `Shift+Space` switches mark search (target only the marked items). All of them keep the search going
 - **End**: key input other than `A-Z` / `Backspace` and the operations while searching above, `Backspace` when the query is 1 character, or the timeout.
@@ -37,7 +37,7 @@ They can be changed in `[incremental_search]` of `config.toml` (below, "[Setting
 
 - **Target**: the file name (the `name` field) only
 - **Matching method**: the default is prefix match (`starts_with`). `[incremental_search] match_mode = "substring"`
-  switches to substring match (contained anywhere in the name) (below, "[Setting the match mode](#一致方式の設定1469)").
+  switches to substring match (contained anywhere in the name) (below, "[Setting the match mode](#setting-the-match-mode-1469)").
   When a migemo dictionary is configured, matches of candidates derived from romaji (kanji, hiragana,
   katakana) are added, and the same method (prefix / substring) applies to the candidates too (below,
   "migemo")
@@ -94,7 +94,7 @@ Pressing `Backspace` during a search deletes the last 1 character of the query a
 
 ### Ending search mode
 
-Pressing a key other than `A-Z`, `Backspace` and the [operations while searching](#検索中の操作2293) (`↑` `↓` `Tab` `Ctrl+Space` `Shift+Space`) (`Enter`, `Space`, `Escape`, `Delete`, file operation command keys and the like) ends search mode. `←` `→` `PageUp` `PageDown` and `↑` `↓` with a modifier (such as range selection with `Shift+↓`) are passed as they are to the default behavior of the list, and the search continues until the timeout. `Backspace` when the query is 1 character is also an end trigger. A file operation command key ends search mode and then runs the command. Only `Escape` consumes the keystroke by ending search mode and does not show the exit confirmation dialog (#2276. `Escape` when not searching is the exit confirmation as before). Even when a held filter (#1347) is applied, what this `Escape` closes is only the search, and releasing the hold is for the next `Escape`. As an exception, while an internal drag & drop or a rectangle selection is in progress, the same `Escape` also aborts the drag.
+Pressing a key other than `A-Z`, `Backspace` and the [operations while searching](#operations-while-searching-2293) (`↑` `↓` `Tab` `Ctrl+Space` `Shift+Space`) (`Enter`, `Space`, `Escape`, `Delete`, file operation command keys and the like) ends search mode. `←` `→` `PageUp` `PageDown` and `↑` `↓` with a modifier (such as range selection with `Shift+↓`) are passed as they are to the default behavior of the list, and the search continues until the timeout. `Backspace` when the query is 1 character is also an end trigger. A file operation command key ends search mode and then runs the command. Only `Escape` consumes the keystroke by ending search mode and does not show the exit confirmation dialog (#2276. `Escape` when not searching is the exit confirmation as before). Even when a held filter (#1347) is applied, what this `Escape` closes is only the search, and releasing the hold is for the next `Escape`. As an exception, while an internal drag & drop or a rectangle selection is in progress, the same `Escape` also aborts the drag.
 
 Also when switching to another tab or another pane (including the Home view) with the mouse, search mode ends at the moment the active view changes from the view where the search started (#2296. This aligns it with the keyboard, where the keystroke has already ended it). The decision is made on the identity of the view (tab), so it does not end when the re-enumeration of the same view completes. The merge points are 2 places: `PanelHost::url_changed` (all switching on the list side goes through here) and `HVN_GOT_FOCUS` of the Home view.
 
@@ -272,7 +272,7 @@ match_mode = "substring"  # substring match (the default is "prefix" = prefix ma
   can also be switched from the "Match anywhere in the file name (substring match)" check box in "Search ›
   Incremental search" of the settings dialog (#2295). Unchecking it does not write the `match_mode` key
   itself (it returns to the default = prefix match). During a search it can be switched temporarily with
-  `Tab` (#2293, only for that search. "[Operations while searching](#検索中の操作2293)").
+  `Tab` (#2293, only for that search. "[Operations while searching](#operations-while-searching-2293)").
 - **With substring match**, it hits items that contain the query anywhere in the name (`port` hits
   `report.txt`). The search-start check "does the current item already match?", next / previous-item
   search, and the reset to 1 character when nothing matches after extending all work with the same
@@ -287,7 +287,7 @@ When a migemo dictionary is configured, you can jump to Japanese file names whil
 Typing `kessan` hits 「決算資料.xlsx」. Because **the dictionary is not bundled**, by default the behavior of
 this section does not occur, and it works with only the ASCII match above (prefix / substring match).
 
-- Settings: `enabled` / `dict_path` of `[migemo]` ([configuration specification](configuration.md#110-migemomigemo))
+- Settings: `enabled` / `dict_path` of `[migemo]` ([configuration specification](configuration.md#110-migemo-migemo))
 - Getting the dictionary: [Getting the migemo dictionary](../../development/migemo_dictionary.md)
 
 ### How it matches

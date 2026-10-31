@@ -62,6 +62,10 @@ When a concept is missing, add it here in the same PR that first needs it.
 | 検索 | search | `cmd-search` | | |
 | 絞り込み | filter | `settings-keybindings-filter` | | |
 | フィルターの保持 | held filter | `cmd-toggle-held-filter` | | A quick filter kept across folders. |
+| 即時フィルター | quick filter | `settings-display-filter-clear-on-go-up` | | Narrows the list on display by the typed words (`/`). |
+| 無人モード | unattended | `dialog-settings-category-confirm-unattended` | | *Unattended mode* in prose: the default action taken without asking on a name conflict (#1448). |
+| その場編集 | edit in place | `cmd-edit-rename-inline` | | *In-place editing* in prose: renaming in the list itself. |
+| コマンドバー | command bar | `dialog-settings-category-command-bar`, `acc-name-command-bar` | | |
 | マスク | mask | `confirm-transfer-mask-note` | | A file-name pattern (`*.txt`). A held filter applied to an operation becomes its mask. |
 | 除外 | exclude | `sync-preview-row-skip` | | |
 | 並べ替え | sort | `cmd-view-sort-name` | | |
@@ -140,3 +144,9 @@ When a concept is missing, add it here in the same PR that first needs it.
 | 後始末 | cleanup | | The step after a job's main work that removes what it left behind, such as the source folders a move emptied. The Virtual Trash's purge of expired set-aside units (掃除) is also *cleanup*. |
 | 控え / 控える | note | | Information a job keeps aside to use later, such as the identity of a link right after creation or the landing of an item. |
 | 預かり所 | custodian | `ArchivePassword` | The single object that holds the keys of encrypted archives for the whole application. |
+| 偽装名 | disguised name | `RISKY_FINAL_EXTENSIONS` | A file name that hides its real type, such as a double extension (`invoice.pdf.exe`) or a bidirectional control character (#1372, #1987). |
+| 帯 | band | | A group of keys or values treated together: the `Ctrl`+letter band of the key bindings, the elapsed-time bands of the list colors. |
+| 横取り | intercept | `intercept_ctrl_in_view`, `intercept_exact_in_view` | A view taking a key before the key bindings see it. |
+| 素通し | pass-through | `key_mapping::is_pass_through_key` | A key handed on unchanged to the control's default behavior. |
+| 常駐運用 | resident operation | `[resident]` | Storing the window in the system tray instead of closing it, and bringing it back with a global hotkey (#1441). |
+| 振り分け | dispatch | `[viewer] rules`, `open_rules` | Choosing which application opens an item by its pattern. |

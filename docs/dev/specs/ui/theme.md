@@ -62,7 +62,7 @@ alternating_rows = false
 帯の色を `"#RRGGBB"` で上書きし、`None` はトークンの `list_alternating_fill`。読めない値はそのキー
 だけを捨てて導出色へ落ちる。実際に敷く色は `Theme::alternating_row_fill`（§2）が決め、
 ハイコントラストでは常に敷かない（§2.5.1 / §2.5.2）。キーの詳細は
-[設定 1.24](../operations/configuration.md#124-交互行色alternating_rows)。
+[設定 1.24](../operations/configuration.md#124-alternating-row-color-alternating_rows)。
 
 `font_family` / `font_size` が未指定のときは Windows 11 のタイプランプ既定を使う
 （`presentation/theme/typography.rs`）。面は用途に応じて `Segoe UI Variable Text`（本文・
@@ -182,7 +182,7 @@ Fluent の自前パレットを捨ててシステム配色へ切り替える。�
 （`[panes] dim_inactive`）がオンでも、`apply_theme_all` が減光量を 0 にして各ビューへ配る。
 地色を半透明で重ねる装飾なので、この配色では区別の手掛かりを増やさずコントラストだけを削る。
 ライト／ダークでは既定オフのオプトインで、どちらのペインが操作対象かの手掛かりを
-フォーカス枠と選択色に足す（詳細は[設定 1.11](../operations/configuration.md#111-ペインの見せ方panes)）。
+フォーカス枠と選択色に足す（詳細は[設定 1.11](../operations/configuration.md#111-how-panes-are-shown-panes)）。
 
 `selection_text` はライト／ダークでは `text_primary` と同値になる（Explorer 実測どおり選択で
 文字色を変えない, #731）。したがってこのトークンの追加でライト／ダークの見た目は変わらない。

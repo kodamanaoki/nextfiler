@@ -22,8 +22,8 @@ application. It is serialized to and deserialized from TOML directly.
 
 | Field | Type | Meaning |
 | --- | --- | --- |
-| `version` | `u32` | The version number of the settings schema. When absent it is treated as `0` (before the version was introduced). See [2.3](#23-スキーマバージョニング) |
-| `window` | `WindowConfig` | The window position and size and the pane / tab state. It is not an `Option`, but the `[window]` section may be omitted (a missing key takes its default; see "Error handling policy" in [2.2](#22-読み書きフロー)) |
+| `version` | `u32` | The version number of the settings schema. When absent it is treated as `0` (before the version was introduced). See [2.3](#23-schema-versioning) |
+| `window` | `WindowConfig` | The window position and size and the pane / tab state. It is not an `Option`, but the `[window]` section may be omitted (a missing key takes its default; see "Error handling policy" in [2.2](#22-read--write-flow)) |
 | `language` | `Option<String>` | The UI language code (`"ja"` / `"en"`). `None` means it is decided from the system locale |
 | `theme` | `Option<ThemeConfig>` | The theme (color mode) and font settings, the rendering effects (#1421), and the alternating row color (#1430) |
 | `history` | `Option<HistoryConfig>` | The navigation history and the address bar input history |
@@ -34,48 +34,48 @@ application. It is serialized to and deserialized from TOML directly.
 | `box` | `Option<BoxConfig>` | The OAuth client information for Box. Because `box` is a reserved word in Rust, the field is named `box_storage`, and `#[serde(rename = "box")]` makes the TOML section name `[box]` |
 | `pcloud` | `Option<PCloudConfig>` | The pCloud settings (#2534). Only `enabled` (there are no credentials, because the public `client_id` is embedded) |
 | `registered_folders` | `Option<Vec<RegisteredFolder>>` | The bookmarks. See the [bookmarks specification](registered_folders.md) |
-| `tab_decorations` | `Option<Vec<TabDecorationEntry>>` | The tab colors and custom names (#1437). An array of `{path, color, label}`, where `path` is `VirtualPath::to_canonical_url()`. See [1.2](#12-サブ構造体) |
-| `pinned_folders` | `Option<Vec<String>>` | The list of pins in the left pane's Pinned section (canonical URL strings of `VirtualPath`). Managed separately and independently of the bookmarks. See [1.2](#12-サブ構造体) |
-| `folder_views` | `Option<BTreeMap<String, ViewProperties>>` | The per-folder view settings. The key is `VirtualPath::to_canonical_url()`. See [1.2](#12-サブ構造体) |
-| `view_defaults` | `Option<ViewProperties>` | The global default of the view settings (the fallback one level above `folder_views`). See [1.2](#12-サブ構造体) |
+| `tab_decorations` | `Option<Vec<TabDecorationEntry>>` | The tab colors and custom names (#1437). An array of `{path, color, label}`, where `path` is `VirtualPath::to_canonical_url()`. See [1.2](#12-sub-structs) |
+| `pinned_folders` | `Option<Vec<String>>` | The list of pins in the left pane's Pinned section (canonical URL strings of `VirtualPath`). Managed separately and independently of the bookmarks. See [1.2](#12-sub-structs) |
+| `folder_views` | `Option<BTreeMap<String, ViewProperties>>` | The per-folder view settings. The key is `VirtualPath::to_canonical_url()`. See [1.2](#12-sub-structs) |
+| `view_defaults` | `Option<ViewProperties>` | The global default of the view settings (the fallback one level above `folder_views`). See [1.2](#12-sub-structs) |
 | `keybindings` | `Option<BTreeMap<String, KeybindingEntry>>` | The customization of the key bindings. It overrides the default assignments with a map of `"chord" = "command name"` (`KeybindingEntry::Command`, redefined in every context; a space-separated `"X K"` is a two-stroke sequence) and the sub-tables `[keybindings.list]` / `[keybindings.tree]` (`KeybindingEntry::Section`, which replace only that scope; `#[serde(untagged)]`) (#1351). See the [keyboard operation specification](keyboard.md) |
-| `keyboard_layout` | `Option<String>` | The layout that selects the layout differences of the default key bindings (`"jis"` / `"us"`; an unknown value is JIS). With `None` it is determined and saved on the first launch, and from then on the saved value is followed (#1529). See [keyboard.md § Customizing key bindings](keyboard.md#キーバインディングのカスタマイズ41) |
-| `incremental_search` | `Option<IncrementalSearchConfig>` | The modifier keys that start incremental search (`forward` / `backward` in `[incremental_search]`; a combination of `Ctrl` / `Alt` / `Shift`, or `"none"`. When unset they are `Shift` / `Ctrl+Shift`; #2585 moved the forward default from `Ctrl`). The reserved band follows it (#1380). See [incremental_search.md § Configuring the start modifier keys](incremental_search.md#起動修飾キーの設定1380). The `match_mode` of the same section selects the match method (`"prefix"` prefix match, the default / `"substring"` substring match) (#1469, [§ Configuring the match method](incremental_search.md#一致方式の設定1469)) |
-| `zip_filename_encoding` | `Option<u32>` | The Windows code page number used to decode entry names of an archive (the default unless the format declares its own default). See [1.3](#13-zip_filename_encoding-の初回確定) |
+| `keyboard_layout` | `Option<String>` | The layout that selects the layout differences of the default key bindings (`"jis"` / `"us"`; an unknown value is JIS). With `None` it is determined and saved on the first launch, and from then on the saved value is followed (#1529). See [keyboard.md § Customizing key bindings](keyboard.md#customizing-key-bindings-41) |
+| `incremental_search` | `Option<IncrementalSearchConfig>` | The modifier keys that start incremental search (`forward` / `backward` in `[incremental_search]`; a combination of `Ctrl` / `Alt` / `Shift`, or `"none"`. When unset they are `Shift` / `Ctrl+Shift`; #2585 moved the forward default from `Ctrl`). The reserved band follows it (#1380). See [incremental_search.md § Configuring the start modifier keys](incremental_search.md#setting-the-start-modifier-keys-1380). The `match_mode` of the same section selects the match method (`"prefix"` prefix match, the default / `"substring"` substring match) (#1469, [§ Configuring the match method](incremental_search.md#setting-the-match-mode-1469)) |
+| `zip_filename_encoding` | `Option<u32>` | The Windows code page number used to decode entry names of an archive (the default unless the format declares its own default). See [1.3](#13-initial-determination-of-zip_filename_encoding) |
 | `last_compress_format` | `Option<String>` | The archive format chosen last in the compress command (`"zip"` / `"7z"` / `"tar"` / `"tar.gz"` / `"tar.bz2"` / `"tar.xz"` / `"tar.zst"`). Used for the next initial selection. Unset and unknown values are treated as ZIP. It is not shown in the settings dialog, and is updated each time a compression is run. See [the Compress section of commands.md](commands.md) |
 | `last_compress_level` | `Option<String>` | The compression level chosen last in the compress command (`"store"` / `"fastest"` / `"fast"` / `"normal"` / `"good"` / `"best"`). Used for the next initial selection. Unset and unknown values are treated as "Normal". It is not remembered separately for each format. It is not shown in the settings dialog, and is updated each time a compression is run in a format that offers a level. See [the Compress section of commands.md](commands.md) |
 | `last_create_dir_enter_created` | `Option<bool>` | Whether the check box was checked last time in the new folder command ("Open this folder after creating it"). Used for the next initial value. Unset is false = stay where the folder was created, as before. It is not shown in the settings dialog, and is updated only when the value changes as a result of creating a folder. See [the "Enter the created folder" section of commands.md](commands.md) |
 | `last_extract_skip_single_root` | `Option<bool>` | Whether the check box was checked last time in the extract command ("If the contents are a single folder, do not create that level"). Used for the next initial value. Unset is false = create the level, as before. It is not shown in the settings dialog, and is updated only when the value changes as a result of an extraction. **Whether an archive can be stripped is decided on the extraction side**, so what is stored here is only the user's intent. See [the Extract section of commands.md](commands.md) |
-| `batch_rename_presets` | `Option<Vec<BatchRenamePresetConfig>>` | The named presets of the batch rename dialog (array order = drop-down order = saved order). It is not shown in the settings dialog, and is updated only when a preset is saved or deleted in the dialog. See [1.22](#122-一括リネームのプリセットbatch_rename_presets) |
-| `mark_pattern_presets` | `Option<Vec<MarkPatternPresetConfig>>` | The named presets of Mark by Pattern (`G`) (array order = popup order = saved order). See [1.25](#125-パターンマークのプリセットmark_pattern_presets) |
-| `saved_filters` | `Option<Vec<SavedFilterConfig>>` | The named presets of the savable filter (array order = order of the list in the settings panel = saved order). See [1.33](#133-保存可能フィルターのプリセットsaved_filters) |
-| `update_check` | `Option<UpdateCheckConfig>` | The update check at startup (enabled / disabled and the time of the last check). See [1.4](#14-更新チェックupdate_check) |
-| `resident` | `Option<ResidentConfig>` | Resident operation (storing in the tray and the global hotkey; #1441). A settings file with no such section is treated as the default (no storing in the tray, no hotkey). See [1.32](#132-常駐運用resident) |
-| `jump_list` | `Option<JumpListConfig>` | The taskbar jump list. See [1.5](#15-ジャンプリストjump_list) |
-| `editor` | `Option<EditorConfig>` | The explicit choice of the editor opened with `E`, and the handling of a multiple selection. See [1.21](#121-エディターeditor) |
-| `diff` | `Option<DiffConfig>` | The explicit choice of the external tool that "Compare with Diff Tool" launches. When unset, WinMerge is detected automatically. See [1.35](#135-差分ツールdiff) |
-| `viewer` | `Option<ViewerConfig>` | The registration of the view-only app (viewer) opened with `V`, and the dispatch by extension pattern. See [1.6](#16-ビューアーviewer) |
-| `open_rules` | `Option<Vec<LaunchRuleConfig>>` | The dispatch, by file name pattern, of the app opened with `X` / Enter / double-click (array = evaluation order). When no row matches, the file is opened with the Windows association. A row that lists two or more apps shows a selection menu at run time (#1919). See [1.23](#123-開くアプリの振り分けopen_rules) |
-| `user_commands` | `Option<Vec<UserCommandConfig>>` | The registration of user-defined external commands listed in the `Ctrl+U` launcher (and, for registrations with `context_menus`, in the right-click menu) (array = launcher order). A registration with `patterns` is listed only when the target file name matches; one with `when` only when the target matches the condition (ItemCondition). A registration with `steps` runs built-in commands in order instead of an external program. See [1.7](#17-ユーザー定義外部コマンドuser_commands) |
-| `user_command` | `Option<UserCommandOptionsConfig>` | The settings that apply to the user-defined external commands as a whole (#1345). A section separate from the registration array `user_commands`. A settings file with no such section is treated as the default. See [1.27](#127-ユーザーコマンド全体の設定user_command) |
-| `file_colors` | `Option<FileColorConfig>` | The coloring by extension, the dimmed display of hidden files, the warning color for disguised names, the coloring by elapsed time, and the coloring by attribute. See [1.8](#18-一覧の色分けfile_colors) |
-| `overlays` | `Option<OverlayConfig>` | The item state overlays (state badges such as Git). See [1.9](#19-アイテム状態オーバーレイoverlays) |
-| `tags` | `Option<TagConfig>` | Whether to show file tags (#641 / #1317). The actual tag data is in `tags.toml`, not `config.toml`. See [1.37](#137-タグtags) |
-| `migemo` | `Option<MigemoConfig>` | Incremental search that finds Japanese file names from romaji (migemo). See [1.10](#110-migemomigemo) |
-| `search` | `Option<SearchConfig>` | The execution of `search://` (whether to use the Everything index). See [1.31](#131-検索search) |
-| `panes` | `Option<PaneConfig>` | The dimming of the inactive pane (opt-in). See [1.11](#111-ペインの見せ方panes) |
-| `sort` | `Option<SortConfig>` | The common sort settings (natural sort). See [1.12](#112-並べ替えsort) |
-| `filter` | `Option<FilterConfig>` | The common settings of the quick filter (whether "Up" first clears it) and the always-hidden patterns shared by all folders. See [1.13](#113-即時フィルターと常時非表示filter) |
-| `columns` | `Option<ColumnsConfig>` | The common settings of the columns of the details view (always auto-fit, and automatic hiding of columns). See [1.26](#126-詳細表示の列columns) |
-| `navigation` | `Option<NavigationConfig>` | The default behavior of navigation by mouse and cursor ("Up" on a double-click in the blank area). See [1.17](#117-移動の既定動作navigation) |
-| `mouse_gestures` | `Option<MouseGestureConfig>` | The mouse gestures by right-drag in the list and the tree (enabled / disabled, the default behavior over a row, and the assignment of direction sequences to commands). See [1.34](#134-マウスジェスチャmouse_gestures) |
-| `command_bar` | `Option<CommandBarConfig>` | The commands listed in the command bar (the ones placed directly on the band and the ones stored under "..."). See [1.38](#138-コマンドバーcommand_bar) |
-| `preview` | `Option<PreviewConfig>` | Whether, when file stepping in the preview reaches the end of a folder, browsing continues into the adjacent folder (opt-in), the slideshow interval, and the exclude patterns for auto-loading. See [1.30](#130-プレビューpreview) |
-| `file_operations` | `Option<FileOperationsConfig>` | The behavior of copy / move (permissions, folder modification times, unattended mode). See [1.18](#118-コピー--移動の振る舞いfile_operations) |
-| `confirmations` | `Option<ConfirmationsConfig>` | Whether to show a confirmation before an operation (per kind), whether to confirm the destination of a copy / move, and the default behavior when an operation is started with no marks. See [1.19](#119-操作確認ポリシーconfirmations) |
-| `watch` | `Option<WatchConfig>` | The tuning of directory watching (automatic refresh). See [1.14](#114-自動更新watch) |
-| `icons` | `Option<IconConfig>` | The responsiveness tuning of icon retrieval (simple mode, extension list, timeout). See [1.16](#116-アイコンicons) |
-| `network` | `Option<NetworkConfig>` | The pre-check of the reachability of a network share (the budget for trying TCP 445). See [1.36](#136-ネットワーク到達性の事前チェックnetwork) |
+| `batch_rename_presets` | `Option<Vec<BatchRenamePresetConfig>>` | The named presets of the batch rename dialog (array order = drop-down order = saved order). It is not shown in the settings dialog, and is updated only when a preset is saved or deleted in the dialog. See [1.22](#122-batch-rename-presets-batch_rename_presets) |
+| `mark_pattern_presets` | `Option<Vec<MarkPatternPresetConfig>>` | The named presets of Mark by Pattern (`G`) (array order = popup order = saved order). See [1.25](#125-mark-pattern-presets-mark_pattern_presets) |
+| `saved_filters` | `Option<Vec<SavedFilterConfig>>` | The named presets of the savable filter (array order = order of the list in the settings panel = saved order). See [1.33](#133-saved-filter-presets-saved_filters) |
+| `update_check` | `Option<UpdateCheckConfig>` | The update check at startup (enabled / disabled and the time of the last check). See [1.4](#14-update-check-update_check) |
+| `resident` | `Option<ResidentConfig>` | Resident operation (storing in the tray and the global hotkey; #1441). A settings file with no such section is treated as the default (no storing in the tray, no hotkey). See [1.32](#132-resident-operation-resident) |
+| `jump_list` | `Option<JumpListConfig>` | The taskbar jump list. See [1.5](#15-jump-list-jump_list) |
+| `editor` | `Option<EditorConfig>` | The explicit choice of the editor opened with `E`, and the handling of a multiple selection. See [1.21](#121-editor-editor) |
+| `diff` | `Option<DiffConfig>` | The explicit choice of the external tool that "Compare with Diff Tool" launches. When unset, WinMerge is detected automatically. See [1.35](#135-diff-tool-diff) |
+| `viewer` | `Option<ViewerConfig>` | The registration of the view-only app (viewer) opened with `V`, and the dispatch by extension pattern. See [1.6](#16-viewer-viewer) |
+| `open_rules` | `Option<Vec<LaunchRuleConfig>>` | The dispatch, by file name pattern, of the app opened with `X` / Enter / double-click (array = evaluation order). When no row matches, the file is opened with the Windows association. A row that lists two or more apps shows a selection menu at run time (#1919). See [1.23](#123-dispatching-the-apps-to-open-with-open_rules) |
+| `user_commands` | `Option<Vec<UserCommandConfig>>` | The registration of user-defined external commands listed in the `Ctrl+U` launcher (and, for registrations with `context_menus`, in the right-click menu) (array = launcher order). A registration with `patterns` is listed only when the target file name matches; one with `when` only when the target matches the condition (ItemCondition). A registration with `steps` runs built-in commands in order instead of an external program. See [1.7](#17-user-defined-external-commands-user_commands) |
+| `user_command` | `Option<UserCommandOptionsConfig>` | The settings that apply to the user-defined external commands as a whole (#1345). A section separate from the registration array `user_commands`. A settings file with no such section is treated as the default. See [1.27](#127-settings-for-user-commands-as-a-whole-user_command) |
+| `file_colors` | `Option<FileColorConfig>` | The coloring by extension, the dimmed display of hidden files, the warning color for disguised names, the coloring by elapsed time, and the coloring by attribute. See [1.8](#18-file-list-coloring-file_colors) |
+| `overlays` | `Option<OverlayConfig>` | The item state overlays (state badges such as Git). See [1.9](#19-item-state-overlays-overlays) |
+| `tags` | `Option<TagConfig>` | Whether to show file tags (#641 / #1317). The actual tag data is in `tags.toml`, not `config.toml`. See [1.37](#137-tags-tags) |
+| `migemo` | `Option<MigemoConfig>` | Incremental search that finds Japanese file names from romaji (migemo). See [1.10](#110-migemo-migemo) |
+| `search` | `Option<SearchConfig>` | The execution of `search://` (whether to use the Everything index). See [1.31](#131-search-search) |
+| `panes` | `Option<PaneConfig>` | The dimming of the inactive pane (opt-in). See [1.11](#111-how-panes-are-shown-panes) |
+| `sort` | `Option<SortConfig>` | The common sort settings (natural sort). See [1.12](#112-sort-sort) |
+| `filter` | `Option<FilterConfig>` | The common settings of the quick filter (whether "Up" first clears it) and the always-hidden patterns shared by all folders. See [1.13](#113-quick-filter-and-always-hidden-filter) |
+| `columns` | `Option<ColumnsConfig>` | The common settings of the columns of the details view (always auto-fit, and automatic hiding of columns). See [1.26](#126-columns-of-the-details-view-columns) |
+| `navigation` | `Option<NavigationConfig>` | The default behavior of navigation by mouse and cursor ("Up" on a double-click in the blank area). See [1.17](#117-default-navigation-behavior-navigation) |
+| `mouse_gestures` | `Option<MouseGestureConfig>` | The mouse gestures by right-drag in the list and the tree (enabled / disabled, the default behavior over a row, and the assignment of direction sequences to commands). See [1.34](#134-mouse-gestures-mouse_gestures) |
+| `command_bar` | `Option<CommandBarConfig>` | The commands listed in the command bar (the ones placed directly on the band and the ones stored under "..."). See [1.38](#138-command-bar-command_bar) |
+| `preview` | `Option<PreviewConfig>` | Whether, when file stepping in the preview reaches the end of a folder, browsing continues into the adjacent folder (opt-in), the slideshow interval, and the exclude patterns for auto-loading. See [1.30](#130-preview-preview) |
+| `file_operations` | `Option<FileOperationsConfig>` | The behavior of copy / move (permissions, folder modification times, unattended mode). See [1.18](#118-copy--move-behavior-file_operations) |
+| `confirmations` | `Option<ConfirmationsConfig>` | Whether to show a confirmation before an operation (per kind), whether to confirm the destination of a copy / move, and the default behavior when an operation is started with no marks. See [1.19](#119-confirmation-policy-confirmations) |
+| `watch` | `Option<WatchConfig>` | The tuning of directory watching (automatic refresh). See [1.14](#114-automatic-refresh-watch) |
+| `icons` | `Option<IconConfig>` | The responsiveness tuning of icon retrieval (simple mode, extension list, timeout). See [1.16](#116-icons-icons) |
+| `network` | `Option<NetworkConfig>` | The pre-check of the reachability of a network share (the budget for trying TCP 445). See [1.36](#136-pre-check-of-network-reachability-network) |
 
 > It has `#[derive(Default)]`, and it works with default values even when every field is missing.
 > A field that is `Option<T>` or `#[serde(default)]` can be added later without breaking an
@@ -115,10 +115,10 @@ written by saves during a run, such as when a bookmark or a connection is confir
 | `expanded_tree_nodes` | `Option<Vec<String>>` | `None` | The paths of the folder nodes that are **expanded** in the tree (#1456). They are reopened after a restart. The saved form is **a physical path string** (in the form `C:\work`), not a canonical URL. What is listed is an absolute path of `VirtualPath::Physical`; nodes of network locations (UNC and assigned drives; `network_path::is_network_path`), clouds, connection file systems and archives are not listed (`TreeController::is_persistable_expansion_path`; the restore side goes through the same gate). Besides the visible expanded nodes, the branches from the previous run that could not yet be opened (`pending_expansions`) are also written. The order is shallowest first, with an upper limit of 200 entries. The section headings are held by `collapsed_tree_sections`, so they are not included here |
 | `new_tab_location` | `Option<String>` | `None` | The initial view of a new tab (`"current"` = the current folder / `"home"` = the Home screen `home://`). Unset and unknown values are both treated as `"current"` |
 | `new_tab_find_existing` | `Option<String>` | `None` | Whether "Open in New Tab" merges into an existing tab when one for the same location already exists (`"never"` = always a new tab / `"pane"` = switch to the tab of that pane). Unset and unknown values are both treated as `"never"`. `Ctrl+Insert` and the + of the tab bar are not covered |
-| `new_tab_position` | `Option<String>` | `None` | Where in the tab row a new tab is inserted (`"end"` = at the end / `"adjacent"` = right next to the active tab). Unset and unknown values are both treated as `"end"` (the previous behavior). **The tab restoration at startup is not covered**. See [1.29](#129-新規タブの挿入位置new_tab_position) |
-| `startup_location` | `Option<String>` | `None` | The location opened at startup (`"restore"` = restore the previous session / `"folder"` = `startup_folder` / `"home"` = the Home screen `home://`). Unset and unknown values are both treated as `"restore"`. See [1.20](#120-起動時に開く場所startup_location--startup_folder) |
-| `startup_folder` | `Option<String>` | `None` | The location to open when `startup_location = "folder"`. See [1.20](#120-起動時に開く場所startup_location--startup_folder) |
-| `close_tab_focus` | `Option<String>` | `None` | The tab to activate after the active tab is closed (`"right"` = the tab to the right / `"left"` = the tab to the left / `"first"` = the first / `"last"` = the last / `"recent"` = the tab that was active just before). Unset and unknown values are both treated as `"right"` (the previous behavior). See [1.28](#128-タブを閉じたあとの落とし先close_tab_focus) |
+| `new_tab_position` | `Option<String>` | `None` | Where in the tab row a new tab is inserted (`"end"` = at the end / `"adjacent"` = right next to the active tab). Unset and unknown values are both treated as `"end"` (the previous behavior). **The tab restoration at startup is not covered**. See [1.29](#129-insertion-position-of-a-new-tab-new_tab_position) |
+| `startup_location` | `Option<String>` | `None` | The location opened at startup (`"restore"` = restore the previous session / `"folder"` = `startup_folder` / `"home"` = the Home screen `home://`). Unset and unknown values are both treated as `"restore"`. See [1.20](#120-where-to-open-at-startup-startup_location--startup_folder) |
+| `startup_folder` | `Option<String>` | `None` | The location to open when `startup_location = "folder"`. See [1.20](#120-where-to-open-at-startup-startup_location--startup_folder) |
+| `close_tab_focus` | `Option<String>` | `None` | The tab to activate after the active tab is closed (`"right"` = the tab to the right / `"left"` = the tab to the left / `"first"` = the first / `"last"` = the last / `"recent"` = the tab that was active just before). Unset and unknown values are both treated as `"right"` (the previous behavior). See [1.28](#128-where-to-land-after-closing-a-tab-close_tab_focus) |
 
 #### ThemeConfig
 
@@ -129,7 +129,7 @@ written by saves during a run, such as when a bookmark or a connection is confir
 | `font_size` | `Option<i32>` | The font size (pt). With `None`, the type ramp default (the px size per `TextStyle`). See the [theme specification](../ui/theme.md) |
 | `backdrop` | `String` | Whether to apply the translucent backdrop (Mica + Acrylic for popup menus). `"auto"` (default) / `"off"`. #1421 |
 | `animations` | `String` | Whether to run the in-app animations (hover fade / tab spinner). `"auto"` (default) / `"off"`. #1421 |
-| `alternating_rows` | `bool` | Whether to lay a band on every other row in the details (List) view. Default `false` (opt-in). See [1.24](#124-交互行色alternating_rows) |
+| `alternating_rows` | `bool` | Whether to lay a band on every other row in the details (List) view. Default `false` (opt-in). See [1.24](#124-alternating-row-color-alternating_rows) |
 | `alternating_row_light` | `Option<String>` | Overrides the band color in the light theme (`"#RRGGBB"`). `None` is the color derived from the tokens |
 | `alternating_row_dark` | `Option<String>` | Overrides the band color in the dark theme. The format is the same as `alternating_row_light` |
 
@@ -147,8 +147,8 @@ system animation setting still takes effect. For details see the
 | `current_index` | `usize` | The current position in the history |
 | `input_history` | `Vec<String>` | The input history of the address bar |
 | `exclude_patterns` | `Vec<String>` | The input history of copy / move with exclusion (`copy-excluding` / `move-excluding`, #1406). The newest is first, with at most 20 entries |
-| `drive_last_dirs` | `BTreeMap<String, String>` | The last visited directory of each drive (#1350). The key is a one-character uppercase drive letter (for example `"C"`), and the value is a path in display form (for example `"C:\\Windows"`). `HistoryManager` holds it while running and saves it to the config at exit. See [1.17](#117-移動の既定動作navigation) |
-| `cursor_positions` | `BTreeMap<String, SavedCursorPosition>` | The last cursor position of each folder (#1405). The key is `VirtualPath::to_canonical_url()`, and the value is `name` (the name of the row), `index` (the row position) and `scroll_offset` (px). While running, `HistoryManager` holds it as an LRU (at most 256 entries), and **only the entries for the locations of the tabs open at save time are written** (a tab inside an archive is excluded, because its saved path changes to the parent folder). Nothing is output when it is empty. See [1.17](#117-移動の既定動作navigation) |
+| `drive_last_dirs` | `BTreeMap<String, String>` | The last visited directory of each drive (#1350). The key is a one-character uppercase drive letter (for example `"C"`), and the value is a path in display form (for example `"C:\\Windows"`). `HistoryManager` holds it while running and saves it to the config at exit. See [1.17](#117-default-navigation-behavior-navigation) |
+| `cursor_positions` | `BTreeMap<String, SavedCursorPosition>` | The last cursor position of each folder (#1405). The key is `VirtualPath::to_canonical_url()`, and the value is `name` (the name of the row), `index` (the row position) and `scroll_offset` (px). While running, `HistoryManager` holds it as an LRU (at most 256 entries), and **only the entries for the locations of the tabs open at save time are written** (a tab inside an archive is excluded, because its saved path changes to the parent folder). Nothing is output when it is empty. See [1.17](#117-default-navigation-behavior-navigation) |
 
 #### Cloud storage settings
 
@@ -196,7 +196,7 @@ the [Box specification](../filesystem/box.md) (section 30, "Registering credenti
 `None` (unset) is **treated as disabled = off by default**. The decision is made by the helpers of
 `AppConfig` (`sharepoint_enabled()` / `onedrive_enabled()` / `google_drive_enabled()` /
 `dropbox_enabled()` / `box_enabled()`), and it is switched from the "Network" > "Services" panel of
-the settings dialog ([3.2](#32-各パネルの責務)).
+the settings dialog ([3.2](#32-responsibilities-of-each-panel)).
 
 > These are the **application registration information** of OAuth; the access tokens that have been
 > obtained are not kept in the settings file but are protected separately with DPAPI. For the whole
@@ -494,7 +494,7 @@ commands = ['"C:\tools\binviewer.exe"']
   the config side only carries the raw values.
 - **If the matched row has two or more prefixes, a selection menu appears at run time** (#1919). The
   order is exactly `command` -> `commands`, and this becomes the order of the menu. It has **exactly
-  the same meaning** as on the `X` / Enter side ([1.23](#123-開くアプリの振り分けopen_rules)) — even
+  the same meaning** as on the `X` / Enter side ([1.23](#123-dispatching-the-apps-to-open-with-open_rules)) — even
   though the containers are separate, the way a row is read is one, so there is no difference such
   as a second entry added in the shared edit dialog taking effect on only one of them. The fallback
   (`[viewer] command`) can hold only one, so the menu never appears when no row matched.
@@ -532,7 +532,7 @@ commands = ['"C:\tools\binviewer.exe"']
 #### Why the container of the dispatch is `[viewer]` (#1384 / #1358)
 
 The `X` / Enter side also has a table of the same kind, "apps to open by file name pattern"
-([1.23](#123-開くアプリの振り分けopen_rules)), but **the place that decides where `V` opens is this
+([1.23](#123-dispatching-the-apps-to-open-with-open_rules)), but **the place that decides where `V` opens is this
 one place**. Adding "another table that `V` also refers to" to a structure in which `[viewer]` (`V`)
 and `[editor]` (`E`) are already separated per command would make both the user and the code think
 every time about which one wins. What #1358 handles is the `X` / Enter side and the filtering of
@@ -593,7 +593,7 @@ when = "type:image size:<10MB"
   enclosed as one argument, so there is no need to enclose them yourself like `args = '"$F"'`
   (doing so causes double quoting). The literal parts of the template are not enclosed, so a spelling
   such as `--input=$F` does not break either. The convention differs from the viewer
-  ([1.6](#16-ビューアーviewer)), which is "one prefix, quoting is the user's responsibility".
+  ([1.6](#16-viewer-viewer)), which is "one prefix, quoting is the user's responsibility".
 - For the macros that can be used, see [the "User commands" section of the command specification](commands.md).
   `$$` is `$` itself, and an unknown spelling (such as `$JAVA_HOME`) passes through as a literal.
 - A registration without a display name, and a registration that does not have exactly one of an
@@ -615,12 +615,12 @@ when = "type:image size:<10MB"
   unknown spelling drops only that one entry, and the parsing of the settings does not fail** — if it
   were made a `Vec<ContextMenuScope>` and left to serde to judge, a single misspelling would drop the
   whole `config.toml` to the default and erase the original at the next save
-  ([backup before saving](#保存前バックアップconfigtomlbak)). Because it is a field that decides
+  ([backup before saving](#backup-before-saving-configtomlbak)). Because it is a field that decides
   only whether to list, non-local and missing macro values are **not looked at at listing time**
   (it is listed, and the existing toast says the reason at run time).
 - A registration that has `patterns` is placed in the launcher and the right-click menu **only when
   the target file name matches** (#1358). It is written with the same `NameMatcher` as the dispatch
-  ([1.6](#16-ビューアーviewer)): `m/.../` is a regular expression (#1444), one containing `*` / `?`
+  ([1.6](#16-viewer-viewer)): `m/.../` is a regular expression (#1444), one containing `*` / `?`
   is a whole-name mask, `;` separates alternatives combined with OR, and anything else is a partial
   match. The target is the cursor row / pressed row for `Ctrl+U` and for a right-click in the list,
   and the pressed node for a right-click in the tree. **It is not listed where the target is not
@@ -674,7 +674,7 @@ when = "type:image size:<10MB"
   - When launched from a right-click in the tree, the target is one node, so the launch is once even
     if `per_item` is written.
   - A runaway with a large number of marks is stopped by `[user_command] confirm_threshold`
-    ([1.27](#127-ユーザーコマンド全体の設定user_command)).
+    ([1.27](#127-settings-for-user-commands-as-a-whole-user_command)).
 
 Implementation: `src/domain/user_command.rs` (the macro definitions, the template parsing, and the
 scope of the right-click menu),
@@ -1306,7 +1306,7 @@ held_scopes_operations = true
   contents were carried without the user noticing, it could be mistaken for data loss, so it does not
   apply by default. The metadata conditions of the held word (`width:` and the like) are also read
   and evaluated one by one by the job (#2577). For details see
-  [features.md "Search and filtering"](../features.md#3-検索絞り込み). The toggle is
+  [features.md "Search and filtering"](../features.md#3-search-and-filtering). The toggle is
   `toggle-held-filter-scope` ([commands.md](commands.md)).
 
 Implementation: `src/presentation/windows/window_state/navigation_controller.rs` (the guard of
@@ -1539,7 +1539,7 @@ remember_cursor_positions = true
   work in the tree view.
 - What is called is the same `navigate_go_up` as ["Up"](commands.md) (the "Go to parent directory"
   section of commands.md). It is not `navigate_go_up_ignoring_filter`, which is used by Enter /
-  double-click on the `..` row, so if `filter` ([1.13](#113-即時フィルターと常時非表示filter)) is on, the
+  double-click on the `..` row, so if `filter` ([1.13](#113-quick-filter-and-always-hidden-filter)) is on, the
   first press during narrowing is spent on clearing the filter. The blank area is not a target chosen
   by looking at it, so it is not put on the "always move" side.
 - The setting is **read at every double-click** (`ConfigStore::load`). Unlike `BackSpace`, which runs
@@ -1734,8 +1734,8 @@ section).
 | `verify_after_move` | `Option<bool>` | (The default of) whether, for a move across file systems or across volumes, to re-read the source and the destination before deleting the source and compare them with SHA-256 (#2621). `None` / unset and `false` are disabled (default, current behavior = no verification) |
 | `virtual_trash_days` | `Option<u32>` | The number of days to keep deletions set aside in the Virtual Trash (#1434). `None` / unset is **7**, clamped to an upper limit of 3650. **`0` disables the Virtual Trash**, and deletion on a storage location without a Recycle Bin becomes permanent deletion as before |
 | `virtual_trash_max_mb` | `Option<u64>` | The upper limit (MiB) of the total size that one deletion can set aside into the Virtual Trash. `None` / unset is **1024**, clamped to 1 to 1048576. If it is exceeded, nothing is deleted and `Shift+Delete` is suggested |
-| `attention_flash_taskbar` | `Option<bool>` | Whether to flash the taskbar button, when a job completes or input is awaited and the window is not in the foreground (#2669). `None` / unset and `false` are disabled (default, current behavior). For details see [the section below](#attention_flash_taskbar2669) |
-| `attention_restore_minimized` | `Option<bool>` | Whether, on the same trigger, to restore the window to its original size if it was minimized (#2669). `None` / unset and `false` are disabled (default, current behavior). For details see [the section below](#attention_restore_minimized2669) |
+| `attention_flash_taskbar` | `Option<bool>` | Whether to flash the taskbar button, when a job completes or input is awaited and the window is not in the foreground (#2669). `None` / unset and `false` are disabled (default, current behavior). For details see [the section below](#attention_flash_taskbar-2669) |
+| `attention_restore_minimized` | `Option<bool>` | Whether, on the same trigger, to restore the window to its original size if it was minimized (#2669). `None` / unset and `false` are disabled (default, current behavior). For details see [the section below](#attention_restore_minimized-2669) |
 | `paste_name_format` | `Option<String>` | The strftime format of the name given by smart paste (#1367; when the clipboard has no files but only text / an image, pasting creates a file). It does not include the extension. `None` / unset is `"clip_%Y%m%d_%H%M%S"`. An invalid format, and a result that cannot be used as a file name (contains `:`, or is empty), leave a warning log and fall to the default. If the name already exists, the sequence number is advanced from `name (2).txt` |
 | `clipboard_history_size` | `Option<u32>` | The number of generations kept in the clipboard history (#1433). `None` / unset is 15, and `0` records nothing. Clamped to an upper limit of 100 (the interpretation is in one place, `AppConfig::clipboard_history_size`). What is recorded is only NextFiler's own "Copy to Clipboard / Cut", and it is kept only during the session (not persisted) |
 
@@ -2111,7 +2111,7 @@ pairs), `src/application/job_manager.rs` (the write completion point of `copy_on
 
 #### `verify_after_move` (#2621)
 
-The move version of [`verify_after_copy`](#verify_after_copy1387). A move across file systems or
+The move version of [`verify_after_copy`](#verify_after_copy-1387). A move across file systems or
 across volumes is "copy and then delete the source", so the source and the destination are compared
 **before** the source is deleted, and the source is deleted **only for the items that matched**.
 
@@ -2198,7 +2198,7 @@ ask_transfer_destination = true
 unmarked_action = "mark"
 ```
 
-This is separate from `[file_operations]` ([1.18](#118-コピー--移動の振る舞いfile_operations))
+This is separate from `[file_operations]` ([1.18](#118-copy--move-behavior-file_operations))
 because that section is about "what to preserve while carrying items", and this one is about
 "where to stop and ask". The settings dialog lines up the side that **adds** confirmations (this
 section) and the side that **removes** them (unattended mode) under "Confirmations".
@@ -2437,7 +2437,7 @@ multiple = "together"
 confirm_threshold = 10
 ```
 
-- The way to write `command` follows **exactly the same convention** as the [viewer](#16-ビューアーviewer)
+- The way to write `command` follows **exactly the same convention** as the [viewer](#16-viewer-viewer)
   — the value is a prefix, which is placed at the head as it is at launch, and the target path
   enclosed in quotes is appended at the end. Therefore an entry with arguments works as it is, and
   quoting on the prefix side is the user's responsibility. Both the assembly and the launch share
@@ -2558,7 +2558,7 @@ and does not write `operation` / `seq_prefix` / `seq_suffix`.
 - **The choices are held as strings, not as an enum.** If a single wrong spelling made the
   deserialization of the whole `AppConfig` fail, the settings that fell back to defaults would
   overwrite the original at the next save (the error-handling policy of
-  [2.2](#22-読み書きフロー), and the same reason as `last_compress_format`). **A missing item or an
+  [2.2](#22-read--write-flow), and the same reason as `last_compress_format`). **A missing item or an
   unknown spelling falls back to the default for that item only.**
 - The order = the saved order, and it is the order of the drop-down. Saving under the same name
   replaces the contents **at that position** (it does not move to the end).
@@ -2568,8 +2568,8 @@ and does not write `operation` / `seq_prefix` / `seq_suffix`.
   are folded when loading. However, **the folded result is written back only when the user saves
   or deletes**; merely opening the dialog does not touch the original.
 - **The container is not shared with the
-  [mark pattern presets](#125-パターンマークのプリセットmark_pattern_presets) or the
-  [saved filter presets](#133-保存可能フィルターのプリセットsaved_filters).**
+  [mark pattern presets](#125-mark-pattern-presets-mark_pattern_presets) or the
+  [saved filter presets](#133-saved-filter-presets-saved_filters).**
   The only thing the three have in common is the "name"; their contents are unrelated to each
   other. Mixing them into one array would let a schema change on one side drag the loading of the
   other with it. Only the manners of a named list (the 3 points above) are aligned, and they were
@@ -2605,7 +2605,7 @@ command = '"C:\tools\largefileviewer.exe" -readonly'
 
 - The **resolution order** is "the first row that matches, looking from the top". The decision is
   held by `LaunchRules` (`src/application/launch_rules.rs`) alone, and it is **the same table** as
-  the dispatch of the viewer ([1.6](#16-ビューアーviewer)). How the patterns are read
+  the dispatch of the viewer ([1.6](#16-viewer-viewer)). How the patterns are read
   (`NameMatcher`, the regular expression of `m/…/`, `;` separation, partial match when there is no
   wildcard) is also as written there; writing `log` also hits `catalog.txt`.
 - **If the matched row has 2 or more prefixes, a selection menu is shown at run time** (#1919). The
@@ -2652,7 +2652,7 @@ command = '"C:\tools\largefileviewer.exe" -readonly'
   working (the same convention as #1490 / #1384).
 - A row lacking `patterns`, and a row with **no usable prefix at all**, are dropped by
   `AppConfig::open_rules()` (they are not removed from the config). The reason is the same as in
-  [1.6](#16-ビューアーviewer). The decision is not made by the presence of `command`, because a
+  [1.6](#16-viewer-viewer). The decision is not made by the presence of `command`, because a
   row that emptied `command` and wrote only `commands` also has something to open with (#1919).
 - Deleting all the dispatch in the settings dialog saves `open_rules = []` (because removing the
   key would leave the old value).
@@ -2782,7 +2782,7 @@ pattern = 'm/^img\d+\.jpg$/'
 - The treatment of names (order = saved order; the same name overwrites at that position;
   surrounding whitespace is trimmed and case is distinguished; entries without a name and
   duplicates of the same name are folded when loading) is **the same** as
-  [the batch rename presets](#122-一括リネームのプリセットbatch_rename_presets), and the
+  [the batch rename presets](#122-batch-rename-presets-batch_rename_presets), and the
   implementation also shares `domain::named_presets`. **Only the container (the config array) is
   separate.**
 - Unlike the batch rename presets, registering, deleting and reordering are done in the **settings
@@ -2845,7 +2845,7 @@ Settings that apply to all user-defined external commands regardless of the regi
 An old config that lacks the whole section is treated as the default.
 
 **This is a section separate from the array of registrations
-([1.7](#17-ユーザー定義外部コマンドuser_commands)).** `[[user_commands]]` is an array, so there is
+([1.7](#17-user-defined-external-commands-user_commands)).** `[[user_commands]]` is an array, so there is
 no place to put a value that applies to everything regardless of the registration.
 
 | Field | Type | Meaning |
@@ -2862,7 +2862,7 @@ confirm_threshold = 10
   process is only one even if the item count grows, so the shape of the accident is different.
   Whether to put a gate on `$MF` was already decided in #1371 as "the purpose is different, so a
   separate Issue", so it is counted as 1 here. This is intentionally different from
-  `confirm_threshold` of `[editor]` ([1.21](#121-エディターeditor)), which counts the **number of
+  `confirm_threshold` of `[editor]` ([1.21](#121-editor-editor)), which counts the **number of
   files**.
 - The default and the upper limit **share the same constants** as `[editor]`
   (`DEFAULT_LAUNCH_CONFIRM_THRESHOLD` / `MAX_LAUNCH_CONFIRM_THRESHOLD`). What they guard is the
@@ -3009,7 +3009,7 @@ excludes = ['\\*', 'L:\*', '*.iso']
   or the `:` of a drive, and as a **name** if it does not.
   - Location: `\\*` (everything on the network), `L:\*` (a whole drive), `C:\work\big` (that folder
     itself and everything under it). The matching rule is the same as the exclusion of automatic
-    refresh, [`[watch] excludes`](#114-自動更新watch). A file inside an archive is also matched
+    refresh, [`[watch] excludes`](#114-automatic-refresh-watch). A file inside an archive is also matched
     by the location of the archive file (the outermost entity if nested), so `L:\*` also applies to
     the contents of an archive on L:. For the cloud, it hits the internal path of each file system
     (such as `gdrive://*`).
@@ -3161,7 +3161,7 @@ hotkey = "Ctrl+Shift+F9"
   windows are covered as long as they are in the ledger).
 - Reflection goes through `resident::apply` both at startup and on a settings change, and is
   **idempotent** (only the difference from the previously applied state is applied to the OS). For
-  details, see [4. UI reflection routes for settings changes](#4-設定変更の-ui-反映経路).
+  details, see [4. UI reflection routes for settings changes](#4-ui-reflection-routes-for-settings-changes).
 
 Implementation: `src/domain/config.rs` (`ResidentConfig`, `AppConfig::tray_enabled`,
 `AppConfig::global_hotkey`) · `src/infrastructure/startup_registration.rs` ·
@@ -3191,19 +3191,19 @@ query = "after:2026-01-01"
 | Key | Type | Meaning |
 | --- | --- | --- |
 | `name` | `Option<String>` | The name shown in the list. **An entry with a blank name is not shown in the list** (it would be an item that cannot be chosen) |
-| `query` | `Option<String>` | One line of a condition expression in the same token grammar as the quick filter / search (see the token grammar in [3. Search and filtering](../features.md#3-検索絞り込み)) |
+| `query` | `Option<String>` | One line of a condition expression in the same token grammar as the quick filter / search (see the token grammar in [3. Search and filtering](../features.md#3-search-and-filtering)) |
 
 **Conventions**
 
 - **The contents are held as the raw one line, not decomposed into a parse result.** The reason is
-  the same as for the [mark pattern presets](#125-パターンマークのプリセットmark_pattern_presets)
+  the same as for the [mark pattern presets](#125-mark-pattern-presets-mark_pattern_presets)
   — when the syntax is extended, the config schema does not have to be chased, and even if there is
   one entry whose syntax cannot be read, **the list itself can still be opened**. The validity of
   the syntax is settled when it is recalled and `ItemCondition` / `SearchQuery` judges it.
 - The treatment of names (order = saved order; the same name overwrites at that position;
   surrounding whitespace is trimmed and case is distinguished; entries without a name and
   duplicates of the same name are folded when loading) is **the same** as
-  [the batch rename presets](#122-一括リネームのプリセットbatch_rename_presets), and the
+  [the batch rename presets](#122-batch-rename-presets-batch_rename_presets), and the
   implementation also shares `domain::named_presets`. **Only the container (the config array) is
   separate.**
 - Registering, deleting and reordering are done in the **settings dialog** ("Filter > Presets").
@@ -3313,13 +3313,13 @@ detection of WinMerge.
 command = '"C:\Program Files\WinMerge\WinMergeU.exe" /u /e'
 ```
 
-- The way to write `command` follows **the same convention** as the [editor](#121-エディターeditor)
-  and the [viewer](#16-ビューアーviewer): the value is a prefix. It is placed at the head as it is
+- The way to write `command` follows **the same convention** as the [editor](#121-editor-editor)
+  and the [viewer](#16-viewer-viewer): the value is a prefix. It is placed at the head as it is
   at launch, and the left and right absolute paths, enclosed in quotes, are appended at the end
   one by one in this order. The assembly and the launch share
   `src/infrastructure/external_app_launch.rs`. **There is no way of writing that inserts paths in
   the middle of the arguments (the `-diff $F $O` style)** — if needed, register it as a
-  [user command](#17-ユーザー定義外部コマンドuser_commands).
+  [user command](#17-user-defined-external-commands-user_commands).
 - **WinMerge detection when unset**: it looks for `WinMerge\WinMergeU.exe` in `%ProgramFiles%` /
   `%ProgramFiles(x86)%` / `%LOCALAPPDATA%\Programs` in order, and launches the first one found
   with `"<path>" /u` (`/u` is the specification not to add to the recent items. Other options are
@@ -3495,7 +3495,7 @@ Implementation: `src/domain/config.rs` (`CommandBarConfig`) ·
   content from before saving, and `config.toml.invalid` is the set-aside of the original that could
   not be read; the app loads neither of them (they are for putting back into `config.toml` by
   hand). For details, see "Backup before saving" and "Notification of the whole-file fallback and
-  setting aside the original" in [2.2](#22-読み書きフロー).
+  setting aside the original" in [2.2](#22-read--write-flow).
 
 An example of the TOML representation:
 
@@ -3571,7 +3571,7 @@ enabled = true
 1. If the file does not exist, return `AppConfig::default()` (the normal case at first launch).
 2. First read the file as a raw `toml::Value`.
 3. Pre-read the top-level `version`, and convert step by step to the current schema with `migrate`
-   ([2.3](#23-スキーマバージョニング)).
+   ([2.3](#23-schema-versioning)).
 4. Deserialize the converted value into `AppConfig` and return it.
 
 **save**:
@@ -3586,7 +3586,7 @@ enabled = true
 3. **Before writing**, leave the file currently in place as `config.toml.bak`, for one generation
    only. However, the `.bak` is written **only by the first save of each launch that changes the
    content**, and a second or later save, and a save whose content is the same as the current
-   file, does not touch it ([backup before saving](#保存前バックアップconfigtomlbak)).
+   file, does not touch it ([backup before saving](#backup-before-saving-configtomlbak)).
 4. Write to the file. However, **if the content to be written matches the current file, the write
    itself is not performed** (`fs::write` truncates the existing file first, so even a save that
    merely rewrites the same content would corrupt the original if it failed midway. This case is
@@ -3884,9 +3884,9 @@ Advanced (idx=50)
 > The index is the `lParam` of the tree node (= the panel ID), and matches the order of
 > `CATEGORIES`. The order doubles as "the display order of the tree", "the panel index" and "the
 > scan order of `write_to_config` at OK". So that the scan order carries no meaning, the convention
-> is that panels that touch the same config section clone-modify-write ([3.3](#33-保存フロー)).
+> is that panels that touch the same config section clone-modify-write ([3.3](#33-save-flow)).
 
-The tree diagram above, the number of categories, and the table of [3.2](#32-各パネルの責務) are
+The tree diagram above, the number of categories, and the table of [3.2](#32-responsibilities-of-each-panel) are
 checked against `CATEGORIES` by `tests/settings_category_doc_test.rs`, so if a category is added
 or reordered and the document is forgotten, `cargo test` fails (#1594. The display names are
 checked against what is obtained by resolving `i18n_key` in the en catalog).
@@ -3952,7 +3952,7 @@ iterates over this trait for pressing OK, DPI changes and commands.
 | General (0) | — (`EmptyPanel`) | (A parent node for child categories. No dedicated controls) | — |
 | Language (1) | `panel_language.rs` | A combo box (Japanese / English) | `language` |
 | Startup (2) | `panel_startup.rs` | 3 radio buttons (where to open at startup: restore the previous session / open the specified folder / open Home) + a folder edit + "Browse..." button (enabled only while the fixed folder is selected) + a checkbox (start when signing in to Windows) + a checkbox (store in the system tray on close / minimize) + a hotkey control (`msctls_hotkey32`; the global hotkey that brings the window to the front) + a status label | `window.startup_location` / `window.startup_folder` / `resident.tray` / `resident.hotkey` / (the registry `Run` value, via `StartupRegistrar`) |
-| Backup (3) | `panel_settings_transfer.rs` | A description label + "Export..." and "Import..." buttons + the location of the settings file (read-only edit) | An operation, not a setting value ([3.4](#34-設定の書き出しと読み込み)) |
+| Backup (3) | `panel_settings_transfer.rs` | A description label + "Export..." and "Import..." buttons + the location of the settings file (read-only edit) | An operation, not a setting value ([3.4](#34-exporting-and-importing-settings)) |
 | View (4) | — (`EmptyPanel`) | (A parent node for child categories. No dedicated controls) | — |
 | Layout (5) | `panel_layout.rs` | 5 checkboxes (show dual pane / tree view / toolbar / status bar / folder bar) | `window.is_dual_pane` / `window.show_tree_view` / `window.show_toolbar` / `window.show_status_bar` / `window.show_folder_bar` (#1431) |
 | File list (6) | `panel_list.rs` | 5 checkboxes (dim the inactive pane / alternating row color / compare numbers in names as numbers / always fit all columns to their contents / automatically hide columns of lower priority when the width is insufficient) | `panes.dim_inactive` / `theme.alternating_rows` / `sort.natural` / `columns.auto_fit` / `columns.auto_hide` |
@@ -3997,8 +3997,8 @@ iterates over this trait for pressing OK, DPI changes and commands.
 | Diff tool (45) | `panel_diff.rs` | A description label + a command edit + a "Browse..." button + a hint label + a WinMerge detection result label (detected once when the dialog is created) | `diff.command` (a blank does not write the whole `[diff]`) |
 | User commands (46) | `panel_user_commands.rs` | A list box + add / edit / delete / up / down buttons + a confirmation count edit (`ES_NUMBER`) | `user_commands` / `user_command.confirm_threshold` |
 | Customize (47) | — (`EmptyPanel`) | (A parent node for child categories. No dedicated controls) | — |
-| Key bindings (48) | `panel_keybindings.rs` | A filter edit + a ListView (command / key / default) + a list box of the keys of the selected command + the "Add...", "Remove" and "Reset" buttons + a "Reset all" button + a description label ("Add..." is `keybinding_edit_dialog.rs`. Editing uses the pure model `KeymapDraft`; [keyboard.md § GUI editor](keyboard.md#gui-エディター1409)) | `keybindings` (not written if unchanged) |
-| Command bar (49) | `panel_command_bar.rs` | A search edit + a candidate ListView + the "Add to bar" and "Add to "…" menu" buttons + a ListView of the order (bar → boundary row → "…") + the "Move up", "Move down", "Remove" and "Insert separator" buttons + a "Reset to default" button + a description label (editing uses the pure model `CommandBarDraft`; [§ 1.38](#138-コマンドバーcommand_bar)) | `command_bar` (not written if unchanged) |
+| Key bindings (48) | `panel_keybindings.rs` | A filter edit + a ListView (command / key / default) + a list box of the keys of the selected command + the "Add...", "Remove" and "Reset" buttons + a "Reset all" button + a description label ("Add..." is `keybinding_edit_dialog.rs`. Editing uses the pure model `KeymapDraft`; [keyboard.md § GUI editor](keyboard.md#gui-editor-1409)) | `keybindings` (not written if unchanged) |
+| Command bar (49) | `panel_command_bar.rs` | A search edit + a candidate ListView + the "Add to bar" and "Add to "…" menu" buttons + a ListView of the order (bar → boundary row → "…") + the "Move up", "Move down", "Remove" and "Insert separator" buttons + a "Reset to default" button + a description label (editing uses the pure model `CommandBarDraft`; [§ 1.38](#138-command-bar-command_bar)) | `command_bar` (not written if unchanged) |
 | Advanced (50) | — (`EmptyPanel`) | (A parent node for child categories. No dedicated controls) | — |
 | All Settings (51) | `panel_config_list.rs` | A filter edit + a ListView (key / value / state) + a name label of the selected key + a value input field (a combo box for booleans and enumerations, an edit for everything else) + the "Apply", "Reset to default" and "Open panel" buttons + a hint label (kind, range, candidates, default) + a rejection reason label (#2809). The keys are the whitelist of the catalog `config_catalog.rs`. Keys that have a dedicated panel and arrays of tables are read-only, and "Open panel" posts `WM_SETTINGS_OPEN_CATEGORY` to the body to move to the dedicated panel. Edits are accumulated in the pure model `ConfigDraft` (`panel_config_list/draft.rs`) and validated by whether the result of replacing the value can be returned to `AppConfig` (`domain::config::key_value`). Input before [Apply] is committed at OK (`commit_pending`), and if it is not accepted, the reason is shown and the save is stopped | Only the changed ones among the keys without a dedicated panel (not written if unchanged) |
 
@@ -4114,7 +4114,7 @@ deciding to "throw away the current settings and replace them with something els
 set-aside cannot be taken it is safer not to start (the opposite judgment from the `.bak` of
 `ConfigRepository`, which "does not stop save" — that is an ordinary save in which the original
 remains on disk, whereas this is the very operation that erases the original). The suffix is
-different from the `.bak` ([2.2](#22-読み書きフロー)) because consuming the `.bak` at import would
+different from the `.bak` ([2.2](#22-read--write-flow)) because consuming the `.bak` at import would
 leave no generation to rescue "a launch where the settings fell to the defaults".
 
 If it fails partway through 3, there is no automatic rollback. The material for recovery is the
@@ -4122,7 +4122,7 @@ set-aside `.preimport`, the same policy as other file operations (#543 / #544).
 
 #### Reflection
 
-When the import succeeds, `AppMessage::SettingsImported` is posted ([4](#4-設定変更の-ui-反映経路)).
+When the import succeeds, `AppMessage::SettingsImported` is posted ([4](#4-ui-reflection-routes-for-settings-changes)).
 When run from the settings dialog, **the dialog is closed on the spot** — each panel holds the
 values from the time it was opened in its controls, and if OK were pressed after the import, the
 values from before the import would be written back over it.
@@ -4183,7 +4183,7 @@ The main things reflected by the receiving side (`on_settings_changed` in `app_m
 > currently displayed with the enabled / disabled state in `config`. Adding a service does not
 > change this decision code.
 
-Loading the settings ([3.4](#34-設定の書き出しと読み込み)) is a separate message,
+Loading the settings ([3.4](#34-exporting-and-importing-settings)) is a separate message,
 `AppMessage::SettingsImported`, and **before** the reflection above it rebuilds the holders on the
 memory side (`LayoutController::reload_from_config`).
 
@@ -4258,7 +4258,7 @@ spec](../auth/oauth.md)). `config.toml` itself is already in `.gitignore`.
 
 Note that even if `client_id` is set, a cloud service is **not shown in the left pane by default**.
 Either set `enabled = true` for the service you use, or check it in "Network" > "Services" of the
-settings dialog ([1.2](#12-サブ構造体) / [3.2](#32-各パネルの責務)).
+settings dialog ([1.2](#12-sub-structs) / [3.2](#32-responsibilities-of-each-panel)).
 
 ### 6.1 Microsoft (SharePoint / OneDrive for Business)
 

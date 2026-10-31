@@ -24,7 +24,7 @@
 
 `CBS_DROPDOWN` により編集フィールドとドロップダウンリストの両方を持ちます（`CBS_DROPDOWNLIST` と異なり直接入力が可能です）。ドロップダウンの中身は普段はパス履歴＋登録フォルダーで、`Command` / `Tabs` モードの間だけ候補へ差し替わり、モードを抜けるときに `rebuild_history_items()` で作り直されます。`Edit` モードでサブフォルダー補完の候補を出している間も同じドロップダウンが候補へ差し替わります（§11 / #1377）。
 
-検索モードの確定は `search://{base}?q={語}` の形になりますが、`type:` / `after:` / `before:` / `size:` / `attr:` / `content:` / `empty:` / `tag:` に加え、検索範囲を決める `in:` / `exclude:`（#1400）とメタデータ条件（`width:` / `taken:` / `title:` など、#2572）のトークン（#650 / #1356 ほか。一覧は [features.md §3](../features.md#3-検索絞り込み)）も追加のクエリ引数として載ります。`base` は現在フォルダーで、現在地が既に検索結果なら元の `base` を引き継ぎます（`search://` の入れ子回避）。
+検索モードの確定は `search://{base}?q={語}` の形になりますが、`type:` / `after:` / `before:` / `size:` / `attr:` / `content:` / `empty:` / `tag:` に加え、検索範囲を決める `in:` / `exclude:`（#1400）とメタデータ条件（`width:` / `taken:` / `title:` など、#2572）のトークン（#650 / #1356 ほか。一覧は [features.md §3](../features.md#3-search-and-filtering)）も追加のクエリ引数として載ります。`base` は現在フォルダーで、現在地が既に検索結果なら元の `base` を引き継ぎます（`search://` の入れ子回避）。
 
 ---
 
@@ -744,7 +744,7 @@ Omnibar は COMBOBOX のドロップダウンをそのまま使えますが、�
   画面に残るのは常に保存された値です。一覧の行には ` /alias` を添えます。
 - 設定ファイルを手で編集した値も、読み込み（`RegisteredFolderManager::load_state`）で同じ規則に通します。
   前後の空白は落とし、使えない綴りと先の行と重複する名前は捨てます（警告をログへ出す）。詳細は
-  [registered_folders.md §3.4](../operations/registered_folders.md#34-設定ダイアログのブックマークパネル)。
+  [registered_folders.md §3.4](../operations/registered_folders.md#34-bookmarks-panel-of-the-settings-dialog)。
 
 ---
 

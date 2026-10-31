@@ -16,7 +16,7 @@ their background (the fallback rules and the breakdown of what happens in the tr
 | **Enter** | Open the item on the cursor row (navigate into a folder, run a file) |
 | **Backspace** | Go to the parent folder. When the setting `[filter] clear_on_go_up` (default off) is on, while the list is narrowed by a quick filter the key is spent on **clearing the filter first**, and pressing it again goes to the parent folder. **A held filter (#1347) is not cleared**: the held matching term stays in effect when you change folders. When the setting `[navigation] root_backspace_drives` (default off, #1482) is on, in a place that has no parent (the root of a UNC share, the root of a cloud, `cloud://`, and so on) it goes to `drives://` (the drive list). For details see [commands.md § Go to parent folder](commands.md) |
 | **↑ / ↓** | Move the cursor up and down. It stops at the ends. When the setting `[navigation] wrap_cursor` (default off, #1482) is on, pressing `↑` at the top or `↓` at the bottom wraps to the opposite end (it does not wrap with `Shift` or with `PageUp` / `PageDown`) |
-| **← / →** | In the details view they do nothing by default (they collapse / expand while the groups are shown, and move horizontally in the grid). When the setting `[navigation] side_arrow_go_up` (default off, #1482) is on, in a details view that is not showing groups **`←` in the left pane and `→` in the right pane** go to the parent folder. For details see [configuration.md, 1.17](configuration.md#117-移動の既定動作navigation) |
+| **← / →** | In the details view they do nothing by default (they collapse / expand while the groups are shown, and move horizontally in the grid). When the setting `[navigation] side_arrow_go_up` (default off, #1482) is on, in a details view that is not showing groups **`←` in the left pane and `→` in the right pane** go to the parent folder. For details see [configuration.md, 1.17](configuration.md#117-default-navigation-behavior-navigation) |
 | **F5** | Refresh to the latest information (re-enumerates the active pane; the active pane is the target even when the tree has the focus) |
 | **Alt+←** | Go back in the history (active pane; the same command as the mouse's back button) |
 | **Alt+→** | Go forward in the history (active pane; the same command as the mouse's forward button) |
@@ -34,7 +34,7 @@ their background (the fallback rules and the breakdown of what happens in the tr
 | **L** | Go to a specified location (Go to Location) |
 | **Ctrl+B** | Open the bookmarks dialog (moved from `Shift+L` in #2585) |
 | **Escape** | Show the exit confirmation dialog, and exit on "Yes". However, while any mode (path edit / quick filter / tree filter / search / command palette / mark / tab list), incremental search (#2276), a drag and drop or a rectangle selection is in progress, it only cancels that and no confirmation appears. **While a held filter (#1347) is active, an `Escape` with no mode releases the hold first** (no exit confirmation appears). For details see [commands.md § Exit the application](commands.md) |
-| **Shift+A-Z** | Start an incremental search (the same letter moves to the next match). For details see [incremental_search.md](incremental_search.md). The modifier key can be changed in `[incremental_search]` (#1380). Only during a search, `↑`/`↓` (previous / next match), `Ctrl+Space` (mark all matches), `Tab` (prefix match / substring match) and `Shift+Space` (restrict the target to the marked items) work (#2293; [Operations during a search](incremental_search.md#検索中の操作2293)) |
+| **Shift+A-Z** | Start an incremental search (the same letter moves to the next match). For details see [incremental_search.md](incremental_search.md). The modifier key can be changed in `[incremental_search]` (#1380). Only during a search, `↑`/`↓` (previous / next match), `Ctrl+Space` (mark all matches), `Tab` (prefix match / substring match) and `Shift+Space` (restrict the target to the marked items) work (#2293; [Operations during a search](incremental_search.md#operations-while-searching-2293)) |
 | **Ctrl+Shift+A-Z** | Reverse incremental search (move to the previous match). The modifier key can be changed independently of the forward direction |
 | **/** | Quick filter. Narrows the current list by the entered term (`Enter` returns to the list and keeps the narrowing, `Escape` clears it; depending on the setting, `Backspace` can also clear it). While typing, **Shift+Enter** moves the current matching term to the held filter (pressing it with the input empty releases the hold). While a filter is held, `/` starts the input with the held term already in it (#1347). **`/` while the tree has the focus is `tree-filter`, which narrows the tree rather than the list** (#1447. `Enter` / `Shift+Enter` move the focus to the tree while keeping the narrowing, and `Escape` clears it. For details see [commands.md § Quick filter](commands.md)) |
 | **S** / **Ctrl+F** | Search mode. Enter a search term and press `Enter` to go to the `search://` result list (`Ctrl+F` is from #2587) |
@@ -99,7 +99,7 @@ symmetrically as **Ctrl+Home** / **Ctrl+End** (a range selection with `Shift`) (
 | **Ctrl+U** | Open the user command launcher (pick an external command registered in the settings and start it; moved from `Shift+X` in #2585) |
 | **Shift+F4** | Open a terminal here (the working directory is the current folder of the active pane; local / UNC only) |
 | **Q** | Toggle bookmark |
-| **^** | Toggle Pinned (adds to / removes from the "Pinned" section of the folder tree). In the US layout default it is **=** ([§ Symbol keys and physical layouts](#記号キーと物理配列), #1529) |
+| **^** | Toggle Pinned (adds to / removes from the "Pinned" section of the folder tree). In the US layout default it is **=** ([§ Symbol keys and physical layouts](#symbol-keys-and-physical-layouts), #1529) |
 | **V** | Open the focused file with the viewer app registered in the settings |
 
 **Note**: The pseudo nodes of the tree (section headings, drives, cloud roots, Pinned items) cannot
@@ -110,7 +110,7 @@ and the palette are grayed out on these nodes (#2461).
 **Note**: **Shift+F4** ([Open Terminal Here](commands.md)) is an assignment modeled on Dolphin's
 "Tools > Open Terminal" (#1494). It is the first application of the policy decided in the #1379
 inventory, "do not hand out bare alphanumeric keys; take them from the `Shift` tier and the function
-tier", and **the bare `F4` stays free** ([§ Keys that are free by default](#既定で空いているキー1381),
+tier", and **the bare `F4` stays free** ([§ Keys that are free by default](#keys-that-are-free-by-default-1381),
 table 1). The target is the current folder of the active pane, so the behavior is the same even when
 the tree has the focus. When there is no real path that can be handed to a terminal (cloud /
 archive / pseudo file system), a toast is shown by the same decision that grays out the menu
@@ -123,7 +123,7 @@ a command-line prefix, and the path of the file to open is appended to the end i
 can be written too). **The app to open is decided by the name of the target**: the `[[viewer.rules]]`
 are checked from the top, the first matching row is started, and if none matches it falls back to
 `[viewer] command` (#1384. For details see
-[configuration.md § 1.6](configuration.md#16-ビューアーviewer)).
+[configuration.md § 1.6](configuration.md#16-viewer-viewer)).
 
 The target is only **the one item under the cursor in the active pane** (the same when the tree has
 the focus). In the following cases it does not start, and tells you the reason in a toast.
@@ -176,7 +176,7 @@ to any key in `[keybindings]` of `config.toml`.
 
 **Note**: The [quick assignment](commands.md) (`tag-items`) and [clear all](commands.md)
 (`clear-tags`) of file tags also **have no default key** (principle 1 of
-[§ Before assigning](#割り当てる前に)). The permanent entry points are right-clicking an item → the
+[§ Before assigning](#before-assigning)). The permanent entry points are right-clicking an item → the
 "Tags" submenu and the command palette (`:`), and they can be assigned to any key from
 `[keybindings]`. In both the submenu and the popup, **the first 9 registered tags can be chosen with
 the digit keys `1` to `9`** (from the 10th on, by the first character of the tag name).
@@ -249,7 +249,7 @@ The set-aside has an upper limit on the total size (`virtual_trash_max_mb`, defa
 when it is exceeded nothing is deleted and `Shift+Delete` is suggested. A set-aside item older than
 the retention period (`virtual_trash_days`, default 7 days; `0` disables it) is removed at the time
 of the next set-aside. For details see [the deletion section of commands.md](commands.md) and
-[the settings](configuration.md#118-コピー--移動の振る舞いfile_operations).
+[the settings](configuration.md#118-copy--move-behavior-file_operations).
 
 **Note**: Copying a folder path has no default key binding, and is run from the "Copy Path"
 submenu of the right-click menu, the Edit menu and the command palette. How a virtual path such as a
@@ -315,7 +315,7 @@ Path synchronization happens once, on the spot; what keeps following later navig
 tab by number / move a tab left or right (#1428) / reopen a closed tab (#1343)) **have no default
 key**. They are run from the command palette and `[keybindings]` (selecting by number is not listed
 in the palette, so only through `[keybindings]`). For the reason `Ctrl+1` to `Ctrl+9` cannot be made
-the default see [§ `Ctrl` tier and `Alt` tier](#ctrl-段alt-段), and for the command names see
+the default see [§ `Ctrl` tier and `Alt` tier](#ctrl-tier-and-alt-tier), and for the command names see
 [commands.md § Tab operation commands](commands.md).
 
 ## Folder tree operations
@@ -457,7 +457,7 @@ The following key operations are available when the folder tree has the focus.
 
 The assignments above are the defaults, and can be overridden in the `[keybindings]` section of
 `config.toml`. The format is `"chord" = "command name"` (for example `"F3" = "rename"`). They can be
-edited from "Customize › Key bindings" in the settings dialog ([§ GUI editor](#gui-エディター1409)),
+edited from "Customize › Key bindings" in the settings dialog ([§ GUI editor](#gui-editor-1409)),
 and the effective values of `[keybindings]` are swapped in at startup and on OK in the settings
 dialog without a restart (the file is not watched, so a hand edit is reflected on the next OK or
 restart).
@@ -470,7 +470,7 @@ restart).
   symbols `backslash` `colon` `caret` `slash` `equal` `equals`, and the modifier `Control` are also
   accepted. `NAMED_KEYS` in `parse.rs` is the authority. Symbols other than `=` assume the JIS
   layout's engraving. `=` is the US layout's engraving, and on JIS it is the `;` key.
-  [§ Symbol keys and physical layouts](#記号キーと物理配列)). `Alt`+letter conflicts with the menu
+  [§ Symbol keys and physical layouts](#symbol-keys-and-physical-layouts)). `Alt`+letter conflicts with the menu
   bar's mnemonics, so a non-letter key is recommended with `Alt`.
 - **Unit of redefinition** (#1351): there are two ways, depending on where you write it. The same
   command can be assigned to multiple keys, and the value `""` disables.
@@ -505,7 +505,7 @@ restart).
   `"F11" = "preview"` to bring it back.
   A bare `PageUp` / `PageDown` was also reserved until #1575, but together with the arrows and `F10`
   they can now be assigned as **keys that take effect only on an exact match**
-  (table 1 and its notes in [§ Keys that are free by default](#既定で空いているキー1381)).
+  (table 1 and its notes in [§ Keys that are free by default](#keys-that-are-free-by-default-1381)).
 - **Command names**: the same as the names the command palette (`:`) shows alongside the candidates
   (#1355). The separators `-` and `_` and letter case are not distinguished (`new-folder` and
   `new_folder` are the same). Aliases (`cp` / `info` and so on) can also be written as they are
@@ -522,7 +522,7 @@ restart).
   that is neither JIS nor US, a failure to obtain it). From then on the saved value is followed and
   is not rewritten even if you swap the keyboard (to change it, rewrite the value or delete the line,
   then OK in the settings dialog or restart). The only thing that changes in US is the Pinned `^` →
-  `=` (1 item; [§ Symbol keys and physical layouts](#記号キーと物理配列)). `[keybindings]` is laid
+  `=` (1 item; [§ Symbol keys and physical layouts](#symbol-keys-and-physical-layouts)). `[keybindings]` is laid
   **over** these layout-specific defaults, so an explicit specification always wins.
 - An invalid command name, an unparsable chord, and an assignment to a reserved key are skipped with a
   warning log at startup and fall back to the default (startup is not prevented).
@@ -644,7 +644,7 @@ implementation.
 
 The scope is the two tiers **no modifier** and **`Shift` combined**. The `Ctrl` tier and the `Alt`
 tier have different circumstances band by band, so they are explained separately in
-[§ `Ctrl` tier and `Alt` tier](#ctrl-段alt-段).
+[§ `Ctrl` tier and `Alt` tier](#ctrl-tier-and-alt-tier).
 
 ### Before assigning
 
@@ -722,7 +722,7 @@ lane** of
   is also decided by exact match, so the default `Alt+←` / `Alt+→` (history navigation) and `Alt+↓`
   (history list) work as they are, but a "tier that is not assigned" such as `Shift+Alt+←` is not
   picked up by the modifier fallback (the `Alt` tier of the other keys is, as before, per vkey;
-  [§ `Ctrl` tier and `Alt` tier](#ctrl-段alt-段)).
+  [§ `Ctrl` tier and `Alt` tier](#ctrl-tier-and-alt-tier)).
 
 **Note**: A bare press of `Insert` / `F4` (including with `Shift`) had been intercepted until #1576
 not by the binding table but by a hard-coded "suppress-only reservation" in
@@ -749,7 +749,7 @@ also leaves the bare `F4` free.
 Before #1494 the decision was per key and did not look at `Shift`, so the moment you wrote
 `"Shift+F7"` the bare `F7` also became a target of interception and, unbound, **did not respond**. A
 hole of the same shape remains in the `Ctrl+Shift` tier: assigning only `"Ctrl+Shift+F7"` swallows
-`Ctrl+F7` ([§ `Ctrl` tier and `Alt` tier](#ctrl-段alt-段)).
+`Ctrl+F7` ([§ `Ctrl` tier and `Alt` tier](#ctrl-tier-and-alt-tier)).
 
 ### 2. Keys that can be assigned but currently run a different command
 
@@ -805,7 +805,7 @@ stops the `WM_CONTEXTMENU` (the context menu) that `DefWindowProc` produces.
   `Ctrl+K` / `Ctrl+L` / `Ctrl+M` / `Ctrl+O` / `Ctrl+T` / `Ctrl+U` / `Ctrl+V` / `Ctrl+W` / `Ctrl+X` /
   `Ctrl+Y` / `Ctrl+Z`, and the remaining 10 (`Ctrl+E` / `Ctrl+G` / `Ctrl+H` / `Ctrl+I` / `Ctrl+J` /
   `Ctrl+N` / `Ctrl+P` / `Ctrl+Q` / `Ctrl+R` / `Ctrl+S`) are free
-  ([§ 1](#1-完全に空いているキー)).
+  ([§ 1](#1-keys-that-are-completely-free)).
   **A `Ctrl`+letter that is not assigned does not fall through to the bare-letter command and does
   nothing.**
 - **An assignment specific to `Ctrl` works normally** (#1574). Interception is divided into lanes by
@@ -876,7 +876,7 @@ the JIS `^` key**. `VK_OEM_7` becomes free in US (one command does not occupy tw
 special stage does not look at `Shift`, `:` opens with either `;` or `:` (`Shift+;`) even in US, and
 `/` and `\` have the same engraving in US too, so they are not changed. A layout that is neither JIS
 nor US (German, French and so on) stays with the JIS defaults. For the detection and saving of the
-layout see [§ Customizing key bindings](#キーバインディングのカスタマイズ41).
+layout see [§ Customizing key bindings](#customizing-key-bindings-41).
 
 On the other hand, **the virtual key codes of the letters `A` to `Z`, the digits `0` to `9`, `F1` to
 `F12` and the named keys do not depend on the layout**. The 3 tables above are derived from the JIS
