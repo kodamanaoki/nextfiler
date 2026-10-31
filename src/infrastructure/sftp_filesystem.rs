@@ -1,16 +1,18 @@
-//! SFTP ファイルシステム（#539）。
+//! SFTP file system (#539).
 //!
-//! 接続型 FS 基盤（#890、[`crate::infrastructure::connection_filesystem`]）の
-//! [`ConnectionProvider`](crate::domain::connection_provider::ConnectionProvider) を
-//! russh + russh-sftp で実装する。`SftpProvider` を [`ConnectionPool`] +
-//! [`ConnectionFileSystem`] と組み合わせて `Arc<dyn FileSystem>` を得る。
+//! Implements the [`ConnectionProvider`](crate::domain::connection_provider::ConnectionProvider)
+//! of the connection file system base (#890, [`crate::infrastructure::connection_filesystem`])
+//! with russh + russh-sftp. Combining `SftpProvider` with [`ConnectionPool`] +
+//! [`ConnectionFileSystem`] yields an `Arc<dyn FileSystem>`.
 //!
-//! - [`provider`] — `ConnectionProvider` の SFTP 実装（接続・列挙・読み取り）。
-//! - [`session`] — SSH 接続確立・認証・ホスト鍵検証・エラー写像。
-//! - [`agent`] — SSH エージェント（OpenSSH agent / Pageant）への接続（#949）。
-//! - [`host_key`] — known_hosts 永続化と TOFU 判定（russh 非依存・単体テスト可）。
-//! - [`transfer`] — 非同期ファイルを同期 `Read` へ橋渡しするダウンロードストリーム。
-//! - [`blocking`] — 所有ランタイムへの `block_on`（呼び出しスレッドの文脈を問わない, #1324）。
+//! - [`provider`] — the SFTP implementation of `ConnectionProvider` (connect, list, read).
+//! - [`session`] — SSH connection setup, authentication, host key verification and error mapping.
+//! - [`agent`] — connection to the SSH agent (OpenSSH agent / Pageant) (#949).
+//! - [`host_key`] — known_hosts persistence and the TOFU decision (russh-independent,
+//!   unit-testable).
+//! - [`transfer`] — the download stream that bridges an async file to a synchronous `Read`.
+//! - [`blocking`] — `block_on` onto the owned runtime (works whatever the calling thread's
+//!   context is, #1324).
 //!
 //! [`ConnectionPool`]: crate::infrastructure::connection_filesystem::ConnectionPool
 //! [`ConnectionFileSystem`]: crate::infrastructure::connection_filesystem::ConnectionFileSystem
@@ -27,7 +29,7 @@ mod transfer;
 #[cfg(test)]
 mod server_test;
 
-// 外部の実 SFTP サーバーに依存するライブ検証（`#[ignore]`、CI 非対象）。
+// Live verification that depends on an external real SFTP server (`#[ignore]`, not part of CI).
 #[cfg(test)]
 mod live_server_test;
 

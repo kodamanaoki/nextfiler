@@ -1,21 +1,21 @@
-//! 実 SFTP サーバー（OpenSSH / atmoz/sftp）に対するライブ検証（#539）。
+//! Live verification against a real SFTP server (OpenSSH / atmoz/sftp) (#539).
 //!
-//! in-process サーバー（[`super::server_test`]）は russh 自身のサーバー実装が相手のため、
-//! **本物の OpenSSH** 特有の挙動（readdir のフォーマット・パーミッション表現・UTF-8 名・
-//! chroot 等）との相互運用は別途確認したい。本テストはローカルの開発用 SFTP サーバーへ
-//! 実接続して読み取り経路を検証する。
+//! The in-process server ([`super::server_test`]) is russh's own server implementation, so
+//! interoperability with the behavior specific to **a real OpenSSH** (the readdir format, the
+//! permission representation, UTF-8 names, chroot, and so on) needs to be confirmed separately.
+//! These tests connect for real to a local development SFTP server and verify the read route.
 //!
-//! CI では走らせない（外部サーバー依存）ため `#[ignore]`。実行方法:
+//! They are not run in CI (they depend on an external server), hence `#[ignore]`. How to run:
 //!
 //! ```text
-//! # 事前に開発サーバーを起動: cd C:/tmp/sftp-devserver && docker compose up -d
+//! # Start the development server beforehand: cd C:/tmp/sftp-devserver && docker compose up -d
 //! cargo test --lib sftp_filesystem::live_server_test -- --ignored --nocapture
 //! ```
 //!
-//! 期待するサーバー（`C:\tmp\sftp-devserver`, atmoz/sftp）:
-//! - `127.0.0.1:2222`、ユーザー `tester` / パスワード `testpass`
-//! - 固定 ed25519 ホスト鍵指紋 `SHA256:B6eKOpVEwIUVg4f+3+vzw/FIpm5AKcuJs3GBmgJzx1I`
-//! - `/upload` に `hello.txt`(41B) / `sub/nested.bin`(200B) / `日本語.txt`(55B)
+//! The expected server (`C:\tmp\sftp-devserver`, atmoz/sftp):
+//! - `127.0.0.1:2222`, user `tester` / password `testpass`
+//! - the fixed ed25519 host key fingerprint `SHA256:B6eKOpVEwIUVg4f+3+vzw/FIpm5AKcuJs3GBmgJzx1I`
+//! - in `/upload`: `hello.txt`(41B) / `sub/nested.bin`(200B) / `日本語.txt`(55B)
 
 use crate::domain::connection_profile::ConnectionProfile;
 use crate::domain::credential::{Credential, CredentialKind};
@@ -66,19 +66,20 @@ fn credential() -> Credential {
     }
 }
 
-/// 本物の OpenSSH に対して更新日時の書き換え（#1828）を測る。
+/// Measures rewriting the modified time (#1828) against a real OpenSSH.
 ///
-/// in-process サーバー（[`super::server_test`]）は russh 自身の実装が相手なので、
-/// **実サーバーが `SSH_FXP_SETSTAT` をどう解釈するか**は測れない。ここで見るのは 2 点:
-/// ①`ACMODTIME` だけを立てた SETSTAT を受け付けるか（サイズやモードを送らないことが
-/// 「変更しない」と解釈されるか）②**ディレクトリにも効くか**（#1486 のフォルダー日時保持が
-/// 実際に使う対象）。
+/// The in-process server ([`super::server_test`]) is russh's own implementation, so it cannot
+/// measure **how a real server interprets `SSH_FXP_SETSTAT`**. Two things are checked here:
+/// (1) whether it accepts a SETSTAT with only `ACMODTIME` raised (whether not sending the size or
+/// the mode is interpreted as "do not change") and (2) **whether it works on directories too**
+/// (the target that the folder-time preservation of #1486 actually uses).
 #[test]
 #[ignore = "requires local SFTP dev server at 127.0.0.1:2222 (see module docs)"]
 fn live_update_modified_time_against_real_openssh() {
     let fs = connect();
 
-    // 対象は使い捨てで作る（シードのファイルを書き換えると他のライブテストが影響を受ける）。
+    // Create the targets as throwaways (rewriting the seeded files would affect the other live
+    // tests).
     let dir = PathBuf::from("/upload/nextfiler-1828");
     let file = PathBuf::from("/upload/nextfiler-1828/stamp.txt");
     let _ = fs.delete_items(std::slice::from_ref(&dir), None, None, None, None);
@@ -87,17 +88,17 @@ fn live_update_modified_time_against_real_openssh() {
     fs.create_file(&dir, "stamp.txt", None)
         .expect("create test file");
 
-    // 2023-05-17T09:41:23Z。実サーバーは秒まで保つ。
+    // 2023-05-17T09:41:23Z. A real server keeps it down to the second.
     let wanted = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_684_316_483);
 
-    // ① ファイル。サイズを送っていないので中身は失われない。
+    // (1) A file. The size is not sent, so the contents are not lost.
     fs.update_timestamps(&file, None, Some(wanted), None, None)
         .expect("real OpenSSH should accept an ACMODTIME-only SETSTAT");
     let after = fs.get_item(&file).expect("stat file");
     assert_eq!(after.last_modified, Some(wanted));
     assert_eq!(after.size, 0, "SETSTAT must not truncate the file");
 
-    // ② ディレクトリ。
+    // (2) A directory.
     fs.update_timestamps(&dir, None, Some(wanted), None, None)
         .expect("real OpenSSH should accept SETSTAT on a directory");
     assert_eq!(
@@ -109,10 +110,11 @@ fn live_update_modified_time_against_real_openssh() {
         .expect("clean up");
 }
 
-/// ホスト鍵 TOFU を済ませた接続済み FS を返す。
+/// Returns a connected file system with the host key TOFU already done.
 fn connect() -> ConnectionFileSystem<SftpProvider> {
     let runtime = client_runtime();
-    // known_hosts はプロセス内のストアに載れば足りる（接続のたびに読み直さない）。
+    // It is enough for known_hosts to live in an in-process store (it is not re-read on every
+    // connection).
     let dir = Box::leak(Box::new(tempfile::tempdir().unwrap()));
     let known_hosts = Arc::new(KnownHostsStore::with_path(
         dir.path().join("known_hosts.json"),
@@ -137,7 +139,7 @@ fn live_read_against_real_openssh() {
     ));
     let provider = SftpProvider::new(runtime.clone(), known_hosts.clone());
 
-    // 1) TOFU プローブ: 本物の OpenSSH のホスト鍵指紋が、我々の計算と一致すること。
+    // 1) TOFU probe: the host key fingerprint of a real OpenSSH must match our computation.
     let captured = provider
         .probe_host_key(HOST, PORT, Duration::from_secs(10))
         .expect("host key probe should succeed");
@@ -150,11 +152,11 @@ fn live_read_against_real_openssh() {
         .insert(HOST, PORT, &captured.fingerprint)
         .unwrap();
 
-    // 2) パスワード認証で接続する FS を構築。
+    // 2) Build a file system that connects with password authentication.
     let pool = ConnectionPool::new(provider, profile(), Some(credential()));
     let fs = ConnectionFileSystem::new(pool);
 
-    // 3) /upload を列挙（UTF-8 名・ディレクトリ判別・サイズ）。
+    // 3) List /upload (UTF-8 names, telling directories apart, sizes).
     let items = collect_directory(&fs, Path::new("/upload")).unwrap();
     let names: std::collections::BTreeSet<_> = items.iter().map(|i| i.name.as_str()).collect();
     assert!(names.contains("hello.txt"), "got {names:?}");
@@ -169,17 +171,17 @@ fn live_read_against_real_openssh() {
     assert!(!hello.is_dir());
     assert_eq!(hello.size, 41);
 
-    // 4) サブディレクトリ列挙。
+    // 4) List the subdirectory.
     let sub_items = collect_directory(&fs, Path::new("/upload/sub")).unwrap();
     assert_eq!(sub_items.len(), 1);
     assert_eq!(sub_items[0].name, "nested.bin");
     assert_eq!(sub_items[0].size, 200);
 
-    // 5) stat。
+    // 5) stat.
     let stat = fs.get_item(Path::new("/upload/hello.txt")).unwrap();
     assert_eq!(stat.size, 41);
 
-    // 6) ダウンロード（open_read → 全読み）。
+    // 6) Download (open_read → read everything).
     let mut reader = fs.open_read(Path::new("/upload/hello.txt")).unwrap();
     let mut buf = Vec::new();
     std::io::Read::read_to_end(&mut reader, &mut buf).unwrap();
@@ -190,16 +192,16 @@ fn live_read_against_real_openssh() {
         String::from_utf8_lossy(&buf)
     );
 
-    // 7) バイナリファイルも壊れず読める。
+    // 7) A binary file is also read without corruption.
     let mut reader = fs.open_read(Path::new("/upload/sub/nested.bin")).unwrap();
     let mut buf = Vec::new();
     std::io::Read::read_to_end(&mut reader, &mut buf).unwrap();
     assert_eq!(buf.len(), 200);
 }
 
-/// 本物の OpenSSH に対する書き込み経路（Phase 3）: mkdir → open_write → 読み戻し →
-/// rename → 再帰削除。テスト用の一意なサブディレクトリを `/upload` 配下に作り、最後に消して
-/// サーバーを汚さない。
+/// The write route against a real OpenSSH (Phase 3): mkdir → open_write → read back →
+/// rename → recursive delete. A unique subdirectory for the test is created under `/upload` and
+/// deleted at the end so the server is not polluted.
 #[test]
 #[ignore = "requires local SFTP dev server at 127.0.0.1:2222 (see module docs)"]
 fn live_write_against_real_openssh() {
@@ -220,17 +222,17 @@ fn live_write_against_real_openssh() {
     let pool = ConnectionPool::new(provider, profile(), Some(credential()));
     let fs = ConnectionFileSystem::new(pool);
 
-    // 一意なテストディレクトリ（衝突・残骸を避ける）。プロセス ID を混ぜる。
+    // A unique test directory (to avoid collisions and leftovers). The process ID is mixed in.
     let dir_name = format!("nf539-write-{}", std::process::id());
     let dir = format!("/upload/{dir_name}");
-    // 前回の残骸があれば消しておく（存在しなくてもよい）。
+    // Delete any leftovers from the last run (it is fine if they do not exist).
     let _ = fs.delete_items(&[PathBuf::from(&dir)], None, None, None, None);
 
     fs.create_dir(Path::new("/upload"), &dir_name, None)
         .unwrap();
     assert!(fs.exists(Path::new(&dir)));
 
-    // open_write でアップロードし、読み戻して一致を確認する。
+    // Upload with open_write, read it back, and confirm it matches.
     let file_path = format!("{dir}/payload.bin");
     let payload: Vec<u8> = (0u8..=255).cycle().take(9000).collect();
     {
@@ -255,21 +257,22 @@ fn live_write_against_real_openssh() {
         "uploaded bytes must round-trip on real OpenSSH"
     );
 
-    // rename（サーバーサイド POSIX rename）。
+    // rename (the server-side POSIX rename).
     fs.rename(Path::new(&file_path), "renamed.bin", None)
         .unwrap();
     assert!(!fs.exists(Path::new(&file_path)));
     assert!(fs.exists(Path::new(&format!("{dir}/renamed.bin"))));
 
-    // 後片付け: 配下を持つディレクトリを再帰削除。
+    // Cleanup: recursively delete the directory that has contents.
     fs.delete_items(&[PathBuf::from(&dir)], None, None, None, None)
         .unwrap();
     assert!(!fs.exists(Path::new(&dir)));
 }
 
-/// #2627: 本物の OpenSSH で `create_file` が既存を変えない（O_EXCL）こと。
-/// SFTPv3 の OpenSSH は既存衝突を汎用の `SSH_FX_FAILURE` で返すと見込み、実装は stat で
-/// 実在を引いて `AlreadyExists` に読み替える——その読み替えがここで裏付けられる。
+/// #2627: On a real OpenSSH, `create_file` does not change an existing file (O_EXCL).
+/// OpenSSH with SFTPv3 is expected to return a collision with an existing file as the generic
+/// `SSH_FX_FAILURE`, and the implementation looks up the existence with stat and reinterprets it
+/// as `AlreadyExists` — that reinterpretation is backed up here.
 #[test]
 #[ignore = "requires local SFTP dev server at 127.0.0.1:2222 (see module docs)"]
 fn live_exclusive_create_keeps_existing_content() {
@@ -313,19 +316,20 @@ fn live_exclusive_create_keeps_existing_content() {
     assert!(created.is_ok(), "a new name must be created: {created:?}");
 }
 
-/// #2805: 本物の OpenSSH で、シンボリックリンク越しの別名へ［上書き］で運んでも出所を切り詰めず
-/// 飛ばす。宛先 `/upload/2805link`（→ `2805real`）の既存 `self.txt` は出所自身だが、パスの文字列は
-/// 違う——`canonicalize_path` が `realpath` で解決して初めて同一と分かる。
+/// #2805: On a real OpenSSH, even when copying with [Overwrite] to an alias through a symbolic
+/// link, the source is skipped rather than truncated. The existing `self.txt` at the destination
+/// `/upload/2805link` (→ `2805real`) is the source itself, but the path strings differ —
+/// they are known to be the same only after `canonicalize_path` resolves them with `realpath`.
 ///
-/// **リンクはこのテストでは作れない**（SFTP クライアントに symlink の口が無い）。事前にサーバー側で
-/// 作っておくこと:
+/// **The link cannot be created by this test** (the SFTP client has no entry point for symlinks).
+/// Create it on the server side beforehand:
 ///
 /// ```text
 /// docker exec nextfiler-sftp sh -c 'cd /home/tester/upload && mkdir -p 2805real && ln -sfn 2805real 2805link && chown -R tester:users 2805real'
 /// ```
 ///
-/// 落ちる条件: `realpath` を引かずに上書きへ進み、出所が 0 バイトに切り詰まる（結果が `Skipped`
-/// にならない）。
+/// Failing condition: it proceeds to overwrite without looking up `realpath`, and the source is
+/// truncated to 0 bytes (the result does not become `Skipped`).
 #[test]
 #[ignore = "requires local SFTP dev server at 127.0.0.1:2222 with /upload/2805link -> 2805real"]
 fn live_copy_through_a_symlink_skips_the_source_itself() {

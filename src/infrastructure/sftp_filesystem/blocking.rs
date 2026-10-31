@@ -1,48 +1,52 @@
-//! 所有ランタイムへの同期橋渡し（#539 / #1324）。
+//! The synchronous bridge to the owned runtime (#539 / #1324).
 //!
-//! SFTP は russh の async を、プロバイダーが所有する専用 tokio ランタイム上で `block_on` して
-//! 同期の [`FileSystem`](crate::domain::FileSystem) 契約へ橋渡しする。呼び出し元のスレッドには
-//! 2 種類ある:
+//! SFTP bridges the async of russh to the synchronous [`FileSystem`](crate::domain::FileSystem)
+//! contract by running `block_on` on a dedicated tokio runtime that the provider owns. There are
+//! two kinds of calling thread:
 //!
-//! - **JobManager のプレーンな OS スレッド** — ランタイムコンテキストの外なので、所有ランタイムで
-//!   そのまま `block_on` してよい。
-//! - **UI スレッド** — アプリは `#[tokio::main]`（＝ `rt.block_on(async { .. })`）なので、UI
-//!   スレッドは**常にランタイムを駆動中**。ここで `Runtime::block_on` を呼ぶと
-//!   「Cannot start a runtime from within a runtime」でパニックし、Win32 の FFI 越しには
-//!   巻き戻せないためプロセスごと abort する（#1324）。
+//! - **A plain OS thread of the JobManager** — it is outside the runtime context, so it may simply
+//!   `block_on` on the owned runtime.
+//! - **The UI thread** — the app runs under `#[tokio::main]` (i.e. `rt.block_on(async { .. })`), so
+//!   the UI thread is **always driving the runtime**. Calling `Runtime::block_on` here panics with
+//!   "Cannot start a runtime from within a runtime", and since the panic cannot be unwound across
+//!   the Win32 FFI, the whole process aborts (#1324).
 //!
-//! UI スレッドから同期 API を呼ぶ経路は 1 つではない——`clipboardcopy`（#874）と外部への
-//! D&D（#597）はどちらも選択項目ごとに [`FileSystem::get_item`](crate::domain::FileSystem::get_item)
-//! を UI スレッドで同期に呼ぶ——ため、入口ごとに避けるのではなく**橋渡しの収束点であるここ**で
-//! 吸収する（入口ごとのガードは入口が増えるたびに再発する）。
+//! There is more than one route that calls a synchronous API from the UI thread — `clipboardcopy`
+//! (#874) and the drag & drop to the outside (#597) both call
+//! [`FileSystem::get_item`](crate::domain::FileSystem::get_item) synchronously on the UI thread for
+//! each selected item — so instead of avoiding it at each entry point, it is absorbed **here, the
+//! convergence point of the bridge** (a guard per entry point recurs every time an entry point is
+//! added).
 //!
-//! 他の非同期 FS がこの罠を踏まないのは、クラウド系（WebDAV/S3/Graph/GDrive/Box/Dropbox）が
-//! [`block_on_async`](crate::infrastructure::async_utils::block_on_async) 経由で同じ退避を
-//! 済ませており、FTP（suppaftp）が同期でそもそも tokio を挟まないため。自前ランタイムを
-//! 直接 `block_on` するのは SFTP だけだった。
+//! The other async file systems do not fall into this trap because the cloud ones
+//! (WebDAV/S3/Graph/GDrive/Box/Dropbox) have already done the same workaround through
+//! [`block_on_async`](crate::infrastructure::async_utils::block_on_async), and FTP (suppaftp) is
+//! synchronous and never involves tokio in the first place. SFTP was the only one that called
+//! `block_on` directly on its own runtime.
 //!
-//! 同じ文脈の問題は**ランタイムの drop** にもある（#2350）。所有ランタイムは
-//! [`SftpConnections`](super::connections::SftpConnections) から provider・Reader・Writer へ `Arc`
-//! で配られ、最後の参照がどこで落ちるかは経路次第——終了時は UI スレッドの `#[tokio::main]` の
-//! 内側で共有サービスごと落ちる。素の `Runtime` をそこで drop すると終了待ちが
-//! 「Cannot drop a runtime in a context where blocking is not allowed」でパニックし、やはり
-//! FFI 越しに abort する。drop 経路ごとに避けるのではなく、所有型 [`SftpRuntime`] の `Drop` で
-//! 吸収する。
+//! The same context problem exists for **dropping the runtime** (#2350). The owned runtime is
+//! handed out as an `Arc` from [`SftpConnections`](super::connections::SftpConnections) to the
+//! provider, the Reader and the Writer, and where the last reference drops depends on the route —
+//! at shutdown it drops together with the shared services inside the UI thread's
+//! `#[tokio::main]`. Dropping a plain `Runtime` there panics in its shutdown wait with "Cannot drop
+//! a runtime in a context where blocking is not allowed", and again aborts across the FFI. Instead
+//! of avoiding it per drop route, it is absorbed in the `Drop` of the owning type [`SftpRuntime`].
 
 use std::future::Future;
 use std::ops::Deref;
 use tokio::runtime::Runtime;
 
-/// SFTP の所有ランタイム。drop する文脈を問わない（#2350）。
+/// The owned runtime of SFTP. It works whatever context it is dropped in (#2350).
 ///
-/// ランタイムを駆動中の文脈（`Handle::try_current()` が成功する）で落ちたときは
-/// [`Runtime::shutdown_background`] で**待たずに**止める。待つ drop はそこでパニックするため。
-/// それ以外の文脈では通常の drop（ブロッキングタスクの終了を待つ）のまま。
+/// When it drops in a context that is driving a runtime (`Handle::try_current()` succeeds), it is
+/// stopped **without waiting**, with [`Runtime::shutdown_background`], because a waiting drop
+/// panics there. In any other context it stays an ordinary drop (waiting for the blocking tasks to
+/// finish).
 ///
-/// 待たない側ではワーカースレッドを join せず、走行中の russh セッションタスクも打ち切る。
-/// 今そこへ落ちるのは終了時だけなので実害は無いが、実行中の UI スレッドで最後の参照を
-/// 手放す経路（接続キャッシュの全消去など）を足すなら、セッションの後始末が済む前に
-/// 止まることを前提にすること。
+/// The non-waiting side does not join the worker threads and also cuts off the running russh
+/// session tasks. Only shutdown lands there today, so there is no practical harm, but if a route
+/// is added that releases the last reference on the running UI thread (such as clearing the whole
+/// connection cache), assume that it stops before the cleanup of the sessions is finished.
 pub(crate) struct SftpRuntime(Option<Runtime>);
 
 impl SftpRuntime {
@@ -55,7 +59,7 @@ impl Deref for SftpRuntime {
     type Target = Runtime;
 
     fn deref(&self) -> &Runtime {
-        // `None` になるのは `drop` の中だけ。
+        // It becomes `None` only inside `drop`.
         self.0.as_ref().expect("SftpRuntime used after drop")
     }
 }
@@ -65,8 +69,8 @@ impl Drop for SftpRuntime {
         let Some(runtime) = self.0.take() else {
             return;
         };
-        // `block_on` と同じく、`Runtime::enter()` でハンドルだけ張った文脈とは区別できないので
-        // 安全側（待たない）へ倒す。
+        // As with `block_on`, this cannot be told apart from a context that only holds a handle
+        // through `Runtime::enter()`, so it falls to the safe side (does not wait).
         if tokio::runtime::Handle::try_current().is_ok() {
             runtime.shutdown_background();
         } else {
@@ -75,19 +79,20 @@ impl Drop for SftpRuntime {
     }
 }
 
-/// `runtime` 上で `fut` を同期実行する。呼び出しスレッドがランタイムを駆動中なら、
-/// コンテキスト外のスクラッチスレッドへ退避して待つ。
+/// Runs `fut` synchronously on `runtime`. If the calling thread is driving a runtime, the work is
+/// set aside onto a scratch thread outside the context and waited for.
 ///
-/// スクラッチスレッド側のパニックは [`resume_unwind`](std::panic::resume_unwind) でそのまま
-/// 呼び出し元へ伝える（ペイロードを潰さない）。
+/// A panic on the scratch thread is passed on to the caller as it is with
+/// [`resume_unwind`](std::panic::resume_unwind) (the payload is not squashed).
 pub(crate) fn block_on<F>(runtime: &Runtime, fut: F) -> F::Output
 where
     F: Future + Send,
     F::Output: Send,
 {
-    // `Handle::try_current()` はランタイムを「駆動中」のスレッドに加えて、`Runtime::enter()` で
-    // ハンドルだけ張ったスレッドでも成功する。後者は `Runtime::block_on` を呼んでもパニック
-    // しないが、区別する手段が無いので安全側（スクラッチスレッド）へ倒す。
+    // `Handle::try_current()` succeeds on a thread that is "driving" the runtime, and also on a
+    // thread that only holds a handle through `Runtime::enter()`. The latter does not panic even
+    // if it calls `Runtime::block_on`, but there is no way to tell them apart, so it falls to the
+    // safe side (the scratch thread).
     if tokio::runtime::Handle::try_current().is_ok() {
         std::thread::scope(|scope| {
             scope
@@ -118,9 +123,9 @@ mod tests {
         )
     }
 
-    /// 終了時の UI スレッド（`#[tokio::main]` の内側）で最後の参照が落ちる経路（#2350）。
-    /// 素の `Runtime` なら「Cannot drop a runtime in a context where blocking is not allowed」で
-    /// パニックする。
+    /// The route where the last reference drops on the UI thread at shutdown (inside
+    /// `#[tokio::main]`) (#2350). A plain `Runtime` would panic with "Cannot drop a runtime in a
+    /// context where blocking is not allowed".
     #[tokio::test]
     async fn dropping_sftp_runtime_inside_async_context_does_not_panic() {
         let runtime = multi_thread_runtime();
@@ -128,8 +133,8 @@ mod tests {
         drop(runtime);
     }
 
-    /// ランタイム外の文脈（ジョブスレッド等）では従来どおり終了を待つ——待たない drop へ
-    /// 一律に倒していないこと。
+    /// In a context outside the runtime (a job thread and the like) it still waits for shutdown as
+    /// before — it must not fall uniformly to the non-waiting drop.
     #[test]
     fn dropping_sftp_runtime_outside_async_context_waits_for_blocking_tasks() {
         let runtime = multi_thread_runtime();

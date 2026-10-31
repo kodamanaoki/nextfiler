@@ -1,16 +1,18 @@
-//! SFTP 接続の共有ホルダー（#539 Phase 2c）。
+//! The shared holder of SFTP connections (#539 Phase 2c).
 //!
-//! アプリ全体で 1 インスタンスを [`Arc`] 共有し、スキーム解決（[`FileSystem`] の取得）・
-//! 接続プロファイル／資格情報の永続化・ホスト鍵 TOFU を集約する。クラウドの
-//! [`CloudFileSystems`](crate::application::navigator::CloudFileSystems) に相当するが、
-//! 固定サービス数ではなく**接続先エンドポイント単位**で [`FileSystem`] を遅延生成・キャッシュする。
+//! One instance is shared as an [`Arc`] across the whole app, and it gathers scheme resolution
+//! (obtaining a [`FileSystem`]), persistence of connection profiles / credentials, and host key
+//! TOFU. It corresponds to the cloud's
+//! [`CloudFileSystems`](crate::application::navigator::CloudFileSystems), but instead of a fixed
+//! number of services it lazily creates and caches a [`FileSystem`] **per destination endpoint**.
 //!
-//! # エンドポイント同一性
+//! # Endpoint identity
 //!
-//! 資格情報抽象（#885）の [`ConnectionProfile::same_endpoint`] に合わせ、SFTP のエンドポイントは
-//! **(host, port)** で識別する（ユーザー名は識別子に含めない）。したがって 1 サーバーにつき 1 組の
-//! プロファイル／資格情報を保持する（同一サーバーへ別ユーザーで繋ぐと上書きになる）。多くの用途で
-//! サーバーへは単一ユーザーで接続するため、この制限は許容する。
+//! In line with [`ConnectionProfile::same_endpoint`] of the credential abstraction (#885), an
+//! SFTP endpoint is identified by **(host, port)** (the user name is not part of the identifier).
+//! One set of profile / credentials is therefore kept per server (connecting to the same server
+//! as a different user overwrites it). In most uses a server is connected to as a single user, so
+//! this limitation is accepted.
 
 use crate::domain::connection_profile::ConnectionProfile;
 use crate::domain::connection_registry::ConnectionRegistry;
@@ -29,29 +31,32 @@ use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 use tokio::runtime::Builder;
 
-/// 接続確立・プローブのタイムアウト。
+/// The timeout for establishing a connection and for the probe.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// SFTP 接続の共有ホルダー。
+/// The shared holder of SFTP connections.
 pub struct SftpConnections {
-    /// russh の async を駆動する専用 multi-thread ランタイム（アプリ共有の tokio とは独立）。
-    /// **遅延生成**する（sftp:// を一度も使わないユーザーではワーカースレッドを立てない）。
+    /// A dedicated multi-thread runtime that drives the async of russh (independent of the
+    /// app-wide tokio). It is **created lazily** (no worker threads are started for a user who
+    /// never uses sftp://).
     runtime: OnceLock<Arc<SftpRuntime>>,
-    /// ホスト鍵 TOFU 用 known_hosts ストア（接続と TOFU プローブで共有）。
+    /// The known_hosts store for host key TOFU (shared by connections and the TOFU probe).
     known_hosts: Arc<KnownHostsStore>,
-    /// プロファイル（JSON）／資格情報（DPAPI）の永続化。
+    /// Persistence of profiles (JSON) / credentials (DPAPI).
     repository: SftpConnectionRepository,
-    /// エンドポイント（`credential_key`）→ 生成済み [`FileSystem`] のキャッシュ。
+    /// A cache of endpoint (`credential_key`) → the created [`FileSystem`].
     ///
-    /// 値を `Arc<dyn FileSystem>` ではなく具象型で持つのは、切断（#1329）でプールの
-    /// [`ConnectionFileSystem::disconnect`] を呼ぶため。型消去は取り出すときに行う。
-    /// 値の [`Registration`] は、そのインスタンスを作った登録内容（#2877）。
+    /// The value is held as the concrete type rather than `Arc<dyn FileSystem>` because a
+    /// disconnect (#1329) calls the pool's [`ConnectionFileSystem::disconnect`]. Type erasure is
+    /// done when the value is taken out. The [`Registration`] of the value is the registration
+    /// content that created that instance (#2877).
     cache: RwLock<HashMap<String, CachedFileSystem<ConnectionFileSystem<SftpProvider>>>>,
-    /// テスト専用: エンドポイント（`credential_key`）→ 差し替える [`FileSystem`]（#2073）。
+    /// Test only: endpoint (`credential_key`) → the [`FileSystem`] to substitute (#2073).
     ///
-    /// `cache` は切断（#1329）のために具象型で持っているのでモックを挿せない。横断集約一覧の
-    /// SFTP 行を `resolve_fs` で解決するテストが、別ホストに別インスタンスのモック FS を
-    /// 割り当てるための口。`resolve` はこちらを先に見る。
+    /// `cache` holds the concrete type for disconnects (#1329), so a mock cannot be inserted into
+    /// it. This is the hook for a test that resolves the SFTP rows of the cross-aggregation list
+    /// with `resolve_fs` to assign mock file systems of different instances to different hosts.
+    /// `resolve` looks at this first.
     #[cfg(test)]
     test_overrides: RwLock<HashMap<String, Arc<dyn FileSystem>>>,
 }
@@ -62,12 +67,13 @@ impl Default for SftpConnections {
     }
 }
 
-/// (host, port, user) から SFTP のエンドポイントプロファイルを組み立てる。
-/// `path` は None（サーバー上のブラウズパスはエンドポイント識別子に含めない）。
+/// Builds the endpoint profile of SFTP from (host, port, user).
+/// `path` is None (the browse path on the server is not part of the endpoint identifier).
 ///
-/// SFTP の接続 identity を決める**単一ソース**。接続管理 UI（#1329）は編集で接続先が
-/// 置き換わったかを [`ConnectionProfile::same_endpoint`] で判定するため、ここから作った
-/// プロファイルを使う（判定側で identity の規則を書き写すと必ずずれる）。
+/// The **single source** that decides the connection identity of SFTP. The connection management
+/// UI (#1329) decides with [`ConnectionProfile::same_endpoint`] whether an edit replaced the
+/// destination, so it uses a profile made here (if the deciding side copied the identity rules,
+/// they would inevitably drift).
 pub fn endpoint_profile(host: &str, port: u16, user: &str) -> ConnectionProfile {
     ConnectionProfile {
         scheme: SFTP_SCHEME.to_string(),
@@ -82,7 +88,8 @@ pub fn endpoint_profile(host: &str, port: u16, user: &str) -> ConnectionProfile 
 }
 
 impl SftpConnections {
-    /// 既定パスのリポジトリでホルダーを構築する（ランタイムは初回使用時に遅延生成）。
+    /// Builds the holder with a repository at the default path (the runtime is created lazily on
+    /// first use).
     pub fn new() -> Self {
         Self {
             runtime: OnceLock::new(),
@@ -94,7 +101,8 @@ impl SftpConnections {
         }
     }
 
-    /// テスト用: 一時パスの known_hosts / repository を注入して構築する（実データディレクトリを汚さない）。
+    /// For tests: builds with an injected known_hosts / repository at temporary paths (the real
+    /// data directory is not polluted).
     #[cfg(test)]
     fn with_parts(known_hosts: Arc<KnownHostsStore>, repository: SftpConnectionRepository) -> Self {
         Self {
@@ -106,21 +114,23 @@ impl SftpConnections {
         }
     }
 
-    /// テスト用: 既定パス・遅延ランタイムのホルダーを `Arc` で返す（配線テストのダミー用）。
+    /// For tests: returns a holder with the default paths and a lazy runtime as an `Arc` (a dummy
+    /// for wiring tests).
     #[cfg(test)]
     pub(crate) fn for_test() -> Arc<Self> {
         Arc::new(Self::new())
     }
 
-    /// テスト用: エンドポイント `(host, port)` の FS を差し替える（実接続を作らない）。理由は
-    /// [`test_overrides`](Self::test_overrides) の doc。
+    /// For tests: substitutes the file system of the endpoint `(host, port)` (no real connection
+    /// is made). For the reason, see the doc of [`test_overrides`](Self::test_overrides).
     #[cfg(test)]
     pub(crate) fn inject_for_test(&self, host: &str, port: u16, fs: Arc<dyn FileSystem>) {
         let key = endpoint_profile(host, port, "").credential_key();
         self.test_overrides.write().unwrap().insert(key, fs);
     }
 
-    /// 専用ランタイムを遅延生成して返す（初回のみ multi-thread ランタイムを立てる）。
+    /// Lazily creates and returns the dedicated runtime (the multi-thread runtime is started only
+    /// the first time).
     fn runtime(&self) -> Arc<SftpRuntime> {
         self.runtime
             .get_or_init(|| {
@@ -135,17 +145,18 @@ impl SftpConnections {
             .clone()
     }
 
-    /// TOFU 検証に使う known_hosts ストアを借用する。
+    /// Borrows the known_hosts store used for TOFU verification.
     pub fn known_hosts(&self) -> &Arc<KnownHostsStore> {
         &self.known_hosts
     }
 
-    /// 新しい provider を作る（runtime と known_hosts は共有）。
+    /// Creates a new provider (the runtime and known_hosts are shared).
     fn new_provider(&self) -> SftpProvider {
         SftpProvider::new(self.runtime(), self.known_hosts.clone())
     }
 
-    /// プロファイルと資格情報から遅延接続の FS を構築する（この時点では繋がない）。
+    /// Builds a lazily connecting file system from a profile and credentials (it does not connect
+    /// at this point).
     fn build_fs(
         &self,
         profile: &ConnectionProfile,
@@ -155,29 +166,33 @@ impl SftpConnections {
         Arc::new(ConnectionFileSystem::new(pool))
     }
 
-    /// ホスト鍵だけを取得する（TOFU プローブ）。UI が受理判断に使う。
+    /// Fetches only the host key (the TOFU probe). The UI uses it for the acceptance decision.
     pub fn probe_host_key(&self, host: &str, port: u16) -> Result<CapturedHostKey, AppError> {
         self.new_provider()
             .probe_host_key(host, port, CONNECT_TIMEOUT)
     }
 
-    /// ホスト鍵を信頼済みとして記録する（TOFU 受理・鍵更新の確定時）。
+    /// Records the host key as trusted (when a TOFU acceptance or a key update is confirmed).
     pub fn trust_host_key(&self, host: &str, port: u16, fingerprint: &str) -> Result<(), AppError> {
         self.known_hosts.insert(host, port, fingerprint)
     }
 
-    /// 資格情報を事前検証する: 実際に 1 本接続して認証まで通し、成功なら即座に切断する。
+    /// Pre-validates the credentials: actually opens one connection, goes through authentication,
+    /// and disconnects immediately on success.
     ///
-    /// [`register`](Self::register) は遅延接続の [`FileSystem`] を作るため、資格情報が誤っていても
-    /// この時点では失敗せず、背景の初回列挙で初めて認証エラーになる（そのときには誤資格情報が
-    /// DPAPI 保存・キャッシュ済みになりうる）。接続ダイアログのフローでは register の**前に**本
-    /// 関数で認証を確かめ、失敗ならユーザーへ即時に提示して保存・キャッシュを回避する。
+    /// [`register`](Self::register) creates a lazily connecting [`FileSystem`], so even if the
+    /// credentials are wrong it does not fail at that point; it becomes an authentication error
+    /// only at the first background listing (by then the wrong credentials may already be saved
+    /// with DPAPI and cached). In the connect dialog flow, authentication is confirmed with this
+    /// function **before** register, and on failure it is presented to the user immediately,
+    /// avoiding the saving and caching.
     ///
-    /// ホスト鍵は [`HostKeyMode::Strict`](super::session) で検証するため、事前に
-    /// [`trust_host_key`](Self::trust_host_key) 済みであること（接続ダイアログは TOFU 受理後に呼ぶ）。
-    /// TOFU プローブ（[`probe_host_key`](Self::probe_host_key)）と異なり UI スレッド（tokio ランタイム
-    /// コンテキスト内）から呼ばれても安全なよう、provider 側で必要に応じスクラッチスレッド経由で
-    /// `block_on` する。
+    /// The host key is verified with [`HostKeyMode::Strict`](super::session), so
+    /// [`trust_host_key`](Self::trust_host_key) must already have been done (the connect dialog
+    /// calls this after the TOFU acceptance). Unlike the TOFU probe
+    /// ([`probe_host_key`](Self::probe_host_key)), it is safe to call from the UI thread (inside
+    /// the tokio runtime context), because the provider side runs `block_on` through a scratch
+    /// thread when needed.
     pub fn probe_auth(
         &self,
         host: &str,
@@ -190,8 +205,8 @@ impl SftpConnections {
             .validate_connection(&profile, credential, CONNECT_TIMEOUT)
     }
 
-    /// 接続ダイアログの確立後に呼ぶ: プロファイル（＋任意で資格情報）を永続化し、
-    /// [`FileSystem`] を生成してキャッシュし、それを返す。
+    /// Called after the connect dialog completes: persists the profile (and optionally the
+    /// credentials), creates and caches a [`FileSystem`], and returns it.
     pub fn register(
         &self,
         host: &str,
@@ -206,9 +221,10 @@ impl SftpConnections {
         if save_credentials {
             self.repository.save_credential(&profile, &credential)?;
         } else {
-            // 「保存しない」は**状態の宣言**であって「何もしない」ではない。以前保存した
-            // `.dat` を残すと、接続を編集してチェックを外しても古いパスワード／鍵で再起動後も
-            // 自動再接続できてしまう（#1329 のレビュー指摘）。
+            // "Do not save" is a **declaration of state**, not "do nothing". If a previously saved
+            // `.dat` were left, then even after editing the connection and unchecking the box, it
+            // could still reconnect automatically after a restart with the old password / key
+            // (a review finding in #1329).
             self.repository.delete_credential(&profile)?;
         }
         let key = profile.credential_key();
@@ -216,8 +232,9 @@ impl SftpConnections {
             username: profile.username.clone(),
             credential: Some(credential.clone()),
         };
-        // 登録内容が変わったときだけ置き換えて旧を retire する（#2877）。同じなら既存を返す
-        // ——資格情報を変えない繋ぎ直しで、旧インスタンスを握る実行中のジョブを落とさないため。
+        // Replace and retire the old one only when the registration content changed (#2877). If
+        // it is the same, return the existing one — so that a reconnect that does not change the
+        // credentials does not bring down a running job holding the old instance.
         if let Some((fs, existing)) = self.cache.read().unwrap().get(&key)
             && *existing == registration
         {
@@ -230,23 +247,25 @@ impl SftpConnections {
             .unwrap()
             .insert(key, (fs.clone(), registration));
         if let Some((old, _)) = replaced {
-            // 変わった登録内容で置き換えられた旧インスタンスは無効化する
-            // （古い資格情報で通信を続けさせない）。
+            // Invalidate the old instance that was replaced by the changed registration content
+            // (do not let it keep communicating with the old credentials).
             old.retire();
         }
         Ok(fs)
     }
 
-    /// 保存済み接続プロファイルの一覧を返す（接続管理 UI #1329 と [`ConnectionRegistry`] 用）。
+    /// Returns the list of saved connection profiles (for the connection management UI #1329 and
+    /// for [`ConnectionRegistry`]).
     pub fn list(&self) -> Vec<ConnectionProfile> {
         self.repository.load_all()
     }
 
-    /// エンドポイント (host, port) の [`FileSystem`] を解決する（[`SchemeProvider`] から呼ぶ）。
+    /// Resolves the [`FileSystem`] of the endpoint (host, port) (called from [`SchemeProvider`]).
     ///
-    /// キャッシュヒットならそれを返す。未キャッシュなら保存済み資格情報から遅延生成する（アプリ
-    /// 再起動後も保存済み資格情報で再接続できる）。プロファイル／資格情報が未保存なら
-    /// [`AppError::ConnectionNotRegistered`] を返し、呼び出し側（ナビゲーション）が接続ダイアログへ誘導する。
+    /// On a cache hit it returns that. If not cached, it creates one lazily from the saved
+    /// credentials (so it can reconnect with the saved credentials even after the app restarts).
+    /// If the profile / credentials are not saved, it returns [`AppError::ConnectionNotRegistered`]
+    /// and the caller (navigation) guides the user to the connect dialog.
     ///
     /// [`SchemeProvider`]: crate::application::navigator scheme dispatch
     pub fn resolve(&self, host: &str, port: u16) -> Result<Arc<dyn FileSystem>, AppError> {
@@ -258,7 +277,7 @@ impl SftpConnections {
         if let Some((fs, _)) = self.cache.read().unwrap().get(&key) {
             return Ok(fs.clone());
         }
-        // 保存済みプロファイルを (host, port) で引く。
+        // Look up the saved profile by (host, port).
         let profile = self
             .repository
             .load_all()
@@ -286,7 +305,7 @@ impl SftpConnections {
         Ok(fs)
     }
 
-    /// 資格情報種別（表示・再接続 UI 用のヘルパ）。未保存なら `None`。
+    /// The credential kind (a helper for display and the reconnect UI). `None` if not saved.
     pub fn credential_kind(&self, host: &str, port: u16) -> Option<CredentialKind> {
         self.repository
             .load_all()
@@ -308,11 +327,12 @@ impl ConnectionRegistry for SftpConnections {
             .contains_key(&profile.credential_key())
     }
 
-    /// キャッシュから外し、**外したインスタンスを無効化する**（#1593）。
+    /// Removes it from the cache and **invalidates the removed instance** (#1593).
     ///
-    /// キャッシュから外すだけでは、既に `Arc` を配ったタブや実行中ジョブには届かない。
-    /// [`FileSystem::retire`] がプールを閉じて以後の貸出を止めるので、手放したエンドポイントへ
-    /// 新しい操作が流れることも、転送の返却でセッションがプールへ戻ることもなくなる。
+    /// Merely removing it from the cache does not reach the tabs and running jobs to which the
+    /// `Arc` was already handed out. [`FileSystem::retire`] closes the pool and stops further
+    /// lending, so neither does a new operation flow to the released endpoint, nor does a session
+    /// return to the pool when a transfer gives it back.
     fn disconnect(&self, profile: &ConnectionProfile) {
         let removed = self
             .cache
@@ -324,17 +344,20 @@ impl ConnectionRegistry for SftpConnections {
         }
     }
 
-    /// 秘密情報とホスト鍵を先に消し、**どれかが失敗したらプロファイルは残したまま中断する**。
+    /// Deletes the secrets and the host key first, and **if any of them fails, aborts with the
+    /// profile left in place**.
     ///
-    /// プロファイルを先に（あるいは失敗を無視して）消すと、一覧から行だけが消えて UI から
-    /// 同じ操作をやり直せなくなり、消したかった資格情報やホスト鍵が孤児として残る。
+    /// If the profile were deleted first (or the failure ignored), only the row would vanish from
+    /// the list, the same operation could not be retried from the UI, and the credentials and
+    /// host key that were meant to be deleted would remain as orphans.
     fn forget(&self, profile: &ConnectionProfile) -> Result<(), AppError> {
         ConnectionRegistry::disconnect(self, profile);
         self.repository.delete_credential(profile)?;
         if let Some(port) = profile.port {
-            // known_hosts のキーも `host:port` だが、SFTP の identity は (sftp, host, port) で
-            // ストアを使うのも SFTP だけなので、同じキーを共有する別プロファイルは存在しない
-            // （FTP / WebDAV は 2 スキームで 1 ストアを共有するため巻き添えの判定が要る）。
+            // The key of known_hosts is also `host:port`, but the identity of SFTP is (sftp, host,
+            // port) and only SFTP uses this store, so no other profile shares the same key (FTP /
+            // WebDAV share one store between two schemes, so they need a check for collateral
+            // deletion).
             self.known_hosts.remove(&profile.host, port)?;
         }
         self.repository.delete_profile(profile)
@@ -345,7 +368,7 @@ impl ConnectionRegistry for SftpConnections {
 mod tests {
     use super::*;
 
-    /// 一時パスのホルダー（実データディレクトリを汚さない）。
+    /// A holder at temporary paths (the real data directory is not polluted).
     fn temp_holder() -> (tempfile::TempDir, SftpConnections) {
         let dir = tempfile::tempdir().unwrap();
         let known_hosts = Arc::new(KnownHostsStore::with_path(
@@ -366,17 +389,19 @@ mod tests {
 
     #[test]
     fn test_endpoint_profile_key_ignores_user() {
-        // (host, port) が同じなら user が違ってもキャッシュキー（credential_key）は同一。
+        // If (host, port) is the same, the cache key (credential_key) is identical even when the
+        // user differs.
         let a = endpoint_profile("host", 22, "alice").credential_key();
         let b = endpoint_profile("host", 22, "bob").credential_key();
         assert_eq!(a, b);
         assert_eq!(a, "sftp_host_p22");
-        // ポートが違えば別キー。
+        // A different port gives a different key.
         let c = endpoint_profile("host", 2222, "alice").credential_key();
         assert_ne!(a, c);
     }
 
-    /// 実データディレクトリの DPAPI ファイルと衝突しないホスト名（`.invalid` は予約 TLD）。
+    /// A host name that does not collide with the DPAPI files of the real data directory
+    /// (`.invalid` is a reserved TLD).
     const TEST_HOST: &str = "sftp-registry-test.invalid";
 
     fn test_credential() -> Credential {
@@ -389,16 +414,18 @@ mod tests {
 
     #[test]
     fn test_registry_disconnect_keeps_the_saved_connection() {
-        // #1329: 切断は「今のセッションを手放す」だけで、保存済み接続は消さない。
+        // #1329: A disconnect only "releases the current session" and does not delete the saved
+        // connection.
         let (_d, h) = temp_holder();
         let profile = endpoint_profile(TEST_HOST, 22, "u");
 
         assert!(
             !ConnectionRegistry::is_mounted(&h, &profile),
-            "登録前は未接続"
+            "not connected before registration"
         );
 
-        // save_credentials=false: プロファイル JSON（一時パス）だけを書き、DPAPI は触らない。
+        // save_credentials=false: writes only the profile JSON (at a temporary path) and does not
+        // touch DPAPI.
         h.register(TEST_HOST, 22, "u", test_credential(), false)
             .unwrap();
         assert!(ConnectionRegistry::is_mounted(&h, &profile));
@@ -409,18 +436,21 @@ mod tests {
         assert_eq!(
             ConnectionRegistry::list(&h).len(),
             1,
-            "切断で保存済み接続が消えてはいけない"
+            "a disconnect must not delete the saved connection"
         );
     }
 
-    /// **切断・削除は、既に配った `Arc` まで無効化する**（#1593）。
+    /// **A disconnect or a deletion invalidates even the `Arc` that was already handed out**
+    /// (#1593).
     ///
-    /// キャッシュから外すだけでは、タブや実行中ジョブが掴んだままの FS でそのまま操作が
-    /// 通ってしまう。見るのはホルダーの状態ではなく、**配った側から操作できなくなること**。
+    /// Merely removing it from the cache would let operations go through as before on the file
+    /// system that a tab or a running job still holds. What is checked is not the state of the
+    /// holder but **that it can no longer be operated from where it was handed out**.
     #[test]
     fn test_releasing_a_connection_retires_the_filesystem_already_handed_out() {
         for release in [
-            // 切断と削除は「保存済み設定を残すか」だけが違い、配った FS の扱いは同じ。
+            // A disconnect and a deletion differ only in "whether the saved settings remain"; the
+            // handling of the handed-out file system is the same.
             &ConnectionRegistry::disconnect as &dyn Fn(&SftpConnections, &ConnectionProfile),
             &|h, p| ConnectionRegistry::forget(h, p).unwrap(),
         ] {
@@ -437,14 +467,15 @@ mod tests {
                     handed_out.get_item(std::path::Path::new("/home")),
                     Err(AppError::FileSystemRetired(_))
                 ),
-                "手放した接続の FS は、配った先から操作できてはいけない"
+                "a released connection's file system must not be operable from where it was handed out"
             );
         }
     }
 
-    /// #2877: 同じエンドポイントの再登録（接続管理の編集で host:port を変えない場合）は、
-    /// 既に配った旧インスタンスを無効化する。キャッシュの置き換えだけだと、タブや実行中ジョブが
-    /// 掴んだ旧 FS が古い資格情報で通信を続けてしまう。
+    /// #2877: Re-registering the same endpoint (when an edit in connection management does not
+    /// change host:port) invalidates the old instance that was already handed out. With only a
+    /// cache replacement, the old file system held by a tab or a running job would keep
+    /// communicating with the old credentials.
     #[test]
     fn test_reregistering_the_same_endpoint_retires_the_filesystem_already_handed_out() {
         let (_d, h) = temp_holder();
@@ -459,28 +490,30 @@ mod tests {
                 handed_out.get_item(std::path::Path::new("/home")),
                 Err(AppError::FileSystemRetired(_))
             ),
-            "置き換えられた旧インスタンスは、配った先から操作できてはいけない"
+            "the replaced old instance must not be operable from where it was handed out"
         );
         assert!(
             !std::ptr::eq(
                 Arc::as_ptr(&handed_out) as *const (),
                 Arc::as_ptr(&current) as *const ()
             ),
-            "再登録で新しいインスタンスが作られる"
+            "re-registration creates a new instance"
         );
-        // current に get_item は呼ばない（実接続を試みるため）。キャッシュ上の現行であることだけ見る。
+        // Do not call get_item on current (it would try a real connection). Only check that it is
+        // the current one in the cache.
         let resolved = h.resolve(TEST_HOST, 22).unwrap();
         assert!(
             std::ptr::eq(
                 Arc::as_ptr(&resolved) as *const (),
                 Arc::as_ptr(&current) as *const ()
             ),
-            "キャッシュ上の現行インスタンスは再登録で返った FS"
+            "the current instance in the cache is the file system returned by re-registration"
         );
     }
 
-    /// #2877: ユーザー名は同じでパスワードだけを直した再登録も、登録内容が変わったものとして
-    /// 旧インスタンスを retire する。同一判定がユーザー名だけを見る形に退行すると、ここだけが落ちる。
+    /// #2877: A re-registration with the same user name that only corrects the password is also
+    /// treated as a changed registration and retires the old instance. If the sameness check
+    /// regresses to looking only at the user name, only this test fails.
     #[test]
     fn test_reregistering_with_only_a_new_password_retires_the_filesystem_already_handed_out() {
         let (_d, h) = temp_holder();
@@ -499,10 +532,11 @@ mod tests {
         ));
     }
 
-    /// #2877: 資格情報もユーザー名も変えない繋ぎ直し（接続管理の編集で何も変えずに OK 等）は、
-    /// 配ったインスタンスを置き換えない——retire すると、それを握って実行中のジョブが次のファイルで
-    /// `FileSystemRetired` になって途中で落ちる。同一インスタンスであることだけを見る
-    /// （`get_item` は実接続を試みるので呼ばない）。
+    /// #2877: A reconnect that changes neither the credentials nor the user name (such as pressing
+    /// OK in a connection management edit without changing anything) does not replace the instance
+    /// that was handed out — retiring it would make a running job holding it hit
+    /// `FileSystemRetired` on the next file and fail half-way. Only the sameness of the instance
+    /// is checked (`get_item` is not called because it would try a real connection).
     #[test]
     fn test_reconnecting_with_the_same_registration_keeps_the_filesystem_already_handed_out() {
         let (_d, h) = temp_holder();
@@ -517,7 +551,7 @@ mod tests {
                 Arc::as_ptr(&handed_out) as *const (),
                 Arc::as_ptr(&again) as *const ()
             ),
-            "同じ登録内容の再登録は、配布済みのインスタンスを返す"
+            "re-registering the same content returns the instance already handed out"
         );
         let resolved = h.resolve(TEST_HOST, 22).unwrap();
         assert!(
@@ -525,20 +559,20 @@ mod tests {
                 Arc::as_ptr(&resolved) as *const (),
                 Arc::as_ptr(&handed_out) as *const ()
             ),
-            "キャッシュ上のインスタンスも配布済みのまま"
+            "the instance in the cache also stays the one already handed out"
         );
     }
 
     #[test]
     fn test_registry_forget_removes_profile_and_host_key() {
-        // #1329: 削除は切断に加えてプロファイルと TOFU 記録まで消す。
+        // #1329: A deletion removes the profile and the TOFU record in addition to disconnecting.
         let (_d, h) = temp_holder();
         let profile = endpoint_profile(TEST_HOST, 22, "u");
 
         h.register(TEST_HOST, 22, "u", test_credential(), false)
             .unwrap();
         h.trust_host_key(TEST_HOST, 22, "SHA256:abc").unwrap();
-        // 巻き添えを検出するための別エンドポイント（同じホストの別ポート）。
+        // A different endpoint for detecting collateral deletion (another port on the same host).
         h.trust_host_key(TEST_HOST, 2222, "SHA256:other").unwrap();
 
         ConnectionRegistry::forget(&h, &profile).unwrap();
@@ -547,18 +581,19 @@ mod tests {
         assert!(ConnectionRegistry::list(&h).is_empty());
         assert!(
             h.known_hosts().get(TEST_HOST, 22).is_none(),
-            "ホスト鍵の記録も消える"
+            "the host key record is also deleted"
         );
         assert_eq!(
             h.known_hosts().get(TEST_HOST, 2222).as_deref(),
             Some("SHA256:other"),
-            "別ポートのホスト鍵は巻き添えにしない"
+            "the host key of the other port is not deleted as collateral"
         );
     }
 
     #[test]
     fn test_registry_forget_unknown_endpoint_succeeds() {
-        // 一覧に無いエントリへの削除は冪等（二重クリックや別セッションとの競合で起きうる）。
+        // Deleting an entry that is not in the list is idempotent (it can happen with a double
+        // click or a race with another session).
         let (_d, h) = temp_holder();
         let profile = endpoint_profile(TEST_HOST, 22, "u");
         ConnectionRegistry::forget(&h, &profile).unwrap();
@@ -575,8 +610,8 @@ mod tests {
         );
     }
 
-    /// ホルダーを実 SFTP dev サーバー（`C:\tmp\sftp-devserver`, atmoz/sftp）に対して
-    /// end-to-end 検証する。CI 非対象（`#[ignore]`）。実行:
+    /// Verifies the holder end to end against a real SFTP dev server (`C:\tmp\sftp-devserver`,
+    /// atmoz/sftp). Not part of CI (`#[ignore]`). Run with:
     /// `cargo test --lib sftp_filesystem::connections::tests::live_holder -- --ignored --nocapture`
     #[test]
     #[ignore = "requires local SFTP dev server at 127.0.0.1:2222"]
@@ -587,7 +622,7 @@ mod tests {
 
         let (_d, h) = temp_holder();
 
-        // TOFU: プローブ → 期待指紋一致 → 信頼登録。
+        // TOFU: probe → the expected fingerprint matches → register the trust.
         let captured = h.probe_host_key("127.0.0.1", 2222).unwrap();
         assert_eq!(
             captured.fingerprint,
@@ -596,7 +631,7 @@ mod tests {
         h.trust_host_key("127.0.0.1", 2222, &captured.fingerprint)
             .unwrap();
 
-        // register: 資格情報を保存せず（save=false）FS を生成・キャッシュ。
+        // register: creates and caches the file system without saving credentials (save=false).
         let fs = h
             .register(
                 "127.0.0.1",
@@ -611,13 +646,13 @@ mod tests {
             )
             .unwrap();
 
-        // register が返した FS で /upload を列挙できる。
+        // /upload can be listed with the file system that register returned.
         let items = collect_directory(fs.as_ref(), Path::new("/upload")).unwrap();
         let names: std::collections::BTreeSet<_> = items.iter().map(|i| i.name.as_str()).collect();
         assert!(names.contains("hello.txt"), "got {names:?}");
         assert!(names.contains("日本語.txt"), "UTF-8 name; got {names:?}");
 
-        // resolve はキャッシュ済み FS を返す（同一インスタンス）。
+        // resolve returns the cached file system (the same instance).
         let resolved = h.resolve("127.0.0.1", 2222).unwrap();
         assert!(
             Arc::ptr_eq(&fs, &resolved),
@@ -625,13 +660,15 @@ mod tests {
         );
     }
 
-    /// 終了時の経路の再現（#2350）: 共有サービスごとホルダーが `#[tokio::main]` の内側で落ち、
-    /// 接続キャッシュの provider が持つ所有ランタイムの最後の参照がそこで drop される。
-    /// 素の `Runtime` なら終了待ちがパニックする（実機では FFI 越しに 0xC0000409 で abort）。
+    /// Reproduction of the shutdown route (#2350): the holder drops together with the shared
+    /// services inside `#[tokio::main]`, and the last reference to the owned runtime held by the
+    /// provider in the connection cache is dropped there. With a plain `Runtime` the shutdown wait
+    /// would panic (on a real machine it aborts with 0xC0000409 across the FFI).
     #[tokio::test]
     async fn dropping_holder_with_cached_fs_inside_async_context_does_not_panic() {
         let (_d, h) = temp_holder();
-        // 遅延接続なので繋ぎに行かない。provider の生成でランタイムが立つ。
+        // The connection is lazy, so it does not go to connect. Creating the provider starts the
+        // runtime.
         h.register(TEST_HOST, 22, "u", test_credential(), false)
             .unwrap();
         assert!(

@@ -1,24 +1,25 @@
-//! SFTP プロバイダー（#539）。接続型 FS 基盤（#890）の
-//! [`ConnectionProvider`] を russh + russh-sftp で実装する。
+//! The SFTP provider (#539). Implements the [`ConnectionProvider`] of the connection file system
+//! base (#890) with russh + russh-sftp.
 //!
-//! russh は async のため、プロバイダーが所有する tokio ランタイム上で各操作を
-//! `block_on` して同期の [`ConnectionProvider`] 契約へ橋渡しする（呼び出しスレッドの文脈は
-//! [`blocking`](super::blocking) が吸収する）。ランタイムは
-//! **multi-thread** で、russh のセッション実行ループ（`tokio::spawn` で駆動）が
-//! 操作の合間も生き続けるようにする（`File::Drop` の `close_nowait` 等を確実に処理）。
+//! russh is async, so each operation is run with `block_on` on the tokio runtime that the
+//! provider owns, bridging to the synchronous [`ConnectionProvider`] contract (the context of the
+//! calling thread is absorbed by [`blocking`](super::blocking)). The runtime is **multi-thread**
+//! so that the session run loop of russh (driven by `tokio::spawn`) stays alive between
+//! operations (so that the `close_nowait` of `File::Drop` and the like are handled reliably).
 //!
-//! 読み取り（`connect` / `list_dir` / `stat` / `open_read`）に加え、Phase 3 で**書き込み**
-//! （`create_dir` / `create_file` / `rename` / `delete_one` / `open_write`）を実装する。
+//! In addition to reading (`connect` / `list_dir` / `stat` / `open_read`), Phase 3 implements
+//! **writing** (`create_dir` / `create_file` / `rename` / `delete_one` / `open_write`).
 //!
-//! # ネイティブ転送を opt-in しない理由
+//! # Why native transfer is not opted into
 //!
-//! 素の SFTP プロトコルにはサーバーサイド copy が無く（`rename` はあるが）、
-//! [`supports_native_transfer`](ConnectionProvider::supports_native_transfer) の opt-in には
-//! `copy_one` と `move_one` の**双方**の実装が要る。そのため既定（`false`）のままとし、同一
-//! サーバー内の copy/move は共通層のクロス FS ストリーミング（copy=download+upload、
-//! move=copy+delete）へフォールバックさせる。単一項目の改名（F2）はサーバーサイドの
-//! [`rename`](ConnectionProvider::rename) で高速に行える。POSIX `rename` を使った同一サーバー
-//! move のネイティブ最適化は後続 Issue（#949 とは別）で検討する。
+//! The plain SFTP protocol has no server-side copy (though it has `rename`), and opting into
+//! [`supports_native_transfer`](ConnectionProvider::supports_native_transfer) requires
+//! implementing **both** `copy_one` and `move_one`. So the default (`false`) is kept, and a
+//! copy/move within the same server falls back to the common layer's cross-FS streaming
+//! (copy = download + upload, move = copy + delete). Renaming a single item (F2) can be done
+//! quickly with the server-side [`rename`](ConnectionProvider::rename). A native optimization of
+//! a same-server move using POSIX `rename` will be considered in a follow-up Issue (separate from
+//! #949).
 
 use crate::domain::connection_profile::ConnectionProfile;
 use crate::domain::connection_provider::{ConnectionProvider, SessionLease};
@@ -47,29 +48,31 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-/// SFTP の既定ポート。
+/// The default port of SFTP.
 pub const SFTP_DEFAULT_PORT: u16 = 22;
 
-/// [`ConnectionProvider`] の SFTP 実装。
+/// The SFTP implementation of [`ConnectionProvider`].
 pub struct SftpProvider {
-    /// 共有 tokio ランタイム（russh の async をこの上で `block_on` する）。
+    /// The shared tokio runtime (the async of russh is run with `block_on` on it).
     runtime: Arc<SftpRuntime>,
-    /// ホスト鍵の TOFU 検証に使う known_hosts ストア。
+    /// The known_hosts store used for TOFU verification of host keys.
     known_hosts: Arc<KnownHostsStore>,
-    /// russh クライアント設定（アルゴリズム等）。
+    /// The russh client configuration (algorithms and so on).
     config: Arc<client::Config>,
 }
 
 impl SftpProvider {
-    /// 共有ランタイムと known_hosts ストアからプロバイダーを構築する。
+    /// Builds the provider from the shared runtime and the known_hosts store.
     pub(crate) fn new(runtime: Arc<SftpRuntime>, known_hosts: Arc<KnownHostsStore>) -> Self {
-        // キープアライブで無応答サーバーを検知する。接続確立（TCP＋ハンドシェイク）は
-        // `establish` の `tokio::time::timeout` で、SFTP リクエスト（列挙・stat・read 等）は
-        // russh-sftp 既定の 10 秒リクエストタイムアウトで、それぞれ上限化される。一方、
-        // その間の **SSH トランス層**（認証・チャネル確立・サブシステム要求）には既定で上限が
-        // 無いため、`keepalive_interval` ごとに ping し `keepalive_max` 回連続無応答で接続を
-        // エラーにして、無応答サーバーでの無限ハングを防ぐ。`inactivity_timeout` は使わない
-        // （アイドルのプール接続を切らないため。健全な相手はキープアライブに応答して生存する）。
+        // Detect an unresponsive server with keepalive. Connection establishment (TCP + handshake)
+        // is bounded by the `tokio::time::timeout` of `establish`, and SFTP requests (listing,
+        // stat, read, and so on) by the default 10-second request timeout of russh-sftp. The
+        // **SSH transport layer** in between (authentication, channel establishment, the subsystem
+        // request), however, has no limit by default, so it pings every `keepalive_interval` and
+        // turns the connection into an error after `keepalive_max` consecutive non-responses,
+        // preventing an endless hang on an unresponsive server. `inactivity_timeout` is not used
+        // (so as not to cut idle pooled connections; a healthy peer answers the keepalive and
+        // survives).
         let config = client::Config {
             keepalive_interval: Some(Duration::from_secs(15)),
             keepalive_max: 3,
@@ -82,13 +85,15 @@ impl SftpProvider {
         }
     }
 
-    /// 所有ランタイム上で future を同期実行する。
+    /// Runs a future synchronously on the owned runtime.
     ///
-    /// 呼び出しスレッドの文脈は問わない（[`blocking::block_on`] が吸収する）。接続型 FS の操作
-    /// （list_dir/stat/open_read やそれ経由の connect）は JobManager の**プレーンな OS スレッド**
-    /// で走るのが主だが、`clipboardcopy`（#874）や外部への D&D（#597）は同じ操作を **UI
-    /// スレッド**から同期に呼ぶ。UI スレッドは `#[tokio::main]` によりランタイムを駆動中なので、
-    /// 素の `Runtime::block_on` は runtime-in-runtime パニック＝プロセス abort になる（#1324）。
+    /// The context of the calling thread does not matter (it is absorbed by
+    /// [`blocking::block_on`]). Operations of the connection file system (list_dir/stat/open_read
+    /// and the connect that goes through them) mostly run on a **plain OS thread** of the
+    /// JobManager, but `clipboardcopy` (#874) and the drag & drop to the outside (#597) call the
+    /// same operations synchronously from the **UI thread**. The UI thread is driving the runtime
+    /// because of `#[tokio::main]`, so a plain `Runtime::block_on` would be a runtime-in-runtime
+    /// panic = a process abort (#1324).
     fn block_on<F>(&self, fut: F) -> F::Output
     where
         F: std::future::Future + Send,
@@ -97,14 +102,14 @@ impl SftpProvider {
         blocking::block_on(&self.runtime, fut)
     }
 
-    /// 資格情報を事前検証する: `profile` + `credential` で 1 本接続し、認証まで通ったら
-    /// セッションを破棄して `Ok(())` を返す。接続・認証・SFTP サブシステム確立のいずれかで
-    /// 失敗すれば、その [`AppError`]（認証失敗なら [`AuthenticationError`](AppError::AuthenticationError)）
-    /// を返す。
+    /// Pre-validates the credentials: opens one connection with `profile` + `credential`, and once
+    /// authentication goes through, discards the session and returns `Ok(())`. If connecting,
+    /// authenticating or establishing the SFTP subsystem fails, it returns that [`AppError`] (for
+    /// an authentication failure, [`AuthenticationError`](AppError::AuthenticationError)).
     ///
-    /// 接続ダイアログのフロー＝**UI スレッド**（`#[tokio::main]` によりランタイムを駆動中）から
-    /// 呼ばれるが、[`block_on`](Self::block_on) がスクラッチスレッドへ退避するため
-    /// runtime-in-runtime パニックにはならない。
+    /// It is called in the connect dialog flow = from the **UI thread** (driving the runtime
+    /// because of `#[tokio::main]`), but [`block_on`](Self::block_on) sets the work aside onto a
+    /// scratch thread, so it does not become a runtime-in-runtime panic.
     pub fn validate_connection(
         &self,
         profile: &ConnectionProfile,
@@ -114,9 +119,9 @@ impl SftpProvider {
         let host = profile.host.clone();
         let port = profile.port.unwrap_or(SFTP_DEFAULT_PORT);
         let user = profile.username.clone().unwrap_or_default();
-        // セッションはスクラッチスレッド（ランタイムコンテキスト外）で確立し、その戻り時に
-        // クロージャ内で drop する（close は russh 側で非ブロッキング＝close_nowait）。認証まで
-        // 通れば `Ok(())`。
+        // The session is established on a scratch thread (outside the runtime context) and is
+        // dropped inside the closure when that returns (close is non-blocking on the russh side =
+        // close_nowait). If authentication goes through, `Ok(())`.
         self.block_on(async move {
             establish(
                 self.config.clone(),
@@ -132,10 +137,11 @@ impl SftpProvider {
         })
     }
 
-    /// ホスト鍵だけを取得する（TOFU 用）。認証前のハンドシェイクでサーバー提示鍵を捕捉し、
-    /// known_hosts と照合した [`HostKeyStatus`](super::HostKeyStatus) 付きで返す。UI の TOFU
-    /// ダイアログが受理判断に使う。UI スレッド（ランタイムを駆動中）から呼ばれるが、
-    /// [`block_on`](Self::block_on) が退避を引き受ける。
+    /// Fetches only the host key (for TOFU). Captures the server-presented key in the handshake
+    /// before authentication and returns it with the [`HostKeyStatus`](super::HostKeyStatus)
+    /// obtained by checking it against known_hosts. The UI's TOFU dialog uses it for the
+    /// acceptance decision. It is called from the UI thread (which is driving the runtime), but
+    /// [`block_on`](Self::block_on) takes care of setting the work aside.
     pub fn probe_host_key(
         &self,
         host: &str,
@@ -208,9 +214,10 @@ impl ConnectionProvider for SftpProvider {
         Ok(items)
     }
 
-    /// サーバーの `realpath` で最後の成分のリンクまで解決する（#2805。実 OpenSSH は存在しない
-    /// 末尾も解決して返す）。失敗は `Err` で返し、呼び出し側（`canonicalize_path`）が入力へ
-    /// 畳む。切断はプールが再接続して再試行する。
+    /// Resolves up to the link of the last component with the server's `realpath` (#2805; a real
+    /// OpenSSH resolves and returns a nonexistent tail too). A failure is returned as `Err`, and
+    /// the caller (`canonicalize_path`) falls back to the input. A disconnect is retried by the
+    /// pool after it reconnects.
     fn canonicalize(
         &self,
         session: &Self::Session,
@@ -249,10 +256,11 @@ impl ConnectionProvider for SftpProvider {
         Ok(Box::new(SftpReader::new(self.runtime.clone(), file, lease)))
     }
 
-    // ─── 書き込み（Phase 3）─────────────────────────────────────────────────
+    // ─── Writing (Phase 3) ──────────────────────────────────────────────────
 
-    /// `create_file` は O_EXCL（CREATE | EXCLUDE）で開くので既存を変えない（#2627）。
-    /// 実サーバーでの確認は `live_exclusive_create_keeps_existing_content`（live test）。
+    /// `create_file` opens with O_EXCL (CREATE | EXCLUDE), so it does not change an existing one
+    /// (#2627). It is confirmed on a real server by `live_exclusive_create_keeps_existing_content`
+    /// (a live test).
     fn supports_exclusive_create(&self) -> bool {
         true
     }
@@ -271,16 +279,18 @@ impl ConnectionProvider for SftpProvider {
         base_name: &str,
     ) -> Result<PathBuf, AppError> {
         let full = join_remote(&to_remote_path(parent), base_name);
-        // CREATE | EXCLUDE | WRITE（O_EXCL）で開く（#2627）。既存なら切り詰めず失敗させる——
-        // `create`（CREATE | TRUNCATE）だと既存の中身を空にしてしまう。開いたハンドルは
-        // そのまま drop し、空ファイルを残して閉じる。
+        // Open with CREATE | EXCLUDE | WRITE (O_EXCL) (#2627). If it exists, fail without
+        // truncating — `create` (CREATE | TRUNCATE) would empty the existing contents. The opened
+        // handle is simply dropped, leaving an empty file and closing it.
         let flags = OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE;
         match self.block_on(session.sftp.open_with_flags(full.clone(), flags)) {
             Ok(_file) => {}
             Err(error) => {
-                // SFTPv3 の OpenSSH は O_EXCL の既存衝突を汎用の `SSH_FX_FAILURE` で返す
-                // （v5 以降は `FILE_ALREADY_EXISTS`）。NoSuchFile / PermissionDenied 以外なら
-                // 同じセッションで実在を引き、あれば `AlreadyExists` に読み替える。
+                // OpenSSH with SFTPv3 returns an O_EXCL collision with an existing file as the
+                // generic `SSH_FX_FAILURE` (from v5 on it is `FILE_ALREADY_EXISTS`). If it is
+                // anything other than NoSuchFile / PermissionDenied, look up whether the file
+                // really exists on the same session, and if it does, reinterpret it as
+                // `AlreadyExists`.
                 let ambiguous = matches!(
                     &error,
                     russh_sftp::client::error::Error::Status(status)
@@ -315,14 +325,15 @@ impl ConnectionProvider for SftpProvider {
     }
 
     fn delete_one(&self, session: &Self::Session, path: &Path) -> Result<(), AppError> {
-        // ディレクトリは SFTP の `remove_dir` が空でないと失敗するため、配下を再帰削除してから
-        // 親を消す。シンボリックリンクは辿らず（`symlink_metadata`）リンク自体を `remove_file` する。
+        // The SFTP `remove_dir` fails on a non-empty directory, so the contents are deleted
+        // recursively before the parent is removed. A symbolic link is not followed
+        // (`symlink_metadata`); the link itself is removed with `remove_file`.
         let remote = to_remote_path(path);
         self.block_on(delete_recursive(&session.sftp, remote))
     }
 
-    /// `SSH_FXP_RMDIR` は空でないと `SSH_FX_FAILURE`（OpenSSH）を返すので、そのまま原語に乗る
-    /// （#2029）。
+    /// `SSH_FXP_RMDIR` returns `SSH_FX_FAILURE` (OpenSSH) on a non-empty directory, so it rides on
+    /// the primitive as is (#2029).
     fn remove_empty_dir(
         &self,
         session: &Self::Session,
@@ -334,24 +345,30 @@ impl ConnectionProvider for SftpProvider {
             .map(|()| EmptyDirRemoval::Removed)
     }
 
-    /// **更新日時以外を動かせないときは送らない。** `SSH_FXP_SETSTAT` は立てたフラグの項目を
-    /// まとめて適用するので、「更新日時だけ」を守れない状況では中止するしかない。断る条件は 2 つ:
+    /// **Does not send when something other than the modified time cannot be left alone.**
+    /// `SSH_FXP_SETSTAT` applies all the items whose flags are set together, so in a situation
+    /// where "only the modified time" cannot be protected, the only option is to stop. There are
+    /// two conditions for refusing:
     ///
-    /// - **シンボリックリンク、およびリンクでないと確定できない応答**。v3 に `lsetstat` が無く
-    ///   `SETSTAT` はリンクを辿るため、実行すると選んだリンクではなく**リンク先の実体**
-    ///   （別ディレクトリにあるかもしれない）の日時が変わる。
+    /// - **A symbolic link, and a response that cannot be confirmed not to be a link.** v3 has no
+    ///   `lsetstat` and `SETSTAT` follows links, so executing it would change the time not of the
+    ///   selected link but of the **entity the link points to** (which may be in another
+    ///   directory). The contract of
     ///   [`update_timestamps`](crate::domain::file_system::WritableFileSystem::update_timestamps)
-    ///   の契約はリンク自体を対象にすることなので、辿るくらいなら断る。**種別が分からないときも
-    ///   断る**——`FileAttributes::is_symlink()` は種別ビットを `permissions` から読むので、
-    ///   サーバーが `permissions` を省くと**リンクでも `false` を返す**（属性は任意フィールド）。
-    ///   「リンクではない」を確かめずに送ると、その穴がそのままリンク先の書き換えになる。
-    /// - **サーバーがアクセス日時を返さない項目**。`ACMODTIME` はアクセス日時と更新日時を
-    ///   **対で送る**フラグで、russh-sftp は `atime` が `None` でもフラグを立てて 0
-    ///   （1970-01-01）を書き出す。現在値を詰め直せない以上、送れば必ずアクセス日時を壊す。
-    ///   SFTP の属性は任意フィールドなので、返さないサーバー／項目は実在しうる。
+    ///   is to target the link itself, so it refuses rather than follow. **It also refuses when
+    ///   the kind is unknown** — `FileAttributes::is_symlink()` reads the kind bits from
+    ///   `permissions`, so if the server omits `permissions` it **returns `false` even for a
+    ///   link** (the attributes are optional fields). Sending without confirming "it is not a
+    ///   link" would turn that hole directly into rewriting the link target.
+    /// - **An item for which the server does not return the access time.** `ACMODTIME` is a flag
+    ///   that **sends the access time and the modified time as a pair**, and russh-sftp raises the
+    ///   flag even when `atime` is `None` and writes 0 (1970-01-01). Since the current value
+    ///   cannot be filled back in, sending would certainly corrupt the access time. SFTP
+    ///   attributes are optional fields, so servers / items that do not return it can really
+    ///   exist.
     ///
-    /// 判定と現在値の取得は `symlink_metadata`（＝`SSH_FXP_LSTAT`）1 回で足りる——リンクでなければ
-    /// `stat` と同じ値を返すため。
+    /// One `symlink_metadata` (= `SSH_FXP_LSTAT`) is enough for both the check and obtaining the
+    /// current value — because for a non-link it returns the same values as `stat`.
     fn update_modified_time(
         &self,
         session: &Self::Session,
@@ -363,8 +380,8 @@ impl ConnectionProvider for SftpProvider {
         let current = self
             .block_on(session.sftp.symlink_metadata(remote.clone()))
             .map_err(map_sftp_error)?;
-        // `permissions` が無いと種別を判定できない（`is_symlink()` はそのとき `false` を返す）。
-        // 「リンクではない」と言い切れない以上、送らない。
+        // Without `permissions` the kind cannot be determined (`is_symlink()` returns `false`
+        // then). Since "it is not a link" cannot be asserted, do not send.
         if current.permissions.is_none() {
             log::info!(
                 "SFTP: the server reports no permissions for {remote}; cannot rule out a symlink"
@@ -379,8 +396,8 @@ impl ConnectionProvider for SftpProvider {
             log::info!("SFTP: the server reports no access time for {remote}; not sending SETSTAT");
             return Err(AppError::Unsupported);
         };
-        // `FileAttributes::empty()` から組む（`Default` は「ダミー属性」で size=0 /
-        // permissions=0o777 が入っており、そのまま送るとファイルを切り詰めてモードも書き換える）。
+        // Build from `FileAttributes::empty()` (`Default` is a "dummy attribute set" holding size=0
+        // / permissions=0o777, and sending it as is would truncate the file and rewrite the mode).
         let mut attrs = FileAttributes::empty();
         attrs.atime = Some(atime);
         attrs.mtime = Some(secs);
@@ -389,9 +406,9 @@ impl ConnectionProvider for SftpProvider {
     }
 
     fn timestamp_change_support(&self) -> TimestampSupport {
-        // `SSH_FXP_SETSTAT` はプロトコル必須のオペレーションで、ファイルにもディレクトリにも効く。
-        // 一方 SFTP v3 の属性は更新日時とアクセス日時しか持たない（作成日時が無い）ので
-        // `ModifiedOnly`（#1828）。
+        // `SSH_FXP_SETSTAT` is an operation the protocol requires, and it works on both files and
+        // directories. On the other hand the attributes of SFTP v3 hold only the modified time and
+        // the access time (there is no creation time), so `ModifiedOnly` (#1828).
         TimestampSupport::ModifiedOnly
     }
 
@@ -404,8 +421,9 @@ impl ConnectionProvider for SftpProvider {
         cancellation_token: Option<Arc<AtomicBool>>,
     ) -> Result<Box<dyn Write + Send>, AppError> {
         let remote = to_remote_path(path);
-        // `create` で開く（CREATE | TRUNCATE | WRITE）。`requires_create_before_write` が false の
-        // ため、共通層は事前に `create_file` を呼ばず直接ここへ来る（存在すれば切り詰める）。
+        // Open with `create` (CREATE | TRUNCATE | WRITE). `requires_create_before_write` is false,
+        // so the common layer does not call `create_file` beforehand and comes directly here (an
+        // existing file is truncated).
         let file = self
             .block_on(lease.get().sftp.create(remote))
             .map_err(map_sftp_error)?;
@@ -418,10 +436,10 @@ impl ConnectionProvider for SftpProvider {
         )))
     }
 
-    // ─── ポリシー hook ─────────────────────────────────────────────────────
+    // ─── Policy hooks ───────────────────────────────────────────────────────
 
     fn finalize_listing(&self, items: &mut Vec<FileItem>) {
-        // フォルダー優先＋名前昇順（大文字小文字無視）で並べる。
+        // Sort folders first, then by name ascending (case-insensitive).
         items.sort_by(|a, b| {
             b.is_dir()
                 .cmp(&a.is_dir())
@@ -430,27 +448,31 @@ impl ConnectionProvider for SftpProvider {
     }
 }
 
-/// [`ConnectionProvider`] へ渡される `&Path`（サーバー上の絶対パス）を、SFTP が使う
-/// `/` 区切りの文字列へ変換する。Windows で `PathBuf` を経由してもセパレーターが
-/// 混ざらないよう `\` を `/` へ正規化し、空なら root `/` にする。
+/// Converts the `&Path` passed to [`ConnectionProvider`] (an absolute path on the server) to the
+/// `/`-separated string that SFTP uses. So that separators do not get mixed even when going
+/// through a `PathBuf` on Windows, `\` is normalized to `/`, and an empty path becomes the root
+/// `/`.
 ///
-/// # 呼び出し規約
+/// # Calling convention
 ///
-/// 渡すのは **`VirtualPath::fs_boundary_path()` 由来のサーバー絶対パス**（`/upload/sub`）で
-/// あって、正規 URL（`sftp://user@host:22/upload/sub`）ではない。本関数は区切りを揃えるだけ
-/// なので、URL を渡されても**それらしいサーバーパスに化けてしまう**。そこで規約違反を
-/// [`debug_assert_server_path`] で検出して鳴らす（経緯は同関数のモジュール doc を参照）。
+/// What is passed is **an absolute server path derived from `VirtualPath::fs_boundary_path()`**
+/// (`/upload/sub`), not a canonical URL (`sftp://user@host:22/upload/sub`). This function only
+/// unifies the separators, so even if a URL is passed it **turns into a plausible-looking server
+/// path**. A violation of the convention is therefore detected and raised with
+/// [`debug_assert_server_path`] (see the module doc of that function for the background).
 fn to_remote_path(path: &Path) -> String {
     let s = path.to_string_lossy().replace('\\', "/");
     debug_assert_server_path("SFTP", &s);
     if s.is_empty() { "/".to_string() } else { s }
 }
 
-/// [`SystemTime`](std::time::SystemTime) を SFTP v3 の秒（Unix 時刻・`u32`）へ変換する（#1828）。
+/// Converts a [`SystemTime`](std::time::SystemTime) to the seconds of SFTP v3 (Unix time, `u32`)
+/// (#1828).
 ///
-/// v3 の `atime` / `mtime` は **32 ビット符号なし**なので、1970-01-01 より前と 2106-02-07 以降は
-/// 表現できない。ダイアログの日時ピッカーはそこまで動かせるため、黙って丸めずエラーにする——
-/// 丸めると「設定できました」と出たうえで別の日時が入る。
+/// The `atime` / `mtime` of v3 are **32-bit unsigned**, so times before 1970-01-01 and from
+/// 2106-02-07 on cannot be represented. The dialog's date-time picker can be moved that far, so
+/// it is made an error instead of being silently rounded — rounding would show "set successfully"
+/// and then store a different date and time.
 fn to_sftp_seconds(time: std::time::SystemTime) -> Result<u32, AppError> {
     let secs = time
         .duration_since(std::time::UNIX_EPOCH)
@@ -459,7 +481,7 @@ fn to_sftp_seconds(time: std::time::SystemTime) -> Result<u32, AppError> {
     u32::try_from(secs).map_err(|_| out_of_range_error())
 }
 
-/// [`to_sftp_seconds`] の範囲外エラー。
+/// The out-of-range error of [`to_sftp_seconds`].
 fn out_of_range_error() -> AppError {
     AppError::Io(std::io::Error::new(
         std::io::ErrorKind::InvalidInput,
@@ -467,7 +489,7 @@ fn out_of_range_error() -> AppError {
     ))
 }
 
-/// ディレクトリパスと子名を `/` で連結する（重複スラッシュを作らない）。
+/// Joins a directory path and a child name with `/` (without creating a duplicate slash).
 fn join_remote(dir: &str, name: &str) -> String {
     if dir.ends_with('/') {
         format!("{dir}{name}")
@@ -476,7 +498,7 @@ fn join_remote(dir: &str, name: &str) -> String {
     }
 }
 
-/// サーバーパスの末尾要素（表示名）を返す。root `/` は `/` を返す。
+/// Returns the last element (the display name) of a server path. The root `/` returns `/`.
 fn base_name(remote: &str) -> String {
     let trimmed = remote.trim_end_matches('/');
     if trimmed.is_empty() {
@@ -486,8 +508,9 @@ fn base_name(remote: &str) -> String {
     }
 }
 
-/// サーバーパスの親ディレクトリを返す（`rename` の宛先組み立て用）。末尾スラッシュを除いて
-/// 最後の `/` の前までを返し、親が root なら `/`、区切りが無ければ `/` を返す。
+/// Returns the parent directory of a server path (for assembling the destination of `rename`).
+/// It strips the trailing slash and returns everything before the last `/`; if the parent is the
+/// root it returns `/`, and if there is no separator it returns `/`.
 fn parent_remote(remote: &str) -> String {
     let trimmed = remote.trim_end_matches('/');
     match trimmed.rfind('/') {
@@ -496,11 +519,13 @@ fn parent_remote(remote: &str) -> String {
     }
 }
 
-/// `path` を再帰削除する（ディレクトリは配下を先に消してから `remove_dir`）。
+/// Deletes `path` recursively (for a directory, the contents are deleted first and then
+/// `remove_dir` is called).
 ///
-/// async 再帰のため戻り値を [`Box::pin`] する。`symlink_metadata` で種別を判定し、シンボリック
-/// リンクは辿らずリンク自体を [`remove_file`](RusshSftpSession::remove_file) で消す（リンク先の
-/// 実体は消さない）。ディレクトリ配下は各子について本関数を再帰呼び出しする。
+/// Because of the async recursion, the return value is [`Box::pin`]ned. The kind is determined
+/// with `symlink_metadata`, and a symbolic link is not followed; the link itself is removed with
+/// [`remove_file`](RusshSftpSession::remove_file) (the entity the link points to is not deleted).
+/// For the contents of a directory, this function is called recursively for each child.
 fn delete_recursive<'a>(
     sftp: &'a RusshSftpSession,
     path: String,
@@ -527,7 +552,7 @@ fn delete_recursive<'a>(
     })
 }
 
-/// russh-sftp の [`FileType`](SftpFileType) をドメインの [`FileType`] へ写像する。
+/// Maps the [`FileType`](SftpFileType) of russh-sftp to the domain's [`FileType`].
 fn map_file_type(ft: SftpFileType) -> FileType {
     match ft {
         SftpFileType::Dir => FileType::Directory,
@@ -544,14 +569,15 @@ mod tests {
     #[test]
     fn test_to_remote_path_normalizes_separators() {
         assert_eq!(to_remote_path(Path::new("/home/user")), "/home/user");
-        // Windows で PathBuf 経由に `\` が混ざっても `/` へ直す。
+        // Even if `\` gets mixed in via a PathBuf on Windows, it is corrected to `/`.
         assert_eq!(to_remote_path(Path::new(r"\home\user")), "/home/user");
         assert_eq!(to_remote_path(Path::new("")), "/");
     }
 
-    /// 呼び出し規約（#963）: 正規 URL を渡されたらデバッグビルドで落ちる。コントローラーが
-    /// `fs_boundary_path()` ではなく `to_path_buf()` を渡した取り違えを、サーバーのエラーでは
-    /// なくここで検出するため。リリースでは `log::warn!` のみで続行する。
+    /// The calling convention (#963): passing a canonical URL fails in a debug build. This is to
+    /// detect here, rather than as a server error, the mix-up where a controller passed
+    /// `to_path_buf()` instead of `fs_boundary_path()`. In release it only emits `log::warn!` and
+    /// continues.
     #[cfg(debug_assertions)]
     #[test]
     #[should_panic(expected = "正規 URL が渡された")]
@@ -559,8 +585,9 @@ mod tests {
         let _ = to_remote_path(Path::new("sftp://tester@127.0.0.1:2222/upload"));
     }
 
-    /// #2627: `create_file` は O_EXCL（CREATE | EXCLUDE）で開くので排他的作成を宣言する。
-    /// 宣言と実装（`open_with_flags` のフラグ）は対。実サーバーでの裏付けは live test。
+    /// #2627: `create_file` opens with O_EXCL (CREATE | EXCLUDE), so it declares exclusive
+    /// creation. The declaration and the implementation (the flags of `open_with_flags`) are a
+    /// pair. The backing on a real server is the live test.
     #[test]
     fn sftp_declares_exclusive_create() {
         let runtime = Arc::new(SftpRuntime::new(
@@ -595,11 +622,11 @@ mod tests {
     #[test]
     fn test_parent_remote() {
         assert_eq!(parent_remote("/home/user/file.txt"), "/home/user");
-        // 親が root。
+        // The parent is the root.
         assert_eq!(parent_remote("/home"), "/");
-        // 末尾スラッシュは無視する。
+        // A trailing slash is ignored.
         assert_eq!(parent_remote("/home/user/"), "/home");
-        // 区切りが無い相対名や root は root 扱い。
+        // A relative name with no separator, and the root, are treated as the root.
         assert_eq!(parent_remote("/"), "/");
         assert_eq!(parent_remote("name"), "/");
     }

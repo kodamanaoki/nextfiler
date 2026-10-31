@@ -1,19 +1,19 @@
-//! SFTP 転送ストリーム（#539）。
+//! SFTP transfer streams (#539).
 //!
-//! 非同期の [`russh_sftp::client::fs::File`] を、同期の [`std::io::Read`] /
-//! [`std::io::Write`] へ橋渡しする。プロバイダーが所有する tokio ランタイム上で各チャンクを
-//! [`blocking::block_on`](super::blocking::block_on) する。転送の間は [`SessionLease`] で 1 本の
-//! 接続を占有し、ストリームが drop されると健全ならセッションはプールへ返る（I/O 失敗時は
-//! [`SessionLease::poison`] で返却を抑止する）。
+//! Bridges the async [`russh_sftp::client::fs::File`] to the synchronous [`std::io::Read`] /
+//! [`std::io::Write`]. Each chunk is run with [`blocking::block_on`](super::blocking::block_on)
+//! on the tokio runtime owned by the provider. During a transfer a [`SessionLease`] occupies one
+//! connection, and when the stream is dropped the session returns to the pool if it is healthy
+//! (on an I/O failure [`SessionLease::poison`] suppresses the return).
 //!
-//! チャンクごとに呼び出しスレッドの文脈を判定するのは、ここが **UI スレッドへ露出しうる**
-//! ため（#1324）。確認できた読み手——ジョブスレッドと、遅延レンダリング（#597/#874）の
-//! `IStream::Read` を運ぶ OS の RPC ワーカースレッド——はどちらもランタイムの外にあるが、
-//! `open_read` の呼び出し元は層をまたいで散っており「UI スレッドから来ることは無い」を
-//! 恒久的に保証する手立ては無い。同じ橋渡しが [`provider`](super::provider) 側では実際に
-//! UI スレッドから呼ばれていた以上、ここだけ素の `Runtime::block_on` を残せば同じ abort が
-//! 別の入口で再発する。判定コストは `Handle::try_current()` 1 回で、ジョブスレッドの
-//! ストリーミングには影響しない。
+//! The context of the calling thread is checked per chunk because this code **can be exposed to
+//! the UI thread** (#1324). The readers confirmed so far — the job thread, and the OS RPC worker
+//! thread that carries `IStream::Read` for delayed rendering (#597/#874) — are both outside the
+//! runtime, but the callers of `open_read` are scattered across layers and there is no way to
+//! guarantee permanently that "it never comes from the UI thread". Since the same bridge on the
+//! [`provider`](super::provider) side was in fact called from the UI thread, leaving a plain
+//! `Runtime::block_on` only here would let the same abort recur through another entry point. The
+//! check costs one `Handle::try_current()` and does not affect streaming on the job thread.
 
 use crate::domain::connection_provider::SessionLease;
 use crate::infrastructure::sftp_filesystem::blocking;
@@ -25,10 +25,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-/// SFTP ファイルのダウンロード用リーダー。
+/// The reader for downloading an SFTP file.
 ///
-/// フィールド順に注意: `file` を `lease` より先に宣言し、drop 時に**ファイルを先に閉じてから**
-/// セッションをプールへ返す（[`File`] の `Drop` は `close_nowait` でサーバー側ハンドルを解放する）。
+/// Mind the field order: `file` is declared before `lease`, so that on drop **the file is closed
+/// first** and only then is the session returned to the pool (the `Drop` of [`File`] releases the
+/// server-side handle with `close_nowait`).
 pub(crate) struct SftpReader {
     runtime: Arc<SftpRuntime>,
     file: File,
@@ -54,7 +55,8 @@ impl Read for SftpReader {
         match blocking::block_on(&self.runtime, self.file.read(buf)) {
             Ok(n) => Ok(n),
             Err(e) => {
-                // I/O 失敗はセッションを壊す。プールへ返さない（次の転送で再接続させる）。
+                // An I/O failure breaks the session. It is not returned to the pool (the next
+                // transfer reconnects).
                 self.lease.poison();
                 Err(e)
             }
@@ -62,33 +64,35 @@ impl Read for SftpReader {
     }
 }
 
-/// SFTP ファイルのアップロード用ライター。
+/// The writer for uploading an SFTP file.
 ///
-/// `open_write` で開いた [`File`]（`CREATE | TRUNCATE | WRITE`）へ、同期の [`Write`] 経由で
-/// 各チャンクを `block_on` して書き込む。[`SftpReader`] と同じくフィールド順に注意し、`file` を
-/// `lease` より先に宣言して drop 時に**ファイルを先に閉じてから**セッションをプールへ返す。
+/// Writes each chunk to the [`File`] opened by `open_write` (`CREATE | TRUNCATE | WRITE`), running
+/// it with `block_on` through the synchronous [`Write`]. As with [`SftpReader`], mind the field
+/// order: `file` is declared before `lease`, so that on drop **the file is closed first** and only
+/// then is the session returned to the pool.
 ///
-/// `write` は毎回 [`cancellation_token`](Self::cancel) を確認し、要求されていれば I/O 失敗として
-/// リースを [`poison`](SessionLease::poison) してから中断エラーを返す（中途セッションをプールへ
-/// 返さない）。
+/// `write` checks the [`cancellation_token`](Self::cancel) every time; if cancellation has been
+/// requested, it treats that as an I/O failure, [`poison`](SessionLease::poison)s the lease, and
+/// then returns an abort error (a half-way session is not returned to the pool).
 ///
-/// # `flush` の役割はエラー検出（データ耐久性ではない）
+/// # `flush` exists to detect errors (not for data durability)
 ///
-/// russh-sftp の書き込みは `write` を呼んだ時点で WRITE パケットが送信キューへ投入され、`Drop`
-/// 時の `close_nowait` が送る CLOSE より前に順序付けられる（同一チャネルを背景タスクが順に
-/// フラッシュする）。転送後に `flush` されずに **健全なまま** drop されても、セッションはプールに
-/// 残って生き続けるため送信は完了し、データは失われない。したがって `flush` の目的は**書き込み
-/// 応答（ack）を待ってサーバー側エラーを検出する**ことにある。共通層のクロス FS ループは転送後に
-/// 必ず `flush` を呼んでエラーを伝播する。
+/// With russh-sftp, at the moment `write` is called the WRITE packet is put on the send queue,
+/// ordered before the CLOSE that `close_nowait` sends on `Drop` (a background task flushes the same
+/// channel in order). Even if the writer is dropped **healthy** without a `flush` after the
+/// transfer, the session stays alive in the pool, so the sending completes and no data is lost.
+/// The purpose of `flush` is therefore **to wait for the write acknowledgement (ack) and detect a
+/// server-side error**. The common layer's cross-FS loop always calls `flush` after a transfer and
+/// propagates the error.
 pub(crate) struct SftpWriter {
     runtime: Arc<SftpRuntime>,
     file: File,
     lease: SessionLease<SftpSession>,
-    /// これまでに書き込んだ累積バイト数（進捗コールバック用）。
+    /// The cumulative number of bytes written so far (for the progress callback).
     written: u64,
-    /// 確定バイト数を通知する進捗コールバック（`None` なら通知しない）。
+    /// The progress callback that reports the confirmed byte count (`None` means no reporting).
     progress: Option<Arc<dyn Fn(u64) + Send + Sync>>,
-    /// チャンク間での中断に使うキャンセルトークン（`None` なら中断しない）。
+    /// The cancellation token used to abort between chunks (`None` means never abort).
     cancel: Option<Arc<AtomicBool>>,
 }
 
@@ -110,7 +114,7 @@ impl SftpWriter {
         }
     }
 
-    /// キャンセル要求済みなら `true`。
+    /// `true` if cancellation has been requested.
     fn is_cancelled(&self) -> bool {
         self.cancel
             .as_ref()
@@ -122,12 +126,13 @@ impl SftpWriter {
 impl Write for SftpWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         if self.is_cancelled() {
-            // I/O 失敗扱い: 中途の（壊れた）セッションをプールへ返さない。
+            // Treated as an I/O failure: a half-way (broken) session is not returned to the pool.
             self.lease.poison();
-            // `ErrorKind::Interrupted` は使わない: `Write::write_all` はそれを「再試行せよ」の
-            // 合図として扱い、キャンセルが立ったままだと無限ループする。中断は再試行されない
-            // 種別（`Other`）で返す。切断系（ConnectionReset 等）も避け、プールの自動再接続を
-            // 誤って誘発しない。
+            // Do not use `ErrorKind::Interrupted`: `Write::write_all` treats it as a signal to
+            // "retry", and with the cancellation still raised it would loop forever. The abort is
+            // returned with a kind that is not retried (`Other`). Disconnect kinds
+            // (ConnectionReset and the like) are avoided too, so as not to trigger the pool's
+            // automatic reconnection by mistake.
             return Err(io::Error::other("upload cancelled"));
         }
         match blocking::block_on(&self.runtime, self.file.write(buf)) {

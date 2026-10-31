@@ -1,47 +1,48 @@
-//! SSH エージェント接続（#949）。
+//! SSH agent connection (#949).
 //!
-//! Windows で動作しているエージェント（OpenSSH agent の名前付きパイプ／PuTTY Pageant）へ
-//! 繋ぎ、[`russh`] の [`AgentClient`] を返す。[`AgentClient`] は
-//! [`Signer`](russh::auth::Signer) を実装しているため、
-//! [`session::authenticate`](super::session) がそのまま
-//! `authenticate_publickey_with` へ渡して署名を委譲できる。
+//! Connects to an agent running on Windows (the named pipe of the OpenSSH agent / PuTTY Pageant)
+//! and returns the [`AgentClient`] of [`russh`]. [`AgentClient`] implements
+//! [`Signer`](russh::auth::Signer), so [`session::authenticate`](super::session) can pass it as is
+//! to `authenticate_publickey_with` and delegate the signing.
 //!
-//! # 接続先の選択順
+//! # Order in which destinations are chosen
 //!
-//! 1. 環境変数 `SSH_AUTH_SOCK`（設定されていれば名前付きパイプ名として扱う）。
-//!    1Password / gpg4win / WSL ブリッジ等はここでパイプ名を公開する。
-//! 2. OpenSSH for Windows の既定パイプ [`OPENSSH_AGENT_PIPE`]。
-//! 3. Pageant（PuTTY 系）。
+//! 1. The environment variable `SSH_AUTH_SOCK` (if set, it is treated as a named pipe name).
+//!    1Password / gpg4win / WSL bridges and the like publish their pipe name here.
+//! 2. The default pipe of OpenSSH for Windows, [`OPENSSH_AGENT_PIPE`].
+//! 3. Pageant (the PuTTY family).
 //!
-//! 「エージェントが動いていない」は最も起こりやすい失敗のため、全経路が失敗したときは
-//! **試した経路と各エラーを列挙**したメッセージを返す（どれを起動すべきか判断できるように）。
+//! "The agent is not running" is the most likely failure, so when every route fails, the message
+//! returned **lists the routes tried and each error** (so that one can tell which to start).
 //!
-//! 上限は**候補ごと**に与える（総枠を候補数で等分する）。総枠だけを外側で被せると、先頭候補が
-//! 無応答のまま枠を食い潰したときに、動作中の後続候補（既定パイプ・Pageant）が一度も試されない。
+//! The limit is given **per candidate** (the total budget is divided equally by the number of
+//! candidates). If only a total budget were applied from outside, then when the first candidate
+//! stays unresponsive and eats up the budget, the working later candidates (the default pipe and
+//! Pageant) would never be tried.
 
 use crate::domain::error::AppError;
 use russh::keys::agent::client::{AgentClient, AgentStream};
 use std::future::Future;
 use std::time::Duration;
 
-/// OpenSSH for Windows のエージェントが待ち受ける既定の名前付きパイプ。
+/// The default named pipe on which the OpenSSH for Windows agent listens.
 pub(crate) const OPENSSH_AGENT_PIPE: &str = r"\\.\pipe\openssh-ssh-agent";
 
-/// 接続先の異なる [`AgentClient`] を単一の型で扱うための別名
-/// （名前付きパイプと Pageant はストリーム型が異なる）。
+/// An alias for handling [`AgentClient`]s with different destinations as a single type (the
+/// named pipe and Pageant have different stream types).
 pub(crate) type DynAgentClient = AgentClient<Box<dyn AgentStream + Send + Unpin>>;
 
-/// エージェントへの接続経路。
+/// A route for connecting to the agent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum AgentEndpoint {
-    /// 名前付きパイプ（OpenSSH agent 互換）。
+    /// A named pipe (OpenSSH agent compatible).
     NamedPipe(String),
-    /// Pageant（PuTTY）。
+    /// Pageant (PuTTY).
     Pageant,
 }
 
 impl AgentEndpoint {
-    /// ログ・エラーメッセージ用の表示名。
+    /// The display name for logs and error messages.
     fn describe(&self) -> String {
         match self {
             AgentEndpoint::NamedPipe(path) => path.clone(),
@@ -50,10 +51,11 @@ impl AgentEndpoint {
     }
 }
 
-/// 試行する接続経路を優先順に並べる。
+/// Lists the connection routes to try, in priority order.
 ///
-/// `ssh_auth_sock` は環境変数 `SSH_AUTH_SOCK` の値（未設定なら `None`）。既定パイプと同じ値が
-/// 入っていることもあるため**重複は畳む**（同じ経路のエラーを 2 度並べない）。
+/// `ssh_auth_sock` is the value of the environment variable `SSH_AUTH_SOCK` (`None` if unset).
+/// It may hold the same value as the default pipe, so **duplicates are deduplicated** (the error
+/// of the same route is not listed twice).
 fn endpoints(ssh_auth_sock: Option<&str>) -> Vec<AgentEndpoint> {
     let mut list = Vec::new();
     if let Some(sock) = ssh_auth_sock {
@@ -70,12 +72,13 @@ fn endpoints(ssh_auth_sock: Option<&str>) -> Vec<AgentEndpoint> {
     list
 }
 
-/// 単一の経路へ接続し、**疎通まで確かめて**から返す。
+/// Connects to a single route and returns only **after confirming that it works**.
 ///
-/// ストリームが張れただけでは「エージェントが動いている」とは限らない。実際、Pageant が
-/// 起動していない環境でも [`AgentClient::connect_pageant`] は成功し、最初の要求で
-/// `early eof` になる。ここで鍵一覧を 1 往復させて確かめておかないと、動いていない経路を
-/// 掴んだまま次の候補へ進めず、利用者には理由の分からない I/O エラーだけが出る。
+/// A stream being established does not mean that "the agent is running". In fact, even in an
+/// environment where Pageant is not running, [`AgentClient::connect_pageant`] succeeds and the
+/// first request ends in `early eof`. Unless the key list is fetched here in one round trip to
+/// confirm it, the code keeps holding a route that is not working, cannot move on to the next
+/// candidate, and the user sees only an I/O error whose reason is unclear.
 async fn connect_endpoint(endpoint: &AgentEndpoint) -> Result<DynAgentClient, String> {
     let mut client = match endpoint {
         AgentEndpoint::NamedPipe(path) => AgentClient::connect_named_pipe(path)
@@ -94,15 +97,18 @@ async fn connect_endpoint(endpoint: &AgentEndpoint) -> Result<DynAgentClient, St
     Ok(client)
 }
 
-/// 候補を順に試し、最初に応答したエージェントを返す。
+/// Tries the candidates in order and returns the first agent that responds.
 ///
-/// `total_timeout` は**候補数で等分**して 1 候補ずつに与える。総枠を全体へ被せるだけだと、
-/// 先頭候補が無応答（名前付きパイプが busy を返し続ける／接続後に沈黙する）のときにそこで
-/// 枠を使い切り、動作中の後続候補が一度も試されない。等分すれば「期限到達も 1 候補の失敗」
-/// としてループへ戻り、残りを試したうえで総待ち時間は `total_timeout` 以下に収まる。
+/// `total_timeout` is **divided equally by the number of candidates** and given to one candidate
+/// at a time. If the total budget were merely applied to the whole, then when the first candidate
+/// is unresponsive (the named pipe keeps returning busy / it falls silent after connecting) the
+/// budget would be used up there and the working later candidates would never be tried. With an
+/// equal division, "reaching the deadline" is also treated as the failure of one candidate and
+/// control returns to the loop, and after the rest are tried the total wait stays within
+/// `total_timeout`.
 ///
-/// `connect` を引数に取るのは、実際のエージェントを立てずにフォールバック挙動を単体テスト
-/// できるようにするため。
+/// `connect` is taken as an argument so that the fallback behavior can be unit-tested without
+/// standing up a real agent.
 async fn connect_first_responding<F, Fut>(
     endpoints: &[AgentEndpoint],
     total_timeout: Duration,
@@ -133,10 +139,11 @@ where
     ))
 }
 
-/// 動作中の SSH エージェントへ接続する。優先順は [`endpoints`] のとおり。
+/// Connects to a running SSH agent. The priority order is that of [`endpoints`].
 ///
-/// どの経路にも繋がらなければ、試した経路とその理由（失敗か期限到達か）を並べた
-/// [`AppError::AuthenticationError`] を返す。総待ち時間は `total_timeout` 以下。
+/// If no route connects, it returns an [`AppError::AuthenticationError`] listing the routes tried
+/// and the reason for each (a failure or reaching the deadline). The total wait is at most
+/// `total_timeout`.
 pub(crate) async fn connect_agent(total_timeout: Duration) -> Result<DynAgentClient, AppError> {
     let ssh_auth_sock = std::env::var("SSH_AUTH_SOCK").ok();
     let endpoints = endpoints(ssh_auth_sock.as_deref());
@@ -177,7 +184,8 @@ mod tests {
 
     #[test]
     fn test_endpoints_dedupes_env_equal_to_default() {
-        // SSH_AUTH_SOCK が既定パイプと同一なら 1 度しか試さない（同じ失敗を 2 行並べない）。
+        // If SSH_AUTH_SOCK equals the default pipe, it is tried only once (the same failure is not
+        // listed on two lines).
         let list = endpoints(Some(OPENSSH_AGENT_PIPE));
         assert_eq!(
             list,
@@ -190,16 +198,18 @@ mod tests {
 
     #[test]
     fn test_endpoints_ignores_blank_env() {
-        // 空・空白のみの SSH_AUTH_SOCK は「未設定」と同じに扱う（空パイプ名で試さない）。
+        // An SSH_AUTH_SOCK that is empty or only whitespace is treated the same as "unset" (it is
+        // not tried with an empty pipe name).
         assert_eq!(endpoints(Some("")), endpoints(None));
         assert_eq!(endpoints(Some("   ")), endpoints(None));
     }
 
-    /// テスト用の当たり障りのないクライアント（相手側は繋がない。返り値の同一性は見ない）。
+    /// A harmless client for tests (the other side is not connected; the identity of the return
+    /// value is not examined).
     fn dummy_client() -> DynAgentClient {
         let (client_io, server_io) = tokio::io::duplex(64);
-        // 相手側を drop すると以後の I/O が EOF になるが、この値は「どの候補が勝ったか」を
-        // 判定するためだけに使い、通信はしない。
+        // Dropping the other side makes later I/O hit EOF, but this value is used only to decide
+        // "which candidate won" and does no communication.
         drop(server_io);
         AgentClient::connect(client_io).dynamic()
     }
@@ -212,9 +222,11 @@ mod tests {
             .block_on(fut)
     }
 
-    /// 先頭候補が沈黙しても、期限到達を 1 候補の失敗として扱い後続候補へフォールバックする。
+    /// Even if the first candidate falls silent, reaching the deadline is treated as the failure of
+    /// one candidate and the code falls back to the later candidates.
     ///
-    /// 総枠を全体へ被せる実装では、ここで先頭候補が枠を使い切り 2 番目が試されない。
+    /// With an implementation that applies the total budget to the whole, the first candidate here
+    /// uses up the budget and the second is not tried.
     #[test]
     fn test_falls_back_when_the_first_endpoint_never_responds() {
         let list = vec![
@@ -229,10 +241,11 @@ mod tests {
                 attempted.borrow_mut().push(endpoint.describe());
                 async move {
                     match endpoint {
-                        // 応答しない候補。期限で打ち切られるはず。
+                        // A candidate that does not respond. It should be cut off at the deadline.
                         AgentEndpoint::NamedPipe(_) => std::future::pending().await,
-                        // 実接続と同じく往復ぶんの時間がかかる候補にする。即座に Ready な
-                        // future は残り 0 の枠でも通ってしまい、予算配分の誤りを検出できない。
+                        // Make it a candidate that takes the time of a round trip, as a real
+                        // connection does. A future that is immediately Ready would pass even
+                        // with a budget of 0 left, and could not detect a wrong budget split.
                         AgentEndpoint::Pageant => {
                             tokio::time::sleep(Duration::from_millis(50)).await;
                             Ok(dummy_client())
@@ -248,14 +261,15 @@ mod tests {
         );
     }
 
-    /// 全候補が期限に達したら、どれが応答しなかったかを列挙したエラーになる。
+    /// If every candidate reaches the deadline, the result is an error that lists which ones did
+    /// not respond.
     #[test]
     fn test_reports_every_endpoint_when_all_time_out() {
         let list = vec![
             AgentEndpoint::NamedPipe(r"\\.\pipe\silent".to_string()),
             AgentEndpoint::Pageant,
         ];
-        // `DynAgentClient` は Debug を実装しないため `expect_err` は使えない。
+        // `DynAgentClient` does not implement Debug, so `expect_err` cannot be used.
         let result = block_on(connect_first_responding(
             &list,
             Duration::from_millis(200),
@@ -281,7 +295,8 @@ mod tests {
         }
     }
 
-    /// 候補ごとの上限を合計しても総枠を超えない（UI スレッドの待ち時間上限を保つ）。
+    /// The per-candidate limits do not exceed the total budget even when summed (this keeps the
+    /// wait-time cap of the UI thread).
     #[test]
     fn test_total_wait_stays_within_the_budget() {
         let list = vec![
@@ -304,7 +319,7 @@ mod tests {
         );
     }
 
-    /// 実際に動作中のエージェントへ繋いで鍵一覧を取得する（CI 非対象）。実行:
+    /// Connects to a really running agent and fetches the key list (not part of CI). Run with:
     /// `cargo test --lib sftp_filesystem::agent::tests::live_agent -- --ignored --nocapture`
     #[test]
     #[ignore = "requires a running SSH agent (OpenSSH agent or Pageant)"]
