@@ -1,4 +1,4 @@
-//! LocalFileSystem のテストモジュール
+//! Test module of LocalFileSystem
 
 use super::*;
 use crate::domain::archive_format::{ArchiveFormat, ExtractOptions};
@@ -56,23 +56,25 @@ fn test_list_directory() {
     assert_eq!(parent_entry.path, temp_path.to_path_buf());
 }
 
-/// スキャン途中でキャンセルトークンがセットされると、バッチ境界で
-/// `OperationCancelled` を返し、全件をスキャンしきらずに停止する（#533 Phase 2）。
+/// When the cancel token is set in the middle of a scan, it returns `OperationCancelled` at a
+/// batch boundary and stops without scanning everything (#533 Phase 2).
 #[test]
 fn test_list_directory_cancellation_stops_midscan() {
     use crate::domain::error::AppError;
     use crate::domain::file_system::{ListingSink, VecSink};
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    // バッチサイズ(256)を十分上回る数のファイルを用意し、複数バッチにまたがるようにする。
+    // Prepare a number of files well above the batch size (256) so that they span several
+    // batches.
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let temp_path = temp_dir.path();
     for i in 0..600 {
         File::create(temp_path.join(format!("f{i:04}.txt"))).expect("create file");
     }
 
-    // 最初のバッチを受け取った瞬間にキャンセルをセットするシンク。
-    // ナビ切替でスキャン途中にトークンが立つ状況を模す。
+    // A sink that sets the cancel the moment it receives the first batch.
+    // It imitates the situation where the token is raised in the middle of a scan by a
+    // navigation switch.
     struct CancelOnFirstBatch {
         cancel: std::sync::Arc<AtomicBool>,
         received: usize,
@@ -96,14 +98,14 @@ fn test_list_directory_cancellation_stops_midscan() {
         matches!(res, Err(AppError::OperationCancelled)),
         "expected OperationCancelled, got {res:?}"
     );
-    // 全 600 件は届かず、次のバッチ境界（おおよそ 512 件付近）までで停止する。
+    // Not all 600 arrive; it stops by the next batch boundary (around 512 items).
     assert!(
         sink.received < 600,
         "scan should stop mid-way, received {}",
         sink.received
     );
 
-    // キャンセルなしなら全件 + ".." が VecSink に集まることも確認しておく。
+    // Also confirm that without a cancel, everything + ".." gathers in the VecSink.
     let mut all = VecSink::default();
     super::query::list_directory(temp_path, &mut all, None).expect("full scan");
     assert_eq!(all.items.len(), 601); // 600 files + ".."
@@ -116,7 +118,7 @@ fn test_create_dir() {
     let temp_path = temp_dir.path();
     let fs = LocalFileSystem::new();
 
-    // パスを明示的に指定して作成
+    // Create with the path specified explicitly
     let new_folder_path = temp_path.join("Custom Folder");
     fs.create_dir(temp_path, "Custom Folder", None)
         .expect("Failed to create directory");
@@ -124,25 +126,27 @@ fn test_create_dir() {
     assert!(new_folder_path.exists());
 }
 
-/// 同名が既にあるときは [`AppError::AlreadyExists`] を返し、**別名を勝手に作らない**（#1705）。
+/// When the same name already exists, it returns [`AppError::AlreadyExists`] and **does not
+/// create another name on its own** (#1705).
 ///
-/// 旧実装（`IFileOperation::NewItem`）は黙って `dup (2)` を作って `Ok` を返していた。この関数は
-/// 入力パスを返す契約（#958）なので戻り値と実体が食い違い、その `OperationRecord::Create` を
-/// Undo すると**既存の `dup` のほう**がごみ箱へ行く。ここで「作られた数」まで見るのは、
-/// 型だけ見ていると採番が復活しても気付けないため。
+/// The old implementation (`IFileOperation::NewItem`) silently created `dup (2)` and returned
+/// `Ok`. This function has the contract of returning the input path (#958), so the return value
+/// and the real item disagreed, and Undoing its `OperationRecord::Create` sent **the existing
+/// `dup`** to the Recycle Bin. The "number created" is checked here because looking only at the
+/// type would not notice if the numbering came back.
 #[test]
 fn create_dir_reports_a_collision_instead_of_renaming() {
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let fs = LocalFileSystem::new();
     fs.create_dir(temp_dir.path(), "dup", None)
-        .expect("1 回目は作れる");
+        .expect("the first one can be created");
 
     let err = fs
         .create_dir(temp_dir.path(), "dup", None)
-        .expect_err("2 回目は失敗すること");
+        .expect_err("the second one fails");
     assert!(
         matches!(&err, AppError::AlreadyExists(name) if name == "dup"),
-        "既存名の衝突は AlreadyExists で返る: {err:?}"
+        "a collision with an existing name is returned as AlreadyExists: {err:?}"
     );
 
     let dups: Vec<String> = std::fs::read_dir(temp_dir.path())
@@ -151,31 +155,33 @@ fn create_dir_reports_a_collision_instead_of_renaming() {
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .filter(|n| n.starts_with("dup"))
         .collect();
-    assert_eq!(dups, vec!["dup".to_string()], "別名を作っていないこと");
+    assert_eq!(dups, vec!["dup".to_string()], "no other name was created");
 }
 
-/// 名前が空なら**打っていない名前を出さずに**弾く（#1871）。
+/// An empty name is refused **without showing a name that was not typed** (#1871).
 ///
-/// 素通しすると `C:\a`.join("") が `C:\a\` になり、`file_name()` が親の名前 `a` へ化けて
-/// 「a は既に存在します」という**別項目の名前**のトーストが出る。名前が現れないことまで
-/// 見るのは、型（`InvalidPath`）だけでは化けた名前の再発に気付けないため。
+/// If let through, `C:\a`.join("") becomes `C:\a\` and `file_name()` turns into the parent's name
+/// `a`, producing a toast "a already exists" with **the name of a different item**. The test
+/// even checks that the name does not appear because the type (`InvalidPath`) alone would not
+/// notice a recurrence of the turned-into name.
 #[test]
 fn create_dir_with_an_empty_name_is_rejected_without_naming_the_parent() {
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let parent = temp_dir.path().join("a");
     let fs = LocalFileSystem::new();
-    fs.create_dir(temp_dir.path(), "a", None).expect("親を作る");
+    fs.create_dir(temp_dir.path(), "a", None)
+        .expect("create the parent");
 
     let err = fs
         .create_dir(&parent, "", None)
-        .expect_err("空の名前は失敗すること");
+        .expect_err("an empty name fails");
     assert!(
         matches!(err, AppError::InvalidPath(_)),
-        "InvalidPath で返ること: {err:?}"
+        "it is returned as InvalidPath: {err:?}"
     );
     assert!(
         !matches!(&err, AppError::AlreadyExists(name) if name == "a"),
-        "親の名前で衝突を報告しないこと: {err:?}"
+        "a collision must not be reported with the parent's name: {err:?}"
     );
 
     let children: Vec<String> = std::fs::read_dir(&parent)
@@ -183,7 +189,7 @@ fn create_dir_with_an_empty_name_is_rejected_without_naming_the_parent() {
         .filter_map(|e| e.ok())
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .collect();
-    assert!(children.is_empty(), "何も作られていないこと: {children:?}");
+    assert!(children.is_empty(), "nothing was created: {children:?}");
 }
 
 #[test]
@@ -193,7 +199,7 @@ fn test_create_dir_recursive() {
     let temp_path = temp_dir.path();
     let fs = LocalFileSystem::new();
 
-    // 再帰的にパスを指定して作成
+    // Create with the path specified recursively
     let new_folder_path = temp_path.join("a").join("b").join("c");
     fs.create_dir(&temp_path.join("a").join("b"), "c", None)
         .expect("Failed to create directory recursively");
@@ -210,8 +216,9 @@ fn test_create_dir_forward_slashes() {
     let temp_path = temp_dir.path();
     let fs = LocalFileSystem::new();
 
-    // スラッシュを含む名前を指定して作成（バリデーションで弾かれることを期待）。
-    // 名前をそのまま渡せるようになった後も、ローカルでは `/` が本物の区切りなので弾く（#1855）。
+    // Create with a name containing slashes (expected to be rejected by validation).
+    // Even after names became passable as they are, locally `/` is a real separator, so it is
+    // rejected (#1855).
     let result = fs.create_dir(temp_path, "x/y/z", None);
 
     assert!(result.is_err());
@@ -288,13 +295,17 @@ fn test_copy_items() {
     assert!(dest_dir.join("test_copy.txt").exists());
 }
 
-/// 集中複写 / 集中移動（#1479）の宛先名が**シェル転送まで効く**。
+/// The destination name of a flatten copy / flatten move (#1479) **takes effect all the way to the
+/// shell transfer**.
 ///
-/// `IFileOperation::CopyItem` / `MoveItem` の `pszCopyName` へ渡す形なので、実 FS で確かめる
-/// しかない——モックは「渡した」ことしか見ておらず、**渡した値をシェルが使うか**は別の主張。
+/// It is passed as `pszCopyName` of `IFileOperation::CopyItem` / `MoveItem`, so it can only be
+/// confirmed on a real FS — a mock sees only that it "passed" the value, and **whether the shell
+/// uses the passed value** is a separate claim.
 ///
-/// 別フォルダーの同名ファイル 2 件を 1 つの宛先へ運んでも衝突しないこと（本 Issue の目的）が
-/// ここで初めて実物として立つ。確認 UI は出ない（衝突しないので `ConflictResolver` を通らない）。
+/// That 2 files of the same name from different folders do not collide when carried to a single
+/// destination (the purpose of this Issue) is established here as a real thing for the first
+/// time. No confirmation UI appears (nothing collides, so it does not go through the
+/// `ConflictResolver`).
 #[test]
 fn copy_and_move_place_items_under_the_given_dest_name() {
     let _com = ComScope::new();
@@ -330,16 +341,20 @@ fn copy_and_move_place_items_under_the_given_dest_name() {
     assert_eq!(
         std::fs::read(dest_dir.join("a_x.txt")).expect("a_x.txt"),
         b"a",
-        "畳んだ名前で置かれ、中身は出所のもの"
+        "placed under the folded name, with the contents of the source"
     );
     assert_eq!(
         std::fs::read(dest_dir.join("b_x.txt")).expect("b_x.txt"),
         b"b",
-        "別フォルダーの同名ファイルが衝突せずに並ぶ"
+        "files of the same name from different folders sit side by side without colliding"
     );
-    assert!(!dest_dir.join("x.txt").exists(), "出所の名前では置かれない");
+    assert!(
+        !dest_dir.join("x.txt").exists(),
+        "not placed under the source's name"
+    );
 
-    // 移動も同じ。**コピーだけ直して移動を忘れる**のが対の動詞で最もありがちな落とし方。
+    // The move is the same. **Fixing only the copy and forgetting the move** is the most common
+    // way to drop one of a pair of verbs.
     let moved_dest = temp_path.join("moved");
     std::fs::create_dir(&moved_dest).expect("create moved");
     fs.move_items(
@@ -354,8 +369,11 @@ fn copy_and_move_place_items_under_the_given_dest_name() {
     )
     .expect("Failed to move items");
 
-    assert!(moved_dest.join("a_x.txt").exists(), "畳んだ名前で着地する");
-    assert!(!from_a.exists(), "出所は消えている");
+    assert!(
+        moved_dest.join("a_x.txt").exists(),
+        "lands under the folded name"
+    );
+    assert!(!from_a.exists(), "the source is gone");
 }
 
 #[test]
@@ -369,7 +387,7 @@ fn test_copy_items_to_nonexistent_dest() {
     File::create(&file_path).expect("Failed to create file");
 
     let dest_dir = temp_path.join("dest_new");
-    // 事前に dest_dir を作成しない
+    // Do not create dest_dir beforehand
 
     let fs = LocalFileSystem::new();
     let noop = NoopJobUiDelegate;
@@ -421,21 +439,24 @@ fn test_copy_items_to_nonexistent_dest_with_trailing_slash() {
     result.expect("Failed to copy items to nonexistent dest with trailing slash");
 }
 
-/// 転送元が既に消えていたら、**理由の分かるエラー**で返すこと（#1720）。
+/// If the source has already disappeared, it is returned as an **error whose reason is clear**
+/// (#1720).
 ///
-/// 名前の形では落とせない（普通の名前）ので、`SHCreateItemFromParsingName` の失敗として
-/// 実行時に集まる経路。1 件も queue できないまま `PerformOperations()` を呼ぶと
-/// `E_UNEXPECTED`（0x8000FFFF ＝「致命的なエラーです。」）になり、利用者には理由が伝わらない。
+/// It cannot be screened out by the shape of the name (an ordinary name), so this is the route
+/// that gathers at run time as a failure of `SHCreateItemFromParsingName`. Calling
+/// `PerformOperations()` without being able to queue even one item gives `E_UNEXPECTED`
+/// (0x8000FFFF = "Catastrophic failure"), and the reason does not reach the user.
 ///
-/// 一覧と実体がずれた選択（他のアプリが消した直後）で普通に起きる状況で、`ItemsNotTransferred`
-/// なら「その項目は転送されていない」と名指しで届く。
+/// This is a situation that happens normally with a selection where the listing and the real
+/// items have drifted apart (right after another app deleted them), and with
+/// `ItemsNotTransferred` it arrives by name as "that item was not transferred".
 #[test]
 fn test_copy_items_with_a_vanished_source_reports_it() {
     let _com = ComScope::new();
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let dest = temp_dir.path().join("dest");
     std::fs::create_dir(&dest).expect("dest");
-    let ghost = temp_dir.path().join("ghost.txt"); // 作らない
+    let ghost = temp_dir.path().join("ghost.txt"); // Not created
 
     let result = transfer::copy_items(
         std::slice::from_ref(&ghost),
@@ -447,7 +468,7 @@ fn test_copy_items_with_a_vanished_source_reports_it() {
     );
     assert!(
         matches!(result, Err(AppError::ItemsNotTransferred(ref names)) if names.contains("ghost.txt")),
-        "ItemsNotTransferred で名指しされること: {result:?}"
+        "it is named by ItemsNotTransferred: {result:?}"
     );
 }
 
@@ -485,7 +506,8 @@ fn test_move_items() {
 
 #[test]
 fn test_copy_items_tracked_reports_dest_without_overwrite() {
-    // 衝突なしのコピーでは実宛先を捕捉し overwrote=false を返す（#560）。
+    // A copy without a collision captures the actual destination and returns overwrote=false
+    // (#560).
     let _com = ComScope::new();
     let temp_dir = TempDir::new().expect("temp dir");
     let temp_path = temp_dir.path();
@@ -507,8 +529,9 @@ fn test_copy_items_tracked_reports_dest_without_overwrite() {
     .expect("tracked copy");
 
     assert_eq!(dests.len(), 1);
-    // 捕捉した実宛先はシェルの長形パス、期待値は tempfile の短縮名パスになり得るため、
-    // フルパス文字列ではなく file_name と実体の存在で検証する（CI ランナーの 8.3 名対策）。
+    // The captured actual destination is the shell's long-form path while the expected value can
+    // be tempfile's short-name path, so verify by file_name and the existence of the real item
+    // rather than by the full path string (a measure for the 8.3 names of the CI runner).
     assert_eq!(
         dests[0].dest.file_name().and_then(|n| n.to_str()),
         Some("tracked.txt")
@@ -518,15 +541,17 @@ fn test_copy_items_tracked_reports_dest_without_overwrite() {
     assert!(dest_dir.join("tracked.txt").exists());
 }
 
-// 上書き判定（事前存在ありの宛先へコピー）は既定では Win32 が OS の確認ダイアログを出し、
-// テストがブロックされるため、`preapproved = false` では行わない。判定ロジックは transfer.rs の
-// `build_outcomes` 純粋関数の単体テスト（build_outcomes_existing_dest_is_overwrite 等）で検証する。
+// The overwrite judgment (copying to a destination that already exists) by default makes Win32
+// show the OS confirmation dialog and blocks the test, so it is not done with
+// `preapproved = false`. The judgment logic is verified by the unit tests of the pure function
+// `build_outcomes` in transfer.rs (build_outcomes_existing_dest_is_overwrite etc.).
 
 #[test]
 fn copy_items_preapproved_overwrites_without_a_confirmation_dialog() {
-    // フォルダー同期（#940）は上書きを実行前に承認済みなので、OS の確認ダイアログを抑止する
-    // （`FOF_NOCONFIRMATION`）。抑止できていないとここでテストがブロックし、実アプリでは
-    // 「プレビューを承認したのに応答待ちで同期が止まる」状態になる。
+    // Folder sync (#940) has the overwrite approved before execution, so the OS confirmation
+    // dialog is suppressed (`FOF_NOCONFIRMATION`). If it is not suppressed, the test blocks
+    // here, and in the real app it becomes the state "the sync stops waiting for a response
+    // although the preview was approved".
     let _com = ComScope::new();
     let temp_dir = TempDir::new().expect("temp dir");
     let temp_path = temp_dir.path();
@@ -551,30 +576,39 @@ fn copy_items_preapproved_overwrites_without_a_confirmation_dialog() {
     assert_eq!(
         std::fs::read(dest_dir.join("dup.txt")).expect("read dest"),
         b"NEW",
-        "事前承認済みの上書きは確認を挟まず実行されるべき"
+        "a pre-approved overwrite should be executed without a confirmation"
     );
     assert_eq!(dests.len(), 1);
-    assert!(dests[0].overwrote, "上書きが起きたことを報告するべき");
+    assert!(
+        dests[0].overwrote,
+        "it should report that an overwrite happened"
+    );
 }
 
-/// 無人モードの 4 方針が、確認ダイアログを出さずに宛先へ与える結果（#1448）。
+/// The result that the 4 policies of unattended mode give the destination without showing a
+/// confirmation dialog (#1448).
 ///
-/// **ダイアログを出してしまうとこのテストはブロックする**ので、「確認を抑止できている」も
-/// 同時に測っている（`copy_items_preapproved_overwrites_without_a_confirmation_dialog` と
-/// 同じ構え）。宛先の中身まで見るのは、方針を取り違えたときに起きるのが「確認が出る」では
-/// なく「違う動作が黙って走る」ことだから——`FOF_NOCONFIRMATION` だけ立てて改名や日時比較の
-/// ビットを落としても、内容を見なければ全部「成功」で通ってしまう。
+/// **If a dialog is shown, this test blocks**, so it also measures at the same time that "the
+/// confirmation is suppressed" (the same stance as
+/// `copy_items_preapproved_overwrites_without_a_confirmation_dialog`). The contents of the
+/// destination are checked because what happens when a policy is mixed up is not "a
+/// confirmation appears" but "a different action runs silently" — even if only
+/// `FOF_NOCONFIRMATION` is set and the bits for rename or timestamp comparison are dropped,
+/// everything passes as "success" unless the contents are looked at.
 #[test]
 fn unattended_policies_land_their_own_result_without_a_dialog() {
     use crate::domain::job_ui::UnattendedPolicy;
 
     let _com = ComScope::new();
 
-    // 出所を宛先より**新しく**しておく（`KeepNewer` が上書き側へ倒れる向き）。
+    // Make the source **newer** than the destination (the direction in which `KeepNewer` falls
+    // to the overwrite side).
     //
-    // 更新日時は**明示的に**離す。書く順番に頼ると 2 つの書き込みが同じ日時になり
-    // （システムクロックの更新間隔は実測でおよそ 15.6ms）、`FOFX_KEEPNEWERFILE` が
-    // 「新しくない」と判定して既存を残す——方針の実装ではなく計測の作り方で落ちる。
+    // Separate the modification times **explicitly**. If we rely on the order of writing, the 2
+    // writes get the same timestamp (the system clock's update interval is about 15.6ms by
+    // measurement) and `FOFX_KEEPNEWERFILE` judges it "not newer" and leaves the existing one —
+    // it would fail because of how the measurement is made, not because of the policy's
+    // implementation.
     let fixture = |name: &str| {
         let temp_dir = TempDir::new().expect("temp dir");
         let source_dir = temp_dir.path().join("source");
@@ -602,7 +636,7 @@ fn unattended_policies_land_their_own_result_without_a_dialog() {
         (temp_dir, src, dest_dir)
     };
 
-    // 上書き: 宛先の中身が置き換わる。
+    // Overwrite: the contents of the destination are replaced.
     let (_tmp, src, dest_dir) = fixture("dup.txt");
     transfer::copy_items(
         std::slice::from_ref(&src),
@@ -616,10 +650,11 @@ fn unattended_policies_land_their_own_result_without_a_dialog() {
     assert_eq!(
         std::fs::read(dest_dir.join("dup.txt")).expect("read dest"),
         b"NEW",
-        "上書きを選んだのに宛先が古いまま"
+        "overwrite was chosen but the destination is still old"
     );
 
-    // スキップ: 宛先はそのまま、隣は増えない（改名で代用していないこと）。
+    // Skip: the destination stays as it is and nothing is added next to it (it is not
+    // substituted by a rename).
     let (_tmp, src, dest_dir) = fixture("dup.txt");
     transfer::copy_items(
         std::slice::from_ref(&src),
@@ -633,15 +668,15 @@ fn unattended_policies_land_their_own_result_without_a_dialog() {
     assert_eq!(
         std::fs::read(dest_dir.join("dup.txt")).expect("read dest"),
         b"OLD",
-        "スキップを選んだのに宛先が書き換わっている"
+        "skip was chosen but the destination was rewritten"
     );
     assert_eq!(
         std::fs::read_dir(&dest_dir).expect("read dir").count(),
         1,
-        "スキップを選んだのに別名の複製ができている"
+        "skip was chosen but a duplicate under another name was made"
     );
 
-    // 両方残す: 宛先はそのまま、別名の 2 件目ができる。
+    // Keep both: the destination stays as it is and a second item under another name is made.
     let (_tmp, src, dest_dir) = fixture("dup.txt");
     transfer::copy_items(
         std::slice::from_ref(&src),
@@ -655,15 +690,16 @@ fn unattended_policies_land_their_own_result_without_a_dialog() {
     assert_eq!(
         std::fs::read(dest_dir.join("dup.txt")).expect("read dest"),
         b"OLD",
-        "両方残すはずが既存を上書きしている"
+        "keep both was chosen but the existing one was overwritten"
     );
     assert_eq!(
         std::fs::read_dir(&dest_dir).expect("read dir").count(),
         2,
-        "両方残すはずが 1 件しかない"
+        "keep both was chosen but there is only 1 item"
     );
 
-    // 新しい方を残す: 出所のほうが新しいので置き換わる。**改名で 2 件にはならない**。
+    // Keep the newer: the source is newer, so it is replaced. **It does not become 2 items by
+    // renaming.**
     let (_tmp, src, dest_dir) = fixture("dup.txt");
     transfer::copy_items(
         std::slice::from_ref(&src),
@@ -677,21 +713,21 @@ fn unattended_policies_land_their_own_result_without_a_dialog() {
     assert_eq!(
         std::fs::read(dest_dir.join("dup.txt")).expect("read dest"),
         b"NEW",
-        "出所のほうが新しいのに残っていない"
+        "the source is newer but it did not remain"
     );
     assert_eq!(
         std::fs::read_dir(&dest_dir).expect("read dir").count(),
         1,
-        "新しい方を残すはずが別名の複製ができている"
+        "keep the newer was chosen but a duplicate under another name was made"
     );
 }
 
-/// 無人モードの上書きで**宛先**がロックされていると、取りこぼしの行が保持者を名指しする
-/// （#1348）。
+/// When the **destination** is locked in an unattended-mode overwrite, the row for the miss
+/// names the holder (#1348).
 ///
-/// `COPYENGINE_E_SHARING_VIOLATION_DEST` は Post イベントに `src` しか運んで来ないので、
-/// 保持者の照会先は `expected_dest` が組む想定宛先——ここでは自プロセス自身が保持者になる
-/// （`share_mode(0)` で開いたまま保持する）。
+/// `COPYENGINE_E_SHARING_VIOLATION_DEST` carries only `src` in the Post event, so the target to
+/// query for the holder is the expected destination that `expected_dest` builds — here the
+/// process itself is the holder (it keeps it open with `share_mode(0)`).
 #[test]
 fn unattended_copy_onto_a_locked_dest_names_the_holder() {
     use crate::domain::file_system::{FailureDetail, UnfinishedKind};
@@ -728,43 +764,43 @@ fn unattended_copy_onto_a_locked_dest_names_the_holder() {
     assert_eq!(
         outcome.unfinished.len(),
         1,
-        "ロックした宛先が取りこぼしとして残るはず: {:?}",
+        "the locked destination should remain as a miss: {:?}",
         outcome.unfinished
     );
     let item = &outcome.unfinished[0];
     assert_eq!(item.src, src);
     let UnfinishedKind::Failed { detail } = &item.kind else {
         panic!(
-            "ロックされた宛先は Failed として報告されるはず: {:?}",
+            "the locked destination should be reported as Failed: {:?}",
             item.kind
         );
     };
     let FailureDetail::Localized { key, args } = detail else {
-        panic!("使用中の詳細は Localized のはず: {detail:?}");
+        panic!("the in-use detail should be Localized: {detail:?}");
     };
     assert_eq!(*key, transfer::TRANSFER_REPORT_DETAIL_IN_USE_KEY);
     let apps = args
         .iter()
         .find(|(name, _)| *name == "apps")
         .map(|(_, value)| value.clone())
-        .expect("apps 引数があるはず");
+        .expect("there should be an apps argument");
     let expected_pid = format!("PID {}", std::process::id());
     match apps {
         crate::domain::error::ErrorDetail::Raw(text) => {
             assert!(
                 text.contains(&expected_pid),
-                "自プロセスが保持者として名指しされるはず: {text}"
+                "the own process should be named as the holder: {text}"
             );
         }
-        other => panic!("apps は Raw のはず: {other:?}"),
+        other => panic!("apps should be Raw: {other:?}"),
     }
 }
 
-/// 無人モードの移動で**転送元**がロックされていると、取りこぼしの行が保持者を名指しする
-/// （#1348）。
+/// When the **source** is locked in an unattended-mode move, the row for the miss names the
+/// holder (#1348).
 ///
-/// `COPYENGINE_E_SHARING_VIOLATION_SRC`（またはそれに相当する in-use コード）は `src` を
-/// そのまま照会する経路。
+/// `COPYENGINE_E_SHARING_VIOLATION_SRC` (or the equivalent in-use code) is the route that
+/// queries `src` as it is.
 #[test]
 fn unattended_move_of_a_locked_source_names_the_holder() {
     use crate::domain::file_system::{FailureDetail, UnfinishedKind};
@@ -798,44 +834,46 @@ fn unattended_move_of_a_locked_source_names_the_holder() {
     assert_eq!(
         outcome.unfinished.len(),
         1,
-        "ロックした転送元が取りこぼしとして残るはず: {:?}",
+        "the locked source should remain as a miss: {:?}",
         outcome.unfinished
     );
     let item = &outcome.unfinished[0];
     assert_eq!(item.src, src);
     let UnfinishedKind::Failed { detail } = &item.kind else {
         panic!(
-            "ロックされた転送元は Failed として報告されるはず: {:?}",
+            "the locked source should be reported as Failed: {:?}",
             item.kind
         );
     };
     let FailureDetail::Localized { key, args } = detail else {
-        panic!("実測した hr が使用中コードとして扱われなかった（Raw のまま届いた）: {detail:?}");
+        panic!("the measured hr was not treated as an in-use code (arrived as Raw): {detail:?}");
     };
     assert_eq!(*key, transfer::TRANSFER_REPORT_DETAIL_IN_USE_KEY);
     let apps = args
         .iter()
         .find(|(name, _)| *name == "apps")
         .map(|(_, value)| value.clone())
-        .expect("apps 引数があるはず");
+        .expect("there should be an apps argument");
     let expected_pid = format!("PID {}", std::process::id());
     match apps {
         crate::domain::error::ErrorDetail::Raw(text) => {
             assert!(
                 text.contains(&expected_pid),
-                "自プロセスが保持者として名指しされるはず: {text}"
+                "the own process should be named as the holder: {text}"
             );
         }
-        other => panic!("apps は Raw のはず: {other:?}"),
+        other => panic!("apps should be Raw: {other:?}"),
     }
-    assert!(src.exists(), "ロックされた転送元は残る");
+    assert!(src.exists(), "the locked source remains");
 }
 
-/// 「新しい方を残す」で**出所のほうが古ければ既存が残る**（#1448）。
+/// With "keep the newer", **the existing item remains when the source is older** (#1448).
 ///
-/// 上の順方向（出所が新しい）と対にして初めて `FOFX_KEEPNEWERFILE` が日時を見ていると言える
-/// ——順方向だけだと、`FOF_NOCONFIRMATION` で無条件に上書きしているものと区別が付かない。
-/// こちらが上書き側へ倒れると、古いバックアップを新しい実データの上に流し込む事故になる。
+/// Only paired with the forward direction above (the source is newer) can it be said that
+/// `FOFX_KEEPNEWERFILE` looks at the timestamps — with the forward direction alone it cannot be
+/// told apart from something that overwrites unconditionally with `FOF_NOCONFIRMATION`. If this
+/// falls to the overwrite side, it becomes an accident that pours an old backup over new real
+/// data.
 #[test]
 fn keep_newer_leaves_a_newer_destination_alone() {
     use crate::domain::job_ui::UnattendedPolicy;
@@ -879,28 +917,30 @@ fn keep_newer_leaves_a_newer_destination_alone() {
     assert_eq!(
         std::fs::read(&dest).expect("read dest"),
         b"NEW",
-        "宛先のほうが新しいのに上書きされている"
+        "the destination is newer but it was overwritten"
     );
     assert_eq!(
         std::fs::read_dir(&dest_dir).expect("read dir").count(),
         1,
-        "残すはずの側を別名で増やしている"
+        "the side that should remain was multiplied under another name"
     );
 }
 
-/// 既存フォルダーへ運ぶときの 4 方針（#1448）。**粒度がクロス FS 経路と揃っている**こと。
+/// The 4 policies when carrying into an existing folder (#1448). **The granularity matches the
+/// cross-FS route.**
 ///
-/// クロス FS のストリーミング経路は `create_dir` でフォルダーをマージし、衝突したファイル
-/// ごとに方針を適用する。ローカルだけがトップレベルのフォルダーごと落とすと、宛先に同名
-/// フォルダーが在るというだけで配下が 1 件も運ばれないまま成功で返り、**同じ設定・同じ操作が
-/// 宛先の種類で別物になる**。
+/// The cross-FS streaming route merges folders with `create_dir` and applies the policy per
+/// colliding file. If only the local one dropped whole top-level folders, then merely because a
+/// folder of the same name exists at the destination, nothing below it would be carried and it
+/// would return success, so **the same setting and the same operation would differ by the kind
+/// of destination**.
 #[test]
 fn unattended_policies_merge_into_an_existing_folder() {
     use crate::domain::job_ui::UnattendedPolicy;
 
     let _com = ComScope::new();
 
-    // `source/box/{dup.txt, fresh.txt}` と `dest/box/dup.txt` を作る。
+    // Create `source/box/{dup.txt, fresh.txt}` and `dest/box/dup.txt`.
     let fixture = || {
         let temp_dir = TempDir::new().expect("temp dir");
         let src_box = temp_dir.path().join("source").join("box");
@@ -914,7 +954,8 @@ fn unattended_policies_merge_into_an_existing_folder() {
         (temp_dir, src_box, dest_dir, dest_box)
     };
 
-    // スキップ: 衝突した `dup.txt` は宛先のまま、衝突していない `fresh.txt` は運ばれる。
+    // Skip: the colliding `dup.txt` stays as at the destination, and the non-colliding
+    // `fresh.txt` is carried.
     let (_tmp, src_box, dest_dir, dest_box) = fixture();
     transfer::copy_items(
         std::slice::from_ref(&src_box),
@@ -928,14 +969,14 @@ fn unattended_policies_merge_into_an_existing_folder() {
     assert_eq!(
         std::fs::read(dest_box.join("dup.txt")).expect("read dup"),
         b"OLD",
-        "衝突したファイルを上書きしている"
+        "the colliding file was overwritten"
     );
     assert!(
         dest_box.join("fresh.txt").exists(),
-        "衝突していないファイルまで落としている（フォルダーごとスキップしていないか）"
+        "even the non-colliding file was dropped (is the whole folder being skipped?)"
     );
 
-    // 上書き: マージして衝突ファイルを置き換える。
+    // Overwrite: merge and replace the colliding file.
     let (_tmp, src_box, dest_dir, dest_box) = fixture();
     transfer::copy_items(
         std::slice::from_ref(&src_box),
@@ -953,16 +994,19 @@ fn unattended_policies_merge_into_an_existing_folder() {
     assert!(dest_box.join("fresh.txt").exists());
 }
 
-/// 「両方残す」も既存フォルダーへマージし、**改名されるのはファイルだけ**（#1448）。
+/// "Keep both" also merges into the existing folder, and **only files are renamed** (#1448).
 ///
-/// `FOF_RENAMEONCOLLISION` は素で渡すと**フォルダーを丸ごと別名で作り、既存には 1 件も
-/// 足さない**（実機実測で発覚。`box` が在ると `box - コピー` ができて `box\fresh.txt` は
-/// 作られない）。`expand_colliding_folders` が衝突したフォルダーを開いて葉をシェルへ渡す
-/// ことで、他の方針と同じマージ粒度へ揃えている。
+/// Passed as it is, `FOF_RENAMEONCOLLISION` **creates the whole folder under another name and
+/// adds not one item to the existing one** (found by in-app measurement: when `box` exists,
+/// `box - コピー` is made and `box\fresh.txt` is not created). `expand_colliding_folders` opens
+/// the colliding folder and passes the leaves to the shell, aligning it to the same merge
+/// granularity as the other policies.
 ///
-/// **別名の綴りは照合しない。** OS とロケールが決めるもので、日本語 Windows の実測は
-/// `dup - コピー.txt`、同じ環境の OS 確認ダイアログが名乗る綴りは `dup (2).txt` と、
-/// 両者すら一致しなかった。見るのは「既存はそのまま」「マージされた」「1 件増えた」の 3 点。
+/// **The spelling of the other name is not checked.** The OS and the locale decide it; the
+/// measurement on Japanese Windows was `dup - コピー.txt`, and the spelling the OS confirmation
+/// dialog of the same environment gives is `dup (2).txt` — even those two did not match. What
+/// is checked is 3 points: "the existing one is as it was", "it was merged" and "one item was
+/// added".
 #[test]
 fn keep_both_merges_and_renames_only_the_colliding_file() {
     use crate::domain::job_ui::UnattendedPolicy;
@@ -991,32 +1035,36 @@ fn keep_both_merges_and_renames_only_the_colliding_file() {
     assert_eq!(
         std::fs::read(dest_box.join("dup.txt")).expect("read dup"),
         b"OLD",
-        "既存を上書きしている"
+        "the existing one was overwritten"
     );
     assert!(
         dest_box.join("fresh.txt").exists(),
-        "既存フォルダーへマージしていない（フォルダーごと別名にしていないか）"
+        "it did not merge into the existing folder (is the whole folder renamed?)"
     );
     let folders = std::fs::read_dir(&dest_dir)
         .expect("read dest")
         .filter_map(|e| e.ok())
         .filter(|e| e.path().is_dir())
         .count();
-    assert_eq!(folders, 1, "フォルダーを別名で増やしている");
-    // 衝突した `dup.txt` のぶんだけ増える（既存 1 + 改名 1 + 新規 1）。
+    assert_eq!(folders, 1, "the folder was multiplied under another name");
+    // It grows by the amount of the colliding `dup.txt` (existing 1 + renamed 1 + new 1).
     let files = std::fs::read_dir(&dest_box)
         .expect("read dest box")
         .filter_map(|e| e.ok())
         .filter(|e| e.path().is_file())
         .count();
-    assert_eq!(files, 3, "衝突したファイルが別名で残っていない");
+    assert_eq!(
+        files, 3,
+        "the colliding file did not remain under another name"
+    );
 }
 
-/// 「新しい方を残す」は**マージする**（#1448。上と対にして粒度の違いを固定する）。
+/// "Keep the newer" **merges** (#1448; paired with the above to pin the difference in
+/// granularity).
 ///
-/// `FOFX_KEEPNEWERFILE` は改名ではなく日時比較なので、既存フォルダーへ配下を混ぜたうえで
-/// ファイルごとに新しい側を残す。ここが `FOF_RENAMEONCOLLISION` と同じ挙動なら、方針の
-/// 写像が 1 つに畳まれている。
+/// `FOFX_KEEPNEWERFILE` compares timestamps instead of renaming, so it mixes what is below into
+/// the existing folder and keeps the newer side per file. If this behaves the same as
+/// `FOF_RENAMEONCOLLISION`, the mapping of the policies has been folded into one.
 #[test]
 fn keep_newer_merges_into_a_colliding_folder() {
     use crate::domain::job_ui::UnattendedPolicy;
@@ -1033,7 +1081,8 @@ fn keep_newer_merges_into_a_colliding_folder() {
     std::fs::write(&dest_dup, b"OLD").expect("write dest dup");
     std::fs::write(&src_dup, b"NEW").expect("write src dup");
     std::fs::write(src_box.join("fresh.txt"), b"NEW").expect("write src fresh");
-    // 日時は明示的に離す（書く順に頼ると同じ日時になりうる。同ファイルの他のテスト参照）。
+    // Separate the timestamps explicitly (relying on the order of writing can give the same
+    // timestamp; see the other tests in the same file).
     let day = std::time::Duration::from_secs(24 * 60 * 60);
     let now = std::time::SystemTime::now();
     std::fs::File::options()
@@ -1062,25 +1111,25 @@ fn keep_newer_merges_into_a_colliding_folder() {
     assert_eq!(
         std::fs::read(&dest_dup).expect("read dup"),
         b"NEW",
-        "出所のほうが新しいのに残っていない"
+        "the source is newer but it did not remain"
     );
     assert!(
         dest_box.join("fresh.txt").exists(),
-        "既存フォルダーへマージしていない"
+        "it did not merge into the existing folder"
     );
     let folders = std::fs::read_dir(&dest_dir)
         .expect("read dest")
         .filter_map(|e| e.ok())
         .filter(|e| e.path().is_dir())
         .count();
-    assert_eq!(folders, 1, "フォルダーを別名で増やしている");
+    assert_eq!(folders, 1, "the folder was multiplied under another name");
 }
 
-/// 移動でも同じ方針が効く（#1448）。フラグ写像は copy と共有だが、`move_items` の経路が
-/// 方針を渡していなければここで落ちる。
+/// The same policy takes effect for a move too (#1448). The flag mapping is shared with copy,
+/// but if the `move_items` route does not pass the policy, this fails.
 ///
-/// **スキップした項目が出所に残る**ことも見る——移動は「運んで消す」なので、運ばなかった
-/// ものが消えていたらそれは消失である。
+/// It also checks that **a skipped item remains at the source** — a move is "carry and delete",
+/// so if something that was not carried has been deleted, that is a loss.
 #[test]
 fn unattended_skip_keeps_the_source_of_what_it_did_not_move() {
     use crate::domain::job_ui::UnattendedPolicy;
@@ -1106,23 +1155,31 @@ fn unattended_skip_keeps_the_source_of_what_it_did_not_move() {
         None,
         transfer::ConflictHandling::unattended(UnattendedPolicy::Skip),
     )
-    .expect("スキップした項目は取りこぼしとして報告しない");
+    .expect("a skipped item is not reported as a miss");
 
-    assert!(hit.exists(), "運ばなかった項目を出所から消している");
+    assert!(
+        hit.exists(),
+        "an item that was not carried was deleted from the source"
+    );
     assert_eq!(
         std::fs::read(dest_dir.join("hit.txt")).expect("read dest"),
         b"OLD"
     );
-    assert!(!fresh.exists(), "運んだ項目が出所に残っている");
+    assert!(
+        !fresh.exists(),
+        "an item that was carried remains at the source"
+    );
     assert!(dest_dir.join("fresh.txt").exists());
 }
 
-/// **別名で運んだフォルダーの配下の行は、別名の下を指す**（#2246）。
+/// **Rows under a folder carried under another name point under that other name** (#2246).
 ///
-/// 別名でコピー（#1473）はフォルダーにも効く。宛先に既に在る別名の器 `dest\renamed` へ
-/// 無人モードのスキップでマージし、その中で衝突した `hit.txt` を外すと、一覧に 1 行残る。その行の
-/// `rel_dir` が実名 `box` から始まると、再試行は別名で作った `dest\renamed\` ではなく
-/// 存在しない `dest\box\` を作ってそこへ落ちる。
+/// Copy under another name (#1473) takes effect for folders too. If it is merged by an
+/// unattended-mode skip into the container `dest\renamed`, which already exists at the
+/// destination under another name, and the colliding `hit.txt` inside it is left out, 1 row
+/// remains in the listing. If that row's `rel_dir` starts from the real name `box`, the retry
+/// creates a nonexistent `dest\box\` and drops it there, instead of `dest\renamed\` made under
+/// the other name.
 #[test]
 fn renamed_folder_skip_rows_are_placed_under_the_dest_name() {
     use crate::domain::job_ui::UnattendedPolicy;
@@ -1149,11 +1206,15 @@ fn renamed_folder_skip_rows_are_placed_under_the_dest_name() {
         transfer::ConflictHandling::unattended(UnattendedPolicy::Skip),
         false,
     );
-    result.expect("スキップした項目は取りこぼしとして報告しない");
+    result.expect("a skipped item is not reported as a miss");
 
-    // 前提: 別名の器へマージされ、実名の器は作られていない。
+    // Precondition: it was merged into the container under the other name, and the container
+    // under the real name was not created.
     assert!(dest_renamed.join("fresh.txt").exists());
-    assert!(!dest_dir.join("box").exists(), "実名の器を作っている");
+    assert!(
+        !dest_dir.join("box").exists(),
+        "the container under the real name was created"
+    );
 
     let row = outcome
         .unfinished
@@ -1161,23 +1222,26 @@ fn renamed_folder_skip_rows_are_placed_under_the_dest_name() {
         .find(|u| u.name == "hit.txt")
         .unwrap_or_else(|| {
             panic!(
-                "スキップした hit.txt が一覧に無い: {:?}",
+                "the skipped hit.txt is not in the listing: {:?}",
                 outcome.unfinished
             )
         });
-    assert_eq!(row.top_src, src_box, "owner は投入したフォルダー");
+    assert_eq!(row.top_src, src_box, "the owner is the submitted folder");
     assert_eq!(
         row.rel_dir,
         vec!["renamed".to_string()],
-        "置き場所の先頭は器が宛先で名乗る名前"
+        "the head of the placement is the name the container goes by at the destination"
     );
 }
 
-/// **シェルが実際に書いた `(出所, 実宛先)` が、配下を含めて `verify_pairs` に載る**（#1387）。
+/// **The `(source, actual destination)` pairs the shell really wrote, including those below,
+/// are listed in `verify_pairs`** (#1387).
 ///
-/// ファイル 1 件と、配下に 2 件を持つフォルダーをコピーし、3 ファイルの対が実宛先つきで
-/// 揃うことを見る。捕捉を `None`/空にする変異、配下を落とす変異（トップレベルだけ積む）で落ちる。
-/// フォルダー自身の対も入りうる（絞り込みは検証側）ので、数でなく「含む」で見る。
+/// Copies 1 file and a folder holding 2 items below it, and checks that the pairs for the 3
+/// files line up with their actual destinations. It fails with a mutation that makes the capture
+/// `None`/empty and with one that drops what is below (queues only the top level). The folder's
+/// own pair may also be included (the narrowing is on the verification side), so it is checked
+/// by "contains" rather than by count.
 #[test]
 fn copy_items_partial_reports_every_written_file_in_verify_pairs() {
     let _com = ComScope::new();
@@ -1204,11 +1268,11 @@ fn copy_items_partial_reports_every_written_file_in_verify_pairs() {
         transfer::ConflictHandling::unattended(crate::domain::job_ui::UnattendedPolicy::Skip),
         true,
     );
-    result.expect("コピーは成功するはず");
+    result.expect("the copy should succeed");
 
     let pairs = outcome
         .verify_pairs
-        .expect("ローカル転送は着地を名指せるので Some");
+        .expect("a local transfer can name the landing, so Some");
     let lower = |p: &Path| p.to_string_lossy().to_lowercase();
     for (src, dest) in [
         (&solo, dest_dir.join("solo.txt")),
@@ -1219,25 +1283,29 @@ fn copy_items_partial_reports_every_written_file_in_verify_pairs() {
             pairs
                 .iter()
                 .any(|p| lower(&p.src) == lower(src) && lower(&p.dest) == lower(&dest)),
-            "({}, {}) が verify_pairs に無い: {pairs:?}",
+            "({}, {}) is not in verify_pairs: {pairs:?}",
             src.display(),
             dest.display()
         );
-        assert!(dest.exists(), "前提: 実際に書かれている");
+        assert!(dest.exists(), "precondition: it was actually written");
     }
-    // 配下の対は、一覧の再試行が元の階層へ戻せる材料を持つ（未完了の行と同じ帰属）。
-    // `from_paths` で組むと `top_src` が自分・`rel_dir` が空になり、再試行が宛先の直下へ置き直す。
+    // A pair below carries the material by which the listing's retry can put it back into the
+    // original hierarchy (the same attribution as an unfinished row). If built with
+    // `from_paths`, `top_src` becomes itself and `rel_dir` is empty, and the retry places it
+    // again directly under the destination.
     let inner = pairs
         .iter()
         .find(|p| lower(&p.src) == lower(&a))
-        .expect("配下の a.txt");
+        .expect("a.txt below");
     assert_eq!(lower(&inner.top_src), lower(&folder));
     assert_eq!(inner.rel_dir, vec!["box".to_string()]);
     assert_eq!(inner.name, "a.txt");
 }
 
-/// 検証を要求しないコピーは、着地の対を組まない（`None`）。旗を無視して常に組む変異で落ちる
-/// ——検証しない転送に、捕捉した全件の帰属計算（NAS では `match_key` の往復）を払わせてしまう。
+/// A copy that does not request verification does not build the landing pairs (`None`). It fails
+/// with a mutation that ignores the flag and always builds them — that would make a transfer
+/// that does no verification pay for the attribution computation of everything captured (on a
+/// NAS, the round trips of `match_key`).
 #[test]
 fn copy_items_partial_without_verify_builds_no_pairs() {
     let _com = ComScope::new();
@@ -1259,23 +1327,26 @@ fn copy_items_partial_without_verify_builds_no_pairs() {
         transfer::ConflictHandling::unattended(crate::domain::job_ui::UnattendedPolicy::Skip),
         false,
     );
-    result.expect("コピーは成功するはず");
+    result.expect("the copy should succeed");
 
     assert!(
         dest_dir.join("solo.txt").exists(),
-        "前提: 実際に書かれている"
+        "precondition: it was actually written"
     );
     assert!(outcome.verify_pairs.is_none());
 }
 
-/// 「両方残す」で**シェルが器ごと別名で作った**フォルダーを運び、配下の 1 件を失敗させる
-/// （#2257）。`prepare` が衝突の形（宛先側の既存物・出所の作り）を決める。
+/// Carries a folder that **the shell made under another name, container and all**, with "keep
+/// both", and makes 1 item below it fail (#2257). `prepare` decides the shape of the collision
+/// (what already exists on the destination side, how the source is made).
 ///
-/// `spell` は投入する出所の表記（実体は同じ `box`）。シェルが報告する表記と違う綴りで
-/// 渡しても owner が引けることを見るのに使う。
+/// `spell` is the spelling of the source to submit (the real item is the same `box`). It is used
+/// to check that the owner can be looked up even when passed in a spelling different from the
+/// one the shell reports.
 ///
-/// 返すのは `(宛先フォルダー, 実宛先の名前, 失敗行の rel_dir)`。改名の綴りは OS とロケールが
-/// 決めるので、実宛先の名前は `dests`（捕捉）から採って比べる。
+/// It returns `(destination folder, name of the actual destination, rel_dir of the failed
+/// row)`. The spelling of the rename is decided by the OS and the locale, so the name of the
+/// actual destination is taken from `dests` (the capture) and compared.
 fn keep_both_renamed_box_with_a_failed_descendant(
     spell: impl FnOnce(&Path) -> PathBuf,
     prepare: impl FnOnce(&Path, &Path, &Path),
@@ -1294,7 +1365,7 @@ fn keep_both_renamed_box_with_a_failed_descendant(
     std::fs::write(content.join("ok.txt"), b"x").expect("write ok");
     std::fs::write(content.join("inner").join("locked.txt"), b"x").expect("write locked");
     prepare(&content, &src_box, &dest_dir);
-    // 共有を一切許さない handle を開いたままにする＝シェルは読めずに失敗する。
+    // Keep open a handle that allows no sharing at all = the shell cannot read and fails.
     let _hold = std::fs::OpenOptions::new()
         .read(true)
         .share_mode(0)
@@ -1312,39 +1383,47 @@ fn keep_both_renamed_box_with_a_failed_descendant(
         transfer::ConflictHandling::unattended(UnattendedPolicy::KeepBoth),
         false,
     );
-    assert!(result.is_err(), "前提: ロックした 1 件が失敗として返る");
+    assert!(
+        result.is_err(),
+        "precondition: the one locked item is returned as a failure"
+    );
 
-    // 前提: シェルが器を別名で作った（捕捉した実宛先が要求した `box` でない）。
+    // Precondition: the shell made the container under another name (the captured actual
+    // destination is not the requested `box`).
     let placed = outcome
         .dests
         .iter()
         .find(|d| d.src == submitted)
-        .unwrap_or_else(|| panic!("器の実宛先を捕捉していない: {:?}", outcome.dests));
+        .unwrap_or_else(|| panic!("container's actual dest not captured: {:?}", outcome.dests));
     let placed_name = placed
         .dest
         .file_name()
-        .expect("実宛先の名前")
+        .expect("name of the actual destination")
         .to_string_lossy()
         .into_owned();
-    assert_ne!(placed_name, "box", "前提: シェルが器を別名で作っていない");
+    assert_ne!(
+        placed_name, "box",
+        "precondition: the shell did not make the container under another name"
+    );
     assert!(
         dest_dir.join(&placed_name).join("ok.txt").exists(),
-        "前提: 運べた側は別名の器の中にある"
+        "precondition: the side that could be carried is inside the container under the other name"
     );
 
     let row = outcome
         .unfinished
         .iter()
         .find(|u| u.name == "locked.txt")
-        .unwrap_or_else(|| panic!("失敗した locked.txt が一覧に無い: {:?}", outcome.unfinished));
-    assert_eq!(row.top_src, submitted, "owner は投入したフォルダー");
+        .unwrap_or_else(|| panic!("locked.txt (failed) not in list: {:?}", outcome.unfinished));
+    assert_eq!(row.top_src, submitted, "the owner is the submitted folder");
     let rel_dir = row.rel_dir.clone();
     (temp_dir, dest_dir, placed_name, rel_dir)
 }
 
-/// **出所フォルダー × 宛先ファイル**の衝突（#2257）。両側がフォルダーでないので
-/// `expand_colliding_folders` は降りず、シェルが器を別名で作る。行が `box` から始まると、
-/// 再試行は宛先の**ファイル** `box` の下を掘ろうとして失敗する。
+/// A collision of **source folder × destination file** (#2257). Both sides are not folders, so
+/// `expand_colliding_folders` does not descend, and the shell makes the container under another
+/// name. If the row starts from `box`, the retry tries to dig under the destination's **file**
+/// `box` and fails.
 #[test]
 fn keep_both_rows_under_a_folder_renamed_past_a_file_use_the_real_name() {
     let (_tmp, dest_dir, placed_name, rel_dir) = keep_both_renamed_box_with_a_failed_descendant(
@@ -1358,14 +1437,15 @@ fn keep_both_rows_under_a_folder_renamed_past_a_file_use_the_real_name() {
     assert!(dest_dir.join(&placed_name).join("inner").is_dir());
 }
 
-/// 上と同じ形を、**出所を実体と違う大文字小文字で渡して**運ぶ（PR#2259 のレビュー）。
-/// シェルが報告する失敗行は実際の綴り（`...\source\box\inner\locked.txt`）で届くので、
-/// 投入した `...\SOURCE\BOX` との文字どおりの包含では owner が見つからない。`match_key` で
-/// 引けないと `top_src` が投入した項目と食い違い、再試行がこの行を捨てる。
+/// Carries the same shape as above, **passing the source with letter case different from the
+/// real item** (the review of PR#2259). The failure row the shell reports arrives in the actual
+/// spelling (`...\source\box\inner\locked.txt`), so the owner cannot be found by a literal
+/// containment check against the submitted `...\SOURCE\BOX`. If it cannot be looked up through
+/// `match_key`, `top_src` disagrees with the submitted item and the retry discards this row.
 #[test]
 fn keep_both_rows_find_their_owner_when_the_source_is_spelled_differently() {
     let (_tmp, _dest_dir, placed_name, rel_dir) = keep_both_renamed_box_with_a_failed_descendant(
-        // `<temp>\source\box` → `<temp>\SOURCE\BOX`（実体は同じ）。
+        // `<temp>\source\box` → `<temp>\SOURCE\BOX` (the real item is the same).
         |src_box| {
             src_box
                 .parent()
@@ -1381,9 +1461,10 @@ fn keep_both_rows_find_their_owner_when_the_source_is_spelled_differently() {
     assert_eq!(rel_dir, vec![placed_name, "inner".to_string()]);
 }
 
-/// **出所がジャンクション × 宛先に同名フォルダー**の衝突（#2257）。reparse point には
-/// 降りない（#1516）のでマージされず、シェルが器を別名で作って中身を写す。行が `box` から
-/// 始まると、再試行は**利用者の既存 `dest\box\` へ黙って混ざる**——いちばん害の大きい形。
+/// A collision of **source junction × a folder of the same name at the destination** (#2257).
+/// A reparse point is not descended into (#1516), so it is not merged, and the shell makes the
+/// container under another name and copies the contents over. If the row starts from `box`, the
+/// retry **silently mixes into the user's existing `dest\box\`** — the most harmful shape.
 #[test]
 fn keep_both_rows_under_a_renamed_junction_do_not_point_into_the_existing_folder() {
     let (_tmp, dest_dir, placed_name, rel_dir) = keep_both_renamed_box_with_a_failed_descendant(
@@ -1397,15 +1478,16 @@ fn keep_both_rows_under_a_renamed_junction_do_not_point_into_the_existing_folder
     assert_eq!(rel_dir, vec![placed_name.clone(), "inner".to_string()]);
     assert!(
         !dest_dir.join("box").join("inner").exists(),
-        "前提: 既存の box には何も足していない"
+        "precondition: nothing was added to the existing box"
     );
 }
 
-/// 既存フォルダーへ**移動**したとき、空になった出所フォルダーが残らない（PR#1909 の P2）。
+/// When **moving** into an existing folder, no empty source folder is left (P2 of PR#1909).
 ///
-/// マージのために降りたフォルダーは子だけが `MoveItem` に積まれ、フォルダー自身は移動され
-/// ない。始末しないと全部運び終えても空の殻が出所に残り、利用者からは**移動したのにコピー
-/// されただけ**に見える。
+/// For a folder descended into for the merge, only the children are queued into `MoveItem`, and
+/// the folder itself is not moved. If it is not cleaned up, an empty shell remains at the source
+/// even after everything is carried, and to the user it looks like **it was only copied although
+/// it was moved**.
 #[test]
 fn moving_into_an_existing_folder_leaves_no_empty_source() {
     use crate::domain::job_ui::UnattendedPolicy;
@@ -1417,7 +1499,8 @@ fn moving_into_an_existing_folder_leaves_no_empty_source() {
     let dest_box = dest_dir.join("box");
     std::fs::create_dir_all(&src_box).expect("source box");
     std::fs::create_dir_all(&dest_box).expect("dest box");
-    // 衝突が 1 件も無いので、降りた先の子は全部運ばれて出所は空になる。
+    // There is no collision at all, so all the children below are carried and the source becomes
+    // empty.
     std::fs::write(src_box.join("fresh.txt"), b"NEW").expect("write src fresh");
     std::fs::write(dest_box.join("other.txt"), b"OLD").expect("write dest other");
 
@@ -1431,22 +1514,25 @@ fn moving_into_an_existing_folder_leaves_no_empty_source() {
     )
     .expect("move");
 
-    assert!(dest_box.join("fresh.txt").exists(), "子が運ばれていない");
+    assert!(
+        dest_box.join("fresh.txt").exists(),
+        "the child was not carried"
+    );
     assert!(
         dest_box.join("other.txt").exists(),
-        "宛先に元からあったものを消している"
+        "something that was originally at the destination was deleted"
     );
     assert!(
         !src_box.exists(),
-        "空になった出所フォルダーが残っている（移動がコピー相当に見える）"
+        "the emptied source folder remains (the move looks like a copy)"
     );
 }
 
-/// **スキップした子が残っている出所フォルダーは消さない**（PR#1909 の P2）。
+/// **A source folder that still holds a skipped child is not deleted** (P2 of PR#1909).
 ///
-/// ここを `remove_dir_all` などで畳むと、利用者が「運ばない」と決めたファイルごと消える。
-/// `remove_dir` は空でなければ失敗するので、判定を足さずにこの不変条件が成立する——
-/// **その成立を測る**のがこのテスト。
+/// If this were wrapped up with `remove_dir_all` or the like, the file the user decided "not to
+/// carry" would be deleted along with it. `remove_dir` fails unless the folder is empty, so this
+/// invariant holds without adding a check — this test **measures that it holds**.
 #[test]
 fn moving_keeps_a_source_folder_that_still_holds_a_skipped_child() {
     use crate::domain::job_ui::UnattendedPolicy;
@@ -1474,7 +1560,7 @@ fn moving_keeps_a_source_folder_that_still_holds_a_skipped_child() {
 
     assert!(
         src_box.join("dup.txt").exists(),
-        "スキップした子を消している"
+        "the skipped child was deleted"
     );
     assert_eq!(
         std::fs::read(src_box.join("dup.txt")).expect("read skipped"),
@@ -1482,21 +1568,22 @@ fn moving_keeps_a_source_folder_that_still_holds_a_skipped_child() {
     );
     assert!(
         !src_box.join("fresh.txt").exists(),
-        "運んだ子が出所に残っている"
+        "the child that was carried remains at the source"
     );
     assert!(dest_box.join("fresh.txt").exists());
     assert_eq!(
         std::fs::read(dest_box.join("dup.txt")).expect("read dest dup"),
         b"OLD",
-        "衝突した宛先を上書きしている"
+        "the colliding destination was overwritten"
     );
 }
 
-/// スキップは**衝突する項目だけ**を落とす（#1448）。
+/// Skip drops **only the colliding item** (#1448).
 ///
-/// 衝突していない項目まで落ちると、無人モードの一括コピーが「成功したのに何も運ばれない」に
-/// なる。落とした項目を取りこぼし（`ItemsNotTransferred` #1720）として報せないことも同時に
-/// 見る——利用者が選んだとおりに転送しなかったのであって、失敗ではない。
+/// If even non-colliding items were dropped, an unattended-mode bulk copy would become
+/// "succeeded but nothing was carried". It also checks at the same time that the dropped items
+/// are not reported as misses (`ItemsNotTransferred` #1720) — the transfer simply did not happen
+/// as the user chose, which is not a failure.
 #[test]
 fn unattended_skip_drops_only_the_colliding_item() {
     use crate::domain::job_ui::UnattendedPolicy;
@@ -1522,26 +1609,31 @@ fn unattended_skip_drops_only_the_colliding_item() {
         None,
         transfer::ConflictHandling::unattended(UnattendedPolicy::Skip),
     )
-    .expect("スキップした項目は取りこぼしとして報告しない");
+    .expect("a skipped item is not reported as a miss");
 
     assert_eq!(
         std::fs::read(dest_dir.join("hit.txt")).expect("read hit"),
         b"OLD",
-        "衝突した項目は運ばない"
+        "the colliding item is not carried"
     );
     assert!(
         dest_dir.join("fresh.txt").exists(),
-        "衝突していない項目は運ぶ"
+        "the non-colliding item is carried"
     );
-    assert_eq!(dests.len(), 1, "実績に載るのは実際に運んだ 1 件だけ");
+    assert_eq!(
+        dests.len(),
+        1,
+        "only the 1 item actually carried is in the results"
+    );
 }
 
-/// ローカル転送（`IFileOperation`）が転送速度・残り時間の材料になる実バイト進捗を
-/// 通知することを確かめる（#904）。
+/// Confirms that a local transfer (`IFileOperation`) notifies real byte progress, which is the
+/// material for the transfer speed and the remaining time (#904).
 ///
-/// `IFileOperation` 自身はバイト数を教えず `UpdateProgress` の作業単位しかくれないので、
-/// 通知側が「トップレベルの実サイズ合計 × 進捗比率」へ写している。これが壊れると
-/// 進捗ダイアログのバイトバーと速度表示が同時に無言で死ぬ。
+/// `IFileOperation` itself does not tell the byte count and gives only the work units of
+/// `UpdateProgress`, so the notifying side maps them to "the sum of the real sizes of the top
+/// level × the progress ratio". If this breaks, the byte bar and the speed display of the
+/// progress dialog silently die at the same time.
 #[test]
 fn copy_items_reports_real_byte_progress_for_plain_files() {
     use crate::domain::file_system::{ByteProgressScope, ProgressInfo};
@@ -1554,7 +1646,8 @@ fn copy_items_reports_real_byte_progress_for_plain_files() {
     std::fs::create_dir(&source_dir).expect("source dir");
     std::fs::create_dir(&dest_dir).expect("dest dir");
 
-    // 32 KiB（作業単位の粒度）を上回る大きさにして、完了以外の中間通知も出させる。
+    // Make them larger than 32 KiB (the granularity of the work unit) so that intermediate
+    // notifications other than completion are also produced.
     let sizes = [4 * 1024 * 1024usize, 2 * 1024 * 1024];
     let srcs: Vec<PathBuf> = sizes
         .iter()
@@ -1576,9 +1669,11 @@ fn copy_items_reports_real_byte_progress_for_plain_files() {
     };
     let logged: &(dyn Fn(ProgressInfo) + Send + Sync) = &cb;
 
-    // 総量の算出は平坦な転送でも別スレッドなので（#1234。トップレベルの stat すら
-    // 転送開始の手前に置かない）、量で競争に勝たせるのではなく確定を待ってから転送する
-    // （#2312: 負荷下では走査スレッドの起動がコピー全体より遅れ、全通知が `Calculating` になった）。
+    // The total is computed on another thread even for a flat transfer (#1234; even the
+    // top-level stat is not placed before the start of the transfer), so instead of letting the
+    // amount win the race, wait for the settling and then transfer (#2312: under load, the start
+    // of the scan thread lagged behind the whole copy and every notification became
+    // `Calculating`).
     let settled = total_bytes::settle_scans_before_transfer();
     transfer::copy_items(
         &srcs,
@@ -1590,46 +1685,58 @@ fn copy_items_reports_real_byte_progress_for_plain_files() {
     )
     .expect("copy");
 
-    // 縫い目が効かないと（`ScanGuard::start` が別スレッドへ移った等）競争へ戻るが、無負荷では
-    // 走査が勝つので下の表明は緑のまま。待った回数で直接押さえる。
-    assert_eq!(settled.waited(), 1, "走査の確定を待たずに転送している");
+    // If the seam does not take effect (for example `ScanGuard::start` moved to another thread),
+    // it goes back to a race, but with no load the scan wins, so the assertions below stay green.
+    // Pin it directly by the number of waits.
+    assert_eq!(
+        settled.waited(),
+        1,
+        "transferred without waiting for the scan to settle"
+    );
     let rows = seen.lock().unwrap().clone();
     assert!(
         rows.iter().all(|r| r.2 != ByteProgressScope::Calculating),
-        "走査の確定を待たずに転送している: {rows:?}"
+        "transferred without waiting for the scan to settle: {rows:?}"
     );
     let with_bytes: Vec<_> = rows.iter().filter(|r| r.0 > 0).collect();
     assert!(
         !with_bytes.is_empty(),
-        "バイト進捗がまったく通知されていない: {rows:?}"
+        "no byte progress was notified at all: {rows:?}"
     );
     for (total, processed, scope) in &with_bytes {
-        assert_eq!(*total, expected_total, "総バイト数が実サイズ合計と違う");
+        assert_eq!(
+            *total, expected_total,
+            "the total bytes differ from the sum of the real sizes"
+        );
         assert_eq!(
             *scope,
             ByteProgressScope::Job,
-            "ジョブ全体の量なので Job スコープでなければ残り時間を出せない"
+            "whole-job amount: without the Job scope the remaining time cannot be shown"
         );
-        assert!(processed <= total, "処理済みが総量を超えている");
+        assert!(processed <= total, "processed exceeds the total");
     }
     assert_eq!(
         with_bytes.last().map(|r| r.1),
         Some(expected_total),
-        "最後の通知で総バイト数に到達していない: {with_bytes:?}"
+        "the last notification did not reach the total bytes: {with_bytes:?}"
     );
 }
 
-/// フォルダーが混ざる転送でも、配下を走査して総バイト量を求め、速度・残り時間の材料に
-/// なる `Job` スコープのバイト進捗を通知する（#1234）。
+/// Even for a transfer that includes folders, what is below is scanned to get the total byte
+/// amount, and byte progress with the `Job` scope, which is the material for the speed and the
+/// remaining time, is notified (#1234).
 ///
-/// **ファイルとフォルダーを混ぜて渡すのが要点**。フォルダー単独だと `metadata().len()` が
-/// 0 を返すので、配下を数えていなくても「トップレベルの合計 0」と区別が付かない。ここでは
-/// 素のファイル 8 MiB とフォルダー配下 4 MiB を混ぜ、**合計 12 MiB** を要求している。
+/// **The point is to pass files and folders mixed.** With a folder alone, `metadata().len()`
+/// returns 0, so even if what is below is not counted it cannot be told apart from "the
+/// top-level sum is 0". Here a plain file of 8 MiB and 4 MiB below a folder are mixed, and a
+/// **total of 12 MiB** is expected.
 ///
-/// 走査は別スレッドなので、確定は転送開始より後になりうる（それが #1234 の狙い）。
-/// 実転送との競争は負荷下で走査が負ける（#2312: 走査スレッドの起動だけでコピー全体より
-/// 遅れた）ので、ここでは確定を待ってから転送し、配下まで数えた総量への写像だけを見る。
-/// `Calculating` からの切り替わりは `progress_sink` 側のユニットテストが決定的に固定している。
+/// The scan is on another thread, so the settling can come after the start of the transfer
+/// (that is the aim of #1234). In a race with the real transfer the scan loses under load
+/// (#2312: the start of the scan thread alone lagged behind the whole copy), so here the test
+/// waits for the settling and then transfers, and looks only at the mapping to the total that
+/// counted what is below. The switch away from `Calculating` is pinned deterministically by the
+/// unit tests on the `progress_sink` side.
 #[test]
 fn copy_items_reports_byte_progress_for_a_tree() {
     use crate::domain::file_system::{ByteProgressScope, ProgressInfo};
@@ -1643,7 +1750,8 @@ fn copy_items_reports_byte_progress_for_a_tree() {
     let nested = tree.join("nested");
     std::fs::create_dir_all(&nested).expect("tree");
     std::fs::create_dir(&dest_dir).expect("dest dir");
-    // 配下は 1 段深いところに置き、トップレベルの直下だけを数えていないことも見る。
+    // Put what is below one level deeper, so as to also check that only the direct children of
+    // the top level are not being counted.
     std::fs::write(nested.join("inner.bin"), vec![7u8; 4 * 1024 * 1024]).expect("write inner");
     let plain = source_dir.join("plain.bin");
     std::fs::write(&plain, vec![7u8; 8 * 1024 * 1024]).expect("write plain");
@@ -1669,33 +1777,37 @@ fn copy_items_reports_byte_progress_for_a_tree() {
     )
     .expect("copy");
 
-    assert_eq!(settled.waited(), 1, "走査の確定を待たずに転送している");
+    assert_eq!(
+        settled.waited(),
+        1,
+        "transferred without waiting for the scan to settle"
+    );
     let rows = seen.lock().unwrap().clone();
     assert!(
         rows.iter().all(|r| r.2 != ByteProgressScope::Calculating),
-        "走査の確定を待たずに転送している: {rows:?}"
+        "transferred without waiting for the scan to settle: {rows:?}"
     );
     let with_bytes: Vec<_> = rows.iter().filter(|r| r.0 > 0).collect();
     assert!(
         !with_bytes.is_empty(),
-        "フォルダーを含む転送でバイト進捗がまったく通知されていない: {rows:?}"
+        "no byte progress was notified at all for a transfer that includes a folder: {rows:?}"
     );
     for (total, processed, scope) in &with_bytes {
         assert_eq!(
             *total, expected_total,
-            "総バイト数が配下まで数えた実サイズ合計と違う"
+            "the total bytes differ from the sum of the real sizes counted down into what is below"
         );
         assert_eq!(
             *scope,
             ByteProgressScope::Job,
-            "ジョブ全体の量なので Job スコープでなければ残り時間を出せない"
+            "whole-job amount: without the Job scope the remaining time cannot be shown"
         );
-        assert!(processed <= total, "処理済みが総量を超えている");
+        assert!(processed <= total, "processed exceeds the total");
     }
     assert_eq!(
         with_bytes.last().map(|r| r.1),
         Some(expected_total),
-        "最後の通知で総バイト数に到達していない: {with_bytes:?}"
+        "the last notification did not reach the total bytes: {with_bytes:?}"
     );
 }
 
@@ -1729,19 +1841,20 @@ fn test_move_items_tracked_reports_dest() {
 
 #[test]
 fn copy_tracked_existing_folder_merges_keeping_dest_only_files() {
-    // 同名フォルダーへのコピーは Explorer 同様 OS がマージする（#576）。宛先フォルダー固有の
-    // ファイル（コピー元に無いもの）は温存され、コピー元のファイルが追加される。内部ファイルは
-    // 衝突しない（keep.txt と new.txt）ため OS の上書き確認は出ずテストはブロックしない。
+    // Copying into a folder of the same name is merged by the OS, as in Explorer (#576). Files
+    // specific to the destination folder (ones the source lacks) are preserved, and the source's
+    // files are added. The inner files do not collide (keep.txt and new.txt), so the OS overwrite
+    // confirmation does not appear and the test does not block.
     let _com = ComScope::new();
     let temp_dir = TempDir::new().expect("temp");
     let temp_path = temp_dir.path();
 
-    // コピー元: src/folder/new.txt
+    // Source: src/folder/new.txt
     let src_folder = temp_path.join("src").join("folder");
     std::fs::create_dir_all(&src_folder).expect("src folder");
     std::fs::write(src_folder.join("new.txt"), b"NEW").expect("write new");
 
-    // 宛先: dest/folder/keep.txt（宛先フォルダー固有のファイル）
+    // Destination: dest/folder/keep.txt (a file specific to the destination folder)
     let dest_dir = temp_path.join("dest");
     let dest_folder = dest_dir.join("folder");
     std::fs::create_dir_all(&dest_folder).expect("dest folder");
@@ -1757,16 +1870,17 @@ fn copy_tracked_existing_folder_merges_keeping_dest_only_files() {
     )
     .expect("tracked copy");
 
-    // マージされ、宛先固有の keep.txt は残り、コピー元の new.txt が加わる。
+    // It is merged, the destination-specific keep.txt remains, and the source's new.txt is added.
     assert!(
         dest_folder.join("keep.txt").exists(),
-        "宛先フォルダー固有のファイルはマージで温存されるべき (#576)"
+        "a file specific to the destination folder should be preserved by the merge (#576)"
     );
     assert!(
         dest_folder.join("new.txt").exists(),
-        "コピー元のファイルはマージで追加されるべき"
+        "the source's file should be added by the merge"
     );
-    // 同名フォルダーへのマージは overwrote=true（旧内容を失い得るため Undo 対象外）。
+    // A merge into a folder of the same name is overwrote=true (the old contents may be lost, so
+    // it is excluded from Undo).
     assert_eq!(dests.len(), 1);
     assert!(dests[0].overwrote);
 }
@@ -1787,10 +1901,10 @@ fn test_delete_items() {
     assert!(!file_path.exists());
 }
 
-/// 完全削除（#862）はごみ箱を経由せずファイル・フォルダーを消す。
+/// Permanent deletion (#862) removes files and folders without going through the Recycle Bin.
 #[test]
 fn test_delete_items_permanently() {
-    // ローカル FS は FOF_ALLOWUNDO を外せるため恒久削除を宣言する。
+    // The local FS can drop FOF_ALLOWUNDO, so it declares permanent deletion.
     assert!(LocalFileSystem::new().supports_permanent_delete());
     let _com = ComScope::new();
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
@@ -1817,8 +1931,8 @@ fn test_delete_items_permanently() {
     assert!(!sub_dir.exists());
 }
 
-/// 恒久削除で 1 件だけをロック中に消そうとすると `ItemsNotDeletedInUse` で失敗し、
-/// ファイルは残る（#1348）。
+/// If permanent deletion tries to delete just 1 locked item, it fails with
+/// `ItemsNotDeletedInUse` and the file remains (#1348).
 #[test]
 fn permanently_deleting_a_single_locked_item_is_not_ok() {
     use crate::domain::error::AppError;
@@ -1840,14 +1954,14 @@ fn permanently_deleting_a_single_locked_item_is_not_ok() {
     let result = fs.delete_items_permanently(std::slice::from_ref(&locked), None, None, None, None);
 
     let Err(AppError::ItemsNotDeletedInUse { names, apps }) = &result else {
-        panic!("ロック中の恒久削除は使用中として名指しで失敗するはず: {result:?}");
+        panic!("permanent deletion of a locked item should fail naming it as in use: {result:?}");
     };
     assert!(names.contains("locked.txt"), "names={names}");
     assert!(
         apps.contains(&format!("PID {}", std::process::id())),
         "apps={apps}"
     );
-    assert!(locked.exists(), "ロックされた項目は残る");
+    assert!(locked.exists(), "the locked item remains");
 }
 
 #[test]
@@ -1904,7 +2018,8 @@ fn test_update_last_modified() {
 
 #[test]
 fn test_read_timestamps_roundtrips_created_and_modified() {
-    // update_timestamps で設定した作成/更新日時を read_timestamps で読み戻せる（#939）。
+    // The created/modified timestamps set by update_timestamps can be read back with
+    // read_timestamps (#939).
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let file_path = temp_dir.path().join("ts.txt");
     File::create(&file_path).expect("Failed to create file");
@@ -1957,15 +2072,18 @@ fn test_duplicate_item() {
     assert!(temp_path.join(new_name).exists()); // Duplicate should exist
 }
 
-/// #2066: 中止の旗は複製の**内部**（シェル転送）にも届き、`OperationCancelled` で終わって
-/// 宛先を作らないこと。
+/// #2066: The abort flag also reaches the **inside** of a duplicate (the shell transfer), ends
+/// with `OperationCancelled` and creates no destination.
 ///
-/// 旗を先に立てて渡す——sink の最初のコールバックで中断されるので、複製の中身の大きさに
-/// 依らず決定的。`ProgressSink` を `Advise` していなかった以前の実装では旗を見る場が無く、
-/// `Ok` で宛先ができる（ジョブ一覧の「ジョブを中止」が 2 GB でも 20000 件でも効かなかった形）。
+/// The flag is raised first and then passed — it is interrupted at the sink's first callback, so
+/// it is deterministic regardless of the size of what is duplicated. In the earlier
+/// implementation that did not `Advise` the `ProgressSink` there was no place to look at the
+/// flag, and the destination was made with `Ok` (the form in which "cancel job" in the job list
+/// did not work for 2 GB or for 20000 items).
 ///
-/// 結末が `Err(cancelled)` で来るか `Ok` + `GetAnyOperationsAborted` で来るかはシェルの都合で、
-/// どちらでも `OperationCancelled` に畳む（本体の doc）。ここではその外側だけを固定する。
+/// Whether the outcome arrives as `Err(cancelled)` or as `Ok` + `GetAnyOperationsAborted` is up
+/// to the shell, and either way it is folded into `OperationCancelled` (the doc of the body).
+/// Only the outside of that is pinned here.
 #[test]
 fn duplicate_item_stops_when_the_cancel_flag_is_raised() {
     use std::sync::atomic::AtomicBool;
@@ -1983,36 +2101,42 @@ fn duplicate_item_stops_when_the_cancel_flag_is_raised() {
 
     assert!(
         matches!(res, Err(AppError::OperationCancelled)),
-        "旗が立っていれば中止で終わること: {res:?}"
+        "it ends with an abort if the flag is raised: {res:?}"
     );
-    assert_eq!(made, None, "旗を先に立てているので何も作らない");
-    assert!(file_path.exists(), "出所は無傷");
+    assert_eq!(
+        made, None,
+        "the flag is raised first, so nothing is created"
+    );
+    assert!(file_path.exists(), "the source is untouched");
     assert!(
         !temp_path.join("duplicate.txt").exists(),
-        "中止した複製は宛先を作らない"
+        "an aborted duplicate creates no destination"
     );
 
-    // 対照: 旗が伏せてあれば同じ呼び出しが複製を作る（旗の有無だけが差）。
+    // Control: if the flag is lowered, the same call makes the duplicate (the only difference is
+    // the flag).
     cancel.store(false, std::sync::atomic::Ordering::Relaxed);
     let (made, res) =
         fs.duplicate_item(&file_path, temp_path, "duplicate.txt", None, Some(&cancel));
-    res.expect("旗が伏せてあれば複製できること");
+    res.expect("it can duplicate if the flag is lowered");
     assert!(temp_path.join("duplicate.txt").exists());
     assert_eq!(
         made,
         Some(temp_path.join("duplicate.txt")),
-        "成功なら生成物のパスを返すこと"
+        "on success it returns the path of the created item"
     );
 }
 
-/// #2066（PR#2067 レビュー P1）: **前から在った宛先**へは複製しない——`AlreadyExists` で返し、
-/// 生成物も無く、既存の項目は無傷。
+/// #2066 (PR#2067 review P1): it does not duplicate onto a **destination that existed before**
+/// — it returns `AlreadyExists`, there is no created item, and the existing item is untouched.
 ///
-/// 名前入力ダイアログは既存名を弾かないので、ここで止めないとシェルの上書き確認へ届き、
-/// 「置き換える」を選ばれると前から在った項目を生成物として記録して Undo がごみ箱へ送る。
-/// 他の FS（S3 / WebDAV / Graph）の複製も既存名を拒むので、ローカルだけ上書きできる形にしない。
-/// 検査を外す変異では、シェルが上書き確認を出すか（owner 無しなので既定で置き換え）宛先が
-/// 上書きされて赤。
+/// The name input dialog does not reject existing names, so if it is not stopped here it reaches
+/// the shell's overwrite confirmation, and if "Replace" is chosen the previously existing item
+/// is recorded as a created item and Undo sends it to the Recycle Bin. The duplicates of the
+/// other FSs (S3 / WebDAV / Graph) also reject existing names, so only the local one must not be
+/// made overwritable. With a mutation that removes the check, either the shell shows the
+/// overwrite confirmation (with no owner, the default is to replace) or the destination is
+/// overwritten, and it goes red.
 #[test]
 fn duplicate_item_refuses_a_dest_that_existed_before_the_call() {
     let _com = ComScope::new();
@@ -2028,28 +2152,34 @@ fn duplicate_item_refuses_a_dest_that_existed_before_the_call() {
 
     assert!(
         matches!(res, Err(AppError::AlreadyExists(ref n)) if n == "taken.txt"),
-        "既存名へは複製せず AlreadyExists: {res:?}"
+        "no duplicate onto an existing name, AlreadyExists: {res:?}"
     );
     assert_eq!(
         made, None,
-        "前から在った宛先をこの操作の生成物として返さないこと"
+        "a destination that existed before is not returned as this operation's created item"
     );
     assert_eq!(
         std::fs::read(&existing).expect("read"),
         b"theirs",
-        "前から在った宛先は無傷"
+        "the destination that existed before is untouched"
     );
     let names: Vec<String> = std::fs::read_dir(temp_path)
         .expect("read_dir")
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
-    assert_eq!(names.len(), 2, "一時名の残骸を残さない: {names:?}");
+    assert_eq!(
+        names.len(),
+        2,
+        "no remnant of a temporary name is left: {names:?}"
+    );
 }
 
-/// #2066（PR#2067 レビュー P1）: 成功した複製は**本来の名前**で在り、一時名の残骸を残さない。
+/// #2066 (PR#2067 review P1): a successful duplicate exists under its **intended name** and
+/// leaves no remnant of the temporary name.
 ///
-/// シェルには一時名（`名前.nfdup-…`）で作らせ、成功後に置換なしで改名する。改名を忘れる変異
-/// では宛先が一時名のまま残って赤。
+/// The shell is made to create it under a temporary name (`name.nfdup-…`), and after success it
+/// is renamed without replacement. With a mutation that forgets the rename, the destination
+/// remains under the temporary name and it goes red.
 #[test]
 fn duplicate_item_leaves_no_temp_name_behind_on_success() {
     let _com = ComScope::new();
@@ -2060,7 +2190,7 @@ fn duplicate_item_leaves_no_temp_name_behind_on_success() {
 
     let fs = LocalFileSystem::new();
     let (made, res) = fs.duplicate_item(&file_path, temp_path, "copy.txt", None, None);
-    res.expect("複製できること");
+    res.expect("it can duplicate");
     assert_eq!(made, Some(temp_path.join("copy.txt")));
     let mut names: Vec<String> = std::fs::read_dir(temp_path)
         .expect("read_dir")
@@ -2070,7 +2200,7 @@ fn duplicate_item_leaves_no_temp_name_behind_on_success() {
     assert_eq!(
         names,
         vec!["copy.txt", "original.txt"],
-        "一時名が残らないこと"
+        "no temporary name is left"
     );
     assert_eq!(
         std::fs::read(temp_path.join("copy.txt")).expect("read"),
@@ -2078,13 +2208,15 @@ fn duplicate_item_leaves_no_temp_name_behind_on_success() {
     );
 }
 
-/// **ローカルの複製は更新日時を保つ**（#1835）。
+/// **A local duplicate keeps the modification time** (#1835).
 ///
-/// クラウド側の複製（`RestCloudFileSystem::duplicate_item`）を出所の日時に揃えたのは、
-/// ローカルがこう振る舞うから——**その前提をここで固定する**。シェル転送任せなので普段は
-/// 誰も確かめておらず、揃える相手が動いたことに気付けない。
+/// The cloud-side duplicate (`RestCloudFileSystem::duplicate_item`) was aligned to the source's
+/// timestamp because the local one behaves this way — **this premise is pinned here**. It is
+/// left to the shell transfer, so normally nobody checks it, and it would go unnoticed if the
+/// thing being aligned to moved.
 ///
-/// 見るのは更新日時だけ。作成日時は複製時刻になる（コピーと同じ扱い）。
+/// Only the modification time is checked. The creation time becomes the time of the duplicate
+/// (the same treatment as a copy).
 #[test]
 fn duplicate_item_keeps_the_modified_time() {
     let _com = ComScope::new();
@@ -2093,7 +2225,8 @@ fn duplicate_item_keeps_the_modified_time() {
     let file_path = temp_path.join("original.txt");
     File::create(&file_path).expect("Failed to create file");
 
-    // 複製時刻と紛れない過去にする。「今」に近い値だと、保っていなくても差が出ない。
+    // Make it a past time that cannot be confused with the time of the duplicate. With a value
+    // close to "now", no difference would show even if it were not kept.
     let old = SystemTime::UNIX_EPOCH + Duration::from_secs(981_173_106);
     let fs = LocalFileSystem::new();
     fs.update_timestamps(&file_path, None, Some(old), None, None)
@@ -2108,12 +2241,12 @@ fn duplicate_item_keeps_the_modified_time() {
         .expect("get the duplicate");
     let diff = copied
         .last_modified
-        .expect("複製が更新日時を持つこと")
+        .expect("the duplicate has a modification time")
         .duration_since(old)
-        .expect("複製の更新日時が出所より前にならないこと");
+        .expect("the duplicate's modification time is not earlier than the source's");
     assert!(
         diff < Duration::from_secs(2),
-        "複製は出所の更新日時を保つべき（差 {diff:?}）"
+        "a duplicate should keep the source's modification time (difference {diff:?})"
     );
 }
 
@@ -2200,11 +2333,12 @@ fn test_extract_items() {
     assert_eq!(content, "Hello World");
 }
 
-/// 展開は `LocalFileSystem` が持つコードページで ZIP エントリ名を復号する（#1283）。
+/// Extraction decodes ZIP entry names with the code page that `LocalFileSystem` holds (#1283).
 ///
-/// 復号そのものは `archive.rs` 側で検査済みだが、**設定を受け取る経路が繋がっているか**は
-/// 別の話で、`with_zip_code_page` の値が `archive::extract_items` まで届かなければ
-/// アプリでは何も直らない。既定（`new()`）との違いも併せて見る。
+/// The decoding itself is checked on the `archive.rs` side, but **whether the route that
+/// receives the setting is connected** is a separate matter: unless the value of
+/// `with_zip_code_page` reaches `archive::extract_items`, nothing is fixed in the app. The
+/// difference from the default (`new()`) is also checked.
 #[test]
 fn extract_items_uses_the_code_page_given_to_the_filesystem() {
     use crate::tests::zip_fixtures::{SJIS_NIHONGO_TXT, make_zip_with_raw_entry_names};
@@ -2228,14 +2362,16 @@ fn extract_items_uses_the_code_page_given_to_the_filesystem() {
         )
         .expect("Failed to extract items");
     assert_eq!(
-        std::fs::read_to_string(dest_932.join("日本語.txt")).expect("CP932 の名前で書かれていない"),
+        std::fs::read_to_string(dest_932.join("日本語.txt"))
+            .expect("not written under the CP932 name"),
         "content"
     );
 
-    // **対照**: 既定（UTF-8）は CP932 として読まないので別の名前になる。これが無いと、
-    // コードページを無視して常に CP932 で復号する実装でも緑になる。
-    // （閲覧側の `ZipArchiveProvider::default()` と同じく、UTF-8 として復号した結果になる。
-    //   `zip` クレートの CP437 復号結果へ戻るわけではない。）
+    // **Control**: the default (UTF-8) does not read it as CP932, so it becomes a different
+    // name. Without this, even an implementation that ignores the code page and always decodes
+    // as CP932 would be green.
+    // (As with `ZipArchiveProvider::default()` on the viewing side, the result is the one decoded
+    //  as UTF-8. It does not go back to the CP437 decoding result of the `zip` crate.)
     let dest_default = temp_dir.path().join("default");
     std::fs::create_dir(&dest_default).unwrap();
     LocalFileSystem::new()
@@ -2253,18 +2389,19 @@ fn extract_items_uses_the_code_page_given_to_the_filesystem() {
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
-    assert_eq!(default_names.len(), 1, "1 件だけ展開されるはず");
+    assert_eq!(default_names.len(), 1, "exactly 1 item should be extracted");
     assert_ne!(
         default_names[0], "日本語.txt",
-        "既定のコードページ（UTF-8）では CP932 として復号されないはず"
+        "the default code page (UTF-8) should not decode it as CP932"
     );
 }
 
-/// 展開は**書庫ごとの上書き**（#1502）を引く。
+/// Extraction looks up the **per-archive override** (#1502).
 ///
-/// 上書きが効いていることと、**同じ `ArchiveEncoding` を共有する別の書庫には効かないこと**を
-/// 一組で見る。後者が無いと、上書きを全書庫へ適用してしまう実装でも緑になる——「アーカイブ
-/// 単位」という受け入れ条件そのものが落ちる。
+/// It checks as a pair that the override takes effect and that **it does not take effect for
+/// another archive sharing the same `ArchiveEncoding`**. Without the latter, even an
+/// implementation that applies the override to all archives would be green — the acceptance
+/// condition "per archive" itself would be dropped.
 #[test]
 fn extract_items_uses_the_per_archive_override() {
     use crate::application::archive_encoding::ArchiveEncoding;
@@ -2273,13 +2410,14 @@ fn extract_items_uses_the_per_archive_override() {
 
     let _com = ComScope::new();
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
-    // 中身が同じ 2 つの書庫。違うのは「どちらに上書きを設定したか」だけ。
+    // Two archives with the same contents. The only difference is "which one has the override
+    // set".
     let overridden = temp_dir.path().join("overridden.zip");
     let untouched = temp_dir.path().join("untouched.zip");
     make_zip_with_raw_entry_names(&overridden, &[(SJIS_NIHONGO_TXT, b"content")]);
     make_zip_with_raw_entry_names(&untouched, &[(SJIS_NIHONGO_TXT, b"content")]);
 
-    // 既定は UTF-8。CP932 は片方の書庫にだけ効かせる。
+    // The default is UTF-8. CP932 is made to take effect for only one of the archives.
     let encoding = Arc::new(ArchiveEncoding::default());
     encoding.set_override(&overridden, Some(932));
     let fs = LocalFileSystem::with_zip_encoding(encoding);
@@ -2298,7 +2436,7 @@ fn extract_items_uses_the_per_archive_override() {
     .expect("Failed to extract items");
     assert_eq!(
         std::fs::read_to_string(dest_overridden.join("日本語.txt"))
-            .expect("上書きした CP932 の名前で書かれていない"),
+            .expect("not written under the overridden CP932 name"),
         "content"
     );
 
@@ -2318,19 +2456,21 @@ fn extract_items_uses_the_per_archive_override() {
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
-    assert_eq!(names.len(), 1, "1 件だけ展開されるはず");
+    assert_eq!(names.len(), 1, "exactly 1 item should be extracted");
     assert_ne!(
         names[0], "日本語.txt",
-        "上書きを設定していない書庫まで CP932 で復号されている"
+        "even the archive with no override set was decoded as CP932"
     );
 }
 
-/// 上書きを設定しても**一覧と展開の名前は一致し続ける**（#1283 の不変条件 × #1502）。
+/// Even with an override set, **the names in the listing and in the extraction keep agreeing**
+/// (the invariant of #1283 × #1502).
 ///
-/// #1283 は「`main.rs` が 1 つの値を両側へ配る」ことで守っていた。書庫ごとの上書きが入ると
-/// 値は 1 つではなくなるので、**同じ `ArchiveEncoding` を両側へ配れば同じ答えになる**という
-/// 形へ移した。ここはその移し替えが成立していることの番人で、片側だけが上書きを見る実装
-/// （閲覧だけ直って展開は既定のまま等）を落とす。
+/// #1283 protected it by "`main.rs` hands one value to both sides". Once a per-archive override
+/// comes in, the value is no longer a single one, so it was moved to the form where **handing
+/// the same `ArchiveEncoding` to both sides gives the same answer**. This is the guard that the
+/// move holds, and it fails an implementation where only one side sees the override (for
+/// example, only viewing is fixed and extraction stays at the default).
 #[test]
 fn a_per_archive_override_keeps_listing_and_extraction_in_agreement() {
     use crate::application::archive_encoding::ArchiveEncoding;
@@ -2342,7 +2482,8 @@ fn a_per_archive_override_keeps_listing_and_extraction_in_agreement() {
     let _com = ComScope::new();
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let archive_path = temp_dir.path().join("sjis.zip");
-    // 「表」(0x95 0x5C) を混ぜる。2 バイト目が `\` なので、復号がずれると種別まで化ける。
+    // Mix in `表` (0x95 0x5C). The second byte is `\`, so if the decoding goes off, even the
+    // kind turns into something else.
     make_zip_with_raw_entry_names(
         &archive_path,
         &[(SJIS_NIHONGO_TXT, b"top"), (SJIS_HYOU, b"hyou")],
@@ -2372,27 +2513,29 @@ fn a_per_archive_override_keeps_listing_and_extraction_in_agreement() {
 
     let mut listed: Vec<String> = ZipArchiveProvider::new(encoding)
         .list_entries(&archive_path, None)
-        .expect("一覧に失敗")
+        .expect("listing failed")
         .into_iter()
         .map(|e| e.path)
         .collect();
     listed.sort();
 
-    // 期待値も併記する。両側が同じように壊れると突き合わせだけでは気付けない（#1283）。
+    // The expected value is also written alongside. If both sides break in the same way, matching
+    // alone cannot notice it (#1283).
     assert_eq!(
         listed,
         vec!["日本語.txt".to_string(), "表".to_string()],
-        "上書きした CP932 で一覧が復号されていない"
+        "the listing was not decoded with the overridden CP932"
     );
     assert_eq!(
         extracted, listed,
-        "上書きのもとで一覧の名前と展開されたファイル名が食い違っている"
+        "under the override, the names in the listing and the extracted file names disagree"
     );
 }
 
-/// `FileSystem::exists` の正/負。`Path::exists()` ではなく実装側の判定を通す。
-/// 上書き確認（`job_manager`）や一意名生成（`unique_name`）はこのメソッドの結果で
-/// 分岐するため、ディレクトリ・ファイル・不在の3ケースを固定する。
+/// The positive/negative of `FileSystem::exists`. It goes through the implementation's judgment,
+/// not `Path::exists()`. The overwrite confirmation (`job_manager`) and the unique-name
+/// generation (`unique_name`) branch on the result of this method, so the 3 cases of directory,
+/// file and absent are pinned.
 #[test]
 fn test_exists() {
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
@@ -2403,16 +2546,19 @@ fn test_exists() {
     File::create(&file_path).expect("Failed to create file");
 
     let fs = LocalFileSystem::new();
-    assert!(fs.exists(&dir_path), "ディレクトリが存在扱いにならない");
-    assert!(fs.exists(&file_path), "ファイルが存在扱いにならない");
+    assert!(
+        fs.exists(&dir_path),
+        "the directory is not treated as existing"
+    );
+    assert!(fs.exists(&file_path), "the file is not treated as existing");
     assert!(
         !fs.exists(&temp_path.join("nonexistent")),
-        "不在パスが存在扱いになっている"
+        "an absent path is treated as existing"
     );
 }
 
-/// `get_item` の正常系。名前・種別・パス・サイズが実体どおりに埋まること
-/// （不在パスは `test_get_item_non_existent`）。
+/// The normal case of `get_item`. The name, kind, path and size are filled in as the real item
+/// has them (for an absent path, see `test_get_item_non_existent`).
 #[test]
 fn test_get_item() {
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
@@ -2436,11 +2582,11 @@ fn test_get_item() {
     assert_eq!(dir_item.path, dir_path);
 }
 
-/// 不在パスの `get_item` は [`AppError::PathNotFound`] に分類される（#1673）。
+/// `get_item` on an absent path is classified as [`AppError::PathNotFound`] (#1673).
 ///
-/// **`is_err()` だけを見ていたのがこの穴を通した**。`FindFirstFileW` の失敗を HRESULT の
-/// まま `2` / `3` と比べていたので分類は永久に当たらず、利用者には
-/// `入出力エラーが発生しました: … (os error -2147024893)` という生 HRESULT が出ていた。
+/// **Looking only at `is_err()` let this hole through.** The failure of `FindFirstFileW` was
+/// compared with `2` / `3` as an HRESULT, so the classification never matched, and the user saw
+/// a raw HRESULT: `I/O error occurred: … (os error -2147024893)`.
 #[test]
 fn test_get_item_non_existent() {
     let fs = LocalFileSystem::new();
@@ -2453,19 +2599,20 @@ fn test_get_item_non_existent() {
         "expected PathNotFound, got {res:?}"
     );
 
-    // 割り当ての無いドライブも同じ（こちらは経路が違い `ERROR_PATH_NOT_FOUND` ではなく
-    // `ERROR_INVALID_DRIVE` などになりうるので、失敗することだけを見る）。
+    // A drive with no assignment is the same (this one takes a different route and can become
+    // `ERROR_INVALID_DRIVE` etc. instead of `ERROR_PATH_NOT_FOUND`, so only the failure is
+    // checked).
     assert!(
         fs.get_item(Path::new("Z:\\non_existent_path_lkjasdf_123456789"))
             .is_err()
     );
 }
 
-/// 不在パスの列挙も同じく [`AppError::PathNotFound`]（#1673）。
+/// Enumerating an absent path likewise gives [`AppError::PathNotFound`] (#1673).
 ///
-/// ヘルパー単体のテストだけでは足りない。呼び出し側が生 HRESULT を比べ続けていても
-/// ヘルパーのテストは緑のままなので、**実際に `FindFirstFileW` を失敗させる**この経路で
-/// 分類を固定する。
+/// Tests of the helper alone are not enough. Even if the caller keeps comparing raw HRESULTs the
+/// helper's tests stay green, so the classification is pinned on this route, which **really
+/// makes `FindFirstFileW` fail**.
 #[test]
 fn test_list_directory_non_existent() {
     let fs = LocalFileSystem::new();
@@ -2485,8 +2632,9 @@ fn test_list_directory_non_existent() {
 
 #[test]
 fn test_rename_collision_auto_renames() {
-    // FOF_RENAMEONCOLLISION により、移動先に同名ファイルが存在しても操作は成功し
-    // 自動で別名が付けられる（上書きはしない）
+    // Thanks to FOF_RENAMEONCOLLISION, even if a file of the same name exists at the move
+    // destination the operation succeeds and another name is assigned automatically (no
+    // overwrite)
     let _com = ComScope::new();
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let temp_path = temp_dir.path();
@@ -2508,14 +2656,14 @@ fn test_rename_collision_auto_renames() {
         "source file should no longer exist after rename"
     );
 
-    // 既存の new_name.txt が上書きされていないことを内容で確認
+    // Confirm by the contents that the existing new_name.txt was not overwritten
     let collision_content = std::fs::read(&collision).expect("Failed to read collision file");
     assert_eq!(
         collision_content, b"original content",
         "pre-existing collision file must not be overwritten"
     );
 
-    // 自動リネームされたファイルがディレクトリ内に存在することを確認
+    // Confirm that the automatically renamed file exists in the directory
     let entries: Vec<_> = std::fs::read_dir(temp_path)
         .expect("Failed to read dir")
         .filter_map(|e| e.ok())
@@ -2533,10 +2681,11 @@ fn test_rename_collision_auto_renames() {
 
 #[test]
 fn test_rename_case_only_change_succeeds() {
-    // 大小だけが変わる改名（`photo.jpg` -> `PHOTO.JPG`）。Windows のファイルシステムは大小を
-    // 区別しないので、宛先は「自分自身」であり衝突ではない。ここが `FOF_RENAMEONCOLLISION`
-    // の衝突と判定されると `PHOTO (2).JPG` が出来てしまい、一括リネームの大文字小文字変換
-    // （#938）が丸ごと壊れる。その回帰を FS 層で固定する。
+    // A rename that changes only the letter case (`photo.jpg` -> `PHOTO.JPG`). The Windows file
+    // system does not distinguish case, so the destination is "itself" and not a collision. If
+    // this were judged a collision by `FOF_RENAMEONCOLLISION`, `PHOTO (2).JPG` would be made and
+    // the case conversion of batch rename (#938) would break entirely. That regression is pinned
+    // at the FS layer.
     let _com = ComScope::new();
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let temp_path = temp_dir.path();
@@ -2582,11 +2731,12 @@ fn test_rename_nonexistent_source_returns_error() {
 
 #[test]
 fn test_delete_items_only_nonexistent_path_returns_error() {
-    // 不在のパスは `SHCreateItemFromParsingName` の時点で失敗するので 1 件も queue できず、
-    // **この削除は何も起こしていない**。実体が消えていたとしても、要求が 1 つも通らなかった
-    // ことは伝える（#1706）。以前はここが空の `PerformOperations()` が返す
-    // `E_UNEXPECTED`(0x8000FFFF) 頼みで、利用者には理由の分からないエラーだけが出ていた。
-    // 1 件でも queue できた混在の場合は下の `..._continues_after_nonexistent_path` のとおり成功。
+    // An absent path fails already at `SHCreateItemFromParsingName`, so not even one item can be
+    // queued, and **this deletion has caused nothing**. Even if the real item was gone, the fact
+    // that not a single request went through is communicated (#1706). Previously this relied on
+    // the `E_UNEXPECTED`(0x8000FFFF) returned by an empty `PerformOperations()`, and the user saw
+    // only an error whose reason they could not understand. In a mixed case where even 1 item
+    // could be queued, it succeeds as in `..._continues_after_nonexistent_path` below.
     let _com = ComScope::new();
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let temp_path = temp_dir.path();
@@ -2603,8 +2753,8 @@ fn test_delete_items_only_nonexistent_path_returns_error() {
 
 #[test]
 fn test_delete_items_continues_after_nonexistent_path() {
-    // 存在しないパスと存在するパスが混在した場合、PerformOperations は成功し
-    // 存在するファイルは削除される（個別の失敗は全体エラーを引き起こさない）
+    // When nonexistent and existing paths are mixed, PerformOperations succeeds and the existing
+    // file is deleted (an individual failure does not cause an overall error)
     let _com = ComScope::new();
     let temp_dir = recycle_bin::temp_dir();
     let temp_path = temp_dir.path();
@@ -2624,21 +2774,24 @@ fn test_delete_items_continues_after_nonexistent_path() {
     assert!(!existing.exists(), "existing file should be deleted");
 }
 
-/// **1 件がロックで残っても、消えた側の実績は返ること**（#1764）。
+/// **Even if 1 item remains because of a lock, the results of the side that disappeared are
+/// returned** (#1764).
 ///
-/// シェルの削除は 1 回の `IFileOperation` に複数項目を積むので、**1 件でも積めれば
-/// `PerformOperations()` は成功する**——ロックで消せなかった項目は `PostDeleteItem` の
-/// `hrDelete` がエラーになるだけで、全体は `Ok` で返る。ここで捕捉件数が投入件数に満たない
-/// ことを「全部だめ」と読むと、ごみ箱に入った側まで復元できなくなる（旧実装は `clean` を
-/// 落として `trash_paths` を空にしていた）。
+/// A shell deletion queues several items into a single `IFileOperation`, so **if even 1 item
+/// could be queued, `PerformOperations()` succeeds** — an item that could not be deleted because
+/// of a lock only makes `hrDelete` of `PostDeleteItem` an error, and the whole returns `Ok`. If
+/// the captured count being below the submitted count were read here as "all failed", even the
+/// side that went into the Recycle Bin could no longer be restored (the old implementation
+/// dropped `clean` and emptied `trash_paths`).
 ///
-/// ロックは `share_mode(0)` で作る——`File::open` の既定は `FILE_SHARE_DELETE` を含むので
-/// 削除を止められない。
+/// The lock is made with `share_mode(0)` — the default of `File::open` includes
+/// `FILE_SHARE_DELETE`, so it cannot stop a deletion.
 ///
-/// **#1348 以降は黙って成功にしない。** かつては `FOF_NOERRORUI` の下で 1 件でも積めれば
-/// `PerformOperations` が成功を返すのを `result.is_ok()` として固定していたが、それは
-/// 「ロックされたファイルが削除されなかった」ことを利用者に伝えない欠陥だった。今は Restart
-/// Manager が保持者（このテストプロセス自身）を名指しできるので `ItemsNotDeletedInUse` で返る。
+/// **Since #1348 it is not silently made a success.** It used to pin, as `result.is_ok()`, that
+/// `PerformOperations` returns success if even 1 item could be queued under `FOF_NOERRORUI`, but
+/// that was a defect that did not tell the user "the locked file was not deleted". Now Restart
+/// Manager can name the holder (this test process itself), so it returns
+/// `ItemsNotDeletedInUse`.
 #[test]
 fn delete_items_partial_returns_what_it_trashed_when_one_item_is_locked() {
     use crate::domain::error::AppError;
@@ -2652,7 +2805,7 @@ fn delete_items_partial_returns_what_it_trashed_when_one_item_is_locked() {
     File::create(&gone).expect("Failed to create file");
     let locked = temp_path.join("locked.txt");
     File::create(&locked).expect("Failed to create file");
-    // 共有を一切許さない handle を開いたままにする＝シェルからは消せない。
+    // Keep open a handle that allows no sharing at all = it cannot be deleted from the shell.
     let _hold = std::fs::OpenOptions::new()
         .read(true)
         .share_mode(0)
@@ -2660,21 +2813,22 @@ fn delete_items_partial_returns_what_it_trashed_when_one_item_is_locked() {
         .expect("Failed to lock file");
 
     let fs = LocalFileSystem::new();
-    // 部分失敗を作るので `send_partial`——`Err` でも実績（＝復元の材料）が返り、ごみ箱へ
-    // 入った側をガードが握れる（`send` は `Err` のとき材料を受け取れない）。
+    // A partial failure is made, so `send_partial` — even with `Err` the results (= the material
+    // for restoring) are returned, and the guard can hold the side that went into the Recycle Bin
+    // (`send` cannot receive the material on `Err`).
     let (_trash, outcome, result) = Recycled::send_partial(&fs, &[gone.clone(), locked.clone()]);
 
     let Err(AppError::ItemsNotDeletedInUse { names, apps }) = &result else {
-        panic!("ロック中の項目は使用中として名指しで失敗するはず: {result:?}");
+        panic!("a locked item should fail naming it as in use: {result:?}");
     };
     assert!(names.contains("locked.txt"), "names={names}");
     assert!(!names.contains("gone.txt"), "names={names}");
     assert!(
         apps.contains(&format!("PID {}", std::process::id())),
-        "自プロセスが保持者として名指しされるはず: apps={apps}"
+        "the own process should be named as the holder: apps={apps}"
     );
-    assert!(!gone.exists(), "ロックされていない側は消える");
-    assert!(locked.exists(), "前提: ロックした側は残る");
+    assert!(!gone.exists(), "the side that is not locked is gone");
+    assert!(locked.exists(), "precondition: the locked side remains");
     assert_eq!(
         outcome
             .trashed
@@ -2682,24 +2836,27 @@ fn delete_items_partial_returns_what_it_trashed_when_one_item_is_locked() {
             .map(|t| t.src.clone())
             .collect::<Vec<_>>(),
         vec![gone],
-        "消えた側のごみ箱内パスだけが復元の材料として返る"
+        "only the Recycle Bin paths of the deleted side are returned as restore material"
     );
-    assert!(outcome.deleted_any, "実体は変わっている");
+    assert!(outcome.deleted_any, "the real items have changed");
 }
 
-/// ごみ箱送りでフォルダー配下にロックされた項目があると、**フォルダーごと丸ごと**失敗し、
-/// 配下の消せる項目も含めて何も変わらないこと（#1348 self-review H1 の裏取りで判明した実挙動）。
+/// When sending to the Recycle Bin and there is a locked item under a folder, **the whole folder
+/// fails as a unit** and nothing changes, including the deletable items below it (the actual
+/// behavior found when verifying #1348 self-review H1).
 ///
-/// H1 のレビュー指摘は「配下だけが消えてフォルダー自身が残るケースで `deleted_any` が
-/// 偽になる」だったが、**ごみ箱送り（`FOF_ALLOWUNDO`）でこれを実機で確かめると、シェルは
-/// フォルダーを 1 つの単位として扱い、配下にロックされた項目が 1 つでもあると `a.txt` の
-/// ような消せるはずの項目にも一切手を付けない**（実測。`captured` が空のまま）。恒久削除
-/// （[`permanently_deleting_a_folder_with_a_locked_child_reports_the_partial_change`]）は
-/// 逆に配下を 1 件ずつ処理するため部分実績が残る——同じ「フォルダー配下がロック」という
-/// 状況でも、モードでシェルの挙動そのものが違う。
+/// The review finding of H1 was "`deleted_any` becomes false in the case where only what is
+/// below disappears and the folder itself remains", but **when this was checked on the real
+/// machine with sending to the Recycle Bin (`FOF_ALLOWUNDO`), the shell treats a folder as a
+/// single unit, and if even one item below is locked it does not touch even an item that should
+/// be deletable, such as `a.txt`** (measured; `captured` stays empty). Permanent deletion
+/// ([`permanently_deleting_a_folder_with_a_locked_child_reports_the_partial_change`]) on the
+/// contrary processes what is below item by item, so partial results remain — even in the same
+/// situation "a folder with a locked item below it", the shell's behavior itself differs by
+/// mode.
 ///
-/// ここでは「何も変わっていないときに `deleted_any` を誤って立てないこと」（H1 の修正が
-/// 副作用で退行させていないこと）を確かめる。
+/// What is checked here is "not wrongly raising `deleted_any` when nothing has changed" (that
+/// the fix of H1 did not cause a regression as a side effect).
 #[test]
 fn deleting_a_folder_with_a_locked_child_via_trash_changes_nothing() {
     use crate::domain::error::AppError;
@@ -2725,21 +2882,28 @@ fn deleting_a_folder_with_a_locked_child_via_trash_changes_nothing() {
     let (_trash, outcome, result) = Recycled::send_partial(&fs, std::slice::from_ref(&box_dir));
 
     let Err(AppError::ItemsNotDeleted(names)) = &result else {
-        panic!("フォルダーごと消せなかったことを名指しで失敗するはず: {result:?}");
+        panic!("it should fail naming that the whole folder could not be deleted: {result:?}");
     };
     assert!(names.contains("box"), "names={names}");
-    assert!(a.exists(), "配下も含めて何も消えていない（実測の挙動）");
-    assert!(locked.exists(), "ロックされた配下は残る");
-    assert!(box_dir.exists(), "フォルダー自身も残る");
+    assert!(
+        a.exists(),
+        "nothing is gone, including what is below (the measured behavior)"
+    );
+    assert!(locked.exists(), "the locked item below remains");
+    assert!(box_dir.exists(), "the folder itself also remains");
     assert!(
         !outcome.deleted_any,
-        "何も変わっていないので deleted_any は立たないこと"
+        "nothing has changed, so deleted_any must not be raised"
     );
-    assert!(outcome.trashed.is_empty(), "捕捉できた項目は無い");
+    assert!(
+        outcome.trashed.is_empty(),
+        "there is no item that could be captured"
+    );
 }
 
-/// 恒久削除版（#1348 self-review H1）。ごみ箱を経由しない分、消えた配下は復元できないが
-/// `deleted_any` は立つべきという点は変わらない。
+/// The permanent deletion version (#1348 self-review H1). Since it does not go through the
+/// Recycle Bin, what disappeared below cannot be restored, but `deleted_any` should still be
+/// raised.
 #[test]
 fn permanently_deleting_a_folder_with_a_locked_child_reports_the_partial_change() {
     use crate::domain::error::AppError;
@@ -2767,7 +2931,7 @@ fn permanently_deleting_a_folder_with_a_locked_child_reports_the_partial_change(
 
     let Err(AppError::ItemsNotDeletedInUse { names, apps }) = &result else {
         panic!(
-            "ロック中の子を持つフォルダーの恒久削除は使用中として名指しで失敗するはず: {result:?}"
+            "permanently deleting a folder with a locked child should fail as in use: {result:?}"
         );
     };
     assert!(names.contains("box"), "names={names}");
@@ -2775,20 +2939,20 @@ fn permanently_deleting_a_folder_with_a_locked_child_reports_the_partial_change(
         apps.contains(&format!("PID {}", std::process::id())),
         "apps={apps}"
     );
-    assert!(!a.exists(), "ロックされていない配下は消える");
-    assert!(locked.exists(), "ロックされた配下は残る");
+    assert!(!a.exists(), "the unlocked item below is gone");
+    assert!(locked.exists(), "the locked item below remains");
     assert!(
         box_dir.exists(),
-        "前提: 空にならなかったフォルダー自身は残る"
+        "precondition: the folder itself, which did not become empty, remains"
     );
     assert!(
         outcome.deleted_any,
-        "配下だけでも消えたなら実体は変わっているはず"
+        "if even what is below disappeared, the real items should have changed"
     );
 }
 
-/// 1 件だけをごみ箱送りで削除し、それがロック中なら `ItemsNotDeletedInUse` で失敗し、
-/// ファイルは残る（#1348）。
+/// If just 1 item is deleted by sending to the Recycle Bin and it is locked, it fails with
+/// `ItemsNotDeletedInUse` and the file remains (#1348).
 #[test]
 fn deleting_a_single_locked_item_is_not_ok() {
     use crate::domain::error::AppError;
@@ -2810,21 +2974,21 @@ fn deleting_a_single_locked_item_is_not_ok() {
     let (_trash, result) = Recycled::send(&fs, std::slice::from_ref(&locked));
 
     let Err(AppError::ItemsNotDeletedInUse { names, apps }) = &result else {
-        panic!("ロック中の単体削除は使用中として名指しで失敗するはず: {result:?}");
+        panic!("deleting a single locked item should fail naming it as in use: {result:?}");
     };
     assert!(names.contains("locked.txt"), "names={names}");
     assert!(
         apps.contains(&format!("PID {}", std::process::id())),
         "apps={apps}"
     );
-    assert!(locked.exists(), "ロックされた項目は残る");
+    assert!(locked.exists(), "the locked item remains");
 }
 
-/// `open_write` がロックされた既存ファイルへ書こうとすると、Restart Manager が保持者を
-/// 名指しした `AppError::FileInUse` で失敗すること（#1348）。
+/// When `open_write` tries to write to a locked existing file, it fails with
+/// `AppError::FileInUse` naming the holder through Restart Manager (#1348).
 ///
-/// `File::create` は `share_mode(0)` で開いたファイルに対して `ERROR_SHARING_VIOLATION` を
-/// 返す。従来はここが生の `AppError::Io` に潰れていた。
+/// `File::create` returns `ERROR_SHARING_VIOLATION` for a file opened with `share_mode(0)`.
+/// Previously this collapsed into a raw `AppError::Io`.
 #[test]
 fn open_write_on_a_locked_file_is_file_in_use() {
     use crate::domain::error::AppError;
@@ -2843,7 +3007,7 @@ fn open_write_on_a_locked_file_is_file_in_use() {
     let result = fs.open_write(&path, None, None, None);
 
     let Err(AppError::FileInUse { name, apps }) = result else {
-        panic!("ロックされたファイルへの書き込みは使用中として失敗するはず");
+        panic!("writing to a locked file should fail as in use");
     };
     assert_eq!(name, "locked.txt");
     assert!(
@@ -2852,8 +3016,8 @@ fn open_write_on_a_locked_file_is_file_in_use() {
     );
 }
 
-/// 読み取り専用の既存ファイルへ `open_write` すると Win32 5 になり、専用の
-/// `AppError::WriteAccessDenied`（書き込んだ対象のパスつき）で返ること（#2343）。
+/// `open_write` on a read-only existing file gives Win32 5 and is returned as the dedicated
+/// `AppError::WriteAccessDenied` (with the path of the written target) (#2343).
 #[test]
 fn open_write_on_a_read_only_file_is_write_access_denied() {
     use crate::domain::error::AppError;
@@ -2868,14 +3032,14 @@ fn open_write_on_a_read_only_file_is_write_access_denied() {
     let fs = LocalFileSystem::new();
     let result = fs.open_write(&path, None, None, None);
 
-    // 後始末のため、表明の前に属性を戻す。
+    // For cleanup, restore the attribute before the assertion.
     let mut perms = std::fs::metadata(&path).expect("meta").permissions();
     #[allow(clippy::permissions_set_readonly_false)]
     perms.set_readonly(false);
     std::fs::set_permissions(&path, perms).expect("clear readonly");
 
     let Err(AppError::WriteAccessDenied(p)) = result else {
-        panic!("読み取り専用ファイルへの書き込みは WriteAccessDenied になるはず");
+        panic!("writing to a read-only file should give WriteAccessDenied");
     };
     assert!(p.ends_with("ro.txt"), "p={p}");
 }
@@ -2896,10 +3060,11 @@ fn test_update_timestamps_nonexistent_file_returns_error() {
     );
 }
 
-/// `as_watchable()` ケイパビリティ経路 (#693) の end-to-end 検証。GUI（pane/tree controller）が
-/// 使うのと同じ `file_system.as_watchable().watch(...)` 経路を実ローカルフォルダーに対して駆動し、
-/// 外部でのファイル作成が正規化済み [`FsEvent::Added`] として共有バッファへ届き、`on_change`
-/// コールバック（GUI では UI へ通知を post する）が発火することを確認する。
+/// End-to-end verification of the `as_watchable()` capability route (#693). It drives the same
+/// `file_system.as_watchable().watch(...)` route that the GUI (the pane/tree controller) uses
+/// against a real local folder, and confirms that a file creation from outside reaches the
+/// shared buffer as a normalized [`FsEvent::Added`] and that the `on_change` callback (which
+/// posts a notification to the UI in the GUI) fires.
 #[test]
 fn as_watchable_watch_detects_real_file_creation() {
     use crate::domain::watcher::FsEvent;
@@ -2911,7 +3076,7 @@ fn as_watchable_watch_detects_real_file_creation() {
     let watched = temp_dir.path().to_path_buf();
 
     let fs = LocalFileSystem::new();
-    // GUI と同じ入口: FileSystem のケイパビリティとして watchable を取得する。
+    // The same entry point as the GUI: obtain watchable as a capability of FileSystem.
     let watchable = fs
         .as_watchable()
         .expect("LocalFileSystem must expose the watchable capability");
@@ -2928,18 +3093,19 @@ fn as_watchable_watch_detects_real_file_creation() {
         )
         .expect("watch() should start on a real directory");
 
-    // 監視が実際に張られる（arming 完了）まで待ってから外部変更を起こす。固定 sleep だと高負荷で
-    // 発行が間に合わず作成イベントを取りこぼし、後段のポーリングが空振りして落ちる (#1155)。
+    // Wait until the watch is really set up (arming complete) before causing the external
+    // change. With a fixed sleep, under high load the issuing is not in time and the creation
+    // event is missed, and the later polling comes up empty and fails (#1155).
     assert!(
         watch.wait_until_armed(crate::tests::wait::ASYNC_RESULT_TIMEOUT),
         "watch() did not arm: the creation below would be missed"
     );
     File::create(watched.join("created.txt")).expect("create file");
 
-    // デバウンス満了 + 通知までポーリングで待つ。
+    // Wait by polling until the debounce expires + the notification.
     crate::tests::wait::until(
         || notified.load(Ordering::SeqCst),
-        "外部でのファイル作成に対する on_change 通知",
+        "on_change notification for a file creation from outside",
     );
     let collected = events.lock().unwrap();
     assert!(
@@ -2950,13 +3116,14 @@ fn as_watchable_watch_detects_real_file_creation() {
     );
 }
 
-/// `list_drives()` の返り値形式（`"X:\"`）を固定する。
+/// Pins the return value format of `list_drives()` (`"X:\"`).
 ///
-/// この文字列はドライブバーの項目としてそのまま `add_drive` へ渡り、
-/// `presentation::components::drive_bar::drive_index_for_path` の照合対象になる。形式が
-/// 変わると照合が静かに一致しなくなり、ドライブバーが現在パスに追随しなくなる（#972 の再発）。
-/// 照合側の単体テストは自前フィクスチャを使うため供給元の変更を検出できないので、
-/// ここで供給元の側から形式を固定する。
+/// This string is passed as it is to `add_drive` as an item of the drive bar, and becomes the
+/// target of the matching in `presentation::components::drive_bar::drive_index_for_path`. If the
+/// format changes, the matching silently stops agreeing and the drive bar no longer follows the
+/// current path (a recurrence of #972). The unit tests on the matching side use their own
+/// fixtures and cannot detect a change in the supplier, so the format is pinned here from the
+/// supplier's side.
 #[test]
 fn test_list_drives_returns_drive_root_form() {
     let fs = LocalFileSystem::new();
@@ -2974,22 +3141,24 @@ fn test_list_drives_returns_drive_root_form() {
     }
 }
 
-/// 絶対パス `X:\a\b` からルート区切りだけを落として、ドライブ相対形 `X:a\b` を作る（#958）。
+/// Drops only the root separator from the absolute path `X:\a\b` to make the drive-relative form
+/// `X:a\b` (#958).
 fn to_drive_relative(path: &Path) -> PathBuf {
     let s = path.to_string_lossy().into_owned();
     let bytes = s.as_bytes();
     assert!(
         bytes.len() > 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\',
-        "`X:\\` 形式ではないパス: {}",
+        "a path that is not of the `X:\\` form: {}",
         s
     );
     PathBuf::from(format!("{}{}", &s[..2], &s[3..]))
 }
 
-// #958: ドライブ相対パス（`X:foo\bar`）で列挙しても、項目パスがドライブルート基準の
-// 絶対パスになること。修正前は列挙パターンだけが `X:\*` 相当に解決される一方、項目パスは
-// `path.join(name)` で `X:name`（区切り無し）になっていたため、一覧は正しく出るのに
-// そこから取ったパスを使う操作（リネーム・削除・コピー）がすべて失敗していた。
+// #958: Even when enumerating with a drive-relative path (`X:foo\bar`), the item paths become
+// absolute paths based on the drive root. Before the fix, only the enumeration pattern was
+// resolved to the equivalent of `X:\*`, while the item paths became `X:name` (no separator) via
+// `path.join(name)`, so although the listing showed correctly, every operation that used a path
+// taken from it (rename, delete, copy) failed.
 #[test]
 fn test_list_directory_drive_relative_path() {
     let _com = ComScope::new();
@@ -3002,9 +3171,10 @@ fn test_list_directory_drive_relative_path() {
 
     let fs = LocalFileSystem::new();
     let items = collect_directory(&fs, &drive_relative)
-        .unwrap_or_else(|e| panic!("{:?} の列挙に失敗: {:?}", drive_relative, e));
+        .unwrap_or_else(|e| panic!("enumeration of {:?} failed: {:?}", drive_relative, e));
 
-    // `..` は親ディレクトリ自身を指すエントリなので実項目とは分けて見る
+    // `..` is an entry that points at the parent directory itself, so it is looked at apart from
+    // the real items
     let mut paths: Vec<PathBuf> = items
         .iter()
         .filter(|i| i.name != "..")
@@ -3013,54 +3183,65 @@ fn test_list_directory_drive_relative_path() {
     paths.sort();
     let mut expected = vec![root.join("a.txt"), root.join("sub")];
     expected.sort();
-    assert_eq!(paths, expected, "ドライブ相対パスが項目パスに漏れている");
+    assert_eq!(
+        paths, expected,
+        "the drive-relative path leaked into the item paths"
+    );
 
-    // `..` エントリも正規化済みパスを指すこと。ここが未正規化だと、遡った先で
-    // 同じ問題（`X:` から join した子項目が `X:name` になる）が再発する。
+    // The `..` entry must also point at a normalized path. If it is not normalized, the same
+    // problem (a child joined from `X:` becomes `X:name`) recurs after going up.
     let parent_entry = items
         .iter()
         .find(|i| i.name == "..")
-        .expect("`..` エントリが無い");
+        .expect("there is no `..` entry");
     assert_eq!(
         parent_entry.path,
-        root.parent().expect("一時ディレクトリに親が無い"),
-        "`..` エントリにドライブ相対パスが漏れている"
+        root.parent()
+            .expect("the temporary directory has no parent"),
+        "the drive-relative path leaked into the `..` entry"
     );
 }
 
-// #958: ドライブレター単独（`C:`）でも項目パスがドライブルート基準になること。
-// 受け入れ条件の「`X:` を渡されても項目パスが `X:\name` になる」を直接見る。
+// #958: Even with a bare drive letter (`C:`), the item paths are based on the drive root.
+// This directly checks the acceptance condition "even when `X:` is passed, the item paths become
+// `X:\name`".
 #[test]
 fn test_list_directory_drive_letter_only() {
     let _com = ComScope::new();
     let fs = LocalFileSystem::new();
 
-    // 実行環境のドライブレターを使う（CI 固有のドライブ構成に依存しない）
+    // Use the drive letter of the execution environment (do not depend on the CI's own drive
+    // layout)
     let cwd = std::env::current_dir().expect("current_dir");
     let drive = match cwd.components().next() {
         Some(std::path::Component::Prefix(prefix)) => {
             prefix.as_os_str().to_string_lossy().into_owned()
         }
-        other => panic!("ドライブレターを持たないカレントパス: {:?}", other),
+        other => panic!("a current path with no drive letter: {:?}", other),
     };
     let drive_root = format!("{}\\", drive);
 
     let items = collect_directory(&fs, Path::new(&drive))
-        .unwrap_or_else(|e| panic!("{} の列挙に失敗: {:?}", drive, e));
-    assert!(!items.is_empty(), "{} の列挙が空になった", drive);
+        .unwrap_or_else(|e| panic!("enumeration of {} failed: {:?}", drive, e));
+    assert!(
+        !items.is_empty(),
+        "the enumeration of {} came back empty",
+        drive
+    );
     for item in &items {
         let path = item.path.to_string_lossy();
         assert!(
             path.starts_with(&drive_root),
-            "ドライブ相対パスが項目パスに漏れている: {}",
+            "the drive-relative path leaked into the item paths: {}",
             path
         );
     }
 }
 
-// #958: ドライブ相対パスで作成しても、戻り値がドライブルート基準の絶対パスになること。
-// `create_dir` の戻り値はクロス FS コピーで子項目の親パスとして伝播するため、区切りを
-// 欠いたまま返すと下流の書き込みが壊れる。
+// #958: Even when creating with a drive-relative path, the return value is an absolute path based
+// on the drive root. The return value of `create_dir` propagates as the parent path of child
+// items in a cross-FS copy, so returning it without the separator would break the downstream
+// writes.
 #[test]
 fn test_create_returns_normalized_path() {
     let _com = ComScope::new();
@@ -3082,9 +3263,10 @@ fn test_create_returns_normalized_path() {
     assert!(created_file.is_file());
 }
 
-// #958: プレフィックスを持たない相対パスは入口正規化の対象外にする。`normalize_path_buf`
-// は `..` を解決するため、無条件に通すと `..` がプロセスのカレントディレクトリ基準という
-// 意味を失い（`..` → 空 → パターン `\*`）、まったく別のディレクトリを列挙してしまう。
+// #958: A relative path with no prefix is excluded from entry normalization. `normalize_path_buf`
+// resolves `..`, so passing it through unconditionally makes `..` lose its meaning of being
+// relative to the process's current directory (`..` → empty → pattern `\*`) and enumerates a
+// completely different directory.
 #[test]
 fn test_list_directory_keeps_relative_path_meaning() {
     let _com = ComScope::new();
@@ -3093,43 +3275,45 @@ fn test_list_directory_keeps_relative_path_meaning() {
     let cwd = std::env::current_dir().expect("current_dir");
     assert!(
         cwd.parent().is_some(),
-        "カレントがドライブルートのためこのテストは成立しない: {:?}",
+        "this test does not hold because the current directory is a drive root: {:?}",
         cwd
     );
 
     let items = collect_directory(&fs, Path::new(".."))
-        .unwrap_or_else(|e| panic!(".. の列挙に失敗: {:?}", e));
-    // 先頭の `..` エントリ（親ディレクトリ自身）を除いた実項目を見る。
-    // カレント自身が必ず含まれるので空にはならない。
+        .unwrap_or_else(|e| panic!("enumeration of .. failed: {:?}", e));
+    // Look at the real items, excluding the leading `..` entry (the parent directory itself).
+    // The current directory itself is always included, so it is never empty.
     let entries: Vec<_> = items.iter().filter(|i| i.name != "..").collect();
-    assert!(!entries.is_empty(), ".. の列挙が空になった");
+    assert!(!entries.is_empty(), "the enumeration of .. came back empty");
     for item in entries {
         let path = item.path.to_string_lossy();
         assert!(
             path.starts_with(r"..\"),
-            "相対パスの意味が失われている（`..` が解決された）: {}",
+            "the meaning of the relative path was lost (`..` was resolved): {}",
             path
         );
     }
 }
 
 // ---------------------------------------------------------------------------
-// #1563: 妥当な UTF-16 でない名前（未対サロゲート）を `String` へ落とさない
+// #1563: Do not drop a name that is not valid UTF-16 (a lone surrogate) into a `String`
 //
-// Windows のファイル名は UTF-16 コードユニット列であって、妥当な UTF-16 である必要は無い。
-// `String::from_utf16_lossy` / `to_string_lossy()` を挟むとそういう名前は U+FFFD に化け、
-// そこから組んだパスは**実在しないパス**になる。一覧が返す `FileItem.path` は同一性の基準
-// なので、化けた時点でその項目に対する全操作（実行・コピー/移動・削除・プロパティ）が
-// 失敗する。ここでは各操作が元の UTF-16 のまま Win32 へ届くことを見る。
+// A Windows file name is a sequence of UTF-16 code units and does not have to be valid UTF-16.
+// If `String::from_utf16_lossy` / `to_string_lossy()` is put in between, such a name collapses
+// into U+FFFD, and a path built from it becomes **a path that does not exist**. The
+// `FileItem.path` that the listing returns is the basis of identity, so the moment it collapses,
+// every operation on that item (execute, copy/move, delete, properties) fails. Here we check
+// that each operation reaches Win32 with the original UTF-16.
 // ---------------------------------------------------------------------------
 
-/// 未対の上位サロゲート `U+D83D` で始まる名前。
+/// A name that starts with the lone high surrogate `U+D83D`.
 fn lone_surrogate_name(suffix: &str) -> std::ffi::OsString {
     lone_surrogate_name_with(0xD83D, suffix)
 }
 
-/// 指定した未対サロゲートで始まる名前。`lead` を変えると、`String` を経由する実装では
-/// **同じ U+FFFD へ潰れて区別できなくなる**別々のファイルを作れる。
+/// A name that starts with the specified lone surrogate. By changing `lead`, separate files can
+/// be made that, in an implementation going through `String`, **collapse into the same U+FFFD
+/// and can no longer be told apart**.
 fn lone_surrogate_name_with(lead: u16, suffix: &str) -> std::ffi::OsString {
     let mut wide = vec![lead];
     wide.extend(suffix.encode_utf16());
@@ -3140,15 +3324,17 @@ fn wide_of(value: &std::ffi::OsStr) -> Vec<u16> {
     value.encode_wide().collect()
 }
 
-/// 未対サロゲート名のファイルを作る。作れない環境（将来の Windows / 特殊な FS）では
-/// テストの前提が崩れるため、その場で落として気づけるようにする。
+/// Creates a file with a lone-surrogate name. In an environment where it cannot be created (a
+/// future Windows / a special FS) the premise of the test collapses, so fail on the spot to make
+/// it noticeable.
 fn create_lone_surrogate_file(dir: &Path, suffix: &str) -> PathBuf {
     let path = dir.join(lone_surrogate_name(suffix));
-    File::create(&path).unwrap_or_else(|e| panic!("未対サロゲート名のファイルを作れない: {e:?}"));
+    File::create(&path)
+        .unwrap_or_else(|e| panic!("cannot create a file with a lone-surrogate name: {e:?}"));
     path
 }
 
-// 一覧が返す `FileItem.path` が実在するパスであること（本 Issue の中核）。
+// The `FileItem.path` that the listing returns is a path that exists (the core of this Issue).
 #[test]
 fn test_list_directory_keeps_lone_surrogate_in_path() {
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
@@ -3159,31 +3345,38 @@ fn test_list_directory_keeps_lone_surrogate_in_path() {
     let items = collect_directory(&fs, root).expect("Failed to list directory");
 
     let entries: Vec<_> = items.iter().filter(|i| i.name != "..").collect();
-    assert_eq!(entries.len(), 1, "列挙結果が想定と違う: {:?}", entries);
+    assert_eq!(
+        entries.len(),
+        1,
+        "the enumeration result differs from the expectation: {:?}",
+        entries
+    );
     let item = entries[0];
 
-    // 表示名は lossy な `String` のままでよい（U+FFFD になる）。パスだけが無損失であればよい。
+    // The display name may stay a lossy `String` (it becomes U+FFFD). It is enough that only the
+    // path is lossless.
     assert!(
         item.name.contains('\u{FFFD}'),
-        "前提が崩れている: 表示名が lossy でない: {:?}",
+        "the premise collapsed: the display name is not lossy: {:?}",
         item.name
     );
 
     assert_eq!(
         item.path.file_name().map(wide_of),
         Some(wide_of(&lone_surrogate_name("item.txt"))),
-        "項目パスの名前が元の UTF-16 と違う"
+        "the name of the item path differs from the original UTF-16"
     );
     assert_eq!(item.path, created);
     assert!(
         std::fs::metadata(&item.path).is_ok(),
-        "一覧が返したパスが実在しない: {:?}",
+        "the path the listing returned does not exist: {:?}",
         item.path
     );
 }
 
-// 未対サロゲートを名前に持つ**フォルダー**の中身を列挙できること。列挙パターン
-// （`<dir>\*`）を `String` で組んでいると、ここで存在しないディレクトリを見にいく。
+// The contents of a **folder** whose name has a lone surrogate can be enumerated. If the
+// enumeration pattern (`<dir>\*`) were built with a `String`, it would look at a nonexistent
+// directory here.
 #[test]
 fn test_list_directory_inside_lone_surrogate_directory() {
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
@@ -3192,8 +3385,8 @@ fn test_list_directory_inside_lone_surrogate_directory() {
     std::fs::write(dir.join("child.txt"), "x").expect("Failed to create child");
 
     let fs = LocalFileSystem::new();
-    let items =
-        collect_directory(&fs, &dir).unwrap_or_else(|e| panic!("{:?} の列挙に失敗: {:?}", dir, e));
+    let items = collect_directory(&fs, &dir)
+        .unwrap_or_else(|e| panic!("enumeration of {:?} failed: {:?}", dir, e));
 
     let names: Vec<&str> = items
         .iter()
@@ -3203,7 +3396,7 @@ fn test_list_directory_inside_lone_surrogate_directory() {
     assert_eq!(names, vec!["child.txt"]);
 }
 
-// `get_item` / `set_attributes` / `update_timestamps` が同じ名前で通ること。
+// `get_item` / `set_attributes` / `update_timestamps` work with the same name.
 #[test]
 fn test_query_and_attribute_ops_on_lone_surrogate() {
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
@@ -3212,31 +3405,32 @@ fn test_query_and_attribute_ops_on_lone_surrogate() {
 
     let item = fs
         .get_item(&path)
-        .unwrap_or_else(|e| panic!("get_item に失敗: {:?}", e));
+        .unwrap_or_else(|e| panic!("get_item failed: {:?}", e));
     assert_eq!(item.path, path);
     assert_eq!(item.file_type, FileType::File);
 
     let hidden = windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_HIDDEN.0;
     fs.set_attributes(&path, hidden)
-        .unwrap_or_else(|e| panic!("set_attributes に失敗: {:?}", e));
+        .unwrap_or_else(|e| panic!("set_attributes failed: {:?}", e));
     assert_eq!(
         fs.get_item(&path).expect("get_item").attributes & hidden,
         hidden,
-        "属性が実体へ反映されていない"
+        "the attribute was not reflected in the real item"
     );
 
     let stamp = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
     fs.update_timestamps(&path, None, Some(stamp), None, None)
-        .unwrap_or_else(|e| panic!("update_timestamps に失敗: {:?}", e));
+        .unwrap_or_else(|e| panic!("update_timestamps failed: {:?}", e));
     assert_eq!(
         fs.get_item(&path).expect("get_item").last_modified,
         Some(stamp),
-        "更新日時が実体へ反映されていない"
+        "the modification time was not reflected in the real item"
     );
 }
 
-// `GetLongPathNameW` の往復で名前が落ちないこと。長形化はコピー/削除の照合キーの土台で、
-// ここが化けると Undo 用の捕捉（`TransferDest` / `TrashedItem`）が突き合わせに失敗する。
+// The name must not be lost in the round trip of `GetLongPathNameW`. Long-form conversion is the
+// foundation of the check key for copy/delete, and if it collapses here, the capture for Undo
+// (`TransferDest` / `TrashedItem`) fails at matching.
 #[test]
 fn test_get_long_path_name_keeps_lone_surrogate() {
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
@@ -3246,23 +3440,24 @@ fn test_get_long_path_name_keeps_lone_surrogate() {
     assert_eq!(
         long.file_name().map(wide_of),
         Some(wide_of(&lone_surrogate_name("long.txt"))),
-        "長形化で名前が落ちた: {:?}",
+        "the name was lost in the long-form conversion: {:?}",
         long
     );
-    // ドライブレターの大文字化（UTF-16 のまま行う）が効いていること。
+    // The uppercasing of the drive letter (done in UTF-16 as it is) takes effect.
     let head: Vec<u16> = wide_of(long.as_os_str()).into_iter().take(2).collect();
     if head.len() == 2 && head[1] == u16::from(b':') {
         assert!(
             u8::try_from(head[0]).is_ok_and(|c| c.is_ascii_uppercase()),
-            "ドライブレターが大文字化されていない: {:?}",
+            "the drive letter was not uppercased: {:?}",
             long
         );
     }
 }
 
-// 8.3 に収まらない名前も実表記へ直ること（#2264）。`GetLongPathNameW` は短い名前として一致した
-// 構成要素しか直さないので、長い名前を大小違いで渡すと入力どおりの表記が返っていた。
-// 現在パスがその表記で確定し、`folder_views` のフォルダー別設定が引けなかった。
+// A name that does not fit in 8.3 is also corrected to the real spelling (#2264).
+// `GetLongPathNameW` corrects only the components that matched as a short name, so when a long
+// name was passed in a different case, the spelling came back as typed. The current path settled
+// on that spelling and the per-folder settings of `folder_views` could not be looked up.
 #[test]
 fn real_case_path_fixes_long_names_typed_in_other_case() {
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
@@ -3275,15 +3470,16 @@ fn real_case_path_fixes_long_names_typed_in_other_case() {
         query::real_case_path(&typed),
         root.join("NfLongParent").join("ChildFolderName")
     );
-    // ドライブのルートは構成要素を引かず、ドライブレターだけ揃える。
+    // The drive root does not look up components; only the drive letter is aligned.
     assert_eq!(
         query::real_case_path(Path::new(r"c:\")),
         PathBuf::from(r"C:\")
     );
 }
 
-// ジャンクションを経由するパスはリンクの位置のまま実表記へ直ること（#2264）。リンク先へ
-// 解決すると、利用者が入ったフォルダーとは別の場所が現在パスになる。
+// A path through a junction is corrected to the real spelling while keeping the link's position
+// (#2264). If it were resolved to the link target, a place different from the folder the user
+// entered would become the current path.
 #[test]
 fn real_case_path_keeps_the_junction_position() {
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
@@ -3297,13 +3493,14 @@ fn real_case_path_keeps_the_junction_position() {
     assert_eq!(
         query::real_case_path(&typed),
         link.join("ChildFolderName"),
-        "リンクの名前のまま実表記へ直ること（リンク先へ飛ばない）"
+        "corrected to the real spelling keeping the link's name (does not jump to the target)"
     );
 }
 
-// ワイルドカードを含む入力を、パターンに当たった実在の別フォルダーへすり替えないこと。
-// 構成要素は `FindFirstFileW` へパターンとして渡る。守っているのは 2 段——存在確認
-// （`GetLongPathNameW` の失敗で打ち切る）と、大小を除いた一致の判定——で、両方を外すとここが落ちる。
+// Input containing a wildcard must not be swapped for a different existing folder that matched
+// the pattern. Components are passed to `FindFirstFileW` as a pattern. There are 2 stages of
+// protection — the existence check (cut off by the failure of `GetLongPathNameW`) and the
+// judgment of a match ignoring case — and removing both makes this fail.
 #[test]
 fn real_case_path_does_not_expand_wildcards() {
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
@@ -3316,9 +3513,11 @@ fn real_case_path_does_not_expand_wildcards() {
     }
 }
 
-// 存在しないパスは入力のまま返ること（`GetLongPathNameW` の失敗時と同じ契約）。途中まで実在する
-// パスでも、実在する前半を大小違いで書いた部分を直さない——直すなら構成要素を引いたということで、
-// 届かない共有では構成要素の数だけ待ちが重なる（`GetLongPathNameW` の失敗で打ち切っていない）。
+// A nonexistent path is returned as typed (the same contract as on failure of
+// `GetLongPathNameW`). Even for a path that exists partway, the part where the existing first
+// half was written in a different case is not corrected — correcting it would mean the
+// components were looked up, and on an unreachable share the waits would pile up by the number
+// of components (it is not being cut off by the failure of `GetLongPathNameW`).
 #[test]
 fn real_case_path_returns_missing_paths_unchanged() {
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
@@ -3329,8 +3528,9 @@ fn real_case_path_returns_missing_paths_unchanged() {
     assert_eq!(query::real_case_path(&typed), typed);
 }
 
-// 8.3 短縮名で渡したパスも長い名前の実表記へ直ること（`canonicalize_path` の実体が
-// `real_case_path` に替わっても 8.3 展開を落とさない）。
+// A path passed with 8.3 short names is also corrected to the real spelling of the long names
+// (the 8.3 expansion is not lost even if the substance of `canonicalize_path` is replaced by
+// `real_case_path`).
 #[test]
 fn real_case_path_expands_short_names() {
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
@@ -3338,17 +3538,18 @@ fn real_case_path_expands_short_names() {
     let long = root.join("NfShortNameExpand");
     std::fs::create_dir(&long).expect("Failed to create dir");
     let Some(short) = crate::infrastructure::win32_path::short_path(&long) else {
-        eprintln!("skip: 8.3 短縮名が生成されないボリューム");
+        eprintln!("skip: a volume that does not generate 8.3 short names");
         return;
     };
     if short == long {
-        eprintln!("skip: 8.3 短縮名が生成されないボリューム");
+        eprintln!("skip: a volume that does not generate 8.3 short names");
         return;
     }
     assert_eq!(query::real_case_path(&short), long, "{short:?}");
 }
 
-// 未対サロゲートを含む名前も落とさずに実表記へ直ること（#1563 の契約）。
+// A name containing a lone surrogate is also corrected to the real spelling without being lost
+// (the contract of #1563).
 #[test]
 fn real_case_path_keeps_lone_surrogate() {
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
@@ -3363,7 +3564,8 @@ fn real_case_path_keeps_lone_surrogate() {
     );
 }
 
-// コピー（`IFileOperation`）が同じ名前で通り、Undo 用の実宛先まで捕捉できること。
+// A copy (`IFileOperation`) works with the same name, and even the actual destination for Undo
+// can be captured.
 #[test]
 fn test_copy_lone_surrogate_item() {
     let _com = ComScope::new();
@@ -3386,30 +3588,37 @@ fn test_copy_lone_surrogate_item() {
             None,
             None,
         )
-        .unwrap_or_else(|e| panic!("copy_items に失敗: {:?}", e));
+        .unwrap_or_else(|e| panic!("copy_items failed: {:?}", e));
 
     let copied = dest_dir.join(lone_surrogate_name("copy.txt"));
-    assert!(copied.is_file(), "コピー先が作られていない: {:?}", copied);
-    assert_eq!(outcomes.len(), 1, "実宛先の捕捉件数が違う: {:?}", outcomes);
+    assert!(copied.is_file(), "the copy was not created: {:?}", copied);
+    assert_eq!(
+        outcomes.len(),
+        1,
+        "the captured count of actual destinations differs: {:?}",
+        outcomes
+    );
     assert_eq!(outcomes[0].src, src);
     assert_eq!(
         outcomes[0].dest.file_name().map(wide_of),
         copied.file_name().map(wide_of)
     );
-    // `IShellItem` の表示名を厳密な UTF-16 デコードで受けていると、この名前では空文字に
-    // なって実宛先を捕捉できない。捕捉漏れは安全側で「上書きした」と見なされ、その項目が
-    // 黙って Undo 対象から外れる——宛先パス自体はフォールバックで同じ値になるため、
-    // ここを見ないと捕捉漏れに気づけない。
+    // If the display name of `IShellItem` is received with a strict UTF-16 decode, it becomes an
+    // empty string for this name and the actual destination cannot be captured. A missed capture
+    // falls to the safe side and is regarded as "overwritten", and that item is silently dropped
+    // from the Undo targets — the destination path itself becomes the same value through the
+    // fallback, so a missed capture goes unnoticed unless this is checked.
     assert!(
         !outcomes[0].overwrote,
-        "実宛先を捕捉できていない（上書き扱いになり Undo 対象から外れる）"
+        "actual destination not captured (treated as an overwrite, dropped from Undo targets)"
     );
 }
 
-// 未対サロゲート**だけ**が違う 2 件を一度にコピーしたとき、実宛先が取り違えられないこと
-// （PR#1567 レビュー P2）。照合キー（`match_key`）が `String` を経由すると両者は同じ
-// U+FFFD のキーへ潰れ、`build_outcomes` の `find` が 2 件目にも 1 件目の捕捉結果を返す
-// ——Undo が別のファイルを消しにいく。
+// When 2 items that differ **only** in the lone surrogate are copied at once, the actual
+// destinations must not be mixed up (PR#1567 review P2). If the check key (`match_key`) goes
+// through `String`, both collapse into the same U+FFFD key, and the `find` of `build_outcomes`
+// returns the capture result of the 1st item for the 2nd as well — Undo goes to delete a
+// different file.
 #[test]
 fn test_copy_two_items_differing_only_in_lone_surrogate() {
     let _com = ComScope::new();
@@ -3419,16 +3628,17 @@ fn test_copy_two_items_differing_only_in_lone_surrogate() {
     let dest_dir = temp_dir.path().join("dest");
     std::fs::create_dir(&dest_dir).expect("Failed to create dest dir");
 
-    // 名前が異なるのは先頭の未対サロゲートだけ。lossy にすると両方 "\u{FFFD}pair.txt"。
+    // The only difference in the names is the leading lone surrogate. Made lossy, both are
+    // "\u{FFFD}pair.txt".
     let a = src_dir.join(lone_surrogate_name_with(0xD83D, "pair.txt"));
     let b = src_dir.join(lone_surrogate_name_with(0xD83E, "pair.txt"));
-    File::create(&a).unwrap_or_else(|e| panic!("a を作れない: {e:?}"));
-    File::create(&b).unwrap_or_else(|e| panic!("b を作れない: {e:?}"));
+    File::create(&a).unwrap_or_else(|e| panic!("cannot create a: {e:?}"));
+    File::create(&b).unwrap_or_else(|e| panic!("cannot create b: {e:?}"));
     assert_ne!(wide_of(a.as_os_str()), wide_of(b.as_os_str()));
     assert_eq!(
         a.to_string_lossy(),
         b.to_string_lossy(),
-        "前提が崩れている: lossy にしても 2 件が区別できてしまう"
+        "the premise collapsed: the 2 items can be told apart even when made lossy"
     );
 
     let fs = LocalFileSystem::new();
@@ -3445,9 +3655,14 @@ fn test_copy_two_items_differing_only_in_lone_surrogate() {
             None,
             None,
         )
-        .unwrap_or_else(|e| panic!("copy_items に失敗: {:?}", e));
+        .unwrap_or_else(|e| panic!("copy_items failed: {:?}", e));
 
-    assert_eq!(outcomes.len(), 2, "捕捉件数が違う: {:?}", outcomes);
+    assert_eq!(
+        outcomes.len(),
+        2,
+        "the captured count differs: {:?}",
+        outcomes
+    );
     for (src, expected_name) in [
         (&a, lone_surrogate_name_with(0xD83D, "pair.txt")),
         (&b, lone_surrogate_name_with(0xD83E, "pair.txt")),
@@ -3455,19 +3670,20 @@ fn test_copy_two_items_differing_only_in_lone_surrogate() {
         let o = outcomes
             .iter()
             .find(|o| wide_of(o.src.as_os_str()) == wide_of(src.as_os_str()))
-            .unwrap_or_else(|| panic!("{:?} の結果が無い", src));
+            .unwrap_or_else(|| panic!("there is no result for {:?}", src));
         assert_eq!(
             o.dest.file_name().map(wide_of),
             Some(wide_of(&expected_name)),
-            "実宛先を取り違えている（Undo が別のファイルを消す）"
+            "the actual destinations were mixed up (Undo deletes a different file)"
         );
-        assert!(!o.overwrote, "上書き扱いになっている: {:?}", o);
-        assert!(o.dest.is_file(), "コピー先が無い: {:?}", o.dest);
+        assert!(!o.overwrote, "it is treated as an overwrite: {:?}", o);
+        assert!(o.dest.is_file(), "there is no copy: {:?}", o.dest);
     }
 }
 
-// ごみ箱送りでも `(元パス, ごみ箱内パス)` を捕捉できること＝Undo（復元）が効くこと。
-// ごみ箱内アイテムの parsing 名も同じ経路で受け取るため、こちらは削除の側から見る。
+// Even when sending to the Recycle Bin, `(original path, path inside the Recycle Bin)` can be
+// captured = Undo (restore) works. The parsing name of an item inside the Recycle Bin is also
+// received through the same route, so this is looked at from the deletion side.
 #[test]
 fn test_trash_lone_surrogate_item_is_undoable() {
     let _com = ComScope::new();
@@ -3476,19 +3692,20 @@ fn test_trash_lone_surrogate_item_is_undoable() {
 
     let fs = LocalFileSystem::new();
     let (_trash, result) = Recycled::send(&fs, std::slice::from_ref(&path));
-    let trashed = result.unwrap_or_else(|e| panic!("delete_items に失敗: {:?}", e));
+    let trashed = result.unwrap_or_else(|e| panic!("delete_items failed: {:?}", e));
 
-    assert!(std::fs::metadata(&path).is_err(), "削除されていない");
+    assert!(std::fs::metadata(&path).is_err(), "it was not deleted");
     assert_eq!(
         trashed.len(),
         1,
-        "ごみ箱内パスを捕捉できていない（Undo できない）: {:?}",
+        "the path inside the Recycle Bin was not captured (cannot Undo): {:?}",
         trashed
     );
     assert_eq!(trashed[0].src, path);
 }
 
-// 恒久削除が同じ名前で通ること（ごみ箱を汚さない側で見る）。
+// Permanent deletion works with the same name (looked at from the side that does not dirty the
+// Recycle Bin).
 #[test]
 fn test_permanently_delete_lone_surrogate_item() {
     let _com = ComScope::new();
@@ -3497,26 +3714,28 @@ fn test_permanently_delete_lone_surrogate_item() {
 
     let fs = LocalFileSystem::new();
     fs.delete_items_permanently(std::slice::from_ref(&path), None, None, None, None)
-        .unwrap_or_else(|e| panic!("delete_items_permanently に失敗: {:?}", e));
+        .unwrap_or_else(|e| panic!("delete_items_permanently failed: {:?}", e));
 
     assert!(
         std::fs::metadata(&path).is_err(),
-        "削除されていない: {:?}",
+        "it was not deleted: {:?}",
         path
     );
 }
 
-/// `get_item` はドライブルートの属性を読めない（#1620）。
+/// `get_item` cannot read the attributes of a drive root (#1620).
 ///
-/// これはツリーの `A`（属性変更）が**ドライブのルートを対象にしない**根拠そのもの。実装は
-/// `FindFirstFileW` 一本で、Win32 の仕様としてルートディレクトリは検索できない
-/// （実測: `FindFirstFileW(r"C:\")` は `ERROR_FILE_NOT_FOUND`）。ツリーには実ドライブのノードが
-/// 並ぶので、旧属性の唯一の供給元が落ちるこの経路を入口で塞いでいる
-/// （[`FilePropertiesController::handle_show_tree_attributes`](crate::presentation::windows::window_state::FilePropertiesController)）。
+/// This is the very basis for the tree's `A` (attribute change) **not targeting the root of a
+/// drive**. The implementation relies on `FindFirstFileW` alone, and by the Win32 specification
+/// a root directory cannot be searched (measured: `FindFirstFileW(r"C:\")` gives
+/// `ERROR_FILE_NOT_FOUND`). The tree lines up nodes of real drives, so this route, where the
+/// only supplier of the old attributes falls, is blocked at the entry point
+/// ([`FilePropertiesController::handle_show_tree_attributes`](crate::presentation::windows::window_state::FilePropertiesController)).
 ///
-/// この前提が崩れた（＝ルートも読めるようになった）ら、入口のガードを見直せるのでここが落ちる。
-/// 併せて `GetFileAttributesW` 相当なら読めること（`std::fs::metadata` は成功する）も測り、
-/// 「読む手段が無い」ではなく「この実装では読めない」であることを残す。
+/// If this premise collapses (= the root becomes readable too), the guard at the entry point can
+/// be reviewed, so this fails. It also measures that it can be read by the equivalent of
+/// `GetFileAttributesW` (`std::fs::metadata` succeeds), leaving it on record that it is not "there
+/// is no means of reading" but "this implementation cannot read it".
 #[test]
 fn get_item_cannot_read_a_drive_root() {
     let fs = LocalFileSystem::new();
@@ -3524,33 +3743,37 @@ fn get_item_cannot_read_a_drive_root() {
 
     assert!(
         std::fs::metadata(root).is_ok(),
-        "前提: ルート自体は実在し、別 API なら属性を読める"
+        "precondition: the root itself exists, and its attributes can be read through another API"
     );
     let res = fs.get_item(root);
     assert!(
         res.is_err(),
-        "FindFirstFileW はルートを検索できない（読めるようになったら入口のガードを見直す）"
+        "FindFirstFileW cannot search the root (if it becomes readable, review the entry guard)"
     );
-    // ただし **`PathNotFound` は名乗らない**（#1673）。ルートは `ERROR_FILE_NOT_FOUND` で
-    // 失敗するが実在しており、`PathNotFound` はコードベース全体で「確かに無い」の契約
-    // （`exists_from_lookup` / `presence_from_app_error` がそれだけを「無い」に写し、後戻り
-    // できない動作の根拠になる）。コードだけで分類するとそこが「消えた」側へ倒れる。
+    // However it **does not claim `PathNotFound`** (#1673). The root fails with
+    // `ERROR_FILE_NOT_FOUND` but does exist, and `PathNotFound` is, across the codebase, the
+    // contract of "certainly absent" (`exists_from_lookup` / `presence_from_app_error` map only
+    // that to "absent", which becomes the basis of irreversible actions). If classified by the
+    // code alone, that falls to the "gone" side.
     assert!(
         !matches!(res, Err(crate::domain::error::AppError::PathNotFound(_))),
-        "実在するルートを不在として分類してはならない"
+        "an existing root must not be classified as absent"
     );
 }
 
-/// 列挙が返す属性は 0 にならない（#1621）。
+/// The attributes returned by the enumeration are never 0 (#1621).
 ///
-/// これは属性一括変更の Undo が「旧値が空か」を判定**しない**根拠そのもの。属性ダイアログへ
-/// 到達できるのは `supports_attribute_change()` が真＝ローカル FS だけで、旧属性の供給元は
-/// ここで測っている `FindFirstFileW` の `dwFileAttributes`。**全属性を落としても
-/// `FILE_ATTRIBUTE_NORMAL`（0x80）が立つ**ので「空の旧属性」という状態が作れない
-/// （タイムスタンプ側は `Option` が空になりうるので `is_undoable` が旧値を見る, #1621）。
+/// This is the very basis for the Undo of a bulk attribute change **not** judging "is the old
+/// value empty". The only way to reach the attribute dialog is `supports_attribute_change()`
+/// being true = the local FS only, and the supplier of the old attributes is the
+/// `dwFileAttributes` of `FindFirstFileW` measured here. **Even if all attributes are dropped,
+/// `FILE_ATTRIBUTE_NORMAL` (0x80) is set**, so the state "empty old attributes" cannot be made
+/// (on the timestamp side the `Option` can be empty, so `is_undoable` looks at the old value,
+/// #1621).
 ///
-/// 併せて `set_attributes(_, 0)` が**実変更**（全属性クリア）であることも測る。0 を書き戻す
-/// Undo は日時側のような黙った no-op にはならない。この前提が崩れたらここが落ちる。
+/// It also measures that `set_attributes(_, 0)` is a **real change** (clearing all attributes).
+/// An Undo that writes back 0 does not become a silent no-op like the timestamp side. If this
+/// premise collapses, this fails.
 #[test]
 fn enumerated_attributes_are_never_zero() {
     const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
@@ -3563,12 +3786,12 @@ fn enumerated_attributes_are_never_zero() {
 
     let fs = LocalFileSystem::new();
     fs.set_attributes(&cleared, 0)
-        .unwrap_or_else(|e| panic!("set_attributes(0) に失敗: {:?}", e));
+        .unwrap_or_else(|e| panic!("set_attributes(0) failed: {:?}", e));
 
     assert_eq!(
         fs.get_item(&cleared).expect("get_item").attributes,
         FILE_ATTRIBUTE_NORMAL,
-        "属性を全部落としても 0 にはならず NORMAL が立つ"
+        "even when all attributes are dropped it does not become 0, and NORMAL is set"
     );
 
     let items = collect_directory(&fs, temp_path).expect("Failed to list directory");
@@ -3579,136 +3802,143 @@ fn enumerated_attributes_are_never_zero() {
         .collect();
     assert!(
         zero.is_empty(),
-        "属性 0 の項目が列挙された（旧属性が「空」になりうることになる）: {:?}",
+        "an item with attribute 0 was enumerated (old attributes could be \"empty\"): {:?}",
         zero
     );
 }
 
-/// 空のフォルダーは `remove_empty_dir` で消せる（#2029）。
+/// An empty folder can be removed with `remove_empty_dir` (#2029).
 #[test]
 fn remove_empty_dir_removes_an_empty_folder() {
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let target = temp_dir.path().join("empty");
-    std::fs::create_dir(&target).expect("フォルダー作成");
+    std::fs::create_dir(&target).expect("create the folder");
 
     let fs = LocalFileSystem::new();
     let outcome = fs
         .remove_empty_dir(&target)
-        .expect("空のフォルダーは消せること");
+        .expect("an empty folder can be removed");
 
     assert_eq!(
         outcome,
         crate::domain::file_system::EmptyDirRemoval::Removed
     );
-    assert!(!target.exists(), "フォルダーが残っている");
+    assert!(!target.exists(), "the folder remains");
 }
 
-/// 子を持つフォルダーは `remove_empty_dir` が拒み、フォルダーも子も残る（#2029）。
+/// `remove_empty_dir` refuses a folder with a child, and both the folder and the child remain
+/// (#2029).
 ///
-/// `std::fs::remove_dir` を `remove_dir_all` 相当へ変えると子ごと消えてしまう変異を
-/// この一致が検出する。
+/// This match detects the mutation where changing `std::fs::remove_dir` to the equivalent of
+/// `remove_dir_all` deletes the child along with it.
 #[test]
 fn remove_empty_dir_refuses_a_folder_with_a_child_and_keeps_it() {
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let target = temp_dir.path().join("not_empty");
-    std::fs::create_dir(&target).expect("フォルダー作成");
+    std::fs::create_dir(&target).expect("create the folder");
     let child = target.join("child.txt");
-    File::create(&child).expect("子ファイル作成");
+    File::create(&child).expect("create the child file");
 
     let fs = LocalFileSystem::new();
     let result = fs.remove_empty_dir(&target);
 
-    assert!(result.is_err(), "空でないフォルダーは消せてはならない");
-    assert!(target.exists(), "フォルダー自体が消えてしまった");
-    assert!(child.exists(), "子ファイルが消えてしまった");
+    assert!(result.is_err(), "a non-empty folder must not be removable");
+    assert!(target.exists(), "the folder itself was removed");
+    assert!(child.exists(), "the child file was removed");
 }
 
-/// `remove_zone_identifier` が `FileSystem::as_writable()` 経由の `WritableFileSystem` 契約を
-/// 通って実ストリームを消すこと（#1373）。
+/// `remove_zone_identifier` removes the real stream through the `WritableFileSystem` contract
+/// reached via `FileSystem::as_writable()` (#1373).
 #[test]
 fn remove_zone_identifier_goes_through_the_writable_contract() {
     use crate::domain::file_system::WritableFileSystem;
 
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let path = temp_dir.path().join("downloaded.txt");
-    std::fs::write(&path, b"x").expect("ファイル作成");
+    std::fs::write(&path, b"x").expect("create the file");
     let stream_path = format!("{}:Zone.Identifier", path.display());
-    std::fs::write(&stream_path, b"[ZoneTransfer]\r\nZoneId=3\r\n").expect("ストリーム作成");
+    std::fs::write(&stream_path, b"[ZoneTransfer]\r\nZoneId=3\r\n").expect("create the stream");
 
     let fs = LocalFileSystem::new();
     let writable: &dyn WritableFileSystem =
-        FileSystem::as_writable(&fs).expect("LocalFileSystem は WritableFileSystem を持つ");
+        FileSystem::as_writable(&fs).expect("LocalFileSystem has WritableFileSystem");
 
     assert!(writable.supports_zone_identifier_removal());
     assert!(
         writable
             .remove_zone_identifier(&path)
-            .expect("remove_zone_identifier に失敗")
+            .expect("remove_zone_identifier failed")
     );
     assert!(
         std::fs::metadata(&stream_path).is_err(),
-        "Zone.Identifier ストリームが残っている"
+        "the Zone.Identifier stream remains"
     );
 }
 
-/// `query::direct_modified` は中身の変化を直接 stat で追える（#2327）。一覧
-/// （`FindFirstFileW`）や `get_item` が無期限に古いままなのに対する直接 stat の役割そのもの。
+/// `query::direct_modified` can follow a change of the contents by a direct stat (#2327). This
+/// is the very role of a direct stat, as opposed to the listing (`FindFirstFileW`) and
+/// `get_item`, which stay stale indefinitely.
 #[test]
 fn direct_modified_sees_a_change_inside_the_folder() {
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let child = temp_dir.path().join("child");
-    std::fs::create_dir(&child).expect("子フォルダー作成");
+    std::fs::create_dir(&child).expect("create the child folder");
 
-    let t0 = query::direct_modified(&child).expect("直接 stat できるはず");
+    let t0 = query::direct_modified(&child).expect("a direct stat should be possible");
 
     std::thread::sleep(Duration::from_millis(50));
-    std::fs::write(child.join("new.txt"), b"x").expect("子フォルダー内へ書き込み");
+    std::fs::write(child.join("new.txt"), b"x").expect("write into the child folder");
 
-    let t1 = query::direct_modified(&child).expect("直接 stat できるはず");
+    let t1 = query::direct_modified(&child).expect("a direct stat should be possible");
     assert!(
         t1 > t0,
-        "子フォルダーへの書き込みが直接 stat の値へ反映されるはず: t0={t0:?}, t1={t1:?}"
+        "a write to the child folder should show in the direct stat: t0={t0:?}, t1={t1:?}"
     );
 
     let missing = temp_dir.path().join("no-such-child");
     assert_eq!(
         query::direct_modified(&missing),
         None,
-        "存在しないパスは None のはず"
+        "a nonexistent path should be None"
     );
 }
 
-/// 実パスの既知フォルダー（ダウンロード）の表示名は Explorer と同じシェル表示名（#2320）。
-/// 日本語環境では「ダウンロード」、英語環境では両方 `Downloads` で、環境によらず一致する。
-/// 配線が外れると日本語環境で `Downloads` になって落ちる。
+/// The display name of the real-path known folder (Downloads) is the same shell display name as
+/// Explorer's (#2320). In a Japanese environment it is `ダウンロード`, and in an English
+/// environment both are `Downloads`, so they match regardless of the environment. If the wiring
+/// comes off, it becomes `Downloads` in a Japanese environment and this fails.
 #[test]
 fn display_name_of_known_folder_matches_shell_display_name() {
     use windows::Win32::UI::Shell::{FOLDERID_Downloads, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
     let _com = ComScope::new();
-    // SAFETY: 成功時の PWSTR は CoTaskMemAlloc 確保で、文字列へ写した後に解放する。
+    // SAFETY: on success the PWSTR is allocated with CoTaskMemAlloc, and is freed after being
+    // copied into a string.
     let downloads = unsafe {
         let pwstr = SHGetKnownFolderPath(&FOLDERID_Downloads, KF_FLAG_DEFAULT, None)
-            .expect("FOLDERID_Downloads を解決できるはず");
-        let path = pwstr.to_string().expect("UTF-16 として読めるはず");
+            .expect("FOLDERID_Downloads should be resolvable");
+        let path = pwstr.to_string().expect("should be readable as UTF-16");
         windows::Win32::System::Com::CoTaskMemFree(Some(pwstr.0 as *const _));
         std::path::PathBuf::from(path)
     };
     if crate::infrastructure::network_path::is_network_path(&downloads) {
-        // NAS へリダイレクトされた環境では表へ入れない仕様（英名のまま）。
+        // In an environment redirected to a NAS, it is by design not put into the table (it
+        // stays the English name).
         return;
     }
     let expected = crate::infrastructure::drives_root_filesystem::shell_display_name(
         &downloads.to_string_lossy(),
     )
-    .expect("ダウンロードのシェル表示名を引けるはず");
+    .expect("the shell display name of Downloads should be obtainable");
     assert_eq!(
         LocalFileSystem::new().get_display_name(&downloads),
         Some(expected)
     );
 }
 
-/// 既知フォルダーの名前は `file_name()` より優先される（#2320）。表は実機の言語で決まる
-/// （英語環境では空）ので、偽の表で環境によらず表明する。表が答えない場所は従来どおり。
+/// The name of a known folder takes precedence over `file_name()` (#2320). The table is decided
+/// by the language of the real machine (empty in an English environment), so a fake table is
+/// used to assert regardless of the environment. Places the table does not answer for are as
+/// before.
 #[test]
 fn display_name_prefers_known_folder_name_over_file_name() {
     let known = |path: &Path| {
@@ -3728,8 +3958,9 @@ fn display_name_prefers_known_folder_name_over_file_name() {
     );
 }
 
-/// 既知フォルダーでない場所の表示名は従来どおり（#2320 の退行防止）。通常のフォルダーは
-/// フォルダー名（既知フォルダーと同名でも）、ドライブルートは `C:`。
+/// The display name of a place that is not a known folder is as before (preventing a regression
+/// of #2320). An ordinary folder gets the folder name (even if it has the same name as a known
+/// folder), and a drive root gets `C:`.
 #[test]
 fn display_name_of_ordinary_folder_and_drive_root_unchanged() {
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
@@ -3743,10 +3974,12 @@ fn display_name_of_ordinary_folder_and_drive_root_unchanged() {
     );
 }
 
-/// ボリュームの判定（#2621）。出所が 1 件でも宛先と違うボリュームなら「書き直す」。
+/// The judgment of volumes (#2621). If even 1 source is on a volume different from the
+/// destination, it "rewrites".
 ///
-/// 先頭の 1 件だけ見る変異（兄弟がジャンクションで別ボリュームに解決されるのを見落とす）と、
-/// 解決できないときに偽へ倒す変異（照合を飛ばして出所を消しうる）で落ちる。
+/// It fails with a mutation that looks only at the first item (overlooking that a sibling
+/// resolves to another volume through a junction) and with a mutation that falls to false when
+/// it cannot be resolved (which could delete the source by skipping the verification).
 #[test]
 fn move_rewrites_data_checks_every_source_and_fails_safe() {
     let identity = |p: &Path| -> Option<Vec<u16>> {
@@ -3787,7 +4020,7 @@ fn move_rewrites_data_checks_every_source_and_fails_safe() {
     ));
 }
 
-/// 同じボリュームの中の移動は書き直さない（実ボリュームで解く）。
+/// A move within the same volume does not rewrite (resolved with the real volume).
 #[test]
 fn native_move_within_one_volume_does_not_rewrite_data() {
     let temp = TempDir::new().unwrap();
@@ -3803,13 +4036,14 @@ fn native_move_within_one_volume_does_not_rewrite_data() {
     ));
 }
 
-/// `supports_exclusive_create` の宣言（#1391）を実 FS で裏付ける。チェックサムファイルの作成は
-/// 「`create_file` が既存を拒否する」ことに頼って他者のファイルを守るので、宣言が真なのに
-/// `create_file` が既存を切り詰めるよう変わったら、ここで落ちる。
+/// Backs the declaration of `supports_exclusive_create` (#1391) with a real FS. Creating a
+/// checksum file protects other people's files by relying on "`create_file` refuses an existing
+/// one", so if the declaration is true but `create_file` changes to truncate an existing file,
+/// this fails.
 #[test]
 fn exclusive_create_declaration_matches_create_file() {
     let fs = LocalFileSystem::new();
-    let writable = fs.as_writable().expect("LocalFileSystem は書ける");
+    let writable = fs.as_writable().expect("LocalFileSystem is writable");
     assert!(writable.supports_exclusive_create());
 
     let tmp = tempfile::tempdir().unwrap();
@@ -3822,11 +4056,11 @@ fn exclusive_create_declaration_matches_create_file() {
     assert_eq!(
         std::fs::read(tmp.path().join("out.sha256")).unwrap(),
         b"someone else's",
-        "既存の中身を変えない"
+        "the existing contents are not changed"
     );
 }
 
-// ---- #1464 圧縮 / 暗号化 / 非インデックスの属性変更 ----
+// ---- #1464 attribute changes for compression / encryption / not-indexed ----
 
 pub(super) mod ntfs_attribute_tests {
     use super::*;
@@ -3842,9 +4076,10 @@ pub(super) mod ntfs_attribute_tests {
         std::fs::metadata(path).expect("metadata").file_attributes()
     }
 
-    /// `path` のボリュームが圧縮（`FILE_FILE_COMPRESSION`）を報告するか。報告しないときだけ
-    /// ログを出して `false`（テストを飛ばす）。報告するなら `true` で、以降の `Unsupported` は
-    /// 退行として失敗させる——黙って緑にしない。
+    /// Whether the volume of `path` reports compression (`FILE_FILE_COMPRESSION`). Only when it
+    /// does not report it, log and return `false` (skip the test). If it reports it, return
+    /// `true`, and a later `Unsupported` is failed as a regression — it is not silently made
+    /// green.
     pub(in crate::infrastructure::local_filesystem) fn compression_available(
         path: &Path,
         what: &str,
@@ -3855,11 +4090,11 @@ pub(super) mod ntfs_attribute_tests {
 
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
         let mut root = vec![0u16; 261];
-        // SAFETY: `wide` は NUL 終端、`root` は書き込み先の可変バッファ。
+        // SAFETY: `wide` is NUL-terminated, and `root` is a mutable buffer to write into.
         let got_root = unsafe { GetVolumePathNameW(PCWSTR(wide.as_ptr()), &mut root) }.is_ok();
         let mut flags = 0u32;
         let supported = got_root
-            // SAFETY: `root` は `GetVolumePathNameW` が NUL 終端で書いたパス。
+            // SAFETY: `root` is the path that `GetVolumePathNameW` wrote NUL-terminated.
             && unsafe {
                 GetVolumeInformationW(
                     PCWSTR(root.as_ptr()),
@@ -3873,7 +4108,9 @@ pub(super) mod ntfs_attribute_tests {
             .is_ok()
             && flags & FILE_FILE_COMPRESSION != 0;
         if !supported {
-            eprintln!("skip {what}: 一時ディレクトリのボリュームが圧縮を報告しない");
+            eprintln!(
+                "skip {what}: the volume of the temporary directory does not report compression"
+            );
         }
         supported
     }
@@ -3893,10 +4130,10 @@ pub(super) mod ntfs_attribute_tests {
         for target in [&file, &dir] {
             let cur = attrs(target);
             fs.set_attributes(target, cur | C).expect("compress");
-            assert_eq!(attrs(target) & C, C, "{target:?} に C が立つ");
+            assert_eq!(attrs(target) & C, C, "C is set on {target:?}");
             let cur = attrs(target);
             fs.set_attributes(target, cur & !C).expect("decompress");
-            assert_eq!(attrs(target) & C, 0, "{target:?} から C が消える");
+            assert_eq!(attrs(target) & C, 0, "C is cleared from {target:?}");
         }
     }
 
@@ -3915,8 +4152,8 @@ pub(super) mod ntfs_attribute_tests {
         fs.set_attributes(&file, attrs(&file) | C)
             .expect("compress readonly");
         let a = attrs(&file);
-        assert_eq!(a & (R | C), R | C, "R と C が両方立つ: {a:#x}");
-        // 後始末（読み取り専用だと TempDir の削除が失敗しうる）。
+        assert_eq!(a & (R | C), R | C, "both R and C are set: {a:#x}");
+        // Cleanup (if it stays read-only, deleting the TempDir can fail).
         fs.set_attributes(&file, a & !R & !C).expect("cleanup");
     }
 
@@ -3933,8 +4170,9 @@ pub(super) mod ntfs_attribute_tests {
         assert_eq!(attrs(&file) & N, 0);
     }
 
-    /// mask の外のビット（圧縮 C）は、渡した値が 0 でも実際の属性のまま残る（#1464）。
-    /// 退行（mask の外を値どおり 0 にして解凍する）で C が消えて落ちる。
+    /// A bit outside the mask (compression C) stays as the real attribute even if the passed
+    /// value is 0 (#1464). It fails when C disappears in a regression (making the outside of the
+    /// mask 0 as given and decompressing).
     #[test]
     fn set_attributes_masked_keeps_bits_outside_mask() {
         const H: u32 = 0x2;
@@ -3947,20 +4185,20 @@ pub(super) mod ntfs_attribute_tests {
         }
         fs.set_attributes(&file, attrs(&file) | C)
             .expect("compress");
-        assert_eq!(attrs(&file) & C, C, "前提: C が立っている");
+        assert_eq!(attrs(&file) & C, C, "precondition: C is set");
 
-        // 古い値（C 無し）+ H を、mask=H で適用する。
+        // Apply an old value (without C) + H with mask=H.
         let stale = attrs(&file) & !C;
         fs.set_attributes_masked(&file, stale | H, H)
             .expect("masked");
         let a = attrs(&file);
-        assert_eq!(a & C, C, "mask の外の C が残る: {a:#x}");
-        assert_eq!(a & H, H, "H が付く: {a:#x}");
+        assert_eq!(a & C, C, "C outside the mask remains: {a:#x}");
+        assert_eq!(a & H, H, "H is attached: {a:#x}");
 
         fs.set_attributes_masked(&file, 0, H | C).expect("cleanup");
     }
 
-    /// mask のビットだけが外れ、他（読み取り専用 R）は残る。
+    /// Only the masked bit is cleared, and the others (read-only R) remain.
     #[test]
     fn set_attributes_masked_clears_only_masked_bit() {
         const H: u32 = 0x2;
@@ -3972,13 +4210,13 @@ pub(super) mod ntfs_attribute_tests {
 
         fs.set_attributes_masked(&file, 0, H).expect("clear H");
         let a = attrs(&file);
-        assert_eq!(a & H, 0, "H が外れる: {a:#x}");
-        assert_eq!(a & R, R, "R は残る: {a:#x}");
+        assert_eq!(a & H, 0, "H is cleared: {a:#x}");
+        assert_eq!(a & R, R, "R remains: {a:#x}");
 
         fs.set_attributes(&file, a & !R).expect("cleanup");
     }
 
-    #[ignore = "EncryptFileW は初回にユーザーの証明書ストアへ EFS 証明書を自動生成し、実行環境を恒久的に変えるため手動実行のみ"]
+    #[ignore = "EncryptFileW automatically generates an EFS certificate in the user's certificate store on first use and permanently changes the execution environment, so it is run manually only"]
     #[test]
     fn set_attributes_encrypt_ok_or_unsupported() {
         let tmp = TempDir::new().expect("tempdir");
@@ -3990,24 +4228,25 @@ pub(super) mod ntfs_attribute_tests {
                 assert_eq!(
                     attrs(&file) & E,
                     E,
-                    "Ok なのに E が立たない（黙った no-op）"
+                    "E is not set although Ok (a silent no-op)"
                 );
                 fs.set_attributes(&file, attrs(&file) & !E)
                     .expect("decrypt");
-                assert_eq!(attrs(&file) & E, 0, "解除で E が消える");
+                assert_eq!(attrs(&file) & E, 0, "E is cleared by the unblock");
             }
             Err(AppError::Unsupported) => {
-                eprintln!("encrypt: この環境では非対応（Unsupported）");
+                eprintln!("encrypt: not supported in this environment (Unsupported)");
             }
-            Err(e) => panic!("Ok でも Unsupported でもない: {e:?}"),
+            Err(e) => panic!("neither Ok nor Unsupported: {e:?}"),
         }
     }
 }
 
-// ─── open_overwrite_existing（#1369）───────────────────────────────────────
+// ─── open_overwrite_existing (#1369) ───────────────────────────────────────
 
-/// 隠し属性のファイルを置き換えられ、隠し属性が残る。`File::create`（CREATE_ALWAYS）で実装すると
-/// アクセス拒否で失敗する（成功しても属性が消える）。
+/// A file with the hidden attribute can be replaced, and the hidden attribute remains. If
+/// implemented with `File::create` (CREATE_ALWAYS), it fails with access denied (or the
+/// attribute disappears even on success).
 #[test]
 fn open_overwrite_existing_keeps_hidden_attribute() {
     use std::io::Write;
@@ -4021,7 +4260,7 @@ fn open_overwrite_existing_keeps_hidden_attribute() {
 
     let mut w = fs
         .open_overwrite_existing(&path)
-        .unwrap_or_else(|e| panic!("隠し属性のファイルを開けない: {e:?}"));
+        .unwrap_or_else(|e| panic!("cannot open a file with the hidden attribute: {e:?}"));
     w.write_all(b"new").expect("write");
     w.flush().expect("flush");
     drop(w);
@@ -4030,21 +4269,26 @@ fn open_overwrite_existing_keeps_hidden_attribute() {
     assert_eq!(
         fs.get_item(&path).expect("get_item").attributes & hidden,
         hidden,
-        "隠し属性が消えた"
+        "the hidden attribute disappeared"
     );
 }
 
-/// 無いパスは作らずに失敗する（置き換え専用の口で、新規作成に化けない）。
+/// A path that does not exist fails without being created (it is a replace-only entry, and does
+/// not turn into a new creation).
 #[test]
 fn open_overwrite_existing_does_not_create() {
     let dir = TempDir::new().expect("tempdir");
     let path = dir.path().join("missing.txt");
     let fs = LocalFileSystem::new();
     assert!(fs.open_overwrite_existing(&path).is_err());
-    assert!(!path.exists(), "無いパスにファイルが作られた");
+    assert!(
+        !path.exists(),
+        "a file was created at a path that did not exist"
+    );
 }
 
-/// 仮想ごみ箱（#1434）: UNC は文字列の形だけで対象になる（`\\?\UNC\` の拡張表記も）。
+/// Virtual Trash (#1434): a UNC path is a target by the shape of the string alone (the extended
+/// notation `\\?\UNC\` too).
 #[test]
 fn unc_paths_support_virtual_trash() {
     let fs = LocalFileSystem::new();
@@ -4052,7 +4296,8 @@ fn unc_paths_support_virtual_trash() {
     assert!(fs.supports_virtual_trash(Path::new(r"\\?\UNC\server\share\a")));
 }
 
-/// 仮想ごみ箱（#1434）: 固定ディスク（実機のシステムドライブ）はシェルのごみ箱を使うので対象外。
+/// Virtual Trash (#1434): a fixed disk (the system drive of the real machine) uses the shell's
+/// Recycle Bin, so it is out of scope.
 #[test]
 fn fixed_system_drive_does_not_support_virtual_trash() {
     let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_string());
@@ -4060,8 +4305,9 @@ fn fixed_system_drive_does_not_support_virtual_trash() {
     assert!(!fs.supports_virtual_trash(Path::new(&format!(r"{drive}\Windows\a.txt"))));
 }
 
-/// 仮想ごみ箱（#1434）の分類規則。ドライブ種別を差し替えて、リムーバブル・ネットワークだけが
-/// 真になること、`\\?\C:\` の長形式もドライブ文字として扱うこと、判定できない形は偽であることを守る。
+/// The classification rule of the Virtual Trash (#1434). With the drive type swapped out, it
+/// guards that only removable and network drives are true, that the long form `\\?\C:\` is also
+/// treated as a drive letter, and that a form that cannot be judged is false.
 #[test]
 fn virtual_trash_location_rule_depends_on_drive_type() {
     let types = |letter: char| match letter.to_ascii_lowercase() {
@@ -4081,7 +4327,7 @@ fn virtual_trash_location_rule_depends_on_drive_type() {
     assert_eq!(classify_location(r"\\?\C:\x"), PathLocation::Drive('C'));
 }
 
-/// ローカルの `item_location` は境界パスをそのまま物理パスにする（UNC も同じ）。
+/// The local `item_location` makes the boundary path a physical path as it is (UNC likewise).
 #[test]
 fn item_location_matches_resolver_identity() {
     let fs = LocalFileSystem::new();
@@ -4095,7 +4341,7 @@ fn item_location_matches_resolver_identity() {
     }
 }
 
-/// 取得コピーのゾーンはファイル自身のマークをそのまま返す（#2896）。
+/// The zone of a fetched copy returns the file's own mark as it is (#2896).
 #[test]
 fn fetched_copy_zone_reads_the_file_itself() {
     use crate::domain::zone_identifier::ZoneId;
