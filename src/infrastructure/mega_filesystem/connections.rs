@@ -1,38 +1,44 @@
-//! MEGA 接続の共有ホルダー（#2536）。
+//! The shared holder of MEGA connections (#2536).
 //!
-//! アプリ全体で 1 インスタンスを [`Arc`] 共有し、スキーム解決（[`MegaFileSystem`] の取得）と
-//! 接続プロファイル／資格情報の永続化を集約する。Seafile の
-//! [`SeafileConnections`](crate::infrastructure::seafile_filesystem::SeafileConnections) と同型。
+//! One instance is shared app-wide via [`Arc`], and it gathers scheme resolution (obtaining the
+//! [`MegaFileSystem`]) and the persistence of connection profiles / credentials. It has the same
+//! shape as Seafile's
+//! [`SeafileConnections`](crate::infrastructure::seafile_filesystem::SeafileConnections).
 //!
-//! # エンドポイント同一性
+//! # Endpoint identity
 //!
-//! **ホスト固定（`mega.nz`）＋ログイン名**で識別する。ログイン名は MEGA のログイン名（メール
-//! アドレス。大小を区別しないので小文字に正規化する）。同じ端末で複数アカウントを同時に使えるよう
-//! identity に含める。
+//! It is identified by **a fixed host (`mega.nz`) + the login name**. The login name is MEGA's login
+//! name (an email address; it is not case-sensitive, so it is normalized to lowercase). It is
+//! included in the identity so that several accounts can be used at the same time on the same
+//! machine.
 //!
-//! # 保存するのはセッションだけ
+//! # Only the session is stored
 //!
-//! 永続化・キャッシュに載る資格情報は [`Credential::MegaSession`] のみ。パスワードは
-//! [`login`](MegaConnections::login) の引数として通り過ぎるだけで、`register` には型として渡らない。
+//! The only credentials that go into persistence or the cache are [`Credential::MegaSession`]. The
+//! password merely passes through as an argument of [`login`](MegaConnections::login), and is never
+//! handed to `register` as a type.
 //!
-//! **Seafile と違い、接続の削除でサーバー側のセッションを閉じる（`sml`）。** Seafile のトークンは
-//! 利用者ごとに 1 本で何度ログインしても同じ値になるため、失効させると他クライアントまで
-//! ログアウトされる。MEGA のセッションはログインごとに別物なので、閉じても他に影響しない。
-//! 閉じる通信は**バックグラウンドのスレッドで行い、結果を待たない**（接続の管理ダイアログ＝UI
-//! スレッドから呼ばれるため。オフラインでも削除は即座に終わる）。失敗しても削除は続ける
-//! （ベストエフォート）。
+//! **Unlike Seafile, deleting a connection closes the session on the server side (`sml`).**
+//! Seafile's token is one per user and has the same value however many times one logs in, so
+//! revoking it would also log out the other clients. A MEGA session is separate for every login, so
+//! closing it affects nothing else. The closing communication is **done on a background thread and
+//! its result is not awaited** (because it is called from the connection management dialog = the UI
+//! thread; the deletion finishes immediately even offline). The deletion continues even if it fails
+//! (best effort).
 //!
-//! # 解決では通信しない
+//! # Resolution does not communicate
 //!
-//! [`resolve`](MegaConnections::resolve) はスキームの解決（UI スレッド）から呼ばれるので、保存済み
-//! セッションを**再開せずに**持つ FS を返す（[`MegaFileSystem::with_pending_session`]）。再開は
-//! 最初の操作（ワーカースレッド）で行う。SFTP / Seafile の解決もクライアントを組むだけで通信しない。
+//! [`resolve`](MegaConnections::resolve) is called from scheme resolution (the UI thread), so it
+//! returns an FS that holds the saved session **without resuming it**
+//! ([`MegaFileSystem::with_pending_session`]). Resuming happens on the first operation (a worker
+//! thread). The resolution of SFTP / Seafile also only builds the client and does not communicate.
 //!
-//! # 失効したセッション
+//! # An expired session
 //!
-//! 再開が `Unauthorized` で失敗しても、保存済みの資格情報は**消さない**（Seafile も失効したトークンを
-//! 自動では消さない）。一時的な失敗で資格情報を失わないためで、利用者が再ログインして
-//! [`register`](MegaConnections::register) すれば上書きされる。
+//! Even if resuming fails with `Unauthorized`, the saved credentials are **not deleted** (Seafile
+//! too does not automatically delete an expired token). This is so that credentials are not lost to
+//! a transient failure, and when the user logs in again and calls
+//! [`register`](MegaConnections::register) they are overwritten.
 
 use crate::domain::connection_profile::ConnectionProfile;
 use crate::domain::connection_registry::ConnectionRegistry;
@@ -49,29 +55,34 @@ use crate::infrastructure::mega_filesystem::repository::MegaConnectionRepository
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
-/// 接続プロファイルのスキーム名。
+/// The scheme name of the connection profile.
 pub(crate) const MEGA_SCHEME: &str = "mega";
-/// ホストは固定（利用者が選べるサーバーは無い）。
+/// The host is fixed (there is no server the user can choose).
 pub(crate) const MEGA_HOST: &str = "mega.nz";
 
-/// ログイン名の正規形（前後の空白を除いて小文字）。MEGA はログイン名の大小を区別しない
-/// （[`MegaClient::login`] も同じ正規化をしてからサーバーへ送る）。
+/// The canonical form of a login name (lowercase, with surrounding whitespace removed). MEGA is not
+/// case-sensitive about login names ([`MegaClient::login`] also applies the same normalization
+/// before sending to the server).
 fn normalize_login(login: &str) -> String {
     login.trim().to_lowercase()
 }
 
-/// ログイン名から MEGA のエンドポイントプロファイルを組み立てる。
+/// Builds a MEGA endpoint profile from a login name.
 ///
-/// ログイン名を **`username` と `path` の両方**に入れる。`username` は表示・resolve の照合に使う
-/// 正規化済みの名前。`path` は [`ConnectionProfile::credential_key`] が `scheme/host/port/path` からしか
-/// キーを作らないため——ここに入れないと、別アカウントが**同じ DPAPI ファイルを奪い合う**。
+/// The login name goes into **both `username` and `path`**. `username` is the normalized name used
+/// for display and for matching in resolve. `path` is needed because
+/// [`ConnectionProfile::credential_key`] builds the key only from `scheme/host/port/path` — without
+/// it here, different accounts would **fight over the same DPAPI file**.
 ///
-/// `path` には生のログイン名でなく、**可逆で英数字だけの符号化**（`u` + UTF-8 の小文字 hex）を入れる。
-/// `credential_key` は英数字と `-` 以外を `_` に潰すので、生のまま入れると `a.b@x` と `a_b@x`
-/// （`a+b@x` も）が同じキーになり、片方の登録がもう片方のセッションを上書きして別人の FS が返る。
+/// `path` takes not the raw login name but a **reversible, alphanumeric-only encoding** (`u` + the
+/// lowercase hex of the UTF-8). `credential_key` collapses everything other than alphanumerics and
+/// `-` into `_`, so putting the raw name in would make `a.b@x` and `a_b@x` (and `a+b@x`) the same
+/// key, and the registration of one would overwrite the session of the other and return someone
+/// else's FS.
 ///
-/// MEGA の接続 identity を決める**単一ソース**。接続管理 UI は編集で接続先が置き換わったかを
-/// [`ConnectionProfile::same_endpoint`] で判定するため、ここから作ったプロファイルを使う。
+/// The **single source** that decides the identity of a MEGA connection. The connection management
+/// UI judges whether the endpoint was replaced by an edit with [`ConnectionProfile::same_endpoint`],
+/// so use a profile built from here.
 pub fn endpoint_profile(login: &str) -> ConnectionProfile {
     let login = normalize_login(login);
     ConnectionProfile {
@@ -86,17 +97,17 @@ pub fn endpoint_profile(login: &str) -> ConnectionProfile {
     }
 }
 
-/// [`MegaConnections::login`] の結果。
+/// The result of [`MegaConnections::login`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum LoginOutcome {
-    /// ログイン成功。保存用の資格情報（[`Credential::MegaSession`]）。
+    /// Login succeeded. The credentials for saving ([`Credential::MegaSession`]).
     LoggedIn(Credential),
-    /// 2FA が有効で、ワンタイムコードが必要。
+    /// 2FA is enabled and a one-time code is needed.
     MfaRequired,
 }
 
-/// ログイン済みのセッションを保存用の資格情報にする。マスター鍵は `ECB(セッション鍵, マスター鍵)` の
-/// 形でしか入らない（[`MegaSession::to_blob`]）。
+/// Turns a logged-in session into credentials for saving. The master key goes in only in the form
+/// `ECB(session key, master key)` ([`MegaSession::to_blob`]).
 fn session_credential(login: &str, session: &MegaSession) -> Credential {
     Credential::MegaSession {
         username: normalize_login(login),
@@ -104,15 +115,16 @@ fn session_credential(login: &str, session: &MegaSession) -> Credential {
     }
 }
 
-/// MEGA 接続の共有ホルダー。
+/// The shared holder of MEGA connections.
 pub struct MegaConnections {
-    /// プロファイル（JSON）／資格情報（DPAPI）の永続化。
+    /// Persistence of profiles (JSON) / credentials (DPAPI).
     repository: MegaConnectionRepository,
-    /// エンドポイント（`credential_key`）→ 生成済みの [`MegaFileSystem`] のキャッシュ。
+    /// Cache from endpoint (`credential_key`) → the [`MegaFileSystem`] already created.
     cache: RwLock<HashMap<String, Arc<MegaFileSystem>>>,
-    /// API のエンドポイント（本番は [`MEGA_API_BASE`]。テストは mockito の URL）。
+    /// The API endpoint ([`MEGA_API_BASE`] in production; the mockito URL in tests).
     api_base: String,
-    /// 直近の `forget` が起こしたセッションを閉じるスレッド（テストが完了を待つため）。
+    /// The thread that closes the session, started by the latest `forget` (so that tests can wait
+    /// for it to finish).
     #[cfg(test)]
     last_close: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
 }
@@ -124,7 +136,7 @@ impl Default for MegaConnections {
 }
 
 impl MegaConnections {
-    /// 既定パスのリポジトリでホルダーを構築する。
+    /// Builds the holder with the repository at the default paths.
     pub fn new() -> Self {
         Self {
             repository: MegaConnectionRepository::new(),
@@ -135,14 +147,14 @@ impl MegaConnections {
         }
     }
 
-    /// テスト用: 既定パスのホルダーを `Arc` で返す（配線テストのダミー用）。
+    /// For tests: returns the holder at the default paths as an `Arc` (as a dummy for wiring tests).
     #[cfg(test)]
     pub(crate) fn for_test() -> Arc<Self> {
         Arc::new(Self::new())
     }
 
-    /// テスト用: 一時パスのリポジトリと API のエンドポイントを注入して構築する（実データ・実サーバーに
-    /// 触れない）。
+    /// For tests: builds it by injecting a repository at temporary paths and the API endpoint (so
+    /// that real data and the real server are not touched).
     #[cfg(test)]
     pub(super) fn with_repository(repository: MegaConnectionRepository, api_base: String) -> Self {
         Self {
@@ -157,17 +169,20 @@ impl MegaConnections {
         MegaClient::new(self.api_base.clone())
     }
 
-    /// ログイン名とパスワード（と任意のワンタイムコード）でログインし、保存用の資格情報を得る。
+    /// Logs in with the login name and password (and an optional one-time code), and obtains the
+    /// credentials for saving.
     ///
-    /// 2FA が有効でコードが無いときは [`LoginOutcome::MfaRequired`] を返す（呼び出し側がコード欄を
-    /// 出して再度呼ぶ）。資格情報・コードの拒否は [`AppError::AuthenticationError`]。
+    /// When 2FA is enabled and there is no code it returns [`LoginOutcome::MfaRequired`] (the caller
+    /// shows the code field and calls again). A rejection of the credentials or the code is
+    /// [`AppError::AuthenticationError`].
     pub fn login(
         &self,
         email: &str,
         password: &str,
         mfa: Option<&str>,
     ) -> Result<LoginOutcome, AppError> {
-        // 接続ダイアログ（UI スレッド）から同期で呼ばれるので、待ちの上限を締めた方針で送る。
+        // It is called synchronously from the connection dialog (the UI thread), so send it with a
+        // policy that tightens the upper limit of waiting.
         let client = self
             .new_client()?
             .with_retry_policy(RetryPolicy::interactive());
@@ -184,11 +199,12 @@ impl MegaConnections {
         }
     }
 
-    /// 保存したセッションから [`MegaFileSystem`] を組み立てる。
+    /// Builds a [`MegaFileSystem`] from the saved session.
     ///
-    /// `validate` が真なら**ここで再開して確かめる**（`us` を 1 往復。失効していれば
-    /// [`AppError::Unauthorized`]）。偽なら再開せずに持ち、最初の操作で再開させる（モジュール doc の
-    /// 「解決では通信しない」）。`MegaSession` 以外の資格情報は未設定扱い。
+    /// If `validate` is true it **resumes and checks here** (one round trip of `us`; if expired,
+    /// [`AppError::Unauthorized`]). If false it holds the session without resuming and lets the first
+    /// operation resume it ("Resolution does not communicate" in the module doc). Credentials other
+    /// than `MegaSession` are treated as unset.
     fn build_fs(
         &self,
         profile: &ConnectionProfile,
@@ -208,8 +224,9 @@ impl MegaConnections {
                 blob,
             )));
         }
-        // 確かめは待ちの上限を締めた使い捨てのクライアントで行い、FS には**既定の方針**の
-        // クライアントへセッションを渡す（対話用の方針がワーカーの転送にまで残らないように）。
+        // The check is done with a throwaway client whose upper limit of waiting is tightened, and
+        // the session is handed to a client with the **default policy** for the FS (so that the
+        // interactive policy does not remain through to the worker's transfers).
         let probe = self
             .new_client()?
             .with_retry_policy(RetryPolicy::interactive());
@@ -219,25 +236,29 @@ impl MegaConnections {
         Ok(Arc::new(MegaFileSystem::new(Arc::new(client), login)))
     }
 
-    /// 接続の確立後に呼ぶ: プロファイル（＋任意でセッション）を永続化し、[`MegaFileSystem`] を
-    /// 生成してキャッシュし、それを返す。
+    /// Called after a connection is established: persists the profile (plus, optionally, the
+    /// session), creates and caches the [`MegaFileSystem`], and returns it.
     ///
-    /// `profile` は [`endpoint_profile`] で作ったもの。`credential` は [`Credential::MegaSession`]
-    /// でなければならない（パスワードはここへ渡らない）。**永続化の前にセッションを再開して確かめる**
-    /// ので、失効・破損したセッションでは何も保存・キャッシュしない。`save` が偽なら**以前保存した
-    /// セッションファイルを削除する**（「保存しない」は状態の宣言で、残すと編集でチェックを外しても
-    /// 古いセッションで自動再接続できてしまう）。
+    /// `profile` is one built with [`endpoint_profile`]. `credential` must be a
+    /// [`Credential::MegaSession`] (the password is not passed here). **It resumes the session and
+    /// checks it before persisting**, so with an expired or corrupt session nothing is saved or
+    /// cached. If `save` is false it **deletes the previously saved session file** ("do not save" is
+    /// a declaration of state, and if it were left, the old session could automatically reconnect
+    /// even after the check is unchecked in an edit).
     ///
-    /// 同じログイン名の FS が既にキャッシュにあり失効していなければ、**それを返して置き換えない**
-    /// （#2885）。他の接続ホルダーは登録内容（[`Registration`]）が同じときだけ置き換えないが、MEGA は
-    /// ログインのたびに別のセッションになるので、資格情報まで比べると接続管理の「編集」を何も
-    /// 変えずに閉じただけでも置き換わり、旧インスタンスを握る実行中のジョブが次のファイルで
-    /// `FileSystemRetired` になる。ログイン名はキーに入っているので、同じキーで変わりうるのは
-    /// セッションだけ。保つインスタンスへは**確かめたばかりの新しいセッションを差し込む**
-    /// （[`MegaFileSystem::adopt_session`]）——旧セッションがまだ再開されていない・サーバー側で
-    /// 失効に気づかれないまま死んでいる場合でも、再ログイン 1 回で直り、保存したセッションと
-    /// 使うセッションが揃う。失効と分かっている FS（[`MegaFileSystem::is_session_expired`]）だけは
-    /// 置き換えて無効化する。旧セッションはサーバー側で閉じない（置き換えたときと同じ）。
+    /// If an FS for the same login name is already in the cache and has not expired, **it is returned
+    /// and not replaced** (#2885). Other connection holders avoid replacing only when the
+    /// registration content ([`Registration`]) is the same, but MEGA gets a different session on
+    /// every login, so comparing down to the credentials would replace it even when the
+    /// connection management "Edit" is closed without changing anything, and a running job holding
+    /// the old instance would get `FileSystemRetired` on the next file. The login name is in the
+    /// key, so the only thing that can change under the same key is the session. **The newly
+    /// verified session is inserted** into the instance that is kept ([`MegaFileSystem::adopt_session`])
+    /// — even when the old session has not been resumed yet, or is dead without the server side
+    /// having noticed it expired, one new login fixes it, and the saved session and the session in
+    /// use match. Only an FS known to be expired ([`MegaFileSystem::is_session_expired`]) is replaced
+    /// and invalidated. The old session is not closed on the server side (the same as when it was
+    /// replaced).
     ///
     /// [`Registration`]: crate::infrastructure::connection_filesystem::Registration
     pub fn register(
@@ -246,8 +267,9 @@ impl MegaConnections {
         credential: Credential,
         save: bool,
     ) -> Result<Arc<MegaFileSystem>, AppError> {
-        // 先に FS を組み立てて種別と有効性を検査し、不正なら何も永続化しない。接続ダイアログの
-        // 直後（利用者がログインを待っている）なので、ここでは再開して確かめる。
+        // Build the FS first and check the kind and validity, and persist nothing if invalid. This
+        // is right after the connection dialog (the user is waiting for the login), so here it
+        // resumes and checks.
         let fs = self.build_fs(profile, Some(&credential), true)?;
         let mut profile = profile.clone();
         profile.credential_kind = Some(credential.kind());
@@ -258,8 +280,8 @@ impl MegaConnections {
             self.repository.delete_credential(&profile)?;
         }
         let key = profile.credential_key();
-        // 確かめと挿入は 1 つのロックの中で行う（間に `resolve` が挿入した FS を黙って
-        // retire しない）。
+        // The check and the insertion are done inside one lock (so as not to silently retire an FS
+        // that `resolve` inserted in between).
         let mut cache = self.cache.write().unwrap_or_else(|e| e.into_inner());
         if let Some(cached) = cache.get(&key)
             && !cached.is_session_expired()
@@ -271,13 +293,13 @@ impl MegaConnections {
         let replaced = cache.insert(key, fs.clone());
         drop(cache);
         if let Some(old) = replaced {
-            // 置き換えられた旧インスタンス（失効済み）は無効化する。
+            // Invalidate the old instance that was replaced (already expired).
             old.retire();
         }
         Ok(fs)
     }
 
-    /// 保存済み接続プロファイルの一覧を返す。
+    /// Returns the list of saved connection profiles.
     pub fn list(&self) -> Vec<ConnectionProfile> {
         self.repository.load_all()
     }
@@ -290,19 +312,22 @@ impl MegaConnections {
             .cloned()
     }
 
-    /// ログイン名の [`MegaFileSystem`] を解決する。
+    /// Resolves the [`MegaFileSystem`] of a login name.
     ///
-    /// キャッシュヒットならそれを返す。未キャッシュなら保存済みプロファイル／セッションから、
-    /// **再開せずに**持つ FS を作る（通信しない。再開は最初の操作）。プロファイルが未保存、または
-    /// セッションが無い（保存しない選択・復号失敗・`MegaSession` 以外）なら
-    /// [`AppError::ConnectionNotRegistered`]。
+    /// On a cache hit it returns that. If not cached, it builds, from the saved profile / session, an
+    /// FS that holds the session **without resuming it** (no communication; resuming happens on the
+    /// first operation). If the profile is not saved, or there is no session (the choice not to
+    /// save, a decryption failure, anything other than `MegaSession`), it is
+    /// [`AppError::ConnectionNotRegistered`].
     ///
-    /// キャッシュの FS が**最初の操作で失効と分かっていた**（[`MegaFileSystem::is_session_expired`]）
-    /// なら、キャッシュから外して無効化し [`AppError::Unauthorized`] を返す（通信しない）。アドレスバー
-    /// はこれを「未接続」と読んで接続ダイアログへ案内する。資格情報は消さない（モジュール doc 参照）。
+    /// If the cached FS was **found to be expired on its first operation**
+    /// ([`MegaFileSystem::is_session_expired`]), it is removed from the cache, invalidated, and
+    /// [`AppError::Unauthorized`] is returned (no communication). The address bar reads this as "not
+    /// connected" and guides the user to the connection dialog. The credentials are not deleted (see
+    /// the module doc).
     ///
-    /// `login` が空のときは、登録済みの接続が**ちょうど 1 つ**ならそれを使う。複数あるときは黙って
-    /// 先頭を選ばず曖昧として扱う。
+    /// When `login` is empty, if there is **exactly one** registered connection it is used. When
+    /// there are several, it does not silently pick the first and treats the case as ambiguous.
     pub fn resolve(&self, login: &str) -> Result<Arc<MegaFileSystem>, AppError> {
         let login = normalize_login(login);
         if !login.is_empty() {
@@ -314,7 +339,7 @@ impl MegaConnections {
 
         let profile = select_profile(self.repository.load_all(), &login)?;
 
-        // login 空で 1 件に絞れた場合も、そのプロファイルのキャッシュを見る。
+        // Even when an empty login was narrowed to one entry, look at the cache for that profile.
         let key = profile.credential_key();
         if let Some(fs) = self.cached(&key) {
             return self.unless_expired(&key, fs);
@@ -326,7 +351,8 @@ impl MegaConnections {
 
         let fs = self.build_fs(&profile, Some(&credential), false)?;
         let mut cache = self.cache.write().unwrap_or_else(|e| e.into_inner());
-        // 作っている間に別のスレッドが先に登録していたら、そちらを採る（二重に持たない）。
+        // If another thread registered first while this one was building, take that one (do not hold
+        // two).
         if let Some(existing) = cache.get(&key) {
             return Ok(existing.clone());
         }
@@ -334,7 +360,8 @@ impl MegaConnections {
         Ok(fs)
     }
 
-    /// キャッシュの FS が失効と分かっていれば外して無効化し、`Unauthorized` を返す。
+    /// If the cached FS is known to be expired, removes and invalidates it and returns
+    /// `Unauthorized`.
     fn unless_expired(
         &self,
         key: &str,
@@ -354,12 +381,14 @@ impl MegaConnections {
         Err(AppError::Unauthorized)
     }
 
-    /// サーバー側のセッションを閉じる（`sml`）。**ベストエフォート**: 失敗は記録して無視する。
+    /// Closes the session on the server side (`sml`). **Best effort**: a failure is logged and
+    /// ignored.
     ///
-    /// 通信は**バックグラウンドのスレッドで行い、待たない**（呼び出し元は UI スレッド）。閉じる材料
-    /// （接続中ならその FS のクライアント、未接続なら保存済みのセッション）はここで同期に取り出す
-    /// ——呼び出し側はこの直後に資格情報を消すので、スレッドの中で読むと間に合わない。保存が無い・
-    /// 壊れているなら閉じる物が無いので何もしない。戻り値はテストが完了を待つためのもの。
+    /// The communication is **done on a background thread and not awaited** (the caller is the UI
+    /// thread). The material for closing (the FS's client if connected, the saved session if not) is
+    /// taken out synchronously here — the caller deletes the credentials right after this, so
+    /// reading inside the thread would be too late. If nothing is saved or it is broken, there is
+    /// nothing to close and it does nothing. The return value is for tests to wait for completion.
     fn close_server_session(
         &self,
         profile: &ConnectionProfile,
@@ -369,8 +398,8 @@ impl MegaConnections {
             Some(Credential::MegaSession { session, .. }) => b64_decode(&session).ok(),
             _ => None,
         };
-        // 接続中でセッションが再開済みならそのクライアントで閉じる。未再開・未接続なら保存済みの
-        // セッションを再開してから閉じる。
+        // If connected and the session has been resumed, close with that client. If not resumed or
+        // not connected, resume the saved session and then close it.
         let (client, blob) = match mounted {
             Some(fs) if fs.client().session().is_some() => (fs.client().clone(), None),
             Some(fs) => (fs.client().clone(), Some(stored()?)),
@@ -400,8 +429,8 @@ impl MegaConnections {
     }
 }
 
-/// `login`（空なら全件）に一致する保存済みプロファイルを 1 件に絞る。0 件は未登録、複数件は曖昧
-/// （黙って先頭を選ばない）。
+/// Narrows the saved profiles matching `login` (all of them if empty) to one. Zero is not
+/// registered, and several is ambiguous (the first is not silently picked).
 fn select_profile(
     profiles: Vec<ConnectionProfile>,
     login: &str,
@@ -434,11 +463,12 @@ impl ConnectionRegistry for MegaConnections {
             .contains_key(&profile.credential_key())
     }
 
-    /// キャッシュから外し、**外したインスタンスを無効化する**（#1593）。
+    /// Removes it from the cache and **invalidates the instance removed** (#1593).
     ///
-    /// クライアントがセッションを保持しているため、キャッシュから外すだけでは配布済みの `Arc`
-    /// （タブ・実行中ジョブ）が通信を続けられる。[`FileSystem::retire`] でそこも塞ぐ。保存済みの
-    /// セッションは残し、サーバー側のセッションも閉じない（次の移動で再接続できる）。
+    /// The client holds the session, so merely removing it from the cache would let the `Arc`s
+    /// already handed out (tabs, running jobs) keep communicating. [`FileSystem::retire`] closes that
+    /// off as well. The saved session is kept, and the server-side session is not closed either (it
+    /// can reconnect on the next navigation).
     ///
     fn disconnect(&self, profile: &ConnectionProfile) {
         let removed = self
@@ -451,16 +481,18 @@ impl ConnectionRegistry for MegaConnections {
         }
     }
 
-    /// サーバー側のセッションを閉じ（ベストエフォート）、キャッシュから外して無効化し、資格情報
-    /// → プロファイルの順に消す。資格情報の削除が失敗したらプロファイルは残したまま中断する
-    /// （行だけ消えて孤児のセッションが残るのを避ける）。
+    /// Closes the server-side session (best effort), removes it from the cache and invalidates it,
+    /// and deletes the credentials → the profile, in that order. If deleting the credentials fails
+    /// it aborts leaving the profile in place (to avoid the row disappearing while an orphaned
+    /// session remains).
     fn forget(&self, profile: &ConnectionProfile) -> Result<(), AppError> {
         let removed = self
             .cache
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&profile.credential_key());
-        // 閉じる材料は消す前に取り出す（通信はバックグラウンドで、待たない）。
+        // Take out the material for closing before deleting (the communication is in the
+        // background and not awaited).
         let closing = self.close_server_session(profile, removed.as_deref());
         #[cfg(test)]
         {

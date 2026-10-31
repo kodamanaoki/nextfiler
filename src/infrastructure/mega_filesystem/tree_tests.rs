@@ -1,5 +1,6 @@
-//! `tree` のテスト。暗号化した `f` 相当の入力をテスト内で組み立てて復号を通す。
-//! 組み立てには M1 の `crypto`（SDK の公式ベクトルで検証済み）を使う。
+//! Tests of `tree`. They assemble an input equivalent to an encrypted `f` inside the test and pass
+//! it through decryption. The assembly uses M1's `crypto` (verified against the SDK's official
+//! vectors).
 
 use num_bigint::BigUint;
 use serde_json::json;
@@ -15,7 +16,7 @@ const MASTER: [u8; 16] = [
     0x10, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87, 0x98, 0xA9, 0xBA, 0xCB, 0xDC, 0xED, 0xFE, 0x0F,
 ];
 
-// 出所: M1 の `crypto_tests` と同じ Python 生成の 512bit RSA 鍵（p, q は 256bit）。
+// Source: the same Python-generated 512-bit RSA key as M1's `crypto_tests` (p and q are 256-bit).
 const RSA_P: &str = "b4b7efb9194539d84ec39511f8cb9e5e62318424c2b95a10837889d0e0a819e9";
 const RSA_Q: &str = "c85814d7c1c18798860af554424cc4aac13a44cf9814e4995c4c925e080b4bbd";
 const RSA_D: &str = "989d39ad47f50149917dd9a9354b1e29956dbee9a42570783ad62ba5cc2ef674d4149a7b6b729e665bb09325be01a776ae8207d0a402eb6dfd4ec8d90eaf181";
@@ -35,7 +36,7 @@ fn session() -> MegaSession {
     }
 }
 
-/// 属性 `c`（フィンガープリント）: crc 16 バイト + バイト数 + mtime（リトルエンディアン）。
+/// The attribute `c` (the fingerprint): crc 16 bytes + byte count + mtime (little-endian).
 fn fingerprint(mtime: u64) -> String {
     let mut bytes = vec![0xAB; 16];
     let mut le = Vec::new();
@@ -95,7 +96,7 @@ fn file(h: &str, p: &str, name: &str, size: u64, mtime: Option<u64>) -> RawNode 
     }
 }
 
-/// ルート `ROOT0000`・ごみ箱 `RUBBISH0`・Vault `VAULT000` を持つ素の一覧。
+/// A bare listing with the root `ROOT0000`, the trash `RUBBISH0` and the Vault `VAULT000`.
 fn base_nodes() -> Vec<RawNode> {
     vec![
         raw("ROOT0000", "", 2),
@@ -121,7 +122,7 @@ fn tree_decrypts_names_and_keeps_duplicates() {
     let tree = tree_of(vec![
         folder("DIR00001", "ROOT0000", "docs"),
         file("FILE0001", "DIR00001", "a.txt", 10, None),
-        // 同じ親に同名が 2 件（MEGA は名前の一意性を課さない）。
+        // Two of the same name under the same parent (MEGA does not impose unique names).
         file("FILE0002", "DIR00001", "a.txt", 20, None),
         file("FILE0003", "DIR00001", "b.txt", 30, None),
     ]);
@@ -137,14 +138,14 @@ fn tree_decrypts_names_and_keeps_duplicates() {
     assert_eq!(dir.created, 1_700_000_000);
 
     let kids = tree.children("DIR00001");
-    assert_eq!(kids.len(), 3, "同名も潰さない");
+    assert_eq!(kids.len(), 3, "same names are not collapsed");
     let same = tree.children_named("DIR00001", "a.txt", |a, b| a == b);
     assert_eq!(same.len(), 2);
     assert_eq!(
         same.iter().map(|n| n.size).collect::<Vec<_>>(),
         vec![10, 20]
     );
-    // 比較関数は呼び出し側が決める（大文字小文字を無視する FS 向け）。
+    // The caller decides the comparison function (for an FS that ignores case).
     let folded = tree.children_named("DIR00001", "B.TXT", |a, b| a.eq_ignore_ascii_case(b));
     assert_eq!(folded.len(), 1);
 
@@ -152,7 +153,7 @@ fn tree_decrypts_names_and_keeps_duplicates() {
     assert!(matches!(f.key, Some(NodeKey::File { .. })));
     assert_eq!(f.size, 30);
     assert!(f.attributes.is_some());
-    // 鍵の値は Debug に出ない。
+    // The key values do not appear in Debug.
     assert_eq!(format!("{:?}", f.key), "Some(NodeKey::File(..))");
 }
 
@@ -162,19 +163,19 @@ fn tree_keeps_nodes_without_name_or_key_without_panicking() {
     {
         let key = [b'N'; 16];
         no_name.k = format!("{ME}:{}", encrypted_key(&key));
-        // `n` の無い属性。
+        // Attributes without `n`.
         no_name.a = b64_encode(&encrypt_attributes(&key, &json!({"z": 1})));
     }
     let mut no_key = file("NOKEY001", "ROOT0000", "x", 1, None);
     no_key.k = String::new();
     let mut broken_attr = folder("BROKEN01", "ROOT0000", "x");
-    broken_attr.a = b64_encode(&[7u8; 32]); // 鍵違いの復号結果は MEGA の接頭辞を持たない
+    broken_attr.a = b64_encode(&[7u8; 32]); // a decryption result under the wrong key lacks MEGA's prefix
     let mut bad_base64 = folder("BADB6401", "ROOT0000", "x");
     bad_base64.a = "!!!!".to_string();
     let mut share_only = file("SHARE001", "ROOT0000", "x", 1, None);
     share_only.k = format!("OTHERHND:{}", encrypted_key(&file_key(1)));
     let mut short_key = file("SHORT001", "ROOT0000", "x", 1, None);
-    short_key.k = format!("{ME}:{}", encrypted_key(&[1u8; 16])); // ファイルなのに 16 バイト
+    short_key.k = format!("{ME}:{}", encrypted_key(&[1u8; 16])); // 16 bytes though it is a file
     let mut unknown_kind = raw("UNKNOWN1", "ROOT0000", 99);
     unknown_kind.k = "x".to_string();
 
@@ -193,7 +194,7 @@ fn tree_keeps_nodes_without_name_or_key_without_panicking() {
     ] {
         let node = tree
             .get(handle)
-            .unwrap_or_else(|| panic!("{handle} が無い"));
+            .unwrap_or_else(|| panic!("{handle} is missing"));
         assert_eq!(node.name, None, "{handle}");
         assert_eq!(display_name(node), handle);
         assert_eq!(
@@ -204,7 +205,8 @@ fn tree_keeps_nodes_without_name_or_key_without_panicking() {
             1
         );
     }
-    // 属性が読めない理由が「鍵の欠如」のものは key も None、「属性だけ壊れた」ものは key を保つ。
+    // Where the reason the attributes cannot be read is "a missing key", key is also None; where
+    // "only the attributes are broken", key is kept.
     assert!(tree.get("NONAME01").unwrap().key.is_some());
     assert!(tree.get("NONAME01").unwrap().attributes.is_some());
     assert!(tree.get("BROKEN01").unwrap().key.is_some());
@@ -212,7 +214,7 @@ fn tree_keeps_nodes_without_name_or_key_without_panicking() {
     for handle in ["NOKEY001", "SHARE001", "SHORT001"] {
         assert!(tree.get(handle).unwrap().key.is_none(), "{handle}");
     }
-    // 未知の種別は保持しない。
+    // An unknown kind is not kept.
     assert!(tree.get("UNKNOWN1").is_none());
 }
 
@@ -238,7 +240,8 @@ fn tree_decrypts_rsa_encrypted_keys() {
     let mut session = session();
     session.rsa = Some(parse_rsa_private_key(&blob).unwrap());
 
-    // 平文 = ファイル鍵(32) || 詰め物(30)。先頭が 0 でなく、幅 62 バイト（|p| + |q| - 2）。
+    // Plaintext = file key (32) || padding (30). The first byte is not 0, and the width is 62 bytes
+    // (|p| + |q| - 2).
     let packed = file_key(0x41);
     let mut plain = packed.to_vec();
     plain.extend([0x11u8; 30]);
@@ -262,7 +265,7 @@ fn tree_decrypts_rsa_encrypted_keys() {
         with_rsa.get("RSAFILE1").unwrap().name.as_deref(),
         Some("shared.bin")
     );
-    // RSA 鍵が無ければ復号できず、名前なしで保持する。
+    // Without an RSA key it cannot be decrypted, and is kept with no name.
     let without = MegaTree::from_fetch(
         RawFetch {
             nodes,
@@ -275,15 +278,15 @@ fn tree_decrypts_rsa_encrypted_keys() {
 
 #[test]
 fn tree_mtime_from_fingerprint() {
-    // 手で組んだ既知の形: crc(16) + 3 + [0x40, 0xE2, 0x01] = 0x01E240 = 123456。
+    // A known shape assembled by hand: crc(16) + 3 + [0x40, 0xE2, 0x01] = 0x01E240 = 123456.
     let mut bytes = vec![0u8; 16];
     bytes.extend([3, 0x40, 0xE2, 0x01]);
     assert_eq!(mtime_from_fingerprint(&b64_encode(&bytes)), Some(123_456));
-    // バイト数が 0 なら mtime 0。
+    // A byte count of 0 gives mtime 0.
     let mut zero = vec![0u8; 16];
     zero.extend([0, 0xFF]);
     assert_eq!(mtime_from_fingerprint(&b64_encode(&zero)), Some(0));
-    // 不正: バイト数が残りより多い／9 以上／crc だけ／base64 でない。
+    // Malformed: the byte count is more than what remains / 9 or more / crc only / not base64.
     let mut short = vec![0u8; 16];
     short.extend([4, 1, 2]);
     assert_eq!(mtime_from_fingerprint(&b64_encode(&short)), None);
@@ -294,7 +297,7 @@ fn tree_mtime_from_fingerprint() {
     assert_eq!(mtime_from_fingerprint(&b64_encode(&[0u8; 16])), None);
     assert_eq!(mtime_from_fingerprint("!!"), None);
 
-    // ノードには属性 `c` の mtime が載る。フォルダーと `c` の無いファイルは `None`。
+    // A node carries the mtime of the attribute `c`. A folder and a file without `c` give `None`.
     let tree = tree_of(vec![
         file("FILE0001", "ROOT0000", "with.txt", 1, Some(1_600_000_000)),
         file("FILE0002", "ROOT0000", "without.txt", 1, None),
@@ -312,7 +315,7 @@ fn handle_chain_and_is_ancestor() {
         folder("DIR00002", "DIR00001", "b"),
         file("FILE0001", "DIR00002", "c.txt", 1, None),
         folder("TRASHDIR", "RUBBISH0", "old"),
-        // 親が存在しない（共有など）。
+        // The parent does not exist (shared, etc.).
         file("ORPHAN01", "MISSING0", "o.txt", 1, None),
     ]);
     assert_eq!(tree.handle_chain("ROOT0000"), Some(vec![]));
@@ -324,7 +327,7 @@ fn handle_chain_and_is_ancestor() {
             "FILE0001".to_string()
         ])
     );
-    // Cloud Drive の配下でないものは None。
+    // Anything not under the Cloud Drive is None.
     assert_eq!(tree.handle_chain("TRASHDIR"), None);
     assert_eq!(tree.handle_chain("RUBBISH0"), None);
     assert_eq!(tree.handle_chain("ORPHAN01"), None);
@@ -333,14 +336,17 @@ fn handle_chain_and_is_ancestor() {
     assert!(tree.is_ancestor("DIR00001", "FILE0001"));
     assert!(tree.is_ancestor("ROOT0000", "FILE0001"));
     assert!(!tree.is_ancestor("FILE0001", "DIR00001"));
-    assert!(!tree.is_ancestor("DIR00001", "DIR00001"), "真の祖先のみ");
+    assert!(
+        !tree.is_ancestor("DIR00001", "DIR00001"),
+        "proper ancestors only"
+    );
     assert!(!tree.is_ancestor("DIR00001", "TRASHDIR"));
     assert!(!tree.is_ancestor("DIR00001", "NOSUCH00"));
 }
 
 #[test]
 fn handle_chain_survives_a_cycle() {
-    // 壊れた応答（A の親が B、B の親が A）でも止まる。
+    // It stops even with a broken response (A's parent is B and B's parent is A).
     let tree = tree_of(vec![
         folder("CYCLE001", "CYCLE002", "a"),
         folder("CYCLE002", "CYCLE001", "b"),
@@ -359,7 +365,7 @@ fn apply_move_remove_rename_insert() {
         file("FILE0002", "SUB00001", "y.txt", 2, None),
     ]);
 
-    // 移動
+    // Move
     assert!(tree.apply_move("FILE0001", "DIR00002"));
     assert_eq!(
         tree.get("FILE0001").unwrap().parent.as_deref(),
@@ -369,7 +375,7 @@ fn apply_move_remove_rename_insert() {
     assert_eq!(tree.children("DIR00002").len(), 1);
     assert!(!tree.apply_move("NOSUCH00", "DIR00002"));
 
-    // 改名（属性の差し替え）。mtime も属性から更新される。
+    // Rename (replacing the attributes). The mtime is also updated from the attributes.
     let mut attrs = tree.get("FILE0001").unwrap().attributes.clone().unwrap();
     attrs["n"] = json!("renamed.txt");
     attrs["c"] = json!(fingerprint(42));
@@ -379,7 +385,7 @@ fn apply_move_remove_rename_insert() {
     assert_eq!(node.mtime, Some(42));
     assert!(!tree.apply_attributes("NOSUCH00", json!({})));
 
-    // 追加（`p` の応答）
+    // Add (the response of `p`)
     let session = session();
     tree.insert_raw_nodes(
         &[file("NEWFILE1", "DIR00002", "new.txt", 7, None)],
@@ -390,7 +396,7 @@ fn apply_move_remove_rename_insert() {
         tree.get("NEWFILE1").unwrap().name.as_deref(),
         Some("new.txt")
     );
-    // 同じハンドルの再挿入は置き換える（子リストに二重に載らない）。
+    // Re-inserting the same handle replaces it (it does not appear twice in the child list).
     tree.insert_raw_nodes(
         &[file("NEWFILE1", "DIR00002", "again.txt", 8, None)],
         &session,
@@ -398,7 +404,7 @@ fn apply_move_remove_rename_insert() {
     assert_eq!(tree.children("DIR00002").len(), 2);
     assert_eq!(tree.get("NEWFILE1").unwrap().size, 8);
 
-    // 部分木の削除
+    // Deleting a subtree
     let before = tree.len();
     assert_eq!(tree.remove_subtree("DIR00001"), 3); // DIR00001, SUB00001, FILE0002
     assert_eq!(tree.len(), before - 3);
@@ -413,9 +419,9 @@ fn apply_move_remove_rename_insert() {
     assert_eq!(tree.remove_subtree("DIR00001"), 0);
 }
 
-// ─── アクションパケット（sc。#2757） ─────────────────────────────────
+// ─── Action packets (sc; #2757) ──────────────────────────────────────
 
-/// 素のノードを `t` パケットの `f` 要素の JSON にする。
+/// Turns a raw node into the JSON of an `f` element of a `t` packet.
 fn node_json(raw: &RawNode) -> Value {
     json!({
         "h": raw.h, "p": raw.p, "u": raw.u, "t": raw.t,
@@ -437,7 +443,7 @@ fn names_under(tree: &MegaTree, parent: &str) -> Vec<String> {
     names
 }
 
-/// フォルダー `h` の鍵で暗号化した属性 `{"n": name}`（`u` パケットの `at`）。
+/// The attributes `{"n": name}` encrypted with the key of folder `h` (the `at` of a `u` packet).
 fn folder_at(h: &str, name: &str) -> String {
     let key = [h.as_bytes()[0]; 16];
     b64_encode(&encrypt_attributes(&key, &json!({"n": name})))
@@ -459,13 +465,14 @@ fn apply_t_adds_and_decrypts_new_nodes() {
     let file = tree.get("FILE0001").expect("added");
     assert_eq!(file.name.as_deref(), Some("a.txt"));
     assert_eq!(file.mtime, Some(1_600_000_000));
-    assert!(file.key.is_some(), "鍵も復号されている");
+    assert!(file.key.is_some(), "the key is also decrypted");
     assert_eq!(tree.sn, "sn-2");
 }
 
 #[test]
 fn apply_t_existing_handle_reparents_without_reverting_name() {
-    // 自分で作って直後に改名したフォルダー。作成のエコー（古い名前の属性を持つ `t`）が後から届く。
+    // A folder created by oneself and renamed right after. The echo of the creation (a `t` with the
+    // attributes of the old name) arrives afterward.
     let mut tree = tree_of(vec![
         folder("DIR00001", "ROOT0000", "renamed"),
         folder("DIR00002", "ROOT0000", "other"),
@@ -476,10 +483,10 @@ fn apply_t_existing_handle_reparents_without_reverting_name() {
     assert_eq!(
         tree.get("DIR00001").unwrap().name.as_deref(),
         Some("renamed"),
-        "既知のノードの `t` は属性を上書きしない"
+        "the `t` of a known node does not overwrite the attributes"
     );
 
-    // 既知のノードで親が違えば付け替える。
+    // For a known node, a different parent re-parents it.
     let moved = folder("DIR00001", "DIR00002", "renamed");
     let summary = tree.apply_actions(&[t_packet(&[moved])], None, &session());
     assert_eq!(summary.moved, 1);
@@ -495,7 +502,7 @@ fn apply_move_as_d_then_t_keeps_subtree() {
         folder("CHILD001", "DIR00001", "child"),
         file("FILE0001", "CHILD001", "deep.txt", 1, None),
     ]);
-    // 実測の形: `d`（m:1）の直後に、移動した部分木全体の `t`。
+    // The measured shape: right after `d` (m:1), a `t` of the whole moved subtree.
     let packets = [
         json!({"a": "d", "n": "DIR00001", "m": 1, "ou": ME}),
         t_packet(&[
@@ -504,7 +511,7 @@ fn apply_move_as_d_then_t_keeps_subtree() {
         ]),
     ];
     let summary = tree.apply_actions(&packets, None, &session());
-    assert_eq!(summary.removed, 0, "移動は消さない");
+    assert_eq!(summary.removed, 0, "a move does not remove");
     assert_eq!(
         tree.handle_chain("FILE0001").unwrap(),
         vec!["DIR00002", "DIR00001", "CHILD001", "FILE0001"]
@@ -512,8 +519,8 @@ fn apply_move_as_d_then_t_keeps_subtree() {
     assert_eq!(names_under(&tree, "ROOT0000"), vec!["b"]);
 }
 
-/// 移動の `d`（m:1）と `t` が `ir` で別々の束に分かれても、`t` が部分木全体を運ぶ（実測）ので
-/// 次の束で元どおりに戻る。
+/// Even if the `d` (m:1) of a move and the `t` are split into separate batches by `ir`, the `t`
+/// carries the whole subtree (measurement), so it comes back as before in the next batch.
 #[test]
 fn apply_move_split_across_batches_recreates_subtree() {
     let mut tree = tree_of(vec![
@@ -526,7 +533,10 @@ fn apply_move_split_across_batches_recreates_subtree() {
         Some("sn-2".to_string()),
         &session(),
     );
-    assert!(tree.get("CHILD001").is_none(), "束の終わりで一度外れる");
+    assert!(
+        tree.get("CHILD001").is_none(),
+        "it is removed once at the end of the batch"
+    );
     tree.apply_actions(
         &[t_packet(&[
             folder("DIR00001", "DIR00002", "a"),
@@ -552,14 +562,14 @@ fn apply_d_removes_subtree_after_batch() {
     let summary = tree.apply_actions(
         &[
             json!({"a": "d", "n": "DIR00001", "ou": ME}),
-            // 二重の削除・手元に無いノードの削除は何もしない。
+            // A double deletion, or deleting a node that is not at hand, does nothing.
             json!({"a": "d", "n": "DIR00001"}),
             json!({"a": "d", "n": "GONE0000"}),
         ],
         None,
         &session(),
     );
-    assert_eq!(summary.removed, 2, "配下を含めて取り除く");
+    assert_eq!(summary.removed, 2, "removes including those beneath");
     assert!(tree.get("FILE0001").is_none());
     assert_eq!(names_under(&tree, "ROOT0000"), vec!["b"]);
 }
@@ -584,7 +594,8 @@ fn apply_u_updates_name_and_ts_and_ignores_unknown() {
 
 #[test]
 fn apply_overwrite_keeps_the_old_version_out_of_the_listing() {
-    // 実測の形: 旧ファイルの `d`（m:1）と、新ファイル（`f`）＋旧ファイルを新ファイルの子にした版（`f2`）。
+    // The measured shape: the `d` (m:1) of the old file, and the new file (`f`) plus the version
+    // that made the old file a child of the new file (`f2`).
     let mut tree = tree_of(vec![file("FILE0001", "ROOT0000", "f.bin", 2, None)]);
     let new = file("FILE0002", "ROOT0000", "f.bin", 2, None);
     let version = file("FILE0001", "FILE0002", "f.bin", 2, None);
@@ -598,7 +609,11 @@ fn apply_overwrite_keeps_the_old_version_out_of_the_listing() {
         .iter()
         .map(|n| n.handle.as_str())
         .collect();
-    assert_eq!(listed, vec!["FILE0002"], "版は親の一覧に並ばない");
+    assert_eq!(
+        listed,
+        vec!["FILE0002"],
+        "versions do not line up in the parent's listing"
+    );
     assert_eq!(
         tree.get("FILE0001").unwrap().parent.as_deref(),
         Some("FILE0002")
@@ -621,7 +636,10 @@ fn apply_ignores_non_tree_packets_and_keeps_sn_without_one() {
     );
     assert_eq!(summary.ignored, 5);
     assert_eq!(tree.len(), 4);
-    assert_eq!(tree.sn, "sn-1", "`sn` の無い応答（追いついた）は据え置き");
+    assert_eq!(
+        tree.sn, "sn-1",
+        "a response without `sn` (caught up) leaves it as is"
+    );
 }
 
 #[test]

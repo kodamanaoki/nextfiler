@@ -1,11 +1,13 @@
-//! MEGA の暗号部品（#2536）。HTTP を含まない純関数だけを置く。
+//! The cryptographic parts of MEGA (#2536). Holds only pure functions that involve no HTTP.
 //!
-//! 仕様の一次資料は MEGA SDK（C++）のソースで、各関数の doc に対応箇所を書く。参照した
-//! ファイルは `src/crypto/cryptopp.cpp`・`src/utils.cpp`・`src/megaclient.cpp`・`src/node.cpp`・
-//! `src/transferslot.cpp`。SDK のバイト列は**メモリ上のバイト順**で定義されている点に注意
-//! （例: 64bit の `ctriv` はリトルエンディアンで置かれる）。本モジュールは常にバイト列で扱う。
+//! The primary source of the specification is the source of the MEGA SDK (C++), and the doc of each
+//! function records the corresponding place. The files consulted are `src/crypto/cryptopp.cpp`,
+//! `src/utils.cpp`, `src/megaclient.cpp`, `src/node.cpp` and `src/transferslot.cpp`. Note that the
+//! SDK's byte sequences are defined in **in-memory byte order** (for example, the 64-bit `ctriv` is
+//! laid out little-endian). This module always works with byte sequences.
 //!
-//! 不正な入力は `AppError` で返し、panic しない（サーバー応答・復号結果は信頼できない）。
+//! Invalid input is returned as an `AppError` and does not panic (server responses and decryption
+//! results cannot be trusted).
 
 use aes::Aes128;
 use aes::cipher::block_padding::NoPadding;
@@ -21,16 +23,17 @@ use crate::domain::error::AppError;
 
 type Result<T> = std::result::Result<T, AppError>;
 
-/// AES のブロック長（バイト）。
+/// The AES block length (in bytes).
 const BLOCK: usize = 16;
-/// 128 KiB。チャンク境界の基本単位（SDK の `ChunkedHash::SEGSIZE`）。
+/// 128 KiB. The basic unit of chunk boundaries (the SDK's `ChunkedHash::SEGSIZE`).
 const SEGSIZE: u64 = 131_072;
-/// v1 の `prepare_key` の初期ブロック（SDK `MegaClient::pw_key`）。
+/// The initial block of v1's `prepare_key` (the SDK's `MegaClient::pw_key`).
 const PW_KEY_V1_INIT: [u8; 16] = [
     0x93, 0xC4, 0x67, 0xE3, 0x7D, 0xB0, 0xC7, 0xA4, 0xD1, 0xBE, 0x3F, 0x81, 0x01, 0x52, 0xCB, 0x56,
 ];
 
-/// 暗号入力の不正（長さ・形式）を表すエラー。`AppError` に専用バリアントは足さない。
+/// An error representing invalid cryptographic input (length, format). No dedicated variant is
+/// added to `AppError`.
 fn invalid(message: impl Into<String>) -> AppError {
     AppError::Io(std::io::Error::new(
         std::io::ErrorKind::InvalidData,
@@ -39,7 +42,7 @@ fn invalid(message: impl Into<String>) -> AppError {
 }
 
 // ---------------------------------------------------------------------------------------------
-// AES（ECB / CBC / CTR）
+// AES (ECB / CBC / CTR)
 // ---------------------------------------------------------------------------------------------
 
 fn check_block_multiple(len: usize) -> Result<()> {
@@ -52,7 +55,7 @@ fn check_block_multiple(len: usize) -> Result<()> {
     }
 }
 
-/// AES-128-ECB で暗号化する（`SymmCipher::ecb_encrypt`）。`data` は 16 の倍数でなければならない。
+/// Encrypts with AES-128-ECB (`SymmCipher::ecb_encrypt`). `data` must be a multiple of 16.
 pub fn aes_ecb_encrypt(key: &[u8; 16], data: &mut [u8]) -> Result<()> {
     check_block_multiple(data.len())?;
     let cipher = Aes128::new(key.into());
@@ -62,7 +65,7 @@ pub fn aes_ecb_encrypt(key: &[u8; 16], data: &mut [u8]) -> Result<()> {
     Ok(())
 }
 
-/// AES-128-ECB で復号する（`SymmCipher::ecb_decrypt`）。`data` は 16 の倍数でなければならない。
+/// Decrypts with AES-128-ECB (`SymmCipher::ecb_decrypt`). `data` must be a multiple of 16.
 pub fn aes_ecb_decrypt(key: &[u8; 16], data: &mut [u8]) -> Result<()> {
     check_block_multiple(data.len())?;
     let cipher = Aes128::new(key.into());
@@ -72,8 +75,8 @@ pub fn aes_ecb_decrypt(key: &[u8; 16], data: &mut [u8]) -> Result<()> {
     Ok(())
 }
 
-/// AES-128-CBC（IV は 16 バイトのゼロ・パディングなし）で暗号化する
-/// （`SymmCipher::cbc_encrypt` / `zeroiv`）。`data` は 16 の倍数でなければならない。
+/// Encrypts with AES-128-CBC (the IV is 16 zero bytes, no padding)
+/// (`SymmCipher::cbc_encrypt` / `zeroiv`). `data` must be a multiple of 16.
 pub fn aes_cbc_encrypt_zero_iv(key: &[u8; 16], data: &mut [u8]) -> Result<()> {
     check_block_multiple(data.len())?;
     let len = data.len();
@@ -83,7 +86,7 @@ pub fn aes_cbc_encrypt_zero_iv(key: &[u8; 16], data: &mut [u8]) -> Result<()> {
     Ok(())
 }
 
-/// AES-128-CBC（IV は 16 バイトのゼロ・パディングなし）で復号する。`data` は 16 の倍数。
+/// Decrypts with AES-128-CBC (the IV is 16 zero bytes, no padding). `data` is a multiple of 16.
 pub fn aes_cbc_decrypt_zero_iv(key: &[u8; 16], data: &mut [u8]) -> Result<()> {
     check_block_multiple(data.len())?;
     cbc::Decryptor::<Aes128>::new(key.into(), &[0u8; BLOCK].into())
@@ -92,12 +95,13 @@ pub fn aes_cbc_decrypt_zero_iv(key: &[u8; 16], data: &mut [u8]) -> Result<()> {
     Ok(())
 }
 
-/// AES-128-CTR を `pos`（ファイル先頭からのバイト位置）に対して適用する。暗号化と復号は同じ操作。
+/// Applies AES-128-CTR at `pos` (the byte position from the start of the file). Encryption and
+/// decryption are the same operation.
 ///
-/// カウンタブロックは `nonce(8) || BE64(pos / 16)`（SDK `SymmCipher::ctr_crypt`、`ctriv` を
-/// そのままメモリ順に置き、続く 8 バイトにブロック番号を `setint64` = ビッグエンディアンで置く）。
-/// SDK は `pos` が 16 の倍数であることを assert するが、範囲読み出しでは境界が揃わないため、
-/// ブロック内オフセット（`pos % 16`）ぶんキーストリームを読み飛ばして扱う。
+/// The counter block is `nonce(8) || BE64(pos / 16)` (the SDK's `SymmCipher::ctr_crypt`: `ctriv` is
+/// laid out as is in memory order, and the block number goes in the following 8 bytes with
+/// `setint64` = big-endian). The SDK asserts that `pos` is a multiple of 16, but a range read has
+/// unaligned boundaries, so the keystream is skipped by the in-block offset (`pos % 16`).
 pub fn aes_ctr_apply(key: &[u8; 16], nonce: &[u8; 8], pos: u64, data: &mut [u8]) {
     let mut iv = [0u8; BLOCK];
     iv[..8].copy_from_slice(nonce);
@@ -108,13 +112,15 @@ pub fn aes_ctr_apply(key: &[u8; 16], nonce: &[u8; 8], pos: u64, data: &mut [u8])
 }
 
 // ---------------------------------------------------------------------------------------------
-// 鍵導出（v1 / v2）
+// Key derivation (v1 / v2)
 // ---------------------------------------------------------------------------------------------
 
-/// アカウント v2 の鍵導出（`MegaClient::login2` / `PKCS5_PBKDF2_HMAC<SHA512>`、100000 回・32 バイト）。
+/// Key derivation for account v2 (`MegaClient::login2` / `PKCS5_PBKDF2_HMAC<SHA512>`, 100000
+/// iterations, 32 bytes).
 ///
-/// 戻り値は `(password_key, user_hash_raw)`。前半 16 バイトがパスワード鍵（マスター鍵の復号用）、
-/// 後半 16 バイトが**ハッシュせずそのまま**ログインの `uh`（base64url）の素材になる。
+/// The return value is `(password_key, user_hash_raw)`. The first 16 bytes are the password key (for
+/// decrypting the master key), and the last 16 bytes become, **as they are without hashing**, the
+/// material of the login `uh` (base64url).
 pub fn derive_v2(password: &[u8], salt: &[u8]) -> ([u8; 16], [u8; 16]) {
     let mut derived = [0u8; 32];
     pbkdf2::pbkdf2_hmac::<Sha512>(password, salt, 100_000, &mut derived);
@@ -125,14 +131,15 @@ pub fn derive_v2(password: &[u8], salt: &[u8]) -> ([u8; 16], [u8; 16]) {
     (password_key, user_hash)
 }
 
-/// パスワード（UTF-8）を v1 の `prepare_key` へ渡すバイト列へ変換する
-/// （`MegaClient::utf8_to_a32forjs`）。
+/// Converts a password (UTF-8) into the byte sequence handed to v1's `prepare_key`
+/// (`MegaClient::utf8_to_a32forjs`).
 ///
-/// Web クライアントが UTF-16 の文字列を 32bit 要素へ詰める方法と**後方互換のため**同じ癖を持つ:
-/// UTF-16 コード単位（BMP 外はサロゲートペア）を 1 つずつ、`j` 番目を語 `j / 4` の
-/// ビッグエンディアン位置 `24 - (j % 4) * 8` へ **OR で重ねる**（8bit に切り詰めない）。
-/// 非 ASCII ではこのため隣のバイトに上位ビットが混ざるが、それが正しい（SDK と一致させる）。
-/// ASCII だけなら元のバイト列そのまま。
+/// It has the same quirk as the way the web client packs a UTF-16 string into 32-bit elements,
+/// **for backward compatibility**: each UTF-16 code unit (surrogate pairs outside the BMP), the
+/// `j`-th one is **OR-ed on top** at the big-endian position `24 - (j % 4) * 8` of word `j / 4` (it
+/// is not truncated to 8 bits). For that reason, with non-ASCII the upper bits get mixed into the
+/// neighboring byte, but that is correct (it matches the SDK). With ASCII only, it is the original
+/// byte sequence as is.
 pub fn utf8_to_a32_for_js(password: &str) -> Vec<u8> {
     let units: Vec<u16> = password.encode_utf16().collect();
     let mut words = vec![0u32; units.len().div_ceil(4)];
@@ -145,9 +152,9 @@ pub fn utf8_to_a32_for_js(password: &str) -> Vec<u8> {
     bytes
 }
 
-/// アカウント v1 の `prepare_key`（`MegaClient::pw_key`）。`password` は
-/// [`utf8_to_a32_for_js`] の出力。パスワードを 16 バイトずつ AES 鍵とし、初期ブロックを
-/// 65536 周、全鍵で順に ECB 暗号化する。
+/// The `prepare_key` of account v1 (`MegaClient::pw_key`). `password` is the output of
+/// [`utf8_to_a32_for_js`]. It takes the password 16 bytes at a time as AES keys, and ECB-encrypts
+/// the initial block with all the keys in turn, for 65536 rounds.
 pub fn prepare_key_v1(password: &[u8]) -> [u8; 16] {
     let ciphers: Vec<Aes128> = password
         .chunks(BLOCK)
@@ -166,11 +173,13 @@ pub fn prepare_key_v1(password: &[u8]) -> [u8; 16] {
     block.into()
 }
 
-/// v1 のログイン用ハッシュ（`MegaClient::stringhash64`）。`email_lower` は**小文字化済み**の
-/// メールアドレス、`key` は [`prepare_key_v1`] の結果。戻り値の 8 バイトを base64url して `uh` にする。
+/// The login hash of v1 (`MegaClient::stringhash64`). `email_lower` is the **already lowercased**
+/// email address, and `key` is the result of [`prepare_key_v1`]. The 8 bytes returned are
+/// base64url-encoded to make `uh`.
 ///
-/// 手順は SDK の `stringhash` と 1 対 1: 先頭から 16 バイトずつ XOR で畳み（最後の端数はゼロ埋め）、
-/// `key` で 16384 回 ECB 暗号化し、`hash[4..8] = hash[8..12]` として先頭 8 バイトを返す。
+/// The steps correspond one to one with the SDK's `stringhash`: fold 16 bytes at a time from the
+/// start with XOR (the last fragment is zero-padded), ECB-encrypt 16384 times with `key`, and return
+/// the first 8 bytes as `hash[4..8] = hash[8..12]`.
 pub fn stringhash64(email_lower: &str, key: &[u8; 16]) -> [u8; 8] {
     let bytes = email_lower.as_bytes();
     let mut hash = [0u8; BLOCK];
@@ -191,13 +200,15 @@ pub fn stringhash64(email_lower: &str, key: &[u8; 16]) -> [u8; 8] {
 }
 
 // ---------------------------------------------------------------------------------------------
-// RSA（MPI 読み出しと CRT による生復号）
+// RSA (reading MPIs and raw decryption by CRT)
 // ---------------------------------------------------------------------------------------------
 
-/// RSA 秘密鍵の素因数分解形（`AsymmCipher` の `PRIV_P / PRIV_Q / PRIV_D / PRIV_U`）。
+/// The prime-factorized form of an RSA private key (`PRIV_P / PRIV_Q / PRIV_D / PRIV_U` of
+/// `AsymmCipher`).
 ///
-/// `u` は **`p^-1 mod q`**（SDK `decodeintarray` が u を欠いた鍵で `p.InverseMod(q)` と補う定義と、
-/// `rsadecrypt` の `((xq - xp) * u) % q` が一致する）。`q^-1 mod p` ではない。
+/// `u` is **`p^-1 mod q`** (this matches the definition by which the SDK's `decodeintarray`
+/// supplies `p.InverseMod(q)` for a key lacking u, and `rsadecrypt`'s `((xq - xp) * u) % q`). It is
+/// not `q^-1 mod p`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RsaPrivateKey {
     pub p: BigUint,
@@ -206,8 +217,8 @@ pub struct RsaPrivateKey {
     pub u: BigUint,
 }
 
-/// MPI を 1 つ読む: 2 バイトのビッグエンディアンのビット長 + 本体 `(bits + 7) / 8` バイト
-/// （`AsymmCipher::decodeintarray`）。`(値, 消費バイト数)` を返す。
+/// Reads one MPI: a 2-byte big-endian bit length + the body of `(bits + 7) / 8` bytes
+/// (`AsymmCipher::decodeintarray`). Returns `(value, bytes consumed)`.
 fn read_mpi(data: &[u8]) -> Result<(BigUint, usize)> {
     let header = data
         .get(..2)
@@ -220,7 +231,7 @@ fn read_mpi(data: &[u8]) -> Result<(BigUint, usize)> {
     Ok((BigUint::from_bytes_be(body), 2 + len))
 }
 
-/// MPI を符号化する（テストと将来の公開鍵・`csid` 構築用）。
+/// Encodes an MPI (for tests and for building a future public key / `csid`).
 pub fn encode_mpi(value: &BigUint) -> Vec<u8> {
     let bits = value.bits();
     let mut out = Vec::with_capacity(2 + (bits as usize).div_ceil(8));
@@ -231,8 +242,8 @@ pub fn encode_mpi(value: &BigUint) -> Vec<u8> {
     out
 }
 
-/// 復号済みの `privk`（`[p, q, d, u]` の MPI 4 つ。末尾の AES パディングは無視）から鍵を読む。
-/// `p` / `q` が 2 未満（0 除算になる）なら Err。
+/// Reads the key from a decrypted `privk` (4 MPIs `[p, q, d, u]`; the trailing AES padding is
+/// ignored). It is an Err if `p` / `q` is less than 2 (it would divide by 0).
 pub fn parse_rsa_private_key(decrypted_privk: &[u8]) -> Result<RsaPrivateKey> {
     let mut rest = decrypted_privk;
     let mut ints = Vec::with_capacity(4);
@@ -255,23 +266,23 @@ pub fn parse_rsa_private_key(decrypted_privk: &[u8]) -> Result<RsaPrivateKey> {
     Ok(RsaPrivateKey { p, q, d, u })
 }
 
-/// `csid`（MPI）を RSA の生復号（パディング無し・CRT）する（`AsymmCipher::decrypt` / `rsadecrypt`）。
+/// Decrypts `csid` (an MPI) with raw RSA (no padding, CRT) (`AsymmCipher::decrypt` / `rsadecrypt`).
 ///
-/// 戻り値は復号値のビッグエンディアン。SDK と同じく `max(|p| + |q| - 2, 復号値の長さ)` バイトへ
-/// **左をゼロ埋めした固定幅**にする（`decrypt` が先頭から `numbytes` を取り出すため。先頭 43 バイトが
-/// セッション ID）。
+/// The return value is the big-endian decrypted value. As in the SDK, it is a **fixed width,
+/// left-padded with zeros**, to `max(|p| + |q| - 2, the length of the decrypted value)` bytes
+/// (because `decrypt` takes `numbytes` from the front; the first 43 bytes are the session ID).
 ///
-/// CRT は SDK どおり `xp = c^(d mod (p-1)) mod p`、`xq = c^(d mod (q-1)) mod q`、
-/// `h = ((xq - xp) * u) mod q`、`m = h * p + xp`。SDK は `xp > xq` のとき `q - ((xp - xq) * u mod q)` と
-/// 書くが、剰余が 0 だと `q`（本来は 0）になる端の誤りがあるので、`h` は `mod q` で正規化して求める
-/// （それ以外は同じ値）。
+/// The CRT is as in the SDK: `xp = c^(d mod (p-1)) mod p`, `xq = c^(d mod (q-1)) mod q`,
+/// `h = ((xq - xp) * u) mod q`, `m = h * p + xp`. When `xp > xq` the SDK writes
+/// `q - ((xp - xq) * u mod q)`, but that has an edge-case error where a remainder of 0 gives `q`
+/// (which should be 0), so `h` is obtained normalized with `mod q` (otherwise it is the same value).
 pub fn rsa_raw_decrypt_csid(key: &RsaPrivateKey, csid_mpi: &[u8]) -> Result<Vec<u8>> {
     let (c, _) = read_mpi(csid_mpi)?;
     let one = BigUint::from(1u8);
     let xp = (&c % &key.p).modpow(&(&key.d % (&key.p - &one)), &key.p);
     let xq = (&c % &key.q).modpow(&(&key.d % (&key.q - &one)), &key.q);
     let h = if xp > xq {
-        // q - ((xp - xq) * u mod q)、ただし 0 のときは 0。
+        // q - ((xp - xq) * u mod q), but 0 when that is 0.
         let r = ((&xp - &xq) * &key.u) % &key.q;
         (&key.q - r) % &key.q
     } else {
@@ -288,8 +299,9 @@ pub fn rsa_raw_decrypt_csid(key: &RsaPrivateKey, csid_mpi: &[u8]) -> Result<Vec<
     Ok(out)
 }
 
-/// 復号した `csid` の先頭 43 バイトを取り出す（セッション ID の素。`MegaClient` が `csid` 復号後に
-/// 先頭 43 バイトを `sid` とする）。`u`（ユーザーハンドル）との照合はクライアント側の仕事。
+/// Takes out the first 43 bytes of the decrypted `csid` (the basis of the session ID; after
+/// decrypting `csid`, `MegaClient` takes the first 43 bytes as `sid`). Checking it against `u` (the
+/// user handle) is the client side's job.
 pub fn sid_from_csid(decrypted: &[u8]) -> Result<[u8; 43]> {
     decrypted
         .get(..43)
@@ -298,23 +310,23 @@ pub fn sid_from_csid(decrypted: &[u8]) -> Result<[u8; 43]> {
 }
 
 // ---------------------------------------------------------------------------------------------
-// ファイル鍵
+// File key
 // ---------------------------------------------------------------------------------------------
 
-/// ファイルノード鍵（32 バイト）を分解したもの（SDK `FileNodeKey`）。
+/// A file node key (32 bytes) broken down (the SDK's `FileNodeKey`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FileKey {
-    /// 実際の AES-128 鍵。
+    /// The actual AES-128 key.
     pub aes_key: [u8; 16],
-    /// CTR のノンス（`ctriv`）。
+    /// The CTR nonce (`ctriv`).
     pub nonce: [u8; 8],
-    /// 内容全体の condensed MAC（メタ MAC。[`condense_macs`] の結果）。
+    /// The condensed MAC of the whole content (the meta MAC; the result of [`condense_macs`]).
     pub meta_mac: [u8; 8],
 }
 
-/// 32 バイトのファイルノード鍵を分解する。先頭 16 バイトは `aes_key ^ (nonce || meta_mac)` で、
-/// 続く 16 バイトが `nonce(8) || meta_mac(8)`（`SymmCipher::setkey` の type 0 =
-/// `xorblock(newkey + 16, key)`）。
+/// Breaks down a 32-byte file node key. The first 16 bytes are `aes_key ^ (nonce || meta_mac)`, and
+/// the following 16 bytes are `nonce(8) || meta_mac(8)` (type 0 of `SymmCipher::setkey` =
+/// `xorblock(newkey + 16, key)`).
 pub fn unpack_file_key(packed: &[u8; 32]) -> FileKey {
     let mut aes_key = [0u8; 16];
     for (i, k) in aes_key.iter_mut().enumerate() {
@@ -331,8 +343,8 @@ pub fn unpack_file_key(packed: &[u8; 32]) -> FileKey {
     }
 }
 
-/// ファイルノード鍵を 32 バイトへ組み立てる（`TransferSlot` のアップロード完了時の組み立て:
-/// `key = transferkey`、`iv = ctriv`、`crc = macsmac`、`xorblock(iv_bytes, key)`）。
+/// Assembles a file node key into 32 bytes (the assembly when a `TransferSlot` upload completes:
+/// `key = transferkey`, `iv = ctriv`, `crc = macsmac`, `xorblock(iv_bytes, key)`).
 pub fn pack_file_key(aes_key: &[u8; 16], nonce: &[u8; 8], meta_mac: &[u8; 8]) -> [u8; 32] {
     let mut out = [0u8; 32];
     out[16..24].copy_from_slice(nonce);
@@ -344,14 +356,15 @@ pub fn pack_file_key(aes_key: &[u8; 16], nonce: &[u8; 8], meta_mac: &[u8; 8]) ->
 }
 
 // ---------------------------------------------------------------------------------------------
-// 属性（ノード名など）
+// Attributes (node names, etc.)
 // ---------------------------------------------------------------------------------------------
 
-/// ノード属性を復号して JSON にする（`Node::decryptattr`）。AES-CBC（ゼロ IV）で復号した平文は
-/// `MEGA{...}` + ゼロ詰めで、`MEGA` の接頭辞を確かめ、末尾のゼロを除いて JSON として読む。
+/// Decrypts node attributes into JSON (`Node::decryptattr`). The plaintext decrypted with AES-CBC
+/// (zero IV) is `MEGA{...}` + zero padding; the `MEGA` prefix is checked, the trailing zeros are
+/// removed, and it is read as JSON.
 ///
-/// 接頭辞が無い（鍵違い・破損）・長さが不正・JSON でない場合は Err。名前（`n`）が無い JSON も Ok
-/// （名前の有無は呼び出し側が決める）。
+/// It is an Err when there is no prefix (wrong key, corruption), the length is invalid, or it is not
+/// JSON. JSON without a name (`n`) is also Ok (whether there is a name is decided by the caller).
 pub fn decrypt_attributes(key: &[u8; 16], ciphertext: &[u8]) -> Result<serde_json::Value> {
     if ciphertext.is_empty() {
         return Err(invalid("attribute ciphertext is empty"));
@@ -367,26 +380,27 @@ pub fn decrypt_attributes(key: &[u8; 16], ciphertext: &[u8]) -> Result<serde_jso
     serde_json::from_slice(json).map_err(|e| invalid(format!("attribute JSON: {e}")))
 }
 
-/// 属性（JSON オブジェクト）を暗号化する（`MegaClient::makeattr`）。`MEGA` + JSON を 16 の倍数まで
-/// ゼロで埋め、AES-CBC（ゼロ IV）で暗号化する。
+/// Encrypts attributes (a JSON object) (`MegaClient::makeattr`). `MEGA` + JSON is padded with zeros
+/// up to a multiple of 16 and encrypted with AES-CBC (zero IV).
 pub fn encrypt_attributes(key: &[u8; 16], attributes: &serde_json::Value) -> Vec<u8> {
     let mut buf = b"MEGA".to_vec();
-    // `Value` のシリアライズは失敗しない（キーは常に文字列）。
+    // Serializing a `Value` does not fail (the keys are always strings).
     buf.extend_from_slice(&serde_json::to_vec(attributes).unwrap_or_else(|_| b"{}".to_vec()));
     buf.resize(buf.len().div_ceil(BLOCK) * BLOCK, 0);
-    // 長さは上で 16 の倍数にしてあるので Err にならない。
+    // The length was made a multiple of 16 above, so it cannot be an Err.
     let _ = aes_cbc_encrypt_zero_iv(key, &mut buf);
     buf
 }
 
 // ---------------------------------------------------------------------------------------------
-// MAC・チャンク境界
+// MAC and chunk boundaries
 // ---------------------------------------------------------------------------------------------
 
-/// 1 チャンク分の CBC-MAC（`SymmCipher::ctr_crypt` の `mac` / `initmac`）。
+/// The CBC-MAC of one chunk (`mac` / `initmac` of `SymmCipher::ctr_crypt`).
 ///
-/// 初期値は `nonce || nonce`（**チャンクごと**。`pos` に依らない）。`plaintext`（暗号化前の内容）を
-/// 16 バイトずつ XOR → AES-ECB 暗号化で畳み、最後の端数ブロックはゼロ埋めする。
+/// The initial value is `nonce || nonce` (**per chunk**; independent of `pos`). `plaintext` (the
+/// content before encryption) is folded 16 bytes at a time by XOR → AES-ECB encryption, and the last
+/// fractional block is zero-padded.
 pub fn chunk_mac(key: &[u8; 16], nonce: &[u8; 8], plaintext: &[u8]) -> [u8; 16] {
     let cipher = Aes128::new(key.into());
     let mut mac = [0u8; BLOCK];
@@ -402,10 +416,11 @@ pub fn chunk_mac(key: &[u8; 16], nonce: &[u8; 8], plaintext: &[u8]) -> [u8; 16] 
     block.into()
 }
 
-/// チャンク MAC の列を 1 つのメタ MAC に畳む（`chunkmac_map::macsmac`）。
+/// Folds a sequence of chunk MACs into a single meta MAC (`chunkmac_map::macsmac`).
 ///
-/// `mac = 0` から、チャンク順に `mac = AES_ECB(mac ^ chunk_mac)`。最後に 16 バイトを
-/// `m[0] ^= m[1]; m[1] = m[2] ^ m[3]`（32bit 語単位）で 8 バイトへ縮め、先頭 8 バイトを返す。
+/// Starting from `mac = 0`, in chunk order, `mac = AES_ECB(mac ^ chunk_mac)`. Finally the 16 bytes
+/// are reduced to 8 bytes by `m[0] ^= m[1]; m[1] = m[2] ^ m[3]` (in 32-bit words), and the first 8
+/// bytes are returned.
 pub fn condense_macs(macs: &[[u8; 16]], key: &[u8; 16]) -> [u8; 8] {
     let cipher = Aes128::new(key.into());
     let mut block = aes::Block::default();
@@ -423,10 +438,11 @@ pub fn condense_macs(macs: &[[u8; 16]], key: &[u8; 16]) -> [u8; 8] {
     out
 }
 
-/// ファイルをチャンクへ分ける境界 `(開始位置, 長さ)` の列（`ChunkedHash::chunkfloor` / `chunkceil`）。
+/// The sequence of boundaries `(start position, length)` that split a file into chunks
+/// (`ChunkedHash::chunkfloor` / `chunkceil`).
 ///
-/// 128 KiB から 128 KiB ずつ増やして 8 個（128K, 256K, …, 1M。合計 4.5 MiB）、以降は 1 MiB 固定。
-/// 最後は `size` で切る。`size == 0` は空。
+/// Starting at 128 KiB and growing by 128 KiB for 8 chunks (128K, 256K, …, 1M; 4.5 MiB in total),
+/// then fixed at 1 MiB. The last one is cut at `size`. `size == 0` is empty.
 pub fn chunk_boundaries(size: u64) -> Vec<(u64, u64)> {
     let mut out = Vec::new();
     let mut start = 0u64;
@@ -446,12 +462,13 @@ pub fn chunk_boundaries(size: u64) -> Vec<(u64, u64)> {
 // base64url
 // ---------------------------------------------------------------------------------------------
 
-/// base64url（`-_`・パディング無し）へ符号化する（MEGA の `Base64::btoa`）。
+/// Encodes to base64url (`-_`, no padding) (MEGA's `Base64::btoa`).
 pub fn b64_encode(data: &[u8]) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(data)
 }
 
-/// base64url を復号する。SDK の `Base64::atob` と同じく標準形（`+/`）と末尾の `=` も受け付ける。
+/// Decodes base64url. As with the SDK's `Base64::atob`, it also accepts the standard form (`+/`)
+/// and a trailing `=`.
 pub fn b64_decode(text: &str) -> Result<Vec<u8>> {
     let normalized: String = text
         .trim_end_matches('=')

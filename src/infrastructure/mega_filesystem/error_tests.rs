@@ -1,4 +1,5 @@
-//! `error` のテスト。写像表（種別は**コードで決まる**）を 1 件ずつ固定する。
+//! Tests of `error`. They pin the mapping table (the kind is **decided by the code**) one entry at
+//! a time.
 
 use super::*;
 
@@ -16,7 +17,7 @@ fn api_codes_map_to_the_documented_kinds() {
         map_api_error(-12, "p"),
         AppError::AlreadyExists(_)
     ));
-    // セッション切れは再ログインが要る。
+    // An expired session needs a new login.
     assert!(matches!(map_api_error(-15, "f"), AppError::Unauthorized));
     for code in [-17, -24, -29] {
         assert!(
@@ -32,12 +33,12 @@ fn api_codes_map_to_the_documented_kinds() {
         map_api_error(-16, "us"),
         AppError::MegaError(m) if m.contains("blocked")
     ));
-    // 既知だが専用の写像が無いコードはコード名を載せる。
+    // A code that is known but has no dedicated mapping carries the code name.
     assert!(matches!(
         map_api_error(-18, "g"),
         AppError::MegaError(m) if m.contains("API_ETEMPUNAVAIL") && m.contains("-18")
     ));
-    // 未知のコードでも panic せず MegaError。
+    // Even an unknown code gives a MegaError without panicking.
     assert!(matches!(
         map_api_error(-999, "g"),
         AppError::MegaError(m) if m.contains("API_E?")
@@ -72,7 +73,8 @@ fn http_statuses_map_to_the_documented_kinds() {
 
 #[tokio::test]
 async fn reqwest_connect_error_keeps_kind_and_drops_the_url() {
-    // 閉じたポートへ接続して失敗させる。URL（セッション ID を含みうる）がメッセージに出ない。
+    // Make it fail by connecting to a closed port. The URL (which may contain the session ID) does
+    // not appear in the message.
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     drop(listener);
@@ -88,6 +90,6 @@ async fn reqwest_connect_error_keeps_kind_and_drops_the_url() {
             assert_eq!(e.kind(), std::io::ErrorKind::ConnectionRefused);
             assert!(!e.to_string().contains("secret-token"), "{e}");
         }
-        other => panic!("Io を期待: {other:?}"),
+        other => panic!("expected Io: {other:?}"),
     }
 }

@@ -1,8 +1,9 @@
-//! `client` の単体テスト（mockito）。
+//! Unit tests of `client` (mockito).
 //!
-//! 見るのは **リクエストの形（id・本文・クエリ・ヘッダー）とリトライの規則**、**ログインの鍵の流れ**、
-//! **応答の解釈**。ログインの暗号文はテスト内で M1 の `crypto`（SDK の公式ベクトルで検証済み）を
-//! 逆向きに使って組み立てる。RSA 鍵対は M1 の `crypto_tests` と同じ Python 生成の値。
+//! What they look at is **the shape of requests (id, body, query, headers) and the retry rules**,
+//! **the flow of keys in login**, and **the interpretation of responses**. The login ciphertext is
+//! assembled inside the test by using M1's `crypto` (verified against the SDK's official vectors) in
+//! reverse. The RSA key pair is the same Python-generated value as M1's `crypto_tests`.
 
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -14,7 +15,7 @@ use sha2::{Digest as _, Sha256};
 use super::*;
 use crate::infrastructure::mega_filesystem::crypto::{derive_v2, encode_mpi};
 
-// ─── 共通の補助 ──────────────────────────────────────────────────────
+// ─── Common helpers ──────────────────────────────────────────────────
 
 fn fast_policy() -> RetryPolicy {
     RetryPolicy {
@@ -34,10 +35,10 @@ fn client_for(server: &ServerGuard) -> MegaClient {
 
 const CS_PATH: &str = r"^/cs\?id=[a-z]{10}$";
 
-/// 受けた (パスとクエリ, 本文, X-Hashcash) を記録する共有の入れ物。
+/// A shared container that records what was received: (path and query, body, X-Hashcash).
 type Seen = Arc<Mutex<Vec<(String, String, Option<String>)>>>;
 
-/// 記録しつつ固定の本文を返すコールバック。
+/// A callback that records while returning a fixed body.
 fn record(seen: &Seen, body: &'static str) -> impl Fn(&Request) -> Vec<u8> + Send + Sync + 'static {
     let seen = seen.clone();
     move |req: &Request| {
@@ -59,7 +60,7 @@ fn big(hex: &str) -> BigUint {
     BigUint::parse_bytes(hex.as_bytes(), 16).unwrap()
 }
 
-// ─── api: リトライと冪等性 ───────────────────────────────────────────
+// ─── api: retries and idempotency ────────────────────────────────────
 
 #[tokio::test]
 async fn api_retries_eagain_with_the_same_id_and_body() {
@@ -89,7 +90,7 @@ async fn api_retries_eagain_with_the_same_id_and_body() {
     second.assert_async().await;
     let seen = seen.lock().unwrap();
     assert_eq!(seen.len(), 2);
-    // 同じ id・同じ本文（冪等性の前提）。
+    // The same id and the same body (the premise of idempotency).
     assert_eq!(seen[0].0, seen[1].0);
     assert_eq!(seen[0].1, seen[1].1);
     assert_eq!(seen[0].1, r#"[{"a":"x","n":"AAAAAAAA"}]"#);
@@ -120,7 +121,10 @@ async fn api_uses_a_fresh_id_per_request_and_adds_the_sid() {
     client.api(vec![json!({"a": "x"})], None).await.unwrap();
     let seen = seen.lock().unwrap();
     assert_eq!(seen.len(), 2);
-    assert_ne!(seen[0].0, seen[1].0, "別の要求は別の id");
+    assert_ne!(
+        seen[0].0, seen[1].0,
+        "a different request has a different id"
+    );
 }
 
 #[tokio::test]
@@ -171,7 +175,10 @@ async fn api_retries_http_500() {
     first.assert_async().await;
     second.assert_async().await;
     let seen = seen.lock().unwrap();
-    assert_eq!(seen[0].0, seen[1].0, "500 の再送も同じ id");
+    assert_eq!(
+        seen[0].0, seen[1].0,
+        "a retry after 500 also has the same id"
+    );
 }
 
 #[tokio::test]
@@ -189,7 +196,7 @@ async fn api_gives_up_after_policy_limit() {
         matches!(&err, AppError::MegaError(m) if m.contains("API_EAGAIN")),
         "{err:?}"
     );
-    // 上限（max_attempts = 4）ちょうどで止まる。
+    // It stops exactly at the limit (max_attempts = 4).
     always.assert_async().await;
 }
 
@@ -209,7 +216,8 @@ async fn api_gives_up_on_http_500_and_connection_failure() {
     ));
     always.assert_async().await;
 
-    // 閉じたポートへの接続失敗は、再送しきったあとに切断系の Io で返る。
+    // A connection failure to a closed port is returned as a disconnection-type Io after the
+    // retries are exhausted.
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     drop(listener);
@@ -218,7 +226,7 @@ async fn api_gives_up_on_http_500_and_connection_failure() {
         .with_retry_policy(fast_policy());
     match client.api(vec![json!({"a": "x"})], None).await {
         Err(AppError::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::ConnectionRefused),
-        other => panic!("Io を期待: {other:?}"),
+        other => panic!("expected Io: {other:?}"),
     }
 }
 
@@ -233,7 +241,8 @@ async fn api_cancel_stops_before_sending() {
     ));
 }
 
-/// 402 + `X-Hashcash`: 解いて、ヘッダー付きで**同じ id** で再送する。nonce は独立な検証で確かめる。
+/// 402 + `X-Hashcash`: solve it and resend with the header and the **same id**. The nonce is checked
+/// by an independent verification.
 #[tokio::test]
 async fn api_solves_hashcash_on_402() {
     const TOKEN: &str = "wFqIT_wY3tYKcrm5zqwaUoWym3ZCz32cCsrJOgYBgihtpaWUhGyWJ--EY-zfwI-i";
@@ -264,9 +273,13 @@ async fn api_solves_hashcash_on_402() {
 
     let seen = seen.lock().unwrap();
     assert_eq!(seen.len(), 2);
-    assert_eq!(seen[0].0, seen[1].0, "PoW の再送も同じ id");
+    assert_eq!(
+        seen[0].0, seen[1].0,
+        "a retry after PoW also has the same id"
+    );
     assert_eq!(seen[0].1, seen[1].1);
-    // 再送ヘッダー `1:<token>:<nonce>` の nonce が閾値を満たす（`validateHashcash` の独立な書き直し）。
+    // The nonce of the resend header `1:<token>:<nonce>` meets the threshold (an independent rewrite
+    // of `validateHashcash`).
     let header = seen[1].2.as_ref().unwrap();
     let parts: Vec<&str> = header.split(':').collect();
     assert_eq!(parts.len(), 3);
@@ -280,8 +293,9 @@ async fn api_solves_hashcash_on_402() {
     assert!(head <= hashcash::threshold_from_easiness(255));
 }
 
-/// 対話用の方針（接続ダイアログのログイン）は PoW を 1 ラウンドまでしか解かない。解いた後にも
-/// 402 が続けば、待ち続けずにエラーで返す（UI スレッドを取り消し不能のまま止めない）。
+/// The interactive policy (login from the connection dialog) solves the PoW for at most one round.
+/// If 402 continues even after solving, it returns an error without waiting on (it does not leave
+/// the UI thread stopped in a non-cancelable state).
 #[tokio::test]
 async fn interactive_policy_solves_hashcash_only_once() {
     const TOKEN: &str = "wFqIT_wY3tYKcrm5zqwaUoWym3ZCz32cCsrJOgYBgihtpaWUhGyWJ--EY-zfwI-i";
@@ -365,7 +379,7 @@ async fn api_request_level_error_is_delivered_to_every_command() {
         results,
         vec![Err(MegaApiError(-15)), Err(MegaApiError(-15))]
     );
-    // 単一コマンド用は AppError へ写像する。
+    // The single-command form maps to AppError.
     assert!(matches!(
         client.api_one(json!({"a": "x"}), "x", None).await,
         Err(AppError::Unauthorized)
@@ -385,7 +399,7 @@ async fn api_rejects_malformed_responses() {
         client.api(vec![json!({"a": "x"})], None).await,
         Err(AppError::Io(e)) if e.kind() == std::io::ErrorKind::InvalidData
     ));
-    // 結果の数がコマンド数と合わない。
+    // The number of results does not match the number of commands.
     let mut server = Server::new_async().await;
     let _m = server
         .mock("POST", Matcher::Regex(CS_PATH.to_string()))
@@ -396,7 +410,7 @@ async fn api_rejects_malformed_responses() {
     assert!(client.api(vec![json!({"a": "x"})], None).await.is_err());
 }
 
-// ─── ログイン ────────────────────────────────────────────────────────
+// ─── Login ───────────────────────────────────────────────────────────
 
 const RSA_P: &str = "b4b7efb9194539d84ec39511f8cb9e5e62318424c2b95a10837889d0e0a819e9";
 const RSA_Q: &str = "c85814d7c1c18798860af554424cc4aac13a44cf9814e4995c4c925e080b4bbd";
@@ -409,10 +423,11 @@ const PASSWORD: &str = "pässword 123";
 const MASTER: [u8; 16] = [
     0x10, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87, 0x98, 0xA9, 0xBA, 0xCB, 0xDC, 0xED, 0xFE, 0x0F,
 ];
-/// サーバーが `us` の応答で返す `sek`（クライアントが送る乱数とは別）。
+/// The `sek` the server returns in the response of `us` (separate from the random number the client
+/// sends).
 const SERVER_SEK: [u8; 16] = [0x77; 16];
 
-/// テスト用アカウント: パスワード鍵・マスター鍵・RSA 鍵対・セッション ID。
+/// A test account: password key, master key, RSA key pair, session ID.
 struct Account {
     password_key: [u8; 16],
     uh: Vec<u8>,
@@ -459,7 +474,8 @@ fn account_v1() -> Account {
     }
 }
 
-/// 2048bit でなく 512bit の鍵なので、SDK の `len_privk >= 256` を満たすようゼロで詰める。
+/// The key is 512 bits rather than 2048 bits, so it is padded with zeros to satisfy the SDK's
+/// `len_privk >= 256`.
 fn privk_plain() -> Vec<u8> {
     let mut blob = Vec::new();
     for v in [RSA_P, RSA_Q, RSA_D, RSA_U] {
@@ -475,7 +491,8 @@ fn encrypted_privk(master: &[u8; 16]) -> String {
     b64_encode(&blob)
 }
 
-/// `csid`: sid(43) + 詰め物(19) = 62 バイトの平文を公開鍵（e = 65537）で暗号化して MPI にする。
+/// `csid`: encrypts a plaintext of sid(43) + padding(19) = 62 bytes with the public key
+/// (e = 65537) and makes it an MPI.
 fn csid_for(sid: &[u8; 43]) -> String {
     let mut plain = sid.to_vec();
     plain.extend([0x33u8; 19]);
@@ -484,7 +501,8 @@ fn csid_for(sid: &[u8; 43]) -> String {
     b64_encode(&encode_mpi(&c))
 }
 
-/// `us` の応答（成功）。`u` と `csid` の sid は引数で食い違わせられる。
+/// The response of `us` (success). `u` and the sid of `csid` can be made to disagree through the
+/// arguments.
 fn us_response(acc: &Account, user_handle: &str) -> String {
     let mut k = MASTER;
     aes_ecb_encrypt(&acc.password_key, &mut k).unwrap();
@@ -518,7 +536,7 @@ async fn mock_us0(server: &mut ServerGuard, body: String) -> mockito::Mock {
         .await
 }
 
-/// `us` のモック。`uh`（と任意の `mfa`）を本文で確かめる。
+/// The mock of `us`. It checks `uh` (and an optional `mfa`) in the body.
 async fn mock_us(
     server: &mut ServerGuard,
     acc: &Account,
@@ -545,7 +563,7 @@ async fn mock_us(
 fn expect_session(outcome: LoginOutcome) -> MegaSession {
     match outcome {
         LoginOutcome::LoggedIn(session) => session,
-        other => panic!("LoggedIn を期待: {other:?}"),
+        other => panic!("expected LoggedIn: {other:?}"),
     }
 }
 
@@ -567,7 +585,7 @@ async fn login_v2_succeeds_and_recovers_master_key_and_sid() {
     assert_eq!(session.user_handle, acc.user_handle);
     assert!(session.rsa.is_some());
     assert_eq!(session.session_key, Some(SERVER_SEK));
-    // クライアントにもセッションが設定され、以後の要求に sid が付く。
+    // The session is also set on the client, and the sid is attached to subsequent requests.
     assert_eq!(client.session().unwrap().sid, session.sid);
 }
 
@@ -576,7 +594,8 @@ async fn login_v1_uses_stringhash() {
     let mut server = Server::new_async().await;
     let acc = account_v1();
     mock_us0(&mut server, us0_response(1, &acc)).await;
-    // `uh` は stringhash64(小文字メール, prepare_key_v1(パスワード))。メールは大文字混じりで渡している。
+    // `uh` is stringhash64(lowercase email, prepare_key_v1(password)). The email is passed with
+    // mixed case.
     mock_us(&mut server, &acc, None, us_response(&acc, &acc.user_handle)).await;
     let client = client_for(&server);
     let session = expect_session(client.login(EMAIL, PASSWORD, None, None).await.unwrap());
@@ -589,7 +608,7 @@ async fn login_wrong_password_is_rejected() {
     let mut server = Server::new_async().await;
     let acc = account_v2();
     mock_us0(&mut server, us0_response(2, &acc)).await;
-    // サーバーは uh が合わなければ -9。
+    // The server gives -9 if uh does not match.
     server
         .mock("POST", Matcher::Regex(CS_PATH.to_string()))
         .match_body(Matcher::Regex(r#""a":"us""#.to_string()))
@@ -618,7 +637,7 @@ async fn login_wrong_mfa_code_is_rejected() {
     let mut server = Server::new_async().await;
     let acc = account_v2();
     mock_us0(&mut server, us0_response(2, &acc)).await;
-    // コードを送った（本文に mfa が載っている）うえでの -26 は「要求」でなく拒否。
+    // A -26 after the code was sent (mfa is in the body) is a rejection, not a "request".
     let us = mock_us(&mut server, &acc, Some("000000"), "[-26]".to_string()).await;
     let client = client_for(&server);
     let outcome = client
@@ -667,7 +686,8 @@ async fn login_rejects_mismatched_user_handle() {
     let mut server = Server::new_async().await;
     let acc = account_v2();
     mock_us0(&mut server, us0_response(2, &acc)).await;
-    // 応答の `u` が sid に埋め込まれたハンドルと違う（別アカウントのセッションの差し込み）。
+    // The `u` of the response differs from the handle embedded in the sid (a session of another
+    // account being slipped in).
     let other = b64_encode(&[9, 9, 9, 9, 9, 9, 9, 9]);
     mock_us(&mut server, &acc, None, us_response(&acc, &other)).await;
     let client = client_for(&server);
@@ -681,7 +701,8 @@ async fn login_rejects_mismatched_user_handle() {
 
 #[tokio::test]
 async fn login_without_rsa_key_pair_verifies_tsid() {
-    // RSA 鍵対の無いアカウント: tsid の末尾 16 バイト == ECB(master, 先頭 16 バイト)。
+    // An account without an RSA key pair: the last 16 bytes of tsid == ECB(master, the first 16
+    // bytes).
     let acc = account_v2();
     let mut tsid = [0x55u8; 43];
     let mut check = [0x55u8; 16];
@@ -700,7 +721,7 @@ async fn login_without_rsa_key_pair_verifies_tsid() {
     assert_eq!(session.sid, b64_encode(&tsid));
     assert_eq!(session.session_key, None);
 
-    // 検査が合わなければ（パスワード違い）拒否。
+    // If the check does not match (wrong password), it is rejected.
     let mut bad = tsid;
     bad[30] ^= 1;
     let body = json!([{"k": b64_encode(&k), "u": acc.user_handle, "tsid": b64_encode(&bad)}]);
@@ -722,24 +743,25 @@ async fn login_rejects_unsupported_account_version() {
     assert!(client.login(EMAIL, PASSWORD, None, None).await.is_err());
 }
 
-// ─── セッションの保存と再開 ──────────────────────────────────────────
+// ─── Saving and resuming a session ───────────────────────────────────
 
 #[tokio::test]
 async fn session_blob_roundtrip_and_resume() {
     let mut server = Server::new_async().await;
     let (_client, session, acc) = logged_in_v2(&mut server).await;
 
-    // SDK の dumpsession v1: 0x01 || ECB(sek, master) || sid(43)
+    // The SDK's dumpsession v1: 0x01 || ECB(sek, master) || sid(43)
     let blob = session.to_blob();
     assert_eq!(blob.len(), 60);
     assert_eq!(blob[0], 1);
     assert_eq!(&blob[17..], &acc.sid);
     let mut master = <[u8; 16]>::try_from(&blob[1..17]).unwrap();
-    assert_ne!(master, MASTER, "マスター鍵は平文で入らない");
+    assert_ne!(master, MASTER, "the master key does not go in as plaintext");
     aes_ecb_decrypt(&SERVER_SEK, &mut master).unwrap();
     assert_eq!(master, MASTER);
 
-    // 再開: sid を URL に付けた `us`（user / uh 無し）→ 応答の sek でマスター鍵が戻る。
+    // Resume: `us` with the sid attached to the URL (no user / uh) → the master key comes back with
+    // the sek of the response.
     let mut resume_server = Server::new_async().await;
     let seen: Seen = Arc::default();
     let sid = b64_encode(&acc.sid);
@@ -770,14 +792,14 @@ async fn session_blob_roundtrip_and_resume() {
     assert!(resumed.rsa.is_some());
     assert_eq!(resumed.session_key, Some(SERVER_SEK));
     assert_eq!(client.session().unwrap().sid, session.sid);
-    // 再開の要求は user / uh を持たず、新しい乱数の sek だけを送る。
+    // The resume request has no user / uh, and sends only a sek that is a new random number.
     let body = &seen.lock().unwrap()[0].1;
     assert!(
         body.contains(r#""a":"us""#) && body.contains(r#""sek":""#),
         "{body}"
     );
     assert!(!body.contains("user") && !body.contains("uh"), "{body}");
-    // 再開したセッションをもう一度保存しても同じ形になる。
+    // Saving the resumed session again gives the same form.
     assert_eq!(resumed.to_blob(), blob);
 }
 
@@ -824,7 +846,7 @@ async fn resume_rejects_unrecognized_blobs() {
     let client = client_for(&server);
     assert!(client.resume_session(&[], None).await.is_err());
     assert!(client.resume_session(&[1u8; 10], None).await.is_err());
-    // 版が 1 でない。
+    // The version is not 1.
     let mut blob = vec![2u8];
     blob.extend([0u8; 16 + 43]);
     assert!(client.resume_session(&blob, None).await.is_err());
@@ -879,7 +901,7 @@ async fn debug_output_does_not_leak_sid() {
     }
 }
 
-// ─── ノード操作の要求の形 ────────────────────────────────────────────
+// ─── The shape of node-operation requests ────────────────────────────
 
 fn session_with_sid() -> MegaSession {
     MegaSession {
@@ -915,7 +937,7 @@ async fn fetch_nodes_sends_f_and_parses_the_node_list() {
     let fetch = client.fetch_nodes(None).await.unwrap();
     m.assert_async().await;
     assert_eq!(fetch.sn, "SN123");
-    // `h` の無い要素は読み飛ばす。
+    // An element without `h` is skipped.
     assert_eq!(fetch.nodes.len(), 2);
     assert_eq!(fetch.nodes[1].h, "FILE0001");
     assert_eq!(fetch.nodes[1].s, 99);
@@ -923,7 +945,7 @@ async fn fetch_nodes_sends_f_and_parses_the_node_list() {
     assert_eq!(fetch.nodes[1].ts, 7);
 }
 
-// ─── sc（アクションパケット。#2757） ─────────────────────────────────
+// ─── sc (action packets; #2757) ──────────────────────────────────────
 
 const SC_PATH: &str = r"^/sc\?sn=SN123&sid=SIDXXXXX$";
 
@@ -932,7 +954,7 @@ async fn fetch_actions_reads_packets_sn_and_ir() {
     let mut server = Server::new_async().await;
     let m = server
         .mock("POST", Matcher::Regex(SC_PATH.to_string()))
-        // 本文は空（SDK の sc は本文を送らない）。
+        // The body is empty (the SDK's sc sends no body).
         .match_body(Matcher::Exact(String::new()))
         .with_body(
             r#"{"a":[{"a":"d","n":"AAAAAAAA"},{"a":"u","n":"BBBBBBBB"}],"ir":1,"sn":"SN124"}"#,
@@ -949,7 +971,7 @@ async fn fetch_actions_reads_packets_sn_and_ir() {
     assert_eq!(batch.packets.len(), 2);
     assert_eq!(batch.packets[0]["a"], "d");
     assert_eq!(batch.sn.as_deref(), Some("SN124"));
-    assert!(batch.incomplete, "ir:1 は続きがある印");
+    assert!(batch.incomplete, "ir:1 is the marker that there is more");
     assert_eq!(batch.wait_url, None);
 }
 
@@ -1139,7 +1161,7 @@ async fn command_errors_map_to_app_errors() {
     ));
 }
 
-// ─── ダウンロード / アップロードの生 HTTP ────────────────────────────
+// ─── Raw HTTP for download / upload ──────────────────────────────────
 
 #[tokio::test]
 async fn download_url_quota_exceeded_reports_time_left() {
@@ -1185,7 +1207,7 @@ async fn upload_chunk_parses_continue_and_token() {
     let token = "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789";
     assert_eq!(token.len(), 36);
     let mut server = Server::new_async().await;
-    // `?d=` は付けない（パスはオフセットまで）。
+    // `?d=` is not attached (the path goes up to the offset).
     let empty = server
         .mock("POST", "/ul/TOK/0")
         .match_body(Matcher::Exact("chunk-0".to_string()))

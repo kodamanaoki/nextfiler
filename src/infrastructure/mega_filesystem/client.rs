@@ -1,29 +1,37 @@
-//! reqwest 上の薄い MEGA API クライアント（#2536）。
+//! A thin MEGA API client on top of reqwest (#2536).
 //!
-//! 仕様の一次資料は MEGA SDK（C++）で、各処理の doc に対応箇所を書く。
+//! The primary source of the specification is the MEGA SDK (C++), and the doc of each process
+//! records the corresponding place.
 //!
-//! # リクエストの形（`MegaClient::api`）
+//! # The shape of a request (`MegaClient::api`)
 //!
-//! `POST {base}/cs?id=<id>[&sid=<sid>]` に **コマンドの JSON 配列**を送る（SDK `megaclient.cpp` の
-//! `pendingcs->posturl`）。`id` は 10 文字の英小文字の連番（`Request::get` の `reqidCounter`）で、
-//! **リトライでは同じ `id`・同じ本文を再送する**——サーバーはこの `id` で冪等性を保つため、
-//! 作成・移動などが二重に実行されない（`request.cpp` の `cachedIdempotenceId`）。
+//! It sends a **JSON array of commands** with `POST {base}/cs?id=<id>[&sid=<sid>]` (the SDK's
+//! `pendingcs->posturl` in `megaclient.cpp`). `id` is a sequence number of 10 lowercase letters
+//! (`reqidCounter` of `Request::get`), and **a retry resends the same `id` and the same body** —
+//! the server keeps idempotency with this `id`, so a creation, a move and the like are not executed
+//! twice (`cachedIdempotenceId` in `request.cpp`).
 //!
-//! 応答は次のどれか。
+//! The response is one of the following.
 //!
-//! - 配列 — コマンドごとの結果。要素が負数ならそのコマンドの失敗（[`MegaApiError`]）。
-//! - 負数 1 つ — 要求全体の失敗。`-3`（EAGAIN）は指数バックオフ、`-4`（ERATELIMIT）は待って
-//!   再送する。それ以外の負数は SDK の `reqs.servererror` と同じく**全コマンドの失敗として配る**
-//!   （ログインの `-9` / `-26` が要求全体で来ても配列要素で来ても、呼び出し側は同じに読める）。
-//! - HTTP 500 と接続失敗 — 指数バックオフで再送（`RETRY_SERVERS_BUSY` / `RETRY_CONNECTIVITY`）。
-//! - HTTP 402 + `X-Hashcash` — [`hashcash`] で PoW を解き、ヘッダー付きで**同じ `id`** のまま再送する。
+//! - An array — the result of each command. If an element is a negative number, that command failed
+//!   ([`MegaApiError`]).
+//! - A single negative number — failure of the whole request. `-3` (EAGAIN) is exponential backoff,
+//!   and `-4` (ERATELIMIT) waits and resends. Any other negative number is, as in the SDK's
+//!   `reqs.servererror`, **distributed as a failure of every command** (the caller reads it the
+//!   same whether the `-9` / `-26` of a login arrives for the whole request or as an array
+//!   element).
+//! - HTTP 500 and a connection failure — resend with exponential backoff (`RETRY_SERVERS_BUSY` /
+//!   `RETRY_CONNECTIVITY`).
+//! - HTTP 402 + `X-Hashcash` — solve the PoW with [`hashcash`] and resend with the header, keeping
+//!   the **same `id`**.
 //!
-//! # セッション
+//! # Session
 //!
-//! `us` で得る `sid` は 43 バイトのバイナリを base64url にしたもの（URL にそのまま載る）。
-//! 保存用バイト列は SDK の `dumpsession` v1 形式と 1 対 1 で、[`MegaSession::to_blob`] /
-//! [`MegaClient::resume_session`] に手順を書いた。**sid・マスター鍵・パスワードは Debug やログに
-//! 出さない**（`Debug` は手書きで伏せる）。
+//! The `sid` obtained with `us` is 43 bytes of binary turned into base64url (it goes into the URL as
+//! it is). The byte sequence for saving corresponds one to one with the SDK's `dumpsession` v1
+//! format, and the steps are written at [`MegaSession::to_blob`] /
+//! [`MegaClient::resume_session`]. **The sid, the master key and the password are not output to
+//! Debug or the log** (`Debug` is written by hand to hide them).
 
 use std::future::Future;
 use std::sync::RwLock;
@@ -48,28 +56,32 @@ use crate::infrastructure::http_client;
 
 type Result<T> = std::result::Result<T, AppError>;
 
-/// コマンド 1 つの結果（成功なら応答の値、失敗なら API の負数コード）。
+/// The result of a single command (the response value on success, the API's negative code on
+/// failure).
 pub type CommandResult = std::result::Result<Value, MegaApiError>;
 
-/// 本番の API エンドポイント。
+/// The production API endpoint.
 pub const MEGA_API_BASE: &str = "https://g.api.mega.co.nz";
 
-/// 接続確立のタイムアウト（Seafile と同じ考え方）。
+/// The timeout for establishing a connection (the same thinking as Seafile).
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
-/// 無通信（応答待ち）のタイムアウト。転送全体の上限ではない（大きなファイルを打ち切らない）。
+/// The timeout for no communication (waiting for a response). It is not an upper limit on the whole
+/// transfer (a large file is not cut off).
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
-/// PoW の探索の期限。
+/// The deadline for the PoW search.
 const HASHCASH_DEADLINE: Duration = Duration::from_secs(120);
-/// 1 回の要求で PoW を要求される回数の上限（無限に要求し続けるサーバーに付き合わない）。
+/// The upper limit on the number of times a PoW is demanded in one request (so as not to keep
+/// company with a server that demands forever).
 const MAX_HASHCASH_ROUNDS: u32 = 3;
-/// キャンセル旗を見る間隔。
+/// The interval at which the cancel flag is checked.
 const CANCEL_POLL: Duration = Duration::from_millis(50);
-/// `sid` の長さ（バイト。SDK `MegaClient::SIDLEN` = 2 * 16 + 8 * 4 / 3 + 1）。
+/// The length of `sid` (bytes; the SDK's `MegaClient::SIDLEN` = 2 * 16 + 8 * 4 / 3 + 1).
 const SID_LEN: usize = 43;
-/// 連番の法（26^10。10 文字の a-z）。
+/// The modulus of the sequence number (26^10; 10 characters of a-z).
 const SEQ_MODULUS: u64 = 141_167_095_653_376;
 
-/// 入力の不正（サーバー応答の形が想定と違う）を表すエラー。
+/// An error representing invalid input (the shape of the server response differs from what was
+/// expected).
 fn invalid(message: impl Into<String>) -> AppError {
     AppError::Io(std::io::Error::new(
         std::io::ErrorKind::InvalidData,
@@ -77,20 +89,21 @@ fn invalid(message: impl Into<String>) -> AppError {
     ))
 }
 
-/// 再送の方針。上限回数と待ちの基準値を持つ（テストでは ms 単位に縮める）。
+/// The retry policy. It holds the upper limit on attempts and the base value of the wait (shrunk to
+/// the ms range in tests).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RetryPolicy {
-    /// 失敗してよい送信の総数（これに達したらあきらめる）。
+    /// The total number of sends allowed to fail (it gives up once this is reached).
     pub max_attempts: u32,
-    /// 指数バックオフの基準値（1 回目の失敗後の待ち）。
+    /// The base value of the exponential backoff (the wait after the first failure).
     pub base_delay: Duration,
-    /// バックオフの上限。
+    /// The upper limit of the backoff.
     pub max_delay: Duration,
-    /// `-4`（ERATELIMIT）のときの最低待ち時間。
+    /// The minimum wait time for `-4` (ERATELIMIT).
     pub ratelimit_min: Duration,
-    /// PoW（`X-Hashcash`）1 回の探索の期限。
+    /// The deadline for one search of the PoW (`X-Hashcash`).
     pub hashcash_deadline: Duration,
-    /// 1 要求で PoW を解き直してよい回数。
+    /// The number of times the PoW may be solved again in one request.
     pub max_hashcash_rounds: u32,
 }
 
@@ -108,10 +121,13 @@ impl Default for RetryPolicy {
 }
 
 impl RetryPolicy {
-    /// 利用者が結果を待っている同期の要求（接続ダイアログのログインと、その直後の確かめ）用。
-    /// 待ちの上限を締める: 接続失敗の再送は 3 回まで、PoW は 1 ラウンド・30 秒まで（それでも最悪で
-    /// 1〜2 分は待たせうる）。既定（ワーカー向け）のままだと、オフラインや重い PoW で数分応答しない
-    /// 窓を、取り消す手段なしに見せることになる。**FS が持ち続けるクライアントには使わない**。
+    /// For synchronous requests where the user is waiting for the result (the login from the
+    /// connection dialog, and the check right after it). It tightens the upper limit of waiting: at
+    /// most 3 retries on connection failure, and the PoW for at most 1 round and 30 seconds (even
+    /// so, in the worst case it can make the user wait 1 to 2 minutes). With the default (for
+    /// workers) it would show a window that does not respond for several minutes when offline or
+    /// with a heavy PoW, with no means of canceling. **Do not use it for a client the FS keeps
+    /// holding**.
     pub fn interactive() -> Self {
         Self {
             max_attempts: 3,
@@ -123,7 +139,8 @@ impl RetryPolicy {
 }
 
 impl RetryPolicy {
-    /// `failures` 回目（1 始まり）の失敗の後に待つ時間: 基準値の倍々 + 最大 50% のゆらぎ。
+    /// The time to wait after the `failures`-th failure (1-based): the base value doubled each time
+    /// + up to 50% jitter.
     fn backoff(&self, failures: u32) -> Duration {
         let shift = failures.saturating_sub(1).min(20);
         let base = self
@@ -135,25 +152,26 @@ impl RetryPolicy {
     }
 }
 
-/// ログイン済みのセッション。
+/// A logged-in session.
 #[derive(Clone)]
 pub struct MegaSession {
-    /// セッション ID（43 バイトの base64url。URL の `sid=` にそのまま載る）。
+    /// The session ID (43 bytes of base64url; it goes into the `sid=` of the URL as it is).
     pub sid: String,
-    /// マスター鍵（ノード鍵・秘密鍵・属性の復号の根）。
+    /// The master key (the root of decrypting node keys, the private key and attributes).
     pub master_key: [u8; 16],
-    /// ユーザーハンドル（`u`。base64url 11 文字）。
+    /// The user handle (`u`; 11 base64url characters).
     pub user_handle: String,
-    /// RSA 秘密鍵。RSA 鍵対を持たないアカウント（`tsid` 経路）では `None`。
+    /// The RSA private key. `None` for an account without an RSA key pair (the `tsid` route).
     pub rsa: Option<RsaPrivateKey>,
-    /// セッション鍵（`sek`）。サーバーが `us` の応答で返したもので、保存用バイト列の中のマスター鍵を
-    /// 暗号化する鍵。返ってこなかった場合は `None`（`dumpsession` の旧形式＝暗号化なし）。
+    /// The session key (`sek`). What the server returned in the response of `us`, and the key that
+    /// encrypts the master key in the byte sequence for saving. `None` if it was not returned
+    /// (`dumpsession`'s old format = not encrypted).
     pub session_key: Option<[u8; 16]>,
 }
 
 impl std::fmt::Debug for MegaSession {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // sid・マスター鍵・RSA 鍵・セッション鍵は出さない。
+        // The sid, the master key, the RSA key and the session key are not output.
         f.debug_struct("MegaSession")
             .field("user_handle", &self.user_handle)
             .field("has_rsa", &self.rsa.is_some())
@@ -162,63 +180,64 @@ impl std::fmt::Debug for MegaSession {
 }
 
 impl MegaSession {
-    /// 保存用バイト列（SDK `MegaClient::dumpsession`）。
+    /// The byte sequence for saving (the SDK's `MegaClient::dumpsession`).
     ///
-    /// `session_key`（`sek`）があるとき: `0x01 || AES-ECB(sek, master_key) || sid(43 バイト)`
-    /// （60 バイト）。無いとき: `master_key || sid`（59 バイト。旧形式）。**秘密そのもの**なので、
-    /// 呼び出し側は DPAPI など資格情報の保存先へ入れること。
+    /// When there is a `session_key` (`sek`): `0x01 || AES-ECB(sek, master_key) || sid(43 bytes)`
+    /// (60 bytes). When there is not: `master_key || sid` (59 bytes; the old format). It is **a
+    /// secret itself**, so the caller must put it in a credential store such as DPAPI.
     pub fn to_blob(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(1 + 16 + SID_LEN);
         match &self.session_key {
             Some(sek) => {
                 out.push(1);
                 let mut encrypted = self.master_key;
-                // 16 バイト丁度なので Err にならない。
+                // It is exactly 16 bytes, so it cannot be an Err.
                 let _ = aes_ecb_encrypt(sek, &mut encrypted);
                 out.extend_from_slice(&encrypted);
             }
             None => out.extend_from_slice(&self.master_key),
         }
-        // `sid` は自分で組んだ base64url なので復号できる。
+        // `sid` is a base64url we built ourselves, so it can be decoded.
         out.extend(b64_decode(&self.sid).unwrap_or_default());
         out
     }
 }
 
-/// [`MegaClient::login`] の結果。
+/// The result of [`MegaClient::login`].
 #[derive(Debug, Clone)]
 pub enum LoginOutcome {
-    /// ログイン成功。
+    /// Login succeeded.
     LoggedIn(MegaSession),
-    /// 2FA が有効で、コードを送らなかった（`-26`）。
+    /// 2FA is enabled and no code was sent (`-26`).
     MfaRequired,
-    /// 資格情報（または 2FA コード）が拒否された。
+    /// The credentials (or the 2FA code) were rejected.
     Rejected,
 }
 
-/// `f` が返すノード 1 つの素の形（復号は `tree.rs`）。
+/// The raw form of a single node returned by `f` (decryption is in `tree.rs`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RawNode {
-    /// ハンドル（base64url 8 文字）。
+    /// The handle (8 base64url characters).
     pub h: String,
-    /// 親のハンドル（ルート系は空）。
+    /// The parent's handle (empty for root kinds).
     pub p: String,
-    /// 所有者のユーザーハンドル。
+    /// The owner's user handle.
     pub u: String,
-    /// 種別（0 ファイル / 1 フォルダー / 2 ルート / 3 Vault / 4 ごみ箱）。
+    /// The kind (0 file / 1 folder / 2 root / 3 Vault / 4 trash).
     pub t: i64,
-    /// 暗号化された属性（base64url）。
+    /// The encrypted attributes (base64url).
     pub a: String,
-    /// 暗号化されたノード鍵（`<ハンドル>:<鍵>/…` または鍵だけ）。
+    /// The encrypted node key (`<handle>:<key>/…` or just the key).
     pub k: String,
-    /// サイズ（フォルダーは 0）。
+    /// The size (0 for a folder).
     pub s: u64,
-    /// 作成時刻（UNIX 秒）。
+    /// The creation time (UNIX seconds).
     pub ts: i64,
 }
 
 impl RawNode {
-    /// JSON から読む。`h` が無い要素は `None`（壊れた要素 1 つで一覧全体を落とさない）。
+    /// Reads it from JSON. An element without `h` is `None` (one broken element does not bring down
+    /// the whole listing).
     pub fn from_value(value: &Value) -> Option<RawNode> {
         let text = |key: &str| {
             value
@@ -247,42 +266,44 @@ impl RawNode {
     }
 }
 
-/// `fetch_nodes` の結果。
+/// The result of `fetch_nodes`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RawFetch {
     pub nodes: Vec<RawNode>,
-    /// サーバー側の状態の通し番号（`sn`）。
+    /// The sequence number of the server-side state (`sn`).
     pub sn: String,
 }
 
-/// `sc`（アクションパケット）の応答 1 本（#2757）。解釈（ツリーへの適用）は `tree.rs`。
+/// One response of `sc` (action packets) (#2757). Interpretation (application to the tree) is in
+/// `tree.rs`.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RawActions {
-    /// アクションパケット（`a`）。配列の順に適用する。
+    /// The action packets (`a`). Applied in array order.
     pub packets: Vec<Value>,
-    /// この応答を適用し終えた後の通し番号（`sn`）。無ければ据え置き。
+    /// The sequence number after this response has been applied (`sn`). Left as is if absent.
     pub sn: Option<String>,
-    /// 待ち URL（`w`）。サーバーに溜まったパケットが無い印（実測: パケットのある応答の後、次の要求に
-    /// `w` だけが返る。`sn` は付かない）。待ち URL そのものへは行かない。
+    /// The wait URL (`w`). A marker that the server has no accumulated packets (measurement: after a
+    /// response with packets, the next request returns only `w`. No `sn` is attached). The wait URL
+    /// itself is not visited.
     pub wait_url: Option<String>,
-    /// 小分けの配信中で、まだ続きがある（`ir: 1`）。
+    /// Delivery is being split into pieces and there is more to come (`ir: 1`).
     pub incomplete: bool,
 }
 
-/// [`MegaClient::fetch_actions`] の結果。
+/// The result of [`MegaClient::fetch_actions`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum ActionFetch {
-    /// パケットの一束。
+    /// One batch of packets.
     Batch(RawActions),
-    /// `sn` が古すぎて差分を出せない（`-6` ETOOMANY）。`f` から取り直す必要がある
-    /// （SDK `handleScErrorInSuccessState`）。
+    /// `sn` is too old to produce a difference (`-6` ETOOMANY). It must be fetched again from `f`
+    /// (the SDK's `handleScErrorInSuccessState`).
     Resync,
 }
 
-/// ダウンロードの取得結果。
+/// The result of obtaining a download.
 #[derive(Clone)]
 pub struct DownloadTicket {
-    /// 一時 URL（トークンを含む。Debug・ログに出さない）。
+    /// The temporary URL (contains a token; not output to Debug or the log).
     pub url: String,
     pub size: u64,
 }
@@ -295,21 +316,22 @@ impl std::fmt::Debug for DownloadTicket {
     }
 }
 
-/// [`MegaClient::upload_chunk`] の応答。
+/// The response of [`MegaClient::upload_chunk`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UploadChunkResponse {
-    /// このチャンクは受理された。まだ続きがある。
+    /// This chunk was accepted. There is more to come.
     Continue,
-    /// 最後のチャンクが受理され、アップロード完了トークン（`p` でノード化する `h`）が返った。
+    /// The last chunk was accepted and the upload completion token (the `h` to turn into a node with
+    /// `p`) was returned.
     Completed(String),
 }
 
-/// MEGA API のクライアント。
+/// The client of the MEGA API.
 pub struct MegaClient {
     http: reqwest::Client,
     api_base: String,
     policy: RetryPolicy,
-    /// 次の要求 `id` の連番（乱数始点）。
+    /// The sequence number of the next request `id` (with a random starting point).
     seq: AtomicU64,
     session: RwLock<Option<MegaSession>>,
 }
@@ -335,7 +357,7 @@ fn check_cancel(cancel: Option<&AtomicBool>) -> Result<()> {
     }
 }
 
-/// キャンセル旗を見ながら待つ。
+/// Waits while watching the cancel flag.
 async fn sleep_cancellable(duration: Duration, cancel: Option<&AtomicBool>) -> Result<()> {
     let deadline = tokio::time::Instant::now() + duration;
     loop {
@@ -348,7 +370,8 @@ async fn sleep_cancellable(duration: Duration, cancel: Option<&AtomicBool>) -> R
     }
 }
 
-/// 未来の完了を待ちつつキャンセル旗を見る。旗が立ったら `OperationCancelled`。
+/// Waits for a future to complete while watching the cancel flag. If the flag is set,
+/// `OperationCancelled`.
 async fn with_cancel<F: Future>(future: F, cancel: Option<&AtomicBool>) -> Result<F::Output> {
     let Some(cancel) = cancel else {
         return Ok(future.await);
@@ -366,7 +389,8 @@ async fn with_cancel<F: Future>(future: F, cancel: Option<&AtomicBool>) -> Resul
     }
 }
 
-/// 連番を 10 文字の a-z にする（SDK の `reqidCounter` と同じ字種・長さ）。
+/// Turns the sequence number into 10 characters of a-z (the same character set and length as the
+/// SDK's `reqidCounter`).
 fn format_id(mut n: u64) -> String {
     let mut chars = [b'a'; 10];
     for slot in chars.iter_mut().rev() {
@@ -385,12 +409,13 @@ fn expect_array16(bytes: Vec<u8>, what: &str) -> Result<[u8; 16]> {
 }
 
 impl MegaClient {
-    /// クライアントを作る。`api_base` は本番なら [`MEGA_API_BASE`]（テストは mockito の URL）。
+    /// Creates the client. `api_base` is [`MEGA_API_BASE`] in production (the mockito URL in tests).
     pub fn new(api_base: String) -> Result<Self> {
         let http = http_client::builder()
             .connect_timeout(CONNECT_TIMEOUT)
             .read_timeout(READ_TIMEOUT)
-            // リダイレクトは追わない。POST を 301/302 で辿ると GET に化けて操作が黙って失われる。
+            // Do not follow redirects. Following a POST through a 301/302 turns it into a GET and the
+            // operation is silently lost.
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| {
@@ -408,23 +433,23 @@ impl MegaClient {
         })
     }
 
-    /// 再送の方針を差し替える（テストで待ちを縮める）。
+    /// Replaces the retry policy (to shrink the waits in tests).
     pub fn with_retry_policy(mut self, policy: RetryPolicy) -> Self {
         self.policy = policy;
         self
     }
 
-    /// 今の再送の方針。
+    /// The current retry policy.
     pub fn retry_policy(&self) -> RetryPolicy {
         self.policy
     }
 
-    /// セッションを設定する（資格情報ストアから復元した直後など）。
+    /// Sets the session (for example right after restoring it from the credential store).
     pub fn set_session(&self, session: MegaSession) {
         *self.session.write().unwrap_or_else(|e| e.into_inner()) = Some(session);
     }
 
-    /// 現在のセッション（未ログインなら `None`）。
+    /// The current session (`None` if not signed in).
     pub fn session(&self) -> Option<MegaSession> {
         self.session
             .read()
@@ -448,12 +473,14 @@ impl MegaClient {
         format_id(self.seq.fetch_add(1, Ordering::Relaxed) % SEQ_MODULUS)
     }
 
-    // ─── API の送受信 ────────────────────────────────────────────────
+    // ─── Sending and receiving the API ───────────────────────────────
 
-    /// コマンドの配列を 1 要求で送り、コマンドごとの結果を返す（セッションがあれば `sid` を付ける）。
+    /// Sends an array of commands in one request and returns the result of each command (the `sid`
+    /// is attached if there is a session).
     ///
-    /// リトライの規則は本モジュールの doc を参照。要求全体の失敗（`-3` / `-4` 以外の負数）は全コマンドの
-    /// `Err` として配る。上限まで再送しても成功しなければ `Err(AppError)`。
+    /// For the retry rules see this module's doc. A failure of the whole request (a negative number
+    /// other than `-3` / `-4`) is distributed as an `Err` of every command. If it still does not
+    /// succeed after resending up to the limit, `Err(AppError)`.
     pub async fn api(
         &self,
         commands: Vec<Value>,
@@ -463,7 +490,8 @@ impl MegaClient {
         self.post_commands(sid.as_deref(), &commands, cancel).await
     }
 
-    /// コマンド 1 つ用。コマンドの失敗は [`AppError`] へ写像して返す（`context` は操作名）。
+    /// For a single command. A failure of the command is mapped to [`AppError`] and returned
+    /// (`context` is the operation name).
     pub async fn api_one(
         &self,
         command: Value,
@@ -486,7 +514,7 @@ impl MegaClient {
     ) -> Result<Vec<CommandResult>> {
         let body = serde_json::to_string(commands)
             .map_err(|e| invalid(format!("cannot serialize the request: {e}")))?;
-        // 再送でも同じ id・同じ本文を使う（冪等性）。
+        // Use the same id and the same body on a resend too (idempotency).
         let id = self.next_id();
         let mut url = format!("{}/cs?id={id}", self.api_base);
         if let Some(sid) = sid {
@@ -521,7 +549,8 @@ impl MegaClient {
             let (status, hashcash, text) = match with_cancel(exchange, cancel).await? {
                 Ok(done) => done,
                 Err(error) => {
-                    // 接続失敗・タイムアウトなど。同じ id で再送すれば二重実行にならない。
+                    // A connection failure, a timeout and the like. Resending with the same id does
+                    // not result in a double execution.
                     failures += 1;
                     if failures >= self.policy.max_attempts {
                         return Err(map_reqwest_error(error, "MEGA request"));
@@ -607,7 +636,8 @@ impl MegaClient {
         }
     }
 
-    /// PoW を別スレッドで解く。外側のキャンセル旗は 50ms ごとに探索側の旗へ写す。
+    /// Solves the PoW on another thread. The outer cancel flag is copied to the search side's flag
+    /// every 50 ms.
     async fn solve_hashcash(
         challenge: &hashcash::Challenge,
         deadline: Duration,
@@ -635,25 +665,29 @@ impl MegaClient {
         }
     }
 
-    // ─── ログイン ────────────────────────────────────────────────────
+    // ─── Login ───────────────────────────────────────────────────────
 
-    /// ログインする（SDK `MegaClient::login` / `login2` / `CommandPrelogin` / `CommandLogin`）。
+    /// Logs in (the SDK's `MegaClient::login` / `login2` / `CommandPrelogin` / `CommandLogin`).
     ///
-    /// 1. `us0`（`user`）でアカウント版を得る（v1 / v2。v2 は `s` = salt）。
-    /// 2. 鍵導出。v2: PBKDF2-SHA512（[`crypto::derive_v2`]）の前半 16 バイトがパスワード鍵、後半 16
-    ///    バイトが `uh`。v1: `prepare_key_v1(utf8_to_a32_for_js(pw))` がパスワード鍵、
-    ///    `stringhash64(小文字メール)` が `uh`。重い計算なので `spawn_blocking`。
-    /// 3. `us`（`user`・`uh`・`sek` = 乱数 16 バイト・あれば `mfa`）。
-    /// 4. 応答 `k` をパスワード鍵で ECB 復号 → マスター鍵。`csid` があれば `privk` をマスター鍵で ECB
-    ///    復号 → RSA 秘密鍵 → `csid` を生復号して先頭 43 バイトが sid。sid の 16..27 バイト目は
-    ///    ユーザーハンドルの base64url で、応答の `u` と**一致しなければエラー**（中間者が別アカウントの
-    ///    セッションを差し込むのを防ぐ、SDK の照合）。`tsid` なら RSA 鍵対の無いアカウント: sid は
-    ///    `tsid` そのもので、先頭 16 バイトをマスター鍵で ECB 暗号化した結果が末尾 16 バイトと一致すれば
-    ///    パスワードが正しい（不一致は拒否）。
+    /// 1. Obtain the account version with `us0` (`user`) (v1 / v2; for v2 `s` = salt).
+    /// 2. Key derivation. v2: the first 16 bytes of PBKDF2-SHA512 ([`crypto::derive_v2`]) are the
+    ///    password key and the last 16 bytes are `uh`. v1: `prepare_key_v1(utf8_to_a32_for_js(pw))`
+    ///    is the password key and `stringhash64(lowercase email)` is `uh`. It is a heavy computation,
+    ///    so `spawn_blocking`.
+    /// 3. `us` (`user`, `uh`, `sek` = 16 random bytes, and `mfa` if any).
+    /// 4. Decrypt the response `k` with ECB under the password key → the master key. If there is a
+    ///    `csid`, ECB-decrypt `privk` with the master key → the RSA private key → raw-decrypt `csid`,
+    ///    and the first 43 bytes are the sid. Bytes 16..27 of the sid are the base64url of the user
+    ///    handle, and **it is an error if it does not match** the `u` of the response (the SDK's
+    ///    check, which prevents a man in the middle from slipping in the session of another
+    ///    account). For `tsid`, an account without an RSA key pair: the sid is `tsid` itself, and if
+    ///    the result of ECB-encrypting the first 16 bytes with the master key matches the last 16
+    ///    bytes, the password is correct (a mismatch is rejected).
     ///
-    /// 結果: `-9`（ENOENT）は [`LoginOutcome::Rejected`]。`-26`（EMFAREQUIRED）は **`mfa` を送って
-    /// いなければ** [`LoginOutcome::MfaRequired`]、**送っていたら**（誤ったコード）`Rejected`。
-    /// `-16`（凍結）などは `Err`。成功したらこのクライアントのセッションにも設定する。
+    /// Results: `-9` (ENOENT) is [`LoginOutcome::Rejected`]. `-26` (EMFAREQUIRED) is
+    /// [`LoginOutcome::MfaRequired`] **if `mfa` was not sent**, and `Rejected` **if it was sent**
+    /// (a wrong code). `-16` (suspended) and the like are `Err`. On success it is also set as this
+    /// client's session.
     pub async fn login(
         &self,
         email: &str,
@@ -688,7 +722,7 @@ impl MegaClient {
             }
         };
 
-        // 2. 鍵導出
+        // 2. Key derivation
         let (password_key, uh) = {
             let (password, email) = (password.to_string(), email.clone());
             tokio::task::spawn_blocking(move || {
@@ -717,7 +751,7 @@ impl MegaClient {
                 return Ok(if mfa.is_none() {
                     LoginOutcome::MfaRequired
                 } else {
-                    // 誤った 2FA コード。
+                    // A wrong 2FA code.
                     LoginOutcome::Rejected
                 });
             }
@@ -725,7 +759,7 @@ impl MegaClient {
             None => return Err(invalid("us: empty response")),
         };
 
-        // 4. 応答の解釈
+        // 4. Interpreting the response
         let encrypted_master = expect_array16(
             b64_decode(str_field(&response, "k").ok_or_else(|| invalid("us: no k"))?)?,
             "k",
@@ -755,7 +789,7 @@ impl MegaClient {
             let mut privk = privk;
             aes_ecb_decrypt(&master_key, &mut privk)?;
             let Ok(rsa) = parse_rsa_private_key(&privk) else {
-                // マスター鍵が違えば（＝パスワードが違えば）ここで壊れた鍵になる。
+                // If the master key is wrong (= the password is wrong), it becomes a broken key here.
                 return Ok(LoginOutcome::Rejected);
             };
             let csid =
@@ -785,16 +819,18 @@ impl MegaClient {
         Ok(LoginOutcome::LoggedIn(session))
     }
 
-    /// 保存済みのバイト列（[`MegaSession::to_blob`]）からセッションを再開する
-    /// （SDK `MegaClient::login(string session)` + `CommandLogin` の `checksession`）。
+    /// Resumes a session from the saved byte sequence ([`MegaSession::to_blob`]) (the SDK's
+    /// `MegaClient::login(string session)` + `checksession` of `CommandLogin`).
     ///
-    /// 手順: 先頭が `0x01` の 60 バイト（v1）なら `ECB(sek, master)` と `sid`、59 バイトなら旧形式
-    /// （`master || sid`）。`sid` を URL に付け、**新しい乱数の `sek`** だけを付けた `us`（`user` / `uh`
-    /// 無し）を送る。応答の `sek`（ログイン時にサーバーが保持したもの）で v1 の `ECB(sek, master)` を
-    /// 復号するとマスター鍵が戻る。応答の `privk` はそのマスター鍵で復号して RSA 秘密鍵にする
-    /// （`tsid` の場合は RSA 無しで、マスター鍵の検証だけ行う）。`u` がユーザーハンドル。
+    /// Steps: if it begins with `0x01` and is 60 bytes (v1), it is `ECB(sek, master)` and `sid`; if
+    /// 59 bytes, it is the old format (`master || sid`). It attaches `sid` to the URL and sends a `us`
+    /// (without `user` / `uh`) that carries only a **new random `sek`**. Decrypting v1's
+    /// `ECB(sek, master)` with the `sek` of the response (the one the server kept at login) returns
+    /// the master key. The `privk` of the response is decrypted with that master key into the RSA
+    /// private key (for `tsid`, there is no RSA and only the master key is verified). `u` is the
+    /// user handle.
     ///
-    /// `-15`（ESID）はセッションが失効している: `AppError::Unauthorized`（再ログインが要る）。
+    /// `-15` (ESID) means the session has expired: `AppError::Unauthorized` (a new login is needed).
     pub async fn resume_session(
         &self,
         blob: &[u8],
@@ -855,7 +891,7 @@ impl MegaClient {
                 None
             } else {
                 aes_ecb_decrypt(&master_key, &mut privk)?;
-                // 壊れた鍵＝保存したマスター鍵が合っていない（セッションが古い）。
+                // A broken key = the saved master key does not match (the session is old).
                 Some(parse_rsa_private_key(&privk).map_err(|_| AppError::Unauthorized)?)
             }
         } else {
@@ -873,8 +909,8 @@ impl MegaClient {
         Ok(session)
     }
 
-    /// ログアウトする（`sml`）。成功（またはセッションが既に無効＝`-15`）でこのクライアントの
-    /// セッションを消す。
+    /// Logs out (`sml`). On success (or if the session is already invalid = `-15`) it clears this
+    /// client's session.
     pub async fn logout(&self, cancel: Option<&AtomicBool>) -> Result<()> {
         match self.api_one(json!({"a": "sml"}), "sml", cancel).await {
             Ok(_) | Err(AppError::Unauthorized) => {
@@ -885,10 +921,11 @@ impl MegaClient {
         }
     }
 
-    // ─── ノード ──────────────────────────────────────────────────────
+    // ─── Nodes ───────────────────────────────────────────────────────
 
-    /// ノードツリー全体を取得する（`f`: `c` = 1, `r` = 1）。`ca` = 1 は付けない: サーバー側の
-    /// キャッシュを許す引数で、直前に作ったノードが載らない古いツリーが返る（実測）。
+    /// Fetches the whole node tree (`f`: `c` = 1, `r` = 1). `ca` = 1 is not attached: it is an
+    /// argument that allows server-side caching, and an old tree that lacks the node just created is
+    /// returned (measurement).
     pub async fn fetch_nodes(&self, cancel: Option<&AtomicBool>) -> Result<RawFetch> {
         let response = self
             .api_one(json!({"a": "f", "c": 1, "r": 1}), "f", cancel)
@@ -904,13 +941,15 @@ impl MegaClient {
         Ok(RawFetch { nodes, sn })
     }
 
-    /// `sn` より後のアクションパケットを取る（`POST {base}/sc?sn=<sn>&sid=<sid>`、本文は空。#2757）。
+    /// Fetches the action packets after `sn` (`POST {base}/sc?sn=<sn>&sid=<sid>`, with an empty
+    /// body; #2757).
     ///
-    /// SDK（`MegaClient::exec` の sc 送出・`procsc`）と同じく、応答は `{"a": [...], "sn": ..,
-    /// "w": .., "ir": 1}` の形のオブジェクト。負数 1 つの応答は: `-6`（ETOOMANY＝`sn` が古すぎる）は
-    /// [`ActionFetch::Resync`]、`-3` / `-4`・HTTP 500・接続失敗は `cs` と同じ方針で再送、
-    /// それ以外は [`map_api_error`]（`-15` は `Unauthorized`）。PoW（402）は sc では求められない
-    /// （SDK の sc 経路に処理が無い）ので、来たら失敗にする。
+    /// As in the SDK (the sc sending and `procsc` of `MegaClient::exec`), the response is an object of
+    /// the form `{"a": [...], "sn": .., "w": .., "ir": 1}`. For a response that is a single negative
+    /// number: `-6` (ETOOMANY = `sn` is too old) is [`ActionFetch::Resync`]; `-3` / `-4`, HTTP 500
+    /// and a connection failure are resent under the same policy as `cs`; anything else is
+    /// [`map_api_error`] (`-15` is `Unauthorized`). A PoW (402) is not demanded in sc (the SDK's sc
+    /// route has no handling for it), so if it arrives it is made a failure.
     pub async fn fetch_actions(
         &self,
         sn: &str,
@@ -997,10 +1036,11 @@ impl MegaClient {
         }
     }
 
-    /// ダウンロード URL を得る（`g`: `g` = 1, `n`, `ssl` = 2。`v` は付けない＝URL 1 本）。
+    /// Obtains the download URL (`g`: `g` = 1, `n`, `ssl` = 2. `v` is not attached = a single URL).
     ///
-    /// 応答の `e` が `-17`（EOVERQUOTA）なら**転送クォータ超過**で、`tl`（残り秒数）を文言に載せる
-    /// （SDK `CommandDirectRead::procresult`）。`d`（凍結）は EBLOCKED。
+    /// If the `e` of the response is `-17` (EOVERQUOTA) it is **the transfer quota being exceeded**,
+    /// and `tl` (the remaining seconds) goes into the wording (the SDK's
+    /// `CommandDirectRead::procresult`). `d` (suspended) is EBLOCKED.
     pub async fn download_url(
         &self,
         handle: &str,
@@ -1034,7 +1074,7 @@ impl MegaClient {
         Ok(DownloadTicket { url, size })
     }
 
-    /// アップロード URL を得る（`u`: `s`, `ssl` = 2）。
+    /// Obtains the upload URL (`u`: `s`, `ssl` = 2).
     pub async fn upload_url(&self, size: u64, cancel: Option<&AtomicBool>) -> Result<String> {
         let response = self
             .api_one(json!({"a": "u", "s": size, "ssl": 2}), "u", cancel)
@@ -1044,11 +1084,11 @@ impl MegaClient {
             .ok_or_else(|| invalid("u: no upload URL"))
     }
 
-    /// ノードを作る（`p`: `t`, `n`, `sm` = 1）。`v` = 4 は付けない: 応答が `{"e":[],"fh":[]}` の形に
-    /// なり新ノードが返らない（実測）。`nodes` は SDK の `n` 配列の要素
-    /// （`h` = アップロードトークン / `t` / `a` / `k` …）で、組み立ては呼び出し側。応答 `f` の
-    /// 新ノードを返す。`e`（ノードごとの失敗。配列 `[-9]` または疎なオブジェクト `{"1":-9}`）に
-    /// 負数があれば、最初のものをエラーにする。
+    /// Creates nodes (`p`: `t`, `n`, `sm` = 1). `v` = 4 is not attached: the response takes the form
+    /// `{"e":[],"fh":[]}` and no new node is returned (measurement). `nodes` are the elements of the
+    /// SDK's `n` array (`h` = upload token / `t` / `a` / `k` …), and assembling them is the caller's
+    /// job. Returns the new nodes of the response `f`. If `e` (per-node failures; an array `[-9]` or
+    /// a sparse object `{"1":-9}`) has a negative number, the first one becomes the error.
     pub async fn put_nodes(
         &self,
         parent: &str,
@@ -1074,7 +1114,7 @@ impl MegaClient {
             .unwrap_or_default())
     }
 
-    /// ノードを移動する（`m`）。
+    /// Moves a node (`m`).
     pub async fn move_node(
         &self,
         handle: &str,
@@ -1086,14 +1126,14 @@ impl MegaClient {
             .map(|_| ())
     }
 
-    /// ノードを削除する（`d`）。
+    /// Deletes a node (`d`).
     pub async fn delete_node(&self, handle: &str, cancel: Option<&AtomicBool>) -> Result<()> {
         self.api_one(json!({"a": "d", "n": handle}), "d", cancel)
             .await
             .map(|_| ())
     }
 
-    /// ノードの属性を差し替える（`a`: `n`, `at` = 暗号化した属性の base64url）。
+    /// Replaces the attributes of a node (`a`: `n`, `at` = the base64url of the encrypted attributes).
     pub async fn set_node_attributes(
         &self,
         handle: &str,
@@ -1109,12 +1149,13 @@ impl MegaClient {
         .map(|_| ())
     }
 
-    // ─── 転送用の生 HTTP（M3 の transfer.rs が使う） ──────────────────
+    // ─── Raw HTTP for transfers (used by M3's transfer.rs) ───────────
 
-    /// ダウンロード URL の範囲取得（`GET <url>/<start>-<end>`、`end` を含む）を組み立てる（送らない）。
-    /// 共通のストリーミング部品（`spawn_streaming_download`）へ渡すための形で、検査（509 の転送
-    /// クォータ・429 の再送）は受け取った側（`transfer::open_reader`）が行う。**URL にトークンが
-    /// 載るのでログに出さない**。
+    /// Builds (without sending) the range fetch of the download URL (`GET <url>/<start>-<end>`,
+    /// inclusive of `end`). It is in the form to hand to the shared streaming part
+    /// (`spawn_streaming_download`), and the checks (the 509 transfer quota, the 429 resend) are done
+    /// by the receiving side (`transfer::open_reader`). **The URL carries a token, so it is not
+    /// output to the log**.
     pub fn download_request(
         &self,
         url: &str,
@@ -1127,10 +1168,10 @@ impl MegaClient {
         ))
     }
 
-    /// アップロード URL へチャンクを送る（`POST <url>/<offset>`。`?d=` は付けない）。
+    /// Sends a chunk to the upload URL (`POST <url>/<offset>`. `?d=` is not attached).
     ///
-    /// 応答本文: 空または `0` → [`UploadChunkResponse::Continue`]、base64url のトークン（SDK では 36
-    /// 文字）→ [`UploadChunkResponse::Completed`]、負数 → API エラー。
+    /// Response body: empty or `0` → [`UploadChunkResponse::Continue`]; a base64url token (36
+    /// characters in the SDK) → [`UploadChunkResponse::Completed`]; a negative number → an API error.
     pub async fn upload_chunk(
         &self,
         url: &str,
@@ -1162,7 +1203,7 @@ impl MegaClient {
     }
 }
 
-/// アップロード応答本文の解釈。
+/// Interpretation of the upload response body.
 fn parse_upload_response(text: &str) -> Result<UploadChunkResponse> {
     if text.is_empty() || text == "0" {
         return Ok(UploadChunkResponse::Continue);
@@ -1185,7 +1226,7 @@ fn parse_upload_response(text: &str) -> Result<UploadChunkResponse> {
     }
 }
 
-/// ログイン用の鍵を導出する。戻り値は `(パスワード鍵, uh の素材)`。
+/// Derives the keys for login. The return value is `(password key, material for uh)`.
 fn derive_login_keys(
     version: i64,
     password: &str,
@@ -1202,8 +1243,9 @@ fn derive_login_keys(
     }
 }
 
-/// `tsid`（RSA 鍵対の無いアカウントのセッション）の検証（SDK `checktsid`）: 先頭 16 バイトを
-/// マスター鍵で ECB 暗号化した結果が末尾 16 バイトと一致する。
+/// Verification of `tsid` (the session of an account without an RSA key pair) (the SDK's
+/// `checktsid`): the result of ECB-encrypting the first 16 bytes with the master key matches the
+/// last 16 bytes.
 fn check_tsid(master_key: &[u8; 16], sid: &[u8]) -> bool {
     if sid.len() != SID_LEN {
         return false;
@@ -1216,7 +1258,7 @@ fn check_tsid(master_key: &[u8; 16], sid: &[u8]) -> bool {
     head == sid[SID_LEN - 16..]
 }
 
-/// sid の 16..27 バイト目（ユーザーハンドルの base64url 11 文字）が `u` と一致するか。
+/// Whether bytes 16..27 of the sid (the 11 base64url characters of the user handle) match `u`.
 fn sid_matches_user(sid: &[u8; SID_LEN], user_handle: &str) -> bool {
     let Ok(embedded) = std::str::from_utf8(&sid[16..27]) else {
         return false;

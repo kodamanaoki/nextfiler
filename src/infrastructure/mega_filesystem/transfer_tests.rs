@@ -1,8 +1,9 @@
-//! [`transfer`](super) の単体テスト（mockito）。
+//! Unit tests of [`transfer`](super) (mockito).
 //!
-//! 見るのは**送った暗号文・オフセット・`p` の鍵**と、**照合（MAC・長さ）**、そして
-//! **`flush` されなかった書き込みが何も作らないこと**（モジュール doc の「Drop では確定しない」）。
-//! 暗号文の期待値は M1 の `crypto`（CTR は SDK の公式ベクトルで検証済み）で組む。
+//! What they look at is **the ciphertext sent, the offsets and the key of `p`**, the **checks (MAC
+//! and length)**, and **that a write that was not `flushed` creates nothing** ("`Drop` does not
+//! commit" in the module doc). The expected ciphertext is assembled with M1's `crypto` (the CTR is
+//! verified against the SDK's official vectors).
 
 use std::sync::Mutex;
 
@@ -25,7 +26,7 @@ fn content(len: usize) -> Vec<u8> {
     (0..len).map(|i| (i * 31 + 7) as u8).collect()
 }
 
-/// `KEY` / `NONCE` で `data` を送ったときの、チャンクごとの暗号文とメタ MAC。
+/// The per-chunk ciphertext and the meta MAC when `data` is sent with `KEY` / `NONCE`.
 fn expected_chunks(data: &[u8]) -> (Vec<(u64, Vec<u8>)>, [u8; 8]) {
     let mut chunks = Vec::new();
     let mut macs = Vec::new();
@@ -39,7 +40,7 @@ fn expected_chunks(data: &[u8]) -> (Vec<(u64, Vec<u8>)>, [u8; 8]) {
     (chunks, condense_macs(&macs, &KEY))
 }
 
-/// `p` に載るはずの `k`（マスター鍵で包んだノード鍵）。
+/// The `k` that should appear in `p` (the node key wrapped with the master key).
 fn expected_wrapped_key(meta_mac: &[u8; 8]) -> String {
     let mut wrapped = pack_file_key(&KEY, &NONCE, meta_mac);
     aes_ecb_encrypt(&MASTER, &mut wrapped).unwrap();
@@ -116,10 +117,11 @@ fn writer(
     .unwrap()
 }
 
-// ─── アップロード ────────────────────────────────────────────────────
+// ─── Upload ──────────────────────────────────────────────────────────
 
-/// 2 チャンク（128 KiB + 端数）を正しいオフセットと暗号文で送り、`flush` で `p` を 1 回だけ送る。
-/// `p` の `k` は SDK の詰め方（鍵 ^ (ノンス || メタ MAC) || ノンス || メタ MAC）をマスター鍵で包んだ値。
+/// Sends 2 chunks (128 KiB + a fraction) with the correct offsets and ciphertext, and sends `p`
+/// exactly once at `flush`. The `k` of `p` is the SDK's packing (key ^ (nonce || meta MAC) || nonce
+/// || meta MAC) wrapped with the master key.
 #[test]
 fn writer_streams_chunks_and_creates_node_on_flush() {
     let data = content(200_000);
@@ -148,7 +150,8 @@ fn writer_streams_chunks_and_creates_node_on_flush() {
     assert_eq!(*created.lock().unwrap(), vec!["NEWHANDL".to_string()]);
 }
 
-/// `flush` されずに drop されたら `p` を送らない（何も作らない・既存も変えない）。
+/// If dropped without `flush`, `p` is not sent (nothing is created, and the existing file is not
+/// changed either).
 #[test]
 fn writer_drop_without_flush_creates_nothing() {
     let data = content(1000);
@@ -166,7 +169,7 @@ fn writer_drop_without_flush_creates_nothing() {
     assert!(created.lock().unwrap().is_empty());
 }
 
-/// 名乗ったサイズに届かないまま `flush` されたらエラーで、`p` を送らない。
+/// If `flush`ed without reaching the claimed size, it is an error and `p` is not sent.
 #[test]
 fn writer_short_content_errors_and_creates_nothing() {
     let mut server = Server::new();
@@ -179,7 +182,7 @@ fn writer_short_content_errors_and_creates_nothing() {
     p.assert();
 }
 
-/// 名乗ったサイズを越えて書かれたらその場でエラー。
+/// If written beyond the claimed size, it is an error on the spot.
 #[test]
 fn writer_rejects_more_than_declared() {
     let data = content(10);
@@ -191,11 +194,11 @@ fn writer_rejects_more_than_declared() {
     let (_, on_created) = recorder();
     let mut w = writer(&server, Some(10), None, None, on_created);
     assert!(w.write_all(&content(11)).is_err());
-    assert!(w.flush().is_ok(), "中断後の flush は何もしない");
+    assert!(w.flush().is_ok(), "a flush after the abort does nothing");
     p.assert();
 }
 
-/// サイズが分からなければ溜めてから、`flush` で同じ暗号文を送る。
+/// If the size is unknown, it accumulates first and then sends the same ciphertext at `flush`.
 #[test]
 fn writer_without_size_hint_spools_then_uploads() {
     let data = content(150_000);
@@ -209,7 +212,7 @@ fn writer_without_size_hint_spools_then_uploads() {
     let (created, on_created) = recorder();
     let mut w = writer(&server, None, None, None, on_created);
     w.write_all(&data).unwrap();
-    // サイズが決まるまで `u` は送らない。
+    // `u` is not sent until the size is fixed.
     u.expect(1);
     w.flush().unwrap();
     c0.assert();
@@ -218,7 +221,8 @@ fn writer_without_size_hint_spools_then_uploads() {
     assert_eq!(created.lock().unwrap().len(), 1);
 }
 
-/// 0 バイトは空の POST を 1 回送り、返った完了トークンをノード化する（実測した手順）。
+/// 0 bytes sends an empty POST once and turns the returned completion token into a node (the
+/// measured procedure).
 #[test]
 fn writer_zero_bytes_posts_one_empty_chunk() {
     let mut server = Server::new();
@@ -232,7 +236,8 @@ fn writer_zero_bytes_posts_one_empty_chunk() {
     p.assert();
 }
 
-/// チャンクの応答が解釈できない（`InvalidData`）なら再送しない（送り直しても変わらない）。
+/// If the response to a chunk cannot be interpreted (`InvalidData`), it is not resent (resending
+/// would not change it).
 #[test]
 fn writer_does_not_resend_a_chunk_after_an_unrecognized_response() {
     let data = content(10);
@@ -254,7 +259,7 @@ fn writer_does_not_resend_a_chunk_after_an_unrecognized_response() {
     p.assert();
 }
 
-/// 上書きは `p` の `ov` に既存ノードを載せる。
+/// An overwrite puts the existing node in `ov` of `p`.
 #[test]
 fn writer_overwrite_sends_ov() {
     let data = content(5);
@@ -270,7 +275,7 @@ fn writer_overwrite_sends_ov() {
     p.assert();
 }
 
-/// キャンセルされたら書き込みがエラーになり、`p` を送らない。
+/// If canceled, the write becomes an error and `p` is not sent.
 #[test]
 fn writer_cancel_aborts_without_creating() {
     let mut server = Server::new();
@@ -282,11 +287,11 @@ fn writer_cancel_aborts_without_creating() {
     w.write_all(&content(100)).unwrap();
     cancel.store(true, Ordering::Relaxed);
     assert!(w.write_all(&content(100)).is_err());
-    assert!(w.flush().is_ok(), "中断後の flush は何もしない");
+    assert!(w.flush().is_ok(), "a flush after the abort does nothing");
     p.assert();
 }
 
-// ─── ダウンロード ────────────────────────────────────────────────────
+// ─── Download ────────────────────────────────────────────────────────
 
 fn file_key(meta: [u8; 8]) -> FileKey {
     unpack_file_key(&pack_file_key(&KEY, &NONCE, &meta))
@@ -309,7 +314,7 @@ fn encrypted(data: &[u8]) -> Vec<u8> {
 
 fn read_all(reader: &mut dyn Read) -> io::Result<Vec<u8>> {
     let mut out = Vec::new();
-    // 小さな読み出し幅で、チャンク境界をまたぐ MAC の振り分けも通す。
+    // With a small read width, the distribution of the MAC across chunk boundaries is exercised too.
     let mut buf = [0u8; 4093];
     loop {
         let n = reader.read(&mut buf)?;
@@ -320,7 +325,8 @@ fn read_all(reader: &mut dyn Read) -> io::Result<Vec<u8>> {
     }
 }
 
-/// 全体を読むと平文が戻り、メタ MAC が合えば正常終了する（複数チャンク）。
+/// Reading the whole returns the plaintext, and it ends normally if the meta MAC matches (several
+/// chunks).
 #[test]
 fn reader_decrypts_and_verifies_mac() {
     let data = content(600_000);
@@ -338,7 +344,7 @@ fn reader_decrypts_and_verifies_mac() {
     dl.assert();
 }
 
-/// 内容が 1 バイトでも違えば、最後の読み出しが `InvalidData`（MAC 不一致）。
+/// If the content differs by even 1 byte, the last read gives `InvalidData` (MAC mismatch).
 #[test]
 fn reader_reports_mac_mismatch() {
     let data = content(300_000);
@@ -358,7 +364,8 @@ fn reader_reports_mac_mismatch() {
     assert_eq!(err.kind(), io::ErrorKind::InvalidData);
 }
 
-/// 本文が名乗った長さより短く終われば `UnexpectedEof`（途中で切れた内容を完結扱いしない）。
+/// If the body ends shorter than the length it claimed, `UnexpectedEof` (content cut off midway is
+/// not treated as complete).
 #[test]
 fn reader_reports_truncated_body() {
     let data = content(1000);
@@ -375,7 +382,7 @@ fn reader_reports_truncated_body() {
     assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
 }
 
-/// 先頭だけの読み出しは範囲だけを取り、MAC は照合しない。
+/// A read of only the beginning fetches only the range and does not check the MAC.
 #[test]
 fn reader_with_limit_fetches_only_the_range() {
     let data = content(5000);
@@ -386,13 +393,13 @@ fn reader_with_limit_fetches_only_the_range() {
         .with_body(encrypted(&data[..100]))
         .create();
     let client = MegaClient::new(server.url()).unwrap();
-    // メタ MAC はわざと違う値（照合すれば失敗する）。
+    // The meta MAC is deliberately a different value (checking it would fail).
     let mut reader = open_reader(&client, "HANDLE01", file_key([9; 8]), 5000, Some(100)).unwrap();
     assert_eq!(read_all(&mut reader).unwrap(), data[..100]);
     dl.assert();
 }
 
-/// 0 バイトのファイルは通信せず空を返す。
+/// A 0-byte file returns empty without communicating.
 #[test]
 fn reader_of_empty_file_does_not_touch_the_network() {
     let server = Server::new();
@@ -401,7 +408,8 @@ fn reader_of_empty_file_does_not_touch_the_network() {
     assert!(read_all(&mut reader).unwrap().is_empty());
 }
 
-/// ストレージサーバーの 429 は 0.5 秒待って同じ範囲を取り直す（本番の読み出し経路で）。
+/// A 429 from the storage server waits 0.5 seconds and fetches the same range again (on the
+/// production read route).
 #[test]
 fn reader_retries_429_after_half_a_second() {
     let data = content(4);
@@ -427,7 +435,7 @@ fn reader_retries_429_after_half_a_second() {
     second.assert();
 }
 
-/// 429 が続けば上限で諦め、エラーを返す（無限に待たない）。
+/// If 429 continues, it gives up at the limit and returns an error (it does not wait forever).
 #[test]
 fn reader_gives_up_on_persistent_429() {
     let mut server = Server::new();
@@ -442,7 +450,8 @@ fn reader_gives_up_on_persistent_429() {
     throttled.assert();
 }
 
-/// 転送クォータ超過（509）は `open_reader` の時点で残り時間付きのエラーになる。
+/// Exceeding the transfer quota (509) becomes an error with the remaining time at the point of
+/// `open_reader`.
 #[test]
 fn reader_reports_transfer_quota() {
     let mut server = Server::new();
