@@ -1,796 +1,816 @@
-# コマンド仕様
+# Command Specification
 
-NextFiler で使用できるコマンドの仕様である。各機能名をクリックすると詳細な動作仕様にジャンプする。
-コマンドの識別子（コマンド名）とパレット用のエイリアスは
-[コマンド名の体系](#コマンド名の体系コマンド名--エイリアス--機能名) にまとめてある。
-キーボードショートカットの完全な一覧は [キーバインド](keyboard.md) を参照すること。
+This document specifies the commands available in NextFiler. Click a feature name to jump to its
+detailed behavior specification.
+Command identifiers (command names) and palette aliases are collected in
+[Command name system](#コマンド名の体系コマンド名--エイリアス--機能名).
+For the complete list of keyboard shortcuts, see [Keyboard Shortcuts](keyboard.md).
 
-## コマンド名の体系（コマンド名 / エイリアス / 機能名）
+## Command Name System (Command Name / Alias / Feature Name)
 
-各コマンドは 3 つの層で表される（#1355）。正典は `src/presentation/command_registry.rs` の
-`COMMANDS` で、本節の表はそこから写したものである。
+Each command is represented by three layers (#1355). The canonical source is `COMMANDS` in
+`src/presentation/command_registry.rs`; the tables in this section are copied from it.
 
-| 層 | 定義 | 個数 |
+| Layer | Definition | Count |
 | :--- | :--- | :--- |
-| **コマンド名** | 英単語、あるいはそれらを連結した一意な識別子 | 必ず 1 個 |
-| **エイリアス** | コマンド名の短縮形、または同義の別語 | 0 個以上 |
-| **機能名** | 機能の自然言語表現（ローカライズあり。Fluent の `cmd-*`） | 必ず 1 個 |
+| **Command name** | A unique identifier made of English words, or of such words joined together | Exactly 1 |
+| **Alias** | A short form of the command name, or a synonym | 0 or more |
+| **Feature name** | The natural-language name of the feature (localized; the Fluent `cmd-*` key) | Exactly 1 |
 
-### 命名規約
+### Naming Rules
 
-1. **語形** — 小文字 ASCII と数字、語の区切りはハイフン（`^[a-z0-9]+(-[a-z0-9]+)*$`）。
-   空白入り（`delete permanently`）も詰め語（`newfolder`）も使わない。
-2. **語順は打ち始め優先** — ユーザーが最初に打つ語を先頭に置く。一般の操作は動詞→目的語
-   （`copy-path` / `find-duplicates` / `open-terminal`）、対象が固有名のものは固有名→動作
-   （`smb-connect` / `onedrive-login`）。
-3. **略語はコマンド名にしない** — `cp` / `mv` / `dup` / `du` はエイリアスへ回す。
-4. **語空間は全体で一意** — コマンド名とエイリアスを合わせた全語で重複を許さない。
-   1 つの語は必ず 1 コマンドを指す。比較はハイフンを落とした形で行うため、`copy-path` と
-   `copypath` は同じ語とみなす。
-5. **分類語はエイリアスにしない** — `connect` や `login` のように複数コマンドに当てはまる語は、
-   どのコマンドの語彙にも入れない。コマンド名の部分一致（`smb-connect` / `onedrive-login` …）が
-   拾うので、入力の入口は失われない。
+1. **Word form** — Lowercase ASCII and digits, with words separated by hyphens
+   (`^[a-z0-9]+(-[a-z0-9]+)*$`). Neither names containing spaces (`delete permanently`) nor
+   run-together words (`newfolder`) are used.
+2. **Word order puts the first typed word first** — The word the user types first comes first.
+   For general operations the order is verb → object (`copy-path` / `find-duplicates` /
+   `open-terminal`); for things named after a proper noun it is proper noun → action
+   (`smb-connect` / `onedrive-login`).
+3. **Abbreviations are not command names** — `cp` / `mv` / `dup` / `du` go to aliases.
+4. **The word space is unique across the whole set** — No duplicate is allowed among all the words
+   of command names and aliases combined. One word always refers to exactly one command. The
+   comparison is made on the form with hyphens removed, so `copy-path` and `copypath` count as the
+   same word.
+5. **Category words are not aliases** — A word that fits several commands, such as `connect` or
+   `login`, is not put in the vocabulary of any command. A partial match on command names
+   (`smb-connect` / `onedrive-login` …) picks them up, so the way in through typed input is not
+   lost.
 
-規約 4 と 5 は #1325（`duplicate` が「重複ファイルの検索」と「複製」に重複し、複製を実行できな
-かった）の再発防止である。`command_names_are_well_formed` / `aliases_are_globally_unique` /
-`command_names_are_documented` が機械的に見張っており、本節の表に無いコマンド名を追加すると
-テストが落ちる。
+Rules 4 and 5 prevent a recurrence of #1325 (`duplicate` was used for both "Find duplicate files"
+and "Duplicate", so Duplicate could not be run). `command_names_are_well_formed` /
+`aliases_are_globally_unique` / `command_names_are_documented` watch for this mechanically, and
+adding a command name that is missing from the tables in this section makes the test fail.
 
-### パレットでの絞り込み
+### Filtering in the Palette
 
-コマンドパレット（`:`）は、機能名・コマンド名・エイリアスの 3 つすべてを照合対象にし、最も良い
-スコアで並べ替える。優先度は次のとおり:
+The command palette (`:`) matches against all three of the feature name, the command name and the
+aliases, and orders the candidates by the best score. The priority is as follows:
 
-| 順位 | 一致の種類 | 例（クエリ → コマンド） |
+| Rank | Kind of match | Example (query → command) |
 | :---: | :--- | :--- |
-| 1 | コマンド名の完全一致 | `duplicate` → 複製 |
-| 2 | エイリアスの完全一致 | `dup` → 複製 |
-| 3 | 前方一致 | `dupl` → 複製 |
-| 4 | 部分一致 | `connect` → SMB 接続 / SFTP 接続 … |
-| 5 | 部分列（ファジー） | `cpp` → フルパスのコピー |
+| 1 | Exact match on the command name | `duplicate` → Duplicate |
+| 2 | Exact match on an alias | `dup` → Duplicate |
+| 3 | Prefix match | `dupl` → Duplicate |
+| 4 | Partial match | `connect` → SMB Connect / SFTP Connect … |
+| 5 | Subsequence match (fuzzy) | `cpp` → Copy Full Path |
 
-語空間が一意なので、完全一致した時点で候補は 1 つに定まる。ドロップダウンの各行には機能名に
-続けてコマンド名を併記する（`複製  —  duplicate`）。現在の文脈で実行できないコマンドは候補に
-出ない。
+Because the word space is unique, an exact match narrows the candidates down to one. Each row of
+the dropdown shows the command name after the feature name (`Duplicate  —  duplicate`). A command
+that cannot be run in the current context does not appear as a candidate.
 
-### 設定ファイルでの利用
+### Use in the Configuration File
 
-`config.toml` の `[keybindings]`（#41）でユーザーが書くコマンド名は、ここで定めたコマンド名
-**そのもの**である。引き当ては `binding::command_for_name` が行い、区切りの `-` / `_` と大文字
-小文字を無視する（`new-folder` と `new_folder` は同じ）。
+The command name that the user writes in `[keybindings]` of `config.toml` (#41) is **exactly** the
+command name defined here. The lookup is done by `binding::command_for_name`, which ignores the
+separators `-` / `_` and letter case (`new-folder` and `new_folder` are the same).
 
-**エイリアスも書ける**（#1528）。コマンド名の完全一致を先に見て、無ければエイリアスの完全一致
-で引く（語空間は一意なので、当たった時点でコマンドは 1 つに定まる）。パレットとユーザー定義
-コマンドの採否は元からエイリアスを含む語空間で動いており、`[keybindings]` だけが名前しか見ない
-と「内蔵に予約されているのにどこからも引けない語」（`cp` など）ができてしまうためである。
-コマンド名を変えるときは旧名をエイリアスとして残せば、既存の設定はそのまま動く。
+**Aliases can also be written** (#1528). An exact match on the command name is tried first, and if
+there is none, an exact match on an alias is used (the word space is unique, so as soon as one
+matches, the command is settled). The palette and the acceptance of user-defined commands already
+worked on the word space that includes aliases, and if only `[keybindings]` looked at names, a word
+that is "reserved by a built-in but cannot be looked up from anywhere" (such as `cp`) would
+appear. When a command name is changed, leaving the old name as an alias keeps existing settings
+working as they are.
 
-- **本節の全コマンドにキーを割り当てられる**（#1530）。既定キーの有無は関係なく、
-  `batch-rename` や `toggle-hidden` のようにメニュー / コマンドパレットにしか入口の無い
-  コマンドも `[keybindings]` の値に書ける。フォーカス文脈（`scope`）は各コマンドが
-  `Command::scope` として宣言しており、設定では変更できない（chord のみ差し替え可能）。
-- #1355 より前の綴り（`nav_back` / `tab_new` / `view_tree` / `tree_info` など 22 件）は
-  `DEPRECATED_COMMAND_NAMES` が受け付け、既存の設定ファイルはそのまま動く。新規に書くときは
-  本節の名前を使う。現行のエイリアスと同じ綴りの旧名（`info` / `quick_look`）はこの表に無く、
-  エイリアスとして引ける。
+- **A key can be assigned to every command in this section** (#1530). It does not matter whether
+  the command has a default key: commands whose only entry point is the menu or the command
+  palette, such as `batch-rename` and `toggle-hidden`, can also be written as a value of
+  `[keybindings]`. The focus context (`scope`) is declared by each command as `Command::scope`
+  and cannot be changed in the settings (only the chord can be replaced).
+- Spellings from before #1355 (22 of them, such as `nav_back` / `tab_new` / `view_tree` /
+  `tree_info`) are accepted by `DEPRECATED_COMMAND_NAMES`, and existing configuration files keep
+  working as they are. When writing a new one, use the names in this section. An old name whose
+  spelling is the same as a current alias (`info` / `quick_look`) is not in this table and can be
+  looked up as an alias.
 
-### ユーザー定義コマンド（#1344）
+### User-Defined Commands (#1344)
 
-`[[user_commands]]`（#867）の登録に `alias` を書くと、その登録は**内蔵コマンドと同じ語空間**へ
-載る。コマンドパレットの候補に第一級で並び、`[keybindings]` からもその名前で割り当てられる。
-`alias` を書かない登録は従来どおり `Ctrl+U` のランチャー専用である。さらにアドレス欄
-（Omnibar の `Edit`）でその語を打って `Enter` するだけでも起動する（#1538。TC の Alias 相当。
-条件は [address_bar.md](../ui/address_bar.md) §10）。
+When an entry of `[[user_commands]]` (#867) has an `alias`, the entry is placed in **the same word
+space as the built-in commands**. It appears as a first-class candidate in the command palette,
+and it can be assigned by that name from `[keybindings]` too. An entry without an `alias` remains
+exclusive to the `Ctrl+U` launcher as before. Furthermore, simply typing that word in the address
+bar (`Edit` of the Omnibar) and pressing `Enter` also launches it (#1538; the equivalent of TC's
+Alias. The conditions are in [address_bar.md](../ui/address_bar.md) §10).
 
 ```toml
 [[user_commands]]
-name = "差分を取る"
+name = "Compare with WinMerge"
 alias = "win-merge"
 program = 'C:\Program Files\WinMerge\WinMergeU.exe'
 args = "$D $O"
 ```
 
-| 決めごと | 内容 |
+| Rule | Content |
 | :--- | :--- |
-| 語形 | 内蔵コマンド名と同一（`^[a-z0-9]+(-[a-z0-9]+)*$`）。照合も同じく `-` / `_` と大小を無視 |
-| 内蔵との衝突 | **内蔵が勝つ**。衝突したエイリアスは採用せず `log::warn!` に落とす |
-| ユーザー間の衝突 | 先に書いた登録が勝つ |
-| パレットでの扱い | エイリアスの完全一致は内蔵と同じ最上位の段。行は `差分を取る  —  win-merge` |
-| 実行可否 | 文脈（`CommandContext`）で絞らない。可否は引数マクロの値が揃うかで決まり、揃わなければ起動時にトーストで理由を示す |
-| 上限 | 64 件（`USER_CMD_CAPACITY`）。超えた位置の登録はエイリアスを持てない |
+| Word form | The same as built-in command names (`^[a-z0-9]+(-[a-z0-9]+)*$`). Matching also ignores `-` / `_` and letter case in the same way |
+| Conflict with a built-in | **The built-in wins.** A conflicting alias is not adopted and is dropped with `log::warn!` |
+| Conflict between users | The entry written first wins |
+| Handling in the palette | An exact match on an alias is in the same top tier as for built-ins. The row reads `Compare with WinMerge  —  win-merge` |
+| Whether it can run | It is not narrowed by the context (`CommandContext`). Whether it can run depends on whether the values of the argument macros are available, and if they are not, a toast gives the reason at launch |
+| Upper limit | 64 (`USER_CMD_CAPACITY`). An entry beyond that position cannot have an alias |
 
-内蔵を勝たせるのは、ユーザー側を勝たせると `copy` や `delete` を黙って外部ツールへ差し替え
-られてしまい、破壊的操作の取り違えが診断できないためである。採否の判定は
-`command_registry::user_entries::resolve` 1 か所にあり、パレットもキー割当も設定ダイアログの
-入力チェックもそこを通る（別々に判定すると「パレットには出るのにキーからは動かない」がずれ
-として出る）。設定ダイアログの入力チェックは `validate_in_context` が「候補を元の位置へ
-差し込んだ全体」を `resolve` へ通す形で行う——他の行の語を集めて自前で分類し直すと、実行
-できない行を数えたり、重複の先頭を編集したときに自分の語で拒んだり、帯の上限を見落としたり
-して実効列とずれる。
+The built-in wins because, if the user side won, `copy` or `delete` could be silently replaced with
+an external tool, and mix-ups of destructive operations could not be diagnosed. The decision on
+whether to adopt an alias is made in one place, `command_registry::user_entries::resolve`, and the
+palette, the key assignment and the input check of the settings dialog all go through it (if they
+decided separately, the discrepancy would show up as "it appears in the palette but does not run
+from the key"). The input check of the settings dialog is done by `validate_in_context` passing
+"the whole with the candidate inserted back at its original position" to `resolve` — if it
+collected the words of the other rows and classified them again by itself, it would count rows that
+cannot run, reject the user's own word when the first of the duplicates is edited, or overlook the
+upper limit of the band, and so drift from the effective list.
 
-#### 実行先は常にエイリアスで決める
+#### The Target Is Always Resolved by Alias
 
-**登録の並び順 index は「今この設定の中での位置」でしかなく、登録の同一性ではない。** パレット
-の候補もキー割当も、実行時には index ではなく**エイリアス**から `[[user_commands]]` を引き直す。
+**The index of an entry in the order of registration is only "the position in the current
+settings", not the identity of the entry.** Both the palette candidates and the key assignments
+look `[[user_commands]]` up again from the **alias**, not from the index, at run time.
 
-| 入口 | 実行時に何を運ぶか |
+| Entry point | What it carries at run time |
 | :--- | :--- |
-| `Ctrl+U` ランチャー | **並べた登録そのもの**（`menu::USER_CMD_FIRST` の帯の id は「表示した並びの位置」）。ポップアップメニュー（#853 以降は `popup_host` の自前ポップアップ）は同期で、開いた瞬間の並びをそのまま持ち越すので陳腐化しない |
-| コマンドパレット（`:`） | エイリアス（`PaletteTarget::UserCommand`） |
-| `[keybindings]` | エイリアスの slot（`menu::USER_ALIAS_CMD_FIRST` の帯） |
-| アドレス欄の打鍵即実行（#1538） | エイリアス（打たれた語そのもの）。[address_bar.md](../ui/address_bar.md) §10 |
+| `Ctrl+U` launcher | **The listed entry itself** (the id in the band starting at `menu::USER_CMD_FIRST` is "the position in the displayed order"). The popup menu (since #853, the own popup of `popup_host`) is synchronous and carries over the order from the moment it was opened as it is, so it does not go stale |
+| Command palette (`:`) | The alias (`PaletteTarget::UserCommand`) |
+| `[keybindings]` | The slot of the alias (the band starting at `menu::USER_ALIAS_CMD_FIRST`) |
+| Run by typing in the address bar (#1538) | The alias (the typed word itself). [address_bar.md](../ui/address_bar.md) §10 |
 
-パレットの候補は**開いた時点のスナップショット**で、選ぶまでのあいだに config が外部編集・同期
-されうる。index を運ぶと「同じ位置に別の登録が入れ替わった」ときに、画面で選んだのとは違う
-任意の外部プロセスが起動する（範囲外だけを弾く既存のガードでは検出できない）。
+The palette candidates are **a snapshot from the time it was opened**, and the config can be edited
+externally or synchronized before the user chooses. If the index were carried, when "a different
+entry has moved into the same position", an arbitrary external process other than the one chosen
+on the screen would be launched (the existing guard that rejects only out-of-range values cannot
+detect this).
 
-同じ理由で、**エイリアスの引き当てから起動対象の確定までは 1 つの設定スナップショットで行う**。
-エイリアス → index と index → 登録を別々の読み込みで行うと、その隙に config が差し替わった
-ときに同じ index の別登録を起動しうる（`UserCommandController::entry_for_alias` が設定を
-1 度しか読まないのはこのため。起動判定 `run_action` も登録そのものを引数で受け取り、設定を
-読み直さない）。
+For the same reason, **everything from looking up the alias to settling the launch target is done
+with one settings snapshot**. If alias → index and index → entry were done with separate reads, the
+config could be swapped in between and a different entry at the same index could be launched
+(this is why `UserCommandController::entry_for_alias` reads the settings only once. The launch
+decision `run_action` also receives the entry itself as an argument and does not read the settings
+again).
 
-#### キー割当が並べ替えに追随する仕組み
+#### How Key Assignments Follow Reordering
 
-実効束縛表は `[keybindings]` を読み直すまで据え置く（起動時と設定ダイアログの OK で
-`binding::reload_from_config` が作り直す、#1409）。そこへ登録の並び順 index を焼き込むと、設定ダイアログで登録を入れ替えた瞬間に同じキーが別の
-コマンドを起動する。そこで `[keybindings]` の束縛値には専用の id 帯
-（`menu::USER_ALIAS_CMD_FIRST`）を使い、**運ぶのはエイリアス文字列の slot** にしてある。押下時
-に slot → エイリアス → その時点の `[[user_commands]]` と解決するため、並べ替えても指す先が
-変わらない。slot の並びは表を作り直すたびに変わりうるので、帯の id は版をまたいで運ばない——
-束縛表・ジェスチャ・ダブルクリックとエイリアス表は同じ版を一括で差し替え、実行を投函で後回しにする
-ジェスチャ・ダブルクリックは投函の前にエイリアスへ解決して運ぶ（`AppMessage::RunUserCommandAlias`）。
+The effective binding table is kept as it is until `[keybindings]` is read again (it is rebuilt by
+`binding::reload_from_config` at startup and on OK in the settings dialog, #1409). If the order
+index of the entries were baked into it, the moment entries were swapped in the settings dialog the
+same key would launch a different command. So the binding values of `[keybindings]` use a dedicated
+id band (`menu::USER_ALIAS_CMD_FIRST`), and **what is carried is the slot of the alias string**. At
+key press it is resolved as slot → alias → the `[[user_commands]]` at that moment, so the target
+does not change even when entries are reordered. The order of slots can change each time the table
+is rebuilt, so ids in the band are not carried across versions — the binding table, the gestures,
+the double-click and the alias table are replaced together as the same version, and for gestures
+and double-clicks, whose execution is deferred by posting, the alias is resolved before posting and
+carried (`AppMessage::RunUserCommandAlias`).
 
-エイリアスを書き換えたり登録を消したりした場合は、そのキーは何も起動せずトーストで知らせる。
+If an alias is rewritten or an entry is deleted, that key launches nothing and a toast tells the user.
 
-#### 内蔵コマンドの列（#1536）
+#### Sequences of Built-in Commands (#1536)
 
-`program` の代わりに `steps` を書くと、外部プログラムではなく内蔵コマンドを順に実行する。
+If `steps` is written instead of `program`, built-in commands are executed in order instead of an external program.
 
 ```toml
 [[user_commands]]
-name = "全部選んでコピー"
+name = "Select all and copy"
 steps = ["select-all", "clipboard-copy"]
 ```
 
-| 決めごと | 内容 |
+| Rule | Content |
 | --- | --- |
-| 書けるもの | 内蔵コマンド（パレット掲載のもの）だけ。ユーザーコマンドのエイリアスは書けない（再帰しない） |
-| `program` との関係 | どちらか一方。両方・どちらも無い登録は `is_runnable` が偽（設定ダイアログも拒否する） |
-| 名前の解決 | 起動時に一括で解決し、1 つでも引けなければ 1 歩も始めない（`user_entries::resolve_steps`、理由は `StepProblem`） |
-| 次へ進む条件 | 前のステップが落ち着くまで待つ。待つのは (1) ステップの開始後に採番されたジョブ（種別を問わない。`JobManager::has_pending_since`）、(2) ステップが投入した汎用ジョブの結末（`record_job_submission`／`handle_file_op_complete`）、(3) ステップが投函したモーダル／ポップアップ（`try_post_app_message` の `WPARAM_COUNTED_MODAL` の印／`app_messages::handle` の出口。窓ごとに数える）、(4) 各ペインの再列挙の反映（`in_flight_listing`）。(1) を種別を問わず数えるのは、`duplicate` のように結果を専用メッセージで運ぶジョブ（複製名の解決）を挟んでから本体を投入するコマンドがあり、汎用経路の記帳だけでは解決中に次へ進むため |
-| 止める条件 | ジョブの失敗・キャンセル、実行する直前にそのステップが無効（`Command::enabled`）、モーダルが、その配送の間にジョブも次のモーダルも起こさずに閉じた（キャンセルとみなす。トーストは「ダイアログの後で止めた」と出し、取り消しと区別する）。判定は**モーダル 1 つの配送ごと**（配送の前後でジョブの投入数と数えた投函数を比べる）で、ステップ全体の「ジョブが一度でも起きたか」では見ない——条件付き削除のように走査ジョブの**後で**開く確認をキャンセルしても止めるため |
-| 既知の制約 | OK で同期に完了する（ジョブを起こさない）モーダルの後でも、キャンセルとみなして止まる |
-| 同時実行 | 窓ごとに 1 本だけ。走っている間に steps の登録を起動すると、**新しい列は始めず走っている列を止める**（待ちが解けない列を外す手段） |
-| 使わないもの | マクロ・`args`・`working_dir`・`per_item`（設定ダイアログは手順と一緒に入力させない）。各ステップは今のフォーカスと選択に効き、ツリーやタブの右クリックから起動しても右クリックした場所は対象にならない |
+| What can be written | Only built-in commands (those listed in the palette). Aliases of user commands cannot be written (no recursion) |
+| Relation to `program` | Exactly one of them. An entry with both, or with neither, makes `is_runnable` false (the settings dialog rejects it too) |
+| Name resolution | Resolved all at once at launch, and if even one cannot be looked up, not a single step starts (`user_entries::resolve_steps`, the reason is `StepProblem`) |
+| Condition to advance | Waits until the previous step settles. What it waits for is (1) jobs numbered after the step started (of any kind; `JobManager::has_pending_since`), (2) the outcome of the generic job the step submitted (`record_job_submission` / `handle_file_op_complete`), (3) the modal/popup the step posted (the `WPARAM_COUNTED_MODAL` mark of `try_post_app_message` / the exit of `app_messages::handle`; counted per window), (4) the reflection of the re-enumeration of each pane (`in_flight_listing`). (1) is counted regardless of kind because some commands, like `duplicate`, submit the body after a job whose result is carried by a dedicated message (resolving the duplicate name), and bookkeeping on the generic route alone would advance to the next step while that is still being resolved |
+| Condition to stop | A job fails or is canceled; the step is disabled just before it is executed (`Command::enabled`); a modal closed without causing a job or another modal during its delivery (regarded as a cancel. The toast says "Stopped after the { $step } dialog" and is distinguished from a cancellation). The decision is made **per delivery of one modal** (the number of jobs submitted and the number of posts counted are compared before and after the delivery), and it does not look at "whether a job occurred even once" over the whole step — so that canceling a confirmation that opens **after** the scan job, as in conditional deletion, also stops it |
+| Known limitation | Even after a modal that completes synchronously on OK (without causing a job), it is regarded as a cancel and stops |
+| Concurrent execution | Only one per window. If an entry with steps is launched while one is running, **a new sequence is not started and the running one is stopped** (a way to remove a sequence whose wait never resolves) |
+| What is not used | Macros, `args`, `working_dir` and `per_item` (the settings dialog does not make the user enter them together with the steps). Each step acts on the current focus and selection, and even when launched from a right-click on the tree or a tab, the right-clicked place does not become the target |
 
-実装は `window_state::command_sequence_controller`。
+The implementation is `window_state::command_sequence_controller`.
 
-### コマンド名一覧
+### Command Name List
 
-#### ファイル / ナビゲーション
+#### File / Navigation
 
-| コマンド名 | エイリアス | 機能名 | パレット |
+| Command name | Alias | Feature name | Palette |
 | :--- | :--- | :--- | :---: |
-| `open` | — | 開く | ○ |
-| `attributes` | `attr` | 属性の変更 | ○ |
-| `go-up` | `up` `parent` | 上へ | ○ |
-| `go-back` | `back` | 戻る | ○ |
-| `go-forward` | `forward` | 進む | ○ |
-| `history-list` | `history` `dir-history` | 履歴の一覧 | ○ |
-| `go-to-place` | `places` `jump` | 場所へ移動 | ○ |
-| `prev-drive` | `drive-prev` `previous-drive` | 前のドライブへ | ○ |
-| `next-drive` | `drive-next` | 次のドライブへ | ○ |
-| `recycle-bin` | `bin` `recycle` | ごみ箱を開く | ○ |
-| `open-virtual-trash` | `vtrash` `virtual-trash` | 仮想ごみ箱を開く | ○ |
-| `sync-to-other` | `sync-pane` `sync-other` | 逆ペインをこのペインに合わせる | ○ |
-| `sync-from-other` | `sync-self` `sync-active` | このペインを逆ペインに合わせる | ○ |
-| `swap-panes` | `swap` `exchange` | 左右ペインの表示内容を交換 | ○ |
-| `focus-other-pane` | `switch-pane` `other-pane-focus` | 反対側のペインへフォーカス | ○ |
-| `focus-left-pane` | `left-pane` | 左ペインへフォーカス | ○ |
-| `focus-right-pane` | `right-pane` | 右ペインへフォーカス | ○ |
-| `cursor-first` | `top` | 先頭へ移動（#1390） | ○ |
-| `cursor-last` | `bottom` | 末尾へ移動（#1390） | ○ |
-| `extend-to-first` | — | 先頭まで範囲選択（#1390） | ○ |
-| `extend-to-last` | — | 末尾まで範囲選択（#1390） | ○ |
-| `single-pane` | `one-pane` `unsplit` | シングルペイン表示 | ○ |
-| `dual-pane` | `two-pane` `split-pane` | デュアルペイン表示 | ○ |
-| `open-in-other-pane` | `other-pane` `open-other` | もう一方のペインで開く | ○ |
-| `open-in-new-tab` | — | 新しいタブで開く | ○ |
-| `duplicate-tab` | — | タブを複製 | ○ |
-| `move-tab-to-other-pane` | — | タブを反対のペインへ移動 | ○ |
-| `copy-tab-to-other-pane` | — | タブを反対のペインへ複製 | ○ |
-| `toggle-tab-lock` | — | タブのロックを切り替え | ○ |
-| `tab-rename` | — | タブ名を変更 | ○ |
-| `close-other-tabs` | — | 他のタブを閉じる | ○ |
-| `close-left-tabs` | — | 左のタブをすべて閉じる | ○ |
-| `close-right-tabs` | — | 右のタブをすべて閉じる | ○ |
-| `reopen-closed-tab` | `undo-close-tab` | 閉じたタブを開き直す | ○ |
-| `tab-set-save` | — | タブセットを保存 | ○ |
-| `tab-set-open` | — | タブセットを開く（置き換え） | ○ |
-| `tab-set-append` | — | タブセットを追加で開く | ○ |
-| `tab-set-delete` | — | タブセットを削除 | ○ |
-| `tab-list` | `tabs` `switch-tab` | タブの一覧 | ○ |
-| `move-tab-left` | — | タブを左へ移動 | ○ |
-| `move-tab-right` | — | タブを右へ移動 | ○ |
-| `focus-address-bar` | `address-bar` `address` | アドレスバーにフォーカス | ○ |
-| `new-window` | — | 新しいウィンドウ | ○ |
-| `exit` | `quit` | 終了 | ○ |
+| `open` | — | Open | ○ |
+| `attributes` | `attr` | Change Attributes | ○ |
+| `go-up` | `up` `parent` | Up | ○ |
+| `go-back` | `back` | Back | ○ |
+| `go-forward` | `forward` | Forward | ○ |
+| `history-list` | `history` `dir-history` | History list | ○ |
+| `go-to-place` | `places` `jump` | Go to place | ○ |
+| `prev-drive` | `drive-prev` `previous-drive` | Previous Drive | ○ |
+| `next-drive` | `drive-next` | Next Drive | ○ |
+| `recycle-bin` | `bin` `recycle` | Open Recycle Bin | ○ |
+| `open-virtual-trash` | `vtrash` `virtual-trash` | Open Virtual Trash | ○ |
+| `sync-to-other` | `sync-pane` `sync-other` | Sync Other Pane to This One | ○ |
+| `sync-from-other` | `sync-self` `sync-active` | Sync This Pane to the Other One | ○ |
+| `swap-panes` | `swap` `exchange` | Swap Pane Contents | ○ |
+| `focus-other-pane` | `switch-pane` `other-pane-focus` | Focus Other Pane | ○ |
+| `focus-left-pane` | `left-pane` | Focus Left Pane | ○ |
+| `focus-right-pane` | `right-pane` | Focus Right Pane | ○ |
+| `cursor-first` | `top` | Move cursor to first item (#1390) | ○ |
+| `cursor-last` | `bottom` | Move cursor to last item (#1390) | ○ |
+| `extend-to-first` | — | Extend selection to first item (#1390) | ○ |
+| `extend-to-last` | — | Extend selection to last item (#1390) | ○ |
+| `single-pane` | `one-pane` `unsplit` | Single pane view | ○ |
+| `dual-pane` | `two-pane` `split-pane` | Dual pane view | ○ |
+| `open-in-other-pane` | `other-pane` `open-other` | Open in the Other Pane | ○ |
+| `open-in-new-tab` | — | Open in new tab | ○ |
+| `duplicate-tab` | — | Duplicate tab | ○ |
+| `move-tab-to-other-pane` | — | Move tab to other pane | ○ |
+| `copy-tab-to-other-pane` | — | Copy tab to other pane | ○ |
+| `toggle-tab-lock` | — | Toggle Tab Lock | ○ |
+| `tab-rename` | — | Rename tab | ○ |
+| `close-other-tabs` | — | Close other tabs | ○ |
+| `close-left-tabs` | — | Close tabs to the left | ○ |
+| `close-right-tabs` | — | Close tabs to the right | ○ |
+| `reopen-closed-tab` | `undo-close-tab` | Reopen closed tab | ○ |
+| `tab-set-save` | — | Save tab set… | ○ |
+| `tab-set-open` | — | Open tab set (replace)… | ○ |
+| `tab-set-append` | — | Append tab set… | ○ |
+| `tab-set-delete` | — | Delete tab set… | ○ |
+| `tab-list` | `tabs` `switch-tab` | Tab list | ○ |
+| `move-tab-left` | — | Move tab left | ○ |
+| `move-tab-right` | — | Move tab right | ○ |
+| `focus-address-bar` | `address-bar` `address` | Focus the address bar | ○ |
+| `new-window` | — | New window | ○ |
+| `exit` | `quit` | Exit | ○ |
 
-#### 編集 / ファイル操作
+#### Edit / File Operations
 
-| コマンド名 | エイリアス | 機能名 | パレット |
+| Command name | Alias | Feature name | Palette |
 | :--- | :--- | :--- | :---: |
-| `copy` | `cp` | コピー | ○ |
-| `move` | `mv` | 移動 | ○ |
-| `copy-keep-folders` | `copy-keepdir` | 階層を保ってコピー | ○ |
-| `move-keep-folders` | `move-keepdir` | 階層を保って移動 | ○ |
-| `copy-flatten` | `copy-flat` | 階層を畳んでコピー | ○ |
-| `move-flatten` | `move-flat` | 階層を畳んで移動 | ○ |
-| `copy-as` | `copy-rename` | 別名でコピー | ○ |
-| `move-as` | `move-rename` | 別名で移動 | ○ |
-| `copy-filtered` | `copy-with-filter` | 条件付きコピー | ○ |
-| `move-filtered` | `move-with-filter` | 条件付き移動 | ○ |
-| `copy-excluding` | `copy-with-exclude` | 除外してコピー | ○ |
-| `move-excluding` | `move-with-exclude` | 除外して移動 | ○ |
-| `lift-contents` | `lift` `move-content-up` `unnest` | フォルダーの中身を引き上げ | ○ |
-| `delete` | `del` `rm` `remove` `trash` | 削除 | ○ |
-| `delete-permanent` | `wipe` `shred` | 完全に削除 | ○ |
-| `delete-filtered` | `delete-with-filter` | 条件付き削除（保存したフィルター） | ○ |
-| `rename` | `ren` | 名前の変更 | ○ |
-| `batch-rename` | `bulk-rename` `bulk` | 一括リネーム | ○ |
-| `clipboard-copy` | `clip-copy` `os-copy` | クリップボードにコピー | ○ |
-| `clipboard-cut` | `clip-cut` `os-cut` `cut` | クリップボードに切り取り | ○ |
-| `bulk-create` | `new-files` `bulk-new` `filenewex` | ファイル一括作成 | ○ |
-| `create-shortcut` | `shortcut` `link` `lnk` | ショートカットの作成 | ○ |
-| `create-link` | `symlink` `hardlink` `junction` `mklink` | リンクの作成 | ○ |
-| `copy-path` | `full-path` `path` | フルパスのコピー | ○ |
-| `copy-name` | `file-name` | 名前のコピー | ○ |
-| `copy-parent-path` | `copy-folder-path` `folder-path` `dir-path` | フォルダーパスのコピー | ○ |
-| `copy-path-quoted` | `quoted-path` `quote` | 引用符付きフルパスのコピー | ○ |
-| `copy-path-forward-slash` | `forward-slash` `slash-path` `unix-path` | スラッシュ形式のコピー | ○ |
-| `copy-path-double-backslash` | `double-backslash` `escaped-path` | 二重バックスラッシュ形式のコピー | ○ |
-| `copy-path-extended` | `long-path` `verbatim-path` | 長いパス形式のコピー | ○ |
-| `copy-path-short` | `short-path` `8dot3` | 8.3 形式のコピー | ○ |
-| `copy-dir-tree` | `copy-folder-tree` `dir-tree` | フォルダー構造のコピー（相対パス） | ○ |
-| `clipboard-paste` | `clip-paste` `paste` | クリップボードから貼り付け | ○ |
-| `paste-into-folder` | `paste-into` `paste-to-folder` | 選択フォルダーへ貼り付け | ○ |
-| `clipboard-paste-history` | `paste-history` `clipboard-history` | クリップボード履歴から貼り付け | ○ |
-| `select-all` | `all` | すべて選択 | ○ |
-| `mark-pattern` | `mark` `glob` `wildcard` | パターンでマーク | ○ |
-| `mark-pattern-preset` | `preset` | プリセットでマーク | ○ |
-| `mark-pattern-toggle` | `remark` | 直前パターンのマークを切り替え | ○ |
-| `mark-invert` | `invert` | マークを反転 | ○ |
-| `mark-restore` | `restore-selection` `reselect` | マークを復元（#1394。直前のファイル操作前のマーク状態に、同じ場所に表示中のときだけ戻す） | ○ |
-| `mark-to-end` | `mark-below` | カーソル以降をマーク（#1346。カーソル行から末尾までを加算でマーク） | ○ |
-| `mark-to-start` | `mark-above` | カーソル以前をマーク（#1346。先頭からカーソル行までを加算でマーク） | ○ |
-| `mark-range-from-last` | `mark-range` | 直前のマーク位置から範囲マーク（#1346） | ○ |
-| `mark-same-extension` | `similar` `same-ext` | 同じ拡張子をマーク（#1459） | ○ |
-| `mark-same-basename` | `similar-base` `same-base` | 同じベース名をマーク（#1459） | ○ |
-| `mark-copy-to-other` | `sourcetodest` `mark-to-other` | マークを逆ペインへ写す（#1459） | ○ |
-| `mark-copy-from-other` | `desttosource` `mark-from-other` | 逆ペインのマークを写す（#1459） | ○ |
-| `compare-mark` | `diff` `compare-folders` | フォルダー比較でマーク | ○ |
-| `sync-folders` | `mirror` | フォルダーの同期 | ○ |
-| `find-empty-folders` | `empty` `cleanup` | 空フォルダーを検索 | ○ |
-| `verify-file` | `hash` `checksum` `sha256` `md5` `digest` `signature` | ファイルの検証（ハッシュ計算・照合・デジタル署名） | ○ |
-| `create-checksum` | `sfv` `crc-create` | チェックサムファイルの作成（.sha256 / .sha1 / .md5 / .sfv） | ○ |
-| `verify-checksum` | `sfv-check` `crc-check` | チェックサムファイルで一括検証 | ○ |
-| `convert-text` | `chgtxt` `encoding` | テキストファイルの文字コード・改行コードを一括変換（.bak 退避付き、#1369） | ○ |
-| `rotate-image-left` | `rotate-file-left` | 画像ファイルそのものを左へ回転（実ファイルを書き換える、#2016） | ○ |
-| `rotate-image-right` | `rotate-file-right` | 画像ファイルそのものを右へ回転（実ファイルを書き換える、#2016） | ○ |
-| `sort-similar` | `similarcopy` `auto-sort` | 選択項目を名前の似たサブフォルダーへ自動仕分け（コピー / 移動、#1368） | ○ |
-| `compare-files` | `external-diff` | 差分ツールで比較（外部ツールへ 2 件を渡す、#1382） | ○ |
-| `folder-size` | `du` `calc-size` | フォルダーサイズを計算（配下を合計） | ○ |
-| `folder-size-on-disk` | `disk-usage` | ディスク使用量を計算（占有サイズ・ハードリンクは 1 回、#1481） | ○ |
-| `file-type-summary` | `types` `extensions` `ext` `breakdown` | ファイルタイプサマリー（拡張子別の件数・サイズ） | ○ |
-| `export-list` | `csv` `tsv` `export` | ファイル一覧をエクスポート（CSV / TSV） | ○ |
-| `find-duplicates` | `duplicates` `dupes` `dedupe` `identical` | 重複ファイルを検索（内容の一致で判定） | ○ |
-| `open-terminal` | `terminal` `console` `shell` `powershell` `wt` `cmd` | ターミナルをここで開く | ○ |
-| `open-terminal-admin` | `admin-terminal` `elevated` `runas` `sudo` | 管理者としてターミナルをここで開く | ○ |
-| `open-in-explorer` | `explorer` `file-explorer` `reveal` `open-folder` | エクスプローラーで開く | ○ |
-| `eject-drive` | `eject` `safely-remove` | 現在のドライブを安全に取り外す（#1495。カレントが取り外し可能なローカルドライブ上のときだけ有効。既定キーなし） | ○ |
-| `mount-as-drive` | `subst` `mount` `map-drive-letter` | 現在のフォルダーを空いているドライブ文字としてマウントする（#1414。`subst` 相当。選ぶ文字はポップアップで出す。カレントがローカルの実体フォルダーのときだけ有効。既定キーなし） | ○ |
-| `unmount-drive` | `unsubst` `unmount` | 現在のドライブのマウントを解除する（#1414。カレントが `subst` で張られたドライブ上のときだけ有効。誰が張ったものでも外せる。既定キーなし） | ○ |
-| `map-network-drive` | `net-use` `map-drive` | ネットワークドライブを割り当てる（#1378。`net use` 相当。OS 標準の割り当てダイアログを開く。カレントが UNC ならその共有を初期値にする。#1329 の接続管理（アプリ内の保存接続）とは別物。既定キーなし） | ○ |
-| `disconnect-network-drive` | `net-use-delete` `disconnect-drive` | 現在のネットワークドライブを切断する（#1378。カレントがネットワークドライブ上のときだけ有効。開いているファイルがあれば強制切断を確認する。既定キーなし） | ○ |
-| `user-commands` | `launcher` `external` `tools` | ユーザーコマンド | ○ |
-| `tag-items` | `quick-tag` | タグを付ける（数字キーで選ぶ） | ○ |
-| `clear-tags` | `untag` `remove-tags` | タグをすべて外す | ○ |
-| `new-temporary-tag` | `temp-tag` `work-set` | 新しい一時タグにまとめる | ○ |
-| `restore` | `undelete` | 復元 | ○ |
-| `restore-all` | `undelete-all` | すべて復元 | ○ |
-| `empty-recycle-bin` | `empty-trash` `empty-bin` | ごみ箱を空にする | ○ |
-| `undo` | — | 元に戻す | ○ |
-| `redo` | — | やり直し | ○ |
-| `undo-history` | `undo-list` | 取り消し履歴（一覧から選んで取り消す） | ○ |
-| `new-folder` | `mkdir` `new-dir` | 新しいフォルダー | ○ |
-| `new-folder-with-selection` | `mkdir-move` `new-dir-with-selection` | 選択項目を新しいフォルダーへ移動 | ○ |
-| `register-folder` | `bookmark` `favorite` | 登録フォルダーの切替 | ○ |
-| `registered-folders` | `bookmarks` `favorites` | 登録フォルダーの一覧 | ○ |
-| `new-file` | `touch` | 新しいファイル | ○ |
-| `edit` | `editor` | 編集 | ○ |
-| `information` | `properties` `prop` `property` `shell-properties` `info` `details` | プロパティ | ○ |
-| `duplicate` | `dup` `clone` | 複製 | ○ |
-| `execute` | `run` `exec` `launch` | 実行 | ○ |
-| `view` | `viewer` | ビューアーで開く | ○ |
-| `compress` | `zip` `archive` | 圧縮 | ○ |
-| `extract` | `unzip` `decompress` `unpack` | 展開 | ○ |
-| `split` | `divide` | ファイルの分割 | ○ |
-| `join` | `merge` `concat` | ファイルの結合 | ○ |
-| `timestamp` | `mtime` `date` | タイムスタンプの変更 | ○ |
-| `unblock` | `zone` `motw` `remove-zone-id` | ブロックの解除 | ○ |
-| `pin-folder` | `pin` `unpin` | ピン留めの切替 | ○ |
-| `copy-to-registered` | `transfer-copy` | 登録フォルダーへコピー | ○ |
-| `move-to-registered` | `transfer-move` | 登録フォルダーへ移動 | ○ |
-| `copy-to-folder-menu` | — | 登録フォルダーの階層から選んでコピー（#1359。既定キーなし） | ○ |
-| `move-to-folder-menu` | — | 登録フォルダーの階層から選んで移動（#1359。既定キーなし） | ○ |
+| `copy` | `cp` | Copy | ○ |
+| `move` | `mv` | Move | ○ |
+| `copy-keep-folders` | `copy-keepdir` | Copy Keeping Folders | ○ |
+| `move-keep-folders` | `move-keepdir` | Move Keeping Folders | ○ |
+| `copy-flatten` | `copy-flat` | Copy Flattening Folders | ○ |
+| `move-flatten` | `move-flat` | Move Flattening Folders | ○ |
+| `copy-as` | `copy-rename` | Copy As | ○ |
+| `move-as` | `move-rename` | Move As | ○ |
+| `copy-filtered` | `copy-with-filter` | Copy Filtered | ○ |
+| `move-filtered` | `move-with-filter` | Move Filtered | ○ |
+| `copy-excluding` | `copy-with-exclude` | Copy excluding patterns | ○ |
+| `move-excluding` | `move-with-exclude` | Move excluding patterns | ○ |
+| `lift-contents` | `lift` `move-content-up` `unnest` | Lift Folder Contents | ○ |
+| `delete` | `del` `rm` `remove` `trash` | Delete | ○ |
+| `delete-permanent` | `wipe` `shred` | Delete Permanently | ○ |
+| `delete-filtered` | `delete-with-filter` | Delete with Saved Filter | ○ |
+| `rename` | `ren` | Rename | ○ |
+| `batch-rename` | `bulk-rename` `bulk` | Batch Rename | ○ |
+| `clipboard-copy` | `clip-copy` `os-copy` | Copy to Clipboard | ○ |
+| `clipboard-cut` | `clip-cut` `os-cut` `cut` | Cut to Clipboard | ○ |
+| `bulk-create` | `new-files` `bulk-new` `filenewex` | Create Multiple Files | ○ |
+| `create-shortcut` | `shortcut` `link` `lnk` | Create Shortcut | ○ |
+| `create-link` | `symlink` `hardlink` `junction` `mklink` | Create Link | ○ |
+| `copy-path` | `full-path` `path` | Copy Full Path | ○ |
+| `copy-name` | `file-name` | Copy Name | ○ |
+| `copy-parent-path` | `copy-folder-path` `folder-path` `dir-path` | Copy Folder Path | ○ |
+| `copy-path-quoted` | `quoted-path` `quote` | Copy Quoted Full Path | ○ |
+| `copy-path-forward-slash` | `forward-slash` `slash-path` `unix-path` | Copy with Forward Slashes | ○ |
+| `copy-path-double-backslash` | `double-backslash` `escaped-path` | Copy with Double Backslashes | ○ |
+| `copy-path-extended` | `long-path` `verbatim-path` | Copy Long Path Form | ○ |
+| `copy-path-short` | `short-path` `8dot3` | Copy 8.3 Short Form | ○ |
+| `copy-dir-tree` | `copy-folder-tree` `dir-tree` | Copy Folder Structure (Relative Paths) | ○ |
+| `clipboard-paste` | `clip-paste` `paste` | Paste from Clipboard | ○ |
+| `paste-into-folder` | `paste-into` `paste-to-folder` | Paste into Selected Folder | ○ |
+| `clipboard-paste-history` | `paste-history` `clipboard-history` | Paste from Clipboard History | ○ |
+| `select-all` | `all` | Select All | ○ |
+| `mark-pattern` | `mark` `glob` `wildcard` | Mark by pattern | ○ |
+| `mark-pattern-preset` | `preset` | Mark by preset | ○ |
+| `mark-pattern-toggle` | `remark` | Toggle last pattern mark | ○ |
+| `mark-invert` | `invert` | Invert marks | ○ |
+| `mark-restore` | `restore-selection` `reselect` | Restore marks (#1394. Returns to the mark state from before the last file operation, only when the same place is shown) | ○ |
+| `mark-to-end` | `mark-below` | Mark from cursor to end (#1346. Adds the marks from the cursor row to the end) | ○ |
+| `mark-to-start` | `mark-above` | Mark from start to cursor (#1346. Adds the marks from the start to the cursor row) | ○ |
+| `mark-range-from-last` | `mark-range` | Mark range from last mark (#1346) | ○ |
+| `mark-same-extension` | `similar` `same-ext` | Mark same extension (#1459) | ○ |
+| `mark-same-basename` | `similar-base` `same-base` | Mark same base name (#1459) | ○ |
+| `mark-copy-to-other` | `sourcetodest` `mark-to-other` | Copy marks to other pane (#1459) | ○ |
+| `mark-copy-from-other` | `desttosource` `mark-from-other` | Copy marks from other pane (#1459) | ○ |
+| `compare-mark` | `diff` `compare-folders` | Mark by folder comparison | ○ |
+| `sync-folders` | `mirror` | Synchronize folders | ○ |
+| `find-empty-folders` | `empty` `cleanup` | Find empty folders | ○ |
+| `verify-file` | `hash` `checksum` `sha256` `md5` `digest` `signature` | Verify files (hashes and digital signatures) | ○ |
+| `create-checksum` | `sfv` `crc-create` | Create a checksum file (.sha256 / .sha1 / .md5 / .sfv) | ○ |
+| `verify-checksum` | `sfv-check` `crc-check` | Verify files with a checksum file | ○ |
+| `convert-text` | `chgtxt` `encoding` | Batch-convert text file encoding and line endings (with .bak backup, #1369) | ○ |
+| `rotate-image-left` | `rotate-file-left` | Rotate image file left (rewrites the actual file, #2016) | ○ |
+| `rotate-image-right` | `rotate-file-right` | Rotate image file right (rewrites the actual file, #2016) | ○ |
+| `sort-similar` | `similarcopy` `auto-sort` | Sort selected items into similarly named subfolders (copy / move, #1368) | ○ |
+| `compare-files` | `external-diff` | Compare with diff tool (passes 2 items to an external tool, #1382) | ○ |
+| `folder-size` | `du` `calc-size` | Calculate folder size (sum of contents) | ○ |
+| `folder-size-on-disk` | `disk-usage` | Calculate disk usage (allocated size, hard links counted once, #1481) | ○ |
+| `file-type-summary` | `types` `extensions` `ext` `breakdown` | File type summary (count and size by extension) | ○ |
+| `export-list` | `csv` `tsv` `export` | Export file list (CSV / TSV) | ○ |
+| `find-duplicates` | `duplicates` `dupes` `dedupe` `identical` | Find duplicate files (matched by content) | ○ |
+| `open-terminal` | `terminal` `console` `shell` `powershell` `wt` `cmd` | Open terminal here | ○ |
+| `open-terminal-admin` | `admin-terminal` `elevated` `runas` `sudo` | Open terminal here as administrator | ○ |
+| `open-in-explorer` | `explorer` `file-explorer` `reveal` `open-folder` | Open in File Explorer | ○ |
+| `eject-drive` | `eject` `safely-remove` | Safely remove current drive (#1495. Enabled only when the current location is on a removable local drive. No default key) | ○ |
+| `mount-as-drive` | `subst` `mount` `map-drive-letter` | Mount current folder as a drive letter (#1414. Equivalent to `subst`. The letter to use is chosen in a popup. Enabled only when the current location is a real local folder. No default key) | ○ |
+| `unmount-drive` | `unsubst` `unmount` | Unmount current drive (#1414. Enabled only when the current location is on a drive created with `subst`. It can remove a drive no matter who created it. No default key) | ○ |
+| `map-network-drive` | `net-use` `map-drive` | Map a network drive (#1378. Equivalent to `net use`. Opens the standard OS assignment dialog. If the current location is a UNC path, that share is used as the initial value. Not the same as the connection management of #1329 (saved connections inside the app). No default key) | ○ |
+| `disconnect-network-drive` | `net-use-delete` `disconnect-drive` | Disconnect current network drive (#1378. Enabled only when the current location is on a network drive. If there are open files, asks to confirm a forced disconnect. No default key) | ○ |
+| `user-commands` | `launcher` `external` `tools` | User commands | ○ |
+| `tag-items` | `quick-tag` | Tag items (pick with number keys) | ○ |
+| `clear-tags` | `untag` `remove-tags` | Remove all tags | ○ |
+| `new-temporary-tag` | `temp-tag` `work-set` | Group into new temporary tag | ○ |
+| `restore` | `undelete` | Restore | ○ |
+| `restore-all` | `undelete-all` | Restore All | ○ |
+| `empty-recycle-bin` | `empty-trash` `empty-bin` | Empty Recycle Bin | ○ |
+| `undo` | — | Undo | ○ |
+| `redo` | — | Redo | ○ |
+| `undo-history` | `undo-list` | Undo history (choose from a list and Undo) | ○ |
+| `new-folder` | `mkdir` `new-dir` | New Folder | ○ |
+| `new-folder-with-selection` | `mkdir-move` `new-dir-with-selection` | Move Selection to New Folder | ○ |
+| `register-folder` | `bookmark` `favorite` | Toggle Bookmark | ○ |
+| `registered-folders` | `bookmarks` `favorites` | Bookmarks | ○ |
+| `new-file` | `touch` | New File | ○ |
+| `edit` | `editor` | Edit | ○ |
+| `information` | `properties` `prop` `property` `shell-properties` `info` `details` | Properties | ○ |
+| `duplicate` | `dup` `clone` | Duplicate | ○ |
+| `execute` | `run` `exec` `launch` | Execute | ○ |
+| `view` | `viewer` | Open in Viewer | ○ |
+| `compress` | `zip` `archive` | Compress | ○ |
+| `extract` | `unzip` `decompress` `unpack` | Extract | ○ |
+| `split` | `divide` | Split File | ○ |
+| `join` | `merge` `concat` | Join Files | ○ |
+| `timestamp` | `mtime` `date` | Change Timestamp | ○ |
+| `unblock` | `zone` `motw` `remove-zone-id` | Unblock | ○ |
+| `pin-folder` | `pin` `unpin` | Toggle Pinned Folder | ○ |
+| `copy-to-registered` | `transfer-copy` | Copy to Bookmarked Folder | ○ |
+| `move-to-registered` | `transfer-move` | Move to Bookmarked Folder | ○ |
+| `copy-to-folder-menu` | — | Copy to Folder under a Bookmark (#1359. No default key) | ○ |
+| `move-to-folder-menu` | — | Move to Folder under a Bookmark (#1359. No default key) | ○ |
 
-#### キーボード専用（パレット非掲載）
+#### Keyboard Only (Not Listed in the Palette)
 
-| コマンド名 | エイリアス | 機能名 | パレット |
+| Command name | Alias | Feature name | Palette |
 | :--- | :--- | :--- | :---: |
-| `rename-inline` | — | 名前の変更（その場編集） | — |
-| `select-toggle` | — | 選択の切替（次の項目へ） | — |
-| `select-all-toggle` | — | すべてマーク／すべて解除 | — |
-| `goto` | — | 指定場所へ移動 | — |
-| `go-root` | — | ドライブのルートへ移動 | — |
-| `new-tab` | — | 新しいタブ | — |
-| `close-tab` | — | タブを閉じる | — |
-| `prev-tab` | — | 前のタブ | — |
-| `next-tab` | — | 次のタブ | — |
-| `select-tab-1` | — | 1 番目のタブへ | — |
-| `select-tab-2` | — | 2 番目のタブへ | — |
-| `select-tab-3` | — | 3 番目のタブへ | — |
-| `select-tab-4` | — | 4 番目のタブへ | — |
-| `select-tab-5` | — | 5 番目のタブへ | — |
-| `select-tab-6` | — | 6 番目のタブへ | — |
-| `select-tab-7` | — | 7 番目のタブへ | — |
-| `select-tab-8` | — | 8 番目のタブへ | — |
-| `select-last-tab` | — | 最後のタブへ | — |
-| `folder-information` | `folder-info` | フォルダー情報 | — |
-| `folder-attributes` | — | フォルダーの属性変更 | — |
-| `folder-timestamp` | — | フォルダーのタイムスタンプ変更 | — |
+| `rename-inline` | — | Rename (edit in place) | — |
+| `select-toggle` | — | Toggle selection (move to next item) | — |
+| `select-all-toggle` | — | Mark all / clear all | — |
+| `goto` | — | Go to location | — |
+| `go-root` | — | Go to the drive root | — |
+| `new-tab` | — | New tab | — |
+| `close-tab` | — | Close tab | — |
+| `prev-tab` | — | Previous tab | — |
+| `next-tab` | — | Next tab | — |
+| `select-tab-1` | — | Select 1st tab | — |
+| `select-tab-2` | — | Select 2nd tab | — |
+| `select-tab-3` | — | Select 3rd tab | — |
+| `select-tab-4` | — | Select 4th tab | — |
+| `select-tab-5` | — | Select 5th tab | — |
+| `select-tab-6` | — | Select 6th tab | — |
+| `select-tab-7` | — | Select 7th tab | — |
+| `select-tab-8` | — | Select 8th tab | — |
+| `select-last-tab` | — | Select last tab | — |
+| `folder-information` | `folder-info` | Folder information | — |
+| `folder-attributes` | — | Change folder attributes | — |
+| `folder-timestamp` | — | Change folder timestamps | — |
 
-#### 表示 / 設定
+#### View / Settings
 
-| コマンド名 | エイリアス | 機能名 | パレット |
+| Command name | Alias | Feature name | Palette |
 | :--- | :--- | :--- | :---: |
-| `refresh` | `reload` | 更新 | ○ |
-| `toggle-auto-update` | `auto-update` `pause-watch` | 自動更新の一時停止 | ○ |
-| `toggle-nav-sync` | `nav-sync` `sync-lock` `navigation-lock` | ナビゲーション同期（両ペインの移動を追従） | ○ |
-| `search` | `find` `grep` | 検索 | ○ |
-| `toggle-tree` | `tree` `tree-view` `tree-pane` | ツリー表示の切替 | ○ |
-| `tree-reveal-current` | `reveal-current` `tree-sync` | ツリーを現在のフォルダーまで展開 | ○ |
-| `tree-collapse-all` | `collapse-all` `collapse` | ツリーをすべて折りたたむ | ○ |
-| `tree-collapse-others` | `collapse-others` | ツリーを現在のフォルダー以外折りたたむ | ○ |
-| `tree-filter` | `filter-tree` | ツリーを絞り込む | ○ |
-| `toggle-tree-lock` | `tree-lock` `lock-tree` | ツリー選択のロックの切替（#1898） | ○ |
-| `toggle-toolbar` | `toolbar` `command-bar` | ツールバーの表示切替 | ○ |
-| `toggle-folder-bar` | `folder-bar` `bookmark-bar` | フォルダーバー（登録フォルダー常設バー）の表示切替（#1431） | ○ |
-| `toggle-status-bar` | `status-bar` | ステータスバーの表示切替 | ○ |
-| `toggle-grid` | `grid` `thumbnails` `gallery` | グリッド/詳細表示の切替 | ○ |
-| `icon-size-medium` | `medium-icons` | 中アイコン (96px) | ○ |
-| `icon-size-large` | `large-icons` | 大アイコン (144px) | ○ |
-| `icon-size-extra-large` | `extra-large-icons` `huge-icons` | 特大アイコン (192px) | ○ |
-| `sort-by-name` | — | 名前で並べ替え | ○ |
-| `sort-by-size` | — | サイズで並べ替え | ○ |
-| `sort-by-modified` | `sort-by-date` | 更新日時で並べ替え | ○ |
-| `sort-by-created` | — | 作成日時で並べ替え | ○ |
-| `sort-by-type` | `sort-by-extension` | 種類で並べ替え | ○ |
-| `sort-by-date-taken` | — | 撮影日時で並べ替え | ○ |
-| `sort-by-dimensions` | — | 画像サイズで並べ替え | ○ |
-| `sort-by-title` | — | タイトルで並べ替え | ○ |
-| `sort-by-artist` | — | アーティストで並べ替え | ○ |
-| `sort-by-album` | — | アルバムで並べ替え | ○ |
-| `sort-by-pages` | — | ページ数で並べ替え | ○ |
-| `sort-ascending` | `ascending` | 昇順に並べ替え | ○ |
-| `sort-descending` | `descending` | 降順に並べ替え | ○ |
-| `sort-next-role` | `next-sort` | 次の並べ替え基準へ | ○ |
-| `sort-prev-role` | `previous-sort` | 前の並べ替え基準へ | ○ |
-| `sort-menu` | `sort` | 並べ替えの基準と昇降を選ぶポップアップを開く | ○ |
-| `sort-then-by-name` | — | 次に名前で並べ替え（副キーの追加 / 向きの巡回 / 解除） | ○ |
-| `sort-then-by-size` | — | 次にサイズで並べ替え | ○ |
-| `sort-then-by-modified` | — | 次に更新日時で並べ替え | ○ |
-| `sort-then-by-created` | — | 次に作成日時で並べ替え | ○ |
-| `sort-then-by-type` | — | 次に種類で並べ替え | ○ |
-| `sort-then-by-date-taken` | — | 次に撮影日時で並べ替え | ○ |
-| `sort-then-by-dimensions` | — | 次に画像サイズで並べ替え | ○ |
-| `sort-then-by-title` | — | 次にタイトルで並べ替え | ○ |
-| `sort-then-by-artist` | — | 次にアーティストで並べ替え | ○ |
-| `sort-then-by-album` | — | 次にアルバムで並べ替え | ○ |
-| `sort-then-by-pages` | — | 次にページ数で並べ替え | ○ |
-| `sort-clear-secondary` | — | 副ソートキーを解除 | ○ |
-| `group-menu` | `group` | グループ化の基準を選ぶポップアップを開く | ○ |
-| `group-none` | `ungroup` `no-group` | グループ化しない | ○ |
-| `group-by-name` | — | 名前でグループ化 | ○ |
-| `group-by-type` | `group-by-extension` | 種類でグループ化 | ○ |
-| `group-by-modified` | `group-by-date` | 更新日時でグループ化 | ○ |
-| `group-by-created` | — | 作成日時でグループ化 | ○ |
-| `group-by-size` | — | サイズでグループ化 | ○ |
-| `group-by-date-taken` | — | 撮影日時でグループ化 | ○ |
-| `group-by-dimensions` | — | 画像サイズでグループ化 | ○ |
-| `group-by-title` | — | タイトルでグループ化 | ○ |
-| `group-by-artist` | — | アーティストでグループ化 | ○ |
-| `group-by-album` | — | アルバムでグループ化 | ○ |
-| `group-by-pages` | — | ページ数でグループ化 | ○ |
-| `toggle-hidden` | `hidden` `dotfiles` `show-hidden` | 隠しファイルの表示切替 | ○ |
-| `toggle-subfolders` | `flatten` `subfolders` `unfold` `deep` | サブフォルダーを含めて表示 | ○ |
-| `toggle-global-hide` | `show-everything` `suspend-global-hide` | 常時非表示パターンの一時解除 | ○ |
-| `filter-preset` | `quick-filter` `filter-by-preset` | プリセットで絞り込み | ○ |
-| `search-saved-filter` | `saved-search` `find-preset` | 保存したフィルターで検索 | ○ |
-| `toggle-held-filter` | `hold-filter` `pin-filter` `sticky-filter` | 即時フィルターの保持を切り替え | ○ |
-| `toggle-held-filter-scope` | — | 保持フィルターを操作にも適用するかを切り替え | ○ |
-| `toggle-preview` | `preview` `peek` | プレビューの表示切替 | ○ |
-| `toggle-info-pane` | `info-pane` `details-pane` | 詳細ペインの表示切替 | ○ |
-| `toggle-preview-window` | `preview-window` `float-preview` | プレビューを別窓で表示（右ドックとの切替） | ○ |
-| `toggle-preview-window-topmost` | `preview-topmost` | プレビューの別窓を常に最前面に表示 | ○ |
-| `switch-side-pane-tab` | `switch-pane-tab` | サイドペインのタブ切替（詳細／プレビュー） | ○ |
-| `preview-encoding` | `charset` `codepage` | プレビューの文字コードを指定 | ○ |
-| `preview-load-full` | `load-full-text` `preview-full` | プレビュー本文をすべて読み込む | ○ |
-| `preview-load-excluded` | `preview-load` `load-preview` | 除外したファイルをプレビューに読み込む | ○ |
-| `preview-rotate-left` | `rotate-left` `preview-rotate-ccw` | プレビュー画像を左へ回転 | ○ |
-| `preview-rotate-right` | `rotate-right` `preview-rotate-cw` | プレビュー画像を右へ回転 | ○ |
-| `preview-flip-horizontal` | `flip-horizontal` `flip-h` | プレビュー画像を左右反転 | ○ |
-| `preview-flip-vertical` | `flip-vertical` `flip-v` | プレビュー画像を上下反転 | ○ |
-| `preview-actual-size` | `actual-size` `zoom-100` | プレビュー画像を等倍で表示 | ○ |
-| `preview-fit` | `fit-to-window` `zoom-fit` | プレビュー画像を全体表示 | ○ |
-| `preview-copy-image` | `copy-image` | プレビュー画像をコピー | ○ |
-| `preview-copy-text` | `copy-text` `copy-selection` | プレビューの選択範囲をコピー | ○ |
-| `preview-next` | `next-file` `preview-advance` | プレビューを次のファイルへ送る | ○ |
-| `preview-prev` | `prev-file` `previous-file` | プレビューを前のファイルへ戻す | ○ |
-| `preview-slideshow` | `slideshow` `preview-slideshow-toggle` | プレビューのスライドショーを開始 / 停止 | ○ |
-| `archive-encoding` | `zip-encoding` `archive-charset` | 書庫のファイル名の文字コードを指定 | ○ |
-| `archive-password` | `archive-key` `zip-password` | 書庫のパスワードを入力 | ○ |
-| `apply-view-props` | — | このフォルダー以下すべてに表示設定を適用 | — |
-| `reset-view-props` | `reset-view` `default-view` | このフォルダーの表示設定を既定に戻す | ○ |
-| `settings` | `config` `preferences` `options` | 設定 | ○ |
-| `settings-export` | `export-settings` `backup-settings` | 設定一式をアーカイブへ書き出す | ○ |
-| `settings-import` | `import-settings` `restore-settings` | 設定一式をアーカイブから読み込む | ○ |
-| `about` | — | バージョン情報 | — |
-| `shortcuts` | `keys` `keyboard` `cheatsheet` `help` | キーボードショートカット一覧 | ○ |
-| `center-window` | `center` `recenter` | ウィンドウを中央へ | ○ |
-| `notifications` | `notification-history` `toasts` | 通知履歴（消えたトーストの一覧） | ○ |
-| `jobs` | `job-list` `queue` `tasks` | ジョブ一覧（実行中・待機中の表示と個別の中止） | ○ |
-| `operation-log` | `file-log` `operation-history` | 操作ログ（再起動をまたいで残るファイル操作の記録の検索・エクスポート） | ○ |
+| `refresh` | `reload` | Refresh | ○ |
+| `toggle-auto-update` | `auto-update` `pause-watch` | Pause auto update | ○ |
+| `toggle-nav-sync` | `nav-sync` `sync-lock` `navigation-lock` | Navigation sync (panes follow each other) | ○ |
+| `search` | `find` `grep` | Search | ○ |
+| `toggle-tree` | `tree` `tree-view` `tree-pane` | Toggle Tree View | ○ |
+| `tree-reveal-current` | `reveal-current` `tree-sync` | Expand Tree to Current Folder | ○ |
+| `tree-collapse-all` | `collapse-all` `collapse` | Collapse All Tree Nodes | ○ |
+| `tree-collapse-others` | `collapse-others` | Collapse Tree Except Current Folder | ○ |
+| `tree-filter` | `filter-tree` | Filter Tree | ○ |
+| `toggle-tree-lock` | `tree-lock` `lock-tree` | Lock tree (selecting does not open the folder) (#1898) | ○ |
+| `toggle-toolbar` | `toolbar` `command-bar` | Toggle Toolbar | ○ |
+| `toggle-folder-bar` | `folder-bar` `bookmark-bar` | Toggle Folder Bar (the permanent bar of bookmarks, #1431) | ○ |
+| `toggle-status-bar` | `status-bar` | Toggle Status Bar | ○ |
+| `toggle-grid` | `grid` `thumbnails` `gallery` | Toggle Grid/Details View | ○ |
+| `icon-size-medium` | `medium-icons` | Medium Icons (96px) | ○ |
+| `icon-size-large` | `large-icons` | Large Icons (144px) | ○ |
+| `icon-size-extra-large` | `extra-large-icons` `huge-icons` | Extra Large Icons (192px) | ○ |
+| `sort-by-name` | — | Sort by Name | ○ |
+| `sort-by-size` | — | Sort by Size | ○ |
+| `sort-by-modified` | `sort-by-date` | Sort by Date Modified | ○ |
+| `sort-by-created` | — | Sort by Date Created | ○ |
+| `sort-by-type` | `sort-by-extension` | Sort by Type | ○ |
+| `sort-by-date-taken` | — | Sort by Date Taken | ○ |
+| `sort-by-dimensions` | — | Sort by Dimensions | ○ |
+| `sort-by-title` | — | Sort by Title | ○ |
+| `sort-by-artist` | — | Sort by Artist | ○ |
+| `sort-by-album` | — | Sort by Album | ○ |
+| `sort-by-pages` | — | Sort by Page Count | ○ |
+| `sort-ascending` | `ascending` | Sort Ascending | ○ |
+| `sort-descending` | `descending` | Sort Descending | ○ |
+| `sort-next-role` | `next-sort` | Next Sort Key | ○ |
+| `sort-prev-role` | `previous-sort` | Previous Sort Key | ○ |
+| `sort-menu` | `sort` | Choose Sort Order (opens a popup to choose the sort key and direction) | ○ |
+| `sort-then-by-name` | — | Then Sort by Name (add a secondary key / cycle the direction / clear) | ○ |
+| `sort-then-by-size` | — | Then Sort by Size | ○ |
+| `sort-then-by-modified` | — | Then Sort by Date Modified | ○ |
+| `sort-then-by-created` | — | Then Sort by Date Created | ○ |
+| `sort-then-by-type` | — | Then Sort by Type | ○ |
+| `sort-then-by-date-taken` | — | Then Sort by Date Taken | ○ |
+| `sort-then-by-dimensions` | — | Then Sort by Dimensions | ○ |
+| `sort-then-by-title` | — | Then Sort by Title | ○ |
+| `sort-then-by-artist` | — | Then Sort by Artist | ○ |
+| `sort-then-by-album` | — | Then Sort by Album | ○ |
+| `sort-then-by-pages` | — | Then Sort by Page Count | ○ |
+| `sort-clear-secondary` | — | Clear Secondary Sort Keys | ○ |
+| `group-menu` | `group` | Choose Grouping (opens a popup to choose the grouping key) | ○ |
+| `group-none` | `ungroup` `no-group` | No Grouping | ○ |
+| `group-by-name` | — | Group by Name | ○ |
+| `group-by-type` | `group-by-extension` | Group by Type | ○ |
+| `group-by-modified` | `group-by-date` | Group by Date Modified | ○ |
+| `group-by-created` | — | Group by Date Created | ○ |
+| `group-by-size` | — | Group by Size | ○ |
+| `group-by-date-taken` | — | Group by Date Taken | ○ |
+| `group-by-dimensions` | — | Group by Dimensions | ○ |
+| `group-by-title` | — | Group by Title | ○ |
+| `group-by-artist` | — | Group by Artist | ○ |
+| `group-by-album` | — | Group by Album | ○ |
+| `group-by-pages` | — | Group by Pages | ○ |
+| `toggle-hidden` | `hidden` `dotfiles` `show-hidden` | Toggle Hidden Files | ○ |
+| `toggle-subfolders` | `flatten` `subfolders` `unfold` `deep` | Include Subfolders | ○ |
+| `toggle-global-hide` | `show-everything` `suspend-global-hide` | Suspend always-hidden patterns | ○ |
+| `filter-preset` | `quick-filter` `filter-by-preset` | Filter by preset | ○ |
+| `search-saved-filter` | `saved-search` `find-preset` | Search with Saved Filter | ○ |
+| `toggle-held-filter` | `hold-filter` `pin-filter` `sticky-filter` | Toggle held filter | ○ |
+| `toggle-held-filter-scope` | — | Toggle applying the held filter to operations | ○ |
+| `toggle-preview` | `preview` `peek` | Toggle Preview Pane | ○ |
+| `toggle-info-pane` | `info-pane` `details-pane` | Toggle Details Pane | ○ |
+| `toggle-preview-window` | `preview-window` `float-preview` | Toggle Preview in Separate Window (switch with the right dock) | ○ |
+| `toggle-preview-window-topmost` | `preview-topmost` | Toggle Preview Window Always on Top | ○ |
+| `switch-side-pane-tab` | `switch-pane-tab` | Switch Side Pane Tab (Details / Preview) | ○ |
+| `preview-encoding` | `charset` `codepage` | Pick Preview Text Encoding | ○ |
+| `preview-load-full` | `load-full-text` `preview-full` | Load the Whole Preview Text | ○ |
+| `preview-load-excluded` | `preview-load` `load-preview` | Load the Excluded File into the Preview | ○ |
+| `preview-rotate-left` | `rotate-left` `preview-rotate-ccw` | Rotate the Preview Image Left | ○ |
+| `preview-rotate-right` | `rotate-right` `preview-rotate-cw` | Rotate the Preview Image Right | ○ |
+| `preview-flip-horizontal` | `flip-horizontal` `flip-h` | Flip the Preview Image Horizontally | ○ |
+| `preview-flip-vertical` | `flip-vertical` `flip-v` | Flip the Preview Image Vertically | ○ |
+| `preview-actual-size` | `actual-size` `zoom-100` | Show the Preview Image at Actual Size | ○ |
+| `preview-fit` | `fit-to-window` `zoom-fit` | Fit the Preview Image to the Pane | ○ |
+| `preview-copy-image` | `copy-image` | Copy the Preview Image | ○ |
+| `preview-copy-text` | `copy-text` `copy-selection` | Copy the Preview Selection | ○ |
+| `preview-next` | `next-file` `preview-advance` | Preview the Next File | ○ |
+| `preview-prev` | `prev-file` `previous-file` | Preview the Previous File | ○ |
+| `preview-slideshow` | `slideshow` `preview-slideshow-toggle` | Start or Stop the Slideshow | ○ |
+| `archive-encoding` | `zip-encoding` `archive-charset` | Pick Archive File Name Encoding | ○ |
+| `archive-password` | `archive-key` `zip-password` | Enter Archive Password | ○ |
+| `apply-view-props` | — | Apply view settings to all subfolders | — |
+| `reset-view-props` | `reset-view` `default-view` | Reset View Settings for This Folder | ○ |
+| `settings` | `config` `preferences` `options` | Settings | ○ |
+| `settings-export` | `export-settings` `backup-settings` | Export Settings (writes the whole set of settings to an archive) | ○ |
+| `settings-import` | `import-settings` `restore-settings` | Import Settings (reads the whole set of settings from an archive) | ○ |
+| `about` | — | About | — |
+| `shortcuts` | `keys` `keyboard` `cheatsheet` `help` | Keyboard shortcuts | ○ |
+| `center-window` | `center` `recenter` | Center Window | ○ |
+| `notifications` | `notification-history` `toasts` | Notification History (list of toasts that have disappeared) | ○ |
+| `jobs` | `job-list` `queue` `tasks` | Job List (shows running and waiting jobs, with individual cancel) | ○ |
+| `operation-log` | `file-log` `operation-history` | Operation Log (search and export the record of file operations that persists across restarts) | ○ |
 
-#### ネットワーク / クラウド
+#### Network / Cloud
 
-| コマンド名 | エイリアス | 機能名 | パレット |
+| Command name | Alias | Feature name | Palette |
 | :--- | :--- | :--- | :---: |
-| `smb-connect` | — | SMB 接続 | ○ |
-| `smb-connections` | — | SMB 接続の一覧 | ○ |
-| `sftp-connect` | `ssh` | SFTP 接続 | ○ |
-| `ftp-connect` | `ftps` | FTP 接続 | ○ |
-| `webdav-connect` | `davs` `nextcloud` `owncloud` `nas` | WebDAV 接続 | ○ |
-| `s3-connect` | `aws` `amazon` `minio` `wasabi` `r2` `bucket` | S3 接続 | ○ |
-| `seafile-connect` | `seafile` `seahub` | Seafile 接続 | ○ |
-| `mega-connect` | `mega` | MEGA 接続 | ○ |
-| `connection-manage` | `connections` `disconnect` | 接続の管理（SFTP / FTP / WebDAV / S3 / Seafile / MEGA） | ○ |
-| `m365-login` | `microsoft-login` `office-login` | Microsoft 365 にログイン | ○ |
-| `m365-logout` | `microsoft-logout` `office-logout` | Microsoft 365 からログアウト | ○ |
-| `onedrive-login` | — | OneDrive にログイン | ○ |
-| `onedrive-logout` | — | OneDrive からログアウト | ○ |
-| `google-drive-login` | `gdrive-login` | Google Drive にログイン | ○ |
-| `google-drive-logout` | `gdrive-logout` | Google Drive からログアウト | ○ |
-| `dropbox-login` | — | Dropbox にログイン | ○ |
-| `dropbox-logout` | — | Dropbox からログアウト | ○ |
-| `box-login` | — | Box にログイン | ○ |
-| `box-logout` | — | Box からログアウト | ○ |
-| `pcloud-login` | — | pCloud にログイン | ○ |
-| `pcloud-logout` | — | pCloud からログアウト | ○ |
-| `cloud-manage` | `cloud-connections` `cloud-accounts` | クラウド接続の管理 | ○ |
+| `smb-connect` | — | SMB Connect | ○ |
+| `smb-connections` | — | SMB Connections | ○ |
+| `sftp-connect` | `ssh` | SFTP Connect | ○ |
+| `ftp-connect` | `ftps` | FTP Connect | ○ |
+| `webdav-connect` | `davs` `nextcloud` `owncloud` `nas` | WebDAV Connect | ○ |
+| `s3-connect` | `aws` `amazon` `minio` `wasabi` `r2` `bucket` | S3 Connect | ○ |
+| `seafile-connect` | `seafile` `seahub` | Seafile Connect | ○ |
+| `mega-connect` | `mega` | MEGA Connect | ○ |
+| `connection-manage` | `connections` `disconnect` | Manage Connections (SFTP / FTP / WebDAV / S3 / Seafile / MEGA) | ○ |
+| `m365-login` | `microsoft-login` `office-login` | Sign in to Microsoft 365 | ○ |
+| `m365-logout` | `microsoft-logout` `office-logout` | Sign out of Microsoft 365 | ○ |
+| `onedrive-login` | — | Sign in to OneDrive | ○ |
+| `onedrive-logout` | — | Sign out of OneDrive | ○ |
+| `google-drive-login` | `gdrive-login` | Sign in to Google Drive | ○ |
+| `google-drive-logout` | `gdrive-logout` | Sign out of Google Drive | ○ |
+| `dropbox-login` | — | Sign in to Dropbox | ○ |
+| `dropbox-logout` | — | Sign out of Dropbox | ○ |
+| `box-login` | — | Sign in to Box | ○ |
+| `box-logout` | — | Sign out of Box | ○ |
+| `pcloud-login` | — | Sign in to pCloud | ○ |
+| `pcloud-logout` | — | Sign out of pCloud | ○ |
+| `cloud-manage` | `cloud-connections` `cloud-accounts` | Manage Cloud Connections | ○ |
 
 ---
 
-## 1. ファイル操作コマンド
+## 1. File Operation Commands
 
-| コマンド | キー | 概要 |
+| Command | Key | Summary |
 | :--- | :--- | :--- |
-| [コピー](#コピー) | `C` | 選択ファイルを別の場所にコピーする |
-| [移動](#移動) | `M` | 選択ファイルを別の場所に移動する |
-| [階層を保ってコピー](#階層を保ってコピー--階層を保って移動) | パレットのみ | 一覧が示す所在（検索結果の「場所」）ごとにサブフォルダーを作って宛先へコピーする（#1645） |
-| [階層を保って移動](#階層を保ってコピー--階層を保って移動) | パレットのみ | 同じ配置で移動する |
-| [階層を畳んでコピー](#階層を畳んでコピー--階層を畳んで移動) | パレットのみ | 所在をファイル名の頭に連結して宛先の直下へ集めてコピーする（集中複写。#1479 / #1984） |
-| [階層を畳んで移動](#階層を畳んでコピー--階層を畳んで移動) | パレットのみ | 同じ配置で移動する（集中移動） |
-| [別名でコピー](#別名でコピー--別名で移動) | パレットのみ | 選択 1 件を、新しい名前を指定してコピーする（#1473） |
-| [別名で移動](#別名でコピー--別名で移動) | パレットのみ | 選択 1 件を、新しい名前を指定して移動する |
-| [条件付きコピー](#条件付きコピー--条件付き移動) | パレットのみ | 保存したフィルターの条件に一致するものだけを反対ペインへコピーする（#1451） |
-| [条件付き移動](#条件付きコピー--条件付き移動) | パレットのみ | 同じ条件に一致するものだけを反対ペインへ移動する |
-| [除外してコピー](#除外してコピー--除外して移動) | パレットのみ | 入力した除外パターンに一致しないものだけを反対ペインへコピーする（#1406） |
-| [除外して移動](#除外してコピー--除外して移動) | パレットのみ | 除外パターンに一致しないものだけを反対ペインへ移動する |
-| [フォルダーの中身を引き上げ](#フォルダーの中身を引き上げ) | パレットのみ | 選んだフォルダーの直下の子をカレントフォルダーへ移動し、空になったフォルダーを消す（#1439） |
-| [複製](#複製) | `B` | 選択ファイルを同じ場所に複製する |
-| [削除](#削除) | `D` / `Delete` | 選択ファイルを削除する（ごみ箱送り） |
-| [完全削除](#完全削除) | `Ctrl+D` / `Shift+Delete` | ごみ箱を経由せずに削除する（取り消せない） |
-| [条件付き削除](#条件付き削除) | パレットのみ | 保存したフィルターの条件に一致するファイルだけをごみ箱へ送る（#2240） |
-| [復元](#復元) | メニューのみ | ごみ箱の選択項目を元の場所へ戻す |
-| [すべて復元](#すべて復元) | メニューのみ | ごみ箱の全項目を元の場所へ戻す |
-| [ごみ箱を空にする](#ごみ箱を空にする) | メニューのみ | ごみ箱の全項目を恒久削除する（取り消せない） |
-| [リネーム](#リネーム) | `R` | 選択ファイルの名前を変更する（複数選択時は一括リネーム） |
-| [その場編集](#その場編集) | `F2` | ビュー内で名前を直接編集する |
-| [一括リネーム](#一括リネーム) | メニューのみ | 選択項目の名前を規則でまとめて変更する |
-| [新規フォルダー作成](#新規フォルダー作成) | `K` | 現在のディレクトリに新しいフォルダーを作成する |
-| [選択項目を新しいフォルダーへ移動](#選択項目を新しいフォルダーへ移動) | メニューのみ | 新しいフォルダーを作り、選択項目をその中へまとめて移動する |
-| [新規ファイル作成](#新規ファイル作成) | `N` | 現在のディレクトリに新しい空ファイルを作成する |
-| [テンプレートからの新規作成](#テンプレートからの新規作成) | メニューのみ | シェル登録のテンプレート（ShellNew）から作成する |
-| [ファイル一括作成](#ファイル一括作成) | メニューのみ | テンプレートから連番名のファイルをまとめて作成する |
-| [属性変更](#属性変更) | `A` | 選択ファイルの属性を変更する |
-| [タイムスタンプ変更](#タイムスタンプ変更) | `T` | 選択ファイルのタイムスタンプを変更する |
-| [ブロックの解除](#ブロックの解除) | メニューのみ | 選択項目の Zone.Identifier（Mark of the Web）を取り除く（ローカルのみ。フォルダーは配下も） |
-| [編集](#編集) | `E` | カーソル行のファイルをエディターで開く（設定で明示指定と複数選択） |
-| [閲覧](#閲覧) | `V` | カーソル行のファイルを、設定に登録したビューアーアプリで開く |
-| [プロパティ表示](#プロパティ表示) | `I` | 選択ファイルのプロパティを表示する |
-| [圧縮](#圧縮) | `P` | 選択項目を ZIP にまとめる（ローカルのみ） |
-| [展開](#展開) | `U` | 選択した書庫を展開する（ローカルのみ）。書庫の中を開いていれば選んだ項目だけを取り出す |
-| [ファイルの分割](#ファイルの分割) | メニューのみ | 選択ファイルを指定サイズの連番パートに分ける |
-| [ファイルの結合](#ファイルの結合) | メニューのみ | 連番パートを 1 本のファイルに戻す |
-| [ファイルの実行](#ファイルの実行) | `X` | カーソル行のファイルを実行する |
-| [ターミナルをここで開く](#ターミナルをここで開く) | `Shift+F4` | 現在フォルダーを作業ディレクトリにターミナルを開く（ローカルのみ） |
-| [管理者としてターミナルをここで開く](#管理者としてターミナルをここで開く) | メニューのみ | 同じ場所を昇格したターミナルで開く（ローカルのみ） |
-| [エクスプローラーで開く](#エクスプローラーで開く) | メニューのみ | 現在フォルダーを Windows のエクスプローラーで開く（ローカルのみ） |
-| [ユーザーコマンド](#ユーザーコマンド) | `Ctrl+U` | 設定に登録した外部コマンドをランチャーから選んで起動する |
-| [タグを付ける](#タグを付ける) | パレットのみ | 登録済みタグをポップアップに並べ、数字キーでトグルする |
-| [タグをすべて外す](#タグをすべて外す) | メニューのみ | 選択項目に付いているタグを一括で外す |
-| [新しい一時タグにまとめる](#新しい一時タグにまとめる) | メニューのみ | 選択項目を保存されない使い捨てのタグにまとめる |
-| [ファイルの検証](#ファイルの検証) | メニューのみ | 選択ファイルのハッシュを計算し、既知の値と照合する |
-| [チェックサムファイルの作成](#チェックサムファイルの作成) | メニューのみ | 選択ファイルの `.sha256` / `.sha1` / `.md5` / `.sfv` を書き出す |
-| [チェックサムファイルで検証](#チェックサムファイルで検証) | メニューのみ | チェックサムファイルに書かれた全ファイルを一括で照合する |
-| [文字コード・改行コードの変換](#文字コード改行コードの変換) | メニューのみ | 選択したテキストファイルの文字コード・改行コードを一括で書き換える（元は `.bak` に退避） |
-| [差分ツールで比較](#差分ツールで比較) | メニューのみ | 2 件のファイル（またはフォルダー）を外部の差分ツールへ渡す |
-| [フォルダーサイズの計算](#フォルダーサイズの計算) | メニューのみ | 選択項目の合計サイズを配下まで数えて求める |
-| [ディスク使用量の計算](#ディスク使用量の計算) | メニューのみ | 論理合計に加えてディスク上の占有合計（ハードリンクは 1 回）を求める |
-| [ファイルタイプサマリー](#ファイルタイプサマリー) | メニュー / パレット | 今の一覧（選択があれば選択項目）を拡張子別の件数・合計サイズ・割合で表示する |
-| [ファイル一覧のエクスポート](#ファイル一覧のエクスポート) | メニュー / パレット | 今の一覧（チェックした項目があればそれだけ）を CSV / TSV に書き出す（#1366） |
-| [重複ファイルの検索](#重複ファイルの検索) | メニューのみ | 配下（複数の起点・絞り込み可）から内容が一致するファイル、または選んだファイルの複製を探して組で表示する |
-| [ショートカット作成](#ショートカット作成) | メニューのみ | 選択項目へのショートカット（.lnk）を作成する |
-| [リンク作成](#リンク作成) | メニューのみ | 選択項目を指すシンボリックリンク / ハードリンク / ジャンクションを反対ペインへ作成する |
-| [クリップボードにコピー](#クリップボードにコピー) | `Ctrl+C` | 選択項目を Windows クリップボードへコピーする |
-| [クリップボードに切り取り](#クリップボードに切り取り) | `Ctrl+X` | 選択項目を Windows クリップボードへ切り取る |
-| [クリップボードから貼り付け](#クリップボードから貼り付け) | `Ctrl+V` | クリップボードのファイル（無ければテキスト / 画像をファイル化して）をカレントへ貼り付ける |
-| [選択フォルダーへ貼り付け](#選択フォルダーへ貼り付け) | メニューのみ | クリップボードのファイル（無ければテキスト / 画像をファイル化して）を、一覧で選んだサブフォルダーの中へ貼り付ける |
-| [クリップボード履歴から貼り付け](#クリップボード履歴から貼り付け) | メニューのみ | NextFiler が記録したクリップボードの過去の世代を選び、載せ直してカレントへ貼り付ける |
-| [フルパスのコピー](#フルパスのコピー) | メニューのみ | 選択項目のフルパスを文字列としてコピーする |
-| [名前のコピー](#名前のコピー) | メニューのみ | 選択項目の名前を文字列としてコピーする |
-| [フォルダーパスのコピー](#フォルダーパスのコピー) | メニューのみ | 選択項目が属するフォルダーのパスをコピーする |
-| [引用符付きフルパスのコピー](#パス形式を指定したコピー) | メニューのみ | フルパスを二重引用符で囲んでコピーする |
-| [スラッシュ形式のコピー](#パス形式を指定したコピー) | メニューのみ | フルパスの区切りをフォワードスラッシュに替えてコピーする |
-| [二重バックスラッシュ形式のコピー](#パス形式を指定したコピー) | メニューのみ | フルパスの区切りを二重バックスラッシュに替えてコピーする |
-| [長いパス形式のコピー](#パス形式を指定したコピー) | メニューのみ | フルパスを `\\?\` 付きの extended-length 形式でコピーする |
-| [8.3 形式のコピー](#パス形式を指定したコピー) | メニューのみ | フルパスを 8.3 短縮形式でコピーする |
-| [フォルダー構造のコピー](#フォルダー構造のコピー) | メニューのみ | 配下のフォルダーだけを相対パスの複数行でコピーする |
-| [登録フォルダーへコピー](#登録フォルダーへコピー--移動) | `Ctrl+K` | 宛先を登録フォルダーから選んでコピーする |
-| [登録フォルダーへ移動](#登録フォルダーへコピー--移動) | `Ctrl+M` | 宛先を登録フォルダーから選んで移動する |
-| [フォルダーの同期](#フォルダーの同期) | メニューのみ | 逆ペインへ差分をプレビューしてから転送する |
-| [取り消し](#取り消し) | `Ctrl+Z` / メニュー / パレット（`undo`） | 直前のファイル操作を取り消す |
-| [やり直し](#やり直し) | `Ctrl+Y` / メニュー / パレット（`redo`） | 取り消した操作をやり直す |
-| [取り消し履歴](#取り消し) | メニュー / パレット（`undo-history`） | 履歴の一覧から選んだ操作だけを取り消す（#1463） |
+| [Copy](#コピー) | `C` | Copies the selected files to another location |
+| [Move](#移動) | `M` | Moves the selected files to another location |
+| [Copy Keeping Folders](#階層を保ってコピー--階層を保って移動) | Palette only | Creates a subfolder for each location shown by the list (the "Location" of a search result) and copies into the destination (#1645) |
+| [Move Keeping Folders](#階層を保ってコピー--階層を保って移動) | Palette only | Moves with the same layout |
+| [Copy Flattening Folders](#階層を畳んでコピー--階層を畳んで移動) | Palette only | Prefixes the file name with its location and copies everything directly under the destination (flatten copy; #1479 / #1984) |
+| [Move Flattening Folders](#階層を畳んでコピー--階層を畳んで移動) | Palette only | Moves with the same layout (flatten move) |
+| [Copy As](#別名でコピー--別名で移動) | Palette only | Copies one selected item under a new name that the user specifies (#1473) |
+| [Move As](#別名でコピー--別名で移動) | Palette only | Moves one selected item under a new name that the user specifies |
+| [Copy Filtered](#条件付きコピー--条件付き移動) | Palette only | Copies only the items that match the conditions of a saved filter to the opposite pane (#1451) |
+| [Move Filtered](#条件付きコピー--条件付き移動) | Palette only | Moves only the items that match the same conditions to the opposite pane |
+| [Copy excluding patterns](#除外してコピー--除外して移動) | Palette only | Copies only the items that do not match the entered exclusion patterns to the opposite pane (#1406) |
+| [Move excluding patterns](#除外してコピー--除外して移動) | Palette only | Moves only the items that do not match the exclusion patterns to the opposite pane |
+| [Lift Folder Contents](#フォルダーの中身を引き上げ) | Palette only | Moves the direct children of the selected folder into the current folder and removes the folder that became empty (#1439) |
+| [Duplicate](#複製) | `B` | Duplicates the selected files in the same location |
+| [Delete](#削除) | `D` / `Delete` | Deletes the selected files (sends them to the Recycle Bin) |
+| [Delete Permanently](#完全削除) | `Ctrl+D` / `Shift+Delete` | Deletes without going through the Recycle Bin (cannot be undone) |
+| [Delete with Saved Filter](#条件付き削除) | Palette only | Sends only the files that match the conditions of a saved filter to the Recycle Bin (#2240) |
+| [Restore](#復元) | Menu only | Returns the selected items in the Recycle Bin to their original locations |
+| [Restore All](#すべて復元) | Menu only | Returns all items in the Recycle Bin to their original locations |
+| [Empty Recycle Bin](#ごみ箱を空にする) | Menu only | Permanently deletes all items in the Recycle Bin (cannot be undone) |
+| [Rename](#リネーム) | `R` | Renames the selected files (batch rename when several are selected) |
+| [Rename (edit in place)](#その場編集) | `F2` | Edits the name directly in the view |
+| [Batch Rename](#一括リネーム) | Menu only | Renames the selected items together by a rule |
+| [New Folder](#新規フォルダー作成) | `K` | Creates a new folder in the current directory |
+| [Move Selection to New Folder](#選択項目を新しいフォルダーへ移動) | Menu only | Creates a new folder and moves the selected items into it together |
+| [New File](#新規ファイル作成) | `N` | Creates a new empty file in the current directory |
+| [New from Template](#テンプレートからの新規作成) | Menu only | Creates from a template registered with the shell (ShellNew) |
+| [Create Multiple Files](#ファイル一括作成) | Menu only | Creates files with sequentially numbered names together from a template |
+| [Change Attributes](#属性変更) | `A` | Changes the attributes of the selected files |
+| [Change Timestamp](#タイムスタンプ変更) | `T` | Changes the timestamps of the selected files |
+| [Unblock](#ブロックの解除) | Menu only | Removes the Zone.Identifier (Mark of the Web) of the selected items (local only; for a folder, the items under it too) |
+| [Edit](#編集) | `E` | Opens the file on the cursor row in the editor (explicit specification and multiple selection via settings) |
+| [Open in Viewer](#閲覧) | `V` | Opens the file on the cursor row in the viewer application registered in the settings |
+| [Properties](#プロパティ表示) | `I` | Shows the properties of the selected files |
+| [Compress](#圧縮) | `P` | Bundles the selected items into a ZIP (local only) |
+| [Extract](#展開) | `U` | Extracts the selected archive (local only). If the inside of an archive is open, extracts only the chosen items |
+| [Split File](#ファイルの分割) | Menu only | Splits the selected file into sequentially numbered parts of a specified size |
+| [Join Files](#ファイルの結合) | Menu only | Restores sequentially numbered parts into one file |
+| [Execute](#ファイルの実行) | `X` | Executes the file on the cursor row |
+| [Open terminal here](#ターミナルをここで開く) | `Shift+F4` | Opens a terminal with the current folder as its working directory (local only) |
+| [Open terminal here as administrator](#管理者としてターミナルをここで開く) | Menu only | Opens the same location in an elevated terminal (local only) |
+| [Open in File Explorer](#エクスプローラーで開く) | Menu only | Opens the current folder in Windows File Explorer (local only) |
+| [User commands](#ユーザーコマンド) | `Ctrl+U` | Chooses an external command registered in the settings from the launcher and starts it |
+| [Tag items (pick with number keys)](#タグを付ける) | Palette only | Lists the registered tags in a popup and toggles them with the number keys |
+| [Remove all tags](#タグをすべて外す) | Menu only | Removes the tags attached to the selected items all at once |
+| [Group into new temporary tag](#新しい一時タグにまとめる) | Menu only | Groups the selected items under a throwaway tag that is not saved |
+| [Verify files (hashes and digital signatures)](#ファイルの検証) | Menu only | Calculates the hashes of the selected files and checks them against known values |
+| [Create a checksum file (.sha256 / .sha1 / .md5 / .sfv)](#チェックサムファイルの作成) | Menu only | Writes `.sha256` / `.sha1` / `.md5` / `.sfv` for the selected files |
+| [Verify files with a checksum file](#チェックサムファイルで検証) | Menu only | Checks all the files listed in a checksum file at once |
+| [Convert encoding and line endings](#文字コード改行コードの変換) | Menu only | Rewrites the encoding and line endings of the selected text files together (the originals are set aside as `.bak`) |
+| [Compare with diff tool](#差分ツールで比較) | Menu only | Passes 2 files (or folders) to an external diff tool |
+| [Calculate folder size (sum of contents)](#フォルダーサイズの計算) | Menu only | Counts the total size of the selected items including what is under them |
+| [Calculate disk usage (allocated size, hard links counted once)](#ディスク使用量の計算) | Menu only | Obtains the total allocated on disk (hard links counted once) in addition to the logical total |
+| [File type summary (count and size by extension)](#ファイルタイプサマリー) | Menu / Palette | Shows the current list (the selected items, if any) by extension with count, total size and percentage |
+| [Export file list (CSV / TSV)](#ファイル一覧のエクスポート) | Menu / Palette | Writes the current list (only the checked items, if any) to CSV / TSV (#1366) |
+| [Find duplicate files (matched by content)](#重複ファイルの検索) | Menu only | Searches under the folder (multiple origins and narrowing possible) for files whose content matches, or for duplicates of the chosen file, and shows them in groups |
+| [Create Shortcut](#ショートカット作成) | Menu only | Creates a shortcut (.lnk) to the selected items |
+| [Create Link](#リンク作成) | Menu only | Creates a symbolic link / hard link / junction pointing at the selected items in the opposite pane |
+| [Copy to Clipboard](#クリップボードにコピー) | `Ctrl+C` | Copies the selected items to the Windows clipboard |
+| [Cut to Clipboard](#クリップボードに切り取り) | `Ctrl+X` | Cuts the selected items to the Windows clipboard |
+| [Paste from Clipboard](#クリップボードから貼り付け) | `Ctrl+V` | Pastes the files on the clipboard (if none, text / an image turned into a file) into the current folder |
+| [Paste into Selected Folder](#選択フォルダーへ貼り付け) | Menu only | Pastes the files on the clipboard (if none, text / an image turned into a file) into the subfolder chosen in the list |
+| [Paste from Clipboard History](#クリップボード履歴から貼り付け) | Menu only | Chooses a past generation of the clipboard recorded by NextFiler, puts it back on the clipboard and pastes it into the current folder |
+| [Copy Full Path](#フルパスのコピー) | Menu only | Copies the full path of the selected items as a string |
+| [Copy Name](#名前のコピー) | Menu only | Copies the name of the selected items as a string |
+| [Copy Folder Path](#フォルダーパスのコピー) | Menu only | Copies the path of the folder that the selected items belong to |
+| [Copy Quoted Full Path](#パス形式を指定したコピー) | Menu only | Copies the full path enclosed in double quotes |
+| [Copy with Forward Slashes](#パス形式を指定したコピー) | Menu only | Copies the full path with the separators replaced by forward slashes |
+| [Copy with Double Backslashes](#パス形式を指定したコピー) | Menu only | Copies the full path with the separators replaced by double backslashes |
+| [Copy Long Path Form](#パス形式を指定したコピー) | Menu only | Copies the full path in the extended-length form with `\\?\` |
+| [Copy 8.3 Short Form](#パス形式を指定したコピー) | Menu only | Copies the full path in the 8.3 short form |
+| [Copy Folder Structure (Relative Paths)](#フォルダー構造のコピー) | Menu only | Copies only the folders under the selection as multiple lines of relative paths |
+| [Copy to Bookmarked Folder](#登録フォルダーへコピー--移動) | `Ctrl+K` | Chooses the destination from the bookmarks and copies |
+| [Move to Bookmarked Folder](#登録フォルダーへコピー--移動) | `Ctrl+M` | Chooses the destination from the bookmarks and moves |
+| [Synchronize folders](#フォルダーの同期) | Menu only | Previews the differences against the opposite pane and then transfers |
+| [Undo](#取り消し) | `Ctrl+Z` / menu / palette (`undo`) | Undoes the last file operation |
+| [Redo](#やり直し) | `Ctrl+Y` / menu / palette (`redo`) | Redoes an operation that was undone |
+| [Undo history](#取り消し) | Menu / palette (`undo-history`) | Undoes only the operation chosen from the list of the history (#1463) |
 
 ---
 
-## 2. ナビゲーションコマンド
+## 2. Navigation Commands
 
-| コマンド | キー | 概要 |
+| Command | Key | Summary |
 | :--- | :--- | :--- |
-| [実行とディレクトリ移動](#実行とディレクトリ移動) | `Enter` | フォルダー移動またはファイル実行を行う |
-| [親ディレクトリへ移動](#親ディレクトリへ移動) | `BackSpace` | 上位階層へ移動する |
-| [履歴を戻る](#履歴を戻る--進む) | `Alt+←` | ナビゲーション履歴を 1 つ戻る |
-| [履歴を進む](#履歴を戻る--進む) | `Alt+→` | ナビゲーション履歴を 1 つ進む |
-| [履歴の一覧](#履歴の一覧) | `Alt+↓` | ナビゲーション履歴を一覧から選んで移動する |
-| [場所へ移動](#場所へ移動) | パレット（`go-to-place`）。既定キーなし | 登録フォルダー・ピン留め・ドライブ・定番フォルダー・訪問履歴を 1 つの一覧に並べ、絞り込んで移動する |
-| [ルートディレクトリへ移動](#ルートディレクトリへ移動) | `\` | ドライブのルートへ移動する |
-| [前後のドライブへ移動](#前後のドライブへ移動) | `Ctrl+←` / `Ctrl+→` | 隣の有効ドライブのルートへ移動する |
-| ドライブの安全な取り外し（`eject-drive`） | メニュー / パレット | 取り外し可能なローカルドライブを安全に取り外す（#1495。詳細は [機能仕様 §8](../features.md#8-automatic-refresh-and-following-devices)） |
-| ドライブ文字としてマウント（`mount-as-drive`） | メニュー / パレット | カレントフォルダーを空いているドライブ文字として割り当てる（`subst` 相当。#1414） |
-| ドライブのマウント解除（`unmount-drive`） | メニュー / パレット | カレントの `subst` ドライブの割り当てを解除する（#1414） |
-| ネットワークドライブの割り当て（`map-network-drive`） | メニュー / パレット | OS 標準のダイアログで共有をドライブ文字へ割り当てる（`net use` 相当。#1378） |
-| ネットワークドライブの切断（`disconnect-network-drive`） | メニュー / パレット | カレントのネットワークドライブを切断する（#1378） |
-| [ごみ箱を開く](#ごみ箱を開く) | メニューのみ | アクティブペインでごみ箱を開く |
-| [仮想ごみ箱を開く](#仮想ごみ箱を開く) | メニューのみ | 仮想ごみ箱の復元画面（元に戻す・完全に削除・すべて空にする）を開く |
-| [パス直接入力](#パス直接入力) | `L` | 指定したパスへ移動する |
-| [カーソル移動](#カーソル移動) | 矢印キー | リスト内のカーソルを移動する |
-| [先頭 / 末尾へ移動](#先頭--末尾へ移動) | `Ctrl+Home` / `Ctrl+End`（`Shift` 併用で範囲選択） | 一覧・ツリーのカーソルを先頭 / 末尾へ移す |
-| [ペイン切り替え](#ペイン切り替え) | `Tab` / `Shift+Tab` | フォーカスをアドレスバー・コマンドバー・ツリービュー・各ペイン間で切り替える |
-| [反対側のペインへフォーカス](#反対側のペインへフォーカス) | `F6` | 帯やツリーを経由せず、もう一方のペインへフォーカスだけを移す（左右の絶対指定はパレット） |
-| [アプリ終了](#アプリ終了) | `Escape` | 終了確認ダイアログを表示してアプリを終了する |
+| [Enter and change directory](#実行とディレクトリ移動) | `Enter` | Moves to the folder or executes the file |
+| [Go to parent directory](#親ディレクトリへ移動) | `BackSpace` | Moves up one level |
+| [Back in history](#履歴を戻る--進む) | `Alt+←` | Goes back one step in the navigation history |
+| [Forward in history](#履歴を戻る--進む) | `Alt+→` | Goes forward one step in the navigation history |
+| [History list](#履歴の一覧) | `Alt+↓` | Chooses from a list of the navigation history and moves there |
+| [Go to place](#場所へ移動) | Palette (`go-to-place`). No default key | Lists bookmarks, pinned folders, drives, standard folders and visited history in one list, and narrows it down to move |
+| [Go to root directory](#ルートディレクトリへ移動) | `\` | Moves to the root of the drive |
+| [Go to previous / next drive](#前後のドライブへ移動) | `Ctrl+←` / `Ctrl+→` | Moves to the root of the adjacent enabled drive |
+| Safely remove a drive (`eject-drive`) | Menu / Palette | Safely removes a removable local drive (#1495. For details, see [Feature Specification §8](../features.md#8-automatic-refresh-and-following-devices)) |
+| Mount as a drive letter (`mount-as-drive`) | Menu / Palette | Assigns the current folder to a free drive letter (equivalent to `subst`; #1414) |
+| Unmount a drive (`unmount-drive`) | Menu / Palette | Releases the assignment of the current `subst` drive (#1414) |
+| Map a network drive (`map-network-drive`) | Menu / Palette | Assigns a share to a drive letter in the standard OS dialog (equivalent to `net use`; #1378) |
+| Disconnect a network drive (`disconnect-network-drive`) | Menu / Palette | Disconnects the current network drive (#1378) |
+| [Open Recycle Bin](#ごみ箱を開く) | Menu only | Opens the Recycle Bin in the active pane |
+| [Open Virtual Trash](#仮想ごみ箱を開く) | Menu only | Opens the restore screen of the Virtual Trash (Undo / Delete Permanently / Empty All) |
+| [Direct path entry](#パス直接入力) | `L` | Moves to the specified path |
+| [Cursor movement](#カーソル移動) | Arrow keys | Moves the cursor in the list |
+| [Move to first / last](#先頭--末尾へ移動) | `Ctrl+Home` / `Ctrl+End` (range selection with `Shift`) | Moves the cursor of the list / tree to the first / last item |
+| [Switch panes](#ペイン切り替え) | `Tab` / `Shift+Tab` | Switches the focus among the address bar, the command bar, the tree view and the panes |
+| [Focus Other Pane](#反対側のペインへフォーカス) | `F6` | Moves only the focus to the other pane without going through the bars or the tree (absolute left / right specification is in the palette) |
+| [Exit the application](#アプリ終了) | `Escape` | Shows the exit confirmation dialog and exits the application |
 
 ---
 
-## 3. 選択コマンド
+## 3. Selection Commands
 
-「選択」と「マーク」は同じチェック状態を指す。以下では UI 文言に合わせ、一括操作の対象を選ぶ
-コマンドを「マーク」と呼ぶ。
+"Selection" and "mark" refer to the same checked state. In what follows, to match the UI wording,
+the commands that choose the target of a batch operation are called "mark".
 
-| コマンド | キー | 概要 |
+| Command | Key | Summary |
 | :--- | :--- | :--- |
-| [選択/解除](#選択解除) | `Space` | カーソル位置の選択をトグルする |
-| [全選択/解除](#全選択解除) | `Home` | 全ファイルの選択をトグルする |
-| [すべて選択](#すべて選択) | `Ctrl+A`（一覧のみ） | 全ファイルを選択する（トグルしない） |
-| [パターンでマーク](#パターンでマーク) | `G` | パターンに該当する項目をまとめてマークする（種別限定・解除・反転・正規表現・プリセット） |
-| [プリセットでマーク](#プリセットでマーク) | メニューのみ | 登録済みのパターンを名前で選んでマークする |
-| [直前パターンのマークを切り替え](#直前パターンのマークを切り替え) | メニューのみ | 直前に確定したパターンでマークをトグルする |
-| [マークを反転](#マークを反転) | `Shift+Home` | `..` を除く全項目のマークを各々反転する |
-| [フォルダー比較でマーク](#フォルダー比較でマーク) | メニューのみ | 逆ペインとの差分に該当する項目をマークする |
-| [マークを復元](#マークを復元) | メニュー / パレット | 直前のファイル操作の前にマークしていた項目を再びマークする（#1394） |
-| [カーソル以降をマーク](#カーソル以降をマーク) | メニュー / パレット | カーソル行から末尾までを加算でマークする（#1346） |
-| [カーソル以前をマーク](#カーソル以前をマーク) | メニュー / パレット | 先頭からカーソル行までを加算でマークする（#1346） |
-| [直前のマーク位置から範囲マーク](#直前のマーク位置から範囲マーク) | メニュー / パレット | 直前のマーク位置からカーソル行までを加算でマークする（#1346） |
-| [同じ拡張子をマーク](#同じ拡張子をマーク) | メニュー / パレット | カーソル行と同じ種別・同じ拡張子の行をマークする（#1459） |
-| [同じベース名をマーク](#同じベース名をマーク) | メニュー / パレット | カーソル行と同じベース名の行を種別を問わずマークする（#1459） |
-| [マークを逆ペインへ写す](#マークを逆ペインへ写す) | メニュー / パレット | アクティブペインのマークを、逆ペインの同名の項目へ写す（#1459） |
-| [逆ペインのマークを写す](#逆ペインのマークを写す) | メニュー / パレット | 逆ペインのマークを、アクティブペインの同名の項目へ写す（#1459） |
+| [Select / clear](#選択解除) | `Space` | Toggles the selection at the cursor position |
+| [Select all / clear all](#全選択解除) | `Home` | Toggles the selection of all files |
+| [Select All](#すべて選択) | `Ctrl+A` (list only) | Selects all files (does not toggle) |
+| [Mark by pattern](#パターンでマーク) | `G` | Marks the items that match a pattern together (type restriction, clearing, inversion, regular expressions, presets) |
+| [Mark by preset](#プリセットでマーク) | Menu only | Chooses a registered pattern by name and marks |
+| [Toggle last pattern mark](#直前パターンのマークを切り替え) | Menu only | Toggles the marks with the pattern confirmed last |
+| [Invert marks](#マークを反転) | `Shift+Home` | Inverts the mark of every item except `..` individually |
+| [Mark by folder comparison](#フォルダー比較でマーク) | Menu only | Marks the items that fall under the differences against the opposite pane |
+| [Restore marks](#マークを復元) | Menu / Palette | Marks again the items that were marked before the last file operation (#1394) |
+| [Mark from cursor to end](#カーソル以降をマーク) | Menu / Palette | Adds marks from the cursor row to the end (#1346) |
+| [Mark from start to cursor](#カーソル以前をマーク) | Menu / Palette | Adds marks from the start to the cursor row (#1346) |
+| [Mark range from last mark](#直前のマーク位置から範囲マーク) | Menu / Palette | Adds marks from the last marked position to the cursor row (#1346) |
+| [Mark same extension](#同じ拡張子をマーク) | Menu / Palette | Marks the rows with the same type and the same extension as the cursor row (#1459) |
+| [Mark same base name](#同じベース名をマーク) | Menu / Palette | Marks the rows with the same base name as the cursor row regardless of type (#1459) |
+| [Copy marks to other pane](#マークを逆ペインへ写す) | Menu / Palette | Copies the marks of the active pane to the items with the same name in the opposite pane (#1459) |
+| [Copy marks from other pane](#逆ペインのマークを写す) | Menu / Palette | Copies the marks of the opposite pane to the items with the same name in the active pane (#1459) |
 
 ---
 
-## 4. 表示モードコマンド
+## 4. View Mode Commands
 
-| コマンド | キー | 概要 |
+| Command | Key | Summary |
 | :--- | :--- | :--- |
-| [最新の情報に更新](#最新の情報に更新) | `F5` | アクティブペインを再列挙する |
-| [シングルペイン表示](#シングルペイン表示) | `1` | シングルペインモードに切り替える |
-| [デュアルペイン表示](#デュアルペイン表示) | `2` | 左右2画面の並列表示に切り替える |
-| [フォルダーツリー切り替え](#フォルダーツリー切り替え) | `3` | フォルダーツリーの表示/非表示をトグルする |
-| ツリーを現在のフォルダーまで展開（`tree-reveal-current`） | ツリー余白メニュー / パレット | ツリーを現在のフォルダーまで開く（#1752） |
-| ツリーをすべて折りたたむ（`tree-collapse-all`） | ツリー余白メニュー / パレット | ツリーのノードをすべて畳む（#1752） |
-| ツリーを現在のフォルダー以外折りたたむ（`tree-collapse-others`） | ツリー余白メニュー / パレット | 現在地へ至る枝だけ残して畳む（#1468） |
-| ツリー選択をロック / 解除（`toggle-tree-lock`） | 表示メニュー / ツリー余白メニュー / パレット（既定キーなし） | ロック中はツリーの選択を動かしてもペインは移動せず、Enter で選択ノードへ移動する。セッション限り（#1898。詳細は treeview.md の「選択のロック」） |
-| ツリーを絞り込む（`tree-filter`） | `/`（ツリーにフォーカス中） / ツリー余白メニュー / パレット | ツリーのノードを入力語で絞り込む（#1447。詳細は[即時フィルター](#即時フィルター)） |
-| [ツールバー切り替え](#ツールバー切り替え) | メニュー / パレット | ツールバー（コマンドバー）の表示/非表示をトグルする |
-| [ステータスバー切り替え](#ステータスバー切り替え) | メニュー / パレット | ステータスバーの表示/非表示をトグルする |
-| [アドレスバーへフォーカス](#アドレスバーへフォーカス) | `Ctrl+L` / `Tab` 巡回 / パレット | パンくずを入力欄へ切り替えてパスを編集する |
-| [グリッド表示切り替え](#グリッド表示切り替え) | メニューのみ | 詳細表示とグリッド（大アイコン）表示をトグルする |
-| [アイコンサイズの変更](#アイコンサイズの変更) | `Ctrl+ホイール` | グリッドのアイコンサイズを中/大/特大で切り替える |
-| [並べ替えの変更](#並べ替えの変更) | メニュー / パレット | 並べ替えの基準（名前/サイズ/更新日時/作成日時/種類）と昇順/降順をキーボードから変える |
-| [多段の並べ替え](#多段の並べ替え) | 列ヘッダーの `Ctrl`+クリック / メニュー / パレット | 主キーで同値の項目を第 2・第 3 の基準で並べる |
-| グループ化の基準を選ぶ（`group-menu`） | メニュー / パレット | グループ化の基準を選ぶポップアップを開く（詳細は [ListView のグループ表示](../ui/listview.md#group-display-880)） |
-| グループ化の基準（`group-none` / `group-by-*`） | パレットのみ | 名前 / 種類 / 更新日時 / 作成日時 / サイズとメタデータ列でグループ化する、またはグループ化しない（#880 / #1291 / #2570） |
-| [隠しファイル表示切り替え](#隠しファイル表示切り替え) | メニューのみ | 隠しファイルの表示/非表示をトグルする |
-| [サブフォルダーを含めて表示](#サブフォルダーを含めて表示) | メニュー / パレット | 配下の全項目を 1 枚の一覧へ合流させる / 元のフォルダーへ戻る |
-| [常時非表示パターンの一時解除](#常時非表示パターンの一時解除) | メニュー / パレット | 全フォルダー共通の常時非表示パターンをセッション限りで解除/再開する |
-| 自動更新の一時停止（`toggle-auto-update`） | メニュー / パレット | 自動更新を一時停止する / 再開する（状態は保存しない。詳細は [機能仕様 §8](../features.md#8-automatic-refresh-and-following-devices)） |
-| [プリセットで絞り込み](#プリセットで絞り込み) | メニュー / パレット | 「今日」「今月」「1 MB 以上」などの組み込み条件を即時フィルターへ足す |
-| [フィルターの保持を切り替え](#フィルターの保持を切り替え) | メニュー / パレット / `Shift+Enter`（フィルター入力中） | 即時フィルターの照合語を保持へ移す／解除する |
-| 保持フィルターの適用範囲を切り替え（`toggle-held-filter-scope`） | メニュー / パレット | 保持フィルターの照合語をコピー / 移動とフォルダーサイズにも効かせるかを切り替える（#2229。詳細は[機能仕様 §3](../features.md#3-search-and-filtering)） |
-| [表示する列の切り替え](#表示する列の切り替え) | メニューのみ | 詳細表示の各列の表示/非表示をトグルする |
-| [プレビュー表示切り替え](#プレビュー表示切り替え) | `F3` | プレビューペインの表示/非表示をトグルする |
-| 詳細ペインの表示切替（`toggle-info-pane`） | メニュー / パレット | 詳細ペイン（プレビューペインの［詳細］タブ）の表示 / 非表示を切り替える（#1507） |
-| プレビューの別窓表示（`toggle-preview-window`） | メニュー / パレット | サイドペインをフローティングの別窓へ付け替える / 右ドックへ戻す。既定キーなし（#1443） |
-| 別窓の常に最前面（`toggle-preview-window-topmost`） | メニュー / パレット | 別窓を常に最前面にするかを切り替える（既定 ON。#1443） |
-| サイドペインのタブ切替（`switch-side-pane-tab`） | パレットのみ | プレビューペインの［詳細｜プレビュー］タブを切り替える（#1507） |
-| [プレビューのファイル送り](#プレビューのファイル送り) | パレット / プレビューの右クリック | プレビューが映す対象を、同じフォルダーの次 / 前のファイルへ送る（#1408） |
-| [プレビューのスライドショー](#プレビューのスライドショー) | パレット / プレビューの右クリック | 一定間隔で次のファイルへ自動的に送り続ける（開始と停止のトグル。#2015） |
-| プレビューの文字コードを指定（`preview-encoding`） | メニュー / パレット | プレビューのテキストを指定した文字コードで表示し直す（そのファイルを映しているあいだだけ有効。詳細は[機能仕様 §4](../features.md#4-display-and-views)） |
-| プレビュー本文をすべて読み込む（`preview-load-full`） | メニュー / パレット | 先頭で切った本文を 8MiB まで読み直す（#2002） |
-| 除外したファイルをプレビューに読み込む（`preview-load-excluded`） | メニュー / パレット | 自動読み込みの除外パターン（#1471）に当たるファイルの本文を読み込む |
-| プレビュー画像を左へ回転（`preview-rotate-left`） | メニュー / パレット | 表示だけを左へ 90 度回す（ファイルは書き換えない。#1488） |
-| プレビュー画像を右へ回転（`preview-rotate-right`） | メニュー / パレット | 表示だけを右へ 90 度回す（#1488） |
-| プレビュー画像を左右反転（`preview-flip-horizontal`） | メニュー / パレット | 表示だけを左右反転する |
-| プレビュー画像を上下反転（`preview-flip-vertical`） | メニュー / パレット | 表示だけを上下反転する |
-| プレビュー画像を等倍で表示（`preview-actual-size`） | メニュー / パレット | 画像を等倍で表示する |
-| プレビュー画像を全体表示（`preview-fit`） | メニュー / パレット | 画像を枠に収まるよう全体表示（フィット）にする |
-| プレビュー画像をコピー（`preview-copy-image`） | メニュー / パレット | 見えている向きの画像を `CF_DIB` でクリップボードへ載せる |
-| プレビューの選択範囲をコピー（`preview-copy-text`） | メニュー / パレット | プレビュー本文の矩形選択（なければ線形の選択）をコピーする（#2003） |
-| [書庫の文字コードを指定](#書庫の文字コードを指定) | メニュー / パレット | 書庫のファイル名を読むコードページを、その書庫だけ切り替える（`archive-encoding`。#1502） |
-| [書庫のパスワードを入力](#書庫のパスワードを入力) | メニュー / パレット | 暗号化された書庫の鍵を明示的に預ける（`archive-password`。#2177） |
-| [表示設定の一括適用](#表示設定の一括適用) | メニューのみ | 現在フォルダーの表示設定を配下すべてへ再帰適用する |
-| [表示設定を既定に戻す](#表示設定を既定に戻す) | メニュー / パレット | 現在フォルダーの個別の表示設定を捨てて既定へ戻す |
-| [ペインのパス同期](#ペインのパス同期) | `O` / `Ctrl+O` | 2画面のもう一方と表示パスを合わせる |
-| [ナビゲーション同期](#ナビゲーション同期) | メニュー / パレット | 以後の移動に反対側のペインを追従させ続ける（トグル） |
-| [ペインの交換](#ペインの交換) | パレット | 左右ペインの表示内容を入れ替える |
-| [もう一方のペインで開く](#もう一方のペインで開く) | 右クリック / パレット | カーソル位置のフォルダーを、現在地を保ったままもう一方のペインで開く（シングルペインなら 2 ペインにして開く。#1496） |
-| [テーマ変更](#テーマ変更) | 設定ダイアログ | カラーテーマを切り替える |
+| [Refresh](#最新の情報に更新) | `F5` | Re-enumerates the active pane |
+| [Single pane view](#シングルペイン表示) | `1` | Switches to single pane mode |
+| [Dual pane view](#デュアルペイン表示) | `2` | Switches to the side-by-side display of two screens |
+| [Toggle the folder tree](#フォルダーツリー切り替え) | `3` | Toggles the display of the folder tree on and off |
+| Expand Tree to Current Folder (`tree-reveal-current`) | Tree margin menu / Palette | Opens the tree down to the current folder (#1752) |
+| Collapse All Tree Nodes (`tree-collapse-all`) | Tree margin menu / Palette | Collapses all the nodes of the tree (#1752) |
+| Collapse Tree Except Current Folder (`tree-collapse-others`) | Tree margin menu / Palette | Collapses the tree leaving only the branch that leads to the current location (#1468) |
+| Lock / unlock the tree selection (`toggle-tree-lock`) | View menu / Tree margin menu / Palette (no default key) | While locked, moving the selection in the tree does not move the pane, and `Enter` moves to the selected node. Lasts for the session only (#1898. For details, see "Selection lock" in treeview.md) |
+| Filter Tree (`tree-filter`) | `/` (while the tree has focus) / Tree margin menu / Palette | Narrows the nodes of the tree by the typed word (#1447. For details, see [Instant filter](#即時フィルター)) |
+| [Toggle the toolbar](#ツールバー切り替え) | Menu / Palette | Toggles the display of the toolbar (command bar) on and off |
+| [Toggle the status bar](#ステータスバー切り替え) | Menu / Palette | Toggles the display of the status bar on and off |
+| [Focus the address bar](#アドレスバーへフォーカス) | `Ctrl+L` / `Tab` cycle / Palette | Switches the breadcrumbs to an input field to edit the path |
+| [Toggle the grid view](#グリッド表示切り替え) | Menu only | Toggles between the details view and the grid (large icon) view |
+| [Change the icon size](#アイコンサイズの変更) | `Ctrl+Wheel` | Switches the icon size of the grid among medium / large / extra large |
+| [Change the sort order](#並べ替えの変更) | Menu / Palette | Changes the sort key (name / size / date modified / date created / type) and ascending / descending from the keyboard |
+| [Multi-level sort](#多段の並べ替え) | `Ctrl`+click on the column header / Menu / Palette | Orders the items that tie on the primary key by a second and a third key |
+| Choose Grouping (`group-menu`) | Menu / Palette | Opens a popup to choose the grouping key (for details, see [Group display of the ListView](../ui/listview.md#group-display-880)) |
+| Grouping keys (`group-none` / `group-by-*`) | Palette only | Groups by name / type / date modified / date created / size and the metadata columns, or does not group (#880 / #1291 / #2570) |
+| [Toggle hidden files](#隠しファイル表示切り替え) | Menu only | Toggles the display of hidden files on and off |
+| [Include Subfolders](#サブフォルダーを含めて表示) | Menu / Palette | Merges all the items underneath into one list / returns to the original folder |
+| [Suspend always-hidden patterns](#常時非表示パターンの一時解除) | Menu / Palette | Releases / resumes, for the session only, the always-hidden patterns common to all folders |
+| Pause auto update (`toggle-auto-update`) | Menu / Palette | Pauses / resumes the auto update (the state is not saved. For details, see [Feature Specification §8](../features.md#8-automatic-refresh-and-following-devices)) |
+| [Filter by preset](#プリセットで絞り込み) | Menu / Palette | Adds a built-in condition such as "Modified today", "Modified this month" or "1 MB or larger" to the instant filter |
+| [Toggle held filter](#フィルターの保持を切り替え) | Menu / Palette / `Shift+Enter` (while typing a filter) | Moves the matching word of the instant filter to the held state / releases it |
+| Toggle applying the held filter to operations (`toggle-held-filter-scope`) | Menu / Palette | Switches whether the matching word of the held filter also applies to copy / move and folder size (#2229. For details, see [Feature Specification §3](../features.md#3-search-and-filtering)) |
+| [Switch the displayed columns](#表示する列の切り替え) | Menu only | Toggles the display of each column of the details view on and off |
+| [Toggle the preview](#プレビュー表示切り替え) | `F3` | Toggles the display of the preview pane on and off |
+| Toggle Details Pane (`toggle-info-pane`) | Menu / Palette | Toggles the display of the details pane (the *Details* tab of the preview pane) (#1507) |
+| Toggle Preview in Separate Window (`toggle-preview-window`) | Menu / Palette | Moves the side pane to a floating separate window / returns it to the right dock. No default key (#1443) |
+| Toggle Preview Window Always on Top (`toggle-preview-window-topmost`) | Menu / Palette | Switches whether the separate window is always on top (default ON; #1443) |
+| Switch Side Pane Tab (`switch-side-pane-tab`) | Palette only | Switches the *Details* / *Preview* tab of the preview pane (#1507) |
+| [Advance the preview through files](#プレビューのファイル送り) | Palette / right-click on the preview | Moves what the preview shows to the next / previous file in the same folder (#1408) |
+| [Preview slideshow](#プレビューのスライドショー) | Palette / right-click on the preview | Keeps advancing automatically to the next file at a fixed interval (a toggle between start and stop; #2015) |
+| Pick Preview Text Encoding (`preview-encoding`) | Menu / Palette | Shows the preview text again in the specified encoding (valid only while that file is shown. For details, see [Feature Specification §4](../features.md#4-display-and-views)) |
+| Load the Whole Preview Text (`preview-load-full`) | Menu / Palette | Reads again the text that was cut at the start, up to 8MiB (#2002) |
+| Load the Excluded File into the Preview (`preview-load-excluded`) | Menu / Palette | Loads the text of a file that falls under the exclusion patterns of automatic loading (#1471) |
+| Rotate the Preview Image Left (`preview-rotate-left`) | Menu / Palette | Rotates only the display 90 degrees to the left (the file is not rewritten; #1488) |
+| Rotate the Preview Image Right (`preview-rotate-right`) | Menu / Palette | Rotates only the display 90 degrees to the right (#1488) |
+| Flip the Preview Image Horizontally (`preview-flip-horizontal`) | Menu / Palette | Flips only the display horizontally |
+| Flip the Preview Image Vertically (`preview-flip-vertical`) | Menu / Palette | Flips only the display vertically |
+| Show the Preview Image at Actual Size (`preview-actual-size`) | Menu / Palette | Shows the image at actual size |
+| Fit the Preview Image to the Pane (`preview-fit`) | Menu / Palette | Shows the whole image, fitting it into the frame (fit) |
+| Copy the Preview Image (`preview-copy-image`) | Menu / Palette | Puts the image in the orientation that is visible on the clipboard as `CF_DIB` |
+| Copy the Preview Selection (`preview-copy-text`) | Menu / Palette | Copies the rectangular selection of the preview text (the linear selection if there is none) (#2003) |
+| [Pick Archive File Name Encoding](#書庫の文字コードを指定) | Menu / Palette | Switches the code page used to read the file names of an archive, for that archive only (`archive-encoding`; #1502) |
+| [Enter Archive Password](#書庫のパスワードを入力) | Menu / Palette | Explicitly deposits the key of an encrypted archive (`archive-password`; #2177) |
+| [Apply view settings to all subfolders](#表示設定の一括適用) | Menu only | Recursively applies the view settings of the current folder to everything under it |
+| [Reset View Settings for This Folder](#表示設定を既定に戻す) | Menu / Palette | Discards the individual view settings of the current folder and returns to the default |
+| [Sync panes by path](#ペインのパス同期) | `O` / `Ctrl+O` | Makes the displayed path match the other one of the 2 screens |
+| [Navigation Sync](#ナビゲーション同期) | Menu / Palette | Keeps the opposite pane following later moves (toggle) |
+| [Swap Pane Contents](#ペインの交換) | Palette | Swaps what the left and right panes show |
+| [Open in the Other Pane](#もう一方のペインで開く) | Right-click / Palette | Opens the folder at the cursor position in the other pane while keeping the current location (in single pane, switches to 2 panes and opens; #1496) |
+| [Change the theme](#テーマ変更) | Settings dialog | Switches the color theme |
 
-トグル項目のうち、主なもの——フォルダーツリー / ツールバー / ステータスバー / グリッド表示 /
-隠しファイル表示 / プレビュー表示 / 詳細ペイン / 自動更新の一時停止 / 常時非表示パターンの一時解除 /
-ナビゲーション同期 / サブフォルダーを含めて表示 / 保持フィルターとその適用範囲 / 1 画面・2 画面 /
-アイコンサイズ（3 段）——は、
-メニュー「表示」を開いた時点の状態がチェックマークで示される（#1266 / #1375 / #1505 / #1457）。
-網羅は `command_registry.rs` で `checked: Some(..)` を持つ定義を正典とする（並べ替え・グループ化の基準も
-同じ仕組みで現在の基準にチェックが付く）。状態はメニューを開くたびに現在値から
-付け直すため、ペイン・タブ・フォルダーを切り替えても実物とずれない
-（[レイアウト仕様](../ui/layout.md#22-menu-bar)）。
+Among the toggle items, the main ones — folder tree / toolbar / status bar / grid view /
+hidden files / preview / details pane / pause of auto update / suspension of always-hidden patterns /
+navigation sync / include subfolders / held filter and its scope / 1 screen · 2 screens /
+icon size (3 levels) — have their state shown by a check mark at the time the *View* menu is
+opened (#1266 / #1375 / #1505 / #1457).
+The complete set is defined by the definitions that have `checked: Some(..)` in `command_registry.rs`
+(the sort and grouping keys also get a check on the current key by the same mechanism). The state
+is re-applied from the current value each time the menu is opened, so it does not drift from the
+real state even when the pane, tab or folder is switched
+([Layout specification](../ui/layout.md#22-menu-bar)).
 
 ---
 
-## 5. タブ操作コマンド
+## 5. Tab Commands
 
-| コマンド | キー | 概要 |
+| Command | Key | Summary |
 | :--- | :--- | :--- |
-| [タブを新規作成](#タブを新規作成) | `Ctrl+Insert` / `Ctrl+T` | 新しいタブを開く（既定は現在のパス） |
-| [タブを閉じる](#タブを閉じる) | `Ctrl+F4` / `Ctrl+W` / 中クリック | 現在アクティブなタブを閉じる（右クリックメニューは押したタブ） |
-| [新しいタブで開く](#新しいタブで開く) | 中クリック | カーソル位置のフォルダーをバックグラウンドの新規タブで開く |
-| [前のタブへ移動](#前のタブへ移動) | `Ctrl+PageUp` | ひとつ前のタブに切り替える |
-| [次のタブへ移動](#次のタブへ移動) | `Ctrl+PageDown` | ひとつ後のタブに切り替える |
-| [タブの一覧](#タブの一覧) | `Ctrl+↓` | 開いているタブと閉じたタブを一覧から絞り込んで選び、切り替える |
-| [タブを複製](#タブを複製) | — | 基準タブと同じ場所・表示状態・ナビゲーション履歴をもう 1 枚開く |
-| [タブをロック](#タブをロック) | — | 基準タブを閉じられなくし、その場の移動を新しいタブへ逃がす |
-| [タブを反対のペインへ移動](#タブを反対のペインへ移動--複製) | — | 基準タブをもう一方のペインへ移動する（タブバーの右クリック・ドラッグも可。#1417） |
-| [タブを反対のペインへ複製](#タブを反対のペインへ移動--複製) | — | 基準タブをもう一方のペインへ複製する（#1417） |
-| [タブ名を変更 / タブの色](#タブ名を変更--タブの色) | — | 基準タブの場所にカスタム名と色を付ける（タブバーの右クリックから。#1437） |
-| [閉じたタブを開き直す](#閉じたタブを開き直す) | — | 直近に閉じたタブを開き直す（`reopen-closed-tab`。#1343） |
-| [他のタブを閉じる](#他のタブを閉じる) | — | 基準タブ以外をすべて閉じる |
-| [左のタブをすべて閉じる](#左のタブをすべて閉じる) | — | 基準タブより左を閉じる |
-| [右のタブをすべて閉じる](#右のタブをすべて閉じる) | — | 基準タブより右を閉じる |
-| [タブを左右へ移動](#タブを左右へ移動) | — | アクティブタブをキーボードで並べ替える |
-| [番号でタブを選択](#番号でタブを選択) | — | 1〜8 番目 / 最後のタブへ直接切り替える |
-| [タブセット](#タブセット) | — | 両ペインのタブ構成を名前付きで保存し、置き換え / 追記で開く・削除する |
+| [New tab](#タブを新規作成) | `Ctrl+Insert` / `Ctrl+T` | Opens a new tab (by default, the current path) |
+| [Close tab](#タブを閉じる) | `Ctrl+F4` / `Ctrl+W` / middle click | Closes the currently active tab (the right-click menu acts on the tab that was clicked) |
+| [Open in new tab](#新しいタブで開く) | Middle click | Opens the folder at the cursor position in a new background tab |
+| [Previous tab](#前のタブへ移動) | `Ctrl+PageUp` | Switches to the previous tab |
+| [Next tab](#次のタブへ移動) | `Ctrl+PageDown` | Switches to the next tab |
+| [Tab list](#タブの一覧) | `Ctrl+↓` | Narrows down the open tabs and the closed tabs in a list, chooses one and switches to it |
+| [Duplicate tab](#タブを複製) | — | Opens one more tab with the same location, view state and navigation history as the reference tab |
+| [Lock tab](#タブをロック) | — | Makes the reference tab unclosable and diverts moves made in place to a new tab |
+| [Move tab to other pane](#タブを反対のペインへ移動--複製) | — | Moves the reference tab to the other pane (right-click on the tab bar and drag also work; #1417) |
+| [Copy tab to other pane](#タブを反対のペインへ移動--複製) | — | Duplicates the reference tab into the other pane (#1417) |
+| [Rename tab / tab color](#タブ名を変更--タブの色) | — | Gives a custom name and color to the location of the reference tab (from a right-click on the tab bar; #1437) |
+| [Reopen closed tab](#閉じたタブを開き直す) | — | Reopens the tab closed most recently (`reopen-closed-tab`; #1343) |
+| [Close other tabs](#他のタブを閉じる) | — | Closes all tabs other than the reference tab |
+| [Close tabs to the left](#左のタブをすべて閉じる) | — | Closes the tabs to the left of the reference tab |
+| [Close tabs to the right](#右のタブをすべて閉じる) | — | Closes the tabs to the right of the reference tab |
+| [Move tab left / right](#タブを左右へ移動) | — | Reorders the active tab from the keyboard |
+| [Select tab by number](#番号でタブを選択) | — | Switches directly to the 1st to 8th / the last tab |
+| [Tab sets](#タブセット) | — | Saves the tab layout of both panes under a name, and opens (replace / append) or deletes it |
 
 ---
 
-## 6. ネットワーク接続コマンド
+## 6. Network Connection Commands
 
-一覧は「ネットワーク」メニューの並びに対応する。OAuth を使う 5 サービス（Microsoft 365 /
-OneDrive 個人用 / Google Drive / Dropbox / Box）は、認証済みならメニュー項目そのものがログアウトへ
-差し替わる（`WM_INITMENUPOPUP` で判定する）。そのため、メニュー上ではログインとログアウトの
-どちらか一方しか現れない。
+The list corresponds to the order of the *Network* menu. For the 5 services that use OAuth
+(Microsoft 365 / OneDrive Personal / Google Drive / Dropbox / Box), once authenticated, the menu
+item itself is replaced with the sign-out one (decided in `WM_INITMENUPOPUP`). Therefore, on the
+menu only one of sign-in and sign-out appears.
 
-| コマンド | キー | 概要 |
+| Command | Key | Summary |
 | :--- | :--- | :--- |
-| [SMB 共有に接続](#smb-接続) | メニューのみ | ホスト / 共有と資格情報を入力して接続する |
-| [接続済み SMB 共有の管理](#smb-接続) | メニューのみ | 保存済み SMB 接続を一覧・編集・削除する |
-| [SFTP サーバーへ接続](#sftp-接続) | メニューのみ | `sftp://` の接続先を登録して開く |
-| [FTP サーバーへ接続](#ftp--ftps-接続) | メニューのみ | `ftp://` / `ftps://` の接続先を登録して開く |
-| [WebDAV サーバーへ接続](#webdav-接続) | メニューのみ | `webdav://` / `davs://` の接続先を登録して開く |
-| [S3 / S3 互換ストレージへ接続](#s3--s3-互換ストレージ接続) | メニューのみ | `s3://` / `s3http://` の接続先を登録して開く |
-| [Seafile サーバーへ接続](#seafile-接続) | メニューのみ | `seafile://` / `seafilehttp://` の接続先を登録して開く |
-| [接続の管理](#接続の管理) | メニューのみ | SFTP / FTP / WebDAV / S3 / Seafile の保存済み接続を一覧・新規・編集・切断・削除する |
-| [Microsoft 365 ログイン](#microsoft-365-ログイン) | メニューのみ | SharePoint / OneDrive Business に接続する |
-| [Microsoft 365 ログアウト](#microsoft-365-ログアウト) | メニューのみ | Microsoft 365 の接続を切断する |
-| [OneDrive 個人用ログイン](#onedrive-個人用ログイン) | メニューのみ | OneDrive 個人用に接続する |
-| [OneDrive 個人用ログアウト](#onedrive-個人用ログアウト) | メニューのみ | OneDrive 個人用の接続を切断する |
-| [Google Drive ログイン / ログアウト](#google-drive-ログイン--ログアウト) | メニューのみ | Google Drive へ接続 / 切断する |
-| [Dropbox ログイン / ログアウト](#dropbox-ログイン--ログアウト) | メニューのみ | Dropbox へ接続 / 切断する |
-| [Box ログイン / ログアウト](#box-ログイン--ログアウト) | メニューのみ | Box へ接続 / 切断する |
-| [クラウド接続の管理](#クラウド接続の管理) | なし | クラウド接続の有効/無効・資格情報を管理する |
+| [Connect to an SMB share](#smb-接続) | Menu only | Enters the host / share and the credentials and connects |
+| [Manage connected SMB shares](#smb-接続) | Menu only | Lists, edits and deletes the saved SMB connections |
+| [Connect to an SFTP server](#sftp-接続) | Menu only | Registers and opens an `sftp://` destination |
+| [Connect to an FTP server](#ftp--ftps-接続) | Menu only | Registers and opens an `ftp://` / `ftps://` destination |
+| [Connect to a WebDAV server](#webdav-接続) | Menu only | Registers and opens a `webdav://` / `davs://` destination |
+| [Connect to S3 / S3-compatible storage](#s3--s3-互換ストレージ接続) | Menu only | Registers and opens an `s3://` / `s3http://` destination |
+| [Connect to a Seafile server](#seafile-接続) | Menu only | Registers and opens a `seafile://` / `seafilehttp://` destination |
+| [Manage Connections](#接続の管理) | Menu only | Lists, creates, edits, disconnects and deletes the saved connections of SFTP / FTP / WebDAV / S3 / Seafile |
+| [Sign in to Microsoft 365](#microsoft-365-ログイン) | Menu only | Connects to SharePoint / OneDrive Business |
+| [Sign out of Microsoft 365](#microsoft-365-ログアウト) | Menu only | Disconnects the Microsoft 365 connection |
+| [Sign in to OneDrive Personal](#onedrive-個人用ログイン) | Menu only | Connects to OneDrive Personal |
+| [Sign out of OneDrive Personal](#onedrive-個人用ログアウト) | Menu only | Disconnects the OneDrive Personal connection |
+| [Sign in to / out of Google Drive](#google-drive-ログイン--ログアウト) | Menu only | Connects to / disconnects from Google Drive |
+| [Sign in to / out of Dropbox](#dropbox-ログイン--ログアウト) | Menu only | Connects to / disconnects from Dropbox |
+| [Sign in to / out of Box](#box-ログイン--ログアウト) | Menu only | Connects to / disconnects from Box |
+| [Manage Cloud Connections](#クラウド接続の管理) | None | Manages enabling / disabling and the credentials of the cloud connections |
 
 ---
 
-## 7. 検索 / Omnibar コマンド
+## 7. Search / Omnibar Commands
 
-| コマンド | キー | 概要 |
+| Command | Key | Summary |
 | :--- | :--- | :--- |
-| [インクリメンタルサーチ](#インクリメンタルサーチ) | `Shift+[A-Z]` | 入力した文字で始まる項目にジャンプする（修飾キーは `[incremental_search]` で変更可） |
-| [即時フィルター](#即時フィルター) | `/` | 表示中の一覧を入力語で絞り込む |
-| [検索モード](#検索モード) | `S` / `Ctrl+F` | 検索語を入力し、結果を `search://` として開く |
-| [空フォルダーを検索](#空フォルダーを検索) | メニューのみ | 現在フォルダー配下の空フォルダーを検索結果として開く |
-| [保存したフィルターで検索](#保存したフィルターで検索) | パレットのみ | 保存したフィルターを選び、その条件で検索結果として開く |
-| [コマンドパレット](#コマンドパレット) | `:` | コマンド名を入力してコマンドを実行する |
+| [Incremental search](#インクリメンタルサーチ) | `Shift+[A-Z]` | Jumps to the item that starts with the typed characters (the modifier key can be changed with `[incremental_search]`) |
+| [Instant filter](#即時フィルター) | `/` | Narrows the displayed list by the typed word |
+| [Search mode](#検索モード) | `S` / `Ctrl+F` | Enters a search word and opens the result as `search://` |
+| [Find empty folders](#空フォルダーを検索) | Menu only | Opens the empty folders under the current folder as a search result |
+| [Search with Saved Filter](#保存したフィルターで検索) | Palette only | Chooses a saved filter and opens the result of searching with its conditions |
+| [Command palette](#コマンドパレット) | `:` | Enters a command name and runs the command |
 
 ---
 
-## 8. 登録フォルダー / ピン留めコマンド
+## 8. Bookmark / Pinned Folder Commands
 
-| コマンド | キー | 概要 |
+| Command | Key | Summary |
 | :--- | :--- | :--- |
-| [登録フォルダーのトグル](#登録フォルダーのトグル) | `Q` | 現在のフォルダーを登録フォルダーへ追加 / 解除する |
-| [登録フォルダー一覧](#登録フォルダー一覧) | `Ctrl+B` | 登録フォルダーの一覧ダイアログを開く |
-| 登録フォルダーの階層から選んでコピー（`copy-to-folder-menu`） | パレットのみ | 宛先を登録フォルダーの階層メニューから選んでコピーする（#1359） |
-| 登録フォルダーの階層から選んで移動（`move-to-folder-menu`） | パレットのみ | 宛先を登録フォルダーの階層メニューから選んで移動する（#1359） |
-| [ピン留めのトグル](#ピン留めのトグル) | `^` | 現在のフォルダーをツリーの「ピン留め」へ追加 / 解除する |
+| [Toggle Bookmark](#登録フォルダーのトグル) | `Q` | Adds / removes the current folder to / from the bookmarks |
+| [Bookmarks](#登録フォルダー一覧) | `Ctrl+B` | Opens the dialog that lists the bookmarks |
+| Copy to Folder under a Bookmark (`copy-to-folder-menu`) | Palette only | Chooses the destination from the hierarchical menu of the bookmarks and copies (#1359) |
+| Move to Folder under a Bookmark (`move-to-folder-menu`) | Palette only | Chooses the destination from the hierarchical menu of the bookmarks and moves (#1359) |
+| [Toggle Pinned Folder](#ピン留めのトグル) | `^` | Adds / removes the current folder to / from "Pinned" in the tree |
 
 ---
 
-## 9. 設定 / ヘルプコマンド
+## 9. Settings / Help Commands
 
-| コマンド | キー | 概要 |
+| Command | Key | Summary |
 | :--- | :--- | :--- |
-| [設定を開く](#設定を開く) | メニューのみ | 設定ダイアログを開く |
-| [ショートカット一覧](#ショートカット一覧) | `F1` | キーボードショートカットの一覧を表示する |
-| [バージョン情報](#バージョン情報) | メニューのみ | バージョン情報ダイアログを表示する |
-| 通知履歴（`notifications`） | メニュー / パレット | 自動で消えたトーストを一覧で見返す（#1411） |
-| ジョブ一覧（`jobs`） | メニュー / パレット | 実行中・待機中のジョブを並べて個別に中止する。完了したジョブの結果も見返せる（#2019 / #2020） |
-| 操作ログ（`operation-log`） | メニュー / パレット | `JobManager` を通ったファイル操作（取り消し・やり直し、Undo の対象外の恒久削除・圧縮・展開・同期も含む）の記録を、再起動後も検索・エクスポートできる。記録は exe の隣の `operation_log.jsonl`（#1449） |
-| 設定一式の書き出し（`settings-export`） | メニュー / パレット | `config.toml` とタグを 1 つの zip にまとめて書き出す（詳細は [設定・構成 3.4](configuration.md#34-exporting-and-importing-settings)） |
-| 設定一式の読み込み（`settings-import`） | メニュー / パレット | 書き出した zip から設定を読み込む（詳細は [設定・構成 3.4](configuration.md#34-exporting-and-importing-settings)） |
+| [Open settings](#設定を開く) | Menu only | Opens the settings dialog |
+| [Keyboard shortcuts](#ショートカット一覧) | `F1` | Shows the list of keyboard shortcuts |
+| [About](#バージョン情報) | Menu only | Shows the version information dialog |
+| Notification History (`notifications`) | Menu / Palette | Looks back, in a list, at the toasts that disappeared automatically (#1411) |
+| Job List (`jobs`) | Menu / Palette | Lists the running and waiting jobs and cancels them individually. The results of finished jobs can also be reviewed (#2019 / #2020) |
+| Operation Log (`operation-log`) | Menu / Palette | Lets the record of file operations that went through `JobManager` (including Undo and Redo, and permanent deletion, compression, extraction and sync, which are outside the scope of Undo) be searched and exported even after a restart. The record is `operation_log.jsonl` next to the exe (#1449) |
+| Export Settings (`settings-export`) | Menu / Palette | Writes `config.toml` and the tags together into one zip (for details, see [Configuration 3.4](configuration.md#34-exporting-and-importing-settings)) |
+| Import Settings (`settings-import`) | Menu / Palette | Reads the settings from an exported zip (for details, see [Configuration 3.4](configuration.md#34-exporting-and-importing-settings)) |
 
 ---
 
-## 10. ウィンドウコマンド
+## 10. Window Commands
 
-| コマンド | キー | 概要 |
+| Command | Key | Summary |
 | :--- | :--- | :--- |
-| [新しいウィンドウ](#新しいウィンドウ) | メニューのみ | 現在地を 1 枚目のタブにした新しいウィンドウを開く |
-| ウィンドウを中央へ（`center-window`） | パレットのみ | ウィンドウを主モニターの中央へ移す（画面外に出たときの手動の復帰手段。#1419） |
-| [終了](#アプリ終了) | メニューのみ | すべてのウィンドウを閉じてアプリを終了する（トレイ格納中でも隠さず終了する） |
+| [New window](#新しいウィンドウ) | Menu only | Opens a new window with the current location as its first tab |
+| Center Window (`center-window`) | Palette only | Moves the window to the center of the primary monitor (a manual way to bring it back when it has gone off screen; #1419) |
+| [Exit](#アプリ終了) | Menu only | Closes all windows and exits the application (exits without hiding even while stored in the tray) |
 
 ---
 
