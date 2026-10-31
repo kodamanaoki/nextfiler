@@ -1,22 +1,26 @@
-//! 無効化されたファイルシステムを掴んでいるタブの掃き出し（#1593）。
+//! The sweep of tabs that hold an invalidated file system (#1593).
 //!
-//! 接続の切断・削除（#1329）とクラウドのログアウトは、どちらも「アプリが持っていた
-//! [`FileSystem`](crate::domain::FileSystem) を手放す」操作だが、**手放すのはホルダーの
-//! キャッシュ／スロットだけ**で、既に配った `Arc` までは無効化できない。タブは 1 枚ごとに
-//! [`Navigator`](crate::application::navigator::Navigator) を持ち、その `current_fs` を
-//! 保持し続けるため、放っておくと手放したはずの場所に居座る。
+//! Disconnecting/deleting a connection (#1329) and logging out of the cloud are both operations
+//! that "release a [`FileSystem`](crate::domain::FileSystem) the app held", but **what is released
+//! is only the holder's cache/slot**, and an `Arc` that was already handed out cannot be
+//! invalidated. Each tab has its own [`Navigator`](crate::application::navigator::Navigator) and
+//! keeps holding its `current_fs`, so if left alone it stays put in a place that should have been
+//! released.
 //!
-//! ここはその**唯一の掃き出し口**で、全ペイン × 全タブを走査して該当タブをホームへ退避させる。
-//! 接続とクラウドが同じ入口を通ることで、片方だけ直して同じ穴が残る事態を配線で防ぐ
-//! （#1593 の受け入れ条件）。
+//! This is the **only sweep entrance** for that: it scans all panes x all tabs and sets the
+//! matching tabs aside to Home. By having connections and the cloud go through the same entrance,
+//! the wiring prevents the situation where only one is fixed and the same hole remains (the
+//! acceptance criterion of #1593).
 //!
-//! # 二段構えのうちの UI 側
+//! # The UI side of the two-stage defense
 //!
-//! 無効化そのものは [`FileSystem::retire`](crate::domain::FileSystem::retire)（接続型 FS）と
-//! `AuthService::logout`（クラウド）が担い、**掴んだままの `Arc` からの操作を失敗させる**。
-//! こちらはその上で「操作できない場所に画面を残さない」ぶんを受け持つ。どちらか片方では
-//! 足りない: retire だけだと壊れた場所に居座り続け、掃き出しだけだと実行中ジョブが握った
-//! `Arc` と、転送が返す接続セッションに届かない。
+//! The invalidation itself is handled by
+//! [`FileSystem::retire`](crate::domain::FileSystem::retire) (connection file systems) and
+//! `AuthService::logout` (cloud), which **make operations from an `Arc` still held fail**. This
+//! takes care, on top of that, of "not leaving the screen in a place where nothing can be
+//! operated". Either one alone is not enough: with retire alone the tab stays put in a broken
+//! place, and with the sweep alone it does not reach the `Arc` held by a running job or the
+//! connection session a transfer returns.
 
 use super::tab::Tab;
 use super::{NavigationController, WindowState};
@@ -28,52 +32,60 @@ use crate::presentation::dialogs::connect_flow;
 use std::path::{Component, Path, PathBuf};
 use windows::Win32::Foundation::HWND;
 
-/// 何を無効化したか。
+/// What was invalidated.
 pub enum FsInvalidation {
-    /// 接続型 FS のエンドポイント（切断・削除・編集での置き換え。#1329）。
+    /// The endpoint of a connection file system (disconnect, delete, replacement by an edit.
+    /// #1329).
     ///
-    /// 一度の操作で複数件が無効化されうる（ダイアログを開いている間に切断と削除を続けて
-    /// 行える）ため、まとめて受け取る。
+    /// Several can be invalidated by one operation (a disconnect and a delete can be done one
+    /// after another while the dialog is open), so they are received together.
     Endpoints(Vec<ConnectionProfile>),
-    /// クラウドサービス（ログアウト）。
+    /// A cloud service (logout).
     ///
-    /// Microsoft 365 のログアウトのように **1 回の操作で 2 種別を落とす**場合は、種別ごとに
-    /// 呼ぶ（SharePoint と OneDrive for Business は別の場所として開かれている）。
+    /// When **one operation drops two kinds**, like the Microsoft 365 logout, call it once per
+    /// kind (SharePoint and OneDrive for Business are opened as separate places).
     CloudService(ServiceType),
-    /// `subst` で張ったドライブ文字の解除（#1414）。`target` は解除前の実体のフォルダー。
+    /// The release of a drive letter set up with `subst` (#1414). `target` is the real folder
+    /// before the release.
     ///
-    /// 他の種別と違い、**場所そのものは消えていない**（同じフォルダーが実体のパスで残る）ので、
-    /// 退避先はホームではなく実体のパスへ読み替えた同じ場所にする（[`destination`](Self::destination)）。
+    /// Unlike the other kinds, **the place itself has not vanished** (the same folder remains at
+    /// its real path), so the set-aside destination is not Home but the same place reread as the
+    /// real path ([`destination`](Self::destination)).
     UnmountedDrive { letter: char, target: PathBuf },
 }
 
 impl FsInvalidation {
-    /// `path` がこの無効化の対象を指しているか。
+    /// Whether `path` points at the target of this invalidation.
     ///
-    /// 検索結果（`search://`）は**基底で判定する**。基底が無効化された接続なら、その検索結果を
-    /// 開いたタブも操作できない場所を映していることになる（走査は基底の FS が行う）。
+    /// A search result (`search://`) is **judged by its base**. If the base is an invalidated
+    /// connection, a tab that opened that search result is also showing a place where nothing can
+    /// be operated (the scan is done by the base's FS).
     fn matches(&self, path: &VirtualPath) -> bool {
         let target = path.search_base().unwrap_or(path);
         match self {
-            // identity の組み立ては各ホルダーの `endpoint_profile` に委ねる（#1329）。
-            // ここで規則を書き写すと、S3 のようにアクセスキー ID まで含む identity でずれる。
+            // The assembly of identity is left to each holder's `endpoint_profile` (#1329).
+            // Copying the rule here would drift for an identity like S3's, which includes even
+            // the access key ID.
             Self::Endpoints(gone) => connect_flow::endpoint_profile_of(target)
                 .is_some_and(|open| gone.iter().any(|g| opened_on(g, &open))),
-            // クラウドは `VirtualPath` 側の純粋判別子で引く（#777）。OneDrive の
-            // Personal / Business は URL で分かれるため、ここも自動で分かれる。
+            // The cloud is looked up by the pure discriminator on the `VirtualPath` side (#777).
+            // OneDrive's Personal / Business are separated by URL, so this separates
+            // automatically too.
             Self::CloudService(service) => target.service_type() == Some(*service),
-            // 書庫の中も、書庫ファイルがそのドライブ上にあれば対象（多段ネストは外側まで辿る）。
+            // Inside an archive too, it is a target if the archive file is on that drive (a
+            // multi-level nest is followed to the outermost).
             Self::UnmountedDrive { letter, .. } => {
                 outermost_physical(target).and_then(drive_letter_of_path) == Some(*letter)
             }
         }
     }
 
-    /// 対象だったタブの退避先。
+    /// The set-aside destination of a tab that was a target.
     ///
-    /// 解除したドライブ（#1414）は、ドライブ上のパスを実体のフォルダーへ読み替えた**同じ場所**。
-    /// 書庫の中はその書庫ファイルを読み替える。読み替えられない形（検索結果）はホームへ倒す
-    /// ——検索の基底を差し替えても、走査済みの結果は旧パスのまま残る。
+    /// For a released drive (#1414), it is **the same place**, with the path on the drive reread
+    /// as the real folder. Inside an archive, the archive file is reread. A form that cannot be
+    /// reread (a search result) falls to Home — even if the search's base is swapped, the
+    /// already-scanned results remain at the old path.
     fn destination(&self, path: &VirtualPath) -> VirtualPath {
         match self {
             Self::UnmountedDrive { letter, target } => rebase_onto_target(path, *letter, target)
@@ -83,14 +95,16 @@ impl FsInvalidation {
     }
 }
 
-/// 開いている場所 `open` が、手放した／接続し直したエンドポイント `gone` のものか。
+/// Whether the open place `open` belongs to the released / reconnected endpoint `gone`.
 ///
-/// 基本は identity の一致（[`ConnectionProfile::same_endpoint`]）。例外は**アカウントを省いた
-/// パス**——アクセスキー ID を省いた S3（`s3://host/bucket`、#2877）、ユーザーを省いた Seafile
-/// （`seafile://host/…`）、ログイン名を省いた MEGA（`mega:///…`、#2885）——で、ホルダーはそれを
-/// 「そのエンドポイントに登録が 1 つなら、それ」と読む（各 `resolve`）。ここで identity だけを
-/// 比べるとアカウントの有無で一致せず、そのタブだけが退避からも付け替えからも漏れる。登録が
-/// 複数あってどれか決まらない場所も、解決できない場所なので巻き込んでよい。
+/// The basis is a match of identity ([`ConnectionProfile::same_endpoint`]). The exception is a
+/// **path that omits the account** — S3 omitting the access key ID (`s3://host/bucket`, #2877),
+/// Seafile omitting the user (`seafile://host/…`), MEGA omitting the login name (`mega:///…`,
+/// #2885) — which the holder reads as "if the endpoint has exactly one registration, that one"
+/// (each `resolve`). If only identity were compared here, it would not match depending on whether
+/// the account is present, and that tab alone would slip out of both the set-aside and the
+/// rebinding. A place where there are several registrations and which one cannot be decided is
+/// also a place that cannot be resolved, so it may be swept in.
 fn opened_on(gone: &ConnectionProfile, open: &ConnectionProfile) -> bool {
     use crate::infrastructure::{mega_filesystem, s3_filesystem, seafile_filesystem};
     if gone.same_endpoint(open) {
@@ -111,12 +125,13 @@ fn opened_on(gone: &ConnectionProfile, open: &ConnectionProfile) -> bool {
         && gone.port == open.port
 }
 
-/// `path` が接続し直したエンドポイントの場所なら、ユーザーをその登録のユーザーへ書き換えた形を
-/// 返す（#2886）。書き換えるものが無ければ `None`。
+/// If `path` is a place of a reconnected endpoint, returns the form with the user rewritten to
+/// that registration's user (#2886). `None` if there is nothing to rewrite.
 ///
-/// 同一性は [`ConnectionProfile::same_endpoint`]（ユーザーを含まない）で照合する。ユーザーを
-/// 書き換えられるのは identity にユーザーを含まない SFTP / FTP / WebDAV だけで、その判断は
-/// [`VirtualPath::with_connection_user`] が持つ。検索結果は基底で照合し、基底を書き換える。
+/// Identity is checked with [`ConnectionProfile::same_endpoint`] (which does not include the
+/// user). The user can be rewritten only for SFTP / FTP / WebDAV, whose identity does not include
+/// the user, and that decision lives in [`VirtualPath::with_connection_user`]. A search result is
+/// checked by its base, and the base is rewritten.
 fn with_reconnected_user(
     path: &VirtualPath,
     reconnected: &[ConnectionProfile],
@@ -126,13 +141,14 @@ fn with_reconnected_user(
     path.with_connection_user(now.username.as_deref().unwrap_or(""))
 }
 
-/// 場所ごとの設定のキー（canonical URL）を、[`with_reconnected_user`] で書き換えた URL にする
-/// （#2886）。書き換えるものが無ければ `None`。
+/// Turns the key of a per-location setting (a canonical URL) into the URL rewritten by
+/// [`with_reconnected_user`] (#2886). `None` if there is nothing to rewrite.
 ///
-/// 解析（`VirtualPath::from_string`）は接続し直したスキームの URL と、検索結果（`search://`）の
-/// URL だけに絞る。設定は全フォルダー分あり、無関係なキーまで解析し直す理由が無い。検索結果は
-/// 基底がその接続ならタブの装飾を持ちうる（キーは `search://` で始まり、基底のスキームは
-/// 先頭に現れない）ので、解析して基底で判定する。
+/// Parsing (`VirtualPath::from_string`) is limited to URLs of the reconnected scheme and URLs of
+/// search results (`search://`). Settings exist for all folders, and there is no reason to
+/// re-parse unrelated keys. A search result can carry a tab decoration if its base is that
+/// connection (the key begins with `search://`, and the base's scheme does not appear at the
+/// start), so it is parsed and judged by its base.
 fn reconnected_location_key(key: &str, reconnected: &[ConnectionProfile]) -> Option<String> {
     let scheme = key.split_once("://")?.0;
     if scheme != "search" && !reconnected.iter().any(|r| r.scheme == scheme) {
@@ -141,7 +157,8 @@ fn reconnected_location_key(key: &str, reconnected: &[ConnectionProfile]) -> Opt
     with_reconnected_user(&VirtualPath::from_string(key), reconnected).map(|p| p.to_canonical_url())
 }
 
-/// 書庫を外側まで辿った、いちばん外の物理パス。物理パスでも書庫でもなければ `None`。
+/// The outermost physical path, following archives out to the outside. `None` if it is neither a
+/// physical path nor an archive.
 fn outermost_physical(path: &VirtualPath) -> Option<&Path> {
     match path {
         VirtualPath::Physical(p) => Some(p),
@@ -150,15 +167,17 @@ fn outermost_physical(path: &VirtualPath) -> Option<&Path> {
     }
 }
 
-/// `letter:` 上のパスを `target` 配下へ読み替える（#1414）。書庫の中は書庫ファイルの場所を
-/// 読み替えて内部パスはそのまま。`letter:` 上でない・読み替えられない形は `None`。
+/// Rereads a path on `letter:` as under `target` (#1414). Inside an archive, the location of the
+/// archive file is reread and the internal path is left as it is. `None` for a form that is not
+/// on `letter:` or cannot be reread.
 fn rebase_onto_target(path: &VirtualPath, letter: char, target: &Path) -> Option<VirtualPath> {
     match path {
         VirtualPath::Physical(p) => {
             if drive_letter_of_path(p) != Some(letter) {
                 return None;
             }
-            // `E:\a\b` → `target\a\b`。ドライブ直下（`E:\`）なら実体そのもの。
+            // `E:\a\b` → `target\a\b`. Directly under the drive (`E:\`) it is the real folder
+            // itself.
             let mut rebased = target.to_path_buf();
             rebased.extend(
                 p.components()
@@ -180,31 +199,37 @@ fn rebase_onto_target(path: &VirtualPath, letter: char, target: &Path) -> Option
 pub struct FsInvalidationController;
 
 impl FsInvalidationController {
-    /// 無効化されたファイルシステムを開いている**全タブ**を退避させる（行き先は
-    /// [`FsInvalidation::destination`]。解除したドライブ以外はホーム）。
+    /// Sets aside **all tabs** that have the invalidated file system open (the destination is
+    /// [`FsInvalidation::destination`]; Home except for a released drive).
     ///
-    /// アクティブタブは通常のナビゲーション（列挙あり）、背面タブは列挙せずに現在地だけを
-    /// 据え直す（[`Navigator::relocate_without_listing`]）。背面タブは表示されていないので
-    /// 列挙しても捨てるだけで、切り替えたときに `refresh_pane` が改めて列挙する。
+    /// The active tab goes through an ordinary navigation (with a listing), while a background tab
+    /// only has its current location reset without listing
+    /// ([`Navigator::relocate_without_listing`]). A background tab is not displayed, so listing it
+    /// would only throw the result away, and `refresh_pane` lists it again when it is switched to.
     ///
-    /// ペインごとに背面タブを先に処理してからアクティブタブを動かす。逆にすると、
-    /// アクティブタブのナビゲーション（非同期の列挙投入）を挟んでから背面タブを触ることになり、
-    /// 「どのタブがアクティブか」を前提にした状態同期（ホームビューの出し入れ・監視の張り替え）と
-    /// 交差する。
+    /// For each pane, the background tabs are processed first and then the active tab is moved. If
+    /// reversed, the background tabs would be touched after the active tab's navigation
+    /// (submitting an asynchronous listing) had intervened, which would intersect with the state
+    /// synchronization that presupposes "which tab is active" (showing/hiding the Home view and
+    /// re-attaching the watch).
     ///
-    /// **現在地は別の場所で、無効化した対象へ移動中のタブ**も（要求先 `in_flight_listing_path`
-    /// で拾い）列挙を捨てて移動を取り消し、**種別を問わず移動元に留める**（#2889）。移動元は
-    /// まだ有効な場所なので退避はしない。解除したドライブ（#1414）でも移動先を実体のパスへ
-    /// 読み替えて続けはしない——留めるだけで、手放した場所に着地する穴は塞がる。
+    /// **A tab whose current location is another place and that is moving into the invalidated
+    /// target** is also picked up (by the request destination `in_flight_listing_path`), its
+    /// listing is discarded and the move canceled, and it is **kept at the move origin regardless
+    /// of kind** (#2889). The move origin is still a valid place, so it is not set aside. Even for
+    /// a released drive (#1414), the destination is not reread as the real path and continued —
+    /// merely keeping it closes the hole of landing in a released place.
     ///
-    /// 実害が確かめられているのは接続（切断・削除）で、その列挙は手放した FS で走っており、
-    /// `retire` は貸出中のセッションを奪わないので完走しうる——後着の完了が retire 済みの FS を
-    /// 現在の FS に据える。接続管理ダイアログはモーダルだが、ダイアログを開く前に始まった大きな
-    /// フォルダーの列挙は閉じた後まで走る（SFTP の 6 万件で実測）。
+    /// The real harm has been confirmed for connections (disconnect/delete): their listing runs on
+    /// the released FS, and `retire` does not take away a session on loan, so it can run to
+    /// completion — the late-arriving completion sets the retired FS as the current FS. The
+    /// connection management dialog is modal, but the listing of a large folder that started
+    /// before the dialog was opened keeps running until after it is closed (measured with 60,000
+    /// items on SFTP).
     ///
-    /// 取り消したタブがアクティブなら現在地を列挙し直す。現在地が検索結果（`search://`）なら
-    /// 検索の走査をやり直すことになる（「読み込み中」を出したまま列挙を失っており、残った
-    /// モデルを据え直す経路は無い）。
+    /// If the canceled tab is active, its current location is listed again. If the current
+    /// location is a search result (`search://`), the search scan is redone (it lost its listing
+    /// while still showing "Loading", and there is no route to reset the remaining model).
     ///
     /// [`Navigator::relocate_without_listing`]:
     ///     crate::application::navigator::Navigator::relocate_without_listing
@@ -218,9 +243,11 @@ impl FsInvalidationController {
                 .filter(|(_, tab)| invalidation.matches(tab.navigator.get_current_path()))
                 .map(|(index, _)| index)
                 .collect();
-            // 別の場所からこの対象へ移動中のタブ。後着の完了が `commit_navigation` で手放した
-            // 場所と FS を据える（接続なら retire 済みで、以後の操作はすべて `FileSystemRetired`）。
-            // 移動は取り消して現在地に留める——移動元はまだ有効な場所。
+            // A tab moving into this target from another place. A late-arriving completion would
+            // set the released place and FS in `commit_navigation` (for a connection it is already
+            // retired, and every later operation becomes `FileSystemRetired`). The move is
+            // canceled and it is kept at the current location — the move origin is still a valid
+            // place.
             let moving_in = Self::tabs_moving_into(state, pane_index, invalidation, &hits);
             for &tab_index in &moving_in {
                 log::info!(
@@ -259,22 +286,24 @@ impl FsInvalidationController {
                     state, window, pane_index, dest, None,
                 );
             } else if moving_in.contains(&active_index) {
-                // 「読み込み中」を出したまま列挙を失ったので、留まった現在地を列挙し直す。
-                // 背面タブは切り替えたときに `refresh_pane` が列挙する。
+                // It lost its listing while still showing "Loading", so the current location it
+                // stayed at is listed again. A background tab is listed by `refresh_pane` when
+                // switched to.
                 NavigationController::navigate_refresh(state, pane_index, None);
             }
         }
     }
 
-    /// ログアウトしたサービスを開いているタブを退避させる（[`invalidate`](Self::invalidate) の
-    /// クラウド向け入口）。
+    /// Sets aside the tabs that have the logged-out service open (the cloud-facing entrance of
+    /// [`invalidate`](Self::invalidate)).
     ///
-    /// `SharePoint` は **OneDrive for Business ぶんもまとめて掃く**。1 つの認証で両方が開ける
-    /// ため、ログアウトは 2 種別を同時に落とす（クラウド FS ハンドルのクリアも同じ畳み方を
-    /// している）。開かれている「場所」としては別物なので判定は種別ごとに走らせる。
+    /// `SharePoint` **sweeps OneDrive for Business together with it**. One authentication opens
+    /// both, so a logout drops two kinds at once (clearing the cloud FS handles merges them in the
+    /// same way). They are separate things as opened "places", so the judgment is run per kind.
     ///
-    /// 畳み込みをここ 1 か所に置くのは、ログアウトの経路がメニューと設定変更の 2 つあるため。
-    /// 呼び出し側それぞれで畳むと、片方だけ OneDrive を掃き忘れる形で食い違う。
+    /// The merge is put in this one place because there are two logout routes, the menu and a
+    /// settings change. If each caller merged on its own, they would drift apart in the form of
+    /// one forgetting to sweep OneDrive.
     pub fn invalidate_logged_out(state: &mut WindowState, window: HWND, service: ServiceType) {
         Self::invalidate(state, window, &FsInvalidation::CloudService(service));
         if service == ServiceType::SharePoint {
@@ -286,12 +315,14 @@ impl FsInvalidationController {
         }
     }
 
-    /// 背面タブ 1 枚を `dest` へ据え直す（列挙はしない）。
+    /// Resets one background tab to `dest` (without listing).
     ///
-    /// **退避の後始末はここ 1 か所**。行き先が違うだけの掃き出し（書庫のエンコーディング指定
-    /// による書庫ルートへの据え直し、#1502）も同じ入口を通す——下の「進行中の列挙を捨てる」は
-    /// 抜けると後着完了が現在地を巻き戻す種類の穴（#1593 レビュー P1）で、写すと必ずどちらかで
-    /// 落ちる。`reason` はログにだけ出る退避の理由。
+    /// **The cleanup of the set-aside lives in this one place.** A sweep that differs only in its
+    /// destination (resetting to the archive root by an archive encoding specification, #1502)
+    /// also goes through the same entrance — the "discard the in-progress listing" below is the
+    /// kind of hole that, if omitted, lets a late-arriving completion roll the current location
+    /// back (#1593 review P1), and copying it always breaks in one place or the other. `reason` is
+    /// the reason for the set-aside, shown only in the log.
     pub(in crate::presentation::windows::window_state) fn relocate_background_tab(
         state: &mut WindowState,
         pane_index: usize,
@@ -310,7 +341,8 @@ impl FsInvalidationController {
             dest.to_string_lossy()
         );
         tab.navigator.relocate_without_listing(dest);
-        // 進行中の列挙は据え直した直後に捨てる（理由は `discard_listing_on_old_fs`）。
+        // The in-progress listing is discarded right after the reset (the reason is in
+        // `discard_listing_on_old_fs`).
         Self::discard_listing_on_old_fs(state, pane_index, tab_index);
 
         let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) else {
@@ -319,52 +351,64 @@ impl FsInvalidationController {
         let Some(tab) = pane.tabs.get_mut(tab_index) else {
             return;
         };
-        // 積んである復帰・追従ヒントは退避前の場所のもの。残すと、切り替えたあとのホームの
-        // 列挙がそれを拾って無関係な項目を選んだり、その場編集を始めたりする（#884 / #1049）。
+        // The queued restore/follow hints belong to the place before the set-aside. If left, the
+        // Home listing after switching would pick them up and select an unrelated item or start
+        // an in-place edit (#884 / #1049).
         tab.select_after_op = None;
         tab.pending_selection = None;
         tab.pending_inline_rename = None;
-        // 見出しは列挙完了時に更新されるが、背面タブは列挙しないのでここで作り直す。
+        // The label is updated when a listing completes, but a background tab is not listed, so it
+        // is rebuilt here.
         pane.refresh_tab_label(tab_index);
     }
 
-    /// 同じエンドポイントへ接続し直した（#2877）接続を開いている**全タブ**を、同じ場所のまま
-    /// 新しいインスタンスへ付け替える。
+    /// Rebinds **all tabs** that have a connection open that was reconnected to the same endpoint
+    /// (#2877) to the new instance, keeping the same place.
     ///
-    /// ホルダーは再登録で旧インスタンスを retire する（掴んだままの `Arc` からの操作は
-    /// `FileSystemRetired` になる）。接続し直しただけで場所は消えていないので、切断・削除の
-    /// [`invalidate`](Self::invalidate) のようにホームへ退避させず、引き直した FS を掴ませる。
-    /// 掴んでいる FS が既に現行のインスタンスなら（再登録で置き換えが起きなかった）何もしない。
+    /// The holder retires the old instance on re-registration (an operation from an `Arc` still
+    /// held becomes `FileSystemRetired`). The place has not vanished just because it was
+    /// reconnected, so unlike the disconnect/delete [`invalidate`](Self::invalidate), the tabs are
+    /// not set aside to Home and are made to hold the re-fetched FS instead. If the FS being held
+    /// is already the current instance (no replacement happened on the re-registration), nothing
+    /// is done.
     ///
-    /// 背面タブは付け替えて進行中の列挙を捨てるだけ（切り替えたときに `refresh_pane` が
-    /// 新しい FS で列挙する）。アクティブタブは付け替えたうえで再列挙する。どちらも進行中の
-    /// 列挙を先に捨てる——旧 FS で始まった列挙の完了が後から届くと `commit_navigation` が
-    /// `current_fs` を旧インスタンスへ戻す（#1593 レビュー P1 と同型）。アクティブタブでも
-    /// 捨てるのは、`navigate_refresh` が進行中の列挙があると投入をスキップするため。
+    /// A background tab is only rebound and has its in-progress listing discarded (`refresh_pane`
+    /// lists it with the new FS when it is switched to). The active tab is rebound and then listed
+    /// again. In both, the in-progress listing is discarded first — if the completion of a listing
+    /// that started on the old FS arrives later, `commit_navigation` puts `current_fs` back to the
+    /// old instance (the same type as #1593 review P1). The reason it is discarded even for the
+    /// active tab is that `navigate_refresh` skips submission when a listing is in progress.
     ///
-    /// - **検索結果（`search://`）のタブは常に付け替わる。** 基底で判定して対象になり、検索 FS は
-    ///   解決のたびに作り直される（同一性の比較が成り立たない）。旧い検索 FS は retire 済みの
-    ///   基底を握っているので付け替え自体は要る。アクティブなら検索をやり直すため、**同じ接続に
-    ///   対して 2 回呼ばない**（接続管理の「新規」は呼び出し側の `navigate_after_connect` だけが
-    ///   呼ぶ）。
-    /// - 現在地がこの接続のタブで別の場所への移動が走っていた場合、その移動は取り消されて現在地の
-    ///   再列挙になる。逆に**現在地は別の場所でこの接続へ移動中のタブ**も（要求先
-    ///   `in_flight_listing_path` で拾い）列挙を捨てて移動を取り消す——その列挙は旧インスタンスで
-    ///   走っており、後着の完了が retire 済みの FS を現在の FS に据える。接続ダイアログはモーダル
-    ///   なので、どちらも起こるのはダイアログを開く前に始まった移動が閉じるまで終わらなかったときだけ。
-    /// - **ユーザーを変えて接続し直した場合**（SFTP / FTP / WebDAV。#2886）は、全タブの現在地・
-    ///   履歴と閉じたタブの記録のうち、この接続の場所のユーザーを新しいユーザーへ書き換える
-    ///   （[`follow_reconnected_user`](Self::follow_reconnected_user)）。付け替えだけでは実体が新しい
-    ///   資格情報で動くのにアドレス欄・見出し・「戻る」が旧ユーザーを出し続ける。
+    /// - **A tab of a search result (`search://`) is always rebound.** It becomes a target by being
+    ///   judged by its base, and the search FS is rebuilt on every resolution (a comparison of
+    ///   identity does not hold). The old search FS holds a retired base, so the rebinding itself
+    ///   is needed. If it is active, the search is redone, so **do not call it twice for the same
+    ///   connection** (the connection management's "New" is called only by the caller's
+    ///   `navigate_after_connect`).
+    /// - If a tab whose current location is this connection had a move to another place running,
+    ///   that move is canceled and becomes a re-listing of the current location. Conversely, **a
+    ///   tab whose current location is another place and that is moving into this connection** is
+    ///   also picked up (by the request destination `in_flight_listing_path`), its listing is
+    ///   discarded and the move canceled — that listing is running on the old instance, and a
+    ///   late-arriving completion would set the retired FS as the current FS. The connection
+    ///   dialog is modal, so either happens only when a move that started before the dialog was
+    ///   opened did not finish until it closed.
+    /// - **When reconnected with a changed user** (SFTP / FTP / WebDAV; #2886), among all tabs'
+    ///   current locations and histories and the closed tabs' records, the user of this
+    ///   connection's places is rewritten to the new user
+    ///   ([`follow_reconnected_user`](Self::follow_reconnected_user)). With rebinding alone, the
+    ///   real thing works with the new credentials while the address field, the labels and "Back"
+    ///   keep showing the old user.
     pub fn rebind_reconnected(state: &mut WindowState, reconnected: &[ConnectionProfile]) {
         Self::rebind_in_place(state, reconnected, None);
     }
 
-    /// [`rebind_reconnected`](Self::rebind_reconnected) の、直後に `pane_index` のアクティブタブを
-    /// 移動させる呼び出し側（`navigate_after_connect`）向け。
+    /// The variant of [`rebind_reconnected`](Self::rebind_reconnected) for the caller
+    /// (`navigate_after_connect`) that moves the active tab of `pane_index` right afterward.
     ///
-    /// そのタブは付け替えて旧い列挙を捨てるところまでで、再列挙はしない。続く移動がすぐ取り消す
-    /// ので、リモートの列挙（検索結果のタブなら全走査）を投げて捨てるだけになる。
+    /// For that tab it goes only as far as rebinding and discarding the old listing, and does not
+    /// list again. The move that follows cancels it right away, so it would only submit a remote
+    /// listing (a full scan if it is a search-result tab) and discard it.
     pub fn rebind_reconnected_before_navigation(
         state: &mut WindowState,
         reconnected: &[ConnectionProfile],
@@ -381,13 +425,15 @@ impl FsInvalidationController {
         if reconnected.is_empty() {
             return;
         }
-        // 場所ごとの設定はタブの見出し（装飾）と再列挙（ビュー設定）が読むので、タブより先に移す。
+        // The per-location settings are read by the tab labels (decoration) and the re-listing
+        // (view settings), so they are moved before the tabs.
         Self::carry_over_location_settings(state, reconnected);
         let target = FsInvalidation::Endpoints(reconnected.to_vec());
         for pane_index in 0..state.ui.pane_manager.panes.len() {
             let active_index = state.ui.pane_manager.panes[pane_index].active_tab_index();
-            // 表示上のユーザーの追従（#2886）は付け替えより先に、**全タブ**へ当てる——現在地が
-            // 別の場所のタブも、履歴にこの接続の場所を持っていれば「戻る」で旧ユーザーが出る。
+            // Following of the displayed user (#2886) is applied to **all tabs**, before the
+            // rebinding — a tab whose current location is another place also shows the old user on
+            // "Back" if its history holds a place of this connection.
             let relabeled: Vec<usize> = state.ui.pane_manager.panes[pane_index]
                 .tabs
                 .iter_mut()
@@ -413,8 +459,9 @@ impl FsInvalidationController {
                 );
                 Self::discard_listing_on_old_fs(state, pane_index, tab_index);
             }
-            // 別の場所からこの接続先へ移動中のタブ。現在地では拾えないが、列挙は旧インスタンスで
-            // 走っており、後着の完了が `commit_navigation` で retire 済みの FS を据えてしまう。
+            // A tab moving into this connection from another place. It cannot be picked up by the
+            // current location, but its listing is running on the old instance, and a late-arriving
+            // completion would set the retired FS in `commit_navigation`.
             let moving_in = Self::tabs_moving_into(state, pane_index, &target, &rebound);
             for &tab_index in &moving_in {
                 log::info!(
@@ -423,8 +470,8 @@ impl FsInvalidationController {
                 );
                 Self::discard_listing_on_old_fs(state, pane_index, tab_index);
             }
-            // 現在地のユーザーだけが変わったアクティブタブも再列挙する（アドレス欄は列挙の完了で
-            // 現在地から作り直される）。
+            // An active tab where only the current location's user changed is also listed again
+            // (the address field is rebuilt from the current location when the listing completes).
             let touched_active = rebound.contains(&active_index)
                 || moving_in.contains(&active_index)
                 || relabeled.contains(&active_index);
@@ -439,21 +486,25 @@ impl FsInvalidationController {
             .rewrite_paths(|path| with_reconnected_user(path, reconnected));
     }
 
-    /// 接続し直したエンドポイントの**場所ごとの設定**を新しいユーザーの URL へ引き継ぐ（#2886）。
+    /// Carries the **per-location settings** of the reconnected endpoint over to the new user's URL
+    /// (#2886).
     ///
-    /// 対象は `location_match_key` が束ねる 3 つ——タブの色・名前（#1437）、フォルダー別ビュー
-    /// （#478）、カーソル位置の記憶（#1405）。どれもユーザー入りの canonical URL をキーに持つので、
-    /// 現在地を書き換えた途端に開いているタブから外れる。移し先に既に値があれば上書きしない。
+    /// The targets are the three that `location_match_key` bundles — the tab color and name
+    /// (#1437), the per-folder view (#478), and the cursor position memory (#1405). All of them
+    /// key on a canonical URL that includes the user, so the moment the current location is
+    /// rewritten they come off the open tabs. A value already at the destination is not
+    /// overwritten.
     ///
-    /// **タグ（付与・ルールのスコープ）は移さない。** 場所でなくファイルに付くデータで、Undo の
-    /// 記録も同じキーを持つ（キーの変更は `tag_follow` の仕組みを通す必要がある）。
+    /// **Tags (assignments and rule scopes) are not carried.** They are data attached to files,
+    /// not places, and the Undo records also hold the same key (changing the key needs to go
+    /// through the mechanism of `tag_follow`).
     fn carry_over_location_settings(state: &WindowState, reconnected: &[ConnectionProfile]) {
         let rekey = |key: &str| reconnected_location_key(key, reconnected);
         let services = &state.services;
         if services.tab_decoration_manager.rekey(rekey) {
             super::LayoutController::persist_tab_decorations(state);
         }
-        // カーソル記憶はメモリ上の LRU で、終了時に開いているタブのぶんだけ保存される。
+        // The cursor memory is an in-memory LRU, and only the open tabs' share is saved at exit.
         services.history_manager.rekey_cursor_memory(rekey);
         if let Some(repo) = &services.config_repository {
             let mut config = repo.load();
@@ -465,11 +516,13 @@ impl FsInvalidationController {
         }
     }
 
-    /// タブの現在地と履歴の、接続し直したエンドポイントの場所を新しいユーザーへ書き換える
-    /// （#2886）。**現在地が変わったら** `true`（見出しとアドレス欄を作り直す対象）。
+    /// Rewrites the places of the reconnected endpoint in the tab's current location and history
+    /// to the new user (#2886). Returns `true` **if the current location changed** (the target for
+    /// rebuilding the label and the address field).
     ///
-    /// 検索結果の隠しファイル表示の一時オーバーライド（#835）は現在地の canonical URL を鍵に
-    /// 持つので、現在地と一緒に鍵も移す——移さないと書き換えた途端に失効して表示が戻る。
+    /// The temporary override for showing hidden files on search results (#835) keys on the
+    /// current location's canonical URL, so the key is moved together with the current location —
+    /// if it were not, it would lapse the moment of the rewrite and the display would revert.
     fn follow_reconnected_user(tab: &mut Tab, reconnected: &[ConnectionProfile]) -> bool {
         let before = tab.navigator.get_current_path().to_canonical_url();
         tab.navigator
@@ -486,8 +539,9 @@ impl FsInvalidationController {
         true
     }
 
-    /// `pane_index` のタブのうち、`excluded` 以外で進行中の列挙の要求先が `target` に当たるもの
-    /// （現在地は別の場所で、`target` へ移動中のタブ）。
+    /// Among the tabs of `pane_index`, those other than `excluded` whose in-progress listing's
+    /// request destination hits `target` (tabs whose current location is another place and that
+    /// are moving into `target`).
     fn tabs_moving_into(
         state: &WindowState,
         pane_index: usize,
@@ -504,8 +558,9 @@ impl FsInvalidationController {
             .collect()
     }
 
-    /// 進行中の列挙の要求先が `target` に当たるか（要求先は `JobId` と組で控えてあり、別ジョブの
-    /// 古い控えは見ない）。
+    /// Whether the in-progress listing's request destination hits `target` (the request
+    /// destination is noted as a pair with the `JobId`, and a stale note of another job is not
+    /// looked at).
     fn listing_heads_into(tab: &Tab, target: &FsInvalidation) -> bool {
         match (&tab.in_flight_listing, &tab.in_flight_listing_path) {
             (Some(job), Some((id, requested))) if job == id => target.matches(requested),
@@ -513,14 +568,16 @@ impl FsInvalidationController {
         }
     }
 
-    /// タブが旧 FS で走らせていた列挙と、旧 FS を握る項目を捨てる（退避 #1593 と付け替え
-    /// #2877 の共通の後始末）。
+    /// Discards the listing the tab had running on the old FS and the items that hold the old FS
+    /// (the cleanup shared by the set-aside of #1593 and the rebinding of #2877).
     ///
-    /// **進行中の列挙を捨てる。** `handle_list_dir_complete` は全ペイン × 全タブを job_id で
-    /// 探して当てるので、前に始まった列挙が後から届くと、隠れたタブでも `commit_navigation` が
-    /// 走って **`current_path` / `current_fs` を旧接続へ戻してしまう**（実行中の I/O は完走して
-    /// よい規約なので、この完了は現実に起こる）。`request_navigation` が新しい列挙を投入する
-    /// ときと同じ後始末で、ジョブ側も止める——手放した FS を読み続ける理由が無い。
+    /// **Discards the in-progress listing.** `handle_list_dir_complete` looks up all panes x all
+    /// tabs by job_id and applies it, so if a listing that started earlier arrives later,
+    /// `commit_navigation` runs even on a hidden tab and **puts `current_path` / `current_fs` back
+    /// to the old connection** (running I/O is allowed to run to completion by convention, so this
+    /// completion does happen in practice). It is the same cleanup as when `request_navigation`
+    /// submits a new listing, and the job side is stopped too — there is no reason to keep
+    /// reading a released FS.
     fn discard_listing_on_old_fs(state: &mut WindowState, pane_index: usize, tab_index: usize) {
         let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) else {
             return;
@@ -531,7 +588,8 @@ impl FsInvalidationController {
         let view_id = tab.view_id;
         let cancelled = tab.in_flight_listing.take();
         tab.streaming_listing = None;
-        // タブのスピナー（#679）を今の in-flight に合わせる（上で落としたぶんが消える）。
+        // Align the tab's spinner (#679) with the current in-flight (what was dropped above
+        // disappears).
         pane.sync_tab_loading();
 
         if let Some(job) = cancelled
@@ -540,8 +598,8 @@ impl FsInvalidationController {
             jm.request_cancel(job);
         }
 
-        // ロール項目の `entry_fs`（#1445）も旧 FS を握るので解決層からも捨てる。次の列挙が
-        // seed し直す。
+        // The role items' `entry_fs` (#1445) also holds the old FS, so it is discarded from the
+        // resolution layer too. The next listing re-seeds it.
         match state.services.job_manager.as_ref() {
             Some(jm) => state
                 .ui
@@ -566,7 +624,7 @@ mod tests {
     use crate::tests::mocks::MockFileSystem;
     use std::sync::Arc;
 
-    /// `tab_index` のタブを、`path` を `fs` で開いている状態にする。
+    /// Puts the tab `tab_index` into a state where it has `path` open with `fs`.
     fn open_tab_on(
         state: &mut WindowState,
         tab_index: usize,
@@ -578,8 +636,9 @@ mod tests {
         nav.set_current_fs_for_test(fs);
     }
 
-    /// 背面タブの退避で、そのタブのロール項目が握る `entry_fs`（#1445）も解決層から捨てる。
-    /// `roles_updater.clear` を呼ばないと、書庫 FS の `Arc` が項目に残り続けて落ちる。
+    /// When a background tab is set aside, the `entry_fs` (#1445) that the tab's role items hold is
+    /// also discarded from the resolution layer. Without calling `roles_updater.clear`, the
+    /// archive FS's `Arc` would remain in the items, and this fails.
     #[test]
     fn background_relocation_drops_role_items_holding_the_filesystem() {
         use crate::application::roles_updater::{RoleEntryFs, RoleItem};
@@ -615,7 +674,7 @@ mod tests {
         assert!(!state.ui.roles_updater.has_view(view_id));
         assert!(
             Arc::strong_count(&held) < before,
-            "項目が握っていた FS が解放されること"
+            "the FS the items held must be released"
         );
     }
 
@@ -632,11 +691,12 @@ mod tests {
             .clone()
     }
 
-    /// **背面タブが握ったままの FS をその場で手放す**（#1593 の本題）。
+    /// **A background tab lets go of the FS it was holding, on the spot** (the main point of
+    /// #1593).
     ///
-    /// 見るのはパスだけでなく `Arc` の同一性まで。パスがホームになっていても旧 FS を掴んだまま
-    /// なら、実行中ジョブや後続の操作がそれを使い続けられる——「無効化された FS が背面タブに
-    /// 残り続ける」という不具合そのものが残る。
+    /// What is checked is not only the path but down to the identity of the `Arc`. If the path has
+    /// become Home but the old FS is still held, running jobs and later operations can keep using
+    /// it — the very defect "an invalidated FS remains in a background tab" would remain.
     #[test]
     fn background_tab_on_an_invalidated_endpoint_lets_go_of_its_filesystem() {
         let mut state = create_test_state();
@@ -648,7 +708,10 @@ mod tests {
             sftp("nas.local", 22),
             released.clone(),
         );
-        assert_ne!(background, 0, "退避対象は背面タブ（アクティブは 0 のまま）");
+        assert_ne!(
+            background, 0,
+            "the set-aside target is the background tab (the active one stays 0)"
+        );
 
         FsInvalidationController::invalidate(
             &mut state,
@@ -659,24 +722,26 @@ mod tests {
         assert_eq!(
             current_path_of(&state, background),
             FsInvalidationController::home(),
-            "背面タブはホームへ退避する"
+            "the background tab is set aside to Home"
         );
         assert!(
             !Arc::ptr_eq(&current_fs_of(&state, background), &released),
-            "手放した接続の FS を掴んだままにしてはいけない"
+            "must not keep holding the FS of the released connection"
         );
     }
 
-    /// **退避の直前に始まっていた列挙の結果が、後から届いてタブを旧接続へ引き戻さない**
-    /// （PR#1601 レビュー P1）。
+    /// **The result of a listing that started just before the set-aside does not, arriving later,
+    /// pull the tab back to the old connection** (PR#1601 review P1).
     ///
-    /// `handle_list_dir_complete` は全ペイン × 全タブを job_id で探して当てるので、隠れた
-    /// タブでも `commit_navigation` が走って `current_path` / `current_fs` を結果のものへ
-    /// 戻してしまう。実行中の I/O は完走してよい規約（受け入れ条件）なので、この完了は
-    /// 現実に起こる。**退避で in-flight を落としていないと、ここが旧 FS を復活させる。**
+    /// `handle_list_dir_complete` looks up all panes x all tabs by job_id and applies it, so
+    /// `commit_navigation` runs even on a hidden tab and puts `current_path` / `current_fs` back
+    /// to the result's. Running I/O is allowed to run to completion by convention (an acceptance
+    /// criterion), so this completion does happen in practice. **If the set-aside had not dropped
+    /// the in-flight, this is where the old FS would be revived.**
     ///
-    /// 見るのは「`in_flight_listing` が None であること」ではなく**完了を実際に流し込んだ
-    /// 結果**。前者だけだと、照合が job_id 以外の条件に変わったときに素通りする。
+    /// What is checked is not "`in_flight_listing` is None" but **the result of actually feeding
+    /// in the completion**. With the former alone, it would slip through if the check changed to a
+    /// condition other than job_id.
     #[test]
     fn a_listing_that_finishes_after_the_sweep_cannot_pull_the_tab_back() {
         use crate::application::job_manager::ListDirCompletion;
@@ -686,7 +751,7 @@ mod tests {
         };
 
         let mut state = create_test_state();
-        enable_role_resolve_jobs(&mut state); // 列挙を投入するには JobManager が要る
+        enable_role_resolve_jobs(&mut state); // submitting a listing needs a JobManager
         let released: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
         let background = state.ui.pane_manager.panes[0].add_tab(sftp("nas.local", 22));
         open_tab_on(
@@ -696,15 +761,16 @@ mod tests {
             released.clone(),
         );
 
-        // 退避の直前に列挙が走っている状態を、実際にジョブを投入して作る（job_id を決め打ちすると
-        // 照合の相手が本物でなくなる）。投入はアクティブタブに対して行われるので、いったん
-        // 前面にしてから背面へ戻す。完了通知は `HWND` 越しなのでテストでは自動配送されず、
-        // in-flight は立ったまま残る。
+        // Build the state where a listing is running just before the set-aside by actually
+        // submitting a job (hardcoding the job_id would make the counterpart of the check not the
+        // real one). Submission is done against the active tab, so bring it to the front once and
+        // then return it to the background. The completion notification goes via `HWND`, so it is
+        // not delivered automatically in tests, and the in-flight stays set.
         state.ui.pane_manager.panes[0].set_active_tab_index(background);
         NavigationController::navigate_refresh(&mut state, 0, None);
         let job = state.ui.pane_manager.panes[0].tabs[background]
             .in_flight_listing
-            .expect("列挙が投入されているべき");
+            .expect("a listing should have been submitted");
         state.ui.pane_manager.panes[0].set_active_tab_index(0);
 
         FsInvalidationController::invalidate(
@@ -713,7 +779,7 @@ mod tests {
             &FsInvalidation::Endpoints(vec![sftp_profile("nas.local", 22)]),
         );
 
-        // 切断前に始まっていた列挙が、いま成功して返ってきた。
+        // The listing that started before the disconnect has now returned successfully.
         DirectoryListingController::handle_list_dir_complete(
             &mut state,
             HWND::default(),
@@ -735,15 +801,16 @@ mod tests {
         assert_eq!(
             current_path_of(&state, background),
             FsInvalidationController::home(),
-            "後着の列挙結果でタブを旧接続へ戻してはいけない"
+            "a late-arriving listing result must not return the tab to the old connection"
         );
         assert!(
             !Arc::ptr_eq(&current_fs_of(&state, background), &released),
-            "後着の列挙結果で旧 FS を掴み直してはいけない"
+            "a late-arriving listing result must not make it hold the old FS again"
         );
     }
 
-    /// 無効化と無関係なタブは触らない。全タブを走査する以上、巻き込みの有無は明示的に固定する。
+    /// Tabs unrelated to the invalidation are not touched. Since all tabs are scanned, whether
+    /// others get swept in is pinned down explicitly.
     #[test]
     fn tabs_elsewhere_are_left_alone() {
         let mut state = create_test_state();
@@ -766,18 +833,20 @@ mod tests {
         assert!(Arc::ptr_eq(&current_fs_of(&state, other), &untouched));
     }
 
-    /// 接続し直したエンドポイントの現行インスタンスを `fs` にする（ホルダーの再登録の代わり）。
+    /// Makes `fs` the current instance of the reconnected endpoint (in place of the holder's
+    /// re-registration).
     fn reconnect(state: &mut WindowState, host: &str, port: u16, fs: Arc<dyn FileSystem>) {
         state.ui.pane_manager.panes[0]
             .sftp_connections
             .inject_for_test(host, port, fs);
     }
 
-    /// **同じエンドポイントへ接続し直した背面タブは、同じ場所のまま新しいインスタンスを掴む**
-    /// （#2877）。
+    /// **A background tab reconnected to the same endpoint holds the new instance, keeping the
+    /// same place** (#2877).
     ///
-    /// 旧インスタンスはホルダーが retire 済みなので、掴んだままだと切り替えたときの列挙が
-    /// `FileSystemRetired` になる。切断と違って場所は消えていないので、ホームへは退避しない。
+    /// The old instance has already been retired by the holder, so if it were kept, the listing on
+    /// switching would become `FileSystemRetired`. Unlike a disconnect, the place has not
+    /// vanished, so it is not set aside to Home.
     #[test]
     fn background_tab_on_a_reconnected_endpoint_is_rebound_in_place() {
         let mut state = create_test_state();
@@ -797,16 +866,17 @@ mod tests {
         assert_eq!(
             current_path_of(&state, background),
             sftp("nas.local", 22),
-            "接続し直しただけなので場所は動かさない"
+            "it was merely reconnected, so the place is not moved"
         );
         assert!(
             Arc::ptr_eq(&current_fs_of(&state, background), &current),
-            "retire された旧インスタンスを掴んだままにしてはいけない"
+            "must not keep holding the retired old instance"
         );
     }
 
-    /// **付け替えの直前に旧インスタンスで始まっていた列挙が、後から届いてタブを旧インスタンスへ
-    /// 戻さない**（#2877。退避の PR#1601 レビュー P1 と同型）。完了を実際に流し込んで確かめる。
+    /// **A listing that started on the old instance just before the rebinding does not, arriving
+    /// later, return the tab to the old instance** (#2877; the same type as the set-aside's
+    /// PR#1601 review P1). It is checked by actually feeding in the completion.
     #[test]
     fn a_listing_on_the_old_instance_that_finishes_after_the_rebind_cannot_restore_it() {
         use crate::application::job_manager::ListDirCompletion;
@@ -816,7 +886,7 @@ mod tests {
         };
 
         let mut state = create_test_state();
-        enable_role_resolve_jobs(&mut state); // 列挙を投入するには JobManager が要る
+        enable_role_resolve_jobs(&mut state); // submitting a listing needs a JobManager
         let retired: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
         let background = state.ui.pane_manager.panes[0].add_tab(sftp("nas.local", 22));
         open_tab_on(
@@ -825,12 +895,13 @@ mod tests {
             sftp("nas.local", 22),
             retired.clone(),
         );
-        // 旧インスタンスで列挙が走っている状態を、実際にジョブを投入して作る。
+        // Build the state where a listing is running on the old instance by actually submitting a
+        // job.
         state.ui.pane_manager.panes[0].set_active_tab_index(background);
         NavigationController::navigate_refresh(&mut state, 0, None);
         let job = state.ui.pane_manager.panes[0].tabs[background]
             .in_flight_listing
-            .expect("列挙が投入されているべき");
+            .expect("a listing should have been submitted");
         state.ui.pane_manager.panes[0].set_active_tab_index(0);
         let current: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
         reconnect(&mut state, "nas.local", 22, current.clone());
@@ -857,13 +928,14 @@ mod tests {
 
         assert!(
             Arc::ptr_eq(&current_fs_of(&state, background), &current),
-            "後着の列挙結果で旧インスタンスを掴み直してはいけない"
+            "a late-arriving listing result must not make it hold the old instance again"
         );
     }
 
-    /// **別の場所からこの接続先へ移動中のタブも、旧インスタンスの列挙を捨てる**（#2877 PR
-    /// レビュー P2）。現在地はまだ移動元なので現在地だけで絞ると漏れ、後着の完了が
-    /// `commit_navigation` で retire 済みの FS を現在の FS に据えてしまう。
+    /// **A tab moving into this connection from another place also discards the listing on the
+    /// old instance** (#2877 PR review P2). The current location is still the move origin, so
+    /// narrowing by the current location alone would miss it, and a late-arriving completion would
+    /// set the retired FS as the current FS in `commit_navigation`.
     #[test]
     fn a_tab_moving_into_a_reconnected_endpoint_drops_the_listing_on_the_old_instance() {
         use crate::application::job_manager::{JobId, ListDirCompletion};
@@ -875,7 +947,8 @@ mod tests {
         let local_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
         let background = state.ui.pane_manager.panes[0].add_tab(local.clone());
         open_tab_on(&mut state, background, local.clone(), local_fs.clone());
-        // 旧インスタンスで SFTP への移動の列挙が走っている（要求先は JobId と組で控える）。
+        // A listing for a move to SFTP is running on the old instance (the request destination is
+        // noted as a pair with the JobId).
         let job = JobId::from_raw(4242);
         let tab = &mut state.ui.pane_manager.panes[0].tabs[background];
         tab.in_flight_listing = Some(job);
@@ -892,7 +965,7 @@ mod tests {
 
         assert_eq!(
             state.ui.pane_manager.panes[0].tabs[background].in_flight_listing, None,
-            "移動中の列挙は旧インスタンスで走っているので捨てる"
+            "the listing of the move in progress is running on the old instance, so it is discarded"
         );
         DirectoryListingController::handle_list_dir_complete(
             &mut state,
@@ -911,29 +984,34 @@ mod tests {
                 }),
             },
         );
-        assert_eq!(current_path_of(&state, background), local, "移動は取り消す");
+        assert_eq!(
+            current_path_of(&state, background),
+            local,
+            "the move is canceled"
+        );
         assert!(
             Arc::ptr_eq(&current_fs_of(&state, background), &local_fs),
-            "後着の列挙結果で retire 済みの FS を掴んではいけない"
+            "a late-arriving listing result must not make it hold the retired FS"
         );
     }
 
-    /// **アクティブタブは付け替えたうえで再列挙する。旧インスタンスで走っていた列挙は新しい
-    /// 列挙に置き換わる**（#2877）。`navigate_refresh` は進行中の列挙があると投入をスキップ
-    /// するので、旧い列挙を残したままだと再列挙されず、その完了が旧インスタンスを戻す。
+    /// **The active tab is rebound and then listed again. The listing that was running on the old
+    /// instance is replaced by a new listing** (#2877). `navigate_refresh` skips submission when a
+    /// listing is in progress, so if the old listing were left, it would not be listed again and
+    /// its completion would put the old instance back.
     #[test]
     fn active_tab_on_a_reconnected_endpoint_relists_on_the_new_instance() {
         use crate::presentation::windows::window_state::NavigationController;
 
         let mut state = create_test_state();
-        enable_role_resolve_jobs(&mut state); // 列挙を投入するには JobManager が要る
+        enable_role_resolve_jobs(&mut state); // submitting a listing needs a JobManager
         let retired: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
         open_tab_on(&mut state, 0, sftp("nas.local", 22), retired);
         NavigationController::navigate_refresh(&mut state, 0, None);
         let old_job = state.ui.pane_manager.panes[0]
             .active_tab()
             .in_flight_listing
-            .expect("旧インスタンスで列挙が投入されているべき");
+            .expect("a listing should have been submitted on the old instance");
         let current: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
         reconnect(&mut state, "nas.local", 22, current.clone());
 
@@ -944,14 +1022,18 @@ mod tests {
         assert_eq!(tab.navigator.get_current_path(), &sftp("nas.local", 22));
         let new_job = tab
             .in_flight_listing
-            .expect("新しいインスタンスで再列挙が投入されるべき");
-        assert_ne!(new_job, old_job, "旧インスタンスの列挙を残してはいけない");
+            .expect("a re-listing should have been submitted on the new instance");
+        assert_ne!(
+            new_job, old_job,
+            "the listing on the old instance must not be left"
+        );
     }
 
-    /// **接続を基底にした検索結果の背面タブも付け替わり、列挙（検索の走査）は投入しない**
-    /// （#2877）。旧い検索 FS は retire 済みの基底を握っているので掴んだままにできない。一方で
-    /// 背面タブの走査は切り替えたときの `refresh_pane` に任せる——ここで走らせると、表示して
-    /// いない検索のためにリモートを全走査する。
+    /// **A background tab of a search result rooted at a connection is also rebound, and no
+    /// listing (search scan) is submitted** (#2877). The old search FS holds a retired base, so it
+    /// cannot be kept. On the other hand, the scan of a background tab is left to `refresh_pane`
+    /// on switching — running it here would fully scan the remote for a search that is not
+    /// displayed.
     #[test]
     fn background_search_tab_rooted_at_a_reconnected_endpoint_is_rebound_without_listing() {
         use crate::domain::virtual_path::SearchQuery;
@@ -977,19 +1059,20 @@ mod tests {
         assert_eq!(current_path_of(&state, background), search);
         assert!(
             !Arc::ptr_eq(&current_fs_of(&state, background), &retired),
-            "retire された基底を握る旧い検索 FS を掴んだままにしてはいけない"
+            "must not keep holding the old search FS that holds the retired base"
         );
         assert!(
             state.ui.pane_manager.panes[0].tabs[background]
                 .in_flight_listing
                 .is_none(),
-            "背面の検索タブで走査を投入しない"
+            "no scan is submitted for a background search tab"
         );
     }
 
-    /// **アクセスキー ID を省いた S3 のパスも、その host:port の登録の対象になる**（#2877）。
-    /// ホルダーはそのパスを「登録が 1 つならそれ」と読むので、identity だけで比べると退避からも
-    /// 付け替えからも漏れ、retire された FS を掴み続ける。別の host・別スキーム（http）は巻き込まない。
+    /// **An S3 path that omits the access key ID is also a target of the registration for its
+    /// host:port** (#2877). The holder reads that path as "if there is one registration, that
+    /// one", so comparing by identity alone would miss it in both the set-aside and the rebinding
+    /// and keep holding the retired FS. Another host and another scheme (http) are not swept in.
     #[test]
     fn an_s3_path_without_the_access_key_matches_the_registration_on_its_endpoint() {
         let s3 = |host: &str, user: &str, secure: bool| VirtualPath::S3 {
@@ -1010,8 +1093,9 @@ mod tests {
         assert!(!registered.matches(&s3("s3.local", "", false)));
     }
 
-    /// **ユーザーを省いた Seafile・ログイン名を省いた MEGA のパスも、そのエンドポイントの登録の
-    /// 対象になる**（#2885。S3 と同じ理由）。別のアカウント・別の host・別スキームは巻き込まない。
+    /// **A Seafile path that omits the user and a MEGA path that omits the login name are also
+    /// targets of the registration for their endpoint** (#2885; the same reason as S3). Another
+    /// account, another host and another scheme are not swept in.
     #[test]
     fn seafile_and_mega_paths_without_the_account_match_the_registration_on_their_endpoint() {
         use crate::infrastructure::{mega_filesystem, seafile_filesystem};
@@ -1045,9 +1129,10 @@ mod tests {
         assert!(!registered.matches(&mega("b@example.com")));
     }
 
-    /// **これから移動させるペインのアクティブタブは、付け替えても再列挙しない**（#2877）。
-    /// `navigate_after_connect` は直後に移動を投入するので、ここで列挙を投げても取り消されるだけ
-    /// （検索結果のタブならリモートの全走査を始めて捨てる）。付け替え自体は行う。
+    /// **The active tab of the pane about to be moved is not listed again even when rebound**
+    /// (#2877). `navigate_after_connect` submits a move right afterward, so submitting a listing
+    /// here would only be canceled (for a search-result tab it would start a full remote scan and
+    /// throw it away). The rebinding itself is done.
     #[test]
     fn the_tab_about_to_navigate_is_rebound_without_relisting() {
         let mut state = create_test_state();
@@ -1067,12 +1152,13 @@ mod tests {
         assert!(Arc::ptr_eq(&tab.navigator.get_current_fs(), &current));
         assert!(
             tab.in_flight_listing.is_none(),
-            "続く移動に任せ、再列挙は投入しない"
+            "it is left to the move that follows, and no re-listing is submitted"
         );
     }
 
-    /// 付け替えは接続し直したエンドポイントのタブだけ。別のエンドポイントのタブと、既に現行の
-    /// インスタンスを掴んでいるタブ（置き換えが起きなかった）は、進行中の列挙ごと触らない。
+    /// The rebinding applies only to tabs of the reconnected endpoint. Tabs of another endpoint
+    /// and tabs already holding the current instance (no replacement happened) are not touched,
+    /// in-progress listing included.
     #[test]
     fn rebinding_leaves_other_endpoints_and_current_instances_alone() {
         let mut state = create_test_state();
@@ -1103,16 +1189,16 @@ mod tests {
         assert_eq!(
             state.ui.pane_manager.panes[0].tabs[up_to_date].in_flight_listing,
             Some(listing),
-            "置き換えが起きていないタブの列挙は捨てない"
+            "the listing of a tab where no replacement happened is not discarded"
         );
     }
 
-    /// アクティブタブは通常のナビゲーションで退避する（＝列挙を伴う）。確定は列挙完了時なので、
-    /// ここで観測できるのは「移動が投入されたこと」まで。
+    /// The active tab is set aside by an ordinary navigation (i.e. with a listing). The commit is
+    /// at listing completion, so what can be observed here is only up to "the move was submitted".
     #[test]
     fn active_tab_on_an_invalidated_endpoint_navigates_away() {
         let mut state = create_test_state();
-        enable_role_resolve_jobs(&mut state); // 列挙を投入するには JobManager が要る
+        enable_role_resolve_jobs(&mut state); // submitting a listing needs a JobManager
         let released: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
         open_tab_on(&mut state, 0, sftp("nas.local", 22), released);
 
@@ -1127,11 +1213,12 @@ mod tests {
                 .active_tab()
                 .in_flight_listing
                 .is_some(),
-            "アクティブタブは移動（＝ホームの列挙）が投入されるべき"
+            "a move (= the Home listing) should have been submitted for the active tab"
         );
     }
 
-    /// `tab_index` のタブに、`requested` への移動の列挙が `job` で走っている状態を作る。
+    /// Builds the state where, on the tab `tab_index`, the listing for a move to `requested` is
+    /// running as `job`.
     fn start_moving_into(
         state: &mut WindowState,
         tab_index: usize,
@@ -1143,7 +1230,7 @@ mod tests {
         tab.in_flight_listing_path = Some((job, requested));
     }
 
-    /// `job` の列挙が `path` を `fs` で読み終えた完了を流し込む。
+    /// Feeds in the completion of `job`'s listing having finished reading `path` with `fs`.
     fn complete_listing(
         state: &mut WindowState,
         job: crate::application::job_manager::JobId,
@@ -1173,9 +1260,11 @@ mod tests {
         );
     }
 
-    /// **別の場所から切断した接続先へ移動中の背面タブは、列挙を捨てて移動元に留まる**（#2889）。
-    /// 現在地だけで絞ると漏れ、`retire` が奪わない貸出中セッションで完走した列挙の後着完了が
-    /// `commit_navigation` で retire 済みの FS を現在の FS に据える（SFTP の実機で再現）。
+    /// **A background tab moving from another place into the disconnected destination discards the
+    /// listing and stays at the move origin** (#2889). Narrowing by the current location alone
+    /// would miss it, and the late-arriving completion of a listing that ran to completion on a
+    /// session on loan, which `retire` does not take away, sets the retired FS as the current FS
+    /// in `commit_navigation` (reproduced on a real SFTP machine).
     #[test]
     fn a_background_tab_moving_into_an_invalidated_endpoint_stays_where_it_is() {
         use crate::application::job_manager::JobId;
@@ -1196,29 +1285,30 @@ mod tests {
 
         assert_eq!(
             state.ui.pane_manager.panes[0].tabs[background].in_flight_listing, None,
-            "移動中の列挙は手放した FS で走っているので捨てる"
+            "the listing of the move in progress is running on the released FS, so it is discarded"
         );
         let retired: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
         complete_listing(&mut state, job, sftp("nas.local", 22), retired);
         assert_eq!(
             current_path_of(&state, background),
             local,
-            "移動は取り消し、移動元に留まる（ホームへは退避しない）"
+            "the move is canceled and it stays at the move origin (it is not set aside to Home)"
         );
         assert!(
             Arc::ptr_eq(&current_fs_of(&state, background), &local_fs),
-            "後着の列挙結果で retire 済みの FS を掴んではいけない"
+            "a late-arriving listing result must not make it hold the retired FS"
         );
     }
 
-    /// **アクティブタブも移動を取り消し、留まった現在地を列挙し直す**（#2889）。移動の列挙を
-    /// 捨てただけでは「読み込み中」が出たまま何も来ない。
+    /// **The active tab also cancels the move and lists the current location it stayed at again**
+    /// (#2889). Merely discarding the move's listing would leave "Loading" displayed with nothing
+    /// coming.
     #[test]
     fn an_active_tab_moving_into_an_invalidated_endpoint_relists_where_it_is() {
         use crate::application::job_manager::JobId;
 
         let mut state = create_test_state();
-        enable_role_resolve_jobs(&mut state); // 再列挙を投入するには JobManager が要る
+        enable_role_resolve_jobs(&mut state); // submitting a re-listing needs a JobManager
         let local = VirtualPath::from_string("C:\\work");
         let local_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
         open_tab_on(&mut state, 0, local.clone(), local_fs.clone());
@@ -1234,12 +1324,12 @@ mod tests {
         let tab = state.ui.pane_manager.panes[0].active_tab();
         let new_job = tab
             .in_flight_listing
-            .expect("留まった現在地の再列挙が投入されるべき");
-        assert_ne!(new_job, old_job, "移動の列挙を残してはいけない");
+            .expect("a re-listing of the current location it stayed at should have been submitted");
+        assert_ne!(new_job, old_job, "the move's listing must not be left");
         assert_eq!(
             tab.in_flight_listing_path.as_ref().map(|(_, p)| p),
             Some(&local),
-            "再列挙するのは移動先ではなく現在地"
+            "what is listed again is the current location, not the move destination"
         );
         let retired: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
         complete_listing(&mut state, old_job, sftp("nas.local", 22), retired);
@@ -1247,8 +1337,9 @@ mod tests {
         assert!(Arc::ptr_eq(&current_fs_of(&state, 0), &local_fs));
     }
 
-    /// **ログアウトも同じ掃き出し口を通る**（#1593 の受け入れ条件）。接続の切断と別経路にすると、
-    /// 片方だけ直して同じ穴が残る。
+    /// **A logout also goes through the same sweep entrance** (an acceptance criterion of #1593).
+    /// If it took a different route from a connection disconnect, only one would be fixed and the
+    /// same hole would remain.
     #[test]
     fn cloud_logout_sweeps_background_tabs_the_same_way() {
         let mut state = create_test_state();
@@ -1272,9 +1363,9 @@ mod tests {
         assert!(!Arc::ptr_eq(&current_fs_of(&state, background), &released));
     }
 
-    /// **Microsoft 365 のログアウトは OneDrive for Business のタブも掃く**。1 つの認証で
-    /// 両方が開けるため、SharePoint だけ掃くと OneDrive のタブが操作できない場所に残る。
-    /// 個人用 OneDrive は別アカウントなので巻き込まない。
+    /// **A Microsoft 365 logout also sweeps the OneDrive for Business tabs.** One authentication
+    /// opens both, so sweeping only SharePoint would leave the OneDrive tabs in a place where
+    /// nothing can be operated. Personal OneDrive is a separate account, so it is not swept in.
     #[test]
     fn logging_out_of_microsoft_365_sweeps_both_services_it_covers() {
         let mut state = create_test_state();
@@ -1308,17 +1399,17 @@ mod tests {
         assert_eq!(
             current_path_of(&state, business_tab),
             FsInvalidationController::home(),
-            "同じ認証で開く OneDrive for Business も退避させる"
+            "OneDrive for Business, opened with the same authentication, is also set aside"
         );
         assert_eq!(
             current_path_of(&state, personal_tab),
             personal,
-            "個人用 OneDrive は別アカウントなので巻き込まない"
+            "personal OneDrive is a separate account, so it is not swept in"
         );
     }
 
-    /// 退避したタブの**見出し**も作り直す。背面タブは列挙しないので、ここで更新しないと
-    /// タブバーだけが手放した接続先を指したまま残る。
+    /// The **label** of a set-aside tab is rebuilt too. A background tab is not listed, so unless
+    /// it is updated here only the tab bar would keep pointing at the released destination.
     #[test]
     fn a_relocated_background_tab_reports_its_new_name() {
         crate::tests::i18n::init_i18n();
@@ -1340,7 +1431,7 @@ mod tests {
         assert_eq!(
             state.ui.pane_manager.panes[0].tabs[background].get_name(),
             crate::fl!("tree-home"),
-            "見出しは退避先（ホーム）を指すべき"
+            "the label should point at the set-aside destination (Home)"
         );
     }
 
@@ -1357,11 +1448,13 @@ mod tests {
         crate::infrastructure::sftp_filesystem::endpoint_profile(host, 22, user)
     }
 
-    /// **ユーザーを変えて接続し直したタブは、現在地と履歴のうちその接続の場所だけが新しい
-    /// ユーザーになる**（#2886）。位置・場所・他の接続の場所は動かない。
+    /// **For a tab reconnected as a different user, only the places of that connection, among the
+    /// current location and the history, get the new user** (#2886). The position, other places
+    /// and the places of other connections do not move.
     ///
-    /// 付け替え（#2877）は FS だけを替えるので、放っておくとアドレス欄・見出し・「戻る」が旧
-    /// ユーザーを出し続ける（実体は新しい資格情報で動いている）。
+    /// The rebinding (#2877) swaps only the FS, so if left alone the address field, the labels and
+    /// "Back" would keep showing the old user (while the real thing works with the new
+    /// credentials).
     #[test]
     fn a_tab_reconnected_as_another_user_shows_the_new_user_in_place_and_history() {
         let mut state = create_test_state();
@@ -1395,7 +1488,7 @@ mod tests {
         assert_eq!(
             nav.get_current_path(),
             &sftp_as("nas.local", "bob", "/home/alice"),
-            "サーバー上のパスはそのまま、ユーザーだけが変わる"
+            "the path on the server stays as it is, and only the user changes"
         );
         let (stack, index) = nav.get_history();
         assert_eq!(
@@ -1406,13 +1499,13 @@ mod tests {
                 elsewhere,
                 sftp_as("nas.local", "bob", "/home/alice"),
             ],
-            "別の接続とローカルの履歴は動かさない"
+            "the history of other connections and of local places is not moved"
         );
         assert_eq!(index, 3);
         assert!(Arc::ptr_eq(&nav.get_current_fs(), &current));
     }
 
-    /// 保存した内容をそのまま返すだけの config ストア。
+    /// A config store that simply returns what was saved.
     struct MemoryConfigStore(std::sync::Mutex<crate::domain::config::AppConfig>);
 
     impl crate::domain::config::ConfigStore for MemoryConfigStore {
@@ -1428,12 +1521,13 @@ mod tests {
         }
     }
 
-    /// **ユーザーを変えて接続し直すと、その接続の場所ごとの設定（タブ装飾・フォルダー別ビュー・
-    /// カーソル記憶）が新しいユーザーの URL へ移り、保存もされる**（#2886）。他の接続の設定は
-    /// 動かない。
+    /// **When reconnecting as a different user, the per-location settings of that connection (tab
+    /// decoration, per-folder view, cursor memory) move to the new user's URL and are saved too**
+    /// (#2886). The settings of other connections do not move.
     ///
-    /// 移さないと、現在地を書き換えた途端に開いているタブから色・名前・並び順・カーソル位置が
-    /// 外れる。パスに空白を含めて、canonical URL の往復（符号化）でもキーが一致することを見る。
+    /// If they were not moved, the moment the current location is rewritten, the color, name, sort
+    /// order and cursor position would come off the open tabs. The path includes a space, to check
+    /// that the keys also match across the canonical URL round trip (encoding).
     #[test]
     fn location_settings_on_the_endpoint_move_to_the_new_user() {
         use crate::domain::config::{AppConfig, ConfigStore, ViewProperties};
@@ -1474,7 +1568,11 @@ mod tests {
             &[sftp_profile_as("nas.local", "bob")],
         );
 
-        assert_eq!(decorations.get(&alice), None, "旧ユーザーの装飾は残さない");
+        assert_eq!(
+            decorations.get(&alice),
+            None,
+            "the old user's decoration is not left"
+        );
         assert_eq!(
             decorations.get(&bob).and_then(|d| d.color),
             Some(TagColor::Red)
@@ -1482,14 +1580,14 @@ mod tests {
         assert_eq!(
             decorations.get(&other).and_then(|d| d.color),
             Some(TagColor::Blue),
-            "別の接続は動かさない"
+            "another connection is not moved"
         );
         assert!(
             store
                 .load()
                 .tab_decorations
                 .is_some_and(|entries| entries.iter().any(|e| e.path == bob)),
-            "装飾の付け替えは即時保存する"
+            "the move of the decoration is saved immediately"
         );
         let saved = store.load();
         assert!(saved.folder_view(&alice).is_none());
@@ -1506,9 +1604,10 @@ mod tests {
         );
     }
 
-    /// **検索結果タブの色・名前も、基底の接続のユーザーを変えると新しい URL へ移る**（#2886・
-    /// PR#2899 レビュー P2）。キーは `search://…` で始まり基底のスキームが先頭に無いので、スキームで
-    /// 絞り込むと漏れる。タブ側は基底を書き換えた新しい URL で装飾を引く。
+    /// **The color and name of a search-result tab also move to the new URL when the base
+    /// connection's user changes** (#2886, PR#2899 review P2). The key begins with `search://…`
+    /// and the base's scheme is not at the start, so narrowing by scheme would miss it. The tab
+    /// side looks up the decoration with the new URL whose base was rewritten.
     #[test]
     fn a_search_tab_decoration_moves_to_the_new_user() {
         use crate::domain::tag::TagColor;
@@ -1534,14 +1633,15 @@ mod tests {
         assert_eq!(decorations.get(&search_on("alice")), None);
         let moved = decorations
             .get(&search_on("bob"))
-            .expect("検索結果タブの装飾も新しいユーザーの URL へ移るべき");
+            .expect("the search-result tab's decoration should also move to the new user's URL");
         assert_eq!(moved.color, Some(TagColor::Green));
         assert_eq!(moved.label.as_deref(), Some("報告書"));
     }
 
-    /// **現在地のユーザーだけが変わったアクティブタブも再列挙する**（#2886）。アドレス欄は列挙の
-    /// 完了で現在地から作り直されるので、付け替えが起きなくても（既に現行のインスタンスを
-    /// 掴んでいても）再列挙しないとアドレス欄が旧ユーザーのまま残る。
+    /// **An active tab where only the current location's user changed is also listed again**
+    /// (#2886). The address field is rebuilt from the current location when the listing
+    /// completes, so even if no rebinding happened (even if it already holds the current
+    /// instance), unless it is listed again the address field would stay at the old user.
     #[test]
     fn an_active_tab_whose_user_alone_changed_is_relisted() {
         let mut state = create_test_state();
@@ -1563,7 +1663,7 @@ mod tests {
         let tab = state.ui.pane_manager.panes[0].active_tab();
         assert!(
             Arc::ptr_eq(&tab.navigator.get_current_fs(), &current),
-            "前提: 付け替えは起きていない"
+            "premise: no rebinding happened"
         );
         assert_eq!(
             tab.navigator.get_current_path(),
@@ -1571,12 +1671,13 @@ mod tests {
         );
         assert!(
             tab.in_flight_listing.is_some(),
-            "ユーザーが変わっただけでも再列挙を投入するべき"
+            "a re-listing should be submitted even if only the user changed"
         );
     }
 
-    /// **現在地が別の場所のタブも、履歴にあるその接続の場所は新しいユーザーになる**（#2886）。
-    /// 現在地も FS も動かさず、列挙もしない。
+    /// **For a tab whose current location is another place, the places of that connection in its
+    /// history also get the new user** (#2886). Neither the current location nor the FS is moved,
+    /// and no listing is done.
     #[test]
     fn the_history_of_a_tab_elsewhere_follows_the_new_user() {
         let mut state = create_test_state();
@@ -1609,11 +1710,12 @@ mod tests {
         );
         assert_eq!(tab.navigator.get_current_path(), &here);
         assert!(Arc::ptr_eq(&tab.navigator.get_current_fs(), &local));
-        assert!(tab.in_flight_listing.is_none(), "列挙は投入しない");
+        assert!(tab.in_flight_listing.is_none(), "no listing is submitted");
     }
 
-    /// **閉じたタブの記録も新しいユーザーで復元される**（#2886）。記録は場所と履歴だけを持つので、
-    /// 書き換えないと開き直したタブが旧ユーザーを出す。
+    /// **The record of a closed tab is also restored with the new user** (#2886). The record holds
+    /// only the location and the history, so unless it is rewritten, the reopened tab would show
+    /// the old user.
     #[test]
     fn closed_tab_records_on_the_endpoint_follow_the_new_user() {
         let mut state = create_test_state();
@@ -1633,20 +1735,21 @@ mod tests {
             .closed_tabs()
             .iter_recent_first()
             .next()
-            .expect("閉じたタブが記録されているべき");
+            .expect("the closed tab should be recorded");
         assert_eq!(record.path, sftp_as("nas.local", "bob", "/home/alice"));
         assert!(
             record
                 .history
                 .iter()
                 .all(|p| !matches!(p, VirtualPath::Sftp { user, .. } if user == "alice")),
-            "履歴にも旧ユーザーを残さない: {:?}",
+            "the old user must not be left in the history either: {:?}",
             record.history
         );
     }
 
-    /// **検索結果のタブは基底のユーザーが変わり、隠しファイル表示の一時オーバーライド（#835）は
-    /// 新しい現在地へ付いて行く**（#2886）。鍵が旧い URL のままだと書き換えた途端に失効する。
+    /// **For a search-result tab the base's user changes, and the temporary override for showing
+    /// hidden files (#835) follows to the new current location** (#2886). If the key stayed the
+    /// old URL, it would lapse the moment of the rewrite.
     #[test]
     fn a_search_tab_follows_the_new_user_with_its_hidden_override() {
         use crate::domain::virtual_path::SearchQuery;
@@ -1685,8 +1788,8 @@ mod tests {
         );
     }
 
-    /// 照合はエンドポイント（ユーザーを含まない）で行い、スキームが違えば別物（#2886）。
-    /// ユーザーを identity に含む S3 は書き換えない。
+    /// The check is made by endpoint (which does not include the user), and a different scheme is a
+    /// different thing (#2886). S3, whose identity includes the user, is not rewritten.
     #[test]
     fn reconnected_user_matches_by_endpoint_and_skips_identities_with_the_user() {
         use crate::infrastructure::{ftp_filesystem, s3_filesystem, webdav_filesystem};
@@ -1707,7 +1810,7 @@ mod tests {
         assert_eq!(
             with_reconnected_user(&dav("alice"), &[plain_as_bob]),
             None,
-            "webdav:// と davs:// は別の接続"
+            "webdav:// and davs:// are different connections"
         );
         let ftp = VirtualPath::Ftp {
             host: "ftp.local".to_string(),
@@ -1722,7 +1825,7 @@ mod tests {
                 with_reconnected_user(&ftp, &[anonymous]),
                 Some(VirtualPath::Ftp { ref user, .. }) if user.is_empty()
             ),
-            "匿名へ変えたらユーザーを空にする"
+            "changing to anonymous empties the user"
         );
         let s3 = VirtualPath::S3 {
             host: "s3.local".to_string(),
@@ -1754,17 +1857,17 @@ mod tests {
         assert!(invalidation.matches(&sftp("nas.local", 22)));
         assert!(
             !invalidation.matches(&sftp("nas.local", 2222)),
-            "ポートが違えば別の接続"
+            "a different port is a different connection"
         );
         assert!(!invalidation.matches(&sftp("other.local", 22)));
         assert!(
             !invalidation.matches(&VirtualPath::Physical(std::path::PathBuf::from("C:\\"))),
-            "ローカルは巻き込まない"
+            "local places are not swept in"
         );
     }
 
-    /// 検索結果は**基底**で判定する。ここを見落とすと、無効化した接続を基底にした
-    /// `search://` のタブだけが退避から漏れる。
+    /// A search result is judged by its **base**. If this is overlooked, only the `search://` tabs
+    /// whose base is the invalidated connection slip out of the set-aside.
     #[test]
     fn endpoint_invalidation_matches_a_search_rooted_at_the_endpoint() {
         use crate::domain::virtual_path::SearchQuery;
@@ -1783,8 +1886,8 @@ mod tests {
         assert!(!invalidation.matches(&elsewhere));
     }
 
-    /// クラウドは種別ごとに分かれる。OneDrive は Personal と Business が **URL で**分かれる
-    /// ので、片方のログアウトでもう片方のタブを巻き込まない。
+    /// The cloud is separated per kind. OneDrive's Personal and Business are separated **by URL**,
+    /// so logging out of one does not sweep in the tabs of the other.
     #[test]
     fn cloud_invalidation_matches_only_the_logged_out_service() {
         let sharepoint = VirtualPath::SharePoint {
@@ -1805,13 +1908,13 @@ mod tests {
         assert!(invalidation.matches(&business));
         assert!(
             !invalidation.matches(&personal),
-            "個人用は別アカウントなので巻き込まない"
+            "personal is a separate account, so it is not swept in"
         );
         assert!(!invalidation.matches(&sharepoint));
     }
 
-    /// 接続とクラウドは互いに巻き込まない（`service_type()` は接続型で `None`、
-    /// `endpoint_profile_of` はクラウドで `None`）。
+    /// Connections and the cloud do not sweep each other in (`service_type()` is `None` for a
+    /// connection file system, and `endpoint_profile_of` is `None` for the cloud).
     #[test]
     fn cloud_and_endpoint_invalidations_do_not_cross() {
         let dropbox = VirtualPath::Dropbox {
@@ -1834,9 +1937,10 @@ mod tests {
         }
     }
 
-    /// 解除したドライブ上のパスは、実体のフォルダー配下の**同じ場所**へ読み替わる（#1414）。
-    /// ドライブ直下は実体そのもの、書庫の中は書庫ファイルの場所だけを読み替える。
-    /// 読み替えを落とすと、解除のたびに開いていたタブがホームへ飛ぶ（場所は残っているのに）。
+    /// A path on a released drive is reread as **the same place** under the real folder (#1414).
+    /// Directly under the drive is the real folder itself, and inside an archive only the
+    /// location of the archive file is reread. If the rereading were dropped, tabs that were open
+    /// would jump to Home on every release (even though the place remains).
     #[test]
     fn unmounted_drive_paths_are_rebased_onto_the_real_folder() {
         let inv = unmounted_e(r"C:\real\dir");
@@ -1860,16 +1964,17 @@ mod tests {
                 internal_path: std::path::PathBuf::from("inner"),
             }
         );
-        // 実体が UNC でも同じ形で繋がる。
+        // Even if the real folder is a UNC path, it joins in the same form.
         assert_eq!(
             unmounted_e(r"\\srv\share\dir").destination(&physical(r"E:\a")),
             physical(r"\\srv\share\dir\a")
         );
     }
 
-    /// ネットワークドライブの切断（#1378）は、実体が共有ルート（`\\srv\share`）そのもの。
-    /// `Z:\a\b` は共有配下の同じ場所へ、`Z:\` は共有ルートへ、書庫の中も書庫ファイルが読み替わる。
-    /// ルートの扱いが崩れると、切断のたびに開いていたタブがホームへ飛ぶ。
+    /// For a network drive disconnect (#1378), the real folder is the share root (`\\srv\share`)
+    /// itself. `Z:\a\b` goes to the same place under the share, `Z:\` goes to the share root, and
+    /// inside an archive the archive file is reread. If the handling of the root broke, tabs that
+    /// were open would jump to Home on every disconnect.
     #[test]
     fn network_drive_paths_are_rebased_onto_the_share() {
         let inv = FsInvalidation::UnmountedDrive {
@@ -1894,8 +1999,9 @@ mod tests {
         );
     }
 
-    /// 対象は解除した文字の上（書庫の中・検索の基底を含む）だけ。別の文字・UNC・接続型は
-    /// 巻き込まない。読み替えられない形（検索結果）はホームへ倒す。
+    /// The targets are only those on the released letter (including inside archives and search
+    /// bases). Other letters, UNC and connection file systems are not swept in. A form that cannot
+    /// be reread (a search result) falls to Home.
     #[test]
     fn unmounted_drive_matches_only_its_letter() {
         let inv = unmounted_e(r"C:\real");
@@ -1913,7 +2019,8 @@ mod tests {
         );
     }
 
-    /// 解除したドライブを開いていた背面タブは実体のパスへ据え直り、別ドライブのタブは動かない。
+    /// A background tab that had the released drive open is reset to the real path, and a tab on
+    /// another drive does not move.
     #[test]
     fn background_tab_on_an_unmounted_drive_moves_to_the_real_folder() {
         let mut state = create_test_state();
@@ -1930,7 +2037,7 @@ mod tests {
         assert_eq!(
             current_path_of(&state, on_d),
             physical(r"D:\b"),
-            "別ドライブは動かさない"
+            "another drive is not moved"
         );
     }
 }

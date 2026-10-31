@@ -1,33 +1,40 @@
-//! 監視イベントの差分適用に要る per-item stat を背景スレッドへ出すための道具立て（#1206）。
+//! Tooling for moving the per-item stat that applying watch events differentially requires onto a
+//! background thread (#1206).
 //!
-//! # UI スレッドで stat しないこと（実測）
+//! # Do not stat on the UI thread (measured)
 //!
-//! ディレクトリ監視（#536/#537）の [`FsEvent`] は**基底名しか運ばない**ため、一覧・ツリーへ
-//! 差分適用するには 1 件ごとに `get_item` でメタデータを取る必要がある。これが
-//! `AppMessage::FsChanged` / `TreeFsChanged` ハンドラー＝ UI スレッドで走っていた。
+//! The [`FsEvent`] of directory watching (#536/#537) **carries only base names**, so applying it
+//! differentially to the listing or the tree requires fetching metadata with `get_item` for each
+//! item. This used to run in the `AppMessage::FsChanged` / `TreeFsChanged` handlers, i.e. on the
+//! UI thread.
 //!
-//! `get_item` の実体はローカル FS では `FindFirstFileW`。実機のマップネットワークドライブ
-//! （`\\NAS\Share` を `L:` へ割り当て）の `L:\pic` に対し 1 秒間隔で 29 サンプル取ると、通常
-//! 0.1〜0.3ms のところ **12,319 / 9,546 / 20,593 / 13,451 ms** と周期的にブロックした。
+//! On the local FS, `get_item` is `FindFirstFileW` underneath. Taking 29 samples at 1-second
+//! intervals against `L:\pic` on a real mapped network drive (`\\NAS\Share` assigned to `L:`),
+//! where it normally takes 0.1-0.3ms, it periodically blocked for **12,319 / 9,546 / 20,593 /
+//! 13,451 ms**.
 //!
-//! **同一ループ内で直後に呼んだ `std::fs::metadata` は 1.9〜2.5ms。** つまり `CreateFileW` 固有の
-//! 問題ではなく「**キャッシュに乗っていない最初のメタデータ往復が数十秒かかる**」現象で、先に
-//! 走った API がコストを丸ごと被る（#1198 で `Path::exists()` が 13〜47 秒かかったのと同じ根っこ）。
-//! 呼ぶ API を軽いものへ替えても逃げられないので、**問い合わせごと UI スレッドから外す**。
+//! **`std::fs::metadata`, called right after in the same loop, took 1.9-2.5ms.** So it is not a
+//! problem specific to `CreateFileW` but a phenomenon where "**the first metadata round trip that
+//! is not in the cache takes tens of seconds**", and whichever API runs first bears the whole cost
+//! (the same root as `Path::exists()` taking 13-47 seconds in #1198). Switching to a lighter API
+//! does not escape it, so **the query itself is moved off the UI thread**.
 //!
-//! # 名前だけで差分を入れない理由
+//! # Why the diff is not built from names alone
 //!
-//! [`FsEvent`] の情報だけで差分を組む（stat をやめる）ことはできない。一覧はソート済みモデルへの
-//! 挿入で**サイズ/更新日時というソートキー**が要り、ツリーは「ディレクトリか」の判定が要る。
-//! そこで stat を捨てるのではなく、**バッチまとめて背景で済ませてから**、判定ロジックは
-//! 今までどおり UI スレッドで回す（[`FsEventStats`] を引くだけにする）。
+//! A diff cannot be built from the information in [`FsEvent`] alone (dropping the stat). The
+//! listing needs **the sort keys of size/modified time** to insert into the sorted model, and the
+//! tree needs the "is it a directory" decision. So instead of discarding the stat, **the whole
+//! batch is done in the background first**, and the decision logic keeps running on the UI thread
+//! as before (it just looks up [`FsEventStats`]).
 //!
-//! # 追い越させないこと
+//! # Not letting events overtake each other
 //!
-//! 背景で待っている間にも監視イベントは溜まる。ここでドレインしてしまうと `Added(a)` の stat を
-//! 待つ間に届いた `Removed(a)` が先に適用されうる。**確認中はドレインしない**（watcher の
-//! バッファに残す）という作法で順序を保ち、結果の適用が済んでから改めて処理する。そのための
-//! 印が [`begin_stat`] の引換券で、一覧はペインごと 1 本・ツリーは 1 本だけを許す。
+//! Watch events keep accumulating while waiting in the background. If they were drained here, a
+//! `Removed(a)` that arrived while waiting for the stat of `Added(a)` could be applied first.
+//! **Not draining while a check is in progress** (leaving them in the watcher's buffer) keeps the
+//! order, and they are processed again after the result has been applied. The mark for that is the
+//! claim ticket of [`begin_stat`], and it allows only one per pane for the listing and only one
+//! for the tree.
 
 use crate::domain::file_system::{FileItem, FileSystem};
 use crate::domain::watcher::FsEvent;
@@ -35,31 +42,38 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-/// 背景で取った stat 結果。キーは `dir.join(name)`（要求時と参照時で同じ組み立て方をする）。
+/// The stat results taken in the background. The key is `dir.join(name)` (built the same way at
+/// request time and at lookup time).
 ///
-/// 値が `None` なのは stat に失敗したとき（リネーム直後に消えた等）。`get` は**要求していない
-/// パス**でも `None` を返すが、呼び出し側の扱いはどちらも同じ「差分適用不能」でよい。
+/// The value is `None` when the stat failed (vanished right after a rename, etc.). `get` also
+/// returns `None` for a **path that was not requested**, but the caller can treat both the same
+/// way, as "cannot be applied differentially".
 #[derive(Default, Debug)]
 pub struct FsEventStats(HashMap<PathBuf, Option<FileItem>>);
 
 impl FsEventStats {
-    /// `path` の stat 結果。取れていなければ `None`（＝差分適用不能）。
+    /// The stat result for `path`. `None` if it could not be taken (= cannot be applied
+    /// differentially).
     pub fn get(&self, path: &Path) -> Option<&FileItem> {
         self.0.get(path).and_then(|v| v.as_ref())
     }
 }
 
-/// 一覧の差分適用（#548）で stat が要る基底名。`Added` / `Modified` / `Renamed` の新名。
+/// The base names that need a stat in the listing's differential application (#548): the new
+/// names of `Added` / `Modified` / `Renamed`.
 ///
-/// `Removed` は名前だけで消せるので不要。`Overflow` はフル再列挙へ倒す（呼び出し側が先に弾く）。
+/// `Removed` is not needed since it can be removed by name alone. `Overflow` falls to a full
+/// re-listing (the caller rejects it first).
 pub fn list_stat_targets(events: &[FsEvent]) -> Vec<String> {
     stat_targets(events, true)
 }
 
-/// ツリーの差分適用（#549）で stat が要る基底名。`Added` / `Renamed` の新名。
+/// The base names that need a stat in the tree's differential application (#549): the new names
+/// of `Added` / `Renamed`.
 ///
-/// ツリーは名前とアイコンしか表示しないため、既存エントリの `Modified`（サイズ/更新日時/属性）は
-/// 差分適用の対象外。**一覧と違い stat しない**（その分ネットワーク往復を減らす）。
+/// The tree displays only names and icons, so `Modified` (size/modified time/attributes) of an
+/// existing entry is outside the scope of differential application. **Unlike the listing, it does
+/// not stat** (reducing network round trips accordingly).
 pub fn tree_stat_targets(events: &[FsEvent]) -> Vec<String> {
     stat_targets(events, false)
 }
@@ -83,7 +97,8 @@ fn stat_targets(events: &[FsEvent], include_modified: bool) -> Vec<String> {
     names
 }
 
-/// `dir` 直下の `names` をまとめて stat する。**背景スレッドで呼ぶ**（テストからは同期に呼ぶ）。
+/// Stats the `names` directly under `dir` together. **Call it on a background thread** (tests call
+/// it synchronously).
 pub fn collect(fs: &Arc<dyn FileSystem>, dir: &Path, names: &[String]) -> FsEventStats {
     let mut stats = FsEventStats::default();
     for name in names {
@@ -94,7 +109,7 @@ pub fn collect(fs: &Arc<dyn FileSystem>, dir: &Path, names: &[String]) -> FsEven
     stats
 }
 
-/// 複数の親ディレクトリにまたがるバッチ（ツリー #549）をまとめて stat する。
+/// Stats together a batch spanning several parent directories (tree, #549).
 pub fn collect_batches(
     fs: &Arc<dyn FileSystem>,
     batches: &[TreeStatBatch],
@@ -111,102 +126,119 @@ pub fn collect_batches(
     stats
 }
 
-/// 一覧の背景 stat（#1206）1 バッチ分の結果。`AppMessage::FsEventsStatted` のペイロード。
+/// The result of one batch of the listing's background stat (#1206). The payload of
+/// `AppMessage::FsEventsStatted`.
 ///
-/// `dir` / `view_id` は stat 中にペインが移動・タブが切り替わっていないかの照合用。`events` は
-/// ドレイン済みのバッチで、`stats` に結果が無い項目はフル再列挙へフォールバックする（#536 経路）。
+/// `dir` / `view_id` are for checking that the pane did not move or the tab did not switch during
+/// the stat. `events` is the drained batch, and items with no result in `stats` fall back to a
+/// full re-listing (the #536 route).
 pub struct ListStatResult {
     pub pane_index: usize,
     pub dir: PathBuf,
     pub view_id: crate::application::roles_updater::ViewId,
-    /// ドレイン時点のモデル世代（`Tab::sort_generation`）。
+    /// The model generation at drain time (`Tab::sort_generation`).
     ///
-    /// **場所とタブの照合だけでは足りない。** 同じタブで `A → B → A` と往復したり、同じ
-    /// フォルダーを refresh したりすると、`dir` も `view_id` も監視先も元に戻るので、
-    /// stat 中に挟まった再列挙を見逃す。再列挙後の一覧は権威的（`a` の削除も織り込み済み）
-    /// なので、そこへ古い `FileItem` を Insert すると存在しない行が復活する。世代は新規列挙で
-    /// 必ず進むので、これを照合すれば「間に列挙が挟まったか」をそのまま検出できる。
+    /// **Checking the location and the tab alone is not enough.** If the same tab goes back and
+    /// forth `A → B → A`, or the same folder is refreshed, `dir`, `view_id` and the watch target
+    /// all return to the originals, so a re-listing that came in during the stat is missed. The
+    /// listing after a re-listing is authoritative (the deletion of `a` is already factored in),
+    /// so inserting a stale `FileItem` into it would resurrect a row that does not exist. The
+    /// generation always advances on a new listing, so checking it detects "did a listing come in
+    /// between" directly.
     pub sort_generation: u64,
     pub events: Vec<FsEvent>,
     pub stats: FsEventStats,
-    /// 「このペインの stat が進行中」の印そのもの。**受信側が差分適用を終えてから落とす**
-    /// （詳細は [`StatTicket`]）。
+    /// The mark itself of "this pane's stat is in progress". **The receiver drops it after
+    /// finishing the differential application** (see [`StatTicket`] for details).
     pub ticket: StatTicket,
 }
 
-/// 検索結果一覧（`search://`）の追従 (#2250) 1 バッチ分の再照合結果。`AppMessage::SearchEventsRematched`
-/// のペイロード。
+/// The result of re-matching one batch for following a search-results listing (`search://`)
+/// (#2250). The payload of `AppMessage::SearchEventsRematched`.
 ///
-/// `listing` / `view_id` / `sort_generation` は [`ListStatResult`] と同じ理由で照合に使う——
-/// stat の代わりに背景で `rematch` する点が違うだけで、間に列挙・タブ切替・移動が挟まっていないか
-/// を見る規約は一覧の通常の差分適用と同じ。
+/// `listing` / `view_id` / `sort_generation` are used for the check for the same reason as in
+/// [`ListStatResult`] — the only difference is that `rematch` is done in the background instead of
+/// a stat; the convention of checking that no listing, tab switch or move came in between is the
+/// same as the listing's ordinary differential application.
 pub struct SearchRematchResult {
     pub pane_index: usize,
     pub listing: crate::domain::virtual_path::VirtualPath,
     pub view_id: crate::application::roles_updater::ViewId,
     pub sort_generation: u64,
     pub changes: Vec<crate::domain::live_search::LiveSearchChange>,
-    /// どれかの起点の再照合が失敗した（`rematch` が `Err`）ので、`changes` を当てず全体を
-    /// 再列挙すべきという印。
+    /// A mark that the re-match of one of the origins failed (`rematch` returned `Err`), so the
+    /// whole should be re-listed without applying `changes`.
     pub needs_refresh: bool,
-    /// 再照合に使った表示の規則（#2338）。適用側も同じ値で行を落とす——配信時と適用時で
-    /// 別々に引くと、再照合は通した行を適用が弾く（またはその逆）食い違いの余地が残る。
+    /// The visibility rule used for the re-match (#2338). The applying side also drops rows with
+    /// the same value — if it were looked up separately at delivery and at application, there
+    /// would remain room for a mismatch where the re-match lets a row through and the application
+    /// rejects it (or the reverse).
     pub visibility: crate::domain::visibility_filter::VisibilityFilter,
-    /// [`ListStatResult::ticket`] と同じ扱い。受信側が適用を終えてから落とす。
+    /// Treated the same as [`ListStatResult::ticket`]. The receiver drops it after finishing the
+    /// application.
     pub ticket: StatTicket,
 }
 
-/// ツリーの背景 stat（#1206）で、1 つの親ディレクトリへ当てるドレイン済みイベント列。
+/// In the tree's background stat (#1206), the drained event sequence to apply to one parent
+/// directory.
 pub struct TreeStatBatch {
     pub dir: PathBuf,
     pub events: Vec<FsEvent>,
-    /// ドレイン時点の**この親の**子ノード取り付け世代
-    /// （`TreeViewState::population_generation_of`）。
+    /// The child-node attachment generation **of this parent** at drain time
+    /// (`TreeViewState::population_generation_of`).
     ///
-    /// 一覧の [`ListStatResult::sort_generation`] と同じ理由。ノードの在否・展開/ロード済みを
-    /// 引き直すだけでは、stat 中に**同じノードが畳まれて再展開された**場合を見逃す。再展開後の
-    /// 子は権威的なので、そこへ古い `Added` を入れると存在しないノードが生え、古い `Removed` は
-    /// 生き残っているノードを消す。
+    /// The same reason as the listing's [`ListStatResult::sort_generation`]. Merely re-looking-up
+    /// whether the node exists and whether it is expanded/loaded misses the case where **the same
+    /// node was collapsed and re-expanded** during the stat. The children after re-expansion are
+    /// authoritative, so putting a stale `Added` into them would grow a node that does not exist,
+    /// and a stale `Removed` would delete a node that survived.
     ///
-    /// **親ごとに持つ**（PR#1213 再レビュー指摘）。ツリー全体で 1 個だと、無関係なノードの展開
-    /// 完了でも全バッチが捨てられ、ドレイン済みイベントが失われる。
+    /// **Held per parent** (pointed out in the PR#1213 re-review). With one for the whole tree,
+    /// even the completion of expanding an unrelated node would discard all batches, and the
+    /// drained events would be lost.
     pub population_generation: u64,
 }
 
-/// ツリーの背景 stat（#1206）1 回分の結果。`AppMessage::TreeFsEventsStatted` のペイロード。
+/// The result of one round of the tree's background stat (#1206). The payload of
+/// `AppMessage::TreeFsEventsStatted`.
 pub struct TreeStatResult {
     pub batches: Vec<TreeStatBatch>,
     pub stats: FsEventStats,
-    /// [`ListStatResult::ticket`] と同じ扱い。
+    /// Treated the same as [`ListStatResult::ticket`].
     pub ticket: StatTicket,
 }
 
-/// 進行中の stat の単位。一覧はペインごと、ツリーは全体で 1 本。
+/// The unit of an in-progress stat. One per pane for the listing, one for the whole tree.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum StatKey {
-    /// `pane_index` の一覧（#548）。
+    /// The listing of `pane_index` (#548).
     List(usize),
-    /// ツリー全体（#549）。watcher は複数あるが、ドレインは全 watcher 一括なので単位も 1 つ。
+    /// The whole tree (#549). There are several watchers, but draining is done for all watchers
+    /// at once, so the unit is also one.
     Tree,
 }
 
-/// 監視イベントの stat（#1206）の進行状態。表示に載る値は持たない。
+/// The progress state of the watch events' stat (#1206). It holds no value that appears on
+/// display.
 #[derive(Default)]
 pub struct FsEventStatState {
-    /// 確認中の単位。同じ単位へ重複してワーカーを起こさず、**その間ドレインもしない**ための印。
+    /// The units being checked. A mark so that a worker is not started twice for the same unit and
+    /// **no draining happens meanwhile**.
     in_flight: Arc<Mutex<HashSet<StatKey>>>,
 }
 
-/// 進行中の stat 1 件を表す引換券。**`Drop` で印が下りる。**
+/// A claim ticket representing one in-progress stat. **The mark goes down on `Drop`.**
 ///
-/// 明示的な「印を下ろす」呼び出しにしないのは、スレッドを起こせなかった場合（`Builder::spawn`
-/// の失敗）や、結果の通知が届かなかった場合（ウィンドウ消滅で `post_app_message` が失敗）にも
-/// 確実に下ろすため。下ろし損ねるとその単位は二度と差分適用されなくなる。
+/// It is not an explicit "bring the mark down" call so that the mark is reliably brought down also
+/// when the thread could not be started (failure of `Builder::spawn`) or when the notification of
+/// the result did not arrive (`post_app_message` fails because the window is gone). If it failed
+/// to come down, that unit would never be applied differentially again.
 ///
-/// **券はワーカーではなく結果メッセージに載せ、UI スレッドが差分適用を終えてから落とす。**
-/// ワーカー側で落とすと、落としてから通知するまでの隙間に UI スレッドが次のバッチの stat を
-/// 起こせてしまい、後発のバッチが先に完了・通知されるとイベント順序が入れ替わる
-/// （`Added(a)` より先に `Removed(a)` が適用され、消えたはずの行が残る）。
+/// **The ticket is put on the result message, not the worker, and the UI thread drops it after
+/// finishing the differential application.** If it were dropped on the worker side, the UI thread
+/// could start the next batch's stat in the gap between dropping and notifying, and if the later
+/// batch completed and notified first, the event order would be swapped (`Removed(a)` would be
+/// applied before `Added(a)`, and a row that should have vanished would remain).
 pub struct StatTicket {
     key: StatKey,
     in_flight: Arc<Mutex<HashSet<StatKey>>>,
@@ -220,7 +252,8 @@ impl Drop for StatTicket {
     }
 }
 
-/// `key` の stat が進行中か。進行中なら呼び出し側はイベントをドレインしない（順序を保つ）。
+/// Whether the stat for `key` is in progress. If it is, the caller does not drain events (to keep
+/// the order).
 pub fn is_in_flight(state: &FsEventStatState, key: StatKey) -> bool {
     state
         .in_flight
@@ -229,11 +262,14 @@ pub fn is_in_flight(state: &FsEventStatState, key: StatKey) -> bool {
         .unwrap_or(false)
 }
 
-/// `key` の stat を始められるなら引換券を返す。既に同じ単位が進行中なら `None`。
+/// Returns a claim ticket if the stat for `key` can be started. `None` if the same unit is already
+/// in progress.
 ///
-/// 受け取った [`StatTicket`] はワーカーのクロージャへ move し、そのまま結果メッセージへ載せて
-/// UI スレッドまで運ぶこと。差分適用を終えたところで落とす。スレッドを起こせなかったとき
-/// （`Builder::spawn` の失敗）や通知が届かなかったときもクロージャ／メッセージごと落ちて印が下りる。
+/// Move the received [`StatTicket`] into the worker's closure, put it as it is on the result
+/// message, and carry it to the UI thread. It is dropped when the differential application is
+/// finished. Also when the thread could not be started (failure of `Builder::spawn`) or the
+/// notification did not arrive, it is dropped together with the closure/message and the mark goes
+/// down.
 pub fn begin_stat(state: &FsEventStatState, key: StatKey) -> Option<StatTicket> {
     let is_new = state
         .in_flight
@@ -263,7 +299,8 @@ mod tests {
             },
             FsEvent::Overflow,
         ];
-        // 削除は名前だけで消せる。Overflow はフル再列挙。旧名は stat しない。
+        // A deletion can be removed by name alone. Overflow is a full re-listing. The old name is
+        // not statted.
         assert_eq!(list_stat_targets(&events), vec!["a", "b", "e"]);
     }
 
@@ -277,7 +314,7 @@ mod tests {
                 new_name: "e".into(),
             },
         ];
-        // ツリーは名前とアイコンしか出さないので既存エントリの Modified は無関係。
+        // The tree shows only names and icons, so Modified of an existing entry is irrelevant.
         assert_eq!(tree_stat_targets(&events), vec!["a", "e"]);
     }
 
@@ -288,7 +325,7 @@ mod tests {
             FsEvent::Modified("a".into()),
             FsEvent::Modified("a".into()),
         ];
-        // 同じ名前へ複数イベントが来ても往復は 1 回でよい。
+        // Even if several events come for the same name, one round trip is enough.
         assert_eq!(list_stat_targets(&events), vec!["a"]);
     }
 
@@ -299,14 +336,16 @@ mod tests {
         let stats = collect(&fs, Path::new("C:\\p"), &["a.txt".to_string()]);
 
         assert_eq!(stats.get(Path::new("C:\\p\\a.txt")).unwrap().name, "a.txt");
-        // 要求していないパスは None（差分適用不能として stat 失敗と同じ扱いでよい）。
+        // A path that was not requested is None (it can be treated like a stat failure, as
+        // "cannot be applied differentially").
         assert!(stats.get(Path::new("C:\\p\\other.txt")).is_none());
     }
 
     #[test]
     fn collect_maps_failed_stat_to_none() {
         let mock = MockFileSystem::new(vec!["C:\\p\\a.txt"]);
-        // stat 失敗（リネーム直後に消えた等）。呼び出し側はフル再列挙へ倒す。
+        // A stat failure (vanished right after a rename, etc.). The caller falls to a full
+        // re-listing.
         mock.set_should_fail(true);
         let fs: Arc<dyn FileSystem> = Arc::new(mock);
 
@@ -333,7 +372,7 @@ mod tests {
 
         let stats = collect_batches(&fs, &batches, tree_stat_targets);
 
-        // 同名でも親が違えば別のキー。取り違えない。
+        // Even with the same name, a different parent is a different key. They are not mixed up.
         assert_eq!(
             stats.get(Path::new("C:\\p\\a")).unwrap().path,
             PathBuf::from("C:\\p\\a")
@@ -348,20 +387,20 @@ mod tests {
     fn begin_stat_yields_one_ticket_per_key_until_dropped() {
         let state = FsEventStatState::default();
 
-        // 1 本目は取れる。引換券を持ったままにする＝確認中。
+        // The first one can be taken. Keep holding the claim ticket = a check is in progress.
         let held = begin_stat(&state, StatKey::List(0));
         assert!(held.is_some());
         assert!(is_in_flight(&state, StatKey::List(0)));
 
-        // 同じ単位への 2 本目は取れない＝呼び出し側はドレインを見送る。
+        // A second one for the same unit cannot be taken = the caller skips draining.
         assert!(begin_stat(&state, StatKey::List(0)).is_none());
 
-        // 別ペイン・ツリーは独立に取れる。
+        // Another pane and the tree can be taken independently.
         assert!(begin_stat(&state, StatKey::List(1)).is_some());
         assert!(begin_stat(&state, StatKey::Tree).is_some());
         assert!(!is_in_flight(&state, StatKey::List(2)));
 
-        // 引換券を落とせば印が下り、同じ単位を再び確認できる。
+        // Dropping the claim ticket brings the mark down, and the same unit can be checked again.
         drop(held);
         assert!(!is_in_flight(&state, StatKey::List(0)));
         assert!(begin_stat(&state, StatKey::List(0)).is_some());
