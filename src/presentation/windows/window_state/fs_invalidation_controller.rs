@@ -129,11 +129,13 @@ fn with_reconnected_user(
 /// 場所ごとの設定のキー（canonical URL）を、[`with_reconnected_user`] で書き換えた URL にする
 /// （#2886）。書き換えるものが無ければ `None`。
 ///
-/// 解析（`VirtualPath::from_string`）は接続し直したスキームの URL だけに絞る。設定は全フォルダー
-/// 分あり、無関係なキーまで解析し直す理由が無い。
+/// 解析（`VirtualPath::from_string`）は接続し直したスキームの URL と、検索結果（`search://`）の
+/// URL だけに絞る。設定は全フォルダー分あり、無関係なキーまで解析し直す理由が無い。検索結果は
+/// 基底がその接続ならタブの装飾を持ちうる（キーは `search://` で始まり、基底のスキームは
+/// 先頭に現れない）ので、解析して基底で判定する。
 fn reconnected_location_key(key: &str, reconnected: &[ConnectionProfile]) -> Option<String> {
     let scheme = key.split_once("://")?.0;
-    if !reconnected.iter().any(|r| r.scheme == scheme) {
+    if scheme != "search" && !reconnected.iter().any(|r| r.scheme == scheme) {
         return None;
     }
     with_reconnected_user(&VirtualPath::from_string(key), reconnected).map(|p| p.to_canonical_url())
@@ -1502,6 +1504,39 @@ mod tests {
             history.remembered_cursor(&bob).and_then(|p| p.index),
             Some(3)
         );
+    }
+
+    /// **検索結果タブの色・名前も、基底の接続のユーザーを変えると新しい URL へ移る**（#2886・
+    /// PR#2899 レビュー P2）。キーは `search://…` で始まり基底のスキームが先頭に無いので、スキームで
+    /// 絞り込むと漏れる。タブ側は基底を書き換えた新しい URL で装飾を引く。
+    #[test]
+    fn a_search_tab_decoration_moves_to_the_new_user() {
+        use crate::domain::tag::TagColor;
+        use crate::domain::virtual_path::SearchQuery;
+
+        let mut state = create_test_state();
+        let search_on = |user: &str| {
+            VirtualPath::Search {
+                base: Box::new(sftp_as("nas.local", user, "/home")),
+                query: Box::new(SearchQuery::new("report")),
+            }
+            .to_canonical_url()
+        };
+        let decorations = state.services.tab_decoration_manager.clone();
+        decorations.set_color(&search_on("alice"), Some(TagColor::Green));
+        decorations.set_label(&search_on("alice"), Some("報告書".to_string()));
+
+        FsInvalidationController::rebind_reconnected(
+            &mut state,
+            &[sftp_profile_as("nas.local", "bob")],
+        );
+
+        assert_eq!(decorations.get(&search_on("alice")), None);
+        let moved = decorations
+            .get(&search_on("bob"))
+            .expect("検索結果タブの装飾も新しいユーザーの URL へ移るべき");
+        assert_eq!(moved.color, Some(TagColor::Green));
+        assert_eq!(moved.label.as_deref(), Some("報告書"));
     }
 
     /// **現在地のユーザーだけが変わったアクティブタブも再列挙する**（#2886）。アドレス欄は列挙の
