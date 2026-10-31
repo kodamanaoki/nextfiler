@@ -1,22 +1,25 @@
-//! HTTP Digest 認証（RFC 7616 / 旧 RFC 2617）のチャレンジ解析とレスポンス算出（#961）。
+//! Challenge parsing and response computation for HTTP Digest authentication (RFC 7616 / the older
+//! RFC 2617) (#961).
 //!
-//! 本モジュールは **HTTP に依存しない純粋ロジック**だけを持つ。ネットワーク往復・チャレンジの
-//! 保持・再送は [`client`](super::client) 側の責務で、ここは「文字列 → 文字列」に閉じる
-//! （テストを RFC の公式テストベクタで固定できるようにするため）。
+//! This module holds only **pure logic that does not depend on HTTP**. The network round trips,
+//! holding the challenge and resending are the responsibility of the [`client`](super::client)
+//! side; this module stays closed over "string → string" (so that the tests can be pinned with
+//! the official test vectors of the RFC).
 //!
-//! # 対応範囲
+//! # Supported scope
 //!
-//! - `qop=auth` と **qop 無し**（RFC 2069 互換）。`auth-int` は**対応しない**（ボディ全体の
-//!   ハッシュを要求するため、ストリーミングで送る `PUT` に載せられない）。`auth-int` しか
-//!   提供しないチャレンジは採用せず、401 をそのまま表面化させる。
-//! - アルゴリズムは `MD5` / `SHA-256` / `SHA-512-256` と各 `-sess` 派生。未知のものは採用しない。
-//! - `userhash`（RFC 7616 §3.4.4）・`domain` は無視する（いずれもクライアント側で任意）。
+//! - `qop=auth` and **no qop** (RFC 2069 compatible). `auth-int` is **not supported** (it
+//!   requires a hash of the whole body, which cannot be put on a `PUT` sent as a stream). A
+//!   challenge that offers only `auth-int` is not adopted, and the 401 is surfaced as it is.
+//! - The algorithms are `MD5` / `SHA-256` / `SHA-512-256` and their `-sess` variants. An unknown
+//!   one is not adopted.
+//! - `userhash` (RFC 7616 §3.4.4) and `domain` are ignored (both are optional on the client side).
 
 use sha2::{Digest as _, Sha256, Sha512_256};
 
-/// Digest のハッシュアルゴリズム（RFC 7616 §6.1 の登録名）。
+/// The hash algorithms of Digest (the registered names of RFC 7616 §6.1).
 ///
-/// `-sess` 派生は HA1 に nonce と cnonce を混ぜ込む点だけが異なる（RFC 7616 §3.4.2）。
+/// The `-sess` variants differ only in mixing the nonce and cnonce into HA1 (RFC 7616 §3.4.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DigestAlgorithm {
     Md5,
@@ -28,9 +31,9 @@ pub enum DigestAlgorithm {
 }
 
 impl DigestAlgorithm {
-    /// チャレンジの `algorithm=` の値から解釈する（大小は区別しない）。
+    /// Interprets the value of `algorithm=` in a challenge (case-insensitive).
     fn parse(value: &str) -> Option<Self> {
-        // 比較は ASCII 小文字へ寄せる（サーバーは `MD5` / `md5` どちらも送る）。
+        // The comparison is folded to ASCII lowercase (servers send both `MD5` and `md5`).
         match value.to_ascii_lowercase().as_str() {
             "md5" => Some(Self::Md5),
             "md5-sess" => Some(Self::Md5Sess),
@@ -42,7 +45,8 @@ impl DigestAlgorithm {
         }
     }
 
-    /// `Authorization` へ書き戻すときの表記（RFC 7616 の登録名そのまま）。
+    /// The notation used when writing it back into `Authorization` (the registered name of
+    /// RFC 7616 as it is).
     fn as_str(self) -> &'static str {
         match self {
             Self::Md5 => "MD5",
@@ -54,7 +58,7 @@ impl DigestAlgorithm {
         }
     }
 
-    /// HA1 に nonce / cnonce を混ぜる `-sess` 派生か。
+    /// Whether it is a `-sess` variant, which mixes the nonce / cnonce into HA1.
     fn is_sess(self) -> bool {
         matches!(
             self,
@@ -62,7 +66,7 @@ impl DigestAlgorithm {
         )
     }
 
-    /// 強度の序列。サーバーが複数のチャレンジを並べたときに強いものを選ぶ。
+    /// The order of strength. When a server lists several challenges, the strongest is chosen.
     fn strength(self) -> u8 {
         match self {
             Self::Md5 | Self::Md5Sess => 0,
@@ -71,7 +75,7 @@ impl DigestAlgorithm {
         }
     }
 
-    /// 文字列を 16 進小文字のダイジェストへ写す。
+    /// Maps a string to a lowercase hexadecimal digest.
     fn hash(self, data: &str) -> String {
         let bytes = data.as_bytes();
         match self {
@@ -82,33 +86,35 @@ impl DigestAlgorithm {
     }
 }
 
-/// サーバーが `WWW-Authenticate: Digest ...` で提示したチャレンジ。
+/// The challenge the server presented with `WWW-Authenticate: Digest ...`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DigestChallenge {
     realm: String,
     nonce: String,
     opaque: Option<String>,
-    /// `qop` に `auth` が含まれていたか。偽なら RFC 2069 形式（nc / cnonce を送らない）。
+    /// Whether `qop` contained `auth`. If false it is the RFC 2069 form (nc / cnonce are not
+    /// sent).
     qop_auth: bool,
     algorithm: DigestAlgorithm,
 }
 
 impl DigestChallenge {
-    /// サーバーが払い出した nonce。
+    /// The nonce the server issued.
     ///
-    /// [`client`](super::client) が「学習済みのものと同じ nonce か」を見て、資格情報の誤りに
-    /// よる無意味な再送を避けるために使う。
+    /// [`client`](super::client) uses it to check "is this the same nonce as the one already
+    /// learned", so as to avoid a pointless resend caused by wrong credentials.
     pub fn nonce(&self) -> &str {
         &self.nonce
     }
 
-    /// `Authorization` ヘッダー値を組み立てる（純粋関数）。
+    /// Builds the `Authorization` header value (a pure function).
     ///
-    /// - `method` は HTTP メソッド名（`PROPFIND` 等の WebDAV 独自動詞も含む）。
-    /// - `uri` は**実際に送るリクエストターゲット**（URL のパス部。パーセントエンコード済み）。
-    ///   ここがワイヤ上の request-target と 1 文字でも違うとサーバー側の検算が合わない。
-    /// - `nc` は同一 nonce に対する 1 始まりの通し番号、`cnonce` はクライアント側の nonce。
-    ///   どちらも `qop=auth` のときだけ意味を持つ（[`generate_cnonce`] を使う）。
+    /// - `method` is the HTTP method name (including WebDAV's own verbs such as `PROPFIND`).
+    /// - `uri` is the **request target actually sent** (the path part of the URL,
+    ///   percent-encoded). If it differs from the request-target on the wire by even one
+    ///   character, the server's verification does not match.
+    /// - `nc` is the 1-based sequence number for the same nonce, and `cnonce` is the client-side
+    ///   nonce. Both are meaningful only with `qop=auth` (use [`generate_cnonce`]).
     pub fn authorization(
         &self,
         username: &str,
@@ -151,17 +157,20 @@ impl DigestChallenge {
         }
         header.push_str(&format!(", response=\"{response}\""));
         if let Some(opaque) = &self.opaque {
-            // opaque は不透明な値。受け取った内容をそのまま返す（RFC 7616 §3.4.6）。
+            // opaque is an opaque value. The received content is returned as it is (RFC 7616
+            // §3.4.6).
             header.push_str(&format!(", opaque=\"{}\"", quote_escape(opaque)));
         }
         header
     }
 }
 
-/// `WWW-Authenticate` の値（複数ヘッダー行）から、採用できる Digest チャレンジを 1 つ選ぶ。
+/// Picks one adoptable Digest challenge from the values of `WWW-Authenticate` (several header
+/// lines).
 ///
-/// サーバーは MD5 と SHA-256 のように**複数の Digest チャレンジ**を並べてよい（RFC 7616 §3.7）。
-/// 並んでいるときは強いアルゴリズムを採る。`Basic` など Digest 以外のスキームは無視する。
+/// A server may list **several Digest challenges**, such as MD5 and SHA-256 (RFC 7616 §3.7). When
+/// they are listed, the strongest algorithm is taken. Schemes other than Digest, such as `Basic`,
+/// are ignored.
 pub fn select_digest_challenge<'a>(
     values: impl Iterator<Item = &'a str>,
 ) -> Option<DigestChallenge> {
@@ -186,10 +195,12 @@ pub fn select_digest_challenge<'a>(
     best
 }
 
-/// クライアント側 nonce（cnonce）を作る。16 バイトの乱数を 16 進小文字で表す。
+/// Creates the client-side nonce (cnonce). It represents 16 random bytes in lowercase
+/// hexadecimal.
 ///
-/// 純粋関数ではない唯一の要素なので、[`DigestChallenge::authorization`] からは切り離して
-/// 呼び出し側が渡す形にしてある（テストで固定値を与えられるようにするため）。
+/// It is the only element that is not a pure function, so it is kept apart from
+/// [`DigestChallenge::authorization`] and the caller passes it in (so that tests can give a fixed
+/// value).
 pub fn generate_cnonce() -> String {
     use rand::RngExt as _;
     let mut rng = rand::rng();
@@ -197,20 +208,23 @@ pub fn generate_cnonce() -> String {
     hex_lower(&bytes)
 }
 
-/// 1 つのチャレンジ（スキーム名＋パラメーター列）。
+/// One challenge (a scheme name plus a list of parameters).
 struct RawChallenge {
     scheme: String,
     params: Vec<(String, String)>,
 }
 
-/// パラメーター列から [`DigestChallenge`] を組み立てる。採用できないチャレンジは `None`。
+/// Builds a [`DigestChallenge`] from a list of parameters. A challenge that cannot be adopted is
+/// `None`.
 ///
-/// 採用しないのは次の 3 つ。いずれも「無理に使うと誤った `Authorization` を送ることになる」ため、
-/// 黙って見送って 401 を表面化させる方が診断しやすい。
+/// The following three are not adopted. In every case forcing the use "would send a wrong
+/// `Authorization`", so it is easier to diagnose by silently passing over it and surfacing the
+/// 401.
 ///
-/// - `nonce` が無い（検算のしようがない）
-/// - `algorithm` が未知（ハッシュ関数を選べない）
-/// - `qop` はあるが `auth` を含まない（`auth-int` のみ。ボディのハッシュは払えない）
+/// - There is no `nonce` (there is no way to verify).
+/// - The `algorithm` is unknown (a hash function cannot be chosen).
+/// - There is a `qop` but it does not contain `auth` (only `auth-int`; the hash of the body
+///   cannot be paid for).
 fn challenge_from_params(params: &[(String, String)]) -> Option<DigestChallenge> {
     let find = |name: &str| {
         params
@@ -220,13 +234,13 @@ fn challenge_from_params(params: &[(String, String)]) -> Option<DigestChallenge>
     };
 
     let nonce = find("nonce")?.to_string();
-    // `algorithm` の省略時は MD5（RFC 7616 §3.3）。
+    // When `algorithm` is omitted it is MD5 (RFC 7616 §3.3).
     let algorithm = match find("algorithm") {
         Some(value) => DigestAlgorithm::parse(value)?,
         None => DigestAlgorithm::Md5,
     };
     let qop_auth = match find("qop") {
-        // `qop="auth, auth-int"` のようにカンマ区切りで並ぶ。
+        // They are listed comma-separated, as in `qop="auth, auth-int"`.
         Some(list) => {
             let has_auth = list
                 .split(',')
@@ -236,7 +250,7 @@ fn challenge_from_params(params: &[(String, String)]) -> Option<DigestChallenge>
             }
             true
         }
-        // qop 無し＝RFC 2069 形式。nc / cnonce を送らない古い計算式になる。
+        // No qop means the RFC 2069 form. It is the old formula that does not send nc / cnonce.
         None => false,
     };
 
@@ -249,17 +263,18 @@ fn challenge_from_params(params: &[(String, String)]) -> Option<DigestChallenge>
     })
 }
 
-/// 1 つの `WWW-Authenticate` ヘッダー値を、スキームごとのチャレンジへ分解する。
+/// Splits one `WWW-Authenticate` header value into challenges, one per scheme.
 ///
-/// 1 行に複数スキームが並ぶ形（`Basic realm="x", Digest realm="y", nonce="z"`）も RFC 9110
-/// §11.6.1 が許しているため対応する。カンマ区切りの各要素を見て、
-/// **`スキーム名 パラメーター名=値` の形（`=` の前に空白がある）なら新しいチャレンジの始まり**、
-/// `パラメーター名=値` だけなら直前のチャレンジへの追加、と判定する。
+/// A form where several schemes are listed on one line (`Basic realm="x", Digest realm="y",
+/// nonce="z"`) is also allowed by RFC 9110 §11.6.1, so it is supported. Looking at each
+/// comma-separated element, it is judged as follows: **the form `scheme-name param-name=value`
+/// (there is whitespace before the `=`) is the start of a new challenge**, and a bare
+/// `param-name=value` is an addition to the preceding challenge.
 fn split_challenges(value: &str) -> Vec<RawChallenge> {
     let mut challenges: Vec<RawChallenge> = Vec::new();
     for item in split_top_level_commas(value) {
         let Some(eq) = item.find('=') else {
-            // `=` を含まない＝パラメーターを持たない裸のスキーム名（`Negotiate` 等）。
+            // No `=` means a bare scheme name with no parameters (`Negotiate`, etc.).
             challenges.push(RawChallenge {
                 scheme: item,
                 params: Vec::new(),
@@ -269,12 +284,12 @@ fn split_challenges(value: &str) -> Vec<RawChallenge> {
         let (name_part, value_part) = item.split_at(eq);
         let value_part = unquote(&value_part[1..]);
         match name_part.trim().rsplit_once(char::is_whitespace) {
-            // `Digest realm` → スキームとパラメーター名。新しいチャレンジが始まる。
+            // `Digest realm` → a scheme and a parameter name. A new challenge starts.
             Some((scheme, name)) => challenges.push(RawChallenge {
                 scheme: scheme.trim().to_string(),
                 params: vec![(name.trim().to_string(), value_part)],
             }),
-            // 素のパラメーター。直前のチャレンジに属する（先頭に来たら捨てる）。
+            // A bare parameter. It belongs to the preceding challenge (dropped if it comes first).
             None => {
                 if let Some(current) = challenges.last_mut() {
                     current
@@ -287,7 +302,7 @@ fn split_challenges(value: &str) -> Vec<RawChallenge> {
     challenges
 }
 
-/// 引用符の外側にあるカンマだけで分割する（`qop="auth, auth-int"` を割らない）。
+/// Splits only at commas outside quotes (so `qop="auth, auth-int"` is not split).
 fn split_top_level_commas(value: &str) -> Vec<String> {
     let mut items = Vec::new();
     let mut current = String::new();
@@ -322,7 +337,7 @@ fn split_top_level_commas(value: &str) -> Vec<String> {
         .collect()
 }
 
-/// quoted-string なら引用符を外してエスケープを解く。token ならそのまま。
+/// For a quoted-string, strips the quotes and resolves the escapes. A token is left as it is.
 fn unquote(value: &str) -> String {
     let trimmed = value.trim();
     let Some(inner) = trimmed
@@ -346,12 +361,12 @@ fn unquote(value: &str) -> String {
     out
 }
 
-/// quoted-string の中身として安全な形へ直す（`\` と `"` をエスケープ）。
+/// Converts a value into a form safe as the content of a quoted-string (escapes `\` and `"`).
 fn quote_escape(value: &str) -> String {
     value.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-/// バイト列を 16 進小文字にする（Digest の各値は小文字 16 進で送る）。
+/// Turns bytes into lowercase hexadecimal (each Digest value is sent in lowercase hex).
 fn hex_lower(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -360,10 +375,10 @@ fn hex_lower(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
 
-    // ─── チャレンジ解析 ─────────────────────────────────────────────────
+    // ─── Challenge parsing ───────────────────────────────────────────────
 
     fn parse_one(value: &str) -> DigestChallenge {
-        select_digest_challenge(std::iter::once(value)).expect("Digest チャレンジを採用する")
+        select_digest_challenge(std::iter::once(value)).expect("a Digest challenge is adopted")
     }
 
     #[test]
@@ -380,21 +395,21 @@ mod tests {
 
     #[test]
     fn test_algorithm_defaults_to_md5_when_absent() {
-        // RFC 7616 §3.3: algorithm 省略時は MD5。
+        // RFC 7616 §3.3: when algorithm is omitted it is MD5.
         let c = parse_one(r#"Digest realm="r", nonce="n", qop="auth""#);
         assert_eq!(c.algorithm, DigestAlgorithm::Md5);
     }
 
     #[test]
     fn test_qop_absent_means_rfc2069_mode() {
-        // qop が無い古いサーバー。nc / cnonce を送らない計算式になる。
+        // An old server with no qop. It is the formula that does not send nc / cnonce.
         let c = parse_one(r#"Digest realm="r", nonce="n""#);
         assert!(!c.qop_auth);
     }
 
     #[test]
     fn test_challenge_without_nonce_is_rejected() {
-        // nonce が無ければ検算のしようがない。採用せず 401 を表面化させる。
+        // Without a nonce there is no way to verify. It is not adopted and the 401 is surfaced.
         assert!(
             select_digest_challenge(std::iter::once(r#"Digest realm="r", qop="auth""#)).is_none()
         );
@@ -412,21 +427,23 @@ mod tests {
 
     #[test]
     fn test_auth_int_only_is_rejected_but_auth_in_list_is_accepted() {
-        // auth-int はボディ全体のハッシュを要求する。ストリーミング PUT に載せられないので見送る。
+        // auth-int requires a hash of the whole body. It cannot be put on a streaming PUT, so it
+        // is passed over.
         assert!(
             select_digest_challenge(std::iter::once(
                 r#"Digest realm="r", nonce="n", qop="auth-int""#
             ))
             .is_none()
         );
-        // 一覧に auth が含まれていれば採用する（引用符内のカンマで割らないことの検証も兼ねる）。
+        // If auth is in the list it is adopted (this also verifies that it is not split at the
+        // comma inside the quotes).
         let c = parse_one(r#"Digest realm="r", nonce="n", qop="auth, auth-int""#);
         assert!(c.qop_auth);
     }
 
     #[test]
     fn test_multiple_schemes_in_one_header_value() {
-        // RFC 9110 §11.6.1 は 1 行に複数スキームを並べることを許している。
+        // RFC 9110 §11.6.1 allows several schemes to be listed on one line.
         let c = parse_one(r#"Basic realm="legacy", Digest realm="dav", nonce="n", qop="auth""#);
         assert_eq!(c.realm, "dav");
         assert_eq!(c.nonce(), "n");
@@ -439,37 +456,39 @@ mod tests {
 
     #[test]
     fn test_strongest_algorithm_wins_across_header_lines() {
-        // サーバーが MD5 と SHA-256 を別々の行で提示する典型（RFC 7616 §3.9.1 の例と同形）。
+        // The typical case where a server presents MD5 and SHA-256 on separate lines (the same
+        // form as the example in RFC 7616 §3.9.1).
         let values = [
             r#"Digest realm="r", nonce="n", qop="auth", algorithm=MD5"#,
             r#"Digest realm="r", nonce="n", qop="auth", algorithm=SHA-256"#,
         ];
-        let c = select_digest_challenge(values.into_iter()).expect("採用する");
+        let c = select_digest_challenge(values.into_iter()).expect("it is adopted");
         assert_eq!(c.algorithm, DigestAlgorithm::Sha256);
-        // 順序が逆でも同じ結論になること（先勝ちで弱い方を掴まない）。
+        // The same conclusion even in the reverse order (the weaker one is not grabbed by
+        // first-come-first-served).
         let reversed = [
             r#"Digest realm="r", nonce="n", qop="auth", algorithm=SHA-512-256"#,
             r#"Digest realm="r", nonce="n", qop="auth", algorithm=MD5"#,
         ];
-        let c = select_digest_challenge(reversed.into_iter()).expect("採用する");
+        let c = select_digest_challenge(reversed.into_iter()).expect("it is adopted");
         assert_eq!(c.algorithm, DigestAlgorithm::Sha512_256);
     }
 
     #[test]
     fn test_unusable_digest_does_not_shadow_a_usable_one() {
-        // auth-int のみの SHA-256 と、使える MD5 が並ぶとき。強い方を選ぼうとして
-        // 採用不可のチャレンジに引きずられないこと。
+        // When a SHA-256 with only auth-int and a usable MD5 are listed together. In trying to
+        // choose the stronger one, it must not be dragged onto the unadoptable challenge.
         let values = [
             r#"Digest realm="r", nonce="n", qop="auth-int", algorithm=SHA-256"#,
             r#"Digest realm="r", nonce="n", qop="auth", algorithm=MD5"#,
         ];
-        let c = select_digest_challenge(values.into_iter()).expect("MD5 の方を採用する");
+        let c = select_digest_challenge(values.into_iter()).expect("the MD5 one is adopted");
         assert_eq!(c.algorithm, DigestAlgorithm::Md5);
     }
 
     #[test]
     fn test_quoted_escapes_are_unwrapped() {
-        // realm に引用符を含むサーバー（`\"` でエスケープされて届く）。
+        // A server whose realm contains quotes (they arrive escaped as `\"`).
         let c = parse_one(r#"Digest realm="say \"hi\"", nonce="n\\x", qop="auth""#);
         assert_eq!(c.realm, r#"say "hi""#);
         assert_eq!(c.nonce(), r"n\x");
@@ -477,18 +496,19 @@ mod tests {
 
     #[test]
     fn test_unquoted_token_values_are_accepted() {
-        // 引用符を付けずに送るサーバーもある（RFC 上 nonce は quoted-string だが実装差がある）。
+        // Some servers send values without quotes (by the RFC the nonce is a quoted-string, but
+        // implementations differ).
         let c = parse_one("Digest realm=r, nonce=n, qop=auth, algorithm=MD5");
         assert_eq!(c.realm, "r");
         assert_eq!(c.nonce(), "n");
         assert!(c.qop_auth);
     }
 
-    // ─── レスポンス算出（RFC の公式テストベクタ） ────────────────────────
+    // ─── Response computation (the official test vectors of the RFC) ─────
 
     #[test]
     fn test_rfc7616_md5_test_vector() {
-        // RFC 7616 §3.9.1。
+        // RFC 7616 §3.9.1.
         let c = parse_one(
             r#"Digest realm="http-auth@example.org", qop="auth, auth-int", algorithm=MD5, nonce="7ypf/xlj9XXwfDPEoM4URrv/xwf94BcCAzFZH4GiTo0v", opaque="FQhe/qaU925kfnzjCev0ciny7QMkPqMAFRtzCUYo5tdS""#,
         );
@@ -515,7 +535,7 @@ mod tests {
 
     #[test]
     fn test_rfc7616_sha256_test_vector() {
-        // RFC 7616 §3.9.1。MD5 と同じ入力で、SHA-256 のときの期待値。
+        // RFC 7616 §3.9.1. With the same input as MD5, the expected value for SHA-256.
         let c = parse_one(
             r#"Digest realm="http-auth@example.org", qop="auth, auth-int", algorithm=SHA-256, nonce="7ypf/xlj9XXwfDPEoM4URrv/xwf94BcCAzFZH4GiTo0v", opaque="FQhe/qaU925kfnzjCev0ciny7QMkPqMAFRtzCUYo5tdS""#,
         );
@@ -538,7 +558,8 @@ mod tests {
 
     #[test]
     fn test_rfc2617_md5_test_vector() {
-        // RFC 2617 §3.5。realm / nonce / cnonce が RFC 7616 の例と別系統の既知ベクタ。
+        // RFC 2617 §3.5. A known vector whose realm / nonce / cnonce come from a different line
+        // than the RFC 7616 example.
         let c = parse_one(
             r#"Digest realm="testrealm@host.com", qop="auth,auth-int", nonce="dcd98b7102dd2f0e8b11d0f600bfb0c093", opaque="5ccc069c403ebaf9f0171e9517f40e41""#,
         );
@@ -558,13 +579,14 @@ mod tests {
 
     #[test]
     fn test_rfc2069_mode_omits_nc_and_cnonce() {
-        // qop 無しのときは nc / cnonce をヘッダーへ載せない（載せると検算が合わない）。
+        // Without qop, nc / cnonce are not put in the header (putting them in would break the
+        // verification).
         let c = parse_one(r#"Digest realm="r", nonce="n""#);
         let header = c.authorization("alice", "secret", "PROPFIND", "/dav/", 1, "cafebabe");
         assert!(!header.contains("nc="), "got {header}");
         assert!(!header.contains("cnonce="), "got {header}");
         assert!(!header.contains("qop="), "got {header}");
-        // 期待値は RFC 2069 の式 H(HA1:nonce:HA2)。
+        // The expected value is the RFC 2069 formula H(HA1:nonce:HA2).
         let ha1 = DigestAlgorithm::Md5.hash("alice:r:secret");
         let ha2 = DigestAlgorithm::Md5.hash("PROPFIND:/dav/");
         let expected = DigestAlgorithm::Md5.hash(&format!("{ha1}:n:{ha2}"));
@@ -598,8 +620,9 @@ mod tests {
 
     #[test]
     fn test_webdav_method_and_encoded_uri_go_into_ha2() {
-        // WebDAV 独自動詞と、パーセントエンコード済みのパスがそのまま HA2 に入ること
-        // （ワイヤ上の request-target と 1 文字でも違うとサーバーの検算が合わない）。
+        // WebDAV's own verb and the percent-encoded path go into HA2 as they are (if they differ
+        // from the request-target on the wire by even one character, the server's verification
+        // does not match).
         let c = parse_one(r#"Digest realm="r", nonce="n", qop="auth""#);
         let uri = "/dav/My%20Docs/";
         let header = c.authorization("alice", "secret", "PROPFIND", uri, 1, "cn");
@@ -629,6 +652,9 @@ mod tests {
             a.chars()
                 .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
         );
-        assert_ne!(a, b, "毎回同じ cnonce ではリプレイ耐性が無い");
+        assert_ne!(
+            a, b,
+            "the same cnonce every time gives no replay resistance"
+        );
     }
 }

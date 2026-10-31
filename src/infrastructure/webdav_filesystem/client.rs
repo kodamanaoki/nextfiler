@@ -1,34 +1,39 @@
-//! reqwest 上に構築した薄い WebDAV クライアント（#870）。
+//! A thin WebDAV client built on reqwest (#870).
 //!
-//! WebDAV（RFC 4918）は HTTP 拡張であり、独自の動詞（`PROPFIND` / `MKCOL` / `COPY` / `MOVE`）と
-//! XML マルチステータス応答を使う。本モジュールはそれらを既存の reqwest + rustls スタックの上へ
-//! 直接載せる（高水準クレートを挟まないのは、`davs://` の証明書 TOFU 用カスタム
-//! [`ClientConfig`](rustls::ClientConfig) を適用し、転送のストリーミングを自分で制御するため）。
+//! WebDAV (RFC 4918) is an HTTP extension and uses its own verbs (`PROPFIND` / `MKCOL` / `COPY` /
+//! `MOVE`) and XML multistatus responses. This module puts them directly on top of the existing
+//! reqwest + rustls stack (no high-level crate is placed in between, so that the custom
+//! [`ClientConfig`](rustls::ClientConfig) for the certificate TOFU of `davs://` can be applied and
+//! the streaming of transfers can be controlled by ourselves).
 //!
-//! # リダイレクトを自動追従しない理由
+//! # Why redirects are not followed automatically
 //!
-//! Apache `mod_dav` 等はコレクションを末尾 `/` なしで叩くと 301 を返す。reqwest の既定
-//! ポリシーはリダイレクト時にメソッドを GET へ落とすため、`PROPFIND` が壊れる。そこで
-//! 自動追従を無効化し、**末尾 `/` を補って 1 回だけ再試行**する（[`WebDavClient::send_with_slash_retry`]）。
+//! Apache `mod_dav` and others return a 301 when a collection is addressed without a trailing
+//! `/`. reqwest's default policy drops the method to GET on a redirect, which breaks `PROPFIND`.
+//! So automatic following is disabled, and the request is **retried once with a trailing `/`
+//! added** ([`WebDavClient::send_with_slash_retry`]).
 //!
-//! 再試行を掛けるのは、対象がコレクションであり得る動詞（`PROPFIND` / `DELETE` / `COPY` /
-//! `MOVE`）だけ。`MKCOL` の URL は常に `/` 終端で、`PUT` / `GET` の対象はファイルのため、
-//! `/` を補うこと自体が意味を成さない。それらで 3xx を受けたときは追従せず、
-//! [`map_status`] が原因の手掛かり（末尾 `/` かベース URL か）を載せたエラーにする（#962）。
+//! The retry is applied only to the verbs whose target can be a collection (`PROPFIND` /
+//! `DELETE` / `COPY` / `MOVE`). The URL of `MKCOL` always ends in `/`, and the target of `PUT` /
+//! `GET` is a file, so adding a `/` makes no sense at all. When a 3xx is received for those, it
+//! is not followed, and [`map_status`] turns it into an error carrying a hint about the cause
+//! (the trailing `/` or the base URL) (#962).
 //!
-//! `DELETE` / `COPY` / `MOVE` はこの再試行に**依存している**。対象がコレクションかを
-//! 事前に調べる `PROPFIND` を廃した（#960）ため、末尾 `/` を要求するサーバーへの対応は
-//! この経路しか無い。
+//! `DELETE` / `COPY` / `MOVE` **depend on** this retry. Since the `PROPFIND` that checked in
+//! advance whether the target is a collection was abolished (#960), this route is the only
+//! support for servers that require a trailing `/`.
 //!
-//! # 認証（Basic / Digest の自動選択）
+//! # Authentication (automatic choice between Basic / Digest)
 //!
-//! 資格情報があれば、まず `Basic` を載せて送る。サーバーが `401` に
-//! `WWW-Authenticate: Digest` を添えて返したら、そのチャレンジを学習して**同じ要求を 1 回だけ
-//! 再送**する（[`WebDavClient::send_authorized`]）。以降のリクエストは学習済みチャレンジから
-//! Digest ヘッダーを毎回算出する。接続ダイアログに方式の選択欄は無く、サーバーの提示に従う（#961）。
+//! If there are credentials, the request is first sent with `Basic`. When the server answers a
+//! `401` with `WWW-Authenticate: Digest` attached, that challenge is learned and **the same
+//! request is resent just once** ([`WebDavClient::send_authorized`]). From then on, the Digest
+//! header is computed every time from the learned challenge. The connection dialog has no field
+//! for choosing the method; it follows what the server presents (#961).
 //!
-//! Digest の `Authorization` はメソッドと request-target を含むため、Basic のように
-//! **固定ヘッダー値を使い回せない**。そのためリクエスト組み立て時に毎回計算する。
+//! The Digest `Authorization` contains the method and the request-target, so unlike Basic **a
+//! fixed header value cannot be reused**. It is therefore computed every time the request is
+//! assembled.
 
 use crate::domain::error::AppError;
 use crate::infrastructure::cert_tofu::platform_trust::WindowsChainVerifier;
@@ -49,96 +54,108 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// 平文 WebDAV（`webdav://`）の既定ポート（HTTP）。
+/// The default port (HTTP) of plain WebDAV (`webdav://`).
 pub const WEBDAV_DEFAULT_PORT_HTTP: u16 = 80;
-/// TLS WebDAV（`davs://`）の既定ポート（HTTPS）。
+/// The default port (HTTPS) of TLS WebDAV (`davs://`).
 pub const WEBDAV_DEFAULT_PORT_HTTPS: u16 = 443;
 
-/// PROPFIND で要求するプロパティ。`allprop` はサーバー独自プロパティまで返して重いため、
-/// 一覧表示に必要な 5 つだけを明示的に要求する。
+/// The properties requested by PROPFIND. `allprop` is heavy because it returns even a server's own
+/// properties, so only the 5 needed for the listing are requested explicitly.
 ///
-/// `creationdate` は作成日時列（#1748）用で、**RFC 4918 の任意プロパティ**。対応していない
-/// サーバーはそれだけを 404 の propstat へ入れて返す（`parse_multistatus` が 2xx 側の値だけを
-/// 採るので他のプロパティは無傷）。要求に足しても PROPFIND 全体が失敗しないことは
-/// wsgidav / Nextcloud で実測済み。
+/// `creationdate` is for the creation-time column (#1748) and is an **optional property of
+/// RFC 4918**. A server that does not support it returns just that in a 404 propstat
+/// (`parse_multistatus` takes only the values on the 2xx side, so the other properties are
+/// intact). It has been measured with wsgidav / Nextcloud that adding it to the request does not
+/// make the whole PROPFIND fail.
 const PROPFIND_BODY: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 <D:propfind xmlns:D="DAV:"><D:prop>
 <D:resourcetype/><D:getcontentlength/><D:getlastmodified/><D:displayname/><D:creationdate/>
 </D:prop></D:propfind>"#;
 
-/// WebDAV サーバー 1 台に対する HTTP クライアント。
+/// An HTTP client for one WebDAV server.
 ///
-/// reqwest の内部コネクションプールが HTTP 接続の再利用を担うため、本型は接続の
-/// ライフサイクル管理を持たない（`Clone` は安価で、内部クライアントを共有する）。
+/// reqwest's internal connection pool handles the reuse of HTTP connections, so this type has no
+/// connection lifecycle management (`Clone` is cheap and shares the inner client).
 #[derive(Clone)]
 pub struct WebDavClient {
     http: reqwest::Client,
-    /// `https://host:port` 形式のオリジン（末尾 `/` なし）。リクエスト用なので**ポートは常に
-    /// 明示する**（Digest の `uri` はワイヤ上の request-target と一致していなければならず、
-    /// 省略の有無で揺らすと算出値が合わなくなる）。外部アプリへ渡す URL は
-    /// [`web_url`](WebDavClient::web_url) が別に組み立てる。
+    /// The origin in the form `https://host:port` (no trailing `/`). It is for requests, so **the
+    /// port is always explicit** (the Digest `uri` must match the request-target on the wire, and
+    /// making it vary depending on whether the port is omitted would make the computed value not
+    /// match). The URL handed to external applications is built separately by
+    /// [`web_url`](WebDavClient::web_url).
     origin: String,
-    /// オリジンの構成要素。外部アプリ／ブラウザー用 URL（#1030）が既定ポートを省くために持つ
-    /// （`origin` を作るときに手元にある値をそのまま残す。文字列から逆に切り出すと、区切りの
-    /// `:` がホスト名側にも現れうるぶんだけ壊れやすい）。
+    /// The components of the origin. Kept so that the URL for external applications / the browser
+    /// (#1030) can omit the default port (the values at hand when `origin` was built are kept as
+    /// they are; cutting them back out of the string is more fragile, because the separating `:`
+    /// can also appear on the host-name side).
     host: String,
     port: u16,
     secure: bool,
-    /// ユーザー名とパスワード。匿名アクセスなら `None`（`Authorization` を送らない）。
+    /// The user name and password. `None` for anonymous access (no `Authorization` is sent).
     credentials: Option<Credentials>,
-    /// サーバーから学習した Digest チャレンジと nonce カウンタ。未学習なら `None`（＝Basic）。
+    /// The Digest challenge learned from the server and the nonce counter. `None` if not learned
+    /// (i.e. Basic).
     ///
-    /// `Clone` した複製と**状態を共有する**（`WebDavClient` は転送のたびに clone されるため、
-    /// 学習を共有しないと接続ごとに 401 往復を繰り返すことになる）。
+    /// **State is shared** with clones made by `Clone` (a `WebDavClient` is cloned for every
+    /// transfer, so without sharing what is learned, every connection would repeat the 401 round
+    /// trip).
     digest: Arc<Mutex<Option<DigestState>>>,
-    /// サーバーの認証要求を一度でも満たせたか（401 以外の応答を受け取ったか）。
+    /// Whether the server's authentication demand has ever been satisfied (whether a response
+    /// other than 401 has been received).
     ///
-    /// [`refresh_auth_for_transfer`](WebDavClient::refresh_auth_for_transfer) が
-    /// 「探りの 1 往復が要るか」を決めるために読む。`digest` と同じく clone 間で共有する。
+    /// [`refresh_auth_for_transfer`](WebDavClient::refresh_auth_for_transfer) reads it to decide
+    /// "whether a probing round trip is needed". Like `digest`, it is shared between clones.
     auth_settled: Arc<AtomicBool>,
-    /// TLS ハンドシェイクで捕捉したサーバー証明書（`davs://` のときのみ）。
-    /// TOFU プローブ（[`CertMode::CaptureOnly`]）が受理判断のために読む。
+    /// The server certificate captured in the TLS handshake (only for `davs://`).
+    /// The TOFU probe ([`CertMode::CaptureOnly`]) reads it to decide whether to accept.
     captured: Option<Arc<Mutex<Option<CapturedCert>>>>,
-    /// この接続は無効化済みか（切断・削除。#1593）。一度立てたら戻らない。
+    /// Whether this connection has been invalidated (disconnect / delete; #1593). Once set it
+    /// never goes back.
     ///
-    /// `digest` / `auth_settled` と同じく **clone 間で共有する**。クライアントは転送のたびに
-    /// clone されるので、共有しないと無効化が転送中の複製に届かない。
+    /// Like `digest` / `auth_settled`, it is **shared between clones**. The client is cloned for
+    /// every transfer, so without sharing, the invalidation would not reach a clone in the middle
+    /// of a transfer.
     retired: Arc<AtomicBool>,
-    /// 無効化エラーに載せるエンドポイント表記（`davs://host:port`）。
+    /// The endpoint notation put in the invalidation error (`davs://host:port`).
     endpoint: String,
 }
 
-/// 接続 1 つ分の資格情報。
+/// The credentials of one connection.
 #[derive(Clone)]
 struct Credentials {
     user: String,
     password: String,
-    /// `Basic base64(user:password)` 形式のヘッダー値（RFC 7617）。値が固定なので事前に作る。
+    /// The header value in the form `Basic base64(user:password)` (RFC 7617). The value is fixed,
+    /// so it is built in advance.
     basic: String,
 }
 
-/// 学習済み Digest チャレンジと、その nonce に対する通し番号。
+/// The learned Digest challenge and the sequence number for that nonce.
 struct DigestState {
     challenge: DigestChallenge,
-    /// 直近に送った `nc`。次のリクエストで 1 増やしてから使う（1 始まり）。
+    /// The `nc` sent most recently. It is incremented by 1 before use in the next request
+    /// (1-based).
     nc: u32,
 }
 
 impl WebDavClient {
-    /// 接続先とタイムアウトからクライアントを構築する。
+    /// Builds a client from the destination and the timeouts.
     ///
-    /// `secure` が真なら HTTPS で接続し、サーバー証明書は公的 CA ではなく指紋 TOFU
-    /// （`trusted_certs`）で検証する（自己署名証明書の NAS へ接続できるようにするため）。
-    /// この時点ではネットワークアクセスは行わない。
+    /// If `secure` is true it connects over HTTPS, and the server certificate is verified not by
+    /// a public CA but by the fingerprint TOFU (`trusted_certs`) (so that it can connect to a NAS
+    /// with a self-signed certificate). No network access is made at this point.
     ///
-    /// # タイムアウトの与え方
+    /// # How the timeouts are given
     ///
-    /// リクエスト全体の上限（`timeout`）は**設けない**。大きなファイルのダウンロード／
-    /// アップロードは正常でも長時間かかるため、全体上限を置くと転送が打ち切られてしまう。
-    /// 代わりに接続確立（`connect_timeout`）と**無通信時間**（`read_timeout`）に上限を設け、
-    /// 無応答サーバーでのハングだけを防ぐ。
-    // 接続先の同定（host/port/secure）・認証（user/password）・TLS 検証（trusted_certs/cert_mode）・
-    // タイムアウト 2 種と、いずれも独立した関心のため素直に並べる（FTP の `establish` と同方針）。
+    /// **No** limit on the whole request (`timeout`) is set. Downloading / uploading a large file
+    /// normally takes a long time, so a limit on the whole would cut the transfer off. Instead,
+    /// limits are set on connection establishment (`connect_timeout`) and on the **idle time**
+    /// (`read_timeout`), preventing only a hang on an unresponsive server.
+    // The identification of the destination (host/port/secure), the authentication
+    // (user/password), the TLS verification (trusted_certs/cert_mode) and the two timeouts are
+    // all independent concerns, so they are simply listed (the same policy as FTP's
+    // `establish`).
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         host: &str,
@@ -157,12 +174,14 @@ impl WebDavClient {
         let mut builder = http_client::builder()
             .connect_timeout(connect_timeout)
             .read_timeout(read_timeout)
-            // リダイレクトでメソッドが GET へ落ちるのを防ぐ（モジュールドキュメント参照）。
+            // Prevents the method from dropping to GET on a redirect (see the module
+            // documentation).
             .redirect(reqwest::redirect::Policy::none());
         let mut captured = None;
         if secure {
-            // TOFU に加えて Windows 証明書ストアでも検証し、Office 直リンクを出してよいかの
-            // 材料にする（#1035）。判定はハンドシェイク中に済み、追加の往復は発生しない。
+            // In addition to TOFU, it is also verified against the Windows certificate store, as
+            // material for deciding whether a direct Office link may be offered (#1035). The
+            // judgment is finished during the handshake and causes no additional round trip.
             let (tls_config, captured_cell) = build_tofu_tls_config(
                 trusted_certs,
                 host,
@@ -170,7 +189,8 @@ impl WebDavClient {
                 cert_mode,
                 Some(Arc::new(WindowsChainVerifier)),
             );
-            // Arc<ClientConfig> の中身を取り出す（TOFU 構築直後のため参照は 1 つ）。
+            // Takes out the contents of the Arc<ClientConfig> (right after the TOFU construction
+            // there is only one reference).
             let config = Arc::try_unwrap(tls_config).unwrap_or_else(|arc| (*arc).clone());
             builder = builder.use_preconfigured_tls(config);
             captured = Some(captured_cell);
@@ -204,36 +224,42 @@ impl WebDavClient {
         })
     }
 
-    /// TLS ハンドシェイクで捕捉したサーバー証明書を返す（未接続・平文なら `None`）。
+    /// Returns the server certificate captured in the TLS handshake (`None` if not connected or
+    /// plain text).
     pub fn captured_cert(&self) -> Option<CapturedCert> {
         self.captured.as_ref()?.lock().unwrap().clone()
     }
 
-    /// **Windows の証明書ストアで検証できた**証明書で TLS が張られているか（#1035）。
+    /// Whether the TLS was established with a certificate that **could be verified by the Windows
+    /// certificate store** (#1035).
     ///
-    /// 直近のハンドシェイクの判定結果を読むだけで、ネットワークにも触れず待ちも発生しない
-    /// （実行のたびに呼ばれる `document_url` から使う）。平文接続・未ハンドシェイク・判定失敗は
-    /// すべて偽 ＝ 外部アプリへ渡さない側へ倒れる。項目を実行できる時点で列挙のために
-    /// ハンドシェイクは済んでいるため、実運用で「未ハンドシェイクだから偽」にはならない。
+    /// It only reads the result of the most recent handshake's judgment, touching neither the
+    /// network nor causing any wait (it is used from `document_url`, which is called at every
+    /// execution). A plain-text connection, no handshake yet, and a failed judgment all fall to
+    /// false, i.e. to the side that does not hand it to external applications. By the time an item
+    /// can be executed the handshake has been done for the enumeration, so in real use it never
+    /// becomes "false because there has been no handshake".
     pub fn has_platform_trusted_cert(&self) -> bool {
         self.captured_cert()
             .is_some_and(|captured| captured.platform_trusted)
     }
 
-    /// テスト用: ハンドシェイクの捕捉結果を差し込む（TLS サーバーを立てずに判定を検証する）。
+    /// For tests: plugs in the captured result of a handshake (to verify the judgment without
+    /// standing up a TLS server).
     #[cfg(test)]
     pub(crate) fn set_captured_cert_for_test(&self, captured: CapturedCert) {
         let cell = self
             .captured
             .as_ref()
-            .expect("捕捉セルを持つのは secure なクライアントだけ");
+            .expect("only a secure client has a capture cell");
         *cell.lock().unwrap() = Some(captured);
     }
 
-    /// ルートへ `OPTIONS` を投げて TLS ハンドシェイクだけを成立させる（TOFU プローブ用）。
+    /// Sends `OPTIONS` to the root to establish only the TLS handshake (for the TOFU probe).
     ///
-    /// **ステータスは検査しない**。401 でもハンドシェイクは完了しており、証明書の捕捉という
-    /// 目的は果たせるため（認証の検証は [`validate_access`](Self::validate_access) が担う）。
+    /// **The status is not checked.** Even with a 401 the handshake has completed, so the purpose
+    /// of capturing the certificate is achieved (verifying the authentication is the job of
+    /// [`validate_access`](Self::validate_access)).
     pub async fn probe_handshake(&self) -> Result<(), AppError> {
         let url = format!("{}/", self.origin);
         self.send_authorized(&url, "OPTIONS /", &|u: &str| {
@@ -243,19 +269,20 @@ impl WebDavClient {
         .map(|_| ())
     }
 
-    /// 資格情報とパスの妥当性を事前検証する（`PROPFIND Depth: 0`）。
+    /// Pre-verifies the validity of the credentials and path (`PROPFIND Depth: 0`).
     ///
-    /// 遅延接続のファイルシステムは資格情報が誤っていてもこの時点では失敗せず、背景の初回
-    /// 列挙で初めて認証エラーになる。接続ダイアログのフローでは保存・キャッシュの**前に**
-    /// 本関数で確かめ、失敗ならユーザーへ即時に提示する。
+    /// A lazily connecting file system does not fail at this point even if the credentials are
+    /// wrong, and only gets an authentication error in the background initial enumeration. In the
+    /// connection dialog flow, this function is used to check **before** saving and caching, and
+    /// on failure the error is shown to the user immediately.
     pub async fn validate_access(&self, path: &str) -> Result<(), AppError> {
         self.propfind(path, 0).await.map(|_| ())
     }
 
-    /// サーバー上の絶対パス（デコード済み）から、リクエスト用の絶対 URL を組み立てる。
+    /// Builds an absolute URL for requests from an absolute path on the server (already decoded).
     ///
-    /// 各セグメントをパーセントエンコードする（`/` は区切りとして保つ）。`as_collection` が
-    /// 真なら末尾に `/` を付ける（コレクション操作でのリダイレクトを避ける）。
+    /// Each segment is percent-encoded (`/` is kept as the separator). If `as_collection` is true
+    /// a trailing `/` is added (to avoid a redirect on collection operations).
     pub fn url_for(&self, path: &str, as_collection: bool) -> String {
         let encoded = encode_path(path);
         let mut url = format!("{}{}", self.origin, encoded);
@@ -265,65 +292,74 @@ impl WebDavClient {
         url
     }
 
-    /// サーバー上の絶対パス（デコード済み）から、**外部アプリ／ブラウザーへ渡す** URL を作る
-    /// （#1030）。
+    /// Builds the URL **handed to external applications / the browser** from an absolute path on
+    /// the server (already decoded) (#1030).
     ///
-    /// [`url_for`](Self::url_for) と違い既定ポート（443 / 80）を省く。NextFiler 自身の
-    /// リクエストではないため request-target の一致という制約が無く、人間が見る URL でもある
-    /// （`https://host:443/…` は貼り付け先で不審に見える）。資格情報は載せない — Office /
-    /// ブラウザーは NextFiler の資格情報を共有しないので、自分で尋ねる必要がある。
+    /// Unlike [`url_for`](Self::url_for), it omits the default port (443 / 80). It is not a
+    /// request of NextFiler itself, so there is no constraint of matching the request-target, and
+    /// it is also a URL that humans look at (`https://host:443/…` looks suspicious where it is
+    /// pasted). Credentials are not included — Office / the browser do not share NextFiler's
+    /// credentials, so they have to ask for them themselves.
     pub fn web_url(&self, path: &str) -> String {
         crate::domain::cloud_web_url::webdav_web_url(&self.host, self.port, path, self.secure)
     }
 
-    /// 資格情報を持つ接続か（匿名なら偽）。外部アプリへ URL を渡してよいかの判断に使う
-    /// （#1030）— NextFiler の資格情報は Office / ブラウザーへ引き継がれない。
+    /// Whether this is a connection with credentials (false for anonymous). Used to decide whether
+    /// a URL may be handed to an external application (#1030) — NextFiler's credentials are not
+    /// carried over to Office / the browser.
     ///
-    /// **「認証が通ったか」ではない**（それは `auth_settled` の担当で、こちらは設定の有無だけを
-    /// 見る。ネットワークに触れないので実行の分岐に使える）。
+    /// **It is not "did authentication pass"** (that is the job of `auth_settled`; this only
+    /// looks at whether it is configured. It does not touch the network, so it can be used for a
+    /// branch at execution).
     pub fn has_credentials(&self) -> bool {
         self.credentials.is_some()
     }
 
-    /// 接続先のホスト名（#2714。仮想ごみ箱の元の場所の identity）。
+    /// The host name of the destination (#2714; the identity of the original location of the
+    /// Virtual Trash).
     pub fn host(&self) -> &str {
         &self.host
     }
 
-    /// 接続先のポート（#2714）。
+    /// The port of the destination (#2714).
     pub fn port(&self) -> u16 {
         self.port
     }
 
-    /// 資格情報のユーザー名。匿名接続は空文字（#2714。`endpoint_profile` の `user` と同じ規則）。
+    /// The user name of the credentials. An anonymous connection is the empty string (#2714; the
+    /// same rule as `user` of `endpoint_profile`).
     pub fn user(&self) -> &str {
         self.credentials.as_ref().map_or("", |c| c.user.as_str())
     }
 
-    /// HTTPS 接続か（`davs://`）。
+    /// Whether this is an HTTPS connection (`davs://`).
     pub fn is_secure(&self) -> bool {
         self.secure
     }
 
-    /// **この接続を恒久的に無効化する**（切断・削除。#1593）。
+    /// **Permanently invalidates this connection** (disconnect / delete; #1593).
     ///
-    /// 以後 [`request`](Self::request) が [`AppError::FileSystemRetired`] を返すため、この
-    /// クライアント（とその複製）経由のリクエストはワイヤに乗らない。WebDAV は接続プールを
-    /// 持たない代わりに**資格情報をクライアントが保持している**ので、ホルダーのキャッシュから
-    /// 外すだけでは、タブや実行中ジョブが掴んだままの複製で操作を続けられてしまう。
+    /// From then on [`request`](Self::request) returns [`AppError::FileSystemRetired`], so no
+    /// request through this client (and its clones) reaches the wire. WebDAV has no connection
+    /// pool, but in its place **the client holds the credentials**, so merely removing it from the
+    /// holder's cache would let tabs and running jobs keep operating through the clones they
+    /// still hold.
     pub fn retire(&self) {
         self.retired.store(true, Ordering::Release);
     }
 
-    /// 認証ヘッダーを載せたリクエストビルダーを作る。**無効化済みなら組み立てを拒否する**。
+    /// Builds a request builder with the authentication header attached. **Refuses to build if
+    /// invalidated.**
     ///
-    /// Digest を学習済みなら**ここで毎回**ヘッダーを算出する（値がメソッドと request-target に
-    /// 依存するため）。未学習なら Basic の固定値、資格情報が無ければ何も載せない。
+    /// If Digest has been learned, the header is computed **here every time** (because the value
+    /// depends on the method and the request-target). If not learned, the fixed Basic value; if
+    /// there are no credentials, nothing is attached.
     ///
-    /// 戻り値を `Result` にしているのは、無効化の検査を**構造で強制する**ため（#1593）。
-    /// 本クライアントのリクエストは（ストリーミング転送を含めて）すべてここを通るので、
-    /// ここが `Result` である限り、新しい操作を足しても検査を書き忘れるとコンパイルが通らない。
-    /// メソッドごとにガードを置く形だと、入口を足すたびに漏れが再発する（#1274 と同型）。
+    /// The return value is a `Result` in order to **enforce the invalidation check by structure**
+    /// (#1593). Every request of this client (including streaming transfers) passes through here,
+    /// so as long as this is a `Result`, adding a new operation and forgetting to write the check
+    /// does not compile. With a guard placed per method, a leak would recur every time an entry
+    /// point is added (the same shape as #1274).
     fn request(&self, method: Method, url: &str) -> Result<RequestBuilder, AppError> {
         if self.retired.load(Ordering::Acquire) {
             return Err(AppError::FileSystemRetired(self.endpoint.clone()));
@@ -336,33 +372,37 @@ impl WebDavClient {
         })
     }
 
-    /// このリクエストに載せる `Authorization` の値。匿名なら `None`。
+    /// The value of `Authorization` to attach to this request. `None` for anonymous.
     fn authorization_value(&self, method: &Method, url: &str) -> Option<String> {
         let credentials = self.credentials.as_ref()?;
         let mut guard = self.digest.lock().unwrap();
         let Some(state) = guard.as_mut() else {
             return Some(credentials.basic.clone());
         };
-        // 同じ nonce を使い回す間は nc を単調増加させる（サーバーのリプレイ検出のため）。
+        // While the same nonce is reused, nc is increased monotonically (for the server's replay
+        // detection).
         state.nc += 1;
         Some(state.challenge.authorization(
             &credentials.user,
             &credentials.password,
             method.as_str(),
-            // Digest の `uri` はワイヤ上の request-target と一致していなければならない。
+            // The Digest `uri` must match the request-target on the wire.
             url_path(url),
             state.nc,
             &generate_cnonce(),
         ))
     }
 
-    /// 401 応答から Digest チャレンジを学習する。学習して**再送する価値がある**なら真。
+    /// Learns a Digest challenge from a 401 response. True if, having learned it, **a resend is
+    /// worthwhile**.
     ///
-    /// 同じ nonce を学習し直しても結果は変わらない（パスワード違いが典型）。その場合は偽を返し、
-    /// 401 をそのまま表面化させる — さもないと毎リクエストが 2 往復に増えるだけになる。
+    /// Learning the same nonce again does not change the result (a wrong password is the typical
+    /// case). In that case it returns false and surfaces the 401 as it is — otherwise every
+    /// request would just grow to 2 round trips.
     fn learn_digest_challenge(&self, response: &Response) -> bool {
         if self.credentials.is_none() {
-            // 匿名アクセスに Digest チャレンジを返されても払える資格情報が無い。
+            // Even if a Digest challenge is returned to anonymous access, there are no credentials
+            // to pay with.
             return false;
         }
         let values = response
@@ -384,19 +424,22 @@ impl WebDavClient {
         true
     }
 
-    /// 学習済みの Digest を使っているか（転送前の nonce 取り直しが要るかの判定）。
+    /// Whether a learned Digest is in use (the judgment of whether the nonce must be re-fetched
+    /// before a transfer).
     ///
-    /// ライブ検証（`live_server_test`）が「実際に Digest へ切り替わったか」を確かめるためにも
-    /// 読む。Basic / Digest の選択はサーバー任せなので、結果を見ないと区別が付かない。
+    /// The live verification (`live_server_test`) also reads it to check "did it actually switch
+    /// to Digest". The choice between Basic / Digest is left to the server, so the two cannot be
+    /// told apart without looking at the result.
     pub(crate) fn uses_digest(&self) -> bool {
         self.digest.lock().unwrap().is_some()
     }
 
-    /// リクエストを送り、`401` に Digest チャレンジが付いていたら学習して 1 回だけ再送する。
+    /// Sends a request, and if the `401` carries a Digest challenge, learns it and resends just
+    /// once.
     ///
-    /// `build` は同じ要求を組み立て直すためのファクトリ。再組み立てで
-    /// [`request`](Self::request) が走り、学習したばかりのチャレンジから `Authorization` が
-    /// 作り直される。再送は 1 回限りで、2 回目の 401 はそのまま返す。
+    /// `build` is a factory for assembling the same request again. The reassembly runs
+    /// [`request`](Self::request), and `Authorization` is rebuilt from the challenge that was just
+    /// learned. The resend happens only once, and a second 401 is returned as it is.
     async fn send_authorized<F>(
         &self,
         url: &str,
@@ -422,22 +465,26 @@ impl WebDavClient {
         Ok(response)
     }
 
-    /// 401 以外を受け取ったことを記録する（認証は満たせている＝方式が確定した）。
+    /// Records that something other than 401 was received (the authentication is satisfied, i.e.
+    /// the method has been settled).
     fn note_auth_outcome(&self, response: &Response) {
         if response.status() != StatusCode::UNAUTHORIZED {
             self.auth_settled.store(true, Ordering::Relaxed);
         }
     }
 
-    /// 認証ヘッダー付きのリクエストビルダーを外部へ渡す（ストリーミング転送用）。
+    /// Hands a request builder with the authentication header to the outside (for streaming
+    /// transfers).
     ///
-    /// ストリーミングは 401 を受けても再送できないため、事前に
-    /// [`refresh_auth_for_transfer`](Self::refresh_auth_for_transfer) を通しておくこと。
+    /// A stream cannot be resent after a 401, so pass through
+    /// [`refresh_auth_for_transfer`](Self::refresh_auth_for_transfer) beforehand.
     ///
-    /// なお Digest の `nc` は**ここで確定する**。転送の送信はこの後（別スレッド）で始まるため、
-    /// 複数の転送を並行に組み立てると `nc` がワイヤ上で前後し得る。`nc` の順序まで検査する
-    /// サーバー（Apache の `AuthDigestNcCheck On`。既定は Off）では拒否され得るが、順序を
-    /// 保証するには転送の組み立てを直列化するしかなく、代償に見合わないため許容している。
+    /// Note that the Digest `nc` is **fixed here**. The sending of the transfer starts after this
+    /// (on another thread), so when several transfers are assembled in parallel, `nc` can go out
+    /// of order on the wire. A server that checks even the order of `nc` (Apache's
+    /// `AuthDigestNcCheck On`; the default is Off) may reject it, but guaranteeing the order would
+    /// require serializing the assembly of transfers, which is not worth the cost, so this is
+    /// tolerated.
     pub fn authorized_request(
         &self,
         method: Method,
@@ -446,28 +493,33 @@ impl WebDavClient {
         self.request(method, url)
     }
 
-    /// ストリーミング転送（`GET` / `PUT`）の直前に、認証を整えておく。
+    /// Gets the authentication in order just before a streaming transfer (`GET` / `PUT`).
     ///
-    /// 転送は 401 を受けても再送できない（`PUT` はボディを送信ストリームから消費済みで、`GET` は
-    /// 共通ダウンロード層がビルダーを 1 本しか持たない）。そこで転送前に安価な `OPTIONS` を
-    /// 投げておく。投げるのは次の 2 つの場合だけで、それ以外は往復を発生させない。
+    /// A transfer cannot be resent after a 401 (for `PUT` the body has already been consumed from
+    /// the sending stream, and for `GET` the common download layer holds only one builder). So a
+    /// cheap `OPTIONS` is sent before the transfer. It is sent only in the following 2 cases, and
+    /// otherwise causes no round trip.
     ///
-    /// - **Digest 利用中**: nonce には寿命があり（Apache `mod_auth_digest` の既定は 300 秒）、
-    ///   長時間のコピージョブ中に失効すると**大きなアップロードが最後まで送り終えてから
-    ///   401 で捨てられる**。失効していれば新しい nonce をここで学習する。
-    /// - **まだ一度も認証を通せていない**: 転送がこのクライアントで最初のリクエストになると、
-    ///   Basic のまま送って 401 で終わり、しかもストリーミング経路は学習しないので**再試行しても
-    ///   永久に失敗する**。実際には転送より先に列挙・stat（`PROPFIND`）が走るため滅多に起きないが、
-    ///   その順序は遠くの呼び出し側が決めており、ここで保証されているわけではない。
+    /// - **Digest in use**: a nonce has a lifetime (the default of Apache `mod_auth_digest` is 300
+    ///   seconds), and if it expires during a long copy job, **a large upload is thrown away with
+    ///   a 401 only after it has been sent to the very end**. If it has expired, the new nonce is
+    ///   learned here.
+    /// - **Authentication has never yet been passed**: if the transfer is the first request of
+    ///   this client, it is sent with Basic and ends in a 401, and since the streaming route does
+    ///   not learn, it **fails forever even on retry**. In practice it rarely happens because the
+    ///   enumeration / stat (`PROPFIND`) runs before the transfer, but that order is decided by a
+    ///   distant caller and is not guaranteed here.
     ///
-    /// 匿名（資格情報なし）では何もしない。応答も捨てる — ここでの目的は認証の確定だけで、
-    /// 対象の存在や権限は転送本体が判定する。
+    /// For anonymous (no credentials) it does nothing. It also discards the response — the purpose
+    /// here is only to settle the authentication, and the existence of the target and the
+    /// permissions are judged by the transfer itself.
     pub async fn refresh_auth_for_transfer(&self, url: &str) {
         if self.credentials.is_none() {
             return;
         }
         if !self.uses_digest() && self.auth_settled.load(Ordering::Relaxed) {
-            // Basic で通ることが確認済みのサーバー。固定ヘッダーで足りるので探る必要が無い。
+            // A server confirmed to pass with Basic. A fixed header is enough, so there is no need
+            // to probe.
             return;
         }
         let _ = self
@@ -477,16 +529,17 @@ impl WebDavClient {
             .await;
     }
 
-    /// リクエストを送り、**末尾 `/` の不足を指しているリダイレクト**なら `/` を補って
-    /// 1 回だけ再試行する。
+    /// Sends a request, and if it is a **redirect that points at a missing trailing `/`**, adds
+    /// the `/` and retries just once.
     ///
-    /// `build` は同じリクエストを URL 違いで 2 度組み立てるためのファクトリ。
+    /// `build` is a factory for assembling the same request twice with different URLs.
     ///
-    /// 再試行は転送先が「同じパス＋`/`」のときに限る。3xx は末尾 `/` 以外の理由でも返る
-    /// （http→https 昇格、パス書き換え等）ため、無条件に再試行すると
-    /// **本来の 3xx とその `Location` が 2 回目の応答で上書きされて診断が消える**うえ、
-    /// ファイル相手に `/` 付き URL を投げることになる（COPY/MOVE では `Depth: infinity` まで
-    /// 付いてしまう）。判定は [`is_trailing_slash_redirect`]。
+    /// The retry is limited to when the destination is "the same path + `/`". A 3xx is also
+    /// returned for reasons other than a trailing `/` (an http→https upgrade, path rewriting,
+    /// etc.), so retrying unconditionally would **overwrite the original 3xx and its `Location`
+    /// with the second response and lose the diagnosis**, and would also send a `/`-terminated URL
+    /// to a file (and for COPY/MOVE even `Depth: infinity` would be attached). The judgment is
+    /// [`is_trailing_slash_redirect`].
     async fn send_with_slash_retry<F>(
         &self,
         url: &str,
@@ -501,19 +554,22 @@ impl WebDavClient {
             && !url.ends_with('/')
             && is_trailing_slash_redirect(location_header(&response), url)
         {
-            // コレクションを末尾 `/` なしで叩いた典型例。メソッドを保ったまま再試行する。
+            // The typical case of addressing a collection without a trailing `/`. Retry while
+            // keeping the method.
             let with_slash = format!("{url}/");
             return self.send_authorized(&with_slash, context, &build).await;
         }
         Ok(response)
     }
 
-    /// `PROPFIND` を送り、マルチステータスを解析して返す。
+    /// Sends `PROPFIND`, parses the multistatus and returns it.
     ///
-    /// `depth` は `0`（対象自身のみ＝stat）か `1`（直下の子を含む＝一覧）。
+    /// `depth` is `0` (the target itself only = stat) or `1` (including its direct children = a
+    /// listing).
     pub async fn propfind(&self, path: &str, depth: u8) -> Result<Vec<DavEntry>, AppError> {
         let context = format!("PROPFIND {path}");
-        // Depth:1（一覧）は必ずコレクションなので末尾 `/` を付けてリダイレクトを避ける。
+        // Depth:1 (a listing) is always a collection, so a trailing `/` is added to avoid a
+        // redirect.
         let url = self.url_for(path, depth == 1);
         let response = self
             .send_with_slash_retry(&url, &context, |u| {
@@ -539,10 +595,11 @@ impl WebDavClient {
         parse_multistatus(&body)
     }
 
-    /// `MKCOL`（コレクション作成）。
+    /// `MKCOL` (creating a collection).
     pub async fn mkcol(&self, path: &str) -> Result<(), AppError> {
         let context = format!("MKCOL {path}");
-        // MKCOL の対象は必ずコレクション。URL が既に `/` 終端のため末尾 `/` 再試行は効かない。
+        // The target of MKCOL is always a collection. The URL already ends in `/`, so the
+        // trailing-`/` retry has no effect.
         let url = self.url_for(path, true);
         let response = self
             .send_authorized(&url, &context, &|u: &str| self.request(mkcol_method(), u))
@@ -550,11 +607,13 @@ impl WebDavClient {
         expect_success(&response, &context)
     }
 
-    /// `PUT` で空ファイルを作る。**既存なら作らない**（`If-None-Match: *`、RFC 7232 §3.2）。
-    /// 同名があればサーバーが 412 を返し、中身は変わらない——それを `AlreadyExists` にする（#2627）。
+    /// Creates an empty file with `PUT`. **It does not create one if it already exists**
+    /// (`If-None-Match: *`, RFC 7232 §3.2). If there is one with the same name, the server returns
+    /// 412 and the contents do not change — that is turned into `AlreadyExists` (#2627).
     pub async fn put_empty(&self, path: &str) -> Result<(), AppError> {
         let context = format!("PUT {path}");
-        // 対象はファイルのため末尾 `/` 再試行は行わない（`/` 終端 URL への PUT は別物）。
+        // The target is a file, so the trailing-`/` retry is not done (a PUT to a `/`-terminated
+        // URL is a different thing).
         let url = self.url_for(path, false);
         let response = self
             .send_authorized(&url, &context, &|u: &str| {
@@ -571,10 +630,11 @@ impl WebDavClient {
         expect_success(&response, &context)
     }
 
-    /// `DELETE`。コレクションに対しては（RFC 4918 §9.6 により）再帰削除になる。
+    /// `DELETE`. For a collection it is a recursive deletion (per RFC 4918 §9.6).
     ///
-    /// 対象がコレクションかを**事前に調べない**（#960）。末尾 `/` を要求するサーバーには
-    /// リダイレクト応答から `/` を補って再試行する（#962）ため、種別を知る必要が無い。
+    /// It **does not check in advance** whether the target is a collection (#960). For servers
+    /// that require a trailing `/`, the `/` is added from the redirect response and the request
+    /// is retried (#962), so there is no need to know the kind.
     pub async fn delete(&self, path: &str) -> Result<(), AppError> {
         let context = format!("DELETE {path}");
         let url = self.url_for(path, false);
@@ -584,7 +644,7 @@ impl WebDavClient {
         expect_success(&response, &context)
     }
 
-    /// `COPY`（サーバーサイドコピー）。
+    /// `COPY` (server-side copy).
     pub async fn copy(
         &self,
         src: &str,
@@ -594,7 +654,7 @@ impl WebDavClient {
         self.copy_or_move(copy_method(), src, dest, overwrite).await
     }
 
-    /// `MOVE`（サーバーサイド移動・改名）。
+    /// `MOVE` (server-side move / rename).
     pub async fn mv(
         &self,
         src: &str,
@@ -604,23 +664,25 @@ impl WebDavClient {
         self.copy_or_move(move_method(), src, dest, overwrite).await
     }
 
-    /// `COPY` / `MOVE` の共通実装。宛先は `Destination` ヘッダーに**絶対 URL**で渡す
-    /// （RFC 4918 §10.3）。
+    /// The common implementation of `COPY` / `MOVE`. The destination is passed as an **absolute
+    /// URL** in the `Destination` header (RFC 4918 §10.3).
     ///
-    /// # `Depth` を送らない理由（#960）
+    /// # Why `Depth` is not sent (#960)
     ///
-    /// 以前は対象がコレクションかを PROPFIND で確かめ、`Depth: infinity` / `0` を出し分けて
-    /// いた。しかし RFC 4918 §9.8.3（COPY）・§9.9.2（MOVE）は **`Depth` 省略時の既定を
-    /// infinity** と定めており、非コレクションでは意味を持たない。つまり送らなければ両方とも
-    /// 正しく、種別を知るための往復が丸ごと不要になる。
+    /// It used to check with PROPFIND whether the target was a collection, and chose between
+    /// `Depth: infinity` / `0`. But RFC 4918 §9.8.3 (COPY) and §9.9.2 (MOVE) define the **default
+    /// when `Depth` is omitted as infinity**, and it has no meaning for a non-collection. So if it
+    /// is not sent, both are correct, and the round trip for learning the kind becomes entirely
+    /// unnecessary.
     ///
-    /// 出し分けは危険でもあった: `Depth: 0` はコレクションの COPY では「配下を含めない」という
-    /// **別の操作**を意味し（§9.8.3）、MOVE では 400 になる（§9.9.2 が infinity 以外を禁じる）。
-    /// 種別判定を外した以上、既定に委ねるのが唯一安全な選択になる。
+    /// Choosing between them was also dangerous: `Depth: 0` means, for a COPY of a collection, a
+    /// **different operation** that "does not include what is under it" (§9.8.3), and for MOVE it
+    /// is a 400 (§9.9.2 forbids anything other than infinity). Now that the kind check is gone,
+    /// leaving it to the default is the only safe choice.
     ///
-    /// 送信元 URL も `/` なしで送り、必要なら末尾 `/` 再試行で救う（#962）。ただし
-    /// `Destination` は**送信元 URL の末尾 `/` から一貫して導く**（片方だけコレクション扱いの
-    /// 要求を送らないため）。
+    /// The source URL is also sent without a `/`, and rescued by the trailing-`/` retry if needed
+    /// (#962). However, `Destination` is **derived consistently from the trailing `/` of the
+    /// source URL** (so that a request treating only one side as a collection is not sent).
     async fn copy_or_move(
         &self,
         method: Method,
@@ -634,7 +696,8 @@ impl WebDavClient {
         let dest_as_collection = self.url_for(dest, true);
         let response = self
             .send_with_slash_retry(&src_url, &context, |u| {
-                // 再試行で `/` が補われた＝サーバーがコレクションだと示したのと同じ。
+                // A `/` added by the retry is the same as the server having indicated it is a
+                // collection.
                 let dest_url = if u.ends_with('/') {
                     &dest_as_collection
                 } else {
@@ -646,9 +709,10 @@ impl WebDavClient {
                     .header("Overwrite", if overwrite { "T" } else { "F" }))
             })
             .await?;
-        // `Overwrite: F` の 412 は「宛先が既存」だけを意味する（RFC 4918 §9.8.5 / §9.9.4。
-        // 本クライアントは `If` ヘッダーを送らないので他の前提条件は絡まない）。エラーにせず
-        // 呼び出し側へ返し、衝突解決の判断材料にしてもらう（#960）。
+        // A 412 with `Overwrite: F` means only "the destination already exists" (RFC 4918 §9.8.5
+        // / §9.9.4; this client sends no `If` header, so no other preconditions are involved). It
+        // is not made an error but returned to the caller as material for conflict resolution
+        // (#960).
         if !overwrite && response.status() == StatusCode::PRECONDITION_FAILED {
             return Ok(CopyMoveOutcome::DestinationExists);
         }
@@ -656,22 +720,23 @@ impl WebDavClient {
     }
 }
 
-/// `COPY` / `MOVE` を投げた結果（#960）。
+/// The result of sending `COPY` / `MOVE` (#960).
 ///
-/// 宛先の存在確認に PROPFIND を使わず、`Overwrite: F` で投げて 412 が返るかで判定するため、
-/// 「失敗」ではなく通常の結果として区別する必要がある。
+/// The existence of the destination is not checked with PROPFIND but judged by sending with
+/// `Overwrite: F` and seeing whether a 412 comes back, so it must be distinguished as an ordinary
+/// result rather than a "failure".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CopyMoveOutcome {
-    /// 転送が完了した。
+    /// The transfer completed.
     Completed,
-    /// 宛先が既存で、`Overwrite: F` のため実行されなかった（412）。
+    /// The destination already exists and, because of `Overwrite: F`, nothing was done (412).
     DestinationExists,
 }
 
-/// 成功ステータス以外を [`AppError`] にする。
+/// Turns anything other than a success status into an [`AppError`].
 ///
-/// ステータスではなくレスポンスを受け取るのは、3xx のときに `Location` を診断メッセージへ
-/// 載せるため（#962）。
+/// It takes the response rather than the status so that, for a 3xx, the `Location` can be put in
+/// the diagnostic message (#962).
 fn expect_success(response: &Response, context: &str) -> Result<(), AppError> {
     let status = response.status();
     if status.is_success() {
@@ -681,44 +746,51 @@ fn expect_success(response: &Response, context: &str) -> Result<(), AppError> {
     }
 }
 
-/// リダイレクト先が「同じパスに末尾 `/` を足しただけ」か（＝コレクションを `/` なしで叩いた）。
+/// Whether the redirect destination is "the same path with only a trailing `/` added" (i.e. a
+/// collection was addressed without a `/`).
 ///
-/// **判定できないときは真**とする（手掛かりが無い以上、従来どおり `/` 付きで一度試すのが
-/// 最も有用）。該当するのは `Location` を返さないサーバーと、相対参照（`docs/`）・
-/// スキーム相対参照（`//host/path`）で返すサーバー（RFC 9110 §10.2.2 はどちらも許している）。
+/// **When it cannot be judged, it is true** (with no hint, trying once with a `/` as before is
+/// the most useful). This applies to servers that return no `Location`, and to servers that
+/// return a relative reference (`docs/`) or a scheme-relative reference (`//host/path`) (RFC 9110
+/// §10.2.2 allows both).
 ///
-/// **見るのはパスだけ**でスキーム・ホスト・ポートは比較しない。再試行先は `Location` ではなく
-/// 常に自オリジンの `{url}/` なので、転送先のオリジンが違っても再試行自体は無害だからである。
-/// むしろ比較すると害がある: TLS 終端プロキシの背後にいる Apache は `davs://` で叩いても
-/// `Location` を `http://…/` で組み立てるため、スキーム差で弾くと**末尾 `/` を補えば通る操作が
-/// 失敗する**。逆に純粋な http→https 昇格なら再試行も同じ 3xx を返すだけで、診断は保たれる。
+/// **Only the path is looked at**; the scheme, host and port are not compared. The retry target is
+/// not the `Location` but always `{url}/` on its own origin, so the retry itself is harmless even
+/// if the destination's origin differs. Comparing would in fact do harm: Apache behind a TLS
+/// terminating proxy builds the `Location` as `http://…/` even when addressed over `davs://`, so
+/// rejecting on a scheme difference would make an **operation that would pass with a trailing `/`
+/// added fail**. Conversely, for a pure http→https upgrade the retry just returns the same 3xx, so
+/// the diagnosis is kept.
 ///
-/// 比較は**セグメント単位でパーセントデコードしてから**行う。エスケープする文字の集合は
-/// クライアントとサーバーで一致しない（こちらの `encode_path` は unreserved 以外を全て
-/// エスケープするが、Apache は `(` `)` `+` `,` `&` 等を素通しする）ため、素の文字列一致では
-/// `Report (final)` のような実在する名前で再試行が効かなくなる。16 進の大小差も同様。
+/// The comparison is done **after percent-decoding per segment**. The sets of characters to
+/// escape do not match between client and server (our `encode_path` escapes everything other than
+/// unreserved characters, but Apache lets `(` `)` `+` `,` `&` etc. pass through), so a plain
+/// string match would make the retry ineffective for real names such as `Report (final)`. The same
+/// goes for differences in hexadecimal case.
 fn is_trailing_slash_redirect(location: Option<&str>, url: &str) -> bool {
     let Some(location) = location else {
         return true;
     };
-    // スキーム相対参照（`//host/path`）はパス扱いすると必ず不一致になる。基準 URL 無しでは
-    // 解決できないので判定不能扱い。
+    // A scheme-relative reference (`//host/path`) would never match if treated as a path. It
+    // cannot be resolved without a base URL, so it is treated as indeterminate.
     if location.starts_with("//") {
         return true;
     }
     let target = url_path(location);
     if !target.starts_with('/') {
-        // 相対参照。基準 URL 無しでは解決できないので判定不能扱い。
+        // A relative reference. It cannot be resolved without a base URL, so it is treated as
+        // indeterminate.
         return true;
     }
     decode_path_segments(target) == format!("{}/", decode_path_segments(url_path(url)))
 }
 
-/// URL からパス部分（スキーム・オーソリティ・クエリ・フラグメントを除く）を返す。
-/// 相対 URL（`/dav/docs/`）はそのまま。オーソリティのみなら `/`。
+/// Returns the path part of a URL (without the scheme, authority, query and fragment).
+/// A relative URL (`/dav/docs/`) is left as it is. If there is only an authority, `/`.
 fn url_path(url: &str) -> &str {
-    // スキーム区切りとみなすのは、パス・クエリ・フラグメントが始まる**前**に現れた `://` だけ
-    // （`/dav/docs/?next=http://x/y` のクエリ内の `://` をスキームと取り違えない）。
+    // Only a `://` that appears **before** the path, query and fragment begin is taken as the
+    // scheme separator (so the `://` inside the query of `/dav/docs/?next=http://x/y` is not
+    // mistaken for the scheme).
     let path = match url.find("://") {
         Some(scheme_end) if !url[..scheme_end].contains(['/', '?', '#']) => {
             let after_scheme = &url[scheme_end + 3..];
@@ -733,7 +805,7 @@ fn url_path(url: &str) -> &str {
     path.split('#').next().unwrap_or(path)
 }
 
-/// リダイレクト応答か（末尾 `/` 補完の再試行判定に使う）。
+/// Whether this is a redirect response (used to decide the trailing-`/` completion retry).
 fn is_redirect(status: StatusCode) -> bool {
     matches!(
         status,
@@ -744,8 +816,8 @@ fn is_redirect(status: StatusCode) -> bool {
     )
 }
 
-/// WebDAV 独自メソッド。`Method::from_bytes` は妥当なトークンなら失敗しないため
-/// `expect` で確定させる。
+/// WebDAV's own methods. `Method::from_bytes` does not fail for a valid token, so it is settled
+/// with `expect`.
 fn propfind_method() -> Method {
     Method::from_bytes(b"PROPFIND").expect("PROPFIND is a valid HTTP method token")
 }
@@ -762,8 +834,9 @@ fn move_method() -> Method {
     Method::from_bytes(b"MOVE").expect("MOVE is a valid HTTP method token")
 }
 
-/// サーバー上の絶対パス（デコード済み）の各セグメントをパーセントエンコードする。
-/// 区切りの `/` は保つ。空パスはリクエスト対象が要るのでルート `/` へ寄せる。
+/// Percent-encodes each segment of an absolute path on the server (already decoded).
+/// The separating `/` is kept. An empty path needs a request target, so it is moved to the root
+/// `/`.
 pub fn encode_path(path: &str) -> String {
     if path.is_empty() {
         return "/".to_string();
@@ -771,11 +844,12 @@ pub fn encode_path(path: &str) -> String {
     crate::domain::cloud_web_url::encode_url_path(path)
 }
 
-/// サーバーパスを比較用に正規化する（末尾 `/` を落とす。ルートは `/` のまま）。
+/// Normalizes a server path for comparison (drops the trailing `/`; the root stays `/`).
 ///
-/// **デコードは行わない**。既にデコード済みのサーバーパス（`VirtualPath::WebDav` の `path`）へ
-/// 適用するためのもので、ここでデコードすると名前に `%` を含む項目を壊す
-/// （実名 `100%20off` が `100 off` になり、href 由来のパスと一致しなくなる）。
+/// **It does not decode.** It is meant to be applied to a server path that is already decoded
+/// (the `path` of `VirtualPath::WebDav`), and decoding here would break an item whose name
+/// contains `%` (the real name `100%20off` would become `100 off` and no longer match the path
+/// derived from the href).
 pub fn normalize_server_path(path: &str) -> String {
     let trimmed = path.trim_end_matches('/');
     if trimmed.is_empty() {
@@ -785,22 +859,26 @@ pub fn normalize_server_path(path: &str) -> String {
     }
 }
 
-/// `<href>` の値を、サーバー上の絶対パス（デコード済み・末尾 `/` なし）へ正規化する。
+/// Normalizes the value of `<href>` into an absolute path on the server (decoded, with no
+/// trailing `/`).
 ///
-/// href は絶対 URL（`https://host:port/dav/a`）と絶対パス（`/dav/a`）のどちらもあり得る
-/// （IIS は前者を返す）。ルートだけは `/` を保つ。**href はパーセントエンコードされている前提**
-/// なのでデコードする。デコード済みのパスには [`normalize_server_path`] を使うこと。
+/// An href can be either an absolute URL (`https://host:port/dav/a`) or an absolute path
+/// (`/dav/a`) (IIS returns the former). Only the root keeps its `/`. **The href is assumed to be
+/// percent-encoded**, so it is decoded. For an already decoded path, use
+/// [`normalize_server_path`].
 pub fn href_to_server_path(href: &str) -> String {
-    // 絶対 URL（`https://host:port/dav/a`）ならスキーム＋オーソリティを取り除く。
-    // クエリ・フラグメントは href には現れない想定だが、`url_path` が併せて落とす。
+    // For an absolute URL (`https://host:port/dav/a`), the scheme + authority are removed.
+    // A query and a fragment are not expected to appear in an href, but `url_path` drops them as
+    // well.
     normalize_server_path(&decode_path_segments(url_path(href)))
 }
 
-/// URL のパスをセグメント単位でパーセントデコードする（区切りと末尾 `/` は保つ）。
+/// Percent-decodes the path of a URL per segment (the separators and the trailing `/` are kept).
 ///
-/// セグメント単位なのは、デコードに失敗したセグメント（不正な UTF-8 等）の影響をそこだけに
-/// 留め、残りのパスを保つため（そのセグメントはエンコードされたまま残す。表示・比較の材料で
-/// あって失敗させる価値はない）。**`%2F` は区切りの `/` へ戻る**点は全体デコードと変わらない。
+/// It is per segment so that the effect of a segment that fails to decode (invalid UTF-8, etc.)
+/// is confined to that segment and the rest of the path is kept (that segment is left encoded;
+/// it is material for display and comparison and is not worth failing over). **`%2F` goes back to
+/// the separating `/`**, which is no different from decoding the whole.
 fn decode_path_segments(path: &str) -> String {
     path.split('/')
         .map(|seg| {
@@ -850,12 +928,12 @@ mod tests {
             c.url_for("/dav/docs", true),
             "https://cloud.example.com:443/dav/docs/"
         );
-        // 既に `/` で終わっていれば二重に付けない。
+        // If it already ends in `/`, it is not added twice.
         assert_eq!(
             c.url_for("/dav/docs/", true),
             "https://cloud.example.com:443/dav/docs/"
         );
-        // コレクション扱いしないときは付けない。
+        // When it is not treated as a collection, it is not added.
         assert_eq!(
             c.url_for("/dav/a.txt", false),
             "https://cloud.example.com:443/dav/a.txt"
@@ -886,7 +964,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(c.url_for("/dav", false), "http://nas.local:80/dav");
-        // 資格情報なし（匿名）なら Authorization ヘッダーを付けない。
+        // Without credentials (anonymous), no Authorization header is attached.
         assert!(c.credentials.is_none());
         assert!(
             c.authorization_value(&Method::GET, "http://nas.local:80/dav")
@@ -897,7 +975,7 @@ mod tests {
     #[test]
     fn test_basic_auth_header_is_rfc7617_base64() {
         let c = client();
-        // "alice:secret" の base64。Digest 未学習のうちは Basic を載せる。
+        // The base64 of "alice:secret". While Digest has not been learned, Basic is attached.
         assert_eq!(
             c.authorization_value(&Method::GET, "https://cloud.example.com:443/dav")
                 .as_deref(),
@@ -921,13 +999,13 @@ mod tests {
 
     #[test]
     fn test_href_to_server_path_from_absolute_url() {
-        // IIS 等は href に絶対 URL を返す。
+        // IIS and others return an absolute URL in href.
         assert_eq!(
             href_to_server_path("https://nas.local:5006/dav/docs/"),
             "/dav/docs"
         );
         assert_eq!(href_to_server_path("http://nas.local/"), "/");
-        // オーソリティのみ（パス無し）。
+        // Only an authority (no path).
         assert_eq!(href_to_server_path("https://nas.local"), "/");
     }
 
@@ -941,7 +1019,7 @@ mod tests {
 
     #[test]
     fn test_href_round_trips_with_encode_path() {
-        // encode_path → href_to_server_path で元のサーバーパスへ戻る。
+        // encode_path → href_to_server_path goes back to the original server path.
         for path in [
             "/dav/My Docs/資料.txt",
             "/dav/a.txt",
@@ -953,7 +1031,8 @@ mod tests {
 
     #[test]
     fn test_normalize_server_path_does_not_decode() {
-        // デコード済みパスへ適用する関数なので、`%` を含む実名を壊さないこと。
+        // It is a function applied to a decoded path, so it must not break a real name that
+        // contains `%`.
         assert_eq!(normalize_server_path("/100%20off"), "/100%20off");
         assert_eq!(normalize_server_path("/dav/docs/"), "/dav/docs");
         assert_eq!(normalize_server_path("/"), "/");
@@ -962,13 +1041,13 @@ mod tests {
 
     #[test]
     fn test_href_and_normalize_agree_for_percent_in_real_name() {
-        // 実名が `100%20off`（リテラルの % を含む）のフォルダー。
-        // サーバーは href を二重エンコードして返す。
+        // A folder whose real name is `100%20off` (containing a literal %).
+        // The server returns the href double-encoded.
         let decoded_path = "/100%20off";
         let href = encode_path(decoded_path); // "/100%2520off"
         assert_eq!(href, "/100%2520off");
-        // href 経由とデコード済みパス経由が同じ文字列に揃うこと
-        // （揃わないと Depth:1 の自己エントリを除外できない）。
+        // The route via the href and the route via the decoded path must line up to the same
+        // string (otherwise the self entry of Depth:1 cannot be excluded).
         assert_eq!(
             href_to_server_path(&href),
             normalize_server_path(decoded_path)
@@ -993,39 +1072,41 @@ mod tests {
     fn test_url_path_strips_authority_query_and_fragment() {
         assert_eq!(url_path("https://nas.local:5006/dav/docs/"), "/dav/docs/");
         assert_eq!(url_path("/dav/docs"), "/dav/docs");
-        // オーソリティのみ（パス無し）。
+        // Only an authority (no path).
         assert_eq!(url_path("https://nas.local"), "/");
         assert_eq!(url_path("/dav/a?x=1#frag"), "/dav/a");
-        // クエリの中の `://` をスキーム区切りと取り違えない（mod_dir はクエリを引き継ぐ）。
+        // The `://` inside a query is not mistaken for the scheme separator (mod_dir carries the
+        // query over).
         assert_eq!(url_path("/dav/docs/?next=http://x/y"), "/dav/docs/");
     }
 
     #[test]
     fn test_is_trailing_slash_redirect_distinguishes_causes() {
         let url = "http://nas.local:80/dav/docs";
-        // 同じパス＋`/`（コレクションを `/` なしで叩いた）→ 再試行する。
+        // The same path + `/` (a collection was addressed without a `/`) → retry.
         assert!(is_trailing_slash_redirect(Some("/dav/docs/"), url));
-        // 絶対 URL で返すサーバー（IIS 等）でも同じ判定になること。
+        // The same judgment even for a server that returns an absolute URL (IIS, etc.).
         assert!(is_trailing_slash_redirect(
             Some("http://nas.local:80/dav/docs/"),
             url
         ));
-        // パスが変わらない転送（http→https 昇格など。`/` は付かない）→ 再試行しない。
+        // A redirect where the path does not change (an http→https upgrade, etc.; no `/` is added)
+        // → do not retry.
         assert!(!is_trailing_slash_redirect(
             Some("https://nas.local/dav/docs"),
             url
         ));
-        // 別パスへの書き換え → 再試行しない。
+        // A rewrite to a different path → do not retry.
         assert!(!is_trailing_slash_redirect(Some("/dav2/docs/"), url));
-        // `Location` を返さないサーバーもある。手掛かりが無いので従来どおり試す。
+        // Some servers return no `Location`. There is no hint, so try as before.
         assert!(is_trailing_slash_redirect(None, url));
     }
 
     #[test]
     fn test_is_trailing_slash_redirect_tolerates_escaping_differences() {
-        // こちらは unreserved 以外を全てエスケープするが、サーバーの集合はもっと緩い
-        // （Apache は `(` `)` `+` 等を素通しする）。素の文字列一致では実在する名前で
-        // 再試行が効かなくなるため、デコードしてから突き合わせる。
+        // We escape everything other than unreserved characters, but the server's set is looser
+        // (Apache lets `(` `)` `+` etc. pass through). A plain string match would make the retry
+        // ineffective for real names, so the values are decoded before being matched.
         assert_eq!(
             encode_path("/dav/Report (final)"),
             "/dav/Report%20%28final%29"
@@ -1039,17 +1120,18 @@ mod tests {
             Some("/dav/plus+dir/"),
             "http://nas.local:80/dav/plus%2Bdir"
         ));
-        // 16 進の大小差も吸収する。
+        // Differences in hexadecimal case are absorbed too.
         assert!(is_trailing_slash_redirect(
             Some("/dav/%e8%b3%87/"),
             "http://nas.local:80/dav/%E8%B3%87"
         ));
-        // 相対参照（RFC 9110 §10.2.2）は基準 URL 無しで解決できない → 判定不能として試す。
+        // A relative reference (RFC 9110 §10.2.2) cannot be resolved without a base URL → try it
+        // as indeterminate.
         assert!(is_trailing_slash_redirect(
             Some("docs/"),
             "http://nas.local:80/dav/docs"
         ));
-        // スキーム相対（`//host/path`）も同じく判定不能。
+        // A scheme-relative one (`//host/path`) is likewise indeterminate.
         assert!(is_trailing_slash_redirect(
             Some("//nas.local/dav/docs/"),
             "http://nas.local:80/dav/docs"
@@ -1058,18 +1140,19 @@ mod tests {
 
     #[test]
     fn test_scheme_difference_does_not_block_the_retry() {
-        // 判定はパスだけを見る。再試行先は `Location` ではなく常に自オリジンの `{url}/` なので、
-        // 転送先のオリジンが違っても再試行は無害。
+        // The judgment looks only at the path. The retry target is not the `Location` but always
+        // `{url}/` on its own origin, so the retry is harmless even if the destination's origin
+        // differs.
         //
-        // TLS 終端プロキシの背後にいる Apache は `davs://` で叩いても `Location` を
-        // `http://…/` で組み立てる。ここでスキーム差を理由に弾くと、末尾 `/` を補えば通る
-        // DELETE / COPY / MOVE が失敗するようになる。
+        // Apache behind a TLS terminating proxy builds the `Location` as `http://…/` even when
+        // addressed over `davs://`. Rejecting on a scheme difference here would make the DELETE /
+        // COPY / MOVE that would pass with a trailing `/` added fail.
         assert!(is_trailing_slash_redirect(
             Some("http://nas.local/dav/docs/"),
             "https://nas.local:443/dav/docs"
         ));
-        // 逆向き（昇格しつつ `/` も付ける）も同様に再試行する。純粋な昇格なら再試行も
-        // 同じ 3xx を返すだけで診断は保たれる。
+        // The reverse direction (upgrading while also adding a `/`) is retried in the same way. For
+        // a pure upgrade the retry just returns the same 3xx, so the diagnosis is kept.
         assert!(is_trailing_slash_redirect(
             Some("https://nas.local/dav/docs/"),
             "http://nas.local:80/dav/docs"
@@ -1084,27 +1167,30 @@ mod tests {
         assert_eq!(move_method().as_str(), "MOVE");
     }
 
-    // ─── リダイレクト応答の扱い（#962） ──────────────────────────────────
+    // ─── Handling of redirect responses (#962) ───────────────────────────
     //
-    // 実サーバー無しで検証するため mockito の HTTP モックを使う。`webdav://`（平文）で
-    // 繋ぐので TLS/TOFU は絡まない。
+    // To verify without a real server, mockito's HTTP mock is used. It connects over
+    // `webdav://` (plain text), so neither TLS nor TOFU is involved.
 
     use crate::infrastructure::webdav_filesystem::test_support::mock_client;
 
-    // ─── retire（#1593）────────────────────────────────────────────────
+    // ─── retire (#1593) ──────────────────────────────────────────────────
 
-    /// 無効化したクライアントは**どの操作もワイヤに乗せない**。
+    /// An invalidated client **puts no operation on the wire**.
     ///
-    /// 見るのはエラーの型だけではなく「モックサーバーへ 1 本も届いていないこと」まで。
-    /// 資格情報を載せたリクエストを送ってからサーバーに断られるのでは、切断・削除の目的
-    /// （消したはずの資格情報で通信させない）を果たしていない。
+    /// What is checked is not only the type of the error but also that "not a single request
+    /// reached the mock server". Sending a request carrying credentials and then being refused by
+    /// the server would not achieve the purpose of disconnecting / deleting (not letting the
+    /// client communicate with the credentials that were supposed to be gone).
     ///
-    /// 全操作を並べるのは、無効化の検査が `request()` という 1 か所に収束していることを
-    /// **外から**確かめるため。どれか 1 つが別経路で組み立てるようになれば、ここで落ちる。
+    /// All operations are listed in order to check **from the outside** that the invalidation check
+    /// converges on the single place `request()`. If any one of them comes to assemble its request
+    /// by another route, this fails.
     #[tokio::test]
     async fn test_retired_client_sends_nothing_for_any_operation() {
         let mut server = mockito::Server::new_async().await;
-        // 使うメソッドを全部「0 回」で張る。1 本でも届いたら `assert` が落ちる。
+        // Every method that is used is set up with "0 times". If even one arrives, the `assert`
+        // fails.
         let mut untouched = Vec::new();
         for method in [
             "PROPFIND", "MKCOL", "PUT", "DELETE", "COPY", "MOVE", "OPTIONS", "GET",
@@ -1137,10 +1223,11 @@ mod tests {
         for result in results {
             assert!(
                 matches!(result, Err(AppError::FileSystemRetired(_))),
-                "無効化済みとして失敗すべき"
+                "it should fail as invalidated"
             );
         }
-        // 認証の下ごしらえも往復を発生させない（応答を捨てる経路なのでエラーは返らない）。
+        // The preparation of authentication also causes no round trip (it is a route that
+        // discards the response, so no error is returned).
         client.refresh_auth_for_transfer(&dst).await;
 
         for mock in untouched {
@@ -1148,17 +1235,18 @@ mod tests {
         }
     }
 
-    /// PROPFIND が作成日時（#1748）を**要求している**こと。
+    /// PROPFIND **requests** the creation time (#1748).
     ///
-    /// 応答側のテストだけでは守れない——mockito は要求本文を解釈せず、こちらが
-    /// `creationdate` を要求していなくても `creationdate` 入りの応答を返す。要求を落とすと
-    /// 実サーバーでだけ静かに空になるので、送っている本文そのものを見る。
+    /// It cannot be protected by the response-side tests alone — mockito does not interpret the
+    /// request body and returns a response containing `creationdate` even if we do not request
+    /// `creationdate`. If the request were dropped, it would silently become empty only on real
+    /// servers, so the body actually sent is examined.
     #[tokio::test]
     async fn test_propfind_requests_the_creation_date() {
         let mut server = mockito::Server::new_async().await;
         let m = server
             .mock("PROPFIND", mockito::Matcher::Any)
-            // `<D:creationdate/>` を DAV: 名前空間の空要素として送っていること。
+            // `<D:creationdate/>` is sent as an empty element in the DAV: namespace.
             .match_body(mockito::Matcher::Regex(r"<D:creationdate\s*/>".to_string()))
             .with_status(207)
             .with_body(r#"<multistatus xmlns="DAV:"></multistatus>"#)
@@ -1170,13 +1258,14 @@ mod tests {
         client
             .propfind("/dav", 1)
             .await
-            .expect("PROPFIND は成功するべき");
+            .expect("PROPFIND should succeed");
 
         m.assert_async().await;
     }
 
-    /// エラーは**どのエンドポイントを手放したのか**まで伝える（`webdav://` / `davs://` の
-    /// 区別を含む）。ここが空だと、複数の接続を開いているときにどれが切れたのか分からない。
+    /// The error conveys even **which endpoint was released** (including the distinction between
+    /// `webdav://` / `davs://`). If this is empty, it is impossible to tell which one was cut when
+    /// several connections are open.
     #[tokio::test]
     async fn test_retired_client_names_the_endpoint_it_released() {
         let client = crate::infrastructure::webdav_filesystem::test_support::secure_client(
@@ -1188,12 +1277,13 @@ mod tests {
             Err(AppError::FileSystemRetired(endpoint)) => {
                 assert_eq!(endpoint, "davs://nas.local:5006");
             }
-            _ => panic!("無効化済みとして失敗すべき"),
+            _ => panic!("it should fail as invalidated"),
         }
     }
 
-    /// **複製にも届く**。クライアントは転送のたびに `clone` されるので、共有しない形で
-    /// フラグを持つと、無効化した瞬間に走っていた転送のクライアントだけ生き残る。
+    /// **It reaches the clones too.** The client is `clone`d for every transfer, so if the flag
+    /// were held in a non-shared form, only the client of a transfer that was running at the
+    /// moment of invalidation would survive.
     #[tokio::test]
     async fn test_retire_reaches_clones() {
         let server = mockito::Server::new_async().await;
@@ -1206,8 +1296,9 @@ mod tests {
         ));
     }
 
-    /// コレクションを末尾 `/` 無しで DELETE して 301 になっても、`/` を補って成功すること。
-    /// （種別を事前に調べなくなった（#960）ため、コレクションは常にこの経路を通る。）
+    /// Even if a DELETE of a collection without a trailing `/` gets a 301, it succeeds by adding
+    /// the `/`. (Since the kind is no longer checked in advance (#960), a collection always goes
+    /// through this route.)
     #[tokio::test]
     async fn test_delete_retries_with_trailing_slash_on_redirect() {
         let mut server = mockito::Server::new_async().await;
@@ -1229,14 +1320,14 @@ mod tests {
         client
             .delete("/dav/docs")
             .await
-            .expect("末尾 / を補った再試行で成功する");
+            .expect("the retry with a trailing / added succeeds");
 
         redirected.assert_async().await;
         succeeded.assert_async().await;
     }
 
-    /// COPY の再試行では `Destination` も `/` 終端へ揃うこと。
-    /// （送信元だけ `/` を補うと、宛先と食い違う要求になる。）
+    /// In the retry of COPY, `Destination` is also aligned to end in `/`.
+    /// (If only the source got a `/` added, the request would disagree with the destination.)
     #[tokio::test]
     async fn test_copy_retry_aligns_destination() {
         let mut server = mockito::Server::new_async().await;
@@ -1253,7 +1344,8 @@ mod tests {
         let succeeded = server
             .mock("COPY", "/dav/src/")
             .match_header("Destination", format!("{base}/dav/dst/").as_str())
-            // 再試行でも Overwrite の指示（＝衝突解決でユーザーが選んだ結果）は保つ。
+            // Even on the retry, the Overwrite instruction (i.e. the result the user chose in
+            // conflict resolution) is kept.
             .match_header("Overwrite", "T")
             .with_status(201)
             .expect(1)
@@ -1264,18 +1356,19 @@ mod tests {
         client
             .copy("/dav/src", "/dav/dst", true)
             .await
-            .expect("再試行で成功する");
+            .expect("the retry succeeds");
 
         redirected.assert_async().await;
         succeeded.assert_async().await;
     }
 
-    /// COPY / MOVE が `Depth` ヘッダーを送らないこと（#960）。
+    /// COPY / MOVE send no `Depth` header (#960).
     ///
-    /// 送るには対象がコレクションかを知る必要があり、そのための PROPFIND が項目ごとの
-    /// 追加往復になっていた。RFC 4918 §9.8.3 / §9.9.2 は省略時の既定を infinity と定めるので、
-    /// **送らない**のが種別を知らずに済ませる唯一の正しい形になる。`Depth: 0` を送ると
-    /// コレクションの COPY は配下を落とし、MOVE は 400 になる。
+    /// Sending it requires knowing whether the target is a collection, and the PROPFIND for that
+    /// was an extra round trip per item. RFC 4918 §9.8.3 / §9.9.2 define the default when omitted
+    /// as infinity, so **not sending it** is the only correct form that gets by without knowing
+    /// the kind. Sending `Depth: 0` would make a COPY of a collection drop what is under it, and
+    /// MOVE would get a 400.
     #[tokio::test]
     async fn test_copy_and_move_send_no_depth_header() {
         let mut server = mockito::Server::new_async().await;
@@ -1302,8 +1395,9 @@ mod tests {
         moved.assert_async().await;
     }
 
-    /// MOVE も同じ経路を通ること、`Overwrite: F`（上書きしない）が正しくワイヤへ出ること。
-    /// メソッド指定の取り違え（COPY と MOVE の入れ替え）はここでしか捕まらない。
+    /// MOVE also goes through the same route, and `Overwrite: F` (do not overwrite) correctly goes
+    /// out on the wire. A mix-up of the method specification (swapping COPY and MOVE) is caught
+    /// only here.
     #[tokio::test]
     async fn test_move_sends_move_method_and_overwrite_false() {
         let mut server = mockito::Server::new_async().await;
@@ -1326,10 +1420,12 @@ mod tests {
         moved.assert_async().await;
     }
 
-    /// `Overwrite: F` の 412 は失敗ではなく「宛先が既存」として返ること（#960）。
+    /// A 412 with `Overwrite: F` is returned not as a failure but as "the destination already
+    /// exists" (#960).
     ///
-    /// 宛先の存在確認 PROPFIND を廃した代わりの判定経路なので、ここがエラーに倒れると
-    /// 衝突解決の問い合わせごと消える（ユーザーに尋ねずに転送が失敗する）。
+    /// This is the judgment route that replaces the PROPFIND that checked the existence of the
+    /// destination, so if it fell to an error, the conflict-resolution prompt would vanish with it
+    /// (the transfer would fail without asking the user).
     #[tokio::test]
     async fn test_copy_reports_destination_exists_on_412() {
         let mut server = mockito::Server::new_async().await;
@@ -1350,8 +1446,9 @@ mod tests {
         attempted.assert_async().await;
     }
 
-    /// `Overwrite: T` で送ったのに 412 が返るのは前提条件の違反ではない（本クライアントは
-    /// `If` ヘッダーを送らない）ので、宛先既存として飲み込まずエラーにすること。
+    /// A 412 coming back although `Overwrite: T` was sent is not a violation of a precondition
+    /// (this client sends no `If` header), so it must be made an error rather than swallowed as
+    /// "the destination already exists".
     #[tokio::test]
     async fn test_412_with_overwrite_true_is_an_error() {
         let mut server = mockito::Server::new_async().await;
@@ -1365,14 +1462,15 @@ mod tests {
         let err = client
             .mv("/dav/src", "/dav/dst", true)
             .await
-            .expect_err("上書き指示付きの 412 は説明が付かないので表面化させる");
+            .expect_err("a 412 with an overwrite instruction is unexplained, so surface it");
         assert!(matches!(err, AppError::AlreadyExists(_)), "got {err:?}");
     }
 
-    /// 末尾 `/` と無関係なリダイレクト（http→https 昇格等）では再試行しないこと。
+    /// No retry for a redirect unrelated to the trailing `/` (an http→https upgrade, etc.).
     ///
-    /// 無条件に再試行すると、本来の 3xx と `Location` が 2 回目の応答で上書きされ、
-    /// #962 で載せた診断が消える（さらにファイル相手に `/` 付き URL を投げてしまう）。
+    /// Retrying unconditionally would overwrite the original 3xx and `Location` with the second
+    /// response and lose the diagnosis added in #962 (and would also send a `/`-terminated URL to a
+    /// file).
     #[tokio::test]
     async fn test_no_retry_when_redirect_is_not_about_trailing_slash() {
         let mut server = mockito::Server::new_async().await;
@@ -1383,7 +1481,7 @@ mod tests {
             .expect(1)
             .create_async()
             .await;
-        // 再試行してしまうと、こちらの 404 で診断が上書きされる。
+        // If it retried, this 404 would overwrite the diagnosis.
         let must_not_hit = server
             .mock("DELETE", "/dav/a.txt/")
             .with_status(404)
@@ -1395,7 +1493,7 @@ mod tests {
         let err = client
             .delete("/dav/a.txt")
             .await
-            .expect_err("転送先が別ホストなのでリダイレクトのまま失敗する");
+            .expect_err("the destination is another host, so it fails as a redirect");
 
         promoted.assert_async().await;
         must_not_hit.assert_async().await;
@@ -1404,13 +1502,14 @@ mod tests {
         assert!(text.contains("https://nas.local/dav/a.txt"), "got {text}");
     }
 
-    /// 既に `/` 終端の URL では再試行しないこと（`//` の二重スラッシュを送らない）。
+    /// No retry for a URL that already ends in `/` (a double slash `//` is not sent).
     ///
-    /// `Location` を返さない 301 を使う。転送先が分かるときは「同じパス＋`/`」判定でも
-    /// 止まってしまい、末尾 `/` ガードそのものを検証できないため。
+    /// A 301 that returns no `Location` is used. When the destination is known, the "same path +
+    /// `/`" judgment would also stop it, and the trailing-`/` guard itself could not be verified.
     ///
-    /// 呼び出し側の `to_server_path` は `/` 終端を作らないが、本メソッドはパス文字列を
-    /// そのまま受ける（末尾 `/` 再試行の 2 回目も同じ経路を通る）ので、ガードは要る。
+    /// The caller's `to_server_path` does not produce a `/` terminator, but this method takes the
+    /// path string as it is (the second attempt of the trailing-`/` retry goes through the same
+    /// route too), so the guard is needed.
     #[tokio::test]
     async fn test_no_retry_when_url_already_ends_with_slash() {
         let mut server = mockito::Server::new_async().await;
@@ -1431,14 +1530,14 @@ mod tests {
         client
             .delete("/dav/docs/")
             .await
-            .expect_err("リダイレクトのまま失敗する");
+            .expect_err("it fails as a redirect");
 
         redirected.assert_async().await;
         doubled.assert_async().await;
     }
 
-    /// `Location` を返さない 301 でも、`/` 無しの URL なら従来どおり 1 回だけ再試行すること
-    /// （転送先が分からない以上、試すのが最も有用）。
+    /// Even for a 301 that returns no `Location`, a URL without a `/` is retried just once as
+    /// before (with the destination unknown, trying is the most useful).
     #[tokio::test]
     async fn test_retry_when_redirect_has_no_location() {
         let mut server = mockito::Server::new_async().await;
@@ -1459,21 +1558,21 @@ mod tests {
         client
             .delete("/dav/docs")
             .await
-            .expect("転送先不明でも `/` 付きで一度試す");
+            .expect("even with an unknown destination it tries once with a `/`");
 
         redirected.assert_async().await;
         succeeded.assert_async().await;
     }
 
-    /// `Location` が ASCII として読めないときは転送先を省き、手掛かりの文面だけ残すこと
-    /// （ヘッダー値の取り出しで panic しない）。
+    /// When `Location` cannot be read as ASCII, the destination is omitted and only the hint text
+    /// remains (extracting the header value does not panic).
     #[tokio::test]
     async fn test_non_ascii_location_is_dropped_not_fatal() {
         let mut server = mockito::Server::new_async().await;
         let _redirected = server
             .mock("PUT", "/dav/a.txt")
             .with_status(301)
-            // 生 UTF-8 のヘッダー値（日本語名を返す NAS を想定）。
+            // A raw UTF-8 header value (assuming a NAS that returns a Japanese name).
             .with_header("Location", "/dav/資料.txt")
             .create_async()
             .await;
@@ -1482,13 +1581,13 @@ mod tests {
         let err = client
             .put_empty("/dav/a.txt")
             .await
-            .expect_err("リダイレクトは失敗として表面化する");
+            .expect_err("a redirect surfaces as a failure");
         let text = err.to_string();
         assert!(text.contains("redirected"), "got {text}");
-        assert!(!text.contains(" -> "), "転送先は省かれる: {text}");
+        assert!(!text.contains(" -> "), "the destination is omitted: {text}");
     }
 
-    /// 再試行しても 301 のままなら、原因の手掛かりを伴うエラーになること。
+    /// If it is still a 301 after the retry, it becomes an error with a hint about the cause.
     #[tokio::test]
     async fn test_delete_reports_redirect_after_failed_retry() {
         let mut server = mockito::Server::new_async().await;
@@ -1509,13 +1608,14 @@ mod tests {
         let err = client
             .delete("/dav/docs")
             .await
-            .expect_err("2 回目も 301 なら失敗する");
+            .expect_err("it fails if the second one is also a 301");
         let text = err.to_string();
         assert!(text.contains("redirected"), "got {text}");
         assert!(text.contains("https://nas.local/dav/docs/"), "got {text}");
     }
 
-    /// 成功でも 3xx でもない応答は従来どおり種別へ写像されること（`expect_success` の回帰）。
+    /// A response that is neither a success nor a 3xx is still mapped to a kind as before (a
+    /// regression guard for `expect_success`).
     #[tokio::test]
     async fn test_failure_status_still_maps_to_kind() {
         let mut server = mockito::Server::new_async().await;
@@ -1526,12 +1626,15 @@ mod tests {
             .await;
 
         let client = mock_client(&server);
-        let err = client.delete("/dav/gone").await.expect_err("404 は失敗");
+        let err = client
+            .delete("/dav/gone")
+            .await
+            .expect_err("a 404 is a failure");
         assert!(matches!(err, AppError::PathNotFound(_)), "got {err:?}");
     }
 
-    /// PUT は末尾 `/` を補う再試行をしない（対象はファイル）。1 回だけ送り、
-    /// 転送先付きのメッセージで失敗すること。
+    /// PUT does not do the retry that adds a trailing `/` (the target is a file). It is sent only
+    /// once and fails with a message carrying the destination.
     #[tokio::test]
     async fn test_put_does_not_retry_with_trailing_slash() {
         let mut server = mockito::Server::new_async().await;
@@ -1547,25 +1650,26 @@ mod tests {
         let err = client
             .put_empty("/dav/a.txt")
             .await
-            .expect_err("リダイレクトは失敗として表面化する");
+            .expect_err("a redirect surfaces as a failure");
 
-        // 再試行していない＝ヒットは 1 回だけ。
+        // No retry was made, i.e. there is only one hit.
         redirected.assert_async().await;
         let text = err.to_string();
         assert!(text.contains("redirected"), "got {text}");
         assert!(text.contains("https://nas.local/dav/a.txt"), "got {text}");
     }
 
-    // ─── Digest 認証（#961） ─────────────────────────────────────────────
+    // ─── Digest authentication (#961) ────────────────────────────────────
     //
-    // チャレンジの解析とレスポンス算出そのものは `digest` モジュールの単体テストが
-    // RFC のテストベクタで固定している。ここで固定するのは**配線**、すなわち
-    // 「401 を受けて 1 回だけ再送する」「nc を増やしながら送り続ける」「無駄な再送をしない」。
+    // The challenge parsing and the response computation themselves are pinned by the unit tests
+    // of the `digest` module with the RFC test vectors. What is pinned here is the **wiring**,
+    // namely "receive a 401 and resend just once", "keep sending while increasing nc", and "make
+    // no pointless resend".
 
     use crate::infrastructure::webdav_filesystem::test_support::anonymous_mock_client;
     use mockito::Matcher;
 
-    /// Digest チャレンジ（`qop=auth` / MD5）。テスト間で使い回す。
+    /// A Digest challenge (`qop=auth` / MD5). Reused across tests.
     fn digest_challenge(nonce: &str) -> String {
         format!(r#"Digest realm="dav", qop="auth", nonce="{nonce}", opaque="op4que""#)
     }
@@ -1574,8 +1678,9 @@ mod tests {
         Matcher::Regex(pattern.to_string())
     }
 
-    /// Basic で送った要求が 401 + Digest チャレンジで弾かれたら、学習して 1 回だけ再送すること。
-    /// 再送の `Authorization` にはメソッド固有の値（`uri` は request-target）が載る。
+    /// If a request sent with Basic is rejected with a 401 + Digest challenge, it is learned and
+    /// resent just once. The resent `Authorization` carries method-specific values (`uri` is the
+    /// request-target).
     #[tokio::test]
     async fn test_retries_once_with_digest_after_401() {
         let mut server = mockito::Server::new_async().await;
@@ -1602,14 +1707,15 @@ mod tests {
         client
             .delete("/dav/a.txt")
             .await
-            .expect("Digest で再送して成功する");
+            .expect("it resends with Digest and succeeds");
 
         challenged.assert_async().await;
         accepted.assert_async().await;
     }
 
-    /// 学習後は以降のリクエストも Digest で送り、同じ nonce の間 `nc` を単調増加させること
-    /// （サーバーのリプレイ検出は nc の重複を拒む）。
+    /// After learning, subsequent requests are also sent with Digest, and `nc` is increased
+    /// monotonically while the same nonce is used (the server's replay detection rejects a
+    /// duplicate nc).
     #[tokio::test]
     async fn test_nc_increments_while_the_nonce_is_reused() {
         let mut server = mockito::Server::new_async().await;
@@ -1620,7 +1726,7 @@ mod tests {
             .with_header("WWW-Authenticate", &digest_challenge("n0nce"))
             .create_async()
             .await;
-        // 学習直後の再送が 1 本目。
+        // The resend right after learning is the first one.
         let first = server
             .mock("DELETE", "/dav/a.txt")
             .match_header("authorization", auth_matches("nc=00000001"))
@@ -1628,7 +1734,8 @@ mod tests {
             .expect(1)
             .create_async()
             .await;
-        // 2 本目以降は 401 を経ずに最初から Digest で送る（往復は増えない）。
+        // From the second on, it is sent with Digest from the start without going through a 401
+        // (the round trips do not increase).
         let second = server
             .mock("DELETE", "/dav/b.txt")
             .match_header("authorization", auth_matches("nc=00000002"))
@@ -1654,7 +1761,8 @@ mod tests {
         third.assert_async().await;
     }
 
-    /// `Basic` しか提示しないサーバーの 401 では再送しないこと（従来どおり認証エラー）。
+    /// No resend on the 401 of a server that presents only `Basic` (an authentication error as
+    /// before).
     #[tokio::test]
     async fn test_no_retry_when_server_offers_only_basic() {
         let mut server = mockito::Server::new_async().await;
@@ -1670,7 +1778,7 @@ mod tests {
         let err = client
             .delete("/dav/a.txt")
             .await
-            .expect_err("401 のまま失敗する");
+            .expect_err("it fails as a 401");
 
         challenged.assert_async().await;
         assert!(
@@ -1679,8 +1787,9 @@ mod tests {
         );
     }
 
-    /// パスワード違いで 401 が続くとき、同じ nonce を学習し直して往復を増やさないこと。
-    /// （再送は 1 回で打ち切られ、合計 2 往復で失敗する。）
+    /// When a 401 continues because of a wrong password, the same nonce is not learned again and
+    /// the round trips do not increase. (The resend is cut off after one, and it fails after 2
+    /// round trips in total.)
     #[tokio::test]
     async fn test_same_nonce_does_not_cause_further_retries() {
         let mut server = mockito::Server::new_async().await;
@@ -1696,9 +1805,9 @@ mod tests {
         let err = client
             .delete("/dav/a.txt")
             .await
-            .expect_err("資格情報が誤っていれば失敗する");
+            .expect_err("it fails if the credentials are wrong");
 
-        // Basic での 1 回 + Digest での再送 1 回。3 回目は無い。
+        // One with Basic + one resend with Digest. There is no third.
         challenged.assert_async().await;
         assert!(
             matches!(err, AppError::AuthenticationError(_)),
@@ -1706,8 +1815,8 @@ mod tests {
         );
     }
 
-    /// 匿名（資格情報なし）では Digest チャレンジを受けても再送しないこと。
-    /// 払える資格情報が無いので 2 回目は同じ 401 になるだけ。
+    /// Anonymous (no credentials) does not resend even on receiving a Digest challenge.
+    /// There are no credentials to pay with, so the second attempt would just be the same 401.
     #[tokio::test]
     async fn test_anonymous_client_does_not_retry() {
         let mut server = mockito::Server::new_async().await;
@@ -1723,13 +1832,13 @@ mod tests {
         client
             .delete("/dav/a.txt")
             .await
-            .expect_err("匿名では 401 のまま");
+            .expect_err("for anonymous it stays a 401");
 
         challenged.assert_async().await;
     }
 
-    /// Basic で通るサーバーだと分かった後は、転送前の確認で往復を発生させないこと
-    /// （Digest でないサーバーに毎回余計な `OPTIONS` を投げない）。
+    /// Once a server is known to pass with Basic, the check before a transfer causes no round
+    /// trip (an extra `OPTIONS` is not sent every time to a server that is not Digest).
     #[tokio::test]
     async fn test_transfer_refresh_is_a_noop_once_basic_is_settled() {
         let mut server = mockito::Server::new_async().await;
@@ -1745,7 +1854,7 @@ mod tests {
             .await;
 
         let client = mock_client(&server);
-        // Basic のまま 204 が返る＝方式が確定した。
+        // A 204 comes back with Basic as it is, i.e. the method has been settled.
         client.delete("/dav/a.txt").await.unwrap();
         let url = client.url_for("/dav/b.txt", false);
         client.refresh_auth_for_transfer(&url).await;
@@ -1753,7 +1862,8 @@ mod tests {
         untouched.assert_async().await;
     }
 
-    /// 匿名（資格情報なし）では転送前の確認そのものを行わないこと（払える資格情報が無い）。
+    /// Anonymous (no credentials) does not perform the check before a transfer at all (there are
+    /// no credentials to pay with).
     #[tokio::test]
     async fn test_transfer_refresh_is_a_noop_for_anonymous() {
         let mut server = mockito::Server::new_async().await;
@@ -1770,10 +1880,11 @@ mod tests {
         untouched.assert_async().await;
     }
 
-    /// 転送がそのクライアントで**最初の**リクエストになっても Digest を学習できること。
+    /// Digest can be learned even when the transfer is the **first** request of that client.
     ///
-    /// ストリーミング（`GET` / `PUT`）は 401 を受けても再送できないため、ここで学習し損ねると
-    /// 再試行しても永久に失敗する。列挙が先に走るという呼び出し順に頼らず、ここで閉じる。
+    /// Streaming (`GET` / `PUT`) cannot be resent after a 401, so failing to learn here would make
+    /// it fail forever even on retry. It is closed here, without relying on the call order in
+    /// which the enumeration runs first.
     #[tokio::test]
     async fn test_transfer_refresh_learns_digest_when_it_is_the_first_request() {
         let mut server = mockito::Server::new_async().await;
@@ -1799,23 +1910,23 @@ mod tests {
 
         challenged.assert_async().await;
         accepted.assert_async().await;
-        // 以後の転送ビルダーは Digest で組み立てられる。
+        // Subsequent transfer builders are assembled with Digest.
         assert!(client.uses_digest());
         let header = client
             .authorization_value(&Method::PUT, &url)
-            .expect("資格情報があるので Authorization は載る");
+            .expect("there are credentials, so Authorization is attached");
         assert!(header.starts_with("Digest "), "got {header}");
     }
 
-    /// Digest 利用中は転送前の `OPTIONS` で nonce を取り直し、以降のリクエストが
-    /// 新しい nonce（と 1 から数え直した nc）で送られること。
+    /// While Digest is in use, the nonce is re-fetched with the `OPTIONS` before a transfer, and
+    /// subsequent requests are sent with the new nonce (and an nc counted again from 1).
     ///
-    /// これが無いと、長時間のコピージョブ中に nonce が失効したとき、アップロードを
-    /// 最後まで送り終えてから 401 で捨てられる（ストリーミングは再送できない）。
+    /// Without this, when the nonce expires during a long copy job, an upload would be thrown away
+    /// with a 401 only after it has been sent to the very end (a stream cannot be resent).
     #[tokio::test]
     async fn test_transfer_refresh_picks_up_a_new_nonce() {
         let mut server = mockito::Server::new_async().await;
-        // 1) 初回の DELETE で Digest を学習する。
+        // 1) Digest is learned with the first DELETE.
         let _challenged = server
             .mock("DELETE", "/dav/a.txt")
             .match_header("authorization", auth_matches("^Basic "))
@@ -1829,7 +1940,7 @@ mod tests {
             .with_status(204)
             .create_async()
             .await;
-        // 2) 転送前の OPTIONS。古い nonce は失効していて、新しいものが返る。
+        // 2) The OPTIONS before the transfer. The old nonce has expired, and a new one is returned.
         let stale = server
             .mock("OPTIONS", "/dav/big.bin")
             .match_header("authorization", auth_matches(r#"nonce="old""#))
@@ -1848,7 +1959,8 @@ mod tests {
             .expect(1)
             .create_async()
             .await;
-        // 3) 実際の転送は新しい nonce で送られる（nc は取り直し後の 2 本目なので 2）。
+        // 3) The actual transfer is sent with the new nonce (nc is 2, because it is the second one
+        // after the re-fetch).
         let uploaded = server
             .mock("PUT", "/dav/big.bin")
             .match_header(
@@ -1871,8 +1983,8 @@ mod tests {
         uploaded.assert_async().await;
     }
 
-    /// #2627: 空 PUT は `If-None-Match: *` を付ける。付けないと既存を空にしてしまう。
-    /// ヘッダーが無いリクエストはモックに一致せず（501）、テストが落ちる。
+    /// #2627: an empty PUT attaches `If-None-Match: *`. Without it, an existing file would be
+    /// emptied. A request without the header does not match the mock (501) and the test fails.
     #[tokio::test]
     async fn put_empty_sends_if_none_match_star() {
         let mut server = mockito::Server::new_async().await;
@@ -1889,8 +2001,9 @@ mod tests {
         mock.assert_async().await;
     }
 
-    /// #2627: 412（同名が既にある）は `AlreadyExists`。汎用エラーに落とすと、作成ジョブが
-    /// 「既存を変えずに断られた」を区別できない。
+    /// #2627: a 412 (one with the same name already exists) is `AlreadyExists`. If it fell to a
+    /// generic error, the create job could not distinguish "refused without changing the existing
+    /// one".
     #[tokio::test]
     async fn put_empty_maps_412_to_already_exists() {
         let mut server = mockito::Server::new_async().await;

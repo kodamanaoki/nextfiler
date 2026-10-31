@@ -1,16 +1,17 @@
-//! WebDAV 接続の共有ホルダー（#870）。
+//! The shared holder of WebDAV connections (#870).
 //!
-//! アプリ全体で 1 インスタンスを [`Arc`] 共有し、スキーム解決（[`FileSystem`] の取得）・
-//! 接続プロファイル／資格情報の永続化・証明書 TOFU を集約する。FTP の
-//! [`FtpConnections`](crate::infrastructure::ftp_filesystem::FtpConnections) と同型だが、
-//! WebDAV は HTTP のため接続プールを持たず（reqwest の内部プールが担う）、
-//! `Arc<dyn FileSystem>` として [`WebDavFileSystem`] を直接キャッシュする。
+//! One instance is shared by the whole application through an [`Arc`], and it gathers scheme
+//! resolution (obtaining a [`FileSystem`]), the persistence of connection profiles / credentials,
+//! and certificate TOFU. It has the same shape as FTP's
+//! [`FtpConnections`](crate::infrastructure::ftp_filesystem::FtpConnections), but since WebDAV is
+//! HTTP it has no connection pool (reqwest's internal pool handles that), and it caches
+//! [`WebDavFileSystem`] directly as an `Arc<dyn FileSystem>`.
 //!
-//! # エンドポイント同一性
+//! # Endpoint identity
 //!
-//! エンドポイントは **(scheme, host, port)** で識別する（`webdav://` と `davs://` は別
-//! エンドポイント。ユーザー名は含めない）。1 サーバー・1 スキームにつき 1 組のプロファイル／
-//! 資格情報を保持する。
+//! An endpoint is identified by **(scheme, host, port)** (`webdav://` and `davs://` are different
+//! endpoints; the user name is not included). One set of profile / credentials is kept per
+//! server and scheme.
 
 use crate::domain::connection_profile::ConnectionProfile;
 use crate::domain::connection_registry::ConnectionRegistry;
@@ -31,17 +32,18 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-/// 接続確立・プローブのタイムアウト。
+/// The timeout for establishing a connection and for probes.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
-/// 無通信（応答待ち）のタイムアウト。転送全体の上限ではない（大きなファイルを打ち切らない）。
+/// The timeout for no traffic (waiting for a response). It is not an upper limit on the whole
+/// transfer (a large file is not cut off).
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// `webdav://` / `davs://` のスキーム文字列を `secure` から返す。
+/// Returns the `webdav://` / `davs://` scheme string from `secure`.
 fn scheme_str(secure: bool) -> &'static str {
     if secure { "davs" } else { "webdav" }
 }
 
-/// `secure` に応じた既定ポートを返す（HTTPS 443 / HTTP 80）。
+/// Returns the default port for `secure` (HTTPS 443 / HTTP 80).
 pub fn default_port(secure: bool) -> u16 {
     if secure {
         WEBDAV_DEFAULT_PORT_HTTPS
@@ -50,12 +52,12 @@ pub fn default_port(secure: bool) -> u16 {
     }
 }
 
-/// (secure, host, port, user) から WebDAV のエンドポイントプロファイルを組み立てる。
-/// `path` は None（サーバー上のブラウズパスはエンドポイント識別子に含めない）。
+/// Builds a WebDAV endpoint profile from (secure, host, port, user).
+/// `path` is None (the browse path on the server is not part of the endpoint identifier).
 ///
-/// WebDAV の接続 identity を決める**単一ソース**。接続管理 UI（#1329）は編集で接続先が
-/// 置き換わったかを [`ConnectionProfile::same_endpoint`] で判定するため、ここから作った
-/// プロファイルを使う。
+/// This is the **single source** that decides the connection identity of WebDAV. The connection
+/// management UI (#1329) judges with [`ConnectionProfile::same_endpoint`] whether an edit
+/// replaced the destination, so it uses the profile built here.
 pub fn endpoint_profile(host: &str, port: u16, user: &str, secure: bool) -> ConnectionProfile {
     ConnectionProfile {
         scheme: scheme_str(secure).to_string(),
@@ -69,7 +71,8 @@ pub fn endpoint_profile(host: &str, port: u16, user: &str, secure: bool) -> Conn
     }
 }
 
-/// 資格情報からユーザー名とパスワードを取り出す。匿名（`None`）なら両方空扱い。
+/// Extracts the user name and password from the credentials. For anonymous (`None`), both are
+/// treated as empty.
 fn user_password(credential: Option<&Credential>) -> Result<(String, Option<String>), AppError> {
     match credential {
         Some(Credential::UsernamePassword {
@@ -89,13 +92,15 @@ fn user_password(credential: Option<&Credential>) -> Result<(String, Option<Stri
     }
 }
 
-/// WebDAV 接続の共有ホルダー。
+/// The shared holder of WebDAV connections.
 pub struct WebDavConnections {
-    /// `davs://` のサーバー証明書 TOFU 用ストア（接続と TOFU プローブで共有）。
+    /// The store for the server-certificate TOFU of `davs://` (shared by connections and the TOFU
+    /// probe).
     trusted_certs: Arc<TrustedCertsStore>,
-    /// プロファイル（JSON）／資格情報（DPAPI）の永続化。
+    /// Persistence of profiles (JSON) / credentials (DPAPI).
     repository: WebDavConnectionRepository,
-    /// エンドポイント（`credential_key`、scheme を含む）→ 生成済み [`FileSystem`] のキャッシュ。
+    /// A cache from endpoint (`credential_key`, which includes the scheme) to the created
+    /// [`FileSystem`].
     cache: RwLock<HashMap<String, CachedFileSystem<dyn FileSystem>>>,
 }
 
@@ -106,7 +111,7 @@ impl Default for WebDavConnections {
 }
 
 impl WebDavConnections {
-    /// 既定パスのストア／リポジトリでホルダーを構築する。
+    /// Builds the holder with the store / repository at their default paths.
     pub fn new() -> Self {
         Self {
             trusted_certs: Arc::new(TrustedCertsStore::for_scheme("webdav")),
@@ -115,7 +120,8 @@ impl WebDavConnections {
         }
     }
 
-    /// テスト用: 一時パスの証明書ストア／リポジトリを注入して構築する（実データを汚さない）。
+    /// For tests: builds it by injecting a certificate store / repository at temporary paths (so
+    /// real data is not polluted).
     #[cfg(test)]
     pub(super) fn with_parts(
         trusted_certs: Arc<TrustedCertsStore>,
@@ -128,18 +134,18 @@ impl WebDavConnections {
         }
     }
 
-    /// テスト用: 既定パスのホルダーを `Arc` で返す（配線テストのダミー用）。
+    /// For tests: returns a holder at the default paths as an `Arc` (a dummy for wiring tests).
     #[cfg(test)]
     pub(crate) fn for_test() -> Arc<Self> {
         Arc::new(Self::new())
     }
 
-    /// 証明書 TOFU に使う信頼ストアを借用する。
+    /// Borrows the trust store used for certificate TOFU.
     pub fn trusted_certs(&self) -> &Arc<TrustedCertsStore> {
         &self.trusted_certs
     }
 
-    /// クライアントを組み立てる（この時点では接続しない）。
+    /// Assembles a client (it does not connect at this point).
     fn build_client(
         &self,
         host: &str,
@@ -162,7 +168,7 @@ impl WebDavConnections {
         )
     }
 
-    /// プロファイルと資格情報から [`FileSystem`] を構築する。
+    /// Builds a [`FileSystem`] from a profile and credentials.
     fn build_fs(
         &self,
         profile: &ConnectionProfile,
@@ -176,9 +182,11 @@ impl WebDavConnections {
         Ok(Arc::new(WebDavFileSystem::new(client, endpoint)))
     }
 
-    /// `davs://` のサーバー証明書だけを取得する（TOFU プローブ）。UI が受理判断に使う。
+    /// Obtains only the server certificate of `davs://` (the TOFU probe). The UI uses it to decide
+    /// whether to accept.
     ///
-    /// 認証は行わない（`OPTIONS /` のハンドシェイクだけで証明書は捕捉できる）。
+    /// It does not authenticate (the certificate can be captured from the handshake of
+    /// `OPTIONS /` alone).
     pub fn probe_cert(&self, host: &str, port: u16) -> Result<CapturedCert, AppError> {
         let client = self.build_client(host, port, true, None, CertMode::CaptureOnly)?;
         block_on_async(client.probe_handshake())??;
@@ -189,17 +197,19 @@ impl WebDavConnections {
         })
     }
 
-    /// サーバー証明書を信頼済みとして記録する（TOFU 受理・証明書更新の確定時）。
+    /// Records a server certificate as trusted (when TOFU acceptance or a certificate update is
+    /// confirmed).
     pub fn trust_cert(&self, host: &str, port: u16, fingerprint: &str) -> Result<(), AppError> {
         self.trusted_certs.insert(host, port, fingerprint)
     }
 
-    /// 資格情報とパスを事前検証する: 実際に `PROPFIND Depth: 0` を投げて確かめる。
+    /// Pre-verifies the credentials and path: it actually sends `PROPFIND Depth: 0` to check.
     ///
-    /// [`register`](Self::register) は遅延接続のため、資格情報が誤っていてもその時点では
-    /// 失敗しない。接続ダイアログのフローでは register の**前に**本関数で確かめ、失敗なら
-    /// ユーザーへ即時に提示して保存・キャッシュを回避する。`davs://` は事前に
-    /// [`trust_cert`](Self::trust_cert) 済みであること（TOFU 受理後に呼ぶ）。
+    /// [`register`](Self::register) connects lazily, so it does not fail at that point even if the
+    /// credentials are wrong. In the connection dialog flow, this function is used to check
+    /// **before** register, and on failure the error is shown to the user immediately, avoiding
+    /// saving and caching. For `davs://`, [`trust_cert`](Self::trust_cert) must have been done
+    /// beforehand (call it after TOFU acceptance).
     pub fn probe_auth(
         &self,
         host: &str,
@@ -212,8 +222,8 @@ impl WebDavConnections {
         block_on_async(client.validate_access(path))?
     }
 
-    /// 接続ダイアログの確立後に呼ぶ: プロファイル（＋任意で資格情報）を永続化し、
-    /// [`FileSystem`] を生成してキャッシュし、それを返す。
+    /// Called after the connection dialog is established: persists the profile (and optionally the
+    /// credentials), creates a [`FileSystem`], caches it and returns it.
     pub fn register(
         &self,
         host: &str,
@@ -228,9 +238,10 @@ impl WebDavConnections {
         self.repository.upsert_profile(&profile)?;
         match (save_credentials, credential.as_ref()) {
             (true, Some(cred)) => self.repository.save_credential(&profile, cred)?,
-            // 「保存しない」も「匿名に変えた」も**状態の宣言**。以前保存した `.dat` を残すと、
-            // 編集でチェックを外しても古い資格情報で再起動後も自動再接続できてしまう
-            // （#1329 のレビュー指摘）。
+            // Both "do not save" and "changed to anonymous" are **declarations of state**. Leaving
+            // a previously saved `.dat` would let an automatic reconnect after a restart use the
+            // old credentials even if the checkbox was cleared in an edit (a review finding of
+            // #1329).
             _ => self.repository.delete_credential(&profile)?,
         }
         let key = profile.credential_key();
@@ -238,8 +249,9 @@ impl WebDavConnections {
             username: profile.username.clone(),
             credential: credential.clone(),
         };
-        // 登録内容が変わったときだけ置き換えて旧を retire する（#2877）。同じなら既存を返す
-        // ——資格情報を変えない繋ぎ直しで、旧インスタンスを握る実行中のジョブを落とさないため。
+        // Replace and retire the old one only when the registration changed (#2877). If it is the
+        // same, return the existing one — so that a reconnect that does not change the credentials
+        // does not drop a running job that holds the old instance.
         if let Some((fs, existing)) = self.cache.read().unwrap().get(&key)
             && *existing == registration
         {
@@ -252,35 +264,40 @@ impl WebDavConnections {
             .unwrap()
             .insert(key, (fs.clone(), registration));
         if let Some((old, _)) = replaced {
-            // 変わった登録内容で置き換えられた旧インスタンスは無効化する
-            // （古い資格情報で通信を続けさせない）。
+            // The old instance replaced by the changed registration is invalidated (so it is not
+            // allowed to keep communicating with the old credentials).
             old.retire();
         }
         Ok(fs)
     }
 
-    /// 保存済み接続プロファイルの一覧を返す（接続管理 UI #1329 と [`ConnectionRegistry`] 用）。
+    /// Returns the list of saved connection profiles (for the connection management UI #1329 and
+    /// [`ConnectionRegistry`]).
     pub fn list(&self) -> Vec<ConnectionProfile> {
         self.repository.load_all()
     }
 
-    /// エンドポイント (secure, host, port) の [`FileSystem`] を解決する（スキーム解決から呼ぶ）。
+    /// Resolves the [`FileSystem`] of the endpoint (secure, host, port) (called from scheme
+    /// resolution).
     ///
-    /// キャッシュヒットならそれを返す。未キャッシュなら保存済みプロファイル／資格情報から遅延
-    /// 生成する（アプリ再起動後も保存済み資格情報で再接続できる）。プロファイルが未保存なら
-    /// [`AppError::ConnectionNotRegistered`] を返し、呼び出し側（ナビゲーション）が接続
-    /// ダイアログへ誘導する。
+    /// On a cache hit it returns that. If not cached, it creates one lazily from the saved
+    /// profile / credentials (so it can reconnect with the saved credentials even after the
+    /// application restarts). If the profile is not saved, it returns
+    /// [`AppError::ConnectionNotRegistered`], and the caller (navigation) leads the user to the
+    /// connection dialog.
     ///
-    /// 資格情報の扱いは、プロファイルの `credential_kind`（登録時に資格情報を伴っていたか）で
-    /// 分岐する。
+    /// How the credentials are handled branches on the profile's `credential_kind` (whether
+    /// credentials accompanied the registration).
     ///
-    /// - `credential_kind == None`（**元から匿名**で登録した接続）→ そのまま匿名で構築する。
-    ///   認証不要な公開 WebDAV サーバーに繋げるようにするため。
-    /// - `credential_kind == Some(_)` なのに資格情報を読めない（保存しない選択をした／DPAPI の
-    ///   復号に失敗した）→ [`AppError::ConnectionNotRegistered`] を返す。ここで匿名クライアントを
-    ///   作ってしまうと、呼び出し側（ナビゲーション）の未接続フォールバックが発火せず、
-    ///   接続ダイアログの代わりに背景の初回列挙で 401 が出るだけになる（FTP と挙動が食い違い、
-    ///   DPAPI 復号失敗のような真の原因も隠れる）。
+    /// - `credential_kind == None` (a connection registered **anonymous from the start**) → it is
+    ///   built anonymously as it is, so that it can connect to a public WebDAV server that needs
+    ///   no authentication.
+    /// - `credential_kind == Some(_)` but the credentials cannot be read (the user chose not to
+    ///   save them / DPAPI decryption failed) → it returns [`AppError::ConnectionNotRegistered`].
+    ///   If an anonymous client were created here, the caller's (navigation's) not-connected
+    ///   fallback would not fire, and instead of the connection dialog only a 401 from the
+    ///   background initial enumeration would appear (the behavior would disagree with FTP, and a
+    ///   true cause such as a DPAPI decryption failure would also be hidden).
     pub fn resolve(
         &self,
         host: &str,
@@ -303,8 +320,9 @@ impl WebDavConnections {
             )));
         };
         let credential = self.repository.load_credential(&profile);
-        // 資格情報を伴って登録された接続なのに読めない場合は、匿名で繋いで 401 を出すのではなく
-        // 「未接続」として扱い、接続ダイアログへ誘導させる（doc コメント参照）。
+        // If a connection registered with credentials cannot be read, it is treated as "not
+        // connected" and led to the connection dialog, instead of connecting anonymously and
+        // getting a 401 (see the doc comment).
         if credential.is_none() && profile.credential_kind.is_some() {
             return Err(AppError::ConnectionNotRegistered(format!(
                 "{scheme}://{host}:{port}"
@@ -335,12 +353,12 @@ impl ConnectionRegistry for WebDavConnections {
             .contains_key(&profile.credential_key())
     }
 
-    /// キャッシュから外し、**外したインスタンスを無効化する**（#1593）。
+    /// Removes it from the cache and **invalidates the removed instance** (#1593).
     ///
-    /// WebDAV は HTTP のため接続プールを持たないが、その代わり
-    /// [`WebDavClient`] が資格情報を保持している。キャッシュから外すだけでは、既に `Arc` を
-    /// 配ったタブや実行中ジョブが**消したはずの資格情報のまま通信を続けられる**。
-    /// [`FileSystem::retire`] がクライアントを無効化して、そこも塞ぐ。
+    /// WebDAV is HTTP and has no connection pool, but in its place [`WebDavClient`] holds the
+    /// credentials. Merely removing it from the cache would let tabs and running jobs that were
+    /// already handed the `Arc` **keep communicating with the credentials that were supposed to be
+    /// gone**. [`FileSystem::retire`] invalidates the client and closes that hole too.
     fn disconnect(&self, profile: &ConnectionProfile) {
         let removed = self
             .cache
@@ -352,17 +370,19 @@ impl ConnectionRegistry for WebDavConnections {
         }
     }
 
-    /// 秘密情報と信頼記録を先に消し、**どれかが失敗したらプロファイルは残したまま中断する**。
+    /// Deletes the secrets and the trust record first, and **if any of them fails, aborts leaving
+    /// the profile in place**.
     ///
-    /// プロファイルを先に（あるいは失敗を無視して）消すと、一覧から行だけが消えて UI から
-    /// 同じ操作をやり直せなくなり、消したかった資格情報や信頼記録が孤児として残る。
+    /// If the profile were deleted first (or the failure ignored), only the row would vanish from
+    /// the list, the same operation could not be retried from the UI, and the credentials and
+    /// trust record that were meant to be deleted would remain as orphans.
     fn forget(&self, profile: &ConnectionProfile) -> Result<(), AppError> {
         ConnectionRegistry::disconnect(self, profile);
         self.repository.delete_credential(profile)?;
         if let Some(port) = profile.port
             && !trust_record_is_shared_with_other_profile(&self.repository.load_all(), profile)
         {
-            // 証明書 TOFU は `webdav` / `davs` で 1 つのストアを共有する（キーは host:port）。
+            // Certificate TOFU shares one store between `webdav` / `davs` (the key is host:port).
             self.trusted_certs.remove(&profile.host, port)?;
         }
         self.repository.delete_profile(profile)
@@ -400,7 +420,7 @@ mod tests {
 
     #[test]
     fn test_endpoint_profile_excludes_browse_path() {
-        // ブラウズパスはエンドポイント識別子に含めない（1 サーバー 1 プロファイル）。
+        // The browse path is not part of the endpoint identifier (one profile per server).
         let profile = endpoint_profile("cloud.example.com", 443, "alice", true);
         assert_eq!(profile.scheme, "davs");
         assert_eq!(profile.port, Some(443));
@@ -418,11 +438,11 @@ mod tests {
     fn test_resolve_unregistered_endpoint_reports_not_connected() {
         let dir = tempfile::tempdir().unwrap();
         let conns = connections(dir.path());
-        // `dyn FileSystem` は Debug を実装しないため expect_err ではなく match で確かめる。
+        // `dyn FileSystem` does not implement Debug, so check with match rather than expect_err.
         match conns.resolve("cloud.example.com", 443, true) {
             Err(AppError::ConnectionNotRegistered(_)) => {}
             Err(other) => panic!("expected ConnectionNotRegistered, got {other:?}"),
-            Ok(_) => panic!("未登録エンドポイントは解決できないはず"),
+            Ok(_) => panic!("an unregistered endpoint should not resolve"),
         }
     }
 
@@ -430,7 +450,7 @@ mod tests {
     fn test_register_then_resolve_hits_cache() {
         let dir = tempfile::tempdir().unwrap();
         let conns = connections(dir.path());
-        // 資格情報は保存しない（DPAPI の実データを汚さない）。
+        // The credentials are not saved (so the real DPAPI data is not polluted).
         let fs = conns
             .register(
                 "cloud.example.com",
@@ -440,11 +460,11 @@ mod tests {
                 Some(credential()),
                 false,
             )
-            .expect("register は遅延構築のためネットワーク不要");
+            .expect("register builds lazily, so no network is needed");
         let resolved = conns
             .resolve("cloud.example.com", 443, true)
-            .expect("キャッシュから解決できる");
-        assert!(Arc::ptr_eq(&fs, &resolved), "同一インスタンスを返す");
+            .expect("it resolves from the cache");
+        assert!(Arc::ptr_eq(&fs, &resolved), "the same instance is returned");
     }
 
     #[test]
@@ -463,7 +483,8 @@ mod tests {
 
     #[test]
     fn test_registry_disconnect_keeps_the_saved_connection() {
-        // #1329: 切断はキャッシュから外すだけ。保存済み接続は残り、次の解決で作り直される。
+        // #1329: disconnect only removes it from the cache. The saved connection remains and is
+        // rebuilt on the next resolution.
         let dir = tempfile::tempdir().unwrap();
         let conns = connections(dir.path());
         let profile = endpoint_profile("cloud.example.com", 443, "alice", true);
@@ -484,15 +505,17 @@ mod tests {
         assert_eq!(
             ConnectionRegistry::list(&conns).len(),
             1,
-            "切断で保存済み接続が消えてはいけない"
+            "disconnecting must not delete the saved connection"
         );
     }
 
-    /// **切断・削除は、既に配った `Arc` まで無効化する**（#1593）。
+    /// **Disconnecting and deleting invalidate even the `Arc` that was already handed out**
+    /// (#1593).
     ///
-    /// WebDAV はクライアントが資格情報を保持しているため、キャッシュから外すだけでは
-    /// 「一覧では未接続なのに、開いているタブからは消したはずの資格情報で操作できる」状態が
-    /// 残る。見るのはホルダーの状態ではなく、**配った側から操作できなくなること**。
+    /// In WebDAV the client holds the credentials, so merely removing it from the cache would
+    /// leave a state where "the list shows it as not connected, yet an open tab can still operate
+    /// with the credentials that were supposed to be gone". What is checked is not the holder's
+    /// state but **that it can no longer be operated from the side it was handed to**.
     #[test]
     fn test_releasing_a_connection_retires_the_filesystem_already_handed_out() {
         for release in [
@@ -520,14 +543,15 @@ mod tests {
                     handed_out.get_item(std::path::Path::new("/dav")),
                     Err(AppError::FileSystemRetired(_))
                 ),
-                "手放した接続の FS は、配った先から操作できてはいけない"
+                "the FS of a released connection must not be operable from where it was handed out"
             );
         }
     }
 
-    /// #2877: 同じエンドポイントの再登録（接続管理の編集で host:port を変えない場合）は、
-    /// 既に配った旧インスタンスを無効化する。キャッシュの置き換えだけだと、タブや実行中ジョブが
-    /// 掴んだ旧 FS が古い資格情報で通信を続けてしまう。
+    /// #2877: re-registering the same endpoint (an edit in connection management that does not
+    /// change host:port) invalidates the old instance that was already handed out. If only the
+    /// cache were replaced, the old FS held by tabs and running jobs would keep communicating with
+    /// the old credentials.
     #[test]
     fn test_reregistering_the_same_endpoint_retires_the_filesystem_already_handed_out() {
         let dir = tempfile::tempdir().unwrap();
@@ -544,28 +568,30 @@ mod tests {
                 handed_out.get_item(std::path::Path::new("/dav")),
                 Err(AppError::FileSystemRetired(_))
             ),
-            "置き換えられた旧インスタンスは、配った先から操作できてはいけない"
+            "the replaced old instance must not be operable from where it was handed out"
         );
         assert!(
             !std::ptr::eq(
                 Arc::as_ptr(&handed_out) as *const (),
                 Arc::as_ptr(&current) as *const ()
             ),
-            "再登録で新しいインスタンスが作られる"
+            "re-registration creates a new instance"
         );
-        // current に get_item は呼ばない（実接続を試みるため）。キャッシュ上の現行であることだけ見る。
+        // get_item is not called on current (it would try a real connection). Only check that it
+        // is the current one in the cache.
         let resolved = conns.resolve(host, 443, true).unwrap();
         assert!(
             std::ptr::eq(
                 Arc::as_ptr(&resolved) as *const (),
                 Arc::as_ptr(&current) as *const ()
             ),
-            "キャッシュ上の現行インスタンスは再登録で返った FS"
+            "the current instance in the cache is the FS returned by re-registration"
         );
     }
 
-    /// #2877: ユーザー名は同じでパスワードだけを直した再登録も、登録内容が変わったものとして
-    /// 旧インスタンスを retire する。同一判定がユーザー名だけを見る形に退行すると、ここだけが落ちる。
+    /// #2877: a re-registration with the same user name that only corrects the password also
+    /// retires the old instance, as the registration changed. If the equality check regresses to
+    /// looking only at the user name, only this test fails.
     #[test]
     fn test_reregistering_with_only_a_new_password_retires_the_filesystem_already_handed_out() {
         let dir = tempfile::tempdir().unwrap();
@@ -588,10 +614,11 @@ mod tests {
         ));
     }
 
-    /// #2877: 資格情報もユーザー名も変えない繋ぎ直し（接続管理の編集で何も変えずに OK 等）は、
-    /// 配ったインスタンスを置き換えない——retire すると、それを握って実行中のジョブが次のファイルで
-    /// `FileSystemRetired` になって途中で落ちる。同一インスタンスであることだけを見る
-    /// （`get_item` は実接続を試みるので呼ばない）。
+    /// #2877: a reconnect that changes neither the credentials nor the user name (e.g. OK in a
+    /// connection management edit without changing anything) does not replace the instance that
+    /// was handed out — if it were retired, a running job holding it would hit
+    /// `FileSystemRetired` at the next file and fail midway. Only check that it is the same
+    /// instance (`get_item` is not called because it would try a real connection).
     #[test]
     fn test_reconnecting_with_the_same_registration_keeps_the_filesystem_already_handed_out() {
         let dir = tempfile::tempdir().unwrap();
@@ -608,7 +635,7 @@ mod tests {
                 Arc::as_ptr(&handed_out) as *const (),
                 Arc::as_ptr(&again) as *const ()
             ),
-            "同じ登録内容の再登録は、配布済みのインスタンスを返す"
+            "re-registering the same registration returns the instance already handed out"
         );
         let resolved = conns.resolve(host, 443, true).unwrap();
         assert!(
@@ -616,7 +643,7 @@ mod tests {
                 Arc::as_ptr(&resolved) as *const (),
                 Arc::as_ptr(&handed_out) as *const ()
             ),
-            "キャッシュ上のインスタンスも配布済みのまま"
+            "the instance in the cache also stays the one already handed out"
         );
     }
 
@@ -648,7 +675,7 @@ mod tests {
                 .trusted_certs()
                 .get("webdav-registry-test.invalid", 443)
                 .is_none(),
-            "サーバー証明書の信頼記録も消える"
+            "the trust record of the server certificate is deleted too"
         );
     }
 
@@ -659,28 +686,30 @@ mod tests {
         conns
             .register("host", 443, "u", true, Some(credential()), false)
             .unwrap();
-        // 平文側は別エンドポイントなので未登録のまま。
+        // The plain-text side is a different endpoint, so it stays unregistered.
         assert!(conns.resolve("host", 443, false).is_err());
         assert_eq!(conns.list().len(), 1);
     }
 
     #[test]
     fn test_resolve_without_saved_credential_builds_anonymous_client() {
-        // 資格情報を保存しない選択でも、プロファイルがあれば匿名で構築できる。
+        // Even if the user chose not to save the credentials, it can be built anonymously as long
+        // as there is a profile.
         let dir = tempfile::tempdir().unwrap();
         let conns = connections(dir.path());
         conns
             .register("public.example.com", 80, "", false, None, false)
             .unwrap();
-        // キャッシュを介さず、保存済みプロファイルからの再構築経路を通す。
+        // Go through the rebuild route from the saved profile, without the cache.
         conns.cache.write().unwrap().clear();
         assert!(conns.resolve("public.example.com", 80, false).is_ok());
     }
 
     #[test]
     fn test_resolve_without_saved_credential_prompts_reconnect() {
-        // 資格情報つきで登録したが保存しなかった場合、匿名へ暗黙フォールバックせず
-        // 未接続として扱う（ナビゲーションが接続ダイアログへ誘導できるようにするため）。
+        // If it was registered with credentials but they were not saved, it is treated as not
+        // connected without an implicit fallback to anonymous (so that navigation can lead the
+        // user to the connection dialog).
         let dir = tempfile::tempdir().unwrap();
         let conns = connections(dir.path());
         conns
@@ -693,12 +722,15 @@ mod tests {
                 false,
             )
             .unwrap();
-        // キャッシュを介さず、保存済みプロファイルからの再構築経路（再起動相当）を通す。
+        // Go through the rebuild route from the saved profile (equivalent to a restart), without
+        // the cache.
         conns.cache.write().unwrap().clear();
         match conns.resolve("cloud.example.com", 443, true) {
             Err(AppError::ConnectionNotRegistered(_)) => {}
             Err(other) => panic!("expected ConnectionNotRegistered, got {other:?}"),
-            Ok(_) => panic!("資格情報が読めないなら匿名で繋がず再接続を促すべき"),
+            Ok(_) => panic!(
+                "if the credentials cannot be read, it should prompt a reconnect instead of connecting anonymously"
+            ),
         }
     }
 

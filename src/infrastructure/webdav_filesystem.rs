@@ -1,33 +1,39 @@
-//! WebDAV ファイルシステム（#870）。`webdav://`（平文 HTTP）と `davs://`（HTTPS）。
+//! WebDAV file system (#870). `webdav://` (plain HTTP) and `davs://` (HTTPS).
 //!
-//! 1 実装で Nextcloud / ownCloud / Synology・QNAP 等の NAS / IIS など、WebDAV（RFC 4918）を
-//! 話す多数のサーバーをカバーする。
+//! One implementation covers the many servers that speak WebDAV (RFC 4918), such as Nextcloud /
+//! ownCloud / NAS devices like Synology and QNAP / IIS.
 //!
-//! # 基盤を使わず独立実装する理由
+//! # Why it is implemented independently instead of on a foundation
 //!
-//! `docs/dev/development/filesystem_requirements.md` §4 の判断に従う。
+//! This follows the decision in `docs/dev/development/filesystem_requirements.md` §4.
 //!
-//! - **接続型 FS 基盤③**（[`ConnectionFileSystem`]）は「非 HTTP のステートフル接続を
-//!   同期クレートで喋る」前提（tokio 非依存が設計原則）で、HTTP の WebDAV は乗らない。
-//! - **クラウド基盤①**（[`RestCloudFileSystem`]）は「OAuth + REST-JSON + cursor ページング」
-//!   前提で、WebDAV の PROPFIND / XML マルチステータス / パスベース操作とは構造が異なる。
+//! - **Connection file system foundation ③** ([`ConnectionFileSystem`]) assumes "talking to a
+//!   non-HTTP stateful connection from a synchronous crate" (staying independent of tokio is a
+//!   design principle), so HTTP WebDAV does not fit on it.
+//! - **Cloud foundation ①** ([`RestCloudFileSystem`]) assumes "OAuth + REST-JSON + cursor
+//!   paging", whose structure differs from WebDAV's PROPFIND / XML multistatus / path-based
+//!   operations.
 //!
-//! そこで `FileSystem` / [`WritableFileSystem`] を直接実装し、非同期 reqwest を
-//! [`block_on_async`](crate::infrastructure::async_utils::block_on_async) で同期契約へ橋渡しする
-//! （クラウド基盤と同じ async→sync 方式）。HTTP 接続の再利用は reqwest の内部プールが担うため、
-//! 接続プール層は持たない。
+//! So `FileSystem` / [`WritableFileSystem`] are implemented directly, and the asynchronous reqwest
+//! is bridged to the synchronous contract with
+//! [`block_on_async`](crate::infrastructure::async_utils::block_on_async) (the same async→sync
+//! approach as the cloud foundation). Reuse of HTTP connections is handled by reqwest's internal
+//! pool, so there is no connection-pool layer.
 //!
-//! # モジュール構成
+//! # Module layout
 //!
-//! - [`client`] — reqwest 上の薄い WebDAV クライアント（PROPFIND / GET / PUT / MKCOL /
-//!   DELETE / COPY / MOVE、Basic / Digest 認証、`davs://` の証明書 TOFU）。
-//! - [`digest`] — Digest 認証（RFC 7616）のチャレンジ解析とレスポンス算出（HTTP 非依存）。
-//! - [`propfind`] — マルチステータス XML の解析（HTTP 非依存・単体テスト可）。
-//! - [`transfer`] — 同期 `Read`/`Write` と非同期 HTTP を橋渡しする転送ストリーム。
-//! - [`error`] — HTTP ステータス／reqwest エラーの [`AppError`](crate::domain::error::AppError) 写像。
-//! - [`filesystem`] — `FileSystem` / [`WritableFileSystem`] の実装本体。
-//! - [`repository`] — 接続プロファイル（JSON）と資格情報（DPAPI）の永続化。
-//! - [`connections`] — アプリ全体で共有する接続ホルダー（スキーム解決の入口）。
+//! - [`client`] — a thin WebDAV client on top of reqwest (PROPFIND / GET / PUT / MKCOL /
+//!   DELETE / COPY / MOVE, Basic / Digest authentication, certificate TOFU for `davs://`).
+//! - [`digest`] — challenge parsing and response computation for Digest authentication
+//!   (RFC 7616), independent of HTTP.
+//! - [`propfind`] — parsing of the multistatus XML (independent of HTTP, unit-testable).
+//! - [`transfer`] — transfer streams that bridge synchronous `Read`/`Write` and asynchronous HTTP.
+//! - [`error`] — the mapping of HTTP statuses / reqwest errors to
+//!   [`AppError`](crate::domain::error::AppError).
+//! - [`filesystem`] — the main implementation of `FileSystem` / [`WritableFileSystem`].
+//! - [`repository`] — persistence of connection profiles (JSON) and credentials (DPAPI).
+//! - [`connections`] — the connection holder shared by the whole application (the entry point of
+//!   scheme resolution).
 //!
 //! [`ConnectionFileSystem`]: crate::infrastructure::connection_filesystem::ConnectionFileSystem
 //! [`RestCloudFileSystem`]: crate::infrastructure::rest_cloud_filesystem::RestCloudFileSystem
@@ -43,10 +49,10 @@ mod connections;
 mod repository;
 mod transfer;
 
-// 実 WebDAV サーバーに依存するライブ検証（`#[ignore]`、CI 非対象）。
+// Live verification that depends on a real WebDAV server (`#[ignore]`, not run in CI).
 #[cfg(test)]
 mod live_server_test;
-// `client` / `transfer` のテストが共有するモックサーバー用ヘルパー。
+// Helpers for the mock server, shared by the tests of `client` / `transfer`.
 #[cfg(test)]
 mod test_support;
 

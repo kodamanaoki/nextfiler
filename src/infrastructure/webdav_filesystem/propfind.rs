@@ -1,41 +1,45 @@
-//! PROPFIND のマルチステータス XML（RFC 4918 §14.16）を解析する（#870）。
+//! Parses the PROPFIND multistatus XML (RFC 4918 §14.16) (#870).
 //!
-//! WebDAV サーバーは名前空間の接頭辞を自由に選べる（`d:` / `D:` / `lp1:` / 無接頭など）ため、
-//! **ローカル名のみ**で要素を判定する（接頭辞は無視する）。また 1 つの `<response>` は
-//! 複数の `<propstat>` を持ち、見つかったプロパティは 200 の propstat、見つからなかった
-//! ものは 404 の propstat に入るのが慣例のため、**2xx の propstat のプロパティだけ**を採用する
-//! （404 側の空値で上書きされるのを防ぐ）。
+//! A WebDAV server can choose its namespace prefix freely (`d:` / `D:` / `lp1:` / none, etc.), so
+//! elements are identified by the **local name only** (the prefix is ignored). Also, one
+//! `<response>` has several `<propstat>`s, and by convention the properties that were found go in
+//! a 200 propstat and those that were not found go in a 404 propstat, so **only the properties of
+//! a 2xx propstat** are adopted (to keep them from being overwritten by the empty values on the
+//! 404 side).
 //!
-//! 本モジュールは HTTP にも reqwest にも依存せず、文字列 → [`DavEntry`] の純粋変換のみを行う
-//! （ネットワーク無しで単体テストできる）。
+//! This module depends on neither HTTP nor reqwest and performs only a pure conversion from a
+//! string to [`DavEntry`] (it can be unit-tested without a network).
 
 use crate::domain::error::AppError;
 use quick_xml::Reader;
 use quick_xml::events::Event;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// PROPFIND が返した 1 リソース分のメタデータ。
+/// The metadata of one resource returned by PROPFIND.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DavEntry {
-    /// `<href>` の生値（パーセントエンコード済み。絶対 URL の場合も、絶対パスの場合もある）。
+    /// The raw value of `<href>` (percent-encoded; it may be an absolute URL or an absolute
+    /// path).
     pub href: String,
-    /// `<displayname>`（サーバーが返さないこともある。名前は href から導くのが確実）。
+    /// `<displayname>` (the server may not return it; the reliable way is to derive the name from
+    /// the href).
     pub display_name: Option<String>,
-    /// `<resourcetype>` に `<collection/>` を含むか（＝ディレクトリ）。
+    /// Whether `<resourcetype>` contains `<collection/>` (i.e. a directory).
     pub is_collection: bool,
-    /// `<getcontentlength>`（コレクションや未返却時は 0）。
+    /// `<getcontentlength>` (0 for a collection or when not returned).
     pub content_length: u64,
-    /// `<getlastmodified>`（RFC 1123 形式）を解釈した時刻。
+    /// The time parsed from `<getlastmodified>` (RFC 1123 format).
     pub last_modified: Option<SystemTime>,
-    /// `<creationdate>`（RFC 4918 §15.1。ISO 8601 形式）を解釈した時刻（#1748）。
+    /// The time parsed from `<creationdate>` (RFC 4918 §15.1; ISO 8601 format) (#1748).
     ///
-    /// **このプロパティは任意**で、対応していないサーバーは 404 の propstat に入れて返す
-    /// （その場合は `None` のまま＝作成日時列が `----`）。要求に足しても PROPFIND 全体が
-    /// 失敗しないことは実サーバーで確かめてある（`live_server_test` の「検証済みのサーバー」）。
+    /// **This property is optional**, and a server that does not support it returns it in a 404
+    /// propstat (in that case it stays `None`, i.e. the creation-time column is `----`). It has
+    /// been confirmed against real servers that adding it to the request does not make the whole
+    /// PROPFIND fail (see the "verified servers" in `live_server_test`).
     pub created: Option<SystemTime>,
 }
 
-/// 解析中に注目しているテキスト要素。
+/// The text element being attended to during parsing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Field {
     Href,
@@ -46,7 +50,7 @@ enum Field {
     Status,
 }
 
-/// 1 つの `<propstat>` で集めた暫定プロパティ。
+/// The provisional properties collected in one `<propstat>`.
 #[derive(Default)]
 struct PendingProps {
     display_name: Option<String>,
@@ -54,7 +58,8 @@ struct PendingProps {
     content_length: Option<u64>,
     last_modified: Option<SystemTime>,
     created: Option<SystemTime>,
-    /// `<status>` が 2xx か（既定は true。`<status>` を返さないサーバーの値を捨てないため）。
+    /// Whether `<status>` is 2xx (the default is true, so that the values of a server that does
+    /// not return `<status>` are not thrown away).
     ok: bool,
 }
 
@@ -67,14 +72,14 @@ impl PendingProps {
     }
 }
 
-/// 要素のローカル名（接頭辞を除いた名前）を小文字で返す。
+/// Returns the local name of an element (the name without the prefix) in lowercase.
 fn local_name_lower(name: &str) -> String {
     let local = name.rsplit(':').next().unwrap_or(name);
     local.to_ascii_lowercase()
 }
 
-/// `HTTP/1.1 200 OK` のようなステータス行が 2xx かを返す。判定できなければ `true`
-/// （プロパティを捨てない安全側）。
+/// Returns whether a status line such as `HTTP/1.1 200 OK` is 2xx. `true` if it cannot be
+/// judged (the safe side, which does not throw away properties).
 fn status_line_is_ok(line: &str) -> bool {
     line.split_whitespace()
         .find_map(|token| token.parse::<u16>().ok())
@@ -82,8 +87,9 @@ fn status_line_is_ok(line: &str) -> bool {
         .unwrap_or(true)
 }
 
-/// RFC 1123（HTTP-date、例: `Tue, 01 Jul 2025 10:00:00 GMT`）を [`SystemTime`] へ変換する。
-/// ISO 8601（`2025-07-01T10:00:00Z`。`creationdate` 形式を返すサーバー向け）にもフォールバックする。
+/// Converts RFC 1123 (HTTP-date, e.g. `Tue, 01 Jul 2025 10:00:00 GMT`) to [`SystemTime`].
+/// It also falls back to ISO 8601 (`2025-07-01T10:00:00Z`; for servers that return the
+/// `creationdate` form).
 fn parse_http_date(text: &str) -> Option<SystemTime> {
     let trimmed = text.trim();
     let timestamp = chrono::DateTime::parse_from_rfc2822(trimmed)
@@ -93,28 +99,31 @@ fn parse_http_date(text: &str) -> Option<SystemTime> {
     if timestamp >= 0 {
         Some(UNIX_EPOCH + Duration::from_secs(timestamp as u64))
     } else {
-        // 1970 年より前は扱わない（表示上の意味が薄く、SystemTime 減算の失敗を避ける）。
+        // Times before 1970 are not handled (they carry little meaning on display, and this
+        // avoids a failure of SystemTime subtraction).
         None
     }
 }
 
-/// `<creationdate>` を [`SystemTime`] へ変換する（#1748）。
+/// Converts `<creationdate>` to [`SystemTime`] (#1748).
 ///
-/// **Unix エポック（`1970-01-01T00:00:00Z`）は「値なし」として捨てる。** Nextcloud は
-/// コレクションの作成日時を持たないが `creationdate` 自体は返し、値にエポックを入れてくる
-/// （実測 2026-08-18、Nextcloud 33: 一覧のフォルダー 4 件すべて）。そのまま採ると全フォルダーの
-/// 作成日時が「1970/01/01」と表示され、実際の日時のように見えてしまう。番兵であって作成日時では
-/// ないので `None`（列は `----`）にする。
+/// **The Unix epoch (`1970-01-01T00:00:00Z`) is thrown away as "no value".** Nextcloud has no
+/// creation time for a collection but still returns `creationdate` itself, putting the epoch in
+/// the value (measured 2026-08-18, Nextcloud 33: all 4 folders in the listing). Taken as it is,
+/// the creation time of every folder would be displayed as "1970/01/01", which looks like a real
+/// time. It is a sentinel, not a creation time, so it becomes `None` (the column is `----`).
 ///
-/// 更新日時（`getlastmodified`）側は従来の解釈のままにしてある。こちらは値を持たないときに
-/// プロパティごと返さないサーバーが普通で、エポックを詰める実装を実測していない。
+/// The update time (`getlastmodified`) side keeps its previous interpretation. For it, servers
+/// that do not return the property at all when they have no value are the norm, and no
+/// implementation that stuffs in the epoch has been measured.
 fn parse_creation_date(text: &str) -> Option<SystemTime> {
     parse_http_date(text).filter(|t| *t != UNIX_EPOCH)
 }
 
-/// マルチステータス XML を [`DavEntry`] の並びへ解析する。
+/// Parses multistatus XML into a sequence of [`DavEntry`].
 ///
-/// 解釈できない要素は読み飛ばす（サーバー独自の拡張プロパティが混ざっても壊れない）。
+/// Elements that cannot be interpreted are skipped (so a server's own extension properties mixed
+/// in do not break it).
 pub fn parse_multistatus(xml: &str) -> Result<Vec<DavEntry>, AppError> {
     let mut reader = Reader::from_reader(xml.as_bytes());
     reader.config_mut().trim_text(true);
@@ -122,7 +131,7 @@ pub fn parse_multistatus(xml: &str) -> Result<Vec<DavEntry>, AppError> {
     let mut entries: Vec<DavEntry> = Vec::new();
     let mut buf = Vec::new();
 
-    // 現在の <response> と <propstat>、および注目中のテキスト要素。
+    // The current <response> and <propstat>, and the text element being attended to.
     let mut entry: Option<DavEntry> = None;
     let mut props: Option<PendingProps> = None;
     let mut field: Option<Field> = None;
@@ -134,9 +143,9 @@ pub fn parse_multistatus(xml: &str) -> Result<Vec<DavEntry>, AppError> {
         })?;
         match event {
             Event::Eof => {
-                // `<response>` を開いたまま EOF に達した＝応答が途中で切れている。
-                // 黙って部分的な一覧を返すと「項目が少ないディレクトリ」に見えてしまうため、
-                // エラーにして呼び出し側へ伝える。
+                // Reaching EOF with a `<response>` still open means the response was cut off
+                // partway. Silently returning a partial listing would look like "a directory
+                // with few items", so it is made an error and conveyed to the caller.
                 if entry.is_some() {
                     return Err(AppError::Io(std::io::Error::other(
                         "truncated PROPFIND XML: unterminated <response>",
@@ -153,7 +162,8 @@ pub fn parse_multistatus(xml: &str) -> Result<Vec<DavEntry>, AppError> {
                     }
                     "propstat" => props = Some(PendingProps::new()),
                     "resourcetype" => in_resourcetype = true,
-                    // <collection> は空要素が普通だが、開始タグで来るサーバーもある。
+                    // <collection> is normally an empty element, but some servers send it as a
+                    // start tag.
                     "collection" if in_resourcetype => {
                         if let Some(p) = props.as_mut() {
                             p.is_collection = true;
@@ -170,7 +180,7 @@ pub fn parse_multistatus(xml: &str) -> Result<Vec<DavEntry>, AppError> {
             }
             Event::Empty(e) => {
                 let name = local_name_lower(e.name().as_ref());
-                // <collection/> が resourcetype 配下に現れたらディレクトリ。
+                // If <collection/> appears under resourcetype, it is a directory.
                 if name == "collection"
                     && in_resourcetype
                     && let Some(p) = props.as_mut()
@@ -180,14 +190,15 @@ pub fn parse_multistatus(xml: &str) -> Result<Vec<DavEntry>, AppError> {
             }
             Event::Text(e) => {
                 let Some(current) = field else { continue };
-                // quick-xml 0.42 からイベントの中身は復号済みの `str`（入力が `&str` なので
-                // 文字コードの失敗は起きない）。XML 実体参照の復元はここで別に行う。
+                // Since quick-xml 0.42 the content of an event is an already-decoded `str` (the
+                // input is a `&str`, so a character-encoding failure cannot occur). Restoring
+                // XML entity references is done separately here.
                 let raw: &str = &e;
                 let text = quick_xml::escape::unescape(raw)
                     .map(|unescaped| unescaped.into_owned())
                     .unwrap_or_else(|_| raw.to_string());
                 match current {
-                    // href は <response> 直下（propstat の外）。
+                    // href sits directly under <response> (outside propstat).
                     Field::Href => {
                         if let Some(en) = entry.as_mut() {
                             en.href = text;
@@ -225,7 +236,8 @@ pub fn parse_multistatus(xml: &str) -> Result<Vec<DavEntry>, AppError> {
                 match name.as_str() {
                     "resourcetype" => in_resourcetype = false,
                     "propstat" => {
-                        // 2xx の propstat のプロパティだけを採用する（404 側の空値で潰さない）。
+                        // Adopt only the properties of a 2xx propstat (do not clobber them with the
+                        // empty values on the 404 side).
                         if let (Some(p), Some(en)) = (props.take(), entry.as_mut())
                             && p.ok
                         {
@@ -253,7 +265,7 @@ pub fn parse_multistatus(xml: &str) -> Result<Vec<DavEntry>, AppError> {
                     }
                     _ => {}
                 }
-                // テキスト要素を閉じたら注目を外す。
+                // When a text element is closed, stop attending to it.
                 field = None;
             }
             _ => {}
@@ -268,7 +280,7 @@ pub fn parse_multistatus(xml: &str) -> Result<Vec<DavEntry>, AppError> {
 mod tests {
     use super::*;
 
-    /// Nextcloud 風（`d:` 接頭・propstat 2 つ）の応答。
+    /// A Nextcloud-style response (`d:` prefix, two propstats).
     const NEXTCLOUD_XML: &str = r#"<?xml version="1.0"?>
 <d:multistatus xmlns:d="DAV:">
   <d:response>
@@ -320,31 +332,34 @@ mod tests {
 
     #[test]
     fn test_parses_creation_date_separately_from_last_modified() {
-        // 作成日時（#1748）。**更新日時とは別の時刻**を申告するフィクスチャにしてある——
-        // 同値だと `created := last_modified` の取り違えが値の一致で緑になる。
+        // The creation time (#1748). The fixture declares **a time different from the update
+        // time** — with equal values, mixing up `created := last_modified` would stay green
+        // because the values match.
         let entries = parse_multistatus(NEXTCLOUD_XML).unwrap();
         let file = &entries[1];
         assert_eq!(
             file.created,
             Some(UNIX_EPOCH + Duration::from_secs(1_748_779_200)),
-            "creationdate を作成日時として採るべき"
+            "creationdate should be taken as the creation time"
         );
         assert_eq!(
             file.last_modified,
             Some(UNIX_EPOCH + Duration::from_secs(1_751_445_000)),
-            "更新日時は従来どおり getlastmodified"
+            "the update time is getlastmodified as before"
         );
         assert_ne!(
             file.created, file.last_modified,
-            "作成日時と更新日時は別々に解決すべき"
+            "the creation time and the update time should be resolved separately"
         );
     }
 
-    /// Nextcloud は**コレクションの作成日時を持たないのに `creationdate` は返す**。値は
-    /// Unix エポックで、そのまま採ると全フォルダーが「1970/01/01」と表示される（実測
-    /// 2026-08-18、Nextcloud 33）。番兵として捨て、`----` になること。
+    /// Nextcloud **has no creation time for a collection yet returns `creationdate`**. The value
+    /// is the Unix epoch, and taken as it is every folder would be displayed as "1970/01/01"
+    /// (measured 2026-08-18, Nextcloud 33). It must be thrown away as a sentinel and become
+    /// `----`.
     ///
-    /// 本文は実サーバーの応答から起こしてある（`oc:` 拡張プロパティ混じり・`d:` 接頭）。
+    /// The body was transcribed from a real server's response (with `oc:` extension properties
+    /// mixed in, `d:` prefix).
     #[test]
     fn test_epoch_creationdate_is_treated_as_no_value() {
         let xml = r#"<?xml version="1.0"?>
@@ -376,19 +391,20 @@ mod tests {
         let entries = parse_multistatus(xml).unwrap();
         assert_eq!(
             entries[0].created, None,
-            "エポックの creationdate は値なし扱い（列は `----`）"
+            "an epoch creationdate is treated as no value (the column is `----`)"
         );
         assert!(
             entries[0].last_modified.is_some(),
-            "更新日時は従来どおり取れる（作成日時を捨てても巻き添えにしない）"
+            "the update time is still obtained as before (throwing away the creation time does not take it along)"
         );
         assert!(
             entries[1].created.is_some(),
-            "実日時を返す項目は従来どおり採る"
+            "an item that returns a real time is still taken as before"
         );
     }
 
-    /// エポックの 1 秒後は実際の日時として採る（番兵の判定を広げすぎない）。
+    /// One second after the epoch is taken as a real time (the sentinel check is not widened too
+    /// far).
     #[test]
     fn test_one_second_after_epoch_is_kept() {
         let xml = r#"<multistatus xmlns="DAV:"><response>
@@ -405,9 +421,10 @@ mod tests {
 
     #[test]
     fn test_server_without_creationdate_leaves_created_none() {
-        // `creationdate` は RFC 4918 の任意プロパティ。対応していないサーバーはそれだけを
-        // 404 の propstat へ入れて返す。**他のプロパティは無傷**で、作成日時だけが `None`
-        // （＝列が `----`）になること。要求に足したせいで一覧が壊れてはならない。
+        // `creationdate` is an optional property of RFC 4918. A server that does not support it
+        // returns just that in a 404 propstat. **The other properties are intact** and only the
+        // creation time becomes `None` (i.e. the column is `----`). The listing must not break
+        // because of adding it to the request.
         let xml = r#"<multistatus xmlns="DAV:"><response>
             <href>/dav/a.txt</href>
             <propstat><prop>
@@ -420,24 +437,34 @@ mod tests {
         </response></multistatus>"#;
         let entries = parse_multistatus(xml).unwrap();
         assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].created, None, "未対応サーバーでは None");
-        assert_eq!(entries[0].content_length, 9, "他のプロパティは無傷");
-        assert!(entries[0].last_modified.is_some(), "更新日時も無傷");
+        assert_eq!(
+            entries[0].created, None,
+            "None on a server that does not support it"
+        );
+        assert_eq!(
+            entries[0].content_length, 9,
+            "the other properties are intact"
+        );
+        assert!(
+            entries[0].last_modified.is_some(),
+            "the update time is intact too"
+        );
     }
 
     #[test]
     fn test_404_propstat_does_not_clobber_200_values() {
-        // getcontentlength が 404 propstat にあっても、200 側の値・種別は保たれる。
+        // Even if getcontentlength is in the 404 propstat, the values and kind on the 200 side
+        // are kept.
         let entries = parse_multistatus(NEXTCLOUD_XML).unwrap();
         assert!(
             entries[0].is_collection,
-            "404 propstat で種別が消えないこと"
+            "the kind must not be lost to the 404 propstat"
         );
     }
 
     #[test]
     fn test_namespace_prefix_is_ignored() {
-        // 接頭辞が `D:`（大文字）でも、無接頭でも同じ結果になること。
+        // The result is the same whether the prefix is `D:` (uppercase) or there is none.
         let upper = r#"<?xml version="1.0"?>
 <D:multistatus xmlns:D="DAV:">
   <D:response>
@@ -465,7 +492,8 @@ mod tests {
 
     #[test]
     fn test_href_may_be_absolute_url() {
-        // IIS 等は href に絶対 URL を返す。生値のまま保持する（正規化は呼び出し側の責務）。
+        // IIS and others return an absolute URL in href. It is kept as the raw value
+        // (normalization is the caller's responsibility).
         let xml = r#"<multistatus xmlns="DAV:"><response>
             <href>https://nas.local:5006/dav/docs/</href>
             <propstat><prop><resourcetype><collection/></resourcetype></prop>
@@ -488,7 +516,8 @@ mod tests {
 
     #[test]
     fn test_missing_status_keeps_properties() {
-        // <status> を返さないサーバーでもプロパティを捨てない（安全側の既定）。
+        // Even for a server that does not return <status>, the properties are not thrown away (the
+        // default on the safe side).
         let xml = r#"<multistatus xmlns="DAV:"><response>
             <href>/dav/a.txt</href>
             <propstat><prop><getcontentlength>3</getcontentlength></prop></propstat>
@@ -499,7 +528,7 @@ mod tests {
 
     #[test]
     fn test_unknown_properties_are_ignored() {
-        // サーバー独自の拡張プロパティが混ざっても壊れない。
+        // A server's own extension properties mixed in do not break it.
         let xml = r#"<multistatus xmlns="DAV:" xmlns:oc="http://owncloud.org/ns"><response>
             <href>/dav/a.txt</href>
             <propstat><prop>
@@ -527,7 +556,7 @@ mod tests {
 
     #[test]
     fn test_parse_http_date_rfc1123_and_iso8601() {
-        // RFC 1123（HTTP-date）と ISO 8601 のどちらも解釈できる。
+        // Both RFC 1123 (HTTP-date) and ISO 8601 can be interpreted.
         let rfc = parse_http_date("Tue, 01 Jul 2025 10:00:00 GMT").expect("rfc1123");
         let iso = parse_http_date("2025-07-01T10:00:00Z").expect("iso8601");
         assert_eq!(rfc, iso);
@@ -547,7 +576,7 @@ mod tests {
         assert!(status_line_is_ok("HTTP/1.1 207 Multi-Status"));
         assert!(!status_line_is_ok("HTTP/1.1 404 Not Found"));
         assert!(!status_line_is_ok("HTTP/1.1 403 Forbidden"));
-        // 判定できない文字列はプロパティを捨てない（安全側）。
+        // A string that cannot be judged does not throw away the properties (the safe side).
         assert!(status_line_is_ok("garbage"));
     }
 }

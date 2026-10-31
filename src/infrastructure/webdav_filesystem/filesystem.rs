@@ -1,35 +1,39 @@
-//! `FileSystem` / [`WritableFileSystem`] の WebDAV 実装（#870）。
+//! The WebDAV implementation of `FileSystem` / [`WritableFileSystem`] (#870).
 //!
-//! 非同期 reqwest（[`WebDavClient`]）を
-//! [`block_on_async`] で同期契約へ橋渡しする（クラウド基盤と同じ async→sync 方式）。
-//! 接続プールを持たないのは、HTTP 接続の再利用を reqwest の内部プールが担うため。
+//! The asynchronous reqwest ([`WebDavClient`]) is bridged to the synchronous contract with
+//! [`block_on_async`] (the same async→sync approach as the cloud foundation). There is no
+//! connection pool because reqwest's internal pool handles the reuse of HTTP connections.
 //!
-//! # サーバーサイド COPY / MOVE
+//! # Server-side COPY / MOVE
 //!
-//! 素の WebDAV は `COPY` / `MOVE`（RFC 4918 §9.8 / §9.9）を持つため、同一サーバー内の
-//! コピー・移動をダウンロード＋アップロードなしに完結できる。両方を実装したうえで
-//! [`supports_native_transfer`](WritableFileSystem::supports_native_transfer) を `true` にし、
-//! 共通層のクロス FS ストリーミング経路へ落ちないようにする（FTP はサーバーサイド copy が
-//! 無いため `false` のままだった点が対照的）。
+//! Plain WebDAV has `COPY` / `MOVE` (RFC 4918 §9.8 / §9.9), so copying and moving within the
+//! same server can be completed without a download + upload. With both implemented,
+//! [`supports_native_transfer`](WritableFileSystem::supports_native_transfer) is made `true` so
+//! that it does not fall onto the common layer's cross-FS streaming route (in contrast, FTP has
+//! no server-side copy and stayed `false`).
 //!
-//! その代償として、**同一サーバー内 copy/move の衝突解決は本 FS の責務**になる。ジョブ層
-//! （`job_manager::jobs`）はネイティブ転送経路では自ら解決せず `ConflictResolver` を
-//! `copy_items` / `move_items` へ渡すだけなので、ここで宛先の衝突を検出して
-//! `Overwrite` / `Skip` / `Cancel` を尊重しないと既存ファイルを無確認で上書きしてしまう
-//! （`GraphFileSystem` と同じ責務分担）。
+//! The price is that **conflict resolution for a copy/move within the same server becomes the
+//! responsibility of this FS**. The job layer (`job_manager::jobs`) does not resolve it itself on
+//! the native transfer route and only passes a `ConflictResolver` to `copy_items` /
+//! `move_items`, so unless the destination conflict is detected here and
+//! `Overwrite` / `Skip` / `Cancel` is respected, an existing file would be overwritten without
+//! confirmation (the same division of responsibility as `GraphFileSystem`).
 //!
-//! # 項目ごとの往復は 1 回（#960）
+//! # One round trip per item (#960)
 //!
-//! 削除・コピー・移動・改名・複製は、**対象 1 件につきリクエスト 1 本**で完結させる。
-//! 以前は本命のリクエストの前に `PROPFIND` を足していた（対象がコレクションかの判定と、
-//! 転送先の存在確認）が、どちらも他の手段で代替できる:
+//! Deleting, copying, moving, renaming and duplicating are completed with **one request per
+//! target**. Previously a `PROPFIND` was added before the real request (a check of whether the
+//! target is a collection, and a check of whether the destination exists), but both can be
+//! replaced by other means:
 //!
-//! - **種別判定** → 不要にした。末尾 `/` はリダイレクト応答から補い（#962）、`Depth` は
-//!   送らずに RFC の既定（コレクションなら infinity）へ委ねる。
-//! - **宛先の存在確認** → `Overwrite: F` で投げたときの 412 で知る（RFC 4918 §9.8.5 /
-//!   §9.9.4）。衝突したときだけ上書き再送の 1 往復を足す。
+//! - **Kind check** → made unnecessary. The trailing `/` is added from the redirect response
+//!   (#962), and `Depth` is not sent, leaving it to the RFC default (infinity for a collection).
+//! - **Existence check of the destination** → known from the 412 when sent with `Overwrite: F`
+//!   (RFC 4918 §9.8.5 / §9.9.4). Only on a conflict is one more round trip added, for the
+//!   overwrite resend.
 //!
-//! リモート相手ではレイテンシが件数倍で効くため、多数選択時の体感差が大きい。
+//! Against a remote the latency is multiplied by the number of items, so the difference felt
+//! with a large selection is big.
 //!
 //! [`block_on_async`]: crate::infrastructure::async_utils::block_on_async
 
@@ -55,25 +59,25 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
-/// WebDAV サーバー 1 台を表すファイルシステム。
+/// The file system representing one WebDAV server.
 pub struct WebDavFileSystem {
     client: WebDavClient,
-    /// 表示・エラーメッセージ用のホスト名（`host:port`）。
+    /// The host name (`host:port`) for display and error messages.
     endpoint: String,
 }
 
 impl WebDavFileSystem {
-    /// 構築済みクライアントからファイルシステムを作る。この時点では接続しない。
+    /// Creates a file system from a built client. It does not connect at this point.
     pub fn new(client: WebDavClient, endpoint: String) -> Self {
         Self { client, endpoint }
     }
 
-    /// 内包するクライアントを借用する（接続検証などで使う）。
+    /// Borrows the contained client (used for connection verification and the like).
     pub fn client(&self) -> &WebDavClient {
         &self.client
     }
 
-    /// 単一項目のメタデータを取得する（`PROPFIND Depth: 0`）。
+    /// Gets the metadata of a single item (`PROPFIND Depth: 0`).
     fn stat(&self, path: &Path) -> Result<FileItem, AppError> {
         let server_path = to_server_path(path);
         let entries = block_on_async(self.client.propfind(&server_path, 0))??;
@@ -84,30 +88,37 @@ impl WebDavFileSystem {
         Ok(to_file_item(&entry, &server_path))
     }
 
-    /// `COPY` / `MOVE` を `Overwrite: F` で一度投げ、宛先が既存（412）なら
-    /// [`ConflictResolver`] の判断に従って上書き再送する。`Skip` なら `Ok(false)`（飛ばした）。
+    /// Sends `COPY` / `MOVE` once with `Overwrite: F`, and if the destination already exists
+    /// (412), resends with overwrite following the decision of the [`ConflictResolver`]. For
+    /// `Skip` it is `Ok(false)` (skipped).
     ///
-    /// 本 FS は [`supports_native_transfer`](WritableFileSystem::supports_native_transfer) が
-    /// `true` のため、同一サーバー内の copy/move は共通層のストリーミング経路を通らず
-    /// **ここが唯一の衝突判定点**になる。ここを省くと既存ファイルを無確認で上書きしてしまう
-    /// （`GraphFileSystem` の copy_items / move_items と同じ責務分担）。
+    /// This FS has [`supports_native_transfer`](WritableFileSystem::supports_native_transfer)
+    /// `true`, so a copy/move within the same server does not go through the common layer's
+    /// streaming route and **this is the only conflict-detection point**. Omitting it would
+    /// overwrite an existing file without confirmation (the same division of responsibility as
+    /// copy_items / move_items of `GraphFileSystem`).
     ///
-    /// 宛先の存在は PROPFIND で先に確かめず、`Overwrite: F` の 412 で知る（#960）。衝突が
-    /// 無い通常ケースで往復が 1 回減り、衝突時だけ再送の 1 往復を足す形になる。
+    /// The existence of the destination is not checked beforehand with PROPFIND but known from the
+    /// 412 of `Overwrite: F` (#960). In the ordinary case without a conflict one round trip is
+    /// saved, and only on a conflict is one round trip for the resend added.
     ///
-    /// この形は**サーバーが `Overwrite: F` を守ること**に全面的に依存する。守らないサーバーは
-    /// 既存の宛先を上書きしたうえで 2xx を返すため、ユーザーに尋ねる機会ごと消える。RFC 4918
-    /// §10.6 は「宛先が存在し `Overwrite: F` なら操作は**失敗しなければならない**」と定めており、
-    /// ライブ検証でも wsgidav と Nextcloud（SabreDAV）の双方で `Skip` が宛先を保つことを確かめて
-    /// いる（`live_copy_conflict_respects_skip_and_overwrite`）。この前提を疑うことになったら、
-    /// 削れるのは往復ではなく安全性のほうなので、PROPFIND を戻す判断になる。
+    /// This form depends entirely on **the server honoring `Overwrite: F`**. A server that does not
+    /// honor it overwrites the existing destination and returns a 2xx, so the chance to ask the
+    /// user disappears altogether. RFC 4918 §10.6 states that "if the destination exists and it is
+    /// `Overwrite: F`, the operation **must fail**", and the live verification has also confirmed
+    /// that with both wsgidav and Nextcloud (SabreDAV) `Skip` keeps the destination
+    /// (`live_copy_conflict_respects_skip_and_overwrite`). If this premise came to be doubted, what
+    /// would be cut is not the round trip but the safety, so the decision would be to bring
+    /// PROPFIND back.
     ///
-    /// `attempt` は同じ転送を宛先と `Overwrite` を変えて投げ直すためのクロージャ
-    /// （引数は宛先のサーバー絶対パスと `Overwrite` ヘッダーの値）。
+    /// `attempt` is a closure for resending the same transfer with a different destination and
+    /// `Overwrite` (the arguments are the absolute server path of the destination and the value of
+    /// the `Overwrite` header).
     ///
-    /// 「両方残す」（#801）も同じ 412 を使う。空いている名前を PROPFIND で探すのではなく、
-    /// 候補名へ `Overwrite: F` で投げて 412 が返れば「その名前は埋まっている」と読む。
-    /// 判定手段を 1 つに保てるうえ、確認と書き込みの間に他者が同名を作る隙も無い。
+    /// "Keep both" (#801) uses the same 412. Instead of searching for a free name with PROPFIND, a
+    /// candidate name is sent with `Overwrite: F`, and if a 412 comes back it is read as "that name
+    /// is taken". The means of judgment is kept to one, and there is also no gap in which someone
+    /// else creates the same name between the check and the write.
     ///
     /// [`ConflictResolver`]: crate::domain::job_ui::ConflictResolver
     fn transfer_resolving_conflict(
@@ -122,13 +133,15 @@ impl WebDavFileSystem {
         if attempt(&target, false)? == CopyMoveOutcome::Completed {
             return Ok(true);
         }
-        // 宛先が既存。判断そのものは純粋関数へ委ねる（ネットワーク無しで単体テストできるよう
-        // にするため）。比較材料の PROPFIND は**ここまで来たときだけ**走る（#960 が削ったのは
-        // 全項目ぶんの往復で、競合時の 2 往復は直後にユーザーの応答を待つ場面）。
+        // The destination already exists. The decision itself is left to a pure function (so that
+        // it can be unit-tested without a network). The PROPFIND for the comparison material runs
+        // **only when we get this far** (what #960 cut was the round trips for every item; the 2
+        // round trips on a conflict are at a point where the user's answer is awaited right after).
         let info = if conflict.needs_conflict_info() {
             self.conflict_info(src_path, &target, name)
         } else {
-            // 「すべて〜」が確定した後は尋ねないので、比較材料の PROPFIND ごと省く。
+            // Once an "all ..." choice is settled nothing is asked, so even the PROPFIND for the
+            // comparison material is omitted.
             crate::domain::job_ui::ConflictInfo::named(name)
         };
         match decide_conflict(conflict, true, &info)? {
@@ -139,8 +152,9 @@ impl WebDavFileSystem {
             }
             ConflictAction::KeepBoth => {
                 let mut taken = vec![name.to_string()];
-                // 上限は暴走止め。`Overwrite: F` を守らないサーバー相手でも、ここは 412 が
-                // 返り続けるだけなので無限には回らないが、念のため打ち切る。
+                // The upper limit is a runaway stop. Even against a server that does not honor
+                // `Overwrite: F`, here a 412 just keeps coming back, so it would not loop forever,
+                // but it is cut off to be safe.
                 for _ in 0..KEEP_BOTH_MAX_ATTEMPTS {
                     let candidate = resolve_duplicate_name(name, |c| taken.iter().any(|t| t == c));
                     let candidate_target = join_server_path(dest_dir, &candidate);
@@ -151,16 +165,20 @@ impl WebDavFileSystem {
                 }
                 Err(AppError::AlreadyExists(target))
             }
-            // `Proceed` は「宛先が無い」ときの答えで、412 を受けた後のここへは来ない。
+            // `Proceed` is the answer for when "there is no destination", and does not come here
+            // after a 412 was received.
             ConflictAction::Proceed => {
-                debug_assert!(false, "宛先が既存なのに Proceed が返った");
+                debug_assert!(
+                    false,
+                    "Proceed was returned although the destination exists"
+                );
                 Ok(false)
             }
         }
     }
 
-    /// `copy_items` の本体。実際に送った（スキップでない）項目の出所を `sent` へ控える（#1387）。
-    /// 途中で `Err` になっても、それまでの控えは残る。
+    /// The body of `copy_items`. The sources of the items actually sent (not skipped) are noted in
+    /// `sent` (#1387). Even if it ends in `Err` partway, the notes made up to then remain.
     #[allow(clippy::too_many_arguments)]
     fn copy_items_recording(
         &self,
@@ -179,8 +197,9 @@ impl WebDavFileSystem {
                 return Err(AppError::OperationCancelled);
             }
             let src_path = to_server_path(src);
-            // 宛先で名乗る名前（#1479）。`transfer_resolving_conflict` は `name` から
-            // `Destination` を組み、衝突の有無もその綴りで見るので、ここだけで足りる。
+            // The name to use at the destination (#1479). `transfer_resolving_conflict` builds
+            // `Destination` from `name` and also checks for a conflict by that spelling, so this
+            // place alone is enough.
             let name =
                 crate::domain::file_system::dest_name_at(dest_names, i, &base_name(&src_path));
             let copied = self.transfer_resolving_conflict(
@@ -196,16 +215,18 @@ impl WebDavFileSystem {
             sent.push(src.clone());
             emit_progress(progress_callback, src, i, total);
         }
-        // 実宛先（競合時の自動リネーム）を捕捉しない → 空 Vec（非可逆、Undo 対象外）。
+        // The actual destination (the automatic rename on a conflict) is not captured → an empty
+        // Vec (irreversible, outside the scope of Undo).
         Ok(Vec::new())
     }
 
-    /// 競合ダイアログへ渡す比較材料を集める（#801）。取れなかった側は空のまま渡し、
-    /// ダイアログがその行を省く。
+    /// Gathers the comparison material to hand to the conflict dialog (#801). A side that could not
+    /// be obtained is passed empty, and the dialog omits that row.
     ///
-    /// 宛先の実名も同じ PROPFIND から添える（#1186）。WebDAV は
-    /// [`NameEquivalence::Exact`] なので実際には `name` と一致するはずだが、それを判断するのは
-    /// ダイアログ側（食い違ったときだけ両側へ実名を出す）で、ここは取れた事実をそのまま運ぶ。
+    /// The real name of the destination is also attached from the same PROPFIND (#1186). WebDAV is
+    /// [`NameEquivalence::Exact`], so it should actually match `name`, but judging that is up to
+    /// the dialog side (it shows the real names on both sides only when they differ), and here the
+    /// fact that was obtained is carried as it is.
     ///
     /// [`NameEquivalence::Exact`]: crate::domain::file_system::NameEquivalence::Exact
     fn conflict_info(
@@ -226,17 +247,18 @@ impl WebDavFileSystem {
     }
 }
 
-/// 「両方残す」で試す候補名の上限。
+/// The upper limit on candidate names tried for "keep both".
 const KEEP_BOTH_MAX_ATTEMPTS: usize = 100;
 
-/// [`Path`] をサーバー上の絶対パス（`/` 区切り）へ変換する。
+/// Converts a [`Path`] to an absolute path on the server (`/`-separated).
 ///
-/// # 呼び出し規約
+/// # Calling convention
 ///
-/// 渡すのは **`VirtualPath::fs_boundary_path()` 由来のサーバー絶対パス**（`/dav/docs`）であって、
-/// 正規 URL（`webdav://user@host:port/dav/docs`）ではない。本関数は先頭に `/` を足すだけなので、
-/// URL を渡されても**それらしいサーバーパスに化けてしまう**。そこで規約違反を
-/// [`debug_assert_server_path`] で検出して鳴らす（経緯は同関数のモジュール doc を参照）。
+/// What is passed is an **absolute server path derived from `VirtualPath::fs_boundary_path()`**
+/// (`/dav/docs`), not a canonical URL (`webdav://user@host:port/dav/docs`). This function only
+/// adds a leading `/`, so even if a URL is passed it **turns into a plausible-looking server
+/// path**. A violation of the convention is therefore detected and flagged by
+/// [`debug_assert_server_path`] (see the module doc of that function for the background).
 fn to_server_path(path: &Path) -> String {
     let raw = path.to_string_lossy().replace('\\', "/");
     debug_assert_server_path("WebDAV", &raw);
@@ -250,13 +272,13 @@ fn to_server_path(path: &Path) -> String {
     }
 }
 
-/// `parent` の下に `name` を連ねたサーバーパスを作る。
+/// Builds a server path with `name` placed under `parent`.
 fn join_server_path(parent: &str, name: &str) -> String {
     let base = parent.trim_end_matches('/');
     format!("{base}/{name}")
 }
 
-/// サーバーパスの末尾要素（表示名）を返す。ルートは空文字。
+/// Returns the last element (the display name) of a server path. The root is the empty string.
 fn base_name(server_path: &str) -> String {
     server_path
         .trim_end_matches('/')
@@ -266,10 +288,11 @@ fn base_name(server_path: &str) -> String {
         .to_string()
 }
 
-/// [`DavEntry`] を [`FileItem`] へ変換する。
+/// Converts a [`DavEntry`] to a [`FileItem`].
 ///
-/// 名前は `displayname` ではなく **href から導く**。`displayname` を返さないサーバーがあり、
-/// また返す場合でも実際のパス要素と食い違うことがあるため（パスの一貫性を優先する）。
+/// The name is **derived from the href**, not from `displayname`. Some servers do not return
+/// `displayname`, and even when they do it can disagree with the actual path element (the
+/// consistency of the path takes priority).
 fn to_file_item(entry: &DavEntry, server_path: &str) -> FileItem {
     let file_type = if entry.is_collection {
         FileType::Directory
@@ -279,7 +302,7 @@ fn to_file_item(entry: &DavEntry, server_path: &str) -> FileItem {
     let name = {
         let from_path = base_name(server_path);
         if from_path.is_empty() {
-            // サーバールート。表示名にはエンドポイントではなく `/` を使う。
+            // The server root. The display name uses `/`, not the endpoint.
             "/".to_string()
         } else {
             from_path
@@ -300,11 +323,13 @@ fn to_file_item(entry: &DavEntry, server_path: &str) -> FileItem {
     .with_created(entry.created)
 }
 
-/// 衝突解決を持たない転送（改名・複製）の結果を [`Result`] へ畳む。
+/// Folds the result of a transfer without conflict resolution (rename, duplicate) into a
+/// [`Result`].
 ///
-/// `Overwrite: F` の 412 は転送の失敗ではなく「宛先が既存」を表す通常の結果になった（#960）
-/// ため、衝突を尋ねる相手がいない呼び出しでは**ここでエラーへ戻す**。省くと、何もしていない
-/// のに成功したことになってしまう。
+/// A 412 with `Overwrite: F` became an ordinary result that means "the destination already
+/// exists" rather than a failure of the transfer (#960), so for a call that has nobody to ask
+/// about the conflict, it is **turned back into an error here**. Omitting this would make it count
+/// as a success although nothing was done.
 fn expect_completed(outcome: CopyMoveOutcome, dest: &str) -> Result<(), AppError> {
     match outcome {
         CopyMoveOutcome::Completed => Ok(()),
@@ -312,24 +337,25 @@ fn expect_completed(outcome: CopyMoveOutcome, dest: &str) -> Result<(), AppError
     }
 }
 
-/// 宛先が既存だったときに `COPY` / `MOVE` をどう投げ直すか（[`decide_conflict`] の結果）。
+/// How to resend `COPY` / `MOVE` when the destination already existed (the result of
+/// [`decide_conflict`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ConflictAction {
-    /// 競合していない。`Overwrite: F` のまま送ってよい。
+    /// There is no conflict. It may be sent as it is with `Overwrite: F`.
     Proceed,
-    /// `Overwrite: T` で同じ宛先へ送り直す。
+    /// Resend to the same destination with `Overwrite: T`.
     Overwrite,
-    /// 既存を残し、空いている別名へ送る（#801）。
+    /// Keep the existing one and send to a free alternative name (#801).
     KeepBoth,
-    /// この項目を飛ばす。
+    /// Skip this item.
     Skip,
 }
 
-/// 宛先の存在有無から `COPY` / `MOVE` の投げ直し方を決める（純粋関数）。
+/// Decides how to resend `COPY` / `MOVE` from whether the destination exists (a pure function).
 ///
-/// - 宛先が無い → `Proceed`（`Overwrite: F` で送る。競合しない）
-/// - 宛先あり + `Overwrite` / `KeepBoth` / `Skip` → それぞれ同名の [`ConflictAction`]
-/// - 宛先あり + `Cancel` → `Err(OperationCancelled)`
+/// - No destination → `Proceed` (send with `Overwrite: F`; no conflict)
+/// - A destination + `Overwrite` / `KeepBoth` / `Skip` → the [`ConflictAction`] of the same name
+/// - A destination + `Cancel` → `Err(OperationCancelled)`
 fn decide_conflict(
     conflict: &mut crate::domain::job_ui::ConflictResolver,
     dest_exists: bool,
@@ -351,7 +377,8 @@ fn is_cancelled(token: Option<&AtomicBool>) -> bool {
     token.map(|t| t.load(Ordering::Relaxed)).unwrap_or(false)
 }
 
-/// 件数ベースの進捗を通知する（WebDAV の単位操作はバイト進捗を返さないため 0 を入れる）。
+/// Reports item-count-based progress (the unit operations of WebDAV return no byte progress, so 0
+/// is put in).
 fn emit_progress(
     callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
     path: &Path,
@@ -370,11 +397,12 @@ fn emit_progress(
     }
 }
 
-// ─── FileSystem トレイト実装 ───────────────────────────────────────────────
+// ─── FileSystem trait implementation ─────────────────────────────────────
 
 impl FileSystem for WebDavFileSystem {
-    /// 接続先の identity（host / port / user / secure）にサーバー上の絶対パスを載せる（#2714）。
-    /// `webdav_filesystem::endpoint_profile` と同じ組で、`WebDavSchemeProvider` が同じ FS へ解決する。
+    /// Puts the absolute path on the server on the destination's identity (host / port / user /
+    /// secure) (#2714). It is the same set as `webdav_filesystem::endpoint_profile`, and
+    /// `WebDavSchemeProvider` resolves it to the same FS.
     fn item_location(&self, path: &Path) -> Option<VirtualPath> {
         Some(VirtualPath::WebDav {
             host: self.client.host().to_string(),
@@ -400,20 +428,23 @@ impl FileSystem for WebDavFileSystem {
             return Err(AppError::OperationCancelled);
         }
 
-        // `dir` は既にデコード済みのサーバーパスなので、デコードせず末尾 `/` だけを揃える
-        // （`href_to_server_path` を通すと二重デコードになり、名前に `%` を含む項目で一致しない）。
+        // `dir` is already a decoded server path, so only the trailing `/` is aligned, without
+        // decoding (passing it through `href_to_server_path` would decode twice and not match for
+        // an item whose name contains `%`).
         let dir_normalized = normalize_server_path(&dir);
         let mut items = Vec::with_capacity(entries.len());
         for entry in &entries {
             let child = href_to_server_path(&entry.href);
-            // `Depth: 1` は対象コレクション自身も含む（RFC 4918 §9.1）。自分自身は除く。
+            // `Depth: 1` also includes the target collection itself (RFC 4918 §9.1). The item
+            // itself is excluded.
             if child == dir_normalized {
                 continue;
             }
             items.push(to_file_item(entry, &child));
         }
-        // フォルダー優先＋名前順（大文字小文字を無視）に整える。サーバーの返却順は
-        // 規定が無く実装依存のため、クライアント側で安定させる。
+        // Arranged folders first, then by name (ignoring case). The order in which a server
+        // returns entries is unspecified and implementation-dependent, so it is stabilized on the
+        // client side.
         items.sort_by(|a, b| {
             b.is_dir()
                 .cmp(&a.is_dir())
@@ -427,16 +458,17 @@ impl FileSystem for WebDavFileSystem {
         self.try_exists(path).unwrap_or(false)
     }
 
-    /// `stat`（PROPFIND）の失敗を「無い」に畳まない（#2139）。404/410 は `PathNotFound` に
-    /// 写っている（[`crate::infrastructure::webdav_filesystem::error`]）ので、それだけ
-    /// `Ok(false)`。通信断・認証切れは `Err` のまま上げる。
+    /// A failure of `stat` (PROPFIND) is not folded into "does not exist" (#2139). A 404/410 is
+    /// mapped to `PathNotFound` ([`crate::infrastructure::webdav_filesystem::error`]), so only that
+    /// is `Ok(false)`. A dropped connection or expired authentication is raised as `Err`.
     fn try_exists(&self, path: &Path) -> Result<bool, AppError> {
         exists_from_lookup(self.stat(path))
     }
 
-    /// WebDAV のリソースパスは大小を区別する（#970）。サーバー実装によっては非区別のことも
-    /// あるが、区別する側を既定にして「大小のみ変える改名が既存リソースを上書きする」経路を
-    /// 塞ぐ（`MOVE` は `Overwrite: F` で 412 になるが、衝突は実行前に検出したい）。
+    /// WebDAV resource paths are case-sensitive (#970). Depending on the server implementation they
+    /// may be case-insensitive, but the case-sensitive side is made the default to close the route
+    /// by which "a rename that changes only the case overwrites an existing resource" (`MOVE`
+    /// gets a 412 with `Overwrite: F`, but the conflict should be detected before execution).
     fn name_equivalence(&self) -> NameEquivalence {
         NameEquivalence::Exact
     }
@@ -452,8 +484,8 @@ impl FileSystem for WebDavFileSystem {
     fn open_read(&self, path: &Path) -> Result<Box<dyn Read + Send>, AppError> {
         let server_path = to_server_path(path);
         let url = self.client.url_for(&server_path, false);
-        // ストリーミングは 401 を受けても再送できないので、先に認証を整えておく
-        // （Basic で通ると分かっているサーバーでは往復ゼロ）。
+        // A stream cannot be resent after a 401, so the authentication is arranged first (zero
+        // round trips for a server known to pass with Basic).
         block_on_async(self.client.refresh_auth_for_transfer(&url))?;
         let request = self.client.authorized_request(Method::GET, &url)?;
         open_read(request, format!("GET {server_path}"))
@@ -463,57 +495,66 @@ impl FileSystem for WebDavFileSystem {
         Some(self)
     }
 
-    /// OS シェルで直接実行できない代わりに、Web URL 経由の外部オープンに対応する（#1030）。
-    /// 接続先はどの項目でも同じ形の直リンクを組み立てられるため無条件に公開する。
+    /// In place of being directly executable by the OS shell, it supports external opening through
+    /// a Web URL (#1030). A direct link of the same form can be built for any item of the
+    /// destination, so it is exposed unconditionally.
     fn as_web_openable(&self) -> Option<&dyn WebOpenableFileSystem> {
         Some(self)
     }
 
-    /// クライアントごと無効化する（#1593）。WebDAV は接続プールを持たない代わりに
-    /// **資格情報をクライアントが保持している**ため、ここを塞がないと、キャッシュから外した
-    /// あともタブや実行中ジョブが掴んだ複製で操作を続けられてしまう。詳細は
-    /// [`WebDavClient::retire`]。
+    /// Invalidates the client as a whole (#1593). WebDAV has no connection pool, but in its place
+    /// **the client holds the credentials**, so without closing this, tabs and running jobs could
+    /// keep operating through the clones they still hold even after it is removed from the cache.
+    /// For details see [`WebDavClient::retire`].
     fn retire(&self) {
         self.client.retire();
     }
 }
 
-// ─── WebOpenableFileSystem トレイト実装（#1030）───────────────────────────
+// ─── WebOpenableFileSystem trait implementation (#1030) ──────────────────
 
-/// WebDAV の項目 URL は `https://{host}[:{port}]/{path}` という**拡張子で終わる直リンク**
-/// なので、ブラウザー用（`browser_url`）とデスクトップ Office 用（`document_url`）が同じ
-/// URL になる（SharePoint / OneDrive for Business と同型）。
+/// The item URL of WebDAV is a **direct link ending in the extension**, of the form
+/// `https://{host}[:{port}]/{path}`, so the one for the browser (`browser_url`) and the one for
+/// desktop Office (`document_url`) are the same URL (the same shape as SharePoint / OneDrive for
+/// Business).
 ///
-/// Office のデスクトップ版は WebDAV エンドポイントを直接開いて編集・保存まで行える
-/// （個人用 OneDrive の直リンク `d.docs.live.net` がまさに WebDAV エンドポイントで、
-/// #858 でこの経路が成立している）。
+/// Desktop Office can open a WebDAV endpoint directly and even edit and save (the direct link
+/// `d.docs.live.net` of personal OneDrive is exactly a WebDAV endpoint, and this route was
+/// established in #858).
 ///
-/// ただし **`document_url` は「Office が開けると分かっている接続」でしか出さない**。
-/// NextFiler の資格情報も TOFU で受理した証明書も Office へは引き継がれず、Office が自分で
-/// 認証・検証をやり直すため、こちらの接続が成立していても向こうが失敗しうる。しかも
-/// `ShellExecuteW` は URI を渡した時点で成功を返すので、**失敗を検出してフォールバックする術が
-/// 無い**（空の Excel が起動して終わる ＝ 無反応と区別が付かない）。実機で確かめた挙動:
+/// However, **`document_url` is issued only for "a connection known to be openable by Office"**.
+/// Neither NextFiler's credentials nor a certificate accepted by TOFU are carried over to Office,
+/// and Office redoes the authentication and verification itself, so even if our connection is
+/// established, the other side can fail. Moreover `ShellExecuteW` returns success the moment the
+/// URI is handed over, so **there is no way to detect the failure and fall back** (an empty Excel
+/// starts and that is all, i.e. indistinguishable from no response). The behavior confirmed on a
+/// real machine:
 ///
-/// | 接続 | Office |
+/// | Connection | Office |
 /// | --- | --- |
-/// | 平文 HTTP + 匿名 | **開ける**。`OPTIONS` → `LOCK` → `GET` → `PROPFIND` → `UNLOCK`（保護ビュー） |
-/// | 平文 HTTP + Basic / Digest | 401 のまま**認証を試みない**（#1030） |
-/// | HTTPS（Windows が検証できる証明書）+ 匿名 | **開ける**。平文匿名と同じ列が届く（#1035） |
-/// | HTTPS（同上）+ Basic | 401 のまま諦める。`Authorization` を一度も送らない（#1035） |
-/// | HTTPS + TOFU でだけ受理した証明書 | **TLS ハンドシェイクで切断**。サーバーへリクエストが 1 本も届かない |
+/// | Plain HTTP + anonymous | **Opens.** `OPTIONS` → `LOCK` → `GET` → `PROPFIND` → `UNLOCK` (Protected View) |
+/// | Plain HTTP + Basic / Digest | Stays at a 401 and **does not attempt authentication** (#1030) |
+/// | HTTPS (a certificate Windows can verify) + anonymous | **Opens.** The same sequence as plain anonymous arrives (#1035) |
+/// | HTTPS (same) + Basic | Gives up at a 401. Never sends `Authorization` (#1035) |
+/// | HTTPS + a certificate accepted only by TOFU | **Disconnected at the TLS handshake.** Not a single request reaches the server |
 ///
-/// 成立する側だけを Office 経路に載せ、他はすべて `browser_url` へ倒す。ブラウザーは 401 なら
-/// 認証を尋ね、証明書が怪しければ警告を出すので、**どう転んでも画面に何かが出る**（実機で確認）。
+/// Only the cases that work are put on the Office route, and all the others fall to `browser_url`.
+/// The browser asks for authentication on a 401 and shows a warning if the certificate is
+/// suspicious, so **something appears on screen whichever way it goes** (confirmed on a real
+/// machine).
 ///
-/// HTTPS を判別できるのは、TOFU とは別に Windows 証明書ストアでの連鎖検証をハンドシェイク中に
-/// 済ませているため（#1035、`infrastructure::cert_tofu::platform_trust`）。Office / schannel と
-/// 同じストアを見るので判定が食い違わない。
+/// HTTPS can be told apart because, separately from TOFU, the chain verification against the
+/// Windows certificate store is done during the handshake (#1035,
+/// `infrastructure::cert_tofu::platform_trust`). It looks at the same store as Office / schannel,
+/// so the judgments do not disagree.
 ///
-/// **資格情報が要るサーバーはスキームに関わらず開けない**。#1035 の起票時は「Windows 既定の
-/// `BasicAuthLevel = 1` ＝ Basic は SSL 限定」から HTTPS なら認証も通ると見込んでいたが、実機では
-/// TLS を越えた後も `Authorization` を一度も送らずに諦めた（Windows の WebDAV 資格情報が
-/// キャッシュ済みでも同じ。`net use` 経由なら同じサーバーへ Basic で認証できるので、TLS でも
-/// Basic でもなく Office の `ofe|u|` 経路が資格情報を尋ねないことが原因）。
+/// **A server that needs credentials cannot be opened regardless of the scheme.** When #1035 was
+/// filed it was expected that, from "the Windows default `BasicAuthLevel = 1` i.e. Basic is
+/// SSL-only", authentication would also pass over HTTPS, but on a real machine it gave up without
+/// ever sending `Authorization` even after getting past TLS (the same even when the WebDAV
+/// credentials of Windows are cached. Via `net use` the same server can be authenticated with
+/// Basic, so the cause is neither TLS nor Basic but that Office's `ofe|u|` route does not ask for
+/// credentials).
 impl WebOpenableFileSystem for WebDavFileSystem {
     fn browser_url(&self, path: &Path) -> Result<String, AppError> {
         Ok(self.client.web_url(&to_server_path(path)))
@@ -531,23 +572,26 @@ impl WebOpenableFileSystem for WebDavFileSystem {
     }
 }
 
-/// デスクトップ Office が自力で開けると分かっている接続か（#1030 / #1035）。
+/// Whether this is a connection known to be openable by desktop Office on its own (#1030 /
+/// #1035).
 ///
-/// 上の表を式にしたもの。判断材料はすべて接続時に確定済みの値で、ネットワークにも触れない。
-/// 迷ったら偽（＝ブラウザー経路）に倒す — 誤って真を返すと、失敗を検出できないまま空の Office が
-/// 起動して終わる。
+/// The table above turned into an expression. All the material for the decision is values already
+/// settled at connection time, and it does not touch the network. When in doubt it falls to false
+/// (i.e. the browser route) — returning true by mistake would let an empty Office start and end
+/// without the failure being detected.
 fn office_can_open(secure: bool, has_credentials: bool, platform_trusted: bool) -> bool {
-    // 認証が要るサーバーはスキームを問わず開けない。Office の `ofe|u|` 経路は
-    // `Authorization` を送らず、資格情報を尋ねもしない（HTTPS でも同じ。実機で確認）。
+    // A server that needs authentication cannot be opened regardless of the scheme. Office's
+    // `ofe|u|` route sends no `Authorization` and does not ask for credentials either (the same
+    // over HTTPS; confirmed on a real machine).
     if has_credentials {
         return false;
     }
-    // HTTPS は Windows が検証できる証明書のときだけ。TOFU でだけ受理した証明書は
-    // Office 側が TLS ハンドシェイクで切る。
+    // HTTPS only with a certificate Windows can verify. A certificate accepted only by TOFU is
+    // cut by Office at the TLS handshake.
     !secure || platform_trusted
 }
 
-// ─── WritableFileSystem トレイト実装 ──────────────────────────────────────
+// ─── WritableFileSystem trait implementation ─────────────────────────────
 
 impl WritableFileSystem for WebDavFileSystem {
     fn create_dir_impl(
@@ -566,11 +610,12 @@ impl WritableFileSystem for WebDavFileSystem {
     }
 
     fn supports_native_transfer(&self) -> bool {
-        // COPY / MOVE の双方をサーバーサイドで実装済み（モジュールドキュメント参照）。
+        // Both COPY and MOVE are implemented server-side (see the module documentation).
         true
     }
 
-    /// `create_file` は `If-None-Match: *` 付きの PUT なので既存を変えない（#2627）。
+    /// `create_file` is a PUT with `If-None-Match: *`, so it does not change an existing file
+    /// (#2627).
     fn supports_exclusive_create(&self) -> bool {
         true
     }
@@ -593,27 +638,29 @@ impl WritableFileSystem for WebDavFileSystem {
             Some(pos) => src.trim_end_matches('/')[..pos].to_string(),
         };
         let dest = join_server_path(&parent, new_name);
-        // 改名は既存を上書きしない（衝突は呼び出し側が解決する）。
+        // A rename does not overwrite an existing one (the caller resolves the conflict).
         let outcome = block_on_async(self.client.mv(&src, &dest, false))??;
         expect_completed(outcome, &dest)
     }
 
-    /// WebDAV にはごみ箱の概念が無く `DELETE` は常に恒久削除（#862）。
+    /// WebDAV has no concept of a Recycle Bin and `DELETE` is always a permanent deletion (#862).
     fn supports_permanent_delete(&self) -> bool {
         true
     }
 
-    /// プロトコルにごみ箱が無く削除は恒久なので、仮想ごみ箱へ退避できる（#1434）。
+    /// The protocol has no Recycle Bin and deletion is permanent, so items can be set aside in the
+    /// Virtual Trash (#1434).
     ///
-    /// **例外は Nextcloud / ownCloud**（[`has_server_trashbin`]）。DAV の `DELETE` がサーバー側の
-    /// ごみ箱（trashbin）へ入るので、退避すると全量のダウンロードが無駄になり、上限で削除が
-    /// 止まる（以前はサーバー側から戻せる削除だった）。
+    /// **The exception is Nextcloud / ownCloud** ([`has_server_trashbin`]). A DAV `DELETE` goes
+    /// into the server-side trash (trashbin), so setting aside would waste a full download and the
+    /// deletion would stop at the limit (previously it was a deletion that could be restored from
+    /// the server side).
     fn supports_virtual_trash(&self, path: &Path) -> bool {
         !has_server_trashbin(path)
     }
 
-    // `remove_empty_dir`（#2029）は実装しない。RFC 4918 の `DELETE` はコレクションごと消すので
-    // 「空でなければ失敗する」を満たせない。
+    // `remove_empty_dir` (#2029) is not implemented. A `DELETE` of RFC 4918 removes the whole
+    // collection, so it cannot satisfy "fails unless empty".
     fn delete_items(
         &self,
         paths: &[PathBuf],
@@ -622,15 +669,17 @@ impl WritableFileSystem for WebDavFileSystem {
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&AtomicBool>,
     ) -> Result<Vec<TrashedItem>, AppError> {
-        // WebDAV にごみ箱の標準は無い（恒久削除）→ 空 Vec を返し非可逆（Undo 対象外）とする。
+        // WebDAV has no standard Recycle Bin (permanent deletion) → return an empty Vec and make it
+        // irreversible (outside the scope of Undo).
         self.delete_items_partial(paths, names, owner, progress_callback, cancellation_token)
             .1
             .map(|()| Vec::new())
     }
 
-    /// 失敗しても消せた分の実績を返す（#1764）。1 件ずつ消していくので**途中で落ちても
-    /// そこまでは消えている**——恒久削除なので、履歴から落とすと戻せないまま `Z` が
-    /// 一つ前の無関係な操作を取り消す。
+    /// Returns the results for what could be deleted even on failure (#1764). Items are deleted
+    /// one at a time, so **even if it fails partway, everything up to there is gone** — it is a
+    /// permanent deletion, so dropping it from the history would leave it unrestorable while `Z`
+    /// undoes the unrelated operation before it.
     fn delete_items_partial(
         &self,
         paths: &[PathBuf],
@@ -647,8 +696,8 @@ impl WritableFileSystem for WebDavFileSystem {
                     return Err(AppError::OperationCancelled);
                 }
                 let server_path = to_server_path(path);
-                // コレクションの DELETE は配下ごと削除される（RFC 4918 §9.6）。種別は問わないので
-                // 事前の PROPFIND は要らない（#960）。
+                // A DELETE of a collection deletes everything under it (RFC 4918 §9.6). The kind
+                // does not matter, so no preliminary PROPFIND is needed (#960).
                 block_on_async(self.client.delete(&server_path))??;
                 deleted.push(path.clone());
                 emit_progress(progress_callback, path, i, total);
@@ -661,11 +710,13 @@ impl WritableFileSystem for WebDavFileSystem {
         )
     }
 
-    /// 通常の削除が元から恒久削除なので、[`Self::delete_items_partial`] と同じ（#1764）。
+    /// An ordinary deletion is already a permanent deletion, so this is the same as
+    /// [`Self::delete_items_partial`] (#1764).
     ///
-    /// 既定実装は非 partial 版へ委譲するため**部分実績を落とす**——`Shift+Delete` で途中まで
-    /// 消えたことが履歴に載らず、直後の `Z` が一つ前の無関係な操作を取り消す。恒久削除を
-    /// 宣言できているかの門は既定と同じくここで通す。
+    /// The default implementation delegates to the non-partial version and so **drops the partial
+    /// results** — the fact that a `Shift+Delete` deleted part of the items would not be recorded
+    /// in the history, and the `Z` right after would undo the unrelated operation before it. The
+    /// gate on whether permanent deletion is declared is passed here, as in the default.
     fn delete_items_permanently_partial(
         &self,
         paths: &[PathBuf],
@@ -717,7 +768,8 @@ impl WritableFileSystem for WebDavFileSystem {
         cancellation_token: Option<&AtomicBool>,
         _collect_verify_pairs: bool,
     ) -> (NativeCopyOutcome, Result<(), AppError>) {
-        // 既定実装と同じ組み立てに、実際に送った項目の控えを足す（#1387）。
+        // The same assembly as the default implementation, plus a note of the items actually sent
+        // (#1387).
         let mut sent = Vec::new();
         let (dests, result) = split_transfer_result(self.copy_items_recording(
             srcs,
@@ -755,7 +807,8 @@ impl WritableFileSystem for WebDavFileSystem {
                 return Err(AppError::OperationCancelled);
             }
             let src_path = to_server_path(src);
-            // 宛先で名乗る名前（#1479）。理由は `copy_items` と同じ。
+            // The name to use at the destination (#1479). The reason is the same as in
+            // `copy_items`.
             let name =
                 crate::domain::file_system::dest_name_at(dest_names, i, &base_name(&src_path));
             let moved = self.transfer_resolving_conflict(
@@ -779,13 +832,15 @@ impl WritableFileSystem for WebDavFileSystem {
         dest_dir: &Path,
         new_name: &str,
         _owner: Option<isize>,
-        // 複製は provider の 1 呼び出し（COPY 1 本）で終わるので、途中で旗を見る場が無い（#2066）。
+        // A duplicate ends in one call to the provider (one COPY), so there is no place to look at
+        // the flag partway (#2066).
         _cancellation_token: Option<&AtomicBool>,
     ) -> (Option<PathBuf>, Result<(), AppError>) {
         let src_path = to_server_path(src);
         let target = join_server_path(&to_server_path(dest_dir), new_name);
-        // 複製先は新規名のため上書きしない。1 往復で終わるので部分生成物は無い。成功なら
-        // 宛先、失敗なら何も作っていない（宛先は FS 境界形。サーバーパスの `target` ではない）。
+        // The duplicate destination is a new name, so nothing is overwritten. It ends in one round
+        // trip, so there is no partial product. On success the destination, on failure nothing
+        // was created (the destination is in FS boundary form, not the `target` server path).
         let res = (|| -> Result<(), AppError> {
             let outcome = block_on_async(self.client.copy(&src_path, &target, false))??;
             expect_completed(outcome, &target)
@@ -804,17 +859,18 @@ impl WritableFileSystem for WebDavFileSystem {
         _accessed: Option<SystemTime>,
         _owner: Option<isize>,
     ) -> Result<(), AppError> {
-        // WebDAV の `getlastmodified` は保護プロパティ（RFC 4918 §15.7）で、PROPPATCH での
-        // 更新はサーバー依存かつ多くが拒否する。**変更できない**ので
-        // `timestamp_change_support()` は既定の `None` を返す（宣言と実装が一致している）。
-        // 呼び出し口はその宣言で門番されるためここへは届かないが、届いたときに黙って
-        // 成功を返さないよう `Unsupported` にする（#1828。接続型 provider の
-        // `update_modified_time` 既定と同じ扱い）。
+        // WebDAV's `getlastmodified` is a protected property (RFC 4918 §15.7), and updating it with
+        // PROPPATCH is server-dependent and most servers refuse. It **cannot be changed**, so
+        // `timestamp_change_support()` returns the default `None` (the declaration and the
+        // implementation agree). The call entry is guarded by that declaration, so it does not
+        // reach here, but if it ever does, it returns `Unsupported` so as not to silently return
+        // success (#1828; treated the same as the default of `update_modified_time` of the
+        // connection providers).
         Err(AppError::Unsupported)
     }
 
     fn set_attributes(&self, _path: &Path, _attributes: u32) -> Result<(), AppError> {
-        // WebDAV は Windows の属性ビットを持たない → 無視（既定）。
+        // WebDAV has no Windows attribute bits → ignored (the default).
         Ok(())
     }
 
@@ -827,7 +883,8 @@ impl WritableFileSystem for WebDavFileSystem {
     ) -> Result<Box<dyn Write + Send>, AppError> {
         let server_path = to_server_path(path);
         let url = self.client.url_for(&server_path, false);
-        // `open_read` と同じ理由。アップロードは送り終えてからの 401 が特に高くつく。
+        // The same reason as `open_read`. For an upload, a 401 after the whole body has been sent
+        // is especially costly.
         block_on_async(self.client.refresh_auth_for_transfer(&url))?;
         let request = self.client.authorized_request(Method::PUT, &url)?;
         Ok(Box::new(WebDavWriter::start(
@@ -840,13 +897,14 @@ impl WritableFileSystem for WebDavFileSystem {
     }
 }
 
-/// `path` がサーバー側のごみ箱を持つ WebDAV 実装の配下か（#1434）。
+/// Whether `path` is under a WebDAV implementation that has a server-side trash (#1434).
 ///
-/// Nextcloud / ownCloud の DAV はすべて `/remote.php/`（`/remote.php/dav/files/<user>` /
-/// 旧 `/remote.php/webdav`）の下に置かれ、そこでの `DELETE` は trashbin へ入る。WebDAV には
-/// サーバーのごみ箱の有無を尋ねる標準の手段が無いので、このパスの形で見分ける。外すと
-/// Nextcloud の通常削除が仮想ごみ箱へ回り、外さない側（wsgidav / Apache mod_dav 等）は
-/// 従来どおり恒久削除になる。
+/// Everything of Nextcloud / ownCloud DAV sits under `/remote.php/` (`/remote.php/dav/files/<user>`
+/// / the older `/remote.php/webdav`), and a `DELETE` there goes into the trashbin. WebDAV has no
+/// standard way to ask the server whether it has a trash, so it is told apart by the shape of this
+/// path. If it is excluded, an ordinary deletion on Nextcloud is routed to the Virtual Trash, and
+/// the side that is not excluded (wsgidav / Apache mod_dav, etc.) remains a permanent deletion as
+/// before.
 fn has_server_trashbin(path: &Path) -> bool {
     let s = path
         .to_string_lossy()
@@ -859,7 +917,7 @@ fn has_server_trashbin(path: &Path) -> bool {
 mod tests {
     use super::*;
 
-    /// Nextcloud / ownCloud の配下だけを仮想ごみ箱の対象から外す（#1434）。
+    /// Only what is under Nextcloud / ownCloud is excluded from the Virtual Trash (#1434).
     #[test]
     fn nextcloud_paths_have_a_server_trashbin() {
         assert!(has_server_trashbin(Path::new(
@@ -875,17 +933,18 @@ mod tests {
 
     #[test]
     fn test_to_server_path_normalizes_separators_and_root() {
-        // Windows の `\` 区切りで渡ってきても `/` 区切りへ直す。
+        // Even if it arrives with Windows `\` separators, it is converted to `/` separators.
         assert_eq!(to_server_path(Path::new("/dav/docs")), "/dav/docs");
         assert_eq!(to_server_path(Path::new("\\dav\\docs")), "/dav/docs");
-        // 先頭 `/` を保証する。
+        // A leading `/` is guaranteed.
         assert_eq!(to_server_path(Path::new("dav/docs")), "/dav/docs");
         assert_eq!(to_server_path(Path::new("")), "/");
         assert_eq!(to_server_path(Path::new("/")), "/");
     }
 
-    /// `item_location` を `webdav_filesystem::endpoint_profile` に通すと、クライアントを作った
-    /// identity（host / port / user / secure）と一致する。http / https・匿名（user 空）を網羅。
+    /// Passing `item_location` through `webdav_filesystem::endpoint_profile` matches the identity
+    /// (host / port / user / secure) the client was built with. It covers http / https and
+    /// anonymous (empty user).
     #[tokio::test]
     async fn item_location_matches_resolver_identity() {
         use crate::infrastructure::webdav_filesystem::endpoint_profile;
@@ -930,7 +989,7 @@ mod tests {
                 secure: s,
             } = loc
             else {
-                panic!("WebDAV は VirtualPath::WebDav");
+                panic!("WebDAV is VirtualPath::WebDav");
             };
             assert_eq!(
                 endpoint_profile(&h, p, &u, s),
@@ -940,7 +999,7 @@ mod tests {
         }
     }
 
-    /// #2627: `create_file` は `If-None-Match: *` 付きの PUT なので、排他的作成を宣言する。
+    /// #2627: `create_file` is a PUT with `If-None-Match: *`, so it declares exclusive creation.
     #[tokio::test]
     async fn test_declares_exclusive_create() {
         let server = mockito::Server::new_async().await;
@@ -951,8 +1010,9 @@ mod tests {
         assert!(fs.supports_exclusive_create());
     }
 
-    /// #970: WebDAV のリソースパスは大小を区別する。一括リネームの衝突検出はこの宣言を見て
-    /// 「大小のみ変わる新名」を既存リソースと突き合わせる。
+    /// #970: WebDAV resource paths are case-sensitive. The conflict detection of batch rename looks
+    /// at this declaration and matches "a new name that differs only in case" against existing
+    /// resources.
     #[tokio::test]
     async fn test_name_equivalence_is_exact() {
         let server = mockito::Server::new_async().await;
@@ -963,8 +1023,8 @@ mod tests {
         assert_eq!(fs.name_equivalence(), NameEquivalence::Exact);
     }
 
-    /// #1030: シェル能力を持たない代わりに Web URL 能力を公開する。ここが `None` だと
-    /// 実行が「開く先が無い」トーストで終わる。
+    /// #1030: in place of a shell capability, it exposes a Web URL capability. If this is `None`,
+    /// execution ends with a "nothing to open it with" toast.
     #[tokio::test]
     async fn test_exposes_web_openable_capability() {
         let server = mockito::Server::new_async().await;
@@ -972,12 +1032,16 @@ mod tests {
             crate::infrastructure::webdav_filesystem::test_support::mock_client(&server),
             server.host_with_port(),
         );
-        assert!(fs.as_shell_actionable().is_none(), "OS シェルでは開けない");
+        assert!(
+            fs.as_shell_actionable().is_none(),
+            "it cannot be opened with the OS shell"
+        );
         assert!(fs.as_web_openable().is_some());
     }
 
-    /// ブラウザー用 URL は接続の形に関わらず出す（401 ならブラウザーが認証を尋ねて開ける）。
-    /// 資格情報は URL に載せない（`https://user@host/` はブラウザー側で警告・除去の対象）。
+    /// The browser URL is issued regardless of the shape of the connection (on a 401 the browser
+    /// asks for authentication and can open it). Credentials are not put in the URL
+    /// (`https://user@host/` is subject to a warning / stripping on the browser side).
     #[tokio::test]
     async fn test_browser_url_is_a_direct_link_without_credentials() {
         let server = mockito::Server::new_async().await;
@@ -991,18 +1055,20 @@ mod tests {
             browser,
             format!("http://{}/dav/Book%201.xlsx", server.host_with_port())
         );
-        // `alice:secret` のクライアントだが、URL には資格情報を載せない。
+        // The client is `alice:secret`, but no credentials are put in the URL.
         assert!(
             !browser.contains("alice"),
-            "資格情報が漏れている: {browser}"
+            "the credentials leaked: {browser}"
         );
     }
 
-    /// 匿名サーバーでは Office 直リンクを出す。実機で平文 HTTP + 匿名の WebDAV を
-    /// Excel が `LOCK` → `GET` → `PROPFIND` → `UNLOCK` で開けることを確認済み（#1030）。
+    /// For an anonymous server, the direct Office link is issued. It has been confirmed on a real
+    /// machine that Excel can open plain HTTP + anonymous WebDAV with `LOCK` → `GET` → `PROPFIND`
+    /// → `UNLOCK` (#1030).
     ///
-    /// 併せて、その URL が Office URI へ包める形であることも押さえる（包めなければ
-    /// 実行はブラウザー経路へ落ち、#1030 の目的である「デスクトップ Office で開く」が消える）。
+    /// It also pins that the URL is of a form that can be wrapped into an Office URI (if it could
+    /// not be wrapped, execution would fall to the browser route and the purpose of #1030, "open
+    /// with desktop Office", would be lost).
     #[tokio::test]
     async fn test_document_url_is_offered_for_anonymous_server() {
         let server = mockito::Server::new_async().await;
@@ -1020,11 +1086,13 @@ mod tests {
         );
     }
 
-    /// 平文 HTTP かつ資格情報ありのときは Office 直リンクを伏せ、ブラウザー経路へ倒す（#1030）。
+    /// With plain HTTP and credentials, the direct Office link is withheld and it falls to the
+    /// browser route (#1030).
     ///
-    /// Windows の WebDAV クライアントは既定（`BasicAuthLevel = 1`）で平文 HTTP に Basic を
-    /// 送らず、Digest も尋ねずに諦める。`ShellExecuteW` は成功してしまうので失敗を検出できず、
-    /// 空の Excel が出て終わる（実機で確認）。ブラウザーなら 401 で認証を尋ねて開ける。
+    /// The Windows WebDAV client by default (`BasicAuthLevel = 1`) does not send Basic over plain
+    /// HTTP and gives up without even asking for Digest. `ShellExecuteW` succeeds, so the failure
+    /// cannot be detected, and an empty Excel appears and that is all (confirmed on a real
+    /// machine). The browser asks for authentication on the 401 and can open it.
     #[tokio::test]
     async fn test_document_url_is_suppressed_for_authenticated_plain_http() {
         let server = mockito::Server::new_async().await;
@@ -1036,19 +1104,20 @@ mod tests {
         let path = Path::new("/dav/Book 1.xlsx");
         assert!(
             fs.document_url(path).is_err(),
-            "平文 HTTP + 認証では Office 経路を出さない"
+            "the Office route is not offered for plain HTTP + authentication"
         );
         assert!(
             fs.browser_url(path).is_ok(),
-            "ブラウザー経路は残す（無反応にしない）"
+            "the browser route remains (so the user is not left with no response)"
         );
     }
 
-    /// TOFU でだけ受理した証明書（自己署名の NAS が典型）の `davs://` は Office 経路に
-    /// 載せない（#1030 / #1035）。
+    /// A `davs://` with a certificate accepted only by TOFU (a self-signed NAS is typical) is not
+    /// put on the Office route (#1030 / #1035).
     ///
-    /// Office は TLS ハンドシェイクで切るが、`ShellExecuteW` は成功を返すため空の Office が
-    /// 起動して終わる（実機で確認）。`browser_url` は残るので無反応にはならない。
+    /// Office cuts at the TLS handshake, but `ShellExecuteW` returns success, so an empty Office
+    /// starts and that is all (confirmed on a real machine). `browser_url` remains, so there is
+    /// the user is not left with no response.
     #[test]
     fn test_document_url_is_suppressed_over_https_without_platform_trust() {
         let fs = WebDavFileSystem::new(
@@ -1068,8 +1137,9 @@ mod tests {
         );
     }
 
-    /// ハンドシェイク前（＝判定材料が無い）は伏せる（#1035）。TLS を張っていない以上、
-    /// Office が開けるかは分からないため安全側へ倒す。
+    /// Before the handshake (i.e. there is no material for the judgment) it is withheld (#1035).
+    /// Since TLS has not been established, it is unknown whether Office can open it, so it falls to
+    /// the safe side.
     #[test]
     fn test_document_url_is_suppressed_over_https_before_handshake() {
         let fs = WebDavFileSystem::new(
@@ -1082,10 +1152,11 @@ mod tests {
         assert!(fs.document_url(Path::new("/dav/Book 1.xlsx")).is_err());
     }
 
-    /// Windows 証明書ストアで検証できた HTTPS + 匿名では Office 直リンクを出す（#1035）。
+    /// With HTTPS + anonymous verified by the Windows certificate store, the direct Office link is
+    /// issued (#1035).
     ///
-    /// 実機では平文匿名と同じ列（`OPTIONS` → `HEAD` → `LOCK` → `GET` → `PROPFIND` → `UNLOCK`）が
-    /// サーバーへ届き、Excel が保護ビューで開いた。
+    /// On a real machine the same sequence as plain anonymous (`OPTIONS` → `HEAD` → `LOCK` →
+    /// `GET` → `PROPFIND` → `UNLOCK`) reached the server, and Excel opened it in Protected View.
     #[test]
     fn test_document_url_is_offered_over_https_with_platform_trusted_cert() {
         let fs = WebDavFileSystem::new(
@@ -1100,18 +1171,19 @@ mod tests {
 
         let expected = "https://cloud.example.com/dav/Book%201.xlsx";
         let document = fs.document_url(Path::new("/dav/Book 1.xlsx")).unwrap();
-        assert_eq!(document, expected, "既定ポートは省く");
+        assert_eq!(document, expected, "the default port is omitted");
         assert_eq!(
             crate::domain::office_uri::office_open_uri("Book 1.xlsx", &document),
             Some(format!("ms-excel:ofe|u|{expected}")),
-            "Office URI へ包める形でないとデスクトップ Office では開かない"
+            "it does not open in desktop Office unless it is of a form that can be wrapped into an Office URI"
         );
     }
 
-    /// 証明書が検証できても**資格情報が要る**サーバーは伏せる（#1035 の実機結果）。
+    /// A server that **needs credentials** is withheld even if the certificate can be verified (the
+    /// real-machine result of #1035).
     ///
-    /// TLS は越えるが Office は `Authorization` を一度も送らずに諦め、空の Excel が残る。
-    /// Windows 側に資格情報がキャッシュされていても変わらなかった。
+    /// TLS is passed, but Office gives up without ever sending `Authorization` and an empty Excel
+    /// remains. It did not change even when the credentials were cached on the Windows side.
     #[test]
     fn test_document_url_is_suppressed_over_https_when_credentials_are_required() {
         let fs = WebDavFileSystem::new(
@@ -1125,18 +1197,20 @@ mod tests {
         );
         let path = Path::new("/dav/Book 1.xlsx");
         assert!(fs.document_url(path).is_err());
-        assert!(fs.browser_url(path).is_ok(), "ブラウザー経路は残す");
+        assert!(fs.browser_url(path).is_ok(), "the browser route remains");
     }
 
-    /// 判定表（#1030 / #1035）をそのまま固定する。実機で確かめた組み合わせなので、
-    /// ここが変わるときは実機の再確認が要る。
+    /// Pins the judgment table (#1030 / #1035) as it is. These are combinations confirmed on a real
+    /// machine, so when this changes, a re-check on a real machine is needed.
     #[test]
     fn test_office_can_open_matches_the_verified_matrix() {
-        // 資格情報が要るサーバーはスキーム・証明書に関わらず開けない。
+        // A server that needs credentials cannot be opened regardless of the scheme or the
+        // certificate.
         assert!(!office_can_open(false, true, false));
         assert!(!office_can_open(true, true, true));
         assert!(!office_can_open(true, true, false));
-        // 匿名なら、平文はそのまま・HTTPS は Windows で検証できる証明書のときだけ。
+        // For anonymous, plain text as it is, and HTTPS only with a certificate Windows can
+        // verify.
         assert!(office_can_open(false, false, false));
         assert!(office_can_open(true, false, true));
         assert!(!office_can_open(true, false, false));
@@ -1152,7 +1226,7 @@ mod tests {
     #[test]
     fn test_base_name() {
         assert_eq!(base_name("/dav/docs/a.txt"), "a.txt");
-        // コレクションの末尾 `/` は無視する。
+        // The trailing `/` of a collection is ignored.
         assert_eq!(base_name("/dav/docs/"), "docs");
         assert_eq!(base_name("/"), "");
     }
@@ -1163,7 +1237,7 @@ mod tests {
             href: "/dav/docs/".to_string(),
             display_name: Some("docs".to_string()),
             is_collection: true,
-            // サーバーがコレクションに長さを返しても表示は 0 にする。
+            // Even if the server returns a length for a collection, the display is 0.
             content_length: 4096,
             last_modified: None,
             created: None,
@@ -1195,8 +1269,8 @@ mod tests {
 
     #[test]
     fn test_to_file_item_carries_created_separately_from_mtime() {
-        // 作成日時（#1748）。**更新日時とは別の時刻**にしてある——同値だと
-        // `created := last_modified` の取り違えが値の一致で緑になる。
+        // The creation time (#1748). It is **a time different from the update time** — with equal
+        // values, mixing up `created := last_modified` would stay green because the values match.
         let ctime = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_748_779_200);
         let mtime = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_751_445_000);
         let entry = DavEntry {
@@ -1212,11 +1286,12 @@ mod tests {
         assert_eq!(item.last_modified, Some(mtime));
         assert_ne!(
             item.created, item.last_modified,
-            "作成日時と更新日時は別々に載せるべき"
+            "the creation time and the update time should be carried separately"
         );
     }
 
-    /// `creationdate` を返さないサーバーでは作成日時が `None`（列は `----`）。
+    /// On a server that returns no `creationdate`, the creation time is `None` (the column is
+    /// `----`).
     #[test]
     fn test_to_file_item_without_creation_date_has_no_created() {
         let entry = DavEntry {
@@ -1232,7 +1307,8 @@ mod tests {
 
     #[test]
     fn test_to_file_item_name_comes_from_path_not_displayname() {
-        // displayname がパス要素と食い違う場合はパス側を採用する（パスの一貫性を優先）。
+        // When displayname disagrees with the path element, the path side is adopted (the
+        // consistency of the path takes priority).
         let entry = DavEntry {
             href: "/dav/a.txt".to_string(),
             display_name: Some("まったく別の名前".to_string()),
@@ -1269,7 +1345,8 @@ mod tests {
         assert_eq!(*seen.lock().unwrap(), vec![(1, 3, "a.txt".to_string())]);
     }
 
-    /// 指定した選択を返すだけの `JobUiDelegate`（衝突解決の分岐を固定するため）。
+    /// A `JobUiDelegate` that only returns the given choice (to pin the branches of conflict
+    /// resolution).
     struct StubUi(crate::domain::job_ui::OverwriteChoice);
 
     impl crate::domain::job_ui::JobUiDelegate for StubUi {
@@ -1289,7 +1366,7 @@ mod tests {
     #[test]
     fn test_decide_conflict_no_conflict_does_not_ask() {
         use crate::domain::job_ui::{ConflictResolver, OverwriteChoice};
-        // 宛先が無ければ UI に尋ねず Overwrite: F で送る。
+        // If there is no destination, the UI is not asked and it is sent with Overwrite: F.
         let ui = StubUi(OverwriteChoice::Cancel);
         let mut conflict = ConflictResolver::new(&ui, false);
         assert_eq!(
@@ -1298,7 +1375,7 @@ mod tests {
         );
         assert!(
             !conflict.overwrote(),
-            "尋ねていないので上書き記録も立たない"
+            "nothing was asked, so no overwrite record is set either"
         );
     }
 
@@ -1311,13 +1388,13 @@ mod tests {
             decide_conflict(&mut conflict, true, &conflict_named("a.txt")).unwrap(),
             ConflictAction::Overwrite
         );
-        assert!(conflict.overwrote(), "上書きしたことが記録される");
+        assert!(conflict.overwrote(), "the overwrite is recorded");
     }
 
     #[test]
     fn test_decide_conflict_honors_skip_choice() {
         use crate::domain::job_ui::{ConflictResolver, OverwriteChoice};
-        // Skip は「この項目を飛ばす」。上書きしてはならない。
+        // Skip means "skip this item". It must not overwrite.
         let ui = StubUi(OverwriteChoice::Skip);
         let mut conflict = ConflictResolver::new(&ui, false);
         assert_eq!(
@@ -1330,14 +1407,18 @@ mod tests {
     #[test]
     fn test_decide_conflict_honors_keep_both_choice() {
         use crate::domain::job_ui::{ConflictResolver, OverwriteChoice};
-        // 「両方残す」は別名で送り直す指示になり、上書き扱いにはならない（#801）。
+        // "Keep both" becomes an instruction to resend under another name and does not count as an
+        // overwrite (#801).
         let ui = StubUi(OverwriteChoice::KeepBoth);
         let mut conflict = ConflictResolver::new(&ui, false);
         assert_eq!(
             decide_conflict(&mut conflict, true, &conflict_named("a.txt")).unwrap(),
             ConflictAction::KeepBoth
         );
-        assert!(!conflict.overwrote(), "既存を残すので上書き記録は立たない");
+        assert!(
+            !conflict.overwrote(),
+            "the existing one is kept, so no overwrite record is set"
+        );
     }
 
     #[test]
@@ -1354,8 +1435,9 @@ mod tests {
     #[test]
     fn test_decide_conflict_never_silently_overwrites() {
         use crate::domain::job_ui::{ConflictResolver, OverwriteChoice};
-        // 回帰防止: 既存の宛先に対して、UI が Skip/Cancel/KeepBoth を返したのに Overwrite を
-        // 返してはならない（#870 レビュー指摘。以前は overwrite=true 固定だった）。
+        // Regression guard: for an existing destination, Overwrite must not be returned when the
+        // UI returned Skip/Cancel/KeepBoth (a review finding of #870; previously overwrite=true
+        // was hard-coded).
         for choice in [
             OverwriteChoice::Skip,
             OverwriteChoice::Cancel,
@@ -1367,7 +1449,7 @@ mod tests {
             assert_ne!(
                 decided.ok(),
                 Some(ConflictAction::Overwrite),
-                "{choice:?} で上書きしてはならない"
+                "must not overwrite with {choice:?}"
             );
         }
     }
@@ -1375,7 +1457,7 @@ mod tests {
     #[test]
     fn test_decide_conflict_applies_all_choice_across_items() {
         use crate::domain::job_ui::{ConflictResolver, OverwriteChoice};
-        // 「以降に適用」はスキップと同じく「両方残す」でも維持される（#801）。
+        // "Apply to the rest" is maintained for "keep both" as well as for skip (#801).
         for (choice, expected) in [
             (OverwriteChoice::SkipAll, ConflictAction::Skip),
             (OverwriteChoice::KeepBothAll, ConflictAction::KeepBoth),
@@ -1403,22 +1485,22 @@ mod tests {
     #[test]
     fn test_expect_completed_turns_existing_destination_into_error() {
         assert!(expect_completed(CopyMoveOutcome::Completed, "/dav/b.txt").is_ok());
-        // 衝突を尋ねる相手がいない経路（改名・複製）では、何もしていないのに成功と
-        // report してはならない。
+        // On a route that has nobody to ask about the conflict (rename, duplicate), success must
+        // not be reported when nothing was done.
         assert!(matches!(
             expect_completed(CopyMoveOutcome::DestinationExists, "/dav/b.txt"),
             Err(AppError::AlreadyExists(p)) if p == "/dav/b.txt"
         ));
     }
 
-    // ─── 追加 PROPFIND の削減（#960） ─────────────────────────────────────
+    // ─── Reduction of extra PROPFINDs (#960) ─────────────────────────────
     //
-    // 「PROPFIND を送っていない」は実サーバー相手だとアクセスログを読まないと分からないため、
-    // mockito に PROPFIND のモックを `expect(0)` で置いて回帰を捕まえる。
+    // "No PROPFIND was sent" cannot be known against a real server without reading the access log,
+    // so a PROPFIND mock with `expect(0)` is placed in mockito to catch a regression.
     //
-    // 同期の FS メソッドは内部で `block_on_async` を使うので、current-thread ランタイム上で
-    // 直接呼ぶとドライバを塞ぐ。本番と同じくランタイムスレッドの外（`spawn_blocking`）から
-    // 呼ぶ（`box_filesystem` のテストと同型）。
+    // The synchronous FS methods use `block_on_async` internally, so calling them directly on a
+    // current-thread runtime would block the driver. As in production, they are called from outside
+    // the runtime thread (`spawn_blocking`) (the same shape as the tests of `box_filesystem`).
 
     fn mock_fs(server: &mockito::Server) -> WebDavFileSystem {
         WebDavFileSystem::new(
@@ -1427,7 +1509,8 @@ mod tests {
         )
     }
 
-    /// 送られたら失敗する PROPFIND モック（種別判定・宛先確認の復活を検出する）。
+    /// A PROPFIND mock that fails if it is hit (detects the revival of the kind check and the
+    /// destination check).
     async fn forbid_propfind(server: &mut mockito::Server) -> mockito::Mock {
         server
             .mock("PROPFIND", mockito::Matcher::Any)
@@ -1437,7 +1520,7 @@ mod tests {
             .await
     }
 
-    /// `try_exists` は PROPFIND の 404 を「確かに無い」に写す（#2139）。
+    /// `try_exists` maps a 404 of PROPFIND to "certainly does not exist" (#2139).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_try_exists_reports_404_as_false() {
         let mut server = mockito::Server::new_async().await;
@@ -1456,8 +1539,8 @@ mod tests {
         propfind.assert_async().await;
     }
 
-    /// 404 以外（通信断・認証切れ相当）は `Err` のまま上げ、`exists` はそれを `false` に
-    /// 畳む（#2139）。
+    /// Anything other than a 404 (equivalent to a dropped connection or expired authentication) is
+    /// raised as `Err`, and `exists` folds it into `false` (#2139).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_try_exists_propagates_a_500_and_exists_folds_it() {
         let mut server = mockito::Server::new_async().await;
@@ -1482,7 +1565,7 @@ mod tests {
         propfind.assert_async().await;
     }
 
-    /// 削除は項目ごとに DELETE 1 本だけを送ること（種別を調べる PROPFIND を挟まない）。
+    /// Deletion sends only one DELETE per item (no PROPFIND to check the kind is interposed).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_delete_items_sends_one_request_per_item() {
         let mut server = mockito::Server::new_async().await;
@@ -1504,7 +1587,7 @@ mod tests {
         tokio::task::spawn_blocking(move || {
             let paths = [PathBuf::from("/dav/a.txt"), PathBuf::from("/dav/docs")];
             fs.delete_items(&paths, None, None, None, None)
-                .expect("削除が成功する");
+                .expect("the deletion succeeds");
         })
         .await
         .expect("blocking task should not panic");
@@ -1514,7 +1597,8 @@ mod tests {
         second.assert_async().await;
     }
 
-    /// 衝突が無いコピーは COPY 1 本で済むこと（宛先確認の PROPFIND を挟まない）。
+    /// A copy without a conflict is done with a single COPY (no PROPFIND to check the destination
+    /// is interposed).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_copy_items_does_not_probe_destination() {
         let mut server = mockito::Server::new_async().await;
@@ -1541,7 +1625,7 @@ mod tests {
                 None,
                 None,
             )
-            .expect("コピーが成功する");
+            .expect("the copy succeeds");
         })
         .await
         .expect("blocking task should not panic");
@@ -1550,11 +1634,13 @@ mod tests {
         copied.assert_async().await;
     }
 
-    /// 集中複写 / 集中移動（#1479）の宛先名が `Destination` に載ること。
+    /// The destination name of a flatten copy / flatten move (#1479) goes into `Destination`.
     ///
-    /// WebDAV は「まず `Overwrite: F` で投げ、412 が返ったら尋ねる」形なので、**衝突検出も
-    /// この 1 本の綴りで決まる**。出所の名前で組むと、置く名前とは別の場所の有無をサーバーに
-    /// 判定させることになり、宛先に既にある同名を見落とす。
+    /// WebDAV is of the form "send with `Overwrite: F` first, and ask if a 412 comes back", so
+    /// **conflict detection is also decided by the spelling in this one request**. If it were built
+    /// from the source's name, the server would be made to judge whether something exists at a
+    /// place different from the name to be put there, and a same-named item already at the
+    /// destination would be missed.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_copy_and_move_use_the_given_dest_name() {
         let mut server = mockito::Server::new_async().await;
@@ -1595,8 +1681,9 @@ mod tests {
                 None,
                 None,
             )
-            .expect("コピーが成功する");
-            // 移動も同じ。**コピーだけ直して移動を忘れる**のが対の動詞で最もありがちな落とし方。
+            .expect("the copy succeeds");
+            // The same for move. **Fixing only the copy and forgetting the move** is the most
+            // common way of dropping the ball with paired verbs.
             fs.move_items(
                 &[PathBuf::from("/dav/a.txt")],
                 None,
@@ -1607,7 +1694,7 @@ mod tests {
                 None,
                 None,
             )
-            .expect("移動が成功する");
+            .expect("the move succeeds");
         })
         .await
         .expect("blocking task should not panic");
@@ -1616,14 +1703,16 @@ mod tests {
         moved.assert_async().await;
     }
 
-    /// コピー後の検証（#1387）の「未検証」の材料は、**実際に送った項目だけ**。衝突で
-    /// スキップした項目まで入れると、運んでいないものが問題の行になる。
+    /// The material for "unverified" in the post-copy verification (#1387) is **only the items
+    /// actually sent**. If items skipped on a conflict were included too, things that were not
+    /// carried would become problem rows.
     ///
-    /// 全件を入れる変異で落ちる（`a.txt` がスキップされても `server_copied` に載る）。
+    /// It fails under a mutation that includes everything (even if `a.txt` is skipped it would be
+    /// put in `server_copied`).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn copied_items_exclude_skipped_conflicts() {
         let mut server = mockito::Server::new_async().await;
-        // a.txt は宛先に居る＝412 でスキップ。b.txt は居ない＝送る。
+        // a.txt is at the destination = skipped with a 412. b.txt is not = sent.
         let _refused = server
             .mock("COPY", "/dav/a.txt")
             .match_header("Overwrite", "F")
@@ -1670,7 +1759,8 @@ mod tests {
         );
     }
 
-    /// 宛先が既存（412）なら UI に尋ね、`Overwrite` を選べば上書きで再送すること。
+    /// If the destination exists (412), the UI is asked, and if `Overwrite` is chosen it resends
+    /// with overwrite.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_copy_items_retries_with_overwrite_after_412() {
         let mut server = mockito::Server::new_async().await;
@@ -1703,18 +1793,19 @@ mod tests {
                 None,
                 None,
             )
-            .expect("上書きコピーが成功する");
+            .expect("the overwriting copy succeeds");
             conflict.overwrote()
         })
         .await
         .expect("blocking task should not panic");
 
-        assert!(overwrote, "上書きしたことがジョブ層へ伝わる");
+        assert!(overwrote, "the fact of overwriting reaches the job layer");
         refused.assert_async().await;
         overwritten.assert_async().await;
     }
 
-    /// `Skip` を選んだら上書き再送をしないこと（412 を握り潰して上書きしないための回帰）。
+    /// If `Skip` is chosen, no overwrite resend is made (a regression guard so that the 412 is not
+    /// swallowed into an overwrite).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_copy_items_skip_does_not_overwrite() {
         let mut server = mockito::Server::new_async().await;
@@ -1747,7 +1838,7 @@ mod tests {
                 None,
                 None,
             )
-            .expect("スキップはジョブ全体の失敗ではない");
+            .expect("a skip is not a failure of the whole job");
         })
         .await
         .expect("blocking task should not panic");
@@ -1756,7 +1847,8 @@ mod tests {
         must_not_hit.assert_async().await;
     }
 
-    /// `Cancel` を選んだらジョブごと中止すること（移動経路でも 412 が解決点になる）。
+    /// If `Cancel` is chosen, the whole job is aborted (on the move route too, the 412 is the
+    /// resolution point).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_move_items_cancel_on_conflict() {
         let mut server = mockito::Server::new_async().await;
@@ -1783,7 +1875,7 @@ mod tests {
                     None,
                     None,
                 )
-                .expect_err("Cancel はジョブの中止");
+                .expect_err("Cancel aborts the job");
             assert!(matches!(err, AppError::OperationCancelled), "got {err:?}");
         })
         .await
@@ -1792,9 +1884,9 @@ mod tests {
         refused.assert_async().await;
     }
 
-    /// 改名は衝突解決を持たないので、宛先が既存（412）ならエラーにすること。
-    /// （412 を「宛先が既存」という通常の結果として受けるようになった分、ここで戻し損ねると
-    /// 何もしていないのに改名成功として表示されてしまう。）
+    /// A rename has no conflict resolution, so if the destination exists (412) it becomes an error.
+    /// (Since the 412 is now received as the ordinary result "the destination exists", failing to
+    /// turn it back here would show a rename success although nothing was done.)
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_rename_reports_already_exists_on_412() {
         let mut server = mockito::Server::new_async().await;
@@ -1810,7 +1902,7 @@ mod tests {
         tokio::task::spawn_blocking(move || {
             let err = fs
                 .rename(Path::new("/dav/a.txt"), "b.txt", None)
-                .expect_err("既存名への改名は失敗する");
+                .expect_err("a rename to an existing name fails");
             assert!(matches!(err, AppError::AlreadyExists(_)), "got {err:?}");
         })
         .await
@@ -1819,7 +1911,7 @@ mod tests {
         refused.assert_async().await;
     }
 
-    /// 複製も同じく、宛先が既存ならエラーにすること。
+    /// A duplicate likewise becomes an error if the destination exists.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_duplicate_item_reports_already_exists_on_412() {
         let mut server = mockito::Server::new_async().await;
@@ -1842,7 +1934,7 @@ mod tests {
                     None,
                 )
                 .1
-                .expect_err("既存名への複製は失敗する");
+                .expect_err("a duplicate to an existing name fails");
             assert!(matches!(err, AppError::AlreadyExists(_)), "got {err:?}");
         })
         .await

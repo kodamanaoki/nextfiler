@@ -1,21 +1,25 @@
-//! WebDAV 接続情報の永続化（#870）。
+//! Persistence of WebDAV connection information (#870).
 //!
-//! 接続メタデータ（非秘匿）は汎用 [`JsonConnectionProfileStore`]（`connections/webdav.json`）へ、
-//! 資格情報（パスワード）は汎用 [`DpapiCredentialStore`]（`<credential_key>.dat`）へ DPAPI 暗号化
-//! して委譲する。`webdav://` と `davs://` の両プロファイルは 1 つの JSON に同居し、各要素の
-//! `scheme`（`"webdav"` / `"davs"`）と `credential_key`（scheme を含む）で区別する。
-//! FTP のリポジトリと同型（証明書 TOFU は [`crate::infrastructure::cert_tofu`] が別途担う）。
+//! The connection metadata (non-secret) is delegated to the generic [`JsonConnectionProfileStore`]
+//! (`connections/webdav.json`), and the credentials (passwords) are delegated, DPAPI-encrypted, to
+//! the generic [`DpapiCredentialStore`] (`<credential_key>.dat`). The profiles of both `webdav://`
+//! and `davs://` live in one JSON and are told apart by the `scheme` of each element (`"webdav"` /
+//! `"davs"`) and by its `credential_key` (which contains the scheme).
+//! It has the same shape as the FTP repository (certificate TOFU is handled separately by
+//! [`crate::infrastructure::cert_tofu`]).
 
 use crate::domain::connection_profile::{ConnectionProfile, ConnectionProfileStore};
 use crate::domain::credential::{Credential, CredentialStore};
 use crate::domain::error::AppError;
 use crate::infrastructure::credential::{DpapiCredentialStore, JsonConnectionProfileStore};
 
-/// WebDAV プロファイル JSON のスキーム名（保存ファイル名 `connections/webdav.json` の基）。
-/// 個々のプロファイルの `scheme` は `"webdav"` / `"davs"` で、本定数はストアの束ね名。
+/// The scheme name of the WebDAV profile JSON (the basis of the saved file name
+/// `connections/webdav.json`). The `scheme` of each profile is `"webdav"` / `"davs"`; this
+/// constant is the name that bundles them in the store.
 pub(crate) const WEBDAV_STORE_SCHEME: &str = "webdav";
 
-/// WebDAV 接続情報の永続化リポジトリ。プロファイル（JSON 平文）と資格情報（DPAPI 暗号化）を扱う。
+/// The repository that persists WebDAV connection information. It handles profiles (plain-text
+/// JSON) and credentials (DPAPI-encrypted).
 pub struct WebDavConnectionRepository {
     profile_store: JsonConnectionProfileStore,
 }
@@ -27,14 +31,16 @@ impl Default for WebDavConnectionRepository {
 }
 
 impl WebDavConnectionRepository {
-    /// 既定の保存先（`<data_dir>/nextfiler/connections/webdav.json` と DPAPI 既定パス）を使う。
+    /// Uses the default locations (`<data_dir>/nextfiler/connections/webdav.json` and the default
+    /// DPAPI path).
     pub fn new() -> Self {
         Self {
             profile_store: JsonConnectionProfileStore::for_scheme(WEBDAV_STORE_SCHEME),
         }
     }
 
-    /// テスト用: プロファイル JSON のパスを注入する（資格情報 DPAPI は既定パスのまま）。
+    /// For tests: injects the path of the profile JSON (the credential DPAPI keeps its default
+    /// path).
     #[cfg(test)]
     pub fn with_profile_path(path: std::path::PathBuf) -> Self {
         Self {
@@ -42,17 +48,17 @@ impl WebDavConnectionRepository {
         }
     }
 
-    /// 保存済み接続プロファイルの一覧を返す。
+    /// Returns the list of saved connection profiles.
     pub fn load_all(&self) -> Vec<ConnectionProfile> {
         self.profile_store.load_all()
     }
 
-    /// プロファイル一覧を上書き保存する。
+    /// Overwrites the saved profile list.
     pub fn save_all(&self, profiles: &[ConnectionProfile]) -> Result<(), AppError> {
         self.profile_store.save_all(profiles)
     }
 
-    /// プロファイルを一覧へ追加（同一接続先は上書き）して保存する。
+    /// Adds a profile to the list (overwriting one for the same endpoint) and saves it.
     pub fn upsert_profile(&self, profile: &ConnectionProfile) -> Result<(), AppError> {
         let mut profiles = self.load_all();
         profiles.retain(|p| !p.same_endpoint(profile));
@@ -60,8 +66,8 @@ impl WebDavConnectionRepository {
         self.save_all(&profiles)
     }
 
-    /// 同一接続先のプロファイルを一覧から取り除いて保存する（接続管理 UI の削除、#1329）。
-    /// 該当が無ければ書き込まない（冪等）。
+    /// Removes the profile for the same endpoint from the list and saves it (deletion in the
+    /// connection management UI, #1329). Writes nothing if there is no match (idempotent).
     pub fn delete_profile(&self, profile: &ConnectionProfile) -> Result<(), AppError> {
         let mut profiles = self.load_all();
         let before = profiles.len();
@@ -72,7 +78,7 @@ impl WebDavConnectionRepository {
         self.save_all(&profiles)
     }
 
-    /// 資格情報を DPAPI で暗号化して保存する。
+    /// Encrypts the credentials with DPAPI and saves them.
     pub fn save_credential(
         &self,
         profile: &ConnectionProfile,
@@ -81,7 +87,7 @@ impl WebDavConnectionRepository {
         DpapiCredentialStore::with_key(&profile.credential_key()).save(credential)
     }
 
-    /// 保存済み資格情報を復号して返す。未保存・復号失敗は `None`。
+    /// Decrypts and returns the saved credentials. Not saved or a decryption failure is `None`.
     pub fn load_credential(&self, profile: &ConnectionProfile) -> Option<Credential> {
         match DpapiCredentialStore::with_key(&profile.credential_key()).load() {
             Ok(cred) => cred,
@@ -96,7 +102,7 @@ impl WebDavConnectionRepository {
         }
     }
 
-    /// 保存済み資格情報を削除する。
+    /// Deletes the saved credentials.
     pub fn delete_credential(&self, profile: &ConnectionProfile) -> Result<(), AppError> {
         DpapiCredentialStore::with_key(&profile.credential_key()).delete()
     }
@@ -130,22 +136,31 @@ mod tests {
             .unwrap();
         assert_eq!(repo.load_all().len(), 1);
 
-        // 同一エンドポイント（scheme/host/port/path）は上書き。
+        // The same endpoint (scheme/host/port/path) is overwritten.
         repo.upsert_profile(&profile("cloud.example.com", 443, "bob", true))
             .unwrap();
         let all = repo.load_all();
-        assert_eq!(all.len(), 1, "同一接続先は 1 件に上書き");
+        assert_eq!(
+            all.len(),
+            1,
+            "the same endpoint is overwritten into one entry"
+        );
         assert_eq!(all[0].username.as_deref(), Some("bob"));
 
-        // webdav は別スキーム＝別エンドポイント。
+        // webdav is a different scheme, i.e. a different endpoint.
         repo.upsert_profile(&profile("cloud.example.com", 443, "carol", false))
             .unwrap();
-        assert_eq!(repo.load_all().len(), 2, "webdav と davs は別接続先");
+        assert_eq!(
+            repo.load_all().len(),
+            2,
+            "webdav and davs are different endpoints"
+        );
     }
 
     #[test]
     fn test_webdav_and_davs_have_distinct_credential_keys() {
-        // 同一 host/port でも webdav と davs は別 credential_key（資格情報を取り違えない）。
+        // Even with the same host/port, webdav and davs have different credential_keys (so the
+        // credentials are not mixed up).
         let plain = profile("host", 443, "u", false);
         let secure = profile("host", 443, "u", true);
         assert_eq!(plain.credential_key(), "webdav_host_p443");
