@@ -986,8 +986,8 @@ in the Created column (#1500) too.
   separate color table were held per column, the same "within 24 hours" would become a different color
   depending on the column, and the single meaning that the band color expresses, "new = warm", would
   collapse. An override also applies to both columns in one place.
-- **The gates are separate** (`age_colors` / `created_age_colors`), and only one of them can be
-  enabled. The roles are separate too (`modified_color` / `created_color`) — it is normal for the
+- **The gates are separate** (`age_colors` / `created_age_colors`), so either one can be enabled
+  alone, or both together. The roles are separate too (`modified_color` / `created_color`) — it is normal for the
   modification and creation bands to differ in the same row (a file edited many times since it was
   created), and if one role were shared, the one put in later would erase the earlier one.
   `the_two_date_columns_do_not_cross_their_age_colors` checks the crossing with **a row where only one
