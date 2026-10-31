@@ -13,54 +13,66 @@ mod writable;
 
 use writable::WriteState;
 
-/// provider へ渡す書庫内パス（先頭・末尾の区切りを落とし `/` 区切りにした形, #1477）。
+/// The archive-internal path handed to the provider (the form with the leading and trailing
+/// separators dropped and `/` as the separator, #1477).
 ///
-/// 書き込み側（`writable.rs`）と**同じ正規化を読み出し側にも通す**。転送の宛先は
-/// `join_child("", name)` で `"/name"` の形に組まれ、その形のまま Undo の記録に残る——移動の
-/// Undo は記録した宛先を出所として読むので、読み出し側が先頭の `/` を落とさないと
-/// `entry not found: /y.txt` で失敗する（実機で再現）。
+/// **The same normalization as the write side (`writable.rs`) is applied to the read side too.**
+/// The destination of a transfer is built as `"/name"` by `join_child("", name)`, and stays in
+/// that form in the Undo record — the Undo of a move reads the recorded destination as the source,
+/// so unless the read side drops the leading `/`, it fails with `entry not found: /y.txt`
+/// (reproduced on a real machine).
 fn entry_path(path: &Path) -> PathBuf {
     PathBuf::from(writable::normalize(path))
 }
 
-/// アーカイブファイルを `FileSystem` トレイトとして扱うアダプター。
+/// An adapter that handles an archive file as the `FileSystem` trait.
 ///
-/// `ArchiveProvider` に処理を委譲することで、ZIP / RAR / 7z / tar 系など
-/// 複数の圧縮形式をファイルシステムとして統一的にナビゲートできる。
+/// By delegating the work to `ArchiveProvider`, several compression formats such as ZIP / RAR /
+/// 7z / the tar family can be navigated uniformly as a file system.
 ///
-/// # 書き込み（#1477）
-/// 書けるのは**物理書庫の ZIP だけ**（`ArchiveProvider::editor` が `Some` で、一時コピーの
-/// ネストでない）。ネストした書庫と ZIP 以外は従来どおり読み取り専用（`as_writable` は `None`）。
-/// 圧縮操作（`as_compressible`）は常に `None`。
+/// # Writing (#1477)
+/// Only **a ZIP that is a physical archive** can be written (`ArchiveProvider::editor` is `Some`,
+/// and it is not a nested temporary copy). Nested archives and non-ZIP archives remain read-only
+/// as before (`as_writable` is `None`). Compression operations (`as_compressible`) are always
+/// `None`.
 ///
-/// 書庫は 1 回の書き換えでしか変えられないので、`begin_write_batch` / `commit_write_batch` の間の
-/// 加える系の操作（`open_write` / `create_dir` / `create_file` / `update_timestamps`）は仮置きして
-/// commit で 1 回に適用する。バッチの外ではその場で 1 回適用する。書き換える系（改名・削除・複製）は
-/// 常にその場で適用する。書庫内の削除はごみ箱が無く戻せない（Undo の対象外）。
+/// An archive can be changed only by one rewrite, so the additive operations (`open_write` /
+/// `create_dir` / `create_file` / `update_timestamps`) between `begin_write_batch` and
+/// `commit_write_batch` are staged and applied at once at commit. Outside a batch each is applied
+/// once on the spot. The rewriting operations (rename, delete, duplicate) are always applied on
+/// the spot. A deletion inside an archive has no Recycle Bin and cannot be restored (it is outside
+/// the scope of Undo).
 ///
-/// # パス規則
-/// アーカイブ内パスは `/` 区切りの相対パスで表現する。
-/// ルートは空文字列または `"."` で表す。
+/// # Path rules
+/// A path inside the archive is expressed as a relative path separated by `/`.
+/// The root is expressed by an empty string or `"."`.
 pub struct ArchiveFileSystem {
     archive_path: PathBuf,
     provider: Arc<dyn ArchiveProvider>,
-    /// ネストしたアーカイブを開くために展開した一時ディレクトリの生存管理ハンドル。
-    /// Drop 時に一時ディレクトリごと削除される。物理アーカイブ直開きの場合は空。
+    /// A handle that manages the lifetime of the temporary directories extracted to open nested
+    /// archives. The temporary directories are deleted along with it on Drop. Empty when a
+    /// physical archive is opened directly.
     _temp_guards: Vec<tempfile::TempDir>,
-    /// 一時パスを書庫の同一性の別名として預かり所へ登録した引換券（#1972）。
+    /// The claim ticket for registering the temporary path with the custodian as an alias of the
+    /// archive's identity (#1972).
     ///
-    /// **一時ディレクトリと同じ生存期間で持つ**。provider は `archive_path`（＝一時パス）で
-    /// 鍵を引くので、この登録が生きているあいだだけ内側の書庫の鍵が届く。
+    /// **Held for the same lifetime as the temporary directories.** The provider looks up the key
+    /// by `archive_path` (= the temporary path), so the key of the inner archive arrives only
+    /// while this registration is alive.
     _password_alias: Option<crate::application::archive_password::ArchiveAliasGuard>,
-    /// 鍵を一時的に預ける先（#2187）。
+    /// Where a key is stored temporarily (#2187).
     ///
-    /// [`open_read_with_password`](Self::open_read_with_password) が入力値を provider に届ける
-    /// には預かり所へ載せるしかない——provider は `password_for(archive_path)` でしか鍵を
-    /// 受け取らない。`None` は鍵を尋ねられない FS（テストの直組み等）。
+    /// To deliver an input value to the provider,
+    /// [`open_read_with_password`](Self::open_read_with_password) has no choice but to put it on
+    /// the custodian — the provider receives a key only through
+    /// `password_for(archive_path)`. `None` is for an FS that cannot ask for a key (directly
+    /// assembled in tests, etc.).
     password: Option<Arc<crate::application::archive_password::ArchivePassword>>,
-    /// 書き込みバッチの状態（#1477）。書き込み手段が FS から独立に生きるので `Arc`。
+    /// The state of a write batch (#1477). The means of writing live independently of the FS, so
+    /// it is an `Arc`.
     writes: Arc<WriteState>,
-    /// マークを引き継ぐ根の物理書庫（#2896）。ネストでも外側の物理書庫。`None` は根が分からない。
+    /// The root physical archive from which the mark is inherited (#2896). The outer physical
+    /// archive even when nested. `None` means the root is unknown.
     zone_origin: Option<PathBuf>,
 }
 
@@ -77,7 +89,7 @@ impl ArchiveFileSystem {
         }
     }
 
-    /// 一時ディレクトリ guard 付きで生成する（ネストしたアーカイブ用）。
+    /// Creates one with temporary directory guards (for nested archives).
     pub fn with_temp_guards(
         archive_path: PathBuf,
         provider: Arc<dyn ArchiveProvider>,
@@ -94,7 +106,7 @@ impl ArchiveFileSystem {
         }
     }
 
-    /// 鍵の別名登録つきで生成する（ネストしたアーカイブ用、#1972）。
+    /// Creates one with a key alias registration (for nested archives, #1972).
     pub fn with_password_alias(
         archive_path: PathBuf,
         provider: Arc<dyn ArchiveProvider>,
@@ -112,14 +124,14 @@ impl ArchiveFileSystem {
         }
     }
 
-    /// マークを引き継ぐ根の物理書庫を設定する（#2896）。
+    /// Sets the root physical archive from which the mark is inherited (#2896).
     pub fn with_zone_origin(mut self, root: Option<PathBuf>) -> Self {
         self.zone_origin = root;
         self
     }
 
-    /// 鍵の預かり所を持たせる（#2187）。`open_read_with_password` がここへ入力値を一時的に
-    /// 預けてから provider を開き直す。
+    /// Gives it the custodian of keys (#2187). `open_read_with_password` temporarily stores the
+    /// input value here and then reopens the provider.
     pub fn with_password_store(
         mut self,
         store: Arc<crate::application::archive_password::ArchivePassword>,
@@ -130,20 +142,21 @@ impl ArchiveFileSystem {
 }
 
 impl FileSystem for ArchiveFileSystem {
-    /// `path` 直下のエントリを列挙する。先頭に `".."` エントリを必ず付加する。
+    /// Enumerates the entries directly under `path`. A `".."` entry is always added at the start.
     ///
-    /// `path` が空文字列または `"."` の場合はルートとみなし、`".."` の `path` フィールドを
-    /// `".."` に設定する。それ以外は `path.parent()` を `".."` のパスとして使用する。
+    /// When `path` is an empty string or `"."`, it is regarded as the root and the `path` field of
+    /// `".."` is set to `".."`. Otherwise `path.parent()` is used as the path of `".."`.
     fn list_directory(
         &self,
         path: &Path,
         sink: &mut dyn ListingSink,
         cancel: Option<&AtomicBool>,
     ) -> Result<(), AppError> {
-        // 読み口（`ArchiveSource`）はトークンが立つと再開せずに元の I/O 失敗を返す。それを
-        // そのまま出すと、古いナビゲーションの失敗がエラーモーダルになってしまうため、まず
-        // キャンセル済みかを見てから元エラーを返す（展開側 `local_filesystem/archive.rs::write_entry`
-        // と同じ規則、#2090）。
+        // Once the token is set, the reader (`ArchiveSource`) returns the original I/O failure
+        // without resuming. Raising that as it is would make the failure of an old navigation an
+        // error modal, so first check whether it has been canceled and only then return the
+        // original error (the same rule as `local_filesystem/archive.rs::write_entry` on the
+        // extraction side, #2090).
         let path = entry_path(path);
         let path = path.as_path();
         let entries = match self
@@ -159,8 +172,8 @@ impl FileSystem for ArchiveFileSystem {
 
         let mut items = Vec::new();
 
-        // 親ディレクトリ ".." の追加
-        // ルートかどうかの判定 (空文字列 or .)
+        // Add the parent directory ".."
+        // Decide whether it is the root (empty string or .)
         let is_root = path.as_os_str().is_empty() || path == Path::new(".");
 
         items.push(FileItem::new(
@@ -180,7 +193,7 @@ impl FileSystem for ArchiveFileSystem {
             let file_type = if entry.is_dir {
                 FileType::Directory
             } else if is_archive_extension(&entry.name) {
-                // アーカイブ内のアーカイブ（ネスト）も、物理FS と同様に進入可能とする。
+                // An archive inside an archive (nested) can also be entered, as on a physical FS.
                 FileType::Archive
             } else {
                 FileType::File
@@ -200,70 +213,77 @@ impl FileSystem for ArchiveFileSystem {
         Ok(())
     }
 
-    /// `path` に対応するエントリが存在するか返す。失敗は `false` に畳む互換形。
-    /// 区別が要る側は [`try_exists`](Self::try_exists) を使う。
+    /// Returns whether the entry for `path` exists. The compatibility form that folds a failure
+    /// into `false`. A caller that needs the distinction uses [`try_exists`](Self::try_exists).
     fn exists(&self, path: &Path) -> bool {
         self.try_exists(path).unwrap_or(false)
     }
 
-    /// `path` に対応するエントリが存在するか返す。判定は `ArchiveProvider` に委譲する。書き込みバッチ中は
-    /// 仮置きした追加を先に見る（`writable.rs`、#1477）。
+    /// Returns whether the entry for `path` exists. The judgment is delegated to
+    /// `ArchiveProvider`. During a write batch, the staged additions are looked at first
+    /// (`writable.rs`, #1477).
     ///
-    /// `FileSystem::exists` にトークンの口が無いので `None`（`open_read` の doc を参照）。
+    /// `FileSystem::exists` has no port for a token, so it is `None` (see the doc of `open_read`).
     fn try_exists(&self, path: &Path) -> Result<bool, AppError> {
         self.try_exists_impl(path)
     }
 
-    /// 書庫内の照合は大小を区別する（provider の照合が厳密一致のため、#1477）。
+    /// The check inside an archive is case-sensitive (because the provider's check is an exact
+    /// match, #1477).
     fn name_equivalence(&self) -> crate::domain::file_system::NameEquivalence {
         crate::domain::file_system::NameEquivalence::Exact
     }
 
-    /// 物理書庫の編集できる形式（ZIP）だけが書ける（#1477）。ネストした書庫（一時コピー）は
-    /// 書き換えても元の書庫へ戻らないので読み取り専用のまま。
+    /// Only the editable format of a physical archive (ZIP) can be written (#1477). A nested
+    /// archive (a temporary copy) stays read-only, because rewriting it would not return to the
+    /// original archive.
     fn as_writable(&self) -> Option<&dyn crate::domain::file_system::WritableFileSystem> {
         (self._temp_guards.is_empty() && self.provider.editor().is_some()).then_some(self)
     }
 
-    /// 取得コピーのゾーンは根の物理書庫のマークに従う（#2896）。根にマークが無ければ付けない
-    /// （Explorer の展開と同じ）。読めない根（動かされた・ロック中）と解釈できない値は Internet。
-    /// 根が分からないときも出所を信頼できないので Internet。
+    /// The zone of a fetched copy follows the mark of the root physical archive (#2896). If the
+    /// root has no mark, none is attached (the same as Explorer's extraction). A root that cannot
+    /// be read (moved or locked) and a value that cannot be interpreted are Internet. When the
+    /// root is unknown, the source cannot be trusted either, so it is Internet.
     fn fetched_copy_zone(&self, _path: &Path) -> Option<crate::domain::zone_identifier::ZoneId> {
         use crate::domain::zone_identifier::ZoneId;
         match &self.zone_origin {
-            // 読めなかった（根が動かされた・ロック中など）を「マーク無し」と読まない
-            // （PR#2905 レビュー P2）。
+            // Do not read "could not be read" (the root was moved, is locked, etc.) as "no mark"
+            // (PR#2905 review P2).
             Some(root) => crate::infrastructure::zone_identifier::read_as_origin(root),
             None => Some(ZoneId::Internet),
         }
     }
 
-    /// 物理書庫なら書庫ファイルのパス（#1477）。ネストした書庫（一時コピー）は物理の同一性を
-    /// 名乗れないので `None`。
+    /// For a physical archive, the path of the archive file (#1477). A nested archive (a temporary
+    /// copy) cannot claim a physical identity, so it is `None`.
     fn backing_file(&self) -> Option<&std::path::Path> {
         self._temp_guards
             .is_empty()
             .then_some(self.archive_path.as_path())
     }
 
-    /// アーカイブ内にドライブの概念はないため、常に空ベクターを返す。
+    /// There is no concept of a drive inside an archive, so it always returns an empty vector.
     fn list_drives(&self) -> Result<Vec<String>, AppError> {
         Ok(Vec::new())
     }
 
-    /// `path` に対応する `FileItem` を返す。
+    /// Returns the `FileItem` for `path`.
     ///
-    /// `".."` は `ParentDir` として即座に返す。それ以外は**親ディレクトリを列挙して当該名の
-    /// エントリを引き**、そのエントリの `is_dir` で `Directory` / `File` を判定する。
-    /// `list_directory` は暗黙的ディレクトリも明示的ディレクトリも末尾スラッシュ無しの `path`
-    /// で返すため、末尾スラッシュの有無で判定すると暗黙的ディレクトリを File と誤判定する。
-    /// 親エントリ参照なら `list_directory` と構造的に一致し、全 provider で齟齬が出ない。
-    /// サイズ・更新日時も同じ `ArchiveEntry`（既に列挙済み）から反映するため追加 I/O は無く、
-    /// `list_directory` と同一の値を返す。仮想ファイルのドラッグ／クリップボード時に
-    /// `FILEDESCRIPTORW` のサイズが埋まる（#1009）。
+    /// `".."` is returned immediately as `ParentDir`. Otherwise it **enumerates the parent
+    /// directory, looks up the entry of that name**, and judges `Directory` / `File` by the
+    /// `is_dir` of that entry. `list_directory` returns both implicit and explicit directories
+    /// with a `path` without a trailing slash, so judging by the presence of a trailing slash
+    /// would misjudge an implicit directory as a File. Referring to the parent's entries matches
+    /// `list_directory` structurally and causes no discrepancy in any provider. The size and
+    /// modification date are also taken from the same `ArchiveEntry` (already enumerated), so
+    /// there is no additional I/O and it returns the same values as `list_directory`. When
+    /// dragging virtual files or using the clipboard, the size of `FILEDESCRIPTORW` is filled in
+    /// (#1009).
     fn get_item(&self, path: &Path) -> Result<FileItem, AppError> {
-        // アーカイブ内での ".." は特殊な ParentDir として扱う必要はない（親の物理パスやアーカイブ内フォルダーになる）
-        // ただし、list_directory で ".." を作っているのと整合性を取る
+        // Inside an archive, ".." need not be treated as a special ParentDir (it becomes the
+        // parent's physical path or a folder inside the archive)
+        // But keep it consistent with how list_directory builds ".."
         if path == Path::new("..") {
             return Ok(FileItem::new(
                 "..".to_string(),
@@ -278,18 +298,18 @@ impl FileSystem for ArchiveFileSystem {
         self.get_item_impl(path)
     }
 
-    /// パスの最終コンポーネントを表示名として返す。
+    /// Returns the last component of the path as the display name.
     fn get_display_name(&self, path: &Path) -> Option<String> {
         path.file_name().map(|n| n.to_string_lossy().to_string())
     }
 
-    /// アーカイブ内エントリの内容をバイト列として読み出し、読み取りストリームを返す。
+    /// Reads the contents of an entry inside the archive as bytes and returns a read stream.
     ///
-    /// ネストしたアーカイブを開く際、ルーターがこの経路で内側アーカイブのバイトを
-    /// 取得して一時ファイルへ展開する。`ArchiveProvider::read_entry` に委譲する。
+    /// When opening a nested archive, the router obtains the bytes of the inner archive through
+    /// this route and extracts them to a temporary file. Delegates to `ArchiveProvider::read_entry`.
     ///
-    /// `FileSystem::open_read` にトークンの口が無いので `None`（#2108 でも `open_read` 側は
-    /// 据え置き。bounded 側だけ通した）。
+    /// `FileSystem::open_read` has no port for a token, so it is `None` (in #2108 too, the
+    /// `open_read` side was left as it was; only the bounded side was wired through).
     fn open_read(&self, path: &Path) -> Result<Box<dyn std::io::Read + Send>, AppError> {
         let bytes = self
             .provider
@@ -297,15 +317,17 @@ impl FileSystem for ArchiveFileSystem {
         Ok(Box::new(std::io::Cursor::new(bytes)))
     }
 
-    /// 先頭 `limit` バイトまでを読む（#1091）。
+    /// Reads up to the first `limit` bytes (#1091).
     ///
-    /// 既定実装（`open_read()` + `take()`）では防御にならない。`open_read()` は
-    /// [`ArchiveProvider::read_entry`] でエントリ全体を `Vec<u8>` へ展開してから `Cursor` を
-    /// 返すため、読み側で打ち切っても戻ってきた時点で全量がメモリに載っている。
-    /// [`ArchiveProvider::read_entry_bounded`] へ委譲して**展開量そのもの**を抑える。
+    /// The default implementation (`open_read()` + `take()`) is no defense. `open_read()` extracts
+    /// the whole entry into a `Vec<u8>` with [`ArchiveProvider::read_entry`] and then returns a
+    /// `Cursor`, so even if the reading side cuts it off, the whole amount is already in memory by
+    /// the time it comes back. Delegating to [`ArchiveProvider::read_entry_bounded`] bounds **the
+    /// extracted amount itself**.
     ///
-    /// `cancel` は `read_entry_bounded` へ渡す。provider の失敗はキャンセル済みなら
-    /// `OperationCancelled` へ畳む（`list_directory` と同じ規則、#2090 / #2108）。
+    /// `cancel` is passed to `read_entry_bounded`. A failure of the provider is folded into
+    /// `OperationCancelled` if already canceled (the same rule as `list_directory`, #2090 /
+    /// #2108).
     fn open_read_bounded(
         &self,
         path: &Path,
@@ -327,11 +349,12 @@ impl FileSystem for ArchiveFileSystem {
         Ok(Box::new(std::io::Cursor::new(bytes)))
     }
 
-    /// [`ArchiveProvider::read_entries_bounded`] へ委譲し、ソリッド書庫を 1 パスで復号する
-    /// （#2636）。1 件ずつ `open_read_bounded` を呼ぶと、ソリッド 7z は N 件で O(N²) になる。
+    /// Delegates to [`ArchiveProvider::read_entries_bounded`] and decodes a solid archive in one
+    /// pass (#2636). Calling `open_read_bounded` one entry at a time makes a solid 7z cost O(N²)
+    /// for N entries.
     ///
-    /// 各件の失敗は `open_read_bounded` と同じ規則——キャンセル済みなら `OperationCancelled`
-    /// へ畳む。
+    /// The failure of each entry follows the same rule as `open_read_bounded` — folded into
+    /// `OperationCancelled` if already canceled.
     fn read_many_bounded(
         &self,
         paths: &[&Path],
@@ -353,40 +376,50 @@ impl FileSystem for ArchiveFileSystem {
         );
     }
 
-    /// 暗号化書庫の鍵を尋ねながら開く（#2187）。**鍵を尋ねるのはこの入口だけ**——`open_read` /
-    /// `open_read_bounded` は従来どおり黙って失敗する（プレビュー・内容検索・ネスト進入はそちら
-    /// を使うので、利用者が始めていない走査からモーダルは飛び出さない）。
+    /// Opens while asking for the key of an encrypted archive (#2187). **This is the only entry
+    /// point that asks for a key** — `open_read` / `open_read_bounded` fail silently as before
+    /// (preview, content search and entering nested archives use those, so no modal pops up from
+    /// a scan the user did not start).
     ///
-    /// provider は預かり所（`self.password`）からしか鍵を受け取らない（`password_for`）ので、
-    /// `source` から得た入力値は**一時的に預けて開き直す**——展開側 `with_archive_password` が
-    /// 鍵を直接渡すのと違い、ここは預かり所を経由するしかない。通ったら [`ArchivePasswordSource::accept`]
-    /// で確定し、通らなければ捨てる。**通ったと分かっていない鍵を預かりに残すと、その書庫は
-    /// 次の読みも黙って失敗し続ける。** 預けてから読み直すまでの間、同じ書庫を読む別の入口
-    /// （プレビュー・内容検索）が未検証の鍵を使いうるが、ナビゲーション側の「入力値を検証前に
-    /// 預ける」（`open_archive_password`）と同じ窓で、通らなければここで捨てるのも同じ。
+    /// The provider receives a key only from the custodian (`self.password`; `password_for`), so
+    /// the input value obtained from `source` is **temporarily stored and the archive is reopened**
+    /// — unlike `with_archive_password` on the extraction side, which passes the key directly,
+    /// here the custodian is the only route. If it passes, it is confirmed with
+    /// [`ArchivePasswordSource::accept`], and if it does not, it is discarded. **If a key not yet
+    /// known to have passed is left in the custodian, the next read of that archive keeps failing
+    /// silently.** Between storing and rereading, another entry point that reads the same archive
+    /// (preview, content search) may use the unverified key, but that is the same window as the
+    /// navigation side's "store the input value before verification" (`open_archive_password`),
+    /// and discarding it here when it does not pass is the same too.
     ///
-    /// # 何を「拒否された」と見るか
+    /// # What counts as "rejected"
     ///
-    /// 1 周目の `read_entry` は、**他の入口が預けていた鍵があればそれを既に使っている**
-    /// （展開側が 1 周目を必ず鍵なしで試すのと違う）。その周に鍵が使われていたかを
-    /// `key_in_play` で測り、失敗したなら**最初から尋ね直し（`retry = true`）**として扱う——
-    /// `retry = false` で尋ねると調達先（`JobArchivePassword`）は覚えている値をそのまま返すので、
-    /// 同じ鍵での確定的に無駄な 1 周が利用者への尋ね直しの枠を食う（セルフレビュー medium）。
+    /// The `read_entry` of the first round **already uses a key that another entry point had
+    /// stored, if there is one** (unlike the extraction side, which always tries the first round
+    /// without a key). Whether a key was used in that round is measured with `key_in_play`, and if
+    /// it failed, it is treated as **asking again from the start (`retry = true`)** — if it asked
+    /// with `retry = false`, the source (`JobArchivePassword`) would return the remembered value
+    /// as it is, and a round that is certain to be wasted with the same key would eat the frame of
+    /// asking the user again (self-review medium).
     ///
-    /// 鍵が使われていた周の `ArchiveError` も拒否と同じに扱う。RAR4 の `-p` は誤鍵を検証値で
-    /// 弾けず復号結果の CRC 不一致（`BadData` → `ArchiveError`）にしかならない（#2151）ので、
-    /// ここで即終了にすると、この経路が「`-p` の rar から中身を取り出す唯一の手段」でありながら
-    /// 打ち間違いが「書庫が壊れている」で終わって尋ね直せない。鍵が使われていない周の
-    /// `ArchiveError`（RAR4 は鍵なしなら `MissingPassword` → `Required` で返る）は本物の失敗
-    /// なので尋ねない。
+    /// An `ArchiveError` in a round where a key was used is also treated the same as a rejection.
+    /// The `-p` of RAR4 cannot reject a wrong key at the verification value and gives only a CRC
+    /// mismatch of the decoding result (`BadData` → `ArchiveError`) (#2151), so ending immediately
+    /// here would, although this route is "the only means of extracting contents from a `-p` rar",
+    /// make a typo end in "the archive is corrupt" with no chance to ask again. An `ArchiveError`
+    /// in a round where no key was used (RAR4 without a key returns `MissingPassword` →
+    /// `Required`) is a genuine failure, so it does not ask.
     ///
-    /// 尋ねるのは**エントリごとに 2 回まで**（初回 + 尋ね直し 1 回。預かりが拒否された周は
-    /// 初回から尋ね直し）。7z のヘッダー平文と RAR4 は誤鍵と破損を原理的に区別できず（#1397）、
-    /// provider 経路には展開側の「尋ね直した鍵か」フラグが無い。ZIP / rar5 は検証値で確定判定
-    /// できるが、同じ上限で打ち切る——続きはもう一度コピーすればよい。
+    /// It asks **at most 2 times per entry** (the first time + 1 ask again; a round in which the
+    /// stored key was rejected asks again from the first time). A 7z with a plain header and RAR4
+    /// cannot in principle distinguish a wrong key from corruption (#1397), and the provider route
+    /// has no "is this the key asked again" flag of the extraction side. ZIP / rar5 can be decided
+    /// definitively by the verification value, but it is cut off at the same limit — the rest can
+    /// be done by copying once more.
     ///
-    /// 中断（`source.password` が `None`）は [`AppError::ArchivePasswordRequired`] で終える
-    /// （展開側と同じ）。`OperationCancelled` にすると何が足りなかったか出せない。
+    /// Interruption (`source.password` is `None`) ends with [`AppError::ArchivePasswordRequired`]
+    /// (the same as the extraction side). With `OperationCancelled` it could not show what was
+    /// missing.
     fn open_read_with_password(
         &self,
         path: &Path,
@@ -398,12 +431,13 @@ impl FileSystem for ArchiveFileSystem {
         let path = entry_path(path);
         let path = path.as_path();
         let identity = store.identity_for(&self.archive_path);
-        // この関数が預けた鍵（通ったら `accept`、通らなければ捨てる）。
+        // The key this function stored (`accept` if it passes, discard if it does not).
         let mut tentative: Option<String> = None;
         let mut asks = 0usize;
         loop {
-            // この周で provider が使う鍵があるか——自分が預けた `tentative` か、他の入口
-            // （ナビゲーション・明示コマンド・別のコピー）が預けていた鍵。
+            // Whether there is a key the provider uses in this round — the `tentative` that this
+            // function stored, or a key that another entry point (navigation, an explicit command,
+            // another copy) had stored.
             let key_in_play =
                 tentative.is_some() || store.password_for_identity(&identity).is_some();
             let rejected = match self.provider.read_entry(&self.archive_path, path, None) {
@@ -417,8 +451,9 @@ impl FileSystem for ArchiveFileSystem {
                     e @ (AppError::ArchivePasswordRequired(_)
                     | AppError::ArchivePasswordIncorrect(_)),
                 ) => e,
-                // RAR4 の誤鍵は `BadData` → `ArchiveError`（#2151）。鍵を渡していた周なら誤鍵で
-                // ありうるので、拒否と同じ枠で 1 度だけ尋ね直す（上の doc）。
+                // A wrong key of RAR4 is `BadData` → `ArchiveError` (#2151). In a round where a key
+                // was passed it may be a wrong key, so ask again once, in the same frame as a
+                // rejection (the doc above).
                 Err(e @ AppError::ArchiveError(_)) if key_in_play => e,
                 Err(other) => {
                     if tentative.take().is_some() {
@@ -433,8 +468,9 @@ impl FileSystem for ArchiveFileSystem {
             if asks >= 2 {
                 return Err(rejected);
             }
-            // 鍵が使われて拒否されたなら尋ね直し——調達先に覚えている値を返させず、預かりを
-            // 捨てさせる（`JobArchivePassword::password` の `retry`）。
+            // If a key was used and rejected, ask again — do not let the source return the
+            // remembered value, and have it discard the stored key (the `retry` of
+            // `JobArchivePassword::password`).
             let Some(pw) = source.password(&self.archive_path, key_in_play) else {
                 let name = self
                     .archive_path
@@ -449,9 +485,10 @@ impl FileSystem for ArchiveFileSystem {
         }
     }
 
-    /// 書庫が載っているボリュームがキー（#1475）。引数の `path`（書庫内パス）は見ない
-    /// ——書庫自身がどのボリュームにあるかだけが並列実行の可否を決める。ネストした書庫は
-    /// 一時ディレクトリ（`_temp_guards`）に展開されているので、そのボリュームになる。
+    /// The key is the volume the archive resides on (#1475). The `path` argument (the
+    /// archive-internal path) is not looked at — only which volume the archive itself is on
+    /// decides whether parallel execution is possible. A nested archive is extracted to a
+    /// temporary directory (`_temp_guards`), so it becomes the volume of that.
     fn resource_key(&self, _path: &Path) -> Option<ResourceKey> {
         Some(
             crate::infrastructure::local_filesystem::resource_key::local_resource_key(
@@ -461,33 +498,39 @@ impl FileSystem for ArchiveFileSystem {
     }
 }
 
-/// `ArchiveFileSystemFactory` の本番実装。
+/// The production implementation of `ArchiveFileSystemFactory`.
 ///
-/// `FileSystemRouter` に登録され、アーカイブを開く際に `ArchiveFileSystem` を生成する。
+/// Registered with `FileSystemRouter`, it creates an `ArchiveFileSystem` when an archive is
+/// opened.
 ///
-/// # 鍵の別名を張るのはここ（#1972）
+/// # The key alias is attached here (#1972)
 ///
-/// ネストした書庫は一時ファイルへ書き出してから provider へ渡すので、provider が鍵を引く
-/// パスは**開くたびに変わる**。書庫の同一性を受け取れるのは生成の 1 点だけなので、ここで
-/// 一時パスを同一性の別名として登録し、引換券を生成した `FileSystem` に持たせる。
+/// A nested archive is written out to a temporary file and then handed to the provider, so the
+/// path by which the provider looks up the key **changes every time it is opened**. The archive's
+/// identity can be received at only one point, the creation, so here the temporary path is
+/// registered as an alias of the identity and the claim ticket is given to the `FileSystem` that
+/// was created.
 pub struct ArchiveFileSystemFactoryImpl {
-    /// アプリで唯一の [`ArchivePassword`](crate::application::archive_password::ArchivePassword)。
-    /// 別名を張る（#1972）のと、生成した FS へ持たせる（#2187。`open_read_with_password` が
-    /// 入力値を一時的に預ける先）ために持つ。鍵の値をここで読むことはない。
+    /// The application's single
+    /// [`ArchivePassword`](crate::application::archive_password::ArchivePassword).
+    /// Held to attach the alias (#1972) and to give to the created FS (#2187; where
+    /// `open_read_with_password` temporarily stores the input value). The key value is never read
+    /// here.
     password: Arc<crate::application::archive_password::ArchivePassword>,
 }
 
 impl ArchiveFileSystemFactoryImpl {
-    /// アプリで唯一の預かり所を配って構築する。
+    /// Constructs by handing out the application's single custodian.
     pub fn new(password: Arc<crate::application::archive_password::ArchivePassword>) -> Self {
         Self { password }
     }
 
-    /// 誰も見ない預かり所を持つ生成器（**テスト専用**）。
+    /// A factory with a custodian that nobody looks at (**for tests only**).
     ///
-    /// `Default` にしない——本番でうっかり使うと、ネストした書庫の別名が
-    /// **どこからも引かれない預かり所**へ張られ、鍵が届かないまま静かに #1972 へ戻る。
-    /// 本番の入口は [`new`](Self::new) だけである。
+    /// It is not made `Default` — if used by accident in production, the alias of a nested
+    /// archive would be attached to **a custodian that is looked up from nowhere**, and silently
+    /// revert to #1972 with the key never arriving. The only production entry point is
+    /// [`new`](Self::new).
     #[cfg(test)]
     pub(crate) fn for_tests() -> Self {
         Self::new(Arc::new(
@@ -504,15 +547,17 @@ impl ArchiveFileSystemFactory for ArchiveFileSystemFactoryImpl {
         temp_guards: Vec<tempfile::TempDir>,
         identity: Option<crate::domain::archive_identity::ArchiveIdentity>,
     ) -> Arc<dyn FileSystem> {
-        // マークを引き継ぐ根（#2896）。同一性があればその根、無くて temp_guards も空なら物理書庫の
-        // 直開きなのでそのパス、それ以外（出所不明の一時コピー）は `None`。
+        // The root from which the mark is inherited (#2896). If there is an identity, its root; if
+        // there is none and temp_guards is empty too, it is a direct open of a physical archive, so
+        // that path; otherwise (a temporary copy of unknown source) `None`.
         let zone_origin = match &identity {
             Some(identity) => Some(identity.root().to_path_buf()),
             None if temp_guards.is_empty() => Some(archive_path.clone()),
             None => None,
         };
-        // 物理書庫の直開きなら別名は要らない。provider が受け取るパスがそのまま
-        // 同一性なので、張っても増えるのは表の項目だけである。
+        // No alias is needed for a direct open of a physical archive. The path the provider
+        // receives is the identity as it is, so attaching one would only add an entry to the
+        // table.
         let alias = identity
             .filter(|identity| !identity.is_physical())
             .map(|identity| {
@@ -522,8 +567,9 @@ impl ArchiveFileSystemFactory for ArchiveFileSystemFactoryImpl {
                     &identity,
                 )
             });
-        // 預かり所は provider と同じ `Arc`（`archive_wiring`）。ここで持たせないと
-        // `open_read_with_password` が尋ねられず、コピー元が書庫のときだけ鍵を尋ねなくなる。
+        // The custodian is the same `Arc` as the provider's (`archive_wiring`). If it is not given
+        // here, `open_read_with_password` cannot ask, and only when the copy source is an archive
+        // would the key no longer be asked for.
         match alias {
             Some(alias) => Arc::new(
                 ArchiveFileSystem::with_password_alias(archive_path, provider, temp_guards, alias)
@@ -586,9 +632,9 @@ mod tests {
         assert!(fs.exists(Path::new("any/path")));
     }
 
-    /// editor を持たない provider（ZIP 以外の形式）の書庫は読み取り専用のまま
-    /// （`as_writable` / `as_compressible` が `None`）であることを守る。ZIP の書き込み可は
-    /// `archive_filesystem/writable.rs` 側のテストが見る。
+    /// Guards that an archive of a provider without an editor (a non-ZIP format) stays read-only
+    /// (`as_writable` / `as_compressible` are `None`). That a ZIP is writable is checked by the
+    /// tests on the `archive_filesystem/writable.rs` side.
     #[test]
     fn test_read_only_operations_return_none() {
         let provider = Arc::new(MockArchiveProvider);
@@ -598,8 +644,8 @@ mod tests {
         assert!(fs.as_compressible().is_none());
     }
 
-    /// 明示的ディレクトリエントリ（`folder/`）を持つ ZIP で、`get_item` が
-    /// 末尾スラッシュ無しのパスでも Directory / File を正しく判定することを検証する。
+    /// Verifies that, in a ZIP with an explicit directory entry (`folder/`), `get_item` judges
+    /// Directory / File correctly even for a path without a trailing slash.
     #[test]
     fn test_get_item_directory_distinction() {
         use crate::infrastructure::zip_provider::ZipArchiveProvider;
@@ -619,7 +665,8 @@ mod tests {
 
         let fs = ArchiveFileSystem::new(zip_path, Arc::new(ZipArchiveProvider::default()));
 
-        // list_directory はディレクトリのパスを末尾スラッシュ無しで返すため、その形でも Directory 判定。
+        // list_directory returns the path of a directory without a trailing slash, so it is judged
+        // Directory in that form too.
         let item_dir = fs
             .get_item(Path::new("folder"))
             .expect("Failed to get item");
@@ -633,8 +680,8 @@ mod tests {
         assert_eq!(item_file.name, "file.txt");
     }
 
-    /// 暗黙的ディレクトリ（`a/b/c.txt` のみで `a/`・`a/b/` エントリ無し）の回帰テスト。
-    /// `get_item` が暗黙的ディレクトリを Directory として判定する（Issue #601）。
+    /// A regression test for implicit directories (only `a/b/c.txt`, with no `a/` or `a/b/`
+    /// entries). `get_item` judges an implicit directory as Directory (Issue #601).
     #[test]
     fn test_get_item_implicit_directory() {
         use crate::infrastructure::zip_provider::ZipArchiveProvider;
@@ -669,21 +716,23 @@ mod tests {
         assert_eq!(item_file.file_type, FileType::File);
         assert_eq!(item_file.name, "c.txt");
 
-        // 存在しないパスはエラー。
+        // A path that does not exist is an error.
         assert!(fs.get_item(Path::new("a/nonexistent")).is_err());
     }
 
-    /// `open_read_bounded()` は `read_entry_bounded()` へ委譲し、**`read_entry()` を呼ばない**
-    /// （#1091）。
+    /// `open_read_bounded()` delegates to `read_entry_bounded()` and **does not call
+    /// `read_entry()`** (#1091).
     ///
-    /// 検証は読めたバイト数ではなく**呼び出しの境界**で行う。`read_entry()` は展開しきってから
-    /// 返す契約なので、そこを通ってしまうと後段でいくら切り詰めても全量がメモリに載る。
-    /// バイト数だけを見るテストではこの違いを検出できない。
+    /// The verification is done at **the boundary of the call**, not by the number of bytes read.
+    /// `read_entry()` has a contract of returning after extracting everything, so if it goes
+    /// through there, the whole amount is in memory no matter how much is truncated later. A test
+    /// that looks only at the number of bytes cannot detect this difference.
     #[test]
     fn bounded_read_delegates_to_bounded_provider_entry_point() {
         use std::sync::Mutex;
 
-        /// `read_entry()` が呼ばれたら失敗させ、`read_entry_bounded()` の上限を記録する provider。
+        /// A provider that fails if `read_entry()` is called and records the limit of
+        /// `read_entry_bounded()`.
         struct SpyProvider {
             seen_limit: Mutex<Option<u64>>,
         }
@@ -717,7 +766,7 @@ mod tests {
                 _: Option<&AtomicBool>,
             ) -> Result<Vec<u8>, AppError> {
                 panic!(
-                    "read_entry() はエントリ全体を展開するので bounded 経路から呼んではならない"
+                    "read_entry() extracts the whole entry, so it must not be called from the bounded route"
                 );
             }
             fn read_entry_bounded(
@@ -747,11 +796,12 @@ mod tests {
         assert_eq!(buf.len(), 16);
     }
 
-    /// `read_many_bounded()` は `read_entries_bounded()` を 1 回だけ呼び、1 件ずつの
-    /// `read_entry_bounded()` へ分解しない（#2636）。
+    /// `read_many_bounded()` calls `read_entries_bounded()` exactly once and does not decompose it
+    /// into per-entry `read_entry_bounded()` calls (#2636).
     ///
-    /// 分解するとソリッド書庫が N 件で O(N²) に戻る。バイト列だけを見るテストでは、分解しても
-    /// 同じ結果が返るので検出できない。
+    /// Decomposing it would bring a solid archive back to O(N²) for N entries. A test that looks
+    /// only at the bytes cannot detect it, because the same result is returned even when
+    /// decomposed.
     #[test]
     fn read_many_bounded_delegates_to_provider() {
         use std::sync::Mutex;
@@ -788,7 +838,7 @@ mod tests {
                 _: &Path,
                 _: Option<&AtomicBool>,
             ) -> Result<Vec<u8>, AppError> {
-                panic!("read_entry() は呼んではならない");
+                panic!("read_entry() must not be called");
             }
             fn read_entry_bounded(
                 &self,
@@ -797,7 +847,7 @@ mod tests {
                 _: u64,
                 _: Option<&AtomicBool>,
             ) -> Result<Vec<u8>, AppError> {
-                panic!("read_entry_bounded() へ分解してはならない");
+                panic!("must not be decomposed into read_entry_bounded()");
             }
             fn read_entries_bounded(
                 &self,
@@ -835,8 +885,9 @@ mod tests {
         assert_eq!(got, vec![(0, vec![0]), (1, vec![1]), (2, vec![2])]);
     }
 
-    /// 一括読みを上書きしていない provider（トレイトの既定実装）でも、取り消し済みなら各添字へ
-    /// ちょうど 1 回 `OperationCancelled` が届き、読みに行かない（#2636）。
+    /// Even with a provider that does not override the batch read (the trait's default
+    /// implementation), if already canceled `OperationCancelled` reaches each index exactly once
+    /// and nothing is read (#2636).
     #[test]
     fn read_many_bounded_default_provider_honours_cancel() {
         let fs = ArchiveFileSystem::new(PathBuf::from("a.zip"), Arc::new(MockArchiveProvider));
@@ -852,21 +903,22 @@ mod tests {
         assert_eq!(got, vec![(0, true), (1, true), (2, true)]);
     }
 
-    /// bounded 未対応の provider でも、`read_entry()` の全量展開へは落ちない（#1091）。
+    /// Even with a provider that does not support bounded reads, it does not fall back to the full
+    /// extraction of `read_entry()` (#1091).
     ///
-    /// `MockArchiveProvider` は `read_entry_bounded()` を上書きしていない（＝トレイトの既定
-    /// 実装）。既定がエラーであることで、bounded 化を忘れた provider が黙って防御を無効化する
-    /// 事故を防ぐ。
+    /// `MockArchiveProvider` does not override `read_entry_bounded()` (= the trait's default
+    /// implementation). That the default is an error prevents the accident of a provider that
+    /// forgot to support bounded reads silently disabling the defense.
     #[test]
     fn bounded_read_errors_instead_of_falling_back_to_full_extraction() {
         let provider = Arc::new(MockArchiveProvider);
         let fs = ArchiveFileSystem::new(PathBuf::from("test.zip"), provider);
 
-        // read_entry() は Ok(vec![]) を返すので、フォールバックしていれば成功してしまう。
+        // read_entry() returns Ok(vec![]), so a fallback would succeed.
         assert!(
             fs.open_read_bounded(Path::new("any.txt"), 16, None)
                 .is_err(),
-            "既定実装は read_entry() へフォールバックしてはならない"
+            "the default implementation must not fall back to read_entry()"
         );
     }
 
@@ -903,9 +955,10 @@ mod tests {
         );
     }
 
-    /// 本番の物理書庫は factory を同一性 `None`・一時ディレクトリ無しで通る（scheme_provider の
-    /// Physical 腕）。その腕が根を書庫自身に決めないと、マークの無い書庫の中身まで Internet に
-    /// なる（保護ビューや SmartScreen が毎回出る）。
+    /// A production physical archive goes through the factory with identity `None` and no
+    /// temporary directory (the Physical arm of scheme_provider). Unless that arm decides the root
+    /// to be the archive itself, even the contents of an archive without a mark become Internet
+    /// (Protected View and SmartScreen appear every time).
     #[test]
     fn factory_takes_the_zone_of_a_physical_archive_from_the_archive_itself() {
         use crate::domain::zone_identifier::ZoneId;
@@ -951,7 +1004,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("outer.zip");
         make_zip(&root);
-        // 一時コピー側にはマークが無い。
+        // The temporary copy side has no mark.
         let temp_dir = tempfile::tempdir().unwrap();
         let temp_path = temp_dir.path().join("inner.zip");
         make_zip(&temp_path);
@@ -966,23 +1019,24 @@ mod tests {
                 vec!["inner.zip".into()],
             )),
         );
-        // 根を見ている（根が分からないときの Internet とは違う答え）ことを、マーク無しの
-        // `None` と、Internet 以外のゾーンの両方で確かめる。
+        // Confirm that the root is being looked at (a different answer from the Internet given
+        // when the root is unknown) with both the no-mark `None` and a zone other than Internet.
         assert_eq!(fs.fetched_copy_zone(Path::new("a.txt")), None);
         mark(&root, "[ZoneTransfer]\r\nZoneId=2\r\n");
         assert_eq!(
             fs.fetched_copy_zone(Path::new("a.txt")),
             Some(ZoneId::Trusted)
         );
-        // 進入後に根が動かされても、読めないことを「マーク無し」と読まない（PR#2905 レビュー
-        // P2）。内側は保持した一時コピーから読み続けられるので、ここで None だと警告なしになる。
+        // Even if the root is moved after entering, "cannot be read" is not read as "no mark"
+        // (PR#2905 review P2). The inside can keep being read from the retained temporary copy, so
+        // None here would mean no warning.
         std::fs::remove_file(&root).unwrap();
         assert_eq!(
             fs.fetched_copy_zone(Path::new("a.txt")),
             Some(ZoneId::Internet)
         );
 
-        // 根が分からない一時コピーは出所を信頼しない。
+        // A temporary copy whose root is unknown does not trust its source.
         let temp_dir2 = tempfile::tempdir().unwrap();
         let fs = factory.create(
             temp_path,
@@ -1004,8 +1058,8 @@ mod tests {
         assert!(fs.list_drives().is_ok());
     }
 
-    /// `ArchiveFileSystem::list_directory` に渡した `cancel` が、`ArchiveProvider::list_directory`
-    /// へそのまま届くことを検証する（#2090）。
+    /// Verifies that the `cancel` passed to `ArchiveFileSystem::list_directory` reaches
+    /// `ArchiveProvider::list_directory` as it is (#2090).
     #[test]
     fn list_directory_hands_the_cancel_token_to_the_provider() {
         use crate::domain::file_system::VecSink;
@@ -1062,10 +1116,11 @@ mod tests {
         assert_eq!(*provider.seen_token.lock().unwrap(), Some(expected));
     }
 
-    /// provider の失敗が**キャンセル後**なら `OperationCancelled` に変換され、**キャンセル前**
-    /// なら元の `Io` のまま出ることを検証する（#2090）。読み口（`ArchiveSource`）はトークンが
-    /// 立つと再開せずに元の I/O 失敗を返すため、`list_directory` はキャンセル済みかどうかを
-    /// エラー変換の合流点で見分ける必要がある。
+    /// Verifies that a failure of the provider is converted to `OperationCancelled` if it is
+    /// **after cancellation**, and comes out as the original `Io` if it is **before cancellation**
+    /// (#2090). Once the token is set, the reader (`ArchiveSource`) returns the original I/O
+    /// failure without resuming, so `list_directory` has to tell whether it has been canceled at
+    /// the merge point of the error conversion.
     #[test]
     fn a_provider_failure_after_cancellation_is_reported_as_cancelled() {
         use crate::domain::file_system::VecSink;
@@ -1106,27 +1161,28 @@ mod tests {
 
         let fs = ArchiveFileSystem::new(PathBuf::from("test.zip"), Arc::new(AlwaysFailingProvider));
 
-        // (a) キャンセル済みなら OperationCancelled へ変換される。
+        // (a) If already canceled, it is converted to OperationCancelled.
         let cancelled = AtomicBool::new(true);
         let mut sink = VecSink::default();
         let result = fs.list_directory(Path::new(""), &mut sink, Some(&cancelled));
         assert!(
             matches!(result, Err(AppError::OperationCancelled)),
-            "キャンセル後の失敗は OperationCancelled のはず: {result:?}"
+            "a failure after cancellation should be OperationCancelled: {result:?}"
         );
 
-        // (b) キャンセルされていなければ、元の Io のまま出る（OperationCancelled に化けない）。
+        // (b) If not canceled, it comes out as the original Io (it does not turn into
+        // OperationCancelled).
         let not_cancelled = AtomicBool::new(false);
         let mut sink = VecSink::default();
         let result = fs.list_directory(Path::new(""), &mut sink, Some(&not_cancelled));
         assert!(
             matches!(result, Err(AppError::Io(_))),
-            "キャンセルされていない失敗は Io のはず: {result:?}"
+            "a failure without cancellation should be Io: {result:?}"
         );
     }
 
-    /// `ArchiveFileSystem::open_read_bounded` に渡した `cancel` が、
-    /// `ArchiveProvider::read_entry_bounded` へそのまま届くことを検証する（#2108）。
+    /// Verifies that the `cancel` passed to `ArchiveFileSystem::open_read_bounded` reaches
+    /// `ArchiveProvider::read_entry_bounded` as it is (#2108).
     #[test]
     fn bounded_read_hands_the_cancel_token_to_the_provider() {
         use std::sync::Mutex;
@@ -1164,7 +1220,7 @@ mod tests {
                 _: Option<&AtomicBool>,
             ) -> Result<Vec<u8>, AppError> {
                 panic!(
-                    "read_entry() はエントリ全体を展開するので bounded 経路から呼んではならない"
+                    "read_entry() extracts the whole entry, so it must not be called from the bounded route"
                 );
             }
             fn read_entry_bounded(
@@ -1192,8 +1248,8 @@ mod tests {
         assert_eq!(*provider.seen_token.lock().unwrap(), Some(expected));
     }
 
-    /// `open_read_bounded` の provider 失敗も、`list_directory` と同じ規則で
-    /// **キャンセル済みなら** `OperationCancelled` へ畳む（#2108）。
+    /// A provider failure of `open_read_bounded` is also folded into `OperationCancelled` **if
+    /// already canceled**, by the same rule as `list_directory` (#2108).
     #[test]
     fn a_bounded_read_failure_after_cancellation_is_reported_as_cancelled() {
         struct AlwaysFailingProvider;
@@ -1241,29 +1297,31 @@ mod tests {
 
         let fs = ArchiveFileSystem::new(PathBuf::from("test.zip"), Arc::new(AlwaysFailingProvider));
 
-        // (a) キャンセル済みなら OperationCancelled へ変換される。
+        // (a) If already canceled, it is converted to OperationCancelled.
         let cancelled = AtomicBool::new(true);
         let result = fs
             .open_read_bounded(Path::new("a.txt"), 16, Some(&cancelled))
             .map(|_| ());
         assert!(
             matches!(result, Err(AppError::OperationCancelled)),
-            "キャンセル後の失敗は OperationCancelled のはず: {result:?}"
+            "a failure after cancellation should be OperationCancelled: {result:?}"
         );
 
-        // (b) キャンセルされていなければ、元の Io のまま出る（OperationCancelled に化けない）。
+        // (b) If not canceled, it comes out as the original Io (it does not turn into
+        // OperationCancelled).
         let not_cancelled = AtomicBool::new(false);
         let result = fs
             .open_read_bounded(Path::new("a.txt"), 16, Some(&not_cancelled))
             .map(|_| ());
         assert!(
             matches!(result, Err(AppError::Io(_))),
-            "キャンセルされていない失敗は Io のはず: {result:?}"
+            "a failure without cancellation should be Io: {result:?}"
         );
     }
 
-    /// **`try_exists` は provider の失敗をそのまま伝え、`exists` はそれを `false` に畳む**
-    /// （#2127）。`try_exists` が畳む変異、`exists` が `unwrap` 等で panic する変異で落ちる。
+    /// **`try_exists` passes the provider's failure on as it is, and `exists` folds it into
+    /// `false`** (#2127). Fails with a mutation where `try_exists` folds it, or where `exists`
+    /// panics via `unwrap` or the like.
     #[test]
     fn try_exists_propagates_the_provider_failure_and_exists_folds_it() {
         struct AlwaysFailingProvider;
@@ -1305,16 +1363,16 @@ mod tests {
         let result = fs.try_exists(Path::new("a.txt"));
         assert!(
             matches!(&result, Err(AppError::Io(e)) if e.raw_os_error() == Some(59)),
-            "try_exists は provider の失敗をそのまま伝えるべき: {result:?}"
+            "try_exists should pass the provider's failure on as it is: {result:?}"
         );
 
         assert!(
             !fs.exists(Path::new("a.txt")),
-            "exists は失敗を false に畳むべき"
+            "exists should fold a failure into false"
         );
     }
 
-    // ─── open_read_with_password（#2187）─────────────────────────────
+    // ─── open_read_with_password (#2187) ─────────────────────────────
 
     use crate::application::archive_password::ArchivePassword;
     use crate::domain::file_system::ArchivePasswordSource;
@@ -1322,11 +1380,13 @@ mod tests {
     use std::io::Read;
     use std::sync::Mutex;
 
-    /// 預かり所の鍵で読める／読めないを模す provider。鍵を見るのは `read_entry` だけ。
+    /// A provider that imitates being readable / unreadable with the custodian's key. Only
+    /// `read_entry` looks at the key.
     ///
-    /// 鍵ごとの答え: 無し → `Required`、`good` → 本文、`corrupt` → `ArchiveError`（RAR4 の誤鍵と
-    /// 同型、#2151）、`io` → `Io`（環境側の失敗）、その他 → `Incorrect`。`broken` を立てると
-    /// 鍵に関わらず `ArchiveError`（鍵の要らない壊れた書庫）。
+    /// The answer per key: none → `Required`, `good` → the body, `corrupt` → `ArchiveError` (the
+    /// same type as a wrong RAR4 key, #2151), `io` → `Io` (a failure on the environment's side),
+    /// anything else → `Incorrect`. When `broken` is set, `ArchiveError` regardless of the key (a
+    /// broken archive that needs no key).
     struct KeyedProvider {
         store: Arc<ArchivePassword>,
         calls: Mutex<usize>,
@@ -1385,7 +1445,8 @@ mod tests {
         }
     }
 
-    /// 尋ねられた `retry` の履歴を記録し、用意した答えを順に返す source。
+    /// A source that records the history of the `retry` it was asked with and returns the prepared
+    /// answers in order.
     struct ScriptedSource {
         answers: Mutex<VecDeque<Option<String>>>,
         asked: Mutex<Vec<bool>>,
@@ -1421,7 +1482,7 @@ mod tests {
         }
     }
 
-    /// **1 度だけ尋ね、通った鍵は預かりに残る。**
+    /// **Asks only once, and the key that passed remains stored.**
     #[test]
     fn open_read_with_password_asks_once_and_keeps_the_accepted_key() {
         let store = Arc::new(ArchivePassword::new());
@@ -1433,7 +1494,7 @@ mod tests {
 
         let mut buf = Vec::new();
         fs.open_read_with_password(Path::new("x.txt"), Some(&source))
-            .expect("読めるはず")
+            .expect("it should be readable")
             .read_to_end(&mut buf)
             .unwrap();
 
@@ -1451,7 +1512,8 @@ mod tests {
         );
     }
 
-    /// **誤鍵の後は `retry = true` で尋ね直し、成功すれば正しい鍵が残る。**
+    /// **After a wrong key it asks again with `retry = true`, and if that succeeds the correct key
+    /// remains.**
     #[test]
     fn open_read_with_password_reasks_with_retry_after_incorrect() {
         let store = Arc::new(ArchivePassword::new());
@@ -1463,7 +1525,7 @@ mod tests {
 
         let mut buf = Vec::new();
         fs.open_read_with_password(Path::new("x.txt"), Some(&source))
-            .expect("2 回目で読めるはず")
+            .expect("it should be readable the second time")
             .read_to_end(&mut buf)
             .unwrap();
 
@@ -1475,8 +1537,9 @@ mod tests {
         );
     }
 
-    /// **尋ね直しは 1 度だけ。** 3 回とも誤鍵なら `ArchivePasswordIncorrect` のまま終わり、
-    /// 尋ねた回数は 2 回（初回 + 尋ね直し 1 回）で打ち切る。預かりも残さない。
+    /// **Asking again happens only once.** If all 3 are wrong keys it ends with
+    /// `ArchivePasswordIncorrect`, and the number of asks is cut off at 2 (the first time + 1 ask
+    /// again). No stored key is left either.
     #[test]
     fn open_read_with_password_stops_after_one_reask() {
         let store = Arc::new(ArchivePassword::new());
@@ -1496,16 +1559,16 @@ mod tests {
         assert_eq!(
             source.asked.lock().unwrap().len(),
             2,
-            "尋ね直しは 1 度だけのはず"
+            "should ask again only once"
         );
         assert_eq!(
             store.password_for(&archive_path),
             None,
-            "預かりが残っている"
+            "a stored key remains"
         );
     }
 
-    /// **中断（`None`）は `ArchivePasswordRequired` で終わり、何も預からない。**
+    /// **An interruption (`None`) ends with `ArchivePasswordRequired` and stores nothing.**
     #[test]
     fn open_read_with_password_cancel_ends_with_required_and_keeps_nothing() {
         let store = Arc::new(ArchivePassword::new());
@@ -1526,8 +1589,8 @@ mod tests {
         assert!(source.accepted.lock().unwrap().is_empty());
     }
 
-    /// **鍵以外の失敗（環境側の `Io`）でも、通っていない鍵は捨てる。** 尋ね直しもしない
-    /// （鍵を変えても直らない）。
+    /// **Even for a failure other than the key (an `Io` on the environment's side), a key that has
+    /// not passed is discarded.** It does not ask again either (changing the key does not fix it).
     #[test]
     fn open_read_with_password_drops_tentative_key_on_non_password_failure() {
         let store = Arc::new(ArchivePassword::new());
@@ -1541,13 +1604,14 @@ mod tests {
             .open_read_with_password(Path::new("x.txt"), Some(&source))
             .map(|_| ());
         assert!(matches!(result, Err(AppError::Io(_))), "{result:?}");
-        assert_eq!(source.asked.lock().unwrap().len(), 1, "Io で尋ね直している");
+        assert_eq!(source.asked.lock().unwrap().len(), 1, "asked again on Io");
         assert_eq!(store.password_for(&archive_path), None);
     }
 
-    /// **鍵を渡していた周の `ArchiveError` は拒否と同じ**（RAR4 の誤鍵は `BadData` →
-    /// `ArchiveError` にしかならない、#2151）——1 度だけ `retry = true` で尋ね直し、通れば
-    /// 正しい鍵が残る。`ArchiveError` を即終了へ戻すと落ちる（セルフレビュー medium）。
+    /// **An `ArchiveError` in a round where a key was passed is the same as a rejection** (a wrong
+    /// RAR4 key gives only `BadData` → `ArchiveError`, #2151) — it asks again once with
+    /// `retry = true`, and if that passes the correct key remains. Fails if `ArchiveError` is
+    /// turned back into an immediate end (self-review medium).
     #[test]
     fn open_read_with_password_reasks_once_after_archive_error_with_a_key() {
         let store = Arc::new(ArchivePassword::new());
@@ -1559,7 +1623,7 @@ mod tests {
 
         let mut buf = Vec::new();
         fs.open_read_with_password(Path::new("x.txt"), Some(&source))
-            .expect("尋ね直した鍵で読めるはず")
+            .expect("it should be readable with the key asked again")
             .read_to_end(&mut buf)
             .unwrap();
 
@@ -1567,7 +1631,8 @@ mod tests {
         assert_eq!(*source.asked.lock().unwrap(), vec![false, true]);
         assert_eq!(store.password_for(&archive_path), Some("good".to_string()));
 
-        // 尋ね直した鍵でも同じなら破損として終える（上限は `Incorrect` と共通）。預かりも残さない。
+        // If the key asked again gives the same, it ends as corruption (the limit is shared with
+        // `Incorrect`). No stored key is left either.
         let store = Arc::new(ArchivePassword::new());
         let provider = Arc::new(KeyedProvider::new(store.clone()));
         let fs = ArchiveFileSystem::new(archive_path.clone(), provider)
@@ -1584,8 +1649,9 @@ mod tests {
         assert_eq!(store.password_for(&archive_path), None);
     }
 
-    /// **鍵が使われていない周の `ArchiveError` は本物の失敗**——尋ねずにそのまま返す。
-    /// `key_in_play` の条件を外すと落ちる（壊れた書庫のたびに鍵を尋ねる）。
+    /// **An `ArchiveError` in a round where no key was used is a genuine failure** — returned as
+    /// it is without asking. Fails if the `key_in_play` condition is removed (a key would be asked
+    /// for every broken archive).
     #[test]
     fn open_read_with_password_does_not_ask_for_archive_error_without_a_key() {
         let store = Arc::new(ArchivePassword::new());
@@ -1607,11 +1673,12 @@ mod tests {
         );
         assert!(
             source.asked.lock().unwrap().is_empty(),
-            "壊れた書庫で尋ねている"
+            "asked for a broken archive"
         );
     }
 
-    /// 実物の調達先（`JobArchivePassword`）を通す UI の代役。答えを順に返し、`retry` を記録する。
+    /// A stand-in for the UI that goes through the real source (`JobArchivePassword`). Returns the
+    /// answers in order and records `retry`.
     struct ScriptedUi {
         answers: Mutex<VecDeque<Option<String>>>,
         asked: Mutex<Vec<bool>>,
@@ -1646,12 +1713,14 @@ mod tests {
         }
     }
 
-    /// **他の入口が預けていた鍵が拒否されたら、最初から尋ね直しとして 2 回尋ねられる。**
+    /// **If a key that another entry point had stored is rejected, the user is asked twice, as
+    /// asking again from the start.**
     ///
-    /// 実物の `JobArchivePassword` は `retry = false` だと覚えている値をそのまま返すので、
-    /// 拒否された周を `retry = false` で尋ねると同じ鍵の無駄な 1 周が尋ね直しの枠を食い、
-    /// 利用者へは 1 回しか尋ねられない（セルフレビュー medium）。`key_in_play` を `retry` に
-    /// 渡さない実装（常に `false` から始める）では `asked` が `[true]` だけになって落ちる。
+    /// The real `JobArchivePassword` returns the remembered value as it is when `retry = false`,
+    /// so asking with `retry = false` in the rejected round makes a wasted round with the same key
+    /// eat the frame of asking again, and the user is asked only once (self-review medium). An
+    /// implementation that does not pass `key_in_play` to `retry` (always starting from `false`)
+    /// fails because `asked` becomes only `[true]`.
     #[test]
     fn open_read_with_password_reasks_twice_when_a_stored_key_is_rejected() {
         use crate::application::archive_password::JobArchivePassword;
@@ -1659,7 +1728,8 @@ mod tests {
 
         let store = Arc::new(ArchivePassword::new());
         let archive_path = PathBuf::from("a.zip");
-        // 別の入口（ナビゲーション・明示コマンド）が預けていた、このエントリには通らない鍵。
+        // A key that another entry point (navigation, an explicit command) had stored, which does
+        // not pass for this entry.
         store.set(
             &ArchiveIdentity::physical(archive_path.clone()),
             Some("stale".to_string()),
@@ -1672,7 +1742,7 @@ mod tests {
 
         let mut buf = Vec::new();
         fs.open_read_with_password(Path::new("x.txt"), Some(&source))
-            .expect("2 回目の入力で読めるはず")
+            .expect("it should be readable with the second input")
             .read_to_end(&mut buf)
             .unwrap();
 
@@ -1680,18 +1750,18 @@ mod tests {
         assert_eq!(
             *ui.asked.lock().unwrap(),
             vec![true, true],
-            "預かりが拒否された周は最初から尋ね直し（Retry 文言）で、利用者へ 2 回尋ねる"
+            "a round in which the stored key was rejected asks again from the start (Retry wording), asking the user twice"
         );
         assert_eq!(store.password_for(&archive_path), Some("good".to_string()));
     }
 
-    /// **`source` が無い、または預かり所が無い FS は尋ねない。**
+    /// **An FS with no `source`, or with no custodian, does not ask.**
     #[test]
     fn open_read_with_password_without_source_or_store_never_asks() {
         let store = Arc::new(ArchivePassword::new());
         let archive_path = PathBuf::from("a.zip");
 
-        // (a) store あり・source が None。
+        // (a) With a store, and source is None.
         let provider = Arc::new(KeyedProvider::new(store.clone()));
         let fs = ArchiveFileSystem::new(archive_path.clone(), provider).with_password_store(store);
         let result = fs
@@ -1702,7 +1772,7 @@ mod tests {
             "{result:?}"
         );
 
-        // (b) 預かり所を持たない FS（`ArchiveFileSystem::new`）・source あり。
+        // (b) An FS without a custodian (`ArchiveFileSystem::new`), with a source.
         let store2 = Arc::new(ArchivePassword::new());
         let provider2 = Arc::new(KeyedProvider::new(store2));
         let fs2 = ArchiveFileSystem::new(archive_path, provider2);
@@ -1716,11 +1786,12 @@ mod tests {
         );
         assert!(
             source.asked.lock().unwrap().is_empty(),
-            "預かり所の無い FS が尋ねている"
+            "an FS without a custodian asked"
         );
     }
 
-    /// **ネストした書庫は一時パスでなく書庫の同一性で鍵を預かる**（#1972 と同じ規律）。
+    /// **A nested archive stores its key by the archive's identity, not by the temporary path**
+    /// (the same discipline as #1972).
     #[test]
     fn open_read_with_password_keys_nested_archive_by_identity_not_temp_path() {
         use crate::domain::archive_identity::ArchiveIdentity;
@@ -1742,7 +1813,7 @@ mod tests {
         let source = ScriptedSource::new(vec![Some("good")]);
         let mut buf = Vec::new();
         fs.open_read_with_password(Path::new("x.txt"), Some(&source))
-            .expect("読めるはず")
+            .expect("it should be readable")
             .read_to_end(&mut buf)
             .unwrap();
         assert_eq!(buf, b"secret");
@@ -1750,12 +1821,12 @@ mod tests {
         assert_eq!(
             store.password_for_identity(&nested_identity),
             Some("good".to_string()),
-            "書庫の同一性へ鍵が預かられていない"
+            "the key was not stored under the archive's identity"
         );
         assert_eq!(
             store.password_for_identity(&ArchiveIdentity::physical(temp_path)),
             None,
-            "一時パスそのものへ鍵が固定されている"
+            "the key is pinned to the temporary path itself"
         );
     }
 }

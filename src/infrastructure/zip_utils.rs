@@ -2,15 +2,16 @@ use crate::infrastructure::code_page;
 use crate::infrastructure::dos_time;
 use std::time::SystemTime;
 
-/// `zip` クレートのエラーのうち、**鍵に関するものだけを型へ載せ替える**（#1397）。
+/// Of the errors of the `zip` crate, **moves only the key-related ones onto types** (#1397).
 ///
-/// 汎用の [`AppError::ArchiveError`] に混ぜてはいけない。呼び出し側はこの 2 つでしか尋ね
-/// 直さないので、鍵の誤りを汎用エラーへ落とすと、打ち間違いが「書庫が壊れています」になって
-/// 再入力の機会が消える。
+/// They must not be mixed into the generic [`AppError::ArchiveError`]. The callers ask again only
+/// for these two, so dropping a key error into the generic error turns a typo into "the archive is
+/// corrupt" and removes the chance of re-entry.
 ///
-/// **閲覧側（`ZipArchiveProvider`）と展開側（`local_filesystem::archive`）が共有する。**
-/// 片方だけに置くと、同じ書庫で「一覧は鍵を要求するのに展開は破損と言う」ようにずれる
-/// ——[`decode_entry_name`] を共有しているのと同じ理由（#1283）。
+/// **Shared by the browsing side (`ZipArchiveProvider`) and the extraction side
+/// (`local_filesystem::archive`).** Placing it on only one side makes them drift apart on the same
+/// archive: the listing asks for a key while the extraction says it is corrupt — the same reason
+/// [`decode_entry_name`] is shared (#1283).
 ///
 /// [`AppError::ArchiveError`]: crate::domain::error::AppError::ArchiveError
 pub fn password_error(
@@ -20,7 +21,7 @@ pub fn password_error(
     use crate::domain::error::AppError;
     use zip::result::ZipError;
 
-    // 載せるのはファイル名だけ（ダイアログ・トーストがどの書庫かを示せればよい）。
+    // Only the file name is carried (enough for the dialog or toast to say which archive).
     let name = archive_path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -34,50 +35,62 @@ pub fn password_error(
     }
 }
 
-/// 作成側（`write_zip`）が暗号化に使う鍵のバイト列——**この環境の ANSI コードページ**、
-/// 表せなければ UTF-8（#2178）。閲覧・展開側は [`password_candidates`] で同じ値も試す。
+/// The key bytes the creation side (`write_zip`) uses for encryption — **this environment's ANSI
+/// code page**, or UTF-8 when it cannot be represented (#2178). The browsing and extraction sides
+/// also try this same value through [`password_candidates`].
 ///
-/// ZIP の暗号化（ZipCrypto / AES）は鍵を**バイト列**として扱い、仕様は文字の符号化を定めて
-/// いない。何で符号化するかはツールごとで、Windows 上の実装は測った限りすべて ANSI
-/// コードページ（7-Zip 26.01 の読み側は `ZipHandler.cpp` で `CP_ACP`、Explorer の
-/// zipfldr、Windows 同梱の bsdtar は読み書きとも）、UTF-8 なのは Unix ロケールのツール
-/// （Info-ZIP、Linux の 7z）だけ。NextFiler が作る書庫を同じ機の 7-Zip / Explorer で開ける
-/// 側に揃える。
+/// ZIP encryption (ZipCrypto / AES) treats the key as **bytes**, and the specification does not
+/// define how characters are encoded. Each tool decides for itself; every implementation on
+/// Windows that was measured uses the ANSI code page (the read side of 7-Zip 26.01 uses `CP_ACP`
+/// in `ZipHandler.cpp`, as do Explorer's zipfldr and the bsdtar bundled with Windows, for both
+/// reading and writing), and only the tools of Unix locales (Info-ZIP, the 7z on Linux) use
+/// UTF-8. This aligns with the side that lets 7-Zip / Explorer on the same machine open the
+/// archives NextFiler creates.
 ///
-/// `code_page` が UTF-8（65001）なら両者は同じバイト列。ACP に表せない文字（絵文字など）を
-/// 含む鍵は best-fit で似た文字へ落とさず（黙って別の鍵になる）UTF-8 にする——NextFiler
-/// 自身と Unix のツールでは開ける。rar と違って `char*` の入口ではないので拒む必要は無い。
+/// When `code_page` is UTF-8 (65001) the two are the same bytes. A key that contains characters
+/// the ACP cannot represent (emoji and the like) is not degraded to similar characters by
+/// best-fit (it would silently become a different key) but encoded as UTF-8 — NextFiler itself
+/// and the Unix tools can open it. Unlike rar, this is not a `char*` entry point, so there is no
+/// need to reject it.
 pub fn password_bytes(password: &str, code_page: u32) -> Vec<u8> {
     code_page::encode(password, code_page).unwrap_or_else(|| password.as_bytes().to_vec())
 }
 
-/// この環境の ANSI コードページ（`GetACP`）。[`password_bytes`] と [`password_candidates`] の
-/// `ansi_code_page` に本番が渡す値（テストは番号を直接渡す）。
+/// This environment's ANSI code page (`GetACP`). The value that production passes as the
+/// `ansi_code_page` of [`password_bytes`] and [`password_candidates`] (tests pass the number
+/// directly).
 pub fn ansi_code_page() -> u32 {
     unsafe { windows::Win32::Globalization::GetACP() }
 }
 
-/// 閲覧・展開が試す鍵のバイト列の候補、試す順（#2178）。空にならず、重複しない。
+/// The candidates for the key bytes that browsing and extraction try, and the order to try them
+/// in (#2178). Never empty, and without duplicates.
 ///
-/// 順は **書庫のコードページ（`archive_code_page`）→ この環境の ANSI コードページ
-/// （`ansi_code_page`）→ UTF-8**。同じバイト列になるものと表せないものは落とす。
+/// The order is **the archive's code page (`archive_code_page`) → this environment's ANSI code
+/// page (`ansi_code_page`) → UTF-8**. Candidates that give the same bytes, and those that cannot
+/// be represented, are dropped.
 ///
-/// - 書庫のコードページは、UTF-8 フラグの無いエントリ名を復号するのと同じ値
-///   （`ArchiveEncoding::code_page_for`。設定 `zip_filename_encoding` は初回起動時の `GetACP`
-///   で、書庫ごとに上書きできる）。ZIP が符号化を定めていない 2 つ——フラグ無しの名前と鍵
-///   ——は作成側のツールが同じ環境で同じ符号化にするので、同じ値で読む。他国の書庫で名前の
-///   コードページを上書きすれば鍵もそれで試す。
-/// - ANSI コードページは、同じ機の他のツール（7-Zip / Explorer / bsdtar）と [`password_bytes`]
-///   で作った書庫の側。設定が既定のままなら書庫のコードページと一致して 1 つに畳まれる。
-/// - UTF-8 は Unix ロケールのツールの側。
+/// - The archive's code page is the same value that decodes the entry names without the UTF-8
+///   flag (`ArchiveEncoding::code_page_for`; the setting `zip_filename_encoding` is the `GetACP`
+///   of the first launch and can be overridden per archive). The two things ZIP leaves
+///   unspecified in its encoding — names without the flag, and keys — are encoded the same way
+///   by the creating tool in the same environment, so they are read with the same value. If the
+///   name code page is overridden for a foreign archive, the key is tried with it too.
+/// - The ANSI code page is for archives made by the other tools on the same machine (7-Zip /
+///   Explorer / bsdtar) and by [`password_bytes`]. With the setting left at its default it equals
+///   the archive's code page and the two are folded into one.
+/// - UTF-8 is for the tools of Unix locales.
 ///
-/// 候補を順に試す側は、**検証値をたまたま通った誤候補**に気を付ける。`by_index_decrypt` が
-/// 構築時に見るのは AES で 2 バイト・ZipCrypto で 1 バイトのパスワード検証値だけなので、
-/// 誤った候補をそれぞれ 1/65536・1/256 で受理し、末尾（CRC / 認証コード）で初めて落ちる。
-/// その失敗を「鍵は認証済みなので破損」（#1397）で終えると、次の候補なら開けた書庫を
-/// 「書庫が壊れています」にする。**末尾で落ちた候補の次にまだ候補があればそれも試し**、
-/// 全候補が検証値で落ちたときだけ「パスワードが違います」、検証値を通った候補が末尾で
-/// 落ちて他に無いときだけ破損とする。
+/// The side that tries the candidates in turn must watch for **a wrong candidate that happens to
+/// pass the verification value**. All that `by_index_decrypt` checks at construction is the
+/// password verification value (2 bytes for AES, 1 byte for ZipCrypto), so it accepts a wrong
+/// candidate with probability 1/65536 and 1/256 respectively, and the candidate fails only at
+/// the end (CRC / authentication code). Ending that failure as "the key was authenticated, so the
+/// archive is corrupt" (#1397) reports an archive that the next candidate could have opened as
+/// "the archive is corrupt". **If a candidate fails at the end and another candidate remains, try
+/// that one too**; report "Incorrect password" only when every candidate fails at the
+/// verification value, and report corruption only when a candidate that passed the verification
+/// value fails at the end and no other remains.
 pub fn password_candidates(
     password: &str,
     archive_code_page: u32,
@@ -98,41 +111,43 @@ pub fn password_candidates(
     candidates
 }
 
-/// ZIPのエントリ名からMacOS固有のメタデータ（__MACOSX/等）かどうかを判定する
+/// Decides from a ZIP entry name whether it is macOS-specific metadata (`__MACOSX/` and the like).
 pub fn is_macosx_metadata(name: &str) -> bool {
     name.starts_with("__MACOSX/") || name == "__MACOSX"
 }
 
-/// パスの区切り文字をスラッシュに正規化する
+/// Normalizes the path separators to slashes.
 pub fn normalize_path(path: &str) -> String {
     path.replace('\\', "/")
 }
 
-/// ZIP の汎用ビットフラグのうち、ファイル名が UTF-8 であることを示すビット 11 (0x0800)。
+/// Of the ZIP general purpose bit flags, bit 11 (0x0800), which indicates that the file name is
+/// UTF-8.
 pub const ZIP_UTF8_FLAG: u16 = 0x0800;
 
-/// `ZipFile::flags().as_u16()` の値から UTF-8 フラグが立っているかを返す。
+/// Returns whether the UTF-8 flag is set in the value of `ZipFile::flags().as_u16()`.
 ///
-/// zip 9 は Unicode Path 拡張 (0x7075) を採用したときにもこのビットを立てるので、
-/// zip 8 までの「名前が UTF-8 として解釈された」と同値になる。
+/// zip 9 also sets this bit when it adopts the Unicode Path extension (0x7075), so it is
+/// equivalent to "the name was interpreted as UTF-8" of zip 8 and earlier.
 pub fn has_utf8_flag(flags: u16) -> bool {
     flags & ZIP_UTF8_FLAG != 0
 }
 
-/// ZIP エントリ名を文字列にデコードする。
+/// Decodes a ZIP entry name into a string.
 ///
-/// ZIP 仕様ではファイル名のエンコーディングは **汎用ビットフラグ 11 (UTF-8 フラグ)** で
-/// 決定される。ところが zip 9 の `ZipFile::name()` はこのフラグを見ず、「まず UTF-8 として
-/// 読み、ダメなら CP437」で復号する (zip 8 まではフラグ ON → UTF-8、OFF → CP437 だった)。
-/// そのため `name()` の結果と `name_raw()` の一致でフラグを推定してはならない。フラグ OFF でも
-/// 偶発的に妥当な UTF-8 になる生バイト列が一致してしまい、設定コードページが無視される。
-/// 呼び出し元は `name_raw()` と、`flags().as_u16()` を [`has_utf8_flag`] に通した bool を渡す。
+/// In the ZIP specification the encoding of the file name is decided by **general purpose bit
+/// flag 11 (the UTF-8 flag)**. But `ZipFile::name()` of zip 9 does not look at this flag; it
+/// decodes by "read as UTF-8 first, CP437 if that fails" (up to zip 8 it was flag ON → UTF-8,
+/// OFF → CP437). So the flag must not be inferred from whether the result of `name()` matches
+/// `name_raw()`: even with the flag OFF, raw bytes that happen to be valid UTF-8 match, and the
+/// configured code page is ignored. The caller passes `name_raw()` and the bool obtained by
+/// passing `flags().as_u16()` through [`has_utf8_flag`].
 ///
-/// 規則: 「`utf8_flag` ON かつ raw が UTF-8 として妥当」または「raw が ASCII のみ」なら
-/// raw をそのまま文字列化する。それ以外 (フラグ OFF、またはフラグ ON でも不正な UTF-8) は
-/// 設定コードページで raw を再復号する。
+/// The rule: if "`utf8_flag` is ON and raw is valid UTF-8" or "raw is ASCII only", raw is turned
+/// into a string as it is. Otherwise (flag OFF, or flag ON but invalid UTF-8) raw is decoded again
+/// with the configured code page.
 ///
-/// 例: CP437 の `b"\xC2\xA9.txt"` は「┬⌐.txt」だが、UTF-8 として読むと「©.txt」になる。
+/// Example: `b"\xC2\xA9.txt"` in CP437 is `┬⌐.txt`, but read as UTF-8 it is `©.txt`.
 pub fn decode_entry_name(raw: &[u8], utf8_flag: bool, code_page: u32) -> String {
     if raw.is_ascii() {
         return String::from_utf8_lossy(raw).into_owned();
@@ -143,24 +158,26 @@ pub fn decode_entry_name(raw: &[u8], utf8_flag: bool, code_page: u32) -> String 
     code_page::decode(raw, code_page)
 }
 
-/// ZIP のエントリ名がディレクトリを表すか（末尾が `/` または `\`）。
+/// Whether a ZIP entry name denotes a directory (it ends with `/` or `\`).
 ///
-/// 判定規則は `zip` クレートと同じだが、**渡す名前が違う**。`ZipFile::is_dir()` はクレートが
-/// 復号した名前（UTF-8 フラグ無しなら CP437）を見るため、CP932 の「表」(`0x95 0x5C`) のように
-/// **第 2 バイトが 0x5C の文字**で終わる名前が `\` 終わりに見え、ファイルをディレクトリと
-/// 誤判定する。[`decode_entry_name`] を通した名前をここへ渡せば起きない。
+/// The rule is the same as in the `zip` crate, but **the name passed in is different**.
+/// `ZipFile::is_dir()` looks at the name the crate decoded (CP437 without the UTF-8 flag), so a
+/// name that ends with a **character whose second byte is 0x5C**, such as `表` (`0x95 0x5C`) in
+/// CP932, looks as if it ends with `\` and a file is misjudged to be a directory. Passing a name
+/// that went through [`decode_entry_name`] here avoids it.
 ///
-/// 閲覧側（`ZipArchiveProvider`）と展開側（`local_filesystem::archive`）が同じ判定を使うための
-/// 共有点。片方だけ復号後の名前で判定すると、同じエントリを一覧はディレクトリ・展開はファイルと
-/// 扱う食い違いになる（#1283）。
+/// This is the shared point that lets the browsing side (`ZipArchiveProvider`) and the extraction
+/// side (`local_filesystem::archive`) use the same judgment. If only one side judges by the
+/// decoded name, the two disagree: the listing treats the same entry as a directory and the
+/// extraction as a file (#1283).
 pub fn is_dir_entry_name(name: &str) -> bool {
     name.ends_with('/') || name.ends_with('\\')
 }
 
-/// zip::DateTime を SystemTime に変換する
+/// Converts a zip::DateTime to a SystemTime.
 ///
-/// ZIP のローカルヘッダー/セントラルディレクトリが持つ日時は MS-DOS 形式で、
-/// タイムゾーン情報を持たない現地時刻なので現地時刻として解釈する（#1154）。
+/// The date and time held by the ZIP local header / central directory are in MS-DOS format, a
+/// local time without time zone information, so they are interpreted as local time (#1154).
 pub fn zip_datetime_to_system_time(dt: zip::DateTime) -> Option<SystemTime> {
     dos_time::dos_ymd_hms_to_system_time(
         dt.year() as i32,
@@ -179,10 +196,11 @@ mod tests {
     use chrono::{Datelike, Timelike};
     use zip::DateTime;
 
-    /// ZIP の MS-DOS 日時は現地時刻として解釈される（#1154）。
+    /// The MS-DOS date and time of ZIP are interpreted as local time (#1154).
     ///
-    /// CI は単一タイムゾーンでしか回らないため「UTC で何時か」ではなく
-    /// 「入力の壁時計 == 表示側と同じ `DateTime<Local>` の壁時計」で検証する。
+    /// CI runs in a single time zone only, so this verifies not "what time it is in UTC" but
+    /// "the wall clock of the input == the wall clock of the same `DateTime<Local>` that the
+    /// display side uses".
     #[test]
     fn test_zip_datetime_conversion() {
         // 2024-01-01 12:00:00
@@ -198,24 +216,26 @@ mod tests {
         assert_eq!(datetime.second(), 0);
     }
 
-    // ── 鍵の符号化（#2178）────────────────────────────────────────────────
+    // ── Key encoding (#2178) ────────────────────────────────────────────────
 
-    /// CP932 の `秘密`（Windows のツールが渡すバイト列）。
+    /// `秘密` in CP932 (the bytes a Windows tool passes).
     const SJIS_HIMITSU: &[u8] = b"\x94\xe9\x96\xa7";
 
-    /// 非 ASCII の鍵は書庫のコードページ → ANSI コードページ → UTF-8 の順。
+    /// A non-ASCII key goes in the order archive code page → ANSI code page → UTF-8.
     ///
-    /// UTF-8 だけ（元の実装）だと bsdtar・旧 7-Zip が作った書庫が開けず、ACP だけだと
-    /// Unix のツールが作った書庫が開けない。書庫のコードページが先なのは、名前と同じ値で
-    /// 利用者が上書きできる側だから。
+    /// With UTF-8 alone (the original implementation) the archives made by bsdtar and old 7-Zip
+    /// cannot be opened, and with the ACP alone the archives made by Unix tools cannot be opened.
+    /// The archive's code page comes first because it is the side the user can override, with the
+    /// same value as for names.
     #[test]
     fn password_candidates_try_the_archive_code_page_then_ansi_then_utf8() {
-        // 設定が既定（ACP と同じ）のとき: 2 つに畳まれる。
+        // When the setting is the default (same as the ACP): folded into two.
         assert_eq!(
             password_candidates("秘密", 932, 932),
             vec![SJIS_HIMITSU.to_vec(), "秘密".as_bytes().to_vec()]
         );
-        // 書庫の上書きが ACP と違うとき（GBK の書庫を日本語 Windows で）: 3 つ、上書きが先。
+        // When the archive's override differs from the ACP (a GBK archive on Japanese Windows):
+        // three, the override first.
         assert_eq!(
             password_candidates("秘密", 936, 932),
             vec![
@@ -227,8 +247,9 @@ mod tests {
         assert_eq!(password_bytes("秘密", 932), SJIS_HIMITSU);
     }
 
-    /// ASCII の鍵と UTF-8 の環境では全部が同じバイト列なので候補は 1 つ——同じ鍵を 2 度
-    /// 試すと、誤鍵の「違います」が 2 倍の時間になるだけで何も得ない。
+    /// With an ASCII key and a UTF-8 environment all the candidates are the same bytes, so there is
+    /// one candidate — trying the same key twice only doubles the time it takes to say
+    /// "Incorrect password" for a wrong key and gains nothing.
     #[test]
     fn ascii_and_utf8_code_pages_yield_a_single_candidate() {
         assert_eq!(
@@ -241,9 +262,10 @@ mod tests {
         );
     }
 
-    /// コードページに表せない文字を含む鍵はそのコードページを飛ばす——best-fit で似た文字へ
-    /// 落とした別の鍵を候補に混ぜない（`code_page::encode` が `None` を返す側）。
-    /// 全部で表せなければ UTF-8 だけで、作成側も同じ 1 つ。
+    /// A key that contains characters a code page cannot represent skips that code page — a
+    /// different key degraded to similar characters by best-fit is not mixed into the candidates
+    /// (the side where `code_page::encode` returns `None`). If none can represent it, UTF-8 alone
+    /// remains, and the creation side uses the same single one.
     #[test]
     fn a_key_the_code_page_cannot_carry_falls_back_to_utf8() {
         let key = "pass\u{1F511}word";
@@ -252,7 +274,7 @@ mod tests {
             vec![key.as_bytes().to_vec()]
         );
         assert_eq!(password_bytes(key, 932), key.as_bytes());
-        // 1252 には無く 932 にはある文字: 1252 を飛ばして 932 と UTF-8。
+        // Characters absent from 1252 but present in 932: skip 1252, leaving 932 and UTF-8.
         assert_eq!(
             password_candidates("秘密", 1252, 932),
             vec![SJIS_HIMITSU.to_vec(), "秘密".as_bytes().to_vec()]
@@ -267,15 +289,16 @@ mod tests {
         assert!(!is_macosx_metadata("folder/__MACOSX"));
     }
 
-    /// ディレクトリ判定は名前の末尾だけを見る。CP932 の「表」(0x95 0x5C) を CP437 として
-    /// 復号した `ò\` は「ディレクトリ」に見えるが、正しく復号した `表` はファイルになる
-    /// ——この差が閲覧側と展開側の分類を揃えるための要（#1283 / PR#1284 レビュー P2）。
+    /// The directory judgment looks only at the end of the name. `ò\`, which is `表` (0x95 0x5C)
+    /// of CP932 decoded as CP437, looks like a "directory", but a correctly decoded `表` is a
+    /// file — this difference is the key to aligning the classification of the browsing and
+    /// extraction sides (#1283 / PR#1284 review P2).
     #[test]
     fn test_is_dir_entry_name() {
         assert!(is_dir_entry_name("dir/"));
         assert!(
             is_dir_entry_name("dir\\"),
-            "`\\` 終わりも zip クレートと同じく扱う"
+            "a name ending with `\\` is treated as in the zip crate"
         );
         assert!(!is_dir_entry_name("file.txt"));
         assert!(!is_dir_entry_name(""));
@@ -283,11 +306,11 @@ mod tests {
         let raw: &[u8] = b"\x95\x5c";
         assert!(
             is_dir_entry_name(&decode_entry_name(raw, false, CP437)),
-            "CP437 復号ではディレクトリに見える"
+            "it looks like a directory when decoded as CP437"
         );
         assert!(
             !is_dir_entry_name(&decode_entry_name(raw, false, CP932)),
-            "CP932 で復号すれば `表` というファイル"
+            "decoded as CP932 it is a file named `表`"
         );
     }
 
@@ -300,9 +323,9 @@ mod tests {
         );
     }
 
-    /// CP932 (Windows コードページ番号)
+    /// CP932 (Windows code page number)
     const CP932: u32 = 932;
-    /// CP437 (Windows コードページ番号)
+    /// CP437 (Windows code page number)
     const CP437: u32 = 437;
 
     #[test]
@@ -317,7 +340,7 @@ mod tests {
 
     #[test]
     fn test_decode_entry_name_utf8_flag_on_japanese() {
-        // UTF-8 フラグ ON かつ妥当な UTF-8: code_page に関わらずそのまま
+        // UTF-8 flag ON and valid UTF-8: kept as is regardless of code_page
         let raw: &[u8] = "日本語.txt".as_bytes();
         assert_eq!(decode_entry_name(raw, true, CP437), "日本語.txt");
         assert_eq!(decode_entry_name(raw, true, CP932), "日本語.txt");
@@ -325,7 +348,7 @@ mod tests {
 
     #[test]
     fn test_decode_entry_name_cp932_japanese_with_flag_off() {
-        // 日(0x93 0xFA) 本(0x96 0x7B) 語(0x8C 0xEA) .txt
+        // `日`(0x93 0xFA) `本`(0x96 0x7B) `語`(0x8C 0xEA) .txt
         let raw: &[u8] = b"\x93\xfa\x96\x7b\x8c\xea.txt";
         assert_eq!(decode_entry_name(raw, false, CP932), "日本語.txt");
     }
@@ -339,17 +362,18 @@ mod tests {
 
     #[test]
     fn test_decode_entry_name_valid_utf8_bytes_with_flag_off_uses_code_page() {
-        // 重要: バイト列が偶発的に有効な UTF-8 でも、UTF-8 フラグ OFF なら設定コードページを優先する。
-        // \xC2\xA9.txt は UTF-8 として「©.txt」だが、CP437 設定なら「┬⌐.txt」。
+        // Important: even if the bytes happen to be valid UTF-8, with the UTF-8 flag OFF the
+        // configured code page takes priority.
+        // \xC2\xA9.txt is `©.txt` as UTF-8, but `┬⌐.txt` with the CP437 setting.
         let raw: &[u8] = b"\xc2\xa9.txt";
         assert!(
             std::str::from_utf8(raw).is_ok(),
-            "前提: raw は偶発的に有効な UTF-8"
+            "precondition: raw happens to be valid UTF-8"
         );
         assert_eq!(
             decode_entry_name(raw, false, CP437),
             "┬⌐.txt",
-            "UTF-8 フラグ OFF のときは raw が UTF-8 妥当でも code_page を使うべき"
+            "with the UTF-8 flag OFF, code_page should be used even if raw is valid UTF-8"
         );
     }
 
@@ -358,7 +382,7 @@ mod tests {
         let raw: &[u8] = b"\x93\xfa\x96\x7b.txt";
         #[allow(invalid_from_utf8)]
         let invalid = std::str::from_utf8(raw).is_err();
-        assert!(invalid, "前提: 不正な UTF-8");
+        assert!(invalid, "precondition: invalid UTF-8");
         assert_eq!(decode_entry_name(raw, true, CP932), "日本.txt");
     }
 

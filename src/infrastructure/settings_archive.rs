@@ -1,48 +1,54 @@
-//! 設定一式の書き出し / 読み込み（#1504）。
+//! Export / import of the whole set of settings (#1504).
 //!
-//! 対象は `app_paths::data_dir()`（exe の隣）に置かれる [`ARCHIVED_FILES`] のファイル群。
-//! キーバインドは `config.toml` の `[keybindings]` なので、別ファイルとしては現れない。
+//! The target is the group of files [`ARCHIVED_FILES`] placed in `app_paths::data_dir()` (next to
+//! the exe). Key bindings are the `[keybindings]` of `config.toml`, so they do not appear as a
+//! separate file.
 //!
-//! # なぜ `%APPDATA%\nextfiler\` を入れないか
+//! # Why `%APPDATA%\nextfiler\` is not included
 //!
-//! 認証情報（`*.dat`）は DPAPI でユーザー / マシンに紐づいて暗号化されており、**他のマシンでは
-//! 復号できない**——入れても復元できないものが入るだけになる。`known_hosts.json` と
-//! `*_trusted_certs.json` は「この鍵 / この証明書を信頼すると決めた」という判断そのもので、
-//! 別マシンへ黙って運ぶ性質のものではない。接続プロファイル（`connections/*.json`）は平文だが、
-//! 上の 2 つと同じディレクトリの話なので、範囲を広げるかどうかは別途決める。
+//! Credentials (`*.dat`) are encrypted with DPAPI bound to the user / machine and **cannot be
+//! decrypted on another machine** — including them would only put in things that cannot be
+//! restored. `known_hosts.json` and `*_trusted_certs.json` are themselves the decision "I decided
+//! to trust this key / this certificate", which is not something to carry silently to another
+//! machine. The connection profiles (`connections/*.json`) are plain text, but they are a matter
+//! of the same directory as the two above, so whether to widen the scope is decided separately.
 //!
-//! # アーカイブの形
+//! # The shape of the archive
 //!
-//! zip で、中身は**フラット**（ディレクトリを作らない）。
+//! It is a zip whose contents are **flat** (no directories are created).
 //!
 //! ```text
-//! nextfiler-settings.toml   ← マニフェスト（形式バージョン・書き出し元・収録ファイル）
+//! nextfiler-settings.toml   ← manifest (format version, exported by, included files)
 //! config.toml
-//! tags.toml                 ← 無い環境では入らない
-//! tab_sets.toml             ← 無い環境では入らない
+//! tags.toml                 ← not included in an environment that lacks it
+//! tab_sets.toml             ← not included in an environment that lacks it
 //! ```
 //!
-//! マニフェストが無い zip は受け付けない。「設定アーカイブのつもりで選んだ zip」だけを
-//! 読み込む——`config.toml` を含むだけの無関係な zip を黙って展開すると、利用者が意図しない
-//! ファイルで設定を潰す。収録ファイル名は [`ARCHIVED_FILES`] との**完全一致**しか通さないので、
-//! `../` を含むエントリやディレクトリ付きのエントリはここで落ちる（zip-slip）。
+//! A zip without the manifest is not accepted. Only "a zip that was chosen as a settings
+//! archive" is imported — silently extracting an unrelated zip that merely contains `config.toml`
+//! would overwrite the settings with files the user did not intend. The included file names pass
+//! only on an **exact match** with [`ARCHIVED_FILES`], so entries containing `../` and entries
+//! with directories are rejected here (zip-slip).
 //!
-//! # 読み込みの順序
+//! # The order of import
 //!
-//! 1. zip を検査し、収録内容を**すべてメモリへ**読み出す（対象は数十 KB 規模）。読み口は
-//!    書庫の閲覧・展開と同じ [`ArchiveSource`]（#2121）——読み込み元は利用者が選ぶ任意の
-//!    パスで NAS 上でもありえ、瞬断は開き直して再開し、再開し切れなければ「zip が壊れている」
-//!    ではなく I/O の失敗として返す。
-//! 2. 置き換える対象を 1 世代だけ [`PREIMPORT_SUFFIX`] へ退避する。
-//! 3. 一時ファイルへ書き切ってから置き換える。
+//! 1. Inspect the zip and read the included contents **entirely into memory** (the target is on
+//!    the order of tens of KB). The reader is the same [`ArchiveSource`] as for browsing and
+//!    extracting archives (#2121) — the import source is any path the user chooses and may be on a
+//!    NAS; a momentary drop reopens and resumes, and when it cannot resume it is returned as an
+//!    I/O failure rather than "the zip is broken".
+//! 2. Set the targets to be replaced aside, one generation only, to [`PREIMPORT_SUFFIX`].
+//! 3. Write fully to a temporary file and then replace.
 //!
-//! 2 が失敗したら**何も書かずに中断する**。読み込みは利用者が「今の設定を捨てて別のものに
-//! する」と決めて始める操作なので、退避が取れないなら始めない方が安全側になる
-//! （`ConfigRepository` の `.bak` が「save を止めない」のとは逆の判断——あちらは原本が
-//! ディスクに残る通常の保存で、こちらは原本を消す操作そのもの）。
+//! If 2 fails, **abort without writing anything**. Import is an operation the user starts after
+//! deciding to "discard the current settings and use something else", so if the set-aside cannot
+//! be made, not starting is the safe side (the opposite judgment from the `.bak` of
+//! `ConfigRepository`, which "does not stop save" — that is an ordinary save where the original
+//! stays on disk, whereas this is an operation that deletes the original itself).
 //!
-//! 3 の途中で落ちた場合は**自動でロールバックしない**。復旧材料は退避した
-//! `<名前>.preimport` で、これはプロジェクトの他のファイル操作（#543 / #544）と同じ方針。
+//! If it fails partway through 3, **there is no automatic rollback**. The material for recovery
+//! is the set-aside `<name>.preimport`, which is the same policy as the project's other file
+//! operations (#543 / #544).
 
 use std::fs;
 use std::io::{Read, Write};
@@ -54,35 +60,40 @@ use crate::infrastructure::local_filesystem::archive_source::{
     ArchiveSource, SourceFailure, SourceOpener, failure_or,
 };
 
-/// アーカイブに載せるファイル名。`app_paths::data_dir()` 直下の名前で、順序はこの並び。
+/// The file names to put in the archive. They are names directly under `app_paths::data_dir()`,
+/// and the order is this order.
 ///
-/// **展開時に受理するエントリ名の集合でもある。** 対象を増やすときはここだけを触る。
+/// **This is also the set of entry names accepted at extraction.** When adding a target, touch
+/// only this.
 pub const ARCHIVED_FILES: &[&str] = &["config.toml", "tags.toml", "tab_sets.toml"];
 
-/// マニフェストのエントリ名。[`ARCHIVED_FILES`] と衝突しない名前にする。
+/// The entry name of the manifest. Use a name that does not collide with [`ARCHIVED_FILES`].
 pub const MANIFEST_NAME: &str = "nextfiler-settings.toml";
 
-/// アーカイブ形式のバージョン。**構造を変えたら上げる。**
+/// The version of the archive format. **Raise it when the structure changes.**
 ///
-/// 読み込み側はこれより大きい値を拒否する（未来の形式を古いアプリが部分的に解釈すると、
-/// 解釈できなかった部分が黙って落ちる）。小さい値は受け付ける——収録ファイルの中身は
-/// `config.toml` 自身のスキーマ移行（`config_migration`）が面倒を見る。
+/// The import side rejects a value larger than this (if an old app partially interpreted a future
+/// format, the parts it could not interpret would silently drop). A smaller value is accepted —
+/// the contents of the included files are taken care of by the schema migration of `config.toml`
+/// itself (`config_migration`).
 pub const FORMAT_VERSION: u32 = 1;
 
-/// 読み込み前の退避先に付けるサフィックス。`config.toml` → `config.toml.preimport`。
+/// The suffix attached to the set-aside destination before import. `config.toml` →
+/// `config.toml.preimport`.
 ///
-/// `.bak`（#1446）とは別にする。あちらは「起動前の内容」を 1 世代持つもので、読み込みで
-/// 消費すると、設定が既定へ落ちた起動を救うための世代が無くなる。
+/// Keep it separate from `.bak` (#1446). That one holds one generation of "the contents before
+/// startup", and if import consumed it, the generation for rescuing a startup where the settings
+/// fell back to the defaults would be gone.
 pub const PREIMPORT_SUFFIX: &str = ".preimport";
 
-/// 1 エントリの上限（16 MiB）。設定ファイルとして現実的な大きさを大きく超えるものは、
-/// 展開してメモリへ載せる前に落とす。
+/// The upper limit of one entry (16 MiB). Anything that greatly exceeds a realistic size for a
+/// settings file is dropped before it is extracted and loaded into memory.
 const MAX_ENTRY_SIZE: u64 = 16 * 1024 * 1024;
 
-/// 書き出し / 読み込みの失敗。
+/// Failures of export / import.
 ///
-/// 利用者へ出す文言は presentation 側がバリアントごとに i18n で組む。ここでは
-/// ログに残せる説明だけを持つ。
+/// The wording shown to the user is built by the presentation side per variant with i18n. Here
+/// only the description that can be left in the log is held.
 #[derive(Debug, thiserror::Error)]
 pub enum SettingsArchiveError {
     #[error("I/O error on {path}: {source}")]
@@ -93,31 +104,32 @@ pub enum SettingsArchiveError {
     },
     #[error("zip error: {0}")]
     Zip(String),
-    /// 書き出す設定ファイルが 1 つも無い。
+    /// There is not a single settings file to export.
     #[error("no settings files found in {0}")]
     NothingToExport(PathBuf),
-    /// 書き出し先が保全対象の設定ファイルそのもの。**原本には触れていない。**
+    /// The export destination is itself a settings file to be protected. **The original has not
+    /// been touched.**
     #[error("refusing to export onto a settings file: {0}")]
     DestinationIsSettingsFile(PathBuf),
-    /// アーカイブに入っている設定ファイルを、実際の読み手が読めない。
+    /// The actual reader cannot read a settings file contained in the archive.
     #[error("{name} in the archive cannot be read by this build")]
     UnreadableContent { name: String },
-    /// マニフェストが無い＝NextFiler の設定アーカイブではない。
+    /// No manifest = it is not a NextFiler settings archive.
     #[error("not a NextFiler settings archive: {MANIFEST_NAME} is missing")]
     NotSettingsArchive,
-    /// マニフェストが壊れている / 収録ファイルの一覧が実体と食い違う。
+    /// The manifest is broken / the list of included files disagrees with the real entries.
     #[error("broken manifest: {0}")]
     BrokenManifest(String),
-    /// この版が読めない形式バージョン。
+    /// A format version this build cannot read.
     #[error("unsupported format version {found} (this build supports up to {supported})")]
     UnsupportedFormat { found: u32, supported: u32 },
-    /// 想定していないエントリが入っている（`../` 付き・ディレクトリ・無関係なファイル）。
+    /// An unexpected entry is included (with `../`, a directory, or an unrelated file).
     #[error("unexpected entry in archive: {0}")]
     UnexpectedEntry(String),
-    /// エントリが大きすぎる。
+    /// The entry is too large.
     #[error("entry {name} is too large ({size} bytes)")]
     EntryTooLarge { name: String, size: u64 },
-    /// 退避が取れなかった。**原本には触れていない。**
+    /// The set-aside could not be made. **The original has not been touched.**
     #[error("failed to preserve {path} before import: {source}")]
     BackupFailed {
         path: PathBuf,
@@ -139,10 +151,12 @@ fn zip_err(e: impl std::fmt::Display) -> SettingsArchiveError {
     SettingsArchiveError::Zip(e.to_string())
 }
 
-/// `zip` の失敗を、**読み口の記録を先に見てから** [`zip_err`] へ落とす
-/// （`zip_provider::open_archive_with` と同じ規則。#2121）。読み口が再開を使い切ると `zip` は
-/// その I/O 失敗を `ZipError::Io` に包んで返し、文字列に潰すと NAS の瞬断が「設定アーカイブ
-/// として読めない（選び直す）」に化ける。記録があれば出所は環境側なので [`SettingsArchiveError::Io`]。
+/// Drops a failure of `zip` into [`zip_err`] **after looking at the reader's record first** (the
+/// same rule as `zip_provider::open_archive_with`; #2121). When the reader uses up its
+/// resumptions, `zip` wraps that I/O failure in `ZipError::Io` and returns it, and collapsing it
+/// into a string turns a momentary NAS drop into "cannot be read as a settings archive (choose
+/// again)". If there is a record, the source is on the environment's side, so it is
+/// [`SettingsArchiveError::Io`].
 fn zip_or_io(
     archive_path: &Path,
     failure: &SourceFailure,
@@ -151,50 +165,53 @@ fn zip_or_io(
     failure_or(failure, e, |io| io_err(archive_path, io), zip_err)
 }
 
-/// マニフェストの中身。
+/// The contents of the manifest.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Manifest {
-    /// アーカイブ形式のバージョン（[`FORMAT_VERSION`]）。
+    /// The version of the archive format ([`FORMAT_VERSION`]).
     pub format_version: u32,
-    /// 書き出したアプリのバージョン。読み込み側は表示にしか使わない。
+    /// The version of the app that exported. The import side uses it only for display.
     pub app_version: String,
-    /// 書き出した日時（呼び出し側が渡した文字列をそのまま持つ）。
+    /// The date and time of export (holds the string the caller passed as it is).
     pub exported_at: String,
-    /// 収録した設定ファイル名。実体のエントリと一致していなければ読み込みを拒否する。
+    /// The included settings file names. If they do not match the real entries, import is
+    /// rejected.
     pub files: Vec<String>,
 }
 
-/// 書き出しの結果。
+/// The result of an export.
 #[derive(Debug, Clone)]
 pub struct ExportSummary {
-    /// 実際にアーカイブへ入れたファイル名。
+    /// The file names actually put into the archive.
     pub files: Vec<String>,
 }
 
-/// 読み込みの結果。
+/// The result of an import.
 #[derive(Debug, Clone)]
 pub struct ImportSummary {
-    /// 実際に置き換えたファイル名。
+    /// The file names actually replaced.
     pub files: Vec<String>,
 }
 
-/// `data_dir` 直下の設定ファイルを `archive_path` へ書き出す。
+/// Exports the settings files directly under `data_dir` to `archive_path`.
 ///
-/// 実在するものだけを入れる（`tags.toml` はタグを 1 つも付けていない環境には無い）。
-/// 1 つも無ければ [`SettingsArchiveError::NothingToExport`] で、空のアーカイブは作らない。
+/// Only those that exist are included (`tags.toml` does not exist in an environment where no tag
+/// has been attached). If there is none, [`SettingsArchiveError::NothingToExport`] is returned and
+/// an empty archive is not created.
 ///
-/// `app_version` / `exported_at` を引数で受けるのは、この関数を時計とビルド情報から
-/// 切り離してテストできるようにするため。
+/// `app_version` / `exported_at` are taken as arguments so that this function can be tested
+/// detached from the clock and the build information.
 pub fn export(
     data_dir: &Path,
     archive_path: &Path,
     app_version: &str,
     exported_at: &str,
 ) -> Result<ExportSummary> {
-    // **書き出し先が保全対象そのものだったら、読む前に断る。** 出力は `File::create` で
-    // 始まる＝宛先を truncate するので、`data_dir/config.toml` を選ばれると
-    // 「設定を控える操作」が現用の設定を zip で潰す。保存ダイアログのフィルターと
-    // `SetDefaultExtension` は、利用者が明示的に別の名前を打つことまでは防がない。
+    // **If the export destination is itself a file to be protected, refuse before reading.** The
+    // output starts with `File::create`, i.e. it truncates the destination, so if
+    // `data_dir/config.toml` is chosen, "the operation that backs up the settings" overwrites
+    // the current settings with a zip. The filter of the save dialog and `SetDefaultExtension`
+    // do not prevent the user from explicitly typing a different name.
     reject_protected_destination(data_dir, archive_path)?;
 
     let mut payloads: Vec<(&str, Vec<u8>)> = Vec::new();
@@ -240,16 +257,18 @@ pub fn export(
     })
 }
 
-/// 書き出し先が保全対象のファイルそのものなら拒否する。
+/// Refuses if the export destination is itself a file to be protected.
 ///
-/// 守るのは `data_dir` 直下の [`ARCHIVED_FILES`] と、その読み込み前の退避
-/// （[`PREIMPORT_SUFFIX`]）——どれも「失うと戻せないもの」で、かつこのモジュールが
-/// 名前を決めているもの。`ConfigRepository` の `.bak` / `.invalid` はあちらが名付けており、
-/// ここで文字列を写すと**片方だけ変わったときに黙って守れなくなる**ので入れない。
+/// What is protected is the [`ARCHIVED_FILES`] directly under `data_dir` and their set-aside
+/// before import ([`PREIMPORT_SUFFIX`]) — all are "things that cannot be restored once lost" and
+/// things whose names this module decides. The `.bak` / `.invalid` of `ConfigRepository` are
+/// named by that side, and copying the strings here would **silently stop protecting them when
+/// only one side changes**, so they are not included.
 ///
-/// 比較は「同じディレクトリか」＋「同じ名前か」で行う。宛先はまだ存在しないので
-/// `canonicalize` は宛先そのものには使えない——親ディレクトリだけを正規化して突き合わせる
-/// （`.\target\debug\config.toml` のような相対表記や、大文字小文字違いを取りこぼさないため）。
+/// The comparison is "same directory" + "same name". The destination does not exist yet, so
+/// `canonicalize` cannot be used on the destination itself — only the parent directory is
+/// normalized and matched (so as not to miss relative spellings such as
+/// `.\target\debug\config.toml`, or differences in case).
 fn reject_protected_destination(data_dir: &Path, archive_path: &Path) -> Result<()> {
     let Some(name) = archive_path.file_name().and_then(|n| n.to_str()) else {
         return Ok(());
@@ -260,9 +279,10 @@ fn reject_protected_destination(data_dir: &Path, archive_path: &Path) -> Result<
     if !protected {
         return Ok(());
     }
-    // 名前が一致しても、別のディレクトリなら関係ない。親を正規化して比べる。
-    // 正規化できない（親が無い等）ときは**名前一致だけで拒否する**——書き出し先は
-    // 利用者が選び直せるが、潰した設定は戻せない。
+    // Even if the name matches, it is irrelevant if the directory is a different one. Normalize
+    // the parent and compare. When it cannot be normalized (no parent, etc.), **refuse on the
+    // name match alone** — the user can choose the export destination again, but overwritten
+    // settings cannot be restored.
     let same_dir = match (
         archive_path.parent().map(fs::canonicalize),
         fs::canonicalize(data_dir),
@@ -278,28 +298,30 @@ fn reject_protected_destination(data_dir: &Path, archive_path: &Path) -> Result<
     Ok(())
 }
 
-/// 検証を通ったアーカイブの中身。
+/// The contents of an archive that passed validation.
 struct ValidatedArchive {
     manifest: Manifest,
-    /// 収録ファイル（ファイル名, 中身）。マニフェストの `files` と同じ並び。
+    /// The included files (file name, contents). In the same order as `files` of the manifest.
     payloads: Vec<(String, Vec<u8>)>,
 }
 
-/// アーカイブを検査してマニフェストを返す（ファイルは書き換えない）。
+/// Inspects the archive and returns the manifest (does not rewrite any file).
 ///
-/// [`import`] が行う検証と同じものを、読み込みを実行する前の確認に使えるよう切り出したもの。
+/// The same validation that [`import`] performs, split out so that it can be used for
+/// confirmation before running the import.
 pub fn inspect(archive_path: &Path) -> Result<Manifest> {
     read_validated(archive_path).map(|validated| validated.manifest)
 }
 
-/// アーカイブの中身を `data_dir` へ展開する。
+/// Extracts the contents of the archive into `data_dir`.
 ///
-/// 置き換える前に 1 世代だけ [`PREIMPORT_SUFFIX`] へ退避する。退避に失敗したら
-/// **1 ファイルも書かずに**中断する。
+/// Before replacing, sets aside one generation only to [`PREIMPORT_SUFFIX`]. If the set-aside
+/// fails, aborts **without writing a single file**.
 pub fn import(archive_path: &Path, data_dir: &Path) -> Result<ImportSummary> {
     let ValidatedArchive { manifest, payloads } = read_validated(archive_path)?;
 
-    // 退避を先に全部済ませる。1 つでも取れなければ、まだ何も書いていないうちに戻る。
+    // Do all the set-asides first. If even one cannot be made, return while nothing has been
+    // written yet.
     for (name, _) in &payloads {
         let target = data_dir.join(name);
         back_up_before_replace(&target)?;
@@ -315,31 +337,35 @@ pub fn import(archive_path: &Path, data_dir: &Path) -> Result<ImportSummary> {
     })
 }
 
-/// アーカイブを開いて検証し、マニフェストと収録ファイルの中身を返す。
+/// Opens the archive, validates it, and returns the manifest and the contents of the included
+/// files.
 ///
-/// 検証はここ 1 か所に置く——[`inspect`] と [`import`] で別々に書くと、片方だけが緩む。
+/// The validation is placed in this one spot — writing it separately for [`inspect`] and
+/// [`import`] would loosen only one of them.
 ///
-/// 読み口は [`ArchiveSource`]（#2121）。`cancel` は渡さない——読み込みは UI スレッドで同期に
-/// 呼ばれ、止める口が無い。再開待ちは **read / seek 1 回につき**最長 1 秒 × MAX_RETRIES で、
-/// 全体ではその op 数（中央ディレクトリ＋エントリごとのローカルヘッダーと本文で十数回）に
-/// 比例する。NAS が瞬断を繰り返す状態では UI がその分止まるが、それは従来「即失敗で
-/// 選び直す文言」だった経路が再開できるようになった代償で、設定 zip は小さく利用者が
-/// 明示的に始める操作なので受け入れる（ワーカーへ逃がすなら `inspect` / `import` の
-/// 呼び出し側ごと動かす別の話）。
+/// The reader is [`ArchiveSource`] (#2121). `cancel` is not passed — import is called
+/// synchronously on the UI thread and there is no port to stop it. The resumption wait is at
+/// most 1 second × MAX_RETRIES **per read / seek**, and overall it is proportional to the number
+/// of those ops (a dozen or so for the central directory plus the local header and body of each
+/// entry). While a NAS keeps dropping momentarily the UI stops for that long, but that is the
+/// price of a route that used to be "fail immediately and show the choose-again wording" now
+/// being able to resume; since a settings zip is small and the operation is explicitly started by
+/// the user, it is accepted (moving it to a worker would be a separate matter that moves the
+/// callers of `inspect` / `import` as well).
 fn read_validated(archive_path: &Path) -> Result<ValidatedArchive> {
     let source = ArchiveSource::open(archive_path, None).map_err(|e| io_err(archive_path, e))?;
     read_validated_from(archive_path, source)
 }
 
-/// 開いた読み口から検証する本体。読み口を差し替えたテストから呼べるよう、開く処理とは
-/// 分けてある。`archive_path` はエラーに載せる表示用。
+/// The body that validates from an opened reader. It is kept separate from the opening so that
+/// tests with the reader swapped out can call it. `archive_path` is for display in errors.
 fn read_validated_from<O: SourceOpener>(
     archive_path: &Path,
     source: ArchiveSource<'_, O>,
 ) -> Result<ValidatedArchive> {
-    // 読み口の記録は zip の失敗より先に見る。中央ディレクトリ（`ZipArchive::new`）も
-    // 各エントリのローカルヘッダー（`by_index`）も読み口から読むので、どちらで再開を
-    // 使い切っても `ZipError::Io` で来る。
+    // Look at the reader's record before the zip failure. Both the central directory
+    // (`ZipArchive::new`) and the local header of each entry (`by_index`) are read from the
+    // reader, so whichever one uses up the resumptions, it arrives as `ZipError::Io`.
     let failure = source.failure();
     let mut archive =
         zip::ZipArchive::new(source).map_err(|e| zip_or_io(archive_path, &failure, e))?;
@@ -355,19 +381,21 @@ fn read_validated_from<O: SourceOpener>(
             .name()
             .map_err(|e| zip_or_io(archive_path, &failure, e))?
             .to_string();
-        // 受理するのはマニフェストと `ARCHIVED_FILES` の**完全一致**だけ。ディレクトリ・
-        // `../` 付き・無関係なファイルはすべてここで落ちる。
+        // Only the manifest and an **exact match** of `ARCHIVED_FILES` are accepted. Directories,
+        // names with `../`, and unrelated files are all rejected here.
         let is_known = name == MANIFEST_NAME || ARCHIVED_FILES.contains(&name.as_str());
         if !is_known {
             return Err(SettingsArchiveError::UnexpectedEntry(name));
         }
-        // 上限は**実際に読んだ量**で判定する。`ZipFile::size()` はヘッダーの申告値で、
-        // 申告と実体が食い違うアーカイブは作れるので、それだけを見る検査は素通りする。
-        // `take` で上限 + 1 バイトまでに切り、超えた時点で落とす。
+        // The limit is judged by **the amount actually read**. `ZipFile::size()` is the value
+        // declared in the header, and an archive whose declaration and real contents disagree can
+        // be made, so a check that looks only at that is bypassed. Cut at the limit + 1 byte with
+        // `take` and reject the moment it is exceeded.
         let mut bytes = Vec::new();
-        // 本文の失敗は `io::Error` のまま来る（zip / flate2 は下層の失敗を包まず素通しする）
-        // ので、読み口の記録を見る必要が無い。記録を先に見るのは `zip` が `ZipError` に
-        // 包み直す `ZipArchive::new` / `by_index` の側（`zip_or_io`）。
+        // A failure of the body comes as a plain `io::Error` (zip / flate2 pass the failure of the
+        // lower layer through without wrapping it), so there is no need to look at the reader's
+        // record. Looking at the record first is for the side where `zip` rewraps into a
+        // `ZipError` — `ZipArchive::new` / `by_index` (`zip_or_io`).
         entry
             .take(MAX_ENTRY_SIZE + 1)
             .read_to_end(&mut bytes)
@@ -396,12 +424,14 @@ fn read_validated_from<O: SourceOpener>(
             supported: FORMAT_VERSION,
         });
     }
-    // マニフェストの一覧と実体を突き合わせる。手で作った / 途中で欠けたアーカイブを
-    // 「書いてあるものは入っている」前提で展開しないため。
+    // Match the manifest's list against the real entries. This is so that a hand-made archive or
+    // one that lost something partway is not extracted on the premise that "what is written is
+    // included".
     //
-    // **並び順は見ない。** 収録の順序に意味は無く、zip ツールで開いて保存し直しただけで
-    // エントリの並びは変わる（実機検証で踏んだ）。見るのは「書いてある集合と入っている集合が
-    // 同じか」だけ。
+    // **The order is not looked at.** The order of inclusion has no meaning, and the order of the
+    // entries changes merely by opening and re-saving with a zip tool (hit during verification
+    // on a real machine). All that is looked at is whether "the set that is written and the set
+    // that is included are the same".
     let mut listed: Vec<&str> = manifest.files.iter().map(String::as_str).collect();
     let mut present: Vec<&str> = payloads.iter().map(|(n, _)| n.as_str()).collect();
     listed.sort_unstable();
@@ -423,17 +453,19 @@ fn read_validated_from<O: SourceOpener>(
     Ok(ValidatedArchive { manifest, payloads })
 }
 
-/// 収録ファイルが**実際の読み手で読めること**を確かめる。
+/// Checks that the included file **can be read by the actual reader**.
 ///
-/// zip の形・名前・大きさだけを見て置き換えると、壊れた `config.toml` を持つアーカイブが
-/// 「読み込みました」という成功メッセージのまま通る。その直後に
-/// [`ConfigRepository::load`](super::config_repository::ConfigRepository) が既定値へ潰し
-/// （起動時と違い、読めなかった原本を退避する経路も通らない）、UI は既定へ落ち、
-/// 次の保存が持ち込んだ内容を既定値で上書きする。**置き換える前に落とす。**
+/// If the replacement is done after looking only at the shape, names and sizes of the zip, an
+/// archive that holds a broken `config.toml` passes with the success message "imported".
+/// Immediately afterwards [`ConfigRepository::load`](super::config_repository::ConfigRepository)
+/// collapses it to the defaults (and, unlike at startup, the route that sets aside the original
+/// that could not be read is not taken), the UI falls back to the defaults, and the next save
+/// overwrites the imported contents with the defaults. **Reject before replacing.**
 ///
-/// 判定は `toml` を自前で叩き直すのではなく、**このファイルを実際に読むリポジトリ**へ
-/// 一時ファイルとして食わせて行う。移行（`config_migration`）もスキーマも本番と同じ経路を
-/// 通るので、片方だけが緩む余地が無い。
+/// The judgment does not re-hit `toml` by itself but feeds the file as a temporary file to **the
+/// repository that actually reads this file**. The migration (`config_migration`) and the schema
+/// both go through the same route as production, so there is no room for only one of them to
+/// loosen.
 fn ensure_readable(name: &str, bytes: &[u8]) -> Result<()> {
     let dir = tempfile::tempdir().map_err(|e| io_err(Path::new(name), e))?;
     let probe = dir.path().join(name);
@@ -455,8 +487,9 @@ fn ensure_readable(name: &str, bytes: &[u8]) -> Result<()> {
             let (_, failure) = repo.load();
             failure.is_some()
         }
-        // `ARCHIVED_FILES` を増やしたのに読み手を書き忘れたら、そこだけ無検証で通ってしまう。
-        // 素通しせず落とす（`every_archived_file_has_a_reader` が先に落とす）。
+        // If `ARCHIVED_FILES` is extended but the reader is forgotten, that file alone would pass
+        // unvalidated. Reject it instead of letting it through (`every_archived_file_has_a_reader`
+        // fails first).
         other => {
             return Err(SettingsArchiveError::UnreadableContent {
                 name: other.to_string(),
@@ -471,10 +504,11 @@ fn ensure_readable(name: &str, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// 置き換える前に `<path><PREIMPORT_SUFFIX>` へ 1 世代退避する。
+/// Sets one generation aside to `<path><PREIMPORT_SUFFIX>` before replacing.
 ///
-/// 対象が無い（初めて設定を持ち込む環境）なら退避するものが無いので何もしない。失敗は
-/// [`SettingsArchiveError::BackupFailed`] で、呼び出し側は**まだ何も書いていない**。
+/// If the target does not exist (an environment importing settings for the first time), there is
+/// nothing to set aside, so nothing is done. A failure is
+/// [`SettingsArchiveError::BackupFailed`], and the caller has **not written anything yet**.
 fn back_up_before_replace(path: &Path) -> Result<()> {
     let current = match fs::read(path) {
         Ok(bytes) => bytes,
@@ -486,9 +520,10 @@ fn back_up_before_replace(path: &Path) -> Result<()> {
             });
         }
     };
-    // `set_extension` ではなく `OsString::push` なのは `config.toml` の `.toml` を落とさない
-    // ため（`config.toml.preimport` であって `config.preimport` ではない）。非 UTF-8 のパスでも
-    // 壊れないよう `OsString` のまま組み立てる。`ConfigRepository::sibling_with_suffix` と同じ形。
+    // `OsString::push` rather than `set_extension` is so as not to drop the `.toml` of
+    // `config.toml` (it is `config.toml.preimport`, not `config.preimport`). It is built as an
+    // `OsString` so that it does not break even for non-UTF-8 paths. The same form as
+    // `ConfigRepository::sibling_with_suffix`.
     let mut name = path.to_path_buf().into_os_string();
     name.push(PREIMPORT_SUFFIX);
     let backup = PathBuf::from(name);
@@ -498,16 +533,18 @@ fn back_up_before_replace(path: &Path) -> Result<()> {
     })
 }
 
-/// 一時ファイルへ書き切ってから `path` を置き換える。
+/// Writes fully to a temporary file and then replaces `path`.
 fn replace_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
     write_atomically(path, bytes).map_err(|e| io_err(path, e))
 }
 
-/// `path` と同じディレクトリの一時ファイルへ書き、`sync_all` してから置き換える。
+/// Writes to a temporary file in the same directory as `path`, calls `sync_all`, and then
+/// replaces.
 ///
-/// `TagRepository::save` と同じ手順。直接 truncate して書き直すと、途中で落ちたときに
-/// 空か途中までのファイルだけが残る。同一ディレクトリの一時ファイルを使うのは、別ボリューム
-/// だと置き換えがコピーになって原子性が崩れるため。
+/// The same procedure as `TagRepository::save`. If the file were truncated and rewritten
+/// directly, only an empty or partly written file would remain when it fails partway. A temporary
+/// file in the same directory is used because, across volumes, the replacement becomes a copy
+/// and atomicity is lost.
 fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(dir)?;
@@ -523,14 +560,15 @@ mod tests {
     use super::*;
 
     fn write(dir: &Path, name: &str, body: &str) {
-        fs::write(dir.join(name), body).expect("テスト用ファイルを書けない");
+        fs::write(dir.join(name), body).expect("cannot write the test file");
     }
 
     fn read(dir: &Path, name: &str) -> String {
-        fs::read_to_string(dir.join(name)).expect("読めない")
+        fs::read_to_string(dir.join(name)).expect("cannot read")
     }
 
-    /// 両方のファイルが在る環境で書き出し、別のディレクトリへ読み込むと同じ内容が復元される。
+    /// Exporting in an environment where both files exist and importing into another directory
+    /// restores the same contents.
     #[test]
     fn round_trip_restores_both_files() {
         let src = tempfile::tempdir().unwrap();
@@ -555,7 +593,7 @@ mod tests {
         assert_eq!(read(dst.path(), "tags.toml"), "version = 1\n");
     }
 
-    /// `tab_sets.toml` を含む 3 ファイルすべてが書き出し→読み込みで往復する。
+    /// All three files, including `tab_sets.toml`, make a round trip through export → import.
     #[test]
     fn round_trip_restores_all_three_files_including_tab_sets() {
         let src = tempfile::tempdir().unwrap();
@@ -588,7 +626,8 @@ mod tests {
         assert_eq!(read(dst.path(), "tab_sets.toml"), "version = 1\n");
     }
 
-    /// マニフェストは形式バージョン・アプリバージョン・日時・収録一覧を持つ。
+    /// The manifest holds the format version, the app version, the date and time, and the list of
+    /// included files.
     #[test]
     fn manifest_records_provenance() {
         let src = tempfile::tempdir().unwrap();
@@ -603,10 +642,11 @@ mod tests {
         assert_eq!(manifest.files, vec!["config.toml"]);
     }
 
-    /// `tags.toml` が無い環境でも書き出せ、読み込み先の `tags.toml` は触られない。
+    /// Export works even in an environment without `tags.toml`, and the `tags.toml` at the
+    /// import destination is not touched.
     ///
-    /// 「入っていないファイルは既定へ戻す」にすると、タグを使っていないマシンの設定を
-    /// 持ち込んだだけでタグが全部消える。
+    /// If "files that are not included are reset to the defaults" were the rule, merely importing
+    /// the settings of a machine that does not use tags would erase all the tags.
     #[test]
     fn missing_tags_file_is_neither_exported_nor_cleared() {
         let src = tempfile::tempdir().unwrap();
@@ -623,7 +663,8 @@ mod tests {
         assert_eq!(read(dst.path(), "tags.toml"), "version = 1\n# 手元のタグ\n");
     }
 
-    /// 設定ファイルが 1 つも無いディレクトリからは書き出さない（空のアーカイブを作らない）。
+    /// Nothing is exported from a directory with no settings file (an empty archive is not
+    /// created).
     #[test]
     fn export_refuses_when_there_is_nothing_to_export() {
         let src = tempfile::tempdir().unwrap();
@@ -632,10 +673,10 @@ mod tests {
             export(src.path(), &archive, "9.9.9", "t"),
             Err(SettingsArchiveError::NothingToExport(_))
         ));
-        assert!(!archive.exists(), "空のアーカイブを作ってはいけない");
+        assert!(!archive.exists(), "an empty archive must not be created");
     }
 
-    /// 置き換える前の内容が `.preimport` に 1 世代残る。
+    /// The contents before the replacement remain in `.preimport` for one generation.
     #[test]
     fn import_preserves_the_previous_contents() {
         let src = tempfile::tempdir().unwrap();
@@ -651,16 +692,18 @@ mod tests {
         assert_eq!(
             read(dst.path(), "config.toml.preimport"),
             "version = 3\nold = true\n",
-            "読み込み前の内容が退避されていない"
+            "the contents before the import were not set aside"
         );
     }
 
-    /// 退避が取れないときは**1 ファイルも書かずに**中断する。
+    /// When the set-aside cannot be made, abort **without writing a single file**.
     ///
-    /// 退避先をディレクトリで塞いで再現する。塞ぐのは**後から処理される `tags.toml`** 側で、
-    /// 見るのは**先に処理される `config.toml`** が無傷であること——退避を「1 ファイルずつ
-    /// 取ってすぐ書く」形にすると、`config.toml` だけが置き換わったところで中断する。
-    /// 先頭のファイルを塞ぐテストでは、どちらの順序でも同じ結果になるので差が出ない。
+    /// Reproduced by blocking the set-aside destination with a directory. What is blocked is the
+    /// side of **`tags.toml`, which is processed later**, and what is checked is that
+    /// **`config.toml`, which is processed first**, is intact — if the set-aside were in the form
+    /// "take one file and write it right away", it would abort at the point where only
+    /// `config.toml` had been replaced. A test that blocks the first file gives the same result
+    /// in either order, so it shows no difference.
     #[test]
     fn failed_backup_aborts_before_writing_anything() {
         let src = tempfile::tempdir().unwrap();
@@ -671,7 +714,7 @@ mod tests {
         assert_eq!(
             summary.files,
             vec!["config.toml", "tags.toml"],
-            "この検証は config.toml が先に処理されることに依存している"
+            "this verification depends on config.toml being processed first"
         );
 
         let dst = tempfile::tempdir().unwrap();
@@ -686,12 +729,12 @@ mod tests {
         assert_eq!(
             read(dst.path(), "config.toml"),
             "version = 3\nold = true\n",
-            "後続の退避が失敗したのに、先頭のファイルが置き換わっている"
+            "the first file was replaced even though a later set-aside failed"
         );
         assert_eq!(read(dst.path(), "tags.toml"), "version = 1\nold = true\n");
     }
 
-    /// マニフェストの無い zip は、設定ファイルが入っていても受け付けない。
+    /// A zip without a manifest is not accepted even if it contains settings files.
     #[test]
     fn plain_zip_without_manifest_is_rejected() {
         let dir = tempfile::tempdir().unwrap();
@@ -708,10 +751,11 @@ mod tests {
         ));
     }
 
-    /// 想定外のエントリ（`../` 付き・ディレクトリ・無関係なファイル）は 1 つでもあれば拒否する。
+    /// If there is even one unexpected entry (with `../`, a directory, or an unrelated file), the
+    /// archive is rejected.
     ///
-    /// 「知らないエントリは読み飛ばす」にすると、`../` 付きのエントリを持つアーカイブを
-    /// 「無害な部分だけ展開した」と見なして受け入れてしまう。
+    /// If "unknown entries are skipped" were the rule, an archive with an entry containing `../`
+    /// would be accepted as "only the harmless part was extracted".
     #[test]
     fn unexpected_entries_are_rejected() {
         for bad in [
@@ -748,16 +792,16 @@ mod tests {
                     import(&archive, dst.path()),
                     Err(SettingsArchiveError::UnexpectedEntry(_))
                 ),
-                "エントリ `{bad}` を持つアーカイブが拒否されていない"
+                "the archive with the entry `{bad}` was not rejected"
             );
             assert!(
                 fs::read_dir(dst.path()).unwrap().next().is_none(),
-                "拒否したのに `{bad}` の展開先へ何か書かれている"
+                "something was written despite the rejection of `{bad}`"
             );
         }
     }
 
-    /// この版より新しい形式バージョンは拒否する。
+    /// A format version newer than this build is rejected.
     #[test]
     fn newer_format_version_is_rejected() {
         let dir = tempfile::tempdir().unwrap();
@@ -789,7 +833,7 @@ mod tests {
         ));
     }
 
-    /// マニフェストの一覧と実体が食い違うアーカイブは拒否する。
+    /// An archive whose manifest list disagrees with the real entries is rejected.
     #[test]
     fn manifest_listing_must_match_the_entries() {
         let dir = tempfile::tempdir().unwrap();
@@ -818,10 +862,11 @@ mod tests {
         ));
     }
 
-    /// 上限を超える大きさのエントリは拒否する（展開してメモリへ載せない）。
+    /// An entry larger than the limit is rejected (it is not extracted and loaded into memory).
     ///
-    /// 判定は**実際に読んだ量**で行う。`ZipFile::size()` の申告値だけを見る検査は、
-    /// 申告と実体が食い違うアーカイブを素通しする。
+    /// The judgment is made by **the amount actually read**. A check that looks only at the
+    /// declared value of `ZipFile::size()` lets through an archive whose declaration and real
+    /// contents disagree.
     #[test]
     fn oversized_entry_is_rejected() {
         let dir = tempfile::tempdir().unwrap();
@@ -842,7 +887,7 @@ mod tests {
         )
         .unwrap();
         zip.start_file("config.toml", options).unwrap();
-        // 上限 + 1 バイト。0 の並びなので圧縮後は数 KB に収まる。
+        // The limit + 1 byte. It is a run of zeros, so it fits in a few KB after compression.
         zip.write_all(&vec![0u8; (MAX_ENTRY_SIZE + 1) as usize])
             .unwrap();
         zip.finish().unwrap();
@@ -853,10 +898,11 @@ mod tests {
         ));
     }
 
-    /// 収録の順序が違うだけのアーカイブは受け入れる。
+    /// An archive that differs only in the order of inclusion is accepted.
     ///
-    /// zip ツールで開いて保存し直すとエントリの並びは変わる（実機検証で踏んだ）。順序に
-    /// 意味は無いので、そこで弾くと「中身は正しいのに読めない」アーカイブが生まれる。
+    /// Opening and re-saving with a zip tool changes the order of the entries (hit during
+    /// verification on a real machine). The order has no meaning, so rejecting on it would create
+    /// archives that are "correct in contents but unreadable".
     #[test]
     fn entry_order_does_not_matter() {
         let src = tempfile::tempdir().unwrap();
@@ -865,7 +911,7 @@ mod tests {
         let archive = src.path().join("out.zip");
         export(src.path(), &archive, "9.9.9", "t").unwrap();
 
-        // 収録ファイルだけ並びを入れ替えて組み直す（中身は同じ）。
+        // Rebuild with only the order of the included files swapped (the contents are the same).
         let reordered = src.path().join("reordered.zip");
         {
             let mut input = zip::ZipArchive::new(fs::File::open(&archive).unwrap()).unwrap();
@@ -887,10 +933,10 @@ mod tests {
             out.finish().unwrap();
         }
 
-        inspect(&reordered).expect("並びが違うだけのアーカイブを拒否している");
+        inspect(&reordered).expect("an archive that differs only in order was rejected");
     }
 
-    /// 設定ファイルを 1 つも持たないアーカイブ（マニフェストだけ）は拒否する。
+    /// An archive that holds no settings file (the manifest only) is rejected.
     #[test]
     fn manifest_only_archive_is_rejected() {
         let dir = tempfile::tempdir().unwrap();
@@ -917,7 +963,7 @@ mod tests {
         ));
     }
 
-    /// zip ですらないファイルを選んでも、そこで止まる。
+    /// Even if a file that is not a zip at all is chosen, it stops there.
     #[test]
     fn non_zip_file_is_rejected() {
         let dir = tempfile::tempdir().unwrap();
@@ -926,7 +972,7 @@ mod tests {
         assert!(matches!(inspect(&path), Err(SettingsArchiveError::Zip(_))));
     }
 
-    /// 検査（`inspect`）はファイルを 1 つも書き換えない。
+    /// The inspection (`inspect`) does not rewrite a single file.
     #[test]
     fn inspect_does_not_touch_the_data_dir() {
         let src = tempfile::tempdir().unwrap();
@@ -941,11 +987,12 @@ mod tests {
         assert!(!dst.path().join("config.toml.preimport").exists());
     }
 
-    /// 書き出し先に現用の設定ファイルそのものを選ぶことはできない。
+    /// The current settings file itself cannot be chosen as the export destination.
     ///
-    /// 出力は `File::create` で始まる＝宛先を truncate するので、防がないと
-    /// 「設定を控える操作」が控えたかった当のファイルを zip で潰す。読み込み前の退避
-    /// （`.preimport`）も同じ理由で守る。
+    /// The output starts with `File::create`, i.e. it truncates the destination, so without a
+    /// guard "the operation that backs up the settings" would overwrite with a zip the very
+    /// file it wanted to back up. The set-aside before import (`.preimport`) is protected for the
+    /// same reason.
     #[test]
     fn export_refuses_to_overwrite_a_settings_file() {
         for name in ["config.toml", "tags.toml", "config.toml.preimport"] {
@@ -964,12 +1011,12 @@ mod tests {
                     export(dir.path(), &dest, "9.9.9", "t"),
                     Err(SettingsArchiveError::DestinationIsSettingsFile(_))
                 ),
-                "`{name}` への書き出しが拒否されていない"
+                "the export to `{name}` was not rejected"
             );
             assert_eq!(
                 read(dir.path(), "config.toml"),
                 "version = 3\nkeep = true\n",
-                "`{name}` を宛先にした書き出しが現用の設定を壊した"
+                "the export with `{name}` as the destination broke the current settings"
             );
             assert_eq!(read(dir.path(), "tags.toml"), "version = 1\n");
             assert_eq!(
@@ -979,26 +1026,26 @@ mod tests {
         }
     }
 
-    /// 同じ名前でも、別のディレクトリなら書き出せる。
+    /// Even with the same name, export works in a different directory.
     ///
-    /// 名前だけで拒否すると、`config.toml` という名前の控えを**別の場所へ**作ることまで
-    /// 塞いでしまう（守りたいのは `data_dir` の実体だけ）。
+    /// Refusing on the name alone would also block creating a note named `config.toml` **in
+    /// another place** (all that needs protecting is the real files in `data_dir`).
     #[test]
     fn export_allows_the_same_name_in_another_directory() {
         let src = tempfile::tempdir().unwrap();
         write(src.path(), "config.toml", "version = 3\n");
         let elsewhere = tempfile::tempdir().unwrap();
         let dest = elsewhere.path().join("config.toml");
-        export(src.path(), &dest, "9.9.9", "t").expect("別ディレクトリなら書き出せる");
+        export(src.path(), &dest, "9.9.9", "t").expect("export works in another directory");
         assert!(dest.exists());
         assert_eq!(read(src.path(), "config.toml"), "version = 3\n");
     }
 
-    /// 中身が読めないアーカイブは、置き換える前に落とす。
+    /// An archive whose contents cannot be read is rejected before replacing.
     ///
-    /// zip として正しくても、`config.toml` が壊れていれば読み込み後に設定が既定へ落ちる
-    /// （しかも成功メッセージは出る）。**1 ファイルも書かずに**失敗すること、
-    /// 退避も作られないことまで見る。
+    /// Even if it is valid as a zip, a broken `config.toml` makes the settings fall back to the
+    /// defaults after import (and the success message is shown, too). This checks that it fails
+    /// **without writing a single file**, and even that no set-aside is created.
     #[test]
     fn archive_with_unreadable_contents_is_rejected_before_replacing() {
         for (broken, body) in [
@@ -1010,7 +1057,7 @@ mod tests {
             write(src.path(), "tags.toml", "version = 1\n");
             let archive = src.path().join("out.zip");
             export(src.path(), &archive, "9.9.9", "t").unwrap();
-            // 書き出した後で 1 ファイルだけ壊した zip を組み直す。
+            // After exporting, rebuild a zip with only one file broken.
             let broken_archive = src.path().join("broken.zip");
             rebuild_with_replacement(&archive, &broken_archive, broken, body);
 
@@ -1023,7 +1070,7 @@ mod tests {
                     inspect(&broken_archive),
                     Err(SettingsArchiveError::UnreadableContent { .. })
                 ),
-                "`{broken}` が壊れたアーカイブを検査が通してしまう"
+                "the inspection lets through an archive in which `{broken}` is broken"
             );
             assert!(matches!(
                 import(&broken_archive, dst.path()),
@@ -1033,12 +1080,13 @@ mod tests {
             assert_eq!(read(dst.path(), "tags.toml"), "version = 1\nold = true\n");
             assert!(
                 !dst.path().join("config.toml.preimport").exists(),
-                "拒否したのに退避が作られている"
+                "a set-aside was created despite the rejection"
             );
         }
     }
 
-    /// アーカイブを読み直し、`name` の中身だけ差し替えて別の zip として書く。
+    /// Reads the archive again, replaces only the contents of `name`, and writes it as another
+    /// zip.
     fn rebuild_with_replacement(src: &Path, dest: &Path, name: &str, body: &str) {
         let mut archive = zip::ZipArchive::new(fs::File::open(src).unwrap()).unwrap();
         let mut out = zip::ZipWriter::new(fs::File::create(dest).unwrap());
@@ -1058,26 +1106,27 @@ mod tests {
         out.finish().unwrap();
     }
 
-    /// 収録対象すべてに読み手がいる。
+    /// Every included target has a reader.
     ///
-    /// [`ARCHIVED_FILES`] を増やして [`ensure_readable`] の分岐を書き忘れると、
-    /// そのファイルだけ無検証で置き換わる——ここで先に落とす。
+    /// If [`ARCHIVED_FILES`] is extended and the branch of [`ensure_readable`] is forgotten, that
+    /// file alone is replaced unvalidated — fail here first.
     #[test]
     fn every_archived_file_has_a_reader() {
         for name in ARCHIVED_FILES {
-            // 空の TOML はどちらのリポジトリでも「読める」（全キー既定）。読み手が
-            // 無いファイルだけが `UnreadableContent` になる。
+            // An empty TOML is "readable" by either repository (all keys at their defaults). Only
+            // a file with no reader becomes `UnreadableContent`.
             assert!(
                 ensure_readable(name, b"").is_ok(),
-                "`{name}` に対応する読み手が `ensure_readable` に無い"
+                "`ensure_readable` has no reader for `{name}`"
             );
         }
     }
 
-    /// 収録対象の一覧は `app_paths` が導出するファイル名と同じもの。
+    /// The list of included targets is the same as the file names that `app_paths` derives.
     ///
-    /// 置き場所の定義（#1317）と書き出す対象がずれると、「設定を書き出したのに実際に読まれる
-    /// ファイルは別」という食い違いが黙って入る。
+    /// If the definition of the location (#1317) and the exported targets drift apart, a mismatch
+    /// slips in silently: "the settings were exported, but the file actually read is a different
+    /// one".
     #[test]
     fn archived_files_match_app_paths() {
         use crate::infrastructure::app_paths;
@@ -1092,9 +1141,10 @@ mod tests {
         assert_eq!(names, ARCHIVED_FILES);
     }
 
-    // ---- 読み口（ArchiveSource）の失敗の分類（#2121） ----
+    // ---- Classification of failures of the reader (ArchiveSource) (#2121) ----
 
-    /// `export` で作った本物の設定アーカイブのバイト列を、失敗を予定できる読み口に載せる。
+    /// Puts the bytes of a real settings archive made by `export` onto a reader on which failures
+    /// can be scheduled.
     fn exported_archive_bytes() -> Vec<u8> {
         let src = tempfile::tempdir().unwrap();
         write(src.path(), "config.toml", "version = 3\n");
@@ -1104,26 +1154,27 @@ mod tests {
         fs::read(&archive).unwrap()
     }
 
-    /// **開く最中に読み口が再開し切れなければ、「設定アーカイブとして読めない」ではなく
-    /// I/O として返す**（#2121）。中央ディレクトリの読み取りで再開を使い切ると `zip` は
-    /// `ZipError::Io` を返し、`zip_err` で文字列に潰すと NAS の瞬断が「選び直す」に化ける
-    /// （presentation は `Zip` を `NotSettingsArchive` と同じ文言にまとめている）。
+    /// **If the reader cannot finish resuming while opening, it is returned as I/O, not as "cannot
+    /// be read as a settings archive"** (#2121). When the resumptions are used up in reading the
+    /// central directory, `zip` returns `ZipError::Io`, and collapsing it into a string with
+    /// `zip_err` turns a momentary NAS drop into "choose again" (the presentation groups `Zip`
+    /// under the same wording as `NotSettingsArchive`).
     #[test]
     fn a_source_failure_while_opening_is_reported_as_io_not_as_a_broken_archive() {
         use crate::infrastructure::local_filesystem::archive_source::testing::Script;
         use std::time::Duration;
 
         let script = Script::new(exported_archive_bytes());
-        // MAX_RETRIES (3) を超える回数——再開し続けても最後には諦める。
+        // More than MAX_RETRIES (3) times — even if it keeps resuming, it gives up in the end.
         for _ in 0..4 {
             script.schedule_read_failure(0, 59);
         }
         let source =
-            ArchiveSource::with_opener(script, Duration::ZERO, None).expect("open は成功する");
+            ArchiveSource::with_opener(script, Duration::ZERO, None).expect("open succeeds");
         let shown = Path::new(r"\\nas\share\settings.zip");
 
         let err = match read_validated_from(shown, source) {
-            Ok(_) => panic!("読み口が失敗し続けているのに開けてしまった"),
+            Ok(_) => panic!("it opened even though the reader keeps failing"),
             Err(e) => e,
         };
         match &err {
@@ -1131,11 +1182,12 @@ mod tests {
                 assert_eq!(path, shown);
                 assert_eq!(source.raw_os_error(), Some(59));
             }
-            other => panic!("Zip ではなく Io で戻るべき: {other:?}"),
+            other => panic!("it should come back as Io, not Zip: {other:?}"),
         }
     }
 
-    /// **開く最中の一過性の失敗は、開き直して再開すれば普通に読める**（#2121）。
+    /// **A transient failure while opening can be read normally if it is reopened and resumed**
+    /// (#2121).
     #[test]
     fn a_transient_failure_while_opening_is_recovered_by_reopening() {
         use crate::infrastructure::local_filesystem::archive_source::testing::Script;
@@ -1145,19 +1197,21 @@ mod tests {
         script.schedule_read_failure(0, 59);
         let opens = script.opens.clone();
         let source =
-            ArchiveSource::with_opener(script, Duration::ZERO, None).expect("open は成功する");
+            ArchiveSource::with_opener(script, Duration::ZERO, None).expect("open succeeds");
 
         let validated = read_validated_from(Path::new("settings.zip"), source)
-            .expect("一過性の失敗は再開して読めるべき");
+            .expect("a transient failure should be resumed and read");
         assert_eq!(validated.manifest.files, vec!["config.toml", "tags.toml"]);
-        assert_eq!(opens.get(), 2, "初回 + 再開 1 回のはず");
+        assert_eq!(opens.get(), 2, "should be the first open + one resume");
     }
 
-    /// **開けた後、エントリのローカルヘッダーを読むところで読み口が再開し切れなくても
-    /// I/O として返す**（#2121）。`by_index` は中央ディレクトリの他にローカルヘッダーも
-    /// 読み口から読む。ローカルヘッダーは先頭・中央ディレクトリは末尾なので位置では
-    /// 狙えず（`at_or_after` は「その位置以上」）、`ZipArchive::new` が使う read の回数を
-    /// 先に測って「その次の read から」落とす（#2088 と同じ手）。
+    /// **Even if, after opening, the reader cannot finish resuming at the point where it reads the
+    /// local header of an entry, it is returned as I/O** (#2121). `by_index` reads the local
+    /// header from the reader in addition to the central directory. The local header is at the
+    /// start and the central directory at the end, so it cannot be aimed at by position
+    /// (`at_or_after` means "at or after that position"); instead the number of reads that
+    /// `ZipArchive::new` uses is measured first and the failure is injected "from the read right
+    /// after that" (the same technique as #2088).
     #[test]
     fn a_source_failure_while_reading_an_entry_is_reported_as_io() {
         use crate::infrastructure::local_filesystem::archive_source::testing::Script;
@@ -1165,35 +1219,38 @@ mod tests {
 
         let bytes = exported_archive_bytes();
 
-        // 校正: `ZipArchive::new` が読み口を何回 read するか。`by_index(0)` がその後に
-        // 少なくとも 1 回 read することも確かめる——そうでなければ「次の read」は
-        // 本文の読み取りで、ローカルヘッダー（`ZipError::Io` で来る経路）を測っていない。
+        // Calibration: how many times `ZipArchive::new` reads the reader. Also check that
+        // `by_index(0)` reads at least once after that — otherwise "the next read" is a read of
+        // the body and does not measure the local header (the route that arrives as
+        // `ZipError::Io`).
         let probe = Script::new(bytes.clone());
         let reads = probe.reads.clone();
         let source =
-            ArchiveSource::with_opener(probe, Duration::ZERO, None).expect("open は成功する");
-        let mut archive = zip::ZipArchive::new(source).expect("中央ディレクトリは読める");
+            ArchiveSource::with_opener(probe, Duration::ZERO, None).expect("open succeeds");
+        let mut archive = zip::ZipArchive::new(source).expect("the central directory can be read");
         let base = reads.get();
-        archive.by_index(0).expect("失敗を予定していなければ読める");
+        archive
+            .by_index(0)
+            .expect("it can be read unless a failure is scheduled");
         assert!(
             reads.get() > base,
-            "by_index はローカルヘッダーを読み口から読むはず"
+            "by_index should read the local header from the reader"
         );
         drop(archive);
 
         let script = Script::new(bytes);
-        // 開けた後の最初の read から MAX_RETRIES (3) を超える回数。
+        // More than MAX_RETRIES (3) times, starting from the first read after opening.
         for _ in 0..4 {
             script
                 .scheduler()
                 .schedule_read_failure_on_call(base + 1, 59);
         }
         let source =
-            ArchiveSource::with_opener(script, Duration::ZERO, None).expect("open は成功する");
+            ArchiveSource::with_opener(script, Duration::ZERO, None).expect("open succeeds");
         let shown = Path::new("settings.zip");
 
         let err = match read_validated_from(shown, source) {
-            Ok(_) => panic!("読み口が失敗し続けているのにエントリが読めた"),
+            Ok(_) => panic!("the entry was read even though the reader keeps failing"),
             Err(e) => e,
         };
         match &err {
@@ -1201,7 +1258,7 @@ mod tests {
                 assert_eq!(path, shown);
                 assert_eq!(source.raw_os_error(), Some(59));
             }
-            other => panic!("Zip ではなく Io で戻るべき: {other:?}"),
+            other => panic!("it should come back as Io, not Zip: {other:?}"),
         }
     }
 }
