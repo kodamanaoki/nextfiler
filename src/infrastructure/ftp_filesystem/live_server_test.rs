@@ -388,10 +388,11 @@ fn live_empty_upload_over_ftps() {
     println!("open_write(0 bytes)+flush -> {result:?} in {write_elapsed:?}");
     result.expect("0-byte upload over FTPS");
 
-    for path in [&created, &written] {
-        let item = fs.get_item(Path::new(path)).expect("stat uploaded file");
-        assert_eq!(item.size, 0, "{path} should be empty");
-    }
+    // 検証より先に片付ける（失敗してもサーバーに残さない）。
+    let sizes: Vec<_> = [&created, &written]
+        .into_iter()
+        .map(|path| (path, fs.get_item(Path::new(path)).map(|item| item.size)))
+        .collect();
     let _ = writable.delete_items(
         &[
             std::path::PathBuf::from(&created),
@@ -402,6 +403,13 @@ fn live_empty_upload_over_ftps() {
         None,
         None,
     );
+    for (path, size) in sizes {
+        assert_eq!(
+            size.expect("stat uploaded file"),
+            0,
+            "{path} should be empty"
+        );
+    }
     assert!(
         create_elapsed < budget,
         "create_file took {create_elapsed:?}"

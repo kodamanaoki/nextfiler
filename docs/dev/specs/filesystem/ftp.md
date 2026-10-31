@@ -353,7 +353,8 @@ incomplete.
 - `FtpReader` reads the data connection to its end and then calls `TransferStream::finish`, which
   reads that reply. A failure is returned from `read` instead of the end of the file, so a cut-off
   download is never taken for a complete one.
-- `FtpWriter` writes the data connection and calls `finish` in `flush`. The shared transfer loop
+- `FtpWriter` writes the data connection and finishes it in `flush` (through `finish_upload`,
+  [§9.3](#93-new-files)). The shared transfer loop
   always calls `flush`, so a server-side failure is returned from it. A writer dropped without
   `flush` still tries to finish and logs a failure. `FtpWriter` reports progress after each chunk
   and checks the cancel flag before each write.
@@ -408,16 +409,18 @@ empty one**. FTP has no "create only if absent", so `supports_exclusive_create` 
 
 **Every upload ends through `finish_upload`** (`transfer.rs`) — `create_file` (`put_with_stream`
 with nothing written) and `FtpWriter`'s flush or drop alike — which writes an empty buffer before
-`TransferStream::finish` (#2901). suppaftp 12.2.1 drains a TLS data connection before closing it
-only once something was written; a `STOR` that sent no data closed with the TLS handshake's
-unread bytes still queued, the OS reset the connection, and pyftpdlib 2.2.0
-(`tls_data_required`) never sent the `226`, so *New File* and copying a 0-byte file to an
-`ftps://` folder failed after the 30 s operation timeout (measured 2026-10-31). The empty write
-completes the handshake and sets suppaftp's "written" flag, so the connection is drained and
-closed with `close_notify`; on plain FTP it writes nothing. `empty_ftps_upload_finishes_cleanly` and
-`create_file_over_ftps_finishes_cleanly` cover this against an in-process FTPS server that answers
-`426` to a data connection that ends without `close_notify`; `live_empty_upload_over_ftps` covers it
-against a real server.
+`TransferStream::finish` (#2901). Before closing a TLS data connection, suppaftp 12.2.1 half-closes
+it and reads until the server closes its side (the drain), but only once something was written. A
+`STOR` that sent no data still finished the handshake and sent `close_notify` when the stream was
+dropped, but then closed the socket with the server's session tickets unread, so the OS answered
+with a reset (RST). pyftpdlib 2.2.0 (`tls_data_required`) never sent the `226` after that reset, so
+*New File* and copying a 0-byte file to an `ftps://` folder failed after the 30 s operation timeout
+(measured 2026-10-31). The empty write completes the handshake and sets suppaftp's "written" flag,
+so the connection is drained and closed without a reset; on plain FTP it writes nothing. The
+regression tests live in `transfer`'s unit tests (`create_file`'s one too, to share the server):
+`empty_ftps_upload_finishes_cleanly` and `create_file_over_ftps_finishes_cleanly` run against an
+in-process FTPS server that answers `426` when the data connection is reset or ends without
+`close_notify`, and `live_empty_upload_over_ftps` runs against a real server.
 
 ### 9.4 Copy and move
 
@@ -516,7 +519,7 @@ returned. A symbolic link is removed by `DELE` like a file, so the target is not
 
 | Test | Server | Runs in CI | Covers |
 | --- | --- | --- | --- |
-| unit tests in `session`, `provider`, `transfer`, `connections`, `repository`, `ftp_connect_dialog`, `cert_tofu` | none | yes | `550` classification, `LIST` lookup rules, `MFMT` time format and error mapping, discard without waiting, empty uploads over FTPS ending with `close_notify`, registry and certificate-record sharing, dialog input, the trust store |
+| unit tests in `session`, `provider`, `transfer`, `connections`, `repository`, `ftp_connect_dialog`, `cert_tofu` | none | yes | `550` classification, `LIST` lookup rules, `MFMT` time format and error mapping, discard without waiting, empty uploads over FTPS (`FtpWriter` and `create_file`) ending without a reset, registry and certificate-record sharing, dialog input, the trust store |
 | `ftp_filesystem::live_server_test` (`live_plain_ftp_*`, `live_ftps_*`) | `test.rebex.net` (public, read-only) | no (`#[ignore]`) | plain FTP and explicit FTPS end to end: register, listing, lookup, download, certificate probe and trust |
 | `ftp_filesystem::live_server_test` (`live_update_modified_time_*`, `live_remove_empty_dir_*`) | any writable server named by `NEXTFILER_FTP_*` | no (`#[ignore]`) | `MFMT` on files and folders, `RMD` of a non-empty folder |
 | `ftp_filesystem::live_server_test` (`live_empty_upload_over_ftps`) | a writable explicit-FTPS server named by `NEXTFILER_FTP_*` plus `NEXTFILER_FTP_SECURE=1` | no (`#[ignore]`) | `create_file` and a 0-byte upload finish within 2 s (#2901) |
