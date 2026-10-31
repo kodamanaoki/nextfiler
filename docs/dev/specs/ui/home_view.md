@@ -55,7 +55,7 @@ with the old rectangle at the moment it is switched to visible).
 
 Enumerating drives, resolving the display names of pins, resolving the `.lnk` of Recent, resolving icons and the disk capacity
 all touch the file system and the shell, and block for
-seconds on a disconnected mapped drive or an unresponsive network share (`Path::exists()` up to 47 seconds on SMB #1198, `GetDiskFreeSpaceExW` 5.8 seconds on a
+seconds on a disconnected network drive or an unresponsive network share (`Path::exists()` up to 47 seconds on SMB #1198, `GetDiskFreeSpaceExW` 5.8 seconds on a
 cold NAS #881). So the collection is done entirely on a background thread, and the result is returned to the UI thread by
 `AppMessage::HomeContentLoaded`. The view only draws what it received, and
 does not touch the file system by itself.

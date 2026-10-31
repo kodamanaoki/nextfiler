@@ -212,7 +212,7 @@ It owns the modal loop that `TrackPopupMenu` ran inside the OS. It holds the ope
   boundary stays the column-resize cursor.
   **The class cursor (`hCursor`) cannot substitute.** The mouse is `SetCapture`d to the root, so
   `WM_SETCURSOR` does not arrive, and `DefWindowProc` has no chance to pull the class cursor
-  (measured in #1741: in a control with only the class cursor put in, the cursor was still the
+  (measured in #1741: in a control build with only the class cursor put in, the cursor was still the
   column-resize cursor even when the real cursor was carried over the menu).
   `IDC_ARROW` is also given to the class side, but this is positioned as the place to return to when
   `WM_SETCURSOR` is received with the capture released.
@@ -234,8 +234,8 @@ It owns the modal loop that `TrackPopupMenu` ran inside the OS. It holds the ope
 **Not closing on a release outside is the same as the standard menu (`TrackPopupMenu`)** (#2556).
 For a caller that opens on a press (the drive bar's drop-down), the release of the opening press
 happens outside the popup — closing on the release makes it vanish right after opening (it had been
-so since #1304; I measured it vanishing about 12ms after the release on the real main). The
-standard behavior agrees with the implementations I checked: Wine `track_menu` continues tracking
+so since #1304; on a main build running on a real machine it was measured vanishing about 12ms after the release). The
+standard behavior agrees across the implementations that were checked: Wine `track_menu` continues tracking
 for `TPM_POPUPMENU` on a release outside the menu, the Win32 COMBOBOX only hands the mouse capture
 to the list on a release, and Chromium `MenuController::OnMouseReleased` ignores a release outside
 the items (WPF ComboBox ignores it until it has once entered the list). On this PC as well,
@@ -267,8 +267,8 @@ rectangle to `TrackPopupMenuEx` (`TPM_VERTICAL`).
 Without the exclusion rectangle, the bottom edge of a flipped popup lines up with and overlaps the
 bottom edge of the control. In the drive bar, which opens on a press, now that a release outside is
 ignored (the section above), **the release of the opening press executes the overlapped bottom-most
-item** — on the real main I moved the window near the bottom edge of the work area, pressed the
-island and merely released on the spot, and measured it moving from `C:\` to the bottom-most
+item** — on a main build running on a real machine, with the window moved near the bottom edge of the work area and the
+island merely pressed and released on the spot, it was measured moving from `C:\` to the bottom-most
 `P:\`. A menu shown at the cursor position (right-click and the like) is not given an exclusion
 rectangle (it stays the conventional form that flips above the cursor). The only caller that opens
 on a press is at present the drive bar; the flyout of the breadcrumbs and the "…" of the command

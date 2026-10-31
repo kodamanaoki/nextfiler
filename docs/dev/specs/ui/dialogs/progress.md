@@ -387,10 +387,10 @@ The "Japanese (gloss)" column gives an English rendering of the value in `assets
 | ---- | ------ | ---- |
 | `progress-dialog-title-default` | "File operation" | File Operation |
 | `progress-dialog-cancelling` | "Cancel in progress..." | Cancelling... |
-| `progress-remaining-jobs` | `{" "}(remaining {$count})` (a half-width space at the head, because it is concatenated to the operation label as it is) | `{" "}({$count} queued)` |
+| `progress-remaining-jobs` | {" "}(remaining {$count}) in full-width parentheses (a half-width space at the head, because it is concatenated to the operation label as it is) | `{" "}({$count} queued)` |
 | `progress-speed` | {$size}/sec | {$size}/s |
 | `progress-eta` | remaining {$time} | {$time} left |
-| `progress-rate-line` | {$speed} and {$eta} (the separator is U+3000) | {$speed}  {$eta} (the separator is 2 half-width spaces) |
+| `progress-rate-line` | {$speed}&lt;U+3000&gt;{$eta} (the separator is the full-width space U+3000) | {$speed}  {$eta} (the separator is 2 half-width spaces) |
 | `duration-hours-minutes` | about {$hours} hours {$minutes} minutes | about {$hours} hr {$minutes} min |
 | `duration-minutes` | about {$minutes} minutes | about {$minutes} min |
 | `duration-minutes-seconds` | about {$minutes} minutes {$seconds} seconds | about {$minutes} min {$seconds} sec |

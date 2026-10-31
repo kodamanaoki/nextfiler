@@ -96,7 +96,7 @@ When the user **presses** the field (`WM_LBUTTONDOWN`; or Down arrow / F4 / Spac
 
 ### Not blocking the UI thread (measured values)
 
-**`GetDiskFreeSpaceExW` is not necessarily fast.** On a real mapped network drive (`\\NAS\Share`), I measured **5,841ms when connected and cold** (1ms when warm). A local fixed disk and an optical drive with no media were both 0ms (the latter fails immediately with `ERROR_NOT_READY`).
+**`GetDiskFreeSpaceExW` is not necessarily fast.** On a real network drive (`\\NAS\Share`), the measurement was **5,841ms when connected and cold** (1ms when warm). A local fixed disk and an optical drive with no media were both 0ms (the latter fails immediately with `ERROR_NOT_READY`).
 
 What `with_fail_critical_errors` (`infrastructure/drives_root_filesystem.rs`) suppresses is only the "Please insert a disk" dialog and the wait for **disconnected** drives (the same NAS while disconnected returns `ERROR_NOT_READY` in 390µs; without wrapping, it does not return for tens of seconds), and **it cannot suppress the slowness of a connected drive**. `list_drives()` returns all the drives of `GetLogicalDrives()`, so if it were naively run synchronously, the application would freeze for several seconds the moment the drop-down is opened.
 
