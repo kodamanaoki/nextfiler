@@ -46,7 +46,9 @@ const DELETE_VERB: &[u8] = b"delete\0";
 /// missing file makes the shell show its own error box, and closing that box also returns 1223 —
 /// a real failure would be read as the user's cancel. With it, a missing file returns 2 with no
 /// box (what `ShellExecuteW` did), and the security warning still appears (it is a consent prompt,
-/// not an error UI) and returns 1223 on Cancel.
+/// not an error UI) and returns 1223 on Cancel — for a marked `.bat` and a marked `.exe` alike.
+/// An extension with no association behaves as with `ShellExecuteW` too: the call succeeds and
+/// the "How do you want to open this file?" chooser opens (measured the same day on both routes).
 pub(crate) fn execute(path: &Path, window: Option<isize>) -> Result<(), AppError> {
     let path_wide = crate::infrastructure::process_launch::to_wide(path.as_os_str());
     let mut info = SHELLEXECUTEINFOW {
@@ -1330,8 +1332,8 @@ pub(crate) fn show_properties(path: &Path, window: Option<isize>) -> Result<(), 
 
 /// Calls `ShellExecuteW` and on failure **returns the raw code without folding** (#1886).
 ///
-/// A split so that the caller can treat each verb differently; [`edit_error`] decides how the
-/// `edit` verb folds it.
+/// Only [`edit`] uses it now ([`execute`] moved to `ShellExecuteExW` to see a cancel, #2904);
+/// [`edit_error`] decides how the `edit` verb folds the code.
 fn shell_execute_code(
     path: &Path,
     verb: Option<PCWSTR>,

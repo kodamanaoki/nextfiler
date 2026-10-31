@@ -2684,6 +2684,11 @@ impl std::fmt::Debug for TransferSource {
 /// The capability to execute OS shell actions (execute, show properties, etc.)
 pub trait ShellActionFileSystem: Send + Sync {
     /// Executes the item with the default action (normally "open")
+    ///
+    /// When the user declines a prompt the OS shows before running (the security warning for a
+    /// file with the Mark of the Web), the result is [`AppError::OperationCancelled`], not a
+    /// failure — the caller reports nothing (#2904). The local file system returns it;
+    /// `ShellFileSystem` still cannot tell it apart (its result is not looked at).
     fn execute(&self, path: &Path, window: Option<isize>) -> Result<(), AppError>;
 
     /// Opens the item with the "edit" action
