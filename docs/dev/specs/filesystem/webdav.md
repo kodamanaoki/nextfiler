@@ -271,9 +271,9 @@ provider and its safe default protocol versions (TLS 1.2 and 1.3), and a custom 
 
 | Status | Meaning | Normal connection (`Strict`) | Dialog |
 | --- | --- | --- | --- |
-| `New` | no record for `host:port` | rejected: `unknown server certificate (not yet trusted)` | *Verify WebDAV Server Certificate*: the host and the fingerprint |
+| `New` | no record for `host:port` | rejected (the verifier says `unknown server certificate (not yet trusted)`; the caller sees `Io(ConnectionRefused)`, [§8.3](#83-errors)) | *Verify WebDAV Server Certificate*: the host and the fingerprint |
 | `Match` | same as the record | accepted | none |
-| `Mismatch { stored }` | differs from the record | rejected: `server certificate mismatch (possible man-in-the-middle)` | the warning with both fingerprints |
+| `Mismatch { stored }` | differs from the record | rejected (`server certificate mismatch (possible man-in-the-middle)`; likewise `Io(ConnectionRefused)`) | the warning with both fingerprints |
 
 The probe (`probe_cert`, `CaptureOnly`) accepts any certificate so that the handshake completes
 without a credential, then keeps what it saw. Unlike FTP it does send a request after the handshake
@@ -463,10 +463,14 @@ at `flush`.
 | the text contains `certificate`, `tls` or `handshake` | `AuthenticationError` |
 | anything else | `Io(Other)` |
 
-The third row is a text match and documented as best effort, because `reqwest` does not classify a
-rejected handshake in one fixed way. The message of a certificate refused by `TofuCertVerifier`
-([§5](#5-https-and-certificate-verification-tofu)) contains `certificate`, but whether it reaches
-the third row or is taken by the second depends on how `reqwest` classifies the failure. A GET or
+The third row is a text match and documented as best effort. **A certificate refused by
+`TofuCertVerifier` does not reach it**: `reqwest` classifies the failed handshake as a connect-stage
+error, so it becomes `Io(ConnectionRefused)` with the text `PROPFIND /: error sending request for
+url (https://…)`, and the verifier's own message (`unknown server certificate` / `server certificate
+mismatch`, [§5](#5-https-and-certificate-verification-tofu)) does not appear in it (measured against
+wsgidav with a `Strict` client, for both `New` and `Mismatch`, 2026-10-31). The user therefore sees a
+connection error rather than a certificate error. `ConnectionRefused` is not a kind that
+`try_exists` reads as "absent". A GET or
 PUT whose request fails outright is reported as `Io(Other)` with the underlying error text, without
 this mapping.
 
@@ -689,7 +693,12 @@ for SFTP and FTP.
 ## 11. Server compatibility
 
 Behavior that shaped the code. It is recorded in comments in the source and in the header of
-`live_server_test.rs`; none of it is re-measured by CI.
+`live_server_test.rs`; none of it is re-measured by CI. On 2026-10-31 (#2827) the ten `live_*` tests
+were run again and passed against wsgidav 4.3.5 (plain, self-signed HTTPS, Digest-only plain) and
+Nextcloud 33 (plain, `/remote.php/dav/files/alice`); on that Nextcloud, `PROPFIND` of `/` answered
+`405` while `/remote.php/dav/files/alice` and `/remote.php/webdav` answered `207`, and a `DELETE`d
+file appeared in `/remote.php/dav/trashbin/alice/trash`. The Apache and IIS rows were not
+re-measured.
 
 | Server or situation | Behavior | Handled by |
 | --- | --- | --- |
