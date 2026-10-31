@@ -3839,13 +3839,13 @@ pub(crate) fn is_pseudo_root_vpath(vpath: &VirtualPath) -> bool {
 
 #[cfg(test)]
 mod tests {
-    //! ツリー監視差分適用（#549 の `apply_tree_fs_events_for_dir`）と、監視対象集合の算出
-    //! （`desired_tree_watch_paths`, #701 で抽出）を検証する。
+    //! Verifies the application of tree-watch diffs (`apply_tree_fs_events_for_dir` from #549) and
+    //! the computation of the watch target set (`desired_tree_watch_paths`, extracted in #701).
     //!
-    //! ステートフルな [`MockTreeView`](crate::tests::mocks::MockTreeView)（実データ構造
-    //! `TreeItemModel` 裏打ち）と [`MockFileSystem`] を組み合わせ、HWND / 実 watcher に依存せず
-    //! 差分適用ロジックを end-to-end で回す。`job_manager` は `None`（非同期ロール解決は投入
-    //! されず素通り）。
+    //! Combines the stateful [`MockTreeView`](crate::tests::mocks::MockTreeView) (backed by the
+    //! real data structure `TreeItemModel`) with [`MockFileSystem`] to run the diff-application
+    //! logic end to end, without depending on an HWND or a real watcher. `job_manager` is `None`
+    //! (asynchronous role resolution is never submitted and passes straight through).
     use super::*;
     use crate::domain::archive_provider::ArchiveFileSystemFactory;
     use crate::domain::file_system::{FileItem, FileType};
@@ -3872,7 +3872,7 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
-    /// ディレクトリの `FileItem`（表示名 = パス末尾コンポーネント）。
+    /// A directory `FileItem` (display name = the last component of the path).
     fn dir_item(path: &str) -> FileItem {
         FileItem::new(
             leaf_name(path),
@@ -3891,9 +3891,10 @@ mod tests {
             .unwrap_or_else(|| path.to_string())
     }
 
-    /// pane_controller のテストヘルパーに倣った最小 `WindowState`。ツリービューは未設定
-    /// （`view = None`）。`job_manager` は `None`。返す `Arc<MockFileSystem>` は `services` /
-    /// `pane` と同一インスタンスなので、`mark_as_dir` などで `get_item` 応答を制御できる。
+    /// A minimal `WindowState` modeled on the pane_controller test helper. The tree view is unset
+    /// (`view = None`). `job_manager` is `None`. The returned `Arc<MockFileSystem>` is the same
+    /// instance as the one in `services` / `pane`, so `mark_as_dir` and the like can control the
+    /// `get_item` responses.
     fn create_test_state() -> (WindowState, Arc<MockFileSystem>) {
         let fs = Arc::new(MockFileSystem::new(vec![]));
         let history_manager = Arc::new(crate::application::history_manager::HistoryManager::new());
@@ -4097,13 +4098,13 @@ mod tests {
         (state, fs)
     }
 
-    // ===== 「タグ」節の子のアイコン色（#1771）=====
+    // ===== Icon colors of the children of the "Tags" section (#1771) =====
 
-    /// 「タグ」節だけを持つツリーと、赤・青の 2 タグを定義した状態を組む。
+    /// Builds a tree that has only the "Tags" section, with two tags defined: red and blue.
     ///
-    /// 返すのは `(state, 見出しノード, svg 要求ログ, 適用ログ)`。ログは
-    /// `Box<dyn TreeViewOperation>` へ入れた後は覗けないので、差し込む前に複製しておく
-    /// （`MockTreeView` の他の観測点と同じ流儀）。
+    /// Returns `(state, heading node, svg request log, apply log)`. The logs cannot be peeked at
+    /// once they are put into a `Box<dyn TreeViewOperation>`, so they are cloned before being
+    /// inserted (the same style as the other observation points of `MockTreeView`).
     fn tag_section_state() -> (
         WindowState,
         NodeHandle,
@@ -4144,32 +4145,37 @@ mod tests {
         (state, h_tag, svg_requests, applied)
     }
 
-    /// 子ノードのアイコンはタグごとに**違う色**で焼かれる（#1771）。
+    /// The icon of a child node is baked in a **different color** for each tag (#1771).
     ///
-    /// 1 枚を使い回していた頃はここが同じ iIcon になり、7 色すべてが同じ絵になっていた。
+    /// When a single image was reused, this ended up with the same iIcon, and all 7 colors became
+    /// the same picture.
     #[test]
     fn tag_nodes_get_one_icon_per_tag_color() {
         let (mut state, h_tag, svg_requests, applied) = tag_section_state();
         TreeController::refresh_tag_section(&mut state);
 
         let requests = svg_requests.lock().unwrap().clone();
-        assert_eq!(requests.len(), 2, "タグ 2 件ぶん焼く: {requests:?}");
+        assert_eq!(
+            requests.len(),
+            2,
+            "bakes once per tag (2 tags): {requests:?}"
+        );
         assert!(
             requests
                 .iter()
                 .all(|(res_id, _)| *res_id
                     == crate::presentation::icon_helper::TAG_SECTION_SVG_RES_ID),
-            "値札の絵は 1 枚を共有する: {requests:?}"
+            "the price-tag picture is shared as one image: {requests:?}"
         );
         assert_eq!(
             requests[0].1,
             Some(0x00B3_261E),
-            "赤タグはライトの実効色で焼く"
+            "the red tag is baked in the light effective color"
         );
         assert_eq!(
             requests[1].1,
             Some(0x001A_5FB4),
-            "青タグはライトの実効色で焼く"
+            "the blue tag is baked in the light effective color"
         );
 
         let applied = applied.lock().unwrap().clone();
@@ -4181,18 +4187,20 @@ mod tests {
             .unwrap()
             .node_children(h_tag);
         assert_eq!(children.len(), 2);
-        assert_eq!(applied.len(), 2, "2 ノードとも当てる: {applied:?}");
+        assert_eq!(applied.len(), 2, "applies to both nodes: {applied:?}");
         assert_ne!(
             applied[0].1.index, applied[1].1.index,
-            "別タグが同じ iIcon を引いている"
+            "different tags drew the same iIcon"
         );
     }
 
-    /// **並びが変わらなくてもアイコンは当て直す**（#1771）。
+    /// **The icons are re-applied even when the order does not change** (#1771).
     ///
-    /// テーマ切替（`apply_theme_all` がこの関数を通す）と、管理ダイアログで色だけ変えた確定は、
-    /// どちらも「並びが同じ」の早期 return を通る。素通りさせると古い色を焼いたアイコンが残る
-    /// ——`unchanged` の比較は名前と行き先しか見ておらず、色はそこに含まれない。
+    /// A theme switch (`apply_theme_all` goes through this function) and a commit in the management
+    /// dialog that changed only a color both pass through the early return for "the order is the
+    /// same". Letting them pass straight through would leave icons baked with the old color — the
+    /// `unchanged` comparison looks only at names and destinations, and the color is not part of
+    /// it.
     #[test]
     fn tag_node_icons_are_rebaked_when_only_the_color_changed() {
         use crate::domain::config::AppConfig;
@@ -4211,7 +4219,7 @@ mod tests {
         svg_requests.lock().unwrap().clear();
         applied.lock().unwrap().clear();
 
-        // ダークへ切り替える。タグの定義（名前・行き先・件数）は 1 つも動かない。
+        // Switch to dark. Not a single tag definition (name, destination, count) moves.
         state.ui.tags.refresh_colors(
             &ColorTokens::new(true, AccentColors::DEFAULT),
             &AppConfig::default(),
@@ -4227,29 +4235,34 @@ mod tests {
             .node_children(h_tag);
         assert_eq!(
             children_before, children_after,
-            "ノードは作り直さない（選択が消える）"
+            "nodes are not recreated (the selection would vanish)"
         );
 
         let requests = svg_requests.lock().unwrap().clone();
         assert_eq!(
             requests.first().map(|(_, tint)| *tint),
             Some(Some(0x00FF_8A80)),
-            "ダークの実効色で焼き直していない: {requests:?}"
+            "not re-baked in the dark effective color: {requests:?}"
         );
 
         let after = applied.lock().unwrap().clone();
-        assert_eq!(after.len(), before.len(), "全ノードへ当て直す: {after:?}");
+        assert_eq!(
+            after.len(),
+            before.len(),
+            "re-applies to every node: {after:?}"
+        );
         for (b, a) in before.iter().zip(&after) {
-            assert_eq!(b.0, a.0, "同じノードへ当てる");
+            assert_eq!(b.0, a.0, "applies to the same node");
             assert_ne!(
                 b.1.index, a.1.index,
-                "ノード {} に古い色のアイコンが残っている",
+                "node {} still has an icon in the old color",
                 b.0
             );
         }
     }
 
-    /// ハイコントラストでは色を焼かない＝素の値札アイコンへ戻す（#1771 / #1317 と同じ判断）。
+    /// High contrast does not bake a color, i.e. it returns to the plain price-tag icon (the same
+    /// decision as #1771 / #1317).
     #[test]
     fn tag_node_icons_drop_the_color_on_high_contrast() {
         use crate::domain::config::AppConfig;
@@ -4274,15 +4287,16 @@ mod tests {
         TreeController::refresh_tag_section(&mut state);
 
         let requests = svg_requests.lock().unwrap().clone();
-        assert!(!requests.is_empty(), "焼き直し自体が走っていない");
+        assert!(!requests.is_empty(), "the re-bake itself did not run");
         assert!(
             requests.iter().all(|(_, tint)| tint.is_none()),
-            "ハイコントラストで色を焼いている: {requests:?}"
+            "a color is baked in high contrast: {requests:?}"
         );
     }
 
-    /// `roots`（`(item_map に登録する VirtualPath, ツリーへ積む FileItem)` 列）でツリービューを
-    /// 据え、各ルートの node→VirtualPath を登録する。ルートハンドルは入力順で返る。
+    /// Sets up the tree view from `roots` (a sequence of `(VirtualPath to register in item_map,
+    /// FileItem to push onto the tree)`) and registers the node→VirtualPath of each root. The root
+    /// handles are returned in input order.
     fn install_view(
         state: &mut WindowState,
         roots: Vec<(VirtualPath, FileItem)>,
@@ -4297,8 +4311,8 @@ mod tests {
         handles
     }
 
-    /// `parent` を展開し `children` を取り付け（＝ロード済みにし）、各子の node→VirtualPath を
-    /// 登録する。取り付けた子ハンドルを入力順で返す。
+    /// Expands `parent`, attaches `children` (i.e. marks it loaded), and registers the
+    /// node→VirtualPath of each child. Returns the attached child handles in input order.
     fn expand_and_load(
         state: &mut WindowState,
         parent: NodeHandle,
@@ -4313,15 +4327,16 @@ mod tests {
             let vp = VirtualPath::from_string(&item.path.to_string_lossy());
             state.ui.tree_view_state.item_map.insert(h, vp);
         }
-        // 本番の populate 経路（`set_children` を呼ぶ 3 箇所）と同じく子取り付け世代を進める
-        // (#1206)。ここを省くと世代が 0 のままになり、背景 stat の照合テストが「世代を持たない
-        // 親」という本番に無い状態を見てしまう。
+        // Advance the child-attachment generation, as the production populate routes (the 3 places
+        // that call `set_children`) do (#1206). Omitting it leaves the generation at 0, and the
+        // background-stat check test would see a state that does not exist in production: "a parent
+        // with no generation".
         state.ui.tree_view_state.bump_population_generation(parent);
         handles
     }
 
-    /// `C:\p` を展開・ロード済みルートにし、`child_items` を子として取り付けた状態を用意する。
-    /// 返り値: `(state, fs, parent ハンドル, 子ハンドル列)`。
+    /// Prepares a state where `C:\p` is an expanded, loaded root with `child_items` attached as its
+    /// children. Returns `(state, fs, parent handle, child handles)`.
     fn parent_with_children(
         child_items: Vec<FileItem>,
     ) -> (
@@ -4340,7 +4355,7 @@ mod tests {
         (state, fs, parent, kids)
     }
 
-    /// `parent` 直下の表示順の子表示名を返す。
+    /// Returns the display names of the direct children of `parent`, in display order.
     fn child_names(state: &WindowState, parent: NodeHandle) -> Vec<String> {
         let tv = state.ui.tree_view_state.view.as_ref().unwrap();
         tv.node_children(parent)
@@ -4349,8 +4364,9 @@ mod tests {
             .collect()
     }
 
-    /// 本番と同じ 2 段構え（#1206）で 1 ディレクトリ分を適用する。stat は背景スレッドの代わりに
-    /// ここで同期に済ませ（`collect`）、判定ロジックへはその結果を渡す。
+    /// Applies one directory's worth of events with the same two-stage structure as production
+    /// (#1206). The stat is done synchronously here (`collect`) instead of on a background thread,
+    /// and its result is handed to the decision logic.
     fn apply(state: &mut WindowState, dir: &str, events: Vec<FsEvent>) -> (bool, Vec<PathBuf>) {
         use crate::presentation::windows::window_state::fs_event_stat;
 
@@ -4368,7 +4384,8 @@ mod tests {
         (changed, refreshed)
     }
 
-    /// 実 watcher（`ReadDirectoryChangesW`）を張らずに `TreeNodeWatcher` を組み立てるためのスタブ。
+    /// A stub for assembling a `TreeNodeWatcher` without arming a real watcher
+    /// (`ReadDirectoryChangesW`).
     struct StubWatch;
 
     impl crate::domain::watcher::DirectoryWatch for StubWatch {
@@ -4377,11 +4394,13 @@ mod tests {
         }
     }
 
-    /// ツリー側も差分適用の per-item stat を **UI スレッドで走らせない** (#1206)。
+    /// The tree side also does **not run** the per-item stat of diff application **on the UI
+    /// thread** (#1206).
     ///
-    /// 「ディレクトリか」を決める `get_item` はネットワークドライブで十数秒ブロックする。
-    /// 同期実装なら `handle_tree_fs_change` から戻った時点で子が入っているので、**モックの
-    /// 速い FS でも**背景化できているかを判別できる。
+    /// `get_item`, which decides "is it a directory", blocks for ten-odd seconds on a network
+    /// drive. With a synchronous implementation the child is already present when
+    /// `handle_tree_fs_change` returns, so this can tell whether the work was moved to the
+    /// background **even with the mock's fast FS**.
     #[test]
     fn tree_diff_does_not_stat_on_ui_thread() {
         let (mut state, fs, parent, _) = parent_with_children(vec![dir_item("C:\\p\\a")]);
@@ -4399,14 +4418,15 @@ mod tests {
         assert_eq!(
             child_names(&state, parent),
             vec!["a"],
-            "stat は背景で走るべきで、その場では子が増えない"
+            "the stat should run in the background, so no child is added on the spot"
         );
     }
 
-    /// 削除だけのバッチは stat が要らないので、背景へ出さずその場で適用する (#1206)。
+    /// A removal-only batch needs no stat, so it is applied on the spot instead of being sent to
+    /// the background (#1206).
     ///
-    /// 「全部背景へ回す」実装だとここが赤くなる。ファイルシステムに触らない差分まで遅らせる
-    /// 理由は無い。
+    /// An implementation that "sends everything to the background" turns this red. There is no
+    /// reason to delay even diffs that do not touch the file system.
     #[test]
     fn tree_removal_only_batch_applies_without_background_stat() {
         let (mut state, _fs, parent, _) =
@@ -4424,7 +4444,8 @@ mod tests {
         assert_eq!(child_names(&state, parent), vec!["b"]);
     }
 
-    /// `dir` 直下に `Added(name)` 1 件のバッチを作り、その時点の親世代を控える。
+    /// Builds a batch with a single `Added(name)` directly under `dir` and notes the parent
+    /// generation at that moment.
     fn stat_batch(
         state: &WindowState,
         dir: &str,
@@ -4439,10 +4460,12 @@ mod tests {
         }
     }
 
-    /// 背景 stat の結果は、**stat 中に子ノードが差し替わっていれば捨てる**（PR#1213 レビュー指摘）。
+    /// The result of a background stat is **discarded if the child nodes were replaced during the
+    /// stat** (PR#1213 review finding).
     ///
-    /// 畳んで再展開すると同じノード・同じパスのまま子だけが権威的な内容へ入れ替わる。そこへ古い
-    /// `Added` を当てると、実体の無いノードが生える。
+    /// Collapsing and re-expanding keeps the same node and the same path while only the children
+    /// are swapped for the authoritative content. Applying a stale `Added` to that grows a node
+    /// with no real entity behind it.
     #[test]
     fn tree_statted_batch_is_dropped_when_children_repopulated() {
         use crate::presentation::windows::window_state::fs_event_stat;
@@ -4456,14 +4479,14 @@ mod tests {
             fs_event_stat::tree_stat_targets,
         );
 
-        // stat 中にこの親の子が差し替わった（再展開・再取得）。
+        // The children of this parent were replaced during the stat (re-expanded / re-fetched).
         state
             .ui
             .tree_view_state
             .bump_population_generation(parent_node(&state, "C:\\p"));
         let ticket =
             fs_event_stat::begin_stat(&state.ui.fs_event_stat, fs_event_stat::StatKey::Tree)
-                .expect("stat が進行中でない状態なら取れる");
+                .expect("can be taken when no stat is in progress");
         TreeController::handle_tree_fs_events_statted(
             &mut state,
             HWND(std::ptr::null_mut()),
@@ -4477,17 +4500,18 @@ mod tests {
         assert_eq!(
             child_names(&state, parent),
             vec!["a"],
-            "差し替え後の子が権威的。古いバッチでノードを生やしてはいけない"
+            "the replaced children are authoritative; a stale batch must not grow a node"
         );
         assert!(
             !fs_event_stat::is_in_flight(&state.ui.fs_event_stat, fs_event_stat::StatKey::Tree),
-            "捨てる場合も印は下ろす"
+            "the mark is lowered even when the result is discarded"
         );
     }
 
-    /// 世代は**親ごと**。無関係な親の再 population で他の親のバッチを巻き添えにしない
-    /// （PR#1213 再レビュー指摘）。巻き添えにすると、ドレイン済みイベントが失われて
-    /// 「追加の通知が来なければ二度と反映されない更新」ができる。
+    /// The generation is **per parent**. Re-populating an unrelated parent must not take another
+    /// parent's batch down with it (PR#1213 re-review finding). Taking it down loses the drained
+    /// events and produces "an update that is never reflected unless another notification
+    /// arrives".
     #[test]
     fn tree_statted_batch_survives_repopulation_of_another_parent() {
         use crate::presentation::windows::window_state::fs_event_stat;
@@ -4501,14 +4525,15 @@ mod tests {
             fs_event_stat::tree_stat_targets,
         );
 
-        // stat 中に**別の親**（この結果と無関係なノード）の子が差し替わった。
+        // During the stat, the children of **another parent** (a node unrelated to this result)
+        // were replaced.
         state
             .ui
             .tree_view_state
             .bump_population_generation(parent_node(&state, "C:\\p\\a"));
         let ticket =
             fs_event_stat::begin_stat(&state.ui.fs_event_stat, fs_event_stat::StatKey::Tree)
-                .expect("stat が進行中でない状態なら取れる");
+                .expect("can be taken when no stat is in progress");
         TreeController::handle_tree_fs_events_statted(
             &mut state,
             HWND(std::ptr::null_mut()),
@@ -4522,15 +4547,17 @@ mod tests {
         assert_eq!(
             child_names(&state, parent),
             vec!["a", "b"],
-            "無関係な親の再 population でバッチを捨ててはいけない"
+            "the batch must not be discarded by re-populating an unrelated parent"
         );
     }
 
-    /// stat 中に**畳んで再展開**しても検出できること（PR#1213 再々レビュー指摘）。
+    /// It must be detected even when the node is **collapsed and re-expanded** during the stat
+    /// (PR#1213 third review finding).
     ///
-    /// 折りたたむと `reconcile_tree_watchers` が監視と一緒に世代エントリも落とす。世代が親ごとに
-    /// 1 から数え直す実装だと、再展開で元と同じ値へ戻ってしまい（ABA）、**まさに検出したかった
-    /// ケース**を取り逃がす。単調トークンを配ることで、生死をまたいでも同じ値にならない。
+    /// Collapsing makes `reconcile_tree_watchers` drop the generation entry together with the
+    /// watch. An implementation that counts the generation again from 1 per parent returns to the
+    /// original value on re-expansion (ABA) and misses **exactly the case that was meant to be
+    /// detected**. Handing out a monotonic token keeps the value from repeating across lifetimes.
     #[test]
     fn tree_statted_batch_is_dropped_after_collapse_and_reexpand() {
         use crate::presentation::windows::window_state::fs_event_stat;
@@ -4545,10 +4572,11 @@ mod tests {
         );
         assert!(
             batch.population_generation > 0,
-            "展開済みの親は population 済み＝世代を持つ"
+            "an expanded parent has been populated, i.e. it has a generation"
         );
 
-        // stat 中に畳む → 監視対象から外れ、reconcile が世代エントリごと落とす。
+        // Collapse during the stat → it leaves the watch targets, and reconcile drops the
+        // generation entry along with it.
         {
             let tv = state.ui.tree_view_state.view.as_ref().unwrap();
             tv.collapse_node(parent);
@@ -4560,10 +4588,11 @@ mod tests {
                 .tree_view_state
                 .population_generation_of(Path::new("C:\\p")),
             0,
-            "監視から外れた親の世代は落ちる（この状態から再展開しても値は戻らないこと）"
+            "the generation of a parent that left the watch is dropped (re-expanding from this \
+             state must not bring the value back)"
         );
 
-        // 再展開して子を取り付け直す（権威的な子は "a" のみ）。
+        // Re-expand and attach the children again (the only authoritative child is "a").
         {
             let tv = state.ui.tree_view_state.view.as_ref().unwrap();
             tv.expand_node(parent);
@@ -4573,7 +4602,7 @@ mod tests {
 
         let ticket =
             fs_event_stat::begin_stat(&state.ui.fs_event_stat, fs_event_stat::StatKey::Tree)
-                .expect("stat が進行中でない状態なら取れる");
+                .expect("can be taken when no stat is in progress");
         TreeController::handle_tree_fs_events_statted(
             &mut state,
             HWND(std::ptr::null_mut()),
@@ -4587,18 +4616,21 @@ mod tests {
         assert_eq!(
             child_names(&state, parent),
             vec!["a"],
-            "畳んで再展開した後の子が権威的。古いバッチでノードを生やしてはいけない"
+            "the children after collapse and re-expand are authoritative; a stale batch must not \
+             grow a node"
         );
     }
 
-    // ---- 自動更新のチューニング (#1375) ------------------------------------
+    // ---- Tuning of auto-refresh (#1375) ------------------------------------
 
-    /// 一時停止中と除外パターン該当時は、展開中でもツリーのノード監視を張らない (#1375)。
+    /// While paused, and for paths matching an exclusion pattern, tree node watches are not armed
+    /// even for expanded nodes (#1375).
     ///
-    /// ツリー側は一覧と**別の**判定関数（`desired_tree_watch_paths`）を通るので、一覧のテストが
-    /// 緑でもここだけ抜けうる。既定のモック FS は監視能力を持たず、張ろうとしても
-    /// `tree_watch.watchers` が空のままで「張らなかった」と見分けられないため、監視能力を
-    /// 持つモックへ差し替えてから観測する。
+    /// The tree goes through a **different** decision function (`desired_tree_watch_paths`) from
+    /// the list, so only this side can slip through even when the list's tests are green. The
+    /// default mock FS has no watch capability, and even if an arm is attempted
+    /// `tree_watch.watchers` stays empty, so "not armed" cannot be told apart; the observation is
+    /// therefore made after swapping in a mock that has watch capability.
     #[test]
     fn tree_nodes_are_not_watched_while_paused_or_excluded() {
         let expanded_parent_is_watched = |state: &mut WindowState| {
@@ -4614,18 +4646,18 @@ mod tests {
         state.services.file_system = Arc::new(MockFileSystem::new(vec![]).watchable());
         assert!(
             expanded_parent_is_watched(&mut state),
-            "前提: 展開中の実ローカルディレクトリは監視対象"
+            "precondition: an expanded real local directory is a watch target"
         );
 
         state.ui.watch.toggle_paused();
         assert!(
             !expanded_parent_is_watched(&mut state),
-            "一時停止中は 1 ノードも監視しない"
+            "not a single node is watched while paused"
         );
         state.ui.watch.toggle_paused();
         assert!(
             expanded_parent_is_watched(&mut state),
-            "再開すれば戻る（片道の判定になっていないこと）"
+            "resuming brings it back (the decision must not be one-way)"
         );
 
         state
@@ -4640,14 +4672,14 @@ mod tests {
             });
         assert!(
             !expanded_parent_is_watched(&mut state),
-            "除外パターンに掛かるノードは監視しない"
+            "a node matching an exclusion pattern is not watched"
         );
     }
 
-    /// `dir` のツリーノードハンドル。
+    /// The tree node handle of `dir`.
     fn parent_node(state: &WindowState, dir: &str) -> NodeHandle {
         TreeController::find_tree_item_by_virtual_path(state, &VirtualPath::from_string(dir))
-            .expect("ノードが見つかるはず")
+            .expect("the node should be found")
     }
 
     // ---- apply_tree_fs_events_for_dir: Added -------------------------------
@@ -4662,10 +4694,10 @@ mod tests {
         assert!(changed);
         assert!(
             refreshed.is_empty(),
-            "差分適用のみ。フォールバック refresh は起きない"
+            "diff application only; no fallback refresh happens"
         );
         assert_eq!(child_names(&state, parent), vec!["a", "b"]);
-        // 挿入子の node→VirtualPath が登録される。
+        // The node→VirtualPath of the inserted child is registered.
         let inserted = TreeController::find_tree_child_by_name(&state, parent, "b").unwrap();
         assert_eq!(
             state.ui.tree_view_state.item_map.get(&inserted),
@@ -4676,7 +4708,8 @@ mod tests {
     #[test]
     fn added_file_is_ignored() {
         let (mut state, _fs, parent, _) = parent_with_children(vec![dir_item("C:\\p\\a")]);
-        // "f.txt" は mark_as_dir しない → get_item はファイル扱い → ツリー非表示。
+        // "f.txt" is not passed to mark_as_dir → get_item treats it as a file → hidden from the
+        // tree.
         let (changed, refreshed) = apply(&mut state, "C:\\p", vec![FsEvent::Added("f.txt".into())]);
 
         assert!(!changed);
@@ -4698,7 +4731,8 @@ mod tests {
     #[test]
     fn added_stat_failure_falls_back_to_refresh() {
         let (mut state, fs, parent, _) = parent_with_children(vec![dir_item("C:\\p\\a")]);
-        // get_item を失敗させる（直後に消えた等）。refresh の collect_directory も失敗し空になる。
+        // Make get_item fail (e.g. the entry vanished right after). The collect_directory of the
+        // refresh also fails and returns empty.
         fs.set_should_fail(true);
 
         let (changed, refreshed) = apply(&mut state, "C:\\p", vec![FsEvent::Added("b".into())]);
@@ -4714,14 +4748,14 @@ mod tests {
     fn removed_existing_directory_is_dropped() {
         let (mut state, _fs, parent, kids) =
             parent_with_children(vec![dir_item("C:\\p\\a"), dir_item("C:\\p\\b")]);
-        let removed_handle = kids[0]; // "a"（入力順ハンドル）
+        let removed_handle = kids[0]; // "a" (handle in input order)
 
         let (changed, refreshed) = apply(&mut state, "C:\\p", vec![FsEvent::Removed("a".into())]);
 
         assert!(changed);
         assert!(refreshed.is_empty());
         assert_eq!(child_names(&state, parent), vec!["b"]);
-        // 除去された子の bookkeeping が掃除される。
+        // The bookkeeping of the removed child is cleaned up.
         assert!(
             !state
                 .ui
@@ -4761,10 +4795,10 @@ mod tests {
         assert!(changed);
         assert!(
             refreshed.is_empty(),
-            "未ロードなので差分 update。refresh は起きない"
+            "not loaded, so a diff update; no refresh happens"
         );
         assert_eq!(child_names(&state, parent), vec!["b"]);
-        // ハンドルは不変・item_map は新パスへ更新。
+        // The handle is unchanged and item_map is updated to the new path.
         assert_eq!(
             state.ui.tree_view_state.item_map.get(&child),
             Some(&VirtualPath::from_string("C:\\p\\b"))
@@ -4775,9 +4809,9 @@ mod tests {
     fn renamed_loaded_subtree_falls_back_to_refresh() {
         let (mut state, fs, parent, kids) = parent_with_children(vec![dir_item("C:\\p\\a")]);
         let child = kids[0];
-        // 子 "a" をロード済み（孫あり）にする → リネームはフォールバック refresh になる。
+        // Make child "a" loaded (with a grandchild) → the rename becomes a fallback refresh.
         expand_and_load(&mut state, child, vec![dir_item("C:\\p\\a\\g")]);
-        // refresh 後の再列挙で "b" を返す。
+        // The re-enumeration after the refresh returns "b".
         fs.set_directory_listing(PathBuf::from("C:\\p"), vec![dir_item("C:\\p\\b")]);
 
         let (changed, refreshed) = apply(
@@ -4797,7 +4831,8 @@ mod tests {
     #[test]
     fn renamed_directory_to_file_removes_node() {
         let (mut state, _fs, parent, _) = parent_with_children(vec![dir_item("C:\\p\\a")]);
-        // "b" は mark_as_dir しない → 新名はファイル → 旧ディレクトリノードを外す。
+        // "b" is not passed to mark_as_dir → the new name is a file → the old directory node is
+        // removed.
 
         let (changed, refreshed) = apply(
             &mut state,
@@ -4816,7 +4851,8 @@ mod tests {
     #[test]
     fn renamed_from_untracked_to_directory_inserts_node() {
         let (mut state, fs, parent, _) = parent_with_children(vec![dir_item("C:\\p\\a")]);
-        // 旧名 "x" はツリーに無い（元々ファイル/未表示）。新名 "b" はディレクトリ → 追加。
+        // The old name "x" is not in the tree (originally a file / not shown). The new name "b" is
+        // a directory → added.
         fs.mark_as_dir(PathBuf::from("C:\\p\\b"));
 
         let (changed, _) = apply(
@@ -4832,7 +4868,7 @@ mod tests {
         assert_eq!(child_names(&state, parent), vec!["a", "b"]);
     }
 
-    // ---- apply_tree_fs_events_for_dir: Overflow / Modified / ガード ---------
+    // ---- apply_tree_fs_events_for_dir: Overflow / Modified / guards --------
 
     #[test]
     fn overflow_falls_back_to_refresh() {
@@ -4859,14 +4895,14 @@ mod tests {
 
     #[test]
     fn unexpanded_parent_is_noop() {
-        // 親をロード済みにするが展開しない → ready=false で何もしない。
+        // Make the parent loaded but do not expand it → ready=false and nothing happens.
         let (mut state, fs) = create_test_state();
         let roots = install_view(
             &mut state,
             vec![(VirtualPath::from_string("C:\\p"), dir_item("C:\\p"))],
         );
         let parent = roots[0];
-        // set_children でロード済みにするが expand しない。
+        // Mark it loaded with set_children but do not expand.
         {
             let tv = state.ui.tree_view_state.view.as_ref().unwrap();
             tv.set_children(parent, vec![dir_item("C:\\p\\a")]);
@@ -4885,7 +4921,7 @@ mod tests {
         let (mut state, fs, _parent, _) = parent_with_children(vec![dir_item("C:\\p\\a")]);
         fs.mark_as_dir(PathBuf::from("C:\\other\\b"));
 
-        // item_map に無いディレクトリ → 親ノードが見つからず false。
+        // A directory not in item_map → the parent node is not found and the result is false.
         let (changed, refreshed) = apply(&mut state, "C:\\other", vec![FsEvent::Added("b".into())]);
 
         assert!(!changed);
@@ -4935,7 +4971,7 @@ mod tests {
             &mut state,
             vec![(VirtualPath::from_string("C:\\p"), dir_item("C:\\p"))],
         );
-        // ロード済みだが折りたたみ（未展開）→ 監視対象外。
+        // Loaded but collapsed (not expanded) → not a watch target.
         {
             let tv = state.ui.tree_view_state.view.as_ref().unwrap();
             tv.set_children(roots[0], vec![dir_item("C:\\p\\a")]);
@@ -4945,14 +4981,15 @@ mod tests {
         assert!(desired.is_empty());
     }
 
-    /// 「すべて折りたたむ」（#1752）は畳んだサブツリーの監視まで止めること。
+    /// "Collapse All" (#1752) must also stop the watches of the collapsed subtree.
     ///
-    /// プログラム的な折りたたみは `ILVN_TREE_EXPANSION_CHANGED` を送らないので、利用者が ▶ を
-    /// 押したときの後始末（`on_tree_expansion_changed`）はここには来ない。呼び忘れると、
-    /// 見えていないノードのディレクトリ監視が張られたまま残る（#537）。
+    /// A programmatic collapse does not send `ILVN_TREE_EXPANSION_CHANGED`, so the cleanup
+    /// (`on_tree_expansion_changed`) that runs when the user presses ▶ does not come here. If it
+    /// is forgotten, the directory watches of nodes that are no longer visible stay armed (#537).
     ///
-    /// 既定のモック FS は監視能力を持たず、張ろうとしても `tree_watch.watchers` が空のままで
-    /// 「張らなかった」と見分けられないため、監視能力を持つモックへ差し替えてから観測する。
+    /// The default mock FS has no watch capability, and even if an arm is attempted
+    /// `tree_watch.watchers` stays empty, so "not armed" cannot be told apart; the observation is
+    /// therefore made after swapping in a mock that has watch capability.
     #[test]
     fn collapse_all_stops_the_watchers_of_the_folded_subtree() {
         let hwnd = HWND(std::ptr::null_mut());
@@ -4965,7 +5002,7 @@ mod tests {
         assert_eq!(
             state.ui.tree_watch.watchers.len(),
             2,
-            "前提: 展開中の親と子がどちらも監視対象"
+            "precondition: the expanded parent and child are both watch targets"
         );
 
         TreeController::collapse_all_nodes(&mut state, hwnd);
@@ -4973,19 +5010,23 @@ mod tests {
         {
             let tv = state.ui.tree_view_state.view.as_ref().unwrap();
             assert!(!tv.is_node_expanded(parent));
-            assert!(!tv.is_node_expanded(child), "孫の段まで畳むこと");
+            assert!(
+                !tv.is_node_expanded(child),
+                "must collapse down to the grandchild level"
+            );
         }
         assert!(
             state.ui.tree_watch.watchers.is_empty(),
-            "畳んだのに監視が残っている＝折りたたみ後の後始末を呼んでいない"
+            "watches remain after collapsing, i.e. the post-collapse cleanup was not called"
         );
     }
 
     #[test]
     fn desired_excludes_pseudo_and_cloud_roots() {
         let (mut state, _fs) = create_test_state();
-        // 疑似 Physical（sharepoint-root://, is_absolute=false）とクラウド（GoogleDrive）は
-        // 展開・可視でも監視対象にしない。実絶対パスの "C:\\p" のみ対象。
+        // A pseudo Physical (sharepoint-root://, is_absolute=false) and the cloud (GoogleDrive) are
+        // not watch targets even when expanded and visible. Only the real absolute path "C:\\p"
+        // is a target.
         let gd = VirtualPath::GoogleDrive {
             segments: vec![("root".into(), "Google Drive".into())],
         };
@@ -5028,20 +5069,22 @@ mod tests {
         );
         let parent = roots[0];
         let kids = expand_and_load(&mut state, parent, vec![dir_item("C:\\p\\a")]);
-        // 子 a を展開・ロード（可視・展開中）。
+        // Expand and load child a (visible, expanded).
         expand_and_load(&mut state, kids[0], vec![dir_item("C:\\p\\a\\g")]);
-        // 親を折りたたむ → a は expanded フラグを保持したまま不可視になる。
+        // Collapse the parent → a becomes invisible while keeping its expanded flag.
         {
             let tv = state.ui.tree_view_state.view.as_ref().unwrap();
             tv.collapse_node(parent);
         }
 
         let desired = TreeController::desired_tree_watch_paths(&state);
-        // 親は折りたたみ（未展開）で対象外、子 a は不可視で対象外 → 空。
+        // The parent is collapsed (not expanded) and excluded; child a is invisible and excluded →
+        // empty.
         assert!(desired.is_empty());
     }
 
-    /// ノードを展開しロード済みにする（子は 1 件のダミー）。監視対象集合テスト用。
+    /// Expands a node and marks it loaded (with a single dummy child). For the watch target set
+    /// tests.
     fn expand_and_load_marker(state: &mut WindowState, node: NodeHandle) {
         let tv = state.ui.tree_view_state.view.as_ref().unwrap();
         tv.expand_node(node);
@@ -5050,7 +5093,8 @@ mod tests {
 
     // ---- collect_collapsed_sections (#659) ---------------------------------
 
-    /// セクション見出しのルート（疑似パスは `Physical` 表現で item_map に載る）。
+    /// The root of a section heading (the pseudo path goes into item_map in its `Physical`
+    /// representation).
     fn section_root(root_path: &str) -> (VirtualPath, FileItem) {
         (
             VirtualPath::Physical(PathBuf::from(root_path)),
@@ -5058,8 +5102,8 @@ mod tests {
         )
     }
 
-    /// 折りたたみ中のセクション見出しだけが収集される。展開済みセクションと、
-    /// 折りたたみ中でもセクションでないノードは含めない。
+    /// Only collapsed section headings are collected. Expanded sections, and nodes that are not
+    /// sections even when collapsed, are not included.
     #[test]
     fn collect_collapsed_sections_reports_only_collapsed_section_headers() {
         use crate::infrastructure::drives_root_filesystem::DRIVES_ROOT_PATH;
@@ -5071,11 +5115,11 @@ mod tests {
             vec![
                 section_root(DRIVES_ROOT_PATH),
                 section_root(PINNED_ROOT_PATH),
-                // セクションではない通常ノード。折りたたみでも収集対象外。
+                // An ordinary node that is not a section. Not collected even when collapsed.
                 (VirtualPath::from_string("C:\\p"), dir_item("C:\\p")),
             ],
         );
-        // ピン留めだけ展開する（ドライブと C:\p は未展開＝折りたたみのまま）。
+        // Expand only Pinned (Drives and C:\p stay unexpanded, i.e. collapsed).
         {
             let tv = state.ui.tree_view_state.view.as_ref().unwrap();
             tv.expand_node(roots[1]);
@@ -5086,18 +5130,19 @@ mod tests {
         assert_eq!(
             collapsed,
             vec![DRIVES_ROOT_PATH.to_string()],
-            "折りたたみ中のセクションのみ。展開済みの pinned:// と非セクションの C:\\p は入らない"
+            "only collapsed sections; the expanded pinned:// and the non-section C:\\p are excluded"
         );
     }
 
     // ---- collect_expanded_nodes / apply_pending_expansions (#1456) ---------
 
-    /// 収集されるのは「可視ツリー上にあり、かつ展開中」のローカル絶対パスだけ。
+    /// Only local absolute paths that are "on the visible tree and expanded" are collected.
     ///
-    /// 4 つの除外を 1 本で押さえる: 折りたたみ中・**畳んだ親の下**（不可視だが expanded
-    /// フラグは残る）・セクション見出しの疑似ルート・クラウド。不可視の 1 件を落とすのが
-    /// この述語の要で、`is_node_expanded` だけで拾うと「親を畳んで終了したのに次回起動で
-    /// その中身が開く」になる。
+    /// This pins the four exclusions with a single test: collapsed, **under a collapsed parent**
+    /// (invisible, but the expanded flag remains), the pseudo roots of section headings, and the
+    /// cloud. Dropping the invisible one is the crux of this predicate; picking up by
+    /// `is_node_expanded` alone would mean "the parent was collapsed before quitting, yet its
+    /// contents open on the next launch".
     #[test]
     fn collect_expanded_nodes_reports_visible_expanded_local_dirs_only() {
         use crate::infrastructure::drives_root_filesystem::DRIVES_ROOT_PATH;
@@ -5120,7 +5165,8 @@ mod tests {
                 ),
             ],
         );
-        // セクション見出し・UNC・クラウドルートも「展開中」にしてみせる（それでも収集されない）。
+        // Make the section heading, the UNC and the cloud root "expanded" too (they are still not
+        // collected).
         expand_and_load(&mut state, roots[0], vec![dir_item(r"C:\")]);
         expand_and_load(&mut state, roots[1], vec![dir_item(r"C:\open\a")]);
         expand_and_load(&mut state, roots[4], vec![dir_item(r"\\server\share\a")]);
@@ -5129,7 +5175,8 @@ mod tests {
             roots[5],
             vec![dir_item("gdrive://cloud-root/a")],
         );
-        // outer の子 inner を展開してから outer を畳む → inner は expanded のまま不可視になる。
+        // Expand outer's child inner and then collapse outer → inner becomes invisible while
+        // staying expanded.
         let inner = expand_and_load(&mut state, roots[3], vec![dir_item(r"C:\outer\inner")]);
         expand_and_load(&mut state, inner[0], vec![dir_item(r"C:\outer\inner\x")]);
         {
@@ -5142,12 +5189,13 @@ mod tests {
         assert_eq!(
             expanded,
             vec![r"C:\open".to_string()],
-            "折りたたみ中の C:\\shut・不可視の C:\\outer\\inner・セクション見出し・クラウド・UNC は入らない"
+            "the collapsed C:\\shut, the invisible C:\\outer\\inner, the section heading, the cloud and the UNC are excluded"
         );
     }
 
-    /// 即時絞り込み（#1447）で表示から外れても、監視対象と展開状態の永続化は構造上の可視で
-    /// 判定し続ける。絞り込みは表示だけの層で、展開を畳んだのではない。
+    /// Even when a node leaves the display through the instant filter (#1447), watch targets and
+    /// the persistence of the expansion state keep being decided by structural visibility. The
+    /// filter is a display-only layer; it did not collapse the expansion.
     #[test]
     fn watchable_and_persisted_nodes_ignore_tree_filter() {
         let (mut state, _fs) = create_test_state();
@@ -5173,10 +5221,12 @@ mod tests {
         assert_eq!(TreeController::watchable_tree_nodes(&state), watch_before);
     }
 
-    /// 絞り込み中（#1447）に表示外のノードを `select_node` すると、前の選択を残さず外す。
+    /// When `select_node` is called on a node outside the display during filtering (#1447), the
+    /// previous selection is cleared instead of being kept.
     ///
-    /// 落ちる条件: 前の選択が残る（強調が現在地と食い違い、その行をクリックしても
-    /// `last_selected_node` と同じなので移動しない）／絞り込み中でも表示中のノードは選べない。
+    /// Fails when: the previous selection remains (the highlight disagrees with the current
+    /// location, and clicking that row does not navigate because it equals `last_selected_node`)
+    /// / a node that is displayed cannot be selected even during filtering.
     #[test]
     fn select_node_outside_the_tree_filter_clears_the_selection() {
         let (mut state, _fs) = create_test_state();
@@ -5192,16 +5242,26 @@ mod tests {
         let tv = state.ui.tree_view_state.view.as_ref().unwrap();
         tv.set_tree_filter(Some("foo"));
         tv.select_node(kids[0]);
-        assert_eq!(tv.selected_node(), Some(kids[0]), "表示中のノードは選べる");
+        assert_eq!(
+            tv.selected_node(),
+            Some(kids[0]),
+            "a displayed node can be selected"
+        );
 
         tv.select_node(kids[1]);
-        assert_eq!(tv.selected_node(), None, "表示外なら前の選択を外す");
+        assert_eq!(
+            tv.selected_node(),
+            None,
+            "outside the display, the previous selection is cleared"
+        );
     }
 
-    /// 並びは浅い順（同じ深さはパス順）で、上限を超えたぶんは**深い側**が落ちる。
+    /// The order is shallow first (the same depth by path order), and what exceeds the cap is
+    /// dropped from the **deep side**.
     ///
-    /// 順序は装飾ではない。復元は祖先から順に開く前提なので、深い枝を先に置いて truncate
-    /// すると祖先を失った枝が残り、その枝は二度と開き直せない。
+    /// The order is not decoration. Restoration assumes that nodes open from the ancestors down,
+    /// so putting a deep branch first and then truncating leaves a branch that has lost its
+    /// ancestors, and that branch can never be reopened.
     #[test]
     fn collect_expanded_nodes_orders_shallow_first_and_drops_the_deepest() {
         let (mut state, _fs) = create_test_state();
@@ -5223,11 +5283,11 @@ mod tests {
                 r"C:\b".to_string(),
                 r"C:\a\deep".to_string(),
             ],
-            "深さ 2 の 2 件がパス順で先、深さ 3 が後"
+            "the two entries at depth 2 come first in path order, then depth 3"
         );
     }
 
-    /// 上限 `MAX_PERSISTED_EXPANDED_NODES` で切られる。
+    /// It is cut at the cap `MAX_PERSISTED_EXPANDED_NODES`.
     #[test]
     fn collect_expanded_nodes_truncates_at_the_cap() {
         let over = TreeController::MAX_PERSISTED_EXPANDED_NODES + 50;
@@ -5250,12 +5310,14 @@ mod tests {
         assert_eq!(expanded.last().map(String::as_str), Some(r"C:\d0199"));
     }
 
-    /// 復元の途中で保存しても、**まだ開けていない前回分が消えない**（#1456）。
+    /// Saving in the middle of a restore **does not lose the previous entries that have not been
+    /// opened yet** (#1456).
     ///
-    /// 深い枝の復元は 1 段ごとに非同期のラウンドトリップが要る。その途中で終了すると
-    /// `WM_DESTROY` → `save_config` が走るので、ツリーの実状態だけを見ると未復元の枝が
-    /// 「展開していない」として恒久的に消える——起動してすぐ閉じるたびに展開状態が段階的に
-    /// 痩せていく壊れ方になる。実状態と待ち行列の両方に居るパスが重複しないことも併せて見る。
+    /// Restoring a deep branch needs an asynchronous round trip per level. Quitting in the middle
+    /// runs `WM_DESTROY` → `save_config`, so looking only at the real state of the tree makes the
+    /// unrestored branches vanish permanently as "not expanded" — a breakage in which the
+    /// expansion state gradually thins out each time the app is closed right after launch. It
+    /// also checks that a path present in both the real state and the queue is not duplicated.
     #[test]
     fn collect_expanded_nodes_keeps_the_entries_still_waiting_to_be_restored() {
         let (mut state, _fs) = create_test_state();
@@ -5267,7 +5329,8 @@ mod tests {
             let tv = state.ui.tree_view_state.view.as_ref().unwrap();
             tv.expand_node(roots[0]);
         }
-        // `C:\` は開けた。`C:\Users\foo` はまだツリーに現れていない（親の子ロード待ち）。
+        // `C:\` has been opened. `C:\Users\foo` has not appeared in the tree yet (waiting for the
+        // parent's children to load).
         state.ui.tree_view_state.pending_expansions = vec![
             VirtualPath::from_string(r"C:\"),
             VirtualPath::from_string(r"C:\Users\foo"),
@@ -5276,15 +5339,17 @@ mod tests {
         assert_eq!(
             TreeController::collect_expanded_nodes(&state),
             vec![r"C:\".to_string(), r"C:\Users\foo".to_string()],
-            "未復元の枝も書き出す。両方に居る C:\\ は 1 度だけ"
+            "unrestored branches are written out too; C:\\, present in both, appears only once"
         );
     }
 
-    /// 「親が未ロード → 子を取りに行かせて待つ」の**前半**を測る（#1456）。
+    /// Measures the **first half** of "the parent is unloaded → have its children fetched and
+    /// wait" (#1456).
     ///
-    /// `job_manager` を据えないと投入は丸ごと no-op になり、`loads` の組み立てと投入ループを
-    /// 削っても緑のままになる。本番ではそれは「最初の未ロード親で復元が永久に止まる」
-    /// （完了通知が来ないので apply は二度と呼ばれない）という壊れ方をする。
+    /// Without a `job_manager` the submission is a complete no-op, and the test stays green even
+    /// if the assembly of `loads` and the submission loop are removed. In production that breaks
+    /// as "the restore stops forever at the first unloaded parent" (no completion notification
+    /// arrives, so apply is never called again).
     #[test]
     fn apply_pending_expansions_submits_the_load_for_an_unloaded_parent() {
         let (mut state, roots) = pending_expansion_with_unloaded_parent();
@@ -5297,40 +5362,44 @@ mod tests {
                 .tree_view_state
                 .in_flight_expansions
                 .contains_key(&roots[0]),
-            "親の子取得を投入していない"
+            "the fetch of the parent's children was not submitted"
         );
     }
 
-    /// 投入済み（走行中）のロードは**投げ直さない**（#1456）。
+    /// A load that has already been submitted (is running) is **not resubmitted** (#1456).
     ///
-    /// `submit_tree_expansion` は先行ジョブを `request_cancel` して差し替えるので、apply の
-    /// たびに投げ直すと、同じ深さに待ち行列が複数あるとき（兄弟がそれぞれ展開されていた
-    /// 復元）に走行中の列挙を互いに潰し合う。しかもキャンセルされた側の同期 I/O は最後まで
-    /// 走ってから捨てられるので、遅いパスほど復元が遅れる。
+    /// `submit_tree_expansion` replaces the preceding job after `request_cancel`, so resubmitting
+    /// on every apply makes running enumerations crush each other when the queue has several
+    /// entries at the same depth (a restore where siblings had each been expanded). Moreover the
+    /// synchronous I/O of the canceled side runs to the end before being discarded, so the slower
+    /// the path, the later the restore.
     #[test]
     fn apply_pending_expansions_does_not_resubmit_a_load_already_in_flight() {
         let (mut state, roots) = pending_expansion_with_unloaded_parent();
         TreeController::apply_pending_expansions(&mut state, HWND(std::ptr::null_mut()));
         let first = state.ui.tree_view_state.in_flight_expansions[&roots[0]];
 
-        // 待ち行列は残ったまま（親はまだロード済みにならない）なので、次の apply で同じ
-        // 親をもう一度投げようとする。
+        // The queue stays as it is (the parent does not become loaded yet), so the next apply
+        // tries to submit the same parent again.
         TreeController::apply_pending_expansions(&mut state, HWND(std::ptr::null_mut()));
 
         assert_eq!(
             state.ui.tree_view_state.in_flight_expansions[&roots[0]], first,
-            "走行中のジョブを差し替えている（＝キャンセルして投げ直した）"
+            "the running job was replaced (i.e. it was canceled and resubmitted)"
         );
     }
 
-    /// 親を捨てたラウンドで、**到達不能になった子孫も**落とす（PR#1995 レビュー P2）。
+    /// In a round that drops a parent, **the descendants that became unreachable are dropped
+    /// too** (PR#1995 review P2).
     ///
-    /// 判定材料を走査開始時のスナップショットで持つと、同じラウンドで親を捨てても子は残る。
-    /// 残った子は誰もロードを投げないので apply を呼ぶ completion も来ず、待ち行列に永久に
-    /// 居座る——`collect_expanded_nodes` が待ち行列ごと保存し直すため、config にも残り続けて
-    /// 上限 200 件の枠を食う。
+    /// If the decision material is held as a snapshot taken at the start of the scan, the
+    /// children remain even though the parent was dropped in the same round. Nobody submits a load
+    /// for the remaining children, so no completion that would call apply arrives either, and they
+    /// stay in the queue forever — `collect_expanded_nodes` saves the queue along with the rest,
+    /// so they also remain in the config and eat into the 200-entry cap.
     ///
-    /// **孫まで置くのが要**。1 巡だけの実装では、孫は「子がまだ待ち行列にいる」と見て残る。
+    /// **Placing a grandchild is the crux.** With a single-pass implementation, the grandchild
+    /// sees "its child is still in the queue" and stays.
     #[test]
     fn apply_pending_expansions_drops_the_descendants_of_an_unreachable_parent() {
         let (mut state, _fs) = create_test_state();
@@ -5338,7 +5407,7 @@ mod tests {
             &mut state,
             vec![(VirtualPath::from_string(r"C:\"), dir_item(r"C:\"))],
         );
-        // `C:\` はロード済み。ただし子に `Gone` は居ない。
+        // `C:\` is loaded. But there is no `Gone` among its children.
         expand_and_load(&mut state, roots[0], vec![dir_item(r"C:\Users")]);
         state.ui.tree_view_state.pending_expansions = vec![
             VirtualPath::from_string(r"C:\Gone"),
@@ -5350,20 +5419,24 @@ mod tests {
 
         assert!(
             state.ui.tree_view_state.pending_expansions.is_empty(),
-            "辿り着けない枝が待ち行列に残っている: {:?}",
+            "a branch that cannot be reached remains in the queue: {:?}",
             state.ui.tree_view_state.pending_expansions
         );
     }
 
-    /// 子取得は**ノード自身のパス**で投げる（PR#1995 実機検証で見つけた二次欠陥）。
+    /// The fetch of children is submitted with **the node's own path** (a secondary defect found
+    /// in the PR#1995 real-machine verification).
     ///
-    /// 引き当ては大文字小文字非区別なので、待ち行列の綴り（config 由来）と実ノードの綴りは
-    /// 食い違いうる。引き当てに使った文字列をそのまま列挙へ流すと、返ってきた子がその綴りで
-    /// `item_map` に載り、保存にも URL 追随の照合（完全一致）にも外来の綴りが尾を引く。
+    /// The lookup is case-insensitive, so the spelling in the queue (from the config) and the
+    /// spelling of the real node can disagree. If the string used for the lookup is passed to the
+    /// enumeration as it is, the returned children land in `item_map` with that spelling, and the
+    /// foreign spelling trails into both the save and the URL-following check (exact match).
     ///
-    /// 投入経路そのものは HWND を要する非同期なのでここからは覗けない（完了通知は捨てられる）。
-    /// **投入時に引き直す**という構造で呼び出し側から綴りを選ぶ余地を消してあり、ここではその
-    /// 引き直しが実ノードの綴りを返すことを固定する。実経路は実機検証で測る。
+    /// The submission route itself is asynchronous and needs an HWND, so it cannot be peeked at
+    /// from here (the completion notification is discarded). The structure of **re-fetching at
+    /// submission time** removes the caller's room to choose the spelling, and this test pins that
+    /// the re-fetch returns the real node's spelling. The real route is measured by real-machine
+    /// verification.
     #[test]
     fn the_load_path_comes_from_the_node_not_from_the_queue() {
         let (mut state, _fs) = create_test_state();
@@ -5375,16 +5448,17 @@ mod tests {
         assert_eq!(
             TreeController::node_physical_path(&state, roots[0]),
             Some(std::path::PathBuf::from(r"C:\Work")),
-            "引き当てに使った綴りではなくノード自身の綴りを返すこと"
+            "must return the node's own spelling, not the spelling used for the lookup"
         );
     }
 
-    /// ローカルパスの照合は **Windows の同一性**（序数・大文字小文字非区別）で行う
-    /// （PR#1995 レビュー P2）。
+    /// Local paths are matched by **Windows identity** (ordinal, case-insensitive) (PR#1995
+    /// review P2).
     ///
-    /// `expanded_tree_nodes` は手で書ける形で公開しているので `c:\work` と書かれうるし、
-    /// 前回終了後に大文字小文字だけの改名が起きることもある。綴りの完全一致だとノードも親も
-    /// 見つからず、待ち行列から捨てられて**その枝の展開が黙って失われる**。
+    /// `expanded_tree_nodes` is exposed in a form that can be written by hand, so `c:\work` can be
+    /// written, and a rename that changes only the case can also happen after the previous exit.
+    /// With an exact spelling match neither the node nor the parent is found, it is dropped from
+    /// the queue, and **the expansion of that branch is silently lost**.
     #[test]
     fn apply_pending_expansions_matches_local_paths_case_insensitively() {
         let (mut state, _fs) = create_test_state();
@@ -5398,7 +5472,7 @@ mod tests {
             let tv = state.ui.tree_view_state.view.as_ref().unwrap();
             tv.collapse_all_nodes();
         }
-        // config 側の綴りだけが違う。ツリーは `C:\` / `C:\Work`。
+        // Only the spelling on the config side differs. The tree has `C:\` / `C:\Work`.
         state.ui.tree_view_state.pending_expansions = vec![
             VirtualPath::from_string(r"c:\"),
             VirtualPath::from_string(r"c:\work"),
@@ -5407,23 +5481,25 @@ mod tests {
         TreeController::apply_pending_expansions(&mut state, HWND(std::ptr::null_mut()));
 
         let tv = state.ui.tree_view_state.view.as_ref().unwrap();
-        assert!(tv.is_node_expanded(roots[0]), "c:\\ で C:\\ を開けていない");
+        assert!(tv.is_node_expanded(roots[0]), "C:\\ was not opened by c:\\");
         assert!(
             tv.is_node_expanded(work[0]),
-            "c:\\work で C:\\Work を開けていない"
+            "C:\\Work was not opened by c:\\work"
         );
         assert!(
             state.ui.tree_view_state.pending_expansions.is_empty(),
-            "綴り違いのまま待ち行列へ残している（次の保存で config が二重になる）"
+            "entries with a different spelling remain in the queue (the config would be duplicated on the next save)"
         );
     }
 
-    /// **URL 追随からは復元を起こさない**（#1456 の実機不合格の回帰止め）。
+    /// **A restore is not started from URL following** (regression guard for the #1456
+    /// real-machine failure).
     ///
-    /// `sync_tree_to_current` は `WM_CREATE` の初回列挙からも走る（`apply_initial_listing`
-    /// → `apply_items_to_pane` → `PanelHost::url_changed`）。そこから子ロードを投入すると
-    /// 完了通知が HWND=0 で破棄され、`in_flight_expansions` に残ったエントリが以降の再投入を
-    /// 塞ぐ。実機では「`C:\` の展開の印は付くのに子が 0 件」で止まった。
+    /// `sync_tree_to_current` also runs from the initial enumeration of `WM_CREATE`
+    /// (`apply_initial_listing` → `apply_items_to_pane` → `PanelHost::url_changed`). Submitting a
+    /// child load from there makes the completion notification get discarded with HWND=0, and the
+    /// entry left in `in_flight_expansions` blocks later resubmissions. On the real machine it
+    /// stalled at "the expansion mark of `C:\` is set but there are 0 children".
     #[test]
     fn syncing_the_tree_does_not_start_the_restore() {
         let (mut state, _roots) = pending_expansion_with_unloaded_parent();
@@ -5432,25 +5508,26 @@ mod tests {
 
         assert!(
             state.ui.tree_view_state.in_flight_expansions.is_empty(),
-            "追随から子ロードを投入している（HWND 確定前だと完了通知が捨てられる）"
+            "a child load was submitted from following (before the HWND is fixed the completion notification is discarded)"
         );
         assert_eq!(
             state.ui.tree_view_state.pending_expansions.len(),
             1,
-            "待ち行列は起動時の入口まで手つかずで残る"
+            "the queue stays untouched until the startup entry point"
         );
     }
 
-    /// 起動時の入口は、**`WM_CREATE` 期の死んだ投入記録を捨ててから**始める（#1456）。
+    /// The startup entry point begins by **discarding the dead submission records of the
+    /// `WM_CREATE` phase** (#1456).
     ///
-    /// 現在地が深い場所に復元されたセッションでは、`WM_CREATE` 中の祖先チェーンの投入が
-    /// 先に `in_flight_expansions` を埋めている。その完了通知は HWND=0 で捨てられて二度と
-    /// 来ないので、台帳を残したまま始めると「走行中は投げ直さない」ガードがその枝の復元を
-    /// 永久に塞ぐ。
+    /// In a session whose current location was restored to a deep place, the submission of the
+    /// ancestor chain during `WM_CREATE` has already filled `in_flight_expansions`. Its completion
+    /// notification is discarded with HWND=0 and never arrives, so starting with the ledger kept
+    /// makes the "do not resubmit a running one" guard block the restore of that branch forever.
     #[test]
     fn starting_the_restore_discards_the_pre_hwnd_submissions() {
         let (mut state, roots) = pending_expansion_with_unloaded_parent();
-        // `WM_CREATE` 期の投入を模す。この completion は届かない。
+        // Imitate a submission from the `WM_CREATE` phase. This completion never arrives.
         TreeController::apply_pending_expansions(&mut state, HWND(std::ptr::null_mut()));
         let stale = state.ui.tree_view_state.in_flight_expansions[&roots[0]];
 
@@ -5459,12 +5536,13 @@ mod tests {
         let fresh = state.ui.tree_view_state.in_flight_expansions[&roots[0]];
         assert_ne!(
             fresh, stale,
-            "届かない投入記録が残ったままで、子ロードが投げ直されていない"
+            "the submission record that never arrives remains, and the child load was not resubmitted"
         );
     }
 
-    /// 「親はツリーに居るが未ロード」で待ち行列が 1 件残る状態を、**実ジョブマネージャー付き**で
-    /// 作る。存在しないパスを使うのは、投入そのものを見たいだけで列挙結果は要らないため。
+    /// Builds, **with a real job manager**, the state where "the parent is in the tree but not
+    /// loaded" and one entry remains in the queue. A nonexistent path is used because only the
+    /// submission itself needs to be observed, not the enumeration result.
     fn pending_expansion_with_unloaded_parent() -> (WindowState, Vec<NodeHandle>) {
         const PARENT: &str = r"C:\__nextfiler_1456__";
         const CHILD: &str = r"C:\__nextfiler_1456__\child";
@@ -5481,9 +5559,11 @@ mod tests {
         (state, roots)
     }
 
-    /// ツリーに既に居るノードは、1 回の呼び出しで祖先から末端まで開き切る。
+    /// Nodes that are already in the tree are opened fully, from the ancestors to the leaf, in a
+    /// single call.
     ///
-    /// `item_map` は展開状態と無関係に全ノードを持つので、待ち行列は 1 巡で片づく。
+    /// `item_map` holds every node regardless of the expansion state, so the queue is settled in
+    /// one pass.
     #[test]
     fn apply_pending_expansions_opens_the_whole_chain_in_one_call() {
         let (mut state, _fs) = create_test_state();
@@ -5494,7 +5574,8 @@ mod tests {
         let users = expand_and_load(&mut state, roots[0], vec![dir_item(r"C:\Users")]);
         let foo = expand_and_load(&mut state, users[0], vec![dir_item(r"C:\Users\foo")]);
         expand_and_load(&mut state, foo[0], vec![dir_item(r"C:\Users\foo\bar")]);
-        // すべて畳んで、復元の初期状態（ノードは在るが未展開）を作る。
+        // Collapse everything to build the initial state of the restore (the nodes exist but are
+        // not expanded).
         {
             let tv = state.ui.tree_view_state.view.as_ref().unwrap();
             tv.collapse_all_nodes();
@@ -5508,10 +5589,10 @@ mod tests {
         let expanded =
             TreeController::apply_pending_expansions(&mut state, HWND(std::ptr::null_mut()));
 
-        assert!(expanded, "1 つ以上開いたので true");
+        assert!(expanded, "true because at least one was opened");
         assert!(
             state.ui.tree_view_state.pending_expansions.is_empty(),
-            "全部片づいたので待ち行列は空"
+            "everything is settled, so the queue is empty"
         );
         assert_eq!(
             TreeController::collect_expanded_nodes(&state),
@@ -5523,7 +5604,8 @@ mod tests {
         );
     }
 
-    /// 親が未ロードのうちは待ち行列に残す（子が着いた完了通知でもう一度呼ばれる）。
+    /// While the parent is unloaded, the entry stays in the queue (it is called again by the
+    /// completion notification when the children arrive).
     #[test]
     fn apply_pending_expansions_waits_while_the_parent_is_unloaded() {
         let (mut state, _fs) = create_test_state();
@@ -5536,17 +5618,19 @@ mod tests {
         let expanded =
             TreeController::apply_pending_expansions(&mut state, HWND(std::ptr::null_mut()));
 
-        assert!(!expanded, "まだ何も開いていない");
+        assert!(!expanded, "nothing has been opened yet");
         assert_eq!(
             state.ui.tree_view_state.pending_expansions,
             vec![VirtualPath::from_string(r"C:\Users")],
-            "親 C:\\ が未ロードなので待つ"
+            "it waits because the parent C:\\ is unloaded"
         );
     }
 
-    /// **停止条件その 1**: 親がロード済みなのに子が居なければ、そのフォルダーはもう無い。
+    /// **Stop condition 1**: if the parent is loaded but the child is not there, that folder no
+    /// longer exists.
     ///
-    /// ここで捨てないと、同じ親のロードを投げ直しては待つのを永久に繰り返す。
+    /// If it is not dropped here, the load of the same parent is resubmitted and awaited over and
+    /// over, forever.
     #[test]
     fn apply_pending_expansions_drops_the_entry_when_the_loaded_parent_has_no_such_child() {
         let (mut state, _fs) = create_test_state();
@@ -5554,7 +5638,7 @@ mod tests {
             &mut state,
             vec![(VirtualPath::from_string(r"C:\"), dir_item(r"C:\"))],
         );
-        // C:\ はロード済み。ただし子は Users だけで、待っている Gone は居ない。
+        // C:\ is loaded. But its only child is Users, and the awaited Gone is not there.
         expand_and_load(&mut state, roots[0], vec![dir_item(r"C:\Users")]);
         state.ui.tree_view_state.pending_expansions = vec![VirtualPath::from_string(r"C:\Gone")];
 
@@ -5562,11 +5646,12 @@ mod tests {
 
         assert!(
             state.ui.tree_view_state.pending_expansions.is_empty(),
-            "消えたフォルダーは待ち行列から落とす"
+            "a vanished folder is dropped from the queue"
         );
     }
 
-    /// **停止条件その 2**: 親がツリーにも待ち行列にも無ければ、辿り着けないので捨てる。
+    /// **Stop condition 2**: if the parent is in neither the tree nor the queue, the entry is
+    /// unreachable and is dropped.
     #[test]
     fn apply_pending_expansions_drops_the_entry_when_no_ancestor_can_be_reached() {
         let (mut state, _fs) = create_test_state();
@@ -5581,15 +5666,16 @@ mod tests {
 
         assert!(
             state.ui.tree_view_state.pending_expansions.is_empty(),
-            "親 C:\\Users はツリーにも待ち行列にも無い"
+            "the parent C:\\Users is in neither the tree nor the queue"
         );
     }
 
-    /// 同じパスのノードが複数あれば**全部**開く。
+    /// If several nodes share the same path, **all of them** are opened.
     ///
-    /// ピン留めセクションと実階層に同じフォルダーが載ることがあり（#657）、片方だけ選ぶと
-    /// 「起動時にどちらが先にツリーへ現れたか」で結果が変わる（ピンの子は構築時から居るが、
-    /// 実階層側は非同期のロードを待つ）。
+    /// The same folder can appear in both the Pinned section and the real hierarchy (#657), and
+    /// choosing only one makes the result depend on "which one appeared in the tree first at
+    /// startup" (the pinned child exists from construction, but the real-hierarchy side waits for
+    /// an asynchronous load).
     #[test]
     fn apply_pending_expansions_opens_every_node_sharing_the_path() {
         use crate::infrastructure::pinned_root_filesystem::PINNED_ROOT_PATH;
@@ -5602,7 +5688,7 @@ mod tests {
                 (VirtualPath::from_string(r"C:\"), dir_item(r"C:\")),
             ],
         );
-        // 同じ `C:\work` がピン留め直下と実階層の両方に載る。
+        // The same `C:\work` appears both directly under Pinned and in the real hierarchy.
         let pinned = expand_and_load(&mut state, roots[0], vec![dir_item(r"C:\work")]);
         let real = expand_and_load(&mut state, roots[1], vec![dir_item(r"C:\work")]);
         for node in [pinned[0], real[0]] {
@@ -5623,19 +5709,28 @@ mod tests {
         TreeController::apply_pending_expansions(&mut state, HWND(std::ptr::null_mut()));
 
         let tv = state.ui.tree_view_state.view.as_ref().unwrap();
-        assert!(tv.is_node_expanded(pinned[0]), "ピン留め側も開く");
-        assert!(tv.is_node_expanded(real[0]), "実階層側も開く");
+        assert!(
+            tv.is_node_expanded(pinned[0]),
+            "the pinned side is opened too"
+        );
+        assert!(
+            tv.is_node_expanded(real[0]),
+            "the real-hierarchy side is opened too"
+        );
     }
 
-    /// **タブ切替では展開状態を畳まない**（#1456 の前提の回帰止め）。
+    /// **Switching tabs does not collapse the expansion state** (regression guard for the
+    /// premise of #1456).
     ///
-    /// ツリーはウィンドウに 1 本の共有ビューで、タブ切替が通るツリー側の入口は
-    /// `TreeViewPanel::on_url_changed` → [`TreeController::sync_tree_with_current_path`] だけ。
-    /// ここが祖先を**開く**しかしないことが「切り替えても開いたまま」の根拠なので、別タブの
-    /// パスへ追随させても既存の展開が残ることを固定する。
+    /// The tree is a single view shared by the window, and the only tree-side entry point that a
+    /// tab switch goes through is `TreeViewPanel::on_url_changed` →
+    /// [`TreeController::sync_tree_with_current_path`]. That this only ever **opens** ancestors is
+    /// the basis of "it stays open even after switching", so this pins that the existing
+    /// expansion remains even when the tree follows the path of another tab.
     ///
-    /// 実際のタブ切替（`activate_tab` / `on_tab_selected`）は Win32 のウィンドウを要るため
-    /// ここでは駆動しない。押さえているのは切替が呼ぶ**ツリー側の入口**の振る舞い。
+    /// The actual tab switch (`activate_tab` / `on_tab_selected`) needs a Win32 window and is not
+    /// driven here. What is pinned is the behavior of the **tree-side entry point** that the
+    /// switch calls.
     #[test]
     fn switching_tabs_does_not_collapse_the_tree() {
         let (mut state, _fs) = create_test_state();
@@ -5646,13 +5741,13 @@ mod tests {
                 (VirtualPath::from_string(r"D:\"), dir_item(r"D:\")),
             ],
         );
-        // タブ 1 で C:\work\deep まで開いた状態を作る。
+        // Build the state where tab 1 is opened down to C:\work\deep.
         let work = expand_and_load(&mut state, roots[0], vec![dir_item(r"C:\work")]);
         expand_and_load(&mut state, work[0], vec![dir_item(r"C:\work\deep")]);
         let before = TreeController::collect_expanded_nodes(&state);
         assert_eq!(before, vec![r"C:\".to_string(), r"C:\work".to_string()]);
 
-        // タブ 2（別ドライブ）を足してアクティブにし、ツリーを追随させる。
+        // Add tab 2 (another drive), make it active, and let the tree follow.
         let pane = &mut state.ui.pane_manager.panes[0];
         let tab = pane.add_tab(VirtualPath::from_string(r"D:\"));
         pane.switch_tab(tab);
@@ -5661,12 +5756,12 @@ mod tests {
         assert_eq!(
             TreeController::collect_expanded_nodes(&state),
             before,
-            "別タブへ切り替えても C:\\ 側の展開はそのまま残る"
+            "the expansion on the C:\\ side remains as it is even after switching to another tab"
         );
     }
 
-    /// ツリー選択のロック（#1898）の追随側の規約。ルートに `C:\`（＝テスト状態のカレント）と
-    /// `D:\` を置いたツリーを使う。
+    /// The following-side contract of the tree selection lock (#1898). Uses a tree with `C:\`
+    /// (i.e. the current location of the test state) and `D:\` as roots.
     mod tree_lock {
         use super::*;
         use crate::presentation::panels::{Panel, PanelContext, TreeViewPanel};
@@ -5692,8 +5787,8 @@ mod tests {
                 .and_then(|tv| tv.selected_node())
         }
 
-        /// アクティブタブを `D:\` の新規タブへ切り替え、ツリー側の追随の入口
-        /// （`TreeViewPanel::on_url_changed`）を通す。
+        /// Switches the active tab to a new tab at `D:\` and goes through the tree-side following
+        /// entry point (`TreeViewPanel::on_url_changed`).
         fn navigate_active_pane_to_d(state: &mut WindowState) {
             let pane = &mut state.ui.pane_manager.panes[0];
             let tab = pane.add_tab(VirtualPath::from_string(r"D:\"));
@@ -5706,11 +5801,12 @@ mod tests {
             panel.on_url_changed(&mut ctx);
         }
 
-        /// ロック中はペインの移動にツリーが追随しない。
+        /// While locked, the tree does not follow pane navigation.
         ///
-        /// **落ちる条件**: `TreeViewPanel::on_url_changed` のガードが無い（ペインの移動のたびに
-        /// ロックした選択が現在地へ引き戻される）。対照としてロックしていない側で、同じ入口が
-        /// 実際に選択を動かすことも見る——動かない入口で「動かない」を測っても証明にならない。
+        /// **Fails when**: the guard of `TreeViewPanel::on_url_changed` is missing (every pane
+        /// move pulls the locked selection back to the current location). As a control, it also
+        /// checks on an unlocked tree that the same entry point does move the selection — measuring
+        /// "does not move" through an entry point that never moves proves nothing.
         #[test]
         fn locked_tree_does_not_follow_pane_navigation() {
             let (mut state, roots) = two_drives();
@@ -5728,7 +5824,7 @@ mod tests {
             assert_eq!(
                 selected(&state),
                 Some(roots[0]),
-                "ロック中は D:\\ へ移っても選択は C:\\ に残るべき"
+                "while locked, the selection should stay on C:\\ even after moving to D:\\"
             );
 
             let (mut control, roots) = two_drives();
@@ -5743,14 +5839,15 @@ mod tests {
             assert_eq!(
                 selected(&control),
                 Some(roots[1]),
-                "対照: ロックしていなければ同じ入口で D:\\ へ追随する"
+                "control: when not locked, the same entry point follows to D:\\"
             );
         }
 
-        /// 解除すると現在地へ揃え直す。ロック中に選んだ `D:\` から、カレントの `C:\` へ戻る。
+        /// Unlocking realigns to the current location. It returns from the `D:\` selected while
+        /// locked to the current `C:\`.
         ///
-        /// **落ちる条件**: `set_locked(false)` が揃え直さない（「選択＝現在地」が崩れたまま
-        /// 通常時へ戻る）。
+        /// **Fails when**: `set_locked(false)` does not realign (it returns to normal operation
+        /// with "selection = current location" still broken).
         #[test]
         fn unlocking_realigns_tree_to_current_path() {
             let (mut state, roots) = two_drives();
@@ -5770,15 +5867,19 @@ mod tests {
             ));
 
             assert!(!TreeController::is_locked(&state));
-            assert_eq!(selected(&state), Some(roots[0]), "現在地 C:\\ へ戻るべき");
+            assert_eq!(
+                selected(&state),
+                Some(roots[0]),
+                "should return to the current location C:\\"
+            );
         }
 
-        /// `toggle_lock` はツリーが出ているときだけ切り替え、切り替えたらステータスバーへ
-        /// 「ツリー ロック中」を書く。ツリーが隠れていれば何もしない。
+        /// `toggle_lock` toggles only while the tree is shown, and after toggling it writes "Tree
+        /// locked" to the status bar. If the tree is hidden it does nothing.
         ///
-        /// **落ちる条件**: 隠れたツリーへロックを立てる（`[keybindings]` からの実行は
-        /// `enabled` を見ないので、再表示したツリーが揃わないままロックされて現れる）／切り替え後に
-        /// ステータスバーを書き直さない。
+        /// **Fails when**: the lock is set on a hidden tree (execution from `[keybindings]` does
+        /// not look at `enabled`, so a re-shown tree appears locked without being realigned) / the
+        /// status bar is not rewritten after toggling.
         #[test]
         fn toggle_lock_needs_a_visible_tree_and_updates_the_status_bar() {
             use crate::presentation::windows::window_state::status_ui_controller::take_last_part0_write;
@@ -5789,27 +5890,28 @@ mod tests {
             TreeController::toggle_lock(&mut state, HWND(std::ptr::null_mut()));
             assert!(
                 !TreeController::is_locked(&state),
-                "隠れたツリーにはロックを立てない"
+                "the lock is not set on a hidden tree"
             );
 
             state.ui.layout_state.show_tree_view = true;
             let _ = take_last_part0_write();
             TreeController::toggle_lock(&mut state, HWND(std::ptr::null_mut()));
             assert!(TreeController::is_locked(&state));
-            let written = take_last_part0_write().expect("ステータスバーを書き直すべき");
+            let written = take_last_part0_write().expect("the status bar should be rewritten");
             assert!(
                 written.contains(&crate::fl!("status-tree-locked")),
-                "ロック中の区画が出るべき: {written}"
+                "the locked section should appear: {written}"
             );
 
             TreeController::toggle_lock(&mut state, HWND(std::ptr::null_mut()));
             assert!(!TreeController::is_locked(&state));
-            let written = take_last_part0_write().expect("解除でも書き直すべき");
+            let written = take_last_part0_write().expect("it should be rewritten on unlock too");
             assert!(!written.contains(&crate::fl!("status-tree-locked")));
         }
 
-        /// ツリーのモデルを作り直すとロックが外れる。作り直しはロックした選択ノードごと
-        /// 捨てるので、残すと選択の無いツリーで Enter もツリー対象のコマンドも空振りする。
+        /// Rebuilding the tree model releases the lock. The rebuild discards the locked selected
+        /// node along with everything else, so if the lock stayed, both Enter and the commands
+        /// that target the tree would do nothing on a tree with no selection.
         #[test]
         fn rebuilding_the_tree_releases_the_lock() {
             let (mut state, _roots) = two_drives();
@@ -5822,10 +5924,12 @@ mod tests {
             assert!(!TreeController::is_locked(&state));
         }
 
-        /// 差分適用で選択ノードが消えたら、ロック中はロックを外して現在地へ揃え直す。
+        /// If the selected node vanishes in diff application, while locked the lock is released
+        /// and the tree is realigned to the current location.
         ///
-        /// **落ちる条件**: ロック中のまま追随の側（`sync_tree_with_current_path`）を呼ぶ
-        /// ——ロックが立ったまま選択だけ現在地へ動く。
+        /// **Fails when**: the following side (`sync_tree_with_current_path`) is called while
+        /// still locked — the lock stays set while only the selection moves to the current
+        /// location.
         #[test]
         fn a_vanished_locked_selection_releases_the_lock() {
             let (mut state, roots) = two_drives();
@@ -5839,13 +5943,18 @@ mod tests {
 
             assert!(
                 !TreeController::is_locked(&state),
-                "対象が消えたらロックを外す"
+                "the lock is released when the target vanishes"
             );
-            assert_eq!(selected(&state), Some(roots[0]), "現在地 C:\\ へ揃え直す");
+            assert_eq!(
+                selected(&state),
+                Some(roots[0]),
+                "realigns to the current location C:\\"
+            );
         }
 
-        /// 立てるときは中断中の追随を捨てる。残すと子の到着で追随が再開し、ロックした
-        /// 選択を奪う。同じ値への `set_locked` は何もせず `false` を返す。
+        /// Setting the lock discards a suspended follow. If it were kept, following would resume
+        /// when the children arrive and steal the locked selection. `set_locked` with the same
+        /// value does nothing and returns `false`.
         #[test]
         fn locking_drops_a_pending_follow() {
             let (mut state, _roots) = two_drives();
@@ -5866,15 +5975,16 @@ mod tests {
         }
     }
 
-    /// `drives://` セクションの直下に `C:\`（＝テスト状態のカレント）をぶら下げ、
-    /// **セクションは折りたたんだまま**の状態を作る。#1752 の 2 つの入口の差はここに出る。
+    /// Hangs `C:\` (i.e. the current location of the test state) directly under the `drives://`
+    /// section and builds the state where **the section stays collapsed**. The difference between
+    /// the two entry points of #1752 shows up here.
     fn collapsed_section_with_current_drive() -> (WindowState, NodeHandle) {
         use crate::infrastructure::drives_root_filesystem::DRIVES_ROOT_PATH;
 
         let (mut state, _fs) = create_test_state();
         let roots = install_view(&mut state, vec![section_root(DRIVES_ROOT_PATH)]);
         let section = roots[0];
-        // 子は取り付ける（＝ロード済み）が、セクション自体は展開しない。
+        // Attach the child (i.e. mark it loaded), but do not expand the section itself.
         let kids = {
             let tv = state.ui.tree_view_state.view.as_ref().unwrap();
             tv.set_children(section, vec![dir_item("C:\\")])
@@ -5887,8 +5997,9 @@ mod tests {
         (state, section)
     }
 
-    /// ナビゲーションの追随はセクション見出しを開かない（#659）。折りたたみ永続化を
-    /// 上書きしないための既存の規約で、ここが変わると起動のたびに「ドライブ」が開く。
+    /// Navigation following does not open a section heading (#659). It is an existing contract
+    /// that keeps the persisted collapse state from being overwritten; if this changes, "Drives"
+    /// opens at every startup.
     #[test]
     fn sync_leaves_a_collapsed_section_alone() {
         let (mut state, section) = collapsed_section_with_current_drive();
@@ -5898,14 +6009,15 @@ mod tests {
         let tv = state.ui.tree_view_state.view.as_ref().unwrap();
         assert!(
             !tv.is_node_expanded(section),
-            "ナビゲーションでセクションを開くと #659 の折りたたみ設定が毎回上書きされる"
+            "opening a section by navigation overwrites the collapse setting of #659 every time"
         );
     }
 
-    /// 「現在のフォルダーまで展開」（#1752）はセクション見出しも開く。
+    /// "Expand to Current Folder" (#1752) opens the section heading too.
     ///
-    /// **ここを追随の側と同じにすると、「すべて折りたたむ」と対にならない**——祖先の `C:\` に
-    /// 展開の印は付くのにセクションが畳まれたままなので、画面上は何も起きない（実機で確認）。
+    /// **If this is made the same as the following side, it no longer pairs with "Collapse
+    /// All"** — the expansion mark is set on the ancestor `C:\` but the section stays collapsed,
+    /// so nothing happens on screen (confirmed on a real machine).
     #[test]
     fn reveal_opens_a_collapsed_section() {
         let (mut state, section) = collapsed_section_with_current_drive();
@@ -5915,11 +6027,12 @@ mod tests {
         let tv = state.ui.tree_view_state.view.as_ref().unwrap();
         assert!(
             tv.is_node_expanded(section),
-            "セクションを開かないとカレントの `C:\\` は不可視のまま"
+            "unless the section is opened, the current `C:\\` stays invisible"
         );
     }
 
-    /// 全セクションが展開済みなら空になる（＝config へは「折りたたみ無し」が保存される）。
+    /// It is empty when every section is expanded (i.e. "no collapsed sections" is saved to the
+    /// config).
     #[test]
     fn collect_collapsed_sections_is_empty_when_all_expanded() {
         use crate::infrastructure::cloud_root_filesystem::CLOUD_ROOT_PATH;
@@ -5943,8 +6056,8 @@ mod tests {
         assert!(TreeController::collect_collapsed_sections(&state).is_empty());
     }
 
-    /// ツリービュー未設定なら空を返す（呼び出し側はこれを「全展開」と混同しないよう、
-    /// `save_config` 側で `view.is_some()` を確認してから保存する）。
+    /// Returns empty when the tree view is unset (so that the caller does not confuse this with
+    /// "all expanded", the `save_config` side checks `view.is_some()` before saving).
     #[test]
     fn collect_collapsed_sections_without_view_is_empty() {
         let (state, _fs) = create_test_state();
@@ -5952,9 +6065,10 @@ mod tests {
         assert!(TreeController::collect_collapsed_sections(&state).is_empty());
     }
 
-    /// ツリーのその場改名（#1050）の可否。実ディレクトリのノードだけが対象で、疑似ノードは
-    /// すべて弾く。**ピン留め項目は実フォルダーのパスを持つ**ため、パスだけでは実階層の
-    /// ノードと区別できず、ツリー上の親（`pinned://`）でしか判別できないのが要点。
+    /// Whether in-place renaming in the tree (#1050) is allowed. Only nodes of real directories
+    /// are eligible, and every pseudo node is rejected. The point is that **a pinned item holds
+    /// the path of a real folder**, so the path alone cannot tell it apart from a real-hierarchy
+    /// node, and it can be told apart only by its parent on the tree (`pinned://`).
     #[test]
     fn tree_node_renamability_decision_table() {
         use crate::infrastructure::cloud_root_filesystem::CLOUD_ROOT_PATH;
@@ -5970,61 +6084,61 @@ mod tests {
                 .collect(),
         };
 
-        // (ノード, ツリー上の親, 改名できるか, 説明)
+        // (node, parent on the tree, whether it can be renamed, description)
         let cases: Vec<(VirtualPath, Option<VirtualPath>, bool, &str)> = vec![
             (
                 physical(PINNED_ROOT_PATH),
                 None,
                 false,
-                "セクション見出しはルートノードで改名対象ではない",
+                "a section heading is a root node and not a rename target",
             ),
             (
                 physical("C:\\"),
                 Some(physical(DRIVES_ROOT_PATH)),
                 false,
-                "ドライブは「ドライブ」セクション直下",
+                "a drive sits directly under the \"Drives\" section",
             ),
             (
                 gdrive(&["root"]),
                 Some(physical(CLOUD_ROOT_PATH)),
                 false,
-                "クラウドサービスのルートは「クラウドドライブ」セクション直下",
+                "the root of a cloud service sits directly under the \"Cloud Drives\" section",
             ),
             (
                 physical(ONEDRIVE_ROOT_PATH),
                 Some(physical(CLOUD_ROOT_PATH)),
                 false,
-                "クラウドの疑似ルートも不可",
+                "a cloud pseudo root is not allowed either",
             ),
             (
                 physical("C:\\Users\\me\\Documents"),
                 Some(physical(PINNED_ROOT_PATH)),
                 false,
-                "ピン留め項目は実パスを持つがツリー上の親で弾く",
+                "a pinned item has a real path but is rejected by its parent on the tree",
             ),
             (
                 VirtualPath::Shell("::{645FF040-5081-101B-9F08-00AA002F954E}".to_string()),
                 Some(physical("C:\\")),
                 false,
-                "シェル名前空間（ごみ箱）は改名できない",
+                "the shell namespace (Recycle Bin) cannot be renamed",
             ),
             (
                 physical("C:\\dir\\sub"),
                 Some(physical("C:\\dir")),
                 true,
-                "実階層のフォルダーは対象",
+                "a folder in the real hierarchy is a target",
             ),
             (
                 gdrive(&["root", "folder"]),
                 Some(gdrive(&["root"])),
                 true,
-                "クラウドのルート配下のフォルダーも対象",
+                "a folder under a cloud root is a target too",
             ),
             (
                 physical("C:\\dir\\sub"),
                 None,
                 false,
-                "ツリー上の親を持たない（ルートに据えた）ノードは対象外",
+                "a node with no parent on the tree (placed as a root) is not a target",
             ),
         ];
 
@@ -6037,8 +6151,8 @@ mod tests {
         }
     }
 
-    /// 選択ノードからの可否判定（#1050）。同じ実フォルダーでも、ピン留めセクション配下の
-    /// ノードを選んでいるときは対象にならない。
+    /// The allowed/not-allowed decision from the selected node (#1050). Even for the same real
+    /// folder, it is not a target when the selected node is under the Pinned section.
     #[test]
     fn renamable_selected_tree_node_rejects_pinned_entry() {
         use crate::infrastructure::pinned_root_filesystem::PINNED_ROOT_PATH;
@@ -6057,11 +6171,11 @@ mod tests {
         let pinned = expand_and_load(&mut state, roots[0], vec![dir_item("C:\\dir\\sub")]);
         let real = expand_and_load(&mut state, roots[1], vec![dir_item("C:\\dir\\sub")]);
 
-        // (選択するノード, 対象になるか, 説明)
+        // (node to select, whether it is a target, description)
         let cases: &[(NodeHandle, bool, &str)] = &[
-            (roots[0], false, "セクション見出し自体は対象外"),
-            (pinned[0], false, "ピン留め配下は同じパスでも対象外"),
-            (real[0], true, "実階層の同じフォルダーは対象"),
+            (roots[0], false, "the heading itself is not a target"),
+            (pinned[0], false, "under Pinned: not a target (same path)"),
+            (real[0], true, "same folder in real hierarchy: target"),
         ];
 
         for (node, expected, why) in cases {
@@ -6080,13 +6194,15 @@ mod tests {
         }
     }
 
-    // ---- ピンノードの構造判定と削除 (#1755) ---------------------------------
+    // ---- Structural decision for pin nodes and deletion (#1755) ------------
 
-    /// 「ピン留め」セクション直下の 1 件と、実階層の同じフォルダーを持つツリーを作る（#1755）。
+    /// Builds a tree that has one entry directly under the "Pinned" section and the same folder
+    /// in the real hierarchy (#1755).
     ///
-    /// 返り値: `(state, ピン管理, ダイアログ観測, セクション見出し, ピンノード, 実階層ノード)`。
-    /// ピン留めしているのと同じフォルダーが実階層にも見えている——`item_map` の vpath は
-    /// **どちらも同じ**なので、区別できるのは構造だけ、という状況を作る。
+    /// Returns `(state, pin manager, dialog observation, section heading, pin node,
+    /// real-hierarchy node)`. The same folder that is pinned is also visible in the real
+    /// hierarchy — the vpath in `item_map` is **the same for both**, so this creates the
+    /// situation where only the structure can tell them apart.
     #[allow(clippy::type_complexity)]
     fn pinned_and_real_tree() -> (
         WindowState,
@@ -6128,20 +6244,22 @@ mod tests {
         (state, mgr, dialogs, roots[0], pinned[0], real[0])
     }
 
-    /// ピンノードの判定は**構造**（`pinned://` セクション直下か）で行う（#1755）。
+    /// The decision for a pin node is made by **structure** (is it directly under the `pinned://`
+    /// section) (#1755).
     ///
-    /// `item_map` の vpath は参照先の実 vpath なので、同じフォルダーが実階層にも現れていると
-    /// vpath だけでは区別できない。[`renamable_selected_tree_node_rejects_pinned_entry`] と
-    /// 同じ 3 ケースを、右クリックメニューと削除が共有する述語の側で固定する（#1753）。
+    /// The vpath in `item_map` is the real vpath of the referent, so when the same folder also
+    /// appears in the real hierarchy the vpath alone cannot tell them apart. The same 3 cases as
+    /// [`renamable_selected_tree_node_rejects_pinned_entry`] are pinned on the side of the
+    /// predicate shared by the context menu and deletion (#1753).
     #[test]
     fn is_pinned_section_node_distinguishes_the_record_from_the_real_folder() {
         let (state, _mgr, _dialogs, section, pinned, real) = pinned_and_real_tree();
 
-        // (ノード, ピンノードか, 説明)
+        // (node, whether it is a pin node, description)
         let cases: &[(NodeHandle, bool, &str)] = &[
-            (pinned, true, "ピン留めセクション直下はピンノード"),
-            (real, false, "実階層の同じフォルダーはピンノードではない"),
-            (section, false, "セクション見出し自身はピンノードではない"),
+            (pinned, true, "directly under Pinned: a pin node"),
+            (real, false, "same real-hierarchy folder: not a pin"),
+            (section, false, "the heading itself: not a pin node"),
         ];
         for (node, expected, why) in cases {
             assert_eq!(
@@ -6152,8 +6270,9 @@ mod tests {
         }
     }
 
-    /// ドライブ行の判定も**構造**（`drives://` セクション直下か）で行う（#1495）。
-    /// ピン留めした同じドライブルートや見出し自身は、vpath が同じでも偽。
+    /// The decision for a drive row is also made by **structure** (is it directly under the
+    /// `drives://` section) (#1495). The same drive root pinned, and the heading itself, are false
+    /// even when the vpath is the same.
     #[test]
     fn is_drives_section_node_is_structural() {
         use crate::infrastructure::drives_root_filesystem::DRIVES_ROOT_PATH;
@@ -6171,13 +6290,13 @@ mod tests {
         let drives = expand_and_load(&mut state, roots[1], vec![dir_item("E:\\")]);
 
         let cases: &[(NodeHandle, bool, &str)] = &[
-            (drives[0], true, "drives:// 直下のドライブ行"),
+            (drives[0], true, "the drive row directly under drives://"),
             (
                 pinned[0],
                 false,
-                "pinned:// 直下の同じ E:\\ はドライブ行ではない",
+                "the same E:\\ directly under pinned:// is not a drive row",
             ),
-            (roots[1], false, "見出し自身はドライブ行ではない"),
+            (roots[1], false, "the heading itself is not a drive row"),
         ];
         for (node, expected, why) in cases {
             assert_eq!(
@@ -6188,28 +6307,31 @@ mod tests {
         }
     }
 
-    /// ツリーのピンノードの `Delete` は**ピン留めの解除**で、参照先の実フォルダーは消さない
-    /// （#1755）。実階層の同じフォルダーを選んでいるときは従来どおり実体の削除へ進む。
+    /// `Delete` on a pin node in the tree **unpins** it and does not remove the real folder it
+    /// refers to (#1755). When the same folder in the real hierarchy is selected, it proceeds to
+    /// deleting the real entity as before.
     ///
-    /// 修正前は前者も実体の削除へ進んでいた（`get_tree_selected_vpath` が返すのは参照先の実
-    /// vpath で、そこから実 FS が解決され読み取り専用ガードも通過する）。リネームは
-    /// `is_renamable_tree_node` で同じ取り違えを除外済みで、削除だけが取りこぼしていた。
+    /// Before the fix, the former also proceeded to deleting the real entity
+    /// (`get_tree_selected_vpath` returns the real vpath of the referent, from which the real FS is
+    /// resolved and the read-only guard is also passed). Rename already excludes the same mix-up
+    /// via `is_renamable_tree_node`, and only deletion had missed it.
     #[test]
     fn deleting_a_pinned_tree_node_unpins_while_the_real_folder_still_deletes() {
-        // (選択するノードの取り方, ピンが残るか, 確認ダイアログに出る名前, 説明)
+        // (how to pick the node to select, whether the pin remains, the names shown in the
+        // confirmation dialog, description)
         type Pick = fn(NodeHandle, NodeHandle) -> NodeHandle;
         let cases: &[(Pick, bool, &[&str], &str)] = &[
             (
                 |pinned, _real| pinned,
                 false,
                 &[],
-                "ピンノードは解除だけ——実体の削除の確認も出さない",
+                "a pin node is only unpinned — no confirmation for deleting the real entity either",
             ),
             (
                 |_pinned, real| real,
                 true,
                 &["sub"],
-                "実階層の同じフォルダーは従来どおり実体の削除",
+                "the same folder in the real hierarchy deletes the real entity as before",
             ),
         ];
 
@@ -6232,36 +6354,44 @@ mod tests {
                 crate::presentation::windows::window_state::FileOperationController::handle_delete_paths(s, w)
             });
 
-            // 先に確認ダイアログを見る——「削除しますか」に答えさせた時点で、実体を消す道へ
-            // 入っている（修正前のピンノードはここへ来ていた）。
+            // Look at the confirmation dialog first — once it has asked "delete?", the code is
+            // already on the path that removes the real entity (before the fix, a pin node came
+            // here).
             assert_eq!(
                 *dialogs.delete_confirm_names.lock().unwrap(),
                 confirmed
                     .iter()
                     .map(|s| (*s).to_string())
                     .collect::<Vec<_>>(),
-                "確認ダイアログ: {why}"
+                "confirmation dialog: {why}"
             );
-            assert_eq!(!mgr.to_vec().is_empty(), *pin_remains, "ピンの残り: {why}");
+            assert_eq!(
+                !mgr.to_vec().is_empty(),
+                *pin_remains,
+                "whether the pin remains: {why}"
+            );
         }
     }
 
-    // ---- ピン留めの D&D 並べ替え (#1899) ------------------------------------
+    // ---- Drag-and-drop reordering of pins (#1899) ---------------------------
 
-    /// ピン留めセクションに 3 件のピンを**固定順**で取り付け、その 1 件と**同じフォルダー**が
-    /// 実階層にも現れているツリー（#1899）。
-    /// 返り値: `(state, mgr, セクション, ピン 3 件, 実階層に現れた同じフォルダー)`。
+    /// A tree where 3 pins are attached to the Pinned section in a **fixed order**, and the
+    /// **same folder** as one of them also appears in the real hierarchy (#1899).
+    /// Returns `(state, mgr, section, the 3 pins, the same folder that appeared in the real
+    /// hierarchy)`.
     ///
-    /// 実階層にも同じフォルダーを置くのが肝。ピンノードの `item_map` が持つのは**参照先の実
-    /// vpath** なので、URL だけで判定すると実階層の行の上でも並べ替えが成立してしまう
-    /// （#1755 が構造判定 `is_pinned_section_node` を置いた理由）。
+    /// Placing the same folder in the real hierarchy too is the crux. What a pin node's `item_map`
+    /// holds is the **real vpath of the referent**, so deciding by URL alone would let a reorder
+    /// succeed even on a row of the real hierarchy (the reason #1755 introduced the structural
+    /// decision `is_pinned_section_node`).
     ///
-    /// 子の取り付けは本番（`build_tree_roots`）と同じ `set_children_ordered`。`set_children`
-    /// だと名前順に並べ直され、登録順（`c`, `a`, `b`）と表示順が食い違ってテストが成立しない。
+    /// The children are attached with `set_children_ordered`, the same as production
+    /// (`build_tree_roots`). With `set_children` they are re-sorted by name, the registration
+    /// order (`c`, `a`, `b`) and the display order disagree, and the test does not hold.
     ///
-    /// モックの `node_half_at` は**1 行 = 2 単位**で座標を読む（`y / 2` が表示 index、
-    /// `y % 2` が下半分か）。可視行は
-    /// `0:セクション / 1:c / 2:a / 3:b / 4:C:\pin / 5:C:\pin\a（実階層）`。
+    /// The mock's `node_half_at` reads coordinates with **1 row = 2 units** (`y / 2` is the
+    /// display index, `y % 2` is whether it is the lower half). The visible rows are
+    /// `0:section / 1:c / 2:a / 3:b / 4:C:\pin / 5:C:\pin\a (real hierarchy)`.
     fn pinned_reorder_tree() -> (
         WindowState,
         Arc<crate::application::pinned_folder_manager::PinnedFolderManager>,
@@ -6303,7 +6433,8 @@ mod tests {
             .tree_view_state
             .bump_population_generation(roots[0]);
 
-        // ピン `a` と**同じフォルダー**を実階層にも置く（構造判定を測るための 1 行）。
+        // Also place the **same folder** as pin `a` in the real hierarchy (one row to measure the
+        // structural decision).
         let real = expand_and_load(&mut state, roots[1], vec![dir_item("C:\\pin\\a")]);
 
         let mgr = Arc::new(PinnedFolderManager::new());
@@ -6318,7 +6449,7 @@ mod tests {
         (state, mgr, roots[0], pins, real[0])
     }
 
-    /// ピン留めセクション直下の表示順（ノードのテキスト）。
+    /// The display order directly under the Pinned section (the text of the nodes).
     fn pin_row_names(state: &WindowState, section: NodeHandle) -> Vec<String> {
         let tv = state.ui.tree_view_state.view.as_ref().unwrap();
         tv.node_children(section)
@@ -6327,7 +6458,8 @@ mod tests {
             .collect()
     }
 
-    /// ピン一覧（正規 URL）の末尾セグメント。`mgr` の並びを読みやすくするだけ。
+    /// The last segments of the pin list (canonical URLs). It only makes the order of `mgr` easier
+    /// to read.
     fn pin_order(
         mgr: &crate::application::pinned_folder_manager::PinnedFolderManager,
     ) -> Vec<String> {
@@ -6337,28 +6469,30 @@ mod tests {
             .collect()
     }
 
-    /// ツリーのピンを掴んで別のピンの上下へ落とすと、**並べ替え**になる（#1899）。
+    /// Grabbing a pin in the tree and dropping it above or below another pin makes a
+    /// **reorder** (#1899).
     ///
-    /// ピンは登録レコードであって参照先のフォルダーではない（`Delete` がピン留めの解除である
-    /// #1755 と同じ語彙）ので、転送は投入されず config の並びだけが動く。config・ツリー・
-    /// 展開状態の 3 つを一度に見る——どれか 1 つでも取り残すと「ツリーだけ動いて次回起動で
-    /// 戻る」「並べ替えるたびに展開が畳まれる」のどちらかになる。
+    /// A pin is a registration record, not the folder it refers to (the same vocabulary as #1755,
+    /// where `Delete` is an unpin), so no transfer is submitted and only the order in the config
+    /// moves. It checks the config, the tree and the expansion state all at once — if any one of
+    /// them is left behind, it becomes either "only the tree moves and it reverts on the next
+    /// launch" or "the expansion collapses every time it is reordered".
     #[test]
     fn dragging_a_pin_onto_another_pin_reorders_instead_of_transferring() {
         use crate::presentation::components::specs::DropDestination;
         use crate::presentation::windows::window_state::FileOperationController;
 
-        // (掴むピンの登録順 index, ドロップ y, 期待する並び, 説明)。
-        // 1 行 = 2 単位で、可視行は `0:見出し 1:c 2:a 3:b`。
+        // (registration-order index of the grabbed pin, drop y, expected order, description).
+        // 1 row = 2 units, and the visible rows are `0:heading 1:c 2:a 3:b`.
         let cases: &[(usize, i32, [&str; 3], &str)] = &[
-            (0, 5, ["a", "c", "b"], "行の下半分＝その行の後ろへ入る"),
-            (2, 2, ["b", "c", "a"], "行の上半分＝その行の手前へ入る"),
-            (0, 7, ["a", "b", "c"], "末尾の行の下半分＝いちばん後ろへ"),
+            (0, 5, ["a", "c", "b"], "lower half: goes after the row"),
+            (2, 2, ["b", "c", "a"], "upper half: goes before the row"),
+            (0, 7, ["a", "b", "c"], "last row's lower half: to the end"),
             (
                 0,
                 3,
                 ["c", "a", "b"],
-                "自分の行の下半分は動かない（挿入線は出しつつ何もしない）",
+                "the lower half of its own row does not move (the insertion line shows but nothing happens)",
             ),
         ];
 
@@ -6369,14 +6503,14 @@ mod tests {
             let grabbed_path = ["C:\\pin\\c", "C:\\pin\\a", "C:\\pin\\b"][*grabbed];
             {
                 let tv = state.ui.tree_view_state.view.as_ref().unwrap();
-                // 実ビューは `DragDetect` の時点で掴んだ行を単独選択している。
+                // The real view single-selects the grabbed row at the time of `DragDetect`.
                 tv.select_node(grabbed_node);
-                // 展開しておく——並べ替えで畳まれないことを見る。
+                // Expand it — to check that it is not collapsed by the reorder.
                 tv.expand_node(grabbed_node);
             }
             assert!(
                 FileOperationController::arm_pinned_drag(&mut state, view),
-                "ピンノードを掴んだドラッグは武装する: {why}"
+                "a drag that grabbed a pin node is armed: {why}"
             );
 
             let handled = crate::tests::modal_pump::with_modal_pump(&mut state, |_s, w| unsafe {
@@ -6389,12 +6523,12 @@ mod tests {
                 )
             });
 
-            assert!(handled, "並べ替えを引き受ける: {why}");
-            assert_eq!(pin_order(&mgr), *expected, "config の並び: {why}");
+            assert!(handled, "takes on the reorder: {why}");
+            assert_eq!(pin_order(&mgr), *expected, "order in the config: {why}");
             assert_eq!(
                 pin_row_names(&state, section),
                 *expected,
-                "ツリーの並び: {why}"
+                "order in the tree: {why}"
             );
             assert!(
                 state
@@ -6404,29 +6538,30 @@ mod tests {
                     .as_ref()
                     .unwrap()
                     .is_node_expanded(grabbed_node),
-                "動かしたピンの展開状態は残る: {why}"
+                "the expansion state of the moved pin remains: {why}"
             );
             assert!(
                 state.ui.current_op_label.is_none(),
-                "転送は投入されない（実体は動かさない）: {why}"
+                "no transfer is submitted (the real entity is not moved): {why}"
             );
         }
     }
 
-    /// 並べ替えになるのは**ピンを掴んだドラッグ**だけ（#1899）。
+    /// Only a **drag that grabbed a pin** becomes a reorder (#1899).
     ///
-    /// ローカルピンのドラッグは `CF_HDROP` の OLE ドラッグなので、Explorer から同じフォルダーを
-    /// 持ってきたドラッグと**データだけでは区別が付かない**。判断はドラッグ開始点の武装が持つ。
-    /// 武装を畳み損ねると、ピンを選んだままの外部ドラッグが並べ替えに化ける。
+    /// Dragging a local pin is an OLE drag of `CF_HDROP`, so it **cannot be told apart by the data
+    /// alone** from a drag that brought the same folder from Explorer. The decision rests with the
+    /// arming at the drag start point. If the arming fails to be dismissed, an external drag made
+    /// while a pin is still selected turns into a reorder.
     #[test]
     fn only_an_armed_pin_drag_reorders() {
         use crate::presentation::components::specs::DropDestination;
         use crate::presentation::windows::window_state::FileOperationController;
 
-        // (武装するか, 説明)
+        // (whether to arm, description)
         let cases: &[(bool, &str)] = &[
-            (false, "一度も武装していない（外部アプリからのドラッグ）"),
-            (true, "武装したがドラッグの終端で畳んだ"),
+            (false, "never armed (a drag from an external app)"),
+            (true, "armed but dismissed at the end of the drag"),
         ];
 
         for (arm_then_disarm, why) in cases {
@@ -6446,7 +6581,7 @@ mod tests {
 
             assert!(
                 FileOperationController::pinned_insertion_row(&state, view, 0, 5).is_none(),
-                "挿入線を出さない: {why}"
+                "no insertion line is shown: {why}"
             );
             crate::tests::modal_pump::with_modal_pump(&mut state, |_s, w| unsafe {
                 FileOperationController::handle_external_drop(
@@ -6457,25 +6592,31 @@ mod tests {
                     false,
                 )
             });
-            assert_eq!(pin_order(&mgr), ["c", "a", "b"], "config の並び: {why}");
+            assert_eq!(
+                pin_order(&mgr),
+                ["c", "a", "b"],
+                "order in the config: {why}"
+            );
             assert_eq!(
                 pin_row_names(&state, section),
                 ["c", "a", "b"],
-                "ツリーの並び: {why}"
+                "order in the tree: {why}"
             );
         }
     }
 
-    /// クラウドピンの並べ替えは**内部ドロップの経路**でしか起きない（#1899）。
+    /// Reordering a cloud pin happens **only through the internal-drop route** (#1899).
     ///
-    /// `drag_source_local_paths` は項目パスが絶対でなければ `None` を返すので、`gdrive://` の
-    /// ようなピンは `CF_HDROP` にならず、仮想ドラッグ（#597）→ `drop_effect_at` →
-    /// `handle_internal_drop` を通る。`handle_external_drop` を測るだけでは、ローカルもクラウドも
-    /// 同列に扱えるはずのピン機構の**片側しか緑にならない**。
+    /// `drag_source_local_paths` returns `None` when the item path is not absolute, so a pin such
+    /// as `gdrive://` does not become `CF_HDROP` and goes through a virtual drag (#597) →
+    /// `drop_effect_at` → `handle_internal_drop`. Measuring only `handle_external_drop` turns
+    /// **only one side green** of a pin mechanism that is supposed to treat local and cloud alike.
     ///
-    /// この 2 つは対で、`drop_effect_at` が `Move` を返さないと `submit_virtual_internal_drop` は
-    /// `handle_internal_drop` を呼ばない（効果が `None` なら投入しない）。どちらが壊れても
-    /// 「掴めるのに何も起きない」になるので、両方をここで固定する。
+    /// These two form a pair: unless `drop_effect_at` returns `Move`,
+    /// `submit_virtual_internal_drop` does not call `handle_internal_drop` (nothing is submitted
+    /// when the effect is `None`).
+    /// Whichever breaks, the result is "it can be grabbed but nothing happens", so both are
+    /// pinned here.
     #[test]
     fn a_cloud_pin_reorders_through_the_internal_drop_path() {
         use crate::presentation::components::specs::{
@@ -6486,7 +6627,8 @@ mod tests {
 
         let (mut state, mgr, section, _pins, _real) = pinned_reorder_tree();
         let view = state.ui.tree_view_state.view.as_ref().unwrap().get_handle();
-        // 4 件目にクラウドピンを足し、それを掴む（正規形の固定点をそのまま使う）。
+        // Add a cloud pin as the 4th entry and grab it (using the fixed point of the canonical
+        // form as it is).
         let cloud = "gdrive://root:Google%20Drive";
         mgr.add(cloud.to_string());
         let cloud_node = {
@@ -6502,16 +6644,17 @@ mod tests {
         };
         assert!(
             TreeController::is_pinned_section_node(&state, cloud_node),
-            "クラウドピンもセクション直下のピンノード"
+            "a cloud pin is also a pin node directly under the section"
         );
         assert!(FileOperationController::arm_pinned_drag(&mut state, view));
 
-        // 可視行 `0:見出し 1:c 2:a 3:b 4:クラウド`。`a` の上半分（y=4）＝ 1 番目の手前へ。
+        // Visible rows `0:heading 1:c 2:a 3:b 4:cloud`. The upper half of `a` (y=4) = before the
+        // 1st entry.
         let target = DropDestination::View { view, x: 0, y: 4 };
         assert_eq!(
             FileOperationController::drop_effect_at(&mut state, target, false, false),
             Some(DropEffectKind::Move),
-            "可否カーソルは move（ここが None だと仮想ドラッグは投入へ進まない）"
+            "the allowed/denied cursor is move (if this is None the virtual drag does not proceed to submission)"
         );
 
         FileOperationController::handle_internal_drop(
@@ -6531,79 +6674,86 @@ mod tests {
                 "file:///C:/pin/a",
                 "file:///C:/pin/b",
             ],
-            "config の並び"
+            "order in the config"
         );
         assert_eq!(
             pin_row_names(&state, section),
             ["c", "root:Google%20Drive", "a", "b"],
-            "ツリーの並び"
+            "order in the tree"
         );
         assert!(
             state.ui.current_op_label.is_none(),
-            "転送は投入されない（並べ替えは FS 操作を伴わない）"
+            "no transfer is submitted (a reorder involves no FS operation)"
         );
     }
 
-    /// ピンを掴んだまま**展開したピンの子**の上で離しても、実フォルダーは動かない（#1899）。
+    /// Even when a grabbed pin is released over a **child of an expanded pin**, the real folder
+    /// does not move (#1899).
     ///
-    /// 子は実フォルダーのノードなので、素通しすると `resolve_drop_target` が転送の宛先として
-    /// 解決し、同一ボリュームなので move になる——展開済みのピンを跨いで上下へ運ぶ途中で指を
-    /// 離しただけで、掴んだピンの参照先がその子フォルダーへ入る。セクションの中では並べ替え
-    /// しか起きない、という規約が展開しているときだけ破れる形だった。
+    /// A child is a node of a real folder, so passing it straight through makes
+    /// `resolve_drop_target` resolve it as the destination of a transfer, and since it is on the
+    /// same volume it becomes a move — merely letting go while carrying the pin up or down across
+    /// an expanded pin puts the referent of the grabbed pin into that child folder. The contract
+    /// that "only a reorder happens inside the section" was broken only while a pin was expanded.
     ///
-    /// **武装していないドラッグには掛からない**（外部からのファイルはピンの子フォルダーへ
-    /// 従来どおり落とせる）ことも同時に固定する。
+    /// It also pins that the guard **does not apply to an unarmed drag** (a file from outside can
+    /// still be dropped onto a child folder of a pin as before).
     #[test]
     fn a_pin_drag_cannot_transfer_onto_the_children_of_an_expanded_pin() {
         use crate::presentation::components::specs::DropDestination;
         use crate::presentation::windows::window_state::FileOperationController;
 
-        // (武装するか, ドラッグ元のパス, ドロップを引き受けるか, 説明)。
+        // (whether to arm, path of the drag source, whether the drop is taken, description).
         //
-        // **掴むのは展開したピンとは別のピン**（`c` を展開し、掴むのは `b`）。掴んだピン自身を
-        // 展開してその子へ落とすと、`evaluate_drop` が `IntoSelfOrChild` で弾くので、ガードを
-        // 外しても `false` のまま＝**変異が生き残る**（実際に一度そう書いて素通りした）。
+        // **The grabbed pin is a different pin from the expanded one** (`c` is expanded, `b` is
+        // grabbed). If the grabbed pin itself were expanded and dropped onto its child,
+        // `evaluate_drop` would reject it with `IntoSelfOrChild`, so the result would stay `false`
+        // even with the guard removed = **the mutation survives** (it was actually written that
+        // way once and slipped through).
         //
-        // ドラッグ元も場合ごとに変える。武装しない側は外部アプリから来たファイルで、ピンの
-        // 子フォルダーへ従来どおり転送できることを見る（ガードが効きすぎていないことの確認）。
-        // 可視行は `0:見出し 1:c 2:c の子 3:a 4:b 5:C:\pin 6:C:\pin\a（実階層）`。
+        // The drag source also varies by case. The unarmed side is a file that came from an
+        // external app, and it checks that it can still be transferred to a child folder of a pin
+        // as before (confirming the guard is not too strong).
+        // The visible rows are `0:heading 1:c 2:child of c 3:a 4:b 5:C:\pin 6:C:\pin\a (real
+        // hierarchy)`.
         let cases: &[(bool, &str, i32, bool, &str)] = &[
             (
                 true,
                 "C:\\pin\\b",
                 5,
                 false,
-                "ピンを掴んだドラッグは別のピンの子行へ落とせない（禁止）",
+                "a drag that grabbed a pin cannot be dropped onto the child row of another pin (denied)",
             ),
             (
                 false,
                 "C:\\outside\\file.txt",
                 5,
                 true,
-                "外部からのドラッグは従来どおり子フォルダーへ転送できる",
+                "a drag from outside can still be transferred to the child folder as before",
             ),
             (
                 true,
                 "C:\\pin\\b",
                 13,
                 true,
-                "ピン留めセクションの外なら、ピンを掴んだドラッグも従来どおり転送になる",
+                "outside the Pinned section, a drag that grabbed a pin is still a transfer as before",
             ),
         ];
 
         for (armed, source, y, handled_expected, why) in cases {
             let (mut state, mgr, section, pins, _real) = pinned_reorder_tree();
-            // `handle_external_drop` の戻り値は **`submit_transfer` の成否**（#1484）。
-            // ドラッグ元へ返す `DROPEFFECT` になるので、操作前の確認で断られてジョブが 1 件も
-            // 投入されなければ `DROPEFFECT_NONE` を返さなければならない。ジョブマネージャーを
-            // 据えないと「引き受けたが投入器が無い」まで「拒否された」と読むことになり、
-            // ここが本番と違う条件で緑になる。
+            // The return value of `handle_external_drop` is **whether `submit_transfer`
+            // succeeded** (#1484). It becomes the `DROPEFFECT` returned to the drag source, so if
+            // the pre-operation confirmation is declined and no job is submitted, it must return
+            // `DROPEFFECT_NONE`. Without a job manager, even "taken but there is no submitter"
+            // would be read as "refused", and this goes green under conditions different from
+            // production.
             state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
                 state.services.file_operation_notifier.clone(),
             ));
             let view = state.ui.tree_view_state.view.as_ref().unwrap().get_handle();
-            // 先頭のピン `c` を展開して子を持たせる。可視行は
-            // `0:見出し 1:c 2:c の子 3:a 4:b`。
+            // Expand the first pin `c` and give it a child. The visible rows are
+            // `0:heading 1:c 2:child of c 3:a 4:b`.
             {
                 let tv = state.ui.tree_view_state.view.as_ref().unwrap();
                 tv.expand_node(pins[0]);
@@ -6613,7 +6763,7 @@ mod tests {
                     .tree_view_state
                     .item_map
                     .insert(child[0], VirtualPath::from_string("C:\\pin\\c\\inner"));
-                // 掴むのは末尾のピン `b`。
+                // The grabbed one is the last pin `b`.
                 tv.select_node(pins[2]);
             }
             if *armed {
@@ -6623,7 +6773,7 @@ mod tests {
             let target = DropDestination::View { view, x: 0, y: *y };
             assert!(
                 FileOperationController::pinned_insertion_row(&state, view, 0, *y).is_none(),
-                "ピン行以外に挿入線は出ない: {why}"
+                "no insertion line appears outside the pin rows: {why}"
             );
             let handled = crate::tests::modal_pump::with_modal_pump(&mut state, |_s, w| unsafe {
                 FileOperationController::handle_external_drop(
@@ -6635,39 +6785,49 @@ mod tests {
                 )
             });
 
-            assert_eq!(handled, *handled_expected, "ドロップの引き受け: {why}");
-            // どちらの場合もピンの並びは動かない（並べ替えではない）。
+            assert_eq!(
+                handled, *handled_expected,
+                "whether the drop is taken: {why}"
+            );
+            // In either case the order of the pins does not move (it is not a reorder).
             assert_eq!(
                 pin_row_names(&state, section),
                 ["c", "a", "b"],
-                "ピンの並び: {why}"
+                "order of the pins: {why}"
             );
-            assert_eq!(pin_order(&mgr), ["c", "a", "b"], "config の並び: {why}");
+            assert_eq!(
+                pin_order(&mgr),
+                ["c", "a", "b"],
+                "order in the config: {why}"
+            );
         }
     }
 
-    // ---- タグノードへの D&D 付与 (#1770) ------------------------------------
+    // ---- Assigning by dropping onto a tag node (#1770) ----------------------
 
-    /// [`tag_drop_state`] が組む状態一式（#1770）。
+    /// The full set of state that [`tag_drop_state`] builds (#1770).
     struct TagDropFixture {
         state: WindowState,
         store: Arc<crate::application::tag_manager::TagManager>,
-        /// 1 つ目のタグノード（可視行 1）のタグ。
+        /// The tag of the first tag node (visible row 1).
         red: crate::domain::tag::TagId,
-        /// 2 つ目のタグノード（可視行 2）のタグ。
+        /// The tag of the second tag node (visible row 2).
         blue: crate::domain::tag::TagId,
-        /// 一覧の選択 index（`MockListView::checked_indices`）。
+        /// The selection indices of the list (`MockListView::checked_indices`).
         checked: Arc<std::sync::Mutex<Vec<i32>>>,
     }
 
-    /// 「タグ」節（赤・青の 2 タグ）と実フォルダー `C:\work` を持つツリーに、`C:\work` の
-    /// ファイル 2 件（`a.txt` / `b.txt`）を選択した一覧ペインを組み合わせた状態（#1770）。
+    /// A state that combines a tree having the "Tags" section (two tags, red and blue) and the
+    /// real folder `C:\work` with a list pane in which 2 files of `C:\work` (`a.txt` / `b.txt`)
+    /// are selected (#1770).
     ///
-    /// 可視行は `0:タグ見出し 1:作業中（赤） 2:あとで読む（青） 3:C:\work`。モックの
-    /// `node_at` は **1 行 = 2 単位**（`y / 2` が表示 index）で座標を読む。
+    /// The visible rows are `0:tag heading 1:作業中 (red) 2:あとで読む (blue) 3:C:\work`. The
+    /// mock's `node_at` reads coordinates with **1 row = 2 units** (`y / 2` is the display
+    /// index).
     ///
-    /// 一覧の選択は `Arc` を返して後から空にできるようにしてある——凍結ソース（#902）が
-    /// 読まれていることは、凍結後に選択を消しても付与が起きることでしか測れない。
+    /// The list selection returns an `Arc` so that it can be emptied afterwards — that the frozen
+    /// source (#902) is being read can be measured only by the assignment still happening after
+    /// the selection is cleared following the freeze.
     fn tag_drop_state() -> TagDropFixture {
         use crate::application::tag_manager::TagManager;
         use crate::domain::tag::TagColor;
@@ -6693,7 +6853,8 @@ mod tests {
                 ),
             ],
         );
-        // 子は本番と同じ `refresh_tag_section` で作る（`item_map` に `TagQuery` が載る）。
+        // The children are built with `refresh_tag_section`, the same as production (a `TagQuery`
+        // goes into `item_map`).
         state
             .ui
             .tree_view_state
@@ -6703,7 +6864,7 @@ mod tests {
             .expand_node(roots[0]);
         TreeController::refresh_tag_section(&mut state);
 
-        // 一覧ペイン: `C:\work` を開き、`a.txt` / `b.txt` を選択。
+        // List pane: open `C:\work` and select `a.txt` / `b.txt`.
         state.ui.layout_state.last_focused_pane =
             crate::presentation::windows::window_state::FocusedPane::ListView;
         let lv = MockListView::new();
@@ -6734,16 +6895,19 @@ mod tests {
         }
     }
 
-    /// ローカル物理パスの同一性キー（`item_identity_key` の規則＝正規 URL）。
+    /// The identity key of a local physical path (the rule of `item_identity_key` = the canonical
+    /// URL).
     fn key_of(path: &str) -> String {
         VirtualPath::Physical(PathBuf::from(path)).to_canonical_url()
     }
 
-    /// 一覧の選択をツリーのタグノードへ落とすと、**転送ではなくそのタグの付与**になる（#1770）。
+    /// Dropping the list selection onto a tag node of the tree makes **an assignment of that tag,
+    /// not a transfer** (#1770).
     ///
-    /// 修飾キー（コピー / 移動 / ショートカット）はどれで来ても付与で、可否カーソルは Link。
-    /// 既に付いている項目へ落としても外れない（トグルではない）。転送が投入されていないことは
-    /// `current_op_label` の番兵が残ることで見る（投入経路は置き直して消費する）。
+    /// Whichever modifier key (copy / move / shortcut) comes with it, it is an assignment, and the
+    /// allowed/denied cursor is Link. Dropping onto an item that already has the tag does not
+    /// remove it (it is not a toggle). That no transfer was submitted is checked by the sentinel
+    /// in `current_op_label` remaining (the submission route replaces it and consumes it).
     #[test]
     fn dropping_a_selection_onto_a_tag_node_assigns_the_tag() {
         use crate::presentation::components::specs::{
@@ -6753,22 +6917,23 @@ mod tests {
         use windows::Win32::Foundation::HWND;
 
         const SENTINEL: &str = "not-submitted";
-        // (ドロップ y, 落とす効果, 期待するタグ, 説明)。行 1 = 赤（y=2）/ 行 2 = 青（y=4）。
+        // (drop y, dropped effect, expected tag, description). Row 1 = red (y=2) / row 2 = blue
+        // (y=4).
         let cases: &[(i32, DropEffectKind, &str, &str)] = &[
-            (2, DropEffectKind::Default, "red", "修飾なし"),
-            (2, DropEffectKind::Copy, "red", "Ctrl（コピー）でも付与"),
-            (2, DropEffectKind::Move, "red", "Shift（移動）でも付与"),
+            (2, DropEffectKind::Default, "red", "no modifier"),
+            (2, DropEffectKind::Copy, "red", "Ctrl (copy) assigns too"),
+            (2, DropEffectKind::Move, "red", "Shift (move) assigns too"),
             (
                 2,
                 DropEffectKind::Link,
                 "red",
-                "Ctrl+Shift（ショートカット）でも付与",
+                "assigns with Ctrl+Shift (shortcut) too",
             ),
             (
                 4,
                 DropEffectKind::Default,
                 "blue",
-                "2 つ目のタグノードなら 2 つ目のタグ",
+                "the second tag node gives the second tag",
             ),
         ];
         for (y, effect, which, why) in cases {
@@ -6786,12 +6951,12 @@ mod tests {
             assert_eq!(
                 FileOperationController::drop_effect_at(&mut state, target, false, false),
                 Some(DropEffectKind::Link),
-                "可否カーソルはリンク: {why}"
+                "the allowed/denied cursor is link: {why}"
             );
             assert_eq!(
                 FileOperationController::drop_effect_at(&mut state, target, true, true),
                 Some(DropEffectKind::Link),
-                "修飾キーは可否を変えない: {why}"
+                "modifier keys do not change the allowed/denied result: {why}"
             );
 
             state.ui.current_op_label = Some(OpLabel::new(SENTINEL.to_string()));
@@ -6808,7 +6973,7 @@ mod tests {
                     assert_eq!(
                         store.assigned_ids(&key_of(&format!("C:\\work\\{name}"))),
                         vec![expected.clone()],
-                        "{name} への付与（{round} 回目）: {why}"
+                        "assignment to {name} (round {round}): {why}"
                     );
                 }
             }
@@ -6819,13 +6984,13 @@ mod tests {
                     .as_ref()
                     .map(|l| l.operation.as_str()),
                 Some(SENTINEL),
-                "転送は投入されない: {why}"
+                "no transfer is submitted: {why}"
             );
         }
     }
 
-    /// 「タグ」セクションの**見出し**（`tag://`）は宛先にならない（#1770）。どのタグに付けるか
-    /// 決まらないので、カーソルは禁止・落としても何も起きない。
+    /// The **heading** of the "Tags" section (`tag://`) is not a destination (#1770). Which tag to
+    /// assign is undecided, so the cursor is denied and dropping does nothing.
     #[test]
     fn the_tag_section_header_is_not_a_drop_target() {
         use crate::presentation::components::specs::{
@@ -6843,7 +7008,7 @@ mod tests {
         assert_eq!(
             FileOperationController::drop_effect_at(&mut state, target, false, false),
             None,
-            "見出しは禁止カーソル"
+            "the heading gets the denied cursor"
         );
         FileOperationController::handle_internal_drop(
             &mut state,
@@ -6855,20 +7020,21 @@ mod tests {
         );
         assert!(
             store.assigned_keys().is_empty(),
-            "見出しへ落としても付与は起きない"
+            "dropping onto the heading assigns nothing"
         );
         assert!(
             !FileOperationController::drop_assigns_tag(&mut state, target),
-            "右ドラッグの判定でも見出しは付与にならない"
+            "the heading is not an assignment in the right-drag decision either"
         );
     }
 
-    /// `CF_HDROP` のローカルパス（Explorer から／自インスタンス発の OLE ドラッグ）を
-    /// タグノードへ落とすと、パス自身の正規 URL をキーに付与する（#1770）。
+    /// Dropping `CF_HDROP` local paths (an OLE drag from Explorer / from this instance) onto a
+    /// tag node assigns using the canonical URL of the path itself as the key (#1770).
     ///
-    /// **ローカルファイルのドラッグは `handle_internal_drop` を通らない**（#1899 と同じ）。
-    /// 既定構成で最も多い経路はこちらなので、内部 D&D だけ直しても 1 度も通らない。
-    /// 引き受けたら `true`（＝ドラッグ元へ `DROPEFFECT_COPY`）で、出所のファイルは消えない。
+    /// **A drag of local files does not go through `handle_internal_drop`** (the same as #1899).
+    /// This is the most common route in the default configuration, so fixing only the internal
+    /// D&D would never be exercised even once. When it is taken it returns `true` (=
+    /// `DROPEFFECT_COPY` to the drag source), and the source files are not removed.
     #[test]
     fn an_external_drop_onto_a_tag_node_tags_the_local_paths() {
         use crate::presentation::components::specs::{DropDestination, DropEffectKind};
@@ -6878,17 +7044,17 @@ mod tests {
             PathBuf::from("C:\\other\\x.txt"),
             PathBuf::from("C:\\other\\y.txt"),
         ];
-        // (ドロップ y, Ctrl, Shift, 引き受けるか, 説明)
+        // (drop y, Ctrl, Shift, whether it is taken, description)
         let cases: &[(i32, bool, bool, bool, &str)] = &[
-            (2, false, false, true, "修飾なしでタグノードへ"),
+            (2, false, false, true, "onto a tag node with no modifier"),
             (
                 2,
                 true,
                 true,
                 true,
-                "Ctrl+Shift でも付与（修飾キーは見ない）",
+                "assigns with Ctrl+Shift too (modifier keys are not looked at)",
             ),
-            (0, false, false, false, "見出しは引き受けない"),
+            (0, false, false, false, "a heading is not taken"),
         ];
         for (y, ctrl, shift, accepted, why) in cases {
             let TagDropFixture {
@@ -6905,7 +7071,7 @@ mod tests {
                     &mut state, target, *ctrl, *shift, &paths
                 ),
                 accepted.then_some(DropEffectKind::Link),
-                "可否カーソル: {why}"
+                "allowed/denied cursor: {why}"
             );
 
             let handled = with_modal_pump(&mut state, |_s, w| unsafe {
@@ -6917,7 +7083,7 @@ mod tests {
                     *shift,
                 )
             });
-            assert_eq!(handled, *accepted, "引き受け: {why}");
+            assert_eq!(handled, *accepted, "whether it is taken: {why}");
             for p in ["C:\\other\\x.txt", "C:\\other\\y.txt"] {
                 let expected: Vec<crate::domain::tag::TagId> = if *accepted {
                     vec![red.clone()]
@@ -6928,16 +7094,18 @@ mod tests {
             }
             assert!(
                 state.ui.current_op_label.is_none(),
-                "転送は投入されない: {why}"
+                "no transfer is submitted: {why}"
             );
         }
     }
 
-    /// スプリング遷移（#902）で凍結したソースがあれば、付与もそれを読む（#1770）。
+    /// If there is a source frozen by a spring transition (#902), the assignment reads it too
+    /// (#1770).
     ///
-    /// 遷移後の一覧は作り直されて選択が無いので、生の選択を読むと「カーソルは禁止・落としても
-    /// 何も起きない」になる——転送側が凍結を読んでいるのに付与だけ読まなければ、同じドラッグ
-    /// で宛先がフォルダーかタグかによって成否が変わる。
+    /// The list after the transition is rebuilt and has no selection, so reading the live
+    /// selection gives "the cursor is denied and dropping does nothing" — if the transfer side
+    /// reads the freeze but only the assignment does not, the same drag succeeds or fails
+    /// depending on whether the destination is a folder or a tag.
     #[test]
     fn a_frozen_drag_source_is_what_gets_tagged() {
         use crate::presentation::components::specs::{
@@ -6946,15 +7114,15 @@ mod tests {
         use crate::presentation::windows::window_state::FileOperationController;
         use windows::Win32::Foundation::HWND;
 
-        // (凍結するか, 期待する可否, 付与されるか, 説明)
+        // (whether to freeze, expected allowed/denied result, whether it is assigned, description)
         let cases: &[(bool, Option<DropEffectKind>, bool, &str)] = &[
             (
                 true,
                 Some(DropEffectKind::Link),
                 true,
-                "凍結後に選択が消えても凍結した項目へ付く",
+                "even if the selection vanishes after the freeze, it is assigned to the frozen items",
             ),
-            (false, None, false, "凍結が無く選択も無ければ付ける先が無い"),
+            (false, None, false, "no freeze, no selection: no target"),
         ];
         for (freeze, effect, assigned, why) in cases {
             let TagDropFixture {
@@ -6974,7 +7142,7 @@ mod tests {
             assert_eq!(
                 FileOperationController::drop_effect_at(&mut state, target, false, false),
                 *effect,
-                "可否カーソル: {why}"
+                "allowed/denied cursor: {why}"
             );
             FileOperationController::handle_internal_drop(
                 &mut state,
@@ -6992,16 +7160,17 @@ mod tests {
             assert_eq!(
                 store.assigned_ids(&key_of("C:\\work\\a.txt")),
                 expected,
-                "付与: {why}"
+                "assignment: {why}"
             );
         }
     }
 
-    /// ごみ箱の中の項目はタグノードへ落とせない（#1770）。元の場所へ戻る前提のもので、
-    /// 今のパスに付けても復元後には残らない（右クリックの「タグ」を出さないのと同じ判定）。
+    /// Items inside the Recycle Bin cannot be dropped onto a tag node (#1770). They are meant to
+    /// return to their original location, so a tag attached to the current path would not survive
+    /// the restore (the same decision as not showing "Tags" in the right-click menu).
     ///
-    /// 明示のガードではなく、`Shell` の一覧からは同一性キーが 1 つも導けないことで落ちる
-    /// （`child_location_of` がシェル一覧の配下を `None` にする）。
+    /// It is rejected not by an explicit guard but because no identity key can be derived from a
+    /// `Shell` list (`child_location_of` returns `None` for anything under a shell list).
     #[test]
     fn a_drop_from_the_recycle_bin_onto_a_tag_is_refused() {
         use crate::domain::virtual_path::RECYCLE_BIN_PARSING_NAME;
@@ -7024,7 +7193,7 @@ mod tests {
         assert_eq!(
             FileOperationController::drop_effect_at(&mut state, target, false, false),
             None,
-            "ごみ箱の中からは禁止カーソル"
+            "the denied cursor from inside the Recycle Bin"
         );
         FileOperationController::handle_internal_drop(
             &mut state,
@@ -7034,24 +7203,25 @@ mod tests {
                 effect: DropEffectKind::Default,
             },
         );
-        assert!(store.assigned_keys().is_empty(), "付与は起きない");
+        assert!(store.assigned_keys().is_empty(), "no assignment happens");
     }
 
-    /// 右ボタンドラッグのドロップ時メニューを出すかの判定（#1770）。タグノードでは真
-    /// （メニューを出さずそのまま付与）、実フォルダーのノードと見出しでは偽（従来どおり
-    /// コピー / 移動 / ショートカットのメニュー、または禁止）。
+    /// The decision on whether to show the menu on a right-button-drag drop (#1770). It is true
+    /// for a tag node (no menu is shown and the tag is assigned as it is), and false for a node
+    /// of a real folder and for a heading (the copy / move / shortcut menu as before, or denied).
     #[test]
     fn a_right_drag_onto_a_tag_node_skips_the_menu() {
         use crate::presentation::components::specs::DropDestination;
         use crate::presentation::windows::window_state::FileOperationController;
 
-        // (ドロップ y, 期待, 説明)。可視行は `0:見出し 1:作業中 2:あとで読む 3:C:\work`。
+        // (drop y, expected, description).
+        // The visible rows are `0:heading 1:作業中 2:あとで読む 3:C:\work`.
         let cases: &[(i32, bool, &str)] = &[
-            (2, true, "タグノード"),
-            (4, true, "2 つ目のタグノード"),
-            (6, false, "実フォルダーのノード"),
-            (0, false, "タグの見出し"),
-            (99, false, "ノードの無い余白"),
+            (2, true, "a tag node"),
+            (4, true, "the second tag node"),
+            (6, false, "the node of a real folder"),
+            (0, false, "the tag heading"),
+            (99, false, "blank area with no node"),
         ];
         let TagDropFixture { mut state, .. } = tag_drop_state();
         let view = state.ui.tree_view_state.view.as_ref().unwrap().get_handle();
@@ -7067,15 +7237,19 @@ mod tests {
         }
     }
 
-    /// 付与キーは **FS 境界形へ落とす前の値**から導く（#1770, PR#2068 レビュー P2）。
+    /// The assignment key is derived from **the value before it is lowered to the FS boundary
+    /// form** (#1770, PR#2068 review P2).
     ///
-    /// 転送の項目列（`TransferSource::path`）は境界パスで、ツリーの Google Drive ノードは
-    /// 末尾 ID だけ、横断集約一覧の接続型 FS の行は `/home/alice/a.txt` になってスキームを失う。
-    /// そこから `identity_key_of` を引くと `file:///…` という誰も指さないキーへ付き、ドロップは
-    /// 受理されるのにバッジにも集約ビューにも現れない。ローカルの通常一覧では境界形と正規形が
-    /// 一致するので、そこだけ測っていると検出できない。
+    /// The item list of a transfer (`TransferSource::path`) holds boundary paths: a Google Drive
+    /// node in the tree is just the trailing ID, and a connection-file-system row in a
+    /// cross-cutting aggregate list becomes `/home/alice/a.txt` and loses its scheme. Looking up
+    /// `identity_key_of` from that attaches to a key like `file:///…` that nobody points to, so
+    /// the drop is accepted yet appears in neither the badges nor the aggregate view. In an
+    /// ordinary local list the boundary form and the canonical form coincide, so measuring only
+    /// there cannot detect it.
     ///
-    /// ツリーのフラット ID クラウドと、`tag://{id}` 一覧に並んだ SFTP の行の 2 例で固定する。
+    /// It is pinned with 2 examples: a flat-ID cloud in the tree, and an SFTP row listed in a
+    /// `tag://{id}` list.
     #[test]
     fn drop_keys_come_from_the_location_not_the_boundary_path() {
         use crate::presentation::components::specs::{
@@ -7084,16 +7258,16 @@ mod tests {
         use crate::presentation::windows::window_state::{FileOperationController, FocusedPane};
         use windows::Win32::Foundation::HWND;
 
-        /// 状態の仕立て（ドラッグ元をフィクスチャの既定から差し替える）。
+        /// Arrangement of the state (replaces the drag source from the fixture's default).
         type Arrange = fn(&mut WindowState);
 
         let sftp_row = "sftp://host/home/alice/a.txt";
-        // (説明, 状態の仕立て, 期待するキー)
+        // (description, arrangement of the state, expected key)
         let cases: &[(&str, Arrange, String)] = &[
             (
-                "ツリーの Google Drive ノードは末尾 ID の正規形（祖先と表示名は含まない）",
+                "a Google Drive node in the tree is the canonical form of the trailing ID (ancestors and display names are not included)",
                 |state| {
-                    // 実フォルダー `C:\work`（可視行 3）の下に GD のノードをぶら下げて選ぶ。
+                    // Hang a GD node under the real folder `C:\work` (visible row 3) and select it.
                     let tv = state.ui.tree_view_state.view.as_ref().unwrap();
                     let roots = tv.root_nodes();
                     tv.expand_node(roots[1]);
@@ -7108,12 +7282,12 @@ mod tests {
                 VirtualPath::from_string("gdrive://abc123").to_canonical_url(),
             ),
             (
-                "タグ集約一覧に並んだ SFTP の行は行の正規 URL そのもの",
+                "an SFTP row listed in the tag aggregate list is the canonical URL of the row itself",
                 |state| {
                     let tab = state.ui.pane_manager.panes[0].active_tab_mut();
                     tab.navigator
                         .set_current_path_for_test(VirtualPath::from_string("tag://t1"));
-                    // フィクスチャの一覧（`a.txt` / `b.txt`）を SFTP の 1 行へ差し替える。
+                    // Replace the fixture's list (`a.txt` / `b.txt`) with a single SFTP row.
                     let lv = crate::tests::mocks::MockListView::new();
                     lv.model_items.lock().unwrap().push(FileItem::new(
                         "a.txt".to_string(),
@@ -7141,7 +7315,7 @@ mod tests {
             arrange(&mut state);
             assert!(
                 !expected_key.starts_with("file://"),
-                "期待キーの前提: {expected_key}"
+                "precondition of the expected key: {expected_key}"
             );
             let view = state.ui.tree_view_state.view.as_ref().unwrap().get_handle();
             let target = DropDestination::View { view, x: 0, y: 2 };
@@ -7149,7 +7323,7 @@ mod tests {
             assert_eq!(
                 FileOperationController::drop_effect_at(&mut state, target, false, false),
                 Some(DropEffectKind::Link),
-                "可否カーソル: {why}"
+                "allowed/denied cursor: {why}"
             );
             FileOperationController::handle_internal_drop(
                 &mut state,
@@ -7162,18 +7336,19 @@ mod tests {
             assert_eq!(
                 store.assigned_keys(),
                 vec![expected_key.clone()],
-                "付いたキー（境界形由来の `file:///…` へ流れていない）: {why}"
+                "the attached key (it did not flow to a boundary-form `file:///…`): {why}"
             );
             assert_eq!(
                 store.assigned_ids(expected_key),
                 vec![red.clone()],
-                "付いたタグ: {why}"
+                "the attached tag: {why}"
             );
         }
     }
 
-    /// 凍結ソース（#902）はキーそのものを持つ（#1770）。遷移後に境界形の `sources` から
-    /// 導き直すと、上と同じ理由でフラット ID のクラウドで別のキーになる。
+    /// The frozen source (#902) holds the keys themselves (#1770). Re-deriving them after the
+    /// transition from the boundary-form `sources` would give a different key for a flat-ID
+    /// cloud, for the same reason as above.
     #[test]
     fn a_frozen_drag_source_keeps_the_identity_keys_themselves() {
         use crate::presentation::windows::window_state::{FileOperationController, FocusedPane};
@@ -7201,45 +7376,51 @@ mod tests {
             Some(vec![
                 VirtualPath::from_string("gdrive://abc123").to_canonical_url()
             ]),
-            "凍結時点で正規形のキーを確定して持つ"
+            "the canonical-form keys are fixed and held at the time of the freeze"
         );
     }
 
-    /// 外部ドロップの確認（#1484）を断ったら、**ドロップを引き受けなかった**と返す。
+    /// Declining the confirmation of an external drop (#1484) returns that **the drop was not
+    /// taken**.
     ///
-    /// 戻り値は `IDropTarget::Drop` がドラッグ元へ返す `DROPEFFECT` になる（真＝`COPY`＝受理
-    /// 成功 / 偽＝`NONE`）。ジョブが 1 件も投入されていないのに受理成功を返すと、ドラッグ元の
-    /// アプリには「コピーが成立した」と伝わる（PR#1914 のレビュー指摘）。
+    /// The return value becomes the `DROPEFFECT` that `IDropTarget::Drop` returns to the drag
+    /// source (true = `COPY` = accepted / false = `NONE`). Returning accepted when not a single
+    /// job was submitted tells the drag source's app that "the copy was established" (PR#1914
+    /// review finding).
     ///
-    /// **この経路だけは確認を投函しない**（#1957。理由は `handle_external_drop` の doc）。
-    /// 投函して戻ると逆に「受理しなかった」と伝えた操作を後から実行することになり、ドラッグ元が
-    /// 拒否を見て一時データを片付けたり、利用者が引き直したりすると出所の消失や二重投入に
-    /// なる（PR#1963 のレビュー指摘）。ここが測るのは**戻り値が答えに追随すること**。
+    /// **Only this route does not post the confirmation** (#1957; the reason is in the doc of
+    /// `handle_external_drop`). Posting and returning would conversely run later an operation
+    /// that was reported as "not accepted", and if the drag source sees the refusal and cleans up
+    /// temporary data, or the user drags again, the source is lost or the operation is submitted
+    /// twice (PR#1963 review finding). What this measures is that **the return value follows the
+    /// answer**.
     ///
-    /// **承諾側も測る**——常に偽を返す退行なら、断った側だけ見ていても緑のまま通る。投入の
-    /// 有無も併せて見るのは、戻り値だけでは「そもそも確認が出ていない」と区別が付かないため。
+    /// **The accepting side is measured too** — for a regression that always returns false,
+    /// looking only at the declining side stays green. The presence of a submission is also
+    /// checked because the return value alone cannot be told apart from "the confirmation was not
+    /// shown at all".
     #[test]
     fn a_refused_external_drop_confirmation_is_not_accepted() {
         use crate::presentation::components::specs::DropDestination;
         use crate::presentation::windows::window_state::FileOperationController;
 
         for (answer, submitted, why) in [
-            (false, false, "断ったら転送は投入されない"),
-            (true, true, "承諾したら従来どおり投入する"),
+            (false, false, "declining means no transfer is submitted"),
+            (true, true, "accepting submits as before"),
         ] {
             let (mut state, _mgr, _section, _pins, _real) = pinned_reorder_tree();
             state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
                 state.services.file_operation_notifier.clone(),
             ));
-            // コピー / 移動の両方を確認対象にする——外部ドロップの向きは
-            // `default_is_move` が同一 FS かどうかで決めるので、片方だけだと
-            // 「そもそも確認が出ていない」を「承諾した」と読みかねない。
+            // Make both copy and move subject to confirmation — the direction of an external drop
+            // is decided by `default_is_move` from whether it is the same FS, so with only one of
+            // them "the confirmation was not shown at all" could be read as "accepted".
             let config = crate::tests::temp_files::TempConfig::new();
             std::fs::write(
                 config.path(),
                 "[confirmations]\nbefore_copy = true\nbefore_move = true\n",
             )
-            .expect("設定ファイルを書けるべき");
+            .expect("the config file should be writable");
             state.services.config_repository = Some(config.shared());
             let dialogs = Arc::new(MockDialogService::new());
             dialogs.push_confirm_result(answer);
@@ -7259,25 +7440,27 @@ mod tests {
             assert_eq!(
                 dialogs.confirm_calls.lock().unwrap().len(),
                 1,
-                "確認ダイアログが出ていない（設定が届いていない）: {why}"
+                "the confirmation dialog was not shown (the setting did not arrive): {why}"
             );
-            // **戻り値は答えに追随する**（#1957）。この経路だけ確認を投函せず同期で待つのは、
-            // 戻り値がそのままドラッグ元へ返す `DROPEFFECT` になるため。
-            assert_eq!(handled, submitted, "ドロップの引き受け: {why}");
+            // **The return value follows the answer** (#1957). Only this route waits
+            // synchronously instead of posting the confirmation, because the return value becomes
+            // the `DROPEFFECT` returned to the drag source as it is.
+            assert_eq!(handled, submitted, "whether the drop is taken: {why}");
             assert_eq!(
                 !state.ui.pending_transfer_report.is_empty(),
                 submitted,
-                "投入の有無: {why}"
+                "presence of a submission: {why}"
             );
         }
     }
 
-    /// 並べ替えの対象は**ピン留めセクション直下の行**だけ（#1899）。
+    /// The reorder targets are **only the rows directly under the Pinned section** (#1899).
     ///
-    /// セクション見出しそのもの・実階層のフォルダーの行は従来どおり転送の宛先。判定を
-    /// vpath でなく構造（`is_pinned_section_node`）で行うので、同じフォルダーが実階層にも
-    /// 現れていても取り違えない。挿入線（描画）と挿入位置（投入）は同じ述語を通るので、
-    /// 「線は出るのに何も起きない」も起きない。
+    /// The section heading itself and the rows of folders in the real hierarchy are destinations
+    /// of a transfer as before. The decision is made by structure (`is_pinned_section_node`)
+    /// rather than by vpath, so the same folder is not mixed up even when it also appears in the
+    /// real hierarchy. The insertion line (drawing) and the insertion position (submission) go
+    /// through the same predicate, so "the line appears but nothing happens" cannot occur either.
     #[test]
     fn insertion_line_appears_only_over_pinned_section_rows() {
         use crate::presentation::windows::window_state::FileOperationController;
@@ -7293,20 +7476,22 @@ mod tests {
             .select_node(pins[0]);
         FileOperationController::arm_pinned_drag(&mut state, view);
 
-        // 挿入線の期待値＝`(挿入線を描く表示 index, 行の下辺か)`。
+        // The expected insertion line = `(display index at which the line is drawn, whether it is
+        // the bottom edge of the row)`.
         type Insertion = Option<(usize, bool)>;
-        // (y, 期待する挿入線, 説明)。可視行は `0:見出し 1:c 2:a 3:b 4:C:\pin 5:C:\pin\a`。
+        // (y, expected insertion line, description). The visible rows are
+        // `0:heading 1:c 2:a 3:b 4:C:\pin 5:C:\pin\a`.
         let cases: &[(i32, Insertion, &str)] = &[
-            (4, Some((2, false)), "ピン行の上半分"),
-            (5, Some((2, true)), "ピン行の下半分"),
-            (1, None, "セクション見出しはピンではない"),
-            (8, None, "実階層のルートは対象外"),
+            (4, Some((2, false)), "upper half of a pin row"),
+            (5, Some((2, true)), "lower half of a pin row"),
+            (1, None, "a section heading is not a pin"),
+            (8, None, "a root of the real hierarchy is not a target"),
             (
                 10,
                 None,
-                "実階層に現れた同じフォルダーも対象外（URL が一致しても構造で弾く）",
+                "the same folder that appeared in the real hierarchy is not a target either (rejected by structure even if the URL matches)",
             ),
-            (99, None, "行の無い余白"),
+            (99, None, "blank area with no row"),
         ];
 
         for (y, expected, why) in cases {
@@ -7318,10 +7503,12 @@ mod tests {
         }
     }
 
-    // ---- 可視ビューポートのロール解決投入 (#1104) ---------------------------
+    // ---- Role-resolve submission for the visible viewport (#1104) -----------
 
-    /// [`install_view`] のビューポート付き版（#1104）。先頭 `rows` 行だけが見えるツリービューを
-    /// 据え、ルートハンドルと窓の観測ハンドルを返す（`Box` へ入れた後も窓の移動を覗ける）。
+    /// The viewport-equipped version of [`install_view`] (#1104). Sets up a tree view in which
+    /// only the first `rows` rows are visible and returns the root handles and the window's
+    /// observation handle (so the window's movement can be peeked at even after it is put into a
+    /// `Box`).
     fn install_view_with_viewport(
         state: &mut WindowState,
         roots: Vec<(VirtualPath, FileItem)>,
@@ -7339,8 +7526,8 @@ mod tests {
         (handles, viewport)
     }
 
-    /// `C:\p` 配下に `count` 件の子を持ち、先頭 `rows` 行だけが見えるツリーを用意する。
-    /// 返り値: `(state, ルート, 子ハンドル列, ビューポート観測ハンドル)`。
+    /// Prepares a tree that has `count` children under `C:\p` and in which only the first `rows`
+    /// rows are visible. Returns `(state, root, child handles, viewport observation handle)`.
     fn tree_with_viewport(
         count: usize,
         rows: usize,
@@ -7359,8 +7546,9 @@ mod tests {
         (state, roots[0], kids, viewport)
     }
 
-    /// 投入対象は「可視ツリー上の全ノード」ではなく**ビューポートに入っている行**に限る。
-    /// 窓の外まで投入すると大きなツリーで無駄な解決が走る（#477 の可視範囲ベースの前提）。
+    /// The submission targets are limited to **the rows inside the viewport**, not "all nodes on
+    /// the visible tree". Submitting beyond the window would run useless resolutions on a large
+    /// tree (the visible-range-based premise of #477).
     #[test]
     fn role_resolves_are_limited_to_viewport_window() {
         let (mut state, parent, kids, _viewport) = tree_with_viewport(8, 3);
@@ -7377,17 +7565,18 @@ mod tests {
         assert_eq!(
             submitted,
             std::collections::HashSet::from([parent, kids[0], kids[1]]),
-            "見えている 3 行（親＋先頭 2 子）だけが対象。窓の外の子は投入しない"
+            "only the 3 visible rows (the parent + the first 2 children) are targeted; children outside the window are not submitted"
         );
     }
 
-    /// #1104: 折りたたみで下の行がビューポートへ繰り上がったときも投入される。ロード済みノードの
-    /// 再展開・折りたたみでは `ILVN_EXPAND_NEEDED` も遅延 populate も走らないため、展開状態変化の
-    /// 通知（`on_tree_expansion_changed`）が唯一の投入機会になる。
+    /// #1104: A submission also happens when a collapse pulls a lower row up into the viewport.
+    /// Re-expanding or collapsing a loaded node runs neither `ILVN_EXPAND_NEEDED` nor lazy
+    /// populate, so the expansion-state-change notification (`on_tree_expansion_changed`) is the
+    /// only chance to submit.
     #[test]
     fn expansion_changed_submits_role_resolves_for_rows_pulled_up() {
         let (mut state, _fs) = create_test_state();
-        // ルートは 2 つ。窓は先頭 3 行だけ。
+        // There are 2 roots. The window covers only the first 3 rows.
         let (roots, _viewport) = install_view_with_viewport(
             &mut state,
             vec![
@@ -7399,7 +7588,8 @@ mod tests {
         enable_role_resolve_jobs(&mut state);
         let children: Vec<FileItem> = (0..8).map(|i| dir_item(&format!("C:\\p\\d{i}"))).collect();
         expand_and_load(&mut state, roots[0], children);
-        // C:\p の子 8 件に押し出され、C:\q は表示 index 9（窓 [0,3) の外）。
+        // Pushed down by the 8 children of C:\p, C:\q is at display index 9 (outside the window
+        // [0,3)).
         TreeController::submit_role_resolves_for_visible_tree_nodes(&mut state);
         assert!(
             !state
@@ -7407,10 +7597,10 @@ mod tests {
                 .tree_view_state
                 .in_flight_role_jobs
                 .contains_key(&roots[1]),
-            "前提: 押し出された C:\\q は窓の外で未投入"
+            "precondition: the pushed-down C:\\q is outside the window and not submitted"
         );
 
-        // C:\p を折りたたむ → C:\q が表示 index 1 へ繰り上がって窓に入る。
+        // Collapse C:\p → C:\q moves up to display index 1 and enters the window.
         state
             .ui
             .tree_view_state
@@ -7426,18 +7616,20 @@ mod tests {
                 .tree_view_state
                 .in_flight_role_jobs
                 .contains_key(&roots[1]),
-            "折りたたみで繰り上がった行にもロール解決が投入される（#1104）"
+            "role resolution is also submitted for the rows moved up by the collapse (#1104)"
         );
     }
 
-    /// #1104: 祖先の展開と `select_node` のスクロールで初めてビューポートへ入った行にも
-    /// ロール解決が投入される。`select_node` は親へ `ILVN_VIEWPORT_CHANGED` を送らないため、
-    /// ツリー追従の最後に投入しないと、ユーザーが手でスクロールするまで仮アイコンが残る。
+    /// #1104: Role resolution is also submitted for rows that enter the viewport for the first
+    /// time through the expansion of ancestors and the scroll of `select_node`. `select_node`
+    /// does not send `ILVN_VIEWPORT_CHANGED` to the parent, so unless the submission is made at
+    /// the end of tree following, the provisional icons remain until the user scrolls by hand.
     #[test]
     fn sync_tree_submits_role_resolves_for_rows_revealed_by_scroll() {
         let (mut state, _parent, kids, viewport) = tree_with_viewport(8, 3);
         let target = *kids.last().unwrap();
-        // 追従先を末尾の子にする（表示 index 8 = 窓 [0,3) の外）。
+        // Make the following destination the last child (display index 8 = outside the window
+        // [0,3)).
         state.ui.pane_manager.panes[0]
             .active_tab_mut()
             .navigator
@@ -7448,7 +7640,7 @@ mod tests {
         assert_eq!(
             *viewport.lock().unwrap(),
             Some((6, 9)),
-            "末尾の子が見えるまで窓が動く（実ビューの offset_to_reveal 相当）"
+            "the window moves until the last child is visible (equivalent to offset_to_reveal of the real view)"
         );
         assert!(
             state
@@ -7456,24 +7648,25 @@ mod tests {
                 .tree_view_state
                 .in_flight_role_jobs
                 .contains_key(&target),
-            "スクロールで初めて可視になった行にもロール解決が投入される（#1104）"
+            "role resolution is also submitted for rows that first became visible by scrolling (#1104)"
         );
     }
 
-    // ─── 監視を持たない FS でのツリー追従（#1306） ──────────────────────────
+    // ─── Tree following on a FS with no watch (#1306) ───────────────────────
     //
-    // ローカルはディレクトリ監視（#537 / #549）が作成・削除・改名を差分でツリーへ入れる。
-    // クラウド・接続型 FS には監視が無く、追従の経路は 2 本しかない:
+    // For local, directory watching (#537 / #549) feeds creations, deletions and renames into the
+    // tree as diffs. Cloud and connection file systems have no watch, and there are only two
+    // routes for following:
     //
-    // 1. 遷移したとき、祖先チェーンの補完がロード済みの親を取り直す
-    // 2. ファイル操作の完了後にカレントフォルダーを取り直す
+    // 1. On navigation, the completion of the ancestor chain re-fetches a loaded parent
+    // 2. After a file operation completes, the current folder is re-fetched
     //
-    // どちらも「ロード済みなら取りに行かない」ガード（▶ の二重ロード防止）と正面から
-    // ぶつかるため、両方の向き——取り直すべきときに取り直す／取り直さなくてよいときは
-    // 往復を増やさない——を固定する。
+    // Both collide head-on with the guard "do not fetch if already loaded" (preventing a double
+    // load of ▶), so both directions are pinned — re-fetch when it should be re-fetched / do not
+    // add round trips when it need not be.
 
-    // Google Drive の `gdrive://{id}` 形式のノード（フラット ID 系）は
-    // `pane_test_support::gd_path` で組む（#1310 で共有化）。
+    // Nodes in the `gdrive://{id}` form of Google Drive (the flat-ID kind) are built with
+    // `pane_test_support::gd_path` (shared in #1310).
 
     fn gd_child_item(id: &str, name: &str) -> FileItem {
         FileItem::new(
@@ -7486,7 +7679,7 @@ mod tests {
         )
     }
 
-    /// Dropbox の URL チェーン系ノード（フラット ID ではない側の対照）。
+    /// A Dropbox URL-chain node (the control on the side that is not a flat ID).
     const DROPBOX_HOME: &str = "https://www.dropbox.com/home";
 
     fn dropbox_item(url: &str, name: &str) -> FileItem {
@@ -7500,8 +7693,8 @@ mod tests {
         )
     }
 
-    /// 「クラウドドライブ」見出しの下にサービスルートを 1 つ置いたツリーを作る。
-    /// 返り値はサービスルートのノードハンドル。
+    /// Builds a tree with a single service root under the "Cloud Drives" heading. Returns the
+    /// node handle of the service root.
     fn install_cloud_tree(state: &mut WindowState, service_root: FileItem) -> NodeHandle {
         let roots = install_view(
             state,
@@ -7520,8 +7713,9 @@ mod tests {
         expand_and_load(state, roots[0], vec![service_root])[0]
     }
 
-    /// `current` へ遷移した体でツリーを同期し、`node` に投入された展開ジョブへ `children` を
-    /// 返す。投入されていなければ panic する（前提が崩れたまま緑にしない）。
+    /// Syncs the tree as if navigated to `current` and returns `children` to the expansion job
+    /// submitted for `node`. It panics if nothing was submitted (so that it does not go green
+    /// with the premise broken).
     fn sync_and_complete(
         state: &mut WindowState,
         current: &VirtualPath,
@@ -7539,7 +7733,7 @@ mod tests {
             .tree_view_state
             .in_flight_expansions
             .get(&node)
-            .unwrap_or_else(|| panic!("ノード {node} へ展開ジョブが投入されているはず"));
+            .unwrap_or_else(|| panic!("an expansion job should be submitted for node {node}"));
         TreeController::handle_tree_expansion_complete(
             state,
             hwnd,
@@ -7549,8 +7743,9 @@ mod tests {
         );
     }
 
-    /// Google Drive を「ルート → Folder1 → Folder1/Folder2」まで辿った状態を用意する。
-    /// この時点で Folder1 のノードは**ロード済み**（子は Folder2 だけ）。
+    /// Prepares the state where Google Drive has been traversed "root → Folder1 →
+    /// Folder1/Folder2". At this point the Folder1 node is **loaded** (its only child is
+    /// Folder2).
     fn gdrive_tree_with_loaded_folder1() -> (WindowState, NodeHandle) {
         let mut state = {
             let (state, _fs) = create_test_state();
@@ -7569,7 +7764,7 @@ mod tests {
             vec![gd_child_item("id1", "Folder1")],
         );
         let f1_node =
-            TreeController::find_tree_item_by_virtual_path(&state, &f1).expect("Folder1 が現れる");
+            TreeController::find_tree_item_by_virtual_path(&state, &f1).expect("Folder1 appears");
 
         let f2 = gd_path(&[
             ("root", "Google Drive"),
@@ -7584,7 +7779,7 @@ mod tests {
         );
         assert!(
             TreeController::find_tree_item_by_virtual_path(&state, &f2).is_some(),
-            "前提: 既に在るフォルダーへの遷移はツリーへ反映される"
+            "precondition: navigating to an existing folder is reflected in the tree"
         );
         assert!(
             state
@@ -7594,13 +7789,14 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .is_node_loaded(f1_node),
-            "前提: Folder1 はロード済みになっている"
+            "precondition: Folder1 has been loaded"
         );
         (state, f1_node)
     }
 
-    /// ロード済みの親の下に**あとから作られた**フォルダーへ遷移したら、親を取り直して
-    /// そのノードを出す（#1306 の実機再現: `Folder1` で `Folder3` を作って開く）。
+    /// When navigating to a folder **created later** under a loaded parent, the parent is
+    /// re-fetched and that node is shown (real-machine reproduction of #1306: create `Folder3` in
+    /// `Folder1` and open it).
     #[test]
     fn navigating_to_a_folder_created_after_its_parent_was_loaded_reloads_the_parent() {
         let (mut state, f1_node) = gdrive_tree_with_loaded_folder1();
@@ -7622,12 +7818,13 @@ mod tests {
 
         assert!(
             TreeController::find_tree_item_by_virtual_path(&state, &f3).is_some(),
-            "新しく作られた Folder3 もツリーへ現れるべき（#1306）"
+            "the newly created Folder3 should appear in the tree too (#1306)"
         );
     }
 
-    /// 同じ形は URL チェーン系（Dropbox）でも起きる。原因は FS のパス表現ではなく
-    /// 「監視が無い」ことなので、フラット ID 系（GD/Box）に閉じた話にしない。
+    /// The same shape also occurs with the URL-chain kind (Dropbox). The cause is not the FS's
+    /// path representation but "there is no watch", so this is not treated as an issue confined
+    /// to the flat-ID kind (GD/Box).
     #[test]
     fn the_same_reload_applies_to_url_chain_clouds() {
         let (mut state, _fs) = create_test_state();
@@ -7644,7 +7841,7 @@ mod tests {
             vec![dropbox_item(&format!("{DROPBOX_HOME}/Folder1"), "Folder1")],
         );
         let f1_node =
-            TreeController::find_tree_item_by_virtual_path(&state, &f1).expect("Folder1 が現れる");
+            TreeController::find_tree_item_by_virtual_path(&state, &f1).expect("Folder1 appears");
 
         let f2 = VirtualPath::from_string(&format!("{DROPBOX_HOME}/Folder1/Folder2"));
         sync_and_complete(
@@ -7669,18 +7866,19 @@ mod tests {
         );
         assert!(
             TreeController::find_tree_item_by_virtual_path(&state, &f3).is_some(),
-            "Dropbox でも新しいフォルダーがツリーへ現れるべき（#1306）"
+            "a new folder should appear in the tree for Dropbox too (#1306)"
         );
     }
 
-    /// 取り直しても現れない子（非表示設定の隠しフォルダー等）で、再取得 → 再同期 →
-    /// 再取得の往復が終わらなくならないこと。同じ遷移先では 1 ノード 1 回に抑える。
+    /// With a child that does not appear even after the re-fetch (a hidden folder under a
+    /// hide setting, etc.), the round trip of re-fetch → re-sync → re-fetch must not become
+    /// endless. For the same destination it is limited to once per node.
     #[test]
     fn a_loaded_ancestor_is_reloaded_at_most_once_per_navigation_target() {
         let (mut state, f1_node) = gdrive_tree_with_loaded_folder1();
         let hwnd = HWND(std::ptr::null_mut());
 
-        // 取り直しても現れない子へ遷移する。
+        // Navigate to a child that does not appear even after a re-fetch.
         let ghost = gd_path(&[
             ("root", "Google Drive"),
             ("id1", "Folder1"),
@@ -7696,7 +7894,7 @@ mod tests {
             .tree_view_state
             .in_flight_expansions
             .get(&f1_node)
-            .expect("1 回目は取り直す");
+            .expect("the 1st time it re-fetches");
         TreeController::handle_tree_expansion_complete(
             &mut state,
             hwnd,
@@ -7705,17 +7903,17 @@ mod tests {
             Ok(vec![gd_child_item("id2", "Folder2")]),
         );
 
-        // 完了で再同期が走った後、2 回目の取り直しは投入されない。
+        // After the re-sync that runs on completion, a 2nd re-fetch is not submitted.
         assert!(
             !state
                 .ui
                 .tree_view_state
                 .in_flight_expansions
                 .contains_key(&f1_node),
-            "同じ遷移先に対する再取得は 1 回だけ（無限ループ止め・#1306）"
+            "the re-fetch for the same destination happens only once (infinite-loop stop, #1306)"
         );
 
-        // 別の場所へ移れば記録は失効し、また取り直せる。
+        // Moving to a different place invalidates the record, and it can be re-fetched again.
         let f3 = gd_path(&[
             ("root", "Google Drive"),
             ("id1", "Folder1"),
@@ -7732,15 +7930,17 @@ mod tests {
                 .tree_view_state
                 .in_flight_expansions
                 .contains_key(&f1_node),
-            "遷移先が変われば再取得の記録は失効すべき"
+            "the re-fetch record should be invalidated when the destination changes"
         );
     }
 
-    /// 常時非表示パターンの変更（#1457）で取り直すのは**各ペインの現在フォルダーのノードだけ**。
+    /// A change of the always-hidden patterns (#1457) re-fetches **only the current-folder node of
+    /// each pane**.
     ///
-    /// 「可視かつ展開中のノード全部」を取り直すと、`C:\` のような祖先の `set_children` が
-    /// 配下の展開を丸ごと置き換えてツリーが最上位まで畳まれる（実機で観測）。現在フォルダーが
-    /// ロード済みの祖先の下にあっても、その祖先へは投入しないことを固定する。
+    /// Re-fetching "all visible and expanded nodes" makes the `set_children` of an ancestor such
+    /// as `C:\` replace the whole expansion beneath it, and the tree collapses up to the top level
+    /// (observed on a real machine). This pins that even when the current folder is under a
+    /// loaded ancestor, nothing is submitted to that ancestor.
     #[test]
     fn a_global_hide_change_reloads_only_the_current_folder_node() {
         let (mut state, _fs, parent, kids) =
@@ -7750,8 +7950,8 @@ mod tests {
         ));
         let hwnd = HWND(std::ptr::null_mut());
 
-        // 現在フォルダー `C:\p\a` は未ロード（子を読んでいない）。展開中の祖先 `C:\p` は
-        // 取り直さない＝何も投入しない。
+        // The current folder `C:\p\a` is unloaded (its children have not been read). The expanded
+        // ancestor `C:\p` is not re-fetched, i.e. nothing is submitted.
         state.ui.pane_manager.panes[0]
             .active_tab_mut()
             .navigator
@@ -7759,15 +7959,15 @@ mod tests {
         TreeController::reload_current_folder_nodes(&mut state, hwnd);
         assert!(
             state.ui.tree_view_state.in_flight_expansions.is_empty(),
-            "祖先を取り直すとツリーが畳まれる。未ロードの現在フォルダーには投入しない"
+            "re-fetching the ancestor collapses the tree; nothing is submitted for the unloaded current folder"
         );
         assert_eq!(
             child_names(&state, parent),
             vec!["a", "b"],
-            "ツリーは触られない"
+            "the tree is left untouched"
         );
 
-        // 現在フォルダーがロード済みの `C:\p` なら、そのノードだけ取り直す。
+        // If the current folder is the loaded `C:\p`, only that node is re-fetched.
         state.ui.pane_manager.panes[0]
             .active_tab_mut()
             .navigator
@@ -7783,13 +7983,14 @@ mod tests {
         assert_eq!(
             in_flight,
             vec![parent],
-            "現在フォルダーのノードだけ取り直す"
+            "only the current-folder node is re-fetched"
         );
         assert!(!in_flight.iter().any(|n| kids.contains(n)));
     }
 
-    /// ファイル操作の完了で、監視の無い FS のカレントフォルダーは取り直される（#1306）。
-    /// 削除の追従（子が消える）まで見る——遷移では拾えない向き。
+    /// When a file operation completes, the current folder of a FS with no watch is re-fetched
+    /// (#1306). It checks all the way to following a deletion (the child disappears) — a
+    /// direction that navigation cannot pick up.
     #[test]
     fn a_file_operation_reloads_the_current_folder_on_an_unwatched_filesystem() {
         let (mut state, f1_node) = gdrive_tree_with_loaded_folder1();
@@ -7802,7 +8003,7 @@ mod tests {
         assert_eq!(
             child_names(&state, f1_node),
             vec!["Folder2"],
-            "前提: 操作前は Folder2 だけが居る"
+            "precondition: before the operation only Folder2 is there"
         );
 
         TreeController::reload_unwatched_current_folders(&mut state, hwnd, None);
@@ -7811,8 +8012,8 @@ mod tests {
             .tree_view_state
             .in_flight_expansions
             .get(&f1_node)
-            .expect("操作完了でカレントフォルダーが取り直されるべき（#1306）");
-        // Folder2 を消して Folder3 を作った、という結果を返す。
+            .expect("the current folder should be re-fetched when the operation completes (#1306)");
+        // Return the result that Folder2 was deleted and Folder3 was created.
         TreeController::handle_tree_expansion_complete(
             &mut state,
             hwnd,
@@ -7824,20 +8025,21 @@ mod tests {
         assert_eq!(
             child_names(&state, f1_node),
             vec!["Folder3"],
-            "削除された Folder2 は消え、作られた Folder3 が入るべき"
+            "the deleted Folder2 should be gone and the created Folder3 should be in"
         );
     }
 
-    // ─── ツリー由来の操作の後始末（#1306 レビュー指摘） ─────────────────────
+    // ─── Cleanup of operations originating from the tree (#1306 review finding) ─
     //
-    // 「操作元がツリーだったか」は**投入時にしか分からない**（完了時のフォーカスは既に
-    // 動いているかもしれない）。「選択ノード自身を差し替える操作か」は**完了時にしか
-    // 分からない**（種別は完了通知が運ぶ）。材料を取る時点を分けているので、両方の向きを
-    // 固定する。
+    // "Was the operation's source the tree" can be known **only at submission time** (the focus
+    // at completion time may already have moved). "Is it an operation that replaces the selected
+    // node itself" can be known **only at completion time** (the kind is carried by the
+    // completion notification). The material is taken at different moments, so both directions
+    // are pinned.
 
-    /// ツリーの選択ノードを対象にした操作を、実際の投入ファネル
-    /// （`with_job_manager_history`）を通して投入する。`Folder2` を選んだ状態にし、
-    /// カレントもそこへ合わせる（ツリーの選択はナビゲートを起こすため）。
+    /// Submits an operation targeting the selected node of the tree through the real submission
+    /// funnel (`with_job_manager_history`). It puts `Folder2` in the selected state and aligns the
+    /// current location to it (because a tree selection triggers navigation).
     fn submit_from_tree_selection(
         state: &mut WindowState,
         selected: NodeHandle,
@@ -7874,8 +8076,9 @@ mod tests {
         job
     }
 
-    /// ▶ の遅延ロードと同じ経路でノードをロード済みにする。`sync_tree_with_current_path` は
-    /// カレントノード自身を populate しない規約（#659）なので、そちらでは載せられない。
+    /// Marks a node as loaded through the same route as the lazy load of ▶.
+    /// `sync_tree_with_current_path` follows the contract (#659) of not populating the current
+    /// node itself, so it cannot be loaded that way.
     fn load_node(
         state: &mut WindowState,
         node: NodeHandle,
@@ -7889,7 +8092,7 @@ mod tests {
             .tree_view_state
             .in_flight_expansions
             .get(&node)
-            .expect("▶ の遅延ロードが投入される");
+            .expect("the lazy load of ▶ is submitted");
         TreeController::handle_tree_expansion_complete(
             state,
             hwnd,
@@ -7911,16 +8114,17 @@ mod tests {
         ])
     }
 
-    /// ツリーのノードを選んで削除すると、そのノードは**カレントフォルダー自身**になる
-    /// （選択がナビゲートを起こすため）。カレントの取り直しは消えたフォルダーの列挙に
-    /// なって失敗するだけなので、投入時に控えた**親**を取り直してノードを消す（#1306 実機）。
+    /// When a tree node is selected and deleted, that node becomes **the current folder itself**
+    /// (because selection triggers navigation). Re-fetching the current one would only be an
+    /// enumeration of the vanished folder and fail, so the **parent** noted at submission time is
+    /// re-fetched and the node is removed (#1306 real machine).
     #[test]
     fn a_delete_from_the_tree_reloads_the_parent_of_the_selected_node() {
         let (mut state, f1_node) = gdrive_tree_with_loaded_folder1();
         let hwnd = HWND(std::ptr::null_mut());
         let f2 = folder2_path();
         let f2_node =
-            TreeController::find_tree_item_by_virtual_path(&state, &f2).expect("Folder2 が在る");
+            TreeController::find_tree_item_by_virtual_path(&state, &f2).expect("Folder2 exists");
         submit_from_tree_selection(&mut state, f2_node, &f2);
 
         TreeController::reload_unwatched_current_folders(
@@ -7937,8 +8141,8 @@ mod tests {
             .tree_view_state
             .in_flight_expansions
             .get(&f1_node)
-            .expect("選択ノードの親（Folder1）を取り直すべき（#1306）");
-        // Folder2 が消えた結果を返す。
+            .expect("the parent (Folder1) of the selected node should be re-fetched (#1306)");
+        // Return the result that Folder2 has vanished.
         TreeController::handle_tree_expansion_complete(
             &mut state,
             hwnd,
@@ -7948,22 +8152,24 @@ mod tests {
         );
         assert!(
             TreeController::find_tree_item_by_virtual_path(&state, &f2).is_none(),
-            "削除された Folder2 のノードはツリーから消えるべき"
+            "the node of the deleted Folder2 should disappear from the tree"
         );
     }
 
-    /// ロック中（#1898）にツリーで選んだノードを削除すると、親の取り直し（非同期の子再取得）で
-    /// ノードが消える。ロックの対象が無くなったのでロックを外す。
+    /// When a node selected in the tree is deleted while locked (#1898), the node vanishes
+    /// through the parent's re-fetch (an asynchronous child re-fetch). The lock target is gone, so
+    /// the lock is released.
     ///
-    /// **落ちる条件**: 非同期の子再取得の完了側が選択の消失を見ない（選択の無いツリーで
-    /// 「ツリー ロック中」だけが残り、ペインを移動してもツリーが追随しない）。
+    /// **Fails when**: the completion side of the asynchronous child re-fetch does not notice the
+    /// vanished selection (only "Tree locked" remains on a tree with no selection, and the tree
+    /// does not follow even when the pane moves).
     #[test]
     fn a_locked_selection_deleted_through_a_cloud_reload_releases_the_lock() {
         let (mut state, f1_node) = gdrive_tree_with_loaded_folder1();
         let hwnd = HWND(std::ptr::null_mut());
         let f2 = folder2_path();
         let f2_node =
-            TreeController::find_tree_item_by_virtual_path(&state, &f2).expect("Folder2 が在る");
+            TreeController::find_tree_item_by_virtual_path(&state, &f2).expect("Folder2 exists");
         state
             .ui
             .tree_view_state
@@ -7986,7 +8192,7 @@ mod tests {
             .tree_view_state
             .in_flight_expansions
             .get(&f1_node)
-            .expect("親（Folder1）を取り直す");
+            .expect("re-fetch the parent (Folder1)");
 
         TreeController::handle_tree_expansion_complete(
             &mut state,
@@ -7998,19 +8204,19 @@ mod tests {
 
         assert!(
             !TreeController::is_locked(&state),
-            "ロックした Folder2 が消えたらロックを外すべき"
+            "the lock should be released when the locked Folder2 vanishes"
         );
     }
 
-    /// 対照: 親を取り直しても選択ノードが残っていれば（ハンドルは振り直される）、ロックを
-    /// 保ったまま新しいノードを選び直す。
+    /// Control: if the selected node survives the parent's re-fetch (the handle is reassigned),
+    /// the new node is selected again while the lock is kept.
     #[test]
     fn a_locked_selection_surviving_a_cloud_reload_stays_locked_and_selected() {
         let (mut state, f1_node) = gdrive_tree_with_loaded_folder1();
         let hwnd = HWND(std::ptr::null_mut());
         let f2 = folder2_path();
         let f2_node =
-            TreeController::find_tree_item_by_virtual_path(&state, &f2).expect("Folder2 が在る");
+            TreeController::find_tree_item_by_virtual_path(&state, &f2).expect("Folder2 exists");
         state
             .ui
             .tree_view_state
@@ -8033,7 +8239,7 @@ mod tests {
             .tree_view_state
             .in_flight_expansions
             .get(&f1_node)
-            .expect("親（Folder1）を取り直す");
+            .expect("re-fetch the parent (Folder1)");
 
         TreeController::handle_tree_expansion_complete(
             &mut state,
@@ -8045,10 +8251,10 @@ mod tests {
 
         assert!(
             TreeController::is_locked(&state),
-            "対象が残るならロックも残る"
+            "if the target remains, the lock remains too"
         );
         let new_f2 =
-            TreeController::find_tree_item_by_virtual_path(&state, &f2).expect("Folder2 が残る");
+            TreeController::find_tree_item_by_virtual_path(&state, &f2).expect("Folder2 remains");
         assert_eq!(
             state
                 .ui
@@ -8057,22 +8263,23 @@ mod tests {
                 .as_ref()
                 .and_then(|tv| tv.selected_node()),
             Some(new_f2),
-            "差し替え後の Folder2 を選び直すべき"
+            "the replaced Folder2 should be selected again"
         );
     }
 
-    /// 投入**後**にフォーカスが一覧へ移っても親を取り直す。ファイル操作は非同期なので、
-    /// 完了時のフォーカスで操作元を決めると、この間にフォーカスが動いただけで
-    /// 削除済みノードが残る（レビュー指摘）。
+    /// The parent is re-fetched even when the focus moves to the list **after** submission. File
+    /// operations are asynchronous, so if the operation source were decided by the focus at
+    /// completion time, merely moving the focus in the meantime would leave the deleted node
+    /// behind (review finding).
     #[test]
     fn moving_focus_after_submitting_still_reloads_the_parent() {
         let (mut state, f1_node) = gdrive_tree_with_loaded_folder1();
         let hwnd = HWND(std::ptr::null_mut());
         let f2 = folder2_path();
         let f2_node =
-            TreeController::find_tree_item_by_virtual_path(&state, &f2).expect("Folder2 が在る");
+            TreeController::find_tree_item_by_virtual_path(&state, &f2).expect("Folder2 exists");
         submit_from_tree_selection(&mut state, f2_node, &f2);
-        // 投入後にユーザーが一覧へフォーカスを移した。
+        // After the submission the user moved the focus to the list.
         state.ui.layout_state.last_focused_pane =
             crate::presentation::windows::window_state::FocusedPane::ListView;
 
@@ -8091,19 +8298,20 @@ mod tests {
                 .tree_view_state
                 .in_flight_expansions
                 .contains_key(&f1_node),
-            "操作元は投入時に確定しているので、その後のフォーカス移動で取りこぼさない"
+            "the operation source is fixed at submission time, so a later focus move does not make it miss"
         );
     }
 
-    /// 一覧にフォーカスがある状態で投入した操作では親を取り直さない。取り直すと
-    /// カレントフォルダーのノードが作り直され、展開済みのサブツリーが毎回畳まれる。
+    /// The parent is not re-fetched for an operation submitted while the list has the focus.
+    /// Re-fetching would rebuild the current-folder node, and the expanded subtree would collapse
+    /// every time.
     #[test]
     fn an_operation_submitted_from_the_list_does_not_reload_the_parent() {
         let (mut state, f1_node) = gdrive_tree_with_loaded_folder1();
         let hwnd = HWND(std::ptr::null_mut());
         let f2 = folder2_path();
         let f2_node =
-            TreeController::find_tree_item_by_virtual_path(&state, &f2).expect("Folder2 が在る");
+            TreeController::find_tree_item_by_virtual_path(&state, &f2).expect("Folder2 exists");
         state
             .ui
             .tree_view_state
@@ -8125,7 +8333,7 @@ mod tests {
         );
         assert!(
             state.ui.tree_view_state.pending_parent_reloads.is_empty(),
-            "一覧側の投入ではツリー由来の控えを残さない"
+            "a submission from the list side leaves no tree-originated note"
         );
 
         crate::presentation::windows::window_state::FileOperationController::handle_file_op_complete(
@@ -8147,21 +8355,22 @@ mod tests {
                 .tree_view_state
                 .in_flight_expansions
                 .contains_key(&f1_node),
-            "一覧側の操作で親まで取り直さない（サブツリーが畳まれる）"
+            "an operation from the list side does not re-fetch even the parent (the subtree would collapse)"
         );
     }
 
-    /// 選択ノード**自身**を差し替えない操作（ツリーで選んだフォルダーの中に新規作成）では
-    /// 親を取り直さない。取り直すと、親の `set_children` がカレントのノードを作り直し、
-    /// カレント側の取り直しの完了が古いハンドル宛として捨てられる（レビュー指摘の競合）。
+    /// An operation that does not replace the selected node **itself** (creating a new item inside
+    /// the folder selected in the tree) does not re-fetch the parent. Re-fetching would make the
+    /// parent's `set_children` rebuild the current node, and the completion of the current-side
+    /// re-fetch would be discarded as addressed to a stale handle (the race raised in review).
     #[test]
     fn creating_inside_the_selected_node_reloads_only_that_node() {
         let (mut state, f1_node) = gdrive_tree_with_loaded_folder1();
         let hwnd = HWND(std::ptr::null_mut());
         let f2 = folder2_path();
         let f2_node =
-            TreeController::find_tree_item_by_virtual_path(&state, &f2).expect("Folder2 が在る");
-        // Folder2 をロード済みにしておく（カレント側の取り直し対象になる条件）。
+            TreeController::find_tree_item_by_virtual_path(&state, &f2).expect("Folder2 exists");
+        // Make Folder2 loaded (the condition for becoming a target of the current-side re-fetch).
         load_node(&mut state, f2_node, &f2, vec![]);
         submit_from_tree_selection(&mut state, f2_node, &f2);
 
@@ -8180,7 +8389,7 @@ mod tests {
                 .tree_view_state
                 .in_flight_expansions
                 .contains_key(&f1_node),
-            "作成では親の子集合は変わらない——取り直すとカレント側と競合する"
+            "creation does not change the parent's set of children — re-fetching would race with the current side"
         );
         assert!(
             state
@@ -8188,20 +8397,21 @@ mod tests {
                 .tree_view_state
                 .in_flight_expansions
                 .contains_key(&f2_node),
-            "作成先（＝カレント＝選択ノード）自身は取り直す"
+            "the creation destination (= current = the selected node) itself is re-fetched"
         );
     }
 
-    /// 親を取り直すときは、その子であるカレントを二重に取り直さない。両方投入すると、
-    /// 親の `set_children` がカレントのノードを作り直したあとにカレント側の完了が届き、
-    /// 古いハンドル宛として捨てられる（レビュー指摘の競合）。
+    /// When the parent is re-fetched, the current one, which is its child, is not re-fetched a
+    /// second time. If both were submitted, the completion of the current side would arrive after
+    /// the parent's `set_children` rebuilt the current node, and be discarded as addressed to a
+    /// stale handle (the race raised in review).
     #[test]
     fn reloading_the_parent_does_not_also_reload_the_current_child() {
         let (mut state, _f1_node) = gdrive_tree_with_loaded_folder1();
         let hwnd = HWND(std::ptr::null_mut());
         let f2 = folder2_path();
         let f2_node =
-            TreeController::find_tree_item_by_virtual_path(&state, &f2).expect("Folder2 が在る");
+            TreeController::find_tree_item_by_virtual_path(&state, &f2).expect("Folder2 exists");
         load_node(&mut state, f2_node, &f2, vec![]);
         submit_from_tree_selection(&mut state, f2_node, &f2);
 
@@ -8220,22 +8430,24 @@ mod tests {
                 .tree_view_state
                 .in_flight_expansions
                 .contains_key(&f2_node),
-            "親の取り直しに含まれるカレントへは投入しない（完了が捨てられる競合になる）"
+            "nothing is submitted for the current one that is included in the parent's re-fetch (it would race and the completion would be discarded)"
         );
     }
 
-    /// **削除の実投入経路**（`submit_delete`）がツリー由来の控えを残すこと。
+    /// **The real submission route of deletion** (`submit_delete`) leaves the tree-originated
+    /// note.
     ///
-    /// `submit_delete` / `submit_transfer` / `submit_batch_rename` は投入後の後始末を自前で
-    /// 書いており、共有ファネルを通っていなかった。そのため控えが取られず、実機で
-    /// 「ツリーから削除したノードが残る」が再発した。ファネルを 1 本にした上で、**実際の
-    /// 投入関数を通して**控えが残ることを固定する（ファネルの単体テストでは素通りする）。
+    /// `submit_delete` / `submit_transfer` / `submit_batch_rename` wrote their post-submission
+    /// cleanup themselves and did not go through the shared funnel. As a result the note was
+    /// never taken, and "a node deleted from the tree remains" recurred on a real machine. After
+    /// unifying the funnel into one, this pins that the note remains **through the actual
+    /// submission function** (a unit test of the funnel alone would pass straight through).
     #[test]
     fn the_real_delete_submission_records_the_tree_source() {
         let (mut state, _f1_node) = gdrive_tree_with_loaded_folder1();
         let f2 = folder2_path();
         let f2_node =
-            TreeController::find_tree_item_by_virtual_path(&state, &f2).expect("Folder2 が在る");
+            TreeController::find_tree_item_by_virtual_path(&state, &f2).expect("Folder2 exists");
         state
             .ui
             .tree_view_state
@@ -8267,16 +8479,17 @@ mod tests {
             .values()
             .next()
             .cloned()
-            .expect("削除の投入でツリー由来の控えが残るべき（#1306 レビュー後の再発）");
+            .expect("a submitted deletion should leave the tree-originated note (recurrence after the #1306 review)");
         assert_eq!(
             parent.to_canonical_url(),
             folder1_path().to_canonical_url(),
-            "控えるのは選択ノードの親（Folder1）"
+            "what is noted is the parent of the selected node (Folder1)"
         );
     }
 
-    /// 操作は同時に走る。**先のツリー操作が完了する前に別のジョブを投入しても控えを失わない**
-    /// （レビュー再確認の指摘: 単一スロットだと上書きされる）。
+    /// Operations run concurrently. **Submitting another job before an earlier tree operation
+    /// completes does not lose the note** (raised in the review re-check: a single slot would be
+    /// overwritten).
     #[test]
     fn a_later_submission_does_not_overwrite_an_earlier_tree_sources_record() {
         use crate::presentation::windows::file_operation_notifier::CompletePayload;
@@ -8286,16 +8499,16 @@ mod tests {
         let hwnd = HWND(std::ptr::null_mut());
         let f2 = folder2_path();
         let f2_node =
-            TreeController::find_tree_item_by_virtual_path(&state, &f2).expect("Folder2 が在る");
+            TreeController::find_tree_item_by_virtual_path(&state, &f2).expect("Folder2 exists");
         let job_a = submit_from_tree_selection_as(&mut state, f2_node, &f2, 4242);
 
-        // まだ完了していないうちに、一覧由来の操作をキューへ足す。
+        // While it has not completed yet, add an operation originating from the list to the queue.
         state.ui.layout_state.last_focused_pane =
             crate::presentation::windows::window_state::FocusedPane::ListView;
         let job_b = crate::application::job_manager::JobId::from_raw(777);
         FileOperationController::with_job_manager_history(&mut state, None, |_jm| Some(job_b));
 
-        // 先に投入したツリー操作が完了する。
+        // The tree operation submitted first completes.
         FileOperationController::handle_file_op_complete(
             &mut state,
             hwnd,
@@ -8315,11 +8528,12 @@ mod tests {
                 .tree_view_state
                 .in_flight_expansions
                 .contains_key(&f1_node),
-            "後続の投入で先のツリー操作の控えを失ってはいけない（#1306 レビュー再確認）"
+            "a later submission must not lose the note of the earlier tree operation (#1306 review re-check)"
         );
     }
 
-    /// 完了は**自分の控えだけ**を消費し、消費したら残さない（溜め込まない）。
+    /// A completion consumes **only its own note**, and does not leave it once consumed (it does
+    /// not accumulate).
     #[test]
     fn each_completion_consumes_only_its_own_record() {
         use crate::presentation::windows::file_operation_notifier::CompletePayload;
@@ -8329,7 +8543,7 @@ mod tests {
         let hwnd = HWND(std::ptr::null_mut());
         let f2 = folder2_path();
         let f2_node =
-            TreeController::find_tree_item_by_virtual_path(&state, &f2).expect("Folder2 が在る");
+            TreeController::find_tree_item_by_virtual_path(&state, &f2).expect("Folder2 exists");
         let job_a = submit_from_tree_selection_as(&mut state, f2_node, &f2, 4242);
         let unrelated = crate::application::job_manager::JobId::from_raw(9999);
 
@@ -8351,7 +8565,7 @@ mod tests {
                 .tree_view_state
                 .pending_parent_reloads
                 .contains_key(&job_a),
-            "他人の完了で控えを消さない"
+            "another job's completion does not erase the note"
         );
 
         FileOperationController::handle_file_op_complete(
@@ -8372,24 +8586,25 @@ mod tests {
                 .tree_view_state
                 .in_flight_expansions
                 .contains_key(&f1_node),
-            "自分の完了で親が取り直される"
+            "its own completion re-fetches the parent"
         );
         assert!(
             state.ui.tree_view_state.pending_parent_reloads.is_empty(),
-            "消費した控えは残さない（溜め込まない）"
+            "a consumed note is not left behind (it does not accumulate)"
         );
     }
 
-    /// ツリーモデルを作り直したら再取得の記録も捨てる（レビュー指摘）。記録は **NodeHandle**
-    /// （アリーナ index）で持つので、モデルを振り直すと同じ数値が別ノードに割り当たる。
-    /// 現在 URL が変わらないままクラウド構成を再構築すると `reload_target` が一致してここでは
-    /// clear されず、再利用されたハンドルが「取り直し済み」と誤認されて必要な Reload が止まる。
+    /// When the tree model is rebuilt, the re-fetch record is discarded too (review finding). The
+    /// record is held by **NodeHandle** (an arena index), so reassigning the model gives the same
+    /// number to a different node. If the cloud configuration is rebuilt while the current URL
+    /// stays the same, `reload_target` matches and is not cleared here, and the reused handle is
+    /// mistaken for "already re-fetched", which stops a Reload that is needed.
     #[test]
     fn rebuilding_the_tree_model_drops_the_reload_ledger() {
         let (mut state, f1_node) = gdrive_tree_with_loaded_folder1();
         let hwnd = HWND(std::ptr::null_mut());
 
-        // Folder1 を「この遷移先では取り直し済み」にする。
+        // Make Folder1 "already re-fetched for this destination".
         let ghost = gd_path(&[
             ("root", "Google Drive"),
             ("id1", "Folder1"),
@@ -8406,10 +8621,10 @@ mod tests {
                 .tree_view_state
                 .reloaded_ancestors
                 .contains(&f1_node),
-            "前提: 取り直しが記録されている"
+            "precondition: the re-fetch is recorded"
         );
 
-        // ツリーを作り直す（`build_tree_roots` がやる台帳の掃除と同じこと）。
+        // Rebuild the tree (the same as the ledger cleanup that `build_tree_roots` does).
         crate::presentation::windows::main_window_initializer::MainWindowInitializer::rebuild_tree_roots(
             &mut state,
         );
@@ -8417,20 +8632,21 @@ mod tests {
         assert!(
             state.ui.tree_view_state.reloaded_ancestors.is_empty()
                 && state.ui.tree_view_state.reload_target.is_none(),
-            "モデル再構築でハンドル依存の記録は捨てられるべき（ハンドルは再利用される）"
+            "a model rebuild should discard handle-dependent records (handles are reused)"
         );
     }
 
-    /// セクション見出しは取り直さない。子は config 由来で**固定順**に取り付けられており
-    /// （`set_children_ordered`, #656 / #657）、展開ジョブ経由で取り直すと名前順へ並べ替えられる。
-    /// 逆ペインがセクション見出しを開いたまま操作したときに踏む。
+    /// Section headings are not re-fetched. Their children come from the config and are attached
+    /// in a **fixed order** (`set_children_ordered`, #656 / #657), and re-fetching through an
+    /// expansion job would re-sort them by name. This is hit when the opposite pane operates with
+    /// a section heading left open.
     #[test]
     fn a_file_operation_does_not_reload_section_headers() {
         let (mut state, _f1_node) = gdrive_tree_with_loaded_folder1();
         let hwnd = HWND(std::ptr::null_mut());
         let cloud = VirtualPath::from_string("cloud://");
         let cloud_node = TreeController::find_tree_item_by_virtual_path(&state, &cloud)
-            .expect("クラウド見出しが在る");
+            .expect("the Cloud Drives heading exists");
         state.ui.pane_manager.panes[0]
             .active_tab_mut()
             .navigator
@@ -8443,7 +8659,7 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .is_node_loaded(cloud_node),
-            "前提: 見出しは子を取り付け済み"
+            "precondition: the heading has its children attached"
         );
 
         TreeController::reload_unwatched_current_folders(&mut state, hwnd, None);
@@ -8454,13 +8670,14 @@ mod tests {
                 .tree_view_state
                 .in_flight_expansions
                 .contains_key(&cloud_node),
-            "セクション見出しの固定順を壊さないため取り直さない"
+            "not re-fetched, so that the fixed order of the section heading is not broken"
         );
     }
 
-    /// 配線: ファイル操作の完了通知が実際にこの取り直しへつながっていること。
-    /// 取り直しの実装が正しくても、完了経路から呼ばれていなければ実機では何も起きない
-    /// （#708 の教訓: 実装のテストと配線のテストは別物）。
+    /// Wiring: the completion notification of a file operation is actually connected to this
+    /// re-fetch. Even if the re-fetch implementation is correct, nothing happens on a real
+    /// machine unless it is called from the completion route (lesson of #708: a test of the
+    /// implementation and a test of the wiring are different things).
     #[test]
     fn the_file_operation_completion_is_wired_to_the_reload() {
         use crate::presentation::windows::file_operation_notifier::CompletePayload;
@@ -8479,8 +8696,8 @@ mod tests {
             CompletePayload {
                 subjects: None,
                 job_id: crate::application::job_manager::JobId::from_raw(9999),
-                // `Generic`（＝再列挙する）完了経路を持つ操作。フォルダー作成は #1306 の
-                // 実機再現そのもの。
+                // An operation that has a `Generic` (= re-enumerate) completion route. Creating a
+                // folder is exactly the real-machine reproduction of #1306.
                 op_type: crate::application::job_manager::file_op::CREATE_DIR,
                 result: Ok(()),
                 transfer_undo: None,
@@ -8494,12 +8711,13 @@ mod tests {
                 .tree_view_state
                 .in_flight_expansions
                 .contains_key(&f1_node),
-            "ファイル操作の完了からカレントフォルダーの取り直しへ配線されているべき（#1306）"
+            "the completion of a file operation should be wired to the re-fetch of the current folder (#1306)"
         );
     }
 
-    /// 監視のある FS（ローカル）では取り直さない。監視が同じ更新を差分で入れるので、
-    /// ここで再列挙すると往復が二重になり、展開済みサブツリーも畳み直される。
+    /// A FS with a watch (local) is not re-fetched. The watch feeds the same update in as a diff,
+    /// so re-enumerating here would double the round trip and also collapse the expanded subtree
+    /// again.
     #[test]
     fn a_file_operation_does_not_reload_when_the_filesystem_is_watched() {
         let (mut state, f1_node) = gdrive_tree_with_loaded_folder1();
@@ -8521,12 +8739,13 @@ mod tests {
                 .tree_view_state
                 .in_flight_expansions
                 .contains_key(&f1_node),
-            "監視のある FS では取り直さない（差分適用と二重になる）"
+            "a FS with a watch is not re-fetched (it would double the diff application)"
         );
     }
 
-    /// 取り直しが失敗しても、既に見えている子を消さない。通信断・認証切れのたびに
-    /// サブツリーが一斉に消えるのは、追従できないことより重い実害になる。
+    /// Even if the re-fetch fails, the children that are already visible are not removed.
+    /// Subtrees vanishing all at once on every connection loss or expired authentication is a
+    /// worse real harm than failing to follow.
     #[test]
     fn a_failed_reload_keeps_the_children_it_already_had() {
         let (mut state, f1_node) = gdrive_tree_with_loaded_folder1();
@@ -8543,7 +8762,7 @@ mod tests {
             .tree_view_state
             .in_flight_expansions
             .get(&f1_node)
-            .expect("取り直しが投入される");
+            .expect("the re-fetch is submitted");
         TreeController::handle_tree_expansion_complete(
             &mut state,
             hwnd,
@@ -8557,12 +8776,12 @@ mod tests {
         assert_eq!(
             child_names(&state, f1_node),
             vec!["Folder2"],
-            "失敗した取り直しで既存の子を消してはいけない（#1306）"
+            "a failed re-fetch must not remove the existing children (#1306)"
         );
     }
 
-    /// ▶ の遅延ロードは従来どおり「未ロードのときだけ」。ロード済みノードを再展開しても
-    /// 列挙し直さない（クラウドでは往復がそのまま体感になる）。
+    /// The lazy load of ▶ remains "only when unloaded" as before. Re-expanding a loaded node does
+    /// not re-enumerate (on the cloud the round trip is felt directly).
     #[test]
     fn expanding_an_already_loaded_node_still_does_not_refetch() {
         let (mut state, f1_node) = gdrive_tree_with_loaded_folder1();
@@ -8577,16 +8796,17 @@ mod tests {
                 .tree_view_state
                 .in_flight_expansions
                 .contains_key(&f1_node),
-            "▶ の再展開で列挙し直さない（遅延ロードのガードは残す）"
+            "re-expanding ▶ does not re-enumerate (the guard of the lazy load stays)"
         );
     }
 
-    // ---- 現在パス以外を折りたたむ (#1468) ---------------------------------
+    // ---- Collapse everything except the current path (#1468) ---------------
 
-    /// `drives:// > C:\ > {C:\Work, C:\Other > C:\Other\Deep}` と、別セクション `pinned://` を
-    /// **すべて展開した**ツリーを用意し、アクティブペインを `C:\Work` に置く。
+    /// Prepares a tree in which `drives:// > C:\ > {C:\Work, C:\Other > C:\Other\Deep}` and
+    /// another section `pinned://` are **all expanded**, and places the active pane at
+    /// `C:\Work`.
     ///
-    /// 返り値はノードハンドル `(drives, pinned, c_drive, work, other, deep)`。
+    /// Returns the node handles `(drives, pinned, c_drive, work, other, deep)`.
     #[allow(clippy::type_complexity)]
     fn expanded_tree_with_current_at_work() -> (
         WindowState,
@@ -8622,15 +8842,17 @@ mod tests {
         );
         let (work, other) = (kids[0], kids[1]);
         let deep = expand_and_load(&mut state, other, vec![dir_item("C:\\Other\\Deep")])[0];
-        // 対象ノード自身も展開しておく。`reveal_current_path` は対象を展開しないので、
-        // 「畳んだうえで開き直した」結果として畳まれたままになることを測れる。
+        // Expand the target node itself too. `reveal_current_path` does not expand its target, so
+        // this can measure that it stays collapsed as the result of "collapsed and then reopened".
         expand_and_load(&mut state, work, vec![dir_item("C:\\Work\\Sub")]);
-        // ピン留めセクションも開けておく（現在パスの枝ではないので畳まれる側）。
+        // Open the Pinned section too (it is not a branch of the current path, so it is on the
+        // side to be collapsed).
         expand_and_load(&mut state, pinned, vec![dir_item("C:\\Pinned")]);
 
-        // 現在地だけを据える（列挙は要らない——`sync_tree_to_current` が読むのは
-        // `get_current_path()` だけ）。`NavigationController::set_path` は遷移先の列挙まで
-        // 通すので、この FS には無い `C:\Work` では失敗する。
+        // Place only the current location (no enumeration is needed — all that
+        // `sync_tree_to_current` reads is `get_current_path()`). `NavigationController::set_path`
+        // goes all the way to enumerating the destination, so it would fail for `C:\Work`, which
+        // this FS does not have.
         state.ui.pane_manager.panes[0]
             .active_tab_mut()
             .navigator
@@ -8645,14 +8867,16 @@ mod tests {
             .tree_view_state
             .view
             .as_ref()
-            .expect("ツリーが据わっている")
+            .expect("the tree is set up")
             .is_node_expanded(node)
     }
 
-    /// 現在パスへ至る枝だけが開いたまま残り、他の枝とセクション見出しは畳まれる（#1468）。
+    /// Only the branch leading to the current path stays open, and the other branches and the
+    /// section heading are collapsed (#1468).
     ///
-    /// **セクション見出し（`drives://`）が開き直されることまで見る。** ここが畳まれたままだと
-    /// 祖先の `C:\` に展開の印が付いても画面上は何も起きない（#1752 で実機確認済みの形）。
+    /// **It also checks that the section heading (`drives://`) is reopened.** If it stays
+    /// collapsed, then even when the expansion mark is set on the ancestor `C:\` nothing happens
+    /// on screen (the shape confirmed on a real machine in #1752).
     #[test]
     fn collapsing_others_keeps_only_the_branch_to_the_current_folder() {
         let (mut state, (drives, pinned, c_drive, work, other, deep)) =
@@ -8661,19 +8885,32 @@ mod tests {
 
         TreeController::collapse_to_current_path(&mut state, hwnd);
 
-        assert!(is_expanded(&state, drives), "現在地のセクションは開き直す");
-        assert!(is_expanded(&state, c_drive), "祖先 C:\\ は開いたまま");
-        assert!(!is_expanded(&state, other), "現在パス外の枝は畳む");
-        assert!(!is_expanded(&state, deep), "その下の孫も畳む");
-        assert!(!is_expanded(&state, pinned), "別セクションも畳む");
+        assert!(
+            is_expanded(&state, drives),
+            "the section of the current location is reopened"
+        );
+        assert!(is_expanded(&state, c_drive), "the ancestor C:\\ stays open");
+        assert!(
+            !is_expanded(&state, other),
+            "branches outside the current path are collapsed"
+        );
+        assert!(
+            !is_expanded(&state, deep),
+            "the grandchild below it is collapsed too"
+        );
+        assert!(
+            !is_expanded(&state, pinned),
+            "another section is collapsed too"
+        );
         assert!(
             !is_expanded(&state, work),
-            "対象ノード自身は展開しない（`reveal_current_path` と同じ規約）"
+            "the target node itself is not expanded (the same contract as `reveal_current_path`)"
         );
     }
 
-    /// 現在地のノードが選択される。折りたたみの後始末（`restore_selection_to_node`）が
-    /// 最寄りの可視祖先へ落とした選択を、開き直しが現在地まで戻す。
+    /// The node of the current location is selected. The reopening restores the selection, which
+    /// the post-collapse cleanup (`restore_selection_to_node`) had dropped to the nearest visible
+    /// ancestor, back to the current location.
     #[test]
     fn collapsing_others_leaves_the_current_folder_selected() {
         let (mut state, (_drives, _pinned, _c_drive, work, _other, _deep)) =
@@ -8690,26 +8927,28 @@ mod tests {
                 .as_ref()
                 .and_then(|tv| tv.selected_node()),
             Some(work),
-            "現在のフォルダーが選択されているべき"
+            "the current folder should be selected"
         );
     }
 
-    /// 重複 vpath の決定化（#1508）: セクション（ピン留め／同期フォルダー）配下のノードより
-    /// 実階層側を優先する。同期節配下が優先されると、選択同期が節の子へ飛ぶ。
+    /// Making duplicate vpaths deterministic (#1508): the real-hierarchy side is preferred over
+    /// nodes under a section (Pinned / synced folders). If the one under the synced section were
+    /// preferred, the selection sync would jump to a child of the section.
     #[test]
     fn pick_preferring_outside_prefers_real_hierarchy_over_section_children() {
         let excluded: std::collections::HashSet<NodeHandle> = [3, 5].into_iter().collect();
-        // 3 は同期節の子（最小ハンドル）、9 が実階層。実階層が勝つ。
+        // 3 is a child of the synced section (the smallest handle) and 9 is the real hierarchy.
+        // The real hierarchy wins.
         assert_eq!(
             TreeController::pick_preferring_outside(&[3, 9], &excluded),
             Some(9)
         );
-        // 実階層が複数ならハンドル最小。
+        // If there are several in the real hierarchy, the smallest handle.
         assert_eq!(
             TreeController::pick_preferring_outside(&[12, 9, 5], &excluded),
             Some(9)
         );
-        // 全候補がセクション配下ならその中の最小。
+        // If every candidate is under a section, the smallest among them.
         assert_eq!(
             TreeController::pick_preferring_outside(&[5, 3], &excluded),
             Some(3)
@@ -8720,12 +8959,15 @@ mod tests {
         );
     }
 
-    /// 「同期フォルダー」節・「ピン留め」節・実階層の 3 者に同じフォルダー（`C:\dir\sub`）が
-    /// 現れるツリーを作る（#1508）。返り値: `(state, 同期節見出し, 同期節の子, ピン節の子, 実階層ノード)`。
+    /// Builds a tree in which the same folder (`C:\dir\sub`) appears in all three of the "Synced
+    /// Folders" section, the "Pinned" section and the real hierarchy (#1508). Returns `(state,
+    /// synced section heading, child of the synced section, child of the Pinned section,
+    /// real-hierarchy node)`.
     ///
-    /// 子の取り付け順は同期節 → ピン節 → 実階層。ハンドルは取り付け順に増えるので、同期節の子が
-    /// **最小ハンドル**になる——重複解決が節を除外しない実装へ退行すると、同期節の子が勝って
-    /// テストが落ちる。
+    /// The children are attached in the order synced section → Pinned section → real hierarchy.
+    /// Handles increase in attachment order, so the child of the synced section gets the
+    /// **smallest handle** — if duplicate resolution regresses to an implementation that does not
+    /// exclude sections, the child of the synced section wins and the test fails.
     fn synced_pinned_and_real_tree() -> (WindowState, NodeHandle, NodeHandle, NodeHandle, NodeHandle)
     {
         use crate::infrastructure::pinned_root_filesystem::PINNED_ROOT_PATH;
@@ -8749,18 +8991,19 @@ mod tests {
         (state, roots[0], synced[0], pinned[0], real[0])
     }
 
-    /// 同期フォルダー節の子の判定は**構造**（`sync://` 直下か）で行う（#1508）。実階層の同じ
-    /// フォルダー・ピン節の子・見出し自身は偽。
+    /// The decision for a child of the Synced Folders section is made by **structure** (is it
+    /// directly under `sync://`) (#1508). The same folder in the real hierarchy, a child of the
+    /// Pinned section and the heading itself are false.
     #[test]
     fn is_synced_section_node_distinguishes_section_child_from_real_folder() {
         let (state, section, synced, pinned, real) = synced_pinned_and_real_tree();
 
-        // (ノード, 同期節の子か, 説明)
+        // (node, whether it is a child of the synced section, description)
         let cases: &[(NodeHandle, bool, &str)] = &[
-            (synced, true, "同期フォルダー節の直下は対象"),
-            (real, false, "実階層の同じフォルダーは対象外"),
-            (pinned, false, "ピン留め節の子は対象外"),
-            (section, false, "節の見出し自身は対象外"),
+            (synced, true, "directly under Synced Folders: target"),
+            (real, false, "same real-hierarchy folder: not target"),
+            (pinned, false, "child of the Pinned section: not target"),
+            (section, false, "the section heading itself: not target"),
         ];
         for (node, expected, why) in cases {
             assert_eq!(
@@ -8771,7 +9014,7 @@ mod tests {
         }
     }
 
-    /// ツリーのノードを選んでフォーカスをツリーへ置く（#2449 のテスト用）。
+    /// Selects a tree node and puts the focus on the tree (for the tests of #2449).
     fn focus_tree_on(state: &mut WindowState, node: NodeHandle) {
         use crate::presentation::windows::window_state::FocusedPane;
         state.ui.layout_state.last_focused_pane = FocusedPane::TreeView;
@@ -8780,16 +9023,19 @@ mod tests {
             .tree_view_state
             .view
             .as_ref()
-            .expect("ツリービュー")
+            .expect("tree view")
             .select_node(node);
     }
 
-    /// 同期節直下のノードでは移動・削除・切り取り系 12 個が淡色、実階層とピン節では全部有効
-    /// （ピン節の削除はピン解除へ振り替わる, #2449）。コピーは同期ノードでも有効。
+    /// For a node directly under the synced section, the 12 move / delete / cut commands are
+    /// grayed out, while for the real hierarchy and the Pinned section all of them are enabled
+    /// (deletion in the Pinned section is redirected to unpinning, #2449). Copy is enabled even
+    /// for a synced node.
     ///
-    /// **落ちる条件**: `CommandContext::synced_root_target` が埋まらない／12 個の述語のどれかが
-    /// 無視する／ピン節や実階層まで巻き込む。各ケースで `has_target` が真なのを先に確かめ、
-    /// 「対象なし」による偽の淡色で通らないようにしている。
+    /// **Fails when**: `CommandContext::synced_root_target` is not filled / any of the 12
+    /// predicates ignores it / the Pinned section or the real hierarchy is dragged in. In each
+    /// case `has_target` is checked to be true first, so that the test does not pass through a
+    /// false grayed-out state caused by "no target".
     #[test]
     fn synced_section_node_grays_out_move_and_delete_but_real_folder_keeps_them() {
         use crate::presentation::command_registry::enabled;
@@ -8814,42 +9060,53 @@ mod tests {
 
         focus_tree_on(&mut state, synced);
         let ctx = StatusUiController::command_context(&state);
-        assert!(ctx.has_target, "前提: 同期ノードは対象になる");
+        assert!(ctx.has_target, "precondition: a synced node is a target");
         assert!(ctx.synced_root_target);
         for id in gated {
-            assert!(!enabled(id, &ctx), "同期ノードで id={id} が有効");
+            assert!(!enabled(id, &ctx), "id={id} is enabled on a synced node");
         }
         for id in [menu::IDM_EDIT_COPY, menu::IDM_CLIPBOARD_COPY] {
-            assert!(enabled(id, &ctx), "同期ノードでもコピー id={id} は有効");
+            assert!(
+                enabled(id, &ctx),
+                "copy id={id} is enabled even on a synced node"
+            );
         }
 
         focus_tree_on(&mut state, real);
         let ctx = StatusUiController::command_context(&state);
-        assert!(ctx.has_target, "前提: 実階層ノードは対象になる");
+        assert!(
+            ctx.has_target,
+            "precondition: a real-hierarchy node is a target"
+        );
         assert!(!ctx.synced_root_target);
         for id in gated {
-            assert!(enabled(id, &ctx), "実階層ノードで id={id} が淡色");
+            assert!(
+                enabled(id, &ctx),
+                "id={id} is grayed out on a real-hierarchy node"
+            );
         }
 
         focus_tree_on(&mut state, pinned);
         let ctx = StatusUiController::command_context(&state);
-        assert!(ctx.has_target, "前提: ピンノードは対象になる");
+        assert!(ctx.has_target, "precondition: a pin node is a target");
         assert!(
             !ctx.synced_root_target,
-            "ピン節のノードは同期ルートではない"
+            "a node of the Pinned section is not a synced root"
         );
-        // ピン節はこの PR で塞がない（削除はピン解除へ振り替わる。移動等も従来どおり）。
+        // The Pinned section is not blocked in this PR (deletion is redirected to unpinning;
+        // move and the like stay as before).
         for id in gated {
-            assert!(enabled(id, &ctx), "ピンノードで id={id} が淡色");
+            assert!(enabled(id, &ctx), "id={id} is grayed out on a pin node");
         }
     }
 
-    /// 同期節・ピン節の直下と節の見出しでは名前の変更・一括リネームが淡色、実階層の子では有効
-    /// （#2461）。
+    /// Rename and batch rename are grayed out directly under the synced section and the Pinned
+    /// section and on the section headings, and enabled for a child in the real hierarchy
+    /// (#2461).
     ///
-    /// **落ちる条件**: `CommandContext::unrenamable_tree_target` が埋まらない／実階層まで巻き込む。
-    /// 各ケースで `has_target` が真なのを先に確かめ、「対象なし」による偽の淡色で通らないように
-    /// している。
+    /// **Fails when**: `CommandContext::unrenamable_tree_target` is not filled / the real
+    /// hierarchy is dragged in. In each case `has_target` is checked to be true first, so that
+    /// the test does not pass through a false grayed-out state caused by "no target".
     #[test]
     fn pseudo_tree_nodes_gray_out_rename_but_real_folder_keeps_it() {
         use crate::presentation::command_registry::enabled;
@@ -8857,17 +9114,17 @@ mod tests {
         use crate::presentation::windows::window_state::StatusUiController;
 
         let (mut state, section, synced, pinned, real) = synced_pinned_and_real_tree();
-        // (ノード, 改名できるか, 説明)
+        // (node, whether it can be renamed, description)
         let cases: &[(NodeHandle, bool, &str)] = &[
-            (section, false, "節の見出し"),
-            (synced, false, "同期フォルダー節の直下"),
-            (pinned, false, "ピン留め節の直下"),
-            (real, true, "実階層の子フォルダー"),
+            (section, false, "a section heading"),
+            (synced, false, "directly under the Synced Folders section"),
+            (pinned, false, "directly under the Pinned section"),
+            (real, true, "a child folder in the real hierarchy"),
         ];
         for (node, renamable, why) in cases {
             focus_tree_on(&mut state, *node);
             let ctx = StatusUiController::command_context(&state);
-            assert!(ctx.has_target, "前提: {why}は対象になる");
+            assert!(ctx.has_target, "precondition: {why} is a target");
             assert_eq!(ctx.unrenamable_tree_target, !renamable, "{why}");
             for id in [menu::IDM_EDIT_RENAME, menu::IDM_BATCH_RENAME] {
                 assert_eq!(enabled(id, &ctx), *renamable, "{why}: id={id}");
@@ -8875,10 +9132,13 @@ mod tests {
         }
     }
 
-    /// `command_context().synced_root_target` は門番 `synced_root_selection` と常に一致する（#2449）。
-    /// ツリーの同期／実／ピン各ノード、一覧フォーカスのカレントが `sync://` の場合と通常パスの場合。
+    /// `command_context().synced_root_target` always agrees with the gatekeeper
+    /// `synced_root_selection` (#2449). Covers the synced / real / pinned nodes of the tree, and
+    /// the list-focus case where the current location is `sync://` and where it is an ordinary
+    /// path.
     ///
-    /// **落ちる条件**: 材料が門番と別の規則で組まれる（片側だけ条件が変わる）。
+    /// **Fails when**: the material is assembled by a rule different from the gatekeeper's (the
+    /// condition changes on only one side).
     #[test]
     fn synced_root_target_matches_the_gatekeeper() {
         use crate::infrastructure::synced_folders_filesystem::SYNCED_ROOT_PATH;
@@ -8891,10 +9151,13 @@ mod tests {
             focus_tree_on(&mut state, node);
             let ctx = StatusUiController::command_context(&state);
             let gate = FileOperationController::synced_root_selection(&state);
-            assert_eq!(ctx.synced_root_target, gate, "ツリー node={node}");
+            assert_eq!(ctx.synced_root_target, gate, "tree node={node}");
             saw_true |= gate;
         }
-        assert!(saw_true, "前提: 真になるケースが少なくとも 1 つある");
+        assert!(
+            saw_true,
+            "precondition: there is at least one case that is true"
+        );
 
         use crate::presentation::windows::window_state::FocusedPane;
         state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
@@ -8905,13 +9168,18 @@ mod tests {
                 .set_current_path_for_test(VirtualPath::Physical(PathBuf::from(path)));
             let ctx = StatusUiController::command_context(&state);
             let gate = FileOperationController::synced_root_selection(&state);
-            assert_eq!(gate, expected, "前提: 門番の答え path={path}");
-            assert_eq!(ctx.synced_root_target, gate, "一覧 path={path}");
+            assert_eq!(
+                gate, expected,
+                "precondition: the gatekeeper's answer path={path}"
+            );
+            assert_eq!(ctx.synced_root_target, gate, "list path={path}");
         }
     }
 
-    /// 同じ vpath が同期節の子・ピン節の子・実階層に並ぶとき、選択が無ければ実階層が選ばれる
-    /// （#1508）。節の子へ飛ぶと、選択同期が同期節の行へ移ってしまう。
+    /// When the same vpath is lined up as a child of the synced section, a child of the Pinned
+    /// section and in the real hierarchy, the real hierarchy is chosen if nothing is selected
+    /// (#1508). Jumping to a child of a section would move the selection sync to a row of the
+    /// synced section.
     #[test]
     fn find_tree_item_prefers_real_hierarchy_over_synced_and_pinned_children() {
         let (state, _section, _synced, _pinned, real) = synced_pinned_and_real_tree();
@@ -8923,7 +9191,7 @@ mod tests {
                 .as_ref()
                 .and_then(|tv| tv.selected_node())
                 .is_none(),
-            "前提: 選択なし"
+            "precondition: nothing is selected"
         );
         let vpath = VirtualPath::Physical(PathBuf::from("C:\\dir\\sub"));
         assert_eq!(
@@ -8932,7 +9200,8 @@ mod tests {
         );
     }
 
-    /// 「デバイス」見出しの下に `devices` を `build_tree_roots` と同じ形で並べた状態（#2758）。
+    /// The state where `devices` are lined up under the "Devices" heading in the same shape as
+    /// `build_tree_roots` (#2758).
     fn devices_section_state(
         devices: &[crate::infrastructure::wpd_filesystem::WpdDeviceEntry],
     ) -> (WindowState, NodeHandle) {
@@ -8972,9 +9241,11 @@ mod tests {
             .collect()
     }
 
-    /// 同名の端末が加わって既存の端末の名前がずれたら、旧名のノードは外れ、今回の列挙の順
-    /// （PnP ID 順）で 2 台が並ぶ。行き先も新しい名前を指す。名前で突き合わせると旧ノード
-    /// 「Pixel」が残り、新しい端末の行として別の端末の展開内容を見せる。
+    /// When a device with the same name is added and the name of an existing device shifts, the
+    /// node with the old name is removed, and the 2 devices are lined up in the order of the
+    /// current enumeration (PnP ID order). The destination also points to the new name. Matching
+    /// by name would leave the old node "Pixel" and show another device's expanded contents as the
+    /// row of the new device.
     #[test]
     fn devices_section_follows_name_shift_by_pnp_id() {
         use crate::infrastructure::wpd_filesystem::diff_device_snapshots;
@@ -8991,7 +9262,7 @@ mod tests {
         assert_eq!(names, vec!["Pixel", "Pixel (2)"]);
         assert!(
             after.iter().all(|(node, _)| *node != before),
-            "旧名のノードが残っている: {after:?}"
+            "the node with the old name remains: {after:?}"
         );
         assert!(!state.ui.tree_view_state.item_map.contains_key(&before));
         for (node, name) in &after {
@@ -9002,7 +9273,8 @@ mod tests {
         }
     }
 
-    /// 変わらなかった端末のノードは作り直さない（展開中の中身を畳まない）。抜けた端末だけ外れる。
+    /// Nodes of devices that did not change are not rebuilt (the expanded contents are not
+    /// collapsed). Only the device that was unplugged is removed.
     #[test]
     fn devices_section_keeps_unchanged_nodes() {
         use crate::infrastructure::wpd_filesystem::diff_device_snapshots;
