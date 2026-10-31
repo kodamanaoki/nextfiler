@@ -16441,8 +16441,8 @@ mod tests {
         );
     }
 
-    /// 所在（`FileItem::relative_dir`, #1303）を載せた一覧の選択を、`(パス, 所在)` の組で
-    /// 用意した状態にする（#1645）。所在が `None` の項目も混ぜられる。
+    /// Builds a listing selection that carries locations (`FileItem::relative_dir`, #1303) as
+    /// `(path, location)` pairs (#1645). Items whose location is `None` can be mixed in too.
     fn located_selection_state(
         local: std::sync::Arc<crate::tests::mocks::MockFileSystem>,
         items: &[(&str, Option<&str>)],
@@ -16474,8 +16474,8 @@ mod tests {
         state
     }
 
-    /// 固定の `AppConfig` を返す `ConfigStore`（保持フィルターのマスク付与テスト #2229 用。
-    /// `omnibar_controller` のテストと同じ流儀）。
+    /// A `ConfigStore` that returns a fixed `AppConfig` (for the held-filter mask assignment
+    /// tests, #2229; the same style as the tests of `omnibar_controller`).
     struct FixedConfigStore(crate::domain::config::AppConfig);
 
     impl crate::domain::config::ConfigStore for FixedConfigStore {
@@ -16490,9 +16490,9 @@ mod tests {
         }
     }
 
-    /// 保持フィルターのマスク付与テスト（#2229）用の一覧選択状態。全項目を選択済みにし、
-    /// `is_dir` で file/folder を混在させられる。設定 `held_scopes_operations` と、アクティブ
-    /// タブの保持フィルター（`held`）を差す。
+    /// The listing selection state for the held-filter mask assignment tests (#2229). Every item
+    /// is selected, and `is_dir` lets files and folders be mixed. It points at the setting
+    /// `held_scopes_operations` and at the held filter (`held`) of the active tab.
     fn scoped_selection_state(
         items: &[(&str, bool)],
         held: Option<&str>,
@@ -16544,7 +16544,7 @@ mod tests {
         state
     }
 
-    /// 設定オン＋保持中なら、フォルダーの項目にだけマスクが付く（ファイルには付かない）。
+    /// With the setting on and a filter held, only folder items get the mask (files do not).
     #[test]
     fn scoped_sources_attach_mask_only_to_folders_when_enabled() {
         let items = [("C:\\proj\\src", true), ("C:\\proj\\readme.md", false)];
@@ -16555,17 +16555,17 @@ mod tests {
                 &mut state,
                 TransferPlacement::Flat,
             )
-            .expect("通常の一覧は転送元にできる");
+            .expect("an ordinary listing can be a transfer source");
 
         let masks: Vec<Option<&str>> = sources.iter().map(|s| s.include_mask()).collect();
         assert_eq!(
             masks,
             vec![Some("*.txt"), None],
-            "フォルダーにだけマスクが付き、トップレベルのファイルには付かない"
+            "only the folder gets the mask; the top-level file does not"
         );
     }
 
-    /// 設定オフなら、保持中でもマスクは付かない。
+    /// With the setting off, no mask is applied even while a filter is held.
     #[test]
     fn scoped_sources_carry_no_mask_when_disabled() {
         let items = [("C:\\proj\\src", true)];
@@ -16576,19 +16576,20 @@ mod tests {
                 &mut state,
                 TransferPlacement::Flat,
             )
-            .expect("通常の一覧は転送元にできる");
+            .expect("an ordinary listing can be a transfer source");
 
         assert!(
             sources.iter().all(|s| s.subtree.is_none()),
-            "設定オフなら保持中でもマスクを付けない"
+            "with the setting off, no mask is applied even while a filter is held"
         );
     }
 
-    /// ツリーにフォーカスがあるときはマスクを付けない——`held_scope` は一覧経路専用
-    /// （[`FileOperationController::selection_sources_inner`] の doc）。
+    /// No mask is applied while the tree has focus — `held_scope` is for the listing route only
+    /// (see the doc of [`FileOperationController::selection_sources_inner`]).
     ///
-    /// **実際にツリーノードを選ばせて解決を通す**——対象が 0 件（`Err`）で通す形にすると、
-    /// ツリー分岐で誤って `list_scope = true` にする退行が緑のまま残る（#1274 と同じ罠）。
+    /// **Select a tree node for real and run the resolution through it** — if the test were
+    /// written to pass with zero targets (`Err`), a regression that wrongly sets
+    /// `list_scope = true` in the tree branch would stay green (the same trap as #1274).
     #[test]
     fn scoped_sources_carry_no_mask_from_the_tree() {
         use crate::domain::file_system::{FileItem, FileType};
@@ -16597,8 +16598,8 @@ mod tests {
 
         let items = [("C:\\proj\\src", true)];
         let mut state = scoped_selection_state(&items, Some("*.txt"), true);
-        // ツリーへ実際にノードを選ばせる（`select_tree_node` と同じ形。この mod からは
-        // `copy_path_text_tests` 側の private ヘルパーへ届かない）。
+        // Select a node in the tree for real (the same shape as `select_tree_node`; this mod
+        // cannot reach the private helper on the `copy_path_text_tests` side).
         let tree_path = "C:\\proj\\src";
         let vpath = VirtualPath::from_string(tree_path);
         let tv = MockTreeView::new(vec![FileItem::new(
@@ -16619,23 +16620,28 @@ mod tests {
                 &mut state,
                 TransferPlacement::Flat,
             )
-            .expect("ツリーで選んだフォルダーも転送元にできる");
+            .expect("a folder selected in the tree can be a source");
 
-        assert!(!sources.is_empty(), "ツリーの選択ノードが対象になるべき");
+        assert!(
+            !sources.is_empty(),
+            "the selected tree node should be the target"
+        );
         assert!(
             sources.iter().all(|s| s.subtree.is_none()),
-            "ツリー起点の解決ではマスクを付けない"
+            "resolution from the tree applies no mask"
         );
     }
 
-    /// 条件付きの転送（#1451）が断る理由は、条件ごとに区別される。
+    /// The reason a conditional transfer (#1451) refuses is distinguished per condition.
     ///
-    /// 落ちる条件: 照合から落ちるトークンが他の条件と混ざったとき（`*.log content:ERROR`）に
-    /// 通してしまう（`content:` を黙って捨てて `*.log` 全部を運ぶ）、または断る理由を取り違える。
+    /// Fails when: a token that drops out of the matching, mixed with other conditions
+    /// (`*.log content:ERROR`), is let through (silently discarding `content:` and carrying every
+    /// `*.log`), or the refusal reason is mixed up.
     #[test]
     fn filtered_transfer_accepts_metadata_tokens() {
-        // メタデータ条件（#2572）はジョブの展開が 1 件ずつ読んで評価する（#2577）ので断らない。
-        // メタデータ条件だけの条件も「条件なし」にしない。
+        // A metadata condition (#2572) is not refused, because the job's expansion reads and
+        // evaluates items one by one (#2577). A condition made of metadata conditions only is
+        // not treated as "no condition" either.
         assert_eq!(filtered_transfer_refusal("*.jpg width:>1920"), None);
         assert_eq!(filtered_transfer_refusal("taken:2024"), None);
     }
@@ -16656,14 +16662,16 @@ mod tests {
             filtered_transfer_refusal(""),
             Some(FilteredTransferRefusal::NoCondition)
         );
-        // 既知キーの読めない値は、名前部が残っていても断る（PR#2239 レビュー P1）。
+        // An unreadable value of a known key is refused even if the name part remains (PR#2239
+        // review P1).
         assert_eq!(
             filtered_transfer_refusal("*.log after:tomorrow"),
             Some(FilteredTransferRefusal::UnreadableToken(vec![
                 "after:tomorrow".to_string()
             ]))
         );
-        // 評価に I/O が要るキーの読めない値も断る（`dropped` にも載らない、PR#2239 再レビュー）。
+        // An unreadable value of a key whose evaluation needs I/O is refused too (it does not
+        // appear in `dropped` either, PR#2239 re-review).
         assert_eq!(
             filtered_transfer_refusal("*.log empty:bogus"),
             Some(FilteredTransferRefusal::UnreadableToken(vec![
@@ -16682,8 +16690,9 @@ mod tests {
         ));
     }
 
-    /// 検索の範囲を決めるトークン（`in:` / `exclude:`、#1400）は転送に運べない条件として断る
-    /// （`ItemCondition::parse` の `dropped` 網、#1451 / #1406 と同じ形）。
+    /// Tokens that decide the search scope (`in:` / `exclude:`, #1400) are refused as conditions
+    /// a transfer cannot carry (the `dropped` net of `ItemCondition::parse`, the same shape as
+    /// #1451 / #1406).
     #[test]
     fn exclude_token_refuses_a_filtered_transfer() {
         assert_eq!(
@@ -16692,9 +16701,9 @@ mod tests {
         );
     }
 
-    /// 除外パターンに一致する行は落ちる（#1406）。落ちる条件: フォルダー `node_modules` が
-    /// 残る、ファイル `b.tmp` が残る、名前が同じでも種別違い（ファイルの `node_modules`）が
-    /// 誤って落ちる。
+    /// Rows that match an exclusion pattern are dropped (#1406). Fails when: the folder
+    /// `node_modules` remains, the file `b.tmp` remains, or an item of a different kind with the
+    /// same name (a file `node_modules`) is dropped by mistake.
     #[test]
     fn retain_not_excluded_drops_matching_rows() {
         use crate::domain::exclude_patterns::ExcludePatterns;
@@ -16734,17 +16743,18 @@ mod tests {
         assert_eq!(
             names,
             vec!["a.txt", "node_modules"],
-            "*.tmp のファイルと、フォルダーの node_modules だけが落ち、\
-             同名でもファイルの node_modules は残る（dir_only はフォルダーにだけ効く）"
+            "only the *.tmp file and the folder node_modules are dropped, \
+             and a file named node_modules remains (dir_only affects folders only)"
         );
         assert!(
             kept.iter().any(|(_, _, _, is_dir)| !*is_dir),
-            "残った node_modules はファイル側（is_dir=false）である"
+            "the remaining node_modules is the file one (is_dir=false)"
         );
     }
 
-    /// 除外パターンで絞ったとき、フォルダーの項目にだけ `SubtreeFilter::Exclude` が付き、
-    /// ファイルには付かない（#1406。保持フィルター・条件付き転送のマスク付与と同型）。
+    /// When narrowed by an exclusion pattern, only folder items get `SubtreeFilter::Exclude`,
+    /// and files do not (#1406; the same shape as the mask assignment of the held filter and of
+    /// conditional transfer).
     #[test]
     fn exclude_scope_attaches_to_folders_only() {
         use crate::domain::exclude_patterns::ExcludePatterns;
@@ -16791,14 +16801,14 @@ mod tests {
                 TransferPlacement::Flat,
                 &patterns,
             )
-            .expect("通常の一覧は転送元にできる");
+            .expect("an ordinary listing can be a transfer source");
 
-        assert_eq!(sources.len(), 2, "一致しない行はどちらも残る");
+        assert_eq!(sources.len(), 2, "both rows that do not match remain");
         let subtrees: Vec<bool> = sources.iter().map(|s| s.subtree.is_some()).collect();
         assert_eq!(
             subtrees,
             vec![true, false],
-            "フォルダーにだけ SubtreeFilter::Exclude が付き、トップレベルのファイルには付かない"
+            "only the folder gets SubtreeFilter::Exclude; the top-level file does not"
         );
         assert!(matches!(
             sources[0].subtree,
@@ -16806,11 +16816,11 @@ mod tests {
         ));
     }
 
-    /// ダイアログを閉じた後（#1406）: 読めたパターンは `HistoryManager` の除外履歴へ積む
-    /// （終了時の `save_config` がそこから書き出す）。
+    /// After the dialog is closed (#1406): a pattern that could be read is pushed onto the
+    /// exclusion history of `HistoryManager` (`save_config` at exit writes it out from there).
     ///
-    /// 落ちる条件: 設定ファイルへ直接書く形に戻す（終了時の `[history]` 差し替えで消える）／
-    /// 履歴へ積まない。
+    /// Fails when: it reverts to writing directly to the config file (lost when `[history]` is
+    /// replaced at exit) / the pattern is not pushed onto the history.
     #[test]
     fn finishing_with_readable_patterns_records_history() {
         use crate::presentation::windows::window_state::pane_test_support::create_test_state_with_fs;
@@ -16835,9 +16845,11 @@ mod tests {
         );
     }
 
-    /// キャンセル・空欄・読めないパターンは履歴へ積まない（何も転送しない）。
+    /// A canceled dialog, a blank field and an unreadable pattern are not pushed onto the history
+    /// (nothing is transferred).
     ///
-    /// 落ちる条件: 空欄や `a/b` まで履歴に残り、次回の初期値が読めない入力になる。
+    /// Fails when: even a blank field or `a/b` stays in the history, and the next initial value
+    /// becomes an input that cannot be read.
     #[test]
     fn finishing_without_readable_patterns_records_nothing() {
         use crate::presentation::windows::window_state::pane_test_support::create_test_state_with_fs;
@@ -16864,11 +16876,11 @@ mod tests {
         );
     }
 
-    /// 条件付きの転送（#1451）は、フォルダーに条件のマスクを付け、直接選んだファイルは
-    /// 一致するものだけを残す。
+    /// A conditional transfer (#1451) puts the condition's mask on folders and keeps only the
+    /// matching files among the directly selected ones.
     ///
-    /// 落ちる条件: 一致しないファイル（`b.txt`）が残る、一致するファイルにマスクが付く、
-    /// またはフォルダーにマスクが付かない。
+    /// Fails when: a file that does not match (`b.txt`) remains, a matching file gets the mask,
+    /// or the folder does not get the mask.
     #[test]
     fn filtered_sources_mask_folders_and_drop_unmatched_files() {
         let items = [
@@ -16884,7 +16896,7 @@ mod tests {
                 TransferPlacement::Flat,
                 "*.jpg",
             )
-            .expect("通常の一覧は転送元にできる");
+            .expect("an ordinary listing can be a transfer source");
 
         let got: Vec<(&str, Option<&str>)> = sources
             .iter()
@@ -16893,15 +16905,17 @@ mod tests {
         assert_eq!(
             got,
             vec![("src", Some("*.jpg")), ("a.jpg", None)],
-            "フォルダーには条件のマスク、ファイルは一致するものだけ"
+            "the folder gets the condition's mask, and only matching files remain"
         );
     }
 
-    /// 条件がメタデータ条件を含むと（#2577）、直接選んだファイルは安い条件（名前）だけで落とし、
-    /// 残ったファイルにもマスクを付けてジョブへ評価を委ねる。
+    /// When the condition contains a metadata condition (#2577), directly selected files are
+    /// dropped by the cheap condition (the name) only, and the remaining files also get the mask
+    /// so that the evaluation is left to the job.
     ///
-    /// 落ちる条件: 名前で落ちるファイル（`b.txt`）が残る、メタデータ条件のせいで UI 側で全ファイルを
-    /// 落とす（`matches` はメタデータ条件があると常に偽）、または残ったファイルにマスクが付かない。
+    /// Fails when: a file that is dropped by name (`b.txt`) remains, the UI side drops every file
+    /// because of the metadata condition (`matches` is always false when a metadata condition is
+    /// present), or the remaining file does not get the mask.
     #[test]
     fn filtered_sources_hand_metadata_conditions_on_files_to_the_job() {
         let items = [
@@ -16917,7 +16931,7 @@ mod tests {
                 TransferPlacement::Flat,
                 "*.jpg width:>1000",
             )
-            .expect("通常の一覧は転送元にできる");
+            .expect("an ordinary listing can be a transfer source");
 
         let got: Vec<(&str, Option<&str>)> = sources
             .iter()
@@ -16932,8 +16946,8 @@ mod tests {
         );
     }
 
-    /// 条件付きの転送は保持フィルターと重ねない——保持中・操作にも適用の設定オンでも、
-    /// 付くのは選んだ条件だけ。
+    /// A conditional transfer is not layered on the held filter — even with a filter held and
+    /// the setting for applying it to operations on, only the chosen condition is applied.
     #[test]
     fn filtered_sources_ignore_the_held_filter() {
         let items = [(r"C:\proj\src", true)];
@@ -16945,17 +16959,18 @@ mod tests {
                 TransferPlacement::Flat,
                 "*.jpg",
             )
-            .expect("通常の一覧は転送元にできる");
+            .expect("an ordinary listing can be a transfer source");
 
         let masks: Vec<Option<&str>> = sources.iter().map(|s| s.include_mask()).collect();
         assert_eq!(masks, vec![Some("*.jpg")]);
     }
 
-    /// 条件付きの転送は、ツリーで選んだフォルダーにもマスクを付ける（保持フィルターと違い
-    /// 利用者がその場で条件を名指ししているので、一覧経路に限らない）。
+    /// A conditional transfer also puts the mask on a folder selected in the tree (unlike the
+    /// held filter, the user names the condition on the spot, so it is not limited to the
+    /// listing route).
     ///
-    /// 実際にツリーノードを選ばせて解決を通す（`scoped_sources_carry_no_mask_from_the_tree`
-    /// と同じ理由）。
+    /// Select a tree node for real and run the resolution through it (the same reason as
+    /// `scoped_sources_carry_no_mask_from_the_tree`).
     #[test]
     fn filtered_sources_mask_the_tree_node_too() {
         use crate::domain::file_system::{FileItem, FileType};
@@ -16984,17 +16999,20 @@ mod tests {
                 TransferPlacement::Flat,
                 "*.jpg",
             )
-            .expect("ツリーで選んだフォルダーも転送元にできる");
+            .expect("a folder selected in the tree can be a source");
 
-        assert!(!sources.is_empty(), "ツリーの選択ノードが対象になるべき");
+        assert!(
+            !sources.is_empty(),
+            "the selected tree node should be the target"
+        );
         assert!(
             sources.iter().all(|s| s.include_mask() == Some("*.jpg")),
-            "ツリー起点でも条件のマスクが付くべき"
+            "the condition's mask should be applied from the tree too"
         );
     }
 
-    /// 削除等が使う `selection_transfer_sources_with_tag_keys`（`held_scope=false`）は、
-    /// 設定オン＋保持中でもマスクを付けない。
+    /// `selection_transfer_sources_with_tag_keys` (`held_scope=false`), used by deletion and
+    /// the like, applies no mask even with the setting on and a filter held.
     #[test]
     fn unscoped_entries_never_carry_a_mask() {
         let items = [("C:\\proj\\src", true)];
@@ -17004,19 +17022,21 @@ mod tests {
             &mut state,
             TransferPlacement::Flat,
         )
-        .expect("通常の一覧は転送元にできる");
+        .expect("an ordinary listing can be a transfer source");
 
         assert!(
             sources.iter().all(|s| s.subtree.is_none()),
-            "held_scope=false の入口はマスクを付けない"
+            "the held_scope=false entry point applies no mask"
         );
     }
 
-    /// 階層再現（#1645）の相対階層は**一覧が載せた所在**から来る。
+    /// The relative hierarchy of a hierarchy-preserving copy (#1645) comes from **the location
+    /// the listing carries**.
     ///
-    /// 選択のパスから共通祖先を割り出す方式は採らない——ここで見ているのは「所在を持つ項目だけが
-    /// サブフォルダーを得る」こと。パス演算なら `C:\proj\readme.md` にも `C:\proj` 基準の相対が
-    /// 付いてしまい、`x.rs` の 2 件も共通祖先が `C:\proj\src` へずれて `src` が落ちる。
+    /// The approach of deriving a common ancestor from the selected paths is not taken — what is
+    /// checked here is that "only items that have a location get a subfolder". With path
+    /// arithmetic, `C:\proj\readme.md` would also get a path relative to `C:\proj`, and for the
+    /// two `x.rs` items the common ancestor would shift to `C:\proj\src` so that `src` is lost.
     #[test]
     fn keep_folders_carries_the_listing_location_into_the_sources() {
         use crate::tests::mocks::MockFileSystem;
@@ -17033,7 +17053,7 @@ mod tests {
             &mut state,
             TransferPlacement::KeepFolders,
         )
-        .expect("通常の一覧は転送元にできる");
+        .expect("an ordinary listing can be a transfer source");
         let rel_dirs: Vec<Vec<String>> = sources.iter().map(|s| s.rel_dir.clone()).collect();
         assert_eq!(
             rel_dirs,
@@ -17042,19 +17062,22 @@ mod tests {
                 vec!["src".to_string(), "b".to_string()],
                 Vec::new(),
             ],
-            "所在を持つ項目だけが宛先の下にサブフォルダーを得る"
+            "only items that have a location get a subfolder under the destination"
         );
     }
 
-    /// **タグ集約（`tag://{id}`）の絶対所在は `KeepFolders` でも配置に使わない**（#1772）。
+    /// **The absolute location of a tag aggregate (`tag://{id}`) is not used for placement even
+    /// with `KeepFolders`** (#1772).
     ///
-    /// 上の検索結果は起点からの相対なのでサブフォルダーになるが、タグ集約の所在は絶対
-    /// （`C:\work\docs` / `sftp://alice@host:22/home/alice`）で、宛先の下へ再現しても意味が
-    /// 無い（`docs/dev/specs/ui/tags.md`）。**上の相対のケースと対で見るのが要点**——
-    /// `RelativeLocation::root` の判定が外れると、こちらだけが黙って `work\docs` を作り始める。
+    /// The search results above are relative to the origin, so they become subfolders, but the
+    /// location of a tag aggregate is absolute (`C:\work\docs` /
+    /// `sftp://alice@host:22/home/alice`), and reproducing it under the destination makes no
+    /// sense (`docs/dev/specs/ui/tags.md`). **The point is to read this as a pair with the
+    /// relative case above** — if the `RelativeLocation::root` check goes wrong, only this case
+    /// silently starts creating `work\docs`.
     ///
-    /// これを「`C:` が実名にならないこと」に頼っていたのが #1772 以前の形で、割り戻せない頭を
-    /// `root` へ移した時点でその偶然は消えた（#1757）。
+    /// The form before #1772 relied on "`C:` not becoming a real name"; that coincidence
+    /// vanished once the head that cannot be split back was moved into `root` (#1757).
     #[test]
     fn keep_folders_does_not_reproduce_an_absolute_location() {
         use crate::domain::file_system::RelativeLocation;
@@ -17086,15 +17109,16 @@ mod tests {
             &mut state,
             TransferPlacement::KeepFolders,
         )
-        .expect("タグ集約の項目は転送元にできる");
+        .expect("a tag aggregate item can be a source");
         assert!(
             sources.iter().all(|s| s.rel_dir.is_empty()),
-            "絶対所在は宛先直下へ倒す: {:?}",
+            "an absolute location falls to directly under the destination: {:?}",
             sources.iter().map(|s| &s.rel_dir).collect::<Vec<_>>()
         );
     }
 
-    /// 絶対所在（#1772）を載せた一覧の選択を用意する（[`located_selection_state`] の絶対版）。
+    /// Builds a listing selection that carries absolute locations (#1772) (the absolute version
+    /// of [`located_selection_state`]).
     fn absolute_located_selection_state(
         local: std::sync::Arc<crate::tests::mocks::MockFileSystem>,
         items: &[(&str, Option<crate::domain::file_system::RelativeLocation>)],
@@ -17124,10 +17148,12 @@ mod tests {
         state
     }
 
-    /// 既定（`Flat`）では所在を写さない——従来のコピー / 移動の配置は変わらない（#1645）。
+    /// By default (`Flat`) the location is not mapped — the placement of the existing copy /
+    /// move is unchanged (#1645).
     ///
-    /// 所在は検索結果なら常に載っているので、`placement` を見ずに写す実装にすると
-    /// **素の `copy` の宛先が黙って変わる**。
+    /// A location is always carried by search results, so an implementation that maps it
+    /// without looking at `placement` would **silently change the destination of a plain
+    /// `copy`**.
     #[test]
     fn flat_placement_ignores_the_listing_location() {
         use crate::tests::mocks::MockFileSystem;
@@ -17140,17 +17166,19 @@ mod tests {
             &mut state,
             TransferPlacement::Flat,
         )
-        .expect("通常の一覧は転送元にできる");
+        .expect("an ordinary listing can be a transfer source");
         assert!(
             sources[0].rel_dir.is_empty(),
-            "Flat では所在を写さない（従来の配置のまま）"
+            "Flat does not map the location (the existing placement stays)"
         );
     }
 
-    /// 合成一覧（`pinned://`）の per-item 解決は `KeepFolders` でも壊れない（#1644 / #1645）。
+    /// The per-item resolution of a synthetic listing (`pinned://`) does not break even with
+    /// `KeepFolders` (#1644 / #1645).
     ///
-    /// ピンの項目は所在を持たないので結果は宛先直下——階層再現のコマンドを、階層の無い一覧で
-    /// 実行しても素のコピーとして成立する（＝コマンドがそこで死なない）。
+    /// A pin item has no location, so the result is directly under the destination — running
+    /// the hierarchy-preserving copy command on a listing without a hierarchy still works as a
+    /// plain copy (i.e. the command does not die there).
     #[test]
     fn keep_folders_reaches_the_synthetic_listing_branch_too() {
         use crate::tests::mocks::MockFileSystem;
@@ -17163,18 +17191,19 @@ mod tests {
             &mut state,
             TransferPlacement::KeepFolders,
         )
-        .expect("ローカルピンは転送元にできる");
+        .expect("a local pin can be a transfer source");
         assert!(
             sources[0].rel_dir.is_empty(),
-            "ピンの項目は所在を持たないので宛先直下"
+            "a pin item has no location, so it goes directly under the destination"
         );
     }
 
-    /// 合成一覧からの move は Undo の戻し先を持たない（#1644）。
+    /// A move from a synthetic listing has no restore destination for Undo (#1644).
     ///
-    /// ピンはそれぞれ別の場所の実体を指すので「戻し先のディレクトリ」が 1 つに定まらない。
-    /// カレントをそのまま返していた頃は、`pinned://` という**どこも指さない文字列**が
-    /// 戻し転送の宛先になっていた（ツリー側だけが疑似ルートを除外していた）。
+    /// Each pin points at a real entity in a different place, so "the restore destination
+    /// directory" cannot be settled to one. While the current location was returned as is, the
+    /// **string that points nowhere**, `pinned://`, became the destination of the return
+    /// transfer (only the tree side excluded the pseudo root).
     #[test]
     fn a_synthetic_listing_has_no_undo_source_dir() {
         use crate::tests::mocks::MockFileSystem;
@@ -17184,17 +17213,20 @@ mod tests {
         assert_eq!(
             FileOperationController::selection_src_parent(&state),
             None,
-            "合成一覧の戻し先は一意に定まらない（`pinned://` を返してはならない）"
+            "a synthetic listing has no unique restore destination (not `pinned://`)"
         );
     }
 
-    /// Shell 一覧（`shell:Desktop` 等）の行の解析名は実ファイルシステムのパス（#2408）。
+    /// The parsing name of a row of a Shell listing (`shell:Desktop` etc.) is a real file system
+    /// path (#2408).
     const DESKTOP_ROW: &str = "C:\\Users\\u\\Desktop\\nf_probe";
-    /// ごみ箱の行の解析名（削除済み項目の内部表現, #1564）。
+    /// The parsing name of a Recycle Bin row (the internal representation of a deleted item,
+    /// #1564).
     const BIN_ROW: &str = "C:\\$Recycle.Bin\\S-1-5-21\\$R0AK2OO";
 
-    /// カレントを Shell の場所にした、`rows` 全選択の状態（#2408）。`cross_fs_source_state_with`
-    /// と同じ器で、カレントだけが違う。
+    /// A state with every row of `rows` selected and the current location set to a Shell place
+    /// (#2408). The same container as `cross_fs_source_state_with`; only the current location
+    /// differs.
     fn shell_source_state(
         local: std::sync::Arc<crate::tests::mocks::MockFileSystem>,
         current: VirtualPath,
@@ -17203,12 +17235,13 @@ mod tests {
         cross_fs_source_state_with(local, current, rows, None)
     }
 
-    /// Shell 一覧で選んだ実パスの行は、ペインの現在 FS（`ShellFileSystem`）ではなくローカル FS を
-    /// 出所にする（#2408）。
+    /// A row with a real path selected in a Shell listing takes the local FS as its source, not
+    /// the pane's current FS (`ShellFileSystem`) (#2408).
     ///
-    /// ペインの FS を出所にする旧形は `open_read` が無く、コピーが「Read operation is not
-    /// supported」で失敗して宛先に空のフォルダーだけが残る——その形なら `fs` がペインの FS と
-    /// 一致するか、ローカル FS と一致しなくなって落ちる。
+    /// The old form that took the pane's FS as the source has no `open_read`, so the copy fails
+    /// with "Read operation is not supported" and only an empty folder is left at the
+    /// destination — with that form, `fs` matches the pane's FS or stops matching the local FS,
+    /// and the test fails.
     #[test]
     fn a_shell_listing_resolves_physical_rows_to_the_local_fs() {
         use crate::domain::file_system::is_same_filesystem;
@@ -17226,27 +17259,28 @@ mod tests {
             &mut state,
             TransferPlacement::Flat,
         )
-        .expect("実パスの行は転送元にできる");
+        .expect("a row with a real path can be a source");
         let pane_fs = state.ui.pane_manager.panes[1].get_current_fs();
         assert_eq!(sources.len(), 1);
         assert_eq!(
             sources[0].path,
             PathBuf::from(DESKTOP_ROW),
-            "行のパスのまま"
+            "the row's path as is"
         );
         assert!(
             is_same_filesystem(sources[0].fs.as_ref(), state.services.file_system.as_ref()),
-            "出所はローカル FS"
+            "the source is the local FS"
         );
         assert!(
             !is_same_filesystem(sources[0].fs.as_ref(), pane_fs.as_ref()),
-            "ペインの現在 FS（読み取り手段の無い ShellFileSystem）を出所にしてはならない"
+            "must not take the pane's current FS (ShellFileSystem, no way to read) as the source"
         );
     }
 
-    /// Shell 一覧で実ファイルシステムのパスでない行（`::{GUID}`）は**全行を回して数え**、1 件でも
-    /// あれば選択全体を断る（#2408）。最初の失敗で返る実装だと `count` が 1 になり、解決できた
-    /// 分だけ運ぶ実装だと `Ok` になって落ちる。
+    /// In a Shell listing, rows whose path is not a real file system path (`::{GUID}`) are
+    /// **counted by going through every row**, and the whole selection is refused if there is
+    /// even one (#2408). An implementation that returns at the first failure gets a `count` of 1,
+    /// and one that carries only the rows it could resolve gets `Ok`; both fail.
     #[test]
     fn a_shell_listing_counts_every_row_that_is_not_a_filesystem_path() {
         use crate::tests::mocks::MockFileSystem;
@@ -17273,14 +17307,16 @@ mod tests {
                 count: 2,
                 first_name: "pin0".to_string(),
             }),
-            "解析名が実パスでない 2 行すべてを数え、先頭の名前を報告する"
+            "counts all 2 rows whose parsing name is not a real path and reports the first name"
         );
     }
 
-    /// ごみ箱（基点にした検索を含む）の選択は転送の出所にならない（#2408）。行の
-    /// `C:\$Recycle.Bin\…` を実パスとして通すと、元の名前でない内部表現のまま複製・移動される。
-    /// ごみ箱の判定が無い／Shell 一覧の分岐より後ろだと、ごみ箱そのもの（`Shell`）は Shell 一覧の
-    /// 分岐で `NotFileSystemRows` に、ごみ箱基点の検索（`Search`）は通常の分岐で `Ok` になって落ちる。
+    /// A selection in the Recycle Bin (including a search based on it) cannot be a transfer
+    /// source (#2408). If the row's `C:\$Recycle.Bin\…` were passed as a real path, it would be
+    /// copied or moved in its internal representation rather than under the original name. If
+    /// the Recycle Bin check is missing or comes after the Shell listing branch, the Recycle Bin
+    /// itself (`Shell`) becomes `NotFileSystemRows` in the Shell listing branch, and a search
+    /// based on the Recycle Bin (`Search`) becomes `Ok` in the ordinary branch; both fail.
     #[test]
     fn a_recycle_bin_listing_refuses_transfer_sources() {
         use crate::domain::virtual_path::RECYCLE_BIN_PARSING_NAME;
@@ -17291,7 +17327,10 @@ mod tests {
             VirtualPath::from_shell(RECYCLE_BIN_PARSING_NAME.to_string()),
             VirtualPath::from_string(&format!("search://shell://{RECYCLE_BIN_PARSING_NAME}?q=x")),
         ] {
-            assert!(current.is_recycle_bin(), "前提: ごみ箱の文脈 {current:?}");
+            assert!(
+                current.is_recycle_bin(),
+                "precondition: Recycle Bin context {current:?}"
+            );
             let local = Arc::new(MockFileSystem::new(vec![]));
             let mut state = shell_source_state(local, current.clone(), &[BIN_ROW]);
 
@@ -17307,11 +17346,13 @@ mod tests {
         }
     }
 
-    /// カレントが `shell:RecycleBinFolder` のまま残ったごみ箱は `is_recycle_bin` が偽になる
-    /// （#2408 で実機観測。アドレス欄の直打ちは #2416 で遷移の合流点が GUID の解析名へ揃えるが、
-    /// 列挙に失敗したタブの再読込など正規化を通らない経路は残る）。それでも行が内部表現なら
-    /// ごみ箱の行として断る。行側の判定が無いと `NotFileSystemRows`（場所ではない、という案内）で
-    /// 落ちる。
+    /// For a Recycle Bin whose current location stays `shell:RecycleBinFolder`, `is_recycle_bin`
+    /// is false (observed on a real machine in #2408; typing directly into the address bar is
+    /// aligned to the GUID parsing name by the navigation merge point in #2416, but routes that
+    /// skip normalization remain, such as reloading a tab whose enumeration failed). Even so, if
+    /// the row is in the internal representation, it is refused as a Recycle Bin row. Without
+    /// the row-side check, it fails with `NotFileSystemRows` (the guidance that it is not a
+    /// place).
     #[test]
     fn a_recycle_bin_opened_by_its_shell_alias_still_refuses_with_the_bin_reason() {
         use crate::tests::mocks::MockFileSystem;
@@ -17320,7 +17361,7 @@ mod tests {
         let current = VirtualPath::from_string("shell:RecycleBinFolder");
         assert!(
             current.is_shell() && !current.is_recycle_bin(),
-            "前提: ごみ箱の文脈と判定されない綴り"
+            "precondition: a spelling that is not judged to be a Recycle Bin context"
         );
         let mut state = shell_source_state(
             Arc::new(MockFileSystem::new(vec![])),
@@ -17337,8 +17378,9 @@ mod tests {
         );
     }
 
-    /// Shell 一覧からの move の Undo は、行の物理的な親へ戻す（#2408）。カレントの解析名
-    /// （`::{GUID}`）は戻し転送の宛先にならない。
+    /// The Undo of a move from a Shell listing restores to the row's physical parent (#2408).
+    /// The parsing name of the current location (`::{GUID}`) does not become the destination of
+    /// the return transfer.
     #[test]
     fn move_from_a_shell_listing_undoes_to_the_physical_parent() {
         use crate::tests::mocks::MockFileSystem;
@@ -17352,13 +17394,14 @@ mod tests {
         assert_eq!(
             FileOperationController::selection_src_parent(&state),
             Some(PathBuf::from("C:\\Users\\u\\Desktop")),
-            "同じ親の行なら、その親が戻し先"
+            "for rows with the same parent, that parent is the restore destination"
         );
     }
 
-    /// `shell:Desktop` はユーザーとパブリックのデスクトップが混在する。親が割れた選択は戻し先が
-    /// 1 つに定まらず `None`（非可逆の記録）になる（#2408）。先頭行の親を無条件で返す実装だと
-    /// `Some` になって落ちる。
+    /// `shell:Desktop` mixes the user's and the public desktop. A selection whose parents are
+    /// split has no single restore destination and gives `None` (a non-reversible record)
+    /// (#2408). An implementation that unconditionally returns the first row's parent gets
+    /// `Some` and fails.
     #[test]
     fn move_from_a_shell_listing_with_scattered_parents_is_opaque() {
         use crate::tests::mocks::MockFileSystem;
@@ -17372,7 +17415,7 @@ mod tests {
         assert_eq!(
             FileOperationController::selection_src_parent(&state),
             None,
-            "親が割れた選択の戻し先は一意に定まらない"
+            "a selection with split parents has no unique restore destination"
         );
     }
 
@@ -17389,9 +17432,11 @@ mod tests {
         )
     }
 
-    /// 転送元の名前は行の表示名でなくパス末尾（実名）（#2414）。行の名前（フィクスチャでは
-    /// `pin0`）は拡張子が落ち `desktop.ini` の別名にもなる表示名で、`CreateLinksJob` と引き上げの
-    /// Undo 戻しがそれを宛先名に使う。表示名のままだと `pin0` になって落ちる。
+    /// The name of a transfer source is the end of the path (the real name), not the row's
+    /// display name (#2414). The row's name (`pin0` in the fixture) is a display name that loses
+    /// the extension and can also be an alias of `desktop.ini`, and `CreateLinksJob` and the
+    /// Undo restore of a lift use it as the destination name. With the display name, it becomes
+    /// `pin0` and fails.
     #[test]
     fn shell_listing_sources_name_rows_by_their_file_name() {
         let mut state = shell_desktop_state(&[DESKTOP_ROW]);
@@ -17399,19 +17444,20 @@ mod tests {
             &mut state,
             TransferPlacement::Flat,
         )
-        .expect("実パスの行は転送元にできる");
+        .expect("a row with a real path can be a source");
         assert_eq!(sources[0].name, "nf_probe");
     }
 
-    /// Shell 一覧の改名は行の実パスをローカル FS で、実名で行う（#2414）。ペインの FS
-    /// （`ShellFileSystem`）を返す旧形は改名を断られ、表示名のままだと `pin0` になる。
+    /// A rename in a Shell listing is done on the row's real path in the local FS, under the real
+    /// name (#2414). The old form that returns the pane's FS (`ShellFileSystem`) gets the rename
+    /// refused, and with the display name it becomes `pin0`.
     #[test]
     fn rename_target_in_a_shell_listing_uses_the_local_fs_and_file_name() {
         use crate::domain::file_system::is_same_filesystem;
 
         let mut state = shell_desktop_state(&[DESKTOP_ROW]);
-        let (items, fs, _table) =
-            FileOperationController::rename_target(&mut state).expect("実パスの行は改名できる");
+        let (items, fs, _table) = FileOperationController::rename_target(&mut state)
+            .expect("a row with a real path can be renamed");
         let pane_fs = state.ui.pane_manager.panes[1].get_current_fs();
         assert_eq!(
             items,
@@ -17424,8 +17470,8 @@ mod tests {
         assert!(!is_same_filesystem(fs.as_ref(), pane_fs.as_ref()));
     }
 
-    /// Shell 一覧でも `::{GUID}` の行とごみ箱の内部表現の行は改名の対象にならない（#2414）。
-    /// 理由の variant まで固定する。
+    /// Even in a Shell listing, a `::{GUID}` row and a row in the Recycle Bin's internal
+    /// representation are not rename targets (#2414). The reason variant is pinned down too.
     #[test]
     fn rename_target_in_a_shell_listing_refuses_recycle_and_guid_rows() {
         let mut state = shell_desktop_state(&["::{21EC2020-3AEA-1069-A2DD-08002B30309D}"]);
@@ -17448,14 +17494,15 @@ mod tests {
         );
     }
 
-    /// Shell 一覧の圧縮は行の親へ、ローカル FS で書く（#2414）。親が割れたら `Scattered`。
+    /// Compression in a Shell listing writes to the row's parent in the local FS (#2414). If the
+    /// parents are split, it is `Scattered`.
     #[test]
     fn compress_target_in_a_shell_listing_writes_next_to_the_rows() {
         use crate::domain::file_system::is_same_filesystem;
 
         let mut state = shell_desktop_state(&[DESKTOP_ROW]);
-        let (items, fs, dest_dir) =
-            FileOperationController::compress_target(&mut state).expect("実パスの行は圧縮できる");
+        let (items, fs, dest_dir) = FileOperationController::compress_target(&mut state)
+            .expect("a row with a real path can be compressed");
         assert_eq!(dest_dir, PathBuf::from("C:\\Users\\u\\Desktop"));
         assert_eq!(
             items,
@@ -17473,14 +17520,15 @@ mod tests {
         );
     }
 
-    /// Shell 一覧の書庫の展開は、書庫の親を既定の展開先にしローカル FS で行う（#2414）。
+    /// Extracting an archive in a Shell listing makes the archive's parent the default extract
+    /// destination and runs in the local FS (#2414).
     #[test]
     fn extract_target_in_a_shell_listing_defaults_to_the_archive_parent() {
         use crate::domain::file_system::is_same_filesystem;
 
         let mut state = shell_desktop_state(&[DESKTOP_ROW]);
         let (path, fs, initial_dest) = FileOperationController::extract_target(&mut state)
-            .expect("実パスの行は展開の対象にできる");
+            .expect("a row with a real path can be an extraction target");
         assert_eq!(path, PathBuf::from(DESKTOP_ROW));
         assert_eq!(initial_dest, "C:\\Users\\u\\Desktop");
         assert!(is_same_filesystem(
@@ -17489,7 +17537,7 @@ mod tests {
         ));
     }
 
-    /// 親の一致判定（#2414）。一致なら Some、割れ・空なら None。
+    /// The parent-match check (#2414). Some if they match, None if they are split or empty.
     #[test]
     fn shell_listing_common_parent_requires_every_row_to_agree() {
         fn entry(path: &str) -> SelectionEntry {
@@ -17509,8 +17557,9 @@ mod tests {
         assert_eq!(shell_listing_common_parent(&[]), None);
     }
 
-    /// Shell 一覧の行（表示名 `pin0`・実パス）でその場編集を始めると、初期テキストは実名
-    /// （パス末尾）になる（#2414）。`rows_named_by_path` が偽なら従来どおり上書き無し。
+    /// Starting edit in place on a Shell listing row (display name `pin0`, real path) makes the
+    /// initial text the real name (the end of the path) (#2414). If `rows_named_by_path` is
+    /// false, there is no override as before.
     #[test]
     fn inline_rename_in_a_shell_listing_starts_with_the_file_name() {
         use crate::domain::file_system::{FileItem, FileType};
@@ -17535,8 +17584,9 @@ mod tests {
             assert_eq!(*lv.inline_rename_initial.lock().unwrap(), expected);
         }
 
-        // パス末尾の無い行（ドライブ）は Shell 一覧では編集を始めない（PR#2425 レビュー P2）。
-        // 始めるとビューへ「実名で編集する一覧」が伝わらず、そこからの `Tab` 続行が表示名で開く。
+        // A row without a path end (a drive) does not start editing in a Shell listing (PR#2425
+        // review P2). If it did, "a listing edited by real name" would not reach the view, and a
+        // `Tab` continuation from there would open with the display name.
         let lv = MockListView::new();
         lv.model_items.lock().unwrap().push(FileItem::new(
             "ローカル ディスク (C:)".to_string(),
@@ -17551,11 +17601,16 @@ mod tests {
             FileOperationController::start_inline_rename_at(&lv, 0, true),
             InlineRenameStart::Ignored
         );
-        assert_eq!(*lv.inline_rename_at.lock().unwrap(), None, "編集を始めない");
+        assert_eq!(
+            *lv.inline_rename_at.lock().unwrap(),
+            None,
+            "editing does not start"
+        );
     }
 
-    /// `Tab` 続行などの保留（`try_begin_pending_inline_rename`）も、Shell 一覧なら実名から
-    /// 編集を始める（#2414）。ペインのカレントを見ずに `false` を渡す変異で落ちる。
+    /// A pending edit such as a `Tab` continuation (`try_begin_pending_inline_rename`) also
+    /// starts editing from the real name in a Shell listing (#2414). It fails under a mutation
+    /// that passes `false` without looking at the pane's current location.
     #[test]
     fn a_pending_inline_edit_in_a_shell_listing_starts_with_the_file_name() {
         use crate::domain::file_system::{FileItem, FileType};
@@ -17586,9 +17641,10 @@ mod tests {
         assert_eq!(initial.lock().unwrap().as_deref(), Some("nf_probe"));
     }
 
-    /// Shell 一覧のその場編集の確定は、行の実パスをローカル FS へ、実名を旧名として投入する
-    /// （#2414）。ペインの `ShellFileSystem` へ投げる旧形は確定時に失敗し、行の表示名
-    /// （`pin0`）を旧名にすると Undo が `pin0` へ戻そうとする。
+    /// Committing an edit in place in a Shell listing posts the row's real path to the local FS
+    /// with the real name as the old name (#2414). The old form that posts to the pane's
+    /// `ShellFileSystem` fails at commit, and if the row's display name (`pin0`) were the old
+    /// name, Undo would try to revert to `pin0`.
     #[test]
     fn commit_inline_rename_in_a_shell_listing_targets_the_local_fs() {
         use crate::presentation::windows::window_state::pane_test_support::attach_listing_job_manager;
@@ -17605,14 +17661,14 @@ mod tests {
             "renamed".to_string(),
         );
 
-        assert!(committed, "改名ジョブが投入されること");
+        assert!(committed, "a rename job should be posted");
         let ctx = state
             .ui
             .undo
             .pending
             .values()
             .next()
-            .expect("Undo 文脈が登録されること");
+            .expect("an Undo context should be registered");
         match ctx {
             JobHistoryContext::Forward(OperationRecord::Rename {
                 fs,
@@ -17625,14 +17681,14 @@ mod tests {
                     state.services.file_system.as_ref()
                 ));
                 assert_eq!(old_path, &PathBuf::from(DESKTOP_ROW));
-                assert_eq!(old_name, "nf_probe", "旧名は実名");
+                assert_eq!(old_name, "nf_probe", "the old name is the real name");
             }
-            _ => panic!("Rename 文脈で登録されるべき"),
+            _ => panic!("should be registered with a Rename context"),
         }
     }
 
-    /// 確定時にも行を検証する（`Tab` 続行は入口の門番を通らない, #2114 の教訓）。`::{GUID}` 行は
-    /// 投入されない。
+    /// The row is verified at commit time too (a `Tab` continuation does not pass the entry
+    /// gatekeeper, the lesson of #2114). A `::{GUID}` row is not posted.
     #[test]
     fn commit_inline_rename_in_a_shell_listing_refuses_a_non_filesystem_row() {
         use crate::presentation::windows::window_state::pane_test_support::attach_listing_job_manager;
@@ -17652,10 +17708,12 @@ mod tests {
         assert!(state.ui.undo.pending.is_empty());
     }
 
-    /// 「PC」（`::{20D04FE0-…}`）も Shell 一覧で、ドライブの行は絶対パス（`C:\`）なので実パスの
-    /// 判定を通る。根の行は改名の対象にしない（#2414 セルフレビュー high）——通すと `C:\` を
-    /// ローカル FS の改名へ投げ、旧名に表示名を載せた戻せない記録が残る。ダイアログ経路
-    /// （`rename_target`）と、`Tab` 続行が素通りする確定（`commit_inline_rename`）の両方で断る。
+    /// "This PC" (`::{20D04FE0-…}`) is also a Shell listing, and a drive row passes the real-path
+    /// check because it is an absolute path (`C:\`). A root row is not a rename target (#2414
+    /// self-review high) — letting it through would post `C:\` to a local FS rename and leave a
+    /// non-reversible record with the display name as the old name. It is refused on both the
+    /// dialog route (`rename_target`) and the commit that a `Tab` continuation passes straight
+    /// through (`commit_inline_rename`).
     #[test]
     fn a_drive_row_in_a_shell_listing_is_not_renamed() {
         use crate::presentation::windows::window_state::pane_test_support::attach_listing_job_manager;
@@ -17675,15 +17733,18 @@ mod tests {
             0,
             "renamed".to_string(),
         );
-        assert!(!committed, "ドライブの行は投入しない");
+        assert!(!committed, "a drive row is not posted");
         assert!(state.ui.undo.pending.is_empty());
     }
 
-    /// `F2` の入口（`handle_inline_rename`）の Shell 分岐（#2414 セルフレビュー medium）。
+    /// The Shell branch of the `F2` entry point (`handle_inline_rename`) (#2414 self-review
+    /// medium).
     ///
-    /// - 実パスの行は**実名**から編集を始める。入口が `start_inline_rename_at(.., false)` を渡す
-    ///   変異だと表示名（`pin0`）で始まり、拡張子を落とす改名になる。
-    /// - `::{GUID}` の行・ドライブの行は編集を始めない（入口で行を検証する）。
+    /// - A row with a real path starts editing from the **real name**. Under a mutation where
+    ///   the entry point passes `start_inline_rename_at(.., false)`, it starts with the display
+    ///   name (`pin0`) and the rename drops the extension.
+    /// - A `::{GUID}` row and a drive row do not start editing (the entry point verifies the
+    ///   row).
     #[test]
     fn inline_rename_entry_in_a_shell_listing_starts_with_the_file_name() {
         use crate::tests::mocks::MockListView;
@@ -17722,9 +17783,10 @@ mod tests {
         }
     }
 
-    /// Shell 一覧のドラッグ元は実パス（`CF_HDROP`）で、仮想ストリームではない。ごみ箱は両方 `None`
-    /// （#2408）。ローカル判定が現在 FS の同一性だけを見る旧形だと `local_paths` が `None` になり、
-    /// 仮想エントリの側が `ShellFileSystem` から作ろうとして落ちる。
+    /// The drag source of a Shell listing is real paths (`CF_HDROP`), not a virtual stream. The
+    /// Recycle Bin gives `None` for both (#2408). With the old form where the local check looks
+    /// only at the identity of the current FS, `local_paths` becomes `None`, and the virtual
+    /// entry side tries to build from `ShellFileSystem` and fails.
     #[test]
     fn drag_source_from_a_shell_listing_is_local_paths_not_virtual() {
         use crate::domain::virtual_path::RECYCLE_BIN_PARSING_NAME;
@@ -17752,14 +17814,16 @@ mod tests {
         );
         assert!(
             FileOperationController::drag_source_local_paths(&bin).is_none(),
-            "ごみ箱の行は内部表現なので CF_HDROP に載せない"
+            "a Recycle Bin row is an internal representation, so it is not put on CF_HDROP"
         );
         assert!(
             FileOperationController::drag_source_virtual_entries(&bin, HWND::default()).is_none()
         );
 
-        // 別名のまま残った `shell:RecycleBinFolder` はカレントがごみ箱と判定されない
-        // （PR#2413 レビュー。直打ちは #2416 で正規化されるが、正規化を通らない経路が残る）。行が内部表現なら、カレントの綴りによらず CF_HDROP に載せない。
+        // A `shell:RecycleBinFolder` left as an alias is not judged to be the Recycle Bin as the
+        // current location (PR#2413 review; typing directly is normalized in #2416, but routes
+        // that skip normalization remain). If the row is an internal representation, it is not
+        // put on CF_HDROP regardless of the current location's spelling.
         let alias = shell_source_state(
             Arc::new(MockFileSystem::new(vec![])),
             VirtualPath::from_string("shell:RecycleBinFolder"),
@@ -17767,18 +17831,21 @@ mod tests {
         );
         assert!(
             FileOperationController::drag_source_local_paths(&alias).is_none(),
-            "別名で開いたごみ箱の行も CF_HDROP に載せない"
+            "a Recycle Bin row opened via an alias is not put on CF_HDROP either"
         );
         assert!(
             FileOperationController::drag_source_virtual_entries(&alias, HWND::default()).is_none()
         );
     }
 
-    /// Shell 一覧からの削除は実体（ローカル FS）に対して成立し、実パスでない行が混ざれば選択全体を
-    /// 断る（#2408）。ペインの現在 FS は書き込み手段の無い FS（`ShellFileSystem` の代役）に差し替える。
+    /// Deletion from a Shell listing is carried out on the real entity (the local FS), and the
+    /// whole selection is refused if a row that is not a real path is mixed in (#2408). The
+    /// pane's current FS is swapped for an FS with no way to write (a stand-in for
+    /// `ShellFileSystem`).
     ///
-    /// ペインの FS を出所にする旧形は読み取り専用ガードで止まり、確認ダイアログが出ない（`None`）
-    /// ので 1 つ目の表明で落ちる。`::{GUID}` の行を黙って落として残りを消す形は 2 つ目で落ちる。
+    /// The old form that takes the pane's FS as the source stops at the read-only guard and no
+    /// confirmation dialog appears (`None`), so it fails at the first assertion. A form that
+    /// silently drops the `::{GUID}` row and deletes the rest fails at the second.
     #[test]
     fn delete_from_a_shell_listing_reaches_the_local_fs_and_refuses_non_filesystem_rows() {
         use crate::presentation::windows::window_state::pane_test_support::attach_listing_job_manager;
@@ -17809,7 +17876,7 @@ mod tests {
         assert_eq!(
             *dialogs.delete_confirm_permanent.lock().unwrap(),
             Some(false),
-            "実パスの行はローカル FS を出所にして削除の確認まで届く"
+            "a real-path row takes the local FS as its source and reaches the delete confirmation"
         );
 
         let (mut state, dialogs) = cross_fs_source_state_observing_dialogs(
@@ -17826,11 +17893,12 @@ mod tests {
         assert_eq!(
             *dialogs.delete_confirm_permanent.lock().unwrap(),
             None,
-            "実パスでない行が混ざれば、確認を出す前に選択全体を断る"
+            "if a non-real-path row is mixed in, the whole selection is refused before confirming"
         );
     }
 
-    /// `pinned://` 一覧を開いて `pins` を全選択し、ピン管理とダイアログ観測を据えた状態（#1755）。
+    /// A state with the `pinned://` listing open, all of `pins` selected, and pin management and
+    /// dialog observation set up (#1755).
     fn pinned_listing_state(
         pins: &[&str],
     ) -> (
@@ -17844,7 +17912,8 @@ mod tests {
 
         let mut state = pinned_source_state_with(Arc::new(MockFileSystem::new(vec![])), pins, None);
         let mgr = Arc::new(PinnedFolderManager::new());
-        // `load_state` は各文字列を正規 URL へ揃える（config 読み込みと同じ経路）。
+        // `load_state` normalizes each string to a canonical URL (the same route as loading the
+        // config).
         mgr.load_state(&pins.iter().map(|p| (*p).to_string()).collect::<Vec<_>>());
         state
             .services
@@ -17855,19 +17924,24 @@ mod tests {
         (state, mgr, dialogs)
     }
 
-    /// `pinned://` 一覧の行は「ピン」という登録レコードで、参照先のフォルダーではない（#1755）。
+    /// A row of the `pinned://` listing is a registration record called a "pin", not the folder
+    /// it refers to (#1755).
     ///
-    /// 複数選択の `Delete` は選んだピンを**全部**解除し、実体の削除へは進まない。**恒久削除
-    /// （`Shift+Delete`）も同じ**——レコードに「恒久」という段階は無い。
+    /// `Delete` on a multiple selection unpins **all** the selected pins and does not go on to
+    /// delete the real entities. **The same goes for permanent deletion (`Shift+Delete`)** —
+    /// there is no "permanent" stage for a record.
     ///
-    /// 「進まない」の観測点は**確認ダイアログ**にする。出ていれば「削除しますか」に答えさせた
-    /// 末に実体を消す道へ入っている（ジョブの有無だけを見ると、確認で止まった場合と区別できない）。
+    /// The observation point for "does not go on" is the **confirmation dialog**. If it appears,
+    /// the path that deletes the real entity has been entered, after the user was made to
+    /// answer the delete confirmation (looking only at whether a job exists cannot be told apart
+    /// from stopping at the confirmation).
     #[test]
     fn deleting_in_the_pinned_listing_unpins_instead_of_deleting_the_folders() {
         for permanent in [false, true] {
             let (mut state, mgr, dialogs) = pinned_listing_state(&[LOCAL_PIN, CLOUD_PIN]);
-            // 確認が出たら「はい」と答える。出ないことを主張するテストだが、答えを用意して
-            // おかないと「既定の false で止まっただけ」と区別できない。
+            // If a confirmation appears, answer "Yes". This test asserts that none appears, but
+            // without a prepared answer it could not be told apart from "merely stopped at the
+            // default false".
             dialogs
                 .delete_confirm_results
                 .lock()
@@ -17886,22 +17960,22 @@ mod tests {
 
             assert!(
                 mgr.to_vec().is_empty(),
-                "選んだピンは全部解除される（permanent={permanent}）: {:?}",
+                "all the selected pins are unpinned (permanent={permanent}): {:?}",
                 mgr.to_vec()
             );
             assert!(
                 dialogs.delete_confirm_names.lock().unwrap().is_empty(),
-                "実体の削除の確認を出してはいけない（permanent={permanent}）"
+                "must not show the confirmation for deleting real entities (permanent={permanent})"
             );
         }
     }
 
-    /// 同期クライアントのルート（絶対ローカルパス, #1508）。
+    /// A sync client's root (an absolute local path, #1508).
     const SYNC_ROOT_A: &str = r"C:\Users\x\OneDrive";
     const SYNC_ROOT_B: &str = r"C:\Users\x\Dropbox";
 
-    /// `sync://` 一覧を開いて `roots` を全選択し、ダイアログ観測を据えた状態（#2440）。
-    /// 宛先はペイン 0（ローカル・書き込み可・カレント `C:\`）。
+    /// A state with the `sync://` listing open, all of `roots` selected, and dialog observation
+    /// set up (#2440). The destination is pane 0 (local, writable, current location `C:\`).
     fn synced_listing_state(
         roots: &[&str],
     ) -> (
@@ -17923,9 +17997,10 @@ mod tests {
         (state, local, dialogs)
     }
 
-    /// ツリーの「同期フォルダー」節の行（`SYNC_ROOT_A`）を選択した状態（#2440）。
-    /// `real` が真なら、同期節ではない実階層のノード（`C:\dir\sub`）を選ぶ（対照用）。
-    /// アクティブペインは 0（ローカル・書き込み可）で、一覧の選択は空。
+    /// A state with the row (`SYNC_ROOT_A`) of the tree's "Synced folders" section selected
+    /// (#2440). If `real` is true, it selects a node of the real hierarchy (`C:\dir\sub`)
+    /// instead, which is not in the synced section (as a control). The active pane is 0 (local,
+    /// writable), and the listing's selection is empty.
     fn synced_tree_state(
         real: bool,
     ) -> (
@@ -17977,10 +18052,12 @@ mod tests {
         (state, dialogs)
     }
 
-    /// `sync://` 一覧の行のコピーは、行ごとに**ローカル FS** を出所にする（#2440）。
+    /// Copying rows of the `sync://` listing takes the **local FS** as the source for each row
+    /// (#2440).
     ///
-    /// **落ちる条件**: `is_cross_fs_listing` から `sync://` を外す（出所がカレントの
-    /// セクション疑似 FS へ戻り、`is_same_filesystem` が偽になる／行の絶対パスが引けない）。
+    /// **Fails when**: `sync://` is removed from `is_cross_fs_listing` (the source goes back to
+    /// the current section pseudo file system, `is_same_filesystem` becomes false, and the row's
+    /// absolute path cannot be looked up).
     #[test]
     fn copying_from_the_synced_listing_resolves_each_row_to_the_local_fs() {
         use crate::domain::file_system::is_same_filesystem;
@@ -17990,23 +18067,28 @@ mod tests {
             &mut state,
             TransferPlacement::Flat,
         )
-        .expect("同期ルートの行は転送元にできる");
+        .expect("a synced-folder root row can be a source");
         assert_eq!(sources.len(), 2);
         let local = state.services.file_system.clone();
         for (src, want) in sources.iter().zip([SYNC_ROOT_A, SYNC_ROOT_B]) {
             assert!(
                 is_same_filesystem(src.fs.as_ref(), local.as_ref()),
-                "行の出所はローカル FS（セクション疑似 FS ではない）"
+                "the row's source is the local FS (not the section pseudo file system)"
             );
-            assert_eq!(src.path, PathBuf::from(want), "行の絶対パスのまま");
+            assert_eq!(
+                src.path,
+                PathBuf::from(want),
+                "the row's absolute path as is"
+            );
         }
     }
 
-    /// `sync://` 一覧の行は削除できない（通常・恒久・条件付きのどれも確認の手前で断る, #2440）。
+    /// Rows of the `sync://` listing cannot be deleted (ordinary, permanent and conditional
+    /// deletion are all refused before the confirmation, #2440).
     ///
-    /// **落ちる条件**: `synced_root_selection` が一覧フォーカス（カレント `sync://`）を見ない
-    /// ——`is_cross_fs_listing` に入れた結果、削除が行ごとの実 FS（同期ルートそのもの）へ届き、
-    /// 確認ダイアログまで進む。
+    /// **Fails when**: `synced_root_selection` does not look at listing focus (current location
+    /// `sync://`) — as a result of adding it to `is_cross_fs_listing`, deletion reaches each
+    /// row's real FS (the synced-folder root itself) and goes as far as the confirmation dialog.
     #[test]
     fn deleting_from_the_synced_listing_is_refused_without_a_confirm() {
         use crate::presentation::windows::window_state::pane_test_support::attach_listing_job_manager;
@@ -18029,18 +18111,19 @@ mod tests {
             });
             assert!(
                 dialogs.delete_confirm_names.lock().unwrap().is_empty(),
-                "確認ダイアログを出してはいけない（permanent={permanent}）"
+                "must not show a confirmation dialog (permanent={permanent})"
             );
             let calls = dialogs.error_calls.lock().unwrap();
             assert_eq!(
                 calls.len(),
                 1,
-                "断りをちょうど 1 回（permanent={permanent}）"
+                "exactly one refusal (permanent={permanent})"
             );
             assert_eq!(calls[0].1, refused);
         }
 
-        // 条件付き削除も同じ（走査ジョブを投入せず、専用の断り文言）。
+        // Conditional deletion is the same (no scan job is posted, and it has its own refusal
+        // wording).
         let (mut state, _local, dialogs) = synced_listing_state(&[SYNC_ROOT_A]);
         let _rx = attach_listing_job_manager(&mut state);
         with_modal_pump(&mut state, |s, w| {
@@ -18055,11 +18138,13 @@ mod tests {
         assert!(dialogs.delete_confirm_names.lock().unwrap().is_empty());
     }
 
-    /// `sync://` 一覧・ツリーの同期ノードからの**移動**は、どの入口でも断り、コピーは通る（#2440）。
+    /// A **move** from the `sync://` listing or from a synced node of the tree is refused at
+    /// every entry point, while copying goes through (#2440).
     ///
-    /// **落ちる条件**: 移動の門番（`transfer_paths_inner` / `handle_transfer_to_registered_folder`
-    /// / `plan_move_into_new_dir`）のどれかを外す。コピー側の対照は、門番が `is_move` を見ずに
-    /// 全転送を止める退行を捕まえる。
+    /// **Fails when**: any of the move gatekeepers (`transfer_paths_inner` /
+    /// `handle_transfer_to_registered_folder` / `plan_move_into_new_dir`) is removed. The copy-side
+    /// control catches a regression where the gatekeeper stops every transfer without looking at
+    /// `is_move`.
     #[test]
     fn moving_from_the_synced_listing_is_refused() {
         use crate::presentation::windows::window_state::pane_test_support::attach_listing_job_manager;
@@ -18067,7 +18152,7 @@ mod tests {
         crate::tests::i18n::init_i18n();
         let refused = crate::fl!("error-synced-root-not-movable");
         for is_move in [true, false] {
-            // 転送（コピー / 移動）。
+            // Transfer (copy / move).
             let (mut state, _local, dialogs) = synced_listing_state(&[SYNC_ROOT_A]);
             let _rx = attach_listing_job_manager(&mut state);
             with_modal_pump(&mut state, |s, w| {
@@ -18081,16 +18166,19 @@ mod tests {
             {
                 let calls = dialogs.error_calls.lock().unwrap();
                 if is_move {
-                    assert_eq!(calls.len(), 1, "移動は断る");
+                    assert_eq!(calls.len(), 1, "a move is refused");
                     assert_eq!(calls[0].1, refused);
-                    assert!(state.ui.undo.pending.is_empty(), "ジョブは投入されない");
+                    assert!(state.ui.undo.pending.is_empty(), "no job is posted");
                 } else {
-                    assert!(calls.is_empty(), "コピーは門番で止まらない: {calls:?}");
-                    assert_eq!(state.ui.undo.pending.len(), 1, "コピーのジョブが投入される");
+                    assert!(
+                        calls.is_empty(),
+                        "a copy is not stopped by the gatekeeper: {calls:?}"
+                    );
+                    assert_eq!(state.ui.undo.pending.len(), 1, "a copy job is posted");
                 }
             }
 
-            // 登録フォルダーへの転送。
+            // Transfer to a bookmark.
             let (mut state, _local, dialogs) = synced_listing_state(&[SYNC_ROOT_A]);
             let _rx = attach_listing_job_manager(&mut state);
             state
@@ -18110,16 +18198,20 @@ mod tests {
             });
             let calls = dialogs.error_calls.lock().unwrap();
             if is_move {
-                assert_eq!(calls.len(), 1, "登録フォルダーへの移動も断る");
+                assert_eq!(calls.len(), 1, "a move to a bookmark is refused too");
                 assert_eq!(calls[0].1, refused);
-                assert!(state.ui.undo.pending.is_empty(), "ジョブは投入されない");
+                assert!(state.ui.undo.pending.is_empty(), "no job is posted");
             } else {
-                assert!(calls.is_empty(), "コピーは門番で止まらない: {calls:?}");
-                assert_eq!(state.ui.undo.pending.len(), 1, "コピーのジョブが投入される");
+                assert!(
+                    calls.is_empty(),
+                    "a copy is not stopped by the gatekeeper: {calls:?}"
+                );
+                assert_eq!(state.ui.undo.pending.len(), 1, "a copy job is posted");
             }
         }
 
-        // ツリーの同期ノード（一覧は空）。実階層のノードは対照として通る。
+        // A synced node of the tree (the listing is empty). A node of the real hierarchy goes
+        // through as a control.
         for (real, want_refused) in [(false, true), (true, false)] {
             let (mut state, dialogs) = synced_tree_state(real);
             let _rx = attach_listing_job_manager(&mut state);
@@ -18130,27 +18222,30 @@ mod tests {
             assert_eq!(
                 calls.iter().any(|c| c.1 == refused),
                 want_refused,
-                "ツリー real={real}: {calls:?}"
+                "tree real={real}: {calls:?}"
             );
         }
 
-        // 「新規フォルダーへ移動」の計画段（作成の前）も断る。実階層のノードは対照。
+        // The planning stage of "move into a new folder" (before creation) is refused too. A node
+        // of the real hierarchy is the control.
         let parent = VirtualPath::Physical(PathBuf::from(r"C:\dest"));
         let (mut state, _dialogs) = synced_tree_state(false);
         assert!(
             FileOperationController::plan_move_into_new_dir(&mut state, &parent, "new").is_none(),
-            "同期ノードは新規フォルダーへ移動できない"
+            "a synced node cannot be moved into a new folder"
         );
         let (mut state, _dialogs) = synced_tree_state(true);
         assert!(
             FileOperationController::plan_move_into_new_dir(&mut state, &parent, "new").is_some(),
-            "対照: 実階層のノードは計画が組める（門番が全部を止めていない）"
+            "control: a node of the real hierarchy can be planned (the gatekeeper does not stop all)"
         );
     }
 
-    /// `sync://` 一覧の行の改名は、一括・1 行（その場編集の確定）の両方で断る（#2440）。
+    /// Renaming rows of the `sync://` listing is refused both in bulk and for a single row
+    /// (committing an edit in place) (#2440).
     ///
-    /// **落ちる条件**: `record_row_refusal` が `sync://` を見ない（改名が同期ルートそのものへ届く）。
+    /// **Fails when**: `record_row_refusal` does not look at `sync://` (the rename reaches the
+    /// synced-folder root itself).
     #[test]
     fn renaming_a_synced_row_is_refused() {
         crate::tests::i18n::init_i18n();
@@ -18175,15 +18270,17 @@ mod tests {
         );
     }
 
-    /// `sync://` 一覧の行を切り取ろうとしても、カット状態にならない（#2440）。
+    /// Trying to cut rows of the `sync://` listing does not put them in the cut state (#2440).
     ///
-    /// **落ちる条件**: `handle_clipboard_transfer` の切り取りの門番を外す——OS クリップボードへ
-    /// 載せて `mark_cut` まで進み、貼り付け先で同期ルートが移動になる。門番は OS クリップボードへ
-    /// 触れる前に止めるので、このテストは正常系では OS クリップボードへ書かない。
+    /// **Fails when**: the cut gatekeeper of `handle_clipboard_transfer` is removed — the rows
+    /// are put on the OS clipboard, `mark_cut` is reached, and the synced-folder root becomes a
+    /// move at the paste destination. The gatekeeper stops before touching the OS clipboard, so
+    /// in the normal case this test writes nothing to the OS clipboard.
     #[test]
     fn cutting_from_the_synced_listing_is_refused() {
-        // 既存のカット表示を種にしておく。門番が効けば**何にも触れず**に戻るので残り、効かなければ
-        // `clear_cut` が先に走って消える（テストでは OLE が未初期化で投入に失敗し、そこで戻る）。
+        // Seed an existing cut display. If the gatekeeper works, it returns **without touching
+        // anything** and the display remains; if not, `clear_cut` runs first and clears it (in
+        // the test, OLE is uninitialized so the post fails and it returns there).
         let seed = [PathBuf::from(r"C:\seed\kept.txt")];
 
         let (mut state, _local, _dialogs) = synced_listing_state(&[SYNC_ROOT_A]);
@@ -18191,21 +18288,22 @@ mod tests {
         FileOperationController::handle_clipboard_transfer(&mut state, HWND::default(), true);
         assert!(
             state.ui.clipboard.is_cut_active(),
-            "切り取りは門番で止まり、既存のカット表示にも触れない"
+            "the cut stops at the gatekeeper and does not touch the existing cut display"
         );
 
-        // ツリーの同期ノードも同じ。
+        // The same goes for a synced node of the tree.
         let (mut state, _dialogs) = synced_tree_state(false);
         state.ui.clipboard.mark_cut(&seed);
         FileOperationController::handle_clipboard_transfer(&mut state, HWND::default(), true);
         assert!(state.ui.clipboard.is_cut_active());
     }
 
-    /// `sync://` 一覧の行は絶対ローカルパスなので、`CF_HDROP` のソース（コピー・シェルの対象）になる
-    /// （#2440）。
+    /// Rows of the `sync://` listing are absolute local paths, so they can be a `CF_HDROP` source
+    /// (a target of copy and of the shell) (#2440).
     ///
-    /// **落ちる条件**: `drag_source_local_paths` が `sync://` を通さない（現在 FS がセクション疑似 FS
-    /// なので `None` になり、コピーが「コピー非対応」で止まる）。
+    /// **Fails when**: `drag_source_local_paths` does not let `sync://` through (the current FS is
+    /// the section pseudo file system, so it becomes `None` and the copy stops as "copy not
+    /// supported").
     #[test]
     fn drag_source_local_paths_accepts_synced_rows() {
         let (state, _local, _dialogs) = synced_listing_state(&[SYNC_ROOT_A, SYNC_ROOT_B]);
@@ -18215,10 +18313,11 @@ mod tests {
         );
     }
 
-    /// `sync://` 一覧の行のドラッグはコピーとリンクだけを許して OLE で始め、通常のローカル
-    /// 一覧は移動も許す（#2447）。**落ちる条件**: 同期ルートのドラッグに MOVE が混ざる・
-    /// 同期判定が配線から外れる（ドロップ先は許可で絞るので、既定の移動で同期ルートが動く）、
-    /// 通常のドラッグから MOVE が落ちる（OLE が内部 move を NONE へマスクする）。
+    /// Dragging rows of the `sync://` listing starts OLE allowing only copy and link, while an
+    /// ordinary local listing allows move too (#2447). **Fails when**: MOVE gets mixed into the
+    /// drag of a synced-folder root, the sync check is unwired (the drop target narrows by the
+    /// allowed effects, so the default move would move the synced-folder root), or MOVE drops out
+    /// of an ordinary drag (OLE masks an internal move to NONE).
     #[test]
     fn drag_start_plan_restricts_synced_rows_to_copy_and_link() {
         use crate::tests::mocks::MockFileSystem;
@@ -18234,7 +18333,7 @@ mod tests {
             }
         );
 
-        // 対照: 同期でない通常のローカル一覧の行は移動も許す。
+        // Control: a row of an ordinary local listing that is not synced allows move too.
         let (state, _dialogs) = cross_fs_source_state_observing_dialogs(
             Arc::new(MockFileSystem::new(vec![])),
             VirtualPath::from_physical(PathBuf::from(r"C:\src")),
@@ -18250,13 +18349,16 @@ mod tests {
         );
     }
 
-    /// ツリーの同期ノード（#2440 / #2449 の `is_synced_section_node`）から掴んだドラッグも、
-    /// 一覧と同じ判定でコピーとリンクだけを許す（#2447）。アクティブペインが非ローカルで
-    /// `CF_HDROP` を作れないときは、同期ノードなら手動の内部 D&D、そうでなければ仮想ドラッグ。
+    /// A drag grabbed from a synced node of the tree (`is_synced_section_node` of #2440 / #2449)
+    /// also allows only copy and link by the same check as the listing (#2447). When the active
+    /// pane is non-local and cannot build `CF_HDROP`, a synced node uses the manual internal
+    /// D&D, and anything else uses a virtual drag.
     ///
-    /// **落ちる条件**: 同期の判定が一覧側（カレントが `sync://`）だけに残りツリーから全許可で
-    /// 運べる、`Manual` の分岐が消えて同期ルートが仮想ドラッグ（セクション疑似 FS を出所に
-    /// して壊れる）へ落ちる、実階層のノードまで移動を禁じる。
+    /// **Fails when**: the sync check remains only on the listing side (current location
+    /// `sync://`) so that everything can be carried from the tree with all effects allowed, the
+    /// `Manual` branch disappears and a synced-folder root falls to a virtual drag (which breaks
+    /// by taking the section pseudo file system as the source), or even a node of the real
+    /// hierarchy is forbidden to move.
     #[test]
     fn drag_start_plan_restricts_synced_tree_nodes_to_copy_and_link() {
         use crate::tests::mocks::MockFileSystem;
@@ -18271,7 +18373,7 @@ mod tests {
                 ok_effects: DROPEFFECT_COPY | DROPEFFECT_LINK,
             }
         );
-        // 対照: 実階層のノードは移動も許す。
+        // Control: a node of the real hierarchy allows move too.
         let (state, _dialogs) = synced_tree_state(true);
         assert_eq!(
             FileOperationController::drag_start_plan(&state),
@@ -18281,7 +18383,8 @@ mod tests {
             }
         );
 
-        // アクティブペインが非ローカル（共有ローカル FS と別の FS）で `CF_HDROP` を作れない。
+        // The active pane is non-local (an FS other than the shared local FS) and cannot build
+        // `CF_HDROP`.
         let non_local = |real: bool| {
             let (mut state, _dialogs) = synced_tree_state(real);
             state.ui.pane_manager.panes[0]
@@ -18294,11 +18397,12 @@ mod tests {
         assert_eq!(non_local(true), DragStartPlan::Virtual);
     }
 
-    /// `sync://` 一覧からのドロップは既定がコピーで、移動は不可（#2440）。凍結ソースも同じ。
+    /// A drop from the `sync://` listing defaults to copy, and move is not allowed (#2440). A
+    /// frozen source is the same.
     ///
-    /// **落ちる条件**: `drop_effect_at` / `handle_internal_drop` が `synced_root_selection`
-    /// （凍結なら `FrozenDragSource::synced_roots`）を見ない——同一ボリュームなので既定が移動に
-    /// なり、同期ルートが動く。
+    /// **Fails when**: `drop_effect_at` / `handle_internal_drop` does not look at
+    /// `synced_root_selection` (`FrozenDragSource::synced_roots` when frozen) — it is the same
+    /// volume, so the default becomes move and the synced-folder root is moved.
     #[test]
     fn drop_from_the_synced_listing_defaults_to_copy() {
         use crate::presentation::windows::window_state::pane_test_support::attach_listing_job_manager;
@@ -18311,7 +18415,7 @@ mod tests {
         };
 
         let (mut state, _local, _dialogs) = synced_listing_state(&[SYNC_ROOT_A]);
-        // (ctrl, shift, 期待)
+        // (ctrl, shift, expected)
         let cases = [
             (false, false, Some(DropEffectKind::Copy)),
             (true, false, Some(DropEffectKind::Copy)),
@@ -18321,11 +18425,12 @@ mod tests {
             assert_eq!(
                 FileOperationController::drop_effect_at(&mut state, target, ctrl, shift),
                 want,
-                "ライブ ctrl={ctrl} shift={shift}"
+                "live ctrl={ctrl} shift={shift}"
             );
         }
 
-        // 凍結後は、生の状態（フォーカスがツリーへ移り選択が変わる）を読まず凍結値に従う。
+        // After freezing, follow the frozen values rather than reading the raw state (focus moves
+        // to the tree and the selection changes).
         FileOperationController::freeze_drag_source(&mut state);
         assert!(
             state
@@ -18333,18 +18438,19 @@ mod tests {
                 .frozen_drag_source
                 .as_ref()
                 .is_some_and(|f| f.synced_roots),
-            "凍結時に同期ルートであることを確定させる"
+            "being a synced-folder root is settled at freeze time"
         );
         state.ui.layout_state.last_focused_pane = FocusedPane::TreeView;
         for (ctrl, shift, want) in cases {
             assert_eq!(
                 FileOperationController::drop_effect_at(&mut state, target, ctrl, shift),
                 want,
-                "凍結 ctrl={ctrl} shift={shift}"
+                "frozen ctrl={ctrl} shift={shift}"
             );
         }
 
-        // 投入側。移動の効果は黙殺、既定・コピーの効果は投入される。
+        // The posting side. A move effect is silently dropped, and the default and copy effects
+        // are posted.
         for (effect, submitted) in [
             (DropEffectKind::Move, false),
             (DropEffectKind::Default, true),
@@ -18357,7 +18463,7 @@ mod tests {
                 HWND::default(),
                 PendingDrop { target, effect },
             );
-            // 投入されたジョブは Undo 文脈（`ForwardTransfer`）として登録される。
+            // A posted job is registered as an Undo context (`ForwardTransfer`).
             let queued: Vec<bool> = state
                 .ui
                 .undo
@@ -18365,23 +18471,25 @@ mod tests {
                 .values()
                 .map(|ctx| match ctx {
                     JobHistoryContext::ForwardTransfer(pt) => pt.is_move,
-                    _ => panic!("転送以外の文脈が登録された"),
+                    _ => panic!("a non-transfer context was registered"),
                 })
                 .collect();
             assert_eq!(
                 queued,
                 if submitted { vec![false] } else { vec![] },
-                "{effect:?}: 投入されるのはコピーだけ（移動は黙殺）"
+                "{effect:?}: only a copy is posted (a move is silently dropped)"
             );
         }
     }
 
-    /// `handle_internal_drop` の戻り値は「投入・適用したか」（#2463）。手動 D&D のマークの控えと
-    /// 仮想ドラッグの効果の返却がこれを使うので、固定値にすると、何も運ばないドロップでも控えが残る／
-    /// 受理されないドロップを受理したと返す。
+    /// The return value of `handle_internal_drop` is "whether it posted / applied" (#2463). The
+    /// noted mark of a manual D&D and the returned effect of a virtual drag use it, so with a
+    /// fixed value the note remains even for a drop that carries nothing / a drop that is not
+    /// accepted is reported as accepted.
     ///
-    /// **落ちる条件**: 戻り値が常に真（黙殺された移動・宛先が解決できないドロップで真になる）か、
-    /// 常に偽（投入された転送で偽になる）。
+    /// **Fails when**: the return value is always true (true for a silently dropped move and for
+    /// a drop whose destination cannot be resolved) or always false (false for a posted
+    /// transfer).
     #[test]
     fn handle_internal_drop_reports_whether_it_submitted() {
         use crate::presentation::windows::window_state::pane_test_support::{
@@ -18394,7 +18502,8 @@ mod tests {
             y: 0,
         };
 
-        // 投入される転送（コピー・既定）は真、同期ルートの移動は黙殺されるので偽。
+        // A transfer that is posted (copy, default) is true; a move of a synced-folder root is
+        // silently dropped, so it is false.
         for (effect, want) in [
             (DropEffectKind::Copy, true),
             (DropEffectKind::Default, true),
@@ -18413,9 +18522,10 @@ mod tests {
             );
         }
 
-        // 確認（#1484）へ回したコピーも真。`submit_transfer` は確認を投函して `None` で戻るが、
-        // 承認されれば転送が走る——偽にすると仮想ドラッグのドラッグ元へ NONE と伝えたうえで
-        // 転送し、マークの控えも取り消してしまう。
+        // A copy routed to the confirmation (#1484) is true too. `submit_transfer` posts the
+        // confirmation and returns `None`, but the transfer runs once it is approved — if it were
+        // false, the drag source of a virtual drag would be told NONE while the transfer still
+        // runs, and the noted mark would be canceled as well.
         {
             use crate::presentation::windows::window_state::pane_test_support::RecordingConfigStore;
             let (mut state, _local, _dialogs) = synced_listing_state(&[SYNC_ROOT_A]);
@@ -18429,7 +18539,7 @@ mod tests {
             state.services.config_repository = Some(config_store);
             assert!(
                 FileOperationController::transfer_needs_confirm(&state, false),
-                "前提: コピーは確認へ回る"
+                "precondition: a copy is routed to the confirmation"
             );
             assert!(
                 FileOperationController::handle_internal_drop(
@@ -18440,11 +18550,11 @@ mod tests {
                         effect: DropEffectKind::Copy,
                     },
                 ),
-                "確認へ回した転送は受理"
+                "a transfer routed to the confirmation is accepted"
             );
         }
 
-        // 宛先が解決できない（一覧を持つペインが無い）ドロップは偽。
+        // A drop whose destination cannot be resolved (no pane has a listing) is false.
         let mut state = create_test_state();
         assert!(
             !FileOperationController::handle_internal_drop(
@@ -18455,15 +18565,17 @@ mod tests {
                     effect: DropEffectKind::Copy,
                 },
             ),
-            "宛先が解決できなければ何も投入しない"
+            "nothing is posted if the destination cannot be resolved"
         );
     }
 
-    /// 手動の内部 D&D の確定（`ILVN_DROP`）は、受理したかを LRESULT（1／0）でドラッグ元のビューへ
-    /// 返す（#2463）。ビューはこれだけを見て直前のマークの控えを残すか取り消すかを決める。
+    /// The commit of a manual internal D&D (`ILVN_DROP`) returns whether it was accepted to the
+    /// drag source's view as an LRESULT (1 / 0) (#2463). The view looks at this alone to decide
+    /// whether to keep or cancel the note of the preceding mark.
     ///
-    /// **落ちる条件**: 通知の腕が `handle_drop` の結果を捨てて固定値を返す（0 固定なら受理された
-    /// 手動 D&D のたびに控えが取り消され、1 固定なら何も運ばないドロップでも残る）。
+    /// **Fails when**: the notification arm discards the result of `handle_drop` and returns a
+    /// fixed value (with a fixed 0, the note is canceled on every accepted manual D&D; with a
+    /// fixed 1, it remains even for a drop that carries nothing).
     #[test]
     fn internal_drop_notification_returns_whether_it_was_accepted() {
         use crate::domain::file_system::{FileItem, FileType};
@@ -18473,8 +18585,8 @@ mod tests {
         use windows::Win32::Foundation::{LPARAM, LRESULT};
         use windows::Win32::UI::Controls::NMHDR;
 
-        /// ドラッグ元（ペイン 1）の一覧を、同期ルート 1 行をマークして `pending` を保留した
-        /// モックへ差し替え、その一覧から `ILVN_DROP` を送る。
+        /// Swaps the drag source's (pane 1) listing for a mock that marks one synced-folder root
+        /// row and holds `pending`, then sends `ILVN_DROP` from that listing.
         fn send_drop(state: &mut WindowState, pending: Option<PendingDrop>) -> Option<LRESULT> {
             let lv = MockListView::new();
             lv.model_items.lock().unwrap().push(FileItem::new(
@@ -18521,17 +18633,18 @@ mod tests {
             );
         }
 
-        // 確定情報の無い通知は何も投入しない。
+        // A notification without commit information posts nothing.
         let (mut state, _local, _dialogs) = synced_listing_state(&[SYNC_ROOT_A]);
         assert_eq!(send_drop(&mut state, None), Some(LRESULT(0)));
     }
 
-    /// リネーム確定は「改名後の名前」を対象ペインのタブへ積む（#1049）。完了後の再列挙で
-    /// カーソルをその行へ追従させるための唯一の手掛かりで、投入時点でしか分からない
-    /// （完了時の一覧はまだ旧名を表示している）。
+    /// Committing a rename pushes "the name after the rename" onto the target pane's tab
+    /// (#1049). It is the only clue for making the cursor follow that row on the re-enumeration
+    /// after completion, and it is known only at posting time (the listing at completion still
+    /// shows the old name).
     ///
-    /// 無変更・空白のみのリネームでは積まない（そもそもジョブを投入しないので、残すと後続の
-    /// 無関係な再列挙がそれを消費してしまう）。
+    /// Nothing is pushed for an unchanged or whitespace-only rename (no job is posted in the
+    /// first place, so leaving it would let a later unrelated re-enumeration consume it).
     #[test]
     fn inline_rename_commit_records_new_name_for_cursor_follow() {
         use crate::domain::file_system::{FileItem, FileType};
@@ -18539,16 +18652,16 @@ mod tests {
         use crate::tests::mocks::MockListView;
         use windows::Win32::Foundation::HWND;
 
-        // (確定した名前, 積まれる値, 説明)
+        // (committed name, pushed value, description)
         let cases: &[(&str, Option<&str>, &str)] = &[
-            ("renamed.txt", Some("renamed.txt"), "改名後の名前を持ち越す"),
+            ("renamed.txt", Some("renamed.txt"), "carry the new name"),
             (
                 "  spaced.txt  ",
                 Some("spaced.txt"),
-                "前後空白は落とした名前で持ち越す（実際に作られる名前と一致させる）",
+                "carry the name with surrounding spaces trimmed (matches the name actually created)",
             ),
-            ("old.txt", None, "無変更なら何も積まない"),
-            ("   ", None, "空白のみなら何も積まない"),
+            ("old.txt", None, "nothing is pushed when unchanged"),
+            ("   ", None, "nothing is pushed when whitespace only"),
         ];
 
         for (typed, expected, why) in cases {
@@ -18584,7 +18697,8 @@ mod tests {
         }
     }
 
-    /// 行が取れないとき（モデル未設定・範囲外）は従来のダイアログ経路へ落とす（#899）。
+    /// When the row cannot be obtained (model unset, out of range), it falls back to the
+    /// existing dialog route (#899).
     #[test]
     fn inline_rename_falls_back_when_row_is_unavailable() {
         use crate::tests::mocks::MockListView;
@@ -18592,12 +18706,12 @@ mod tests {
         assert_eq!(
             FileOperationController::start_inline_rename_at(&lv, 0, false),
             InlineRenameStart::Started,
-            "行が取れなくてもビューが開始できると答えたならそれに従う"
+            "if the view answers that it can start even without a row, follow it"
         );
     }
 
-    /// `TransferUndoInfo` を作る（#873 の完了申告テスト用）。`items` は実際に宛先ができた
-    /// トップレベル項目数ぶんだけ積む。
+    /// Builds a `TransferUndoInfo` (for the completion-report tests of #873). `items` holds only
+    /// as many entries as there are top-level items whose destination was actually created.
     fn transfer_undo(
         moved: usize,
         move_source_retained: bool,
@@ -18617,13 +18731,15 @@ mod tests {
                     )
                 })
                 .collect(),
-            // 部分スキップでは false になるが、判定はあくまで件数で行う（上書きでも false に
-            // なるため、clean を条件にすると通常の上書き貼り付けで申告できなくなる）。
+            // It becomes false on a partial skip, but the judgment is made by the count alone
+            // (it also becomes false on an overwrite, so making clean a condition would make
+            // reporting impossible for an ordinary overwriting paste).
             clean: moved > 0,
             overwrote: false,
             overwritten: Vec::new(),
             move_source_retained,
-            // 転送は「戻せない形で失う」操作ではない（#1757）。
+            // A transfer is not an operation that "loses something in a way that cannot be
+            // undone" (#1757).
             changed_any: false,
             deleted_paths: Vec::new(),
             deleted_src_fs: Vec::new(),
@@ -18642,21 +18758,24 @@ mod tests {
 
     #[test]
     fn paste_move_not_completed_on_partial_skip() {
-        // 競合スキップ・ディレクトリの部分コピーはジョブ結果 Ok のまま items に載らない。
-        // 移動されず残った項目があるのに完了申告してはいけない（#873 レビュー P1 再指摘）。
+        // A conflict skip or a partial copy of a directory stays in the job result Ok yet does
+        // not appear in items. A completion must not be reported when an item was left unmoved
+        // (#873 review P1, raised again).
         assert!(!paste_move_completed(3, Some(&transfer_undo(2, false))));
         assert!(!paste_move_completed(1, Some(&transfer_undo(0, false))));
     }
 
     #[test]
     fn paste_move_not_completed_when_source_retained() {
-        // 出所削除に失敗した中間状態は move が完了していない（#544 Phase 2）。
+        // An intermediate state where deleting the source failed means the move is not complete
+        // (#544 Phase 2).
         assert!(!paste_move_completed(2, Some(&transfer_undo(2, true))));
     }
 
     #[test]
     fn paste_move_not_completed_without_transfer_info() {
-        // 実績が分からないときは申告しない（取りこぼしは切り取り表示が残るだけで済む）。
+        // No completion is reported when the results are unknown (a miss only leaves the cut
+        // display in place).
         assert!(!paste_move_completed(1, None));
     }
 
@@ -18668,7 +18787,7 @@ mod tests {
 
     #[test]
     fn common_parent_none_when_parents_differ() {
-        // 複数親（外部 move の非可逆ケース, #588）。
+        // Multiple parents (the non-reversible case of an external move, #588).
         let paths = vec![PathBuf::from("C:\\a\\x.txt"), PathBuf::from("C:\\b\\y.txt")];
         assert_eq!(common_parent(&paths), None);
     }
@@ -18688,11 +18807,11 @@ mod tests {
             volume_of(std::path::Path::new("D:\\baz")),
             Some("D:".to_string())
         );
-        // 相対パスや UNC でないものはボリューム不明。
+        // A relative path or anything that is not UNC has an unknown volume.
         assert_eq!(volume_of(std::path::Path::new("foo\\bar")), None);
     }
 
-    /// `default_is_move` へ渡す source 列（テストの読みやすさ用）。
+    /// The source list passed to `default_is_move` (for readability of the tests).
     fn vols(paths: &[&str]) -> Vec<PathBuf> {
         paths.iter().map(PathBuf::from).collect()
     }
@@ -18707,21 +18826,21 @@ mod tests {
 
     #[test]
     fn default_is_move_same_volume_moves() {
-        // 同一 FS・同一ドライブ → 移動。
+        // Same FS, same drive -> move.
         assert!(is_move_default(true, &vols(&["C:\\a\\file.txt"]), "C:\\b"));
     }
 
     #[test]
     fn default_is_move_other_volume_copies() {
-        // 同一 FS でも別ドライブ → コピー。
+        // Same FS but a different drive -> copy.
         assert!(!is_move_default(true, &vols(&["C:\\a\\file.txt"]), "D:\\b"));
-        // 大文字小文字は無視する。
+        // Case is ignored.
         assert!(is_move_default(true, &vols(&["c:\\a\\file.txt"]), "C:\\b"));
     }
 
     #[test]
     fn default_is_move_cross_fs_copies() {
-        // 別 FS は常にコピー。
+        // A different FS is always a copy.
         assert!(!is_move_default(
             false,
             &vols(&["C:\\a\\file.txt"]),
@@ -18731,7 +18850,7 @@ mod tests {
 
     #[test]
     fn default_is_move_unknown_volume_moves_on_same_fs() {
-        // ボリューム不明（非ローカル等）は同一 FS なら移動。
+        // An unknown volume (non-local, etc.) is a move if it is the same FS.
         assert!(is_move_default(true, &vols(&[]), "gdrive://xyz"));
         assert!(is_move_default(
             true,
@@ -18740,14 +18859,16 @@ mod tests {
         ));
     }
 
-    /// 既定効果は**全ソース**のボリュームで決める（#1644 レビュー P2）。
+    /// The default effect is decided by the volumes of **all the sources** (#1644 review P2).
     ///
-    /// 横断集約一覧（`pinned://`）では `C:\…` と `D:\…` のピンを同時に選べ、どちらも共有
-    /// ローカル FS なので `same_fs` は真になる。先頭 1 件で決めていたときは、宛先が `C:\dest`
-    /// なら**並び順で結果が変わっていた**——C: が先頭ならバッチ全体が move ＝ **D: の項目まで
-    /// 出所が消える**。1 件でも別ボリュームがあれば copy へ倒す。
+    /// In a cross-FS aggregated listing (`pinned://`), pins of `C:\…` and `D:\…` can be selected
+    /// together, and both are on the shared local FS, so `same_fs` is true. When the decision was
+    /// made by the first item alone, with the destination `C:\dest` **the result changed with the
+    /// order** — if C: came first, the whole batch was a move, i.e. **the sources of the D:
+    /// items were deleted too**. If even one item is on a different volume, it falls to copy.
     ///
-    /// 並びを入れ替えた対で見るのが要点で、片方だけだと先頭を見る実装でも緑になる。
+    /// The point is to look at the pair with the order swapped; with only one of them, an
+    /// implementation that looks at the first item would also stay green.
     #[test]
     fn default_is_move_needs_every_source_on_the_dest_volume() {
         let dest = "C:\\dest";
@@ -18757,10 +18878,10 @@ mod tests {
         ] {
             assert!(
                 !is_move_default(true, &order, dest),
-                "別ボリュームが 1 件でも混ざれば copy: {order:?}"
+                "copy if even one item is on a different volume: {order:?}"
             );
         }
-        // 全件が宛先と同じボリュームなら従来どおり move。
+        // If all items are on the same volume as the destination, move as before.
         assert!(is_move_default(
             true,
             &vols(&["C:\\a\\one.txt", "C:\\b\\two.txt"]),
@@ -18768,10 +18889,10 @@ mod tests {
         ));
     }
 
-    // ─── タブへの直接ドロップ（#1730）─────────────────────────────────────
+    // ─── Direct drop onto a tab (#1730) ─────────────────────────────────────
 
-    /// ペイン 0 に「`C:\src\a.txt` を選択したアクティブタブ」を据え、背面タブを 1 枚足す。
-    /// 戻り値は背面タブの index。
+    /// Sets up pane 0 with "an active tab with `C:\src\a.txt` selected" and adds one background
+    /// tab. The return value is the index of the background tab.
     fn state_with_background_tab(
         background: &str,
         background_fs: std::sync::Arc<dyn crate::domain::FileSystem>,
@@ -18811,8 +18932,8 @@ mod tests {
         (state, index)
     }
 
-    /// [`state_with_background_tab`] の、背面タブが**アクティブタブと同じ FS インスタンス**を
-    /// 開いている版（同一 FS 側の対照）。
+    /// The version of [`state_with_background_tab`] in which the background tab has **the same FS
+    /// instance as the active tab** open (the same-FS control).
     fn state_with_background_tab_on_same_fs(background: &str) -> (WindowState, usize) {
         use crate::tests::mocks::MockFileSystem;
         let (mut state, index) =
@@ -18834,11 +18955,12 @@ mod tests {
         }
     }
 
-    /// 宛先は**そのタブが開いている場所**（#1730）。
+    /// The destination is **the location that tab has open** (#1730).
     ///
-    /// アクティブタブ（選択の親と同じ `C:\src`）と背面タブ（`C:\dst`）で結果が割れることで、
-    /// どちらのタブを読んだかが一意に決まる——アクティブタブを見ていれば `Redundant` で不可に
-    /// なり、背面タブを見ていれば移動できる。
+    /// Because the results split between the active tab (`C:\src`, the same as the selection's
+    /// parent) and the background tab (`C:\dst`), which tab was read is uniquely determined — if
+    /// the active tab were read it would be `Redundant` and not allowed, and if the background
+    /// tab were read the move would be possible.
     #[test]
     fn tab_drop_target_is_the_location_of_that_tab() {
         let (mut state, background) = state_with_background_tab_on_same_fs(r"C:\dst");
@@ -18851,18 +18973,19 @@ mod tests {
                 false
             ),
             Some(DropEffectKind::Move),
-            "背面タブが開いている `C:\\dst` へ移動できる"
+            "can move to `C:\\dst`, which the background tab has open"
         );
         assert_eq!(
             FileOperationController::drop_effect_at(&mut state, tab_target(0), false, false),
             None,
-            "アクティブタブは選択の親そのものなので Redundant＝不可（宛先がタブごとに違う証拠）"
+            "the active tab is the selection's parent, so Redundant = not allowed (per-tab destination)"
         );
     }
 
-    /// FS も**そのタブのもの**を使う（#1730）。背面タブだけ別 FS にすると、同一 FS 前提の
-    /// 既定（移動）ではなくクロス FS の既定（コピー）になる。`Pane::get_current_fs`（＝
-    /// アクティブタブの FS）で代用すると同一 FS と判定され、ここが `Move` に化ける。
+    /// The FS used is also **that tab's** (#1730). If only the background tab has a different
+    /// FS, the default is the cross-FS one (copy), not the same-FS one (move). If
+    /// `Pane::get_current_fs` (i.e. the active tab's FS) were substituted, it would be judged to
+    /// be the same FS and this would turn into `Move`.
     #[test]
     fn tab_drop_target_uses_the_filesystem_of_that_tab() {
         use crate::tests::mocks::MockFileSystem;
@@ -18879,16 +19002,17 @@ mod tests {
                 false
             ),
             Some(DropEffectKind::Copy),
-            "背面タブの FS が別インスタンスならクロス FS コピー"
+            "a cross-FS copy if the background tab's FS is a different instance"
         );
     }
 
-    /// 検索結果タブは宛先にできない（#1730）。
+    /// A search results tab cannot be a destination (#1730).
     ///
-    /// **`SearchFileSystem` は `as_writable()` を基底 FS へ委譲する**ので、`evaluate_drop` は
-    /// 「書き込み可」と答えてしまう。宛先パスは実体を持たない `search://…` なので、ここで
-    /// 弾かないと存在しない場所へ転送を投入する（一覧の余白ドロップを拒否しているのと同じ
-    /// 理由）。FS は書き込み可なもの（ローカル）を据えて、**門番では止まらない**ことを固定する。
+    /// **`SearchFileSystem` delegates `as_writable()` to the base FS**, so `evaluate_drop`
+    /// answers "writable". The destination path is `search://…`, which has no real entity, so
+    /// unless it is rejected here, a transfer is posted to a place that does not exist (the same
+    /// reason that a drop on the blank area of a listing is rejected). A writable FS (local) is
+    /// set up, pinning down that it is **not stopped by the gatekeeper**.
     #[test]
     fn search_result_tabs_are_not_drop_targets() {
         let (mut state, background) =
@@ -18902,7 +19026,7 @@ mod tests {
                 .get_current_fs()
                 .as_writable()
                 .is_some(),
-            "前提: 据えた FS は書き込み可（門番だけでは弾けない状況を作る）"
+            "precondition: the FS set up is writable (builds a case the gatekeeper alone cannot reject)"
         );
 
         assert_eq!(
@@ -18913,13 +19037,14 @@ mod tests {
                 false
             ),
             None,
-            "検索結果タブへは落とせない"
+            "cannot drop onto a search results tab"
         );
     }
 
-    /// 疑似ルートの合成リスティング（`drives://` 等）と読み取り専用の宛先は、**既存の門番へ
-    /// 委ねる**（#1730）。これらの FS は `as_writable()` を持たないので `evaluate_drop` が
-    /// `DestReadOnly` を返す＝タブ側に判定を書き足す必要がない、という前提そのものを固定する。
+    /// Synthetic listings of pseudo roots (`drives://` etc.) and read-only destinations are
+    /// **left to the existing gatekeeper** (#1730). These FSs have no `as_writable()`, so
+    /// `evaluate_drop` returns `DestReadOnly` — i.e. no check needs to be added on the tab side;
+    /// this premise itself is pinned down.
     #[test]
     fn pseudo_root_tabs_are_rejected_by_the_existing_gate() {
         use crate::infrastructure::section_root_filesystem::SectionRootFileSystem;
@@ -18932,7 +19057,7 @@ mod tests {
         ));
         assert!(
             drives.as_writable().is_none(),
-            "前提: 疑似ルートの FS は書き込み不可（これが成り立つから追加の門番が要らない）"
+            "precondition: a pseudo root's FS is not writable (this is why no extra gatekeeper)"
         );
 
         let (mut state, background) = state_with_background_tab("drives://", drives);
@@ -18944,12 +19069,13 @@ mod tests {
                 false
             ),
             None,
-            "疑似ルートのタブへは落とせない"
+            "cannot drop onto a pseudo root tab"
         );
     }
 
-    /// 存在しないタブ（帯とペインの食い違い）は宛先にならない。`panes[i].tabs[j]` を
-    /// 添字で引くので、ここを `Option` で受けないとタブを閉じた直後のドロップで panic する。
+    /// A tab that does not exist (a mismatch between the strip and the pane) is not a
+    /// destination. `panes[i].tabs[j]` is looked up by index, so unless this is received as an
+    /// `Option`, a drop right after a tab is closed panics.
     #[test]
     fn out_of_range_tab_is_not_a_drop_target() {
         use crate::tests::mocks::MockFileSystem;
@@ -18974,11 +19100,12 @@ mod tests {
         }
     }
 
-    // ===== フォルダーバーのボタンへのドロップ（#1431） =====
+    // ===== Drop onto a button of the folder bar (#1431) =====
 
-    /// 登録フォルダー `index` を宛先にしたドロップは、そのフォルダーへの転送として解決される
-    /// （可否カーソルが出る）。選択の親（`C:\src`）そのものを登録した行は冗長で不可になり、
-    /// どの行を読んだかが一意に決まる。
+    /// A drop whose destination is the bookmark `index` resolves to a transfer to that folder
+    /// (the allowed/not-allowed cursor appears). The row that registers the selection's parent
+    /// (`C:\src`) itself is redundant and not allowed, so which row was read is uniquely
+    /// determined.
     #[test]
     fn registered_folder_drop_resolves_to_transfer() {
         let (mut state, _) = state_with_background_tab_on_same_fs(r"C:\other");
@@ -18990,17 +19117,18 @@ mod tests {
         let to = |index| DropDestination::RegisteredFolder { index, generation };
         assert!(
             FileOperationController::drop_effect_at(&mut state, to(1), false, false).is_some(),
-            "登録フォルダー `C:\\dst` へは落とせる"
+            "can drop onto the bookmark `C:\\dst`"
         );
         assert_eq!(
             FileOperationController::drop_effect_at(&mut state, to(0), false, false),
             None,
-            "選択の親そのもの（`C:\\src`）は Redundant＝不可（宛先が行ごとに違う証拠）"
+            "the selection's parent itself (`C:\\src`) is Redundant = not allowed (per-row destination)"
         );
     }
 
-    /// ドラッグ中に一覧が変わった（世代の食い違い）・範囲外の行は宛先にならない。
-    /// 世代を見ないと、削除で詰まった同じ index が**別のフォルダー**を指したまま投入される。
+    /// A row for which the list changed during the drag (a generation mismatch) or that is out
+    /// of range is not a destination. Without looking at the generation, the same index shifted
+    /// by a deletion would be posted while pointing at **a different folder**.
     #[test]
     fn stale_registered_folder_drop_is_rejected() {
         let (mut state, _) = state_with_background_tab_on_same_fs(r"C:\other");
@@ -19019,7 +19147,7 @@ mod tests {
                 false
             ),
             None,
-            "範囲外"
+            "out of range"
         );
 
         manager.remove(r"C:\dst");
@@ -19034,13 +19162,13 @@ mod tests {
                 false
             ),
             None,
-            "世代が変わった後の index 0（今は `C:\\dst2`）へは落とさない"
+            "do not drop onto index 0 after the generation changed (now `C:\\dst2`)"
         );
     }
 
-    // ===== 移動・リネームへのタグ追従（#1319） =====
+    // ===== Tags following a move or rename (#1319) =====
 
-    /// タグを 1 つ定義して `key` へ付けた状態の `WindowState` を作る。
+    /// Builds a `WindowState` in which one tag is defined and attached to `key`.
     fn state_with_tagged(
         key: &str,
         existing: Vec<&str>,
@@ -19091,10 +19219,12 @@ mod tests {
         }
     }
 
-    /// 投入 → 完了 → `Z` の一巡で、タグが実体に付いていって戻ってくる。
+    /// Over one round of posting -> completion -> `Z`, the tag follows the entity and comes
+    /// back.
     ///
-    /// **投入側と完了側を通す**のが要点。純ロジック（`TagFollowPlan`）だけを検証すると、
-    /// 計画を登録し忘れても完了時に適用し忘れても緑のままになる。
+    /// The point is to **go through both the posting side and the completion side**. If only the
+    /// pure logic (`TagFollowPlan`) were verified, it would stay green even if the plan were
+    /// never registered or never applied at completion.
     #[test]
     fn a_move_carries_its_tag_and_undo_brings_it_back() {
         use crate::domain::tag::TagStore;
@@ -19102,12 +19232,13 @@ mod tests {
 
         let src_key = VirtualPath::from_string(r"C:\src\a.txt").to_canonical_url();
         let dest_key = VirtualPath::from_string(r"D:\dst\a.txt").to_canonical_url();
-        // `Z` は逆操作の対象が実在することを確かめてから投入する（#561）。
+        // `Z` posts only after confirming that the target of the reverse operation exists (#561).
         let (mut state, store, tag) = state_with_tagged(&src_key, vec![r"D:\dst\a.txt"]);
         let _rx = attach_listing_job_manager(&mut state);
         let src_fs = state.services.file_system.clone();
-        // 宛先は別インスタンス＝FS 跨ぎの move。同一 FS の move が可逆になる条件は
-        // ごみ箱能力（`build_transfer_record`）で、モックはそれを持たない。
+        // The destination is a different instance, i.e. a cross-FS move. The condition for a
+        // same-FS move to be reversible is the Recycle Bin capability (`build_transfer_record`),
+        // which the mock does not have.
         let dest_fs: std::sync::Arc<dyn crate::domain::FileSystem> =
             std::sync::Arc::new(crate::tests::mocks::MockFileSystem::new(vec![
                 r"D:\dst\a.txt",
@@ -19136,7 +19267,7 @@ mod tests {
             tag_keys,
             PasteFollowUp::default(),
         )
-        .expect("ジョブが採番される");
+        .expect("a job id should be assigned");
 
         UndoController::handle_completion(
             &mut state,
@@ -19145,15 +19276,21 @@ mod tests {
             true,
             Some(crate::application::job_manager::TransferUndoInfo {
                 links: Default::default(),
-                // 出所 FS（#2073）。`tag_keys` の表を組んだのと同じ FS でなければ突き合わない。
+                // The source FS (#2073). It does not match unless it is the same FS that built
+                // the `tag_keys` table.
                 item_src_fs: vec![crate::application::job_manager::SourceFs(src_fs.clone())],
                 ..transfer_outcome(r"C:\src\a.txt", r"D:\dst\a.txt")
             }),
         );
-        assert!(store.tags_for(&src_key).is_empty(), "出所からは外れる");
-        assert_eq!(store.tags_for(&dest_key).len(), 1, "宛先へ付く");
+        assert!(store.tags_for(&src_key).is_empty(), "it leaves the source");
+        assert_eq!(
+            store.tags_for(&dest_key).len(),
+            1,
+            "it attaches to the destination"
+        );
 
-        // `Z`。逆操作ジョブの完了で、記録した実績が逆向きに当たる。
+        // `Z`. When the reverse-operation job completes, the recorded results apply in the
+        // opposite direction.
         UndoController::perform_undo(&mut state, HWND(std::ptr::null_mut()));
         let undo_job = *state
             .ui
@@ -19161,7 +19298,7 @@ mod tests {
             .pending
             .keys()
             .next()
-            .expect("逆操作ジョブが投入される");
+            .expect("the reverse-operation job should be posted");
         UndoController::handle_completion(
             &mut state,
             undo_job,
@@ -19172,16 +19309,19 @@ mod tests {
         assert_eq!(
             store.tags_for(&src_key).first().map(|t| &t.id),
             Some(&tag),
-            "Undo で出所へ戻る"
+            "Undo returns it to the source"
         );
         assert!(store.tags_for(&dest_key).is_empty());
     }
 
-    /// コピーの Undo が一部の宛先だけをごみ箱へ送れたとき、写したタグは**送れた宛先の分だけ**
-    /// 消え、残った宛先のタグは残る（#2495）。残りは Undo に残り、次の `Z` で取り消せる。
+    /// When the Undo of a copy could send only some of the destinations to the Recycle Bin, the
+    /// copied tags disappear **only for the destinations that could be sent**, and the tags of
+    /// the remaining destinations stay (#2495). The rest remains in Undo and can be undone with
+    /// the next `Z`.
     ///
-    /// 前向きのタグ追従が返す項目ごとの区切りから通す。区切りを手で渡す単体テストでは、
-    /// 前向きの区切りが記録に載らない退行（タグが全部残る側へ寄る）が見えない。
+    /// This goes through starting from the per-item breakdown that the forward tag following
+    /// returns. A unit test that passes the breakdown by hand cannot see a regression where the
+    /// forward breakdown is not put in the record (which leans toward all the tags remaining).
     #[test]
     fn a_partially_trashed_copy_undo_forgets_only_the_copied_tags_it_trashed() {
         use crate::application::job_manager::{SourceFs, TransferUndoInfo, file_op};
@@ -19196,8 +19336,9 @@ mod tests {
         let key = |p: &str| VirtualPath::from_string(p).to_canonical_url();
         let (src_a, src_b) = (r"C:\src\a.txt", r"C:\src\b.txt");
         let (dst_a, dst_b) = (r"C:\dst\a.txt", r"C:\dst\b.txt");
-        // コピーの Undo はごみ箱能力のある同一 FS が要る（`build_transfer_record`）。`Z` の投入前
-        // チェック（#561）が通るよう、宛先を実在させておく。
+        // The Undo of a copy needs a same FS with the Recycle Bin capability
+        // (`build_transfer_record`). Make the destinations exist so that the pre-post check of
+        // `Z` (#561) passes.
         let mut state = create_test_state_with_fs(std::sync::Arc::new(
             MockFileSystem::new(vec![src_a, src_b, dst_a, dst_b]).shell_actionable(),
         ));
@@ -19233,7 +19374,7 @@ mod tests {
             tag_keys,
             PasteFollowUp::default(),
         )
-        .expect("ジョブが採番される");
+        .expect("a job id should be assigned");
         let pair = |from: &str, to: &str| (PathBuf::from(from), PathBuf::from(to));
         UndoController::handle_completion(
             &mut state,
@@ -19247,7 +19388,10 @@ mod tests {
             }),
         );
         let has_tag = |p: &str| !store.tags_for(&key(p)).is_empty();
-        assert!(has_tag(dst_a) && has_tag(dst_b), "宛先へ写る");
+        assert!(
+            has_tag(dst_a) && has_tag(dst_b),
+            "it is copied to the destinations"
+        );
 
         let only_pending_job = |state: &WindowState| {
             assert_eq!(state.ui.undo.pending.len(), 1);
@@ -19259,7 +19403,7 @@ mod tests {
             ..transfer_outcome("", "")
         };
 
-        // `Z`: a だけごみ箱へ送れ、b は使用中で残る。
+        // `Z`: only a can be sent to the Recycle Bin, and b stays because it is in use.
         UndoController::perform_undo(&mut state, window);
         let undo = only_pending_job(&state);
         UndoController::handle_completion(
@@ -19269,13 +19413,31 @@ mod tests {
             false,
             Some(trashed(&[dst_a])),
         );
-        assert!(!has_tag(dst_a), "送れた宛先の写しは消える");
-        assert!(has_tag(dst_b), "残った宛先の写しは残る");
-        assert!(has_tag(src_a) && has_tag(src_b), "出所のタグは触らない");
-        assert_eq!(state.ui.undo.undo_stack.len(), 1, "残った分は Undo に残る");
-        assert_eq!(state.ui.undo.redo_stack.len(), 1, "送れた分は Redo へ");
+        assert!(
+            !has_tag(dst_a),
+            "the mapping of the destination that was sent disappears"
+        );
+        assert!(
+            has_tag(dst_b),
+            "the mapping of the remaining destination stays"
+        );
+        assert!(
+            has_tag(src_a) && has_tag(src_b),
+            "the source tags are not touched"
+        );
+        assert_eq!(
+            state.ui.undo.undo_stack.len(),
+            1,
+            "the remainder stays in Undo"
+        );
+        assert_eq!(
+            state.ui.undo.redo_stack.len(),
+            1,
+            "the part that was sent goes to Redo"
+        );
 
-        // 次の `Z` は残った b だけを対象にし（送り済みの a で記録ごと破棄されない）、写しを消す。
+        // The next `Z` targets only the remaining b (the whole record is not discarded because of
+        // the already-sent a) and removes the mapping.
         UndoController::perform_undo(&mut state, window);
         let undo = only_pending_job(&state);
         UndoController::handle_completion(
@@ -19290,11 +19452,13 @@ mod tests {
         assert_eq!(state.ui.undo.redo_stack.len(), 2);
     }
 
-    /// コピーの Redo が一部の項目だけ作り直して失敗したら、作り直せた宛先にだけタグがまた写り、
-    /// その分が Undo に載る（#2513）。残りは Redo に残る。全体を Redo に戻すと、作り直した宛先は
-    /// どの記録にも載らず `Z` で取り消せない。
+    /// If the Redo of a copy re-creates only some of the items and then fails, tags are copied
+    /// again only to the destinations that could be re-created, and that part goes onto Undo
+    /// (#2513). The rest stays in Redo. If the whole thing were put back in Redo, the destinations
+    /// that were re-created would be in no record and could not be undone with `Z`.
     ///
-    /// 前向きのタグ追従が返す項目ごとの区切りから通す（#2495 の通しテストと同じ理由）。
+    /// This goes through starting from the per-item breakdown that the forward tag following
+    /// returns (the same reason as the end-to-end test of #2495).
     #[test]
     fn a_partially_redone_copy_reapplies_only_the_copied_tags_it_redid() {
         use crate::application::job_manager::{SourceFs, TransferUndoInfo, file_op};
@@ -19309,7 +19473,8 @@ mod tests {
         let key = |p: &str| VirtualPath::from_string(p).to_canonical_url();
         let (src_a, src_b) = (r"C:\src\a.txt", r"C:\src\b.txt");
         let (dst_a, dst_b) = (r"C:\dst\a.txt", r"C:\dst\b.txt");
-        // 投入前チェック（#561）は存在だけを見るので、出所と宛先を実在させておく。
+        // The pre-post check (#561) looks only at existence, so make the sources and destinations
+        // exist.
         let mut state = create_test_state_with_fs(std::sync::Arc::new(
             MockFileSystem::new(vec![src_a, src_b, dst_a, dst_b]).shell_actionable(),
         ));
@@ -19345,7 +19510,7 @@ mod tests {
             tag_keys,
             PasteFollowUp::default(),
         )
-        .expect("ジョブが採番される");
+        .expect("a job id should be assigned");
         let pair = |from: &str, to: &str| (PathBuf::from(from), PathBuf::from(to));
         let copied = |pairs: Vec<(PathBuf, PathBuf)>| TransferUndoInfo {
             item_src_fs: pairs.iter().map(|_| SourceFs(fs.clone())).collect(),
@@ -19360,14 +19525,17 @@ mod tests {
             Some(copied(vec![pair(src_a, dst_a), pair(src_b, dst_b)])),
         );
         let has_tag = |p: &str| !store.tags_for(&key(p)).is_empty();
-        assert!(has_tag(dst_a) && has_tag(dst_b), "宛先へ写る");
+        assert!(
+            has_tag(dst_a) && has_tag(dst_b),
+            "it is copied to the destinations"
+        );
 
         let only_pending_job = |state: &WindowState| {
             assert_eq!(state.ui.undo.pending.len(), 1);
             *state.ui.undo.pending.keys().next().unwrap()
         };
 
-        // `Z`: 両方の宛先をごみ箱へ送る。
+        // `Z`: send both destinations to the Recycle Bin.
         UndoController::perform_undo(&mut state, window);
         let undo = only_pending_job(&state);
         UndoController::handle_completion(
@@ -19381,10 +19549,10 @@ mod tests {
                 ..transfer_outcome("", "")
             }),
         );
-        assert!(!has_tag(dst_a) && !has_tag(dst_b), "写しは消える");
+        assert!(!has_tag(dst_a) && !has_tag(dst_b), "the mappings disappear");
         assert_eq!(state.ui.undo.redo_stack.len(), 1);
 
-        // `Y`: a だけ作り直せ、b は失敗する。
+        // `Y`: only a can be re-created, and b fails.
         UndoController::perform_redo(&mut state, window);
         let redo = only_pending_job(&state);
         UndoController::handle_completion(
@@ -19394,12 +19562,23 @@ mod tests {
             false,
             Some(copied(vec![pair(src_a, dst_a)])),
         );
-        assert!(has_tag(dst_a), "作り直せた宛先へ写る");
-        assert!(!has_tag(dst_b), "作れなかった宛先へは写らない");
-        assert_eq!(state.ui.undo.undo_stack.len(), 1, "作り直せた分は Undo へ");
-        assert_eq!(state.ui.undo.redo_stack.len(), 1, "残りは Redo に残る");
+        assert!(
+            has_tag(dst_a),
+            "it is copied to the destination that could be re-created"
+        );
+        assert!(
+            !has_tag(dst_b),
+            "it is not copied to the destination that could not be created"
+        );
+        assert_eq!(
+            state.ui.undo.undo_stack.len(),
+            1,
+            "the re-created part goes to Undo"
+        );
+        assert_eq!(state.ui.undo.redo_stack.len(), 1, "the rest stays in Redo");
 
-        // 次の `Z` は作り直した a だけを取り消す（記録が Redo に居残ると届かない）。
+        // The next `Z` undoes only the re-created a (it would not reach it if the record stayed
+        // in Redo).
         UndoController::perform_undo(&mut state, window);
         let undo = only_pending_job(&state);
         UndoController::handle_completion(
@@ -19418,7 +19597,8 @@ mod tests {
         assert_eq!(state.ui.undo.redo_stack.len(), 2);
     }
 
-    /// 転送の追従は**実績**で確定する。投入した項目でも実績に現れなければ触らない。
+    /// The following of a transfer is settled by the **results**. Even an item that was posted
+    /// is not touched if it does not appear in the results.
     #[test]
     fn a_move_that_reports_no_outcome_leaves_the_tag_alone() {
         use crate::domain::tag::TagStore;
@@ -19452,7 +19632,7 @@ mod tests {
             tag_keys,
             PasteFollowUp::default(),
         )
-        .expect("ジョブが採番される");
+        .expect("a job id should be assigned");
 
         UndoController::handle_completion(
             &mut state,
@@ -19461,16 +19641,21 @@ mod tests {
             false,
             None,
         );
-        assert_eq!(store.tags_for(&src_key).len(), 1, "出所のタグはそのまま");
+        assert_eq!(
+            store.tags_for(&src_key).len(),
+            1,
+            "the source tag is left as is"
+        );
         assert!(
             store
                 .tags_for(&VirtualPath::from_string(r"D:\dst\a.txt").to_canonical_url())
                 .is_empty(),
-            "作られていない宛先へタグを移さない"
+            "do not move the tag to a destination that was not created"
         );
     }
 
-    /// ごみ箱送りでは付与を落とさない（復元でタグが残っているべき）。恒久削除では落とす。
+    /// Sending to the Recycle Bin does not drop the assignment (the tag should still be there
+    /// after a restore). Permanent deletion drops it.
     #[test]
     fn only_the_permanent_delete_forgets_the_tag() {
         use crate::domain::tag::TagStore;
@@ -19507,7 +19692,7 @@ mod tests {
                 .keys()
                 .next()
                 .or_else(|| state.ui.undo.pending.keys().next())
-                .expect("ジョブが採番される");
+                .expect("a job id should be assigned");
             UndoController::handle_completion(
                 &mut state,
                 job,
@@ -19524,14 +19709,16 @@ mod tests {
         }
     }
 
-    // ===== 出所キーは境界形へ落とす前のロケーションから組む（#2069） =====
+    // ===== The source key is built from the location before it is lowered to the boundary form
+    // (#2069) =====
 
-    /// タグストアを「使っている」状態にする。[`state_with_tagged`] と同じ手順
-    /// （`TagManager::new()` → `create` → `assign` → `TagState::new`）を、
-    /// 別の仕立てで既に組んだ `state` へ後付けする。
+    /// Puts the tag store into the "in use" state. It adds, after the fact, the same steps as
+    /// [`state_with_tagged`] (`TagManager::new()` → `create` → `assign` → `TagState::new`) to a
+    /// `state` that was already built in a different setup.
     ///
-    /// `transfer_tag_keys` / `selection_transfer_sources_with_tag_keys` はストアが空だと
-    /// 導出コストを掛けずに空の表を返す契約なので、鍵の値に関係なく 1 件は付与しておく。
+    /// `transfer_tag_keys` / `selection_transfer_sources_with_tag_keys` are contracted to return
+    /// an empty table without paying the derivation cost when the store is empty, so one
+    /// assignment is made regardless of the key's value.
     fn stand_up_tag_store(
         state: &mut WindowState,
         assigned_key: &str,
@@ -19547,14 +19734,16 @@ mod tests {
         store
     }
 
-    /// 転送 / 削除の出所キー（`selection_transfer_sources_with_tag_keys` の 2 つめ）は、
-    /// **FS 境界形へ落とす前のロケーション**から組む（#2069）。
+    /// The source key of a transfer / deletion (the second element of
+    /// `selection_transfer_sources_with_tag_keys`) is built from **the location before it is
+    /// lowered to the FS boundary form** (#2069).
     ///
-    /// 境界パス（`abc123`）から `identity_key_of` を引く旧実装は、ツリーの Google Drive
-    /// ノードでも横断集約一覧の行でも `file:///abc123` という誰も指さないキーへ潰れる
-    /// ——ローカルの通常一覧では境界形＝正規形なので、この食い違いは検出できない
-    /// （PR#2068 レビュー P2 / `tree_controller.rs::drop_keys_come_from_the_location_not_the_boundary_path`
-    /// と同じ構図）。
+    /// The old implementation that looked up `identity_key_of` from the boundary path (`abc123`)
+    /// collapses to the key `file:///abc123`, which nobody points at, for both a Google Drive
+    /// node of the tree and a row of the cross-FS aggregated listing — on an ordinary local
+    /// listing the boundary form = the canonical form, so this discrepancy cannot be detected
+    /// (the same structure as PR#2068 review P2 /
+    /// `tree_controller.rs::drop_keys_come_from_the_location_not_the_boundary_path`).
     #[test]
     fn transfer_keys_come_from_the_location_not_the_boundary_path() {
         use crate::domain::file_system::{FileItem, FileType};
@@ -19566,13 +19755,13 @@ mod tests {
         let expected_key = VirtualPath::from_string("gdrive://abc123").to_canonical_url();
         assert!(
             !expected_key.starts_with("file://"),
-            "前提: 境界パス abc123 から identity_key_of を引く旧実装は file:///abc123 になる"
+            "precondition: the old implementation looking up identity_key_of from abc123 gets file:///abc123"
         );
 
-        // (説明, 状態の組み立て)
+        // (description, how the state is built)
         type Build = fn() -> WindowState;
         let cases: &[(&str, Build)] = &[
-            ("ツリーの Google Drive ノード", || {
+            ("Google Drive node of the tree", || {
                 let local = Arc::new(MockFileSystem::new(vec![]));
                 let mut state = cross_fs_source_state_with(
                     local,
@@ -19601,7 +19790,7 @@ mod tests {
                 state.ui.layout_state.last_focused_pane = FocusedPane::TreeView;
                 state
             }),
-            ("tag://t1 一覧の Google Drive の行", || {
+            ("Google Drive row of the tag://t1 listing", || {
                 let local = Arc::new(MockFileSystem::new(vec![]));
                 let mut state = cross_fs_source_state_with(
                     local,
@@ -19623,7 +19812,7 @@ mod tests {
                     &mut state,
                     TransferPlacement::Flat,
                 )
-                .unwrap_or_else(|e| panic!("{why}: 転送元にできる: {e:?}"));
+                .unwrap_or_else(|e| panic!("{why}: can be a source: {e:?}"));
             assert_eq!(sources.len(), 1, "{why}");
             assert_eq!(sources[0].path, PathBuf::from("abc123"), "{why}");
             assert_eq!(
@@ -19634,8 +19823,9 @@ mod tests {
         }
     }
 
-    /// 横断集約一覧（`tag://{id}`）の Google Drive の行を移動すると、フラット ID の
-    /// 正規形キーで出所から外れ、宛先の正規形キーへ付く（#2069）。
+    /// Moving a Google Drive row of the cross-FS aggregated listing (`tag://{id}`) detaches the
+    /// tag from the source by the canonical key of the flat ID and attaches it to the
+    /// destination's canonical key (#2069).
     #[test]
     fn a_move_from_a_cross_fs_listing_carries_the_flat_id_key() {
         use crate::domain::tag::TagStore;
@@ -19664,7 +19854,7 @@ mod tests {
         );
         assert!(
             dialogs.error_calls.lock().unwrap().is_empty(),
-            "門番に弾かれず投入されること"
+            "should be posted without being rejected by the gatekeeper"
         );
 
         let job = *state
@@ -19673,7 +19863,7 @@ mod tests {
             .tag_follow
             .keys()
             .next()
-            .expect("キー表が空でなければ計画が登録される");
+            .expect("a plan should be registered when the key table is not empty");
         UndoController::handle_completion(
             &mut state,
             job,
@@ -19682,7 +19872,8 @@ mod tests {
             Some(crate::application::job_manager::TransferUndoInfo {
                 links: Default::default(),
                 items: vec![(PathBuf::from("abc123"), PathBuf::from(r"C:\報告書"))],
-                // 出所 FS（#2073）。`transfer_tag_keys` が組んだ表も同じ `gd` を鍵にしている。
+                // The source FS (#2073). The table that `transfer_tag_keys` built is also keyed by
+                // the same `gd`.
                 item_src_fs: vec![crate::application::job_manager::SourceFs(gd.clone())],
                 ..transfer_outcome("abc123", r"C:\報告書")
             }),
@@ -19690,19 +19881,19 @@ mod tests {
 
         assert!(
             store.tags_for(&gd_key).is_empty(),
-            "出所（フラット ID の正規形）からは外れる"
+            "it leaves the source (the canonical form of the flat ID)"
         );
         assert_eq!(
             store
                 .tags_for(&VirtualPath::from_string(r"C:\報告書").to_canonical_url())
                 .len(),
             1,
-            "宛先へ付く"
+            "it attaches to the destination"
         );
     }
 
-    /// 横断集約一覧（`tag://{id}`）の Google Drive の行を恒久削除すると、フラット ID の
-    /// 正規形キーで付与を忘れる（#2069）。
+    /// Permanently deleting a Google Drive row of the cross-FS aggregated listing
+    /// (`tag://{id}`) forgets the assignment by the canonical key of the flat ID (#2069).
     #[test]
     fn a_permanent_delete_from_a_cross_fs_listing_forgets_the_flat_id_key() {
         use crate::domain::tag::TagStore;
@@ -19734,7 +19925,7 @@ mod tests {
             .tag_follow
             .keys()
             .next()
-            .expect("キー表が空でなければ Forget 計画が登録される");
+            .expect("a Forget plan should be registered when the key table is not empty");
         UndoController::handle_completion(
             &mut state,
             job,
@@ -19749,14 +19940,16 @@ mod tests {
 
         assert!(
             store.tags_for(&gd_key).is_empty(),
-            "フラット ID の正規形から忘れる"
+            "it is forgotten from the canonical form of the flat ID"
         );
     }
 
-    /// 横断集約一覧で**別の接続先の同じ境界パス**（`sftp://host-a/home/a.txt` と
-    /// `sftp://host-b/home/a.txt` はどちらも `/home/a.txt`）を同時に移動しても、それぞれの
-    /// タグがそれぞれの宛先へ付く（#2073）。片方だけを残す・両方落とす・パスだけで引く実装
-    /// では、宛先の一方にタグが付かない・両方に付く・逆に付くのいずれかで崩れる。
+    /// Even when **the same boundary path on different connection targets**
+    /// (`sftp://host-a/home/a.txt` and `sftp://host-b/home/a.txt` are both `/home/a.txt`) are
+    /// moved at the same time in a cross-FS aggregated listing, each tag attaches to its own
+    /// destination (#2073). An implementation that keeps only one, drops both, or looks up by
+    /// path alone breaks in one of these ways: one destination gets no tag, both get it, or they
+    /// get it crosswise.
     #[test]
     fn a_move_of_two_hosts_with_the_same_boundary_path_follows_each_tag() {
         use crate::application::tag_manager::TagManager;
@@ -19774,7 +19967,8 @@ mod tests {
             None,
         );
 
-        // 別インスタンスの SFTP FS を別ホストへ据える（同じ境界パスでも区別できることの前提）。
+        // Set a separate-instance SFTP FS on each host (the premise that the same boundary path
+        // can still be told apart).
         let fs_a: Arc<dyn crate::domain::FileSystem> = Arc::new(MockFileSystem::new(vec![]));
         let fs_b: Arc<dyn crate::domain::FileSystem> = Arc::new(MockFileSystem::new(vec![]));
         state.ui.pane_manager.panes[1]
@@ -19802,7 +19996,7 @@ mod tests {
         );
         assert!(
             dialogs.error_calls.lock().unwrap().is_empty(),
-            "門番に弾かれず投入されること"
+            "should be posted without being rejected by the gatekeeper"
         );
 
         let job = *state
@@ -19811,15 +20005,15 @@ mod tests {
             .tag_follow
             .keys()
             .next()
-            .expect("キー表が空でなければ計画が登録される");
-        // 順を入れ替えた検証のために、消費される前に計画を控えておく。
+            .expect("a plan should be registered when the key table is not empty");
+        // Note the plan before it is consumed, for the verification with the order swapped.
         let plan = state
             .ui
             .undo
             .tag_follow
             .get(&job)
             .cloned()
-            .expect("直前に確認した計画");
+            .expect("the plan just checked");
 
         UndoController::handle_completion(
             &mut state,
@@ -19847,7 +20041,7 @@ mod tests {
                 .map(|t| t.id)
                 .collect::<Vec<_>>(),
             vec![tag_a.clone()],
-            "host-a の宛先には host-a のタグだけ付く"
+            "the host-a destination gets only the host-a tag"
         );
         assert_eq!(
             store
@@ -19856,13 +20050,20 @@ mod tests {
                 .map(|t| t.id)
                 .collect::<Vec<_>>(),
             vec![tag_b.clone()],
-            "host-b の宛先には host-b のタグだけ付く"
+            "the host-b destination gets only the host-b tag"
         );
-        assert!(store.tags_for(&key_a).is_empty(), "host-a の出所は空になる");
-        assert!(store.tags_for(&key_b).is_empty(), "host-b の出所は空になる");
+        assert!(
+            store.tags_for(&key_a).is_empty(),
+            "the host-a source becomes empty"
+        );
+        assert!(
+            store.tags_for(&key_b).is_empty(),
+            "the host-b source becomes empty"
+        );
 
-        // 出所 FS の順を入れ替えても、表が FS で引けていれば A/B が入れ替わって付く
-        // （表がパスだけで引いていれば、この入れ替えでは何も変わらないはず）。
+        // Even if the order of the source FSs is swapped, A/B attach swapped as long as the
+        // table is looked up by FS (if the table were looked up by path alone, this swap should
+        // change nothing).
         let store2 = Arc::new(TagManager::new());
         let tag_a2 = store2.create("tag-a", TagColor::Red).id;
         let tag_b2 = store2.create("tag-b", TagColor::Blue).id;
@@ -19892,7 +20093,7 @@ mod tests {
                 .map(|t| t.id)
                 .collect::<Vec<_>>(),
             vec![tag_b2.clone()],
-            "FS の順を入れ替えると宛先の付き方も入れ替わる（表が FS で引けている証拠）"
+            "swapping the FS order swaps how the destinations get tags (proof the table is by FS)"
         );
         assert_eq!(
             store2
@@ -19901,13 +20102,14 @@ mod tests {
                 .map(|t| t.id)
                 .collect::<Vec<_>>(),
             vec![tag_a2.clone()],
-            "入れ替え後は逆側の宛先へ付く"
+            "after the swap it attaches to the opposite destination"
         );
     }
 
-    /// 横断集約一覧で**別の接続先の同じ境界パス**を同時に恒久削除し、部分失敗（host-b だけ
-    /// 消えた）なら host-b の付与だけを忘れる（#2073）。パスだけで引く実装では、host-a の
-    /// 付与まで巻き添えで消えるか、host-b が残ってしまう。
+    /// When **the same boundary path on different connection targets** is permanently deleted
+    /// at the same time in a cross-FS aggregated listing and fails partially (only host-b was
+    /// deleted), only the assignment of host-b is forgotten (#2073). An implementation that looks
+    /// up by path alone either wipes out the host-a assignment as collateral or leaves host-b.
     #[test]
     fn a_permanent_delete_of_two_hosts_with_the_same_boundary_path_forgets_only_what_was_deleted() {
         use crate::application::tag_manager::TagManager;
@@ -19955,9 +20157,9 @@ mod tests {
             .tag_follow
             .keys()
             .next()
-            .expect("キー表が空でなければ Forget 計画が登録される");
+            .expect("a Forget plan should be registered when the key table is not empty");
 
-        // host-b だけ消え、host-a は失敗した（部分失敗）。
+        // Only host-b was deleted, and host-a failed (a partial failure).
         UndoController::handle_completion(
             &mut state,
             job,
@@ -19971,7 +20173,10 @@ mod tests {
             }),
         );
 
-        assert!(store.tags_for(&key_b).is_empty(), "host-b だけ忘れる");
+        assert!(
+            store.tags_for(&key_b).is_empty(),
+            "only host-b is forgotten"
+        );
         assert_eq!(
             store
                 .tags_for(&key_a)
@@ -19979,13 +20184,14 @@ mod tests {
                 .map(|t| t.id)
                 .collect::<Vec<_>>(),
             vec![tag_a.clone()],
-            "host-a の付与は残る"
+            "the host-a assignment stays"
         );
     }
 
-    /// [`TagController::transfer_tag_keys`] は横断集約一覧の行・ツリーのノードのどちらでも
-    /// 出所の**スキームを保ったまま**キーを組む（#2069）。境界形（`/home/alice/a.txt`）から
-    /// 導き直すと、ローカルとして解釈され `file:///…` へ流れる。
+    /// [`TagController::transfer_tag_keys`] builds the key **keeping the scheme** of the source,
+    /// for both a row of the cross-FS aggregated listing and a node of the tree (#2069). If it
+    /// were derived again from the boundary form (`/home/alice/a.txt`), it would be interpreted
+    /// as local and flow into `file:///…`.
     #[test]
     fn transfer_tag_keys_keep_the_scheme_of_a_cross_fs_row() {
         use crate::domain::file_system::{FileItem, FileType};
@@ -19993,8 +20199,9 @@ mod tests {
         use crate::tests::mocks::{MockFileSystem, MockTreeView};
         use std::sync::Arc;
 
-        // 横断集約一覧の SFTP の行。境界パス（`/home/alice/a.txt`）は無視し、行の値
-        // （境界形へ落とす前）から正規 URL を組む。
+        // An SFTP row of the cross-FS aggregated listing. The boundary path
+        // (`/home/alice/a.txt`) is ignored, and the canonical URL is built from the row's value
+        // (before it is lowered to the boundary form).
         {
             let sftp_row = "sftp://host/home/alice/a.txt";
             let local = Arc::new(MockFileSystem::new(vec![]));
@@ -20019,12 +20226,12 @@ mod tests {
             assert_eq!(
                 table.get(fs.as_ref(), Path::new("/home/alice/a.txt")),
                 Some(&expected_key),
-                "一覧の SFTP 行"
+                "SFTP row of the listing"
             );
         }
 
-        // ツリーの SFTP ノード。渡した境界パス（`/home/alice`）は無視され、選択ノードの
-        // `VirtualPath` から導く。
+        // An SFTP node of the tree. The boundary path passed in (`/home/alice`) is ignored, and
+        // the key is derived from the selected node's `VirtualPath`.
         {
             let sftp_node = "sftp://host/home/alice";
             let local = Arc::new(MockFileSystem::new(vec![]));
@@ -20052,7 +20259,7 @@ mod tests {
             let expected_key = crate::application::navigator::location_identity_key(
                 &VirtualPath::from_string(sftp_node),
             )
-            .expect("SFTP のロケーションはキーを導ける");
+            .expect("an SFTP location can derive a key");
             assert!(!expected_key.starts_with("file://"));
 
             let fs: Arc<dyn crate::domain::FileSystem> = Arc::new(MockFileSystem::new(vec![]));
@@ -20066,13 +20273,15 @@ mod tests {
             assert_eq!(
                 table.get(fs.as_ref(), Path::new("/home/alice")),
                 Some(&expected_key),
-                "ツリーの SFTP ノード"
+                "SFTP node of the tree"
             );
         }
     }
 
-    /// 横断集約一覧で**別の接続先の同じ境界パス**を同時に選んでも、鍵が `(出所 FS, 境界パス)`
-    /// の対になったので、どちらも表に残り、それぞれ自分の FS で引ける（#2073）。
+    /// Even when **the same boundary path on different connection targets** is selected at the
+    /// same time in a cross-FS aggregated listing, the key is now the pair
+    /// `(source FS, boundary path)`, so both stay in the table and can be looked up with their
+    /// own FS (#2073).
     #[test]
     fn transfer_tag_keys_keep_both_keys_when_boundary_paths_collide_across_filesystems() {
         use crate::tests::mocks::MockFileSystem;
@@ -20090,7 +20299,8 @@ mod tests {
         );
         stand_up_tag_store(&mut state, "unused");
 
-        // 別インスタンスの FS（同じ境界パスでも区別できることの前提）。
+        // FSs of separate instances (the premise that the same boundary path can still be told
+        // apart).
         let fs_a: Arc<dyn crate::domain::FileSystem> = Arc::new(MockFileSystem::new(vec![]));
         let fs_b: Arc<dyn crate::domain::FileSystem> = Arc::new(MockFileSystem::new(vec![]));
 
@@ -20113,7 +20323,8 @@ mod tests {
                 &fs_a,
                 PathBuf::from("/home/b.txt"),
             ),
-            // 同じ項目が 2 度並んでも問題ない（同じ FS・同じキーへ上書きするだけ）。
+            // The same item appearing twice is fine (it just overwrites the same key for the same
+            // FS).
             (
                 Path::new(other),
                 "pin2",
@@ -20125,23 +20336,23 @@ mod tests {
         assert_eq!(
             table.get(fs_a.as_ref(), Path::new("/home/a.txt")),
             Some(&VirtualPath::from_string(host_a).to_canonical_url()),
-            "host-a の境界パスは host-a の FS で引ける"
+            "the host-a boundary path can be looked up with the host-a FS"
         );
         assert_eq!(
             table.get(fs_b.as_ref(), Path::new("/home/a.txt")),
             Some(&VirtualPath::from_string(host_b).to_canonical_url()),
-            "host-b の同じ境界パスは host-b の FS で引ける"
+            "the same boundary path of host-b can be looked up with the host-b FS"
         );
         assert_eq!(
             table.get(fs_a.as_ref(), Path::new("/home/b.txt")),
             Some(&VirtualPath::from_string(other).to_canonical_url()),
-            "衝突しない項目も引ける"
+            "an item that does not collide can be looked up too"
         );
         assert_eq!(table.len(), 3);
     }
 
-    /// タグを使っていない（ストアが無い／定義はあっても付与が無い）ときは、導出コストを
-    /// 掛けずに空の表を返す（#2069）。
+    /// When tags are not in use (there is no store, or there are definitions but no assignments),
+    /// an empty table is returned without paying the derivation cost (#2069).
     #[test]
     fn transfer_tag_keys_are_empty_without_tags() {
         use crate::application::tag_manager::TagManager;
@@ -20160,7 +20371,7 @@ mod tests {
             )]
         };
 
-        // ストアが配線されていない（既定）。
+        // The store is not wired (the default).
         {
             let local = Arc::new(MockFileSystem::new(vec![]));
             let state = cross_fs_source_state_with(
@@ -20169,14 +20380,17 @@ mod tests {
                 &[sftp_row],
                 None,
             );
-            assert!(state.ui.tags.store().is_none(), "前提: 既定はストア無し");
+            assert!(
+                state.ui.tags.store().is_none(),
+                "precondition: no store by default"
+            );
             assert!(
                 TagController::transfer_tag_keys(&state, entries()).is_empty(),
-                "ストア無し"
+                "no store"
             );
         }
 
-        // ストアはあるがタグの定義も付与も無い。
+        // There is a store, but no tag definitions or assignments.
         {
             let local = Arc::new(MockFileSystem::new(vec![]));
             let mut state = cross_fs_source_state_with(
@@ -20188,17 +20402,19 @@ mod tests {
             state.ui.tags = TagState::new(Arc::new(TagManager::new()));
             assert!(
                 TagController::transfer_tag_keys(&state, entries()).is_empty(),
-                "タグ定義 0"
+                "zero tag definitions"
             );
         }
     }
 
-    /// 登録フォルダーへの転送を投入した直後の Undo 文脈（`ForwardTransfer`）と、タグ追従の
-    /// 出所キー表を取り出す（#2079 の観測点）。
+    /// Extracts the Undo context (`ForwardTransfer`) right after a transfer to a bookmark was
+    /// posted, together with the source key table of the tag following (the observation point of
+    /// #2079).
     ///
-    /// `src_fs` は項目列が単一 FS なら `Some(その FS)`——「ペインのカレント FS でなく対象由来の
-    /// FS が載ったか」はここで読む。キー表は `(出所 FS, 境界パス)` が鍵なので、投入された項目
-    /// 列の FS とパス形が両方正しいときだけ引ける。
+    /// `src_fs` is `Some(that FS)` when the item list is on a single FS — "whether the FS derived
+    /// from the target was carried rather than the pane's current FS" is read here. The key
+    /// table is keyed by `(source FS, boundary path)`, so it can be looked up only when both the
+    /// FS and the path form of the posted item list are correct.
     fn registered_folder_transfer_outcome(
         state: &WindowState,
     ) -> (
@@ -20212,9 +20428,9 @@ mod tests {
             .pending
             .iter()
             .next()
-            .expect("転送ジョブが投入され Undo 文脈が登録されること");
+            .expect("a transfer job should be posted and an Undo context registered");
         let JobHistoryContext::ForwardTransfer(pt) = ctx else {
-            panic!("転送は ForwardTransfer 文脈で登録されるべき");
+            panic!("a transfer should be registered with a ForwardTransfer context");
         };
         let plan = state
             .ui
@@ -20222,30 +20438,32 @@ mod tests {
             .tag_follow
             .get(job)
             .cloned()
-            .expect("タグを付けた項目を運ぶので追従の計画が登録される");
+            .expect("a tag-following plan is registered because a tagged item is carried");
         let crate::application::tag_follow::TagFollowPlan::Transfer {
             sources, dest_fs, ..
         } = plan
         else {
-            panic!("転送の追従計画は Transfer");
+            panic!("the tag-following plan of a transfer is Transfer");
         };
-        // 計画の宛先 FS はジョブへ渡す宛先 FS そのもの（#2755）。ここが `None` や別の FS だと、
-        // MEGA 内の移動のタグ追従だけが黙って止まる（追従側のテストは計画を直に組むので見えない）。
-        let dest_fs = dest_fs.expect("投入した転送の追従計画は宛先 FS を持つ（#2755）");
+        // The plan's destination FS is the very destination FS handed to the job (#2755). If it
+        // is `None` or a different FS, only the tag following of a move within MEGA silently
+        // stops (the tests on the following side build the plan directly, so they cannot see it).
+        let dest_fs = dest_fs.expect("a posted transfer's plan has a destination FS (#2755)");
         assert!(
             is_same_filesystem(dest_fs.0.as_ref(), pt.dest_fs.as_ref()),
-            "追従計画の宛先 FS は Undo 文脈（＝ジョブ）の宛先 FS と同じインスタンス"
+            "the plan's destination FS is the same instance as the Undo context's (= the job's)"
         );
         (pt.src_fs.clone(), sources)
     }
 
-    /// 登録フォルダーへの転送は、ツリーにフォーカスがあるとき**ノードの FS** で投入する
-    /// （#2079）。
+    /// A transfer to a bookmark is posted with **the node's FS** when the tree has focus
+    /// (#2079).
     ///
-    /// アクティブペインはローカル `C:\` のまま、ツリーで Google Drive のノードを選んで実行する。
-    /// 以前は FS を無条件にペインのカレントで取っていたので、`src_fs` にローカル FS が載り、
-    /// 裸の ID `abc123` がローカル FS へ相対パスとして渡っていた（#1545 の事故形）。タグ追従の
-    /// 表も同じ `active_fs` を鍵にしていたので、正しい FS で引くと空になる。
+    /// With the active pane staying on local `C:\`, it runs after selecting a Google Drive node
+    /// in the tree. Previously the FS was taken unconditionally from the pane's current one, so
+    /// the local FS was carried in `src_fs`, and the bare ID `abc123` was passed to the local FS
+    /// as a relative path (the accident form of #1545). The tag-following table was also keyed
+    /// by the same `active_fs`, so looking it up with the correct FS gives an empty result.
     #[test]
     fn a_registered_folder_transfer_from_the_tree_uses_the_node_fs() {
         use crate::domain::file_system::{FileItem, FileType};
@@ -20282,7 +20500,7 @@ mod tests {
         let gd_key = crate::application::navigator::location_identity_key(
             &VirtualPath::from_string(gd_node),
         )
-        .expect("Google Drive のノードはキーを導ける");
+        .expect("a Google Drive node can derive a key");
         stand_up_tag_store(&mut state, &gd_key);
         state
             .services
@@ -20303,33 +20521,34 @@ mod tests {
         });
         assert!(
             dialogs.error_calls.lock().unwrap().is_empty(),
-            "門番に弾かれず投入されること"
+            "should be posted without being rejected by the gatekeeper"
         );
 
         let (src_fs, tag_keys) = registered_folder_transfer_outcome(&state);
-        let src_fs = src_fs.expect("単一 FS の項目列なので出所 FS は 1 つに定まる");
+        let src_fs = src_fs.expect("a single-FS item list settles on one source FS");
         assert!(
             Arc::ptr_eq(&src_fs, &gd),
-            "ツリーフォーカス時の出所 FS はノード由来（Google Drive）。ペインのカレントを使うと\
-             裸の ID をローカル FS へ投げる（#1545 / #2079）"
+            "the source FS with tree focus comes from the node (Google Drive). Using the pane's \
+             current one would throw the bare ID at the local FS (#1545 / #2079)"
         );
         assert!(
             !is_same_filesystem(src_fs.as_ref(), local.as_ref()),
-            "ペインのローカル FS ではない"
+            "it is not the pane's local FS"
         );
         assert_eq!(
             tag_keys.get(gd.as_ref(), Path::new("abc123")),
             Some(&gd_key),
-            "タグ追従の表は投入する項目列と同じ (出所 FS, 境界パス) を鍵に組む（#2073）"
+            "the tag table is keyed by the posted items' (source FS, boundary path) (#2073)"
         );
     }
 
-    /// 登録フォルダーへの転送は、横断集約一覧（`tag://{id}`）の行を**行ごとの実 FS**と
-    /// **境界形パス**で投入する（#2079）。
+    /// A transfer to a bookmark posts the rows of a cross-FS aggregated listing (`tag://{id}`)
+    /// with **each row's real FS** and its **boundary-form path** (#2079).
     ///
-    /// SFTP の行 `sftp://host-a/home/a.txt` は接続先の FS と `/home/a.txt` で投入されるべき。
-    /// 以前はペインのカレント FS（読み取り専用のセクション疑似 FS）と行の値そのままの
-    /// `sftp://…` で投入していたので、正しい FS と境界パスで表を引くと空になる。
+    /// The SFTP row `sftp://host-a/home/a.txt` should be posted with the connection target's FS
+    /// and `/home/a.txt`. Previously it was posted with the pane's current FS (a read-only
+    /// section pseudo file system) and the row's value as is, `sftp://…`, so looking the table up
+    /// with the correct FS and boundary path gives an empty result.
     #[test]
     fn a_registered_folder_transfer_from_a_tag_listing_resolves_the_fs_per_row() {
         use crate::presentation::windows::window_state::pane_test_support::attach_listing_job_manager;
@@ -20371,31 +20590,32 @@ mod tests {
         });
         assert!(
             dialogs.error_calls.lock().unwrap().is_empty(),
-            "門番に弾かれず投入されること"
+            "should be posted without being rejected by the gatekeeper"
         );
 
         let (src_fs, tag_keys) = registered_folder_transfer_outcome(&state);
-        let src_fs = src_fs.expect("1 行だけなので出所 FS は 1 つに定まる");
+        let src_fs = src_fs.expect("with a single row, the source FS settles on one");
         assert!(
             Arc::ptr_eq(&src_fs, &fs_a),
-            "横断集約一覧の行は行ごとに解決した実 FS（SFTP）で投入する"
+            "a row of the cross-FS aggregated listing is posted with its resolved real FS (SFTP)"
         );
         assert!(
             !is_same_filesystem(src_fs.as_ref(), section_fs.as_ref()),
-            "ペインのカレント（セクション疑似 FS）ではない"
+            "it is not the pane's current one (the section pseudo file system)"
         );
         assert_eq!(
             tag_keys.get(fs_a.as_ref(), Path::new("/home/a.txt")),
             Some(&key_a),
-            "パスは境界形（`/home/a.txt`）で、表の鍵もそれに揃う"
+            "the path is in boundary form (`/home/a.txt`), and the table key matches it"
         );
     }
 }
 
-/// 選択サブフォルダーへの貼り付けの**宛先解決**（#1501）。
+/// The **destination resolution** of pasting into the selected subfolder (#1501).
 ///
-/// 転送そのものは素の貼り付けと同じ実装を通るので、このコマンド固有の正しさは
-/// 「どのロケーションとどの FS を宛先に選ぶか」に尽きる。
+/// The transfer itself goes through the same implementation as a plain paste, so the
+/// correctness specific to this command comes down to "which location and which FS are chosen as
+/// the destination".
 #[cfg(test)]
 mod paste_into_folder_tests {
     use super::*;
@@ -20406,7 +20626,8 @@ mod paste_into_folder_tests {
     use crate::tests::mocks::{MockFileSystem, MockListView};
     use std::sync::Arc;
 
-    /// ペイン 0 の一覧に `items` を据え、`focused` 行にカーソルを、`checked` 行にマークを置く。
+    /// Sets `items` as pane 0's listing, with the cursor on the `focused` row and marks on the
+    /// `checked` rows.
     fn show_rows_with(
         state: &mut WindowState,
         items: Vec<FileItem>,
@@ -20422,7 +20643,7 @@ mod paste_into_folder_tests {
         state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
     }
 
-    /// マーク無しで `focused` 行にだけカーソルを置く（もっとも普通の状態）。
+    /// Puts the cursor on the `focused` row only, with no marks (the most ordinary state).
     fn show_rows(state: &mut WindowState, items: Vec<FileItem>, focused: i32) {
         show_rows_with(state, items, Some(focused), Vec::new());
     }
@@ -20445,7 +20666,8 @@ mod paste_into_folder_tests {
             .set_current_path_for_test(VirtualPath::from_physical(PathBuf::from(path)));
     }
 
-    /// 普通のフォルダーを開いているときは、カレントの下の選択行が宛先になる。
+    /// When an ordinary folder is open, the selected row under the current folder is the
+    /// destination.
     #[test]
     fn the_destination_is_the_selected_row_under_the_current_folder() {
         let mut state = create_test_state();
@@ -20453,46 +20675,50 @@ mod paste_into_folder_tests {
         show_rows(&mut state, vec![dir_row("sub", "C:\\work\\sub")], 0);
 
         let dest = FileOperationController::selected_folder_paste_dest(&mut state)
-            .expect("1 件のフォルダーを選んでいれば解決できる");
+            .expect("it resolves when one folder is selected");
 
         assert_eq!(
             dest.dest,
             VirtualPath::from_physical(PathBuf::from("C:\\work\\sub")),
-            "選択フォルダー自身が宛先になるべき（カレントではない）"
+            "the selected folder itself should be the destination (not the current folder)"
         );
         assert_eq!(
             dest.dest.fs_boundary_path(),
             PathBuf::from("C:\\work\\sub"),
-            "転送へ渡る境界形も選択フォルダーを指すべき"
+            "the boundary form handed to the transfer should also point at the selected folder"
         );
     }
 
-    /// フラット ID のクラウド（Google Drive）では、宛先は**行の ID** から組む（#774 / #1501）。
+    /// On a flat-ID cloud (Google Drive), the destination is built from **the row's ID**
+    /// (#774 / #1501).
     ///
-    /// `current.join(&item.name)` だと表示名を ID の位置へ積むため、API は 404 を返す。
-    /// 導出を `child_location_of` から外した瞬間にここが赤くなる。
+    /// With `current.join(&item.name)`, the display name would be put in the ID's position, so
+    /// the API returns 404. The moment the derivation is taken out of `child_location_of`, this
+    /// turns red.
     #[test]
     fn the_destination_of_a_flat_id_cloud_row_is_built_from_its_id() {
         let mut state = create_test_state();
         let fs = Arc::new(MockFileSystem::new(vec![]));
         show_gdrive_folder(&mut state, &[("root-id", "マイドライブ")], fs);
-        // 行のパスは表示名ではなく不透明 ID（一覧が載せる形）。
+        // The row's path is an opaque ID, not the display name (the form the listing carries).
         show_rows(&mut state, vec![dir_row("報告書", "gdrive://child-id")], 0);
 
         let dest = FileOperationController::selected_folder_paste_dest(&mut state)
-            .expect("クラウドのフォルダー行でも解決できる");
+            .expect("a cloud folder row resolves too");
 
         assert_eq!(
             dest.dest,
             gd_path(&[("root-id", "マイドライブ"), ("child-id", "報告書")]),
-            "行の ID で子を組むべき（表示名を連結してはいけない）"
+            "the child should be built from the row's ID (do not concatenate the display name)"
         );
     }
 
-    /// 検索結果のヒット行がフォルダーなら、**基点から復元した実体**が宛先になる（#1774 / #1501）。
+    /// If a search-result hit row is a folder, **the real entity restored from the origin** is
+    /// the destination (#1774 / #1501).
     ///
-    /// 行が持つのは基底 FS の境界パスであって正規 URL ではない。カレント（`search://`）は
-    /// 実体を持たないが、宛先は実体なので貼り付けは成立する。
+    /// What the row holds is the base FS's boundary path, not a canonical URL. The current
+    /// location (`search://`) has no real entity, but the destination is a real entity, so the
+    /// paste works.
     #[test]
     fn a_search_hit_folder_resolves_to_the_real_location_under_the_base() {
         use crate::domain::virtual_path::SearchQuery;
@@ -20509,30 +20735,31 @@ mod paste_into_folder_tests {
         show_rows(&mut state, vec![dir_row("sub", "C:\\work\\deep\\sub")], 0);
 
         let dest = FileOperationController::selected_folder_paste_dest(&mut state)
-            .expect("検索結果のフォルダー行でも解決できる");
+            .expect("a search-result folder row resolves too");
 
         assert_eq!(
             dest.dest,
             VirtualPath::from_physical(PathBuf::from("C:\\work\\deep\\sub")),
-            "ヒット行が指す実体（基点の配下）が宛先になるべき"
+            "the real entity the hit row points at (under the origin) should be the destination"
         );
         assert!(
             !dest.dest.is_synthetic_view(),
-            "宛先が合成ビューのままだと `submit_clipboard_paste` が最後の砦で弾く"
+            "if the destination stayed a synthetic view, `submit_clipboard_paste` would reject it as the last line of defense"
         );
     }
 
-    /// ツリーにフォーカスがあるときは解決しない（#1501）。
+    /// Nothing resolves while the tree has focus (#1501).
     ///
-    /// そのときの利用者の対象はツリーのノードで、一覧の選択で実行すると別の場所へ貼る。
-    /// `Pane::get_selected_file_items` はフォーカスの所在を見ないため、ここで外さないと
-    /// 「ツリーを操作しているのに一覧のカーソル行へ貼る」になる。
+    /// The user's target at that point is a node of the tree, and running it with the listing's
+    /// selection would paste into a different place. `Pane::get_selected_file_items` does not
+    /// look at where the focus is, so unless it is excluded here, it becomes "pasting into the
+    /// listing's cursor row while operating the tree".
     #[test]
     fn nothing_resolves_while_the_tree_has_focus() {
         let mut state = create_test_state();
         show_local_folder(&mut state, "C:\\work");
         show_rows(&mut state, vec![dir_row("sub", "C:\\work\\sub")], 0);
-        // 対照: 一覧にフォーカスがあれば解決できる状態であること。
+        // Control: it must be a state that resolves if the listing has focus.
         assert!(FileOperationController::selected_folder_paste_dest(&mut state).is_ok());
 
         state.ui.layout_state.last_focused_pane = FocusedPane::TreeView;
@@ -20540,15 +20767,16 @@ mod paste_into_folder_tests {
         assert_eq!(
             FileOperationController::selected_folder_paste_dest(&mut state).err(),
             Some(PasteDestRefusal::NoSingleFolder),
-            "ツリー操作中に一覧の選択を宛先にしてはならない"
+            "the listing's selection must not be the destination while the tree is being operated"
         );
     }
 
-    /// セクション見出し（`drives://` 等）のように**子のロケーションを組めない**場所では、
-    /// 選ばれた行がフォルダーでも解決しない（#1501）。
+    /// In a place where **child locations cannot be built**, such as a section heading
+    /// (`drives://` etc.), it does not resolve even if the selected row is a folder (#1501).
     ///
-    /// 理由が `NoSingleFolder` と分かれていること自体を見る——同じにすると、フォルダーを
-    /// 選んでいるのに「フォルダーを選べ」と言う誤った理由の警告になる（#1274 の型）。
+    /// What is checked is that the reason is separated from `NoSingleFolder` — if they were the
+    /// same, the user would get a warning with a wrong reason, "select a folder", even though a
+    /// folder is selected (the pattern of #1274).
     #[test]
     fn a_listing_without_derivable_children_refuses_for_a_different_reason() {
         let mut state = create_test_state();
@@ -20561,11 +20789,11 @@ mod paste_into_folder_tests {
         assert_eq!(
             FileOperationController::selected_folder_paste_dest(&mut state).err(),
             Some(PasteDestRefusal::Unresolvable),
-            "選び直しても通らない場所は `NoSingleFolder` と区別されるべき"
+            "a place that does not work even after reselecting should be distinguished from `NoSingleFolder`"
         );
     }
 
-    /// 対象が 1 件のフォルダーに定まらなければ解決しない（#1501）。
+    /// It does not resolve unless the target settles on exactly one folder (#1501).
     #[test]
     fn nothing_resolves_without_exactly_one_selected_folder() {
         let rows = vec![
@@ -20581,9 +20809,9 @@ mod paste_into_folder_tests {
             ),
         ];
         for (why, focused, checked) in [
-            ("カーソルがファイル行", Some(2), vec![]),
-            ("フォルダーを 2 件チェック", Some(0), vec![0, 1]),
-            ("カーソルも選択も無い", None, vec![]),
+            ("cursor on a file row", Some(2), vec![]),
+            ("two folders checked", Some(0), vec![0, 1]),
+            ("no cursor and no selection", None, vec![]),
         ] {
             let mut state = create_test_state();
             show_local_folder(&mut state, "C:\\work");
@@ -20592,18 +20820,20 @@ mod paste_into_folder_tests {
             assert_eq!(
                 FileOperationController::selected_folder_paste_dest(&mut state).err(),
                 Some(PasteDestRefusal::NoSingleFolder),
-                "{why}: 選び直せば通る形の拒否になるべき"
+                "{why}: should be a refusal of the kind that works after reselecting"
             );
         }
     }
 }
 
-/// パステキストのコピー（#863）が**選択行から材料を落としていない**ことの検証（#1873）。
+/// Verification that copying path text (#863) **does not drop material from the selected rows**
+/// (#1873).
 ///
-/// 純粋ロジック側（`path_text`）は同名モジュールのテストが持つ。ここが見るのはその手前——
-/// 一覧の `FileItem` から `SelectedEntry` を作る射影で、`FileItem` が運んできた種別を落としても
-/// **コンパイルは通り、既存のテストも全部緑のまま**になる層。実際 #1859 ではここが `is_dir` の
-/// 2 値しか渡しておらず、症状は「貼り付けた URL が Box 内の 404」だった。
+/// The pure-logic side (`path_text`) is covered by the tests of the same-named module. What is
+/// checked here is the step before it — the projection that builds `SelectedEntry` from the
+/// listing's `FileItem`, a layer where dropping the kind that `FileItem` carried **still
+/// compiles, and all the existing tests stay green**. In fact, in #1859 this passed only the two
+/// values of `is_dir`, and the symptom was "the pasted URL is a 404 inside Box".
 #[cfg(test)]
 mod copy_path_text_tests {
     use super::*;
@@ -20612,7 +20842,7 @@ mod copy_path_text_tests {
     use crate::presentation::windows::window_state::pane_test_support::create_test_state;
     use crate::tests::mocks::MockListView;
 
-    /// ペイン 0 の一覧に `items` を据え、全行にマークを置く。
+    /// Sets `items` as pane 0's listing and puts a mark on every row.
     fn show_marked_rows(state: &mut WindowState, items: Vec<FileItem>) {
         let lv = MockListView::new();
         *lv.item_count.lock().unwrap() = items.len() as i32;
@@ -20633,12 +20863,13 @@ mod copy_path_text_tests {
         )
     }
 
-    /// Box のブックマーク（`web_link`）は `/web_link/{id}`。実測 2026-08-26（#1859）:
-    /// `/file/{web_link の id}` は Box 内の 404 で、`/web_link/{id}` は Box 側が参照先へ
-    /// リダイレクトする。
+    /// A Box bookmark (`web_link`) is `/web_link/{id}`. Measured on 2026-08-26 (#1859):
+    /// `/file/{id of the web_link}` is a 404 inside Box, while `/web_link/{id}` is redirected by
+    /// Box to the referenced target.
     ///
-    /// 同じ一覧に通常のファイルとフォルダーを混ぜてあるのは、**3 つの経路が 1 回の選択の中で
-    /// 別々に決まる**ことを見るため（種別を一律に扱う実装では必ずどれかが外れる）。
+    /// Ordinary files and folders are mixed into the same listing in order to check that **the
+    /// three routes are decided separately within a single selection** (an implementation that
+    /// treats the kinds uniformly is bound to get one of them wrong).
     #[test]
     fn box_bookmark_row_copies_the_web_link_url() {
         let mut state = create_test_state();
@@ -20653,7 +20884,7 @@ mod copy_path_text_tests {
         );
 
         let entries = FileOperationController::selected_path_entries(&state);
-        assert_eq!(entries.len(), 3, "マークした 3 行が対象になるべき");
+        assert_eq!(entries.len(), 3, "the 3 marked rows should be the target");
         assert_eq!(
             build_text(&entries, PathTextKind::Full, &PathFormatter::native())
                 .unwrap()
@@ -20664,10 +20895,11 @@ mod copy_path_text_tests {
         );
     }
 
-    /// ペイン 0 のツリーに `path` のノードを 1 つ据えて選択する。
+    /// Sets one node for `path` in pane 0's tree and selects it.
     ///
-    /// ノードの表示テキストと `item_map` の `VirtualPath` を別々に渡すのは実物と同じ形
-    /// ——`gdrive://{id}` のようにパスと表示名が一致しない FS があるため。
+    /// The node's display text and the `VirtualPath` of `item_map` are passed separately, the
+    /// same shape as the real thing — because some FSs, like `gdrive://{id}`, have a path that
+    /// does not match the display name.
     fn select_tree_node(state: &mut WindowState, path: &str, name: &str) {
         use crate::presentation::components::specs::TreeViewOperation;
         use crate::tests::mocks::MockTreeView;
@@ -20688,36 +20920,42 @@ mod copy_path_text_tests {
         state.ui.layout_state.last_focused_pane = FocusedPane::TreeView;
     }
 
-    /// ツリーのノードは常にフォルダーで、細分種別を持ち得ない。
+    /// A tree node is always a folder and cannot carry a subkind.
     ///
-    /// **実際にノードを選ばせる**——選択を空のままにすると「対象が 0 件だから何も言えない」
-    /// で通ってしまい、ツリー側に誤った種別を書く実装でも緑になる（#1274 と同じ罠）。
+    /// **Select a node for real** — if the selection were left empty, the test would pass on
+    /// "there are 0 targets, so there is nothing to say", and an implementation that writes a
+    /// wrong kind on the tree side would stay green (the same trap as #1274).
     #[test]
     fn a_tree_node_carries_no_subkind() {
         let mut state = create_test_state();
         select_tree_node(&mut state, "box://394572347602", "Folder1");
 
         let entries = FileOperationController::selected_path_entries(&state);
-        assert_eq!(entries.len(), 1, "ツリーの選択ノードが対象になるべき");
+        assert_eq!(
+            entries.len(),
+            1,
+            "the selected tree node should be the target"
+        );
         assert_eq!(entries[0].subkind, None);
         assert!(entries[0].is_dir);
     }
 
-    /// ツリーで選んだノードのパステキストは、**ノードの `VirtualPath` がそのまま決める**
-    /// （#1880）。
+    /// The path text of a node selected in the tree is **decided directly by the node's
+    /// `VirtualPath`** (#1880).
     ///
-    /// 以前はロッシー形（`to_path_buf()`）を `VirtualPath::from_string` で復元していたため、
-    /// 往復しない FS——フラット ID の Google Drive / Box——だけが裸の ID に潰れていた。
-    /// **実測 2026-08-27（実アプリ・ツリーへ `SetFocus` して `IDM_COPY_PATH`）**:
-    /// Box の `Folder1` が `394572347602`、Google Drive のルートが `root`。同じ項目を一覧の
-    /// 行からコピーすると URL になるので、壊れていたのはツリー経路だけ。
+    /// Previously the lossy form (`to_path_buf()`) was restored with `VirtualPath::from_string`,
+    /// so only FSs that do not round-trip — Google Drive / Box with flat IDs — collapsed to a bare
+    /// ID. **Measured on 2026-08-27 (real app, `SetFocus` on the tree and `IDM_COPY_PATH`)**:
+    /// Box's `Folder1` gives `394572347602`, and the Google Drive root gives `root`. Copying the
+    /// same item from a listing row gives a URL, so only the tree route was broken.
     ///
-    /// ローカルと疑似ルートを混ぜてあるのは、**往復をやめたことで壊れやすい側**を同じ表で
-    /// 押さえるため。疑似ルート（`drives://` 等）は `is_navigation_pseudo_path` が
-    /// `VirtualPath::Physical` に対して見るので、渡す形が変われば真っ先に外れる。
+    /// Local and pseudo roots are mixed in so that **the side that is easy to break by dropping
+    /// the round trip** is covered by the same table. A pseudo root (`drives://` etc.) is looked
+    /// at by `is_navigation_pseudo_path` against `VirtualPath::Physical`, so it is the first to
+    /// go wrong if the form passed in changes.
     #[test]
     fn tree_node_path_text_uses_the_node_virtual_path() {
-        // (ノードの VirtualPath, 表示名, Full の期待, Parent の期待)
+        // (the node's VirtualPath, display name, expected Full, expected Parent)
         let cases: &[(&str, &str, Option<&str>, Option<&str>)] = &[
             (
                 "box://0:Box/394572347602:Folder1",
@@ -20729,7 +20967,7 @@ mod copy_path_text_tests {
                 "gdrive://root:Google%20Drive/abc123:Docs",
                 "Docs",
                 Some("https://drive.google.com/open?id=abc123"),
-                // ルートは ID を持たないマイドライブなので固定 URL（`google_drive_web_url`）。
+                // The root is My Drive, which has no ID, so a fixed URL (`google_drive_web_url`).
                 Some("https://drive.google.com/drive/my-drive"),
             ),
             (
@@ -20739,7 +20977,7 @@ mod copy_path_text_tests {
                 Some("sftp://user@host:22/upload"),
             ),
             ("C:\\dir\\sub", "sub", Some("C:\\dir\\sub"), Some("C:\\dir")),
-            // セクション見出しはパスではないので、どちらの種別でも行を作らない。
+            // A section heading is not a path, so no line is produced for either kind.
             ("drives://", "ドライブ", None, None),
         ];
 
@@ -20750,24 +20988,24 @@ mod copy_path_text_tests {
             assert_eq!(
                 entries.len(),
                 1,
-                "{path}: ツリーの選択ノードが対象になるべき"
+                "{path}: the selected tree node should be the target"
             );
 
             assert_eq!(
                 build_text(&entries, PathTextKind::Full, &PathFormatter::native()).map(|c| c.text),
                 full.map(str::to_string),
-                "{path}: フルパスのコピー"
+                "{path}: copying the full path"
             );
             assert_eq!(
                 build_text(&entries, PathTextKind::Parent, &PathFormatter::native())
                     .map(|c| c.text),
                 parent.map(str::to_string),
-                "{path}: 親フォルダーのパスのコピー"
+                "{path}: copying the parent folder's path"
             );
             assert_eq!(
                 build_text(&entries, PathTextKind::Name, &PathFormatter::native()).map(|c| c.text),
                 Some((*name).to_string()),
-                "{path}: 名前のコピーはノードの表示テキスト"
+                "{path}: copying the name gives the node's display text"
             );
         }
     }
@@ -20775,13 +21013,14 @@ mod copy_path_text_tests {
 
 #[cfg(test)]
 mod dest_input_tests {
-    //! 宛先ダイアログの入力のエイリアス展開（#2706）。`expand_dest_input` の規則だけを見る。
+    //! Alias expansion of the destination dialog's input (#2706). It checks only the rules of
+    //! `expand_dest_input`.
     use super::FileOperationController;
     use crate::application::location_alias::{AliasSources, BuiltinFolder, Volume};
     use crate::domain::config::RegisteredFolder;
     use crate::domain::error::AppError;
 
-    /// `proj` → `C:\p`、ホームは `home` が真のときだけ解ける。
+    /// `proj` → `C:\p`; home resolves only when `home` is true.
     struct Sources {
         home: bool,
     }
@@ -20804,7 +21043,7 @@ mod dest_input_tests {
         FileOperationController::expand_dest_input(raw, &Sources { home })
     }
 
-    /// エイリアスは前後の空白を落として展開する。
+    /// An alias is expanded after trimming the surrounding whitespace.
     #[test]
     fn aliases_expand_after_trimming() {
         assert_eq!(dest("/proj", true).unwrap(), r"C:\p");
@@ -20812,8 +21051,9 @@ mod dest_input_tests {
         assert_eq!(dest("~\\Documents", true).unwrap(), r"C:\Users\u\Documents");
     }
 
-    /// エイリアスでない入力は**空白ごとそのまま**（宛先の欄は前後を落とさない契約, #1894）。
-    /// UNC 風・`\` 始まりのルート相対・`~user` もエイリアスの形ではないので素通り。
+    /// Input that is not an alias is returned **as is, whitespace included** (the destination
+    /// field is contracted not to trim, #1894). UNC-like input, root-relative input starting
+    /// with `\`, and `~user` are not alias forms either, so they pass through.
     #[test]
     fn non_alias_input_is_returned_verbatim() {
         for raw in [" C:\\a b ", "//srv/share", "\\proj", "~user", "C:\\x", "/"] {
@@ -20821,7 +21061,8 @@ mod dest_input_tests {
         }
     }
 
-    /// 一致しないエイリアスの形は、ルート相対・cwd 相対へ落とさずに止める。
+    /// An alias form that does not match is stopped rather than falling to a root-relative or
+    /// cwd-relative path.
     #[test]
     fn unmatched_alias_forms_are_errors() {
         for (raw, name) in [("/nosuch", "nosuch"), (" /nosuch\\x", "nosuch")] {
@@ -20834,7 +21075,8 @@ mod dest_input_tests {
             dest("~", false),
             Err(AppError::LocationAliasNotFound(n)) if n == "~"
         ));
-        // ボリュームラベルは展開側の固有のエラーのまま。`/$` 単独はラベルの書き忘れとして同じ種類。
+        // A volume label stays the expansion side's own error. A bare `/$` is the same kind, as a
+        // forgotten label.
         assert!(matches!(
             dest("/$usb", true),
             Err(AppError::VolumeLabelNotFound(_))
@@ -20845,7 +21087,7 @@ mod dest_input_tests {
         ));
     }
 
-    /// `~` には「`\` で始めて」の案内を付けない（`\~` は別物）。`/名前` には付ける。
+    /// `~` gets no "start with `\`" guidance (`\~` is a different thing). `/name` gets it.
     #[test]
     fn the_root_hint_is_only_for_slash_names() {
         assert_eq!(
@@ -20859,12 +21101,13 @@ mod dest_input_tests {
     }
 }
 
-/// クリップボード履歴（#1433）から貼る経路の判定と、move 完了での切り取り世代の消費。
+/// The check of the route that pastes from the clipboard history (#1433), and the consumption of
+/// the cut generation when a move completes.
 #[cfg(test)]
 mod clipboard_history_tests {
     use super::*;
 
-    /// 履歴に 1 世代（ローカルのコピー）を積み、その id を返す。
+    /// Pushes one generation (a local copy) onto the history and returns its id.
     fn push_local_history(state: &mut WindowState, path: &str, cut: bool) -> u64 {
         state
             .ui
@@ -20878,14 +21121,16 @@ mod clipboard_history_tests {
                 chrono::Local::now(),
                 15,
             )
-            .expect("上限 15 なら記録される")
+            .expect("it is recorded with a limit of 15")
     }
 
-    /// 履歴から貼る世代は、書き込めない場所・合成ビューでは**載せ直す前に**断る（#1433）。
+    /// A generation pasted from the history is refused **before it is put back on the
+    /// clipboard** in a place that cannot be written to or in a synthetic view (#1433).
     ///
-    /// **落ちる条件**: 前段が書き込み可否（`writable_or_warn`）しか見ない——検索結果の FS は
-    /// `as_writable()` が基底 FS へ委譲して真を返すので、`search://` で計画が通り、断る前に
-    /// クリップボードが選んだ世代へ入れ替わる。対照の物理フォルダーは通ること。
+    /// **Fails when**: the earlier stage looks only at writability (`writable_or_warn`) — a
+    /// search result's FS delegates `as_writable()` to the base FS and returns true, so the plan
+    /// passes at `search://`, and the clipboard is swapped to the chosen generation before the
+    /// refusal. The control, a physical folder, must go through.
     #[test]
     fn history_paste_is_refused_before_touching_the_clipboard_where_it_cannot_land() {
         use crate::domain::virtual_path::SearchQuery;
@@ -20893,7 +21138,7 @@ mod clipboard_history_tests {
         use crate::tests::mocks::{MockFileSystem, MockReadOnlyFs};
         use std::sync::Arc;
 
-        // 対照: ローカルの物理フォルダーなら世代と宛先が決まる。
+        // Control: for a local physical folder, the generation and the destination are decided.
         let mut state = create_test_state();
         state.ui.pane_manager.panes[0]
             .active_tab_mut()
@@ -20901,14 +21146,14 @@ mod clipboard_history_tests {
             .set_current_path_for_test(VirtualPath::from_physical(PathBuf::from(r"C:\work")));
         let id = push_local_history(&mut state, r"C:\src\a.txt", false);
         let (payload, dest) = FileOperationController::history_paste_plan(&mut state, id)
-            .expect("物理フォルダーは通る");
+            .expect("a physical folder goes through");
         assert!(!payload.is_cut());
         assert_eq!(
             dest.dest,
             VirtualPath::from_physical(PathBuf::from(r"C:\work"))
         );
 
-        // 検索結果（合成ビュー）。
+        // Search results (a synthetic view).
         let mut state = create_test_state();
         state.ui.pane_manager.panes[0]
             .active_tab_mut()
@@ -20920,10 +21165,10 @@ mod clipboard_history_tests {
         let id = push_local_history(&mut state, r"C:\src\a.txt", false);
         assert!(
             FileOperationController::history_paste_plan(&mut state, id).is_none(),
-            "検索結果では載せ直さない"
+            "not put back on the clipboard for search results"
         );
 
-        // 読み取り専用の FS（書庫の中など）。
+        // A read-only FS (inside an archive, for example).
         let mut state = create_test_state();
         state.ui.pane_manager.panes[0]
             .active_tab_mut()
@@ -20932,14 +21177,15 @@ mod clipboard_history_tests {
         let id = push_local_history(&mut state, r"C:\src\a.txt", false);
         assert!(
             FileOperationController::history_paste_plan(&mut state, id).is_none(),
-            "読み取り専用の場所では載せ直さない"
+            "not put back on the clipboard in a read-only place"
         );
     }
 
-    /// ポップアップを開いている間に追い出された世代の id では何もしない（#1433）。
+    /// Nothing is done for the id of a generation that was evicted while the popup was open
+    /// (#1433).
     ///
-    /// **落ちる条件**: 行を並び順の index で持ち越す・id を使い回す——追い出しの後に、表示した行
-    /// とは別の世代を貼る。
+    /// **Fails when**: rows are carried over by their index in the sort order, or ids are
+    /// reused — after an eviction, a generation other than the row that was shown gets pasted.
     #[test]
     fn history_paste_does_nothing_for_an_evicted_generation() {
         use crate::presentation::windows::window_state::pane_test_support::create_test_state;
@@ -20950,7 +21196,8 @@ mod clipboard_history_tests {
             .navigator
             .set_current_path_for_test(VirtualPath::from_physical(PathBuf::from(r"C:\work")));
         let shown = push_local_history(&mut state, r"C:\src\a.txt", false);
-        // 開いている間に、上限 1 で別の世代が載って `shown` が追い出された。
+        // While it was open, another generation was pushed with a limit of 1 and `shown` was
+        // evicted.
         state.ui.clipboard.history_mut().push(
             HistoryPayload::Local {
                 paths: vec![PathBuf::from(r"C:\src\b.txt")],
@@ -20962,11 +21209,13 @@ mod clipboard_history_tests {
         assert!(FileOperationController::history_paste_plan(&mut state, shown).is_none());
     }
 
-    /// 貼り付けの move が完了したら、同じ集合の切り取り世代を履歴から消す（#1433）。
+    /// When the move of a paste completes, the cut generation of the same set is removed from
+    /// the history (#1433).
     ///
-    /// **落ちる条件**: 完了処理（`finish_paste_move`）が `consume_cut` を呼ばない、または投入時の
-    /// 項目（`PendingPasteMove::paths`）でなく別の集合を渡す——移動済みの場所を指す行が残り、
-    /// 選ぶと「見つからない」で失敗する。別の集合の切り取り世代は残ること。
+    /// **Fails when**: the completion handling (`finish_paste_move`) does not call
+    /// `consume_cut`, or passes a set other than the items at posting time
+    /// (`PendingPasteMove::paths`) — a row pointing at the already-moved place remains, and
+    /// choosing it fails with "not found". The cut generation of a different set must remain.
     #[test]
     fn a_completed_paste_move_consumes_the_matching_cut_generation() {
         use crate::presentation::itemviews::shell_binding::tests::HdropDataObject;
@@ -20990,8 +21239,11 @@ mod clipboard_history_tests {
         let history = state.ui.clipboard.history();
         assert!(
             history.get(moved).is_none(),
-            "移動し終えた切り取り世代は消える"
+            "the cut generation whose move finished disappears"
         );
-        assert!(history.get(other).is_some(), "別の集合の切り取り世代は残る");
+        assert!(
+            history.get(other).is_some(),
+            "the cut generation of another set stays"
+        );
     }
 }
