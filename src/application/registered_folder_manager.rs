@@ -194,7 +194,7 @@ impl RegisteredFolderManager {
     /// Aliases (#1461) are re-read by the same rules as [`Self::set_alias`]. Leading and trailing
     /// whitespace in a hand-edited settings file is trimmed, and spellings that cannot be used and
     /// names that duplicate an earlier row are discarded (`None`) — if kept, a name that never
-    /// matches and an unreachable row would silently remain, and only ` /` would show in the list.
+    /// matches and an unreachable row would silently remain, and only `  /` would show in the list.
     pub fn load_state(&self, folders: &[RegisteredFolder]) {
         let mut guard = self.folders.lock().unwrap_or_else(|e| e.into_inner());
         guard.clear();

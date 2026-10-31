@@ -1251,9 +1251,9 @@ pub(super) fn build_scheme_providers(
             }),
         }),
         // -- Unsupported scheme (#1302). A `scheme://` that has passed through all the pseudo roots
-        // is stopped here
-        //    before it falls to the local FS. **Always right before LocalSchemeProvider** (placed
-        //    after it, it would be claimed by the catch-all and nothing would happen) --
+        //    is stopped here before it falls to the local FS. **Always right before
+        //    LocalSchemeProvider** (placed after it, it would be claimed by the catch-all and
+        //    nothing would happen) --
         Arc::new(UnsupportedSchemeProvider),
         // -- Catch-all (any Physical). Always placed last among those that accept Physical --
         Arc::new(LocalSchemeProvider { local_fs }),

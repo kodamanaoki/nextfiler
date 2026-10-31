@@ -62,7 +62,7 @@
 //! `SearchQuery::parse_omnibar_text` reassembles the whitespace-separated token sequence with
 //! `join(" ")`). **Input of only a name (no condition token) does not go through this folding and
 //! matches the original pattern string as it is**, so consecutive whitespace and the whitespace
-//! inside `m/a b/` are kept.
+//! inside `m/a  b/` are kept.
 //!
 //! # Names that cannot be told apart from switches
 //!
@@ -192,7 +192,7 @@ impl MarkPatternSpec {
         // For input with no condition token (only a name), the original pattern string is used as
         // the name part as it is, rather than the result that `SearchQuery::parse_omnibar_text`
         // folded by whitespace-split -> `join(" ")` -- to avoid a regression where consecutive
-        // whitespace and the whitespace inside `m/a b/` is silently folded into one (see
+        // whitespace and the whitespace inside `m/a  b/` is silently folded into one (see
         // "consecutive whitespace" in the module doc). When there is a condition token, it is
         // folded as it currently is.
         let mut without_term = parsed.query.clone();

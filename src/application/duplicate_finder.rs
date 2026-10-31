@@ -1,36 +1,42 @@
-//! 重複ファイル検索の段階比較（#879）。
+//! Staged comparison for the duplicate file search (#879).
 //!
-//! 「内容が同じファイル」を見つけるのに全ファイルを読み切る必要はない。**サイズ → 先頭ブロックの
-//! ハッシュ → 全体のハッシュ**の順に候補を削っていき、次の段へ進むのは前の段で一致した組だけに
-//! する。段が進むほど読む量は増えるが、そこへ到達するファイル数は激減する。
+//! Finding "files with the same content" does not require reading every file to the end. Candidates
+//! are cut down in the order **size -> hash of the first block -> hash of the whole**, and only the
+//! sets that matched at the previous stage go on to the next one. The further the stages go, the
+//! more is read, but the number of files that reach there drops sharply.
 //!
-//! ハッシュの計算そのものは [`file_hash`](crate::application::file_hash) の [`hash_stream`] を
-//! そのまま使う（#643）。`limit` で先頭 N バイトに打ち切れ、打ち切ったかどうかが
-//! [`HashOutcome::truncated`] に出る形になっているのはこの段階比較のためで、**先頭一致を全体
-//! 一致と取り違えない**ことがここでの正しさの要になる。
+//! The hash computation itself uses [`hash_stream`] of [`file_hash`](crate::application::file_hash)
+//! as it is (#643). That `limit` can stop at the first N bytes and that whether it stopped is shown
+//! in [`HashOutcome::truncated`] is for this staged comparison, and **not mixing up a first-part
+//! match with a whole match** is the key to correctness here.
 //!
-//! ## 偽陽性は出さない、取りこぼしはありうる
+//! ## No false positives, but misses are possible
 //!
-//! 最終段の判定は全体ハッシュ（SHA-256）の一致なので、重複と報告した組の内容は同じである。
-//! 一方で第 1 段のサイズは**一覧が持っている値**（[`FileItem::size`]）で、一覧を取ってから
-//! 変わった場合や、クラウド FS が概算を返した場合には実体とずれる。ずれたファイルは別の
-//! サイズ群に落ちて相手と出会えず、重複を**見逃す**。見逃しと誤検出は等価ではない——この機能の
-//! 出口は削除なので、安全側は見逃しの方である。
+//! The judgment at the last stage is a match of the whole hash (SHA-256), so the content of a set
+//! reported as duplicates is the same. On the other hand, the size at the first stage is **the
+//! value the list holds** ([`FileItem::size`]), and if it changed after the list was taken, or the
+//! cloud FS returned an estimate, it differs from the real thing. A file with a wrong size falls
+//! into a different size group, cannot meet its partner, and its duplicate is **missed**. A miss
+//! and a false detection are not equivalent — the exit of this feature is deletion, so the safe
+//! side is the miss.
 //!
-//! ## ハッシュのキャッシュが置く前提（#2565）
+//! ## The premise the hash cache places (#2565)
 //!
-//! 同じウィンドウで走査を繰り返すと、[`DuplicateHashCache`] が前回のハッシュを再利用する。
-//! 使うのは **FS インスタンス・パス・一覧のサイズ・一覧の更新日時がすべて一致し、更新日時が
-//! 分かる**ときだけで、日時を持たない FS では使わない。これはフォルダー同期（#940）の比較と
-//! 同じ前提で、**サイズと更新日時を保ったまま中身だけが変わったファイルは、前回の内容で
-//! 判定される**——上の「報告した組の内容は同じ」は、この前提の下でだけ成り立つ。出口が削除で
-//! あることを踏まえて、前提は仕様（`commands.md`「重複ファイルの検索」）にも明記してある。
+//! When the scan is repeated in the same window, [`DuplicateHashCache`] reuses the previous hash.
+//! It is used only when **the FS instance, the path, the list's size and the list's modification
+//! time all match, and the modification time is known**, and it is not used on an FS that has no
+//! time. This is the same as the comparison of folder sync (#940) in its premise: **a file whose
+//! content alone changed while keeping its size and modification time is judged by its previous
+//! content** — the above "the content of a reported set is the same" holds only under this premise.
+//! Considering that the exit is deletion, the premise is also stated explicitly in the
+//! specification (`commands.md`, "Search for duplicate files").
 //!
-//! ## 0 バイトファイル
+//! ## 0-byte files
 //!
-//! 内容が同じなので重複として報告する。読む量はゼロなので計算コストも増えない。プレース
-//! ホルダー（`.gitkeep` 等）が多い環境では大きな 1 群になりうるが、条件に合う事実を黙って
-//! 落とすと「出てこないもの」の説明が付かなくなる。
+//! They have the same content, so they are reported as duplicates. The amount read is zero, so the
+//! computation cost does not increase either. Placeholders (`.gitkeep` and so on) can make one
+//! large group in an environment that has many of them, but silently dropping a fact that meets the
+//! condition leaves what is "not shown" unexplained.
 //!
 //! [`hash_stream`]: crate::application::file_hash::hash_stream
 //! [`HashOutcome::truncated`]: crate::application::file_hash::HashOutcome::truncated
@@ -43,77 +49,88 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::SystemTime;
 
-/// 重複検索の探し方（#1466）。
+/// How to search for duplicates (#1466).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum DuplicateMode {
-    /// 起点の配下にあるすべての重複を探す。
+    /// Search for all duplicates under the starting point.
     #[default]
     All,
-    /// 選んだ基準ファイルと内容が同じファイルだけを探す。
+    /// Search only for files with the same content as the chosen reference file.
     Reference,
 }
 
-/// 段階比較に使うアルゴリズム。
+/// The algorithm used for the staged comparison.
 ///
-/// SHA-256 単独で、ユーザーには選ばせない（#643 の照合と同じ判断——選ばせても答えは変わらず、
-/// 選択肢の意味を説明できない）。MD5 / SHA-1 は衝突を意図的に作れるため、「削除してよい」の
-/// 根拠にはしない。速度は問題にならない——この処理はほぼ全域が I/O 待ちである。
+/// SHA-256 alone, and the user is not made to choose (the same decision as the matching in #643 —
+/// even if they chose, the answer would not change and the meaning of the choices could not be
+/// explained). MD5 / SHA-1 can have collisions made deliberately, so they are not used as the basis
+/// for "safe to delete". Speed is not a problem — nearly the whole of this processing is waiting
+/// for I/O.
 pub const DUPLICATE_HASH: HashAlgorithm = HashAlgorithm::Sha256;
 
-/// 第 1 段のハッシュで読む先頭バイト数。
+/// Number of leading bytes read for the hash at the first stage.
 ///
-/// 大きすぎると「候補を安く削る」という第 1 段の意味が消え、小さすぎると先頭が同じだけの
-/// 別物（同じヘッダーを持つ画像・同じ雛形から作った文書）が大量に第 2 段へ流れる。64 KiB は
-/// [`CHUNK_SIZE`](crate::application::file_hash) 1 回分の読み出しで済む大きさでもある。
+/// If too large, the meaning of the first stage, "cut candidates cheaply", disappears; if too
+/// small, different files that merely have the same beginning (images with the same header,
+/// documents made from the same template) flow in large numbers to the second stage. 64 KiB is also
+/// a size that fits in one read of [`CHUNK_SIZE`](crate::application::file_hash).
 pub const PARTIAL_HASH_BYTES: u64 = 64 * 1024;
 
-/// 走査で見つかった 1 ファイル。
+/// One file found by the scan.
 ///
-/// `name` を別に持つのは、パスから表示名を導けない FS があるため（Google Drive の
-/// `gdrive://{id}`。#467 / #643 の [`HashTarget`] と同じ理由）。
+/// `name` is held separately because some FS cannot derive a display name from the path
+/// (`gdrive://{id}` of Google Drive. The same reason as [`HashTarget`] of #467 / #643).
 ///
 /// [`HashTarget`]: crate::application::file_hash::HashTarget
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DuplicateCandidate {
     pub path: PathBuf,
     pub name: String,
-    /// 一覧が持っているサイズ。第 1 段のグループ化と進捗の総量に使う。
+    /// The size the list holds. Used for grouping at the first stage and for the total of the
+    /// progress.
     pub size: u64,
-    /// 一覧が持っている更新日時。持たない FS は `None`。ハッシュのキャッシュ
-    /// （[`DuplicateHashCache`]）の照合にだけ使い、`None` ならキャッシュを使わない。
+    /// The modification time the list holds. `None` for an FS that has none. Used only for matching
+    /// the hash cache ([`DuplicateHashCache`]), and the cache is not used when it is `None`.
     pub modified: Option<SystemTime>,
-    /// 走査起点から見た所在フォルダーの相対パス。起点直下なら空文字（検索結果の「場所」列
-    /// #653 と同じ規約）。
+    /// Relative path of the containing folder as seen from the starting point of the scan. An empty
+    /// string if directly under the starting point (the same convention as the "Location" column of
+    /// search results, #653).
     ///
-    /// **`path.parent()` から導かない。** ID ベースのクラウド FS（Google Drive / Box）のパスは
-    /// `gdrive://{id}` で、親を取っても人が読める場所にならず、全行が同じ文字列になって
-    /// 「同名のファイルを見分ける」という列の役目が消える（#1164 と同じ、パスの形に寄りかかる
-    /// 判断の罠）。走査は下りながらフォルダー**名**を知っているので、そこで組み立てる。
+    /// **Do not derive it from `path.parent()`.** The path of an ID-based cloud FS (Google Drive /
+    /// Box) is `gdrive://{id}`, taking its parent does not give a human-readable location, all rows
+    /// become the same string, and the column's job of "telling apart files with the same name"
+    /// disappears (the same trap as #1164, of a decision leaning on the form of the path). The scan
+    /// knows the folder **name** while descending, so it is assembled there.
     pub location: String,
-    /// ジョブ内の FS 表（走査先・基準が使う FS を重複なく並べたもの）の添字。0 起点。
-    /// `hash_file` はこの FS で開く（基準は探索先と別の FS にありうる, #1466）。
+    /// Index into the FS table in the job (the FSs used by the scan targets and the reference,
+    /// lined up without duplicates). Zero-based. `hash_file` opens with this FS (the reference can
+    /// be on an FS different from the search target, #1466).
     pub source: usize,
-    /// 基準ファイルか。基準モードで「基準を含む群だけ残す」判定に使う。
+    /// Whether it is a reference file. Used in reference mode for the judgment "keep only groups
+    /// that contain a reference".
     pub is_reference: bool,
 }
 
-/// 内容が一致したファイルの組。
+/// A set of files whose content matched.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DuplicateGroup {
-    /// 群に属するファイル。走査順（＝発見順）のまま保つ。並べ替えは表示側の判断。
+    /// Files belonging to the group. Kept in scan order (= discovery order). Sorting is the display
+    /// side's decision.
     pub files: Vec<DuplicateCandidate>,
-    /// 一致した内容のサイズ（群の全員に共通）。
+    /// Size of the matched content (common to everyone in the group).
     pub size: u64,
-    /// 一致を裏づけた全体ハッシュ（小文字 16 進）。
+    /// The whole hash (lowercase hexadecimal) that backed the match.
     pub hex: String,
 }
 
 impl DuplicateGroup {
-    /// この群で消せるものを消したときに空くバイト数。
+    /// Number of bytes freed when everything in this group that can be deleted is deleted.
     ///
-    /// 基準を含む群は**基準をすべて残す**（基準の行は選択も削除もできない, #1466）ので、空くのは
-    /// 非基準の件数ぶん。基準を含まない群は 1 件だけ残す。`len() - 1` で一律に数えると、独立した
-    /// 基準が 2 件ある群で回収できない基準ぶんまで「空く」と表示する。
+    /// A group that contains a reference **keeps all the references** (the rows of references can
+    /// be neither selected nor deleted, #1466), so what is freed is the number of non-references. A
+    /// group that contains no reference keeps only 1. If counted uniformly as `len() - 1`, a group
+    /// with 2 independent references would show as "freed" even the part of the references that
+    /// cannot be reclaimed.
     pub fn reclaimable_bytes(&self) -> u64 {
         let references = self.files.iter().filter(|c| c.is_reference).count();
         let removable = if references > 0 {
@@ -125,63 +142,71 @@ impl DuplicateGroup {
     }
 }
 
-/// 走査の結果。
+/// The result of a scan.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DuplicateScan {
-    /// 見つかった重複の組。1 件しか無い組は含まない。
+    /// The sets of duplicates found. Sets with only 1 item are not included.
     pub groups: Vec<DuplicateGroup>,
-    /// 列挙に失敗して飛ばしたフォルダーの数。
+    /// Number of folders skipped because enumeration failed.
     ///
-    /// 握り潰さずに数えるのは、その枝の分だけ結果が不完全だから。0 件のときに「重複は
-    /// ありません」と言い切ると、読めなかった場所にある重複を「無い」と伝えることになる。
+    /// They are counted rather than swallowed because the result is incomplete by the amount of
+    /// that branch. Declaring "there are no duplicates" when there are 0 would tell the user that
+    /// duplicates in the places that could not be read "do not exist".
     pub unreadable_dirs: usize,
-    /// ハッシュを計算できずに候補から外れたファイルの数（権限・ロック・ネットワーク断）。
+    /// Number of files dropped from the candidates because the hash could not be computed
+    /// (permissions, lock, network loss).
     ///
-    /// 同上。**このファイルが重複でないことは確かめられていない。**
+    /// Same as above. **It has not been confirmed that this file is not a duplicate.**
     pub unreadable_files: usize,
-    /// 対象から外した reparse point（シンボリックリンク / ジャンクション）の数。
+    /// Number of reparse points (symbolic links / junctions) excluded from the target.
     ///
-    /// フォルダー同期（#940）と同じ規則で、ファイル・フォルダーのどちらも辿らない。フォルダーは
-    /// junction cycle で走査が終わらなくなるため。ファイルを外すのはこの機能の出口が削除だから
-    /// で、**リンクは独立した複製ではない**——消しても容量は空かず、実体の側を「複製」と思って
-    /// 消せば参照元が壊れる。
+    /// The same rule as folder sync (#940): neither files nor folders are followed. Folders are not
+    /// followed because a junction cycle would keep the scan from ending. Files are excluded
+    /// because the exit of this feature is deletion, and **a link is not an independent copy** —
+    /// deleting it does not free space, and if the entity side is thought to be the "copy" and
+    /// deleted, the referent breaks.
     ///
-    /// 読めなかったわけではない（[`Self::unreadable_dirs`] とは別扱い）ので、結果が
-    /// 「重複はありません」と言い切れるかの判定には影響させない。件数だけは提示する——
-    /// 黙って外すと、リンク配下にあるはずのものが出てこない理由が説明できない。
+    /// It was not that they could not be read (handled separately from [`Self::unreadable_dirs`]),
+    /// so it does not affect the judgment of whether the result can declare "there are no
+    /// duplicates". Only the count is presented — silently excluding them would leave unexplained
+    /// why things that should be under a link do not appear.
     pub skipped_links: usize,
 }
 
 impl DuplicateScan {
-    /// 重複が 1 件も無く、かつ読めなかったものも無い（＝「重複はありません」と言い切れる）か。
+    /// Whether there are no duplicates and also nothing that could not be read (= whether "there
+    /// are no duplicates" can be declared).
     ///
-    /// [`Self::skipped_links`] は見ない。リンクを外すのは規則であって失敗ではなく、実体の側は
-    /// 走査対象に入っている（フォルダー同期 #940 が `skipped_links` と `unreadable` を分けて
-    /// 扱っているのと同じ）。
+    /// It does not look at [`Self::skipped_links`]. Excluding links is a rule and not a failure,
+    /// and the entity side is in the scan target (the same as folder sync #940 handling
+    /// `skipped_links` and `unreadable` separately).
     pub fn is_conclusively_empty(&self) -> bool {
         self.groups.is_empty() && self.unreadable_dirs == 0 && self.unreadable_files == 0
     }
 
-    /// 全群で 1 件ずつ残して他を消したときに空くバイト数の合計。
+    /// Total number of bytes freed when 1 is kept in every group and the others are deleted.
     pub fn total_reclaimable_bytes(&self) -> u64 {
         self.groups.iter().map(|g| g.reclaimable_bytes()).sum()
     }
 }
 
-/// サイズでグループ化し、**2 件以上の群だけ**を返す。単独のサイズはこの時点で重複ではないと
-/// 確定するので、1 バイトも読まずに落とせる。これが段階比較の一番効く部分である。
+/// Groups by size and returns **only groups of 2 or more**. A size that stands alone is settled at
+/// this point as not a duplicate, so it can be dropped without reading even 1 byte. This is the
+/// part of the staged comparison that works best.
 ///
-/// 群の順序と群内の順序は、どちらも入力順（走査順）を保つ。結果の並びが走査のたびに変わると、
-/// 同じフォルダーを 2 回調べたときに同じ画面にならず、目視で追えなくなる。
+/// The order of groups and the order within a group both keep the input order (scan order). If the
+/// order of the result changed with every scan, investigating the same folder twice would not give
+/// the same screen, and it could not be followed by eye.
 pub fn group_by_size(candidates: Vec<DuplicateCandidate>) -> Vec<(u64, Vec<DuplicateCandidate>)> {
     group_preserving_order(candidates, |c| c.size)
 }
 
-/// ハッシュ値でグループ化し、**2 件以上の群だけ**を返す。
+/// Groups by hash value and returns **only groups of 2 or more**.
 ///
-/// キーは `(16 進値, 打ち切ったか)` の組。打ち切った先頭ハッシュと、打ち切らずに読み切った
-/// 全体ハッシュを**同じキーにしてはいけない**——前者は「先頭が同じ」しか言っておらず、
-/// 後者と同一視すると先頭一致を内容一致として報告することになる。
+/// The key is the pair `(hexadecimal value, whether it stopped)`. A first-part hash that stopped
+/// and a whole hash that was read to the end **must not be made the same key** — the former says
+/// only "the beginning is the same", and treating it as identical to the latter would report a
+/// first-part match as a content match.
 pub fn group_by_hash(
     hashed: Vec<(DuplicateCandidate, HashKey)>,
 ) -> Vec<(HashKey, Vec<DuplicateCandidate>)> {
@@ -193,10 +218,12 @@ pub fn group_by_hash(
         .collect()
 }
 
-/// 群を残すか。全重複モードは 2 件以上、基準モードは基準を 1 件以上かつ非基準を 1 件以上含む群。
+/// Whether to keep a group. All-duplicates mode keeps 2 or more; reference mode keeps a group with
+/// at least 1 reference and at least 1 non-reference.
 ///
-/// 基準モードで基準だけの群を残すと基準どうしの重複を、非基準だけの群を残すと基準と無関係な
-/// 重複を報告してしまう。後者は読む必要すらない（段の早い時点で落とせる）。
+/// Keeping a group of only references in reference mode would report duplicates among references,
+/// and keeping a group of only non-references would report duplicates unrelated to the reference.
+/// The latter does not even need to be read (it can be dropped early in the stages).
 pub fn keep_group(reference_mode: bool, files: &[DuplicateCandidate]) -> bool {
     if reference_mode {
         let references = files.iter().filter(|c| c.is_reference).count();
@@ -206,10 +233,10 @@ pub fn keep_group(reference_mode: bool, files: &[DuplicateCandidate]) -> bool {
     }
 }
 
-/// パスが同値の候補を先勝ちで 1 件にする（入力順を保つ）。
+/// Reduces candidates with an equal path to 1, first one wins (keeping the input order).
 ///
-/// 入れ子の起点（親と子を両方選んだ場合）では同じファイルが 2 回見つかり、そのままだと
-/// 自分自身と組になってしまう。
+/// With nested starting points (when both a parent and a child are chosen), the same file is found
+/// twice, and as it is it would be paired with itself.
 pub fn dedup_by_path(candidates: Vec<DuplicateCandidate>) -> Vec<DuplicateCandidate> {
     let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     candidates
@@ -218,57 +245,64 @@ pub fn dedup_by_path(candidates: Vec<DuplicateCandidate>) -> Vec<DuplicateCandid
         .collect()
 }
 
-/// ハッシュ 1 件分の識別子。
+/// Identifier of one hash.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct HashKey {
-    /// 小文字 16 進のダイジェスト。
+    /// Lowercase hexadecimal digest.
     pub hex: String,
-    /// 先頭で打ち切ったか。`false` なら値は**全体ハッシュ**で、この時点で内容一致が確定する。
+    /// Whether it stopped at the beginning. If `false`, the value is the **whole hash**, and the
+    /// content match is settled at this point.
     pub truncated: bool,
 }
 
-/// [`DuplicateHashCache`] が持つ件数の上限。
+/// Upper limit of the number of entries [`DuplicateHashCache`] holds.
 ///
-/// 1 件はパス・16 進値 2 本・日時程度（数百バイト）なので、上限でも数十 MB に収まる。超えたら
-/// まず FS が消えたエントリを捨て、それでも収まらなければ全部捨てる（作り直すのは読み直しの
-/// コストだけで、正しさには影響しない）。
+/// One entry is about a path, 2 hexadecimal values and times (hundreds of bytes), so even at the
+/// limit it fits in a few tens of MB. When exceeded, first the entries whose FS is gone are
+/// dropped, and if that still does not fit, everything is dropped (rebuilding costs only the cost
+/// of re-reading and does not affect correctness).
 const HASH_CACHE_CAPACITY: usize = 100_000;
 
-/// 重複検索のハッシュをセッション内で再利用するキャッシュ（#2565）。
+/// A cache that reuses duplicate-search hashes within a session (#2565).
 ///
-/// `JobManager` が 1 本持ち、同じウィンドウで繰り返す走査が共有する。
+/// `JobManager` holds one, and scans repeated in the same window share it.
 ///
-/// ## いつ使うか
+/// ## When it is used
 ///
-/// **FS インスタンス・パス・一覧のサイズ・一覧の更新日時がすべて一致するとき**だけ使う。
-/// 更新日時が `None`（持たない FS）なら引きも書きもしない。サイズと日時を保ったまま中身だけ
-/// 変わったファイルは前回の内容で判定される——フォルダー同期（#940）の比較と同じ前提で、
-/// 仕様に明記してある。
+/// It is used only **when the FS instance, the path, the list's size and the list's modification
+/// time all match**. If the modification time is `None` (an FS that has none), it neither reads nor
+/// writes. A file whose content alone changed while keeping the size and time is judged by its
+/// previous content — the same premise as the comparison of folder sync (#940), and it is stated
+/// explicitly in the specification.
 ///
-/// ## FS をキーに含める理由
+/// ## Why the FS is included in the key
 ///
-/// パスだけでは同一性にならない。書庫内のパスは書庫からの相対で、別の書庫が同じ `a/b.txt` を
-/// 持ちうる。キーは FS の `Arc` の番地で、エントリは同じ割り当ての [`Weak`] を持つ——`Weak` が
-/// 生きている間は割り当てが解放されないので、**番地が別の FS に再利用されることはない**。FS が
-/// 消えた（強参照が 0）エントリは使わない。委譲ラッパー（検索結果）を剥がさないのは、外れても
-/// 読み直すだけで済むから。
+/// The path alone is not an identity. A path inside an archive is relative to the archive, and
+/// another archive can have the same `a/b.txt`. The key is the address of the FS's `Arc`, and the
+/// entry holds a [`Weak`] to the same allocation — while the `Weak` is alive the allocation is not
+/// freed, so **the address is never reused for another FS**. An entry whose FS is gone (strong
+/// references are 0) is not used. Delegating wrappers (search results) are not peeled off because a
+/// miss costs only a re-read.
 ///
-/// ## 基準ファイルには使わない
+/// ## Not used for reference files
 ///
-/// 基準（`is_reference`）は引きも書きもしない。基準のサイズと日時は**ダイアログを開いた時点の
-/// ペインの一覧**を写したもので、ジョブの中で列挙し直していない。監視の無い FS や他の端末での
-/// 編集でペインが古いままだと、日時は実際には変わっているのに古い一覧の値で当たり、基準の旧い
-/// 中身と同じファイルを「基準の重複」として削除候補に出す。走査で見つけた候補は `walk` がその場で
-/// 列挙した値なので、この問題は無い。
+/// A reference (`is_reference`) neither reads nor writes. The size and time of a reference are a
+/// copy of **the pane's list at the moment the dialog was opened**, and the job does not enumerate
+/// again. If the pane is left stale on an FS with no watch or because of editing on another
+/// machine, the time has really changed but it hits on the old list's value, and a file with the
+/// same content as the old content of the reference would be put out as a deletion candidate as a
+/// "duplicate of the reference". Candidates found by the scan are values that `walk` enumerated on
+/// the spot, so this problem does not exist. on the spot, so this problem does not exist.
 ///
-/// ## 先頭と全体を混ぜない
+/// ## Do not mix the first part and the whole
 ///
-/// 先頭ハッシュは [`HashKey`]（`truncated` 込み）のまま持ち、全体ハッシュは別の欄に持つ。
-/// 打ち切った先頭ハッシュを全体として返すと、先頭一致を内容一致として報告することになる。
-/// 先頭を読み切った（`truncated == false`）値は既に全体ハッシュなので、全体の欄にも入れる。
+/// The first-part hash is held as [`HashKey`] (including `truncated`), and the whole hash is held
+/// in a separate field. Returning a first-part hash that stopped as the whole would report a
+/// first-part match as a content match. A value whose first part was read to the end (`truncated ==
+/// false`) is already the whole hash, so it is put in the whole field too.
 pub struct DuplicateHashCache {
     entries: Mutex<HashMap<(usize, PathBuf), HashCacheEntry>>,
-    /// 件数の上限。本番は [`HASH_CACHE_CAPACITY`]。
+    /// Upper limit of the number of entries. In production it is [`HASH_CACHE_CAPACITY`].
     capacity: usize,
 }
 
@@ -308,12 +342,14 @@ impl DuplicateHashCache {
         }
     }
 
-    /// FS インスタンスの番地。`Arc::as_ptr` の data 部分だけを取る（vtable は比べない）。
+    /// Address of the FS instance. Takes only the data part of `Arc::as_ptr` (the vtable is not
+    /// compared).
     fn fs_addr(fs: &Arc<dyn FileSystem>) -> usize {
         Arc::as_ptr(fs) as *const () as usize
     }
 
-    /// `c` に使えるエントリを `read` で読む。日時不明・不一致・FS 消滅なら `None`。
+    /// Reads, with `read`, the entry usable for `c`. `None` if the time is unknown, mismatched, or
+    /// the FS is gone.
     fn lookup<T>(
         &self,
         fs: &Arc<dyn FileSystem>,
@@ -331,7 +367,8 @@ impl DuplicateHashCache {
             .and_then(read)
     }
 
-    /// `c` のエントリを（無い・古いなら作り直して）`write` で書く。日時不明なら何もしない。
+    /// Writes, with `write`, the entry of `c` (rebuilt if missing or stale). Does nothing if the
+    /// time is unknown.
     fn store(
         &self,
         fs: &Arc<dyn FileSystem>,
@@ -350,9 +387,11 @@ impl DuplicateHashCache {
             }
         }
         match entries.get_mut(&key) {
-            // 同じ版のファイルなら欄を足す（先頭を持つエントリへ全体を足す等）。
+            // For a file of the same version, add the field (add the whole to an entry that has the
+            // first part, and so on).
             Some(entry) if entry.matches(c.size, modified) => write(entry),
-            // 無い、または古い版のもの。古い欄を残すと新しい版と混ざるので作り直す。
+            // Missing, or of an old version. Leaving old fields would mix them with the new
+            // version, so rebuild.
             _ => {
                 let mut entry = HashCacheEntry {
                     fs: Arc::downgrade(fs),
@@ -367,17 +406,19 @@ impl DuplicateHashCache {
         }
     }
 
-    /// 先頭ハッシュ（`truncated` 込み）を引く。
+    /// Looks up the first-part hash (including `truncated`).
     pub fn lookup_head(&self, fs: &Arc<dyn FileSystem>, c: &DuplicateCandidate) -> Option<HashKey> {
         self.lookup(fs, c, |e| e.head.clone())
     }
 
-    /// 全体ハッシュ（小文字 16 進）を引く。打ち切った先頭ハッシュは返さない。
+    /// Looks up the whole hash (lowercase hexadecimal). A first-part hash that stopped is not
+    /// returned.
     pub fn lookup_whole(&self, fs: &Arc<dyn FileSystem>, c: &DuplicateCandidate) -> Option<String> {
         self.lookup(fs, c, |e| e.whole.clone())
     }
 
-    /// 先頭ハッシュを書く。読み切った値（`truncated == false`）は全体の欄にも入れる。
+    /// Writes the first-part hash. A value read to the end (`truncated == false`) is put in the
+    /// whole field too.
     pub fn store_head(&self, fs: &Arc<dyn FileSystem>, c: &DuplicateCandidate, key: &HashKey) {
         self.store(fs, c, |e| {
             if !key.truncated {
@@ -387,20 +428,21 @@ impl DuplicateHashCache {
         });
     }
 
-    /// 全体ハッシュを書く。
+    /// Writes the whole hash.
     pub fn store_whole(&self, fs: &Arc<dyn FileSystem>, c: &DuplicateCandidate, hex: &str) {
         self.store(fs, c, |e| e.whole = Some(hex.to_string()));
     }
 }
 
-/// キー関数でグループ化し、2 件以上の群だけを入力順で返す。
+/// Groups by a key function and returns only groups of 2 or more, in input order.
 fn group_preserving_order<T, K, F>(items: Vec<T>, key_of: F) -> Vec<(K, Vec<T>)>
 where
     K: std::hash::Hash + Eq + Clone,
     F: Fn(&T) -> K,
 {
-    // キー → `buckets` 内の位置。`buckets` 側で順序を保ち、`HashMap` は引きにだけ使う
-    // （`HashMap` の走査順は不定なので、そこから順序を作ってはいけない）。
+    // key -> position in `buckets`. The order is kept on the `buckets` side, and the `HashMap` is
+    // used only for lookup (the iteration order of `HashMap` is undefined, so the order must not be
+    // made from it).
     let mut index: HashMap<K, usize> = HashMap::new();
     let mut buckets: Vec<(K, Vec<T>)> = Vec::new();
     for item in items {
@@ -437,7 +479,8 @@ mod tests {
         items.iter().map(|c| c.name.as_str()).collect()
     }
 
-    /// 単独サイズは 1 バイトも読まずに落ちる。段階比較の一番効く部分。
+    /// A size that stands alone drops without reading even 1 byte. The part of the staged
+    /// comparison that works best.
     #[test]
     fn size_groups_drop_singletons() {
         let groups = group_by_size(vec![
@@ -445,12 +488,12 @@ mod tests {
             candidate("b.txt", 20),
             candidate("c.txt", 10),
         ]);
-        assert_eq!(groups.len(), 1, "サイズ 20 の単独は落ちるべき: {groups:?}");
+        assert_eq!(groups.len(), 1, "the lone size 20 should drop: {groups:?}");
         assert_eq!(groups[0].0, 10);
         assert_eq!(names(&groups[0].1), ["a.txt", "c.txt"]);
     }
 
-    /// 0 バイトどうしも重複として扱う（読む量はゼロ）。
+    /// 0-byte files are also treated as duplicates of each other (the amount read is zero).
     #[test]
     fn zero_byte_files_are_grouped() {
         let groups = group_by_size(vec![candidate("x", 0), candidate("y", 0)]);
@@ -458,8 +501,9 @@ mod tests {
         assert_eq!(groups[0].0, 0);
     }
 
-    /// 群の順序も群内の順序も入力順。**同じフォルダーを 2 回調べたら同じ画面になる**ことの担保で、
-    /// `HashMap` の走査順をそのまま結果にすると崩れる。
+    /// The order of groups and the order within a group are both the input order. It guarantees
+    /// that **investigating the same folder twice gives the same screen**, and it breaks if the
+    /// iteration order of `HashMap` is made the result as it is.
     #[test]
     fn grouping_preserves_input_order() {
         let groups = group_by_size(vec![
@@ -471,16 +515,18 @@ mod tests {
         assert_eq!(
             groups.iter().map(|(size, _)| *size).collect::<Vec<_>>(),
             vec![30, 10],
-            "先に現れたサイズの群が先に来るべき"
+            "the group of the size that appeared first should come first"
         );
         assert_eq!(names(&groups[0].1), ["first", "third"]);
         assert_eq!(names(&groups[1].1), ["second", "fourth"]);
     }
 
-    /// 打ち切った先頭ハッシュと読み切った全体ハッシュは、値が同じでも別の群になる。
+    /// A first-part hash that stopped and a whole hash read to the end become different groups even
+    /// if the value is the same.
     ///
-    /// 同一視すると「先頭 64 KiB が同じ」を「内容が同じ」として報告してしまう。両者が同値に
-    /// なるのは実際に起こりうる——サイズが陳腐化していて、同じサイズ群に長短が混ざった場合。
+    /// Treating them as the same would report "the first 64 KiB are the same" as "the content is
+    /// the same". It can really happen that the two have the same value — when the size is stale
+    /// and long and short files are mixed in the same size group.
     #[test]
     fn truncated_and_complete_hashes_are_never_the_same_group() {
         let hex = "abc123";
@@ -502,11 +548,11 @@ mod tests {
         ]);
         assert!(
             groups.is_empty(),
-            "打ち切りの別は群を分けるべき（分けた結果どちらも単独になる）: {groups:?}"
+            "the difference in stopping should split the groups (after splitting, both are alone): {groups:?}"
         );
     }
 
-    /// 同じ打ち切り状態で値が一致すれば同じ群。
+    /// If the values match in the same stopping state, they are the same group.
     #[test]
     fn hash_groups_collect_equal_digests() {
         let key = |hex: &str| HashKey {
@@ -523,7 +569,7 @@ mod tests {
         assert_eq!(names(&groups[0].1), ["a", "c"]);
     }
 
-    /// 1 件だけ残して消したときに空く量は「サイズ ×（件数 - 1）」。
+    /// The amount freed when only 1 is kept and the rest deleted is "size x (count - 1)".
     #[test]
     fn reclaimable_bytes_keeps_one_copy() {
         let group = DuplicateGroup {
@@ -544,8 +590,9 @@ mod tests {
         assert_eq!(scan.total_reclaimable_bytes(), 200);
     }
 
-    /// 基準を含む群は基準をすべて残すので、空くのは非基準の件数ぶん（PR#2566 レビュー P3）。
-    /// 独立した基準 2 件＋複製 1 件なら、回収できるのは複製 1 件だけ。
+    /// A group that contains a reference keeps all the references, so what is freed is the number
+    /// of non-references (PR#2566 review P3). With 2 independent references + 1 copy, what can be
+    /// reclaimed is only the 1 copy.
     #[test]
     fn reclaimable_bytes_keeps_every_reference() {
         let reference = |name: &str| DuplicateCandidate {
@@ -560,10 +607,11 @@ mod tests {
         assert_eq!(group.reclaimable_bytes(), 100);
     }
 
-    /// 「重複はありません」と言い切れるのは、読めなかったものが 1 つも無いときだけ。
+    /// "There are no duplicates" can be declared only when nothing could not be read.
     ///
-    /// 読めなかった対象は**重複でないことを確かめられていない**ので、言い切りは誤情報になる
-    /// （#643 の「未検証を不一致に数えない」と同じ判断）。
+    /// A target that could not be read has **not been confirmed as not a duplicate**, so declaring
+    /// it would be misinformation (the same decision as "do not count unverified as mismatch" in
+    /// #643).
     #[test]
     fn empty_result_is_conclusive_only_without_unreadable() {
         assert!(DuplicateScan::default().is_conclusively_empty());
@@ -583,7 +631,8 @@ mod tests {
         );
     }
 
-    /// 基準モードでは基準と非基準の両方を含む群だけを残す（全重複モードは 2 件以上）。
+    /// In reference mode only groups containing both a reference and a non-reference are kept
+    /// (all-duplicates mode keeps 2 or more).
     #[test]
     fn keep_group_in_reference_mode_needs_reference_and_copy() {
         let reference = |name: &str| DuplicateCandidate {
@@ -597,16 +646,17 @@ mod tests {
         assert!(keep_group(true, &[reference("r"), plain("a")]));
         assert!(
             !keep_group(true, &[reference("r1"), reference("r2")]),
-            "基準だけの群は残さない"
+            "a group of only references is not kept"
         );
         assert!(
             !keep_group(true, &[plain("a"), plain("b")]),
-            "基準を含まない群は残さない"
+            "a group containing no reference is not kept"
         );
         assert!(!keep_group(true, &[reference("r")]));
     }
 
-    /// 入れ子の起点で同じパスが 2 回現れても 1 件に畳み、最初のものを残す。
+    /// Even if the same path appears twice with nested starting points, it is folded into 1 and the
+    /// first is kept.
     #[test]
     fn dedup_by_path_removes_nested_root_overlap() {
         let mut first = candidate("a", 1);
@@ -616,10 +666,13 @@ mod tests {
         second.source = 1;
         let out = dedup_by_path(vec![first.clone(), candidate("b", 1), second]);
         assert_eq!(names(&out), ["a", "b"]);
-        assert_eq!(out[0], first, "先勝ちで入力順を保つ");
+        assert_eq!(
+            out[0], first,
+            "the first one wins and the input order is kept"
+        );
     }
 
-    // ---- ハッシュのキャッシュ（#2565） ----
+    // ---- Hash cache (#2565) ----
 
     fn mock_fs() -> Arc<dyn FileSystem> {
         Arc::new(crate::tests::mocks::MockFileSystem::new(vec![]))
@@ -629,7 +682,7 @@ mod tests {
         SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs)
     }
 
-    /// 日時の分かる候補（キャッシュの対象）。
+    /// A candidate whose time is known (a target of the cache).
     fn dated(name: &str, size: u64, secs: u64) -> DuplicateCandidate {
         DuplicateCandidate {
             modified: Some(at(secs)),
@@ -644,7 +697,8 @@ mod tests {
         }
     }
 
-    /// 日時を持たない FS の候補は書きも引きもしない（同じ値を書いても当たらない）。
+    /// A candidate on an FS that has no time neither writes nor reads (even if the same value is
+    /// written, it does not hit).
     #[test]
     fn cache_misses_when_modified_is_unknown() {
         let cache = DuplicateHashCache::new();
@@ -656,11 +710,11 @@ mod tests {
         assert_eq!(cache.lookup_whole(&fs, &c), None);
         assert!(
             cache.entries.lock().unwrap().is_empty(),
-            "書き込み自体が起きない"
+            "no write happens at all"
         );
     }
 
-    /// サイズか日時のどちらかが変われば使わない。書き直すと古い欄は消える。
+    /// If either the size or the time changes, it is not used. Writing again drops the old fields.
     #[test]
     fn cache_misses_when_size_or_modified_changed() {
         let cache = DuplicateHashCache::new();
@@ -671,22 +725,28 @@ mod tests {
         assert_eq!(
             cache.lookup_whole(&fs, &dated("a", 11, 100)),
             None,
-            "サイズ違い"
+            "different size"
         );
         assert_eq!(
             cache.lookup_whole(&fs, &dated("a", 10, 101)),
             None,
-            "日時違い"
+            "different time"
         );
 
-        // 新しい版の先頭を書くと、古い版の全体は残らない（版を混ぜない）。
+        // Writing the first part of the new version leaves no whole of the old version (versions
+        // are not mixed).
         let newer = dated("a", 10, 200);
         cache.store_head(&fs, &newer, &head("h2", true));
         assert_eq!(cache.lookup_whole(&fs, &newer), None);
-        assert_eq!(cache.lookup_whole(&fs, &c), None, "古い版はもう引けない");
+        assert_eq!(
+            cache.lookup_whole(&fs, &c),
+            None,
+            "the old version can no longer be looked up"
+        );
     }
 
-    /// 打ち切った先頭ハッシュは全体として返さない。読み切った先頭は全体としても返す。
+    /// A first-part hash that stopped is not returned as the whole. A first part read to the end is
+    /// also returned as the whole.
     #[test]
     fn cache_keeps_head_and_whole_apart() {
         let cache = DuplicateHashCache::new();
@@ -697,10 +757,10 @@ mod tests {
         assert_eq!(
             cache.lookup_whole(&fs, &big),
             None,
-            "先頭一致を内容一致にしない"
+            "a first-part match is not made a content match"
         );
 
-        // 同じ版に全体を足しても先頭は残る。
+        // Adding the whole to the same version leaves the first part.
         cache.store_whole(&fs, &big, "w");
         assert_eq!(cache.lookup_head(&fs, &big), Some(head("h", true)));
         assert_eq!(cache.lookup_whole(&fs, &big).as_deref(), Some("w"));
@@ -710,7 +770,8 @@ mod tests {
         assert_eq!(cache.lookup_whole(&fs, &small).as_deref(), Some("s"));
     }
 
-    /// 同じパスでも別の FS インスタンスなら当たらない。FS が消えたら当たらない。
+    /// Even for the same path, it does not hit on a different FS instance. It does not hit once the
+    /// FS is gone.
     #[test]
     fn cache_is_per_filesystem_instance() {
         let cache = DuplicateHashCache::new();
@@ -721,10 +782,11 @@ mod tests {
         assert_eq!(
             cache.lookup_whole(&other, &c),
             None,
-            "別の書庫の同じ相対パス等"
+            "the same relative path in another archive, etc."
         );
 
-        // FS が消えたら、そのエントリは使えない（`Weak` が割り当てを握るので番地は再利用されない）。
+        // Once the FS is gone, that entry cannot be used (the `Weak` holds the allocation, so the
+        // address is not reused).
         let gone = mock_fs();
         let key = (DuplicateHashCache::fs_addr(&gone), c.path.clone());
         cache.store_whole(&gone, &c, "x");
@@ -732,10 +794,11 @@ mod tests {
             |cache: &DuplicateHashCache| cache.entries.lock().unwrap()[&key].matches(10, at(1));
         assert!(live(&cache));
         drop(gone);
-        assert!(!live(&cache), "消えた FS のエントリは使えない");
+        assert!(!live(&cache), "the entry of a gone FS cannot be used");
     }
 
-    /// 基準ファイルは引きも書きもしない（一覧が古いままでも当たってしまうため）。
+    /// A reference file neither reads nor writes (because it would hit even if the list stays
+    /// stale).
     #[test]
     fn cache_ignores_references() {
         let cache = DuplicateHashCache::new();
@@ -746,15 +809,22 @@ mod tests {
             ..plain.clone()
         };
         cache.store_whole(&fs, &reference, "r");
-        assert!(cache.entries.lock().unwrap().is_empty(), "基準は書かない");
+        assert!(
+            cache.entries.lock().unwrap().is_empty(),
+            "references are not written"
+        );
 
         cache.store_whole(&fs, &plain, "w");
-        assert_eq!(cache.lookup_whole(&fs, &reference), None, "基準は引かない");
+        assert_eq!(
+            cache.lookup_whole(&fs, &reference),
+            None,
+            "references are not looked up"
+        );
         assert_eq!(cache.lookup_whole(&fs, &plain).as_deref(), Some("w"));
     }
 
-    /// 上限に達したら、まず FS が消えたエントリを捨てる。生きているものだけで満杯なら全部捨てる。
-    /// どちらでも、新しく書いた 1 件は残る。
+    /// On reaching the limit, first the entries whose FS is gone are dropped. If it is full with
+    /// only living ones, everything is dropped. Either way, the 1 newly written entry remains.
     #[test]
     fn cache_evicts_dead_entries_first_then_clears_when_full() {
         let cache = DuplicateHashCache::with_capacity(2);
@@ -768,7 +838,7 @@ mod tests {
         assert_eq!(
             cache.lookup_whole(&live, &dated("a", 1, 1)).as_deref(),
             Some("a"),
-            "生きているエントリは残す"
+            "living entries remain"
         );
         assert_eq!(cache.entries.lock().unwrap().len(), 2);
 
@@ -776,7 +846,7 @@ mod tests {
         assert_eq!(
             cache.lookup_whole(&live, &dated("a", 1, 1)),
             None,
-            "満杯なら全部捨てる"
+            "everything is dropped if full"
         );
         assert_eq!(
             cache.lookup_whole(&live, &dated("d", 1, 1)).as_deref(),
@@ -784,7 +854,8 @@ mod tests {
         );
         assert_eq!(cache.entries.lock().unwrap().len(), 1);
 
-        // 既にあるキーの上書きは上限に数えない（捨てずに書き換える）。
+        // Overwriting an existing key does not count toward the limit (it is rewritten without
+        // dropping).
         cache.store_whole(&live, &dated("e", 1, 1), "e");
         cache.store_whole(&live, &dated("e", 1, 1), "e2");
         assert_eq!(

@@ -1,36 +1,43 @@
-//! ジョブ側のマスク照合（#2577）。保持スコープ（#2229）・条件付きコピー / 移動（#1451）・
-//! 条件付き削除（#2240）・フォルダーサイズの「配下を絞る照合語」を、メタデータ条件
-//! （`width:` / `height:` / `pages:` / `taken:` / `title:` / `artist:` / `album:`, #2572）も含めて
-//! 評価する。
+//! Mask matching on the job side (#2577). It evaluates the matching terms that "narrow the items
+//! below" in the held scope (#2229), conditional copy / move (#1451), conditional deletion (#2240)
+//! and folder size, including the metadata conditions (`width:` / `height:` / `pages:` / `taken:` /
+//! `title:` / `artist:` / `album:`, #2572) as well.
 //!
-//! [`ItemCondition::parse`] はメタデータ条件を落とす（値の読み取りに 1 件ごとの I/O が要る）ので、
-//! ジョブ側で名前・サイズ・日付だけの照合をすると条件が黙って消える。ここではジョブ（COM 初期化済みの
-//! ワーカースレッド）が 1 件ずつ [`RoleResolver`] で値を読んで評価する。
+//! [`ItemCondition::parse`] drops the metadata conditions (reading the values needs I/O for each
+//! item), so if the job matched on name, size and date only, the conditions would silently
+//! disappear. Here the job (a worker thread with COM initialized) reads the values one item at a
+//! time with a [`RoleResolver`] and evaluates them.
 //!
-//! # 安い条件を先に通す
+//! # Pass the cheap conditions first
 //!
-//! メタデータの読み取りは項目ごとにプロパティハンドラーが本文を開く I/O。名前・サイズ・日付・
-//! 種類など読まずに判定できる条件（[`SubtreeMask::parse`] の `cheap`）を先に当て、落ちた項目では
-//! リゾルバを呼ばない。
+//! Reading metadata is I/O in which the property handler opens the body for each item. The
+//! conditions that can be decided without reading, such as name, size, date and kind (the `cheap`
+//! of [`SubtreeMask::parse`]), are applied first, and the resolver is not called for an item that
+//! fails them.
 //!
-//! # 読まない項目
+//! # Items that are not read
 //!
-//! フォルダー・`..`・絶対パスでない項目・シェルで指せない異常名の項目は値を読まず、メタデータ条件
-//! には不一致とする（検索 FS の `metadata_matches` と同じ規則）。相対パス（クラウドのフラット ID・
-//! 書庫・SFTP の境界パス）を Win32 に渡すとカレントディレクトリ基準で別物を読み、末尾ピリオド等の
-//! 異常名は正規化で別物（`a.jpg.` → `a.jpg`）を読むため。ローカル実体の無い起点ではメタデータ条件は
-//! 0 件になる（一覧の即時フィルター・検索と同じ）。
+//! Folders, `..`, items that are not absolute paths, and items with an abnormal name that cannot be
+//! addressed by the shell are not read, and they are treated as a mismatch for metadata conditions
+//! (the same rule as `metadata_matches` of the search FS). If a relative path (a cloud flat ID, or
+//! the boundary path of an archive or SFTP) were passed to Win32, it would read something else
+//! relative to the current directory, and an abnormal name such as one with a trailing period would
+//! be normalized into something else (`a.jpg.` -> `a.jpg`). For a starting point with no local
+//! entity, metadata conditions give 0 items (the same as the immediate filter and the search of the
+//! list).
 
 use crate::application::item_condition::{ItemCondition, ItemConditionMatcher};
 use crate::application::roles_updater::{RoleItem, RoleKind, RoleResolver, RoleValue};
 use crate::domain::file_system::{FileItem, FileType};
 use crate::domain::item_metadata::MetadataSortValues;
 
-/// マスクの解釈結果。メタデータを読まない部分（`cheap`）と、読む部分を含む完全な条件（`full`）を持つ。
+/// The parsed result of a mask. It holds the part that does not read metadata (`cheap`) and the
+/// complete condition including the part that reads (`full`).
 pub struct SubtreeMask {
-    /// メタデータ条件を落とした条件。読まずに判定できる。
+    /// The condition with the metadata conditions dropped. It can be decided without reading.
     cheap: ItemCondition,
-    /// メタデータ条件を含む完全な条件。メタデータ条件が無ければ `None`。
+    /// The complete condition including the metadata conditions. `None` if there are no metadata
+    /// conditions.
     full: Option<ItemCondition>,
 }
 
@@ -42,17 +49,17 @@ impl SubtreeMask {
         Self { cheap, full }
     }
 
-    /// 何も絞らないか（全ファイル一致）。
+    /// Whether it narrows nothing (all files match).
     pub fn is_empty(&self) -> bool {
         self.cheap.is_empty() && self.full.is_none()
     }
 
-    /// 照合にメタデータの読み取りが要るか。
+    /// Whether matching needs to read metadata.
     pub fn reads_metadata(&self) -> bool {
         self.full.is_some()
     }
 
-    /// 1 回の走査で使い回す照合器を組む（[`ItemCondition::matcher`] と同じ理由）。
+    /// Builds a matcher to reuse in one scan (for the same reason as [`ItemCondition::matcher`]).
     pub fn matcher<'a>(&'a self, resolver: &'a dyn RoleResolver) -> SubtreeMaskMatcher<'a> {
         SubtreeMaskMatcher {
             cheap: self.cheap.matcher(),
@@ -62,7 +69,7 @@ impl SubtreeMask {
     }
 }
 
-/// [`SubtreeMask::matcher`] で作る照合器。
+/// The matcher made by [`SubtreeMask::matcher`].
 pub struct SubtreeMaskMatcher<'a> {
     cheap: ItemConditionMatcher<'a>,
     full: Option<ItemConditionMatcher<'a>>,
@@ -70,7 +77,8 @@ pub struct SubtreeMaskMatcher<'a> {
 }
 
 impl SubtreeMaskMatcher<'_> {
-    /// 項目がマスクを満たすか。安い条件で落ちる項目ではリゾルバを呼ばない。
+    /// Whether an item satisfies the mask. The resolver is not called for an item that fails the
+    /// cheap conditions.
     pub fn matches(&self, item: &FileItem) -> bool {
         let name_lower = item.name.to_lowercase();
         if !self.cheap.matches(item, &name_lower) {
@@ -83,7 +91,8 @@ impl SubtreeMaskMatcher<'_> {
         full.matches_with_metadata(item, &name_lower, values.as_ref())
     }
 
-    /// 読めない項目（上の「読まない項目」）と読み取りに失敗した項目は `None`。
+    /// `None` for an item that cannot be read (the "Items that are not read" above) and an item
+    /// whose read failed.
     fn read_metadata(&self, item: &FileItem) -> Option<MetadataSortValues> {
         if item.is_dir()
             || item.file_type == FileType::ParentDir
@@ -117,7 +126,7 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
 
-    /// パス → 幅の表を引く偽リゾルバ。呼ばれたパスを記録する。
+    /// A fake resolver that looks up a path -> width table. It records the paths that were called.
     #[derive(Default)]
     struct FakeResolver {
         widths: HashMap<PathBuf, u32>,
@@ -157,7 +166,11 @@ mod tests {
         assert!(mask.reads_metadata());
         let matcher = mask.matcher(&resolver);
         assert!(!matcher.matches(&file(r"C:\w\a.txt")));
-        assert_eq!(resolver.calls(), 0, "名前で落ちる項目では読まない");
+        assert_eq!(
+            resolver.calls(),
+            0,
+            "an item that fails on name is not read"
+        );
     }
 
     #[test]
@@ -186,11 +199,20 @@ mod tests {
             .insert(PathBuf::from(r"C:\w\small.jpg"), 800);
         let mask = SubtreeMask::parse("*.jpg width:>1000");
         let matcher = mask.matcher(&resolver);
-        assert!(matcher.matches(&file(r"C:\w\big.jpg")), "値あり一致");
-        assert!(!matcher.matches(&file(r"C:\w\small.jpg")), "値あり不一致");
-        assert!(!matcher.matches(&file(r"C:\w\none.jpg")), "値なしは不一致");
+        assert!(
+            matcher.matches(&file(r"C:\w\big.jpg")),
+            "value present, match"
+        );
+        assert!(
+            !matcher.matches(&file(r"C:\w\small.jpg")),
+            "value present, mismatch"
+        );
+        assert!(
+            !matcher.matches(&file(r"C:\w\none.jpg")),
+            "no value is a mismatch"
+        );
 
-        // メタデータ条件の無いマスクは読まない。
+        // A mask with no metadata conditions does not read.
         let before = resolver.calls();
         let plain = SubtreeMask::parse("*.jpg");
         assert!(!plain.reads_metadata());
