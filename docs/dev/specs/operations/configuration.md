@@ -182,8 +182,8 @@ Google Drive と Box は Bring-your-own credentials 方式で、`client_id` を 
 > （既存値を優先し移行しない）へ入る。したがって移行時の config 再保存に失敗すると、その平文は
 > 以後の起動でも除去されない。手元の `config.toml` から `client_secret` 行を手動で削除するか、
 > 設定ダイアログで入力し直して保存する（DPAPI へ書き直され、toml には出力されない）。
-登録手順は [Google Drive 仕様](../filesystem/google_drive.md#30-認証情報の登録bring-your-own-credentials) /
-[Box 仕様](../filesystem/box.md#30-認証情報の登録bring-your-own-credentials) を参照。
+登録手順は [Google Drive 仕様](../filesystem/google_drive.md#30-registering-credentials-bring-your-own-credentials) /
+[Box 仕様](../filesystem/box.md#30-registering-credentials-bring-your-own-credentials) を参照。
 
 `enabled` は左ペインのツリールートへそのサービスを表示するかのトグルで、
 `None`（未設定）は**無効扱い＝既定オフ**。判定は `AppConfig` のヘルパー
@@ -215,7 +215,7 @@ config を人が読んで分かるようにしてある。
 
 Apps Script（`json`）と Vids（`mp4`）は Drive が 1 形式しか返さないため設定を持たない。
 選択がどう書き出す側へ届くかは
-[Google Drive 仕様 5.3.1](../filesystem/google_drive.md#531-書き出しopen_export1874) を参照。
+[Google Drive 仕様 5.3.1](../filesystem/google_drive.md#531-export-open_export-1874) を参照。
 
 #### RegisteredFolder
 
@@ -2879,7 +2879,7 @@ command = '"C:\Program Files\WinMerge\WinMergeU.exe" /u /e'
 ネットワーク共有を列挙する前に、サーバーの TCP 445 へ短い予算で接続を試みる（#1376）。
 応答が無ければ OS の長いタイムアウト（到達不能 IP の UNC は初回約 21 秒）を待たずに
 `AppError::NetworkUnreachable`（トースト）で失敗させる。仕組みは
-[SMB 仕様 §8](../filesystem/smb.md#8-到達性の事前チェック1376) を参照。セクションごと無い設定ファイルは既定として扱う。
+[SMB 仕様 §8](../filesystem/smb.md#8-reachability-pre-check-1376) を参照。セクションごと無い設定ファイルは既定として扱う。
 
 | フィールド | 型 | 意味 |
 | --- | --- | --- |
@@ -3708,7 +3708,7 @@ Azure ポータルでアプリ（**パブリッククライアント**）を登�
    と `[onedrive].client_id` に設定する。
 6. 特定テナントへ固定したい場合のみ `[sharepoint].tenant_id` に GUID／ドメインを指定する。未設定・空なら
    `common` で動作する。OneDrive for Business は `[sharepoint]` と同じ AuthService を共有するため、
-   tenant は `[sharepoint].tenant_id` で決まる（[OAuth 仕様](../auth/oauth.md#tenant_id-の解決と配布既定)）。
+   tenant は `[sharepoint].tenant_id` で決まる（[OAuth 仕様](../auth/oauth.md#resolving-tenant_id-and-the-shipped-default)）。
 
 > `client_id` 未設定時は NextFiler 既定のパブリッククライアントが使われるため、まず試すだけなら
 > 設定なしでも動作する。独自アプリを使う場合のみ上記を登録する。
@@ -3717,7 +3717,7 @@ Azure ポータルでアプリ（**パブリッククライアント**）を登�
 
 GCP プロジェクトで「デスクトップアプリ」型 OAuth クライアントを発行し、`client_id` /
 `client_secret` を登録する（Bring-your-own credentials）。手順の詳細は
-[Google Drive 仕様 §3.0](../filesystem/google_drive.md#30-認証情報の登録bring-your-own-credentials) を参照。
+[Google Drive 仕様 §3.0](../filesystem/google_drive.md#30-registering-credentials-bring-your-own-credentials) を参照。
 
 - `client_id` は `config.toml` の `[google_drive].client_id` に設定する。
 - `client_secret` は **`config.toml` に書かない**。設定ダイアログ →「ネットワーク」＞「Google Drive」から
@@ -3727,7 +3727,7 @@ GCP プロジェクトで「デスクトップアプリ」型 OAuth クライア
 
 [Dropbox App Console](https://www.dropbox.com/developers/apps) でアプリを作成し、**App key** を取得する。
 PKCE フローのため **App secret は不要**。手順の詳細は
-[Dropbox 仕様 §3.3](../filesystem/dropbox.md#33-oauth-フローpkce) を参照。
+[Dropbox 仕様 §3.3](../filesystem/dropbox.md#33-oauth-flow-pkce) を参照。
 
 - App key を `config.toml` の `[dropbox].client_id` に設定する（設定一覧の `dropbox.client_id` でもよい。
   反映は再起動後）。未設定・空文字 `""`・空白のみなら未構成で、ログインを始めずに登録を促す案内を出す
@@ -3740,7 +3740,7 @@ PKCE フローのため **App secret は不要**。手順の詳細は
 **ユーザー認証（OAuth 2.0）** を選んで `client_id` / `client_secret` を取得する。Box の OAuth 2.0 は confidential client
 （token 交換に `client_secret` が必須）で PKCE 非対応のため、Google Drive と同じ
 Bring-your-own credentials 方式を採る。手順の詳細は
-[Box 仕様 §3.0](../filesystem/box.md#30-認証情報の登録bring-your-own-credentials) を参照。
+[Box 仕様 §3.0](../filesystem/box.md#30-registering-credentials-bring-your-own-credentials) を参照。
 
 - `client_id` は `config.toml` の `[box].client_id` に設定する。
 - `client_secret` は **`config.toml` に書かない**。設定ダイアログ →「ネットワーク」＞「Box」から入力すると

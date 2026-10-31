@@ -24,19 +24,7 @@ use nextfiler::infrastructure::i18n::contains_japanese;
 /// Remove a line when the document is translated; never add one.
 const PENDING_JA: &[&str] = &[
     // D3 #2595 — developer documents
-    "docs/dev/specs/auth/credentials.md",
-    "docs/dev/specs/auth/oauth.md",
-    "docs/dev/specs/auth/overview.md",
     "docs/dev/specs/features.md",
-    "docs/dev/specs/filesystem/box.md",
-    "docs/dev/specs/filesystem/dropbox.md",
-    "docs/dev/specs/filesystem/google_drive.md",
-    "docs/dev/specs/filesystem/onedrive.md",
-    "docs/dev/specs/filesystem/path_handling.md",
-    "docs/dev/specs/filesystem/pcloud.md",
-    "docs/dev/specs/filesystem/sharepoint.md",
-    "docs/dev/specs/filesystem/smb.md",
-    "docs/dev/specs/filesystem/wpd.md",
     "docs/dev/specs/operations/chunk_upload.md",
     "docs/dev/specs/operations/commands.md",
     "docs/dev/specs/operations/configuration.md",

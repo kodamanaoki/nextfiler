@@ -173,7 +173,7 @@ flow's `serve_callback`.
    (unlike the authorization code flow, which ends after 1 connection, this receives 2 or more, so `accept` is repeated until the authorization response arrives. The deadline is 120 seconds).
 4. **A token whose `state` does not match is treated as a failure** (a CSRF in which someone else sends a token to the port that is being listened on; RFC 6749 §10.12).
    A refusal (`access_denied`) or an error response saves nothing, so `state` is not checked for it.
-5. The response's `hostname` (`api` / `eapi`) is not saved. The FS side decides the region per request ([pCloud specification §4](../filesystem/pcloud.md#4-リージョンの解決)).
+5. The response's `hostname` (`api` / `eapi`) is not saved. The FS side decides the region per request ([pCloud specification §4](../filesystem/pcloud.md#4-region-resolution)).
 
 ### Driving from a synchronous call
 

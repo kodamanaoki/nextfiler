@@ -78,7 +78,7 @@ When the user opens an archive file:
 > `archive://` item of the jump list (#799), and session restore.
 
 `SchemeProvider` has one more method, `is_archive_file()`. When decomposing a path from argv / IPC
-([`from_physical_resolving_archives`](../specs/filesystem/path_handling.md) (the section on resolving archive components of a physical path, §3.3, #1199)), it is the predicate that checks **against the real thing**
+([`from_physical_resolving_archives`](../specs/filesystem/path_handling.md#33-resolving-archive-components-from-a-physical-path--from_physical_resolving_archives-issue-1199) (§3.3, #1199)), it is the predicate that checks **against the real thing**
 whether "it is fine to enter beyond this component as an archive": for a physical path it uses
 `local_fs`, and for an entry inside an archive it opens the parent archive and looks up the kind with `get_item()`. The order of decision is unified into
 `is_enterable_archive_item()` (directory check → extension), which is the same as the order in which `list_directory`
