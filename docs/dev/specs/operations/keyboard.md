@@ -1,385 +1,434 @@
-# キーボードショートカット一覧
+# Keyboard Shortcuts
 
-NextFiler で使用できるキーボードショートカットの一覧です。
+A list of the keyboard shortcuts available in NextFiler.
 
-**アプリ内でも `F1` で同じ一覧を開けます**（#906）。そちらはカテゴリ別・日英対応で、
-`config.toml` の `[keybindings]` で再割当したキーもそのまま反映されます。本ドキュメントは
-既定の割当と、その背景（フォールバック規則・ツリーでの挙動の内訳）を説明する読み物です。
+**The same list can also be opened inside the app with `F1`** (#906). That list is grouped by
+category, available in Japanese and English, and reflects keys reassigned in `[keybindings]` of
+`config.toml` as they are. This document is a reading aid that explains the default assignments and
+their background (the fallback rules and the breakdown of what happens in the tree).
 
-## 全般 / ナビゲーション
+## General / Navigation
 
-| キー | 動作 |
+| Key | Action |
 | :--- | :--- |
-| **F1** | キーボードショートカット一覧を開く（`Esc` で閉じる）。**アドレスバーや Omnibar に入力中でも効く**（フォーカスに依らない唯一の束縛テーブル由来コマンド）。ただし**ビュー内でその場編集中（`F2`）は効かない**——ダイアログへフォーカスが移ると打ちかけの名前で改名が確定してしまうため。メニューバーの「ヘルプ > キーボードショートカット一覧」・コマンドパレットからも開ける |
-| **Space** | 選択状態の切り替え (トグル) |
-| **Enter** | カーソル行のアイテムを開く (フォルダーなら移動、ファイルなら実行) |
-| **Backspace** | 親フォルダーへ移動。設定 `[filter] clear_on_go_up`（既定オフ）をオンにすると、即時フィルターで絞り込み中は**まずフィルター解除**に充てられ、もう一度押して親フォルダーへ移動する。**保持フィルター（#1347）は解除しない**——フォルダーを移っても保持中の照合語はそのまま効き続ける。設定 `[navigation] root_backspace_drives`（既定オフ, #1482）をオンにすると、親の無い場所（UNC 共有のルート・クラウドのルート・`cloud://` 等）では `drives://`（ドライブ一覧）へ移動する。詳細は [commands.md § 親ディレクトリへ移動](commands.md#親ディレクトリへ移動) 参照 |
-| **↑ / ↓** | カーソルを上下へ移動。端では止まる。設定 `[navigation] wrap_cursor`（既定オフ, #1482）をオンにすると、先頭で `↑`・末尾で `↓` を押したとき反対の端へ回る（`Shift` 併用・`PageUp` / `PageDown` は回らない） |
-| **← / →** | 詳細表示では既定で何もしない（グループ表示中は折りたたみ / 展開、グリッドでは水平移動）。設定 `[navigation] side_arrow_go_up`（既定オフ, #1482）をオンにすると、グループ表示していない詳細表示で**左ペインの `←`・右ペインの `→`** が親フォルダーへの移動になる。詳細は [configuration.md の 1.17](configuration.md#117-移動の既定動作navigation) 参照 |
-| **F5** | 最新の情報に更新（アクティブペインを再列挙。ツリーにフォーカスがあってもアクティブペインが対象） |
-| **Alt+←** | 履歴を戻る（アクティブペイン。マウスの戻るボタンと同じコマンド） |
-| **Alt+→** | 履歴を進む（アクティブペイン。マウスの進むボタンと同じコマンド） |
-| **Alt+↓** | 履歴の一覧をポップアップで開き、選んだ地点へ直接移動する（アクティブペイン。数字キー `1`〜`9` で即決）。詳細は [commands.md § 履歴の一覧](commands.md#履歴の一覧) 参照 |
-| **\\ (バックスラッシュ)** | ドライブのルートへ移動 |
-| **Ctrl+←** | 前の有効ドライブのルートへ移動（ドライブレター順。先頭で押すと末尾へ巡回）。詳細は [commands.md § 前後のドライブへ移動](commands.md#前後のドライブへ移動) 参照 |
-| **Ctrl+→** | 次の有効ドライブのルートへ移動（末尾で押すと先頭へ巡回） |
-| **Home** | すべてマーク / すべて解除 |
-| **Shift+Home** | マークを反転（`..` を除く全項目を各々反転） |
-| **Ctrl+Home** / **Ctrl+End** | カーソルを先頭 / 末尾の項目へ移動（#1390。マークには触れない）。ツリーにフォーカスがあれば先頭 / 末尾のノードへ移る。詳細は [commands.md § 先頭 / 末尾へ移動](commands.md#先頭--末尾へ移動) 参照 |
-| **Ctrl+Shift+Home** / **Ctrl+Shift+End** | 先頭 / 末尾まで範囲選択しながら移動（通過区間のチェックも連動。範囲外の既存マークは残す。ツリーでは範囲選択せず移動だけ） |
-| **G** | パターンでマーク。Omnibar にパターンを入力し、Enter で該当項目をマークする（既定は既存のマークを保持した加算）。`-D` / `-F` で種別を限定、`-U` で解除、`-!` で反転、`m/…/` で正規表現。入力欄には直前のパターンが復元される。登録済みプリセットは「プリセットでマーク」（メニュー / コマンドパレット）から呼び出す。詳細は[コマンド仕様](commands.md#パターンでマーク) |
-| **Tab** / **Shift+Tab** | フォーカスを循環切り替え（アドレスバー → コマンドバー → フォルダーバー（表示中だけ。#1431） → ツリービュー → Pane 0 → Pane 1 → プレビュー → アドレスバー）。`Shift+Tab` は逆回り。ツリービュー非表示時はツリービューを飛ばす（プレビューも同様に、閉じているときは並びから抜ける。#1362）。アドレスバーへ立ち寄るとパス編集モード（現在パスが全選択）になり、離れるとパンくず表示へ戻る。フィルター / コマンドパレット / 検索 / マークの各入力モード中だけは、`Tab` が呼び出し元のビューへ戻る。**アドレスバーでサブフォルダー補完の候補が開いている間は `Tab` が候補の確定になる**（#1377、フォーカス循環より先に消費される）。詳細は [commands.md § ペイン切り替え](commands.md#ペイン切り替え) 参照 |
-| **F6** | 反対側のペインへフォーカスを移す（#1404）。表示パスは動かさず、帯・ツリー・プレビューを経由せずにペイン間だけを往復する。アクティブペインを基準に「もう一方」を決めるので、ツリーやアドレスバーにいるときも効く。**アドレスバーに入力中・プレビュー本文にいるときも効く**（`F1` / `F3` と同じフォーカス非依存の許可リスト）。シングルペイン表示では移る先が無いのでトーストで何もしない。左右の絶対指定 `focus-left-pane` / `focus-right-pane` は既定キーを持たず、コマンドパレットか `[keybindings]` から。詳細は [commands.md § 反対側のペインへフォーカス](commands.md#反対側のペインへフォーカス) 参照 |
-| **L** | 指定場所へ移動 (Go to Location) |
-| **Ctrl+B** | 登録フォルダーダイアログを開く（#2585 で `Shift+L` から移した） |
-| **Escape** | 終了確認ダイアログを表示し、「はい」で終了する。ただし各モード（パス編集 / 即時フィルター / ツリーの絞り込み / 検索 / コマンドパレット / マーク / タブ一覧）・インクリメンタルサーチ（#2276）・ドラッグ＆ドロップ・矩形選択が進行中のときは、それを解除するだけで確認は出ない。**保持フィルター（#1347）中は、モード無しの `Escape` がまず保持を解除する**（終了確認は出ない）。詳細は [commands.md § アプリ終了](commands.md#アプリ終了) 参照 |
-| **Shift+A-Z** | インクリメンタルサーチ開始（同じ文字で次のマッチへ移動）。詳細は [incremental_search.md](incremental_search.md) 参照。修飾キーは `[incremental_search]` で変えられる（#1380）。検索中だけ `↑`/`↓`（前/次の一致）・`Ctrl+Space`（一致を全マーク）・`Tab`（前方一致/部分一致）・`Shift+Space`（マークした項目だけを対象）が効く（#2293。[検索中の操作](incremental_search.md#検索中の操作2293)） |
-| **Ctrl+Shift+A-Z** | 逆方向インクリメンタルサーチ（前のマッチへ移動）。修飾キーは正方向とは独立に変えられる |
-| **/** | 即時フィルター。入力語で現在の一覧を絞り込む（`Enter` でリストへ戻り絞り込みは維持、`Escape` で解除。設定次第で `Backspace` でも解除できる）。入力中に **Shift+Enter** で今の照合語を保持へ移す（入力を空にして押すと保持を解除）。保持中は `/` で保持語が入った状態で入力が始まる（#1347）。**ツリーにフォーカスがあるときの `/` は、一覧ではなくツリーを絞り込む `tree-filter`**（#1447。`Enter` / `Shift+Enter` は絞り込みを維持したままツリーへフォーカスを移し、`Escape` で解除。詳細は [commands.md § 即時フィルター](commands.md#即時フィルター)） |
-| **S** / **Ctrl+F** | 検索モード。検索語を入力し、`Enter` で `search://` の結果一覧へ移動する（`Ctrl+F` は #2587） |
-| **Ctrl+L** | アドレスバーへフォーカスしてパス編集モードにする（#2587。`Tab` 巡回でも到達できる） |
-| **Ctrl+A** | すべて選択（#2587。一覧専用。ツリーでは横取りされるだけで何も起きない） |
-| **Ctrl+Z** / **Ctrl+Y** | 取り消し / やり直し（#2587。`Z` / `Y` 単押しは #2586 で外れた） |
-| **:** | コマンドパレット。コマンド名で絞り込んで実行する（キー割当を持たないコマンドもここから実行できる） |
+| **F1** | Open the keyboard shortcuts list (close it with `Esc`). **Works even while typing in the address bar** (the only command derived from the binding table that does not depend on focus). However, **it does not work during in-place editing in the view (`F2`)**, because moving the focus to a dialog would commit the rename with the half-typed name. It can also be opened from the menu bar's "Help > Keyboard Shortcuts" and from the command palette |
+| **Space** | Toggle the selection state |
+| **Enter** | Open the item on the cursor row (navigate into a folder, run a file) |
+| **Backspace** | Go to the parent folder. When the setting `[filter] clear_on_go_up` (default off) is on, while the list is narrowed by a quick filter the key is spent on **clearing the filter first**, and pressing it again goes to the parent folder. **A held filter (#1347) is not cleared**: the held matching term stays in effect when you change folders. When the setting `[navigation] root_backspace_drives` (default off, #1482) is on, in a place that has no parent (the root of a UNC share, the root of a cloud, `cloud://`, and so on) it goes to `drives://` (the drive list). For details see [commands.md § Go to parent folder](commands.md) |
+| **↑ / ↓** | Move the cursor up and down. It stops at the ends. When the setting `[navigation] wrap_cursor` (default off, #1482) is on, pressing `↑` at the top or `↓` at the bottom wraps to the opposite end (it does not wrap with `Shift` or with `PageUp` / `PageDown`) |
+| **← / →** | In the details view they do nothing by default (they collapse / expand while the groups are shown, and move horizontally in the grid). When the setting `[navigation] side_arrow_go_up` (default off, #1482) is on, in a details view that is not showing groups **`←` in the left pane and `→` in the right pane** go to the parent folder. For details see [configuration.md, 1.17](configuration.md#117-default-navigation-behavior-navigation) |
+| **F5** | Refresh to the latest information (re-enumerates the active pane; the active pane is the target even when the tree has the focus) |
+| **Alt+←** | Go back in the history (active pane; the same command as the mouse's back button) |
+| **Alt+→** | Go forward in the history (active pane; the same command as the mouse's forward button) |
+| **Alt+↓** | Open the history list in a popup and go directly to the point you pick (active pane; the digit keys `1` to `9` choose immediately). For details see [commands.md § History list](commands.md) |
+| **\\ (backslash)** | Go to the root of the drive |
+| **Ctrl+←** | Go to the root of the previous available drive (in drive-letter order; pressed at the first one it wraps around to the last). For details see [commands.md § Go to previous / next drive](commands.md) |
+| **Ctrl+→** | Go to the root of the next available drive (pressed at the last one it wraps around to the first) |
+| **Home** | Mark all / unmark all |
+| **Shift+Home** | Invert the marks (every item except `..` is inverted individually) |
+| **Ctrl+Home** / **Ctrl+End** | Move the cursor to the first / last item (#1390; marks are not touched). When the tree has the focus, it moves to the first / last node. For details see [commands.md § Go to first / last](commands.md) |
+| **Ctrl+Shift+Home** / **Ctrl+Shift+End** | Move to the first / last item while extending a range selection (the checks along the way follow; existing marks outside the range are kept). In the tree it only moves, without a range selection |
+| **G** | Mark by pattern. Enter a pattern in the address bar and press Enter to mark the matching items (by default this adds to the existing marks). `-D` / `-F` limit the kind, `-U` unmarks, `-!` inverts, and `m/…/` is a regular expression. The previous pattern is restored in the input field. Registered presets are called from "Mark by Preset" (menu / command palette). For details see [the command specification](commands.md) |
+| **Tab** / **Shift+Tab** | Cycle the focus (address bar → command bar → folder bar (only while shown; #1431) → tree view → Pane 0 → Pane 1 → preview → address bar). `Shift+Tab` goes the other way round. When the tree view is hidden, the tree view is skipped (likewise the preview drops out of the order while it is closed; #1362). Stopping at the address bar puts it in path edit mode (the current path is fully selected), and leaving it returns to the breadcrumb display. Only during the filter / command palette / search / mark input modes does `Tab` return to the calling view. **While the subfolder completion candidates are open in the address bar, `Tab` confirms a candidate** (#1377; it is consumed before the focus cycle). For details see [commands.md § Switching panes](commands.md) |
+| **F6** | Move the focus to the opposite pane (#1404). It does not change the displayed paths, and goes back and forth between the panes only, without passing through the bar, the tree or the preview. Because the "other" pane is decided relative to the active pane, it works even while you are in the tree or the address bar. **It also works while typing in the address bar and while in the preview body** (the same focus-independent allow list as `F1` / `F3`). In single-pane display there is nowhere to go, so it does nothing but show a toast. The absolute left / right commands `focus-left-pane` / `focus-right-pane` have no default keys; use the command palette or `[keybindings]`. For details see [commands.md § Focus the opposite pane](commands.md) |
+| **L** | Go to a specified location (Go to Location) |
+| **Ctrl+B** | Open the bookmarks dialog (moved from `Shift+L` in #2585) |
+| **Escape** | Show the exit confirmation dialog, and exit on "Yes". However, while any mode (path edit / quick filter / tree filter / search / command palette / mark / tab list), incremental search (#2276), a drag and drop or a rectangle selection is in progress, it only cancels that and no confirmation appears. **While a held filter (#1347) is active, an `Escape` with no mode releases the hold first** (no exit confirmation appears). For details see [commands.md § Exit the application](commands.md) |
+| **Shift+A-Z** | Start an incremental search (the same letter moves to the next match). For details see [incremental_search.md](incremental_search.md). The modifier key can be changed in `[incremental_search]` (#1380). Only during a search, `↑`/`↓` (previous / next match), `Ctrl+Space` (mark all matches), `Tab` (prefix match / substring match) and `Shift+Space` (restrict the target to the marked items) work (#2293; [Operations during a search](incremental_search.md#operations-while-searching-2293)) |
+| **Ctrl+Shift+A-Z** | Reverse incremental search (move to the previous match). The modifier key can be changed independently of the forward direction |
+| **/** | Quick filter. Narrows the current list by the entered term (`Enter` returns to the list and keeps the narrowing, `Escape` clears it; depending on the setting, `Backspace` can also clear it). While typing, **Shift+Enter** moves the current matching term to the held filter (pressing it with the input empty releases the hold). While a filter is held, `/` starts the input with the held term already in it (#1347). **`/` while the tree has the focus is `tree-filter`, which narrows the tree rather than the list** (#1447. `Enter` / `Shift+Enter` move the focus to the tree while keeping the narrowing, and `Escape` clears it. For details see [commands.md § Quick filter](commands.md)) |
+| **S** / **Ctrl+F** | Search mode. Enter a search term and press `Enter` to go to the `search://` result list (`Ctrl+F` is from #2587) |
+| **Ctrl+L** | Focus the address bar and enter path edit mode (#2587; it can also be reached by cycling with `Tab`) |
+| **Ctrl+A** | Select all (#2587; list only. In the tree it is only intercepted and nothing happens) |
+| **Ctrl+Z** / **Ctrl+Y** | Undo / Redo (#2587; the bare `Z` / `Y` were removed in #2586) |
+| **:** | Command palette. Narrows by command name and runs it (commands that have no key bound can also be run from here) |
 
-**注記（#2585）**: インクリメンタルサーチの既定の起動修飾は `Ctrl` から `Shift` へ移りました。`Shift`+英字
-26 個はすべてサーチの起動に予約され、そこにあった既定の束縛は `Ctrl` 段へ退避しています
-（`Shift+C` → `Ctrl+K`、`Shift+M` → `Ctrl+M`、`Shift+D` → `Ctrl+D`、`Shift+L` → `Ctrl+B`、
-`Shift+O` → `Ctrl+O`、`Shift+X` → `Ctrl+U`。`Shift+Delete` の完全削除は残る）。`Shift+Q`
-（クラウド接続の管理）の既定キーは撤去しました——ネットワークメニューの「接続先の管理…」と
-コマンドパレットから実行でき、`[keybindings]` で `cloud-manage` として割り当て直せます。割り当てていない
-`Ctrl`+英字は素の英字のコマンドへ**落ちず何もしません**（`Ctrl+R` で名前変更は走らない）。
+**Note (#2585)**: The default start modifier of incremental search moved from `Ctrl` to `Shift`. All
+26 `Shift`+letter keys are reserved for starting a search, and the default bindings that were there
+have been set aside to the `Ctrl` tier (`Shift+C` → `Ctrl+K`, `Shift+M` → `Ctrl+M`,
+`Shift+D` → `Ctrl+D`, `Shift+L` → `Ctrl+B`, `Shift+O` → `Ctrl+O`, `Shift+X` → `Ctrl+U`. The
+permanent deletion on `Shift+Delete` remains). The default key of `Shift+Q` (manage cloud
+connections) has been removed: it can be run from the Network menu's "Manage Cloud Connections..."
+and from the command palette, and can be reassigned as `cloud-manage` in `[keybindings]`. A
+`Ctrl`+letter that is not assigned **does not fall through to the bare-letter command and does
+nothing** (`Ctrl+R` does not run the rename).
 
-**注記**: [直前パターンのマークを切り替え](commands.md#直前パターンのマークを切り替え)と
-[フォルダー比較でマーク](commands.md#フォルダー比較でマーク)は、以前は **End** / **W** に
-割り当てられていましたが、**既定のキーを持ちません**（#1525）。前者は **G** でパターンを確定
-した直後しか意味を持たず、後者は 2 ペイン表示のときだけ効くため、単押しの英数字キーを占める
-使用頻度に見合わないと判断しました。編集メニューとコマンドパレット（`:`）から実行できるほか、
-`config.toml` の `[keybindings]` で `mark-pattern-toggle` / `compare-mark` を任意のキーへ
-割り当てられます。
+**Note**: [Toggle marks for the previous pattern](commands.md) and
+[Mark by folder comparison](commands.md) used to be assigned to **End** / **W**, but they have **no
+default key** (#1525). The former only has a meaning right after confirming a pattern with **G**,
+and the latter only works in dual-pane display, so we judged that they were not frequent enough to
+justify occupying a bare alphanumeric key. Besides running them from the Edit menu and the command
+palette (`:`), you can assign `mark-pattern-toggle` / `compare-mark` to any key in `[keybindings]`
+of `config.toml`.
 
-[プリセットでマーク](commands.md#プリセットでマーク)（#1487）も同じ扱いで、**既定のキーを
-持ちません**（`[keybindings]` の `mark-pattern-preset`）。登録が 0 件のうちは何もできない
-コマンドなので、単押しのキーを最初から占めません。
+[Mark by Preset](commands.md) (#1487) is treated the same way and **has no default key**
+(`mark-pattern-preset` in `[keybindings]`). It is a command that can do nothing while there are 0
+registrations, so it does not take a bare key from the start.
 
-**注記**: **End** はこの撤去でコントロール既定の**末尾へ移動**に戻りましたが、**Home** は
-「すべてマーク / すべて解除」の割当が残るため**先頭へは移動しません**（単押しは非対称です）。これは
-FD / あふ系のマーク操作体系を芯として残す判断（#1379）によるもので、先頭 / 末尾へのカーソル
-ジャンプは **Ctrl+Home** / **Ctrl+End**（`Shift` 併用で範囲選択）として対称に揃えてあります（#1390）。
+**Note**: With this removal **End** went back to the control's default **move to the end**, but
+because **Home** keeps its "mark all / unmark all" assignment, it **does not move to the beginning**
+(the bare keys are asymmetric). This follows the decision (#1379) to keep the FD /
+AFx-style marking system as the core; the cursor jumps to the first / last item are provided
+symmetrically as **Ctrl+Home** / **Ctrl+End** (a range selection with `Shift`) (#1390).
 
-## ファイル操作
+## File operations
 
-| キー | 動作 |
+| Key | Action |
 | :--- | :--- |
-| **A** | 属性変更（複数選択時は一括／付与・解除・変更しないの3状態） |
-| **B** | 複製 |
-| **C** | コピー |
-| **Ctrl+C** | クリップボードにコピー（#2587。ツリーではツリーで選んだノードが対象） |
-| **Ctrl+X** | クリップボードに切り取り（#2587。対象は **Ctrl+C** と同じ） |
-| **Ctrl+V** | クリップボードから貼り付け（#2587。宛先はアクティブペインのカレント） |
-| **Ctrl+K** | 登録フォルダーを宛先に選んでコピー（`K` は Kopy。#2585 で `Shift+C` から移した） |
-| **D** / **Delete** | 削除（ごみ箱送り。Undo 可） |
-| **Ctrl+D** / **Shift+Delete** | 完全削除（ごみ箱を経由しない。Undo 不可） |
-| **E** | 編集 |
-| **I** | ファイル情報表示 |
-| **K** | 新規フォルダー作成（ダイアログで **Shift+Enter** すると、選択項目をそのフォルダーへまとめて移動する） |
-| **M** | 移動 |
-| **Ctrl+M** | 登録フォルダーを宛先に選んで移動（#2585 で `Shift+M` から移した） |
-| **N** | 新規ファイル作成 |
-| **P** | 圧縮 |
-| **R** | 名前変更ダイアログ（複数選択時は一括リネームダイアログ） |
-| **F2** | 名前変更（ビュー内でその場編集。リスト／グリッド／ツリー。複数選択など始められないときは **R** と同じダイアログへ）。**編集中は `F2` = 選択範囲を幹→拡張子→全体と巡回 / `Tab`・`Shift+Tab` = 確定して次・前の項目へ（リスト／グリッドのみ） / `Esc` = 元の名前を維持して取消 / `Enter` = 確定**。詳細は [commands.md § その場編集](commands.md#その場編集) |
-| **T** | タイムスタンプ変更（複数選択時は一括／作成・更新・アクセス日時を個別指定、絶対指定と相対シフトを選択） |
-| **U** | 展開 |
-| **X** | ファイル名を指定して実行 |
-| **Ctrl+U** | ユーザーコマンドのランチャーを開く（設定に登録した外部コマンドを選んで起動。#2585 で `Shift+X` から移した） |
-| **Shift+F4** | ターミナルをここで開く（アクティブペインの現在フォルダーが作業ディレクトリ。ローカル / UNC のみ） |
-| **Q** | 登録フォルダーのトグル |
-| **^** | ピン留めのトグル（フォルダーツリーの「ピン留め」セクションへ追加 / 解除）。US 配列の既定では **=**（[§ 記号キーと物理配列](#記号キーと物理配列)、#1529） |
-| **V** | フォーカス中のファイルを、設定に登録したビューアーアプリで開く |
+| **A** | Change attributes (with multiple selection, in bulk / three states: set, clear, leave unchanged) |
+| **B** | Duplicate |
+| **C** | Copy |
+| **Ctrl+C** | Copy to the clipboard (#2587; in the tree, the node selected in the tree is the target) |
+| **Ctrl+X** | Cut to the clipboard (#2587; the target is the same as **Ctrl+C**) |
+| **Ctrl+V** | Paste from the clipboard (#2587; the destination is the current folder of the active pane) |
+| **Ctrl+K** | Copy with a bookmark chosen as the destination (`K` is for Kopy; moved from `Shift+C` in #2585) |
+| **D** / **Delete** | Delete (to the Recycle Bin; can be undone) |
+| **Ctrl+D** / **Shift+Delete** | Permanent deletion (does not go through the Recycle Bin; cannot be undone) |
+| **E** | Edit |
+| **I** | Show file information |
+| **K** | Create a new folder (pressing **Shift+Enter** in the dialog moves the selected items into that folder together) |
+| **M** | Move |
+| **Ctrl+M** | Move with a bookmark chosen as the destination (moved from `Shift+M` in #2585) |
+| **N** | Create a new file |
+| **P** | Compress |
+| **R** | Rename dialog (the batch rename dialog with multiple selection) |
+| **F2** | Rename (in-place editing in the view: list / grid / tree. When it cannot start, for example with multiple selection, it goes to the same dialog as **R**). **During editing, `F2` = cycle the selection through stem → extension → whole name / `Tab`, `Shift+Tab` = confirm and go to the next / previous item (list / grid only) / `Esc` = cancel and keep the original name / `Enter` = confirm**. For details see [commands.md § In-place editing](commands.md) |
+| **T** | Change timestamps (with multiple selection, in bulk / specify the creation, modification and access times individually, and choose between absolute values and a relative shift) |
+| **U** | Extract |
+| **X** | Run by specifying a file name |
+| **Ctrl+U** | Open the user command launcher (pick an external command registered in the settings and start it; moved from `Shift+X` in #2585) |
+| **Shift+F4** | Open a terminal here (the working directory is the current folder of the active pane; local / UNC only) |
+| **Q** | Toggle bookmark |
+| **^** | Toggle Pinned (adds to / removes from the "Pinned" section of the folder tree). In the US layout default it is **=** ([§ Symbol keys and physical layouts](#symbol-keys-and-physical-layouts), #1529) |
+| **V** | Open the focused file with the viewer app registered in the settings |
 
-**注記**: ツリーの疑似ノード（セクション見出し・ドライブ・クラウドルート・ピン留め項目）は改名できません。
-**R** / **F2** のどちらも空振りします（ピン留め項目は実フォルダーのパスを持つため、ダイアログ側も塞いでいます）。メニューバー・コマンドバー・パレットの［名前の変更］［一括リネーム］はこれらのノードで淡色になります（#2461）。
+**Note**: The pseudo nodes of the tree (section headings, drives, cloud roots, Pinned items) cannot
+be renamed. Both **R** and **F2** do nothing (a Pinned item holds the path of a real folder, so the
+dialog side blocks it as well). The Rename and Batch Rename entries of the menu bar, the command bar
+and the palette are grayed out on these nodes (#2461).
 
-**注記**: **Shift+F4**（[ターミナルをここで開く](commands.md#ターミナルをここで開く)）は Dolphin の
-「ツール > ターミナルを開く」に倣った割当です（#1494）。#1379 の棚卸しで決めた「単押しの英数字は
-配らず、`Shift` 段・ファンクション段から取る」の最初の適用で、**単押しの `F4` は空きのまま**です
-（[§ 既定で空いているキー](#既定で空いているキー1381) 表 1）。対象はアクティブペインのカレント
-フォルダーなので、ツリーにフォーカスがあっても同じ動作です。ターミナルへ渡せる実体パスが無い
-（クラウド / アーカイブ / 疑似 FS）ときは、メニューのグレーアウトと同じ判定でトーストを出します
-（[commands.md § ターミナルをここで開く](commands.md#ターミナルをここで開く)）。
+**Note**: **Shift+F4** ([Open Terminal Here](commands.md)) is an assignment modeled on Dolphin's
+"Tools > Open Terminal" (#1494). It is the first application of the policy decided in the #1379
+inventory, "do not hand out bare alphanumeric keys; take them from the `Shift` tier and the function
+tier", and **the bare `F4` stays free** ([§ Keys that are free by default](#keys-that-are-free-by-default-1381),
+table 1). The target is the current folder of the active pane, so the behavior is the same even when
+the tree has the focus. When there is no real path that can be handed to a terminal (cloud /
+archive / pseudo file system), a toast is shown by the same decision that grays out the menu
+([commands.md § Open Terminal Here](commands.md)).
 
-**注記**: **V**（ビューアー）は Windows の関連付けに従う **X**（実行）・edit 動詞の **E**（編集）とは
-独立した「閲覧専用アプリ」の枠です。登録は設定ダイアログの「外部アプリ > ビューアー」、または
-`config.toml` の `[viewer]`。値はコマンドラインの前置きで、開くファイルのパスは引用符付きで
-末尾へ追加されます（引数も書けます）。**開くアプリは対象の名前で決まり**、`[[viewer.rules]]` を
-上から順に見て最初に一致した行で起動し、どれにも一致しなければ `[viewer] command` へ落ちます
-（#1384。詳細は [configuration.md § 1.6](configuration.md#16-ビューアーviewer)）。
+**Note**: **V** (viewer) is a "view-only app" slot that is independent of **X** (execute), which
+follows the Windows association, and of **E** (edit), which uses the edit verb. It is registered in
+the settings dialog under "External apps > Viewer", or in `[viewer]` of `config.toml`. The value is
+a command-line prefix, and the path of the file to open is appended to the end in quotes (arguments
+can be written too). **The app to open is decided by the name of the target**: the `[[viewer.rules]]`
+are checked from the top, the first matching row is started, and if none matches it falls back to
+`[viewer] command` (#1384. For details see
+[configuration.md § 1.6](configuration.md#16-viewer-viewer)).
 
-対象は**アクティブペインでカーソルのある 1 項目**だけです（ツリーにフォーカスがあるときも同じ）。
-次の場合は起動せず、理由をトーストで知らせます。
+The target is only **the one item under the cursor in the active pane** (the same when the tree has
+the focus). In the following cases it does not start, and tells you the reason in a toast.
 
-- ビューアーが未登録（振り分けも `command` も 1 件も無い）
-- 対象がフォルダー
-- 対象がローカルの実体ファイルでない（クラウド／アーカイブ／疑似 FS／ごみ箱）。
-  外部プロセスへ渡せる OS のファイルシステムパスが無いため
-- 振り分けはあるが対象の名前に一致する行が無く、`[viewer] command` も未登録
-- 組み立てたコマンドラインが `CreateProcessW` の 32,767 文字の上限を超える
+- No viewer is registered (neither a rule nor `command` exists)
+- The target is a folder
+- The target is not a real local file (cloud / archive / pseudo file system / Recycle Bin), because
+  there is no OS file system path to hand to an external process
+- There are rules, but no row matches the name of the target, and `[viewer] command` is not
+  registered either
+- The assembled command line exceeds the 32,767-character limit of `CreateProcessW`
 
-検索結果（`search://`）のヒット行は起動します。カレント自身は実体を持ちませんが、判定するのは
-**対象項目**が OS のパスを持つかどうかだからです（基底がクラウドの検索では起動しません）。
+A hit row of a search result (`search://`) does start. The current location itself has no real
+entity, but what is checked is whether **the target item** has an OS path (a search whose base is a
+cloud does not start).
 
-**注記**: **Ctrl+U**（ユーザーコマンド）は、設定に登録した外部コマンドをカーソル位置の
-ポップアップに並べ、選んだものを選択ファイル入りの引数で起動します。**X**（関連付けによる実行）
-の対で、「登録した外部ツールで実行」にあたります。登録は設定ダイアログの
-「外部アプリ > ユーザーコマンド」、または `config.toml` の `[[user_commands]]`。引数には `$F`（カーソル
-項目のフルパス）・`$N`（名前）・`$D`（カレント）・`$MF`（チェック項目すべて）・`$O`（逆ペイン）、
-逆ペインの項目（`$OF` / `$OC` / `$OX` / `$MO`）・実行時の入力（`$I`）・NextFiler のフォルダー（`$~`）・
-環境変数（`%NAME%`）が書け（#1537）、引用は NextFiler が付けます。登録に `alias`（英単語名）を付ければ、コマンドパレット
-（`:`）から名前で直接実行したり、`[keybindings]` で個別のキーへ割り当てたりもできます（#1344）。
-詳細は [コマンド仕様の「ユーザーコマンド」](commands.md#ユーザーコマンド)と
-[§ ユーザー定義コマンド](commands.md#ユーザー定義コマンド1344)。
+**Note**: **Ctrl+U** (user command) lists the external commands registered in the settings in a popup
+at the cursor position and starts the chosen one with arguments that contain the selected files. It
+is the counterpart of **X** (run through the association) and corresponds to "run with a registered
+external tool". It is registered in the settings dialog under "External apps > User commands", or in
+`[[user_commands]]` of `config.toml`. The arguments can contain `$F` (full path of the cursor item),
+`$N` (name), `$D` (current folder), `$MF` (all checked items) and `$O` (opposite pane), the items of
+the opposite pane (`$OF` / `$OC` / `$OX` / `$MO`), input at run time (`$I`), the NextFiler folder
+(`$~`) and environment variables (`%NAME%`) (#1537), and NextFiler adds the quoting. If you give a
+registration an `alias` (an English-word name), you can also run it directly by name from the command
+palette (`:`), or assign it to an individual key in `[keybindings]` (#1344). For details see
+[the "User commands" section of the command specification](commands.md) and
+[§ User-defined commands](commands.md).
 
-**注記**: クリップボードのコピー / 切り取り / 貼り付けは #2587 で **`Ctrl+C` / `Ctrl+X` / `Ctrl+V`** を
-既定にしました（Explorer と同じ綴りですが、頻度の高さで選んだ割当です。原則 3）。ツリーにフォーカスが
-あるときの `Ctrl+C` / `Ctrl+X` は**ツリーで選んだノード**が対象で、`Ctrl+V` の宛先は
-ツリーでも一覧でも**アクティブペインのカレント**です（メニューと同じ）。アドレスバー・プレビュー・
-入力欄にフォーカスがあるときは EDIT の既定動作（テキストの切り取り / コピー / 貼り付け）が働き、
-この束縛は効きません。
-[選択フォルダーへ貼り付け](commands.md#選択フォルダーへ貼り付け)（`paste-into-folder`、#1501）は
-**既定のキーを持ちません**。宛先だけが違う変種に空きを充てる場面ではない（原則 1）ためです。
-常設の入口はメニューバーの「編集」・コンテキストメニュー・コマンドパレット（`:`）で、
-`[keybindings]` から任意のキーへ割り当てられます。
+**Note**: In #2587 clipboard copy / cut / paste got **`Ctrl+C` / `Ctrl+X` / `Ctrl+V`** as their
+defaults (the same spelling as Explorer, but an assignment chosen because of how frequently they are
+used; principle 3). When the tree has the focus, `Ctrl+C` / `Ctrl+X` target **the node selected in
+the tree**, and the destination of `Ctrl+V` is **the current folder of the active pane** in both the
+tree and the list (the same as the menu). When the address bar, the preview or an input field has the
+focus, the EDIT default behavior (cutting / copying / pasting text) takes effect and these bindings
+do not apply.
+[Paste into Selected Folder](commands.md) (`paste-into-folder`, #1501) **has no default key**: it is
+not a case for spending a free key on a variant that differs only in its destination (principle 1).
+The permanent entry points are the menu bar's "Edit", the context menu and the command palette
+(`:`), and it can be assigned to any key from `[keybindings]`.
 
-**注記**: フルパス / 名前のクリップボードコピーは、以前は **V** / **Shift+V** に割り当てられて
-いましたが、**V** をビューアーへ譲ったため既定のキーを持ちません。コマンドパレット（`:`）と
-右クリックメニューから実行できるほか、`config.toml` の `[keybindings]` で `copy-path` /
-`copy-name` を任意のキーへ割り当てられます。
+**Note**: Copying the full path / the name to the clipboard used to be assigned to **V** /
+**Shift+V**, but because **V** was given to the viewer they have no default key. Besides running them
+from the command palette (`:`) and the right-click menu, you can assign `copy-path` / `copy-name` to
+any key in `[keybindings]` of `config.toml`.
 
-**注記**: [ファイルの分割 / 結合](commands.md#ファイルの分割)は使う頻度が低いため**既定のキーを
-持ちません**。メニューバーの「ツール」とコマンドパレット（`:`）から実行できるほか、`config.toml`
-の `[keybindings]` で `split` / `join` を任意のキーへ割り当てられます。
+**Note**: [Split / Join files](commands.md) is used rarely, so it **has no default key**. Besides
+running it from the menu bar's "Tools" and the command palette (`:`), you can assign `split` / `join`
+to any key in `[keybindings]` of `config.toml`.
 
-**注記**: ファイルタグの[クイック付与](commands.md#タグを付ける)（`tag-items`）と
-[全解除](commands.md#タグをすべて外す)（`clear-tags`）も**既定のキーを持ちません**
-（[§ 割り当てる前に](#割り当てる前に) の原則 1）。常設の入口は項目を右クリック →「タグ」
-サブメニューとコマンドパレット（`:`）で、`[keybindings]` から任意のキーへ割り当てられます。
-サブメニューとポップアップのどちらでも、**登録済みタグの先頭 9 件は数字キー `1`〜`9`** で
-選べます（10 件目以降はタグ名の先頭文字）。
+**Note**: The [quick assignment](commands.md) (`tag-items`) and [clear all](commands.md)
+(`clear-tags`) of file tags also **have no default key** (principle 1 of
+[§ Before assigning](#before-assigning)). The permanent entry points are right-clicking an item → the
+"Tags" submenu and the command palette (`:`), and they can be assigned to any key from
+`[keybindings]`. In both the submenu and the popup, **the first 9 registered tags can be chosen with
+the digit keys `1` to `9`** (from the 10th on, by the first character of the tag name).
 
-**注記**: 完全削除は取り消せないため、通常削除とは別文言の確認ダイアログを必ず表示します。Undo
-履歴には**記録だけが積まれ**、直後の取り消しは「取り消せません」となります（その前の操作までは
-戻りません）。
+**Note**: Permanent deletion cannot be undone, so a confirmation dialog with wording different from
+that of normal deletion is always shown. **Only a record is added** to the Undo history, and an Undo
+right after it reports "The last operation cannot be undone" (operations before it are not rolled
+back).
 
-完全削除が実際に行われるのは、恒久削除を保証できる FS だけです
-（`WritableFileSystem::supports_permanent_delete`）。
+Permanent deletion is actually performed only on file systems that can guarantee permanent deletion
+(`WritableFileSystem::supports_permanent_delete`).
 
-| FS | 完全削除 | 理由 |
+| FS | Permanent deletion | Reason |
 | --- | :---: | --- |
-| ローカル | ○ | `FOF_ALLOWUNDO` を外して削除する |
-| WebDAV / SFTP / FTP | ○ | プロトコルにごみ箱の概念が無く、削除は常に恒久 |
-| Google Drive | ○ | 完全削除は `DELETE /files/{id}`（trash をバイパスする）。通常削除は Drive のごみ箱（`trashed`。#2712） |
-| OneDrive / SharePoint | × | `DELETE driveItem` は recycle bin 行き |
-| Box | × | `DELETE /files\|folders/{id}` は trash 行き |
-| Dropbox | × | `files/delete_v2` は trash 行き |
+| Local | ○ | Deletes with `FOF_ALLOWUNDO` removed |
+| WebDAV / SFTP / FTP | ○ | The protocol has no concept of a recycle bin, and deletion is always permanent |
+| Google Drive | ○ | Permanent deletion is `DELETE /files/{id}` (bypasses the trash). Normal deletion goes to Drive's trash (`trashed`; #2712) |
+| OneDrive / SharePoint | × | `DELETE driveItem` goes to the recycle bin |
+| Box | × | `DELETE /files\|folders/{id}` goes to the trash |
+| Dropbox | × | `files/delete_v2` goes to the trash |
 
-× の FS で `Shift+Delete` を押すと、**通常削除**として実行します（確認ダイアログも通常削除の
-文言）。サーバー側のごみ箱から復元できるものを「元に戻せません」と案内しないためです。
+Pressing `Shift+Delete` on a × file system runs it as a **normal deletion** (the confirmation dialog
+also uses the wording of normal deletion). This is so that something that can be restored from the
+server-side bin is not described as "cannot be undone".
 
-この通常削除のうち、**OneDrive 個人用・OneDrive for Business / SharePoint・Box・Dropbox のファイルとフォルダー・MEGA**は NextFiler の Undo（取り消し）で戻せます
-（#2713・#2750・#2756・#2751。復元の鍵を捕捉して `restore_trashed` で戻す。下の表。業務用 OneDrive / SharePoint は
-Graph **beta** のサイト recycleBin に頼るため、鍵を取れなかった削除は戻せない）。**往復の数が 100 を超える（または配下の列挙に失敗した）Dropbox のフォルダー、および鍵を取れなかった業務用 OneDrive / SharePoint の削除**は戻せません。これらの `delete_items` は鍵を捕捉できず空を返すため、履歴に積まれる
-`Delete` レコードの `trash_paths` が空になり、[undo_redo.md](../../architecture/undo_redo.md) の
-「可逆性の判定」で定めた条件を満たさないからです。復元は各サービスの Web UI 等でサーバー側の
-ごみ箱から行ってください。
+Of these normal deletions, **files and folders on OneDrive Personal, OneDrive for Business /
+SharePoint, Box and Dropbox, and MEGA** can be restored with NextFiler's Undo (#2713, #2750, #2756,
+#2751. The restore key is captured and `restore_trashed` brings the item back; see the table below.
+Business OneDrive / SharePoint relies on the site recycleBin of Graph **beta**, so a deletion whose
+key could not be obtained cannot be restored). **A Dropbox folder whose number of round trips exceeds
+100 (or whose contents failed to enumerate), and a deletion on business OneDrive / SharePoint whose
+key could not be obtained,** cannot be restored. Their `delete_items` cannot capture a key and
+returns empty, so the `trash_paths` of the `Delete` record added to the history is empty, which does
+not satisfy the condition set in "Determining reversibility" of
+[undo_redo.md](../../architecture/undo_redo.md). Restore them from the server-side bin through each
+service's web UI or similar.
 
-通常削除（`D` / `Delete`）のほうは、ごみ箱の無い保存先を**仮想ごみ箱**で受けます（#1434）。
+For normal deletion (`D` / `Delete`), locations without a Recycle Bin are received by the **Virtual
+Trash** (#1434).
 
-| 場所 | 通常削除 | 取り消し |
+| Location | Normal deletion | Undo |
 | --- | --- | :---: |
-| ローカルの固定ドライブ | シェルのごみ箱 | ○ |
-| ローカルの共有（UNC）・ネットワークドライブ・リムーバブル | 仮想ごみ箱（exe の隣の `virtual-trash\`）へ退避 | ○ |
-| WebDAV（Nextcloud / ownCloud を除く）/ SFTP / FTP / S3 | 仮想ごみ箱へ退避 | ○ |
-| Nextcloud / ownCloud（WebDAV） | サーバー側のごみ箱 | × |
-| Seafile | サーバー側のごみ箱 | × |
-| Dropbox の、往復の数（ファイル＋空のフォルダー）が 100 を超える／列挙に失敗したフォルダー（1 件でも含む削除） | サーバー側のごみ箱（`files/delete_v2`） | ×（削除前に配下を控えられない） |
-| OneDrive 個人用 | recycle bin（`DELETE`。削除前に item id を控える） | ○（`POST items/{id}/restore`。仮想ごみ箱は使わない） |
-| OneDrive for Business / SharePoint | サイトの recycleBin（`DELETE`。削除の前後に beta の recycleBin を一覧して増えた 1 件の id を鍵に足す。#2750） | ○（`POST beta/sites/{site}/recycleBin/items/restore`。鍵を取れなかった削除は ×＝Undo 不可。仮想ごみ箱は使わない） |
-| Box | Box のごみ箱（`DELETE`） | ○（`POST /{files\|folders\|web_links}/{id}`。仮想ごみ箱は使わない） |
-| Dropbox のファイル | Dropbox のごみ箱（`files/delete_v2`） | ○（`files/restore`。仮想ごみ箱は使わない） |
-| Dropbox のフォルダー（往復 100 以内） | Dropbox のごみ箱（削除前に配下を控えて `files/delete_v2`。#2751） | ○（控えたファイルを 1 件ずつ `files/restore`、空のフォルダーを `create_folder_v2`。1 件約 3.5 秒。仮想ごみ箱は使わない） |
-| MEGA | MEGA のごみ箱（Rubbish Bin へ `m`。#2536） | ○（元の親へ `m`。#2756。仮想ごみ箱は使わない） |
-| Google Drive | Drive のごみ箱（`PATCH /files/{id}` `{"trashed": true}`。#2712） | ○（`{"trashed": false}` で戻す。仮想ごみ箱は使わない） |
+| Local fixed drives | The shell's Recycle Bin | ○ |
+| Local shares (UNC), network drives, removable media | Set aside in the Virtual Trash (`virtual-trash\` next to the exe) | ○ |
+| WebDAV (except Nextcloud / ownCloud) / SFTP / FTP / S3 | Set aside in the Virtual Trash | ○ |
+| Nextcloud / ownCloud (WebDAV) | The server-side bin | × |
+| Seafile | The server-side bin | × |
+| A Dropbox folder whose number of round trips (files + empty folders) exceeds 100, or whose enumeration failed (a deletion that includes even one) | The server-side bin (`files/delete_v2`) | × (the contents cannot be noted before the deletion) |
+| OneDrive Personal | recycle bin (`DELETE`; the item id is noted before the deletion) | ○ (`POST items/{id}/restore`; the Virtual Trash is not used) |
+| OneDrive for Business / SharePoint | The site's recycleBin (`DELETE`; the beta recycleBin is listed before and after the deletion, and the id of the one item that appeared is added to the key; #2750) | ○ (`POST beta/sites/{site}/recycleBin/items/restore`; a deletion whose key could not be obtained is × = cannot be undone; the Virtual Trash is not used) |
+| Box | Box's trash (`DELETE`) | ○ (`POST /{files\|folders\|web_links}/{id}`; the Virtual Trash is not used) |
+| Dropbox files | Dropbox's trash (`files/delete_v2`) | ○ (`files/restore`; the Virtual Trash is not used) |
+| Dropbox folders (within 100 round trips) | Dropbox's trash (the contents are noted before the deletion, then `files/delete_v2`; #2751) | ○ (the noted files are restored one at a time with `files/restore`, and empty folders with `create_folder_v2`; about 3.5 seconds per item; the Virtual Trash is not used) |
+| MEGA | MEGA's trash (`m` to the Rubbish Bin; #2536) | ○ (`m` back to the original parent; #2756; the Virtual Trash is not used) |
+| Google Drive | Drive's trash (`PATCH /files/{id}` `{"trashed": true}`; #2712) | ○ (restored with `{"trashed": false}`; the Virtual Trash is not used) |
 
-OneDrive 個人用・OneDrive for Business / SharePoint・Box・Dropbox のファイル・MEGA は、元の場所に同名の項目があると戻さず「既に存在します」で止まる（OneDrive 個人用と業務用は既存を改名し、Dropbox は既存を黙って上書きし、MEGA は同名を並べるため、事前に確かめる）。Dropbox のフォルダーは、元の場所に生きている同名フォルダーに控えに無い id のファイル、または控えと別の相対パスに居る控えの id のファイルが 1 つでもあれば止まり、控えの位置に控えの id のファイルだけ（またはファイル無し）なら合流して足りない分だけ戻す。OneDrive 個人用・業務用 / SharePoint と MEGA は、元の親がまだごみ箱に居る間や、削除後に元の親が移動されたときも戻さない（親を先に戻す・元の場所へ戻す）。
+For OneDrive Personal, OneDrive for Business / SharePoint, Box, Dropbox files and MEGA, if an item
+with the same name exists at the original location, the restore is not performed and stops with
+"Already exists" (OneDrive Personal and business rename the existing one, Dropbox silently
+overwrites the existing one, and MEGA lines up items with the same name, so it is checked beforehand).
+A Dropbox folder stops if the live folder of the same name at the original location contains even
+one file whose id is not in the noted list, or a file whose noted id is at a relative path different
+from the noted one; if it contains only files with the noted ids at the noted positions (or no
+files), it merges and restores only what is missing. OneDrive Personal, business / SharePoint and
+MEGA also do not restore while the original parent is still in the bin, or when the original parent
+was moved after the deletion (restore the parent first / move it back to the original location).
 
-完全削除（`Shift+Delete`）は仮想ごみ箱を通らず、常に恒久削除です。退避には合計サイズの上限
-（`virtual_trash_max_mb`、既定 1024 MiB）があり、超えると何も消さずに `Shift+Delete` を案内します。
-保持日数（`virtual_trash_days`、既定 7 日。`0` で無効）を過ぎた退避は、次の退避のときに消えます。
-詳細は [commands.md の削除](commands.md#削除)と[設定](configuration.md#118-コピー--移動の振る舞いfile_operations)。
+Permanent deletion (`Shift+Delete`) does not go through the Virtual Trash and is always permanent.
+The set-aside has an upper limit on the total size (`virtual_trash_max_mb`, default 1024 MiB), and
+when it is exceeded nothing is deleted and `Shift+Delete` is suggested. A set-aside item older than
+the retention period (`virtual_trash_days`, default 7 days; `0` disables it) is removed at the time
+of the next set-aside. For details see [the deletion section of commands.md](commands.md) and
+[the settings](configuration.md#118-copy--move-behavior-file_operations).
 
-**注記**: フォルダーパスのコピーは既定のキー割当を持たず、右クリックメニューの「パスのコピー」
-サブメニュー・編集メニュー・コマンドパレットから実行します。クラウド／アーカイブなど仮想パスの
-表現は FS ごとに異なります（実装: [`clipboard/path_text.rs`](../../../../src/presentation/itemviews/clipboard/path_text.rs)）。
+**Note**: Copying a folder path has no default key binding, and is run from the "Copy Path"
+submenu of the right-click menu, the Edit menu and the command palette. How a virtual path such as a
+cloud or archive one is represented differs by file system (implementation:
+[`clipboard/path_text.rs`](../../../../src/presentation/itemviews/clipboard/path_text.rs)).
 
-**注記**: フルパスの[形式違い 5 種](commands.md#パス形式を指定したコピー)（引用符付き／
-フォワードスラッシュ／二重バックスラッシュ／`\\?\` の長いパス形式／8.3 短縮形式）も既定のキーを
-持ちません。入口は右クリックメニューの「パスのコピー」サブメニューとコマンドパレットで、
-**編集メニューには載せていません**。`[keybindings]` では `copy-path-quoted` /
+**Note**: The [5 other forms](commands.md) of the full path (quoted / forward slashes / double
+backslashes / `\\?\` long path form / 8.3 short form) also have no default key. The entry points are
+the right-click menu's "Copy Path" submenu and the command palette, and **they are not placed in the
+Edit menu**. In `[keybindings]` they can be assigned as `copy-path-quoted` /
 `copy-path-forward-slash` / `copy-path-double-backslash` / `copy-path-extended` /
-`copy-path-short` として割り当てられます。
+`copy-path-short`.
 
-## 表示モード
+## View modes
 
-| キー | 動作 |
+| Key | Action |
 | :--- | :--- |
-| **1** | シングルペイン表示 |
-| **2** | デュアルペイン (2画面) 表示 |
-| **3** | フォルダーツリー表示切り替え |
-| **F3** | プレビューペインの表示切り替え（Total Commander / あふ / FD の `F3`＝View に倣う）。**フォーカスに依らず効く**（`F1` と同じ扱い。#1362 でプレビュー自身がフォーカスを持てるようになり、そこに居ると閉じられなくなるため） |
-| **Ctrl+マウスホイール** | アイコンサイズの段階変更（詳細 → 中 → 大 → 特大） |
-| **O** | 逆ペインを自ペインと同じパスへ移動（2画面時のみ） |
-| **Ctrl+O** | 自ペインを逆ペインと同じパスへ移動（2画面時のみ。#2585 で `Shift+O` から移した） |
-| **←** | グループを折りたたむ（一覧をグループ表示中） |
-| **→** | グループを展開（一覧をグループ表示中） |
+| **1** | Single-pane display |
+| **2** | Dual-pane (two-screen) display |
+| **3** | Toggle the folder tree display |
+| **F3** | Toggle the preview pane (modeled on `F3` = View in Total Commander / AFx / FD). **Works regardless of focus** (handled like `F1`. Since #1362 the preview itself can hold the focus, and without this it could not be closed while you are there) |
+| **Ctrl+mouse wheel** | Change the icon size step by step (details → medium → large → extra large) |
+| **O** | Move the opposite pane to the same path as this pane (only in dual-pane display) |
+| **Ctrl+O** | Move this pane to the same path as the opposite pane (only in dual-pane display; moved from `Shift+O` in #2585) |
+| **←** | Collapse the group (while the list is shown grouped) |
+| **→** | Expand the group (while the list is shown grouped) |
 
-**注記**: アドレスバーへのフォーカス（`focus-address-bar`）は #1526 で既定キー `4` を手放しました。
-`1`〜`3` と同じ数字段にありながら表示モード切替と意味が異なり、`L`（指定場所へ移動）とも目的が
-重なるためです。キーボードからは **`Tab` / `Shift+Tab` の巡回**（立ち寄るとパス編集モードになる。
-#1532）と**コマンドパレット**（`:` → `address`）で到達でき、マウスではパンくずの空白部クリックで
-入れます。`[keybindings]` で `focus-address-bar` として好きなキーへ割り当て直すこともできます。
+**Note**: Focusing the address bar (`focus-address-bar`) gave up its default key `4` in #1526. It sat
+in the same digit tier as `1` to `3` but means something different from the view mode switches, and
+its purpose also overlaps with `L` (Go to Location). From the keyboard it can be reached by **cycling
+with `Tab` / `Shift+Tab`** (stopping there enters path edit mode; #1532) and by the **command
+palette** (`:` → `address`), and with the mouse you can enter it by clicking the blank part of the
+breadcrumb. You can also reassign it to any key as `focus-address-bar` in `[keybindings]`.
 
-**注記**: `←` / `→` は一覧を**グループ表示している**（#880）ときだけ効きます。`←` はフォーカス行が
-属するグループを畳み、フォーカスをその見出しへ移します。見出しにフォーカスがある間は `→` /
-`Enter` / `Space` で展開、`↑` / `↓` で隣のアイテム行へ抜けます。グループ表示していない一覧では
-どちらも従来どおり何もしません（グリッド表示の `←` / `→` は水平移動）。詳細は
-[listview.md § グループ表示](../ui/listview.md#group-display-880) 参照。
+**Note**: `←` / `→` work only when the list is **shown grouped** (#880). `←` collapses the group that
+the focused row belongs to and moves the focus to its heading. While the heading has the focus, `→` /
+`Enter` / `Space` expand it, and `↑` / `↓` move out to the neighboring item row. In a list that is
+not shown grouped, both do nothing as before (`←` / `→` in the grid display move horizontally). For
+details see [listview.md § Group display](../ui/listview.md#group-display-880).
 
-**注記**: `Ctrl+マウスホイール` は束縛テーブル（`BINDINGS`）ではなく、ファイル一覧ビューの
-`WM_MOUSEWHEEL` が直接扱います（キーではなくマウス操作のため）。`config.toml` の `[keybindings]`
-では変更できません。詳細は [commands.md § アイコンサイズの変更](commands.md#アイコンサイズの変更) 参照。
+**Note**: `Ctrl+mouse wheel` is not handled by the binding table (`BINDINGS`) but directly by the
+`WM_MOUSEWHEEL` of the file list view (because it is a mouse operation, not a key). It cannot be
+changed in `[keybindings]` of `config.toml`. For details see
+[commands.md § Change the icon size](commands.md).
 
-**注記**: パス同期はフォーカスもアクティブペインも動かしません。同期先ペインの履歴には通常の
-移動として積まれます。シングルペイン表示で実行するとトーストで通知して何もしません。詳細は
-[commands.md § ペインのパス同期](commands.md#ペインのパス同期) 参照。パス同期はその場 1 回だけで、
-以後の移動に追従させ続けるのは [ナビゲーション同期](commands.md#ナビゲーション同期)（既定キーなし）です。
+**Note**: Path synchronization moves neither the focus nor the active pane. It is added to the
+history of the synchronized pane as an ordinary navigation. Run in single-pane display, it notifies
+with a toast and does nothing. For details see [commands.md § Pane path synchronization](commands.md).
+Path synchronization happens once, on the spot; what keeps following later navigation is
+[navigation synchronization](commands.md) (no default key).
 
-## タブ操作
+## Tab operations
 
-| キー | 動作 |
+| Key | Action |
 | :--- | :--- |
-| **Ctrl+Insert** / **Ctrl+T** | 新規タブを開く（`Ctrl+T` は #2587。既定は現在のパスを複製。設定「タブ → 新規タブで開く場所」でホームにできる） |
-| **Ctrl+F4** / **Ctrl+W** | 現在のタブを閉じる（`Ctrl+W` は #2587） |
-| **Ctrl+PageUp** | 前のタブへ切り替え |
-| **Ctrl+PageDown** | 次のタブへ切り替え |
-| **Ctrl+↓** | タブの一覧を Omnibar に開き、絞り込んで選んだタブへ切り替える（閉じたタブも選べる）。詳細は [commands.md § タブの一覧](commands.md#タブの一覧) 参照 |
+| **Ctrl+Insert** / **Ctrl+T** | Open a new tab (`Ctrl+T` is from #2587. By default it duplicates the current path; it can be set to Home with the setting "Tabs > New tabs open at") |
+| **Ctrl+F4** / **Ctrl+W** | Close the current tab (`Ctrl+W` is from #2587) |
+| **Ctrl+PageUp** | Switch to the previous tab |
+| **Ctrl+PageDown** | Switch to the next tab |
+| **Ctrl+↓** | Open the tab list in the address bar, and switch to the tab you narrowed down to and picked (closed tabs can be chosen too). For details see [commands.md § Tab list](commands.md) |
 
-**注記**: このほかのタブ操作——複製 / 他・左・右を閉じる / 番号でタブを選択 / タブを左右へ
-移動（#1428）/ 閉じたタブを開き直す（#1343）——は**既定キーを持ちません**。コマンドパレットと
-`[keybindings]` から実行します
-（番号選択はパレット非掲載なので `[keybindings]` のみ）。`Ctrl+1`〜`Ctrl+9` を既定にできない
-理由は [§ `Ctrl` 段・`Alt` 段](#ctrl-段alt-段)、コマンド名は
-[commands.md § タブ操作コマンド](commands.md#5-タブ操作コマンド) 参照。
+**Note**: The other tab operations (duplicate / close others, to the left, to the right / select a
+tab by number / move a tab left or right (#1428) / reopen a closed tab (#1343)) **have no default
+key**. They are run from the command palette and `[keybindings]` (selecting by number is not listed
+in the palette, so only through `[keybindings]`). For the reason `Ctrl+1` to `Ctrl+9` cannot be made
+the default see [§ `Ctrl` tier and `Alt` tier](#ctrl-tier-and-alt-tier), and for the command names see
+[commands.md § Tab operation commands](commands.md).
 
-## フォルダーツリー操作
+## Folder tree operations
 
-フォルダーツリーにフォーカスがある場合、以下のキー操作が可能です。
+The following key operations are available when the folder tree has the focus.
 
-| キー | 動作 |
+| Key | Action |
 | :--- | :--- |
-| **↑ / ↓** | 上下のノードへ移動 |
-| **→** | フォルダーを展開 / 子フォルダーへ移動 |
-| **←** | フォルダーを折りたたみ / 親フォルダーへ移動 |
+| **↑ / ↓** | Move to the node above / below |
+| **→** | Expand the folder / move to a child folder |
+| **←** | Collapse the folder / move to the parent folder |
 
-**注記**: フォルダーツリーにフォーカスがある場合の挙動。
+**Note**: Behavior when the folder tree has the focus.
 
-- **↑ / ↓** はノード移動、**← / →** は折りたたみ / 展開、**PageUp / PageDown** は 1 ページ分の
-  ノード移動として、いずれもツリービュー自身の既定動作に使われる。`[navigation]` の
-  `wrap_cursor` / `side_arrow_go_up` / `root_backspace_drives`（#1482）はツリーには効かない
-  （ツリーの `↑` / `↓` はそのままフォルダー移動になるため、端で回すと先頭で押しただけで最下段の
-  フォルダーへ移ってしまう）。
-  ただし **Alt+← / Alt+→**（履歴移動）・**Alt+↓**（履歴の一覧）・**Ctrl+← / Ctrl+→**（前後の
-  ドライブへ移動）・**Ctrl+↓**（タブの一覧）はリストと同じく横取りされる（いずれもアクティブ
-  ペインが対象）。奪われるのはその 4 通りの組み合わせそのものだけで、単押しの **← / →**
-  （折りたたみ / 展開）も **Shift+← / Ctrl+Shift+←** も従来どおりツリーへ素通しする。
-- コマンドキーは `should_handle_in_list_view()` の判定でメインハンドラーへ **転送** されるが、転送された
-  すべてのキーが動作するわけではない。転送先で束縛を引けたものだけが実行され、引けなかったものは
-  そのまま消費されて何も起きない。内訳は次の 4 通り。
+- **↑ / ↓** move between nodes, **← / →** collapse / expand, and **PageUp / PageDown** move the
+  nodes by one page; all of these are used for the tree view's own default behavior. The
+  `wrap_cursor` / `side_arrow_go_up` / `root_backspace_drives` of `[navigation]` (#1482) do not
+  apply to the tree (the tree's `↑` / `↓` are folder moves as they are, so wrapping at the ends would
+  take you to the bottom-most folder just by pressing at the top).
+  However, **Alt+← / Alt+→** (history navigation), **Alt+↓** (history list), **Ctrl+← / Ctrl+→**
+  (go to the previous / next drive) and **Ctrl+↓** (tab list) are intercepted just as in the list
+  (the active pane is the target in every case). What is taken away is only those 4 combinations
+  themselves; the bare **← / →** (collapse / expand) and **Shift+← / Ctrl+Shift+←** still pass through
+  to the tree as before.
+- Command keys are **forwarded** to the main handler by the decision of
+  `should_handle_in_list_view()`, but not every forwarded key does something. Only those for which a
+  binding can be looked up at the destination are run; the ones that cannot are consumed as they are
+  and nothing happens. The breakdown is the following 4 kinds.
 
-| 分類 | キー | ツリーでの挙動 |
+| Category | Keys | Behavior in the tree |
 | :--- | :--- | :--- |
-| フォーカス非依存 | **K** / **N** / **X** / **Ctrl+U** / **B** / **C** / **M** / **R** / **F2** / **D** / **Delete** / **Ctrl+D** / **Shift+Delete** / **Q** / **^** / **V** / **O** / **Ctrl+O** / **L** / **Ctrl+B** / **\\** / **1**〜**3** / **F1** / **F3** / **F5** / **F6** / **Shift+F4** / **Alt+←** / **Alt+→** / **Alt+↓** / **Ctrl+←** / **Ctrl+→** / **Ctrl+↓** / **Ctrl+Home** / **Ctrl+End** / **Ctrl+Shift+Home** / **Ctrl+Shift+End** / **Ctrl+C** / **Ctrl+X** / **Ctrl+V** / **Ctrl+Z** / **Ctrl+Y** / **Ctrl+L** / **Ctrl+T** / **Ctrl+W** / **Ctrl+F** | リストと同じコマンドが動く（対象は実行先のコントローラーがフォーカスに応じて選ぶ。先頭 / 末尾へ移動はツリーのノードが対象で、範囲選択はしない） |
-| ツリー専用 | **I** / **A** / **T** | リストとは**別のコマンド**が動く（対象はツリーで選択中のノード） |
-| リスト専用 | **E** / **P** / **U** / **Space** / **Home** / **Shift+Home** / **G** | 転送はされるが未束縛のため**何も起きない**（**Home** はツリー既定の先頭ノード移動も抑止される。ほかのキーはツリーに既定が無い） |
+| Focus-independent | **K** / **N** / **X** / **Ctrl+U** / **B** / **C** / **M** / **R** / **F2** / **D** / **Delete** / **Ctrl+D** / **Shift+Delete** / **Q** / **^** / **V** / **O** / **Ctrl+O** / **L** / **Ctrl+B** / **\\** / **1** to **3** / **F1** / **F3** / **F5** / **F6** / **Shift+F4** / **Alt+←** / **Alt+→** / **Alt+↓** / **Ctrl+←** / **Ctrl+→** / **Ctrl+↓** / **Ctrl+Home** / **Ctrl+End** / **Ctrl+Shift+Home** / **Ctrl+Shift+End** / **Ctrl+C** / **Ctrl+X** / **Ctrl+V** / **Ctrl+Z** / **Ctrl+Y** / **Ctrl+L** / **Ctrl+T** / **Ctrl+W** / **Ctrl+F** | The same command as in the list runs (the controller at the destination chooses the target according to the focus. Move to first / last targets the tree's nodes, and does not do a range selection) |
+| Tree-only | **I** / **A** / **T** | A **different command** from the list's runs (the target is the node selected in the tree) |
+| List-only | **E** / **P** / **U** / **Space** / **Home** / **Shift+Home** / **G** | They are forwarded but unbound, so **nothing happens** (**Home** also suppresses the tree's default move to the first node. The other keys have no default in the tree) |
 
-- **Ctrl+A**（すべて選択）も一覧専用で、ツリーでは何も起きない。**Ctrl+C** / **Ctrl+X** は
-  ツリーで選んだノードが対象、**Ctrl+V** の宛先はアクティブペインのカレント（メニューと同じ）。
-  アドレスバー・プレビュー・入力欄にフォーカスがあるときは EDIT の既定動作で、これらの束縛は効かない。
-- **Ctrl+K** / **Ctrl+M**（登録フォルダーへ転送）はリスト専用で、ツリーでは何も起きない。
-  `Ctrl`+英字は素の英字へフォールバックしないので、**C** / **M**（コピー / 移動）としては動かない
-  （#2585 以前の `Shift+C` / `Shift+M` はツリーで **C** / **M** として動いていた）。
-- **End** / **W** は #1525 で、**4** は #1526 で既定の割当を失ったため、そもそも**転送されない**。
-  ツリーでは **End** が末尾のノードへ移動し（**Ctrl+End** は #1390 で束縛を持ったので転送されるが、
-  行き先は同じ末尾のノード）、**W** はツリーへ素通しされるが**何も起きない**
-  （束縛を持たない英字と同じ扱い。リストでは英字は消費のみ）。**リストにもツリーにも先頭文字
-  ジャンプ（タイプアヘッド）は無い**——ネイティブの ListView / TreeView が持っていたものは
-  #480 のオーナードロー化（`NextFilerItemListView`）で失われ、作り直していない（#2348）。
-  英字の消費 / 素通しの違いは中身の処理だけで、どちらも画面には何も出ない。
-  **4** は英字ではないのでリスト・ツリーとも**素通し**されるが、数字にはどちらのビューにも
-  既定が無いので何も起きない（未割当の chord と同じ扱い）。
-- **/** / **:** / **S**（Omnibar 起動）と **Escape** は束縛テーブルを経由しない特殊段の扱いで、
-  ツリーでもリストと同じように働く。ただし **/** はフォーカスの振り分けを通り、ツリーにフォーカスが
-  あるときは一覧の即時フィルターでなくツリーの絞り込み（`tree-filter`、`OmnibarMode::TreeFilter`、
-  #1447）を起動する。**Ctrl** 併用のタブ操作は
-  フォーカスに依らず先に処理される。
-- **プレビューペイン（#1362）は独立したレーン。** `ActiveControl::Preview`（本文）と
-  `ActiveControl::PreviewFind`（検索の入力欄）の 2 つで、どちらも `should_handle_in_list_view()` を
-  引かない。したがって**一覧のキーは 1 つも奪わない**——本文の `Ctrl+C`（EDIT の既定動作）に
-  束縛は要らず、検索の `/` も一覧のフィルター起動とは別物として成立する。
-  - 本文でこのレーンが消費するのは `/`（テキスト表示中のみ・検索を開く）、帯が開いているときの
-    `Escape`、`Ctrl+A`（すべて選択）、そして**矩形選択があるときの `Ctrl+C` と `Escape`**
-    （#2003）。残りは読み取り専用の EDIT の既定処理
-    （範囲選択・`Ctrl+C`・スクロール・`PageUp` / `PageDown` / `Home` / `End`）へ渡す。
-  - **矩形（ブロック）選択（#2003）は `Alt`+ドラッグで作る**（`Alt+Shift`+クリックで伸長）。
-    キーボードなら **`Alt+Shift+↑/↓/←/→/Home/End`**（#2050）——矩形が無ければ EDIT の
-    キャレットを anchor にして始め、以後は active（対角）だけを 1 行 / 1 桁動かす（`Home` /
-    `End` は active の行の行頭 / 行末へ）。横の 1 桁は active の行の Unicode スカラー値の境界で、
-    行末より右では等幅フォントの平均文字幅刻み（短い行を跨いでも矩形を広げられる）。動かした
-    先の行が見えていなければ `EM_LINESCROLL` で追随する。`Alt` 併用は `WM_SYSKEYDOWN` で届く
-    ので、`KeyEventFilter` の syskey 分岐に `ActiveControl::Preview` の腕があり、束縛表は引かずに
-    `PreviewKeyHandler::handle_body_syskey` へ渡す。消費するのは `Shift` 併用のこの 6 キーだけ
-    （`Alt+←` / `Alt+→` は `Shift` の有無で区別され、プレビューでは素通し）。
-    EDIT の選択は 1 区間しか表せないので、矩形は本文 EDIT のサブクラス（`text_body`）が
-    「見た目の行 × x ピクセル」で別に持ち、`WM_PAINT` の後に重ね描きする。**矩形がある
-    あいだ EDIT 自身の選択は空**（EDIT は選択の変化を `WM_PAINT` を経ずに直接描くため、
-    両方を同時に持つと塗りが競合する）。したがって矩形があるときの `Ctrl+C` は EDIT の
-    既定処理では何も載らず、このレーンが消費して矩形の中身（各行の該当桁を `\r\n` で連結。
-    範囲より短い行は空行）をクリップボードへ載せる。`Escape` は帯が開いていればそちらを
-    先に閉じ、次で矩形を捨てる。矩形は折り返し後の**見た目の行**単位で、Alt なしクリック・
-    修飾なしのキーボード移動・検索ジャンプ・本文差し替え・フォント変更・リサイズで解除される
-    （`WM_SYSKEYDOWN` は解除条件に含まれない）。右クリックの
-    「選択範囲をコピー」（`preview-copy-text`）は矩形を優先し、無ければ線形の選択を載せる。
-  - **画像表示中は `[` / `]` も消費し**、左右へ 90 度回転する（#1488）。効くのは
-    プレビューが画像を映していて、かつプレビューにフォーカスがあるときだけ。この 2 つは
-    `[keybindings]` には書けない——`parse::key_to_vk` が chord として受ける記号は
-    `\` / `:` / `^` / `/` / `=` の 5 種だけなので、束縛テーブルと恒久に衝突せず、割り当てられる
-    キーを 1 つも減らさない。反転・等倍・全体表示・コピーには既定キーを配っていない
-    （§ 割り当てる前に の原則 1）。常設の入口はプレビューの右クリックとコマンドパレット
-    （`:`）で、`[keybindings]` から `preview-flip-horizontal` などを任意のキーへ割り当てられる。
-  - **`Ctrl+A` だけ自前で処理する。** `ES_READONLY` の EDIT は `Ctrl+A` を実装しておらず
-    （実測。同じ窓を書き込み可へ戻すと効く）、既定処理へ渡しても無反応になるため。
-  - **ただしグローバル段が先に効く。** このレーンは `GlobalKeyHandler` の後なので、
-    フォーカス非依存の束縛（`F1` 等）・`Tab`・`Ctrl+{Insert, F4, PageUp, PageDown}` は本文でも
-    従来どおりに働く。`Ctrl+Insert`（EDIT の標準コピー chord の一方）は新規タブになる——
-    コピーは `Ctrl+C` を使う。
-  - **プレビューの[ファイル送り](commands.md#プレビューのファイル送り)（`preview-next` /
-    `preview-prev`）と[スライドショー](commands.md#プレビューのスライドショー)（`preview-slideshow`、
-    #2015）もフォーカス非依存の許可リストに載せてある（#1408）。** ただし**既定キーは
-    配っていない**ので、`[keybindings]` でファンクションキーへ割り当てるまでは効かない。
-    載せた理由は `F3` と同じ片道で、プレビューに居る間は一覧の矢印キーもコマンドパレット
-    （`:`、リスト / ツリーにフォーカスがあるときしか処理されない）も届かず、右クリック以外の
-    入口が無くなるためである。**文字キーへ割り当てた場合は効かない**（許可リストは
-    ファンクションキーに限る。検索欄に `K` を打てなくなるのを避けるため）。
+- **Ctrl+A** (select all) is also list-only, and nothing happens in the tree. **Ctrl+C** / **Ctrl+X**
+  target the node selected in the tree, and the destination of **Ctrl+V** is the current folder of
+  the active pane (the same as the menu). When the address bar, the preview or an input field has the
+  focus, the EDIT default behavior applies and these bindings do not take effect.
+- **Ctrl+K** / **Ctrl+M** (forward to a bookmark) are list-only, and nothing happens in the tree.
+  Because a `Ctrl`+letter does not fall back to the bare letter, they do not work as **C** / **M**
+  (copy / move) (before #2585, `Shift+C` / `Shift+M` worked in the tree as **C** / **M**).
+- **End** / **W** lost their default assignments in #1525, and **4** in #1526, so they are **not
+  forwarded** in the first place. In the tree **End** moves to the last node (**Ctrl+End** got a
+  binding in #1390 and so is forwarded, but its destination is the same last node), and **W** passes
+  through to the tree but **nothing happens** (treated the same as a letter with no binding; in the
+  list a letter is only consumed). **Neither the list nor the tree has a first-letter jump**: what
+  the native ListView / TreeView had was lost when #480 made them owner-draw
+  (`NextFilerItemListView`), and it has not been rebuilt (#2348). The difference between consuming
+  and passing through a letter is only in the internal processing, and neither shows anything on
+  screen. **4** is not a letter, so it **passes through** in both the list and the tree, but since
+  neither view has a default for digits, nothing happens (treated the same as an unassigned chord).
+- **/** / **:** / **S** (starting the address bar input) and **Escape** are handled by special stages that do not
+  go through the binding table, and work in the tree just as in the list. However, **/** goes through
+  the focus dispatch, and when the tree has the focus it starts the tree's narrowing (`tree-filter`,
+  `OmnibarMode::TreeFilter`, #1447) rather than the list's quick filter. Tab operations with **Ctrl**
+  are handled first, regardless of focus.
+- **The preview pane (#1362) is an independent lane.** It consists of `ActiveControl::Preview` (the
+  body) and `ActiveControl::PreviewFind` (the search input field), and neither consults
+  `should_handle_in_list_view()`. It therefore **takes none of the list's keys**: the `Ctrl+C` in the
+  body (the EDIT default behavior) needs no binding, and the `/` of the search stands on its own,
+  separate from the list's filter start.
+  - What this lane consumes in the body is `/` (only while text is displayed; opens the search), the
+    `Escape` while the band is open, `Ctrl+A` (select all), and **`Ctrl+C` and `Escape` while a
+    rectangle selection exists** (#2003). The rest is handed to the read-only EDIT's default
+    processing (range selection, `Ctrl+C`, scrolling, `PageUp` / `PageDown` / `Home` / `End`).
+  - **A rectangular (block) selection (#2003) is made by `Alt`+drag** (extended with
+    `Alt+Shift`+click). From the keyboard it is **`Alt+Shift+↑/↓/←/→/Home/End`** (#2050): if there
+    is no rectangle, it starts with the EDIT's caret as the anchor, and from then on only the active
+    (diagonal) corner moves by one line / one column (`Home` / `End` go to the start / end of the
+    active line). One horizontal column is a Unicode scalar value boundary of the active line, and
+    beyond the end of the line it steps by the average character width of the monospaced font (so
+    the rectangle can be widened even across short lines). If the line moved to is not visible, it
+    follows with `EM_LINESCROLL`. A combination with `Alt` arrives as `WM_SYSKEYDOWN`, so the syskey
+    branch of `KeyEventFilter` has an arm for `ActiveControl::Preview`, and it hands the key to
+    `PreviewKeyHandler::handle_body_syskey` without consulting the binding table. What it consumes
+    is only these 6 keys with `Shift` (`Alt+←` / `Alt+→` are distinguished by the presence of
+    `Shift` and pass through in the preview). The EDIT selection can represent only one range, so
+    the rectangle is held separately by the body EDIT's subclass (`text_body`) as "visual line × x
+    pixels" and is overpainted after `WM_PAINT`. **While a rectangle exists, the EDIT's own selection
+    is empty** (the EDIT draws selection changes directly without going through `WM_PAINT`, so
+    holding both at once makes the fills conflict). Therefore a `Ctrl+C` while a rectangle exists
+    puts nothing on the clipboard through the EDIT's default processing; this lane consumes it and
+    puts the contents of the rectangle (the relevant columns of each line, joined with `\r\n`; a line
+    shorter than the range is an empty line) on the clipboard. `Escape` closes the band first if it
+    is open, and the next one discards the rectangle. The rectangle works in units of **visual
+    lines** after wrapping, and is cleared by a click without Alt, a keyboard move without
+    modifiers, a search jump, replacing the body, a font change and a resize (`WM_SYSKEYDOWN` is not
+    among the clearing conditions). The right-click "Copy Selection" (`preview-copy-text`) prefers
+    the rectangle, and puts the linear selection if there is none.
+  - **While an image is displayed it also consumes `[` / `]`**, which rotate it 90 degrees left /
+    right (#1488). It takes effect only when the preview is showing an image and the preview has
+    the focus. These two cannot be written in `[keybindings]`: the only symbols `parse::key_to_vk`
+    accepts as a chord are the 5 kinds `\` / `:` / `^` / `/` / `=`, so they never collide with the
+    binding table and do not reduce the keys that can be assigned. No default keys are given to
+    flip, actual size, fit to window and copy (principle 1 of § Before assigning). The permanent
+    entry points are the preview's right-click and the command palette (`:`), and
+    `preview-flip-horizontal` and so on can be assigned to any key from `[keybindings]`.
+  - **Only `Ctrl+A` is handled by the lane itself.** An EDIT with `ES_READONLY` does not implement
+    `Ctrl+A` (measured: it works when the same window is put back to writable), and passing it to the
+    default processing would get no response.
+  - **However, the global stage takes effect first.** This lane comes after `GlobalKeyHandler`, so
+    the focus-independent bindings (`F1` and so on), `Tab` and `Ctrl+{Insert, F4, PageUp, PageDown}`
+    work in the body as before. `Ctrl+Insert` (one of the EDIT's standard copy chords) becomes a new
+    tab; use `Ctrl+C` to copy.
+  - **The preview's [file stepping](commands.md) (`preview-next` / `preview-prev`) and
+    [slideshow](commands.md) (`preview-slideshow`, #2015) are also on the focus-independent allow
+    list (#1408).** However, **no default keys are given**, so they do not work until you assign
+    them to function keys in `[keybindings]`. The reason they were put on the list is one-way, as
+    with `F3`: while you are in the preview, neither the list's arrow keys nor the command palette
+    (`:`, handled only when the list / tree has the focus) reach you, and there would be no entry
+    point other than right-click. **If assigned to a character key, it does not work** (the allow
+    list is limited to function keys, to avoid being unable to type `K` in the search field).
 
     ```toml
     [keybindings]
@@ -387,393 +436,462 @@ OneDrive 個人用・OneDrive for Business / SharePoint・Box・Dropbox のフ�
     "Shift+F11" = "preview-prev"
     ```
 
-    `F11` は #1531 でプレビューの予約から外れて未割当のままなので、そのまま使える。
-  - 検索の入力欄は**グローバル段より手前**で打ち切る。通すと `Tab` やフォーカス非依存の束縛（`F1` 等）が
-    先に奪われて入力欄に届かない（インラインリネームの `EDIT` を早期 return で守っているのと同じ理由）。
-    ここで消費するのは `Enter` / `Shift+Enter`（次 / 前の候補）と `Escape` / `Tab`（閉じる）だけ。
-  - 実装は [`src/presentation/keyboard/handlers/preview.rs`](../../../../src/presentation/keyboard/handlers/preview.rs)。
-    ホストへは私有メッセージ（`NFPV_*`）で伝えるため、`WM_COMMAND` の Command ID は増やさない
-    （フォーカスがプレビューにあるときしか意味を持たない操作なので、コマンドレジストリへは載せない）。
-- 実装: 転送判定は [`src/presentation/keyboard/key_mapping.rs`](../../../../src/presentation/keyboard/key_mapping.rs) の `should_handle_in_list_view()`、
-  ツリー側ハンドラーは [`src/presentation/keyboard/handlers/tree_view.rs`](../../../../src/presentation/keyboard/handlers/tree_view.rs)、
-  転送先での束縛の引き当ては [`src/presentation/keyboard/binding.rs`](../../../../src/presentation/keyboard/binding.rs) の `BINDINGS` と `command_for()`。
+    `F11` left the preview's reservation in #1531 and is still unassigned, so it can be used as is.
+  - The search input field is cut off **before the global stage**. If it were let through, `Tab` and
+    the focus-independent bindings (`F1` and so on) would be taken first and not reach the input field
+    (the same reason the inline rename's `EDIT` is protected with an early return). What it consumes
+    here is only `Enter` / `Shift+Enter` (next / previous candidate) and `Escape` / `Tab` (close).
+  - The implementation is
+    [`src/presentation/keyboard/handlers/preview.rs`](../../../../src/presentation/keyboard/handlers/preview.rs).
+    It is communicated to the host by private messages (`NFPV_*`), so no `WM_COMMAND` Command ID is
+    added (it is an operation that only has a meaning while the preview has the focus, so it is not
+    put in the command registry).
+- Implementation: the forwarding decision is `should_handle_in_list_view()` in
+  [`src/presentation/keyboard/key_mapping.rs`](../../../../src/presentation/keyboard/key_mapping.rs),
+  the tree-side handler is
+  [`src/presentation/keyboard/handlers/tree_view.rs`](../../../../src/presentation/keyboard/handlers/tree_view.rs),
+  and the lookup of bindings at the destination is `BINDINGS` and `command_for()` in
+  [`src/presentation/keyboard/binding.rs`](../../../../src/presentation/keyboard/binding.rs).
 
-## キーバインディングのカスタマイズ（#41）
+## Customizing key bindings (#41)
 
-上記の割当は既定値で、`config.toml` の `[keybindings]` セクションで上書きできます。書式は
-`"chord" = "コマンド名"`（例 `"F3" = "rename"`）。設定ダイアログの「カスタマイズ › キーバインド」から
-編集でき（[§ GUI エディター](#gui-エディター1409)）、`[keybindings]` の実効値は起動時と設定ダイアログの OK で
-再起動なしに差し替わります（ファイルは監視しないので、手で書き換えた分は次の OK か再起動で反映）。
+The assignments above are the defaults, and can be overridden in the `[keybindings]` section of
+`config.toml`. The format is `"chord" = "command name"` (for example `"F3" = "rename"`). They can be
+edited from "Customize › Key bindings" in the settings dialog ([§ GUI editor](#gui-editor-1409)),
+and the effective values of `[keybindings]` are swapped in at startup and on OK in the settings
+dialog without a restart (the file is not watched, so a hand edit is reflected on the next OK or
+restart).
 
-- **chord の書式**: 修飾子は `Ctrl+` / `Alt+` / `Shift+`（大小無視・順不同）。キー名は
-  英字 `A`-`Z` / 数字 `0`-`9` / `F1`-`F24` / `Space` `Delete` `Insert` `Home` `End`
-  `PageUp` `PageDown` / `Left` `Right` `Up` `Down` / `Tab` `Enter` `Escape` `Backspace`（後ろ 4 つは
-  予約キーなので割り当てても効かない）/ 記号 `\` `:` `^` `/` `=`
-  （別名として `Del` `Ins` `PgUp` `PgDn` `Prior` `Next` `Return` `Esc`、記号の英名 `backslash`
-  `colon` `caret` `slash` `equal` `equals`、修飾子の `Control` も受理する。`parse.rs` の
-  `NAMED_KEYS` が正典。`=` 以外の記号は JIS 配列の刻印が前提。`=` は US 配列の刻印で、JIS では `;` キー。
-  [§ 記号キーと物理配列](#記号キーと物理配列)）。`Alt`+英字はメニューバーのニーモニックと競合するため、
-  `Alt` 併用は非英字キーを推奨します。
-- **再定義単位**（#1351）: 書く場所で 2 通りあります。同じコマンドを複数キーへ割当可、値 `""` で無効化。
-  - **平らな `[keybindings]`**: 1 つの chord を書くと、その chord は従来どおり**全フォーカス文脈**
-    （一覧とツリー）で再定義されます（既定の割当を解除して割り当て直す。scope はコマンド名から導出）。
-  - **文脈別のサブテーブル `[keybindings.list]` / `[keybindings.tree]`**: 節に書いた chord は
-    **その scope だけ**を置き換えます。平らな節の後に `list` → `tree` の順で重ね、同じ chord を
-    両方が触れば節が勝ちます。`Any`（両方の文脈で動く）の既定束縛を節で置き換えるときは、
-    反対側の scope へ付け替えて残します（片側だけ変えても反対側が失われない）。空値はその scope
-    だけを無効化します。反対側専用のコマンド（一覧専用のコマンドを `[keybindings.tree]` へ、など）と
-    `list` / `tree` 以外の節名は警告ログを出して無視します。
-  - **横取りの範囲**: 節に書いた割当（と付け替えた片割れ）は**書いた文脈のビューでだけ**キーを
-    横取りします（束縛の `strict_scope`）。既定表と平らな節は従来どおり両ビューで横取りするので、
-    ツリーでは List 専用束縛のキーが未束縛のまま握り潰されます。この非対称は既定の挙動を
-    変えないための意図的なものです。
-- **予約キー**（割り当てても効かない）: `Ctrl` を伴わない `/` `:` `S`（`Shift` / `Alt` 併用を含む）、インクリメンタルサーチの
-  修飾キー + 英字（既定は `Shift`+英字と `Ctrl+Shift`+英字。`[incremental_search]` の設定に追随し、
-  割り当てなしにした方向は予約から外れる。#1380）、`Ctrl+Alt`+英字（AltGr。常に予約）、
-  `Enter` / `Esc` / `Tab` / `Backspace`、
-  `Alt+F4`（ウィンドウを閉じる）・`Alt+Space`（システムメニュー）。
-  `Enter` / `Esc` / `Tab` はビュー内のその場編集（`F2`）でも意味を持ちますが、あちらは束縛
-  テーブルの手前——重ねた `EDIT` が直接受ける段——なので、この予約とは別の層です
-  （[commands.md § その場編集](commands.md#その場編集)）。
-  `F11` はかつてプレビュー切替の予約キーでしたが、#1531 でプレビューを `F3` へ一本化した際に
-  予約から外れ、既定では**未割当**になりました（`Shift+F11` / `Ctrl+F11` も当時の判定が修飾を
-  見なかったため巻き添えで塞がっており、あわせて空きました）。従来の手癖で使いたい場合は
-  `"F11" = "preview"` と書けば戻せます。
-  単独の `PageUp` / `PageDown` も #1575 まで予約でしたが、矢印・`F10` ともども
-  **完全一致でだけ効くキー**として割り当てられるようになりました
-  （[§ 既定で空いているキー](#既定で空いているキー1381) の表 1 と注記）。
-- **コマンド名**: コマンドパレット（`:`）が候補に併記する名前と同一です（#1355）。区切りの
-  `-` と `_`、大文字小文字は区別しません（`new-folder` と `new_folder` は同じ）。エイリアス
-  （`cp` / `info` など）もそのまま書けます（#1528）。#1355 以前の綴り（`nav_back` / `tab_new` /
-  `view_tree` / `tree_info` など）も引き続き受け付けます。命名規約と全コマンドの一覧は
-  [コマンド仕様 § コマンド名の体系](commands.md#コマンド名の体系コマンド名--エイリアス--機能名)。
-- **ユーザー定義コマンドも割り当てられます**（#1344）。`[[user_commands]]` に `alias` を書いた
-  登録は、そのエイリアスをそのまま値に書けます（`"Shift+F8" = "win-merge"`）。登録を並べ替えて
-  も同じキーは同じ登録を起動し続けます。詳細は
-  [コマンド仕様 § ユーザー定義コマンド](commands.md#ユーザー定義コマンド1344)。
-- **既定はキーボード配列で一部が変わります**（#1529）。初回起動時（`config.toml` に
-  `keyboard_layout` が無いとき）に入力中のレイアウトで `VK_OEM_7` が打つ文字を調べ、`'` なら
-  `"us"`、それ以外（JIS の `^`・JIS でも US でもない配列・取得失敗）なら `"jis"` を保存します。
-  以後は保存値に従い、キーボードを差し替えても書き換えません（変えたいときは値を書き換えるか
-  行を消して、設定ダイアログの OK か再起動）。US で変わるのはピン留めの `^` → `=` の 1 件だけです
-  （[§ 記号キーと物理配列](#記号キーと物理配列)）。`[keybindings]` はこの配列別の既定の
-  **上に**重なるので、明示指定が常に勝ちます。
-- 不正なコマンド名・パース不能な chord・予約キーへの割当は起動時に警告ログを出して
-  スキップし、既定へフォールバックします（起動は妨げません）。
+- **Chord format**: the modifiers are `Ctrl+` / `Alt+` / `Shift+` (case-insensitive, in any order).
+  The key names are the letters `A`-`Z` / the digits `0`-`9` / `F1`-`F24` / `Space` `Delete` `Insert`
+  `Home` `End` `PageUp` `PageDown` / `Left` `Right` `Up` `Down` / `Tab` `Enter` `Escape` `Backspace`
+  (the last 4 are reserved keys, so assigning them has no effect) / the symbols `\` `:` `^` `/` `=`
+  (the aliases `Del` `Ins` `PgUp` `PgDn` `Prior` `Next` `Return` `Esc`, the English names of the
+  symbols `backslash` `colon` `caret` `slash` `equal` `equals`, and the modifier `Control` are also
+  accepted. `NAMED_KEYS` in `parse.rs` is the authority. Symbols other than `=` assume the JIS
+  layout's engraving. `=` is the US layout's engraving, and on JIS it is the `;` key.
+  [§ Symbol keys and physical layouts](#symbol-keys-and-physical-layouts)). `Alt`+letter conflicts with the menu
+  bar's mnemonics, so a non-letter key is recommended with `Alt`.
+- **Unit of redefinition** (#1351): there are two ways, depending on where you write it. The same
+  command can be assigned to multiple keys, and the value `""` disables.
+  - **The flat `[keybindings]`**: writing a chord there redefines it, as before, in **every focus
+    context** (list and tree) (the default assignment is released and reassigned; the scope is
+    derived from the command name).
+  - **The per-context subtables `[keybindings.list]` / `[keybindings.tree]`**: a chord written in a
+    section replaces **only that scope**. They are layered on the flat section in the order `list` →
+    `tree`, and if both touch the same chord, the section wins. When you replace a default binding
+    of `Any` (which works in both contexts) with a section, it is kept by moving it to the opposite
+    scope (changing only one side does not lose the other). An empty value disables only that scope.
+    A command specific to the opposite side (for example a list-only command in
+    `[keybindings.tree]`) and a section name other than `list` / `tree` are ignored with a warning
+    log.
+  - **Scope of interception**: an assignment written in a section (and the other half that was moved)
+    intercepts the key **only in the view of the context it was written for** (the binding's
+    `strict_scope`). The default table and the flat section intercept in both views as before, so in
+    the tree the keys of List-only bindings are swallowed while unbound. This asymmetry is deliberate,
+    so as not to change the default behavior.
+- **Reserved keys** (assigning them has no effect): `/` `:` `S` without `Ctrl` (including with
+  `Shift` / `Alt`), the incremental search's modifier + letter (by default `Shift`+letter and
+  `Ctrl+Shift`+letter. It follows the `[incremental_search]` setting, and a direction set to no
+  assignment is released from the reservation; #1380), `Ctrl+Alt`+letter (AltGr; always reserved),
+  `Enter` / `Esc` / `Tab` / `Backspace`, `Alt+F4` (close the window) and `Alt+Space` (system menu).
+  `Enter` / `Esc` / `Tab` also have a meaning in in-place editing in the view (`F2`), but that is
+  before the binding table (a stage that the overlaid `EDIT` receives directly), so it is a layer
+  separate from this reservation ([commands.md § In-place editing](commands.md)).
+  `F11` used to be the reserved key for the preview toggle, but when the preview was unified onto
+  `F3` in #1531 it left the reservation and is **unassigned** by default (`Shift+F11` / `Ctrl+F11`
+  had also been blocked as collateral because the decision at the time did not look at modifiers,
+  and were freed along with it). If you want to use it out of the old habit, write
+  `"F11" = "preview"` to bring it back.
+  A bare `PageUp` / `PageDown` was also reserved until #1575, but together with the arrows and `F10`
+  they can now be assigned as **keys that take effect only on an exact match**
+  (table 1 and its notes in [§ Keys that are free by default](#keys-that-are-free-by-default-1381)).
+- **Command names**: the same as the names the command palette (`:`) shows alongside the candidates
+  (#1355). The separators `-` and `_` and letter case are not distinguished (`new-folder` and
+  `new_folder` are the same). Aliases (`cp` / `info` and so on) can also be written as they are
+  (#1528). The spellings from before #1355 (`nav_back` / `tab_new` / `view_tree` / `tree_info` and so
+  on) are still accepted. For the naming convention and the list of all commands see
+  [the command specification § Command naming system](commands.md).
+- **User-defined commands can also be assigned** (#1344). For a registration in `[[user_commands]]`
+  that has an `alias`, you can write that alias as the value as it is (`"Shift+F8" = "win-merge"`).
+  Even if you reorder the registrations, the same key keeps starting the same registration. For
+  details see [the command specification § User-defined commands](commands.md).
+- **Part of the defaults changes with the keyboard layout** (#1529). At first launch (when
+  `config.toml` has no `keyboard_layout`), the character that `VK_OEM_7` types in the current input
+  layout is examined, and `"us"` is saved if it is `'`, and `"jis"` otherwise (the JIS `^`, a layout
+  that is neither JIS nor US, a failure to obtain it). From then on the saved value is followed and
+  is not rewritten even if you swap the keyboard (to change it, rewrite the value or delete the line,
+  then OK in the settings dialog or restart). The only thing that changes in US is the Pinned `^` →
+  `=` (1 item; [§ Symbol keys and physical layouts](#symbol-keys-and-physical-layouts)). `[keybindings]` is laid
+  **over** these layout-specific defaults, so an explicit specification always wins.
+- An invalid command name, an unparsable chord, and an assignment to a reserved key are skipped with a
+  warning log at startup and fall back to the default (startup is not prevented).
 
-設定例と書式は [`config.toml.example`](../../../../config.toml.example) の `[keybindings]` 節を、
-値に書ける**コマンド名の全リスト**は [コマンド仕様](commands.md) を参照してください
-（**既定キーの有無に関わらず全コマンドへ割り当てられます**。#1530）。
-既定表・パーサ・マージの実装は [`src/presentation/keyboard/binding/`](../../../../src/presentation/keyboard/binding.rs)
-にあります。**どのキーが空いているか**は次節にまとめてあります。
+For a configuration example and the format see the `[keybindings]` section of
+[`config.toml.example`](../../../../config.toml.example), and for the **complete list of command
+names** that can be written as values see [the command specification](commands.md) (**they can be
+assigned to every command, whether or not it has a default key**; #1530). The implementation of the
+default table, the parser and the merge is in
+[`src/presentation/keyboard/binding/`](../../../../src/presentation/keyboard/binding.rs).
+**Which keys are free** is summarized in the next section.
 
-### 二段ストローク（#1351）
+### Two-stroke sequences (#1351)
 
-`"X K" = "コマンド名"` のように、chord を**空白で区切って 2 つ**書くと、1 打目（プレフィックス）の
-後に 2 打目を押して実行する割当になります（2 打まで）。平らな `[keybindings]` にも
-`[keybindings.list]` / `[keybindings.tree]` にも書けます。
+If you write **two chords separated by a space**, as in `"X K" = "command name"`, it becomes an
+assignment that runs when the second stroke is pressed after the first (the prefix) (up to two
+strokes). It can be written in the flat `[keybindings]` and in `[keybindings.list]` /
+`[keybindings.tree]`.
 
-- **書式と制約**: 1 打目は予約キーにできません（単打と同じ予約述語）。2 打目は `Esc` 以外なら
-  何でも書けます（`Enter` / `Tab` / 数字 / 矢印 / `Ctrl`+英字 / `Alt`+英字も。2 打目は特殊段や
-  グローバル段より先に拾うため、単打では予約のキーも置ける）。3 打以上は不正として警告してスキップします。
-- **プレフィックス優先**: 同じ 1 打目の単打束縛とは共存できず、**プレフィックスが勝ちます**
-  （`merge` が単打を掃除する）。例: 既定の `X`（実行）は `"X K"` を書くと単独では使えなくなります。
-- **引き当て**: 1 打目は**完全一致**（`Ctrl+U` は `U` の二段を始めない。修飾フォールバックなし）。
-  2 打目は単打と同じ修飾フォールバックを持つ（`Alt` は外さない）。単打の引き当て
-  （`command_for`）は二段束縛を見ず、二段束縛が単打として動くことはない。
-- **保留状態**: 1 打目を押すとステータスバー左端（Part 0）に
-  「`X` — 次のキーを待っています（Esc で取消）」を出し、2 打目を待つ。2 打目で解決して実行する。
-  - `Esc` で取り消す。
-  - 未定義の 2 打目は「`X J` には何も割り当てられていません」のトースト（情報）を出して**終わる**
-    （2 打目を単打として実行し直さない）。
-  - 一覧 / ツリー以外（アドレスバー等）への打鍵、一覧 / ツリー / ホームのフォーカス獲得、
-    窓の非アクティブ化でも解除する。
-  - **タイムアウトは持たない**。待っている間はステータスバーに出し続けるので、放置しても状態が見える。
-- **横取り**: 1 打目の chord で横取りレーンを判定するので、プレフィックスもその修飾のレーンで
-  横取りされる。素通し集合のキーの完全一致レーンは、単打の完全一致に加えてプレフィックスの
-  完全一致も拾う。2 打目待ちの間は `KeyEventFilter` がグローバル段より手前で、一覧 / ツリーに
-  居る限り修飾キー以外を `dispatch` へ転送する。
-- **F1 ショートカット一覧**: 束縛側の scope で注記し、二段は 2 打を空白で連結した「`X K`」で表記する。
-- **互換**: サブテーブルを書いた `config.toml` を旧バージョンで開くと、設定全体の読み込みに
-  失敗して既定で起動する（原本は `config.toml.invalid` へ退避される。#1290 の仕組み）。
-- 実装: 束縛は `binding.rs` の `Binding::then` / `is_prefix` / `sequence_command`、マージは
-  `binding/merge.rs`、保留状態は `windows/window_state/key_prefix_controller.rs`。
+- **Format and constraints**: the first stroke cannot be a reserved key (the same reserved predicate
+  as for a single stroke). The second stroke can be anything except `Esc` (`Enter` / `Tab` / digits /
+  arrows / `Ctrl`+letter / `Alt`+letter too. The second stroke is picked up before the special stages
+  and the global stage, so even keys that are reserved as single strokes can be placed). Three or more
+  strokes are invalid and are skipped with a warning.
+- **The prefix takes precedence**: it cannot coexist with a single-stroke binding of the same first
+  stroke, and **the prefix wins** (`merge` clears the single stroke). Example: the default `X`
+  (execute) can no longer be used alone once you write `"X K"`.
+- **Lookup**: the first stroke is an **exact match** (`Ctrl+U` does not start the two-stroke
+  sequences of `U`; there is no modifier fallback). The second stroke has the same modifier fallback
+  as a single stroke (`Alt` is not dropped). The lookup of a single stroke (`command_for`) does not
+  look at two-stroke bindings, and a two-stroke binding never runs as a single stroke.
+- **Pending state**: when the first stroke is pressed, "`X` — waiting for the next key (cancel with
+  Esc)" is shown at the left end of the status bar (Part 0), and the second stroke is awaited. The
+  second stroke resolves it and runs.
+  - `Esc` cancels it.
+  - An undefined second stroke shows the toast (information) "Nothing is assigned to `X J`" and
+    **ends** (the second stroke is not run again as a single stroke).
+  - A keystroke outside the list / tree (the address bar and so on), the list / tree / Home gaining
+    the focus, and deactivating the window also release it.
+  - **There is no timeout.** While waiting it keeps being shown in the status bar, so the state is
+    visible even if you leave it.
+- **Interception**: the interception lane is decided by the chord of the first stroke, so the prefix
+  is also intercepted in the lane of its modifier. The exact-match lane of the keys in the pass-through
+  set picks up the exact match of the prefix in addition to the exact match of the single stroke.
+  While the second stroke is awaited, `KeyEventFilter` forwards every key other than modifier keys to
+  `dispatch`, before the global stage, as long as you are in the list / tree.
+- **F1 shortcuts list**: noted by the scope of the binding, and a two-stroke sequence is written as
+  "`X K`", the two strokes joined by a space.
+- **Compatibility**: opening a `config.toml` that has subtables in an older version fails to load the
+  whole settings and starts with the defaults (the original is set aside to `config.toml.invalid`;
+  the mechanism of #1290).
+- Implementation: the binding is `Binding::then` / `is_prefix` / `sequence_command` in `binding.rs`,
+  the merge is `binding/merge.rs`, and the pending state is
+  `windows/window_state/key_prefix_controller.rs`.
 
-### GUI エディター（#1409）
+### GUI editor (#1409)
 
-設定ダイアログの「カスタマイズ › キーバインド」（`panel_keybindings.rs`）が `[keybindings]` の編集 UI で、
-「追加...」は `keybinding_edit_dialog.rs`（押したキーの取り込み・「効く場所」コンボ）です。
-UI は表示と入力の受け口だけを持ち、衝突の判定・置き換え・書き戻しは Win32 非依存の純粋モデル
-`KeymapDraft`（`keyboard/binding/keymap_draft.rs`）が決めます。
+"Customize › Key bindings" in the settings dialog (`panel_keybindings.rs`) is the editing UI for
+`[keybindings]`, and "Add..." is `keybinding_edit_dialog.rs` (capturing the pressed key and the
+"Applies in" combo box). The UI holds only the display and the input intake; the decisions on
+conflicts, replacement and writing back are made by the Win32-independent pure model `KeymapDraft`
+(`keyboard/binding/keymap_draft.rs`).
 
-- **編集モデル**: `KeymapDraft` は実効表（`merge::build_effective` の結果）を `DraftBinding` の列として
-  複製し、割当・削除・既定へ戻すをその列へ当てる。新しい割当が勝ち、別コマンドに当たっていたキーは
-  置き換える（二段のプレフィックスと同じ 1 打目の単打の衝突も置き換え）。予約キー・2 打目の `Esc`・
-  設定に書けないキー（`,` やテンキー等）は割り当てられない。「効く場所」の一覧だけ / ツリーだけは
-  `[keybindings.list]` / `[keybindings.tree]` に相当し、コマンド固有の scope が `Any` のときだけ選べる。
-- **差分符号化**: 保存するのは既定表との差分だけ。既定は `keybindings = None` から `build_effective`
-  で作る（`keyboard_layout` の載せ替えとインクリメンタルサーチ予約が当たった表）。(1 打目, 2 打目) ごとに
-  既定側の束縛集合 D と編集後 E を比べ、違うグループは **merge と同じ手順（平ら → list → tree）を模擬**
-  して E と一致した最初の候補を採る。候補の順は、平らな `""` → 平らな名前 → 節だけ → 平らな名前＋節 →
-  平らな `""`＋節。どれも一致しなければ警告して最後を採る（`assign` が衝突を残さないので通常は起きない）。
-- **無変更なら書かない**: `is_dirty` が偽なら `[keybindings]` に一切触れない（手書きを整形し直して
-  壊さない）。変えたときは差分から作り直すので、**元々効いていなかった手書き行**（不明なコマンド名・
-  予約キーへの割当など）は残らない。コメントも残らない（config の保存全般と同じ）。
-- **即時反映**: `binding::reload_from_config` を `SettingsChanged` が呼び、`[keybindings]`・
-  `[mouse_gestures]`・ダブルクリック・`[incremental_search]` の実効値を再起動なしに差し替える。
-  実効値は 1 つの `Runtime`（束縛表・ユーザーコマンド名指しの slot 表・サーチ修飾・ジェスチャ・
-  ダブルクリックなど）を `RwLock<Option<Arc<Runtime>>>` へ入れ、**まとめて**差し替える。
-  ユーザー定義コマンドの名指し slot（[`binding.rs`](../../../../src/presentation/keyboard/binding.rs) の
-  `user_command_alias`）を束縛表・ジェスチャ・ダブルクリックの 3 表が共有するため、束縛表だけを
-  新しくするとジェスチャが古い slot 番号のまま新しいエイリアス表を引き、別のコマンドが起動する。
-  同じ理由で、実行を投函で後回しにするジェスチャ・ダブルクリックは、帯の id ではなく投函時に解決した
-  エイリアスを運ぶ（`AppMessage::RunUserCommandAlias`。PR#2370 レビュー）。
-  手で `config.toml` を書き換えた場合も、設定ダイアログを開いて OK を押せば反映される
-  （ファイル監視はしない）。
+- **Editing model**: `KeymapDraft` copies the effective table (the result of
+  `merge::build_effective`) as a sequence of `DraftBinding`, and applies assign, delete and
+  return-to-default to that sequence. A new assignment wins, and a key that was hit by a different
+  command is replaced (a single-stroke conflict with the same first stroke as a two-stroke prefix is
+  also replaced). "List only" / "Tree only" in the "Applies in" list correspond to
+  `[keybindings.list]` / `[keybindings.tree]`, and can be chosen only when the command's own scope is
+  `Any`. Reserved keys, an `Esc` as the second stroke, and keys that cannot be written in the
+  settings (`,`, the numeric keypad and so on) cannot be assigned.
+- **Differential encoding**: only the difference from the default table is saved. The default is
+  built from `keybindings = None` with `build_effective` (the table with the `keyboard_layout`
+  substitution and the incremental search reservation applied). For each (first stroke, second
+  stroke), the default side's binding set D is compared with the edited E, and for a group that
+  differs, **the same procedure as the merge (flat → list → tree) is simulated** and the first
+  candidate that matches E is taken. The order of candidates is: flat `""` → flat name → section
+  only → flat name + section → flat `""` + section. If none matches, it warns and takes the last one
+  (`assign` leaves no conflicts, so this does not normally happen).
+- **Do not write if unchanged**: if `is_dirty` is false, `[keybindings]` is not touched at all (so a
+  handwritten section is not reformatted and broken). When something was changed, it is rebuilt from
+  the difference, so **handwritten lines that had no effect to begin with** (an unknown command name,
+  an assignment to a reserved key and so on) do not remain. Comments do not remain either (the same
+  as config saving in general).
+- **Immediate reflection**: `SettingsChanged` calls `binding::reload_from_config`, which swaps in the
+  effective values of `[keybindings]`, `[mouse_gestures]`, double-click and `[incremental_search]`
+  without a restart. The effective values are put into a single `Runtime` (the binding table, the
+  slot table that names user commands, the search modifiers, gestures, double-click and so on) in an
+  `RwLock<Option<Arc<Runtime>>>` and swapped **all together**. The user-defined command's naming slot
+  (`user_command_alias` in [`binding.rs`](../../../../src/presentation/keyboard/binding.rs)) is
+  shared by the three tables of the binding table, gestures and double-click, so renewing only the
+  binding table would make a gesture look up the new alias table with an old slot number and start a
+  different command. For the same reason, gestures and double-clicks, whose execution is deferred by
+  posting, carry the alias resolved at the time of posting rather than the id of the band
+  (`AppMessage::RunUserCommandAlias`; PR#2370 review). When you rewrite `config.toml` by hand, opening
+  the settings dialog and pressing OK reflects it (the file is not watched).
 
-### 予約キーの見直しの結論（#1351）
+### Conclusion of the review of reserved keys (#1351)
 
-Explorer 等との競合を減らすため「修飾+A〜Z の予約」（#1379。当時の起動修飾は `Ctrl`）を緩められないかを検討し、
-**予約は減らさない**と結論した。理由は、修飾+英字 26 個はインクリメンタルサーチ（ディレクトリ階層の
-ブラウズ）の肝であり、一部だけ穴を空ける設計は採らないという #1379 の原則 2 が変わらないため。
-割当先が足りない問題は、二段ストロークで**割り当てられるキーの組み合わせ自体を増やす**ことで
-代替する（1 打目に空きの英字を 1 つ使えば、2 打目の数だけ割当先ができる）。
-なお #2585 で正方向の既定の起動修飾を `Ctrl` から `Shift` へ移したが、「選んだ修飾 + 26 個を丸ごと予約する」
-原則そのものは変わっていない（予約される帯が `Shift`+英字になり、`Ctrl`+英字は空いた）。
+We examined whether the "modifier + A-Z reservation" (#1379; the start modifier at the time was
+`Ctrl`) could be loosened to reduce conflicts with Explorer and others, and concluded that **the
+reservation is not reduced**. The reason is that the 26 modifier + letter keys are the heart of
+incremental search (browsing the directory hierarchy), and principle 2 of #1379, that we do not adopt
+a design that punches holes in only some of them, has not changed. The shortage of assignment targets
+is compensated for by two-stroke sequences, which **increase the combinations of keys that can be
+assigned** (if one free letter is used as the first stroke, there are as many assignment targets as
+there are second strokes). Note that #2585 moved the forward default start modifier from `Ctrl` to
+`Shift`, but the principle itself of "reserving the chosen modifier + all 26" has not changed (the
+reserved band became `Shift`+letter, and `Ctrl`+letter became free).
 
-## 既定で空いているキー（#1381）
+## Keys that are free by default (#1381)
 
-`[keybindings]` で使える「既定では埋まっていないキー」の一覧です。**下の 2 つの表は
-`BINDINGS` から機械的に導出した集合と突き合わせるテストがあり**
-（[`binding.rs`](../../../../src/presentation/keyboard/binding.rs) の `free_keys` モジュール。
-表ごとに 1 テストで、どちらか片方にしか無い chord があれば落ちます）、既定の割当を増減すると
-必ず落ちます。表が実装より古くなることはありません。
+A list of the "keys not filled by default" that can be used in `[keybindings]`. **The two tables
+below have tests that check them against a set derived mechanically from `BINDINGS`** (the
+`free_keys` module of [`binding.rs`](../../../../src/presentation/keyboard/binding.rs); one test per
+table, and it fails if any chord appears in only one of the two), and they always fail when the
+default assignments are increased or decreased. The tables can never become older than the
+implementation.
 
-対象は **修飾なし** と **`Shift` 併用** の 2 段です。`Ctrl` 段・`Alt` 段は帯ごと事情が違うので
-[§ `Ctrl` 段・`Alt` 段](#ctrl-段alt-段) で別に説明します。
+The scope is the two tiers **no modifier** and **`Shift` combined**. The `Ctrl` tier and the `Alt`
+tier have different circumstances band by band, so they are explained separately in
+[§ `Ctrl` tier and `Alt` tier](#ctrl-tier-and-alt-tier).
 
-### 割り当てる前に
+### Before assigning
 
-#1379 の棚卸しで確定した 2 つの原則があります。
+There are two principles settled in the #1379 inventory.
 
-1. **空いているからといって配らない。** 使用頻度が比較的高いコマンドだけをキーへ割り当て、
-   それ以外はメニュー / ポップアップメニュー / コマンドパレット（`:`）から実行します。既定キーを
-   待っているコマンドは空き数を上回っているため、単押しの英数字を先着順で埋めると後から出た
-   より重要なコマンドが置けなくなります。
-2. **インクリメンタルサーチの起動修飾 + `A`〜`Z` は予約。** インクリメンタルサーチ（＝階層ブラウズの肝）のための
-   帯で、Explorer が使っているという理由で個別に明け渡すことはしません。#1380 で
-   インクリメンタルサーチの修飾キーを変更可能にしても、**その時点の修飾キー + `A`〜`Z` 26 個は
-   常に確保されます**。
+1. **Do not hand out keys just because they are free.** Assign keys only to commands that are used
+   relatively often, and run the others from the menu / popup menu / command palette (`:`). The
+   commands waiting for a default key outnumber the free keys, so if the bare alphanumeric keys are
+   filled first come, first served, a more important command that comes later cannot be placed.
+2. **The incremental search's start modifier + `A` to `Z` is reserved.** This is the band for
+   incremental search (= the heart of hierarchy browsing), and it is not given up key by key on the
+   grounds that Explorer uses it. Even if #1380 made the incremental search's modifier key
+   changeable, **the 26 keys of the modifier at that time + `A` to `Z` are always secured**.
 
-> **注記（グローバルホットキー、#1441）**: `[resident] hotkey` は `RegisterHotKey` で OS に
-> 登録するため、アプリのどの窓より手前で奪われます——同じ chord を `[keybindings]` に書いて
-> いてもそちらは影に入ります。受け付ける集合は `[keybindings]` と同じパーサと予約述語
-> （インクリメンタルサーチの修飾キー+英字——既定は `Shift`+英字と `Ctrl+Shift`+英字——・`Alt+F4`・`Alt+Space` 等は不可）に加えて `Ctrl` か `Alt` を含むことが必須で
-> （`Shift` だけでは OS 全体から大文字・記号の入力を奪う）、既定値はありません（原則 1）。
-> 上の表 1 のファンクション段や名前付きキーに `Ctrl` / `Alt` を足した chord（例 `Ctrl+Shift+F9`）
-> を勧めます。`[keybindings]` のキー名表に無いキー（テンキー・OEM 記号）は config に書けない
-> ので通りません。実装は `src/presentation/keyboard/global_hotkey.rs`。トレイ格納が有効で主窓が
-> 前面のときに押すと、逆に全窓をトレイへ格納します（往復、#2192）。
+> **Note (global hotkey, #1441)**: `[resident] hotkey` is registered with the OS by `RegisterHotKey`,
+> so it is taken before any window of the app: even if you write the same chord in `[keybindings]`,
+> that falls into its shadow. The accepted set is the same parser and reserved predicate as
+> `[keybindings]` (the incremental search's modifier key + letter, by default `Shift`+letter and
+> `Ctrl+Shift`+letter, `Alt+F4`, `Alt+Space` and so on are not allowed), plus it is mandatory to
+> include `Ctrl` or `Alt` (`Shift` alone would take the input of capital letters and symbols from the
+> whole OS), and there is no default value (principle 1). We recommend a chord made by adding `Ctrl`
+> / `Alt` to the function tier or a named key of table 1 above (for example `Ctrl+Shift+F9`). Keys
+> that are not in the key-name table of `[keybindings]` (the numeric keypad, OEM symbols) cannot be
+> written in the config, so they do not pass. The implementation is
+> `src/presentation/keyboard/global_hotkey.rs`. When tray minimization is enabled and the main window
+> is in front, pressing it conversely minimizes all windows to the tray (back and forth, #2192).
 
-**新しく既定キーを増やすときは、`Shift` 段・ファンクション段が第一候補です**（#1494 の
-`Shift+F4` 方式）。単押しの英字は 6 個しか残っていません。
+**When adding a new default key, the `Shift` tier and the function tier are the first candidates**
+(the `Shift+F4` approach of #1494). Only 6 bare letters remain.
 
-### 1. 完全に空いているキー
+### 1. Keys that are completely free
 
-既定ではコマンドを引かないキーです。割り当てればそのまま効きます。
+Keys that do not look up a command by default. If you assign one, it works as is.
 
 <!-- free-keys:free -->
 
-| 帯 | キー | 割り当てない場合の現在の挙動 |
+| Band | Key | Current behavior when not assigned |
 | :--- | :--- | :--- |
-| 英字 | `F` / `H` / `J` / `W` / `Y` / `Z` | リストでは消費のみ、ツリーでは素通し。**どちらでも何も起きません**（先頭文字ジャンプはありません。#2348。`Y` / `Z` は #2586 で取り消し / やり直しを外して空いた） |
-| `Ctrl`+英字 | `Ctrl+E` / `Ctrl+G` / `Ctrl+H` / `Ctrl+I` / `Ctrl+J` / `Ctrl+N` / `Ctrl+P` / `Ctrl+Q` / `Ctrl+R` / `Ctrl+S` | 同上。**素の英字のコマンドへは落ちません**（`Ctrl+R` は `R` の名前変更を引かない。#2585） |
-| 数字 | `0` / `4` / `5` / `6` / `7` / `8` / `9` | 素通し（どちらのビューにも数字の既定が無いので何も起きません。`4` は #1526 で空いた） |
-| `Shift`+数字 | `Shift+0` / `Shift+4` / `Shift+5` / `Shift+6` / `Shift+7` / `Shift+8` / `Shift+9` | 同上 |
-| ファンクション | `F4` / `F7` / `F8` / `F9` / `F10` / `F11` / `F12` | `F4` / `F7`〜`F9` / `F11` / `F12` は素通し（どのコントロールにも既定が無いので何も起きません。`F4` は #1576 で素通しへ戻りました。`F6` は #1404 で反対側のペインへのフォーカス移動に充てました）。`F10` はメニューバーを開く |
-| `Shift`+ファンクション | `Shift+F7` / `Shift+F8` / `Shift+F9` / `Shift+F10` / `Shift+F11` / `Shift+F12` | 同上。`Shift+F10` はコンテキストメニューを開く |
-| 記号 | `=` / `Shift+=` | コントロール既定へ素通し。JIS 配列では `;` キー。**US 配列の既定では `=` がピン留め**（#1529。この表は JIS の既定表から導出しています） |
-| 編集キー | `Insert` / `End` | `End` は末尾へ移動（コントロール既定）。`Insert` は素通ししますが、既定が無いので何も起きません（#1576 まで飲み込まれていました） |
-| `Shift`+編集キー | `Shift+Insert` / `Shift+End` | 同上 |
-| 矢印 | `Left` / `Right` / `Up` / `Down` | コントロール既定（カーソル移動・グリッドの水平移動・ツリーの展開/折りたたみ・グループ見出しの折りたたみ）。**詳細表示では `←` / `→` は元々無反応** |
-| `Shift`+矢印 | `Shift+Left` / `Shift+Right` / `Shift+Up` / `Shift+Down` | 範囲選択（`Shift+↑` / `Shift+↓`。グリッドでは `Shift+←` / `Shift+→` も）。ハイライトと同時にチェック（操作対象）も通過区間へ連動する（#1423。規約は [一覧仕様 6 章](../ui/listview.md#range-selection-with-the-keyboard-1423)） |
-| ページ | `PageUp` / `PageDown` / `Shift+PageUp` / `Shift+PageDown` | 1 ページ分のフォーカス移動（コントロール既定。#878） |
+| Letters | `F` / `H` / `J` / `W` / `Y` / `Z` | Only consumed in the list, passed through in the tree. **Nothing happens in either** (there is no first-letter jump; #2348. `Y` / `Z` became free when #2586 removed Undo / Redo from them) |
+| `Ctrl`+letters | `Ctrl+E` / `Ctrl+G` / `Ctrl+H` / `Ctrl+I` / `Ctrl+J` / `Ctrl+N` / `Ctrl+P` / `Ctrl+Q` / `Ctrl+R` / `Ctrl+S` | Same as above. **It does not fall through to the bare-letter command** (`Ctrl+R` does not look up the rename of `R`; #2585) |
+| Digits | `0` / `4` / `5` / `6` / `7` / `8` / `9` | Passed through (neither view has a default for digits, so nothing happens. `4` became free in #1526) |
+| `Shift`+digits | `Shift+0` / `Shift+4` / `Shift+5` / `Shift+6` / `Shift+7` / `Shift+8` / `Shift+9` | Same as above |
+| Function | `F4` / `F7` / `F8` / `F9` / `F10` / `F11` / `F12` | `F4` / `F7` to `F9` / `F11` / `F12` are passed through (no control has a default, so nothing happens. `F4` went back to pass-through in #1576. `F6` was given to moving the focus to the opposite pane in #1404). `F10` opens the menu bar |
+| `Shift`+function | `Shift+F7` / `Shift+F8` / `Shift+F9` / `Shift+F10` / `Shift+F11` / `Shift+F12` | Same as above. `Shift+F10` opens the context menu |
+| Symbols | `=` / `Shift+=` | Passed through to the control default. It is the `;` key in the JIS layout. **In the US layout default `=` is Pinned** (#1529. This table is derived from the JIS default table) |
+| Editing keys | `Insert` / `End` | `End` moves to the end (control default). `Insert` is passed through, but there is no default so nothing happens (it was swallowed until #1576) |
+| `Shift`+editing keys | `Shift+Insert` / `Shift+End` | Same as above |
+| Arrows | `Left` / `Right` / `Up` / `Down` | Control default (cursor movement, horizontal movement in the grid, expanding / collapsing in the tree, collapsing a group heading). **In the details view `←` / `→` have no reaction to begin with** |
+| `Shift`+arrows | `Shift+Left` / `Shift+Right` / `Shift+Up` / `Shift+Down` | Range selection (`Shift+↑` / `Shift+↓`; in the grid also `Shift+←` / `Shift+→`). Along with the highlight, the checks (operation targets) follow through the passed range (#1423. For the convention see [the list specification](../ui/listview.md#range-selection-with-the-keyboard-1423)) |
+| Page | `PageUp` / `PageDown` / `Shift+PageUp` / `Shift+PageDown` | Moves the focus by one page (control default; #878) |
 
 <!-- /free-keys:free -->
 
-**注記（素通し集合のキー）**: 矢印・`PageUp` / `PageDown`・`F10` は、他のキーと**横取りの仕方が
-違います**（#1575）。これらは
-[`intercept_exact_in_view()`](../../../../src/presentation/keyboard/binding.rs) の
-**完全一致レーン**でのみ横取りされます。つまり:
+**Note (keys in the pass-through set)**: The arrows, `PageUp` / `PageDown` and `F10` are intercepted
+in **a different way from the other keys** (#1575). They are intercepted only in the **exact-match
+lane** of
+[`intercept_exact_in_view()`](../../../../src/presentation/keyboard/binding.rs). That is:
 
-- 割り当てた chord（修飾の組み合わせ）**そのもの**を押したときだけコマンドが動きます。
-  `"Up"` を割り当てても `Shift+↑` の範囲選択は**残ります**（下の「`Shift` 段だけを割り当てると」
-  の巻き添えが、この帯では起きません）。
-- 横取りは**フォーカスした側だけ**です。`"Left"` を一覧専用コマンドへ割り当てても、ツリーの
-  `←`（折りたたみ）は残ります。
-- 割り当てた段のコントロール既定は失われます。`"Left"` を割り当てるとグリッドの水平移動と
-  グループ見出しの折りたたみが、`"F10"` を割り当てるとメニューバーの起動が使えなくなります
-  （メニューバーは `Alt` でも開けます）。既定の `Ctrl+↓`（タブの一覧）が奪うのは、単押しと
-  同じカーソル移動だけです。一覧もツリーも `↓` で `Ctrl` を見ていません（ネイティブ TreeView の
-  「キャレットを動かさずに 1 行スクロール」は #480 のオーナードロー化で失われています。#2348）。
-- **既定でこの帯を握っているのは `Ctrl` 段の 5 つだけです**——タブ操作の
-  `Ctrl+PageUp` / `Ctrl+PageDown` と、ドライブ巡回の `Ctrl+←` / `Ctrl+→`（#1491）と、
-  タブの一覧 `Ctrl+↓`（#1392）。いずれも完全一致なので、単押しの矢印・`Shift+←`・
-  `Ctrl+Shift+←` はコントロール既定のまま残ります。
-- **`Alt` 段も同じ扱いです。** この帯のキーだけは `Alt` 併用も完全一致で判定するため、
-  既定の `Alt+←` / `Alt+→`（履歴移動）・`Alt+↓`（履歴の一覧）はそのまま効きますが、`Shift+Alt+←` のような
-  「割り当てていない段」は修飾フォールバックで拾われません（他のキーの `Alt` 段は従来どおり
-  vkey 単位です。[§ `Ctrl` 段・`Alt` 段](#ctrl-段alt-段)）。
+- The command runs only when you press **exactly** the assigned chord (the combination of
+  modifiers). Even if you assign `"Up"`, the range selection of `Shift+↑` **remains** (the collateral
+  damage described under "When only the `Shift` tier is assigned" below does not happen in this band).
+- Interception is **only on the side that has the focus**. Even if you assign `"Left"` to a list-only
+  command, the tree's `←` (collapse) remains.
+- The control default of the assigned tier is lost. Assigning `"Left"` makes the grid's horizontal
+  movement and the collapsing of group headings unusable, and assigning `"F10"` makes launching the
+  menu bar unusable (the menu bar can also be opened with `Alt`). The default `Ctrl+↓` (tab list)
+  takes away only the same cursor movement as the bare key. Neither the list nor the tree looks at
+  `Ctrl` for `↓` (the native TreeView's "scroll one line without moving the caret" was lost when #480
+  made it owner-draw; #2348).
+- **By default the only ones holding this band are 5 in the `Ctrl` tier**: the tab operations
+  `Ctrl+PageUp` / `Ctrl+PageDown`, the drive cycling `Ctrl+←` / `Ctrl+→` (#1491), and the tab list
+  `Ctrl+↓` (#1392). All are exact matches, so the bare arrows, `Shift+←` and `Ctrl+Shift+←` remain at
+  the control default.
+- **The `Alt` tier is treated the same.** Only for the keys in this band, the combination with `Alt`
+  is also decided by exact match, so the default `Alt+←` / `Alt+→` (history navigation) and `Alt+↓`
+  (history list) work as they are, but a "tier that is not assigned" such as `Shift+Alt+←` is not
+  picked up by the modifier fallback (the `Alt` tier of the other keys is, as before, per vkey;
+  [§ `Ctrl` tier and `Alt` tier](#ctrl-tier-and-alt-tier)).
 
-**注記**: `Insert` / `F4` の単独押下（`Shift` 併用も含む）は、#1576 まで束縛テーブルではなく
-[`should_handle_in_list_view()`](../../../../src/presentation/keyboard/key_mapping.rs) の
-ハードコードで「抑止のみの予約」として横取りされていました。転送先に処理が無いので、
-コントロール既定も出ない無反応を作るだけだったため、併記を外して素通しへ戻してあります
-（押しても何も起きないのは同じですが、この表が実装から導けるようになりました）。
-素通しで生まれる唯一の見た目の差は、グループ表示で**見出しにフォーカスがあるとき**に押すと
-見出しのフォーカスが外れることです——`F7` や `4` など他の未割当キーと同じ扱いになります。
-いまテーブルから導出されない横取りは
-[`GlobalKeyHandler`](../../../../src/presentation/keyboard/handlers/global.rs) の
-表示モード `1`〜`3` だけです（#1526）。
+**Note**: A bare press of `Insert` / `F4` (including with `Shift`) had been intercepted until #1576
+not by the binding table but by a hard-coded "suppress-only reservation" in
+[`should_handle_in_list_view()`](../../../../src/presentation/keyboard/key_mapping.rs). Since there
+was no handling at the destination, it only produced a no-response with no control default either, so
+the listing was removed and they were returned to pass-through (nothing happens when you press them,
+as before, but this table can now be derived from the implementation). The only visible difference
+that pass-through creates is that pressing them in group display **while a heading has the focus**
+removes the focus from the heading, which is the same treatment as other unassigned keys such as `F7`
+and `4`. The only interception that is not derived from the table at the moment is the display modes
+`1` to `3` of [`GlobalKeyHandler`](../../../../src/presentation/keyboard/handlers/global.rs) (#1526).
 
-**注記**: `F11` は #1531 まで予約キーでした。プレビューを `F3` へ一本化した際に予約から外れ、
-`Shift+F11` / `Ctrl+F11`（当時の判定が修飾を見ていなかったための巻き添え）ともども空きました。
+**Note**: `F11` was a reserved key until #1531. When the preview was unified onto `F3` it left the
+reservation, and along with `Shift+F11` / `Ctrl+F11` (collateral damage because the decision at the
+time did not look at modifiers) it became free.
 
-**注記（`Shift` 段だけを割り当てたとき）**: **単押しはこの表のまま残ります**（#1494）。横取りは
-押している修飾でレーンが分かれており、`Shift` 束縛は
-[`intercept_shift_in_view()`](../../../../src/presentation/keyboard/binding.rs) が
-**`Shift` 押下時にだけ**引きます。`"Shift+F7"` を割り当てても単押しの `F7` は空きキーのまま
-残り（別の割当をそのまま書けます）、既定の `Shift+F4`（ターミナルをここで開く）も単押しの `F4` を空きのまま
-残しています。
+**Note (when only the `Shift` tier is assigned)**: **The bare press remains as in this table**
+(#1494). Interception is divided into lanes by the modifier being pressed, and the `Shift` binding is
+looked up by [`intercept_shift_in_view()`](../../../../src/presentation/keyboard/binding.rs)
+**only when `Shift` is pressed**. Even if you assign `"Shift+F7"`, the bare `F7` stays a free key
+(a different assignment can be written as is), and the default `Shift+F4` (open the terminal here)
+also leaves the bare `F4` free.
 
-#1494 以前は判定がキー単位で `Shift` を見なかったため、`"Shift+F7"` と書いた時点で単押しの `F7` も
-横取り対象になり、未束縛のまま**無反応**になっていました。同型の穴は `Ctrl+Shift` 段に残って
-います——`"Ctrl+Shift+F7"` だけを割り当てると `Ctrl+F7` が飲み込まれます
-（[§ `Ctrl` 段・`Alt` 段](#ctrl-段alt-段)）。
+Before #1494 the decision was per key and did not look at `Shift`, so the moment you wrote
+`"Shift+F7"` the bare `F7` also became a target of interception and, unbound, **did not respond**. A
+hole of the same shape remains in the `Ctrl+Shift` tier: assigning only `"Ctrl+Shift+F7"` swallows
+`Ctrl+F7` ([§ `Ctrl` tier and `Alt` tier](#ctrl-tier-and-alt-tier)).
 
-### 2. 割り当てられるが、いまは別のコマンドが動くキー
+### 2. Keys that can be assigned but currently run a different command
 
-`Shift` 専用の束縛が無いキーは、**修飾フォールバック**で `Shift` を外した割当へ落ちます
-（`Shift+1` は `1`＝シングルペイン表示。`Shift`+英字は #2585 からサーチの起動なので落ちません）。したがって次のキーは「未割当だが無反応ではない」状態です。
-`[keybindings]` に書けば、そのフォールバックを断ち切って独立したコマンドを割り当てられます。
+A key with no `Shift`-specific binding falls to the assignment with `Shift` removed by the
+**modifier fallback** (`Shift+1` is `1` = single-pane display. `Shift`+letter is a search start from
+#2585, so it does not fall). The following keys are therefore "unassigned but not unresponsive".
+Writing them in `[keybindings]` cuts that fallback and lets you assign an independent command.
 
 <!-- free-keys:fallback -->
 
-| 帯 | キー | 現在の動作 |
+| Band | Key | Current action |
 | :--- | :--- | :--- |
-| `Shift`+数字 | `Shift+1` / `Shift+2` / `Shift+3` | 表示モード切替（単押しと同じ） |
-| `Shift`+ファンクション | `Shift+F1` / `Shift+F2` / `Shift+F3` / `Shift+F5` / `Shift+F6` | 単押しと同じコマンド |
-| その他 | `Shift+Space` / `Shift+\` / `Shift+^` | 単押しと同じコマンド |
+| `Shift`+digits | `Shift+1` / `Shift+2` / `Shift+3` | Switches the view mode (the same as the bare key) |
+| `Shift`+function | `Shift+F1` / `Shift+F2` / `Shift+F3` / `Shift+F5` / `Shift+F6` | The same command as the bare key |
+| Others | `Shift+Space` / `Shift+\` / `Shift+^` | The same command as the bare key |
 
 <!-- /free-keys:fallback -->
 
-`Shift`+英字は 26 個すべてがインクリメンタルサーチの起動（既定の `forward = "Shift"`）に予約されており、
-割り当てられません（#2585。`Shift+S` も同じ）。`forward` を変えると、予約は変えた先の修飾 + 英字へ移ります。
+All 26 `Shift`+letter keys are reserved for starting incremental search (the default
+`forward = "Shift"`) and cannot be assigned (#2585; `Shift+S` too). If you change `forward`, the
+reservation moves to the modifier + letter you changed it to.
 
-`[incremental_search]` の正方向が `Ctrl` になると（`forward = "Ctrl"` を明示したときと、`forward` を書かずに
-`backward = "Shift"` と書いたとき。後者は #2585 の移行で旧既定の `Ctrl` が当たる）、`Ctrl`+英字 26 個がサーチの起動に予約されるため、
-既定の 16 個（#2587 で足した 10 個を含む）は**警告なしで外れます**。外れたキーはどこにも戻らず、
-`Z` / `Y` 単押しは #2586 で外れているので**取り消し / やり直しのキーを持たなくなります**
-（メニューバーの「編集」とコマンドパレットからは実行できます）。退避した 6 個
-（`Ctrl+K` / `Ctrl+M` / `Ctrl+D` / `Ctrl+B` / `Ctrl+O` / `Ctrl+U`）は従来どおり
-`Shift+C` / `Shift+M` / `Shift+D` / `Shift+L` / `Shift+O` / `Shift+X` へ戻ります。
+When the forward direction of `[incremental_search]` becomes `Ctrl` (when you explicitly write
+`forward = "Ctrl"`, and when you write `backward = "Shift"` without writing `forward`; in the latter
+case the old default `Ctrl` applies through the migration of #2585), the 26 `Ctrl`+letter keys are
+reserved for starting a search, so the 16 default ones (including the 10 added in #2587) **are
+released without a warning**. The released keys do not return anywhere, and since the bare `Z` / `Y`
+were removed in #2586, **you are left with no keys for Undo / Redo** (they can still be run from the
+menu bar's "Edit" and the command palette). The 6 that were set aside (`Ctrl+K` / `Ctrl+M` /
+`Ctrl+D` / `Ctrl+B` / `Ctrl+O` / `Ctrl+U`) go back to `Shift+C` / `Shift+M` / `Shift+D` / `Shift+L` /
+`Shift+O` / `Shift+X` as before.
 
-### かつてあった表 3「割り当てても効かないキー」（#1575 で解消）
+### The former table 3, "Keys that did not work when assigned" (resolved in #1575)
 
-矢印・`F10` は、予約キーに載らないのに割り当てても動かない帯でした（設定を書いても警告すら
-出ませんでした）。単独の `PageUp` / `PageDown` はその状態を予約側で明示していた分です。
-いまはどれも完全一致レーンを通って**普通に割り当てられます**（表 1 とその注記）。
+The arrows and `F10` were a band that is not on the reserved-key list yet did not work when assigned
+(even writing the setting did not produce a warning). A bare `PageUp` / `PageDown` is the part where
+that state was made explicit on the reservation side. Now all of them go through the exact-match lane
+and **can be assigned normally** (table 1 and its notes).
 
-`F10` の経路だけ補足しておきます。Windows がメニューバー起動キーとして扱うため、`WM_KEYDOWN`
-ではなく `WM_SYSKEYDOWN` で届きます（**`Shift+F10` も同じ**。`Alt` は押されていないので
-`KF_ALTDOWN` は立ちません。対照の `F9` / `Shift+F9` は `WM_KEYDOWN`）。この帯は
-[`process_keydown()`](../../../../src/presentation/key_event_filter.rs) の `Alt` 非押下側で
-完全一致レーンを引きます。`Shift+F10` を割り当てると、`DefWindowProc` が生む
-`WM_CONTEXTMENU`（コンテキストメニュー）も出なくなります。
+Just a supplement on the path of `F10`: because Windows treats it as the key that launches the menu
+bar, it arrives as `WM_SYSKEYDOWN` rather than `WM_KEYDOWN` (**`Shift+F10` is the same**. `Alt` is not
+pressed, so `KF_ALTDOWN` is not set. By contrast `F9` / `Shift+F9` are `WM_KEYDOWN`). This band looks
+up the exact-match lane on the `Alt`-not-pressed side of
+[`process_keydown()`](../../../../src/presentation/key_event_filter.rs). Assigning `Shift+F10` also
+stops the `WM_CONTEXTMENU` (the context menu) that `DefWindowProc` produces.
 
-### `Ctrl` 段・`Alt` 段
+### `Ctrl` tier and `Alt` tier
 
-- **`Ctrl`+英字は既定では予約ではありません**（#2585。`[incremental_search] forward` が `Ctrl` のときだけ、
-  インクリメンタルサーチの起動として 26 文字すべてが予約されます）。割り当てられるのは `Ctrl` 専用の chord だけで、
-  `Ctrl+Shift`+英字は逆方向の起動として予約されたままです。既定の割当は `Ctrl+A` / `Ctrl+B` / `Ctrl+C` / `Ctrl+D` /
-  `Ctrl+F` / `Ctrl+K` / `Ctrl+L` / `Ctrl+M` / `Ctrl+O` / `Ctrl+T` / `Ctrl+U` / `Ctrl+V` / `Ctrl+W` / `Ctrl+X` / `Ctrl+Y` /
-  `Ctrl+Z` の 16 個で、残り 10 個（`Ctrl+E` / `Ctrl+G` / `Ctrl+H` / `Ctrl+I` / `Ctrl+J` / `Ctrl+N` / `Ctrl+P` / `Ctrl+Q` /
-  `Ctrl+R` / `Ctrl+S`）は空きです（[§ 1](#1-完全に空いているキー)）。
-  **割り当てていない `Ctrl`+英字は素の英字のコマンドへ落ちず、何もしません。**
-- **`Ctrl` 専用の割当は普通に効きます**（#1574）。横取り判定は押している修飾でレーンが分かれて
-  おり、`Ctrl` 段は
-  [`intercept_ctrl_in_view()`](../../../../src/presentation/keyboard/binding.rs) が束縛テーブルから
-  導きます。`Ctrl` 押下時にだけ引くので、`"Ctrl+F7"` を割り当てても**単押しの `F7` は従来どおり
-  コントロール既定へ素通し**します（`Shift` 段も #1494 で同じ形になりました）。
-  - **`Ctrl+Shift` 専用の割当だけは単押しの `Ctrl` 段を巻き込みます。** このレーンは vkey 単位で
-    `Shift` を見ないため、`"Ctrl+Shift+F7"` と書くと `Ctrl+F7` も横取り対象になり、未束縛のまま
-    飲み込まれます（`Shift` 段が #1494 以前に持っていたのと同じ穴）。既定表の `Ctrl+Shift` 束縛
-    （`Ctrl+Shift+Home` / `Ctrl+Shift+End`、#1390）は同じキーの `Ctrl` 単独側にも束縛があるので
-    巻き込みは起きず、この穴は**`Ctrl` 単独側が未束縛のキーへ `Ctrl+Shift` 専用で書いたとき**だけ
-    現れます。
-  - **`Ctrl`+矢印・`Ctrl+PageUp` などはこのレーンではなく完全一致レーンで効きます**（#1575）。
-    素通し集合のキーは per-control ハンドラーがこのレーンより手前で判定するためで、割当が効くこと自体は
-    変わりません（`Ctrl+PageUp` / `Ctrl+PageDown` は既定でタブ切替、`Ctrl+←` / `Ctrl+→` は
-    既定でドライブ巡回に埋まっています）。
-  - #1574 以前は `Ctrl` レーンが無く、そのキーに非 `Ctrl` の束縛が別に無いと `Ctrl` 専用の割当が
-    丸ごと届きませんでした（タブ操作の 4 キーだけは `GlobalKeyHandler` が別途拾うので効いて
-    いました）。予約キーでもないため警告も出ませんでした。
-- **`Ctrl+1` / `Ctrl+2` / `Ctrl+3` は空きではありません。** 完全一致の束縛こそ無いものの、
-  修飾フォールバックが `Ctrl` を外して素の `1` / `2` / `3` へ落とすため、**表示モード切替**
-  （シングルペイン / デュアルペイン / ツリー表示）が動きます。`Ctrl+4`〜`Ctrl+9` は素の側にも
-  束縛が無いので完全に空きです。
-  他のファイラーが使う `Ctrl+1`〜`Ctrl+9` の番号タブ選択（#1428）を既定にしていないのはこれが
-  理由で、空いている `4`〜`9` だけを配ると番号と桁がずれます。`[keybindings]` に
-  `"Ctrl+4" = "select-tab-4"` のように書けば完全一致が優先されるので、割り当てること自体は
-  できます。`Ctrl+1`〜`Ctrl+3` へ書いた場合に失われるのは**その chord のフォールバック経路
-  だけ**——上書きは chord 単位なので、**素の `1` / `2` / `3` による表示モード切替は従来どおり
-  押せます**。
-- **`Alt` 段はテーブルから導出されるので普通に効きます**（`Alt` 併用の横取りは
-  `intercept_alt_in_view()` が束縛テーブルから導く）。ただし `Alt`+英字はメニューバーの
-  ニーモニックを奪うので非英字キーを推奨します。`Alt+F4`（ウィンドウを閉じる）・
-  `Alt+Space`（システムメニュー）は予約です。
-  - **素通し集合のキー（矢印 / `PageUp` / `PageDown` / `F10`）だけは `Alt` 段も完全一致レーン**で
-    判定します（#1575）。`intercept_alt_in_view()` は vkey 単位で `Shift` も scope も見ないため、
-    そちらへ渡すと `"Alt+PageUp"` の割当が `Shift+Alt+PageUp` まで巻き込み、一覧専用の割当が
-    ツリーの `Alt+←` を飲み込みます。既定の履歴移動（`Alt+←` / `Alt+→` は全フォーカス共通）は
-    完全一致で引けるので変わりません。
+- **`Ctrl`+letters are not reserved by default** (#2585. Only when `[incremental_search] forward` is
+  `Ctrl` are all 26 letters reserved as incremental search starts). What can be assigned is only
+  `Ctrl`-only chords, and `Ctrl+Shift`+letters remain reserved as the start of the reverse direction.
+  The default assignments are the 16 of `Ctrl+A` / `Ctrl+B` / `Ctrl+C` / `Ctrl+D` / `Ctrl+F` /
+  `Ctrl+K` / `Ctrl+L` / `Ctrl+M` / `Ctrl+O` / `Ctrl+T` / `Ctrl+U` / `Ctrl+V` / `Ctrl+W` / `Ctrl+X` /
+  `Ctrl+Y` / `Ctrl+Z`, and the remaining 10 (`Ctrl+E` / `Ctrl+G` / `Ctrl+H` / `Ctrl+I` / `Ctrl+J` /
+  `Ctrl+N` / `Ctrl+P` / `Ctrl+Q` / `Ctrl+R` / `Ctrl+S`) are free
+  ([§ 1](#1-keys-that-are-completely-free)).
+  **A `Ctrl`+letter that is not assigned does not fall through to the bare-letter command and does
+  nothing.**
+- **An assignment specific to `Ctrl` works normally** (#1574). Interception is divided into lanes by
+  the modifier being pressed, and for the `Ctrl` tier
+  [`intercept_ctrl_in_view()`](../../../../src/presentation/keyboard/binding.rs) derives it from the
+  binding table. It looks up only when `Ctrl` is pressed, so even if you assign `"Ctrl+F7"`, **the
+  bare `F7` still passes through to the control default as before** (the `Shift` tier took the same
+  form in #1494).
+  - **Only an assignment specific to `Ctrl+Shift` drags in the bare `Ctrl` tier.** This lane does not
+    look at `Shift` per vkey, so writing `"Ctrl+Shift+F7"` also makes `Ctrl+F7` a target of
+    interception and, unbound, it is swallowed (the same hole the `Shift` tier had before #1494). The
+    `Ctrl+Shift` bindings of the default table (`Ctrl+Shift+Home` / `Ctrl+Shift+End`, #1390) also
+    have bindings on the `Ctrl`-only side of the same keys, so no collateral damage occurs, and this
+    hole appears **only when you write a `Ctrl+Shift`-specific assignment for a key whose `Ctrl`-only
+    side is unbound**.
+  - **`Ctrl`+arrows, `Ctrl+PageUp` and so on work not in this lane but in the exact-match lane**
+    (#1575). The reason is that the keys in the pass-through set are decided by the per-control
+    handler before this lane; the fact that the assignment takes effect does not change
+    (`Ctrl+PageUp` / `Ctrl+PageDown` are filled by tab switching by default, and `Ctrl+←` /
+    `Ctrl+→` by drive cycling).
+  - Before #1574 there was no `Ctrl` lane, and an assignment specific to `Ctrl` did not arrive at all
+    unless that key had a separate non-`Ctrl` binding (only the 4 tab-operation keys worked, because
+    `GlobalKeyHandler` picks them up separately). It is not a reserved key either, so no warning
+    appeared.
+- **`Ctrl+1` / `Ctrl+2` / `Ctrl+3` are not free.** Although there is no exact-match binding, the
+  modifier fallback drops `Ctrl` and falls to the bare `1` / `2` / `3`, so the **display mode
+  switches** (single pane / dual pane / tree display) work. `Ctrl+4` to `Ctrl+9` have no binding on
+  the bare side either, so they are completely free.
+  This is the reason the numbered tab selection `Ctrl+1` to `Ctrl+9` used by other file managers
+  (#1428) is not the default: handing out only the free `4` to `9` would shift the numbers and the
+  digits. Writing `"Ctrl+4" = "select-tab-4"` in `[keybindings]` lets the exact match take priority,
+  so the assignment itself is possible. What is lost when writing to `Ctrl+1` to `Ctrl+3` is **only
+  the fallback route of that chord**: the override is per chord, so **the display mode switching with
+  the bare `1` / `2` / `3` can be pressed as before**.
+- **The `Alt` tier is derived from the table, so it works normally** (the interception with `Alt` is
+  derived from the binding table by `intercept_alt_in_view()`). However, `Alt`+letters take the menu
+  bar's mnemonics, so non-letter keys are recommended. `Alt+F4` (close the window) and `Alt+Space`
+  (system menu) are reserved.
+  - **Only the keys in the pass-through set (arrows / `PageUp` / `PageDown` / `F10`) are also
+    decided by the exact-match lane in the `Alt` tier** (#1575). `intercept_alt_in_view()` looks at
+    neither `Shift` nor scope per vkey, so passing them there would make an assignment of
+    `"Alt+PageUp"` drag in even `Shift+Alt+PageUp`, and a list-only assignment would swallow the
+    tree's `Alt+←`. The default history navigation (`Alt+←` / `Alt+→`, shared by all focuses) can be
+    looked up by exact match, so it is unchanged.
 
-### 記号キーと物理配列
+### Symbol keys and physical layouts
 
-`[keybindings]` の chord に書ける記号は `\` `:` `^` `/` `=` の **5 種だけ**です。JIS の既定では
-前の 4 種が埋まっており（`\`＝ルートへ移動、`^`＝ピン留めのトグル、`:`＝コマンドパレット、
-`/`＝即時フィルター）、`=` だけが空いています（表 1）。
+The symbols that can be written in a `[keybindings]` chord are **only the 5 kinds** `\` `:` `^` `/`
+`=`. In the JIS default the first 4 are filled (`\` = go to the root, `^` = toggle Pinned, `:` =
+command palette, `/` = quick filter), and only `=` is free (table 1).
 
-記号は仮想キーコード（`VK_OEM_*`）で持っており、**刻印も物理位置も配列に依存します**
-（JIS の刻印が前提。`=` だけは US の刻印で名付けています）。実測したスキャンコードで並べると:
+Symbols are held as virtual key codes (`VK_OEM_*`), and **both the engraving and the physical
+position depend on the layout** (the JIS engraving is assumed. Only `=` is named by its US
+engraving). Arranged by the measured scan codes:
 
-| 仮想キー | chord の名前 | JIS の刻印（位置） | US の刻印（位置） | JIS の既定 | US の既定 |
+| Virtual key | Chord name | JIS engraving (position) | US engraving (position) | JIS default | US default |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `VK_OEM_7` | `^` | `^`（上段・`-` の右） | `'`（ホーム段・`;` の右） | ピン留め | **空き** |
-| `VK_OEM_PLUS` | `=` | `;`（ホーム段・`L` の右） | `=`（上段・`-` の右） | 空き | **ピン留め** |
-| `VK_OEM_1` | `:` | `:`（ホーム段・`;` の右） | `;`（ホーム段・`L` の右） | コマンドパレット | 同左 |
-| `VK_OEM_5` | `\` | `¥`（上段の右端） | `\`（`]` の右） | ルートへ移動 | 同左 |
-| `VK_OEM_2` | `/` | `/` | `/` | 即時フィルター | 同左 |
+| `VK_OEM_7` | `^` | `^` (top row, right of `-`) | `'` (home row, right of `;`) | Pinned | **Free** |
+| `VK_OEM_PLUS` | `=` | `;` (home row, right of `L`) | `=` (top row, right of `-`) | Free | **Pinned** |
+| `VK_OEM_1` | `:` | `:` (home row, right of `;`) | `;` (home row, right of `L`) | Command palette | Same as left |
+| `VK_OEM_5` | `\` | `¥` (right end of the top row) | `\` (right of `]`) | Go to root | Same as left |
+| `VK_OEM_2` | `/` | `/` | `/` | Quick filter | Same as left |
 
-**US 配列で既定を変えるのはピン留めだけです**（#1529）。`VK_OEM_7` は US ではホーム段の `'` に
-なり、「登録フォルダーの `Q` と対になる、修飾なし単独で押せる `^`」という設計（#657）が崩れる
-ため、**JIS の `^` キーと同じ物理位置**にある `=` へ載せ替えます。`VK_OEM_7` は US では空きに
-なります（1 コマンドに 2 キーを占めさせない）。`:` は特殊段が `Shift` を見ないので US でも `;` と
-`:`（`Shift+;`）のどちらでも開き、`/` と `\` は US でも刻印が同じなので変えません。
-JIS でも US でもない配列（独・仏など）は JIS の既定のままです。配列の判定と保存は
-[§ キーバインディングのカスタマイズ](#キーバインディングのカスタマイズ41) を参照してください。
+**Only Pinned is changed as the default in the US layout** (#1529). `VK_OEM_7` becomes the `'` of the
+home row in US, which breaks the design (#657) of "a `^` that can be pressed alone with no modifier,
+paired with the bookmark's `Q`", so it is moved onto `=`, which is at **the same physical position as
+the JIS `^` key**. `VK_OEM_7` becomes free in US (one command does not occupy two keys). Because the
+special stage does not look at `Shift`, `:` opens with either `;` or `:` (`Shift+;`) even in US, and
+`/` and `\` have the same engraving in US too, so they are not changed. A layout that is neither JIS
+nor US (German, French and so on) stays with the JIS defaults. For the detection and saving of the
+layout see [§ Customizing key bindings](#customizing-key-bindings-41).
 
-一方、**英字 `A`〜`Z`・数字 `0`〜`9`・`F1`〜`F12`・名前付きキーの仮想キーコードは配列に依存
-しません**。上の 3 つの表は JIS の既定表から導出しており、US で違うのは記号の 2 行——
-`=` / `Shift+=` が埋まり（`Shift+=` は単押しと同じピン留めへのフォールバック）、代わりに `^` /
-`Shift+^` が空く——だけです。
+On the other hand, **the virtual key codes of the letters `A` to `Z`, the digits `0` to `9`, `F1` to
+`F12` and the named keys do not depend on the layout**. The 3 tables above are derived from the JIS
+default table, and what differs in US is only the two symbol rows: `=` / `Shift+=` become filled
+(`Shift+=` is the fallback to the same Pinned as the bare key) and in exchange `^` / `Shift+^` become
+free.
 
 ---
-**補足**: アドレスバーにフォーカスがある状態で **Enter** を押すと、入力されたパスへ移動します。
-**Ctrl+Backspace** は直前のパスセグメントを削除します（選択中はその選択部分のみ）。詳細は
-[address_bar.md § 単語削除](../ui/address_bar.md#4-word-deletion-ctrlbackspace) 参照。
+**Supplement**: Pressing **Enter** while the address bar has the focus navigates to the entered path.
+**Ctrl+Backspace** deletes the previous path segment (only the selected part if there is a
+selection). For details see [address_bar.md § Word deletion](../ui/address_bar.md#4-word-deletion-ctrlbackspace).
 
-**補足**: パス編集中にサブフォルダーの入力補完候補が開いている間は、キーの意味が変わります。
-**↑** / **↓** は候補の選択（選んだだけではその場所へ移動しません。**Enter** で移動）、**Tab** は選択中の候補（無ければ先頭）の
-確定、**Escape** は候補だけを閉じてパス編集を続けます（もう一度押すと従来どおりパス編集自体を
-終えます）。詳細は [address_bar.md § 11 サブフォルダーの入力補完](../ui/address_bar.md#11-subfolder-input-completion-1377) 参照。
+**Supplement**: While the subfolder completion candidates are open during path editing, the meaning of
+the keys changes. **↑** / **↓** select a candidate (merely selecting does not navigate to that place;
+**Enter** navigates), **Tab** confirms the selected candidate (the first one if none is selected), and
+**Escape** closes only the candidates and continues the path editing (pressing it once more ends the
+path editing itself as before). For details see
+[address_bar.md § 11 Subfolder completion](../ui/address_bar.md#11-subfolder-input-completion-1377).

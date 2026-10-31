@@ -1,5 +1,5 @@
-//! `docs/dev/specs/operations/configuration.md` の「3.1 全体構成」のカテゴリ数・ツリー図と
-//! 「3.2 各パネルの責務」の表が、設定ダイアログの唯一の定義ソースである
+//! `docs/dev/specs/operations/configuration.md` の「3.1 Overall structure」のカテゴリ数・ツリー図と
+//! 「3.2 Responsibilities of each panel」の表が、設定ダイアログの唯一の定義ソースである
 //! `settings_dialog/category.rs` の `CATEGORIES` と一致していることを検証する（#1594）。
 //!
 //! この 2 節はカテゴリの追加・並べ替えのたびに**黙ってずれる**。#1594 で見つかったずれは
@@ -12,7 +12,7 @@
 //! `tests/architecture_dependency_doc_test.rs`（#1544）・`src/infrastructure/config_repository.rs`
 //! の `config.toml.example` 照合・`src/domain/overlay_state.rs` の i18n カタログ照合がある。
 //!
-//! **表示名は ja カタログの値と厳密一致で比べる**（文書が日本語なので ja のみ）。`i18n_key` の
+//! **表示名は en カタログの値と厳密一致で比べる**（文書が英語なので en のみ。#2857 で ja から切り替えた）。`i18n_key` の
 //! 実在は `category.rs` の `category_keys_exist_in_both_catalogs` が ja/en 両方で見ており、
 //! ここは「文書に書かれた名前が実際にツリーへ出る名前か」だけを見る。
 
@@ -23,7 +23,7 @@ use std::path::PathBuf;
 use nextfiler::presentation::dialogs::settings_dialog::category::CATEGORIES;
 
 const DOC_REL: &str = "docs/dev/specs/operations/configuration.md";
-const CATALOG_REL: &str = "assets/i18n/ja/nextfiler.ftl";
+const CATALOG_REL: &str = "assets/i18n/en/nextfiler.ftl";
 const CATEGORY_DIR_REL: &str = "src/presentation/dialogs/settings_dialog/category";
 const CATEGORY_SRC_REL: &str = "src/presentation/dialogs/settings_dialog/category.rs";
 
@@ -40,12 +40,12 @@ fn read_repo_file(rel: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// 実測側（CATEGORIES + ja カタログ）
+// 実測側（CATEGORIES + en カタログ）
 // ---------------------------------------------------------------------------
 
 /// `CATEGORIES` の 1 件を、文書と突き合わせられる形に落としたもの。
 struct Measured {
-    /// ツリーに出る表示名（`i18n_key` を ja カタログで解決したもの）。
+    /// ツリーに出る表示名（`i18n_key` を en カタログで解決したもの）。
     name: String,
     /// `CATEGORIES` の並び順 ＝ パネル index ＝ ツリーノードの `lParam`。
     idx: usize,
@@ -56,7 +56,7 @@ struct Measured {
 }
 
 fn measure() -> Vec<Measured> {
-    let catalog = ja_catalog();
+    let catalog = en_catalog();
     let panels = panel_files_in_source();
     CATEGORIES
         .iter()
@@ -156,8 +156,8 @@ fn between<'a>(text: &'a str, open: &str, close: &str) -> Option<&'a str> {
     Some(&text[start..start + len])
 }
 
-/// ja カタログの `key = value` を読む。値の後続行（複数行メッセージ）は使わないので見ない。
-fn ja_catalog() -> BTreeMap<String, String> {
+/// en カタログの `key = value` を読む。値の後続行（複数行メッセージ）は使わないので見ない。
+fn en_catalog() -> BTreeMap<String, String> {
     let text = read_repo_file(CATALOG_REL);
     let mut map = BTreeMap::new();
     for line in text.lines() {
@@ -229,10 +229,10 @@ fn section<'a>(text: &'a str, heading: &str) -> &'a str {
     &body[..end]
 }
 
-/// 3.1 の散文にある「左ペインのツリーは N カテゴリで構成される」の N。
+/// 3.1 の散文にある「The tree in the left pane consists of N categories」の N。
 fn documented_category_count(section_31: &str) -> usize {
-    const PREFIX: &str = "左ペインのツリーは ";
-    const SUFFIX: &str = " カテゴリで構成される";
+    const PREFIX: &str = "The tree in the left pane consists of ";
+    const SUFFIX: &str = " categories";
     let missing = || -> ! {
         panic!(
             "{DOC_REL} の 3.1 に `{PREFIX}N{SUFFIX}` の形の記述が無い。\
@@ -391,7 +391,7 @@ fn compare_rows(documented: &[String], measured: &[String], what: &str) {
 #[test]
 fn category_count_in_prose_matches_source() {
     let doc = read_repo_file(DOC_REL);
-    let written = documented_category_count(section(&doc, "### 3.1 全体構成"));
+    let written = documented_category_count(section(&doc, "### 3.1 Overall structure"));
     assert_eq!(
         written,
         CATEGORIES.len(),
@@ -404,7 +404,7 @@ fn category_count_in_prose_matches_source() {
 #[test]
 fn tree_diagram_matches_categories() {
     let doc = read_repo_file(DOC_REL);
-    let tree = documented_tree(section(&doc, "### 3.1 全体構成"));
+    let tree = documented_tree(section(&doc, "### 3.1 Overall structure"));
     let measured = measure();
 
     // ツリー図は「行の並びと段の深さ」だけで親子を表すので、その表現が成り立つ前提を先に
@@ -512,7 +512,7 @@ fn source_panel_mapping_matches_categories() {
 #[test]
 fn panel_table_matches_categories() {
     let doc = read_repo_file(DOC_REL);
-    let rows = documented_table(section(&doc, "### 3.2 各パネルの責務"));
+    let rows = documented_table(section(&doc, "### 3.2 Responsibilities of each panel"));
     let measured = measure();
     let on_disk = panel_files_on_disk();
 
@@ -554,7 +554,7 @@ fn panel_table_matches_categories() {
 #[test]
 fn documented_panel_files_cover_category_directory() {
     let doc = read_repo_file(DOC_REL);
-    let rows = documented_table(section(&doc, "### 3.2 各パネルの責務"));
+    let rows = documented_table(section(&doc, "### 3.2 Responsibilities of each panel"));
 
     let mut documented = BTreeSet::new();
     for file in rows.iter().filter_map(|r| r.file.clone()) {

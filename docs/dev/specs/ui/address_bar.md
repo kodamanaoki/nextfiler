@@ -24,7 +24,7 @@ Which one is made visible is decided solely by `OmnibarMode::uses_edit_control()
 
 `CBS_DROPDOWN` gives it both an edit field and a drop-down list (unlike `CBS_DROPDOWNLIST`, direct input is possible). The contents of the drop-down are normally the path history + bookmarks, and are replaced with candidates only while in the `Command` / `Tabs` modes, and are rebuilt with `rebuild_history_items()` when leaving the mode. The same drop-down is also replaced with candidates while subfolder completion candidates are shown in `Edit` mode (§11 / #1377).
 
-The confirmation of the search mode takes the form `search://{base}?q={word}`, but the tokens `type:` / `after:` / `before:` / `size:` / `attr:` / `content:` / `empty:` / `tag:`, plus `in:` / `exclude:` that decide the search scope (#1400) and the metadata conditions (`width:` / `taken:` / `title:` and the like, #2572) (#650 / #1356 and others. For the list see [features.md §3](../features.md) (the "Search and filter" section)) are also carried as additional query arguments. `base` is the current folder, and if the current location is already a search result it carries over the original `base` (avoiding nesting of `search://`).
+The confirmation of the search mode takes the form `search://{base}?q={word}`, but the tokens `type:` / `after:` / `before:` / `size:` / `attr:` / `content:` / `empty:` / `tag:`, plus `in:` / `exclude:` that decide the search scope (#1400) and the metadata conditions (`width:` / `taken:` / `title:` and the like, #2572) (#650 / #1356 and others. For the list see [features.md §3](../features.md#3-search-and-filtering)) are also carried as additional query arguments. `base` is the current folder, and if the current location is already a search result it carries over the original `base` (avoiding nesting of `search://`).
 
 ---
 
@@ -741,7 +741,7 @@ An alias is the optional item `RegisteredFolder.alias: Option<String>` of a book
   what remains on the screen is always the saved value. A row of the list gets ` /alias` appended.
 - A value edited by hand in the settings file is also put through the same rules at loading (`RegisteredFolderManager::load_state`).
   Leading and trailing spaces are dropped, and unusable spellings and names that duplicate an earlier row are discarded (a warning is output to the log). For details see
-  [registered_folders.md §3.4](../operations/registered_folders.md) (the "Bookmark panel of the settings dialog" section).
+  [registered_folders.md §3.4](../operations/registered_folders.md#34-bookmarks-panel-of-the-settings-dialog).
 
 ---
 

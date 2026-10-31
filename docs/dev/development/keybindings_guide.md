@@ -231,7 +231,7 @@ confirm that it is free).
 
 > **This is an example for explaining the procedure.** Choosing default key bindings follows the principle of "choose by frequency of use, and do not hand out keys just because they are free"
 > (#1379. See the `swap-panes` item of the [command specification](../specs/operations/commands.md), and
-> "Conclusion of the review of reserved keys (#1351)" in the [keyboard specification](../specs/operations/keyboard.md)).
+> "[Conclusion of the review of reserved keys (#1351)](../specs/operations/keyboard.md#conclusion-of-the-review-of-reserved-keys-1351)" in the keyboard specification).
 > Whether to add a default key to a real command is decided by this principle, not by whether a key is free. A command given no default key
 > can be assigned by the user from `[keybindings]` just by being registered in the registry (the end of step 3).
 
@@ -366,7 +366,7 @@ The user can override the default assignments with `[keybindings]` in `config.to
   `RwLock<Option<Arc<Runtime>>>`.
   `command_for` and the five interception lanes look up this effective table (`BINDINGS` when uninitialized).
 - For the format of chord strings, see [`config.toml.example`](../../../config.toml.example) and
-  [keyboard.md](../specs/operations/keyboard.md) (the section on customizing key bindings, #41), and for the list of command names that can be written as values, see [commands.md](../specs/operations/commands.md)
+  [keyboard.md](../specs/operations/keyboard.md#customizing-key-bindings-41) (#41), and for the list of command names that can be written as values, see [commands.md](../specs/operations/commands.md)
   (since #1530, **every command** is a target).
 - An invalid command name, an unparsable chord, or an assignment to a reserved key is skipped with a `log::warn!`,
   and falls back to the default (startup is not prevented).
@@ -375,7 +375,7 @@ The user can override the default assignments with `[keybindings]` in `config.to
   `keybinding_edit_dialog.rs`) is the editing UI. The editing state is held by the Win32-independent `KeymapDraft`
   (`keyboard/binding/keymap_draft.rs`), and the difference from the default table is written back to `[keybindings]`
   (nothing is written if unchanged; hand-written lines that were not in effect do not remain). For the details of the encoding, see
-  [keyboard.md § GUI editor](../specs/operations/keyboard.md) (the GUI editor section, #1409).
+  [keyboard.md § GUI editor](../specs/operations/keyboard.md#gui-editor-1409) (#1409).
 - **Context-specific sections (#1351)**: `keybindings` is a `BTreeMap<String, KeybindingEntry>`
   (`KeybindingEntry::Command(String)` or `Section(BTreeMap<String, String>)`, `#[serde(untagged)]`).
   A flat chord is redefined in all contexts, and `[keybindings.list]` / `[keybindings.tree]` replace only that scope
