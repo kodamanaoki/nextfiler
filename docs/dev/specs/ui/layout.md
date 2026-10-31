@@ -1,442 +1,433 @@
-# UI仕様
+# UI Specification
 
-NextFiler のウィンドウ構成・レイアウト・デザインに関する仕様です。
+The specification of the window configuration, layout and design of NextFiler.
 
 ---
 
-## 1. ウィンドウ構成
+## 1. Window configuration
 
-| 要素 | 既定 | 切り替え | 永続化 |
+| Element | Default | Switching | Persistence |
 | --- | --- | --- | --- |
-| ペイン | 1 ペイン | `1` / `2`（左右 2 分割） / 表示メニュー「シングルペイン表示」「デュアルペイン表示」 / パレット `single-pane` `dual-pane` | `window.is_dual_pane`（既定 `false`）・設定ダイアログ「表示 › レイアウト」 |
-| タブ | 各ペインに 1 枚 | `Ctrl+Insert` / `Ctrl+F4` / `Ctrl+PageUp` / `Ctrl+PageDown` | `window.left_tabs` / `window.right_tabs`（ローカルパスのみ） |
-| ツリービュー | **表示** | `3` / 表示メニュー「フォルダーツリー」 | `window.show_tree_view`（既定 `true`）・`window.tree_splitter_pos`・設定ダイアログ「表示 › レイアウト」 |
-| プレビューペイン（［詳細｜プレビュー］タブ） | 非表示 | `F3`（プレビュータブ）/ 表示メニュー「プレビュー」「詳細ペイン」/ パレット `toggle-info-pane`（詳細タブ） | `window.preview_visible`（既定 `false`）・`window.preview_width`・`window.side_pane_tab`（既定 `"preview"`） |
-| ツールバー（コマンドバー） | **表示** | 表示メニュー「ツールバー」 / パレット `toggle-toolbar` | `window.show_toolbar`（既定 `true`）・設定ダイアログ「表示 › レイアウト」 |
-| フォルダーバー（登録フォルダー常設バー） | 非表示 | 表示メニュー「フォルダーバー」 / パレット `toggle-folder-bar` | `window.show_folder_bar`（既定 `false`）・設定ダイアログ「表示 › レイアウト」（[フォルダーバー](folder_bar.md)） |
-| ステータスバー | **表示** | 表示メニュー「ステータスバー」 / パレット `toggle-status-bar` | `window.show_status_bar`（既定 `true`）・設定ダイアログ「表示 › レイアウト」 |
+| Pane | 1 pane | `1` / `2` (split into left and right) / View menu "Single Pane" "Dual Pane" / palette `single-pane` `dual-pane` | `window.is_dual_pane` (default `false`), settings dialog "View › Layout" |
+| Tab | 1 per pane | `Ctrl+Insert` / `Ctrl+F4` / `Ctrl+PageUp` / `Ctrl+PageDown` | `window.left_tabs` / `window.right_tabs` (local paths only) |
+| Tree view | **Shown** | `3` / View menu "Folder Tree" | `window.show_tree_view` (default `true`), `window.tree_splitter_pos`, settings dialog "View › Layout" |
+| Preview pane ([Details \| Preview] tabs) | Hidden | `F3` (preview tab) / View menu "Preview Pane" "Details Pane" / palette `toggle-info-pane` (details tab) | `window.preview_visible` (default `false`), `window.preview_width`, `window.side_pane_tab` (default `"preview"`) |
+| Toolbar (command bar) | **Shown** | View menu "Toolbar" / palette `toggle-toolbar` | `window.show_toolbar` (default `true`), settings dialog "View › Layout" |
+| Folder bar (permanent bookmark bar) | Hidden | View menu "Folder Bar" / palette `toggle-folder-bar` | `window.show_folder_bar` (default `false`), settings dialog "View › Layout" ([Folder bar](folder_bar.md)) |
+| Status bar | **Shown** | View menu "Status Bar" / palette `toggle-status-bar` | `window.show_status_bar` (default `true`), settings dialog "View › Layout" |
 
-- ペイン分割・ツリー表示・ツールバー / ステータスバーの表示は設定ダイアログの「表示 › レイアウト」
-  カテゴリからも切り替えられます（`settings_dialog/category/panel_layout.rs`）。
-- ツールバー / ステータスバーには既定キーを配っていません（#1505）。`[keybindings]` へ
-  `toggle-toolbar` / `toggle-status-bar` と書けば任意のキーへ割り当てられます。フォルダーバー（#1431）も
-  既定キーは無く、`toggle-folder-bar` で同じように割り当てられます。
-- ペイン分割は**表示メニューとコマンドパレットからも**切り替えられます（#1496）。表示メニューでは
-  「シングルペイン表示 / デュアルペイン表示」が排他のラジオとして並び、今の状態にだけチェックが付きます。
-  それまでは `IDM_VIEW_SINGLE_PANE` / `IDM_VIEW_DUAL_PANE` が `menu_key` を持たず
-  `in_palette` も偽だったため、コマンド自体は `command_registry` に在るのにメニューバー・
-  コマンドバー・コマンドパレットのどこにも現れず、実行経路が `1` / `2` キーと設定ダイアログの
-  チェックボックスだけになっていました。
-- 選択中のフォルダーを**もう一方のペインで開く**操作（`open-in-other-pane`、#1496）は、
-  ペインが 1 枚なら 2 枚目を作ってから開きます。ペインは 2 枚が上限なので「新しいペインで開く」と
-  「反対ペインで開く」は同じ操作です（[コマンド仕様](../operations/commands.md#もう一方のペインで開く)）。
-- 単一ペインのとき、**タブを一覧の右端 1/4 へドラッグして離す**と 2 ペインになり、そのタブが右のペインへ
-  移ります（#1497。[タブバー仕様 8.4.2](tab_control.md#842-drag-to-the-right-edge-of-the-list-to-make-2-panes-1497)）。新しいペインは
-  必ず右に出るので、受けるのは右端だけです。上下には分割できません（ペインは左右 2 枚まで）。
-- タブは**ペインごと**に持ちます。2 ペイン時は左右それぞれが独立したタブ列を持ちます。
-- 起動時は `WindowState` の `LayoutState` へ config の値を流し込みます
-  （`window_state/initialization.rs`）。config ファイルが無い初回起動では `WindowConfig::default()`
-  が使われるため、**ツリービューは表示・プレビューは非表示・1 ペイン**で立ち上がります。
+- The pane split, the display of the tree, and the display of the toolbar / status bar can also be switched from the "View › Layout"
+  category of the settings dialog (`settings_dialog/category/panel_layout.rs`).
+- No default keys are assigned to the toolbar / status bar (#1505). By writing
+  `toggle-toolbar` / `toggle-status-bar` in `[keybindings]` they can be assigned to any key. The folder bar (#1431) also has
+  no default key, and can be assigned in the same way with `toggle-folder-bar`.
+- The pane split can be switched **also from the View menu and the command palette** (#1496). In the View menu,
+  "Single Pane / Dual Pane" are lined up as exclusive radios, and only the current state is checked.
+  Until then, `IDM_VIEW_SINGLE_PANE` / `IDM_VIEW_DUAL_PANE` had no `menu_key` and
+  `in_palette` was also false, so although the commands themselves were in `command_registry`, they appeared nowhere in the menu bar,
+  the command bar or the command palette, and the only routes of execution were the `1` / `2` keys and the checkbox of
+  the settings dialog.
+- The operation to **open the selected folder in the other pane** (`open-in-other-pane`, #1496) creates the 2nd pane first and then opens it
+  if there is only 1 pane. A pane count has a maximum of 2, so "open in a new pane" and
+  "open in the opposite pane" are the same operation ([command specification](../operations/commands.md) (the "Open in the other pane" section)).
+- With a single pane, **dragging a tab to the right 1/4 edge of the list and releasing** makes 2 panes, and that tab
+  moves to the right pane (#1497. [Tab bar specification 8.4.2](tab_control.md#842-drag-to-the-right-edge-of-the-list-to-make-2-panes-1497)). The new pane always
+  appears on the right, so only the right edge accepts it. It cannot be split vertically (panes are up to 2, left and right).
+- Tabs are held **per pane**. With 2 panes, the left and right each have an independent row of tabs.
+- At startup, the config values are poured into the `LayoutState` of `WindowState`
+  (`window_state/initialization.rs`). On the first launch without a config file, `WindowConfig::default()`
+  is used, so it comes up with **the tree view shown, the preview hidden and 1 pane**.
 
-### ウィンドウ位置の復元と画面外復帰（#1419）
+### Restoring the window position and returning from off-screen (#1419)
 
-ウィンドウの位置・サイズは終了時に `window.x` / `window.y` / `window.width` / `window.height` へ
-保存し、次の起動で復元します。復元した直後に**その矩形が実際のモニター構成で掴める位置に
-あるかを検証**します（`main_window/placement.rs`）。外部ディスプレイを外した後の起動で
-ウィンドウが見えない場所に現れる、という事故を防ぐためです。
+The window's position and size are saved at exit to `window.x` / `window.y` / `window.width` / `window.height`
+and restored at the next startup. Right after restoring, it **verifies whether that rectangle is at a position that can be grabbed in the actual monitor configuration**
+(`main_window/placement.rs`). This is to prevent the accident that, at a startup after an external display was removed, the
+window appears in a place where it cannot be seen.
 
-保存は `GetWindowPlacement` の `rcNormalPosition`、復元は `SetWindowPlacement` で行います。
-この値は**ワークスペース座標**（主モニター作業領域の原点基準）で、タスクバーを上端／左端に
-置いた環境ではスクリーン座標と食い違うため、`CreateWindowExW` や `SetWindowPos` へ直接
-渡してはいけません（渡すと起動のたびにウィンドウが原点ぶんずれていきます）。
-**同じ API 対の間だけで受け渡せば座標系の変換は要りません。**
+Saving uses the `rcNormalPosition` of `GetWindowPlacement`, and restoring uses `SetWindowPlacement`.
+This value is in **workspace coordinates** (based on the origin of the primary monitor's work area), and in an environment with the taskbar placed at the top / left edge
+it disagrees with screen coordinates, so it must not be passed directly to `CreateWindowExW` or `SetWindowPos`
+(passing it makes the window drift by the origin amount at every startup).
+**If it is handed over only between the same pair of APIs, no coordinate system conversion is needed.**
 
-| 判定 | 内容 |
+| Judgment | Content |
 | --- | --- |
-| 対象 | ウィンドウ**上端の帯**（高さ 32 実ピクセル＝タイトルバー 1 本ぶん） |
-| 条件 | 帯がいずれかのモニターの作業領域と水平に **96 実ピクセル以上**重なること |
-| 不成立のとき | サイズを保ったまま**主モニターの作業領域中央**へ移動（作業領域より大きい場合はクランプ） |
+| Target | The **band at the top edge** of the window (height 32 real pixels = one title bar) |
+| Condition | The band overlaps the work area of some monitor horizontally by **96 real pixels or more** |
+| When not satisfied | Moves to the **center of the primary monitor's work area** keeping the size (clamped if larger than the work area) |
 
-- 単なる矩形の交差では足りません。下端が 1 px だけ載っている窓もタイトルバーが上辺の外へ出た窓も
-  交差はしますが、掴んで動かせないためです。
-- 引き戻し先を「いちばん近いモニター」ではなく**主モニター固定**にしているのは、構成変更のたびに
-  行き先が変わると利用者が探す場所を決められないためです。
-- 検証は 3 つの入口を通ります。**起動時**（`SetWindowPlacement` で復元した直後）・
-  **`WM_DISPLAYCHANGE`**（動作中のモニター着脱・解像度変更。最大化／最小化中は OS に任せて
-  何もしません）・**`center-window` コマンド**（手動の復帰手段。パレットと `[keybindings]` から
-  起動。既定キーは持ちません。最大化／最小化中は先に復元してから中央へ置きます）。
-- **判定は `GetWindowRect` が返すスクリーン座標に対して行い、設定ファイルの `x` / `y` は直接
-  見ません。** 保存値はワークスペース座標なので、そのまま作業領域（`MONITORINFO.rcWork`、
-  スクリーン座標）と比べると、上端タスクバー環境で「作業領域の上端に置いて終了した窓」を
-  毎回画面外と誤判定してしまいます。
-- 検証で位置を直しても**設定ファイルは書き換えません**。その起動の位置だけを直し、次の保存で
-  新しい位置が入ります。
-- 座標はすべて仮想スクリーンの実ピクセルです（マニフェストは PerMonitorV2）。DPI の異なる
-  モニターへ引き戻すと物理的な大きさは保たれ、見かけの相対サイズだけが変わります。移動の
-  途中で `WM_DPICHANGED` が入ると Windows が大きさを付け替えるため、移動後の大きさで
-  中央を一度だけ取り直します。
+- A mere intersection of rectangles is not enough. A window with only 1 px of its bottom edge on screen and a window whose title bar went out beyond the top edge
+  both intersect, but cannot be grabbed and moved.
+- The reason for fixing the destination of the pull-back to the **primary monitor** rather than "the nearest monitor" is that if the
+  destination changed with every configuration change, the user could not decide where to look.
+- The verification goes through 3 entry points. **At startup** (right after restoring with `SetWindowPlacement`),
+  **`WM_DISPLAYCHANGE`** (attaching / detaching a monitor or changing the resolution while running. While maximized / minimized it is left to the OS and
+  nothing is done), and the **`center-window` command** (a manual means of recovery. Invoked from the palette and `[keybindings]`.
+  It has no default key. While maximized / minimized it restores first and then places it at the center).
+- **The judgment is made on the screen coordinates returned by `GetWindowRect`, and the `x` / `y` of the settings file are not looked at
+  directly.** The saved values are workspace coordinates, so comparing them as they are with the work area (`MONITORINFO.rcWork`,
+  screen coordinates) would, in an environment with a top taskbar, misjudge "a window that was placed at the top edge of the work area and closed"
+  as off-screen every time.
+- Even when the verification fixes the position, **the settings file is not rewritten**. Only the position of that startup is fixed, and the next save
+  stores the new position.
+- All coordinates are real pixels of the virtual screen (the manifest is PerMonitorV2). Pulling back to a monitor of a different DPI
+  keeps the physical size, and only the apparent relative size changes. If a `WM_DPICHANGED` comes in the middle of the move, Windows swaps the size,
+  so the center is taken again once with the size after the move.
 
-> 詳細仕様: [設定・構成](../operations/configuration.md) / [タブコントロール](tab_control.md)
+> Detailed specifications: [Settings and configuration](../operations/configuration.md) / [Tab control](tab_control.md)
 
 ---
 
-## 2. 要素配置
+## 2. Element placement
 
-### 2.1 全体
+### 2.1 Overall
 
-上下方向は「タイトルバー → メニューバー → ヘッダー帯 → 本体 → ステータスバー」の 5 段で、
-左右に分かれるのは**本体の段だけ**です。配置は `MainWindowLayout::layout`
-（`windows/main_window_layout.rs`）が `layout_header` → `layout_status_bar` → `layout_content`
-の順に確定させます。
+Vertically it is 5 rows, "title bar → menu bar → header band → body → status bar", and
+what splits left and right is **only the body row**. The placement is fixed by `MainWindowLayout::layout`
+(`windows/main_window_layout.rs`) in the order `layout_header` → `layout_status_bar` → `layout_content`.
 
 ```
 +--------------------------------------------------------------+
-| タイトルバー                                                 |
+| Title bar                                                    |
 +--------------------------------------------------------------+
-| メニューバー                                                 |
+| Menu bar                                                     |
 +--------------------------------------------------------------+
-| ヘッダー帯（Mica）                                           |
-|   Omnibar 行 : パンくず <-> COMBOBOX（同じ矩形に重ね置き）   |
-|   コマンドバー行 : [ドライブ] 戻る 進む 上へ | コピー ... ...|
-|   フォルダーバー行 : [登録フォルダー] [登録フォルダー] ... »  |
+| Header band (Mica)                                           |
+|   Address bar row : breadcrumb <-> COMBOBOX (overlaid on the same rectangle) |
+|   Command bar row : [Drive] Back Forward Up | Copy ... ...   |
+|   Folder bar row : [Bookmark] [Bookmark] ... »               |
 +---------------+------------------------------+---------------+
-|               | タブ                         |               |
-| ツリービュー  +------------------------------+ プレビュー    |
-|               | リストビュー                 | ペイン        |
-|               | （2 ペイン時は左右 2 面）    |               |
+|               | Tabs                         |               |
+| Tree view     +------------------------------+ Preview       |
+|               | List view                    | pane          |
+|               | (2 panels with 2 panes)      |               |
 +---------------+------------------------------+---------------+
-| ステータスバー（テキスト | クラウド状態アイコン）            |
+| Status bar (text | cloud status icon)                        |
 +--------------------------------------------------------------+
 ```
 
-| 段 | 要素 | 高さ（96dpi 基準） |
+| Row | Element | Height (96dpi basis) |
 | --- | --- | --- |
-| 1 | タイトルバー（OS 標準。Mica のためフレームを帯の高さぶん延長） | — |
-| 2 | メニューバー | — |
-| 3 | ヘッダー帯（Omnibar 行 + コマンドバー行 + フォルダーバー行） | `header_band_height()` ＝ 68（既定。フォルダーバーも出すと 98、どちらのバーも隠すと 30） |
-| 4 | 本体（ツリービュー ｜ ペイン ｜ プレビューペイン） | 残り |
-| 5 | ステータスバー | `STATUS_BAR_HEIGHT` ＝ 32 |
+| 1 | Title bar (OS standard. The frame is extended by the band's height for Mica) | — |
+| 2 | Menu bar | — |
+| 3 | Header band (address bar row + command bar row + folder bar row) | `header_band_height()` = 68 (default. 98 if the folder bar is also shown, 30 if both bars are hidden) |
+| 4 | Body (tree view \| panes \| preview pane) | The rest |
+| 5 | Status bar | `STATUS_BAR_HEIGHT` = 32 |
 
-寸法定数は `presentation/constants.rs` の `layout` モジュールに集約されています。
+The dimension constants are gathered in the `layout` module of `presentation/constants.rs`.
 
-タイトルバーとメニューバーは非クライアント領域 / OS 管理のため `MainWindowLayout` は配置しません
-（同モジュールが座標を決めるのは段 3〜5 です）。
+The title bar and the menu bar are the non-client area / managed by the OS, so `MainWindowLayout` does not place them
+(that module decides the coordinates of rows 3 to 5).
 
-### 2.2 メニューバー
+### 2.2 Menu bar
 
-`ファイル` / `ディレクトリ` / `ネットワーク` / `編集` / `表示` / `ツール` / `設定` / `ヘルプ`
-の 8 項目です。構成は `components/menu.rs` の `MENUBAR` テーブルが単一ソースで、見出しの文言は
-セクションの `title_key`（`menu-*`）から、各メニュー項目の文言は `command_registry` の `menu_key`
-から i18n で解決します。
+It has 8 items: `File` / `Directory` / `Network` / `Edit` / `View` / `Tools` / `Settings` / `Help`.
+The structure has the `MENUBAR` table of `components/menu.rs` as its single source; the wording of headings is resolved by i18n from
+the section's `title_key` (`menu-*`), and the wording of each menu item from the `menu_key` of
+`command_registry`.
 
-項目の状態は**メニューを開くたび**に `WM_INITMENUPOPUP`（`main_window/lifecycle.rs`）で付け直します。
-`StatusUiController::menu_command_context` が組み立てた 1 つの `CommandContext` から、実行可否を
-`command_registry::apply_menu_enable`（#876）が、トグル項目のチェックマークを `apply_menu_check`
-（#1266）が反映します。チェックが付くのは `Command::checked` を持つコマンドで、いずれも表示
-メニューにあります（`checkable_commands_are_listed_in_the_menubar` が掲載を、
-`only_view_toggles_have_check_predicates` が対象の集合を縛ります）。内訳は次のとおりです（2026-10 時点で `checked` を持つコマンドは 58 個。`command_registry.rs` の `checked: Some` を正典とする）:
+The state of the items is re-applied **every time the menu is opened** by `WM_INITMENUPOPUP` (`main_window/lifecycle.rs`).
+From the single `CommandContext` built by `StatusUiController::menu_command_context`, the enabled / disabled state is reflected by
+`command_registry::apply_menu_enable` (#876), and the check marks of toggle items by `apply_menu_check`
+(#1266). The ones that get a check are the commands that have `Command::checked`, and all of them are in the View
+menu (`checkable_commands_are_listed_in_the_menubar` pins their listing, and
+`only_view_toggles_have_check_predicates` pins the set of targets). The breakdown is as follows (as of 2026-10 the number of commands with `checked` is 58. `checked: Some` in `command_registry.rs` is the authority):
 
-| 種類 | 項目 | 状態の持ち主 |
+| Kind | Items | Owner of the state |
 | --- | --- | --- |
-| 独立したトグル | `IDM_VIEW_TREE` / `IDM_VIEW_TOOLBAR` / `IDM_VIEW_FOLDER_BAR`（#1431） / `IDM_VIEW_STATUS_BAR` / `IDM_VIEW_GRID` / `IDM_VIEW_SHOW_HIDDEN` / `IDM_VIEW_FLATTEN_SUBFOLDERS` / `IDM_VIEW_PREVIEW` / `IDM_VIEW_INFO_PANE` / `IDM_VIEW_AUTO_UPDATE` / `IDM_VIEW_NAV_SYNC`（#1432） / `IDM_VIEW_SUSPEND_GLOBAL_HIDE` / `IDM_FILTER_HOLD`（#1347） / `IDM_FILTER_HOLD_SCOPE`（#2229） | ウィンドウ全体（ツリー / バー 3 種 / プレビュー / 自動更新 / パス同期 / 常時非表示パターン）・アクティブペイン（表示モード / 平坦化表示＝カレントパスの形）・カレントフォルダー（隠しファイル）・アクティブタブ（フィルターの保持）・設定値（`[filter] held_scopes_operations`＝保持フィルターを操作にも適用） |
-| ペイン分割のラジオ（#1496） | `IDM_VIEW_SINGLE_PANE` / `IDM_VIEW_DUAL_PANE` | ウィンドウ全体（`PaneManager` のペイン枚数） |
-| アイコンサイズ段のラジオ（#883） | `IDM_VIEW_ICON_SIZE_MEDIUM` / `_LARGE` / `_EXTRA_LARGE` | アクティブペインのビュー |
-| グループ表示のラジオ（#880 / #1500 / #2570） | `IDM_VIEW_GROUP_NONE` / `_NAME` / `_TYPE` / `_MODIFIED` / `_CREATED` / `_SIZE` と、メタデータ 6 種（`_DATE_TAKEN` / `_DIMENSIONS` / `_TITLE` / `_ARTIST` / `_ALBUM` / `_PAGES`） | アクティブペインのビュー |
-| 並べ替えのラジオ（#1480 / #1462 / #2571） | 基準 `IDM_VIEW_SORT_NAME` / `_SIZE` / `_MODIFIED` / `_CREATED` / `_TYPE` とメタデータ 6 種、昇降 `IDM_VIEW_SORT_ASCENDING` / `_DESCENDING`、副キー `IDM_VIEW_SORT_THEN_*`（基準と同じ 11 種） | アクティブペインのビュー（`SortSpec`） |
+| Independent toggles | `IDM_VIEW_TREE` / `IDM_VIEW_TOOLBAR` / `IDM_VIEW_FOLDER_BAR` (#1431) / `IDM_VIEW_STATUS_BAR` / `IDM_VIEW_GRID` / `IDM_VIEW_SHOW_HIDDEN` / `IDM_VIEW_FLATTEN_SUBFOLDERS` / `IDM_VIEW_PREVIEW` / `IDM_VIEW_INFO_PANE` / `IDM_VIEW_AUTO_UPDATE` / `IDM_VIEW_NAV_SYNC` (#1432) / `IDM_VIEW_SUSPEND_GLOBAL_HIDE` / `IDM_FILTER_HOLD` (#1347) / `IDM_FILTER_HOLD_SCOPE` (#2229) | The whole window (tree / the 3 kinds of bar / preview / auto update / path sync / always-hidden patterns), the active pane (display mode / flattened display = the form of the current path), the current folder (hidden files), the active tab (holding the filter), a setting value (`[filter] held_scopes_operations` = also apply the held filter to operations) |
+| Radios of the pane split (#1496) | `IDM_VIEW_SINGLE_PANE` / `IDM_VIEW_DUAL_PANE` | The whole window (the number of panes of `PaneManager`) |
+| Radios of the icon size steps (#883) | `IDM_VIEW_ICON_SIZE_MEDIUM` / `_LARGE` / `_EXTRA_LARGE` | The view of the active pane |
+| Radios of the group display (#880 / #1500 / #2570) | `IDM_VIEW_GROUP_NONE` / `_NAME` / `_TYPE` / `_MODIFIED` / `_CREATED` / `_SIZE`, and the 6 kinds of metadata (`_DATE_TAKEN` / `_DIMENSIONS` / `_TITLE` / `_ARTIST` / `_ALBUM` / `_PAGES`) | The view of the active pane |
+| Radios of the sort (#1480 / #1462 / #2571) | Criteria `IDM_VIEW_SORT_NAME` / `_SIZE` / `_MODIFIED` / `_CREATED` / `_TYPE` and the 6 kinds of metadata, ascending / descending `IDM_VIEW_SORT_ASCENDING` / `_DESCENDING`, secondary keys `IDM_VIEW_SORT_THEN_*` (the same 11 kinds as the criteria) | The view of the active pane (`SortSpec`) |
 
-ラジオの組（ペイン分割・アイコンサイズ・グループ表示・並べ替えの基準・昇降・副キー）はそれぞれ**1 つの値**から導きます（`dual_pane` / `icon_size` / `group_role` / `sort`）。
-項目ごとの bool にすると、同時に 2 つチェックが付く状態を型で許してしまうためです。
+Each set of radios (the pane split, the icon size, the group display, the sort criterion, ascending / descending, and the secondary key) is derived from **one value** (`dual_pane` / `icon_size` / `group_role` / `sort`).
+Making it a bool per item would let the type allow a state in which 2 are checked at the same time.
 
-持ち主が項目ごとに異なるため、状態はコマンド実行時ではなく開く直前に引き直します
-（実行時に更新すると、ペイン・タブ・フォルダーの切替で取り残される）。
-ポップアップに無い id への `EnableMenuItem` / `CheckMenuItem` は no-op なので、開いたサブメニューの
-項目だけが実際に更新されます。
+The owner differs per item, so the state is re-derived just before opening, not at command execution
+(updating at execution would leave stale paint on switching of panes, tabs and folders).
+`EnableMenuItem` / `CheckMenuItem` to an id not in the popup is a no-op, so only the items of the opened submenu
+are actually updated.
 
-### 2.3 ヘッダー帯（Omnibar 行 + コマンドバー行 + フォルダーバー行）
+### 2.3 Header band (address bar row + command bar row + folder bar row)
 
-最大 3 行をまとめて 1 枚の「帯」として扱い、Windows 11 の Mica を透かします（#822）。総高さは
-`layout::header_band_height(dpi, show_toolbar, show_folder_bar)`（＝上余白 2 ＋ Omnibar 行 26 ＋
-〔行間 2 ＋ コマンドバー行 36〕＋〔行間 2 ＋ フォルダーバー行 28〕＋ 下余白 2。〔〕は表示するときだけ足す。
-96dpi で両方表示 98・コマンドバーだけ 68・フォルダーバーだけ 60・どちらも無し 30）で、`DwmExtendFrameIntoClientArea` によるフレーム
-延長量と同じ式を共有します。Mica が有効な間、親ウィンドウの `WM_PAINT` は帯の領域を
-**アルファ 0 へ塗り戻して**グラスを残します（`BackdropPlan`）。
+Up to 3 rows are treated together as a single "band", and Windows 11's Mica shows through (#822). The total height is
+`layout::header_band_height(dpi, show_toolbar, show_folder_bar)` (= top margin 2 + address bar row 26 +
+[row gap 2 + command bar row 36] + [row gap 2 + folder bar row 28] + bottom margin 2. The parts in [ ] are added only when shown.
+At 96dpi, 98 with both shown, 68 with only the command bar, 60 with only the folder bar, and 30 with neither), and it shares the same formula with the amount of frame
+extension by `DwmExtendFrameIntoClientArea`. While Mica is enabled, the parent window's `WM_PAINT` **paints the band's area
+back to alpha 0** to leave the glass (`BackdropPlan`).
 
-塗らずに飛ばすのでは足りません（#2034）。帯のうち子ウィンドウに覆われない「隙間」——上下余白・
-行間・左右余白でいずれも 2（96dpi）——は、**一度そこへ不透明な画素が書かれると戻す者がいない**
-ためです。DPI を下げると子が縮み、前の DPI で子が書いたアルファ 255 の画素が隙間に取り残されて
-文字の切れ端が残ります。全面 `InvalidateRect` でも消えないのは、無効化された先の `WM_PAINT` が
-その矩形を素通りしていたからです。GDI の `FillRect` はアルファを書かないので、透明へ戻せるのは
-32bpp どうしの `BitBlt`＝ゼロ初期化した `GlassBuffer` の転送だけです（[テーマ](theme.md) 参照）。
+Skipping without painting is not enough (#2034). The "gaps" of the band not covered by child windows—the top and bottom margins,
+the row gaps and the left and right margins, all 2 (at 96dpi)—are such that **once an opaque pixel is written there, nobody puts it back**.
+When the DPI is lowered, the children shrink, and the pixels of alpha 255 that the children wrote at the previous DPI are left in the gaps,
+leaving fragments of text. The reason even a full-surface `InvalidateRect` did not erase them was that the `WM_PAINT` of the invalidated area
+passed straight through that rectangle. GDI's `FillRect` does not write alpha, so what can return it to transparent is only a `BitBlt` between
+32bpp surfaces = the transfer of a zero-initialized `GlassBuffer` (see [Theme](theme.md)).
 
-コマンドバーを隠すと（#1505）、**行の高さと行間の 2 項がまとめて落ちて** 30（96dpi）になります。
-フォルダーバー行（#1431）も同じ作りで、出すときは行間と行の高さ（`FOLDER_BAR_HEIGHT` ＝ 28）の
-2 項がまとめて足されます。この式を読むのは 4 か所（レイアウトの帯高さ・親 `WM_PAINT` の帯クリア・Mica の延長量・
-`apply_header_backdrop` の張り直し）で、**すべて `WindowState::header_band_height()` を通します**。
-1 か所でも `show_toolbar` / `show_folder_bar` を渡し忘れると、消えたコマンドバー行のぶんだけグラスの帯が残るか、
-逆に帯が不透明で塗り潰されます。表示状態を変える側は `LayoutController::apply_bar_visibility`
-（Mica の延長量・トーストの下端余白・レイアウトの引き直しをまとめた合流点）を必ず通します。
+When the command bar is hidden (#1505), **the 2 terms, the row height and the row gap, drop together** and it becomes 30 (at 96dpi).
+The folder bar row (#1431) has the same construction, and when shown, the 2 terms, the row gap and the row height (`FOLDER_BAR_HEIGHT` = 28),
+are added together. This formula is read in 4 places (the band height of the layout, the band clear of the parent `WM_PAINT`, the Mica extension amount, and
+the re-application of `apply_header_backdrop`), and **all of them go through `WindowState::header_band_height()`**.
+If even one place forgets to pass `show_toolbar` / `show_folder_bar`, either a glass band remains for the amount of the vanished command bar row,
+or conversely the band is painted opaque. The side that changes the visibility state always goes through `LayoutController::apply_bar_visibility`
+(the merge point that gathers the Mica extension amount, the toast's bottom margin and the re-layout).
 
-| 行 | 中身 |
+| Row | Content |
 | --- | --- |
-| Omnibar 行 | 既定は**パンくず**（`BreadcrumbBar`、#676）。編集 / フィルター / ツリー絞り込み（#1447）/ コマンド / 検索 / マーク / タブ一覧の各モードでは、同じ矩形に重ねた `COMBOBOX`（`AddressBar`）が可視になる（#644）。COMBOBOX 側はパス履歴＋登録フォルダーのドロップダウンを持つ |
-| コマンドバー行 | 帯そのものが 1 枚の自前描画ウィンドウ（`NextFilerCommandBar`、#677）。左端に `DriveBar`（#832）、その右に主ボタン（戻る / 進む / 上へ ｜ コピー / 移動 / 名前の変更 / 削除）、末尾に「…」オーバーフローメニュー |
-| フォルダーバー行（#1431） | 表示しているときだけの 3 行目。自前描画ウィンドウ（`NextFilerFolderBar`、メインウィンドウの直接の子）に登録フォルダーを 1 件 1 ボタンで並べ、入りきらない末尾は「»」へ回す。コマンドバー行の下に置く（コマンドバーを隠していればアドレスバー行の直下） |
+| Address bar row | The default is the **breadcrumb** (`BreadcrumbBar`, #676). In each of the edit / filter / tree filtering (#1447) / command / search / mark / tab list modes, a `COMBOBOX` (`AddressBar`) overlaid on the same rectangle becomes visible (#644). The COMBOBOX side has a drop-down of path history + bookmarks |
+| Command bar row | The band itself is a single owner-draw window (`NextFilerCommandBar`, #677). At the left end the `DriveBar` (#832), to its right the main buttons (Back / Forward / Up \| Copy / Move / Rename / Delete), and at the end the "…" overflow menu |
+| Folder bar row (#1431) | The 3rd row, present only while shown. Lines up the bookmarks, one button each, in an owner-draw window (`NextFilerFolderBar`, a direct child of the main window), and sends the tail that does not fit to "»". Placed below the command bar row (directly below the address bar row if the command bar is hidden) |
 
-- 「移動ボタン」に相当するコントロールはありません。パスの確定は Omnibar の `Enter` で行います。
-- どちらを可視にするかは `OmnibarMode::uses_edit_control()` が単独で決めます。編集系モード中は
-  帯の Mica を実効的に切って不透明化します（システム COMBOBOX がグラス面で退色するため、#833）。
+- There is no control corresponding to a "Go button". Confirming a path is done with the address bar's `Enter`.
+- Which one is made visible is decided solely by `OmnibarMode::uses_edit_control()`. During the edit-type modes,
+  the band's Mica is effectively turned off and made opaque (because the system COMBOBOX fades on a glass surface, #833).
 
-> 詳細仕様: [アドレスバー](address_bar.md) / [ツールバー（コマンドバー）](toolbar.md) /
-> [DriveBar](drive_bar.md) / [フォルダーバー](folder_bar.md) / [テーマ](theme.md)
+> Detailed specifications: [Address bar](address_bar.md) / [Toolbar (command bar)](toolbar.md) /
+> [DriveBar](drive_bar.md) / [Folder bar](folder_bar.md) / [Theme](theme.md)
 
-### 2.4 本体（ツリービュー ｜ ペイン ｜ プレビューペイン）
+### 2.4 Body (tree view | panes | preview pane)
 
-`layout_content` が右から順に幅を差し引いて配分します。
+`layout_content` allocates by subtracting widths in order from the right.
 
-1. **プレビューペイン**（右端）: 表示 ON のときだけ幅を取る。既定幅 320 論理 px、下限 220 論理 px、
-   上限はクライアント幅の 70%。ウィンドウ幅に対して毎回再クランプするため、保存幅が広すぎても
-   ツリー／一覧が消えません（#796）。
-2. **ツリービュー**（左端）: 残り幅（作業幅）の `tree_splitter_pos`（`window.tree_splitter_pos`、
-   未設定なら 0.25。0.1〜0.5 にクランプ）。config へ保存されます（#1420）。
-3. **ペイン**: 残りの領域。2 ペイン時は `pane_splitter_pos`（`window.splitter_pos`、未設定なら
-   0.5。0.1〜0.9 にクランプ）で左右に分けます。こちらも config へ保存されます。
+1. **Preview pane** (right end): takes width only when shown. The default width is 320 logical px, the lower limit 220 logical px,
+   and the upper limit 70% of the client width. It is re-clamped against the window width every time, so even if the saved width is too wide
+   the tree / list does not vanish (#796).
+2. **Tree view** (left end): `tree_splitter_pos` of the remaining width (the working width) (`window.tree_splitter_pos`,
+   0.25 if unset. Clamped to 0.1 to 0.5). It is saved to the config (#1420).
+3. **Panes**: the remaining area. With 2 panes, it is split left and right by `pane_splitter_pos` (`window.splitter_pos`, 0.5 if unset.
+   Clamped to 0.1 to 0.9). This is also saved to the config.
 
-いずれの分割比も、**ドラッグ時のクランプと config からの復元が同じ範囲**を共有します
-（`constants::layout` の `TREE_SPLITTER_MIN/MAX` / `PANE_SPLITTER_MIN/MAX`）。config.toml を手で
-編集して範囲外の値や非数を書いても、起動時に丸められる（非有限値は既定へ戻す）ため、ツリーや
-一覧が消えて splitter を掴めなくなることはありません。
+For every one of the split ratios, **the clamp at dragging and the restoration from the config share the same range**
+(`TREE_SPLITTER_MIN/MAX` / `PANE_SPLITTER_MIN/MAX` of `constants::layout`). Even if one edits config.toml by hand and
+writes an out-of-range value or a non-number, it is rounded at startup (a non-finite value returns to the default), so the tree or the
+list cannot vanish and leave the splitter ungrabbable.
 
-各ペインの内側は上から**タブ列**（`TAB_CONTROL_HEIGHT` ＝ 32）、その下が**リストビュー**です。
-タブ列はタブが 1 枚でも常に表示されます。
+Inside each pane, from the top, there is the **tab row** (`TAB_CONTROL_HEIGHT` = 32), and below it the **list view**.
+The tab row is always shown even with 1 tab.
 
-リストビューの矩形には**ホームビュー**（#681、[home_view.md](home_view.md)）が重なっています。
-ペインに 1 枚だけあり、`home://` を表示している間だけリストビューと入れ替えて可視にします
-（位置は常に両方へ与えます）。
+The **home view** (#681, [home_view.md](home_view.md)) is overlaid on the rectangle of the list view.
+There is only one per pane, and it is made visible in place of the list view only while `home://` is shown
+(the position is always given to both).
 
-ツリー / ペイン / プレビューの境界には独立した splitter ウィンドウを置かず、親ウィンドウの
-マウスメッセージで境界から `SPLITTER_HIT_TEST_TOLERANCE`（5 論理 px）以内をヒットテストして
-ドラッグします。そのため、**どの境界にも親ウィンドウのクライアント画素を `SIDE_MARGIN`
-（2 論理 px）ぶん露出させる**必要があります。左右の子ウィンドウが隙間なく接すると
-`WM_MOUSEMOVE` も `WM_LBUTTONDOWN` も親へ届かず、判定コードが在っても**実マウスからは到達
-不能**になります（プレビュー境界がこれで、幅は永続化されるのにドラッグで変えられませんでした・
-#1747）。境界の x と各領域の幅は `ContentSplit`（`main_window_layout.rs`）が 1 か所で決め、
-レイアウトとヒットテストの両方がそれを引きます。
+The boundaries between the tree / panes / preview have no independent splitter windows; the parent window's
+mouse messages hit-test within `SPLITTER_HIT_TEST_TOLERANCE` (5 logical px) of a boundary and
+drag. For that reason, **at every boundary the parent window's client pixels must be exposed by `SIDE_MARGIN`
+(2 logical px)**. If the left and right child windows touch with no gap, neither
+`WM_MOUSEMOVE` nor `WM_LBUTTONDOWN` reaches the parent, and even though the judgment code exists it is **unreachable
+from a real mouse** (the preview boundary was this: the width was persisted but could not be changed by dragging
+#1747). The x of a boundary and the width of each area are decided in one place by `ContentSplit` (`main_window_layout.rs`),
+and both the layout and the hit test draw from it.
 
-- **ツリービュー**と**リストビュー**は、いずれも同じオーナードロー統一ビュー `ItemListView`
-  （#480）で、`ViewMode::Tree` と `ViewMode::List` の違いでしかありません。ネイティブの
-  `SysTreeView32` / `SysListView32` は使いません。
-- リストビューは `ViewMode::List`（details、既定）と `ViewMode::Grid`（サムネイル、#535）を
-  切り替えられます。切り替えは表示メニューの「グリッド表示」とコマンドバーの「…」オーバー
-  フローで、モードはフォルダー単位で config へ保存されます
-  （`folder_view_properties.view_mode` ＝ `"details"` / `"grid"`）。`Tree` はフォルダー設定の
-  対象外です。
-- グリッドのアイコンサイズは中（枠 96px）/ 大（144px）/ 特大（192px）の 3 段（#883）。切り替えは
-  表示メニューの「中/大/特大アイコン」と **Ctrl+マウスホイール**（詳細 → 中 → 大 → 特大 を
-  1 段ずつ、両端でクランプ）で、段もフォルダー単位で保存されます
-  （`folder_view_properties.icon_size` ＝ `"medium"` / `"large"` / `"extra-large"`）。
-  段の詳細は [listview.md](listview.md) を参照。
-- 単独の英字キーではインクリメンタルサーチは始まりません。開始は `Shift+英字` です（修飾キーは
-  `[incremental_search]` で変えられる。[インクリメンタルサーチ](../operations/incremental_search.md)）。
-- プレビューペインは `PreviewHost` を埋め込んだ子ウィンドウで、`F3` で開閉します。プレビューの
-  表示先はこのペインだけです（かつては Quick Look ポップアップ（#40）が別トップレベルウィンドウで
-  同じホストを敷いていましたが、#1531 でこちらへ一本化しました）。
-- ペインの上端に［詳細｜プレビュー］のタブ帯があります（#1507）。別の窓ではなく `PreviewHost` の
-  表示モードなので、幅・分割線・テーマ・DPI・`Tab` 巡回・隠すときのフォーカス返却は両タブで共通です。
-  開閉の規則は 1 本で、**コマンドのタブを映して開いているなら閉じ、それ以外はそのタブで開きます**
-  （`F3` はプレビュータブ、`toggle-info-pane` は詳細タブ。純関数 `side_pane_command`）。タブ帯の
-  クリックと、コマンド `switch-side-pane-tab`（#2611。既定キーなし・閉じているときは無効）は、
-  開閉せずタブだけを切り替えます（どちらも `PreviewController::select_tab`）。詳細タブのあいだはプレビューの生成ジョブを投入しません
-  （切り替えた時点で進行中のものも捨てる）。
-- サイドペインはフローティングの別窓へ付け替えられます（#1443、`toggle-preview-window`。既定キーなし）。
-  `PreviewHost` を別窓へ移すだけなので中身（タブ・送り・スライドショー・検索・画像操作）は右ドックと
-  同じです。別窓は既定で常に最前面（`toggle-preview-window-topmost`）、表示は非アクティブでフォーカスは
-  一覧に残ります。`window.preview_floating`・`window.preview_window_topmost`（既定 `true`）・
-  `window.preview_window_bounds`（スクリーン座標・物理px）に保存されます。
-- 内容はアクティブペインの選択に追随します。入口は**カーソルの移動**（`ILVN_COMMAND_TARGET_CHANGED`）と
-  **一覧の差し替え**（フォルダー移動の確定点）の 2 系統です。後者が要るのは、前者の通知が表示 index の
-  差分でしか飛ばず、`IDM_NAV_UP` のように移動前後で index が一致すると飛ばないためです（#1569）。
-  出すもの（複数選択のダイジェスト / 単一ファイル / フォルダー情報）が変わったときだけ描き直すので、
-  同じフォルダーの再列挙（F5・ファイル監視）ではプレビューを作り直しません。
+- The **tree view** and the **list view** are both the same unified owner-draw view `ItemListView`
+  (#480), and are merely the difference of `ViewMode::Tree` and `ViewMode::List`. The native
+  `SysTreeView32` / `SysListView32` are not used.
+- The list view can switch between `ViewMode::List` (details, the default) and `ViewMode::Grid` (thumbnails, #535).
+  The switching is by "Grid View" of the View menu and the "…" overflow of the command bar, and the mode is saved to the config per folder
+  (`folder_view_properties.view_mode` = `"details"` / `"grid"`). `Tree` is outside
+  the target of the folder settings.
+- The icon size of the grid has 3 steps: Medium (frame 96px) / Large (144px) / Extra Large (192px) (#883). The switching is by
+  "Medium / Large / Extra Large Icons" of the View menu and **Ctrl+mouse wheel** (details → medium → large → extra large,
+  one step at a time, clamped at both ends), and the step is also saved per folder
+  (`folder_view_properties.icon_size` = `"medium"` / `"large"` / `"extra-large"`).
+  For the details of the steps, see [listview.md](listview.md).
+- A lone letter key does not start an incremental search. It starts with `Shift+letter` (the modifier key can be changed
+  with `[incremental_search]`. [Incremental search](../operations/incremental_search.md)).
+- The preview pane is a child window that embeds `PreviewHost`, and is opened and closed with `F3`. The preview's
+  display destination is only this pane (formerly the Quick Look popup (#40) laid the same host in a separate top-level window,
+  but #1531 unified it into this).
+- At the top edge of the pane there is a [Details | Preview] tab band (#1507). It is not a separate window but a display mode of `PreviewHost`, so the width, the divider, the theme, the DPI, the `Tab` cycle and the focus return when hiding are common to both tabs.
+  The rule of opening and closing is one: **if it is open showing the command's tab, close it; otherwise open it with that tab**
+  (`F3` is the preview tab, `toggle-info-pane` is the details tab. The pure function `side_pane_command`). A click on the tab band
+  and the command `switch-side-pane-tab` (#2611. No default key; disabled while closed) switch only the tab without
+  opening or closing (both through `PreviewController::select_tab`). While on the details tab, no preview-generation job is submitted
+  (one already in progress at the time of switching is also discarded).
+- The side pane can be moved to a floating separate window (#1443, `toggle-preview-window`. No default key).
+  It merely moves `PreviewHost` to the separate window, so the content (tabs, paging, slideshow, search, image operations) is the same as the right dock.
+  The separate window is always on top by default (`toggle-preview-window-topmost`), is shown inactive, and the focus stays on
+  the list. It is saved to `window.preview_floating`, `window.preview_window_topmost` (default `true`) and
+  `window.preview_window_bounds` (screen coordinates, physical px).
+- The content follows the active pane's selection. The entry points are 2 routes: **the movement of the cursor** (`ILVN_COMMAND_TARGET_CHANGED`) and
+  **the replacement of the list** (the fixing point of a folder move). The latter is needed because the former's notification is sent only on a difference of the display index,
+  and is not sent when the index before and after the move coincides, as with `IDM_NAV_UP` (#1569).
+  It redraws only when what is shown (a digest of multiple selection / a single file / folder information) changes,
+  so a re-enumeration of the same folder (F5, file watching) does not rebuild the preview.
 
-> 詳細仕様: [ListView](listview.md) / [TreeView](treeview.md)
+> Detailed specifications: [ListView](listview.md) / [TreeView](treeview.md)
 
-### 2.5 ステータスバー
+### 2.5 Status bar
 
-`STATUSCLASSNAMEW` の 2 区画構成です。左区画にテキスト、右区画にクラウドサービスの接続状態
-アイコンをオーナードローで描きます。
+It is a 2-part structure of `STATUSCLASSNAMEW`. Text goes in the left part, and the connection-status icons of cloud services
+are owner-drawn in the right part.
 
-左区画の常時表示は「項目数（即時フィルター中は `N / M 件`）｜ 選択数と選択サイズ ｜ ディスク空き
-容量」の並びで、バックグラウンドジョブの処理中はその件数、インクリメンタルサーチ中はクエリが
-一時的に区画全体を置き換えます。
+The always-shown content of the left part is the sequence "number of items (`N / M` during the immediate filter) | number of selected items and selected size | free disk
+space", and while background jobs are processing their count, and during an incremental search the query,
+temporarily replaces the whole part.
 
-> 詳細仕様: [ステータスバー](status_bar.md)
+> Detailed specification: [Status bar](status_bar.md)
 
 ---
 
-## 3. ツリービュー
+## 3. Tree view
 
-- トップレベルは「ホーム」（`home://`、[home_view.md](home_view.md)）＋セクション見出し
-  （`pinned://` / `tag://`〔#1318〕/ `drives://` / `cloud://` / `sync://`〔#1508〕/ `wsl://`）＋単独の
-  シェルノード（ネットワーク / ごみ箱）で構成されます（#655〜#659 / #681）。`cloud://` / `sync://` /
-  `wsl://` は子が 0 件なら見出しごと出ません（`pinned://` はピンが 0 件でも出ます。`tag://` は
-  タグが 0 件でも出ますが、`[tags] enabled = false` のときだけ節ごと出しません）。各節の中身は
-  [treeview.md](treeview.md) に委ねます。
-- 既定で表示されます（`window.show_tree_view` の既定が `true`）。`3` と表示メニューでトグルでき、
-  設定ダイアログの「表示 › レイアウト」からも切り替えられます。
-- セクション見出しの折りたたみ状態は `window.collapsed_tree_sections` に保存されます
-  （**折りたたみ側**を保存するため、一覧に無いセクションは次回起動で展開になります）。
-- 開いていたフォルダーノードは終了時に `window.expanded_tree_nodes` へ書き出し、次回起動で開き直します
-  （#1456。[treeview.md](treeview.md#persisting-the-expansion-state-1456)）。
-- ツリーにフォーカスがあるときの `/` は、ツリーのノードを絞り込む入力へ入ります（#1447。
-  [treeview.md](treeview.md#tree-filtering-1447)、モードは [address_bar.md](address_bar.md) の `TreeFilter`）。
+- The top level consists of "Home" (`home://`, [home_view.md](home_view.md)) + section headings
+  (`pinned://` / `tag://` [#1318] / `drives://` / `cloud://` / `sync://` [#1508] / `wsl://`) + stand-alone
+  shell nodes (Network / Recycle Bin) (#655 to #659 / #681). `cloud://` / `sync://` /
+  `wsl://` do not appear, heading and all, when they have 0 children (`pinned://` appears even with 0 pins. `tag://` also appears
+  with 0 tags, and is left out, section and all, only when `[tags] enabled = false`). The content of each section is
+  left to [treeview.md](treeview.md).
+- It is shown by default (the default of `window.show_tree_view` is `true`). It can be toggled with `3` and the View menu,
+  and can also be switched from "View › Layout" of the settings dialog.
+- The collapsed state of the section headings is saved to `window.collapsed_tree_sections`
+  (**the collapsed side** is saved, so a section not in the list becomes expanded at the next startup).
+- The folder nodes that were open are written out at exit to `window.expanded_tree_nodes` and reopened at the next startup
+  (#1456. [treeview.md](treeview.md#persisting-the-expansion-state-1456)).
+- `/` while the tree has the focus enters an input that filters the tree's nodes (#1447.
+  [treeview.md](treeview.md#tree-filtering-1447); for the mode see `TreeFilter` in [address_bar.md](address_bar.md)).
 
-> 詳細仕様: [TreeView](treeview.md)
+> Detailed specification: [TreeView](treeview.md)
 
 ---
 
-## 4. パス入力ダイアログ
+## 4. Path input dialog
 
-`L`（パス直接入力）で開くダイアログです（`dialogs/file_operation_dialog.rs`、ウィンドウクラス
-`NextFilerFileOperationDialog`）。実体は 1 行のテキスト入力を伴う操作の共通ダイアログで、表題と
-任意行の有無・種類が用途ごとに差し替わります。`DialogService::show_input_dialog` 経由で
-複製・展開の名前入力に使われる一方、新規フォルダー作成（`show_create_dir_dialog`）・展開先
-（`show_extract_dialog`）・コピー / 移動の宛先入力（1 ペイン時と、2 ペインで設定
-`[confirmations] ask_transfer_destination` を有効にしたとき。#1403。`show_transfer_dest_dialog`。
-#2017）は、それぞれ別の入口から開きます——新規フォルダー作成なら「選択項目をこのフォルダーへ
-移動する」チェックボックスと `Shift+Enter`（#1412）を、宛先入力なら「衝突時」コンボ（#2017）を
-**その用途にだけ**載せるためで、共通の入力ダイアログへ足すとリネームや展開先の `Enter` が
-修飾キーで別物へ化ける余地ができます。新規フォルダー作成の入口には「作成後にこのフォルダーを
-開く」（#1483）も並びます。移動の行が選択のあるときだけ現れるのに対し、**こちらは常に 1 行
-あります**（既定の `K` でも入力欄の下に 1 行増えます）。別名でコピー / 移動（`copy-as` /
-`move-as`、#1473）から開いたときだけ、宛先入力に「名前」の行（`EDIT`。初期値は出所の項目名で、
-開いた時点のフォーカスはこの行）が衝突時コンボの上に加わります。
+A dialog opened with `L` (direct path input) (`dialogs/file_operation_dialog.rs`, window class
+`NextFilerFileOperationDialog`). It is in substance a common dialog for operations that involve a one-line text input, and the title and
+the presence and kind of the optional rows are swapped per use. While it is used via `DialogService::show_input_dialog` for
+the name input of duplicate and extract, new folder creation (`show_create_dir_dialog`), the extraction destination
+(`show_extract_dialog`), and the destination input of copy / move (with 1 pane, and with 2 panes when the setting
+`[confirmations] ask_transfer_destination` is enabled. #1403. `show_transfer_dest_dialog`.
+#2017) are each opened from a separate entry point—this is so as to put the "Move the selected items into it" checkbox and `Shift+Enter` (#1412) on new folder creation, and
+the "Conflict" combo (#2017) on the destination input, **only for that use**; adding them to the common input dialog would leave room for the `Enter` of a rename or an extraction destination to
+turn into something else with a modifier key. The entry point of new folder creation also has "Open the new folder after creating it" (#1483) lined up.
+Whereas the move row appears only when there is a selection, **this one is always
+there as 1 row** (even with the default `K`, it adds 1 row below the input field). Only when opened from copy / move as another name (`copy-as` /
+`move-as`, #1473), a "Name" row (`EDIT`. The initial value is the source's item name, and the focus at the time of opening is on this row) is added above the conflict combo of the destination input.
 
-要素は上から順に:
+The elements from the top are:
 
-1. タイトルバー（`WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_BORDER`。表題は用途ごとに差し替え）
-2. パス入力テキストボックス（`EDIT` ＋ `ES_AUTOHSCROLL`。カーソルキー上で履歴参照、
-   カーソルキー下で登録フォルダー呼び出し）。移動先・宛先ダイアログの入力欄（移動先・コピー / 移動の
-   宛先・展開先・リンク作成の宛先。`FileOperationDialog::with_path_completion` でオプトイン）は
-   打ちかけの末尾セグメントに合わせたサブフォルダー候補を、入力欄の直下（入らなければ上）に
-   `WS_EX_NOACTIVATE` の候補窓（フォーカスを取らない `LISTBOX`、最大 10 行）で出す（#2317、詳細:
-   [`specs/ui/address_bar.md`](address_bar.md) §11.7）。候補が開いている間は ↑↓＝候補選択、
-   `Tab`＝確定して次の階層へ、`Esc`＝候補だけを閉じる、`Enter`＝表示中の文字列のまま確定と、
-   キーの働きが変わる
-3. **任意行（用途による。0 本以上）**——「ラベル ＋ コントロール」を上から順に並べる
-   （チェックボックスの行だけはラベルを持たず、文字をボタン自身が描いて行幅をまるごと使う）
-4. OK / キャンセルボタン（右揃え）。単体リネームだけは、帯の左端に「補助」ボタンが加わる（#2676、下の表）
+1. The title bar (`WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_BORDER`. The title is swapped per use)
+2. The path input text box (`EDIT` + `ES_AUTOHSCROLL`. Up on the cursor keys refers to the history,
+   down on the cursor keys calls up the bookmarks). The input fields of the move-destination / destination dialogs (move destination, the destination of copy / move,
+   extraction destination, the destination of link creation. Opt-in with `FileOperationDialog::with_path_completion`) show
+   subfolder candidates matched to the tail segment being typed, directly below the input field (above it if it does not fit), in a candidate
+   window of `WS_EX_NOACTIVATE` (a `LISTBOX` that does not take the focus, up to 10 rows) (#2317, details:
+   [`specs/ui/address_bar.md`](address_bar.md) §11.7). While candidates are open, the work of the keys changes:
+   ↑↓ = choose a candidate, `Tab` = confirm and go to the next level, `Esc` = close only the candidates, and `Enter` = confirm with the string as shown
+3. **Optional rows (depending on the use. 0 or more)**—lined up from the top as "label + control"
+   (only a checkbox row has no label; the button itself draws the text and uses the whole row width)
+4. The OK / Cancel buttons (right-aligned). Only the single rename has an "Assist" button added at the left end of the band (#2676, the table below)
 
-コマンドバー・ステータスバーは持ちません。入力欄は `COMBOBOX` ではなく単一の `EDIT` で、
-履歴と登録フォルダーの選択は上下キーによるモード遷移（`DialogMode`）で行います。
+It has neither a command bar nor a status bar. The input field is not a `COMBOBOX` but a single `EDIT`, and
+the choice of history and bookmarks is done by a mode transition with the up / down keys (`DialogMode`).
 
-3. の任意行は用途ごとに本数と種類が変わり、**本数ぶんだけボタン帯とダイアログ高さが下がり
-ます**。行が 0 本の用途（リネーム・新規作成・展開先など）のレイアウトは #866 以前と同一です。
-Tab 巡回は生成順（Z オーダー）に従うので、名前欄 → 各行 → OK → キャンセルの順に回ります
-（確定・取り消しは Enter / Esc でも行えます）。
+The optional rows of item 3 vary in number and kind per use, and **the button band and the dialog height go down
+by exactly the number of rows**. For a use with 0 rows (rename, new creation, extraction destination, etc.) the layout is the same as before #866.
+The Tab cycle follows the creation order (Z order), so it goes round in the order of name field → each row → OK → Cancel
+(confirming and canceling can also be done with Enter / Esc).
 
-巡回に入るかどうかを決める `WS_TABSTOP` は、**`ControlBuilder` がクラス名から自動で付けます**
-（`BUTTON` / `EDIT` / `COMBOBOX` / `LISTBOX` / `SysListView32` / `SysTreeView32` /
-`msctls_updown32`）。`.style()` へ書いてはいけません——#1665 と #1682 の事故は、スタイルを
-変数へ組んでから渡す書き方が混ざって「付いているか」を機械で判別できず、書き忘れが黙って
-通っていたためです。巡回から外すときだけ `.no_tab_stop(理由)` を明示します（読むだけの
-`LBS_NOSEL` リスト・バディに従うスピナー。ラジオ群の 2 番目以降は下の
-`.group_member(GroupMember::Radio)` が兼ねるので、こちらには書きません）。この決まりは
-`tests/dialog_tabstop_test.rs` が場所を名指しせずに検査します。
+`WS_TABSTOP`, which decides whether it enters the cycle, is **attached automatically by `ControlBuilder` from the class name**
+(`BUTTON` / `EDIT` / `COMBOBOX` / `LISTBOX` / `SysListView32` / `SysTreeView32` /
+`msctls_updown32`). It must not be written in `.style()`—the accidents of #1665 and #1682 were because a way of writing in which the style was assembled into a
+variable and then passed got mixed in, so "whether it is attached" could not be told apart mechanically, and a forgotten write
+passed silently. Only when removing from the cycle is `.no_tab_stop(reason)` stated explicitly (a read-only
+`LBS_NOSEL` list and a spinner that follows its buddy. The 2nd and later of a radio group are covered by `.group_member(GroupMember::Radio)` below, so it is not written there). This rule
+is checked by `tests/dialog_tabstop_test.rs` without naming places.
 
-**コントロールを載せる入れ物は `.hosts_controls()` で宣言します**（`WS_EX_CONTROLPARENT`）。
-`IsDialogMessageW` は非ダイアログ窓では `GetNextDlgTabItem` で巡回しますが、この拡張スタイルを
-持たない子の**さらに子**へは降りません。宣言し忘れると、載せたコントロールは `WS_TABSTOP` を
-持っていても巡回に入らない——#1681 の設定ダイアログは、パネル内のチェックボックスもラジオも
-`WS_TABSTOP` を持ったまま Tab が OK ↔ キャンセルだけを往復していました。**付け忘れではなく
-到達経路の問題**なので、コントロール側のスタイルを 1 つずつ見ても気付けません。`WS_TABSTOP` と
-同じ表で `tests/dialog_tabstop_test.rs` が「ビルダーの外では書かない」ことを縛ります。
+**A container that holds controls is declared with `.hosts_controls()`** (`WS_EX_CONTROLPARENT`).
+`IsDialogMessageW` cycles with `GetNextDlgTabItem` in a non-dialog window, but it does not descend into **the children of** a child that
+lacks this extended style. If the declaration is forgotten, the controls placed in it do not enter the cycle even if they
+have `WS_TABSTOP`—in the settings dialog of #1681, the checkboxes and radios in the panel all kept
+`WS_TABSTOP`, yet Tab only went back and forth between OK ↔ Cancel. Since this is **a problem of the reach route, not of a forgotten attachment**,
+it cannot be noticed by looking at the styles of the controls one by one. In the same table as `WS_TABSTOP`, `tests/dialog_tabstop_test.rs` pins
+"not written outside the builder".
 
-矢印キーの巡回（`GetNextDlgGroupItem`）は Tab と規則が違い、**`WS_TABSTOP` を見ません**。
-STATIC のラベルや説明文も群の一員になります。群の境界を決める `WS_GROUP` も
-**`ControlBuilder` が既定で付けます**——1 コントロールが 1 つの群になり、矢印キーはフォーカスを
-動かしません。前の群に続けるときだけ `.group_member(理由)` を書きます。
+The arrow-key cycle (`GetNextDlgGroupItem`) has different rules from Tab, and **does not look at `WS_TABSTOP`**.
+The labels and description texts of STATIC are also members of a group. `WS_GROUP`, which decides the boundary of a group, is also
+**attached by default by `ControlBuilder`**—1 control becomes 1 group, and the arrow keys do not
+move the focus. Only when continuing the previous group is `.group_member(reason)` written.
 
-- `GroupMember::Radio`——ラジオ群の 2 番目以降。群の先頭だけが Tab で止まり中は矢印キーで
-  移る Win32 の作法に合わせ、**`WS_TABSTOP` も同時に落ちます**（宣言はこの 1 つで足ります）。
-- `GroupMember::Button`——**横一列に並ぶボタンの 2 個目以降**（OK の隣のキャンセル、接続一覧の
-  「新規 / 編集 / 切断 / 削除 / 閉じる」、登録フォルダーの「追加 / 削除 / ↑ / ↓」など）。矢印キーで
-  隣のボタンへ移れますが、Tab では 1 つずつ止まります。共通ヘルパー
-  （`DialogHelper::create_ok_cancel_buttons`）は自分で宣言しているので、呼ぶ側は書きません。
-  帯を作ったかどうかは `calc_right_aligned_buttons` の個数引数で機械判定でき、宣言の抜けは
-  `tests/dialog_tabstop_test.rs` の `a_row_of_buttons_declares_which_ones_continue_the_group` が
-  止めます（この関数を使わず x を自前で計算する帯——`about_dialog` のように幅が不揃いなもの——
-  だけは検査が届きません）。
+- `GroupMember::Radio`—the 2nd and later of a radio group. In line with the Win32 convention that only the head of a group stops at Tab and the arrow keys
+  move within it, **`WS_TABSTOP` is also dropped at the same time** (this single declaration is enough).
+- `GroupMember::Button`—**the 2nd and later buttons in a horizontal row** (the Cancel next to OK, the
+  "New / Edit / Disconnect / Delete / Close" of the connection list, the "Add / Delete / ↑ / ↓" of the bookmarks, etc.). The arrow keys can
+  move to the neighboring button, but Tab stops at each one. The common helper
+  (`DialogHelper::create_ok_cancel_buttons`) declares it by itself, so the caller does not write it.
+  Whether a band was built can be judged mechanically by the count argument of `calc_right_aligned_buttons`, and a missing declaration is
+  stopped by `a_row_of_buttons_declares_which_ones_continue_the_group` in `tests/dialog_tabstop_test.rs` (only bands that
+  do not use this function and calculate x on their own—those with uneven widths like `about_dialog`—
+  are out of reach of the check).
 
-既定を「閉じる」にしてあるのは #1697 の欠落がどれも**閉じ忘れ**だったからです。`WS_GROUP` が
-無いと群はコンテナを越えて伸び、設定パネルの末尾から下矢印で OK / キャンセル / カテゴリツリーへ
-抜けていました（`WS_EX_CONTROLPARENT` を付けた #1681 以降、パネルの子はダイアログの子と
-地続きの並びとして扱われます）。閉じる位置を 1 つずつ手で決める形だと、パネルを足すたびに
-「どのラベルで閉じるか」の判断が要り、次の 1 か所で破れます。
+The default is set to "close" because the omissions of #1697 were all **forgotten closes**. Without `WS_GROUP`,
+a group stretched beyond the container, and from the end of a settings panel the down arrow went out to OK / Cancel / the category tree
+(since #1681, which attached `WS_EX_CONTROLPARENT`, the children of a panel are treated as a sequence continuous with the dialog's children).
+If the closing position were decided by hand one at a time, every time a panel is added a judgment of
+"which label closes it" would be required, and it would break at the next single place.
 
-**閉じる役目はパネルの外にもあります**——パネルの末尾がラジオ群だと、閉じる後続のコントロールが
-パネル内に無いので、ボタン帯側の `WS_GROUP` が群の終端になります（実測で確認。逆に、
-**OK にだけ `WS_GROUP` を付けても、パネル側に群の先頭が無ければ何も閉じません**）。
-`settings_dialog/category.rs` の `the_arrow_key_cycle_never_leaves_a_panel` が、`CATEGORIES` の
-全パネルを実物の `HWND` で建てて「矢印キーの行き先が入れ物の外へ出ない」ことを測ります
-（場所を名指ししないので、後から足したパネルもそのまま対象になります）。
+**The role of closing also exists outside the panel**—if the end of a panel is a radio group, there is no following control to close it
+in the panel, so the button band's `WS_GROUP` becomes the terminator of the group (confirmed by measurement. Conversely,
+**even if `WS_GROUP` is attached only to OK, nothing is closed unless the panel side has the head of a group**).
+`the_arrow_key_cycle_never_leaves_a_panel` in `settings_dialog/category.rs` builds all the panels of `CATEGORIES`
+with real `HWND`s and measures that "the destination of the arrow keys does not go out of the container"
+(it does not name places, so a panel added later is covered as it is).
 
-| 用途 | 入口 | 行 |
+| Use | Entry point | Rows |
 | --- | --- | --- |
-| 圧縮（`P`） | `show_compress_dialog` | 「形式」＋ `COMBOBOX`（`CBS_DROPDOWNLIST`。#866）／「圧縮レベル」＋ `COMBOBOX`（同上。#1454）／「パスワード」＋ `EDIT`（`ES_PASSWORD`。#1650）／個別圧縮の `BS_AUTOCHECKBOX`（#1478） |
-| 分割 | `show_split_dialog` | 「分割サイズ」＋ `COMBOBOX`（`CBS_DROPDOWN` ＝ 手入力可。#868） |
-| 複製の名前入力 | `show_duplicate` | 「複製数」＋数字だけの `EDIT`（初期値 1。#2677）。触らずに確定すれば従来どおり 1 個。文字列のまま返し、解釈できない値の扱いは呼び出し側 |
-| 単体リネーム | `show_rename` | 任意行は持たない。ボタン帯の左端に「補助」ボタン（日付・日時の挿入、現在名の部分の貼り付け、「コピー」や数字の除去）が付き、入力欄で `Alt+F` / `Alt+W` / `Alt+E`（開いた時点の名前の全体 / 拡張子以外 / 拡張子のみ）が効く（#2676） |
-| コピー / 移動の宛先入力 | `show_transfer_dest_dialog` | 「衝突時」＋ `COMBOBOX`（`CBS_DROPDOWNLIST`。候補は確認する／上書き／スキップ／両方残す／新しい方を残す、初期値は `[file_operations] unattended`。#2017） |
+| Compress (`P`) | `show_compress_dialog` | "Format" + `COMBOBOX` (`CBS_DROPDOWNLIST`. #866) / "Level" + `COMBOBOX` (same as above. #1454) / "Password" + `EDIT` (`ES_PASSWORD`. #1650) / a `BS_AUTOCHECKBOX` for individual compression (#1478) |
+| Split | `show_split_dialog` | "Part size" + `COMBOBOX` (`CBS_DROPDOWN` = manual input allowed. #868) |
+| Name input of duplicate | `show_duplicate` | "Copies" + a digits-only `EDIT` (initial value 1. #2677). If confirmed without touching it, 1 copy as before. It is returned as a string, and the handling of a value that cannot be interpreted is up to the caller |
+| Single rename | `show_rename` | No optional rows. An "Assist" button is attached at the left end of the button band (insertion of a date / date and time, pasting parts of the current name, removing "Copy" and digits), and in the input field `Alt+F` / `Alt+W` / `Alt+E` (the whole / everything except the extension / the extension only of the name at the time of opening) work (#2676) |
+| Destination input of copy / move | `show_transfer_dest_dialog` | "Conflict" + `COMBOBOX` (`CBS_DROPDOWNLIST`. The candidates are Ask / Overwrite / Skip / Keep both / Keep the newer one, and the initial value is `[file_operations] unattended`. #2017) |
 
-- 圧縮の形式コンボの選択を変えると、入力欄の拡張子が追従します。確定時は「入力された名前」
-  「コンボの選択」「圧縮レベル」「パスワード欄の文字列」「個別圧縮のチェック状態」が返ります
-  ——どれも**画面に出ていた値そのまま**で、名前欄の拡張子との調停や鍵と形式の突き合わせは
-  呼び出し側が行います。
-- **パスワード欄は、選ばれている形式が暗号化を持たないとき無効（グレーアウト）になり、
-  同時に中身が消えます。** 行を出し入れせず無効化で表すのは、出し入れするとダイアログの
-  高さと下の行の位置が形式を変えるたびに動くためです。中身を残さないのは、無効な入力欄は
-  その場で打ち直せず、鍵を持ったまま tar 系へ切り替えると確定時の拒否から抜け出せなく
-  なるためです。
-- 選択肢・既定値・パスワードの扱いは [圧縮コマンド](../operations/commands.md#圧縮) を参照。
+- When the selection of the compress format combo is changed, the extension in the input field follows. On confirmation, "the entered name",
+  "the combo's selection", "the compression level", "the string of the password field" and "the check state of individual compression" are returned
+  —all of them **the values as they were shown on screen**, and the reconciliation with the extension of the name field and the matching of the key and format are
+  done by the caller.
+- **The password field is disabled (grayed out) when the selected format has no encryption,
+  and its content is cleared at the same time.** Expressing it by disabling instead of putting the row in and out is because putting it in and out would move the dialog's
+  height and the positions of the rows below every time the format changes. The reason for not leaving the content is that a disabled input field
+  cannot be retyped in place, and switching to a tar family while holding a key would leave no way out of the refusal at confirmation.
+- For the choices, defaults and handling of the password, see [the compress command](../operations/commands.md) (the "Compress" section).
 
-> 関連: [登録フォルダー](../operations/registered_folders.md)
-
----
-
-## 5. デザイン・テーマ
-
-### 外観
-
-Windows 11 の Fluent Design に準拠します（#670）。
-
-- UI アイコンは `Segoe Fluent Icons` のグリフを `HICON` へ描画して使います（Windows 10 では
-  コードポイント互換の `Segoe MDL2 Assets` へフォールバック、`presentation/glyph_icon.rs`）。
-- ヘッダー帯には Mica を透かします（#822）。有効なのは Windows 11 build 22621 以降で、それ以前の
-  OS とハイコントラスト（#905）では属性が受理されず従来の不透明な帯へフォールバックします。
-  パンくず・コマンドバー・DriveBar はいずれも自前描画で、帯の上へアルファ付きで描きます。
-- hover / 押下は角丸バックプレートで表現します（#675）。
-
-### テーマ対応
-
-- ダークモード / ライトモード切替（設定ダイアログ「テーマ」で システム追従 / ライト / ダーク）
-- 配色はカラートークン（`ColorTokens`）が単一ソース。アクセントカラーは OS の設定に追従します
-- ハイコントラストではシステム配色へ切り替えます（#905）
-- フォント名・サイズは設定ダイアログ「フォント」で変更できます
-
-> 詳細仕様: [テーマ / ダークモード](theme.md)
-
-### 背景画像
-
-任意の画像を背景に設定する機能（不透明度調整など）は**未実装**です
-（[todo.md](../../development/todo.md) の構想段階）。
+> Related: [Bookmarks](../operations/registered_folders.md)
 
 ---
 
-## 6. 非機能要件（UI/UX）
+## 5. Design and theme
 
-- **Platform**: Windows 10/11（Windows 11 build 22621 以降で Mica、`Segoe Fluent Icons` 搭載環境で
-  Fluent グリフ。いずれも非対応環境では不透明帯・`Segoe MDL2 Assets` へフォールバック）
-- **最小ウィンドウサイズ**: `MIN_WINDOW_WIDTH` × `MIN_WINDOW_HEIGHT` ＝ 640 × 480
-- **Performance**: エクスプローラーと同等以上のレスポンス
-- **UI/UX**: キーボード操作のみでも完結可能な操作性
-- **DPI**: `WM_DPICHANGED` でフォント・アイコン・レイアウト定数を再スケールします
+### Appearance
+
+It conforms to Windows 11's Fluent Design (#670).
+
+- UI icons are used by drawing the glyphs of `Segoe Fluent Icons` into an `HICON` (on Windows 10 it falls back to
+  the code-point-compatible `Segoe MDL2 Assets`, `presentation/glyph_icon.rs`).
+- Mica shows through the header band (#822). It is effective on Windows 11 build 22621 and later; on earlier
+  OSes and in high contrast (#905) the attribute is not accepted and it falls back to the conventional opaque band.
+  The breadcrumb, the command bar and the DriveBar are all owner-drawn and draw onto the band with alpha.
+- Hover / pressed are expressed with a rounded backplate (#675).
+
+### Theme support
+
+- Dark mode / light mode switching (in the settings dialog "Theme", follow the system / light / dark)
+- The colors have the color tokens (`ColorTokens`) as their single source. The accent color follows the OS setting
+- In high contrast it switches to the system colors (#905)
+- The font name and size can be changed in the settings dialog "Font"
+
+> Detailed specification: [Theme / dark mode](theme.md)
+
+### Background image
+
+The feature of setting an arbitrary image as the background (opacity adjustment, etc.) is **not implemented**
+(it is at the concept stage in [todo.md](../../development/todo.md)).
+
+---
+
+## 6. Non-functional requirements (UI/UX)
+
+- **Platform**: Windows 10/11 (Mica on Windows 11 build 22621 and later, Fluent glyphs on environments with `Segoe Fluent Icons`. In
+  unsupported environments they fall back to an opaque band and `Segoe MDL2 Assets` respectively)
+- **Minimum window size**: `MIN_WINDOW_WIDTH` × `MIN_WINDOW_HEIGHT` = 640 × 480
+- **Performance**: responsiveness equal to or better than Explorer
+- **UI/UX**: operability that can be completed with the keyboard alone
+- **DPI**: fonts, icons and layout constants are rescaled on `WM_DPICHANGED`

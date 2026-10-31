@@ -32,11 +32,7 @@ const PENDING_JA: &[&str] = &[
     "docs/dev/specs/operations/incremental_search.md",
     "docs/dev/specs/operations/keyboard.md",
     "docs/dev/specs/operations/registered_folders.md",
-    "docs/dev/specs/ui/dialogs/progress.md",
     "docs/dev/specs/ui/dialogs/properties.md",
-    "docs/dev/specs/ui/folder_bar.md",
-    "docs/dev/specs/ui/home_view.md",
-    "docs/dev/specs/ui/layout.md",
 ];
 
 /// Documents that contain Japanese on purpose, with the reason.

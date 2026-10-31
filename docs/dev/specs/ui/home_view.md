@@ -1,226 +1,213 @@
-# ホーム画面（HomeView, #681）
+# Home Screen (HomeView, #681)
 
-`home://` で表示するカード型のホームページです。Explorer の「ホーム」/ Files の「Home」に
-相当し、**ドライブ**（容量バー付き）・**ピン留め**・**最近のファイル**をカードで並べ、
-クリック 1 回でその場所へ移動します。
+A card-style home page shown at `home://`. It corresponds to Explorer's "Home" / Files' "Home", lays out **drives** (with a capacity bar), **Pinned** and **recent files** as cards, and moves to that place with a single click.
 
-実装: `presentation/components/home_view.rs`（＋ `layout` / `renderer` / `event_handler` /
-`state`）、中身の組み立ては `application/home_model.rs`、収集と配線は
-`presentation/windows/window_state/home_controller.rs`。
+Implementation: `presentation/components/home_view.rs` (+ `layout` / `renderer` / `event_handler` /
+`state`), the assembly of the content in `application/home_model.rs`, and the collection and wiring in
+`presentation/windows/window_state/home_controller.rs`.
 
-## 1. `home://` は疑似ルート
+## 1. `home://` is a pseudo root
 
-`home://` は `drives://` / `pinned://` などと同じセクション疑似ルートで、
-`application/navigator/scheme_registry.rs` の**単一の記述子テーブル**に載っています。
-これによりアドレスバー・タブ名・履歴・argv（`nextfiler home://`）・ジャンプリスト判定・
-セッション保存が既存経路のまま動きます。
+`home://` is a section pseudo root like `drives://` / `pinned://`, and is listed in the **single descriptor table** of `application/navigator/scheme_registry.rs`.
+As a result, the address bar, tab names, history, argv (`nextfiler home://`), the jump list check and
+session saving work on the existing routes as they are.
 
-**直下の項目は持ちません**（`build_home_children` は常に空）。中身はディレクトリ列挙ではなく
-カードビューが `HomeModel` から直接描くもので、一覧にも同じものを持たせると「どちらが正か」が
-生まれます。ツリー上でも展開トグルは出ません。
+It has **no direct children** (`build_home_children` is always empty). The content is not a directory enumeration but is drawn by the card view directly from `HomeModel`, and having the list hold the same thing too would create the question of "which one is right". No expand toggle appears on the tree either.
 
-ツリー最上段の「ホーム」ノードは #656 では UsersFiles シェルフォルダー
-（`::{59031a47-…}`）を指していましたが、#681 で行き先を `home://` へ移しました。ユーザー
-フォルダー（デスクトップ／ダウンロード／ドキュメント）は `pinned://` の既定ピンとして
-引き続きツリーから辿れます。アイコンは従来どおり UsersFiles のものを流用します
-（`icon_helper::section_header_icon` が単一ソース）。
+The "Home" node at the top of the tree pointed at the UsersFiles shell folder
+(`::{59031a47-…}`) in #656, but #681 moved its destination to `home://`. The user
+folders (Desktop / Downloads / Documents) can still be reached from the tree as the default pins of `pinned://`.
+The icon still borrows that of UsersFiles as before
+(`icon_helper::section_header_icon` is the single source).
 
-### 新規タブの初期表示（#1261）
+### Initial display of a new tab (#1261)
 
-設定「タブ → 新規タブで開く場所」（`window.new_tab_location`）を「ホーム」にすると、新規タブが
-`home://` で開きます。**既定は現在のフォルダー**（従来どおり）で、起動時の初期パスはこの設定の
-対象外です（起動時の行き先は下の「起動時の行き先」）。
+If the setting "Tabs › New tabs open at" (`window.new_tab_location`) is set to "Home", a new tab opens at
+`home://`. **The default is the current folder** (as before), and the initial path at startup is
+outside this setting (the destination at startup is under "Where to open at startup" below).
 
-分岐は `tab_ops::open_new_tab_in_pane` の 1 か所だけに置きます。`Ctrl+Insert`・タブバーの +
-ボタン（#679）・メニューの「新しいタブ」は全部ここへ合流するため、入口が増えても取りこぼしません。
-逆に**パスを指定して開く経路**（IPC の argv、「新しいタブで開く」）は `open_path_in_new_tab` を
-直接呼ぶので、この設定の影響を受けません。
+The branch is placed in only 1 place, `tab_ops::open_new_tab_in_pane`. `Ctrl+Insert`, the + button of the tab bar
+(#679) and "New Tab" of the menu all merge here, so nothing is missed even if entry points are added.
+Conversely, **the routes that open by specifying a path** (the argv of IPC, "Open in New Tab") call `open_path_in_new_tab`
+directly, so they are not affected by this setting.
 
-### 起動時の行き先（#1472）
+### Where to open at startup (#1472)
 
-起動時にどこを開くかは別の設定 `window.startup_location` が決めます。値は `"restore"`（前回の
-セッションを復元・**既定**）/ `"folder"`（`window.startup_folder` の固定フォルダー）/
-`"home"`（`STARTUP_LOCATION_HOME`、ホーム画面）で、読み取りは `AppConfig::startup_location` が
-1 か所で持ちます。未設定・未知の値は復元、`"folder"` で `startup_folder` が未設定／空なら
-モードごと復元へ倒れます。
+Where to open at startup is decided by a separate setting, `window.startup_location`. The values are `"restore"` (restore the previous
+session, **the default**) / `"folder"` (the fixed folder of `window.startup_folder`) /
+`"home"` (`STARTUP_LOCATION_HOME`, the Home screen), and the reading is held in 1 place by `AppConfig::startup_location`.
+An unset or unknown value restores, and if `startup_folder` is unset / empty with `"folder"`, the whole
+mode falls back to restore.
 
-## 2. 一覧ビューとは別の窓
+## 2. A window separate from the list view
 
-`ItemListView` は「同じ形の行／セルが均一に並ぶ」前提で選択・D&D・インライン編集・UIA・
-列ヘッダーが組まれています。ホームはセクション見出しを挟んだ**寸法の違うカード**の集まりで、
-選択もドラッグもリネームもしません。既存ビューへモードを足すとその全経路に分岐が入るため、
-コマンドバー（#677）／パンくず（#676）／DriveBar（#832）と同じ流儀の**自前描画の子ウィンドウ**
-として独立させています。
+`ItemListView` is built on the premise that "rows / cells of the same shape line up uniformly", for selection, D&D, inline editing, UIA and
+column headers. The Home is a set of **cards of different dimensions** with section headings in between, and
+it has no selection, no dragging and no renaming. Adding a mode to the existing view would put a branch in all of its routes, so it is made independent as an **owner-draw child window**
+in the same manner as the command bar (#677) / the breadcrumb (#676) / the DriveBar (#832).
 
-ホームビューは**ペインに 1 枚**（タブごとではない。中身はタブではなく「今の環境」で決まる）で、
-一覧ビューと**同じ矩形**に重なります。どちらを見せるかは `HomeController::sync` が可視で
-切り替え、位置は両方へ常に与えます（非表示側を放置すると、表示へ切り替えた瞬間に古い矩形で
-出ます）。
+There is **one home view per pane** (not per tab. Its content is decided not by the tab but by "the current environment"), and it
+overlaps the **same rectangle** as the list view. Which one to show is switched by `HomeController::sync` with
+visibility, and the position is always given to both (if the hidden side is left alone, it appears
+with the old rectangle at the moment it is switched to visible).
 
-## 3. 中身の収集は背景スレッド
+## 3. The content is collected on a background thread
 
-ドライブ列挙・ピンの表示名解決・Recent の `.lnk` 解決・アイコン解決・ディスク容量は
-いずれもファイルシステムとシェルへ触り、切断済みマップドライブや応答しないネットワーク共有では
-秒単位でブロックします（`Path::exists()` が SMB で最大 47 秒 #1198、`GetDiskFreeSpaceExW` が
-コールドの NAS で 5.8 秒 #881）。そこで収集は丸ごと背景スレッドで行い、結果を
-`AppMessage::HomeContentLoaded` で UI スレッドへ戻します。ビューは受け取った内容を描くだけで、
-自分からファイルシステムへは触りません。
+Enumerating drives, resolving the display names of pins, resolving the `.lnk` of Recent, resolving icons and the disk capacity
+all touch the file system and the shell, and block for
+seconds on a disconnected mapped drive or an unresponsive network share (`Path::exists()` up to 47 seconds on SMB #1198, `GetDiskFreeSpaceExW` 5.8 seconds on a
+cold NAS #881). So the collection is done entirely on a background thread, and the result is returned to the UI thread by
+`AppMessage::HomeContentLoaded`. The view only draws what it received, and
+does not touch the file system by itself.
 
-**結果は 2 通に分けて届きます。**
+**The result arrives in 2 passes.**
 
-1. 容量抜きのカード（ドライブ／ピン留め／最近＋アイコン）
-2. 容量入りのカード
+1. Cards without capacity (drives / Pinned / recent + icons)
+2. Cards with capacity
 
-容量が揃うまで出さないと、NAS を含む構成では実測で 9 秒待ってもホームが「読み込み中…」の
-ままでした。カードの並びが同じなら、ビューは 2 通目でスクロール位置とフォーカスを保ちます
-（保たないと、読み始めた画面が数秒後に勝手に巻き戻ります）。
+If it were not shown until the capacities were ready, in a configuration including a NAS the Home stayed at "Loading…" even after waiting 9 seconds by measurement. If the order of the cards is the same, the view keeps the scroll position and the focus on the 2nd pass
+(without that, the screen the user started reading would be rewound on its own a few seconds later).
 
-収集はペインごとに**同時 1 本**（`HomeLoadState`）。ホームへの遷移・タブ切り替え・再表示は
-連続して起きるため、絞らないと遅い環境でワーカーが積み上がります。
+The collection is **one at a time** per pane (`HomeLoadState`). Transitions to Home, tab switches and re-shows
+happen in succession, so without throttling, workers pile up in a slow environment.
 
-### ホームの外の変化に追従する
+### Following changes outside the Home
 
-ホームの中身はホームの外の出来事で変わるため、次の 2 経路が
-`HomeController::request_reload` を呼びます。呼ばないとカードは離脱して戻るまで古いままです。
+The content of the Home changes by events outside the Home, so the following 2 routes call
+`HomeController::request_reload`. If they did not, the cards would stay stale until the user leaves and comes back.
 
-| 出来事 | 既存経路がしていたこと | 追加したこと |
+| Event | What the existing route did | What was added |
 | --- | --- | --- |
-| ドライブのホットプラグ（`WM_DEVICECHANGE` #661） | ツリーの「ドライブ」セクションと DriveBar だけ更新 | ホームのドライブカードも同じ真実（`list_drives()`）から作り直す |
-| ピンの追加／解除 | `refresh_pinned_listings` が `pinned://` を表示中のペインだけ再列挙 | ホームのピン留めカードも追従 |
+| Hot-plug of a drive (`WM_DEVICECHANGE` #661) | Updated only the "Drives" section of the tree and the DriveBar | The drive cards of the Home are also rebuilt from the same truth (`list_drives()`) |
+| Adding / removing a pin | `refresh_pinned_listings` re-enumerated only the pane showing `pinned://` | The Pinned cards of the Home follow too |
 
-**収集中に届いた要求は捨てず、完了後に 1 度だけ読み直します**（`HomeLoadState::pending`）。
-捨てると、ちょうど読み込み中だった一回だけ更新が落ちます。何回要求が来ても再ロードは 1 回で
-足ります（毎回その時点の全体を集め直すため）。2 通目は**容量が 1 件も取れなくても必ず送る**
-——UI スレッドはその受信で「収集が終わった」と判断して要求を拾うためです。
+**A request that arrived during collection is not discarded, and is re-read exactly once after completion** (`HomeLoadState::pending`).
+If it were discarded, the update would be lost just for the one time it happened to be loading. However many requests come, 1 reload is
+enough (each time the whole at that moment is collected again). The 2nd pass is **always sent even if not even one capacity could be obtained**
+—because the UI thread judges "the collection is finished" by that reception and picks up the request.
 
-「まだ読んでいない」と「読んだ結果カードが 1 枚も無い」は `HomeContent::loaded` で区別し、
-前者は「読み込み中…」、後者は「表示できる項目がありません」を中央に出します。
+"Not read yet" and "read and there is not a single card" are distinguished by `HomeContent::loaded`, and
+the former shows "Loading…" and the latter "Nothing to show here" in the center.
 
-## 4. カードの配置
+## 4. Placement of the cards
 
-幾何はすべて `home_view/layout.rs` の純粋関数で、Win32 に触れません。座標は**コンテンツ座標**
-（先頭を y=0 とし、スクロール量を引かない）で返し、スクロールは描画時に引くだけにしてあります。
+The geometry is entirely pure functions in `home_view/layout.rs`, and does not touch Win32. Coordinates are returned in **content coordinates**
+(the head is y=0, and the scroll amount is not subtracted), and the scroll is only subtracted at drawing time.
 
-| 項目 | 値（96 DPI 基準の論理 px） |
+| Item | Value (logical px at 96 DPI) |
 | --- | --- |
-| ページ余白 | 左右 20 / 上 16 / 下 20 |
-| セクション見出し | 高さ 32、セクション間 16 |
-| カード間隔 | 10 |
-| カード角丸 | 4（Fluent の `ControlCornerRadius`） |
-| ドライブカード | 210 × 84（アイコン＋名前／容量バー／空き容量） |
-| ピン留めカード | 168 × 52 |
-| 最近のファイルカード | 210 × 52（名前＋所在） |
+| Page margin | left and right 20 / top 16 / bottom 20 |
+| Section heading | height 32, 16 between sections |
+| Card gap | 10 |
+| Card corner radius | 4 (Fluent's `ControlCornerRadius`) |
+| Drive card | 210 × 84 (icon + name / capacity bar / free space) |
+| Pinned card | 168 × 52 |
+| Recent file card | 210 × 52 (name + location) |
 
-1 行の枚数は `(内容幅 + 間隔) / (カード幅 + 間隔)` で**最低 1 枚**。カード幅は「1 ペインに
-2 枚並ぶこと」を下限に実測で決めました——単一ペイン・150% DPI・1024px 幅の窓で、ビューの
-クライアント幅 749px から**縦スクロールバー（実測 26px）**とページ余白を引くと内容幅は
-論理 442px になります。
+The number per row is `(content width + gap) / (card width + gap)`, with a **minimum of 1**. The card width was decided by measurement with the lower limit that "2 fit in 1 pane"—in a single pane at 150% DPI in a window 1024px wide, subtracting the **vertical scroll bar (26px by measurement)** and the page margins from the view's
+client width of 749px gives a content width of
+442px logical.
 
-カードの通し番号は全セクションを通したフラット順で、ヒットテスト・hover・フォーカスが
-この番号を共有します。
+The serial number of a card is a flat order across all sections, and the hit test, hover and focus
+share this number.
 
-## 5. 操作
+## 5. Operations
 
-| 操作 | 動作 |
+| Operation | Action |
 | --- | --- |
-| カードをクリック | **シングルクリックで開く**（一覧のダブルクリック起動とは意図的に違う。ホームのカードは選択対象ではなく行き先ボタン） |
-| ←→ | 通し番号で隣のカードへ |
-| ↑↓ | **真上・真下に最も近い**カードへ（通し番号 ±1 だと折り返しで斜めに飛ぶ） |
-| Home / End | 先頭 / 末尾のカードへ |
-| Enter / Space | フォーカス中のカードを開く |
-| PageUp / PageDown | 1 画面ぶんスクロール |
-| ホイール | スクロール |
+| Click a card | **Opens with a single click** (intentionally different from launching by double click in the list. A card of the Home is not a target of selection but a destination button) |
+| ←→ | To the adjacent card by serial number |
+| ↑↓ | To the card **closest directly above / below** (with serial number ±1, wrapping makes it jump diagonally) |
+| Home / End | To the first / last card |
+| Enter / Space | Open the focused card |
+| PageUp / PageDown | Scroll by one screen |
+| Wheel | Scroll |
 
-押下と解放が**同じカードの上**で起きたときだけ活性化します（押し間違えてカードの外へずらせば
-取り消せる、普通のボタンの作法）。
+It activates only when the press and the release happen **on the same card** (the usual manner of a button: if pressed by mistake, it can be
+canceled by sliding out of the card).
 
-### フォーカス
+### Focus
 
-ホームは一覧と同じフォーカス追跡（`layout_state.last_focused_pane` / `ui.last_focused_hwnd`）に
-載ります。`FocusedPane` は「ツリーか、ペインのコンテンツか」の 2 択のままで、**どちらの窓へ
-戻すかは現在地で決めます**（`LayoutController::focus_content_view`）。
+The Home rides on the same focus tracking as the list (`layout_state.last_focused_pane` / `ui.last_focused_hwnd`). `FocusedPane` stays the same 2-way choice of "the tree, or the content of a pane", and **which window to
+return to is decided by the current location** (`LayoutController::focus_content_view`).
 
-一覧とホームは同じ矩形に重なり、`home://` の間は一覧が隠れています。常に一覧へ戻すと、ホームを
-クリックした後にダイアログを閉じる・レイアウトが変わる・タブを閉じるなどでフォーカスが
-**見えない一覧**へ移り、ホームの矢印／Enter／Space が効かなくなります。`HomeView::set_focus` は
-非表示のときは何もしません（`SetFocus` は隠れた窓にも通るため）。
+The list and the Home overlap the same rectangle, and while at `home://` the list is hidden. If it always returned to the list, then after clicking the Home, closing a dialog, a layout change, closing a tab and the like would move the focus to the
+**invisible list**, and the Home's arrows / Enter / Space would stop working. `HomeView::set_focus` does nothing when
+hidden (because `SetFocus` goes through even to a hidden window).
 
-**ホームで起動したときの初期フォーカスも同じ経路です。**
-`main_window_initializer` は左ペインのコンテンツビューを `focus_content_view(state, 0)` で決めます。
-一覧を名指しすると、`startup_location = "home"` で起動したとき、または前回ホームを開いたまま
-終了したセッションの復元で、隠れている一覧がフォーカスを持ち、ホームの矢印／Enter／Space が
-効かなくなります。`FocusedPane` は `ListView` のままです（`HVN_GOT_FOCUS` の扱いと同じ）。
+**The initial focus when launched at the Home goes through the same route.**
+`main_window_initializer` decides the content view of the left pane by `focus_content_view(state, 0)`.
+If it named the list, when launched with `startup_location = "home"`, or in restoring a session that ended with the Home open last time, the hidden list would hold the focus, and the Home's arrows / Enter / Space would
+stop working. `FocusedPane` stays `ListView` (the same as the handling of `HVN_GOT_FOCUS`).
 
-**新規タブを開く経路も同じ形です。** `open_path_in_new_tab` は生成した一覧を直接可視化して
-`SetFocus` するのではなく、`HomeController::sync` → `focus_content_view` の 2 段で決めます。
-一覧へ直接フォーカスを置くと、`home://` で開いたとき（#1261 の設定、または argv が `home://`）に
-非同期の列挙完了時の `sync` が一覧を隠すだけで、フォーカスは隠れた一覧に残ります。
+**The route that opens a new tab is also the same form.** `open_path_in_new_tab` decides in 2 steps, `HomeController::sync` → `focus_content_view`, instead of making the generated list visible directly and
+calling `SetFocus`.
+If the focus were placed directly on the list, when opened at `home://` (the setting of #1261, or an argv of `home://`), the `sync` at the completion of the
+asynchronous enumeration would merely hide the list, and the focus would remain on the hidden list.
 
-**タブを閉じる経路では、フォーカス復元より先に `HomeController::sync` で可視を確定します。**
-一覧だけを可視にしてから復元すると、次のタブが `home://` のとき `set_focus` が「まだ非表示」で
-no-op になり、フォーカスがどこにも戻りません（タブ閉じ後の再列挙は `NavKind::Replace` なので、
-完了時にもフォーカスを置きません）。
+**In the route that closes a tab, visibility is fixed by `HomeController::sync` before the focus is restored.**
+If only the list were made visible and then restored, when the next tab is `home://` `set_focus` would be a no-op because it is "still hidden", and
+the focus would return nowhere (the re-enumeration after closing a tab is `NavKind::Replace`, so it does not place the focus on completion either).
 
-### ペイン昇格時の control ID
+### Control IDs at pane promotion
 
-左ペインの最後のタブを閉じると右ペインが index 1 → 0 へ昇格し、TabControl と全 ListView の
-control ID が primary 用へ振り直されます。**ホームビューも同じく `HOME_VIEW_1` へ**振り直します。
-`home_view_notify_handler` は ID からペイン番号を引くため、`HOME_VIEW_2` のままだと昇格後の
-カード操作が存在しないペインへ送られます。
+When the last tab of the left pane is closed, the right pane is promoted from index 1 → 0, and the
+control IDs of the TabControl and all the ListViews are reassigned to the primary ones. **The home view is also reassigned to `HOME_VIEW_1`**.
+`home_view_notify_handler` looks up the pane number from the ID, so if it stayed `HOME_VIEW_2`, the card operations after the promotion
+would be sent to a pane that does not exist.
 
-`home_load`（ペイン番号で持つ収集状態）は**引き継がずに捨て、昇格後に読み直します**。進行中の
-ワーカーは投入時のペイン番号を握ったままなので、右ペインの収集中に左ペインを閉じると完了通知は
-昇格後も pane 1 宛てで届きます。状態だけを 1→0 へ移すと、その通知は「存在しない pane 1」として
-捨てられる一方で、移した先の `pending` を消化する契機も `in_flight` を下ろす契機も失われます。
-宛先を失った通知は受信側で読み込み状態ごと片付けます（`entry().or_default()` で作り直すと
-消えたペインのゴミが残るため）。
+`home_load` (the collection state held by pane number) is **discarded without being carried over, and re-read after the promotion**. A worker in progress
+still holds the pane number from when it was submitted, so if the left pane is closed while the right pane is collecting, the completion notification arrives addressed to pane 1 even after the
+promotion. If only the state were moved 1→0, that notification would be discarded as "a nonexistent pane 1", while both the occasion to consume the `pending` of the destination it moved to and the occasion to lower `in_flight` would be lost.
+A notification that lost its destination has its loading state cleaned up together on the receiving side (re-creating it with `entry().or_default()` would leave
+the garbage of the vanished pane).
 
-### 開き方
+### How it opens
 
-開き方は**一覧の既存経路をそのまま使います**。フォルダー（ドライブ／ピン留め）は `pinned://`
-一覧の項目起動と同じ `open_pinned_listing_item`（未ログインのクラウドサービスならログイン確認も
-共通）、ファイル（最近）は Enter／ダブルクリックと同じ `FileExecuteController::open_file_item`
-です。ホーム側に独自の分岐を書くと、ショートカット解決やクラウドの外部オープン（#857 / #1055）の
-判断がもう 1 か所できてしまいます。
+The way of opening **uses the list's existing routes as they are**. A folder (drive / Pinned) goes through `open_pinned_listing_item`, the same as launching an item of the `pinned://`
+list (the sign-in confirmation for a cloud service not signed in is also
+common), and a file (Recent) through `FileExecuteController::open_file_item`, the same as Enter / double click.
+If an own branch were written on the Home side, there would be one more place where the judgments of shortcut resolution and the external open of the cloud (#857 / #1055)
+are made.
 
-## 6. 配色
+## 6. Colors
 
-`HomeColors`（`theme.rs`）がカラートークン（#671）から導出します。カードの面は
-`CardBackgroundFillColorDefault` / hover は `…Secondary` で、**ページの地ではなく
-ウィンドウの地へ合成**した値です（カードはページの地の上に置かれる面）。
+`HomeColors` (`theme.rs`) derives them from the color tokens (#671). The face of a card is
+`CardBackgroundFillColorDefault` and on hover `…Secondary`, values **composited not onto the page's ground but onto the
+window's ground** (a card is a face placed on the page's ground).
 
-容量バーは溝（`SubtleFillColorTertiary`）に使用領域を重ね、**空きが 10% を切ると警告色**
-（`SystemFillColorCritical`）にします。取得できていないドライブは**バーも数値も出しません**
-（0 として描くと「空きゼロ」に見えます）。
+The capacity bar overlays the used area on a groove (`SubtleFillColorTertiary`), and **turns to the warning color when the free space falls below 10%**
+(`SystemFillColorCritical`). A drive whose value could not be obtained shows **neither the bar nor the number**
+(drawing it as 0 would look like "zero free space").
 
-hover の出入りは短いフェードで繋ぎます（#682。入場 167ms / 退場 83ms、`card_bg` → `card_hover_bg` の補間）。カードの並びが作り直されたら、通し番号が別のカードを指すためフェードごと捨てます。詳細は[テーマ 5.5](theme.md)。
+Hover in and out are connected with a short fade (#682. 167ms in / 83ms out, interpolating `card_bg` → `card_hover_bg`). When the order of the cards is rebuilt, the serial number points at a different card, so the fade is discarded together. For details, see [Theme 5.5](theme.md).
 
-ハイコントラスト（#905）では面の濃淡を使いません。カードは地と同色＋枠線で示し、hover と
-フォーカスは枠の色だけで区別します。角丸も落とします。
+In high contrast (#905), shades of the surface are not used. A card is shown by the same color as the ground + a border, and hover and
+focus are distinguished only by the color of the border. The corner radius is dropped too.
 
-非アクティブペインの減光（#1429）は一覧と同じく `set_inactive_dim(alpha)` で受け、描き終えた
-バックバッファへページの地（`page_bg`）のベールを乗せてから `BitBlt` します。**一覧だけに
-入れると規則が中身で崩れます**——ホームを開いているペインだけ明るいままだと、「非アクティブ側が
-暗くなる」という手掛かりが当てにならなくなります。一覧と違って列ヘッダーが無いので、対象は
-クライアント全面です。ハイコントラストでは効きません（[テーマ 2.5.1](theme.md)）。
+The dimming of the inactive pane (#1429) is received by `set_inactive_dim(alpha)` as in the list, and a veil of the page's ground (`page_bg`) is laid over the finished
+back buffer before `BitBlt`. **Putting it in the list only
+breaks the rule by content**—if only the pane showing the Home stayed bright, the cue "the inactive side gets
+dark" could no longer be relied on. Unlike the list there are no column headers, so the target is
+the whole client area. It has no effect in high contrast ([Theme 2.5.1](theme.md)).
 
-## 7. 「最近のファイル」の出どころ
+## 7. Where "Recent files" come from
 
-Explorer の「最近使用した項目」と同じ、シェルの Recent フォルダー（`FOLDERID_Recent`）に
-OS が並べる `.lnk` を読みます（`infrastructure/recent_files.rs`）。NextFiler 独自の履歴
-（`HistoryManager`）は**訪問したフォルダー**の記録でファイルは載らないため、ファイルの「最近」を
-独自に持つと他アプリで開いたファイルが出てこない別物になります。
+It reads the `.lnk` files that the OS lines up in the shell's Recent folder (`FOLDERID_Recent`), the same as Explorer's "Recent items"
+(`infrastructure/recent_files.rs`). NextFiler's own history
+(`HistoryManager`) records **visited folders** and does not include files, so keeping a file "Recent" of its own
+would be something different in which files opened in other apps do not appear.
 
-- 並びは `.lnk` **自身の更新時刻**（＝最後に開いた時刻）の新しい順。参照先ファイルの更新時刻で
-  並べると「最後に開いた順」になりません。
-- 参照先がフォルダーのもの、実体が消えているもの（Recent には残り続けます）、解決できないものは
-  落とします。
-- 上限 8 件。ソートは**全件に対して先に**行い、そのうえで打ち切ります（打ち切ってから並べると
-  「ディレクトリ列挙順の先頭 N 件」になります）。
+- The order is newest first by the `.lnk`'s **own modification time** (= the time it was last opened). Sorting
+  by the modification time of the referenced file does not give "the order last opened".
+- Those whose target is a folder, those whose entity is gone (they keep remaining in Recent), and those that cannot be resolved are
+  dropped.
+- The upper limit is 8. Sorting is done **on all of them first**, and then truncated (sorting after truncating
+  would give "the first N in directory enumeration order").
 
-## 関連
+## Related
 
-- [layout.md](layout.md) — ツリーのトップレベル構成
-- [treeview.md](treeview.md) — セクション見出しと固定配置
-- [drive_bar.md](drive_bar.md) — 容量取得（`disk_free_total` / `format_disk_free_total`）の単一ソース
-- [../../architecture.md](../../architecture.md) — セクション疑似 FS とスキームレジストリ
+- [layout.md](layout.md) — the top-level structure of the tree
+- [treeview.md](treeview.md) — section headings and fixed placement
+- [drive_bar.md](drive_bar.md) — the single source of capacity retrieval (`disk_free_total` / `format_disk_free_total`)
+- [../../architecture.md](../../architecture.md) — the section pseudo FS and the scheme registry
