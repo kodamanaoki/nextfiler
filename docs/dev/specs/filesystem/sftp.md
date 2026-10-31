@@ -503,7 +503,9 @@ into the folder and `ParentDir` goes up; everything else goes to
   script shows the Windows security prompt or SmartScreen before it runs. The zone comes from
   `FileSystem::fetched_copy_zone`: the Internet zone for a remote file system, and for a file
   inside an archive the mark of the physical archive at the root (also through nested archives),
-  or none when that archive has none — as Explorer does when it extracts. If the mark cannot be
+  or none when that archive has none — as Explorer does when it extracts. "None" needs the
+  archive to be there with no stream; a root that cannot be read (moved away after entering a
+  nested archive, locked) counts as the Internet zone. If the mark cannot be
   written the copy is removed and not opened. Copies fetched for the diff tool and for *Edit* are
   not marked: those tools do not run the file, and Office Protected View would block editing. A
   failed,

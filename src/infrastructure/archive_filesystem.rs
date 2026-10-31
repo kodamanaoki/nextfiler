@@ -226,15 +226,14 @@ impl FileSystem for ArchiveFileSystem {
     }
 
     /// 取得コピーのゾーンは根の物理書庫のマークに従う（#2896）。根にマークが無ければ付けない
-    /// （Explorer の展開と同じ）。読めても `Unknown`（解釈できない値）は Internet へ読み替える。
-    /// 根が分からないときは出所を信頼できないので Internet。
+    /// （Explorer の展開と同じ）。読めない根（動かされた・ロック中）と解釈できない値は Internet。
+    /// 根が分からないときも出所を信頼できないので Internet。
     fn fetched_copy_zone(&self, _path: &Path) -> Option<crate::domain::zone_identifier::ZoneId> {
         use crate::domain::zone_identifier::ZoneId;
         match &self.zone_origin {
-            Some(root) => match crate::infrastructure::zone_identifier::read(root) {
-                Some(ZoneId::Unknown) => Some(ZoneId::Internet),
-                other => other,
-            },
+            // 読めなかった（根が動かされた・ロック中など）を「マーク無し」と読まない
+            // （PR#2905 レビュー P2）。
+            Some(root) => crate::infrastructure::zone_identifier::read_as_origin(root),
             None => Some(ZoneId::Internet),
         }
     }
@@ -974,6 +973,13 @@ mod tests {
         assert_eq!(
             fs.fetched_copy_zone(Path::new("a.txt")),
             Some(ZoneId::Trusted)
+        );
+        // 進入後に根が動かされても、読めないことを「マーク無し」と読まない（PR#2905 レビュー
+        // P2）。内側は保持した一時コピーから読み続けられるので、ここで None だと警告なしになる。
+        std::fs::remove_file(&root).unwrap();
+        assert_eq!(
+            fs.fetched_copy_zone(Path::new("a.txt")),
+            Some(ZoneId::Internet)
         );
 
         // 根が分からない一時コピーは出所を信頼しない。
